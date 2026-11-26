@@ -47,6 +47,8 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private final MenuButton files=new MenuButton("成果");
     private final CheckMenuItem follow=new CheckMenuItem("跟随本会话的新成果");
     private final ToggleButton rendered=new ToggleButton("阅读"),original=new ToggleButton("原版"),source=new ToggleButton("文本");
+    /** CSV/TSV 的表格与图表视图（路线图 T07）；只在文本解析得出数值列时出现 */
+    private final ToggleButton grid=new ToggleButton("表格与图表");
     private final MenuButton outline=new MenuButton("目录");
     private final MenuButton more=new MenuButton("⋯");
     private final MenuItem find=new MenuItem("查找文本…");
@@ -127,7 +129,9 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         files.setId("artifact-list");files.setTooltip(new Tooltip("按类型查找本会话的成果"));
         files.showingProperty().addListener((o,a,b)->{if(b)updateArtifactMenu();});updateArtifactMenu();
         follow.setSelected(true);
-        ToggleGroup modes=new ToggleGroup();rendered.setToggleGroup(modes);original.setToggleGroup(modes);source.setToggleGroup(modes);rendered.setSelected(true);
+        ToggleGroup modes=new ToggleGroup();rendered.setToggleGroup(modes);original.setToggleGroup(modes);source.setToggleGroup(modes);grid.setToggleGroup(modes);rendered.setSelected(true);
+        grid.setTooltip(new Tooltip("CSV/TSV：解析成表格，可切换图表洞察与统计摘要"));
+        grid.setVisible(false);grid.setManaged(false);
         modes.selectedToggleProperty().addListener((o,a,b)->{if(b==null){if(a!=null)a.setSelected(true);return;}if(!restoring)render();});
         Button open=new Button("打开文件");open.setId("artifact-open");open.setOnAction(e->{if(current!=null)links.open(current.toUri().toString());});
         scan.setId("artifact-scan");scan.setTooltip(new Tooltip("扫描工作区中尚未登记的交付文件（仅手动触发，不自动扫描）"));
@@ -162,7 +166,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         tabs.getSelectionModel().selectedItemProperty().addListener((o,a,b)->{
                 if(!updating&&b!=null){follow.setSelected(false);activate((Path)b.getUserData());}
         });
-        FlowPane actions=new FlowPane(6,5,rendered,original,source,outline,open,scan,more);actions.getStyleClass().add("artifact-actions");
+        FlowPane actions=new FlowPane(6,5,rendered,original,source,grid,outline,open,scan,more);actions.getStyleClass().add("artifact-actions");
         actions.visibleProperty().bind(fileTitle.textProperty().isNotEmpty());
         actions.managedProperty().bind(actions.visibleProperty());
         outline.visibleProperty().bind(outline.disableProperty().not());
@@ -743,6 +747,11 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         original.setVisible(layoutMode);
         original.setManaged(layoutMode);
         original.setDisable(!available||!layoutMode||convertedPdf==null);
+        // CSV/TSV 默认仍是纯文本预览；解析得出数值列时多一个“表格与图表”入口
+        boolean tabular=available&&loaded!=null&&("csv".equals(loaded.format)||"tsv".equals(loaded.format))
+                &&com.minion.gui.artifact.CsvTable.looksTabular(loaded.sourceText);
+        grid.setVisible(tabular);grid.setManaged(tabular);grid.setDisable(!tabular);
+        if(!tabular&&grid.isSelected()){restoring=true;try{rendered.setSelected(true);}finally{restoring=false;}}
         if(loaded!=null){
             if("pdf".equals(loaded.format)||"pptx".equals(loaded.format))rendered.setText("幻灯片");
             else if("xlsx".equals(loaded.format))rendered.setText("表格");
@@ -758,6 +767,11 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
                 ||!loaded.sourceText.isEmpty()||!loaded.sheets.isEmpty()
                 ||!loaded.slides.isEmpty()||loaded.previewPdf!=null||convertedPdf!=null);
         hideViewportModes();
+        if(grid.isSelected()){   // CSV/TSV 的表格与图表视图（路线图 T07）：解析成一张表，走与 XLSX 相同的三态视图
+            WorkbookPreviewView view=com.minion.gui.artifact.CsvTable.view(loaded.sourceText,
+                    current==null?"表格":current.getFileName().toString());
+            if(view!=null){workbookNode=view;showWorkbook(view);return;}
+        }
         if(htmlFormat(loaded.format)&&!source.isSelected()){
             renderHtml();return;
         }

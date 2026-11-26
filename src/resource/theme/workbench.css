@@ -1912,3 +1912,70 @@
 .minion-workbench .flow-change-plus { -fx-text-fill: -wb-success; -fx-font-size: 12px; }
 .minion-workbench .flow-change-minus { -fx-text-fill: -wb-danger; -fx-font-size: 12px; }
 .minion-workbench .flow-change-kind { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+
+/* ===== 表格的图表洞察（路线图 T07）：JavaFX 原生图表，颜色全部取令牌，底色不透明；动画在代码里关闭 ===== */
+.minion-workbench .workbook-mode { -fx-padding: 3 10; -fx-font-size: 12px; }
+.minion-workbench .chart-insight { -fx-padding: 4 0 0 0; }
+.minion-workbench .insight-type { -fx-padding: 3 10; -fx-font-size: 12px; }
+.minion-workbench .insight-select { -fx-font-size: 12px; }
+.minion-workbench .insight-kpi {
+    -fx-background-color: -wb-surface; -fx-background-radius: 8;
+    -fx-border-color: -wb-border; -fx-border-radius: 8; -fx-padding: 6 12;
+}
+.minion-workbench .insight-kpi-name { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .insight-kpi-total { -fx-text-fill: -wb-ink; -fx-font-size: 16px; -fx-font-weight: bold; }
+.minion-workbench .insight-kpi-detail { -fx-text-fill: -wb-secondary; -fx-font-size: 12px; }
+.minion-workbench .insight-hint { -fx-text-fill: -wb-muted; -fx-font-size: 13px; }
+.minion-workbench .insight-chart .chart { -fx-padding: 4; -fx-background-color: transparent; }
+.minion-workbench .insight-chart .chart-plot-background { -fx-background-color: -wb-canvas; }
+.minion-workbench .insight-chart .chart-plot-content { -fx-border-color: -wb-border; }
+.minion-workbench .insight-chart .chart-vertical-grid-lines,
+.minion-workbench .insight-chart .chart-horizontal-grid-lines { -fx-stroke: -wb-border-subtle; -fx-stroke-dash-array: 2 4; }
+.minion-workbench .insight-chart .axis { -fx-tick-label-fill: -wb-secondary; }
+.minion-workbench .insight-chart .axis > .axis-label { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .insight-chart .chart-legend { -fx-background-color: transparent; -fx-padding: 2 0 0 0; }
+.minion-workbench .insight-chart .chart-legend .label { -fx-text-fill: -wb-secondary; -fx-font-size: 12px; }
+.minion-workbench .insight-chart .chart-legend-item { -fx-background-color: transparent; }
+.minion-workbench .insight-controls .label { -fx-text-fill: -wb-secondary; -fx-font-size: 12px; }
+/* 系列配色（按系列序号）：强调蓝 / 成功绿 / 工具紫 / 警告琥珀 */
+.minion-workbench .insight-chart .series0.chart-bar { -fx-bar-fill: -wb-accent; -fx-background-color: -wb-accent; -fx-effect: null; }
+.minion-workbench .insight-chart .series1.chart-bar { -fx-bar-fill: -wb-success; -fx-background-color: -wb-success; -fx-effect: null; }
+.minion-workbench .insight-chart .series2.chart-bar { -fx-bar-fill: -wb-tool; -fx-background-color: -wb-tool; -fx-effect: null; }
+.minion-workbench .insight-chart .series3.chart-bar { -fx-bar-fill: -wb-warn; -fx-background-color: -wb-warn; -fx-effect: null; }
+.minion-workbench .insight-chart .series0.chart-series-line { -fx-stroke: -wb-accent; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series1.chart-series-line { -fx-stroke: -wb-success; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series2.chart-series-line { -fx-stroke: -wb-tool; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series3.chart-series-line { -fx-stroke: -wb-warn; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series0 .chart-line-symbol { -fx-background-color: -wb-accent, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series1 .chart-line-symbol { -fx-background-color: -wb-success, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series2 .chart-line-symbol { -fx-background-color: -wb-tool, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series3 .chart-line-symbol { -fx-background-color: -wb-warn, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series0.chart-line-symbol { -fx-background-color: -wb-accent, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series1.chart-line-symbol { -fx-background-color: -wb-success, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series2.chart-line-symbol { -fx-background-color: -wb-tool, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series3.chart-line-symbol { -fx-background-color: -wb-warn, -wb-canvas; -fx-effect: null; }
+.minion-workbench .insight-chart .series0.chart-series-area-line { -fx-stroke: -wb-accent; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series1.chart-series-area-line { -fx-stroke: -wb-success; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series2.chart-series-area-line { -fx-stroke: -wb-tool; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series3.chart-series-area-line { -fx-stroke: -wb-warn; -fx-stroke-width: 2px; }
+.minion-workbench .insight-chart .series0.chart-series-area-fill { -fx-fill: -wb-select; -fx-stroke: transparent; }
+.minion-workbench .insight-chart .series1.chart-series-area-fill { -fx-fill: -wb-success-bg; -fx-stroke: transparent; }
+.minion-workbench .insight-chart .series2.chart-series-area-fill { -fx-fill: -wb-quote-bg; -fx-stroke: transparent; }
+.minion-workbench .insight-chart .series3.chart-series-area-fill { -fx-fill: -wb-warn-bg; -fx-stroke: transparent; }
+/* 图例色块 */
+.minion-workbench .insight-chart .series0.chart-legend-item-symbol { -fx-background-color: -wb-accent; }
+.minion-workbench .insight-chart .series1.chart-legend-item-symbol { -fx-background-color: -wb-success; }
+.minion-workbench .insight-chart .series2.chart-legend-item-symbol { -fx-background-color: -wb-tool; }
+.minion-workbench .insight-chart .series3.chart-legend-item-symbol { -fx-background-color: -wb-warn; }
+/* 饼图：按扇区序号取色 */
+.minion-workbench .insight-chart .chart-pie { -fx-border-color: -wb-canvas; -fx-border-width: 1; -fx-effect: null; }
+.minion-workbench .insight-chart .data0.chart-pie { -fx-pie-color: -wb-accent; }
+.minion-workbench .insight-chart .data1.chart-pie { -fx-pie-color: -wb-success; }
+.minion-workbench .insight-chart .data2.chart-pie { -fx-pie-color: -wb-tool; }
+.minion-workbench .insight-chart .data3.chart-pie { -fx-pie-color: -wb-warn; }
+.minion-workbench .insight-chart .data4.chart-pie { -fx-pie-color: -wb-danger; }
+.minion-workbench .insight-chart .data5.chart-pie { -fx-pie-color: -wb-link; }
+.minion-workbench .insight-chart .data6.chart-pie { -fx-pie-color: -wb-pending; }
+.minion-workbench .insight-chart .data7.chart-pie { -fx-pie-color: -wb-dot-running; }
+.minion-workbench .insight-chart .chart-pie-label-line { -fx-stroke: -wb-muted; }
+.minion-workbench .insight-chart .chart-pie-label { -fx-fill: -wb-ink; -fx-font-size: 12px; }
