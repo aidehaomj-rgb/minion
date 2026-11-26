@@ -124,6 +124,9 @@ public class InputView extends VBox {
         return t;
     });
     private volatile SessionHandle current;
+    /** 上下文构成估算（主窗口注入）；请求序号用于丢弃过期的后台结果 */
+    private java.util.function.Function<SessionHandle, String> contextBreakdown;
+    private long breakdownRequests;
     // FX 线程缓存的状态（bindSession/onRunningChanged/onAskChanged 维护）
     private boolean running;
     private boolean askPending;
@@ -305,14 +308,18 @@ public class InputView extends VBox {
                 });
             }
         });
+        contextRing.hoverProperty().addListener((obs, ov, hovered) -> { if (hovered) requestContextBreakdown(); });
 
         // Center within the conversation column, not across the sidebar or report.
         // Use all available space instead of pinching the editor in a narrow split.
+        // flow 对话界面下与阅读列同宽（规则见 DockModes.composerWidth），classic 保持原来的黄金比例
+        final boolean flow = com.minion.gui.chat.TranscriptView.isFlow(config);
+        if (flow) getStyleClass().add("workbench-composer-flow");   // 左右内边距与阅读列一致，边缘对齐
         composerShell.setMinWidth(0);
         composerShell.maxWidthProperty().bind(javafx.beans.binding.Bindings.createDoubleBinding(() -> {
             double available = Math.max(0, getWidth() - getInsets().getLeft() - getInsets().getRight());
-            return Math.min(available, Math.min(COMPOSER_MAX_WIDTH,
-                    Math.max(COMPOSER_COMFORT_WIDTH, available * COMPOSER_WIDTH_SHARE)));
+            return DockModes.composerWidth(available, flow, config.readerMaxWidth(),
+                    COMPOSER_COMFORT_WIDTH, COMPOSER_MAX_WIDTH);
         }, widthProperty(), insetsProperty()));
         composerShell.getChildren().add(frame);
         // 点选问答卡：排在输入框上方（状态行稍后插到第 0 位，最终顺序是 状态行 → 问答卡 → 输入框）
@@ -348,6 +355,40 @@ public class InputView extends VBox {
     public void setPermissionSelector(Node selector) {
         if (selector == null) return;
         bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
+    }
+
+    /** 指挥舱的三态模式胶囊（路线图 T11）：与权限、模型选择器同排，先装配者在左。 */
+    public void setDockControl(Node selector) {
+        if (selector == null) return;
+        bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
+    }
+
+    /** 上下文构成估算（主窗口注入）：在后台线程调用，返回进度环悬停明细；返回 null 表示这次不显示 */
+    public void setContextBreakdown(java.util.function.Function<SessionHandle, String> loader) {
+        this.contextBreakdown = loader;
+    }
+
+    /** 悬停进度环：后台估算一次上下文构成。不随每次统计推送计算，不悬停就没有任何开销 */
+    private void requestContextBreakdown() {
+        final SessionHandle h = current;   // 只在 FX 线程调用
+        final java.util.function.Function<SessionHandle, String> loader = contextBreakdown;
+        if (h == null || h.loop == null || loader == null) return;
+        final long binding = bindingGeneration.get();
+        final long request = ++breakdownRequests;
+        manager.background(() -> {
+            final String text;
+            try {
+                text = loader.apply(h);
+            } catch (RuntimeException historyChanging) {
+                return;   // 模型线程正在改历史：这次不显示，下次悬停再算
+            }
+            if (text == null) return;
+            Platform.runLater(() -> {
+                // 期间切了会话或又悬停了一次：丢弃过期结果
+                if (binding != bindingGeneration.get() || request != breakdownRequests || current != h) return;
+                contextRing.setBreakdown(text);
+            });
+        });
     }
 
     /** §10.4 两层状态栏：底部 footer Label（权限模式 | 上下文占用% | 压缩剩余% + 自定义 statusLine） */
@@ -709,6 +750,7 @@ public class InputView extends VBox {
                 saveDraft(previous);
                 current=h;
                 restoreDraft(h);
+                contextRing.setBreakdown(null);   // 构成明细属于上一个会话
             }
             appliedBinding=binding;
             running = h != null && h.running;

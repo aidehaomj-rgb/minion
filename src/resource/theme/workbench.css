@@ -526,6 +526,38 @@
 }
 .minion-workbench .welcome-start:hover { -fx-background-color: -wb-cta-hover; }
 .minion-workbench .workbench-composer { -fx-padding: 7 20 16 20; }
+/* 新对话界面下输入舱左右留白与阅读列一致（16px），两条边缘对齐 */
+.minion-workbench .workbench-composer-flow { -fx-padding: 7 16 16 16; }
+
+/* 指挥舱三态模式胶囊（路线图 T11）：三段拼成一枚胶囊，当前段用选择色高亮 */
+.minion-workbench .dock-mode { -fx-spacing: 0; }
+.minion-workbench .dock-mode-segment {
+    -fx-background-color: -wb-elevated;
+    -fx-background-radius: 0;
+    -fx-border-color: -wb-border;
+    -fx-border-width: 1 0 1 0;
+    -fx-border-radius: 0;
+    -fx-padding: 3 10 3 10;
+    -fx-text-fill: -wb-secondary;
+    -fx-font-size: 12px;
+    -fx-cursor: hand;
+}
+.minion-workbench .dock-mode-first {
+    -fx-border-width: 1 0 1 1;
+    -fx-border-radius: 14 0 0 14;
+    -fx-background-radius: 14 0 0 14;
+}
+.minion-workbench .dock-mode-last {
+    -fx-border-width: 1 1 1 0;
+    -fx-border-radius: 0 14 14 0;
+    -fx-background-radius: 0 14 14 0;
+}
+.minion-workbench .dock-mode-segment:hover { -fx-background-color: -wb-hover; -fx-text-fill: -wb-ink; }
+.minion-workbench .dock-mode-segment:selected { -fx-background-color: -wb-select; -fx-text-fill: -wb-accent-strong; }
+/* 权限盾牌按级别取色 */
+.minion-workbench .icon-shield.dock-shield-default { -fx-fill: -wb-accent; }
+.minion-workbench .icon-shield.dock-shield-auto { -fx-fill: -wb-warn; }
+.minion-workbench .icon-shield.dock-shield-full { -fx-fill: -wb-danger; }
 .minion-workbench .input-frame {
     -fx-background-color: -wb-surface; -fx-background-radius: 13; -fx-border-color: -wb-border;
     -fx-border-radius: 13; -fx-padding: 9 10 7 10;

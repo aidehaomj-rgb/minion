@@ -56,6 +56,8 @@ public class ContextRing extends Canvas {
 
     private final Label infoLine = new Label();
     private final Label hintLine = new Label();
+    /** 悬停时的上下文构成明细（路线图 T11）：由宿主在后台估算后设置，环自身不做任何计算 */
+    private final Label detailLine = new Label();
     private final AnimationTimer spinner = new AnimationTimer() {
         @Override public void handle(long now) {
             if (!compressing) { stop(); return; }
@@ -67,7 +69,10 @@ public class ContextRing extends Canvas {
         super(SIZE, HEIGHT);
         VBox box = new VBox(3);
         hintLine.setStyle("-fx-text-fill: rgba(240,242,246,0.55);");
-        box.getChildren().addAll(infoLine, hintLine);
+        detailLine.setStyle("-fx-text-fill: rgba(240,242,246,0.8); -fx-font-family: \"Consolas\"; -fx-font-size: 12px;");
+        detailLine.setVisible(false);
+        detailLine.setManaged(false);
+        box.getChildren().addAll(infoLine, hintLine, detailLine);
         Tooltip tip = new Tooltip();
         tip.setGraphic(box);
         Tooltip.install(this, tip);
@@ -105,6 +110,17 @@ public class ContextRing extends Canvas {
     }
 
     public void setOnCompress(Runnable onCompress) { this.onCompress = onCompress; }
+
+    /** 设置或清除悬停明细（null/空串=清除）；环的大小与外观不变 */
+    public void setBreakdown(String text) {
+        boolean show = text != null && !text.trim().isEmpty();
+        detailLine.setText(show ? text : "");
+        detailLine.setVisible(show);
+        detailLine.setManaged(show);
+    }
+
+    /** 当前明细文本（测试用）；没有为空串 */
+    String breakdown() { return detailLine.getText() == null ? "" : detailLine.getText(); }
 
     private double pct() { return max > 0 ? (double) used / max : 0; }
 

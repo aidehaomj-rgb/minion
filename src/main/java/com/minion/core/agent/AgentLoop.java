@@ -151,6 +151,8 @@ public class AgentLoop {
     public int roundLimit = DEFAULT_ROUND_LIMIT;
     public void requestExecutionMode(ExecutionMode mode){pendingExecutionMode=mode==null?ExecutionMode.NORMAL:mode;}
     public ExecutionMode currentExecutionMode(){return ExecutionMode.parse(session.taskState.executionMode);}
+    /** 已给下一条任务武装的执行模式（/plan 等）；null=没有武装，下一条任务用默认模式 */
+    public ExecutionMode armedExecutionMode(){return pendingExecutionMode;}
     private int taskWindowLimit;
     private volatile ToolSchedulingPolicy toolSchedulingPolicy=ToolSchedulingPolicy.conservative();
     private volatile String toolPolicyFingerprint;

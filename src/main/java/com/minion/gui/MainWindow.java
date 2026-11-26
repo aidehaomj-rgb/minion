@@ -104,6 +104,8 @@ public class MainWindow {
     private MenuButton modelButton;
     /** H2 对话级权限选择器（默认/自动审批/完全授权；会话内存态，不落盘） */
     private MenuButton permissionButton;
+    /** 指挥舱三态模式胶囊（路线图 T11）：对话 | 规划 | 自动执行 */
+    private com.minion.gui.input.ModeCapsule modeCapsule;
     private HBox tabsBar; // 右侧顶部页签栏（无会话时整行隐藏）
     /** 已打开会话 id 集合：页签存在性的唯一权威（页签 ⇔ openedIds 含句柄）；切工作空间保留 */
     private final Set<SessionHandle> openedIds = new HashSet<SessionHandle>();
@@ -316,6 +318,19 @@ public class MainWindow {
         permissionButton.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
         permissionButton.setTooltip(new Tooltip("对话级权限：仅本对话生效、不落盘、重启恢复默认。\n自动审批/完全授权后本对话主/子Agent不再弹确认；deny 规则仍拒绝。"));
         refreshPermissionMenu();
+        // 指挥舱三态模式胶囊（路线图 T11）：既有 /plan 武装状态与对话权限的统一入口，不新增权限语义
+        modeCapsule = new com.minion.gui.input.ModeCapsule();
+        Tooltip.install(modeCapsule, new Tooltip("对话：普通模式，逐次确认；规划：下一条任务用只读计划模式（同 /plan）；\n"
+                + "自动执行：本对话自动审批（完全授权在旁边的权限菜单里）"));
+        modeCapsule.setAction(mode -> applyDockMode(mode));
+        inputView.setDockControl(modeCapsule);
+        // 进度环悬停明细：悬停时才在后台估算一次，不随每次统计推送计算
+        inputView.setContextBreakdown(h -> {
+            com.minion.core.agent.AgentLoop loop = h.loop;
+            if (loop == null || loop.contextManager() == null) return null;
+            return com.minion.gui.input.ContextBreakdown.describe(
+                    com.minion.core.context.ContextBudget.estimate(loop.messages(), loop.registry().schemas()));
+        });
         inputView.setPermissionSelector(permissionButton);
         modelButton = new MenuButton();
         modelButton.getStyleClass().add("btn-ghost");
@@ -375,6 +390,7 @@ public class MainWindow {
                 Platform.runLater(() -> {
                     updateTab(h);
                     refreshSidebar();
+                    refreshDockMode();   // 规划模式只管下一条任务：任务一开始就该回到对话/自动执行
                 });
                 if (inputView != null) inputView.onRunningChanged(h, running);
                 // 仅当前激活会话反映到指示器（chatView 字段 FX 线程读写，统一 runLater 访问）
@@ -671,6 +687,12 @@ public class MainWindow {
         permissionButton.setDisable(current == null);
         permissionButton.setText("权限: " + permissionLabel(choice));
         permissionButton.setAccessibleText("对话权限：" + permissionLabel(choice));
+        // 盾牌按级别取色：默认=强调色，自动审批=警告色，完全授权=危险色
+        javafx.scene.shape.SVGPath shield = com.minion.gui.icon.IconFactory.shield();
+        com.minion.gui.icon.IconFactory.size(shield, 13);
+        shield.getStyleClass().add("dock-shield-" + choice);
+        permissionButton.setGraphic(shield);
+        permissionButton.setGraphicTextGap(5);
         permissionButton.getItems().clear();
         String[][] options = {
                 {"default", "默认（逐次确认）"},
@@ -688,6 +710,38 @@ public class MainWindow {
             });
             permissionButton.getItems().add(item);
         }
+        refreshDockMode();
+    }
+
+    /** 模式胶囊跟着真实状态走：已武装规划就亮“规划”，否则看对话权限 */
+    private void refreshDockMode() {
+        if (modeCapsule == null) return;
+        SessionHandle current = manager.currentSession();
+        modeCapsule.setDisable(current == null);
+        if (current == null || current.deleted) return;
+        com.minion.core.agent.ExecutionMode armed = current.loop == null ? null : current.loop.armedExecutionMode();
+        modeCapsule.show(com.minion.gui.input.DockModes.of(armed, manager.conversationPermission()));
+    }
+
+    /** 点了模式胶囊的一段：只调用既有入口（/plan、执行模式武装、对话权限），每一步都把结果反馈到对话 */
+    private void applyDockMode(com.minion.gui.input.DockModes.Mode mode) {
+        SessionHandle h = manager.currentSession();
+        if (h == null || h.deleted) return;
+        com.minion.core.agent.ExecutionMode armed = h.loop == null ? null : h.loop.armedExecutionMode();
+        com.minion.gui.input.DockModes.Mode currentMode =
+                com.minion.gui.input.DockModes.of(armed, manager.conversationPermission());
+        if (com.minion.gui.input.DockModes.isNoop(currentMode, mode)) return;
+        if (mode == com.minion.gui.input.DockModes.Mode.PLAN) {
+            manager.dispatchCommand(h, "/plan");
+        } else {
+            if (h.loop != null && com.minion.gui.input.DockModes.leavesPlan(mode, armed)) {
+                h.loop.requestExecutionMode(com.minion.core.agent.ExecutionMode.NORMAL);
+                h.controller.onSystem("已退出规划模式，下一条任务按普通模式执行");
+            }
+            String permission = com.minion.gui.input.DockModes.permissionFor(mode, manager.conversationPermission());
+            if (permission != null) h.controller.onSystem(manager.setConversationPermission(permission));
+        }
+        refreshPermissionMenu();
     }
 
     private static String permissionLabel(String choice) {
