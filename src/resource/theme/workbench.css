@@ -1664,3 +1664,12 @@
     -fx-text-fill: -wb-accent-strong;
     -fx-background-color: -wb-select;
 }
+
+/* 运行状态条（遥测，路线图 T03）：秒表与速率用等宽数字，顶部 2px 进度线取强调色 */
+.minion-workbench .running-indicator-meter {
+    -fx-text-fill: -wb-muted;
+    -fx-font-size: 12px;
+    -fx-font-family: "Consolas";
+}
+.minion-workbench .running-indicator-line-base { -fx-fill: -wb-accent; -fx-opacity: 0.35; }
+.minion-workbench .running-indicator-line-glow { -fx-fill: -wb-accent-strong; }

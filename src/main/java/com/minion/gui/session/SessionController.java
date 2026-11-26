@@ -183,7 +183,12 @@ public class SessionController implements AgentUi {
     }
     @Override public void onContent(String delta) {
         events.add(new EventList.Ev(EventList.Kind.CONTENT, delta, null));
-        if (delta != null && !delta.isEmpty()) activity("output");
+        if (delta != null && !delta.isEmpty()) {
+            activity("output");
+            // 每段增量都通知（在模型回调线程上，可能很密）：界面用它估算吐字速率，由监听方自己节流
+            java.util.function.Consumer<String> listener = outputDeltaListener;
+            if (listener != null) listener.accept(delta);
+        }
     }
     @Override public void onTaskCompletionTime(String line) { onSystem(line); }
     @Override public void onResponseEnd() {
@@ -233,6 +238,14 @@ public class SessionController implements AgentUi {
             Collections.synchronizedSet(new HashSet<String>());
 
     public void setActivityListener(java.util.function.Consumer<String> l) { this.activityListener = l; }
+
+    /** 最近一次对外通知的活动：切换会话时状态条据此恢复，不必等下一次活动变化 */
+    public String lastActivity() { return lastActivity; }
+
+    /** 每段正文增量回调（模型回调线程） */
+    private volatile java.util.function.Consumer<String> outputDeltaListener;
+
+    public void setOutputDeltaListener(java.util.function.Consumer<String> l) { this.outputDeltaListener = l; }
 
     /** 内核相位回调（AgentUi.onPhase）：verifying=完成度门禁核验中；children=等待后台子Agent返回；null=结束 */
     private volatile java.util.function.Consumer<String> phaseListener;

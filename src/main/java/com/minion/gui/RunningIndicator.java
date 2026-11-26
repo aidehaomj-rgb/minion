@@ -7,7 +7,11 @@ import javafx.animation.KeyFrame;
 import javafx.animation.KeyValue;
 import javafx.animation.Timeline;
 import javafx.scene.control.Label;
+
 import javafx.scene.layout.HBox;
+
+import javafx.scene.Group;
+import javafx.scene.shape.Rectangle;
 import javafx.scene.shape.SVGPath;
 import javafx.util.Duration;
 
@@ -27,7 +31,7 @@ public class RunningIndicator extends HBox {
         externalWait=waiting;
         if(!running)return;
         if(waiting){text.setText(EXTERNAL_WAIT_TEXT);if(rotateText!=null)rotateText.stop();}
-        else{text.setText(displayText(compressing,pickText(rnd)));startRotateText();}
+        else{refreshText();startRotateText();}
     }
 
     /** 轮换文案池（随机选择，允许连续相同） */
@@ -51,24 +55,126 @@ public class RunningIndicator extends HBox {
     private String retryBase;          // 进入重试态时冻结的基础文案；null = 非重试态
     private RetryProgress retryProgress; // 最近一次进度（挂起/恢复时重绘重试文案用）
 
+    // ===== 遥测（路线图 T03）：真实相位、秒表、吐字速率、顶部进度线 =====
+    /** 当前轮换文案（没有任何真实相位信号时才显示） */
+    private String rotatingText = ROTATING_TEXTS[0];
+    /** 内核相位：verifying / children / null */
+    private volatile String phase;
+    /** 回合活动：thinking / output / tool:<工具名> / children:<n> / idle / null */
+    private volatile String activity;
+    private final Label clock = new Label();
+    private final Label rate = new Label();
+    private long startedAt;
+    /** 速率采样 {时间毫秒, token}；onOutputDelta 在模型回调线程上调用，tick 在 FX 线程 */
+    private final Object rateLock = new Object();
+    private final java.util.ArrayDeque<long[]> samples = new java.util.ArrayDeque<long[]>();
+    private Timeline hud;   // 每秒：秒表、速率、流光位置
+    /** 顶部 2px 进度线：不参与布局，盖在首行顶上（流光在软件渲染管线下按 Motion 规约降级为静态线） */
+    private final Group line = new Group();
+    private final Rectangle lineBase = new Rectangle();
+    private final Rectangle lineGlow = new Rectangle(GLOW_WIDTH, LINE_HEIGHT);
+    private static final double LINE_HEIGHT = 2;
+    private static final double GLOW_WIDTH = 48;
+    private static final double GLOW_PERIOD_MS = 1800;
+
     public RunningIndicator() {
         getStyleClass().add("running-indicator");
         gear.setScaleX(0.7);
         gear.setScaleY(0.7);
         text.getStyleClass().add("running-indicator-text");
-        getChildren().addAll(gear, text);
+        clock.getStyleClass().add("running-indicator-meter");
+        rate.getStyleClass().add("running-indicator-meter");
+        clock.setText(HudState.stopwatch(0));
+        getChildren().addAll(gear, text, clock, rate);
+        buildLine();
         setVisible(false); // 初始隐藏（空闲）；位置由挂载方 StackPane 对齐决定
         // 可见性自洽：手动隐藏（弹窗遮挡等）时停动画防泄漏；恢复可见且运行中时重启动画
         visibleProperty().addListener((obs, ov, nv) -> {
             if (!nv) {
                 stopAnimations();
             } else if (running) {
-                text.setText(retryBase != null ? retryText(retryProgress, retryBase)
-                        : externalWait?EXTERNAL_WAIT_TEXT:displayText(compressing, pickText(rnd)));
+                refreshText();
                 startAnimations();
             }
         });
     }
+
+    private void buildLine() {
+        // 用图形而不是布局容器：这条线不参与布局，宽度变化时直接改矩形宽度，不依赖布局过程
+        lineBase.setWidth(getWidth());
+        lineBase.setHeight(LINE_HEIGHT);
+        lineBase.getStyleClass().add("running-indicator-line-base");
+        lineGlow.getStyleClass().add("running-indicator-line-glow");
+        lineGlow.setTranslateX(-GLOW_WIDTH);
+        Rectangle clip = new Rectangle(0, LINE_HEIGHT);
+        clip.widthProperty().bind(lineBase.widthProperty());
+        line.setClip(clip);
+        line.getChildren().addAll(lineBase, lineGlow);
+        // 不参与布局：手动盖在本组件顶上、横贯整个宽度
+        line.setManaged(false);
+        line.relocate(0, 0);
+        widthProperty().addListener((obs, ov, nv) -> lineBase.setWidth(nv.doubleValue()));
+        getChildren().add(line);
+    }
+
+    /** 当前该显示的相位：重试态 → 重试文案；否则优先真实信号，没有信号才回到轮换文案 */
+    private void refreshText() {
+        if (!running) return;
+        if (retryBase != null) {
+            text.setText(retryText(retryProgress, retryBase));
+        } else {
+            String real = HudState.text(externalWait, compressing, phase, activity);
+            text.setText(real != null ? real : displayText(compressing, rotatingText));
+        }
+    }
+
+    /** 回合活动变化（来自会话控制器，FX 线程）：thinking / output / tool:<工具名> / children:<n> / idle */
+    public void setActivity(String activity) {
+        this.activity = activity;
+        refreshText();
+    }
+
+    /** 内核相位（FX 线程）：verifying=完成度门禁核验，children=等待后台子Agent返回；null=结束 */
+    public void setPhase(String phase) {
+        this.phase = phase;
+        refreshText();
+    }
+
+    /** 模型输出了一段正文（模型回调线程上调用，可能很密）：只累加采样，不碰界面 */
+    public void onOutputDelta(String delta) {
+        if (delta == null || delta.isEmpty()) return;
+        int tokens = com.minion.core.context.TokenCounter.estimate(delta);
+        if (tokens <= 0) return;
+        long now = System.currentTimeMillis();
+        synchronized (rateLock) {
+            samples.addLast(new long[] {now, tokens});
+            while (!samples.isEmpty() && now - samples.peekFirst()[0] > HudState.RATE_WINDOW_MS) samples.pollFirst();
+        }
+    }
+
+    /** 每秒一次（FX 线程）：秒表走字、速率读数、流光位置 */
+    /** 每秒一次；包内可见供测试直接调用 */
+    void tick() {
+        clock.setText(HudState.stopwatch(System.currentTimeMillis() - startedAt));
+        long now = System.currentTimeMillis(), tokens = 0;
+        synchronized (rateLock) {
+            while (!samples.isEmpty() && now - samples.peekFirst()[0] > HudState.RATE_WINDOW_MS) samples.pollFirst();
+            for (long[] sample : samples) tokens += sample[1];
+        }
+        rate.setText(HudState.rate(tokens, HudState.RATE_WINDOW_MS));
+        rate.setVisible(!rate.getText().isEmpty());
+        if (!Motion.reduced()) {
+            double width = Math.max(GLOW_WIDTH, getWidth());
+            double progress = (now % (long) GLOW_PERIOD_MS) / GLOW_PERIOD_MS;
+            lineGlow.setTranslateX(-GLOW_WIDTH + progress * (width + GLOW_WIDTH));
+        }
+    }
+
+    Label textLabel() { return text; }
+
+    Label clockLabel() { return clock; }
+
+    Label rateLabel() { return rate; }
 
     /** 从轮换池随机取一个文案（纯静态可单测；允许连续相同，符合"随机"语义） */
     static String pickText(Random rnd) {
@@ -121,17 +227,34 @@ public class RunningIndicator extends HBox {
 
     /** 运行状态：false → 整体隐藏 + 停止全部动画（防泄漏）+ 复位压缩态；true → 显示 + 启动动画（收敛到可见性监听） */
     public void setRunning(boolean running) {
+        setRunning(running, running ? System.currentTimeMillis() : 0);
+    }
+
+    /** 同上，并指定本轮从何时开始：切换到一个已经在跑的会话时，秒表不能从 00:00 重新走 */
+    public void setRunning(boolean running, long sinceMillis) {
+        boolean wasRunning = this.running;
         this.running = running;
         if (!running) {
             externalWait = false;
             compressing = false;
             retryBase = null;
             retryProgress = null;
+            phase = null;
+            activity = null;
             stopAnimations();
+            synchronized (rateLock) { samples.clear(); }
+            rate.setText("");
+            clock.setText(HudState.stopwatch(0));
             setVisible(false);
             return;
         }
+        startedAt = sinceMillis > 0 ? sinceMillis : System.currentTimeMillis();
+        phase = null;   // 相位只在变化时通知：换了一个会话就不能沿用上一个会话的相位
         setVisible(true); // 触发 visibleProperty 监听：显示文案 + 启动动画
+        if (wasRunning && isVisible()) {   // 本来就在显示（切换会话）：监听不会触发，手动刷新
+            refreshText();
+            startAnimations();
+        }
     }
 
     /** 弹窗遮挡期间挂起：仅隐藏（visible 监听自动停动画），保留 running/compressing 状态 */
@@ -149,8 +272,7 @@ public class RunningIndicator extends HBox {
         if (retryBase != null) return; // 重试态：忽略压缩切换（压缩发生在请求前，理论不可达）
         this.compressing = compressing;
         if (!running) return;
-        if (externalWait) { text.setText(EXTERNAL_WAIT_TEXT); return; }
-        text.setText(displayText(compressing, pickText(rnd)));
+        refreshText();
         if (compressing) {
             if (rotateText != null) rotateText.stop();
         } else {
@@ -168,10 +290,10 @@ public class RunningIndicator extends HBox {
                 retryBase = pickText(rnd); // 首次进入：随机取一条基础文案并冻结
                 if (rotateText != null) rotateText.stop();
             }
-            text.setText(retryText(p, retryBase));
+            refreshText();
         } else {
             retryBase = null;
-            text.setText(displayText(compressing, pickText(rnd)));
+            refreshText();
             startRotateText();
         }
     }
@@ -189,13 +311,20 @@ public class RunningIndicator extends HBox {
             }
         }
         startRotateText();
+        // 遥测：每秒走一次秒表、速率与流光（只改属性，软件渲染下开销很小）
+        if (hud == null) {
+            hud = new Timeline(new KeyFrame(Duration.seconds(1), e -> tick()));
+            hud.setCycleCount(Animation.INDEFINITE);
+            hud.play();
+            tick();
+        }
     }
 
     private void startRotateText() {
         if(externalWait)return;
         if (compressing || rotateText != null && rotateText.getStatus() == Animation.Status.RUNNING) return;
         rotateText = new Timeline(new KeyFrame(Duration.millis(ROTATE_INTERVAL_MS),
-                e -> text.setText(displayText(compressing, pickText(rnd)))));
+                e -> { rotatingText = pickText(rnd); refreshText(); }));
         rotateText.setCycleCount(Animation.INDEFINITE);
         rotateText.play();
     }
@@ -204,5 +333,7 @@ public class RunningIndicator extends HBox {
     private void stopAnimations() {
         if (spin != null) { spin.stop(); spin = null; }
         if (rotateText != null) { rotateText.stop(); rotateText = null; }
+        if (hud != null) { hud.stop(); hud = null; }
+        lineGlow.setTranslateX(-GLOW_WIDTH);
     }
 }

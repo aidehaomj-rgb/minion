@@ -409,6 +409,16 @@ public class MainWindow {
                     }
                 });
             }
+            // 遥测条（路线图 T03）：相位与活动来自真实信号；正文增量在模型回调线程上只累加采样，每秒读一次
+            @Override public void onSessionActivity(SessionHandle h, String activity) {
+                Platform.runLater(() -> { if (chatView != null && chatView.handle() == h) runningIndicator.setActivity(activity); });
+            }
+            @Override public void onSessionPhase(SessionHandle h, String phase) {
+                Platform.runLater(() -> { if (chatView != null && chatView.handle() == h) runningIndicator.setPhase(phase); });
+            }
+            @Override public void onSessionOutputDelta(SessionHandle h, String delta) {
+                if (chatView != null && chatView.handle() == h) runningIndicator.onOutputDelta(delta);
+            }
             @Override public void onContextStatsChanged(SessionHandle h, int used, int max) {
                 if (inputView != null) inputView.onContextStats(h, used, max);
             }
@@ -468,7 +478,7 @@ public class MainWindow {
                         chatScroll.setVvalue(chatView.savedVvalue());
                         if (inputView != null) inputView.bindSession(h);
                         refreshSidebar(); // 激活即刷新该会话相对时间（不停留切换前旧值）
-                        runningIndicator.setRunning(h.running);
+                        syncRunningIndicator(h);
                     runningIndicator.setExternalWait(h.externalJob!=null); // 切会话：按新会话运行态刷新指示器
                         runningIndicator.setCompressing(false); // 切会话复位压缩态（压缩事件按会话隔离）
                         return;
@@ -508,7 +518,7 @@ public class MainWindow {
                     chatScroll.setContent(chatView.node());
                     if (inputView != null) inputView.bindSession(h);
                     refreshSidebar(); // 激活即刷新该会话相对时间（不停留切换前旧值）
-                    runningIndicator.setRunning(h.running);
+                    syncRunningIndicator(h);
                     runningIndicator.setExternalWait(h.externalJob!=null); // 切会话：按新会话运行态刷新指示器
                     runningIndicator.setCompressing(false); // 切会话复位压缩态（压缩事件按会话隔离）
                 });
@@ -802,6 +812,13 @@ public class MainWindow {
 
     /** 清空右侧面板：解绑事件流、回空白占位、解绑输入区（删除会话/切换工作空间后调用）。
      *  视图内容保留在缓存中（下次激活增量重放），不 clear 销毁——销毁由 viewCache 清理（删除/切空间）连带 GC。 */
+    /** 切到某个会话时让遥测条显示它的运行态：秒表接着这一轮已有的时间走，活动取控制器最近一次通知的值 */
+    private void syncRunningIndicator(SessionHandle h) {
+        long turn = h.session.taskState.turnStartedAt > 0 ? h.session.taskState.turnStartedAt : h.session.taskState.startedAt;
+        runningIndicator.setRunning(h.running, turn);
+        runningIndicator.setActivity(h.running ? h.controller.lastActivity() : null);
+    }
+
     private void clearChatPane() {
         if (chatView != null) chatView.bind(false); // 分离监听器（EventList 缓冲保留，视图缓存保留）
         chatView = null;

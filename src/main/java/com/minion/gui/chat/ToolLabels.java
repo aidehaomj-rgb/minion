@@ -11,7 +11,7 @@ import java.util.Locale;
  * 那个对象——读取的是哪个文件、搜的是什么、执行的是哪条命令。完整入参/出参仍在展开后才显示。
  * 认不出参数或 JSON 损坏时退回到只有动作，绝不抛异常。
  */
-final class ToolLabels {
+public final class ToolLabels {
     /** 对象名最多显示这么多字符 */
     static final int TARGET_MAX = 48;
     static final int COMMAND_MAX = 60;
@@ -19,7 +19,8 @@ final class ToolLabels {
     private ToolLabels() { }
 
     /** 动作：认不出的工具原样返回工具名 */
-    static String verb(String name) {
+    /** 动作：认不出的工具原样返回工具名 */
+    public static String verb(String name) {
         if (name == null) return "调用工具";
         switch (name.toLowerCase(Locale.ROOT)) {
             case "read": return "读取";

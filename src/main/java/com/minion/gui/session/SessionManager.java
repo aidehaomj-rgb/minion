@@ -111,6 +111,8 @@ public class SessionManager {
         default void onSessionActivity(SessionHandle h, String activity) { }
         /** 内核相位（verifying=完成度门禁核验，children=等待后台子Agent返回；null=结束） */
         default void onSessionPhase(SessionHandle h, String phase) { }
+        /** 模型输出了一段正文（模型回调线程，可能很密；界面用它估算吐字速率） */
+        default void onSessionOutputDelta(SessionHandle h, String delta) { }
         /** 上下文统计变化（used/max 估算 token；GUI 环形进度圈，仅当前激活会话显示） */
         default void onContextStatsChanged(SessionHandle h, int used, int max) { }
         /** 会话生成了报告等工作区文件。 */
@@ -417,6 +419,9 @@ public class SessionManager {
     private void notifyPhase(SessionHandle h, String phase) {
         for (Listener l : listeners) l.onSessionPhase(h, phase);
     }
+    private void notifyOutputDelta(SessionHandle h, String delta) {
+        for (Listener l : listeners) l.onSessionOutputDelta(h, delta);
+    }
     private void notifyContextStats(SessionHandle h, int used, int max) {
         for (Listener l : listeners) l.onContextStatsChanged(h, used, max);
     }
@@ -559,6 +564,7 @@ public class SessionManager {
         // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
         controller.setActivityListener(activity->notifyActivity(h,activity));
         controller.setPhaseListener(phase->notifyPhase(h,phase));
+        controller.setOutputDeltaListener(delta->notifyOutputDelta(h,delta));
 
         registerConnectedMcpTools(h); // 兜底：恢复会话也带 MCP 工具（连接已完成场景）
         if (restored150k) persist(h);
@@ -985,6 +991,7 @@ public class SessionManager {
         // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
         controller.setActivityListener(activity->notifyActivity(h,activity));
         controller.setPhaseListener(phase->notifyPhase(h,phase));
+        controller.setOutputDeltaListener(delta->notifyOutputDelta(h,delta));
         ctx.sessions.add(h);
         synchronized(ctx.order){if (!ctx.order.isEmpty()) {
             ctx.order.add(0, h.id);
