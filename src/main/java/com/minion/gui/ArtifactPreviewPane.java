@@ -51,6 +51,8 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private final MenuButton more=new MenuButton("⋯");
     private final MenuItem find=new MenuItem("查找文本…");
     private final Menu historyMenu=new Menu("历史版本");
+    /** 最近一个内部快照与当前文件的文本对照（路线图 T08）；没有快照时置灰 */
+    private final MenuItem comparePrevious=new MenuItem("与上一版本比较");
     private final TabPane tabs=new TabPane();
     private final VBox body=new VBox(13);
     private final ScrollPane scroll=new ScrollPane(body);
@@ -136,7 +138,15 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         MenuItem copyPath=new MenuItem("复制完整路径");copyPath.setOnAction(e->{if(current!=null){ClipboardContent c=new ClipboardContent();c.putString(current.toString());Clipboard.getSystemClipboard().setContent(c);}});
         MenuItem save=new MenuItem("另存为…");save.setOnAction(e->{if(current!=null)links.saveAs(current);});
         more.setAccessibleText("更多文件操作");more.setTooltip(new Tooltip("刷新、打开文件位置、复制或另存为"));
-        more.getItems().addAll(find,refresh,location,copy,copyPath,save,new SeparatorMenuItem(),historyMenu,follow);
+        more.getItems().addAll(find,refresh,location,copy,copyPath,save,new SeparatorMenuItem(),historyMenu,comparePrevious,follow);
+        comparePrevious.setOnAction(e->{
+            GeneratedArtifact item=artifacts.get(current);
+            if(item==null||item.history==null||item.history.isEmpty()||current==null)return;
+            GeneratedArtifact.Version previous=item.history.get(item.history.size()-1);
+            if(previous==null||previous.snapshotPath==null)return;
+            com.minion.gui.DiffDialog.showFiles(getScene().getWindow(),"与上一版本比较",
+                    "历史版本 v"+(previous.revision==null?"?":previous.revision),"当前版本",java.nio.file.Paths.get(previous.snapshotPath),current,null,null);
+        });
         more.showingProperty().addListener((o,a,b)->{if(b){updateHistoryMenu();refresh.setDisable(current==null);location.setDisable(current==null);copyPath.setDisable(current==null);
             copy.setDisable(loaded==null||previewText().isEmpty());save.setDisable(current==null);}});
         focus.getStyleClass().add("artifact-icon-button");focus.setAccessibleText("放大或还原右侧工作区");focus.setTooltip(new Tooltip("放大工作区 / 还原分栏"));
@@ -290,7 +300,13 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         int count=item==null||item.history==null?0:item.history.size();
         historyMenu.setText(count==0?"历史版本":"历史版本 ("+count+")");
         historyMenu.setDisable(count==0);
+        comparePrevious.setDisable(true);comparePrevious.setText("与上一版本比较");
         if(count==0)return;
+        // 路线图 T08：最近一个内部快照 → 当前文件的文本对照（只读，二进制文件在弹窗里说明不做对照）
+        GeneratedArtifact.Version previous=item.history.get(item.history.size()-1);
+        boolean comparable=previous!=null&&previous.snapshotPath!=null&&current!=null;
+        comparePrevious.setDisable(!comparable);
+        comparePrevious.setText(comparable?"与上一版本比较（v"+(previous.revision==null?"?":previous.revision)+"）":"与上一版本比较");
         for(int i=item.history.size()-1;i>=0;i--){
             GeneratedArtifact.Version version=item.history.get(i);
             if(version==null||version.snapshotPath==null)continue;

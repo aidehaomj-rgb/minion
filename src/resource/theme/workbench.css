@@ -1868,3 +1868,28 @@
 .minion-workbench .unified-topbar .conversation-tabs .tab { -fx-padding: 1 10; -fx-background-radius: 12; -fx-border-width: 0; }
 .minion-workbench .unified-topbar .conversation-tabs .tab:selected { -fx-background-color: -wb-select; -fx-border-width: 0; }
 .minion-workbench .unified-topbar .conversation-tabs .tab-label { -fx-font-size: 12px; -fx-padding: 0 2 1 2; }
+
+/* ===== 统一差异视图与对照弹窗（路线图 T08）：删除行危险色底、新增行成功色底，行内变化用更亮的字色；底色全部不透明 ===== */
+.minion-workbench .diff-view {
+    -fx-background-color: -wb-code-bg; -fx-background-radius: 6;
+    -fx-border-color: -wb-code-border; -fx-border-radius: 6; -fx-padding: 6 0 0 0;
+}
+.minion-workbench .diff-summary { -fx-text-fill: -wb-secondary; -fx-font-size: 12px; -fx-padding: 0 0 0 8; }
+.minion-workbench .diff-note { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .diff-list { -fx-background-color: transparent; -fx-border-color: transparent; -fx-border-width: 0; -fx-padding: 0; }
+.minion-workbench .diff-list .list-cell { -fx-background-color: transparent; -fx-padding: 0; -fx-border-width: 0; }
+.minion-workbench .diff-list .list-cell:filled:hover { -fx-background-color: -wb-hover; }
+.minion-workbench .diff-list .list-cell:filled:selected { -fx-background-color: transparent; }
+.minion-workbench .diff-list .list-cell.diff-row-del { -fx-background-color: -wb-danger-bg; }
+.minion-workbench .diff-list .list-cell.diff-row-ins { -fx-background-color: -wb-success-bg; }
+.minion-workbench .diff-list .list-cell.diff-row-skip { -fx-background-color: -wb-code-header; }
+.minion-workbench .diff-no { -fx-text-fill: -wb-muted; -fx-font-family: "Consolas"; -fx-font-size: 12px; }
+.minion-workbench .diff-mark { -fx-text-fill: -wb-secondary; -fx-font-family: "Consolas"; -fx-font-size: 12px; -fx-font-weight: bold; }
+.minion-workbench .diff-text .diff-line { -fx-fill: -wb-code-fg; -fx-font-family: "Consolas"; -fx-font-size: 12px; }
+.minion-workbench .diff-text .diff-change-del { -fx-fill: -wb-danger; -fx-font-weight: bold; }
+.minion-workbench .diff-text .diff-change-ins { -fx-fill: -wb-success; -fx-font-weight: bold; }
+.minion-workbench .diff-skip { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 2 0 2 0; }
+.minion-workbench .diff-dialog-title { -fx-text-fill: -wb-ink; -fx-font-size: 16px; -fx-font-weight: bold; }
+.minion-workbench .diff-dialog-names { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; }
+.minion-workbench .diff-dialog-note { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .diff-dialog-status { -fx-text-fill: -wb-muted; }

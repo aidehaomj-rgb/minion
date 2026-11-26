@@ -159,7 +159,11 @@ public final class TaskDashboard {
                     manager.background(()->{try{
                         final com.minion.core.agent.OutputMerge.Plan plan=merger.inspect(c,file,dest);
                         Platform.runLater(()->{if(handle.deleted||!stage.isShowing()||request!=previewRequest[0]||revision!=handle.session.taskState.revision())return;mergePlan[0]=plan;mergeChild[0]=c.id;previewRevision[0]=revision;
-                            Alert view=new Alert(Alert.AlertType.INFORMATION);view.initOwner(stage);Theme.style(view);view.setHeaderText("合并预览（哈希与有限文字预览）");TextArea output=area();output.setText(plan.preview);output.setPrefSize(700,450);view.getDialogPane().setContent(output);view.show();});
+                            // 路线图 T08：合并会把源文件内容写到目标，对照“目标当前内容 → 源文件”；哈希与说明放在弹窗备注里
+                            com.minion.gui.DiffDialog.show(stage,"合并预览（合并后仍需主任务联合验证回执）",
+                                    "目标："+plan.target,"合并后（源文件）："+plan.source,
+                                    ()->java.nio.file.Files.isRegularFile(plan.target)?java.nio.file.Files.readAllBytes(plan.target):new byte[0],
+                                    ()->java.nio.file.Files.readAllBytes(plan.source),plan.preview,null);});
                     }catch(Exception ex){Platform.runLater(()->feedback.setText("预览失败："+ex.getMessage()));}});
 
                 }),button("合并已预览产物",()->{

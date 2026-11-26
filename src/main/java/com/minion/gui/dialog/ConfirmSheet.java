@@ -130,17 +130,21 @@ public class ConfirmSheet {
         content.setPadding(new Insets(8, 14, 8, 14));
         content.getChildren().addAll(body, source, risk);
 
-        // Write/Edit 自绘对照（数据展示；路径 + 旧/新文本块，各限 6 行可见）
+        // Write/Edit 对照（数据展示；路径 + 统一差异，新旧都有时一眼看出改了哪几行）
         if (ex.diffNew != null || ex.diffOld != null) {
             Label path = new Label("[文件] " + (ex.diffPath == null ? "?" : ex.diffPath));
             path.getStyleClass().add("sheet-meta");
             content.getChildren().add(path);
-            if (ex.diffOld != null && !ex.diffOld.isEmpty()) {
+            boolean hasOld = ex.diffOld != null && !ex.diffOld.isEmpty();
+            boolean hasNew = ex.diffNew != null;
+            if (hasOld && hasNew) {
+                // 路线图 T08：新旧内容都有时用统一差异视图代替上下两个文本块（卡片高度有限，最多露出 7 行）
+                content.getChildren().add(new com.minion.gui.artifact.UnifiedDiffView(ex.diffOld, ex.diffNew, 7));
+            } else if (hasOld) {
                 TextArea old = new TextArea(ex.diffOld);
                 styleDiffArea(old, "旧内容（-）");
                 content.getChildren().add(old);
-            }
-            if (ex.diffNew != null) {
+            } else if (hasNew) {
                 TextArea fresh = new TextArea(ex.diffNew);
                 styleDiffArea(fresh, "新内容（+）");
                 content.getChildren().add(fresh);
