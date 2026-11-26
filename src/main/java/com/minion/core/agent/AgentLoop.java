@@ -656,12 +656,20 @@ public class AgentLoop {
     // 僵尸记录还会挡住结构化派发（“旧同步worker仍在执行”）。现在由有界后台池真正执行 executeChild，
     // 返回结果在下一轮安全检查点注入主对话（不插在 tool_calls 与 tool 结果之间）。
 
-    /** 后台并发上限（与协调队列一致；8GB Win7 目标机有界并发） */
-    static final int BACKGROUND_CHILD_CONCURRENCY = 2;
+    /** 后台池同时执行的上限：与协调队列共用 agent.childConcurrency（J2，默认 4，夹 1..16）。
+     *  此前这里写死 2——只读调查走后台入口时只能两路并行，与结构化派发的并行度对不上（纯函数，可单测） */
+    static int backgroundConcurrency(int configured) {
+        return Math.max(1, Math.min(16, configured));
+    }
     /** 未结束后台子任务上限（排队+运行）；超过即拒绝本次派发，不无限堆积 */
     static final int BACKGROUND_CHILD_MAX_PENDING = 16;
     /** 后台子任务默认最长执行时间（毫秒）；超时中断子 agent，按失败/中断收尾 */
     static final long BACKGROUND_CHILD_DEFAULT_TIMEOUT_MS = 600_000L;
+
+    /** 界面遥测用的回合相位（AgentUi.onPhase）：完成度门禁核验中 */
+    static final String PHASE_VERIFYING = "verifying";
+    /** 界面遥测用的回合相位：等待后台子Agent返回 */
+    static final String PHASE_CHILDREN = "children";
 
     /** 一个后台子任务的执行状态（登记即入表；结束后出表） */
     static final class BackgroundChild {
@@ -732,13 +740,14 @@ public class AgentLoop {
         return true;
     }
 
-    /** 启动可执行的后台子任务：总数≤2；写入型（worker）没有写范围隔离，同时≤1 */
+    /** 启动可执行的后台子任务：总数不超过并行度配置；写入型（worker）没有写范围隔离，同时≤1 */
     private void pumpBackgroundChildren() {
         synchronized (backgroundLock) {
             if (backgroundClosed) return;
+            int slots = backgroundConcurrency(childConcurrency);
             for (java.util.Iterator<BackgroundChild> it = backgroundQueue.iterator(); it.hasNext();) {
                 BackgroundChild job = it.next();
-                if (backgroundRunning >= BACKGROUND_CHILD_CONCURRENCY) break;
+                if (backgroundRunning >= slots) break;
                 boolean worker = "worker".equals(job.mode);
                 if (worker && backgroundWorkersRunning > 0) continue;
                 it.remove();
@@ -2768,10 +2777,12 @@ public class AgentLoop {
                     // （用户可随时中断；每个子任务另有超时看门狗兜底）
                     if (backgroundChildrenBusy()) {
                         ui.onWarning("后台子Agent仍在执行，等待其返回…");
+                        ui.onPhase(PHASE_CHILDREN);   // 仅界面遥测：等待后台子Agent返回
                         while (!interrupted && backgroundChildrenBusy()) {
                             try { Thread.sleep(200); }
                             catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
                         }
+                        ui.onPhase(null);
                         if (interrupted || Thread.currentThread().isInterrupted()) break;
                         drainControlNotices();
                         lengthContinuationHint = "[系统等待] 后台子Agent已全部返回，结果已附在对话里。"
@@ -3131,7 +3142,7 @@ public class AgentLoop {
                                 executed.name,executed.arguments,result,StopGate.mutationEvidence(executed.name,receiptArgs));
                         receipt.revision=owner.revision;
                         if(owner.current(this)){stopReceipts.add(receipt);stopProgress.observe(receipt);}
-                        ui.onToolResult(calls.get(i).name, result);
+                        ui.onToolResult(calls.get(i).id, calls.get(i).name, result);
                         if (result.ok && result.images != null && !result.images.isEmpty()) {
                             imageContexts.add("AskUserQuestion".equals(executed.name)
                                     ? com.minion.core.tools.AskUserQuestionTool.answerImageContext(executed.id, result)
@@ -3932,7 +3943,7 @@ public class AgentLoop {
                     return result;
                 }
             }
-            ui.onToolCall(call.name, args);
+            ui.onToolCall(call.id, call.name, args);
             if(!owner.current(this)) {
                 if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
                 return ToolResult.errorWithoutSideEffects("任务归属已改变，确认后的工具未执行");
@@ -4074,9 +4085,10 @@ public class AgentLoop {
     }
 
     private StopGate.Decision evaluateStop(StopGate.Snapshot snapshot) {
+        ui.onPhase(PHASE_VERIFYING);   // 仅界面遥测：完成度门禁核验中
         try(com.minion.core.llm.PhaseTimings.Span span=phaseTimings.begin(com.minion.core.llm.PhaseTimings.Phase.FINAL_VERIFICATION)) {
             return StopGate.evaluate(llm,snapshot,session.usage::record,()->interrupted||Thread.currentThread().isInterrupted());
-        }
+        } finally { ui.onPhase(null); }
     }
     private synchronized void notifyCompressing(boolean active) {
         if(active)compressionStartedNanos=System.nanoTime();

@@ -107,6 +107,10 @@ public class SessionManager {
         default void onCompressingChanged(SessionHandle h, boolean compressing) { }
         /** 429 长重试进度（attempt ≥ 1 进入/更新；0 退出；仅当前激活会话时 GUI 显示） */
         default void onRetryProgress(SessionHandle h, RetryProgress p) { }
+        /** 回合活动变化（thinking/output/tool:<工具名>/idle/children:<n>；仅当前激活会话时显示） */
+        default void onSessionActivity(SessionHandle h, String activity) { }
+        /** 内核相位（verifying=完成度门禁核验，children=等待后台子Agent返回；null=结束） */
+        default void onSessionPhase(SessionHandle h, String phase) { }
         /** 上下文统计变化（used/max 估算 token；GUI 环形进度圈，仅当前激活会话显示） */
         default void onContextStatsChanged(SessionHandle h, int used, int max) { }
         /** 会话生成了报告等工作区文件。 */
@@ -407,6 +411,12 @@ public class SessionManager {
     private void notifyRetryProgress(SessionHandle h, RetryProgress p) {
         for (Listener l : listeners) l.onRetryProgress(h, p);
     }
+    private void notifyActivity(SessionHandle h, String activity) {
+        for (Listener l : listeners) l.onSessionActivity(h, activity);
+    }
+    private void notifyPhase(SessionHandle h, String phase) {
+        for (Listener l : listeners) l.onSessionPhase(h, phase);
+    }
     private void notifyContextStats(SessionHandle h, int used, int max) {
         for (Listener l : listeners) l.onContextStatsChanged(h, used, max);
     }
@@ -546,6 +556,9 @@ public class SessionManager {
             @Override public void accept(String path) { notifyArtifactCreated(h, path); }
         });
         controller.setSteeringReceiptListener(receipt->notifySteeringReceiptChanged(h,receipt));
+        // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
+        controller.setActivityListener(activity->notifyActivity(h,activity));
+        controller.setPhaseListener(phase->notifyPhase(h,phase));
 
         registerConnectedMcpTools(h); // 兜底：恢复会话也带 MCP 工具（连接已完成场景）
         if (restored150k) persist(h);
@@ -969,6 +982,9 @@ public class SessionManager {
             @Override public void accept(String path) { notifyArtifactCreated(h, path); }
         });
         controller.setSteeringReceiptListener(receipt->notifySteeringReceiptChanged(h,receipt));
+        // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
+        controller.setActivityListener(activity->notifyActivity(h,activity));
+        controller.setPhaseListener(phase->notifyPhase(h,phase));
         ctx.sessions.add(h);
         synchronized(ctx.order){if (!ctx.order.isEmpty()) {
             ctx.order.add(0, h.id);

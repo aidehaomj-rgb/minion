@@ -103,6 +103,7 @@ public class SessionController implements AgentUi {
      * 未匹配的回执只补一条 GUI 行（包括尚未插入的引导），不重发模型，也不触发运行时 listener。
      */
     public synchronized void replayHistory(List<Message> messages, List<SteeringReceipt> receipts) {
+        synchronized (runningChildIds) { runningChildIds.clear(); }
         Map<String, SteeringReceipt> byId = new LinkedHashMap<String, SteeringReceipt>();
         if (receipts != null) for (SteeringReceipt receipt : receipts) {
             if (!validReceipt(receipt)) continue;
@@ -124,10 +125,14 @@ public class SessionController implements AgentUi {
                     }
                     continue;
                 }
-                // 带图消息事件文本拼图片占位（聊天区不渲染图片本体）
+                // 带图消息事件文本拼图片占位（聊天区不渲染图片本体）。
+                // 内核控制消息（技能激活提示、后台子Agent返回通知等）不是用户输入：打标记，由视图决定怎么展示
+                boolean control = m.origin == Message.Origin.TASK_CONTROL
+                        || m.origin == Message.Origin.HISTORY_RECALL;
                 events.add(new EventList.Ev(m.supplement
                         ? EventList.Kind.USER_SUPPLEMENT : EventList.Kind.USER_MESSAGE,
-                        ImagePart.displayText(m.images, m.content), null));
+                        ImagePart.displayText(m.images, m.content), null, null, null,
+                        System.currentTimeMillis(), control));
             } else if (m.role == Message.Role.ASSISTANT) {
                 if (m.reasoningContent != null && !m.reasoningContent.isEmpty()) {
                     events.add(new EventList.Ev(EventList.Kind.THINKING, m.reasoningContent, null));
@@ -144,7 +149,7 @@ public class SessionController implements AgentUi {
                     for (ToolCall tc : m.toolCalls) {
                         if (tc == null || hiddenControlTool(tc.name)) continue;
                         events.add(new EventList.Ev(EventList.Kind.TOOL_CALL, tc.name,
-                                tc.arguments == null ? "{}" : tc.arguments));
+                                tc.arguments == null ? "{}" : tc.arguments, null, tc.id));
                     }
                 }
             } else if (m.role == Message.Role.TOOL && m.name != null) {
@@ -158,9 +163,9 @@ public class SessionController implements AgentUi {
                     events.add(new EventList.Ev(EventList.Kind.USER_SUPPLEMENT,
                             AskUserQuestionTool.answerForDisplay(m.content), null));
                 }
-                // 历史 TOOL 消息无成败标记（只存 output），统一按成功态重演，携带完整输出
+                // 历史 TOOL 消息无成败标记（只存 output），统一按成功态重演，携带完整输出；调用 ID 原样带回
                 String out = (m.content == null || m.content.trim().isEmpty()) ? "ok" : "ok\n" + m.content;
-                events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, m.name, out));
+                events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, m.name, out, null, m.toolCallId));
             }
         }
         for (SteeringReceipt receipt : byId.values()) {
@@ -169,35 +174,89 @@ public class SessionController implements AgentUi {
     }
 
     @Override public void onUserMessage(String text) {
+        runningChildIds.clear();   // 新一轮开始：上一轮遗留的计数作废
         events.add(new EventList.Ev(EventList.Kind.USER_MESSAGE, text, null));
     }
     @Override public void onThinking(String delta) {
         events.add(new EventList.Ev(EventList.Kind.THINKING, delta, null));
+        if (delta != null && !delta.isEmpty()) activity("thinking");
     }
     @Override public void onContent(String delta) {
         events.add(new EventList.Ev(EventList.Kind.CONTENT, delta, null));
+        if (delta != null && !delta.isEmpty()) activity("output");
     }
     @Override public void onTaskCompletionTime(String line) { onSystem(line); }
     @Override public void onResponseEnd() {
         events.add(new EventList.Ev(EventList.Kind.RESPONSE_END, null, null));
+        activity("idle");
     }
     @Override public void onToolCall(String name, JsonObject args) {
         if (hiddenControlTool(name)) return;
         events.add(new EventList.Ev(EventList.Kind.TOOL_CALL, name,
                 args == null ? "{}" : args.toString()));
     }
-    @Override public void onToolResult(String name, ToolResult result) {
+    @Override public void onToolCall(String callId, String name, JsonObject args) {
         if (hiddenControlTool(name)) return;
+        events.add(new EventList.Ev(EventList.Kind.TOOL_CALL, name,
+                args == null ? "{}" : args.toString(), null, callId));
+        activity("tool:" + name);
+    }
+    @Override public void onToolResult(String name, ToolResult result) {
+        onToolResult(null, name, result);
+    }
+    @Override public void onToolResult(String callId, String name, ToolResult result) {
+        if (hiddenControlTool(name)) return;
+        String data;
         if (result == null) {
-            events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, name, "ok"));
+            data = "ok";
         } else if (result.ok) {
             // "ok" 前缀保持 ChatView 现有 ok 判断兼容；换行后接完整输出（可能为空串）
-            events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, name,
-                    "ok\n" + (result.output == null ? "" : result.output)));
+            data = "ok\n" + (result.output == null ? "" : result.output);
         } else {
-            events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, name,
-                    "error:" + (result.output == null ? "" : result.output)));
+            data = "error:" + (result.output == null ? "" : result.output);
         }
+        events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, name, data, null, callId));
+        activity("idle");
+    }
+
+    // ==================== 界面遥测：回合活动与相位（只供显示，不参与任何判定） ====================
+
+    /** 回合活动回调：thinking=思考增量；output=正文增量；tool:<工具名>=工具执行中；idle=工具已返回；
+     *  children:<n>=有 n 个子Agent在跑（优先于主 agent 的工具/思考）。SessionManager 注入。 */
+    private volatile java.util.function.Consumer<String> activityListener;
+    /** 最近一次对外通知的活动（只在变化时通知：流式增量很密，界面不需要每个增量都刷新） */
+    private volatile String lastActivity;
+    /** 主 agent 当前活动；children 为空时直接对外显示 */
+    private volatile String mainActivity = "idle";
+    /** 在跑的子Agent ID：来自带 ID 的 START/DONE 子事件，新用户消息到达时清空 */
+    private final Set<String> runningChildIds =
+            Collections.synchronizedSet(new HashSet<String>());
+
+    public void setActivityListener(java.util.function.Consumer<String> l) { this.activityListener = l; }
+
+    /** 内核相位回调（AgentUi.onPhase）：verifying=完成度门禁核验中；children=等待后台子Agent返回；null=结束 */
+    private volatile java.util.function.Consumer<String> phaseListener;
+
+    public void setPhaseListener(java.util.function.Consumer<String> l) { this.phaseListener = l; }
+
+    @Override public void onPhase(String phase) {
+        java.util.function.Consumer<String> listener = phaseListener;
+        if (listener != null) listener.accept(phase);
+    }
+
+    private void activity(String next) {
+        mainActivity = next == null ? "idle" : next;
+        publishActivity();
+    }
+
+    private void publishActivity() {
+        int children;
+        synchronized (runningChildIds) { children = runningChildIds.size(); }
+        String next = children > 0 ? "children:" + children : mainActivity;
+        if (java.util.Objects.equals(next, lastActivity)) return;
+        lastActivity = next;
+        java.util.function.Consumer<String> listener = activityListener;
+        if (listener != null) listener.accept(next);
     }
 
     /** Internal orchestration remains durable in task/event storage but does not pollute chat. */
@@ -217,6 +276,12 @@ public class SessionController implements AgentUi {
         else if ("DONE".equals(kind)) type=EventList.Kind.SUB_AGENT_DONE;
         else type=EventList.Kind.valueOf(kind);
         events.add(new EventList.Ev(type,text,data,id));
+        if (id != null && ("START".equals(kind) || "DONE".equals(kind))) {
+            synchronized (runningChildIds) {
+                if ("START".equals(kind)) runningChildIds.add(id); else runningChildIds.remove(id);
+            }
+            publishActivity();
+        }
     }
     @Override public void onSubAgentDelta(String delta) {
         events.add(new EventList.Ev(EventList.Kind.SUB_AGENT_DELTA, delta, null));

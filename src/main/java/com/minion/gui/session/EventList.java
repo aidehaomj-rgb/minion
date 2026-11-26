@@ -25,15 +25,32 @@ public class EventList {
         public final String text;
         public final Object data;
         public final String subAgentId;
+        /** 工具调用的稳定 ID：TOOL_CALL 与它的 TOOL_RESULT 相同（主 agent 只读并行批次可能乱序返回）；
+         *  旧事件与不带 ID 的来源为 null。 */
+        public final String toolCallId;
+        /** 事件到达时间（毫秒）：计算工具耗时与执行过程总时长用；重放历史时取重放时刻 */
+        public final long at;
+        /** true=内核控制消息（技能激活提示、后台子Agent返回通知等），不是用户输入；重放历史时标记 */
+        public final boolean control;
 
         public Ev(Kind kind, String text, Object data) {
-            this(kind,text,data,null);
+            this(kind, text, data, null);
         }
         public Ev(Kind kind, String text, Object data, String subAgentId) {
+            this(kind, text, data, subAgentId, null);
+        }
+        public Ev(Kind kind, String text, Object data, String subAgentId, String toolCallId) {
+            this(kind, text, data, subAgentId, toolCallId, System.currentTimeMillis(), false);
+        }
+        public Ev(Kind kind, String text, Object data, String subAgentId, String toolCallId,
+                 long at, boolean control) {
             this.kind = kind;
             this.text = text;
             this.data = data;
             this.subAgentId = subAgentId;
+            this.toolCallId = toolCallId;
+            this.at = at;
+            this.control = control;
         }
     }
 

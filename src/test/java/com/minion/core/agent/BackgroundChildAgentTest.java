@@ -159,6 +159,8 @@ public class BackgroundChildAgentTest {
         final AgentLoop loop;
 
         final List<String> childUiEvents = Collections.synchronizedList(new ArrayList<String>());
+        /** 内核相位通知（AgentUi.onPhase；null 记成 "null"），验证遥测相位成对发出 */
+        final List<String> phases = Collections.synchronizedList(new ArrayList<String>());
 
         Rig(TemporaryFolder tmp) {
             ToolRegistry registry = new ToolRegistry();
@@ -176,6 +178,7 @@ public class BackgroundChildAgentTest {
                         public void onChildEvent(String id, String kind, String text, Object data) {
                             childUiEvents.add(id + ":" + kind + ":" + (text == null ? "" : text));
                         }
+                        @Override public void onPhase(String phase) { phases.add(String.valueOf(phase)); }
                     }, null, ws, Session.create(tmp.getRoot().getPath(), "test-model"));
             main.loop = loop;
             main.peer.stopKind = "task";
@@ -326,6 +329,34 @@ public class BackgroundChildAgentTest {
             assertEquals("复核后应记为 reviewed", "reviewed", c.status);
         }
         assertTrue("复核后回合应正常完成", r.loop.lastTurnSucceeded());
+    }
+
+    /** 并行度与协调队列共用配置（agent.childConcurrency 默认 4）：四个只读后台子 agent 默认就能同时在跑；
+     *  等待它们返回期间内核发出 children 相位，等待结束即复位 */
+    @Test public void backgroundPoolFollowsTheConfiguredConcurrency() throws Exception {
+        Rig r = newRig();
+        r.child.rendezvous = new CyclicBarrier(4);   // 四个子 agent 必须同时在途才能会合
+        r.childReplies((id, script) -> script.addTurn("子任务完成。" + AgentLoop.TASK_COMPLETE_MARKER));
+        for (String name : new String[]{"A", "B", "C", "D"}) r.dispatch("调研模块 " + name, ",\"mode\":\"explore\"");
+        r.main.text("等待四个子任务");
+        r.reviewAllPending();
+        r.main.text("全部完成。" + AgentLoop.TASK_COMPLETE_MARKER);
+        r.loop.runUserTurn("并行调研");
+
+        assertEquals("默认并行度下四个只读子 agent 应同时在跑，实际并发峰值 " + r.child.maxActive.get() + r.diagnose(),
+                4, r.child.maxActive.get());
+        assertEquals("四个子 agent 各应只发 1 次模型请求" + r.diagnose(), 4, r.child.requests.get());
+        assertEquals(4, r.children().size());
+        int waiting = r.phases.indexOf("children");
+        assertTrue("等待后台子Agent期间应发出相位提示: " + r.phases, waiting >= 0);
+        assertEquals("等待结束后相位应复位: " + r.phases, "null", r.phases.get(waiting + 1));
+    }
+
+    @Test public void backgroundConcurrencyIsClampedToTheSameRangeAsTheCoordinationQueue() {
+        assertEquals(1, AgentLoop.backgroundConcurrency(0));
+        assertEquals(1, AgentLoop.backgroundConcurrency(-3));
+        assertEquals(4, AgentLoop.backgroundConcurrency(4));
+        assertEquals(16, AgentLoop.backgroundConcurrency(99));
     }
 
     /** 写入型后台子 agent 没有写范围隔离：彼此串行，执行期间主任务不得写入，返回后恢复 */
