@@ -160,7 +160,8 @@ public class CommandPaletteFxTest {
             palette.show(sample());
             assertFalse("字符键、退格等归输入框", palette.handle(key(KeyCode.A)));
             assertFalse(palette.handle(key(KeyCode.BACK_SPACE)));
-            assertFalse(palette.handle(key(KeyCode.TAB)));
+            assertTrue("Tab 被面板接住：焦点不落到遮罩后面的控件上", palette.handle(key(KeyCode.TAB)));
+            assertTrue(palette.isShowing());
             List<Item> many = new ArrayList<Item>();
             for (int i = 0; i < 20; i++) many.add(new Item("会话", "会话" + i, null, () -> { }));
             palette.show(many);

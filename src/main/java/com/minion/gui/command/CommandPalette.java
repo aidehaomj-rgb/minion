@@ -100,11 +100,15 @@ public final class CommandPalette {
         if (onHidden != null) onHidden.run();
     }
 
-    /** 面板打开期间的按键：上下键、回车、Esc 归面板；返回 true 表示已处理（宿主负责 consume） */
+    /** 面板打开期间的按键：上下键、回车、Esc 归面板，Tab 不把焦点放走；返回 true 表示已处理（宿主负责 consume） */
     public boolean handle(KeyEvent e) {
         if (!showing) return false;
         if (e.getCode() == KeyCode.ESCAPE) {
             hide();
+            return true;
+        }
+        if (e.getCode() == KeyCode.TAB) {
+            input.requestFocus();   // 焦点留在搜索框，不然会落到遮罩后面的控件上
             return true;
         }
         if (e.getCode() == KeyCode.DOWN) {
