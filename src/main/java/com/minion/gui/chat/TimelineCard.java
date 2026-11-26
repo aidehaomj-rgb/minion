@@ -122,13 +122,28 @@ final class TimelineCard extends HBox implements BlockView {
         return new NoteStepRow((NoteStep) step);
     }
 
-    /** 摘要行文案（纯函数，可单测） */
+    /** 耗时不足这个值不显示：重放历史时事件时间戳是重放时刻，算出来的耗时没有意义 */
+    static final long MIN_DURATION_MS = 1000L;
+    /** 单步工具耗时不足这个值不显示（同理：重放时相邻事件的时间差只是重放本身的开销） */
+    static final long STEP_MIN_DURATION_MS = 50L;
+
+    /** 摘要行文案（纯函数，可单测）：展开时说明里面有什么；收起后是一句“已执行 N 步工具 · 8.4s” */
     static String summaryText(TimelineBlock block, boolean expanded) {
         int tools = block.toolCount();
         int others = block.steps.size() - tools;
-        StringBuilder out = new StringBuilder(expanded ? "执行过程" : "执行过程（已收起）");
-        if (tools > 0) out.append(" · ").append(tools).append(" 步工具");
-        if (others > 0) out.append(" · ").append(others).append(" 段说明");
+        StringBuilder out = new StringBuilder();
+        if (expanded) {
+            out.append(block.expanded ? "执行中" : "执行过程");
+            if (tools > 0) out.append(" · ").append(tools).append(" 步工具");
+            if (others > 0) out.append(" · ").append(others).append(" 段过程记录");
+        } else {
+            if (tools > 0) out.append("已执行 ").append(tools).append(" 步工具");
+            else if (others > 0) out.append("已记录 ").append(others).append(" 段过程");
+            else out.append("执行过程");
+            long millis = block.endedAt() - block.startedAt();
+            if (millis >= MIN_DURATION_MS) out.append(" · 耗时 ").append(Format.duration(millis));
+            out.append("（点击展开明细）");
+        }
         if (block.failedCount() > 0) out.append(" · 失败 ").append(block.failedCount());
         return out.toString();
     }
@@ -179,14 +194,24 @@ final class TimelineCard extends HBox implements BlockView {
         @Override public void update() {
             boolean returned = step.returned();
             boolean ok = returned && step.ok;
-            state.setText(returned ? (ok ? "✓" : "✗") : "·");
-            name.setText(step.name == null ? "" : step.name);
-            meta.setText(returned ? Format.duration(step.endedAt - step.startedAt) : "");
+            name.setText(ToolLabels.summary(step.name, step.args, returned, ok));
+            long millis = step.endedAt - step.startedAt;
+            meta.setText(returned && millis >= STEP_MIN_DURATION_MS ? Format.duration(millis) : "");
             getStyleClass().removeAll("flow-step-running", "flow-step-ok", "flow-step-failed");
             getStyleClass().add(returned ? (ok ? "flow-step-ok" : "flow-step-failed") : "flow-step-running");
+            Node icon = state.getGraphic();
+            String wanted = returned ? (ok ? "ok" : "failed") : "running";
+            if (icon == null || !wanted.equals(icon.getUserData())) {
+                SVGPath next = returned ? (ok ? IconFactory.check() : IconFactory.error()) : IconFactory.dot();
+                IconFactory.size(next, 12);
+                next.setUserData(wanted);
+                next.getStyleClass().add("flow-step-icon");
+                state.setGraphic(next);
+            }
             if (shownBody) body.setText(detail(step), false);
         }
 
+        /** 展开后的完整入参与出参 */
         static String detail(ToolStep step) {
             StringBuilder out = new StringBuilder("入参\n");
             out.append(ChatView.toolCallBody(step.name, step.args));

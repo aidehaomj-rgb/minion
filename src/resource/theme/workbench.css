@@ -1570,6 +1570,10 @@
 .minion-workbench .flow-step-failed .flow-step-name { -fx-text-fill: -wb-danger; }
 .minion-workbench .flow-step-open { -fx-background-color: -wb-hover; -fx-background-radius: 6; -fx-padding: 2 8 4 8; }
 .minion-workbench .flow-step-open .flow-step-body .msg-textarea .content { -fx-background-color: -wb-hover; }
+.minion-workbench .flow-step .flow-step-icon { -fx-fill: -wb-muted; }
+.minion-workbench .flow-step-running .flow-step-icon { -fx-fill: -wb-accent; }
+.minion-workbench .flow-step-ok .flow-step-icon { -fx-fill: -wb-success; }
+.minion-workbench .flow-step-failed .flow-step-icon { -fx-fill: -wb-danger; }
 
 /* 思考、过程说明、提示 */
 .minion-workbench .flow-think .log-summary-text,
