@@ -70,6 +70,36 @@ public class CommandDockTest {
         });
     }
 
+    @Test public void theBreakdownSplitsIntoOneColoredRowPerKindPlusATotal() throws Exception {
+        ContextRing ring = new ContextRing();
+        fx(() -> {
+            javafx.scene.control.Label[] rows = ring.breakdownRows();
+            assertEquals(5, rows.length);
+            assertEquals("没设置时一行都不显示", 0, visibleRows(rows));
+            ring.setBreakdown(ContextBreakdown.describe(3000, 1000, 6000, 10000));
+            assertEquals("四类构成 + 合计", 5, visibleRows(rows));
+            String[] kinds = {"系统提示", "技能与文件", "工具定义与回执", "历史与推理"};
+            for (int i = 0; i < kinds.length; i++) {
+                assertTrue(rows[i].getText(), rows[i].getText().startsWith(kinds[i]));
+                assertEquals("每类一种取色", "ring-part-" + i, rows[i].getStyleClass().get(1));
+            }
+            assertTrue("合计放最后一行并弱化", rows[4].getText().startsWith("（本地粗估"));
+            assertEquals("ring-part-total", rows[4].getStyleClass().get(1));
+            ring.setBreakdown("a\nb\nc\nd\ne\nf");
+            assertEquals("超过 5 行时多余行并进最后一行", "e\nf", rows[4].getText());
+            ring.setBreakdown("a");
+            assertEquals(1, visibleRows(rows));
+            assertEquals("", rows[1].getText());
+            assertFalse(rows[1].isManaged());
+        });
+    }
+
+    private static int visibleRows(javafx.scene.control.Label[] rows) {
+        int visible = 0;
+        for (javafx.scene.control.Label row : rows) if (row.isVisible() && row.isManaged()) visible++;
+        return visible;
+    }
+
     /** 一行里“名称 + 数值”这段的显示宽度（中文算两格）：各行相等才说明数字是对齐的 */
     private static int valueEnd(String line) {
         int bar = line.indexOf("  ▍");

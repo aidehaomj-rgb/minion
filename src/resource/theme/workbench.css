@@ -536,6 +536,16 @@
 /* 新对话界面下输入舱左右留白与阅读列一致（16px），两条边缘对齐 */
 .minion-workbench .workbench-composer-flow { -fx-padding: 7 16 16 16; }
 
+/* 进度环悬停提示：首行与提示语随主题取色（浅色主题下原先沿用浅色字，看不见）；构成明细四类各取一色
+   （系统提示/技能与文件/工具定义与回执/历史与推理），合计一行弱化 */
+.minion-workbench .ring-info { -fx-text-fill: -wb-ink; }
+.minion-workbench .ring-hint { -fx-text-fill: -wb-muted; }
+.minion-workbench .ring-part-0 { -fx-text-fill: -wb-accent-strong; }
+.minion-workbench .ring-part-1 { -fx-text-fill: -wb-success; }
+.minion-workbench .ring-part-2 { -fx-text-fill: -wb-tool; }
+.minion-workbench .ring-part-3 { -fx-text-fill: -wb-warn; }
+.minion-workbench .ring-part-total { -fx-text-fill: -wb-muted; }
+
 /* 指挥舱三态模式胶囊（路线图 T11）：三段拼成一枚胶囊，当前段用选择色高亮 */
 .minion-workbench .dock-mode { -fx-spacing: 0; }
 .minion-workbench .dock-mode-segment {

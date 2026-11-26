@@ -56,8 +56,9 @@ public class ContextRing extends Canvas {
 
     private final Label infoLine = new Label();
     private final Label hintLine = new Label();
-    /** 悬停时的上下文构成明细（路线图 T11）：由宿主在后台估算后设置，环自身不做任何计算 */
-    private final Label detailLine = new Label();
+    /** 悬停时的上下文构成明细（路线图 T11）：四类构成各占一行、各取一色，末行是合计；文本由宿主在后台估算后设置，环自身不做任何计算 */
+    private final Label[] detailLines = {new Label(), new Label(), new Label(), new Label(), new Label()};
+    private String breakdownText = "";
     private final AnimationTimer spinner = new AnimationTimer() {
         @Override public void handle(long now) {
             if (!compressing) { stop(); return; }
@@ -68,11 +69,19 @@ public class ContextRing extends Canvas {
     public ContextRing() {
         super(SIZE, HEIGHT);
         VBox box = new VBox(3);
-        hintLine.setStyle("-fx-text-fill: rgba(240,242,246,0.55);");
-        detailLine.setStyle("-fx-text-fill: rgba(240,242,246,0.8); -fx-font-family: \"Consolas\"; -fx-font-size: 12px;");
-        detailLine.setVisible(false);
-        detailLine.setManaged(false);
-        box.getChildren().addAll(infoLine, hintLine, detailLine);
+        // 提示文字的取色交给样式表（ring-info / ring-hint / ring-part-*）：浅色主题的悬停提示是浅底，
+        // 沿用基础主题的浅色字会看不见
+        infoLine.getStyleClass().add("ring-info");
+        hintLine.getStyleClass().add("ring-hint");
+        for (int i = 0; i < detailLines.length; i++) {
+            detailLines[i].setStyle("-fx-font-family: \"Consolas\"; -fx-font-size: 12px;");
+            detailLines[i].getStyleClass().add(i < detailLines.length - 1 ? "ring-part-" + i : "ring-part-total");
+            detailLines[i].setVisible(false);
+            detailLines[i].setManaged(false);
+        }
+        box.getChildren().add(infoLine);
+        box.getChildren().add(hintLine);
+        box.getChildren().addAll(detailLines);
         Tooltip tip = new Tooltip();
         tip.setGraphic(box);
         Tooltip.install(this, tip);
@@ -111,16 +120,24 @@ public class ContextRing extends Canvas {
 
     public void setOnCompress(Runnable onCompress) { this.onCompress = onCompress; }
 
-    /** 设置或清除悬停明细（null/空串=清除）；环的大小与外观不变 */
+    /** 设置或清除悬停明细（null/空串=清除）；环的大小与外观不变。按行拆给各明细行，超过 5 行的部分并进最后一行 */
     public void setBreakdown(String text) {
         boolean show = text != null && !text.trim().isEmpty();
-        detailLine.setText(show ? text : "");
-        detailLine.setVisible(show);
-        detailLine.setManaged(show);
+        breakdownText = show ? text : "";
+        String[] lines = show ? text.split("\n", detailLines.length) : new String[0];
+        for (int i = 0; i < detailLines.length; i++) {
+            boolean line = i < lines.length;
+            detailLines[i].setText(line ? lines[i] : "");
+            detailLines[i].setVisible(line);
+            detailLines[i].setManaged(line);
+        }
     }
 
     /** 当前明细文本（测试用）；没有为空串 */
-    String breakdown() { return detailLine.getText() == null ? "" : detailLine.getText(); }
+    String breakdown() { return breakdownText; }
+
+    /** 明细的各行（测试用）：前四行是四类构成，最后一行是合计 */
+    Label[] breakdownRows() { return detailLines; }
 
     private double pct() { return max > 0 ? (double) used / max : 0; }
 
