@@ -60,6 +60,8 @@ public class CommandPaletteEntryTest {
         }
         assertTrue(names.containsAll(Arrays.asList(
                 "/help", "/plan", "/goal", "/review", "/normal", "/compact", "/context", "/task", "/tokens")));
+        assertTrue("路线图点名的 /doctor 不在 /help 清单里，面板额外收录",
+                names.containsAll(Arrays.asList("/doctor", "/status", "/stats", "/cost", "/diff", "/rewind")));
     }
 
     /** 会话层先于分发器处理的命令（SessionManager.dispatchSessionCommand），分发器单独遇到时不算数 */

@@ -392,7 +392,8 @@ public class CommandDispatcher {
     }
 
     /** 命令面板（Ctrl+K）用：把 /help 清单拆成「命令 | 说明」，清单只在 helpText 维护一处。
-     *  写了参数用法的命令只取命令本身；一行多个命令（/task /agents）取第一个。 */
+     *  写了参数用法的命令只取命令本身；一行多个命令（/task /agents）取第一个。
+     *  另收录几条不在 /help 里、不带参数就能执行且常见的命令（{@link #CATALOG_EXTRAS}）。 */
     public static List<String[]> helpCatalog() {
         List<String[]> out = new ArrayList<String[]>();
         for (String line : helpText().split("\n")) {
@@ -401,8 +402,18 @@ public class CommandDispatcher {
             String[] parts = trimmed.split("\\s{2,}", 2);
             out.add(new String[] {parts[0].split("\\s+")[0], parts.length > 1 ? parts[1].trim() : ""});
         }
+        for (String[] extra : CATALOG_EXTRAS) out.add(extra.clone());
         return out;
     }
+
+    /** 面板额外收录的无参命令（不在 /help 清单里）：命令、说明 */
+    private static final String[][] CATALOG_EXTRAS = {
+            {"/doctor", "运行环境与配置诊断"},
+            {"/status", "查看当前会话状态"},
+            {"/stats", "本地使用统计"},
+            {"/cost", "会话成本与缓存打破视图"},
+            {"/diff", "查看工作区变更"},
+            {"/rewind", "列出可回退的消息"}};
 
     private String armMode(SessionHandle h,ExecutionMode mode) {
         h.loop.requestExecutionMode(mode);
