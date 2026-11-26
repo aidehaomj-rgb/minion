@@ -481,6 +481,9 @@ public class MainWindow {
                         openArtifactPreview(h, null);
                         artifactPreview.showArtifactIndex();
                     });
+                    // 交付物卡的三个操作：预览走右侧工作区（沿用会话归属校验），打开与定位走本地文件链接通道
+                    chatView.setDeliverableActions(path->openArtifactPreview(h,path),
+                            path->fileLinks.open(path),path->fileLinks.reveal(path));
                     viewCache.put(h, chatView);
                     chatView.setScrollBottomRequest(() -> {
                         policy.forceFollow();

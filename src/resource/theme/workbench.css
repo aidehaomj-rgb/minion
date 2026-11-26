@@ -1626,5 +1626,41 @@
 .minion-workbench .flow-ask-header { -fx-text-fill: -wb-accent-strong; -fx-font-size: 14px; -fx-font-weight: bold; }
 .minion-workbench .flow-ask-state { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
 
-/* 交付物 */
-.minion-workbench .flow-deliverables { -fx-spacing: 4; -fx-padding: 4 0 4 0; }
+/* 交付物卡：格式徽标按类型取色，全部是 -wb-* 令牌 */
+.minion-workbench .flow-deliverables { -fx-spacing: 8; -fx-padding: 4 0 4 0; }
+.minion-workbench .flow-deliverable {
+    -fx-background-color: -wb-reader;
+    -fx-background-radius: 10;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 10;
+    -fx-border-width: 1;
+    -fx-padding: 9 12 9 12;
+    -fx-spacing: 10;
+    -fx-alignment: center-left;
+}
+.minion-workbench .flow-badge {
+    -fx-padding: 2 7 2 7;
+    -fx-background-radius: 4;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+    -fx-min-width: 44;
+    -fx-alignment: center;
+}
+.minion-workbench .flow-badge-doc { -fx-background-color: -wb-select; -fx-text-fill: -wb-accent-strong; }
+.minion-workbench .flow-badge-sheet { -fx-background-color: -wb-success-bg; -fx-text-fill: -wb-success; }
+.minion-workbench .flow-badge-slide { -fx-background-color: -wb-warn-bg; -fx-text-fill: -wb-warn; }
+.minion-workbench .flow-badge-pdf { -fx-background-color: -wb-danger-bg; -fx-text-fill: -wb-danger; }
+.minion-workbench .flow-badge-data { -fx-background-color: -wb-code-bg; -fx-text-fill: -wb-inline-code; }
+.minion-workbench .flow-deliverable-name { -fx-text-fill: -wb-ink; -fx-font-size: 15px; -fx-font-weight: bold; }
+.minion-workbench .flow-deliverable-meta { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .flow-deliverable-shield { -fx-fill: -wb-success; }
+.minion-workbench .flow-deliverable .flow-ghost-button {
+    -fx-border-color: -wb-border;
+    -fx-border-width: 1;
+    -fx-background-radius: 6;
+}
+.minion-workbench .flow-deliverable .flow-ghost-button:hover {
+    -fx-border-color: -wb-accent;
+    -fx-text-fill: -wb-accent-strong;
+    -fx-background-color: -wb-select;
+}

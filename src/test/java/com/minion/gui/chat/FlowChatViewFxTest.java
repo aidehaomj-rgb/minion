@@ -88,9 +88,12 @@ public class FlowChatViewFxTest {
         c.onToolResult("r1", "Read", ToolResult.success("文件内容"));
         c.onContent("## 结论\n\n已整理 3 个文件。\n\n- A\n- B\n");
         c.onResponseEnd();
-        c.onArtifactCreated(tmp.newFile("报告.docx").getAbsolutePath());
+        java.nio.file.Path docx = tmp.newFile("报告.docx").toPath();
+        c.onArtifactCreated(docx.toAbsolutePath().toString());
+        final String[] previewed = new String[1];
         FlowChatView view = new FlowChatView(c.eventList(), null);
         view.setFileLinkHandler(href -> { }, href -> null);
+        view.setDeliverableActions(path -> previewed[0] = path, null, null);
         fx(() -> view.bind(true));
 
         fx(() -> {
@@ -109,9 +112,23 @@ public class FlowChatViewFxTest {
             assertEquals(1, reply.lookupAll(".md-list").size());
             assertFalse("富视图下不再显示文本区", reply.textPane().isVisible());
 
-            assertTrue(blocks.get(3) instanceof FlowChatView.DeliverableRow);
-            assertEquals(1, blocks.get(3).lookupAll(".artifact-message-link").size());
+            Node deliverables = blocks.get(3);
+            assertTrue(deliverables instanceof FlowChatView.DeliverableRow);
+            assertEquals(1, deliverables.lookupAll(".flow-deliverable").size());
+            assertEquals("DOCX", ((javafx.scene.control.Label) deliverables.lookup(".flow-badge")).getText());
+            assertNotNull(button(deliverables, "外部打开"));
+            assertNotNull(button(deliverables, "定位文件夹"));
+            assertEquals("没有核验证据时不显示盾牌", 0, deliverables.lookupAll(".flow-deliverable-shield").size());
+            button(deliverables, "右侧预览").fire();
+            assertEquals("预览按钮把文件的绝对路径交给主窗口", docx.toAbsolutePath().normalize().toString(), previewed[0]);
         });
+    }
+
+    private static Button button(Node root, String text) {
+        for (Node node : root.lookupAll(".button"))
+            if (node instanceof Button && text.equals(((Button) node).getText())) return (Button) node;
+        fail("找不到按钮 " + text);
+        return null;
     }
 
     @Test public void aStreamingReplyStaysPlainTextUntilFinalizedThenTurnsRichAndCanShowTheSource() throws Exception {

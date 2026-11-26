@@ -82,6 +82,8 @@ public final class FlowChatView extends VBox implements TranscriptView {
     private DoubleConsumer trimListener;
     private Consumer<String> fileLinkHandler;
     private Function<String, ContextMenu> fileLinkMenu;
+    /** 交付物卡的三个操作（参数是绝对路径）：右侧预览 / 外部打开 / 定位文件夹 */
+    private Consumer<String> previewAction, openAction, revealAction;
 
     public FlowChatView(EventList events, SessionHandle handle) {
         this.events = events;
@@ -154,6 +156,13 @@ public final class FlowChatView extends VBox implements TranscriptView {
             if (node instanceof ReplyCard) ((ReplyCard) node).setLinkHandler(handler, menu);
             else if (node instanceof TimelineCard) ((TimelineCard) node).setLinkHandler(handler, menu);
         }
+    }
+
+    @Override
+    public void setDeliverableActions(Consumer<String> preview, Consumer<String> open, Consumer<String> reveal) {
+        previewAction = preview;
+        openAction = open;
+        revealAction = reveal;
     }
 
     /** 阅读列宽度规则（纯函数，可单测）：不超过配置上限；上限为 0 表示铺满 */
@@ -517,7 +526,7 @@ public final class FlowChatView extends VBox implements TranscriptView {
         }
     }
 
-    /** 交付物行：先以可点击的文件链接列出（连续的交付物合并成一块）；英雄卡片见后续提交 */
+    /** 交付物行：连续的交付物合并成一块，每个一张卡片（路线图 T06） */
     final class DeliverableRow extends VBox implements BlockView {
         private final TranscriptModel.DeliverableBlock block;
         private int rendered;
@@ -525,22 +534,93 @@ public final class FlowChatView extends VBox implements TranscriptView {
         DeliverableRow(TranscriptModel.DeliverableBlock block) {
             this.block = block;
             getStyleClass().add("flow-deliverables");
-            setSpacing(4);
+            setSpacing(8);
         }
 
         @Override public void update() {
             while (rendered < block.paths.size()) {
                 String path = block.paths.get(rendered++);
-                try {
-                    java.nio.file.Path file = java.nio.file.Paths.get(path).toAbsolutePath().normalize();
-                    String label = file.getFileName().toString().replace("[", "\\[").replace("]", "\\]");
-                    MessageTextPane link = pane("[" + label + "](" + file.toUri().toASCIIString() + ")", true, true);
-                    link.getStyleClass().add("flow-deliverable-link");
-                    getChildren().add(link);
-                } catch (RuntimeException invalid) {
-                    getChildren().add(pane(path, false, false));
-                }
+                Node card = deliverableCard(path);
+                if (card != null) getChildren().add(card);
             }
+        }
+    }
+
+    /** 交付物卡片：格式徽标、文件名、体积与结构摘要、核验盾牌、三个操作；读不到的文件退回一行文件链接 */
+    private Node deliverableCard(String path) {
+        final java.nio.file.Path file;
+        try {
+            file = java.nio.file.Paths.get(path).toAbsolutePath().normalize();
+        } catch (RuntimeException invalid) {
+            return pane(path, false, false);
+        }
+        List<com.minion.core.agent.TaskState.Evidence> evidence = new ArrayList<com.minion.core.agent.TaskState.Evidence>();
+        long updatedAt = 0;
+        if (handle != null && handle.session != null && handle.session.taskState != null) {
+            synchronized (handle.session.taskState) { evidence.addAll(handle.session.taskState.evidence); }
+            com.minion.core.agent.GeneratedArtifact artifact =
+                    com.minion.gui.artifact.ArtifactSelection.find(handle.session, path);
+            if (artifact != null) updatedAt = artifact.updatedAt;
+        }
+        final DeliverableMeta.Info info = DeliverableMeta.quick(file, evidence, updatedAt);
+        if (info == null) {
+            // 文件已经不在了（或读不到）：保留一行可点击的链接，别让交付凭空消失
+            String label = String.valueOf(file.getFileName()).replace("[", "\\[").replace("]", "\\]");
+            MessageTextPane link = pane("[" + label + "](" + file.toUri().toASCIIString() + ")", true, true);
+            link.getStyleClass().add("flow-deliverable-link");
+            return link;
+        }
+        return new DeliverableCard(info);
+    }
+
+    final class DeliverableCard extends HBox {
+        private final DeliverableMeta.Info info;
+        private final Label meta;
+
+        DeliverableCard(DeliverableMeta.Info info) {
+            this.info = info;
+            getStyleClass().add("flow-deliverable");
+            Label badge = new Label(info.label);
+            badge.getStyleClass().addAll("flow-badge", "flow-badge-" + info.styleClass);
+            badge.setMinWidth(Region.USE_PREF_SIZE);
+            Label name = new Label(info.name);
+            name.getStyleClass().add("flow-deliverable-name");
+            name.setMinWidth(0);
+            name.setTooltip(new Tooltip(info.path));
+            meta = new Label(info.detail());
+            meta.getStyleClass().add("flow-deliverable-meta");
+            meta.setMinWidth(0);
+            VBox text = new VBox(3, name, meta);
+            HBox.setHgrow(text, Priority.ALWAYS);
+            setSpacing(10);
+            setAlignment(Pos.CENTER_LEFT);
+            getChildren().addAll(badge, text);
+            if (info.verified) {
+                SVGPath shield = IconFactory.success();
+                IconFactory.size(shield, 14);
+                shield.getStyleClass().add("flow-deliverable-shield");
+                Tooltip.install(shield, new Tooltip("当前版本已通过 ArtifactVerification：文件稳定、结构与断言核验通过。\n"
+                        + "这只说明分层验证通过，不等于业务内容正确。"));
+                getChildren().add(shield);
+            }
+            getChildren().addAll(action("右侧预览", "在右侧工作区预览", previewAction),
+                    action("外部打开", "用系统默认程序打开", openAction),
+                    action("定位文件夹", "在资源管理器里定位到文件", revealAction));
+            // 结构摘要要读文件内容：放到后台算，算完回填
+            DeliverableMeta.describeAsync(new java.io.File(info.path).toPath(), structure ->
+                    Platform.runLater(() -> meta.setText(new DeliverableMeta.Info(info.path, info.name, info.label,
+                            info.styleClass, info.size, structure, info.verified).detail())));
+        }
+
+        private Button action(String text, String tip, Consumer<String> handler) {
+            Button button = new Button(text);
+            button.getStyleClass().add("flow-ghost-button");
+            button.setTooltip(new Tooltip(tip));
+            button.setFocusTraversable(false);
+            button.setOnAction(e -> {
+                if (handler != null) handler.accept(info.path);
+            });
+            return button;
         }
     }
 

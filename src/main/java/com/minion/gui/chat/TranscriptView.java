@@ -43,6 +43,9 @@ public interface TranscriptView {
     /** 清空并回收视图（仅删除会话的回收路径调用） */
     void clear();
 
+    /** 交付物卡上的三个操作（参数是文件的绝对路径）：右侧预览 / 外部打开 / 定位文件夹。classic 没有卡片，忽略 */
+    default void setDeliverableActions(Consumer<String> preview, Consumer<String> open, Consumer<String> reveal) { }
+
     /** 对话界面样式：flow=新对话界面；classic=原控制台式消息区 */
     String FLOW = "flow";
     String CLASSIC = "classic";
