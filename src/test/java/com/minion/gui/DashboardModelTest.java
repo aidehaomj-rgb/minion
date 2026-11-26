@@ -1,0 +1,110 @@
+package com.minion.gui;
+
+import com.minion.core.agent.TaskState;
+import com.minion.core.agent.TaskState.Evidence;
+import com.minion.core.context.ContextBudget;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+import static org.junit.Assert.*;
+
+/** 任务面板状态区的取数（路线图 T13），纯函数 */
+public class DashboardModelTest {
+    private static TaskState.Evidence evidence(String tool, boolean ok, String result) {
+        Evidence item = new Evidence();
+        item.tool = tool;
+        item.scope = "step-1";
+        item.result = result;
+        item.success = ok;
+        item.time = System.currentTimeMillis();
+        return item;
+    }
+
+    @Test public void taskMetricsReportStatusElapsedContinuationsCheckpointsAndEvidence() {
+        TaskState state = new TaskState();
+        state.activeMillis = 42_000L;
+        state.automaticContinuations = 2;
+        state.evidence.add(evidence("Read", true, "读取完成"));
+        state.evidence.add(evidence("Bash", false, "命令失败\n第二行"));
+        DashboardModel.Metric[] running = DashboardModel.taskMetrics(state, true, 100_000L);
+        assertEquals("运行中", running[0].value);
+        assertEquals("没有进行中的回合：只算累计用时", "42 秒", running[1].value);
+        state.turnStartedAt = 70_000L;                       // 本回合从 70 秒开始，现在 100 秒：再加 30 秒
+        assertEquals("本回合从 70 秒开始、现在 100 秒：再加 30 秒", "1 分 12 秒", DashboardModel.taskMetrics(state, true, 100_000L)[1].value);
+        assertEquals("2", running[2].value);
+        assertEquals("断点文件", running[3].label);
+        assertEquals("证据：成功 / 总数", "1 / 2", running[4].value);
+        assertEquals("空闲", DashboardModel.taskMetrics(state, false, 100_000L)[0].value);
+        state.pauseReason = "等待用户";
+        assertEquals("已暂停", DashboardModel.taskMetrics(state, false, 100_000L)[0].value);
+    }
+
+    @Test public void evidenceBadgesAreNewestFirstWithPassOrFailColourAndOneLineOfDetail() {
+        TaskState state = new TaskState();
+        state.evidence.add(evidence("Read", true, "读取完成"));
+        state.evidence.add(evidence("Bash", false, "命令失败\n第二行"));
+        state.evidence.add(evidence("Write", true, "已写入"));
+        List<DashboardModel.Badge> badges = DashboardModel.evidenceBadges(state, 12);
+        assertEquals(3, badges.size());
+        assertEquals("Write ✓", badges.get(0).text);
+        assertEquals("agent-status-done", badges.get(0).styleClass);
+        assertEquals("Bash ✗", badges.get(1).text);
+        assertEquals("agent-status-failed", badges.get(1).styleClass);
+        assertEquals("只取第一行做悬停说明", "step-1 · 命令失败", badges.get(1).detail);
+        assertEquals("最多列出上限条", 2, DashboardModel.evidenceBadges(state, 2).size());
+    }
+
+    @Test public void agentBadgesPutRunningOnesFirstWithAShortIdAndAssignment() {
+        List<TaskState.Child> children = new ArrayList<TaskState.Child>();
+        TaskState.Child done = new TaskState.Child();
+        done.id = "9a07be22-3c51"; done.assignment = "汇总华北区"; done.status = "completed";
+        TaskState.Child running = new TaskState.Child();
+        running.id = "3f2a9c1b-7d4e"; running.assignment = "汇总华东区销售额并核对口径与上周一致的差异原因说明"; running.status = "running";
+        children.add(done);
+        children.add(running);
+        assertEquals("1 / 2", DashboardModel.agentSummary(children));
+        List<DashboardModel.Badge> badges = DashboardModel.agentBadges(children);
+        assertEquals("3f2a9c1b  汇总华东区销售额并核对口径与上周一致…", badges.get(0).text);
+        assertEquals("agent-status-running", badges.get(0).styleClass);
+        assertEquals("9a07be22  汇总华北区", badges.get(1).text);
+        assertEquals("agent-status-done", badges.get(1).styleClass);
+        assertTrue(badges.get(0).detail.contains("运行中"));
+    }
+
+    @Test public void contextSharesSplitTheEstimateIntoTheSameFourPartsAsTheRingTooltip() throws Exception {
+        java.lang.reflect.Constructor<ContextBudget.Estimate> constructor =
+                ContextBudget.Estimate.class.getDeclaredConstructor(int.class, int.class, int.class, int.class,
+                        int.class, int.class, int.class, int.class, int.class);
+        constructor.setAccessible(true);
+        // system, skills, summary, history, tools, reasoning, images, args, schema
+        ContextBudget.Estimate estimate = constructor.newInstance(3000, 500, 2000, 8000, 3000, 1000, 500, 2000, 4000);
+        double[] shares = DashboardModel.contextShares(estimate);
+        assertEquals(4, shares.length);
+        assertEquals(3000 / (double) 24000, shares[0], 0.0001);            // 系统提示
+        assertEquals(1000 / (double) 24000, shares[1], 0.0001);            // 技能与文件 = skills + images
+        assertEquals(9000 / (double) 24000, shares[2], 0.0001);            // 工具定义与回执 = schema + args + tools
+        assertEquals(11000 / (double) 24000, shares[3], 0.0001);           // 历史与推理 = summary + history + reasoning
+        assertEquals(1.0, shares[0] + shares[1] + shares[2] + shares[3], 0.0001);
+        assertEquals("与进度环悬停明细同一套分组", 4, com.minion.gui.input.ContextBreakdown.LABELS.length);
+        assertArrayEquals(new double[] {0, 0, 0, 0}, DashboardModel.contextShares(null), 0.0001);
+        assertArrayEquals(new double[] {0, 0, 0, 0},
+                DashboardModel.contextShares(ContextBudget.estimate(new ArrayList<com.minion.core.llm.Message>(), new ArrayList<com.google.gson.JsonObject>())), 0.0001);
+    }
+
+    @Test public void usageShareFormattingAndElapsedText() {
+        assertEquals(0.394, DashboardModel.contextUsed(50400, 128000), 0.001);
+        assertEquals("上限未知时不报比例", 0, DashboardModel.contextUsed(50400, 0), 0.0001);
+        assertEquals("不超过 100%", 1.0, DashboardModel.contextUsed(200, 100), 0.0001);
+        assertEquals("42 秒", DashboardModel.elapsed(42_300));
+        assertEquals("2 分 18 秒", DashboardModel.elapsed(138_000));
+        assertEquals("5 分", DashboardModel.elapsed(300_000));
+        assertEquals("1 小时 3 分", DashboardModel.elapsed(3_780_000));
+        assertEquals("2 小时", DashboardModel.elapsed(7_200_000));
+        assertEquals("0 秒", DashboardModel.elapsed(-5));
+        assertEquals("39%", DashboardModel.percent(0.394));
+        assertEquals("…", DashboardModel.clip("abcdef", 5).substring(5));
+    }
+}

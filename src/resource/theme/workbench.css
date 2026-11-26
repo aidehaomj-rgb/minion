@@ -1979,3 +1979,36 @@
 .minion-workbench .insight-chart .data7.chart-pie { -fx-pie-color: -wb-dot-running; }
 .minion-workbench .insight-chart .chart-pie-label-line { -fx-stroke: -wb-muted; }
 .minion-workbench .insight-chart .chart-pie-label { -fx-fill: -wb-ink; -fx-font-size: 12px; }
+
+/* ===== 任务面板四面板（路线图 T13）：无边框窗口里的左侧导航 + 状态区 + 内层页签；徽标沿用 agent-status-* 既有配色 ===== */
+.minion-workbench .unified-topbar .dashboard-title { -fx-text-fill: -wb-ink; -fx-font-size: 14px; -fx-font-weight: bold; }
+.minion-workbench .dashboard-nav { -fx-padding: 2 0 0 0; -fx-pref-width: 150; }
+.minion-workbench .dashboard-nav-item {
+    -fx-alignment: center-left; -fx-padding: 7 10; -fx-font-size: 13px;
+    -fx-background-color: transparent; -fx-background-radius: 6; -fx-border-color: transparent; -fx-text-fill: -wb-secondary;
+}
+.minion-workbench .dashboard-nav-item:hover { -fx-background-color: -wb-hover; -fx-text-fill: -wb-ink; }
+.minion-workbench .dashboard-nav-item:selected { -fx-background-color: -wb-select; -fx-text-fill: -wb-accent-strong; }
+.minion-workbench .dashboard-content {
+    -fx-background-color: -wb-canvas; -fx-background-radius: 8;
+    -fx-border-color: -wb-border; -fx-border-radius: 8;
+}
+.minion-workbench .dashboard-page { -fx-padding: 10; }
+.minion-workbench .dashboard-status { -fx-padding: 2 2 4 2; }
+.minion-workbench .dashboard-metric {
+    -fx-background-color: -wb-surface; -fx-background-radius: 6;
+    -fx-border-color: -wb-border; -fx-border-radius: 6; -fx-padding: 5 10;
+}
+.minion-workbench .dashboard-metric-name { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .dashboard-metric-value { -fx-text-fill: -wb-ink; -fx-font-size: 14px; -fx-font-weight: bold; }
+.minion-workbench .dashboard-empty { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .dashboard-share { -fx-background-radius: 3; }
+.minion-workbench .dashboard-share-0 { -fx-background-color: -wb-accent-strong; }
+.minion-workbench .dashboard-share-1 { -fx-background-color: -wb-success; }
+.minion-workbench .dashboard-share-2 { -fx-background-color: -wb-tool; }
+.minion-workbench .dashboard-share-3 { -fx-background-color: -wb-warn; }
+.minion-workbench .dashboard-legend { -fx-font-size: 12px; -fx-text-fill: -wb-secondary; }
+.minion-workbench .dashboard-share-text-0 { -fx-text-fill: -wb-accent-strong; }
+.minion-workbench .dashboard-share-text-1 { -fx-text-fill: -wb-success; }
+.minion-workbench .dashboard-share-text-2 { -fx-text-fill: -wb-tool; }
+.minion-workbench .dashboard-share-text-3 { -fx-text-fill: -wb-warn; }

@@ -2,6 +2,7 @@ package com.minion.gui;
 
 import com.minion.core.agent.TaskState;
 import com.minion.core.config.ModelConfig;
+import com.minion.core.context.ContextBudget;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
 import com.minion.gui.theme.Theme;
@@ -11,10 +12,12 @@ import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.collections.FXCollections;
 import javafx.geometry.Insets;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import javafx.stage.Stage;
+import javafx.stage.StageStyle;
 import javafx.util.Duration;
 import java.util.*;
 
@@ -30,25 +33,176 @@ public final class TaskDashboard {
     private final ListView<String> queue=new ListView<String>();
     private final Timeline timer;
     private List<SessionHandle.QueuedMessage> queued=Collections.emptyList();
+    /** 外壳（路线图 T13）：无边框窗口 + 左侧四项导航 + 内层页签 */
+    private DashboardShell shell;
+    private final HBox taskMetrics=new HBox(8),agentMetrics=new HBox(8),contextMetrics=new HBox(8);
+    private final FlowPane evidenceBadges=new FlowPane(6,4),agentBadges=new FlowPane(6,4);
+    /** 上下文构成条：四类各一列，宽度按占比 */
+    private final GridPane shareBar=new GridPane();
+    private final HBox shareLegend=new HBox(12);
+    private String taskSignature="",agentSignature="",contextSignature="";
 
     public TaskDashboard(Stage owner,SessionManager manager,SessionHandle handle) {
         this.manager=manager; this.handle=handle;
         agents.getStyleClass().add("agents-table");
         board.getStyleClass().add("board-ledger");
         feedback.getStyleClass().add("dashboard-feedback");
-        stage.initOwner(owner); stage.setTitle("任务面板 — "+(handle.title==null?handle.id:handle.title));
-        TabPane tabs=new TabPane(tab("主任务与断点",taskPane()),tab("子 Agent",agentsPane()),
-                tab("任务/后台 §10.6/§10.7",boardPane()),
-                tab("记忆解释",new ProjectMemoryPane(stage,manager,handle)),tab("多Agent只读复核",reviewPane()),
-                tab("Hooks",new SessionHooksPane(stage,manager,handle)),tab("上下文预算",contextPane()),tab("待执行队列",queuePane()),tab("旁支提问",sidePane()),
-                tab("可靠执行工作台",new ReliabilityPanel(stage,manager,handle)));
-        VBox root=new VBox(10,tabs,feedback);root.getStyleClass().addAll("runtime-workbench","minion-workbench"); root.setPadding(new Insets(12)); VBox.setVgrow(tabs,Priority.ALWAYS);
-        Theme.apply(root, Theme.activeId());
-        Scene scene=new Scene(root,1000,700); scene.getStylesheets().addAll(Theme.STYLESHEET,Theme.WORKBENCH); stage.setScene(scene);
+        stage.initOwner(owner); stage.initStyle(StageStyle.UNDECORATED);
+        stage.setMinWidth(900);stage.setMinHeight(600);
+        // 四个面板收敛原来的 10 个页签（结构见 PANEL_TABS）：每个 pane 的构造方法原样搬入，功能一项不少
+        DashboardShell.Panel[] panels=new DashboardShell.Panel[PANEL_TABS.length];
+        for(int i=0;i<panels.length;i++) {
+            Tab[] tabs=new Tab[PANEL_TABS[i].length-1];
+            for(int j=0;j<tabs.length;j++)tabs[j]=tab(PANEL_TABS[i][j+1],pane(PANEL_TABS[i][j+1]));
+            panels[i]=new DashboardShell.Panel(PANEL_TABS[i][0],statusOf(i),tabs);
+        }
+        shell=new DashboardShell(stage,"任务面板 — "+(handle.title==null?handle.id:handle.title),feedback,() -> stage.close(),panels);
+        Theme.apply(shell.frame(), Theme.activeId());
+        Scene scene=new Scene(shell.frame(),1040,720); scene.getStylesheets().addAll(Theme.STYLESHEET,Theme.WORKBENCH); stage.setScene(scene);
         timer=new Timeline(new KeyFrame(Duration.seconds(1),e -> refresh())); timer.setCycleCount(Timeline.INDEFINITE);
         stage.setOnHidden(e -> timer.stop()); refresh();
     }
     public void show() { stage.show(); timer.play(); }
+
+    /** 四个面板与各自的内层页签（纯数据，布局测试据此核对 10 个原页签一项不少、不重复） */
+    static final String[][] PANEL_TABS={
+            {"任务与验收","主任务与断点","任务/后台看板","待执行队列"},
+            {"多 Agent 协同","子 Agent","多Agent只读复核"},
+            {"上下文与记忆","上下文预算","记忆解释","旁支提问"},
+            {"门禁审计与自动化","Hooks","可靠执行工作台"}};
+
+    /** 页签标题 → 原来的 pane（构造方法未改） */
+    private Node pane(String title) {
+        switch(title) {
+            case "主任务与断点": return taskPane();
+            case "任务/后台看板": return boardPane();
+            case "待执行队列": return queuePane();
+            case "子 Agent": return agentsPane();
+            case "多Agent只读复核": return reviewPane();
+            case "上下文预算": return contextPane();
+            case "记忆解释": return new ProjectMemoryPane(stage,manager,handle);
+            case "旁支提问": return sidePane();
+            case "Hooks": return new SessionHooksPane(stage,manager,handle);
+            default: return new ReliabilityPanel(stage,manager,handle);
+        }
+    }
+
+    /** 各面板顶部状态区：任务与验收 / 多 Agent 协同 / 上下文与记忆有，门禁审计与自动化没有（内容本身就是表格） */
+    private Pane statusOf(int panel) {
+        if(panel==0) return statusArea("dashboard-status",taskMetrics,evidenceBadges);
+        if(panel==1) return statusArea("dashboard-status",agentMetrics,agentBadges);
+        if(panel==2) return statusArea("dashboard-status",contextMetrics,shareBar,shareLegend);
+        return null;
+    }
+
+    private static VBox statusArea(String style,Node... rows) {
+        VBox box=new VBox(8);
+        box.getStyleClass().add(style);
+        for(Node row:rows)box.getChildren().add(row);
+        return box;
+    }
+
+    /** 把一组指标卡换成本次的取值；没变就不动节点（每秒刷新，避免无谓重绘） */
+    private static void fillMetrics(HBox box,List<DashboardModel.Metric> metrics,String signature) {
+        if(signature.equals(box.getUserData()))return;
+        box.setUserData(signature);
+        box.getChildren().clear();
+        for(DashboardModel.Metric metric:metrics) {
+            VBox card=new VBox(1);
+            card.getStyleClass().add("dashboard-metric");
+            Label name=new Label(metric.label);
+            name.getStyleClass().add("dashboard-metric-name");
+            Label value=new Label(metric.value);
+            value.getStyleClass().add("dashboard-metric-value");
+            card.getChildren().addAll(name,value);
+            Tooltip.install(card,new Tooltip(metric.label+"：" +metric.value));
+            box.getChildren().add(card);
+        }
+    }
+
+    /** 把一组徽章换成本次的内容；配色沿用既有的 agent-status-* 徽标 */
+    private static void fillBadges(FlowPane box,List<DashboardModel.Badge> badges,String signature) {
+        if(signature.equals(box.getUserData()))return;
+        box.setUserData(signature);
+        box.getChildren().clear();
+        for(DashboardModel.Badge badge:badges) {
+            Label chip=new Label(badge.text);
+            chip.getStyleClass().addAll("agent-status-chip",badge.styleClass);
+            chip.setMaxWidth(260);
+            Tooltip.install(chip,new Tooltip(badge.detail));
+            box.getChildren().add(chip);
+        }
+    }
+
+    /** 上下文构成条：四类各一列（强调蓝 / 成功绿 / 工具紫 / 警告琥珀，与进度环悬停明细同色） */
+    private void fillShares(double[] shares,String[] labels) {
+        StringBuilder signature=new StringBuilder();
+        for(double share:shares)signature.append(DashboardModel.percent(share)).append('|');
+        if(signature.toString().equals(shareBar.getUserData()))return;
+        shareBar.setUserData(signature.toString());
+        shareBar.getColumnConstraints().clear();
+        shareBar.getChildren().clear();
+        shareLegend.getChildren().clear();
+        for(int i=0;i<shares.length;i++) {
+            ColumnConstraints column=new ColumnConstraints();
+            column.setPercentWidth(Math.max(0.5,shares[i]*100));   // 有内容就至少露一条边，占比再小也看得见
+            column.setHgrow(Priority.ALWAYS);
+            shareBar.getColumnConstraints().add(column);
+            Region cell=new Region();
+            cell.getStyleClass().addAll("dashboard-share","dashboard-share-"+i);
+            cell.setMinHeight(8);
+            cell.setMaxHeight(8);
+            GridPane.setHgrow(cell,Priority.ALWAYS);
+            cell.setMaxWidth(Double.MAX_VALUE);
+            shareBar.add(cell,i,0);
+            Label legend=new Label(labels[i]+" "+DashboardModel.percent(shares[i]));
+            legend.getStyleClass().addAll("dashboard-legend","dashboard-share-text-"+i);
+            shareLegend.getChildren().add(legend);
+        }
+    }
+
+    /** 只刷新当前可见面板的状态区（每秒一次，其它面板不重绘） */
+    private void refreshStatus() {
+        TaskState state=handle.session.taskState;
+        if(shell.selected()==0) {
+            List<DashboardModel.Metric> metrics=Arrays.asList(DashboardModel.taskMetrics(state,handle.running,System.currentTimeMillis()));
+            List<DashboardModel.Badge> badges=DashboardModel.evidenceBadges(state,12);
+            StringBuilder signature=new StringBuilder();
+            for(DashboardModel.Metric metric:metrics)signature.append(metric.value).append('|');
+            for(DashboardModel.Badge badge:badges)signature.append(badge.text).append('|');
+            taskSignature=signature.toString();
+            fillMetrics(taskMetrics,metrics,taskSignature);
+            fillBadges(evidenceBadges,badges,taskSignature);
+            if(evidenceBadges.getChildren().isEmpty()) {
+                Label none=new Label("还没有证据：工具回执与断点登记后会出现在这里");
+                none.getStyleClass().add("dashboard-empty");
+                evidenceBadges.getChildren().add(none);
+            }
+        } else if(shell.selected()==1) {
+            List<TaskState.Child> children=handle.session.taskState.childRows(64);
+            fillMetrics(agentMetrics,Arrays.asList(
+                    new DashboardModel.Metric("运行中 / 总数",DashboardModel.agentSummary(children)),
+                    new DashboardModel.Metric("子 Agent 登记",String.valueOf(state.children.size()))),DashboardModel.agentSummary(children));
+            fillBadges(agentBadges,DashboardModel.agentBadges(children),DashboardModel.agentSummary(children)+children.size());
+            if(agentBadges.getChildren().isEmpty()) {
+                Label none=new Label("这一轮还没有派发子 Agent");
+                none.getStyleClass().add("dashboard-empty");
+                agentBadges.getChildren().add(none);
+            }
+        } else if(shell.selected()==2&&handle.loop!=null) {
+            try {   // 模型线程可能正在改历史：这一拍算不出来就等下一拍
+                long max=handle.loop.contextManager().maxTokens();
+                ContextBudget.Estimate estimate=
+                        ContextBudget.estimate(handle.loop.messages(),handle.loop.registry().schemas());
+                long used=estimate.total();
+                contextSignature=used+"/"+max;
+                fillMetrics(contextMetrics,Arrays.asList(
+                        new DashboardModel.Metric("上下文占用",DashboardModel.percent(DashboardModel.contextUsed(used,max))),
+                        new DashboardModel.Metric("已用 / 安全窗口",used+" / "+max)),contextSignature);
+                fillShares(DashboardModel.contextShares(estimate),com.minion.gui.input.ContextBreakdown.LABELS);
+            } catch(RuntimeException historyChanging) { /* 下一拍再算 */ }
+        }
+    }
 
     /** §10.6/§10.7 任务/后台面板：共用可视化模型只读快照（变更走 TaskV2/TodoWrite/TaskStop 工具） */
     private VBox boardPane() {
@@ -246,6 +400,7 @@ public final class TaskDashboard {
         if(selected!=null) for(TaskState.Child c:agents.getItems()) if(selected.equals(c.id)) agents.getSelectionModel().select(c);
         List<SessionHandle.QueuedMessage> latest=handle.queuedSnapshot();
         if(!sameQueue(latest,queued)) { queued=latest; List<String> lines=new ArrayList<String>(); for(SessionHandle.QueuedMessage q:queued) lines.add((q.guidance?"[待引导/新任务] ":"")+q.text); queue.setItems(FXCollections.observableArrayList(lines)); }
+        refreshStatus();
     }
     /** I3：运行中子Agent置顶；稳定排序，同秩内保持台账顺序 */
     static List<TaskState.Child> runningFirst(List<TaskState.Child> rows) {

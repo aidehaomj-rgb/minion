@@ -44,12 +44,24 @@ public final class ContextBreakdown {
 
     private ContextBreakdown() { }
 
+    /** 四类构成的名称（与 {@link #grouped} 的顺序一致） */
+    public static final String[] LABELS = {"系统提示", "技能与文件", "工具定义与回执", "历史与推理"};
+
+    /** 本地估算的分项归成四类：系统提示 / 技能与文件 / 工具定义与回执 / 历史与推理（Token 数；进度环悬停明细与任务面板共用） */
+    public static int[] grouped(ContextBudget.Estimate estimate) {
+        if (estimate == null) return new int[] {0, 0, 0, 0};
+        return new int[] {
+                estimate.system,
+                estimate.skills + estimate.images,
+                estimate.schema + estimate.args + estimate.tools,
+                estimate.summary + estimate.history + estimate.reasoning};
+    }
+
     /** 明细行（由本地估算的分项归并而来）；总估算为 0 时返回空数组（没有内容就不显示明细） */
     public static Row[] rows(ContextBudget.Estimate estimate) {
         if (estimate == null) return new Row[0];
-        return parts(estimate.system, estimate.skills + estimate.images,
-                estimate.schema + estimate.args + estimate.tools,
-                estimate.summary + estimate.history + estimate.reasoning);
+        int[] four = grouped(estimate);
+        return parts(four[0], four[1], four[2], four[3]);
     }
 
     static Row[] parts(int system, int files, int tools, int history) {
