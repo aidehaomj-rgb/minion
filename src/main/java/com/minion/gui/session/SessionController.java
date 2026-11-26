@@ -205,6 +205,13 @@ public class SessionController implements AgentUi {
         events.add(new EventList.Ev(EventList.Kind.TOOL_CALL, name,
                 args == null ? "{}" : args.toString(), null, callId));
         activity("tool:" + name);
+        if ("AskUserQuestion".equals(name)) {
+            // 问答卡要读结构化的问题与选项；提问紧跟在 ExitPlanMode 之后时，这是计划审批
+            pendingAskArguments = args == null ? "{}" : args.toString();
+            askAfterPlan = "ExitPlanMode".equals(lastToolName);
+        } else {
+            lastToolName = name;
+        }
     }
     @Override public void onToolResult(String name, ToolResult result) {
         onToolResult(null, name, result);
@@ -221,6 +228,7 @@ public class SessionController implements AgentUi {
             data = "error:" + (result.output == null ? "" : result.output);
         }
         events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, name, data, null, callId));
+        if ("ExitPlanMode".equals(name)) lastPlanText = result == null ? null : result.output;
         activity("idle");
     }
 
@@ -256,6 +264,30 @@ public class SessionController implements AgentUi {
         java.util.function.Consumer<String> listener = phaseListener;
         if (listener != null) listener.accept(phase);
     }
+
+    // ==================== 提问结构（点选问答卡用，路线图 T04） ====================
+
+    /** 挂起中的 AskUserQuestion 调用的参数原文；null=当前没有挂起的提问 */
+    private volatile String pendingAskArguments;
+    /** 提问前一个工具调用是 ExitPlanMode：这一问是计划审批 */
+    private volatile boolean askAfterPlan;
+    /** ExitPlanMode 返回的计划正文（问答卡里折叠展示） */
+    private volatile String lastPlanText;
+    private volatile String lastToolName;
+
+    /** 挂起中的提问（问题、选项、是否多选、批量子问）；没有或参数无法规范化时为 null，界面退回到打字回答 */
+    public com.minion.core.tools.AskUserQuestionTool.Ask pendingAsk() {
+        String arguments = pendingAskArguments;
+        if (arguments == null) return null;
+        try { return com.minion.core.tools.AskUserQuestionTool.normalize(arguments); }
+        catch (RuntimeException unusable) { return null; }
+    }
+
+    /** 这一问是不是计划审批：模型先提交计划（ExitPlanMode），紧接着请求批准 */
+    public boolean askFollowsPlan() { return pendingAskArguments != null && askAfterPlan; }
+
+    /** 最近一次 ExitPlanMode 返回的计划正文；没有为 null */
+    public String lastPlanText() { return lastPlanText; }
 
     private void activity(String next) {
         mainActivity = next == null ? "idle" : next;
@@ -323,6 +355,7 @@ public class SessionController implements AgentUi {
     }
     @Override public void onAskUserDone(String answer) {
         if (askStateListener != null) askStateListener.accept(null);
+        pendingAskArguments = null;   // 这一问已经回答完（或被中断），问答卡收起
         // 回答入事件流（USER_SUPPLEMENT 渲染为【输入】段）：消息区提问「❓ 模型向你提问」与回答成对显示；
         // 空回答不投递，与「输入为空不发」一致
         if (answer != null && !answer.isEmpty()) onUserSupplement(answer);

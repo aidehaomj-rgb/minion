@@ -39,6 +39,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -101,6 +102,8 @@ public class InputView extends VBox {
     private VBox frame; // 大框（弹层锚点）
     /** 输入区三列布局；第 0 列用于运行状态提示，第 1 列保持输入框 61.8% 宽。 */
     private final VBox composerShell = new VBox(6);
+    /** 点选问答卡（路线图 T04）：提问挂起期间显示在输入框上方，布局顺序 [状态行, 问答卡, 输入框] */
+    private final AskQuestionCard askCard = new AskQuestionCard();
     private CompletionParser.Token lastToken; // 弹层可见时待替换的词
     /** 最近一次 @文件确认内联插入的完整文本（@路径）：该词保持原样时抑制弹层重开 */
     private String inlineJustInserted;
@@ -204,6 +207,14 @@ public class InputView extends VBox {
             if (vimActive()) {
                 if (handleVimKey(e, ctrl, shift, alt, meta, enterSends)) return;
             }
+            // 提问挂起且输入框为空：数字键直接点选问答卡上的选项（焦点在问答卡自己的输入框时不经过这里）
+            if (askPending && askCard.isShowingCard() && input.getText().isEmpty() && !ctrl && !alt && !meta) {
+                int digit = digitOf(e.getCode());
+                if (digit > 0 && askCard.handleDigit(digit)) {
+                    e.consume();
+                    return;
+                }
+            }
             // 发送键：默认模式优先于弹层（同现状：弹层开着 Ctrl+Enter 也发送）；
             // Enter 发送模式弹层打开时不发送，Enter/Ctrl+Enter 均走弹层确认
             if (isSendKey(e.getCode(), ctrl, shift, alt, meta, enterSends) && !(enterSends && popup.isShowing())) {
@@ -304,6 +315,18 @@ public class InputView extends VBox {
                     Math.max(COMPOSER_COMFORT_WIDTH, available * COMPOSER_WIDTH_SHARE)));
         }, widthProperty(), insetsProperty()));
         composerShell.getChildren().add(frame);
+        // 点选问答卡：排在输入框上方（状态行稍后插到第 0 位，最终顺序是 状态行 → 问答卡 → 输入框）
+        askCard.setSubmit(text -> {
+            SessionHandle h = current;
+            boolean accepted = h != null && manager.sendAnswer(h, text, Collections.<ImagePart>emptyList(),
+                    h.loop == null ? null : h.loop.pendingAskUserId());
+            // 没被接受时卡片保持显示：与打字回答一致，文字不丢，由下方提示说明原因
+            if (!accepted) notifyChat("回答未发送：提问已结束、状态已改变。请检查后重试。");
+            updateButton();
+            updatePrompt();
+            return accepted;
+        });
+        composerShell.getChildren().add(0, askCard);
         getChildren().add(composerShell);
         updatePrompt(); // askPending 默认 false，显示正常发送键提示
     }
@@ -692,6 +715,7 @@ public class InputView extends VBox {
             askPending = h != null && h.askPending;
             askQuestion = h == null ? null : h.askQuestion;
             askQuestionId = h == null || h.loop == null ? null : h.loop.pendingAskUserId();
+            syncAskCard(h);
             updateButton();
             updatePrompt();
             refreshPendingGuideRow();
@@ -779,9 +803,27 @@ public class InputView extends VBox {
             this.askPending = h.askPending;
             this.askQuestion = h.askQuestion;
             this.askQuestionId = h.loop == null ? null : h.loop.pendingAskUserId();
+            syncAskCard(h);
             updateButton();
             updatePrompt();
         });
+    }
+
+    /** 提问挂起时把结构化的问题交给问答卡；没有可渲染的结构或提问已结束就收起，用户照旧打字回答 */
+    private void syncAskCard(SessionHandle h) {
+        if (h != null && h.askPending && h.controller != null)
+            askCard.show(h.controller.pendingAsk(), h.controller.askFollowsPlan(), h.controller.lastPlanText());
+        else
+            askCard.hide();
+    }
+
+    /** 主键盘与小键盘的数字键 → 1..9；不是数字键返回 0 */
+    static int digitOf(KeyCode code) {
+        if (code == null) return 0;
+        if (code == KeyCode.DIGIT0 || code == KeyCode.NUMPAD0) return 0;
+        for (int digit = 1; digit <= 9; digit++)
+            if (code == KeyCode.valueOf("DIGIT" + digit) || code == KeyCode.valueOf("NUMPAD" + digit)) return digit;
+        return 0;
     }
 
     /** 上下文统计更新（MainWindow 转发 SessionManager.Listener）：仅当前会话生效；

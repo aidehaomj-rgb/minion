@@ -117,6 +117,50 @@ public class UiTelemetryEventsTest {
         assertEquals(Arrays.asList("verifying", null), seen);
     }
 
+    private static final String QUESTION = "{\"header\":\"周报口径\",\"question\":\"周报按哪种口径统计？\","
+            + "\"options\":[{\"label\":\"按大区汇总\"},{\"label\":\"按产品线汇总\"}]}";
+
+    /** 点选问答卡的数据来源：挂起中的提问结构；回答完（或被中断）就收起 */
+    @Test public void thePendingQuestionIsExposedForTheAnswerCardUntilItIsAnswered() {
+        SessionController controller = new SessionController();
+        assertNull(controller.pendingAsk());
+        controller.onToolCall("ask-1", "AskUserQuestion", JsonParser.parseString(QUESTION).getAsJsonObject());
+        com.minion.core.tools.AskUserQuestionTool.Ask ask = controller.pendingAsk();
+        assertEquals("周报按哪种口径统计？", ask.question);
+        assertEquals(2, ask.options.size());
+        assertFalse(controller.askFollowsPlan());
+        controller.onAskUserDone("按大区汇总");
+        assertNull("回答后收起", controller.pendingAsk());
+    }
+
+    /** 模型先提交计划（ExitPlanMode）再请求批准：这一问是计划审批，计划正文要能在卡片里看到 */
+    @Test public void aQuestionRightAfterExitPlanModeIsAPlanApproval() {
+        SessionController controller = new SessionController();
+        controller.onToolCall("plan-1", "ExitPlanMode", JsonParser.parseString("{}").getAsJsonObject());
+        controller.onToolResult("plan-1", "ExitPlanMode", ToolResult.success("## 实施计划\n1. 汇总数据"));
+        controller.onToolCall("ask-1", "AskUserQuestion", JsonParser.parseString(QUESTION).getAsJsonObject());
+        assertTrue(controller.askFollowsPlan());
+        assertEquals("## 实施计划\n1. 汇总数据", controller.lastPlanText());
+
+        controller.onAskUserDone("批准");
+        controller.onToolCall("r1", "Read", JsonParser.parseString("{}").getAsJsonObject());
+        controller.onToolResult("r1", "Read", ToolResult.success("内容"));
+        controller.onToolCall("ask-2", "AskUserQuestion", JsonParser.parseString(QUESTION).getAsJsonObject());
+        assertFalse("中间隔了别的工具就只是普通提问", controller.askFollowsPlan());
+    }
+
+    /** 每段正文增量都通知（问答卡以外的界面用来估算吐字速率） */
+    @Test public void everyContentDeltaIsForwardedForTheSpeedMeter() {
+        SessionController controller = new SessionController();
+        List<String> deltas = new ArrayList<String>();
+        controller.setOutputDeltaListener(deltas::add);
+        controller.onContent("你");
+        controller.onContent("好");
+        controller.onContent("");
+        controller.onThinking("想一想");
+        assertEquals(Arrays.asList("你", "好"), deltas);
+    }
+
     private static Ev find(List<Ev> events, EventList.Kind kind) {
         for (Ev e : events) if (e.kind == kind) return e;
         throw new AssertionError("没有 " + kind + " 事件: " + events);

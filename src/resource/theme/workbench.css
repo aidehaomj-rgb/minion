@@ -1673,3 +1673,39 @@
 }
 .minion-workbench .running-indicator-line-base { -fx-fill: -wb-accent; -fx-opacity: 0.35; }
 .minion-workbench .running-indicator-line-glow { -fx-fill: -wb-accent-strong; }
+
+/* 点选问答卡（路线图 T04）：提问挂起期间显示在输入框上方，强调色描边提示“在等你回答” */
+.minion-workbench .ask-card {
+    -fx-background-color: -wb-reader;
+    -fx-background-radius: 10;
+    -fx-border-color: -wb-accent;
+    -fx-border-radius: 10;
+    -fx-border-width: 1;
+}
+.minion-workbench .ask-card-header { -fx-text-fill: -wb-accent-strong; -fx-font-size: 14px; -fx-font-weight: bold; }
+.minion-workbench .ask-question { -fx-text-fill: -wb-ink; -fx-font-size: 15px; }
+.minion-workbench .ask-chip {
+    -fx-background-color: -wb-elevated;
+    -fx-background-radius: 16;
+    -fx-border-color: -wb-border;
+    -fx-border-radius: 16;
+    -fx-padding: 4 12 4 12;
+    -fx-text-fill: -wb-ink;
+    -fx-font-size: 13px;
+    -fx-cursor: hand;
+}
+.minion-workbench .ask-chip:hover { -fx-border-color: -wb-accent; }
+.minion-workbench .ask-chip:selected {
+    -fx-background-color: -wb-select;
+    -fx-border-color: -wb-accent;
+    -fx-text-fill: -wb-accent-strong;
+}
+.minion-workbench .ask-note, .minion-workbench .ask-note:focused {
+    -fx-background-color: -wb-canvas;
+    -fx-background-radius: 6;
+    -fx-border-color: -wb-border;
+    -fx-border-radius: 6;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench .ask-note:focused { -fx-border-color: -wb-focus; }
+.minion-workbench .ask-hint { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }

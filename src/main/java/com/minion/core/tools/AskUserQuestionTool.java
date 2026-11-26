@@ -317,7 +317,8 @@ public class AskUserQuestionTool implements Tool {
     }
 
     /** 仅完整、有效的编号回答才展开，不从自由文本中猜测或提取数字。 */
-    static String answerForModel(Ask ask, String answer) {
+    /** 仅完整、有效的编号回答才展开（供问答卡的工具展开一致性测试使用） */
+    public static String answerForModel(Ask ask, String answer) {
         if (ask == null || answer == null) return answer;
         if (ask.batch != null && ask.batch.size() > 1) return batchAnswerForModel(ask, answer);
         if (ask.options.isEmpty()) return answer;
