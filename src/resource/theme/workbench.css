@@ -1598,8 +1598,19 @@
 .minion-workbench .flow-agent-title { -fx-text-fill: -wb-ink; -fx-font-size: 14px; }
 .minion-workbench .flow-agent-tail { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; }
 .minion-workbench .flow-agent-done .flow-agent-title { -fx-text-fill: -wb-secondary; }
-.minion-workbench .flow-agent-running .flow-agent-state { -fx-fill: -wb-accent; }
-.minion-workbench .flow-agent-done .flow-agent-state { -fx-fill: -wb-success; }
+.minion-workbench .flow-agent .flow-agent-dot { -fx-fill: -wb-accent; }
+.minion-workbench .flow-agent-done .flow-agent-dot { -fx-fill: -wb-success; }
+.minion-workbench .flow-agent { -fx-border-color: transparent; -fx-border-width: 1; -fx-border-radius: 8; -fx-cursor: hand; }
+.minion-workbench .flow-agent:hover { -fx-border-color: -wb-border; }
+.minion-workbench .flow-agent-elapsed { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-font-family: "Consolas"; }
+.minion-workbench .flow-agent-tool { -fx-text-fill: -wb-accent; -fx-font-size: 13px; }
+.minion-workbench .flow-agent-detail-title { -fx-text-fill: -wb-muted; -fx-font-size: 13px; }
+.minion-workbench .flow-agent-detail-text, .minion-workbench .flow-agent-detail-text .content {
+    -fx-background-color: -wb-code-bg;
+    -fx-text-fill: -wb-code-fg;
+    -fx-font-family: "Consolas";
+    -fx-font-size: 13px;
+}
 
 /* 模型的提问 */
 .minion-workbench .flow-ask {

@@ -149,7 +149,11 @@ final class TranscriptModel {
         String currentTool;
         /** 实时输出（只保留尾部） */
         final StringBuilder text = new StringBuilder();
-        final List<String> tools = new ArrayList<String>();
+        /** 工具记录（按时间）：调用时先记“正在…”，返回后原地改成结果 */
+        final List<String> toolLog = new ArrayList<String>();
+        /** toolLog 里尚未返回的那一项；-1=没有在途的工具 */
+        int pendingToolIndex = -1;
+        String pendingToolArgs;
         long startedAt, endedAt;
         AgentCell(String id) { this.id = id; }
     }
@@ -450,21 +454,49 @@ final class TranscriptModel {
                 break;
             case TOOL_CALL:
                 cell.currentTool = e.text;
-                if (cell.tools.size() < CELL_TOOLS_MAX) cell.tools.add(e.text);
+                cell.pendingToolArgs = e.data == null ? null : e.data.toString();
+                if (cell.toolLog.size() < CELL_TOOLS_MAX) {
+                    cell.pendingToolIndex = cell.toolLog.size();
+                    cell.toolLog.add(ToolLabels.summary(e.text, cell.pendingToolArgs, false, true));
+                }
                 break;
             case TOOL_RESULT:
+                settleTool(cell, e.text, e.data != null && e.data.toString().startsWith("ok"));
                 cell.currentTool = null;
                 break;
             case SUB_AGENT_DONE:
+                settleTool(cell, null, true);   // 仍在途的工具随子 agent 结束而中断
                 cell.running = false;
                 cell.endedAt = e.at;
                 cell.currentTool = null;
                 board.live = board.runningCount() > 0;
                 break;
+            case WARNING:
+            case ERROR:
+                if (e.text != null && !e.text.trim().isEmpty())
+                    appendClipped(cell.text, "\n" + (e.kind == Kind.WARNING ? "[提示] " : "[错误] ") + firstLine(e.text) + "\n", CELL_TEXT_MAX);
+                break;
             default:    // 子 agent 的思考与响应结束不进卡片
                 break;
         }
         touch(board);
+    }
+
+    /** 在途的工具有了结果（或被中断）：把记录里的“正在…”换成最终状态 */
+    private static void settleTool(AgentCell cell, String name, boolean ok) {
+        if (cell.pendingToolIndex < 0 || cell.pendingToolIndex >= cell.toolLog.size()) {
+            cell.pendingToolIndex = -1;
+            cell.pendingToolArgs = null;
+            return;
+        }
+        if (name == null) {   
+            // 子 agent 结束时这一步还没返回：保留“正在…”并标明被中断，不能记成成功
+            cell.toolLog.set(cell.pendingToolIndex, ToolLabels.summary(cell.currentTool, cell.pendingToolArgs, false, true) + "（已中断）");
+        } else {
+            cell.toolLog.set(cell.pendingToolIndex, ToolLabels.summary(name, cell.pendingToolArgs, true, ok));
+        }
+        cell.pendingToolIndex = -1;
+        cell.pendingToolArgs = null;
     }
 
     // ==================== 块的增删与时间轴定位 ====================

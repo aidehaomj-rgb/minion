@@ -181,11 +181,29 @@ public class TranscriptModelTest {
         assertFalse(c1.running);
         assertNull("返回后不再显示正在执行的工具", c1.currentTool);
         assertEquals("模块 A 有 3 个要点", c1.text.toString());
-        assertEquals(Arrays.asList("Read"), c1.tools);
+        assertEquals("子 agent 结束时还没返回的工具记为中断", Arrays.asList("正在读取…（已中断）"), c1.toolLog);
 
         feed(model, child("c3", Kind.SUB_AGENT_START, "任务: 调研模块 C"));
         assertShape(model, BlockKind.USER, BlockKind.AGENTS, BlockKind.TIMELINE, BlockKind.AGENTS);
         assertTrue(((AgentsBlock) last(model)).live);
+    }
+
+    /** 单元格里的工具记录：调用时先记“正在…”，返回后原地改成结果；子 agent 带着在途工具结束时记为中断 */
+    @Test public void cellToolLogSettlesInPlaceAndMarksInterruptedWork() {
+        feed(model, user("并行"), child("c1", Kind.SUB_AGENT_START, "任务: 调研 A"),
+                child("c1", Kind.TOOL_CALL, "Read", "{\"path\":\"a.txt\"}", null),
+                child("c1", Kind.TOOL_RESULT, "Read", "ok\n内容", null),
+                child("c1", Kind.TOOL_CALL, "Bash", "{\"command\":\"sleep 9\"}", null),
+                child("c1", Kind.WARNING, "子任务重试第 2 次", null, null),
+                child("c1", Kind.SUB_AGENT_DONE, "完成", null, null));
+        AgentCell cell = ((AgentsBlock) model.blocks().get(1)).cells.get("c1");
+        assertEquals(Arrays.asList("读取 a.txt", "正在执行命令 sleep 9…（已中断）"), cell.toolLog);
+        assertNull("返回后不再显示正在执行的工具", cell.currentTool);
+        assertTrue("提示进入实时输出，明细里看得到", cell.text.toString().contains("[提示] 子任务重试第 2 次"));
+    }
+
+    private Ev child(String id, Kind kind, String text, String data, String callId) {
+        return ev(kind, text, data, id, callId);
     }
 
     @Test public void aNewUserMessageFreezesBoardsWhoseChildrenNeverReportedBack() {
