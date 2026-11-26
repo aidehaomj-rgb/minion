@@ -1,0 +1,130 @@
+package com.minion.gui.chat;
+
+import com.minion.gui.chat.MarkdownRenderer.Block;
+import javafx.geometry.Insets;
+import javafx.geometry.Pos;
+import javafx.scene.control.Button;
+import javafx.scene.control.ContextMenu;
+import javafx.scene.control.Label;
+import javafx.scene.control.Tooltip;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
+import javafx.scene.layout.VBox;
+
+import java.util.function.Consumer;
+import java.util.function.Function;
+
+/**
+ * 回复卡（路线图 T05）：流式阶段是普通文本区（增量刷新、不重建节点）；定稿后正文带块级结构时切换为
+ * 富视图（标题、斑马纹表格、带语言角标与复制按钮的代码卡、列表、引用），纯段落文本保持可选中。
+ * 右上角两个小按钮：复制全文、在富视图与可选中的原文之间切换。
+ */
+final class ReplyCard extends VBox implements BlockView {
+
+    private final TranscriptModel.ReplyBlock block;
+    private final MessageTextPane plain;
+    private final VBox rich = new VBox(8);
+    private final Label stats = new Label();
+    private final Button copy = new Button("复制全文");
+    private final Button toggle = new Button("原文");
+    private Consumer<String> onLink;
+    private Function<String, ContextMenu> linkMenu;
+    /** 用户点了“原文”：即使正文可以富渲染也保持文本区 */
+    private boolean userWantsPlain;
+    private boolean richShown;
+
+    ReplyCard(TranscriptModel.ReplyBlock block) {
+        this.block = block;
+        getStyleClass().add("flow-reply");
+        plain = new MessageTextPane("", true);
+        plain.getStyleClass().add("flow-reply-body");
+
+        Label who = new Label("Minion");
+        who.getStyleClass().add("flow-reply-who");
+        Region spacer = new Region();
+        HBox.setHgrow(spacer, Priority.ALWAYS);
+        copy.getStyleClass().add("flow-ghost-button");
+        copy.setFocusTraversable(false);
+        copy.setTooltip(new Tooltip("复制这条回复的全文"));
+        copy.setOnAction(e -> copyAll());
+        toggle.getStyleClass().add("flow-ghost-button");
+        toggle.setFocusTraversable(false);
+        toggle.setTooltip(new Tooltip("在排版视图与可选中的原文之间切换"));
+        toggle.setOnAction(e -> {
+            userWantsPlain = richShown;
+            update();
+        });
+        HBox header = new HBox(8, who, spacer, copy, toggle);
+        header.setAlignment(Pos.CENTER_LEFT);
+        header.getStyleClass().add("flow-reply-header");
+
+        stats.getStyleClass().add("flow-reply-stats");
+        rich.getStyleClass().add("flow-reply-rich");
+        setSpacing(4);
+        setPadding(new Insets(10, 14, 10, 14));
+        getChildren().addAll(header, plain, rich, stats);
+    }
+
+    MessageTextPane textPane() { return plain; }
+
+    /** 当前是否显示富视图（测试与样式诊断用） */
+    boolean isRichShown() { return richShown; }
+
+    Button toggle() { return toggle; }
+
+    void setLinkHandler(Consumer<String> onLink, Function<String, ContextMenu> linkMenu) {
+        this.onLink = onLink;
+        this.linkMenu = linkMenu;
+        plain.setLinkHandler(onLink, linkMenu);
+        if (richShown) rebuildRich();
+    }
+
+    @Override public void update() { update(!block.finalized); }
+
+    void update(boolean streaming) {
+        String shown = ChatView.stripTaskMarker(block.text);
+        boolean canRich = !streaming && block.finalized && ReplyRichness.rich(shown);
+        boolean richNow = canRich && !userWantsPlain;
+        if (richNow != richShown) {
+            richShown = richNow;
+            if (richShown) rebuildRich(); else rich.getChildren().clear();
+            rich.setVisible(richShown);
+            rich.setManaged(richShown);
+            plain.setVisible(!richShown);
+            plain.setManaged(!richShown);
+        }
+        if (!richShown) plain.setText(shown, streaming);
+        toggle.setText(richShown ? "原文" : "排版");
+        toggle.setVisible(canRich);
+        toggle.setManaged(canRich);
+
+        String line = block.stats == null ? "" : block.stats;
+        if (line.startsWith("⏱ ")) line = line.substring(2);
+        stats.setText(line);
+        stats.setVisible(!line.trim().isEmpty());
+        stats.setManaged(!line.trim().isEmpty());
+    }
+
+    private void rebuildRich() {
+        rich.getChildren().clear();
+        for (Block markdown : MarkdownRenderer.parse(ChatView.stripTaskMarker(block.text)))
+            rich.getChildren().add(BlockNodeFactory.create(markdown, onLink, linkMenu));
+    }
+
+    private void copyAll() {
+        try {
+            ClipboardContent value = new ClipboardContent();
+            value.putString(MarkdownRenderer.toPlainText(ChatView.stripTaskMarker(block.text)));
+            Clipboard.getSystemClipboard().setContent(value);
+            copy.setText("已复制");
+        } catch (Exception ignored) {
+            copy.setText("复制失败");
+        }
+        javafx.animation.PauseTransition reset = new javafx.animation.PauseTransition(javafx.util.Duration.seconds(1.5));
+        reset.setOnFinished(e -> copy.setText("复制全文"));
+        reset.play();
+    }
+}

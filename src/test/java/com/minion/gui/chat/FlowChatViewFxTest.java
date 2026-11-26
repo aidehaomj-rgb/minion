@@ -1,0 +1,251 @@
+package com.minion.gui.chat;
+
+import com.google.gson.JsonParser;
+import com.minion.core.config.Config;
+import com.minion.core.tools.ToolResult;
+import com.minion.gui.session.EventList;
+import com.minion.gui.session.EventList.Ev;
+import com.minion.gui.session.EventList.Kind;
+import com.minion.gui.session.SessionController;
+import javafx.application.Platform;
+import javafx.embed.swing.JFXPanel;
+import javafx.event.EventHandler;
+import javafx.scene.Node;
+import javafx.scene.control.Button;
+import javafx.scene.input.MouseEvent;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.VBox;
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.Assert.*;
+import static org.junit.Assert.assertFalse;
+
+/**
+ * 新对话界面的界面冒烟（路线图 T01/T05/T06 骨架）：回放一段事件后块序、折叠、富文本切换与分页正确。
+ * 块序判定本身由 TranscriptModelTest 锁定，这里只验证模型 → 节点的渲染。
+ */
+public class FlowChatViewFxTest {
+    @BeforeClass public static void startFx() { new JFXPanel(); Platform.setImplicitExit(false); }
+
+    @Rule public TemporaryFolder tmp = new TemporaryFolder();
+
+    private static void fx(Runnable action) throws Exception {
+        FutureTask<Void> task = new FutureTask<Void>(action, null);
+        Platform.runLater(task);
+        task.get(30, TimeUnit.SECONDS);
+    }
+
+    /** 顶层块（每行一个） */
+    private static List<Node> blocks(FlowChatView view) {
+        List<Node> out = new ArrayList<Node>();
+        for (Node child : view.getChildren()) {
+            if (child instanceof HBox && child.getStyleClass().contains("flow-row") && ((HBox) child).getChildren().size() == 1)
+                out.add(((HBox) child).getChildren().get(0));
+        }
+        return out;
+    }
+
+    private static com.google.gson.JsonObject args(String json) {
+        return JsonParser.parseString(json).getAsJsonObject();
+    }
+
+    private static Node styled(Node root, String styleClass) {
+        for (Node node : root.lookupAll("." + styleClass)) return node;
+        fail("找不到 ." + styleClass);
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void click(Node node) {
+        EventHandler<MouseEvent> handler = (EventHandler<MouseEvent>) node.getOnMouseClicked();
+        assertNotNull("节点应可点击", handler);
+        handler.handle(new MouseEvent(MouseEvent.MOUSE_CLICKED, 0, 0, 0, 0, javafx.scene.input.MouseButton.PRIMARY, 1,
+                false, false, false, false, true, false, false, false, false, false, null));
+    }
+
+    private static Button historyButton(FlowChatView view, String id) {
+        for (Node node : view.getChildren().get(0).lookupAll(".button"))
+            if (id.equals(node.getId())) return (Button) node;
+        fail("找不到历史按钮 " + id);
+        return null;
+    }
+
+    @Test public void replayRendersUserTimelineRichReplyAndDeliverableInOrder() throws Exception {
+        SessionController c = new SessionController();
+        c.onUserMessage("整理目录");
+        c.onThinking("先看一下结构");
+        c.onToolCall("r1", "Read", args("{\"path\":\"a.txt\"}"));
+        c.onToolResult("r1", "Read", ToolResult.success("文件内容"));
+        c.onContent("## 结论\n\n已整理 3 个文件。\n\n- A\n- B\n");
+        c.onResponseEnd();
+        c.onArtifactCreated(tmp.newFile("报告.docx").getAbsolutePath());
+        FlowChatView view = new FlowChatView(c.eventList(), null);
+        view.setFileLinkHandler(href -> { }, href -> null);
+        fx(() -> view.bind(true));
+
+        fx(() -> {
+            List<Node> blocks = blocks(view);
+            assertEquals("用户 → 执行时间轴 → 最终回复 → 交付物", 4, blocks.size());
+            FlowChatView.UserRow user = (FlowChatView.UserRow) blocks.get(0);
+            assertEquals("你", ((javafx.scene.control.Label) user.getChildren().get(0)).getText());
+
+            TimelineCard timeline = (TimelineCard) blocks.get(1);
+            assertFalse("最终回复定稿后时间轴折叠", timeline.isExpanded());
+            assertTrue(TimelineCard.summaryText(timeline.block(), false).contains("1 步工具"));
+
+            ReplyCard reply = (ReplyCard) blocks.get(2);
+            assertTrue("带标题与列表的回复定稿后切富视图", reply.isRichShown());
+            assertNotNull(reply.lookup(".md-heading"));
+            assertEquals(1, reply.lookupAll(".md-list").size());
+            assertFalse("富视图下不再显示文本区", reply.textPane().isVisible());
+
+            assertTrue(blocks.get(3) instanceof FlowChatView.DeliverableRow);
+            assertEquals(1, blocks.get(3).lookupAll(".artifact-message-link").size());
+        });
+    }
+
+    @Test public void aStreamingReplyStaysPlainTextUntilFinalizedThenTurnsRichAndCanShowTheSource() throws Exception {
+        EventList events = new EventList();
+        FlowChatView view = new FlowChatView(events, null);
+        fx(() -> view.bind(true));
+        fx(() -> {
+            events.add(new Ev(Kind.USER_MESSAGE, "问", null));
+            events.add(new Ev(Kind.CONTENT, "## 标题\n", null));
+            events.add(new Ev(Kind.CONTENT, "正文。\n", null));
+        });
+        fx(() -> {
+            ReplyCard reply = (ReplyCard) blocks(view).get(1);
+            assertFalse("流式阶段保持文本区", reply.isRichShown());
+            assertTrue(reply.textPane().fullText().contains("## 标题"));
+            assertTrue(reply.textPane().isVisible());
+            assertFalse(reply.toggle().isVisible());
+        });
+        fx(() -> events.add(new Ev(Kind.RESPONSE_END, null, null)));
+        fx(() -> {
+            ReplyCard reply = (ReplyCard) blocks(view).get(1);
+            assertTrue("定稿后切富视图", reply.isRichShown());
+            assertNotNull(reply.lookup(".md-heading"));
+            assertFalse("富视图下不再显示文本区", reply.textPane().isVisible());
+            assertTrue(reply.toggle().isVisible());
+            assertEquals("原文", reply.toggle().getText());
+            reply.toggle().fire();   // 切到可选中的原文
+            assertFalse(reply.isRichShown());
+            assertTrue(reply.textPane().isVisible());
+            assertTrue(reply.textPane().fullText().contains("## 标题"));
+            assertEquals("排版", reply.toggle().getText());
+            reply.toggle().fire();
+            assertTrue(reply.isRichShown());
+        });
+    }
+
+    /** 纯段落回答保持可选中，不出现切换按钮 */
+    @Test public void aPlainReplyStaysSelectable() throws Exception {
+        EventList events = new EventList();
+        FlowChatView view = new FlowChatView(events, null);
+        fx(() -> view.bind(true));
+        fx(() -> {
+            events.add(new Ev(Kind.USER_MESSAGE, "问", null));
+            events.add(new Ev(Kind.CONTENT, "已完成，共 3 个文件。", null));
+            events.add(new Ev(Kind.RESPONSE_END, null, null));
+        });
+        fx(() -> {
+            ReplyCard reply = (ReplyCard) blocks(view).get(1);
+            assertFalse(reply.isRichShown());
+            assertFalse(reply.toggle().isVisible());
+            assertFalse(reply.toggle().isManaged());
+            assertTrue("纯文本回答保持可拖选的文本区", reply.textPane().isVisible());
+            assertFalse(reply.textPane().contentArea().isEditable());
+        });
+    }
+
+    @Test public void theTimelineExpandsOnHeaderClickAndListsEveryStep() throws Exception {
+        SessionController c = new SessionController();
+        c.onUserMessage("核对");
+        c.onThinking("想一想");
+        c.onToolCall("r1", "Read", args("{}"));
+        c.onToolResult("r1", "Read", ToolResult.success("内容"));
+        c.onContent("完成。");
+        c.onResponseEnd();
+        FlowChatView view = new FlowChatView(c.eventList(), null);
+        fx(() -> view.bind(true));
+        fx(() -> {
+            TimelineCard timeline = (TimelineCard) blocks(view).get(1);
+            assertFalse(timeline.isExpanded());
+            click(styled(timeline, "flow-timeline-header"));
+            assertTrue(timeline.isExpanded());
+            assertEquals("思考 + 工具调用各一步", 2, timeline.stepNodes().size());
+            click(styled(timeline, "flow-timeline-header"));
+            assertFalse(timeline.isExpanded());
+        });
+    }
+
+    @Test public void kernelControlMessagesRenderAsHintsNotAsUserInput() throws Exception {
+        EventList events = new EventList();
+        FlowChatView view = new FlowChatView(events, null);
+        fx(() -> view.bind(true));
+        fx(() -> events.add(new Ev(Kind.USER_MESSAGE, "[技能激活] 目录整理", null, null, null, 1L, true)));
+        fx(() -> {
+            FlowChatView.UserRow row = (FlowChatView.UserRow) blocks(view).get(0);
+            assertEquals("系统提示", ((javafx.scene.control.Label) row.getChildren().get(0)).getText());
+        });
+    }
+
+    @Test public void longSessionsArePagedAndOlderHistoryCanBeLoaded() throws Exception {
+        EventList events = new EventList();
+        for (int i = 0; i < 400; i++) events.add(new Ev(Kind.USER_MESSAGE, "消息 " + i, null));
+        FlowChatView view = new FlowChatView(events, null);
+        fx(() -> view.bind(true));
+        fx(() -> {
+            assertEquals(FlowChatView.HISTORY_PAGE_SIZE, blocks(view).size());
+            FlowChatView.UserRow last = (FlowChatView.UserRow) blocks(view).get(blocks(view).size() - 1);
+            assertTrue(textOf(last).contains("消息 399"));
+            Button older = historyButton(view, "history-older");
+            assertFalse(older.isDisabled());
+            older.fire();
+            assertEquals(FlowChatView.HISTORY_PAGE_SIZE, blocks(view).size());
+            assertTrue("翻到更早一页", textOf((VBox) blocks(view).get(0)).contains("消息 100"));
+        });
+    }
+
+    private static String textOf(VBox row) {
+        for (Node node : row.getChildren()) if (node instanceof MessageTextPane) return ((MessageTextPane) node).fullText();
+        return "";
+    }
+
+    @Test public void theModeSwitchSelectsTheRightView() throws Exception {
+        Config defaults = Config.load(tmp.newFolder("default").toPath());
+        assertTrue("默认是新对话界面", TranscriptView.isFlow(defaults));
+        assertEquals("flow", defaults.chatMode());
+        assertEquals(880, defaults.readerMaxWidth());
+
+        java.nio.file.Path classic = tmp.newFolder("classic").toPath();
+        Files.write(classic.resolve("config.properties"), "ui.chat.mode=classic\nui.reader.maxWidth=0\n".getBytes(StandardCharsets.UTF_8));
+        Config old = Config.load(classic);
+        assertFalse(TranscriptView.isFlow(old));
+        assertEquals("铺满", 0, old.readerMaxWidth());
+
+        java.nio.file.Path broken = tmp.newFolder("broken").toPath();
+        Files.write(broken.resolve("config.properties"), "ui.reader.maxWidth=abc\n".getBytes(StandardCharsets.UTF_8));
+        assertEquals("非法值回默认", 880, Config.load(broken).readerMaxWidth());
+
+        assertTrue(new ChatView(new EventList(), null) instanceof TranscriptView);
+        assertTrue(new FlowChatView(new EventList(), null) instanceof TranscriptView);
+    }
+
+    @Test public void theReadingColumnNeverExceedsTheConfiguredWidth() {
+        assertEquals(880, FlowChatView.columnWidth(1200, 880), 0.001);
+        assertEquals(600, FlowChatView.columnWidth(600, 880), 0.001);
+        assertEquals(2000, FlowChatView.columnWidth(2000, 0), 0.001);
+        assertEquals("过窄时保留最小可读宽度", 240, FlowChatView.columnWidth(100, 880), 0.001);
+    }
+}

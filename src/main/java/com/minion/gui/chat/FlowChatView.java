@@ -1,0 +1,554 @@
+package com.minion.gui.chat;
+
+import com.minion.core.agent.SteeringReceipt;
+import com.minion.core.config.Config;
+import com.minion.gui.icon.IconFactory;
+import com.minion.gui.session.EventList;
+import com.minion.gui.session.EventList.Ev;
+import com.minion.gui.session.EventList.Kind;
+import com.minion.gui.session.SessionHandle;
+import javafx.application.Platform;
+import javafx.geometry.Insets;
+import javafx.geometry.Pos;
+import javafx.scene.Node;
+import javafx.scene.Parent;
+import javafx.scene.control.Button;
+import javafx.scene.control.ContextMenu;
+import javafx.scene.control.Label;
+import javafx.scene.control.ScrollPane;
+import javafx.scene.control.Tooltip;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
+import javafx.scene.layout.VBox;
+import javafx.scene.shape.SVGPath;
+
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.DoubleConsumer;
+import java.util.function.Function;
+
+/**
+ * 新对话界面（{@code ui.chat.mode=flow}）：按“输入 → 执行时间轴 → 最终回复 → 交付物”组织的居中阅读列。
+ *
+ * <p>与 {@link ChatView}（classic）共用事件缓冲、分页、会话视图缓存和滚动策略；块序由纯逻辑的
+ * {@link TranscriptModel} 决定，这里只负责把模型的变动增量渲染成节点：
+ * 用户块、系统行、时间轴卡片、回复卡（流式文本 → 定稿富文本）、子 Agent 矩阵卡、交付物卡。
+ * 错误与命令结果始终独立可见，不进折叠区。
+ */
+public final class FlowChatView extends VBox implements TranscriptView {
+
+    /** 一页最多这么多条可见事件（与 classic 一致；流式增量在分页时已合并） */
+    static final int HISTORY_PAGE_SIZE = 150;
+    /** 顶层块上限：超过即按最近一页事件重建。必须大于一页的事件数，否则贴着上限时每来一个事件都要重建 */
+    static final int MAX_BLOCKS = 200;
+    static final double ROW_PADDING = 16;
+    static final int DEFAULT_READER_MAX_WIDTH = 880;
+
+    private static final String EMPTY_HINT = "输入消息开始新的会话";
+
+    private final EventList events;
+    private final SessionHandle handle;
+    private final TranscriptModel model = new TranscriptModel();
+    private final Map<TranscriptModel.Block, Node> nodes = new IdentityHashMap<TranscriptModel.Block, Node>();
+    /** 全部可选中正文：任一获得焦点即清掉其余的选区（Ctrl+C 只复制焦点块） */
+    private final List<MessageTextPane> selectables = new ArrayList<MessageTextPane>();
+    /** 阅读列当前宽度：各块与输入舱共用，绑定到每个块的 maxWidth */
+    private final javafx.beans.property.ReadOnlyDoubleWrapper columnWidth =
+            new javafx.beans.property.ReadOnlyDoubleWrapper(560);
+
+    private final Button older = new Button("更早");
+    private final Button newer = new Button("较新");
+    private final Button latest = new Button("回到最新");
+    private final Button archiveButton = new Button();
+    private int archivedFiles;
+    private Runnable openArtifactArchive = () -> {};
+    private final Label pageInfo = new Label();
+    private final HBox historyBar = new HBox(6, older, newer, latest, pageInfo, archiveButton);
+    private final List<Integer> forwardPages = new ArrayList<Integer>();
+    private int pageStart, pageEnd;
+    private boolean browsingHistory;
+
+    private int replayed;
+    private int bindEpoch;
+    private boolean bound;
+    private boolean replaying;
+    private boolean empty = true;
+    private double savedVvalue = 1.0;
+    private Runnable scrollBottomRequest;
+    private DoubleConsumer trimListener;
+    private Consumer<String> fileLinkHandler;
+    private Function<String, ContextMenu> fileLinkMenu;
+
+    public FlowChatView(EventList events, SessionHandle handle) {
+        this.events = events;
+        this.handle = handle;
+        getStyleClass().addAll("panel-dark", "flow-transcript");
+        setSpacing(12);
+        setPadding(new Insets(14, ROW_PADDING, 14, ROW_PADDING));
+        widthProperty().addListener((obs, ov, nv) -> updateColumnWidth());
+        historyBar.getStyleClass().add("history-navigation");
+        older.setId("history-older");
+        older.setAccessibleText("加载更早历史");
+        older.setTooltip(new Tooltip("加载更早历史"));
+        newer.setTooltip(new Tooltip("查看较新一页"));
+        latest.setTooltip(new Tooltip("返回最新消息"));
+        archiveButton.setId("artifact-archive-button");
+        archiveButton.setMinWidth(Region.USE_PREF_SIZE);
+        archiveButton.setOnAction(e -> openArtifactArchive.run());
+        archiveButton.managedProperty().bind(archiveButton.visibleProperty());
+        archiveButton.setTooltip(new Tooltip("打开右侧工作区的成果列表"));
+        pageInfo.getStyleClass().add("history-info");
+        pageInfo.setMinWidth(0);
+        pageInfo.setTooltip(new Tooltip("每页最多 " + HISTORY_PAGE_SIZE + " 条。浏览历史时，新消息不会打断当前阅读。"));
+        HBox.setHgrow(pageInfo, Priority.ALWAYS);
+        newer.visibleProperty().bind(newer.disableProperty().not());
+        newer.managedProperty().bind(newer.visibleProperty());
+        latest.visibleProperty().bind(latest.disableProperty().not());
+        latest.managedProperty().bind(latest.visibleProperty());
+        clear();
+        older.setOnAction(e -> {
+            forwardPages.add(pageEnd);
+            browsingHistory = true;
+            showPage(pageStart);
+        });
+        newer.setOnAction(e -> {
+            if (!forwardPages.isEmpty()) showPage(forwardPages.remove(forwardPages.size() - 1));
+        });
+        latest.setOnAction(e -> { browsingHistory = false; forwardPages.clear(); bind(true); });
+    }
+
+    public static FlowChatView forSession(SessionHandle h) {
+        return new FlowChatView(h.controller.eventList(), h);
+    }
+
+    /** minHeight = prefHeight：防止 ScrollPane 压缩内容后长消息被压矮出现内部滚动条（与 classic 同因） */
+    @Override
+    protected double computeMinHeight(double width) {
+        return computePrefHeight(width);
+    }
+
+    @Override public SessionHandle handle() { return handle; }
+
+    @Override public javafx.scene.Node node() { return this; }
+
+    @Override public void setOpenArtifactArchive(Runnable open) { openArtifactArchive = open; }
+
+    @Override public void rememberVvalue(double v) { this.savedVvalue = v; }
+
+    @Override public double savedVvalue() { return savedVvalue; }
+
+    @Override public void setScrollBottomRequest(Runnable r) { this.scrollBottomRequest = r; }
+
+    @Override public void setTrimListener(DoubleConsumer listener) { this.trimListener = listener; }
+
+    @Override
+    public void setFileLinkHandler(Consumer<String> handler, Function<String, ContextMenu> menu) {
+        fileLinkHandler = handler;
+        fileLinkMenu = menu;
+        for (MessageTextPane pane : selectables) pane.setLinkHandler(handler, menu);
+        for (Node node : nodes.values()) {
+            if (node instanceof ReplyCard) ((ReplyCard) node).setLinkHandler(handler, menu);
+            else if (node instanceof TimelineCard) ((TimelineCard) node).setLinkHandler(handler, menu);
+        }
+    }
+
+    /** 阅读列宽度规则（纯函数，可单测）：不超过配置上限；上限为 0 表示铺满 */
+    static double columnWidth(double available, double maxWidth) {
+        double room = Math.max(240, available);
+        return maxWidth > 0 ? Math.min(room, maxWidth) : room;
+    }
+
+    private void updateColumnWidth() {
+        double available = getWidth() - getPadding().getLeft() - getPadding().getRight();
+        columnWidth.set(columnWidth(available, readerMaxWidth()));
+    }
+
+    static int readerMaxWidth() {
+        Config config = com.minion.gui.MinionApp.config();
+        return config == null ? DEFAULT_READER_MAX_WIDTH : config.readerMaxWidth();
+    }
+
+    // ==================== 事件绑定与分页（与 classic 同一套生命周期） ====================
+
+    @Override
+    public void bind(boolean active) {
+        if (active) {
+            final int epoch = ++bindEpoch;
+            bound = true;
+            EventList.Listener listener = e -> Platform.runLater(() -> {
+                if (!bound || bindEpoch != epoch) return;
+                replayed++;
+                if (!browsingHistory) {
+                    pageEnd = replayed;
+                    onEventFx(e);
+                } else if (e.kind == Kind.STEERING_UPDATE) {
+                    onEventFx(e);
+                }
+                updateHistoryBar();
+            });
+            EventList.Replay tail = events.rebindRecent(listener, events.size(), 1, 1);
+            replayed = tail.nextIndex;
+            showPage(browsingHistory ? pageEnd : replayed);
+        } else {
+            bound = false;
+            bindEpoch++;
+            events.setActive(false, null);
+        }
+    }
+
+    @Override public void clear() {
+        resetNodes();
+        forwardPages.clear();
+        browsingHistory = false;
+        pageStart = pageEnd = 0;
+        archivedFiles = 0;
+        updateHistoryBar();
+        empty = true;
+        replayed = 0;
+        nodes.clear();
+        selectables.clear();
+        model.reset();
+        getChildren().add(emptyHint(EMPTY_HINT));
+    }
+
+    private void showPage(int before) {
+        EventList.Page page = events.pageBefore(before, HISTORY_PAGE_SIZE);
+        pageStart = page.start;
+        pageEnd = page.end;
+        archivedFiles = 0;
+        resetNodes();
+        nodes.clear();
+        selectables.clear();
+        model.reset();
+        replaying = true;
+        try {
+            for (Ev e : page.events) {
+                if (e.kind == Kind.ARTIFACT_ARCHIVE) archivedFiles = parseCount(e.text);
+                else model.accept(e);
+            }
+            model.finishReplay(handle != null && handle.running);
+            for (TranscriptModel.Block block : model.blocks()) appendNode(block);
+        } finally {
+            replaying = false;
+        }
+        if (model.blocks().isEmpty())
+            getChildren().add(emptyHint(page.end == 0 ? EMPTY_HINT : "此页暂无可显示内容；可加载更早历史或返回最新消息"));
+        updateHistoryBar();
+    }
+
+    private static int parseCount(String text) {
+        try { return Integer.parseInt(text.trim()); }
+        catch (RuntimeException invalid) { return 0; }
+    }
+
+    private void onEventFx(Ev e) {
+        if (e.kind == Kind.ARTIFACT_ARCHIVE) {
+            archivedFiles = parseCount(e.text);
+            return;
+        }
+        model.accept(e);
+        applyChanges(model.drain());
+        if (!replaying && e.kind == Kind.USER_MESSAGE && scrollBottomRequest != null) scrollBottomRequest.run();
+    }
+
+    @Override public void appendSystemLine(String text) {
+        onEventFx(new Ev(Kind.SYSTEM, text, null));
+    }
+
+    private void applyChanges(List<TranscriptModel.Change> changes) {
+        Node anchor = collapsingAnchor(changes);
+        for (TranscriptModel.Change change : changes) {
+            switch (change.type) {
+                case ADD: appendNode(change.block); break;
+                case UPDATE: updateNode(change.block); break;
+                case REMOVE: removeNode(change.block); break;
+                default: break;
+            }
+        }
+        if (anchor != null) keepInPlace(anchor);
+        trim();
+    }
+
+    /** 有时间轴即将自动折叠时，返回它后面那一行：折叠会让上方内容变矮，需要保住用户正在看的位置 */
+    private Node collapsingAnchor(List<TranscriptModel.Change> changes) {
+        for (TranscriptModel.Change change : changes) {
+            if (change.type != TranscriptModel.ChangeType.UPDATE) continue;
+            if (!(change.block instanceof TranscriptModel.TimelineBlock)) continue;
+            Node node = nodes.get(change.block);
+            if (!(node instanceof TimelineCard)) continue;
+            if (((TimelineCard) node).isExpanded() && !((TranscriptModel.TimelineBlock) change.block).expanded) {
+                List<Node> children = getChildren();
+                int index = children.indexOf(node.getParent());
+                return index >= 0 && index + 1 < children.size() ? children.get(index + 1) : null;
+            }
+        }
+        return null;
+    }
+
+    /** 视口顶部的绝对位置守恒：折叠后内容变矮，按锚点行的位移修正 vvalue（贴底时交给自动跟随） */
+    private void keepInPlace(Node anchor) {
+        ScrollPane scroll = scrollPaneOf(this);
+        if (scroll == null) return;
+        double viewport = scroll.getViewportBounds().getHeight();
+        double height = getLayoutBounds().getHeight();
+        final double v = scroll.getVvalue();
+        if (height - viewport <= 0 || v >= 0.999) return;
+        final double before = topOf(anchor);
+        final double top = v * (height - viewport);
+        Platform.runLater(() -> Platform.runLater(() -> {
+            double scrollable = getLayoutBounds().getHeight() - viewport;
+            if (scrollable <= 0) return;
+            double target = top + (topOf(anchor) - before);
+            scroll.setVvalue(Math.max(0.0, Math.min(1.0, target / scrollable)));
+        }));
+    }
+
+    /** 节点左上角到本视图顶部的距离 */
+    private double topOf(Node node) {
+        double top = 0;
+        for (Node n = node; n != this && n != null; n = n.getParent()) top += n.getLayoutY();
+        return top;
+    }
+
+    private static ScrollPane scrollPaneOf(Node node) {
+        for (Parent parent = node.getParent(); parent != null; parent = parent.getParent())
+            if (parent instanceof ScrollPane) return (ScrollPane) parent;
+        return null;
+    }
+
+    private void trim() {
+        if (replaying || model.blocks().size() <= MAX_BLOCKS) return;
+        Map<TranscriptModel.Block, Node> old = new IdentityHashMap<TranscriptModel.Block, Node>(nodes);
+        double before = totalHeight();
+        showPage(replayed);
+        double retained = 0;
+        for (Map.Entry<TranscriptModel.Block, Node> entry : old.entrySet()) {
+            if (nodes.get(entry.getKey()) == null) continue;
+            retained += entry.getValue().getParent().getLayoutBounds().getHeight() + getSpacing();
+        }
+        if (trimListener != null) trimListener.accept(Math.max(0, before - retained));
+    }
+
+    private double totalHeight() {
+        double total = 0;
+        for (Node child : getChildren()) total += child.getLayoutBounds().getHeight() + getSpacing();
+        return total;
+    }
+
+    // ==================== 块 → 节点 ====================
+
+    private void resetNodes() {
+        getChildren().clear();
+        getChildren().add(historyBar);
+    }
+
+    private void updateHistoryBar() {
+        older.setDisable(pageStart == 0);
+        older.setVisible(pageStart > 0 || browsingHistory);
+        older.setManaged(older.isVisible());
+        newer.setDisable(forwardPages.isEmpty());
+        latest.setDisable(!browsingHistory);
+        historyBar.setVisible(pageStart > 0 || browsingHistory || archivedFiles > 0);
+        historyBar.setManaged(historyBar.isVisible());
+        pageInfo.setText(browsingHistory ? "历史浏览" : pageStart > 0 ? "对话历史" : "");
+        archiveButton.setVisible(archivedFiles > 0);
+        if (archivedFiles > 0) archiveButton.setText("历史成果 · " + archivedFiles);
+    }
+
+    private Node emptyHint(String content) {
+        Label label = new Label(content);
+        label.setWrapText(true);
+        label.getStyleClass().add("transcript-hint");
+        label.maxWidthProperty().bind(columnWidth);
+        HBox row = new HBox(label);
+        row.setAlignment(Pos.TOP_CENTER);
+        return row;
+    }
+
+    private Node wrap(Region content) {
+        content.maxWidthProperty().bind(columnWidth);
+        HBox.setHgrow(content, Priority.ALWAYS);   // 铺到列宽；比列窄时（过窄窗口）居中
+        HBox row = new HBox(content);
+        row.setAlignment(Pos.TOP_CENTER);
+        row.getStyleClass().add("flow-row");
+        return row;
+    }
+
+    private Region render(TranscriptModel.Block block) {
+        switch (block.kind) {
+            case USER: return new UserRow((TranscriptModel.UserBlock) block);
+            case SYSTEM: return new SystemRow((TranscriptModel.SystemBlock) block);
+            case TIMELINE: return new TimelineCard((TranscriptModel.TimelineBlock) block);
+            case REPLY: return new ReplyCard((TranscriptModel.ReplyBlock) block);
+            case DELIVERABLE: return new DeliverableRow((TranscriptModel.DeliverableBlock) block);
+            case AGENTS: return new AgentsCard((TranscriptModel.AgentsBlock) block, handle);
+            case ASK: return new AskRow((TranscriptModel.AskBlock) block);
+            default: throw new IllegalStateException("未知块类型 " + block.kind);
+        }
+    }
+
+    private void appendNode(TranscriptModel.Block block) {
+        if (empty) {
+            resetNodes();
+            empty = false;
+        }
+        Region node = render(block);
+        nodes.put(block, node);
+        getChildren().add(wrap(node));
+        if (node instanceof BlockView) ((BlockView) node).update();
+    }
+
+    private void updateNode(TranscriptModel.Block block) {
+        Node node = nodes.get(block);
+        if (node instanceof BlockView) ((BlockView) node).update();
+    }
+
+    private void removeNode(TranscriptModel.Block block) {
+        Node node = nodes.remove(block);
+        if (node != null && node.getParent() != null) getChildren().remove(node.getParent());
+    }
+
+    private MessageTextPane pane(String text, boolean markdown, boolean artifact) {
+        MessageTextPane pane = new MessageTextPane(text, markdown, artifact);
+        pane.contentArea().getStyleClass().add("log-body");
+        selectables.add(pane);
+        if (fileLinkHandler != null) pane.setLinkHandler(fileLinkHandler, fileLinkMenu);
+        pane.contentArea().focusedProperty().addListener((obs, ov, nv) -> {
+            if (!Boolean.TRUE.equals(nv)) return;
+            for (MessageTextPane other : selectables) if (other != pane) other.contentArea().deselect();
+        });
+        return pane;
+    }
+
+    // ==================== 简单行 ====================
+
+    /** 用户输入 / 运行中补充 / 对提问的回答；引导回执按最新状态原地刷新徽标 */
+    final class UserRow extends VBox implements BlockView {
+        private final TranscriptModel.UserBlock block;
+        private final Label tag = new Label();
+        private final MessageTextPane body;
+
+        UserRow(TranscriptModel.UserBlock block) {
+            this.block = block;
+            getStyleClass().add("flow-user");
+            tag.getStyleClass().add("flow-user-tag");
+            body = pane(block.text == null ? "" : block.text, false, false);
+            body.getStyleClass().add("flow-user-body");
+            setSpacing(4);
+            getChildren().addAll(tag, body);
+        }
+
+        @Override public void update() {
+            getStyleClass().removeAll("flow-user-control", "flow-user-answer", "flow-user-supplement");
+            if (block.control) {
+                tag.setText("系统提示");
+                getStyleClass().add("flow-user-control");
+            } else if (block.steeringId != null) {
+                SteeringReceipt receipt = events.steeringReceipt(block.steeringId);
+                tag.setText(ChatView.steeringBadge(receipt == null ? new SteeringReceipt() : receipt));
+                getStyleClass().add("flow-user-supplement");
+            } else if (block.answer) {
+                tag.setText("你的回答");
+                getStyleClass().add("flow-user-answer");
+            } else if (block.supplement) {
+                tag.setText("补充");
+                getStyleClass().add("flow-user-supplement");
+            } else {
+                tag.setText("你");
+            }
+        }
+    }
+
+    /** 独立的系统行：错误、警告、命令结果。不折叠 */
+    final class SystemRow extends HBox implements BlockView {
+        private final TranscriptModel.SystemBlock block;
+
+        SystemRow(TranscriptModel.SystemBlock block) {
+            this.block = block;
+            getStyleClass().add("flow-system");
+            setSpacing(8);
+            setAlignment(Pos.TOP_LEFT);
+            MessageTextPane body = pane(block.text, false, false);
+            body.getStyleClass().add("flow-system-body");
+            getChildren().addAll(new Region(), body);
+        }
+
+        @Override public void update() {
+            getStyleClass().removeAll("flow-system-error", "flow-system-warning");
+            if (block.error) getStyleClass().add("flow-system-error");
+            else if (block.warning) getStyleClass().add("flow-system-warning");
+            SVGPath icon = block.error ? IconFactory.error() : IconFactory.help();
+            IconFactory.size(icon, 13);
+            icon.getStyleClass().add("flow-system-icon");
+            HBox.setMargin(icon, new Insets(3, 0, 0, 0));
+            getChildren().set(0, icon);
+        }
+    }
+
+    /** 模型的提问：始终可见，不进折叠区；回答以“你的回答”用户块紧随其后 */
+    final class AskRow extends VBox implements BlockView {
+        private final TranscriptModel.AskBlock block;
+        private final Label header = new Label();
+        private final Label state = new Label();
+
+        AskRow(TranscriptModel.AskBlock block) {
+            this.block = block;
+            getStyleClass().add("flow-ask");
+            header.getStyleClass().add("flow-ask-header");
+            state.getStyleClass().add("flow-ask-state");
+            MessageTextPane body = pane(ChatView.askQuestionOf(block.arguments), false, false);
+            body.getStyleClass().add("flow-ask-body");
+            setSpacing(4);
+            getChildren().addAll(header, body, state);
+        }
+
+        @Override public void update() {
+            header.setText(ChatView.askSummaryText(block.arguments));
+            boolean answered = block.answered;
+            state.setText(answered ? "已回答" : "等待你的回答");
+            state.setVisible(answered);
+            state.setManaged(answered);
+            getStyleClass().remove("flow-ask-pending");
+            if (!answered) getStyleClass().add("flow-ask-pending");
+        }
+    }
+
+    /** 交付物行：先以可点击的文件链接列出（连续的交付物合并成一块）；英雄卡片见后续提交 */
+    final class DeliverableRow extends VBox implements BlockView {
+        private final TranscriptModel.DeliverableBlock block;
+        private int rendered;
+
+        DeliverableRow(TranscriptModel.DeliverableBlock block) {
+            this.block = block;
+            getStyleClass().add("flow-deliverables");
+            setSpacing(4);
+        }
+
+        @Override public void update() {
+            while (rendered < block.paths.size()) {
+                String path = block.paths.get(rendered++);
+                try {
+                    java.nio.file.Path file = java.nio.file.Paths.get(path).toAbsolutePath().normalize();
+                    String label = file.getFileName().toString().replace("[", "\\[").replace("]", "\\]");
+                    MessageTextPane link = pane("[" + label + "](" + file.toUri().toASCIIString() + ")", true, true);
+                    link.getStyleClass().add("flow-deliverable-link");
+                    getChildren().add(link);
+                } catch (RuntimeException invalid) {
+                    getChildren().add(pane(path, false, false));
+                }
+            }
+        }
+    }
+
+    static List<Node> rows(FlowChatView view) {
+        List<Node> out = new ArrayList<Node>();
+        for (Node child : view.getChildren()) {
+            if (child.getStyleClass().contains("flow-row")) out.add(child);
+        }
+        return out;
+    }
+}

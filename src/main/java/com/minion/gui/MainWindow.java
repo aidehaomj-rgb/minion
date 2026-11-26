@@ -3,7 +3,7 @@ package com.minion.gui;
 import com.minion.core.agent.RetryProgress;
 import com.minion.core.config.ModelConfig;
 import com.minion.core.config.WorkspaceConfig;
-import com.minion.gui.chat.ChatView;
+import com.minion.gui.chat.TranscriptView;
 import com.minion.gui.dialog.ConfirmSheet;
 import com.minion.gui.dialog.NewProjectDialog;
 import com.minion.gui.dialog.SettingsDialog;
@@ -69,15 +69,15 @@ public class MainWindow {
     private SessionListView sessionList;
     private ProjectSidebarView projectSidebar;
     private AutomationCenter automationCenter;
-    private ChatView chatView;
+    private TranscriptView chatView;
     private ScrollPane chatScroll;
     private final AutoScrollPolicy policy = new AutoScrollPolicy();
     /** 按项目内会话句柄缓存，避免不同项目复制得到的同 ID 会话误绑。
      *  LRU 上限 8 个：每视图常驻最多 200 段 TextArea 节点，无上限时长开多会话内存只增不减；
      *  逐出最久未访问的视图（当前展示的视图不逐出），逐出前解绑直通监听，重开时从事件缓冲全量重建。 */
-    private final Map<SessionHandle, ChatView> viewCache =
-            new LinkedHashMap<SessionHandle, ChatView>(16, 0.75f, true) {
-                @Override protected boolean removeEldestEntry(Map.Entry<SessionHandle, ChatView> eldest) {
+    private final Map<SessionHandle, TranscriptView> viewCache =
+            new LinkedHashMap<SessionHandle, TranscriptView>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<SessionHandle, TranscriptView> eldest) {
                     if (size() <= 8 || eldest.getValue() == chatView) return false;
                     eldest.getValue().bind(false);
                     return true;
@@ -459,12 +459,12 @@ public class MainWindow {
                     artifactPreview.clear();
                     updateReportButton(h);
                     if (chatView != null) chatView.rememberVvalue(chatScroll.getVvalue()); // 切走前记滚动位置
-                    ChatView cached = viewCache.get(h);
+                    TranscriptView cached = viewCache.get(h);
                     if (cached != null) {
                         // 缓存命中：不重建消息区，只增量重放上次绑定后的新事件（毫秒级），恢复滚动位置
                         chatView = cached;
                         chatView.bind(true);
-                        chatScroll.setContent(chatView);
+                        chatScroll.setContent(chatView.node());
                         chatScroll.setVvalue(chatView.savedVvalue());
                         if (inputView != null) inputView.bindSession(h);
                         refreshSidebar(); // 激活即刷新该会话相对时间（不停留切换前旧值）
@@ -473,7 +473,7 @@ public class MainWindow {
                         runningIndicator.setCompressing(false); // 切会话复位压缩态（压缩事件按会话隔离）
                         return;
                     }
-                    chatView = ChatView.forSession(h);
+                    chatView = TranscriptView.forSession(h, MinionApp.config());
                     chatView.setFileLinkHandler(href->{if(manager.currentSession()==h)fileLinks.open(sessionFileLink(h,href));},
                             href->fileLinks.menu(sessionFileLink(h,href),path->openArtifactPreview(h,path.toString())));
                     chatView.setOpenArtifactArchive(() -> {
@@ -502,7 +502,7 @@ public class MainWindow {
                         chatScroll.setVvalue(Math.max(0.0, Math.min(1.0, v2)));
                     })));
                     chatView.bind(true);
-                    chatScroll.setContent(chatView);
+                    chatScroll.setContent(chatView.node());
                     if (inputView != null) inputView.bindSession(h);
                     refreshSidebar(); // 激活即刷新该会话相对时间（不停留切换前旧值）
                     runningIndicator.setRunning(h.running);

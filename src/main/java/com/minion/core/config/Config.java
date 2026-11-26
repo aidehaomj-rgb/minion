@@ -323,6 +323,18 @@ public class Config {
     public boolean enterSends() { return Boolean.parseBoolean(get("input.enterSends", "true")); }
     /** 工作台主题 id；未知值由 Theme 统一回落深夜黑。 */
     public String uiTheme() { return get("ui.theme", "obsidian"); }
+    /** 对话界面：flow=新对话界面（执行时间轴/富文本回复/子Agent矩阵卡）；classic=原控制台式消息区 */
+    public String chatMode() {
+        String mode = get("ui.chat.mode", "flow");
+        return mode == null ? "flow" : mode.trim().toLowerCase(java.util.Locale.ROOT);
+    }
+    /** 阅读列最大宽度（像素）：对话区各块与输入舱共用；0=铺满；非法或负数回退 880 */
+    public int readerMaxWidth() {
+        try {
+            int width = Integer.parseInt(get("ui.reader.maxWidth", "880").trim());
+            return width < 0 ? 880 : width;
+        } catch (RuntimeException invalid) { return 880; }
+    }
     public Set<String> whitelistTools()    { return csv(get("confirm.whitelist.tools", "")); }
     public Set<String> whitelistCommands() { return csv(get("confirm.whitelist.commands", "")); }
     private static Set<String> csv(String s) {

@@ -29,8 +29,9 @@ import java.util.function.DoubleConsumer;
  * 正文 TextArea 高度自适应（MessageTextArea）内容全部平铺、无内部滚动条；
  * 段内原生拖选/Ctrl+C/右键复制。
  * 流式身份三值 StreamKind：THINK/REPLY 末段就地更新正文，NONE 静态行（输入/工具/系统等）永不参与就地更新。
+ * 作为 classic 对话界面实现 {@link TranscriptView}（ui.chat.mode=classic）。
  */
-public class ChatView extends VBox {
+public class ChatView extends VBox implements TranscriptView {
 
     /** 空会话占位文本（只读 TextArea 不显示 promptText，用文本代替） */
     private static final String EMPTY_HINT = "输入消息开始新的会话";
@@ -199,7 +200,8 @@ public class ChatView extends VBox {
     }
 
     /** 本视图绑定的会话句柄（MainWindow 判断「删除的是当前展示会话」用） */
-    public SessionHandle handle() { return handle; }
+    @Override public SessionHandle handle() { return handle; }
+    @Override public javafx.scene.Node node() { return this; }
     public void setOpenArtifactArchive(Runnable open) { openArtifactArchive = open; }
 
     /**

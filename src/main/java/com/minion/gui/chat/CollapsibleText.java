@@ -83,14 +83,21 @@ public class CollapsibleText extends VBox {
         update();
     }
 
-    /** 流式内容更新（思考段）：更新正文并强制展开——流式过程内容持续增长，
-     *  折叠会遮挡实时输出；思考结束由 finalizeThinking 收起，工具仍按长度定稿 */
-    public void setStreamText(String t) {
-        this.text = t == null ? "" : t;
-        expanded = true;
-        textPane.setText(this.text, true);
-        update();
-    }
+        /** 流式内容更新（思考段）：更新正文并强制展开——流式过程内容持续增长，
+         *  折叠会遮挡实时输出；思考结束由 finalizeThinking 收起，工具仍按长度定稿 */
+        public void setStreamText(String t) {
+            this.text = t == null ? "" : t;
+            expanded = true;
+            textPane.setText(this.text, true);
+            update();
+        }
+
+        /** 定稿后整体替换正文（新对话界面里降级的过程说明、收尾的思考）：不改变当前展开状态，也不进入流式模式 */
+        public void setFinalText(String t) {
+            this.text = t == null ? "" : t;
+            textPane.setText(expanded ? this.text : "", false);
+            update();
+        }
 
     /** 内容定稿：按最终长度决定折叠态（≥阈值折叠、短内容展开），流式结束后调用一次 */
     public void finalizeLength() {

@@ -1454,3 +1454,162 @@
     -fx-border-radius: 8;
     -fx-padding: 8;
 }
+
+/* ===== 新对话界面（ui.chat.mode=flow）：居中阅读列、执行时间轴、回复卡、子Agent矩阵卡 =====
+   全部取 -wb-* 令牌，七套主题共用；滚动区内不用阴影和模糊；文字底色一律不透明（保护 FX8 LCD 子像素）。 */
+.minion-workbench .flow-transcript { -fx-spacing: 12; -fx-padding: 14 16 14 16; }
+.minion-workbench .flow-row { -fx-alignment: top-center; }
+
+/* 用户块：标签 + 气泡 */
+.minion-workbench .flow-user { -fx-spacing: 4; }
+.minion-workbench .flow-user-tag {
+    -fx-text-fill: -wb-accent-strong;
+    -fx-font-size: 12px;
+    -fx-font-weight: bold;
+    -fx-padding: 0 4 0 4;
+}
+.minion-workbench .flow-user-body {
+    -fx-background-color: -wb-surface;
+    -fx-background-radius: 10;
+    -fx-border-color: -wb-border;
+    -fx-border-radius: 10;
+    -fx-border-width: 1;
+    -fx-padding: 10 14 10 14;
+}
+.minion-workbench .flow-user-body .msg-textarea .content { -fx-background-color: -wb-surface; }
+.minion-workbench .flow-user-supplement .flow-user-tag { -fx-text-fill: -wb-warn; }
+.minion-workbench .flow-user-answer .flow-user-tag { -fx-text-fill: -wb-success; }
+.minion-workbench .flow-user-control .flow-user-tag { -fx-text-fill: -wb-muted; -fx-font-weight: normal; }
+.minion-workbench .flow-user-control .flow-user-body {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-padding: 0 2 0 2;
+}
+.minion-workbench .flow-user-control .flow-user-body .msg-textarea .content { -fx-background-color: transparent; }
+
+/* 系统行：命令结果、警告、错误——始终独立可见 */
+.minion-workbench .flow-system {
+    -fx-background-color: -wb-collapsible-bg;
+    -fx-background-radius: 8;
+    -fx-padding: 8 12 8 12;
+}
+.minion-workbench .flow-system .msg-textarea .content { -fx-background-color: -wb-collapsible-bg; }
+.minion-workbench .flow-system-icon { -fx-fill: -wb-muted; }
+.minion-workbench .flow-system-warning {
+    -fx-background-color: -wb-warn-bg;
+    -fx-border-color: -wb-warn-border;
+    -fx-border-width: 1;
+    -fx-border-radius: 8;
+}
+.minion-workbench .flow-system-warning .msg-textarea .content { -fx-background-color: -wb-warn-bg; }
+.minion-workbench .flow-system-warning .flow-system-icon { -fx-fill: -wb-warn; }
+.minion-workbench .flow-system-error {
+    -fx-background-color: -wb-danger-bg;
+    -fx-border-color: -wb-danger-border;
+    -fx-border-width: 1;
+    -fx-border-radius: 8;
+}
+.minion-workbench .flow-system-error .msg-textarea .content { -fx-background-color: -wb-danger-bg; }
+.minion-workbench .flow-system-error .flow-system-icon { -fx-fill: -wb-danger; }
+
+/* 回复卡 */
+.minion-workbench .flow-reply {
+    -fx-background-color: -wb-reader;
+    -fx-background-radius: 10;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 10;
+    -fx-border-width: 1;
+}
+.minion-workbench .flow-reply .msg-textarea .content { -fx-background-color: -wb-reader; }
+.minion-workbench .flow-reply-header { -fx-padding: 0 0 4 0; -fx-min-height: 20; }
+.minion-workbench .flow-reply-who { -fx-text-fill: -wb-accent; -fx-font-size: 12px; -fx-font-weight: bold; }
+.minion-workbench .flow-ghost-button {
+    -fx-background-color: transparent;
+    -fx-padding: 1 8 1 8;
+    -fx-text-fill: -wb-muted;
+    -fx-font-size: 12px;
+    -fx-border-color: transparent;
+    -fx-cursor: hand;
+}
+.minion-workbench .flow-ghost-button:hover { -fx-background-color: -wb-hover; -fx-text-fill: -wb-ink; }
+.minion-workbench .flow-reply-stats { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 2 0 0 0; }
+
+/* 执行时间轴：左侧竖线 + 可折叠步骤 */
+.minion-workbench .flow-timeline { -fx-spacing: 10; -fx-alignment: top-left; }
+.minion-workbench .flow-rail { -fx-background-color: -wb-border; -fx-background-radius: 1; }
+.minion-workbench .flow-timeline-running .flow-rail { -fx-background-color: -wb-accent; }
+.minion-workbench .flow-timeline-failed .flow-rail { -fx-background-color: -wb-danger; }
+.minion-workbench .flow-timeline-body {
+    -fx-background-color: -wb-collapsible-bg;
+    -fx-background-radius: 8;
+    -fx-padding: 7 12 7 12;
+}
+.minion-workbench .flow-timeline-body .msg-textarea .content { -fx-background-color: -wb-collapsible-bg; }
+.minion-workbench .flow-timeline-header { -fx-cursor: hand; -fx-padding: 1 0 1 0; }
+.minion-workbench .flow-timeline-header .icon-chevron { -fx-fill: -wb-muted; }
+.minion-workbench .flow-timeline-header:hover .icon-chevron { -fx-fill: -wb-accent; }
+.minion-workbench .flow-timeline-summary { -fx-text-fill: -wb-secondary; -fx-font-size: 14px; }
+.minion-workbench .flow-timeline-running .flow-timeline-summary { -fx-text-fill: -wb-accent; }
+.minion-workbench .flow-timeline-failed .flow-timeline-summary { -fx-text-fill: -wb-danger; }
+.minion-workbench .flow-timeline-header:hover .flow-timeline-summary { -fx-text-fill: -wb-ink; }
+
+/* 工具步骤：一行一调用，入参/出参按需展开 */
+.minion-workbench .flow-step { -fx-padding: 2 0 2 0; }
+.minion-workbench .flow-step-body { -fx-padding: 4 0 4 20; }
+.minion-workbench .flow-step-body .msg-textarea .content {
+    -fx-background-color: -wb-collapsible-bg;
+    -fx-font-family: "Consolas";
+    -fx-font-size: 13px;
+}
+.minion-workbench .flow-step-state { -fx-min-width: 14; -fx-text-fill: -wb-muted; -fx-font-size: 13px; }
+.minion-workbench .flow-step-name { -fx-text-fill: -wb-ink; -fx-font-size: 15px; }
+.minion-workbench .flow-step-meta { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-font-family: "Consolas"; }
+.minion-workbench .flow-step-running .flow-step-state { -fx-text-fill: -wb-accent; }
+.minion-workbench .flow-step-ok .flow-step-state { -fx-text-fill: -wb-success; }
+.minion-workbench .flow-step-failed .flow-step-state,
+.minion-workbench .flow-step-failed .flow-step-name { -fx-text-fill: -wb-danger; }
+.minion-workbench .flow-step-open { -fx-background-color: -wb-hover; -fx-background-radius: 6; -fx-padding: 2 8 4 8; }
+.minion-workbench .flow-step-open .flow-step-body .msg-textarea .content { -fx-background-color: -wb-hover; }
+
+/* 思考、过程说明、提示 */
+.minion-workbench .flow-think .log-summary-text,
+.minion-workbench .flow-narration .log-summary-text { -fx-font-size: 14px; }
+.minion-workbench .flow-think .log-collapsible-body .msg-textarea .content,
+.minion-workbench .flow-narration .log-collapsible-body .msg-textarea .content { -fx-background-color: -wb-collapsible-bg; }
+.minion-workbench .flow-note { -fx-padding: 2 0 2 0; -fx-text-fill: -wb-muted; -fx-font-size: 14px; }
+.minion-workbench .flow-note-warning { -fx-text-fill: -wb-warn; }
+
+/* 子 Agent 矩阵卡 */
+.minion-workbench .flow-agents {
+    -fx-background-color: -wb-collapsible-bg;
+    -fx-background-radius: 10;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 10;
+    -fx-border-width: 1;
+    -fx-padding: 9 12 9 12;
+}
+.minion-workbench .flow-agents-live { -fx-border-color: -wb-tool; }
+.minion-workbench .flow-agents-header { -fx-text-fill: -wb-tool; -fx-font-size: 14px; -fx-font-weight: bold; }
+.minion-workbench .flow-agent { -fx-background-color: -wb-elevated; -fx-background-radius: 8; -fx-padding: 6 10 6 10; }
+.minion-workbench .flow-agent-title { -fx-text-fill: -wb-ink; -fx-font-size: 14px; }
+.minion-workbench .flow-agent-tail { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; }
+.minion-workbench .flow-agent-done .flow-agent-title { -fx-text-fill: -wb-secondary; }
+.minion-workbench .flow-agent-running .flow-agent-state { -fx-fill: -wb-accent; }
+.minion-workbench .flow-agent-done .flow-agent-state { -fx-fill: -wb-success; }
+
+/* 模型的提问 */
+.minion-workbench .flow-ask {
+    -fx-background-color: -wb-collapsible-bg;
+    -fx-background-radius: 10;
+    -fx-border-color: -wb-border;
+    -fx-border-width: 1;
+    -fx-border-radius: 10;
+    -fx-padding: 9 12 9 12;
+}
+.minion-workbench .flow-ask-pending { -fx-border-color: -wb-accent; }
+.minion-workbench .flow-ask .msg-textarea .content { -fx-background-color: -wb-collapsible-bg; }
+.minion-workbench .flow-ask-header { -fx-text-fill: -wb-accent-strong; -fx-font-size: 14px; -fx-font-weight: bold; }
+.minion-workbench .flow-ask-state { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+
+/* 交付物 */
+.minion-workbench .flow-deliverables { -fx-spacing: 4; -fx-padding: 4 0 4 0; }
