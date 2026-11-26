@@ -803,10 +803,7 @@ public class MainWindow {
         sidebarToggle.setOnAction(e -> toggleSidebar());
         workspaceCrumb = new Label(manager.workspaces().currentName());
         workspaceCrumb.getStyleClass().add("topbar-crumb");
-        sessionTabs.getStyleClass().add("conversation-tabs-compact");
-        // 没有页签时整块页签区让位（经典界面是整行页签栏隐藏）
-        sessionTabs.visibleProperty().bind(javafx.beans.binding.Bindings.isNotEmpty(sessionTabs.getTabs()));
-        sessionTabs.managedProperty().bind(javafx.beans.binding.Bindings.isNotEmpty(sessionTabs.getTabs()));
+        compactTabs(sessionTabs);
         taskBadge = taskButton;
         badgeTimer = new javafx.animation.Timeline(new javafx.animation.KeyFrame(Duration.seconds(1), e -> {
             SessionHandle h = manager.currentSession();
@@ -815,6 +812,14 @@ public class MainWindow {
         badgeTimer.setCycleCount(javafx.animation.Timeline.INDEFINITE);
         return TitleBar.unified(stage, this::confirmClose, sidebarToggle, workspaceCrumb, sessionTabs,
                 paletteTrigger(), taskButton, workspaceButton);
+    }
+
+    /** 一体顶栏里的页签区：紧凑样式、占满中间区（搜索框与开关才靠右）、没有页签时整块让位（经典界面是整行页签栏隐藏） */
+    static void compactTabs(TabPane sessionTabs) {
+        sessionTabs.getStyleClass().add("conversation-tabs-compact");
+        HBox.setHgrow(sessionTabs, Priority.ALWAYS);
+        sessionTabs.visibleProperty().bind(javafx.beans.binding.Bindings.isNotEmpty(sessionTabs.getTabs()));
+        sessionTabs.managedProperty().bind(javafx.beans.binding.Bindings.isNotEmpty(sessionTabs.getTabs()));
     }
 
     /** 顶栏里的 Ctrl+K 入口：做成搜索框的样子，右侧显示当前生效的快捷键（keybindings.json 覆盖后跟着变） */
