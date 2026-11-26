@@ -355,6 +355,56 @@
     -wb-success-border: #b3dbbe;
 }
 
+/* cyber：深空电光青（路线图 T12）。只新增、不是默认；只给令牌，不写专属规则——组件只认 -wb-* 令牌 */
+.minion-workbench.theme-cyber {
+    -wb-rail: #040a10;
+    -wb-canvas: #071219;
+    -wb-reader: #0a1822;
+    -wb-surface: #0e2029;
+    -wb-elevated: #122a35;
+    -wb-hover: #173541;
+    -wb-border: #1b4150;
+    -wb-border-subtle: #122a36;
+    -wb-select: #103743;
+    -wb-ink: #e9fbff;
+    -wb-secondary: #b7d9e3;
+    -wb-muted: #7ea6b4;
+    -wb-accent: #22d3c8;
+    -wb-accent-strong: #8cf4ea;
+    -wb-on-accent: #03201f;
+    -wb-link: #58e5d9;
+    -wb-focus: #2fd4c8;
+    -wb-scrim: rgba(2,12,16,0.55);
+    -wb-highlight: #14525a;
+    -wb-pending: #2a6b73;
+    -wb-tool: #a99be6;
+    -wb-scroll: #1a3a47;
+    -wb-scroll-hover: #2a5a69;
+    -wb-cta: #0fb5a8;
+    -wb-cta-hover: #1fd0c1;
+    -wb-on-cta: #03201f;
+    -wb-dot-running: #f2c94c;
+    -wb-dot-done: #3fd68a;
+    -wb-code-bg: #050e14;
+    -wb-code-header: #0a1a22;
+    -wb-code-border: #143844;
+    -wb-code-fg: #d5f4f6;
+    -wb-inline-code: #6fe8dc;
+    -wb-quote-bg: #0b1d26;
+    -wb-collapsible-bg: #0b1d26;
+    -wb-collapsible-hover: #112a34;
+    -wb-badge-bg: #11303c;
+    -wb-danger: #ff6b6b;
+    -wb-danger-bg: #2a1418;
+    -wb-danger-border: #63262e;
+    -wb-warn: #f0b84d;
+    -wb-warn-bg: #291f12;
+    -wb-warn-border: #5f4a1f;
+    -wb-success: #3fd68a;
+    -wb-success-bg: #0d241c;
+    -wb-success-border: #1d5a40;
+}
+
 /* Shared window chrome and thin but draggable dividers */
 .minion-workbench .topbar {
     -fx-alignment: center-left; -fx-spacing: 7; -fx-padding: 6 9 6 13;

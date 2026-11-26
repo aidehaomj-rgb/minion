@@ -18,7 +18,9 @@ public final class Theme {
         AURORA("aurora", "极光青"),
         TWILIGHT("twilight", "暮光紫"),
         LIGHT("light", "明亮浅色"),
-        PAPER("paper", "暖纸浅色");
+        PAPER("paper", "暖纸浅色"),
+        /** 路线图 T12：只新增、不是默认（首位仍是深夜黑） */
+        CYBER("cyber", "深空电光青");
 
         public final String id;
         public final String label;
