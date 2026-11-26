@@ -49,9 +49,11 @@ import javafx.stage.Stage;
 import javafx.stage.StageStyle;
 import javafx.util.Duration;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -106,6 +108,10 @@ public class MainWindow {
     private MenuButton permissionButton;
     /** 指挥舱三态模式胶囊（路线图 T11）：对话 | 规划 | 自动执行 */
     private com.minion.gui.input.ModeCapsule modeCapsule;
+    /** Ctrl+K 命令面板（路线图 T10）：主窗口内的浮层，两种对话界面都可用 */
+    private com.minion.gui.command.CommandPalette palette;
+    /** 主窗口根容器（命令面板浮层与缩放区域都挂在上面）；切换主题时整棵树换肤 */
+    private AnchorPane frameRoot;
     private HBox tabsBar; // 右侧顶部页签栏（无会话时整行隐藏）
     /** 已打开会话 id 集合：页签存在性的唯一权威（页签 ⇔ openedIds 含句柄）；切工作空间保留 */
     private final Set<SessionHandle> openedIds = new HashSet<SessionHandle>();
@@ -141,6 +147,16 @@ public class MainWindow {
         AnchorPane.setLeftAnchor(root, 0.0);
         AnchorPane.setRightAnchor(root, 0.0);
         frame.getChildren().add(root);
+        // Ctrl+K 命令面板浮层盖在内容之上（缩放区域在其后挂载，仍在最上层）
+        frameRoot = frame;
+        palette = new com.minion.gui.command.CommandPalette();
+        palette.setOnHidden(() -> { if (inputView != null) inputView.focusInput(); });
+        Node paletteLayer = palette.node();
+        AnchorPane.setTopAnchor(paletteLayer, 0.0);
+        AnchorPane.setBottomAnchor(paletteLayer, 0.0);
+        AnchorPane.setLeftAnchor(paletteLayer, 0.0);
+        AnchorPane.setRightAnchor(paletteLayer, 0.0);
+        frame.getChildren().add(paletteLayer);
 
         // 自绘标题栏：应用名 | 模型标签 | 留白 | ⚙ | 窗口按钮
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.SELECTED_TAB);
@@ -570,10 +586,21 @@ public class MainWindow {
 
         // §10.1 快捷键注册表驱动（keybindings.json 可覆盖；切片 34）：
         // Ctrl+T/B 任务与后台面板、Ctrl+O 转录、Alt+T 思考开关、Shift+Tab 权限模式循环、
-        // Alt+P 模型选择（提示经 /model）、Ctrl+R 历史搜索（提示经 /resume）；Esc 序列独立处理
+        // Alt+P 模型选择（提示经 /model）、Ctrl+R 历史搜索（提示经 /resume）；Esc 序列独立处理；
+        // Ctrl+K 命令面板（路线图 T10）不需要活动会话
         scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, e -> {
             String action = manager.keyBindings().match(e.isControlDown(), e.isAltDown(),
                     e.isShiftDown(), e.getCode().getName().toLowerCase());
+            if ("command_palette".equals(action)) {
+                e.consume();
+                if (palette.isShowing()) palette.hide(); else showPalette();
+                return;
+            }
+            if (palette.isShowing()) {
+                // 面板打开期间：上下键/回车/Esc 归面板，其余按键不触发主窗口快捷键（含双击 Esc 回退）
+                if (palette.handle(e)) e.consume();
+                return;
+            }
             if (action != null) {
                 SessionHandle h = manager.currentSession();
                 if (h == null) return;
@@ -676,6 +703,64 @@ public class MainWindow {
             modelButton.getItems().add(item);
         }
         refreshPermissionMenu();   // 会话切换/模型刷新同点同步权限选择器显示
+    }
+
+    /** Ctrl+K 命令面板打开时直接列出的最近会话数；更早的会话只在检索时出现 */
+    private static final int PALETTE_RECENT_SESSIONS = 6;
+    /** 命令面板列出的近期产物数 */
+    private static final int PALETTE_RECENT_ARTIFACTS = 8;
+
+    /** Ctrl+K 命令面板（路线图 T10）：打开时现组装条目——会话、命令、主题、模型、近期产物。
+     *  没有活动会话时会话相关的命令、模型、产物不出现，主题与会话切换照常可用。 */
+    private void showPalette() {
+        List<com.minion.gui.command.PaletteModel.Item> items = new ArrayList<com.minion.gui.command.PaletteModel.Item>();
+        SessionHandle current = manager.currentSession();
+        boolean live = current != null && !current.deleted;
+        int recent = 0;
+        for (SessionHandle h : manager.sessions()) {
+            if (h == current) continue;   // 当前对话不需要“切换到”
+            final SessionHandle target = h;
+            String state = h.running ? "运行中" : h.workspaceName;
+            items.add(new com.minion.gui.command.PaletteModel.Item("会话",
+                    h.title == null ? "(新会话)" : h.title, state,
+                    () -> manager.openSessionAcrossProjects(target, null), recent++ < PALETTE_RECENT_SESSIONS));
+        }
+        if (live) {
+            for (String[] command : com.minion.gui.command.CommandDispatcher.helpCatalog())
+                items.add(new com.minion.gui.command.PaletteModel.Item("命令", command[0], command[1],
+                        () -> { if (!current.deleted) manager.dispatchCommand(current, command[0]); }));
+        }
+        for (Theme.Variant variant : Theme.Variant.values())
+            items.add(new com.minion.gui.command.PaletteModel.Item("主题", variant.label,
+                    variant.id + (Theme.activeId().equals(variant.id) ? "（当前）" : ""), () -> applyTheme(variant.id)));
+        if (!live) {
+            palette.show(items);
+            return;
+        }
+        ModelConfig selected = manager.modelForSession(current);
+        for (ModelConfig model : manager.models().list()) {
+            final String name = model.displayName;
+            boolean currentModel = selected != null && name.equals(selected.displayName);
+            items.add(new com.minion.gui.command.PaletteModel.Item("模型", name + (currentModel ? "（当前）" : ""),
+                    "切换当前会话的模型", () -> {
+                        manager.selectModelForSession(manager.currentSession(), name);
+                        refreshModelMenu();
+                    }));
+        }
+        int artifacts = 0;
+        for (com.minion.core.agent.GeneratedArtifact artifact : com.minion.gui.artifact.ArtifactSelection.ordered(current.session)) {
+            if (artifacts++ >= PALETTE_RECENT_ARTIFACTS) break;
+            java.io.File file = new java.io.File(artifact.path);
+            items.add(new com.minion.gui.command.PaletteModel.Item("产物", file.getName(), file.getParent(),
+                    () -> openArtifactPreview(current, artifact.path)));
+        }
+        palette.show(items);
+    }
+
+    /** 切换主题并落盘（ui.theme）：主窗口整棵树立即换肤，之后新开的窗口随之 */
+    private void applyTheme(String id) {
+        MinionApp.config().set("ui.theme", id);
+        Theme.applyTree(frameRoot, id);
     }
 
     /** H2 对话级权限选择器：默认（逐次确认）/自动审批/完全授权；选择即写入会话态 ConfirmGate，

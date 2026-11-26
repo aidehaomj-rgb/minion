@@ -18,6 +18,7 @@
     -wb-on-accent: #0f1620;
     -wb-link: #8fbbe6;
     -wb-focus: #6e9ed1;
+    -wb-scrim: rgba(0,0,0,0.48);
     -wb-highlight: #354e66;
     -wb-pending: #4c6982;
     -wb-tool: #b8a3d1;
@@ -75,6 +76,7 @@
     -wb-on-accent: #07101c;
     -wb-link: #7cb8ff;
     -wb-focus: #549df2;
+    -wb-scrim: rgba(0,0,0,0.52);
     -wb-highlight: #274464;
     -wb-pending: #36597d;
     -wb-tool: #b69fe0;
@@ -123,6 +125,7 @@
     -wb-on-accent: #101b26;
     -wb-link: #94bde0;
     -wb-focus: #739fc7;
+    -wb-scrim: rgba(10,16,28,0.42);
     -wb-highlight: #324d64;
     -wb-pending: #48667d;
     -wb-tool: #baa4d1;
@@ -171,6 +174,7 @@
     -wb-on-accent: #ffffff;
     -wb-link: #2463b5;
     -wb-focus: #3b7dd1;
+    -wb-scrim: rgba(28,36,52,0.28);
     -wb-highlight: #cce0f7;
     -wb-pending: #8bb4e0;
     -wb-tool: #6c4d8a;
@@ -220,6 +224,7 @@
     -wb-on-accent: #051619;
     -wb-link: #56e0d0;
     -wb-focus: #32c7b6;
+    -wb-scrim: rgba(4,20,24,0.46);
     -wb-highlight: #1c4c57;
     -wb-pending: #286470;
     -wb-tool: #9cc2f5;
@@ -269,6 +274,7 @@
     -wb-on-accent: #100c24;
     -wb-link: #ae9cff;
     -wb-focus: #8f79f0;
+    -wb-scrim: rgba(20,12,32,0.46);
     -wb-highlight: #3d346b;
     -wb-pending: #50448a;
     -wb-tool: #7cc4fa;
@@ -318,6 +324,7 @@
     -wb-on-accent: #ffffff;
     -wb-link: #b55430;
     -wb-focus: #cc6d47;
+    -wb-scrim: rgba(74,52,30,0.26);
     -wb-highlight: #f2d5c7;
     -wb-pending: #dca38a;
     -wb-tool: #7a558c;
@@ -1741,3 +1748,30 @@
 }
 .minion-workbench .ask-note:focused { -fx-border-color: -wb-focus; }
 .minion-workbench .ask-hint { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+
+/* ===== 命令面板（路线图 T10，Ctrl+K）：主窗口内的浮层——半透明遮罩 + 顶部居中卡片 ===== */
+.minion-workbench.palette-overlay { -fx-background-color: -wb-scrim; }   /* 浮层自己是工作台根节点，用并列选择器盖过根节点的画布底色 */
+.minion-workbench .palette-card {
+    -fx-background-color: -wb-canvas; -fx-background-radius: 10;
+    -fx-border-color: -wb-border; -fx-border-radius: 10; -fx-padding: 10;
+}
+.minion-workbench .palette-input {
+    -fx-background-color: -wb-elevated; -fx-background-radius: 6; -fx-padding: 7 10;
+    -fx-border-color: -wb-border; -fx-border-radius: 6;
+    -fx-text-fill: -wb-ink; -fx-prompt-text-fill: -wb-muted; -fx-highlight-fill: -wb-accent;
+}
+.minion-workbench .palette-input:focused { -fx-border-color: -wb-focus; -fx-background-color: -wb-surface; }
+.minion-workbench .palette-list { -fx-background-color: transparent; -fx-border-color: transparent; -fx-border-width: 0; -fx-padding: 0; }   /* 去掉 1px 边框占位：列表高度才与行数严格对应 */
+.minion-workbench .palette-list .list-cell { -fx-background-color: transparent; -fx-padding: 0 4; }
+.minion-workbench .palette-list .list-cell:filled:hover { -fx-background-color: -wb-hover; }
+.minion-workbench .palette-list .list-cell:filled:selected { -fx-background-color: -wb-select; }
+.minion-workbench .palette-row { -fx-alignment: center-left; }
+.minion-workbench .palette-group {
+    -fx-background-color: -wb-elevated; -fx-background-radius: 4; -fx-padding: 1 5;
+    -fx-text-fill: -wb-muted; -fx-font-size: 11px;
+}
+.minion-workbench .palette-label { -fx-text-fill: -wb-ink; -fx-font-size: 13px; }
+.minion-workbench .palette-list .list-cell:filled:selected .palette-label { -fx-text-fill: -wb-accent-strong; }
+.minion-workbench .palette-hint { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .palette-empty { -fx-text-fill: -wb-muted; -fx-padding: 12 6; }
+.minion-workbench .palette-footer { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 4 4 0 4; }

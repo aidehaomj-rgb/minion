@@ -39,6 +39,7 @@ public final class KeyBindingRegistry {
         m.put("scroll_top", "ctrl+home");
         m.put("scroll_bottom", "ctrl+end");
         m.put("copy_selection", "ctrl+shift+c");
+        m.put("command_palette", "ctrl+k");                // 命令面板（路线图 T10）
         return m;
     }
 

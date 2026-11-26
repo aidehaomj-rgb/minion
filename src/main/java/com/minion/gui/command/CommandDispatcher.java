@@ -365,7 +365,7 @@ public class CommandDispatcher {
                 + "使用 Read/Glob/Grep 工具探索代码后，用 Write 工具生成 MINION.md。";
     }
 
-    private String helpText() {
+    private static String helpText() {
         return "可用命令：\n"
                 + "/help            显示本帮助\n"
                 + "/config [过滤]   查看行为开关的值、来源与生效范围\n"
@@ -389,6 +389,19 @@ public class CommandDispatcher {
                 + "/secrets         列出已配置密钥名称\n"
                 + "/capabilities    显示本机 Agent 能力与使用入口\n"
                 + "/tokens          显示 token 用量统计";
+    }
+
+    /** 命令面板（Ctrl+K）用：把 /help 清单拆成「命令 | 说明」，清单只在 helpText 维护一处。
+     *  写了参数用法的命令只取命令本身；一行多个命令（/task /agents）取第一个。 */
+    public static List<String[]> helpCatalog() {
+        List<String[]> out = new ArrayList<String[]>();
+        for (String line : helpText().split("\n")) {
+            String trimmed = line.trim();
+            if (!trimmed.startsWith("/")) continue;
+            String[] parts = trimmed.split("\\s{2,}", 2);
+            out.add(new String[] {parts[0].split("\\s+")[0], parts.length > 1 ? parts[1].trim() : ""});
+        }
+        return out;
     }
 
     private String armMode(SessionHandle h,ExecutionMode mode) {
