@@ -132,6 +132,10 @@ final class TranscriptModel {
         boolean finalized;
         /** 本轮用量统计行（Token/耗时），显示在回复下方 */
         String stats;
+        /** 本轮窗口：用户下达这一任务的时刻 → 这条回复定稿的时刻（毫秒；0 = 重放时拿不到） */
+        long turnStartedAt, turnEndedAt;
+        /** 本轮写过的文件（路线图 T08）：null = 还没取数，空 = 本轮没有文件变更 */
+        List<com.minion.core.checkpoint.TurnChanges.FileChange> changes;
         ReplyBlock() { super(BlockKind.REPLY); }
     }
 
@@ -197,6 +201,8 @@ final class TranscriptModel {
     private final Map<String, ToolStep> calls = new LinkedHashMap<String, ToolStep>();
     /** 正在流式输出、或刚定稿但还没被后续过程降级的回复 */
     private ReplyBlock pendingReply;
+    /** 当前这一轮的开始时刻（最近一条真正的新任务；运行中补充与对提问的回答不另起一轮） */
+    private long turnStartedAt;
 
     List<Block> blocks() { return Collections.unmodifiableList(blocks); }
 
@@ -205,6 +211,7 @@ final class TranscriptModel {
         changes.clear();
         calls.clear();
         pendingReply = null;
+        turnStartedAt = 0;
     }
 
     /** 取出自上次以来的变动（ADD 恒为追加到末尾） */
@@ -269,6 +276,8 @@ final class TranscriptModel {
         user.text = e.text;
         user.supplement = supplement;
         user.control = e.control;
+        // 只有用户真正下达新任务才另起一轮（内核控制消息只是重放出来的登记，不算）
+        if (!supplement && !user.control && e.at > 0) turnStartedAt = e.at;
         if (e.data instanceof SteeringReceipt) user.steeringId = ((SteeringReceipt) e.data).id;
         else user.answer = supplement && !blocks.isEmpty()
                 && blocks.get(blocks.size() - 1) instanceof AskBlock;
@@ -298,10 +307,12 @@ final class TranscriptModel {
         if (pendingReply == null) {
             if (delta.trim().isEmpty()) return;   // 首个增量只是空白：不建空回复
             pendingReply = new ReplyBlock();
+            pendingReply.turnStartedAt = turnStartedAt;
             add(pendingReply);
         } else if (pendingReply.finalized) {
             demotePending();   // 回复定稿后循环仍在继续：它是过程说明
             pendingReply = new ReplyBlock();
+            pendingReply.turnStartedAt = turnStartedAt;
             add(pendingReply);
         }
         pendingReply.text += delta;
@@ -366,6 +377,7 @@ final class TranscriptModel {
     private void responseEnd(long at) {
         if (pendingReply != null) {
             pendingReply.finalized = true;
+            if (at > pendingReply.turnEndedAt) pendingReply.turnEndedAt = at;
             touch(pendingReply);
         }
         collapseTimelines(at);

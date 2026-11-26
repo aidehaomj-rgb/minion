@@ -46,6 +46,15 @@ public interface TranscriptView {
     /** 交付物卡上的三个操作（参数是文件的绝对路径）：右侧预览 / 外部打开 / 定位文件夹。classic 没有卡片，忽略 */
     default void setDeliverableActions(Consumer<String> preview, Consumer<String> open, Consumer<String> reveal) { }
 
+    /** 本轮文件变更的取数（路线图 T08）：在后台线程取，完成后在 FX 线程回调；取不到就不回调 */
+    interface TurnChangesLoader {
+        void load(SessionHandle h, long sinceMillis, long untilMillis,
+                  Consumer<java.util.List<com.minion.core.checkpoint.TurnChanges.FileChange>> done);
+    }
+
+    /** 回复下方的“本轮变更”折叠条：取数方式与点开一行时的回调。classic 没有折叠条，忽略 */
+    default void setTurnChanges(TurnChangesLoader loader, Consumer<com.minion.core.checkpoint.TurnChanges.FileChange> opener) { }
+
     /** 对话界面样式：flow=新对话界面；classic=原控制台式消息区 */
     String FLOW = "flow";
     String CLASSIC = "classic";

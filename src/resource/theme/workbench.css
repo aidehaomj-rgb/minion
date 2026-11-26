@@ -1893,3 +1893,22 @@
 .minion-workbench .diff-dialog-names { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; }
 .minion-workbench .diff-dialog-note { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
 .minion-workbench .diff-dialog-status { -fx-text-fill: -wb-muted; }
+
+/* ===== 回复下方的「本轮变更」折叠条（路线图 T08）：一行摘要，展开后左侧细线 + 文件行 ===== */
+.minion-workbench .flow-changes { -fx-padding: 4 0 0 0; }
+.minion-workbench .flow-changes-header {
+    -fx-background-color: transparent; -fx-background-radius: 6; -fx-padding: 3 8;
+    -fx-border-color: -wb-border; -fx-border-radius: 6;
+    -fx-text-fill: -wb-secondary; -fx-font-size: 12px; -fx-cursor: hand; -fx-alignment: center-left;
+}
+.minion-workbench .flow-changes-header:hover { -fx-background-color: -wb-hover; -fx-text-fill: -wb-ink; }
+.minion-workbench .flow-changes-list {
+    -fx-padding: 2 0 2 10; -fx-spacing: 1;
+    -fx-border-color: transparent transparent transparent -wb-border; -fx-border-width: 0 0 0 2;
+}
+.minion-workbench .flow-change-row { -fx-background-color: transparent; -fx-background-radius: 5; -fx-padding: 2 6; -fx-cursor: hand; }
+.minion-workbench .flow-change-row:hover { -fx-background-color: -wb-hover; }
+.minion-workbench .flow-change-name { -fx-text-fill: -wb-ink; -fx-font-size: 12px; }
+.minion-workbench .flow-change-plus { -fx-text-fill: -wb-success; -fx-font-size: 12px; }
+.minion-workbench .flow-change-minus { -fx-text-fill: -wb-danger; -fx-font-size: 12px; }
+.minion-workbench .flow-change-kind { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }

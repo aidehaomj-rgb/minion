@@ -1,5 +1,6 @@
 package com.minion.gui.chat;
 
+import com.minion.core.checkpoint.TurnChanges;
 import com.minion.gui.chat.MarkdownRenderer.Block;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -28,6 +29,8 @@ final class ReplyCard extends VBox implements BlockView {
     private final MessageTextPane plain;
     private final VBox rich = new VBox(8);
     private final Label stats = new Label();
+    /** 本轮文件变更折叠条（路线图 T08）；没有变更时不占位 */
+    private final TurnChangesBar changes = new TurnChangesBar();
     private final Button copy = new Button("复制全文");
     private final Button toggle = new Button("原文");
     private Consumer<String> onLink;
@@ -65,7 +68,7 @@ final class ReplyCard extends VBox implements BlockView {
         rich.getStyleClass().add("flow-reply-rich");
         setSpacing(4);
         setPadding(new Insets(10, 14, 10, 14));
-        getChildren().addAll(header, plain, rich, stats);
+        getChildren().addAll(header, plain, rich, stats, changes);
     }
 
     MessageTextPane textPane() { return plain; }
@@ -74,6 +77,11 @@ final class ReplyCard extends VBox implements BlockView {
     boolean isRichShown() { return richShown; }
 
     Button toggle() { return toggle; }
+
+    /** 点“本轮变更”里的一行时交给宿主打开对照 */
+    void setChangeOpener(Consumer<TurnChanges.FileChange> opener) { changes.setOpener(opener); }
+
+    TurnChangesBar changesBar() { return changes; }
 
     void setLinkHandler(Consumer<String> onLink, Function<String, ContextMenu> linkMenu) {
         this.onLink = onLink;
@@ -106,6 +114,7 @@ final class ReplyCard extends VBox implements BlockView {
         stats.setText(line);
         stats.setVisible(!line.trim().isEmpty());
         stats.setManaged(!line.trim().isEmpty());
+        changes.setChanges(block.changes);
     }
 
     private void rebuildRich() {

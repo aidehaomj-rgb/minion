@@ -39,9 +39,10 @@ public final class DiffDialog {
         show(owner, title, oldLabel, newLabel, () -> read(oldFile), () -> read(newFile), note, action);
     }
 
-    /** source 与 target 由调用方说明取数方式（读文件、读检查点镜像等），在后台线程调用；返回 null 表示读不到 */
-    public static void show(Window owner, String title, String oldLabel, String newLabel,
-                            final Callable<byte[]> source, final Callable<byte[]> target, String note, Node action) {
+    /** source 与 target 由调用方说明取数方式（读文件、读检查点镜像等），在后台线程调用；返回 null 表示读不到。
+     *  返回弹窗，调用方可以在需要时关掉它（例如随后要在主窗口弹确认卡）。 */
+    public static Window show(Window owner, String title, String oldLabel, String newLabel,
+                              final Callable<byte[]> source, final Callable<byte[]> target, String note, Node action) {
         final Stage stage = new Stage();
         if (owner != null) stage.initOwner(owner);
         stage.setTitle(title);
@@ -103,6 +104,7 @@ public final class DiffDialog {
         }, "minion-diff-load");
         loader.setDaemon(true);
         loader.start();
+        return stage;
     }
 
     private static byte[] read(Path file) throws IOException {

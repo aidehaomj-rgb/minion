@@ -24,6 +24,8 @@ public final class CheckpointStore {
     private final Path workspaceRoot;
     private final Path root;
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
+    /** 最近一条检查点的创建时间：保证同一存储内创建时间严格递增 */
+    private long lastCreated;
     private static final ThreadLocal<String> GROUP=new ThreadLocal<String>();
     private static final ThreadLocal<List<Runnable>> SEALS=new ThreadLocal<List<Runnable>>();
     public static void beginGroup(String id){GROUP.set(id);SEALS.set(new ArrayList<Runnable>());}
@@ -53,7 +55,9 @@ public final class CheckpointStore {
         e.groupId=GROUP.get()==null?id:GROUP.get();
         e.target = normalized.toString();
         e.existed = existed;
-        e.createdAt = System.currentTimeMillis();
+        // 同一个存储内创建时间严格递增：同一毫秒内的连续写入也有确定先后（单文件回滚要按它排检查点链）
+        e.createdAt = Math.max(System.currentTimeMillis(), lastCreated + 1);
+        lastCreated = e.createdAt;
         e.action = action == null ? "modify" : action;
         e.dataFile = existed ? id + ".bin" : "";
         e.beforeHash=hash(normalized);
@@ -111,6 +115,60 @@ public final class CheckpointStore {
         }finally{for(int i=locks.size()-1;i>=0;i--)locks.get(i).unlock();}
     }
 
+    /** 单文件回滚的预检说明（路线图 T08）：null = 可以还原；否则是不能还原的原因。只读，不改任何东西。
+     *  以 id 为锚点：同一文件在锚点之后的检查点串成一条链（本轮里可能改过多次），
+     *  当前版本必须等于链上最后一个登记的修改后版本，锚点的旧镜像必须完好。 */
+    public synchronized String preflightSingle(String id) throws IOException {
+        return singlePreflight(singleChain(id));
+    }
+
+    /** 单文件回滚（用户发起）：预检通过才继续——先为当前版本建备份，再恢复到锚点之前的版本；任一步不满足整体不动。
+     *  锁与顺序同 restoreGroup，只是范围限定为一个文件；既有 restore / restoreGroup 的语义不变。 */
+    public synchronized String restoreSingle(String id) throws IOException {
+        java.util.concurrent.locks.Lock workspaceLock=com.minion.core.agent.ToolExecutionGuard.exclusiveWorkspaceLock();
+        try{workspaceLock.lockInterruptibly();}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("恢复被中断",e);}
+        try{return restoreSingleLocked(id);}finally{workspaceLock.unlock();}
+    }
+
+    private String restoreSingleLocked(String id) throws IOException {
+        List<Entry> chain=singleChain(id);Entry anchor=chain.get(0);
+        String reason=singlePreflight(chain);
+        if(reason!=null)throw new IOException("还原预检失败，未做任何改动："+reason);
+        java.util.concurrent.locks.ReentrantLock lock=com.minion.core.tools.PathLocks.forPaths(Collections.singletonList(Paths.get(anchor.target))).get(0);
+        lock.lock();
+        try {
+            reason=singlePreflight(singleChain(id));            // 拿到文件锁后再核一遍
+            if(reason!=null)throw new IOException("还原预检失败，未做任何改动："+reason);
+            Entry backup=create(Paths.get(anchor.target),"restore-backup");
+            try{restore(anchor.id);seal(backup);}
+            catch(IOException failure){throw new IOException("还原中途失败，未做任何后续改动；还原前的版本保存在检查点 "+backup.id,failure);}
+            return "已把 "+anchor.target+" 还原到检查点 "+anchor.id+" 之前的版本；还原前的版本备份为 "+backup.id;
+        }finally{lock.unlock();}
+    }
+
+    /** 锚点及其之后同一文件的全部检查点，按时间先后排列（第一项即锚点） */
+    private List<Entry> singleChain(String id) throws IOException {
+        Entry anchor=get(id);List<Entry> chain=new ArrayList<Entry>();
+        for(Entry e:list(Integer.MAX_VALUE))
+            if(anchor.target!=null&&anchor.target.equals(e.target)&&e.createdAt>=anchor.createdAt)chain.add(e);
+        chain.sort(Comparator.comparingLong(e->e.createdAt));
+        if(chain.isEmpty()||!chain.get(0).id.equals(anchor.id))chain.add(0,anchor);
+        return chain;
+    }
+
+    private String singlePreflight(List<Entry> chain) throws IOException {
+        Entry anchor=chain.get(0),latest=chain.get(chain.size()-1);
+        if(latest.afterHash==null)return "检查点 "+latest.id+" 没有登记修改后版本，当前状态未知，需人工审阅";
+        Path p=safeTarget(Paths.get(anchor.target));
+        String current=Files.isRegularFile(p)?hash(p):"<missing>";
+        if(!latest.afterHash.equals(current))return "当前文件在检查点 "+latest.id+" 之后又被改动或删除";
+        if(!anchor.existed)return null;            // 检查点建立时文件不存在：还原 = 删除当前文件
+        Path data=root.resolve(anchor.dataFile==null?"":anchor.dataFile).normalize();
+        if(anchor.dataFile==null||anchor.dataFile.isEmpty()||!data.startsWith(root)||!Files.isRegularFile(data))return "检查点原始内容缺失: "+anchor.id;
+        if(anchor.beforeHash!=null&&!anchor.beforeHash.equals(hash(data)))return "检查点内容损坏或旧版缺少哈希: "+anchor.id;
+        return null;
+    }
+
     public synchronized List<Entry> list(int limit) throws IOException {
         List<Entry> out = new ArrayList<Entry>();
         if (!Files.isDirectory(root)) return out;
@@ -165,6 +223,8 @@ public final class CheckpointStore {
     }
 
     public Path root() { return root; }
+    /** 检查点允许落在哪里（工作区根） */
+    public Path workspaceDir() { return workspaceRoot; }
 
     private Path safeTarget(Path target) throws IOException {
         Path normalized = target.toAbsolutePath().normalize();

@@ -1,6 +1,7 @@
 package com.minion.gui.chat;
 
 import com.minion.core.agent.SteeringReceipt;
+import com.minion.core.checkpoint.TurnChanges;
 import com.minion.core.config.Config;
 import com.minion.gui.icon.IconFactory;
 import com.minion.gui.session.EventList;
@@ -24,9 +25,11 @@ import javafx.scene.layout.VBox;
 import javafx.scene.shape.SVGPath;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.DoubleConsumer;
 import java.util.function.Function;
@@ -69,6 +72,13 @@ public final class FlowChatView extends VBox implements TranscriptView {
     private final Label pageInfo = new Label();
     private final HBox historyBar = new HBox(6, older, newer, latest, pageInfo, archiveButton);
     private final List<Integer> forwardPages = new ArrayList<Integer>();
+    /** 本轮文件变更（路线图 T08）：取数方式、点开一行的回调、已请求过的回复（同一页内只取一次） */
+    private TranscriptView.TurnChangesLoader turnChangesLoader;
+    private Consumer<TurnChanges.FileChange> turnChangeOpener;
+    private final Set<TranscriptModel.ReplyBlock> changesRequested =
+            Collections.newSetFromMap(new IdentityHashMap<TranscriptModel.ReplyBlock, Boolean>());
+    /** 页面代次：重建页面（翻页、截断、清空）后，旧页面发出的取数回调作废 */
+    private int pageGeneration;
     private int pageStart, pageEnd;
     private boolean browsingHistory;
 
@@ -165,6 +175,32 @@ public final class FlowChatView extends VBox implements TranscriptView {
         revealAction = reveal;
     }
 
+    @Override
+    public void setTurnChanges(TurnChangesLoader loader, Consumer<TurnChanges.FileChange> opener) {
+        turnChangesLoader = loader;
+        turnChangeOpener = opener;
+        for (Node node : nodes.values())
+            if (node instanceof ReplyCard) ((ReplyCard) node).setChangeOpener(opener);
+        if (loader == null) return;
+        for (TranscriptModel.Block block : model.blocks())
+            if (block instanceof TranscriptModel.ReplyBlock) requestTurnChanges((TranscriptModel.ReplyBlock) block);
+    }
+
+    /** 回复定稿后取一次本轮的文件变更；同一条回复只取一次，页面重建后旧回调作废 */
+    private void requestTurnChanges(final TranscriptModel.ReplyBlock reply) {
+        if (turnChangesLoader == null || handle == null || reply.changes != null || !reply.finalized) return;
+        if (reply.turnStartedAt <= 0 || reply.turnEndedAt < reply.turnStartedAt) return;
+        if (!changesRequested.add(reply)) return;
+        final SessionHandle session = handle;
+        final long since = reply.turnStartedAt, until = reply.turnEndedAt;
+        final int page = pageGeneration;
+        turnChangesLoader.load(session, since, until, found -> {
+            if (page != pageGeneration) return;         // 回调约定在 FX 线程；页面已重建则丢弃
+            reply.changes = found == null ? Collections.<TurnChanges.FileChange>emptyList() : found;
+            updateNode(reply);
+        });
+    }
+
     /** 阅读列宽度规则（纯函数，可单测）：不超过配置上限；上限为 0 表示铺满 */
     static double columnWidth(double available, double maxWidth) {
         double room = Math.max(240, available);
@@ -221,6 +257,8 @@ public final class FlowChatView extends VBox implements TranscriptView {
         nodes.clear();
         selectables.clear();
         model.reset();
+        pageGeneration++;
+        changesRequested.clear();
         getChildren().add(emptyHint(EMPTY_HINT));
     }
 
@@ -233,6 +271,8 @@ public final class FlowChatView extends VBox implements TranscriptView {
         nodes.clear();
         selectables.clear();
         model.reset();
+        pageGeneration++;
+        changesRequested.clear();
         replaying = true;
         try {
             for (Ev e : page.events) {
@@ -392,7 +432,10 @@ public final class FlowChatView extends VBox implements TranscriptView {
             case USER: return new UserRow((TranscriptModel.UserBlock) block);
             case SYSTEM: return new SystemRow((TranscriptModel.SystemBlock) block);
             case TIMELINE: return new TimelineCard((TranscriptModel.TimelineBlock) block);
-            case REPLY: return new ReplyCard((TranscriptModel.ReplyBlock) block);
+            case REPLY:
+                ReplyCard reply = new ReplyCard((TranscriptModel.ReplyBlock) block);
+                reply.setChangeOpener(turnChangeOpener);
+                return reply;
             case DELIVERABLE: return new DeliverableRow((TranscriptModel.DeliverableBlock) block);
             case AGENTS: return new AgentsCard((TranscriptModel.AgentsBlock) block, handle);
             case ASK: return new AskRow((TranscriptModel.AskBlock) block);
@@ -409,11 +452,13 @@ public final class FlowChatView extends VBox implements TranscriptView {
         nodes.put(block, node);
         getChildren().add(wrap(node));
         if (node instanceof BlockView) ((BlockView) node).update();
+        if (block instanceof TranscriptModel.ReplyBlock) requestTurnChanges((TranscriptModel.ReplyBlock) block);
     }
 
     private void updateNode(TranscriptModel.Block block) {
         Node node = nodes.get(block);
         if (node instanceof BlockView) ((BlockView) node).update();
+        if (block instanceof TranscriptModel.ReplyBlock) requestTurnChanges((TranscriptModel.ReplyBlock) block);
     }
 
     private void removeNode(TranscriptModel.Block block) {

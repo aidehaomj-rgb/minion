@@ -556,6 +556,9 @@ public class MainWindow {
                     // 交付物卡的三个操作：预览走右侧工作区（沿用会话归属校验），打开与定位走本地文件链接通道
                     chatView.setDeliverableActions(path->openArtifactPreview(h,path),
                             path->fileLinks.open(path),path->fileLinks.reveal(path));
+                    // 回复下方的“本轮变更”折叠条（路线图 T08）：后台按会话检查点取数；点开一行看对照，对照弹窗里可还原
+                    chatView.setTurnChanges((owner, since, until, done) -> loadTurnChanges(owner, since, until, done),
+                            change -> showTurnChange(h, change));
                     viewCache.put(h, chatView);
                     chatView.setScrollBottomRequest(() -> {
                         policy.forceFollow();
@@ -792,6 +795,99 @@ public class MainWindow {
     private void applyTheme(String id) {
         MinionApp.config().set("ui.theme", id);
         Theme.applyTree(frameRoot, id);
+    }
+
+    /** 本轮文件变更（路线图 T08）：后台按会话检查点目录取数，回到 FX 线程交给折叠条；取不到就不显示 */
+    private void loadTurnChanges(final SessionHandle h, final long since, final long until,
+                                 final java.util.function.Consumer<List<com.minion.core.checkpoint.TurnChanges.FileChange>> done) {
+        if (h.deleted || h.loop == null || h.session == null) return;
+        final java.nio.file.Path workDir = java.nio.file.Paths.get(h.loop.workspace().workDir());
+        final String sessionId = h.session.id;
+        manager.background(() -> {
+            final List<com.minion.core.checkpoint.TurnChanges.FileChange> found;
+            try {
+                found = com.minion.core.checkpoint.TurnChanges.load(workDir, sessionId, since, until);
+            } catch (Exception unavailable) {
+                return;
+            }
+            Platform.runLater(() -> done.accept(found));
+        });
+    }
+
+    /** 点“本轮变更”里的一行：本轮开始前 → 当前文件的对照；当前文件就是这一轮的结果时，弹窗里带还原按钮 */
+    private void showTurnChange(final SessionHandle h, final com.minion.core.checkpoint.TurnChanges.FileChange change) {
+        if (h.deleted || h.loop == null) return;
+        final com.minion.core.checkpoint.CheckpointStore store =
+                com.minion.core.checkpoint.TurnChanges.store(java.nio.file.Paths.get(h.loop.workspace().workDir()), h.session.id);
+        final java.nio.file.Path target = java.nio.file.Paths.get(change.target);
+        String note = !change.existed ? "本轮新建的文件；还原 = 删除它。"
+                : change.binary ? "不是文本文件，或超过 2 MB，不做文本对照。"
+                : change.isCurrent() ? "对照的是磁盘上的当前文件。"
+                : "这一轮之后文件又被写过：这里对照的是当时的结果，不能从这里还原。";
+        javafx.stage.Window[] window = new javafx.stage.Window[1];
+        if (change.isCurrent()) {
+            Button restore = new Button(change.existed ? "还原到本轮之前" : "删除这个本轮新建的文件");
+            restore.getStyleClass().add("btn-ghost");
+            restore.setOnAction(e -> {
+                if (window[0] != null) window[0].hide();   // 确认卡出现在主窗口：先让出视线
+                stage.toFront();
+                confirmRestore(h, store, change);
+            });
+            window[0] = DiffDialog.show(stage, "本轮变更 · " + change.path,
+                    change.existed ? "本轮开始前（检查点 " + change.checkpointId + "）" : "（文件不存在）", "当前文件",
+                    () -> beforeImage(store, change.checkpointId),
+                    () -> java.nio.file.Files.isRegularFile(target)
+                            ? java.nio.file.Files.readAllBytes(target) : new byte[0],
+                    note, restore);
+        } else {
+            DiffDialog.show(stage, "本轮变更 · " + change.path,
+                    "本轮开始前（检查点 " + change.checkpointId + "）", "这一轮结束时的样子",
+                    () -> beforeImage(store, change.checkpointId), () -> beforeImage(store, change.afterCheckpointId),
+                    note, null);
+        }
+    }
+
+    /** 某个检查点的旧镜像（文件当时不存在则是空内容） */
+    private static byte[] beforeImage(com.minion.core.checkpoint.CheckpointStore store, String checkpointId) throws Exception {
+        com.minion.core.checkpoint.CheckpointStore.Entry entry = store.get(checkpointId);
+        if (!entry.existed || entry.dataFile == null || entry.dataFile.isEmpty()) return new byte[0];
+        java.nio.file.Path image = store.root().resolve(entry.dataFile);
+        return java.nio.file.Files.isRegularFile(image) ? java.nio.file.Files.readAllBytes(image) : null;
+    }
+
+    /** 单文件回滚（路线图 T08）：先预检（当前版本必须是检查点登记的版本），再弹确认卡，同意后才还原；还原前自动备份 */
+    private void confirmRestore(final SessionHandle h, final com.minion.core.checkpoint.CheckpointStore store,
+                                final com.minion.core.checkpoint.TurnChanges.FileChange change) {
+        manager.background(() -> {
+            final String reason;
+            try {
+                reason = store.preflightSingle(change.checkpointId);
+            } catch (final Exception failed) {
+                Platform.runLater(() -> { if (!h.deleted) h.controller.onSystem("无法还原 " + change.path + "：" + failed.getMessage()); });
+                return;
+            }
+            Platform.runLater(() -> {
+                if (h.deleted) return;
+                if (reason != null) {
+                    h.controller.onSystem("不能还原 " + change.path + "：" + reason);
+                    return;
+                }
+                String question = change.existed
+                        ? "把「" + change.path + "」还原到本轮开始前的版本？\n还原前的当前版本会先存成检查点，需要时可以再还原回来。"
+                        : "删除本轮新建的文件「" + change.path + "」？\n删除前的内容会先存成检查点。";
+                ConfirmSheet.show(question, decision -> {
+                    if (decision != com.minion.core.tools.confirm.ConfirmUi.Decision.APPROVE) return;
+                    manager.background(() -> {
+                        try {
+                            final String result = store.restoreSingle(change.checkpointId);
+                            Platform.runLater(() -> { if (!h.deleted) h.controller.onSystem(result); });
+                        } catch (final Exception failed) {
+                            Platform.runLater(() -> { if (!h.deleted) h.controller.onSystem("还原失败：" + failed.getMessage()); });
+                        }
+                    });
+                });
+            });
+        });
     }
 
     /** flow 的一体顶栏（路线图 T10）：徽标与侧栏折叠键 | 面包屑 + 紧凑页签 + Ctrl+K 入口 | 任务徽章、工作区开关 */
