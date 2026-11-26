@@ -11,6 +11,7 @@ import javafx.scene.image.ImageView;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
+import javafx.scene.layout.StackPane;
 import javafx.scene.shape.SVGPath;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
@@ -26,6 +27,8 @@ public class TitleBar extends HBox {
     private final Stage stage;
     private double dragX;
     private double dragY;
+    /** 一体顶栏：按下点在窗口装饰上时为 true（中间的控件上按下后拖动不移动窗口） */
+    private boolean dragging;
     private boolean maxed;          // 手动最大化状态（自管理，不依赖系统窗口状态）
     private Rectangle2D restore;    // 最大化前的窗口 bounds（null=未最大化）
     private final Button max;
@@ -128,4 +131,72 @@ public class TitleBar extends HBox {
         max.setGraphic(maximizeIcon(maxed));
     }
 
+    /**
+     * 一体顶栏（路线图 T10，仅新对话界面）：徽标 + 侧栏折叠键 | 宿主的中间区（面包屑、页签、搜索、开关）| 窗口三键。
+     * 窗口按钮、双击最大化与手动最大化同经典标题栏；中间区里的控件与折叠键不参与拖动，照常响应点击。
+     */
+    static TitleBar unified(Stage stage, Runnable confirmClose, Node sidebarToggle, Node... center) {
+        return new TitleBar(stage, confirmClose, sidebarToggle, center);
+    }
+
+    private TitleBar(Stage stage, Runnable confirmClose, Node sidebarToggle, Node[] center) {
+        this.stage = stage;
+        getStyleClass().addAll("topbar", "unified-topbar");
+        setSpacing(8);
+
+        ImageView emblem = new ImageView(new Image(
+                TitleBar.class.getResourceAsStream("/app/minion-24.png")));
+        emblem.setFitWidth(18);
+        emblem.setFitHeight(18);
+        StackPane brand = new StackPane(emblem);
+        brand.getStyleClass().add("topbar-brand");
+
+        HBox middle = new HBox(8, center);
+        middle.getStyleClass().add("topbar-center");
+        HBox.setHgrow(middle, Priority.ALWAYS);
+
+        Button min = new Button();
+        describe(min, "最小化");
+        min.setGraphic(sized(IconFactory.remove()));
+        min.getStyleClass().add("btn-ghost");
+        min.setOnAction(e -> stage.setIconified(true));
+
+        max = new Button();
+        describe(max, "最大化 / 还原");
+        max.setGraphic(maximizeIcon(maxed));
+        max.getStyleClass().add("btn-ghost");
+        max.setOnAction(e -> toggleMaximize()); // 手动最大化（不挡任务栏）
+
+        Button close = new Button();
+        describe(close, "关闭");
+        close.setGraphic(sized(IconFactory.close()));
+        close.getStyleClass().add("btn-close");
+        close.setOnAction(e -> confirmClose.run());
+
+        getChildren().addAll(brand, middle, min, max, close);
+        if (sidebarToggle != null) getChildren().add(1, sidebarToggle);
+
+        // 拖动窗口：按下点必须是窗口装饰（顶栏留白、中间区的留白或徽标）；中间区里的控件自己处理鼠标
+        setOnMousePressed(e -> {
+            if (!chrome(e.getTarget(), middle, brand)) return;
+            dragX = e.getScreenX() - stage.getX();
+            dragY = e.getScreenY() - stage.getY();
+            dragging = true;
+        });
+        setOnMouseDragged(e -> {
+            if (!dragging) return;
+            stage.setX(e.getScreenX() - dragX);
+            stage.setY(e.getScreenY() - dragY);
+        });
+        setOnMouseReleased(e -> dragging = false);
+        // 双击留白或徽标切换最大化；操作按钮与中间区的控件不参与
+        setOnMouseClicked(e -> {
+            if (e.getClickCount() == 2 && chrome(e.getTarget(), middle, brand)) toggleMaximize();
+        });
+    }
+
+    /** 按下点是不是窗口装饰：顶栏自身、中间区留白（命中的是中间区容器本身）、徽标容器或徽标；控件都不算 */
+    private boolean chrome(Object target, HBox middle, StackPane brand) {
+        return target == this || target == middle || target == brand || target == brand.getChildren().get(0);
+    }
 }

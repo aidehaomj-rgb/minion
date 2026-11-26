@@ -232,10 +232,16 @@ public final class TaskStrip extends VBox {
         String base = c[0] == c[1]
                 ? "✓ 任务清单 " + c[0] + "/" + c[1] + " 已完成"
                 : "任务清单  [" + c[0] + "/" + c[1] + "]  当前：" + currentTitle(rows);
+        int running = runningTasks(rows);
+        return running > 0 ? base + " · 子Agent " + running + "运行" : base;
+    }
+
+    /** 运行中的子 Agent 数：任务条的摘要徽章与一体顶栏的任务徽章共用同一判定 */
+    public static int runningTasks(List<BoardRow> rows) {
         int running = 0;
         for (BoardRow r : rows)
             if (TaskBoardModel.KIND_TASK.equals(r.kind) && "running".equals(r.status)) running++;
-        return running > 0 ? base + " · 子Agent " + running + "运行" : base;
+        return running;
     }
 
     /** 展开态单行：[✓/▶/○] 标题（task 附 owner·status；background 附 exit=N） */

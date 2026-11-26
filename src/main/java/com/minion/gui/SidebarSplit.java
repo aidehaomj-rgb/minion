@@ -21,6 +21,15 @@ public final class SidebarSplit {
         return 1 - preview / workWidth;
     }
 
+    /** 分隔条贴到左边缘即视为侧栏已收起（SplitPane 的实际落点可能带微小误差） */
+    static boolean collapsed(double position) { return position <= 0.004; }
+
+    /** 展开侧栏时的目标位置：有记录用记录，没有按默认侧栏宽度 */
+    static double expandPosition(double saved, double splitWidth) {
+        if (saved > 0.01) return saved;
+        return splitWidth <= 0 ? 0.25 : defaultSidebarWidth(splitWidth) / splitWidth;
+    }
+
     public static SplitPane create(Region sidebar, Region content) {
         sidebar.setMinWidth(180);
         sidebar.setMaxWidth(Double.MAX_VALUE);

@@ -26,6 +26,15 @@ public class SidebarSplitTest {
         assertEquals(360, right.getMinWidth(), 0);
         assertFalse(SplitPane.isResizableWithParent(left));
     }
+    @Test public void collapsingIsJudgedFromTheDividerPositionAndExpandingRestoresIt() {
+        assertTrue(SidebarSplit.collapsed(0));
+        assertTrue("SplitPane 的落点带微小误差也算收起", SidebarSplit.collapsed(0.003));
+        assertFalse(SidebarSplit.collapsed(0.0041));
+        assertFalse(SidebarSplit.collapsed(0.25));
+        assertEquals(0.27, SidebarSplit.expandPosition(0.27, 1200), 0.0001);
+        assertEquals("没有记录就回到默认侧栏宽度", 244 / 1200.0, SidebarSplit.expandPosition(-1, 1200), 0.0001);
+        assertEquals("分隔器还没量出宽度时给一个安全位置", 0.25, SidebarSplit.expandPosition(-1, 0), 0.0001);
+    }
     @Test public void nativeStylePreservesOtherBitsAndNoCaption() {
         int original = 0x90000000;
         int style = WindowsTaskbar.minimizeStyle(original);

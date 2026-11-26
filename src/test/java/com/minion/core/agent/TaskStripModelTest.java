@@ -60,6 +60,18 @@ public class TaskStripModelTest {
         assertTrue(TaskStrip.summaryText(rows).contains(cur));
     }
 
+    @Test public void runningTasksCountsOnlySubAgentsThatAreStillRunning() {
+        List<BoardRow> rows = Arrays.asList(
+                row(TaskBoardModel.KIND_TASK, "甲", "running", "worker", null),
+                row(TaskBoardModel.KIND_TASK, "乙", "running", "reviewer", null),
+                row(TaskBoardModel.KIND_TASK, "丙", "returned_needs_review", "worker", null),
+                todo("待办", false),
+                row(TaskBoardModel.KIND_BACKGROUND, "后台命令", "RUNNING", "", null));
+        assertEquals("只数运行中的子 Agent：待复核、待办、后台作业都不算", 2, TaskStrip.runningTasks(rows));
+        assertEquals(0, TaskStrip.runningTasks(new ArrayList<BoardRow>()));
+        assertTrue("摘要里的徽标与它同源", TaskStrip.summaryText(rows).contains("子Agent 2运行"));
+    }
+
     @Test public void clipHandlesNullAndNewlines() {
         assertEquals("", TaskStrip.clip(null, 60));
         assertEquals("a b", TaskStrip.clip("a\nb", 60));

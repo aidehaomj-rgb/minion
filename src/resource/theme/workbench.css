@@ -1775,3 +1775,36 @@
 .minion-workbench .palette-hint { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
 .minion-workbench .palette-empty { -fx-text-fill: -wb-muted; -fx-padding: 12 6; }
 .minion-workbench .palette-footer { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 4 4 0 4; }
+
+/* ===== 一体顶栏（路线图 T10，仅新对话界面）：单行 38px；经典界面的 .topbar 两行布局不受影响 ===== */
+.minion-workbench .unified-topbar {
+    -fx-padding: 0 6 0 10; -fx-spacing: 8; -fx-alignment: center-left;
+    -fx-min-height: 38; -fx-pref-height: 38; -fx-max-height: 38;
+}
+.minion-workbench .unified-topbar .topbar-center { -fx-alignment: center-left; -fx-spacing: 8; }
+.minion-workbench .topbar-icon-button { -fx-padding: 3; -fx-min-width: 26; -fx-background-radius: 5; }
+.minion-workbench .topbar-icon-button .workbench-outline-icon { -fx-stroke-width: 1.4; }
+.minion-workbench .topbar-crumb { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; -fx-font-weight: bold; }
+.minion-workbench .unified-topbar .workspace-top-action { -fx-padding: 3 8; -fx-font-size: 13px; }
+/* 任务徽章：有子 Agent 在跑时用强调色 */
+.minion-workbench .workspace-top-action.topbar-live { -fx-text-fill: -wb-accent-strong; }
+.minion-workbench .workspace-top-action.topbar-live .workbench-outline-icon { -fx-stroke: -wb-accent; }
+/* Ctrl+K 入口：搜索框的样子，右侧挂当前快捷键 */
+.minion-workbench .palette-trigger {
+    -fx-background-color: -wb-elevated; -fx-background-radius: 13;
+    -fx-border-color: -wb-border; -fx-border-radius: 13; -fx-padding: 0 10; -fx-min-height: 26; -fx-cursor: hand;
+}
+.minion-workbench .palette-trigger:hover { -fx-background-color: -wb-hover; -fx-border-color: -wb-focus; }
+.minion-workbench .palette-trigger-content { -fx-alignment: center-left; }
+.minion-workbench .palette-trigger-hint { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench .palette-trigger-key {
+    -fx-background-color: -wb-surface; -fx-background-radius: 4; -fx-padding: 1 6;
+    -fx-border-color: -wb-border; -fx-border-radius: 4; -fx-text-fill: -wb-secondary; -fx-font-size: 11px;
+}
+/* 紧凑页签：22px 高的胶囊页签，不带底边线；选中态与经典界面同色 */
+.minion-workbench .unified-topbar .conversation-tabs > .tab-header-area { -fx-padding: 2 0 0 0; -fx-pref-height: 24; }
+.minion-workbench .unified-topbar .conversation-tabs .tab-header-background { -fx-background-color: transparent; }
+.minion-workbench .unified-topbar .conversation-tabs { -fx-tab-min-height: 22; -fx-tab-max-height: 24; }
+.minion-workbench .unified-topbar .conversation-tabs .tab { -fx-padding: 1 10; -fx-background-radius: 12; -fx-border-width: 0; }
+.minion-workbench .unified-topbar .conversation-tabs .tab:selected { -fx-background-color: -wb-select; -fx-border-width: 0; }
+.minion-workbench .unified-topbar .conversation-tabs .tab-label { -fx-font-size: 12px; -fx-padding: 0 2 1 2; }

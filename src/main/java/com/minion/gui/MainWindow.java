@@ -112,6 +112,16 @@ public class MainWindow {
     private com.minion.gui.command.CommandPalette palette;
     /** 主窗口根容器（命令面板浮层与缩放区域都挂在上面）；切换主题时整棵树换肤 */
     private AnchorPane frameRoot;
+    /** flow 的一体顶栏（路线图 T10）：工作区面包屑、任务徽章，以及侧栏折叠要用的分隔器与侧栏 */
+    private Label workspaceCrumb;
+    private Button taskBadge;
+    private SplitPane sidebarSplit;
+    private Region sidebarPane;
+    /** 侧栏收起前记下的分隔位置（-1 = 没有记录，展开时用默认宽度） */
+    private double sidebarDivider = -1;
+    /** 任务徽章的刷新节拍：当前会话有主任务或子 Agent 在跑时每秒一次，否则停表 */
+    private javafx.animation.Timeline badgeTimer;
+    private int badgeRunning = -1;
     private HBox tabsBar; // 右侧顶部页签栏（无会话时整行隐藏）
     /** 已打开会话 id 集合：页签存在性的唯一权威（页签 ⇔ openedIds 含句柄）；切工作空间保留 */
     private final Set<SessionHandle> openedIds = new HashSet<SessionHandle>();
@@ -161,7 +171,9 @@ public class MainWindow {
         // 自绘标题栏：应用名 | 模型标签 | 留白 | ⚙ | 窗口按钮
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.SELECTED_TAB);
         tabs.getStyleClass().add("conversation-tabs");
-        tabs.setMinHeight(42);tabs.setPrefHeight(42);tabs.setMaxHeight(42);tabs.setMinWidth(0);
+        boolean flow = TranscriptView.isFlow(MinionApp.config());
+        double tabsHeight = flow ? 28 : 42;   // 一体顶栏（路线图 T10）只有 38px，页签随之变矮；classic 保持 42
+        tabs.setMinHeight(tabsHeight);tabs.setPrefHeight(tabsHeight);tabs.setMaxHeight(tabsHeight);tabs.setMinWidth(0);
         // 需求：标题栏页签点击激活对应会话（userData 存会话句柄，避免不同项目重复ID误绑）；跨工作空间的页签点击先自动切回该空间
         tabs.getSelectionModel().selectedItemProperty().addListener((obs, ov, nv) -> {
             if (nv == null || synchronizingTabs) return;
@@ -170,7 +182,8 @@ public class MainWindow {
             manager.openSessionAcrossProjects(h,null);
 
         });
-        root.setTop(new TitleBar(stage, this::confirmClose));
+        if (!flow) root.setTop(new TitleBar(stage, this::confirmClose));
+        // flow 的一体顶栏要放任务徽章与工作区开关，等它们建好后在页签栏处装配（路线图 T10）
 
         // 侧栏可以拖动；初始宽度见下方 SidebarSplit。
         VBox sidebar = new VBox(8);
@@ -313,7 +326,7 @@ public class MainWindow {
                 }
             });
         }
-        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{artifactPreview.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();});
+        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{artifactPreview.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
         VBox.setVgrow(workspaceSplit, Priority.ALWAYS);
         // 页签栏（右侧顶部，下带 1px 分隔线；页签为空时整行隐藏）
         reportButton = new Button("工作区");
@@ -362,19 +375,25 @@ public class MainWindow {
         taskButton.setGraphic(outlineIcon("M6 3h9v14H5V6z M7 8h6 M7 12h6"));
         taskButton.setTooltip(new Tooltip("主任务断点、子Agent、队列、上下文预算和旁支提问"));
         taskButton.setOnAction(e -> { SessionHandle h=manager.currentSession(); if(h!=null) new TaskDashboard(stage,manager,h).show(); });
-        tabsBar = new HBox(5, tabs, taskButton, reportButton);
-        tabsBar.setAlignment(Pos.CENTER_LEFT);
-        HBox.setHgrow(tabs, Priority.ALWAYS);
-        tabsBar.getStyleClass().add("tabs-bar");
-        tabs.getTabs().addListener((ListChangeListener<Tab>) c -> {
-            boolean empty = tabs.getTabs().isEmpty();
-            tabsBar.setVisible(!empty);
-            tabsBar.setManaged(!empty);
-        });
-        // 启动时无页签（懒加载）；注册监听后立即同步一次初始可见性
-        tabsBar.setVisible(!tabs.getTabs().isEmpty());
-        tabsBar.setManaged(!tabs.getTabs().isEmpty());
-        right.getChildren().setAll(tabsBar, workspaceSplit);
+        if (flow) {
+            // 一体顶栏（路线图 T10）：徽标与侧栏折叠键 | 面包屑 + 紧凑页签 + Ctrl+K 入口 | 任务徽章、工作区开关、窗口三键
+            root.setTop(buildUnifiedTopBar(tabs, taskButton, reportButton));
+            right.getChildren().setAll(workspaceSplit);
+        } else {
+            tabsBar = new HBox(5, tabs, taskButton, reportButton);
+            tabsBar.setAlignment(Pos.CENTER_LEFT);
+            HBox.setHgrow(tabs, Priority.ALWAYS);
+            tabsBar.getStyleClass().add("tabs-bar");
+            tabs.getTabs().addListener((ListChangeListener<Tab>) c -> {
+                boolean empty = tabs.getTabs().isEmpty();
+                tabsBar.setVisible(!empty);
+                tabsBar.setManaged(!empty);
+            });
+            // 启动时无页签（懒加载）；注册监听后立即同步一次初始可见性
+            tabsBar.setVisible(!tabs.getTabs().isEmpty());
+            tabsBar.setManaged(!tabs.getTabs().isEmpty());
+            right.getChildren().setAll(tabsBar, workspaceSplit);
+        }
 
         // 右侧面板外包 StackPane：ConfirmSheet 遮罩与卡片挂其顶层（遮罩范围即右侧，不越分隔线）
         StackPane rightStack = new StackPane(right);
@@ -386,6 +405,16 @@ public class MainWindow {
 
         // 外层侧栏分隔条与右侧报告分隔条互不影响。
         SplitPane center = SidebarSplit.create(sidebar, rightStack);
+        sidebarSplit = center;
+        sidebarPane = sidebar;
+        if (flow) {
+            // 侧栏折叠（一体顶栏的折叠键）：分隔条被用户拖离左边缘就算展开，并把最小宽度还回去
+            center.getDividers().get(0).positionProperty().addListener((obs, ov, nv) -> {
+                boolean collapsed = SidebarSplit.collapsed(nv.doubleValue());
+                if (!collapsed && SidebarSplit.collapsed(ov.doubleValue())) sidebarDivider = -1;
+                sidebar.setMinWidth(collapsed ? 0 : 180);
+            });
+        }
         sidebar.maxWidthProperty().bind(javafx.beans.binding.Bindings.createDoubleBinding(
                 () -> Math.max(180, Math.min(420, center.getWidth() - 606)), center.widthProperty()));
         root.setCenter(center);
@@ -415,6 +444,7 @@ public class MainWindow {
                         runningIndicator.setRunning(running);
                         runningIndicator.setCompressing(false); // 运行结束复位压缩态
                     }
+                    syncTaskBadge();
                 });
             }
             @Override public void onSessionViewed(SessionHandle h) {
@@ -562,6 +592,7 @@ public class MainWindow {
                     wsList.refresh();
                     refreshSidebar();
                     refreshModelMenu();
+                    refreshCrumb();
                 });
             }
             @Override public void onSessionDeleted(SessionHandle h) {
@@ -763,6 +794,108 @@ public class MainWindow {
         Theme.applyTree(frameRoot, id);
     }
 
+    /** flow 的一体顶栏（路线图 T10）：徽标与侧栏折叠键 | 面包屑 + 紧凑页签 + Ctrl+K 入口 | 任务徽章、工作区开关 */
+    private TitleBar buildUnifiedTopBar(TabPane sessionTabs, Button taskButton, Button workspaceButton) {
+        Button sidebarToggle = new Button();
+        sidebarToggle.setGraphic(outlineIcon("M3 4h14v12H3z M8 4v12"));
+        sidebarToggle.getStyleClass().addAll("btn-ghost", "topbar-icon-button");
+        sidebarToggle.setTooltip(new Tooltip("收起 / 展开左侧栏"));
+        sidebarToggle.setOnAction(e -> toggleSidebar());
+        workspaceCrumb = new Label(manager.workspaces().currentName());
+        workspaceCrumb.getStyleClass().add("topbar-crumb");
+        sessionTabs.getStyleClass().add("conversation-tabs-compact");
+        // 没有页签时整块页签区让位（经典界面是整行页签栏隐藏）
+        sessionTabs.visibleProperty().bind(javafx.beans.binding.Bindings.isNotEmpty(sessionTabs.getTabs()));
+        sessionTabs.managedProperty().bind(javafx.beans.binding.Bindings.isNotEmpty(sessionTabs.getTabs()));
+        taskBadge = taskButton;
+        badgeTimer = new javafx.animation.Timeline(new javafx.animation.KeyFrame(Duration.seconds(1), e -> {
+            SessionHandle h = manager.currentSession();
+            showBadge(h == null ? 0 : runningChildren(h));
+        }));
+        badgeTimer.setCycleCount(javafx.animation.Timeline.INDEFINITE);
+        return TitleBar.unified(stage, this::confirmClose, sidebarToggle, workspaceCrumb, sessionTabs,
+                paletteTrigger(), taskButton, workspaceButton);
+    }
+
+    /** 顶栏里的 Ctrl+K 入口：做成搜索框的样子，右侧显示当前生效的快捷键（keybindings.json 覆盖后跟着变） */
+    private Button paletteTrigger() {
+        String shortcut = shortcutLabel(manager.keyBindings().shortcutOf("command_palette"));
+        Label hint = new Label("搜索或执行…");
+        hint.getStyleClass().add("palette-trigger-hint");
+        HBox content = new HBox(8, outlineIcon("M9.5 3a6.5 6.5 0 1 0 0 13a6.5 6.5 0 0 0 0-13z M14.6 14.6L20 20"), hint);
+        if (!shortcut.isEmpty()) {
+            Label key = new Label(shortcut);
+            key.getStyleClass().add("palette-trigger-key");
+            content.getChildren().add(key);
+        }
+        content.getStyleClass().add("palette-trigger-content");
+        content.setAlignment(Pos.CENTER_LEFT);
+        Button trigger = new Button();
+        trigger.setGraphic(content);
+        trigger.getStyleClass().add("palette-trigger");
+        trigger.setTooltip(new Tooltip("搜索会话、模型、主题、命令或近期产物" + (shortcut.isEmpty() ? "" : "（" + shortcut + "）")));
+        trigger.setOnAction(e -> showPalette());
+        return trigger;
+    }
+
+    /** "ctrl+k" → "Ctrl+K"；没有绑定返回空串 */
+    static String shortcutLabel(String combo) {
+        if (combo == null || combo.trim().isEmpty()) return "";
+        StringBuilder out = new StringBuilder();
+        for (String part : combo.trim().toLowerCase(java.util.Locale.ROOT).split("\\+")) {
+            if (part.isEmpty()) continue;
+            if (out.length() > 0) out.append('+');
+            out.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+        }
+        return out.toString();
+    }
+
+    /** 收起 / 展开左侧栏：收起时记下分隔位置，展开时还原（没有记录就用默认侧栏宽度） */
+    private void toggleSidebar() {
+        SplitPane split = sidebarSplit;
+        if (split == null || sidebarPane == null) return;
+        boolean collapsed = SidebarSplit.collapsed(split.getDividerPositions()[0]);
+        sidebarPane.setMinWidth(collapsed ? 180 : 0);
+        if (collapsed) {
+            split.setDividerPositions(SidebarSplit.expandPosition(sidebarDivider, split.getWidth()));
+            sidebarDivider = -1;
+        } else {
+            sidebarDivider = split.getDividerPositions()[0];
+            split.setDividerPositions(0);
+        }
+    }
+
+    private void refreshCrumb() {
+        if (workspaceCrumb != null) workspaceCrumb.setText(manager.workspaces().currentName());
+    }
+
+    /** 任务徽章：当前会话运行中的子 Agent 数；主任务或子 Agent 运行期间每秒刷新，否则停表 */
+    private void syncTaskBadge() {
+        if (badgeTimer == null) return;
+        SessionHandle h = manager.currentSession();
+        int running = h == null ? 0 : runningChildren(h);
+        showBadge(running);
+        if (running > 0 || (h != null && !h.deleted && h.running)) badgeTimer.play();
+        else badgeTimer.stop();
+    }
+
+    private void showBadge(int running) {
+        if (taskBadge == null || running == badgeRunning) return;
+        badgeRunning = running;
+        taskBadge.setText(running > 0 ? "任务 · " + running : "任务");
+        taskBadge.getStyleClass().remove("topbar-live");
+        if (running > 0) taskBadge.getStyleClass().add("topbar-live");
+        if (taskBadge.getTooltip() != null)
+            taskBadge.getTooltip().setText("主任务断点、子Agent、队列、上下文预算和旁支提问"
+                    + (running > 0 ? "（" + running + " 个子Agent 运行中）" : ""));
+    }
+
+    private int runningChildren(SessionHandle h) {
+        if (h.deleted || !h.isLoaded()) return 0;
+        return TaskStrip.runningTasks(com.minion.core.agent.TaskBoardModel.currentSnapshot(
+                h.session, manager.backgroundRegistryOf(h.id)));
+    }
+
     /** H2 对话级权限选择器：默认（逐次确认）/自动审批/完全授权；选择即写入会话态 ConfirmGate，
      *  主/子agent共用同一门，本对话两者都不再弹确认（deny 规则仍拒绝）。 */
     private void refreshPermissionMenu() {
@@ -956,6 +1089,7 @@ public class MainWindow {
         long turn = h.session.taskState.turnStartedAt > 0 ? h.session.taskState.turnStartedAt : h.session.taskState.startedAt;
         runningIndicator.setRunning(h.running, turn);
         runningIndicator.setActivity(h.running ? h.controller.lastActivity() : null);
+        syncTaskBadge();
     }
 
     private void clearChatPane() {
@@ -968,6 +1102,7 @@ public class MainWindow {
         updateReportButton(null);
         closeArtifactPreview();
         refreshModelMenu();
+        syncTaskBadge();
     }
 
     private void updateReportButton(SessionHandle h) {
