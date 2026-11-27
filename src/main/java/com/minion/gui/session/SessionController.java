@@ -2,6 +2,7 @@ package com.minion.gui.session;
 
 import com.google.gson.JsonObject;
 import com.minion.core.agent.AgentUi;
+import com.minion.core.agent.IntentGuardNotice;
 import com.minion.core.agent.RetryProgress;
 import com.minion.core.agent.SteeringReceipt;
 import com.minion.core.llm.ImagePart;
@@ -58,6 +59,18 @@ public class SessionController implements AgentUi {
     /** 会话所属 Manager 注入；回调携带独立副本，不与事件流共享可变回执。 */
     public void setSteeringReceiptListener(Consumer<SteeringReceipt> listener) {
         steeringReceiptListener = listener;
+    }
+
+    private volatile Consumer<IntentGuardNotice> intentGuardListener;
+
+    /** 路线图 T16：意图守卫的结论转给会话所属 Manager（输入舱上方的非阻塞建议条）；回调携带独立副本。 */
+    public void setIntentGuardListener(Consumer<IntentGuardNotice> listener) {
+        intentGuardListener = listener;
+    }
+
+    @Override public void onIntentGuard(IntentGuardNotice notice) {
+        Consumer<IntentGuardNotice> listener = intentGuardListener;
+        if (listener != null && notice != null && notice.suggestPlan()) listener.accept(notice.copy());
     }
 
     @Override public synchronized void onSteeringReceipt(SteeringReceipt receipt) {

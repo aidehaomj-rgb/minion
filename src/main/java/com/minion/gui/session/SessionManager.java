@@ -118,6 +118,8 @@ public class SessionManager {
         /** 会话生成了报告等工作区文件。 */
         default void onArtifactCreated(SessionHandle h, String path) { }
         default void onSteeringReceiptChanged(SessionHandle h, com.minion.core.agent.SteeringReceipt receipt) { }
+        /** 路线图 T16：意图守卫认为新任务有歧义或跨多文件/多阶段（仅 HINT/GATE 档位）；界面只给非阻塞建议 */
+        default void onIntentGuardSuggested(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) { }
         /** 会话被删除（deleteSession / deleteWorkspace 均通知，含非当前空间）：UI 清理页签与缓存 */
         default void onSessionDeleted(SessionHandle h) { }
         default void onSessionQueueChanged(SessionHandle h) { }
@@ -433,6 +435,9 @@ public class SessionManager {
     private void notifySteeringReceiptChanged(SessionHandle h,com.minion.core.agent.SteeringReceipt receipt) {
         for(Listener l:listeners)l.onSteeringReceiptChanged(h,receipt.copy());
     }
+    private void notifyIntentGuardSuggested(SessionHandle h,com.minion.core.agent.IntentGuardNotice notice) {
+        for(Listener l:listeners)l.onIntentGuardSuggested(h,notice.copy());
+    }
     private void notifySessionDeleted(SessionHandle h) {
         for (Listener l : listeners) l.onSessionDeleted(h);
     }
@@ -562,6 +567,7 @@ public class SessionManager {
             @Override public void accept(String path) { notifyArtifactCreated(h, path); }
         });
         controller.setSteeringReceiptListener(receipt->notifySteeringReceiptChanged(h,receipt));
+        controller.setIntentGuardListener(notice->notifyIntentGuardSuggested(h,notice));
         // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
         controller.setActivityListener(activity->notifyActivity(h,activity));
         controller.setPhaseListener(phase->notifyPhase(h,phase));
@@ -990,6 +996,7 @@ public class SessionManager {
             @Override public void accept(String path) { notifyArtifactCreated(h, path); }
         });
         controller.setSteeringReceiptListener(receipt->notifySteeringReceiptChanged(h,receipt));
+        controller.setIntentGuardListener(notice->notifyIntentGuardSuggested(h,notice));
         // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
         controller.setActivityListener(activity->notifyActivity(h,activity));
         controller.setPhaseListener(phase->notifyPhase(h,phase));
@@ -2246,6 +2253,17 @@ public class SessionManager {
             h.loop.interrupt(); // 只取消当前客户端；换模型后 in-flight 请求在旧（已退役）客户端上
             h.closeRetired();   // 一并取消旧客户端的流式请求，防「终止」失效等旧流自然结束（数分钟）
         }
+    }
+
+    /** 路线图 T16：停掉当前回合，把原请求以计划模式重新发一次（只读探索、产出计划供审批）。按钮文字已明说会停止，
+     *  这是用户的显式决定。会话线程是单线程的：重发排在被中断的回合之后；执行模式只对这一条新任务生效。 */
+    public void restartInPlanMode(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) {
+        if (h == null || h.deleted || notice == null) return;
+        if (!ensureLoaded(h)) return;
+        stop(h);
+        h.loop.requestExecutionMode(com.minion.core.agent.ExecutionMode.PLAN);
+        h.controller.onSystem("已停止当前执行，改为以计划模式重新开始这条请求（只读探索，产出计划供你审批）");
+        send(h, notice.input, notice.images.isEmpty() ? null : new ArrayList<>(notice.images), true);
     }
 
     public void persistQueue(SessionHandle h) {

@@ -26,7 +26,9 @@ public class SystemPromptBuilder {
           + "缺凭证/路径/授权、指令冲突时，先调用 AskUserQuestion 问清再动手。"
           + "已授权范围内的琐碎默认值直接采用并简短说明；本会话已答过的问题不重复问；"
           + "定时/子 agent/自动续接等无人可问的场景采用合理默认并记录；只读探索能查到答案就不问。"
-          + "提问用 AskUserQuestion 一次最多 3 个相关问题，选择题优先、推荐项放第一并标注，最后留其他补充；问完等答复再动手。\n";
+          + "提问用 AskUserQuestion 一次最多 3 个相关问题，选择题优先、推荐项放第一并标注，最后留其他补充；问完等答复再动手。"
+          // 三批 D5：计划先行只建议不强制；conservative 默认文案里没有这一句
+          + "大型或歧义任务可先 EnterPlanMode 只读探索、产出计划经 ExitPlanMode+AskUserQuestion 审批后再动手。\n";
 
     private static final String BUILTIN =
             "你是运行在用户电脑里的代码开发助手。你可以调用工具读写文件、执行命令、搜索代码。\n"

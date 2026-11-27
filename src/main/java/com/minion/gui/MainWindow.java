@@ -424,6 +424,9 @@ public class MainWindow {
             @Override public void onSessionQueueChanged(SessionHandle h) {
                 inputView.onQueueChanged(h);
             }
+            @Override public void onIntentGuardSuggested(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) {
+                if (inputView != null) inputView.onPlanSuggested(h, notice);   // 路线图 T16：输入舱上方的非阻塞建议条
+            }
             @Override public void onSessionTitleChanged(SessionHandle h) {
                 Platform.runLater(() -> {
                     updateTab(h);

@@ -80,6 +80,8 @@ public class InputView extends VBox {
     private final Button guideNowButton = new Button("立即引导");
     private final Button editGuideButton = new Button("编辑");
     private final Button cancelGuideButton = new Button("取消");
+    /** 意图守卫的建议条（路线图 T16）：输入舱上方的一细行，只在守卫给出建议时出现；构造时创建（要用到 manager） */
+    private PlanSuggestBar planSuggestBar;
     private final AtomicLong bindingGeneration = new AtomicLong();
     private final ContextRing contextRing = new ContextRing();
     private final SVGPath arrowIcon = IconFactory.send();
@@ -291,7 +293,13 @@ public class InputView extends VBox {
         bottomRow.setAlignment(Pos.CENTER_LEFT);
         bottomRow.getStyleClass().add("composer-actions");
         bottomRow.getChildren().addAll(uploadButton, contextRing, spacer, sendButton);
-        frame.getChildren().addAll(pendingGuideRow, composer, bottomRow);
+        planSuggestBar = new PlanSuggestBar(new PlanSuggestBar.Actions() {
+            @Override public void restartInPlanMode(com.minion.core.agent.IntentGuardNotice notice) {
+                if (current != null && manager != null) manager.restartInPlanMode(current, notice);
+            }
+            @Override public void dismiss() { /* 用户已决定继续：收起即可 */ }
+        });
+        frame.getChildren().addAll(planSuggestBar, pendingGuideRow, composer, bottomRow);
 
         // 启动/未选会话：环形圈初始隐藏（bindSession(null) 与 onContextStats 无数据时均不显示，避免空白 Tooltip 颜色块）
         contextRing.setVisible(false);
@@ -751,6 +759,7 @@ public class InputView extends VBox {
                 current=h;
                 restoreDraft(h);
                 contextRing.setBreakdown(null);   // 构成明细属于上一个会话
+                planSuggestBar.hide();           // 上一个会话的“建议先规划”不带到这个会话
             }
             appliedBinding=binding;
             running = h != null && h.running;
@@ -834,8 +843,21 @@ public class InputView extends VBox {
             updatePrompt();
             refreshPendingGuideRow();
             contextRing.setRunning(this.running);
+            if (!this.running) planSuggestBar.hide();   // 建议属于刚结束的这一回合；任务停了就收起
         });
     }
+
+    /** 意图守卫给出了“建议先规划”（MainWindow 转发自 SessionManager 监听）；只对当前会话显示 */
+    public void onPlanSuggested(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) {
+        final long binding=bindingGeneration.get();
+        Platform.runLater(() -> {
+            if (current != h||binding!=bindingGeneration.get()||notice==null) return;
+            planSuggestBar.show(notice);
+        });
+    }
+
+    /** 当前会话的建议条（测试用） */
+    PlanSuggestBar planSuggestBar() { return planSuggestBar; }
 
     /** AskUserQuestion 挂起状态变化（MainWindow 转发自 SessionManager 监听） */
     public void onAskChanged(SessionHandle h, boolean asking, String question) {
