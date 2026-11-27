@@ -39,6 +39,18 @@ public final class ToolExecutionGuard {
     /** PLAN/REVIEW are mechanically read-only even if the model ignores its prompt rules. */
     private volatile boolean readOnlyTurn;
     public void setReadOnlyTurn(boolean enabled){readOnlyTurn=enabled;}
+    /** 本会话的计划文件（路线图 T16）：计划/审查回合里唯一允许写入的文件；未设置时计划回合不含任何写入口。 */
+    private volatile java.nio.file.Path planFile;
+    public void setPlanFile(java.nio.file.Path file){planFile=file==null?null:file.toAbsolutePath().normalize();}
+    /** 计划回合的放行例外：提问、进出计划模式本身没有副作用；写操作只放行“写计划文件本身”。
+     *  只作用于 readOnlyTurn 的两处检查——静态 readOnly() 另被 StopGate 当作“变更证据”判定，不能动。 */
+    private boolean planTurnAllowed(String name,JsonObject args) {
+        if("AskUserQuestion".equals(name)||"EnterPlanMode".equals(name)||"ExitPlanMode".equals(name))return true;
+        java.nio.file.Path target=planFile;
+        if(target==null||!("Write".equals(name)||"Edit".equals(name))||args==null||!args.has("path")||args.get("path").isJsonNull())return false;
+        try{return PathsGuard.resolve(workspace.workDir(),args.get("path").getAsString()).toAbsolutePath().normalize().equals(target);}
+        catch(RuntimeException invalid){return false;}
+    }
     private java.util.function.Supplier<String> taskId;
     private String scope="root";
     public void journal(ReliabilityService service,java.util.function.Supplier<String> task,String scope){this.reliability=service;this.taskId=task;this.scope=scope;}
@@ -156,7 +168,7 @@ public final class ToolExecutionGuard {
     public ToolResult execute(Tool tool,JsonObject args) throws Exception {
         // §4.7 PreToolUse 已上移至 runOneTool（权限门禁之前）；guard 内只保留
         // PostToolUse/Failure 事后通知（见 runCcPreToolUse/noteCcPostToolUse 注释）
-        if(readOnlyTurn&&!readOnly(tool.name(),args))
+        if(readOnlyTurn&&!readOnly(tool.name(),args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.errorWithoutSideEffects("当前为计划/审查只读回合；"+tool.name()+" 的此动作不会执行");
         Set<String> scheduled=scheduledTools;
         if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool.name(),args)))
@@ -174,7 +186,7 @@ public final class ToolExecutionGuard {
         finally{if(hooked)FILE_LOCK.writeLock().unlock();}
     }
     private ToolResult executeCore(Tool tool,JsonObject args) throws Exception {
-        if(readOnlyTurn&&!readOnly(tool.name(),args))
+        if(readOnlyTurn&&!readOnly(tool.name(),args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.error("当前为计划/审查只读回合，禁止写入、执行型命令或外部副作用: "+tool.name());
         Set<String> scheduled=scheduledTools;
         if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool.name(),args)))

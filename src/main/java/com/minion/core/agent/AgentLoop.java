@@ -639,6 +639,8 @@ public class AgentLoop {
         registry.register(new com.minion.core.tools.PlanModeTools.EnterPlanModeTool(this));
         registry.register(new com.minion.core.tools.PlanModeTools.ExitPlanModeTool(
                 workspace.workDir(), session.id));
+        // 路线图 T16：计划回合里唯一允许写的文件就是它；不设置的话只读守卫会把“写计划”也拦掉
+        executionGuard.setPlanFile(com.minion.core.tools.PlanModeTools.planFile(workspace.workDir(), session.id));
         registry.register(new com.minion.core.tools.dev.CodeIndexTool(workspace,()->interrupted));
         registry.register(new com.minion.core.tools.RuntimeJobsTool(()->{
             java.nio.file.Path root=java.nio.file.Paths.get(workspace.workDir()).toAbsolutePath().normalize();
@@ -1115,6 +1117,13 @@ public class AgentLoop {
         }
         cancelBackgroundChildren(job -> id != null && id.equals(job.childId), "用户手动停止子任务");
         return stopped;
+    }
+    /** 计划回合的系统提示补充（路线图 T16 修复）：告诉模型计划文件在哪、怎么交付审批。
+     *  此前提示里没有这个路径，只读守卫又会拦掉“写计划”，模型只能把计划当正文输出。 */
+    private String planFileHint() {
+        return "\n\n本会话的计划文件：" + com.minion.core.tools.PlanModeTools.planFile(workspace.workDir(), session.id)
+                + "。计划回合里只能读取，以及把计划写进这一个文件（Write/Edit 到该路径不会被只读守卫拦截）；"
+                + "写好后调用 ExitPlanMode 交付，并用 AskUserQuestion 请用户批准。";
     }
     /** 路线图 T15：给运行中的子 Agent 补充一条指令。只对已登记在 activeChildren 里的循环生效；子 Agent 不在运行
      *  （未启动、已返回、已取消）或队列已满时返回 false——不排队、不假装送达。 */
@@ -3177,7 +3186,8 @@ public class AgentLoop {
                 }
                 String system = promptBuilder.buildStable(toolSchedulingPolicy)
                         + executionMode.promptRules()
-                        + (coordinatorMode ? COORDINATOR_PROMPT : "");
+                        + (coordinatorMode ? COORDINATOR_PROMPT : "")
+                        + (executionMode == ExecutionMode.PLAN ? planFileHint() : "");
                 List<Message> request = new ArrayList<Message>();
                 request.add(Message.system(system));
                 request.add(Message.taskControl("[系统当前工作区与任务控制，非新用户指令]\n"
