@@ -470,10 +470,44 @@ public class AgentLoop {
         @Override public List<Message> compressSnapshot(List<Message> history, boolean recovery) { return AgentLoop.this.compressSnapshot(history, recovery); }
         @Override public boolean adoptCompaction(List<Message> before, List<Message> compacted) { return AgentLoop.this.adoptCompaction(before, compacted); }
         @Override public void pushContextStats() { AgentLoop.this.pushContextStats(); }
-        @Override public void discardCompactionTicket() { compactionTicket.remove(); }
+        @Override public void discardCompactionTicket() { compaction.discardTicket(); }
     };
     /** T14-A1：流恢复策略；AgentLoop 内同名方法为一行委托 */
     private final StreamRecoveryPolicy streamRecovery = new StreamRecoveryPolicy(recoveryHost);
+    /** T14-A2：压缩服务的宿主适配（包内匿名类，私有成员不出类） */
+    private final CompactionHost compactionHost = new CompactionHost() {
+        @Override public Session session() { return AgentLoop.this.session(); }
+        @Override public ContextManager contextManager() { return AgentLoop.this.contextManager(); }
+        @Override public LlmClient llmClient() { return AgentLoop.this.llmClient(); }
+        @Override public AgentUi ui() { return AgentLoop.this.ui(); }
+        @Override public Workspace workspace() { return workspace; }
+        @Override public SessionStore store() { return store; }
+        @Override public Object newFenceToken() { return new ToolOwner(AgentLoop.this); }
+        @Override public boolean fenceTokenMatches(Object token) { return token instanceof ToolOwner && ((ToolOwner) token).matches(AgentLoop.this); }
+        @Override public Object artifactFence() { return artifactFence; }
+        @Override public boolean compactRestoreEnabled() { return compactRestoreEnabled; }
+        @Override public boolean sessionMemoryCompactEnabled() { return sessionMemoryCompactEnabled; }
+        @Override public int lastIneffectiveAutoCompressTokens() { return lastIneffectiveAutoCompressTokens; }
+        @Override public void setLastIneffectiveAutoCompressTokens(int tokens) { lastIneffectiveAutoCompressTokens = tokens; }
+        @Override public boolean historyRetrievalPending() { return historyRetrievalPending; }
+        @Override public void setHistoryRetrievalPending(boolean pending) { historyRetrievalPending = pending; }
+        @Override public String recallUserText() { return recallUserText; }
+        @Override public boolean explicitHistoryRecall(String text) { return AgentLoop.this.explicitHistoryRecall(text); }
+        @Override public void setCompactionHandoffPending(boolean pending) { compactionHandoffPending = pending; }
+        @Override public String runCcHook(String event, JsonObject payload) { return AgentLoop.this.runCcHook(event, payload); }
+        @Override public SessionHooks sessionHooks() { return sessionHooks; }
+        @Override public JsonObject hookMetadata() { return AgentLoop.this.hookMetadata(); }
+        @Override public void persistSession() { AgentLoop.this.persistSession(); }
+        @Override public void appendLive(Message message) { AgentLoop.this.appendLive(message); }
+        @Override public boolean scheduledTurn() { return scheduledTurn; }
+        @Override public boolean interrupted() { return interrupted; }
+        @Override public boolean hasPendingSupplements() { return AgentLoop.this.hasPendingSupplements(); }
+        @Override public void configureTaskContext() { AgentLoop.this.configureTaskContext(); }
+        @Override public void notifyCompressing(boolean active) { AgentLoop.this.notifyCompressing(active); }
+        @Override public void pushContextStats() { AgentLoop.this.pushContextStats(); }
+    };
+    /** T14-A2：压缩服务；AgentLoop 内 compactNow、压缩快照与采纳压缩为一行委托 */
+    private final CompactionService compaction = new CompactionService(compactionHost);
     private Long turnTokenBudget;
     private long turnUsedTokens, lastRoundTokens = -1, prevRoundTokens = -1;
     private int budgetContinuations;
@@ -1207,126 +1241,8 @@ public class AgentLoop {
         }
     }
 
-    /** Commit only after originals are durable; a failed archive leaves the live history intact. */
-    private final ThreadLocal<CompactionTicket> compactionTicket=new ThreadLocal<CompactionTicket>();
-    private static final class CompactionTicket {
-        final ToolOwner owner;final ContextManager context;final LlmClient model;final List<Message> history;final int size;
-        CompactionTicket(AgentLoop loop,List<Message> history){owner=new ToolOwner(loop);context=loop.contextManager;model=loop.llm;this.history=history;size=history.size();}
-        boolean current(AgentLoop loop){return owner.matches(loop)&&context==loop.contextManager&&model==loop.llm
-                &&history==loop.session.messages&&history.size()==size;}
-    }
-    private List<Message> compressSnapshot(List<Message> history,boolean recovery){
-        CompactionTicket ticket=new CompactionTicket(this,history);compactionTicket.set(ticket);
-        String state=session.taskState.render(session.todos),objective=session.taskState.objective;
-        return recovery?ticket.context.compressForRecovery(history,state,objective):ticket.context.compress(history,state,objective);
-    }
-    private boolean adoptCompaction(List<Message> before, List<Message> compacted) {
-        if (before == compacted || contextManager == null) return false;
-        CompactionTicket ticket=compactionTicket.get();
-        if(ticket!=null&&!ticket.current(this)){ui.onWarning("压缩期间任务、模型或输入改变，旧摘要已放弃；继续最新要求");return false;}
-        compacted=SteeringTracker.protect(session,before,compacted);
-        String checkpointError = StructuredCheckpoint.validate(compacted);
-        if (checkpointError != null) {
-            ui.onWarning(checkpointError + "；原始历史未替换");
-            return false;
-        }
-        // The newest real user instruction is a control-plane anchor, not historical summary.
-        // Keep it verbatim if emergency compaction consumed its chain.
-        Message latestUser = null;
-        for (int i = before.size() - 1; i >= 0; i--) {
-            Message m = before.get(i);
-            if (m.isUserInstruction()
-                    && (m.taskId == null || m.taskId.equals(session.taskState.id))) { latestUser = m; break; }
-        }
-        if (latestUser != null && !compacted.contains(latestUser)) {
-            boolean exactInTaskState=latestUser.content.equals(session.taskState.objective)
-                    || session.taskState.guidance!=null&&session.taskState.guidance.contains(latestUser.content);
-            if(latestUser.content.length()<=12000 || !exactInTaskState) {
-                compacted = new ArrayList<Message>(compacted);
-                int anchorAt=0;
-                while(anchorAt<compacted.size() && (compacted.get(anchorAt).summary || compacted.get(anchorAt).pinned
-                        || compacted.get(anchorAt).role==Message.Role.SYSTEM)) anchorAt++;
-                compacted.add(anchorAt,latestUser); // 原话在近期工具回执之前，不能伪装成工具完成后的新一次重做要求。
-            }
-            // An enormous latest instruction remains exact in TaskState and the
-            // immutable journal, accessible through Memory.read_task; reattaching
-            // it here would immediately undo the compression.
-        }
-        if (session.taskState.objective != null && !session.taskState.objective.trim().isEmpty()) {
-            String anchor = session.taskState.objective.trim();
-            String prefix = anchor.substring(0, Math.min(anchor.length(), 100));
-            boolean present = false;
-            for (Message m : compacted) {
-                if (m.content != null && m.content.contains(prefix)) { present = true; break; }
-            }
-            if (!present) {
-                ui.onWarning("压缩结果未保留当前任务锚点，已放弃本次压缩");
-                return false;
-            }
-        }
-        if (session.taskState.guidance != null && !session.taskState.guidance.isEmpty()) {
-            String latest = session.taskState.guidance.get(session.taskState.guidance.size() - 1);
-            String prefix = latest.substring(0, Math.min(latest.length(), 80));
-            boolean present = false;
-            for (Message m : compacted) {
-                if (m.content != null && m.content.contains(prefix)) { present = true; break; }
-            }
-            if (!present) {
-                ui.onWarning("压缩结果未保留最新用户补充，已放弃本次压缩");
-                return false;
-            }
-        }
-        synchronized(artifactFence){
-            if(ticket!=null&&!ticket.current(this)){ui.onWarning("压缩提交时归属改变，原历史保留");return false;}
-            if (store != null) {
-                try {
-                    store.archiveCompacted(session, before, compacted);
-                    store.recordCompactionTransition(session, compacted);
-                }
-                catch (Exception e) {
-                    ui.onWarning("历史原文归档失败，已放弃本次压缩: " + e.getMessage());
-                    return false;
-                }
-            }
-            session.messages = compacted;
-        }
-        // §5.3 压缩后恢复（compact.restore.enabled 默认 true）：按读状态重读最近 ≤5 个文件注入尾部
-        if (compactRestoreEnabled && session.readState != null) {
-            try {
-                java.util.List<Message> restored = com.minion.core.context.CompactionRestore
-                        .restoreRecentFiles(session.readState, session.messages);
-                if (!restored.isEmpty()) {
-                    session.messages.addAll(restored);
-                    ui.onWarning("压缩完成，已重读最近工作文件恢复上下文");
-                }
-            } catch (Exception restoreFailure) {
-                DiagnosticLog.warn("compact", "压缩后文件重读失败（不影响压缩结果）: " + restoreFailure.getMessage());
-            }
-        }
-        // §4.7 PostCompact（压缩采纳成功后）
-        {
-            com.google.gson.JsonObject post = new com.google.gson.JsonObject();
-            post.addProperty("messages", session.messages.size());
-            runCcHook(com.minion.core.hooks.HookSystem.POST_COMPACT, post);
-        }
-        // §4.5 ContextReadLedger：压缩清理正文后，"仍在上下文"账本整体失效——
-        // Read 去重不能再凭旧账本回 stub，必须重新注入正文
-        if(session.readState!=null)session.readState.contextLedger().invalidateAll();
-        compactionTicket.remove();
-        // 运行中压缩只交接工作状态，不自动回读历史。仅保留用户明确追问原文的检索。
-        historyRetrievalPending = historyRetrievalPending && explicitHistoryRecall(recallUserText);
-        compactionHandoffPending = true;
-        // 保留本轮的召回权限；压缩不是用户授权，不能重新打开被新任务关闭的历史检索。
-        persistSession();
-        if(!scheduledTurn&&!interrupted&&!hasPendingSupplements()&&sessionHooks.matches("after_compact","",new JsonObject()))try {
-            JsonObject result=sessionHooks.run("after_compact","",new JsonObject(),hookMetadata());
-            if(!ToolInvocationPipeline.passed(result)){
-                appendLive(Message.taskControl("压缩已生效；压缩后Hook失败，需核对，不重跑旧任务："+result));
-                ui.onWarning("压缩后Hook失败，保留当前任务与原文记录");persistSession();
-            }
-        }catch(InterruptedException e){Thread.currentThread().interrupt();ui.onWarning("压缩后Hook被中断，压缩结果已保存");}
-        return true;
-    }
+    private List<Message> compressSnapshot(List<Message> history,boolean recovery) { return compaction.compressSnapshot(history,recovery); }
+    private boolean adoptCompaction(List<Message> before, List<Message> compacted) { return compaction.adoptCompaction(before,compacted); }
 
     /** Source-labelled hints only; original history never becomes a new instruction. */
     private Message recallForRequest() {
@@ -1696,34 +1612,7 @@ public class AgentLoop {
         catch(InterruptedException e){Thread.currentThread().interrupt();}
     }
 
-    public void compactNow() {
-        configureTaskContext();
-        if (contextManager == null) {
-            ui.onWarning("未启用上下文压缩");
-            return;
-        }
-        notifyCompressing(true);
-        try {
-            int beforeTokens = contextManager.estimate(session.messages);
-            List<Message> beforeMessages = session.messages;
-            // 用户主动 /compact 不受自动阈值限制；配置窗口可能大于服务端真实窗口，
-            // 即使界面仅显示 39%，也必须能强制缩减当前活跃工具链。
-            List<Message> compacted = compressSnapshot(beforeMessages,true);
-            int afterTokens = contextManager.estimate(compacted);
-            if (adoptCompaction(beforeMessages, compacted)) {
-                ui.onWarning("已压缩上下文（" + beforeTokens + " → " + afterTokens + " token，历史摘要已置前）");
-            } else if (contextManager.lastCompressAttempted()) {
-                // take>0 但压缩 LLM 调用失败（网络/超窗）原样返回：与"无可压缩"区分开，避免误导
-                ui.onWarning("压缩失败（模型调用异常），请稍后重试");
-            } else {
-                ui.onWarning("暂无可压缩内容");
-            }
-        } finally {
-            compactionTicket.remove();
-            notifyCompressing(false);
-        }
-        pushContextStats();
-    }
+    public void compactNow() { compaction.compactNow(); }
 
     /** 推送上下文统计（GUI 环形进度圈）：contextManager 未启用时不推送 */
     private void pushContextStats() {
@@ -2141,80 +2030,7 @@ public class AgentLoop {
                         persistSession();
                     }
                 }
-                if (contextManager != null && contextManager.shouldCompress(session.messages)
-                        && (lastIneffectiveAutoCompressTokens < 0
-                        || currentTokens >= lastIneffectiveAutoCompressTokens + 1024)) {
-                    notifyCompressing(true);
-                    // §4.7 PreCompact（压缩前；payload 带触发词与当前 token）
-                    {
-                        com.google.gson.JsonObject pre = new com.google.gson.JsonObject();
-                        pre.addProperty("trigger", "auto");
-                        pre.addProperty("tokens", currentTokens);
-                        runCcHook(com.minion.core.hooks.HookSystem.PRE_COMPACT, pre);
-                    }
-                    try {
-                        int beforeTokens = currentTokens;
-                        List<Message> beforeMessages = session.messages;
-                        ui.onWarning("上下文达到本地稳定性软阈值，正在自动压缩（" + beforeTokens + "/"
-                                + contextManager.autoCompressAtTokens() + " token；当前安全窗口 " + contextManager.maxTokens() + "）");
-                        List<Message> compacted;
-                        // §5.7 会话记忆辅助压缩（compact.sessionMemory.enabled 默认 false）：
-                        // 三条件复用缓存（覆盖范围/来源哈希/任务锚点）——缓存摘要替换被压缩前缀，
-                        // 保留最近上下文尾窗；否则回退完整压缩
-                        if (sessionMemoryCompactEnabled) {
-                            com.minion.core.context.SessionMemoryCompact memory =
-                                    new com.minion.core.context.SessionMemoryCompact(workspace.workDir());
-                            com.minion.core.context.SessionMemoryCompact.Cached cached = memory.load();
-                            if (memory.reusable(cached, session, beforeMessages.size())) {
-                                compacted = new ArrayList<Message>();
-                                Message memorySummary = Message.taskControl(cached.summary);
-                                memorySummary.summary = true;   // 摘要消息不再参与后续压缩
-                                compacted.add(memorySummary);
-                                int keepFrom = Math.max(0, beforeMessages.size()
-                                        - (contextManager == null ? 10 : contextManager.keepRecentWindow()));
-                                compacted.addAll(beforeMessages.subList(keepFrom, beforeMessages.size()));
-                                DiagnosticLog.info("session-memory", "复用缓存记忆（覆盖 "
-                                        + cached.coversMessages + " 条，保留尾窗 " + (beforeMessages.size() - keepFrom) + " 条）");
-                            } else {
-                                compacted = null;   // 走完整压缩
-                            }
-                        } else {
-                            compacted = null;
-                        }
-                        if (compacted == null) compacted = compressSnapshot(beforeMessages,false);
-                        if(!compactionTicket.get().current(this)){continue;}
-                        int afterTokens = contextManager.estimate(compacted);
-                        if (afterTokens >= contextManager.autoCompressAtTokens() && afterTokens >= beforeTokens) {
-                            // Recent chains alone can exceed the practical limit; try a smaller
-                            // recovery keep-window before sending another very large prompt.
-                            compacted = compressSnapshot(beforeMessages,true);
-                            afterTokens = contextManager.estimate(compacted);
-                        }
-                        if (afterTokens < beforeTokens && adoptCompaction(beforeMessages, compacted)) {
-                            DiagnosticLog.info("context-compact","task="+session.taskState.id
-                                    +" accepted=true beforeTokens="+beforeTokens+" afterTokens="+afterTokens);
-                            lastIneffectiveAutoCompressTokens = -1;
-                            contextManager.noteAutoCompressOutcome(true);   // §5.2 熔断计数清零
-                            int pct = (int) (afterTokens * 100
-                                    / contextManager.maxTokens());
-                            pushContextStats(); // 压缩完成：进度圈回落
-                        } else {
-                            DiagnosticLog.info("context-compact","task="+session.taskState.id
-                                    +" accepted=false beforeTokens="+beforeTokens+" afterTokens="+afterTokens);
-                            lastIneffectiveAutoCompressTokens = beforeTokens;
-                            contextManager.noteAutoCompressOutcome(false);   // §5.2 熔断计数
-                            if (contextManager.autoCompressTripped())
-                                ui.onWarning("自动压缩已连续 3 次未成功，本会话已停用自动压缩（熔断）；"
-                                        + "请手动 /compact 或清理上下文后继续");
-                            ui.onWarning(contextManager.lastCompressAttempted()
-                                    ? "自动压缩本次未成功，将在上下文继续增长后重试"
-                                    : "近期消息需要保留，暂时没有可自动压缩的历史");
-                        }
-                    } finally {
-                        compactionTicket.remove();
-            notifyCompressing(false);
-                    }
-                }
+                if (compaction.maybeAutoCompact(currentTokens)) continue;   // T14-A2：自动压缩决策与围栏票在 CompactionService；true=票已失效，重进本轮
                 final com.minion.core.llm.ModelCapabilityProfile requestToolProfile=currentToolProfile();
                 if(requestToolProfile!=null&&requestToolProfile.isCurrent(System.currentTimeMillis())&&policyObservedAt!=requestToolProfile.observedAt) {
                     policyObservedAt=requestToolProfile.observedAt;batchProtocolRejected=false;toolPolicyFingerprint=null;
