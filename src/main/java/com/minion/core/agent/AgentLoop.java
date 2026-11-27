@@ -2636,6 +2636,366 @@ public class AgentLoop {
         return true;
     }
 
+    /** 完成门禁的出口（路线图 T14-A3b）：门禁块内每条路径都以“继续”或“结束”收尾，所以 exit 只会是
+     *  RESTART_ROUND 或 EXIT_TURN；其余字段镜像了门禁改过的循环变量与收尾状态（是否完成、最终回复引用、出口码），
+     *  由调用方在 finally 里写回 runTurn 的同名局部量。 */
+    private static final class GateOutcome {
+        RoundExit exit = RoundExit.PROCEED;
+        String exitCode, exitReason, lengthContinuationHint;
+        boolean nextRequestWithoutThinking, nextRequestForAction, nextRequestCompact, stallCompressionAttempted, taskCompleted;
+        int reviewFormatRecoveries, hookCompletionDenials;
+        ToolOwner finalReferenceOwner;
+        String finalReferenceText;
+        java.nio.file.Path finalReferenceCwd;
+        GateOutcome restartRound() { exit = RoundExit.RESTART_ROUND; return this; }
+        GateOutcome exitTurn() { exit = RoundExit.EXIT_TURN; return this; }
+    }
+
+    /** 完成门禁（路线图 T14-A3b，原 runTurn P7）：StopGate 快照与各层本地裁决、独立核验、统一结束状态机级联、
+     *  before_complete 与 Stop Hook、token 预算的最后裁决、完成落账。方法体逐字搬移，裁决顺序与时序零修改；
+     *  跳出主循环的出口改为经 out.exit 带回，等待后台子 Agent 的内层循环 break 原样保留。 */
+    private GateOutcome evaluateCompletionGate(GateOutcome out, ModelResponse response, ExecutionMode executionMode,
+            List<StopGate.Receipt> stopReceipts, StopGate.Progress stopProgress, StopGate.ReviewMemo stopMemo,
+            int stopHistoricalEvidenceCount, int reportFromIndex, int rounds, int reviewFormatRecoveries,
+            boolean stallCompressionAttempted, int hookCompletionDenials, boolean taskCompleted,
+            ToolOwner finalReferenceOwner, String finalReferenceText, java.nio.file.Path finalReferenceCwd,
+            String exitCode, String exitReason, String lengthContinuationHint, boolean nextRequestWithoutThinking,
+            boolean nextRequestForAction, boolean nextRequestCompact) throws InterruptedException {
+        out.reviewFormatRecoveries = reviewFormatRecoveries; out.stallCompressionAttempted = stallCompressionAttempted;
+        out.hookCompletionDenials = hookCompletionDenials; out.taskCompleted = taskCompleted;
+        out.finalReferenceOwner = finalReferenceOwner; out.finalReferenceText = finalReferenceText;
+        out.finalReferenceCwd = finalReferenceCwd;
+        out.exitCode = exitCode; out.exitReason = exitReason; out.lengthContinuationHint = lengthContinuationHint;
+        out.nextRequestWithoutThinking = nextRequestWithoutThinking; out.nextRequestForAction = nextRequestForAction;
+        out.nextRequestCompact = nextRequestCompact;
+                if(response.hasContent) {
+                    out.finalReferenceOwner=response.responseOwner;out.finalReferenceText=response.content.toString();out.finalReferenceCwd=response.responseCwd;
+                }
+                if (hasPendingSupplements()) {
+                    drainSupplements();
+                    out.lengthContinuationHint="[系统结束检查] 有新用户补充，旧交付未通过验收。先处理最新补充，不得执行旧目标。";
+                    return out.restartRound();
+                }
+                // §8.1 后台子Agent仍在排队/运行：“已派发”不是完成——等它们全部返回再裁决。
+                // 此处没有未配对的 tool_calls，是安全检查点：先把返回通知注入对话再续跑
+                // （用户可随时中断；每个子任务另有超时看门狗兜底）
+                if (backgroundChildrenBusy()) {
+                    ui.onWarning("后台子Agent仍在执行，等待其返回…");
+                    ui.onPhase(PHASE_CHILDREN);   // 仅界面遥测：等待后台子Agent返回
+                    while (!interrupted && backgroundChildrenBusy()) {
+                        try { Thread.sleep(200); }
+                        catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
+                    }
+                    ui.onPhase(null);
+                    if (interrupted || Thread.currentThread().isInterrupted()) return out.exitTurn();
+                    drainControlNotices();
+                    out.lengthContinuationHint = "[系统等待] 后台子Agent已全部返回，结果已附在对话里。"
+                            + "请核对后用 AgentControl review(childId,note) 复核，再继续当前目标；未复核的子结果不能当作已完成。";
+                    return out.restartRound();
+                }
+                // §2.6：token 预算后移至门禁与 Stop Hook 之后（第 8 步）——门禁要求继续时
+                // 直接续跑，不触发预算续写；旧顺序（门禁前预算先裁决）已废止
+                String candidate=response.content.toString();
+                long stopRevision=session.taskState.revision();
+                StopGate.Snapshot snapshot=stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex);
+                StopGate.Decision decision=null;
+                boolean remoteReview=false;
+                com.google.gson.JsonArray uncertainSteps=snapshot.uncertainSteps;
+                boolean knownFailedStep=uncertainSteps.size()>0
+                        && !ReliabilityService.hasUnobservedOutcome(uncertainSteps);
+                String visibleCandidate=StopGate.visibleCandidate(candidate);
+                boolean isStopFinish=isNormalStopFinish(response.finish);
+                boolean turnHasWork=hasRealWorkReceipt(stopReceipts);
+                boolean turnHasSuccessfulWork=hasSuccessfulRealWorkReceipt(stopReceipts);
+                boolean hasMutationEvidence=!snapshot.localProof.isEmpty()
+                        ||snapshot.hasSuccessfulMutation()
+                        ||taskHasCurrentRevisionEvidence(stopRevision,true);
+                boolean actionAlreadyEvidenced=turnHasSuccessfulWork
+                        ||!snapshot.localProof.isEmpty()
+                        ||snapshot.hasSuccessfulMutation()
+                        ||taskHasCurrentRevisionEvidence(stopRevision,false);
+                boolean prematureMidRunNarration=ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
+                        ||(!turnHasWork && looksLikeInterimAnswer(visibleCandidate))
+                        ||(snapshot.contract.mutation && !hasMutationEvidence && looksLikeInterimAnswer(visibleCandidate));
+                boolean childDeliveryConfirmed=snapshot.reviewedChildren==0
+                        ||hasTaskCompleteMarker(candidate)
+                        ||(turnHasSuccessfulWork && ReplyHeuristics.hasExplicitDeliveryConfirmation(visibleCandidate));
+                boolean directModeAnswer=isStopFinish
+                        && !prematureMidRunNarration
+                        && !looksLikeInterruptedReply(visibleCandidate)
+                        && !ReplyHeuristics.looksLikeUnconfirmedOutcome(visibleCandidate)
+                        && snapshot.blocking.isEmpty()
+                        && (snapshot.outputArtifactProblem.isEmpty()||turnHasSuccessfulWork)
+                        && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
+                        && childDeliveryConfirmed
+                        && !hasConcreteHumanDependency(visibleCandidate,snapshot.blocking);
+                if((executionMode==ExecutionMode.PLAN
+                        || executionMode==ExecutionMode.NORMAL && (!snapshot.contract.mutation||actionAlreadyEvidenced))
+                        && directModeAnswer) {
+                    decision=StopGate.Decision.unknown(snapshot,
+                            executionMode==ExecutionMode.PLAN?"计划模式已提交可评审计划"
+                                    :snapshot.contract.mutation&&turnHasSuccessfulWork?"本轮已有成功工具结果，最终答复直接交付":"普通问答已形成直接回答");
+                    decision.status="completed";decision.kind="answer";
+                    decision.source=executionMode==ExecutionMode.PLAN?"plan_mode":"normal_answer";decision.valid=true;
+                    decision.evidence.add("reply");
+                    if(snapshot.contract.mutation&&snapshot.localProof.isEmpty()) {
+                        remoteReview=true;
+                        // Direct terminal replies are locally complete; keep the reviewer as
+                        // an audit signal, not a second mandatory model turn.
+                        evaluateStop(snapshot);
+                    }
+                }
+                if(decision==null && (looksLikeUserBlock(visibleCandidate)
+                        ||hasConcreteHumanDependency(visibleCandidate,snapshot.blocking))) {
+                    decision=StopGate.Decision.unknown(snapshot,
+                            "回复明确要求用户提供资料、权限或选择后才能继续");
+                    decision.status="waiting_user";
+                    decision.kind=snapshot.contract.action?"task":"answer";
+                    decision.source="local_user_dependency";
+                    decision.nextStep="等待用户补齐所缺资料、权限或选择";
+                    decision.valid=true;
+                }
+                else if(decision==null && uncertainSteps.size()>0 && !knownFailedStep
+                        && snapshot.contract.mutation && !executionMode.requiresCompletionReview()){
+                    String detail=ReliabilityService.unresolvedSummary(uncertainSteps);
+                    // No trustworthy completion receipt: preserve the checkpoint and do
+                    // not risk repeating an operation whose side effects are unknown.
+                    decision=StopGate.Decision.unknown(snapshot,"工具步骤执行结果不可读取，需要核对文件或外部副作用："+detail
+                            +"。核对后用 AgentControl verify_step(stepId,note) 登记结论即可解除，不要重跑原操作");
+                    decision.status="waiting_user";decision.source="local_block";decision.valid=true;
+                }
+                else if(decision==null) {
+                    String visible=StopGate.visibleCandidate(candidate);
+                    if(!knownFailedStep && !looksLikeUserBlock(visible)
+                            && !hasConcreteHumanDependency(visible,snapshot.blocking)) {
+                        decision=StopGate.localBlock(snapshot);
+                        if(decision==null && !executionMode.requiresCompletionReview()
+                                && snapshot.contract.mutation && snapshot.localProof.isEmpty()
+                                && !turnHasWork
+                                && looksLikeInterimAnswer(visible)) {
+                            decision=StopGate.Decision.unknown(snapshot,
+                                    "目标要求文件或程序产出，但整轮没有任何成功工具执行，且回复只是执行计划");
+                            decision.status="continue";decision.source="local_block";decision.valid=true;
+                            decision.nextStep="执行完成目标所需的实际动作，并用真实工具结果、测试、构建或文件回执验证；只说明计划不算完成";
+                        }
+                    }
+                    if(decision==null && uncertainSteps.size()==0 && isStopFinish)
+                        decision=StopGate.locallyCompleted(snapshot,snapshot.localProof);
+                    if(decision==null)decision=stopMemo.reuse(snapshot);
+                    boolean suspiciousReply=prematureMidRunNarration
+                            ||looksLikeInterruptedReply(visibleCandidate)
+                            ||ReplyHeuristics.looksLikeUnconfirmedOutcome(visibleCandidate);
+                    boolean reviewSuspicious=suspiciousReply
+                            && !ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
+                            && (snapshot.contract.mutation||!turnHasWork);
+                    boolean needsChildSemanticReview=snapshot.reviewedChildren>0 && !childDeliveryConfirmed;
+                    if(decision==null && (executionMode.requiresCompletionReview()||reviewSuspicious||needsChildSemanticReview)) {
+                        remoteReview=true;
+                        decision=evaluateStop(snapshot);
+                    }
+                    if(decision==null && !snapshot.blocking.isEmpty()
+                            && !looksLikeUserBlock(visible)
+                            && !hasConcreteHumanDependency(visible,snapshot.blocking)) {
+                        decision=StopGate.localBlock(snapshot);
+                    }
+                    if(decision==null && executionMode==ExecutionMode.NORMAL && isStopFinish
+                            && !suspiciousReply
+                            && childDeliveryConfirmed
+                            && snapshot.blocking.isEmpty()
+                            && (snapshot.outputArtifactProblem.isEmpty()||turnHasSuccessfulWork)
+                            && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
+                            && (!snapshot.contract.action||actionAlreadyEvidenced)) {
+                        decision=StopGate.Decision.unknown(snapshot,"当前目标已完成交付");
+                        decision.status="completed";
+                        decision.kind=snapshot.contract.action?"task":"answer";
+                        decision.source="normal_answer";
+                        decision.valid=true;
+                        decision.evidence.add("reply");
+                    }
+                }
+                if(decision==null) {
+                    String incompleteReason=looksLikeInterruptedReply(visibleCandidate)
+                            ? "上次回复在句子或代码块中途截断，尚未完整输出"
+                            : ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
+                            ? "当前回复声明了下一步具体操作，但尚未发出对应工具调用"
+                            : snapshot.contract.action
+                            ? "当前回复仍未落实可核验的下一步动作"
+                            : "当前回复仍在描述下一步，尚未给出用户所需回答";
+                    decision=StopGate.Decision.unknown(snapshot,incompleteReason);
+                    decision.status="continue";
+                    decision.kind=snapshot.contract.action?"task":"answer";
+                    decision.source="local_incomplete";
+                    decision.nextStep=looksLikeInterruptedReply(visibleCandidate)
+                            ? "紧接上次截断位置补齐剩余内容，不要重复已输出段落"
+                            : snapshot.contract.action || ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
+                            ? "立即发出完成该步骤所需的真实工具调用；若全部工作确已做完，请直接给出最终交付总结而不要再写‘现在登记/接下来执行’"
+                            : "直接给出问题的最终回答；不要继续描述准备做什么";
+                    decision.valid=true;
+                }
+                boolean needsConcreteQuestion=false;
+                // A reviewer cannot invent a human dependency to end an unfinished turn.
+                // Known uncertain side effects remain a real blocker; otherwise require
+                // the candidate to identify missing material, permission or a user choice.
+                if("waiting_user".equals(decision.status) && decision.valid
+                         && uncertainSteps.size()==0 && !hasConcreteHumanDependency(StopGate.visibleCandidate(candidate),snapshot.blocking)) {
+                    decision.status="continue";
+                    decision.kind=snapshot.contract.action?"task":decision.kind;
+                    decision.reason="结束核验要求等待用户，但回复未指出具体需要用户提供的资料、权限或选择";
+                    decision.nextStep="继续当前目标；若确需用户参与，立即调用AskUserQuestion或明确向用户提出具体问题，不能以笼统等待结束";
+                    needsConcreteQuestion=true;
+                }
+                // A stop reviewer can mistake a failed receipt or incomplete acceptance
+                // check for a request for human input. An explicit next action in the
+                // candidate is a contradiction unless the candidate actually asks for
+                // information/authorization. Let the bounded continuation loop try it.
+                if(("waiting_user".equals(decision.status)||"unknown".equals(decision.status)) && decision.valid
+                        && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
+                         // 主流对齐第二轮补丁：普通模式下有真实工作的回合，模型停下=合法等待；
+                         // GOAL/REVIEW 持续目标模式保留原改写（用户显式要求盯到完成）
+                         && !(turnHasWork && executionMode==ExecutionMode.NORMAL)
+                         && looksLikeInterimAnswer(StopGate.visibleCandidate(candidate))
+                         && !looksLikeUserBlock(StopGate.visibleCandidate(candidate))) {
+                    decision.status="continue";
+                    decision.kind="task";
+                    decision.nextStep="落实候选回复中的下一项已授权工作；不要重复已成功或结果不明的写入步骤";
+                    decision.reason="候选回复仍有明确执行步骤，未提出必须由用户提供的资料或授权";
+                }
+                if(interrupted || Thread.currentThread().isInterrupted()) return out.exitTurn();
+                if (hasPendingSupplements() || !snapshot.id.equals(session.taskState.id)
+                        || stopRevision!=session.taskState.revision()
+                        || remoteReview&&!snapshot.sameFacts(stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex))) {
+                    drainSupplements();
+                    out.lengthContinuationHint="[系统结束检查] 核验期间目标/补充/证据发生变化，旧审批已作废。重新核对最新要求。";
+                    return out.restartRound();
+                }
+                if(interrupted || Thread.currentThread().isInterrupted()) return out.exitTurn();
+                stopMemo.remember(snapshot,decision);
+                if(!"completed".equals(decision.status))session.taskState.recordStop(decision);
+                DiagnosticLog.info("stop-gate","scope=root status="+decision.status+" source="+decision.source+" reason="+decision.reason);
+                if(decision.valid) out.reviewFormatRecoveries=0;
+                if("unknown".equals(decision.status)&&decision.recoverableReviewFailure
+                        && out.reviewFormatRecoveries<REVIEW_FORMAT_RECOVERIES) {
+                    out.reviewFormatRecoveries++;
+                    boolean interim=looksLikeInterimAnswer(response.content.toString());
+                    if(interim&&!out.stallCompressionAttempted) {
+                        out.stallCompressionAttempted=true;
+                        compressStalledLongContext();
+                    }
+                    out.nextRequestCompact=true;
+                    out.nextRequestForAction=interim&&(!stopReceipts.isEmpty()||hasStructuredWork());
+                    out.nextRequestWithoutThinking=!out.nextRequestForAction;
+                    out.lengthContinuationHint="[系统结束核验格式故障] 独立核验器没有返回合法结果，不能据此认定任务完成。"
+                            +"只处理当前目标和最新用户补充，保留已完成证据；不要复述计划。"
+                            +"如仍有可执行步骤，立即调用一个现有授权工具落实下一步；如已真正交付，请简洁给出可核对的最终结果。"
+                            +"如必须等待用户资料或授权，明确说明缺项，不得擅自重跑可能已执行的操作。";
+                    ui.onWarning("结束核验格式故障，正在保持当前任务并恢复执行（第 "
+                            +out.reviewFormatRecoveries+" 次）；不会误标记完成");
+                    persistSession();
+                    return out.restartRound();
+                }
+                if("waiting_user".equals(decision.status)||"unknown".equals(decision.status)) {
+                    lastTurnSucceeded=false;out.taskCompleted=false;
+                    out.exitReason=("waiting_user".equals(decision.status)?"等待用户资料/授权/选择：":"结束核验无法确认：")+decision.reason;
+                    out.exitCode="waiting_user".equals(decision.status)?"waiting_user":"review_unknown";
+                    ui.onWarning("任务尚未完成/交付未确认，"+("waiting_user".equals(decision.status)?"等待用户补充或授权":"结束核验无法确认")
+                            +"："+decision.reason+"；已保留断点，不自动发送后续队列。");
+                    return out.exitTurn();
+                }
+                if("continue".equals(decision.status)) {
+                    stopProgress.observeBlockingState(snapshot.blocking);
+                    int denied=stopProgress.deny();decision.noProgress=denied;
+                    int limit=hasTaskCompleteMarker(candidate)||"unchanged_review".equals(decision.source)
+                            ?StopGate.COMPLETION_CONFLICT_LIMIT:StopGate.NO_PROGRESS_LIMIT;
+                    if(denied>limit) {
+                        lastTurnSucceeded=false;out.taskCompleted=false;
+                        out.exitReason="无实质进展的收尾预算已用尽："+decision.reason;
+                        out.exitCode="no_progress";
+                        ui.onError("任务尚未完成/交付尚未确认："+decision.reason+"。无实质进展的收尾预算已用尽，停止自动续接；断点已保留，未标记为完成。");
+                        return out.exitTurn();
+                    }
+                    if(denied>=ACTION_RECOVERY_AFTER&&looksLikeInterimAnswer(response.content.toString())) {
+                        if(!out.stallCompressionAttempted) {
+                            out.stallCompressionAttempted=true;
+                            compressStalledLongContext();
+                        }
+                        out.nextRequestCompact=true;
+                    }
+                    out.lengthContinuationHint="[系统统一结束检查] 当前目标尚未交付："+decision.reason+"。下一步："+decision.nextStep
+                            +("task".equals(decision.kind)?"。立即调用现有授权工具落实缺项；已完成步骤不能重跑，不得扩大用户范围。"
+                             +"若已有当前版本的有效证据，直接引用，不要重新读取、重跑测试、重新登记或扩大验收范围。"
+                             +"必须等待人的资料/授权才调用AskUserQuestion；status只是查询。"
+                            :"。补足用户要求的回答，已交付的段落不要重写；不能为了结束检查增加文件操作或新的工作范围，缺少必要信息请明确询问用户。");
+                    if(needsConcreteQuestion) out.lengthContinuationHint += " 如果确需人类输入，本次就提出可回答的具体问题；不能只说‘需要提问/等待用户’。";
+                    out.nextRequestForAction="task".equals(decision.kind)
+                            && (knownFailedStep||denied>=ACTION_RECOVERY_AFTER||needsConcreteQuestion);
+                    out.nextRequestWithoutThinking=denied>=ACTION_RECOVERY_AFTER&&"answer".equals(decision.kind);
+                    if(!"unchanged_review".equals(decision.source))
+                        ui.onWarning("阶段性回复/最终交付尚未确认（无进展 "+denied+" 次）："+decision.reason);
+                    persistSession();
+                    return out.restartRound();
+                }
+                if(!scheduledTurn&&sessionHooks.matches("before_complete","",new JsonObject())) {
+                    JsonObject hookReport=sessionHooks.run("before_complete","",new JsonObject(),hookMetadata());
+                    boolean unchanged=snapshot.sameFacts(stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex));
+                    if(!ToolInvocationPipeline.passed(hookReport)||!unchanged) {
+                        StopGate.Decision rejected=StopGate.Decision.unknown(snapshot,"结束Hook失败或修改了验收证据，未标记完成");
+                        rejected.source="completion_hook";session.taskState.recordStop(rejected);
+                        if(++out.hookCompletionDenials>2){out.exitCode="hook_failed";out.exitReason=rejected.reason;return out.exitTurn();}
+                        out.lengthContinuationHint="[系统结束Hook] 真实校验未通过或证据改变，只修复当前目标，不重放已成功操作："+hookReport;
+                        ui.onWarning("结束Hook未通过，继续处理缺项；未标记完成");return out.restartRound();
+                    }
+                }
+                // §2.6 第 7 步：Stop Hook（CC 语义）——仅 StopGate 允许结束后执行；阻断=续跑补缺
+                // （有界：无进展预算封顶后按 stop_hook 暂停，不伪造 success）；超时/畸形按 §4.7
+                // ask 语义收紧为阻断续跑，不得默认 continue
+                if(!scheduledTurn&&ccHookSystem.enabled()
+                        &&ccHookSystem.matches(com.minion.core.hooks.HookSystem.STOP,"")) {
+                    com.google.gson.JsonObject stopPayload=new com.google.gson.JsonObject();
+                    stopPayload.addProperty("stop_reason","completed");
+                    stopPayload.addProperty("reason",decision.reason==null?"":decision.reason);
+                    com.minion.core.hooks.HookSystem.Outcome stopHook;
+                    try { stopHook=ccHookSystem.run(com.minion.core.hooks.HookSystem.STOP,"",stopPayload); }
+                    catch(InterruptedException stopInterrupted) { Thread.currentThread().interrupt(); return out.exitTurn(); }
+                    if(stopHook.blocked||stopHook.ask) {
+                        int denied=stopProgress.deny();
+                        if(denied>StopGate.NO_PROGRESS_LIMIT) {
+                            lastTurnSucceeded=false;out.taskCompleted=false;
+                            out.exitCode="stop_hook";
+                            out.exitReason="Stop Hook 连续阻断（"+denied+" 次）："+stopHook.reason;
+                            ui.onWarning("Stop Hook 持续阻断，任务保持未完成；请检查 Hook 或继续对话推进");
+                            return out.exitTurn();
+                        }
+                        out.lengthContinuationHint="[Stop Hook] "+(stopHook.reason==null?"阻断":stopHook.reason)
+                                +"。只补当前目标缺项，不重放已成功操作；完成后自然结束。";
+                        if(stopHook.systemMessage!=null) ui.onWarning(stopHook.systemMessage);
+                        DiagnosticLog.info("stop-gate","stop-hook blocked, continue #"+denied);
+                        persistSession();
+                        return out.restartRound();
+                    }
+                }
+                // §2.6 第 8 步：Token 预算——门禁与 Stop Hook 全部放行后的最后裁决；仅用户显式
+                // 给出预算时生效（无预算=V68 零影响）。未达 90% 注入 meta 提醒续写；达 90%/
+                // 收益递减（连续两轮增量 <500 且已续写 ≥3）放行完成；不得借预算绕过未完成任务
+                if (turnTokenBudget != null && budgetNudgeWanted()) {
+                    persistSession();
+                    return out.restartRound();
+                }
+                synchronized(session.pendingSupplements) {
+                    if(!session.pendingSupplements.isEmpty()||!snapshot.id.equals(session.taskState.id)
+                            ||stopRevision!=session.taskState.revision()||interrupted||Thread.currentThread().isInterrupted()) {
+                        out.lengthContinuationHint="[系统结束检查] 用户新增补充使完成审批失效，先处理补充。";
+                    } else {
+                        out.taskCompleted="task".equals(decision.kind)||hasTaskCompleteMarker(response.content.toString());
+                        lastTurnSucceeded=true;
+                        session.taskState.recordStop(decision);
+                        session.taskState.progress(response.content.toString());
+                    }
+                }
+                if(!lastTurnSucceeded) {if(interrupted||Thread.currentThread().isInterrupted())return out.exitTurn();drainSupplements();return out.restartRound();}
+                DiagnosticLog.info("agent-exit","reason=stop_gate_approved finish="+response.finish+" toolRounds="+rounds);
+                return out.exitTurn();
+    }
+
     private void runTurn(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
         boolean waitingFirstTask=session.taskState.objective==null;
         ExecutionMode executionMode = prepareTurn(waitingFirstTask, input, images, forceNewTask, automatic);
@@ -2807,331 +3167,23 @@ public class AgentLoop {
 
                 // Final output is a stop proposal, not proof. Prefer current local evidence.
                 if (response.toolCalls == null || response.toolCalls.isEmpty()) {
-                    if(response.hasContent) {
-                        finalReferenceOwner=response.responseOwner;finalReferenceText=response.content.toString();finalReferenceCwd=response.responseCwd;
+                    GateOutcome gate = new GateOutcome();
+                    try {
+                        evaluateCompletionGate(gate, response, executionMode, stopReceipts, stopProgress, stopMemo,
+                                stopHistoricalEvidenceCount, reportFromIndex, rounds, reviewFormatRecoveries,
+                                stallCompressionAttempted, hookCompletionDenials, taskCompleted, finalReferenceOwner, finalReferenceText,
+                                finalReferenceCwd, exitCode, exitReason, lengthContinuationHint, nextRequestWithoutThinking,
+                                nextRequestForAction, nextRequestCompact);
+                    } finally {    // write back what the phase changed, also when it throws
+                        reviewFormatRecoveries = gate.reviewFormatRecoveries; stallCompressionAttempted = gate.stallCompressionAttempted;
+                        hookCompletionDenials = gate.hookCompletionDenials; taskCompleted = gate.taskCompleted;
+                        finalReferenceOwner = gate.finalReferenceOwner; finalReferenceText = gate.finalReferenceText;
+                        finalReferenceCwd = gate.finalReferenceCwd;
+                        exitCode = gate.exitCode; exitReason = gate.exitReason; lengthContinuationHint = gate.lengthContinuationHint;
+                        nextRequestWithoutThinking = gate.nextRequestWithoutThinking; nextRequestForAction = gate.nextRequestForAction;
+                        nextRequestCompact = gate.nextRequestCompact;
                     }
-                    if (hasPendingSupplements()) {
-                        drainSupplements();
-                        lengthContinuationHint="[系统结束检查] 有新用户补充，旧交付未通过验收。先处理最新补充，不得执行旧目标。";
-                        continue;
-                    }
-                    // §8.1 后台子Agent仍在排队/运行：“已派发”不是完成——等它们全部返回再裁决。
-                    // 此处没有未配对的 tool_calls，是安全检查点：先把返回通知注入对话再续跑
-                    // （用户可随时中断；每个子任务另有超时看门狗兜底）
-                    if (backgroundChildrenBusy()) {
-                        ui.onWarning("后台子Agent仍在执行，等待其返回…");
-                        ui.onPhase(PHASE_CHILDREN);   // 仅界面遥测：等待后台子Agent返回
-                        while (!interrupted && backgroundChildrenBusy()) {
-                            try { Thread.sleep(200); }
-                            catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
-                        }
-                        ui.onPhase(null);
-                        if (interrupted || Thread.currentThread().isInterrupted()) break;
-                        drainControlNotices();
-                        lengthContinuationHint = "[系统等待] 后台子Agent已全部返回，结果已附在对话里。"
-                                + "请核对后用 AgentControl review(childId,note) 复核，再继续当前目标；未复核的子结果不能当作已完成。";
-                        continue;
-                    }
-                    // §2.6：token 预算后移至门禁与 Stop Hook 之后（第 8 步）——门禁要求继续时
-                    // 直接续跑，不触发预算续写；旧顺序（门禁前预算先裁决）已废止
-                    String candidate=response.content.toString();
-                    long stopRevision=session.taskState.revision();
-                    StopGate.Snapshot snapshot=stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex);
-                    StopGate.Decision decision=null;
-                    boolean remoteReview=false;
-                    com.google.gson.JsonArray uncertainSteps=snapshot.uncertainSteps;
-                    boolean knownFailedStep=uncertainSteps.size()>0
-                            && !ReliabilityService.hasUnobservedOutcome(uncertainSteps);
-                    String visibleCandidate=StopGate.visibleCandidate(candidate);
-                    boolean isStopFinish=isNormalStopFinish(response.finish);
-                    boolean turnHasWork=hasRealWorkReceipt(stopReceipts);
-                    boolean turnHasSuccessfulWork=hasSuccessfulRealWorkReceipt(stopReceipts);
-                    boolean hasMutationEvidence=!snapshot.localProof.isEmpty()
-                            ||snapshot.hasSuccessfulMutation()
-                            ||taskHasCurrentRevisionEvidence(stopRevision,true);
-                    boolean actionAlreadyEvidenced=turnHasSuccessfulWork
-                            ||!snapshot.localProof.isEmpty()
-                            ||snapshot.hasSuccessfulMutation()
-                            ||taskHasCurrentRevisionEvidence(stopRevision,false);
-                    boolean prematureMidRunNarration=ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
-                            ||(!turnHasWork && looksLikeInterimAnswer(visibleCandidate))
-                            ||(snapshot.contract.mutation && !hasMutationEvidence && looksLikeInterimAnswer(visibleCandidate));
-                    boolean childDeliveryConfirmed=snapshot.reviewedChildren==0
-                            ||hasTaskCompleteMarker(candidate)
-                            ||(turnHasSuccessfulWork && ReplyHeuristics.hasExplicitDeliveryConfirmation(visibleCandidate));
-                    boolean directModeAnswer=isStopFinish
-                            && !prematureMidRunNarration
-                            && !looksLikeInterruptedReply(visibleCandidate)
-                            && !ReplyHeuristics.looksLikeUnconfirmedOutcome(visibleCandidate)
-                            && snapshot.blocking.isEmpty()
-                            && (snapshot.outputArtifactProblem.isEmpty()||turnHasSuccessfulWork)
-                            && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
-                            && childDeliveryConfirmed
-                            && !hasConcreteHumanDependency(visibleCandidate,snapshot.blocking);
-                    if((executionMode==ExecutionMode.PLAN
-                            || executionMode==ExecutionMode.NORMAL && (!snapshot.contract.mutation||actionAlreadyEvidenced))
-                            && directModeAnswer) {
-                        decision=StopGate.Decision.unknown(snapshot,
-                                executionMode==ExecutionMode.PLAN?"计划模式已提交可评审计划"
-                                        :snapshot.contract.mutation&&turnHasSuccessfulWork?"本轮已有成功工具结果，最终答复直接交付":"普通问答已形成直接回答");
-                        decision.status="completed";decision.kind="answer";
-                        decision.source=executionMode==ExecutionMode.PLAN?"plan_mode":"normal_answer";decision.valid=true;
-                        decision.evidence.add("reply");
-                        if(snapshot.contract.mutation&&snapshot.localProof.isEmpty()) {
-                            remoteReview=true;
-                            // Direct terminal replies are locally complete; keep the reviewer as
-                            // an audit signal, not a second mandatory model turn.
-                            evaluateStop(snapshot);
-                        }
-                    }
-                    if(decision==null && (looksLikeUserBlock(visibleCandidate)
-                            ||hasConcreteHumanDependency(visibleCandidate,snapshot.blocking))) {
-                        decision=StopGate.Decision.unknown(snapshot,
-                                "回复明确要求用户提供资料、权限或选择后才能继续");
-                        decision.status="waiting_user";
-                        decision.kind=snapshot.contract.action?"task":"answer";
-                        decision.source="local_user_dependency";
-                        decision.nextStep="等待用户补齐所缺资料、权限或选择";
-                        decision.valid=true;
-                    }
-                    else if(decision==null && uncertainSteps.size()>0 && !knownFailedStep
-                            && snapshot.contract.mutation && !executionMode.requiresCompletionReview()){
-                        String detail=ReliabilityService.unresolvedSummary(uncertainSteps);
-                        // No trustworthy completion receipt: preserve the checkpoint and do
-                        // not risk repeating an operation whose side effects are unknown.
-                        decision=StopGate.Decision.unknown(snapshot,"工具步骤执行结果不可读取，需要核对文件或外部副作用："+detail
-                                +"。核对后用 AgentControl verify_step(stepId,note) 登记结论即可解除，不要重跑原操作");
-                        decision.status="waiting_user";decision.source="local_block";decision.valid=true;
-                    }
-                    else if(decision==null) {
-                        String visible=StopGate.visibleCandidate(candidate);
-                        if(!knownFailedStep && !looksLikeUserBlock(visible)
-                                && !hasConcreteHumanDependency(visible,snapshot.blocking)) {
-                            decision=StopGate.localBlock(snapshot);
-                            if(decision==null && !executionMode.requiresCompletionReview()
-                                    && snapshot.contract.mutation && snapshot.localProof.isEmpty()
-                                    && !turnHasWork
-                                    && looksLikeInterimAnswer(visible)) {
-                                decision=StopGate.Decision.unknown(snapshot,
-                                        "目标要求文件或程序产出，但整轮没有任何成功工具执行，且回复只是执行计划");
-                                decision.status="continue";decision.source="local_block";decision.valid=true;
-                                decision.nextStep="执行完成目标所需的实际动作，并用真实工具结果、测试、构建或文件回执验证；只说明计划不算完成";
-                            }
-                        }
-                        if(decision==null && uncertainSteps.size()==0 && isStopFinish)
-                            decision=StopGate.locallyCompleted(snapshot,snapshot.localProof);
-                        if(decision==null)decision=stopMemo.reuse(snapshot);
-                        boolean suspiciousReply=prematureMidRunNarration
-                                ||looksLikeInterruptedReply(visibleCandidate)
-                                ||ReplyHeuristics.looksLikeUnconfirmedOutcome(visibleCandidate);
-                        boolean reviewSuspicious=suspiciousReply
-                                && !ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
-                                && (snapshot.contract.mutation||!turnHasWork);
-                        boolean needsChildSemanticReview=snapshot.reviewedChildren>0 && !childDeliveryConfirmed;
-                        if(decision==null && (executionMode.requiresCompletionReview()||reviewSuspicious||needsChildSemanticReview)) {
-                            remoteReview=true;
-                            decision=evaluateStop(snapshot);
-                        }
-                        if(decision==null && !snapshot.blocking.isEmpty()
-                                && !looksLikeUserBlock(visible)
-                                && !hasConcreteHumanDependency(visible,snapshot.blocking)) {
-                            decision=StopGate.localBlock(snapshot);
-                        }
-                        if(decision==null && executionMode==ExecutionMode.NORMAL && isStopFinish
-                                && !suspiciousReply
-                                && childDeliveryConfirmed
-                                && snapshot.blocking.isEmpty()
-                                && (snapshot.outputArtifactProblem.isEmpty()||turnHasSuccessfulWork)
-                                && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
-                                && (!snapshot.contract.action||actionAlreadyEvidenced)) {
-                            decision=StopGate.Decision.unknown(snapshot,"当前目标已完成交付");
-                            decision.status="completed";
-                            decision.kind=snapshot.contract.action?"task":"answer";
-                            decision.source="normal_answer";
-                            decision.valid=true;
-                            decision.evidence.add("reply");
-                        }
-                    }
-                    if(decision==null) {
-                        String incompleteReason=looksLikeInterruptedReply(visibleCandidate)
-                                ? "上次回复在句子或代码块中途截断，尚未完整输出"
-                                : ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
-                                ? "当前回复声明了下一步具体操作，但尚未发出对应工具调用"
-                                : snapshot.contract.action
-                                ? "当前回复仍未落实可核验的下一步动作"
-                                : "当前回复仍在描述下一步，尚未给出用户所需回答";
-                        decision=StopGate.Decision.unknown(snapshot,incompleteReason);
-                        decision.status="continue";
-                        decision.kind=snapshot.contract.action?"task":"answer";
-                        decision.source="local_incomplete";
-                        decision.nextStep=looksLikeInterruptedReply(visibleCandidate)
-                                ? "紧接上次截断位置补齐剩余内容，不要重复已输出段落"
-                                : snapshot.contract.action || ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
-                                ? "立即发出完成该步骤所需的真实工具调用；若全部工作确已做完，请直接给出最终交付总结而不要再写‘现在登记/接下来执行’"
-                                : "直接给出问题的最终回答；不要继续描述准备做什么";
-                        decision.valid=true;
-                    }
-                    boolean needsConcreteQuestion=false;
-                    // A reviewer cannot invent a human dependency to end an unfinished turn.
-                    // Known uncertain side effects remain a real blocker; otherwise require
-                    // the candidate to identify missing material, permission or a user choice.
-                    if("waiting_user".equals(decision.status) && decision.valid
-                             && uncertainSteps.size()==0 && !hasConcreteHumanDependency(StopGate.visibleCandidate(candidate),snapshot.blocking)) {
-                        decision.status="continue";
-                        decision.kind=snapshot.contract.action?"task":decision.kind;
-                        decision.reason="结束核验要求等待用户，但回复未指出具体需要用户提供的资料、权限或选择";
-                        decision.nextStep="继续当前目标；若确需用户参与，立即调用AskUserQuestion或明确向用户提出具体问题，不能以笼统等待结束";
-                        needsConcreteQuestion=true;
-                    }
-                    // A stop reviewer can mistake a failed receipt or incomplete acceptance
-                    // check for a request for human input. An explicit next action in the
-                    // candidate is a contradiction unless the candidate actually asks for
-                    // information/authorization. Let the bounded continuation loop try it.
-                    if(("waiting_user".equals(decision.status)||"unknown".equals(decision.status)) && decision.valid
-                            && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
-                             // 主流对齐第二轮补丁：普通模式下有真实工作的回合，模型停下=合法等待；
-                             // GOAL/REVIEW 持续目标模式保留原改写（用户显式要求盯到完成）
-                             && !(turnHasWork && executionMode==ExecutionMode.NORMAL)
-                             && looksLikeInterimAnswer(StopGate.visibleCandidate(candidate))
-                             && !looksLikeUserBlock(StopGate.visibleCandidate(candidate))) {
-                        decision.status="continue";
-                        decision.kind="task";
-                        decision.nextStep="落实候选回复中的下一项已授权工作；不要重复已成功或结果不明的写入步骤";
-                        decision.reason="候选回复仍有明确执行步骤，未提出必须由用户提供的资料或授权";
-                    }
-                    if(interrupted || Thread.currentThread().isInterrupted()) break;
-                    if (hasPendingSupplements() || !snapshot.id.equals(session.taskState.id)
-                            || stopRevision!=session.taskState.revision()
-                            || remoteReview&&!snapshot.sameFacts(stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex))) {
-                        drainSupplements();
-                        lengthContinuationHint="[系统结束检查] 核验期间目标/补充/证据发生变化，旧审批已作废。重新核对最新要求。";
-                        continue;
-                    }
-                    if(interrupted || Thread.currentThread().isInterrupted()) break;
-                    stopMemo.remember(snapshot,decision);
-                    if(!"completed".equals(decision.status))session.taskState.recordStop(decision);
-                    DiagnosticLog.info("stop-gate","scope=root status="+decision.status+" source="+decision.source+" reason="+decision.reason);
-                    if(decision.valid) reviewFormatRecoveries=0;
-                    if("unknown".equals(decision.status)&&decision.recoverableReviewFailure
-                            && reviewFormatRecoveries<REVIEW_FORMAT_RECOVERIES) {
-                        reviewFormatRecoveries++;
-                        boolean interim=looksLikeInterimAnswer(response.content.toString());
-                        if(interim&&!stallCompressionAttempted) {
-                            stallCompressionAttempted=true;
-                            compressStalledLongContext();
-                        }
-                        nextRequestCompact=true;
-                        nextRequestForAction=interim&&(!stopReceipts.isEmpty()||hasStructuredWork());
-                        nextRequestWithoutThinking=!nextRequestForAction;
-                        lengthContinuationHint="[系统结束核验格式故障] 独立核验器没有返回合法结果，不能据此认定任务完成。"
-                                +"只处理当前目标和最新用户补充，保留已完成证据；不要复述计划。"
-                                +"如仍有可执行步骤，立即调用一个现有授权工具落实下一步；如已真正交付，请简洁给出可核对的最终结果。"
-                                +"如必须等待用户资料或授权，明确说明缺项，不得擅自重跑可能已执行的操作。";
-                        ui.onWarning("结束核验格式故障，正在保持当前任务并恢复执行（第 "
-                                +reviewFormatRecoveries+" 次）；不会误标记完成");
-                        persistSession();
-                        continue;
-                    }
-                    if("waiting_user".equals(decision.status)||"unknown".equals(decision.status)) {
-                        lastTurnSucceeded=false;taskCompleted=false;
-                        exitReason=("waiting_user".equals(decision.status)?"等待用户资料/授权/选择：":"结束核验无法确认：")+decision.reason;
-                        exitCode="waiting_user".equals(decision.status)?"waiting_user":"review_unknown";
-                        ui.onWarning("任务尚未完成/交付未确认，"+("waiting_user".equals(decision.status)?"等待用户补充或授权":"结束核验无法确认")
-                                +"："+decision.reason+"；已保留断点，不自动发送后续队列。");
-                        break;
-                    }
-                    if("continue".equals(decision.status)) {
-                        stopProgress.observeBlockingState(snapshot.blocking);
-                        int denied=stopProgress.deny();decision.noProgress=denied;
-                        int limit=hasTaskCompleteMarker(candidate)||"unchanged_review".equals(decision.source)
-                                ?StopGate.COMPLETION_CONFLICT_LIMIT:StopGate.NO_PROGRESS_LIMIT;
-                        if(denied>limit) {
-                            lastTurnSucceeded=false;taskCompleted=false;
-                            exitReason="无实质进展的收尾预算已用尽："+decision.reason;
-                            exitCode="no_progress";
-                            ui.onError("任务尚未完成/交付尚未确认："+decision.reason+"。无实质进展的收尾预算已用尽，停止自动续接；断点已保留，未标记为完成。");
-                            break;
-                        }
-                        if(denied>=ACTION_RECOVERY_AFTER&&looksLikeInterimAnswer(response.content.toString())) {
-                            if(!stallCompressionAttempted) {
-                                stallCompressionAttempted=true;
-                                compressStalledLongContext();
-                            }
-                            nextRequestCompact=true;
-                        }
-                        lengthContinuationHint="[系统统一结束检查] 当前目标尚未交付："+decision.reason+"。下一步："+decision.nextStep
-                                +("task".equals(decision.kind)?"。立即调用现有授权工具落实缺项；已完成步骤不能重跑，不得扩大用户范围。"
-                                 +"若已有当前版本的有效证据，直接引用，不要重新读取、重跑测试、重新登记或扩大验收范围。"
-                                 +"必须等待人的资料/授权才调用AskUserQuestion；status只是查询。"
-                                :"。补足用户要求的回答，已交付的段落不要重写；不能为了结束检查增加文件操作或新的工作范围，缺少必要信息请明确询问用户。");
-                        if(needsConcreteQuestion) lengthContinuationHint += " 如果确需人类输入，本次就提出可回答的具体问题；不能只说‘需要提问/等待用户’。";
-                        nextRequestForAction="task".equals(decision.kind)
-                                && (knownFailedStep||denied>=ACTION_RECOVERY_AFTER||needsConcreteQuestion);
-                        nextRequestWithoutThinking=denied>=ACTION_RECOVERY_AFTER&&"answer".equals(decision.kind);
-                        if(!"unchanged_review".equals(decision.source))
-                            ui.onWarning("阶段性回复/最终交付尚未确认（无进展 "+denied+" 次）："+decision.reason);
-                        persistSession();
-                        continue;
-                    }
-                    if(!scheduledTurn&&sessionHooks.matches("before_complete","",new JsonObject())) {
-                        JsonObject hookReport=sessionHooks.run("before_complete","",new JsonObject(),hookMetadata());
-                        boolean unchanged=snapshot.sameFacts(stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex));
-                        if(!ToolInvocationPipeline.passed(hookReport)||!unchanged) {
-                            StopGate.Decision rejected=StopGate.Decision.unknown(snapshot,"结束Hook失败或修改了验收证据，未标记完成");
-                            rejected.source="completion_hook";session.taskState.recordStop(rejected);
-                            if(++hookCompletionDenials>2){exitCode="hook_failed";exitReason=rejected.reason;break;}
-                            lengthContinuationHint="[系统结束Hook] 真实校验未通过或证据改变，只修复当前目标，不重放已成功操作："+hookReport;
-                            ui.onWarning("结束Hook未通过，继续处理缺项；未标记完成");continue;
-                        }
-                    }
-                    // §2.6 第 7 步：Stop Hook（CC 语义）——仅 StopGate 允许结束后执行；阻断=续跑补缺
-                    // （有界：无进展预算封顶后按 stop_hook 暂停，不伪造 success）；超时/畸形按 §4.7
-                    // ask 语义收紧为阻断续跑，不得默认 continue
-                    if(!scheduledTurn&&ccHookSystem.enabled()
-                            &&ccHookSystem.matches(com.minion.core.hooks.HookSystem.STOP,"")) {
-                        com.google.gson.JsonObject stopPayload=new com.google.gson.JsonObject();
-                        stopPayload.addProperty("stop_reason","completed");
-                        stopPayload.addProperty("reason",decision.reason==null?"":decision.reason);
-                        com.minion.core.hooks.HookSystem.Outcome stopHook;
-                        try { stopHook=ccHookSystem.run(com.minion.core.hooks.HookSystem.STOP,"",stopPayload); }
-                        catch(InterruptedException stopInterrupted) { Thread.currentThread().interrupt(); break; }
-                        if(stopHook.blocked||stopHook.ask) {
-                            int denied=stopProgress.deny();
-                            if(denied>StopGate.NO_PROGRESS_LIMIT) {
-                                lastTurnSucceeded=false;taskCompleted=false;
-                                exitCode="stop_hook";
-                                exitReason="Stop Hook 连续阻断（"+denied+" 次）："+stopHook.reason;
-                                ui.onWarning("Stop Hook 持续阻断，任务保持未完成；请检查 Hook 或继续对话推进");
-                                break;
-                            }
-                            lengthContinuationHint="[Stop Hook] "+(stopHook.reason==null?"阻断":stopHook.reason)
-                                    +"。只补当前目标缺项，不重放已成功操作；完成后自然结束。";
-                            if(stopHook.systemMessage!=null) ui.onWarning(stopHook.systemMessage);
-                            DiagnosticLog.info("stop-gate","stop-hook blocked, continue #"+denied);
-                            persistSession();
-                            continue;
-                        }
-                    }
-                    // §2.6 第 8 步：Token 预算——门禁与 Stop Hook 全部放行后的最后裁决；仅用户显式
-                    // 给出预算时生效（无预算=V68 零影响）。未达 90% 注入 meta 提醒续写；达 90%/
-                    // 收益递减（连续两轮增量 <500 且已续写 ≥3）放行完成；不得借预算绕过未完成任务
-                    if (turnTokenBudget != null && budgetNudgeWanted()) {
-                        persistSession();
-                        continue;
-                    }
-                    synchronized(session.pendingSupplements) {
-                        if(!session.pendingSupplements.isEmpty()||!snapshot.id.equals(session.taskState.id)
-                                ||stopRevision!=session.taskState.revision()||interrupted||Thread.currentThread().isInterrupted()) {
-                            lengthContinuationHint="[系统结束检查] 用户新增补充使完成审批失效，先处理补充。";
-                        } else {
-                            taskCompleted="task".equals(decision.kind)||hasTaskCompleteMarker(response.content.toString());
-                            lastTurnSucceeded=true;
-                            session.taskState.recordStop(decision);
-                            session.taskState.progress(response.content.toString());
-                        }
-                    }
-                    if(!lastTurnSucceeded) {if(interrupted||Thread.currentThread().isInterrupted())break;drainSupplements();continue;}
-                    DiagnosticLog.info("agent-exit","reason=stop_gate_approved finish="+response.finish+" toolRounds="+rounds);
+                    if (gate.exit == RoundExit.RESTART_ROUND) continue;
                     break;
                 }
                 // 只统计连续无动作：一旦模型成功产生工具调用，恢复计数归零。
