@@ -110,7 +110,18 @@ public class AgentLoopPhaseContractTest {
         {"dispatchToolBatch\\(",       "out",      "0",  "0",  "1", "1"},
         {"prepareTurn\\(",             "out",      "0",  "0",  "0", "0"},
         {"admitUserInput\\(",          "out",      "0",  "0",  "0", "0"},
+        {"finishTurn\\(",              "out",      "0",  "0",  "0", "0"},
     };
+
+    @Test public void runTurnStaysAnOrchestrator() throws IOException {
+        String runTurn = method(source(), "^    private void runTurn\\(");
+        int lines = runTurn.split("\n", -1).length;
+        assertTrue("runTurn 又长回 " + lines + " 行（拆分前 1318 行，约定不超过 250 行）", lines <= 250);
+        // 相位方法与收尾都在 runTurn 之前声明，runTurn 的正文只做：准备 → 循环头 → 建请求 → 相位编排 → 收尾
+        assertTrue(has(runTurn, "prepareTurn\\(") && has(runTurn, "admitUserInput\\(") && has(runTurn, "callModelWithRetry\\(")
+                && has(runTurn, "classifyStreamOutcome\\(") && has(runTurn, "evaluateCompletionGate\\(")
+                && has(runTurn, "dispatchToolBatch\\(") && has(runTurn, "finishTurn\\("));
+    }
 
     @Test public void everyMainLoopExitIsCarriedByTheResultObject() throws IOException {
         String source = source();

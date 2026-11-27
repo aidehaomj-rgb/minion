@@ -2996,6 +2996,79 @@ public class AgentLoop {
                 return out.exitTurn();
     }
 
+    /** 回合收尾（路线图 T14，原 runTurn 主循环之后的直线代码）：中断清洗、完成时间、任务状态落账、
+     *  TaskCompleted / StopFailure 通知、最终回复引用的产物采纳、执行记录与统计行。返回最终的出口码。 */
+    private String finishTurn(boolean taskCompleted, String exitCode, String exitReason, int rounds, long start,
+            int reportFromIndex, List<String> reportTools, String reportSessionId, String reportTaskId,
+            ToolOwner finalReferenceOwner, String finalReferenceText, java.nio.file.Path finalReferenceCwd) {
+        if (interrupted) {
+            lastTurnSucceeded = false;
+            exitReason="用户主动中断；恢复前请核对可能已执行的工具副作用";
+            exitCode="interrupted";
+            DiagnosticLog.info("agent-exit", "reason=explicit_interrupt task=" + session.taskState.id);
+            ui.onWarning("本轮已被中断");
+            scrubHalfTurn(); // 兜底：任何中断退出路径（含工具阶段）的 toolCalls 半轮残留清洗
+        }
+        // 所有退出路径的兜底落盘：正常结束 / 轮数上限 / 错误 / 中断 / 异常
+        if (taskCompleted && lastTurnSucceeded && !interrupted) {
+            appendCompletionTime(java.time.Clock.systemUTC());
+        }
+        if(!lastTurnSucceeded && exitCode==null) exitCode="unclassified";
+        // §2.6：Stop Hook 已移入回合内裁决级联（StopGate 放行后、预算前，阻断=续跑补缺），
+        // 不再在退出路径事后执行（旧事后块只标记失败、无法续跑，已废止）
+        lastTurnToolRounds=rounds;
+        session.taskState.finish(lastTurnSucceeded,exitReason,exitCode);
+        // §4.7 二期通知：TaskCompleted（成功完成）/ StopFailure（失败/暂停结束）——
+        // 在 finish 之后判定（status 由 finish 写入 completed/paused）
+        {
+            com.google.gson.JsonObject p = new com.google.gson.JsonObject();
+            p.addProperty("task_id", session.taskState.id);
+            p.addProperty("exit_code", exitCode == null ? "" : exitCode);
+            p.addProperty("reason", exitReason == null ? "" : exitReason);
+            if (lastTurnSucceeded && "completed".equals(session.taskState.status))
+                notifyHook(com.minion.core.hooks.HookSystem.TASK_COMPLETED, p);
+            else if (!lastTurnSucceeded)
+                notifyHook(com.minion.core.hooks.HookSystem.STOP_FAILURE, p);
+        }
+        DiagnosticLog.info("agent-exit","task="+session.taskState.id+" state="+session.taskState.status
+                +" pauseCode="+(session.taskState.pauseCode==null?"none":session.taskState.pauseCode)
+                +" toolRounds="+rounds+" autoContinuations="+session.taskState.automaticContinuations);
+        if(finalReferenceOwner!=null && !finalReferenceOwner.sessionChanged(this)) {
+            adoptArtifacts(finalReferenceOwner, new GeneratedArtifactCollector(this::evidencePathAllowed).references(
+                    finalReferenceText,finalReferenceCwd,finalReferenceOwner.taskId,finalReferenceOwner.revision));
+        }
+        persistSession();
+        if (!reportTools.isEmpty() && java.util.Objects.equals(reportSessionId,session.id)
+                && java.util.Objects.equals(reportTaskId,session.taskState.id)) {
+            try {
+                ToolOwner reportOwner=new ToolOwner(this);
+                java.nio.file.Path report=TaskReportWriter.write(workspace,session,reportFromIndex,
+                        reportTools,taskCompleted && lastTurnSucceeded,System.currentTimeMillis()-start);
+                GeneratedArtifact record=new GeneratedArtifactCollector(this::evidencePathAllowed)
+                        .executionRecord(report,reportOwner.taskId,reportOwner.revision);
+                GeneratedArtifact registered=null;
+                synchronized(session.taskState) {
+                    // Even a stopped turn retains its execution record, but never in a newer task/session.
+                    synchronized(artifactFence) {
+                        if(reportOwner.matches(this)) registered=session.registerArtifact(record);
+                    }
+                }
+                persistSession();
+            } catch (Exception e) {
+                ui.onWarning("生成任务执行记录失败: "+e.getMessage());
+            }
+        }
+        // 每轮结束统计行（置于 scrubHalfTurn/persistSession 之后：中断路径的 ctx 估算是清洗半轮后的准确值）
+        long elapsed = System.currentTimeMillis() - start;
+        int currentCtx = contextManager != null
+                ? contextManager.estimate(session.messages)
+                : TokenCounter.estimateMessages(session.messages);
+        int maxCtx = contextManager != null ? contextManager.maxTokens() : 0;
+        ui.onStatsLine(StatsLine.format(session.usage, elapsed, currentCtx, maxCtx));
+        ui.onContextStats(currentCtx, maxCtx); // 轮次结束兜底推送（含中断/异常路径）
+        return exitCode;
+    }
+
     private void runTurn(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
         boolean waitingFirstTask=session.taskState.objective==null;
         ExecutionMode executionMode = prepareTurn(waitingFirstTask, input, images, forceNewTask, automatic);
@@ -3206,71 +3279,8 @@ public class AgentLoop {
         } finally {
             executionGuard.setReadOnlyTurn(false);
         }
-        if (interrupted) {
-            lastTurnSucceeded = false;
-            exitReason="用户主动中断；恢复前请核对可能已执行的工具副作用";
-            exitCode="interrupted";
-            DiagnosticLog.info("agent-exit", "reason=explicit_interrupt task=" + session.taskState.id);
-            ui.onWarning("本轮已被中断");
-            scrubHalfTurn(); // 兜底：任何中断退出路径（含工具阶段）的 toolCalls 半轮残留清洗
-        }
-        // 所有退出路径的兜底落盘：正常结束 / 轮数上限 / 错误 / 中断 / 异常
-        if (taskCompleted && lastTurnSucceeded && !interrupted) {
-            appendCompletionTime(java.time.Clock.systemUTC());
-        }
-        if(!lastTurnSucceeded && exitCode==null) exitCode="unclassified";
-        // §2.6：Stop Hook 已移入回合内裁决级联（StopGate 放行后、预算前，阻断=续跑补缺），
-        // 不再在退出路径事后执行（旧事后块只标记失败、无法续跑，已废止）
-        lastTurnToolRounds=rounds;
-        session.taskState.finish(lastTurnSucceeded,exitReason,exitCode);
-        // §4.7 二期通知：TaskCompleted（成功完成）/ StopFailure（失败/暂停结束）——
-        // 在 finish 之后判定（status 由 finish 写入 completed/paused）
-        {
-            com.google.gson.JsonObject p = new com.google.gson.JsonObject();
-            p.addProperty("task_id", session.taskState.id);
-            p.addProperty("exit_code", exitCode == null ? "" : exitCode);
-            p.addProperty("reason", exitReason == null ? "" : exitReason);
-            if (lastTurnSucceeded && "completed".equals(session.taskState.status))
-                notifyHook(com.minion.core.hooks.HookSystem.TASK_COMPLETED, p);
-            else if (!lastTurnSucceeded)
-                notifyHook(com.minion.core.hooks.HookSystem.STOP_FAILURE, p);
-        }
-        DiagnosticLog.info("agent-exit","task="+session.taskState.id+" state="+session.taskState.status
-                +" pauseCode="+(session.taskState.pauseCode==null?"none":session.taskState.pauseCode)
-                +" toolRounds="+rounds+" autoContinuations="+session.taskState.automaticContinuations);
-        if(finalReferenceOwner!=null && !finalReferenceOwner.sessionChanged(this)) {
-            adoptArtifacts(finalReferenceOwner, new GeneratedArtifactCollector(this::evidencePathAllowed).references(
-                    finalReferenceText,finalReferenceCwd,finalReferenceOwner.taskId,finalReferenceOwner.revision));
-        }
-        persistSession();
-        if (!reportTools.isEmpty() && java.util.Objects.equals(reportSessionId,session.id)
-                && java.util.Objects.equals(reportTaskId,session.taskState.id)) {
-            try {
-                ToolOwner reportOwner=new ToolOwner(this);
-                java.nio.file.Path report=TaskReportWriter.write(workspace,session,reportFromIndex,
-                        reportTools,taskCompleted && lastTurnSucceeded,System.currentTimeMillis()-start);
-                GeneratedArtifact record=new GeneratedArtifactCollector(this::evidencePathAllowed)
-                        .executionRecord(report,reportOwner.taskId,reportOwner.revision);
-                GeneratedArtifact registered=null;
-                synchronized(session.taskState) {
-                    // Even a stopped turn retains its execution record, but never in a newer task/session.
-                    synchronized(artifactFence) {
-                        if(reportOwner.matches(this)) registered=session.registerArtifact(record);
-                    }
-                }
-                persistSession();
-            } catch (Exception e) {
-                ui.onWarning("生成任务执行记录失败: "+e.getMessage());
-            }
-        }
-        // 每轮结束统计行（置于 scrubHalfTurn/persistSession 之后：中断路径的 ctx 估算是清洗半轮后的准确值）
-        long elapsed = System.currentTimeMillis() - start;
-        int currentCtx = contextManager != null
-                ? contextManager.estimate(session.messages)
-                : TokenCounter.estimateMessages(session.messages);
-        int maxCtx = contextManager != null ? contextManager.maxTokens() : 0;
-        ui.onStatsLine(StatsLine.format(session.usage, elapsed, currentCtx, maxCtx));
-        ui.onContextStats(currentCtx, maxCtx); // 轮次结束兜底推送（含中断/异常路径）
+        exitCode = finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId,
+                reportTaskId, finalReferenceOwner, finalReferenceText, finalReferenceCwd);
     }
 
     private boolean isTransientError(LlmException e) { return streamRecovery.isTransientError(e); }
