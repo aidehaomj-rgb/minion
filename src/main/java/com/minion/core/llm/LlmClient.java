@@ -24,6 +24,14 @@ public interface LlmClient {
     /** 非流式对话（压缩等内部请求），返回 content */
     String completeChat(List<Message> messages, String systemPrompt) throws LlmException;
 
+    /** 预算化短问答（路线图 T16 意图守卫用）：关闭思考、限制输出、硬超时。默认实现只保证不超时
+     *  （独立线程限时等待 completeChat），不保证 max_tokens 与思考开关；真实网络实现应覆写为
+     *  非流式短调用。超时抛 LlmException(TIMEOUT)，调用方按“没有结论”处理，绝不阻塞主流程。 */
+    default String quickComplete(List<Message> messages, String systemPrompt, int maxTokens, long timeoutMillis)
+            throws LlmException {
+        return QuickComplete.bounded(this, messages, systemPrompt, maxTokens, timeoutMillis);
+    }
+
     /** 无工具、独立的拟结束核验；实际网络实现须限定该请求的时间与输出。 */
     default StopReviewResponse reviewStop(String input, String systemPrompt) throws LlmException {
         java.util.List<Message> request=java.util.Collections.singletonList(Message.user(input));

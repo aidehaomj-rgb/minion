@@ -745,6 +745,38 @@ public class DeepSeekClient implements LlmClient {
         finally {metric.networkEnd();stopReviews.remove(owner,call);telemetry.record(metric);}
     }
 
+    /** 预算化短问答（路线图 T16 意图守卫）：非流式、关闭思考、小 max_tokens、按次硬超时；只取消当前 Call。 */
+    @Override public String quickComplete(List<Message> messages,String systemPrompt,int maxTokens,long timeoutMillis) throws LlmException {
+        if(closed)throw new LlmException(LlmException.Type.OTHER,"客户端已关闭",false);
+        if("sfm-agent".equalsIgnoreCase(provider))throw new LlmException(LlmException.Type.BAD_REQUEST,"SFM远程Agent不支持隔离短问答",false);
+        List<Message> request=new ArrayList<Message>();request.add(Message.system(systemPrompt));request.addAll(messages);
+        Request base=buildRequest(request,null,true);okio.Buffer buffer=new okio.Buffer();
+        try {base.body().writeTo(buffer);}catch(IOException e){throw new LlmException(LlmException.Type.OTHER,"无法构建短问答请求",false);}
+        JsonObject body=JsonParser.parseString(buffer.readUtf8()).getAsJsonObject();
+        body.addProperty("stream",false);body.addProperty("max_tokens",Math.max(64,Math.min(maxTokens,STOP_REVIEW_MAX_OUTPUT_TOKENS)));
+        body.remove("stream_options");
+        Request isolated=base.newBuilder().post(RequestBody.create(JSON,body.toString())).build();
+        okhttp3.Call call=http().newCall(isolated);call.timeout().timeout(timeoutMillis,TimeUnit.MILLISECONDS);
+        Thread owner=Thread.currentThread();stopReviews.put(owner,call);   // 与结束核验共用登记表：cancel()/cancelStopReview(owner) 能一并取消
+        try(Response response=call.execute()) {
+            if(response.body()==null) {
+                if(!response.isSuccessful())throw LlmException.of(response.code(),"");
+                throw new LlmException(LlmException.Type.OTHER,"短问答空响应",false);
+            }
+            BufferedSource source=response.body().source();source.request(STOP_REVIEW_MAX_BODY_BYTES+1);
+            if(source.buffer().size()>STOP_REVIEW_MAX_BODY_BYTES)throw new LlmException(LlmException.Type.OTHER,"短问答响应过长",false);
+            String raw=source.readUtf8();
+            if(!response.isSuccessful())throw LlmException.of(response.code(),raw);
+            JsonObject choice=JsonParser.parseString(raw).getAsJsonObject().getAsJsonArray("choices").get(0).getAsJsonObject();
+            return choice.getAsJsonObject("message").get("content").getAsString();
+        } catch(IOException e) {
+            // OkHttp 的整次调用超时是 InterruptedIOException("timeout")，不是 SocketTimeoutException
+            boolean timedOut=isTimeout(e)||e instanceof java.io.InterruptedIOException;
+            throw new LlmException(timedOut?LlmException.Type.TIMEOUT:LlmException.Type.NETWORK,"短问答请求失败: "+e.getMessage(),false);
+        } catch(RuntimeException e){throw new LlmException(LlmException.Type.OTHER,"短问答返回协议不合法",false);}
+        finally {stopReviews.remove(owner,call);}
+    }
+
     private String completeChatOnce(List<Message> messages, String systemPrompt,
                                     boolean disableThinking) throws LlmException {
         final StringBuilder out = new StringBuilder();

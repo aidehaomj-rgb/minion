@@ -37,6 +37,8 @@ public interface AgentUi {
     default void onUserSupplement(String text) { }
     /** Technical main-model delivery only, not understanding, execution or task completion. */
     default void onSteeringReceipt(SteeringReceipt receipt) { }
+    /** 路线图 T16：意图守卫认为该任务有歧义或跨多文件/多阶段（仅 HINT/GATE 档位会发；界面据此给非阻塞建议条） */
+    default void onIntentGuard(IntentGuardNotice notice) { }
     /** AskUserQuestion 工具开始挂起等待回答 */
     default void onAskUserStart(String question) { }
     /** AskUserQuestion 收到回答（answer 为回答文本；中断路径不回调，由运行态复位兜底） */

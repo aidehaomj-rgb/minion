@@ -133,6 +133,18 @@ public class Config {
     public String intentClarifyPolicy() { return get("intent.clarify.policy", "conservative"); }
     /** 三批 D4：问题台账去重（默认 true；false 仅记录不去重）。 */
     public boolean intentLedgerDedupe() { return Boolean.parseBoolean(get("intent.ledger.dedupe", "true")); }
+    /** 路线图 T16：意图守卫 OFF（默认，零行为变化）/ HINT / GATE；非法值一律回落 OFF。 */
+    public String intentGuardMode() {
+        String v = get("intent.guard.mode", "OFF").trim().toUpperCase(java.util.Locale.ROOT);
+        return "HINT".equals(v) || "GATE".equals(v) ? v : "OFF";
+    }
+    /** 意图检查的硬超时（毫秒，500–3000）：内网小模型往返 P95 超过 3 秒时不建议开启。 */
+    public int intentGuardTimeoutMs() {
+        try {
+            int ms = Integer.parseInt(get("intent.guard.timeoutMs", "3000").trim());
+            return ms < 500 ? 500 : Math.min(ms, 3000);
+        } catch (RuntimeException invalid) { return 3000; }
+    }
     /** Python/Anaconda 解释器；留空时自动探测 MINION_PYTHON、Conda 和常见安装目录。 */
     public String pythonPath()   { return get("python.path", ""); }
     public String ocrPath() { return get("ocr.path", "tesseract"); }
