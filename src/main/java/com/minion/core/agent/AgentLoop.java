@@ -1860,15 +1860,693 @@ public class AgentLoop {
         return true;
     }
 
-    private void runTurn(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
+    /** 工具批执行与结果回填（路线图 T14-A3a，原 runTurn P8）。本相位没有跳出主循环的出口：
+     *  调度、收割、回执登记、图像上下文注入、调度策略观察与落盘做完即返回，下一轮由主循环发起。 */
+    private void dispatchToolBatch(List<ToolCall> calls, String finish,
+            com.minion.core.llm.ModelCapabilityProfile requestToolProfile, List<StopGate.Receipt> stopReceipts,
+            StopGate.Progress stopProgress, List<String> reportTools) throws InterruptedException {
+        long toolBatchStarted=System.nanoTime();
+        for (ToolCall call : calls) schemaRouter.remember(call.name);
+        final ToolOwner owner=new ToolOwner(this);
+        List<Future<ToolResult>> futures = new ToolBatchScheduler(toolSchedulingPolicy,
+                registry, toolsParallelMetadataDriven).submit(calls,pool,call->runOneTool(call,owner));
+        synchronized (inFlight) {
+            inFlight.addAll(futures);
+            if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);
+        }
+        List<ToolResult> batchResults=new ArrayList<ToolResult>();
+        try {
+            // 循环上界用 futures.size()：提交阶段被打断时未提交的调用没有对应 future
+            List<Message> imageContexts = new ArrayList<Message>();
+            for (int i = 0; i < futures.size(); i++) {
+                ToolResult result;
+                try {
+                    result = futures.get(i).get();
+                } catch (ExecutionException e) {
+                    result = ToolResult.error("工具执行异常: " + e.getMessage());
+                } catch (CancellationException e) {
+                    break; // 已被 interrupt() 取消，本轮剩余工具结果丢弃
+                }
+                if (result == null) result = ToolResult.error("工具执行失败");
+                batchResults.add(result);
+                if (result.ok) {
+                    consecutiveToolErrors = 0;
+                } else {
+                    consecutiveToolErrors++;
+                }
+                appendLive(Message.toolResult(
+                        calls.get(i).id, calls.get(i).name,
+                        new ToolOutputStore(workspace.workDir(), session.id).forContext(
+                                ToolResult.outputForApi(result.output, emptyOutputPlaceholder),calls.get(i)),result.ok));
+                reportTools.add(calls.get(i).name + " — " + (result.ok ? "成功" : "失败"));
+                ToolCall executed=calls.get(i);
+                adoptToolArtifacts(executed,result,owner);
+                JsonObject receiptArgs=new JsonObject();
+                try{receiptArgs=JsonParser.parseString(executed.arguments).getAsJsonObject();}
+                catch(RuntimeException ignored){/* Unknown/malformed args remain non-mutating evidence only. */}
+                StopGate.Receipt receipt=new StopGate.Receipt("tool:"+executed.id+"@"+stopReceipts.size(),
+                        executed.name,executed.arguments,result,StopGate.mutationEvidence(executed.name,receiptArgs));
+                receipt.revision=owner.revision;
+                if(owner.current(this)){stopReceipts.add(receipt);stopProgress.observe(receipt);}
+                ui.onToolResult(calls.get(i).id, calls.get(i).name, result);
+                if (result.ok && result.images != null && !result.images.isEmpty()) {
+                    imageContexts.add("AskUserQuestion".equals(executed.name)
+                            ? com.minion.core.tools.AskUserQuestionTool.answerImageContext(executed.id, result)
+                            : result.imageContext());
+                }
+            }
+            if (!interrupted) {
+                // 注入前降级：探测证据表明模型不支持视觉时跳过图片（文字描述保留），避免必然失败的请求
+                com.minion.core.llm.ModelCapabilityProfile vp = currentToolProfile();
+                boolean noVision = vp != null && vp.state(com.minion.core.llm.ModelCapabilityProfile.Capability.VISION, System.currentTimeMillis())
+                        == com.minion.core.llm.ModelCapabilityProfile.State.UNSUPPORTED;
+                boolean skippedImages = false;
+                for (Message imageContext : imageContexts) {
+                    if (noVision && imageContext.images != null && !imageContext.images.isEmpty()) { skippedImages = true; continue; }
+                    appendLive(imageContext);
+                }
+                if (skippedImages) appendLive(Message.user("[系统提示] 当前模型不支持图片输入，工具返回的页面/图像未注入（文字结果保留）；请依据文字描述继续，不要重试图像类调用。"));
+            }
+            if(!interrupted) {
+                com.minion.core.llm.ModelCapabilityProfile current=currentToolProfile();
+                boolean sameProfile=requestToolProfile!=null&&current!=null&&requestToolProfile.fingerprint.equals(current.fingerprint);
+                if(!sameProfile||!"tool_calls".equals(finish)||batchResults.stream().anyMatch(r->!r.ok))
+                    toolSchedulingPolicy=ToolSchedulingPolicy.conservative();
+                else if(calls.size()>1){toolSchedulingPolicy=ToolSchedulingPolicy.observeSuccessfulBatch(current,current.fingerprint,
+                        finish,calls,batchResults,Math.min(4,threads),System.currentTimeMillis());toolPolicyFingerprint=current.fingerprint;}
+                if(sameProfile&&"tool_calls".equals(finish)&&session.runtimeModelConfig!=null
+                        &&batchResults.size()==calls.size()&&batchResults.stream().allMatch(r->r.ok)) {
+                    for(ToolCall call:calls)if("Write".equals(call.name))try {
+                        JsonObject written=JsonParser.parseString(call.arguments).getAsJsonObject();
+                        if(written.has("content"))toolSchedulingPolicy=toolSchedulingPolicy.afterSuccessfulWrite(
+                                written.get("content").getAsString().length(),session.runtimeModelConfig.maxOutputTokens);
+                    }catch(RuntimeException ignored){}
+                }
+            }
+        } finally {
+            phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.TOOL,elapsedMs(toolBatchStarted));
+            synchronized (inFlight) {
+                inFlight.clear();
+            }
+        }
+        pushContextStats(); // 工具结果入历史：进度增长
+        // §5.8 工具批摘要（toolSummary.enabled 默认 false）：SideQuery 异步生成面向
+        // 用户的短摘要；失败只省略；子代理批（owner 非根）不生成
+        if (toolSummaryEnabled && !scheduledTurn && batchResults.size() >= 2) {
+            try {
+                final List<String> names = new ArrayList<String>();
+                final List<String> previews = new ArrayList<String>();
+                for (ToolCall call : calls) {
+                    names.add(call.name);
+                    previews.add(call.arguments == null ? "" : call.arguments);
+                }
+                final String goal = session.taskState.latestRequirement();
+                pool.submit(() -> {
+                    try {
+                        Message summary = com.minion.core.context.ToolUseSummarizer
+                                .summarize(llm, names, previews, goal);
+                        if (summary != null) {
+                            synchronized (session.messages) {
+                                session.messages.add(summary);
+                            }
+                            persistSession();
+                        }
+                    } catch (Exception ignored) { /* 摘要失败静默省略 */ }
+                });
+            } catch (Exception ignored) { /* 线程池拒绝同样静默 */ }
+        }
+        // 运行中补充注入检查点：工具结果全部入历史后、下一轮请求前；
+        // AskUserQuestion 挂起时补充等回答的 TOOL 消息入历史后同请求发出；
+        // interrupted 不注入——半轮 tool_call 未配对时插入 user 消息会破坏契约（400）
+        if (!interrupted) {
+            drainSupplements();
+            drainPendingSkillLoads();
+            drainControlNotices();   // 后台子Agent返回/技能路径激活：同一安全检查点注入
+        }
+        // 卡住止损：连续失败达阈值时注入系统提醒（user 消息而非 system——
+        // OpenAI 兼容 API 只接受首条 system，插在对话中间会 400），
+        // 模型下轮应输出提问文本而非再调工具；注入后计数重置，roundLimit 为最外层兜底
+        if (consecutiveToolErrors >= STUCK_THRESHOLD) {
+            String hint = "[系统提醒] 你已连续 " + consecutiveToolErrors
+                    + " 次工具调用失败。请停止调用工具，向用户说明已尝试的方案、失败原因，"
+                    + "并列出完成任务还需要用户补充的信息或需要用户选择的方案。";
+            appendLive(Message.taskControl(hint));
+            ui.onWarning("工具连续失败 " + consecutiveToolErrors
+                    + " 次，已提醒模型停止尝试并请求用户补充信息");
+            consecutiveToolErrors = 0;
+        }
+        // 工具结果已入历史，每轮落盘一次（含中断取消提前退出的情况）
+        persistSession();
+    }
+
+    /** 相位方法的出口（路线图 T14-A3a）：PROCEED=接着走下一相位；RESTART_ROUND=主循环直接进入下一轮（原 continue）；
+     *  EXIT_TURN=结束本轮（原 break）。 */
+    private enum RoundExit { PROCEED, RESTART_ROUND, EXIT_TURN }
+
+    /** 一轮模型响应的载体（路线图 T14-A3a）：由模型调用相位产出、后续相位读取。exit 是调用相位带回的出口；
+     *  另镜像了该相位改过的三个循环计数，由调用方写回 runTurn 的同名局部量。 */
+    private static final class ModelResponse {
+        RoundExit exit = RoundExit.PROCEED;
+        int retries, contextRecoveryAttempts;
+        boolean slowContextRecoveryAttempted;
+        List<Message> request, modelMessages;
+        int requestEstimatedTokens;
+        long requestStartNs, firstDeltaMs = -1;
+        List<ToolCall> toolCalls;
+        Usage usage;
+        String finish;
+        boolean hasContent;                            // 分类相位写入，完成门禁读取
+        LlmException error;
+        StringBuilder content, thinking;
+        ToolOwner responseOwner;
+        java.nio.file.Path responseCwd;
+        ModelResponse restartRound() { exit = RoundExit.RESTART_ROUND; return this; }
+        ModelResponse exitTurn() { exit = RoundExit.EXIT_TURN; return this; }
+    }
+
+    /** 模型调用与瞬时错误重试 / 降级（路线图 T14-A3a，原 runTurn P5）。方法体逐字搬移；只有跳出主循环的出口
+     *  改为经 response.exit 带回，内层重试循环的 break 原样保留。出口都发生在交接之前，所以响应内容只在
+     *  正常走完时交给下一个相位。 */
+    private ModelResponse callModelWithRetry(ModelResponse response, List<Message> request, List<Message> modelMessages,
+            int requestEstimatedTokens, boolean requestWithoutThinking, boolean requestForAction, String system,
+            int retries, int contextRecoveryAttempts, boolean slowContextRecoveryAttempted) throws InterruptedException {
+        response.retries = retries; response.contextRecoveryAttempts = contextRecoveryAttempts;
+        response.slowContextRecoveryAttempted = slowContextRecoveryAttempted;
+        final List<ToolCall>[] toolCalls = new List[1];
+        final Usage[] usage = new Usage[1];
+        final String[] finish = new String[1];
+        final LlmException[] err = new LlmException[1];
+        final StringBuilder content = new StringBuilder();
+        final StringBuilder thinking = new StringBuilder();
+        final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）
+        final long requestStartNs = System.nanoTime();
+        final ToolOwner responseOwner=new ToolOwner(this);
+        final java.nio.file.Path responseCwd=workspace.cwd();
+        final long[] firstDeltaMs = {-1};
+        final com.minion.core.llm.StreamHandler handler = new com.minion.core.llm.RepetitionGuard(new com.minion.core.llm.StreamHandler() {
+            @Override
+            public void onThinking(String delta) {
+                if (firstDeltaMs[0] < 0 && delta != null && !delta.isEmpty())
+                    firstDeltaMs[0] = (System.nanoTime()-requestStartNs)/1000000;
+                resetRetryOnFirstDelta();
+                thinking.append(delta);
+                ui.onThinking(delta);
+            }
+            @Override
+            public void onContent(String delta) {
+                if (firstDeltaMs[0] < 0 && delta != null && !delta.isEmpty())
+                    firstDeltaMs[0] = (System.nanoTime()-requestStartNs)/1000000;
+                resetRetryOnFirstDelta();
+                content.append(delta);
+                ui.onContent(delta);
+            }
+            @Override
+            public void onFinish(String finishReason, Usage u, List<ToolCall> tcs) {
+                resetRetryOnFirstDelta(); // 零增量成功（如纯 tool_calls 回复）兜底复位
+                finish[0] = finishReason;
+                usage[0] = u;
+                toolCalls[0] = tcs;
+                ui.onResponseEnd();
+            }
+            /** 重试成功后的首个流式回调：立即复位指示器（"重试中"文案消失，恢复常规轮换） */
+            void resetRetryOnFirstDelta() {
+                if (inRetry[0]) {
+                    inRetry[0] = false;
+                    reportRetryProgress(RetryProgress.none());
+                }
+            }
+            @Override
+            public void onError(LlmException e) {
+                finish[0] = "error";
+                err[0] = e; // 暂存：检查点统一决定显示错误还是图片降级重试
+            }
+        });
+        try {
+            // §1.1 缓存打破基线：调用前记录稳定前缀（system + 工具 schema 集）
+            if (cacheBreakDetectEnabled)
+                cacheBreakDetector.beforeRequest(session.modelName,
+                        system + "|" + registry.schemas());
+            streamChat(request, handler, requestWithoutThinking, requestForAction);
+        } catch (LlmException e) {
+            DiagnosticLog.warn("model-health", "task="+session.taskState.id+" model="+session.modelName
+                    +" estimatedInput="+requestEstimatedTokens+" elapsedMs="+((System.nanoTime()-requestStartNs)/1000000)
+                    +" trigger="+(contextManager==null?0:contextManager.autoCompressAtTokens())
+                    +" firstDeltaMs="+firstDeltaMs[0]+" errorType="+e.type+" http="+e.httpCode);
+            if (interrupted) {
+                // 用户主动中断（如 DeepSeekClient.cancel → Canceled）：不重试不打警告，
+                // 已收到的流式内容补入历史（不含 toolCalls——切断的 tool_calls 流不可信，回传会 400）
+                appendPartialAssistant(content, thinking);
+                return response.exitTurn();
+            }
+            if (!response.slowContextRecoveryAttempted && contextManager != null
+                    && e.type == LlmException.Type.TIMEOUT && noOutputYet(content, thinking)
+                    && contextManager.estimate(session.messages) >= 64000) {
+                response.slowContextRecoveryAttempted = true;
+                if (recoverFromSilentResponses("首个模型输出超时")) return response.restartRound();
+            }
+            if (isImageRejection(e) && historyHasImages() && recoverFromImageRejection()) {
+                return response.restartRound();
+            }
+            if (isContextOverflow(e) && noOutputYet(content, thinking)
+                    && recoverFromContextOverflow(response.contextRecoveryAttempts++)) {
+                return response.restartRound();
+            } else if (isTransientError(e)
+                    && noOutputYet(content, thinking)) {
+                // §1.2 连续过载（529/overloaded_error）达 3 → §1.3 降级链切换或明确报错。
+                // 本分支在 noOutputYet 门内：本轮 assistant 未入历史、无悬空 tool_result，
+                // 降级清理顺序天然满足，直接重建请求整发（continue 轮循环）。
+                if (isOverload(e)) consecutiveOverloads++; else consecutiveOverloads = 0;
+                if (consecutiveOverloads >= 3) {
+                    consecutiveOverloads = 0;
+                    String next = nextFallbackModel();
+                    java.util.function.UnaryOperator<String> switcher = fallbackSwitch;
+                    String switched = next != null && switcher != null ? switcher.apply(next) : null;
+                    if (switched != null) {
+                        session.modelOverride = switched;
+                        session.messages.add(Message.taskControl(
+                                "[系统提示] 主模型连续过载，已自动降级切换到 " + switched
+                                        + "；本会话沿用该模型，可用 /model 切回"));
+                        ui.onWarning("主模型连续过载（连续 3 次），已降级切换到 " + switched);
+                        return response.restartRound();   // 轮循环重建请求整发
+                    }
+                    ui.onError("服务反复过载（连续 3 次过载且无可用降级模型），已停止；"
+                            + "请稍后重试或配置 model.fallbackChain");
+                    return response.exitTurn();
+                }
+                // 瞬时错误长重试（内网模型资源差）：指数退避+抖动（5s 起步×2、60s 封顶），墙钟总时长 20 分钟（RetryPolicy.transientErrors）；
+                // 服务端 Retry-After 与策略延迟取大值；
+                // 覆盖 429/500/502 + 网络超时 + 可恢复网络错误；进度经 onRetryProgress 进左下角指示器，
+                // 成功/首个流式增量静默恢复，超时一次性总结停止。
+                // 零增量闸门：本次请求已吐过正文/思考即不重试——重试复用同一 handler 与累加器，
+                // ChatView 已渲染的半截无法回退，重来必然重复输出
+                int attempts = 0;
+                long retryStart = System.currentTimeMillis(); // 墙钟基准：含每次请求自身耗时
+                LlmException last = e;
+                boolean fallbackSwitched = false;
+                inRetry[0] = true;
+                while (true) {
+                    attempts++;
+                    reportRetryProgress(RetryProgress.from(attempts, last)); // 尝试前立即更新指示器
+                    long delay = Math.max(retryPolicy.nextDelayMs(attempts), last.retryAfterMs);
+                    if (!sleepWithInterruptCheck(delay)) break; // 用户中断
+                    long elapsed = System.currentTimeMillis() - retryStart;
+                    if (retryPolicy.isExhausted(elapsed) || retryPolicy.attemptsExhausted(attempts)) {
+                        ui.onError(RetryProgress.tag(last) + " 重试了 " + attempts + " 次，持续 "
+                                + (elapsed / 60000) + " 分钟仍失败，已停止重试");
+                        break;
+                    }
+                    try {
+                        streamChat(request, handler, requestWithoutThinking, requestForAction);
+                        // 成功后静默恢复（不打扰正文）：首个流式增量/onFinish 已复位指示器，
+                        // 若流中断（onError 回调）则落下方 finish=="error" 检查点统一处理
+                        break;
+                    } catch (LlmException re) {
+                        if (interrupted) break;
+                        // §1.2 连续过载在内层同样计数（每次失败都可能是 529）；
+                        // 达 3 走 §1.3 降级链，链空/切换失败则明确报错停止
+                        if (isOverload(re)) consecutiveOverloads++; else consecutiveOverloads = 0;
+                        if (consecutiveOverloads >= 3) {
+                            consecutiveOverloads = 0;
+                            String next = nextFallbackModel();
+                            java.util.function.UnaryOperator<String> switcher = fallbackSwitch;
+                            String switched = next != null && switcher != null ? switcher.apply(next) : null;
+                            if (switched != null) {
+                                session.modelOverride = switched;
+                                session.messages.add(Message.taskControl(
+                                        "[系统提示] 主模型连续过载，已自动降级切换到 " + switched
+                                                + "；本会话沿用该模型，可用 /model 切回"));
+                                ui.onWarning("主模型连续过载（连续 3 次），已降级切换到 " + switched);
+                                fallbackSwitched = true;
+                            } else {
+                                ui.onError("服务反复过载（连续 3 次过载且无可用降级模型），已停止；"
+                                        + "请稍后重试或配置 model.fallbackChain");
+                            }
+                            break;
+                        }
+                        if (!isTransientError(re) || !noOutputYet(content, thinking)) {
+                            ui.onError("请求失败: " + re.getMessage());
+                            break;
+                        }
+                        last = re; // 仍可重试：指示器标签/错误体随最近一次失败更新
+                    }
+                }
+                if (inRetry[0]) { inRetry[0] = false; reportRetryProgress(RetryProgress.none()); } // 退出重试态统一复位（幂等）
+                if (interrupted) {
+                    appendPartialAssistant(content, thinking);
+                    return response.exitTurn();
+                }
+                if (fallbackSwitched) return response.restartRound();   // §1.3：轮循环重建请求整发（新客户端）
+                if (finish[0] == null && usage[0] == null) {
+                    return response.exitTurn(); // 未成功（超时/换错已提示），结束本轮
+                }
+                // 重试成功：落入下方正常处理（usage 记录、回复入历史）
+            } else if (e.retryable && response.retries < 1 && noOutputYet(content, thinking)) {
+                response.retries++;
+                // 退避：429 限流 2s，其余（网络/超时）0.5s；立即重试 429 几乎必然再 429
+                ui.onWarning("请求失败（" + e.getMessage() + "），自动重试 1 次");
+                Thread.sleep(e.type == LlmException.Type.RATE_LIMIT ? 2000 : 500);
+                return response.restartRound(); // 消息未变，直接重发本轮
+            } else {
+                ui.onError(imageRequestError(e));
+                return response.exitTurn();
+            }
+        } finally {
+            // Request wall time includes provider retry waits; not server-only compute time.
+            phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.MODEL_REQUEST,elapsedMs(requestStartNs));
+            if(firstDeltaMs[0]>=0)phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.FIRST_DELTA,firstDeltaMs[0]);
+        }
+        response.request = request; response.modelMessages = modelMessages; response.requestEstimatedTokens = requestEstimatedTokens;
+        response.requestStartNs = requestStartNs; response.firstDeltaMs = firstDeltaMs[0];
+        response.toolCalls = toolCalls[0]; response.usage = usage[0]; response.finish = finish[0]; response.error = err[0];
+        response.content = content; response.thinking = thinking;
+        response.responseOwner = responseOwner; response.responseCwd = responseCwd;
+        return response;
+    }
+
+    /** 流结果分类的出口（路线图 T14-A3a）：exit 之外，镜像了该相位改过的循环变量（恢复计数、出口码、
+     *  下一轮请求标志与续接提示），由调用方在 finally 里写回 runTurn 的同名局部量。 */
+    private static final class StreamOutcome {
+        RoundExit exit = RoundExit.PROCEED;
+        String exitCode, exitReason, lengthContinuationHint;
+        boolean nextRequestWithoutThinking, nextRequestForAction, noActionCompressionAttempted;
+        int contextRecoveryAttempts, repetitionRecoveries, interruptedStreamAttempts, malformedToolRecoveries,
+                lengthContinuationAttempts, prematureStopRecoveries, suppressedControlLoops;
+        StreamOutcome restartRound() { exit = RoundExit.RESTART_ROUND; return this; }
+        StreamOutcome exitTurn() { exit = RoundExit.EXIT_TURN; return this; }
+    }
+
+    /** 流结果分类与恢复（路线图 T14-A3a，原 runTurn P6）：用量记账、重复 / 出错 / 断流 / 截断 / 损坏参数的分类、
+     *  控制循环指纹抑制、升档与空动作恢复。方法体逐字搬移；跳出主循环的出口改为经 out.exit 带回。 */
+    private StreamOutcome classifyStreamOutcome(StreamOutcome out, ModelResponse response, boolean requestHadCompactionHandoff,
+            Map<String, Integer> controlSeen, int contextRecoveryAttempts, int repetitionRecoveries, int interruptedStreamAttempts,
+            int malformedToolRecoveries, int lengthContinuationAttempts, int prematureStopRecoveries, boolean noActionCompressionAttempted,
+            int suppressedControlLoops, String exitCode, String exitReason, String lengthContinuationHint,
+            boolean nextRequestWithoutThinking, boolean nextRequestForAction) {
+        out.contextRecoveryAttempts = contextRecoveryAttempts; out.repetitionRecoveries = repetitionRecoveries;
+        out.interruptedStreamAttempts = interruptedStreamAttempts; out.malformedToolRecoveries = malformedToolRecoveries;
+        out.lengthContinuationAttempts = lengthContinuationAttempts; out.prematureStopRecoveries = prematureStopRecoveries;
+        out.noActionCompressionAttempted = noActionCompressionAttempted; out.suppressedControlLoops = suppressedControlLoops;
+        out.exitCode = exitCode; out.exitReason = exitReason; out.lengthContinuationHint = lengthContinuationHint;
+        out.nextRequestWithoutThinking = nextRequestWithoutThinking; out.nextRequestForAction = nextRequestForAction;
+        if (response.usage != null) {
+            session.usage.record(response.usage);
+            // §1.1 成本累计（真实 usage 才计费）与缓存打破判定（同轮 before/after 配对）
+            if (costTrackingEnabled)
+                costTracker.record(session.modelName, response.usage,
+                        (System.nanoTime() - response.requestStartNs) / 1_000_000L);
+            if (cacheBreakDetectEnabled) {
+                com.minion.core.llm.PromptCacheBreakDetector.Break br =
+                        cacheBreakDetector.afterResponse(response.usage, System.currentTimeMillis());
+                if (br != null)
+                    DiagnosticLog.info("cache-break", "hit " + br.prevHit + "→" + br.hit
+                            + " cause=" + br.cause);
+            }
+            // §1.5 每轮增量记账（diminishing returns 判据：最近两轮增量）
+            long inc = response.usage.totalTokens > 0 ? response.usage.totalTokens
+                    : (long) response.usage.inputTokens + response.usage.outputTokens;
+            turnUsedTokens += inc;
+            prevRoundTokens = lastRoundTokens;
+            lastRoundTokens = inc;
+        }
+        if(requestHadCompactionHandoff&&!"error".equals(response.finish)
+                &&(hasVisibleText(response.content)||response.toolCalls!=null&&!response.toolCalls.isEmpty()))compactionHandoffPending=false;
+        if (contextManager != null && response.usage != null && !response.usage.estimated) {
+            contextManager.observeRequestTokens(response.request, response.modelMessages, lastRequestSchemaTokens, response.usage.inputTokens);
+            budgetText+="\n"+contextManager.calibrationStatus();
+            pushContextStats();
+        }
+        DiagnosticLog.info("agent-response", "finish=" + response.finish
+                + " localMessages=" + session.messages.size()
+                + " contentChars=" + response.content.length()
+                + " toolCalls=" + (response.toolCalls == null ? 0 : response.toolCalls.size()));
+        DiagnosticLog.info("model-health", "task="+session.taskState.id+" model="+session.modelName
+                +" estimatedInput="+response.requestEstimatedTokens+" actualInput="+(response.usage==null?0:response.usage.inputTokens)
+                +" actualOutput="+(response.usage==null?0:response.usage.outputTokens)
+                +" trigger="+(contextManager==null?0:contextManager.autoCompressAtTokens())
+                +" elapsedMs="+((System.nanoTime()-response.requestStartNs)/1000000)
+                +" firstDeltaMs="+response.firstDeltaMs+" finish="+response.finish
+                +" toolCalls="+(response.toolCalls==null?0:response.toolCalls.size()));
+        if (com.minion.core.llm.RepetitionGuard.FINISH.equals(response.finish)) {
+            if (interrupted) return out.exitTurn();
+            // UI保留收到的全文；重复响应不入模型历史，也不更新任务进度为完成。
+            DiagnosticLog.info("stream-repetition", "scope=main attempt=" + out.repetitionRecoveries
+                    + " contentChars=" + response.content.length() + " thinkingChars=" + response.thinking.length());
+            if (out.repetitionRecoveries >= com.minion.core.llm.RepetitionGuard.MAX_RECOVERIES) {
+                DiagnosticLog.info("agent-exit", "reason=repetition_budget_exhausted");
+                ui.onError("模型流式重复循环恢复3次仍失败，已暂停，任务未完成；请查看日志或切换模型。");
+                out.exitCode="repetition";
+                return out.exitTurn();
+            }
+            out.repetitionRecoveries++;
+            out.lengthContinuationHint = com.minion.core.llm.RepetitionGuard.HINT;
+            out.nextRequestForAction = true;
+            persistSession();
+            return out.restartRound();
+        }
+        if ("error".equals(response.finish)) {
+            if (response.error != null && isImageRejection(response.error) && historyHasImages()
+                    && recoverFromImageRejection()) {
+                return out.restartRound();
+            }
+            if (response.error != null && isContextOverflow(response.error)
+                    && noOutputYet(response.content, response.thinking)
+                    && recoverFromContextOverflow(out.contextRecoveryAttempts++)) {
+                return out.restartRound();
+            }
+            ui.onError(response.error == null ? "请求失败" : imageRequestError(response.error));
+            out.exitCode="model_error";
+            return out.exitTurn();
+        }
+
+        if ("incomplete".equals(response.finish)) {
+            // 未收到终止信号的工具参数绝不执行，即便它碰巧是合法 JSON。
+            appendPartialAssistant(response.content, response.thinking);
+            if (interrupted) return out.exitTurn();
+            if (++out.interruptedStreamAttempts > 3) {
+                ui.onError("模型响应连续 4 次缺少结束信号，本轮未完成；请查看 .minion/logs/minion.log。");
+                out.exitCode="stream_incomplete";
+                return out.exitTurn();
+            }
+            out.lengthContinuationHint = "[传输恢复] 上次响应流在收到完成信号前断开。已显示的正文仅为部分内容，"
+                    + "该次工具调用没有执行。请从断点继续，若需工具请重新生成完整调用，不要重复之前已经执行成功的操作。";
+            return out.restartRound();
+        }
+        if ("stop".equals(response.finish) && response.toolCalls != null && !response.toolCalls.isEmpty()) {
+            // 部分兼容网关把工具回合标为 stop；完整参数仍走正常校验和执行。
+            response.finish = "tool_calls";
+        }
+        boolean truncatedByLength = "length".equalsIgnoreCase(response.finish);
+        boolean truncatedToolCall = truncatedByLength
+                && response.toolCalls != null && !response.toolCalls.isEmpty();
+        if (response.toolCalls != null) response.toolCalls = new ArrayList<ToolCall>(response.toolCalls);
+        int malformedToolCallCount = !truncatedByLength
+                ? removeInvalidToolCalls(response.toolCalls) : 0;
+        boolean malformedToolCall = malformedToolCallCount > 0
+                && (response.toolCalls == null || response.toolCalls.isEmpty());
+        if (truncatedByLength) {
+            if(response.toolCalls!=null&&!response.toolCalls.isEmpty()){batchProtocolRejected=true;toolSchedulingPolicy=ToolSchedulingPolicy.conservative();}
+            // 参数可能只收到半截 JSON；绝不能入历史或执行，否则下一轮会 400，
+            // 更严重时可能执行与模型原意不同的残缺命令。
+            response.toolCalls = null;
+        }
+        if (malformedToolCall) response.toolCalls = null;
+        else if (malformedToolCallCount > 0) {
+            ui.onWarning("已丢弃 " + malformedToolCallCount
+                    + " 个损坏的工具调用，其余合法调用将继续执行");
+        }
+        if (response.toolCalls != null && !response.toolCalls.isEmpty()) {
+            // child_wait 本身不计重复（等待子任务是合法的）；但上一次 child_wait 是“立即返回”
+            // 说明当时已没有可等的子任务，紧接着再调一次就是空转——按无进展的控制调用计数。
+            // 被抑制的那一轮没有执行，这个标记保持不变，连续空等才会一路累计到停机。
+            ToolCall soleCall = response.toolCalls.size() == 1 ? response.toolCalls.get(0) : null;
+            boolean idleChildWait = soleCall != null
+                    && "AgentControl".equalsIgnoreCase(soleCall.name)
+                    && "child_wait".equals(toolAction(soleCall))
+                    && lastChildWaitIdle;
+            // 本轮各控制类调用的指纹；出现真实业务工具即终止统计（整轮不算控制循环）
+            List<String> fingerprints = new ArrayList<String>();
+            boolean hasRealWorkTool = false;
+            for (ToolCall tc : response.toolCalls) {
+                String fingerprint = repeatedControlAction(tc);
+                if (fingerprint == null && !(idleChildWait && tc == soleCall)) {
+                    hasRealWorkTool = true;
+                    break;
+                }
+                fingerprints.add(idleChildWait && tc == soleCall ? "AgentControl:child_wait#idle" : fingerprint);
+            }
+            String controlAction = null;
+            int controlSeenCount = 0;
+            if (hasRealWorkTool) {
+                controlSeen.clear();
+                lastChildWaitIdle = false;   // 中间有别的动作：上一次空等不再说明这次也是空等
+                out.suppressedControlLoops = 0;
+            } else {
+                for (String fingerprint : fingerprints) {
+                    Integer previous = controlSeen.get(fingerprint);
+                    int count = previous == null ? 1 : previous + 1;
+                    if (previous == null && controlSeen.size() >= 256) controlSeen.clear();   // 有界
+                    controlSeen.put(fingerprint, count);
+                    if (count >= 3 && controlAction == null) {   // 本轮首个累计到 3 次的操作决定提示内容
+                        controlAction = fingerprint;
+                        controlSeenCount = count;
+                    }
+                }
+            }
+            if (controlAction != null) {
+                response.toolCalls = null;
+                out.suppressedControlLoops++;
+                DiagnosticLog.info("agent-control-loop",
+                        "task=" + session.taskState.id + " action=" + controlAction
+                                + " seen=" + controlSeenCount);
+                String checkpointReply = ("AgentControl:checkpoint".equals(controlAction)
+                        || "AgentControl:refresh_checkpoint".equals(controlAction))
+                        ? checkpointLoopDeliveryReply() : null;
+                if (checkpointReply != null) {
+                    response.content.setLength(0);
+                    response.content.append(checkpointReply);
+                    response.thinking.setLength(0);
+                    response.finish = "stop";
+                } else {
+                    if (out.suppressedControlLoops >= 3) {
+                        out.exitReason = "同一内部状态操作连续重复，已停止自动续跑";
+                        out.exitCode = "control_loop";
+                        ui.onError(out.exitReason);
+                        return out.exitTurn();
+                    }
+                    boolean planningAction = controlAction.startsWith("AgentControl:plan_steps")
+                            || controlAction.startsWith("AgentControl:step_change");
+                    out.lengthContinuationHint = idleChildWait
+                            ? ("[子任务等待] 当前没有排队或运行中的子任务，不要再调用 child_wait。"
+                                    + "已返回的子Agent结果见对话中的[后台子Agent返回]通知，核对后用 "
+                                    + "AgentControl review(childId,note) 复核，然后继续完成当前目标。")
+                            : planningAction
+                            ? ("[内部状态操作已暂停] 不要再次重复相同参数的 " + controlAction
+                                    + "。请直接推进实际业务工具调用，或直接向用户汇报当前可交付结果。")
+                            : ("[内部状态已保存] 不要再次调用 "
+                                    + controlAction + "。直接给出当前可交付结论；"
+                                    + "普通读取/检查任务不要求额外文件产出。");
+                    out.nextRequestWithoutThinking = true;
+                    persistSession();
+                    return out.restartRound();
+                }
+            }
+        }
+        // assistant 回复（含思考与工具调用）入会话历史——reasoningContent 回传硬性要求；
+        // 无正文且无工具调用的空回复不入历史（仅思考消息回传会 400）
+        boolean hasContent = hasVisibleText(response.content);
+        if ("content_filter".equalsIgnoreCase(response.finish)) {
+            if(hasContent)appendPartialAssistant(response.content,response.thinking);
+            out.exitReason="模型服务拦截了本次输出，已保留断点和收到的内容；未确认交付";
+            out.exitCode="content_filter";ui.onWarning(out.exitReason);return out.exitTurn();
+        }
+        if (hasContent
+                || (response.toolCalls != null && !response.toolCalls.isEmpty())) {
+            Message assistantMsg = Message.assistant(
+                    hasContent ? response.content.toString() : null);
+            assistantMsg.reasoningContent = response.thinking.length() == 0 ? null : response.thinking.toString();
+            assistantMsg.toolCalls = response.toolCalls;
+            appendLive(assistantMsg);
+            if(hasContent) session.taskState.progress(response.content.toString());
+            pushContextStats(); // 回复入历史：进度增长
+        }
+
+        if (interrupted) return out.exitTurn();
+
+        if (malformedToolCall) {
+            if (out.malformedToolRecoveries >= 4) {
+                ui.onError("模型连续 4 次生成损坏的工具参数，已停止重复请求，避免继续消耗上下文。"
+                        + "请压缩上下文后重试，或让模型将大文件分块写入。 ");
+                out.exitCode="malformed_tool";
+                return out.exitTurn();
+            }
+            out.malformedToolRecoveries++;
+            batchProtocolRejected=true;toolSchedulingPolicy=ToolSchedulingPolicy.conservative();
+            out.lengthContinuationHint = buildMalformedToolRecoveryHint(out.malformedToolRecoveries);
+            out.nextRequestWithoutThinking = true;
+            ui.onWarning("模型工具参数 JSON 损坏，正在要求重新生成（第 "
+                    + out.malformedToolRecoveries + " 次）");
+            persistSession();
+            return out.restartRound();
+        }
+
+        if (truncatedByLength) {
+            // §1.4 升档重试（一次性）：仍用默认输出档被截断时先放大 max_tokens 再走既有续接协议；
+            // 受模型 maxOutputTokens 上限约束，消息不额外追加
+            if (!lengthEscalationUsed && llmAutoContinue && escalateMaxTokens()) {
+                out.lengthContinuationHint = truncatedToolCall
+                        ? "[系统续接] 上一次输出因长度上限在工具调用生成过程中被截断，该工具没有执行。请从头重新生成一个完整、合法的工具调用，然后继续原任务；不要重复已经完成的工作。"
+                        : "[系统续接] 上一次输出因达到单次输出长度上限而被截断。请紧接已完成的内容继续原任务，不要重复，不要提前总结；需要调用工具时请生成完整合法的工具调用。";
+                out.nextRequestWithoutThinking = true;
+                persistSession();
+                return out.restartRound();
+            }
+            if (out.lengthContinuationAttempts >= llmMaxContinueRecovery) {
+                ui.onError("模型连续 " + llmMaxContinueRecovery + " 次达到单次输出上限，已停止自动续接。请提高模型的 maxOutputTokens 或拆分任务。");
+                out.exitCode="output_length";
+                return out.exitTurn();
+            }
+            out.lengthContinuationAttempts++;
+            out.lengthContinuationHint = truncatedToolCall
+                    ? "[系统续接] 上一次输出因长度上限在工具调用生成过程中被截断，该工具没有执行。请从头重新生成一个完整、合法的工具调用，然后继续原任务；不要重复已经完成的工作。"
+                    : "[系统续接] 上一次输出因达到单次输出长度上限而被截断。请紧接已完成的内容继续原任务，不要重复，不要提前总结；需要调用工具时请生成完整合法的工具调用。";
+            ui.onWarning("上一次模型输出达到长度上限，正在自动续接当前任务（第 "
+                    + out.lengthContinuationAttempts + " 次）");
+            // 长度用尽常由思考耗光输出预算引起；恢复轮直接要求动作。
+            out.nextRequestWithoutThinking = true;
+            persistSession();
+            return out.restartRound();
+        }
+
+        // 部分 Qwen 兼容服务会在长思考后返回 finish=stop，但既无正文也无工具调用。
+        // 这不是任务完成；reasoning_content 又不能单独写回历史（下轮 API 会 400），
+        // 因此用一次性内部指令要求它把思考落实为完整动作。
+        if ((response.toolCalls == null || response.toolCalls.isEmpty())
+                && !hasContent && out.prematureStopRecoveries < 12) {
+            out.prematureStopRecoveries++;
+            boolean hadThinking = hasVisibleText(response.thinking);
+            out.lengthContinuationHint = buildNoActionRecoveryHint(
+                    out.prematureStopRecoveries, hadThinking);
+            ui.onWarning("模型未产生可执行动作，正在自动继续（第 "
+                    + out.prematureStopRecoveries + " 次）");
+            // 只有思考 -> 下一轮关思考；关思考后返回空包 -> 恢复思考。
+            // 某些 Qwen 网关在 enable_thinking=false 时无法生成任何 token，不能持续强关。
+            out.nextRequestWithoutThinking = hadThinking;
+            // 兼容服务在有效窗口耗尽时也可能连续返回“只有思考”，不能只等空包才压缩。
+            // 小会话的偶发思考不触发强制压缩；空包保持原有恢复行为。
+            if (out.prematureStopRecoveries >= 2
+                    && !out.noActionCompressionAttempted && contextManager != null
+                    && (!hadThinking || contextManager.estimate(session.messages) >= 4096)) {
+                out.noActionCompressionAttempted = true;
+                if (recoverFromSilentResponses("连续空响应")) {
+                    out.prematureStopRecoveries = 0;
+                    out.nextRequestWithoutThinking = false;
+                    return out.restartRound();
+                }
+            }
+            return out.restartRound();
+        }
+        if ((response.toolCalls == null || response.toolCalls.isEmpty()) && !hasContent) {
+            ui.onError("模型连续 12 次只返回思考或空响应，已停止自动恢复。"
+                    + "这通常表示模型服务未按要求生成正文或工具调用，请稍后重试或切换模型。 ");
+            out.exitReason="模型连续只返回思考或空响应，未产生可核验交付";
+            out.exitCode="model_silent";
+            return out.exitTurn();
+        }
+        response.hasContent = hasContent;
+        return out;
+    }
+
+    /** 回合准备的前半段（路线图 T14-A3a，原 runTurn P1）：补充入队、任务开始与 TaskCreated 通知、执行模式、
+     *  上下文对齐、损坏参数清理。返回本回合的执行模式；返回 null 表示补充没能安全写入日志，本轮不发起请求。 */
+    private ExecutionMode prepareTurn(boolean waitingFirstTask, String input, List<ImagePart> images, boolean forceNewTask,
+            boolean automatic) {
         synchronized(steeringFence){steeringEpoch++;}
         advanceExecutionGeneration();
         if(!automatic) interrupted = false;
         if(!automatic) synchronized(externalOpenedThisTurn){externalOpenedThisTurn.clear();}
-        boolean waitingFirstTask=session.taskState.objective==null;
         // 队列里的补充早于本次输入。先记入原任务，不能在 begin 之后反过来覆盖较新的用户要求。
         try { if(!waitingFirstTask) drainSupplements(); }
-        catch (IllegalStateException e) { lastTurnSucceeded=false; ui.onError("用户补充尚未安全保存，已停止本轮请求"); return; }
+        catch (IllegalStateException e) { lastTurnSucceeded=false; ui.onError("用户补充尚未安全保存，已停止本轮请求"); return null; }
         historyRetrievalPending = true;
         recallUserText = automatic ? session.taskState.latestRequirement() : input;
         lastTurnSucceeded = false;
@@ -1908,17 +2586,12 @@ public class AgentLoop {
                     + " 个损坏的工具调用参数，正在重新发送请求");
             persistSession();
         }
-        long start = System.currentTimeMillis(); // 统计行：轮次耗时
-        int reportFromIndex = session.messages.size();
-        List<String> reportTools = new ArrayList<String>();
-        final String reportSessionId=session.id, reportTaskId=session.taskState.id;
-        ToolOwner finalReferenceOwner=null;
-        String finalReferenceText=null;
-        java.nio.file.Path finalReferenceCwd=null;
-        int hookCompletionDenials = 0;
-        boolean taskCompleted = false;
-        String exitReason = null;
-        String exitCode = null;
+        return executionMode;
+    }
+
+    /** 回合准备的后半段（路线图 T14-A3a，原 runTurn P1）：上一轮遗留的挂起补充、本次用户输入入历史、记忆候选提取，
+     *  然后刷新上下文统计。返回 false 表示用户输入没能安全写入日志，本轮不发起请求。 */
+    private boolean admitUserInput(boolean waitingFirstTask, String input, List<ImagePart> images, boolean automatic) {
         // 上次回合遗留的挂起补充先入历史（模型提问自然收尾/中断遗留），与本次输入拼接发送
         try {
             if(waitingFirstTask) {
@@ -1938,7 +2611,7 @@ public class AgentLoop {
         catch (IllegalStateException e) {
             ui.onError("用户输入尚未安全保存，已停止本轮请求");
             session.taskState.finish(false,"会话事件写入失败，任务未执行，请先检查磁盘/权限后重试","journal_error");
-            return;
+            return false;
         }
         if(!automatic) {
             ui.onUserMessage(ImagePart.displayText(images, input));
@@ -1960,6 +2633,25 @@ public class AgentLoop {
         if(automatic) DiagnosticLog.info("agent-continue","task="+session.taskState.id
                 +" cause=round_limit count="+session.taskState.automaticContinuations);
         pushContextStats(); // 用户消息入历史：进度圈即时刷新
+        return true;
+    }
+
+    private void runTurn(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
+        boolean waitingFirstTask=session.taskState.objective==null;
+        ExecutionMode executionMode = prepareTurn(waitingFirstTask, input, images, forceNewTask, automatic);
+        if (executionMode == null) return;    // the journal write failed: this turn must not send a request
+        long start = System.currentTimeMillis(); // 统计行：轮次耗时
+        int reportFromIndex = session.messages.size();
+        List<String> reportTools = new ArrayList<String>();
+        final String reportSessionId=session.id, reportTaskId=session.taskState.id;
+        ToolOwner finalReferenceOwner=null;
+        String finalReferenceText=null;
+        java.nio.file.Path finalReferenceCwd=null;
+        int hookCompletionDenials = 0;
+        boolean taskCompleted = false;
+        String exitReason = null;
+        String exitCode = null;
+        if (!admitUserInput(waitingFirstTask, input, images, automatic)) return;    // the input could not be journaled
         int rounds = 0;
         int retries = 0;
         int contextRecoveryAttempts = 0;
@@ -2084,480 +2776,39 @@ public class AgentLoop {
                 final boolean requestForAction = nextRequestForAction;
                 nextRequestForAction = false;
 
-                final List<ToolCall>[] toolCalls = new List[1];
-                final Usage[] usage = new Usage[1];
-                final String[] finish = new String[1];
-                final LlmException[] err = new LlmException[1];
-                final StringBuilder content = new StringBuilder();
-                final StringBuilder thinking = new StringBuilder();
-                final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）
-                final long requestStartNs = System.nanoTime();
-                final ToolOwner responseOwner=new ToolOwner(this);
-                final java.nio.file.Path responseCwd=workspace.cwd();
                 finalReferenceOwner=null;finalReferenceText=null;
-                final long[] firstDeltaMs = {-1};
-                final com.minion.core.llm.StreamHandler handler = new com.minion.core.llm.RepetitionGuard(new com.minion.core.llm.StreamHandler() {
-                    @Override
-                    public void onThinking(String delta) {
-                        if (firstDeltaMs[0] < 0 && delta != null && !delta.isEmpty())
-                            firstDeltaMs[0] = (System.nanoTime()-requestStartNs)/1000000;
-                        resetRetryOnFirstDelta();
-                        thinking.append(delta);
-                        ui.onThinking(delta);
-                    }
-                    @Override
-                    public void onContent(String delta) {
-                        if (firstDeltaMs[0] < 0 && delta != null && !delta.isEmpty())
-                            firstDeltaMs[0] = (System.nanoTime()-requestStartNs)/1000000;
-                        resetRetryOnFirstDelta();
-                        content.append(delta);
-                        ui.onContent(delta);
-                    }
-                    @Override
-                    public void onFinish(String finishReason, Usage u, List<ToolCall> tcs) {
-                        resetRetryOnFirstDelta(); // 零增量成功（如纯 tool_calls 回复）兜底复位
-                        finish[0] = finishReason;
-                        usage[0] = u;
-                        toolCalls[0] = tcs;
-                        ui.onResponseEnd();
-                    }
-                    /** 重试成功后的首个流式回调：立即复位指示器（"重试中"文案消失，恢复常规轮换） */
-                    void resetRetryOnFirstDelta() {
-                        if (inRetry[0]) {
-                            inRetry[0] = false;
-                            reportRetryProgress(RetryProgress.none());
-                        }
-                    }
-                    @Override
-                    public void onError(LlmException e) {
-                        finish[0] = "error";
-                        err[0] = e; // 暂存：检查点统一决定显示错误还是图片降级重试
-                    }
-                });
+                ModelResponse response = new ModelResponse();
                 try {
-                    // §1.1 缓存打破基线：调用前记录稳定前缀（system + 工具 schema 集）
-                    if (cacheBreakDetectEnabled)
-                        cacheBreakDetector.beforeRequest(session.modelName,
-                                system + "|" + registry.schemas());
-                    streamChat(request, handler, requestWithoutThinking, requestForAction);
-                } catch (LlmException e) {
-                    DiagnosticLog.warn("model-health", "task="+session.taskState.id+" model="+session.modelName
-                            +" estimatedInput="+requestEstimatedTokens+" elapsedMs="+((System.nanoTime()-requestStartNs)/1000000)
-                            +" trigger="+(contextManager==null?0:contextManager.autoCompressAtTokens())
-                            +" firstDeltaMs="+firstDeltaMs[0]+" errorType="+e.type+" http="+e.httpCode);
-                    if (interrupted) {
-                        // 用户主动中断（如 DeepSeekClient.cancel → Canceled）：不重试不打警告，
-                        // 已收到的流式内容补入历史（不含 toolCalls——切断的 tool_calls 流不可信，回传会 400）
-                        appendPartialAssistant(content, thinking);
-                        break;
-                    }
-                    if (!slowContextRecoveryAttempted && contextManager != null
-                            && e.type == LlmException.Type.TIMEOUT && noOutputYet(content, thinking)
-                            && contextManager.estimate(session.messages) >= 64000) {
-                        slowContextRecoveryAttempted = true;
-                        if (recoverFromSilentResponses("首个模型输出超时")) continue;
-                    }
-                    if (isImageRejection(e) && historyHasImages() && recoverFromImageRejection()) {
-                        continue;
-                    }
-                    if (isContextOverflow(e) && noOutputYet(content, thinking)
-                            && recoverFromContextOverflow(contextRecoveryAttempts++)) {
-                        continue;
-                    } else if (isTransientError(e)
-                            && noOutputYet(content, thinking)) {
-                        // §1.2 连续过载（529/overloaded_error）达 3 → §1.3 降级链切换或明确报错。
-                        // 本分支在 noOutputYet 门内：本轮 assistant 未入历史、无悬空 tool_result，
-                        // 降级清理顺序天然满足，直接重建请求整发（continue 轮循环）。
-                        if (isOverload(e)) consecutiveOverloads++; else consecutiveOverloads = 0;
-                        if (consecutiveOverloads >= 3) {
-                            consecutiveOverloads = 0;
-                            String next = nextFallbackModel();
-                            java.util.function.UnaryOperator<String> switcher = fallbackSwitch;
-                            String switched = next != null && switcher != null ? switcher.apply(next) : null;
-                            if (switched != null) {
-                                session.modelOverride = switched;
-                                session.messages.add(Message.taskControl(
-                                        "[系统提示] 主模型连续过载，已自动降级切换到 " + switched
-                                                + "；本会话沿用该模型，可用 /model 切回"));
-                                ui.onWarning("主模型连续过载（连续 3 次），已降级切换到 " + switched);
-                                continue;   // 轮循环重建请求整发
-                            }
-                            ui.onError("服务反复过载（连续 3 次过载且无可用降级模型），已停止；"
-                                    + "请稍后重试或配置 model.fallbackChain");
-                            break;
-                        }
-                        // 瞬时错误长重试（内网模型资源差）：指数退避+抖动（5s 起步×2、60s 封顶），墙钟总时长 20 分钟（RetryPolicy.transientErrors）；
-                        // 服务端 Retry-After 与策略延迟取大值；
-                        // 覆盖 429/500/502 + 网络超时 + 可恢复网络错误；进度经 onRetryProgress 进左下角指示器，
-                        // 成功/首个流式增量静默恢复，超时一次性总结停止。
-                        // 零增量闸门：本次请求已吐过正文/思考即不重试——重试复用同一 handler 与累加器，
-                        // ChatView 已渲染的半截无法回退，重来必然重复输出
-                        int attempts = 0;
-                        long retryStart = System.currentTimeMillis(); // 墙钟基准：含每次请求自身耗时
-                        LlmException last = e;
-                        boolean fallbackSwitched = false;
-                        inRetry[0] = true;
-                        while (true) {
-                            attempts++;
-                            reportRetryProgress(RetryProgress.from(attempts, last)); // 尝试前立即更新指示器
-                            long delay = Math.max(retryPolicy.nextDelayMs(attempts), last.retryAfterMs);
-                            if (!sleepWithInterruptCheck(delay)) break; // 用户中断
-                            long elapsed = System.currentTimeMillis() - retryStart;
-                            if (retryPolicy.isExhausted(elapsed) || retryPolicy.attemptsExhausted(attempts)) {
-                                ui.onError(RetryProgress.tag(last) + " 重试了 " + attempts + " 次，持续 "
-                                        + (elapsed / 60000) + " 分钟仍失败，已停止重试");
-                                break;
-                            }
-                            try {
-                                streamChat(request, handler, requestWithoutThinking, requestForAction);
-                                // 成功后静默恢复（不打扰正文）：首个流式增量/onFinish 已复位指示器，
-                                // 若流中断（onError 回调）则落下方 finish=="error" 检查点统一处理
-                                break;
-                            } catch (LlmException re) {
-                                if (interrupted) break;
-                                // §1.2 连续过载在内层同样计数（每次失败都可能是 529）；
-                                // 达 3 走 §1.3 降级链，链空/切换失败则明确报错停止
-                                if (isOverload(re)) consecutiveOverloads++; else consecutiveOverloads = 0;
-                                if (consecutiveOverloads >= 3) {
-                                    consecutiveOverloads = 0;
-                                    String next = nextFallbackModel();
-                                    java.util.function.UnaryOperator<String> switcher = fallbackSwitch;
-                                    String switched = next != null && switcher != null ? switcher.apply(next) : null;
-                                    if (switched != null) {
-                                        session.modelOverride = switched;
-                                        session.messages.add(Message.taskControl(
-                                                "[系统提示] 主模型连续过载，已自动降级切换到 " + switched
-                                                        + "；本会话沿用该模型，可用 /model 切回"));
-                                        ui.onWarning("主模型连续过载（连续 3 次），已降级切换到 " + switched);
-                                        fallbackSwitched = true;
-                                    } else {
-                                        ui.onError("服务反复过载（连续 3 次过载且无可用降级模型），已停止；"
-                                                + "请稍后重试或配置 model.fallbackChain");
-                                    }
-                                    break;
-                                }
-                                if (!isTransientError(re) || !noOutputYet(content, thinking)) {
-                                    ui.onError("请求失败: " + re.getMessage());
-                                    break;
-                                }
-                                last = re; // 仍可重试：指示器标签/错误体随最近一次失败更新
-                            }
-                        }
-                        if (inRetry[0]) { inRetry[0] = false; reportRetryProgress(RetryProgress.none()); } // 退出重试态统一复位（幂等）
-                        if (interrupted) {
-                            appendPartialAssistant(content, thinking);
-                            break;
-                        }
-                        if (fallbackSwitched) continue;   // §1.3：轮循环重建请求整发（新客户端）
-                        if (finish[0] == null && usage[0] == null) {
-                            break; // 未成功（超时/换错已提示），结束本轮
-                        }
-                        // 重试成功：落入下方正常处理（usage 记录、回复入历史）
-                    } else if (e.retryable && retries < 1 && noOutputYet(content, thinking)) {
-                        retries++;
-                        // 退避：429 限流 2s，其余（网络/超时）0.5s；立即重试 429 几乎必然再 429
-                        ui.onWarning("请求失败（" + e.getMessage() + "），自动重试 1 次");
-                        Thread.sleep(e.type == LlmException.Type.RATE_LIMIT ? 2000 : 500);
-                        continue; // 消息未变，直接重发本轮
-                    } else {
-                        ui.onError(imageRequestError(e));
-                        break;
-                    }
-                } finally {
-                    // Request wall time includes provider retry waits; not server-only compute time.
-                    phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.MODEL_REQUEST,elapsedMs(requestStartNs));
-                    if(firstDeltaMs[0]>=0)phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.FIRST_DELTA,firstDeltaMs[0]);
+                    callModelWithRetry(response, request, modelMessages, requestEstimatedTokens, requestWithoutThinking,
+                            requestForAction, system, retries, contextRecoveryAttempts, slowContextRecoveryAttempted);
+                } finally {    // write back what the phase changed, also when it throws
+                    retries = response.retries; contextRecoveryAttempts = response.contextRecoveryAttempts;
+                    slowContextRecoveryAttempted = response.slowContextRecoveryAttempted;
                 }
+                if (response.exit == RoundExit.RESTART_ROUND) continue;
+                if (response.exit == RoundExit.EXIT_TURN) break;
 
-                if (usage[0] != null) {
-                    session.usage.record(usage[0]);
-                    // §1.1 成本累计（真实 usage 才计费）与缓存打破判定（同轮 before/after 配对）
-                    if (costTrackingEnabled)
-                        costTracker.record(session.modelName, usage[0],
-                                (System.nanoTime() - requestStartNs) / 1_000_000L);
-                    if (cacheBreakDetectEnabled) {
-                        com.minion.core.llm.PromptCacheBreakDetector.Break br =
-                                cacheBreakDetector.afterResponse(usage[0], System.currentTimeMillis());
-                        if (br != null)
-                            DiagnosticLog.info("cache-break", "hit " + br.prevHit + "→" + br.hit
-                                    + " cause=" + br.cause);
-                    }
-                    // §1.5 每轮增量记账（diminishing returns 判据：最近两轮增量）
-                    long inc = usage[0].totalTokens > 0 ? usage[0].totalTokens
-                            : (long) usage[0].inputTokens + usage[0].outputTokens;
-                    turnUsedTokens += inc;
-                    prevRoundTokens = lastRoundTokens;
-                    lastRoundTokens = inc;
+                StreamOutcome out = new StreamOutcome();
+                try {
+                    classifyStreamOutcome(out, response, requestHadCompactionHandoff, controlSeen, contextRecoveryAttempts,
+                            repetitionRecoveries, interruptedStreamAttempts, malformedToolRecoveries, lengthContinuationAttempts,
+                            prematureStopRecoveries, noActionCompressionAttempted, suppressedControlLoops, exitCode, exitReason,
+                            lengthContinuationHint, nextRequestWithoutThinking, nextRequestForAction);
+                } finally {    // write back what the phase changed, also when it throws
+                    contextRecoveryAttempts = out.contextRecoveryAttempts; repetitionRecoveries = out.repetitionRecoveries;
+                    interruptedStreamAttempts = out.interruptedStreamAttempts; malformedToolRecoveries = out.malformedToolRecoveries;
+                    lengthContinuationAttempts = out.lengthContinuationAttempts; prematureStopRecoveries = out.prematureStopRecoveries;
+                    noActionCompressionAttempted = out.noActionCompressionAttempted; suppressedControlLoops = out.suppressedControlLoops;
+                    exitCode = out.exitCode; exitReason = out.exitReason; lengthContinuationHint = out.lengthContinuationHint;
+                    nextRequestWithoutThinking = out.nextRequestWithoutThinking; nextRequestForAction = out.nextRequestForAction;
                 }
-                if(requestHadCompactionHandoff&&!"error".equals(finish[0])
-                        &&(hasVisibleText(content)||toolCalls[0]!=null&&!toolCalls[0].isEmpty()))compactionHandoffPending=false;
-                if (contextManager != null && usage[0] != null && !usage[0].estimated) {
-                    contextManager.observeRequestTokens(request, modelMessages, lastRequestSchemaTokens, usage[0].inputTokens);
-                    budgetText+="\n"+contextManager.calibrationStatus();
-                    pushContextStats();
-                }
-                DiagnosticLog.info("agent-response", "finish=" + finish[0]
-                        + " localMessages=" + session.messages.size()
-                        + " contentChars=" + content.length()
-                        + " toolCalls=" + (toolCalls[0] == null ? 0 : toolCalls[0].size()));
-                DiagnosticLog.info("model-health", "task="+session.taskState.id+" model="+session.modelName
-                        +" estimatedInput="+requestEstimatedTokens+" actualInput="+(usage[0]==null?0:usage[0].inputTokens)
-                        +" actualOutput="+(usage[0]==null?0:usage[0].outputTokens)
-                        +" trigger="+(contextManager==null?0:contextManager.autoCompressAtTokens())
-                        +" elapsedMs="+((System.nanoTime()-requestStartNs)/1000000)
-                        +" firstDeltaMs="+firstDeltaMs[0]+" finish="+finish[0]
-                        +" toolCalls="+(toolCalls[0]==null?0:toolCalls[0].size()));
-                if (com.minion.core.llm.RepetitionGuard.FINISH.equals(finish[0])) {
-                    if (interrupted) break;
-                    // UI保留收到的全文；重复响应不入模型历史，也不更新任务进度为完成。
-                    DiagnosticLog.info("stream-repetition", "scope=main attempt=" + repetitionRecoveries
-                            + " contentChars=" + content.length() + " thinkingChars=" + thinking.length());
-                    if (repetitionRecoveries >= com.minion.core.llm.RepetitionGuard.MAX_RECOVERIES) {
-                        DiagnosticLog.info("agent-exit", "reason=repetition_budget_exhausted");
-                        ui.onError("模型流式重复循环恢复3次仍失败，已暂停，任务未完成；请查看日志或切换模型。");
-                        exitCode="repetition";
-                        break;
-                    }
-                    repetitionRecoveries++;
-                    lengthContinuationHint = com.minion.core.llm.RepetitionGuard.HINT;
-                    nextRequestForAction = true;
-                    persistSession();
-                    continue;
-                }
-                if ("error".equals(finish[0])) {
-                    if (err[0] != null && isImageRejection(err[0]) && historyHasImages()
-                            && recoverFromImageRejection()) {
-                        continue;
-                    }
-                    if (err[0] != null && isContextOverflow(err[0])
-                            && noOutputYet(content, thinking)
-                            && recoverFromContextOverflow(contextRecoveryAttempts++)) {
-                        continue;
-                    }
-                    ui.onError(err[0] == null ? "请求失败" : imageRequestError(err[0]));
-                    exitCode="model_error";
-                    break;
-                }
-
-                if ("incomplete".equals(finish[0])) {
-                    // 未收到终止信号的工具参数绝不执行，即便它碰巧是合法 JSON。
-                    appendPartialAssistant(content, thinking);
-                    if (interrupted) break;
-                    if (++interruptedStreamAttempts > 3) {
-                        ui.onError("模型响应连续 4 次缺少结束信号，本轮未完成；请查看 .minion/logs/minion.log。");
-                        exitCode="stream_incomplete";
-                        break;
-                    }
-                    lengthContinuationHint = "[传输恢复] 上次响应流在收到完成信号前断开。已显示的正文仅为部分内容，"
-                            + "该次工具调用没有执行。请从断点继续，若需工具请重新生成完整调用，不要重复之前已经执行成功的操作。";
-                    continue;
-                }
-                if ("stop".equals(finish[0]) && toolCalls[0] != null && !toolCalls[0].isEmpty()) {
-                    // 部分兼容网关把工具回合标为 stop；完整参数仍走正常校验和执行。
-                    finish[0] = "tool_calls";
-                }
-                boolean truncatedByLength = "length".equalsIgnoreCase(finish[0]);
-                boolean truncatedToolCall = truncatedByLength
-                        && toolCalls[0] != null && !toolCalls[0].isEmpty();
-                if (toolCalls[0] != null) toolCalls[0] = new ArrayList<ToolCall>(toolCalls[0]);
-                int malformedToolCallCount = !truncatedByLength
-                        ? removeInvalidToolCalls(toolCalls[0]) : 0;
-                boolean malformedToolCall = malformedToolCallCount > 0
-                        && (toolCalls[0] == null || toolCalls[0].isEmpty());
-                if (truncatedByLength) {
-                    if(toolCalls[0]!=null&&!toolCalls[0].isEmpty()){batchProtocolRejected=true;toolSchedulingPolicy=ToolSchedulingPolicy.conservative();}
-                    // 参数可能只收到半截 JSON；绝不能入历史或执行，否则下一轮会 400，
-                    // 更严重时可能执行与模型原意不同的残缺命令。
-                    toolCalls[0] = null;
-                }
-                if (malformedToolCall) toolCalls[0] = null;
-                else if (malformedToolCallCount > 0) {
-                    ui.onWarning("已丢弃 " + malformedToolCallCount
-                            + " 个损坏的工具调用，其余合法调用将继续执行");
-                }
-                if (toolCalls[0] != null && !toolCalls[0].isEmpty()) {
-                    // child_wait 本身不计重复（等待子任务是合法的）；但上一次 child_wait 是“立即返回”
-                    // 说明当时已没有可等的子任务，紧接着再调一次就是空转——按无进展的控制调用计数。
-                    // 被抑制的那一轮没有执行，这个标记保持不变，连续空等才会一路累计到停机。
-                    ToolCall soleCall = toolCalls[0].size() == 1 ? toolCalls[0].get(0) : null;
-                    boolean idleChildWait = soleCall != null
-                            && "AgentControl".equalsIgnoreCase(soleCall.name)
-                            && "child_wait".equals(toolAction(soleCall))
-                            && lastChildWaitIdle;
-                    // 本轮各控制类调用的指纹；出现真实业务工具即终止统计（整轮不算控制循环）
-                    List<String> fingerprints = new ArrayList<String>();
-                    boolean hasRealWorkTool = false;
-                    for (ToolCall tc : toolCalls[0]) {
-                        String fingerprint = repeatedControlAction(tc);
-                        if (fingerprint == null && !(idleChildWait && tc == soleCall)) {
-                            hasRealWorkTool = true;
-                            break;
-                        }
-                        fingerprints.add(idleChildWait && tc == soleCall ? "AgentControl:child_wait#idle" : fingerprint);
-                    }
-                    String controlAction = null;
-                    int controlSeenCount = 0;
-                    if (hasRealWorkTool) {
-                        controlSeen.clear();
-                        lastChildWaitIdle = false;   // 中间有别的动作：上一次空等不再说明这次也是空等
-                        suppressedControlLoops = 0;
-                    } else {
-                        for (String fingerprint : fingerprints) {
-                            Integer previous = controlSeen.get(fingerprint);
-                            int count = previous == null ? 1 : previous + 1;
-                            if (previous == null && controlSeen.size() >= 256) controlSeen.clear();   // 有界
-                            controlSeen.put(fingerprint, count);
-                            if (count >= 3 && controlAction == null) {   // 本轮首个累计到 3 次的操作决定提示内容
-                                controlAction = fingerprint;
-                                controlSeenCount = count;
-                            }
-                        }
-                    }
-                    if (controlAction != null) {
-                        toolCalls[0] = null;
-                        suppressedControlLoops++;
-                        DiagnosticLog.info("agent-control-loop",
-                                "task=" + session.taskState.id + " action=" + controlAction
-                                        + " seen=" + controlSeenCount);
-                        String checkpointReply = ("AgentControl:checkpoint".equals(controlAction)
-                                || "AgentControl:refresh_checkpoint".equals(controlAction))
-                                ? checkpointLoopDeliveryReply() : null;
-                        if (checkpointReply != null) {
-                            content.setLength(0);
-                            content.append(checkpointReply);
-                            thinking.setLength(0);
-                            finish[0] = "stop";
-                        } else {
-                            if (suppressedControlLoops >= 3) {
-                                exitReason = "同一内部状态操作连续重复，已停止自动续跑";
-                                exitCode = "control_loop";
-                                ui.onError(exitReason);
-                                break;
-                            }
-                            boolean planningAction = controlAction.startsWith("AgentControl:plan_steps")
-                                    || controlAction.startsWith("AgentControl:step_change");
-                            lengthContinuationHint = idleChildWait
-                                    ? ("[子任务等待] 当前没有排队或运行中的子任务，不要再调用 child_wait。"
-                                            + "已返回的子Agent结果见对话中的[后台子Agent返回]通知，核对后用 "
-                                            + "AgentControl review(childId,note) 复核，然后继续完成当前目标。")
-                                    : planningAction
-                                    ? ("[内部状态操作已暂停] 不要再次重复相同参数的 " + controlAction
-                                            + "。请直接推进实际业务工具调用，或直接向用户汇报当前可交付结果。")
-                                    : ("[内部状态已保存] 不要再次调用 "
-                                            + controlAction + "。直接给出当前可交付结论；"
-                                            + "普通读取/检查任务不要求额外文件产出。");
-                            nextRequestWithoutThinking = true;
-                            persistSession();
-                            continue;
-                        }
-                    }
-                }
-                // assistant 回复（含思考与工具调用）入会话历史——reasoningContent 回传硬性要求；
-                // 无正文且无工具调用的空回复不入历史（仅思考消息回传会 400）
-                boolean hasContent = hasVisibleText(content);
-                if ("content_filter".equalsIgnoreCase(finish[0])) {
-                    if(hasContent)appendPartialAssistant(content,thinking);
-                    exitReason="模型服务拦截了本次输出，已保留断点和收到的内容；未确认交付";
-                    exitCode="content_filter";ui.onWarning(exitReason);break;
-                }
-                if (hasContent
-                        || (toolCalls[0] != null && !toolCalls[0].isEmpty())) {
-                    Message assistantMsg = Message.assistant(
-                            hasContent ? content.toString() : null);
-                    assistantMsg.reasoningContent = thinking.length() == 0 ? null : thinking.toString();
-                    assistantMsg.toolCalls = toolCalls[0];
-                    appendLive(assistantMsg);
-                    if(hasContent) session.taskState.progress(content.toString());
-                    pushContextStats(); // 回复入历史：进度增长
-                }
-
-                if (interrupted) break;
-
-                if (malformedToolCall) {
-                    if (malformedToolRecoveries >= 4) {
-                        ui.onError("模型连续 4 次生成损坏的工具参数，已停止重复请求，避免继续消耗上下文。"
-                                + "请压缩上下文后重试，或让模型将大文件分块写入。 ");
-                        exitCode="malformed_tool";
-                        break;
-                    }
-                    malformedToolRecoveries++;
-                    batchProtocolRejected=true;toolSchedulingPolicy=ToolSchedulingPolicy.conservative();
-                    lengthContinuationHint = buildMalformedToolRecoveryHint(malformedToolRecoveries);
-                    nextRequestWithoutThinking = true;
-                    ui.onWarning("模型工具参数 JSON 损坏，正在要求重新生成（第 "
-                            + malformedToolRecoveries + " 次）");
-                    persistSession();
-                    continue;
-                }
-
-                if (truncatedByLength) {
-                    // §1.4 升档重试（一次性）：仍用默认输出档被截断时先放大 max_tokens 再走既有续接协议；
-                    // 受模型 maxOutputTokens 上限约束，消息不额外追加
-                    if (!lengthEscalationUsed && llmAutoContinue && escalateMaxTokens()) {
-                        lengthContinuationHint = truncatedToolCall
-                                ? "[系统续接] 上一次输出因长度上限在工具调用生成过程中被截断，该工具没有执行。请从头重新生成一个完整、合法的工具调用，然后继续原任务；不要重复已经完成的工作。"
-                                : "[系统续接] 上一次输出因达到单次输出长度上限而被截断。请紧接已完成的内容继续原任务，不要重复，不要提前总结；需要调用工具时请生成完整合法的工具调用。";
-                        nextRequestWithoutThinking = true;
-                        persistSession();
-                        continue;
-                    }
-                    if (lengthContinuationAttempts >= llmMaxContinueRecovery) {
-                        ui.onError("模型连续 " + llmMaxContinueRecovery + " 次达到单次输出上限，已停止自动续接。请提高模型的 maxOutputTokens 或拆分任务。");
-                        exitCode="output_length";
-                        break;
-                    }
-                    lengthContinuationAttempts++;
-                    lengthContinuationHint = truncatedToolCall
-                            ? "[系统续接] 上一次输出因长度上限在工具调用生成过程中被截断，该工具没有执行。请从头重新生成一个完整、合法的工具调用，然后继续原任务；不要重复已经完成的工作。"
-                            : "[系统续接] 上一次输出因达到单次输出长度上限而被截断。请紧接已完成的内容继续原任务，不要重复，不要提前总结；需要调用工具时请生成完整合法的工具调用。";
-                    ui.onWarning("上一次模型输出达到长度上限，正在自动续接当前任务（第 "
-                            + lengthContinuationAttempts + " 次）");
-                    // 长度用尽常由思考耗光输出预算引起；恢复轮直接要求动作。
-                    nextRequestWithoutThinking = true;
-                    persistSession();
-                    continue;
-                }
-
-                // 部分 Qwen 兼容服务会在长思考后返回 finish=stop，但既无正文也无工具调用。
-                // 这不是任务完成；reasoning_content 又不能单独写回历史（下轮 API 会 400），
-                // 因此用一次性内部指令要求它把思考落实为完整动作。
-                if ((toolCalls[0] == null || toolCalls[0].isEmpty())
-                        && !hasContent && prematureStopRecoveries < 12) {
-                    prematureStopRecoveries++;
-                    boolean hadThinking = hasVisibleText(thinking);
-                    lengthContinuationHint = buildNoActionRecoveryHint(
-                            prematureStopRecoveries, hadThinking);
-                    ui.onWarning("模型未产生可执行动作，正在自动继续（第 "
-                            + prematureStopRecoveries + " 次）");
-                    // 只有思考 -> 下一轮关思考；关思考后返回空包 -> 恢复思考。
-                    // 某些 Qwen 网关在 enable_thinking=false 时无法生成任何 token，不能持续强关。
-                    nextRequestWithoutThinking = hadThinking;
-                    // 兼容服务在有效窗口耗尽时也可能连续返回“只有思考”，不能只等空包才压缩。
-                    // 小会话的偶发思考不触发强制压缩；空包保持原有恢复行为。
-                    if (prematureStopRecoveries >= 2
-                            && !noActionCompressionAttempted && contextManager != null
-                            && (!hadThinking || contextManager.estimate(session.messages) >= 4096)) {
-                        noActionCompressionAttempted = true;
-                        if (recoverFromSilentResponses("连续空响应")) {
-                            prematureStopRecoveries = 0;
-                            nextRequestWithoutThinking = false;
-                            continue;
-                        }
-                    }
-                    continue;
-                }
-                if ((toolCalls[0] == null || toolCalls[0].isEmpty()) && !hasContent) {
-                    ui.onError("模型连续 12 次只返回思考或空响应，已停止自动恢复。"
-                            + "这通常表示模型服务未按要求生成正文或工具调用，请稍后重试或切换模型。 ");
-                    exitReason="模型连续只返回思考或空响应，未产生可核验交付";
-                    exitCode="model_silent";
-                    break;
-                }
+                if (out.exit == RoundExit.RESTART_ROUND) continue;
+                if (out.exit == RoundExit.EXIT_TURN) break;
 
                 // Final output is a stop proposal, not proof. Prefer current local evidence.
-                if (toolCalls[0] == null || toolCalls[0].isEmpty()) {
-                    if(hasContent) {
-                        finalReferenceOwner=responseOwner;finalReferenceText=content.toString();finalReferenceCwd=responseCwd;
+                if (response.toolCalls == null || response.toolCalls.isEmpty()) {
+                    if(response.hasContent) {
+                        finalReferenceOwner=response.responseOwner;finalReferenceText=response.content.toString();finalReferenceCwd=response.responseCwd;
                     }
                     if (hasPendingSupplements()) {
                         drainSupplements();
@@ -2583,7 +2834,7 @@ public class AgentLoop {
                     }
                     // §2.6：token 预算后移至门禁与 Stop Hook 之后（第 8 步）——门禁要求继续时
                     // 直接续跑，不触发预算续写；旧顺序（门禁前预算先裁决）已废止
-                    String candidate=content.toString();
+                    String candidate=response.content.toString();
                     long stopRevision=session.taskState.revision();
                     StopGate.Snapshot snapshot=stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex);
                     StopGate.Decision decision=null;
@@ -2592,7 +2843,7 @@ public class AgentLoop {
                     boolean knownFailedStep=uncertainSteps.size()>0
                             && !ReliabilityService.hasUnobservedOutcome(uncertainSteps);
                     String visibleCandidate=StopGate.visibleCandidate(candidate);
-                    boolean isStopFinish=isNormalStopFinish(finish[0]);
+                    boolean isStopFinish=isNormalStopFinish(response.finish);
                     boolean turnHasWork=hasRealWorkReceipt(stopReceipts);
                     boolean turnHasSuccessfulWork=hasSuccessfulRealWorkReceipt(stopReceipts);
                     boolean hasMutationEvidence=!snapshot.localProof.isEmpty()
@@ -2764,7 +3015,7 @@ public class AgentLoop {
                     if("unknown".equals(decision.status)&&decision.recoverableReviewFailure
                             && reviewFormatRecoveries<REVIEW_FORMAT_RECOVERIES) {
                         reviewFormatRecoveries++;
-                        boolean interim=looksLikeInterimAnswer(content.toString());
+                        boolean interim=looksLikeInterimAnswer(response.content.toString());
                         if(interim&&!stallCompressionAttempted) {
                             stallCompressionAttempted=true;
                             compressStalledLongContext();
@@ -2801,7 +3052,7 @@ public class AgentLoop {
                             ui.onError("任务尚未完成/交付尚未确认："+decision.reason+"。无实质进展的收尾预算已用尽，停止自动续接；断点已保留，未标记为完成。");
                             break;
                         }
-                        if(denied>=ACTION_RECOVERY_AFTER&&looksLikeInterimAnswer(content.toString())) {
+                        if(denied>=ACTION_RECOVERY_AFTER&&looksLikeInterimAnswer(response.content.toString())) {
                             if(!stallCompressionAttempted) {
                                 stallCompressionAttempted=true;
                                 compressStalledLongContext();
@@ -2873,14 +3124,14 @@ public class AgentLoop {
                                 ||stopRevision!=session.taskState.revision()||interrupted||Thread.currentThread().isInterrupted()) {
                             lengthContinuationHint="[系统结束检查] 用户新增补充使完成审批失效，先处理补充。";
                         } else {
-                            taskCompleted="task".equals(decision.kind)||hasTaskCompleteMarker(content.toString());
+                            taskCompleted="task".equals(decision.kind)||hasTaskCompleteMarker(response.content.toString());
                             lastTurnSucceeded=true;
                             session.taskState.recordStop(decision);
-                            session.taskState.progress(content.toString());
+                            session.taskState.progress(response.content.toString());
                         }
                     }
                     if(!lastTurnSucceeded) {if(interrupted||Thread.currentThread().isInterrupted())break;drainSupplements();continue;}
-                    DiagnosticLog.info("agent-exit","reason=stop_gate_approved finish="+finish[0]+" toolRounds="+rounds);
+                    DiagnosticLog.info("agent-exit","reason=stop_gate_approved finish="+response.finish+" toolRounds="+rounds);
                     break;
                 }
                 // 只统计连续无动作：一旦模型成功产生工具调用，恢复计数归零。
@@ -2890,139 +3141,7 @@ public class AgentLoop {
                 malformedToolRecoveries = 0;
                 rounds++;
 
-                List<ToolCall> calls = toolCalls[0];
-                long toolBatchStarted=System.nanoTime();
-                for (ToolCall call : calls) schemaRouter.remember(call.name);
-                final ToolOwner owner=new ToolOwner(this);
-                List<Future<ToolResult>> futures = new ToolBatchScheduler(toolSchedulingPolicy,
-                        registry, toolsParallelMetadataDriven).submit(calls,pool,call->runOneTool(call,owner));
-                synchronized (inFlight) {
-                    inFlight.addAll(futures);
-                    if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);
-                }
-                List<ToolResult> batchResults=new ArrayList<ToolResult>();
-                try {
-                    // 循环上界用 futures.size()：提交阶段被打断时未提交的调用没有对应 future
-                    List<Message> imageContexts = new ArrayList<Message>();
-                    for (int i = 0; i < futures.size(); i++) {
-                        ToolResult result;
-                        try {
-                            result = futures.get(i).get();
-                        } catch (ExecutionException e) {
-                            result = ToolResult.error("工具执行异常: " + e.getMessage());
-                        } catch (CancellationException e) {
-                            break; // 已被 interrupt() 取消，本轮剩余工具结果丢弃
-                        }
-                        if (result == null) result = ToolResult.error("工具执行失败");
-                        batchResults.add(result);
-                        if (result.ok) {
-                            consecutiveToolErrors = 0;
-                        } else {
-                            consecutiveToolErrors++;
-                        }
-                        appendLive(Message.toolResult(
-                                calls.get(i).id, calls.get(i).name,
-                                new ToolOutputStore(workspace.workDir(), session.id).forContext(
-                                        ToolResult.outputForApi(result.output, emptyOutputPlaceholder),calls.get(i)),result.ok));
-                        reportTools.add(calls.get(i).name + " — " + (result.ok ? "成功" : "失败"));
-                        ToolCall executed=calls.get(i);
-                        adoptToolArtifacts(executed,result,owner);
-                        JsonObject receiptArgs=new JsonObject();
-                        try{receiptArgs=JsonParser.parseString(executed.arguments).getAsJsonObject();}
-                        catch(RuntimeException ignored){/* Unknown/malformed args remain non-mutating evidence only. */}
-                        StopGate.Receipt receipt=new StopGate.Receipt("tool:"+executed.id+"@"+stopReceipts.size(),
-                                executed.name,executed.arguments,result,StopGate.mutationEvidence(executed.name,receiptArgs));
-                        receipt.revision=owner.revision;
-                        if(owner.current(this)){stopReceipts.add(receipt);stopProgress.observe(receipt);}
-                        ui.onToolResult(calls.get(i).id, calls.get(i).name, result);
-                        if (result.ok && result.images != null && !result.images.isEmpty()) {
-                            imageContexts.add("AskUserQuestion".equals(executed.name)
-                                    ? com.minion.core.tools.AskUserQuestionTool.answerImageContext(executed.id, result)
-                                    : result.imageContext());
-                        }
-                    }
-                    if (!interrupted) {
-                        // 注入前降级：探测证据表明模型不支持视觉时跳过图片（文字描述保留），避免必然失败的请求
-                        com.minion.core.llm.ModelCapabilityProfile vp = currentToolProfile();
-                        boolean noVision = vp != null && vp.state(com.minion.core.llm.ModelCapabilityProfile.Capability.VISION, System.currentTimeMillis())
-                                == com.minion.core.llm.ModelCapabilityProfile.State.UNSUPPORTED;
-                        boolean skippedImages = false;
-                        for (Message imageContext : imageContexts) {
-                            if (noVision && imageContext.images != null && !imageContext.images.isEmpty()) { skippedImages = true; continue; }
-                            appendLive(imageContext);
-                        }
-                        if (skippedImages) appendLive(Message.user("[系统提示] 当前模型不支持图片输入，工具返回的页面/图像未注入（文字结果保留）；请依据文字描述继续，不要重试图像类调用。"));
-                    }
-                    if(!interrupted) {
-                        com.minion.core.llm.ModelCapabilityProfile current=currentToolProfile();
-                        boolean sameProfile=requestToolProfile!=null&&current!=null&&requestToolProfile.fingerprint.equals(current.fingerprint);
-                        if(!sameProfile||!"tool_calls".equals(finish[0])||batchResults.stream().anyMatch(r->!r.ok))
-                            toolSchedulingPolicy=ToolSchedulingPolicy.conservative();
-                        else if(calls.size()>1){toolSchedulingPolicy=ToolSchedulingPolicy.observeSuccessfulBatch(current,current.fingerprint,
-                                finish[0],calls,batchResults,Math.min(4,threads),System.currentTimeMillis());toolPolicyFingerprint=current.fingerprint;}
-                        if(sameProfile&&"tool_calls".equals(finish[0])&&session.runtimeModelConfig!=null
-                                &&batchResults.size()==calls.size()&&batchResults.stream().allMatch(r->r.ok)) {
-                            for(ToolCall call:calls)if("Write".equals(call.name))try {
-                                JsonObject written=JsonParser.parseString(call.arguments).getAsJsonObject();
-                                if(written.has("content"))toolSchedulingPolicy=toolSchedulingPolicy.afterSuccessfulWrite(
-                                        written.get("content").getAsString().length(),session.runtimeModelConfig.maxOutputTokens);
-                            }catch(RuntimeException ignored){}
-                        }
-                    }
-                } finally {
-                    phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.TOOL,elapsedMs(toolBatchStarted));
-                    synchronized (inFlight) {
-                        inFlight.clear();
-                    }
-                }
-                pushContextStats(); // 工具结果入历史：进度增长
-                // §5.8 工具批摘要（toolSummary.enabled 默认 false）：SideQuery 异步生成面向
-                // 用户的短摘要；失败只省略；子代理批（owner 非根）不生成
-                if (toolSummaryEnabled && !scheduledTurn && batchResults.size() >= 2) {
-                    try {
-                        final List<String> names = new ArrayList<String>();
-                        final List<String> previews = new ArrayList<String>();
-                        for (ToolCall call : calls) {
-                            names.add(call.name);
-                            previews.add(call.arguments == null ? "" : call.arguments);
-                        }
-                        final String goal = session.taskState.latestRequirement();
-                        pool.submit(() -> {
-                            try {
-                                Message summary = com.minion.core.context.ToolUseSummarizer
-                                        .summarize(llm, names, previews, goal);
-                                if (summary != null) {
-                                    synchronized (session.messages) {
-                                        session.messages.add(summary);
-                                    }
-                                    persistSession();
-                                }
-                            } catch (Exception ignored) { /* 摘要失败静默省略 */ }
-                        });
-                    } catch (Exception ignored) { /* 线程池拒绝同样静默 */ }
-                }
-                // 运行中补充注入检查点：工具结果全部入历史后、下一轮请求前；
-                // AskUserQuestion 挂起时补充等回答的 TOOL 消息入历史后同请求发出；
-                // interrupted 不注入——半轮 tool_call 未配对时插入 user 消息会破坏契约（400）
-                if (!interrupted) {
-                    drainSupplements();
-                    drainPendingSkillLoads();
-                    drainControlNotices();   // 后台子Agent返回/技能路径激活：同一安全检查点注入
-                }
-                // 卡住止损：连续失败达阈值时注入系统提醒（user 消息而非 system——
-                // OpenAI 兼容 API 只接受首条 system，插在对话中间会 400），
-                // 模型下轮应输出提问文本而非再调工具；注入后计数重置，roundLimit 为最外层兜底
-                if (consecutiveToolErrors >= STUCK_THRESHOLD) {
-                    String hint = "[系统提醒] 你已连续 " + consecutiveToolErrors
-                            + " 次工具调用失败。请停止调用工具，向用户说明已尝试的方案、失败原因，"
-                            + "并列出完成任务还需要用户补充的信息或需要用户选择的方案。";
-                    appendLive(Message.taskControl(hint));
-                    ui.onWarning("工具连续失败 " + consecutiveToolErrors
-                            + " 次，已提醒模型停止尝试并请求用户补充信息");
-                    consecutiveToolErrors = 0;
-                }
-                // 工具结果已入历史，每轮落盘一次（含中断取消提前退出的情况）
-                persistSession();
+                dispatchToolBatch(response.toolCalls, response.finish, requestToolProfile, stopReceipts, stopProgress, reportTools);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
