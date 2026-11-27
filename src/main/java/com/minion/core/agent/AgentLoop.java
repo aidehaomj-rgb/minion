@@ -1116,6 +1116,15 @@ public class AgentLoop {
         cancelBackgroundChildren(job -> id != null && id.equals(job.childId), "用户手动停止子任务");
         return stopped;
     }
+    /** 路线图 T15：给运行中的子 Agent 补充一条指令。只对已登记在 activeChildren 里的循环生效；子 Agent 不在运行
+     *  （未启动、已返回、已取消）或队列已满时返回 false——不排队、不假装送达。 */
+    public boolean steerSubAgent(String id, String text, boolean fromUser) {
+        SubAgentLoop sub = id == null ? null : activeChildren.get(id);
+        if (sub == null || !sub.offerSteering(text, fromUser)) return false;
+        session.taskState.recordChildSteer(id, (fromUser ? "[用户] " : "[主Agent] ") + text.trim());
+        persistSession();
+        return true;
+    }
     /** No history/messages/todos mutation. A branch question is text-only and uses its own connection. */
     public String askSideQuestion(String question,String model,String background) throws Exception {
         try(AgentRuntime runtime=childRuntime(model,"side-"+java.util.UUID.randomUUID())) {
@@ -3995,6 +4004,15 @@ public class AgentLoop {
     public ToolResult controlChildren(JsonObject args){
         try{
             String action=args.has("action")&&!args.get("action").isJsonNull()?args.get("action").getAsString():"";
+            if("child_steer".equals(action)){
+                // 路线图 T15：给运行中的子 Agent 补充一句指令；它在当前工具批结束后的轮间安全点消费，不被打断
+                String steerId=text(args,"childId",""),steerNote=text(args,"note","");
+                if(steerId.trim().isEmpty())return ToolResult.errorWithoutSideEffects("child_steer 需要提供 childId");
+                if(steerNote.trim().isEmpty())return ToolResult.errorWithoutSideEffects("child_steer 需要提供 note（补充指令正文）");
+                return steerSubAgent(steerId.trim(),steerNote,false)
+                        ?ToolResult.success("补充指令已送达子 Agent "+steerId.trim()+"；在它当前这批工具调用结束后、下一次请求前生效，不中断它正在做的事")
+                        :ToolResult.errorWithoutSideEffects("子 Agent "+steerId.trim()+" 不在运行（未启动、已返回或已取消）或补充队列已满，指令未送达；要改方向可 child_cancel 后重新派发");
+            }
             if("child_cancel".equals(action)){
                 String childId=text(args,"childId","");
                 String stepId=text(args,"stepId","");

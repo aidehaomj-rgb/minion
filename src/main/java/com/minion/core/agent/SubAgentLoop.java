@@ -42,6 +42,12 @@ public class SubAgentLoop {
     private boolean succeeded;
     private volatile boolean cancelled;
     private volatile Thread runnerThread;
+    /** 运行期补充指令（路线图 T15）：线程安全、有界。每轮开头——上一轮工具结果已入历史、下一次请求尚未发出——消费。 */
+    private final java.util.concurrent.LinkedBlockingQueue<Steer> steering = new java.util.concurrent.LinkedBlockingQueue<Steer>(STEERING_LIMIT);
+    /** 补充指令队列上限：超出说明主 Agent 在刷屏，直接拒收并让它知道没有送达。 */
+    public static final int STEERING_LIMIT = 32;
+    /** 一条补充指令及其来源：fromUser=用户在卡片里发的；否则是主 Agent 的协调补充。 */
+    private static final class Steer { final String text; final boolean fromUser; Steer(String text, boolean fromUser) { this.text = text; this.fromUser = fromUser; } }
     private boolean ownClient;
     private AgentToolPolicy policy=new AgentToolPolicy(false,"");
     private ToolExecutionGuard executionGuard;
@@ -71,6 +77,30 @@ public class SubAgentLoop {
         llm.cancelStopReview(runnerThread);
         if(ownClient) llm.cancel();
         Thread t=runnerThread; if(t!=null) t.interrupt();
+    }
+    /** 入队一条运行期补充指令（路线图 T15）。返回 false=内容为空，或已有 32 条未消费；可从任意线程调用。 */
+    public boolean offerSteering(String text, boolean fromUser) {
+        if (text == null) return false;
+        String clipped = text.trim();
+        if (clipped.isEmpty()) return false;
+        if (clipped.length() > 4000) clipped = clipped.substring(0, 4000);
+        return steering.offer(new Steer(clipped, fromUser));
+    }
+    /** 把已入队的补充指令追加进历史。只在轮间的安全点调用：上一轮工具结果之后、本次请求之前，
+     *  不把用户消息插进“工具调用—工具结果”中间（兼容 API 会 400）。 */
+    private int drainSteering() {
+        int added = 0;
+        for (Steer s; (s = steering.poll()) != null; ) {
+            Message supplement = Message.userSupplement(s.fromUser ? s.text : "[协调补充] " + s.text);
+            if (s.fromUser) { supplement.userAuthored = true; supplement.origin = Message.Origin.REAL_USER; }
+            messages.add(supplement);
+            added++;
+        }
+        if (added > 0) {
+            saveTranscript("running");
+            ui.onWarning("已收到 " + added + " 条补充指令，从本次请求起生效");
+        }
+        return added;
     }
     public void archiveExistingRecord() throws Exception {
         if(transcript!=null&&java.nio.file.Files.exists(transcript)) {
@@ -176,6 +206,7 @@ public class SubAgentLoop {
                     if(compactChild(false))lastIneffectiveCompressTokens=-1;
                     else lastIneffectiveCompressTokens=currentTokens;
                 }
+                drainSteering();   // 轮间安全点（路线图 T15）：压缩之后、建请求之前，补充指令原样进入本次请求
                 final List<ToolCall>[] toolCalls = new List[1];
                 final String[] finish = new String[1];
                 final Usage[] usage = new Usage[1];

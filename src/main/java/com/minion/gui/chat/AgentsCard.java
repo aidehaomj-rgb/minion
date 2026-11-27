@@ -15,7 +15,9 @@ import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextArea;
+import javafx.scene.control.TextField;
 import javafx.scene.control.Tooltip;
+import javafx.scene.input.KeyCode;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
@@ -59,6 +61,9 @@ final class AgentsCard extends VBox implements BlockView {
     private AgentCell detailsCell;
     private TextArea detailsText;
     private Button stopButton;
+    /** 运行期补充指令输入（路线图 T15）：只在子 agent 运行中显示 */
+    private HBox steerRow;
+    private TextField steerInput;
 
     AgentsCard(AgentsBlock block, SessionHandle handle) {
         this.block = block;
@@ -212,7 +217,11 @@ final class AgentsCard extends VBox implements BlockView {
         if (details.getOwner() == null && getScene() != null && getScene().getWindow() != null)
             details.initOwner(getScene().getWindow());
         details.show();
+        refreshDetails();   // 弹出时按当前状态定一次“终止 / 补充指令”两行的可见性，不等下一秒
     }
+
+    /** 测试用：补充指令输入行当前是否显示（只在子 agent 运行中显示）。 */
+    boolean steerInputShown() { return steerRow != null && steerRow.isVisible(); }
 
     private Stage buildDetails() {
         Stage stage = new Stage();
@@ -228,6 +237,21 @@ final class AgentsCard extends VBox implements BlockView {
         stopButton.getStyleClass().add("btn-danger");
         stopButton.setTooltip(new Tooltip("中断这个子 agent；其他子 agent 与主任务不受影响"));
         stopButton.setOnAction(e -> stop(detailsCell));
+        // 路线图 T15：运行中的子 agent 可以补一句指令，不用停掉重来；回车等同点「发送补充」
+        steerInput = new TextField();
+        steerInput.setPromptText("给这个子 agent 补充一句指令（回车发送）");
+        steerInput.getStyleClass().add("flow-agent-steer-input");
+        HBox.setHgrow(steerInput, Priority.ALWAYS);
+        Button sendSteer = new Button("发送补充");
+        sendSteer.getStyleClass().add("btn-guide");
+        sendSteer.setTooltip(new Tooltip("补充指令在它当前这批工具调用结束后、下一次请求前生效；不中断它正在做的事"));
+        sendSteer.setOnAction(e -> steer(detailsCell));
+        steerInput.setOnAction(e -> steer(detailsCell));
+        steerInput.setOnKeyReleased(e -> { if (e.getCode() == KeyCode.ESCAPE) steerInput.clear(); });
+        steerRow = new HBox(8, steerInput, sendSteer);
+        steerRow.setAlignment(Pos.CENTER_LEFT);
+        steerRow.setVisible(false);                    // 只在子 agent 运行中显示（refreshDetails 决定）
+        steerRow.setManaged(false);
         Button close = new Button("关闭");
         close.getStyleClass().add("btn-ghost");
         close.setOnAction(e -> stage.hide());
@@ -235,7 +259,7 @@ final class AgentsCard extends VBox implements BlockView {
         HBox.setHgrow(spacer, Priority.ALWAYS);
         HBox buttons = new HBox(8, stopButton, spacer, close);
         buttons.setAlignment(Pos.CENTER_LEFT);
-        VBox root = new VBox(10, title, detailsText, buttons);
+        VBox root = new VBox(10, title, detailsText, steerRow, buttons);
         root.getStyleClass().addAll("runtime-workbench", "minion-workbench");
         root.setPadding(new Insets(12));
         com.minion.gui.theme.Theme.apply(root, com.minion.gui.theme.Theme.activeId());
@@ -253,8 +277,27 @@ final class AgentsCard extends VBox implements BlockView {
                 : "子 Agent " + shortId(cell.id) + " 不在运行");
     }
 
+    /** 发送补充指令（路线图 T15）；结果文案是纯函数，便于单测。 */
+    private void steer(AgentCell cell) {
+        if (cell == null || handle == null || handle.deleted) return;
+        String text = steerInput.getText();
+        boolean delivered = !text.trim().isEmpty() && handle.loop != null && handle.loop.steerSubAgent(cell.id, text, true);
+        handle.controller.onSystem(steerMessage(shortId(cell.id), text, delivered));
+        if (delivered) steerInput.clear();
+    }
+
+    static String steerMessage(String shortId, String text, boolean delivered) {
+        if (text == null || text.trim().isEmpty()) return "请先输入要补充的指令";
+        return delivered ? "补充指令已送达子 Agent " + shortId + "，会在它当前这批工具调用结束后生效"
+                : "子 Agent " + shortId + " 不在运行，补充指令未送达";
+    }
+
     /** 弹窗正文（纯函数，可单测） */
     static String detailText(AgentCell cell, String mode, int contextTokens) {
+        return detailText(cell, mode, contextTokens, null);
+    }
+
+    static String detailText(AgentCell cell, String mode, int contextTokens, List<String> steers) {
         StringBuilder out = new StringBuilder();
         out.append(cell.running ? "运行中" : "已返回").append(" · ").append(modeLabel(mode));
         String meter = meter(elapsed(cell), cell.running, contextTokens);
@@ -264,6 +307,10 @@ final class AgentsCard extends VBox implements BlockView {
         out.append("\n\n—— 工具记录 ——\n");
         if (cell.toolLog.isEmpty()) out.append("（尚未调用工具）");
         for (String line : cell.toolLog) out.append("· ").append(line).append('\n');
+        if (steers != null && !steers.isEmpty()) {
+            out.append("\n—— 已送达的补充指令（").append(steers.size()).append(" 条）——\n");
+            for (String line : steers) out.append("· ").append(line).append('\n');
+        }
         return out.toString();
     }
 
@@ -271,10 +318,13 @@ final class AgentsCard extends VBox implements BlockView {
         if (details == null || detailsCell == null || !details.isShowing()) return;
         TaskState.Child state = child(detailsCell.id);
         detailsText.setText(detailText(detailsCell, state == null ? null : state.mode,
-                state == null ? 0 : state.contextTokens));
+                state == null ? 0 : state.contextTokens, state == null ? null : state.steers));
         detailsText.setScrollTop(Double.MAX_VALUE);
-        stopButton.setVisible(detailsCell.running);
-        stopButton.setManaged(detailsCell.running);
+        boolean running = detailsCell.running;
+        stopButton.setVisible(running);
+        stopButton.setManaged(running);
+        steerRow.setVisible(running);
+        steerRow.setManaged(running);
     }
 
     static String shortId(String id) {

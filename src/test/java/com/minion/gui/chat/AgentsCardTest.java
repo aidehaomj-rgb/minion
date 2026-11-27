@@ -80,6 +80,34 @@ public class AgentsCardTest {
         assertTrue(text, text.contains("12.3k tok"));
     }
 
+    @Test public void detailTextListsDeliveredSteering() {
+        AgentCell running = board().cells.get("3f2a9c1b-0000-0000-0000-000000000001");
+        String text = AgentsCard.detailText(running, "explore", 12345,
+                java.util.Arrays.asList("[主Agent] 只改 README", "[用户] 测试别动"));
+        assertTrue(text, text.endsWith("—— 已送达的补充指令（2 条）——\n· [主Agent] 只改 README\n· [用户] 测试别动\n"));
+        assertFalse("没有补充指令时不出现这一段", AgentsCard.detailText(running, "explore", 12345).contains("已送达的补充指令"));
+    }
+
+    @Test public void steerMessageDistinguishesDeliveredFromNotRunning() {
+        assertEquals("请先输入要补充的指令", AgentsCard.steerMessage("3f2a9c1b", "   ", false));
+        assertTrue(AgentsCard.steerMessage("3f2a9c1b", "只改 README", true).contains("已送达子 Agent 3f2a9c1b"));
+        String missed = AgentsCard.steerMessage("3f2a9c1b", "只改 README", false);
+        assertTrue(missed, missed.contains("不在运行") && missed.contains("未送达"));
+    }
+
+    @Test public void theSteerInputShowsForARunningChild() throws Exception {
+        AgentsBlock block = board();
+        AgentsCard card = new AgentsCard(block, null);
+        java.lang.reflect.Method open = AgentsCard.class.getDeclaredMethod("openDetails", AgentCell.class);
+        open.setAccessible(true);
+        fx(() -> {
+            try {
+                open.invoke(card, block.cells.get("3f2a9c1b-0000-0000-0000-000000000001"));
+            } catch (Exception e) { throw new AssertionError(e); }
+            assertTrue("子 agent 运行中：可以补一句指令", card.steerInputShown());
+        });
+    }
+
     @Test public void theCardShowsOneTilePerChildWithItsLiveState() throws Exception {
         AgentsBlock block = board();
         AgentsCard card = new AgentsCard(block, null);
