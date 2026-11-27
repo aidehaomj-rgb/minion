@@ -19,12 +19,12 @@ import java.util.regex.*;
 public final class CodeIndexTool implements Tool {
     private final Workspace workspace;
     private final BooleanSupplier cancellation;
-    private static final Set<String> SKIP = new HashSet<String>(Arrays.asList(
+    static final Set<String> SKIP = new HashSet<String>(Arrays.asList(
             ".git", ".minion", "target", "node_modules", "venv", ".venv", "env",
             "__pycache__", ".idea", ".gradle", "build", "dist", ".next", "vendor"));
     private static final String ID = "[\\p{L}_$][\\p{L}\\p{N}_$]*";
-    private static final Pattern TOKEN = Pattern.compile(ID);
-    private static final Pattern DECL = Pattern.compile("\\b(?:class|interface|enum|record|def|function|type|namespace)\\s+(" + ID + ")");
+    static final Pattern TOKEN = Pattern.compile(ID);
+    static final Pattern DECL = Pattern.compile("\\b(?:class|interface|enum|record|def|function|type|namespace)\\s+(" + ID + ")");
     private static final Pattern ASSIGN = Pattern.compile("(?m)^\\s*(" + ID + ")\\s*(?::[^=\\n]{1,100})?=(?!=)");
     private static final Pattern JAVA_FIELD = Pattern.compile("(?m)^\\s*(?:(?:public|private|protected|static|final|volatile|transient)\\s+)*(?!return\\b|throw\\b|package\\b|import\\b)" + ID + "(?:<[^;{}\\n]{1,100}>)?(?:\\[\\])?\\s+(" + ID + ")\\s*(?:=|;)");
     private static final Pattern VAR = Pattern.compile("\\b(?:const|let|var)\\s+(" + ID + ")");
@@ -40,20 +40,22 @@ public final class CodeIndexTool implements Tool {
     @Override public boolean isReadOnly(com.google.gson.JsonObject args) { return true; }
     @Override public boolean isConcurrencySafe(com.google.gson.JsonObject args) { return true; }
     @Override public String description() {
-        return "按需 Java/Python/JS/TS 词法近似索引 symbols/references/impact；非 LSP/语义证明，impact 非传递调用图。返回行号、SHA-256、片段及截断/取消状态。";
+        return "按需 Java/Python/JS/TS/SQL 词法近似索引 symbols/references/impact/map；非 LSP/语义证明，impact 非传递调用图。"
+                + "map 按引用热度给出符号图谱（热点文件、热点符号、无人引用的孤儿符号，含 SQL 表/视图），"
+                + "可按 languages 限定；返回行号、SHA-256、片段及截断/取消状态。";
     }
     @Override public JsonObject schema() {
-        return SchemaGenerator.objectSchema(description(), new String[]{"action", "path", "symbol",
+        return SchemaGenerator.objectSchema(description(), new String[]{"action", "path", "symbol", "languages",
                 "max_files", "max_bytes", "max_file_bytes", "max_results", "max_entries"}, new String[]{"action"});
     }
     @Override public ToolResult execute(JsonObject args) throws Exception {
         try {
             String action = text(args, "action");
-            if (!Arrays.asList("symbols", "references", "impact").contains(action))
-                return ToolResult.error("action must be symbols/references/impact");
+            if (!Arrays.asList("symbols", "references", "impact", "map").contains(action))
+                return ToolResult.error("action must be symbols/references/impact/map");
             String symbol = text(args, "symbol");
             if ((!symbol.isEmpty() && (symbol.length() > 256 || !TOKEN.matcher(symbol).matches()))
-                    || (!"symbols".equals(action) && symbol.isEmpty()))
+                    || (!"symbols".equals(action) && !"map".equals(action) && symbol.isEmpty()))
                 return ToolResult.error("symbol must be one literal identifier (required for references/impact)");
             String boundary = workspace.workDir(); // fixed authorization snapshot for this invocation
             Path base = Paths.get(boundary).toRealPath();
@@ -67,6 +69,7 @@ public final class CodeIndexTool implements Tool {
             ToolResult guard = PathsGuard.errorIfOutside(boundary, root);
             if (guard != null) return guard;
             if (!Files.exists(root)) return ToolResult.error("path does not exist: " + root);
+            if ("map".equals(action)) return RepoMap.build(base, logicalBase, boundary, root, args, cancellation);
             final Scan scan = new Scan(base, logicalBase, boundary, action, symbol, args);
             Files.walkFileTree(root, EnumSet.noneOf(FileVisitOption.class), 64, scan);
             return ToolResult.success(scan.output().toString());
@@ -196,7 +199,7 @@ public final class CodeIndexTool implements Tool {
     }
     /** Preserve offsets/newlines while masking common strings and comments. Regex literals and
      * template interpolation are deliberately not parsed (templates are masked in full). */
-    private static String mask(String source,boolean python){
+    static String mask(String source,boolean python){
         char[] c=source.toCharArray();int i=0;
         while(i<c.length){
             int start=i;char ch=c[i];
@@ -218,12 +221,12 @@ public final class CodeIndexTool implements Tool {
         }
         return new String(c);
     }
-    private static String sha256(byte[] bytes){
+    static String sha256(byte[] bytes){
         try{StringBuilder s=new StringBuilder();for(byte b:MessageDigest.getInstance("SHA-256").digest(bytes))s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
         catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
     }
-    private static String text(JsonObject o,String key){return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():"";}
-    private static int limit(JsonObject o,String key,int fallback,int ceiling){
+    static String text(JsonObject o,String key){return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():"";}
+    static int limit(JsonObject o,String key,int fallback,int ceiling){
         String raw=text(o,key);if(raw.isEmpty())return fallback;
         int value=Integer.parseInt(raw);if(value<1)throw new IllegalArgumentException(key+" must be positive");return Math.min(value,ceiling);
     }
