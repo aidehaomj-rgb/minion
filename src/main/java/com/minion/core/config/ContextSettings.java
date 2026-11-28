@@ -12,7 +12,8 @@ public final class ContextSettings {
     public static ContextSettings parse(String window, String percent, String output, String keep) {
         return parse(window,percent,output,keep,"0");
     }
-    /** stable 留空 = 默认（0）：默认 150K 与比例线取小；填了 = 用户按模型指定的自动压缩点 */
+    /** stable 留空 = 默认（0）：默认 150K 与比例线取小；填了 = 用户按模型指定的自动压缩点。
+     *  percent 是模型里存的压缩比例（界面已不直接编辑它），这里只校验合法性 */
     public static ContextSettings parse(String window, String percent, String output, String keep, String stable) {
         try {
             int w=Integer.parseInt(window.trim()), o=Integer.parseInt(output.trim()), k=Integer.parseInt(keep.trim());
@@ -20,18 +21,18 @@ public final class ContextSettings {
             double p=Double.parseDouble(percent.trim());
             if(w<8192) throw new IllegalArgumentException("上下文窗口至少8192 token");
             if(o<256 || o>65536 || o>=w) throw new IllegalArgumentException("单次输出需为256~65536 token，且小于上下文窗口");
-            if(Double.isNaN(p)||Double.isInfinite(p)||p<=0||p>100) throw new IllegalArgumentException("自动压缩阈值需大于0且不超过100（百分比，例如90）");
+            if(Double.isNaN(p)||Double.isInfinite(p)||p<=0||p>100) throw new IllegalArgumentException("模型里存的压缩比例不合法（应为 1～100 的百分比），请到设置里重新保存这个模型");
             if(k<0) throw new IllegalArgumentException("保留近期消息数不能为负数");
-            if(s!=0 && (s<8192 || s>=w)) throw new IllegalArgumentException("自动压缩点请留空（默认150K）或填 8192 到上下文窗口之间的整数");
+            if(s!=0 && (s<ContextManager.MIN_EXPLICIT_TRIGGER || s>=w)) throw new IllegalArgumentException("自动压缩点请留空（默认150K）或填 "+ContextManager.MIN_EXPLICIT_TRIGGER+" 到上下文窗口之间的整数");
             return new ContextSettings(w,o,k,p/100.0,s);
         } catch(NumberFormatException e) {
-            throw new IllegalArgumentException("窗口、输出、消息数和自动压缩点请填写整数（自动压缩点也可留空）；压缩阈值填写百分比，例如90或95");
+            throw new IllegalArgumentException("上下文窗口、单次输出、保留消息数和自动压缩点请填写整数（自动压缩点也可以留空）");
         }
     }
     /** 实际自动压缩线：与运行时同一个算法（见 ContextManager.triggerLine） */
     public int triggerTokens() { return ContextManager.triggerLine(window,ratio,output,stable); }
-    /** 留空 = 用默认（150K 与比例线取小） */
-    public boolean explicit() { return stable>0; }
+    /** 填了有效的自动压缩点（否则按留空处理，与运行时口径一致） */
+    public boolean explicit() { return stable>=ContextManager.MIN_EXPLICIT_TRIGGER; }
     /** 用户填的自动压缩点是否被「窗口 − 输出余量」封顶 */
     public boolean capped() { return explicit() && triggerTokens()<stable; }
 
@@ -41,7 +42,7 @@ public final class ContextSettings {
         return ContextManager.triggerLine(mc.maxContextTokens,mc.compressThreshold,mc.maxOutputTokens,mc.stableContextTokens);
     }
 
-    /** 150000 → "150K"；104857 → "约 105K"；24576 → "约 24.6K"；20050 → "约 20K" */
+    /** 150000 → "150K"；104857 → "约 105K"；24576 → "约 24.6K"；20050 → "约 20.1K" */
     public static String shortTokens(int tokens) {
         if(tokens%1000==0) return (tokens/1000)+"K";
         double k=tokens/1000.0;

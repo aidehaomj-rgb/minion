@@ -102,7 +102,9 @@ public class ModelManagerTest {
         m.update(edited);
         assertEquals(180000,ModelManager.load(dir).current().stableContextTokens);
     }
-    @Test public void legacyFlashAndDeepseekWorksetsMoveTo150kOnlyOnce() throws IOException {
+    /** 旧迁移（v1）把 80K/120K 改成 150K；v2 起「自动压缩点」填多少就是多少，被写进去的 150000 会被当成用户显式填的，
+     *  所以归一为留空（0）——留空的规则与改动前逐个相同。迁移只跑一次，之后用户手动填的值不动。 */
+    @Test public void legacyWorksetsEndUpBlankAndLaterEditsStayUserOwned() throws IOException {
         Path dir=jarDir(); ModelManager m=ModelManager.load(dir);
         ModelConfig deepseek=m.current().copy(); deepseek.stableContextTokens=120000; deepseek.apiKey="keep-existing-key";
         m.update(deepseek);
@@ -118,15 +120,45 @@ public class ModelManagerTest {
         legacy.remove("contextTriggerMigrationVersion");
         Files.write(file,legacy.toString().getBytes(StandardCharsets.UTF_8));
         ModelManager migrated=ModelManager.load(dir);
-        assertEquals(150000,migrated.get(deepseek.displayName).stableContextTokens);
-        assertEquals(150000,migrated.get(flash.displayName).stableContextTokens);
+        assertEquals("v1 的 150K 随 v2 归一为留空",0,migrated.get(deepseek.displayName).stableContextTokens);
+        assertEquals(0,migrated.get(flash.displayName).stableContextTokens);
         assertEquals("keep-existing-key",migrated.get(deepseek.displayName).apiKey);
-        assertEquals(180000,migrated.get(custom.displayName).stableContextTokens);
+        assertEquals("不是 150000 的显式值原样保留",180000,migrated.get(custom.displayName).stableContextTokens);
         assertEquals(80000,migrated.get(unrelated.displayName).stableContextTokens);
 
         ModelConfig laterEdit=migrated.get(flash.displayName).copy(); laterEdit.stableContextTokens=80000;
         migrated.update(laterEdit);
         assertEquals(80000,ModelManager.load(dir).get(flash.displayName).stableContextTokens);
+    }
+
+    /** 已经做过 v1 迁移的 model.json（版本号 1，里面存着 150000）：升级后这些 150000 归一为留空。
+     *  审查指出：128K 窗口的 Qwen3.8-Flash 上它会让压缩线从 104857 晚到 122880，而用户从没填过这个数。 */
+    @Test public void aV1FileWithMigrated150kBecomesBlankSoSmallWindowsKeepTheirOldLine() throws IOException {
+        Path dir=jarDir(); ModelManager m=ModelManager.load(dir);
+        ModelConfig flash=ModelManager.createQwen(); flash.displayName="内网 Qwen3.8 Flash"; flash.modelName="qwen3.8-flash";
+        flash.stableContextTokens=150000; m.add(flash);                          // 窗口 131072：v1 迁移写进去的
+        ModelConfig typed=ModelManager.createDeepseek(); typed.displayName="手填 150K"; typed.stableContextTokens=150000; m.add(typed);
+        ModelConfig other=ModelManager.createDeepseek(); other.displayName="别的值"; other.stableContextTokens=120000; m.add(other);
+        m.update(m.get(m.defaultName()).copy());                                // 落盘，版本号写的是当前值
+        Path file=dir.resolve("model.json");
+        com.google.gson.JsonObject v1=com.google.gson.JsonParser.parseString(
+                new String(Files.readAllBytes(file),StandardCharsets.UTF_8)).getAsJsonObject();
+        v1.addProperty("contextTriggerMigrationVersion",1);                     // 模拟升级前的文件
+        Files.write(file,v1.toString().getBytes(StandardCharsets.UTF_8));
+
+        ModelManager upgraded=ModelManager.load(dir);
+        assertEquals(0,upgraded.get(flash.displayName).stableContextTokens);
+        assertEquals(0,upgraded.get(typed.displayName).stableContextTokens);
+        assertEquals(120000,upgraded.get(other.displayName).stableContextTokens);
+        assertEquals("128K 窗口留空：压缩线回到 104857，而不是显式 150000 时的 122880",
+                104857,com.minion.core.config.ContextSettings.lineOf(upgraded.get(flash.displayName)));
+        com.google.gson.JsonObject saved=com.google.gson.JsonParser.parseString(
+                new String(Files.readAllBytes(file),StandardCharsets.UTF_8)).getAsJsonObject();
+        assertEquals(2,saved.get("contextTriggerMigrationVersion").getAsInt());
+
+        // 迁移只跑一次：之后用户在设置里真的填了 150000（窗口足够大时允许），不会被再次抹掉
+        ModelConfig explicit=upgraded.get(typed.displayName).copy(); explicit.stableContextTokens=150000; upgraded.update(explicit);
+        assertEquals(150000,ModelManager.load(dir).get(typed.displayName).stableContextTokens);
     }
 
     /** 拒绝删除最后一个模型 */

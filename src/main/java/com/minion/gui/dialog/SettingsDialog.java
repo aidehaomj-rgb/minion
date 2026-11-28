@@ -220,10 +220,11 @@ public class SettingsDialog {
         return box;
     }
 
-    /** "80.0" → "80%"，"89.5" → "89.5%"（预览里说明留空时的兜底比例） */
-    private static String percentLabel(String percent) {
-        double p = Double.parseDouble(percent);
-        return (p == Math.rint(p) ? String.valueOf((long) p) : String.valueOf(p)) + "%";
+    /** 模型里存的压缩比例 → 设置页用的百分比文本："80"、"89.5"。按最短十进制表示算，
+     *  不直接拿 ratio * 100 拼字符串（0.56 × 100 会得到 56.00000000000001 这种尾巴） */
+    static String percentText(double ratio) {
+        return new java.math.BigDecimal(Double.toString(ratio)).multiply(java.math.BigDecimal.valueOf(100))
+                .stripTrailingZeros().toPlainString();
     }
 
     /** 模型列表的一行：文字仍是模型名（按名称查找的地方不受影响）；名称右侧是它的自动压缩线（如「压缩 150K」），
@@ -342,7 +343,7 @@ public class SettingsDialog {
         TextField maxCtx = new TextField(mc == null ? "900000" : String.valueOf(mc.maxContextTokens));
         TextField maxOut = new TextField(mc == null ? "8192" : String.valueOf(mc.maxOutputTokens <= 0 ? 8192 : mc.maxOutputTokens));
         // 压缩比例不再是界面项：沿用该模型已存的值（新模型 80%），只在「自动压缩点」留空时参与兜底
-        final String storedPercent = String.valueOf((mc == null ? 0.8 : ContextManager.normalizedThreshold(mc.compressThreshold)) * 100);
+        final String storedPercent = percentText(mc == null ? 0.8 : ContextManager.normalizedThreshold(mc.compressThreshold));
         // 自动压缩点（按模型）：留空 = 默认 150K；填了 = 估算输入达到这个数就压缩。持久化字段仍是 stableContextTokens
         TextField trigger = new TextField(mc == null || mc.stableContextTokens <= 0 ? "" : String.valueOf(mc.stableContextTokens));
         trigger.setPromptText("留空 = 默认 150000");
@@ -372,7 +373,7 @@ public class SettingsDialog {
             try {
                 ContextSettings s = ContextSettings.parse(maxCtx.getText(), storedPercent, maxOut.getText(), keep.getText(), trigger.getText());
                 String why;
-                if (!s.explicit()) why = "（留空：默认 150K 与 窗口 × " + percentLabel(storedPercent) + " 取小）";
+                if (!s.explicit()) why = "（留空：默认 150K 与 窗口 × " + storedPercent + "% 取小）";
                 else if (s.capped()) why = "（你填的 " + s.stable + " 超过 窗口 − 输出余量 = " + thousands(s.triggerTokens()) + "，按它生效）";
                 else why = "";
                 preview.setText("将在约 " + thousands(s.triggerTokens()) + " token 时自动压缩" + why + "。"

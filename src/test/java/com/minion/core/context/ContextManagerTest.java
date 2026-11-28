@@ -57,6 +57,27 @@ public class ContextManagerTest {
         cm.setStableContextTokens(0);
         assertEquals("清空后回到默认规则（比例线 80% × 60000）", 48000, cm.autoCompressAtTokens());
     }
+    /** 审查指出：显式的点在窗口小于 16384 时原来不扣输出余量，会发出 输入 + 输出 > 窗口 的请求 */
+    @Test public void anExplicitTriggerAlwaysLeavesRoomForTheOutputEvenOnTinyWindows() {
+        ContextManager cm=new ContextManager(12000,0.8,50,new FakeLlmClient(),0);
+        cm.setOutputReserveTokens(4096);
+        assertEquals("留空：比例线沿用旧规则（小窗口不扣）", 9600, cm.autoCompressAtTokens());
+        cm.setStableContextTokens(11000);
+        assertEquals("显式：至少扣掉单次输出预算", 7904, cm.autoCompressAtTokens());
+        assertEquals(ContextManager.explicitLine(12000,4096,11000), ContextManager.triggerLine(12000,0.8,4096,11000));
+        cm.setStableContextTokens(8192);
+        assertEquals(7904, cm.autoCompressAtTokens());
+    }
+    @Test public void aValueBelowTheExplicitFloorIsTreatedAsBlankEverywhere() {
+        ContextManager cm=new ContextManager(1000000,0.9,50,new FakeLlmClient(),0);
+        cm.setStableContextTokens(100);                                  // 手改 model.json 写进去的小值
+        assertEquals("运行时按留空处理", 0, cm.configuredStableContextTokens());
+        assertEquals("留空的压缩线", 150000, cm.autoCompressAtTokens());
+        assertEquals("设置页预览与列表显示也按留空处理", cm.autoCompressAtTokens(), ContextManager.triggerLine(1000000,0.9,8192,100));
+        cm.setStableContextTokens(ContextManager.MIN_EXPLICIT_TRIGGER);
+        assertEquals(8192, cm.configuredStableContextTokens());
+        assertEquals(8192, cm.autoCompressAtTokens());
+    }
     @Test public void theFormulaSwitchOnlyShapesTheDefaultLine() {
         ContextManager cm=new ContextManager(131072,0.8,50,new FakeLlmClient(),0);
         cm.setAutocompactFormula(true);

@@ -71,6 +71,23 @@ public class SettingsDialogModelFormFxTest {
         assertTrue(preview(dialog).getText(), preview(dialog).getText().contains("80,000"));
     }
 
+    /** 模型里存的不是 80%：修改别的字段时这个比例要原样保留，预览里的百分比也不能带一串小数尾巴 */
+    @Test public void aStoredRatioOtherThanEightyPercentIsPreservedExactly() throws Exception {
+        ModelConfig mc = ModelManager.createQwen();
+        mc.compressThreshold = 0.56;
+        Dialog<ModelConfig> dialog = form(mc);
+        assertTrue("0.56 × 100 直接拼字符串会得到 56.00000000000001: " + preview(dialog).getText(),
+                preview(dialog).getText().contains("窗口 × 56%"));
+        fx(() -> { trigger(dialog).setText("110000"); return null; });
+        ModelConfig saved = dialog.getResultConverter().call(ButtonType.OK);
+        assertEquals(0.56, saved.compressThreshold, 0.0);
+        assertEquals(110000, saved.stableContextTokens);
+        for (int percent : new int[]{7, 14, 28, 29, 55, 56, 57, 58, 89, 95})
+            assertEquals(percent + "%", percent + "", SettingsDialog.percentText(percent / 100.0));
+        assertEquals("89.5", SettingsDialog.percentText(0.895));
+        assertEquals("100", SettingsDialog.percentText(1.0));
+    }
+
     @Test public void anInvalidTriggerKeepsTheDialogFromSaving() throws Exception {
         Dialog<ModelConfig> dialog = form(null);
         fx(() -> { trigger(dialog).setText("abc"); return null; });

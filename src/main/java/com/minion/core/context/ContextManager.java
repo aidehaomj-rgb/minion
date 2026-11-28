@@ -52,9 +52,8 @@ public class ContextManager {
     private volatile int effectiveMaxContextTokens;
     private volatile double threshold;
     private volatile int outputReserveTokens = 8192;
-    /** 已代入默认值的稳定工作区（自动压缩点的上限）：留空 = 150K；显式填写 = 所填的数 */
-    private volatile int stableContextTokens = DEFAULT_SOFT_TRIGGER_TOKENS;
-    /** 用户按模型填的原始值：0 = 留空（默认 150K 与比例线取小）；≥ 8192 = 显式的自动压缩点（不被百分比提前） */
+    /** 用户按模型填的自动压缩点：0 = 留空（默认 150K 与比例线取小）；≥ {@link #MIN_EXPLICIT_TRIGGER} = 显式指定，
+     *  只受“窗口 − 输出余量”封顶。运行时只存这一个值：传给子 Agent 的也必须是它（已代入默认的 150K 会被当成显式值） */
     private volatile int configuredStableContextTokens;
     /** §5.2 公式制阈值（autocompact.formula，默认 false=150K 现状） */
     private volatile boolean autocompactFormula;
@@ -141,12 +140,12 @@ public class ContextManager {
     public int configuredMaxTokens() { return configuredMaxContextTokens; }
     public void setOutputReserveTokens(int tokens) { outputReserveTokens = tokens > 0 ? tokens : 8192; }
     public int outputReserveTokens() { return outputReserveTokens; }
-    /** 自动压缩点（按模型）：0 = 留空，默认 150K 与比例线取小；≥ 8192 = 显式指定，只受「窗口 − 输出余量」封顶 */
+    /** 自动压缩点算“显式填写”的下限；也是设置页校验的下限（小于它的值一律按留空处理，运行时与预览口径一致） */
+    public static final int MIN_EXPLICIT_TRIGGER = 8192;
+    /** 自动压缩点（按模型）：0 = 留空，默认 150K 与比例线取小；≥ {@link #MIN_EXPLICIT_TRIGGER} = 显式指定，只受「窗口 − 输出余量」封顶 */
     public void setStableContextTokens(int tokens) {
-        configuredStableContextTokens = tokens >= 8192 ? tokens : 0;
-        stableContextTokens = tokens >= 8192 ? tokens : DEFAULT_SOFT_TRIGGER_TOKENS;
+        configuredStableContextTokens = tokens >= MIN_EXPLICIT_TRIGGER ? tokens : 0;
     }
-    public int stableContextTokens() { return stableContextTokens; }
     /** 用户填的原始值（0 = 留空）。子 Agent 运行时要传这个：传已代入默认的 150K 会被当成显式设置 */
     public int configuredStableContextTokens() { return configuredStableContextTokens; }
     public static double normalizedThreshold(double value) {
@@ -175,7 +174,7 @@ public class ContextManager {
     /** 最近一次 compress 是否真正尝试过压缩（供"压缩失败"与"暂无可压缩"文案区分） */
     public boolean lastCompressAttempted() { return lastCompressAttempted; }
 
-    /** 自动压缩阈值（0~1，如 0.8=80% 触发；GUI 悬停"剩余x%自动压缩"计算用） */
+    /** 比例线的比例（0~1，如 0.8 = 窗口的 80%）。自动压缩点留空时才参与；显式填写后只用于给子 Agent 传参 */
     public double threshold() { return threshold; }
     private int taskAnchorTokens;
     private String compressionControl;
@@ -270,12 +269,12 @@ public class ContextManager {
      * §5.2 autocompact.formula=true 时比例线改公式制：窗口 − min(输出上限,20000) − 13000（只在留空时参与）。
      */
     public int autoCompressAtTokens() {
-        if (configuredStableContextTokens > 0)
-            return Math.min(stableContextTokens, headroom(effectiveMaxContextTokens, outputReserveTokens));
+        int stable = configuredStableContextTokens;
+        if (stable >= MIN_EXPLICIT_TRIGGER) return explicitLine(effectiveMaxContextTokens, outputReserveTokens, stable);
         int trigger = autocompactFormula
                 ? Math.max(1, effectiveMaxContextTokens - Math.min(outputReserveTokens, 20000) - 13000)
                 : triggerAtTokens(effectiveMaxContextTokens, threshold, outputReserveTokens);
-        return Math.min(stableContextTokens, trigger);
+        return Math.min(DEFAULT_SOFT_TRIGGER_TOKENS, trigger);
     }
 
     /** §5.2 警告阈值（公式制 = 触发 −20000；legacy = 触发值），供 UI 显示"距自动压缩 %" */
@@ -313,12 +312,18 @@ public class ContextManager {
 
     /**
      * 设置页预览与运行时共用的自动压缩线（不含 autocompact.formula 开关）：
-     * stable > 0 = 用户按模型指定的自动压缩点，只受「窗口 − 输出余量」封顶；
-     * stable = 0 = 留空，默认 150K 与比例线取小。
+     * stable ≥ {@link #MIN_EXPLICIT_TRIGGER} = 用户按模型指定的自动压缩点，只受「窗口 − 输出余量」封顶；
+     * 其余 = 留空，默认 150K 与比例线取小（与设置页的校验口径一致：手改配置里 1～8191 这种值按留空处理）。
      */
     public static int triggerLine(int window, double ratio, int outputTokens, int stable) {
-        return stable > 0 ? Math.min(stable, headroom(window, outputTokens))
+        return stable >= MIN_EXPLICIT_TRIGGER ? explicitLine(window, outputTokens, stable)
                 : Math.min(DEFAULT_SOFT_TRIGGER_TOKENS, triggerAtTokens(window, ratio, outputTokens));
+    }
+
+    /** 显式的自动压缩点：填多少就是多少，只受“窗口 − 输出余量”封顶。显式的点永远给输出留余量
+     *  （比例线在窗口小于 16384 时不扣，那是留给旧规则的；这里不留就会发出 输入 + 输出 > 窗口 的请求） */
+    static int explicitLine(int window, int outputTokens, int stable) {
+        return Math.max(1, Math.min(stable, window - Math.max(256, outputTokens > 0 ? outputTokens : 256)));
     }
 
     /**

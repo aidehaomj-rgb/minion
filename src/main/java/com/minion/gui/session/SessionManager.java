@@ -535,7 +535,7 @@ public class SessionManager {
         h.lastArtifactPath=com.minion.gui.artifact.ArtifactSelection.preferred(s);
         if (missingModel) controller.onWarning("原会话模型「" + previousModel
                 + "」已不存在，已回退到「" + mc.displayName + "」，可在输入框重新选择。");
-        if (restored150k) controller.onWarning("已清除旧版会话学习到的低安全窗口，并将误填的 150K 手动安全上限改为自动；本会话会按 150K 稳定工作区重新尝试。若服务端明确报上下文超限，仍会自动收紧。");
+        if (restored150k) controller.onWarning("已清除旧版会话学习到的低安全窗口，并将误填的 150K 手动安全上限改为自动；本会话按模型设置的自动压缩点重新判断（留空 = 默认 150K）。若服务端明确报上下文超限，仍会自动收紧。");
         AgentLoop loop = new AgentLoop(llm, newRegistry(ctx, s),
                 new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
                         tmpDirOf(h.id).toString(), config.emptyOutputPlaceholder(), projSkills)

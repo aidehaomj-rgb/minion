@@ -64,7 +64,7 @@ public class CoordinatedChildHostTest {
     private void rootedFactory(java.util.function.Function<Path,FakeLlmClient> client){
         loop.setRootedRuntimeFactory((model,id,root)->{assertNull("子模型必须继承，不接受另选模型",model);Workspace w=new Workspace(root==null?workspace.workDir():root);
             ToolRegistry registry=new ToolRegistry();registry.register(new ReadTool(w));registry.register(new WriteTool(w));
-            return new AgentRuntime(client.apply(Paths.get(w.workDir())),"same-model",1000000,.9,8192,150000,registry,w,true);});
+            return new AgentRuntime(client.apply(Paths.get(w.workDir())),"same-model",1000000,.9,8192,0,registry,w,true);});   // 自动压缩点传原始值（0 = 留空），不传已代入默认的 150K
     }
     @Test public void startupIsLazyAndModelOverrideCannotCreateAQueue()throws Exception{
         Path root=tmp.newFolder("lazy").toPath();create(root);assertFalse(Files.exists(root.resolve(".minion/child-coordination")));

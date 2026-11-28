@@ -18,8 +18,10 @@ public class ModelManager {
     private final List<ModelConfig> models = new ArrayList<ModelConfig>();
     private String currentName;
     private String defaultName;
-    /** One-time migration of the old 80K/120K worksets; later user edits stay user-owned. */
+    /** One-time migration of the old 80K/120K worksets; later user edits stay user-owned.
+     *  v1: 80K/120K → 150K; v2 (2026-11-28): 150000 → blank, because a stored 150000 now counts as an explicit value. */
     private int contextTriggerMigrationVersion;
+    private static final int CONTEXT_TRIGGER_MIGRATION = 2;
 
     private ModelManager(Path file) { this.file = file; }
 
@@ -60,19 +62,25 @@ public class ModelManager {
             m.models.add(createDeepseek());
             m.models.add(createQwen());
             m.currentName = m.models.get(0).displayName;
-            m.contextTriggerMigrationVersion = 1;
+            m.contextTriggerMigrationVersion = CONTEXT_TRIGGER_MIGRATION;
             m.save();
         }
         // 回退检查：current 指向不存在的模型时取第一个（列表已保证非空且无 null）
         if (m.get(m.currentName) == null) m.currentName = m.models.get(0).displayName;
         if (m.get(m.defaultName) == null) m.defaultName = m.currentName;
-        if (loaded && m.contextTriggerMigrationVersion < 1) {
+        if (loaded && m.contextTriggerMigrationVersion < CONTEXT_TRIGGER_MIGRATION) {
             for (ModelConfig c : m.models) {
-                if (usesRequested150kTrigger(c)
+                // 第一次（v1）：把旧配置里的 80K/120K 工作区一次性改成当时的 150K 目标
+                if (m.contextTriggerMigrationVersion < 1 && usesRequested150kTrigger(c)
                         && (c.stableContextTokens == 80000 || c.stableContextTokens == 120000))
                     c.stableContextTokens = 150000;
+                // 第二次（v2，2026-11-28）：「自动压缩点」改成用户填多少就是多少之后，这些被写进去的 150000 会被当成
+                // “用户显式填了 150000”——窗口不到 187K 的模型上压缩线会比以前晚（128K 窗口：104857 → 122880），
+                // 而用户其实从没填过这个数。留空（0）的规则与改动前逐个相同，所以把恰好是 150000 的条目归一为留空；
+                // 窗口不大于 150000 的条目在设置页也会因为 150000 ≥ 窗口而打不开保存。
+                if (c.stableContextTokens == 150000) c.stableContextTokens = 0;
             }
-            m.contextTriggerMigrationVersion = 1;
+            m.contextTriggerMigrationVersion = CONTEXT_TRIGGER_MIGRATION;
             m.save();
         }
         return m;

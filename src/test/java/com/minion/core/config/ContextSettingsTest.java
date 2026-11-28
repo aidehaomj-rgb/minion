@@ -41,6 +41,14 @@ public class ContextSettingsTest {
         ContextSettings capped=ContextSettings.parse("131072","80","8192","50","128000");
         assertTrue("小于窗口、但超过 窗口 − 输出余量 = 122880：按 122880 生效", capped.capped());
         assertEquals(122880,capped.triggerTokens());
+        // 显式的点在很小的窗口上也给输出留余量（输入 11000 + 输出 4096 > 窗口 12000 的请求发不出去）
+        ContextSettings tiny=ContextSettings.parse("12000","80","4096","10","11000");
+        assertTrue(tiny.explicit()); assertTrue(tiny.capped()); assertEquals(7904,tiny.triggerTokens());
+        // 手改配置里低于下限的小值：表单把它拦下让用户改；列表与预览用的算法则按留空处理，和运行时一致
+        try { ContextSettings.parse("1000000","90","8192","50","100"); fail("低于下限的值由表单拦下"); }
+        catch (IllegalArgumentException expected) { assertNotNull(expected.getMessage()); }
+        ModelConfig handEdited=ModelManager.createDeepseek(); handEdited.stableContextTokens=100;
+        assertEquals(150000,ContextSettings.lineOf(handEdited));
     }
     @Test public void theModelListCanShowEachModelsLine() {
         ModelConfig flash=ModelManager.createDeepseek();   // 窗口 900K、留空
