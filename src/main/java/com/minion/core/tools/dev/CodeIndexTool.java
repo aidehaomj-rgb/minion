@@ -24,11 +24,12 @@ public final class CodeIndexTool implements Tool {
             "__pycache__", ".idea", ".gradle", "build", "dist", ".next", "vendor"));
     private static final String ID = "[\\p{L}_$][\\p{L}\\p{N}_$]*";
     static final Pattern TOKEN = Pattern.compile(ID);
-    static final Pattern DECL = Pattern.compile("\\b(?:class|interface|enum|record|def|function|type|namespace)\\s+(" + ID + ")");
-    private static final Pattern ASSIGN = Pattern.compile("(?m)^\\s*(" + ID + ")\\s*(?::[^=\\n]{1,100})?=(?!=)");
-    private static final Pattern JAVA_FIELD = Pattern.compile("(?m)^\\s*(?:(?:public|private|protected|static|final|volatile|transient)\\s+)*(?!return\\b|throw\\b|package\\b|import\\b)" + ID + "(?:<[^;{}\\n]{1,100}>)?(?:\\[\\])?\\s+(" + ID + ")\\s*(?:=|;)");
+    /** class extends X / export default class extends X：extends 不是名字；import type Foo：Foo 是引入的，不是本文件定义的。 */
+    static final Pattern DECL = Pattern.compile("(?<!\\bimport\\s{1,32})\\b(?:class|interface|enum|record|def|function|type|namespace)\\s+(?!extends\\b)(" + ID + ")");
+    private static final Pattern ASSIGN = Pattern.compile("(?m)^[ \t]*(" + ID + ")\\s*(?::[^=\\n]{1,100})?=(?!=)");
+    private static final Pattern JAVA_FIELD = Pattern.compile("(?m)^[ \t]*(?:(?:public|private|protected|static|final|volatile|transient)\\s+)*(?!return\\b|throw\\b|package\\b|import\\b)" + ID + "(?:<[^;{}\\n]{1,100}>)?(?:\\[\\])?\\s+(" + ID + ")\\s*(?:=|;)");
     private static final Pattern VAR = Pattern.compile("\\b(?:const|let|var)\\s+(" + ID + ")");
-    private static final Pattern JAVA_METHOD = Pattern.compile("(?:^|[;{}])\\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\\s+)*(?:" + ID + "(?:\\[\\])?(?:<[^;{}\\n]{1,120}>)?\\s+)(" + ID + ")\\s*\\([^;{}]*\\)\\s*(?:throws\\s+[^;{}]+)?[;{]", Pattern.MULTILINE);
+    private static final Pattern JAVA_METHOD = Pattern.compile("(?:^[ \t]*|[;{}][ \t\r\n]{0,80})(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\\s+)*(?:" + ID + "(?:\\[\\])?(?:<[^;{}\\n]{1,120}>)?\\s+)(" + ID + ")\\s*\\([^;{}]*\\)\\s*(?:throws\\s+[^;{}]+)?[;{]", Pattern.MULTILINE);
 
     public CodeIndexTool(Workspace workspace) { this(workspace, () -> false); }
     public CodeIndexTool(Workspace workspace, BooleanSupplier cancellation) {
@@ -40,9 +41,9 @@ public final class CodeIndexTool implements Tool {
     @Override public boolean isReadOnly(com.google.gson.JsonObject args) { return true; }
     @Override public boolean isConcurrencySafe(com.google.gson.JsonObject args) { return true; }
     @Override public String description() {
-        return "按需 Java/Python/JS/TS/SQL 词法近似索引 symbols/references/impact/map；非 LSP/语义证明，impact 非传递调用图。"
-                + "map 按引用热度给出符号图谱（热点文件、热点符号、无人引用的孤儿符号，含 SQL 表/视图），"
-                + "可按 languages 限定；返回行号、SHA-256、片段及截断/取消状态。";
+        return "按需 Java/Python/JS/TS 词法近似索引（非 LSP/语义证明）：symbols/references/impact 返回行号、SHA-256 与片段；"
+                + "map 另按引用热度给出符号图谱（热点文件、热点符号、孤儿符号；支持 SQL 与 languages 限定）。"
+                + "impact 非传递调用图；max_entries 在 map 里是榜单长度，在其余动作里是访问条目上限。";
     }
     @Override public JsonObject schema() {
         return SchemaGenerator.objectSchema(description(), new String[]{"action", "path", "symbol", "languages",
@@ -141,6 +142,7 @@ public final class CodeIndexTool implements Tool {
                     if(stop())return FileVisitResult.TERMINATE;
                     int remaining=Math.min(maxFileBytes-out.size(),maxBytes-bytes);
                     if(remaining==0){
+                        if(in.read()<0)break; // exactly at the limit: nothing more to read, not truncated
                         cut(bytes>=maxBytes?"max_bytes":"max_file_bytes");skipped++;return FileVisitResult.CONTINUE;
                     }
                     n=in.read(buffer,0,Math.min(buffer.length,remaining));if(n<0)break;
@@ -150,7 +152,7 @@ public final class CodeIndexTool implements Tool {
             byte[] data=out.toByteArray();
             for(byte b:data)if(b==0){skipped++;return FileVisitResult.CONTINUE;}
             String source=new String(data,StandardCharsets.UTF_8);
-            String code=mask(source,name.endsWith(".py"));
+            String code=mask(source,name.endsWith(".py"),false);
             Map<Integer,String> definitions=new HashMap<Integer,String>();
             definitions(code,DECL,definitions); definitions(code,VAR,definitions);
             if(name.endsWith(".java")){definitions(code,JAVA_METHOD,definitions);definitions(code,JAVA_FIELD,definitions);}
@@ -198,17 +200,20 @@ public final class CodeIndexTool implements Tool {
         Matcher m=pattern.matcher(code);while(m.find())out.put(m.start(1),m.group(1));
     }
     /** Preserve offsets/newlines while masking common strings and comments. Regex literals and
-     * template interpolation are deliberately not parsed (templates are masked in full). */
-    static String mask(String source,boolean python){
+     * template interpolation are deliberately not parsed (templates are masked in full).
+     * sql=true 时按 SQL 方言：-- / # 行注释、块注释、引号里的内容一律清空（行注释里的撇号不能当成字符串开头）。 */
+    static String mask(String source,boolean python,boolean sql){
         char[] c=source.toCharArray();int i=0;
         while(i<c.length){
-            int start=i;char ch=c[i];
-            if((python&&ch=='#')||(!python&&ch=='/'&&i+1<c.length&&c[i+1]=='/')){
+            int start=i;char ch=c[i],next=i+1<c.length?c[i+1]:0;
+            boolean line=(python||sql)&&ch=='#'||!python&&!sql&&ch=='/'&&next=='/'||sql&&ch=='-'&&next=='-';
+            boolean quote=ch=='\''||ch=='"'||!python&&ch=='`';
+            if(line){
                 while(i<c.length&&c[i]!='\n')i++;
-            }else if(!python&&ch=='/'&&i+1<c.length&&c[i+1]=='*'){
+            }else if(!python&&ch=='/'&&next=='*'){
                 i+=2;while(i+1<c.length&&!(c[i]=='*'&&c[i+1]=='/'))i++;
                 i=Math.min(c.length,i+2);
-            }else if(ch=='\''||ch=='"'||(!python&&ch=='`')){
+            }else if(quote){
                 boolean triple=python&&i+2<c.length&&c[i+1]==ch&&c[i+2]==ch;
                 i+=triple?3:1;
                 while(i<c.length){
@@ -221,8 +226,10 @@ public final class CodeIndexTool implements Tool {
         }
         return new String(c);
     }
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
     static String sha256(byte[] bytes){
-        try{StringBuilder s=new StringBuilder();for(byte b:MessageDigest.getInstance("SHA-256").digest(bytes))s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
+        try{byte[] d=MessageDigest.getInstance("SHA-256").digest(bytes);char[] hex=new char[d.length*2];
+            for(int i=0;i<d.length;i++){hex[2*i]=HEX[(d[i]&255)>>4];hex[2*i+1]=HEX[d[i]&15];}return new String(hex);}
         catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
     }
     static String text(JsonObject o,String key){return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():"";}

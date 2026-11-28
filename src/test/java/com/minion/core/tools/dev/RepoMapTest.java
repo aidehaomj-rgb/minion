@@ -76,25 +76,28 @@ public class RepoMapTest {
                 + "    public static final int MAX = 9;\n"
                 + "    private final String name = \"x\";\n"
                 + "    public int work(String input) {\n"
+                + "        helper();\n"
+                + "        Service copy = this;\n"
                 + "        StringBuilder out = new StringBuilder();\n"
                 + "        final String local = input.trim();\n"
                 + "        for (int i = 0; i < MAX; i++) out.append(local);\n"
                 + "        return out.length();\n"
                 + "    }\n"
-                + "    void helper() { }\n"                       // 包内可见、无修饰符：不算（词法上分不清与局部的区别）
+                + "    void helper() { work(null); }\n"           // 包内可见、无修饰符：顶层类型里只可能是成员 → 算方法
                 + "}\n");
         JsonObject map = run(args());
         assertEquals("field", symbol(map, "MAX").get("kind").getAsString());
         assertEquals("method", symbol(map, "work").get("kind").getAsString());
         assertEquals("class", symbol(map, "Service").get("kind").getAsString());
-        for (String local : new String[] {"out", "local", "input", "i", "for", "helper", "StringBuilder", "String"})
+        assertEquals("method", symbol(map, "helper").get("kind").getAsString());
+        for (String local : new String[] {"out", "local", "input", "i", "for", "copy", "StringBuilder", "String"})
             assertNull("不是对外骨架：" + local, symbol(map, local));
         assertTrue(symbol(map, "name") == null || symbol(map, "name").get("kind").getAsString().equals("field"));
     }
 
     @Test public void pythonAndExportsContributeDefinitions() throws Exception {
-        write("a.py", "class Worker:\n    def work(self):\n        return 1\n\nlocal_variable = 3\n");
-        write("b.js", "export function launch() {}\nfunction hidden() {}\nconst inner = () => launch();\n");
+        write("a.py", "class Worker:\n    def work(self):\n        return 1\n    def run(self):\n        return self.work()\n\n\nw = Worker()\nlocal_variable = 3\n");
+        write("b.js", "export function launch() {}\nfunction hidden() { launch(); }\nconst inner = () => hidden();\n");
         JsonObject map = run(args());
         assertEquals("class", symbol(map, "Worker").get("kind").getAsString());
         assertEquals("def", symbol(map, "work").get("kind").getAsString());
@@ -108,21 +111,29 @@ public class RepoMapTest {
         write("a.js", "function launch() {}\n// launch()\nconst s = 'launch()'; /* launch */\n");
         write("b.js", "// launch was mentioned here only in a comment\n");
         JsonObject map = run(args());
-        assertEquals("注释和字符串里的提及不算入度", 0, symbol(map, "launch").get("refs").getAsInt());
+        assertNull("注释和字符串里的提及不算入度：launch 没有入度，不进热点（热点只列入度大于 0 的）", symbol(map, "launch"));
         JsonObject orphans = map.getAsJsonObject("orphans");
         assertEquals(1, orphans.get("count").getAsInt());
         assertEquals("launch", orphans.getAsJsonArray("sample").get(0).getAsString());
     }
 
     @Test public void sqlTablesAndViewsAreSymbolsWithCaseInsensitiveReferences() throws Exception {
-        write("db/schema.sql", "CREATE TABLE IF NOT EXISTS t_order (\n  id BIGINT PRIMARY KEY\n);\nCREATE VIEW v_daily AS SELECT id FROM t_order; -- t_order in a comment\n");
-        write("db/report.sql", "SELECT o.id FROM T_ORDER o JOIN v_daily v ON v.id = o.id;\nUPDATE t_order SET id = 1;\n");
+        write("db/schema.sql", "CREATE TABLE dbo.t_order (\n  id BIGINT PRIMARY KEY\n);\n"
+                + "-- Bob's note: v_daily depends on t_order\n"
+                + "CREATE VIEW v_daily AS SELECT id FROM t_order; --t_order in a comment\n"
+                + "/* TODO drop t_order later */\n"
+                + "CREATE TABLE b_tab (id INT); -- b_tab feeds the report\n"
+                + "CREATE TABLE 订单明细 (id INT);\n");
+        write("db/report.sql", "SELECT o.id FROM T_ORDER o JOIN v_daily v ON v.id = o.id;\nUPDATE t_order SET id = 1;\n"
+                + "SELECT id FROM b_tab;\nSELECT * FROM 订单明细;\n");
         JsonObject map = run(args());
         assertEquals("table", symbol(map, "t_order").get("kind").getAsString());
         assertEquals("view", symbol(map, "v_daily").get("kind").getAsString());
-        assertTrue("大小写不敏感：T_ORDER 也算", symbol(map, "t_order").get("refs").getAsInt() >= 3);
-        assertTrue(symbol(map, "v_daily").get("refs").getAsInt() >= 1);
+        assertEquals("大小写不敏感；行注释（带撇号的、不带空格的）与块注释里的提及都不算", 3, symbol(map, "t_order").get("refs").getAsInt());
+        assertEquals(1, symbol(map, "v_daily").get("refs").getAsInt());
         assertEquals("db/schema.sql", symbol(map, "t_order").get("file").getAsString());
+        assertEquals("注释里的撇号不能把后面的建表语句吞掉", "table", symbol(map, "b_tab").get("kind").getAsString());
+        assertEquals("中文表名也认", "table", symbol(map, "订单明细").get("kind").getAsString());
     }
 
     @Test public void languagesFilterAndNoiseNames() throws Exception {
@@ -190,5 +201,64 @@ public class RepoMapTest {
         assertFalse(map.get("complete").getAsBoolean());
         JsonObject wrong = args(); wrong.addProperty("action", "graph");
         assertFalse(new CodeIndexTool(new Workspace(tmp.getRoot().getAbsolutePath())).execute(wrong).ok);
+    }
+
+    @Test public void unmodifiedMembersOfTopLevelTypesCountAsSkeletonButLocalsNeverDo() throws Exception {
+        write("svc/Bare.java", "public class Bare {\n"
+                + "    final int LIMIT = 1;\n"                       // 类级常量：算字段（方法体里的 final 局部常量才是局部变量）
+                + "    static final String NAME = \"x\";\n"
+                + "    int count;\n"
+                + "    void help() { count++; String tag = label(); }\n"
+                + "    public @Nullable String label() { return null; }\n"
+                + "    public Runnable task() {\n"
+                + "        return () -> { final int local = LIMIT; count += local; };\n"
+                + "    }\n"
+                + "    Bare() { help(); task(); }\n"
+                + "    enum Color { RED, GREEN, BLUE; }\n"
+                + "}\n");
+        JsonObject map = run(args());
+        assertEquals("field", symbol(map, "LIMIT").get("kind").getAsString());
+        assertEquals("field", symbol(map, "count").get("kind").getAsString());
+        assertEquals("method", symbol(map, "help").get("kind").getAsString());
+        assertEquals("修饰符与返回类型之间带注解的方法也算", "method", symbol(map, "label").get("kind").getAsString());
+        assertEquals("方法", "method", symbol(map, "task").get("kind").getAsString());
+        assertEquals("构造函数与类型同名：不重复计一个定义（否则 Bare 的入度被抵消成 0）", "class", symbol(map, "Bare").get("kind").getAsString());
+        for (String local : new String[] {"local", "tag", "RED", "GREEN", "BLUE"})
+            assertNull("方法体 / lambda 里的局部变量、枚举常量列表不算：" + local, symbol(map, local));
+        assertNull("没人引用的符号不进热点", symbol(map, "NAME"));
+    }
+
+    @Test public void namelessDefaultExportsDoNotInventASymbolCalledExtends() throws Exception {
+        write("c.ts", "class Base {}\nexport default class extends Base {}\n");
+        write("d.ts", "interface Alpha extends B {}\nlet current: Alpha;\nclass Unused {}\n");
+        JsonObject map = run(args());
+        assertNull("class extends 里的 extends 不是名字", symbol(map, "extends"));
+        assertEquals("class", symbol(map, "Base").get("kind").getAsString());
+        assertEquals("interface", symbol(map, "Alpha").get("kind").getAsString());
+        assertTrue("没入度的符号不进热点、记在孤儿里", map.getAsJsonObject("orphans").getAsJsonArray("sample").toString().contains("\"Unused\""));
+    }
+
+    @Test public void aNestedClassDoesNotInheritTheInboundReferencesOfItsTopLevelNamesake() throws Exception {
+        write("core/Message.java", "public class Message { }\n");
+        write("bus/Bus.java", "public class Bus { public static class Message { } public Message take(Message m) { return m; } }\n");
+        write("web/Api.java", "public class Api { public Message handle(Message request) { return request; } }\n");
+        JsonObject map = run(args());
+        List<String> files = strings(map.get("hot_files"), "file");
+        assertEquals("Message 的入度只记给 Message.java，不记给定义了同名嵌套类的 Bus", "core/Message.java", files.get(0));
+        assertEquals("bus/Bus.java", files.get(1));
+        assertEquals("web/Api.java", files.get(2));
+    }
+
+    @Test public void aFileExactlyAtTheByteLimitIsNotTreatedAsTruncated() throws Exception {
+        StringBuilder big = new StringBuilder("public class Big {\n    public void go() { }\n}\n");
+        Path file = write("Big.java", big.toString());
+        JsonObject args = args(); args.addProperty("max_file_bytes", Files.size(file));
+        JsonObject map = run(args);
+        assertEquals(1, map.get("files_scanned").getAsInt());
+        assertFalse(map.get("truncated").getAsBoolean());
+        JsonObject bigger = args(); bigger.addProperty("max_file_bytes", Files.size(file) - 1);
+        JsonObject cut = run(bigger);
+        assertEquals(0, cut.get("files_scanned").getAsInt());
+        assertTrue(cut.get("reasons").toString().contains("max_file_bytes"));
     }
 }
