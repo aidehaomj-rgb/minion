@@ -18,16 +18,22 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** 抓取 URL 并转为纯文本（HTML 剥离）。 */
+/** 抓取 URL 并转为纯文本：剥离脚本/样式/标签，保留正文与链接。
+ *  2026-11-29 重做读取与剥离：以前只读前 40KB 原始 HTML 再用正则剥标签——现代网页光头部脚本就几十到几百 KB，
+ *  正文和搜索结果根本读不到，给模型的是半截脚本；模型只能自己 curl 下来用 sed/grep 抠字（实测 58 轮、9 分钟）。 */
 public class WebFetchTool implements Tool {
 
     /** 输出文本上限（字符） */
     private static final int MAX_TEXT = 20000;
-    /** 原始 HTML 累计读取上限（字节）：读到该量即停止，防止超大响应耗尽内存 */
-    private static final int READ_LIMIT = MAX_TEXT * 2;
+    /** 原始 HTML 读取上限（字节） */
+    private static final int READ_LIMIT = 4 * 1024 * 1024;
     /** Content-Length 超过该阈值（字节）直接拒绝，避免无谓下载 */
-    private static final long CONTENT_LENGTH_LIMIT = MAX_TEXT * 10L;
+    private static final long CONTENT_LENGTH_LIMIT = READ_LIMIT;
+    /** 读取响应体的总时限（毫秒）：慢速站点到点即停，用手上已有的部分 */
+    private static final long READ_DEADLINE_MILLIS = 20_000;
     private static final int READ_CHUNK = 8192;
+    /** 正文收集到这个量就不再往后扫（最后仍按 MAX_TEXT 截断） */
+    private static final int SCAN_LIMIT = MAX_TEXT * 2;
     /** charset 探测段长度(字节):只扫 HTML 头部声明 */
     private static final int CHARSET_PROBE_BYTES = 2048;
     /** meta charset / http-equiv 声明正则 */
@@ -35,6 +41,9 @@ public class WebFetchTool implements Tool {
             "<meta[^>]+charset\\s*=\\s*[\"']?([\\w-]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern HTTP_EQUIV_CHARSET = Pattern.compile(
             "content\\s*=\\s*[\"'][^\"']*charset\\s*=\\s*([\\w-]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HEADER_CHARSET = Pattern.compile(
+            "charset\\s*=\\s*[\"']?([\\w-]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TITLE = Pattern.compile("(?is)<title[^>]*>(.*?)</title>");
 
     private final OkHttpClient http = new OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -73,7 +82,7 @@ public class WebFetchTool implements Tool {
     public String name() { return "WebFetch"; }
 
     @Override
-    public String description() { return "抓取网页并转为纯文本摘要"; }
+    public String description() { return "抓取网页并转为纯文本（已去掉脚本样式，保留正文和链接；读新闻、搜索结果页、文档页用它，不必再用 curl 抓 HTML 自己解析）"; }
 
     @Override
     public JsonObject schema() {
@@ -110,10 +119,10 @@ public class WebFetchTool implements Tool {
             }
             RawBody raw = readBody(response);
             Charset cs = detectCharset(contentType, raw.bytes);
-            String text = stripHtml(new String(raw.bytes, cs));
+            // 相对链接按最终地址（跟随重定向之后）补全
+            String text = stripHtml(new String(raw.bytes, cs), response.request().url().toString());
             if (text.length() > MAX_TEXT || raw.cut) {
-                text = text.substring(0, Math.min(MAX_TEXT, text.length()))
-                        + "\n... 内容过长已截断";
+                text = clip(text, MAX_TEXT) + "\n... 内容过长已截断";
             }
             return ToolResult.success(text);
         } catch (SecurityException denied) {
@@ -123,6 +132,14 @@ public class WebFetchTool implements Tool {
             if (msg == null) msg = e.getClass().getSimpleName();
             return ToolResult.error("抓取失败: " + msg);
         }
+    }
+
+    /** 截到上限；不在代理对（生僻字）中间切开 */
+    private static String clip(String text, int max) {
+        if (text.length() <= max) return text;
+        int end = max;
+        if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
+        return text.substring(0, end);
     }
 
     /** 逐跳跟随重定向（≤MAX_REDIRECTS），每跳 Location 过 hopAllowed；违规抛 SecurityException */
@@ -147,18 +164,20 @@ public class WebFetchTool implements Tool {
         return null;   // 超跳数
     }
 
-    /** 分块读取响应体，累计至 READ_LIMIT 即止，避免整段缓冲（关闭 source 即释放连接） */
+    /** 分块读取响应体：累计到 READ_LIMIT 或超过总时限即停（关闭 source 即释放连接） */
     private static RawBody readBody(Response response) throws IOException {
         BufferedSource source = response.body().source();
-        ByteArrayOutputStream out = new ByteArrayOutputStream(READ_LIMIT);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(256 * 1024);
         byte[] chunk = new byte[READ_CHUNK];
-        int n;
+        long deadline = System.nanoTime() + READ_DEADLINE_MILLIS * 1_000_000L;
+        boolean complete = false;
         while (out.size() < READ_LIMIT) {
-            n = source.read(chunk, 0, chunk.length);
-            if (n == -1) break;
+            int n = source.read(chunk, 0, Math.min(chunk.length, READ_LIMIT - out.size()));
+            if (n == -1) { complete = true; break; }
             out.write(chunk, 0, n);
+            if (System.nanoTime() > deadline) break;
         }
-        return new RawBody(out.toByteArray(), out.size() >= READ_LIMIT);
+        return new RawBody(out.toByteArray(), !complete);
     }
 
     /**
@@ -182,8 +201,7 @@ public class WebFetchTool implements Tool {
 
     private static String charsetFromHeader(String contentType) {
         if (contentType == null) return null;
-        Matcher m = Pattern.compile("charset\\s*=\\s*[\"']?([\\w-]+)", Pattern.CASE_INSENSITIVE)
-                .matcher(contentType);
+        Matcher m = HEADER_CHARSET.matcher(contentType);
         return m.find() ? m.group(1) : null;
     }
 
@@ -228,19 +246,16 @@ public class WebFetchTool implements Tool {
         }
     }
 
-    /** 剥离 script/style/标签，压缩空白 */
-    static String stripHtml(String html) {
-        String s = html.replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ");
-        s = s.replaceAll("(?is)<br\\s*/?>", "\n");
-        s = s.replaceAll("(?is)</p>|</h[1-6]>|</li>|</tr>", "\n");
-        s = s.replaceAll("(?s)<[^>]+>", " ");
-        s = s.replaceAll("&nbsp;", " ").replaceAll("&amp;", "&")
-             .replaceAll("&lt;", "<").replaceAll("&gt;", ">")
-             .replaceAll("&quot;", "\"");
+    /** 剥离 script/style/注释/标签，压缩空白（不补全链接的旧入口，单页剥离用） */
+    static String stripHtml(String html) { return stripHtml(html, null); }
+
+    /** 剥离 script/style/注释/标签，压缩空白；<a href> 输出成 [文字](地址)，相对地址按 baseUrl 补全 */
+    static String stripHtml(String html, String baseUrl) {
+        if (html == null || html.isEmpty()) return "";
         String title = "";
-        Matcher m = Pattern.compile("(?is)<title[^>]*>(.*?)</title>").matcher(html);
-        if (m.find()) title = m.group(1).trim();
-        String body = s.replaceAll("[ \\t]+", " ").replaceAll("\\n\\s*\\n+", "\n").trim();
+        Matcher m = TITLE.matcher(html);
+        if (m.find()) title = HtmlText.decodeEntities(m.group(1)).trim();
+        String body = new HtmlText(html, baseUrl, SCAN_LIMIT).text();
         return title.isEmpty() ? body : "标题: " + title + "\n\n" + body;
     }
 

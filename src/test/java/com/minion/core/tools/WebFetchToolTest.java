@@ -145,4 +145,30 @@ public class WebFetchToolTest {
         ToolResult r = tool.execute(args("{\"url\":\"" + server.url("/").toString() + "\"}"));
         assertTrue(r.output, r.output.contains("正常内容"));
     }
+
+    /** 2026-11-29 用户实测：200KB 以上、头部脚本占大半的页面。旧实现 Content-Length>200KB 直接拒绝，或只读前 40KB
+     *  得到半截脚本；现在整页读完，正文和链接都在 */
+    @Test
+    public void bigPageWithHeadScripts_isReadable() throws Exception {
+        StringBuilder sb = new StringBuilder("<html><head><title>资讯列表</title>");
+        for (int i = 0; i < 8000; i++) sb.append("<script>var a").append(i).append("=1;</script>");
+        sb.append("</head><body><h3><a href=\"/news/7\">黄埔山姆提前封顶</a></h3><p>摘要：提前两个月封顶。</p></body></html>");
+        server.enqueue(new MockResponse().setBody(sb.toString()).addHeader("Content-Type", "text/html; charset=utf-8"));
+        ToolResult r = tool.execute(args("{\"url\":\"" + server.url("/list").toString() + "\"}"));
+        assertTrue(r.output, r.ok);
+        assertFalse(r.output.contains("内容过长已截断"));
+        assertTrue(r.output, r.output.contains("[黄埔山姆提前封顶](" + server.url("/news/7") + ")\n摘要：提前两个月封顶。"));
+        assertFalse(r.output, r.output.contains("var a"));
+    }
+
+    /** 相对链接按跟随重定向之后的最终地址补全 */
+    @Test
+    public void relativeLinksUseTheAddressAfterRedirects() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(302).addHeader("Location", "/final/page.html"));
+        server.enqueue(new MockResponse().setBody("<html><body><a href=\"other.html\">其它</a></body></html>")
+                .addHeader("Content-Type", "text/html"));
+        ToolResult r = tool.execute(args("{\"url\":\"" + server.url("/start").toString() + "\"}"));
+        assertTrue(r.output, r.ok);
+        assertTrue(r.output, r.output.contains("[其它](" + server.url("/final/other.html") + ")"));
+    }
 }
