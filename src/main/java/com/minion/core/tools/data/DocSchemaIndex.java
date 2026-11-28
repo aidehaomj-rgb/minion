@@ -4,6 +4,7 @@ import com.minion.core.diagnostics.DiagnosticLog;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileVisitOption;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -43,6 +44,8 @@ public final class DocSchemaIndex {
     private static final int SUMMARY_ENTRIES = 6, MAX_VISITED = 100000, MAX_FOUND = MAX_DOCS * 10, MAX_DEPTH = 8;
     private static final long PREWARM_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(30), PER_DOC_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final long SUMMARY_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(20), WARM_FRESH_NANOS = TimeUnit.MINUTES.toNanos(10);
+    /** 临时文件放了这么久还没改名落盘，就是上次写缓存时崩溃留下的（正常写入只占几毫秒） */
+    private static final long STALE_TEMP_MILLIS = TimeUnit.MINUTES.toMillis(10);
     private static final String VERSION = "#minion-doc-schema 1", END = "#end";
     private static final Set<String> SKIP = new HashSet<String>(Arrays.asList(
             ".git", ".minion", "node_modules", "venv", ".venv", "env", "__pycache__", ".idea", ".gradle", "build", "dist", "target", ".next", "vendor"));
@@ -138,7 +141,7 @@ public final class DocSchemaIndex {
 
     private static void warm(Path root, Path cacheDir) {
         long deadline = System.nanoTime() + PREWARM_BUDGET_NANOS;
-        int done = 0;
+        int done = 0, slow = 0, broken = 0;
         try {
             if (!Files.isDirectory(root) && !Files.isRegularFile(root)) return;
             List<Path> docs = Files.isRegularFile(root) ? Collections.singletonList(root) : collect(root).docs;
@@ -150,10 +153,12 @@ public final class DocSchemaIndex {
                     FutureTask<DocSchemaReader.Outline> one = new FutureTask<DocSchemaReader.Outline>(() -> DocSchemaReader.read(doc));
                     WORKERS.execute(one);
                     try { store(target, encode(one.get(PER_DOC_NANOS, TimeUnit.MILLISECONDS))); done++; }
-                    catch (TimeoutException tooSlow) { /* 解析库不理会中断：让它在工作线程上跑完，调度不等它 */ }
-                } catch (Exception perDocument) { /* 文件刚被删掉或改坏：跳过这一份，继续下一份 */ }
+                    catch (TimeoutException tooSlow) { slow++; /* 解析库不理会中断：让它在工作线程上跑完，调度不等它 */ }
+                } catch (Exception perDocument) { broken++; /* 文件刚被删掉或改坏：跳过这一份，继续下一份 */ }
             }
-            DiagnosticLog.info("doc-schema", "预热 " + done + " 份文档结构: " + root);
+            // 汇总一行而不是逐份记：预热失败不影响使用，但“为什么没预热上”要能从日志里看出来
+            DiagnosticLog.info("doc-schema", "预热 " + done + " 份文档结构: " + root
+                    + (slow + broken == 0 ? "" : "（" + slow + " 份解析超时跳过，" + broken + " 份读不了）"));
         } catch (Exception e) {
             DiagnosticLog.warn("doc-schema", "文档结构预热失败（不影响使用）: " + e.getMessage());
         } finally {
@@ -306,14 +311,21 @@ public final class DocSchemaIndex {
         try { evict(target.getParent()); } catch (IOException | RuntimeException ignored) { }
     }
 
-    /** 清掉上次写缓存时崩溃留下的临时文件；条目超过上限时删最久未使用的。 */
+    /** 清掉上次写缓存时崩溃留下的临时文件（只清放了很久的：别的线程可能正在写）；条目超过上限时删最久未使用的。 */
     static void evict(Path cacheDir) throws IOException {
         List<Path> stale = new ArrayList<Path>(), files = new ArrayList<Path>();
         Map<Path, Long> times = new java.util.HashMap<Path, Long>();
-        for (Path p : Files.newDirectoryStream(cacheDir)) {
-            String name = p.getFileName().toString();
-            if (name.endsWith(".tmp")) { stale.add(p); continue; }
-            if (name.endsWith(".txt")) try { times.put(p, Files.getLastModifiedTime(p).toMillis()); files.add(p); } catch (IOException vanished) { }
+        long now = System.currentTimeMillis();
+        // 目录流必须关：不关会一直占着目录句柄（Windows 上还导致缓存目录删不掉）
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(cacheDir)) {
+            for (Path p : entries) {
+                String name = p.getFileName().toString();
+                if (name.endsWith(".tmp")) {
+                    try { if (now - Files.getLastModifiedTime(p).toMillis() > STALE_TEMP_MILLIS) stale.add(p); } catch (IOException vanished) { }
+                    continue;
+                }
+                if (name.endsWith(".txt")) try { times.put(p, Files.getLastModifiedTime(p).toMillis()); files.add(p); } catch (IOException vanished) { }
+            }
         }
         for (Path p : stale) Files.deleteIfExists(p);
         if (files.size() <= MAX_CACHE_FILES) return;

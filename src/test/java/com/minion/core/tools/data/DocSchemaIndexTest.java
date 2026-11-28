@@ -205,11 +205,16 @@ public class DocSchemaIndexTest {
         }
         Path stale = cache.resolve("doc-schema-crashed.tmp");
         Files.write(stale, new byte[] {1});
+        Files.setLastModifiedTime(stale, FileTime.fromMillis(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1)));   // 崩溃留下的：早就没人写它了
+        Path writing = cache.resolve("doc-schema-writing.tmp");
+        Files.write(writing, new byte[] {1});                                                                             // 另一个线程正在写
         DocSchemaIndex.evict(cache);
-        assertEquals(DocSchemaIndex.MAX_CACHE_FILES, Files.list(cache).count());
+        assertEquals(DocSchemaIndex.MAX_CACHE_FILES + 1, Files.list(cache).count());   // 多出的 1 个是正在写的临时文件
         assertFalse("最旧的被删", Files.exists(cache.resolve("old000.txt")));
         assertTrue(Files.exists(cache.resolve(String.format("old%03d.txt", extra - 1))));
         assertFalse("上次写缓存时崩溃留下的临时文件被清掉", Files.exists(stale));
+        assertTrue("别的线程正在写的临时文件不动（删了它，那次缓存写入就白做了）", Files.exists(writing));
+        Files.delete(writing);
         assertTrue("损坏的缓存文件视同未命中", DocSchemaIndex.decode("garbage") == null);
         DocSchemaReader.Outline outline = new DocSchemaReader.Outline(
                 "Excel", "2 个工作表", java.util.Collections.singletonList(new String[] {"1", "销售明细（3 行）\n      A 日期 [日期] 如：45296\t制表符"}));
