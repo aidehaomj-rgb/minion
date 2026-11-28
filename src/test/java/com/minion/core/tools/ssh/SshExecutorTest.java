@@ -33,7 +33,8 @@ public class SshExecutorTest {
             assertTrue("应含失败原因", e.getMessage().length() > 0);
         }
         long cost = System.currentTimeMillis() - t0;
-        assertTrue("拒绝连接应在 3 秒内返回（实测 5s 超时上限）", cost < 3000);
+        // 本机回环拒绝连接实测 2.1s 左右，上界留出一倍余量；真出问题时会卡满 5s 的连接超时
+        assertTrue("拒绝连接应快速返回（不是卡满 5s 超时），实际耗时 " + cost + "ms", cost < 4500);
     }
 
     @Test

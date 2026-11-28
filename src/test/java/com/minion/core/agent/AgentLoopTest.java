@@ -466,18 +466,20 @@ public class AgentLoopTest {
         AgentLoop loop = newLoop();
         BlockingTool blocker = new BlockingTool();
         registry.register(blocker);
-        Thread t = new Thread(() -> loop.runUserTurn("任务"));
-        t.start();
-        assertTrue(blocker.entered.await(5, TimeUnit.SECONDS));
-        Thread.sleep(200); // 确保 inFlight 已注册完成再中断
-        loop.interrupt();
-        t.join(5000);
-        assertFalse(t.isAlive());
-        // 无半轮残留：任何 assistant 消息都不得带 toolCalls（空壳整条移除）
-        for (Message m : loop.messages()) {
-            assertTrue("残留 toolCalls: " + m.role, m.toolCalls == null || m.toolCalls.isEmpty());
-        }
-        assertEquals(Message.Role.USER, loop.messages().get(loop.messages().size() - 1).role);
+        try {
+            Thread t = new Thread(() -> loop.runUserTurn("任务"));
+            t.start();
+            assertTrue(blocker.entered.await(5, TimeUnit.SECONDS));
+            Thread.sleep(200); // 确保 inFlight 已注册完成再中断
+            loop.interrupt();
+            t.join(5000);
+            assertFalse(t.isAlive());
+            // 无半轮残留：任何 assistant 消息都不得带 toolCalls（空壳整条移除）
+            for (Message m : loop.messages()) {
+                assertTrue("残留 toolCalls: " + m.role, m.toolCalls == null || m.toolCalls.isEmpty());
+            }
+            assertEquals(Message.Role.USER, loop.messages().get(loop.messages().size() - 1).role);
+        } finally { blocker.release.countDown(); }
     }
 
     /** M3：工具阶段中断且带思考——scrub 剥离 toolCalls 后，仅思考无正文的 assistant 空壳
@@ -493,16 +495,18 @@ public class AgentLoopTest {
         AgentLoop loop = newLoop();
         BlockingTool blocker = new BlockingTool();
         registry.register(blocker);
-        Thread t = new Thread(() -> loop.runUserTurn("任务"));
-        t.start();
-        assertTrue(blocker.entered.await(5, TimeUnit.SECONDS));
-        Thread.sleep(200); // 确保 inFlight 已注册完成再中断
-        loop.interrupt();
-        t.join(5000);
-        assertFalse(t.isAlive());
-        // 仅思考的 assistant 空壳不得留在历史（否则下次发送 400）
-        assertEquals(1, loop.messages().size());
-        assertEquals(Message.Role.USER, loop.messages().get(0).role);
+        try {
+            Thread t = new Thread(() -> loop.runUserTurn("任务"));
+            t.start();
+            assertTrue(blocker.entered.await(5, TimeUnit.SECONDS));
+            Thread.sleep(200); // 确保 inFlight 已注册完成再中断
+            loop.interrupt();
+            t.join(5000);
+            assertFalse(t.isAlive());
+            // 仅思考的 assistant 空壳不得留在历史（否则下次发送 400）
+            assertEquals(1, loop.messages().size());
+            assertEquals(Message.Role.USER, loop.messages().get(0).role);
+        } finally { blocker.release.countDown(); }
     }
 
     /** M3：流式中断时思考已到、正文未到——不得存储仅思考的 assistant 消息（下次发送 400） */
@@ -986,9 +990,12 @@ public class AgentLoopTest {
         assertEquals(5, captured.sessionThinking());
     }
 
-    /** 阻塞工具：进入 execute 后吞掉中断持续阻塞，保证工具执行阶段的稳定中断路径（M2） */
+    /** 阻塞工具：进入 execute 后吞掉中断持续阻塞，保证工具执行阶段的稳定中断路径（M2）。
+     *  它的资源范围不明，ToolExecutionGuard 让它拿进程级的工具写锁——用例结束时必须 release：
+     *  否则这个线程攥着锁硬等到 60 秒超时，下一个用例的工具调用只能干等（实测拖慢两条自动续接用例各 60 秒） */
     public static class BlockingTool implements Tool {
         public final CountDownLatch entered = new CountDownLatch(1);
+        public final CountDownLatch release = new CountDownLatch(1);
         @Override public String name() { return "blocker"; }
         @Override public String description() { return "阻塞测试工具"; }
         @Override public JsonObject schema() {
@@ -997,8 +1004,8 @@ public class AgentLoopTest {
         @Override public ToolResult execute(JsonObject args) throws Exception {
             entered.countDown();
             long deadline = System.currentTimeMillis() + 60000;
-            while (System.currentTimeMillis() < deadline) {
-                try { Thread.sleep(500); } catch (InterruptedException e) { /* 吞掉中断保持阻塞 */ }
+            while (release.getCount() > 0 && System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(100); } catch (InterruptedException e) { /* 吞掉中断保持阻塞 */ }
             }
             return ToolResult.success("完成");
         }
@@ -1496,15 +1503,16 @@ public class AgentLoopTest {
     public void rateLimit_exhausted_stopsWithSummary() {
         llm.addTurnThrow(new LlmException(LlmException.Type.RATE_LIMIT, "请求过于频繁(429)", true));
         AgentLoop loop = newLoop();
-        loop.retryPolicy = new RetryPolicy(10, 10, 20, 50); // 10+20+20=50ms 耗尽
+        loop.retryPolicy = new RetryPolicy(10, 10, 20, 400); // 线性退避 10/20/20…ms，总时长 400ms 耗尽
         long start = System.currentTimeMillis();
         loop.runUserTurn("任务");
         assertTrue("应在数百毫秒内停止", System.currentTimeMillis() - start < 5000);
         assertEquals(1, ui.errors.size());
         assertTrue(ui.errors.get(0).contains("重试了"));
         assertTrue(ui.errors.get(0).contains("仍失败"));
-        // 请求数有限：1 原始 + 重试（10ms、20ms、20ms 后耗尽 → 2 次重试）
-        assertTrue(llm.requests.size() >= 2 && llm.requests.size() <= 5);
+        // 请求数有限：1 原始 + 重试（约每 20ms 一次，400ms 总时长耗尽 → 20 次上下）。
+        // 总时长不能给得太小：以前是 50ms，机器一忙第一次 sleep(10) 就超过预算，一次重试都没发出就耗尽
+        assertTrue(llm.requests.size() >= 2 && llm.requests.size() <= 60);
         // 进度序列：1、2（两次重试）… 末位 0（退出重试态复位）
         assertTrue(!ui.retryAttempts().isEmpty());
         assertEquals(Integer.valueOf(0), ui.retryAttempts().get(ui.retryAttempts().size() - 1));

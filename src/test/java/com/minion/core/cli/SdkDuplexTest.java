@@ -50,6 +50,23 @@ public class SdkDuplexTest {
             }
             return current[pos++] & 255;
         }
+
+        /** 一次最多返回队列里的一块（一行）。InputStream 的默认批量读会反复调 read() 直到 EOF 才返回，
+         *  那样所有帧在 EOF 时才一口气到达：“在途中断”根本没被测到，每个用例还要白等闸门超时的 5～10 秒。 */
+        @Override public int read(byte[] b, int off, int len) {
+            if (len == 0) return 0;
+            while (pos >= current.length) {
+                byte[] next = chunks.poll();
+                if (next != null) { current = next; pos = 0; break; }
+                if (eof) return -1;
+                try { Thread.sleep(10); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); return -1; }
+            }
+            int n = Math.min(len, current.length - pos);
+            System.arraycopy(current, pos, b, off, n);
+            pos += n;
+            return n;
+        }
     }
 
     /** 脚本引擎：记录调用；latch 模拟长工具批可被 interrupt 解锁 */
@@ -58,16 +75,21 @@ public class SdkDuplexTest {
         final List<String> interrupts = new ArrayList<String>();
         volatile CountDownLatch blockOn;
         volatile boolean succeeded = true;
+        volatile boolean inTurn;
+        /** interrupt 是否在任务执行期间到达（EOF 清理时补的那次不算） */
+        volatile boolean interruptedInTurn;
 
         @Override public String sessionId() { return "sess-test"; }
         @Override public void runUserTurn(String prompt) throws Exception {
             prompts.add(prompt);
-            if (blockOn != null) blockOn.await(10, TimeUnit.SECONDS);   // 模拟在途工具批
+            inTurn = true;
+            try { if (blockOn != null) blockOn.await(10, TimeUnit.SECONDS); }   // 模拟在途工具批
+            finally { inTurn = false; }
         }
         @Override public boolean lastTurnSucceeded() { return succeeded; }
         @Override public int lastTurnToolRounds() { return 1; }
         @Override public String pauseCode() { return null; }
-        @Override public void interrupt() { interrupts.add("interrupt"); }
+        @Override public void interrupt() { interrupts.add("interrupt"); if (inTurn) interruptedInTurn = true; }
         @Override public String setPermissionMode(String mode) {
             return "read-only|workspace-write|full|default".contains(mode) ? null : "bad";
         }
@@ -228,6 +250,8 @@ public class SdkDuplexTest {
         driver.join(10000); watcher.join(1000); watcher2.join(1000);
         assertEquals(0, exit);
         assertEquals(1, engine.prompts.size());
+        assertTrue("interrupt 应在任务执行期间到达（EOF 清理时补的那次不算——只断言 ≥1 的话，帧全在 EOF 才到的假场景也能过）",
+                engine.interruptedInTurn);
         assertTrue("turn 在途时收到 interrupt（EOF 清理会再补一次，共≥1）",
                 engine.interrupts.size() >= 1);
         assertTrue("interrupt 响应", frames(captured).stream().anyMatch(f ->

@@ -74,7 +74,9 @@ public class SshPluginTest {
         long t0 = System.currentTimeMillis();
         SshExecutor.TestResult r = p.testConnection("bad");
         assertFalse(r.ok);
-        assertTrue(System.currentTimeMillis() - t0 < 3000);
+        long cost = System.currentTimeMillis() - t0;
+        // 回环拒绝连接实测 2.1s 左右；真出问题时会卡满 5s 的连接超时
+        assertTrue("应快速失败，实际耗时 " + cost + "ms", cost < 4500);
     }
 
     @Test

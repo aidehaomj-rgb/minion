@@ -16,15 +16,17 @@ public class ProgressReceiptLedgerTest {
     }
     @Rule public TemporaryFolder temp=new TemporaryFolder();
     @Test public void moreThan512ReceiptsRemainExactAcrossReload() throws Exception {
+        // 刚过 512 即可：原来写 650 条，每条都整文件重写一次，这一个用例要跑 37 秒
+        int n=520;
         Path root=temp.newFolder().toPath();ContinuationBudget b=new ContinuationBudget();
         b.bindLedger(new ProgressReceiptLedger(root,"session","task"));
-        for(int i=0;i<650;i++)b.observe("Read","path="+i,true,"content="+i,null);
-        assertEquals(650,b.evidenceVersion);assertTrue(b.seen.size()<=512);
-        b.observe("Read","path=0",true,"content=0",null);assertEquals(650,b.evidenceVersion);
+        for(int i=0;i<n;i++)b.observe("Read","path="+i,true,"content="+i,null);
+        assertEquals(n,b.evidenceVersion);assertTrue(b.seen.size()<=512);
+        b.observe("Read","path=0",true,"content=0",null);assertEquals(n,b.evidenceVersion);
         b=new Gson().fromJson(new Gson().toJson(b),ContinuationBudget.class);
         b.bindLedger(new ProgressReceiptLedger(root,"session","task"));
-        b.observe("Read","path=1",true,"content=1",null);assertEquals(650,b.evidenceVersion);
-        b.observe("Read","path=651",true,"content=651",null);assertEquals(651,b.evidenceVersion);
+        b.observe("Read","path=1",true,"content=1",null);assertEquals(n,b.evidenceVersion);
+        b.observe("Read","path="+(n+1),true,"content="+(n+1),null);assertEquals(n+1,b.evidenceVersion);
     }
     @Test public void hostBudgetExtendsProductiveWindowsButNotIdleOrTokenLimit() {
         ContinuationBudget b=new ContinuationBudget();b.configure(96,1000);
