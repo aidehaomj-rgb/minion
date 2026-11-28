@@ -9,17 +9,30 @@ import java.util.List;
 
 import static org.junit.Assert.*;
 
-/** 输入舱按钮改为命令驱动（2026-11-28）：/model 与 /auto、/full、/default 经 SessionControls 落到会话管理器。
- *  这里用假的 SessionControls 验证分发器自己的部分；真接线见 SessionManagerCommandControlsTest。 */
+/** 输入舱按钮改为命令驱动（2026-11-28）：/model、/auto、/full、/default 与 /new 经 SessionControls 落到会话管理器。
+ *  这里用假的 SessionControls 验证分发器自己的部分；真接线见 SessionManagerCommandControlsTest、SessionManagerNewConversationTest。 */
 public class CommandDispatcherSessionControlsTest {
     /** 记录调用过程的假开关 */
     private static final class FakeControls implements CommandDispatcher.SessionControls {
         final List<String> switchedTo = new ArrayList<String>();
         final List<String> permissions = new ArrayList<String>();
+        final List<String> createdIn = new ArrayList<String>();
         @Override public List<String> models() { return Arrays.asList("deepseek-v4-flash", "qwen3-max"); }
         @Override public String currentModel(SessionHandle h) { return "deepseek-v4-flash"; }
         @Override public String switchModel(SessionHandle h, String name) { switchedTo.add(name); return "已切换为：" + name; }
         @Override public String setPermission(String choice) { permissions.add(choice); return "对话权限：" + choice; }
+        @Override public String newConversation(String projectQuery) { createdIn.add(projectQuery); return "已在「" + projectQuery + "」新建对话"; }
+    }
+
+    @Test public void newHandsTheProjectNameToTheSessionManager() {
+        FakeControls controls = new FakeControls();
+        CommandDispatcher dispatcher = new CommandDispatcher().sessionControls(controls);
+        assertEquals("已在「科室材料」新建对话", dispatcher.dispatch(null, "/new 科室材料"));
+        assertEquals("不带参数 = 当前项目（传空串，不是 null）", "已在「」新建对话", dispatcher.dispatch(null, "/new"));
+        assertEquals("项目名里的空格不会被截断", "已在「财务 报表」新建对话", dispatcher.dispatch(null, "/new 财务 报表"));
+        assertEquals("中文别名等价", "已在「科室材料」新建对话", dispatcher.dispatch(null, "/新对话 科室材料"));
+        assertEquals(Arrays.asList("科室材料", "", "财务 报表", "科室材料"), controls.createdIn);
+        assertTrue("没接线时如实说明", new CommandDispatcher().dispatch(null, "/new 科室材料").contains("未接线"));
     }
 
     @Test public void modelWithoutArgumentsListsWhatIsAvailable() {
@@ -69,9 +82,9 @@ public class CommandDispatcherSessionControlsTest {
         List<String> names = new ArrayList<String>();
         for (String[] entry : CommandDispatcher.helpCatalog()) {
             names.add(entry[0]);
-            if (Arrays.asList("/model", "/auto", "/full", "/default").contains(entry[0]))
+            if (Arrays.asList("/model", "/auto", "/full", "/default", "/new").contains(entry[0]))
                 assertFalse(entry[0] + " 没有说明", entry[1].trim().isEmpty());
         }
-        assertTrue(names.toString(), names.containsAll(Arrays.asList("/model", "/auto", "/full", "/default")));
+        assertTrue(names.toString(), names.containsAll(Arrays.asList("/model", "/auto", "/full", "/default", "/new")));
     }
 }

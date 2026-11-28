@@ -101,6 +101,8 @@ public class MainWindow {
     private double workspaceDivider=Double.NaN;
     private boolean workspaceFocused;
     private Button reportButton;
+    /** 欢迎页副标题：写明当前项目（无会话时直接输入 = 在这个项目里新建对话） */
+    private Label welcomeDescription;
     /** Ctrl+K 命令面板（路线图 T10）：主窗口内的浮层，两种对话界面都可用 */
     private com.minion.gui.command.CommandPalette palette;
     /** 主窗口根容器（命令面板浮层与缩放区域都挂在上面）；切换主题时整棵树换肤 */
@@ -194,7 +196,7 @@ public class MainWindow {
         Button newSession = new Button("＋ 新建会话");
         newSession.getStyleClass().add("btn-ghost");
         newSession.setMaxWidth(Double.MAX_VALUE);
-        newSession.setOnAction(e -> onNewSession());
+        newSession.setOnAction(e -> projectSidebar.newConversationMenu(newSession)); // 与顶部按钮同一套：多项目时弹清单
         VBox sessionBox = new VBox(6);
         sessionBox.getChildren().addAll(newSession, sessionList);
         VBox.setVgrow(sessionBox, Priority.ALWAYS);
@@ -586,6 +588,7 @@ public class MainWindow {
                     refreshSidebar();
                     inputView.refreshDockStatus(); // 对话权限跟着工作空间的会话上下文走
                     refreshCrumb();
+                    refreshWelcome();
                 });
             }
             @Override public void onSessionDeleted(SessionHandle h) {
@@ -611,7 +614,7 @@ public class MainWindow {
         // §10.1 快捷键注册表驱动（keybindings.json 可覆盖；切片 34）：
         // Ctrl+T/B 任务与后台面板、Ctrl+O 转录、Alt+T 思考开关、Shift+Tab 权限模式循环、
         // Alt+P 模型选择（提示经 /model）、Ctrl+R 历史搜索（提示经 /resume）；Esc 序列独立处理；
-        // Ctrl+K 命令面板（路线图 T10）不需要活动会话
+        // Ctrl+K 命令面板（路线图 T10）、Ctrl+N 新建对话（选项目）不需要活动会话
         scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, e -> {
             String action = manager.keyBindings().match(e.isControlDown(), e.isAltDown(),
                     e.isShiftDown(), e.getCode().getName().toLowerCase());
@@ -623,6 +626,11 @@ public class MainWindow {
             if (palette.isShowing()) {
                 // 面板打开期间：上下键/回车/Esc 归面板，其余按键不触发主窗口快捷键（含双击 Esc 回退）
                 if (palette.handle(e)) e.consume();
+                return;
+            }
+            if ("new_session".equals(action)) {
+                e.consume();
+                if (projectSidebar != null) projectSidebar.showNewConversationMenu();
                 return;
             }
             if (action != null) {
@@ -685,13 +693,15 @@ public class MainWindow {
         eyebrow.getStyleClass().add("welcome-eyebrow");
         Label title = new Label("今天想处理什么？");
         title.getStyleClass().add("welcome-title");
-        Label subtitle = new Label("在下方输入任务或添加文件，也可以从左侧继续已有对话。");
+        Label subtitle = new Label();
         subtitle.getStyleClass().add("welcome-description");
+        welcomeDescription = subtitle;
+        refreshWelcome(); // 写明当前项目：无会话时直接输入 = 在这个项目里新建对话
         subtitle.setWrapText(true);
         subtitle.setTextAlignment(javafx.scene.text.TextAlignment.CENTER);
         Button start = new Button("＋ 新建对话");
         start.getStyleClass().add("welcome-start");
-        start.setOnAction(e -> onNewSession());
+        start.setOnAction(e -> projectSidebar.newConversationMenu(start)); // 与侧栏顶部按钮同一套：多项目时弹清单
         VBox copy = new VBox(10, mark, eyebrow, title, subtitle, start);
         copy.setAlignment(Pos.CENTER);
         copy.setMaxWidth(410);
@@ -699,6 +709,13 @@ public class MainWindow {
         // 垂直居中：ScrollPane fitToHeight 对作为内容的 StackPane 不稳定生效（内容按 pref 高度
         // 顶对齐，欢迎块偏上）；直接绑定视口高度，StackPane 拉满后在几何中心摆放内容
         placeholder.minHeightProperty().bind(chatScroll.heightProperty());
+    }
+
+    /** 欢迎页副标题随当前项目变化（切换工作空间后欢迎页重新出现时文案要对） */
+    private void refreshWelcome() {
+        if (welcomeDescription == null || manager == null || manager.workspaces() == null) return;
+        welcomeDescription.setText("当前项目「" + com.minion.gui.session.ProjectPicker.displayName(manager.workspaces().currentName())
+                + "」。在下方输入任务会在这个项目里新建对话，也可以从左侧继续已有对话。");
     }
 
     private static javafx.scene.shape.SVGPath outlineIcon(String data) {

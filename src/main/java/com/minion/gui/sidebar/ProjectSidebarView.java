@@ -13,8 +13,10 @@ import javafx.scene.input.*;
 import javafx.scene.layout.*;
 import javafx.scene.shape.SVGPath;
 import javafx.geometry.Pos;
+import javafx.geometry.Side;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /** Virtualized project/conversation projection. Expansion never changes execution scope or disk data. */
@@ -24,6 +26,9 @@ public final class ProjectSidebarView extends VBox {
     private final Runnable refreshLegacy;
     private final Consumer<SessionHandle> onDeleted;
     private final Consumer<String> editProject,createConversation;
+    private final Runnable newProject;
+    /** 顶部「新建对话」：只有一个项目直接新建，两个及以上点一下弹项目清单（见 {@link #newConversationMenu}） */
+    private final Button create;
     private final ListView<ProjectTreeModel.Row> tree=new ListView<ProjectTreeModel.Row>();
     private final TextField search=new TextField();
     private final Label status=new Label();
@@ -44,11 +49,12 @@ public final class ProjectSidebarView extends VBox {
                               Runnable newProject,Runnable openProject,Runnable refreshLegacy,Runnable openAutomation,
                               Runnable openSettings){
         super(8);this.manager=manager;this.legacy=legacy;this.onDeleted=onDeleted;this.refreshLegacy=refreshLegacy;
-        this.editProject=editProject;this.createConversation=createConversation;
+        this.editProject=editProject;this.createConversation=createConversation;this.newProject=newProject;
         preferences=new SidebarPreferences(manager.sidebarPreferencesPath());getStyleClass().add("project-sidebar");setMinWidth(0);projectBody.setMinWidth(0);tree.setMinWidth(0);
-        Button create=nav("新建对话",glyph("M12 5v14M5 12h14"),()->newConversation(selectedWorkspace()));
+        create=nav("新建对话",glyph("M12 5v14M5 12h14"),this::showNewConversationMenu);
         create.getStyleClass().add("sidebar-primary");
-        create.setTooltip(new Tooltip("在选中的项目下新建；未选择时使用当前项目"));
+        create.setId("sidebar-new-conversation");
+        create.setTooltip(new Tooltip("选择在哪个项目新建对话；只有一个项目时直接新建"));
         Button automation=nav("自动化",glyph("M5 6h14v13H5zM5 10h14M8 4v4M16 4v4M12 12v3h3"),openAutomation);
         VBox navigation=new VBox(5,create,automation);navigation.getStyleClass().add("sidebar-navigation");
         getChildren().add(navigation);
@@ -144,6 +150,36 @@ public final class ProjectSidebarView extends VBox {
         if(w==null){status.setText("请先打开或新建项目");return;}
         if(!WorkspacePaths.isExistingDir(w.workDir,null)){status.setText("项目目录不可用，旧对话仍保留；请在项目设置中核对路径。");return;}
         createConversation.accept(workspace);refresh();
+    }
+    /** 顶部「新建对话」与主窗口其它新建入口共用：只有一个项目直接新建；两个及以上在 anchor 下方弹项目清单 */
+    public void newConversationMenu(Node anchor) {
+        List<WorkspaceConfig> projects = manager.workspaces().list();
+        if (projects.size() <= 1) { newConversation(projects.isEmpty() ? null : projects.get(0).workSpaceName); return; }
+        ContextMenu menu = new ContextMenu();
+        menu.getItems().setAll(buildNewConversationMenu());
+        menuPopup.accept(menu, anchor == null ? create : anchor);
+    }
+    /** 项目清单怎么弹出：主界面挂在按钮下方；测试里换成只收集清单 */
+    BiConsumer<ContextMenu, Node> menuPopup = (menu, anchor) -> menu.show(anchor, Side.BOTTOM, 0, 0);
+    /** 键盘入口（Ctrl+N）：清单挂在侧栏顶部按钮下方 */
+    public void showNewConversationMenu() { newConversationMenu(create); }
+    /** 项目清单：当前/选中的项目排第一（✓ 标当前项目），其余按侧栏顺序，最后是「新建项目…」 */
+    List<MenuItem> buildNewConversationMenu() {
+        List<String> names = new ArrayList<String>();
+        for (WorkspaceConfig w : manager.workspaces().list()) names.add(w.workSpaceName);
+        String current = manager.workspaces().currentName();
+        List<MenuItem> items = new ArrayList<MenuItem>();
+        for (String name : com.minion.gui.session.ProjectPicker.firstThenRest(names, selectedWorkspace())) {
+            final String workspace = name;
+            MenuItem item = new MenuItem((name.equals(current) ? "✓  " : "") + ProjectTreeModel.displayName(name));
+            item.setOnAction(e -> newConversation(workspace));
+            items.add(item);
+        }
+        items.add(new SeparatorMenuItem());
+        MenuItem add = new MenuItem("新建项目…");
+        add.setOnAction(e -> newProject.run());
+        items.add(add);
+        return items;
     }
     private void activate(ProjectTreeModel.Row row){
         if(row.kind==ProjectTreeModel.Kind.PROJECT){

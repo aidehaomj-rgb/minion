@@ -232,6 +232,7 @@ public class SessionManager {
                     }
                     @Override public String switchModel(SessionHandle h, String name) { return modelSwitchFeedback(h, name); }
                     @Override public String setPermission(String choice) { return setConversationPermission(choice); }
+                    @Override public String newConversation(String projectQuery) { return newConversationIn(projectQuery); }
                 })
                 .rewind(new CommandDispatcher.RewindApi() {
                     public String list(com.minion.core.agent.Session s) { return rewindList(s); }
@@ -2034,6 +2035,41 @@ public class SessionManager {
         if (!workspaces.add(name, workDir, projectMd, projectSkillsDir)) return false;
         ctxByName.put(name, buildCtx(workspaces.get(name)));
         return true;
+    }
+
+    /**
+     * /new [项目名]：在指定项目新建对话并打开（留空 = 当前项目）。项目名精确 → 前缀 → 包含，有歧义时让用户写全名。
+     * 路径与侧栏一致：需要时先切换工作空间，再 createSession + activateSession（会话只能在所属工作空间激活）。
+     * 返回反馈文案。
+     */
+    public String newConversationIn(String projectQuery) {
+        List<String> names = new ArrayList<String>();
+        for (WorkspaceConfig w : workspaces.list()) names.add(w.workSpaceName);
+        String target = currentWorkspaceName;
+        String query = projectQuery == null ? "" : projectQuery.trim();
+        if (!query.isEmpty()) {
+            List<String> hits = ProjectPicker.candidates(names, query);
+            if (hits.isEmpty())
+                return "没有叫「" + query + "」的项目。可用：" + String.join("、", names) + "（新项目请在侧栏「新建项目」）";
+            if (hits.size() > 1)
+                return "有 " + hits.size() + " 个项目都匹配「" + query + "」：" + String.join("、", hits) + "；请写全名";
+            target = hits.get(0);
+        }
+        if (target == null) return "请先打开或新建项目";
+        WorkspaceConfig project = workspaces.get(target);
+        if (project == null || !WorkspacePaths.isExistingDir(project.workDir, null))
+            return "项目「" + ProjectPicker.displayName(target) + "」的目录不可用，未新建对话；请在项目设置中核对路径。";
+        if (!target.equals(currentWorkspaceName)) switchWorkspace(target);
+        SessionHandle h = createSession(null);
+        if (h == null) return "没有建成对话：项目「" + ProjectPicker.displayName(target) + "」正在删除，请稍后再试";
+        activateSession(h);
+        StringBuilder feedback = new StringBuilder("已在「").append(ProjectPicker.displayName(target)).append("」新建对话");
+        if (query.isEmpty() && names.size() > 1) {
+            List<String> others = new ArrayList<String>();
+            for (String name : names) if (!name.equals(target)) others.add(name);
+            feedback.append("（其他项目：").append(String.join("、", others)).append("；用 /new <项目名> 指定）");
+        }
+        return feedback.toString();
     }
 
     /**

@@ -114,8 +114,8 @@ public class CommandDispatcher {
 
     public CommandDispatcher rewind(RewindApi api) { this.rewind = api; return this; }
 
-    /** 会话级开关（输入舱按钮 2026-11-28 起改为命令驱动）：/model 与 /auto、/full、/default 由会话管理器执行
-     *  真正的切换并返回反馈文案；分发器不认识 SessionManager，没接线时命令回「未接线」。 */
+    /** 会话级开关（输入舱按钮 2026-11-28 起改为命令驱动）：/model、/auto、/full、/default 与 /new 由会话管理器
+     *  执行真正的切换并返回反馈文案；分发器不认识 SessionManager，没接线时命令回「未接线」。 */
     public interface SessionControls {
         /** 可用模型的显示名 */
         List<String> models();
@@ -125,6 +125,8 @@ public class CommandDispatcher {
         String switchModel(SessionHandle h, String name);
         /** 对话权限：default / auto / full；返回反馈文案 */
         String setPermission(String choice);
+        /** 在指定项目新建对话并打开（项目名留空 = 当前项目）；返回反馈文案 */
+        String newConversation(String projectQuery);
     }
 
     private volatile SessionControls sessionControls;
@@ -207,8 +209,9 @@ public class CommandDispatcher {
             return text == null ? "/doctor 不可用（诊断源未接线）" : text;
         }
         // ==================== §11.2 补齐命令（v2.4 全清单） ====================
-        if ("/clear".equals(cmd) || "/reset".equals(cmd) || "/new".equals(cmd) || "/清空".equals(cmd))
-            return "会话清空：请通过 GUI 新建会话（/new 或 Ctrl+N）；CLI 用 minion -p（每次独立）";
+        if ("/new".equals(cmd) || "/新对话".equals(cmd)) return newText(joinTail(parts, 1));
+        if ("/clear".equals(cmd) || "/reset".equals(cmd) || "/清空".equals(cmd))
+            return "会话清空：请新建对话（/new 或 Ctrl+N）；CLI 用 minion -p（每次独立）";
         if ("/model".equals(cmd) || "/模型".equals(cmd)) return modelText(h, parts);
         // 对话级权限（只改本对话 ConfirmGate 的会话态，不落盘；deny 规则仍拒绝）。全局权限策略仍是 /permissions
         if ("/auto".equals(cmd) || "/自动审批".equals(cmd)) return permissionText("auto");
@@ -365,6 +368,12 @@ public class CommandDispatcher {
         return controls == null ? "对话权限切换未接线（命令分发器没有接到会话管理器）" : controls.setPermission(choice);
     }
 
+    /** /new [项目名]：在指定项目新建对话并打开；留空 = 当前项目 */
+    private String newText(String projectQuery) {
+        SessionControls controls = sessionControls;
+        return controls == null ? "新建对话未接线（命令分发器没有接到会话管理器）" : controls.newConversation(projectQuery);
+    }
+
     private String statusText(SessionHandle h) {
         return "会话: " + (h.title != null ? h.title : h.id)
                 + "\n模型: " + (h.session != null ? h.session.modelName : "未知")
@@ -443,6 +452,7 @@ public class CommandDispatcher {
                 + "/default         本对话恢复逐次确认\n"
                 + "/task /agents    查看当前目标、断点、子Agent分工与记录\n"
                 + "/sessions [关键词]  搜索会话；/session fork|pin|archive|export\n"
+                + "/new [项目名]   在指定项目新建对话（留空=当前项目）\n"
                 + "/context         查看上下文组成与占用\n"
                 + "/memory [status|read]  查看项目长期记忆\n"
                 + "/permissions [模式]  查看或切换全局权限策略（落盘）\n"

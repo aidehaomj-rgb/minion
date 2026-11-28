@@ -30,6 +30,9 @@ public class KeyBindingsAndVimTest {
         assertNull("未绑定组合", registry.match(false, false, false, "z"));
         assertEquals("ctrl+r", registry.shortcutOf("history_search"));
         assertEquals("escape,escape", registry.sequenceOf("rewind_selector"));
+        assertEquals("新建对话（选项目）：提示里一直写着 Ctrl+N，2026-11-28 起真的有了", "new_session", registry.match(true, false, false, "n"));
+        assertEquals("ctrl+n", registry.shortcutOf("new_session"));
+        assertTrue("出现在 /keybindings 清单里，用户才知道能改", registry.describe().contains("new_session"));
 
         Path overrides = tmp.newFolder().toPath().resolve(".minion/keybindings.json");
         Files.createDirectories(overrides.getParent());

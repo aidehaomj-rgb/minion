@@ -40,6 +40,6 @@ public final class ProjectTreeModel {
             if(matches.isEmpty())out.add(new Row(Kind.EMPTY,name,project.workDir,null,0,0,true));
         }return out;
     }
-    static String displayName(String name){return "default".equals(name)?"默认项目":name;}
+    static String displayName(String name){return com.minion.gui.session.ProjectPicker.displayName(name);}
     private static boolean contains(String s,String q){return s!=null&&s.toLowerCase(Locale.ROOT).contains(q);}
 }
