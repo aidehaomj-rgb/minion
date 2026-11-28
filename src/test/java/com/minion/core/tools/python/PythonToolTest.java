@@ -8,6 +8,8 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import java.nio.file.Files;
+import java.io.IOException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.nio.file.Path;
@@ -29,10 +31,36 @@ public class PythonToolTest {
     }
     @Rule public TemporaryFolder tmp=new TemporaryFolder();
 
-    @Test public void configuredExecutableIsResolved() throws Exception {
-        Path fake=tmp.newFile("python.exe").toPath();
-        assertEquals(fake.toAbsolutePath().normalize(),new PythonRuntime(fake.toString()).resolve());
-    }
+	@Test public void configuredExecutableIsResolved() throws Exception {
+		Path fake=tmp.newFile("python.exe").toPath();
+		assertEquals(fake.toAbsolutePath().normalize(),new PythonRuntime(fake.toString()).resolve());
+	}
+
+	/** 本机实测（2026-11-29）：Python 装在 python.org 默认位置、不在 PATH 上，工具报'未找到 Python'，
+	 *  模型只能退回去用 sed/grep 抠网页。默认位置要能探测到，多个版本取最高的，缺解释器的目录跳过。 */
+	@Test public void pythonOrgDefaultInstalls_areFoundNewestFirst() throws Exception {
+		Path local=tmp.newFolder("Local").toPath(), programs=tmp.newFolder("ProgramFiles").toPath();
+		Path v39=local.resolve("Programs").resolve("Python39"), v310=local.resolve("Programs").resolve("Python310");
+		Path v312=programs.resolve("Python312"), empty=programs.resolve("Python313"), launcher=local.resolve("Programs").resolve("Python").resolve("Launcher");
+		for(Path dir:Arrays.asList(v39,v310,v312)) { Files.createDirectories(dir); Files.createFile(dir.resolve("python.exe")); }
+		Files.createDirectories(empty); Files.createDirectories(launcher); Files.createFile(launcher.resolve("py.exe"));
+		assertEquals(Arrays.asList(v312.resolve("python.exe").toString(),v310.resolve("python.exe").toString(),v39.resolve("python.exe").toString()),
+				PythonRuntime.pythonOrgInstalls(local.toString(),programs.toString()));
+		assertTrue(PythonRuntime.pythonOrgInstalls(null,null).isEmpty());
+		assertTrue(PythonRuntime.pythonOrgInstalls(local.resolve("missing").toString(),"").isEmpty());
+	}
+
+	/** 记住的解释器被卸载后不能一直返回失效路径：重新探测，找不到就报未配置 */
+	@Test public void removedInterpreter_isNotServedForever() throws Exception {
+		Path fake=tmp.newFile("gone.exe").toPath();
+		PythonRuntime runtime=new PythonRuntime(fake.toString());
+		assertEquals(fake.toAbsolutePath().normalize(),runtime.require());
+		Files.delete(fake);
+		Path got=null; IOException err=null;
+		try { got=runtime.require(); } catch(IOException e) { err=e; }
+		if(err!=null) assertTrue(err.getMessage().contains("python.path"));
+		else assertTrue(String.valueOf(got),!got.equals(fake.toAbsolutePath().normalize())&&Files.isRegularFile(got));
+	}
 
     @Test public void runCodeAndStatus_withTestPython() throws Exception {
         String exe=System.getProperty("minion.test.python",""); Assume.assumeTrue(Files.isRegularFile(java.nio.file.Paths.get(exe)));

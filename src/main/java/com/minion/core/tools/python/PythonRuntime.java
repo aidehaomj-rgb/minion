@@ -5,25 +5,34 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
-/** Win7 兼容 Python 运行时：优先显式配置，再探测 Anaconda 与 PATH。 */
+/** Win7 兼容 Python 运行时：优先显式配置，再探测 Anaconda、python.org 默认安装位置与 PATH。 */
 public final class PythonRuntime {
     public static final int MAX_OUTPUT_CHARS = 60_000;
     private final String configuredPath;
+    /** 找到过一次就记住：探测要列目录/起 where 进程，不该每执行一次代码都重来 */
+    private volatile Path resolved;
 
     public PythonRuntime(String configuredPath) { this.configuredPath = configuredPath == null ? "" : configuredPath.trim(); }
 
     public Path resolve() {
+        Path cached = resolved;
+        if (cached != null) return cached;
         Set<String> candidates = new LinkedHashSet<String>();
         add(candidates, configuredPath);
         add(candidates, System.getenv("MINION_PYTHON"));
@@ -34,13 +43,55 @@ public final class PythonRuntime {
         add(candidates, Paths.get(home, "Miniconda3", "python.exe").toString());
         add(candidates, "C:\\ProgramData\\Anaconda3\\python.exe");
         add(candidates, "C:\\Anaconda3\\python.exe");
+        for (String candidate : pythonOrgInstalls()) add(candidates, candidate);
         for (String c : candidates) {
             try {
                 Path p = Paths.get(c).toAbsolutePath().normalize();
-                if (Files.isRegularFile(p)) return p;
+                if (Files.isRegularFile(p)) {
+                    resolved = p;
+                    return p;
+                }
             } catch (Exception ignored) { }
         }
-        return findOnPath();
+        Path onPath = findOnPath();
+        if (onPath != null) resolved = onPath;
+        return onPath;
+    }
+
+    /** python.org 安装包的默认位置：'仅为我安装'在 %LOCALAPPDATA%\Programs，'为所有用户'在 Program Files；
+     *  目录名形如 Python312 / Python39（第二个数字是两位时按数值比，3.12 高于 3.9），多个版本取最高的。
+     *  装在这里的 Python 不在 PATH 上——PATH 上通常只有应用商店的占位程序。 */
+    static List<String> pythonOrgInstalls() {
+        return pythonOrgInstalls(System.getenv("LOCALAPPDATA"), System.getenv("ProgramFiles"));
+    }
+
+    static List<String> pythonOrgInstalls(String localAppData, String programFiles) {
+        List<String[]> found = new ArrayList<String[]>();
+        collectInstalls(found, localAppData, "Programs");
+        collectInstalls(found, programFiles, "");
+        Collections.sort(found, new Comparator<String[]>() {
+            public int compare(String[] a, String[] b) { return b[0].compareTo(a[0]); }
+        });
+        List<String> out = new ArrayList<String>();
+        for (String[] item : found) out.add(item[1]);
+        return out;
+    }
+
+    private static final Pattern INSTALL_DIR = Pattern.compile("Python(\\d)(\\d{1,2})");
+
+    private static void collectInstalls(List<String[]> found, String root, String sub) {
+        if (root == null || root.trim().isEmpty()) return;
+        Path dir = sub.isEmpty() ? Paths.get(root) : Paths.get(root, sub);
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(dir, "Python*")) {
+            for (Path child : children) {
+                Matcher m = INSTALL_DIR.matcher(child.getFileName().toString());
+                Path exe = child.resolve("python.exe");
+                if (m.matches() && Files.isRegularFile(exe)) {
+                    // 排序键：主版本与补零到两位的次版本，字符串比较即数值顺序
+                    found.add(new String[]{m.group(1) + String.format("%02d", Integer.parseInt(m.group(2))), exe.toString()});
+                }
+            }
+        } catch (Exception ignored) { }
     }
 
     public RunResult status(Path cwd) throws IOException {
@@ -75,9 +126,19 @@ public final class PythonRuntime {
 
     public Path require() throws IOException {
         Path p = resolve();
-        if (p == null) throw new IOException("未找到 Python。请在设置中配置 python.path（例如 C:\\ProgramData\\Anaconda3\\python.exe）");
+        if (p == null) throw new IOException(NOT_FOUND);
+        if (!Files.isRegularFile(p)) {
+            // 记住的解释器被卸载/移走了：重新探测一次，再找不到就按未配置处理
+            resolved = null;
+            p = resolve();
+            if (p == null) throw new IOException(NOT_FOUND);
+        }
         return p;
     }
+
+    static final String NOT_FOUND = "未找到 Python。请在设置中配置 python.path"
+            + "（例如 C:\\ProgramData\\Anaconda3\\python.exe，或 python.org 默认安装的 "
+            + "C:\\Users\\<用户名>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe）";
 
     private static RunResult run(List<String> command, Path cwd, int timeoutSeconds) throws IOException {
         ProcessBuilder pb = new ProcessBuilder(command);
