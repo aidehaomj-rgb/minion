@@ -28,6 +28,8 @@ public class BashTool implements Tool {
     public static final int DEFAULT_TIMEOUT = 120;
     /** §3.2 超时上限（bash.maxTimeout 秒，默认 600=600000ms） */
     public static final int MAX_TIMEOUT = 600;
+    /** 命令进程已退出后，给输出读取线程收尾的时间：正常几毫秒就读完，超了说明有后台子进程占着管道 */
+    private static final long READER_GRACE_MILLIS = 300;
 
     // 纯 cd 命令识别：整命令只有 cd [dir]，不含 && / | 等复合语法
     private static final Pattern CD_PATTERN =
@@ -242,8 +244,11 @@ public class BashTool implements Tool {
             }
             if (!interrupted) exitCode = process.exitValue();
         }
+        // 进程已退出时 reader 几毫秒就能把剩下的输出读完；读完不了只可能是后台子进程还占着 stdout 管道
+        //（如 `(sleep 30 &)`），等满 5 秒也只是在等它——先组杀再收尾，命令不再白等 5 秒。
+        // 超时路径的组杀已经做过，这里照旧给 reader 最多 5 秒把输出读完。
         try {
-            reader.join(5000);
+            reader.join(finished ? READER_GRACE_MILLIS : 5000);
         } catch (InterruptedException e) {
             interrupted = true; // reader 已 daemon，不等也不阻塞 JVM 退出
         }

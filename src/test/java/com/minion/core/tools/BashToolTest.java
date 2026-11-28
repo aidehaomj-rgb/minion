@@ -2,7 +2,6 @@ package com.minion.core.tools;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -15,18 +14,8 @@ import static org.junit.Assert.*;
 
 public class BashToolTest {
 
-    /** 清理跨运行残留的探针进程：残留检测按映像名全局断言，前次运行/手动实验遗留的
-     *  sleep.exe 会污染本轮判定（实测根因之一）。仅 Windows 且映像名足够特异（sleep.exe
-     *  非系统进程），不会误杀用户程序。 */
-    @BeforeClass
-    public static void killStrayProbeProcesses() throws Exception {
-        String os = System.getProperty("os.name").toLowerCase();
-        if (!os.contains("win")) return;
-        try {
-            new ProcessBuilder("taskkill", "/F", "/IM", "sleep.exe")
-                    .redirectErrorStream(true).start().waitFor();
-        } catch (Exception ignored) { /* 无残留或 taskkill 不可用：忽略 */ }
-    }
+    // 残留进程检测只看“本测试开始之后新出现的 sleep.exe”，不再在类开头无条件杀掉机器上所有的 sleep.exe、
+    // 也不再按映像名做全局断言——那会误杀用户或另一轮回归的进程，也是“跑测试期间不能跑别的测试”这条规矩的来源。
 
     @Rule
     public TemporaryFolder tmp = new TemporaryFolder();
@@ -110,7 +99,7 @@ public class BashToolTest {
 
     /** 超时 kill 必须清理整个进程树：只杀直接子进程会让后台孙进程存活并持有 stdout
      *  管道，把 reader 的 join(5000) 拖满、耗时虚增 5s（孤儿进程根因）。进程树被杀光后
-     *  管道关闭，reader 立即结束，总耗时应远小于 4s */
+     *  管道关闭，reader 立即结束；上界取 5s：正常 1.5s 左右，出问题时是 1s + 5s */
     @Test
     public void execute_timeout_killsProcessTree() throws Exception {
         long start = System.currentTimeMillis();
@@ -118,7 +107,7 @@ public class BashToolTest {
         long elapsed = System.currentTimeMillis() - start;
         assertFalse(r.ok);
         assertTrue(r.output.contains("超时"));
-        assertTrue("进程树未清理，reader 被孤儿进程拖住: elapsed=" + elapsed, elapsed < 4000);
+        assertTrue("进程树未清理，reader 被孤儿进程拖住: elapsed=" + elapsed, elapsed < 5000);
     }
 
     /** 截止前自然结束的命令绝不能报超时：单线程 waitFor(timeout) 语义回归钉 */
@@ -138,6 +127,7 @@ public class BashToolTest {
         final java.util.concurrent.ExecutorService ex =
                 java.util.concurrent.Executors.newSingleThreadExecutor();
         try {
+            final java.util.Set<String> before = sleepPids();
             final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
             final Throwable[] thrown = new Throwable[1];
             java.util.concurrent.Future<?> f = ex.submit(new Runnable() {
@@ -161,7 +151,7 @@ public class BashToolTest {
             assertTrue("应传播 InterruptedException，实际: " + thrown[0],
                     thrown[0] instanceof InterruptedException);
             Thread.sleep(1200); // 等 taskkill/组杀在 OS 层生效
-            assertNoProcess("sleep.exe");
+            assertNoNewProcess(before);
         } finally {
             ex.shutdownNow();
         }
@@ -173,46 +163,66 @@ public class BashToolTest {
      *  直至超时，超时路径组杀整体清杀，无孤儿残留 */
     @Test
     public void execute_backgroundChild_blocksUntilTimeoutAndNotLeaked() throws Exception {
+        java.util.Set<String> before = sleepPids();
         long start = System.currentTimeMillis();
         ToolResult r = bash.execute(args("{\"command\":\"sleep 30 &\",\"timeoutSeconds\":3}"));
         long elapsed = System.currentTimeMillis() - start;
         assertFalse("后台任务应让命令保持运行直至超时，实际 ok=" + r.ok + " 输出: " + r.output, r.ok);
-        assertTrue("超时后应快速返回（组杀清理），实际耗时 " + elapsed + "ms", elapsed < 6000);
-        assertNoProcess("sleep.exe");
+        // 3s 超时 + 组杀收尾，正常 4.2s 左右；出问题时 reader 被孤儿拖满 5s，要到 8s 以上
+        assertTrue("超时后应快速返回（组杀清理），实际耗时 " + elapsed + "ms", elapsed < 7000);
+        assertNoNewProcess(before);
     }
 
     /** 子 shell 后台任务回归：`(sleep 30 &)` 时 trap 'wait' EXIT 等不到孙进程（bash 立即
      *  退出走正常路径），sleep 持有 stdout 管道拖住 reader。修复：内存 pid 组杀兜底——
      *  killTree 不依赖探针文件（e2e 实测关闭时文件会被提前删除导致 readPid=-1 组杀跳过），
-     *  用启动时读入的 bash pid 组杀清理孙进程，无孤儿残留 */
+     *  用启动时读入的 bash pid 组杀清理孙进程，无孤儿残留。
+     *  进程退出后只给 reader 300ms 收尾（读完不了就是有后台子进程占着管道），所以整条命令 1s 左右就该返回 */
     @Test
     public void execute_subshellBackground_noLeak() throws Exception {
+        java.util.Set<String> before = sleepPids();
         long start = System.currentTimeMillis();
         ToolResult r = bash.execute(args("{\"command\":\"(sleep 30 &)\",\"timeoutSeconds\":3}"));
         long elapsed = System.currentTimeMillis() - start;
         // bash 立即退出 = 命令"完成"（子 shell 后台任务不被 trap 等待），但孙进程必须被兜底清杀
         assertTrue("命令应完成（bash 已退出）: " + r.output, r.ok);
-        assertTrue("返回过慢（reader 被孤儿进程拖住）: " + elapsed, elapsed < 8000);
-        assertNoProcess("sleep.exe");
+        assertTrue("返回过慢（reader 被孤儿进程拖住，白等 5 秒）: " + elapsed, elapsed < 3000);
+        assertNoNewProcess(before);
     }
 
-    /** Windows 上按进程名查 tasklist，断言无残留进程（子进程树已清杀）。
-     *  有界轮询（≤6s）：组杀在 OS 层生效有延迟——前序测试垂死的进程会被立即断言误捕
-     *  （全类运行实测时序竞态）；真实泄漏 6 秒后仍存活，照样失败不掩盖回归。 */
-    private static void assertNoProcess(String imageName) throws Exception {
-        String os = System.getProperty("os.name").toLowerCase();
-        if (!os.contains("win")) return; // 非 Windows 环境跳过（进程组杀由 kill -9 覆盖）
-        String out = "";
+    /** 机器上现有 sleep.exe 的 PID。残留检测只看“本测试开始之后新出现的”：
+     *  别人的 sleep 进程不查，也不在类开头一律杀掉（那会误杀用户或另一轮回归的进程） */
+    private static java.util.Set<String> sleepPids() throws Exception {
+        java.util.Set<String> pids = new java.util.HashSet<String>();
+        if (!isWindows()) return pids;
+        Process p = new ProcessBuilder("tasklist", "/FI", "IMAGENAME eq sleep.exe", "/FO", "CSV", "/NH")
+                .redirectErrorStream(true).start();
+        String out = new String(readAll(p.getInputStream()), "GBK");
+        p.waitFor();
+        java.util.regex.Matcher rows = PID_ROW.matcher(out);
+        while (rows.find()) pids.add(rows.group(1));
+        return pids;
+    }
+
+    private static final java.util.regex.Pattern PID_ROW =
+            java.util.regex.Pattern.compile("\"sleep\\.exe\",\"(\\d+)\"", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /** 本测试启动的 sleep 进程必须已被清杀（有界轮询 ≤6s：组杀在 OS 层生效有延迟，真实泄漏 6 秒后仍存活照样失败） */
+    private static void assertNoNewProcess(java.util.Set<String> before) throws Exception {
+        if (!isWindows()) return; // 非 Windows 环境跳过（进程组杀由 kill -9 覆盖）
         long deadline = System.currentTimeMillis() + 6000;
+        java.util.Set<String> left;
         do {
-            Process p = new ProcessBuilder("tasklist", "/FI", "IMAGENAME eq " + imageName)
-                    .redirectErrorStream(true).start();
-            out = new String(readAll(p.getInputStream()), "GBK");
-            p.waitFor();
-            if (!out.contains(imageName)) return;   // 已清杀干净
-            Thread.sleep(250);                      // 等组杀在 OS 层生效后复查
+            left = sleepPids();
+            left.removeAll(before);
+            if (left.isEmpty()) return;   // 已清杀干净
+            Thread.sleep(250);            // 等组杀在 OS 层生效后复查
         } while (System.currentTimeMillis() < deadline);
-        assertFalse("残留进程: " + imageName + "\n" + out, out.contains(imageName));
+        fail("本测试启动的 sleep 进程残留: " + left);
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name").toLowerCase().contains("win");
     }
 
     private static byte[] readAll(java.io.InputStream in) throws Exception {
