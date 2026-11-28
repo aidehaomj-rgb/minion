@@ -7,7 +7,8 @@ import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
 import javafx.scene.control.*;
 
-/** Exercise the real model settings form without displaying a native window. */
+/** Exercise the real model settings form without displaying a native window.
+ *  2026-11-28：表单只留一行「自动压缩点 (token)」（留空 = 默认 150K），百分比输入框已撤掉。 */
 public final class VerifyV25Ui {
     public static void main(String[] args) throws Exception {
         new JFXPanel(); CountDownLatch done=new CountDownLatch(1); AtomicReference<Throwable> error=new AtomicReference<Throwable>();
@@ -17,19 +18,23 @@ public final class VerifyV25Ui {
                 java.lang.reflect.Method method=SettingsDialog.class.getDeclaredMethod("modelForm",ModelConfig.class); method.setAccessible(true);
                 Dialog<ModelConfig> dialog=(Dialog<ModelConfig>)method.invoke(null,input);
                 DialogPane pane=dialog.getDialogPane(); pane.applyCss(); pane.resize(pane.prefWidth(-1),pane.prefHeight(-1)); pane.layout();
-                TextField percent=(TextField)pane.lookup("#model-compression-percent");
+                TextField trigger=(TextField)pane.lookup("#model-stable-context");
                 TextField window=(TextField)pane.lookup("#model-context-window");
                 Label preview=(Label)pane.lookup("#model-compression-preview");
-                if(!"80.0".equals(percent.getText())) throw new AssertionError("Legacy .8 must display 80 percent");
-                percent.setText("90");
-                if(!preview.getText().contains("900000")) throw new AssertionError(preview.getText());
+                if(pane.lookup("#model-compression-percent")!=null) throw new AssertionError("percent field must be gone");
+                if(!"".equals(trigger.getText())) throw new AssertionError("blank trigger means default");
+                if(!preview.getText().contains("150,000")||!preview.getText().contains("留空")) throw new AssertionError(preview.getText());
+                trigger.setText("180000");
+                if(!preview.getText().contains("180,000")||preview.getText().contains("超过")) throw new AssertionError(preview.getText());
                 ModelConfig saved=dialog.getResultConverter().call(ButtonType.OK);
-                if(saved.compressThreshold!=0.9 || saved.maxContextTokens!=1000000) throw new AssertionError("Wrong persisted ratio");
-                percent.setText("NaN"); ((Button)pane.lookupButton(ButtonType.OK)).fire();
-                if(dialog.getResult()!=null || !preview.getText().contains("阈值")) throw new AssertionError("Invalid value must not close/save");
-                percent.setText("95"); window.setText("1048576");
-                if(!preview.getText().contains("996147")) throw new AssertionError(preview.getText());
-                System.out.println("Verified V25 model settings layout, legacy percent, live preview, save and invalid-input guard");
+                if(saved.stableContextTokens!=180000 || saved.compressThreshold!=0.8 || saved.maxContextTokens!=1000000) throw new AssertionError("Wrong persisted trigger");
+                trigger.setText("abc"); ((Button)pane.lookupButton(ButtonType.OK)).fire();
+                if(dialog.getResult()!=null || !preview.getText().contains("整数")) throw new AssertionError("Invalid value must not close/save");
+                trigger.setText("995000");
+                if(!preview.getText().contains("991,808")) throw new AssertionError(preview.getText());
+                window.setText("131072"); trigger.setText("");
+                if(!preview.getText().contains("104,857")) throw new AssertionError(preview.getText());
+                System.out.println("Verified model settings layout: single trigger field, blank default, live preview, save and invalid-input guard");
                 dialog.close();
             } catch(Throwable t) { error.set(t); }
             finally { done.countDown(); }

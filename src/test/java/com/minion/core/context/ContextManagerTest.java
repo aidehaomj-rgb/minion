@@ -31,12 +31,38 @@ public class ContextManagerTest {
         cm.setStableContextTokens(180000);
         assertEquals(180000,cm.autoCompressAtTokens());
         cm.learnFromContextFailure(170000);
-        assertEquals(137700,cm.autoCompressAtTokens());
+        // 2026-11-28 起显式的自动压缩点只受「学到的窗口 − 输出余量」封顶（153000 − 8192），不再乘比例（以前是 137700）
+        assertEquals(144808,cm.autoCompressAtTokens());
         cm.update(1000000,0.9,50);
         cm.setStableContextTokens(80000);
         assertEquals(80000,cm.autoCompressAtTokens());
         cm.setStableContextTokens(0);
         assertEquals(150000,cm.autoCompressAtTokens());
+    }
+    /** 2026-11-28：用户按模型填的自动压缩点说了算——不再被「窗口 × 比例」提前，只受「窗口 − 输出余量」封顶 */
+    @Test public void anExplicitTriggerIsNotCutByTheRatioOnlyByWindowHeadroom() {
+        ContextManager cm=new ContextManager(131072,0.8,50,new FakeLlmClient(),0);
+        assertEquals("留空：仍是 默认 150K 与 80% 比例线取小", 104857, cm.autoCompressAtTokens());
+        assertEquals("留空时原始值是 0（子 Agent 运行时拿它，不能拿已代入默认的 150K）", 0, cm.configuredStableContextTokens());
+        cm.setStableContextTokens(120000);
+        assertEquals("填 120000 就在 120000（以前会被 80% 提前到 104857）", 120000, cm.autoCompressAtTokens());
+        cm.setStableContextTokens(200000);
+        assertEquals("超过 窗口 − 输出余量 = 122880 的按 122880", 122880, cm.autoCompressAtTokens());
+        assertEquals(200000, cm.configuredStableContextTokens());
+        cm.setOutputReserveTokens(16384);
+        assertEquals("输出预算变大，封顶跟着变", 114688, cm.autoCompressAtTokens());
+        cm.setOutputReserveTokens(8192);
+        cm.setInitialSafeMax(60000);
+        assertEquals("会话安全窗口只会让线更早", 51808, cm.autoCompressAtTokens());
+        cm.setStableContextTokens(0);
+        assertEquals("清空后回到默认规则（比例线 80% × 60000）", 48000, cm.autoCompressAtTokens());
+    }
+    @Test public void theFormulaSwitchOnlyShapesTheDefaultLine() {
+        ContextManager cm=new ContextManager(131072,0.8,50,new FakeLlmClient(),0);
+        cm.setAutocompactFormula(true);
+        assertEquals("留空 + 公式制：窗口 − 输出预算 − 13000", 109880, cm.autoCompressAtTokens());
+        cm.setStableContextTokens(120000);
+        assertEquals("显式的自动压缩点不被公式制改写", 120000, cm.autoCompressAtTokens());
     }
     @Test public void twoHundredKHistoryIsSplitBeforeSummarizerRequests() {
         FakeLlmClient llm=new FakeLlmClient();

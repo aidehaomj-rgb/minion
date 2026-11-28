@@ -389,6 +389,9 @@
 /* 侧栏列表项名称文字：graphic 内 Label 不响应 .list-cell 的 -fx-text-fill（继承默认黑色），须显式上色 */
 .cell-text { -fx-text-fill: #d3d7de; }
 .list-view .list-cell:selected .cell-text { -fx-text-fill: #f0f2f6; }
+/* 设置 → 模型 列表右侧的「压缩 150K」：同样是 graphic 内的 Label，须显式上色 */
+.model-context-line { -fx-text-fill: #98a0ab; -fx-font-size: 12px; }
+.list-view .list-cell:selected .model-context-line { -fx-text-fill: #aeb6c4; }
 
 /* 无边框窗口边缘（Task 9 拖拽用） */
 .resize-edge { -fx-background-color: transparent; }

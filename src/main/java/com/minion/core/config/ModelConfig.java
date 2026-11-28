@@ -17,7 +17,8 @@ public class ModelConfig {
     public int maxOutputTokens;
     public int maxContextTokens;
     public double compressThreshold;
-    /** 估算输入达到此值即提前压缩；0 表示保守默认值，独立于标称窗口。 */
+    /** 自动压缩点（估算输入达到此值即压缩）：0 = 留空，默认 150K 与比例线取小；≥ 8192 = 用户按模型指定，
+     *  只受「窗口 − 输出余量」封顶，不被 compressThreshold 提前。设置页叫「自动压缩点 (token)」。 */
     public int stableContextTokens;
     public int keepRecentMessages;
 

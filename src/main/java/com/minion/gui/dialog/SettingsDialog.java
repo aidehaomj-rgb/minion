@@ -14,6 +14,7 @@ import com.minion.gui.session.SessionManager;
 import com.minion.gui.theme.Theme;
 import javafx.event.ActionEvent;
 import javafx.geometry.Insets;
+import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
@@ -134,14 +135,18 @@ public class SettingsDialog {
                     return;
                 }
                 setText(item);
-                // 当前激活模型：名称右侧主色圆点（SVG，替代原 "  ●" 文本）
+                // 名称右侧：该模型的自动压缩线（如「压缩 150K」），以及新会话默认模型的主色圆点（SVG，替代原 "  ●" 文本）
+                HBox right = new HBox(6);
+                right.setAlignment(Pos.CENTER_LEFT);
+                Label line = new Label("压缩 " + ContextSettings.shortTokens(ContextSettings.lineOf(models.get(item))));
+                line.getStyleClass().add("model-context-line");
+                right.getChildren().add(line);
                 if (item.equals(models.defaultName())) {
                     SVGPath dot = IconFactory.dot();
                     IconFactory.size(dot, 8);
-                    setGraphic(dot);
-                } else {
-                    setGraphic(null);
+                    right.getChildren().add(dot);
                 }
+                setGraphic(right);
                 setContentDisplay(ContentDisplay.RIGHT);
                 setGraphicTextGap(4);
             }
@@ -239,6 +244,15 @@ public class SettingsDialog {
         return box;
     }
 
+    /** "80.0" → "80%"，"89.5" → "89.5%"（预览里说明留空时的兜底比例） */
+    private static String percentLabel(String percent) {
+        double p = Double.parseDouble(percent);
+        return (p == Math.rint(p) ? String.valueOf((long) p) : String.valueOf(p)) + "%";
+    }
+
+    /** 千分位：150000 → "150,000"（固定用逗号，不随系统区域变） */
+    private static String thousands(int n) { return String.format(java.util.Locale.ROOT, "%,d", n); }
+
     /** 备用模型链规范化：与 AgentLoop.setModelFallback 同口径分隔（中英文逗号/空白），去空项后以逗号连接 */
     static String normalizeFallbackChain(String raw) {
         if (raw == null || raw.trim().isEmpty()) return "";
@@ -322,14 +336,15 @@ public class SettingsDialog {
         effort.setValue(mc == null ? "max" : mc.reasoningEffort);
         TextField maxCtx = new TextField(mc == null ? "900000" : String.valueOf(mc.maxContextTokens));
         TextField maxOut = new TextField(mc == null ? "8192" : String.valueOf(mc.maxOutputTokens <= 0 ? 8192 : mc.maxOutputTokens));
-        TextField thr = new TextField(mc == null ? "80" : String.valueOf(ContextManager.normalizedThreshold(mc.compressThreshold)*100));
-        thr.setPromptText("百分比，例如90；不是0.9");
-        TextField stable = new TextField(mc == null ? "0" : String.valueOf(mc.stableContextTokens));
-        stable.setPromptText("0=默认150000；可按内网实测调节");
+        // 压缩比例不再是界面项：沿用该模型已存的值（新模型 80%），只在「自动压缩点」留空时参与兜底
+        final String storedPercent = String.valueOf((mc == null ? 0.8 : ContextManager.normalizedThreshold(mc.compressThreshold)) * 100);
+        // 自动压缩点（按模型）：留空 = 默认 150K；填了 = 估算输入达到这个数就压缩。持久化字段仍是 stableContextTokens
+        TextField trigger = new TextField(mc == null || mc.stableContextTokens <= 0 ? "" : String.valueOf(mc.stableContextTokens));
+        trigger.setPromptText("留空 = 默认 150000");
         TextField keep = new TextField(mc == null ? "50" : String.valueOf(mc.keepRecentMessages));
-        maxCtx.setId("model-context-window"); thr.setId("model-compression-percent");
+        maxCtx.setId("model-context-window");
         maxOut.setId("model-output-budget"); keep.setId("model-keep-recent");
-        stable.setId("model-stable-context");
+        trigger.setId("model-stable-context");
 
         grid.addRow(0, new Label("标识名:"), displayName);
         grid.addRow(1, new Label("URL:"), url);
@@ -341,23 +356,26 @@ public class SettingsDialog {
         grid.addRow(7, new Label("effort:"), effort);
         grid.addRow(8, new Label("maxOutputTokens:"), maxOut);
         grid.addRow(9, new Label("上下文窗口 (token):"), maxCtx);
-        grid.addRow(10, new Label("自动压缩阈值 (%):"), thr);
-        grid.addRow(11, new Label("稳定工作区 (token):"), stable);
-        grid.addRow(12, new Label("keepRecentMessages:"), keep);
+        grid.addRow(10, new Label("自动压缩点 (token):"), trigger);
+        grid.addRow(11, new Label("keepRecentMessages:"), keep);
         Label preview = new Label(); preview.setWrapText(true); preview.setMaxWidth(430);
         preview.setId("model-compression-preview");
         Runnable refreshPreview = () -> {
             try {
-                ContextSettings s=ContextSettings.parse(maxCtx.getText(),thr.getText(),maxOut.getText(),keep.getText(),stable.getText());
-                preview.setText("预计在 "+s.triggerTokens()+" token 自动压缩（稳定工作区"+(s.stable==0?"默认150K":s.stable+" token")+"，另受百分比与输出余量限制）。"
-                        +(s.triggerTokens()>200000?"\n高于200K：请先用内网长任务实测首字延迟、工具调用和停止准确性。":"")
-                        +"\n按模型保存；服务端超限/空响应恢复及本会话安全窗口仍可能提前压缩。1M是上限，不是每轮应填满的工作区。");
+                ContextSettings s = ContextSettings.parse(maxCtx.getText(), storedPercent, maxOut.getText(), keep.getText(), trigger.getText());
+                String why;
+                if (!s.explicit()) why = "（留空：默认 150K 与 窗口 × " + percentLabel(storedPercent) + " 取小）";
+                else if (s.capped()) why = "（你填的 " + s.stable + " 超过 窗口 − 输出余量 = " + thousands(s.triggerTokens()) + "，按它生效）";
+                else why = "";
+                preview.setText("将在约 " + thousands(s.triggerTokens()) + " token 时自动压缩" + why + "。"
+                        + (s.triggerTokens() > 200000 ? "\n高于200K：请先用内网长任务实测首字延迟、工具调用和停止准确性。" : "")
+                        + "\n按模型保存；服务端超限/空响应恢复及本会话安全窗口仍可能提前压缩。");
             } catch(IllegalArgumentException e) { preview.setText(e.getMessage()); }
         };
-        for(TextField field:new TextField[]{maxCtx,thr,maxOut,keep,stable})
+        for(TextField field:new TextField[]{maxCtx,maxOut,keep,trigger})
             field.textProperty().addListener((obs,old,value) -> refreshPreview.run());
         refreshPreview.run();
-        grid.add(preview,0,13,2,1);
+        grid.add(preview,0,12,2,1);
         provider.valueProperty().addListener((obs, old, value) -> {
             boolean sfm = "sfm-agent".equalsIgnoreCase(value);
             modelName.setDisable(sfm);
@@ -369,7 +387,7 @@ public class SettingsDialog {
         thinking.setDisable(sfm);
         d.getDialogPane().setContent(grid);
         d.getDialogPane().lookupButton(ButtonType.OK).addEventFilter(ActionEvent.ACTION, event -> {
-            try { ContextSettings.parse(maxCtx.getText(),thr.getText(),maxOut.getText(),keep.getText(),stable.getText()); }
+            try { ContextSettings.parse(maxCtx.getText(),storedPercent,maxOut.getText(),keep.getText(),trigger.getText()); }
             catch(IllegalArgumentException ex) { event.consume(); preview.setText(ex.getMessage()); }
         });
 
@@ -384,7 +402,7 @@ public class SettingsDialog {
             out.sessionId = sessionId.getText().trim();
             out.thinking = thinking.isSelected();
             out.reasoningEffort = effort.getValue() == null ? "max" : effort.getValue();
-            ContextSettings settings=ContextSettings.parse(maxCtx.getText(),thr.getText(),maxOut.getText(),keep.getText(),stable.getText());
+            ContextSettings settings=ContextSettings.parse(maxCtx.getText(),storedPercent,maxOut.getText(),keep.getText(),trigger.getText());
             out.maxOutputTokens = settings.output;
             out.maxContextTokens = settings.window;
             out.compressThreshold = settings.ratio;

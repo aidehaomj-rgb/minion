@@ -1136,7 +1136,8 @@ public class AgentLoop {
         if(model!=null&&!model.isEmpty()) throw new IllegalArgumentException("当前入口未配置子Agent模型工厂，不能忽略指定模型");
         return new AgentRuntime(llm,session.modelName,contextManager==null?60000:contextManager.maxTokens(),
                 contextManager==null?0.8:contextManager.threshold(),contextManager==null?8192:contextManager.outputReserveTokens(),
-                contextManager==null?0:contextManager.stableContextTokens(),registry,workspace,false);
+                // 传用户填的原始值（0 = 留空）：传已代入默认的 150K 会被子 Agent 当成显式的自动压缩点
+                contextManager==null?0:contextManager.configuredStableContextTokens(),registry,workspace,false);
     }
     private String executeChild(TaskState.Child child,boolean resume) {
         return executeChild(child,resume,null,null,null);

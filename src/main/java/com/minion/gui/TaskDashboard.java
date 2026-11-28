@@ -349,7 +349,7 @@ public final class TaskDashboard {
             feedback.setText("设置已保存；当前自动压缩线 " + handle.loop.contextManager().autoCompressAtTokens()
                     + " token。手动安全窗口是上限，不是压缩线；服务端实际限制仍需实测");
         });
-        Label modelCompression=new Label("自动压缩比例按模型配置：设置 → 模型 → 修改 → 自动压缩阈值 (%)。\n要在150K左右自动压缩，这里的安全窗口应设为0（自动），不能填150000：80%比例下填150000会在120K前触发。旧会话若学到更低窗口，请先核对服务端能力，再重置。/compact仍可手动使用。");
+        Label modelCompression=new Label("自动压缩点按模型配置：设置 → 模型 → 修改 → 自动压缩点 (token)（留空 = 默认 150K）。\n本会话安全窗口是上限，不是压缩线：要按模型的自动压缩点走，这里应设为0（自动）。旧会话若学到更低窗口，请先核对服务端能力，再重置。/compact仍可手动使用。");
         modelCompression.setWrapText(true);
         VBox body=new VBox(10,new Label("balanced=均衡，compact=节省工具输出/旧思考。安全窗口0=自动；不能超过模型配置窗口。"),modelCompression,
                 new HBox(8,new Label("请求策略"),profile,new Label("本会话安全窗口"),window,save,button("重置学到的窗口",() -> {

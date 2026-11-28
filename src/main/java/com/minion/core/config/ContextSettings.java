@@ -7,25 +7,46 @@ public final class ContextSettings {
     public final int window, output, keep, stable;
     public final double ratio;
     private ContextSettings(int window, int output, int keep, double ratio, int stable) {
-        this.window=window; this.output=output; this.keep=keep; this.ratio=ratio; this.stable=stable;
+        this.window=window;this.output=output;this.keep=keep;this.ratio=ratio;this.stable=stable;
     }
     public static ContextSettings parse(String window, String percent, String output, String keep) {
         return parse(window,percent,output,keep,"0");
     }
+    /** stable 留空 = 默认（0）：默认 150K 与比例线取小；填了 = 用户按模型指定的自动压缩点 */
     public static ContextSettings parse(String window, String percent, String output, String keep, String stable) {
         try {
-            int w=Integer.parseInt(window.trim()), o=Integer.parseInt(output.trim()), k=Integer.parseInt(keep.trim()), s=Integer.parseInt(stable.trim());
+            int w=Integer.parseInt(window.trim()), o=Integer.parseInt(output.trim()), k=Integer.parseInt(keep.trim());
+            int s=stable==null||stable.trim().isEmpty()?0:Integer.parseInt(stable.trim());
             double p=Double.parseDouble(percent.trim());
             if(w<8192) throw new IllegalArgumentException("上下文窗口至少8192 token");
             if(o<256 || o>65536 || o>=w) throw new IllegalArgumentException("单次输出需为256~65536 token，且小于上下文窗口");
             if(Double.isNaN(p)||Double.isInfinite(p)||p<=0||p>100) throw new IllegalArgumentException("自动压缩阈值需大于0且不超过100（百分比，例如90）");
             if(k<0) throw new IllegalArgumentException("保留近期消息数不能为负数");
-            if(s!=0 && (s<8192 || s>=w)) throw new IllegalArgumentException("稳定工作区需为0（默认150K）或8192到上下文窗口以下");
+            if(s!=0 && (s<8192 || s>=w)) throw new IllegalArgumentException("自动压缩点请留空（默认150K）或填 8192 到上下文窗口之间的整数");
             return new ContextSettings(w,o,k,p/100.0,s);
         } catch(NumberFormatException e) {
-            throw new IllegalArgumentException("窗口、输出、消息数和稳定工作区请填写整数；压缩阈值填写百分比，例如90或95");
+            throw new IllegalArgumentException("窗口、输出、消息数和自动压缩点请填写整数（自动压缩点也可留空）；压缩阈值填写百分比，例如90或95");
         }
     }
-    public int triggerTokens() { return Math.min(stable==0?ContextManager.DEFAULT_SOFT_TRIGGER_TOKENS:stable,
-            ContextManager.triggerAtTokens(window,ratio,output)); }
+    /** 实际自动压缩线：与运行时同一个算法（见 ContextManager.triggerLine） */
+    public int triggerTokens() { return ContextManager.triggerLine(window,ratio,output,stable); }
+    /** 留空 = 用默认（150K 与比例线取小） */
+    public boolean explicit() { return stable>0; }
+    /** 用户填的自动压缩点是否被「窗口 − 输出余量」封顶 */
+    public boolean capped() { return explicit() && triggerTokens()<stable; }
+
+    /** 某个模型现在的自动压缩线（模型列表右侧显示用）；窗口没填的手改条目按默认 150K 显示 */
+    public static int lineOf(ModelConfig mc) {
+        if(mc==null||mc.maxContextTokens<=0) return ContextManager.DEFAULT_SOFT_TRIGGER_TOKENS;
+        return ContextManager.triggerLine(mc.maxContextTokens,mc.compressThreshold,mc.maxOutputTokens,mc.stableContextTokens);
+    }
+
+    /** 150000 → "150K"；104857 → "约 105K"；24576 → "约 24.6K"；20050 → "约 20K" */
+    public static String shortTokens(int tokens) {
+        if(tokens%1000==0) return (tokens/1000)+"K";
+        double k=tokens/1000.0;
+        if(k>=100) return "约 "+Math.round(k)+"K";
+        long tenths=Math.round(k*10);
+        return "约 "+(tenths%10==0?String.valueOf(tenths/10):tenths/10+"."+tenths%10)+"K";
+    }
 }

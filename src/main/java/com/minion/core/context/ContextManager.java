@@ -52,7 +52,10 @@ public class ContextManager {
     private volatile int effectiveMaxContextTokens;
     private volatile double threshold;
     private volatile int outputReserveTokens = 8192;
+    /** 已代入默认值的稳定工作区（自动压缩点的上限）：留空 = 150K；显式填写 = 所填的数 */
     private volatile int stableContextTokens = DEFAULT_SOFT_TRIGGER_TOKENS;
+    /** 用户按模型填的原始值：0 = 留空（默认 150K 与比例线取小）；≥ 8192 = 显式的自动压缩点（不被百分比提前） */
+    private volatile int configuredStableContextTokens;
     /** §5.2 公式制阈值（autocompact.formula，默认 false=150K 现状） */
     private volatile boolean autocompactFormula;
     /** §5.2 熔断：连续自动压缩失败计数（≥AUTO_COMPACT_TRIP_AFTER 停自动；成功清零） */
@@ -138,10 +141,14 @@ public class ContextManager {
     public int configuredMaxTokens() { return configuredMaxContextTokens; }
     public void setOutputReserveTokens(int tokens) { outputReserveTokens = tokens > 0 ? tokens : 8192; }
     public int outputReserveTokens() { return outputReserveTokens; }
+    /** 自动压缩点（按模型）：0 = 留空，默认 150K 与比例线取小；≥ 8192 = 显式指定，只受「窗口 − 输出余量」封顶 */
     public void setStableContextTokens(int tokens) {
+        configuredStableContextTokens = tokens >= 8192 ? tokens : 0;
         stableContextTokens = tokens >= 8192 ? tokens : DEFAULT_SOFT_TRIGGER_TOKENS;
     }
     public int stableContextTokens() { return stableContextTokens; }
+    /** 用户填的原始值（0 = 留空）。子 Agent 运行时要传这个：传已代入默认的 150K 会被当成显式设置 */
+    public int configuredStableContextTokens() { return configuredStableContextTokens; }
     public static double normalizedThreshold(double value) {
         return Double.isNaN(value) || Double.isInfinite(value) || value <= 0 || value > 1 ? 0.8 : value;
     }
@@ -255,12 +262,16 @@ public class ContextManager {
     }
 
     /**
-     * 按用户比例触发，但保留配置的单次输出预算（常见窗口至少8192）。
+     * 自动压缩线。用户按模型填了「自动压缩点」：取 min(所填的数, 窗口 − 输出余量)，不再被百分比提前；
+     * 留空：默认 150K 与比例线取小（比例线 = min(窗口 × 比例, 窗口 − 输出余量)，与改动前逐个相同）。
+     * 这里的窗口是安全窗口（含本会话手动上限与服务端超限后学到的值），所以安全兜底只会让线更早。
      * 不再固定扣掉20%，否则90%/95%等用户配置永远无法生效。
      * 工具结果进入历史后，下一次请求前重新估算并判断压缩。
-     * §5.2 autocompact.formula=true 时改公式制：窗口 − min(输出上限,20000) − 13000。
+     * §5.2 autocompact.formula=true 时比例线改公式制：窗口 − min(输出上限,20000) − 13000（只在留空时参与）。
      */
     public int autoCompressAtTokens() {
+        if (configuredStableContextTokens > 0)
+            return Math.min(stableContextTokens, headroom(effectiveMaxContextTokens, outputReserveTokens));
         int trigger = autocompactFormula
                 ? Math.max(1, effectiveMaxContextTokens - Math.min(outputReserveTokens, 20000) - 13000)
                 : triggerAtTokens(effectiveMaxContextTokens, threshold, outputReserveTokens);
@@ -291,8 +302,23 @@ public class ContextManager {
     /** 设置页预览与运行时使用同一算法。小窗口保持旧版测试/本地模型的行为。 */
     public static int triggerAtTokens(int max, double ratio, int outputTokens) {
         int ratioLimit = (int) Math.floor(max * normalizedThreshold(ratio));
+        return Math.max(1, Math.min(ratioLimit, headroom(max, outputTokens)));
+    }
+
+    /** 窗口扣掉单次输出预算后还能装多少输入：自动压缩点的硬上限（窗口小于 16384 时不扣，与旧版一致） */
+    public static int headroom(int max, int outputTokens) {
         int reserve = max < 16384 ? 0 : Math.max(8192, outputTokens > 0 ? outputTokens : 8192);
-        return Math.max(1, Math.min(ratioLimit, Math.max(1, max - reserve)));
+        return Math.max(1, max - reserve);
+    }
+
+    /**
+     * 设置页预览与运行时共用的自动压缩线（不含 autocompact.formula 开关）：
+     * stable > 0 = 用户按模型指定的自动压缩点，只受「窗口 − 输出余量」封顶；
+     * stable = 0 = 留空，默认 150K 与比例线取小。
+     */
+    public static int triggerLine(int window, double ratio, int outputTokens, int stable) {
+        return stable > 0 ? Math.min(stable, headroom(window, outputTokens))
+                : Math.min(DEFAULT_SOFT_TRIGGER_TOKENS, triggerAtTokens(window, ratio, outputTokens));
     }
 
     /**

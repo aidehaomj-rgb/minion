@@ -29,6 +29,37 @@ public class ContextSettingsTest {
             catch(IllegalArgumentException expected) { assertNotNull(expected.getMessage()); }
         }
     }
+    /** 2026-11-28：自动压缩点留空 = 默认（150K 与比例线取小）；填了 = 填多少就在约多少压缩，只受 窗口 − 输出余量 封顶 */
+    @Test public void aBlankTriggerMeansDefaultAndAnExplicitOneIsHonored() {
+        ContextSettings blank=ContextSettings.parse("131072","80","8192","50","");
+        assertEquals(0,blank.stable); assertFalse(blank.explicit()); assertFalse(blank.capped());
+        assertEquals(104857,blank.triggerTokens());
+        assertEquals("留空时仍沿用模型存的比例", 78643, ContextSettings.parse("131072","60","8192","50","  ").triggerTokens());
+        ContextSettings explicit=ContextSettings.parse("131072","60","8192","50"," 120000 ");
+        assertTrue(explicit.explicit()); assertFalse(explicit.capped());
+        assertEquals("不再被 60% 提前到 78643", 120000, explicit.triggerTokens());
+        ContextSettings capped=ContextSettings.parse("131072","80","8192","50","128000");
+        assertTrue("小于窗口、但超过 窗口 − 输出余量 = 122880：按 122880 生效", capped.capped());
+        assertEquals(122880,capped.triggerTokens());
+    }
+    @Test public void theModelListCanShowEachModelsLine() {
+        ModelConfig flash=ModelManager.createDeepseek();   // 窗口 900K、留空
+        assertEquals(150000, ContextSettings.lineOf(flash));
+        ModelConfig qwen=ModelManager.createQwen();        // 窗口 131072、留空
+        assertEquals(104857, ContextSettings.lineOf(qwen));
+        qwen.stableContextTokens=120000;
+        assertEquals(120000, ContextSettings.lineOf(qwen));
+        assertEquals("手改条目没填窗口：按默认 150K 显示", 150000, ContextSettings.lineOf(new ModelConfig()));
+        assertEquals(150000, ContextSettings.lineOf(null));
+        assertEquals("150K", ContextSettings.shortTokens(150000));
+        assertEquals("80K", ContextSettings.shortTokens(80000));
+        assertEquals("约 105K", ContextSettings.shortTokens(104857));
+        assertEquals("约 24.6K", ContextSettings.shortTokens(24576));
+        assertEquals("约 51.8K", ContextSettings.shortTokens(51808));
+        assertEquals("约 20K", ContextSettings.shortTokens(20040));
+        assertEquals("四舍五入到一位小数", "约 20.1K", ContextSettings.shortTokens(20050));
+        assertEquals("约 8.2K", ContextSettings.shortTokens(8192));
+    }
     private static void reject(String w,String p,String o,String k) {
         try { ContextSettings.parse(w,p,o,k); fail("Invalid settings accepted"); }
         catch(IllegalArgumentException expected) { assertNotNull(expected.getMessage()); }
