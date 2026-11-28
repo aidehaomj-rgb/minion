@@ -1,9 +1,15 @@
 package com.minion.gui;
 
 import com.minion.core.agent.RetryProgress;
+import com.minion.gui.theme.Theme;
 import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
+import javafx.geometry.Bounds;
+import javafx.scene.Node;
+import javafx.scene.Scene;
 import javafx.scene.control.Label;
+import javafx.scene.layout.Region;
+import javafx.scene.layout.StackPane;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -102,12 +108,44 @@ public class RunningIndicatorTelemetryTest {
         RunningIndicator indicator = new RunningIndicator();
         fx(() -> {
             indicator.setRunning(true);
+            assertTrue("运行中至少秒表在走", indicator.animating());
             indicator.suspend();   // 确认卡弹出期间
+            assertFalse("隐藏后不能留着动画（动画强引用节点，不停会泄漏）", indicator.animating());
             indicator.setActivity("thinking");
             indicator.resume();
             assertEquals("恢复显示后文案仍是最新活动", "思考中…", text(indicator));
+            assertTrue(indicator.animating());
             indicator.setRunning(false);
             assertFalse(indicator.isVisible());
+            assertFalse(indicator.animating());
+        });
+    }
+
+    /** 用户实测（2026-11-28）：进度线整体右移 48px，盖到秒表上方并伸出右缘，而且紧贴文字顶边 */
+    @Test public void theProgressLineSpansTheRowFromItsLeftEdgeWithoutCoveringTheText() throws Exception {
+        RunningIndicator indicator = new RunningIndicator();
+        fx(() -> {
+            StackPane host = new StackPane(indicator);
+            Scene scene = new Scene(host, 600, 80);
+            scene.getStylesheets().addAll(Theme.STYLESHEET, Theme.WORKBENCH);
+            indicator.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);   // 与主窗口的挂载方式一致
+            indicator.setRunning(true);
+            indicator.setActivity("tool:Bash");
+            host.applyCss();
+            host.layout();
+            Node line = indicator.getChildren().get(4);
+            Bounds bar = line.getBoundsInParent();
+            assertEquals("线从组件左缘开始（relocate(0,0) 会按布局边界换算：流光停在 -48 时线被推到 +48）",
+                    0, bar.getMinX(), 0.01);
+            assertEquals("线横贯整个宽度，不伸出右缘", indicator.getWidth(), bar.getMaxX(), 0.01);
+            for (Node label : new Node[]{indicator.textLabel(), indicator.clockLabel()}) {
+                assertTrue("线在文字上方且留有间隙: 线底 " + bar.getMaxY() + "，文字顶 " + label.getBoundsInParent().getMinY(),
+                        bar.getMaxY() < label.getBoundsInParent().getMinY());
+            }
+            indicator.moveGlow();
+            indicator.tick();
+            assertEquals("流光移动、秒表走字之后线仍在原处", 0, line.getBoundsInParent().getMinX(), 0.01);
+            indicator.setRunning(false);
         });
     }
 }

@@ -68,14 +68,18 @@ public class RunningIndicator extends HBox {
     /** 速率采样 {时间毫秒, token}；onOutputDelta 在模型回调线程上调用，tick 在 FX 线程 */
     private final Object rateLock = new Object();
     private final java.util.ArrayDeque<long[]> samples = new java.util.ArrayDeque<long[]>();
-    private Timeline hud;   // 每秒：秒表、速率、流光位置
-    /** 顶部 2px 进度线：不参与布局，盖在首行顶上（流光在软件渲染管线下按 Motion 规约降级为静态线） */
+    private Timeline hud;   // 每秒：秒表、速率
+    private Timeline glow;  // 每 40 毫秒：流光位置（软件渲染管线下不起，见 Motion）
+    /** 顶部 2px 进度线：不参与布局，盖在本组件顶上；组件的上内边距给线让出位置，不压文字
+     *  （流光在软件渲染管线下按 Motion 规约降级为静态线） */
     private final Group line = new Group();
     private final Rectangle lineBase = new Rectangle();
     private final Rectangle lineGlow = new Rectangle(GLOW_WIDTH, LINE_HEIGHT);
     private static final double LINE_HEIGHT = 2;
     private static final double GLOW_WIDTH = 48;
     private static final double GLOW_PERIOD_MS = 1800;
+    /** 流光的刷新间隔：只改一个平移量，开销可以忽略 */
+    private static final double GLOW_FRAME_MS = 40;
 
     public RunningIndicator() {
         getStyleClass().add("running-indicator");
@@ -110,9 +114,12 @@ public class RunningIndicator extends HBox {
         clip.widthProperty().bind(lineBase.widthProperty());
         line.setClip(clip);
         line.getChildren().addAll(lineBase, lineGlow);
-        // 不参与布局：手动盖在本组件顶上、横贯整个宽度
+        // 不参与布局：手动盖在本组件顶上、横贯整个宽度。
+        // 不能用 relocate(0,0)：它按“布局边界的最小点落在 (0,0)”换算，而流光停在 -48 时这个 Group 的
+        // 布局边界从 -48 开始，relocate 反而把整条线推到 +48（盖到秒表上方并伸出右缘）。直接写 layoutX/Y。
         line.setManaged(false);
-        line.relocate(0, 0);
+        line.setLayoutX(0);
+        line.setLayoutY(0);
         widthProperty().addListener((obs, ov, nv) -> lineBase.setWidth(nv.doubleValue()));
         getChildren().add(line);
     }
@@ -152,7 +159,6 @@ public class RunningIndicator extends HBox {
         }
     }
 
-    /** 每秒一次（FX 线程）：秒表走字、速率读数、流光位置 */
     /** 每秒一次；包内可见供测试直接调用 */
     void tick() {
         clock.setText(HudState.stopwatch(System.currentTimeMillis() - startedAt));
@@ -163,11 +169,23 @@ public class RunningIndicator extends HBox {
         }
         rate.setText(HudState.rate(tokens, HudState.RATE_WINDOW_MS));
         rate.setVisible(!rate.getText().isEmpty());
-        if (!Motion.reduced()) {
-            double width = Math.max(GLOW_WIDTH, getWidth());
-            double progress = (now % (long) GLOW_PERIOD_MS) / GLOW_PERIOD_MS;
-            lineGlow.setTranslateX(-GLOW_WIDTH + progress * (width + GLOW_WIDTH));
-        }
+    }
+
+    /** 流光位置按真实时间算，约每 40 毫秒一帧（放在每秒一次的 tick 里会一格一格地跳） */
+    void moveGlow() {
+        if (Motion.reduced()) return;
+        double width = Math.max(GLOW_WIDTH, getWidth());
+        double progress = (System.currentTimeMillis() % (long) GLOW_PERIOD_MS) / GLOW_PERIOD_MS;
+        lineGlow.setTranslateX(-GLOW_WIDTH + progress * (width + GLOW_WIDTH));
+    }
+
+    /** 供测试：是否还有动画在跑（隐藏后必须为 false——动画强引用节点，不停会泄漏） */
+    boolean animating() {
+        return running(spin) || running(rotateText) || running(hud) || running(glow);
+    }
+
+    private static boolean running(Timeline timeline) {
+        return timeline != null && timeline.getStatus() == Animation.Status.RUNNING;
     }
 
     Label textLabel() { return text; }
@@ -311,12 +329,17 @@ public class RunningIndicator extends HBox {
             }
         }
         startRotateText();
-        // 遥测：每秒走一次秒表、速率与流光（只改属性，软件渲染下开销很小）
+        // 遥测：每秒走一次秒表与速率（只改属性，软件渲染下开销很小）；流光另起一条 40 毫秒的时间线
         if (hud == null) {
             hud = new Timeline(new KeyFrame(Duration.seconds(1), e -> tick()));
             hud.setCycleCount(Animation.INDEFINITE);
             hud.play();
             tick();
+        }
+        if (!Motion.reduced() && glow == null) {
+            glow = new Timeline(new KeyFrame(Duration.millis(GLOW_FRAME_MS), e -> moveGlow()));
+            glow.setCycleCount(Animation.INDEFINITE);
+            glow.play();
         }
     }
 
@@ -334,6 +357,7 @@ public class RunningIndicator extends HBox {
         if (spin != null) { spin.stop(); spin = null; }
         if (rotateText != null) { rotateText.stop(); rotateText = null; }
         if (hud != null) { hud.stop(); hud = null; }
+        if (glow != null) { glow.stop(); glow = null; }
         lineGlow.setTranslateX(-GLOW_WIDTH);
     }
 }

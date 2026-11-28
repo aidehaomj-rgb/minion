@@ -358,7 +358,8 @@
 .status-dot-paused { -fx-fill: #3fb950; } /* 回合结束统一绿灯；内部仍保留暂停状态 */
 
 /* ===== 运行状态指示器（正文区左下角齿轮+文案） ===== */
-.running-indicator { -fx-spacing: 8; }
+/* 上内边距给顶部的 2px 进度线让出位置，线不压文字 */
+.running-indicator { -fx-spacing: 8; -fx-padding: 6 0 0 0; }
 .running-indicator-gear { -fx-fill: #8a8f98; }
 .running-indicator-text { -fx-text-fill: #8a8f98; -fx-font-size: 12px; }
 
