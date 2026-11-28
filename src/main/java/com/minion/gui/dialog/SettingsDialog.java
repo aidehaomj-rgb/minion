@@ -126,31 +126,7 @@ public class SettingsDialog {
         Label defaultHelp = new Label("选择后立即保存；仅影响新会话，旧会话保留原模型。");
         defaultHelp.setWrapText(true);
         final ListView<String> list = new ListView<String>();
-        list.setCellFactory(lv -> new ListCell<String>() {
-            @Override protected void updateItem(String item, boolean empty) {
-                super.updateItem(item, empty);
-                if (empty || item == null) {
-                    setText(null);
-                    setGraphic(null);
-                    return;
-                }
-                setText(item);
-                // 名称右侧：该模型的自动压缩线（如「压缩 150K」），以及新会话默认模型的主色圆点（SVG，替代原 "  ●" 文本）
-                HBox right = new HBox(6);
-                right.setAlignment(Pos.CENTER_LEFT);
-                Label line = new Label("压缩 " + ContextSettings.shortTokens(ContextSettings.lineOf(models.get(item))));
-                line.getStyleClass().add("model-context-line");
-                right.getChildren().add(line);
-                if (item.equals(models.defaultName())) {
-                    SVGPath dot = IconFactory.dot();
-                    IconFactory.size(dot, 8);
-                    right.getChildren().add(dot);
-                }
-                setGraphic(right);
-                setContentDisplay(ContentDisplay.RIGHT);
-                setGraphicTextGap(4);
-            }
-        });
+        list.setCellFactory(lv -> modelListCell(models));
         refresh(list, models);
         list.setPrefSize(360, 240);
 
@@ -250,6 +226,35 @@ public class SettingsDialog {
         return (p == Math.rint(p) ? String.valueOf((long) p) : String.valueOf(p)) + "%";
     }
 
+    /** 模型列表的一行：文字仍是模型名（按名称查找的地方不受影响）；名称右侧是它的自动压缩线（如「压缩 150K」），
+     *  新会话默认模型再带一个主色圆点（SVG，替代原 "  ●" 文本）。包内可见供测试在每个主题下核对可读性。 */
+    static ListCell<String> modelListCell(ModelManager models) {
+        return new ListCell<String>() {
+            @Override protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) {
+                    setText(null);
+                    setGraphic(null);
+                    return;
+                }
+                setText(item);
+                HBox right = new HBox(6);
+                right.setAlignment(Pos.CENTER_LEFT);
+                Label line = new Label("压缩 " + ContextSettings.shortTokens(ContextSettings.lineOf(models.get(item))));
+                line.getStyleClass().add("model-context-line");
+                right.getChildren().add(line);
+                if (item.equals(models.defaultName())) {
+                    SVGPath dot = IconFactory.dot();
+                    IconFactory.size(dot, 8);
+                    right.getChildren().add(dot);
+                }
+                setGraphic(right);
+                setContentDisplay(ContentDisplay.RIGHT);
+                setGraphicTextGap(4);
+            }
+        };
+    }
+
     /** 千分位：150000 → "150,000"（固定用逗号，不随系统区域变） */
     private static String thousands(int n) { return String.format(java.util.Locale.ROOT, "%,d", n); }
 
@@ -347,7 +352,10 @@ public class SettingsDialog {
         trigger.setId("model-stable-context");
 
         grid.addRow(0, new Label("标识名:"), displayName);
-        grid.addRow(1, new Label("URL:"), url);
+        // 输入框预填了完整地址，提示文字（promptText）永远显示不出来：补一行常驻的小字说明
+        Label urlHint = new Label("只填到域名或 /v1 也可以，会自动补全成 …/chat/completions");
+        urlHint.getStyleClass().add("settings-field-hint");
+        grid.addRow(1, new Label("URL:"), new VBox(3, url, urlHint));
         grid.addRow(2, new Label("API Key:"), apiKey);
         grid.addRow(3, new Label("模型名:"), modelName);
         grid.addRow(4, new Label("provider:"), provider);

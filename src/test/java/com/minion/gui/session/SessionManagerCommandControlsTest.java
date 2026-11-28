@@ -65,7 +65,7 @@ public class SessionManagerCommandControlsTest {
         } finally { m.shutdown(); }
     }
 
-    @Test public void theServerSideModelNameMatchesOnlyWhenItIsUnambiguous() throws Exception {
+    @Test public void displayNameWinsThenTheServerSideNameButOnlyWhenItIsUnambiguous() throws Exception {
         try {
             SessionHandle h = open("model-by-name", "按名匹配");
             String first = h.session.modelDisplayName;
@@ -73,20 +73,23 @@ public class SessionManagerCommandControlsTest {
             ModelConfig twinA = base.copy(), twinB = base.copy(), solo = base.copy(), named = base.copy();
             twinA.displayName = "网关甲"; twinA.modelName = "shared-model";
             twinB.displayName = "网关乙"; twinB.modelName = "shared-model";
-            solo.displayName = "Solo 模型"; solo.modelName = "solo-model";
+            solo.displayName = "Solo 模型"; solo.modelName = "solo-server";
             named.displayName = "solo-model"; named.modelName = "another-server-name";
             assertTrue(models.add(twinA)); assertTrue(models.add(twinB));
             assertTrue(models.add(solo)); assertTrue(models.add(named));
 
-            assertTrue(m.modelSwitchFeedback(h, "shared-model").startsWith("有 2 个模型的服务端名称都是「shared-model」"));
+            assertTrue("重名时只列出重名的那几个，不把全部模型都报出来",
+                    m.modelSwitchFeedback(h, "shared-model").startsWith("有 2 个模型的服务端名称都是「shared-model」：网关甲、网关乙；请改用显示名"));
             assertEquals("重名不猜，会话不动", first, h.session.modelDisplayName);
             assertTrue(m.modelSwitchFeedback(h, "不存在的模型").startsWith("没有叫「不存在的模型」的模型。可用："));
-            assertEquals("已切换为：Solo 模型（只影响本会话，全局默认不变）", m.modelSwitchFeedback(h, "SOLO-model"));
+            assertTrue("不写模型名时给出用法", m.modelSwitchFeedback(h, "  ").startsWith("用法：/model <模型名>。可用："));
+            assertEquals("服务端名称唯一时可以按它切", "已切换为：Solo 模型（只影响本会话，全局默认不变）", m.modelSwitchFeedback(h, "SOLO-server"));
             assertEquals("Solo 模型", h.session.modelDisplayName);
             assertEquals("当前已经是：Solo 模型", m.modelSwitchFeedback(h, "Solo 模型"));
-            assertEquals("显示名优先于服务端名称", "已切换为：solo-model（只影响本会话，全局默认不变）",
-                    m.modelSwitchFeedback(h, "solo-model"));
+            assertEquals("显示名不分大小写，且优先于服务端名称", "已切换为：solo-model（只影响本会话，全局默认不变）",
+                    m.modelSwitchFeedback(h, "SOLO-model"));
             assertEquals("solo-model", h.session.modelDisplayName);
+            assertEquals("已切换为：Solo 模型（只影响本会话，全局默认不变）", m.modelSwitchFeedback(h, "solo 模型"));
             assertEquals("没有活动会话", "没有活动会话，模型未切换", m.modelSwitchFeedback(null, "Solo 模型"));
         } finally { m.shutdown(); }
     }
@@ -96,7 +99,7 @@ public class SessionManagerCommandControlsTest {
             SessionHandle h = open("model-running", "运行中切换");
             String first = h.session.modelDisplayName, other = otherThan(first);
             h.running = true;
-            assertTrue(m.modelSwitchFeedback(h, other).startsWith("没有切换"));
+            assertEquals("未切换：当前任务或子 Agent 仍在运行，请结束任务后再切换主模型", m.modelSwitchFeedback(h, other));
             assertEquals(first, h.session.modelDisplayName);
             h.running = false;
             assertTrue(m.modelSwitchFeedback(h, other).startsWith("已切换为：" + other));

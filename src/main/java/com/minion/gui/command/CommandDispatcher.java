@@ -114,8 +114,8 @@ public class CommandDispatcher {
 
     public CommandDispatcher rewind(RewindApi api) { this.rewind = api; return this; }
 
-    /** 会话级开关（输入舱按钮 2026-11-28 起改为命令驱动）：/model、/auto、/full、/default 与 /new 由会话管理器
-     *  执行真正的切换并返回反馈文案；分发器不认识 SessionManager，没接线时命令回「未接线」。 */
+    /** 会话级开关（输入舱的两个下拉与斜杠命令是同一套开关的两个入口）：/model、/auto、/full、/default 与 /new
+     *  由会话管理器执行真正的切换并返回反馈文案；分发器不认识 SessionManager，没接线时命令回「未接线」。 */
     public interface SessionControls {
         /** 可用模型的显示名 */
         List<String> models();
@@ -213,7 +213,7 @@ public class CommandDispatcher {
         if ("/clear".equals(cmd) || "/reset".equals(cmd) || "/清空".equals(cmd))
             return "会话清空：请新建对话（/new 或 Ctrl+N）；CLI 用 minion -p（每次独立）";
         if ("/model".equals(cmd) || "/模型".equals(cmd)) return modelText(h, parts);
-        // 对话级权限（只改本对话 ConfirmGate 的会话态，不落盘；deny 规则仍拒绝）。全局权限策略仍是 /permissions
+        // 对话级权限（只改本项目共用的那扇 ConfirmGate 的会话态，不落盘；deny 规则仍拒绝）。全局权限策略仍是 /permissions
         if ("/auto".equals(cmd) || "/自动审批".equals(cmd)) return permissionText("auto");
         if ("/full".equals(cmd) || "/完全授权".equals(cmd)) return permissionText("full");
         if ("/default".equals(cmd) || "/逐次确认".equals(cmd)) return permissionText("default");
@@ -387,6 +387,15 @@ public class CommandDispatcher {
         return parts.length > 1 ? parts[1].trim() : "";
     }
 
+    /** 输入的是不是 /help 清单里列出的命令（不带参数也能执行的那些）。
+     *  任务运行中在输入框里输入这类命令时立即执行，而不是把“/auto”这几个字排给下一个任务。 */
+    public static boolean isDocumented(String input) {
+        if (input == null || !input.trim().startsWith("/")) return false;
+        String cmd = input.trim().split("\\s+")[0].toLowerCase(Locale.ROOT);
+        for (String[] entry : helpCatalog()) if (entry[0].equals(cmd)) return true;
+        return false;
+    }
+
     private String statusText(SessionHandle h) {
         return "会话: " + (h.title != null ? h.title : h.id)
                 + "\n模型: " + (h.session != null ? h.session.modelName : "未知")
@@ -460,9 +469,9 @@ public class CommandDispatcher {
                 + "/review          下一条消息使用独立只读审查模式\n"
                 + "/normal          下一条消息恢复普通模式\n"
                 + "/model [模型名]  查看可用模型，或切换本会话的模型\n"
-                + "/auto            本对话自动审批（不再逐次确认）\n"
-                + "/full            本对话完全授权（高危操作直接放行）\n"
-                + "/default         本对话恢复逐次确认\n"
+                + "/auto            本项目全部对话自动审批（不再逐次确认）\n"
+                + "/full            本项目全部对话完全授权（高危操作直接放行）\n"
+                + "/default         本项目全部对话恢复逐次确认\n"
                 + "/task /agents    查看当前目标、断点、子Agent分工与记录\n"
                 + "/sessions [关键词]  搜索会话；/session fork|pin|archive|export\n"
                 + "/new [项目名]   在指定项目新建对话（留空=当前项目）\n"

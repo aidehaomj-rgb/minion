@@ -393,6 +393,8 @@
 /* 设置 → 模型 列表右侧的「压缩 150K」：同样是 graphic 内的 Label，须显式上色 */
 .model-context-line { -fx-text-fill: #98a0ab; -fx-font-size: 12px; }
 .list-view .list-cell:selected .model-context-line { -fx-text-fill: #aeb6c4; }
+/* 设置窗里字段下方的常驻说明小字 */
+.settings-field-hint { -fx-text-fill: #98a0ab; -fx-font-size: 12px; }
 
 /* 无边框窗口边缘（Task 9 拖拽用） */
 .resize-edge { -fx-background-color: transparent; }

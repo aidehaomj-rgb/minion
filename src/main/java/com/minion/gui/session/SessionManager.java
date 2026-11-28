@@ -1764,26 +1764,36 @@ public class SessionManager {
         return names;
     }
 
-    /** /model <名> 的反馈版：只切换当前会话，不动全局默认。先按显示名精确匹配，否则按服务端模型名匹配且必须唯一
-     *  （同名不同接口不猜）；运行中被拒的提示由 {@link #selectModelForSession} 给出。 */
+    /** /model <名> 的反馈版：只切换当前会话，不动全局默认。先按显示名匹配（不分大小写，须唯一），再按服务端模型名
+     *  匹配（同样须唯一）——同名不同接口不猜。任务运行中直接说明原因；其余被拒的情况由 {@link #selectModelForSession} 兜底。 */
     public String modelSwitchFeedback(SessionHandle h, String name) {
-        ModelConfig target = models.get(name);
+        String query = name == null ? "" : name.trim();
+        if (query.isEmpty()) return "用法：/model <模型名>。可用：" + String.join("、", modelNames());
+        ModelConfig target = models.get(query);
         if (target == null) {
-            List<ModelConfig> sameModelName = new ArrayList<ModelConfig>();
-            for (ModelConfig candidate : models.list())
-                if (candidate.modelName != null && candidate.modelName.equalsIgnoreCase(name)) sameModelName.add(candidate);
-            if (sameModelName.size() > 1)
-                return "有 " + sameModelName.size() + " 个模型的服务端名称都是「" + name + "」，请改用显示名：/model <"
-                        + String.join("> 或 /model <", modelNames()) + ">";
-            target = sameModelName.isEmpty() ? null : sameModelName.get(0);
+            List<ModelConfig> byDisplayName = new ArrayList<ModelConfig>(), byModelName = new ArrayList<ModelConfig>();
+            for (ModelConfig candidate : models.list()) {
+                if (candidate.displayName != null && candidate.displayName.equalsIgnoreCase(query)) byDisplayName.add(candidate);
+                else if (candidate.modelName != null && candidate.modelName.equalsIgnoreCase(query)) byModelName.add(candidate);
+            }
+            if (byDisplayName.size() == 1) target = byDisplayName.get(0);
+            else if (byDisplayName.size() > 1)
+                return "有 " + byDisplayName.size() + " 个模型的显示名都是「" + query + "」（只差大小写），无法确定切到哪个";
+            else if (byModelName.size() > 1) {
+                List<String> twins = new ArrayList<String>();
+                for (ModelConfig twin : byModelName) twins.add(twin.displayName);
+                return "有 " + byModelName.size() + " 个模型的服务端名称都是「" + query + "」：" + String.join("、", twins)
+                        + "；请改用显示名，如 /model " + twins.get(0);
+            } else if (byModelName.size() == 1) target = byModelName.get(0);
         }
         if (target == null)
-            return "没有叫「" + name + "」的模型。可用：" + String.join("、", modelNames()) + "（新增或修改请到设置里）";
+            return "没有叫「" + query + "」的模型。可用：" + String.join("、", modelNames()) + "（新增或修改请到设置里）";
         if (h == null || h.deleted) return "没有活动会话，模型未切换";
         if (target.displayName.equals(h.session.modelDisplayName)) return "当前已经是：" + target.displayName;
+        if (h.running) return "未切换：当前任务或子 Agent 仍在运行，请结束任务后再切换主模型";
         return selectModelForSession(h, target.displayName)
                 ? "已切换为：" + target.displayName + "（只影响本会话，全局默认不变）"
-                : "没有切换：会话不可用，或当前任务 / 子 Agent 仍在运行（见上方提示）";
+                : "未切换：当前会话不可用，或任务刚开始运行";
     }
 
     private void replaceSessionModel(SessionHandle h, ModelConfig mc) {
@@ -2525,8 +2535,8 @@ public class SessionManager {
         return current + " → " + next;
     }
 
-    /** H2 对话级权限选择（会话内存态，不落盘；作用域=工作空间会话上下文，与"本会话允许"一致）。
-     *  主/子agent共用同一 ConfirmGate，选择后本对话两者都不再弹确认；deny 规则仍拒绝。
+    /** 对话级权限选择（会话内存态，不落盘）。作用域是本项目的全部对话：一个项目共用一扇 ConfirmGate，
+     *  主/子Agent 也共用它——选了之后本项目里所有对话都不再弹确认；deny 规则仍拒绝。
      *  choice: default=逐次确认 / auto=自动审批 / full=完全授权。返回反馈文案。 */
     public String setConversationPermission(String choice) {
         SessionHandle h = currentSession;
@@ -2536,12 +2546,12 @@ public class SessionManager {
         if ("auto".equals(choice)) {
             gate.clearSessionPermissionMode();
             gate.setSessionAutoApprove(true);
-            return "对话权限：自动审批——本对话主/子Agent不再弹确认（deny 规则仍拒绝；重启后恢复默认）";
+            return "对话权限：自动审批——本项目的全部对话（含子Agent）不再弹确认（deny 规则仍拒绝；重启后恢复默认）";
         }
         if ("full".equals(choice)) {
             gate.setSessionPermissionMode("full");
             gate.setSessionAutoApprove(true);
-            return "对话权限：完全授权——本对话主/子Agent高危操作直接放行（deny 规则仍拒绝；重启后恢复默认）";
+            return "对话权限：完全授权——本项目的全部对话（含子Agent）高危操作直接放行（deny 规则仍拒绝；重启后恢复默认）";
         }
         gate.clearSessionPermissionMode();
         gate.setSessionAutoApprove(false);

@@ -73,6 +73,22 @@ public class CommandDispatcherSessionControlsTest {
         assertTrue(dispatcher.dispatch(null, "/default").contains("未接线"));
     }
 
+    /** /help 清单里的命令在任务运行中也要能立即执行（见 InputViewRunningCommandFxTest） */
+    @Test public void documentedCommandsAreRecognisedWithOrWithoutArguments() {
+        for (String text : new String[]{"/auto", "/model", "/model qwen3-max", "/PLAN", "/new 科室材料", "  /compact  "})
+            assertTrue(text, CommandDispatcher.isDocumented(text));
+        for (String text : new String[]{"/autox", "/notacommand", "/skill-brainstorming", "auto", "", "  ", "/"})
+            assertFalse(text, CommandDispatcher.isDocumented(text));
+        assertFalse(CommandDispatcher.isDocumented(null));
+    }
+
+    @Test public void theHelpSaysThePermissionCommandsCoverEveryConversationOfTheProject() {
+        String help = new CommandDispatcher().dispatch(null, "/help");
+        assertTrue(help, help.contains("/auto            本项目全部对话自动审批"));
+        assertTrue(help, help.contains("/full            本项目全部对话完全授权"));
+        assertTrue(help, help.contains("/default         本项目全部对话恢复逐次确认"));
+    }
+
     @Test public void helpListsTheNewCommandsSoThePaletteGetsThemToo() {
         String help = new CommandDispatcher().dispatch(null, "/help");
         assertTrue(help, help.contains("/model [模型名]"));

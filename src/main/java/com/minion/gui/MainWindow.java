@@ -347,7 +347,7 @@ public class MainWindow {
         permissionButton.setMaxWidth(150);
         permissionButton.setMinWidth(0);
         permissionButton.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
-        permissionButton.setTooltip(new Tooltip("对话级权限：仅本对话生效、不落盘、重启恢复默认。\n自动审批/完全授权后本对话主/子Agent不再弹确认；deny 规则仍拒绝。"));
+        permissionButton.setTooltip(new Tooltip("项目级权限：对本项目的全部对话生效（含子Agent）、不落盘、重启恢复默认。\n自动审批/完全授权后不再弹确认；deny 规则仍拒绝。"));
         refreshPermissionMenu();
         // 只读状态「规划中」：模式胶囊已移除（/plan、/normal 即可），规划是否已武装靠它提示
         inputView.setDockStatusSource(this::dockStatus);
@@ -673,6 +673,7 @@ public class MainWindow {
                     manager.toggleThinking();
                 } else if ("permission_mode_cycle".equals(action)) {
                     h.controller.onSystem("权限模式循环: " + manager.cyclePermissionMode());
+                    afterCommand.run(); // 自动审批开着时下拉显示的级别由全局模式反推，Shift+Tab 换了模式要跟着刷新
                 } else if ("model_select".equals(action)) {
                     manager.dispatchCommand(h, "/model");
                 } else if ("history_search".equals(action)) {
@@ -741,7 +742,7 @@ public class MainWindow {
 
     /** 欢迎页副标题随当前项目变化（切换工作空间后欢迎页重新出现时文案要对） */
     private void refreshWelcome() {
-        if (welcomeDescription == null || manager == null || manager.workspaces() == null) return;
+        if (welcomeDescription == null) return;
         welcomeDescription.setText("当前项目「" + com.minion.gui.session.ProjectPicker.displayName(manager.workspaces().currentName())
                 + "」。在下方输入任务会在这个项目里新建对话，也可以从左侧继续已有对话。");
     }
@@ -1064,7 +1065,7 @@ public class MainWindow {
         SessionHandle current = manager.currentSession();
         ModelConfig selected = manager.modelForSession(current);
         String selectedName = selected == null ? "" : selected.displayName;
-        modelButton.setDisable(current == null);
+        modelButton.setDisable(current == null || current.deleted);
         modelButton.setText(selectedName);
         modelButton.setAccessibleText("当前模型：" + selectedName);
         modelButton.getItems().clear();
@@ -1086,7 +1087,7 @@ public class MainWindow {
         if (permissionButton == null) return;
         SessionHandle current = manager.currentSession();
         String choice = manager.conversationPermission();
-        permissionButton.setDisable(current == null);
+        permissionButton.setDisable(current == null || current.deleted);
         permissionButton.setText("权限: " + permissionLabel(choice));
         permissionButton.setAccessibleText("对话权限：" + permissionLabel(choice));
         // 盾牌按级别取色：默认=强调色，自动审批=警告色，完全授权=危险色

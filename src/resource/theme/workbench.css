@@ -474,9 +474,13 @@
     -fx-text-fill: -wb-muted; -fx-font-size: 13px;
 }
 .minion-workbench .project-sidebar .sidebar-row-label { -fx-text-fill: -wb-secondary; -fx-font-size: 14px; }
-/* 设置 → 模型 列表右侧的「压缩 150K」：graphic 内的 Label 不继承 .list-cell 的文字色，须显式上色 */
-.minion-workbench .model-context-line { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
-.minion-workbench .list-view .list-cell:selected .model-context-line { -fx-text-fill: -wb-secondary; }
+/* 设置 → 模型 列表右侧的「压缩 150K」：graphic 内的 Label 不继承 .list-cell 的文字色，须显式上色。
+   选择器要压过上面 .settings-workbench .label 的 -wb-ink（浅色主题下那是深色字），
+   而这个列表的单元格底色在各主题下都沿用 theme.css 的深色，所以这里用固定的浅色 */
+.minion-workbench.settings-workbench .list-cell .model-context-line { -fx-text-fill: #98a0ab; -fx-font-size: 12px; }
+.minion-workbench.settings-workbench .list-view .list-cell:selected .model-context-line { -fx-text-fill: #aeb6c4; }
+/* 设置窗里字段下方的常驻说明小字 */
+.minion-workbench.settings-workbench .settings-field-hint { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
 .minion-workbench .project-sidebar .list-cell.project-row .sidebar-row-label { -fx-text-fill: -wb-ink; -fx-font-size: 15px; }
 .minion-workbench .project-sidebar .list-cell.conversation-row { -fx-padding: 6 4 6 24; -fx-background-radius: 6; }
 .minion-workbench .project-sidebar .list-cell:filled:hover,

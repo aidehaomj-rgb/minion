@@ -292,7 +292,7 @@ public class InputView extends VBox {
         HBox.setHgrow(spacer, Priority.ALWAYS);
         bottomRow.setAlignment(Pos.CENTER_LEFT);
         bottomRow.getStyleClass().add("composer-actions");
-        // 只读状态（规划中 / 自动审批 / 完全授权）：发送键左侧，没有这些状态时隐藏且不占位
+        // 只读状态「规划中」：发送键左侧，规划没有武装时隐藏且不占位（权限级别由权限下拉一直显示）
         dockStatusLabel.getStyleClass().add("dock-status");
         dockStatusLabel.setTooltip(new javafx.scene.control.Tooltip("规划中：下一条任务用只读计划模式（/normal 取消）"));
         dockStatusLabel.setMinWidth(0);
@@ -851,7 +851,7 @@ public class InputView extends VBox {
                 current=h;
                 restoreDraft(h);
                 contextRing.setBreakdown(null);   // 构成明细属于上一个会话
-                refreshDockStatus();              // 规划武装与对话权限都是跟着会话走的
+                refreshDockStatus();              // 规划是否已武装是跟着会话走的
                 refreshContextItems(h);
                 if (ideSelectionRow.isVisible()) onIdeConnection(h, manager != null && manager.ideConnected());   // T22：桥接状态跟着当前会话
             }
@@ -1188,7 +1188,16 @@ public class InputView extends VBox {
                 if (text == null || text.trim().isEmpty()) return;
                 List<ImagePart> images = composedImages();
                 clearComposer();
-                stagePendingGuide(text, images); // 默认下个任务；“立即引导”才注入当前任务
+                // 任务运行中输入的是 /help 清单里的命令（/auto、/model、/plan …）：立即执行。排给下一个任务的话，
+                // 模型收到的就是“/auto”这几个字。命令面板本来就能在运行中执行这些命令，这里只是补上输入框这一入口
+                if (images.isEmpty() && current != null && com.minion.gui.command.CommandDispatcher.isDocumented(text)) {
+                    manager.dispatchCommand(current, text);
+                    refreshDockStatus();
+                    if (afterCommand != null) afterCommand.run();
+                    refreshPendingGuideRow();
+                    break;
+                }
+                stagePendingGuide(text, images); // 其余文字：默认下个任务；“立即引导”才注入当前任务
                 break;
             }
             case ANSWER: {

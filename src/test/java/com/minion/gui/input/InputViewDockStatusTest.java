@@ -20,7 +20,8 @@ import java.util.*;
 import java.util.concurrent.*;
 import static org.junit.Assert.*;
 
-/** 输入舱只读状态（规划中 / 自动审批 / 完全授权）：没有这些状态时隐藏且不占位，有才出现在发送键左侧。 */
+/** 输入舱只读状态「规划中」：规划没有武装时隐藏且不占位，有才出现在发送键左侧（两个下拉的左边）；
+ *  另核对权限 / 模型两个下拉的位置（用户 2026-11-28 更正：只去掉三段式胶囊，两个下拉保留）。 */
 public class InputViewDockStatusTest {
     @Rule public TemporaryFolder temp=new TemporaryFolder();
     SessionManager manager;InputView view;SessionHandle a;
