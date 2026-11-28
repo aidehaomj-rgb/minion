@@ -73,9 +73,11 @@ public class PlanSuggestBarTest {
     }
 
     @Test public void theBarSitsAtTheTopOfTheComposerFrame() throws Exception {
-        // 与真实输入舱同构：InputView 在构造里把建议条放在 frame 的第 0 行（待引导行之上、输入框之上）
+        // 与真实输入舱同构：InputView 在构造里把建议条放在 frame 的第 0 行（待引导行之上、输入框之上）；
+        // 后面可以再插别的行（如 T22 的 IDE 选区提示），但建议条必须排在最前
         String source = new String(java.nio.file.Files.readAllBytes(
                 java.nio.file.Paths.get("src/main/java/com/minion/gui/input/InputView.java")), java.nio.charset.StandardCharsets.UTF_8);
-        assertTrue(source.contains("frame.getChildren().addAll(planSuggestBar, pendingGuideRow, composer, bottomRow);"));
+        assertTrue(source, source.contains("frame.getChildren().addAll(planSuggestBar, ")
+                && source.contains("pendingGuideRow, composer, bottomRow);"));
     }
 }
