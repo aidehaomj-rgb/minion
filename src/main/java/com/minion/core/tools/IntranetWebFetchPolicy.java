@@ -52,6 +52,11 @@ public final class IntranetWebFetchPolicy {
         return domainSuffixes.isEmpty() && cidrs.isEmpty() && exactIps.isEmpty();
     }
 
+    /** 严格模式（路线图 T19 站点检索用）：主机必须命中白名单——公网地址也不放行，只抓用户列出的内网主机。 */
+    public boolean includes(String url) {
+        return !isEmpty() && whitelisted(url);
+    }
+
     /** 该 URL 是否允许抓取（公网按既有 SSRF 规则；内网须命中白名单） */
     public boolean allows(String url) {
         if (WebFetchTool.isPrivateHost(url)) return whitelisted(url);

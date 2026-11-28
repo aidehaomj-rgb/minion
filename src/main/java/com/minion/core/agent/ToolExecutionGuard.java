@@ -99,6 +99,7 @@ public final class ToolExecutionGuard {
             if("Build".equals(name))return Arrays.asList("detect","artifacts","verify").contains(action);
             if("Artwork".equals(name))return com.minion.core.tools.artwork.ArtworkTool.readOnlyAction(action);
             if("Document".equals(name))return com.minion.core.tools.data.DocumentTool.readOnlyAction(action);
+            if("SiteSearch".equals(name))return com.minion.core.tools.knowledge.SiteSearchTool.readOnlyAction(action);
             if("Excel".equals(name))return com.minion.core.tools.data.ExcelTool.readOnlyAction(action)
                     &&(!args.has("filter")||args.get("filter").isJsonNull()||args.get("filter").getAsString().trim().isEmpty());
         }
@@ -209,7 +210,8 @@ public final class ToolExecutionGuard {
         }
         ToolResourceScope resources=ToolResourceScope.resolve(tool.name(),args,workspace);
         boolean browserCall=browser(tool.name(),args);
-        boolean networkOnly=tool instanceof com.minion.core.tools.db.DbTool||"WebFetch".equals(tool.name())||("ArtifactVerification".equals(tool.name())&&args.has("action")&&"http".equals(args.get("action").getAsString()));
+        // SiteSearch 的 refresh 是一轮限速抓取（可能长达几分钟），只写自己的 .session/site-cache，不攥进程级文件锁
+        boolean networkOnly=tool instanceof com.minion.core.tools.db.DbTool||"WebFetch".equals(tool.name())||"SiteSearch".equals(tool.name())||("ArtifactVerification".equals(tool.name())&&args.has("action")&&"http".equals(args.get("action").getAsString()));
         // BrowserSession is shared across conversations. A stuck download must not
         // make another browser turn wait forever for its synchronized methods.
         boolean processObservation="Process".equals(tool.name())&&readOnly(tool.name(),args);

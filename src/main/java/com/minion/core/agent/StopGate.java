@@ -295,6 +295,7 @@ public final class StopGate {
     /** Evidence standard is stricter than the execution lock's conservative read-only test. */
     public static boolean mutationEvidence(String tool,JsonObject args) {
         if(tool==null)return false;
+        if("SiteSearch".equals(tool))return false;   // 抓内网页面建索引不是对用户文件的变更，不能当完成证据
         if(Arrays.asList("DbMysql","DbPostgres","DbOracle","BrowserScreenshot","BrowserDebug","ArtifactVerification","DiscoverTools",
                 "Read","ViewImage","Glob","Grep").contains(tool))return false;
         String action="";

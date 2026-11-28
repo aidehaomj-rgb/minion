@@ -87,6 +87,8 @@ public final class FeatureFlags {
             {"permissions.managedOnly", "false", "4.1", "新会话", false},
             {"notify.channel", "tray", "10.8", "立即", false},
             {"knowledge.search.index.enabled", "true", "三批B1", "立即", false},
+            {"knowledge.site.enabled", "false", "T19", "新会话", false},
+            {"knowledge.site.urls", "", "T19", "新会话", false},
             {"session.recall.enabled", "true", "三批B3", "新会话", false},
             {"intent.clarify.policy", "conservative", "三批D1", "新会话", false},
             {"intent.ledger.dedupe", "true", "三批D4", "新会话", false},

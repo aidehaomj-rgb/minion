@@ -127,6 +127,10 @@ public class Config {
     public String sharedKnowledgeDir() { return get("knowledge.shared.dir", ""); }
     /** 三批 B1：知识库 search 走 BM25 索引（默认 true；任何异常自动回退旧全量扫描）。 */
     public boolean knowledgeSearchIndexEnabled() { return Boolean.parseBoolean(get("knowledge.search.index.enabled", "true")); }
+    /** 路线图 T19 / 三批 B2：内网站点离线检索工具 SiteSearch（默认 false；另需 tools.webfetch.intranet.enabled 与非空白名单）。 */
+    public boolean knowledgeSiteEnabled() { return Boolean.parseBoolean(get("knowledge.site.enabled", "false")); }
+    /** 站点检索的种子 URL（逗号分隔）。 */
+    public String knowledgeSiteUrls() { return get("knowledge.site.urls", ""); }
     /** 三批 B3：会话历史主动召回工具 SessionRecall（默认 true；纯只读本地，仅当前项目）。 */
     public boolean sessionRecallEnabled() { return Boolean.parseBoolean(get("session.recall.enabled", "true")); }
     /** 三批 D1：澄清策略 conservative（默认，零行为变化）/ proactive（opt-in 主动澄清）。 */

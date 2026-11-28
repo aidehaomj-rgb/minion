@@ -50,6 +50,7 @@ public final class ToolLabels {
             case "textprocess": return "处理文本";
             case "artifactverification": return "核验产物";
             case "knowledge": return "检索知识库";
+            case "sitesearch": return "检索内网站点";
             case "sessionrecall": return "检索历史会话";
             case "memory": return "访问记忆";
             case "taskoutput": return "查看后台任务";

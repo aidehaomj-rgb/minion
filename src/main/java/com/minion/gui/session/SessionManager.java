@@ -833,6 +833,10 @@ public class SessionManager {
         registry.register(new DocumentTool(workspace, python, checkpoints,config,gate));
         registry.register(new TextProcessTool(workspace, checkpoints));
         registry.register(new KnowledgeTool(workspace, config));
+        // 路线图 T19 / 三批 B2：内网站点离线检索（默认不注册；只抓 tools.webfetch.intranet.allowlist 列出的主机）
+        if (config.knowledgeSiteEnabled())
+            registry.register(new com.minion.core.tools.knowledge.SiteSearchTool(workspace, config,
+                    new com.minion.core.tools.IntranetWebFetchPolicy(config.toolsWebfetchIntranetAllowlist())));
         registry.register(new MemoryTool(workspace, checkpoints, ctx.store, session.id, session, jarDir));
         // 三批 B3：会话历史主动召回（只读，session.recall.enabled 默认 true，仅当前项目）
         if (config.sessionRecallEnabled())
