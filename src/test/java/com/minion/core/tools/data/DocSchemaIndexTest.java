@@ -267,13 +267,31 @@ public class DocSchemaIndexTest {
         Path cache = DocSchemaIndex.cacheDir(root);
         DocSchemaIndex.prewarm(root, cache);
         DocSchemaIndex.prewarm(root, cache);                     // 同一根目录不重复预热
+        // 写入是“建目录 → 写 .tmp → 原子改名”：要等到改名后的文件出现，不能只等目录（机器慢时目录先建好、文件还没落盘）
         long until = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(15);
-        while (System.currentTimeMillis() < until && !Files.isDirectory(cache)) Thread.sleep(20);
-        assertTrue("后台应把大纲写进缓存", Files.isDirectory(cache) && Files.list(cache).count() == 1);
-        assertTrue(Files.isDirectory(cache) && new String(Files.readAllBytes(Files.list(cache).findFirst().get()), StandardCharsets.UTF_8).startsWith("#minion-doc-schema 1\nWord\t"));
+        java.util.List<Path> outlines = new java.util.ArrayList<Path>();
+        while (System.currentTimeMillis() < until && outlines.isEmpty()) {
+            outlines = writtenOutlines(cache);
+            if (outlines.isEmpty()) Thread.sleep(20);
+        }
+        assertEquals("后台应把大纲写进缓存（只写这一份）", 1, outlines.size());
+        assertTrue(new String(Files.readAllBytes(outlines.get(0)), StandardCharsets.UTF_8).startsWith("#minion-doc-schema 1\nWord\t"));
         assertEquals("【Word】章节 1", DocSchemaIndex.cached(root.resolve("w.docx"), cache).substring(0, "【Word】章节 1".length()));
         DocSchemaIndex.prewarm(root.resolve("missing"), null);  // 不存在的根目录 / 没有缓存目录：静默
         DocSchemaIndex.prewarm(null, cache);
+    }
+
+    /** 缓存目录里已落盘的大纲文件（忽略还在写的 .tmp）；目录不存在或一个都没有时返回空列表 */
+    private static java.util.List<Path> writtenOutlines(Path cache) throws IOException {
+        java.util.List<Path> out = new java.util.ArrayList<Path>();
+        if (!Files.isDirectory(cache)) return out;
+        try (java.util.stream.Stream<Path> files = Files.list(cache)) {
+            for (java.util.Iterator<Path> it = files.iterator(); it.hasNext(); ) {
+                Path p = it.next();
+                if (!p.getFileName().toString().endsWith(".tmp")) out.add(p);
+            }
+        }
+        return out;
     }
 
     @Test public void wordHeadingLevelIsInheritedThroughBasedOn() throws Exception {
