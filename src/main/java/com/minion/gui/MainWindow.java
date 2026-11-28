@@ -375,6 +375,7 @@ public class MainWindow {
         taskButton.setGraphic(outlineIcon("M6 3h9v14H5V6z M7 8h6 M7 12h6"));
         taskButton.setTooltip(new Tooltip("主任务断点、子Agent、队列、上下文预算和旁支提问"));
         taskButton.setOnAction(e -> { SessionHandle h=manager.currentSession(); if(h!=null) new TaskDashboard(stage,manager,h).show(); });
+        manager.autoStartIdeBridge();   // 路线图 T22：ide.bridge.enabled=true 时启动即监听（默认关，直接返回；新 / 旧界面一样）
         if (flow) {
             // 一体顶栏（路线图 T10）：徽标与侧栏折叠键 | 面包屑 + 紧凑页签 + Ctrl+K 入口 | 任务徽章、工作区开关、窗口三键
             root.setTop(buildUnifiedTopBar(tabs, taskButton, reportButton));
