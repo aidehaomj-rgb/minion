@@ -2,31 +2,20 @@ package com.minion.gui.input;
 
 import com.minion.core.agent.ExecutionMode;
 
-import java.util.ArrayList;
-import java.util.List;
-
 /**
  * 输入舱底部的两条纯规则，可单测。
  *
- * <p>状态文字：模式胶囊、权限下拉、模型下拉 2026-11-28 起移除，功能改由 /plan、/auto、/full、/default、
- * /model 调用；输入框旁只留一枚只读状态，提示「设了就一直生效」的东西——已给下一条任务武装规划，
- * 或本对话权限是自动审批 / 完全授权。不新增任何权限语义。
+ * <p>只读状态「规划中」：三段式模式胶囊 2026-11-28 起移除（规划用 /plan、/normal 即可），已给下一条任务武装规划时
+ * 靠这枚只读状态提示。权限级别与当前模型由旁边的权限下拉、模型下拉一直显示，这里不重复
+ * （用户同日更正：只去掉胶囊那一个控件，两个下拉保留）。
  */
 public final class DockModes {
     private DockModes() { }
 
-    /** 输入舱只读状态的文字；返回 null 表示不显示。
-     *  任务运行中不显示「规划中」：武装的模式已被本条任务用掉（或刚开始用），这时显示会误导。 */
-    public static String statusText(boolean running, ExecutionMode armed, String permission) {
-        return statusText(running ? null : armed, permission);
-    }
-
-    private static String statusText(ExecutionMode armed, String permission) {
-        List<String> states = new ArrayList<String>();
-        if (armed == ExecutionMode.PLAN) states.add("规划中");
-        if ("auto".equals(permission)) states.add("自动审批");
-        else if ("full".equals(permission)) states.add("完全授权");
-        return states.isEmpty() ? null : String.join(" · ", states);
+    /** 规划已武装时返回「规划中」，否则返回 null（不显示）。
+     *  任务运行中不显示：武装的模式已被本条任务用掉（或刚开始用），这时显示会误导。 */
+    public static String statusText(boolean running, ExecutionMode armed) {
+        return !running && armed == ExecutionMode.PLAN ? "规划中" : null;
     }
 
     /** 输入舱宽度规则（纯函数）：flow 下与阅读列同宽（上限 0 表示铺满），classic 保持原来的黄金比例规则 */

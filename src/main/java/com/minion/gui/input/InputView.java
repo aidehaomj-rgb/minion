@@ -294,8 +294,7 @@ public class InputView extends VBox {
         bottomRow.getStyleClass().add("composer-actions");
         // 只读状态（规划中 / 自动审批 / 完全授权）：发送键左侧，没有这些状态时隐藏且不占位
         dockStatusLabel.getStyleClass().add("dock-status");
-        dockStatusLabel.setTooltip(new javafx.scene.control.Tooltip("规划中：下一条任务用只读计划模式（/normal 取消）\n"
-                + "自动审批 / 完全授权：本对话不再逐次确认（/default 恢复）"));
+        dockStatusLabel.setTooltip(new javafx.scene.control.Tooltip("规划中：下一条任务用只读计划模式（/normal 取消）"));
         dockStatusLabel.setMinWidth(0);
         dockStatusLabel.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
         dockStatusLabel.setVisible(false);
@@ -360,7 +359,23 @@ public class InputView extends VBox {
 
     /** 只读状态的文字来源（主窗口注入，FX 线程取值；null / 空 = 不显示） */
     private java.util.function.Supplier<String> dockStatus;
+    /** 斜杠命令本地执行完之后的回调：/model、/auto 等改掉的状态要反映到主窗口的两个下拉上 */
+    private Runnable afterCommand;
     private final Label dockStatusLabel = new Label();
+
+    /** 输入框底部固定入口：放在发送箭头左侧，不受会话页签宽度影响。 */
+    public void setModelSelector(Node selector) {
+        if (selector == null) return;
+        bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
+    }
+
+    /** H2 对话级权限选择器：与模型选择器同排（发送键左侧），先装配者在左。 */
+    public void setPermissionSelector(Node selector) {
+        if (selector == null) return;
+        bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
+    }
+
+    public void setAfterCommand(Runnable hook) { this.afterCommand = hook; }
 
     public void setDockStatusSource(java.util.function.Supplier<String> source) {
         this.dockStatus = source;
@@ -1207,7 +1222,9 @@ public class InputView extends VBox {
         // 带图消息不走斜杠命令分发（图片无法本地处理，照发普通消息）
         if (images.isEmpty()) {
             manager.dispatchCommand(target, text); // 斜杠命令本地分发；普通消息走 send
-            refreshDockStatus();                   // /plan、/auto 等改的是「设了就一直生效」的状态，立刻反映
+            refreshDockStatus();                   // /plan 改的是「设了就一直生效」的状态，立刻反映
+            // 斜杠命令（/model、/auto 等）会改掉两个下拉显示的状态：通知主窗口刷新。普通消息不必重建菜单
+            if (afterCommand != null && text.trim().startsWith("/")) afterCommand.run();
             refreshPendingGuideRow();
         } else {
             manager.send(target, text, images);

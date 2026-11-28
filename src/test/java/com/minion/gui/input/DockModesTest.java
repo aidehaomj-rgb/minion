@@ -5,21 +5,19 @@ import org.junit.Test;
 
 import static org.junit.Assert.*;
 
-/** 输入舱底部：只读状态的文字规则与输入舱宽度规则，纯函数 */
+/** 输入舱底部：只读状态「规划中」的文字规则与输入舱宽度规则，纯函数。
+ *  权限级别与当前模型由输入框下方的权限下拉、模型下拉一直显示（2026-11-28 用户更正：只去掉三段式胶囊），这里不重复。 */
 public class DockModesTest {
-    @Test public void theStatusNamesOnlyWhatIsStillInEffect() {
-        assertNull("普通模式 + 逐次确认：不显示", DockModes.statusText(false, null, "default"));
-        assertEquals("规划中", DockModes.statusText(false, ExecutionMode.PLAN, "default"));
-        assertEquals("自动审批", DockModes.statusText(false, null, "auto"));
-        assertEquals("完全授权", DockModes.statusText(false, null, "full"));
-        assertEquals("两样同时成立用「 · 」连接", "规划中 · 自动审批", DockModes.statusText(false, ExecutionMode.PLAN, "auto"));
+    @Test public void theStatusOnlyNamesAnArmedPlan() {
+        assertNull("普通模式：不显示", DockModes.statusText(false, null));
+        assertEquals("规划中", DockModes.statusText(false, ExecutionMode.PLAN));
         for (ExecutionMode mode : new ExecutionMode[]{ExecutionMode.NORMAL, ExecutionMode.GOAL, ExecutionMode.REVIEW})
-            assertNull(mode + " 不是规划：不显示", DockModes.statusText(false, mode, "default"));
+            assertNull(mode + " 不是规划：不显示", DockModes.statusText(false, mode));
     }
 
     @Test public void anArmedPlanIsNotShownWhileATaskIsRunning() {
-        assertNull("武装的规划已被运行中的这条任务用掉", DockModes.statusText(true, ExecutionMode.PLAN, "default"));
-        assertEquals("对话权限不受影响", "完全授权", DockModes.statusText(true, ExecutionMode.PLAN, "full"));
+        assertNull("武装的规划已被运行中的这条任务用掉", DockModes.statusText(true, ExecutionMode.PLAN));
+        assertNull(DockModes.statusText(true, null));
     }
 
     @Test public void inFlowModeTheComposerSharesTheReadingColumnWidth() {

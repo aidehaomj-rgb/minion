@@ -8,6 +8,7 @@ import com.minion.core.tools.confirm.ConfirmUi;
 import com.minion.gui.session.*;
 import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
+import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.layout.HBox;
 import org.junit.*;
@@ -50,9 +51,9 @@ public class InputViewDockStatusTest {
             assertFalse("不显示时也不占位", status.isManaged());
             view.setDockStatusSource(()->null);
             assertFalse(status.isVisible());
-            view.setDockStatusSource(()->"规划中 · 自动审批");
+            view.setDockStatusSource(()->"规划中");
             assertTrue(status.isVisible());
-            assertEquals("规划中 · 自动审批", status.getText());
+            assertEquals("规划中", status.getText());
             assertSame(field("sendButton"), row.get(row.size() - 1));
             assertSame("上传键、进度环之后，占位与发送键之前", status, row.get(row.size() - 3));
             view.setDockStatusSource(()->"  ");
@@ -61,14 +62,29 @@ public class InputViewDockStatusTest {
         });
     }
 
+    /** 2026-11-28 用户更正：输入框下方只去掉三段式模式胶囊，权限下拉与模型下拉保留，仍在发送键左侧 */
+    @Test public void thePermissionAndModelSelectorsStayNextToTheSendButton()throws Exception {
+        fx(()->{
+            Button permission=new Button("权限: 默认"), model=new Button("deepseek-v4-flash");
+            view.setPermissionSelector(permission);
+            view.setModelSelector(model);
+            @SuppressWarnings("unchecked") List<javafx.scene.Node> row=((HBox)field("bottomRow")).getChildren();
+            int send=row.indexOf(field("sendButton"));
+            assertEquals("模型下拉紧挨发送键左侧", send-1, row.indexOf(model));
+            assertEquals("权限下拉在模型下拉左侧", send-2, row.indexOf(permission));
+            assertSame("只读状态仍在占位之前（下拉的左边）", field("dockStatusLabel"), row.get(row.size()-5));
+            return null;
+        });
+    }
+
     @Test public void theStatusFollowsTheTextSourceOnEveryRefresh()throws Exception {
-        String[] state={"自动审批"};
+        String[] state={"规划中"};
         fx(()->{view.setDockStatusSource(()->state[0]);return null;});
         Label status=(Label)field("dockStatusLabel");
-        fx(()->{assertTrue(status.isVisible());assertEquals("自动审批",status.getText());return null;});
+        fx(()->{assertTrue(status.isVisible());assertEquals("规划中",status.getText());return null;});
         state[0]=null;
         fx(()->{view.refreshDockStatus();assertFalse(status.isVisible());return null;});
-        state[0]="完全授权";
-        fx(()->{view.refreshDockStatus();assertEquals("完全授权",status.getText());return null;});
+        state[0]="规划中";
+        fx(()->{view.refreshDockStatus();assertEquals("规划中",status.getText());return null;});
     }
 }

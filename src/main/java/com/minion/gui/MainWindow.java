@@ -30,6 +30,8 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuButton;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.Tab;
@@ -101,6 +103,9 @@ public class MainWindow {
     private double workspaceDivider=Double.NaN;
     private boolean workspaceFocused;
     private Button reportButton;
+    private MenuButton modelButton;
+    /** H2 对话级权限选择器（默认/自动审批/完全授权；会话内存态，不落盘） */
+    private MenuButton permissionButton;
     /** 欢迎页副标题：写明当前项目（无会话时直接输入 = 在这个项目里新建对话） */
     private Label welcomeDescription;
     /** Ctrl+K 命令面板（路线图 T10）：主窗口内的浮层，两种对话界面都可用 */
@@ -334,8 +339,17 @@ public class MainWindow {
                 openArtifactPreview(h,h==null?null:h.selectedArtifactPath==null?com.minion.gui.artifact.ArtifactSelection.preferred(h.session):h.selectedArtifactPath);
             else {if(h!=null)h.suppressArtifactAutoOpen=true;closeArtifactPreview();}
         });
-        // 路线图 T11 的模式胶囊、权限下拉、模型下拉 2026-11-28 起改为斜杠命令（/plan、/auto、/full、/default、/model），
-        // 输入框旁只留一枚只读状态（规划中 / 自动审批 / 完全授权），文字规则见 DockModes.statusText
+        // 对话级权限下拉（默认 / 自动审批 / 完全授权；会话内存态，不落盘）。同样的开关也能用 /auto、/full、/default 命令切换。
+        // 2026-11-28 用户更正：输入舱只去掉三段式模式胶囊，权限与模型两个下拉保留
+        permissionButton = new MenuButton();
+        permissionButton.getStyleClass().add("btn-ghost");
+        permissionButton.getStyleClass().add("model-picker");
+        permissionButton.setMaxWidth(150);
+        permissionButton.setMinWidth(0);
+        permissionButton.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
+        permissionButton.setTooltip(new Tooltip("对话级权限：仅本对话生效、不落盘、重启恢复默认。\n自动审批/完全授权后本对话主/子Agent不再弹确认；deny 规则仍拒绝。"));
+        refreshPermissionMenu();
+        // 只读状态「规划中」：模式胶囊已移除（/plan、/normal 即可），规划是否已武装靠它提示
         inputView.setDockStatusSource(this::dockStatus);
         // 进度环悬停明细：悬停时才在后台估算一次，不随每次统计推送计算
         inputView.setContextBreakdown(h -> {
@@ -344,6 +358,18 @@ public class MainWindow {
             return com.minion.gui.input.ContextBreakdown.describe(
                     com.minion.core.context.ContextBudget.estimate(loop.messages(), loop.registry().schemas()));
         });
+        inputView.setPermissionSelector(permissionButton);
+        // 模型下拉：只切换当前会话的模型（等同 /model <模型名>）
+        modelButton = new MenuButton();
+        modelButton.getStyleClass().add("btn-ghost");
+        modelButton.getStyleClass().add("model-picker");
+        modelButton.setMaxWidth(225);
+        modelButton.setMinWidth(0);
+        modelButton.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
+        modelButton.setTooltip(new Tooltip("仅切换当前会话的模型（等同 /model <模型名>）；任务或子 Agent 运行中不切换"));
+        refreshModelMenu();
+        inputView.setModelSelector(modelButton);
+        inputView.setAfterCommand(afterCommand);
         Button taskButton=new Button("任务");
         taskButton.getStyleClass().add("workspace-top-action");
         taskButton.setGraphic(outlineIcon("M6 3h9v14H5V6z M7 8h6 M7 12h6"));
@@ -516,6 +542,7 @@ public class MainWindow {
                         synchronizingTabs=false;
                     }
                     inputView.refreshDockStatus();
+                    refreshModelMenu();
                     closeArtifactPreview(); // 预览属于原会话；新会话可通过“成果”再次打开
                     artifactPreview.clear();
                     updateReportButton(h);
@@ -586,7 +613,8 @@ public class MainWindow {
                     viewCache.clear(); // 工作空间切换：不跨空间残留缓存视图；openedIds 保留（页签与空间无关）
                     wsList.refresh();
                     refreshSidebar();
-                    inputView.refreshDockStatus(); // 对话权限跟着工作空间的会话上下文走
+                    refreshModelMenu();        // 模型与对话权限都跟着工作空间的会话走
+                    inputView.refreshDockStatus();
                     refreshCrumb();
                     refreshWelcome();
                 });
@@ -751,7 +779,7 @@ public class MainWindow {
                         () -> {
                             if (current.deleted) return;
                             manager.dispatchCommand(current, command[0]);
-                            inputView.refreshDockStatus(); // 面板执行 /plan、/auto 等不经过输入框，这里补一次状态刷新
+                            afterCommand.run(); // 面板执行 /plan、/auto、/model 等不经过输入框，这里补一次刷新
                         }));
         }
         for (Theme.Variant variant : Theme.Variant.values())
@@ -767,7 +795,11 @@ public class MainWindow {
             boolean currentModel = selected != null && name.equals(selected.displayName);
             // 走 /model 命令：与手输同一条路，成功或被拒（任务运行中）都在对话里回一句
             items.add(new com.minion.gui.command.PaletteModel.Item("模型", name + (currentModel ? "（当前）" : ""),
-                    "切换当前会话的模型", () -> { if (!current.deleted) manager.dispatchCommand(current, "/model " + name); }));
+                    "切换当前会话的模型", () -> {
+                        if (current.deleted) return;
+                        manager.dispatchCommand(current, "/model " + name);
+                        afterCommand.run();
+                    }));
         }
         int artifacts = 0;
         for (com.minion.core.agent.GeneratedArtifact artifact : com.minion.gui.artifact.ArtifactSelection.ordered(current.session)) {
@@ -1014,18 +1046,85 @@ public class MainWindow {
                 h.session, manager.backgroundRegistryOf(h.id)));
     }
 
-    /** 输入舱只读状态的文字（null = 不显示）：已给下一条任务武装规划，或对话权限是自动审批 / 完全授权 */
+    /** 斜杠命令本地执行完之后：/model、/auto、/full、/default、/plan、/normal 改掉的状态要反映到两个下拉与只读状态上 */
+    private final Runnable afterCommand = () -> {
+        refreshModelMenu();   // 同时刷新权限下拉
+        if (inputView != null) inputView.refreshDockStatus();
+    };
+
+    /** 输入舱只读状态的文字（null = 不显示）：已给下一条任务武装规划。权限级别由旁边的权限下拉一直显示，这里不重复 */
     private String dockStatus() {
         SessionHandle current = manager.currentSession();
-        if (current == null || current.deleted) return null;
-        com.minion.core.agent.ExecutionMode armed = current.loop == null ? null : current.loop.armedExecutionMode();
-        return com.minion.gui.input.DockModes.statusText(current.running, armed, manager.conversationPermission());
+        if (current == null || current.deleted || current.loop == null) return null;
+        return com.minion.gui.input.DockModes.statusText(current.running, current.loop.armedExecutionMode());
     }
 
-    /** 左侧栏底部设置入口（新增/修改模型后，/model 清单随之变化，无需在这里刷新）。 */
+    private void refreshModelMenu() {
+        if (modelButton == null) return;
+        SessionHandle current = manager.currentSession();
+        ModelConfig selected = manager.modelForSession(current);
+        String selectedName = selected == null ? "" : selected.displayName;
+        modelButton.setDisable(current == null);
+        modelButton.setText(selectedName);
+        modelButton.setAccessibleText("当前模型：" + selectedName);
+        modelButton.getItems().clear();
+        for (ModelConfig model : manager.models().list()) {
+            final String name = model.displayName;
+            MenuItem item = new MenuItem((name.equals(selectedName) ? "✓  " : "    ") + name);
+            item.setOnAction(e -> {
+                manager.selectModelForSession(manager.currentSession(), name);
+                refreshModelMenu();
+            });
+            modelButton.getItems().add(item);
+        }
+        refreshPermissionMenu();   // 会话切换/模型刷新同点同步权限选择器显示
+    }
+
+    /** H2 对话级权限选择器：默认（逐次确认）/自动审批/完全授权；选择即写入会话态 ConfirmGate，
+     *  主/子agent共用同一门，本对话两者都不再弹确认（deny 规则仍拒绝）。 */
+    private void refreshPermissionMenu() {
+        if (permissionButton == null) return;
+        SessionHandle current = manager.currentSession();
+        String choice = manager.conversationPermission();
+        permissionButton.setDisable(current == null);
+        permissionButton.setText("权限: " + permissionLabel(choice));
+        permissionButton.setAccessibleText("对话权限：" + permissionLabel(choice));
+        // 盾牌按级别取色：默认=强调色，自动审批=警告色，完全授权=危险色
+        javafx.scene.shape.SVGPath shield = com.minion.gui.icon.IconFactory.shield();
+        com.minion.gui.icon.IconFactory.size(shield, 13);
+        shield.getStyleClass().add("dock-shield-" + choice);
+        permissionButton.setGraphic(shield);
+        permissionButton.setGraphicTextGap(5);
+        permissionButton.getItems().clear();
+        String[][] options = {
+                {"default", "默认（逐次确认）"},
+                {"auto", "自动审批"},
+                {"full", "完全授权"},
+        };
+        for (String[] option : options) {
+            final String value = option[0];
+            MenuItem item = new MenuItem((value.equals(choice) ? "✓  " : "    ") + option[1]);
+            item.setOnAction(e -> {
+                SessionHandle h = manager.currentSession();
+                String feedback = manager.setConversationPermission(value);
+                if (h != null && h.controller != null) h.controller.onSystem(feedback);
+                refreshPermissionMenu();
+            });
+            permissionButton.getItems().add(item);
+        }
+    }
+
+    private static String permissionLabel(String choice) {
+        if ("auto".equals(choice)) return "自动审批";
+        if ("full".equals(choice)) return "完全授权";
+        return "默认";
+    }
+
+    /** 左侧栏底部设置入口；关闭后刷新输入区模型菜单（新增/修改/激活模型后名字与清单要跟着变）。 */
     private void openSettings() {
         SettingsDialog.show(stage, manager.models(), manager, MinionApp.config(),
                 manager.mcpManager(), manager.plugins());
+        refreshModelMenu();
     }
 
     /**
@@ -1154,6 +1253,7 @@ public class MainWindow {
         runningIndicator.setCompressing(false);
         updateReportButton(null);
         closeArtifactPreview();
+        refreshModelMenu();
         if (inputView != null) inputView.refreshDockStatus();
         syncTaskBadge();
     }

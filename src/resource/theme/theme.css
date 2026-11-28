@@ -483,7 +483,11 @@
     -fx-border-color: transparent transparent #232733 transparent;
     -fx-border-width: 0 0 1 0;
 }
-/* 输入舱只读状态（规划中 / 自动审批 / 完全授权）：classic 界面的一份；workbench 界面见 workbench.css */
+/* 输入框下方两个下拉（权限、模型）：classic 界面的一份；workbench 界面见 workbench.css */
+.model-picker { -fx-font-size: 13px; -fx-padding: 4 7; }
+.model-picker .arrow-button { -fx-background-color: transparent; }
+.model-picker .arrow { -fx-background-color: #a8b0bb; }
+/* 输入舱只读状态「规划中」：classic 界面的一份 */
 .dock-status {
     -fx-background-color: #1f2f55; -fx-border-color: #3b6fe0; -fx-border-width: 1;
     -fx-background-radius: 6; -fx-border-radius: 6; -fx-padding: 2 6 2 6;

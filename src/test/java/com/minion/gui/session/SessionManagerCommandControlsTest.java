@@ -104,24 +104,23 @@ public class SessionManagerCommandControlsTest {
         } finally { m.shutdown(); }
     }
 
-    @Test public void permissionAndPlanCommandsChangeWhatTheStatusShows() throws Exception {
+    @Test public void permissionAndPlanCommandsChangeTheStateTheDropdownsAndStatusRead() throws Exception {
         try {
             SessionHandle h = open("permission", "权限命令");
             assertEquals("default", m.conversationPermission());
             m.dispatchCommand(h, "/auto");
             assertEquals("auto", m.conversationPermission());
-            assertEquals("自动审批", DockModes.statusText(h.running, h.loop.armedExecutionMode(), m.conversationPermission()));
+            assertNull("权限级别由权限下拉显示，只读状态不重复", DockModes.statusText(h.running, h.loop.armedExecutionMode()));
             m.dispatchCommand(h, "/full");
             assertEquals("full", m.conversationPermission());
             m.dispatchCommand(h, "/plan");
             assertEquals(ExecutionMode.PLAN, h.loop.armedExecutionMode());
-            assertEquals("规划中 · 完全授权", DockModes.statusText(h.running, h.loop.armedExecutionMode(), m.conversationPermission()));
+            assertEquals("规划中", DockModes.statusText(h.running, h.loop.armedExecutionMode()));
             m.dispatchCommand(h, "/default");
             assertEquals("default", m.conversationPermission());
-            assertEquals("规划中", DockModes.statusText(h.running, h.loop.armedExecutionMode(), m.conversationPermission()));
+            assertEquals("改权限不影响已武装的规划", "规划中", DockModes.statusText(h.running, h.loop.armedExecutionMode()));
             m.dispatchCommand(h, "/normal");
-            assertEquals("取消规划、恢复逐次确认：不再显示", null,
-                    DockModes.statusText(h.running, h.loop.armedExecutionMode(), m.conversationPermission()));
+            assertNull("取消规划：不再显示", DockModes.statusText(h.running, h.loop.armedExecutionMode()));
         } finally { m.shutdown(); }
     }
 }
