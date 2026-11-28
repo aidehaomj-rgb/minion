@@ -77,6 +77,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -2053,33 +2054,58 @@ public class SessionManager {
      * 返回反馈文案。
      */
     public String newConversationIn(String projectQuery) {
-        List<String> names = new ArrayList<String>();
-        for (WorkspaceConfig w : workspaces.list()) names.add(w.workSpaceName);
+        List<String> names = workspaceNames();
         String target = currentWorkspaceName;
         String query = projectQuery == null ? "" : projectQuery.trim();
         if (!query.isEmpty()) {
-            List<String> hits = ProjectPicker.candidates(names, query);
+            // 用户在界面上看到的是显示名（「默认项目」），所以显示名精确匹配也算；其次是内部名的精确 / 前缀 / 包含
+            String exact = ProjectPicker.exact(names, query);
+            List<String> hits = exact != null ? Collections.<String>singletonList(exact) : ProjectPicker.candidates(names, query);
             if (hits.isEmpty())
-                return "没有叫「" + query + "」的项目。可用：" + String.join("、", names) + "（新项目请在侧栏「新建项目」）";
+                return "没有叫「" + query + "」的项目。可用：" + String.join("、", ProjectPicker.displayNames(names)) + "（新项目请在侧栏「新建项目」）";
             if (hits.size() > 1)
-                return "有 " + hits.size() + " 个项目都匹配「" + query + "」：" + String.join("、", hits) + "；请写全名";
+                return "有 " + hits.size() + " 个项目都匹配「" + query + "」：" + String.join("、", ProjectPicker.displayNames(hits)) + "；请写全名";
             target = hits.get(0);
         }
         if (target == null) return "请先打开或新建项目";
         WorkspaceConfig project = workspaces.get(target);
         if (project == null || !WorkspacePaths.isExistingDir(project.workDir, null))
             return "项目「" + ProjectPicker.displayName(target) + "」的目录不可用，未新建对话；请在项目设置中核对路径。";
-        if (!target.equals(currentWorkspaceName)) switchWorkspace(target);
+        if (!target.equals(currentWorkspaceName)) {
+            switchWorkspace(target);
+            // 项目正在删除时上下文已拆、配置还没落盘：switchWorkspace 静默不动，不能让对话建到别的项目里
+            if (!target.equals(currentWorkspaceName)) return "项目「" + ProjectPicker.displayName(target) + "」正在删除，未新建对话；请稍后再试";
+        }
         SessionHandle h = createSession(null);
         if (h == null) return "没有建成对话：项目「" + ProjectPicker.displayName(target) + "」正在删除，请稍后再试";
         activateSession(h);
         StringBuilder feedback = new StringBuilder("已在「").append(ProjectPicker.displayName(target)).append("」新建对话");
         if (query.isEmpty() && names.size() > 1) {
-            List<String> others = new ArrayList<String>();
-            for (String name : names) if (!name.equals(target)) others.add(name);
-            feedback.append("（其他项目：").append(String.join("、", others)).append("；用 /new <项目名> 指定）");
+            List<String> others = new ArrayList<String>(names);
+            others.remove(target);
+            feedback.append("（其他项目：").append(String.join("、", ProjectPicker.displayNames(others))).append("；用 /new <项目名> 指定）");
         }
         return feedback.toString();
+    }
+
+    /** 全部项目的内部名（侧栏顺序） */
+    public List<String> workspaceNames() {
+        List<String> names = new ArrayList<String>();
+        for (WorkspaceConfig w : workspaces.list()) names.add(w.workSpaceName);
+        return names;
+    }
+
+    /** 没有打开的对话时在输入框里发 /new：由这里直接新建，不能再先造一个“载体”对话（否则会多出一个空对话）。
+     *  命令回显和结果写进新打开的那个对话。返回 false = 不是 /new，调用方按普通流程处理。 */
+    public boolean newConversationWithoutSession(String text) {
+        if (text == null || !CommandDispatcher.isNewConversation(text)) return false;
+        String feedback = newConversationIn(CommandDispatcher.arguments(text));
+        SessionHandle view = currentSession;
+        if (view != null && view.controller != null) {
+            view.controller.onUserMessage(text);
+            view.controller.onSystem(feedback);
+        }
+        return true;
     }
 
     /**
@@ -2635,8 +2661,10 @@ public class SessionManager {
         }
         String result = dispatcher.dispatch(h, text);
         if (result == null) { send(h, text); return; }
-        h.controller.onUserMessage(text); // 仅展示回显，不注入 LLM 历史
-        h.controller.onSystem(result);
+        // /new 会切到新打开的对话：回显与结果写到用户此刻看着的那个对话里（旧对话的事件列表已停用，写进去也看不到）
+        SessionHandle view = currentSession != null && currentSession != h ? currentSession : h;
+        view.controller.onUserMessage(text); // 仅展示回显，不注入 LLM 历史
+        view.controller.onSystem(result);
     }
 
     /** §10.1 ! 前缀：Bash 直执（过 ConfirmGate 权限门；结果入上下文，不入模型往返） */

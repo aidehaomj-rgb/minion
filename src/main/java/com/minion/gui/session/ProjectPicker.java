@@ -13,6 +13,21 @@ public final class ProjectPicker {
         return name == null ? "" : "default".equals(name) ? "默认项目" : name;
     }
 
+    /** 一组项目名的显示形式（提示“可用项目”时用；用户在界面上看到的就是这些名字） */
+    public static List<String> displayNames(List<String> names) {
+        List<String> out = new ArrayList<String>();
+        if (names != null) for (String name : names) if (name != null) out.add(displayName(name));
+        return out;
+    }
+
+    /** 按用户看到的名字精确找项目：内部名或显示名（如「默认项目」）完全一致才算；返回内部名，没有返回 null */
+    public static String exact(List<String> names, String query) {
+        if (names == null || query == null) return null;
+        String q = query.trim();
+        for (String name : names) if (name != null && (name.equals(q) || displayName(name).equals(q))) return name;
+        return null;
+    }
+
     /**
      * 按 /new 的参数找项目：精确 → 前缀 → 包含，取第一个有命中的级别，不分大小写。
      * 返回该级别的全部命中（按传入顺序）；多于一个表示有歧义，由调用方提示写全名。

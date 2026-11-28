@@ -374,6 +374,19 @@ public class CommandDispatcher {
         return controls == null ? "新建对话未接线（命令分发器没有接到会话管理器）" : controls.newConversation(projectQuery);
     }
 
+    /** 是不是 /new（别名 /新对话）。没有打开的对话时，输入框要把它直接交给会话管理层，不能先建一个“载体”对话 */
+    public static boolean isNewConversation(String input) {
+        if (input == null || !input.trim().startsWith("/")) return false;
+        String cmd = input.trim().split("\\s+")[0].toLowerCase(Locale.ROOT);
+        return "/new".equals(cmd) || "/新对话".equals(cmd);
+    }
+
+    /** 命令后面的参数原文（如 /new 的项目名，可含空格）；没有参数返回空串 */
+    public static String arguments(String input) {
+        String[] parts = input.trim().split("\\s+", 2);
+        return parts.length > 1 ? parts[1].trim() : "";
+    }
+
     private String statusText(SessionHandle h) {
         return "会话: " + (h.title != null ? h.title : h.id)
                 + "\n模型: " + (h.session != null ? h.session.modelName : "未知")

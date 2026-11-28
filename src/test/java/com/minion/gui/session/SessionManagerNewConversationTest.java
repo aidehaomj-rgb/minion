@@ -89,7 +89,7 @@ public class SessionManagerNewConversationTest {
             addProject("财务报表");
             addProject("财务分析");
             assertTrue(m.newConversationIn("不存在的").startsWith("没有叫「不存在的」的项目。可用："));
-            assertTrue(m.newConversationIn("财务").startsWith("有 2 个项目都匹配「财务」："));
+            assertTrue(m.newConversationIn("财务").startsWith("有 2 个项目都匹配「财务」：财务报表、财务分析；请写全名"));
             assertSame("没有建成任何对话", before, m.currentSession());
             assertEquals("default", m.workspaces().currentName());
         } finally { m.shutdown(); }
@@ -111,11 +111,52 @@ public class SessionManagerNewConversationTest {
         try {
             open("slash");
             addProject("科室材料");
-            m.dispatchCommand(m.currentSession(), "/new 科室材料");
+            SessionHandle first = m.currentSession();
+            m.dispatchCommand(first, "/new 科室材料");
             assertEquals("科室材料", m.currentSession().workspaceName);
+            // 回显与结果要写进用户此刻看着的那个对话：写进旧对话的话，它的事件列表已停用，根本看不到
+            assertNotSame(first, m.currentSession());
+            assertEquals("/new 科室材料", lastEvent(m.currentSession(), com.minion.gui.session.EventList.Kind.USER_MESSAGE).text);
+            assertEquals("已在「科室材料」新建对话", lastEvent(m.currentSession(), com.minion.gui.session.EventList.Kind.SYSTEM).text);
+            assertNull("旧对话里不留一条看不见的回显", lastEvent(first, com.minion.gui.session.EventList.Kind.USER_MESSAGE));
             m.dispatchCommand(m.currentSession(), "/新对话 default");
             assertEquals("default", m.currentSession().workspaceName);
             assertEquals("default", m.workspaces().currentName());
         } finally { m.shutdown(); }
+    }
+
+    /** 侧栏里显示的是「默认项目」：/new 也得认这个名字；提示“可用项目”时也用显示名 */
+    @Test public void theDefaultProjectCanBeNamedTheWayTheSidebarShowsIt() throws Exception {
+        try {
+            open("display-name");
+            addProject("科室材料");
+            assertTrue(m.newConversationIn("科室材料").startsWith("已在「科室材料」新建对话"));
+            assertTrue(m.newConversationIn("默认项目").startsWith("已在「默认项目」新建对话"));
+            assertEquals("default", m.currentSession().workspaceName);
+            assertTrue(m.newConversationIn("不存在的"), m.newConversationIn("不存在的").startsWith("没有叫「不存在的」的项目。可用：默认项目、科室材料"));
+        } finally { m.shutdown(); }
+    }
+
+    /** 欢迎页（没有打开的对话）输入 /new：直接建一个，不能先造一个“载体”对话再多出一个空对话 */
+    @Test public void typedWithNoConversationOpenItCreatesExactlyOneAndEchoesIntoIt() throws Exception {
+        Path jar = tmp.newFolder("welcome").toPath();
+        m = new Manager(Config.load(jar), jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        try {
+            assertNull(m.currentSession());
+            assertTrue(m.sessions().isEmpty());
+            assertFalse("不是 /new 的文本：交给普通流程", m.newConversationWithoutSession("/auto"));
+            assertFalse(m.newConversationWithoutSession(null));
+            assertTrue(m.newConversationWithoutSession("/new 默认项目"));
+            assertEquals("只建了一个对话", 1, m.sessions().size());
+            assertSame(m.sessions().get(0), m.currentSession());
+            assertEquals("/new 默认项目", lastEvent(m.currentSession(), com.minion.gui.session.EventList.Kind.USER_MESSAGE).text);
+            assertTrue(lastEvent(m.currentSession(), com.minion.gui.session.EventList.Kind.SYSTEM).text.startsWith("已在「默认项目」新建对话"));
+        } finally { m.shutdown(); }
+    }
+
+    private static com.minion.gui.session.EventList.Ev lastEvent(SessionHandle h, com.minion.gui.session.EventList.Kind kind) {
+        com.minion.gui.session.EventList.Ev found = null;
+        for (com.minion.gui.session.EventList.Ev e : h.controller.eventList().snapshot()) if (e.kind == kind) found = e;
+        return found;
     }
 }

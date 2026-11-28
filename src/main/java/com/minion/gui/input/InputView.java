@@ -1215,6 +1215,13 @@ public class InputView extends VBox {
         clearComposer();
         SessionHandle target = current;
         if (target == null) {
+            // 没有打开的对话时输入 /new：由会话管理层直接在目标项目里新建。不能先建一个“载体”对话再执行命令，
+            // 否则会多出一个空对话（跨项目时它还留在原来的项目里）
+            if (images.isEmpty() && manager.newConversationWithoutSession(text)) {
+                refreshDockStatus();
+                if (afterCommand != null) afterCommand.run();
+                return;
+            }
             target = manager.createSession(null);
             if (target == null) return;
             manager.activateSession(target);

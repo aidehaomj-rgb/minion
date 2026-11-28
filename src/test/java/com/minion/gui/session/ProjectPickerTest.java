@@ -39,4 +39,16 @@ public class ProjectPickerTest {
         assertEquals("没传或不在列表里：原顺序", Arrays.asList("甲", "乙"), ProjectPicker.firstThenRest(Arrays.asList("甲", "乙"), null));
         assertEquals(Arrays.asList("甲", "乙"), ProjectPicker.firstThenRest(Arrays.asList("甲", "乙"), "丙"));
     }
+
+    /** 用户在界面上看到的是显示名（「默认项目」），/new 也得认这个名字 */
+    @Test public void theNameShownInTheSidebarIsAcceptedAsAnExactName() {
+        List<String> names = Arrays.asList("default", "财务报表");
+        assertEquals("default", ProjectPicker.exact(names, "默认项目"));
+        assertEquals("default", ProjectPicker.exact(names, "default"));
+        assertEquals("财务报表", ProjectPicker.exact(names, "财务报表"));
+        assertNull("精确匹配不做前缀放宽", ProjectPicker.exact(names, "财务"));
+        assertNull(ProjectPicker.exact(names, "默认"));
+        assertNull(ProjectPicker.exact(names, null));
+        assertEquals(Arrays.asList("默认项目", "财务报表"), ProjectPicker.displayNames(names));
+    }
 }

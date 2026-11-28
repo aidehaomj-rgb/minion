@@ -103,4 +103,36 @@ public class ProjectSidebarViewNewConversationFxTest {
         fx(() -> { shown.get(0).getItems().get(1).fire(); return null; });
         assertEquals(Collections.singletonList("科室材料"), created);
     }
+
+    /** JavaFX 的 ContextMenu 弹出后焦点停在菜单根节点上（真实弹窗实测），直接按回车什么也不会发生。
+     *  焦点在根节点时回车 / 空格选中第一项（当前项目）；焦点到了某一项上以后照旧由该项处理。 */
+    @Test public void enterOnTheMenuRootSelectsTheFirstProject() throws Exception {
+        fx(() -> {
+            ContextMenu menu = new ContextMenu();
+            List<String> chosen = new ArrayList<String>();
+            MenuItem first = new MenuItem("✓  默认项目"), second = new MenuItem("科室材料");
+            first.setOnAction(e -> chosen.add("first"));
+            second.setOnAction(e -> chosen.add("second"));
+            menu.getItems().addAll(first, second);
+            javafx.scene.layout.StackPane root = new javafx.scene.layout.StackPane();
+            javafx.scene.layout.StackPane item = new javafx.scene.layout.StackPane();
+            root.getChildren().add(item);
+            ProjectSidebarView.selectFirstItemOnEnterAtRoot(menu, root);
+
+            root.fireEvent(enter(javafx.scene.input.KeyCode.ENTER));
+            assertEquals("焦点在根节点上按回车：选中第一项", Collections.singletonList("first"), chosen);
+            root.fireEvent(enter(javafx.scene.input.KeyCode.SPACE));
+            assertEquals(Arrays.asList("first", "first"), chosen);
+            item.fireEvent(enter(javafx.scene.input.KeyCode.ENTER));
+            assertEquals("焦点已经在某一项上：不替用户做决定，交给那一项自己处理", Arrays.asList("first", "first"), chosen);
+            root.fireEvent(enter(javafx.scene.input.KeyCode.DOWN));
+            root.fireEvent(enter(javafx.scene.input.KeyCode.ESCAPE));
+            assertEquals("方向键、Esc 不触发选择", Arrays.asList("first", "first"), chosen);
+            return null;
+        });
+    }
+
+    private static javafx.scene.input.KeyEvent enter(javafx.scene.input.KeyCode code) {
+        return new javafx.scene.input.KeyEvent(javafx.scene.input.KeyEvent.KEY_PRESSED, "", "", code, false, false, false, false);
+    }
 }
