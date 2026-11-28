@@ -88,7 +88,7 @@ public class DeepSeekClient implements LlmClient {
     public DeepSeekClient(String url, String apiKey, String model,
                           boolean thinking, String reasoningEffort, String provider,
                           int maxOutputTokens, String sessionId) {
-        this.url = url;
+        this.url = endpoint(url, provider);
         this.apiKey = apiKey;
         this.model = model;
         this.thinking = thinking;
@@ -97,6 +97,25 @@ public class DeepSeekClient implements LlmClient {
         this.maxOutputTokens = Math.max(256, Math.min(maxOutputTokens <= 0 ? 8192 : maxOutputTokens, 65536));
         this.gatewaySessionId = sessionId == null ? "" : sessionId.trim();
         // HTTP/SSL initialization is deferred until the first request.
+    }
+
+    /** 把接口地址补全成 chat/completions 端点。OpenAI 兼容的服务在文档里大多按“基础地址”写
+     *  （https://api.deepseek.com、…/v1、…/compatible-mode/v1），各家 SDK 都会自动补路径；这里也一样——
+     *  否则请求打到站点根路径，只会得到一个看不出原因的 404。已经是完整端点的地址、带自定义路径或查询串的地址、
+     *  以及 SFM 远程 Agent 的地址都原样保留。 */
+    static String endpoint(String url, String provider) {
+        if (url == null) return null;
+        String trimmed = url.trim();
+        int scheme = trimmed.indexOf("://");
+        if (scheme < 0 || trimmed.endsWith("://") || "sfm-agent".equalsIgnoreCase(provider == null ? "" : provider)) return trimmed;
+        int slash = trimmed.indexOf('/', scheme + 3);
+        String path = slash < 0 ? "" : trimmed.substring(slash);
+        if (path.indexOf('?') >= 0 || path.indexOf('#') >= 0) return trimmed;   // 带查询串的地址不猜
+        String base = trimmed.replaceAll("/+$", ""), barePath = path.replaceAll("/+$", "");
+        if (barePath.isEmpty()) return base + "/v1/chat/completions";
+        if (barePath.endsWith("/chat/completions")) return base;
+        if (barePath.endsWith("/v1")) return base + "/chat/completions";
+        return trimmed;
     }
 
     /** §1.4 长度升档：>0 时覆盖 max_tokens（仍受 65536 硬上限）；0=恢复配置值 */

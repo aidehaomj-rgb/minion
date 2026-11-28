@@ -296,6 +296,7 @@ public class SettingsDialog {
         displayName.setPromptText("页签显示标识");
         if (mc != null) displayName.setDisable(true); // ModelManager.update 不复制 displayName
         TextField url = new TextField(mc == null ? "https://api.deepseek.com/v1/chat/completions" : mc.url);
+        url.setPromptText("完整的 chat/completions 地址；只填到域名或 /v1 也可以，会自动补全");
         TextField apiKey = new TextField(mc == null || mc.apiKey == null ? "" : mc.apiKey);
         apiKey.setPromptText("sk-...");
         TextField modelName = new TextField(mc == null || mc.modelName == null ? "" : mc.modelName);
