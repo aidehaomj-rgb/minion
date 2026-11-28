@@ -11,6 +11,8 @@ import java.util.*;
 /** Lazy per-task/revision adapter. Coordinator decisions alone never count as parent verification.
  * No model, filesystem scan, timer or restored job is started until a structured task is requested. */
 public final class ChildTaskHost implements AutoCloseable {
+    /** 子任务的终态：状态同步时不能被旧快照里的 running / queued 拉回去 */
+    private static final List<String> FINISHED=Arrays.asList("returned_needs_review","failed_or_interrupted","failed","cancelled");
     private final TaskState state;
     private final Path root;
     private final String sessionId;
@@ -80,6 +82,9 @@ public final class ChildTaskHost implements AutoCloseable {
                 String status=r.status;
                 // OutputMerge owns these states. Never turn a merge into a plain "reviewed" result.
                 if("reviewed".equals(status)&&Arrays.asList("merged_needs_validation","validated","merge_failed_needs_review").contains(child.status))continue;
+                // 快照取在加锁之前，可能早于子线程自己的收尾：已是终态的子任务不能被旧快照里的 running 拉回去——
+                // 子线程收尾后会再读一次状态，被拉回去就会把自己判成失败（曾表现为协调用例偶发“未达到 returned_needs_review”）
+                if(!closed&&("running".equals(status)||"queued".equals(status))&&FINISHED.contains(child.status))continue;
                 state.setChildStatus(r.childId,closed?"superseded":status);
             }
         }

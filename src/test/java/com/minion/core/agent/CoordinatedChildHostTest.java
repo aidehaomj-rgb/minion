@@ -47,7 +47,9 @@ public class CoordinatedChildHostTest {
     private JsonObject await(String step,String status)throws Exception{
         long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(20);JsonObject r;
         while((r=record(step))==null||!status.equals(r.get("status").getAsString())){
-            if(System.nanoTime()>until)fail("未达到 "+status+": "+r);Thread.sleep(25);
+            // 超时的时候把完整的 child_status 一起打出来：单独一条记录看不出协调器有没有报 controlError
+            if(System.nanoTime()>until)fail("未达到 "+status+": "+r+"\nchild_status: "
+                    +loop.controlChildren(json("{\"action\":\"child_status\",\"limit\":16}")).output);Thread.sleep(25);
         }return r;
     }
     private String parentRead(Path file)throws Exception{
@@ -146,6 +148,20 @@ public class CoordinatedChildHostTest {
         JsonObject current=await("a","returned_needs_review");assertEquals(2,current.get("attempt").getAsInt());assertNotEquals(old.get("childId"),current.get("childId"));
         assertEquals(2,loop.session().taskState.children.size());assertEquals(1,loop.session().taskState.childSnapshot().size());
         String id=parentRead(root.resolve("a.txt"));JsonObject review=json("{\"action\":\"child_review\",\"stepId\":\"a\",\"attempt\":2,\"note\":\"实际核对新尝试输出\"}");review.addProperty("receiptIds",id);assertTrue(loop.controlChildren(review).ok);
+    }
+    /** 状态同步拿的是加锁前的快照：子线程刚收尾（已返回）时，旧快照里的 running 不得把它拉回去——
+     *  子线程收尾后会再读一次状态，被拉回去就会把自己判成失败（曾表现为本类用例偶发“未达到 returned_needs_review”） */
+    @Test public void aStaleSnapshotCannotPullAFinishedChildBackToRunning()throws Exception{
+        Path root=tmp.newFolder("stale-snapshot").toPath();create(root);CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);rootedFactory(r->waiting(entered,release));
+        try{
+            assertTrue(submit(task("a","a.txt")).ok);assertTrue(entered.await(3,TimeUnit.SECONDS));
+            TaskState state=loop.session().taskState;JsonObject running=record("a");
+            assertEquals("running",running.get("status").getAsString());String childId=running.get("childId").getAsString();
+            state.finishChild(childId,"子Agent已返回",true,null);   // 模拟子线程在这一瞬间收尾：协调记录还是 running
+            assertEquals("returned_needs_review",state.child(childId).status);
+            assertTrue(loop.controlChildren(json("{\"action\":\"child_status\",\"limit\":16}")).ok);   // 走 sync()
+            assertEquals("旧快照不得把已返回拉回 running","returned_needs_review",state.child(childId).status);
+        }finally{release.countDown();}
     }
     @Test public void restoredQueueDoesNotRunUntilExplicitRecoveryAndNeverReplaysAnUncertainWorker()throws Exception{
         Path root=tmp.newFolder("recovery").toPath();TaskState state=new TaskState();state.begin("只测试协调记录恢复",true);AtomicInteger executions=new AtomicInteger();
