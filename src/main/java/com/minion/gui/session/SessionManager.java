@@ -1327,8 +1327,15 @@ public class SessionManager {
         });
         check(out, "API 端点", () -> {
             try {
+                // 命令行模式看 config.properties 的 model.url；界面模式的模型在 model.json 里，没配时取新会话默认模型的地址。
+                // 地址与真正的请求走同一套补全规则，诊断结果才和实际发出去的请求一致
                 String url = config.get("model.url", "");
-                if (url.isEmpty()) return "未配置 model.url";
+                if (url.isEmpty()) {
+                    ModelConfig mc = models == null ? null : models.defaultModel();
+                    url = mc == null || mc.url == null ? "" : mc.url;
+                }
+                if (url.trim().isEmpty()) return "未配置接口地址（设置 → 模型 里的 URL）";
+                url = com.minion.core.llm.DeepSeekClient.endpoint(url, "");
                 java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
                         new java.net.URL(url).openConnection();
                 conn.setConnectTimeout(3000);
@@ -1339,7 +1346,7 @@ public class SessionManager {
                 } finally {
                     conn.disconnect();
                 }
-            } catch (java.io.IOException e) {
+            } catch (java.io.IOException | RuntimeException e) {
                 return "[失败] " + e.getMessage();
             }
         });
@@ -1463,6 +1470,9 @@ public class SessionManager {
             if (cm != null) {
                 cm.setLlm(fresh);
                 cm.update(mc.maxContextTokens, mc.compressThreshold, mc.keepRecentMessages);
+                // 输出余量、自动压缩点、安全窗口与校准都要跟着换成的模型走（update 只换窗口/比例/保留条数），
+                // 否则主 Agent 沿用原模型的压缩线，而此后派发的子 Agent 用的是备用模型的，两边对不上
+                configureSafeContext(cm, mc, parent);
             }
             parent.runtimeModelConfig = mc;
             parent.modelDisplayName = mc.displayName;

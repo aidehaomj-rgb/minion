@@ -39,9 +39,10 @@ public class LlmException extends Exception {
             return new LlmException(Type.AUTH, "认证失败(" + httpCode + ")，请检查 API Key（界面：设置里的模型配置；命令行：config.properties 的 model.key）", false, httpCode, body, retryAfterMs);
         }
         if (httpCode == 404 || httpCode == 405) {
-            // 几乎只会是接口地址不对（比如只填了域名、路径写错）；原文一并给出，方便排错
+            // 多数是接口地址不对（比如只填了域名、路径写错）；不少服务对“模型名不存在”也回 404，所以两样都让核对。原文一并给出，方便排错
             String detail = truncate(body);
-            return new LlmException(Type.OTHER, "接口地址不对(" + httpCode + ")：请在模型设置里核对接口地址，例如 https://api.deepseek.com/v1/chat/completions"
+            return new LlmException(Type.OTHER, "接口地址或模型名不对(" + httpCode + ")：请核对模型设置里的接口地址与模型名"
+                    + "（接口地址例如 https://api.deepseek.com/v1/chat/completions；命令行：config.properties 的 model.url / model.name）"
                     + (detail.isEmpty() ? "" : "；服务端返回：" + detail), false, httpCode, body, retryAfterMs);
         }
         if (httpCode == 429) {

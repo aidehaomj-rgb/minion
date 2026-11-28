@@ -100,23 +100,32 @@ public class DeepSeekClient implements LlmClient {
     }
 
     /** 把接口地址补全成 chat/completions 端点。OpenAI 兼容的服务在文档里大多按“基础地址”写
-     *  （https://api.deepseek.com、…/v1、…/compatible-mode/v1），各家 SDK 都会自动补路径；这里也一样——
-     *  否则请求打到站点根路径，只会得到一个看不出原因的 404。已经是完整端点的地址、带自定义路径或查询串的地址、
+     *  （https://api.deepseek.com、…/v1、…/compatible-mode/v1，以及 …/api/v3、…/api/paas/v4、…/v1/openai 这类
+     *  以版本段结尾的地址），各家 SDK 都会自动补路径；这里也一样——否则请求打到站点根路径，只会得到一个
+     *  看不出原因的 404。已经是完整端点的地址、带自定义路径或查询串（查询串可能直接跟在域名后面）的地址、
      *  以及 SFM 远程 Agent 的地址都原样保留。 */
-    static String endpoint(String url, String provider) {
+    public static String endpoint(String url, String provider) {
         if (url == null) return null;
         String trimmed = url.trim();
+        if ("sfm-agent".equalsIgnoreCase(provider == null ? "" : provider)) return trimmed;
+        if (trimmed.indexOf('?') >= 0 || trimmed.indexOf('#') >= 0) return trimmed;   // 带查询串 / 片段的地址不猜
         int scheme = trimmed.indexOf("://");
-        if (scheme < 0 || trimmed.endsWith("://") || "sfm-agent".equalsIgnoreCase(provider == null ? "" : provider)) return trimmed;
+        if (scheme < 0) return trimmed;                                              // 没有协议头：由请求层报错
         int slash = trimmed.indexOf('/', scheme + 3);
+        if (slash == scheme + 3 || slash < 0 && trimmed.length() == scheme + 3) return trimmed;   // "://" 后面没有主机
         String path = slash < 0 ? "" : trimmed.substring(slash);
-        if (path.indexOf('?') >= 0 || path.indexOf('#') >= 0) return trimmed;   // 带查询串的地址不猜
         String base = trimmed.replaceAll("/+$", ""), barePath = path.replaceAll("/+$", "");
         if (barePath.isEmpty()) return base + "/v1/chat/completions";
-        if (barePath.endsWith("/chat/completions")) return base;
-        if (barePath.endsWith("/v1")) return base + "/chat/completions";
+        if (barePath.toLowerCase(java.util.Locale.ROOT).endsWith("/chat/completions")) return base;
+        String last = barePath.substring(barePath.lastIndexOf('/') + 1);
+        if ("v1".equalsIgnoreCase(last) || VERSION_SEGMENT.matcher(last).matches() || "openai".equalsIgnoreCase(last))
+            return base + "/chat/completions";
         return trimmed;
     }
+
+    /** 以版本号结尾的路径段：v3、v4、v2、v1beta、v1alpha…… */
+    private static final java.util.regex.Pattern VERSION_SEGMENT =
+            java.util.regex.Pattern.compile("(?i)v\\d+[a-z]{0,8}\\d{0,4}");
 
     /** §1.4 长度升档：>0 时覆盖 max_tokens（仍受 65536 硬上限）；0=恢复配置值 */
     private volatile int maxTokensOverride;
@@ -134,8 +143,19 @@ public class DeepSeekClient implements LlmClient {
 
     boolean httpInitialized() { return http != null; }
 
+    /** 把接口地址交给 OkHttp。没有协议头这类填错的地址，给一句看得懂的中文提示，
+     *  而不是让 OkHttp 的 IllegalArgumentException（英文）一路抛到会话层变成“未知错误”。 */
+    private Request.Builder at(String address) throws LlmException {
+        try {
+            return new Request.Builder().url(address);
+        } catch (IllegalArgumentException invalid) {
+            throw new LlmException(LlmException.Type.BAD_REQUEST,
+                    "接口地址不完整，需要以 http:// 或 https:// 开头（设置 → 模型 → URL，例如 https://api.deepseek.com/v1/chat/completions）", false);
+        }
+    }
+
     private Request buildRequest(List<Message> messages, List<JsonObject> tools,
-                                 boolean disableThinking) {
+                                 boolean disableThinking) throws LlmException {
         return buildRequest(messages, tools, disableThinking, false);
     }
 
@@ -181,12 +201,12 @@ public class DeepSeekClient implements LlmClient {
     }
 
     private Request buildRequest(List<Message> messages, List<JsonObject> tools,
-                                 boolean disableThinking, boolean requireAction) {
+                                 boolean disableThinking, boolean requireAction) throws LlmException {
         return buildRequest(messages, tools, disableThinking, requireAction, false);
     }
 
     private Request buildRequest(List<Message> messages, List<JsonObject> tools,
-                                 boolean disableThinking, boolean requireAction, boolean structuredProbe) {
+                                 boolean disableThinking, boolean requireAction, boolean structuredProbe) throws LlmException {
         JsonObject body = new JsonObject();
         body.addProperty("model", model);
         body.addProperty("stream", true);
@@ -233,8 +253,7 @@ public class DeepSeekClient implements LlmClient {
                 body.addProperty("parallel_tool_calls", false);
             }
         }
-        Request.Builder rb = new Request.Builder()
-                .url(url)
+        Request.Builder rb = at(url)
                 .header("Authorization", "Bearer " + apiKey)
                 .post(RequestBody.create(JSON, body.toString()));
         return rb.build();
@@ -398,7 +417,7 @@ public class DeepSeekClient implements LlmClient {
         attachments.add(emptyAttachment);
         msg.add("attachments", attachments);
         body.add("message", msg);
-        Request.Builder rb = new Request.Builder().url(url)
+        Request.Builder rb = at(url)
                 .header("Authorization", "Bearer " + apiKey)
                 .header("Content-Type", "application/json")
                 .post(RequestBody.create(JSON, body.toString()));
