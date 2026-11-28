@@ -66,6 +66,7 @@ public final class ToolLabels {
             case "sendmessage": return "发送团队消息";
             case "checkpoint": return "建立断点";
             case "artwork": return "绘图";
+            case "chart": return "生成图表";
             case "structuredoutput": return "交付结构化结果";
             default: return name;
         }

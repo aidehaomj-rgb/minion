@@ -86,5 +86,5 @@ public final class ArtworkTool implements Tool {
             +"\ntext:text,fontSize,bold,fontFamily,fill(纯色),lineHeight,align(left/center/right)，x/y是左上角，width控制自动换行，height必须足够，溢出会报警，不静默缩字号。"
             +"\nimage:path(相对JSON所在目录的本地PNG/JPEG/BMP),fit(contain/cover),radius。不得写URL、脚本或远程字体。"
             +"\n输出PNG+SVG+artwork-report.json；保留输入JSON。默认scale=2，最多1600万像素，可用1920×1080场景导出3840×2160。SVG放大不失真，但文字依赖查看机器字体。"
-            +"\n统计图用真实数据的Python/Matplotlib，禁止用模板占位图形假装统计结果。不要用此工具声称生成写实人物、照片或扩散插画。";}
+            +"\n统计图（柱状/折线/饼图）用 Chart 工具按真实数据生成，禁止用模板占位图形假装统计结果。不要用此工具声称生成写实人物、照片或扩散插画。";}
 }

@@ -59,7 +59,7 @@ final class GeneratedArtifactCollector {
         if ("Write".equals(tool) || "Edit".equals(tool)
                 || "Artwork".equals(tool) && "template".equals(string(args, "action"))) {
             add(found, string(args, "path"), "", cwd, GeneratedArtifact.DELIVERABLE, taskId, revision, tool);
-        } else if (Arrays.asList("Document", "Excel", "Artwork", "Database").contains(tool)
+        } else if (Arrays.asList("Document", "Excel", "Artwork", "Database", "Chart").contains(tool)
                 && StopGate.mutationEvidence(tool, args)) {
             add(found, string(args, "outputPath"), "", cwd, GeneratedArtifact.DELIVERABLE, taskId, revision, tool);
         } else if ("ArtifactVerification".equals(tool) && "webpage".equals(string(args,"action"))) {

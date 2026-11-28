@@ -3800,7 +3800,7 @@ public class AgentLoop {
                 }
                 String key=java.util.Arrays.asList("Read","Write","Edit","ArtifactVerification").contains(call.name)?"path":
                         "Artwork".equals(call.name)&&"template".equals(args.has("action")?args.get("action").getAsString():"")?"path":
-                        StopGate.mutationEvidence(call.name,args)&&java.util.Arrays.asList("Excel","Document","Database","Artwork").contains(call.name)?"outputPath":null;
+                        StopGate.mutationEvidence(call.name,args)&&java.util.Arrays.asList("Excel","Document","Database","Artwork","Chart").contains(call.name)?"outputPath":null;
                 if(key!=null&&args.has(key)&&!args.get(key).isJsonNull())try {
                     String raw=args.get(key).getAsString();
                     if(!raw.trim().isEmpty()) {
@@ -4109,7 +4109,7 @@ public class AgentLoop {
         child=session.taskState.child(child.id);final int attempt=record.attempt;final java.nio.file.Path executionRoot=root;
         ToolExecutionGuard.MutationAuthorizer authorizer=(name,args)->{
             cancellation.check();if(!host.matches())throw new IllegalStateException("旧指令修订的写入已停止");
-            String key=java.util.Arrays.asList("Write","Edit").contains(name)?"path":java.util.Arrays.asList("Excel","Document","Artwork").contains(name)?"outputPath":null;
+            String key=java.util.Arrays.asList("Write","Edit").contains(name)?"path":java.util.Arrays.asList("Excel","Document","Artwork","Chart").contains(name)?"outputPath":null;
             if("Artwork".equals(name)&&"template".equals(text(args,"action","")))key="path";
             if(key==null||!args.has(key))throw new IllegalStateException("范围子任务只允许确定单文件的内置写入，不能执行Shell/Python/未知插件");
             coordinator.authorizeWrite(assignment.stepId,attempt,com.minion.core.tools.PathsGuard.resolve(executionRoot.toString(),args.get(key).getAsString()));

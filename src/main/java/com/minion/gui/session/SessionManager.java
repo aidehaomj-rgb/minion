@@ -743,6 +743,7 @@ public class SessionManager {
         registry.register(new ReadTool(workspace, skillsDir, tmpDir, gate, readState, ccSemantics));
         registry.register(new com.minion.core.tools.ViewImageTool(workspace, skillsDir, tmpDir, gate));
         registry.register(new com.minion.core.tools.artwork.ArtworkTool(workspace,tmpDir));
+        registry.register(new com.minion.core.tools.chart.ChartTool(workspace, tmpDir));   // 路线图 T21：真实数据的柱/折/饼图（Java2D，零依赖）
         registry.register(new WriteTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
         registry.register(new EditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
         registry.register(new GlobTool(workspace, skillsDir, tmpDir, gate));

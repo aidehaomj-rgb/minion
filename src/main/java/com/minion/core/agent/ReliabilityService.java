@@ -60,7 +60,7 @@ public final class ReliabilityService {
         if("ArtifactVerification".equals(name))return ToolExecutionGuard.readOnly(name,args);
         if("Build".equals(name))return ToolExecutionGuard.readOnly(name,args);
         // Fixed document/spreadsheet workflows still pass their own path/operation gates.
-        return "Document".equals(name)||"Excel".equals(name)||"Artwork".equals(name)||("Knowledge".equals(name)&&ToolExecutionGuard.readOnly(name,args));
+        return "Document".equals(name)||"Excel".equals(name)||"Artwork".equals(name)||"Chart".equals(name)||("Knowledge".equals(name)&&ToolExecutionGuard.readOnly(name,args));
     }
     public synchronized Step start(String task,String scope,String tool,JsonObject args,boolean mutation)throws IOException {
         String hash=StopGate.digest(args.toString());

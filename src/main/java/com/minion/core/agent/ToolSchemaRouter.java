@@ -20,12 +20,12 @@ public final class ToolSchemaRouter {
         boolean office=hint.matches("(?s).*(?:excel|xlsx|csv|pandas|表格|统计|数据分析|word|docx|pdf|ofd|\\.gd\\b|书生|ppt|幻灯|文档|材料|报告).*"),
                 database=hint.matches("(?s).*(?:sql|数据库|sqlite|oracle|mysql|postgres).*"),
                 browser=hint.matches("(?s).*(?:浏览器|网页|页面|网站|chrome|html|前端).*"),
-                artwork=hint.matches("(?s).*(?:绘图|画图|图片|海报|图表|封面|svg|png|生图).*" );
+                artwork=hint.matches("(?s).*(?:绘图|画图|图片|海报|图表|柱状图|折线图|饼图|统计图|可视化|封面|svg|png|生图).*" );
         boolean code=hint.matches("(?s).*(?:代码|开发|编程|函数|引用|重构|源码|java|python|typescript|javascript|bug|测试|code|symbol|reference).*");
         List<JsonObject> result=new ArrayList<JsonObject>();
         for(Map.Entry<String,JsonObject> item:catalogue.entrySet()) {
-            String name=item.getKey();boolean heavy=OFFICE.contains(name)||DATABASE.contains(name)||BROWSER.contains(name)||"artwork".equals(name)||"codeindex".equals(name);
-            if(!heavy||requested.contains(name)||(office&&OFFICE.contains(name))||(database&&DATABASE.contains(name))||(browser&&BROWSER.contains(name))||(artwork&&"artwork".equals(name))||(code&&"codeindex".equals(name)))result.add(item.getValue().deepCopy());
+            String name=item.getKey();boolean heavy=OFFICE.contains(name)||DATABASE.contains(name)||BROWSER.contains(name)||"artwork".equals(name)||"chart".equals(name)||"codeindex".equals(name);
+            if(!heavy||requested.contains(name)||(office&&OFFICE.contains(name))||(database&&DATABASE.contains(name))||(browser&&BROWSER.contains(name))||(artwork&&("artwork".equals(name)||"chart".equals(name)))||(code&&"codeindex".equals(name)))result.add(item.getValue().deepCopy());
         }
         available=catalogue.size();selected=result.size();beforeTokens=TokenCounter.estimate(enabled.toString());afterTokens=TokenCounter.estimate(result.toString());return result;
     }

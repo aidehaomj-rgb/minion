@@ -98,6 +98,7 @@ public final class ToolExecutionGuard {
             if("Git".equals(name))return Arrays.asList("status","diff","log","branches","review","review_snapshot","worktree_list").contains(action);
             if("Build".equals(name))return Arrays.asList("detect","artifacts","verify").contains(action);
             if("Artwork".equals(name))return com.minion.core.tools.artwork.ArtworkTool.readOnlyAction(action);
+            if("Chart".equals(name))return com.minion.core.tools.chart.ChartTool.readOnlyAction(action);
             if("Document".equals(name))return com.minion.core.tools.data.DocumentTool.readOnlyAction(action);
             if("SiteSearch".equals(name))return com.minion.core.tools.knowledge.SiteSearchTool.readOnlyAction(action);
             if("Excel".equals(name))return com.minion.core.tools.data.ExcelTool.readOnlyAction(action)

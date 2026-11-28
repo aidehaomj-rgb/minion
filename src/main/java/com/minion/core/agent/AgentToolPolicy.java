@@ -24,7 +24,7 @@ public final class AgentToolPolicy {
     public boolean visible(String name) {
         String n=name.toLowerCase(Locale.ROOT);
         if(BLOCKED.contains(n)) return false;
-        if(isolatedOutput!=null&&!Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","document","excel","artwork","knowledge","todowrite","artifactverification").contains(n))return false;
+        if(isolatedOutput!=null&&!Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","document","excel","artwork","chart","knowledge","todowrite","artifactverification").contains(n))return false;
         if(!allowed.isEmpty()&&!allowed.contains(n)) return false;
         return !readOnly || Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","knowledge","todowrite","document","excel","artwork","git","artifactverification").contains(n);
     }
@@ -46,6 +46,7 @@ public final class AgentToolPolicy {
             if("Excel".equals(name)&&!com.minion.core.tools.data.ExcelTool.readOnlyAction(action))key="outputPath";
             if("Document".equals(name)&&!com.minion.core.tools.data.DocumentTool.readOnlyAction(action))key="outputPath";
             if("Artwork".equals(name)&&!com.minion.core.tools.artwork.ArtworkTool.readOnlyAction(action))key="template".equals(action)?"path":"outputPath";
+            if("Chart".equals(name)&&!com.minion.core.tools.chart.ChartTool.readOnlyAction(action))key="outputPath";   // T21：worker 子 Agent 可往自己的输出目录画图
             if(key!=null){if(!args.has(key)||args.get(key).isJsonNull())return false;
                 try{java.nio.file.Path dest=java.nio.file.Paths.get(args.get(key).getAsString());
                     if(!dest.isAbsolute()||!com.minion.core.tools.PathsGuard.inside(isolatedOutput,dest))return false;

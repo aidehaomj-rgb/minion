@@ -305,7 +305,7 @@ public final class StopGate {
         if("Database".equals(tool))return "execute".equals(action)||"export".equals(action);
         if("Excel".equals(tool))return Arrays.asList("patch_cells","write","append","merge","pivot","groupby","export","chart").contains(action);
         if("Document".equals(tool))return Arrays.asList("pdf_merge","pdf_split","docx_create","docx_replace",
-                "pptx_create","docx_template","docx_report","office_preview").contains(action);
+                "pptx_create","pptx_report","docx_template","docx_report","office_preview").contains(action);
         if("Python".equals(tool))return "run_code".equals(action)||"run_file".equals(action);
         if("Build".equals(tool))return Arrays.asList("test","build","command","serve").contains(action);
         if("Git".equals(tool))return Arrays.asList("stage","unstage","commit","branch","checkout",

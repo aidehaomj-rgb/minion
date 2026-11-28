@@ -56,13 +56,13 @@ public final class DocumentTool implements Tool {
     }
     @Override public String name() { return "Document"; }
     @Override public String description() {
-        return "离线文档：inspect/extract；schema(path=文件给出章节树/表头类型/书签大纲，path=目录给出各文档结构摘要)；OFD用ofd_read按页提取文字，ofd_view附页内嵌扫描图/方位裁剪，ofd_ocr用已有本地Tesseract读内嵌图（非整页渲染/验签）；GD用gd_read（识别PDF/OFD内容；原生书生GD须给出exportPath或配置离线转换程序），gd_view显示PDF副本某页或OFD内嵌图；PDF用pdf_read按页文字/pdf_view单页图像(页码1起、dpi72-200、x/y/width/height裁剪、rotate旋转)；ocr执行本地图片OCR并附原图/ocr_status；pdf_merge/pdf_split；docx_create/docx_replace/pptx_create；docx_template模板占位符/docx_report带来源材料/docx_validate结构核验/office_preview转PDF。";
+        return "离线文档：inspect/extract；schema(path=文件给出章节树/表头类型/书签大纲，path=目录给出各文档结构摘要)；OFD用ofd_read按页提取文字，ofd_view附页内嵌扫描图/方位裁剪，ofd_ocr用已有本地Tesseract读内嵌图（非整页渲染/验签）；GD用gd_read（识别PDF/OFD内容；原生书生GD须给出exportPath或配置离线转换程序），gd_view显示PDF副本某页或OFD内嵌图；PDF用pdf_read按页文字/pdf_view单页图像(页码1起、dpi72-200、x/y/width/height裁剪、rotate旋转)；ocr执行本地图片OCR并附原图/ocr_status；pdf_merge/pdf_split；docx_create/docx_replace/pptx_create；docx_template模板占位符/docx_report带来源材料(章节可配images插图)/pptx_report标题页+分节幻灯片(要点/表格/配图)/docx_validate结构核验/office_preview转PDF。配图先用 Chart 工具按真实数据生成PNG。";
     }
     @Override public JsonObject schema() {
         JsonObject schema=SchemaGenerator.objectSchema("Word/PDF/OFD/GD/PPT 文档工具",
                 new String[]{"action","path","paths","outputPath","exportPath","data","find","replace","startPage","endPage","pageTextOffset","imageIndex","dpi","x","y","width","height","rotate","language","psm"}, new String[]{"action"});
         schema.getAsJsonObject("properties").getAsJsonObject("data").addProperty("description",
-                "JSON字符串。docx_template: {fields:{占位符名:文字}}，模板为{{名}}；docx_report: {title,fields,styles:{body:样式名},evidence:[{id,source,location}],sections:[{heading,level:1,status:原文/分析/已核对/待核实,evidenceIds:[id],paragraphs:[文字],tables:[二维数组]}]}。原文/已核对必须有证据ID，登记不代表已核验。");
+                "JSON字符串。docx_template: {fields:{占位符名:文字}}，模板为{{名}}；docx_report: {title,fields,styles:{body:样式名},evidence:[{id,source,location}],sections:[{heading,level:1,status:原文/分析/已核对/待核实,evidenceIds:[id],paragraphs:[文字],tables:[二维数组],images:[{path,caption,widthCm}]}]}，原文/已核对必须有证据ID，登记不代表已核验；pptx_report: {title,subtitle,sections:[{heading,bullets:[文字],tables:[二维数组],images:[{path,caption}]}]}，每个小节一页，配图单独成页。images 的 path 须是工作区内的 PNG/JPG（如 Chart 工具的输出）。");
         schema.getAsJsonObject("properties").getAsJsonObject("startPage").addProperty("description","从1开始；pdf_view/ofd_view/ofd_ocr每次1页；pdf_read/ofd_read每次最多20页（OFD默认5页）");
         schema.getAsJsonObject("properties").getAsJsonObject("pageTextOffset").addProperty("description","只用于ofd_read；按返回的续读偏移继续同页，同时设置startPage=endPage");
         schema.getAsJsonObject("properties").getAsJsonObject("imageIndex").addProperty("description","只用于ofd_view/ofd_ocr；一页多个内嵌图时选择第几张，从1开始");
@@ -72,7 +72,7 @@ public final class DocumentTool implements Tool {
     }
     @Override public boolean isHighRisk(JsonObject args) {
         String a=text(args,"action").toLowerCase(Locale.ROOT);
-        if (!(a.contains("create")||a.contains("replace")||a.equals("pdf_merge")||a.equals("pdf_split")
+        if (!(a.contains("create")||a.contains("replace")||a.equals("pdf_merge")||a.equals("pdf_split")||a.equals("pptx_report")
                 ||a.equals("docx_template")||a.equals("docx_report")||a.equals("office_preview"))) return false;
         String out=text(args,"outputPath");
         return out.isEmpty()||Files.exists(resolve(out))
@@ -112,7 +112,7 @@ public final class DocumentTool implements Tool {
             ToolResult r=LocalOcr.read(config==null?"tesseract":config.ocrPath(),lang,input,integer(args,"psm",3));
             if(r.ok)r.images=pixels.images;return r;
         }
-        if (java.util.Arrays.asList("docx_template","docx_report","docx_validate","office_preview").contains(action))
+        if (java.util.Arrays.asList("docx_template","docx_report","pptx_report","docx_validate","office_preview").contains(action))
             return enhancedOffice(action,args);
         if ("schema".equals(action)) return schema(args);
         if ("extract".equals(action)||"inspect".equals(action)) {
@@ -245,13 +245,13 @@ public final class DocumentTool implements Tool {
     }
 
     private ToolResult enhancedOffice(String action,JsonObject args)throws Exception {
-        Path input="docx_report".equals(action)&&text(args,"path").isEmpty()?null:requireInput(args);
+        Path input="docx_report".equals(action)&&text(args,"path").isEmpty()||"pptx_report".equals(action)?null:requireInput(args);
         if(input!=null&&!"docx".equals(ext(input)))return ToolResult.error("此动作仅支持DOCX");
         Path out="docx_validate".equals(action)?null:requireOutput(args,action);
         if(!"docx_validate".equals(action)&&out==null)return ToolResult.error("需要outputPath，默认不覆盖原文件");
         if(out!=null&&input!=null&&out.equals(input))return ToolResult.error("请输出新文件，不覆盖源模板/文档");
         if(out!=null){
-            String expected="office_preview".equals(action)?"pdf":"docx";
+            String expected="office_preview".equals(action)?"pdf":"pptx_report".equals(action)?"pptx":"docx";
             if(!expected.equals(ext(out)))return ToolResult.error("outputPath须为."+expected);
             if("docx_report".equals(action)) {
                 ToolResult guard=PathsGuard.errorIfOutside(workspace.workDir(),resolve(out+".material-state.json"));

@@ -43,15 +43,27 @@ public final class ToolResourceScope {
                 String action = text(args, "action").toLowerCase(Locale.ROOT);
                 // Directory outputs, shared Office profiles and multi-input parsers stay exclusive.
                 if (args.has("paths") || !Arrays.asList("inspect", "extract", "pdf_read", "pdf_view", "ofd_read", "ofd_view", "ofd_ocr", "gd_read", "gd_view", "ocr",
-                        "docx_validate", "docx_create", "docx_replace", "pptx_create", "docx_template", "docx_report").contains(action)) return unknown();
-                if (Arrays.asList("docx_create", "pptx_create", "docx_report").contains(action)) optional(raw, args, "path");
+                        "docx_validate", "docx_create", "docx_replace", "pptx_create", "docx_template", "docx_report", "pptx_report").contains(action)) return unknown();
+                if (Arrays.asList("docx_create", "pptx_create", "docx_report", "pptx_report").contains(action)) optional(raw, args, "path");
                 else required(raw, args, "path");
                 if (Arrays.asList("gd_read","gd_view","inspect","extract").contains(action)) optional(raw,args,"exportPath");
-                if (Arrays.asList("docx_create", "docx_replace", "pptx_create", "docx_template", "docx_report").contains(action)) {
+                if (Arrays.asList("docx_create", "docx_replace", "pptx_create", "pptx_report", "docx_template", "docx_report").contains(action)) {
                     required(raw, args, "outputPath");
                     if ("docx_report".equals(action)) raw.add(text(args, "outputPath") + ".material-state.json");
                 }
                 if ("docx_validate".equals(action)) raw.add(text(args, "path") + ".material-state.json");
+            } else if ("Chart".equals(name)) {
+                // T21：数据文件只读；PNG 与同名 SVG / 报告一起写入
+                optional(raw, args, "path");
+                if (!com.minion.core.tools.chart.ChartTool.readOnlyAction(text(args, "action"))) {
+                    required(raw, args, "outputPath");
+                    String output = text(args, "outputPath");
+                    if (output.toLowerCase(Locale.ROOT).endsWith(".png")) {
+                        String base = output.substring(0, output.length() - 4);
+                        raw.add(base + ".svg");
+                        raw.add(base + ".chart-report.json");
+                    }
+                }
             } else return unknown();
             List<Path> resolved = new ArrayList<Path>();
             for (String item : raw) {

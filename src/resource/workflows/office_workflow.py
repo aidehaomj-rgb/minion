@@ -95,6 +95,31 @@ def report_state(doc, evidence):
         if os.path.exists(stage): os.unlink(stage)
     print('材料状态/证据清单: ' + out + '.material-state.json')
 
+def report_images(items):
+    # 路线图 T21：报告配图（如 Chart 工具生成的统计图）。只接受工作区内的 PNG/JPG，相对路径按输出文件所在目录解析；
+    # 不下载、不读工作区外文件。返回的每一项 path 都是绝对路径。
+    if items is None: items = []
+    if not isinstance(items, list) or len(items) > 50:
+        raise ValueError('images须为不超过50项的数组')
+    workspace = os.path.abspath(opt.get('workspace') or os.path.dirname(os.path.abspath(out)))
+    folder = os.path.dirname(os.path.abspath(out))
+    resolved = []
+    for item in items:
+        if isinstance(item, str): item = {'path': item}
+        if not isinstance(item, dict) or not item.get('path') or not isinstance(item['path'], str):
+            raise ValueError('images每项须为{path,caption,widthCm}或图片路径字符串')
+        path = os.path.abspath(os.path.join(folder, item['path']))
+        try:
+            inside = os.path.commonpath([path, workspace]) == workspace
+        except ValueError: inside = False   # 不同盘符
+        if not inside: raise ValueError('配图须在工作区内: ' + item['path'])
+        if not os.path.isfile(path) or os.path.getsize(path) > 5 * 1024 * 1024:
+            raise ValueError('配图不存在或超过5MB: ' + item['path'])
+        if os.path.splitext(path)[1].lower() not in ('.png', '.jpg', '.jpeg'):
+            raise ValueError('配图须为PNG/JPG: ' + item['path'])
+        resolved.append({'path': path, 'caption': str(item.get('caption', ''))[:200], 'widthCm': item.get('widthCm', 15)})
+    return resolved
+
 if action == 'office_preview':
     # 独立临时用户配置避免连接已有Office进程；原DOCX不修改。
     with tempfile.TemporaryDirectory(prefix='minion-preview-', dir=os.path.dirname(os.path.abspath(out))) as temp:
@@ -171,6 +196,15 @@ elif action == 'docx_report':
             for row in table:
                 cells = t.add_row().cells
                 for i, value in enumerate(row): cells[i].text = str(value)
+        from docx.shared import Cm
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        for item in report_images(section.get('images')):
+            width_cm = float(item['widthCm'])
+            if not 2 <= width_cm <= 22: raise ValueError('配图widthCm须在2到22之间')
+            doc.add_picture(item['path'], width=Cm(width_cm))
+            if item['caption']:
+                caption = doc.add_paragraph(item['caption'])
+                caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
     if evidence:
         doc.add_heading('来源证据清单（定位信息，不代替原文复核）', 1)
         for item in evidence:
@@ -178,6 +212,60 @@ elif action == 'docx_report':
     save_atomic(doc)
     report_state(doc, evidence)
     print('材料已生成: ' + out + '；请docx_validate检查，再office_preview逐页复核。')
+elif action == 'pptx_report':
+    # 路线图 T21：标题页 + 每个小节一页（要点 / 表格），配图单独成页并按页幅缩放。
+    from pptx import Presentation
+    prs = Presentation()
+    title, subtitle = str(data.get('title', '')), str(data.get('subtitle', ''))
+    sections = data.get('sections', [])
+    if not isinstance(sections, list) or not sections or len(sections) > 200:
+        raise ValueError('sections须为1到200项的数组')
+    first = prs.slides.add_slide(prs.slide_layouts[0])
+    first.shapes.title.text = title
+    if subtitle: first.placeholders[1].text = subtitle
+    width, height, pictures = prs.slide_width, prs.slide_height, 0
+    def add_table(slide, rows):
+        if not rows: return
+        columns = len(rows[0])
+        if columns < 1 or columns > 10 or len(rows) > 30 or any(len(row) != columns for row in rows):
+            raise ValueError('幻灯片表格须为等宽二维数组，最多30行10列')
+        table = slide.shapes.add_table(len(rows), columns, int(width * 0.06), int(height * 0.55), int(width * 0.88), int(height * 0.36)).table
+        for r, row in enumerate(rows):
+            for c, value in enumerate(row): table.cell(r, c).text = str(value)[:200]
+    for section in sections:
+        if not isinstance(section, dict): raise ValueError('小节须为对象')
+        images = report_images(section.get('images'))
+        slide = prs.slides.add_slide(prs.slide_layouts[1])
+        slide.shapes.title.text = str(section.get('heading', ''))[:200]
+        bullets = section.get('bullets', [])
+        if isinstance(bullets, str): bullets = bullets.splitlines()
+        if not isinstance(bullets, list) or len(bullets) > 12:
+            raise ValueError('bullets须为不超过12条的文字数组')
+        frame = slide.placeholders[1].text_frame
+        for i, line in enumerate(bullets):
+            (frame.paragraphs[0] if i == 0 else frame.add_paragraph()).text = str(line)[:300]
+        for table in section.get('tables', [])[:2]:
+            if table: add_table(slide, table)
+        for item in images:
+            page = prs.slides.add_slide(prs.slide_layouts[5])   # Title Only
+            page.shapes.title.text = (item['caption'] or str(section.get('heading', '')) or '配图')[:200]
+            max_w, max_h = int(width * 0.9), int(height * 0.76)
+            picture = page.shapes.add_picture(item['path'], 0, 0, width=max_w)
+            if picture.height > max_h:
+                ratio = max_h / float(picture.height)
+                picture.width, picture.height = int(picture.width * ratio), max_h
+            picture.left = (width - picture.width) // 2
+            picture.top = int(height * 0.12) + (max_h - picture.height) // 2
+            pictures += 1
+    fd, stage = tempfile.mkstemp(suffix='.pptx', dir=os.path.dirname(os.path.abspath(out)))
+    os.close(fd)
+    try:
+        prs.save(stage)
+        Presentation(stage)  # 验证包可重新打开；不等于排版视觉验收。
+        os.replace(stage, out)
+    finally:
+        if os.path.exists(stage): os.unlink(stage)
+    print('演示文稿已生成: %s；共 %d 页，其中配图 %d 页。请在右侧预览或 office_preview 逐页复核。' % (out, len(prs.slides._sldIdLst), pictures))
 elif action == 'docx_validate':
     from docx import Document
     doc = Document(src)
