@@ -38,6 +38,13 @@ public class Session {
     /** 会话管理元数据：置顶优先展示；归档后从默认侧栏隐藏但仍保留落盘。 */
     public boolean pinned;
     public boolean archived;
+    /** 路线图 T17：用户固定到上下文的文件（相对工作区、'/' 分隔），压缩后排在最近文件之前重读。旧快照为 null；
+     *  读取不得凭空造出新字段，只有用户真的固定了才赋值。 */
+    public List<String> pinnedFiles;
+    /** 已固定文件的只读快照；旧快照（null）给空列表，不改写会话。 */
+    public List<String> pinnedFilesSnapshot() {
+        return pinnedFiles == null ? java.util.Collections.<String>emptyList() : new ArrayList<String>(pinnedFiles);
+    }
     /** 会话级工作目录(相对路径基准);null/空 = 跟随工作区根 */
     public String cwd;
     public List<Message> messages = new ArrayList<Message>();

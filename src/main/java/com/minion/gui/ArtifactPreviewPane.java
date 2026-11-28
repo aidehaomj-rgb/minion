@@ -363,7 +363,16 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         Runnable showMenu=()->{
             files.hide();
             ContextMenu context=linkMenus.apply(path.toUri().toString());
-            if(context!=null)context.show(files,javafx.geometry.Side.BOTTOM,0,0);
+            if(context!=null){
+                // 路线图 T17：把核心参考文件固定到上下文（压缩后优先重读）；不注入动作就不显示，零行为变化
+                if(pinAction!=null&&Files.isRegularFile(path)){
+                    boolean pinned=pinnedTest!=null&&pinnedTest.test(path);
+                    MenuItem pin=new MenuItem(pinned?"取消固定到上下文":"固定到上下文");pin.setId("file-pin");
+                    pin.setOnAction(e->pinAction.accept(path,!pinned));
+                    context.getItems().addAll(new SeparatorMenuItem(),pin);
+                }
+                context.show(files,javafx.geometry.Side.BOTTOM,0,0);
+            }
         };
         options.setOnAction(e->showMenu.run());row.setOnContextMenuRequested(e->{showMenu.run();e.consume();});
         // CustomMenuItem's selection event is also used by keyboard.
@@ -373,6 +382,12 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     }
     void setSelectionListener(Consumer<Path> listener){selectionListener=listener==null?p->{}:listener;}
     void setLinkMenus(java.util.function.Function<String,ContextMenu> factory){linkMenus=factory==null?links::menu:factory;}
+    private java.util.function.BiConsumer<Path,Boolean> pinAction;
+    private java.util.function.Predicate<Path> pinnedTest;
+    /** 路线图 T17：成果列表里右键文件 → 固定到上下文 / 取消固定（参数：绝对路径、是否固定）。 */
+    void setPinAction(java.util.function.BiConsumer<Path,Boolean> action,java.util.function.Predicate<Path> pinned){
+        pinAction=action;pinnedTest=pinned==null?p->false:pinned;
+    }
     void setFocusAction(Consumer<Boolean> action){focusAction=action;}
     /** F4：注入扫描器才显示按钮（配置关 = 不注入 = 零行为变化）。 */
     void setWorkspaceScanner(WorkspaceScanner value){

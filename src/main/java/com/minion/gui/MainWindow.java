@@ -487,6 +487,10 @@ public class MainWindow {
             @Override public void onContextStatsChanged(SessionHandle h, int used, int max) {
                 if (inputView != null) inputView.onContextStats(h, used, max);
             }
+            @Override public void onContextItemsChanged(SessionHandle h) {
+                // 路线图 T17：固定 / 取消固定 / 折叠之后刷新上下文浮层里的两行
+                if (inputView != null) Platform.runLater(() -> inputView.onContextItems(h));
+            }
             @Override public void onArtifactCreated(SessionHandle h, String path) {
                 Platform.runLater(() -> {
                     if (chatView != null && com.minion.gui.artifact.ArtifactSelection.sameOwner(chatView.handle(),manager.currentSession(),h)&&!h.deleted) {
@@ -562,6 +566,8 @@ public class MainWindow {
                     // 回复下方的“本轮变更”折叠条（路线图 T08）：后台按会话检查点取数；点开一行看对照，对照弹窗里可还原
                     chatView.setTurnChanges((owner, since, until, done) -> loadTurnChanges(owner, since, until, done),
                             change -> showTurnChange(h, change));
+                    // 路线图 T17：时间轴里右键工具行折叠该条输出（只改这一条历史消息，原文落盘可再读）
+                    chatView.setPruneAction(callId -> { if (manager.currentSession()==h && !h.deleted) manager.pruneToolOutput(h, callId); });
                     viewCache.put(h, chatView);
                     chatView.setScrollBottomRequest(() -> {
                         policy.forceFollow();
@@ -1226,6 +1232,11 @@ public class MainWindow {
         if(owner==null&&path!=null)return;
         previewOwner=owner;
         artifactPreview.setLinkMenus(href->fileLinks.menu(href,p->openArtifactPreview(owner,p.toString())));
+        // 路线图 T17：成果列表里右键文件固定到上下文；归属取当前会话（预览面板本来就是跟着当前会话的）
+        artifactPreview.setPinAction((file,pin)->{
+            SessionHandle current=manager.currentSession();
+            if(current!=null&&!current.deleted)manager.pinFile(current,file.toString(),pin);
+        },file->{SessionHandle current=manager.currentSession();return current!=null&&current.loop!=null&&current.loop.isPinned(file.toString());});
         if (!workspaceSplit.getItems().contains(artifactPreview)) {
             workspaceSplit.getItems().add(artifactPreview);
             restoreWorkspaceDivider();

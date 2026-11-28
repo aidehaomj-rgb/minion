@@ -175,6 +175,14 @@ public final class FlowChatView extends VBox implements TranscriptView {
         revealAction = reveal;
     }
 
+    private Consumer<String> pruneAction;
+
+    @Override
+    public void setPruneAction(Consumer<String> action) {
+        pruneAction = action;
+        for (Node node : nodes.values()) if (node instanceof TimelineCard) ((TimelineCard) node).setPruneAction(action);
+    }
+
     @Override
     public void setTurnChanges(TurnChangesLoader loader, Consumer<TurnChanges.FileChange> opener) {
         turnChangesLoader = loader;
@@ -431,7 +439,10 @@ public final class FlowChatView extends VBox implements TranscriptView {
         switch (block.kind) {
             case USER: return new UserRow((TranscriptModel.UserBlock) block);
             case SYSTEM: return new SystemRow((TranscriptModel.SystemBlock) block);
-            case TIMELINE: return new TimelineCard((TranscriptModel.TimelineBlock) block);
+            case TIMELINE:
+                TimelineCard timeline = new TimelineCard((TranscriptModel.TimelineBlock) block);
+                timeline.setPruneAction(pruneAction);
+                return timeline;
             case REPLY:
                 ReplyCard reply = new ReplyCard((TranscriptModel.ReplyBlock) block);
                 reply.setChangeOpener(turnChangeOpener);

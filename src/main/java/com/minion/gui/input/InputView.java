@@ -756,6 +756,7 @@ public class InputView extends VBox {
                 current=h;
                 restoreDraft(h);
                 contextRing.setBreakdown(null);   // 构成明细属于上一个会话
+                refreshContextItems(h);
             }
             appliedBinding=binding;
             running = h != null && h.running;
@@ -903,7 +904,22 @@ public class InputView extends VBox {
                 contextRing.update(used, max, threshold, running);
                 contextRing.setVisible(active);
                 contextRing.setManaged(active);
+                refreshContextItems(h);
             }
+        });
+    }
+
+    /** 路线图 T17：上下文浮层里的“固定到上下文的文件”与“最大的工具输出”两行 */
+    private void refreshContextItems(SessionHandle h) {
+        contextRing.setPinnedFiles(h == null || h.loop == null ? null : h.loop.pinnedFiles());
+        contextRing.setLargestOutputs(manager == null || h == null ? null : manager.largestToolOutputs(h, 3));
+    }
+
+    /** 固定 / 取消固定 / 折叠之后（MainWindow 转发）：刷新浮层里的两行 */
+    public void onContextItems(final SessionHandle h) {
+        final long binding=bindingGeneration.get();
+        Platform.runLater(new Runnable() {
+            @Override public void run() {if(current==h&&binding==bindingGeneration.get())refreshContextItems(h);}
         });
     }
 

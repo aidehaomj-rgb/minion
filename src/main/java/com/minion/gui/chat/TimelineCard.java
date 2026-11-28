@@ -89,6 +89,14 @@ final class TimelineCard extends HBox implements BlockView {
         for (StepNode node : rendered) if (node instanceof ToolStepRow) ((ToolStepRow) node).setLinkHandler(onLink, linkMenu);
     }
 
+    private Consumer<String> pruneAction;
+
+    /** 路线图 T17：右键已返回的工具行可折叠其输出（callId 回传给宿主）。 */
+    void setPruneAction(Consumer<String> action) {
+        pruneAction = action;
+        for (StepNode node : rendered) if (node instanceof ToolStepRow) ((ToolStepRow) node).setPruneAction(action);
+    }
+
     @Override public void update() {
         if (block.expanded != lastAuto) {   // 自动状态变了：用户此前的手动选择作废
             override = null;
@@ -117,7 +125,11 @@ final class TimelineCard extends HBox implements BlockView {
     }
 
     private StepNode create(Step step) {
-        if (step instanceof ToolStep) return new ToolStepRow((ToolStep) step);
+        if (step instanceof ToolStep) {
+            ToolStepRow row = new ToolStepRow((ToolStep) step);
+            row.setPruneAction(pruneAction);
+            return row;
+        }
         if (step instanceof TextStep) return new TextStepRow((TextStep) step);
         return new NoteStepRow((NoteStep) step);
     }
@@ -182,8 +194,26 @@ final class TimelineCard extends HBox implements BlockView {
                 getStyleClass().remove("flow-step-open");
                 if (shownBody) getStyleClass().add("flow-step-open");
             });
+            // 路线图 T17：右键工具行 → 折叠这条输出（只对已返回且带调用 id 的步骤显示）
+            line.setOnContextMenuRequested(e -> {
+                if (pruneAction == null || step.callId == null || !step.returned()) return;
+                javafx.scene.control.MenuItem fold = new javafx.scene.control.MenuItem(pruned() ? "已折叠（原文路径见出参）" : "折叠这条输出（释放上下文）");
+                fold.setId("step-prune");
+                fold.setDisable(pruned());
+                fold.setOnAction(ev -> pruneAction.accept(step.callId));
+                ContextMenu menu = new ContextMenu(fold);
+                menu.show(line, e.getScreenX(), e.getScreenY());
+                e.consume();
+            });
             getChildren().addAll(line, body);
         }
+
+        private Consumer<String> pruneAction;
+
+        void setPruneAction(Consumer<String> action) { pruneAction = action; }
+
+        /** 出参已被换成存根（路线图 T17 折叠之后） */
+        boolean pruned() { return step.output != null && step.output.startsWith("[已折叠："); }
 
         @Override public Node node() { return this; }
 
@@ -196,7 +226,8 @@ final class TimelineCard extends HBox implements BlockView {
             boolean ok = returned && step.ok;
             name.setText(ToolLabels.summary(step.name, step.args, returned, ok));
             long millis = step.endedAt - step.startedAt;
-            meta.setText(returned && millis >= STEP_MIN_DURATION_MS ? Format.duration(millis) : "");
+            String duration = returned && millis >= STEP_MIN_DURATION_MS ? Format.duration(millis) : "";
+            meta.setText(pruned() ? (duration.isEmpty() ? "" : duration + " · ") + "已折叠" : duration);
             getStyleClass().removeAll("flow-step-running", "flow-step-ok", "flow-step-failed");
             getStyleClass().add(returned ? (ok ? "flow-step-ok" : "flow-step-failed") : "flow-step-running");
             Node icon = state.getGraphic();

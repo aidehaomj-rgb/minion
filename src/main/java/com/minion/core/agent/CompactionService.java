@@ -104,13 +104,19 @@ final class CompactionService {
             host.session().messages = compacted;
         }
         // §5.3 压缩后恢复（compact.restore.enabled 默认 true）：按读状态重读最近 ≤5 个文件注入尾部
-        if (host.compactRestoreEnabled() && host.session().readState != null) {
+        // 路线图 T17：固定到上下文的文件排在最近文件之前，同一份预算；关掉“恢复最近文件”也照样重读固定的文件
+        List<String> pinnedFiles = new ArrayList<String>();
+        for (String relative : host.session().pinnedFilesSnapshot())
+            pinnedFiles.add(java.nio.file.Paths.get(host.workspace().workDir()).resolve(relative).toAbsolutePath().normalize().toString());
+        boolean recent = host.compactRestoreEnabled() && host.session().readState != null;
+        if (recent || !pinnedFiles.isEmpty()) {
             try {
                 java.util.List<Message> restored = com.minion.core.context.CompactionRestore
-                        .restoreRecentFiles(host.session().readState, host.session().messages);
+                        .restoreRecentFiles(recent ? host.session().readState : null, host.session().messages, pinnedFiles);
                 if (!restored.isEmpty()) {
                     host.session().messages.addAll(restored);
-                    host.ui().onWarning("压缩完成，已重读最近工作文件恢复上下文");
+                    host.ui().onWarning(pinnedFiles.isEmpty() ? "压缩完成，已重读最近工作文件恢复上下文"
+                            : "压缩完成，已重读固定到上下文的文件与最近工作文件");
                 }
             } catch (Exception restoreFailure) {
                 DiagnosticLog.warn("compact", "压缩后文件重读失败（不影响压缩结果）: " + restoreFailure.getMessage());

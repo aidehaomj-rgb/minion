@@ -55,6 +55,9 @@ public interface TranscriptView {
     /** 回复下方的“本轮变更”折叠条：取数方式与点开一行时的回调。classic 没有折叠条，忽略 */
     default void setTurnChanges(TurnChangesLoader loader, Consumer<com.minion.core.checkpoint.TurnChanges.FileChange> opener) { }
 
+    /** 折叠一条工具输出（路线图 T17，参数是工具调用 id）：时间轴里右键已返回的工具行。classic 忽略 */
+    default void setPruneAction(Consumer<String> action) { }
+
     /** 对话界面样式：flow=新对话界面；classic=原控制台式消息区 */
     String FLOW = "flow";
     String CLASSIC = "classic";

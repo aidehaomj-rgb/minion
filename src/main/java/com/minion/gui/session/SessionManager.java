@@ -120,6 +120,8 @@ public class SessionManager {
         default void onSteeringReceiptChanged(SessionHandle h, com.minion.core.agent.SteeringReceipt receipt) { }
         /** 路线图 T16：意图守卫认为新任务有歧义或跨多文件/多阶段（仅 HINT/GATE 档位）；界面只给非阻塞建议 */
         default void onIntentGuardSuggested(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) { }
+        /** 路线图 T17：已固定的文件或可折叠的工具输出变了（固定 / 取消固定 / 折叠之后） */
+        default void onContextItemsChanged(SessionHandle h) { }
         /** 会话被删除（deleteSession / deleteWorkspace 均通知，含非当前空间）：UI 清理页签与缓存 */
         default void onSessionDeleted(SessionHandle h) { }
         default void onSessionQueueChanged(SessionHandle h) { }
@@ -2476,6 +2478,48 @@ public class SessionManager {
             }
         }
         return k;
+    }
+
+    /** 路线图 T17：把文件固定到上下文 / 取消固定（成果列表的右键菜单用）。落盘在会话线程，结果回系统行。 */
+    public void pinFile(final SessionHandle h, final String path, final boolean pin) {
+        if (!ensureLoaded(h) || h.loop == null) return;
+        h.pool.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    boolean changed = pin ? h.loop.pinFile(path) : h.loop.unpinFile(path);
+                    h.controller.onSystem(changed ? (pin ? "已固定到上下文：" : "已取消固定：") + path + "（下一次压缩后"
+                            + (pin ? "会优先重读" : "不再重读") + "）" : (pin ? "这个文件已经固定过了：" : "这个文件没有固定过：") + path);
+                } catch (IllegalArgumentException invalid) {
+                    h.controller.onSystem((pin ? "固定失败：" : "取消固定失败：") + invalid.getMessage());
+                }
+                notifyContextPrunablesChanged(h);
+            }
+        });
+    }
+
+    /** 路线图 T17：折叠一条历史工具输出（只在回合结束后）。成功后重放历史，时间轴那一行随即显示存根。 */
+    public void pruneToolOutput(final SessionHandle h, final String callId) {
+        if (!ensureLoaded(h) || h.loop == null) return;
+        if (h.running) { h.controller.onSystem("任务运行中不能折叠工具输出，等本轮结束再操作"); return; }
+        h.pool.execute(new Runnable() {
+            @Override public void run() {
+                com.minion.core.tools.ToolResult result = h.loop.pruneToolOutput(callId);
+                h.controller.onSystem(result.output);
+                if (result.ok) {
+                    h.controller.replayHistory(h.session.messages);
+                    notifyContextPrunablesChanged(h);
+                }
+            }
+        });
+    }
+
+    /** 最大的几条工具输出与已固定的文件（上下文浮层、时间轴右键菜单据此显示可折叠项）。 */
+    public java.util.List<Object[]> largestToolOutputs(SessionHandle h, int limit) {
+        return h == null || h.loop == null ? java.util.Collections.<Object[]>emptyList() : h.loop.largestToolOutputs(limit);
+    }
+
+    private void notifyContextPrunablesChanged(SessionHandle h) {
+        for (Listener l : listeners) l.onContextItemsChanged(h);
     }
 
     /** 斜杠命令本地分发：命中 → 聊天区回显命令 + 系统行结果（不入 LLM 历史）；未命中 → 按普通消息发送 */

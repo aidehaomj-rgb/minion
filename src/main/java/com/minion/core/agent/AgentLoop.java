@@ -349,7 +349,111 @@ public class AgentLoop {
                 window, trigger, window > 0 ? messages * 100.0 / window : 0));
         if (contextManager != null && contextManager.autoCompressTripped())
             sb.append("\n[熔断] 自动压缩已连续 3 次失败停用；请手动 /compact");
+        List<String> pinned = pinnedFiles();
+        sb.append(String.format("%n%n固定到上下文的文件（%d/%d）", pinned.size(), MAX_PINNED_FILES));
+        if (pinned.isEmpty()) sb.append("：无（成果列表里右键文件 → 固定到上下文，或 /pin <路径>）");
+        else for (String path : pinned) sb.append("\n  · ").append(path);
+        List<Object[]> largest = largestToolOutputs(3);
+        sb.append("\n最大的工具输出");
+        if (largest.isEmpty()) sb.append("：无");
+        else for (Object[] item : largest)
+            sb.append(String.format("%n  · %s  %s  %d 字符", item[0], item[1], item[2]));
+        if (!largest.isEmpty()) sb.append("\n（时间轴里右键工具行可折叠该条输出释放上下文）");
         return sb.toString();
+    }
+
+    // ---------------------------------------------------------------- 路线图 T17：上下文固定与裁剪
+
+    static final int MAX_PINNED_FILES = 8, MIN_PRUNE_CHARS = 2000;
+    static final String PRUNED_PREFIX = "[已折叠：";
+
+    /** 固定到上下文的文件（相对工作区、'/' 分隔）。压缩后排在最近文件之前重读，所以从下一次压缩起生效。 */
+    public List<String> pinnedFiles() { return session.pinnedFilesSnapshot(); }
+
+    /** 这个文件是否已固定（成果列表的右键菜单据此显示“固定 / 取消固定”）。 */
+    public boolean isPinned(String raw) {
+        List<String> pinned = session.pinnedFiles;
+        if (pinned == null || pinned.isEmpty()) return false;
+        return pinned.contains(pinnedKey(com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(), raw == null ? "" : raw).toAbsolutePath().normalize()));
+    }
+
+    /** 把一个工作区内的普通文件固定到上下文。已经固定过返回 false；越界或不存在抛 IllegalArgumentException。 */
+    public boolean pinFile(String raw) {
+        java.nio.file.Path file = com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(), raw == null ? "" : raw).toAbsolutePath().normalize();
+        if (!com.minion.core.tools.PathsGuard.inside(workspace.workDir(), file) || !java.nio.file.Files.isRegularFile(file))
+            throw new IllegalArgumentException("只能固定工作区内的普通文件: " + raw);
+        String key = pinnedKey(file);
+        List<String> pinned = session.pinnedFiles;
+        if (pinned == null) pinned = session.pinnedFiles = new ArrayList<String>();
+        if (pinned.contains(key)) return false;
+        if (pinned.size() >= MAX_PINNED_FILES) throw new IllegalArgumentException("最多固定 " + MAX_PINNED_FILES + " 个文件，先取消固定一个");
+        pinned.add(key);
+        persistSession();
+        return true;
+    }
+
+    /** 取消固定；这个文件没有固定过返回 false。 */
+    public boolean unpinFile(String raw) {
+        List<String> pinned = session.pinnedFiles;
+        if (pinned == null || pinned.isEmpty()) return false;
+        java.nio.file.Path file = com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(), raw == null ? "" : raw).toAbsolutePath().normalize();
+        if (!pinned.remove(pinnedKey(file))) return false;
+        persistSession();
+        return true;
+    }
+
+    private String pinnedKey(java.nio.file.Path absolute) {
+        return java.nio.file.Paths.get(workspace.workDir()).toAbsolutePath().normalize().relativize(absolute).toString().replace('\\', '/');
+    }
+
+    /** 历史里最大的几条工具结果（只列大到值得折叠的）：{工具名, callId, 字符数}，已折叠的不算。 */
+    public List<Object[]> largestToolOutputs(int limit) {
+        List<Object[]> all = new ArrayList<Object[]>();
+        for (Message m : session.messages)
+            if (m.role == Message.Role.TOOL && m.content != null && !m.content.startsWith(PRUNED_PREFIX) && m.content.length() >= MIN_PRUNE_CHARS)
+                all.add(new Object[] {m.name == null ? "工具" : m.name, m.toolCallId == null ? "" : m.toolCallId, m.content.length()});
+        java.util.Collections.sort(all, new java.util.Comparator<Object[]>() {
+            @Override public int compare(Object[] a, Object[] b) { return Integer.compare((Integer) b[2], (Integer) a[2]); }
+        });
+        return all.size() > limit ? new ArrayList<Object[]>(all.subList(0, limit)) : all;
+    }
+
+    /** 把一条历史工具结果换成存根，原文落盘（可再用 Read 读取）。只动这一条消息：角色、toolCallId、事件 id 都不变，
+     *  工具调用与结果仍然配对，时间轴重放后那一行显示存根。 */
+    public ToolResult pruneToolOutput(String callId) {
+        if (callId == null || callId.trim().isEmpty()) return ToolResult.error("需要工具调用 id（callId）");
+        Message[] found = new Message[1];
+        int[] at = {-1};
+        synchronized (artifactFence) {
+            for (int i = 0; i < session.messages.size(); i++) {
+                Message m = session.messages.get(i);
+                if (m.role == Message.Role.TOOL && callId.equals(m.toolCallId)) { found[0] = m; at[0] = i; break; }
+            }
+        }
+        Message message = found[0];
+        if (message == null) return ToolResult.error("没有找到这条工具结果: " + callId);
+        String original = message.content == null ? "" : message.content;
+        if (original.startsWith(PRUNED_PREFIX)) return ToolResult.success("这条输出已经折叠过了");
+        if (original.length() < MIN_PRUNE_CHARS) return ToolResult.error("这条输出只有 " + original.length() + " 字符，折叠没有意义");
+        String relative = ".minion/tool-results/" + session.id.replaceAll("[^a-zA-Z0-9_-]", "_")
+                + "/pruned-" + callId.replaceAll("[^a-zA-Z0-9_-]", "_") + ".txt";
+        try {
+            com.minion.core.tools.AtomicFiles.writeText(java.nio.file.Paths.get(workspace.workDir()).resolve(relative), original,
+                    java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            return ToolResult.error("原文落盘失败，未折叠: " + e.getMessage());
+        }
+        Message stub = Message.toolResult(message.toolCallId, message.name, PRUNED_PREFIX + "原输出 " + original.length() + " 字符；全文见 " + relative + "]");
+        stub.eventId = message.eventId;
+        stub.ts = message.ts;
+        stub.taskId = message.taskId;
+        stub.taskRevision = message.taskRevision;
+        stub.toolSucceeded = message.toolSucceeded;
+        synchronized (artifactFence) { session.messages.set(at[0], stub); }
+        persistSession();
+        pushContextStats();
+        return ToolResult.success("已折叠工具输出（" + message.name + "）：约释放 "
+                + (TokenCounter.estimate(original) - TokenCounter.estimate(stub.content)) + " token；原文在 " + relative);
     }
 
     /** /cost 展示：费用/时长/模型明细 + 缓存打破事件 */

@@ -14,6 +14,8 @@ import javafx.scene.shape.ArcType;
 import javafx.scene.shape.StrokeLineCap;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 上下文环形进度圈（参考 Claude VSCode context 指示器）：
@@ -82,6 +84,12 @@ public class ContextRing extends Canvas {
         box.getChildren().add(infoLine);
         box.getChildren().add(hintLine);
         box.getChildren().addAll(detailLines);
+        // 路线图 T17：上下文浮层里列出固定到上下文的文件与最大的几条工具输出（纯提示；操作入口在成果列表和时间轴的右键菜单）
+        pinLine.getStyleClass().add("ring-info");
+        pruneLine.getStyleClass().add("ring-hint");
+        setPinnedFiles(null);
+        setLargestOutputs(null);
+        box.getChildren().addAll(pinLine, pruneLine);
         Tooltip tip = new Tooltip();
         tip.setGraphic(box);
         Tooltip.install(this, tip);
@@ -135,6 +143,32 @@ public class ContextRing extends Canvas {
 
     /** 当前明细文本（测试用）；没有为空串 */
     String breakdown() { return breakdownText; }
+
+    private final Label pinLine = new Label();
+    private final Label pruneLine = new Label();
+
+    /** 路线图 T17：浮层里“固定到上下文的文件”一行；空列表时提示怎么固定。 */
+    public void setPinnedFiles(java.util.List<String> pinned) {
+        pinLine.setText(pinned == null || pinned.isEmpty() ? "固定到上下文：无（成果列表里右键文件，或 /pin <路径>）"
+                : "固定到上下文：" + String.join("、", pinned));
+    }
+
+    /** 路线图 T17：浮层里“最大的工具输出”一行（{工具名, callId, 字符数}）；空列表时不占行。 */
+    public void setLargestOutputs(java.util.List<Object[]> largest) {
+        boolean show = largest != null && !largest.isEmpty();
+        pruneLine.setText(show ? "最大输出：" + String.join("；", describe(largest)) + "（时间轴里右键工具行可折叠）" : "");
+        pruneLine.setVisible(show);
+        pruneLine.setManaged(show);
+    }
+
+    private static List<String> describe(java.util.List<Object[]> largest) {
+        List<String> out = new ArrayList<String>();
+        for (Object[] item : largest) out.add(item[0] + " " + item[2] + " 字符");
+        return out;
+    }
+
+    /** 浮层里“固定”与“最大输出”两行（测试用） */
+    Label[] contextItemRows() { return new Label[] {pinLine, pruneLine}; }
 
     /** 明细的各行（测试用）：前四行是四类构成，最后一行是合计 */
     Label[] breakdownRows() { return detailLines; }

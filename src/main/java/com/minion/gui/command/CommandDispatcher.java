@@ -246,6 +246,26 @@ public class CommandDispatcher {
             if (h.loop != null) return h.loop.contextView();
             return dispatchLocalTool(h, "Context", simpleAction(parts,"status"));
         }
+        // 路线图 T17：把核心参考文件固定到上下文（压缩后优先重读）/ 取消固定。落盘放会话线程，结果回系统行
+        if ("/pin".equals(cmd) || "/固定".equals(cmd) || "/unpin".equals(cmd) || "/取消固定".equals(cmd)) {
+            if (h == null || h.loop == null) return "无活动会话";
+            final boolean pin = !cmd.startsWith("/u");
+            final String path = String.join(" ", java.util.Arrays.copyOfRange(parts, 1, parts.length)).replace("\"", "").trim();
+            if (path.isEmpty()) return (pin ? "用法: /pin <工作区内的文件路径>（压缩后会优先重读）" : "用法: /unpin <文件路径>")
+                    + "；/context 可查看已固定的文件";
+            h.pool.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        boolean changed = pin ? h.loop.pinFile(path) : h.loop.unpinFile(path);
+                        h.controller.onSystem(changed ? (pin ? "已固定到上下文：" : "已取消固定：") + path + "（下一次压缩后"
+                                + (pin ? "会优先重读" : "不再重读") + "）" : (pin ? "这个文件已经固定过了：" : "这个文件没有固定过：") + path);
+                    } catch (IllegalArgumentException invalid) {
+                        h.controller.onSystem((pin ? "固定失败：" : "取消固定失败：") + invalid.getMessage());
+                    }
+                }
+            });
+            return pin ? "正在把文件固定到上下文…" : "正在取消固定…";
+        }
         if ("/memory".equals(cmd) || "/记忆".equals(cmd)) return dispatchLocalTool(h, "Memory", simpleAction(parts,"status"));
         if ("/permissions".equals(cmd) || "/权限".equals(cmd)) return dispatchLocalTool(h, "Permission", permissionArgs(parts));
         if ("/secrets".equals(cmd) || "/密钥".equals(cmd)) return dispatchLocalTool(h, "Secrets", simpleAction(parts,"list"));
