@@ -56,7 +56,7 @@ public final class DocumentTool implements Tool {
     }
     @Override public String name() { return "Document"; }
     @Override public String description() {
-        return "离线文档：inspect/extract；OFD用ofd_read按页提取文字，ofd_view附页内嵌扫描图/方位裁剪，ofd_ocr用已有本地Tesseract读内嵌图（非整页渲染/验签）；GD用gd_read（识别PDF/OFD内容；原生书生GD须给出exportPath或配置离线转换程序），gd_view显示PDF副本某页或OFD内嵌图；PDF用pdf_read按页文字/pdf_view单页图像(页码1起、dpi72-200、x/y/width/height裁剪、rotate旋转)；ocr执行本地图片OCR并附原图/ocr_status；pdf_merge/pdf_split；docx_create/docx_replace/pptx_create；docx_template模板占位符/docx_report带来源材料/docx_validate结构核验/office_preview转PDF。";
+        return "离线文档：inspect/extract；schema(path=文件给出章节树/表头类型/书签大纲，path=目录给出各文档结构摘要)；OFD用ofd_read按页提取文字，ofd_view附页内嵌扫描图/方位裁剪，ofd_ocr用已有本地Tesseract读内嵌图（非整页渲染/验签）；GD用gd_read（识别PDF/OFD内容；原生书生GD须给出exportPath或配置离线转换程序），gd_view显示PDF副本某页或OFD内嵌图；PDF用pdf_read按页文字/pdf_view单页图像(页码1起、dpi72-200、x/y/width/height裁剪、rotate旋转)；ocr执行本地图片OCR并附原图/ocr_status；pdf_merge/pdf_split；docx_create/docx_replace/pptx_create；docx_template模板占位符/docx_report带来源材料/docx_validate结构核验/office_preview转PDF。";
     }
     @Override public JsonObject schema() {
         JsonObject schema=SchemaGenerator.objectSchema("Word/PDF/OFD/GD/PPT 文档工具",
@@ -79,7 +79,7 @@ public final class DocumentTool implements Tool {
                 ||(a.equals("docx_report")&&Files.exists(resolve(out+".material-state.json")));
     }
     public static boolean readOnlyAction(String action) {
-        return Arrays.asList("inspect","extract","pdf_read","pdf_view","ofd_read","ofd_view","ofd_ocr","gd_read","gd_view","ocr","ocr_status","docx_validate").contains(action);
+        return Arrays.asList("inspect","extract","schema","pdf_read","pdf_view","ofd_read","ofd_view","ofd_ocr","gd_read","gd_view","ocr","ocr_status","docx_validate").contains(action);
     }
     @Override public ToolResult execute(JsonObject args) throws Exception {
         String action=text(args,"action").toLowerCase(Locale.ROOT);
@@ -114,6 +114,7 @@ public final class DocumentTool implements Tool {
         }
         if (java.util.Arrays.asList("docx_template","docx_report","docx_validate","office_preview").contains(action))
             return enhancedOffice(action,args);
+        if ("schema".equals(action)) return schema(args);
         if ("extract".equals(action)||"inspect".equals(action)) {
             Path input=requireInput(args);
             String ext=ext(input);
@@ -131,6 +132,24 @@ public final class DocumentTool implements Tool {
         if ("pdf_split".equals(action)) return splitPdf(args);
         if ("docx_create".equals(action)||"docx_replace".equals(action)||"pptx_create".equals(action)) return pythonOffice(action,args);
         return ToolResult.error("未知 action: "+action+"；请参照Document工具说明");
+    }
+
+    /** 路线图 T18：path 是文件 → 该文档的结构大纲；是目录 → 目录下文档的结构摘要。只读；结果按“路径+大小+修改时间”缓存。
+     *  工作区之外、经用户批准才读的文件不写缓存（大纲不落到工作区里）。 */
+    private ToolResult schema(JsonObject args) {
+        String raw=text(args,"path");
+        Path target=raw.isEmpty()?workspace.cwd():resolve(raw);
+        ToolResult guard=PathsGuard.errorIfOutside(workspace,null,null,target);
+        if(guard!=null&&(confirm==null||!confirm.checkReadOutside(this,args,target.toString())))
+            return ToolResult.errorWithoutSideEffects(guard.output);
+        if(!Files.exists(target))return ToolResult.errorWithoutSideEffects("路径不存在: "+target);
+        if(Files.isRegularFile(target)&&DocSchemaIndex.legacy(target))
+            return ToolResult.errorWithoutSideEffects("旧版 .doc/.xls/.ppt 是二进制格式，读不出结构；请先另存为 .docx/.xlsx/.pptx");
+        try {
+            Path cache=DocSchemaIndex.cacheDir(Paths.get(workspace.workDir()));
+            return ToolResult.success(Files.isDirectory(target)?DocSchemaIndex.summarize(target,cache)
+                    :PathsGuard.inside(workspace.workDir(),target)?DocSchemaIndex.cached(target,cache):DocSchemaIndex.describe(target));
+        }catch(java.io.IOException invalid){return ToolResult.errorWithoutSideEffects("文档结构读取失败: "+invalid.getMessage());}
     }
 
     private ToolResult readGd(Path input,JsonObject args,boolean inspect,boolean view)throws Exception{

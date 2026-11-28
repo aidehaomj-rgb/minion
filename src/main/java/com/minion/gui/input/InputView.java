@@ -773,7 +773,12 @@ public class InputView extends VBox {
             // @文件列表预热：绑定会话即后台扫描所属工作空间（每项目独立缓存 5 分钟；
             // 缓存命中零开销——同项目内切会话/切回均不再扫描）
             final String dir = manager.currentWorkspaceDir();
-            if (dir != null) requestFileLoad(dir);
+            if (dir != null) {
+                requestFileLoad(dir);
+                // 路线图 T18：打开工作区即后台预热文档结构大纲（守护线程、30 秒预算、同一根目录 10 分钟内不重复）
+                java.nio.file.Path root = java.nio.file.Paths.get(dir);
+                com.minion.core.tools.data.DocSchemaIndex.prewarm(root, com.minion.core.tools.data.DocSchemaIndex.cacheDir(root));
+            }
             // 环形圈：切会话先隐藏，初始估算放会话线程（全量估算较重，防卡 UI），完成后 runLater 填充
             contextRing.setCompressing(false);
             contextRing.setVisible(false);
