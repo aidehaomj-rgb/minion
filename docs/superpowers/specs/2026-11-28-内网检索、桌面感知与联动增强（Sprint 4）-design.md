@@ -75,6 +75,69 @@
 
 `StopGate` / 统一结束状态机、静态 `ToolExecutionGuard.readOnly()`、`ConfirmGate` 裁决、`AskUserQuestion` 链路、`Message.pinned` 的技能语义、`ContextManager` 本体与 150K 目标、`computerUse` 插件在 `multiMonitorEnabled=false` 时的单屏路径、`WebFetch` 的 SSRF 基线与白名单语义、classic 模式下的 `ChatView` / `TitleBar` / `tabsBar`、`keybindings.json` 覆盖机制。参考源码只读，不复制、不打包。
 
-## 6. 实施记录
+## 6. 实施记录（2026-11-28 补）
 
-（实施完成后补：提交与回归表、与本档前文的差异、待实机验收清单、已知边界。）
+### 6.1 提交与全量回归
+
+每个提交都在独立工作树里对该提交跑 `mvn -o clean test`（起点 3332 项 / 428 类）。
+
+| 切片 | 提交 | 全量回归（项 / 跳过 / 类） |
+|---|---|---|
+| 设计文档 | `51175bcb` | — |
+| T19 `SiteSearchTool` | `f8e0cb69` | 3342 / 40 / 429 |
+| T20 屏幕 OCR、窗口、多屏 | `c73c0ee2` | 3349 / 40 / 430 |
+| T21 `Chart` + 报告插图 | `b75a6716` | 3360 / 43 / 432 |
+| T17 上下文固定与裁剪 | `f84628cb` | 3366 / 43 / 434 |
+| T22 VS Code 联动 | `b1eed07c` | 3372 / 43 / 436（1 失败：见下） |
+| 建议条位置断言修正 | `e00133af` | 3372 / 43 / 436 |
+| 启动即监听 | `170379b8` | 3372 / 43 / 436 |
+
+T22 那次全量回归的唯一失败是 `PlanSuggestBarTest`：它用整行源码文本锁死了输入舱的布局语句，而 T22 往那一行里加了一个参数（IDE 选区提示行）。T22 的定向测试漏掉了这个套件，是流程上的疏漏；修正后的断言只要求建议条排在最前，以后再插行不用改。自查时还发现自动监听只挂在“切换工作区”上、启动时并不触发，补在主窗口初始化处（新旧界面一样）。
+
+全部 0 失败 0 错误。T21 起跳过数从 40 变成 43：新增的 `ReportImagesIntegrationTest` 3 项需要显式给出带 python-docx / python-pptx 的解释器（`-Dminion.test.python=…`），默认运行跳过；本机带解释器单独实跑 3/3 通过（Chart 的 PNG 真的嵌进了 docx 与 pptx）。
+
+### 6.2 与前文设计的差异
+
+**T19**
+- 快照与索引都在 `<工作区>/.session/`：`site-cache/<url 哈希>.txt`、`site-meta.json`、`site-index.json`（独立的站点索引，不和 `kb-index.json` 混用）。HTML 用零依赖的正则抽取（去 script / style / 注释 / title，块级标签换行，解常见与数字实体，抽链接）。
+- `IntranetWebFetchPolicy` 新增严格模式 `includes(url)`：主机必须命中白名单，公网地址也不放行——站点检索只抓用户列出的内网主机。种子、重定向的每一跳、页内发现的链接都过它。
+- `refresh` 进确认（`isHighRisk`），`search` / `status` 是只读动作；`SiteSearch` 加进 `ToolExecutionGuard` 的 `networkOnly` 豁免（否则整轮抓取都攥着进程级文件锁），`StopGate.mutationEvidence` 对它恒为 false（抓网页不是对用户文件的变更）。
+- 集成测试抓到一个真问题：robots.txt 解析最初没有按“组”重置适用状态，服务端先写 `User-agent: *` 再写别的组时，后面的 `Disallow: /` 被算到自己头上、整站被禁。现在一组以 User-agent 行开始、连续的 User-agent 行属于同一组。
+- 中断即停的落地细节：线程带着中断标志做 NIO 读写会直接失败，所以落盘前先清掉标志、写完再恢复；中断恰好落在某一页的落盘上时（`ClosedByInterruptException`）同样停止并保留已抓到的页面。同一实例内 `execute` 串行。
+
+**T20**
+- `ToolContext` 带上应用 `Config`，`ComputerUsePlugin` 用它把设置里的 `ocr.path` / `ocr.language` 交给 `ScreenTool`，临时 PNG 放会话临时目录。`LocalOcr` 增 `tsv` 入口（输出上限 200 万字符），经 `data` 包的 public `OcrBridge` 开放。
+- `psm` 在截图之前校验；`Window` 的未知动作名先于找窗口报错（原来要先找到一个窗口才会走到那句）。
+- DPI 只报告 `dpiScale`（`GetDeviceCaps`），不做任何修正：JVM 启动参数里没有 DPI 感知设置，AWT 很可能拿到的是系统虚拟化后的逻辑坐标，那样截图、点击、`Toolkit` 本来就在同一坐标系；这一点只能在实机确认。
+
+**T21**
+- 数值列的判定：一列里只要没有一个解析不了的非空值就是数值列（空单元格算缺失，不让整列掉出数值列）；数值列超过 4 个时不自动截断，而是报错让模型用 `series` 指定。
+- 同一套绘图指令的两种落点（`ChartCanvas`：位图与 SVG），几何完全一致。实测时抓到一个静态初始化顺序的错误：`FONT = pickFont()` 写在 `CANDIDATES` 之前，取字体时数组还是 null，静默退到了 Dialog。
+- `pptx_report` 输出到新文件不弹确认（与 `docx_report` 一致：落盘前先做检查点），只有会覆盖已有文件时才要确认。
+- 画布没有新增“高清预览”通路：PNG 与报告都经 `outputPath` 登记为成果，沿用“自动打开最新成果”；画布对单图按最长边 2400 显示，2 倍渲染的 1600×900 刚好是原生分辨率。
+
+**T17**
+- 固定的是文件：`Session.pinnedFiles`（旧快照为 null，读取不改写会话）。关掉“压缩后重读最近文件”也照样重读固定过的文件——那是用户的明确选择。
+- 上下文浮层这一轮做成了两行提示（固定了哪些文件、最大的几条可折叠输出），操作入口在右键菜单（成果列表的文件行、时间轴的工具行），没有做成可交互的面板。
+- `AgentLoop.pruneToolOutput` 本身不判断是否在运行（它只原子地替换一条消息），运行中拒绝折叠放在 `SessionManager` 那一层。
+
+**T22**
+- 代码卡的行号栏没有做：在代码卡里关联文件路径才能逐行点行号，这一轮只做了裸文本“路径:行号”的链接化（报错行、代码位置引用都是这种形式）。
+- 改了 `extension.js`，插件指纹变了：要重新打包 VSIX，并在 Minion 里重新批准一次插件（插件 README 已写明）。
+- 自动启动挂在主窗口初始化与 `notifyWorkspaceChanged()` 上；选区提示行只在桥接连上之后才显示，默认关着时顶栏不多出任何控件。
+
+### 6.3 待人工验收（办公室 Win7 实机）
+
+- T19：在办公室真实内网站点（含 GBK 老系统）上抓一轮，看 `search` 的命中与片段是否有用；默认关，开启需 `knowledge.site.enabled=true` + `tools.webfetch.intranet.enabled=true` + 非空白名单。
+- T20：Win7 100% / 125% / 150% 缩放下“截图坐标 → 点击坐标”往返误差 ≤2px 的矩阵；多屏（`computerUse.multiMonitorEnabled`）；装了 Tesseract 的机器上看 `Screen ocr` 给出的坐标能否点中老客户端的按钮。
+- T21：装了 Python（python-docx / python-pptx）的机器上看 docx / pptx 里的配图；画布里的图表观感。
+- T17：成果列表右键“固定到上下文”、时间轴右键“折叠这条输出”、上下文浮层的两行、`/pin` `/unpin` `/context`。
+- T22：VS Code 1.70.2 上重新打包并批准插件后，看顶栏状态灯、选区提示与“插入”、点“路径:行号”跳转。
+
+### 6.4 已知边界与后续
+
+- 站点索引的分词是“每个词一次全串扫描”，所以正文每页截到 6 万字符再入索引；大站点（上千页）需要分多轮 `refresh`。
+- `Screen` / `Window` / `Mouse` / `Keyboard` 仍不在静态只读名单里：计划回合与意图守卫 GATE 会拦它们（静态 `readOnly()` 被 `StopGate` 当作“变更证据”，本 Sprint 没动）。
+- 图表是词法级的 Java2D 渲染：没有对数轴、堆叠、双轴；缺失值断开或留空，不插值。
+- 折叠工具输出改的是历史消息的正文，归档索引里会把它当成“旧的那条已移除、多了一条新的”；原文在 `.minion/tool-results/` 里，可再用 `Read` 读取。
+- T08 的回滚确认方式仍待用户表态（见 Sprint 2 设计文档）。
