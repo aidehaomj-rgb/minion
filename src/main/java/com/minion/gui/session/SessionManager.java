@@ -860,7 +860,7 @@ public class SessionManager {
         // 可插拔工具：无条件注册并打插件标签，可见性交给 gate 在 schemas()/get() 时判定
         // （拉模式——改开关无需遍历会话，AgentLoop 下一轮 registry.schemas() 自动生效）
         if (plugins != null) {
-            ToolContext tc = new ToolContext(workspace, skillsDir, tmpDir, gate);
+            ToolContext tc = new ToolContext(workspace, skillsDir, tmpDir, gate, config);
             for (ToolPlugin p : plugins.plugins()) {
                 for (Tool t : p.createTools(tc)) registry.register(p.id(), t);
             }

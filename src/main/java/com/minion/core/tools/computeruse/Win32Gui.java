@@ -31,8 +31,15 @@ public final class Win32Gui {
         boolean ShowWindow(Pointer hwnd, int cmd);
         boolean PostMessageW(Pointer hwnd, int msg, Pointer wParam, Pointer lParam);
         boolean AttachThreadInput(int idAttach, int idAttachTo, boolean attach);
+        // 三批 C3（路线图 T20）：窗口移动缩放、置顶、虚拟屏幕、DPI
+        boolean MoveWindow(Pointer hwnd, int x, int y, int width, int height, boolean repaint);
+        boolean SetWindowPos(Pointer hwnd, Pointer insertAfter, int x, int y, int cx, int cy, int flags);
+        int GetSystemMetrics(int index);
+        Pointer GetDC(Pointer hwnd);
+        int ReleaseDC(Pointer hwnd, Pointer hdc);
     }
     interface Kernel32Lib extends StdCallLibrary { int GetCurrentThreadId(); }
+    interface Gdi32Lib extends StdCallLibrary { int GetDeviceCaps(Pointer hdc, int index); }
 
     public static class RECT extends Structure {
         public int left, top, right, bottom;
@@ -40,20 +47,25 @@ public final class Win32Gui {
 
     private static final User32Lib U;
     private static final Kernel32Lib K;
+    private static final Gdi32Lib G;
     static {
-        User32Lib u; Kernel32Lib k;
+        User32Lib u; Kernel32Lib k; Gdi32Lib g;
         try {
             com.minion.core.tools.NativeLibraryBootstrap.prepare();
             u = (User32Lib) Native.loadLibrary("user32", User32Lib.class);
             k = (Kernel32Lib) Native.loadLibrary("kernel32", Kernel32Lib.class);
+            g = (Gdi32Lib) Native.loadLibrary("gdi32", Gdi32Lib.class);
         } catch (Throwable unavailable) {
-            u = null; k = null;   // 非 Windows：窗口功能不可用，列表为空/操作报错
+            u = null; k = null; g = null;   // 非 Windows：窗口功能不可用，列表为空/操作报错
         }
-        U = u; K = k;
+        U = u; K = k; G = g;
     }
 
     private static final int WM_CLOSE = 0x0010;
-    private static final int SW_RESTORE = 9, SW_MINIMIZE = 6;
+    private static final int SW_RESTORE = 9, SW_MINIMIZE = 6, SW_MAXIMIZE = 3;
+    private static final int SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010;
+    private static final int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79, LOGPIXELSX = 88;
+    private static final Pointer HWND_TOPMOST = new Pointer(-1), HWND_NOTOPMOST = new Pointer(-2);
 
     public static boolean available() { return U != null; }
 
@@ -146,5 +158,50 @@ public final class Win32Gui {
     /** 最小化 */
     public static void minimize(WindowInfo w) {
         if (U != null) U.ShowWindow(w.hwnd, SW_MINIMIZE);
+    }
+
+    /** 最大化（可逆：restore 能还原） */
+    public static void maximize(WindowInfo w) {
+        if (U != null) U.ShowWindow(w.hwnd, SW_MAXIMIZE);
+    }
+
+    /** 还原（从最大化或最小化恢复） */
+    public static void restore(WindowInfo w) {
+        if (U != null) U.ShowWindow(w.hwnd, SW_RESTORE);
+    }
+
+    /** 移动并缩放到指定矩形（像素，虚拟屏幕坐标系） */
+    public static boolean move(WindowInfo w, int x, int y, int width, int height) {
+        return U != null && U.MoveWindow(w.hwnd, x, y, Math.max(1, width), Math.max(1, height), true);
+    }
+
+    /** 置顶 / 取消置顶（HWND_TOPMOST / HWND_NOTOPMOST），不改位置大小、不抢前台 */
+    public static boolean alwaysOnTop(WindowInfo w, boolean on) {
+        return U != null && U.SetWindowPos(w.hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    /** 虚拟屏幕（多显示器的外接矩形）：{x, y, w, h}，副屏可以有负的原点；非 Windows 或取不到返回 null。 */
+    public static int[] virtualScreen() {
+        if (U == null) return null;
+        try {
+            int w = U.GetSystemMetrics(SM_CXVIRTUALSCREEN), h = U.GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            return w > 0 && h > 0 ? new int[] {U.GetSystemMetrics(SM_XVIRTUALSCREEN), U.GetSystemMetrics(SM_YVIRTUALSCREEN), w, h} : null;
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    /** 系统 DPI 缩放（LOGPIXELSX / 96，125% → 1.25）。只作报告：截图、点击、Toolkit 是否在同一坐标系必须实机校准，这里不做任何修正。 */
+    public static double dpiScale() {
+        if (U == null || G == null) return 1.0;
+        Pointer dc = null;
+        try {
+            dc = U.GetDC(null);
+            return dc == null ? 1.0 : G.GetDeviceCaps(dc, LOGPIXELSX) / 96.0;
+        } catch (Throwable unavailable) {
+            return 1.0;
+        } finally {
+            if (dc != null) try { U.ReleaseDC(null, dc); } catch (Throwable ignored) { }
+        }
     }
 }

@@ -15,11 +15,18 @@ public class ToolContext {
     /** 会话临时目录 jarDir/.session/tmp/&lt;sessionId&gt;，可为 null（测试） */
     public final String tmpDir;
     public final ConfirmGate confirmGate;
+    /** 应用配置（ocr.path / ocr.language 等），可为 null（测试）：插件工具读取自己需要的键 */
+    public final com.minion.core.config.Config config;
 
     public ToolContext(Workspace workspace, String skillsDir, String tmpDir, ConfirmGate confirmGate) {
+        this(workspace, skillsDir, tmpDir, confirmGate, null);
+    }
+
+    public ToolContext(Workspace workspace, String skillsDir, String tmpDir, ConfirmGate confirmGate, com.minion.core.config.Config config) {
         this.workspace = workspace;
         this.skillsDir = skillsDir;
         this.tmpDir = tmpDir;
         this.confirmGate = confirmGate;
+        this.config = config;
     }
 }

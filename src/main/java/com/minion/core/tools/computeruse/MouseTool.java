@@ -5,7 +5,6 @@ import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.ToolResult;
 
-import java.awt.Dimension;
 import java.awt.Robot;
 
 /** 计算机使用·鼠标：点击/双击/右键/拖拽/移动/滚动。坐标为截图坐标，按 scale（ScreenTool 输出）换算屏幕坐标。
@@ -43,13 +42,15 @@ public final class MouseTool implements Tool {
         try {
             Robot robot = new Robot();
             double scale = scale(args);
+            // 三批 C3：multiMonitorEnabled 时截图覆盖虚拟屏幕，鼠标也要够得着副屏（含负原点）；关闭时就是原来的主屏钳制
+            final java.awt.Rectangle bounds = ScreenArea.bounds(config.multiMonitorEnabled);
             if ("move".equals(action)) {
-                int[] p = toScreen(args, "x", "y", scale);
+                int[] p = toScreen(args, "x", "y", scale, bounds);
                 robot.mouseMove(p[0], p[1]);
                 return ToolResult.success("已移动到 " + p[0] + "," + p[1] + "（屏幕坐标）");
             }
             if ("click".equals(action) || "doubleclick".equals(action) || "rightclick".equals(action)) {
-                int[] p = toScreen(args, "x", "y", scale);
+                int[] p = toScreen(args, "x", "y", scale, bounds);
                 robot.mouseMove(p[0], p[1]);
                 robot.delay(config.clickDelayMsSafe());
                 int buttons = "rightclick".equals(action) ? java.awt.event.InputEvent.BUTTON3_DOWN_MASK
@@ -64,8 +65,8 @@ public final class MouseTool implements Tool {
                         + " " + p[0] + "," + p[1] + "（屏幕坐标）。建议 Screen 截图验证。");
             }
             if ("drag".equals(action)) {
-                int[] from = toScreen(args, "x1", "y1", scale);
-                int[] to = toScreen(args, "x2", "y2", scale);
+                int[] from = toScreen(args, "x1", "y1", scale, bounds);
+                int[] to = toScreen(args, "x2", "y2", scale, bounds);
                 robot.mouseMove(from[0], from[1]);
                 robot.delay(config.clickDelayMsSafe());
                 robot.mousePress(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
@@ -78,7 +79,7 @@ public final class MouseTool implements Tool {
                 return ToolResult.success("已从 " + from[0] + "," + from[1] + " 拖到 " + to[0] + "," + to[1] + "。建议 Screen 截图验证。");
             }
             if ("scroll".equals(action)) {
-                int[] p = toScreen(args, "x", "y", scale);
+                int[] p = toScreen(args, "x", "y", scale, bounds);
                 int amount = ToolArguments.intInRange(args, "amount", 3, 1, 30);
                 robot.mouseMove(p[0], p[1]);
                 String dir = str(args, "direction");
@@ -100,17 +101,16 @@ public final class MouseTool implements Tool {
         return s > 0.05 && s < 20 ? s : 1.0;
     }
 
-    /** 截图坐标 → 屏幕坐标（四舍五入），并夹到屏幕内 */
+    /** 截图坐标 → 屏幕坐标（四舍五入），并夹到主屏内（与改动前逐字相同；多屏由 execute 传入虚拟屏幕范围） */
     static int[] toScreen(JsonObject args, String xKey, String yKey, double scale) {
+        return toScreen(args, xKey, yKey, scale, ScreenArea.bounds(false));
+    }
+
+    static int[] toScreen(JsonObject args, String xKey, String yKey, double scale, java.awt.Rectangle bounds) {
         if (scale < 0.05 || scale > 20) scale = 1.0;   // 模型传坏值防御
         int x = (int) Math.round(ToolArguments.integer(args, xKey, 0) * scale);
         int y = (int) Math.round(ToolArguments.integer(args, yKey, 0) * scale);
-        Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
-        if (screen != null && screen.width > 0) {
-            x = Math.max(0, Math.min(x, screen.width - 1));
-            y = Math.max(0, Math.min(y, screen.height - 1));
-        }
-        return new int[]{x, y};
+        return ScreenArea.clamp(x, y, bounds);
     }
 
     private static String str(JsonObject o, String k) {

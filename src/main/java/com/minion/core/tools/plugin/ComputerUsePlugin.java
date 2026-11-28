@@ -43,8 +43,13 @@ public final class ComputerUsePlugin implements ToolPlugin {
 
     @Override public List<Tool> createTools(com.minion.core.tools.plugin.ToolContext ctx) {
         // C5：全部 computeruse 工具经审计包装（分类元数据原样委托，门禁行为不变）
+        // 三批 C1（路线图 T20）：Screen 的 ocr 动作沿用设置里的 ocr.path / ocr.language；临时 PNG 放会话临时目录、用完即删
+        boolean configured = ctx.config != null;
+        ScreenTool screen = new ScreenTool(config,
+                configured ? ctx.config.ocrPath() : null, configured ? ctx.config.ocrLanguage() : null,
+                ctx.tmpDir == null ? null : java.nio.file.Paths.get(ctx.tmpDir));
         return Arrays.<Tool>asList(
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(new ScreenTool(config), config),
+                new com.minion.core.tools.computeruse.ComputerUseAuditor(screen, config),
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(new MouseTool(config), config),
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(
                         new KeyboardTool(new com.minion.core.tools.computeruse.AwtClipboard(), config.clipboardRestoreDelayMsSafe()), config),
