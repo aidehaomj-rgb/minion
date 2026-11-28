@@ -10,7 +10,7 @@ public class SettingsDialogTest {
     @Test
     public void aboutShowsReleaseVersion() {
         java.util.List<String> lines = SettingsDialog.aboutText();
-        assertTrue(lines.get(1).contains("应用版本：2.4.10"));
+        assertTrue(lines.get(1).contains("应用版本：2.4.11"));
     }
 
     // ===== MCP 页表单辅助（纯逻辑，无 JavaFX） =====
