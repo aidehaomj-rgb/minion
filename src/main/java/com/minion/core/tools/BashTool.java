@@ -82,9 +82,14 @@ public class BashTool implements Tool {
 
     @Override
     public String description() {
+        // 2026-11-29 用户实测：模型把整页 HTML 压成一行再用 grep 的 .{0,N} 抠上下文，一条 45～120 秒，
+        // 占了一次搜索任务一半以上的时间（Git Bash 的 grep 在 UTF-8 环境下走慢路径，同一条命令快慢差 55 倍）。
+        // 不能全局改 shell 环境（中文文件名会变成问号），改为直接告诉模型该用哪个工具
         return "在工作目录执行 shell 命令（默认超时120秒，危险命令需确认）。"
                 + "打开网页不得用 start、Start-Process、chrome.exe 等重复拉起；"
-                + "有 Browser 工具时用 Browser(open)，否则用 OpenUrl 且每个 URL 只执行一次。";
+                + "有 Browser 工具时用 Browser(open)，否则用 OpenUrl 且每个 URL 只执行一次。"
+                + "读网页内容用 WebFetch（已转成带链接的纯文本）；解析 HTML/JSON/超长行文件用 Python 工具"
+                + "——把文件压成一行再用 grep 的 .{0,N} 抠上下文，UTF-8 环境下几百 KB 就要跑几十秒。";
     }
 
     @Override
