@@ -11,6 +11,7 @@ import javafx.scene.layout.AnchorPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Pane;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
@@ -43,6 +44,9 @@ final class DashboardShell {
     DashboardShell(Stage stage, String title, Node footer, Runnable onClose, Panel... panels) {
         VBox nav = new VBox(4);
         nav.getStyleClass().add("dashboard-nav");
+        // 导航列宽度固定：页面里的宽内容（长说明、表格）超出可用宽度时，HBox 会把所有子项按比例压向
+        // 各自的最小宽度，导航列跟着被挤窄，按钮文字就折叠成「…」。最小宽度 = 首选宽度后它不再参与收缩
+        nav.setMinWidth(Region.USE_PREF_SIZE);
         ToggleGroup group = new ToggleGroup();
         navButtons = new ToggleButton[panels.length];
         pages = new VBox[panels.length];

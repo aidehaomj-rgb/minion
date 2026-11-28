@@ -11,6 +11,7 @@ import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.collections.FXCollections;
+import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.scene.Node;
 import javafx.scene.Scene;
@@ -63,6 +64,8 @@ public final class TaskDashboard {
         stage.setOnHidden(e -> timer.stop()); refresh();
     }
     public void show() { stage.show(); timer.play(); }
+    /** 供布局测试：外壳（导航列与各面板）。不显示窗口 */
+    DashboardShell shell() { return shell; }
 
     /** 四个面板与各自的内层页签（纯数据，布局测试据此核对 10 个原页签一项不少、不重复） */
     static final String[][] PANEL_TABS={
@@ -351,12 +354,21 @@ public final class TaskDashboard {
         });
         Label modelCompression=new Label("自动压缩点按模型配置：设置 → 模型 → 修改 → 自动压缩点 (token)（留空 = 默认 150K）。\n本会话安全窗口是上限，不是压缩线：要按模型的自动压缩点走，这里应设为0（自动）。旧会话若学到更低窗口，请先核对服务端能力，再重置。/compact仍可手动使用。");
         modelCompression.setWrapText(true);
-        VBox body=new VBox(10,new Label("balanced=均衡，compact=节省工具输出/旧思考。安全窗口0=自动；不能超过模型配置窗口。"),modelCompression,
-                new HBox(8,new Label("请求策略"),profile,new Label("本会话安全窗口"),window,save,button("重置学到的窗口",() -> {
-                    Alert a=new Alert(Alert.AlertType.CONFIRMATION,"只有确认服务端窗口已增加时才重置，以免再次超限。继续？",ButtonType.OK,ButtonType.CANCEL);
-                    a.initOwner(stage); Theme.style(a); if(a.showAndWait().orElse(ButtonType.CANCEL)==ButtonType.OK) { manager.resetObservedContext(handle); feedback.setText("已清除会话实测安全窗口，将按本会话设置重新判断"); }
-                })),budget);
+        // 说明文字允许被挤窄：中文整句没有空格，光设 wrapText 时最小宽度仍是整句宽度
+        modelCompression.setMinWidth(0); modelCompression.setMaxWidth(Double.MAX_VALUE);
+        // 控件用 FlowPane：面板变窄时自动换行，不把整页的首选宽度撑大
+        FlowPane controls=new FlowPane(8,8,new Label("请求策略"),profile,new Label("本会话安全窗口"),window,save,button("重置学到的窗口",() -> {
+            Alert a=new Alert(Alert.AlertType.CONFIRMATION,"只有确认服务端窗口已增加时才重置，以免再次超限。继续？",ButtonType.OK,ButtonType.CANCEL);
+            a.initOwner(stage); Theme.style(a); if(a.showAndWait().orElse(ButtonType.CANCEL)==ButtonType.OK) { manager.resetObservedContext(handle); feedback.setText("已清除会话实测安全窗口，将按本会话设置重新判断"); }
+        }));
+        controls.setColumnHalignment(HPos.LEFT);
+        VBox body=new VBox(10,wrapped("balanced=均衡，compact=节省工具输出/旧思考。安全窗口0=自动；不能超过模型配置窗口。"),modelCompression,controls,budget);
         VBox.setVgrow(budget,Priority.ALWAYS); return body;
+    }
+    /** 面板里的整段说明：可换行，也可被挤窄（否则会把左侧导航列挤窄） */
+    private static Label wrapped(String text) {
+        Label label=new Label(text); label.setWrapText(true);
+        label.setMinWidth(0); label.setMaxWidth(Double.MAX_VALUE); return label;
     }
     private VBox queuePane() {
         VBox body=new VBox(10,new Label("等待主任务成功完成后顺序作为新任务发送；失败/暂停时保留，不自动串到旧任务。"),queue,
