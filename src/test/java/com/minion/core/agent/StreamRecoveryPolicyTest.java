@@ -343,6 +343,13 @@ public class StreamRecoveryPolicyTest {
         assertTrue(h.warnings.get(h.warnings.size() - 1).contains("未成功"));
     }
 
+    @Test public void silentResponseRecoveryWithoutContextManagerGivesUpCleanly() {
+        FakeHost h = host();                                                   // 没有上下文管理器：既估计不了也压缩不了
+        assertFalse(policy(h).recoverFromSilentResponses("超时"));
+        assertTrue(h.warnings.toString(), h.warnings.isEmpty());
+        assertTrue(h.compressing.toString(), h.compressing.isEmpty());
+    }
+
     @Test public void stalledRecoveryNeedsALongContext() {
         FakeHost h = host();
         assertFalse(policy(h).compressStalledLongContext());                 // 没有上下文管理器

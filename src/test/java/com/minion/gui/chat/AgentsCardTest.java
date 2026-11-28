@@ -80,19 +80,19 @@ public class AgentsCardTest {
         assertTrue(text, text.contains("12.3k tok"));
     }
 
-    @Test public void detailTextListsDeliveredSteering() {
+    @Test public void detailTextListsQueuedSteering() {
         AgentCell running = board().cells.get("3f2a9c1b-0000-0000-0000-000000000001");
         String text = AgentsCard.detailText(running, "explore", 12345,
                 java.util.Arrays.asList("[主Agent] 只改 README", "[用户] 测试别动"));
-        assertTrue(text, text.endsWith("—— 已送达的补充指令（2 条）——\n· [主Agent] 只改 README\n· [用户] 测试别动\n"));
-        assertFalse("没有补充指令时不出现这一段", AgentsCard.detailText(running, "explore", 12345).contains("已送达的补充指令"));
+        assertTrue(text, text.endsWith("—— 已排入的补充指令（2 条）——\n· [主Agent] 只改 README\n· [用户] 测试别动\n"));
+        assertFalse("没有补充指令时不出现这一段", AgentsCard.detailText(running, "explore", 12345).contains("已排入的补充指令"));
     }
 
-    @Test public void steerMessageDistinguishesDeliveredFromNotRunning() {
+    @Test public void steerMessageDistinguishesQueuedFromNotRunning() {
         assertEquals("请先输入要补充的指令", AgentsCard.steerMessage("3f2a9c1b", "   ", false));
-        assertTrue(AgentsCard.steerMessage("3f2a9c1b", "只改 README", true).contains("已送达子 Agent 3f2a9c1b"));
+        assertTrue(AgentsCard.steerMessage("3f2a9c1b", "只改 README", true).contains("已排入子 Agent 3f2a9c1b"));
         String missed = AgentsCard.steerMessage("3f2a9c1b", "只改 README", false);
-        assertTrue(missed, missed.contains("不在运行") && missed.contains("未送达"));
+        assertTrue(missed, missed.contains("不在运行") && missed.contains("未排入"));
     }
 
     @Test public void theSteerInputShowsForARunningChild() throws Exception {

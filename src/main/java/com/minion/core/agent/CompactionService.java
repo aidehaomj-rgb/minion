@@ -185,7 +185,8 @@ final class CompactionService {
                     compacted = null;
                 }
                 if (compacted == null) compacted = compressSnapshot(beforeMessages,false);
-                if(!compactionTicket.get().current(host)){return true;}
+                CompactionTicket ticket=compactionTicket.get();   // 复用会话记忆缓存时没有经 compressSnapshot，票为空
+                if(ticket!=null&&!ticket.current(host)){return true;}
                 int afterTokens = host.contextManager().estimate(compacted);
                 if (afterTokens >= host.contextManager().autoCompressAtTokens() && afterTokens >= beforeTokens) {
                     // Recent chains alone can exceed the practical limit; try a smaller

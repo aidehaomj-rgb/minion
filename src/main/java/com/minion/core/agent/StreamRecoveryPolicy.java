@@ -126,6 +126,7 @@ final class StreamRecoveryPolicy {
     /** 服务端不报上下文超限、只静默返回空包时的恢复路径。配置的 maxContextTokens
      *  可能高于真实模型窗口，不能再依赖百分比阈值。 */
     boolean recoverFromSilentResponses(String symptom) {
+        if (host.contextManager() == null) return false;
         int before = host.contextManager().estimate(host.session().messages);
         // Timeout/empty output can be transient gateway or protocol failures, not proof of a smaller context window.
         // We may compact once to recover this turn, but must not permanently lower the session's 150K target.

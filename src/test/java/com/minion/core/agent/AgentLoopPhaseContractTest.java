@@ -183,6 +183,8 @@ public class AgentLoopPhaseContractTest {
         String runTurn = method(source(), "^    private void runTurn\\(");
         String[][] calls = {
             {"callModelWithRetry\\(response,", "retries = response\\.retries;"},
+            {"callModelWithRetry\\(response,", "contextRecoveryAttempts = response\\.contextRecoveryAttempts;"},
+            {"callModelWithRetry\\(response,", "slowContextRecoveryAttempted = response\\.slowContextRecoveryAttempted;"},
             {"classifyStreamOutcome\\(out,", "contextRecoveryAttempts = out\\.contextRecoveryAttempts;"},
             {"evaluateCompletionGate\\(gate,", "reviewFormatRecoveries = gate\\.reviewFormatRecoveries;"},
         };

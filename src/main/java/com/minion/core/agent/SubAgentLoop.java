@@ -41,6 +41,8 @@ public class SubAgentLoop {
     private final List<String> archives = new ArrayList<String>();
     private boolean succeeded;
     private volatile boolean cancelled;
+    /** run() 已返回：主循环还没把它从 activeChildren 移除的窗口里，补充指令不再接收（收了也不会被处理）。 */
+    private volatile boolean finished;
     private volatile Thread runnerThread;
     /** 运行期补充指令（路线图 T15）：线程安全、有界。每轮开头——上一轮工具结果已入历史、下一次请求尚未发出——消费。 */
     private final java.util.concurrent.LinkedBlockingQueue<Steer> steering = new java.util.concurrent.LinkedBlockingQueue<Steer>(STEERING_LIMIT);
@@ -78,9 +80,9 @@ public class SubAgentLoop {
         if(ownClient) llm.cancel();
         Thread t=runnerThread; if(t!=null) t.interrupt();
     }
-    /** 入队一条运行期补充指令（路线图 T15）。返回 false=内容为空，或已有 32 条未消费；可从任意线程调用。 */
+    /** 入队一条运行期补充指令（路线图 T15）。返回 false=已结束、内容为空，或已有 32 条未消费；可从任意线程调用。 */
     public boolean offerSteering(String text, boolean fromUser) {
-        if (text == null) return false;
+        if (finished || text == null) return false;
         String clipped = text.trim();
         if (clipped.isEmpty()) return false;
         if (clipped.length() > 4000) clipped = clipped.substring(0, 4000);
@@ -175,6 +177,7 @@ public class SubAgentLoop {
 
     public String run() {
         runnerThread=Thread.currentThread();
+        finished=false;
         ui.onSubAgentStart(messages.get(1).content);
         succeeded = false;
         saveTranscript("running");
@@ -525,6 +528,11 @@ public class SubAgentLoop {
             ui.onError("子 agent 异常: " + e.getMessage());
             return "子 agent 异常: " + e.getMessage();
         } finally {
+            finished = true;
+            List<Steer> leftover = new ArrayList<Steer>();
+            steering.drainTo(leftover);
+            // 补充只在轮间安全点消费；最后一段回答期间到达的来不及生效，如实告知而不是悄悄丢掉
+            if (!leftover.isEmpty()) ui.onWarning(leftover.size() + " 条补充指令在子 Agent 结束前没轮到处理，未生效");
             saveTranscript(succeeded ? "returned_needs_review" : "failed_or_interrupted");
             runnerThread=null;
         }

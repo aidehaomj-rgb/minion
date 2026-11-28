@@ -211,9 +211,9 @@ final class AgentsCard extends VBox implements BlockView {
 
     private void openDetails(AgentCell cell) {
         if (details == null) details = buildDetails();
+        if (detailsCell != cell) steerInput.clear();   // 换了对象：上一份没发出去的草稿不能发给别的子 agent
         detailsCell = cell;
         details.setTitle("子 Agent " + shortId(cell.id));
-        refreshDetails();
         if (details.getOwner() == null && getScene() != null && getScene().getWindow() != null)
             details.initOwner(getScene().getWindow());
         details.show();
@@ -240,10 +240,9 @@ final class AgentsCard extends VBox implements BlockView {
         // 路线图 T15：运行中的子 agent 可以补一句指令，不用停掉重来；回车等同点「发送补充」
         steerInput = new TextField();
         steerInput.setPromptText("给这个子 agent 补充一句指令（回车发送）");
-        steerInput.getStyleClass().add("flow-agent-steer-input");
         HBox.setHgrow(steerInput, Priority.ALWAYS);
         Button sendSteer = new Button("发送补充");
-        sendSteer.getStyleClass().add("btn-guide");
+        sendSteer.getStyleClass().add("btn-guide-now");
         sendSteer.setTooltip(new Tooltip("补充指令在它当前这批工具调用结束后、下一次请求前生效；不中断它正在做的事"));
         sendSteer.setOnAction(e -> steer(detailsCell));
         steerInput.setOnAction(e -> steer(detailsCell));
@@ -266,7 +265,7 @@ final class AgentsCard extends VBox implements BlockView {
         Scene scene = new Scene(root);
         scene.getStylesheets().addAll(com.minion.gui.theme.Theme.STYLESHEET, com.minion.gui.theme.Theme.WORKBENCH);
         stage.setScene(scene);
-        stage.setOnHidden(e -> detailsCell = null);
+        stage.setOnHidden(e -> { steerInput.clear(); detailsCell = null; });
         return stage;
     }
 
@@ -281,15 +280,15 @@ final class AgentsCard extends VBox implements BlockView {
     private void steer(AgentCell cell) {
         if (cell == null || handle == null || handle.deleted) return;
         String text = steerInput.getText();
-        boolean delivered = !text.trim().isEmpty() && handle.loop != null && handle.loop.steerSubAgent(cell.id, text, true);
-        handle.controller.onSystem(steerMessage(shortId(cell.id), text, delivered));
-        if (delivered) steerInput.clear();
+        boolean queued = !text.trim().isEmpty() && handle.loop != null && handle.loop.steerSubAgent(cell.id, text, true);
+        handle.controller.onSystem(steerMessage(shortId(cell.id), text, queued));
+        if (queued) steerInput.clear();
     }
 
-    static String steerMessage(String shortId, String text, boolean delivered) {
+    static String steerMessage(String shortId, String text, boolean queued) {
         if (text == null || text.trim().isEmpty()) return "请先输入要补充的指令";
-        return delivered ? "补充指令已送达子 Agent " + shortId + "，会在它当前这批工具调用结束后生效"
-                : "子 Agent " + shortId + " 不在运行，补充指令未送达";
+        return queued ? "补充指令已排入子 Agent " + shortId + " 的待处理队列，会在它当前这批工具调用结束后生效"
+                : "子 Agent " + shortId + " 不在运行或待处理的补充已满，指令未排入";
     }
 
     /** 弹窗正文（纯函数，可单测） */
@@ -308,7 +307,7 @@ final class AgentsCard extends VBox implements BlockView {
         if (cell.toolLog.isEmpty()) out.append("（尚未调用工具）");
         for (String line : cell.toolLog) out.append("· ").append(line).append('\n');
         if (steers != null && !steers.isEmpty()) {
-            out.append("\n—— 已送达的补充指令（").append(steers.size()).append(" 条）——\n");
+            out.append("\n—— 已排入的补充指令（").append(steers.size()).append(" 条）——\n");
             for (String line : steers) out.append("· ").append(line).append('\n');
         }
         return out.toString();

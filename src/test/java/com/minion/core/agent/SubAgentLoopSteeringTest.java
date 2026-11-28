@@ -3,6 +3,7 @@ package com.minion.core.agent;
 import com.google.gson.JsonObject;
 import com.minion.core.config.Config;
 import com.minion.core.llm.FakeLlmClient;
+import com.minion.core.llm.LlmClient;
 import com.minion.core.llm.Message;
 import com.minion.core.llm.ToolCall;
 import com.minion.core.tools.SchemaGenerator;
@@ -153,5 +154,34 @@ public class SubAgentLoopSteeringTest {
         List<Message> first = request(llm, 0), second = request(llm, 1);
         assertEquals("[协调补充] 启动前就到了", first.get(first.size() - 1).content);
         assertEquals("[协调补充] 来自别的线程", second.get(second.size() - 1).content);
+    }
+
+    /** 最后一段回答发出后才到达的补充：子 agent 已没有下一个安全点，必须如实提示，不能悄悄丢掉。 */
+    @Test public void steeringThatArrivesDuringTheFinalAnswerIsReportedNotDropped() throws Exception {
+        FakeLlmClient inner = new FakeLlmClient();
+        inner.addTurnWithTools(Collections.singletonList(call("example")), null);
+        inner.addTurn("子任务完成");
+        final SubAgentLoop[] running = new SubAgentLoop[1];
+        final int[] calls = {0};
+        LlmClient late = new com.minion.core.llm.LlmClient() {
+            @Override public void streamChat(List<Message> messages, List<com.google.gson.JsonObject> tools,
+                    com.minion.core.llm.StreamHandler handler) throws com.minion.core.llm.LlmException {
+                if (++calls[0] == 2) assertTrue(running[0].offerSteering("回答到一半才到", false));
+                inner.streamChat(messages, tools, handler);
+            }
+            @Override public String completeChat(List<Message> messages, String systemPrompt) throws com.minion.core.llm.LlmException {
+                return inner.completeChat(messages, systemPrompt);
+            }
+        };
+        RecordingUi ui = new RecordingUi();
+        ToolRegistry registry = new ToolRegistry(); registry.register(new SteeringTool());   // text 留空：工具本身不入队
+        SubAgentLoop sub = new SubAgentLoop("系统", "整理文档", tmp.getRoot().toString(), late, registry,
+                new ConfirmGate(Config.load(tmp.getRoot().toPath()), new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), ui);
+        running[0] = sub;
+        assertEquals("子任务完成", sub.run());
+        for (int i = 0; i < inner.requests.size(); i++)
+            assertFalse("没轮到处理的补充不能进入任何请求", request(inner, i).stream().anyMatch(m -> m.supplement));
+        assertTrue(ui.warnings.toString(), ui.warnings.stream().anyMatch(w -> w.contains("1 条补充指令") && w.contains("未生效")));
+        assertFalse("已结束的子 agent 不再接收补充", sub.offerSteering("再补一句", false));
     }
 }

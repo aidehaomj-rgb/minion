@@ -78,7 +78,7 @@ public class ChildSteerToolTest {
         ToolResult viaTool = loop.controlChildren(json("{\"action\":\"child_steer\",\"childId\":\"" + child.id
                 + "\",\"note\":\"改为只改 README\"}"));
         assertTrue(viaTool.output, viaTool.ok);
-        assertTrue(viaTool.output, viaTool.output.contains("已送达"));
+        assertTrue(viaTool.output, viaTool.output.contains("已排入"));
         assertTrue("卡片入口走同一个方法", loop.steerSubAgent(child.id, "测试文件不要动", true));
 
         assertEquals(Arrays.asList("[主Agent] 改为只改 README", "[用户] 测试文件不要动"), s.taskState.child(child.id).steers);
@@ -96,11 +96,11 @@ public class ChildSteerToolTest {
         ToolResult result = loop.controlChildren(json("{\"action\":\"child_steer\",\"childId\":\"" + child.id
                 + "\",\"note\":\"改为只改 README\"}"));
         assertFalse(result.ok);
-        assertTrue(result.output, result.output.contains("不在运行") && result.output.contains("未送达"));
+        assertTrue(result.output, result.output.contains("不在运行") && result.output.contains("未排入"));
         assertFalse(loop.steerSubAgent(child.id, "改为只改 README", true));
         assertFalse(loop.steerSubAgent("no-such-child", "x", true));
         assertFalse(loop.steerSubAgent(null, "x", true));
-        assertTrue("没送达就不能留下“已送达”的记录", s.taskState.child(child.id).steers.isEmpty());
+        assertTrue("没排入就不能留下“已排入”的记录", s.taskState.child(child.id).steers.isEmpty());
     }
 
     @Test public void childSteerNeedsAChildIdAndANote() throws Exception {

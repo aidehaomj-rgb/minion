@@ -308,6 +308,20 @@ public class CompactionServiceFenceTest {
         assertEquals(2, h.session.messages.size());                          // 摘要 + 重新挂回的最新一条用户原话
     }
 
+    @Test public void sessionMemoryCacheIsReusedWithoutACompressionTicket() throws Exception {
+        FakeHost h = host();
+        context(h).shouldCompress = true;
+        h.memoryCompact = true;
+        h.session.messages.add(1, big()); h.session.messages.add(2, big()); // 长历史放在被替换的前缀里
+        h.session.messages.add(Message.assistant("第二轮回复"));             // 尾窗（最近 2 条）保持很短
+        new com.minion.core.context.SessionMemoryCompact(h.dir).store(SUMMARY + "\n【缓存记忆】初步梳理", "hash", 5, "当前任务");
+        new CompactionService(h).maybeAutoCompact(5000);                     // 没经 compressSnapshot：围栏票为空，不能空指针
+        assertEquals("复用缓存时不再调模型压缩", 0, context(h).compressCalls);
+        assertTrue(h.warnings.toString(), h.session.messages.get(0).summary && h.session.messages.get(0).content.contains("缓存记忆"));
+        assertEquals(Collections.singletonList(true), context(h).outcomes);
+        assertEquals(1, h.statsPushed);
+    }
+
     // ---------- 手动压缩 ----------
 
     @Test public void manualCompactWithoutContextManagerOnlyWarns() throws Exception {

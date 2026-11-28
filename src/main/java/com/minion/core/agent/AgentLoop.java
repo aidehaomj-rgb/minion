@@ -5,7 +5,6 @@ import com.google.gson.JsonParser;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.context.ContextManager;
 import com.minion.core.context.ProjectMemoryStore;
-import com.minion.core.context.StructuredCheckpoint;
 import com.minion.core.context.TokenCounter;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.llm.LlmClient;
@@ -46,8 +45,6 @@ public class AgentLoop {
     private static final int ACTION_RECOVERY_AFTER = 2;
     /** 核验器格式故障不能批准完成，但也不应在首次故障时丢下仍可执行的任务。 */
     private static final int REVIEW_FORMAT_RECOVERIES = 2;
-    /** 只匹配句尾主动计划；有限修饰词避免“做全面比对”等变体漏判。 */
-    private static final java.util.regex.Pattern TERMINAL_COMPARISON_PLAN = ReplyHeuristics.TERMINAL_COMPARISON_PLAN;
 
     private volatile LlmClient llm;
     private final ToolRegistry registry;
@@ -1147,8 +1144,8 @@ public class AgentLoop {
     public boolean steerSubAgent(String id, String text, boolean fromUser) {
         SubAgentLoop sub = id == null ? null : activeChildren.get(id);
         if (sub == null || !sub.offerSteering(text, fromUser)) return false;
+        // 可能在界面线程上被调用：不做整份会话落盘，这条记录随下一次常规落盘保存
         session.taskState.recordChildSteer(id, (fromUser ? "[用户] " : "[主Agent] ") + text.trim());
-        persistSession();
         return true;
     }
     /** No history/messages/todos mutation. A branch question is text-only and uses its own connection. */
@@ -2003,6 +2000,7 @@ public class AgentLoop {
             com.minion.core.llm.ModelCapabilityProfile requestToolProfile, List<StopGate.Receipt> stopReceipts,
             StopGate.Progress stopProgress, List<String> reportTools) throws InterruptedException {
         long toolBatchStarted=System.nanoTime();
+        ToolOutputStore outputStore=new ToolOutputStore(workspace.workDir(), session.id);
         for (ToolCall call : calls) schemaRouter.remember(call.name);
         final ToolOwner owner=new ToolOwner(this);
         List<Future<ToolResult>> futures = new ToolBatchScheduler(toolSchedulingPolicy,
@@ -2033,7 +2031,7 @@ public class AgentLoop {
                 }
                 appendLive(Message.toolResult(
                         calls.get(i).id, calls.get(i).name,
-                        new ToolOutputStore(workspace.workDir(), session.id).forContext(
+                        outputStore.forContext(
                                 ToolResult.outputForApi(result.output, emptyOutputPlaceholder),calls.get(i)),result.ok));
                 reportTools.add(calls.get(i).name + " — " + (result.ok ? "成功" : "失败"));
                 ToolCall executed=calls.get(i);
@@ -2675,8 +2673,7 @@ public class AgentLoop {
 
     /** 回合准备的前半段（路线图 T14-A3a，原 runTurn P1）：补充入队、任务开始与 TaskCreated 通知、执行模式、
      *  上下文对齐、损坏参数清理。返回本回合的执行模式；返回 null 表示补充没能安全写入日志，本轮不发起请求。 */
-    private ExecutionMode prepareTurn(boolean waitingFirstTask, String input, List<ImagePart> images, boolean forceNewTask,
-            boolean automatic) {
+    private ExecutionMode prepareTurn(boolean waitingFirstTask, String input, boolean forceNewTask, boolean automatic) {
         synchronized(steeringFence){steeringEpoch++;}
         advanceExecutionGeneration();
         if(!automatic) interrupted = false;
@@ -3137,8 +3134,8 @@ public class AgentLoop {
     }
 
     /** 回合收尾（路线图 T14，原 runTurn 主循环之后的直线代码）：中断清洗、完成时间、任务状态落账、
-     *  TaskCompleted / StopFailure 通知、最终回复引用的产物采纳、执行记录与统计行。返回最终的出口码。 */
-    private String finishTurn(boolean taskCompleted, String exitCode, String exitReason, int rounds, long start,
+     *  TaskCompleted / StopFailure 通知、最终回复引用的产物采纳、执行记录与统计行。 */
+    private void finishTurn(boolean taskCompleted, String exitCode, String exitReason, int rounds, long start,
             int reportFromIndex, List<String> reportTools, String reportSessionId, String reportTaskId,
             ToolOwner finalReferenceOwner, String finalReferenceText, java.nio.file.Path finalReferenceCwd) {
         if (interrupted) {
@@ -3206,12 +3203,11 @@ public class AgentLoop {
         int maxCtx = contextManager != null ? contextManager.maxTokens() : 0;
         ui.onStatsLine(StatsLine.format(session.usage, elapsed, currentCtx, maxCtx));
         ui.onContextStats(currentCtx, maxCtx); // 轮次结束兜底推送（含中断/异常路径）
-        return exitCode;
     }
 
     private void runTurn(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
         boolean waitingFirstTask=session.taskState.objective==null;
-        ExecutionMode executionMode = prepareTurn(waitingFirstTask, input, images, forceNewTask, automatic);
+        ExecutionMode executionMode = prepareTurn(waitingFirstTask, input, forceNewTask, automatic);
         if (executionMode == null) return;    // the journal write failed: this turn must not send a request
         long start = System.currentTimeMillis(); // 统计行：轮次耗时
         int reportFromIndex = session.messages.size();
@@ -3421,7 +3417,7 @@ public class AgentLoop {
         } finally {
             executionGuard.setReadOnlyTurn(false);
         }
-        exitCode = finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId,
+        finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId,
                 reportTaskId, finalReferenceOwner, finalReferenceText, finalReferenceCwd);
     }
 
@@ -3492,16 +3488,6 @@ public class AgentLoop {
     /** 仅用于识别有明确下一步却无工具调用的阶段性回复；不能据此批准完成。 */
     static boolean looksLikeInterimAnswer(String text) {
         return ReplyHeuristics.looksLikeInterimAnswer(text);
-    }
-
-    /** 只识别末尾明确的下一步意图；不因已交付正文中提及过去计划而续接。 */
-    private static boolean endsWithActionPlan(String text) {
-        return ReplyHeuristics.endsWithActionPlan(text);
-    }
-
-    /** 工具调用的口头承诺不是执行事实；仅识别靠近末尾的主动意图。 */
-    private static boolean hasToolActionPromise(String text) {
-        return ReplyHeuristics.hasToolActionPromise(text);
     }
 
     /** 旧措辞诊断与测试兼容；生产waiting_user由统一结束核验决定。 */
@@ -4151,8 +4137,8 @@ public class AgentLoop {
                 if(steerId.trim().isEmpty())return ToolResult.errorWithoutSideEffects("child_steer 需要提供 childId");
                 if(steerNote.trim().isEmpty())return ToolResult.errorWithoutSideEffects("child_steer 需要提供 note（补充指令正文）");
                 return steerSubAgent(steerId.trim(),steerNote,false)
-                        ?ToolResult.success("补充指令已送达子 Agent "+steerId.trim()+"；在它当前这批工具调用结束后、下一次请求前生效，不中断它正在做的事")
-                        :ToolResult.errorWithoutSideEffects("子 Agent "+steerId.trim()+" 不在运行（未启动、已返回或已取消）或补充队列已满，指令未送达；要改方向可 child_cancel 后重新派发");
+                        ?ToolResult.success("补充指令已排入子 Agent "+steerId.trim()+" 的待处理队列；在它当前这批工具调用结束后、下一次请求前生效，不中断它正在做的事")
+                        :ToolResult.errorWithoutSideEffects("子 Agent "+steerId.trim()+" 不在运行（未启动、已返回或已取消）或补充队列已满，指令未排入；要改方向可 child_cancel 后重新派发");
             }
             if("child_cancel".equals(action)){
                 String childId=text(args,"childId","");
