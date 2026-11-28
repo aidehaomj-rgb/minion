@@ -110,6 +110,27 @@ public class SessionManagerPlanSuggestTest {
             assertTrue(system, system.contains("当前回合模式：计划") && system.contains("本会话的计划文件："));
             assertTrue("计划回合正常收尾", h.loop.lastTurnSucceeded());
             assertFalse(h.running);
+            assertNull("计划回合本来就在只读规划：不再弹第二次建议条", notices.poll(500, TimeUnit.MILLISECONDS));
+        } finally { m.shutdown(); }
+    }
+
+    @Test public void restartingAFinishedTurnDoesNothing() throws Exception {
+        Path jar = tmp.newFolder("plan-suggest-idle-jar").toPath();
+        Config config = Config.load(jar);
+        config.set("intent.guard.mode", "HINT");
+        GuardedManager m = new GuardedManager(FAKE_UI, config, jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        try {
+            SessionHandle h = m.createSession("回合已结束");
+            GuardedFake llm = m.created.get(0);
+            llm.addTurn("好的。");
+            m.send(h, "帮我优化一下登录流程");
+            h.pool.submit(() -> {}).get(30, TimeUnit.SECONDS);
+            assertFalse(h.running);
+            IntentGuardNotice stale = new IntentGuardNotice(h.id, "t", "帮我优化一下登录流程", true, false,
+                    java.util.Collections.<String>emptyList(), java.util.Collections.<String>emptyList(), "");
+            m.restartInPlanMode(h, stale);                                     // 回合已结束：没有可停止的东西
+            assertEquals("normal", h.session.taskState.executionMode);
+            assertEquals(1, h.session.messages.stream().filter(x -> x.role == Message.Role.USER).count());
         } finally { m.shutdown(); }
     }
 

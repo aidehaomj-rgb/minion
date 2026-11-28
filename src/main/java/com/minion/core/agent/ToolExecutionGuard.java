@@ -48,7 +48,8 @@ public final class ToolExecutionGuard {
         if("AskUserQuestion".equals(name)||"EnterPlanMode".equals(name)||"ExitPlanMode".equals(name))return true;
         java.nio.file.Path target=planFile;
         if(target==null||!("Write".equals(name)||"Edit".equals(name))||args==null||!args.has("path")||args.get("path").isJsonNull())return false;
-        try{return PathsGuard.resolve(workspace.workDir(),args.get("path").getAsString()).toAbsolutePath().normalize().equals(target);}
+        // 相对路径按 Write / Edit 实际使用的 cwd 解析：cd 之后不能把“写到别处的同名文件”也当成计划文件放行
+        try{return PathsGuard.resolve(workspace.cwd().toString(),args.get("path").getAsString()).toAbsolutePath().normalize().equals(target);}
         catch(RuntimeException invalid){return false;}
     }
     private java.util.function.Supplier<String> taskId;

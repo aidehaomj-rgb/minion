@@ -41,18 +41,20 @@ public class IntentGuardTest {
         public StopReviewResponse reviewStop(String input, String systemPrompt) { throw new UnsupportedOperationException(); }
     }
 
-    private static IntentGuard guard(Scripted llm) { return new IntentGuard(llm, IntentGuard.MAX_TOKENS, 3000); }
+    private static IntentGuard guard(Scripted llm) { return new IntentGuard(llm, 3000); }
 
     @Test public void preFilterSkipsTheModelForRequestsThatAlreadyHaveAnObjectOrNoWriteVerb() {
         String[] skipped = {
-                "你好", "谢谢", "在吗", "好的", "解释一下什么是闭包", "看看这个函数是做什么的",
+                "你好", "谢谢", "在吗", "好的", "解释一下什么是闭包", "看看这个函数是做什么的", "这份报告讲了什么",
                 "修改 src/main/java/App.java 里的空指针", "优化 D:\\proj\\pom.xml 的依赖顺序", "把 report.docx 里的错别字改掉",
-                "重写 ./utils/helper.py", "npm run build && git status", "/plan 改造登录模块", "修复 a.java 与 b.ts",
+                "把报告.docx改一下", "配置都写在application.properties里，帮我调整一下", "重写 ./utils/helper.py",
+                "npm run build && git status", "/plan 改造登录模块", "修复 a.java 与 b.ts",
         };
         for (String input : skipped) assertFalse("应跳过：" + input, IntentGuard.shouldClassify(input));
         String[] classified = {
                 "帮我优化一下登录流程", "把权限模块重构一遍", "输出一份数据中台的建设方案", "设计一个报表中心",
                 "重构一下这个项目", "写一个用户管理的接口文档",
+                "看下 http://example.com/api 然后改造登录模块", "用 Java 写一个爬虫",   // 网址不是盘符，语言名不是命令
         };
         for (String input : classified) assertTrue("应分类：" + input, IntentGuard.shouldClassify(input));
     }
@@ -99,8 +101,8 @@ public class IntentGuardTest {
                 + "\"questions\":[\"" + repeat('长', 200) + "\"],\"reason\":\"" + repeat('因', 100) + "\"}");
         assertTrue(v.ambiguous); assertFalse(v.complex);
         assertTrue(v.missing.isEmpty());
-        assertEquals(120, v.questions.get(0).length());
-        assertEquals(60, v.reason.length());
+        assertEquals(80, v.questions.get(0).length());
+        assertEquals(40, v.reason.length());
         assertFalse(IntentGuard.parse("{\"ambiguous\":false,\"complex\":false}").suggestPlan());
     }
 

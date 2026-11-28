@@ -436,7 +436,7 @@ public class SessionManager {
         for(Listener l:listeners)l.onSteeringReceiptChanged(h,receipt.copy());
     }
     private void notifyIntentGuardSuggested(SessionHandle h,com.minion.core.agent.IntentGuardNotice notice) {
-        for(Listener l:listeners)l.onIntentGuardSuggested(h,notice.copy());
+        for(Listener l:listeners)l.onIntentGuardSuggested(h,notice);   // 通知对象不可变，各监听器共用一份
     }
     private void notifySessionDeleted(SessionHandle h) {
         for (Listener l : listeners) l.onSessionDeleted(h);
@@ -2258,7 +2258,7 @@ public class SessionManager {
     /** 路线图 T16：停掉当前回合，把原请求以计划模式重新发一次（只读探索、产出计划供审批）。按钮文字已明说会停止，
      *  这是用户的显式决定。会话线程是单线程的：重发排在被中断的回合之后；执行模式只对这一条新任务生效。 */
     public void restartInPlanMode(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) {
-        if (h == null || h.deleted || notice == null) return;
+        if (h == null || h.deleted || notice == null || !h.running) return;   // 回合已结束：没有可停止的东西，不重跑
         if (!ensureLoaded(h)) return;
         stop(h);
         h.loop.requestExecutionMode(com.minion.core.agent.ExecutionMode.PLAN);

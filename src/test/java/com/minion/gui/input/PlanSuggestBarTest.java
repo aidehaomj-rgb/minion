@@ -40,18 +40,15 @@ public class PlanSuggestBarTest {
     }
 
     @Test public void staysOutOfTheLayoutUntilASuggestionArrives() throws Exception {
-        PlanSuggestBar bar = new PlanSuggestBar(new PlanSuggestBar.Actions() {
-            public void restartInPlanMode(IntentGuardNotice notice) { }
-            public void dismiss() { }
-        });
+        PlanSuggestBar bar = new PlanSuggestBar(notice -> { });
         fx(() -> {
             assertFalse(bar.isVisible()); assertFalse(bar.isManaged());
             bar.show(notice(true, false, "目标模块"));
             assertTrue(bar.isVisible()); assertTrue(bar.isManaged());
-            assertEquals(4, bar.getChildren().size());
+            assertEquals(3, bar.getChildren().size());
             assertTrue(((Label) bar.getChildren().get(0)).getText().startsWith("建议先规划："));
-            assertEquals("停止并进入计划模式", ((Button) bar.getChildren().get(2)).getText());
-            assertEquals("继续执行", ((Button) bar.getChildren().get(3)).getText());
+            assertEquals("停止并进入计划模式", ((Button) bar.getChildren().get(1)).getText());
+            assertEquals("继续执行", ((Button) bar.getChildren().get(2)).getText());
             bar.hide();
             assertFalse(bar.isVisible()); assertFalse(bar.isManaged());
             assertNull(bar.notice());
@@ -60,21 +57,17 @@ public class PlanSuggestBarTest {
 
     @Test public void buttonsHandTheDecisionToTheHostAndThenCollapse() throws Exception {
         final AtomicReference<IntentGuardNotice> restarted = new AtomicReference<IntentGuardNotice>();
-        final int[] dismissed = {0};
-        PlanSuggestBar bar = new PlanSuggestBar(new PlanSuggestBar.Actions() {
-            public void restartInPlanMode(IntentGuardNotice notice) { restarted.set(notice); }
-            public void dismiss() { dismissed[0]++; }
-        });
+        PlanSuggestBar bar = new PlanSuggestBar(restarted::set);
         fx(() -> {
             bar.show(notice(false, true));
-            ((Button) bar.getChildren().get(2)).fire();
+            ((Button) bar.getChildren().get(1)).fire();
             assertTrue(restarted.get() != null && restarted.get().complex);
             assertFalse(bar.isVisible());
             bar.show(notice(true, false));
-            ((Button) bar.getChildren().get(3)).fire();
-            assertEquals(1, dismissed[0]);
+            ((Button) bar.getChildren().get(2)).fire();           // “继续执行”只是收起
             assertFalse(bar.isVisible());
-            ((Button) bar.getChildren().get(2)).fire();        // 条已收起：再点不应带着空建议去重启
+            assertTrue(restarted.get().complex);
+            ((Button) bar.getChildren().get(1)).fire();           // 条已收起：再点不应带着空建议去重启
             assertTrue(restarted.get().complex);
         });
     }

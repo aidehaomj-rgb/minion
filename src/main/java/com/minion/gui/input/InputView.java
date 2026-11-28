@@ -293,11 +293,8 @@ public class InputView extends VBox {
         bottomRow.setAlignment(Pos.CENTER_LEFT);
         bottomRow.getStyleClass().add("composer-actions");
         bottomRow.getChildren().addAll(uploadButton, contextRing, spacer, sendButton);
-        planSuggestBar = new PlanSuggestBar(new PlanSuggestBar.Actions() {
-            @Override public void restartInPlanMode(com.minion.core.agent.IntentGuardNotice notice) {
-                if (current != null && manager != null) manager.restartInPlanMode(current, notice);
-            }
-            @Override public void dismiss() { /* 用户已决定继续：收起即可 */ }
+        planSuggestBar = new PlanSuggestBar(notice -> {
+            if (current != null && manager != null) manager.restartInPlanMode(current, notice);
         });
         frame.getChildren().addAll(planSuggestBar, pendingGuideRow, composer, bottomRow);
 
@@ -759,10 +756,10 @@ public class InputView extends VBox {
                 current=h;
                 restoreDraft(h);
                 contextRing.setBreakdown(null);   // 构成明细属于上一个会话
-                planSuggestBar.hide();           // 上一个会话的“建议先规划”不带到这个会话
             }
             appliedBinding=binding;
             running = h != null && h.running;
+            if (!running) planSuggestBar.hide();   // 上一个会话、或已结束回合的“建议先规划”不带到当前
             askPending = h != null && h.askPending;
             askQuestion = h == null ? null : h.askQuestion;
             askQuestionId = h == null || h.loop == null ? null : h.loop.pendingAskUserId();
@@ -852,12 +849,9 @@ public class InputView extends VBox {
         final long binding=bindingGeneration.get();
         Platform.runLater(() -> {
             if (current != h||binding!=bindingGeneration.get()||notice==null) return;
-            planSuggestBar.show(notice);
+            if (running) planSuggestBar.show(notice);   // 回合已结束的建议没有可停止的东西，不再打扰
         });
     }
-
-    /** 当前会话的建议条（测试用） */
-    PlanSuggestBar planSuggestBar() { return planSuggestBar; }
 
     /** AskUserQuestion 挂起状态变化（MainWindow 转发自 SessionManager 监听） */
     public void onAskChanged(SessionHandle h, boolean asking, String question) {

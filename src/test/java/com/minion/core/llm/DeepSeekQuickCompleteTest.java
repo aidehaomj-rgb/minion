@@ -67,4 +67,11 @@ public class DeepSeekQuickCompleteTest {
         try { client.quickComplete(Collections.singletonList(Message.user("x")), "sys", 128, 3000); fail(); }
         catch (LlmException e) { assertEquals(LlmException.Type.OTHER, e.type); }
     }
+
+    @Test public void aTruncatedAnswerIsReportedInsteadOfReturningHalfAJson() throws Exception {
+        server.enqueue(new MockResponse().setBody("{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"role\":\"assistant\","
+                + "\"content\":\"{\\\"ambiguous\\\":tr\"}}]}"));
+        try { client.quickComplete(Collections.singletonList(Message.user("x")), "sys", 128, 3000); fail("截断的输出不能当结论"); }
+        catch (LlmException e) { assertEquals(LlmException.Type.OTHER, e.type); assertTrue(e.getMessage().contains("finish_reason=length")); }
+    }
 }

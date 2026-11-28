@@ -7,17 +7,15 @@ import javafx.scene.control.Label;
 import javafx.scene.control.Tooltip;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
-import javafx.scene.layout.Region;
 
 /**
  * 意图守卫的建议条（路线图 T16 / 第三批 D5）：任务开始前发现歧义或“跨多文件、多阶段”时，出现在输入舱上方。
- * 只建议不强制——绝不自动切换执行模式；两个按钮都是用户的显式决定。
+ * 只建议不强制——绝不自动切换执行模式；两个按钮都是用户的显式决定（通知对象不可变，各线程共用一份即可）。
  */
 final class PlanSuggestBar extends HBox {
-    /** 两个按钮要做的事由宿主注入（InputView 转给 SessionManager），便于单测。 */
+    /** “停止并进入计划模式”要做的事由宿主注入（InputView 转给 SessionManager），便于单测；“继续执行”只是收起。 */
     interface Actions {
         void restartInPlanMode(IntentGuardNotice notice);
-        void dismiss();
     }
 
     private final Label message = new Label();
@@ -30,19 +28,22 @@ final class PlanSuggestBar extends HBox {
         this.actions = actions;
         getStyleClass().add("pending-guide-row");          // 与“待引导”行同一套外观：输入舱上方的一细行
         setAlignment(Pos.CENTER_LEFT);
+        setSpacing(8);
         message.getStyleClass().add("pending-guide-label");
         message.setWrapText(true);
         message.setMinWidth(0);
         HBox.setHgrow(message, Priority.ALWAYS);
-        planButton.getStyleClass().add("btn-guide");
+        planButton.getStyleClass().add("btn-guide-now");
         planButton.setTooltip(new Tooltip("中断当前执行，把这条请求以计划模式重新开始：只读探索、产出计划供你审批"));
-        planButton.setOnAction(e -> { if (notice != null) actions.restartInPlanMode(notice); hide(); });
+        planButton.setOnAction(e -> {
+            IntentGuardNotice current = notice;
+            hide();
+            if (current != null) actions.restartInPlanMode(current);
+        });
         continueButton.getStyleClass().add("btn-guide-cancel");
         continueButton.setTooltip(new Tooltip("收起这条建议，任务照常进行"));
-        continueButton.setOnAction(e -> { actions.dismiss(); hide(); });
-        Region gap = new Region();
-        gap.setMinWidth(8);
-        getChildren().addAll(message, gap, planButton, continueButton);
+        continueButton.setOnAction(e -> hide());
+        getChildren().addAll(message, planButton, continueButton);
         setVisible(false);
         setManaged(false);
     }
@@ -61,7 +62,6 @@ final class PlanSuggestBar extends HBox {
     }
 
     IntentGuardNotice notice() { return notice; }
-    Label messageLabel() { return message; }
 
     /** 建议文案（纯函数，可单测）：歧义与“复杂”用不同措辞。 */
     static String message(IntentGuardNotice notice) {
@@ -69,16 +69,7 @@ final class PlanSuggestBar extends HBox {
         if (notice.ambiguous && notice.complex) out.append("这条请求有歧义，且可能跨多个文件或多个阶段。");
         else if (notice.ambiguous) out.append("这条请求可能有会导致返工的歧义。");
         else out.append("这条任务可能跨多个文件或多个阶段。");
-        if (notice.ambiguous && !notice.missing.isEmpty()) out.append("可能缺失：").append(join(notice.missing)).append("。");
+        if (notice.ambiguous && !notice.missing.isEmpty()) out.append("可能缺失：").append(String.join("、", notice.missing)).append("。");
         return out.append("可先以只读规划模式对齐步骤。").toString();
-    }
-
-    private static String join(java.util.List<String> items) {
-        StringBuilder out = new StringBuilder();
-        for (String item : items) {
-            if (out.length() > 0) out.append("、");
-            out.append(item);
-        }
-        return out.toString();
     }
 }

@@ -85,9 +85,14 @@ public final class TaskState {
         public List<String> steers = new ArrayList<String>();
     }
 
-    public synchronized boolean begin(String input, boolean forceNew) {
-        boolean keep = !forceNew && objective != null
+    /** begin() 的判定本身、不改状态：这条输入是否沿用它所属的任务。意图守卫据此决定要不要为新输入花一次小调用。 */
+    public synchronized boolean keepsTask(String input, boolean forceNew) {
+        return !forceNew && objective != null
                 && (isContinuation(input) || (!"completed".equals(status) && isSupplementToOpenTask(input)));
+    }
+
+    public synchronized boolean begin(String input, boolean forceNew) {
+        boolean keep = keepsTask(input, forceNew);
         if (!keep) {
             id = UUID.randomUUID().toString();
             objective = input;

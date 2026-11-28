@@ -63,14 +63,14 @@ public class SessionController implements AgentUi {
 
     private volatile Consumer<IntentGuardNotice> intentGuardListener;
 
-    /** 路线图 T16：意图守卫的结论转给会话所属 Manager（输入舱上方的非阻塞建议条）；回调携带独立副本。 */
+    /** 路线图 T16：意图守卫的结论转给会话所属 Manager（输入舱上方的非阻塞建议条）；通知对象不可变，直接传递。 */
     public void setIntentGuardListener(Consumer<IntentGuardNotice> listener) {
         intentGuardListener = listener;
     }
 
     @Override public void onIntentGuard(IntentGuardNotice notice) {
         Consumer<IntentGuardNotice> listener = intentGuardListener;
-        if (listener != null && notice != null && notice.suggestPlan()) listener.accept(notice.copy());
+        if (listener != null && notice != null && notice.suggestPlan()) listener.accept(notice);
     }
 
     @Override public synchronized void onSteeringReceipt(SteeringReceipt receipt) {

@@ -34,10 +34,6 @@ public final class IntentGuardNotice {
     /** 建议条的文案依据：歧义与“复杂”用不同的措辞。 */
     public boolean suggestPlan() { return ambiguous || complex; }
 
-    public IntentGuardNotice copy() {
-        return new IntentGuardNotice(sessionId, taskId, input, ambiguous, complex, missing, questions, reason, images);
-    }
-
     @Override public String toString() {
         return "IntentGuardNotice{ambiguous=" + ambiguous + ", complex=" + complex + ", missing=" + missing
                 + ", reason=" + reason + "}";

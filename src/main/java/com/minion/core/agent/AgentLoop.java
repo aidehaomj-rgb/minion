@@ -124,23 +124,8 @@ public class AgentLoop {
     private boolean compactionHandoffPending;
     /** User-requested mode for the next turn; null keeps the current task mode. */
     private volatile ExecutionMode pendingExecutionMode;
-    /** 路线图 T16：意图守卫（默认 OFF）。OFF 时这些字段与相关分支都不参与，零行为变化。 */
-    private volatile IntentGuard.Mode intentGuardMode = IntentGuard.Mode.OFF;
-    private volatile long intentGuardTimeoutMs = 3000;
-    private volatile java.util.concurrent.ExecutorService intentPool;
-    /** 本轮用户输入的异步意图分类；只有交互式新任务才会用到它的结论（见 prepareTurn） */
-    private volatile java.util.concurrent.Future<IntentGuard.Verdict> intentCheck;
-    private volatile long intentTurnSequence;
-    /** 本轮输入附带的图片，随通知带给界面，供“停止并进入计划模式”原样重发 */
-    private volatile List<ImagePart> intentInputImages = java.util.Collections.<ImagePart>emptyList();
-    /** 本任务持续注入请求的提示（HINT 与 GATE 共用）；用户回答过提问或新任务开始即清除 */
-    private volatile String intentGuardHint;
-    /** GATE：用户澄清或明示“直接做”之前，有副作用的工具在前置检查处返回可操作的错误 */
-    private volatile boolean intentGateArmed;
-    private volatile String intentGateQuestions = "";
-    private volatile long intentGateTurn = Long.MIN_VALUE;
-    private static final java.util.regex.Pattern GO_AHEAD = java.util.regex.Pattern
-            .compile("直接做|直接执行|直接开始|直接动手|不用确认|无需确认|不需要确认|不必确认|别再问|不要问");
+    /** 路线图 T16：意图守卫的接线（默认 OFF，零行为变化）；发起、采纳、HINT 文本与 GATE 都在 IntentGate 里 */
+    private final IntentGate intentGate = new IntentGate();
 
     private volatile boolean interrupted = false;
     private volatile boolean lastTurnSucceeded;
@@ -1456,7 +1441,7 @@ public class AgentLoop {
     /** 图片是当前提问的回答资料，不创建新任务或伪造用户续接指令。 */
     public boolean answerAskUser(String answer, List<ImagePart> images) {
         boolean answered = askUserTool.complete(answer, images);
-        if (answered) disarmIntentGate();   // 路线图 T16 GATE：用户已澄清
+        if (answered) intentGate.clarified();   // 路线图 T16 GATE：用户已澄清
         return answered;
     }
 
@@ -1475,107 +1460,17 @@ public class AgentLoop {
         }, dedupe);
     }
 
-    /** 路线图 T16：意图守卫三档（OFF 默认 / HINT / GATE）；max_tokens 固定 128，超时由配置给出（500–3000 毫秒）。 */
-    public void configureIntentGuard(String mode, long timeoutMillis) {
-        intentGuardMode = IntentGuard.mode(mode);
-        intentGuardTimeoutMs = timeoutMillis <= 0 ? 3000 : timeoutMillis;
-        if (intentGuardMode == IntentGuard.Mode.OFF) discardIntentCheck();
-    }
+    /** 路线图 T16：意图守卫三档（OFF 默认 / HINT / GATE）；检查用会话自己的模型客户端，输出上限与超时见 IntentGuard / 配置。 */
+    public void configureIntentGuard(String mode, long timeoutMillis) { intentGate.configure(mode, timeoutMillis); }
     /** GATE 是否正等着用户澄清（测试与界面用） */
-    public boolean intentGateArmed() { return intentGateArmed; }
-
-    /** 交互式输入到达后异步发起意图检查（UserPromptSubmit Hook 通过之后）。结论只在 prepareTurn 里、
-     *  确认是交互式新任务时才采纳；定时回合与预筛不通过的输入根本不发请求。 */
-    private void startIntentCheck(String input, List<ImagePart> images) {
-        discardIntentCheck();
-        intentTurnSequence++;
-        intentInputImages = images == null || images.isEmpty() ? java.util.Collections.<ImagePart>emptyList()
-                : new ArrayList<ImagePart>(images);   // 建议条“停止并进入计划模式”时要原样重发
-        if (intentGuardMode == IntentGuard.Mode.OFF || scheduledTurn || !IntentGuard.shouldClassify(input)) return;
-        java.util.concurrent.ExecutorService pool = intentPool;
-        if (pool == null) {
-            synchronized (this) {
-                pool = intentPool;
-                if (pool == null) {
-                    pool = Executors.newCachedThreadPool(r -> {
-                        Thread t = new Thread(r, "minion-intent-guard");
-                        t.setDaemon(true);
-                        return t;
-                    });
-                    intentPool = pool;
-                }
-            }
-        }
-        final String text = input;
-        try {
-            intentCheck = pool.submit(() -> {
-                try (AgentRuntime runtime = childRuntime(null, "intent-" + java.util.UUID.randomUUID())) {
-                    return new IntentGuard(runtime.client, IntentGuard.MAX_TOKENS, intentGuardTimeoutMs).classify(text);
-                } catch (RuntimeException e) {
-                    DiagnosticLog.warn("intent-guard", "意图检查无法完成（已按无歧义继续）: " + e.getMessage());
-                    return null;
-                }
-            });
-        } catch (java.util.concurrent.RejectedExecutionException e) { intentCheck = null; }
-    }
-    private void discardIntentCheck() {
-        java.util.concurrent.Future<IntentGuard.Verdict> check = intentCheck; intentCheck = null;
-        if (check != null) check.cancel(true);
-    }
-    /** 新任务：清掉上一个任务留下的提示与待澄清标记 */
-    private void resetIntentState() { intentGuardHint = null; intentGateArmed = false; intentGateQuestions = ""; }
-    private void disarmIntentGate() { intentGateArmed = false; intentGuardHint = null; }
-
-    /** 采纳意图检查的结论。只在交互式回合调用：新任务才用结论；同一任务里用户之后说的任何话都算澄清。 */
-    private void adoptIntentVerdict(boolean newTask, String input) {
-        if (!newTask) {
-            discardIntentCheck();
-            if (intentGateArmed && intentGateTurn != intentTurnSequence) disarmIntentGate();   // 用户回了话
-            return;
-        }
-        resetIntentState();
-        java.util.concurrent.Future<IntentGuard.Verdict> check = intentCheck; intentCheck = null;
-        if (check == null) return;
-        IntentGuard.Verdict verdict;
-        try { verdict = check.get(intentGuardTimeoutMs, TimeUnit.MILLISECONDS); }   // 分类自身带同样的硬超时，这里只是兜底
-        catch (java.util.concurrent.TimeoutException e) { check.cancel(true); return; }
-        catch (InterruptedException e) { Thread.currentThread().interrupt(); check.cancel(true); return; }
-        catch (ExecutionException e) { return; }
-        if (verdict == null || !verdict.suggestPlan()) return;
-        intentGuardHint = "[意图检查] " + intentHintBody(verdict);
-        if (intentGuardMode == IntentGuard.Mode.GATE && verdict.ambiguous && !GO_AHEAD.matcher(input == null ? "" : input).find()) {
-            intentGateArmed = true;
-            intentGateQuestions = IntentGuard.join(verdict.questions);
-            intentGateTurn = intentTurnSequence;
-        }
-        ui.onIntentGuard(new IntentGuardNotice(session.id, session.taskState.id, input, verdict.ambiguous, verdict.complex,
-                verdict.missing, verdict.questions, verdict.reason, intentInputImages));
-    }
-    static String intentHintBody(IntentGuard.Verdict verdict) {
-        StringBuilder out = new StringBuilder();
-        if (verdict.ambiguous) {
-            out.append("这条请求可能有会导致返工的歧义。");
-            if (!verdict.missing.isEmpty()) out.append("可能缺失：").append(IntentGuard.join(verdict.missing)).append("。");
-            out.append("如确属关键，请先用 AskUserQuestion 向用户确认（每次一问，选择题优先）；否则采用合理默认，并在回复开头用一句话说明所做假设。");
-        }
-        if (verdict.complex) {
-            if (out.length() > 0) out.append(' ');
-            out.append("这条任务可能跨多个文件或多个阶段：先给出简短的分步计划再动手，范围不明时先确认。");
-        }
-        return out.toString();
-    }
-    /** GATE 拦截时返回给模型的说明：告诉它下一步该做什么，而不是只说“不行”。 */
-    private String intentGateMessage() {
-        return "意图守卫：任务开始前检测到未澄清的歧义，有副作用的操作暂不执行。"
-                + (intentGateQuestions.isEmpty() ? "" : "可参考的问题：" + intentGateQuestions + "。")
-                + "请先调用 AskUserQuestion 向用户确认（每次一问，选择题优先），或由用户明示“直接做”后再执行。本工具未执行。";
-    }
+    public boolean intentGateArmed() { return intentGate.armed(); }
 
     public boolean answerAskUser(String answer, List<ImagePart> images, String expectedQuestionId) {
         boolean answered = askUserTool.complete(answer, images, expectedQuestionId);
-        if (answered) disarmIntentGate();   // 路线图 T16 GATE：用户已澄清
+        if (answered) intentGate.clarified();   // 路线图 T16 GATE：用户已澄清
         return answered;
     }
+
 
     /** 实际Git差异 -> 同模型独立只读子Agent；不以diff --check冒充语义审查。 */
     public ToolResult reviewChanges(JsonObject request) {
@@ -1618,6 +1513,7 @@ public class AgentLoop {
         ChildTaskHost host=childHost;if(host!=null)host.cancelAll("用户停止主任务，取消传播至子任务");
         cancelBackgroundChildren(job -> true, "用户停止主任务");
         for(SubAgentLoop child:activeChildren.values()) child.interrupt();
+        intentGate.discard();   // 还没被采纳的意图检查不再有用
         llm.cancel(); // 中断进行中的流式请求
         List<Future<ToolResult>> cancelThese;
         synchronized (inFlight) {
@@ -1638,7 +1534,7 @@ public class AgentLoop {
 
     public String offerSteering(String text,List<ImagePart> images) {
         if((text==null||text.trim().isEmpty())&&(images==null||images.isEmpty()))return null;
-        if (intentGateArmed) disarmIntentGate();   // 路线图 T16 GATE：运行中用户发来的任何补充都算澄清
+        intentGate.clarified();   // 路线图 T16 GATE：运行中用户发来的任何补充都算澄清
         if(text==null)text="";
         String id=java.util.UUID.randomUUID().toString(),sessionId;
         String taskId=session.taskState.id;Long revision=session.taskState.revision();
@@ -1723,6 +1619,7 @@ public class AgentLoop {
         cancelBackgroundChildren(job -> true, "会话关闭");
         for(SubAgentLoop child:activeChildren.values()) child.interrupt();
         ExecutorService background=backgroundPool;if(background!=null)background.shutdownNow();
+        intentGate.close();
         pool.shutdownNow();
     }
 
@@ -1981,7 +1878,8 @@ public class AgentLoop {
             ui.onError("UserPromptSubmit Hook 阻断，本轮输入未执行: " + promptBlocked);
             return;
         }
-        startIntentCheck(input, images);   // 路线图 T16：异步发起，默认 OFF 时这一步只推进回合序号
+        // 路线图 T16：异步发起意图检查（默认 OFF 时只推进回合序号）；结论只在 prepareTurn 里、确认是交互式新任务时才采纳
+        intentGate.beginTurn(input, images, llm, scheduledTurn, session.taskState.keepsTask(input, forceNewTask));
         runTurn(input,images,forceNewTask,false);
     }
 
@@ -2694,9 +2592,6 @@ public class AgentLoop {
             p.addProperty("objective", input == null ? "" : input);
             notifyHook(com.minion.core.hooks.HookSystem.TASK_CREATED, p);
         }
-        // 路线图 T16：意图守卫的结论只用于交互式新任务；定时回合与自动续接不带结论
-        if (!automatic) adoptIntentVerdict(newTask, input);
-        else discardIntentCheck();
         ExecutionMode requestedMode = automatic
                 ? currentExecutionMode()
                 : (newTask
@@ -2710,6 +2605,13 @@ public class AgentLoop {
             session.taskState.taskInputBaseline=(long)session.usage.sessionInput();session.taskState.taskOutputBaseline=(long)session.usage.sessionOutput();}
         if (newTask || requestedMode != currentExecutionMode()) session.taskState.executionMode = requestedMode.id;
         final ExecutionMode executionMode = currentExecutionMode();
+        // 路线图 T16：意图守卫的结论只用于交互式新任务（定时回合与自动续接不带结论）；计划模式回合只把提示给模型，不给建议条
+        if (automatic) intentGate.discard();
+        else {
+            IntentGuard.Verdict verdict = intentGate.adopt(newTask, input, executionMode == ExecutionMode.PLAN);
+            if (verdict != null) ui.onIntentGuard(new IntentGuardNotice(session.id, session.taskState.id, input, verdict.ambiguous,
+                    verdict.complex, verdict.missing, verdict.questions, verdict.reason, intentGate.images()));
+        }
         bindProgressBudget();
         runtimeJobWait=new RuntimeJobCancellation();
         java.nio.file.Path jobLedger=java.nio.file.Paths.get(workspace.workDir(),".minion","runtime-jobs",session.id+".json");
@@ -3334,7 +3236,7 @@ public class AgentLoop {
                 request.add(Message.taskControl(lengthContinuationHint));
                 lengthContinuationHint = null;
             }
-            if (intentGuardHint != null) request.add(Message.taskControl(intentGuardHint));   // 路线图 T16 HINT：整任务持续，直到用户回答过提问或新任务
+            if (intentGate.hint() != null) request.add(Message.taskControl(intentGate.hint()));   // 路线图 T16 HINT：整任务持续，直到用户澄清或新任务
             final boolean requestHadCompactionHandoff=compactionHandoffPending;
                 if (requestHadCompactionHandoff) {
                     request.add(Message.taskControl(session.taskState.compactionHandoff(session.todos)));
@@ -3781,11 +3683,10 @@ public class AgentLoop {
                 return result;
             }
             if (ccPre.updatedInput != null) args = ccPre.updatedInput;
-            // 路线图 T16 GATE：待澄清期间，有副作用的工具在权限门禁之前返回可操作的错误（用户不该先被要求
-            // 确认一个随后会被拒的操作）。只读工具与 AskUserQuestion 本身永远放行；不改 ConfirmGate 的任何分类。
-            if (intentGateArmed && !"AskUserQuestion".equals(call.name) && !ToolExecutionGuard.readOnly(call.name, args)) {
+            // 路线图 T16 GATE：待澄清期间，有副作用的工具在权限门禁之前返回可操作的错误
+            if (intentGate.blocks(call.name, args)) {
                 if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                ToolResult result = ToolResult.errorWithoutSideEffects(intentGateMessage());
+                ToolResult result = ToolResult.errorWithoutSideEffects(intentGate.refusal());
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
                 return result;
             }
@@ -3884,6 +3785,7 @@ public class AgentLoop {
                 }
             }
             if(externalReserved&&!result.ok)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
+            intentGate.noteResult(call.name, result.ok);
             DiagnosticLog.tool(call.name, elapsedMs(started), result.ok, result.output);
             FileEvidence file=null;
             if(result.ok) {

@@ -768,6 +768,9 @@ public class DeepSeekClient implements LlmClient {
             String raw=source.readUtf8();
             if(!response.isSuccessful())throw LlmException.of(response.code(),raw);
             JsonObject choice=JsonParser.parseString(raw).getAsJsonObject().getAsJsonArray("choices").get(0).getAsJsonObject();
+            com.google.gson.JsonElement finish=choice.get("finish_reason");
+            if(finish!=null&&!finish.isJsonNull()&&!"stop".equals(finish.getAsString()))   // 被截断的半截 JSON 没法用，按“没结论”处理
+                throw new LlmException(LlmException.Type.OTHER,"短问答输出不完整（finish_reason="+finish.getAsString()+"）",false);
             return choice.getAsJsonObject("message").get("content").getAsString();
         } catch(IOException e) {
             // OkHttp 的整次调用超时是 InterruptedIOException("timeout")，不是 SocketTimeoutException
