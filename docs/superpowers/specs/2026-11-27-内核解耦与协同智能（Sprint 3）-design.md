@@ -113,6 +113,71 @@
 
 `StopGate` / 统一结束状态机语义与裁决顺序、控制循环指纹、子 Agent 派发与后台等待 / 复核证据语义、`ConfirmGate` 13 步裁决与 H2 权限优先级、`AskUserQuestion` 的挂起与回答链路（修复的只是它在计划回合里能否被调用）、`EventList` 的分页 / 裁剪 / 引导回执索引、`MessageTextArea` 的高度与焦点治理、classic 模式下的 `ChatView` / `TitleBar` / `tabsBar` / 输入框宽度规则、`keybindings.json` 覆盖机制、`ContextManager` 本体与 150K 压缩目标、`CheckpointStore.restore / restoreGroup` 语义、`SubAgentLoop` 现有的轮次与停止语义（只加“轮开头消费队列”一处）、既有 7 套主题 + cyber 的令牌取值。参考源码 `D:\qoder\项目开发\claude-code-main\src` 只读，不复制、不打包。
 
-## 6. 实施记录
+## 6. 实施记录（2026-11-28 补）
 
-（实施完成后补：提交与回归表、与本档前文的差异、待实机验收清单、已知边界。）
+### 6.1 提交与全量回归
+
+每个提交都在独立工作树里对该提交跑 `mvn -o clean test`，门禁为项数不少于上一个提交、0 失败 0 错误、跳过数不新增（始终 40 项环境跳过）。起点基线 3205 项 / 414 类。
+
+| 切片 | 提交 | 全量回归（项 / 类） |
+|---|---|---|
+| T14-A1 `StreamRecoveryPolicy` | `673b5796` | 3227 / 415 |
+| T14-A2 `CompactionService` | `e0d7a824` | 3244 / 416 |
+| T14-A3a `runTurn` 相位方法 | `b06e7366` | 3244 / 416 |
+| T14-A3b 完成门禁 | `98701d28` | 3248 / 417 |
+| T14 收尾 `finishTurn` | `f44a491b` | 3249 / 417 |
+| T15 `child_steer` | `56ed8224` | 3263 / 419 |
+| T16 计划模式通道修复 | `90964eae` | 3267 / 420 |
+| T16 `IntentGuard`（默认 OFF） | `689563c8` | 3287 / 423 |
+| T16 建议条与提示词 | `691ca571` | 3293 / 425 |
+| T18 RepoMap | `cbc68a87` | 3302 / 426 |
+| 审查修复①（T14 收尾、T15） | `8bd1bd54` | 3305 / 426 |
+| 审查修复②（T16 内核与界面） | `581acd30` | 3316 / 427 |
+| 审查修复③（RepoMap） | `17f2d9ae` | 3320 / 427 |
+| T18 DocSchemaIndex（含审查修复④） | `d5f59c64` | 3332 / 428 |
+
+### 6.2 与前文设计的差异
+
+**T14**
+- `RecoveryHost` 是 `AgentLoop` 内部的匿名类（14 个成员），不是 `AgentLoop implements RecoveryHost`——搬走的方法体里用到的私有成员保持私有，类的声明与公开 API 一字未动。
+- 结果对象实际叫 `ModelResponse` / `StreamOutcome` / `GateOutcome`（不是 `LlmCallOutcome`），调模型的相位叫 `callModelWithRetry`。相位方法里赋值的循环变量由 `runTurn` 在 `finally` 里写回，相位抛异常也不丢。
+- P1 拆成 `prepareTurn` 与 `admitUserInput`（11 个回合级声明夹在中间）；P5 拆成 p1 + p1b。A3b 之后又提取了 `finishTurn`，`runTurn` 从 1318 行降到 215 行（约定不超过 250 行），`AgentLoop` 从 4299 行降到 4126 行。
+- 新增 `AgentLoopPhaseContractTest`：出口计数（每个相位的结束 / 重进 / 内层出口数）、`runTurn` 对每个相位的两种出口都有映射、相位赋值的字段集合与写回逐一对上。搬移用脚本按行做，并另写一套独立实现的还原校验逐字节比对（脚本自己记录的“改了什么”不能当校验——它抓到过两个真错误）。
+
+**T15**
+- “已送达”改为“已排入”：补充只在子 Agent 的下一个轮间安全点才生效；子 Agent 已返回后不再接收；结束时没轮到处理的指令如实提示“未生效”，不悄悄丢掉。`steerSubAgent` 可能在界面线程上被调用，不做整份会话落盘。明细弹窗换对象或关闭时清掉没发出去的草稿。
+
+**T16**
+- 实施后做了一轮代码审查，查出三处真问题并修掉（`581acd30`）：① 提问若走了问题台账缓存（`intent.ledger.dedupe` 默认开启）没经 `answerAskUser`，闸门不解除——现在澄清类工具（`AskUserQuestion` / `EnterPlanMode` / `ExitPlanMode`）成功即视为用户已表态，闸门也永远不拦它们；② “停止并进入计划模式”重发的请求会被再判一次并武装闸门，连写计划文件、`ExitPlanMode` 都过不去，建议条还会再弹一次——计划回合现在只把提示给模型，不武装、不通知界面；③ 预筛认不出紧贴中文的文件名（“把报告.docx改一下”）、把网址当成相对路径。
+- 闸门武装期间用户的下一句话一律当作澄清、不再送检（否则会被这条回答重新武装）；沿用到原任务的续接（“继续”）不花这次小调用；定时回合与自动续接不触发。
+- 检查用会话自己的模型客户端（原先每次新建一整套客户端并泄漏一条登记）。`max_tokens` 从 128 提到 256 并收紧各字段额度，`quickComplete` 核对 `finish_reason`，截断的半截 JSON 按“没有结论”处理。
+- 接线（9 个字段、8 个方法）收进 `core/agent/IntentGate`，`AgentLoop` 只在几个安全点各调一行；中断、关闭、换档时取消挂起的检查并清掉提示与闸门。
+- 计划文件的相对路径按写工具实际使用的 `cwd` 解析（`cd` 之后不能把写到别处的同名文件当成计划文件放行）。
+- 建议条按钮用样式表里真实存在的 `btn-guide-now`；回合已结束就不再显示建议条，`restartInPlanMode` 也不做任何事。
+
+**T18 RepoMap**
+- 只认“对外可见的骨架”：Java = 类型声明 + 带修饰符的成员（任何嵌套层级）+ 顶层类型里不带修饰符的成员与构造函数（按花括号深度与方法体里的局部变量区分），不认局部变量与参数；构造函数与类型同名时不重复计一个定义。真实仓库冒烟后加了泛用名过滤（同名成员定义在超过 3 个文件里就是泛用名，类型名放宽到 12 个）。
+- 热点榜只列入度大于 0 的名字，0 入度的记在 `orphans`；同名类型在多个文件里都有定义时（`TeamMailbox` 里嵌套的 `Message`），入度只记给“文件名 = 类型名”的那个文件。
+- 审查修复（`17f2d9ae`）：SQL 改用 SQL 方言掩码（原先行注释里的撇号会吞掉后面的建表语句、块注释里的表名被算成入度）；`CREATE TABLE dbo.t_order` 只取最后一段；成员声明正则在“注释块被掩码成的大片空行”上退化成平方级；真实路径校验改为只对目录做、文件继承所在目录的结果；缓存命中时只读文件算哈希、不再解码；总字节上限 64MB、单文件 2MB。
+- 实测：minion 自己的仓库 972 个文件 / 8.2MB，首次约 4.5 秒，缓存命中约 0.2 秒。
+
+**T18 DocSchemaIndex**
+- 缓存目录是 `<工作区>/.minion/cache/doc-schema/`，上限 256 个条目（设计写的是 64——小于单次摘要的 200 份上限，大目录每轮都会把上一轮挤出去，命中率恒为 0）；文件带版本行与结束行，写到一半的视同未命中；按最近使用淘汰。
+- 预热入口改在输入舱绑定会话处（`InputView.bindSession`，即“打开工作区”）：设计里写的 `WorkspaceFilesPane.showRoot` 在生产环境里没有调用方。固定两个工作线程（解析库不理会中断，卡住的文档最多占住两个线程），同一根目录 10 分钟内不重复。
+- Excel 的工作表与共享字符串按 StAX 流读取（设计写的是 zip + DOM）：只解析表头与其后 200 行，其余行只计数，不再把几十 MB 的部件建成 DOM；没有 `r` 属性的单元格接着上一个排；注音文字不算单元格内容；一张表或一页坏了不拖垮整份文档。
+- PPT 按 `presentation.xml` 的页序；Word 样式沿 `basedOn` 继承标题级别；数字格式里的 `[Red]` 不再被当成日期，补上东亚本地化的内置日期格式号；PDF 折叠的书签也能读出子项。目录摘要 20 秒预算，到点后剩下的只列文件名。工作区之外经批准才读的文件不写缓存。
+- “Team 看板接线”未做（仓库没有 Team 看板界面，可见性由子 Agent 卡片承担）。
+
+### 6.3 待人工验收（办公室 Win7 实机）
+
+- T15：子 Agent 卡片详情弹窗里的“补充指令”输入行（只在运行中显示），补充在下一轮生效，系统行的“已排入 / 未排入”文案。
+- T16：`intent.guard.mode=HINT` / `GATE` 下的建议条与拦截。内网小模型往返 P95 大于 3 秒时不建议开 `GATE`（超时一律按“没有结论”放行，闸门等于不开）。
+- T18：在一个真实项目上执行 `CodeIndex action=map`、在一个多表 Excel 工作区上执行 `Document action=schema`，看输出是否有用；打开含大量文档的工作区时预热对老机器的影响。
+
+### 6.4 已知边界与后续
+
+- 词法近似的固有局限：RepoMap 同名即合并、不区分 import 别名与重载；`NOISE` 名单会滤掉恰好叫 `read` / `build` / `execute` 的真实入口。
+- 审查中记下、本轮未动的既有性能点：每轮对整份历史重新 `estimate`、每轮重建工具 schema 并算 SHA-256、每轮在 `recallForRequest` / `globalProfileHint` 里读盘、完成门禁里正则重复编译；`CodeIndexTool` 的 symbols/references/impact 仍对每个条目做真实路径校验。
+- `DocSchemaReader` 与 `gui.artifact.XlsxPreview` 各有一份 OOXML 的共享字符串 / 关系 / 安全 XML 解析（跨包搬移的收益抵不上风险，暂不合并）。
+- 时间敏感的用例在并行负载下偶发失败（`AgentLoopTest.rateLimit_exhausted_stopsWithSummary`、`CoordinatedChildHostTest.scopedWorkerCannotWriteAnotherWorkersFile`）：同一提交静默重跑即全绿。回归期间主工作树不编译。
+- T08 的回滚确认方式仍待用户表态（见 Sprint 2 设计文档）。
