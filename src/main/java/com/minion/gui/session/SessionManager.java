@@ -223,6 +223,16 @@ public class SessionManager {
                 .themeSetter(id -> config.set("ui.theme", id))
                 .mcpPrompt(this::dispatchMcpPrompt)
                 .queuePriority((h, text, priority) -> sendPrioritized(h, text, priority))
+                // 输入舱按钮 2026-11-28 起改为命令驱动：/model、/auto、/full、/default 在这里落到真正的会话级开关
+                .sessionControls(new CommandDispatcher.SessionControls() {
+                    @Override public List<String> models() { return modelNames(); }
+                    @Override public String currentModel(SessionHandle h) {
+                        ModelConfig mc = modelForSession(h);
+                        return mc == null ? "未设置" : mc.displayName;
+                    }
+                    @Override public String switchModel(SessionHandle h, String name) { return modelSwitchFeedback(h, name); }
+                    @Override public String setPermission(String choice) { return setConversationPermission(choice); }
+                })
                 .rewind(new CommandDispatcher.RewindApi() {
                     public String list(com.minion.core.agent.Session s) { return rewindList(s); }
                     public String execute(com.minion.core.agent.Session s, String eventId, String mode) {
@@ -1733,6 +1743,35 @@ public class SessionManager {
             persist(h);
         }
         return true;
+    }
+
+    /** 可用模型的显示名（/model 清单用） */
+    private List<String> modelNames() {
+        List<String> names = new ArrayList<String>();
+        for (ModelConfig mc : models.list()) names.add(mc.displayName);
+        return names;
+    }
+
+    /** /model <名> 的反馈版：只切换当前会话，不动全局默认。先按显示名精确匹配，否则按服务端模型名匹配且必须唯一
+     *  （同名不同接口不猜）；运行中被拒的提示由 {@link #selectModelForSession} 给出。 */
+    public String modelSwitchFeedback(SessionHandle h, String name) {
+        ModelConfig target = models.get(name);
+        if (target == null) {
+            List<ModelConfig> sameModelName = new ArrayList<ModelConfig>();
+            for (ModelConfig candidate : models.list())
+                if (candidate.modelName != null && candidate.modelName.equalsIgnoreCase(name)) sameModelName.add(candidate);
+            if (sameModelName.size() > 1)
+                return "有 " + sameModelName.size() + " 个模型的服务端名称都是「" + name + "」，请改用显示名：/model <"
+                        + String.join("> 或 /model <", modelNames()) + ">";
+            target = sameModelName.isEmpty() ? null : sameModelName.get(0);
+        }
+        if (target == null)
+            return "没有叫「" + name + "」的模型。可用：" + String.join("、", modelNames()) + "（新增或修改请到设置里）";
+        if (h == null || h.deleted) return "没有活动会话，模型未切换";
+        if (target.displayName.equals(h.session.modelDisplayName)) return "当前已经是：" + target.displayName;
+        return selectModelForSession(h, target.displayName)
+                ? "已切换为：" + target.displayName + "（只影响本会话，全局默认不变）"
+                : "没有切换：会话不可用，或当前任务 / 子 Agent 仍在运行（见上方提示）";
     }
 
     private void replaceSessionModel(SessionHandle h, ModelConfig mc) {

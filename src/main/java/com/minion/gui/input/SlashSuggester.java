@@ -8,26 +8,15 @@ import java.util.List;
 /** 斜杠补全数据：本地命令 + 技能条目（label=/skill <名>，desc=frontmatter 描述）。纯静态。 */
 public final class SlashSuggester {
 
-    /** 内置命令（含描述，供弹层右侧灰字展示） */
+    private static final List<Suggestion> BUILTINS = builtins();
+
+    /** 内置命令（含描述，供弹层右侧灰字展示）：与 Ctrl+K 面板同取 /help 清单——命令只写进 /help 就会出现在这里
+     *  （2026-11-28 前是另一份手写清单，连 /plan 都没有）。另补 /session：它在清单里只作为 /sessions 那行的说明出现。 */
     private static List<Suggestion> builtins() {
         List<Suggestion> out = new ArrayList<Suggestion>();
-        out.add(new Suggestion("/help", "/help", "显示本帮助", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/skills", "/skills", "列出可用技能", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/skill", "/skill", "加载技能到当前会话", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/compact", "/compact", "立即压缩上下文", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/capabilities", "/capabilities", "显示本机 Agent 能力", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/tokens", "/tokens", "显示 token 用量统计", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/diagnostics", "/diagnostics", "运行环境诊断", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/logs", "/logs", "查看脱敏日志", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/update", "/update", "检查离线更新状态", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/checkpoints", "/checkpoints", "查看修改检查点", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/queue", "/queue", "管理后台任务队列", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/sessions", "/sessions", "搜索与查看会话", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/session", "/session", "置顶/归档/分叉/导入导出", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/context", "/context", "查看上下文占用", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/memory", "/memory", "查看项目长期记忆", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/permissions", "/permissions", "查看权限策略", Suggestion.Type.COMMAND));
-        out.add(new Suggestion("/secrets", "/secrets", "列出加密密钥名称", Suggestion.Type.COMMAND));
+        for (String[] entry : com.minion.gui.command.CommandDispatcher.helpCatalog())
+            out.add(new Suggestion(entry[0], entry[0], entry[1], Suggestion.Type.COMMAND));
+        out.add(new Suggestion("/session", "/session", "会话置顶 / 归档 / 分叉 / 导入导出", Suggestion.Type.COMMAND));
         return out;
     }
 
@@ -44,9 +33,9 @@ public final class SlashSuggester {
         return out;
     }
 
-    /** SLASH 模式全集：内置命令 + 技能条目 */
+    /** SLASH 模式全集：内置命令 + 技能条目（每次敲键都会调用：内置部分只算一次） */
     public static List<Suggestion> all(List<Skill> skills) {
-        List<Suggestion> out = builtins();
+        List<Suggestion> out = new ArrayList<Suggestion>(BUILTINS);
         out.addAll(skillEntries(skills));
         return out;
     }

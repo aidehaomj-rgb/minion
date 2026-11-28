@@ -1,21 +1,17 @@
 package com.minion.gui.input;
 
-import com.minion.core.agent.ExecutionMode;
 import javafx.application.Platform;
-import javafx.css.PseudoClass;
 import javafx.embed.swing.JFXPanel;
-import javafx.scene.control.ToggleButton;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 
-/** 指挥舱（路线图 T11）：模式胶囊的交互、上下文构成明细与进度环的明细显示，界面冒烟 */
+/** 指挥舱（路线图 T11）：上下文构成明细与进度环的明细显示，界面冒烟
+ *  （模式胶囊 2026-11-28 起改为斜杠命令，相关测试已随代码移除） */
 public class CommandDockTest {
     @BeforeClass public static void startFx() { new JFXPanel(); Platform.setImplicitExit(false); }
 
@@ -23,38 +19,6 @@ public class CommandDockTest {
         FutureTask<Void> task = new FutureTask<Void>(action, null);
         Platform.runLater(task);
         task.get(30, TimeUnit.SECONDS);
-    }
-
-    @Test public void clickingASegmentReportsItAndOnlyOneSegmentStaysHighlighted() throws Exception {
-        ModeCapsule capsule = new ModeCapsule();
-        List<DockModes.Mode> clicks = new ArrayList<DockModes.Mode>();
-        capsule.setAction(clicks::add);
-        fx(() -> {
-            assertEquals(3, capsule.getChildrenUnmodifiable().size());
-            assertNull("还没告诉它状态时一段都不亮", capsule.selected());
-            capsule.segment(DockModes.Mode.AUTO).fire();
-            assertEquals(java.util.Collections.singletonList(DockModes.Mode.AUTO), clicks);
-            capsule.show(DockModes.Mode.PLAN);
-            assertEquals(DockModes.Mode.PLAN, capsule.selected());
-            assertTrue(capsule.segment(DockModes.Mode.PLAN).isSelected());
-            assertFalse(capsule.segment(DockModes.Mode.AUTO).isSelected());
-            assertEquals("程序刷新高亮不算用户点击", 1, clicks.size());
-        });
-    }
-
-    @Test public void segmentsLookLikeToggleButtonsSoTheStylesheetCanTellTheSelectedOne() throws Exception {
-        ModeCapsule capsule = new ModeCapsule();
-        fx(() -> {
-            ToggleButton first = capsule.segment(DockModes.Mode.CHAT), last = capsule.segment(DockModes.Mode.AUTO);
-            assertTrue(first.getStyleClass().contains("dock-mode-first"));
-            assertTrue(last.getStyleClass().contains("dock-mode-last"));
-            assertEquals("对话", first.getText());
-            capsule.show(DockModes.Mode.AUTO);
-            capsule.applyCss();
-            PseudoClass selected = PseudoClass.getPseudoClass("selected");
-            assertTrue(last.getPseudoClassStates().toString(), last.getPseudoClassStates().contains(selected));
-            assertFalse("一段亮着时其它段不亮", first.getPseudoClassStates().contains(selected));
-        });
     }
 
     @Test public void theContextRingShowsTheBreakdownOnlyWhenThereIsOne() throws Exception {

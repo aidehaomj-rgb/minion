@@ -2,48 +2,31 @@ package com.minion.gui.input;
 
 import com.minion.core.agent.ExecutionMode;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
- * 指挥舱三态模式胶囊（路线图 T11）的状态规则，纯函数，可单测。
+ * 输入舱底部的两条纯规则，可单测。
  *
- * <p>胶囊只是既有状态的统一入口，不新增任何权限语义：
- * <ul>
- * <li><b>规划</b>：已用 /plan 给下一条任务武装了只读计划模式；</li>
- * <li><b>自动执行</b>：对话权限是“自动审批”或“完全授权”（本对话不再逐次确认）；</li>
- * <li><b>对话</b>：其余情况——普通模式加逐次确认。</li>
- * </ul>
+ * <p>状态文字：模式胶囊、权限下拉、模型下拉 2026-11-28 起移除，功能改由 /plan、/auto、/full、/default、
+ * /model 调用；输入框旁只留一枚只读状态，提示「设了就一直生效」的东西——已给下一条任务武装规划，
+ * 或本对话权限是自动审批 / 完全授权。不新增任何权限语义。
  */
 public final class DockModes {
-    /** 胶囊的三态 */
-    public enum Mode {
-        CHAT("对话"), PLAN("规划"), AUTO("自动执行");
-
-        public final String label;
-
-        Mode(String label) { this.label = label; }
-    }
-
     private DockModes() { }
 
-    /** 当前应高亮哪一段：规划优先（它是用户刚下的明确指令），其次看对话权限 */
-    public static Mode of(ExecutionMode armed, String permission) {
-        if (armed == ExecutionMode.PLAN) return Mode.PLAN;
-        if ("auto".equals(permission) || "full".equals(permission)) return Mode.AUTO;
-        return Mode.CHAT;
+    /** 输入舱只读状态的文字；返回 null 表示不显示。
+     *  任务运行中不显示「规划中」：武装的模式已被本条任务用掉（或刚开始用），这时显示会误导。 */
+    public static String statusText(boolean running, ExecutionMode armed, String permission) {
+        return statusText(running ? null : armed, permission);
     }
 
-    /** 点了当前已高亮的那一段：什么都不做 */
-    public static boolean isNoop(Mode current, Mode clicked) { return current == clicked; }
-
-    /** 点“对话”或“自动执行”时，已武装的规划模式要不要取消；目标/审查等其它模式不动 */
-    public static boolean leavesPlan(Mode clicked, ExecutionMode armed) {
-        return clicked != Mode.PLAN && armed == ExecutionMode.PLAN;
-    }
-
-    /** 点某一段之后对话权限该是什么；返回 null 表示不改（“完全授权”只来自权限菜单，胶囊不会悄悄降级它） */
-    public static String permissionFor(Mode clicked, String permission) {
-        if (clicked == Mode.AUTO) return "auto".equals(permission) || "full".equals(permission) ? null : "auto";
-        if (clicked == Mode.CHAT) return "default".equals(permission) ? null : "default";
-        return null;
+    private static String statusText(ExecutionMode armed, String permission) {
+        List<String> states = new ArrayList<String>();
+        if (armed == ExecutionMode.PLAN) states.add("规划中");
+        if ("auto".equals(permission)) states.add("自动审批");
+        else if ("full".equals(permission)) states.add("完全授权");
+        return states.isEmpty() ? null : String.join(" · ", states);
     }
 
     /** 输入舱宽度规则（纯函数）：flow 下与阅读列同宽（上限 0 表示铺满），classic 保持原来的黄金比例规则 */

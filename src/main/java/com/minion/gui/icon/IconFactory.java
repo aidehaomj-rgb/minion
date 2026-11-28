@@ -74,9 +74,6 @@ public final class IconFactory {
     /** description（文件文档：文件浏览） */
     public static final String FILE_DOC_PATH = "M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z";
 
-    /** shield（盾牌：对话权限级别） */
-    public static final String SHIELD_PATH = "M12 2L4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z";
-
     // ---- 工厂方法（样式类在 theme.css 定义颜色） ----
 
     private static SVGPath create(String path, String styleClass) {
@@ -111,7 +108,6 @@ public final class IconFactory {
     public static SVGPath copy() { return create(COPY_PATH, "icon-copy"); }
     public static SVGPath folder() { return create(FOLDER_PATH, "icon-folder"); }
     public static SVGPath fileDoc() { return create(FILE_DOC_PATH, "icon-file"); }
-    public static SVGPath shield() { return create(SHIELD_PATH, "icon-shield"); }
 
     /** 按 24×24 viewport 缩放到目标像素（scale = px/24） */
     public static void size(SVGPath icon, double px) {

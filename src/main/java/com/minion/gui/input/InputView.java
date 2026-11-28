@@ -292,7 +292,15 @@ public class InputView extends VBox {
         HBox.setHgrow(spacer, Priority.ALWAYS);
         bottomRow.setAlignment(Pos.CENTER_LEFT);
         bottomRow.getStyleClass().add("composer-actions");
-        bottomRow.getChildren().addAll(uploadButton, contextRing, spacer, sendButton);
+        // 只读状态（规划中 / 自动审批 / 完全授权）：发送键左侧，没有这些状态时隐藏且不占位
+        dockStatusLabel.getStyleClass().add("dock-status");
+        dockStatusLabel.setTooltip(new javafx.scene.control.Tooltip("规划中：下一条任务用只读计划模式（/normal 取消）\n"
+                + "自动审批 / 完全授权：本对话不再逐次确认（/default 恢复）"));
+        dockStatusLabel.setMinWidth(0);
+        dockStatusLabel.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
+        dockStatusLabel.setVisible(false);
+        dockStatusLabel.managedProperty().bind(dockStatusLabel.visibleProperty());
+        bottomRow.getChildren().addAll(uploadButton, contextRing, dockStatusLabel, spacer, sendButton);
         planSuggestBar = new PlanSuggestBar(notice -> {
             if (current != null && manager != null) manager.restartInPlanMode(current, notice);
         });
@@ -350,22 +358,21 @@ public class InputView extends VBox {
         composerShell.getChildren().add(0, node);
     }
 
-    /** 输入框底部固定入口：放在发送箭头左侧，不受会话页签宽度影响。 */
-    public void setModelSelector(Node selector) {
-        if (selector == null) return;
-        bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
+    /** 只读状态的文字来源（主窗口注入，FX 线程取值；null / 空 = 不显示） */
+    private java.util.function.Supplier<String> dockStatus;
+    private final Label dockStatusLabel = new Label();
+
+    public void setDockStatusSource(java.util.function.Supplier<String> source) {
+        this.dockStatus = source;
+        refreshDockStatus();
     }
 
-    /** H2 对话级权限选择器：与模型选择器同排（发送键左侧），先装配者在左。 */
-    public void setPermissionSelector(Node selector) {
-        if (selector == null) return;
-        bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
-    }
-
-    /** 指挥舱的三态模式胶囊（路线图 T11）：与权限、模型选择器同排，先装配者在左。 */
-    public void setDockControl(Node selector) {
-        if (selector == null) return;
-        bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
+    /** 按真实状态刷新只读状态：命令分发后、切换会话、任务开始/结束各调一次（文字规则见 {@link DockModes#statusText}） */
+    public void refreshDockStatus() {
+        String text = dockStatus == null ? null : dockStatus.get();
+        boolean show = text != null && !text.trim().isEmpty();
+        dockStatusLabel.setText(show ? text : "");
+        dockStatusLabel.setVisible(show);
     }
 
     /** 上下文构成估算（主窗口注入）：在后台线程调用，返回进度环悬停明细；返回 null 表示这次不显示 */
@@ -829,6 +836,7 @@ public class InputView extends VBox {
                 current=h;
                 restoreDraft(h);
                 contextRing.setBreakdown(null);   // 构成明细属于上一个会话
+                refreshDockStatus();              // 规划武装与对话权限都是跟着会话走的
                 refreshContextItems(h);
                 if (ideSelectionRow.isVisible()) onIdeConnection(h, manager != null && manager.ideConnected());   // T22：桥接状态跟着当前会话
             }
@@ -916,6 +924,7 @@ public class InputView extends VBox {
         Platform.runLater(() -> {
             if (current != h||binding!=bindingGeneration.get()) return;
             this.running = h.running; // 延迟的旧回调不能覆盖当前真实运行状态。
+            refreshDockStatus();      // 规划只管下一条任务：任务一开始就该收起「规划中」
             updateButton();
             updatePrompt();
             refreshPendingGuideRow();
@@ -1198,6 +1207,7 @@ public class InputView extends VBox {
         // 带图消息不走斜杠命令分发（图片无法本地处理，照发普通消息）
         if (images.isEmpty()) {
             manager.dispatchCommand(target, text); // 斜杠命令本地分发；普通消息走 send
+            refreshDockStatus();                   // /plan、/auto 等改的是「设了就一直生效」的状态，立刻反映
             refreshPendingGuideRow();
         } else {
             manager.send(target, text, images);

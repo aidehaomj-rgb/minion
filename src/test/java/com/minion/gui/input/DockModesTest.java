@@ -5,39 +5,21 @@ import org.junit.Test;
 
 import static org.junit.Assert.*;
 
-/** 指挥舱（路线图 T11）：三态胶囊的状态规则与输入舱宽度规则，纯函数 */
+/** 输入舱底部：只读状态的文字规则与输入舱宽度规则，纯函数 */
 public class DockModesTest {
-    @Test public void theHighlightedSegmentFollowsTheRealState() {
-        assertEquals(DockModes.Mode.CHAT, DockModes.of(null, "default"));
-        assertEquals(DockModes.Mode.PLAN, DockModes.of(ExecutionMode.PLAN, "default"));
-        assertEquals("规划是用户刚下的明确指令，优先于对话权限", DockModes.Mode.PLAN, DockModes.of(ExecutionMode.PLAN, "full"));
-        assertEquals(DockModes.Mode.AUTO, DockModes.of(null, "auto"));
-        assertEquals(DockModes.Mode.AUTO, DockModes.of(null, "full"));
-        assertEquals("目标/审查模式不归胶囊管，按对话权限显示", DockModes.Mode.CHAT, DockModes.of(ExecutionMode.GOAL, "default"));
-        assertEquals(DockModes.Mode.AUTO, DockModes.of(ExecutionMode.REVIEW, "auto"));
+    @Test public void theStatusNamesOnlyWhatIsStillInEffect() {
+        assertNull("普通模式 + 逐次确认：不显示", DockModes.statusText(false, null, "default"));
+        assertEquals("规划中", DockModes.statusText(false, ExecutionMode.PLAN, "default"));
+        assertEquals("自动审批", DockModes.statusText(false, null, "auto"));
+        assertEquals("完全授权", DockModes.statusText(false, null, "full"));
+        assertEquals("两样同时成立用「 · 」连接", "规划中 · 自动审批", DockModes.statusText(false, ExecutionMode.PLAN, "auto"));
+        for (ExecutionMode mode : new ExecutionMode[]{ExecutionMode.NORMAL, ExecutionMode.GOAL, ExecutionMode.REVIEW})
+            assertNull(mode + " 不是规划：不显示", DockModes.statusText(false, mode, "default"));
     }
 
-    @Test public void clickingTheCurrentSegmentDoesNothing() {
-        assertTrue(DockModes.isNoop(DockModes.Mode.CHAT, DockModes.Mode.CHAT));
-        assertFalse(DockModes.isNoop(DockModes.Mode.CHAT, DockModes.Mode.AUTO));
-    }
-
-    @Test public void leavingPlanOnlyCancelsAnArmedPlan() {
-        assertTrue(DockModes.leavesPlan(DockModes.Mode.CHAT, ExecutionMode.PLAN));
-        assertTrue(DockModes.leavesPlan(DockModes.Mode.AUTO, ExecutionMode.PLAN));
-        assertFalse("点规划本身不取消", DockModes.leavesPlan(DockModes.Mode.PLAN, ExecutionMode.PLAN));
-        assertFalse("目标模式不动", DockModes.leavesPlan(DockModes.Mode.CHAT, ExecutionMode.GOAL));
-        assertFalse(DockModes.leavesPlan(DockModes.Mode.CHAT, null));
-    }
-
-    @Test public void permissionChangesOnlyWhenNeededAndFullIsNeverDowngradedByTheCapsule() {
-        assertEquals("auto", DockModes.permissionFor(DockModes.Mode.AUTO, "default"));
-        assertNull("已经是自动审批", DockModes.permissionFor(DockModes.Mode.AUTO, "auto"));
-        assertNull("完全授权不会被胶囊悄悄降成自动审批", DockModes.permissionFor(DockModes.Mode.AUTO, "full"));
-        assertEquals("default", DockModes.permissionFor(DockModes.Mode.CHAT, "auto"));
-        assertEquals("default", DockModes.permissionFor(DockModes.Mode.CHAT, "full"));
-        assertNull(DockModes.permissionFor(DockModes.Mode.CHAT, "default"));
-        assertNull("点规划不改权限", DockModes.permissionFor(DockModes.Mode.PLAN, "auto"));
+    @Test public void anArmedPlanIsNotShownWhileATaskIsRunning() {
+        assertNull("武装的规划已被运行中的这条任务用掉", DockModes.statusText(true, ExecutionMode.PLAN, "default"));
+        assertEquals("对话权限不受影响", "完全授权", DockModes.statusText(true, ExecutionMode.PLAN, "full"));
     }
 
     @Test public void inFlowModeTheComposerSharesTheReadingColumnWidth() {

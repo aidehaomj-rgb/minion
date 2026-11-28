@@ -596,35 +596,14 @@
 .minion-workbench .ring-part-3 { -fx-text-fill: -wb-warn; }
 .minion-workbench .ring-part-total { -fx-text-fill: -wb-muted; }
 
-/* 指挥舱三态模式胶囊（路线图 T11）：三段拼成一枚胶囊，当前段用选择色高亮 */
-.minion-workbench .dock-mode { -fx-spacing: 0; }
-.minion-workbench .dock-mode-segment {
-    -fx-background-color: -wb-elevated;
-    -fx-background-radius: 0;
-    -fx-border-color: -wb-border;
-    -fx-border-width: 1 0 1 0;
-    -fx-border-radius: 0;
-    -fx-padding: 3 10 3 10;
-    -fx-text-fill: -wb-secondary;
-    -fx-font-size: 12px;
-    -fx-cursor: hand;
+/* 输入舱只读状态（规划中 / 自动审批 / 完全授权）：发送键左侧的一枚小标签。
+   模式胶囊、权限下拉、模型下拉 2026-11-28 起改为斜杠命令（/plan、/auto、/full、/default、/model） */
+.minion-workbench .dock-status {
+    -fx-background-color: -wb-select; -fx-border-color: -wb-accent;
+    -fx-background-radius: 7; -fx-border-radius: 7; -fx-border-width: 1;
+    -fx-padding: 2 8 2 8;
+    -fx-text-fill: -wb-ink; -fx-font-size: 12px;
 }
-.minion-workbench .dock-mode-first {
-    -fx-border-width: 1 0 1 1;
-    -fx-border-radius: 14 0 0 14;
-    -fx-background-radius: 14 0 0 14;
-}
-.minion-workbench .dock-mode-last {
-    -fx-border-width: 1 1 1 0;
-    -fx-border-radius: 0 14 14 0;
-    -fx-background-radius: 0 14 14 0;
-}
-.minion-workbench .dock-mode-segment:hover { -fx-background-color: -wb-hover; -fx-text-fill: -wb-ink; }
-.minion-workbench .dock-mode-segment:selected { -fx-background-color: -wb-select; -fx-text-fill: -wb-accent-strong; }
-/* 权限盾牌按级别取色 */
-.minion-workbench .icon-shield.dock-shield-default { -fx-fill: -wb-accent; }
-.minion-workbench .icon-shield.dock-shield-auto { -fx-fill: -wb-warn; }
-.minion-workbench .icon-shield.dock-shield-full { -fx-fill: -wb-danger; }
 .minion-workbench .input-frame {
     -fx-background-color: -wb-surface; -fx-background-radius: 13; -fx-border-color: -wb-border;
     -fx-border-radius: 13; -fx-padding: 9 10 7 10;
@@ -645,18 +624,7 @@
     -fx-padding: 0 6 0 2;
     -fx-max-width: 420;
 }
-.minion-workbench .btn-upload:hover, .minion-workbench .model-picker:hover { -fx-background-color: -wb-hover; }
-.minion-workbench .model-picker {
-    -fx-background-radius: 5; -fx-background-color: transparent; -fx-border-color: transparent; -fx-padding: 0;
-}
-.minion-workbench .model-picker > .label { -fx-text-fill: -wb-secondary; -fx-font-size: 14px; -fx-padding: 3 4 3 7; }
-/* Modena 对 disabled 控件整体压 0.4 透明度会把模型名压到几乎不可读：
-   恢复不透明，用 label 颜色（muted→secondary）表达禁用即可 */
-.minion-workbench .model-picker:disabled { -fx-opacity: 1; }
-.minion-workbench .model-picker:disabled > .label { -fx-text-fill: -wb-secondary; }
-.minion-workbench .model-picker > .arrow-button { -fx-padding: 0 7 0 2; }
-.minion-workbench .model-picker > .arrow-button > .arrow { -fx-background-color: -wb-muted; }
-.minion-workbench .model-picker:disabled > .arrow-button > .arrow { -fx-background-color: -wb-muted; }
+.minion-workbench .btn-upload:hover { -fx-background-color: -wb-hover; }
 .minion-workbench .btn-send-full { -fx-background-color: -wb-accent; -fx-background-radius: 8; }
 .minion-workbench .btn-send-full:hover { -fx-background-color: -wb-accent-strong; }
 .minion-workbench .btn-send-full .icon-send { -fx-fill: -wb-on-accent; }
@@ -927,7 +895,7 @@
 .minion-workbench.theme-paper .window-action.btn-close:hover { -fx-background-color: #b42318; }
 
 .minion-workbench .workspace-top-action:focused, .minion-workbench .welcome-start:focused,
-.minion-workbench .window-action:focused, .minion-workbench .model-picker:focused,
+.minion-workbench .window-action:focused,
 .minion-workbench .history-navigation .button:focused, .minion-workbench .project-sidebar .sidebar-nav:focused,
 .minion-workbench .related-links-toggle:focused,
 .minion-workbench .project-sidebar .sidebar-icon-button:focused, .minion-workbench .project-sidebar .sidebar-more:focused,

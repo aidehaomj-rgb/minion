@@ -114,6 +114,26 @@ public class CommandDispatcher {
 
     public CommandDispatcher rewind(RewindApi api) { this.rewind = api; return this; }
 
+    /** 会话级开关（输入舱按钮 2026-11-28 起改为命令驱动）：/model 与 /auto、/full、/default 由会话管理器执行
+     *  真正的切换并返回反馈文案；分发器不认识 SessionManager，没接线时命令回「未接线」。 */
+    public interface SessionControls {
+        /** 可用模型的显示名 */
+        List<String> models();
+        /** 当前会话所用模型的显示名 */
+        String currentModel(SessionHandle h);
+        /** 把当前会话切到指定模型（显示名或服务端模型名）；返回反馈文案 */
+        String switchModel(SessionHandle h, String name);
+        /** 对话权限：default / auto / full；返回反馈文案 */
+        String setPermission(String choice);
+    }
+
+    private volatile SessionControls sessionControls;
+
+    public CommandDispatcher sessionControls(SessionControls controls) {
+        this.sessionControls = controls;
+        return this;
+    }
+
     public CommandDispatcher featureFlags(java.util.function.Supplier<com.minion.core.config.FeatureFlags> supplier) {
         this.flags = supplier;
         return this;
@@ -189,7 +209,11 @@ public class CommandDispatcher {
         // ==================== §11.2 补齐命令（v2.4 全清单） ====================
         if ("/clear".equals(cmd) || "/reset".equals(cmd) || "/new".equals(cmd) || "/清空".equals(cmd))
             return "会话清空：请通过 GUI 新建会话（/new 或 Ctrl+N）；CLI 用 minion -p（每次独立）";
-        if ("/model".equals(cmd) || "/模型".equals(cmd)) return modelText(parts);
+        if ("/model".equals(cmd) || "/模型".equals(cmd)) return modelText(h, parts);
+        // 对话级权限（只改本对话 ConfirmGate 的会话态，不落盘；deny 规则仍拒绝）。全局权限策略仍是 /permissions
+        if ("/auto".equals(cmd) || "/自动审批".equals(cmd)) return permissionText("auto");
+        if ("/full".equals(cmd) || "/完全授权".equals(cmd)) return permissionText("full");
+        if ("/default".equals(cmd) || "/逐次确认".equals(cmd)) return permissionText("default");
         if ("/effort".equals(cmd)) return "推理力度切换：请在设置窗口（模型配置）调整 model.reasoningEffort\n当前: " + (h.loop != null ? h.session.modelName : "未知");
         if ("/status".equals(cmd) || "/状态".equals(cmd)) return statusText(h);
         if ("/vim".equals(cmd)) return "Vim 模式：V68 输入框已内嵌 Emacs 快捷键子集；Vim 完整键位待 UI 切片";
@@ -324,9 +348,21 @@ public class CommandDispatcher {
 
     // ==================== §11.2 补齐命令的辅助方法 ====================
 
-    private String modelText(String[] parts) {
-        if (parts.length < 2) return "用法: /model <模型名>（当前仅提示；GUI 设置窗切换）";
-        return "模型切换请在 GUI 设置窗口操作（涉及 API Key/端点联动）\n请求模型: " + parts[1];
+    /** /model：无参列出当前与可用模型；带名切换当前会话的模型（不动全局默认；运行中被拒时原因在反馈里） */
+    private String modelText(SessionHandle h, String[] parts) {
+        SessionControls controls = sessionControls;
+        if (controls == null) return "模型切换未接线（命令分发器没有接到会话管理器）";
+        List<String> names = controls.models();
+        String available = names.isEmpty() ? "（还没有配置模型，请在设置里添加）" : String.join("、", names);
+        String name = joinTail(parts, 1).trim();
+        if (name.isEmpty())
+            return "当前模型：" + controls.currentModel(h) + "\n可用：" + available + "\n切换（只影响本会话）：/model <模型名>";
+        return controls.switchModel(h, name);
+    }
+
+    private String permissionText(String choice) {
+        SessionControls controls = sessionControls;
+        return controls == null ? "对话权限切换未接线（命令分发器没有接到会话管理器）" : controls.setPermission(choice);
     }
 
     private String statusText(SessionHandle h) {
@@ -401,11 +437,15 @@ public class CommandDispatcher {
                 + "/goal            下一条消息使用持续目标模式\n"
                 + "/review          下一条消息使用独立只读审查模式\n"
                 + "/normal          下一条消息恢复普通模式\n"
+                + "/model [模型名]  查看可用模型，或切换本会话的模型\n"
+                + "/auto            本对话自动审批（不再逐次确认）\n"
+                + "/full            本对话完全授权（高危操作直接放行）\n"
+                + "/default         本对话恢复逐次确认\n"
                 + "/task /agents    查看当前目标、断点、子Agent分工与记录\n"
                 + "/sessions [关键词]  搜索会话；/session fork|pin|archive|export\n"
                 + "/context         查看上下文组成与占用\n"
                 + "/memory [status|read]  查看项目长期记忆\n"
-                + "/permissions [模式]  查看或切换权限策略\n"
+                + "/permissions [模式]  查看或切换全局权限策略（落盘）\n"
                 + "/secrets         列出已配置密钥名称\n"
                 + "/capabilities    显示本机 Agent 能力与使用入口\n"
                 + "/tokens          显示 token 用量统计";
