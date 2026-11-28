@@ -296,7 +296,7 @@ public class InputView extends VBox {
         planSuggestBar = new PlanSuggestBar(notice -> {
             if (current != null && manager != null) manager.restartInPlanMode(current, notice);
         });
-        frame.getChildren().addAll(planSuggestBar, pendingGuideRow, composer, bottomRow);
+        frame.getChildren().addAll(planSuggestBar, buildIdeSelectionRow(), pendingGuideRow, composer, bottomRow);
 
         // 启动/未选会话：环形圈初始隐藏（bindSession(null) 与 onContextStats 无数据时均不显示，避免空白 Tooltip 颜色块）
         contextRing.setVisible(false);
@@ -582,8 +582,81 @@ public class InputView extends VBox {
             case SKILL:   return "input-chip-skill";
             case FILE:    return "input-chip-file";
             case IMAGE:   return "input-chip-image";
+            case SELECTION: return "input-chip-file";
             default:      return "input-chip-paste";
         }
+    }
+
+    // ---------------- 路线图 T22：IDE 当前选区 → 上下文胶囊（ide.bridge.enabled 默认关：整行不显示） ----------------
+    private HBox ideSelectionRow;
+    private Label ideSelectionLabel;
+    private com.minion.core.bridge.IdeBridge.Selection ideSelection;
+
+    private HBox buildIdeSelectionRow() {
+        ideSelectionLabel = new Label();
+        ideSelectionLabel.getStyleClass().add("pending-guide-label");
+        ideSelectionLabel.setMinWidth(0);
+        HBox.setHgrow(ideSelectionLabel, Priority.ALWAYS);
+        Button insert = new Button("插入");
+        insert.getStyleClass().add("btn-guide-now");
+        insert.setTooltip(new Tooltip("把 VS Code 里的这段选区作为上下文胶囊附到本次输入（选区随时在变，所以只提示、不自动附上）"));
+        insert.setOnAction(e -> insertIdeSelection());
+        Button pull = new Button("插入 IDE 选区");
+        pull.getStyleClass().add("btn-guide-cancel");
+        pull.setTooltip(new Tooltip("读取 VS Code 当前选区并作为上下文胶囊（需要 IDE 桥接已连接）"));
+        pull.setOnAction(e -> {
+            final SessionHandle h = current;
+            if (h == null || manager == null) return;
+            manager.ideSelection(h, selection -> Platform.runLater(() -> { showIdeSelection(h, selection); insertIdeSelection(); }));
+        });
+        ideSelectionRow = new HBox(8, ideSelectionLabel, insert, pull);
+        ideSelectionRow.getStyleClass().add("pending-guide-row");
+        ideSelectionRow.setAlignment(Pos.CENTER_LEFT);
+        ideSelectionRow.setVisible(false);
+        ideSelectionRow.setManaged(false);
+        return ideSelectionRow;
+    }
+
+    /** 悬停文字（纯函数，可单测） */
+    static String ideSelectionText(com.minion.core.bridge.IdeBridge.Selection s) {
+        if (s == null || s.file.isEmpty()) return "IDE 当前没有选区";
+        String name = s.file.replace('\\', '/');
+        name = name.substring(name.lastIndexOf('/') + 1);
+        return s.startLine == s.endLine ? "IDE 当前选区：" + name + " 第 " + s.startLine + " 行" + (s.text.isEmpty() ? "" : " · " + s.text.length() + " 字符")
+                : "IDE 当前选区：" + name + " 第 " + s.startLine + "–" + s.endLine + " 行 · " + s.text.length() + " 字符";
+    }
+
+    private void showIdeSelection(SessionHandle h, com.minion.core.bridge.IdeBridge.Selection selection) {
+        if (h != current || selection == null || selection.isEmpty()) return;
+        ideSelection = selection;
+        ideSelectionLabel.setText(ideSelectionText(selection));
+        ideSelectionRow.setVisible(true);
+        ideSelectionRow.setManaged(true);
+    }
+
+    private void insertIdeSelection() {
+        com.minion.core.bridge.IdeBridge.Selection s = ideSelection;
+        if (s == null || s.file.isEmpty()) return;
+        addChip(InputChip.selectionChip(s.file, s.startLine, s.endLine, s.text));
+        ideSelection = null;
+        ideSelectionRow.setVisible(false);
+        ideSelectionRow.setManaged(false);
+        focusInput();
+    }
+
+    /** IDE 推送来的当前选区（MainWindow 转发，已在 FX 线程）；桥接关着就不打扰 */
+    public void onIdeSelection(SessionHandle h, com.minion.core.bridge.IdeBridge.Selection selection) {
+        if (manager == null || !manager.ideBridgeEnabled()) return;
+        showIdeSelection(h, selection);
+    }
+
+    /** IDE 桥接连上 / 断开（MainWindow 转发，已在 FX 线程）：连上就露出一行（可主动取选区），断开就收起 */
+    public void onIdeConnection(SessionHandle h, boolean connected) {
+        boolean show = connected && manager != null && manager.ideBridgeEnabled();
+        ideSelectionRow.setVisible(show);
+        ideSelectionRow.setManaged(show);
+        if (show && ideSelection == null) ideSelectionLabel.setText("IDE 已联动：在 VS Code 里选中代码后可以插入为上下文");
+        if (!show) ideSelection = null;
     }
 
     /** 纯静态判定（可脱离 JavaFX 单测）：运行/提问挂起/有内容 → 按钮模式。
@@ -757,6 +830,7 @@ public class InputView extends VBox {
                 restoreDraft(h);
                 contextRing.setBreakdown(null);   // 构成明细属于上一个会话
                 refreshContextItems(h);
+                if (ideSelectionRow.isVisible()) onIdeConnection(h, manager != null && manager.ideConnected());   // T22：桥接状态跟着当前会话
             }
             appliedBinding=binding;
             running = h != null && h.running;

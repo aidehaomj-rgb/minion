@@ -491,6 +491,14 @@ public class MainWindow {
                 // 路线图 T17：固定 / 取消固定 / 折叠之后刷新上下文浮层里的两行
                 if (inputView != null) Platform.runLater(() -> inputView.onContextItems(h));
             }
+            @Override public void onIdeConnectionChanged(boolean connected, String ideName) {
+                // 路线图 T22：桥接线程上的回调，切回 FX 线程再碰界面
+                Platform.runLater(() -> { updateIdeLight(); if (inputView != null) inputView.onIdeConnection(manager.currentSession(), connected); });
+            }
+            @Override public void onIdeSelectionChanged(com.minion.core.bridge.IdeBridge.Selection selection) {
+                // 路线图 T22：IDE 推送来的当前选区 → 输入舱上方的被动提示（点“插入”才进输入舱）
+                if (inputView != null) Platform.runLater(() -> inputView.onIdeSelection(manager.currentSession(), selection));
+            }
             @Override public void onArtifactCreated(SessionHandle h, String path) {
                 Platform.runLater(() -> {
                     if (chatView != null && com.minion.gui.artifact.ArtifactSelection.sameOwner(chatView.handle(),manager.currentSession(),h)&&!h.deleted) {
@@ -553,7 +561,8 @@ public class MainWindow {
                         return;
                     }
                     chatView = TranscriptView.forSession(h, MinionApp.config());
-                    chatView.setFileLinkHandler(href->{if(manager.currentSession()==h)fileLinks.open(sessionFileLink(h,href));},
+                    // 路线图 T22：对话里“路径:行号”的链接，IDE 已连接时直接在 VS Code 里跳到那一行；否则照旧用系统默认程序打开
+                    chatView.setFileLinkHandler(href->{if(manager.currentSession()==h)openFileLink(h,href);},
                             href->fileLinks.menu(sessionFileLink(h,href),path->openArtifactPreview(h,path.toString())));
                     chatView.setOpenArtifactArchive(() -> {
                         if(manager.currentSession()!=h || h.deleted) return;
@@ -916,7 +925,36 @@ public class MainWindow {
         }));
         badgeTimer.setCycleCount(javafx.animation.Timeline.INDEFINITE);
         return TitleBar.unified(stage, this::confirmClose, sidebarToggle, workspaceCrumb, sessionTabs,
-                paletteTrigger(), taskButton, workspaceButton);
+                paletteTrigger(), ideLight(), taskButton, workspaceButton);
+    }
+
+    private javafx.scene.shape.Circle ideDot;
+    private final Tooltip ideTip = new Tooltip();
+
+    /** 路线图 T22：顶栏的 IDE 联动状态灯——已连接绿、监听中未连接灰；点击：未启动就 /ide start，否则 /ide status。
+     *  ide.bridge.enabled 关着且没在监听时整个不显示（默认关，零变化）。 */
+    private javafx.scene.shape.Circle ideLight() {
+        ideDot = new javafx.scene.shape.Circle(4);
+        ideDot.getStyleClass().add("ide-light");
+        Tooltip.install(ideDot, ideTip);
+        ideDot.setOnMouseClicked(e -> {
+            SessionHandle h = manager.currentSession();
+            if (h == null || h.deleted) return;
+            h.controller.onUserMessage(manager.ideConnected() ? "/ide status" : "/ide start");
+            h.controller.onSystem(manager.ideCommand(h, new String[] {"/ide", manager.ideConnected() ? "status" : "start"}));
+        });
+        updateIdeLight();
+        return ideDot;
+    }
+
+    private void updateIdeLight() {
+        if (ideDot == null) return;
+        boolean enabled = manager.ideBridgeEnabled(), connected = manager.ideConnected();
+        ideDot.setVisible(enabled || connected);
+        ideDot.setManaged(enabled || connected);
+        ideDot.setFill(javafx.scene.paint.Color.web(connected ? "#22A06B" : "#7A8B99"));
+        ideTip.setText(connected ? "IDE 已联动：" + manager.ideClientName() + "（点击查看状态）"
+                : "IDE 桥接监听中，VS Code 尚未连接（点击查看状态；在 VS Code 里执行 Minion IDE Bridge: Connect）");
     }
 
     /** 一体顶栏里的页签区：紧凑样式、占满中间区（搜索框与开关才靠右）、没有页签时整块让位（经典界面是整行页签栏隐藏） */
@@ -1294,6 +1332,18 @@ public class MainWindow {
     private String sessionFileLink(SessionHandle h,String href) {
         try{return com.minion.gui.artifact.LocalFileLinks.resolve(href,fileLinkBase(h)).toUri().toASCIIString();}
         catch(Exception invalidOrWeb){return href;}
+    }
+    private static final java.util.regex.Pattern LINE_ANCHOR = java.util.regex.Pattern.compile("#L(\\d+)(?::\\d+)?$");
+    /** 点文件链接：带“#L行号”且 IDE 已连接 → 在 VS Code 里定位到那一行；其余照旧 */
+    private void openFileLink(SessionHandle h, String href) {
+        java.util.regex.Matcher at = LINE_ANCHOR.matcher(href == null ? "" : href.trim());
+        if (at.find() && manager.ideConnected()) {
+            try {
+                manager.ideOpenFile(h, com.minion.gui.artifact.LocalFileLinks.resolve(href.substring(0, at.start()), fileLinkBase(h)), Integer.parseInt(at.group(1)));
+                return;
+            } catch (Exception notALocalFile) { /* 退回普通打开 */ }
+        }
+        fileLinks.open(sessionFileLink(h, href));
     }
     private void fileLinkError(String message) {
         Alert alert=new Alert(Alert.AlertType.INFORMATION,message,ButtonType.OK);

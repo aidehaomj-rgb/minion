@@ -36,6 +36,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Markdown → 块结构（纯函数，不依赖 JavaFX，可单测）。
@@ -99,6 +101,11 @@ public class MarkdownRenderer {
 
         public Block(Type type) { this.type = type; }
     }
+
+    /** 路线图 T22：裸文本里的“路径:行号[:列]”。路径必须带扩展名（所以 10:30 这样的时间不算），
+     *  前面不能是单词字符或路径分隔符（所以网址里的 host:port 不算）。组：1 路径，2 行，3 列（可省）。 */
+    static final Pattern LOCATION = Pattern.compile(
+            "(?<![\\w/\\\\.:-])((?:[A-Za-z]:[\\\\/](?:[\\w\\-.]+[\\\\/])*)?(?:[\\w\\-.]+[\\\\/])*[\\w\\-.]+\\.[A-Za-z]{1,6}):(\\d{1,6})(?::(\\d{1,5}))?(?![\\w.:])");
 
     /** 解析 Markdown → 块列表（空/空白文本 → 空列表） */
     public static List<Block> parse(String md) {
@@ -301,7 +308,21 @@ public class MarkdownRenderer {
             if (spans.size() == before) spans.add(new Span(target, style, target));
         } else if (node instanceof Text) {
             String t = ((Text) node).getChars().toString();
-            if (!t.isEmpty()) spans.add(new Span(t, style, href));
+            if (href != null || !LOCATION.matcher(t).find()) {
+                if (!t.isEmpty()) spans.add(new Span(t, style, href));
+                return;
+            }
+            // 路线图 T22：裸文本里的“路径:行号”（如 AgentLoop.java:120、src/a.py:31:5）链接化，
+            // href 用“路径#L行号”——LocalFileLinks.resolve 认得这个锚点，IDE 已连接时直接跳到那一行
+            Matcher m = LOCATION.matcher(t);
+            int at = 0;
+            while (m.find()) {
+                if (m.start() > at) spans.add(new Span(t.substring(at, m.start()), style, null));
+                String column = m.group(3);
+                spans.add(new Span(m.group(), style, m.group(1) + "#L" + m.group(2) + (column == null ? "" : ":" + column)));
+                at = m.end();
+            }
+            if (at < t.length()) spans.add(new Span(t.substring(at), style, null));
         } else if (node instanceof Code) {
             String t = stripCodeMarks(((Code) node).getChars().toString());
             if (!t.isEmpty()) spans.add(new Span(t, style + "code", href));

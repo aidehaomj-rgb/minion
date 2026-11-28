@@ -344,12 +344,45 @@ function activate(context) {
     }
   }, 5000);
   context.subscriptions.push({ dispose: () => { if (pollTimer) clearInterval(pollTimer); } });
+  // T22: push the current selection (400ms debounce, text capped at 6000 chars).
+  // Minion only handles these frames on a connection that finished the handshake.
+  context.subscriptions.push(
+    vscode.window.onDidChangeTextEditorSelection(scheduleSelectionPush)
+  );
+}
+
+let selectionTimer = null;
+
+function scheduleSelectionPush() {
+  if (selectionTimer) clearTimeout(selectionTimer);
+  selectionTimer = setTimeout(pushSelection, 400);
+}
+
+function pushSelection() {
+  selectionTimer = null;
+  if (!socket || socket.destroyed || !connectedPort) return;
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.selection.isEmpty) return;
+  const sel = editor.selection;
+  sendFrame({
+    type: 'selection',
+    file: editor.document.uri.fsPath,
+    startLine: sel.start.line + 1,
+    startColumn: sel.start.character + 1,
+    endLine: sel.end.line + 1,
+    endColumn: sel.end.character + 1,
+    text: editor.document.getText(sel).slice(0, 6000)
+  });
 }
 
 function deactivate() {
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
+  }
+  if (selectionTimer) {
+    clearTimeout(selectionTimer);
+    selectionTimer = null;
   }
   disconnect();
   diffStore.clear();

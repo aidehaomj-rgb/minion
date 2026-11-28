@@ -5,6 +5,7 @@
 - **零外部依赖**：仅使用 Node.js 16 内置 `net` / `fs` / `path` / `os` / `crypto` 与 VS Code Extension API（`engines.vscode: ^1.60.0`）。
 - **安全边界**：仅连接 `127.0.0.1`，通过 `~/.minion/ide/minion-ide-<port>.lock` 自动发现同工作区 Minion 实例，握手校验随机令牌 + 工作区 realpath + `extension.js` SHA-256 指纹（`ProjectTrustStore`）。
 - **支持能力**：获取当前选区（`get_selection`）、打开工作区内文件并跳转行号（`open_file`）、只读 Diff 预览（`open_diff`）、读取诊断信息（`get_diagnostics`）、工具执行弹窗确认（`can_use_tool`，fail-closed）。
+- **选区推送**（Minion 2026-11-28 起）：选区变化 400 毫秒后推送 `{type:"selection", file, startLine, startColumn, endLine, endColumn, text}`（正文截到 6000 字符），Minion 输入舱上方出现「插入」提示，点一下才作为上下文胶囊附上。**本文件改动后 `extension.js` 指纹变了，需要重新打包 VSIX 并在 Minion 里重新批准一次插件。**
 
 ## 离线打包 VSIX（无需 npm / 外网）
 

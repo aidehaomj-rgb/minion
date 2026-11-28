@@ -6,11 +6,14 @@ import java.util.List;
  *  纯模型 + 纯静态逻辑（compose/阈值/类型映射），可脱离 JavaFX 单测。 */
 public final class InputChip {
 
-    /** 块类型：COMMAND 斜杠命令 / SKILL 技能 / FILE 文件 / PASTE 粘贴长文本 / IMAGE 图片 */
-    public enum Type { COMMAND, SKILL, FILE, PASTE, IMAGE }
+    /** 块类型：COMMAND 斜杠命令 / SKILL 技能 / FILE 文件 / PASTE 粘贴长文本 / IMAGE 图片 / SELECTION IDE 当前选区（路线图 T22） */
+    public enum Type { COMMAND, SKILL, FILE, PASTE, IMAGE, SELECTION }
 
     /** 粘贴变块阈值（字符数，含换行）：长度大于阈值才变块，否则走原生粘贴 */
     public static final int PASTE_CHIP_THRESHOLD = 1000;
+
+    /** IDE 选区正文上限：选区是用户随手选的，太长就该用 @文件 */
+    public static final int SELECTION_MAX_CHARS = 6000;
 
     public final Type type;
     /** 发送用的完整文本（命令/路径/粘贴全文） */
@@ -50,6 +53,17 @@ public final class InputChip {
     /** 上传的非图片附件：content 为已在本地安全提取并包裹的文本，不包含原始二进制。 */
     public static InputChip attachmentChip(String content, String name) {
         return new InputChip(Type.FILE, content, "文件：" + name, null);
+    }
+
+    /** IDE 当前选区（路线图 T22）：发送时展开为带“文件:起止行”的代码块，模型据此知道这段代码在哪。
+     *  选区为空（只有光标）时也保留文件与行号，正文留空。 */
+    public static InputChip selectionChip(String file, int startLine, int endLine, String text) {
+        String body = text == null ? "" : text.length() > SELECTION_MAX_CHARS ? text.substring(0, SELECTION_MAX_CHARS) : text;
+        String name = file == null ? "" : file.replace('\\', '/');
+        name = name.substring(name.lastIndexOf('/') + 1);
+        String lines = startLine == endLine ? "第 " + startLine + " 行" : "第 " + startLine + "–" + endLine + " 行";
+        return new InputChip(Type.SELECTION, "```" + file.replace('\\', '/') + ":" + startLine + "-" + endLine + "\n" + body + "\n```",
+                "IDE 选区：" + name + " " + lines, null);
     }
 
     /** 弹层模式 → 块类型（NONE 不进确认路径，兜底 COMMAND） */

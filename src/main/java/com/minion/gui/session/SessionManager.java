@@ -122,6 +122,9 @@ public class SessionManager {
         default void onIntentGuardSuggested(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) { }
         /** 路线图 T17：已固定的文件或可折叠的工具输出变了（固定 / 取消固定 / 折叠之后） */
         default void onContextItemsChanged(SessionHandle h) { }
+        /** 路线图 T22：IDE 桥接连上 / 断开（桥接线程上回调），以及 IDE 推送来的当前选区 */
+        default void onIdeConnectionChanged(boolean connected, String ideName) { }
+        default void onIdeSelectionChanged(com.minion.core.bridge.IdeBridge.Selection selection) { }
         /** 会话被删除（deleteSession / deleteWorkspace 均通知，含非当前空间）：UI 清理页签与缓存 */
         default void onSessionDeleted(SessionHandle h) { }
         default void onSessionQueueChanged(SessionHandle h) { }
@@ -402,6 +405,7 @@ public class SessionManager {
         for (Listener l : listeners) l.onSessionActivated(h);
     }
     private void notifyWorkspaceChanged() {
+        autoStartIdeBridge();   // 路线图 T22：开启后打开工作区即监听
         for (Listener l : listeners) l.onWorkspaceChanged();
     }
     private void notifyError(String msg) {
@@ -2774,6 +2778,7 @@ public class SessionManager {
                         == ConfirmUi.Decision.APPROVE;
         com.minion.core.bridge.IdeBridge created = new com.minion.core.bridge.IdeBridge(
                 wsPath, com.minion.core.bridge.IdeBridge.defaultLockDir(), trustStore, approver).start();
+        created.addListener(ideEvents);   // 路线图 T22：连接状态与选区推送给界面监听者
         com.minion.core.bridge.IdeBridge raced = ideBridges.putIfAbsent(wsKey, created);
         if (raced != null && raced.isRunning()) {
             created.close();
@@ -2782,6 +2787,78 @@ public class SessionManager {
         ideBridges.put(wsKey, created);
         return created;
     }
+
+    /** 当前工作区的 IDE 桥接是否已连上 VS Code（路线图 T22，顶栏状态灯用）。 */
+    public boolean ideConnected() {
+        com.minion.core.bridge.IdeBridge bridge = currentIdeBridge();
+        return bridge != null && bridge.isConnected();
+    }
+
+    public boolean ideBridgeEnabled() { return config.ideBridgeEnabled(); }
+
+    /** 取 IDE 当前选区（最多等 5 秒，放会话线程；拿不到时回调 null）。 */
+    public void ideSelection(final SessionHandle h, final java.util.function.Consumer<com.minion.core.bridge.IdeBridge.Selection> done) {
+        final com.minion.core.bridge.IdeBridge bridge = currentIdeBridge();
+        if (h == null || bridge == null || !bridge.isConnected()) { done.accept(null); return; }
+        h.pool.execute(new Runnable() {
+            @Override public void run() {
+                try { done.accept(bridge.getSelection()); }
+                catch (Exception unavailable) { done.accept(null); }
+            }
+        });
+    }
+
+    /** 在 VS Code 里打开工作区内的文件并定位到某一行（路线图 T22：点对话里的“路径:行号”）。 */
+    public void ideOpenFile(final SessionHandle h, final Path file, final int line) {
+        final com.minion.core.bridge.IdeBridge bridge = currentIdeBridge();
+        if (h == null || bridge == null || !bridge.isConnected() || file == null) return;
+        h.pool.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    bridge.openFile(file, Math.max(1, line), 1);
+                    h.controller.onSystem("已在 VS Code 打开 " + file.getFileName() + " 第 " + Math.max(1, line) + " 行");
+                } catch (Exception failed) {
+                    h.controller.onSystem("VS Code 打开失败（" + failed.getMessage() + "），可点“打开文件”用系统默认程序打开");
+                }
+            }
+        });
+    }
+
+    public String ideClientName() {
+        com.minion.core.bridge.IdeBridge bridge = currentIdeBridge();
+        return bridge != null && bridge.isConnected() && bridge.connectedClient() != null ? bridge.connectedClient().ideName : "";
+    }
+
+    private com.minion.core.bridge.IdeBridge currentIdeBridge() {
+        Path dir = currentWorkspacePath();
+        return dir == null ? null : ideBridges.get(ideBridgeKey(dir));
+    }
+
+    /** ide.bridge.enabled=true 时打开工作区即自动监听（以前要手动 /ide start，状态灯永远是灰的）；默认关，零行为变化。 */
+    public void autoStartIdeBridge() {
+        if (!config.ideBridgeEnabled()) return;
+        try {
+            Path dir = currentWorkspacePath();
+            if (dir != null) ensureIdeBridge(dir, ideBridgeKey(dir));
+        } catch (Exception unavailable) {
+            DiagnosticLog.warn("ide", "IDE 桥接自动启动失败（可 /ide start 重试）: " + unavailable.getMessage());
+        }
+    }
+
+    private Path currentWorkspacePath() {
+        WorkspaceCtx ctx = ctxByName.get(currentWorkspaceName);
+        return ctx == null ? null : Paths.get(ctx.workspace.workDir());
+    }
+
+    /** 把桥接线程上的事件转给界面监听者（它们自己切回 FX 线程）。 */
+    private final com.minion.core.bridge.IdeBridge.Listener ideEvents = new com.minion.core.bridge.IdeBridge.Listener() {
+        @Override public void connectionChanged(boolean connected, com.minion.core.bridge.IdeBridge.ClientInfo client) {
+            for (Listener l : listeners) l.onIdeConnectionChanged(connected, client == null ? "" : client.ideName);
+        }
+        @Override public void selectionChanged(com.minion.core.bridge.IdeBridge.Selection selection) {
+            for (Listener l : listeners) l.onIdeSelectionChanged(selection);
+        }
+    };
 
     public void shutdown() {
         // 关闭后保留这个已关闭的实例，不要置空：下面才会中断各会话，会话线程收尾时的

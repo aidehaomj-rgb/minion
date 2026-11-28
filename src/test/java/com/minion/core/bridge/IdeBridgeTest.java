@@ -137,6 +137,60 @@ public class IdeBridgeTest {
         }
     }
 
+    /** 路线图 T22：握手 / 断开通知监听者；IDE 推来的 selection 帧转给监听者，残缺的与未知帧照旧丢弃。 */
+    @Test
+    public void selectionPushesAndConnectionChangesReachListeners() throws Exception {
+        Path root = tmp.getRoot().toPath();
+        Path ws = Files.createDirectories(root.resolve("ws"));
+        List<Boolean> states = new CopyOnWriteArrayList<Boolean>();
+        List<IdeBridge.Selection> selections = new CopyOnWriteArrayList<IdeBridge.Selection>();
+        CountDownLatch got = new CountDownLatch(1);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (IdeBridge bridge = new IdeBridge(ws, root.resolve("locks"), null, null).start()) {
+            bridge.addListener(new IdeBridge.Listener() {
+                @Override public void connectionChanged(boolean connected, IdeBridge.ClientInfo client) { states.add(connected); }
+                @Override public void selectionChanged(IdeBridge.Selection selection) { selections.add(selection); got.countDown(); }
+            });
+            Future<?> client = pool.submit(() -> {
+                try (Socket sock = new Socket("127.0.0.1", bridge.port())) {
+                    BufferedReader in = readerOf(sock);
+                    OutputStream out = sock.getOutputStream();
+                    writeFrame(out, helloFrame(IdeBridge.PROTOCOL_VERSION, bridge.token(), ws.toString(), "hash-ok"));
+                    readFrame(in);
+                    JsonObject push = new JsonObject();
+                    push.addProperty("type", "selection");
+                    push.addProperty("file", ws.resolve("Main.java").toString());
+                    push.addProperty("startLine", 10);
+                    push.addProperty("startColumn", 1);
+                    push.addProperty("endLine", 24);
+                    push.addProperty("endColumn", 5);
+                    push.addProperty("text", "class Main");
+                    writeFrame(out, push);
+                    JsonObject partial = new JsonObject();
+                    partial.addProperty("type", "selection");      // 没有 file：不是一条可用的选区
+                    writeFrame(out, partial);
+                    JsonObject unknown = new JsonObject();
+                    unknown.addProperty("type", "whatever");
+                    writeFrame(out, unknown);
+                    assertTrue(got.await(10, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            client.get(20, TimeUnit.SECONDS);
+            assertEquals("握手成功先通知一次 true", Boolean.TRUE, states.get(0));
+            assertEquals(1, selections.size());
+            assertEquals("class Main", selections.get(0).text);
+            assertEquals(10, selections.get(0).startLine);
+            assertEquals(24, selections.get(0).endLine);
+            waitUntil(() -> !bridge.isConnected(), 10000);
+            assertTrue("断开后通知 false", states.contains(false));
+            assertNull(IdeBridge.parseSelection(new JsonObject()));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     @Test
     public void bidirectionalOperationsAndPathGuardAndFailClosed() throws Exception {
         Path root = tmp.getRoot().toPath();

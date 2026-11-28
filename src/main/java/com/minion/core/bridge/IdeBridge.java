@@ -188,6 +188,45 @@ public final class IdeBridge implements Closeable {
     private volatile String lastError = "";
     private volatile String startedAt = "";
 
+    /** 路线图 T22：连接状态与选区推送的监听者。回调都在桥接线程上，界面要自己切回 FX 线程；
+     *  没有监听者时行为与改动前完全一致。 */
+    public interface Listener {
+        /** 握手成功（connected=true）或断开（false）之后 */
+        default void connectionChanged(boolean connected, ClientInfo client) { }
+        /** IDE 推送来的当前选区（插件在选区变化时发 {type:"selection", file, startLine, …, text}） */
+        default void selectionChanged(Selection selection) { }
+    }
+
+    private final java.util.concurrent.CopyOnWriteArrayList<Listener> listeners =
+            new java.util.concurrent.CopyOnWriteArrayList<Listener>();
+
+    public void addListener(Listener listener) { if (listener != null) listeners.add(listener); }
+    public void removeListener(Listener listener) { listeners.remove(listener); }
+
+    private void notifyConnectionChanged() {
+        boolean up = isConnected();
+        ClientInfo client = connectedClient;
+        for (Listener listener : listeners)
+            try { listener.connectionChanged(up, client); }
+            catch (RuntimeException ignored) { /* 监听者出错不能拖垮桥接线程 */ }
+    }
+
+    /** 推送帧里的选区；缺字段或字段类型不对时返回 null（正文截到 6000 字符）。 */
+    static Selection parseSelection(JsonObject frame) {
+        try {
+            if (!frame.has("file") || frame.get("file").isJsonNull()) return null;
+            return new Selection(frame.get("file").getAsString(), Math.max(1, frame.get("startLine").getAsInt()),
+                    Math.max(1, frame.get("startColumn").getAsInt()), Math.max(1, frame.get("endLine").getAsInt()),
+                    Math.max(1, frame.get("endColumn").getAsInt()), clip(frame.has("text") ? frame.get("text").getAsString() : "", 6000));
+        } catch (RuntimeException malformed) {
+            return null;
+        }
+    }
+
+    private static String clip(String text, int max) {
+        return text == null ? "" : text.length() > max ? text.substring(0, max) : text;
+    }
+
     public IdeBridge(Path workspace) throws IOException {
         this(workspace, defaultLockDir(), null, null);
     }
@@ -520,6 +559,7 @@ public final class IdeBridge implements Closeable {
             activeConnection = conn;
             connectedClient = info;
             lastError = "";
+            notifyConnectionChanged();
 
             JsonObject ack = new JsonObject();
             ack.addProperty("type", "hello_ack");
@@ -540,6 +580,7 @@ public final class IdeBridge implements Closeable {
                     activeConnection = null;
                     connectedClient = null;
                     failAllPending("IDE bridge disconnected");
+                    notifyConnectionChanged();
                 }
             } else {
                 quietClose(sock);
@@ -581,6 +622,12 @@ public final class IdeBridge implements Closeable {
                 pong.addProperty("type", "pong");
                 if (!inboundId.isEmpty()) pong.addProperty("id", inboundId);
                 conn.sendFrame(pong);
+            } else if ("selection".equals(type)) {   // 路线图 T22：选区推送；只来自已通过握手的那条连接
+                Selection selection = parseSelection(frame);
+                if (selection != null)
+                    for (Listener listener : listeners)
+                        try { listener.selectionChanged(selection); }
+                        catch (RuntimeException ignored) { }
             }
         }
     }
