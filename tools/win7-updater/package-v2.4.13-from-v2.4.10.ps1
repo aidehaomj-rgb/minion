@@ -133,7 +133,8 @@ public final class MinionSmallUpdate {
         boolean replaced = false;
         try {
             JarPatchApplier.main(new String[] {jar.toString(),
-                    payload.resolve("entries-patch.zip").toString(), staged.toString()});
+                    payload.resolve("entries-patch.zip").toString(), staged.toString(),
+                    payload.resolve("v2413-entries.tsv").toString()});
             verifyExact(staged, target);
             if (!before.equals(hash(jar))) throw new IOException("Installed JAR changed during update.");
             move(staged, jar);
@@ -249,9 +250,7 @@ if ($LASTEXITCODE -ne 0) { throw "Target manifest generation failed." }
 
 $BaseManifest = ManifestMap $BaseManifestPath
 $TargetManifest = ManifestMap $TargetManifestPath
-foreach ($name in $BaseManifest.Keys) {
-    if (-not $TargetManifest.ContainsKey($name)) { throw "Target JAR removes an entry; unsupported small update: $name" }
-}
+$RemovedCount = @($BaseManifest.Keys | Where-Object { -not $TargetManifest.ContainsKey($_) }).Count
 $Changed = New-Object 'System.Collections.Generic.List[string]'
 foreach ($name in $TargetManifest.Keys) {
     if (-not $BaseManifest.ContainsKey($name) -or $BaseManifest[$name] -ne $TargetManifest[$name]) {
@@ -396,6 +395,7 @@ $Info = [ordered]@{
     baseJarSha256 = (Sha256 $BaseJar)
     targetJarSha256 = (Sha256 $TargetJar)
     changedEntries = $Changed.Count
+    removedEntries = $RemovedCount
     sourceRestriction = "exact minion 2.4.10 entry manifest"
 }
 [IO.File]::WriteAllText((Join-Path $PackageDir "更新信息.json"),

@@ -2,9 +2,14 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.jar.Manifest;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -16,8 +21,8 @@ public final class JarPatchApplier {
     private static final int BUFFER_SIZE = 32768;
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 3) {
-            System.err.println("Usage: JarPatchApplier <source.jar> <patch.zip> <output.jar>");
+        if (args.length != 3 && args.length != 4) {
+            System.err.println("Usage: JarPatchApplier <source.jar> <patch.zip> <output.jar> [target-manifest.tsv]");
             System.exit(2);
         }
         File source = new File(args[0]);
@@ -29,6 +34,15 @@ public final class JarPatchApplier {
         }
 
         Map<String, byte[]> replacements = readPatch(patch);
+        Set<String> allowed = null;
+        if (args.length == 4) {
+            allowed = new HashSet<String>();
+            for (String line : Files.readAllLines(Paths.get(args[3]), StandardCharsets.UTF_8)) {
+                if (line.length() < 66 || line.charAt(64) != '\t')
+                    throw new IllegalArgumentException("Invalid target manifest line.");
+                allowed.add(line.substring(65));
+            }
+        }
         ZipFile input = new ZipFile(source);
         ZipOutputStream out = new ZipOutputStream(new FileOutputStream(output));
         byte[] buffer = new byte[BUFFER_SIZE];
@@ -36,6 +50,7 @@ public final class JarPatchApplier {
             Enumeration<? extends ZipEntry> entries = input.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry old = entries.nextElement();
+                if (allowed != null && !old.isDirectory() && !allowed.contains(old.getName())) continue;
                 if (replacements.containsKey(old.getName())) continue;
                 ZipEntry copy = new ZipEntry(old.getName());
                 copy.setTime(old.getTime());
