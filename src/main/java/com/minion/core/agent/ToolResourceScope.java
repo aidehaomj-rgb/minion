@@ -25,9 +25,13 @@ public final class ToolResourceScope {
     public static ToolResourceScope resolve(String name, JsonObject args, Workspace workspace) {
         List<String> raw = new ArrayList<String>();
         try {
-            if (Arrays.asList("Read", "ViewImage", "Write", "Edit").contains(name)) {
+            if (Arrays.asList("Read", "ViewImage", "Write", "Edit", "MultiEdit").contains(name)) {
                 if (args.has("paths")) return unknown();
                 required(raw, args, "path");
+            } else if ("ApplyPatch".equals(name)) {
+                List<String> targets = com.minion.core.tools.ApplyPatchTool.targetPaths(text(args, "patch"));
+                if (targets.isEmpty()) return unknown();
+                raw.addAll(targets);
             } else if ("Excel".equals(name)) {
                 String action = text(args, "action").toLowerCase(Locale.ROOT);
                 // pandas filter expressions are code, not a bounded resource declaration.

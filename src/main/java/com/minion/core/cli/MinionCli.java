@@ -57,7 +57,7 @@ public final class MinionCli {
         for (String a : argv) {
             if (a.equals("-p") || a.equals("--print") || a.startsWith("--output-format")
                     || a.startsWith("--input-format")
-                    || a.equals("doctor") || a.equals("--version") || a.equals("-v"))
+                    || a.equals("eval") || a.equals("doctor") || a.equals("--version") || a.equals("-v"))
                 return true;
         }
         return false;

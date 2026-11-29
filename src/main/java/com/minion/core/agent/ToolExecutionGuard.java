@@ -82,7 +82,8 @@ public final class ToolExecutionGuard {
         if("Browser".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
             return "status".equals(args.get("action").getAsString().toLowerCase(Locale.ROOT));
         if("BrowserAction".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
-            return Arrays.asList("text","table","links","scroll","wait_selector","network_idle","paginate","manual_takeover")
+            return Arrays.asList("status","snapshot","ax_snapshot","text","table","links","scroll",
+                            "scroll_into_view","wait","wait_selector","network_idle","paginate","manual_takeover")
                     .contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
         if("BrowserDebug".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
             return Arrays.asList("network","console","page").contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
@@ -238,18 +239,25 @@ public final class ToolExecutionGuard {
                 if(observer!=null)try{observer.accept(TimeUnit.NANOSECONDS.toMillis(waited));}
                 catch(RuntimeException ignored){/* Telemetry must not alter authorization or leak locks. */}
             }
-            Path path=null; String key=null;
-            if(Arrays.asList("Read","Write","Edit").contains(tool.name())&&args.has("path")) {
-                path=PathsGuard.resolve(workspace.cwd().toString(),args.get("path").getAsString()).toAbsolutePath().normalize();
-                if(Files.exists(path)) path=path.toRealPath(); key=path.toString().toLowerCase(Locale.ROOT);
-                // Do not inspect an external file before the tool's own permission gate.
-                if(!trackable(path)) { path=null; key=null; }
+            List<Path> guardedPaths=new ArrayList<Path>();
+            if("Read".equals(tool.name())&&args.has("path")) {
+                Path read=PathsGuard.resolve(workspace.cwd().toString(),args.get("path").getAsString()).toAbsolutePath().normalize();
+                if(Files.exists(read))read=read.toRealPath();
+                if(trackable(read))guardedPaths.add(read);
+            } else if(com.minion.core.tools.TextEditTools.isTextEdit(tool.name())) {
+                for(String raw:com.minion.core.tools.TextEditTools.targetPaths(tool.name(),args)){
+                    Path target=PathsGuard.resolve(workspace.cwd().toString(),raw).toAbsolutePath().normalize();
+                    if(Files.exists(target))target=target.toRealPath();
+                    if(!trackable(target)||guardedPaths.contains(target))continue;
+                    guardedPaths.add(target);
+                }
             }
-            if(path!=null&&!"Read".equals(tool.name())) {
-                String current=FileEvidence.digest(path), seen;
+            if(!"Read".equals(tool.name()))for(Path guarded:guardedPaths) {
+                String key=guarded.toString().toLowerCase(Locale.ROOT);
+                String current=FileEvidence.digest(guarded), seen;
                 synchronized(observed) { seen=observed.get(key); }
-                if(seen!=null&&!seen.equals(current)) return ToolResult.error("并行文件冲突：文件在上次Read之后已改变，未执行写入。请重新Read并合并修改: "+path);
-                if(child&&Files.exists(path)&&seen==null) return ToolResult.error("子Agent修改已有文件必须先Read，避免覆盖其他Agent结果: "+path);
+                if(seen!=null&&!seen.equals(current)) return ToolResult.error("并行文件冲突：文件在上次Read之后已改变，未执行写入。请重新Read并合并修改: "+guarded);
+                if(child&&Files.exists(guarded)&&seen==null) return ToolResult.error("子Agent修改已有文件必须先Read，避免覆盖其他Agent结果: "+guarded);
             }
             boolean mutation=!readOnly(tool.name(),args);
             if(mutation&&mutationAuthorizer!=null)try{mutationAuthorizer.authorize(tool.name(),args);}
@@ -268,7 +276,11 @@ public final class ToolExecutionGuard {
             }
             finally {com.minion.core.checkpoint.CheckpointStore.endGroup(succeeded);}
             if(step!=null)reliability.finish(step,result);
-            if(result.ok&&path!=null) synchronized(observed) { observed.put(key,FileEvidence.digest(path)); }
+            if(result.ok)for(Path guarded:guardedPaths)synchronized(observed) {
+                String key=guarded.toString().toLowerCase(Locale.ROOT);
+                if(Files.exists(guarded)) observed.put(key,FileEvidence.digest(guarded));
+                else observed.remove(key);
+            }
             return result;
         } finally {
             for(int i=acquired.size()-1;i>=0;i--)acquired.get(i).unlock();

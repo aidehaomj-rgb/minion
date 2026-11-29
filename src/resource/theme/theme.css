@@ -300,6 +300,15 @@
     -fx-font-size: 15px;
     -fx-text-fill: #c9d1d9;
 }
+
+.flow-tool-live {
+    -fx-background-color: #111722;
+    -fx-text-fill: #a9b8c9;
+    -fx-font-family: "Consolas", monospace;
+    -fx-font-size: 11px;
+    -fx-padding: 6 8 6 8;
+    -fx-background-radius: 5;
+}
 .msg-error { -fx-background-color: #3d1d1d; -fx-background-radius: 6; -fx-text-fill: #f85149; }
 .msg-warning { -fx-background-color: #3d2f14; -fx-background-radius: 6; -fx-text-fill: #e3b341; }
 
@@ -782,6 +791,58 @@
     -fx-font-size: 14px;
     -fx-text-fill: #d4dce8;
 }
+
+.md-code-token {
+    -fx-fill: #dce1e8;
+}
+.md-token-keyword { -fx-fill: #c792ea; }
+.md-token-type { -fx-fill: #82aaff; }
+.md-token-string { -fx-fill: #c3e88d; }
+.md-token-number { -fx-fill: #f78c6c; }
+.md-token-comment { -fx-fill: #6f7f96; -fx-font-style: italic; }
+.md-token-annotation { -fx-fill: #ffcb6b; }
+.md-token-function { -fx-fill: #82aaff; }
+.md-token-operator { -fx-fill: #89ddff; }
+.md-token-diff-add { -fx-fill: #6fd07a; }
+.md-token-diff-del { -fx-fill: #f07178; }
+
+.mermaid-card {
+    -fx-background-color: #171b23;
+    -fx-border-color: #303743;
+    -fx-border-radius: 7;
+    -fx-background-radius: 7;
+    -fx-padding: 8;
+}
+.mermaid-header { -fx-padding: 0 0 6 0; }
+.mermaid-kind {
+    -fx-text-fill: #8fbbe6;
+    -fx-font-family: "Consolas", monospace;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+.mermaid-toggle {
+    -fx-background-color: transparent;
+    -fx-text-fill: #aeb9c8;
+    -fx-border-color: #3a4350;
+    -fx-border-radius: 5;
+    -fx-padding: 2 7;
+}
+.mermaid-diagram { -fx-padding: 4; }
+.mermaid-nodes { -fx-padding: 2 0 6 0; }
+.mermaid-relation { -fx-text-fill: #b7c7d9; -fx-padding: 2 4; }
+.mermaid-lifeline { -fx-background-color: #3a4654; -fx-max-width: 1; }
+.mermaid-node {
+    -fx-background-color: #222a36;
+    -fx-text-fill: #e8edf5;
+    -fx-border-color: #46576d;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-padding: 6 10;
+}
+.mermaid-edge { -fx-text-fill: #89b8e8; -fx-font-size: 12px; }
+.mermaid-message { -fx-text-fill: #c8d2df; }
+.mermaid-error { -fx-text-fill: #e6b85c; }
+.mermaid-source { -fx-padding: 8; }
 .md-table {
     -fx-background-color: #262e3d;
     -fx-background-radius: 7;

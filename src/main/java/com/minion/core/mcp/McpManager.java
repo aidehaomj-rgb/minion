@@ -6,6 +6,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** MCP 管理器：状态机 + 惰性连接（首次 ensureConnectedAsync 才建连接）+ 全局工具表 + 路由（基于 aj-mcp-client 标准实现） */
 public class McpManager {
@@ -24,10 +28,19 @@ public class McpManager {
     /** 连接线程触发通知、FX 线程增删；COW 迭代器天然支持回调中 removeListener 自注销 */
     private final List<Listener> listeners = new java.util.concurrent.CopyOnWriteArrayList<Listener>();
     /** name → 已建立的客户端（连接成功后放入，disconnect/shutdown 移除） */
-    private final Map<String, McpHandle> clients = new HashMap<String, McpHandle>();
+    private final Map<String, McpHandle> clients = new ConcurrentHashMap<String, McpHandle>();
+    private final Map<String, Integer> heartbeatFailures = new ConcurrentHashMap<String, Integer>();
+    private final java.util.List<String> roots = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "minion-mcp-heartbeat");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile boolean closed;
 
     public McpManager(McpStore store) {
         this.store = store;
+        heartbeat.scheduleWithFixedDelay(this::heartbeatTick, 30, 30, TimeUnit.SECONDS);
     }
 
     /** §10.9 装配信任闸门（Main/SessionManager；stdio 服务器启动命令/参数/env 指纹持久信任） */
@@ -73,6 +86,7 @@ public class McpManager {
                     s.tools = new ArrayList<McpToolInfo>(tools);
                     s.state = McpServer.State.CONNECTED;
                 }
+                heartbeatFailures.remove(s.name);
             } catch (Exception e) {
                 client.close();
                 throw e;
@@ -166,6 +180,33 @@ public class McpManager {
         return s == null ? new ArrayList<McpToolInfo>() : new ArrayList<McpToolInfo>(s.tools);
     }
 
+    /** Set the roots exposed by this host to MCP servers (kept local; roots/list is served by server adapters). */
+    public void setRoots(java.util.List<String> values) {
+        roots.clear();
+        if (values != null) for (String value : values)
+            if (value != null && !value.trim().isEmpty()) roots.add(value.trim());
+    }
+    public java.util.List<String> roots() { return new ArrayList<String>(roots); }
+
+    /** Refresh tools without reconnecting; used by tools/list_changed or a settings refresh. */
+    public void refreshTools(String name) {
+        McpHandle client;
+        synchronized (this) { client = clients.get(name); }
+        if (client == null) return;
+        try {
+            List<McpToolInfo> tools = client.listTools();
+            McpServer server = find(name);
+            if (server == null) return;
+            String before = new com.google.gson.Gson().toJson(server.tools);
+            String after = new com.google.gson.Gson().toJson(tools);
+            if (before.equals(after)) return;
+            server.tools = new ArrayList<McpToolInfo>(tools);
+            notifyListeners(server);
+        } catch (Exception e) {
+            com.minion.core.diagnostics.DiagnosticLog.warn("mcp", "工具清单刷新失败 " + name + ": " + e.getMessage());
+        }
+    }
+
     // ==================== §3.7 二期：resources / prompts（委托已连接客户端） ====================
 
     /** 资源清单（服务器未连接/无客户端返回空表） */
@@ -224,9 +265,42 @@ public class McpManager {
 
     /** 退出关停：全部断开 */
     public void shutdown() {
+        closed = true;
+        heartbeat.shutdownNow();
         for (McpServer s : new ArrayList<McpServer>(servers())) {
             disconnect(s.name);
         }
+    }
+
+    private void heartbeatTick() {
+        if (closed) return;
+        for (McpServer server : new ArrayList<McpServer>(servers())) {
+            if (server.state != McpServer.State.CONNECTED) continue;
+            McpHandle client = clients.get(server.name);
+            if (client == null) continue;
+            try {
+                client.ping();
+                heartbeatFailures.remove(server.name);
+            } catch (McpConnectionException failure) {
+                int count = heartbeatFailures.merge(server.name, 1, Integer::sum);
+                if (count >= 2) {
+                    heartbeatFailures.remove(server.name);
+                    disconnect(server.name);
+                    ensureConnectedAsync(server.name);
+                }
+            } catch (McpException protocol) {
+                if (methodNotFound(protocol)) {
+                    heartbeatFailures.remove(server.name);
+                }
+            }
+        }
+    }
+
+    private static boolean methodNotFound(McpException failure) {
+        String message = failure.getMessage();
+        return message != null && (message.contains("-32601")
+                || message.toLowerCase(java.util.Locale.ROOT).contains("method not found")
+                || message.contains("不支持"));
     }
 
     private McpServer find(String name) {

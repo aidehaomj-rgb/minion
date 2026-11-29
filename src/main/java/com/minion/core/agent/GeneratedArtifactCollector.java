@@ -56,8 +56,10 @@ final class GeneratedArtifactCollector {
         try { args = JsonParser.parseString(call.arguments).getAsJsonObject(); }
         catch (RuntimeException invalid) { return new ArrayList<GeneratedArtifact>(); }
         String tool = call.name;
-        if ("Write".equals(tool) || "Edit".equals(tool)
-                || "Artwork".equals(tool) && "template".equals(string(args, "action"))) {
+        if (com.minion.core.tools.TextEditTools.isTextEdit(tool)) {
+            for(String path:com.minion.core.tools.TextEditTools.targetPaths(tool,args))
+                add(found, path, "", cwd, GeneratedArtifact.DELIVERABLE, taskId, revision, tool);
+        } else if ("Artwork".equals(tool) && "template".equals(string(args, "action"))) {
             add(found, string(args, "path"), "", cwd, GeneratedArtifact.DELIVERABLE, taskId, revision, tool);
         } else if (Arrays.asList("Document", "Excel", "Artwork", "Database", "Chart").contains(tool)
                 && StopGate.mutationEvidence(tool, args)) {

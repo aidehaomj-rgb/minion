@@ -108,6 +108,11 @@ public class AjMcpClient implements McpHandle {
         return sb.toString();
     }
 
+    @Override public void ping() throws McpException {
+        if (!connected) throw new McpConnectionException("MCP client not connected");
+        resultOf(rawRequest("ping"));
+    }
+
     // ==================== §3.7 二期：resources / prompts（原始 JSON-RPC，不依赖库协议类） ====================
 
     @Override

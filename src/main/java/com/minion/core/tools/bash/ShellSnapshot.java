@@ -104,7 +104,9 @@ public final class ShellSnapshot {
         try {
             List<String> cmd = new ArrayList<String>();
             if (isWindows()) {
-                cmd.add("bash"); cmd.add("-c"); cmd.add(snippet);
+                String bash = com.minion.core.tools.BashTool.findGitBashPublic();
+                if (bash == null) return null; // WSL bash cannot safely source Windows paths.
+                cmd.add(bash); cmd.add("-c"); cmd.add(snippet);
             } else {
                 cmd.add("sh"); cmd.add("-c"); cmd.add(snippet);
             }

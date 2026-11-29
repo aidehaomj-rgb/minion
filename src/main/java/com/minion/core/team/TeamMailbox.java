@@ -14,6 +14,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+import com.minion.core.tools.PathLocks;
 
 /**
  * 团队文件邮箱（开发说明 v2.4 §8.3）：{teamsRoot}/{team}/inboxes/{agent}.json + lockfile。
@@ -116,6 +118,12 @@ public final class TeamMailbox {
         return new ArrayList<Message>(box.subList(idx + 1, box.size()));
     }
 
+    /** Read-only snapshot for the Team board; does not advance the durable cursor. */
+    public synchronized List<Message> inboxSnapshot(String agent) throws IOException {
+        requireAgent(agent);
+        return new ArrayList<Message>(read(inboxes.resolve(agent + ".json")));
+    }
+
     /** 确认消费到最后一条（游标原子持久化；重启不重复消费） */
     public synchronized void ack(String agent, String lastMessageId) throws IOException {
         requireAgent(agent);
@@ -135,20 +143,32 @@ public final class TeamMailbox {
 
     private void deliver(Message m) throws IOException {
         Path box = inboxes.resolve(m.to + ".json");
-        List<Message> current = read(box);
-        current.add(m);
-        writeLocked(box, current);
+        ReentrantLock jvmLock=PathLocks.forPath(box);
+        jvmLock.lock();
+        try {
+            List<Message> current = read(box);
+            current.add(m);
+            writeLocked(box, current);
+        } finally {
+            jvmLock.unlock();
+        }
     }
 
     /** 锁内原子替换写：{file}.lock 文件锁 + tmp+rename */
     private void writeLocked(Path file, List<Message> messages) throws IOException {
         Files.createDirectories(file.getParent());
-        Path lockFile = file.resolveSibling(file.getFileName().toString() + ".lock");
-        try (FileChannel ch = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             FileLock ignored = ch.lock()) {
-            Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
-            Files.write(tmp, GSON.toJson(messages).getBytes(StandardCharsets.UTF_8));
-            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        ReentrantLock jvmLock=PathLocks.forPath(file);
+        jvmLock.lock();
+        try {
+            Path lockFile = file.resolveSibling(file.getFileName().toString() + ".lock");
+            try (FileChannel ch = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 FileLock ignored = ch.lock()) {
+                Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
+                Files.write(tmp, GSON.toJson(messages).getBytes(StandardCharsets.UTF_8));
+                Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            }
+        } finally {
+            jvmLock.unlock();
         }
     }
 

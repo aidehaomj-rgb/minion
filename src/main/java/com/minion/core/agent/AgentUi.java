@@ -18,6 +18,8 @@ public interface AgentUi {
      *  只按工具名配不上对）。默认转发到旧回调，只实现旧回调的宿主行为不变。 */
     default void onToolCall(String callId, String name, com.google.gson.JsonObject args) { onToolCall(name, args); }
     default void onToolResult(String callId, String name, com.minion.core.tools.ToolResult result) { onToolResult(name, result); }
+    /** Incremental stdout/stderr for a running tool. This is telemetry only; the final ToolResult remains authoritative. */
+    default void onToolOutput(String callId, String name, String chunk, boolean stderr) { }
     /** 回合相位提示，只供界面遥测，不影响任何判定：verifying=完成度门禁核验中，children=等待后台子Agent返回；
      *  null=回到没有特定相位。成对发出。 */
     default void onPhase(String phase) { }

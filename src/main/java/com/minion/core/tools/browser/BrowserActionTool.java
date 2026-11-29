@@ -21,9 +21,9 @@ public class BrowserActionTool implements Tool {
     /** 注册应使用 manager，保留插件启用 gate；不要捕获旧的 session。 */
     public BrowserActionTool(BrowserManager manager,Workspace workspace) { this.fixed=null;this.manager=manager;this.workspace=workspace; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；wait检查真正可见/可交互；click要求expectedVersion及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。下载配置≠完成；分页输出覆盖证据。"; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN，再用 ref=@e3 点击/输入并传回 expectedVersion。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。下载配置≠完成；分页输出覆盖证据。"; }
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         for(String k:Arrays.asList("interactive","userConfirmed")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
@@ -51,8 +51,14 @@ public class BrowserActionTool implements Tool {
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
         if("snapshot".equals(action))return ok(r.probe(selector,frame,false));
+        if("ax_snapshot".equals(action))return ok(s.accessibilitySnapshot());
         if("scroll".equals(action)){int amount=integer(a,"value",600);return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+Math.max(-10000,Math.min(amount,10000))+");return '已滚动，尚未证明新数据加载';})()"));}
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(d.querySelectorAll('a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
+        if(!text(a,"ref").isEmpty()) {
+            if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action))
+                return ok(s.accessibilityAction(action,a));
+            return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view");
+        }
         if(selector.isEmpty())return ToolResult.error(action+" 需要 selector 参数");
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(r.waitFor(selector,frame,!a.has("interactive")||a.get("interactive").getAsBoolean(),integer(a,"timeoutMs",10000)));
         if(Arrays.asList("click","type","select").contains(action))return ok(r.act(action,a));

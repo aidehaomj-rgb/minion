@@ -28,6 +28,8 @@ public final class ToolLabels {
             case "write": return "写入";
             case "edit":
             case "notebookedit": return "编辑";
+            case "multiedit": return "多处编辑";
+            case "applypatch": return "应用补丁";
             case "bash":
             case "process": return "执行命令";
             case "grep": return "搜索";
@@ -81,9 +83,14 @@ public final class ToolLabels {
                 return file(text(args, "path")) + lineRange(args);
             case "write":
             case "edit":
+            case "multiedit":
             case "notebookedit":
             case "viewimage":
                 return file(text(args, "path"));
+            case "applypatch":
+                java.util.List<String> targets = com.minion.core.tools.ApplyPatchTool.targetPaths(text(args, "patch"));
+                return targets.size() <= 1 ? (targets.isEmpty() ? "" : file(targets.get(0)))
+                        : targets.size() + " 个文件";
             case "bash":
             case "process":
                 return clip(firstLine(text(args, "command")), COMMAND_MAX);

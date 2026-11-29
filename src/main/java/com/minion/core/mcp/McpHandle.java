@@ -20,6 +20,8 @@ public interface McpHandle {
 
     /** 调用工具：content 数组文本化拼接（text 原样 / resource 转 JSON 文本），isError=true 时抛 McpException */
     String callTool(String name, JsonObject args) throws McpException;
+    /** Lightweight liveness probe. */
+    default void ping() throws McpException { }
 
     /** §3.7 二期：资源清单（uri/name/description/mimeType JSON 文本；不支持返回空表） */
     List<String> listResources() throws McpException;

@@ -30,7 +30,9 @@ public class ShellSnapshotTest {
             // 捕获到 shopt/set 但 PATH 为空的极端环境：只校验非空快照
             assertTrue(content.trim().length() > 60);
         }
-        Process check = new ProcessBuilder("bash", "-n", captured.toString())
+        String bash = com.minion.core.tools.BashTool.findGitBashPublic();
+        if (bash == null) return; // only WSL bash is present; capture() correctly degrades
+        Process check = new ProcessBuilder(bash, "-n", captured.toString())
                 .redirectErrorStream(true).start();
         String out = new String(readAll(check.getInputStream()), StandardCharsets.UTF_8);
         assertEquals("快照应通过 bash -n 语法校验: " + out, 0, check.waitFor());

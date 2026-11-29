@@ -89,18 +89,18 @@ final class CompletionEvidence {
             } catch(RuntimeException ignored) { /* No parseable, version-bound assertion receipt. */ }
         }
         boolean marked=ReplyHeuristics.hasTaskCompleteMarker(candidate);
-        // A simple Write/Edit task may finish without an explicit checkpoint. Accept only
+        // A simple text-edit task may finish without an explicit checkpoint. Accept only
         // the current revision's successful mutation, its live hash-checked output, and a
         // final reply that names that exact file. This avoids recovery loops after real writes.
         if(!failed&&mutation!=null&&mutationArgs!=null&&!hasCheckpoint&&marked
-                &&Arrays.asList("Write","Edit").contains(mutationTool)) {
-            String target=mutationTarget(mutationArgs);
-            if(!target.isEmpty())for(JsonElement item:outputs) {
-                JsonObject file=item.getAsJsonObject();
-                String path=string(file,"path");
-                if(targetMatches(path,target)&&StopGate.unchanged(file)&&namedIn(candidate,path))
-                    return Collections.singletonList(mutation);
-            }
+                &&com.minion.core.tools.TextEditTools.isTextEdit(mutationTool)) {
+            for(String target:com.minion.core.tools.TextEditTools.targetPaths(mutationTool,mutationArgs))
+                if(!target.isEmpty())for(JsonElement item:outputs) {
+                    JsonObject file=item.getAsJsonObject();
+                    String path=string(file,"path");
+                    if(targetMatches(path,target)&&StopGate.unchanged(file)&&namedIn(candidate,path))
+                        return Collections.singletonList(mutation);
+                }
         }
         if(!failed&&currentFinalCheckpoint&&mutation!=null&&checkpoints.size()>0&&marked) {
             List<String> proof=new ArrayList<String>();proof.add(mutation);
@@ -166,14 +166,6 @@ final class CompletionEvidence {
         } catch(Exception invalid) {
             return Paths.get(string(file,"path")).toAbsolutePath().normalize()+"\n"+string(file,hashKey);
         }
-    }
-
-    private static String mutationTarget(JsonObject args) {
-        for(String key:new String[]{"path","outputPath"}) {
-            String value=string(args,key);
-            if(!value.isEmpty())return value;
-        }
-        return "";
     }
 
     private static boolean targetMatches(String actual,String requested) {

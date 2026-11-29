@@ -132,6 +132,38 @@ public final class ProjectMemoryStore {
         return remember("user", text, "用户会话 " + (sessionId == null ? "未知" : sessionId) + " 原文；自动候选，待核验");
     }
 
+    /** Persist a turn-end deterministic candidate. Never verifies it automatically. */
+    public Entry proposeCandidate(AutoMemoryExtractor.Candidate candidate, String sessionId) throws IOException {
+        if (!autoExtractEnabled() || candidate == null) return null;
+        String text = candidate.text == null ? "" : candidate.text.trim();
+        if (text.length() < 6 || text.length() > 4000)
+            throw new IllegalArgumentException("候选记忆内容须为 6–4000 字符");
+        if (candidate.confidence < 0.75) return null;
+        String source = "会话 " + (sessionId == null ? "未知" : sessionId)
+                + "；触发=" + safeToken(candidate.trigger)
+                + "；确定性自动候选，未调用模型，待人工核验";
+        Entry entry = remember(candidate.type, text, source);
+        synchronized (mutationLock()) {
+            Entry stored = rawRead(entry.id);
+            if (stored.verified) return stored;
+            if (stored.candidate) return stored;
+            stored.candidate = true;
+            stored.candidateTrigger = safeToken(candidate.trigger);
+            stored.evidenceQuote = candidate.evidenceQuote == null ? ""
+                    : candidate.evidenceQuote.length() > 1200
+                    ? candidate.evidenceQuote.substring(0, 1200) : candidate.evidenceQuote;
+            stored.confidence = Math.max(0, Math.min(1, candidate.confidence));
+            stored.updatedAt = System.currentTimeMillis();
+            write(stored);
+            return stored;
+        }
+    }
+
+    private static String safeToken(String value) {
+        String token = value == null ? "" : value.replaceAll("[^A-Za-z0-9_.-]", "_");
+        return token.length() > 80 ? token.substring(0, 80) : token;
+    }
+
     /** Small verified index for a fresh conversation; details remain on disk. */
     public List<Entry> verifiedIndex(int limit) throws IOException {
         return verifiedIndex(limit, new Scope());
@@ -246,6 +278,7 @@ public final class ProjectMemoryStore {
                 }
             }
             entry.verified = verified;
+            if (verified) entry.candidate = false;
             entry.verificationHash = verified ? verificationHash(entry) : null;
             entry.updatedAt = System.currentTimeMillis();
             write(entry);
@@ -270,6 +303,9 @@ public final class ProjectMemoryStore {
                 : "conflict".equals(e.state) ? "有效记忆间存在冲突，禁止召回" : "未知，不能推断有效";
             return "项目: " + e.project + "\n来源: " + e.source + "\n原文: " + e.location + ":" + e.line
                 + "\n状态: " + e.state + " / 来源=" + e.sourceState + "\n原因: " + reason
+                + (e.candidate ? "\n自动候选: 触发=" + e.candidateTrigger + " / 置信度="
+                    + String.format(Locale.ROOT, "%.2f", e.confidence)
+                    + "\n候选证据: " + (e.evidenceQuote == null ? "" : e.evidenceQuote) : "")
                 + "\n适用条件: " + gson.toJson(e.conditions) + "\n本次范围: " + gson.toJson(scope)
                 + "\n替代: " + gson.toJson(e.supersedes) + "\n冲突: " + gson.toJson(e.conflicts)
                 + "\n失效登记: " + gson.toJson(e.retiredBy) + "\n来源指纹: " + gson.toJson(e.fingerprints)
@@ -672,6 +708,10 @@ public final class ProjectMemoryStore {
         public List<SourceFingerprint> fingerprints;
         public List<Retirement> retiredBy;
         public boolean disabled;
+        /** True only for machine-generated, reviewable candidates; old records omit it. */
+        public boolean candidate;
+        public String candidateTrigger, evidenceQuote;
+        public double confidence;
         public transient String state, sourceState, location;
         public transient int line;
     }

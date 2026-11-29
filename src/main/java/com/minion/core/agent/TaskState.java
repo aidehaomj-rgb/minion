@@ -72,7 +72,7 @@ public final class TaskState {
 
     public static final class Child {
         public String id, taskId, assignment, status, result, transcript;
-        public String mode="worker", allowedTools="", model;
+        public String mode="worker", allowedTools="", model, modelTier="inherit";
         public boolean isolatedOutput;
         public String outputDir;
         public int contextTokens,maxContextTokens,inputTokens,outputTokens,reasoningTokens;
@@ -461,7 +461,7 @@ public final class TaskState {
         for(int i=Math.max(0,refs.size()-max);i<refs.size();i++){
             Child c=refs.get(i),r=new Child();r.id=c.id;r.taskId=c.taskId;r.revision=c.revision;
             r.assignment=clip(c.assignment,1000);r.result=clip(c.result,4096);r.status=c.status;r.mode=c.mode;
-            r.allowedTools=c.allowedTools;r.model=c.model;r.isolatedOutput=c.isolatedOutput;r.outputDir=c.outputDir;
+            r.allowedTools=c.allowedTools;r.model=c.model;r.modelTier=c.modelTier;r.isolatedOutput=c.isolatedOutput;r.outputDir=c.outputDir;
             r.transcript=c.transcript;r.coordinatedStep=c.coordinatedStep;r.coordinatedAttempt=c.coordinatedAttempt;
             r.stopDecision=c.stopDecision;
             r.contextTokens=c.contextTokens;r.maxContextTokens=c.maxContextTokens;r.inputTokens=c.inputTokens;
@@ -489,6 +489,11 @@ public final class TaskState {
     public synchronized void configureChild(String childId,String mode,String tools,String model,String path) {
         List<Child> next=new ArrayList<Child>();
         for(Child old:children) { Child c=copy(old); if(c.id.equals(childId)) { c.mode=mode; c.allowedTools=tools; c.model=model; c.transcript=path; c.status="running"; } next.add(c); }
+        children=next;
+    }
+    public synchronized void setChildModelTier(String childId,String tier) {
+        List<Child> next=new ArrayList<Child>();
+        for(Child old:children){Child c=copy(old);if(c.id.equals(childId))c.modelTier=tier;next.add(c);}
         children=next;
     }
     public synchronized void isolateChild(String childId,String directory){

@@ -59,6 +59,10 @@ public class Boot {
     /** §11.1 CLI 分流：解析参数 → headless 执行（零 JavaFX） */
     private static int runCli(String[] args) {
         try {
+            if (args.length > 0 && "eval".equals(args[0])) {
+                return com.minion.core.eval.EvalCli.run(
+                        java.util.Arrays.copyOfRange(args, 1, args.length));
+            }
             com.minion.core.cli.MinionCli.Args parsed = com.minion.core.cli.MinionCli.parse(args);
             // 子命令：doctor
             if ("doctor".equals(parsed.prompt)) {

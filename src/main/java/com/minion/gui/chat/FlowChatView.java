@@ -316,6 +316,13 @@ public final class FlowChatView extends VBox implements TranscriptView {
         onEventFx(new Ev(Kind.SYSTEM, text, null));
     }
 
+    @Override public boolean focusText(String text) {
+        int index = events.indexOfVisibleText(text);
+        if (index < 0) return false;
+        if (index < pageStart || index >= pageEnd) showPage(index + 1);
+        return true;
+    }
+
     private void applyChanges(List<TranscriptModel.Change> changes) {
         Node anchor = collapsingAnchor(changes);
         for (TranscriptModel.Change change : changes) {

@@ -229,6 +229,10 @@ public class SessionController implements AgentUi {
     @Override public void onToolResult(String name, ToolResult result) {
         onToolResult(null, name, result);
     }
+    @Override public void onToolOutput(String callId, String name, String chunk, boolean stderr) {
+        if (hiddenControlTool(name) || chunk == null || chunk.isEmpty()) return;
+        events.add(new EventList.Ev(EventList.Kind.TOOL_OUTPUT, chunk, stderr, null, callId));
+    }
     @Override public void onToolResult(String callId, String name, ToolResult result) {
         if (hiddenControlTool(name)) return;
         String data;

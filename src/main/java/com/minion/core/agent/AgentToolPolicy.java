@@ -24,7 +24,7 @@ public final class AgentToolPolicy {
     public boolean visible(String name) {
         String n=name.toLowerCase(Locale.ROOT);
         if(BLOCKED.contains(n)) return false;
-        if(isolatedOutput!=null&&!Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","document","excel","artwork","chart","knowledge","todowrite","artifactverification").contains(n))return false;
+        if(isolatedOutput!=null&&!Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","artifactverification").contains(n))return false;
         if(!allowed.isEmpty()&&!allowed.contains(n)) return false;
         return !readOnly || Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","knowledge","todowrite","document","excel","artwork","git","artifactverification").contains(n);
     }
@@ -42,7 +42,18 @@ public final class AgentToolPolicy {
             String action=args.has("action")&&!args.get("action").isJsonNull()?args.get("action").getAsString().toLowerCase(Locale.ROOT):"";
             if("Knowledge".equalsIgnoreCase(name)&&!Arrays.asList("search","list","read").contains(action))return false;
             String key=null;
-            if(Arrays.asList("Write","Edit").contains(name))key="path";
+            if(Arrays.asList("Write","Edit","MultiEdit").contains(name))key="path";
+            if("ApplyPatch".equals(name)){
+                java.util.List<String> targets=com.minion.core.tools.ApplyPatchTool.targetPaths(
+                        args.has("patch")&&!args.get("patch").isJsonNull()?args.get("patch").getAsString():"");
+                if(targets.isEmpty())return false;
+                try{
+                    for(String target:targets){
+                        java.nio.file.Path dest=java.nio.file.Paths.get(target);
+                        if(!dest.isAbsolute()||!com.minion.core.tools.PathsGuard.inside(isolatedOutput,dest))return false;
+                    }
+                }catch(Exception invalid){return false;}
+            }
             if("Excel".equals(name)&&!com.minion.core.tools.data.ExcelTool.readOnlyAction(action))key="outputPath";
             if("Document".equals(name)&&!com.minion.core.tools.data.DocumentTool.readOnlyAction(action))key="outputPath";
             if("Artwork".equals(name)&&!com.minion.core.tools.artwork.ArtworkTool.readOnlyAction(action))key="template".equals(action)?"path":"outputPath";

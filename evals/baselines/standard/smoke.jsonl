@@ -1,0 +1,5 @@
+{"type":"user","at":1000,"content":"完成一个简单任务"}
+{"type":"tool_call","at":1100,"tool":"Read"}
+{"type":"tool_result","at":1200,"tool":"Read","ok":true}
+{"type":"assistant","at":1500,"content":"任务完成"}
+{"type":"task","at":1600,"state":"completed"}

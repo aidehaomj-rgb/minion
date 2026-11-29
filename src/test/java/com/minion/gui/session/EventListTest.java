@@ -9,6 +9,30 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class EventListTest {
+    @Test public void liveToolOutputStreamsButIsNotRetained() {
+        EventList l = new EventList();
+        final List<Ev> seen = new ArrayList<Ev>();
+        l.setActive(true, new EventList.Listener() {
+            @Override public void onEvent(Ev e) { seen.add(e); }
+        });
+        l.add(new Ev(EventList.Kind.TOOL_OUTPUT, "one\n", false, null, "call-1"));
+        l.setActive(false, null);
+        l.add(new Ev(EventList.Kind.TOOL_OUTPUT, "two\n", false, null, "call-1"));
+        assertEquals(1, seen.size());
+        assertEquals("one\n", seen.get(0).text);
+        assertEquals(0, l.size());
+    }
+
+    @Test public void globalSearchIndexFindsNewestVisibleConversationText() {
+        EventList list = new EventList();
+        list.add(new Ev(EventList.Kind.USER_MESSAGE, "第一份季度汇总", null));
+        list.add(new Ev(EventList.Kind.TOOL_RESULT, "季度汇总", "工具正文不参与搜索"));
+        list.add(new Ev(EventList.Kind.CONTENT, "已完成 第二份\n季度汇总", null));
+        assertEquals(2, list.indexOfVisibleText("第二份 季度汇总"));
+        assertEquals(0, list.indexOfVisibleText("第一份"));
+        assertEquals(-1, list.indexOfVisibleText("工具正文不参与搜索"));
+    }
+
     @Test
     public void childDeltasMergeIntoOneVisibleHistoryEntry() {
         EventList l = new EventList();

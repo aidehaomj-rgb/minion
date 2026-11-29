@@ -74,9 +74,36 @@ public final class PermissionExplainer {
         } else if ("Edit".equals(name)) {
             riskDetail = "文件内容修改";
             diffPath = args.has("path") ? args.get("path").getAsString() : null;
-            diffOld = args.has("old_string") ? args.get("old_string").getAsString() : null;
-            diffNew = args.has("new_string") ? args.get("new_string").getAsString() : null;
+            diffOld = args.has("oldString") ? args.get("oldString").getAsString()
+                    : args.has("old_string") ? args.get("old_string").getAsString() : null;
+            diffNew = args.has("newString") ? args.get("newString").getAsString()
+                    : args.has("new_string") ? args.get("new_string").getAsString() : null;
             suggestedRule = dirPrefixRule("Edit", diffPath);
+        } else if ("MultiEdit".equals(name)) {
+            riskDetail = "文件多处原子修改";
+            diffPath = args.has("path") ? args.get("path").getAsString() : null;
+            StringBuilder oldText = new StringBuilder(), newText = new StringBuilder();
+            if (args.has("edits") && args.get("edits").isJsonArray()) {
+                for (com.google.gson.JsonElement item : args.getAsJsonArray("edits")) {
+                    if (!item.isJsonObject()) continue;
+                    JsonObject edit = item.getAsJsonObject();
+                    if (oldText.length() > 0) oldText.append("\n---\n");
+                    if (newText.length() > 0) newText.append("\n+++\n");
+                    oldText.append(edit.has("oldString") ? edit.get("oldString").getAsString() : "");
+                    newText.append(edit.has("newString") ? edit.get("newString").getAsString() : "");
+                }
+            }
+            diffOld = oldText.toString();
+            diffNew = newText.toString();
+            suggestedRule = dirPrefixRule("MultiEdit", diffPath);
+        } else if ("ApplyPatch".equals(name)) {
+            java.util.List<String> targets = com.minion.core.tools.ApplyPatchTool.targetPaths(
+                    args.has("patch") && !args.get("patch").isJsonNull() ? args.get("patch").getAsString() : "");
+            diffPath = targets.isEmpty() ? null : targets.get(0);
+            diffOld = args.has("patch") && !args.get("patch").isJsonNull() ? args.get("patch").getAsString() : null;
+            diffNew = targets.isEmpty() ? null : "目标文件：" + String.join("、", targets);
+            riskDetail = "跨文件原子补丁，目标 " + targets.size() + " 个";
+            suggestedRule = dirPrefixRule("ApplyPatch", diffPath);
         } else if ("Write".equals(name)) {
             riskDetail = "文件写入（新建或整文件覆盖）";
             diffPath = args.has("path") ? args.get("path").getAsString() : null;

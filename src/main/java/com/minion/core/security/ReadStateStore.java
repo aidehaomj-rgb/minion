@@ -140,6 +140,14 @@ public final class ReadStateStore {
         e.readAt = System.currentTimeMillis();
     }
 
+    /** A deleted/recreated path must not reuse the previous file's read hash. */
+    public synchronized void forget(Path path) {
+        String key = keyOf(path);
+        Entry removed = lru.remove(key);
+        if (removed != null) usedBytes -= removed.contentBytes;
+        ledger.invalidate(key);
+    }
+
     /** 会话结束清理 */
     public synchronized void clear() { lru.clear(); usedBytes = 0; ledger.invalidateAll(); }
 

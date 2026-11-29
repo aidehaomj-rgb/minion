@@ -23,7 +23,7 @@ import java.util.concurrent.*;
 public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispatcher {
     public interface Runner { Outcome execute(Assignment assignment, Cancellation cancellation) throws Exception; }
     public static final class Assignment {
-        public String stepId, description, prompt="", acceptance, mode="worker", allowedTools="";
+        public String stepId, description, prompt="", acceptance, mode="worker", allowedTools="", modelTier="inherit";
         public List<String> scope=new ArrayList<String>(), dependsOn=new ArrayList<String>();
         public boolean isolatedOutput, requiresMerge;
         /** 从登记开始计时，包含排队；1 秒到 24 小时，防止依赖无限等待。 */
@@ -39,6 +39,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     public static final class Record {
         public Assignment assignment;
         public String id, childId, taskId, status="queued", error, parentReview, validationReport;
+        public String resolvedTier="inherit", resolvedModelName;
         public long revision, submittedAt, startedAt, finishedAt;
         public int attempt=1;
         public Outcome outcome;
@@ -129,6 +130,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private Assignment parseAssignment(JsonObject args){
         Assignment a=new Assignment();a.stepId=string(args,"stepId");a.description=string(args,"description");a.prompt=string(args,"prompt");a.acceptance=string(args,"acceptance");
         if(args.has("mode"))a.mode=string(args,"mode");a.allowedTools=string(args,"allowedTools");a.scope=list(args,"scope");a.dependsOn=list(args,"dependsOn");
+        if(args.has("modelTier"))a.modelTier=string(args,"modelTier");
         if(args.has("isolatedOutput"))a.isolatedOutput=args.get("isolatedOutput").getAsBoolean();if(args.has("requiresMerge"))a.requiresMerge=args.get("requiresMerge").getAsBoolean();
         if(args.has("timeoutMillis"))a.timeoutMillis=args.get("timeoutMillis").getAsLong();
         return a;
@@ -156,6 +158,9 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         if(!a.stepId.matches("[A-Za-z0-9_.-]{1,128}"))throw new IllegalArgumentException("stepId 只能由英文、数字、下划线、点、短横线组成（1..128 位），收到「"
                 +(a.stepId.length()>60?a.stepId.substring(0,60)+"…":a.stepId)+"」");
         if(!Arrays.asList("worker","explore").contains(a.mode))throw new IllegalArgumentException("mode 只支持 worker（可写，需要 scope）或 explore（只读），收到「"+a.mode+"」");
+        a.modelTier=a.modelTier==null||a.modelTier.trim().isEmpty()?"inherit":a.modelTier.trim().toLowerCase(Locale.ROOT);
+        if(!Arrays.asList("inherit","fast","strong","vision").contains(a.modelTier))
+            throw new IllegalArgumentException("modelTier 只支持 inherit/fast/strong/vision，收到「"+a.modelTier+"」");
         if(a.timeoutMillis<1000||a.timeoutMillis>TimeUnit.HOURS.toMillis(24))throw new IllegalArgumentException("timeoutMillis 须为 1000..86400000 毫秒（如 600000 表示 10 分钟），收到 "+a.timeoutMillis);
         if(a.scope==null||a.scope.isEmpty())throw new IllegalArgumentException("缺少 scope：请给出允许写入的相对路径前缀数组（如 [\"src/\"]）；只读任务可填 [\".\"]");
         if(a.scope.size()>128||a.dependsOn==null||a.dependsOn.size()>128)throw new IllegalArgumentException("scope 与 dependsOn 各最多 128 项；没有依赖时 dependsOn 填 []");
@@ -260,6 +265,10 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         r.reviewReceiptIds=new ArrayList<String>();r.validationReceiptIds=new ArrayList<String>();persist();return copy(r,Record.class);
     }
     public synchronized void bindChild(String stepId,int attempt,String childId)throws Exception{Record r=records.get(stepId);if(r==null||r.attempt!=attempt)throw new IOException("过期step/attempt");r.childId=required(childId,"childId");persist();}
+    public synchronized void bindModel(String stepId,int attempt,String tier,String modelName)throws Exception{
+        ensureOpen();Record r=records.get(stepId);if(r==null||r.attempt!=attempt)throw new IOException("过期step/attempt");
+        r.resolvedTier=tier==null?"inherit":tier;r.resolvedModelName=modelName;persist();
+    }
     /** 宿主创建隔离目录后绑定；工具真正写入前还必须调用 authorizeWrite。 */
     public synchronized void bindExecutionRoot(String stepId,int attempt,Path directory)throws Exception{
         ensureOpen();Record r=expected(stepId,attempt,"running");Path real=directory.toRealPath();if(!Files.isDirectory(real)||!PathsGuard.inside(root.toString(),real)||(!r.assignment.isolatedOutput&&!r.assignment.requiresMerge))throw new IOException("未登记隔离契约/执行根越界");r.executionRoot=real.toString();persist();

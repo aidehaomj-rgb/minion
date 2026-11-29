@@ -15,7 +15,7 @@ import java.util.Map;
 public class EventList {
 
     public enum Kind {
-        USER_MESSAGE, USER_SUPPLEMENT, THINKING, CONTENT, TOOL_CALL, TOOL_RESULT, RESPONSE_END,
+        USER_MESSAGE, USER_SUPPLEMENT, THINKING, CONTENT, TOOL_CALL, TOOL_OUTPUT, TOOL_RESULT, RESPONSE_END,
         SUB_AGENT_START, SUB_AGENT_DELTA, SUB_AGENT_DONE, STATS, SYSTEM, ERROR, WARNING, ARTIFACT,
         STEERING_UPDATE, ARTIFACT_ARCHIVE
     }
@@ -129,6 +129,12 @@ public class EventList {
     }
 
     public synchronized void add(Ev e) {
+        // Live tool output is volatile telemetry, not conversation history. It is useful only
+        // while this view is active; retaining it would evict real messages from replay.
+        if (e.kind == Kind.TOOL_OUTPUT) {
+            if (active && listener != null) listener.onEvent(e);
+            return;
+        }
         if (isSteering(e)) {
             SteeringReceipt receipt = ((SteeringReceipt) e.data).copy();
             e = new Ev(e.kind, e.text, receipt, e.subAgentId);
@@ -203,7 +209,7 @@ public class EventList {
 
     private static boolean transparent(Ev e) {
         // 纯状态事件不占可见条数，也不把 CONTENT/THINKING 拆成多个历史段。
-        return e.kind == Kind.STEERING_UPDATE || emptyDelta(e);
+        return e.kind == Kind.STEERING_UPDATE || e.kind == Kind.TOOL_OUTPUT || emptyDelta(e);
     }
 
     public static class Page {
@@ -217,6 +223,24 @@ public class EventList {
     }
 
     public synchronized List<Ev> snapshot() { return new ArrayList<Ev>(events); }
+
+    /** Index of the newest visible user/assistant event containing the normalized text. */
+    public synchronized int indexOfVisibleText(String query) {
+        String needle = normalize(query);
+        if (needle.isEmpty()) return -1;
+        for (int i = events.size() - 1; i >= 0; i--) {
+            Ev event = events.get(i);
+            if (event.kind != Kind.USER_MESSAGE && event.kind != Kind.USER_SUPPLEMENT
+                    && event.kind != Kind.CONTENT) continue;
+            if (normalize(event.text).contains(needle)) return i;
+        }
+        return -1;
+    }
+
+    private static String normalize(String text) {
+        return text == null ? "" : java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ").trim();
+    }
 
     public synchronized void clear() { events.clear(); steeringReceipts.clear(); }
 

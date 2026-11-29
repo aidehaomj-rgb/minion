@@ -124,6 +124,17 @@ public class TeamMailboxTest {
         assertTrue(mb.members().isEmpty());
     }
 
+    @Test public void snapshotDoesNotAdvanceCursorAndConcurrentDeliverKeepsMessages() throws Exception {
+        TeamMailbox mb = box("snapshot");
+        mb.send("lead", "dev1", "text", "first");
+        assertEquals(1, mb.inboxSnapshot("dev1").size());
+        assertEquals(1, mb.receive("dev1").size());
+        Thread a = new Thread(() -> { try { mb.send("dev1", "lead", "text", "a"); } catch (Exception e) { throw new RuntimeException(e); } });
+        Thread b = new Thread(() -> { try { mb.send("dev2", "lead", "text", "b"); } catch (Exception e) { throw new RuntimeException(e); } });
+        a.start(); b.start(); a.join(); b.join();
+        assertEquals(2, mb.inboxSnapshot("lead").size());
+    }
+
     private void writeInbox(String team, String agent, String json) throws IOException {
         Path inbox = tmp.getRoot().toPath().resolve("teams").resolve(team)
                 .resolve("inboxes").resolve(agent + ".json");

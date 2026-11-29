@@ -22,3 +22,5 @@ src/resource/config.properties
 # 测试运行时误写到项目根目录的产物（待测试自身修复路径）
 /result.txt
 /sample.txt
+/项目开发/
+/.vscode/

@@ -52,4 +52,16 @@ public class TeammateRunnerTest {
         assertSame(first, second);
         runner.stopAll();
     }
+
+    @Test public void sameRoleNameCanRunInDifferentTeams() throws Exception {
+        Path work = tmp.newFolder().toPath();
+        com.minion.core.config.Config config = com.minion.core.config.Config.load(work);
+        TeammateRunner runner = new TeammateRunner(work.toString(), config);
+        TeammateRunner.Teammate first = runner.start("team-a", "coder");
+        TeammateRunner.Teammate second = runner.start("team-b", "coder");
+        assertNotSame(first, second);
+        assertEquals(2, runner.active().size());
+        runner.stopAll();
+        assertTrue(runner.active().isEmpty());
+    }
 }

@@ -110,6 +110,8 @@ public class MainWindow {
     private Label welcomeDescription;
     /** Ctrl+K 命令面板（路线图 T10）：主窗口内的浮层，两种对话界面都可用 */
     private com.minion.gui.command.CommandPalette palette;
+    /** Ctrl+Shift+F 跨项目会话全文搜索。 */
+    private com.minion.gui.search.GlobalSearchOverlay globalSearch;
     /** 主窗口根容器（命令面板浮层与缩放区域都挂在上面）；切换主题时整棵树换肤 */
     private AnchorPane frameRoot;
     /** flow 的一体顶栏（路线图 T10）：工作区面包屑、任务徽章，以及侧栏折叠要用的分隔器与侧栏 */
@@ -167,6 +169,23 @@ public class MainWindow {
         AnchorPane.setLeftAnchor(paletteLayer, 0.0);
         AnchorPane.setRightAnchor(paletteLayer, 0.0);
         frame.getChildren().add(paletteLayer);
+        globalSearch = new com.minion.gui.search.GlobalSearchOverlay(
+                (query, allProjects, cancelled, done, failed) -> manager.background(() -> {
+                    try {
+                        done.accept(manager.searchSessions(query, allProjects, 80, cancelled));
+                    } catch (Exception error) {
+                        failed.accept(error.getMessage() == null
+                                ? error.getClass().getSimpleName() : error.getMessage());
+                    }
+                }));
+        globalSearch.setOnOpen(this::openGlobalSearchResult);
+        globalSearch.setOnHidden(() -> { if (inputView != null) inputView.focusInput(); });
+        Node globalSearchLayer = globalSearch.node();
+        AnchorPane.setTopAnchor(globalSearchLayer, 0.0);
+        AnchorPane.setBottomAnchor(globalSearchLayer, 0.0);
+        AnchorPane.setLeftAnchor(globalSearchLayer, 0.0);
+        AnchorPane.setRightAnchor(globalSearchLayer, 0.0);
+        frame.getChildren().add(globalSearchLayer);
 
         // 自绘标题栏：应用名 | 模型标签 | 留白 | ⚙ | 窗口按钮
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.SELECTED_TAB);
@@ -646,6 +665,16 @@ public class MainWindow {
         scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, e -> {
             String action = manager.keyBindings().match(e.isControlDown(), e.isAltDown(),
                     e.isShiftDown(), e.getCode().getName().toLowerCase());
+            if ("global_search".equals(action)) {
+                e.consume();
+                if (globalSearch != null && globalSearch.isShowing()) globalSearch.hide();
+                else showGlobalSearch();
+                return;
+            }
+            if (globalSearch != null && globalSearch.isShowing()) {
+                if (globalSearch.handle(e)) e.consume();
+                return;
+            }
             if ("command_palette".equals(action)) {
                 e.consume();
                 if (palette.isShowing()) palette.hide(); else showPalette();
@@ -762,6 +791,7 @@ public class MainWindow {
     /** Ctrl+K 命令面板（路线图 T10）：打开时现组装条目——会话、命令、主题、模型、近期产物。
      *  没有活动会话时会话相关的命令、模型、产物不出现，主题与会话切换照常可用。 */
     private void showPalette() {
+        if (globalSearch != null && globalSearch.isShowing()) globalSearch.hide();
         List<com.minion.gui.command.PaletteModel.Item> items = new ArrayList<com.minion.gui.command.PaletteModel.Item>();
         SessionHandle current = manager.currentSession();
         boolean live = current != null && !current.deleted;
@@ -786,6 +816,8 @@ public class MainWindow {
         for (Theme.Variant variant : Theme.Variant.values())
             items.add(new com.minion.gui.command.PaletteModel.Item("主题", variant.label,
                     variant.id + (Theme.activeId().equals(variant.id) ? "（当前）" : ""), () -> applyTheme(variant.id)));
+        items.add(new com.minion.gui.command.PaletteModel.Item("搜索", "跨会话全文搜索",
+                manager.keyBindings().shortcutOf("global_search"), this::showGlobalSearch));
         if (!live) {
             palette.show(items);
             return;
@@ -810,6 +842,129 @@ public class MainWindow {
                     () -> openArtifactPreview(current, artifact.path)));
         }
         palette.show(items);
+    }
+
+    private void showGlobalSearch() {
+        if (palette != null && palette.isShowing()) palette.hide();
+        if (globalSearch != null) globalSearch.show();
+    }
+
+    private void openGlobalSearchResult(com.minion.core.storage.GlobalSessionSearch.Result result) {
+        if (result == null) return;
+        SessionHandle target = manager.findSession(result.workspaceName, result.sessionId);
+        if (target == null) {
+            Alert alert = new Alert(Alert.AlertType.INFORMATION,
+                    "会话已删除或项目不可用，无法打开这条搜索结果。", ButtonType.OK);
+            alert.initOwner(stage);
+            alert.setHeaderText(null);
+            Theme.style(alert);
+            alert.show();
+            return;
+        }
+        manager.openSessionAcrossProjects(target, feedback -> {
+            if (feedback != null && !feedback.isEmpty() && !feedback.startsWith("正在打开")) {
+                Platform.runLater(() -> {
+                    if (chatView != null && chatView.handle() == target)
+                        chatView.appendSystemLine("打开搜索结果失败：" + feedback);
+                });
+                return;
+            }
+            if (feedback != null && feedback.startsWith("正在打开")) return;
+            Platform.runLater(() -> {
+                if (manager.currentSession() != target || chatView == null) return;
+                if (result.artifact && result.anchorText != null
+                        && !result.anchorText.trim().isEmpty()) {
+                    openArtifactPreview(target, result.anchorText);
+                    return;
+                }
+                String anchor = result.anchorText == null || result.anchorText.trim().isEmpty()
+                        ? result.snippet : result.anchorText;
+                boolean found = chatView.focusText(anchor);
+                String query = anchor;
+                if (!found && result.snippet != null && !result.snippet.trim().isEmpty()) {
+                    query = result.snippet;
+                    found = chatView.focusText(query);
+                }
+                final boolean located = found;
+                final String finalQuery = query;
+                Platform.runLater(() -> Platform.runLater(() ->
+                        scrollTranscriptToText(finalQuery, located, result)));
+            });
+        });
+    }
+
+    private void scrollTranscriptToText(String query, boolean found,
+                                        com.minion.core.storage.GlobalSessionSearch.Result result) {
+        Node content = chatScroll == null ? null : chatScroll.getContent();
+        Node hit = found && content != null ? findTextNode(content, query) : null;
+        if (hit == null) {
+            if (chatView != null) chatView.appendSystemLine("已在「"
+                    + (result.title == null ? result.sessionId : result.title)
+                    + "」打开；目标消息不在当前加载分页，可用会话内查找继续定位。");
+            return;
+        }
+        Node row = hit;
+        while (row.getParent() != null && row.getParent() != content) row = row.getParent();
+        double viewport = chatScroll.getViewportBounds().getHeight();
+        double height = content.getLayoutBounds().getHeight();
+        double scrollable = height - viewport;
+        if (scrollable > 0) {
+            double y = 0;
+            for (Node node = row; node != content && node != null; node = node.getParent())
+                y += node.getLayoutY();
+            chatScroll.setVvalue(Math.max(0, Math.min(1, (y - 24) / scrollable)));
+        }
+        hit.getStyleClass().add("search-hit");
+        PauseTransition clear = new PauseTransition(Duration.seconds(1.6));
+        clear.setOnFinished(event -> hit.getStyleClass().remove("search-hit"));
+        clear.play();
+    }
+
+    static Node findTextNode(Node root, String query) {
+        if (root == null || query == null || query.trim().isEmpty()) return null;
+        String needle = java.text.Normalizer.normalize(query, java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ").trim();
+        if (needle.isEmpty()) return null;
+        String text = null;
+        if (root instanceof javafx.scene.control.Labeled)
+            text = ((javafx.scene.control.Labeled) root).getText();
+        else if (root instanceof javafx.scene.control.TextInputControl)
+            text = ((javafx.scene.control.TextInputControl) root).getText();
+        else if (root instanceof javafx.scene.text.Text)
+            text = ((javafx.scene.text.Text) root).getText();
+        else if (root instanceof javafx.scene.text.TextFlow) {
+            StringBuilder joined = new StringBuilder();
+            collectDisplayedText(root, joined);
+            text = joined.toString();
+        }
+        if (text != null) {
+            String normalized = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC)
+                    .toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ");
+            if (normalized.contains(needle)) return root;
+        }
+        if (root instanceof javafx.scene.Parent)
+            for (Node child : ((javafx.scene.Parent) root).getChildrenUnmodifiable()) {
+                Node found = findTextNode(child, query);
+                if (found != null) return found;
+            }
+        return null;
+    }
+
+    private static void collectDisplayedText(Node node, StringBuilder out) {
+        if (node == null) return;
+        if (node instanceof javafx.scene.text.Text) {
+            String text = ((javafx.scene.text.Text) node).getText();
+            if (text != null) out.append(text);
+        } else if (node instanceof javafx.scene.control.Labeled) {
+            String text = ((javafx.scene.control.Labeled) node).getText();
+            if (text != null) out.append(text);
+        } else if (node instanceof javafx.scene.control.TextInputControl) {
+            String text = ((javafx.scene.control.TextInputControl) node).getText();
+            if (text != null) out.append(text);
+        }
+        if (node instanceof javafx.scene.Parent)
+            for (Node child : ((javafx.scene.Parent) node).getChildrenUnmodifiable())
+                collectDisplayedText(child, out);
     }
 
     /** 切换主题并落盘（ui.theme）：主窗口整棵树立即换肤，之后新开的窗口随之 */

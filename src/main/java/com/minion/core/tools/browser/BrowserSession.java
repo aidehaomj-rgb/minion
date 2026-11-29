@@ -11,7 +11,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Base64;
+import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.PathsGuard;
 
@@ -26,6 +28,8 @@ public class BrowserSession {
     private volatile String currentUrl = "";
     private volatile boolean domainsEnabled;
     private volatile boolean helperInjected;
+    private volatile long accessibilitySnapshotVersion;
+    private volatile AccessibilitySnapshot accessibilitySnapshot;
     private final BrowserReliability reliability = new BrowserReliability(this);
     private Path downloadDirectory;
     private long downloadCursor;
@@ -56,6 +60,11 @@ public class BrowserSession {
             throw new IOException("浏览器启动失败: " + e.getMessage());
         }
         client.connect(ws);
+    }
+
+    private void invalidateAccessibilitySnapshot() {
+        accessibilitySnapshotVersion++;
+        accessibilitySnapshot = null;
     }
 
     /** Network/Runtime 事件域启用(幂等):网络记录与 console 日志的前提 */
@@ -90,6 +99,7 @@ public class BrowserSession {
         JsonObject navigation = client.command("Page.navigate", params);
         if (navigation.has("errorText")) throw new IOException("导航失败: " + navigation.get("errorText").getAsString());
         helperInjected = false;
+        invalidateAccessibilitySnapshot();
         currentUrl = url;
         if (navigation.has("loaderId")) waitForLoader(navigation.get("loaderId").getAsString(),15000);
         waitForPage(15000);
@@ -107,6 +117,7 @@ public class BrowserSession {
         back.addProperty("entryId", history.getAsJsonArray("entries").get(index - 1).getAsJsonObject().get("id").getAsInt());
         client.command("Page.navigateToHistoryEntry", back);
         helperInjected = false;
+        invalidateAccessibilitySnapshot();
         waitForPage(15000);
         return "已后退";
     }
@@ -117,6 +128,7 @@ public class BrowserSession {
         enableDomains();
         client.command("Page.reload", new JsonObject());
         helperInjected = false;
+        invalidateAccessibilitySnapshot();
         waitForPage(15000);
         return "已刷新";
     }
@@ -352,8 +364,199 @@ public class BrowserSession {
         JsonArray pages=JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();String endpoint=null,url="";
         for(JsonElement e:pages){JsonObject p=e.getAsJsonObject();if(targetId.equals(value(p,"id"))){endpoint=value(p,"webSocketDebuggerUrl");url=value(p,"url");break;}}
         if(endpoint==null||endpoint.isEmpty())throw new IOException("标签页不存在: "+targetId);
-        client.disconnect();domainsEnabled=false;helperInjected=false;client.connect(endpoint);currentUrl=url;enableDomains();
+        client.disconnect();domainsEnabled=false;helperInjected=false;invalidateAccessibilitySnapshot();client.connect(endpoint);currentUrl=url;enableDomains();
         return "已切换标签页: "+targetId+"  "+url;
+    }
+
+    /**
+     * Read the current page's accessibility tree and assign model-facing refs e1..eN.
+     * Layout bounds are best-effort; semantic nodes remain usable when DOMSnapshot is unavailable.
+     */
+    public synchronized JsonObject accessibilitySnapshot() throws IOException {
+        assertAutomaticAllowed();
+        ensureConnected();
+        enableDomains();
+        client.command("Accessibility.enable", new JsonObject());
+        client.command("DOM.enable", new JsonObject());
+        JsonObject treeParams = new JsonObject();
+        treeParams.addProperty("depth", -1);
+        treeParams.addProperty("fetchRelatives", false);
+        JsonObject tree = client.command("Accessibility.getFullAXTree", treeParams);
+        JsonObject domSnapshot = new JsonObject();
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("includeDOMRects", true);
+            domSnapshot = client.command("DOMSnapshot.captureSnapshot", params);
+        } catch (IOException unavailable) {
+            // Bounds are advisory. Visibility filtering still uses CDP's ignored/hidden flags.
+        }
+        int width = 0, height = 0;
+        try {
+            JsonObject metrics = client.command("Page.getLayoutMetrics", new JsonObject());
+            JsonObject viewport = metrics.has("cssLayoutViewport")
+                    ? metrics.getAsJsonObject("cssLayoutViewport")
+                    : metrics.has("layoutViewport") ? metrics.getAsJsonObject("layoutViewport") : null;
+            if (viewport != null) {
+                width = integer(viewport, "clientWidth", 0);
+                height = integer(viewport, "clientHeight", 0);
+            }
+        } catch (IOException ignored) { }
+        JsonObject page = reliability.probe("", "", false);
+        long version = ++accessibilitySnapshotVersion;
+        AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(
+                tree, domSnapshot, width, height, version,
+                value(page, "pageVersion"), value(page, "title"), value(page, "url"));
+        accessibilitySnapshot = snapshot;
+        return snapshot.toJson();
+    }
+
+    /** Execute a semantic action against a ref from the latest accessibility snapshot. */
+    public synchronized JsonObject accessibilityAction(String action, JsonObject args) throws IOException {
+        assertAutomaticAllowed();
+        ensureConnected();
+        enableDomains();
+        AccessibilitySnapshot snapshot = accessibilitySnapshot;
+        String rawRef = text(args, "ref");
+        AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(rawRef);
+        if (snapshot == null || target == null)
+            throw new IOException("ref 不存在或快照已失效；请先执行 action=ax_snapshot");
+        if (!text(args, "frameSelector").isEmpty())
+            throw new IOException("ref 动作只作用于顶层 AX 快照；iframe 请使用明确 selector");
+        String expected = text(args, "expectedVersion");
+        boolean sideEffect = Arrays.asList("click", "type", "select").contains(action);
+        if (expected.isEmpty() && sideEffect)
+            throw new IOException("ref 动作需要 ax_snapshot 返回的 expectedVersion；未执行");
+        if (!expected.isEmpty() && !expected.equals("ax-" + snapshot.version())
+                && !expected.equals(String.valueOf(snapshot.version())))
+            throw new IOException("stale_ax_snapshot: 页面快照已改变，请重新执行 ax_snapshot；未执行");
+        JsonObject beforePage = reliability.probe("", "", false);
+        if (BrowserReliability.bool(beforePage, "authRequired")) {
+            reliability.pause("检测到可见登录/验证码控件，需要人工接管");
+            throw new IOException(reliability.state().toString());
+        }
+        if (!snapshot.pageVersion().isEmpty()
+                && !snapshot.pageVersion().equals(text(beforePage, "pageVersion")))
+            throw new IOException("stale_page: AX 快照生成后页面已变化，请重新执行 ax_snapshot；未执行");
+
+        String receiptSelector = text(args, "receiptSelector");
+        if ("click".equals(action)) {
+            if (receiptSelector.isEmpty())
+                throw new IOException("click 必须指定动作后 receiptSelector，禁止无回执提交");
+            JsonObject prior = reliability.probe(receiptSelector, "", false);
+            if (BrowserReliability.matches(prior, text(args, "receiptText"))) {
+                JsonObject out = new JsonObject();
+                out.addProperty("status", "already_satisfied");
+                out.addProperty("actionExecuted", false);
+                out.addProperty("ref", target.ref);
+                out.add("receipt", prior);
+                return out;
+            }
+        }
+
+        String objectGroup = "minion-ax-" + UUID.randomUUID();
+        boolean uncertainStarted = false;
+        boolean definiteNoExecution = false;
+        try {
+            JsonObject resolve = new JsonObject();
+            resolve.addProperty("backendNodeId", target.backendNodeId);
+            resolve.addProperty("objectGroup", objectGroup);
+            JsonObject resolved = client.command("DOM.resolveNode", resolve);
+            if (!resolved.has("object") || !resolved.getAsJsonObject("object").has("objectId"))
+                throw new IOException("AX ref 无法解析到 DOM 节点；未执行");
+            String objectId = resolved.getAsJsonObject("object").get("objectId").getAsString();
+
+            JsonObject call = new JsonObject();
+            call.addProperty("objectId", objectId);
+            call.addProperty("returnByValue", true);
+            call.addProperty("awaitPromise", false);
+            call.addProperty("functionDeclaration", accessibilityFunction());
+            JsonArray arguments = new JsonArray();
+            JsonObject actionArg = new JsonObject(); actionArg.addProperty("value", action); arguments.add(actionArg);
+            JsonObject valueArg = new JsonObject(); valueArg.addProperty("value", text(args, "value")); arguments.add(valueArg);
+            call.add("arguments", arguments);
+            if (sideEffect) {
+                reliability.beginUncertain("ax_" + action + ":" + target.ref);
+                uncertainStarted = true;
+            }
+            JsonObject response = client.command("Runtime.callFunctionOn", call);
+            if (response.has("exceptionDetails")) {
+                throw new IOException("AX 动作 JS 异常: "
+                        + value(response.getAsJsonObject("exceptionDetails"), "text"));
+            }
+            JsonObject observed = response.has("result") && response.getAsJsonObject("result").has("value")
+                    && response.getAsJsonObject("result").get("value").isJsonObject()
+                    ? response.getAsJsonObject("result").getAsJsonObject("value") : new JsonObject();
+            if (!"true".equals(value(observed, "executed"))) {
+                if (uncertainStarted) {
+                    reliability.finishUncertain();
+                    uncertainStarted = false;
+                }
+                definiteNoExecution = true;
+                throw new IOException("AX 动作明确未执行: " + value(observed, "reason"));
+            }
+
+            JsonObject after = null;
+            if ("click".equals(action)) {
+                long end = BrowserReliability.deadline(integer(args, "timeoutMs", 10000));
+                do {
+                    after = reliability.probe(receiptSelector, "", false);
+                    if (BrowserReliability.bool(after, "authRequired"))
+                        throw new IOException("动作后登录失效/验证码");
+                    if (BrowserReliability.matches(after, text(args, "receiptText"))) break;
+                    ArtifactVerifier.pause(100);
+                } while (System.nanoTime() < end);
+                if (!BrowserReliability.matches(after, text(args, "receiptText")))
+                    throw new IOException("动作后回执等待超时");
+            } else {
+                after = reliability.probe("", "", false);
+            }
+            if (uncertainStarted) {
+                reliability.finishUncertain();
+                uncertainStarted = false;
+            }
+            JsonObject receipt = new JsonObject();
+            receipt.addProperty("status", "passed");
+            receipt.addProperty("action", action);
+            receipt.addProperty("ref", target.ref);
+            receipt.addProperty("role", target.role);
+            receipt.addProperty("name", target.name);
+            receipt.addProperty("snapshotVersion", "ax-" + snapshot.version());
+            receipt.add("beforePage", beforePage);
+            receipt.add("afterPage", after);
+            receipt.add("executedNode", observed);
+            reliability.addReceipt(receipt);
+            return receipt;
+        } catch (IOException e) {
+            if (uncertainStarted) {
+                reliability.failedUncertain("AX ref 动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
+                throw new IOException(reliability.state().toString(), e);
+            }
+            if (definiteNoExecution) throw e;
+            throw new IOException(e.getMessage(), e);
+        } finally {
+            try {
+                JsonObject release = new JsonObject();
+                release.addProperty("objectGroup", objectGroup);
+                client.command("Runtime.releaseObjectGroup", release);
+            } catch (IOException ignored) { }
+        }
+    }
+
+    private static String accessibilityFunction() {
+        return "function(action,value){"
+                + "var e=this;if(!e||!e.isConnected)return {executed:false,reason:'not_connected'};"
+                + "var w=e.ownerDocument.defaultView;function visible(x){if(!x||!x.getClientRects().length)return false;for(var n=x;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
+                + "if(!visible(e))return {executed:false,reason:'not_visible'};"
+                + "e.scrollIntoView({block:'center',inline:'nearest'});var r=e.getBoundingClientRect();"
+                + "var disabled=!!(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]'));"
+                + "if(disabled)return {executed:false,reason:'disabled'};"
+                + "var info={tag:String(e.tagName||''),role:String(e.getAttribute('role')||''),text:String(e.innerText||e.textContent||'').slice(0,300),rect:{x:r.left,y:r.top,width:r.width,height:r.height}};"
+                + "if(action==='click'){var hit=e.ownerDocument.elementFromPoint(r.left+r.width/2,r.top+r.height/2);if(!hit||(hit!==e&&!e.contains(hit)))return {executed:false,reason:'covered'};e.click();info.executed=true;return info;}"
+                + "if(action==='type'){e.focus();if(e.isContentEditable||e.getAttribute('contenteditable')!==null){var ok=false;try{if(e.ownerDocument.execCommand)ok=e.ownerDocument.execCommand('insertText',false,value);}catch(x){}if(!ok)e.textContent=value;}else{var pd=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');if(pd&&pd.set)pd.set.call(e,value);else e.value=value;}e.dispatchEvent(new w.Event('input',{bubbles:true}));e.dispatchEvent(new w.Event('change',{bubbles:true}));info.executed=true;return info;}"
+                + "if(action==='select'){if(String(e.tagName)!=='SELECT')return {executed:false,reason:'not_select'};e.focus();e.value=value;if(e.value!==value)return {executed:false,reason:'option_not_found'};e.dispatchEvent(new w.Event('change',{bubbles:true}));info.executed=true;return info;}"
+                + "if(action==='hover'){e.dispatchEvent(new w.MouseEvent('mouseover',{bubbles:true,view:w}));e.dispatchEvent(new w.MouseEvent('mouseenter',{bubbles:false,view:w}));info.executed=true;return info;}"
+                + "if(action==='scroll_into_view'){info.executed=true;return info;}"
+                + "return {executed:false,reason:'unsupported_action'};}";
     }
 
     public synchronized String closeTab(String targetId) throws IOException {
@@ -362,6 +565,11 @@ public class BrowserSession {
     }
 
     private static String value(JsonObject o,String key){return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():"";}
+    private static String text(JsonObject o,String key){return value(o,key);}
+    private static int integer(JsonObject o,String key,int fallback){
+        try{return o!=null&&o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsInt():fallback;}
+        catch(RuntimeException invalid){return fallback;}
+    }
 
     private List<JsonObject> eventData(String prefix) {
         List<JsonObject> out = new java.util.ArrayList<JsonObject>();

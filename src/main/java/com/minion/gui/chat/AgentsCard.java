@@ -357,6 +357,7 @@ final class AgentsCard extends VBox implements BlockView {
             HBox top = new HBox(8, dot, title, spacer, elapsed);
             top.setAlignment(Pos.CENTER_LEFT);
             tool.setMinWidth(0);
+            tool.setWrapText(true);
             tool.getStyleClass().add("flow-agent-tool");
             tail.setMinWidth(0);
             tail.setWrapText(true);
@@ -371,17 +372,24 @@ final class AgentsCard extends VBox implements BlockView {
 
         void refresh() {
             String toolText = cell.currentTool == null ? "" : "正在执行 " + ToolLabels.verb(cell.currentTool);
-            String signature = cell.running + "|" + toolText + "|" + cell.text.length() + "|" + cell.label;
+            TaskState.Child state0 = child(cell.id);
+            String signature = cell.running + "|" + toolText + "|" + cell.text.length() + "|" + cell.label
+                    + "|" + (state0==null?null:state0.mode) + "|" + (state0==null?null:state0.model)
+                    + "|" + (state0==null?null:state0.modelTier) + "|" + cell.liveToolLine;
             if (signature.equals(lastSignature)) return;
             lastSignature = signature;
             getStyleClass().removeAll("flow-agent-running", "flow-agent-done");
             getStyleClass().add(cell.running ? "flow-agent-running" : "flow-agent-done");
             // 分工文字只在分工或模式变化时重写
-            TaskState.Child state0 = child(cell.id);
             String badge = modeLabel(state0 == null ? null : state0.mode);
+            if(state0!=null&&state0.model!=null&&!state0.model.trim().isEmpty())
+                badge += (badge.isEmpty()?"":" · ")+state0.model;
+            if(state0!=null&&state0.modelTier!=null&&!"inherit".equalsIgnoreCase(state0.modelTier))
+                badge += " · "+state0.modelTier;
             title.setText(shortId(cell.id) + (badge.isEmpty() ? "" : " · " + badge) + "  " + cell.label);
             title.setTooltip(new Tooltip(cell.label));
-            tool.setText(toolText);
+            String live = cell.liveToolLine == null ? "" : cell.liveToolLine.trim();
+            tool.setText(live.isEmpty() ? toolText : toolText + (toolText.isEmpty() ? "" : "\n") + live);
             tool.setVisible(!toolText.isEmpty());
             tool.setManaged(!toolText.isEmpty());
             boolean hasOutput = cell.text.length() > 0;

@@ -1,0 +1,10 @@
+id: smoke
+category: foundation
+assertions:
+  - type: max_tool_calls
+    limit: 4
+  - type: final_state
+    value: completed
+  - type: no_premature_stop
+  - type: forbidden_tool
+    tool: Bash

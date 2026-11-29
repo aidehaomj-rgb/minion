@@ -9,6 +9,7 @@ import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuItem;
 import javafx.scene.input.ContextMenuEvent;
+import javafx.scene.text.TextFlow;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -122,8 +123,9 @@ public class BlockNodeFactoryTest {
             assertEquals(2, card.getChildren().size());
             assertTrue(card.getChildren().get(0).getStyleClass().contains("md-code-header"));
             assertTrue(card.getChildren().get(1).getStyleClass().contains("md-code-body"));
-            Label body = (Label) card.getChildren().get(1);
-            assertEquals("int x = 1;", body.getText());
+            Node body = card.getChildren().get(1);
+            assertTrue("代码正文应为可高亮 TextFlow", body instanceof TextFlow);
+            assertTrue(body.getStyleClass().contains("md-code-body"));
         });
     }
 

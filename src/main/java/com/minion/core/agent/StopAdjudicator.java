@@ -96,7 +96,8 @@ final class StopAdjudicator {
                 }
                 if(e.file!=null) {
                     files.add(e.file);
-                    if(Boolean.TRUE.equals(e.mutation)&&java.util.Arrays.asList("Write","Edit","Excel","Document","Database").contains(e.tool)
+                    if(Boolean.TRUE.equals(e.mutation)&&(com.minion.core.tools.TextEditTools.isTextEdit(e.tool)
+                            ||java.util.Arrays.asList("Excel","Document","Database").contains(e.tool))
                             &&!internalEvidencePath(e.file.path))outputFiles.add(e.file);
                     FileEvidence saved=checkpointByPath.get(e.file.path);
                     if(saved!=null && e.success && ("Read".equals(e.tool)||"ArtifactVerification".equals(e.tool))

@@ -27,6 +27,13 @@ public final class ChildAgentUi implements AgentUi {
     @Override public void onToolResult(String name,ToolResult result) {
         emit("TOOL_RESULT",name,result==null?"ok":(result.ok?"ok\n":"error:")+(result.output==null?"":result.output));
     }
+    @Override public void onToolOutput(String callId,String name,String chunk,boolean stderr) {
+        JsonObject data=new JsonObject();
+        data.addProperty("toolUseId",callId);
+        data.addProperty("toolName",name);
+        data.addProperty("stderr",stderr);
+        emit("TOOL_OUTPUT",chunk,data);
+    }
     @Override public synchronized void onSubAgentDone(String text) { finish(text); }
     public synchronized void finish(String text) { if(!ended){ended=true;emit("DONE",text,null);} }
     @Override public void onWarning(String text) { emit("WARNING",text,null); }

@@ -246,6 +246,158 @@ public class BrowserToolsTest {
         assertTrue(r.output, r.output.contains("JS 异常"));
     }
 
+    @Test
+    public void axSnapshotRefActionRequiresCurrentVersionAndPreservesReceiptGate() {
+        AxCdp fake = new AxCdp();
+        fake.connected = true;
+        BrowserSession session = new BrowserSession(new FailingLauncher(), fake);
+        BrowserActionTool tool = new BrowserActionTool(session);
+        ToolResult snapshot = tool.execute(json("action", "ax_snapshot"));
+        assertTrue(snapshot.output, snapshot.ok);
+        assertTrue(snapshot.output.contains("ax-1"));
+        assertTrue(snapshot.output.contains("[e1] button \\\"提交\\\""));
+
+        JsonObject stale = json2("action", "click", "ref", "@e1");
+        stale.addProperty("expectedVersion", "ax-0");
+        stale.addProperty("receiptSelector", "#done");
+        stale.addProperty("receiptText", "saved");
+        ToolResult rejected = tool.execute(stale);
+        assertFalse(rejected.ok);
+        assertTrue(rejected.output, rejected.output.contains("stale_ax_snapshot"));
+        assertFalse(fake.clicked);
+
+        JsonObject click = json2("action", "click", "ref", "@e1");
+        click.addProperty("expectedVersion", "ax-1");
+        click.addProperty("receiptSelector", "#done");
+        click.addProperty("receiptText", "saved");
+        ToolResult result = tool.execute(click);
+        assertTrue(result.output, result.ok);
+        assertTrue(result.output.contains("passed"));
+        assertTrue(fake.clicked);
+        assertNotNull(fake.functionDeclaration);
+        assertTrue(fake.functionDeclaration.startsWith("function(action,value){"));
+        assertFalse(fake.functionDeclaration.endsWith(")()"));
+        assertTrue(fake.functionDeclaration.contains("isContentEditable"));
+        assertEquals(1, session.automationState().getAsJsonArray("interactionReceipts").size());
+    }
+
+    @Test public void explicitlyNotExecutedRefDoesNotLockBrowserSession() {
+        AxCdp fake = new AxCdp();
+        fake.explicitFailure = true;
+        fake.connected = true;
+        BrowserSession session = new BrowserSession(new FailingLauncher(), fake);
+        BrowserActionTool tool = new BrowserActionTool(session);
+        assertTrue(tool.execute(json("action", "ax_snapshot")).ok);
+        JsonObject click = json2("action", "click", "ref", "@e1");
+        click.addProperty("expectedVersion", "ax-1");
+        click.addProperty("receiptSelector", "#done");
+        ToolResult result = tool.execute(click);
+        assertFalse(result.ok);
+        assertTrue(result.output, result.output.contains("明确未执行"));
+        assertEquals("ready", session.automationState().get("status").getAsString());
+    }
+
+    @Test public void authRequiredRefActionPausesBeforeAnyCommandAndJsExceptionIsReported() {
+        AxCdp auth = new AxCdp();
+        auth.auth = true;
+        auth.connected = true;
+        BrowserSession authSession = new BrowserSession(new FailingLauncher(), auth);
+        BrowserActionTool authTool = new BrowserActionTool(authSession);
+        assertTrue(authTool.execute(json("action", "ax_snapshot")).ok);
+        JsonObject click = json2("action", "click", "ref", "@e1");
+        click.addProperty("expectedVersion", "ax-1");
+        click.addProperty("receiptSelector", "#done");
+        ToolResult blocked = authTool.execute(click);
+        assertFalse(blocked.ok);
+        assertTrue(blocked.output, blocked.output.contains("waiting_user"));
+        assertEquals(0, count(auth.commands, "Runtime.callFunctionOn"));
+
+        AxCdp broken = new AxCdp();
+        broken.jsException = true;
+        broken.connected = true;
+        BrowserSession brokenSession = new BrowserSession(new FailingLauncher(), broken);
+        BrowserActionTool brokenTool = new BrowserActionTool(brokenSession);
+        assertTrue(brokenTool.execute(json("action", "ax_snapshot")).ok);
+        ToolResult failed = brokenTool.execute(click);
+        assertFalse(failed.ok);
+        assertTrue(failed.output, failed.output.contains("JS 异常"));
+    }
+
+    private static class AxCdp extends FakeCdpClient {
+        boolean clicked, auth, explicitFailure, jsException;
+        String functionDeclaration;
+        @Override public JsonObject command(String method, JsonObject params) {
+            commands.add(method);
+            if ("Runtime.evaluate".equals(method)) {
+                String expression = params.has("expression") ? params.get("expression").getAsString() : "";
+                JsonObject scene = new JsonObject();
+                scene.addProperty("pageVersion", "page-v1");
+                scene.addProperty("title", "demo");
+                scene.addProperty("url", "http://127.0.0.1/demo");
+                boolean receipt = expression.contains("d.querySelectorAll(\"#done\")");
+                scene.addProperty("visible", receipt ? clicked && !explicitFailure : true);
+                scene.addProperty("interactive", true);
+                scene.addProperty("authRequired", auth);
+                scene.addProperty("matches", 1);
+                scene.addProperty("text", receipt && clicked ? "saved" : "anchor");
+                JsonObject result = new JsonObject();
+                result.add("value", scene);
+                JsonObject response = new JsonObject();
+                response.add("result", result);
+                return response;
+            }
+            if ("Accessibility.getFullAXTree".equals(method)) {
+                JsonObject tree = new JsonObject();
+                com.google.gson.JsonArray nodes = new com.google.gson.JsonArray();
+                nodes.add(axNode("n1", "button", "提交", 11));
+                tree.add("nodes", nodes);
+                return tree;
+            }
+            if ("DOM.resolveNode".equals(method)) {
+                JsonObject object = new JsonObject();
+                object.addProperty("objectId", "obj-11");
+                JsonObject response = new JsonObject();
+                response.add("object", object);
+                return response;
+            }
+            if ("Runtime.callFunctionOn".equals(method)) {
+                functionDeclaration = params.get("functionDeclaration").getAsString();
+                if (jsException) {
+                    JsonObject details = new JsonObject();
+                    details.addProperty("text", "TypeError: boom");
+                    JsonObject response = new JsonObject();
+                    response.add("exceptionDetails", details);
+                    return response;
+                }
+                JsonObject value = new JsonObject();
+                if (explicitFailure) {
+                    value.addProperty("executed", "false");
+                    value.addProperty("reason", "covered");
+                } else {
+                    clicked = true;
+                    value.addProperty("executed", "true");
+                    value.addProperty("text", "提交");
+                }
+                JsonObject result = new JsonObject();
+                result.add("value", value);
+                JsonObject response = new JsonObject();
+                response.add("result", result);
+                return response;
+            }
+            return new JsonObject();
+        }
+    }
+
+    private static JsonObject axNode(String id, String role, String name, int backend) {
+        JsonObject node = new JsonObject();
+        node.addProperty("nodeId", id);
+        node.addProperty("ignored", false);
+        node.addProperty("backendDOMNodeId", backend);
+        JsonObject roleValue = new JsonObject(); roleValue.addProperty("value", role); node.add("role", roleValue);
+        JsonObject nameValue = new JsonObject(); nameValue.addProperty("value", name); node.add("name", nameValue);
+        return node;
+    }
+
     private static int count(java.util.List<String> list, String method) {
         int n = 0;
         for (String s : list) {

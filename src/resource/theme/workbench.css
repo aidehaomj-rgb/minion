@@ -36,6 +36,14 @@
     -wb-code-border: #30343d;
     -wb-code-fg: #dce1e8;
     -wb-inline-code: #8ec3f8;
+    -wb-tok-keyword: #c7a5ea;
+    -wb-tok-type: #8bb8ef;
+    -wb-tok-string: #9acb8f;
+    -wb-tok-number: #e4a27e;
+    -wb-tok-comment: #8c9cb3;
+    -wb-tok-annotation: #e0bd70;
+    -wb-tok-function: #b9d7f5;
+    -wb-tok-operator: #88c7d8;
     -wb-quote-bg: #22252b;
     -wb-collapsible-bg: #22252b;
     -wb-collapsible-hover: #292d34;
@@ -92,6 +100,14 @@
     -wb-code-border: #243349;
     -wb-code-fg: #d9e4f2;
     -wb-inline-code: #7cc0ff;
+    -wb-tok-keyword: #c7a5ea;
+    -wb-tok-type: #8bb8ef;
+    -wb-tok-string: #9acb8f;
+    -wb-tok-number: #e4a27e;
+    -wb-tok-comment: #8c9cb3;
+    -wb-tok-annotation: #e0bd70;
+    -wb-tok-function: #b9d7f5;
+    -wb-tok-operator: #88c7d8;
     -wb-quote-bg: #141d2c;
     -wb-collapsible-bg: #141c29;
     -wb-collapsible-hover: #1b2637;
@@ -141,6 +157,14 @@
     -wb-code-border: #3a4654;
     -wb-code-fg: #dce4ee;
     -wb-inline-code: #95c5ee;
+    -wb-tok-keyword: #c7a5ea;
+    -wb-tok-type: #8bb8ef;
+    -wb-tok-string: #9acb8f;
+    -wb-tok-number: #e4a27e;
+    -wb-tok-comment: #8c9cb3;
+    -wb-tok-annotation: #e0bd70;
+    -wb-tok-function: #b9d7f5;
+    -wb-tok-operator: #88c7d8;
     -wb-quote-bg: #27303b;
     -wb-collapsible-bg: #272f3a;
     -wb-collapsible-hover: #303a47;
@@ -190,6 +214,14 @@
     -wb-code-border: #d5dce5;
     -wb-code-fg: #24292f;
     -wb-inline-code: #1f5da8;
+    -wb-tok-keyword: #7a3e9d;
+    -wb-tok-type: #005cc5;
+    -wb-tok-string: #1a7f37;
+    -wb-tok-number: #b35c00;
+    -wb-tok-comment: #6e7781;
+    -wb-tok-annotation: #7b5900;
+    -wb-tok-function: #0550ae;
+    -wb-tok-operator: #0b7285;
     -wb-quote-bg: #f1f5fa;
     -wb-collapsible-bg: #f2f4f8;
     -wb-collapsible-hover: #e8ecf3;
@@ -240,6 +272,14 @@
     -wb-code-border: #1e3a47;
     -wb-code-fg: #d6eef2;
     -wb-inline-code: #6ce8d9;
+    -wb-tok-keyword: #c7a5ea;
+    -wb-tok-type: #8bb8ef;
+    -wb-tok-string: #9acb8f;
+    -wb-tok-number: #e4a27e;
+    -wb-tok-comment: #8c9cb3;
+    -wb-tok-annotation: #e0bd70;
+    -wb-tok-function: #b9d7f5;
+    -wb-tok-operator: #88c7d8;
     -wb-quote-bg: #102029;
     -wb-collapsible-bg: #0f1e26;
     -wb-collapsible-hover: #162b36;
@@ -290,6 +330,14 @@
     -wb-code-border: #2e2a4a;
     -wb-code-fg: #e2e0f5;
     -wb-inline-code: #b8a8ff;
+    -wb-tok-keyword: #c7a5ea;
+    -wb-tok-type: #8bb8ef;
+    -wb-tok-string: #9acb8f;
+    -wb-tok-number: #e4a27e;
+    -wb-tok-comment: #8c9cb3;
+    -wb-tok-annotation: #e0bd70;
+    -wb-tok-function: #b9d7f5;
+    -wb-tok-operator: #88c7d8;
     -wb-quote-bg: #19172b;
     -wb-collapsible-bg: #181629;
     -wb-collapsible-hover: #211f38;
@@ -340,6 +388,14 @@
     -wb-code-border: #d6cdbd;
     -wb-code-fg: #2b2622;
     -wb-inline-code: #a34928;
+    -wb-tok-keyword: #77458c;
+    -wb-tok-type: #245f9d;
+    -wb-tok-string: #376e3f;
+    -wb-tok-number: #9a4f20;
+    -wb-tok-comment: #7b7065;
+    -wb-tok-annotation: #805d00;
+    -wb-tok-function: #8f3f22;
+    -wb-tok-operator: #296d74;
     -wb-quote-bg: #f0ebe2;
     -wb-collapsible-bg: #efeae1;
     -wb-collapsible-hover: #e6dfd4;
@@ -390,6 +446,14 @@
     -wb-code-border: #143844;
     -wb-code-fg: #d5f4f6;
     -wb-inline-code: #6fe8dc;
+    -wb-tok-keyword: #c7a5ea;
+    -wb-tok-type: #8bb8ef;
+    -wb-tok-string: #9acb8f;
+    -wb-tok-number: #e4a27e;
+    -wb-tok-comment: #8c9cb3;
+    -wb-tok-annotation: #e0bd70;
+    -wb-tok-function: #b9d7f5;
+    -wb-tok-operator: #88c7d8;
     -wb-quote-bg: #0b1d26;
     -wb-collapsible-bg: #0b1d26;
     -wb-collapsible-hover: #112a34;
@@ -556,6 +620,9 @@
 .minion-workbench .transcript-user .msg-textarea .content { -fx-background-color: -wb-surface; }
 .minion-workbench .msg-textarea:focused { -fx-highlight-fill: -wb-highlight; }
 .minion-workbench .transcript-hint { -fx-text-fill: -wb-muted; -fx-font-size: 16px; -fx-padding: 6 0; }
+.minion-workbench .search-hit {
+    -fx-background-color: -wb-highlight; -fx-background-radius: 4; -fx-padding: 1 2;
+}
 .minion-workbench .history-navigation {
     -fx-alignment: center-left; -fx-padding: 0 0 5 0;
 }
@@ -1291,6 +1358,65 @@
     -fx-font-size: 14px;
     -fx-text-fill: -wb-code-fg;
 }
+
+.minion-workbench .md-code-token { -fx-fill: -wb-code-fg; }
+.minion-workbench .md-token-keyword { -fx-fill: -wb-tok-keyword; }
+.minion-workbench .md-token-type { -fx-fill: -wb-tok-type; }
+.minion-workbench .md-token-string { -fx-fill: -wb-tok-string; }
+.minion-workbench .md-token-number { -fx-fill: -wb-tok-number; }
+.minion-workbench .md-token-comment { -fx-fill: -wb-tok-comment; -fx-font-style: italic; }
+.minion-workbench .md-token-annotation { -fx-fill: -wb-tok-annotation; }
+.minion-workbench .md-token-function { -fx-fill: -wb-tok-function; }
+.minion-workbench .md-token-operator { -fx-fill: -wb-tok-operator; }
+.minion-workbench .md-token-diff-add { -fx-fill: -wb-success; }
+.minion-workbench .md-token-diff-del { -fx-fill: -wb-danger; }
+
+.minion-workbench .mermaid-card {
+    -fx-background-color: -wb-code-bg;
+    -fx-border-color: -wb-code-border;
+    -fx-border-radius: 7;
+    -fx-background-radius: 7;
+    -fx-padding: 8;
+}
+.minion-workbench .mermaid-header { -fx-padding: 0 0 6 0; }
+.minion-workbench .mermaid-kind {
+    -fx-text-fill: -wb-accent-strong;
+    -fx-font-family: "Consolas", monospace;
+    -fx-font-size: 11px;
+    -fx-font-weight: bold;
+}
+.minion-workbench .mermaid-toggle {
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-secondary;
+    -fx-border-color: -wb-border;
+    -fx-border-radius: 5;
+    -fx-padding: 2 7;
+}
+.minion-workbench .mermaid-diagram { -fx-padding: 4; }
+.minion-workbench .mermaid-nodes { -fx-padding: 2 0 6 0; }
+.minion-workbench .mermaid-relation { -fx-text-fill: -wb-secondary; -fx-padding: 2 4; }
+.minion-workbench .mermaid-lifeline { -fx-background-color: -wb-border; -fx-max-width: 1; }
+.minion-workbench .mermaid-node {
+    -fx-background-color: -wb-surface;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: -wb-border;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-padding: 6 10;
+}
+.minion-workbench .mermaid-edge { -fx-text-fill: -wb-link; }
+.minion-workbench .mermaid-message { -fx-text-fill: -wb-secondary; }
+.minion-workbench .mermaid-error { -fx-text-fill: -wb-warn; }
+.minion-workbench .mermaid-source { -fx-padding: 8; }
+
+.minion-workbench .flow-tool-live {
+    -fx-background-color: -wb-code-bg;
+    -fx-text-fill: -wb-muted;
+    -fx-font-family: "Consolas", monospace;
+    -fx-font-size: 11px;
+    -fx-padding: 6 8 6 8;
+    -fx-background-radius: 5;
+}
 .minion-workbench .md-table {
     -fx-background-color: -wb-border;
     -fx-background-radius: 8;
@@ -1825,6 +1951,7 @@
 .minion-workbench .palette-hint { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
 .minion-workbench .palette-empty { -fx-text-fill: -wb-muted; -fx-padding: 12 6; }
 .minion-workbench .palette-footer { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 4 4 0 4; }
+.minion-workbench .global-search-scope { -fx-text-fill: -wb-secondary; -fx-font-size: 12px; }
 
 /* ===== 一体顶栏（路线图 T10，仅新对话界面）：单行 38px；经典界面的 .topbar 两行布局不受影响 ===== */
 .minion-workbench .unified-topbar {

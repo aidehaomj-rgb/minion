@@ -31,10 +31,12 @@ import com.minion.core.skills.Skill;
 import com.minion.core.skills.SkillSet;
 import com.minion.core.storage.SessionStore;
 import com.minion.core.tools.BashTool;
+import com.minion.core.tools.ApplyPatchTool;
 import com.minion.core.tools.EditTool;
 import com.minion.core.tools.GlobTool;
 import com.minion.core.tools.GrepTool;
 import com.minion.core.tools.ReadTool;
+import com.minion.core.tools.MultiEditTool;
 import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolRegistry;
@@ -164,6 +166,9 @@ public class SessionManager {
     /** 工作空间名 → 上下文。除 FX 线程外，MCP 连接线程（registerMcpToolsToAllSessions）、
      *  jobClock 线程（tickJobs）与导航加载线程也会读——用并发容器，遍历不再依赖「仅 FX 线程」假设 */
     private final Map<String, WorkspaceCtx> ctxByName = new java.util.concurrent.ConcurrentHashMap<String, WorkspaceCtx>();
+    /** One local Team mailbox runner per workspace. */
+    private final Map<String, com.minion.core.team.TeammateRunner> teamRunners =
+            new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.team.TeammateRunner>();
     /** 技能快照按空间缓存。仅 FX 线程访问：读于 createSession / currentSkills（及构造期
      *  restoreSessions），失效于 updateWorkspace / renameWorkspace / deleteWorkspace 的同步段
      *  （finishDeleteWorkspace 的后台 daemon 段不触碰）——与 ctxByName 同一线程模型 */
@@ -251,6 +256,7 @@ public class SessionManager {
         }
         loadWorkspaceContexts();
         this.currentWorkspaceName = workspaces.currentName();
+        syncMcpRoots();
         DiagnosticLog.info("startup", "会话列表就绪，未打开历史不创建运行时；elapsedMs="
                 + (System.nanoTime() - startupStarted) / 1000000);
         // No scheduled work is dispatched until JavaFX is running. Existing enabled jobs
@@ -764,6 +770,8 @@ public class SessionManager {
         registry.register(new com.minion.core.tools.chart.ChartTool(workspace, tmpDir));   // 路线图 T21：真实数据的柱/折/饼图（Java2D，零依赖）
         registry.register(new WriteTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
         registry.register(new EditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
+        registry.register(new MultiEditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
+        registry.register(new ApplyPatchTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
         registry.register(new GlobTool(workspace, skillsDir, tmpDir, gate));
         registry.register(new GrepTool(workspace, skillsDir, tmpDir, gate));
         ProcessTool processTool = new ProcessTool(workspace);
@@ -791,7 +799,8 @@ public class SessionManager {
             String workDir = workspace.workDir();
             registry.register(new com.minion.core.team.TeamTools.TeamCreateTool(workDir));
             registry.register(new com.minion.core.team.TeamTools.TeamDeleteTool(workDir));
-            registry.register(new com.minion.core.team.TeamTools.SendMessageTool(workDir));
+            registry.register(new com.minion.core.team.TeamTools.SendMessageTool(
+                    workDir,teamRunnerFor(ctx)::wake));
         }
         // §Cron 定时任务登记面：同一 LocalJobs 账本（唯一真源；新任务默认不启用，用户工作台门控）
         try {
@@ -1192,6 +1201,46 @@ public class SessionManager {
         return skillsOf(currentWorkspaceName).skills;
     }
 
+    public com.minion.core.team.TeammateRunner teamRunner() {
+        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
+        return ctx==null?null:teamRunnerFor(ctx);
+    }
+
+    private com.minion.core.team.TeammateRunner teamRunnerFor(WorkspaceCtx ctx) {
+        return teamRunners.computeIfAbsent(ctx.name,n ->
+                new com.minion.core.team.TeammateRunner(ctx.workspace.workDir(),config,
+                        () -> models.defaultModel() == null ? null : models.defaultModel().copy(),
+                        mc -> newLlm(mc)));
+    }
+
+    public Path teamsRoot() {
+        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
+        return ctx==null?null:com.minion.core.team.TeamTools.teamsRoot(ctx.workspace.workDir());
+    }
+
+    public List<String> teamPresetNames() { return com.minion.core.team.TeamPresets.names(); }
+    public List<String> teamRoles(String preset) { return com.minion.core.team.TeamPresets.roles(preset); }
+
+    public String startTeamPreset(String team,String preset) {
+        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
+        if(ctx==null)return "当前没有可用工作区";
+        try {
+            List<String> roles=com.minion.core.team.TeamPresets.roles(preset);
+            new com.minion.core.team.TeamMailbox(com.minion.core.team.TeamTools.teamsRoot(
+                    ctx.workspace.workDir()),team).create(roles);
+            com.minion.core.team.TeammateRunner runner=teamRunnerFor(ctx);
+            for(String role:com.minion.core.team.TeamPresets.workerRoles(preset))runner.start(team,role);
+            return "团队 "+team+" 已启动（"+preset+"）："+String.join("、",roles);
+        }catch(Exception e){return "团队启动失败: "+e.getMessage();}
+    }
+
+    public String stopTeam(String team) {
+        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
+        if(ctx==null)return "当前没有可用工作区";
+        teamRunnerFor(ctx).stopTeam(team);
+        return "团队 "+team+" 已停止";
+    }
+
     /** 新建 LlmClient（模型配置工厂；GUI 弹窗切模型也用它） */
     public LlmClient newLlm(ModelConfig mc) {
         return new DeepSeekClient(mc.url, mc.apiKey, mc.modelName,
@@ -1582,10 +1631,12 @@ public class SessionManager {
                         com.minion.core.llm.ModelCapabilityProfile.State.UNSUPPORTED));
             }catch(Exception unavailable){/* 能力存储写失败不影响当前会话的运行期抑制 */}
         });
+        loop.setChildModelTierResolver(this::modelDisplayForTier);
+        loop.setChildExploreDefaultTierSupplier(()->config.get("agent.child.exploreDefaultTier","inherit"));
         loop.setRootedRuntimeFactory((name,id,executionRoot) -> {
             ModelConfig mc=name==null||name.trim().isEmpty()
                     ? (parent.runtimeModelConfig==null?modelForSession(parent):parent.runtimeModelConfig.copy())
-                    : models.get(name); // Explicit model is reserved for side questions, never task subagents.
+                    : models.get(name); // Explicit child model must resolve to a user-configured display name.
             if(mc==null) throw new IllegalArgumentException("指定模型不存在: "+name);
             Workspace isolated=new Workspace(executionRoot==null?ctx.workspace.workDir():executionRoot);
             List<String> roots=new ArrayList<String>(ctx.workspace.extraAllowedDirs());
@@ -1606,6 +1657,21 @@ public class SessionManager {
                 return new AgentRuntime(client,mc.displayName,safe,mc.compressThreshold,mc.maxOutputTokens,mc.stableContextTokens,tools,isolated,true);
             } catch(RuntimeException e) { client.close(); throw e; }
         });
+    }
+
+    private String modelDisplayForTier(String tier) {
+        String configured=config.get("model.tier."+tier,"");
+        if(configured==null||configured.trim().isEmpty())return null;
+        ModelConfig exact=models.get(configured.trim());
+        if(exact==null)for(ModelConfig candidate:models.list())
+            if(candidate.displayName!=null&&candidate.displayName.equalsIgnoreCase(configured.trim())){exact=candidate;break;}
+        if(exact!=null)return exact.displayName;
+        ModelConfig unique=null;
+        for(ModelConfig candidate:models.list())if(candidate.modelName!=null&&candidate.modelName.equalsIgnoreCase(configured.trim())) {
+            if(unique!=null)return null;
+            unique=candidate;
+        }
+        return unique==null?null:unique.displayName;
     }
 
     public void configureAgentDefaults(SessionHandle h,String model,String mode,String tools) {
@@ -1878,6 +1944,27 @@ public class SessionManager {
     }
 
     public List<SessionHandle> sessions() { return sessions(currentWorkspaceName,false); }
+
+    /** Read-only cross-session search; callers should run it on a background executor. */
+    public List<com.minion.core.storage.GlobalSessionSearch.Result> searchSessions(
+            String query, boolean allProjects, int limit) throws IOException {
+        return searchSessions(query, allProjects, limit, () -> false);
+    }
+
+    public List<com.minion.core.storage.GlobalSessionSearch.Result> searchSessions(
+            String query, boolean allProjects, int limit,
+            java.util.function.BooleanSupplier cancelled) throws IOException {
+        java.util.List<com.minion.core.storage.GlobalSessionSearch.Project> projects =
+                new ArrayList<com.minion.core.storage.GlobalSessionSearch.Project>();
+        for (WorkspaceCtx ctx : ctxByName.values()) {
+            if (!allProjects && !java.util.Objects.equals(ctx.name, currentWorkspaceName)) continue;
+            projects.add(new com.minion.core.storage.GlobalSessionSearch.Project(
+                    ctx.name, WorkspaceManager.sessionDirFor(jarDir, ctx.name)));
+        }
+        return new com.minion.core.storage.GlobalSessionSearch().search(
+                projects, query, Math.max(1, Math.min(200, limit)), cancelled);
+    }
+
     /** Metadata-only project projection: never switch workspace or hydrate a conversation. */
     public List<SessionHandle> sessions(String workspaceName,boolean includeArchived) {
         WorkspaceCtx ctx = ctxByName.get(workspaceName);
@@ -2048,7 +2135,20 @@ public class SessionManager {
         currentWorkspaceName = name;
         currentSession = null;
         workspaces.setCurrent(name);
+        syncMcpRoots();
         notifyWorkspaceChanged();
+    }
+
+    private void syncMcpRoots() {
+        if(mcp==null)return;
+        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
+        if(ctx==null)return;
+        try {
+            mcp.setRoots(java.util.Collections.singletonList(
+                    Paths.get(ctx.workspace.workDir()).toUri().toString()));
+        } catch (Exception ignored) {
+            // Roots are advisory; a bad path must not prevent workspace switching.
+        }
     }
 
     /** 新建工作空间：配置落盘 + 建上下文（不自动切换，用户点击列表项切换）。false=名称非法或重名 */
@@ -2993,6 +3093,10 @@ public class SessionManager {
         navigationLoader.shutdownNow();
         jobClock.shutdownNow();
         branches.shutdownNow();
+        for (com.minion.core.team.TeammateRunner runner : teamRunners.values()) {
+            try { runner.stopAll(); } catch (RuntimeException ignored) { }
+        }
+        teamRunners.clear();
         for (com.minion.core.bridge.IdeBridge bridge : ideBridges.values()) {
             try { bridge.close(); } catch (Exception ignored) { }
         }

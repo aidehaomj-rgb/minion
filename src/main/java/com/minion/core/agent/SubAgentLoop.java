@@ -661,7 +661,8 @@ public class SubAgentLoop {
             else {facts.addProperty("mode",child.mode);facts.addProperty("allowedTools",child.allowedTools);}
             List<FileEvidence> files=new ArrayList<FileEvidence>(),outputs=new ArrayList<FileEvidence>();
             synchronized(taskState){for(TaskState.Evidence e:taskState.evidence)if(childId.equals(e.scope)&&e.file!=null){
-                files.add(e.file);if(Boolean.TRUE.equals(e.mutation)&&java.util.Arrays.asList("Write","Edit","Excel","Document","Database").contains(e.tool))outputs.add(e.file);
+                files.add(e.file);if(Boolean.TRUE.equals(e.mutation)&&(com.minion.core.tools.TextEditTools.isTextEdit(e.tool)
+                        ||java.util.Arrays.asList("Excel","Document","Database").contains(e.tool)))outputs.add(e.file);
             }}
             facts.add("knownFiles",StopGate.fileFacts(files,p->com.minion.core.tools.PathsGuard.inside(executionWorkspace.workDir(),p)
                     ||com.minion.core.tools.PathsGuard.insideExtra(executionWorkspace,p)));
@@ -764,22 +765,36 @@ public class SubAgentLoop {
             }
             ui.onToolCall(call.name, args);
             try {
-                ToolResult result=executionGuard.execute(tool,args);
-                FileEvidence file=null;
+                ToolResult result;
+                try (com.minion.core.tools.ToolOutput.Scope live =
+                             com.minion.core.tools.ToolOutput.bind((chunk, stderr) ->
+                                     ui.onToolOutput(call.id, call.name, chunk, stderr))) {
+                    result=executionGuard.execute(tool,args);
+                }
+                java.util.List<FileEvidence> files=new java.util.ArrayList<FileEvidence>();
                 if(result.ok) {
-                    String key=java.util.Arrays.asList("Read","Write","Edit").contains(call.name)?"path":
-                            StopGate.mutationEvidence(call.name,args)&&java.util.Arrays.asList("Excel","Document","Database").contains(call.name)?"outputPath":null;
-                    if(key!=null&&args.has(key)&&!args.get(key).isJsonNull())try {
-                        String raw=args.get(key).getAsString();
-                        if(!raw.trim().isEmpty()) {
-                            java.nio.file.Path target=com.minion.core.tools.PathsGuard.resolve(executionWorkspace.cwd().toString(),raw);
-                            if(com.minion.core.tools.PathsGuard.inside(executionWorkspace.workDir(),target)
-                                    ||com.minion.core.tools.PathsGuard.insideExtra(executionWorkspace,target))file=FileEvidence.capture(target);
-                        }
+                    java.util.List<String> rawTargets=new java.util.ArrayList<String>(
+                            com.minion.core.tools.TextEditTools.targetPaths(call.name,args));
+                    if("Read".equals(call.name)&&args.has("path")&&!args.get("path").isJsonNull())
+                        rawTargets.add(args.get("path").getAsString());
+                    if(StopGate.mutationEvidence(call.name,args)
+                            &&java.util.Arrays.asList("Excel","Document","Database").contains(call.name)
+                            &&args.has("outputPath")&&!args.get("outputPath").isJsonNull())
+                        rawTargets.add(args.get("outputPath").getAsString());
+                    for(String raw:new java.util.LinkedHashSet<String>(rawTargets))try {
+                        if(raw==null||raw.trim().isEmpty())continue;
+                        java.nio.file.Path target=com.minion.core.tools.PathsGuard.resolve(executionWorkspace.cwd().toString(),raw);
+                        if(java.nio.file.Files.exists(target)&&(com.minion.core.tools.PathsGuard.inside(executionWorkspace.workDir(),target)
+                                ||com.minion.core.tools.PathsGuard.insideExtra(executionWorkspace,target)))
+                            files.add(FileEvidence.capture(target));
                     } catch(Exception ignored) { }
                 }
-                if(taskState!=null) taskState.recordEvidence(childId,call.name,result.ok,result.output,file,
-                        StopGate.mutationEvidence(call.name,args));
+                if(taskState!=null) {
+                    if(files.isEmpty())taskState.recordEvidence(childId,call.name,result.ok,result.output,null,
+                            StopGate.mutationEvidence(call.name,args));
+                    else for(FileEvidence file:files)taskState.recordEvidence(childId,call.name,result.ok,result.output,file,
+                            StopGate.mutationEvidence(call.name,args));
+                }
                 return result;
             } catch (Exception e) {
                 return ToolResult.error("工具执行异常: " + e.getMessage());

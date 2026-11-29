@@ -117,7 +117,7 @@ final class BrowserReliability {
     void beginUncertain(String action) throws IOException { assertAutomaticAllowed(); uncertain = action + ":" + UUID.randomUUID(); }
     void finishUncertain() { uncertain = ""; }
     void failedUncertain(String reason) { pause(reason); }
-    private void addReceipt(JsonObject r) { if (receipts.size() >= 50) receipts.remove(0); receipts.add(r); }
+    void addReceipt(JsonObject r) { if (receipts.size() >= 50) receipts.remove(0); receipts.add(r); }
 
     static boolean matches(JsonObject probe, String expectedText) {
         return probe != null && bool(probe, "visible") && (expectedText.isEmpty() || text(probe,"text").contains(expectedText));

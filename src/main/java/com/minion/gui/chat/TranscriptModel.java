@@ -60,6 +60,7 @@ final class TranscriptModel {
     /** 一次工具调用：发起与返回合并 */
     static final class ToolStep extends Step {
         String callId, name, args, output;
+        final StringBuilder liveOutput = new StringBuilder();
         /** null=尚未返回 */
         Boolean ok;
         long startedAt, endedAt;
@@ -151,6 +152,8 @@ final class TranscriptModel {
         boolean running;
         /** 正在执行的工具名 */
         String currentTool;
+        /** 当前工具的最后 1–2 行实时输出（只用于子任务卡片，不进入完整正文） */
+        String liveToolLine;
         /** 实时输出（只保留尾部） */
         final StringBuilder text = new StringBuilder();
         /** 工具记录（按时间）：调用时先记“正在…”，返回后原地改成结果 */
@@ -229,6 +232,7 @@ final class TranscriptModel {
             case THINKING: thinking(e.text, e.at); break;
             case CONTENT: content(e.text); break;
             case TOOL_CALL: toolCall(e); break;
+            case TOOL_OUTPUT: toolOutput(e); break;
             case TOOL_RESULT: toolResult(e); break;
             case RESPONSE_END: responseEnd(e.at); break;
             case ARTIFACT: artifact(e.text); break;
@@ -374,6 +378,18 @@ final class TranscriptModel {
         touch(timeline);
     }
 
+    private void toolOutput(Ev e) {
+        if (e.text == null || e.text.isEmpty()) return;
+        ToolStep step = e.toolCallId == null ? null : calls.get(e.toolCallId);
+        if (step == null || step.returned()) return;
+        step.liveOutput.append(e.text);
+        if (step.liveOutput.length() > 12000) {
+            step.liveOutput.delete(0, step.liveOutput.length() - 10000);
+        }
+        TimelineBlock timeline = owner(step);
+        if (timeline != null) touch(timeline);
+    }
+
     private void responseEnd(long at) {
         if (pendingReply != null) {
             pendingReply.finalized = true;
@@ -475,12 +491,17 @@ final class TranscriptModel {
             case TOOL_RESULT:
                 settleTool(cell, e.text, e.data != null && e.data.toString().startsWith("ok"));
                 cell.currentTool = null;
+                cell.liveToolLine = null;
+                break;
+            case TOOL_OUTPUT:
+                if (e.text != null && !e.text.trim().isEmpty()) cell.liveToolLine = lastLines(e.text, 2);
                 break;
             case SUB_AGENT_DONE:
                 settleTool(cell, null, true);   // 仍在途的工具随子 agent 结束而中断
                 cell.running = false;
                 cell.endedAt = e.at;
                 cell.currentTool = null;
+                cell.liveToolLine = null;
                 board.live = board.runningCount() > 0;
                 break;
             case WARNING:
@@ -509,6 +530,19 @@ final class TranscriptModel {
         }
         cell.pendingToolIndex = -1;
         cell.pendingToolArgs = null;
+    }
+
+    private static String lastLines(String text, int count) {
+        String[] lines = text.replace("\r\n", "\n").split("\n", -1);
+        int end = lines.length;
+        while (end > 0 && lines[end - 1].isEmpty()) end--;
+        int start = Math.max(0, end - Math.max(1, count));
+        StringBuilder out = new StringBuilder();
+        for (int i = start; i < end; i++) {
+            if (out.length() > 0) out.append('\n');
+            out.append(lines[i].length() > 240 ? lines[i].substring(0, 240) + "…" : lines[i]);
+        }
+        return out.toString();
     }
 
     // ==================== 块的增删与时间轴定位 ====================

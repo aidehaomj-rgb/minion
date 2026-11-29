@@ -65,6 +65,9 @@ public class BlockNodeFactory {
                 return l;
             }
             case CODE: {
+                if ("mermaid".equalsIgnoreCase(b.lang == null ? "" : b.lang.trim())) {
+                    return new MermaidCard(b.text);
+                }
                 return codeCard(b.lang, b.text);
             }
             case PARAGRAPH: {
@@ -176,13 +179,33 @@ public class BlockNodeFactory {
         header.setAlignment(Pos.CENTER_LEFT);
         header.getStyleClass().add("md-code-header");
 
-        Label body = new Label(code);
-        body.setWrapText(true);
-        body.setMaxWidth(Double.MAX_VALUE);
+        javafx.scene.Node body = highlightedCode(lang, code);
         body.getStyleClass().addAll("code-block", "md-code-body");
 
         card.getChildren().addAll(header, body);
         return card;
+    }
+
+    private static javafx.scene.Node highlightedCode(String lang, String code) {
+        CodeHighlighter.Result result = CodeHighlighter.highlight(lang, code);
+        if (result.simplified) {
+            Label plain = new Label(code);
+            plain.setWrapText(true);
+            plain.setMaxWidth(Double.MAX_VALUE);
+            plain.setFont(Font.font("Consolas", 12.5));
+            return plain;
+        }
+        TextFlow flow = new TextFlow();
+        flow.setMaxWidth(Double.MAX_VALUE);
+        for (CodeHighlighter.Token token : result.tokens) {
+            Text text = new Text(token.text);
+            text.setFont(Font.font("Consolas", 12.5));
+            text.getStyleClass().addAll("md-code-token",
+                    "md-token-" + token.kind.name().toLowerCase(java.util.Locale.ROOT)
+                            .replace('_', '-'));
+            flow.getChildren().add(text);
+        }
+        return flow;
     }
 
     private static boolean hasLinks(List<Span> spans) {

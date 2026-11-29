@@ -108,4 +108,11 @@ public class McpManagerTest {
         Thread.sleep(500); // 等可能的错误连接发生
         assertEquals(McpServer.State.DISCONNECTED, server.state);
     }
+
+    @Test public void rootsAreRetainedForHostDeclaration() {
+        manager.setRoots(java.util.Arrays.asList("file:///D:/workspace", "file:///D:/shared"));
+        assertEquals(java.util.Arrays.asList("file:///D:/workspace", "file:///D:/shared"), manager.roots());
+        manager.setRoots(java.util.Collections.singletonList("file:///D:/next"));
+        assertEquals(1, manager.roots().size());
+    }
 }

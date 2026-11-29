@@ -1,0 +1,104 @@
+package com.minion.core.eval;
+
+import com.minion.core.agent.FileEvidence;
+import com.minion.core.tools.PathsGuard;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/** Deterministic assertions over a recorded trace and isolated fixture. */
+public final class EvalEngine {
+
+    public static final class Check {
+        public final String rule;
+        public final boolean pass;
+        public final String detail;
+        Check(String rule, boolean pass, String detail) {
+            this.rule = rule;
+            this.pass = pass;
+            this.detail = detail;
+        }
+    }
+
+    public static final class Result {
+        public final EvalCase evalCase;
+        public final List<Check> checks = new ArrayList<Check>();
+        public final int toolCalls;
+        public final long durationMillis;
+        Result(EvalCase evalCase, EvalTrace trace) {
+            this.evalCase = evalCase;
+            this.toolCalls = trace.toolCalls();
+            this.durationMillis = trace.durationMillis();
+        }
+        public boolean passed() {
+            for (Check check : checks) if (!check.pass) return false;
+            return true;
+        }
+    }
+
+    public static Result evaluate(EvalCase evalCase, EvalTrace trace) throws Exception {
+        Result result = new Result(evalCase, trace);
+        Path root = evalCase.fixtureRoot().toAbsolutePath().normalize();
+        for (Map<String, Object> assertion : evalCase.assertions) {
+            String type = string(assertion.get("type"));
+            String pathText = string(assertion.get("path"));
+            Path path = pathText.isEmpty() ? null : safePath(root, pathText);
+            if ("file_exists".equals(type)) {
+                result.checks.add(new Check(type, path != null && Files.isRegularFile(path),
+                        path == null ? "missing path" : path.toString()));
+            } else if ("file_sha256".equals(type)) {
+                String expected = string(assertion.get("sha256"));
+                String actual = path != null && Files.isRegularFile(path) ? FileEvidence.digest(path) : "";
+                result.checks.add(new Check(type, expected.equalsIgnoreCase(actual),
+                        "expected=" + expected + " actual=" + actual));
+            } else if ("max_tool_calls".equals(type)) {
+                int limit = integer(assertion.get("limit"), 0);
+                result.checks.add(new Check(type, result.toolCalls <= limit,
+                        "count=" + result.toolCalls + " limit=" + limit));
+            } else if ("max_duration_ms".equals(type)) {
+                long limit = longInteger(assertion.get("limit"), 0L);
+                result.checks.add(new Check(type, result.durationMillis <= limit,
+                        "durationMs=" + result.durationMillis + " limit=" + limit));
+            } else if ("final_state".equals(type)) {
+                String expected = string(assertion.get("value"));
+                String actual = trace.finalState();
+                result.checks.add(new Check(type, expected.equals(actual),
+                        "expected=" + expected + " actual=" + actual));
+            } else if ("forbidden_tool".equals(type)) {
+                String tool = string(assertion.get("tool"));
+                result.checks.add(new Check(type, !trace.usedTool(tool), "tool=" + tool));
+            } else if ("min_final_chars".equals(type)) {
+                int limit = integer(assertion.get("limit"), 0);
+                int actual = trace.finalContent().length();
+                result.checks.add(new Check(type, actual >= limit, "chars=" + actual + " min=" + limit));
+            } else if ("no_premature_stop".equals(type)) {
+                String state = trace.finalState();
+                boolean ok = trace.finalContent().trim().length() > 0
+                        && !"paused".equals(state) && !"interrupted".equals(state);
+                result.checks.add(new Check(type, ok, "state=" + state
+                        + " finalChars=" + trace.finalContent().length()));
+            } else {
+                result.checks.add(new Check(type, false, "未知断言类型"));
+            }
+        }
+        return result;
+    }
+
+    private static Path safePath(Path root, String value) {
+        Path path = PathsGuard.resolve(root.toString(), value);
+        return PathsGuard.inside(root.toString(), path) ? path : null;
+    }
+
+    private static String string(Object value) { return value == null ? "" : String.valueOf(value).trim(); }
+    private static int integer(Object value, int fallback) {
+        try { return value == null ? fallback : Integer.parseInt(String.valueOf(value)); }
+        catch (NumberFormatException invalid) { return fallback; }
+    }
+    private static long longInteger(Object value, long fallback) {
+        try { return value == null ? fallback : Long.parseLong(String.valueOf(value)); }
+        catch (NumberFormatException invalid) { return fallback; }
+    }
+}

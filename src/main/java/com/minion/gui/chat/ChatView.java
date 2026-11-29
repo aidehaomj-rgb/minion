@@ -487,6 +487,13 @@ public class ChatView extends VBox implements TranscriptView {
         append("【系统】", "log-error", text, StreamKind.NONE);
     }
 
+    @Override public boolean focusText(String text) {
+        int index = events.indexOfVisibleText(text);
+        if (index < 0) return false;
+        if (index < pageStart || index >= pageEnd) showPage(index + 1);
+        return true;
+    }
+
     private Node emptyHint(String content) {
         Label label = new Label(content);
         label.setWrapText(true);

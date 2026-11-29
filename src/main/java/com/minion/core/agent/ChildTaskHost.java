@@ -75,7 +75,7 @@ public final class ChildTaskHost implements AutoCloseable {
                 if(child==null){
                     child=new TaskState.Child();child.id=r.childId;child.taskId=r.taskId;child.revision=r.revision;
                     child.coordinatedStep=r.assignment.stepId;child.coordinatedAttempt=r.attempt;child.assignment=r.assignment.description;child.mode=r.assignment.mode;
-                    child.allowedTools=r.assignment.allowedTools;child.isolatedOutput=r.assignment.isolatedOutput||r.assignment.requiresMerge;
+                    child.allowedTools=r.assignment.allowedTools;child.model=r.resolvedModelName;child.isolatedOutput=r.assignment.isolatedOutput||r.assignment.requiresMerge;
                     child.outputDir=r.executionRoot;child.transcript=root.resolve(".minion/subagents").resolve(sessionId).resolve(r.childId+".json").toString();
                     List<TaskState.Child> next=new ArrayList<TaskState.Child>(state.children);next.add(child);state.children=next;
                 }
@@ -85,6 +85,8 @@ public final class ChildTaskHost implements AutoCloseable {
                 // 快照取在加锁之前，可能早于子线程自己的收尾：已是终态的子任务不能被旧快照里的 running 拉回去——
                 // 子线程收尾后会再读一次状态，被拉回去就会把自己判成失败（曾表现为协调用例偶发“未达到 returned_needs_review”）
                 if(!closed&&("running".equals(status)||"queued".equals(status))&&FINISHED.contains(child.status))continue;
+                if(r.resolvedModelName!=null)state.configureChild(r.childId,child.mode,child.allowedTools,r.resolvedModelName,child.transcript);
+                state.setChildModelTier(r.childId,r.resolvedTier);
                 state.setChildStatus(r.childId,closed?"superseded":status);
             }
         }
@@ -100,6 +102,7 @@ public final class ChildTaskHost implements AutoCloseable {
         JsonArray records=new JsonArray();for(ChildTaskCoordinator.Record r:snapshot.records.subList(start,end)){
             JsonObject item=new JsonObject();item.addProperty("stepId",r.assignment.stepId);item.addProperty("attempt",r.attempt);
             item.addProperty("childId",r.childId);item.addProperty("mode",r.assignment.mode);item.addProperty("status",r.status);
+            item.addProperty("modelTier",r.resolvedTier);item.addProperty("resolvedModel",r.resolvedModelName);
             item.add("scope",gson.toJsonTree(r.assignment.scope));item.add("dependsOn",gson.toJsonTree(r.assignment.dependsOn));
             item.addProperty("acceptance",clip(r.assignment.acceptance,1200));item.addProperty("error",clip(r.error,1200));
             item.addProperty("executionRoot",r.executionRoot);item.addProperty("requiresMerge",r.assignment.requiresMerge);

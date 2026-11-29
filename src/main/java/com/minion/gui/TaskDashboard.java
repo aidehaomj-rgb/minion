@@ -33,6 +33,7 @@ public final class TaskDashboard {
     private final TableView<TaskState.Child> agents=new TableView<TaskState.Child>();
     private final ListView<String> queue=new ListView<String>();
     private final Timeline timer;
+    private TeamBoardView teamBoard;
     private List<SessionHandle.QueuedMessage> queued=Collections.emptyList();
     /** 外壳（路线图 T13）：无边框窗口 + 左侧四项导航 + 内层页签 */
     private DashboardShell shell;
@@ -61,7 +62,10 @@ public final class TaskDashboard {
         Theme.apply(shell.frame(), Theme.activeId());
         Scene scene=new Scene(shell.frame(),1040,720); scene.getStylesheets().addAll(Theme.STYLESHEET,Theme.WORKBENCH); stage.setScene(scene);
         timer=new Timeline(new KeyFrame(Duration.seconds(1),e -> refresh())); timer.setCycleCount(Timeline.INDEFINITE);
-        stage.setOnHidden(e -> timer.stop()); refresh();
+        stage.setOnHidden(e -> {
+            timer.stop();
+            if(teamBoard!=null)teamBoard.dispose();
+        }); refresh();
     }
     public void show() { stage.show(); timer.play(); }
     /** 供布局测试：外壳（导航列与各面板）。不显示窗口 */
@@ -70,7 +74,7 @@ public final class TaskDashboard {
     /** 四个面板与各自的内层页签（纯数据，布局测试据此核对 10 个原页签一项不少、不重复） */
     static final String[][] PANEL_TABS={
             {"任务与验收","主任务与断点","任务/后台看板","待执行队列"},
-            {"多 Agent 协同","子 Agent","多Agent只读复核"},
+            {"多 Agent 协同","子 Agent","团队协作","多Agent只读复核"},
             {"上下文与记忆","上下文预算","记忆解释","旁支提问"},
             {"门禁审计与自动化","Hooks","可靠执行工作台"}};
 
@@ -81,6 +85,9 @@ public final class TaskDashboard {
             case "任务/后台看板": return boardPane();
             case "待执行队列": return queuePane();
             case "子 Agent": return agentsPane();
+            case "团队协作":
+                teamBoard=new TeamBoardView(manager,handle);
+                return teamBoard;
             case "多Agent只读复核": return reviewPane();
             case "上下文预算": return contextPane();
             case "记忆解释": return new ProjectMemoryPane(stage,manager,handle);
@@ -280,7 +287,8 @@ public final class TaskDashboard {
             }
         });
         agents.getColumns().add(status);
-        column("模式 / 模型",c -> c.mode+" / "+c.model,155);
+        column("模式 / 模型",c -> c.mode+" / "+(c.model==null||c.model.trim().isEmpty()?"inherit":c.model)
+                +(c.modelTier==null||"inherit".equalsIgnoreCase(c.modelTier)?"":" · "+c.modelTier),175);
         column("上下文",c -> c.contextTokens+" / "+c.maxContextTokens,115);
         column("累计 in / out",c -> c.inputTokens+" / "+c.outputTokens+(c.usageEstimated?" (估算)":""),150);
         ComboBox<String> mode=new ComboBox<String>(FXCollections.observableArrayList("worker","explore")); mode.setValue(handle.session.subAgentMode);

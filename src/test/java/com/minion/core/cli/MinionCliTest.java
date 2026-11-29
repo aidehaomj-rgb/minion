@@ -72,6 +72,7 @@ public class MinionCliTest {
         assertTrue(MinionCli.isCliInvocation(new String[]{"--print", "x"}));
         assertTrue(MinionCli.isCliInvocation(new String[]{"--output-format", "json", "x"}));
         assertTrue(MinionCli.isCliInvocation(new String[]{"doctor"}));
+        assertTrue(MinionCli.isCliInvocation(new String[]{"eval", "--help"}));
         assertFalse(MinionCli.isCliInvocation(new String[]{}));
         assertFalse(MinionCli.isCliInvocation(new String[]{"普通文本"}));
     }

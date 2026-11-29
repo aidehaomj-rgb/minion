@@ -19,6 +19,9 @@ public class ToolReadOnlyPolicyTest {
         assertTrue(ToolExecutionGuard.readOnly("Files",action("search")));
         assertTrue(ToolExecutionGuard.readOnly("Files",action("read_chunk")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("text")));
+        assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("ax_snapshot")));
+        assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("snapshot")));
+        assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("scroll_into_view")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserDebug",action("network")));
     }
 

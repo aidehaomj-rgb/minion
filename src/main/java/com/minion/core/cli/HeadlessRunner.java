@@ -71,6 +71,8 @@ public final class HeadlessRunner {
         registry.register(new com.minion.core.tools.GrepTool(workspace));
         registry.register(new com.minion.core.tools.WriteTool(workspace));
         registry.register(new com.minion.core.tools.EditTool(workspace));
+        registry.register(new com.minion.core.tools.MultiEditTool(workspace));
+        registry.register(new com.minion.core.tools.ApplyPatchTool(workspace));
         registry.register(new com.minion.core.tools.BashTool(workspace, null, config));
         registry.register(new com.minion.core.tools.dev.FilesTool(workspace));
         registry.register(new com.minion.core.tools.dev.GitTool(workspace));

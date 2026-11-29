@@ -3,6 +3,7 @@ package com.minion.core.team;
 import com.minion.core.agent.Session;
 import com.minion.core.agent.SystemPromptBuilder;
 import com.minion.core.config.Config;
+import com.minion.core.config.ModelConfig;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.llm.DeepSeekClient;
 import com.minion.core.llm.LlmClient;
@@ -21,6 +22,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Teammate 线程生命周期（v2.4 §8.3 Win7 实现）：独立 Java 线程跑独立 AgentLoop 实例
@@ -32,7 +35,7 @@ public final class TeammateRunner {
 
     /** 单个 teammate 的运行时状态 */
     public static final class Teammate {
-        public final String name;
+        public final String name, team;
         public volatile Thread thread;   // 构造后注入（start() 时）
         final TeamMailbox mailbox;
         final AtomicBoolean running = new AtomicBoolean(true);
@@ -42,31 +45,44 @@ public final class TeammateRunner {
         final java.util.concurrent.atomic.AtomicReference<com.minion.core.agent.AgentLoop> lastLoop =
                 new java.util.concurrent.atomic.AtomicReference<com.minion.core.agent.AgentLoop>();
 
-        Teammate(String name, Thread thread, TeamMailbox mailbox) {
+        Teammate(String team, String name, Thread thread, TeamMailbox mailbox) {
+            this.team = team;
             this.name = name;
             this.thread = thread;
             this.mailbox = mailbox;
         }
+        public String status() { return status; }
     }
 
     private final Path teamsRoot;
     private final String workDir;
     private final Config config;
+    private final Supplier<ModelConfig> modelSupplier;
+    private final Function<ModelConfig,LlmClient> clientFactory;
     private final Map<String, Teammate> teammates = new ConcurrentHashMap<String, Teammate>();
     private final List<String> eventLog = new CopyOnWriteArrayList<String>();
+    private final Object wakeLock = new Object();
 
     public TeammateRunner(String workDir, Config config) {
+        this(workDir,config,null,null);
+    }
+
+    public TeammateRunner(String workDir,Config config,Supplier<ModelConfig> modelSupplier,
+                           Function<ModelConfig,LlmClient> clientFactory) {
         this.workDir = workDir;
         this.config = config;
+        this.modelSupplier=modelSupplier;
+        this.clientFactory=clientFactory;
         this.teamsRoot = Paths.get(workDir, ".minion", "teams");
     }
 
     /** 启动一个 teammate（线程即返回；线程内跑 AgentLoop 消费邮箱消息） */
     public Teammate start(String team, String name) {
-        return teammates.compute(name, (n, existing) -> {
+        String key=key(team,name);
+        return teammates.compute(key, (n, existing) -> {
             if (existing != null && existing.thread.isAlive()) return existing;
             TeamMailbox mailbox = new TeamMailbox(teamsRoot, team);
-            final Teammate holder = new Teammate(n, null, mailbox);
+            final Teammate holder = new Teammate(team, name, null, mailbox);
             Thread t = new Thread(() -> runTeammate(team, holder),
                     "minion-teammate-" + n);
             t.setDaemon(true);
@@ -79,20 +95,51 @@ public final class TeammateRunner {
 
     /** 停止一个 teammate（shutdown_request 消息 + 线程 join） */
     public void stop(String name) {
-        Teammate t = teammates.remove(name);
+        Teammate t = null;
+        for (String key : new java.util.ArrayList<String>(teammates.keySet()))
+            if (key.equals(name)||key.endsWith(":"+name)) { t=teammates.remove(key); break; }
         if (t == null) return;
+        stopHolder(t);
+    }
+    private void stopHolder(Teammate t) {
         t.running.set(false);
+        wake();
+        com.minion.core.agent.AgentLoop loop=t.lastLoop.get();
+        if(loop!=null)loop.interrupt();
+        if(t.thread!=null)t.thread.interrupt();
         try { t.thread.join(5000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        eventLog.add("stopped: " + name);
+        eventLog.add("stopped: " + t.team + ":" + t.name);
     }
 
     /** 停止全部 */
     public void stopAll() {
-        for (String name : new java.util.HashSet<String>(teammates.keySet())) stop(name);
+        for (String key : new java.util.ArrayList<String>(teammates.keySet())) {
+            Teammate t = teammates.remove(key);
+            if (t != null) stopHolder(t);
+        }
+    }
+
+    /** Wake all teammate loops immediately after a mailbox write. */
+    public void wake() {
+        synchronized (wakeLock) { wakeLock.notifyAll(); }
+    }
+
+    /** Stop only members belonging to one team. */
+    public void stopTeam(String team) {
+        for (Teammate t : new java.util.ArrayList<Teammate>(teammates.values()))
+            if (team.equals(t.team)) {
+                teammates.remove(key(team,t.name));
+                stopHolder(t);
+            }
     }
 
     public Map<String, Teammate> active() { return teammates; }
     public List<String> events() { return eventLog; }
+    public Map<String, Teammate> active(String team) {
+        Map<String,Teammate> out=new java.util.LinkedHashMap<String,Teammate>();
+        for(Teammate t:teammates.values())if(team.equals(t.team))out.put(t.name,t);
+        return out;
+    }
 
     /** teammate 线程主循环：轮询邮箱消费消息 → 跑一轮 AgentLoop → 写回执 */
     private void runTeammate(String team, Teammate self) {
@@ -127,7 +174,9 @@ public final class TeammateRunner {
                     }
                     if (cursorId != null) self.mailbox.ack(self.name, cursorId);
                 }
-                Thread.sleep(2000);   // 邮箱轮询间隔
+                synchronized (wakeLock) {
+                    if (self.running.get()) wakeLock.wait(2000); // condition wake; 2s cross-process fallback
+                }
             } catch (InterruptedException stopped) {
                 Thread.currentThread().interrupt();
                 break;
@@ -145,14 +194,11 @@ public final class TeammateRunner {
         final String name = self.name;
         try {
             Workspace workspace = new Workspace(workDir);
-            LlmClient llm = new DeepSeekClient(
-                    config.get("model.url", ""),
-                    config.get("model.key", ""),
-                    config.get("model.name", "deepseek-v4-flash"),
-                    Boolean.parseBoolean(config.get("model.thinking", "true")),
-                    config.get("model.reasoningEffort", "max"),
-                    config.get("model.provider", ""),
-                    Integer.parseInt(config.get("model.maxOutputTokens", "8192")), null);
+            ModelConfig mc=modelSupplier==null?legacyModel():modelSupplier.get();
+            if(mc==null)return "执行失败: 没有可用模型配置";
+            LlmClient llm=clientFactory==null?new DeepSeekClient(
+                    mc.url,mc.apiKey,mc.modelName,mc.thinking,mc.reasoningEffort,
+                    mc.provider,mc.maxOutputTokens,mc.sessionId):clientFactory.apply(mc);
             ToolRegistry registry = new ToolRegistry();
             registry.register(new com.minion.core.tools.ReadTool(workspace));
             registry.register(new com.minion.core.tools.GlobTool(workspace));
@@ -161,7 +207,8 @@ public final class TeammateRunner {
                     new ConfirmUi() {
                         @Override public Decision ask(String message) { return Decision.REJECT; }
                     });
-            Session session = Session.create(workDir, config.get("model.name", "deepseek-v4-flash"));
+            Session session = Session.create(workDir, mc.modelName);
+            session.modelDisplayName = mc.displayName;
             com.minion.core.agent.AgentLoop loop = new com.minion.core.agent.AgentLoop(
                     llm, registry, new SystemPromptBuilder(workDir + "/project.md"),
                     gate, new com.minion.core.cli.HeadlessUi(null, session.id), null, workspace, session);
@@ -173,7 +220,12 @@ public final class TeammateRunner {
             }
             loop.roundLimit = 50;
             self.lastLoop.set(loop);   // §4.7 TeammateIdle 通知借用
-            loop.runUserTurn("[teammate:" + name + "] 来自 " + from + " 的任务:\n" + prompt);
+            try {
+                loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
+                        +"\n来自 "+from+" 的任务:\n"+prompt);
+            } finally {
+                llm.close();
+            }
             boolean ok = loop.lastTurnSucceeded();
             // 取最后 assistant 消息
             for (int i = session.messages.size() - 1; i >= 0; i--) {
@@ -187,4 +239,20 @@ public final class TeammateRunner {
             return "执行异常: " + e.getMessage();
         }
     }
+
+    private ModelConfig legacyModel() {
+        ModelConfig mc=new ModelConfig();
+        mc.displayName=config.get("model.name","deepseek-v4-flash");
+        mc.url=config.get("model.url","");
+        mc.apiKey=config.get("model.key","");
+        mc.modelName=config.get("model.name",mc.displayName);
+        mc.thinking=Boolean.parseBoolean(config.get("model.thinking","true"));
+        mc.reasoningEffort=config.get("model.reasoningEffort","max");
+        mc.provider=config.get("model.provider","");
+        try{mc.maxOutputTokens=Integer.parseInt(config.get("model.maxOutputTokens","8192"));}
+        catch(NumberFormatException ignored){mc.maxOutputTokens=8192;}
+        return mc;
+    }
+
+    private static String key(String team,String name){return team+":"+name;}
 }

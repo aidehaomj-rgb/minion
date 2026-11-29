@@ -196,6 +196,7 @@ public class BashTool implements Tool {
         final TruncatedOutput out = TruncatedOutput.open(tmpDir, "bash");
 
         Thread reader = new Thread(() -> {
+            ToolOutput.Stream live = ToolOutput.stream();
             try {
                 // 探测输出编码：Git Bash 输出 UTF-8，cmd /c 输出 GBK，混用硬解码会乱码
                 BufferedInputStream bin = new BufferedInputStream(process.getInputStream());
@@ -205,12 +206,14 @@ public class BashTool implements Tool {
                 while ((line = br.readLine()) != null) {
                     out.append(line);
                     out.append("\n");
+                    live.emit(line + "\n", false);
                 }
             } catch (IOException ignored) {
             } catch (RuntimeException unexpected) {
                 // append/落盘意外异常不静默吞掉：留一行 stderr 便于排查截断文件
                 System.err.println("[minion] bash 输出读取线程异常退出: " + unexpected);
             } finally {
+                live.flush();
                 out.close();   // 确保 join 后落盘文件内容完整可见
             }
         }, "minion-bash-reader");
@@ -440,7 +443,7 @@ public class BashTool implements Tool {
             for (String dir : path.split(java.util.regex.Pattern.quote(sep))) {
                 if (dir.trim().isEmpty()) continue;
                 File bash = new File(toWindowsPath(dir.trim()), "bash.exe");
-                if (bash.isFile()) return bash.getAbsolutePath();
+                if (bash.isFile() && !isWslLauncher(bash.getAbsolutePath())) return bash.getAbsolutePath();
             }
         }
         // 最后兜底：读注册表定位 Git 安装目录（双击 .bat 启动时 PATH 只有注册表项，
@@ -461,6 +464,14 @@ public class BashTool implements Tool {
             }
         }
         return null;
+    }
+
+    /** Windows System32/WindowsApps bash.exe is WSL, not a Git Bash shell. */
+    private static boolean isWslLauncher(String path) {
+        String lower = path == null ? "" : path.toLowerCase(java.util.Locale.ROOT).replace('/', '\\');
+        return lower.endsWith("\\windows\\system32\\bash.exe")
+                || lower.contains("\\windowsapps\\bash.exe")
+                || lower.contains("\\wsl\\");
     }
 
     /** 读注册表字符串值（reg query 输出随控制台代码页，GBK/UTF-8 用探测解码） */

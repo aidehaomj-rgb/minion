@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.context.ContextManager;
+import com.minion.core.context.AutoMemoryExtractor;
 import com.minion.core.context.ProjectMemoryStore;
 import com.minion.core.context.TokenCounter;
 import com.minion.core.llm.ImagePart;
@@ -97,9 +98,18 @@ public class AgentLoop {
     private volatile java.util.function.BiFunction<String,String,AgentRuntime> runtimeFactory;
     public interface RootedRuntimeFactory { AgentRuntime create(String model,String id,String executionRoot); }
     private volatile RootedRuntimeFactory rootedRuntimeFactory;
+    /** Maps logical model tiers to user-configured display names. */
+    private volatile java.util.function.Function<String,String> childModelTierResolver;
+    private volatile String childExploreDefaultTier="inherit";
+    private volatile java.util.function.Supplier<String> childExploreDefaultTierSupplier;
     private volatile ChildTaskHost childHost;
     private final List<ChildTaskHost> retiredChildHosts=new java.util.concurrent.CopyOnWriteArrayList<ChildTaskHost>();
     public void setRootedRuntimeFactory(RootedRuntimeFactory factory){rootedRuntimeFactory=factory;}
+    public void setChildModelTierResolver(java.util.function.Function<String,String> resolver){childModelTierResolver=resolver;}
+    public void setChildExploreDefaultTier(String tier){childExploreDefaultTier=tier;}
+    public void setChildExploreDefaultTierSupplier(java.util.function.Supplier<String> supplier){
+        childExploreDefaultTierSupplier=supplier;
+    }
     private final java.util.concurrent.ConcurrentMap<String,SubAgentLoop> activeChildren = new java.util.concurrent.ConcurrentHashMap<String,SubAgentLoop>();
     private volatile String budgetText="尚未发出请求";
     private int lastRequestSchemaTokens;
@@ -111,6 +121,54 @@ public class AgentLoop {
                 ||com.minion.core.tools.PathsGuard.inside(promptBuilder.tempDir(),p);
     }
     public void setAgentRuntimeFactory(java.util.function.BiFunction<String,String,AgentRuntime> factory) { runtimeFactory=factory; }
+
+    static final class ResolvedTier {
+        final String effectiveTier;
+        final String model;
+        ResolvedTier(String effectiveTier,String model){this.effectiveTier=effectiveTier;this.model=model;}
+    }
+
+    private ResolvedTier resolveChildTier(String requested,String mode) {
+        String tier=requested==null||requested.trim().isEmpty()?"inherit":requested.trim().toLowerCase(java.util.Locale.ROOT);
+        boolean implicitDefault=false;
+        if(!java.util.Arrays.asList("inherit","fast","strong","vision").contains(tier)) {
+            throw new IllegalArgumentException("modelTier 只支持 inherit/fast/strong/vision，收到「"+tier+"」");
+        }
+        String configuredDefault=childExploreDefaultTierSupplier==null
+                ?childExploreDefaultTier:childExploreDefaultTierSupplier.get();
+        if("inherit".equals(tier)&&"explore".equals(mode)
+                &&configuredDefault!=null&&!configuredDefault.trim().isEmpty()
+                &&!"inherit".equalsIgnoreCase(configuredDefault.trim())) {
+            tier=configuredDefault.trim().toLowerCase(java.util.Locale.ROOT);
+            implicitDefault=true;
+        }
+        if(!java.util.Arrays.asList("inherit","fast","strong","vision").contains(tier)) {
+            if(implicitDefault){ui.onWarning("默认 explore 模型层级 "+tier+" 非法，已回退父模型");return new ResolvedTier("inherit",null);}
+            throw new IllegalArgumentException("modelTier 只支持 inherit/fast/strong/vision，收到「"+tier+"」");
+        }
+        if("inherit".equals(tier))return new ResolvedTier("inherit",null);
+        java.util.function.Function<String,String> resolver=childModelTierResolver;
+        String model=resolver==null?null:resolver.apply(tier);
+        if(model==null||model.trim().isEmpty()) {
+            if(implicitDefault){ui.onWarning("默认 explore 模型层级 "+tier+" 未配置或模型已不存在，已回退父模型");return new ResolvedTier("inherit",null);}
+            throw new IllegalArgumentException("modelTier="+tier+" 未配置；请在 config.properties 的 model.tier."+tier
+                    +" 填写设置中已有的模型显示名");
+        }
+        return new ResolvedTier(tier,model.trim());
+    }
+
+    private void validateTierArgs(JsonObject args) {
+        if(args==null)return;
+        if(args.has("assignments")&&args.get("assignments").isJsonArray()) {
+            for(com.google.gson.JsonElement raw:args.getAsJsonArray("assignments")) {
+                if(!raw.isJsonObject())continue;
+                JsonObject item=raw.getAsJsonObject();
+                resolveChildTier(text(item,"modelTier","inherit"),text(item,"mode","worker"));
+            }
+        } else {
+            resolveChildTier(text(args,"modelTier","inherit"),text(args,"mode","worker"));
+        }
+    }
 
     /** 可选：会话自动落盘（Task 18）。null = 不保存 */
     private SessionStore store;
@@ -1093,13 +1151,18 @@ public class AgentLoop {
         if(args.has("prompt")&&!args.get("prompt").isJsonNull()) desc+="\n补充要求/返回格式: "+args.get("prompt").getAsString();
         String mode=text(args,"mode",session.subAgentMode==null?"worker":session.subAgentMode);
         if(!"worker".equals(mode)&&!"explore".equals(mode)&&!"plan".equals(mode)) return "子Agent失败: mode只支持worker/explore/plan";
+        final ResolvedTier resolvedTier;
+        try{resolvedTier=resolveChildTier(text(args,"modelTier","inherit"),mode);}
+        catch(IllegalArgumentException invalid){return "子Agent失败: "+invalid.getMessage();}
+        final String resolvedModel=resolvedTier.model;
         TaskState.Child child;
         synchronized(session.taskState){
             if("worker".equals(mode)&&childHost!=null&&childHost.mutationsPending())return "子Agent失败: 协调子任务尚未静止，不混用无范围的旧worker入口；使用stepId/scope或等待";
             child=session.taskState.startChild(desc);
         }
         String path=java.nio.file.Paths.get(workspace.workDir(),".minion","subagents",session.id,child.id+".json").toAbsolutePath().toString();
-        session.taskState.configureChild(child.id,mode,text(args,"allowedTools",session.subAgentTools),null,path);
+        session.taskState.configureChild(child.id,mode,text(args,"allowedTools",session.subAgentTools),resolvedModel,path);
+        session.taskState.setChildModelTier(child.id,resolvedTier.effectiveTier);
         if(args.has("isolatedOutput")&&args.get("isolatedOutput").getAsBoolean()){
             java.nio.file.Path output=java.nio.file.Paths.get(workspace.workDir(),".minion","child-output",session.id,child.id).toAbsolutePath().normalize();
             session.taskState.isolateChild(child.id,output.toString());
@@ -1107,7 +1170,7 @@ public class AgentLoop {
         // §8.1 run_in_background：后台池执行，立即返回 childId（与同步入口共用同一套校验与登记）
         if(args.has("run_in_background")&&args.get("run_in_background").getAsBoolean())
             return launchChildBackground(session.taskState.child(child.id),args);
-        return executeChild(session.taskState.child(child.id),false);
+        return executeChild(session.taskState.child(child.id),false,null,null,null,resolvedModel);
     }
     private static String text(JsonObject o,String key,String fallback) {
         return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():fallback;
@@ -1140,16 +1203,28 @@ public class AgentLoop {
                 contextManager==null?0:contextManager.configuredStableContextTokens(),registry,workspace,false);
     }
     private String executeChild(TaskState.Child child,boolean resume) {
-        return executeChild(child,resume,null,null,null);
+        return executeChild(child,resume,null,null,null,child.model);
     }
     private String executeChild(TaskState.Child child,boolean resume,String executionRoot,
                                 ToolExecutionGuard.MutationAuthorizer authorizer,ChildTaskCoordinator.Cancellation cancellation) {
+        return executeChild(child,resume,executionRoot,authorizer,cancellation,child.model);
+    }
+    private String executeChild(TaskState.Child child,boolean resume,String executionRoot,
+                                ToolExecutionGuard.MutationAuthorizer authorizer,
+                                ChildTaskCoordinator.Cancellation cancellation,String requestedModel) {
         String result="子Agent未执行"; SubAgentLoop sub=null; boolean registered=false, duplicate=false;
         ChildAgentUi childUi=new ChildAgentUi(ui,child.id,preStartedChildUi.remove(child.id));
-        try(AgentRuntime runtime=childRuntime(null,child.id,executionRoot)) {
+        if(resume&&child.model!=null&&!child.model.trim().isEmpty()
+                &&rootedRuntimeFactory==null&&runtimeFactory==null){
+            String parentModel=session.runtimeModelConfig==null?session.modelName:session.runtimeModelConfig.displayName;
+            if(!sameModelName(child.model,parentModel))
+                return "子Agent原记录使用模型「"+child.model+"」，当前主模型为「"+parentModel
+                        +"」；为避免跨模型续接旧推理，请核对文件后选择重试";
+        }
+        try(AgentRuntime runtime=childRuntime(requestedModel,child.id,executionRoot)) {
             if(cancellation!=null)cancellation.check();
             if (resume && child.model != null && !child.model.trim().isEmpty()
-                    && !child.model.equals(runtime.model)) {
+                    && !sameModelName(child.model, runtime.model)) {
                 result="子Agent原记录使用模型「"+child.model+"」，当前主模型为「"+runtime.model
                         +"」；为避免跨模型续接旧推理，请核对文件后选择重试";
                 return result;
@@ -1203,6 +1278,18 @@ public class AgentLoop {
                 }
             }
         }
+    }
+
+    private boolean sameModelName(String left,String right) {
+        if(left==null||right==null)return false;
+        if(left.equalsIgnoreCase(right))return true;
+        if(session.runtimeModelConfig!=null) {
+            String display=session.runtimeModelConfig.displayName;
+            String model=session.runtimeModelConfig.modelName;
+            if((left.equalsIgnoreCase(display)||left.equalsIgnoreCase(model))
+                    &&(right.equalsIgnoreCase(display)||right.equalsIgnoreCase(model)))return true;
+        }
+        return false;
     }
     public String resumeSubAgent(String id,boolean retry) {
         TaskState.Child child=session.taskState.child(id);
@@ -3144,7 +3231,8 @@ public class AgentLoop {
      *  TaskCompleted / StopFailure 通知、最终回复引用的产物采纳、执行记录与统计行。 */
     private void finishTurn(boolean taskCompleted, String exitCode, String exitReason, int rounds, long start,
             int reportFromIndex, List<String> reportTools, String reportSessionId, String reportTaskId,
-            ToolOwner finalReferenceOwner, String finalReferenceText, java.nio.file.Path finalReferenceCwd) {
+            ToolOwner finalReferenceOwner, String finalReferenceText, java.nio.file.Path finalReferenceCwd,
+            boolean automatic) {
         if (interrupted) {
             lastTurnSucceeded = false;
             exitReason="用户主动中断；恢复前请核对可能已执行的工具副作用";
@@ -3181,6 +3269,7 @@ public class AgentLoop {
             adoptArtifacts(finalReferenceOwner, new GeneratedArtifactCollector(this::evidencePathAllowed).references(
                     finalReferenceText,finalReferenceCwd,finalReferenceOwner.taskId,finalReferenceOwner.revision));
         }
+        extractTurnMemoryCandidates(taskCompleted, rounds, automatic, start, reportTaskId);
         persistSession();
         if (!reportTools.isEmpty() && java.util.Objects.equals(reportSessionId,session.id)
                 && java.util.Objects.equals(reportTaskId,session.taskState.id)) {
@@ -3210,6 +3299,54 @@ public class AgentLoop {
         int maxCtx = contextManager != null ? contextManager.maxTokens() : 0;
         ui.onStatsLine(StatsLine.format(session.usage, elapsed, currentCtx, maxCtx));
         ui.onContextStats(currentCtx, maxCtx); // 轮次结束兜底推送（含中断/异常路径）
+    }
+
+    /**
+     * Turn-end memory extraction is deterministic and opt-in. It never consumes a model call and
+     * never verifies a candidate; the memory pane remains the only approval surface.
+     */
+    private void extractTurnMemoryCandidates(boolean taskCompleted, int rounds, boolean automatic,
+                                             long turnStartedAt, String taskId) {
+        if (automatic) return;
+        try {
+            ProjectMemoryStore store = new ProjectMemoryStore(java.nio.file.Paths.get(workspace.workDir()));
+            if (!store.autoExtractEnabled()) return;
+            AutoMemoryExtractor.Turn turn = new AutoMemoryExtractor.Turn();
+            turn.completed = taskCompleted && lastTurnSucceeded && "completed".equals(session.taskState.status);
+            turn.automatic = automatic;
+            turn.rounds = rounds;
+            turn.latestRequirement = null;
+            synchronized (session.messages) {
+                for (int i = session.messages.size() - 1; i >= 0; i--) {
+                    Message message = session.messages.get(i);
+                    if (message == null || message.ts < turnStartedAt || !message.isUserInstruction()) continue;
+                    turn.latestRequirement = message.content;
+                    break;
+                }
+            }
+            synchronized (session.taskState) {
+                turn.objective = session.taskState.objective;
+                if (session.taskState.evidence != null) for (TaskState.Evidence evidence : session.taskState.evidence) {
+                    if (evidence == null || evidence.time < turnStartedAt) continue;
+                    AutoMemoryExtractor.Signal signal = new AutoMemoryExtractor.Signal();
+                    signal.tool = evidence.tool;
+                    signal.success = evidence.success;
+                    signal.result = evidence.result;
+                    signal.time = evidence.time;
+                    turn.evidence.add(signal);
+                }
+            }
+            for (GeneratedArtifact artifact : session.artifactsSnapshot()) {
+                if (artifact != null && GeneratedArtifact.DELIVERABLE.equals(artifact.kind)
+                        && artifact.path != null && java.util.Objects.equals(taskId, artifact.taskId))
+                    turn.artifacts.add(artifact.path);
+            }
+            for (AutoMemoryExtractor.Candidate candidate : new AutoMemoryExtractor().extract(turn))
+                store.proposeCandidate(candidate, session.id);
+        } catch (Exception failed) {
+            DiagnosticLog.warn("memory", "turn-candidate-failed task=" + session.taskState.id
+                    + " cause=" + failed.getClass().getSimpleName() + ": " + failed.getMessage());
+        }
     }
 
     private void runTurn(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
@@ -3425,7 +3562,7 @@ public class AgentLoop {
             executionGuard.setReadOnlyTurn(false);
         }
         finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId,
-                reportTaskId, finalReferenceOwner, finalReferenceText, finalReferenceCwd);
+                reportTaskId, finalReferenceOwner, finalReferenceText, finalReferenceCwd, automatic);
     }
 
     private boolean isTransientError(LlmException e) { return streamRecovery.isTransientError(e); }
@@ -3879,7 +4016,11 @@ public class AgentLoop {
             if(databaseWait){session.taskState.runtimePhase="waiting_external";ui.onExternalWaitChanged(true,call.id);}
             try {
                 owner.toolCwds.put(call,workspace.cwd());
-                result = executionGuard.execute(tool,args);
+                try (com.minion.core.tools.ToolOutput.Scope live =
+                             com.minion.core.tools.ToolOutput.bind((chunk, stderr) ->
+                                     ui.onToolOutput(call.id, call.name, chunk, stderr))) {
+                    result = executionGuard.execute(tool,args);
+                }
             } catch (Exception e) {
                 result = ToolResult.error("工具执行异常: " + e.getClass().getSimpleName() + ": " + e.getMessage()
                         + "。请读取最新状态并调整参数后重试");
@@ -3892,7 +4033,8 @@ public class AgentLoop {
             if(externalReserved&&!result.ok)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
             intentGate.noteResult(call.name, result.ok);
             DiagnosticLog.tool(call.name, elapsedMs(started), result.ok, result.output);
-            FileEvidence file=null;
+            List<FileEvidence> evidenceFiles=new ArrayList<FileEvidence>();
+            List<java.nio.file.Path> evidenceTargets=new ArrayList<java.nio.file.Path>();
             if(result.ok) {
                 // §4.7 二期通知：WorktreeCreate / WorktreeRemove（成功进出工作树）
                 if ("EnterWorktree".equals(call.name) || "ExitWorktree".equals(call.name)) {
@@ -3903,31 +4045,47 @@ public class AgentLoop {
                             ? com.minion.core.hooks.HookSystem.WORKTREE_REMOVE
                             : com.minion.core.hooks.HookSystem.WORKTREE_CREATE, p);
                 }
-                String key=java.util.Arrays.asList("Read","Write","Edit","ArtifactVerification").contains(call.name)?"path":
-                        "Artwork".equals(call.name)&&"template".equals(args.has("action")?args.get("action").getAsString():"")?"path":
-                        StopGate.mutationEvidence(call.name,args)&&java.util.Arrays.asList("Excel","Document","Database","Artwork","Chart").contains(call.name)?"outputPath":null;
-                if(key!=null&&args.has(key)&&!args.get(key).isJsonNull())try {
-                    String raw=args.get(key).getAsString();
-                    if(!raw.trim().isEmpty()) {
-                        java.nio.file.Path target=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),raw);
-                        if(evidencePathAllowed(target))file=FileEvidence.capture(target);
+                List<String> rawTargets=new ArrayList<String>(
+                        com.minion.core.tools.TextEditTools.targetPaths(call.name,args));
+                if(java.util.Arrays.asList("Read","ArtifactVerification").contains(call.name)
+                        &&args.has("path")&&!args.get("path").isJsonNull())
+                    rawTargets.add(args.get("path").getAsString());
+                if("Artwork".equals(call.name)&&"template".equals(args.has("action")?args.get("action").getAsString():"")
+                        &&args.has("path")&&!args.get("path").isJsonNull())
+                    rawTargets.add(args.get("path").getAsString());
+                if(StopGate.mutationEvidence(call.name,args)
+                        &&java.util.Arrays.asList("Excel","Document","Database","Artwork","Chart").contains(call.name)
+                        &&args.has("outputPath")&&!args.get("outputPath").isJsonNull())
+                    rawTargets.add(args.get("outputPath").getAsString());
+                java.util.LinkedHashSet<java.nio.file.Path> uniqueTargets=new java.util.LinkedHashSet<java.nio.file.Path>();
+                for(String raw:rawTargets)if(raw!=null&&!raw.trim().isEmpty())try {
+                    uniqueTargets.add(com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),raw));
+                }catch(Exception ignored){ }
+                for(java.nio.file.Path target:uniqueTargets)try {
+                    if(evidencePathAllowed(target)&&java.nio.file.Files.exists(target)) {
+                        evidenceFiles.add(FileEvidence.capture(target));
+                        evidenceTargets.add(target);
                     }
                 } catch(Exception ignored) { }
                 // §7.1 paths 条件激活：Read/Write/Edit 成功触碰匹配文件 → 条件技能激活（含向上嵌套发现）
                 if(skillPathActivation!=null&&skillsExtended
-                        &&java.util.Arrays.asList("Read","Write","Edit").contains(call.name)
-                        &&args.has("path")&&!args.get("path").isJsonNull()) {
-                    try {
-                        notifySkillActivation(com.minion.core.tools.PathsGuard.resolve(
-                                workspace.cwd().toString(),args.get("path").getAsString()));
+                        &&("Read".equals(call.name)||com.minion.core.tools.TextEditTools.isTextEdit(call.name))) {
+                    for(java.nio.file.Path target:evidenceTargets)try {
+                        notifySkillActivation(target);
                     } catch(Exception ignored) { }
                 }
             }
             synchronized(session.taskState) {
                 if(owner.current(this)) {
-                    if(!"task".equals(call.name)) session.taskState.recordToolEvidence(call.name,result.ok,result.output,file,
-                            StopGate.mutationEvidence(call.name,args),this::evidencePathAllowed);
-                    session.taskState.observeToolProgress(call.name,args.toString(),result.ok,result.output,file);
+                    if(!"task".equals(call.name)) {
+                        if(evidenceFiles.isEmpty()) session.taskState.recordToolEvidence(call.name,result.ok,result.output,null,
+                                StopGate.mutationEvidence(call.name,args),this::evidencePathAllowed);
+                        else for(FileEvidence evidence:evidenceFiles)
+                            session.taskState.recordToolEvidence(call.name,result.ok,result.output,evidence,
+                                    StopGate.mutationEvidence(call.name,args),this::evidencePathAllowed);
+                    }
+                    session.taskState.observeToolProgress(call.name,args.toString(),result.ok,result.output,
+                            evidenceFiles.isEmpty()?null:evidenceFiles.get(0));
                     schemaRouter.remember(call.name);
                 } else {
                     DiagnosticLog.warn("late-tool-result","task="+owner.taskId+" revision="+owner.revision+" generation="+owner.generation+" tool="+call.name+"；仅保留原任务运行记录，不推进当前任务");
@@ -4051,21 +4209,25 @@ public class AgentLoop {
     public ToolResult submitCoordinatedChild(JsonObject args){
         java.util.concurrent.locks.Lock lock=ToolExecutionGuard.exclusiveWorkspaceLock();
         try{lock.lockInterruptibly();try{
+            validateTierArgs(args);
             synchronized(session.taskState){for(TaskState.Child child:session.taskState.childSnapshot())
                 if(child.coordinatedStep==null&&"worker".equals(child.mode)&&"running".equals(child.status))return ToolResult.errorWithoutSideEffects("旧同步worker仍在执行，不能混用并行写入队列；先等其返回");}
             return coordination().submit(args);
         }finally{lock.unlock();}}
         catch(InterruptedException e){Thread.currentThread().interrupt();return ToolResult.errorWithoutSideEffects("子任务登记已取消，未派发");}
+        catch(IllegalArgumentException e){return ToolResult.errorWithoutSideEffects("子任务参数未通过: "+e.getMessage());}
         catch(Exception e){return ToolResult.errorWithoutSideEffects("子任务协调器未就绪: "+e.getMessage());}
     }
     public ToolResult submitCoordinatedChildBatch(JsonObject args){
         java.util.concurrent.locks.Lock lock=ToolExecutionGuard.exclusiveWorkspaceLock();
         try{lock.lockInterruptibly();try{
+            validateTierArgs(args);
             synchronized(session.taskState){for(TaskState.Child child:session.taskState.childSnapshot())
                 if(child.coordinatedStep==null&&"worker".equals(child.mode)&&"running".equals(child.status))return ToolResult.errorWithoutSideEffects("旧同步worker仍在执行，不能混用并行写入队列；先等其返回");}
             return coordination().submitBatch(args);
         }finally{lock.unlock();}}
         catch(InterruptedException e){Thread.currentThread().interrupt();return ToolResult.errorWithoutSideEffects("子任务登记已取消，未派发");}
+        catch(IllegalArgumentException e){return ToolResult.errorWithoutSideEffects("子任务参数未通过: "+e.getMessage());}
         catch(Exception e){return ToolResult.errorWithoutSideEffects("子任务协调器未就绪: "+e.getMessage());}
     }
     public ToolResult cancelOrDismissChild(String targetId, String note) {
@@ -4189,6 +4351,10 @@ public class AgentLoop {
     private ChildTaskCoordinator.Outcome executeCoordinatedChild(ChildTaskHost host,ChildTaskCoordinator.Assignment assignment,
                                                                 ChildTaskCoordinator.Cancellation cancellation)throws Exception {
         cancellation.check();ChildTaskCoordinator coordinator=host.coordinator();ChildTaskCoordinator.Record record=coordinator.record(assignment.stepId);
+        final ResolvedTier resolvedTier=resolveChildTier(
+                assignment.modelTier==null||assignment.modelTier.trim().isEmpty()?"inherit":assignment.modelTier.trim(),
+                assignment.mode);
+        final String resolvedModel=resolvedTier.model;
         TaskState.Child child;
         synchronized(session.taskState){
             if(!host.matches())throw new IllegalStateException("用户指令已修订，不执行旧分工");
@@ -4197,9 +4363,10 @@ public class AgentLoop {
                     +"\n必须返回具体证据路径、已完成/未完成和实际检查结果。使用绝对文件路径；不要运行越界命令。");
             session.taskState.coordinateChild(child.id,assignment.stepId,record.attempt);
             String transcript=java.nio.file.Paths.get(workspace.workDir(),".minion","subagents",session.id,child.id+".json").toAbsolutePath().toString();
-            session.taskState.configureChild(child.id,assignment.mode,assignment.allowedTools,null,transcript);
+            session.taskState.configureChild(child.id,assignment.mode,assignment.allowedTools,resolvedModel,transcript);
         }
         coordinator.bindChild(assignment.stepId,record.attempt,child.id);
+        coordinator.bindModel(assignment.stepId,record.attempt,resolvedTier.effectiveTier,resolvedModel);
         java.nio.file.Path root=java.nio.file.Paths.get(workspace.workDir()).toAbsolutePath().normalize();
         if(assignment.requiresMerge){
             if(rootedRuntimeFactory==null)throw new IllegalStateException("当前入口无隔离根运行时，未创建worktree/未执行");
@@ -4214,12 +4381,20 @@ public class AgentLoop {
         child=session.taskState.child(child.id);final int attempt=record.attempt;final java.nio.file.Path executionRoot=root;
         ToolExecutionGuard.MutationAuthorizer authorizer=(name,args)->{
             cancellation.check();if(!host.matches())throw new IllegalStateException("旧指令修订的写入已停止");
-            String key=java.util.Arrays.asList("Write","Edit").contains(name)?"path":java.util.Arrays.asList("Excel","Document","Artwork","Chart").contains(name)?"outputPath":null;
+            String key=java.util.Arrays.asList("Write","Edit","MultiEdit").contains(name)?"path"
+                    :java.util.Arrays.asList("Excel","Document","Artwork","Chart").contains(name)?"outputPath":null;
+            if("ApplyPatch".equals(name)){
+                java.util.List<String> targets=com.minion.core.tools.ApplyPatchTool.targetPaths(text(args,"patch",""));
+                if(targets.isEmpty())throw new IllegalStateException("补丁没有可授权的目标文件");
+                for(String target:targets)coordinator.authorizeWrite(assignment.stepId,attempt,
+                        com.minion.core.tools.PathsGuard.resolve(executionRoot.toString(),target));
+                return;
+            }
             if("Artwork".equals(name)&&"template".equals(text(args,"action","")))key="path";
             if(key==null||!args.has(key))throw new IllegalStateException("范围子任务只允许确定单文件的内置写入，不能执行Shell/Python/未知插件");
             coordinator.authorizeWrite(assignment.stepId,attempt,com.minion.core.tools.PathsGuard.resolve(executionRoot.toString(),args.get(key).getAsString()));
         };
-        String result=executeChild(child,false,root.toString(),"explore".equals(assignment.mode)?null:authorizer,cancellation);
+        String result=executeChild(child,false,root.toString(),"explore".equals(assignment.mode)?null:authorizer,cancellation,resolvedModel);
         cancellation.check();TaskState.Child returned=session.taskState.child(child.id);
         if(returned==null||!"returned_needs_review".equals(returned.status))return ChildTaskCoordinator.Outcome.failed(result);
         java.util.LinkedHashSet<String> paths=new java.util.LinkedHashSet<String>();

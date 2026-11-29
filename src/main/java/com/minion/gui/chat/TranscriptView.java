@@ -40,6 +40,9 @@ public interface TranscriptView {
     /** 系统行（错误横幅等） */
     void appendSystemLine(String text);
 
+    /** Load the page containing matching visible text and move the viewport there when possible. */
+    default boolean focusText(String text) { return false; }
+
     /** 清空并回收视图（仅删除会话的回收路径调用） */
     void clear();
 

@@ -39,7 +39,7 @@ public class TaskTool implements Tool {
     @Override public String name() { return "task"; }
 
     @Override public String description() {
-        return "派发子 agent（继承主模型，禁止传 model）。子 agent 看不到主对话，所以 description 必须自包含："
+        return "派发子 agent（默认继承主模型，禁止传任意 model；可用 modelTier=inherit/fast/strong/vision 选择已配置层级）。子 agent 看不到主对话，所以 description 必须自包含："
                 + "目标、要读的文件的绝对路径、要做什么、返回格式。"
                 + "最常用：只读调查传 mode=\"explore\"；要多个子 agent 并行就再加 run_in_background=true——"
                 + "登记后立即返回 childId，可连续派发多个，然后调用 AgentControl 的 child_wait 等待；"
@@ -54,7 +54,7 @@ public class TaskTool implements Tool {
         boolean structured = dispatcher != null;
         JsonObject schema = SchemaGenerator.objectSchema("派发子 agent",
                 new String[]{"description", "prompt", "mode", "allowedTools", "subagent_type", "run_in_background",
-                        "isolatedOutput", "stepId", "scope", "dependsOn", "acceptance", "timeoutMillis",
+                        "isolatedOutput", "modelTier", "stepId", "scope", "dependsOn", "acceptance", "timeoutMillis",
                         "requiresMerge", "revision", "assignments"},
                 structured
                         ? new String[]{"description", "stepId", "scope", "dependsOn", "acceptance"}
@@ -65,6 +65,7 @@ public class TaskTool implements Tool {
                         + "子 agent 看不到主对话，这里写什么它就知道什么。");
         describe(props, "prompt", "可选。补充要求或返回格式，会追加在 description 之后。");
         describe(props, "mode", "可选，默认 worker。worker=可读写；explore=只读调查（不改文件）；plan=只读规划。");
+        describe(props, "modelTier", "可选，默认 inherit。只支持 inherit/fast/strong/vision；层级必须已在设置/config 中映射到现有模型，未配置则派发前拒绝。");
         describe(props, "allowedTools", "可选。逗号分隔的工具名白名单，限制子 agent 可用的工具。");
         describe(props, "subagent_type", "可选。general-purpose/Explore/Plan，或 .minion/agents/*.md 里定义的名称。");
         typed(props, "run_in_background", "boolean",
@@ -84,12 +85,13 @@ public class TaskTool implements Tool {
                 + "每个元素是一条分工对象；用 assignments 时顶层只读 assignments 与 revision（省略即当前修订），"
                 + "顶层 stepId/scope 等单条键可不填。整批原子：任一条非法整批不登记。");
         JsonObject item = SchemaGenerator.objectSchema("一条子任务分工",
-                new String[]{"stepId", "description", "mode", "scope", "dependsOn", "acceptance"},
+                new String[]{"stepId", "description", "mode", "modelTier", "scope", "dependsOn", "acceptance"},
                 new String[]{"stepId", "description", "acceptance"});
         JsonObject itemProps = item.getAsJsonObject("properties");
         describe(itemProps, "stepId", "本步唯一标识：英文、数字、下划线、点、短横线，如 extract-1；批内不能重复。");
         describe(itemProps, "description", "交给子 agent 的完整任务说明：目标、相关文件绝对路径、要做什么、返回格式。");
         describe(itemProps, "mode", "worker=可写（必须给 scope）；explore=只读调查。省略默认 worker。");
+        describe(itemProps, "modelTier", "可选，inherit/fast/strong/vision；inherit 表示沿用父会话模型。");
         array(itemProps, "scope", "允许写入的相对路径前缀数组，如 [\"src/\"]；只读任务可填 [\".\"]。");
         array(itemProps, "dependsOn", "依赖的前置 stepId 数组；没有依赖填 [] 或省略。");
         describe(itemProps, "acceptance", "验收条件：子 agent 必须交付什么、用什么证据证明。");

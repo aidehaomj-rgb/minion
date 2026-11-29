@@ -78,7 +78,9 @@ public final class TeamTools {
     /** SendMessage：向成员或广播（to=* 除自己）发消息；type 支持 text/shutdown_request 等 */
     public static final class SendMessageTool implements Tool {
         private final String workDir;
-        public SendMessageTool(String workDir) { this.workDir = workDir; }
+        private final Runnable wake;
+        public SendMessageTool(String workDir) { this(workDir, null); }
+        public SendMessageTool(String workDir, Runnable wake) { this.workDir = workDir; this.wake = wake; }
 
         @Override public String name() { return "SendMessage"; }
         @Override public String description() {
@@ -101,6 +103,7 @@ public final class TeamTools {
             try {
                 TeamMailbox mailbox = new TeamMailbox(teamsRoot(workDir), team);
                 int delivered = mailbox.send(from, to, type, text);
+                if (wake != null) wake.run();
                 return ToolResult.success("已投递 " + delivered + " 个邮箱（" + from + " → " + to + "）");
             } catch (IllegalArgumentException invalid) {
                 return ToolResult.errorWithoutSideEffects("参数非法: " + invalid.getMessage());

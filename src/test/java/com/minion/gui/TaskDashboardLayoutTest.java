@@ -47,7 +47,7 @@ public class TaskDashboardLayoutTest {
         assertEquals("门禁审计与自动化", panels[3][0]);
         List<String> tabs = new ArrayList<String>();
         for (String[] panel : panels) tabs.addAll(Arrays.asList(panel).subList(1, panel.length));
-        String[] original = {"主任务与断点", "子 Agent", "任务/后台看板", "记忆解释", "多Agent只读复核",
+        String[] original = {"主任务与断点", "子 Agent", "团队协作", "任务/后台看板", "记忆解释", "多Agent只读复核",
                 "Hooks", "上下文预算", "待执行队列", "旁支提问", "可靠执行工作台"};
         assertEquals("一项不少", original.length, tabs.size());
         assertEquals("不重复", tabs.size(), new HashSet<String>(tabs).size());

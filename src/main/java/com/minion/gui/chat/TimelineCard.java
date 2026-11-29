@@ -168,6 +168,7 @@ final class TimelineCard extends HBox implements BlockView {
         private final Label state = new Label();
         private final Label name = new Label();
         private final Label meta = new Label();
+        private final Label tail = new Label();
         private final MessageTextPane body = new MessageTextPane("");
         private boolean shownBody;
 
@@ -186,6 +187,11 @@ final class TimelineCard extends HBox implements BlockView {
             body.contentArea().getStyleClass().add("log-body");
             body.setVisible(false);
             body.setManaged(false);
+            tail.getStyleClass().add("flow-tool-live");
+            tail.setWrapText(true);
+            tail.setMaxWidth(Double.MAX_VALUE);
+            tail.setVisible(false);
+            tail.setManaged(false);
             line.setOnMouseClicked(e -> {
                 shownBody = !shownBody;
                 if (shownBody) body.setText(detail(step), false);
@@ -205,7 +211,7 @@ final class TimelineCard extends HBox implements BlockView {
                 menu.show(line, e.getScreenX(), e.getScreenY());
                 e.consume();
             });
-            getChildren().addAll(line, body);
+            getChildren().addAll(line, tail, body);
         }
 
         private Consumer<String> pruneAction;
@@ -230,6 +236,10 @@ final class TimelineCard extends HBox implements BlockView {
             meta.setText(pruned() ? (duration.isEmpty() ? "" : duration + " · ") + "已折叠" : duration);
             getStyleClass().removeAll("flow-step-running", "flow-step-ok", "flow-step-failed");
             getStyleClass().add(returned ? (ok ? "flow-step-ok" : "flow-step-failed") : "flow-step-running");
+            String live = !returned ? tailText(step.liveOutput.toString(), 6) : "";
+            tail.setText(live);
+            tail.setVisible(!live.isEmpty());
+            tail.setManaged(!live.isEmpty());
             Node icon = state.getGraphic();
             String wanted = returned ? (ok ? "ok" : "failed") : "running";
             if (icon == null || !wanted.equals(icon.getUserData())) {
@@ -249,6 +259,22 @@ final class TimelineCard extends HBox implements BlockView {
             if (step.returned()) {
                 out.append("\n\n").append(step.ok ? "出参" : "失败原因").append('\n');
                 out.append(step.output == null || step.output.isEmpty() ? "(无输出)" : step.output);
+            } else if (step.liveOutput.length() > 0) {
+                out.append("\n\n实时输出\n").append(tailText(step.liveOutput.toString(), 24));
+            }
+            return out.toString();
+        }
+
+        static String tailText(String text, int maxLines) {
+            if (text == null || text.trim().isEmpty()) return "";
+            String[] lines = text.replace("\r\n", "\n").split("\n", -1);
+            int end = lines.length;
+            while (end > 0 && lines[end - 1].isEmpty()) end--;
+            int start = Math.max(0, end - Math.max(1, maxLines));
+            StringBuilder out = new StringBuilder();
+            for (int i = start; i < end; i++) {
+                if (out.length() > 0) out.append('\n');
+                out.append(lines[i].length() > 800 ? lines[i].substring(0, 800) + "…" : lines[i]);
             }
             return out.toString();
         }
