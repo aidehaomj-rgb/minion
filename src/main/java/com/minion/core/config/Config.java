@@ -344,12 +344,16 @@ public class Config {
         String mode = get("ui.chat.mode", "flow");
         return mode == null ? "flow" : mode.trim().toLowerCase(java.util.Locale.ROOT);
     }
-    /** 阅读列最大宽度（像素）：对话区各块与输入舱共用；0=铺满；非法或负数回退 880 */
+    /** 固定阅读列最大宽度；仅在 ui.reader.adaptive=false 时生效。 */
     public int readerMaxWidth() {
         try {
             int width = Integer.parseInt(get("ui.reader.maxWidth", "880").trim());
             return width < 0 ? 880 : width;
         } catch (RuntimeException invalid) { return 880; }
+    }
+    /** 对话区与输入舱自适应可用宽度；默认开启，旧固定 880px 配置也会随窗口展开。 */
+    public boolean readerAdaptive() {
+        return Boolean.parseBoolean(get("ui.reader.adaptive", "true"));
     }
     public Set<String> whitelistTools()    { return csv(get("confirm.whitelist.tools", "")); }
     public Set<String> whitelistCommands() { return csv(get("confirm.whitelist.commands", "")); }

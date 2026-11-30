@@ -44,7 +44,7 @@ public class BlockNodeFactory {
     /** 只透传 Markdown 原始目标；路径安全校验及打开策略由调用方负责。 */
     public static javafx.scene.Node create(Block b, Consumer<String> onLink,
                                            Function<String, ContextMenu> linkMenu) {
-        return create(b, onLink, linkMenu, 14);
+        return create(b, onLink, linkMenu, 16);
     }
 
     public static javafx.scene.Node create(Block b, Consumer<String> onLink,
@@ -192,14 +192,14 @@ public class BlockNodeFactory {
             Label plain = new Label(code);
             plain.setWrapText(true);
             plain.setMaxWidth(Double.MAX_VALUE);
-            plain.setFont(Font.font("Consolas", 12.5));
+            plain.setFont(Font.font("Consolas", 14));
             return plain;
         }
         TextFlow flow = new TextFlow();
         flow.setMaxWidth(Double.MAX_VALUE);
         for (CodeHighlighter.Token token : result.tokens) {
             Text text = new Text(token.text);
-            text.setFont(Font.font("Consolas", 12.5));
+            text.setFont(Font.font("Consolas", 14));
             text.getStyleClass().addAll("md-code-token",
                     "md-token-" + token.kind.name().toLowerCase(java.util.Locale.ROOT)
                             .replace('_', '-'));
@@ -220,7 +220,7 @@ public class BlockNodeFactory {
         if (spans.isEmpty()) {
             Text text = new Text(fallback == null ? "" : fallback);
             text.setFont(Font.font(Font.getDefault().getFamily(),
-                    bold ? FontWeight.BOLD : FontWeight.NORMAL, size > 0 ? size : 14));
+                    bold ? FontWeight.BOLD : FontWeight.NORMAL, size > 0 ? size : 16));
             text.getStyleClass().add(textStyleClass);
             flow.getChildren().add(text);
         }
@@ -231,7 +231,7 @@ public class BlockNodeFactory {
             font = Font.font(isCode ? "Consolas" : font.getFamily(),
                     bold || style.contains("bold") ? FontWeight.BOLD : FontWeight.NORMAL,
                     style.contains("italic") ? FontPosture.ITALIC : FontPosture.REGULAR,
-                    size > 0 ? size : 14);
+                    size > 0 ? size : 16);
             if (s.href != null) {
                 Hyperlink link = link(s.text, s.href, onLink, linkMenu);
                 link.setFont(font);

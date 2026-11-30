@@ -209,20 +209,29 @@ public final class FlowChatView extends VBox implements TranscriptView {
         });
     }
 
-    /** 阅读列宽度规则（纯函数，可单测）：不超过配置上限；上限为 0 表示铺满 */
+    /** 兼容旧调用：固定宽度规则。 */
     static double columnWidth(double available, double maxWidth) {
-        double room = Math.max(240, available);
-        return maxWidth > 0 ? Math.min(room, maxWidth) : room;
+        return columnWidth(available, maxWidth, false);
+    }
+
+    /** 自适应时使用对话区几乎全部宽度；关闭后才使用固定上限。 */
+    static double columnWidth(double available, double maxWidth, boolean adaptive) {
+        return com.minion.gui.layout.ReadingWidth.resolve(available, maxWidth, adaptive);
     }
 
     private void updateColumnWidth() {
         double available = getWidth() - getPadding().getLeft() - getPadding().getRight();
-        columnWidth.set(columnWidth(available, readerMaxWidth()));
+        columnWidth.set(columnWidth(available, readerMaxWidth(), readerAdaptive()));
     }
 
     static int readerMaxWidth() {
         Config config = com.minion.gui.MinionApp.config();
         return config == null ? DEFAULT_READER_MAX_WIDTH : config.readerMaxWidth();
+    }
+
+    static boolean readerAdaptive() {
+        Config config = com.minion.gui.MinionApp.config();
+        return config == null || config.readerAdaptive();
     }
 
     // ==================== 事件绑定与分页（与 classic 同一套生命周期） ====================

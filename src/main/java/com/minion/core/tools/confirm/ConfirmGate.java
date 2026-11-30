@@ -34,7 +34,7 @@ public class ConfirmGate {
     private final Config config;
     private final ConfirmUi ui;
     private boolean sessionBypass = false;          // legacy 全局放行 + v2 BYPASS 提升
-    private volatile boolean sessionAutoApprove = false;   // H2 对话级"自动审批/完全授权"：ask 一律自动 APPROVE（会话内存态，不落盘）
+    private volatile boolean sessionAutoApprove = false;   // H2 对话级"自动审批/完全授权"的内存执行态；选择由 WorkspaceManager 持久化
     private volatile PermissionContext.Mode sessionModeOverride; // §12.2 会话级模式覆盖（不写盘、不影响其他会话）
     private volatile RuleStore ruleStore;           // v2 惰性构建
     private volatile Path projectSettings, localSettings;
@@ -101,7 +101,7 @@ public class ConfirmGate {
     }
 
     /** H2：对话级自动审批——凡裁决为 ask 的一律自动 APPROVE（主/子agent、前台/后台都不弹卡）；
-     *  deny 裁决与 plan 只读拦截不受影响。会话内存态，不落盘。 */
+     *  deny 裁决与 plan 只读拦截不受影响。本字段是运行态，持久化由 SessionManager/WorkspaceManager 负责。 */
     public synchronized void setSessionAutoApprove(boolean on) {
         this.sessionAutoApprove = on;
         DiagnosticLog.info("permission", "SESSION auto-approve " + (on ? "ON" : "OFF"));

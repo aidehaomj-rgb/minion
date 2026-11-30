@@ -141,6 +141,11 @@ public class BlockNodeFactoryTest {
 
             Node table = BlockNodeFactory.create(MarkdownRenderer.parse("| A | B |\n|---|---|\n| 1 | 2 |").get(0));
             assertTrue(table.getStyleClass().contains("md-table"));
+
+            TextFlow paragraph = (TextFlow) BlockNodeFactory.create(
+                    MarkdownRenderer.parse("默认正文应使用更大的字号").get(0));
+            assertTrue(((javafx.scene.text.Text) paragraph.getChildren().get(0))
+                    .getFont().getSize() >= 16);
         });
     }
 }

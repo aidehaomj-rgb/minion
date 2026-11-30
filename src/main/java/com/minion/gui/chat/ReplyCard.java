@@ -32,6 +32,7 @@ final class ReplyCard extends VBox implements BlockView {
     /** 本轮文件变更折叠条（路线图 T08）；没有变更时不占位 */
     private final TurnChangesBar changes = new TurnChangesBar();
     private final Button copy = new Button("复制全文");
+    private final Button selectCopy = new Button("选择复制");
     private final Button toggle = new Button("原文");
     private Consumer<String> onLink;
     private Function<String, ContextMenu> linkMenu;
@@ -53,6 +54,10 @@ final class ReplyCard extends VBox implements BlockView {
         copy.setFocusTraversable(false);
         copy.setTooltip(new Tooltip("复制这条回复的全文"));
         copy.setOnAction(e -> copyAll());
+        selectCopy.getStyleClass().add("flow-ghost-button");
+        selectCopy.setFocusTraversable(false);
+        selectCopy.setTooltip(new Tooltip("切换到可选中的文本并全选，可直接拖选或按 Ctrl+C"));
+        selectCopy.setOnAction(e -> selectForCopy());
         toggle.getStyleClass().add("flow-ghost-button");
         toggle.setFocusTraversable(false);
         toggle.setTooltip(new Tooltip("在排版视图与可选中的原文之间切换"));
@@ -60,7 +65,7 @@ final class ReplyCard extends VBox implements BlockView {
             userWantsPlain = richShown;
             update();
         });
-        HBox header = new HBox(8, who, spacer, copy, toggle);
+        HBox header = new HBox(8, who, spacer, selectCopy, copy, toggle);
         header.setAlignment(Pos.CENTER_LEFT);
         header.getStyleClass().add("flow-reply-header");
 
@@ -77,6 +82,7 @@ final class ReplyCard extends VBox implements BlockView {
     boolean isRichShown() { return richShown; }
 
     Button toggle() { return toggle; }
+    Button selectCopy() { return selectCopy; }
 
     /** 点“本轮变更”里的一行时交给宿主打开对照 */
     void setChangeOpener(Consumer<TurnChanges.FileChange> opener) { changes.setOpener(opener); }
@@ -135,5 +141,14 @@ final class ReplyCard extends VBox implements BlockView {
         javafx.animation.PauseTransition reset = new javafx.animation.PauseTransition(javafx.util.Duration.seconds(1.5));
         reset.setOnFinished(e -> copy.setText("复制全文"));
         reset.play();
+    }
+
+    private void selectForCopy() {
+        userWantsPlain = true;
+        update();
+        javafx.application.Platform.runLater(() -> {
+            plain.contentArea().requestFocus();
+            plain.contentArea().selectAll();
+        });
     }
 }

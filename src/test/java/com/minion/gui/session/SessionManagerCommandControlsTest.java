@@ -37,9 +37,11 @@ public class SessionManagerCommandControlsTest {
 
     private ModelManager models;
     private Manager m;
+    private Path currentJar;
 
     private SessionHandle open(String folder, String title) throws Exception {
         Path jar = tmp.newFolder(folder).toPath();
+        currentJar = jar;
         models = ModelManager.load(jar);
         m = new Manager(Config.load(jar), jar, WorkspaceManager.load(jar), models);
         SessionHandle h = m.createSession(title);
@@ -125,5 +127,28 @@ public class SessionManagerCommandControlsTest {
             m.dispatchCommand(h, "/normal");
             assertNull("取消规划：不再显示", DockModes.statusText(h.running, h.loop.armedExecutionMode()));
         } finally { m.shutdown(); }
+    }
+
+    @Test public void conversationPermissionIsRestoredAfterManagerRestart() throws Exception {
+        SessionHandle first = open("permission-restart", "权限持久化");
+        assertEquals("default", m.conversationPermission());
+        assertTrue(m.setConversationPermission("auto").contains("重启后保留"));
+        assertEquals("auto", m.conversationPermission());
+        m.shutdown();
+
+        m = new Manager(Config.load(currentJar), currentJar,
+                WorkspaceManager.load(currentJar), ModelManager.load(currentJar));
+        SessionHandle restored = m.createSession("重启后");
+        m.activateSession(restored);
+        assertEquals("项目级选择随 workspace.json 恢复", "auto", m.conversationPermission());
+        assertTrue(m.setConversationPermission("default").contains("已记住"));
+        m.shutdown();
+
+        m = new Manager(Config.load(currentJar), currentJar,
+                WorkspaceManager.load(currentJar), ModelManager.load(currentJar));
+        SessionHandle reset = m.createSession("恢复默认后");
+        m.activateSession(reset);
+        assertEquals("default", m.conversationPermission());
+        m.shutdown();
     }
 }

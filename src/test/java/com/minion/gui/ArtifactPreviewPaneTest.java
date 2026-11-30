@@ -12,6 +12,7 @@ import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.Menu;
 import javafx.scene.control.MenuButton;
+import javafx.scene.control.Button;
 import javafx.scene.layout.VBox;
 import javafx.scene.Scene;
 import javafx.scene.control.TabPane;
@@ -108,6 +109,19 @@ public class ArtifactPreviewPaneTest {
             fx(()->{links[0]=new LocalFileLinks(()->root,()->null,p->{},message->{});pane[0]=new ArtifactPreviewPane(()->{},links[0],path->{assertFalse(Platform.isFxApplicationThread());return DocumentPreviewLoader.load(path);});pane[0].open(file.toString());});
             await(()->{boolean[] ready={false};fx(()->{try{ready[0]=!((Label)field(pane[0],"status")).getText().contains("正在");}catch(Exception e){throw new RuntimeException(e);}});return ready[0];});
             fx(()->{try{Hyperlink path=field(pane[0],"pathLink");assertEquals(file.toString(),path.getText());assertTrue(path.getContextMenu().getItems().stream().anyMatch(i->"打开文件位置".equals(i.getText())));VBox body=field(pane[0],"body");assertTrue(body.getChildren().stream().anyMatch(n->n instanceof Label&&"报告标题".equals(((Label)n).getText())));}catch(Exception e){throw new RuntimeException(e);}});
+        }finally{fx(()->{if(pane[0]!=null)pane[0].close();if(links[0]!=null)links[0].close();});}
+    }
+
+    @Test public void renderedPreviewCanSwitchToSelectableTextAndSelectAll()throws Exception {
+        Path root=temp.newFolder().toPath(),file=root.resolve("可复制预览.md");
+        Files.write(file,"# 标题\n\n正文内容可以直接复制。".getBytes(StandardCharsets.UTF_8));
+        ArtifactPreviewPane[] pane={null};LocalFileLinks[] links={null};
+        try{
+            fx(()->{links[0]=new LocalFileLinks(()->root,()->null,p->{},m->{});
+                pane[0]=new ArtifactPreviewPane(()->{},links[0]);pane[0].open(file.toString());});
+            await(()->{boolean[] ready={false};fx(()->{try{ready[0]=!((Label)field(pane[0],"status")).getText().contains("正在");}catch(Exception e){throw new RuntimeException(e);}});return ready[0];});
+            fx(()->{try{Button copy=field(pane[0],"selectCopy");assertEquals("选择复制",copy.getText());copy.fire();}catch(Exception e){throw new RuntimeException(e);}});
+            await(()->{boolean[] ready={false};fx(()->{try{TextArea text=field(pane[0],"textView");ready[0]=text.isVisible()&&text.getSelection().getLength()>0&&text.getText().contains("正文内容");}catch(Exception e){throw new RuntimeException(e);}});return ready[0];});
         }finally{fx(()->{if(pane[0]!=null)pane[0].close();if(links[0]!=null)links[0].close();});}
     }
     @Test public void multiPagePdfOpensPagedViewerInsteadOfSinglePageImage()throws Exception{

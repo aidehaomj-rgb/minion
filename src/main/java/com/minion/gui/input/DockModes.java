@@ -18,11 +18,16 @@ public final class DockModes {
         return !running && armed == ExecutionMode.PLAN ? "规划中" : null;
     }
 
-    /** 输入舱宽度规则（纯函数）：flow 下与阅读列同宽（上限 0 表示铺满），classic 保持原来的黄金比例规则 */
+    /** 兼容旧调用：固定阅读宽度。 */
     public static double composerWidth(double available, boolean flow, double readerMax, double comfort, double legacyMax) {
+        return composerWidth(available, flow, readerMax, false, comfort, legacyMax);
+    }
+
+    /** flow 下与阅读列共用自适应规则；classic 保持原来的黄金比例规则。 */
+    public static double composerWidth(double available, boolean flow, double readerMax,
+                                       boolean adaptive, double comfort, double legacyMax) {
         if (flow) {
-            double room = Math.max(240, available);
-            return readerMax > 0 ? Math.min(room, readerMax) : room;
+            return com.minion.gui.layout.ReadingWidth.resolve(available, readerMax, adaptive);
         }
         return Math.min(available, Math.min(legacyMax, Math.max(comfort, available * 0.618)));
     }

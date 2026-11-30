@@ -330,7 +330,7 @@ public class InputView extends VBox {
         composerShell.setMinWidth(0);
         composerShell.maxWidthProperty().bind(javafx.beans.binding.Bindings.createDoubleBinding(() -> {
             double available = Math.max(0, getWidth() - getInsets().getLeft() - getInsets().getRight());
-            return DockModes.composerWidth(available, flow, config.readerMaxWidth(),
+            return DockModes.composerWidth(available, flow, config.readerMaxWidth(), config.readerAdaptive(),
                     COMPOSER_COMFORT_WIDTH, COMPOSER_MAX_WIDTH);
         }, widthProperty(), insetsProperty()));
         composerShell.getChildren().add(frame);

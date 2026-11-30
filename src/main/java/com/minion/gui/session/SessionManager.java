@@ -629,6 +629,7 @@ public class SessionManager {
         final String ideKey = ideBridgeKey(Paths.get(w.workDir));
         ConfirmGate gate = new ConfirmGate(config, new com.minion.core.bridge.IdeConfirmUi(confirmUi,
                 () -> com.minion.core.bridge.IdeConfirmUi.channel(ideBridges.get(ideKey))));
+        applyConversationPermission(gate, w.conversationPermission);
         gate.setProjectSettings(
                 java.nio.file.Paths.get(w.workDir, ".minion", "settings.json"),
                 java.nio.file.Paths.get(w.workDir, ".minion", "settings.local.json"));
@@ -2635,7 +2636,7 @@ public class SessionManager {
         return current + " → " + next;
     }
 
-    /** 对话级权限选择（会话内存态，不落盘）。作用域是本项目的全部对话：一个项目共用一扇 ConfirmGate，
+    /** 对话级权限选择（按项目持久化）。作用域是本项目的全部对话：一个项目共用一扇 ConfirmGate，
      *  主/子Agent 也共用它——选了之后本项目里所有对话都不再弹确认；deny 规则仍拒绝。
      *  choice: default=逐次确认 / auto=自动审批 / full=完全授权。返回反馈文案。 */
     public String setConversationPermission(String choice) {
@@ -2643,19 +2644,30 @@ public class SessionManager {
         WorkspaceCtx ctx = h == null ? null : ctxByName.get(h.workspaceName);
         if (ctx == null) return "无活动会话，权限选择未生效";
         ConfirmGate gate = ctx.confirmGate;
-        if ("auto".equals(choice)) {
-            gate.clearSessionPermissionMode();
+        String normalized = choice == null ? "" : choice.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!java.util.Arrays.asList("default", "auto", "full").contains(normalized))
+            return "对话权限：未知选项，未修改";
+        if (!workspaces.setConversationPermission(ctx.name, normalized))
+            return "对话权限保存失败，未修改；请检查安装目录 workspace.json 是否可写";
+        applyConversationPermission(gate, normalized);
+        if ("auto".equals(normalized))
+            return "对话权限：自动审批——本项目的全部对话（含子Agent）不再弹确认，已记住并在重启后保留（deny 规则仍拒绝）";
+        if ("full".equals(normalized))
+            return "对话权限：完全授权——本项目的全部对话（含子Agent）高危操作直接放行，已记住并在重启后保留（deny 规则仍拒绝）";
+        return "对话权限：默认——恢复逐次确认，已记住";
+    }
+
+    private static void applyConversationPermission(ConfirmGate gate, String choice) {
+        String normalized = choice == null ? "default" : choice.trim().toLowerCase(java.util.Locale.ROOT);
+        gate.clearSessionPermissionMode();
+        if ("auto".equals(normalized)) {
             gate.setSessionAutoApprove(true);
-            return "对话权限：自动审批——本项目的全部对话（含子Agent）不再弹确认（deny 规则仍拒绝；重启后恢复默认）";
-        }
-        if ("full".equals(choice)) {
+        } else if ("full".equals(normalized)) {
             gate.setSessionPermissionMode("full");
             gate.setSessionAutoApprove(true);
-            return "对话权限：完全授权——本项目的全部对话（含子Agent）高危操作直接放行（deny 规则仍拒绝；重启后恢复默认）";
+        } else {
+            gate.setSessionAutoApprove(false);
         }
-        gate.clearSessionPermissionMode();
-        gate.setSessionAutoApprove(false);
-        return "对话权限：默认——恢复逐次确认";
     }
 
     /** H2 当前对话权限选择（由 gate 会话态反推，供 GUI 选择器同步显示） */

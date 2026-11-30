@@ -47,6 +47,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private final MenuButton files=new MenuButton("成果");
     private final CheckMenuItem follow=new CheckMenuItem("跟随本会话的新成果");
     private final ToggleButton rendered=new ToggleButton("阅读"),original=new ToggleButton("原版"),source=new ToggleButton("文本");
+    private final Button selectCopy=new Button("选择复制");
     /** CSV/TSV 的表格与图表视图（路线图 T07）；只在文本解析得出数值列时出现 */
     private final ToggleButton grid=new ToggleButton("表格与图表");
     private final MenuButton outline=new MenuButton("目录");
@@ -103,6 +104,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private String extractedText="";
     private boolean textExtractionAttempted;
     private boolean textExtractionLoading;
+    private boolean selectSourceAfterRender;
     private Node pagedNode;
     private Node workbookNode;
     private List<MarkdownRenderer.Block> blocks=Collections.emptyList();
@@ -134,6 +136,10 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         grid.setVisible(false);grid.setManaged(false);
         modes.selectedToggleProperty().addListener((o,a,b)->{if(b==null){if(a!=null)a.setSelected(true);return;}if(!restoring)render();});
         Button open=new Button("打开文件");open.setId("artifact-open");open.setOnAction(e->{if(current!=null)links.open(current.toUri().toString());});
+        selectCopy.setId("artifact-select-copy");
+        selectCopy.setTooltip(new Tooltip("切换到可拖选的文本视图并全选，可直接按 Ctrl+C"));
+        selectCopy.disableProperty().bind(fileTitle.textProperty().isEmpty());
+        selectCopy.setOnAction(e->selectTextForCopy());
         scan.setId("artifact-scan");scan.setTooltip(new Tooltip("扫描工作区中尚未登记的交付文件（仅手动触发，不自动扫描）"));
         scan.setOnAction(e->runWorkspaceScan());scan.setVisible(false);scan.setManaged(false);
         MenuItem refresh=new MenuItem("刷新预览");refresh.setOnAction(e->{rememberView();reload();});
@@ -166,7 +172,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         tabs.getSelectionModel().selectedItemProperty().addListener((o,a,b)->{
                 if(!updating&&b!=null){follow.setSelected(false);activate((Path)b.getUserData());}
         });
-        FlowPane actions=new FlowPane(6,5,rendered,original,source,grid,outline,open,scan,more);actions.getStyleClass().add("artifact-actions");
+        FlowPane actions=new FlowPane(6,5,rendered,original,source,grid,outline,selectCopy,open,scan,more);actions.getStyleClass().add("artifact-actions");
         actions.visibleProperty().bind(fileTitle.textProperty().isNotEmpty());
         actions.managedProperty().bind(actions.visibleProperty());
         outline.visibleProperty().bind(outline.disableProperty().not());
@@ -518,6 +524,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private void resetDocument(){
         loaded=null;blocks=Collections.emptyList();convertedPdf=null;conversionEngine=null;conversionAttempted=false;
         extractedText="";textExtractionAttempted=false;textExtractionLoading=false;
+        selectSourceAfterRender=false;
         clearPagedNode();fileTitle.setText("");pathLink.setText("");
         pathLink.setTooltip(null);pathLink.setContextMenu(null);textView.clear();outline.getItems().clear();
         notice.setText("");status.setText("");showSource(false);setFindVisible(false);search.clear();
@@ -820,6 +827,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
             if(!source.isSelected()){restoring=true;try{source.setSelected(true);}finally{restoring=false;}}
             if(!previewText().equals(textView.getText())){textView.setText(previewText());textView.positionCaret(0);}
             showSource(true);
+            selectSourceWhenReady();
         } else {
             setFindVisible(false);
             Path pdf=loaded.previewPdf!=null?loaded.previewPdf:convertedPdf;
@@ -867,6 +875,24 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         }
         outline.setDisable(outline.getItems().isEmpty());
         if(!textView.isVisible()&&body.getChildren().isEmpty())body.getChildren().add(hint("文档没有可显示的正文；请打开原文件查看。"));
+    }
+
+    private void selectTextForCopy(){
+        if(loaded==null)return;
+        selectSourceAfterRender=true;
+        source.setSelected(true);
+        render();
+    }
+
+    private void selectSourceWhenReady(){
+        if(!selectSourceAfterRender)return;
+        selectSourceAfterRender=false;
+        Platform.runLater(()->{
+            if(textView.isVisible()&&!textView.getText().isEmpty()){
+                textView.requestFocus();
+                textView.selectAll();
+            }
+        });
     }
     private void renderHtml(){
         htmlView.getEngine().loadContent(safeHtml(loaded.sourceText),"text/html");

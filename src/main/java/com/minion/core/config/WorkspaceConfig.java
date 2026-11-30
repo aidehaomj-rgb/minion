@@ -8,6 +8,8 @@ public class WorkspaceConfig {
     public String projectMd;
     /** 项目级技能目录（可空）；相对路径按 workDir 解析，见 WorkspacePaths */
     public String projectSkillsDir;
+    /** 项目级对话权限选择：default/auto/full；旧 workspace.json 缺失时按 default。 */
+    public String conversationPermission = "default";
 
     public WorkspaceConfig() { }
 

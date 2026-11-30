@@ -612,7 +612,7 @@
 .minion-workbench .log-reply { -fx-text-fill: -wb-secondary; }
 .minion-workbench .log-tool { -fx-text-fill: -wb-tool; }
 .minion-workbench .log-think { -fx-text-fill: -wb-muted; }
-.minion-workbench .log-body { -fx-font-size: 17px; -fx-text-fill: -wb-ink; }
+.minion-workbench .log-body { -fx-font-size: 19px; -fx-text-fill: -wb-ink; }
 .minion-workbench .log-body-tool { -fx-text-fill: -wb-secondary; }
 .minion-workbench .log-body-think, .minion-workbench .log-summary-text { -fx-text-fill: -wb-muted; }
 .minion-workbench .log-summary-text, .minion-workbench .running-indicator-text { -fx-font-size: 15px; }
@@ -632,7 +632,7 @@
 }
 .minion-workbench .history-navigation .button:hover, .minion-workbench .btn-jump-latest:hover { -fx-background-color: -wb-hover; }
 .minion-workbench .history-info { -fx-text-fill: -wb-muted; -fx-font-size: 14px; }
-.minion-workbench .message-links .hyperlink { -fx-font-size: 16px; }
+.minion-workbench .message-links .hyperlink { -fx-font-size: 18px; }
 .minion-workbench .message-links { -fx-padding: 5 0 0 0; }
 .minion-workbench .message-links.artifact-message-link { -fx-padding: 1 0 2 0; }
 .minion-workbench .message-link-items { -fx-padding: 4 0 5 10; -fx-border-color: transparent transparent transparent -wb-border; }
@@ -688,7 +688,7 @@
 }
 .minion-workbench .input-frame-focused { -fx-border-color: -wb-focus; }
 .minion-workbench .input-frame .input-textarea {
-    -fx-font-size: 17px; -fx-text-fill: -wb-ink; -fx-text-inner-color: -wb-ink;
+    -fx-font-size: 19px; -fx-text-fill: -wb-ink; -fx-text-inner-color: -wb-ink;
     -fx-prompt-text-fill: -wb-muted; -fx-highlight-fill: -wb-highlight;
 }
 .minion-workbench .input-frame .input-textarea .caret { -fx-stroke: -wb-accent; -fx-fill: -wb-accent; }
@@ -824,9 +824,9 @@
 .minion-workbench .artifact-source, .minion-workbench .artifact-source .content,
 .minion-workbench .artifact-source .scroll-pane, .minion-workbench .artifact-source .scroll-pane > .viewport,
 .minion-workbench .artifact-source .scroll-pane > .corner { -fx-background: -wb-reader; -fx-background-color: -wb-reader; }
-.minion-workbench .artifact-source { -fx-text-fill: -wb-ink; -fx-highlight-fill: -wb-highlight; -fx-font-size: 17px; }
+.minion-workbench .artifact-source { -fx-text-fill: -wb-ink; -fx-highlight-fill: -wb-highlight; -fx-font-size: 19px; }
 .minion-workbench .artifact-document .artifact-code {
-    -fx-background-color: -wb-rail; -fx-border-color: -wb-border; -fx-font-size: 16px;
+    -fx-background-color: -wb-rail; -fx-border-color: -wb-border; -fx-font-size: 17px;
 }
 .minion-workbench .artifact-document .separator .line { -fx-border-color: -wb-border transparent transparent transparent; }
 .minion-workbench .artifact-document .hyperlink { -fx-text-fill: -wb-link; }
@@ -1763,7 +1763,7 @@
 .minion-workbench .flow-timeline-header { -fx-cursor: hand; -fx-padding: 1 0 1 0; }
 .minion-workbench .flow-timeline-header .icon-chevron { -fx-fill: -wb-muted; }
 .minion-workbench .flow-timeline-header:hover .icon-chevron { -fx-fill: -wb-accent; }
-.minion-workbench .flow-timeline-summary { -fx-text-fill: -wb-secondary; -fx-font-size: 14px; }
+.minion-workbench .flow-timeline-summary { -fx-text-fill: -wb-secondary; -fx-font-size: 15px; }
 .minion-workbench .flow-timeline-running .flow-timeline-summary { -fx-text-fill: -wb-accent; }
 .minion-workbench .flow-timeline-failed .flow-timeline-summary { -fx-text-fill: -wb-danger; }
 .minion-workbench .flow-timeline-header:hover .flow-timeline-summary { -fx-text-fill: -wb-ink; }
@@ -1774,10 +1774,10 @@
 .minion-workbench .flow-step-body .msg-textarea .content {
     -fx-background-color: -wb-collapsible-bg;
     -fx-font-family: "Consolas";
-    -fx-font-size: 13px;
+    -fx-font-size: 14.5px;
 }
 .minion-workbench .flow-step-state { -fx-min-width: 14; -fx-text-fill: -wb-muted; -fx-font-size: 13px; }
-.minion-workbench .flow-step-name { -fx-text-fill: -wb-ink; -fx-font-size: 15px; }
+.minion-workbench .flow-step-name { -fx-text-fill: -wb-ink; -fx-font-size: 16px; }
 .minion-workbench .flow-step-meta { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-font-family: "Consolas"; }
 .minion-workbench .flow-step-running .flow-step-state { -fx-text-fill: -wb-accent; }
 .minion-workbench .flow-step-ok .flow-step-state { -fx-text-fill: -wb-success; }
@@ -1795,7 +1795,7 @@
 .minion-workbench .flow-narration .log-summary-text { -fx-font-size: 14px; }
 .minion-workbench .flow-think .log-collapsible-body .msg-textarea .content,
 .minion-workbench .flow-narration .log-collapsible-body .msg-textarea .content { -fx-background-color: -wb-collapsible-bg; }
-.minion-workbench .flow-note { -fx-padding: 2 0 2 0; -fx-text-fill: -wb-muted; -fx-font-size: 14px; }
+.minion-workbench .flow-note { -fx-padding: 2 0 2 0; -fx-text-fill: -wb-muted; -fx-font-size: 15px; }
 .minion-workbench .flow-note-warning { -fx-text-fill: -wb-warn; }
 
 /* 子 Agent 矩阵卡 */

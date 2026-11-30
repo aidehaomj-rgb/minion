@@ -366,7 +366,7 @@ public class MainWindow {
         permissionButton.setMaxWidth(150);
         permissionButton.setMinWidth(0);
         permissionButton.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
-        permissionButton.setTooltip(new Tooltip("项目级权限：对本项目的全部对话生效（含子Agent）、不落盘、重启恢复默认。\n自动审批/完全授权后不再弹确认；deny 规则仍拒绝。"));
+        permissionButton.setTooltip(new Tooltip("项目级权限：对本项目的全部对话生效（含子Agent），会记住并在重启后恢复。\n自动审批/完全授权后不再弹确认；deny 规则仍拒绝，可随时改回默认。"));
         refreshPermissionMenu();
         // 只读状态「规划中」：模式胶囊已移除（/plan、/normal 即可），规划是否已武装靠它提示
         inputView.setDockStatusSource(this::dockStatus);

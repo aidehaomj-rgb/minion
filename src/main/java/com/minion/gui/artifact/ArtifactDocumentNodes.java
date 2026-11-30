@@ -18,7 +18,7 @@ import java.util.function.Function;
 
 /** Preview sizing belongs to the single outer viewport, not the preferred width of a document. */
 public final class ArtifactDocumentNodes {
-    private static final int READING_SIZE = 17;
+    private static final int READING_SIZE = 19;
     private ArtifactDocumentNodes() { }
 
     public static Node create(MarkdownRenderer.Block block, DoubleBinding width,

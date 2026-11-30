@@ -162,6 +162,13 @@ public class FlowChatViewFxTest {
             assertEquals("排版", reply.toggle().getText());
             reply.toggle().fire();
             assertTrue(reply.isRichShown());
+            reply.selectCopy().fire();
+            assertFalse("选择复制会切到可拖选文本", reply.isRichShown());
+            assertTrue(reply.textPane().isVisible());
+        });
+        fx(() -> {
+            ReplyCard reply = (ReplyCard) blocks(view).get(1);
+            assertTrue(reply.textPane().contentArea().getSelection().getLength() > 0);
         });
     }
 
@@ -244,6 +251,7 @@ public class FlowChatViewFxTest {
         assertTrue("默认是新对话界面", TranscriptView.isFlow(defaults));
         assertEquals("flow", defaults.chatMode());
         assertEquals(880, defaults.readerMaxWidth());
+        assertTrue("旧 880 配置默认走自适应，不锁死阅读列", defaults.readerAdaptive());
 
         java.nio.file.Path classic = tmp.newFolder("classic").toPath();
         Files.write(classic.resolve("config.properties"), "ui.chat.mode=classic\nui.reader.maxWidth=0\n".getBytes(StandardCharsets.UTF_8));
@@ -264,5 +272,9 @@ public class FlowChatViewFxTest {
         assertEquals(600, FlowChatView.columnWidth(600, 880), 0.001);
         assertEquals(2000, FlowChatView.columnWidth(2000, 0), 0.001);
         assertEquals("过窄时保留最小可读宽度", 240, FlowChatView.columnWidth(100, 880), 0.001);
+        assertEquals("自适应宽窗口使用几乎全部对话区", 1344,
+                FlowChatView.columnWidth(1400, 880, true), 0.001);
+        assertEquals("自适应超宽屏封顶 1600px", 1600,
+                FlowChatView.columnWidth(2200, 880, true), 0.001);
     }
 }

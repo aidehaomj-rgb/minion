@@ -151,6 +151,21 @@ public class WorkspaceManager {
         return true;
     }
 
+    /** 记住项目级对话权限；只接受 default/auto/full，失败时不修改原值。 */
+    public boolean setConversationPermission(String name, String choice) {
+        WorkspaceConfig workspace = get(name);
+        if (workspace == null) return false;
+        String normalized = choice == null ? "" : choice.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!java.util.Arrays.asList("default", "auto", "full").contains(normalized)) return false;
+        String previous = workspace.conversationPermission;
+        workspace.conversationPermission = normalized;
+        if (!save()) {
+            workspace.conversationPermission = previous;
+            return false;
+        }
+        return true;
+    }
+
     public boolean remove(String name) {
         if (get(name) == null || workspaces.size() <= 1) return false;
         workspaces.remove(get(name));

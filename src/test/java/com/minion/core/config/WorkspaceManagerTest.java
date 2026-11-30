@@ -161,6 +161,21 @@ public class WorkspaceManagerTest {
         assertEquals("./x.md", m2.current().projectMd);
     }
 
+    @Test public void conversationPermissionIsRememberedPerWorkspaceAndRejectsUnknownValues() throws IOException {
+        Path dir = jarDir();
+        WorkspaceManager m = WorkspaceManager.load(dir);
+        m.add("projA", dir("a"), "", null);
+        m.add("projB", dir("b"), "", null);
+        assertEquals("default", m.get("projA").conversationPermission);
+        assertTrue(m.setConversationPermission("projA", "auto"));
+        assertTrue(m.setConversationPermission("projB", "full"));
+        assertFalse(m.setConversationPermission("projA", "unknown"));
+        WorkspaceManager reloaded = WorkspaceManager.load(dir);
+        assertEquals("auto", reloaded.get("projA").conversationPermission);
+        assertEquals("full", reloaded.get("projB").conversationPermission);
+        assertEquals("default", reloaded.get("default").conversationPermission);
+    }
+
     /** 只剩一个工作空间时 remove 拒绝，列表不变 */
     @Test
     public void remove_lastWorkspaceRejected() throws IOException {
