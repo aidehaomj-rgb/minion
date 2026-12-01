@@ -72,4 +72,16 @@ public class MicrocompactTest {
         assertEquals(0, Microcompact.sweep(messages, 0));
         assertNull(messages.get(0).content);   // 空内容不写占位
     }
+
+    /** 失败的回执是错误信息，不能换成“可用工具重新获取”——否则模型看不到上次为什么失败，会把失败的命令再跑一遍 */
+    @Test public void failedToolResultsAreKept() {
+        List<Message> messages = new ArrayList<Message>();
+        for (int i = 0; i < 4; i++) messages.add(tool("Read", "ok" + i));
+        Message failed = tool("Bash", "exit code 1: command not found");
+        failed.toolSucceeded = false;
+        messages.add(failed);
+        int replaced = Microcompact.sweep(messages, 1);
+        assertEquals(3, replaced);
+        assertEquals("exit code 1: command not found", messages.get(4).content);
+    }
 }

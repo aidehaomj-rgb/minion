@@ -60,6 +60,16 @@ public final class EpisodeStore {
                 +"\n交付: "+String.join(", ",episode.artifacts)),1200);
         synchronized(writeLock()){
             Files.createDirectories(file.getParent());
+            // 上次写一半时进程崩了，文件末尾可能是不完整的一行：直接追加会粘连成一行损坏数据，
+            // 这一条新记录也跟着读不出来。先补一个换行把半行隔开
+            if(Files.isRegularFile(file)&&Files.size(file)>0){
+                byte[] tail=new byte[1];
+                try(java.nio.channels.FileChannel channel=java.nio.channels.FileChannel.open(file,
+                        java.nio.file.StandardOpenOption.READ)){
+                    channel.position(channel.size()-1);if(channel.read(java.nio.ByteBuffer.wrap(tail))>0&&tail[0]!='\n')
+                        Files.write(file,"\n".getBytes(StandardCharsets.UTF_8),java.nio.file.StandardOpenOption.APPEND);
+                }
+            }
             Files.write(file,(new Gson().toJson(episode)+"\n").getBytes(StandardCharsets.UTF_8),
                     java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.APPEND);
             index().put(episode.sessionId+":"+episode.taskId,episode.objective+" "+episode.summary,episode);

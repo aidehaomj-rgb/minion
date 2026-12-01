@@ -117,6 +117,18 @@ public class InstructionLoaderTest {
         assertEquals("本地覆盖", layers.get(layers.size() - 1).content.trim());
     }
 
+    /** 记事本 ANSI（GBK）保存的 MINION.md：以前严格按 UTF-8 解码成整篇替换字符，还随每轮请求发给模型 */
+    @Test public void gbkSavedRuleFilesAreReadInsteadOfBecomingReplacementCharacters() throws Exception {
+        Path cwd = dir("gbk");
+        Path rule = cwd.resolve("MINION.md");
+        Files.write(rule, "科室规则：周报每周五提交".getBytes(java.nio.charset.Charset.forName("GBK")));
+        List<InstructionLoader.Layer> layers = new InstructionLoader(cwd, null, true).loadAll(null);
+        StringBuilder all = new StringBuilder();
+        for (InstructionLoader.Layer l : layers) all.append(l.content);
+        assertTrue(all.toString(), all.toString().contains("周报每周五提交"));
+        assertFalse(all.toString(), all.toString().contains("\uFFFD"));
+    }
+
     private static boolean containsContent(List<InstructionLoader.Layer> layers, String needle) {
         for (InstructionLoader.Layer l : layers) if (l.content.contains(needle)) return true;
         return false;

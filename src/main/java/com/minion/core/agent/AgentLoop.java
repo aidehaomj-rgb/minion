@@ -726,6 +726,8 @@ public class AgentLoop {
         @Override public void onCompactionAdopted() {
             if(contextManager!=null)contextManager.clearObservedRequestTokens();
             clearFixedRecall();
+            // 压缩改写了大段历史，稳定前缀之外的部分不再命中是必然的：预约一次，别记成“服务端原因”的缓存打破
+            cacheBreakDetector.expectBreak();
         }
     };
     /** T14-A2：压缩服务；AgentLoop 内 compactNow、压缩快照与采纳压缩为一行委托 */

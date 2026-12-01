@@ -39,11 +39,30 @@ public final class MemoryIndex {
             Cached hit=CACHE.get(key);
             if(hit!=null&&hit.modified==modified&&hit.size==size)return hit.text;
             byte[] bytes=java.nio.file.Files.readAllBytes(file);
-            if(bytes.length>MAX_BYTES)bytes=java.util.Arrays.copyOf(bytes,MAX_BYTES);
-            String text=new String(bytes,java.nio.charset.StandardCharsets.UTF_8).trim();
+            if(bytes.length>MAX_BYTES)bytes=trimToCharacterBoundary(java.util.Arrays.copyOf(bytes,MAX_BYTES));
+            // 记事本 ANSI 保存的 MEMORY.md 是 GBK：严格按 UTF-8 解码会整篇变成 U+FFFD，还进了每轮请求的 system
+            String text=com.minion.core.tools.TextFiles.decode(bytes).text.trim();
             CACHE.put(key,new Cached(modified,size,text));
             return text;
         }catch(Exception unavailable){return "";}
+    }
+
+    /** 截断处可能切在多字节字符中间：去掉末尾不完整的 UTF-8 序列（至多 3 个字节） */
+    static byte[] trimToCharacterBoundary(byte[] bytes){
+        if(bytes.length==0)return bytes;
+        int last=bytes.length-1;
+        if((bytes[last]&0xC0)==0x80){                 // 末尾是续字节：往前找到前导
+            int lead=last;
+            while(lead>=0&&(bytes[lead]&0xC0)==0x80)lead--;
+            if(lead<0)return new byte[0];
+            return last-lead<continuations(bytes[lead])?java.util.Arrays.copyOf(bytes,lead):bytes;
+        }
+        // 末尾是 ASCII（完整）或前导字节（后面一个续字节都没有 → 去掉）
+        return continuations(bytes[last])>0?java.util.Arrays.copyOf(bytes,bytes.length-1):bytes;
+    }
+    private static int continuations(byte lead){
+        int value=lead&0xFF;
+        return value>=0xF0?3:value>=0xE0?2:value>=0xC0?1:0;
     }
 
     /** 单条索引行（清单口径：类型/路径/描述） */

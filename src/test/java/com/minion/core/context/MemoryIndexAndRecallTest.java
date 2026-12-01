@@ -17,6 +17,29 @@ import static org.junit.Assert.*;
 /** §6.2 记忆索引双上限 + 召回选择（SideQuery/回退）验收 */
 public class MemoryIndexAndRecallTest {
 
+    // ==================== 读文件：编码与截断 ====================
+
+    /** 记事本 ANSI 保存的 MEMORY.md 是 GBK：以前按 UTF-8 硬解成整篇替换字符，进了每轮请求的 system 前缀 */
+    @Test public void gbkIndexFileIsDecodedInsteadOfTurningIntoReplacementCharacters() throws Exception {
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("minion-memindex-");
+        java.nio.file.Path file = root.resolve(".minion/memory/MEMORY.md");
+        java.nio.file.Files.createDirectories(file.getParent());
+        java.nio.file.Files.write(file, "# 记忆索引\n- decision: 规范.md 周五提交周报".getBytes(java.nio.charset.Charset.forName("GBK")));
+        String text = MemoryIndex.loadBounded(root);
+        assertTrue(text, text.contains("周五提交周报"));
+        assertFalse(text, text.contains("\uFFFD"));
+    }
+
+    /** 25KB 截断处切在多字节字符中间时，去掉末尾不完整的那半个字符 */
+    @Test public void truncationDoesNotSplitAMultibyteCharacter() {
+        byte[] text = "ab中文".getBytes(java.nio.charset.StandardCharsets.UTF_8);   // 1 1 3 3
+        org.junit.Assert.assertEquals(2, MemoryIndex.trimToCharacterBoundary(java.util.Arrays.copyOf(text, 3)).length);      // 切在“中”的第 1 字节后 → 回退到 "ab"
+        org.junit.Assert.assertEquals(2, MemoryIndex.trimToCharacterBoundary(java.util.Arrays.copyOf(text, 4)).length);      // 切在“中”的第 2 字节后 → 回退到 "ab"
+        org.junit.Assert.assertEquals(5, MemoryIndex.trimToCharacterBoundary(java.util.Arrays.copyOf(text, 5)).length);      // 正好是完整字符“中”
+        org.junit.Assert.assertEquals(5, MemoryIndex.trimToCharacterBoundary(java.util.Arrays.copyOf(text, 6)).length);      // 切在“文”的第 1 字节后
+        org.junit.Assert.assertSame(text, MemoryIndex.trimToCharacterBoundary(text));                                        // 没截断就原样返回
+    }
+
     // ==================== 索引双上限 ====================
 
     @Test public void indexCapsAtLinesAndBytes() {

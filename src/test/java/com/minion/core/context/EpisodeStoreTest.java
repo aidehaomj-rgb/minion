@@ -38,4 +38,21 @@ public class EpisodeStoreTest {
         assertFalse(jsonl,jsonl.contains("super-secret"));
         assertTrue(jsonl.contains("redacted"));
     }
+
+    /** 上次写入中途崩溃、文件末尾是半行时，新记录不能和它粘连成一行损坏数据 */
+    @Test public void aHalfWrittenLastLineDoesNotGlueTheNextRecord()throws Exception{
+        Path root=tmp.newFolder("crashed").toPath();
+        Path file=root.resolve(".minion/episodes.jsonl");
+        Files.createDirectories(file.getParent());
+        Files.write(file,"{\"sessionId\":\"old\",\"objective\":\"写了一半".getBytes("UTF-8"));   // 没有换行
+        Session session=Session.create(root.toString(),"test");
+        session.taskState.begin("整理黄埔区山姆门店的进展",true);
+        new EpisodeStore(root).record(session,"完成");
+        List<String> lines=Files.readAllLines(file,java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(2,lines.size());
+        assertTrue(lines.get(1),lines.get(1).contains("山姆"));
+        assertEquals("新记录照常可检索",1,store(root).search("山姆门店","other",2).size());
+    }
+
+    private static EpisodeStore store(Path root){return new EpisodeStore(root);}
 }

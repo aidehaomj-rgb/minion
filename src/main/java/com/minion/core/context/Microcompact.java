@@ -52,6 +52,9 @@ public final class Microcompact {
     private static boolean isRegenerableTool(Message m) {
         if (m == null || m.role != Message.Role.TOOL || m.name == null) return false;
         if (m.summary || m.pinned) return false;
+        // 失败的回执不能换成“可以用工具重新获取”：那是错误信息（ContextManager 压缩时也保留失败输出）。
+        // 换掉以后模型看不到上次为什么失败，会把已经失败的命令再跑一遍（2026-11-29 审查）
+        if (Boolean.FALSE.equals(m.toolSucceeded)) return false;
         return REGENERABLE.contains(m.name.toLowerCase(Locale.ROOT));
     }
 }
