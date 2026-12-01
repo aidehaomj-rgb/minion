@@ -37,14 +37,58 @@ public final class LspTool implements Tool {
     public static final class LanguageSession {
         final Process process;
         final BufferedWriter stdin;
-        final BufferedReader stdout;
+        /** 服务端输出由专门的读帧线程读取，请求线程只带超时地取结果（见 {@link FrameReader}） */
+        final FrameReader reader;
         volatile boolean healthy = true;
         int nextId = 1;
 
         LanguageSession(Process process) {
             this.process = process;
             this.stdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
-            this.stdout = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+            this.reader = new FrameReader(new java.io.BufferedInputStream(process.getInputStream(), 64 * 1024));
+            this.reader.start();
+        }
+    }
+
+    /** 读帧线程的结束标记（EOF 或流已关闭） */
+    static final Object EOF = new Object();
+
+    /**
+     * 服务端输出的读帧线程。2026-12-01 审查：以前请求线程自己用 BufferedReader 读——Content-Length 是
+     * 字节数却按“字符数”读正文，响应里有中文时字节数大于字符数，读取会一直等永远不会来的字符；
+     * 而且 deadline 只在两次 read 之间检查，服务端不回话时请求线程无限阻塞。
+     * 现在按字节读满 Content-Length 再按 UTF-8 解码；阻塞读只发生在这个守护线程上。
+     */
+    static final class FrameReader extends Thread {
+        private final java.io.InputStream in;
+        private final java.util.concurrent.LinkedBlockingQueue<Object> frames = new java.util.concurrent.LinkedBlockingQueue<Object>();
+        private volatile boolean closed;
+
+        FrameReader(java.io.InputStream in) {
+            super("minion-lsp-reader");
+            this.in = in;
+            setDaemon(true);
+        }
+
+        @Override public void run() {
+            try {
+                JsonObject frame;
+                while (!closed && (frame = readFrame(in)) != null) frames.offer(frame);
+            } catch (Exception failed) {
+                if (!closed) frames.offer(failed);
+            } finally {
+                frames.offer(EOF);
+            }
+        }
+
+        /** 取下一帧；超时返回 null；连接结束返回 {@link #EOF}；读取出错返回那个异常对象 */
+        Object poll(long timeoutMs) throws InterruptedException {
+            return frames.poll(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+
+        void close() {
+            closed = true;
+            try { in.close(); } catch (Exception ignored) { }
         }
     }
 
@@ -245,22 +289,27 @@ public final class LspTool implements Tool {
         return roundTrip(session, request, REQUEST_TIMEOUT_MS);
     }
 
-    /** 单请求往返：写帧读帧直到同 id 响应（中间的 notification 分发进 diagnostics 缓存） */
+    /** 单请求往返：写帧，等到同 id 的响应为止（中间的 notification 分发进 diagnostics 缓存）；
+     *  超时返回 null。读帧在会话的读线程上进行，这里只在剩余时间内取结果 */
     private JsonElement roundTrip(LanguageSession session, JsonObject request, int timeoutMs) throws Exception {
         writeFrame(session.stdin, request.toString());
         long deadline = System.currentTimeMillis() + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            JsonObject incoming = readFrame(session.stdout, deadline);
-            if (incoming == null) return null;
-            if (incoming.has("id") && incoming.has("result")) {
-                JsonElement result = incoming.get("result");
+        while (true) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) return null;
+            Object incoming = session.reader.poll(remaining);
+            if (incoming == null) return null;                       // 超时
+            if (incoming == EOF) return null;                        // server 关闭了输出
+            if (incoming instanceof Exception) throw (Exception) incoming;
+            JsonObject frame = (JsonObject) incoming;
+            if (frame.has("id") && frame.has("result")) {
+                JsonElement result = frame.get("result");
                 return result.isJsonObject() || result.isJsonArray() ? result : null;
             }
-            if (incoming.has("id") && incoming.has("error"))
-                throw new IllegalStateException("LSP error: " + incoming.get("error"));
-            if (incoming.has("method")) dispatchNotification(incoming);
+            if (frame.has("id") && frame.has("error"))
+                throw new IllegalStateException("LSP error: " + frame.get("error"));
+            if (frame.has("method")) dispatchNotification(frame);
         }
-        return null;
     }
 
     /** server→client 通知分发（publishDiagnostics 缓存为被动诊断附件） */
@@ -294,31 +343,48 @@ public final class LspTool implements Tool {
         out.flush();
     }
 
-    /** Content-Length 帧读（阻塞至 deadline；超时/EOF 返回 null） */
-    private static JsonObject readFrame(BufferedReader in, long deadline) throws Exception {
+    /** Content-Length 帧读（按字节）：头读到空行为止，正文读满 Content-Length 个字节再按 UTF-8 解码。
+     *  EOF 返回 null；只到达一半的帧按损坏处理（抛 IOException），不返回半截内容。 */
+    static JsonObject readFrame(java.io.InputStream in) throws Exception {
         int contentLength = -1;
-        while (System.currentTimeMillis() < deadline) {
-            String line = in.readLine();
-            if (line == null) return null;
-            if (line.isEmpty()) break;
-            if (line.toLowerCase().startsWith("content-length:"))
+        String line;
+        while ((line = readHeaderLine(in)) != null && !line.isEmpty()) {
+            if (line.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:"))
                 contentLength = Integer.parseInt(line.substring(15).trim());
         }
+        if (line == null) return null;                 // 流结束，没有新的帧
         if (contentLength <= 0) return null;
-        char[] body = new char[contentLength];
+        if (contentLength > 64 * 1024 * 1024) throw new java.io.IOException("LSP 帧过大: " + contentLength);
+        byte[] body = new byte[contentLength];
         int read = 0;
-        while (read < contentLength && System.currentTimeMillis() < deadline) {
+        while (read < contentLength) {
             int n = in.read(body, read, contentLength - read);
-            if (n < 0) return null;
+            if (n < 0) throw new java.io.EOFException("LSP 帧不完整: 已读 " + read + "/" + contentLength + " 字节");
             read += n;
         }
-        return JsonParser.parseString(new String(body, 0, read)).getAsJsonObject();
+        return JsonParser.parseString(new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
+    }
+
+    /** 读一行帧头（以 \n 结束，去掉其前的 \r）；EOF 返回 null */
+    private static String readHeaderLine(java.io.InputStream in) throws Exception {
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream(80);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') break;
+            buffer.write(b);
+        }
+        if (b == -1 && buffer.size() == 0) return null;
+        byte[] bytes = buffer.toByteArray();
+        int length = bytes.length;
+        if (length > 0 && bytes[length - 1] == '\r') length--;
+        return new String(bytes, 0, length, StandardCharsets.ISO_8859_1);
     }
 
     /** 会话关闭（进程树终止；随会话生命周期） */
     public void shutdown() {
         for (LanguageSession s : sessions.values()) {
             try { s.stdin.close(); } catch (Exception ignored) { }
+            s.reader.close();
             s.process.destroyForcibly();
         }
         sessions.clear();

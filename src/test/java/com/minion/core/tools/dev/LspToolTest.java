@@ -29,24 +29,44 @@ public class LspToolTest {
 
     private static JsonObject args(String json) { return JsonParser.parseString(json).getAsJsonObject(); }
 
-    /** Content-Length 帧解码（反射访问私有方法）：合法帧/多帧序列 */
+    /** Content-Length 帧解码（按字节读，反射访问包内方法）：合法帧/多帧序列 */
     @Test public void frameDecodingProtocolCorrect() throws Exception {
-        Method readFrame = LspTool.class.getDeclaredMethod("readFrame", BufferedReader.class, long.class);
-        readFrame.setAccessible(true);
         String f1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":1}}";
         String f2 = "{\"method\":\"textDocument/publishDiagnostics\"}";
         String frame1 = "Content-Length: " + f1.getBytes(StandardCharsets.UTF_8).length + "\r\n\r\n" + f1;
         String frame2 = "Content-Length: " + f2.getBytes(StandardCharsets.UTF_8).length + "\r\n\r\n" + f2;
-        BufferedReader in = new BufferedReader(new StringReader(frame1 + frame2));
-        long deadline = System.currentTimeMillis() + 5000;
-        JsonObject first = (JsonObject) readFrame.invoke(null, in, deadline);
+        java.io.InputStream in = new java.io.ByteArrayInputStream((frame1 + frame2).getBytes(StandardCharsets.UTF_8));
+        JsonObject first = LspTool.readFrame(in);
         assertNotNull(first);
         assertTrue(first.has("id"));
         assertEquals(1, first.get("id").getAsInt());
-        JsonObject second = (JsonObject) readFrame.invoke(null, in, deadline);
+        JsonObject second = LspTool.readFrame(in);
         assertNotNull(second);
         assertTrue(second.has("method"));
         assertEquals("textDocument/publishDiagnostics", second.get("method").getAsString());
+        assertNull("流结束后返回 null", LspTool.readFrame(in));
+    }
+
+    /** 2026-12-01 审查：Content-Length 是字节数。响应里有中文时字节数多于字符数，按字符数读会一直等
+     *  永远不会来的字符。按字节读满再解码，中文完整；只到达一半的帧按损坏处理 */
+    @Test public void framesWithNonAsciiTextAreReadByByteLength() throws Exception {
+        String body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":{\"value\":\"变量未使用：请删除或改用\"}}}";
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        assertTrue("测试前提：字节数应多于字符数", bytes.length > body.length());
+        byte[] header = ("Content-Length: " + bytes.length + "\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1);
+        byte[] wire = new byte[header.length + bytes.length];
+        System.arraycopy(header, 0, wire, 0, header.length);
+        System.arraycopy(bytes, 0, wire, header.length, bytes.length);
+        JsonObject frame = LspTool.readFrame(new java.io.ByteArrayInputStream(wire));
+        assertEquals("变量未使用：请删除或改用", frame.getAsJsonObject("result").getAsJsonObject("contents").get("value").getAsString());
+
+        byte[] truncated = java.util.Arrays.copyOf(wire, wire.length - 10);
+        try {
+            LspTool.readFrame(new java.io.ByteArrayInputStream(truncated));
+            fail("只到达一半的帧不能当成完整帧");
+        } catch (java.io.EOFException expected) {
+            assertTrue(expected.getMessage().contains("不完整"));
+        }
     }
 
     /** 未配置语言：拒绝 + isEnabled=false */
