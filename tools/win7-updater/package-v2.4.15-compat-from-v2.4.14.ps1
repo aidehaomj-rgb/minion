@@ -339,7 +339,13 @@ echo V2.4.15 compatibility update completed successfully.
 pause
 exit /b 0
 :verify
-"%JAVA_EXE%" -Dfile.encoding=UTF-8 -cp "%PAYLOAD%" MinionCompatOverlayUpdate verify "%PAYLOAD%"
+set "VERIFY_JAVA="
+if defined MINION_JAVA if exist "%MINION_JAVA%" set "VERIFY_JAVA=%MINION_JAVA%"
+if not defined VERIFY_JAVA if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "VERIFY_JAVA=%JAVA_HOME%\bin\java.exe"
+if not defined VERIFY_JAVA set "VERIFY_JAVA=java.exe"
+"%VERIFY_JAVA%" -version >nul 2>nul
+if errorlevel 1 goto :no_java
+"%VERIFY_JAVA%" -Dfile.encoding=UTF-8 -cp "%PAYLOAD%" MinionCompatOverlayUpdate verify "%PAYLOAD%"
 if errorlevel 1 goto :failed
 pause
 exit /b 0
