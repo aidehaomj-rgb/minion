@@ -2777,7 +2777,12 @@ public class SessionManager {
         String trimmedPrefix = text == null ? "" : text.trim();
         if (trimmedPrefix.length() > 1 && trimmedPrefix.startsWith("!")) {
             h.controller.onUserMessage(text);
-            h.controller.onSystem(bashDirect(h, trimmedPrefix.substring(1)));
+            // 放后台线程：确认卡要靠界面线程弹出，在界面线程上同步等确认会永久卡死（!git push、含 $() 的命令）；
+            // 命令本身也可能跑很久（Bash 默认超时 120 秒），同步执行期间整个界面没有响应
+            final SessionHandle target = h;
+            final String command = trimmedPrefix.substring(1);
+            if (!background(() -> target.controller.onSystem(bashDirect(target, command))))
+                h.controller.onSystem("已拒绝：Minion 正在关闭");
             return;
         }
         if (trimmedPrefix.length() > 1 && trimmedPrefix.startsWith("&")) {
