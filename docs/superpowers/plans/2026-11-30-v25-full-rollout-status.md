@@ -57,7 +57,7 @@
 
 - 最终全量 `mvn test`：3546 tests，0 failures，0 errors，42 skipped。
 - JDK 8 `mvn -DskipTests package`：通过；`minion-0.1.0.jar` 主类 `com.minion.Boot`，字节码 major 52。
-- 构建产物：`target/minion-0.1.0.jar`，28,610,930 bytes，SHA-256 `3907050CC1DC64627AE4CD04A0E6D5568321E2C7A97A2919655810D4B68A0270`。
+- 构建产物：`target/minion-0.1.0.jar`，28,610,931 bytes，SHA-256 `B4B5DB3724284670631B409A9113FD449C0B450F22522C5D4875A49ABF5FC08D`。
 - 整组 GUI 测试在 Surefire fork 退出时仍可能打印一次无堆栈的 `IncompatibleClassChangeError`，但 surefire XML 无失败/错误；GUI 分包、定向测试及全量测试退出码均为 0。
 
 ## 取证审计修复
