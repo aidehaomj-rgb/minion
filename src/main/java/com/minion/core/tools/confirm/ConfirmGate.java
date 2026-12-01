@@ -223,30 +223,43 @@ public class ConfirmGate {
         }
         String content = contentOf(tool, args);
         java.util.List<Path> targets=pathsOf(tool.name(),args);
-        Path target=targets.isEmpty()?null:targets.get(0);
-        Path real=toReal(target);
-        boolean sensitive=false;
-        Path contextRoot=target==null?workspaceRoot:effectiveWorkspaceRoot(target);
-        for(Path candidate:targets){
-            Path candidateReal=toReal(candidate);
-            sensitive|=sensitiveTarget(candidate,candidateReal);
-            if(contextRoot!=null&&!canonicalOrNormalized(candidate).startsWith(contextRoot))contextRoot=null;
-        }
         PermissionContext.ToolCheck tc = tool.isHighRisk(args)
                 ? PermissionContext.ToolCheck.PASSTHROUGH : PermissionContext.ToolCheck.ALLOW;
-        PermissionContext ctx = new PermissionContext(
-                effectiveMode(),
-                tc,
-                false,
-                sensitive,
-                target, real, contextRoot);
         if (tool instanceof com.minion.core.tools.mcp.McpProxyTool
                 && rules().has(((com.minion.core.tools.mcp.McpProxyTool) tool).serverWhitelistKey(),
                         null, PermissionRule.Behavior.ALLOW)
                 && !rules().has(tool.name().toLowerCase(java.util.Locale.ROOT), null, PermissionRule.Behavior.DENY)) {
             return PermissionEngine.Verdict.allow(6, "mcp-server allow 规则");
         }
-        return new PermissionEngine().evaluate(tool.name(), content, rules(), ctx);
+        return evaluateTargets(tool.name(), content, targets, tc);
+    }
+
+    /**
+     * 对工具涉及的全部目标路径各跑一遍 13 步裁决：全部放行才放行，任一被拒即拒绝，否则取第一个需要询问的结论。
+     * 2026-12-01 审查：以前只对第一个目标求值——ApplyPatch 把无害文件排在首位，就能绕过针对另一个目录的
+     * deny 规则；反过来，放行规则只覆盖第一个目标所在的目录时，整份补丁也会被放行。敏感路径本来就遍历全部目标。
+     * 调用方持有锁（读会话模式与规则库）。
+     */
+    private PermissionEngine.Verdict evaluateTargets(String toolName, String content, java.util.List<Path> targets,
+                                                     PermissionContext.ToolCheck tc) {
+        if (targets.isEmpty()) targets = java.util.Collections.<Path>singletonList(null);
+        boolean sensitive = false;
+        for (Path candidate : targets) sensitive |= sensitiveTarget(candidate, toReal(candidate));
+        PermissionEngine engine = new PermissionEngine();
+        PermissionEngine.Verdict allowed = null, ask = null;
+        for (Path target : targets) {
+            // acceptEdits / workspace-write 只对“全部目标都在同一个根里”的工具调用生效（与原先对首个目标的判定一致）
+            Path contextRoot = target == null ? workspaceRoot : effectiveWorkspaceRoot(target);
+            if (contextRoot != null)
+                for (Path candidate : targets)
+                    if (candidate != null && !canonicalOrNormalized(candidate).startsWith(contextRoot)) { contextRoot = null; break; }
+            PermissionContext ctx = new PermissionContext(effectiveMode(), tc, false, sensitive, target, toReal(target), contextRoot);
+            PermissionEngine.Verdict v = engine.evaluate(toolName, content, rules(), ctx);
+            if (v.denied()) return v;
+            if (v.allowed()) { if (allowed == null) allowed = v; }
+            else if (ask == null) ask = v;
+        }
+        return ask != null ? ask : allowed;
     }
 
     /** §4.8 SSH TOFU 首次主机指纹确认：不走规则，直接问用户；APPROVE 系（一次/白名单/会话）均算信任 */
@@ -284,10 +297,10 @@ public class ConfirmGate {
     }
 
     /** 返回 true = 放行执行 */
-    public synchronized boolean check(Tool tool, JsonObject args) {
+    public boolean check(Tool tool, JsonObject args) {
         if (readOnlyDataWorkflowDeny(tool, args)) return false;
         if (config.permissionEngineV2()) return checkV2(tool, args);
-        return checkLegacy(tool, args);
+        synchronized (this) { return checkLegacy(tool, args); }
     }
 
     // ==================== V68 read-only 数据工作流前置（两种引擎共用） ====================
@@ -307,51 +320,67 @@ public class ConfirmGate {
 
     // ==================== v2：13 步裁决 + 交互 ====================
 
+    /** 等用户回答期间串行化询问用；不与裁决阶段共用 ConfirmGate 自己的监视器 */
+    private final Object askLock = new Object();
+
+    /** 裁决之后还需要用户回答的部分 */
+    private static final class PendingAsk {
+        final PermissionExplainer.Explanation explanation;
+        final String detail, content;
+        PendingAsk(PermissionExplainer.Explanation explanation, String detail, String content) {
+            this.explanation = explanation; this.detail = detail; this.content = content;
+        }
+    }
+
+    /** v2：裁决阶段持锁（读会话模式与规则库），询问阶段不持锁。确认卡可能开很久（用户离开了），
+     *  持锁等用户会让后台子 Agent 的每一次工具调用都卡在这把锁上——它们与主循环共用同一个确认门，
+     *  而协调器的超时照常计时（2026-12-01 审查）。裁决顺序本身不变。 */
     private boolean checkV2(Tool tool, JsonObject args) {
+        Object outcome;
+        synchronized (this) { outcome = adjudicate(tool, args); }
+        if (outcome instanceof Boolean) return (Boolean) outcome;
+        PendingAsk pending = (PendingAsk) outcome;
+        ConfirmUi.Decision d;
+        synchronized (askLock) { d = askUserDetailed(pending.explanation, "! 高危操作 " + pending.detail); }
+        synchronized (this) { return applyUserDecision(tool, args, pending, d); }
+    }
+
+    /** 裁决（持锁调用）：返回 Boolean.TRUE / FALSE（已判定）或 PendingAsk（需要问用户） */
+    private Object adjudicate(Tool tool, JsonObject args) {
         String content = contentOf(tool, args);
         java.util.List<Path> targets=pathsOf(tool.name(),args);
-        Path target=targets.isEmpty()?null:targets.get(0);
-        Path real=toReal(target);
-        boolean sensitive=false;
-        Path contextRoot=target==null?workspaceRoot:effectiveWorkspaceRoot(target);
-        for(Path candidate:targets){
-            Path candidateReal=toReal(candidate);
-            sensitive|=sensitiveTarget(candidate,candidateReal);
-            if(contextRoot!=null&&!canonicalOrNormalized(candidate).startsWith(contextRoot))contextRoot=null;
-        }
         // §2.1 工具自检接线前的过渡映射：低危工具（isHighRisk=false）按自检 allow 放行（等价 V68
         // 不弹窗行为，经第 10 步生效、仍受 1-8 步 deny/ask/safetyCheck 约束）；高危工具走完整管线
         PermissionContext.ToolCheck tc = tool.isHighRisk(args)
                 ? PermissionContext.ToolCheck.PASSTHROUGH : PermissionContext.ToolCheck.ALLOW;
-        PermissionContext ctx = new PermissionContext(
-                effectiveMode(),
-                tc,
-                false,                                         // requiresUserInteraction（§2.1 接线）
-                sensitive,   // §4.2 敏感路径（bypass 免疫）
-                target, real, contextRoot);
         // MCP 整 server allow 规则（§3.7）：server 键形如 mcp:<server>，作为独立工具名域匹配
         if (tool instanceof com.minion.core.tools.mcp.McpProxyTool
                 && rules().has(((com.minion.core.tools.mcp.McpProxyTool) tool).serverWhitelistKey(),
                         null, PermissionRule.Behavior.ALLOW)
                 && !rules().has(tool.name().toLowerCase(java.util.Locale.ROOT), null, PermissionRule.Behavior.DENY)) {
             DiagnosticLog.info("permission", "ALLOW v2 mcp-server " + tool.name());
-            return true;
+            return Boolean.TRUE;
         }
-        PermissionEngine.Verdict v = new PermissionEngine().evaluate(tool.name(), content, rules(), ctx);
+        PermissionEngine.Verdict v = evaluateTargets(tool.name(), content, targets, tc);
         if (v.allowed()) {
             DiagnosticLog.info("permission", "ALLOW v2 step" + v.step + " " + tool.name() + " " + v.reason);
-            return true;
+            return Boolean.TRUE;
         }
         if (v.denied()) {
             DiagnosticLog.info("permission", "DENY v2 step" + v.step + " " + tool.name() + " " + v.reason);
-            return false;
+            return Boolean.FALSE;
         }
         // ask：交互决策（拒绝理由回传见 §10.3 UI 增强）
         String detail = highRiskDetail(tool, args);
         // §10.3 结构化解释（来源/风险/diff/可编辑规则建议）；默认实现回落纯文本询问
         PermissionExplainer.Explanation ex =
                 PermissionExplainer.explain(v, tool, args, content);
-        ConfirmUi.Decision d = askUserDetailed(ex, "! 高危操作 " + detail);
+        return new PendingAsk(ex, detail, content);
+    }
+
+    /** 用户回答之后（持锁调用）：按回答放行 / 拒绝 / 记规则 */
+    private boolean applyUserDecision(Tool tool, JsonObject args, PendingAsk pending, ConfirmUi.Decision d) {
+        String detail = pending.detail;
         if (d == ConfirmUi.Decision.APPROVE) {
             DiagnosticLog.info("permission", "ALLOW once(v2) " + detail);
             return true;
@@ -361,7 +390,7 @@ public class ConfirmGate {
             return false;
         }
         if (d == ConfirmUi.Decision.APPROVE_WHITELIST) {
-            rememberAllow(tool, args, content, ex, ui.editedRule());
+            rememberAllow(tool, args, pending.content, pending.explanation, ui.editedRule());
             return true;
         }
         if (d == ConfirmUi.Decision.APPROVE_SESSION) {
