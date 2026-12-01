@@ -149,8 +149,11 @@ public final class TeamBoardView extends VBox {
             Platform.runLater(() -> {
                 refreshing.set(false);
                 if (disposed) return;
-                members.setItems(FXCollections.observableArrayList(ready.members));
-                messages.setItems(FXCollections.observableArrayList(ready.messages));
+                // 内容没变就不换列表：每秒换一个新的 ObservableList 会让 ListView 重建单元格、丢掉选中与焦点
+                if (!ready.members.equals(members.getItems()))
+                    members.setItems(FXCollections.observableArrayList(ready.members));
+                if (!ready.messages.equals(messages.getItems()))
+                    messages.setItems(FXCollections.observableArrayList(ready.messages));
                 if (ready.error != null) feedback.setText("团队读取失败: " + ready.error);
             });
         });

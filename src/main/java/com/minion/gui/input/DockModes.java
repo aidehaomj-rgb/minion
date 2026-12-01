@@ -18,6 +18,13 @@ public final class DockModes {
         return !running && armed == ExecutionMode.PLAN ? "规划中" : null;
     }
 
+    /** 护航开关是否该改写已武装的执行模式。槽里已经由 /plan（或「改为计划模式」）武装了 PLAN 时不改：
+     *  明确武装优先于护航这个默认值。以前关护航会把已武装的 PLAN 清成普通（“规划中”消失），开着护航发消息
+     *  则把武装的 PLAN 盖成 GOAL——/plan 答应的“下一条任务生效”落空，跑成了可写的一轮（2026-12-01 审查） */
+    public static boolean escortApplies(ExecutionMode armed) {
+        return armed != ExecutionMode.PLAN;
+    }
+
     /** 兼容旧调用：固定阅读宽度。 */
     public static double composerWidth(double available, boolean flow, double readerMax, double comfort, double legacyMax) {
         return composerWidth(available, flow, readerMax, false, comfort, legacyMax);

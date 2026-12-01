@@ -347,6 +347,7 @@ public class MainWindow {
         artifactPreview.setSelectionListener(path->{SessionHandle h=previewOwner;if(h!=null&&manager.currentSession()==h&&!h.deleted)h.selectedArtifactPath=path.toString();});
         artifactPreview.setFocusAction(this::focusArtifactWorkspace);
         workspaceDock=new WorkspaceDock(stage,manager,artifactPreview,flow);
+        workspaceDock.suspend();   // 工作区默认收起：文件树不跟着磁盘变化刷新（以前看门线程在面板收起后照样每变必刷）
         if (Boolean.parseBoolean(MinionApp.config().get("ui.workspaceScan.enabled", "true"))) {
             artifactPreview.setWorkspaceScanner(new ArtifactPreviewPane.WorkspaceScanner() {
                 @Override public java.util.List<java.nio.file.Path> scan() throws Exception {
@@ -870,7 +871,7 @@ public class MainWindow {
                 manager.keyBindings().shortcutOf("global_search"), this::showGlobalSearch));
         if(live)items.add(new com.minion.gui.command.PaletteModel.Item("搜索","搜索项目源码",
                 "ripgrep · 双击结果打开行",()->com.minion.gui.dialog.ProjectSearchDialog.show(
-                        stage,current,path->openArtifactPreview(current,path)),false));
+                        stage,manager::currentSession,path->openArtifactPreview(manager.currentSession(),path)),false));
         if (!live) {
             palette.show(items);
             return;
@@ -1588,6 +1589,7 @@ public class MainWindow {
         workspaceDock.showPreview();
         if (!workspaceSplit.getItems().contains(workspaceDock)) {
             workspaceSplit.getItems().add(workspaceDock);
+            workspaceDock.resume();
             restoreWorkspaceDivider();
             reportButton.getStyleClass().add("workspace-top-active");
         }
@@ -1603,6 +1605,7 @@ public class MainWindow {
             if(workspaceFocused)focusArtifactWorkspace(false);
             rememberWorkspaceDivider();
             artifactPreview.suspend();
+            workspaceDock.suspend();
             previewOwner=null;
             workspaceSplit.getItems().remove(workspaceDock);
             if(reportButton!=null)reportButton.getStyleClass().remove("workspace-top-active");

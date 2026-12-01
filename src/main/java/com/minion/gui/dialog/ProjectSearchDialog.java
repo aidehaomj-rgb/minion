@@ -33,13 +33,18 @@ public final class ProjectSearchDialog {
     private ProjectSearchDialog(){}
 
     public static void show(Stage owner,SessionHandle handle,Consumer<String> open){
+        show(owner,()->handle,open);
+    }
+
+    /** 对话框是非模态的，开着期间可能切了对话：每次搜索取当前对话的项目，不固定在打开时的那一个 */
+    public static void show(Stage owner,java.util.function.Supplier<SessionHandle> live,Consumer<String> open){
+        SessionHandle handle=live.get();
         if(handle==null||handle.loop==null)return;
         Stage stage=new Stage();stage.initOwner(owner);stage.setTitle("搜索项目源码");
         TextField query=new TextField();query.setPromptText("输入文本或正则");
         Button search=new Button("搜索");
         Label status=new Label();
         ListView<Hit> rows=new ListView<Hit>();
-        Path projectRoot=Paths.get(handle.loop.workspace().workDir()).toAbsolutePath().normalize();
         AtomicLong generation=new AtomicLong();
         AtomicReference<RipgrepSidecar.Guard> current=new AtomicReference<RipgrepSidecar.Guard>();
         rows.setCellFactory(v->new ListCell<Hit>(){
@@ -57,6 +62,10 @@ public final class ProjectSearchDialog {
         Runnable run=()->{
             String value=query.getText()==null?"":query.getText().trim();
             if(value.isEmpty())return;
+            SessionHandle active=live.get();
+            if(active==null||active.loop==null){status.setText("没有活动对话");return;}
+            final Path projectRoot=Paths.get(active.loop.workspace().workDir()).toAbsolutePath().normalize();
+            stage.setTitle("搜索项目源码 · "+projectRoot.getFileName());
             long ticket=generation.incrementAndGet();
             RipgrepSidecar.Guard prior=current.getAndSet(null);if(prior!=null)prior.close();
             rows.getItems().clear();status.setText("搜索中…");
@@ -105,8 +114,7 @@ public final class ProjectSearchDialog {
                 Platform.runLater(()->{
                     if(ticket!=generation.get())return;
                     rows.setItems(FXCollections.observableArrayList(ready));
-                    status.setText(!problem.isEmpty()?"搜索失败: "+problem
-                            :ready.isEmpty()?"没有匹配":ready.size()+(ready.size()>=MAX_RESULTS?"+":"")+" 条（双击打开）");
+                    status.setText(statusText(ready.size(),ready.size()>=MAX_RESULTS,problem));
                 });
             },"minion-project-search");
             worker.setDaemon(true);worker.start();
@@ -122,6 +130,15 @@ public final class ProjectSearchDialog {
         stage.setScene(scene);
         stage.setOnHidden(e->{generation.incrementAndGet();RipgrepSidecar.Guard running=current.getAndSet(null);if(running!=null)running.close();});
         stage.show();query.requestFocus();
+    }
+
+    /** 状态文案：有结果时 stderr 只算提示（ripgrep 对读不了的文件会报警告，但照常输出匹配；以前结果列出来了却写“搜索失败”），
+     *  没有结果才算失败。只取 stderr 第一行 */
+    static String statusText(int hits,boolean capped,String problem){
+        String first=problem==null?"":problem.split("\\R",2)[0].trim();
+        if(hits>0)return hits+(capped?"+":"")+" 条（双击打开）"
+                +(first.isEmpty()?"":"；部分文件未能搜索："+first);
+        return first.isEmpty()?"没有匹配":"搜索失败: "+first;
     }
 
     static Hit parse(Path root,String raw){

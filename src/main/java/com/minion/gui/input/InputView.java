@@ -183,7 +183,8 @@ public class InputView extends VBox {
         goalEscort.selectedProperty().addListener((obs,oldValue,selected) -> {
             if(restoringComposer)return;
             if(current!=null)goalEscortBySession.put(current,selected);
-            if(current!=null&&current.loop!=null&&Boolean.TRUE.equals(oldValue)&&!selected)
+            if(current!=null&&current.loop!=null&&Boolean.TRUE.equals(oldValue)&&!selected
+                    &&DockModes.escortApplies(current.loop.armedExecutionMode()))
                 current.loop.requestExecutionMode(com.minion.core.agent.ExecutionMode.NORMAL);
             refreshDockStatus();
         });
@@ -1253,7 +1254,8 @@ public class InputView extends VBox {
             if (target == null) return;
             manager.activateSession(target);
         }
-        if (goalEscort.isSelected() && target.loop!=null && !text.trim().startsWith("/")) {
+        if (goalEscort.isSelected() && target.loop!=null && !text.trim().startsWith("/")
+                &&DockModes.escortApplies(target.loop.armedExecutionMode())) {
             target.loop.requestExecutionMode(com.minion.core.agent.ExecutionMode.GOAL);
         }
         // 带图消息不走斜杠命令分发（图片无法本地处理，照发普通消息）

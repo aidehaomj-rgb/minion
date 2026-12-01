@@ -58,6 +58,9 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         files.setRoot(handle==null||handle.loop==null?null:java.nio.file.Paths.get(handle.loop.workspace().workDir()));
     }
     void showPreview(){if(fullDock)tabs.getSelectionModel().select(0);}
+    /** 工作区收起时文件树不再跟着磁盘变化刷新：看门线程照常收事件，重新展开时补刷一次 */
+    void suspend(){if(fullDock)files.suspend();}
+    void resume(){if(fullDock)files.resume();}
     void showChanges(){if(fullDock){tabs.getSelectionModel().select(2);changes.refresh();}}
     void showRuntime(){if(fullDock){tabs.getSelectionModel().select(3);runtime.setSession(owner);}}
     ArtifactPreviewPane preview(){return preview;}
