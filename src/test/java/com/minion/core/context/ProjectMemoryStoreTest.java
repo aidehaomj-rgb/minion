@@ -48,6 +48,27 @@ public class ProjectMemoryStoreTest {
         assertTrue(first.search("内网数据源", 5).isEmpty());
     }
 
+    /** MEMORY.md 是从条目派生的索引：条目被改/新增/删除后必须删掉，免得下一轮还按旧索引召回（下次整理再生成） */
+    @Test public void derivedIndexIsInvalidatedWheneverEntriesChange() throws Exception {
+        Path root = temp.getRoot().toPath();
+        ProjectMemoryStore store = new ProjectMemoryStore(root);
+        ProjectMemoryStore.Entry entry = store.remember("decision", "周五提交周报", "用户确认");
+        Path index = root.resolve(".minion/memory/MEMORY.md");
+        byte[] stale = ("- decision | memory/entries/" + entry.id + ".md | 周五提交周报\n").getBytes(StandardCharsets.UTF_8);
+
+        Files.write(index, stale);
+        store.edit(entry.id, "周五下班前提交周报", "用户再次确认");
+        assertFalse("改了条目，旧索引还在", Files.exists(index));
+
+        Files.write(index, stale);
+        store.remember("feedback", "汇报先给结论", "用户纠正");
+        assertFalse("新增条目后旧索引还在", Files.exists(index));
+
+        Files.write(index, stale);
+        store.forget(entry.id);
+        assertFalse("删了条目，旧索引还列着它", Files.exists(index));
+    }
+
     @Test public void memoryRequiresTypeAndSource() throws Exception {
         ProjectMemoryStore store = new ProjectMemoryStore(temp.getRoot().toPath());
         try { store.remember("fact", "随意结论", "模型猜测"); fail("type"); }
