@@ -226,4 +226,5 @@ git worktree add -b hotfix/2.4.15-subagent ..\minion-hotfix-2.4.15 2cbbbdd5
 - **A/B（修复前代码 = 快照 `68ab007b`）**：只有思考的子 Agent 发 13 次请求后返回空串、`succeeded=false`；写出结果但核验超时的子 Agent 发 2 次核验请求后被判失败，回执里没有结果原文。修复后：3 次请求（可升档）或 2 次（不可升档）后以 `output_limit` 结束并带回原因；核验 3 次后登记为已返回待复核，结果原文保留。
 - **测试**：`SubAgentLoopTest` +9（升档后成功、只思考快速失败、共用客户端不升档、显式大档不升档、工具调用被截断、只思考的正常结束、工具轮后计数清零、核验不可用、核验给出 waiting_user）；`StopGateTest` +3；`ChildStatusProgressTest`（新，2 项）；`CoordinatedChildHostTest` +1 断言；`ConfigTest` +1；`SystemPromptBuilderTest` +1。新增用例合计 16 项。
 - **未做的验收**：§5 的真实模型冒烟（需要在开发机上用真实接口跑一次同类任务）尚未进行；办公室日志的两点（附录 B）也还没有核对。
+- **后续（同日）**：子 Agent 修复经只读审查后补了三处跟进（`a943ff2d`：心跳、计数、核验不可用分支）。之后按用户要求对 V2.5 工作区整体做了一轮审查修复，记录见 [V2.5 工作区全量审查修复轮 记录](2026-12-01-V2.5工作区全量审查修复轮-record.md)；那些提交与本设计无关，但同在这个分支上，cherry-pick 时一并带过去（`c545ad2e` 之后到分支末尾）。
 
