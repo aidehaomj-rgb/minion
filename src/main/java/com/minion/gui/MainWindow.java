@@ -705,18 +705,12 @@ public class MainWindow {
                 else showGlobalSearch();
                 return;
             }
-            if ("chat_find".equals(action)) {
-                if(!flowUi)return;
-                e.consume();
-                showChatFind();
-                return;
-            }
             if (globalSearch != null && globalSearch.isShowing()) {
                 if (globalSearch.handle(e)) e.consume();
                 return;
             }
             if ("command_palette".equals(action)) {
-                if(!flowUi)return;
+                // 两种对话界面都可用：classic 顶栏没有面板入口，加 flowUi 判断会让 classic 用户彻底失去面板
                 e.consume();
                 if (palette.isShowing()) palette.hide(); else showPalette();
                 return;
@@ -732,6 +726,13 @@ public class MainWindow {
                 if (palette.handle(e)) e.consume();
                 return;
             }
+            if ("chat_find".equals(action)) {
+                // 排在全局搜索与命令面板之后：它们显示着的时候 Ctrl+F 不抢走焦点
+                if(!flowUi)return;
+                e.consume();
+                showChatFind();
+                return;
+            }
             if ("new_session".equals(action)) {
                 e.consume();
                 if (projectSidebar != null) projectSidebar.showNewConversationMenu();
@@ -740,6 +741,8 @@ public class MainWindow {
             if (action != null) {
                 SessionHandle h = manager.currentSession();
                 if (h == null) return;
+                // 查找框里 Shift+Tab 是普通的焦点移动，不能顺手改写全局权限（那还会落盘）
+                if ("permission_mode_cycle".equals(action) && chatFindBar.isVisible()) return;
                 e.consume();
                 if ("task_panel".equals(action) || "background_panel".equals(action)) {
                     new TaskDashboard(stage, manager, h).show();
@@ -940,9 +943,12 @@ public class MainWindow {
         performChatFind(false);
     }
     private void hideChatFind(){
+        boolean findHadFocus=chatFindInput.isFocused();
         chatFindBar.setVisible(false);chatFindBar.setManaged(false);
         if(lastChatFindHit!=null)lastChatFindHit.getStyleClass().remove("search-hit");
         lastChatFindHit=null;chatFindHits.clear();chatFindIndex=-1;chatFindQuery="";chatFindStatus.setText("");
+        // 焦点不能留在已经隐藏的输入框上（留在那里时按键没人响应）
+        if(findHadFocus&&inputView!=null)inputView.focusInput();
     }
     private void performChatFind(boolean next){
         String query=chatFindInput.getText()==null?"":chatFindInput.getText().trim();
