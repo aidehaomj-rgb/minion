@@ -259,6 +259,12 @@ public class Config {
         catch (RuntimeException invalid) { return 100; }
     }
 
+    /** 子 Agent 连续空转（只有思考 / 工具调用被截断）多少轮后以 output_limit 结束；默认 2，夹 1..6 */
+    public int childMaxEmptyRounds() {
+        try { return Math.max(1,Math.min(6,Integer.parseInt(get("agent.child.maxEmptyRounds","2").trim()))); }
+        catch (RuntimeException invalid) { return 2; }
+    }
+
     public boolean episodeMemoryEnabled() {
         return Boolean.parseBoolean(get("memory.episodes.enabled", "true"));
     }

@@ -28,6 +28,7 @@ public class ConfigTest {
         assertFalse(c.confirmSkip());
         assertFalse("instructions.enabled 默认保持关闭",c.instructionsEnabled());
         assertEquals(100,c.childRoundLimit());
+        assertEquals(2,c.childMaxEmptyRounds());
         assertTrue(c.episodeMemoryEnabled());
         assertEquals("./skills", c.skillsDir());
         Path external = c.externalFile();
@@ -47,6 +48,19 @@ public class ConfigTest {
         Config c2 = Config.load(root, TEST_DEFAULTS);
         assertEquals("/my/skills", c2.skillsDir());
         assertTrue(c2.confirmSkip());
+    }
+
+    /** 子 Agent 连续空转上限：默认 2，夹 1..6，非法值回落默认 */
+    @Test
+    public void childMaxEmptyRounds_defaultAndClamp() throws IOException {
+        Config c = Config.load(tmp.newFolder("empty-rounds").toPath(), TEST_DEFAULTS);
+        assertEquals(2, c.childMaxEmptyRounds());
+        c.set("agent.child.maxEmptyRounds", "9");
+        assertEquals(6, c.childMaxEmptyRounds());
+        c.set("agent.child.maxEmptyRounds", "0");
+        assertEquals(1, c.childMaxEmptyRounds());
+        c.set("agent.child.maxEmptyRounds", "abc");
+        assertEquals(2, c.childMaxEmptyRounds());
     }
 
     /** 共享知识库目录写入后，所有新旧会话使用同一配置，重启后仍保留。 */

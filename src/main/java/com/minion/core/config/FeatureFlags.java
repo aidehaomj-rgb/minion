@@ -94,6 +94,7 @@ public final class FeatureFlags {
             {"intent.ledger.dedupe", "true", "三批D4", "新会话", false},
             {"intent.guard.mode", "OFF", "Sprint3-T16", "新会话", false},
             {"intent.guard.timeoutMs", "3000", "Sprint3-T16", "新会话", false},
+            {"agent.child.maxEmptyRounds", "2", "v2.5", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

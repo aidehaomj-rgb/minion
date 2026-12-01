@@ -45,6 +45,9 @@ public class AgentLoop {
     public static final int DEFAULT_ROUND_LIMIT = 1000;
     private volatile int childRoundLimit=100;
     public void setChildRoundLimit(int limit){childRoundLimit=Math.max(1,Math.min(1000,limit));}
+    /** 子 Agent 连续空转（只有思考 / 工具调用被截断）多少轮后以 output_limit 结束；agent.child.maxEmptyRounds，夹 1..6 */
+    private volatile int childMaxEmptyRounds=2;
+    public void setChildMaxEmptyRounds(int rounds){childMaxEmptyRounds=Math.max(1,Math.min(6,rounds));}
     private volatile boolean episodeMemoryEnabled=true;
     public void setEpisodeMemoryEnabled(boolean enabled){episodeMemoryEnabled=enabled;}
     /** 两次有明确执行计划但无动作后升级协议，不能靠反复“继续”耗尽上下文。 */
@@ -1316,6 +1319,9 @@ public class AgentLoop {
             sub=new SubAgentLoop(buildSystemPrompt(),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,confirmGate,childUi);
             sub.roundLimit=childRoundLimit;
             sub.retryPolicy=retryPolicy;
+            sub.maxEmptyRounds=childMaxEmptyRounds;
+            // §1.4 长度升档与主循环同口径：子 Agent 没有它时，思考稍长的回合只能在 8192 的上限上反复空转
+            if(llmAutoContinue)sub.setLengthEscalation(runtime.outputReserveTokens,llmDefaultMaxTokensCap,llmEscalatedMaxTokens);
             sub.setExecutionTimeoutMillis(timeoutMillis);
             if(child.isolatedOutput){java.nio.file.Path dir=java.nio.file.Paths.get(child.outputDir);
                 if(!com.minion.core.tools.PathsGuard.inside(workspace.workDir(),dir))throw new IllegalArgumentException("子Agent隔离目录越界");

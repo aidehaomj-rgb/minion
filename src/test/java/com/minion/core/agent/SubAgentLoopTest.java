@@ -231,6 +231,129 @@ public class SubAgentLoopTest {
         assertEquals(1, llm.withoutThinkingCalls);
     }
 
+    /** 办公室实测（2026-12-01）：子 agent 思考稍长就在 8192 的输出上限上被截断。主 Agent 撞上限会升档，子 agent 也要会 */
+    @Test public void lengthTruncationEscalatesOnceThenSucceeds() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "很长的思考");
+        llm.addTurn("实际结果");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(8192, 8192, 64000);
+        assertEquals("实际结果", sub.run());
+        assertEquals(64000, llm.lastMaxTokensOverride);
+        assertEquals(2, llm.requests.size());
+        assertTrue(llm.requests.get(1).messages.get(llm.requests.get(1).messages.size() - 1)
+                .content.contains("只有思考"));
+        assertEquals(1, llm.withoutThinkingCalls);
+    }
+
+    /** 只有思考的空转：升档那一次不计入，之后连续 2 次就以 output_limit 结束——最坏 3 次请求，而不是 12 次；
+     *  空转期间不再强制压缩子 agent 上下文（压缩只会逼它重读、再次膨胀） */
+    @Test public void thinkingOnlyLengthStopsFastAfterEscalation() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(8192, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertTrue(result, result.contains("已升档 max_tokens=64000"));
+        assertTrue(result, result.contains("由主Agent接手"));
+        assertFalse(sub.succeeded());
+        assertEquals(3, llm.requests.size());
+        assertTrue(String.valueOf(llm.completeChatRequests.size()), llm.completeChatRequests.isEmpty());
+    }
+
+    /** 与主 Agent 共用模型客户端时不许升档（会连带改掉主 Agent 的 max_tokens）：2 次空转后结束，并说明原因 */
+    @Test public void sharedClientNeverEscalatesAndSaysWhy() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setLengthEscalation(8192, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertTrue(result, result.contains("与主Agent共用客户端"));
+        assertFalse(sub.succeeded());
+        assertEquals(-1, llm.lastMaxTokensOverride);
+        assertEquals(2, llm.requests.size());
+    }
+
+    /** 用户已经显式配了更大的输出档：尊重，不升档 */
+    @Test public void explicitlyConfiguredLargerTierIsNotEscalated() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(16384, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("显式配置为 16384"));
+        assertEquals(-1, llm.lastMaxTokensOverride);
+        assertEquals(2, llm.requests.size());
+    }
+
+    /** 工具调用被截断（一次写一个很大的 JSON）：提示要改成“拆成多批”，而不是“从头重新生成整个调用”；
+     *  半截的参数永远不能被执行 */
+    @Test public void truncatedToolCallAsksForBatchesThenStops() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new com.minion.core.tools.example.ExampleTool());
+        ToolCall half = new ToolCall();
+        half.id = "half"; half.name = "example"; half.arguments = "{\"text\":\"abc";
+        llm.addTurnLength(Collections.singletonList(half), null, null);
+        RecordingUi ui = new RecordingUi();
+        SubAgentLoop sub = new SubAgentLoop("系统", "写一个大文件", tmp.getRoot().getPath(), llm, registry,
+                new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), ui);
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(8192, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertTrue(result, result.contains("工具调用在输出上限处被截断"));
+        assertFalse(sub.succeeded());
+        assertEquals(3, llm.requests.size());
+        assertTrue(llm.requests.get(1).messages.get(llm.requests.get(1).messages.size() - 1)
+                .content.contains("拆成多批"));
+        assertTrue("半截的工具调用不得执行", ui.toolCalls.isEmpty());
+    }
+
+    /** 正常结束却只有思考：和撞上限的空转共用同一个上限，连续 2 次就结束 */
+    @Test public void thinkingOnlyStopTwiceFailsFast() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnWithTools(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertFalse(sub.succeeded());
+        assertEquals(2, llm.requests.size());
+    }
+
+    /** 空转之后一旦有成功的工具轮，计数清零：偶发一两次空转不该让长任务提前失败 */
+    @Test public void emptyRoundsResetAfterAProductiveToolRound() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new com.minion.core.tools.example.ExampleTool());
+        ToolCall call = new ToolCall(); call.id = "c1"; call.name = "example"; call.arguments = "{\"text\":\"干活\"}";
+        llm.addTurnLength(null, null, "只有思考");
+        llm.addTurnWithTools(Collections.singletonList(call), null);
+        llm.addTurnLength(null, null, "又是思考");
+        llm.addTurn("最终结果");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm, registry,
+                new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        assertEquals("最终结果", sub.run());
+        assertEquals(4, llm.requests.size());
+    }
+
     /** I4-① 构造 AgentLoop 后 task 工具自动注册 */
     @Test
     public void agentLoop_autoRegistersTaskTool() throws Exception {

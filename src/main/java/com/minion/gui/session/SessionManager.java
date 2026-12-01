@@ -1569,6 +1569,7 @@ public class SessionManager {
 
     private void configureAgentRuntime(AgentLoop loop,WorkspaceCtx ctx,Session parent) {
         loop.setChildRoundLimit(config.childRoundLimit());
+        loop.setChildMaxEmptyRounds(config.childMaxEmptyRounds());
         loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
         // §13.1 分层链随活动空间装配（configureAgentRuntime 在会话创建/恢复时执行）
         config.attachSettingsChain(ctx.settingsChain);

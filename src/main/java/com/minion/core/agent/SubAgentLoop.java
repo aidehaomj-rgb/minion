@@ -36,6 +36,14 @@ public class SubAgentLoop {
     public int maxConsecutiveToolFailures=8;
     private volatile long executionTimeoutMillis=DEFAULT_EXECUTION_TIMEOUT_MS;
     private volatile long deadlineAtMillis;
+    /** 连续空转上限：只有思考（无正文无工具）或工具调用被截断，达到即以 output_limit 结束（AgentLoop 注入，默认 2） */
+    public volatile int maxEmptyRounds=2;
+    /** §1.4 长度升档（与主循环同口径）：模型输出档 ≤ escalationDefaultCap 时，本次运行首次撞上限升到 escalationTarget；≤0 = 不升档 */
+    private int escalationModelOutputTokens=-1,escalationDefaultCap=8192,escalationTarget=0,escalatedTo=0;
+    private boolean lengthEscalationUsed;
+    private int emptyRounds,truncatedCalls;
+    /** 最近一次有效进展（成功的工具轮或新增正文）的时刻，供 child_status 的 idleSeconds 使用 */
+    private volatile long lastProgressAt;
     /** 工具空输出占位（AgentLoop 创建时注入；开启时成功空输出发「输出内容为空」占位） */
     public boolean emptyOutputPlaceholder = false;
     private List<Message> messages = new ArrayList<Message>();
@@ -78,6 +86,13 @@ public class SubAgentLoop {
     public void setExecutionTimeoutMillis(long timeoutMillis) {
         executionTimeoutMillis=timeoutMillis<=0?DEFAULT_EXECUTION_TIMEOUT_MS:timeoutMillis;
     }
+    /** AgentLoop 创建子 Agent 时注入；escalatedTarget ≤ 0 = 不升档 */
+    public void setLengthEscalation(int modelOutputTokens,int defaultCap,int escalatedTarget) {
+        escalationModelOutputTokens=modelOutputTokens;escalationDefaultCap=defaultCap;escalationTarget=escalatedTarget;
+    }
+    public long lastProgressAtMillis() { return lastProgressAt; }
+    /** 当前连续空转轮数（只有思考 + 工具调用被截断） */
+    public int emptyRounds() { return emptyRounds+truncatedCalls; }
     public void setExecutionScope(com.minion.core.tools.Workspace workspace,TaskState state,String id,AgentToolPolicy policy) {
         executionWorkspace=workspace; executionGuard=new ToolExecutionGuard(workspace,true); executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted()); taskState=state; childId=id; this.policy=policy;
         context.setTaskScope(childId,1,assignment,assignment);
@@ -190,6 +205,7 @@ public class SubAgentLoop {
         finished=false;
         ui.onSubAgentStart(messages.get(1).content);
         succeeded = false;
+        emptyRounds=0;truncatedCalls=0;lengthEscalationUsed=false;lastProgressAt=System.currentTimeMillis();
         saveTranscript("running");
         int retries = 0;
         int contextRecoveries = 0;
@@ -416,11 +432,35 @@ public class SubAgentLoop {
                 if ("length".equalsIgnoreCase(finish[0])) {
                     boolean partialTool = toolCalls[0] != null && !toolCalls[0].isEmpty();
                     toolCalls[0] = null;
-                    if (hasVisibleText(content)) {
+                    boolean hasText = hasVisibleText(content);
+                    // §1.4 长度升档（一次性，与主循环同口径）：默认输出档被截断时先放大 max_tokens 再续接。
+                    // 与主 Agent 共用客户端时不升档（会连带改掉主 Agent 的 max_tokens）
+                    boolean escalated = escalateMaxTokens();
+                    if (hasText) {
                         Message partial = Message.assistant(content.toString());
                         partial.reasoningContent = thinking.length() == 0 ? null : thinking.toString();
                         messages.add(partial);
                         completedContent.append(content);
+                        lastProgressAt = System.currentTimeMillis();
+                    } else {
+                        // 空转：只有思考，或工具调用被截断。两者都不是“内容没写完”，
+                        // 让它“紧接已有内容”或“从头重新生成整个调用”只会原地打转（实测 12 次 × 85K token）
+                        boolean thinkingOnly = !partialTool;
+                        // 触发升档的那一次不计入空转：它是在默认档上被截断的，升档后还没有真正试过
+                        if (!escalated) { if (thinkingOnly) emptyRounds++; else truncatedCalls++; }
+                        int count = thinkingOnly ? emptyRounds : truncatedCalls;
+                        if (count >= maxEmptyRounds) {
+                            ui.onError("子 agent 连续 " + count + " 次" + (thinkingOnly ? "只有思考没有输出" : "工具调用被截断")
+                                    + "，已停止自动续接");
+                            return outputLimitFailure(thinkingOnly ? "达到输出上限且只有思考" : "工具调用在输出上限处被截断", count);
+                        }
+                        lengthContinuationHint = thinkingOnly ? EMPTY_OUTPUT_HINT : TRUNCATED_CALL_HINT;
+                        nextRequestWithoutThinking = true;
+                        ui.onWarning("子 agent 输出达到单次上限但" + (thinkingOnly ? "没有正文和工具调用" : "工具调用不完整")
+                                + (escalated ? "，已升档 max_tokens=" + escalatedTo + " 后重发" : "")
+                                + "，正在续接（第 " + count + " 次）");
+                        saveTranscript("running");
+                        continue;
                     }
                     if (lengthContinuationAttempts >= 12) {
                         ui.onError("子 agent 连续 12 次达到单次输出上限，已停止自动续接");
@@ -431,9 +471,7 @@ public class SubAgentLoop {
                     lengthContinuationAttempts++;
                     if (lengthContinuationAttempts == 2 && context.estimate(messages) >= 4096)
                         compactChild(true);
-                    lengthContinuationHint = partialTool
-                            ? "[系统续接] 上一次输出在工具调用中被截断，工具没有执行。请从头生成完整合法的工具调用并继续任务。"
-                            : "[系统续接] 上一次输出达到长度上限。请紧接已有内容继续任务，不要重复或提前总结。";
+                    lengthContinuationHint = "[系统续接] 上一次输出达到长度上限。请紧接已有内容继续任务，不要重复或提前总结。";
                     nextRequestWithoutThinking = true;
                     ui.onWarning("子 agent 输出达到单次上限，正在自动续接（第 "
                             + lengthContinuationAttempts + " 次）");
@@ -441,21 +479,17 @@ public class SubAgentLoop {
                 }
                 if (isNormalStopFinish(finish[0])
                         && (toolCalls[0] == null || toolCalls[0].isEmpty()) && !hasVisibleText(content)) {
-                    if (lengthContinuationAttempts >= 12) {
-                        ui.onError("子 agent 连续 12 次只生成思考或空响应，已停止自动恢复");
-                        String result = completedContent.toString();
-                        ui.onSubAgentDone(result);
-                        return result;
-                    }
-                    lengthContinuationAttempts++;
+                    // 正常结束却只有思考/空响应：与上面的空转共用同一个计数和上限
                     boolean hadThinking = hasVisibleText(thinking);
-                    if (lengthContinuationAttempts == 2 && context.estimate(messages) >= 4096)
-                        compactChild(true);
-                    lengthContinuationHint = buildNoActionRecoveryHint(
-                            lengthContinuationAttempts, hadThinking);
+                    int count = ++emptyRounds;
+                    if (count >= maxEmptyRounds) {
+                        ui.onError("子 agent 连续 " + count + " 次只生成思考或空响应，已停止自动恢复");
+                        return outputLimitFailure(hadThinking ? "只输出思考、没有正文和工具调用" : "返回空响应", count);
+                    }
+                    lengthContinuationHint = buildNoActionRecoveryHint(count, hadThinking);
                     nextRequestWithoutThinking = hadThinking;
-                    ui.onWarning("子 agent 未产生可执行动作，正在自动继续（第 "
-                            + lengthContinuationAttempts + " 次）");
+                    ui.onWarning("子 agent 未产生可执行动作，正在自动继续（第 " + count + " 次）");
+                    saveTranscript("running");
                     continue;
                 }
                 if (toolCalls[0] == null || toolCalls[0].isEmpty()
@@ -526,6 +560,7 @@ public class SubAgentLoop {
                 }
                 malformedRecoveries=0;
                 lengthContinuationAttempts = 0;
+                emptyRounds=0;truncatedCalls=0;lastProgressAt=System.currentTimeMillis();
                 // assistant 工具调用消息先入历史——tool 消息必须紧跟含对应 tool_call_id 的
                 // assistant tool_calls 消息（DeepSeek/OpenAI 兼容 API 契约，否则 400）；
                 // reasoningContent 原样回传同样是硬性要求（思考模式 + 工具调用，缺失下轮 400）
@@ -585,6 +620,37 @@ public class SubAgentLoop {
      *  网络类靠 retryable 区分永久性故障（DNS 解析失败不放行） */
     private boolean isTransientError(LlmException e) {
         return TurnSemantics.transientFailure(e);
+    }
+
+    private static final String EMPTY_OUTPUT_HINT = "[系统续接] 上一次响应只有思考，没有正文也没有工具调用，已达到单次输出上限。"
+            + "本次不要展开推理，直接给出下一步的工具调用（或最终正文）。";
+    private static final String TRUNCATED_CALL_HINT = "[系统续接] 上一次工具调用在输出上限处被截断，工具没有执行，也没有写入历史。"
+            + "不要一次输出整份内容：把要写的内容拆成多批（每批不超过约 2000 字符），本次只生成第一批的工具调用，"
+            + "后续批次在收到结果后再逐批追加。";
+
+    /** 首次撞上限时一次性放大 max_tokens（与 StreamRecoveryPolicy.escalateMaxTokens 同口径）：
+     *  只在子 Agent 自己持有客户端、且模型输出档还是默认档（用户没有显式配大档）时才升 */
+    private boolean escalateMaxTokens() {
+        if (lengthEscalationUsed || escalationTarget <= 0 || !ownClient) return false;
+        int model = escalationModelOutputTokens <= 0 ? 8192 : escalationModelOutputTokens;
+        if (model > escalationDefaultCap) return false;
+        int target = Math.min(escalationTarget, 65536);
+        if (target <= model) return false;
+        lengthEscalationUsed = true;
+        escalatedTo = target;
+        llm.setMaxTokensOverride(target);
+        return true;
+    }
+
+    /** 空转到达上限时的失败回执：原因和下一步要能让主 Agent 直接照着做 */
+    private String outputLimitFailure(String kind, int count) {
+        String how;
+        if (lengthEscalationUsed) how = "已升档 max_tokens=" + escalatedTo;
+        else if (escalationTarget > 0 && !ownClient) how = "未能升档：与主Agent共用客户端";
+        else if (escalationModelOutputTokens > escalationDefaultCap) how = "未升档：模型输出档已显式配置为 " + escalationModelOutputTokens;
+        else how = "未升档";
+        return "子Agent未完成【output_limit】：连续 " + count + " 次" + kind + "且没有产生有效输出（" + how + "）。"
+                + "请缩小该分工的输入或输出体量后重试，或由主Agent接手。";
     }
 
     private void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
