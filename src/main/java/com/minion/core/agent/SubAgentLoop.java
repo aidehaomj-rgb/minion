@@ -19,6 +19,8 @@ import java.util.List;
 public class SubAgentLoop {
 
     public static final long DEFAULT_EXECUTION_TIMEOUT_MS=10L*60*1000;
+    /** 子 Agent 结束核验的最多请求次数（主循环是 2 次）：核验超时多半是几个子 Agent 同时打同一个接口造成的拥堵，多给一次机会 */
+    static final int CHILD_STOP_REVIEW_ATTEMPTS=3;
 
     private static final String SUB_SYSTEM_SUFFIX =
             "\n\n你是一个子 agent。只执行紧随其后的‘任务’和补充要求，不得执行历史主任务或其他子Agent任务。"
@@ -169,6 +171,8 @@ public class SubAgentLoop {
         archiveExistingRecord();
     }
     public boolean succeeded() { return succeeded; }
+    /** 最近一次结束核验的结论（测试与界面用；未核验过时为 null） */
+    StopGate.Decision lastStopDecision() { return stopDecision; }
     public String recordPath() { return transcript == null ? "(未配置)" : transcript.toString(); }
     public void setRecordPath(java.nio.file.Path path) { transcript = path.toAbsolutePath().normalize(); }
     public void setContextWindow(int max, double threshold) {
@@ -502,7 +506,7 @@ public class SubAgentLoop {
                     ui.onWarning("正在核验当前子任务是否完成");
                     stopDecision=StopGate.evaluate(llm,snapshot,measured -> {
                         if(taskState!=null)taskState.childStats(childId,context.estimate(messages),context.maxTokens(),measured);
-                    },()->cancelled||Thread.currentThread().isInterrupted());
+                    },()->cancelled||Thread.currentThread().isInterrupted(),CHILD_STOP_REVIEW_ATTEMPTS);
                     if(cancelled||Thread.currentThread().isInterrupted())return "子Agent已中断，未完成";
                     if(!snapshot.sameFacts(childStopSnapshot(result,stopReceipts))) {
                         lengthContinuationHint="[系统结束检查] 子任务状态已改变，旧审批失效。重新核对分配目标。";continue;
@@ -522,6 +526,18 @@ public class SubAgentLoop {
                         nextRequestWithoutThinking=!nextRequestForAction;
                         ui.onWarning("子Agent结束核验格式故障，正在有界恢复；不会误标记完成");
                         saveTranscript("running");continue;
+                    }
+                    if("unknown".equals(stopDecision.status)&&stopDecision.reviewUnavailable) {
+                        // 核验器没有给出结论（超时/网络/5xx 用尽重试）：这不是对交付的否定。
+                        // 按“已返回待复核”登记——产物与证据保留，主 Agent 仍须读证据后 child_review；
+                        // 完成门禁只认已复核/已验证的子任务，不会因此把没做完的事当成完成。
+                        // 办公室实测（2026-12-01）：唯一跑完并写出 result_2.json 的子 Agent 就是因为核验超时被判成了失败
+                        succeeded=true;
+                        Message finalMessage=Message.assistant(content.toString());
+                        finalMessage.reasoningContent=thinking.length()==0?null:thinking.toString();messages.add(finalMessage);
+                        ui.onSubAgentDone(result);
+                        return result+"\n\n[注意] 子Agent已给出结果，但结束核验没有完成（"+stopDecision.reason
+                                +"）。产物与证据已保留；未经核验不等于完成，需主Agent实际读取证据后复核。";
                     }
                     if("unknown".equals(stopDecision.status)||"waiting_user".equals(stopDecision.status)) {
                         saveTranscript("paused");return "子Agent交付未确认，需主Agent处理: "+stopDecision.reason;

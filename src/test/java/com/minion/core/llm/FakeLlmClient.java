@@ -34,10 +34,13 @@ public class FakeLlmClient implements LlmClient {
     public final java.util.Queue<String> stopStatuses=new java.util.ArrayDeque<String>();
     public String stopReviewRaw;
     public String stopKind;
+    /** 非 null 时 reviewStop 直接抛出（模拟核验请求超时/网络错误）；stopReviewRequests 仍然计数 */
+    public LlmException stopReviewError;
     public java.util.function.Consumer<String> onStopReview;
 
-    @Override public StopReviewResponse reviewStop(String input,String systemPrompt) {
+    @Override public StopReviewResponse reviewStop(String input,String systemPrompt) throws LlmException {
         stopReviewRequests.add(input);if(onStopReview!=null)onStopReview.accept(input);
+        if(stopReviewError!=null)throw stopReviewError;
         if(stopReviewRaw!=null)return new StopReviewResponse(stopReviewRaw,Usage.estimate(java.util.Collections.singletonList(Message.user(input)),stopReviewRaw));
         com.google.gson.JsonObject data=com.google.gson.JsonParser.parseString(input).getAsJsonObject();
         String candidate=data.get("candidate").getAsString();JsonObject facts=data.getAsJsonObject("facts");

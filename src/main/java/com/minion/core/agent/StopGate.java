@@ -59,6 +59,8 @@ public final class StopGate {
         public boolean valid;
         /** 核验协议格式故障；只允许有界恢复执行，绝不据此批准完成。 */
         public boolean recoverableReviewFailure;
+        /** 核验器没有给出结论（超时/网络/5xx 用尽重试）：不是对交付的否定。子 Agent 据此按“已返回待复核”登记，而不是判失败。 */
+        public boolean reviewUnavailable;
         public List<String> evidence=new ArrayList<String>();
         public static Decision unknown(Snapshot s,String reason) {
             Decision d=new Decision();d.taskId=s.id;d.version=s.version;d.status="unknown";
@@ -332,25 +334,43 @@ public final class StopGate {
         return evaluate(llm,s,usage,()->Thread.currentThread().isInterrupted());
     }
     public static Decision evaluate(LlmClient llm,Snapshot s,java.util.function.Consumer<Usage> usage,java.util.function.BooleanSupplier cancelled) {
+        return evaluate(llm,s,usage,cancelled,2);
+    }
+    /** attempts：含首次在内的最多请求次数（主循环 2 次不变；子 Agent 3 次）。多于 2 次的调用在两次之间可中断地退避 1 秒、2 秒。 */
+    public static Decision evaluate(LlmClient llm,Snapshot s,java.util.function.Consumer<Usage> usage,java.util.function.BooleanSupplier cancelled,int attempts) {
+        int maxAttempts=Math.max(1,attempts);
         if(s.input.length()>MAX_INPUT_CHARS) return Decision.unknown(s,"结束核验输入超过安全预算，请整理目标/交付证据后重试");
         Decision decision=Decision.unknown(s,"结束核验无法确认");
-        for(int attempt=0;attempt<2;attempt++) {
+        for(int attempt=0;attempt<maxAttempts;attempt++) {
             if(cancelled.getAsBoolean())return Decision.unknown(s,"结束核验已取消");
             try {
                 String system=attempt==0?SYSTEM:SYSTEM+"\n上次结构化校验失败："+decision.reason+"。原输入未变，不得捏造证据或改写目标，请重新返回严格JSON。";
                 StopReviewResponse reply=llm.reviewStop(s.input,system);if(usage!=null&&reply!=null) usage.accept(reply.usage);
                 decision=parse(s,reply==null?null:reply.text);if(decision.valid)return decision;
             } catch(LlmException e) {
-                if(attempt==0 && !cancelled.getAsBoolean()
-                        && (e.retryable || e.type==LlmException.Type.TIMEOUT
-                        || e.httpCode==500 || e.httpCode==502)) {
+                if(attempt<maxAttempts-1 && !cancelled.getAsBoolean() && transientReviewFailure(e)) {
                     decision=Decision.malformed(s,"结束核验请求瞬时失败/超时: "+e.getMessage());
+                    if(maxAttempts>2&&!pauseReviewRetry(attempt,cancelled))return Decision.unknown(s,"结束核验已取消");
                     continue; // Retry only the read-only reviewer, not the root action.
                 }
-                return Decision.unknown(s,"结束核验请求失败/超时: "+e.getMessage());
+                Decision failed=Decision.unknown(s,"结束核验请求失败/超时: "+e.getMessage());
+                failed.reviewUnavailable=transientReviewFailure(e);
+                return failed;
             }
         }
         return decision;
+    }
+    /** 请求层面的瞬时故障：核验器没有给出任何结论（与格式故障、4xx 拒绝不同） */
+    private static boolean transientReviewFailure(LlmException e) {
+        return e.retryable || e.type==LlmException.Type.TIMEOUT || e.httpCode==500 || e.httpCode==502;
+    }
+    private static boolean pauseReviewRetry(int attempt,java.util.function.BooleanSupplier cancelled) {
+        long end=System.currentTimeMillis()+(attempt==0?1000L:2000L);
+        while(System.currentTimeMillis()<end){
+            if(cancelled.getAsBoolean())return false;
+            try{Thread.sleep(50);}catch(InterruptedException e){Thread.currentThread().interrupt();return false;}
+        }
+        return !cancelled.getAsBoolean();
     }
     private static String string(JsonObject o,String key) {
         JsonElement e=o.get(key);if(e==null||!e.isJsonPrimitive()||!e.getAsJsonPrimitive().isString()) throw new IllegalArgumentException(key);

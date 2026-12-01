@@ -21,6 +21,29 @@ public class StopGateTest {
     @Test public void unknownWordingCanContinueWithoutDictionary() {
         StopGate.Snapshot s=snapshot("");assertEquals("continue",StopGate.parse(s,result(s,"continue","task","reply").toString()).status);
     }
+    /** 核验请求超时：主循环口径不变（仍是 2 次），结论为 unknown 并标明“核验器没有给出结论” */
+    @Test public void reviewerTimeoutStaysAtTwoAttemptsAndIsFlaggedUnavailable() {
+        FakeLlmClient llm=new FakeLlmClient();
+        llm.stopReviewError=new LlmException(LlmException.Type.TIMEOUT,"结束核验请求失败: timeout",false);
+        StopGate.Decision d=StopGate.evaluate(llm,snapshot(""),null);
+        assertEquals("unknown",d.status);assertFalse(d.valid);
+        assertTrue(d.reviewUnavailable);assertFalse(d.recoverableReviewFailure);
+        assertEquals(2,llm.stopReviewRequests.size());
+    }
+    /** 核验器明确拒绝（4xx）不是“没结论”：不重试、不标 reviewUnavailable */
+    @Test public void reviewerRejectionIsNotTreatedAsUnavailable() {
+        FakeLlmClient llm=new FakeLlmClient();
+        llm.stopReviewError=LlmException.of(400,"bad request");
+        StopGate.Decision d=StopGate.evaluate(llm,snapshot(""),null);
+        assertEquals("unknown",d.status);assertFalse(d.reviewUnavailable);
+        assertEquals(1,llm.stopReviewRequests.size());
+    }
+    /** 核验器正常给出结论：reviewUnavailable 恒为 false */
+    @Test public void aRealVerdictIsNeverFlaggedUnavailable() {
+        FakeLlmClient llm=new FakeLlmClient();
+        StopGate.Decision d=StopGate.evaluate(llm,snapshot(""),null);
+        assertFalse(d.reviewUnavailable);
+    }
     @Test public void taskCompletionRequiresActualSuccessfulReceipt() {
         StopGate.Snapshot s=snapshot("");assertEquals("completed",StopGate.parse(s,result(s,"completed","task","tool:ok").toString()).status);
         assertEquals("unknown",StopGate.parse(s,result(s,"completed","task","reply").toString()).status);

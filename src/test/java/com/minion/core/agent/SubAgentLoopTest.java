@@ -354,6 +354,37 @@ public class SubAgentLoopTest {
         assertEquals(4, llm.requests.size());
     }
 
+    /** 办公室实测（2026-12-01）：唯一跑完并写出 result_2.json 的子 Agent，因为结束核验请求超时被判成 failed_or_interrupted，
+     *  协调队列里“失败”的子任务不能再被复核释放。核验器没给出结论 ≠ 交付被否定：按“已返回待复核”登记，产物与证据保留 */
+    @Test public void reviewerOutageKeepsDeliverableAsReturnedNeedsReview() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurn("抽取结果已写入 result_2.json");
+        llm.stopReviewError = new LlmException(LlmException.Type.TIMEOUT, "结束核验请求失败: timeout", false);
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertEquals(SubAgentLoop.CHILD_STOP_REVIEW_ATTEMPTS, llm.stopReviewRequests.size());
+        assertTrue(result, result.contains("结束核验没有完成"));
+        assertTrue(result, result.contains("抽取结果已写入 result_2.json"));
+        assertTrue("应登记为已返回待复核，而不是失败", sub.succeeded());
+        assertTrue(sub.lastStopDecision().reviewUnavailable);
+        assertFalse(sub.lastStopDecision().valid);
+    }
+    /** 核验器给出了结论（需要用户补充）：不是请求故障，行为与修复前一致——不登记为已返回 */
+    @Test public void reviewerVerdictWaitingUserStillReturnsUnconfirmed() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurn("还差一份资料才能继续");
+        llm.stopStatuses.add("waiting_user");
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.contains("需主Agent处理"));
+        assertFalse(sub.succeeded());
+        assertFalse(sub.lastStopDecision().reviewUnavailable);
+    }
+
     /** I4-① 构造 AgentLoop 后 task 工具自动注册 */
     @Test
     public void agentLoop_autoRegistersTaskTool() throws Exception {
