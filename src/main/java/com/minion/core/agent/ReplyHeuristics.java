@@ -151,16 +151,17 @@ final class ReplyHeuristics {
         boolean explicitRequest=s.matches("(?s).*(?:请(?:您|你)?|需要(?:您|你))(?:提供|输入|填写|上传|发送|告知|确认|授权)"
                 + ".{0,120}(?:账号|密码|密钥|凭据|权限|文件|路径|链接|地址|确认|授权).*");
         if(explicitRequest)return true;
+        // 单独成句的“请提供/上传/补充/选择/授权 ……”是明确向用户要资料或授权：无论前面有没有“已生成/已完成”，
+        // 都是真等待。必须先于下面的礼貌性收尾短路判断，否则“方案已生成。请补充验收标准。”会被当成已交付
+        boolean standaloneRequest=s.matches("(?s).*(?:^|[。！？!?]\\s*)请(?:您|你)?(?:提供|上传|补充|选择|授权)[^。！？!?]{1,180}[。！？!?]?$")
+                || s.matches("(?is).*(?:waiting for your (?:input|confirmation|approval|permission)|need your (?:input|confirmation|approval|permission) to continue).*");
+        if(standaloneRequest)return true;
         if(!hardContinuation&&s.matches("(?s).*(?:请确认结果|已交付|已完成|已生成|如需|如有需要|如果有需要).*"))
             return false;
         if(blocking!=null&&!blocking.isEmpty()&&hardContinuation
                 &&s.matches("(?s).*(?:权限不足|没有权限|无法访问|未授权).*"))return true;
         if(hardContinuation&&s.matches("(?s).*(?:请(?:您|你)?(?:提供|上传|补充|选择|确认|授权)|麻烦(?:您|你)?(?:提供|上传|确认)|能否(?:提供|上传|确认|授权)).*"))
             return true;
-        if(hardContinuation&&s.matches("(?s).*(?:缺少|缺失|无法访问|找不到|尚未提供|需要(?:您|你)|等待(?:您|你|用户)).*"))
-            return true;
-        // A standalone explicit request for user material/authorization is a real block.
-        return s.matches("(?s).*(?:^|[。！？!?]\\s*)请(?:您|你)?(?:提供|上传|补充|选择|授权)[^。！？!?]{1,180}[。！？!?]?$")
-                || s.matches("(?is).*(?:waiting for your (?:input|confirmation|approval|permission)|need your (?:input|confirmation|approval|permission) to continue).*");
+        return hardContinuation&&s.matches("(?s).*(?:缺少|缺失|无法访问|找不到|尚未提供|需要(?:您|你)|等待(?:您|你|用户)).*");
     }
 }

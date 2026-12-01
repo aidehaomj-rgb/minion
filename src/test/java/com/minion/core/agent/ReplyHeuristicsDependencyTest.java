@@ -21,4 +21,15 @@ public class ReplyHeuristicsDependencyTest {
         assertFalse(ReplyHeuristics.hasConcreteHumanDependency(
                 "已完成。" + AgentLoop.TASK_COMPLETE_MARKER, ""));
     }
+
+    /** 2026-12-01 审查：单独成句、但对象不在固定名词表里的明确请求，以前被“已生成/已完成”的收尾短路当成已交付 */
+    @Test public void aStandaloneRequestForMaterialBlocksEvenAfterDeliveredWork() {
+        assertTrue(ReplyHeuristics.hasConcreteHumanDependency("方案已生成。请补充项目的验收标准。", ""));
+        assertTrue(ReplyHeuristics.hasConcreteHumanDependency("清单已生成。请上传原始记录。", ""));
+        assertTrue(ReplyHeuristics.hasConcreteHumanDependency("三个方案已生成。请选择其一。", ""));
+        // 逗号连着的礼貌性收尾仍不算等待
+        assertFalse(ReplyHeuristics.hasConcreteHumanDependency("报告已生成，请确认结果。", ""));
+        assertFalse(ReplyHeuristics.hasConcreteHumanDependency("已完成全部修改，如需修改配置请选择对应选项。", ""));
+        assertFalse(ReplyHeuristics.hasConcreteHumanDependency("报告已生成。如需调整请告诉我。", ""));
+    }
 }
