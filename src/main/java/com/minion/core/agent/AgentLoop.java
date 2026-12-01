@@ -3196,7 +3196,14 @@ public class AgentLoop {
                             && !ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
                             && (snapshot.contract.mutation||!turnHasWork);
                     boolean needsChildSemanticReview=snapshot.reviewedChildren>0 && !childDeliveryConfirmed;
-                    if(decision==null && (executionMode.requiresCompletionReview()||reviewSuspicious||needsChildSemanticReview)) {
+                    // 回复自己说还有下一步、且没有别的东西要核（副作用不明 / 子任务未确认 / 控制面缺项 / 回复本身可疑）：
+                    // 结论只可能是“继续”，不必花一次核验请求。普通模式也做完成核验后，这一类停点仍走本地续接
+                    boolean selfEvidentHandoff=(looksLikeInterimAnswer(visibleCandidate)
+                            ||ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate))
+                            && !looksLikeUserBlock(visibleCandidate) && uncertainSteps.size()==0
+                            && !needsChildSemanticReview && snapshot.blocking.isEmpty() && !reviewSuspicious;
+                    if(decision==null && ((executionMode.requiresCompletionReview()&&!selfEvidentHandoff)
+                            ||reviewSuspicious||needsChildSemanticReview)) {
                         remoteReview=true;
                         decision=evaluateStop(snapshot);
                     }
@@ -3257,10 +3264,8 @@ public class AgentLoop {
                 // information/authorization. Let the bounded continuation loop try it.
                 if(("waiting_user".equals(decision.status)||"unknown".equals(decision.status)) && decision.valid
                         && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
-                         // 主流对齐第二轮补丁：普通模式下有真实工作的回合，模型停下=合法等待；
-                         // GOAL/REVIEW 持续目标模式保留原改写（用户显式要求盯到完成）
-                         && !(turnHasWork && executionMode==ExecutionMode.NORMAL)
-                         && looksLikeInterimAnswer(StopGate.visibleCandidate(candidate))
+                        // 普通模式也持续到完成（“做到底”是默认行为，不再有护航开关）：候选回复还有明确步骤就继续
+                        && looksLikeInterimAnswer(StopGate.visibleCandidate(candidate))
                          && !looksLikeUserBlock(StopGate.visibleCandidate(candidate))) {
                     decision.status="continue";
                     decision.kind="task";

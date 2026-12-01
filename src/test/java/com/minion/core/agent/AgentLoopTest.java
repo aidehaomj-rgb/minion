@@ -2111,10 +2111,13 @@ public class AgentLoopTest {
         llm.addTurn("Excel 已生成并验证。");
         loop.runUserTurn("继续完成之前的任务");
 
+        // 普通模式也做完成核验后：阶段性回复这一停就送核验（核验说继续）→ 落实动作 → 最终答复核验通过，共 3 次请求。
+        // 以前阶段性回复走本地续接，核验只发生在最后一停，核验的 continue 落在最终答复上才多出一次请求
         assertEquals("跨回合阶段性回复必须继续并落实动作 stopReviews="+llm.stopReviewRequests
-                +" warnings="+ui.warnings+" requests="+llm.requests.size(), 4, llm.requests.size());
+                +" warnings="+ui.warnings+" requests="+llm.requests.size(), 3, llm.requests.size());
         assertTrue(ui.warnings.toString().contains("阶段性回复"));
         assertTrue(loop.messages().get(loop.messages().size() - 1).content.startsWith("Excel 已生成并验证。"));
+        assertEquals("completed",loop.session().taskState.stopDecision.status);
         assertTrue(llm.stopReviewRequests.get(0).contains("扫描完成"));
     }
 

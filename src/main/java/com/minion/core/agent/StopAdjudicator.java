@@ -161,7 +161,8 @@ final class StopAdjudicator {
                 ?CompletionEvidence.deliveredProof(candidate,revision,hasCheckpoint,finalCheckpoint,checkpointFacts,outputs,validationSnapshot,
                     workflowReceipts,current,rules==null?new com.google.gson.JsonArray():rules,
                     CompletionContract.from(goal,guidance).mutation,checkpointReads.keySet(),
-                    !executionMode.get().requiresCompletionReview())
+                    // 普通任务保留“刚重读过、哈希未变的交付物”这条本地快路径：证据够硬就不送核验，其它情况才核验
+                    executionMode.get()==ExecutionMode.NORMAL)
                 :java.util.Collections.emptyList();
         return new StopGate.Snapshot(id,goal,guidance,facts,receipts,candidate,blocking,proof);
     }

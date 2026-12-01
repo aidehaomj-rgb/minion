@@ -75,7 +75,6 @@ public class InputView extends VBox {
     };
     private final Button sendButton = new Button();
     private final Button uploadButton = new Button();
-    private final ToggleButton goalEscort = new ToggleButton("护航");
     private final HBox bottomRow = new HBox(6);
     private final HBox pendingGuideRow = new HBox(8);
     private final Label pendingGuideLabel = new Label();
@@ -99,7 +98,6 @@ public class InputView extends VBox {
     /** 占位符 → 最近被移除的粘贴块：文本撤销（Ctrl+Z）使占位符重现时恢复块，避免占位文本原样发出 */
     private final Map<String, InputChip> droppedPastes = new LinkedHashMap<String, InputChip>();
     private final Map<SessionHandle,ComposerDraft> drafts=new WeakHashMap<SessionHandle,ComposerDraft>();
-    private final Map<SessionHandle,Boolean> goalEscortBySession=new WeakHashMap<SessionHandle,Boolean>();
     private boolean restoringComposer;
     private long appliedBinding;
     /** reconcile 重入锁：清理占位残片改文本会再触发文本监听 */
@@ -176,18 +174,6 @@ public class InputView extends VBox {
         uploadButton.getStyleClass().add("btn-upload");
         uploadButton.setTooltip(new Tooltip("添加附件（图片、PDF、Word、Excel、PPT、文本/代码）"));
         uploadButton.setOnAction(e -> chooseAttachments());
-        goalEscort.getStyleClass().add("toggle-goal-escort");
-        boolean flowUi=com.minion.gui.chat.TranscriptView.isFlow(com.minion.gui.MinionApp.config());
-        goalEscort.setVisible(flowUi);goalEscort.setManaged(flowUi);
-        goalEscort.setTooltip(new Tooltip("长任务护航：后续消息使用 GOAL 模式，持续推进到通过完成验收；关闭后恢复普通模式"));
-        goalEscort.selectedProperty().addListener((obs,oldValue,selected) -> {
-            if(restoringComposer)return;
-            if(current!=null)goalEscortBySession.put(current,selected);
-            if(current!=null&&current.loop!=null&&Boolean.TRUE.equals(oldValue)&&!selected
-                    &&DockModes.escortApplies(current.loop.armedExecutionMode()))
-                current.loop.requestExecutionMode(com.minion.core.agent.ExecutionMode.NORMAL);
-            refreshDockStatus();
-        });
 
         pendingGuideRow.getStyleClass().add("pending-guide-row");
         pendingGuideRow.setAlignment(Pos.CENTER_LEFT);
@@ -314,7 +300,7 @@ public class InputView extends VBox {
         dockStatusLabel.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
         dockStatusLabel.setVisible(false);
         dockStatusLabel.managedProperty().bind(dockStatusLabel.visibleProperty());
-        bottomRow.getChildren().addAll(uploadButton, goalEscort, contextRing, dockStatusLabel, spacer, sendButton);
+        bottomRow.getChildren().addAll(uploadButton, contextRing, dockStatusLabel, spacer, sendButton);
         planSuggestBar = new PlanSuggestBar(notice -> {
             if (current != null && manager != null) manager.restartInPlanMode(current, notice);
         });
@@ -872,10 +858,6 @@ public class InputView extends VBox {
             }
             appliedBinding=binding;
             running = h != null && h.running;
-            boolean restoreGoal=restoringComposer;
-            restoringComposer=true;
-            try{goalEscort.setSelected(h != null && Boolean.TRUE.equals(goalEscortBySession.get(h)));}
-            finally{restoringComposer=restoreGoal;}
             if (!running) planSuggestBar.hide();   // 上一个会话、或已结束回合的“建议先规划”不带到当前
             askPending = h != null && h.askPending;
             askQuestion = h == null ? null : h.askQuestion;
@@ -1254,10 +1236,7 @@ public class InputView extends VBox {
             if (target == null) return;
             manager.activateSession(target);
         }
-        if (goalEscort.isSelected() && target.loop!=null && !text.trim().startsWith("/")
-                &&DockModes.escortApplies(target.loop.armedExecutionMode())) {
-            target.loop.requestExecutionMode(com.minion.core.agent.ExecutionMode.GOAL);
-        }
+        // 做到底已是默认行为（普通任务模式 = 原 GOAL），不再有“护航”开关；/plan 武装的模式照常生效
         // 带图消息不走斜杠命令分发（图片无法本地处理，照发普通消息）
         if (images.isEmpty()) {
             manager.dispatchCommand(target, text); // 斜杠命令本地分发；普通消息走 send

@@ -94,7 +94,10 @@ public final class StopGate {
             this.localProof=localProof;
             this.uncertainSteps=facts.has("uncertainSteps")?facts.getAsJsonArray("uncertainSteps"):new JsonArray();
             this.reviewedChildren=facts.has("reviewedChildren")?facts.get("reviewedChildren").getAsInt():0;
-            this.explicitNextAction=contract.action && ReplyHeuristics.looksLikeInterimAnswer(visibleCandidate(candidate));
+            // 回复声明了下一步由 Agent 执行（“现在登记复核并完成任务”）：核验员说完成也不认。
+            // 以前普通模式的这类回复走本地续接、不送核验；普通模式也做完成核验后，核验员偏松就会把中途交接当成完成
+            this.explicitNextAction=contract.action && (ReplyHeuristics.looksLikeInterimAnswer(visibleCandidate(candidate))
+                    ||ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate(candidate)));
             this.outputArtifactProblem=outputProblem(facts);
             String sourceDigest=digest(String.valueOf(goal)+"\n"+String.valueOf(guidance)+"\n"
                     +String.valueOf(facts)+"\n"+String.valueOf(candidate)+"\n"+receiptDigestInput(receipts));

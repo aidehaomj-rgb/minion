@@ -36,12 +36,4 @@ public class DockModesTest {
         assertEquals("太窄时保持舒适宽度", 500, DockModes.composerWidth(600, false, 880, 500, 960), 0.001);
         assertEquals(960, DockModes.composerWidth(2000, false, 880, 500, 960), 0.001);
     }
-
-    /** 护航开关不改写已经由 /plan 武装的 PLAN：关护航不会把它清成普通，开护航发消息也不会把它盖成 GOAL */
-    @Test public void theEscortToggleLeavesAnArmedPlanAlone() {
-        assertFalse(DockModes.escortApplies(ExecutionMode.PLAN));
-        assertTrue(DockModes.escortApplies(null));
-        for (ExecutionMode mode : new ExecutionMode[]{ExecutionMode.NORMAL, ExecutionMode.GOAL, ExecutionMode.REVIEW})
-            assertTrue(mode + " 不是规划：护航照常生效", DockModes.escortApplies(mode));
-    }
 }
