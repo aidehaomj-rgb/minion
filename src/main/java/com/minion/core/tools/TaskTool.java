@@ -47,7 +47,9 @@ public class TaskTool implements Tool {
                 + "只有需要隔离写范围的分工才用 stepId/scope/dependsOn/acceptance 进入协调队列。"
                 + "要一次派多个独立子任务就用 assignments 数组（每个元素一条分工：stepId/description/mode/scope/dependsOn/acceptance），"
                 + "登记后依赖就绪即并行执行，不必逐个派发逐个等；顶层 revision 省略即当前修订。"
-                + "排队和已登记都不算完成，不能把排队当结果。";
+                + "排队和已登记都不算完成，不能把排队当结果。"
+                + "分工按输入体量切分：每个子任务要读取的内容尽量不超过3万字符，超长文档先切块或用脚本预处理；大批量同质的抽取、转换优先写脚本逐条处理。"
+                + "子任务因output_limit失败时缩小该分工的体量后重派，不要原样重试。";
     }
 
     @Override public JsonObject schema() {

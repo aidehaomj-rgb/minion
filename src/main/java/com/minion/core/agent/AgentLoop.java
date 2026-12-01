@@ -4588,7 +4588,8 @@ public class AgentLoop {
             if(!host.matches())throw new IllegalStateException("用户指令已修订，不执行旧分工");
             child=session.taskState.startChild(assignment.description+"\n补充要求: "+assignment.prompt
                     +"\n限定写范围（相对于执行根）: "+assignment.scope+"\n验收契约: "+assignment.acceptance
-                    +"\n必须返回具体证据路径、已完成/未完成和实际检查结果。使用绝对文件路径；不要运行越界命令。");
+                    +"\n必须返回具体证据路径、已完成/未完成和实际检查结果。使用绝对文件路径；不要运行越界命令。"
+                    +"\n要写的内容分批写入，每批不超过约2000字符；需要读取的内容很多时先切块、按块处理，不要一次读入全部。");
             session.taskState.coordinateChild(child.id,assignment.stepId,record.attempt);
             String transcript=java.nio.file.Paths.get(workspace.workDir(),".minion","subagents",session.id,child.id+".json").toAbsolutePath().toString();
             session.taskState.configureChild(child.id,assignment.mode,assignment.allowedTools,resolvedModel,transcript);

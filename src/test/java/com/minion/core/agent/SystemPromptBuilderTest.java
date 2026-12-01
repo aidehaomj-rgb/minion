@@ -30,6 +30,18 @@ public class SystemPromptBuilderTest {
         assertFalse(p.contains("/dev/null"));
     }
 
+    /** 办公室实测（2026-12-01）：5 个子 Agent 各读 23 条超长记录，上下文涨到 85K 后全部撞输出上限。
+     *  派发指引要教模型按体量切分，并说明子任务失败后不要原样重试 */
+    @Test
+    public void dispatchGuidanceTellsTheModelToSplitByInputSizeAndNotRetryBlindly() {
+        String p = new SystemPromptBuilder("nonexistent.md", "C:/work").build(Collections.emptyList());
+        assertTrue(p.contains("分工按输入体量切分"));
+        assertTrue(p.contains("缩小该分工的体量后重派"));
+        String description = new com.minion.core.tools.TaskTool((AgentLoop) null).description();
+        assertTrue(description.contains("分工按输入体量切分"));
+        assertTrue(description.contains("output_limit"));
+    }
+
     /** 空输出占位开关：开启时追加第 9 条规则（占位含义说明），关闭时不追加 */
     @Test
     public void build_emptyOutputPlaceholder_togglesRule() {

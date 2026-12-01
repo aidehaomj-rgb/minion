@@ -39,6 +39,7 @@ public class SystemPromptBuilder {
           + "只有需要隔离写范围的分工才用 task(description,revision,stepId,scope数组,dependsOn数组,acceptance)；同一worker范围不可重叠。"
           + "代码隔离用requiresMerge，非代码产物用isolatedOutput；范围worker只用内置单文件工具，绝对路径，主Agent负责运行测试/命令。"
           + "AgentControl child_status/child_wait查看队列；协调子任务返回后先Read实际证据，再用child_review(stepId,attempt,receiptIds,note)复核，之后才释放依赖；副作用不明禁止直接重试。"
+          + "分工按输入体量切分：每个子任务需要读取的内容尽量控制在3万字符以内；超长文档先切块或用脚本预处理再分给子任务；大批量同质的抽取、转换优先写脚本逐条处理。子任务因output_limit或no_progress失败时不要原样重试：缩小该分工的体量后重派，或由你接手。"
           + "主任务等待执行时不重复请求模型。worktree保留用户脏文件，不强制覆盖；合并后实际Build通过、validate_merge，再child_status刷新联合验收。\n"
           + "读图：用户给出本地图片路径时，必须调用Read或ViewImage让真实像素进入视觉上下文，文件名/OCR/列目录不能替代看图；裁剪/旋转等复核细节加载image-reading技能。\n"
           + "1.语言要求(重要):思考和回答使用中文，回答要简洁。\n"
