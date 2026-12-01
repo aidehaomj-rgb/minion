@@ -48,4 +48,23 @@ public class MermaidModelTest {
         assertEquals(1, model.edges.size());
         assertEquals("通过", model.edges.get(0).label);
     }
+
+    /** 超过离线渲染上限（每个节点/消息都是一个 Label）：返回原因让卡片只显示源码，不在 FX 线程上摆几千个控件 */
+    @Test public void oversizedDiagramsFallBackToSourceInsteadOfRenderingThousandsOfLabels() {
+        StringBuilder chain = new StringBuilder("flowchart TD\n");
+        for (int i = 1; i < MermaidModel.MAX_NODES; i++)
+            chain.append("n").append(i - 1).append(" --> n").append(i).append('\n');
+        MermaidModel fine = MermaidModel.parse(chain.toString());
+        assertNull(fine.error);
+        assertEquals(MermaidModel.MAX_NODES, fine.nodes.size());   // 正好到上限：照常渲染
+        MermaidModel tooBig = MermaidModel.parse(chain + "n" + (MermaidModel.MAX_NODES - 1) + " --> extra\n");
+        assertTrue(tooBig.error, tooBig.error.contains("节点太多"));
+        assertTrue(tooBig.error, tooBig.error.contains("源码"));
+
+        StringBuilder seq = new StringBuilder("sequenceDiagram\n");
+        for (int i = 0; i < MermaidModel.MAX_MESSAGES; i++) seq.append("A->>B: m").append(i).append('\n');
+        assertNull(MermaidModel.parse(seq.toString()).error);
+        MermaidModel many = MermaidModel.parse(seq.append("A->>B: one too many\n").toString());
+        assertTrue(many.error, many.error.contains("消息太多"));
+    }
 }

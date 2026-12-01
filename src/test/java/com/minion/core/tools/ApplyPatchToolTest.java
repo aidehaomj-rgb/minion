@@ -104,6 +104,68 @@ public class ApplyPatchToolTest {
         assertTrue(changed, changed.startsWith("    return value;\n"));
     }
 
+    /** 模糊匹配是按 trim 比对的：上下文行只负责定位。补丁里把缩进写错了，不能顺手把文件的缩进也改掉 */
+    @Test public void fuzzyMatchKeepsTheFilesOwnContextLines() throws Exception {
+        Path file = tmp.newFile("fuzzy.txt").toPath();
+        Files.write(file, ("def a():\n        return 1\ndef b():\n    return 2\n")
+                .getBytes(StandardCharsets.UTF_8));
+        // 模型给两条上下文行各多写了 4 个空格，只想改 return 那一行
+        String patch = "*** Begin Patch\n*** Update File: fuzzy.txt\n@@\n"
+                + "     def a():\n-        return 1\n+        return 10\n     def b():\n*** End Patch";
+
+        ToolResult result = new ApplyPatchTool(new Workspace(tmp.getRoot().toString()))
+                .execute(args(patch));
+
+        assertTrue(result.output, result.ok);
+        assertEquals("def a():\n        return 10\ndef b():\n    return 2\n",
+                new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+    }
+
+    /** *** End of File 是文件尾锚点：以前被当成“含非法行”整份拒绝；标了它但上下文不在文件末尾，预演失败并说明原因 */
+    @Test public void endOfFileMarkerIsHonouredAsAnAnchor() throws Exception {
+        Path file = tmp.newFile("eof.txt").toPath();
+        Files.write(file, "first\n}\nlast\n".getBytes(StandardCharsets.UTF_8));
+        ApplyPatchTool tool = new ApplyPatchTool(new Workspace(tmp.getRoot().toString()));
+
+        ToolResult appended = tool.execute(args("*** Begin Patch\n*** Update File: eof.txt\n@@\n"
+                + " last\n+appended\n*** End of File\n*** End Patch"));
+        assertTrue(appended.output, appended.ok);
+        assertEquals("first\n}\nlast\nappended\n",
+                new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+
+        // 文件不以换行结尾时，最后一行同样算文件尾
+        Files.write(file, "a\nb".getBytes(StandardCharsets.UTF_8));
+        assertTrue(tool.execute(args("*** Begin Patch\n*** Update File: eof.txt\n@@\n"
+                + " b\n+c\n*** End of File\n*** End Patch")).ok);
+        assertEquals("a\nb\nc", new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+
+        ToolResult misplaced = tool.execute(args("*** Begin Patch\n*** Update File: eof.txt\n@@\n"
+                + " a\n+misplaced\n*** End of File\n*** End Patch"));
+        assertFalse(misplaced.output, misplaced.ok);
+        assertTrue(misplaced.output, misplaced.output.contains("文件末尾"));
+        assertEquals("a\nb\nc", new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+
+        // 锚点前面必须有上下文
+        ToolResult bare = tool.execute(args("*** Begin Patch\n*** Update File: eof.txt\n@@\n"
+                + "*** End of File\n*** End Patch"));
+        assertFalse(bare.output, bare.ok);
+        assertTrue(bare.output, bare.output.contains("补丁格式错误"));
+    }
+
+    /** *** Move to（改名）不支持：给一句能照着办的话，而不是混进 hunk 报“含非法行” */
+    @Test public void moveToStringIsRejectedWithAnActionableMessage() throws Exception {
+        Path file = tmp.newFile("a.txt").toPath();
+        Files.write(file, "x\n".getBytes(StandardCharsets.UTF_8));
+
+        ToolResult result = new ApplyPatchTool(new Workspace(tmp.getRoot().toString())).execute(args(
+                "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-x\n+y\n*** End Patch"));
+
+        assertFalse(result.output, result.ok);
+        assertTrue(result.output, result.output.contains("git mv"));
+        assertFalse(Files.exists(tmp.getRoot().toPath().resolve("b.txt")));
+        assertEquals("x\n", new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+    }
+
     @Test public void addFileMissingPlusFailsAndWritesNothing() throws Exception {
         String patch = "*** Begin Patch\n*** Add File: bad.txt\n+good\nmissing-plus\n*** End Patch";
         ToolResult result = new ApplyPatchTool(new Workspace(tmp.getRoot().toString()))
