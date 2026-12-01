@@ -74,8 +74,9 @@ public class Boot {
                 return parsed.print ? 1 : 0;   // -p 无 prompt 报错
             }
             boolean stream = "stream-json".equals(parsed.outputFormat);
+            // stream-json 是给程序读的 NDJSON：重定向时按 UTF-8 写（JDK 8 下 System.out 重定向后是 GBK，读取方按 UTF-8 读）
             com.minion.core.cli.StreamJsonProtocol protocol =
-                    new com.minion.core.cli.StreamJsonProtocol(System.out, stream);
+                    new com.minion.core.cli.StreamJsonProtocol(com.minion.core.cli.StreamJsonProtocol.outputFor(stream), stream);
             Path jarDir = Paths.get(Boot.class.getProtectionDomain().getCodeSource()
                     .getLocation().toURI()).getParent();
             return new com.minion.core.cli.HeadlessRunner(parsed, jarDir, protocol).run();

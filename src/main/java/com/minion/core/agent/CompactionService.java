@@ -112,8 +112,11 @@ final class CompactionService {
         boolean recent = host.compactRestoreEnabled() && host.session().readState != null;
         if (recent || !pinnedFiles.isEmpty()) {
             try {
+                // 重读预算随压缩线收缩：否则压缩线不大的会话压缩后立刻又被重读内容顶过线，每轮再压缩一次
+                int recentBudget = com.minion.core.context.CompactionRestore.budgetFor(
+                        host.contextManager().autoCompressAtTokens(), host.contextManager().estimate(host.session().messages));
                 java.util.List<Message> restored = com.minion.core.context.CompactionRestore
-                        .restoreRecentFiles(recent ? host.session().readState : null, host.session().messages, pinnedFiles);
+                        .restoreRecentFiles(recent ? host.session().readState : null, host.session().messages, pinnedFiles, recentBudget);
                 if (!restored.isEmpty()) {
                     host.session().messages.addAll(restored);
                     host.ui().onWarning(pinnedFiles.isEmpty() ? "压缩完成，已重读最近工作文件恢复上下文"

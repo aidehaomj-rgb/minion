@@ -25,13 +25,30 @@ public final class CompactionRestore {
 
     private static final int MAX_FILES = 8;
     private static final int PER_FILE_TOKENS = 5000;
-    private static final int TOTAL_TOKEN_BUDGET = 50_000;
+    /** 重读文件的总预算上限 */
+    public static final int DEFAULT_TOTAL_TOKEN_BUDGET = 50_000;
 
     private CompactionRestore() { }
 
-    /** 只重读最近文件（固定的文件为空）。 */
+    /**
+     * 重读最近文件的预算，随压缩线收缩。2026-12-01 审查：预算固定 50K 时，压缩线本身不大的会话
+     * （小窗口模型、显式填了较小的自动压缩点）压缩后立刻又被重读内容顶过线——下一轮再压缩、
+     * 同一批文件再重读，每轮多一次摘要调用，还可能触发熔断。留 4096 token 余量给随后的工具调用。
+     * 用户固定到上下文的文件不受这个预算限制（那是用户的明确选择）。
+     */
+    public static int budgetFor(int autoCompressAtTokens, int tokensAfterCompaction) {
+        if (autoCompressAtTokens <= 0) return DEFAULT_TOTAL_TOKEN_BUDGET;
+        return Math.max(0, Math.min(DEFAULT_TOTAL_TOKEN_BUDGET, autoCompressAtTokens - tokensAfterCompaction - 4096));
+    }
+
+    /** 只重读最近文件（固定的文件为空，默认预算）。 */
     public static List<Message> restoreRecentFiles(ReadStateStore store, List<Message> retainedTail) {
-        return restoreRecentFiles(store, retainedTail, null);
+        return restoreRecentFiles(store, retainedTail, null, DEFAULT_TOTAL_TOKEN_BUDGET);
+    }
+
+    /** 默认预算（固定文件与最近文件）。 */
+    public static List<Message> restoreRecentFiles(ReadStateStore store, List<Message> retainedTail, List<String> pinned) {
+        return restoreRecentFiles(store, retainedTail, pinned, DEFAULT_TOTAL_TOKEN_BUDGET);
     }
 
     /**
@@ -40,24 +57,27 @@ public final class CompactionRestore {
      * @param store 会话读状态（倒序取最近文件；重读成功后回写刷新）；null = 只处理固定的文件
      * @param retainedTail 保留尾部（当前实现不做内容级去重：Read 回执不含路径，
      *                     以路径集合内去重 + 预算上限兜底；重复注入一次无害且有界）
-     * @param pinned 用户固定到上下文的文件（绝对路径），排在最近文件之前
+     * @param pinned 用户固定到上下文的文件（绝对路径），排在最近文件之前；合计仍受 50K 上限约束
+     * @param recentBudget 最近文件可用的 token 总预算（见 {@link #budgetFor}）；0 = 不重读最近文件
      */
-    public static List<Message> restoreRecentFiles(ReadStateStore store, List<Message> retainedTail, List<String> pinned) {
+    public static List<Message> restoreRecentFiles(ReadStateStore store, List<Message> retainedTail, List<String> pinned,
+                                                    int recentBudget) {
         List<Message> out = new ArrayList<Message>();
         Set<String> injected = new HashSet<String>();
         List<String> sections = new ArrayList<String>();
         int[] usedTokens = {0};
         boolean fromPinned = false;
         for (String path : pinned == null ? java.util.Collections.<String>emptyList() : pinned) {
-            if (sections.size() >= MAX_FILES || usedTokens[0] >= TOTAL_TOKEN_BUDGET) break;
+            if (sections.size() >= MAX_FILES) break;
             if (path == null || !injected.add(normalize(path))) continue;
-            fromPinned |= inject(Paths.get(path), "固定到上下文，压缩后重读", usedTokens, sections) != null;
+            fromPinned |= inject(Paths.get(path), "固定到上下文，压缩后重读", usedTokens, sections, DEFAULT_TOTAL_TOKEN_BUDGET) != null;
         }
+        int budget = Math.max(0, recentBudget);
         if (store != null && store.size() > 0)
             for (ReadStateStore.Entry e : store.recentEntries()) {
-                if (sections.size() >= MAX_FILES || usedTokens[0] >= TOTAL_TOKEN_BUDGET) break;
+                if (sections.size() >= MAX_FILES || usedTokens[0] >= budget) break;
                 if (e.path == null || !injected.add(normalize(e.path))) continue;
-                String body = inject(Paths.get(e.path), "压缩后重读", usedTokens, sections);
+                String body = inject(Paths.get(e.path), "压缩后重读", usedTokens, sections, budget);
                 if (body != null) refresh(store, Paths.get(e.path), body);
             }
         if (sections.isEmpty()) return out;
@@ -75,11 +95,11 @@ public final class CompactionRestore {
     }
 
     /** 读一个文件（整文件装得下才注入，不注入半截）并计预算；返回注入的正文，读不了或装不下返回 null。 */
-    private static String inject(Path file, String label, int[] usedTokens, List<String> sections) {
+    private static String inject(Path file, String label, int[] usedTokens, List<String> sections, int budget) {
         String body = readFileBounded(file, PER_FILE_TOKENS);
         if (body == null) return null;
         int tokens = TokenCounter.estimate(body);
-        if (usedTokens[0] + tokens > TOTAL_TOKEN_BUDGET) return null;   // 装不下整文件则跳过，不注入半截
+        if (usedTokens[0] + tokens > budget) return null;   // 装不下整文件则跳过，不注入半截
         usedTokens[0] += tokens;
         sections.add("=== " + file + "（" + label + "） ===\n" + body);
         return body;

@@ -33,6 +33,22 @@ public final class StreamJsonProtocol {
         this.enabled = enabled;
     }
 
+    /**
+     * stream-json 输出用的 PrintStream。它是给程序读的 NDJSON：重定向到文件/管道时按 UTF-8 写——
+     * JDK 8 下 System.out 重定向后用平台编码（中文 Windows 是 GBK），而读取方（SDK 宿主、minion eval 的
+     * EvalTrace）都按 UTF-8 读，出现中文路径或正文就 MalformedInput（2026-12-01 审查）。
+     * 直接输出到控制台时保持控制台编码，免得中文变乱码；非 stream-json 模式沿用 System.out。
+     */
+    public static PrintStream outputFor(boolean streamJson) {
+        if (!streamJson || System.console() != null) return System.out;
+        try {
+            // 包在 System.out 外面（而不是直接拿 FileDescriptor.out）：宿主若 System.setOut 过，字节仍走它给的流
+            return new PrintStream(System.out, true, "UTF-8");
+        } catch (java.io.UnsupportedEncodingException noUtf8) {
+            return System.out;
+        }
+    }
+
     public boolean isEnabled() { return enabled; }
 
     /** 输出一行 NDJSON（线程安全；非 stream-json 模式静默丢弃） */
