@@ -65,9 +65,13 @@ public final class GitTool implements Tool {
         else if("commit".equals(a)){String m=text(args,"message");if(m.trim().isEmpty())return ToolResult.error("commit 缺少 message");cmd.addAll(Arrays.asList("commit","-m",attributed(m)));}
         else if("branch".equals(a)){String n=text(args,"name");if(!validRef(n))return ToolResult.error("分支名非法");cmd.addAll(Arrays.asList("branch",n));}
         else if("checkout".equals(a)){String n=text(args,"name");if(!validRef(n))return ToolResult.error("分支名非法");cmd.addAll(Arrays.asList("checkout",n));}
-        else if("pull".equals(a)){cmd.add("pull");appendRemoteBranch(cmd,args);}
         else if("merge".equals(a)){String n=text(args,"branch");if(!validRef(n))return ToolResult.error("merge 缺少合法 branch");cmd.addAll(Arrays.asList("merge","--no-edit",n));}
-        else if("push".equals(a)){cmd.add("push");appendRemoteBranch(cmd,args);}
+        else if("pull".equals(a)||"push".equals(a)){
+            // remote / branch 由模型给出，原样拼进命令行：2026-12-01 审查发现 --upload-pack=<命令>、--exec、
+            // --force 这类以 - 开头的值会被 Git 当成选项执行。先校验再拼接
+            ToolResult bad=checkRemoteBranch(args);if(!bad.ok)return bad;
+            cmd.add(a);appendRemoteBranch(cmd,args);
+        }
         else return ToolResult.error("未知 action: "+a);
         return run(cmd,120);
     }
@@ -185,8 +189,23 @@ public final class GitTool implements Tool {
     }
     private boolean isInsideGit(){try{return run(Arrays.asList("git","rev-parse","--is-inside-work-tree"),10).ok;}catch(Exception e){return false;}}
     private static void appendRemoteBranch(List<String> cmd,JsonObject args){String r=text(args,"remote"),b=text(args,"branch");if(!r.isEmpty())cmd.add(r);if(!b.isEmpty())cmd.add(b);}
+    /** pull / push 的 remote 与 branch 都不能是选项（以 - 开头），也不能含空白或控制字符。
+     *  branch 允许 refspec 写法（main、origin/main、main:refs/heads/main、开头的 + 表示强制推送）。 */
+    private static ToolResult checkRemoteBranch(JsonObject args){
+        String r=text(args,"remote"),b=text(args,"branch");
+        if(!safeArgument(r))return ToolResult.error("remote 非法：不能以 - 开头，也不能含空白");
+        if(!safeArgument(b))return ToolResult.error("branch 非法：不能以 - 开头，也不能含空白");
+        return ToolResult.success("");
+    }
+    private static boolean safeArgument(String s){
+        if(s.isEmpty())return true;
+        if(s.startsWith("-"))return false;
+        for(int i=0;i<s.length();i++)if(Character.isWhitespace(s.charAt(i))||Character.isISOControl(s.charAt(i)))return false;
+        return true;
+    }
     private static List<String> paths(JsonObject args){List<String> out=new ArrayList<String>();if(args.has("paths")&&args.get("paths").isJsonArray()){for(JsonElement e:args.getAsJsonArray("paths"))out.add(e.getAsString());return out;}String raw=text(args,"paths");if(raw.trim().isEmpty())return out;try{JsonArray a=new Gson().fromJson(raw,JsonArray.class);for(JsonElement e:a)out.add(e.getAsString());}catch(Exception e){for(String s:raw.split("[,\\n]"))if(!s.trim().isEmpty())out.add(s.trim());}return out;}
-    private static boolean validRef(String s){return s!=null&&s.matches("[A-Za-z0-9._/-]+")&&!s.contains("..")&&!s.startsWith("/")&&!s.endsWith("/");}
+    /** 分支名 / 引用：字母数字 . _ / -，不含 ..，不以 / 或 - 开头（`--force` 这类值不能被当成引用名） */
+    private static boolean validRef(String s){return s!=null&&s.matches("[A-Za-z0-9._/-]+")&&!s.contains("..")&&!s.startsWith("/")&&!s.startsWith("-")&&!s.endsWith("/");}
     private static String text(JsonObject o,String k){return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():"";}
     private static int integer(JsonObject o,String k,int d){return ToolArguments.integer(o,k,d);}
     private static boolean bool(JsonObject o,String k){return o.has(k)&&o.get(k).getAsBoolean();}

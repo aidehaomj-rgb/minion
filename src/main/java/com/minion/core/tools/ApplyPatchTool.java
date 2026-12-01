@@ -209,8 +209,14 @@ public class ApplyPatchTool implements Tool {
                 written.add(p);
             }
         } catch (IOException failure) {
-            rollback(written);
-            return ToolResult.error("原子补丁写盘失败，已回滚已写文件: " + failure.getMessage());
+            // 如实报告：持续故障（磁盘满等）时回滚本身也可能失败，文件停在中间状态。以前一律说“已回滚”，
+            // 而且检查点只建未 seal（没有登记修改后版本），可靠性面板的恢复预检会直接拒绝——说好的“可手动恢复”走不通
+            List<String> stuck = rollback(written);
+            for (CheckpointStore.Entry entry : checkpointsCreated) try { checkpoints.seal(entry); } catch (IOException ignored) { }
+            String message = "原子补丁写盘失败: " + failure.getMessage() + "。";
+            if (stuck.isEmpty()) return ToolResult.error(message + "已回滚 " + written.size() + " 个已写文件");
+            return ToolResult.error(message + "已尝试回滚，但以下文件未能恢复到补丁前的内容"
+                    + "（可在可靠性面板从检查点恢复，或手动处理）: " + String.join(", ", stuck));
         }
         for (CheckpointStore.Entry entry : checkpointsCreated) checkpoints.seal(entry);
         for (Prepared p : prepared.values()) {
@@ -221,16 +227,19 @@ public class ApplyPatchTool implements Tool {
         return ToolResult.success("补丁已原子应用: " + prepared.size() + " 个文件");
     }
 
-    private static void rollback(List<Prepared> written) {
+    /** 倒序把已写的文件恢复到补丁前的内容；返回没能恢复的路径 */
+    private static List<String> rollback(List<Prepared> written) {
+        List<String> stuck = new ArrayList<String>();
         for (int i = written.size() - 1; i >= 0; i--) {
             Prepared p = written.get(i);
             try {
                 if (p.original == null) Files.deleteIfExists(p.path);
                 else AtomicFiles.writeBytes(p.path, p.original);
-            } catch (IOException ignored) {
-                // The checkpoint group remains available for manual recovery.
+            } catch (IOException notRestored) {
+                stuck.add(p.path.toString());
             }
         }
+        return stuck;
     }
 
     private static String applyHunks(String content, List<List<String>> hunks) {
