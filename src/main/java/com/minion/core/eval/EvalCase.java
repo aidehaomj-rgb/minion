@@ -37,6 +37,12 @@ public final class EvalCase {
         Map<String, Object> map = (Map<String, Object>) raw;
         String id = string(map.get("id"));
         if (id.isEmpty()) id = file.getParent().getFileName().toString();
+        // id 会拼进 traces/ 与 fixtures/ 的路径（--run 还会按它删目录）：只放行字母数字开头的单段名，
+        // 不再靠“不是 . / .. / 不含斜杠”这种排除法（Windows 上还有 ADS 冒号、设备名、通配符）
+        if (!id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+                || id.split("\\.", 2)[0].toUpperCase(java.util.Locale.ROOT).matches("CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]"))
+            throw new IllegalArgumentException("eval case id 只能含字母、数字、'.'、'_'、'-'（以字母数字开头，最长 64，"
+                    + "不能是 Windows 设备名）: " + id);
         String category = string(map.get("category"));
         String fixture = string(map.get("fixtureDir"));
         String prompt = string(map.get("prompt"));

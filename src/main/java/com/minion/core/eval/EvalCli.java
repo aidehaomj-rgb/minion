@@ -202,6 +202,8 @@ public final class EvalCli {
             fixture=fixturesRoot.resolve(evalCase.id).normalize();
             if(fixture.equals(fixturesRoot)||!fixture.startsWith(fixturesRoot))
                 throw new IllegalArgumentException("eval case id 不能越出 fixtures 目录: "+evalCase.id);
+            if(fixtures.containsKey(evalCase.id))
+                throw new IllegalArgumentException("eval case id 重复: "+evalCase.id+"（第二个会先删掉第一个的 fixture）");
             deleteTree(fixture);
             copyTree(evalCase.fixtureRoot(),fixture);
             fixtures.put(evalCase.id,fixture);
@@ -211,23 +213,36 @@ public final class EvalCli {
             pb.directory(fixture.toFile());
             pb.redirectOutput(trace.toFile());
             pb.redirectError(stderr.toFile());
+            long started=System.nanoTime();
             Process process=pb.start();
             if(!process.waitFor(30,java.util.concurrent.TimeUnit.MINUTES)){
                 process.destroyForcibly();
-                appendRunFailure(trace,"timeout",136);
+                process.waitFor();   // 句柄释放、trace 文件不再增长后再动它
+                appendRunFailure(trace,"timeout",136,elapsedMillis(started));
                 continue;
             }
-            if(process.exitValue()!=0)appendRunFailure(trace,"process_exit",process.exitValue());
+            if(process.exitValue()!=0)
+                appendRunFailure(trace,"process_exit",process.exitValue(),elapsedMillis(started));
         }
         return new RunOutput(traces,fixtures);
     }
 
-    private static void appendRunFailure(Path trace,String subtype,int exitCode){
+    private static long elapsedMillis(long startedNanos){
+        return Math.max(0L,(System.nanoTime()-startedNanos)/1_000_000L);
+    }
+
+    /** 追加运行期失败标记。duration_ms 记真实耗时：以前写 0，超时（30 分钟）的用例反而能过 max_duration_ms */
+    private static void appendRunFailure(Path trace,String subtype,int exitCode,long durationMs){
         try{
+            // 子进程被强杀时最后一行可能只写了一半：先截到最后一个换行，别让标记粘在半行后面
+            byte[] existing=Files.readAllBytes(trace);
+            int keep=existing.length;
+            while(keep>0&&existing[keep-1]!='\n'&&existing[keep-1]!='\r')keep--;
+            if(keep!=existing.length)Files.write(trace,java.util.Arrays.copyOf(existing,keep));
             JsonObject failure=new JsonObject();
             failure.addProperty("type","result");failure.addProperty("protocolVersion",1);
             failure.addProperty("subtype",subtype);failure.addProperty("is_error",true);
-            failure.addProperty("exit_code",exitCode);failure.addProperty("duration_ms",0);
+            failure.addProperty("exit_code",exitCode);failure.addProperty("duration_ms",durationMs);
             Files.write(trace,(new Gson().toJson(failure)+"\n").getBytes(StandardCharsets.UTF_8),
                     java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.APPEND);
         }catch(Exception ignored){}

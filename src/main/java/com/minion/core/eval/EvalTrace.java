@@ -17,24 +17,43 @@ public final class EvalTrace {
 
     public final Path file;
     public final List<JsonObject> events = new ArrayList<JsonObject>();
+    /** 文件末尾是一条没写完的行（子进程被强杀时写到一半）：已跳过，不算坏文件 */
+    public boolean truncatedTail;
 
     private EvalTrace(Path file) { this.file = file; }
 
     public static EvalTrace load(Path file) throws Exception {
         EvalTrace trace = new EvalTrace(file);
-        int lineNo = 0;
-        for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-            lineNo++;
+        String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+        boolean terminated = text.isEmpty() || text.endsWith("\n") || text.endsWith("\r");
+        String[] lines = text.split("\r?\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            int lineNo = i + 1;
             if (line.trim().isEmpty()) continue;
             try {
                 JsonElement parsed = JsonParser.parseString(line);
                 if (!parsed.isJsonObject()) throw new IllegalArgumentException("not object");
                 trace.events.add(parsed.getAsJsonObject());
             } catch (RuntimeException invalid) {
+                // 只容忍“最后一行且文件没有以换行结尾”：那是写到一半被截断，整份轨迹作废会让所有用例都没有报告。
+                // 中间行损坏仍然报错
+                boolean last = i == lines.length - 1;
+                if (last && !terminated) { trace.truncatedTail = true; break; }
                 throw new IllegalArgumentException("trace 第 " + lineNo + " 行不是 JSON 对象: " + file);
             }
         }
         return trace;
+    }
+
+    /** EvalCli 追加的运行期失败标记（timeout / process_exit）。子进程自己只会发 success / error_* */
+    public String runFailure() {
+        for (JsonObject event : events) {
+            if (!"result".equals(type(event))) continue;
+            String subtype = string(event, "subtype");
+            if ("timeout".equals(subtype) || "process_exit".equals(subtype)) return subtype;
+        }
+        return "";
     }
 
     public int toolCalls() {
