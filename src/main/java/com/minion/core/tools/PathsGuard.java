@@ -30,7 +30,23 @@ public class PathsGuard {
                 probe = probe.getParent();
             }
             if (probe == null) return false; // 整个祖先链缺失，无法校验
-            return probe.toRealPath().startsWith(root);
+            try {
+                return probe.toRealPath().startsWith(root);
+            } catch (IOException unresolved) {
+                // “解析不了”不等于“在外面”。同一个文件正被别的写入用 临时文件+改名 替换时，Windows 上它会有
+                // 删除挂起的一瞬，toRealPath 抛 IOException——以前直接判成越界，并发 Write 报“路径在工作路径之外”
+                // （全量回归偶发）。符号链接解析失败仍然拒绝（断链写穿）；普通文件改用它最近的已存在祖先校验
+                if (Files.isSymbolicLink(probe)) return false;
+                Path ancestor = probe.getParent();
+                while (ancestor != null && !Files.exists(ancestor, LinkOption.NOFOLLOW_LINKS))
+                    ancestor = ancestor.getParent();
+                if (ancestor == null) return false;
+                try {
+                    return ancestor.toRealPath().startsWith(root);
+                } catch (IOException stillUnresolved) {
+                    return false;
+                }
+            }
         } catch (IOException e) {
             return false;
         }
