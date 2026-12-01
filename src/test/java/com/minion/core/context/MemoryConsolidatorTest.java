@@ -7,6 +7,7 @@ import org.junit.rules.TemporaryFolder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 
 import static org.junit.Assert.*;
 
@@ -70,28 +71,39 @@ public class MemoryConsolidatorTest {
                 holder);
     }
 
-    /** 整理：合并重复描述条目、删空文件、重建 MEMORY.md 索引 */
-    @Test public void consolidateMergesDuplicatesAndRebuildsIndex() throws Exception {
+    /** 整理只重建派生索引，不直接改写/删除来源条目。 */
+    @Test public void consolidateOnlyRebuildsVerifiedIndex() throws Exception {
         Path project = root();
-        Path memory = project.resolve("memory");
-        Files.createDirectories(memory);
-        Files.write(memory.resolve("a.md"),
-                "---\ndescription: 数据库连接约定\n---\n主机 10.0.0.1".getBytes(StandardCharsets.UTF_8));
-        Files.write(memory.resolve("b.md"),
-                "---\ndescription: 数据库连接约定\n---\n端口 3306（重复条目）".getBytes(StandardCharsets.UTF_8));
-        Files.write(memory.resolve("empty.md"), "   ".getBytes(StandardCharsets.UTF_8));
-        Files.write(memory.resolve("c.md"),
-                "---\ndescription: 独立事实\n---\n内容 C".getBytes(StandardCharsets.UTF_8));
+        ProjectMemoryStore store=new ProjectMemoryStore(project);
+        ProjectMemoryStore.Entry a=store.remember("project","数据库连接约定：主机 10.0.0.1","用户明确要求");
+        ProjectMemoryStore.Entry b=store.remember("project","数据库连接约定：端口 3306","用户明确要求");
+        ProjectMemoryStore.Entry c=store.remember("project","独立事实：内容 C","用户明确要求");
+        store.setVerified(a.id,true);store.setVerified(b.id,false);store.setVerified(c.id,true);
+        Path aFile=Paths.get(store.read(a.id).location);
+        String aBefore=new String(Files.readAllBytes(aFile),StandardCharsets.UTF_8);
+        Files.createDirectories(project.resolve(".minion/memory"));
         new MemoryConsolidator(project, null, 24).consolidate();
-        assertTrue(Files.isRegularFile(memory.resolve("a.md")));
-        assertFalse(Files.isRegularFile(memory.resolve("b.md")));   // 并入 a
-        assertFalse(Files.isRegularFile(memory.resolve("empty.md")));   // 空删除
-        String merged = new String(Files.readAllBytes(memory.resolve("a.md")), StandardCharsets.UTF_8);
-        assertTrue(merged.contains("3306"));
-        assertTrue(merged.contains("合并自 b.md"));
-        String index = new String(Files.readAllBytes(memory.resolve("MEMORY.md")), StandardCharsets.UTF_8);
+        assertEquals(aBefore,new String(Files.readAllBytes(aFile),StandardCharsets.UTF_8));
+        assertTrue(Files.isRegularFile(Paths.get(store.read(a.id).location)));
+        assertTrue(Files.isRegularFile(Paths.get(store.read(b.id).location)));
+        String index = new String(Files.readAllBytes(project.resolve(".minion/memory/MEMORY.md")), StandardCharsets.UTF_8);
         assertTrue(index.contains("数据库连接约定"));
         assertTrue(index.contains("独立事实"));
-        assertFalse(index.contains("empty"));
+        assertFalse(index.contains("端口 3306"));
+        assertFalse(index.contains("MINION-METADATA"));
+    }
+
+    @Test public void sourceMutationInvalidatesDerivedMemoryIndexImmediately() throws Exception {
+        Path project = root();
+        ProjectMemoryStore store=new ProjectMemoryStore(project);
+        ProjectMemoryStore.Entry entry=store.remember("project","项目约定：报告使用 A4","用户明确要求");
+        store.setVerified(entry.id,true);
+        new MemoryConsolidator(project,null,24).consolidate();
+        Path index=project.resolve(".minion/memory/MEMORY.md");
+        assertTrue(Files.isRegularFile(index));
+        store.setDisabled(entry.id,true);
+        assertFalse("禁用记忆后不得继续注入旧 MEMORY.md",Files.exists(index));
+        new MemoryConsolidator(project,null,24).consolidate();
+        assertFalse(new String(Files.readAllBytes(index),StandardCharsets.UTF_8).contains("报告使用 A4"));
     }
 }

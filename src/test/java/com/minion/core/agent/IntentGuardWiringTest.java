@@ -124,12 +124,14 @@ public class IntentGuardWiringTest {
         loop.runUserTurn("帮我优化一下登录流程");
         assertFalse("HINT 不武装拦截", loop.intentGateArmed());
         String system = llm.peer.requests.get(0).messages.get(0).content;
-        String hint = llm.peer.requests.get(0).messages.get(llm.peer.requests.get(0).messages.size() - 1).content;
-        assertTrue(hint, hint.startsWith("[意图检查]") && hint.contains("目标模块") && hint.contains("AskUserQuestion"));
+        String hint = llm.peer.requests.get(0).messages.stream()
+                .map(m->m.content==null?"":m.content).filter(c->c.contains("[意图检查]"))
+                .findFirst().orElse("");
+        assertTrue(hint, hint.contains("[意图检查]") && hint.contains("目标模块") && hint.contains("AskUserQuestion"));
         assertFalse("提示只进请求，不改系统提示", system.contains("[意图检查]"));
         assertEquals("写操作照常执行", "x", read(file));
         assertEquals("每一次请求都带提示", 2, llm.peer.requests.stream()
-                .filter(r -> r.messages.stream().anyMatch(m -> m.content != null && m.content.startsWith("[意图检查]"))).count());
+                .filter(r -> r.messages.stream().anyMatch(m -> m.content != null && m.content.contains("[意图检查]"))).count());
     }
 
     @Test public void gateModeBlocksSideEffectsUntilTheUserAnswers() throws Exception {
@@ -251,7 +253,7 @@ public class IntentGuardWiringTest {
         assertEquals(1, llm.asked.size());
         assertFalse("计划回合本来就在只读规划：不武装闸门（否则会拦住写计划文件与 ExitPlanMode）", loop.intentGateArmed());
         List<Message> first = llm.peer.requests.get(0).messages;
-        assertTrue("提示照给模型", first.get(first.size() - 1).content.startsWith("[意图检查]"));
+        assertTrue("提示照给模型", first.stream().anyMatch(m->m.content!=null&&m.content.contains("[意图检查]")));
         assertTrue("已经在计划模式：不再弹建议条", notices.isEmpty());
         assertEquals("# 计划", read(plan));
         assertTrue(loop.messages().get(4).content, loop.messages().get(4).content.contains("计划如下"));

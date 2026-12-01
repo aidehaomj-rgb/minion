@@ -91,6 +91,13 @@ public final class CommandPalette {
         input.requestFocus();
     }
 
+    public void appendItems(List<Item> extra) {
+        if(extra==null||extra.isEmpty())return;
+        List<Item> merged=new java.util.ArrayList<Item>(items);
+        merged.addAll(extra);items=merged;
+        refresh(input.getText()==null?"":input.getText());
+    }
+
     public void hide() {
         if (!showing) return;
         showing = false;

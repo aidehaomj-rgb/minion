@@ -103,6 +103,7 @@ final class CompactionService {
             }
             host.session().messages = compacted;
         }
+        host.onCompactionAdopted();
         // §5.3 压缩后恢复（compact.restore.enabled 默认 true）：按读状态重读最近 ≤5 个文件注入尾部
         // 路线图 T17：固定到上下文的文件排在最近文件之前，同一份预算；关掉“恢复最近文件”也照样重读固定的文件
         List<String> pinnedFiles = new ArrayList<String>();
@@ -167,6 +168,7 @@ final class CompactionService {
                 host.ui().onWarning("上下文达到本地稳定性软阈值，正在自动压缩（" + beforeTokens + "/"
                         + host.contextManager().autoCompressAtTokens() + " token；当前安全窗口 " + host.contextManager().maxTokens() + "）");
                 List<Message> compacted;
+                int memoryReuseCutoff=0;
                 // §5.7 会话记忆辅助压缩（compact.sessionMemory.enabled 默认 false）：
                 // 三条件复用缓存（覆盖范围/来源哈希/任务锚点）——缓存摘要替换被压缩前缀，
                 // 保留最近上下文尾窗；否则回退完整压缩
@@ -174,16 +176,21 @@ final class CompactionService {
                     com.minion.core.context.SessionMemoryCompact memory =
                             new com.minion.core.context.SessionMemoryCompact(host.workspace().workDir());
                     com.minion.core.context.SessionMemoryCompact.Cached cached = memory.load();
-                    if (memory.reusable(cached, host.session(), beforeMessages.size())) {
+                    int keep=host.contextManager()==null?10:host.contextManager().keepRecentWindow();
+                    com.minion.core.context.SessionMemoryCompact.Tail tail=
+                            com.minion.core.context.SessionMemoryCompact.safeTail(beforeMessages,keep);
+                    int compactedCount=tail.keepFrom;
+                    if (compactedCount>0&&memory.reusable(cached, host.session(), compactedCount,beforeMessages)) {
+                        memoryReuseCutoff=compactedCount;
                         compacted = new ArrayList<Message>();
+                        for(Message system:beforeMessages)if(system.role==Message.Role.SYSTEM)compacted.add(system);
                         Message memorySummary = Message.taskControl(cached.summary);
                         memorySummary.summary = true;   // 摘要消息不再参与后续压缩
                         compacted.add(memorySummary);
-                        int keepFrom = Math.max(0, beforeMessages.size()
-                                - (host.contextManager() == null ? 10 : host.contextManager().keepRecentWindow()));
-                        compacted.addAll(beforeMessages.subList(keepFrom, beforeMessages.size()));
+                        for(Message tailMessage:tail.messages)
+                            if(tailMessage.role!=Message.Role.SYSTEM)compacted.add(tailMessage);
                         DiagnosticLog.info("session-memory", "复用缓存记忆（覆盖 "
-                                + cached.coversMessages + " 条，保留尾窗 " + (beforeMessages.size() - keepFrom) + " 条）");
+                                + cached.coversMessages + " 条，保留尾窗 " + (beforeMessages.size()-compactedCount) + " 条）");
                     } else {
                         compacted = null;   // 走完整压缩
                     }
@@ -191,12 +198,15 @@ final class CompactionService {
                     compacted = null;
                 }
                 if (compacted == null) compacted = compressSnapshot(beforeMessages,false);
-                CompactionTicket ticket=compactionTicket.get();   // 复用会话记忆缓存时没有经 compressSnapshot，票为空
+                if(compactionTicket.get()==null)compactionTicket.set(new CompactionTicket(host,beforeMessages));
+                CompactionTicket ticket=compactionTicket.get();
                 if(ticket!=null&&!ticket.current(host)){return true;}
                 int afterTokens = host.contextManager().estimate(compacted);
                 if (afterTokens >= host.contextManager().autoCompressAtTokens() && afterTokens >= beforeTokens) {
                     // Recent chains alone can exceed the practical limit; try a smaller
                     // recovery keep-window before sending another very large prompt.
+                    memoryReuseCutoff=0;
+                    compactionTicket.remove();
                     compacted = compressSnapshot(beforeMessages,true);
                     afterTokens = host.contextManager().estimate(compacted);
                 }
@@ -208,6 +218,24 @@ final class CompactionService {
                     int pct = (int) (afterTokens * 100
                             / host.contextManager().maxTokens());
                     host.pushContextStats(); // 压缩完成：进度圈回落
+                    if(host.sessionMemoryCompactEnabled())try{
+                        int cutoff=memoryReuseCutoff>0?memoryReuseCutoff:host.contextManager().lastCompressedPrefixCount();
+                        if(cutoff<=0){
+                            int keep=host.contextManager().keepRecentWindow();
+                            cutoff=com.minion.core.context.SessionMemoryCompact.safeTail(beforeMessages,keep).keepFrom;
+                        }
+                        StringBuilder summary=new StringBuilder();
+                        for(Message message:compacted){
+                            if(!message.summary)continue;
+                            if(summary.length()>0)summary.append('\n');
+                            summary.append(message.content==null?"":message.content);
+                            if(summary.length()>=12000)break;
+                        }
+                        if(summary.length()>0)new com.minion.core.context.SessionMemoryCompact(
+                                host.workspace().workDir()).store(summary.toString(),
+                                com.minion.core.context.SessionMemoryCompact.hashOf(beforeMessages,cutoff),
+                                cutoff,host.session().taskState.objective,host.session().id);
+                    }catch(RuntimeException ignored){ }
                 } else {
                     DiagnosticLog.info("context-compact","task="+host.session().taskState.id
                             +" accepted=false beforeTokens="+beforeTokens+" afterTokens="+afterTokens);

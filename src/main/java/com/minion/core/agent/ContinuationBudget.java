@@ -47,7 +47,7 @@ public final class ContinuationBudget {
     public synchronized boolean permits(int windows) {
         return ledgerError == null && windows < (windowLimit == null ? MAX_WINDOWS : windowLimit)
                 && (tokenLimit == null || observedTokens() < tokenLimit)
-                && (windows < MAX_IDLE_WINDOWS || evidenceVersion > continuedVersion);
+                && (idleWindows < MAX_IDLE_WINDOWS || evidenceVersion > continuedVersion);
     }
     public synchronized void continued() {
         idleWindows = evidenceVersion > continuedVersion ? 0 : idleWindows + 1;

@@ -28,18 +28,18 @@ public class AgentHttpActionRecoveryV27Test {
         try {
             StopReviewDispatcher dispatcher=new StopReviewDispatcher();server.setDispatcher(dispatcher);
             dispatcher.enqueue(tool("scan"));dispatcher.enqueue(text("我先检查实际数据。"));
-            // 主流对齐第二轮补丁：有工具回执的计划措辞不再拦截——模型 stop 即回合结束
+            dispatcher.enqueue(tool("compare"));dispatcher.enqueue(text("实际数据已核对并交付。"+AgentLoop.TASK_COMPLETE_MARKER));
             loop.runUserTurn("检查实际数据并汇报");assertTrue(loop.lastTurnSucceeded());
-            assertEquals(2,server.getRequestCount());
+            assertEquals(4,server.getRequestCount());
             List<JsonObject> requests=new ArrayList<JsonObject>();
-                for(int i=0;i<2;i++) {
+                for(int i=0;i<4;i++) {
                 RecordedRequest r=server.takeRequest(2,TimeUnit.SECONDS);assertNotNull(r);
                 JsonObject body=JsonParser.parseString(r.getBody().readUtf8()).getAsJsonObject();
                 if(body.get("stream").getAsBoolean())requests.add(body);
             }
-            assertEquals(2,requests.size());
+            assertEquals(4,requests.size());
             assertFalse(requests.get(0).has("tool_choice"));
-            assertEquals(1,loop.messages().stream().filter(m -> m.role==Message.Role.TOOL).count());
+            assertEquals(2,loop.messages().stream().filter(m -> m.role==Message.Role.TOOL).count());
             assertEquals(900000,loop.contextManager().maxTokens());
         } finally {loop.shutdown();client.close();server.shutdown();}
     }

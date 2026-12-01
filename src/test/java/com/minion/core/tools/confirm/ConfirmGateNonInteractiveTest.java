@@ -64,6 +64,17 @@ public class ConfirmGateNonInteractiveTest {
         assertTrue("作用域内不得调用 ui", ui.asked.isEmpty());
     }
 
+    @Test public void workspaceWriteChildDoesNotFallBackToMainWorkspaceRoot() {
+        FakeConfirmUi ui = new FakeConfirmUi(ConfirmUi.Decision.APPROVE);
+        ConfirmGate g = gate(ui);
+        g.setWorkspaceRoot(tmp.getRoot().toPath());
+        assertTrue(g.setSessionPermissionMode("workspace-write"));
+        Boolean allowed = ConfirmGate.nonInteractiveWithin(null,
+                () -> g.check(writeTool(), args("{\"path\":\"a.txt\"}")));
+        assertFalse("非隔离子 Agent 不得继承主工作区 acceptEdits 放行", allowed);
+        assertTrue("拒绝必须在 UI 之外完成", ui.asked.isEmpty());
+    }
+
     @Test public void outsideScope_foregroundBehaviorUnchanged() {
         FakeConfirmUi ui = new FakeConfirmUi(ConfirmUi.Decision.APPROVE);
         ConfirmGate g = gate(ui);
@@ -121,6 +132,19 @@ public class ConfirmGateNonInteractiveTest {
         ConfirmGate g = gate(ui);
         assertTrue("规则放行不受非交互作用域影响（只豁免交互，不收紧裁决）",
                 ConfirmGate.nonInteractive(() -> g.check(writeTool(), args("{\"path\":\"a.txt\"}"))));
+        assertTrue(ui.asked.isEmpty());
+    }
+
+    @Test public void executionRootDoesNotDisableSensitivePathChecksInsideIt() throws Exception {
+        Path isolated=tmp.newFolder("isolated-root").toPath();
+        Path settings=isolated.resolve(".minion").resolve("settings.json");
+        Files.createDirectories(settings.getParent());
+        Files.write(settings,"{}".getBytes(StandardCharsets.UTF_8));
+        FakeConfirmUi ui=new FakeConfirmUi(ConfirmUi.Decision.APPROVE);
+        ConfirmGate g=gate(ui);
+        assertFalse("隔离执行根内部 .minion 仍是敏感路径",
+                ConfirmGate.nonInteractiveWithin(isolated,
+                        ()->g.check(readTool(),args("{\"path\":\""+settings.toString().replace("\\","\\\\")+"\"}"))));
         assertTrue(ui.asked.isEmpty());
     }
 

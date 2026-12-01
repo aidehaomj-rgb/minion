@@ -192,7 +192,7 @@ public final class StopGate {
             next.append("；若对应步骤实际已完成，请调用 TaskUpdate 或 AgentControl(action=step_change,stepAction=complete) 绑定已有成功回执收尾");
         }
         if(reason.contains("子Agent尚未核对或仍在运行/失败")) {
-            next.append("；若子Agent已返回或失败已由主Agent接管，请调 AgentControl(action=review,childId=...,note=...)；若需放弃停滞中的子任务，请调 AgentControl(action=child_cancel,childId=...,note=...)");
+            next.append("；若子Agent已返回或失败已由主Agent接管，请调 AgentControl(action=review,childId=...,note=...)；若需放弃停滞中的子任务，请调 AgentControl(action=child_cancel,childId=...,note=...)；已失败/超时的协调记录用 child_dismiss(stepId,attempt,note) 明确放弃");
         }
         d.nextStep=next.toString();
         return d;

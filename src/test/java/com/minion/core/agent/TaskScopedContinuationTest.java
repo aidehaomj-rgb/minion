@@ -99,9 +99,11 @@ public class TaskScopedContinuationTest {
         ContextManager cm=new ContextManager(1000000,.9,0,model,0);AgentLoop loop=loop(s,model,cm);
         try {
             loop.compactNow();loop.runUserTurn("继续执行");
-            List<Message> request=model.requests.get(0).messages;Message last=request.get(request.size()-1);
-            assertTrue(last.content.startsWith("[系统压缩续接"));assertTrue(last.content.contains("改为只核对B表，A表停止"));
-            assertFalse(last.content.contains("继续A表第20行"));assertFalse(last.userAuthored);
+            List<Message> request=model.requests.get(0).messages;
+            Message handoff=request.stream().filter(m->m.content!=null&&m.content.contains("[系统压缩续接"))
+                    .findFirst().orElseThrow(AssertionError::new);
+            assertTrue(handoff.content.contains("改为只核对B表，A表停止"));
+            assertFalse(handoff.content,handoff.content.contains("继续A表第20行"));
             assertFalse(s.messages.stream().anyMatch(m->m.content!=null&&m.content.startsWith("[系统压缩续接")));
             assertEquals(150000,cm.autoCompressAtTokens());
         } finally {loop.shutdown();}
@@ -240,8 +242,9 @@ public class TaskScopedContinuationTest {
             assertTrue(loop.lastTurnSucceeded());assertEquals(task,s.taskState.id);
             assertEquals("压缩后应直接产生第二次模型请求，无需人工继续",2,model.requests.size());
             assertEquals("压缩本身不得发起额外原文检索",1,store.queries.size());
-            Message handoff=model.requests.get(1).messages.get(model.requests.get(1).messages.size()-1);
-            assertTrue(handoff.content.startsWith("[系统压缩续接"));
+            Message handoff=model.requests.get(1).messages.stream()
+                    .filter(m->m.content!=null&&m.content.contains("[系统压缩续接"))
+                    .findFirst().orElseThrow(AssertionError::new);
             assertTrue(handoff.content.contains("阶段回执编号ABCDEFG"));
             assertTrue(handoff.content.contains("[x] 阶段一"));
             assertEquals(1,s.messages.stream().filter(m->m.userAuthored).count());
@@ -269,7 +272,7 @@ public class TaskScopedContinuationTest {
             loop.runUserTurn("继续执行");
             assertTrue("有界多查询可以包含当前步骤，但最后一次召回必须响应新纠正",store.queries.size()>=2&&store.queries.size()<=6);
             assertEquals("改为只核对B表，A表停止",store.queries.get(store.queries.size()-1));
-            assertTrue(model.requests.get(1).messages.stream().anyMatch(m->m.origin==Message.Origin.TASK_CONTROL
+            assertTrue(model.requests.get(1).messages.stream().anyMatch(m->m.content!=null
                     &&m.content.contains("改为只核对B表，A表停止")&&!m.content.contains("下一步: 继续A表剩余行")));
             assertNull(s.taskState.currentNextStep());
             assertFalse(model.requests.get(1).messages.get(0).content.contains("继续A表剩余行"));

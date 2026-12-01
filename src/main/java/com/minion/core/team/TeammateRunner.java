@@ -143,36 +143,35 @@ public final class TeammateRunner {
 
     /** teammate 线程主循环：轮询邮箱消费消息 → 跑一轮 AgentLoop → 写回执 */
     private void runTeammate(String team, Teammate self) {
-        String cursorId = null;
         while (self.running.get()) {
             try {
                 List<TeamMailbox.Message> incoming = self.mailbox.receive(self.name);
                 if (!incoming.isEmpty()) {
                     for (TeamMailbox.Message msg : incoming) {
+                        if(!self.running.get())break;
                         if ("shutdown_request".equals(msg.type)) {
                             self.status = "shutting-down";
                             self.running.set(false);
+                            self.mailbox.ack(self.name, msg.messageId);
                             break;
                         }
-                        // 正常消息 → 跑一轮
-                        self.status = "working";
-                        String reply = executeOneTurn(team, self, msg.from, msg.text);
-                        self.mailbox.send(self.name, msg.from, "text", reply);
-                        cursorId = msg.messageId;
-                        self.status = "idle";
-                        // §4.7 二期通知：TeammateIdle（成员回闲，可派新任务）
                         try {
-                            com.minion.core.agent.AgentLoop loop = self.lastLoop.get();
-                            if (loop != null && loop.ccHookSystem().enabled()
-                                    && loop.ccHookSystem().matches(com.minion.core.hooks.HookSystem.TEAMMATE_IDLE, "")) {
-                                com.google.gson.JsonObject p = new com.google.gson.JsonObject();
-                                p.addProperty("team", team);
-                                p.addProperty("teammate", self.name);
-                                loop.ccHookSystem().run(com.minion.core.hooks.HookSystem.TEAMMATE_IDLE, "", p);
-                            }
-                        } catch (Exception notifyIgnored) { }
+                            // 正常消息 → 跑一轮
+                            self.status = "working";
+                            String reply = executeOneTurn(team, self, msg.from, msg.text);
+                            self.mailbox.send(self.name, msg.from, "text", reply);
+                            self.status = "idle";
+                        } catch (Exception messageFailure) {
+                            // 单条毒丸消息不能永久重放：记录失败并确认跳过，lead 可重新派发。
+                            self.status = "error";
+                            eventLog.add("message-failed: " + team + ":" + self.name
+                                    + " id=" + msg.messageId + " cause=" + messageFailure.getMessage());
+                            DiagnosticLog.warn("teammate", self.name + " 消息处理失败，已跳过: "
+                                    + messageFailure.getMessage());
+                        } finally {
+                            self.mailbox.ack(self.name, msg.messageId);
+                        }
                     }
-                    if (cursorId != null) self.mailbox.ack(self.name, cursorId);
                 }
                 synchronized (wakeLock) {
                     if (self.running.get()) wakeLock.wait(2000); // condition wake; 2s cross-process fallback
@@ -192,11 +191,13 @@ public final class TeammateRunner {
     /** 单轮执行：构造独立 AgentLoop（受限工具集）跑一次 prompt */
     private String executeOneTurn(String team, Teammate self, String from, String prompt) {
         final String name = self.name;
+        LlmClient llm=null;
+        com.minion.core.agent.AgentLoop loop=null;
         try {
             Workspace workspace = new Workspace(workDir);
             ModelConfig mc=modelSupplier==null?legacyModel():modelSupplier.get();
             if(mc==null)return "执行失败: 没有可用模型配置";
-            LlmClient llm=clientFactory==null?new DeepSeekClient(
+            llm=clientFactory==null?new DeepSeekClient(
                     mc.url,mc.apiKey,mc.modelName,mc.thinking,mc.reasoningEffort,
                     mc.provider,mc.maxOutputTokens,mc.sessionId):clientFactory.apply(mc);
             ToolRegistry registry = new ToolRegistry();
@@ -209,9 +210,11 @@ public final class TeammateRunner {
                     });
             Session session = Session.create(workDir, mc.modelName);
             session.modelDisplayName = mc.displayName;
-            com.minion.core.agent.AgentLoop loop = new com.minion.core.agent.AgentLoop(
+            loop = new com.minion.core.agent.AgentLoop(
                     llm, registry, new SystemPromptBuilder(workDir + "/project.md"),
                     gate, new com.minion.core.cli.HeadlessUi(null, session.id), null, workspace, session);
+            loop.disableInteractiveQuestions(
+                    "团队后台成员无人值守，必须使用现有资料继续；缺少信息时在回复中明确列出并交回 lead");
             // §10.9 持续信任：仅续用已批准 Hook 指纹（无弹窗；新/变化项在 teammate 内保持禁用）
             if (Boolean.parseBoolean(config.get("trust.store.v2", "true"))) {
                 loop.ccHookSystem().attachTrustStore(
@@ -220,12 +223,8 @@ public final class TeammateRunner {
             }
             loop.roundLimit = 50;
             self.lastLoop.set(loop);   // §4.7 TeammateIdle 通知借用
-            try {
-                loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
-                        +"\n来自 "+from+" 的任务:\n"+prompt);
-            } finally {
-                llm.close();
-            }
+            loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
+                    +"\n来自 "+from+" 的任务:\n"+prompt);
             boolean ok = loop.lastTurnSucceeded();
             // 取最后 assistant 消息
             for (int i = session.messages.size() - 1; i >= 0; i--) {
@@ -237,7 +236,23 @@ public final class TeammateRunner {
             return ok ? "（完成，无文本输出）" : "（执行失败）";
         } catch (Exception e) {
             return "执行异常: " + e.getMessage();
+        } finally {
+            notifyIdle(team,self,loop);
+            self.lastLoop.compareAndSet(loop,null);
+            if(loop!=null)try{loop.shutdown();}catch(Exception ignored){ }
+            if(llm!=null)try{llm.close();}catch(Exception ignored){ }
         }
+    }
+
+    /** Fire while the turn's AgentLoop is still alive; the holder is cleared immediately after. */
+    private void notifyIdle(String team,Teammate self,com.minion.core.agent.AgentLoop loop){
+        if(loop==null||!loop.ccHookSystem().enabled()
+                ||!loop.ccHookSystem().matches(com.minion.core.hooks.HookSystem.TEAMMATE_IDLE,""))return;
+        try{
+            com.google.gson.JsonObject payload=new com.google.gson.JsonObject();
+            payload.addProperty("team",team);payload.addProperty("teammate",self.name);
+            loop.ccHookSystem().run(com.minion.core.hooks.HookSystem.TEAMMATE_IDLE,"",payload);
+        }catch(Exception notifyIgnored){ }
     }
 
     private ModelConfig legacyModel() {

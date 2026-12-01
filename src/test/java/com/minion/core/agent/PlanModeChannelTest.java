@@ -122,7 +122,8 @@ public class PlanModeChannelTest {
         assertFalse(exitResult.content, exitResult.content.contains("只读回合"));
         assertTrue(exitResult.content, exitResult.content.contains("计划如下"));
         // 系统提示里给出了计划文件路径，模型才知道往哪写
-        assertTrue(llm.requests.get(0).messages.get(0).content.contains("本会话的计划文件：" + plan));
+        assertTrue(llm.requests.get(0).messages.stream().anyMatch(m->m.content!=null
+                &&m.content.contains("本会话的计划文件：" + plan)));
     }
 
     @Test public void aPlanTurnStillRefusesEveryOtherWrite() throws Exception {

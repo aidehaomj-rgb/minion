@@ -18,6 +18,9 @@ public class TurnSemanticsTest {
         assertTrue(TurnSemantics.transientFailure(LlmException.of(429,"busy")));
         assertTrue(TurnSemantics.transientFailure(LlmException.of(500,"busy")));
         assertTrue(TurnSemantics.transientFailure(LlmException.of(502,"busy")));
+        assertTrue(TurnSemantics.transientFailure(LlmException.of(503,"busy")));
+        assertTrue(TurnSemantics.transientFailure(LlmException.of(504,"gateway timeout")));
+        assertTrue(TurnSemantics.transientFailure(LlmException.of(408,"request timeout")));
         assertTrue(TurnSemantics.transientFailure(new LlmException(LlmException.Type.NETWORK,"reset",true)));
     }
 }

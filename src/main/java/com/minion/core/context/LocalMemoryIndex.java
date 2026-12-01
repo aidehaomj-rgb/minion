@@ -98,11 +98,14 @@ public final class LocalMemoryIndex<T> {
         for (Map.Entry<String, Double> scored : scores.entrySet()) {
             Document<T> doc = documents.get(scored.getKey());
             String body = normalize(doc.text);
-            if (!numericUnitsMatch(exact, body)) continue;
             boolean literal = body.contains(exact);
             int units = matched.getOrDefault(scored.getKey(), 0);
             if (!literal && (units == 0 || (terms.size() > 4 && units < 2))) continue;
-            out.add(new Match<T>(doc.value, scored.getValue() + (literal ? 4.0 : 0.0), literal));
+            if (hasNumericQuery(exact) && !sharesNumericUnit(exact, body)) continue;
+            double numericBoost=numericBoost(exact,body);
+            double finalScore=scored.getValue()+(literal?4.0:0.0)+numericBoost;
+            if(finalScore<=0)continue;
+            out.add(new Match<T>(doc.value,finalScore,literal));
         }
         out.sort(Comparator.comparingDouble((Match<T> h) -> h.score).reversed());
         return out;
@@ -117,11 +120,28 @@ public final class LocalMemoryIndex<T> {
     }
 
     private static final Pattern NUMBERS = Pattern.compile("[0-9]+");
-    private static boolean numericUnitsMatch(String query, String body) {
+    private static double numericBoost(String query, String body) {
+        double boost=0;
         Matcher numbers = NUMBERS.matcher(query);
-        while (numbers.find())
-            if (!Pattern.compile("(?<![0-9])" + numbers.group() + "(?![0-9])").matcher(body).find()) return false;
-        return true;
+        while (numbers.find()) {
+            String number=numbers.group();
+            if (Pattern.compile("(?<![0-9])" + number + "(?![0-9])").matcher(body).find()) boost+=0.8;
+            else boost-=0.15;
+        }
+        return boost;
+    }
+
+    private static boolean hasNumericQuery(String query){
+        return NUMBERS.matcher(query==null?"":query).find();
+    }
+
+    private static boolean sharesNumericUnit(String query,String body){
+        Matcher numbers=NUMBERS.matcher(query==null?"":query);
+        while(numbers.find()){
+            String number=numbers.group();
+            if(Pattern.compile("(?<![0-9])"+number+"(?![0-9])").matcher(body==null?"":body).find())return true;
+        }
+        return false;
     }
 
     private static Map<String, Integer> frequencies(String text) {

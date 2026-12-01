@@ -1,0 +1,169 @@
+package com.minion.gui;
+
+import com.minion.core.agent.TaskState;
+import com.minion.gui.session.SessionHandle;
+import com.minion.gui.session.SessionManager;
+import javafx.application.Platform;
+import javafx.collections.FXCollections;
+import javafx.geometry.Pos;
+import javafx.scene.control.*;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
+import javafx.scene.layout.*;
+import javafx.stage.Stage;
+
+import java.util.*;
+
+/** Background jobs and child-agent control snapshot for the right workspace. */
+final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
+    private final ListView<Row> agents=new ListView<Row>();
+    private final TextArea output=new TextArea();
+    private final Label status=new Label();
+    private final javafx.animation.Timeline timer;
+    private final SessionManager manager;
+    private final Stage stage;
+    private SessionHandle handle;
+    private volatile long generation;
+    private volatile boolean closed;
+    private final java.util.concurrent.atomic.AtomicBoolean refreshing=new java.util.concurrent.atomic.AtomicBoolean();
+
+    WorkspaceRuntimePane(Stage stage,SessionManager manager){
+        this.stage=stage;this.manager=manager;
+        getStyleClass().add("workspace-runtime");
+        Button refresh=new Button("刷新");
+        refresh.setOnAction(e->refresh());
+        Button stop=new Button("停止所选");
+        stop.disableProperty().bind(agents.getSelectionModel().selectedItemProperty().isNull());
+        stop.setOnAction(e->stopSelected());
+        Button copy=new Button("复制");
+        copy.setOnAction(e->copyOutput());
+        Button dashboard=new Button("打开任务面板");
+        dashboard.setOnAction(e->{if(handle!=null)new TaskDashboard(stage,manager,handle).show();});
+        status.getStyleClass().add("artifact-meta");
+        Region spacer=new Region();HBox.setHgrow(spacer,Priority.ALWAYS);
+        HBox tools=new HBox(8,new Label("运行与子 Agent"),status,spacer,refresh,stop,copy,dashboard);
+        tools.setAlignment(Pos.CENTER_LEFT);setTop(tools);
+        agents.getSelectionModel().selectedItemProperty().addListener((o,a,b)->show(b));
+        agents.setCellFactory(v->new ListCell<Row>(){
+            @Override protected void updateItem(Row row,boolean empty){
+                super.updateItem(row,empty);
+                setText(empty||row==null?null:row.label);
+            }
+        });
+        output.setEditable(false);output.setWrapText(false);
+        SplitPane split=new SplitPane(agents,output);split.setDividerPositions(.35);
+        setCenter(split);
+        timer=new javafx.animation.Timeline(new javafx.animation.KeyFrame(
+                javafx.util.Duration.seconds(3),e->{
+                    if(isVisible()&&getScene()!=null&&getScene().getWindow()!=null
+                            &&getScene().getWindow().isShowing())refresh();
+                }));
+        timer.setCycleCount(javafx.animation.Animation.INDEFINITE);timer.play();
+    }
+
+    void setSession(SessionHandle handle){
+        this.handle=handle;
+        agents.getItems().clear();
+        output.clear();
+        refresh();
+    }
+
+    private void refresh(){
+        SessionHandle current=handle;
+        if(closed||current==null||current.loop==null||current.session==null){
+            agents.setItems(FXCollections.observableArrayList());
+            output.clear();
+            status.setText("无活动会话");
+            return;
+        }
+        if(!refreshing.compareAndSet(false,true))return;
+        final long ticket=++generation;
+        status.setText("正在刷新…");
+        manager.background(()->{
+            List<Row> rows=new ArrayList<Row>();
+            try{
+                synchronized(current.session.taskState){
+                    for(TaskState.Child child:current.session.taskState.childSnapshot())
+                        rows.add(Row.child(child));
+                }
+                com.minion.core.agent.RuntimeJobRegistry registry=manager.backgroundRegistryOf(current.session.id);
+                if(registry!=null)for(com.minion.core.agent.RuntimeJobRegistry.JobRecord job:registry.list())
+                    rows.add(Row.job(job));
+            }catch(Exception ignored){ }
+            final List<Row> ready=rows;
+            Platform.runLater(()->{
+                refreshing.set(false);
+                if(closed||handle!=current||ticket!=generation)return;
+                Row selected=agents.getSelectionModel().getSelectedItem();
+                agents.setItems(FXCollections.observableArrayList(ready));
+                selectById(selected==null?null:selected.id);
+                status.setText(ready.isEmpty()?"当前没有后台任务":ready.size()+" 项");
+            });
+        });
+    }
+
+    private void selectById(String id){
+        if(id==null)return;
+        for(int i=0;i<agents.getItems().size();i++)
+            if(id.equals(agents.getItems().get(i).id)){agents.getSelectionModel().select(i);return;}
+    }
+
+    private void show(Row row){
+        if(row==null||handle==null){output.clear();return;}
+        output.setText(row.detail);
+    }
+
+    private void stopSelected(){
+        Row row=agents.getSelectionModel().getSelectedItem();
+        SessionHandle current=handle;
+        if(row==null||current==null)return;
+        status.setText("正在停止 "+shortId(row.id)+"…");
+        manager.background(()->{
+            String result=row.type==Type.CHILD
+                    ?manager.controlSubAgent(current,row.id,"stop")
+                    :manager.stopBackgroundTask(current.id,row.id);
+            Platform.runLater(()->{
+                if(closed||handle!=current)return;
+                output.setText(result==null?"已请求停止":result);
+                status.setText(result==null?"已请求停止":result);
+            });
+        });
+    }
+
+    private void copyOutput(){
+        ClipboardContent content=new ClipboardContent();
+        content.putString(output.getText()==null?"":output.getText());
+        Clipboard.getSystemClipboard().setContent(content);
+        status.setText("已复制运行信息");
+    }
+
+    private static String safe(String value){return value==null?"":value;}
+    private static String shortId(String value){return value==null?"":value.substring(0,Math.min(8,value.length()));}
+    @Override public void close(){closed=true;generation++;timer.stop();agents.getItems().clear();}
+
+    private enum Type{CHILD,JOB}
+    private static final class Row{
+        final Type type;final String id;final String status;final String label;final String detail;
+        Row(Type type,String id,String status,String label,String detail){
+            this.type=type;this.id=id;this.status=status;this.label=label;this.detail=detail;
+        }
+        static Row child(TaskState.Child child){
+            String id=safe(child.id);
+            String label=shortId(id)+"  [子Agent "+safe(child.status)+"]  "+(child.assignment==null?"":child.assignment);
+            String detail="类型: 子 Agent\nID: "+id+"\n状态: "+safe(child.status)
+                    +"\n模式: "+safe(child.mode)+"\n模型: "+safe(child.model)
+                    +"\n结果:\n"+safe(child.result)+"\n记录: "+safe(child.transcript);
+            return new Row(Type.CHILD,id,child.status,label,detail);
+        }
+        static Row job(com.minion.core.agent.RuntimeJobRegistry.JobRecord job){
+            String id=safe(job.jobId);
+            String jobStatus=job.status==null?"unknown":job.status.name().toLowerCase(Locale.ROOT);
+            String label=shortId(id)+"  [后台 "+jobStatus+"]  "+safe(job.description);
+            String detail="类型: 后台作业\nID: "+id+"\n状态: "+jobStatus
+                    +"\n种类: "+safe(job.kind)+"\n说明: "+safe(job.description)
+                    +"\n详情: "+safe(job.detail)+"\n结果: "+safe(job.resultPath)
+                    +"\n取消: "+(job.cancelRequested?"已请求 "+(job.cancelReason==null?"":job.cancelReason):"否");
+            return new Row(Type.JOB,id,jobStatus,label,detail);
+        }
+    }
+}

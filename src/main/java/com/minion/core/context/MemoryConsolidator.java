@@ -31,12 +31,14 @@ public final class MemoryConsolidator {
 
     private final Path memoryDir;
     private final Path lockFile;
+    private final Path projectRoot;
     private final String currentSessionId;
     private final int minHours;
     private volatile long lastScanAttempt;
 
     public MemoryConsolidator(Path projectRoot, String currentSessionId, int minHours) {
-        this.memoryDir = projectRoot.resolve("memory");
+        this.projectRoot=projectRoot.toAbsolutePath().normalize();
+        this.memoryDir = projectRoot.resolve(".minion").resolve("memory");
         this.lockFile = projectRoot.resolve(".minion").resolve(".consolidate-lock");
         this.currentSessionId = currentSessionId;
         this.minHours = Math.max(1, minHours);
@@ -140,46 +142,35 @@ public final class MemoryConsolidator {
         }
     }
 
-    /** 受限整理（同进程版：只读+写记忆目录）：合并重复描述、删除空文件、重建 MEMORY.md 索引 */
+    /** Read-only over source memories; only the derived MEMORY.md projection is rewritten. */
     void consolidate() throws IOException {
-        if (!Files.isDirectory(memoryDir)) return;
+        Files.createDirectories(memoryDir);
         List<String> indexLines = new ArrayList<String>();
-        java.util.Map<String, String> byDescription = new java.util.LinkedHashMap<String, String>();
-        try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(memoryDir, "*.md")) {
-            for (Path p : ds) {
-                if (p.getFileName().toString().equals("MEMORY.md")) continue;
-                String text = new String(Files.readAllBytes(p), StandardCharsets.UTF_8);
-                if (text.trim().isEmpty()) {
-                    Files.deleteIfExists(p);   // 删除已空条目
-                    continue;
-                }
-                String desc = firstDescription(text);
-                String key = desc.isEmpty() ? p.getFileName().toString() : desc;
-                String prev = byDescription.put(key, p.getFileName().toString());
-                if (prev != null) {
-                    // 重复描述：保留较早文件，较新的并入（正文追加防丢内容）
-                    Path keep = memoryDir.resolve(prev);
-                    Path drop = p;
-                    Files.write(keep, (new String(Files.readAllBytes(keep), StandardCharsets.UTF_8)
-                            + "\n\n---（合并自 " + drop.getFileName() + "）---\n"
-                            + text).getBytes(StandardCharsets.UTF_8));
-                    Files.deleteIfExists(drop);
-                }
-            }
+        for(ProjectMemoryStore.Entry entry:new ProjectMemoryStore(projectRoot).list()){
+            if(!entry.verified||entry.disabled||entry.candidate||entry.text==null
+                    ||entry.text.trim().isEmpty())continue;
+            String relative="";
+            try{
+                Path source=Paths.get(entry.location);
+                if(source.startsWith(projectRoot))
+                    relative=projectRoot.relativize(source).toString().replace('\\','/');
+            }catch(Exception ignored){ }
+            if(relative.isEmpty())relative=".minion/memory/entries/"+entry.id+".md";
+            String desc=firstDescription(entry.text);
+            indexLines.add(MemoryIndex.line(entry.type,relative,desc));
         }
-        for (java.util.Map.Entry<String, String> e : byDescription.entrySet())
-            indexLines.add(MemoryIndex.line("fact", "memory/" + e.getValue(), e.getKey()));
         StringBuilder warning = new StringBuilder();
         String index = MemoryIndex.render(indexLines, warning);
-        Files.write(memoryDir.resolve("MEMORY.md"), index.getBytes(StandardCharsets.UTF_8));
+        com.minion.core.tools.AtomicFiles.writeText(memoryDir.resolve("MEMORY.md"),index,StandardCharsets.UTF_8);
+        if(warning.length()>0)DiagnosticLog.warn("memory-dream",warning.toString());
     }
 
     private static String firstDescription(String text) {
-        for (String line : text.split("\n", 20)) {
-            String t = line.trim().toLowerCase(java.util.Locale.ROOT);
-            if (t.startsWith("description:")) return t.substring("description:".length()).trim();
+        for (String line : text.split("\n", 8)) {
+            String clean=line.replaceFirst("^#+\\s*","").trim();
+            if(!clean.isEmpty()&&!clean.startsWith("<!--"))return clean;
         }
-        return text.replaceAll("\\s+", " ").trim().substring(0, Math.min(60, text.length()));
+        return "";
     }
 
     private static boolean pidAlive(String pid) {

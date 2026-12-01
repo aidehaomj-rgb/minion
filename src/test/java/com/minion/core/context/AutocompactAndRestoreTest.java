@@ -96,10 +96,10 @@ public class AutocompactAndRestoreTest {
         assertTrue(CompactionRestore.restoreRecentFiles(store, null).isEmpty());
     }
 
-    /** 上限 5 个文件：第 6 个最近文件不注入 */
-    @Test public void capsAtFiveFiles() throws Exception {
+    /** 上限 8 个文件：与用户固定文件上限一致。 */
+    @Test public void capsAtEightFiles() throws Exception {
         ReadStateStore store = new ReadStateStore();
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 10; i++) {
             Path f = file("f" + i + ".txt", "内容" + i);
             store.record(ReadStateStore.keyOf(f), null, "h" + i, null, i, 0, 1, false, false);
             Thread.sleep(3);
@@ -107,8 +107,9 @@ public class AutocompactAndRestoreTest {
         List<Message> out = CompactionRestore.restoreRecentFiles(store, null);
         assertEquals(1, out.size());
         String text = out.get(0).content;
-        assertTrue(text.contains("f7.txt"));
-        assertTrue(text.contains("f3.txt"));
-        assertFalse(text.contains("f2.txt"));   // 第 6 个起跳过
+        assertTrue(text.contains("f9.txt"));
+        assertTrue(text.contains("f2.txt"));
+        assertFalse(text.contains("f1.txt"));
+        assertFalse(text.contains("f0.txt"));
     }
 }

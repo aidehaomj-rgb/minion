@@ -34,4 +34,24 @@ public class EvalCliTest {
 
         assertEquals(1, code);
     }
+
+    @Test public void caseLoadsPromptForEndToEndRun()throws Exception{
+        Path dir=tmp.newFolder("prompt-case").toPath();
+        Path file=Files.write(dir.resolve("case.yaml"),("id: runnable\n"
+                +"prompt: 读取并核对 fixture 中的文件\nassertions: []\n").getBytes(StandardCharsets.UTF_8));
+        EvalCase value=EvalCase.load(file);
+        assertEquals("runnable",value.id);
+        assertEquals("读取并核对 fixture 中的文件",value.prompt);
+    }
+
+    @Test public void runRejectsDotOrNestedFixtureIdsBeforeDeletingAnything()throws Exception{
+        Path suite=tmp.newFolder("unsafe-suite").toPath();
+        Files.write(suite.resolve("case.yaml"),("id: .\nprompt: unsafe\nassertions: []\n")
+                .getBytes(StandardCharsets.UTF_8));
+        Path out=tmp.newFolder("unsafe-out").toPath();
+        assertEquals(1,EvalCli.run(new String[]{"--suite",suite.toString(),"--run","--out",out.toString()}));
+        Files.write(suite.resolve("case.yaml"),("id: nested/case\nprompt: unsafe\nassertions: []\n")
+                .getBytes(StandardCharsets.UTF_8));
+        assertEquals(1,EvalCli.run(new String[]{"--suite",suite.toString(),"--run","--out",out.toString()}));
+    }
 }

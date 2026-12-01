@@ -352,6 +352,39 @@ public class BackgroundChildAgentTest {
         assertEquals("等待结束后相位应复位: " + r.phases, "null", r.phases.get(waiting + 1));
     }
 
+    @Test public void runningChildIsNotCancelledByAUserSupplement() throws Exception {
+        Rig r = newRig();
+        CountDownLatch release = new CountDownLatch(1);
+        r.child.blockUntil = release;
+        r.childReplies((id, script) -> script.addTurn("子任务已完成。" + AgentLoop.TASK_COMPLETE_MARKER));
+        r.dispatch("调研模块", ",\"mode\":\"explore\"");
+        r.main.text("已派发，等待子任务返回");
+        r.reviewAllPending();
+        r.main.text("已结合补充完成。" + AgentLoop.TASK_COMPLETE_MARKER);
+        Thread worker = new Thread(() -> r.loop.runUserTurn("调研"), "supplement-child-wait");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            long deadline = System.currentTimeMillis() + 5000;
+            while (r.child.requests.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(20);
+            assertEquals("子任务应已进入模型调用", 1, r.child.requests.get());
+            r.loop.offerSupplement("补充：完成后同时给出风险提示");
+            Thread.sleep(300);
+            assertTrue("主循环应继续等待正在运行的子任务", worker.isAlive());
+            assertEquals("补充输入不得取消在途子任务", "running", r.children().get(0).status);
+            release.countDown();
+            worker.join(10000);
+            assertFalse("等待子任务返回后应继续当前回合", worker.isAlive());
+            assertTrue("子任务结果应正常注入并被复核" + r.diagnose(),
+                    r.hasNotice("子任务已完成") && "reviewed".equals(r.children().get(0).status));
+            assertTrue("补充后的当前目标应正常收口", r.loop.lastTurnSucceeded());
+        } finally {
+            release.countDown();
+            r.loop.interrupt();
+            worker.join(5000);
+        }
+    }
+
     @Test public void backgroundConcurrencyIsClampedToTheSameRangeAsTheCoordinationQueue() {
         assertEquals(1, AgentLoop.backgroundConcurrency(0));
         assertEquals(1, AgentLoop.backgroundConcurrency(-3));

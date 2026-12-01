@@ -70,6 +70,14 @@ public final class ReliabilityService {
         step.argumentsHash=hash;step.startedAt=System.currentTimeMillis();step.state="started";step.mutation=mutation;
         write(root.resolve("steps").resolve(step.id+".json"),step);if(mutation)pendingMutations.put(pendingKey(step),step);return step;
     }
+
+    /** Validation-only commands are safe to rerun after a failure and must not latch uncertain. */
+    public static boolean repeatableValidation(String tool,JsonObject args) {
+        if (!"Build".equals(tool) || args == null || !args.has("action") || args.get("action").isJsonNull())
+            return false;
+        String action = args.get("action").getAsString().toLowerCase(Locale.ROOT);
+        return Arrays.asList("test", "build", "syntax_check", "format_check").contains(action);
+    }
     public synchronized void finish(Step step,ToolResult result)throws IOException {
         step.ok=result.ok;step.resultHash=StopGate.digest(result.output==null?"":result.output);step.endedAt=System.currentTimeMillis();
         step.state=result.ok||!step.mutation?"completed":result.noSideEffect?"failed_no_effect":"uncertain";

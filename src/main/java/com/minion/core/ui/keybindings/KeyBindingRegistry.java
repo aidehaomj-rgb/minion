@@ -40,6 +40,8 @@ public final class KeyBindingRegistry {
         m.put("scroll_bottom", "ctrl+end");
         m.put("copy_selection", "ctrl+shift+c");
         m.put("command_palette", "ctrl+k");                // 命令面板（路线图 T10）
+        m.put("quick_open", "ctrl+p");                     // 项目文件快速打开
+        m.put("chat_find", "ctrl+f");                       // 当前对话内查找
         m.put("global_search", "ctrl+shift+f");            // 跨项目会话全文搜索
         m.put("new_session", "ctrl+n");                    // 新建对话（选项目）
         return m;

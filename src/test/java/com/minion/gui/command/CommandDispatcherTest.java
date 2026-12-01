@@ -87,12 +87,14 @@ public class CommandDispatcherTest {
         assertTrue(dispatcher.dispatch(h,"/plan").contains("计划模式"));
         llm.addTurn("可评审计划");
         h.loop.runUserTurn("分析修改方案");
-        assertTrue(llm.lastRequestMessages.get(0).content.contains("当前回合模式：计划"));
+        assertTrue(llm.lastRequestMessages.stream().anyMatch(m->m.content!=null
+                &&m.content.contains("当前回合模式：计划")));
         assertEquals(ExecutionMode.PLAN,h.loop.currentExecutionMode());
         dispatcher.dispatch(h,"/normal");
         llm.addTurn("普通回答");
         h.loop.runUserTurn("解释一下");
-        assertTrue(llm.lastRequestMessages.get(0).content.contains("当前回合模式：普通"));
+        assertTrue(llm.lastRequestMessages.stream().anyMatch(m->m.content!=null
+                &&m.content.contains("当前回合模式：普通")));
         assertEquals(ExecutionMode.NORMAL,h.loop.currentExecutionMode());
     }
 

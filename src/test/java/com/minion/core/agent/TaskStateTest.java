@@ -85,6 +85,19 @@ public class TaskStateTest {
         state.begin("另外分析一个新文件",false);
         assertNotEquals(id,state.id);
     }
+    @Test public void recentCompletedTaskKeepsCorrectionAsOriginalTask() {
+        TaskState state=new TaskState();
+        state.begin("修改十个文件并运行测试",false);
+        String id=state.id;
+        state.finish(true);
+        state.begin("还有三个文件没改完，测试也没跑",false);
+        assertEquals(id,state.id);
+        assertEquals("修改十个文件并运行测试",state.objective);
+        assertTrue(state.guidance.contains("还有三个文件没改完，测试也没跑"));
+        state.finish(true);
+        state.begin("换一个项目做新任务",false);
+        assertNotEquals(id,state.id);
+    }
     @Test public void earlyUsefulCorrectionCanBeRecalledAfterManyLaterSupplements() {
         TaskState state=new TaskState();state.begin("生成Excel",false);
         state.addGuidance("编号列必须保持文本格式，不得转换成数值");

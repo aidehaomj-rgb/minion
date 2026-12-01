@@ -55,9 +55,10 @@ public class CompletionHeuristicBoundaryTest {
                     + "由于chunk有38个，逐个派发会很多轮。让我核对result_0后，考虑更高效但保持准确性的方式。"
                     + "实际上，让我继续分批派发。先核对第一个结果文件的真实落地，再继续。"
                     + "让我检查results目录及result_0.json内容。");
+            f.llm.addTurnWithTools(Collections.singletonList(exampleCall("compare")), null);
+            f.llm.addTurn("38块已核对并汇总交付。"+AgentLoop.TASK_COMPLETE_MARKER);
             f.loop.runUserTurn("核对38块并汇总");
-            // 主流对齐第二轮补丁：有工具回执的普通模式回合，计划性措辞不再拦截——模型 stop 即回合结束
-            assertEquals(2,f.llm.requests.size());
+            assertEquals(4,f.llm.requests.size());
             assertTrue(f.loop.lastTurnSucceeded());
             assertEquals("completed",f.loop.session().taskState.stopDecision.status);
         } finally {

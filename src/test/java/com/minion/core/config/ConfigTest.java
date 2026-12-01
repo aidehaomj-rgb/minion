@@ -26,6 +26,9 @@ public class ConfigTest {
     public void load_createsExternalFileWithDefaults() throws IOException {
         Config c = Config.load(tmp.getRoot().toPath(), TEST_DEFAULTS);
         assertFalse(c.confirmSkip());
+        assertFalse("instructions.enabled 默认保持关闭",c.instructionsEnabled());
+        assertEquals(100,c.childRoundLimit());
+        assertTrue(c.episodeMemoryEnabled());
         assertEquals("./skills", c.skillsDir());
         Path external = c.externalFile();
         assertTrue(Files.exists(external));

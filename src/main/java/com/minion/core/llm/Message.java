@@ -81,6 +81,18 @@ public class Message {
     public Boolean toolSucceeded;
     public long revision() { return taskRevision == null ? 0 : taskRevision; }
 
+    /** Shallow request-local copy: content/control may change without mutating durable history. */
+    public Message copyForRequest() {
+        Message copy = new Message();
+        copy.role=role;copy.content=content;copy.reasoningContent=reasoningContent;copy.toolCalls=toolCalls;
+        copy.toolCallId=toolCallId;copy.name=name;copy.summary=summary;copy.pinned=pinned;copy.images=images;
+        copy.supplement=supplement;copy.userAuthored=userAuthored;copy.toolImage=toolImage;
+        copy.replyToToolCallId=replyToToolCallId;copy.steeringId=steeringId;copy.ts=ts;copy.eventId=eventId;
+        copy.taskId=taskId;copy.taskRevision=taskRevision;copy.origin=origin;copy.sourceEventId=sourceEventId;
+        copy.skillName=skillName;copy.sourcePath=sourcePath;copy.sourceVersion=sourceVersion;copy.toolSucceeded=toolSucceeded;
+        return copy;
+    }
+
     /** 兼容旧会话没有 userAuthored 的记录，但排除系统续接/修复/检索及技能资料。 */
     public boolean isUserInstruction() {
         return role == Role.USER && !summary && !pinned && !toolImage

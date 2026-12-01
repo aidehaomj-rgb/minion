@@ -49,10 +49,12 @@ final class ReplyHeuristics {
         if (endsWithActionPlan(s)) return true;
         String lower = s.toLowerCase(java.util.Locale.ROOT);
         return lower.startsWith("我先") || lower.startsWith("先看")
+                || lower.startsWith("我继续") || lower.startsWith("好的，我继续") || lower.startsWith("好，我继续")
                 || lower.startsWith("接下来") || lower.startsWith("下一步")
                 || lower.startsWith("正在") || lower.startsWith("准备")
                 || lower.startsWith("好的，继续") || lower.startsWith("好，继续")
                 || lower.matches("^继续[。！!，, ]*.*(?:现在|接下来|下一步)(?:要|将|先|开始|继续|立即)?(?:补齐|检查|核对|验证|分析|处理|执行|生成|读取|查看).*")
+                || lower.matches("^(?:好的?，?)?我继续(?:要|将|先|开始|立即)?(?:补齐|检查|核对|验证|分析|处理|执行|生成|读取|查看).*")
                 || lower.matches("^(?:好的?，?继续[。！!，, ]*)?(?:现在|接下来|下一步)(?:要|将|先|开始|继续|立即)?(?:补齐|检查|核对|验证|分析|处理|执行|生成|读取|查看).*")
                 || lower.matches(".*(?:我(?:还)?需要先|我接下来(?:会|将)|随后我会|然后我会)(?:确认|检查|核对|验证|分析|处理|执行|生成|读取|查看|补充|继续).*")
                 || lower.matches("^(?:let me|i will|i'll|next,? i).*(?:check|verify|analy[sz]e|continue|run|read|inspect).*")
@@ -140,11 +142,25 @@ final class ReplyHeuristics {
     }
 
     static boolean hasConcreteHumanDependency(String text,String blocking) {
-        if(text==null)return false;
-        String s=text.trim();
-        if(blocking!=null&&!blocking.isEmpty() && s.matches("(?s).*(?:权限不足|没有权限|无法访问|未授权).*"))return true;
-        return s.matches("(?s).*(?:请(?:您|你)?(?:提供|上传|补充|选择|确认|授权)|麻烦(?:您|你)?(?:提供|上传|确认)|能否(?:提供|上传|确认|授权))[^。！？!?]{1,140}.*")
-                || s.matches("(?s).*(?:请问|能否|是否).{1,120}(?:资料|文件|路径|数据|权限|授权|方案|范围|选择)[^。！？!?]*[？?].*")
-                || s.matches("(?is).*(?:please (?:provide|upload|confirm|authorize)|could you (?:provide|upload|confirm|authorize)).*");
+        if(text==null||hasTaskCompleteMarker(text))return false;
+        String s=text.trim().replace('\r',' ').replace('\n',' ');
+        boolean hardContinuation=s.matches("(?s).*(?:才能继续|后再继续|否则(?:无法|不能)继续).*");
+        boolean explicitMissing=s.matches("(?s).*(?:缺少|缺失|尚未提供|需要(?:您|你)|等待(?:您|你|用户)).{0,160}"
+                + "(?:请(?:您|你)?(?:提供|上传|补充|选择|确认|授权)|麻烦(?:您|你)?(?:提供|上传|确认)|需要(?:您|你)).*");
+        if(explicitMissing)return true;
+        boolean explicitRequest=s.matches("(?s).*(?:请(?:您|你)?|需要(?:您|你))(?:提供|输入|填写|上传|发送|告知|确认|授权)"
+                + ".{0,120}(?:账号|密码|密钥|凭据|权限|文件|路径|链接|地址|确认|授权).*");
+        if(explicitRequest)return true;
+        if(!hardContinuation&&s.matches("(?s).*(?:请确认结果|已交付|已完成|已生成|如需|如有需要|如果有需要).*"))
+            return false;
+        if(blocking!=null&&!blocking.isEmpty()&&hardContinuation
+                &&s.matches("(?s).*(?:权限不足|没有权限|无法访问|未授权).*"))return true;
+        if(hardContinuation&&s.matches("(?s).*(?:请(?:您|你)?(?:提供|上传|补充|选择|确认|授权)|麻烦(?:您|你)?(?:提供|上传|确认)|能否(?:提供|上传|确认|授权)).*"))
+            return true;
+        if(hardContinuation&&s.matches("(?s).*(?:缺少|缺失|无法访问|找不到|尚未提供|需要(?:您|你)|等待(?:您|你|用户)).*"))
+            return true;
+        // A standalone explicit request for user material/authorization is a real block.
+        return s.matches("(?s).*(?:^|[。！？!?]\\s*)请(?:您|你)?(?:提供|上传|补充|选择|授权)[^。！？!?]{1,180}[。！？!?]?$")
+                || s.matches("(?is).*(?:waiting for your (?:input|confirmation|approval|permission)|need your (?:input|confirmation|approval|permission) to continue).*");
     }
 }

@@ -32,6 +32,9 @@ public final class TeamBoardView extends VBox {
     private final TextField input = new TextField();
     private final Label feedback = new Label();
     private final Timeline timer;
+    private final java.util.concurrent.atomic.AtomicBoolean refreshing =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile boolean disposed;
 
     public TeamBoardView(SessionManager manager, SessionHandle handle) {
         this.manager = manager;
@@ -113,32 +116,62 @@ public final class TeamBoardView extends VBox {
         final TeammateRunner runner = manager.teamRunner();
         final Path root = manager.teamsRoot();
         if (root == null || teamName.isEmpty()) return;
-        List<String> rows = new ArrayList<String>();
-        try {
-            TeamMailbox mailbox = new TeamMailbox(root, teamName);
-            Map<String, TeammateRunner.Teammate> active = runner == null
-                    ? Collections.<String, TeammateRunner.Teammate>emptyMap() : runner.active(teamName);
-            for (String member : mailbox.members()) {
-                TeammateRunner.Teammate state = active.get(member);
-                rows.add(member + "  ·  " + (state == null ? "未启动" : state.status()));
+        if (disposed || !refreshing.compareAndSet(false, true)) return;
+        boolean submitted = manager.background(() -> {
+            TeamSnapshot snapshot;
+            try {
+                List<String> rows = new ArrayList<String>();
+                TeamMailbox mailbox = new TeamMailbox(root, teamName);
+                Map<String, TeammateRunner.Teammate> active = runner == null
+                        ? Collections.<String, TeammateRunner.Teammate>emptyMap() : runner.active(teamName);
+                List<String> memberNames = mailbox.members();
+                for (String member : memberNames) {
+                    TeammateRunner.Teammate state = active.get(member);
+                    rows.add(member + "  ·  " + (state == null ? "未启动" : state.status()));
+                }
+                List<TeamMailbox.Message> all = new ArrayList<TeamMailbox.Message>();
+                for (String member : memberNames) all.addAll(mailbox.inboxSnapshot(member));
+                Collections.sort(all, (a, b) -> Long.compare(a.time, b.time));
+                int from = Math.max(0, all.size() - 80);
+                List<String> lines = new ArrayList<String>();
+                SimpleDateFormat format = new SimpleDateFormat("HH:mm:ss");
+                for (int i = from; i < all.size(); i++) {
+                    TeamMailbox.Message message = all.get(i);
+                    lines.add(format.format(new Date(message.time)) + "  " + message.from + " → "
+                            + message.to + "  " + message.type + ": " + message.text);
+                }
+                snapshot = new TeamSnapshot(rows, lines, null);
+            } catch (Exception failed) {
+                snapshot = new TeamSnapshot(Collections.<String>emptyList(),
+                        Collections.<String>emptyList(), failed.getMessage());
             }
-            members.setItems(FXCollections.observableArrayList(rows));
-            List<TeamMailbox.Message> all = new ArrayList<TeamMailbox.Message>();
-            for (String member : mailbox.members()) all.addAll(mailbox.inboxSnapshot(member));
-            Collections.sort(all, (a,b) -> Long.compare(a.time,b.time));
-            int from = Math.max(0, all.size() - 80);
-            List<String> lines = new ArrayList<String>();
-            SimpleDateFormat format = new SimpleDateFormat("HH:mm:ss");
-            for (int i = from; i < all.size(); i++) {
-                TeamMailbox.Message message = all.get(i);
-                lines.add(format.format(new Date(message.time)) + "  " + message.from + " → "
-                        + message.to + "  " + message.type + ": " + message.text);
-            }
-            messages.setItems(FXCollections.observableArrayList(lines));
-        } catch (Exception e) {
-            feedback.setText("团队读取失败: " + e.getMessage());
+            final TeamSnapshot ready = snapshot;
+            Platform.runLater(() -> {
+                refreshing.set(false);
+                if (disposed) return;
+                members.setItems(FXCollections.observableArrayList(ready.members));
+                messages.setItems(FXCollections.observableArrayList(ready.messages));
+                if (ready.error != null) feedback.setText("团队读取失败: " + ready.error);
+            });
+        });
+        if (!submitted) {
+            refreshing.set(false);
+            if (!disposed) feedback.setText("团队面板已关闭，刷新已停止");
         }
     }
 
-    public void dispose() { timer.stop(); }
+    public void dispose() {
+        disposed = true;
+        timer.stop();
+    }
+
+    private static final class TeamSnapshot {
+        final List<String> members, messages;
+        final String error;
+        TeamSnapshot(List<String> members, List<String> messages, String error) {
+            this.members = members;
+            this.messages = messages;
+            this.error = error;
+        }
+    }
 }

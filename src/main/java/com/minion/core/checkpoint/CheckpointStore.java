@@ -97,10 +97,10 @@ public final class CheckpointStore {
         if(e.beforeHash==null)e.beforeHash="<missing>";
         e.afterHash=hash(safeTarget(Paths.get(e.target)));writeEntry(e);
     }}
-    public synchronized String restoreGroup(String id)throws IOException {
-        java.util.concurrent.locks.Lock workspaceLock=com.minion.core.agent.ToolExecutionGuard.exclusiveWorkspaceLock();
+    public String restoreGroup(String id)throws IOException {
+        java.util.concurrent.locks.Lock workspaceLock=com.minion.core.agent.ToolExecutionGuard.exclusiveWorkspaceLock(workspaceRoot);
         try{workspaceLock.lockInterruptibly();}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("恢复被中断",e);}
-        try{return restoreGroupLocked(id);}finally{workspaceLock.unlock();}
+        try{synchronized(this){return restoreGroupLocked(id);}}finally{workspaceLock.unlock();}
     }
     private String restoreGroupLocked(String id)throws IOException {
         List<Entry> entries=group(id);List<java.util.concurrent.locks.ReentrantLock> locks=com.minion.core.tools.PathLocks.forPaths(entries.stream().map(e->Paths.get(e.target)).collect(java.util.stream.Collectors.toList()));
@@ -124,10 +124,10 @@ public final class CheckpointStore {
 
     /** 单文件回滚（用户发起）：预检通过才继续——先为当前版本建备份，再恢复到锚点之前的版本；任一步不满足整体不动。
      *  锁与顺序同 restoreGroup，只是范围限定为一个文件；既有 restore / restoreGroup 的语义不变。 */
-    public synchronized String restoreSingle(String id) throws IOException {
-        java.util.concurrent.locks.Lock workspaceLock=com.minion.core.agent.ToolExecutionGuard.exclusiveWorkspaceLock();
+    public String restoreSingle(String id) throws IOException {
+        java.util.concurrent.locks.Lock workspaceLock=com.minion.core.agent.ToolExecutionGuard.exclusiveWorkspaceLock(workspaceRoot);
         try{workspaceLock.lockInterruptibly();}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("恢复被中断",e);}
-        try{return restoreSingleLocked(id);}finally{workspaceLock.unlock();}
+        try{synchronized(this){return restoreSingleLocked(id);}}finally{workspaceLock.unlock();}
     }
 
     private String restoreSingleLocked(String id) throws IOException {

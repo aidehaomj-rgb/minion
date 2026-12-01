@@ -100,11 +100,11 @@ public class ContextPinPruneTest {
         List<Message> recentOnly = CompactionRestore.restoreRecentFiles(session.readState, new ArrayList<Message>());
         assertTrue("不传固定的文件时与原来完全一样", recentOnly.get(0).content.startsWith("[压缩后文件重读] 以下最近工作文件")
                 && recentOnly.get(0).content.contains("RECENT-BODY") && !recentOnly.get(0).content.contains("PINNED-BODY"));
-        // 预算共用：固定的文件占满 5 个名额后，最近文件挤不进来
+        // 预算共用：固定的文件占满 8 个名额后，最近文件挤不进来
         List<String> many = new ArrayList<String>();
-        for (int i = 0; i < 5; i++) many.add(write("p" + i + ".md", "P" + i).toString());
+        for (int i = 0; i < 8; i++) many.add(write("p" + i + ".md", "P" + i).toString());
         String full = CompactionRestore.restoreRecentFiles(session.readState, new ArrayList<Message>(), many).get(0).content;
-        assertTrue(full, full.contains("P4") && !full.contains("RECENT-BODY"));
+        assertTrue(full, full.contains("P7") && !full.contains("RECENT-BODY"));
         // 同一个文件既固定又是最近读过：只注入一次
         String once = CompactionRestore.restoreRecentFiles(session.readState, new ArrayList<Message>(), Arrays.asList(recent.toString())).get(0).content;
         assertEquals(1, once.split("RECENT-BODY", -1).length - 1);

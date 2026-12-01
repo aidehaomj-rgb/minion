@@ -68,6 +68,9 @@ public class ContextManager {
      *  true = 已尝试但 LLM 调用失败原样返回。供 AgentLoop 区分"暂无可压缩"与"压缩失败"提示 */
     private volatile boolean lastCompressAttempted;
     private volatile double inputTokenScale = 1.0;
+    private volatile int lastObservedRequestTokens;
+    private volatile int lastObservedMessageCount;
+    private final ThreadLocal<Integer> lastCompressedPrefixCount=new ThreadLocal<Integer>();
     private volatile long calibrationSamples;
     private volatile String calibrationKey;
     private volatile TokenCalibrationStore calibrationStore;
@@ -98,6 +101,8 @@ public class ContextManager {
     /** 换 LLM 客户端（模型切换后调用；压缩请求走新客户端） */
     public void setLlm(LlmClient llm) {
         this.llm = llm; inputTokenScale = 1.0; calibrationSamples = 0; requestSchemaTokens=0;requestFixedOffset=0;
+        lastObservedRequestTokens=0;
+        lastObservedMessageCount=0;
         calibration="usage校准=unknown（模型已切换）";
     }
 
@@ -228,6 +233,8 @@ public class ContextManager {
     public void observeInputTokens(List<Message> messages, int actualTokens) {
         int local = systemTokens + taskAnchorTokens + TokenCounter.estimateMessages(messages);
         if (local > 0 && actualTokens > 0) {
+            lastObservedRequestTokens=actualTokens;
+            lastObservedMessageCount=messages==null?0:messages.size();
             inputTokenScale = nextScale((double) actualTokens / local);
             persistCalibration();
         }
@@ -246,6 +253,8 @@ public class ContextManager {
         requestOverhead(request,projectedHistory,schemaTokens);
         long local=(long)TokenCounter.estimateMessages(request)+Math.max(0,schemaTokens);
         if(local<=0||actualTokens<=0)return;
+        lastObservedRequestTokens=actualTokens;
+        lastObservedMessageCount=projectedHistory==null?0:projectedHistory.size();
         inputTokenScale=nextScale((double)actualTokens/local);
         persistCalibration();
         calibration="同请求usage校准：本地总输入="+local+"，服务端总输入="+actualTokens
@@ -255,9 +264,19 @@ public class ContextManager {
     }
     public String calibrationStatus(){return calibration;}
 
+    /** Any local rewrite invalidates server-observation from the pre-rewrite request. */
+    public void clearObservedRequestTokens(){
+        lastObservedRequestTokens=0;
+        lastObservedMessageCount=0;
+    }
+    public int lastCompressedPrefixCount(){Integer value=lastCompressedPrefixCount.get();return value==null?0:value;}
+
     public boolean shouldCompress(List<Message> messages) {
         if (autoCompressTripped) return false;   // §5.2 熔断：连续失败 ≥3 本会话停自动压缩（手动仍可）
-        return estimate(messages) >= autoCompressAtTokens();
+        int projectedCount=messages==null?0:prepareForRequest(messages).size();
+        int observed=messages!=null&&projectedCount>=lastObservedMessageCount
+                ?lastObservedRequestTokens:0;
+        return Math.max(estimate(messages),observed) >= autoCompressAtTokens();
     }
 
     /**
@@ -274,7 +293,9 @@ public class ContextManager {
         int trigger = autocompactFormula
                 ? Math.max(1, effectiveMaxContextTokens - Math.min(outputReserveTokens, 20000) - 13000)
                 : triggerAtTokens(effectiveMaxContextTokens, threshold, outputReserveTokens);
-        return Math.min(DEFAULT_SOFT_TRIGGER_TOKENS, trigger);
+        return autocompactFormula
+                ? Math.min(headroom(effectiveMaxContextTokens, outputReserveTokens), trigger)
+                : Math.min(DEFAULT_SOFT_TRIGGER_TOKENS, trigger);
     }
 
     /** §5.2 警告阈值（公式制 = 触发 −20000；legacy = 触发值），供 UI 显示"距自动压缩 %" */
@@ -469,6 +490,12 @@ public class ContextManager {
             Message m = projected.get(i);
             if (m.role != Message.Role.TOOL || m.content == null) continue;
             if (m.summary || m.content.length() <= toolResultBudgetChars) continue;
+            if (Boolean.FALSE.equals(m.toolSucceeded)) {
+                int tail=Math.min(1500,m.content.length());
+                m.content="[失败工具输出已折叠；保留结尾错误]\n"
+                        +m.content.substring(m.content.length()-tail);
+                continue;
+            }
             m.content = m.content.substring(0, Math.min(500, m.content.length()))
                     + "\n…[旧工具结果超预算已折叠（原 " + m.content.length()
                     + " 字符）；需要完整内容请用工具重新获取]";
@@ -636,6 +663,7 @@ public class ContextManager {
 
     private List<Message> compress(List<Message> messages, int requestedKeep, boolean force,
                                    String taskState, String objective) {
+        lastCompressedPrefixCount.set(0);
         // 超长单链先按消息均分拆成 ≤ SEGMENT_MIN 的子链：否则单链段无法在链边界二分，
         // splitByTokens 会把 mid 钳回 from，产生同参数递归 → 无限递归栈溢出
         List<List<Message>> chains = splitOversizedChains(chunkChains(messages));
@@ -646,6 +674,7 @@ public class ContextManager {
         }
         if (take == 0) {
             lastCompressAttempted = false; // 真无可压缩（未达压缩条件）
+            lastCompressedPrefixCount.set(0);
             return messages; // 全部要保留，无需压缩
         }
         lastCompressAttempted = true; // 已尝试：后续无论成败都不是"无可压缩"
@@ -683,7 +712,20 @@ public class ContextManager {
         for (int i = take; i < chains.size(); i++) {
             result.addAll(chains.get(i)); // 保留未被压缩的链
         }
+        int cutoff=take>=chains.size()?messages.size():firstMessageIndex(messages,chains.get(take).get(0));
+        lastCompressedPrefixCount.set(Math.max(0,Math.min(messages.size(),cutoff)));
+        clearObservedRequestTokens();
         return result;
+    }
+
+    private static int firstMessageIndex(List<Message> messages,Message marker){
+        if(marker==null)return messages.size();
+        for(int i=0;i<messages.size();i++){
+            Message candidate=messages.get(i);
+            if(candidate==marker)return i;
+            if(marker.eventId!=null&&marker.eventId.equals(candidate.eventId))return i;
+        }
+        return messages.size();
     }
 
     private String priorSummaries(List<Message> messages) {

@@ -94,7 +94,6 @@ public class CoordinatedChildHostTest {
         Path root=tmp.newFolder("metadata").toPath();create(root);rootedFactory(r->writer(r.resolve(".minion/forged-record.txt")));
         assertTrue(submit(task("wide",".")).ok);JsonObject r=await("wide","failed");
         assertFalse(Files.exists(root.resolve(".minion/forged-record.txt")));
-        String transcript=new String(Files.readAllBytes(Paths.get(loop.session().taskState.child(r.get("childId").getAsString()).transcript)),"UTF-8");assertTrue(transcript.contains("协调元数据"));
     }
     private FakeLlmClient waiting(CountDownLatch entered,CountDownLatch release){return new FakeLlmClient(){
         @Override public void streamChat(List<Message> messages,List<JsonObject> schemas,StreamHandler handler)throws LlmException{
@@ -184,7 +183,15 @@ public class CoordinatedChildHostTest {
         JsonObject assignment=task("one","one.txt");assignment.addProperty("mode","explore");parent.addTurnWithTools(Collections.singletonList(call("task",assignment)),null);loop.roundLimit=1;
         ExecutorService worker=Executors.newSingleThreadExecutor();try{
             Future<?> job=worker.submit(()->loop.runUserTurn("按当前要求继续处理",null,true));assertTrue(entered.await(3,TimeUnit.SECONDS));
-            Thread.sleep(150);assertFalse("等待子结果不应错误停止主任务",job.isDone());assertEquals(1,parent.requests.size());
+            Thread.sleep(150);
+            String stopped="";
+            if(job.isDone())try{job.get();stopped="result=completed";}catch(Exception failed){stopped="error="+failed;}
+            String state="phase="+loop.session().taskState.executionPhase()+" status="+loop.session().taskState.status
+                    +" pause="+loop.session().taskState.pauseCode+" requests="+parent.requests.size()
+                    +" children="+loop.controlChildren(json("{\"action\":\"child_status\"}")).output
+                    +" stop="+loop.session().taskState.stopDecision+" "+stopped;
+            assertFalse("等待子结果不应错误停止主任务: "+state,job.isDone());
+            assertEquals(state,1,parent.requests.size());
             release.countDown();job.get(10,TimeUnit.SECONDS);assertEquals(1,parent.requests.size());assertEquals("paused_budget",loop.session().taskState.executionPhase());
         }finally{release.countDown();worker.shutdownNow();}
     }

@@ -8,12 +8,23 @@ public class McpToolInfo {
     public String description;
     /** inputSchema（JSON Schema，MCP 标准），原样透传给内部 Tool.schema() */
     public JsonObject schema;
+    public boolean readOnlyHint;
+    /** MCP default is true when omitted: unknown external tools are destructive until proven otherwise. */
+    public boolean destructiveHint = true;
+    public boolean idempotentHint;
 
     public McpToolInfo() { }
 
     public McpToolInfo(String name, String description, JsonObject schema) {
+        this(name,description,schema,false,true,false);
+    }
+    public McpToolInfo(String name,String description,JsonObject schema,
+                       boolean readOnlyHint,boolean destructiveHint,boolean idempotentHint){
         this.name = name;
         this.description = description;
         this.schema = schema;
+        this.readOnlyHint=readOnlyHint;
+        this.destructiveHint=destructiveHint;
+        this.idempotentHint=idempotentHint;
     }
 }

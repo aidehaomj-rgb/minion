@@ -36,7 +36,9 @@ import javafx.scene.control.ScrollPane;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
+import javafx.scene.control.TextField;
 import javafx.scene.control.Tooltip;
+import com.minion.gui.input.Suggestion;
 import javafx.scene.layout.AnchorPane;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
@@ -97,11 +99,20 @@ public class MainWindow {
     private VBox conversationColumn;
     /** Part E 对话框上方常驻任务条（ui.taskStrip.enabled=false 时为 null，布局与现状一致） */
     private TaskStrip taskStrip;
+    private final HBox chatFindBar=new HBox(6);
+    private final TextField chatFindInput=new TextField();
+    private final Label chatFindStatus=new Label();
+    private Node lastChatFindHit;
+    private final List<Node> chatFindHits=new ArrayList<Node>();
+    private int chatFindIndex=-1;
+    private String chatFindQuery="";
     private ArtifactPreviewPane artifactPreview;
+    private WorkspaceDock workspaceDock;
     private com.minion.gui.artifact.LocalFileLinks fileLinks;
     private SessionHandle previewOwner;
     private double workspaceDivider=Double.NaN;
     private boolean workspaceFocused;
+    private boolean flowUi;
     private Button reportButton;
     private MenuButton modelButton;
     /** H2 对话级权限选择器（默认/自动审批/完全授权；会话内存态，不落盘） */
@@ -112,6 +123,8 @@ public class MainWindow {
     private com.minion.gui.command.CommandPalette palette;
     /** Ctrl+Shift+F 跨项目会话全文搜索。 */
     private com.minion.gui.search.GlobalSearchOverlay globalSearch;
+    private final com.minion.gui.input.FileSuggester quickFiles =
+            new com.minion.gui.input.FileSuggester();
     /** 主窗口根容器（命令面板浮层与缩放区域都挂在上面）；切换主题时整棵树换肤 */
     private AnchorPane frameRoot;
     /** flow 的一体顶栏（路线图 T10）：工作区面包屑、任务徽章，以及侧栏折叠要用的分隔器与侧栏 */
@@ -191,6 +204,7 @@ public class MainWindow {
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.SELECTED_TAB);
         tabs.getStyleClass().add("conversation-tabs");
         boolean flow = TranscriptView.isFlow(MinionApp.config());
+        this.flowUi=flow;
         double tabsHeight = flow ? 28 : 42;   // 一体顶栏（路线图 T10）只有 38px，页签随之变矮；classic 保持 42
         tabs.setMinHeight(tabsHeight);tabs.setPrefHeight(tabsHeight);tabs.setMaxHeight(tabsHeight);tabs.setMinWidth(0);
         // 需求：标题栏页签点击激活对应会话（userData 存会话句柄，避免不同项目重复ID误绑）；跨工作空间的页签点击先自动切回该空间
@@ -289,6 +303,18 @@ public class MainWindow {
         jumpLatestButton.setManaged(false);
         jumpLatestButton.setOnAction(e -> jumpToLatest());
         StackPane chatHost = new StackPane(chatScroll, jumpLatestButton);
+        chatFindInput.setPromptText("查找当前对话");
+        chatFindInput.setOnAction(e->performChatFind(true));
+        Button chatFindNext=new Button("下一个");
+        chatFindNext.setOnAction(e->performChatFind(true));
+        Button chatFindClose=new Button("×");
+        chatFindClose.getStyleClass().add("artifact-icon-button");
+        chatFindClose.setOnAction(e->hideChatFind());
+        chatFindStatus.getStyleClass().add("artifact-meta");
+        chatFindBar.getChildren().addAll(chatFindInput,chatFindNext,chatFindStatus,chatFindClose);
+        chatFindBar.setAlignment(Pos.CENTER_LEFT);
+        chatFindBar.getStyleClass().add("chat-find-bar");
+        chatFindBar.setVisible(false);chatFindBar.setManaged(false);
         // JavaFX 8 无 StackPane.setFillWidth/Height（12+ 才有）：用 max 钳制防默认 fill 拉伸铺满
         runningIndicator.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
         StackPane.setAlignment(jumpLatestButton, Pos.BOTTOM_RIGHT);
@@ -303,10 +329,10 @@ public class MainWindow {
                 SessionHandle h = manager.currentSession();
                 if (h != null) new TaskDashboard(stage, manager, h).show();
             });
-            conversationColumn = new VBox(chatHost, taskStrip, inputView);
+            conversationColumn = new VBox(chatFindBar, chatHost, taskStrip, inputView);
             VBox.setMargin(taskStrip, new javafx.geometry.Insets(0, 10, 6, 10));
         } else {
-            conversationColumn = new VBox(chatHost, inputView);
+            conversationColumn = new VBox(chatFindBar, chatHost, inputView);
         }
         conversationColumn.getStyleClass().add("conversation-column");
         conversationColumn.setMinWidth(250);
@@ -320,6 +346,7 @@ public class MainWindow {
         },fileLinks);
         artifactPreview.setSelectionListener(path->{SessionHandle h=previewOwner;if(h!=null&&manager.currentSession()==h&&!h.deleted)h.selectedArtifactPath=path.toString();});
         artifactPreview.setFocusAction(this::focusArtifactWorkspace);
+        workspaceDock=new WorkspaceDock(stage,manager,artifactPreview,flow);
         if (Boolean.parseBoolean(MinionApp.config().get("ui.workspaceScan.enabled", "true"))) {
             artifactPreview.setWorkspaceScanner(new ArtifactPreviewPane.WorkspaceScanner() {
                 @Override public java.util.List<java.nio.file.Path> scan() throws Exception {
@@ -345,7 +372,7 @@ public class MainWindow {
                 }
             });
         }
-        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{artifactPreview.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
+        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
         VBox.setVgrow(workspaceSplit, Priority.ALWAYS);
         // 页签栏（右侧顶部，下带 1px 分隔线；页签为空时整行隐藏）
         reportButton = new Button("工作区");
@@ -354,7 +381,7 @@ public class MainWindow {
         reportButton.setTooltip(new Tooltip("在右侧预览本会话的交付文件与引用文件"));
         reportButton.setOnAction(e -> {
             SessionHandle h = manager.currentSession();
-            if (!workspaceSplit.getItems().contains(artifactPreview))
+            if (!workspaceSplit.getItems().contains(workspaceDock))
                 openArtifactPreview(h,h==null?null:h.selectedArtifactPath==null?com.minion.gui.artifact.ArtifactSelection.preferred(h.session):h.selectedArtifactPath);
             else {if(h!=null)h.suppressArtifactAutoOpen=true;closeArtifactPreview();}
         });
@@ -522,11 +549,12 @@ public class MainWindow {
                 Platform.runLater(() -> {
                     if (chatView != null && com.minion.gui.artifact.ArtifactSelection.sameOwner(chatView.handle(),manager.currentSession(),h)&&!h.deleted) {
                         updateReportButton(h);
+                        workspaceDock.setSession(h);
                         artifactPreview.setArtifacts(com.minion.gui.artifact.ArtifactSelection.ordered(h.session));
                         com.minion.core.agent.GeneratedArtifact item=com.minion.gui.artifact.ArtifactSelection.find(h.session,path);
                         String preferred=com.minion.gui.artifact.ArtifactSelection.preferred(h.session);
                         if(!h.suppressArtifactAutoOpen
-                                &&com.minion.gui.artifact.ArtifactSelection.presentable(item)
+                                &&com.minion.gui.artifact.ArtifactSelection.autoOpenable(item)
                                 &&preferred!=null&&preferred.equals(path)
                                 &&artifactPreview.followsNewArtifacts())
                             openArtifactPreview(h,path,true);
@@ -546,6 +574,7 @@ public class MainWindow {
             }
             @Override public void onSessionActivated(SessionHandle h) {
                 Platform.runLater(() -> {
+                    hideChatFind();
                     if(h.deleted || manager.currentSession()!=h)return;
                     if(projectSidebar!=null)projectSidebar.reveal(h);
                     synchronizingTabs=true;
@@ -563,7 +592,7 @@ public class MainWindow {
                     inputView.refreshDockStatus();
                     refreshModelMenu();
                     closeArtifactPreview(); // 预览属于原会话；新会话可通过“成果”再次打开
-                    artifactPreview.clear();
+                    workspaceDock.clear();
                     updateReportButton(h);
                     if (chatView != null) chatView.rememberVvalue(chatScroll.getVvalue()); // 切走前记滚动位置
                     TranscriptView cached = viewCache.get(h);
@@ -663,6 +692,11 @@ public class MainWindow {
         // Alt+P 模型选择（提示经 /model）、Ctrl+R 历史搜索（提示经 /resume）；Esc 序列独立处理；
         // Ctrl+K 命令面板（路线图 T10）、Ctrl+N 新建对话（选项目）不需要活动会话
         scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, e -> {
+            if(chatFindBar.isVisible()&&e.getCode()==javafx.scene.input.KeyCode.ESCAPE
+                    &&(globalSearch==null||!globalSearch.isShowing())
+                    &&(palette==null||!palette.isShowing())){
+                e.consume();hideChatFind();return;
+            }
             String action = manager.keyBindings().match(e.isControlDown(), e.isAltDown(),
                     e.isShiftDown(), e.getCode().getName().toLowerCase());
             if ("global_search".equals(action)) {
@@ -671,11 +705,24 @@ public class MainWindow {
                 else showGlobalSearch();
                 return;
             }
+            if ("chat_find".equals(action)) {
+                if(!flowUi)return;
+                e.consume();
+                showChatFind();
+                return;
+            }
             if (globalSearch != null && globalSearch.isShowing()) {
                 if (globalSearch.handle(e)) e.consume();
                 return;
             }
             if ("command_palette".equals(action)) {
+                if(!flowUi)return;
+                e.consume();
+                if (palette.isShowing()) palette.hide(); else showPalette();
+                return;
+            }
+            if ("quick_open".equals(action)) {
+                if(!flowUi)return;
                 e.consume();
                 if (palette.isShowing()) palette.hide(); else showPalette();
                 return;
@@ -818,6 +865,9 @@ public class MainWindow {
                     variant.id + (Theme.activeId().equals(variant.id) ? "（当前）" : ""), () -> applyTheme(variant.id)));
         items.add(new com.minion.gui.command.PaletteModel.Item("搜索", "跨会话全文搜索",
                 manager.keyBindings().shortcutOf("global_search"), this::showGlobalSearch));
+        if(live)items.add(new com.minion.gui.command.PaletteModel.Item("搜索","搜索项目源码",
+                "ripgrep · 双击结果打开行",()->com.minion.gui.dialog.ProjectSearchDialog.show(
+                        stage,current,path->openArtifactPreview(current,path)),false));
         if (!live) {
             palette.show(items);
             return;
@@ -842,11 +892,78 @@ public class MainWindow {
                     () -> openArtifactPreview(current, artifact.path)));
         }
         palette.show(items);
+        if(live&&current.loop!=null){
+            final SessionHandle owner=current;
+            final String root=current.loop.workspace().workDir();
+            java.util.List<Suggestion> immediate=quickFiles.listStaleOk(root);
+            if(immediate!=null)appendQuickFiles(owner,root,immediate);
+            final boolean hadImmediate=immediate!=null;
+            if(immediate==null||!quickFiles.isFresh(root))manager.background(()->{
+                java.util.List<Suggestion> found=quickFiles.load(root);
+                if(hadImmediate)return;
+                Platform.runLater(()->{
+                    if(!palette.isShowing()||manager.currentSession()!=owner)return;
+                    appendQuickFiles(owner,root,found);
+                });
+            });
+        }
+    }
+
+    private void appendQuickFiles(SessionHandle owner,String root,List<Suggestion> found){
+        java.util.List<com.minion.gui.command.PaletteModel.Item> extra=
+                new ArrayList<com.minion.gui.command.PaletteModel.Item>();
+        int count=0;
+        java.util.Set<String> seen=new java.util.HashSet<String>();
+        for(Suggestion file:found){
+            if(!seen.add(file.label))continue;
+            if(count++>=5000)break;
+            extra.add(new com.minion.gui.command.PaletteModel.Item(
+                    "文件",file.label,"项目文件",
+                    ()->openArtifactPreview(owner,java.nio.file.Paths.get(root,file.label).toString()),false));
+        }
+        palette.appendItems(extra);
     }
 
     private void showGlobalSearch() {
         if (palette != null && palette.isShowing()) palette.hide();
         if (globalSearch != null) globalSearch.show();
+    }
+
+    private void showChatFind(){
+        String current=chatFindInput.getText()==null?"":chatFindInput.getText().trim();
+        if(chatFindBar.isVisible()&&!current.isEmpty()&&current.equals(chatFindQuery)){
+            performChatFind(true);
+            return;
+        }
+        chatFindBar.setVisible(true);chatFindBar.setManaged(true);
+        chatFindInput.requestFocus();chatFindInput.selectAll();
+        performChatFind(false);
+    }
+    private void hideChatFind(){
+        chatFindBar.setVisible(false);chatFindBar.setManaged(false);
+        if(lastChatFindHit!=null)lastChatFindHit.getStyleClass().remove("search-hit");
+        lastChatFindHit=null;chatFindHits.clear();chatFindIndex=-1;chatFindQuery="";chatFindStatus.setText("");
+    }
+    private void performChatFind(boolean next){
+        String query=chatFindInput.getText()==null?"":chatFindInput.getText().trim();
+        if(query.isEmpty()){chatFindStatus.setText("输入关键词");return;}
+        if(lastChatFindHit!=null)lastChatFindHit.getStyleClass().remove("search-hit");
+        if(!query.equals(chatFindQuery)){
+            chatFindQuery=query;chatFindHits.clear();chatFindIndex=-1;
+            if(chatScroll.getContent()!=null)findTextNodes(chatScroll.getContent(),query,chatFindHits);
+        }
+        if(chatFindHits.isEmpty()){chatFindStatus.setText("未找到");return;}
+        chatFindIndex=next?(chatFindIndex+1)%chatFindHits.size():Math.max(0,chatFindIndex);
+        Node hit=chatFindHits.get(chatFindIndex);
+        lastChatFindHit=hit;
+        double y=0;for(Node node=hit;node!=null&&node!=chatScroll.getContent();node=node.getParent())y+=node.getLayoutY();
+        double scrollable=Math.max(1,chatScroll.getContent().getLayoutBounds().getHeight()-chatScroll.getViewportBounds().getHeight());
+        chatScroll.setVvalue(Math.max(0,Math.min(1,(y-24)/scrollable)));
+        hit.getStyleClass().add("search-hit");
+        chatFindStatus.setText("第 "+(chatFindIndex+1)+" / "+chatFindHits.size()+" 条");
+        javafx.animation.PauseTransition clear=new javafx.animation.PauseTransition(Duration.seconds(1.6));
+        clear.setOnFinished(e->{if(hit==lastChatFindHit)hit.getStyleClass().remove("search-hit");});
+        clear.play();
     }
 
     private void openGlobalSearchResult(com.minion.core.storage.GlobalSessionSearch.Result result) {
@@ -948,6 +1065,30 @@ public class MainWindow {
                 if (found != null) return found;
             }
         return null;
+    }
+
+    static void findTextNodes(Node root,String query,List<Node> out){
+        if(root==null||query==null||query.trim().isEmpty())return;
+        String needle=java.text.Normalizer.normalize(query,java.text.Normalizer.Form.NFKC)
+                .toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+"," ").trim();
+        if(needle.isEmpty())return;
+        String text=null;
+        if(root instanceof javafx.scene.control.Labeled)
+            text=((javafx.scene.control.Labeled)root).getText();
+        else if(root instanceof javafx.scene.control.TextInputControl)
+            text=((javafx.scene.control.TextInputControl)root).getText();
+        else if(root instanceof javafx.scene.text.Text)
+            text=((javafx.scene.text.Text)root).getText();
+        else if(root instanceof javafx.scene.text.TextFlow){
+            StringBuilder joined=new StringBuilder();collectDisplayedText(root,joined);text=joined.toString();
+        }
+        if(text!=null){
+            String normalized=java.text.Normalizer.normalize(text,java.text.Normalizer.Form.NFKC)
+                    .toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+"," ");
+            if(normalized.contains(needle)){out.add(root);return;}
+        }
+        if(root instanceof javafx.scene.Parent)
+            for(Node child:((javafx.scene.Parent)root).getChildrenUnmodifiable())findTextNodes(child,query,out);
     }
 
     private static void collectDisplayedText(Node node, StringBuilder out) {
@@ -1409,6 +1550,7 @@ public class MainWindow {
         runningIndicator.setCompressing(false);
         updateReportButton(null);
         closeArtifactPreview();
+        if(workspaceDock!=null)workspaceDock.clear();
         refreshModelMenu();
         if (inputView != null) inputView.refreshDockStatus();
         syncTaskBadge();
@@ -1436,8 +1578,10 @@ public class MainWindow {
             SessionHandle current=manager.currentSession();
             if(current!=null&&!current.deleted)manager.pinFile(current,file.toString(),pin);
         },file->{SessionHandle current=manager.currentSession();return current!=null&&current.loop!=null&&current.loop.isPinned(file.toString());});
-        if (!workspaceSplit.getItems().contains(artifactPreview)) {
-            workspaceSplit.getItems().add(artifactPreview);
+        workspaceDock.setSession(owner==null?manager.currentSession():owner);
+        workspaceDock.showPreview();
+        if (!workspaceSplit.getItems().contains(workspaceDock)) {
+            workspaceSplit.getItems().add(workspaceDock);
             restoreWorkspaceDivider();
             reportButton.getStyleClass().add("workspace-top-active");
         }
@@ -1449,12 +1593,12 @@ public class MainWindow {
     }
 
     private void closeArtifactPreview() {
-        if (workspaceSplit != null && artifactPreview != null) {
+        if (workspaceSplit != null && workspaceDock != null) {
             if(workspaceFocused)focusArtifactWorkspace(false);
             rememberWorkspaceDivider();
             artifactPreview.suspend();
             previewOwner=null;
-            workspaceSplit.getItems().remove(artifactPreview);
+            workspaceSplit.getItems().remove(workspaceDock);
             if(reportButton!=null)reportButton.getStyleClass().remove("workspace-top-active");
         }
     }
@@ -1471,7 +1615,7 @@ public class MainWindow {
     }
 
     private void focusArtifactWorkspace(boolean expand){
-        if(expand==workspaceFocused||!workspaceSplit.getItems().contains(artifactPreview))return;
+        if(expand==workspaceFocused||!workspaceSplit.getItems().contains(workspaceDock))return;
         if(expand){rememberWorkspaceDivider();workspaceSplit.getItems().remove(conversationColumn);}
         else if(!workspaceSplit.getItems().contains(conversationColumn)){
             workspaceSplit.getItems().add(0,conversationColumn);restoreWorkspaceDivider();

@@ -41,6 +41,27 @@ public class SessionMemoryCompactTest {
         assertTrue(cached.generatedAt > 0);
     }
 
+    @Test public void zeroCutoffIsNeverPersistedOrReused() throws Exception {
+        SessionMemoryCompact smc=new SessionMemoryCompact(tmp.newFolder().toPath().toString());
+        smc.store("不应写入","",0,"分析");
+        assertNull(smc.load());
+    }
+
+    @Test public void safeTailNeverStartsWithOrphanTool() {
+        List<Message> messages=new java.util.ArrayList<Message>();
+        messages.add(Message.user("任务"));
+        Message call=Message.assistant(null);
+        com.minion.core.llm.ToolCall tc=new com.minion.core.llm.ToolCall();
+        tc.id="c1";tc.name="Read";tc.arguments="{}";call.toolCalls=java.util.Collections.singletonList(tc);
+        messages.add(call);
+        messages.add(Message.toolResult("c1","Read","ok"));
+        messages.add(Message.assistant("完成"));
+        SessionMemoryCompact.Tail tail=SessionMemoryCompact.safeTail(messages,2);
+        assertTrue(tail.keepFrom>0);
+        assertEquals(Message.Role.ASSISTANT,tail.messages.get(0).role);
+        assertNotNull(tail.messages.get(0).toolCalls);
+    }
+
     /** 三条件复用：覆盖范围够 + 任务锚点匹配 → true */
     @Test public void reusableWhenAllConditionsMet() throws Exception {
         Path root = tmp.newFolder().toPath();

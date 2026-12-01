@@ -18,6 +18,8 @@ import java.util.List;
 /** 子 agent：独立消息数组 + 完整工具集（无 task），无轮数上限，返回最终文本 */
 public class SubAgentLoop {
 
+    public static final long DEFAULT_EXECUTION_TIMEOUT_MS=10L*60*1000;
+
     private static final String SUB_SYSTEM_SUFFIX =
             "\n\n你是一个子 agent。只执行紧随其后的‘任务’和补充要求，不得执行历史主任务或其他子Agent任务。"
             + "主任务提示只是背景。任务清单独立于主Agent；只能汇报结果，不得宣称主任务已完成。"
@@ -29,6 +31,11 @@ public class SubAgentLoop {
     private final AgentUi ui;
     /** 瞬时错误长重试策略（与主循环一致；测试可覆写小参数） */
     public RetryPolicy retryPolicy = RetryPolicy.transientErrors();
+    /** Independent runaway brakes; the coordinator still owns the hard cancellation lease. */
+    public int roundLimit=100;
+    public int maxConsecutiveToolFailures=8;
+    private volatile long executionTimeoutMillis=DEFAULT_EXECUTION_TIMEOUT_MS;
+    private volatile long deadlineAtMillis;
     /** 工具空输出占位（AgentLoop 创建时注入；开启时成功空输出发「输出内容为空」占位） */
     public boolean emptyOutputPlaceholder = false;
     private List<Message> messages = new ArrayList<Message>();
@@ -68,6 +75,9 @@ public class SubAgentLoop {
     private final String stopScope=java.util.UUID.randomUUID().toString();
     public void setOwnClient(boolean owns) { ownClient=owns; }
     public void setRequestProfile(String profile) { requestProfile=profile; }
+    public void setExecutionTimeoutMillis(long timeoutMillis) {
+        executionTimeoutMillis=timeoutMillis<=0?DEFAULT_EXECUTION_TIMEOUT_MS:timeoutMillis;
+    }
     public void setExecutionScope(com.minion.core.tools.Workspace workspace,TaskState state,String id,AgentToolPolicy policy) {
         executionWorkspace=workspace; executionGuard=new ToolExecutionGuard(workspace,true); executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted()); taskState=state; childId=id; this.policy=policy;
         context.setTaskScope(childId,1,assignment,assignment);
@@ -187,6 +197,8 @@ public class SubAgentLoop {
         int malformedRecoveries = 0;
         int lengthContinuationAttempts = 0;
         int reviewFormatRecoveries = 0;
+        int rounds = 0;
+        int consecutiveToolFailures = 0;
         String lengthContinuationHint = null;
         boolean nextRequestWithoutThinking = false;
         boolean nextRequestForAction = false;
@@ -196,12 +208,22 @@ public class SubAgentLoop {
         StringBuilder completedContent = new StringBuilder();
         final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）；方法级：外层 InterruptedException 需访问
         try {
+            deadlineAtMillis=System.currentTimeMillis()+executionTimeoutMillis;
             while (true) {
                 // 中断路径：主循环 interrupt() 取消 in-flight 工具 future → 本线程中断 → 立即中止
                 if (cancelled || Thread.currentThread().isInterrupted()) {
                     ui.onWarning("子 agent 已中断");
                     return "子 agent 已中断";
                 }
+                if(System.currentTimeMillis()>=deadlineAtMillis){
+                    ui.onError("子 agent 达到独立执行时限（"+executionTimeoutMillis+"ms），任务未完成");
+                    return "子 agent 执行超时，未完成";
+                }
+                if(rounds>=roundLimit){
+                    ui.onError("子 agent 达到独立轮数上限（"+roundLimit+"），任务未完成");
+                    return "子 agent 轮数上限已用尽，未完成";
+                }
+                rounds++;
                 context.setRequestProfile(requestProfile);
                 int currentTokens=context.estimate(messages);
                 if (context.shouldCompress(messages) && (lastIneffectiveCompressTokens<0
@@ -298,6 +320,16 @@ public class SubAgentLoop {
                         LlmException last = e;
                         inRetry[0] = true;
                         while (true) {
+                            if(System.currentTimeMillis()>=deadlineAtMillis){
+                                if(inRetry[0]){inRetry[0]=false;ui.onRetryProgress(RetryProgress.none());}
+                                ui.onError("子 agent 达到独立执行时限，已停止重试");
+                                return "子 agent 执行超时，未完成";
+                            }
+                            if(retryPolicy.attemptsExhausted(attempts)){
+                                if(inRetry[0]){inRetry[0]=false;ui.onRetryProgress(RetryProgress.none());}
+                                ui.onError("子 agent 重试次数已达策略上限（"+attempts+"），已停止");
+                                return "子 agent 失败: "+RetryProgress.tag(last);
+                            }
                             attempts++;
                             ui.onRetryProgress(RetryProgress.from(attempts, last)); // 尝试前立即更新指示器
                             long delay = Math.max(retryPolicy.nextDelayMs(attempts), last.retryAfterMs);
@@ -503,8 +535,15 @@ public class SubAgentLoop {
                 assistantMsg.toolCalls = toolCalls[0];
                 messages.add(assistantMsg);
                 java.util.List<Message> imageContexts = new java.util.ArrayList<Message>();
+                boolean toolCircuitOpen=false;
                 for (ToolCall call : toolCalls[0]) {
+                    if(System.currentTimeMillis()>=deadlineAtMillis){
+                        ui.onError("子 agent 达到独立执行时限，工具批未完成");
+                        return "子 agent 执行超时，未完成";
+                    }
                     ToolResult result = runOneTool(call);
+                    if(result.ok){consecutiveToolFailures=0;toolCircuitOpen=false;}
+                    else if(++consecutiveToolFailures>=maxConsecutiveToolFailures)toolCircuitOpen=true;
                     JsonObject receiptArgs = new JsonObject();
                     try { receiptArgs = JsonParser.parseString(call.arguments == null ? "{}" : call.arguments).getAsJsonObject(); }
                     catch (RuntimeException ignored) { }
@@ -518,6 +557,10 @@ public class SubAgentLoop {
                 }
                 messages.addAll(imageContexts);
                 saveTranscript("running");
+                if(toolCircuitOpen){
+                    ui.onError("子 agent 连续工具失败 "+consecutiveToolFailures+" 次，已熔断");
+                    return "子 agent 连续工具失败，未完成";
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // 恢复中断标志，不吞掉中断

@@ -176,7 +176,16 @@ final class StopAdjudicator {
                 if(!workflowReason.isEmpty())reasons.add(workflowReason);
             }
         }
-        if (ctx.hasPendingTodos.getAsBoolean()) reasons.add("主任务待办尚未完成");
+        if (ctx.hasPendingTodos.getAsBoolean()) {
+            String todo = session.todos.render();
+            int done = 0, total = 0;
+            for (String line : todo.split("\\r?\\n")) {
+                String value = line.trim();
+                if (value.contains("[x]") || value.contains("[X]")) { done++; total++; }
+                else if (value.contains("[ ]")) total++;
+            }
+            reasons.add("主任务待办尚未完成（" + done + "/" + total + "）");
+        }
         RuntimeJobRegistry jobs=ctx.runtimeJobs;
         if(ctx.runtimeJobProblem!=null)reasons.add(ctx.runtimeJobProblem);
         if(jobs!=null)for(RuntimeJobRegistry.JobRecord job:jobs.foregroundJobs(session.taskState.id,session.taskState.revision())) {
@@ -190,7 +199,7 @@ final class StopAdjudicator {
                 reasons.add("merged_needs_validation".equals(child.status)
                         ?"子Agent合并后尚未联合验证；实际Build验证通过后调用AgentControl validate_merge(childId="+child.id+",receiptIds=实际回执ID,note=核对依据)"
                         :"子Agent尚未核对或仍在运行/失败（" + child.id + "，" + child.status
-                                + "）：运行中请调 AgentControl child_wait，已返回或已由主Agent接管失败项请调 AgentControl review(childId,note)，放弃停滞子任务请调 AgentControl child_cancel(childId,note)");
+                                + "）：运行中请调 AgentControl child_wait(mode=any/all)，已返回或已由主Agent接管失败项请调 AgentControl review(childId,note)，放弃停滞子任务请调 child_cancel，放弃已失败的终态记录请调 child_dismiss(stepId,attempt,note)");
                 break;
             }
         }

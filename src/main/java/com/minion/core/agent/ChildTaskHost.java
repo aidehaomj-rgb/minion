@@ -125,20 +125,59 @@ public final class ChildTaskHost implements AutoCloseable {
     /** Parent sleeps without billing model calls when all available work is physically executing.
      * Any result/failure needing review wakes the parent; blocked dependencies are not counted as running. */
     public boolean onlyExecuting(){
+        return shouldWait("any");
+    }
+    private boolean shouldWait(String mode){
         if(recovered||closed)return false;
-        boolean pending=coordinator.activeExecutions()>0;
-        for(ChildTaskCoordinator.Record r:coordinator.snapshot().records){
-            if(!Arrays.asList("queued","running","reviewed","validated").contains(r.status))return false;
+        List<ChildTaskCoordinator.Record> records=coordinator.snapshot().records;
+        Map<String,ChildTaskCoordinator.Record> byId=new HashMap<String,ChildTaskCoordinator.Record>();
+        for(ChildTaskCoordinator.Record r:records)byId.put(r.assignment.stepId,r);
+        if("all".equals(mode)){
+            for(ChildTaskCoordinator.Record r:records){
+                boolean explicitlyCancelled=isExplicitlyCancelled(r);
+                if(explicitlyCancelled)continue;
+                if(r.assignment.requiresMerge&&"reviewed".equals(r.status))return false;
+                if("running".equals(r.status))return true;
+                if("queued".equals(r.status)&&coordinator.capacity()>0&&dependenciesReady(r,byId))return true;
+            }
+            return false;
+        }
+        boolean pending=false;
+        for(ChildTaskCoordinator.Record r:records){
+            if(isExplicitlyCancelled(r))continue;
+            // A result needing parent review wakes the parent immediately. Old reviewed/validated
+            // records do not disable waiting for a newer concurrent batch.
             if(r.assignment.requiresMerge&&"reviewed".equals(r.status))return false;
-            if("queued".equals(r.status)&&coordinator.capacity()>0)pending=true;
-        }return pending;
+            if(Arrays.asList("returned_needs_review","failed","timed_out",
+                    "interrupted_needs_review","merged_needs_validation").contains(r.status))return false;
+            if("running".equals(r.status))pending=true;
+            if("queued".equals(r.status)&&coordinator.capacity()>0&&dependenciesReady(r,byId))pending=true;
+        }
+        return pending;
+    }
+    private static boolean isExplicitlyCancelled(ChildTaskCoordinator.Record r){
+        return "cancelled".equals(r.status)&&r.error!=null
+                &&!r.error.startsWith("依赖未通过:")&&!"协调器关闭".equals(r.error);
+    }
+    private static boolean dependenciesReady(ChildTaskCoordinator.Record r,
+                                             Map<String,ChildTaskCoordinator.Record> byId){
+        for(String dependency:r.assignment.dependsOn){
+            ChildTaskCoordinator.Record dep=byId.get(dependency);
+            if(dep==null)return false;
+            if("validated".equals(dep.status))continue;
+            if(!dep.assignment.requiresMerge&&"reviewed".equals(dep.status))continue;
+            return false;
+        }
+        return true;
     }
     public boolean mutationsPending(){
-        if(coordinator.activeExecutions()>0)return true;
+        if(coordinator.activeWorkerExecutions()>0)return true;
         if(closed||recovered||coordinator.capacity()==0)return false;
         List<ChildTaskCoordinator.Record> records=coordinator.snapshot().records;
         Map<String,ChildTaskCoordinator.Record> byId=new HashMap<String,ChildTaskCoordinator.Record>();
         for(ChildTaskCoordinator.Record r:records)byId.put(r.assignment.stepId,r);
+        for(ChildTaskCoordinator.Record r:records)
+            if("worker".equals(r.assignment.mode)&&"running".equals(r.status))return true;
         for(ChildTaskCoordinator.Record r:records)if("worker".equals(r.assignment.mode)&&"queued".equals(r.status)){
             boolean ready=true;for(String dependency:r.assignment.dependsOn){ChildTaskCoordinator.Record dep=byId.get(dependency);
                 if(dep==null||!("validated".equals(dep.status)||!dep.assignment.requiresMerge&&"reviewed".equals(dep.status)))ready=false;
@@ -152,8 +191,13 @@ public final class ChildTaskHost implements AutoCloseable {
         if("child_status".equals(action))return ToolResult.success(status(number(args,"offset",0),number(args,"limit",8)).toString());
         if("child_wait".equals(action)){
             int timeout=number(args,"timeoutMillis",10000);if(timeout<0||timeout>30000)return ToolResult.errorWithoutSideEffects("等待须为0..30000毫秒");
+            String mode=text(args,"mode");
+            if(mode==null||mode.trim().isEmpty())mode="any";
+            mode=mode.trim().toLowerCase(Locale.ROOT);
+            if(!Arrays.asList("any","all").contains(mode))
+                return ToolResult.errorWithoutSideEffects("child_wait mode只支持any（任一返回/失败即醒）或all（所有执行静止后醒）");
             long end=System.nanoTime()+java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeout);
-            do{if(!onlyExecuting())break;Thread.sleep(50);}while(System.nanoTime()<end);
+            do{if(!shouldWait(mode))break;Thread.sleep(50);}while(System.nanoTime()<end);
             return ToolResult.success(status(number(args,"offset",0),number(args,"limit",8)).toString());
         }
         if(note.trim().isEmpty())return ToolResult.errorWithoutSideEffects("协调控制必须有note实际依据");
@@ -162,6 +206,7 @@ public final class ChildTaskHost implements AutoCloseable {
         ChildTaskCoordinator.Record r=coordinator.record(step);if(r==null)return ToolResult.errorWithoutSideEffects("stepId未登记");
         int attempt=number(args,"attempt",0);if(attempt!=r.attempt)return ToolResult.errorWithoutSideEffects("需child_status中的当前attempt，防止过期控制");
         if("child_cancel".equals(action))coordinator.cancel(step,note);
+        else if("child_dismiss".equals(action))coordinator.dismissFromParent(step,attempt,note);
         else if("child_retry".equals(action)){
             if(!args.has("sideEffectsChecked")||!args.get("sideEffectsChecked").getAsBoolean())return ToolResult.errorWithoutSideEffects("重试需sideEffectsChecked=true，先实际核对未知副作用；不自动重放");
             coordinator.retryFromParent(step,attempt,note,true);

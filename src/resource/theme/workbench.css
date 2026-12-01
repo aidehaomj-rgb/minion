@@ -1371,6 +1371,34 @@
 .minion-workbench .md-token-diff-add { -fx-fill: -wb-success; }
 .minion-workbench .md-token-diff-del { -fx-fill: -wb-danger; }
 
+.minion-workbench .code-preview,
+.minion-workbench .code-preview .list-view,
+.minion-workbench .code-preview .list-cell {
+    -fx-background-color: -wb-code-bg;
+    -fx-control-inner-background: -wb-code-bg;
+    -fx-text-fill: -wb-code-fg;
+}
+.minion-workbench .code-preview .list-cell,
+.minion-workbench .code-preview .list-cell:filled:hover,
+.minion-workbench .code-preview .list-cell:filled:selected {
+    -fx-padding: 0 8;
+    -fx-background-color: -wb-code-bg;
+    -fx-text-fill: -wb-code-fg;
+}
+.minion-workbench .code-line-row {
+    -fx-background-color: transparent;
+    -fx-font-family: "Consolas", "Microsoft YaHei", monospace;
+    -fx-font-size: 13px;
+}
+.minion-workbench .code-line-number {
+    -fx-text-fill: -wb-muted;
+    -fx-font-family: "Consolas", monospace;
+    -fx-font-size: 12px;
+}
+.minion-workbench .code-preview .list-cell:filled:selected .code-line-row {
+    -fx-background-color: -wb-select;
+}
+
 .minion-workbench .mermaid-card {
     -fx-background-color: -wb-code-bg;
     -fx-border-color: -wb-code-border;
@@ -1587,6 +1615,16 @@
 .minion-workbench.dialog-pane .content.label,
 .minion-workbench.dialog-pane .check-box,
 .minion-workbench.dialog-pane .radio-button { -fx-text-fill: -wb-ink; }
+.minion-workbench.runtime-workbench .radio-button { -fx-text-fill: -wb-ink; }
+.minion-workbench.runtime-workbench .radio-button .radio {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border;
+}
+.minion-workbench.runtime-workbench .radio-button:focused .radio { -fx-border-color: -wb-accent; }
+.minion-workbench.runtime-workbench .radio-button:selected .radio .dot {
+    -fx-background-color: -wb-accent;
+    -fx-background-insets: 0;
+}
 .minion-workbench.dialog-pane .text-field,
 .minion-workbench.dialog-pane .text-area,
 .minion-workbench.dialog-pane .combo-box-base,

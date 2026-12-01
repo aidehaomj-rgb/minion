@@ -6,6 +6,7 @@ import javafx.scene.Node;
 import javafx.scene.control.Label;
 import javafx.scene.text.Text;
 import javafx.scene.text.TextFlow;
+import javafx.scene.layout.VBox;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -14,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertEquals;
 
 public class MainWindowTextSearchTest {
     @BeforeClass public static void startFx() {
@@ -28,6 +30,19 @@ public class MainWindowTextSearchTest {
             Label label = new Label("Ordinary label text");
             assertSame(label, MainWindow.findTextNode(label, "LABEL TEXT"));
             assertNull(MainWindow.findTextNode(flow, "不存在"));
+        });
+    }
+
+    @Test public void collectsDistinctHitsForNextSearchNavigation() throws Exception {
+        fx(()->{
+            TextFlow first=new TextFlow(new Text("命中一"));
+            Label second=new Label("命中二");
+            VBox root=new VBox(first,second);
+            java.util.List<Node> hits=new java.util.ArrayList<Node>();
+            MainWindow.findTextNodes(root,"命中",hits);
+            assertEquals(2,hits.size());
+            assertSame(first,hits.get(0));
+            assertSame(second,hits.get(1));
         });
     }
 

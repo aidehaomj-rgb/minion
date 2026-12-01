@@ -96,7 +96,7 @@ public final class SessionHooks {
                     arguments=bounded;
                 }
                 input.add("arguments",arguments);
-                java.util.concurrent.locks.Lock lock=ToolExecutionGuard.exclusiveWorkspaceLock();lock.lockInterruptibly();
+                java.util.concurrent.locks.Lock lock=ToolExecutionGuard.exclusiveWorkspaceLock(root);lock.lockInterruptibly();
                 try{
                     if(approved!=a||!a.hash.equals(hash(readConfiguration())))throw new IOException("配置改变或已禁用，需重新批准");
                     execute(h,input,receipt,a,epoch);

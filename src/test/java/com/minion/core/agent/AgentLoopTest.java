@@ -116,7 +116,7 @@ public class AgentLoopTest {
         assertEquals("原目标核查全部记录并生成Excel",loop.session().taskState.objective);
         assertTrue(loop.session().taskState.guidance.contains("只新增列宽要求，不重新分析"));
         String system=llm.requests.get(llm.requests.size()-1).messages.stream()
-                .filter(m->m.origin==Message.Origin.TASK_CONTROL).map(m->m.content).collect(java.util.stream.Collectors.joining("\n"));
+                .map(m->m.content==null?"":m.content).collect(java.util.stream.Collectors.joining("\n"));
         assertTrue(system.contains("原目标核查全部记录并生成Excel"));
         assertTrue(system.contains("只新增列宽要求，不重新分析"));
         loop.shutdown();
@@ -133,10 +133,11 @@ public class AgentLoopTest {
         assertEquals("你好", loop.messages().get(0).content);
         assertEquals(Message.Role.ASSISTANT, loop.messages().get(1).role);
         assertEquals("好的", loop.messages().get(1).content);
-        // 请求 = system + 全部历史
+        // 请求 = system + 稳定项目控制 + 全部历史；动态控制附在末条历史，不再伪造尾部 USER
         assertEquals(Message.Role.SYSTEM, llm.lastRequestMessages.get(0).role);
         assertEquals(3, llm.lastRequestMessages.size());
         assertEquals(Message.Origin.TASK_CONTROL,llm.lastRequestMessages.get(1).origin);
+        assertTrue(llm.lastRequestMessages.get(2).content.contains("<minion_context>"));
         assertEquals(1, ui.contentParts.size());
     }
 
@@ -146,7 +147,8 @@ public class AgentLoopTest {
         AgentLoop loop = newLoop();
         loop.runUserTurn("qoder可以用到fable5.2和gpt6吗");
         assertEquals(1, llm.requests.size());
-        assertTrue(llm.lastRequestMessages.get(0).content.contains("当前回合模式：普通"));
+        assertTrue(llm.lastRequestMessages.stream().anyMatch(m->m.content!=null
+                &&m.content.contains("当前回合模式：普通")));
         assertTrue(llm.stopReviewRequests.isEmpty());
         assertTrue(loop.lastTurnSucceeded());
         assertEquals("completed", loop.session().taskState.status);
@@ -203,7 +205,8 @@ public class AgentLoopTest {
         AgentLoop loop = newLoop();
         loop.requestExecutionMode(ExecutionMode.GOAL);
         loop.runUserTurn("持续检查并给出结论");
-        assertTrue(llm.lastRequestMessages.get(0).content.contains("当前回合模式：目标"));
+        assertTrue(llm.lastRequestMessages.stream().anyMatch(m->m.content!=null
+                &&m.content.contains("当前回合模式：目标")));
         assertEquals(ExecutionMode.GOAL,loop.currentExecutionMode());
     }
 
@@ -753,8 +756,13 @@ public class AgentLoopTest {
         public void streamChat(List<Message> messages, List<JsonObject> tools, StreamHandler handler)
                 throws LlmException {
             calls++;
-            Message last = messages.get(messages.size() - 1);
-            if (last.role != Message.Role.USER) {
+            int lastUser=-1,assistantAfter=0;
+            for(int i=0;i<messages.size();i++){
+                Message message=messages.get(i);
+                if(message.isUserInstruction()){lastUser=i;assistantAfter=0;}
+                else if(lastUser>=0&&message.role==Message.Role.ASSISTANT)assistantAfter++;
+            }
+            if (lastUser<0||assistantAfter>0) {
                 // 工具结果已入史：本轮的 LLM 请求一律网络失败（含长重试期间的每次重发）
                 throw new LlmException(LlmException.Type.NETWORK, "模拟网络错误", true);
             }
@@ -1058,8 +1066,10 @@ public class AgentLoopTest {
         assertEquals("收到补充", msgs.get(4).content);
         // 第二轮请求：补充是最后一条（检查点注入后、请求构建前；请求首条为 system）
         List<Message> req2 = llm.requests.get(1).messages;
-        assertEquals("注意边界条件", req2.get(req2.size() - 1).content);
-        assertTrue(req2.get(req2.size() - 1).supplement);
+        Message sentSupplement=null;
+        for(Message message:req2)if(message.supplement&&message.content!=null
+                &&message.content.startsWith("注意边界条件"))sentSupplement=message;
+        assertNotNull(sentSupplement);
     }
 
     /** 需求4：回合自然结束时未注入的补充挂起，下次发送开头合并（顺序：补充→用户输入） */
@@ -1361,8 +1371,9 @@ public class AgentLoopTest {
         assertEquals("按方案B执行", msgs.get(3).content);
         // 第二轮请求：tool 消息前紧跟含对应 tool_call_id 的 assistant 消息（API 契约）
         List<Message> req2 = llm.requests.get(1).messages;
-        assertEquals(Message.Role.ASSISTANT, req2.get(req2.size() - 2).role);
-        assertEquals(Message.Role.TOOL, req2.get(req2.size() - 1).role);
+        int toolAt=-1;for(int i=req2.size()-1;i>=0;i--)if(req2.get(i).role==Message.Role.TOOL){toolAt=i;break;}
+        assertTrue(toolAt>0);
+        assertEquals(Message.Role.ASSISTANT, req2.get(toolAt-1).role);
     }
 
     /** 需求6：AskUserQuestion 挂起时中断 → 退出 + 半轮 tool_call 被清洗（不留未配对残留） */
@@ -1410,7 +1421,7 @@ public class AgentLoopTest {
         assertTrue(msgs.get(3).content.contains("<skill name=\"brainstorming\">"));
         // 第二轮请求已携带技能正文（最后一条消息）
         List<Message> req2 = llm.requests.get(1).messages;
-        assertTrue(req2.get(req2.size() - 1).content.contains("正文：先澄清需求"));
+        assertTrue(req2.stream().anyMatch(m->m.content!=null&&m.content.contains("正文：先澄清需求")));
     }
 
     /** setAllSkills 接线：技能目录进 loop（Skill 工具可访问、子 agent 系统提示词含目录段） */
@@ -1563,19 +1574,19 @@ public class AgentLoopTest {
         assertEquals(Arrays.asList(1, 0), ui.retryAttempts());
     }
 
-    /** 503 不进长重试：仍快速重试 1 次后报错（仅 500/502 扩展） */
+    /** V2.5：503/504/408 与 500/502 一样进入瞬时故障长重试。 */
     @Test
     public void serverError503_notLongRetried() {
         llm.addTurnThrow(LlmException.of(503, "unavailable"));
         llm.addTurnThrow(LlmException.of(503, "unavailable"));
+        llm.addTurn("服务恢复后已完成。");
         AgentLoop loop = newLoop();
         loop.retryPolicy = new RetryPolicy(10, 0, 10, 60000);
         loop.runUserTurn("任务");
-        assertEquals(2, llm.requests.size()); // 原始 + 1 次快速重试
-        assertEquals(1, ui.warnings.size());
-        assertTrue(ui.warnings.get(0).contains("自动重试 1 次"));
-        assertEquals(1, ui.errors.size());
-        assertTrue(ui.retryAttempts().isEmpty()); // 未进长重试：无进度回调
+        assertEquals(3, llm.requests.size()); // 原始 + 2 次长重试后成功
+        assertTrue(ui.retryAttempts().contains(1));
+        assertTrue(ui.errors.isEmpty());
+        assertTrue(loop.lastTurnSucceeded());
     }
 
     /** 重试循环内错误码切换（429 → 500）：进度携带最近一次错误码/响应体，退出末位复位 */
@@ -1812,14 +1823,14 @@ public class AgentLoopTest {
         tc.arguments = "{\"text\":\"scan\"}";
         llm.addTurnWithTools(Collections.singletonList(tc), null);
         llm.addTurn("找到两个文件了");
+        llm.addTurn("两个表格的结论如下：关键字段一致，差异集中在金额列。");
         AgentLoop loop = newLoop();
         loop.runUserTurn("分析两个表格并生成结果");
 
-        // 主流对齐第二轮补丁：有工具回执的普通模式回合，进度措辞不再拦截——模型 stop 即回合结束
         assertEquals("stopReviews="+llm.stopReviewRequests+" warnings="+ui.warnings+" requests="+llm.requests.size(),
-                2, llm.requests.size());
+                3, llm.requests.size());
         assertTrue(loop.lastTurnSucceeded());
-        assertTrue(loop.messages().get(loop.messages().size() - 1).content.startsWith("找到两个文件了"));
+        assertTrue(loop.messages().get(loop.messages().size() - 1).content.startsWith("两个表格的结论如下"));
     }
 
     @Test
@@ -1893,9 +1904,12 @@ public class AgentLoopTest {
         loop.runUserTurn("继续复杂任务");
 
         assertEquals(2, llm.requests.size());
-        Message hint = llm.requests.get(1).messages.get(llm.requests.get(1).messages.size() - 1);
-        assertEquals(Message.Role.USER, hint.role);
-        assertTrue("Qwen 恢复提示必须带模板级关闭思考指令", hint.content.startsWith("/no_think"));
+        Message hint = llm.requests.get(1).messages.stream()
+                .filter(m->m.role==Message.Role.USER&&m.content!=null&&m.content.contains("/no_think"))
+                .findFirst().orElseThrow(AssertionError::new);
+        assertEquals("assistant 结尾的续接必须新增 USER 尾消息",
+                Message.Role.USER,llm.requests.get(1).messages.get(llm.requests.get(1).messages.size()-1).role);
+        assertTrue("Qwen 恢复提示必须带模板级关闭思考指令", hint.content.contains("/no_think"));
         assertTrue(hint.content.contains("只生成了思考过程"));
         assertEquals("纯思考不能作为 assistant 存入历史", 2, loop.messages().size());
         assertEquals("已完成并给出实际结果", loop.messages().get(1).content);
@@ -1998,9 +2012,10 @@ public class AgentLoopTest {
 
         assertEquals("stopReviews="+llm.stopReviewRequests+" warnings="+ui.warnings+" requests="+llm.requests.size(),
                 3, llm.requests.size());
-        Message hint = llm.requests.get(2).messages.get(llm.requests.get(2).messages.size() - 1);
-        assertTrue(hint.content.contains("统一结束检查"));
-        assertTrue(hint.content.contains("已完成步骤不能重跑"));
+        String hint = llm.requests.get(2).messages.stream().map(m->m.content==null?"":m.content)
+                .collect(java.util.stream.Collectors.joining("\n"));
+        assertTrue(hint.contains("统一结束检查"));
+        assertTrue(hint.contains("已完成步骤不能重跑"));
         assertEquals("warnings="+ui.warnings+" reviews="+llm.stopReviewRequests,
                 2,llm.stopReviewRequests.size());
         assertTrue(ui.warnings.toString().contains("最终交付尚未确认"));
@@ -2025,8 +2040,10 @@ public class AgentLoopTest {
         assertEquals(3, llm.requests.size());
         assertEquals("损坏调用不能执行", 1, ui.toolCalls.size());
         assertTrue(ui.warnings.toString().contains("JSON 损坏"));
-        Message repair = llm.requests.get(1).messages.get(llm.requests.get(1).messages.size() - 1);
-        assertTrue(repair.content.startsWith("/no_think"));
+        Message repair = llm.requests.get(1).messages.stream()
+                .filter(m->m.role==Message.Role.USER&&m.content!=null&&m.content.contains("/no_think"))
+                .findFirst().orElseThrow(AssertionError::new);
+        assertTrue(repair.content.contains("/no_think"));
         assertTrue(repair.content.contains("content 每块不超过1000字符"));
         assertTrue(repair.content.contains("mode=append"));
     }
@@ -2095,7 +2112,7 @@ public class AgentLoopTest {
         loop.runUserTurn("继续完成之前的任务");
 
         assertEquals("跨回合阶段性回复必须继续并落实动作 stopReviews="+llm.stopReviewRequests
-                +" warnings="+ui.warnings+" requests="+llm.requests.size(), 3, llm.requests.size());
+                +" warnings="+ui.warnings+" requests="+llm.requests.size(), 4, llm.requests.size());
         assertTrue(ui.warnings.toString().contains("阶段性回复"));
         assertTrue(loop.messages().get(loop.messages().size() - 1).content.startsWith("Excel 已生成并验证。"));
         assertTrue(llm.stopReviewRequests.get(0).contains("扫描完成"));

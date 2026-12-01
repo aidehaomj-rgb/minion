@@ -117,6 +117,7 @@ public class ProjectMemoryRecallPerformanceTest {
         ProjectMemoryStore.Entry current = verified(store, "报表改为核验明细", details);
         MemoryRecallQuery query = MemoryRecallQuery.from("报表改为核验明细");
         ProjectMemoryStore.Scope scope = new ProjectMemoryStore.Scope(); scope.taskId = "task-a"; scope.revision = 2; scope.path = "data/report.csv";
+        scope.pathFilterExplicit=true;
         assertEquals(current.id, store.recall(query, 1, scope).get(0).id);
         scope.revision = 1; assertTrue(store.recall(query, 1, scope).isEmpty());
         scope.revision = 2; scope.taskId = "task-b"; assertTrue(store.recall(query, 1, scope).isEmpty());

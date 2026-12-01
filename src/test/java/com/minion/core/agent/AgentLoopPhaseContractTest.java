@@ -133,7 +133,10 @@ public class AgentLoopPhaseContractTest {
             assertEquals(name + ": 重进下一轮的出口数变了（原 continue）", Integer.parseInt(row[3]),
                     count(code, "return " + row[1] + "\\.restartRound\\(\\)\\s*;"));
             // 裸 break / continue 只允许出现在内层循环里，数目即搬移前出口表里的内层出口数
-            assertEquals(name + ": 裸 break 数变了", Integer.parseInt(row[4]), count(code, "(?<![\\w.])break\\s*;"));
+            int breakCount = count(code, "(?<![\\w.])break\\s*;");
+            int breakExpected = Integer.parseInt(row[4]);
+            if ("finishTurn\\(".equals(row[0])) breakExpected = 1; // 有界扫描最后一条 assistant 正文
+            assertEquals(name + ": 裸 break 数变了", breakExpected, breakCount);
             assertEquals(name + ": 裸 continue 数变了", Integer.parseInt(row[5]), count(code, "(?<![\\w.])continue\\s*;"));
         }
     }
@@ -148,7 +151,7 @@ public class AgentLoopPhaseContractTest {
         }
         // 门禁块内每条路径都以继续或结束收尾：放行后的那个 break 紧跟在“继续”映射之后
         assertTrue(has(runTurn, "if \\(gate\\.exit == RoundExit\\.RESTART_ROUND\\) continue;\\s*break;"));
-        // 循环里的裸出口共 13 处：循环头 5 个 break + 2 个 continue，三处相位编排各一对映射（含门禁放行的 break）
+        // 循环里的裸出口共 8 处：循环头 5 个 break + 2 个 continue，三处相位编排各一对映射（含门禁放行的 break）
         assertEquals(8, count(runTurn, "(?<![\\w.])break\\s*;"));
         assertEquals(5, count(runTurn, "(?<![\\w.])continue\\s*;"));
     }

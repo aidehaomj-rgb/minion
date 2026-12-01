@@ -92,6 +92,7 @@ public class DbTool implements Tool, AutoCloseable {
 
     @Override
     public String name() { return type.toolName(); }
+    public DbType dbType(){return type;}
 
     @Override
     public String description() {

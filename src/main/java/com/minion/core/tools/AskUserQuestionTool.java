@@ -61,10 +61,16 @@ public class AskUserQuestionTool implements Tool {
     private volatile QaLedger ledger;
     /** false 时仅记录不去重（intent.ledger.dedupe） */
     private volatile boolean ledgerDedupe = true;
+    /** Non-interactive owners (Team/headless background) fail fast instead of waiting forever. */
+    private volatile String unavailableReason;
 
     public void setQaLedger(QaLedger ledger, boolean dedupe) {
         this.ledger = ledger;
         this.ledgerDedupe = dedupe;
+    }
+
+    public void setUnavailableReason(String reason) {
+        unavailableReason = reason == null || reason.trim().isEmpty() ? null : reason.trim();
     }
 
     public AskUserQuestionTool(AgentUi ui) { this.ui = ui; }
@@ -143,6 +149,9 @@ public class AskUserQuestionTool implements Tool {
 
     @Override
     public ToolResult execute(JsonObject args) throws Exception {
+        String unavailable=unavailableReason;
+        if(unavailable!=null)
+            return ToolResult.errorWithoutSideEffects("当前后台执行环境不能等待用户回答："+unavailable);
         // 参数先规范化：question 键可能被模型写丢（见类注释），逐级降级后仍为空才算真提不出内容
         Ask ask = normalize(args);
         final boolean malformed;

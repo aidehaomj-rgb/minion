@@ -111,7 +111,7 @@ public class StopAdjudicatorCharacterizationTest {
         state().begin("生成报表", false);
         loop.session().todos.items.add(new TodoList.TodoItem("未完成事项", false));
         StopGate.Snapshot s = snapshot("做完了");
-        assertEquals("主任务待办尚未完成", s.blocking);
+        assertEquals("主任务待办尚未完成（0/1）", s.blocking);
         JsonObject f = facts(s);
         assertTrue(f.get("structured").getAsBoolean());
         assertTrue(f.get("todos").getAsString().contains("未完成事项"));

@@ -32,8 +32,10 @@ public class KeyBindingsAndVimTest {
         assertEquals("escape,escape", registry.sequenceOf("rewind_selector"));
         assertEquals("新建对话（选项目）：提示里一直写着 Ctrl+N，2026-11-28 起真的有了", "new_session", registry.match(true, false, false, "n"));
         assertEquals("global_search", registry.match(true, false, true, "f"));
+        assertEquals("chat_find", registry.match(true, false, false, "f"));
         assertEquals("ctrl+n", registry.shortcutOf("new_session"));
         assertEquals("ctrl+shift+f", registry.shortcutOf("global_search"));
+        assertEquals("ctrl+f", registry.shortcutOf("chat_find"));
         assertTrue("出现在 /keybindings 清单里，用户才知道能改", registry.describe().contains("new_session"));
 
         Path overrides = tmp.newFolder().toPath().resolve(".minion/keybindings.json");

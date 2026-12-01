@@ -72,7 +72,8 @@ public class SessionHooksTest {
     }
     @Test public void cancellationWhileWaitingForSharedGateNeverStartsProcess()throws Exception {
         SessionHooks h=configure("before_complete","ok",5000);approve(h);
-        java.util.concurrent.locks.Lock gate=ToolExecutionGuard.exclusiveWorkspaceLock();gate.lock();
+        java.util.concurrent.locks.Lock gate=ToolExecutionGuard.exclusiveWorkspaceLock(
+                root());gate.lock();
         java.util.concurrent.atomic.AtomicReference<JsonObject> result=new java.util.concurrent.atomic.AtomicReference<JsonObject>();
         java.util.concurrent.atomic.AtomicReference<Throwable> error=new java.util.concurrent.atomic.AtomicReference<Throwable>();
         Thread worker=new Thread(()->{try{result.set(h.run("before_complete","Write",new JsonObject(),null));}catch(Throwable t){error.set(t);}});

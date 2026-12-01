@@ -251,8 +251,17 @@ public class Config {
     /** v2.4 §5.3 压缩后文件重读（默认 true；无读状态时零影响） */
     public boolean compactRestoreEnabled() { return Boolean.parseBoolean(get("compact.restore.enabled", "true")); }
 
-    /** v2.4 §6.1 MINION.md 自动发现（默认 false=不发现，projectMd 原行为不变；replica-offline 开启） */
+    /** v2.5: layered MINION.md discovery is enabled by default; --bare still disables it. */
     public boolean instructionsEnabled() { return Boolean.parseBoolean(get("instructions.enabled", "false")); }
+
+    public int childRoundLimit() {
+        try { return Math.max(1,Math.min(1000,Integer.parseInt(get("agent.child.roundLimit","100").trim()))); }
+        catch (RuntimeException invalid) { return 100; }
+    }
+
+    public boolean episodeMemoryEnabled() {
+        return Boolean.parseBoolean(get("memory.episodes.enabled", "true"));
+    }
 
     /** v2.4 §5.4 ToolSearch 延迟加载（默认 false 保守起步；验证 token 节省 ≥40% 后改默认 true） */
     public boolean toolSearchEnabled() { return Boolean.parseBoolean(get("toolsearch.enabled", "false")); }

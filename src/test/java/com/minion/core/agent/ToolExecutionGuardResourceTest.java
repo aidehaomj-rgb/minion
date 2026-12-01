@@ -13,6 +13,17 @@ import java.util.concurrent.locks.*;
 import static org.junit.Assert.*;
 
 public class ToolExecutionGuardResourceTest {
+    @Test public void workspaceLocksAreIsolatedByExecutionRoot()throws Exception{
+        java.nio.file.Path first=java.nio.file.Files.createTempDirectory("minion-lock-a");
+        java.nio.file.Path second=java.nio.file.Files.createTempDirectory("minion-lock-b");
+        java.util.concurrent.locks.Lock held=ToolExecutionGuard.exclusiveWorkspaceLock(first);
+        held.lock();
+        try{
+            java.util.concurrent.locks.Lock other=ToolExecutionGuard.exclusiveWorkspaceLock(second);
+            assertTrue("不同工作根不得共享全进程写锁",other.tryLock(100,java.util.concurrent.TimeUnit.MILLISECONDS));
+            other.unlock();
+        }finally{held.unlock();}
+    }
     @Test public void processWaitDoesNotHoldWorkspaceLock() throws Exception {
         Workspace w=workspace();ToolExecutionGuard waiter=new ToolExecutionGuard(w,false),writer=new ToolExecutionGuard(w,false);
         CountDownLatch waiting=new CountDownLatch(1),release=new CountDownLatch(1);ExecutorService pool=Executors.newFixedThreadPool(2);
@@ -29,6 +40,14 @@ public class ToolExecutionGuardResourceTest {
     private static Tool tool(final String name,final Body body) {
         return new Tool(){public String name(){return name;}public String description(){return "fixture";}
             public JsonObject schema(){return new JsonObject();}public ToolResult execute(JsonObject args)throws Exception{return body.run(args);}};
+    }
+    private static Tool readOnlyTool(final String name,final Body body) {
+        return new Tool(){
+            public String name(){return name;}public String description(){return "fixture";}
+            public JsonObject schema(){return new JsonObject();}
+            public boolean isReadOnly(JsonObject args){return true;}
+            public ToolResult execute(JsonObject args)throws Exception{return body.run(args);}
+        };
     }
     private JsonObject args(String json){return JsonParser.parseString(json).getAsJsonObject();}
     private Workspace workspace()throws Exception{return new Workspace(temp.newFolder().getAbsolutePath());}
@@ -55,6 +74,25 @@ public class ToolExecutionGuardResourceTest {
             assertTrue("independent known outputs must not use global write lock",second.await(3,TimeUnit.SECONDS));
             release.countDown();assertTrue(fa.get(3,TimeUnit.SECONDS).ok);assertTrue(fb.get(3,TimeUnit.SECONDS).ok);
         }finally{release.countDown();pool.shutdownNow();}
+    }
+    @Test public void declaredReadOnlyToolsDoNotTakeTheGlobalWriteLock() throws Exception {
+        Workspace w=workspace();ToolExecutionGuard lsp=new ToolExecutionGuard(w,false),reader=new ToolExecutionGuard(w,false);
+        CountDownLatch started=new CountDownLatch(1),other=new CountDownLatch(1),release=new CountDownLatch(1);
+        ExecutorService pool=Executors.newFixedThreadPool(2);
+        try{
+            Future<ToolResult> first=pool.submit(()->lsp.execute(readOnlyTool("Lsp",x->hold(started,release)),new JsonObject()));
+            assertTrue(started.await(3,TimeUnit.SECONDS));
+            Future<ToolResult> second=pool.submit(()->reader.execute(tool("Read",x->{other.countDown();return ToolResult.success("ok");}),args("{\"path\":\"a.txt\"}")));
+            assertTrue("declared read-only tool must use read lock",other.await(2,TimeUnit.SECONDS));
+            release.countDown();assertTrue(first.get(3,TimeUnit.SECONDS).ok);assertTrue(second.get(3,TimeUnit.SECONDS).ok);
+        }finally{release.countDown();pool.shutdownNow();}
+    }
+    @Test public void validationOnlyBuildRunsAreRepeatable() {
+        assertTrue(ReliabilityService.repeatableValidation("Build",args("{\"action\":\"test\"}")));
+        assertTrue(ReliabilityService.repeatableValidation("Build",args("{\"action\":\"build\"}")));
+        assertTrue(ReliabilityService.repeatableValidation("Build",args("{\"action\":\"syntax_check\"}")));
+        assertFalse(ReliabilityService.repeatableValidation("Build",args("{\"action\":\"package\"}")));
+        assertFalse(ReliabilityService.repeatableValidation("Bash",args("{\"command\":\"deploy\"}")));
     }
     @Test public void sameWorkbookWriteAndReadAcrossGuardsStaySerialized()throws Exception{
         Workspace w=workspace();Path file=Paths.get(w.workDir(),"book.xlsx");Files.write(file,new byte[]{1});
@@ -94,14 +132,33 @@ public class ToolExecutionGuardResourceTest {
         }finally{release.countDown();pool.shutdownNow();}
     }
     @Test public void unknownShellCannotShrinkScopeByClaimingAnOutputPath()throws Exception{
-        Workspace a=workspace(),b=workspace();ToolExecutionGuard ga=new ToolExecutionGuard(a,false),gb=new ToolExecutionGuard(b,false);
+        Workspace a=workspace(),b=a;ToolExecutionGuard ga=new ToolExecutionGuard(a,false),gb=new ToolExecutionGuard(b,false);
         ExecutorService pool=Executors.newFixedThreadPool(2);CountDownLatch started=new CountDownLatch(1),read=new CountDownLatch(1),release=new CountDownLatch(1);
         try{
             Future<ToolResult> shell=pool.submit(()->ga.execute(tool("Bash",x->hold(started,release)),args("{\"command\":\"unknown.exe\",\"outputPath\":\"declared.txt\"}")));
             assertTrue(started.await(3,TimeUnit.SECONDS));
+            java.util.concurrent.locks.Lock probe=ToolExecutionGuard.exclusiveWorkspaceLock(
+                    java.nio.file.Paths.get(a.workDir()));
+            assertFalse("unknown Bash must hold its execution-root write gate",
+                    probe.tryLock(80,TimeUnit.MILLISECONDS));
             Future<ToolResult> reader=pool.submit(()->gb.execute(tool("Read",x->{read.countDown();return ToolResult.success("ok");}),args("{\"path\":\"independent.txt\"}")));
             assertFalse(read.await(80,TimeUnit.MILLISECONDS));release.countDown();
             assertTrue(shell.get(3,TimeUnit.SECONDS).ok);assertTrue(reader.get(3,TimeUnit.SECONDS).ok);
+        }finally{release.countDown();pool.shutdownNow();}
+    }
+    @Test public void unknownShellsUseTheirExecutionRootGateAndDifferentProjectsCanOverlap()throws Exception {
+        Workspace a=workspace(),b=workspace();ToolExecutionGuard ga=new ToolExecutionGuard(a,false),gb=new ToolExecutionGuard(b,false);
+        ExecutorService pool=Executors.newFixedThreadPool(2);
+        CountDownLatch first=new CountDownLatch(1),second=new CountDownLatch(1),release=new CountDownLatch(1);
+        try{
+            Future<ToolResult> fa=pool.submit(()->ga.execute(tool("Bash",x->hold(first,release)),
+                    args("{\"command\":\"unknown.exe proc-a\"}")));
+            assertTrue(first.await(3,TimeUnit.SECONDS));
+            Future<ToolResult> fb=pool.submit(()->gb.execute(tool("Python",x->{second.countDown();return ToolResult.success("ok");}),
+                    args("{\"code\":\"print('b')\"}")));
+            assertTrue("different execution roots must not share the unknown-code write gate",
+                    second.await(3,TimeUnit.SECONDS));
+            release.countDown();assertTrue(fa.get(3,TimeUnit.SECONDS).ok);assertTrue(fb.get(3,TimeUnit.SECONDS).ok);
         }finally{release.countDown();pool.shutdownNow();}
     }
     @Test public void browserInstanceClaimsDoNotBypassSharedBrowserLeaseOrBlockFiles()throws Exception{

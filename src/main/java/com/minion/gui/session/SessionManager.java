@@ -629,6 +629,7 @@ public class SessionManager {
         final String ideKey = ideBridgeKey(Paths.get(w.workDir));
         ConfirmGate gate = new ConfirmGate(config, new com.minion.core.bridge.IdeConfirmUi(confirmUi,
                 () -> com.minion.core.bridge.IdeConfirmUi.channel(ideBridges.get(ideKey))));
+        gate.setWorkspaceRoot(Paths.get(w.workDir));
         applyConversationPermission(gate, w.conversationPermission);
         gate.setProjectSettings(
                 java.nio.file.Paths.get(w.workDir, ".minion", "settings.json"),
@@ -912,6 +913,13 @@ public class SessionManager {
      * 全部工具算成跳过，设置页「N 工具」显示 0 而工具实际可用。
      */
     private void registerMcpTools(ToolRegistry registry, McpServer server) {
+        java.util.Set<String> advertised=new java.util.HashSet<String>();
+        for(McpToolInfo info:server.tools)advertised.add(info.name.toLowerCase(java.util.Locale.ROOT));
+        for(Tool tool:registry.all()){
+            if(tool instanceof McpProxyTool&&server.name.equals(((McpProxyTool)tool).serverName())
+                    &&!advertised.contains(tool.name().toLowerCase(java.util.Locale.ROOT)))
+                registry.remove(tool.name());
+        }
         int skipped = 0;
         for (McpToolInfo info : server.tools) {
             Tool exist = registry.get(info.name);
@@ -921,7 +929,8 @@ public class SessionManager {
             }
             if (exist instanceof McpProxyTool
                     && server.name.equals(((McpProxyTool) exist).serverName())) {
-                continue; // 本服务器此前已注册（连接完成回调/兜底路径），幂等跳过
+                registry.register(new McpProxyTool(mcp, server.name, info, !config.mcpConfirmSkip()));
+                continue; // 更新 schema/description，不覆盖其他服务器或内置工具
             }
             skipped++; // 与内置工具或其它 MCP 服务器同名：本服务器此工具注册不上
         }
@@ -935,7 +944,6 @@ public class SessionManager {
 
     /** 连接完成（工具表变化）：补注册进所有存活会话（连接线程回调，只读遍历会话列表） */
     private void registerMcpToolsToAllSessions(McpServer server) {
-        if (server.tools == null || server.tools.isEmpty()) return;
         for (WorkspaceCtx ctx : ctxByName.values()) {
             for (SessionHandle h : ctx.sessions) {
                 if (!h.isLoaded()) continue;
@@ -1095,25 +1103,21 @@ public class SessionManager {
 
     /** §10.7 后台账本只读访问（任务面板/停止；null=无该会话注册表） */
     public com.minion.core.agent.RuntimeJobRegistry backgroundRegistryOf(String sessionId) {
-        com.minion.core.tools.dev.ProcessTool p = processBySession.get(sessionId);
-        if (p == null) return null;
-        try { return p.runtimeJobs(); } catch (Exception e) { return null; }
+        SessionHandle h=sessionById(sessionId);
+        return h==null||h.loop==null?null:h.loop.peekRuntimeJobs();
     }
 
-    /** §10.7 停止后台任务（用户手势直达 ProcessTool.stop；进程树清理由其负责） */
+    /** §10.7 停止后台任务（按账本 job.kind 分发；不触发 ProcessTool 惰性自建） */
     public String stopBackgroundTask(String sessionId, String jobId) {
-        com.minion.core.tools.dev.ProcessTool p = processBySession.get(sessionId);
-        if (p == null) return "无该会话的后台任务注册表";
-        try {
-            com.google.gson.JsonObject args = new com.google.gson.JsonObject();
-            args.addProperty("action", "stop");
-            args.addProperty("id", jobId);
-            com.minion.core.tools.ToolResult r = p.execute(args);
-            return r.ok ? "已请求停止 " + jobId + (r.output == null ? "" : "\n" + r.output)
-                    : "停止失败: " + r.output;
-        } catch (Exception e) {
-            return "停止失败: " + e.getMessage();
-        }
+        SessionHandle h=sessionById(sessionId);
+        return h==null||h.loop==null?"无该会话的运行账本":h.loop.stopRuntimeJob(jobId);
+    }
+
+    private SessionHandle sessionById(String sessionId){
+        if(sessionId==null)return null;
+        for(WorkspaceCtx ctx:ctxByName.values())
+            for(SessionHandle h:ctx.sessions)if(sessionId.equals(h.id))return h;
+        return null;
     }
 
     /**
@@ -1564,6 +1568,8 @@ public class SessionManager {
     }
 
     private void configureAgentRuntime(AgentLoop loop,WorkspaceCtx ctx,Session parent) {
+        loop.setChildRoundLimit(config.childRoundLimit());
+        loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
         // §13.1 分层链随活动空间装配（configureAgentRuntime 在会话创建/恢复时执行）
         config.attachSettingsChain(ctx.settingsChain);
         // §10.9 持续信任：Hook 附加 workspace 持久信任库并尝试跨会话恢复（全部指纹匹配才免提示启用）
@@ -1742,7 +1748,10 @@ public class SessionManager {
             for(Listener l:listeners)l.onSessionQueueChanged(h);
         }
     }
-    public void background(Runnable work) { branches.submit(work); }
+    public boolean background(Runnable work) {
+        try { branches.submit(work); return true; }
+        catch (java.util.concurrent.RejectedExecutionException closed) { return false; }
+    }
     public void saveSettings(SessionHandle h) { if(ensureLoaded(h)&&!h.running) persist(h); }
 
     public static final class SideQuestion {

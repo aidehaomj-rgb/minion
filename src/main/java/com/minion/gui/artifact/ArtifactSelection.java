@@ -20,6 +20,9 @@ public final class ArtifactSelection {
                     ||GeneratedArtifact.REFERENCE.equals(artifact.kind))
                 && userFacingFile(artifact.path);
     }
+    public static boolean autoOpenable(GeneratedArtifact artifact){
+        return presentable(artifact);
+    }
     public static boolean userFacingFile(String path){
         if(path==null)return false;
         String name=path.trim();
@@ -34,7 +37,7 @@ public final class ArtifactSelection {
         final String task=session.taskState==null?null:session.taskState.id;
         out.removeIf(a->!presentable(a));
         out.sort((a,b)->{
-            int kind=Integer.compare(rank(a.kind),rank(b.kind));
+            int kind=Integer.compare(rank(a),rank(b));
             if(kind!=0)return kind;
             int scope=Boolean.compare(Objects.equals(task,b.taskId),Objects.equals(task,a.taskId));
             return scope!=0?scope:Long.compare(b.updatedAt,a.updatedAt);
@@ -45,7 +48,8 @@ public final class ArtifactSelection {
         if(session!=null&&path!=null)for(GeneratedArtifact item:session.artifactsSnapshot())if(item!=null&&path.equals(item.path))return item;
         return null;
     }
-    private static int rank(String kind){
-        return GeneratedArtifact.DELIVERABLE.equals(kind)?0:1;
+    private static int rank(GeneratedArtifact artifact){
+        if(artifact==null)return 3;
+        return GeneratedArtifact.DELIVERABLE.equals(artifact.kind)?0:1;
     }
 }
