@@ -819,7 +819,10 @@ public class AgentLoop {
         });
         this.executionGuard.mutationAuthorizer((name,args)->{
             for(ChildTaskHost retired:retiredChildHosts)if(retired.mutationsPending())throw new IllegalStateException("旧修订子任务尚未物理退出，暂不执行主任务写入");
-            ChildTaskHost host=childHost;if(host!=null&&host.mutationsPending())throw new IllegalStateException("子任务正在执行或等待依赖；先child_status/child_review/child_wait，写入工具未执行");
+            // 办公室实测（2026-12-01）：子任务空转时主 Agent 被这条拒绝拦住，提示只让它去查/登记/等，登记又因没有证据被拒，
+            // 于是反复尝试十几次。把出路写明白：可以取消，再缩小分工重派或自己接手
+            ChildTaskHost host=childHost;if(host!=null&&host.mutationsPending())throw new IllegalStateException("子任务正在执行或等待依赖；先child_status/child_review/child_wait，写入工具未执行。"
+                    + "若某子任务长时间没有新进展（见child_status的idleSeconds/emptyRounds），用child_cancel(stepId,attempt,note)取消它，再缩小分工重派或由你接手");
             // §8.1 后台写入型子任务没有写范围隔离：其在执行/排队期间主任务不写入，避免并发改同一文件
             if(backgroundWorkerBusy())throw new IllegalStateException("后台写入型子任务正在执行或排队，主任务暂不写入；先用 AgentControl child_wait 等其返回");
         });

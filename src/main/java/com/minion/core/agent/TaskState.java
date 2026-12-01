@@ -77,6 +77,9 @@ public final class TaskState {
         public String outputDir;
         public int contextTokens,maxContextTokens,inputTokens,outputTokens,reasoningTokens;
         public boolean usageEstimated;
+        /** 子 Agent 的进展心跳（child_status 的 idleSeconds / emptyRounds）：最近一次有效进展的时刻；0 = 还没有心跳 */
+        public long lastProgressAt;
+        public int emptyRounds;
         public StopGate.Decision stopDecision;
         public Long revision;
         public String coordinatedStep;
@@ -483,6 +486,10 @@ public final class TaskState {
     public synchronized Child child(String childId) { for(Child c:children) if(c.id.equals(childId)) return copy(c); return null; }
     public synchronized void setChildStatus(String childId,String status){
         List<Child> next=new ArrayList<Child>();for(Child old:children){Child c=copy(old);if(c.id.equals(childId))c.status=status;next.add(c);}children=next;
+    }
+    /** 子 Agent 的进展心跳：最近一次有效进展的时刻与当前连续空转轮数；子 Agent 不存在时不做任何事。 */
+    public synchronized void childProgress(String childId,long lastProgressAt,int emptyRounds){
+        List<Child> next=new ArrayList<Child>();for(Child old:children){Child c=copy(old);if(c.id.equals(childId)){c.lastProgressAt=lastProgressAt;c.emptyRounds=emptyRounds;}next.add(c);}children=next;
     }
     /** 记一条已送达子 Agent 的补充指令（路线图 T15）：最多留 20 条、每条截到 2000 字；子 Agent 不存在时返回 false。 */
     public synchronized boolean recordChildSteer(String childId,String note) {

@@ -106,6 +106,16 @@ public final class ChildTaskHost implements AutoCloseable {
             item.add("scope",gson.toJsonTree(r.assignment.scope));item.add("dependsOn",gson.toJsonTree(r.assignment.dependsOn));
             item.addProperty("acceptance",clip(r.assignment.acceptance,1200));item.addProperty("error",clip(r.error,1200));
             item.addProperty("executionRoot",r.executionRoot);item.addProperty("requiresMerge",r.assignment.requiresMerge);
+            // 运行中的记录带上进展：主 Agent（和用户）据此判断谁卡住了，决定等待还是 child_cancel
+            if("running".equals(r.status)&&r.childId!=null){
+                TaskState.Child beat=state.child(r.childId);
+                if(beat!=null&&beat.lastProgressAt>0){
+                    long now=System.currentTimeMillis();
+                    item.addProperty("runningSeconds",Math.max(0,(now-r.startedAt)/1000));
+                    item.addProperty("idleSeconds",Math.max(0,(now-beat.lastProgressAt)/1000));
+                    item.addProperty("emptyRounds",beat.emptyRounds);
+                }
+            }
             if(r.outcome!=null){item.addProperty("summary",clip(r.outcome.summary,2000));item.addProperty("acceptanceReport",clip(r.outcome.acceptanceReport,2000));item.add("evidencePaths",gson.toJsonTree(r.outcome.evidencePaths));}
             records.add(item);
         }out.add("records",records);out.addProperty("nextOffset",end);return out;

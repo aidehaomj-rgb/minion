@@ -95,6 +95,10 @@ public class SubAgentLoop {
     public long lastProgressAtMillis() { return lastProgressAt; }
     /** 当前连续空转轮数（只有思考 + 工具调用被截断） */
     public int emptyRounds() { return emptyRounds+truncatedCalls; }
+    /** 把进展心跳写给任务状态（child_status 的 idleSeconds / emptyRounds）；没有任务状态时是空操作 */
+    private void reportProgress() {
+        if(taskState!=null&&childId!=null)taskState.childProgress(childId,lastProgressAt,emptyRounds());
+    }
     public void setExecutionScope(com.minion.core.tools.Workspace workspace,TaskState state,String id,AgentToolPolicy policy) {
         executionWorkspace=workspace; executionGuard=new ToolExecutionGuard(workspace,true); executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted()); taskState=state; childId=id; this.policy=policy;
         context.setTaskScope(childId,1,assignment,assignment);
@@ -210,6 +214,7 @@ public class SubAgentLoop {
         ui.onSubAgentStart(messages.get(1).content);
         succeeded = false;
         emptyRounds=0;truncatedCalls=0;lengthEscalationUsed=false;lastProgressAt=System.currentTimeMillis();
+        reportProgress();
         saveTranscript("running");
         int retries = 0;
         int contextRecoveries = 0;
@@ -413,6 +418,7 @@ public class SubAgentLoop {
                 if(taskState!=null) {
                     Usage measured=usage[0]!=null?usage[0]:Usage.estimate(messages,content.toString());
                     taskState.childStats(childId,context.estimate(messages),context.maxTokens(),measured);
+                    reportProgress();
                 }
                 if(usage[0]!=null&&!usage[0].estimated&&lastWireRequest!=null)
                     context.observeRequestTokens(lastWireRequest,lastWireHistory,lastSchemaTokens,usage[0].inputTokens);

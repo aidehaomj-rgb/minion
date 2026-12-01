@@ -103,6 +103,8 @@ public class CoordinatedChildHostTest {
         Path root=tmp.newFolder("cancel").toPath();create(root);CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);rootedFactory(r->waiting(entered,release));
         try{assertTrue(submit(task("a","a.txt")).ok);assertTrue(entered.await(3,TimeUnit.SECONDS));
             JsonObject write=json("{\"content\":\"must not run\"}");write.addProperty("path",root.resolve("root.txt").toString());ToolResult denied=runRoot("Write",write);assertFalse(denied.ok);assertFalse(Files.exists(root.resolve("root.txt")));
+            // 办公室实测（2026-12-01）：被拦住时提示只让查/登记/等，没说可以取消；现在必须把出路写出来
+            assertTrue(denied.output,denied.output.contains("child_cancel"));
             loop.interrupt();await("a","cancelled");
         }finally{release.countDown();}
     }
