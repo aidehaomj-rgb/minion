@@ -61,6 +61,16 @@ public class ChildTaskCoordinatorFTest {
             ChildTaskCoordinator.Assignment a=task("slow");a.timeoutMillis=1000;c.submitBatch(Collections.singletonList(a));waitFor(()->"timed_out".equals(c.record("slow").status));assertEquals(1,c.activeExecutions());release.countDown();assertTrue(c.awaitQuiescence(1000));assertEquals("timed_out",c.record("slow").status);
         }finally{release.countDown();}
     }
+    @Test public void parentCanExplicitlyDismissATerminalFailure()throws Exception{
+        Path root=Files.createTempDirectory("minion-f-dismiss-");
+        try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->ChildTaskCoordinator.Outcome.failed("injected failure"))){
+            c.submitBatch(Collections.singletonList(task("failed")));
+            waitFor(()->"failed".equals(c.record("failed").status));
+            try{c.dismissFromParent("failed",1,"");fail();}catch(Exception expected){}
+            ChildTaskCoordinator.Record dismissed=c.dismissFromParent("failed",1,"主Agent已接管并明确放弃该失败步骤");
+            assertEquals("cancelled",dismissed.status);assertTrue(dismissed.error.contains("主Agent放弃"));
+        }
+    }
     @Test public void mergeRequiresJointValidationBeforeDependentStarts()throws Exception{
         Path root=Files.createTempDirectory("minion-f-validate-");try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,2,(a,cancel)->done(root,a.stepId))){ChildTaskCoordinator.Assignment a=task("code");a.requiresMerge=true;c.submitBatch(Arrays.asList(a,task("after","code")));review(c,"code");Thread.sleep(50);assertEquals("queued",c.record("after").status);
             c.markMerged("code",1,Collections.singletonList(root.resolve("code.txt").toString()));Thread.sleep(50);assertEquals("queued",c.record("after").status);c.validateFromParent("code",1,true,"联合测试通过",Collections.singletonList("test-id"));review(c,"after");}

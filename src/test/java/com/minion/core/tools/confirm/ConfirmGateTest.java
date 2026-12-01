@@ -87,6 +87,41 @@ public class ConfirmGateTest {
     }
 
     @Test
+    public void applyPatchTargetsAreResolvedAndSensitivePathsStillAskInWorkspaceWrite() throws Exception {
+        com.minion.core.tools.Tool patchTool=new com.minion.core.tools.Tool(){
+            public String name(){return "ApplyPatch";}
+            public String description(){return "fixture";}
+            public JsonObject schema(){return new JsonObject();}
+            public boolean isHighRisk(JsonObject args){return true;}
+            public com.minion.core.tools.ToolResult execute(JsonObject args){return com.minion.core.tools.ToolResult.success("ok");}
+        };
+        FakeConfirmUi ui=new FakeConfirmUi(ConfirmUi.Decision.APPROVE);
+        ConfirmGate g=new ConfirmGate(config,ui);
+        g.setWorkspaceRoot(tmp.getRoot().toPath());
+        assertTrue(g.setSessionPermissionMode("workspace-write"));
+        JsonObject safe=args("{\"patch\":\"*** Begin Patch\\n*** Update File: safe.txt\\n@@\\n-old\\n+new\\n*** End Patch\"}");
+        assertTrue(g.check(patchTool,safe));
+        assertTrue("工作区内 ApplyPatch 在 workspace-write 下不应被误拒",ui.asked.isEmpty());
+        JsonObject sensitive=args("{\"patch\":\"*** Begin Patch\\n*** Update File: .minion/settings.json\\n@@\\n-old\\n+new\\n*** End Patch\"}");
+        assertTrue(g.check(patchTool,sensitive));
+        assertEquals("敏感路径仍必须询问一次",1,ui.asked.size());
+    }
+
+    @Test
+    public void workspaceWriteDoesNotTurnCommandOrMcpPathArgumentIntoFileEditApproval() throws Exception {
+        FakeConfirmUi ui=new FakeConfirmUi(ConfirmUi.Decision.REJECT,ConfirmUi.Decision.REJECT);
+        ConfirmGate g=new ConfirmGate(config,ui);
+        g.setWorkspaceRoot(tmp.getRoot().toPath());
+        assertTrue(g.setSessionPermissionMode("workspace-write"));
+        assertFalse("Bash 的 path 参数不能触发 acceptEdits 自动放行",
+                g.check(bashTool(),args("{\"command\":\"rm -rf x\",\"path\":\"a.txt\"}")));
+        assertFalse("MCP 的 path 参数不能触发 acceptEdits 自动放行",
+                g.check(mcpTool("search","playwright",true),
+                        args("{\"path\":\"a.txt\",\"query\":\"x\"}")));
+        assertEquals(2,ui.asked.size());
+    }
+
+    @Test
     public void whitelistWrite_persistsToExternalConfig() throws Exception {
         FakeConfirmUi ui = new FakeConfirmUi(ConfirmUi.Decision.APPROVE_WHITELIST);
         ConfirmGate g = gate(ui);

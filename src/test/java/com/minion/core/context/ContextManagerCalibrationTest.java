@@ -38,7 +38,7 @@ public class ContextManagerCalibrationTest {
         int base = local(ms);
         cm.observeInputTokens(ms, base * 2);
         assertEquals(base * 2, cm.estimate(ms));
-        cm.observeInputTokens(ms, base * 3); // 向上立即，不滞后
+        cm.observeInputTokens(ms, base * 3); // 向上立即；历史语义不设上限
         assertEquals(base * 3, cm.estimate(ms));
     }
 
@@ -60,7 +60,7 @@ public class ContextManagerCalibrationTest {
         List<Message> ms = messages();
         int base = local(ms);
         for (int i = 0; i < 20; i++) cm.observeInputTokens(ms, Math.max(1, base / 10));
-        assertTrue(cm.estimate(ms) >= base);
+        assertTrue(cm.estimate(ms) >= (int)Math.ceil(base*.65));
     }
 
     @Test

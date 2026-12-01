@@ -12,6 +12,7 @@ import com.minion.gui.artifact.PagedSlideViewer;
 import com.minion.gui.artifact.PptxCardViewer;
 import com.minion.gui.artifact.WorkbookPreviewView;
 import com.minion.gui.artifact.ZoomableImageView;
+import com.minion.gui.artifact.CodePreviewView;
 import com.minion.gui.chat.MarkdownRenderer;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
@@ -63,10 +64,10 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private final TextField search=new TextField();
     private final Label searchStatus=new Label();
     private final HBox findBar=new HBox(6);
-    private final WebView htmlView=new WebView();
+    private WebView htmlView;
     private final StackPane pagedHost=new StackPane();
     private final StackPane workbookHost=new StackPane();
-    private final StackPane viewport = new StackPane(scroll,textView,htmlView,pagedHost,workbookHost);
+    private final StackPane viewport = new StackPane(scroll,textView,pagedHost,workbookHost);
     private VBox documentView;
     private final VBox overviewView;
     private final FlowPane overviewGrid=new FlowPane(10,10);
@@ -105,6 +106,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private boolean textExtractionAttempted;
     private boolean textExtractionLoading;
     private boolean selectSourceAfterRender;
+    private int pendingCodeLine;
     private Node pagedNode;
     private Node workbookNode;
     private List<MarkdownRenderer.Block> blocks=Collections.emptyList();
@@ -160,7 +162,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         more.showingProperty().addListener((o,a,b)->{if(b){updateHistoryMenu();refresh.setDisable(current==null);location.setDisable(current==null);copyPath.setDisable(current==null);
             copy.setDisable(loaded==null||previewText().isEmpty());save.setDisable(current==null);}});
         focus.getStyleClass().add("artifact-icon-button");focus.setAccessibleText("放大或还原右侧工作区");focus.setTooltip(new Tooltip("放大工作区 / 还原分栏"));
-        focus.setOnAction(e->focusAction.accept(focus.isSelected()));
+        focus.setOnAction(e->{if(focusAction!=null)focusAction.accept(focus.isSelected());});
         Button close=new Button("×");close.getStyleClass().add("artifact-icon-button");close.setAccessibleText("关闭右侧工作区");
         close.setTooltip(new Tooltip("关闭右侧工作区"));close.setOnAction(e->closeAction.run());
         Region spacer=new Region();HBox.setHgrow(spacer,Priority.ALWAYS);
@@ -200,15 +202,6 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         textView.setId("artifact-source");textView.setEditable(false);textView.setWrapText(true);
         textView.getStyleClass().add("artifact-source");textView.setMinSize(0,0);textView.setMaxSize(Double.MAX_VALUE,Double.MAX_VALUE);
         textView.setVisible(false);textView.setManaged(false);viewport.setMinSize(0,0);VBox.setVgrow(viewport,Priority.ALWAYS);
-        htmlView.getStyleClass().add("artifact-html");htmlView.setVisible(false);htmlView.setManaged(false);
-        htmlView.setContextMenuEnabled(false);htmlView.getEngine().setJavaScriptEnabled(false);
-        htmlView.getEngine().setCreatePopupHandler(features->null);
-        htmlView.getEngine().locationProperty().addListener((o,a,b)->{
-            if(b!=null&&(b.startsWith("http:")||b.startsWith("https:")||b.startsWith("file:"))){
-                htmlView.getEngine().getLoadWorker().cancel();
-                notice.setText("HTML 外链导航已被阻止；离线预览只显示本地静态内容。");
-            }
-        });
         documentView=new VBox(tabs,fileHeader,viewport);
         documentView.setMinSize(0,0);
         VBox.setVgrow(documentView,Priority.ALWAYS);
@@ -475,6 +468,11 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     void open(String path) {
         try {
             if(path==null||path.trim().isEmpty())return;
+            java.util.regex.Matcher lineAnchor=java.util.regex.Pattern.compile("(?i)#L(\\d+)\\s*$").matcher(path.trim());
+            if(lineAnchor.find()){
+                try{pendingCodeLine=Integer.parseInt(lineAnchor.group(1));}catch(NumberFormatException ignored){pendingCodeLine=0;}
+                path=path.substring(0,lineAnchor.start());
+            }else pendingCodeLine=0;
             Path next=Paths.get(path).toAbsolutePath().normalize();
             Tab tab=openTabs.get(next);
             updating=true;
@@ -504,7 +502,16 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         catch(RuntimeException invalid){showError("文件路径无效："+invalid.getMessage());}
     }
     private void activate(Path next){
-        if(active&&Objects.equals(next,current))return;
+        if(active&&Objects.equals(next,current)){
+            final int line=pendingCodeLine;
+            final Node node=pagedNode;
+            if(line>0&&node instanceof com.minion.gui.artifact.CodePreviewView){
+                pendingCodeLine=0;
+                javafx.application.Platform.runLater(()->
+                        ((com.minion.gui.artifact.CodePreviewView)node).goToLine(line));
+            }
+            return;
+        }
         rememberView();current=next;active=true;
         showOverview(false);updateGallery();updateHistoryMenu();
         ViewState state=viewStates.get(next);restoring=true;
@@ -524,7 +531,7 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     private void resetDocument(){
         loaded=null;blocks=Collections.emptyList();convertedPdf=null;conversionEngine=null;conversionAttempted=false;
         extractedText="";textExtractionAttempted=false;textExtractionLoading=false;
-        selectSourceAfterRender=false;
+        selectSourceAfterRender=false;pendingCodeLine=0;
         clearPagedNode();fileTitle.setText("");pathLink.setText("");
         pathLink.setTooltip(null);pathLink.setContextMenu(null);textView.clear();outline.getItems().clear();
         notice.setText("");status.setText("");showSource(false);setFindVisible(false);search.clear();
@@ -532,9 +539,10 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         outline.setDisable(true);setModeAvailability(false);hideViewportModes();scroll.setVisible(true);scroll.setManaged(true);scroll.setVvalue(0);
     }
     private void reload() {
-        final Path path=current;final long request=++generation;if(pending!=null)pending.cancel(true);
+        final Path path=current;final int requestedLine=pendingCodeLine;
+        final long request=++generation;if(pending!=null)pending.cancel(true);
         if(path==null){resetDocument();return;}
-        resetDocument();scroll.setVvalue(0);
+        resetDocument();pendingCodeLine=requestedLine;scroll.setVvalue(0);
         fileTitle.setText(path.getFileName().toString());fileTitle.setTooltip(new Tooltip(path.getFileName().toString()));
         pathLink.setText(path.toString());
         pathLink.setContextMenu(linkMenus.apply(path.toUri().toString()));
@@ -688,9 +696,10 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         scroll.setManaged(!on);scroll.setVisible(!on);
     }
     private void hideViewportModes(){
-        for(Node node:Arrays.asList(scroll,textView,htmlView,pagedHost,workbookHost)){
+        for(Node node:Arrays.asList(scroll,textView,pagedHost,workbookHost)){
             node.setManaged(false);node.setVisible(false);
         }
+        if(htmlView!=null){htmlView.setManaged(false);htmlView.setVisible(false);}
     }
     private void showPaged(Node node){
         hideViewportModes();
@@ -784,11 +793,20 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
     }
     private void render() {
         if(loaded==null)return;
+        final int requestedLine=pendingCodeLine;
+        pendingCodeLine=0;
         clearPagedNode();body.getChildren().clear();outline.getItems().clear();outline.setDisable(true);
         setModeAvailability(!loaded.markdown.isEmpty()||!loaded.images.isEmpty()
                 ||!loaded.sourceText.isEmpty()||!loaded.sheets.isEmpty()
                 ||!loaded.slides.isEmpty()||loaded.previewPdf!=null||convertedPdf!=null);
         hideViewportModes();
+        if(codeFormat(loaded.format)&&!source.isSelected()){
+            CodePreviewView code=new CodePreviewView(loaded.sourceText,loaded.format);
+            pagedNode=code;
+            showPaged(code);
+            if(requestedLine>0)code.goToLine(requestedLine);
+            return;
+        }
         if(grid.isSelected()){   // CSV/TSV 的表格与图表视图（路线图 T07）：解析成一张表，走与 XLSX 相同的三态视图
             WorkbookPreviewView view=com.minion.gui.artifact.CsvTable.view(loaded.sourceText,
                     current==null?"表格":current.getFileName().toString());
@@ -895,11 +913,34 @@ final class ArtifactPreviewPane extends VBox implements AutoCloseable {
         });
     }
     private void renderHtml(){
+        ensureHtmlView();
         htmlView.getEngine().loadContent(safeHtml(loaded.sourceText),"text/html");
         htmlView.setVisible(true);htmlView.setManaged(true);
         scroll.setVisible(false);scroll.setManaged(false);
         textView.setVisible(false);textView.setManaged(false);
         body.getChildren().setAll(hint("HTML 离线静态预览；脚本、外链资源、表单和弹窗不会执行。"));
+    }
+
+    private static boolean codeFormat(String format){
+        return Arrays.asList("java","kt","kts","py","pyw","js","mjs","cjs","jsx","ts","tsx",
+                "c","cc","cpp","cxx","h","hh","hpp","cs","go","rs","rb","php","sql",
+                "json","jsonl","yaml","yml","xml","ini","properties","toml","css","scss","less","sh","ps1")
+                .contains(format);
+    }
+
+    private void ensureHtmlView(){
+        if(htmlView!=null)return;
+        htmlView=new WebView();
+        htmlView.getStyleClass().add("artifact-html");htmlView.setVisible(false);htmlView.setManaged(false);
+        htmlView.setContextMenuEnabled(false);htmlView.getEngine().setJavaScriptEnabled(false);
+        htmlView.getEngine().setCreatePopupHandler(features->null);
+        htmlView.getEngine().locationProperty().addListener((o,a,b)->{
+            if(b!=null&&(b.startsWith("http:")||b.startsWith("https:")||b.startsWith("file:"))){
+                htmlView.getEngine().getLoadWorker().cancel();
+                notice.setText("HTML 外链导航已被阻止；离线预览只显示本地静态内容。");
+            }
+        });
+        viewport.getChildren().add(htmlView);
     }
     static String safeHtml(String source){
         String value=source==null?"":source;

@@ -226,6 +226,38 @@ public class ArtifactPreviewPaneTest {
             }catch(Exception e){throw new RuntimeException(e);}});
         }finally{fx(()->{if(p[0]!=null)p[0].close();if(l[0]!=null)l[0].close();});}
     }
+
+    @Test public void sameFileLineAnchorMovesTheExistingCodeViewer()throws Exception{
+        Path root=temp.newFolder().toPath(),file=root.resolve("sample.py");
+        Files.write(file,"one\ntwo\nthree\nfour\nfive\n".getBytes(StandardCharsets.UTF_8));
+        ArtifactPreviewPane[] p={null};LocalFileLinks[] l={null};
+        try{
+            fx(()->{l[0]=new LocalFileLinks(()->root,()->null,f->{},m->{});
+                p[0]=new ArtifactPreviewPane(()->{},l[0]);p[0].open(file.toString());});
+            await(()->ready(p[0]));
+            fx(()->p[0].open(file.toString()+"#L4"));
+            await(()->{boolean[] selected={false};fx(()->{try{
+                Object node=field(p[0],"pagedNode");
+                if(!(node instanceof com.minion.gui.artifact.CodePreviewView))return;
+                javafx.scene.control.ListView<?> list=field(node,"list");
+                selected[0]=list.getSelectionModel().getSelectedIndex()==3;
+            }catch(Exception e){throw new RuntimeException(e);}});return selected[0];});
+        }finally{fx(()->{if(p[0]!=null)p[0].close();if(l[0]!=null)l[0].close();});}
+    }
+
+    @Test public void focusButtonWithoutActionDoesNotCrashClassicPreview()throws Exception{
+        ArtifactPreviewPane[] p={null};LocalFileLinks[] l={null};
+        try{
+            Path root=temp.newFolder().toPath();
+            fx(()->{l[0]=new LocalFileLinks(()->root,()->null,f->{},m->{});
+                p[0]=new ArtifactPreviewPane(()->{},l[0]);p[0].setFocusAction(null);});
+            fx(()->{try{
+                ToggleButton focus=field(p[0],"focus");
+                focus.setSelected(true);
+                focus.fire();
+            }catch(Exception e){throw new RuntimeException(e);}});
+        }finally{fx(()->{if(p[0]!=null)p[0].close();if(l[0]!=null)l[0].close();});}
+    }
     // ---- F3 预览健壮性（additive，旧用例上方逐字保留） ----
 
     private static byte[] docxBytes()throws Exception{

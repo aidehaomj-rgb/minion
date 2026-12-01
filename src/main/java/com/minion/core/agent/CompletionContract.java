@@ -51,7 +51,10 @@ final class CompletionContract {
         String operative=withoutProhibitions(lower);
         boolean graphic = operative.matches("(?s).*(?:绘制|绘图|画图|出图|渲染|画.{0,8}(?:流程图|信息图|图表|封面|海报)).*");
         boolean action = graphic || OPERATION.matcher(operative).find();
-        boolean mutation = action && (graphic || MUTATION.matcher(operative).find());
+        boolean activeRepair=operative.matches("(?s).*(?:修复|修好|修改|改正|实现|补全|补齐|更新|替换|重写|删除|安装|部署).*");
+        boolean textualOnly=!explicitDeliverable&&!activeRepair
+                &&operative.matches("(?s).*(?:生成|给出|整理|形成|输出)[^。！？!?]{0,16}(?:说明|解释|结论|摘要|建议|意见|答复).*");
+        boolean mutation = action && !textualOnly && (graphic || MUTATION.matcher(operative).find());
         return new CompletionContract(action, mutation);
     }
 

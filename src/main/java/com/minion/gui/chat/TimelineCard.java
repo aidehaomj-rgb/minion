@@ -6,6 +6,7 @@ import com.minion.gui.chat.TranscriptModel.TextStep;
 import com.minion.gui.chat.TranscriptModel.TimelineBlock;
 import com.minion.gui.chat.TranscriptModel.ToolStep;
 import com.minion.gui.icon.IconFactory;
+import com.minion.gui.artifact.UnifiedDiffView;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.ContextMenu;
@@ -170,6 +171,7 @@ final class TimelineCard extends HBox implements BlockView {
         private final Label meta = new Label();
         private final Label tail = new Label();
         private final MessageTextPane body = new MessageTextPane("");
+        private final Node diffNode;
         private boolean shownBody;
 
         ToolStepRow(ToolStep step) {
@@ -187,6 +189,8 @@ final class TimelineCard extends HBox implements BlockView {
             body.contentArea().getStyleClass().add("log-body");
             body.setVisible(false);
             body.setManaged(false);
+            diffNode=buildInlineDiff(step);
+            if(diffNode!=null){diffNode.setVisible(false);diffNode.setManaged(false);}
             tail.getStyleClass().add("flow-tool-live");
             tail.setWrapText(true);
             tail.setMaxWidth(Double.MAX_VALUE);
@@ -197,6 +201,7 @@ final class TimelineCard extends HBox implements BlockView {
                 if (shownBody) body.setText(detail(step), false);
                 body.setVisible(shownBody);
                 body.setManaged(shownBody);
+                if(diffNode!=null){diffNode.setVisible(shownBody);diffNode.setManaged(shownBody);}
                 getStyleClass().remove("flow-step-open");
                 if (shownBody) getStyleClass().add("flow-step-open");
             });
@@ -211,7 +216,53 @@ final class TimelineCard extends HBox implements BlockView {
                 menu.show(line, e.getScreenX(), e.getScreenY());
                 e.consume();
             });
-            getChildren().addAll(line, tail, body);
+            if(diffNode!=null)getChildren().addAll(line,tail,body,diffNode);
+            else getChildren().addAll(line,tail,body);
+        }
+
+        private static Node buildInlineDiff(ToolStep step){
+            if(step==null||step.args==null)return null;
+            try{
+                com.google.gson.JsonObject args=com.google.gson.JsonParser.parseString(step.args).getAsJsonObject();
+                String before="",after="";
+                if("Edit".equals(step.name)||"MultiEdit".equals(step.name)){
+                    if(args.has("oldString"))before=args.get("oldString").getAsString();
+                    if(args.has("newString"))after=args.get("newString").getAsString();
+                    if(args.has("edits")&&args.get("edits").isJsonArray()){
+                        StringBuilder b=new StringBuilder(),a=new StringBuilder();
+                        for(com.google.gson.JsonElement item:args.getAsJsonArray("edits")){
+                            if(!item.isJsonObject())continue;
+                            com.google.gson.JsonObject edit=item.getAsJsonObject();
+                            if(edit.has("oldString"))b.append(edit.get("oldString").getAsString()).append('\n');
+                            if(edit.has("newString"))a.append(edit.get("newString").getAsString()).append('\n');
+                        }
+                        before=b.toString();after=a.toString();
+                    }
+                }else if("Write".equals(step.name)){
+                    if(args.has("content"))after=args.get("content").getAsString();
+                }else if("ApplyPatch".equals(step.name)){
+                    if(args.has("patch")){
+                        String[] pair=patchParts(args.get("patch").getAsString());
+                        before=pair[0];after=pair[1];
+                    }
+                }else return null;
+                if(before.isEmpty()&&after.isEmpty())return null;
+                UnifiedDiffView view=new UnifiedDiffView(before,after,4);
+                view.setMaxHeight(150);
+                return view;
+            }catch(RuntimeException malformed){return null;}
+        }
+
+        private static String[] patchParts(String patch){
+            StringBuilder before=new StringBuilder(),after=new StringBuilder();
+            for(String line:(patch==null?"":patch).split("\\r?\\n",-1)){
+                if(line.startsWith("@@")||line.startsWith("diff --git ")||line.startsWith("index ")
+                        ||line.startsWith("--- ")||line.startsWith("+++ "))continue;
+                if(line.startsWith("-"))before.append(line.substring(1)).append('\n');
+                else if(line.startsWith("+"))after.append(line.substring(1)).append('\n');
+                else if(line.startsWith(" ")){before.append(line.substring(1)).append('\n');after.append(line.substring(1)).append('\n');}
+            }
+            return new String[]{before.toString(),after.toString()};
         }
 
         private Consumer<String> pruneAction;

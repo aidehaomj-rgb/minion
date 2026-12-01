@@ -308,18 +308,43 @@ public class CompactionServiceFenceTest {
         assertEquals(2, h.session.messages.size());                          // 摘要 + 重新挂回的最新一条用户原话
     }
 
-    @Test public void sessionMemoryCacheIsReusedWithoutACompressionTicket() throws Exception {
+    @Test public void sessionMemoryCacheIsReusedThroughACompactionTicket() throws Exception {
         FakeHost h = host();
         context(h).shouldCompress = true;
         h.memoryCompact = true;
         h.session.messages.add(1, big()); h.session.messages.add(2, big()); // 长历史放在被替换的前缀里
         h.session.messages.add(Message.assistant("第二轮回复"));             // 尾窗（最近 2 条）保持很短
-        new com.minion.core.context.SessionMemoryCompact(h.dir).store(SUMMARY + "\n【缓存记忆】初步梳理", "hash", 5, "当前任务");
+        int keep=context(h).keepRecentWindow();
+        int covered=Math.max(0,h.session.messages.size()-keep);
+        new com.minion.core.context.SessionMemoryCompact(h.dir).store(
+                SUMMARY + "\n【缓存记忆】初步梳理",
+                com.minion.core.context.SessionMemoryCompact.hashOf(h.session.messages,covered),
+                covered, "当前任务");
         new CompactionService(h).maybeAutoCompact(5000);                     // 没经 compressSnapshot：围栏票为空，不能空指针
         assertEquals("复用缓存时不再调模型压缩", 0, context(h).compressCalls);
         assertTrue(h.warnings.toString(), h.session.messages.get(0).summary && h.session.messages.get(0).content.contains("缓存记忆"));
         assertEquals(Collections.singletonList(true), context(h).outcomes);
         assertEquals(1, h.statsPushed);
+    }
+
+    @Test public void sessionMemoryCacheCannotBypassAStaleFence() throws Exception {
+        FakeHost h = host();
+        context(h).shouldCompress = true;
+        h.memoryCompact = true;
+        h.session.messages.add(1, big()); h.session.messages.add(2, big());
+        h.session.messages.add(Message.assistant("第二轮回复"));
+        int covered=Math.max(0,h.session.messages.size()-context(h).keepRecentWindow());
+        new com.minion.core.context.SessionMemoryCompact(h.dir).store(
+                SUMMARY+"\n【缓存记忆】不得提交",
+                com.minion.core.context.SessionMemoryCompact.hashOf(h.session.messages,covered),
+                covered,"当前任务");
+        List<Message> original=h.session.messages;
+        h.fenceValid=false;
+        assertTrue("围栏失效时应要求调用方重进本轮",
+                new CompactionService(h).maybeAutoCompact(5000));
+        assertSame("缓存命中也不得绕过归属栅栏",original,h.session.messages);
+        assertEquals(0,context(h).compressCalls);
+        assertTrue(context(h).outcomes.isEmpty());
     }
 
     // ---------- 手动压缩 ----------

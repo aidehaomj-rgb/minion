@@ -44,15 +44,18 @@ public class AgentContinuationV26Test {
     private void finish() { llm.addTurn("全部分块已核对并汇总交付。" + AgentLoop.TASK_COMPLETE_MARKER); }
     private String lastHint(int request) {
         List<Message> messages=llm.requests.get(request).messages;
-        return messages.get(messages.size()-1).content;
+        StringBuilder out=new StringBuilder();
+        for(Message message:messages)if(message.content!=null)out.append(message.content).append('\n');
+        return out.toString();
     }
     @Test public void shortDeepSeekProgressContinuesAtLargeWindowWithoutCompaction() {
         scan("scan");
         llm.addTurn("继续推进。先验证chunk文件内容完整性，并确认3个无匹配单的情况。");
+        finish();
         loop.runUserTurn("核对38个分块");
-        // 主流对齐第二轮补丁：有工具回执的回合，阶段性措辞不再拦截——模型 stop 即回合结束
-        assertEquals(2,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
-        assertFalse(warnings.toString().contains("阶段性回复"));
+        // 阶段计划必须继续推进，直到模型给出明确最终交付。
+        assertEquals(3,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
+        assertTrue(warnings.toString().contains("阶段性回复"));
         assertEquals(1,loop.messages().stream().filter(m -> m.role==Message.Role.TOOL).count());
         assertEquals(900000,loop.contextManager().maxTokens());
         assertFalse(loop.messages().stream().anyMatch(m -> m.role==Message.Role.USER && m.content.contains("系统完成性检查")));
@@ -63,10 +66,9 @@ public class AgentContinuationV26Test {
                 + "由于chunk有38个，逐个派发会很多轮。让我核对result_0后，考虑更高效但保持准确性的方式。让我核对result_0.json落地。"
                 + "实际上，让我继续分批派发。先核对第一个结果文件的真实落地，再继续。让我核对result_0.json。"
                 + "由于需要逐块核对子agent，且38块数量大，我将持续派发和核对。让我先验证result_0文件，然后继续。让我检查results目录及result_0.json内容。";
-        assertTrue(plan.length()>240); llm.addTurn(plan);
+        assertTrue(plan.length()>240); assertTrue(AgentLoop.looksLikeInterimAnswer(plan)); llm.addTurn(plan); finish();
         loop.runUserTurn("核对38块并汇总");
-        // 主流对齐第二轮补丁：有工具回执的回合，计划性措辞不再拦截——模型 stop 即回合结束（2 请求完成）
-        assertEquals(2,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
+        assertEquals(3,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
     }
     @Test public void pendingTodoCannotEndOnUnrecognizedShortReplyOrCompletionMarker() {
         loop.session().taskState.begin("完成整表",false);
@@ -74,8 +76,10 @@ public class AgentContinuationV26Test {
         llm.addTurn("阶段结果已返回。" + AgentLoop.TASK_COMPLETE_MARKER);
         llm.addTurnWithTools(Collections.singletonList(call("todo","TodoWrite",
                 "{\"action\":\"mark\",\"index\":0}")),null);
+        llm.addTurnWithTools(Collections.singletonList(call("write-table","Write",
+                "{\"path\":\"整表.txt\",\"content\":\"已汇总整表\"}")),null);
         finish(); loop.runUserTurn("继续执行");
-        assertEquals(3,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
+        assertEquals(4,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
         assertTrue(lastHint(1).contains("待办"));
     }
     @Test public void returnedChildWithoutTodoOrPriorToolHistoryStillRequiresReview() {
@@ -133,9 +137,9 @@ public class AgentContinuationV26Test {
         assertEquals(2,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
     }
     @Test public void repeatedPlansStopExplicitlyAndNeverCompactHealthyContext() {
-        scan("scan"); llm.addTurn("让我检查result_0.json。"); loop.runUserTurn("汇总38块");
-        // 主流对齐第二轮补丁：有工具回执的回合，计划性措辞不再拦截——模型 stop 即回合结束（2 请求完成）
-        assertEquals(2,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
+        scan("scan"); llm.addTurn("让我检查result_0.json。"); llm.addTurn("让我继续核对result_1.json。"); finish();
+        loop.runUserTurn("汇总38块");
+        assertEquals(4,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
         assertFalse(warnings.toString().contains("停止自动续接"));
         assertTrue(llm.completeChatRequests.isEmpty());
     }
@@ -328,11 +332,12 @@ public class AgentContinuationV26Test {
                 + "国家代码映射：250=法国、643=俄罗斯、036=澳大利亚、392=日本、124=加拿大、360=印尼、410=韩国、764=泰国、604=秘鲁。无越南、无香港，但要核对数字代码是否对应。\n让我做全面比对。";
         assertTrue(reply.length()>240 && reply.length()<1000);
         llm.addTurn(reply);
+        scan("compare");
+        finish();
         loop.runUserTurn("将这4家企业与03072进口表比对");
-        // 主流对齐第二轮补丁：有工具回执的回合，计划性措辞不再拦截——模型 stop 即回合结束
-        assertEquals(2,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
+        assertEquals(4,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
         assertTrue(loop.session().todos.items.isEmpty());
-        assertEquals(1,loop.messages().stream().filter(m -> m.role==Message.Role.TOOL).count());
+        assertEquals(2,loop.messages().stream().filter(m -> m.role==Message.Role.TOOL).count());
         assertTrue(llm.completeChatRequests.isEmpty());
     }
     @Test public void activeComparisonAndScriptPlansAreRecognizedAcrossLengths() {
@@ -357,10 +362,9 @@ public class AgentContinuationV26Test {
         assertEquals(1,displayed.stream().filter(s -> s.contains("完成时间：")).count());
     }
     @Test public void repeatedComparisonPlansRemainBounded() {
-        scan("copy"); llm.addTurn("让我做全面比对。"); loop.runUserTurn("比对进口表");
-        // 主流对齐第二轮补丁：有工具回执的回合，计划性措辞不再拦截——模型 stop 即回合结束，
-        // 不再有“无进展续接”循环（原 12/4 次催促语义仅保留给零工具回合）
-        assertEquals(2,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
+        scan("copy"); llm.addTurn("让我做全面比对。"); llm.addTurn("让我继续核对差异。"); finish();
+        loop.runUserTurn("比对进口表");
+        assertEquals(4,llm.requests.size()); assertTrue(loop.lastTurnSucceeded());
         assertFalse(warnings.toString().contains("停止自动续接"));
         assertEquals("completed",loop.session().taskState.status);
     }
@@ -370,8 +374,7 @@ public class AgentContinuationV26Test {
     }
 
     @Test public void substantiveAnswerAfterLookupToolsCompletesWithoutFileProof() {
-        // 用户实证场景回归：产出型合同（“生成”）下，模型完成两轮只读查询后给出实质结论答复。
-        // 旧门禁以“当前回合没有可核验的文件证据”无限拦截强制重跑；主流对齐后：本轮回执+实质答复=完成
+        // 用户实证场景回归：只读核对型任务完成两轮查询后，应允许给出实质结论答复。
         scan("q1"); scan("q2");
         llm.addTurn("三家供应商的注册地分别在上海、苏州、杭州，其中两家近三年有对美出口记录。");
         loop.runUserTurn("查一下供应商情况并生成说明");

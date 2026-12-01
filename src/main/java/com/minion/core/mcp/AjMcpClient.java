@@ -72,17 +72,30 @@ public class AjMcpClient implements McpHandle {
             for (JsonElement e : arrayOf(result, "tools")) {
                 JsonObject t = e.isJsonObject() ? e.getAsJsonObject() : null;
                 if (t == null || t.get("name") == null || t.get("name").isJsonNull()) continue;  // 畸形条目（缺 name/非对象）：跳过，不 NPE
+                JsonObject annotations=t.has("annotations")&&t.get("annotations").isJsonObject()
+                        ?t.getAsJsonObject("annotations"):new JsonObject();
                 out.add(new McpToolInfo(
                         t.get("name").getAsString(),
                         t.has("description") ? t.get("description").getAsString() : "",
                         t.has("inputSchema") && t.get("inputSchema").isJsonObject()
-                                ? t.getAsJsonObject("inputSchema") : new JsonObject()));
+                                ? t.getAsJsonObject("inputSchema") : new JsonObject(),
+                        bool(annotations,"readOnlyHint",false),bool(annotations,"destructiveHint",true),
+                        bool(annotations,"idempotentHint",false)));
             }
             cursor = result.has("nextCursor") && !result.get("nextCursor").isJsonNull()
                     ? result.get("nextCursor").getAsString() : null;
             if (cursor == null || cursor.isEmpty()) return out;
         }
         throw new McpConnectionException("MCP tools/list 超过 " + MAX_PAGES + " 页，中止");
+    }
+
+    private static boolean bool(JsonObject value,String key,boolean fallback){
+        if(value==null||!value.has(key)||value.get(key).isJsonNull())return fallback;
+        try{
+            com.google.gson.JsonElement flag=value.get(key);
+            return flag.isJsonPrimitive()&&flag.getAsJsonPrimitive().isBoolean()
+                    ?flag.getAsBoolean():fallback;
+        }catch(RuntimeException malformed){return fallback;}
     }
 
     @Override

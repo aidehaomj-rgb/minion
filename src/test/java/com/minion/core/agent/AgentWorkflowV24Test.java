@@ -43,14 +43,23 @@ public class AgentWorkflowV24Test {
         assertFalse(guard.execute(new WriteTool(ws),json("{\"path\":\"old.md\",\"content\":\"bad\"}")).ok);
         assertTrue(guard.execute(new WriteTool(ws),json("{\"path\":\"new.md\",\"content\":\"new\"}")).ok);
     }
-    @Test public void differentProjectsSerializeMutationsToSharedResources() throws Exception {
+    @Test public void differentProjectsSerializeMutationsToSameSharedResource() throws Exception {
         Workspace a=new Workspace(tmp.newFolder("a").toString()),b=new Workspace(tmp.newFolder("b").toString());
+        Path shared=tmp.newFolder("shared").toPath().resolve("book.xlsx");
         AtomicInteger concurrent=new AtomicInteger(),peak=new AtomicInteger();
-        Tool mutation=new Tool() { public String name(){return "Python";} public String description(){return "test";} public JsonObject schema(){return new JsonObject();}
-            public ToolResult execute(JsonObject args) throws Exception { int n=concurrent.incrementAndGet(); peak.accumulateAndGet(n,Math::max); try { Thread.sleep(40);return ToolResult.success("ok"); }finally { concurrent.decrementAndGet(); } } };
+        CountDownLatch started=new CountDownLatch(2),release=new CountDownLatch(1);
+        Tool mutation=new Tool() { public String name(){return "Excel";} public String description(){return "test";} public JsonObject schema(){return new JsonObject();}
+            public ToolResult execute(JsonObject args) throws Exception { int n=concurrent.incrementAndGet(); peak.accumulateAndGet(n,Math::max); started.countDown(); try { release.await(3,TimeUnit.SECONDS);return ToolResult.success("ok"); }finally { concurrent.decrementAndGet(); } } };
+        JsonObject args=json("{\"action\":\"write\"}");args.addProperty("outputPath",shared.toString());
         ExecutorService pool=Executors.newFixedThreadPool(2); try {
-            Future<?> one=pool.submit(() -> { try {new ToolExecutionGuard(a,false).execute(mutation,new JsonObject());}catch(Exception e){throw new RuntimeException(e);} });
-            Future<?> two=pool.submit(() -> { try {new ToolExecutionGuard(b,false).execute(mutation,new JsonObject());}catch(Exception e){throw new RuntimeException(e);} });
+            Future<?> one=pool.submit(() -> { try {new ToolExecutionGuard(a,false).execute(mutation,args);}catch(Exception e){throw new RuntimeException(e);} });
+            Future<?> two=pool.submit(() -> { try {new ToolExecutionGuard(b,false).execute(mutation,args);}catch(Exception e){throw new RuntimeException(e);} });
+            long deadline=System.currentTimeMillis()+3000;
+            while(started.getCount()==2&&System.currentTimeMillis()<deadline)Thread.sleep(10);
+            assertEquals("同一共享路径必须串行",1,started.getCount());
+            Thread.sleep(80);
+            assertEquals("第二个项目不得同时进入",1,started.getCount());
+            release.countDown();
             one.get(3,TimeUnit.SECONDS); two.get(3,TimeUnit.SECONDS); assertEquals(1,peak.get());
         } finally {pool.shutdownNow();}
     }

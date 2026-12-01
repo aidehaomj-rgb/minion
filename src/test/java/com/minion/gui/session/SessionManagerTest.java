@@ -36,6 +36,13 @@ import static org.junit.Assert.*;
 
 /** SessionManager 纯逻辑测试：会话 CRUD、工作空间切换、标题回调（无 JavaFX/网络） */
 public class SessionManagerTest {
+    @Test public void backgroundAfterShutdownIsQuietlyRejected() throws Exception {
+        Path jar=tmp.newFolder("background-closed").toPath();
+        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,
+                WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        m.shutdown();
+        assertFalse(m.background(() -> fail("shutdown 后不得执行后台任务")));
+    }
     @Test public void newDefaultAffectsOnlyNewSessionsAndSurvivesRestart() throws Exception {
         Path jar=tmp.newFolder("default-select").toPath();Config cfg=Config.load(jar);WorkspaceManager ws=WorkspaceManager.load(jar);ModelManager models=ModelManager.load(jar);
         SessionManager m=new SessionManager(FAKE_UI,cfg,jar,ws,models,new ArrayList<Skill>(),null,null);
@@ -228,8 +235,8 @@ public class SessionManagerTest {
                 llm.addTurnWithTools(java.util.Collections.singletonList(read),null);
             }
             m.send(h,"读取sample.txt并核查内容");h.pool.submit(()->{}).get(12,TimeUnit.SECONDS);
-            assertEquals(TaskState.MAX_AUTOMATIC_CONTINUATIONS+1,llm.requests.size());
-            assertEquals(TaskState.MAX_AUTOMATIC_CONTINUATIONS,h.session.taskState.automaticContinuations);
+            assertEquals(TaskState.MAX_AUTOMATIC_CONTINUATIONS+2,llm.requests.size());
+            assertEquals(TaskState.MAX_AUTOMATIC_CONTINUATIONS+1,h.session.taskState.automaticContinuations);
             assertEquals("paused",h.session.taskState.status);
             assertEquals("round_limit",h.session.taskState.pauseCode);
             assertFalse(h.loop.lastTurnSucceeded());
@@ -268,7 +275,7 @@ public class SessionManagerTest {
         assertEquals(2,llm.requests.size());
         assertEquals("继续解释另一张表",h.session.taskState.objective);
         Message user=llm.requests.get(1).messages.stream().filter(x -> x.role==Message.Role.USER
-                && "继续解释另一张表".equals(x.content)).findFirst().get();
+                && x.content!=null&&x.content.startsWith("继续解释另一张表")).findFirst().get();
         assertEquals(1,user.images.size()); assertFalse(user.supplement);
         m.shutdown();
     }

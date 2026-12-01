@@ -19,7 +19,8 @@ public class LocalMemoryIndexTest {
     @Test public void numericUnitsDoNotConfuse38With3Or138() {
         LocalMemoryIndex<String> i=new LocalMemoryIndex<String>();
         for(int n:new int[]{3,8,38,138})i.put(""+n,"第"+n+"分块原始结果证据",""+n);
-        assertEquals(1,i.search("第38分块原始结果").size());assertEquals("38",i.search("第38分块原始结果").get(0).value);
+        assertEquals(1,i.search("第38分块原始结果").size());
+        assertEquals("38",i.search("第38分块原始结果").get(0).value);
     }
     @Test public void exactTermAndBm25PreferConciseRelevantEvidence() {
         LocalMemoryIndex<String> i=new LocalMemoryIndex<String>();i.put("a","独有验收规则","a");

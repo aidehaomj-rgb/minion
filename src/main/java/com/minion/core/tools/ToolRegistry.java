@@ -45,6 +45,16 @@ public class ToolRegistry {
 
     public void setGate(PluginGate gate) { this.gate = gate; }
 
+    public synchronized Tool remove(String name) {
+        if (name == null) return null;
+        String key=name.toLowerCase();
+        Tool removed=tools.get(key);
+        if(removed==null)return null;
+        Map<String,Tool> nextTools=new LinkedHashMap<String,Tool>(tools);nextTools.remove(key);tools=nextTools;
+        Map<String,String> nextOwners=new HashMap<String,String>(ownerOf);nextOwners.remove(key);ownerOf=nextOwners;
+        return removed;
+    }
+
     /** Replace session-local state without dropping its existing plugin/permission ownership. */
     public synchronized boolean replaceInstance(Tool expected, Tool replacement) {
         if(expected==null||replacement==null||!expected.name().equalsIgnoreCase(replacement.name()))return false;

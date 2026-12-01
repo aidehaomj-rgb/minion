@@ -13,6 +13,12 @@ public final class MemoryIndex {
 
     public static final int MAX_LINES = 200;
     public static final int MAX_BYTES = 25000;
+    private static final java.util.Map<String,Cached> CACHE=
+            new java.util.concurrent.ConcurrentHashMap<String,Cached>();
+    private static final class Cached{
+        final long modified,size;final String text;
+        Cached(long modified,long size,String text){this.modified=modified;this.size=size;this.text=text;}
+    }
 
     /** §6.2 使用前验证文案（写入系统提示词，自撰） */
     public static final String USAGE_GUIDANCE =
@@ -20,6 +26,25 @@ public final class MemoryIndex {
                     + "与现状冲突时以现状为准，并更新或删除过期记忆；用户将依你的建议行动时，必先完成该验证。";
 
     private MemoryIndex() { }
+
+    /** Stable-prefix projection; mtime/size cached so request assembly does not rescan the file. */
+    public static String loadBounded(java.nio.file.Path projectRoot){
+        if(projectRoot==null)return "";
+        java.nio.file.Path file=projectRoot.resolve(".minion").resolve("memory").resolve("MEMORY.md");
+        try{
+            if(!java.nio.file.Files.isRegularFile(file))return "";
+            long modified=java.nio.file.Files.getLastModifiedTime(file).toMillis();
+            long size=java.nio.file.Files.size(file);
+            String key=file.toAbsolutePath().normalize().toString();
+            Cached hit=CACHE.get(key);
+            if(hit!=null&&hit.modified==modified&&hit.size==size)return hit.text;
+            byte[] bytes=java.nio.file.Files.readAllBytes(file);
+            if(bytes.length>MAX_BYTES)bytes=java.util.Arrays.copyOf(bytes,MAX_BYTES);
+            String text=new String(bytes,java.nio.charset.StandardCharsets.UTF_8).trim();
+            CACHE.put(key,new Cached(modified,size,text));
+            return text;
+        }catch(Exception unavailable){return "";}
+    }
 
     /** 单条索引行（清单口径：类型/路径/描述） */
     public static String line(String type, String path, String description) {

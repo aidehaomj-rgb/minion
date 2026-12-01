@@ -80,8 +80,9 @@ public final class PermissionEngine {
         if (ctx.toolCheck == PermissionContext.ToolCheck.ASK) return ask(8, "工具自检 ask");
         // 9. bypassPermissions 模式 → allow（不能越过前 8 步）
         if (ctx.mode == PermissionContext.Mode.BYPASS) return allow(9, "bypassPermissions 模式");
-        // 9b. acceptEdits：工作区内文件写入自动 allow（deny/ask/safetyCheck 均已在前）
-        if (ctx.mode == PermissionContext.Mode.ACCEPT_EDITS && ctx.insideWorkspace())
+        // 9b. acceptEdits：仅已审计的文件编辑工具可自动 allow；命令、网络和进程工具仍走到 ask。
+        if (ctx.mode == PermissionContext.Mode.ACCEPT_EDITS && auditedFileEditor(toolLower)
+                && ctx.insideWorkspace())
             return allow(9, "acceptEdits：工作区内写入自动放行");
         // 10. 工具自检 allow（仅在所有 deny/ask/safetyCheck 未命中时有效）
         if (ctx.toolCheck == PermissionContext.ToolCheck.ALLOW) return allow(10, "工具自检 allow");
@@ -93,6 +94,12 @@ public final class PermissionEngine {
         if (w != null) return allow(12, "内容级 allow 规则: " + w);
         // 13. 默认 ask
         return ask(13, "默认询问");
+    }
+
+    private static boolean auditedFileEditor(String toolLower) {
+        return "write".equals(toolLower) || "edit".equals(toolLower)
+                || "multiedit".equals(toolLower) || "applypatch".equals(toolLower)
+                || "notebookedit".equals(toolLower);
     }
 
     private static Verdict deny(int step, String reason) { return new Verdict(Verdict.Outcome.DENY, step, reason); }

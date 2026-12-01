@@ -207,6 +207,10 @@ public class PermissionEngineTest {
         PermissionContext inside = new PermissionContext(PermissionContext.Mode.ACCEPT_EDITS,
                 PermissionContext.ToolCheck.PASSTHROUGH, false, false, file, file, root);
         assertEquals(9, engine.evaluate("Edit", null, rules(), inside).step);
+        assertEquals("Bash 即使带工作区内路径也只能走默认 ask", 13,
+                engine.evaluate("Bash", "rm -rf x", rules(), inside).step);
+        assertEquals("MCP 工具不能借用 acceptEdits", 13,
+                engine.evaluate("mcp__search", null, rules(), inside).step);
         Path outside = root.getParent().resolve("other.txt");
         PermissionContext ctxOut = new PermissionContext(PermissionContext.Mode.ACCEPT_EDITS,
                 PermissionContext.ToolCheck.PASSTHROUGH, false, false, outside, null, root);

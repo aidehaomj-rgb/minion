@@ -37,7 +37,7 @@ public class FileSuggester {
     private final Map<String, Entry> caches = new HashMap<String, Entry>();
 
     /** 列出工作空间文件（同步全量接口：缓存命中直接返回，未命中 walk 并写缓存；供测试与既有调用） */
-    public synchronized List<Suggestion> list(String workDir) {
+    public List<Suggestion> list(String workDir) {
         List<Suggestion> hit = listCached(workDir);
         return hit != null ? hit : load(workDir);
     }
@@ -73,12 +73,14 @@ public class FileSuggester {
     }
 
     /** 全量加载并写缓存（后台线程调用；新鲜缓存命中时直接返回缓存）。IO 在调用线程执行 */
-    public synchronized List<Suggestion> load(String workDir) {
+    public List<Suggestion> load(String workDir) {
         if (workDir == null) return new ArrayList<Suggestion>();
         List<Suggestion> hit = listCached(workDir);
         if (hit != null) return hit;
         List<Suggestion> files = walk(workDir);
-        caches.put(workDir, new Entry(files, System.currentTimeMillis()));
+        synchronized (this) {
+            caches.put(workDir, new Entry(files, System.currentTimeMillis()));
+        }
         return new ArrayList<Suggestion>(files);
     }
     /** 遍历工作空间（纯静态，可单测）：相对路径 / 分隔；跳过点开头目录与文件、.git；

@@ -43,13 +43,18 @@ public class AgentActionRecoveryV27Test {
             assertTrue("回答必须送达挂起的工具",accepted);
             worker.join(10000);assertFalse(worker.isAlive());
             List<Message> request=llm.requests.get(1).messages;
-            Message result=request.get(request.size()-1);
+            int toolAt=-1;for(int i=request.size()-1;i>=0;i--)if(request.get(i).role==Message.Role.TOOL){toolAt=i;break;}
+            assertTrue(toolAt>0);
+            Message result=request.get(toolAt);
             assertEquals(Message.Role.TOOL,result.role);
             assertEquals("choice-3",result.toolCallId);
             assertTrue(result.content.contains("两者都做"));
             assertTrue(result.content.contains("检查日志和计划任务"));
-            assertEquals("3",com.google.gson.JsonParser.parseString(result.content).getAsJsonObject().get("answer").getAsString());
-            Message invocation=request.get(request.size()-2);
+            int contextAt=result.content.indexOf("\n\n<minion_context>");
+            assertTrue("请求控制只能附在 TOOL 请求副本尾部",contextAt>0);
+            String toolJson=result.content.substring(0,contextAt);
+            assertEquals("3",com.google.gson.JsonParser.parseString(toolJson).getAsJsonObject().get("answer").getAsString());
+            Message invocation=request.get(toolAt-1);
             assertEquals(Message.Role.ASSISTANT,invocation.role);
             assertEquals("choice-3",invocation.toolCalls.get(0).id);
         } finally {loop.interrupt();worker.join(5000);}
@@ -64,18 +69,19 @@ public class AgentActionRecoveryV27Test {
     @Test public void twoPlansEscalateToActionRequestThenResumeNormalModel() {
         scan("start");
         llm.addTurn("我先检查353行的实际证据。");
+        scan("actual");
+        llm.addTurn("353行原文与分析已补齐并交付。"+AgentLoop.TASK_COMPLETE_MARKER);
         loop.runUserTurn("补全353行原文与分析并交付");
-        // 主流对齐第二轮补丁：有工具回执的回合，计划性措辞不再拦截；防懒升级仅在零工具回合触发
-        assertEquals(2,llm.requests.size()); assertEquals(0,llm.actionRecoveryCalls);
+        assertEquals(4,llm.requests.size());
         assertTrue(loop.lastTurnSucceeded()); assertTrue(llm.completeChatRequests.isEmpty());
         assertEquals(900000,loop.contextManager().maxTokens());
-        assertFalse(notices.toString().contains("工具动作恢复"));
     }
-    @Test public void repeatedPlansEndWithSpecificErrorNotSilentSuccess() {
-        scan("start");llm.addTurn("我先检查353行的实际证据。");
+    @Test public void repeatedPlansContinueUntilActualActionInsteadOfSilentSuccess() {
+        scan("start");llm.addTurn("我先检查353行的实际证据。");llm.addTurn("我继续核对全表。");
+        scan("actual");llm.addTurn("全表已核对并交付。"+AgentLoop.TASK_COMPLETE_MARKER);
         loop.runUserTurn("补全所有行");
-        // 同上：有工具回执的计划回复=回合结束（不再暂停报错）
-        assertEquals(0,llm.actionRecoveryCalls); assertTrue(loop.lastTurnSucceeded());
+        assertEquals(5,llm.requests.size());
+        assertTrue(loop.lastTurnSucceeded());
         assertEquals("completed",loop.session().taskState.status);
         assertTrue(llm.completeChatRequests.isEmpty());
     }

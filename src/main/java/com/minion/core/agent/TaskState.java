@@ -88,7 +88,18 @@ public final class TaskState {
     /** begin() 的判定本身、不改状态：这条输入是否沿用它所属的任务。意图守卫据此决定要不要为新输入花一次小调用。 */
     public synchronized boolean keepsTask(String input, boolean forceNew) {
         return !forceNew && objective != null
-                && (isContinuation(input) || (!"completed".equals(status) && isSupplementToOpenTask(input)));
+                && (isContinuation(input)
+                    || (!"completed".equals(status) && isSupplementToOpenTask(input))
+                    || recentlyCompletedCorrection(input));
+    }
+
+    /** 刚完成的任务收到“漏了/还有/没改完”等纠偏时，应修订原任务而不是清零重建。 */
+    private boolean recentlyCompletedCorrection(String input) {
+        if (!"completed".equals(status) || lastFinishedAt <= 0 || input == null) return false;
+        if (System.currentTimeMillis() - lastFinishedAt > 10 * 60_000L) return false;
+        String text = input.trim();
+        if (text.matches("(?is).*(?:新任务|另一个项目|另外一个项目|换个项目|换一个项目).*")) return false;
+        return text.matches("(?is).*(?:还有|漏了|漏掉|没改完|没有改完|没跑|没有跑|不对|不完整|再补|补一下|修正|纠正|重新检查|再检查).*");
     }
 
     public synchronized boolean begin(String input, boolean forceNew) {

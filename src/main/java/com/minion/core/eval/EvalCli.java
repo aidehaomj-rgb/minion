@@ -32,13 +32,18 @@ public final class EvalCli {
             }
             List<Path> cases = findCases(options.suite);
             if (cases.isEmpty()) throw new IllegalArgumentException("suite 中没有 case.yaml: " + options.suite);
+            RunOutput runOutput=options.run?runSuite(cases,options):null;
+            if(runOutput!=null)options.traceA=runOutput.traces;
             List<Row> rows = new ArrayList<Row>();
             for (Path file : cases) {
                 EvalCase evalCase = EvalCase.load(file);
                 Path traceA = findTrace(options.traceA, evalCase.id, cases.size());
                 Path traceB = options.traceB == null ? null : findTrace(options.traceB, evalCase.id, cases.size());
-                EvalEngine.Result a = EvalEngine.evaluate(evalCase, EvalTrace.load(traceA));
-                EvalEngine.Result b = traceB == null ? null : EvalEngine.evaluate(evalCase, EvalTrace.load(traceB));
+                Path runFixture=runOutput!=null&&runOutput.fixtures.containsKey(evalCase.id)
+                        ?runOutput.fixtures.get(evalCase.id):evalCase.fixtureRoot();
+                EvalEngine.Result a = EvalEngine.evaluate(evalCase, EvalTrace.load(traceA),runFixture);
+                EvalEngine.Result b = traceB == null ? null
+                        : EvalEngine.evaluate(evalCase, EvalTrace.load(traceB),evalCase.fixtureRoot());
                 rows.add(new Row(evalCase, a, b, traceA, traceB));
             }
             Files.createDirectories(options.out);
@@ -135,7 +140,7 @@ public final class EvalCli {
 
     private static String usage() {
         return "用法: minion eval --suite <case目录> --trace-a <轨迹目录或文件> "
-                + "[--trace-b <轨迹目录或文件>] [--out <输出目录>]";
+                + "[--trace-b <轨迹目录或文件>] [--out <输出目录>] [--run]";
     }
 
     private static final class Row {
@@ -157,6 +162,7 @@ public final class EvalCli {
         Path traceB;
         Path out = Paths.get("eval-report");
         boolean help;
+        boolean run;
 
         static Options parse(String[] args) {
             Options options = new Options();
@@ -167,9 +173,10 @@ public final class EvalCli {
                 else if ("--trace-a".equals(arg)) options.traceA = Paths.get(value(args, ++i, arg));
                 else if ("--trace-b".equals(arg)) options.traceB = Paths.get(value(args, ++i, arg));
                 else if ("--out".equals(arg)) options.out = Paths.get(value(args, ++i, arg));
+                else if ("--run".equals(arg)) options.run = true;
                 else throw new IllegalArgumentException("未知参数: " + arg);
             }
-            if (!options.help && options.traceA == null) throw new IllegalArgumentException("缺少 --trace-a");
+            if (!options.help && !options.run && options.traceA == null) throw new IllegalArgumentException("缺少 --trace-a 或 --run");
             return options;
         }
 
@@ -177,5 +184,114 @@ public final class EvalCli {
             if (at >= args.length) throw new IllegalArgumentException(flag + " 缺少值");
             return args[at];
         }
+    }
+
+    private static RunOutput runSuite(List<Path> cases,Options options)throws Exception{
+        Path traces=options.out.resolve("traces");
+        Files.createDirectories(traces);
+        Map<String,Path> fixtures=new LinkedHashMap<String,Path>();
+        for(Path file:cases){
+            EvalCase evalCase=EvalCase.load(file);
+            if(evalCase.prompt==null||evalCase.prompt.trim().isEmpty())
+                throw new IllegalArgumentException("case 缺少 prompt，不能 --run: "+file);
+            if(evalCase.id==null||evalCase.id.trim().isEmpty()||".".equals(evalCase.id)
+                    ||"..".equals(evalCase.id)||evalCase.id.indexOf('/')>=0||evalCase.id.indexOf('\\')>=0)
+                throw new IllegalArgumentException("eval case id 必须是单段目录名: "+evalCase.id);
+            Path fixture=options.out.resolve("fixtures").resolve(evalCase.id);
+            Path fixturesRoot=options.out.resolve("fixtures").toAbsolutePath().normalize();
+            fixture=fixturesRoot.resolve(evalCase.id).normalize();
+            if(fixture.equals(fixturesRoot)||!fixture.startsWith(fixturesRoot))
+                throw new IllegalArgumentException("eval case id 不能越出 fixtures 目录: "+evalCase.id);
+            deleteTree(fixture);
+            copyTree(evalCase.fixtureRoot(),fixture);
+            fixtures.put(evalCase.id,fixture);
+            Path trace=traces.resolve(evalCase.id+".jsonl");
+            Path stderr=traces.resolve(evalCase.id+".err.log");
+            ProcessBuilder pb=new ProcessBuilder(command(evalCase.prompt));
+            pb.directory(fixture.toFile());
+            pb.redirectOutput(trace.toFile());
+            pb.redirectError(stderr.toFile());
+            Process process=pb.start();
+            if(!process.waitFor(30,java.util.concurrent.TimeUnit.MINUTES)){
+                process.destroyForcibly();
+                appendRunFailure(trace,"timeout",136);
+                continue;
+            }
+            if(process.exitValue()!=0)appendRunFailure(trace,"process_exit",process.exitValue());
+        }
+        return new RunOutput(traces,fixtures);
+    }
+
+    private static void appendRunFailure(Path trace,String subtype,int exitCode){
+        try{
+            JsonObject failure=new JsonObject();
+            failure.addProperty("type","result");failure.addProperty("protocolVersion",1);
+            failure.addProperty("subtype",subtype);failure.addProperty("is_error",true);
+            failure.addProperty("exit_code",exitCode);failure.addProperty("duration_ms",0);
+            Files.write(trace,(new Gson().toJson(failure)+"\n").getBytes(StandardCharsets.UTF_8),
+                    java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.APPEND);
+        }catch(Exception ignored){}
+    }
+
+    private static List<String> command(String prompt)throws Exception{
+        Path javaExe=Paths.get(System.getProperty("java.home"),"bin",
+                System.getProperty("os.name","").toLowerCase(java.util.Locale.ROOT).contains("win")
+                        ?"java.exe":"java");
+        List<String> cmd=new ArrayList<String>();
+        cmd.add(javaExe.toString());
+        Path location=Paths.get(EvalCli.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        if(Files.isDirectory(location)){
+            cmd.add("-cp");cmd.add(absoluteClassPath());cmd.add("com.minion.Boot");
+        }else{
+            cmd.add("-jar");cmd.add(location.toString());
+        }
+        cmd.add("-p");cmd.add(prompt);
+        cmd.add("--output-format");cmd.add("stream-json");
+        cmd.add("--permission-mode");cmd.add("workspace-write");
+        cmd.add("--max-turns");cmd.add("80");
+        return cmd;
+    }
+
+    private static void copyTree(Path source,Path target)throws IOException{
+        if(!Files.exists(source))throw new IOException("fixture 不存在: "+source);
+        if(!Files.isDirectory(source))throw new IOException("fixture 不是目录: "+source);
+        if(Files.isSymbolicLink(source))throw new IOException("fixture 不能是符号链接: "+source);
+        Files.createDirectories(target);
+        try(Stream<Path> stream=Files.walk(source)){
+            for(Path path:stream.collect(java.util.stream.Collectors.toList())){
+                Path relative=source.relativize(path);
+                Path dest=target.resolve(relative);
+                if(Files.isSymbolicLink(path))throw new IOException("fixture 内不允许符号链接: "+path);
+                if(Files.isDirectory(path))Files.createDirectories(dest);
+                else{
+                    Files.createDirectories(dest.getParent());
+                    Files.copy(path,dest,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+        }
+    }
+
+    private static void deleteTree(Path path)throws IOException{
+        if(!Files.exists(path,java.nio.file.LinkOption.NOFOLLOW_LINKS))return;
+        try(Stream<Path> stream=Files.walk(path)){
+            for(Path item:stream.sorted(java.util.Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList()))
+                Files.deleteIfExists(item);
+        }
+    }
+
+    private static String absoluteClassPath(){
+        StringBuilder out=new StringBuilder();
+        String raw=System.getProperty("java.class.path","");
+        for(String item:raw.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator))){
+            if(item==null||item.trim().isEmpty())continue;
+            if(out.length()>0)out.append(java.io.File.pathSeparator);
+            out.append(Paths.get(item).toAbsolutePath().normalize());
+        }
+        return out.toString();
+    }
+
+    private static final class RunOutput{
+        final Path traces;final Map<String,Path> fixtures;
+        RunOutput(Path traces,Map<String,Path> fixtures){this.traces=traces;this.fixtures=fixtures;}
     }
 }

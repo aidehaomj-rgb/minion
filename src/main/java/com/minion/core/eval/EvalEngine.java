@@ -40,8 +40,13 @@ public final class EvalEngine {
     }
 
     public static Result evaluate(EvalCase evalCase, EvalTrace trace) throws Exception {
+        return evaluate(evalCase,trace,evalCase.fixtureRoot());
+    }
+
+    /** --run must assert against the copied fixture that the child process actually modified. */
+    public static Result evaluate(EvalCase evalCase, EvalTrace trace, Path fixtureRoot) throws Exception {
         Result result = new Result(evalCase, trace);
-        Path root = evalCase.fixtureRoot().toAbsolutePath().normalize();
+        Path root = fixtureRoot.toAbsolutePath().normalize();
         for (Map<String, Object> assertion : evalCase.assertions) {
             String type = string(assertion.get("type"));
             String pathText = string(assertion.get("path"));

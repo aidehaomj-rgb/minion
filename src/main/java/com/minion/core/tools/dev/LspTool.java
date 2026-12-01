@@ -26,8 +26,8 @@ import java.util.concurrent.TimeUnit;
  * 直写 LSP 协议（Content-Length 帧），零外部依赖（lsp4j POC 门控解除前的自持实现）。
  *
  * <p>操作：goToDefinition/findReferences/hover/documentSymbol/workspaceSymbol/goToImplementation/
- * incomingCalls/outgoingCalls；filePath+line+character（1-based）。被动诊断：该文件编辑成功后
- * 的 publishDiagnostics 由 {@link #cachedDiagnostics} 提供（工具批后附件注入走后续接线）。
+ * incomingCalls/outgoingCalls；filePath+line+character（1-based）。被动诊断缓存仅供显式查询；
+ * 编辑后先失效旧缓存，绝不把修复前诊断冒充当前证据。
  * server 由配置声明（lsp.servers.<lang>=command args）；能力探测失败禁用该 server 并明确
  * 提示，不影响 Minion 启动。
  */
@@ -94,6 +94,9 @@ public final class LspTool implements Tool {
     public JsonArray diagnosticsOf(String filePath) {
         JsonArray cached = cachedDiagnostics.get(Paths.get(filePath).toAbsolutePath().normalize().toString());
         return cached == null ? new JsonArray() : cached;
+    }
+    public void invalidate(String filePath){
+        if(filePath!=null)cachedDiagnostics.remove(Paths.get(filePath).toAbsolutePath().normalize().toString());
     }
 
     @Override public ToolResult execute(JsonObject args) throws Exception {

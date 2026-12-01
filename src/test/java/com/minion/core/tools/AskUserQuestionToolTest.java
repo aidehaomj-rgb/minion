@@ -15,6 +15,18 @@ import static org.junit.Assert.*;
 public class AskUserQuestionToolTest {
 
     @Test
+    public void unavailableBackgroundOwnerFailsFastWithoutSuspending() throws Exception {
+        RecordingUi ui = new RecordingUi();
+        AskUserQuestionTool tool = new AskUserQuestionTool(ui);
+        tool.setUnavailableReason("团队后台成员不能等待用户");
+        ToolResult result = tool.execute(JsonParser.parseString(
+                "{\"question\":\"选哪个？\"}").getAsJsonObject());
+        assertFalse(result.ok);
+        assertTrue(result.output.contains("不能等待用户"));
+        assertTrue(ui.asksStarted.isEmpty());
+    }
+
+    @Test
     public void complete_withoutPending_returnsFalse() {
         AskUserQuestionTool tool = new AskUserQuestionTool(new RecordingUi());
         assertFalse(tool.complete("无人等待"));

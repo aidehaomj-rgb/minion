@@ -4,6 +4,7 @@ import com.minion.core.agent.AgentLoop;
 import com.minion.core.agent.Session;
 import com.minion.core.agent.SystemPromptBuilder;
 import com.minion.core.config.Config;
+import com.minion.core.context.ContextManager;
 import com.minion.core.llm.DeepSeekClient;
 import com.minion.core.llm.LlmClient;
 import com.minion.core.tools.ToolRegistry;
@@ -87,6 +88,9 @@ public final class HeadlessRunner {
                 || "full".equals(args.permissionMode);
         ConfirmUi confirmUi = new HeadlessConfirmUi(bypass);
         ConfirmGate gate = new ConfirmGate(config, confirmUi);
+        gate.setWorkspaceRoot(workDir);
+        if(args.permissionMode!=null&&!args.permissionMode.trim().isEmpty())
+            gate.setSessionPermissionMode(args.permissionMode);
         boolean sdkDuplex = "stream-json".equals(args.inputFormat) && "stream-json".equals(args.outputFormat);
         // §12.2 SDK 双向：宿主桥（can_use_tool 往返 pending 管理；超时 fail-closed deny）。
         // 工具链路由 AgentLoop 内嵌 CanUseToolCallback 完整复用（evaluatePolicy → 宿主 →
@@ -95,13 +99,21 @@ public final class HeadlessRunner {
 
         // 会话
         Session session = Session.create(workDir.toString(), model);
+        session.readState=readState;
         HeadlessUi ui = new HeadlessUi(protocol, session.id);
 
         SystemPromptBuilder promptBuilder = new SystemPromptBuilder(workDir.resolve("project.md").toString());
         // --system-prompt / --append-system-prompt：通过指令注入层追加（Builder 无替换口时用
         // InstructionLoader 请求侧注入实现追加语义；替换需 §11.3 系统提示词重构接线）
 
-        AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate, ui, null, workspace, session);
+        int contextWindow=8192;
+        try{contextWindow=Integer.parseInt(config.get("model.maxContextTokens","128000"));}
+        catch(NumberFormatException ignored){contextWindow=128000;}
+        double compressThreshold=.8;
+        try{compressThreshold=Double.parseDouble(config.get("model.compressThreshold",".8"));}
+        catch(NumberFormatException ignored){compressThreshold=.8;}
+        ContextManager context=new ContextManager(Math.max(8192,contextWindow),compressThreshold,50,llm,0);
+        AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate, ui, context, workspace, session);
         // §10.9 持续信任：附加 workspace 信任库并尝试恢复（仅续用已批准指纹；无弹窗，新/变化项保持禁用）
         if (config.trustStoreEnabled() && !args.bare) {
             loop.ccHookSystem().attachTrustStore(
@@ -109,9 +121,14 @@ public final class HeadlessRunner {
             loop.ccHookSystem().tryResumeFromTrust();
         }
         if (args.maxTurns > 0) loop.roundLimit = args.maxTurns;
+        loop.setChildRoundLimit(config.childRoundLimit());
+        loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
         if (args.bare) {
             // --bare：跳过 hooks/MINION.md/插件（指令发现不启用）
             loop.setInstructionLoader(null);
+        } else {
+            loop.setInstructionLoader(config.instructionsEnabled()
+                    ?new com.minion.core.context.InstructionLoader(workDir,jarDir,true):null);
         }
         if (args.maxBudget > 0) {
             // token 预算：预算值以 +N 格式标记注入（AgentLoop 无 public setter）

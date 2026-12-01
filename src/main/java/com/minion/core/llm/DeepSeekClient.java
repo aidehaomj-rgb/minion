@@ -399,7 +399,12 @@ public class DeepSeekClient implements LlmClient {
         for (int i = messages.size() - 1; i >= 0; i--) {
             Message m = messages.get(i);
             if (m != null && m.role == Message.Role.USER && m.content != null
-                    && !m.content.trim().isEmpty()) { text = m.content; break; }
+                    && !m.content.trim().isEmpty() && m.isUserInstruction()
+                    && (m.origin == null || m.origin == Message.Origin.REAL_USER)) {
+                int reminder=m.content.indexOf("\n\n<minion_context>");
+                text = reminder > 0 ? m.content.substring(0,reminder) : m.content;
+                break;
+            }
         }
         JsonObject body = new JsonObject();
         body.addProperty("stream", true);

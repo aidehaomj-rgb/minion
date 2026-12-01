@@ -68,7 +68,8 @@ public final class OutputMerge {
     }
     public String apply(Plan plan,TaskState state)throws Exception {
         Issued issued=ISSUED.get(plan);if(issued==null)throw new IOException("合并计划不是有效预览，必须重新inspect");
-        Lock workspaceLock=ToolExecutionGuard.exclusiveWorkspaceLock();workspaceLock.lockInterruptibly();
+        Lock workspaceLock=ToolExecutionGuard.exclusiveWorkspaceLock(
+                Paths.get(workspace.workDir()));workspaceLock.lockInterruptibly();
         List<java.util.concurrent.locks.ReentrantLock> locks=PathLocks.forPaths(Arrays.asList(issued.source,issued.target));int acquired=0;
         try{for(java.util.concurrent.locks.ReentrantLock lock:locks){lock.lockInterruptibly();acquired++;}
             synchronized(state){
@@ -94,7 +95,8 @@ public final class OutputMerge {
     }
     /** 只由主Agent宿主调用；要求当前任务、合并后的真实联合验证回执与未变的目标哈希。 */
     public MergeRecord validateFromParent(String childId,TaskState state,boolean success,String report,List<String> receiptIds)throws Exception {
-        Lock lock=ToolExecutionGuard.exclusiveWorkspaceLock();lock.lockInterruptibly();try{synchronized(state){
+        Lock lock=ToolExecutionGuard.exclusiveWorkspaceLock(
+                Paths.get(workspace.workDir()));lock.lockInterruptibly();try{synchronized(state){
             TaskState.Child child=state.child(childId);if(child==null||!Objects.equals(child.taskId,state.id)||!"merged_needs_validation".equals(child.status)||report==null||report.trim().isEmpty())throw new IOException("子任务未等待联合验证/缺报告");
             MergeRecord record=loadRecord(state.id,childId);if(!"merged_needs_validation".equals(record.status)||record.files.isEmpty())throw new IOException("合并账本不是待验证状态");long last=0;
             for(AppliedFile f:record.files){Path p=Paths.get(f.target);if(!PathsGuard.inside(workspace.workDir(),p)||!"merged_needs_validation".equals(f.status)||!Objects.equals(f.afterHash,FileEvidence.digest(p)))throw new IOException("合并文件变化/状态不明，需重新核对");last=Math.max(last,f.appliedAt);}

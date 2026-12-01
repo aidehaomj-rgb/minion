@@ -23,7 +23,7 @@ import java.util.Set;
  */
 public final class CompactionRestore {
 
-    private static final int MAX_FILES = 5;
+    private static final int MAX_FILES = 8;
     private static final int PER_FILE_TOKENS = 5000;
     private static final int TOTAL_TOKEN_BUDGET = 50_000;
 

@@ -9,6 +9,7 @@ import com.minion.core.security.permission.PermissionRule;
 import com.minion.core.security.permission.RuleStore;
 import com.minion.core.tools.BashTool;
 import com.minion.core.tools.DangerousCommands;
+import com.minion.core.tools.PathIdentity;
 import com.minion.core.tools.Tool;
 
 import java.nio.file.Files;
@@ -38,15 +39,23 @@ public class ConfirmGate {
     private volatile PermissionContext.Mode sessionModeOverride; // §12.2 会话级模式覆盖（不写盘、不影响其他会话）
     private volatile RuleStore ruleStore;           // v2 惰性构建
     private volatile Path projectSettings, localSettings;
+    private volatile Path workspaceRoot;
 
     public ConfirmGate(Config config, ConfirmUi ui) {
         this.config = config;
         this.ui = ui;
     }
 
+    /** Relative paths in file tools are resolved against the active workspace, never JVM user.dir. */
+    public void setWorkspaceRoot(Path root) {
+        this.workspaceRoot = root == null ? null : canonicalOrNormalized(root);
+    }
+
     // ==================== G2：后台子 agent 非交互作用域 ====================
 
     private static final ThreadLocal<Boolean> NON_INTERACTIVE = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<java.util.List<Path>> TRUSTED_EXECUTION_ROOTS =
+            new ThreadLocal<java.util.List<Path>>();
 
     /** 后台子 agent 执行作用域：期间一切交互确认自动拒绝（不弹卡、不持锁等待）；前台路径不包则逐字不变。 */
     public static <T> T nonInteractive(java.util.function.Supplier<T> body) {
@@ -59,6 +68,71 @@ public class ConfirmGate {
     }
 
     public static boolean isNonInteractive() { return Boolean.TRUE.equals(NON_INTERACTIVE.get()); }
+
+    /**
+     * Trust only the already-authorized execution root for sensitive-path prompts.
+     * Worktree/output isolation lives below .minion by design; without this scope the
+     * background deny-on-ask path would reject the worker's own Read/Write calls.
+     */
+    public static <T> T nonInteractiveWithin(Path executionRoot, java.util.function.Supplier<T> body) {
+        Boolean previousNonInteractive = NON_INTERACTIVE.get();
+        java.util.List<Path> previousRoots = TRUSTED_EXECUTION_ROOTS.get();
+        java.util.List<Path> roots = previousRoots == null
+                ? new java.util.ArrayList<Path>() : new java.util.ArrayList<Path>(previousRoots);
+        if (executionRoot != null) roots.add(canonicalOrNormalized(executionRoot));
+        NON_INTERACTIVE.set(Boolean.TRUE);
+        TRUSTED_EXECUTION_ROOTS.set(roots);
+        try { return body.get(); }
+        finally {
+            if (previousNonInteractive == null) NON_INTERACTIVE.remove();
+            else NON_INTERACTIVE.set(previousNonInteractive);
+            if (previousRoots == null) TRUSTED_EXECUTION_ROOTS.remove();
+            else TRUSTED_EXECUTION_ROOTS.set(previousRoots);
+        }
+    }
+
+    private static Path trustedExecutionRoot(Path path) {
+        if (path == null) return null;
+        java.util.List<Path> roots = TRUSTED_EXECUTION_ROOTS.get();
+        if (roots == null) return null;
+        Path normalized = canonicalOrNormalized(path);
+        Path best = null;
+        for (Path root : roots) {
+            if (normalized.startsWith(root) && (best == null || root.getNameCount() > best.getNameCount()))
+                best = root;
+        }
+        return best;
+    }
+
+    /**
+     * Only strip the trusted execution root's own ancestors (for example the worktree's outer
+     * .minion prefix). Sensitive segments inside that root still ask/deny as usual.
+     */
+    private static boolean sensitiveTarget(Path lexical, Path real) {
+        if (hasUnresolvedSymlink(lexical)) return true; // dangling link: fail closed
+        Path root = trustedExecutionRoot(lexical);
+        if (root == null) root = trustedExecutionRoot(real);
+        if (root == null)
+            return com.minion.core.security.permission.SensitivePaths.hits(lexical)
+                    || com.minion.core.security.permission.SensitivePaths.hits(real);
+        Path safeReal = canonicalOrNormalized(real);
+        if (!safeReal.startsWith(root)) return true; // symlink/junction escape through an authorized root
+        Path relativeLexical = lexical != null && lexical.toAbsolutePath().normalize().startsWith(root)
+                ? root.relativize(lexical.toAbsolutePath().normalize()) : lexical;
+        Path relativeReal = root.relativize(safeReal);
+        return com.minion.core.security.permission.SensitivePaths.hits(relativeLexical)
+                || com.minion.core.security.permission.SensitivePaths.hits(relativeReal);
+    }
+
+    private static boolean hasUnresolvedSymlink(Path path){
+        Path probe=path==null?null:path.toAbsolutePath().normalize();
+        while(probe!=null){
+            if(Files.isSymbolicLink(probe)&&!Files.exists(probe))
+                return true;
+            probe=probe.getParent();
+        }
+        return false;
+    }
 
     private ConfirmUi.Decision askUser(String prompt) {
         if (sessionAutoApprove) {
@@ -148,17 +222,24 @@ public class ConfirmGate {
             return PermissionEngine.Verdict.deny(0, "read-only 模式禁止数据写入工作流");
         }
         String content = contentOf(tool, args);
-        Path target = pathOf(args);
-        Path real = toReal(target);
+        java.util.List<Path> targets=pathsOf(tool.name(),args);
+        Path target=targets.isEmpty()?null:targets.get(0);
+        Path real=toReal(target);
+        boolean sensitive=false;
+        Path contextRoot=target==null?workspaceRoot:effectiveWorkspaceRoot(target);
+        for(Path candidate:targets){
+            Path candidateReal=toReal(candidate);
+            sensitive|=sensitiveTarget(candidate,candidateReal);
+            if(contextRoot!=null&&!canonicalOrNormalized(candidate).startsWith(contextRoot))contextRoot=null;
+        }
         PermissionContext.ToolCheck tc = tool.isHighRisk(args)
                 ? PermissionContext.ToolCheck.PASSTHROUGH : PermissionContext.ToolCheck.ALLOW;
         PermissionContext ctx = new PermissionContext(
                 effectiveMode(),
                 tc,
                 false,
-                com.minion.core.security.permission.SensitivePaths.hits(target)
-                        || com.minion.core.security.permission.SensitivePaths.hits(real),
-                target, real, null);
+                sensitive,
+                target, real, contextRoot);
         if (tool instanceof com.minion.core.tools.mcp.McpProxyTool
                 && rules().has(((com.minion.core.tools.mcp.McpProxyTool) tool).serverWhitelistKey(),
                         null, PermissionRule.Behavior.ALLOW)
@@ -228,8 +309,16 @@ public class ConfirmGate {
 
     private boolean checkV2(Tool tool, JsonObject args) {
         String content = contentOf(tool, args);
-        Path target = pathOf(args);
-        Path real = toReal(target);
+        java.util.List<Path> targets=pathsOf(tool.name(),args);
+        Path target=targets.isEmpty()?null:targets.get(0);
+        Path real=toReal(target);
+        boolean sensitive=false;
+        Path contextRoot=target==null?workspaceRoot:effectiveWorkspaceRoot(target);
+        for(Path candidate:targets){
+            Path candidateReal=toReal(candidate);
+            sensitive|=sensitiveTarget(candidate,candidateReal);
+            if(contextRoot!=null&&!canonicalOrNormalized(candidate).startsWith(contextRoot))contextRoot=null;
+        }
         // §2.1 工具自检接线前的过渡映射：低危工具（isHighRisk=false）按自检 allow 放行（等价 V68
         // 不弹窗行为，经第 10 步生效、仍受 1-8 步 deny/ask/safetyCheck 约束）；高危工具走完整管线
         PermissionContext.ToolCheck tc = tool.isHighRisk(args)
@@ -238,9 +327,8 @@ public class ConfirmGate {
                 effectiveMode(),
                 tc,
                 false,                                         // requiresUserInteraction（§2.1 接线）
-                com.minion.core.security.permission.SensitivePaths.hits(target)
-                        || com.minion.core.security.permission.SensitivePaths.hits(real),   // §4.2 敏感路径（bypass 免疫）
-                target, real, null);                           // workspaceRoot 未接线：acceptEdits fail-closed 不放行
+                sensitive,   // §4.2 敏感路径（bypass 免疫）
+                target, real, contextRoot);
         // MCP 整 server allow 规则（§3.7）：server 键形如 mcp:<server>，作为独立工具名域匹配
         if (tool instanceof com.minion.core.tools.mcp.McpProxyTool
                 && rules().has(((com.minion.core.tools.mcp.McpProxyTool) tool).serverWhitelistKey(),
@@ -354,18 +442,45 @@ public class ConfirmGate {
         return null;
     }
 
-    /** 文件类工具的目标路径（有 path 参数即认为文件类） */
-    private static Path pathOf(JsonObject args) {
-        if (args.has("path") && args.get("path").isJsonPrimitive()) {
-            try { return Paths.get(args.get("path").getAsString()); }
-            catch (RuntimeException invalid) { return null; }
+    private java.util.List<Path> pathsOf(String toolName,JsonObject args){
+        java.util.List<String> raw=new java.util.ArrayList<String>();
+        if(args==null)return new java.util.ArrayList<Path>();
+        if(args.has("path")&&args.get("path").isJsonPrimitive())raw.add(args.get("path").getAsString());
+        if(args.has("outputPath")&&args.get("outputPath").isJsonPrimitive()&&!args.get("outputPath").isJsonNull())
+            raw.add(args.get("outputPath").getAsString());
+        if("ApplyPatch".equals(toolName))
+            raw.addAll(com.minion.core.tools.ApplyPatchTool.targetPaths(text(args,"patch")));
+        java.util.List<Path> out=new java.util.ArrayList<Path>();
+        java.util.List<Path> roots=TRUSTED_EXECUTION_ROOTS.get();
+        Path base=roots!=null&&!roots.isEmpty()?roots.get(roots.size()-1):workspaceRoot;
+        for(String item:raw){
+            if(item==null||item.trim().isEmpty())continue;
+            try{
+                Path value=Paths.get(item);
+                out.add((value.isAbsolute()?value:(base==null?value.toAbsolutePath():base.resolve(value))).normalize());
+            }catch(RuntimeException invalid){/* malformed target stays absent and fails closed downstream */}
         }
-        return null;
+        return out;
+    }
+
+    private Path effectiveWorkspaceRoot(Path target){
+        Path trusted=trustedExecutionRoot(target);
+        if(isNonInteractive())return trusted;
+        return trusted!=null?trusted:workspaceRoot;
+    }
+    private static String text(JsonObject args,String key){
+        return args!=null&&args.has(key)&&!args.get(key).isJsonNull()?args.get(key).getAsString():"";
     }
 
     private static Path toReal(Path path) {
         if (path == null) return null;
-        try { return path.toRealPath(); } catch (Exception unavailable) { return null; }
+        return canonicalOrNormalized(path);
+    }
+
+    private static Path canonicalOrNormalized(Path path) {
+        if (path == null) return null;
+        try { return PathIdentity.canonical(path); }
+        catch (Exception unavailable) { return path.toAbsolutePath().normalize(); }
     }
 
     // ==================== legacy：V68 原管线（permission.engine.v2=false 对照） ====================

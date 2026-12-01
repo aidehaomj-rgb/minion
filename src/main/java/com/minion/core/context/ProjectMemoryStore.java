@@ -173,7 +173,7 @@ public final class ProjectMemoryStore {
         List<Entry> out = new ArrayList<Entry>();
         Set<String> seen = new HashSet<String>();
         for (Entry entry : evaluated(scope)) {
-            if (entry.verified && pathMatches(entry, scope == null ? null : scope.path)
+            if (entry.verified && pathMatches(entry, scope)
                     && seen.add(LocalMemoryIndex.normalize(entry.text).trim())) out.add(entry);
             if (out.size() >= Math.max(1, Math.min(limit, 20))) break;
         }
@@ -228,6 +228,7 @@ public final class ProjectMemoryStore {
                 if (Files.isRegularFile(file))
                     Files.move(file, trash.resolve(id + "-" + System.currentTimeMillis() + suffix));
             }
+            invalidateDerivedIndex();
             return entry;
         }
     }
@@ -365,7 +366,7 @@ public final class ProjectMemoryStore {
     }
 
     public List<Entry> search(String query, int limit, String taskId, String pathFilter) throws IOException {
-        Scope scope = new Scope(); scope.taskId = taskId; scope.path = pathFilter;
+        Scope scope = new Scope(); scope.taskId = taskId; scope.path = pathFilter; scope.pathFilterExplicit=true;
         return search(query, limit, scope);
     }
 
@@ -389,7 +390,7 @@ public final class ProjectMemoryStore {
         synchronized (index) {
             Set<String> ids = new HashSet<String>();
             for (Entry entry : evaluated(scope)) {
-                if (!entry.verified || !pathMatches(entry, scope == null ? null : scope.path)) continue;
+                if (!entry.verified || !pathMatches(entry, scope)) continue;
                 ids.add(entry.id);
                 index.put(entry.id, entry.type + " " + entry.text + " " + entry.source + " "
                         + (entry.aliases == null ? "" : String.join(" ", entry.aliases)), entry);
@@ -565,9 +566,13 @@ public final class ProjectMemoryStore {
         return applies(c, known);
     }
 
-    private boolean pathMatches(Entry e, String filter) {
+    private boolean pathMatches(Entry e, Scope scope) {
+        String filter=scope==null?null:scope.path;
         if (!nonempty(filter)) return true;
         if (e.conditions != null && nonempty(e.conditions.pathPrefix) && withinPath(filter, e.conditions.pathPrefix)) return true;
+        // A current-file context must not hide generic project memories. Source/fingerprint
+        // narrowing applies only to an explicit search(pathFilter) request.
+        if (scope == null || !scope.pathFilterExplicit) return true;
         if (e.sourcePaths != null) for (String path : e.sourcePaths) if (withinPath(path, filter)) return true;
         if (e.fingerprints != null) for (SourceFingerprint stamp : e.fingerprints) if (withinPath(stamp.path, filter)) return true;
         return false;
@@ -653,6 +658,11 @@ public final class ProjectMemoryStore {
                 + "\n-->\n\n## 内容\n\n" + entry.text + "\n";
         // 复用已有Windows共享句柄兼容写入；不能仅捕获AtomicMoveNotSupported而漏掉AccessDenied。
         com.minion.core.tools.AtomicFiles.writeText(file,markdown,StandardCharsets.UTF_8);
+        invalidateDerivedIndex();
+    }
+
+    private void invalidateDerivedIndex() throws IOException {
+        if(!global)Files.deleteIfExists(entries.getParent().resolve("MEMORY.md"));
     }
 
     private Entry parse(Path file) throws IOException {
@@ -729,6 +739,7 @@ public final class ProjectMemoryStore {
     public static final class Scope {
         public String taskId, path;
         public long at, createdAfter, createdBefore, revision;
+        public boolean pathFilterExplicit;
     }
     public static final class SourceFingerprint {
         public String path, realPath, sha256;

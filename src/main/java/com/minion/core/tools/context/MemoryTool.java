@@ -288,7 +288,8 @@ public final class MemoryTool implements Tool {
     private ProjectMemoryStore.Scope scope(JsonObject args){
         ProjectMemoryStore.Scope s=new ProjectMemoryStore.Scope();s.taskId=emptyToNull(text(args,"task"));
         if(s.taskId==null&&session!=null&&session.taskState!=null)s.taskId=session.taskState.id;
-        s.path=emptyToNull(text(args,"path"));s.createdAfter=longValue(args,"since");s.createdBefore=longValue(args,"until");return s;
+        s.path=emptyToNull(text(args,"path"));s.pathFilterExplicit=s.path!=null;
+        s.createdAfter=longValue(args,"since");s.createdBefore=longValue(args,"until");return s;
     }
     private static String state(ProjectMemoryStore.Entry e){return e.state==null?(e.verified?"已核验":"待核验"):e.state+"/来源="+e.sourceState;}
     private static String emptyToNull(String s){return s==null||s.trim().isEmpty()?null:s.trim();}

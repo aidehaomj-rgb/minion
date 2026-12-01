@@ -7,13 +7,14 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
-import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
-import javafx.scene.control.TextArea;
-import javafx.scene.control.TextField;
+import javafx.scene.control.ListView;
+import javafx.scene.control.RadioButton;
+import javafx.scene.control.ToggleGroup;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
+import java.util.List;
 
 /**
  * v2.4 §9.3 Rewind 选择器（双击 Esc 入口）：列出可回退的用户消息（eventId+预览），
@@ -23,26 +24,29 @@ import javafx.stage.Stage;
  */
 public final class RewindSelector {
 
-    private static final String[] MODES = {"both", "conversation", "code", "summarize", "nevermind"};
-
     private RewindSelector() { }
 
     public static void show(Stage owner, SessionManager manager, SessionHandle handle) {
-        if (handle == null || handle.deleted) return;
+        if (handle == null || handle.deleted || handle.session == null || handle.running) return;
         Stage stage = new Stage();
         stage.initOwner(owner);
         stage.setTitle("回退选择器 — " + (handle.title == null ? handle.id : handle.title));
 
-        TextArea list = new TextArea(manager.rewindListFor(handle.session));
-        list.setEditable(false);
-        list.setWrapText(true);
-        list.setPrefRowCount(10);
-
-        TextField eventId = new TextField();
-        eventId.setPromptText("eventId（列表第一列）");
-        final ComboBox<String> mode = new ComboBox<String>(
-                javafx.collections.FXCollections.observableArrayList(MODES));
-        mode.getSelectionModel().select(0);
+        List<String> entries=new java.util.ArrayList<String>();
+        String[] ids={null};
+        for(String line:manager.rewindListFor(handle.session).split("\\r?\\n")){
+            String trim=line.trim();
+            if(trim.matches("[0-9a-fA-F-]{16,}\\s{2,}.*")){entries.add(trim);}
+        }
+        ListView<String> list=new ListView<String>(javafx.collections.FXCollections.observableArrayList(entries));
+        list.setPrefHeight(260);
+        list.getSelectionModel().selectedItemProperty().addListener((o,a,b)->{
+            if(b!=null)ids[0]=b.split("\\s+",2)[0];
+        });
+        ToggleGroup modes=new ToggleGroup();
+        RadioButton conversation=mode("仅回退对话","conversation",modes,true);
+        RadioButton summarize=mode("压缩到该回退点","summarize",modes,false);
+        HBox modeRow=new HBox(12,new Label("范围"),conversation,summarize);
         Label result = new Label();
         result.setWrapText(true);
 
@@ -50,20 +54,26 @@ public final class RewindSelector {
         execute.getStyleClass().add("btn-approve");
         execute.setDefaultButton(true);
         execute.setOnAction(e -> {
-            String id = eventId.getText().trim();
-            if (id.isEmpty()) { result.setText("先填 eventId"); return; }
-            result.setText(manager.rewindExecuteFor(handle.session, id, mode.getValue()));
+            if(handle.deleted||handle.session==null||handle.running||manager.currentSession()!=handle){
+                result.setText("当前会话已切换或正在运行，请重新打开回退选择器");
+                return;
+            }
+            String id=ids[0];
+            if (id==null) { result.setText("先选择一个回退点"); return; }
+            String selected=((RadioButton)modes.getSelectedToggle()).getUserData().toString();
+            result.setText(manager.rewindExecuteFor(handle.session, id, selected));
         });
         Button close = new Button("关闭");
         close.getStyleClass().add("btn-ghost");
         close.setOnAction(e -> stage.close());
-        HBox row = new HBox(8, new Label("模式"), mode, eventId, execute, close);
+        HBox row = new HBox(8, execute, close);
         row.setAlignment(Pos.CENTER_LEFT);
 
         Label note = new Label("任何恢复前自动创建「rewind 前」恢复点；外部修改冲突将逐项列出，不会静默覆盖。");
         note.setWrapText(true);
 
-        VBox root = new VBox(10, note, list, row, result);
+        VBox root = new VBox(10, note, modeRow, list, row, result);
+        root.getStyleClass().addAll("minion-workbench","runtime-workbench");
         root.setPadding(new Insets(12));
         VBox.setVgrow(list, javafx.scene.layout.Priority.ALWAYS);
         Theme.apply(root, Theme.activeId());
@@ -71,5 +81,10 @@ public final class RewindSelector {
         scene.getStylesheets().addAll(Theme.STYLESHEET, Theme.WORKBENCH);
         stage.setScene(scene);
         stage.show();
+    }
+
+    private static RadioButton mode(String label,String value,ToggleGroup group,boolean selected){
+        RadioButton button=new RadioButton(label);button.setUserData(value);button.setToggleGroup(group);
+        button.setSelected(selected);return button;
     }
 }

@@ -12,9 +12,22 @@ import java.util.concurrent.locks.*;
 public final class ToolExecutionGuard {
     // Unknown code can touch shared directories outside its project. Known resources
     // share the read gate and take ordered PathLocks; unknown scopes take the write gate.
-    private static final ReentrantReadWriteLock FILE_LOCK=new ReentrantReadWriteLock(true);
+    private static final java.util.concurrent.ConcurrentHashMap<String,ReentrantReadWriteLock> FILE_LOCKS=
+            new java.util.concurrent.ConcurrentHashMap<String,ReentrantReadWriteLock>();
     private static final ReentrantLock BROWSER_LOCK=new ReentrantLock(true);
-    public static Lock exclusiveWorkspaceLock(){return FILE_LOCK.writeLock();}
+    private static ReentrantReadWriteLock fileLock(Path root){
+        Path base=root==null?Paths.get("."):root.toAbsolutePath().normalize();
+        try{base=PathIdentity.canonical(base);}catch(java.io.IOException ignored){/* lexical fallback */}
+        String key=base.toString();
+        if(System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win"))
+            key=key.toLowerCase(Locale.ROOT);
+        ReentrantReadWriteLock created=new ReentrantReadWriteLock(true);
+        ReentrantReadWriteLock prior=FILE_LOCKS.putIfAbsent(key,created);
+        return prior==null?created:prior;
+    }
+    public static Lock exclusiveWorkspaceLock(Path root){return fileLock(root).writeLock();}
+    /** Compatibility for callers that intentionally need the legacy process-wide bucket. */
+    public static Lock exclusiveWorkspaceLock(){return exclusiveWorkspaceLock(Paths.get("__minion_global__"));}
     private final Workspace workspace;
     private final boolean child;
     private final AtomicLong lastWaitNanos=new AtomicLong();
@@ -64,6 +77,9 @@ public final class ToolExecutionGuard {
     }
     private final Map<String,String> observed=new HashMap<String,String>();
     public ToolExecutionGuard(Workspace workspace,boolean child) { this.workspace=workspace; this.child=child; }
+    private ReentrantReadWriteLock fileLock(){
+        return fileLock(Paths.get(workspace.workDir()));
+    }
     private static boolean control(String name) {
         return Arrays.asList("task","AgentControl","TodoWrite","AskUserQuestion","Skill","Context","DiscoverTools").contains(name);
     }
@@ -89,7 +105,7 @@ public final class ToolExecutionGuard {
             return Arrays.asList("network","console","page").contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
         if("Process".equals(name)&&args.has("action"))
             return Arrays.asList("list","status","output","wait").contains(args.get("action").getAsString());
-        if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex").contains(name)) return true;
+        if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex","LSP","Sleep","TaskOutput").contains(name)) return true;
         if("RuntimeJobs".equals(name)&&args.has("action"))return Arrays.asList("list","inspect","reconcile").contains(args.get("action").getAsString());
         if("Bash".equals(name)&&args.has("command")&&!args.get("command").isJsonNull())
             return BashTool.provablyReadOnly(args.get("command").getAsString());
@@ -106,6 +122,16 @@ public final class ToolExecutionGuard {
                     &&(!args.has("filter")||args.get("filter").isJsonNull()||args.get("filter").getAsString().trim().isEmpty());
         }
         return "Knowledge".equals(name)&&args.has("action")&&Arrays.asList("search","list","read").contains(args.get("action").getAsString());
+    }
+
+    /** Prefer a tool's audited declaration, while retaining the central compatibility whitelist. */
+    private static boolean readOnly(Tool tool, JsonObject args) {
+        if(tool instanceof com.minion.core.tools.mcp.McpProxyTool)return false;
+        try {
+            return tool.isReadOnly(args) || readOnly(tool.name(), args);
+        } catch (RuntimeException malformed) {
+            return readOnly(tool.name(), args);
+        }
     }
     private SessionHooks hooks;
     private com.minion.core.hooks.HookSystem ccHooks;
@@ -172,28 +198,29 @@ public final class ToolExecutionGuard {
     public ToolResult execute(Tool tool,JsonObject args) throws Exception {
         // §4.7 PreToolUse 已上移至 runOneTool（权限门禁之前）；guard 内只保留
         // PostToolUse/Failure 事后通知（见 runCcPreToolUse/noteCcPostToolUse 注释）
-        if(readOnlyTurn&&!readOnly(tool.name(),args)&&!planTurnAllowed(tool.name(),args))
+        if(readOnlyTurn&&!readOnly(tool,args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.errorWithoutSideEffects("当前为计划/审查只读回合；"+tool.name()+" 的此动作不会执行");
         Set<String> scheduled=scheduledTools;
-        if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool.name(),args)))
+        if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool,args)))
             return ToolResult.errorWithoutSideEffects("计划任务不允许此工具动作");
         if(reliability!=null&&!reliability.permits(tool.name(),args))return ToolResult.errorWithoutSideEffects("本地兼容模式禁止此工具");
         // Approved commands may touch unknown resources; serialize only matching hook invocations.
         boolean hooked=scheduled==null&&hooks!=null&&(hooks.matches("before_tool",tool.name(),args)||hooks.matches("after_tool",tool.name(),args));
-        if(hooked)FILE_LOCK.writeLock().lockInterruptibly();
+        ReentrantReadWriteLock fileLock=fileLock();
+        if(hooked)fileLock.writeLock().lockInterruptibly();
         try{ToolResult result=ToolInvocationPipeline.run(tool.name(),args,hooked?hooks:null,metadata.get(),admission,
                 ()->executeCore(tool,args));
             noteCcPostToolUse(tool.name(), args, result);
             return result;
         }
         catch(InterruptedException cancelled){Thread.currentThread().interrupt();throw cancelled;}
-        finally{if(hooked)FILE_LOCK.writeLock().unlock();}
+        finally{if(hooked)fileLock.writeLock().unlock();}
     }
     private ToolResult executeCore(Tool tool,JsonObject args) throws Exception {
-        if(readOnlyTurn&&!readOnly(tool.name(),args)&&!planTurnAllowed(tool.name(),args))
+        if(readOnlyTurn&&!readOnly(tool,args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.error("当前为计划/审查只读回合，禁止写入、执行型命令或外部副作用: "+tool.name());
         Set<String> scheduled=scheduledTools;
-        if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool.name(),args)))
+        if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool,args)))
             return ToolResult.error("本地计划任务仅允许已选定的只读动作；请手动启动需要写入或执行代码的任务: "+tool.name());
         if(reliability!=null&&!reliability.permits(tool.name(),args))return ToolResult.error("严格本地兼容模式禁止此工具: "+tool.name()+"。请使用固定Document/Excel工作流或由用户调整模式；此模式不是OS沙箱。");
         if(control(tool.name())) { // Never hold workspace locks while waiting for a child/user.
@@ -217,7 +244,8 @@ public final class ToolExecutionGuard {
         // BrowserSession is shared across conversations. A stuck download must not
         // make another browser turn wait forever for its synchronized methods.
         boolean processObservation="Process".equals(tool.name())&&readOnly(tool.name(),args);
-        Lock held=browserCall||networkOnly||processObservation?null:(resources.known||readOnly(tool.name(),args)?FILE_LOCK.readLock():FILE_LOCK.writeLock());
+        ReentrantReadWriteLock fileLock=fileLock();
+        Lock held=browserCall||networkOnly||processObservation?null:(resources.known||readOnly(tool,args)?fileLock.readLock():fileLock.writeLock());
         List<ReentrantLock> acquired=new ArrayList<ReentrantLock>();
         boolean browserAcquired=false,gateAcquired=false;
         try {
@@ -259,8 +287,9 @@ public final class ToolExecutionGuard {
                 if(seen!=null&&!seen.equals(current)) return ToolResult.error("并行文件冲突：文件在上次Read之后已改变，未执行写入。请重新Read并合并修改: "+guarded);
                 if(child&&Files.exists(guarded)&&seen==null) return ToolResult.error("子Agent修改已有文件必须先Read，避免覆盖其他Agent结果: "+guarded);
             }
-            boolean mutation=!readOnly(tool.name(),args);
-            if(mutation&&mutationAuthorizer!=null)try{mutationAuthorizer.authorize(tool.name(),args);}
+            boolean sideEffect=!readOnly(tool,args);
+            boolean mutation=sideEffect&&!ReliabilityService.repeatableValidation(tool.name(),args);
+            if(sideEffect&&mutationAuthorizer!=null)try{mutationAuthorizer.authorize(tool.name(),args);}
             catch(Exception denied){if(denied instanceof InterruptedException)Thread.currentThread().interrupt();return ToolResult.errorWithoutSideEffects("写入范围/调度核对未通过，本次未执行: "+denied.getMessage());}
             ReliabilityService.Step step=reliability==null?null:reliability.start(taskId.get(),scope,tool.name(),args,mutation);
             ToolResult result;

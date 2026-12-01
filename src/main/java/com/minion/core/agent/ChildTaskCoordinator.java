@@ -264,6 +264,15 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         r.childId=null;r.executionRoot=null;r.isolation=null;r.evidence=new ArrayList<FileEvidence>();r.mergedFiles=new ArrayList<FileEvidence>();
         r.reviewReceiptIds=new ArrayList<String>();r.validationReceiptIds=new ArrayList<String>();persist();return copy(r,Record.class);
     }
+    /** Parent explicitly abandons a terminal failure. This is not a review and never grants its dependents. */
+    public synchronized Record dismissFromParent(String stepId,int attempt,String reason)throws Exception{
+        ensureOpen();Record r=records.get(stepId);
+        if(r==null||r.attempt!=attempt||!failure(r.status)||running.containsKey(stepId))
+            throw new IOException("child_dismiss 仅接受已静止的失败/超时/中断待复核记录");
+        String note=required(reason,"放弃原因");
+        r.status="cancelled";r.error="主Agent放弃: "+note;r.finishedAt=System.currentTimeMillis();
+        persist();return copy(r,Record.class);
+    }
     public synchronized void bindChild(String stepId,int attempt,String childId)throws Exception{Record r=records.get(stepId);if(r==null||r.attempt!=attempt)throw new IOException("过期step/attempt");r.childId=required(childId,"childId");persist();}
     public synchronized void bindModel(String stepId,int attempt,String tier,String modelName)throws Exception{
         ensureOpen();Record r=records.get(stepId);if(r==null||r.attempt!=attempt)throw new IOException("过期step/attempt");
@@ -297,6 +306,15 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private void stop(Record r,String status,String reason){r.status=status;r.error=reason;r.finishedAt=System.currentTimeMillis();Running active=running.get(r.assignment.stepId);if(active!=null){active.cancellation.cancel();active.thread.interrupt();}}
     public synchronized Record record(String stepId){Record r=records.get(stepId);return r==null?null:copy(r,Record.class);}
     public synchronized int activeExecutions(){return running.size();}
+    /** Physically live write-capable workers, including hosts already retired by control-plane. */
+    public synchronized int activeWorkerExecutions(){
+        int count=0;
+        for(String step:running.keySet()){
+            Record r=records.get(step);
+            if(r!=null&&writes(r.assignment))count++;
+        }
+        return count;
+    }
     public synchronized int capacity(){return capacity;}
     public synchronized String controlError(){return controlError;}
     public synchronized Snapshot snapshot(){Snapshot s=new Snapshot();s.workspace=root.toString();s.taskId=taskId;s.revision=revision;for(Record r:records.values())s.records.add(copy(r,Record.class));return s;}

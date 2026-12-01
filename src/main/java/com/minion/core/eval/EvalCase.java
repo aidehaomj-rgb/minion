@@ -17,14 +17,16 @@ public final class EvalCase {
     public final String id;
     public final String category;
     public final String fixtureDir;
+    public final String prompt;
     public final List<Map<String, Object>> assertions;
 
-    private EvalCase(Path file, String id, String category, String fixtureDir,
+    private EvalCase(Path file, String id, String category, String fixtureDir,String prompt,
                      List<Map<String, Object>> assertions) {
         this.file = file;
         this.id = id;
         this.category = category;
         this.fixtureDir = fixtureDir;
+        this.prompt = prompt;
         this.assertions = assertions;
     }
 
@@ -37,6 +39,7 @@ public final class EvalCase {
         if (id.isEmpty()) id = file.getParent().getFileName().toString();
         String category = string(map.get("category"));
         String fixture = string(map.get("fixtureDir"));
+        String prompt = string(map.get("prompt"));
         List<Map<String, Object>> assertions = new ArrayList<Map<String, Object>>();
         Object rules = map.get("assertions");
         if (rules instanceof List) {
@@ -46,12 +49,15 @@ public final class EvalCase {
                 }
             }
         }
-        return new EvalCase(file, id, category, fixture, Collections.unmodifiableList(assertions));
+        return new EvalCase(file, id, category, fixture,prompt, Collections.unmodifiableList(assertions));
     }
 
     public Path fixtureRoot() {
         if (fixtureDir == null || fixtureDir.trim().isEmpty()) return file.getParent();
-        return file.getParent().resolve(fixtureDir).normalize();
+        Path base=file.getParent().toAbsolutePath().normalize();
+        Path fixture=base.resolve(fixtureDir).normalize();
+        if(!fixture.startsWith(base))throw new IllegalArgumentException("fixtureDir 不能越出 case 目录: "+fixtureDir);
+        return fixture;
     }
 
     private static String string(Object value) {

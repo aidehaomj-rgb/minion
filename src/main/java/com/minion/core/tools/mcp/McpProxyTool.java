@@ -54,5 +54,11 @@ public class McpProxyTool implements Tool {
         }
     }
 
+    /** Hints are display metadata only; external MCP tools never self-grant read-only semantics. */
+    @Override public boolean isReadOnly(JsonObject args) { return false; }
     @Override public boolean isHighRisk(JsonObject args) { return confirmRequired; }
+    @Override public boolean isConcurrencySafe(JsonObject args) { return false; }
+    @Override public boolean isDestructive(JsonObject args) {
+        return info.destructiveHint||!info.readOnlyHint;
+    }
 }

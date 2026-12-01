@@ -18,7 +18,7 @@ import static org.junit.Assert.*;
  */
 public class AcceptanceBaselineTest {
 
-    /** legacy 默认：replica 行为开关全部 off、安全例外全部 on */
+    /** legacy 默认：高风险 replica 行为保持 off；分层指令仍保持历史默认关闭。 */
     @Test public void legacyDefaultsAllReplicaOffSecurityOn() {
         Config config = Config.load(Paths.get("target/test-tmp-abs"));
         // replica 行为开关（默认 false）

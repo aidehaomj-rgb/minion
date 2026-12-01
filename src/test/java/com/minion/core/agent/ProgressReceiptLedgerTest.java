@@ -30,9 +30,17 @@ public class ProgressReceiptLedgerTest {
     }
     @Test public void hostBudgetExtendsProductiveWindowsButNotIdleOrTokenLimit() {
         ContinuationBudget b=new ContinuationBudget();b.configure(96,1000);
-        for(int i=0;i<40;i++){b.observe("Write","path="+i,true,"ok",null);assertTrue(b.permits(i));b.continued();}
-        assertFalse(b.permits(40));b.observe("Write","next",true,"ok",null);assertTrue(b.permits(40));
-        b.usage(1000);assertFalse(b.permits(40));assertTrue(b.describe(40).contains("1000/1000"));
+        for(int i=0;i<96;i++){b.observe("Write","path="+i,true,"ok",null);assertTrue("window="+i,b.permits(i));b.continued();}
+        assertFalse("configured hard cap still applies",b.permits(96));
+        b.usage(1000);assertFalse(b.permits(95));assertTrue(b.describe(95).contains("1000/1000"));
+    }
+    @Test public void idleWindowCounterControlsTheIdleBudget() {
+        ContinuationBudget b=new ContinuationBudget();
+        for(int i=0;i<ContinuationBudget.MAX_IDLE_WINDOWS;i++){
+            assertTrue("idle="+b.idleWindows,b.permits(i));
+            b.continued();
+        }
+        assertFalse("达到空闲窗口上限才停止",b.permits(ContinuationBudget.MAX_IDLE_WINDOWS));
     }
     @Test public void independentTasksDoNotShareDedup() throws Exception {
         Path root=temp.newFolder().toPath();String hash=StopGate.digest("same");

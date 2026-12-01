@@ -32,7 +32,16 @@ public final class SessionMemoryCompact {
         public String coversHash;     // 生成时覆盖消息的 SHA-256（失效判定）
         public int coversMessages;    // 覆盖的消息数
         public String taskAnchor;     // 生成时的任务目标（锚点保留判据）
+        public String sessionId;      // 缓存不得跨会话复用
         public long generatedAt;
+    }
+
+    public static final class Tail {
+        public final int keepFrom;
+        public final java.util.List<com.minion.core.llm.Message> messages;
+        Tail(int keepFrom,java.util.List<com.minion.core.llm.Message> messages){
+            this.keepFrom=keepFrom;this.messages=messages;
+        }
     }
 
     /** 读取缓存记忆；无/损坏返回 null */
@@ -46,8 +55,11 @@ public final class SessionMemoryCompact {
             c.coversHash = o.has("coversHash") ? o.get("coversHash").getAsString() : null;
             c.coversMessages = o.has("coversMessages") ? o.get("coversMessages").getAsInt() : 0;
             c.taskAnchor = o.has("taskAnchor") ? o.get("taskAnchor").getAsString() : null;
+            c.sessionId = o.has("sessionId")&&!o.get("sessionId").isJsonNull()
+                    ?o.get("sessionId").getAsString():null;
+            if(c.sessionId!=null&&c.sessionId.isEmpty())c.sessionId=null;
             c.generatedAt = o.has("generatedAt") ? o.get("generatedAt").getAsLong() : 0;
-            return c.summary == null || c.coversHash == null ? null : c;
+            return c.summary == null || c.coversHash == null || c.coversMessages<=0 ? null : c;
         } catch (Exception corrupt) {
             return null;
         }
@@ -58,8 +70,18 @@ public final class SessionMemoryCompact {
      * 任务锚点仍在当前目标中（防旧任务记忆冒充新任务摘要）。
      */
     public boolean reusable(Cached cached, Session session, int messagesToCompact) {
+        return reusable(cached,session,messagesToCompact,null);
+    }
+    public boolean reusable(Cached cached, Session session, int messagesToCompact,
+                            java.util.List<com.minion.core.llm.Message> source) {
         if (cached == null) return false;
+        if(cached.coversMessages<=0||cached.coversHash==null||cached.coversHash.isEmpty())return false;
+        if(cached.sessionId!=null&&session!=null&&!cached.sessionId.equals(session.id))return false;
         if (cached.coversMessages < messagesToCompact) return false;
+        if (source != null && !cached.coversHash.equals(hashOf(source, messagesToCompact))) {
+            DiagnosticLog.info("session-memory", "缓存来源哈希已变化，不可复用");
+            return false;
+        }
         String currentGoal = session.taskState == null ? null : session.taskState.objective;
         if (currentGoal != null && cached.taskAnchor != null
                 && !currentGoal.contains(clip(cached.taskAnchor, 20))) {
@@ -71,6 +93,11 @@ public final class SessionMemoryCompact {
 
     /** 写入新缓存（压缩完成后调用；失败仅告警） */
     public void store(String summary, String coversHash, int coversMessages, String taskAnchor) {
+        store(summary,coversHash,coversMessages,taskAnchor,null);
+    }
+    public void store(String summary, String coversHash, int coversMessages, String taskAnchor, String sessionId) {
+        if(coversMessages<=0||summary==null||summary.trim().isEmpty()
+                ||coversHash==null||coversHash.trim().isEmpty())return;
         try {
             Files.createDirectories(file.getParent());
             com.google.gson.JsonObject o = new com.google.gson.JsonObject();
@@ -78,6 +105,7 @@ public final class SessionMemoryCompact {
             o.addProperty("coversHash", coversHash);
             o.addProperty("coversMessages", coversMessages);
             o.addProperty("taskAnchor", taskAnchor == null ? "" : taskAnchor);
+            if(sessionId!=null&&!sessionId.trim().isEmpty())o.addProperty("sessionId",sessionId);
             o.addProperty("generatedAt", System.currentTimeMillis());
             Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
             Files.write(tmp, o.toString().getBytes(StandardCharsets.UTF_8));
@@ -90,14 +118,19 @@ public final class SessionMemoryCompact {
 
     /** 消息列表的来源哈希（前 n 条；压缩范围指纹） */
     public static String hashOf(java.util.List<com.minion.core.llm.Message> messages, int n) {
+        if(messages==null||n<=0)return "";
         try {
+            com.google.gson.Gson gson=new com.google.gson.Gson();
             StringBuilder sb = new StringBuilder();
             int count = Math.min(n, messages.size());
             for (int i = 0; i < count; i++) {
                 com.minion.core.llm.Message m = messages.get(i);
                 sb.append(m.role).append('|')
-                  .append(m.content == null ? 0 : m.content.length()).append('|')
-                  .append(m.content == null ? "" : m.content.hashCode()).append(';');
+                  .append(m.content == null ? "" : m.content).append('|')
+                  .append(m.toolCallId == null ? "" : m.toolCallId).append('|')
+                  .append(m.name == null ? "" : m.name).append('|')
+                  .append(m.origin == null ? "" : m.origin.name()).append('|')
+                  .append(m.toolCalls == null ? "[]" : gson.toJson(m.toolCalls)).append(';');
             }
             byte[] d = MessageDigest.getInstance("SHA-256")
                     .digest(sb.toString().getBytes(StandardCharsets.UTF_8));
@@ -107,6 +140,25 @@ public final class SessionMemoryCompact {
         } catch (Exception e) {
             return "";
         }
+    }
+
+    /** Preserve system/skills and only the trailing complete USER→ASSISTANT(tool_calls)→TOOL chains. */
+    public static Tail safeTail(java.util.List<com.minion.core.llm.Message> messages,int keep) {
+        if(messages==null||messages.isEmpty())return new Tail(0,java.util.Collections.<com.minion.core.llm.Message>emptyList());
+        int start=Math.max(0,messages.size()-Math.max(1,keep));
+        while(start>0&&start<messages.size()&&messages.get(start)!=null
+                &&messages.get(start).role==com.minion.core.llm.Message.Role.TOOL)start--;
+        if(start>0&&messages.get(start-1)!=null
+                &&messages.get(start-1).role==com.minion.core.llm.Message.Role.ASSISTANT
+                &&messages.get(start-1).toolCalls!=null&&!messages.get(start-1).toolCalls.isEmpty())start--;
+        java.util.List<com.minion.core.llm.Message> out=new java.util.ArrayList<com.minion.core.llm.Message>();
+        for(int i=0;i<start;i++){
+            com.minion.core.llm.Message m=messages.get(i);
+            if(m!=null&&(m.role==com.minion.core.llm.Message.Role.SYSTEM
+                    ||SkillResidency.isSkill(m)||SkillResidency.isReference(m)))out.add(m);
+        }
+        out.addAll(messages.subList(start,messages.size()));
+        return new Tail(start,out);
     }
 
     private static String clip(String s, int max) {

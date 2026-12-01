@@ -170,9 +170,11 @@ public class UnifiedEndStateMachineTest {
         llm.addTurn("阶段结果已返回。" + AgentLoop.TASK_COMPLETE_MARKER);
         llm.addTurnWithTools(Collections.singletonList(call("todo", "TodoWrite",
                 "{\"action\":\"mark\",\"index\":0}")), null);
+        llm.addTurnWithTools(Collections.singletonList(call("write-table", "Write",
+                "{\"path\":\"整表.txt\",\"content\":\"已汇总整表\"}")), null);
         llm.addTurn("全部分块已核对并汇总交付。" + AgentLoop.TASK_COMPLETE_MARKER);
         loop.runUserTurn("继续执行");
-        assertEquals("既有用例在本 harness 中行为一致（3 请求）", 3, llm.requests.size());
+        assertEquals("勾选待办后仍需真实写入证据（4 请求）", 4, llm.requests.size());
         assertTrue(loop.lastTurnSucceeded());
     }
 

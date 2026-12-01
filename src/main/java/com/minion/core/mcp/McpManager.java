@@ -176,8 +176,10 @@ public class McpManager {
     }
 
     public List<McpToolInfo> toolsOf(String name) {
-        McpServer s = find(name);
-        return s == null ? new ArrayList<McpToolInfo>() : new ArrayList<McpToolInfo>(s.tools);
+        synchronized(this){
+            McpServer s = find(name);
+            return s == null ? new ArrayList<McpToolInfo>() : new ArrayList<McpToolInfo>(s.tools);
+        }
     }
 
     /** Set the roots exposed by this host to MCP servers (kept local; roots/list is served by server adapters). */
@@ -195,17 +197,23 @@ public class McpManager {
         if (client == null) return;
         try {
             List<McpToolInfo> tools = client.listTools();
-            McpServer server = find(name);
-            if (server == null) return;
-            String before = new com.google.gson.Gson().toJson(server.tools);
-            String after = new com.google.gson.Gson().toJson(tools);
-            if (before.equals(after)) return;
-            server.tools = new ArrayList<McpToolInfo>(tools);
+            McpServer server;
+            synchronized(this){
+                server = find(name);
+                if (server == null) return;
+                String before = new com.google.gson.Gson().toJson(server.tools);
+                String after = new com.google.gson.Gson().toJson(tools);
+                if (before.equals(after)) return;
+                server.tools = new ArrayList<McpToolInfo>(tools);
+            }
             notifyListeners(server);
         } catch (Exception e) {
             com.minion.core.diagnostics.DiagnosticLog.warn("mcp", "工具清单刷新失败 " + name + ": " + e.getMessage());
         }
     }
+
+    /** Adapter entry for notifications/tools/list_changed; never reconnects the server. */
+    public void onToolsListChanged(String name){ refreshTools(name); }
 
     // ==================== §3.7 二期：resources / prompts（委托已连接客户端） ====================
 

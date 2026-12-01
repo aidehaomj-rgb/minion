@@ -106,8 +106,8 @@ public class SessionManagerPlanSuggestTest {
                     .filter(x -> x.role == Message.Role.USER && "帮我优化一下登录流程".equals(x.content)).count());
             assertEquals("两次正式请求：被打断的一次（挂在桩里，未计入脚本请求）+ 计划回合", 2, llm.streams.get());
             assertEquals(1, llm.requests.size());
-            String system = llm.requests.get(0).messages.get(0).content;
-            assertTrue(system, system.contains("当前回合模式：计划") && system.contains("本会话的计划文件："));
+            assertTrue(llm.requests.get(0).messages.stream().anyMatch(message->message.content!=null
+                    &&message.content.contains("当前回合模式：计划")&&message.content.contains("本会话的计划文件：")));
             assertTrue("计划回合正常收尾", h.loop.lastTurnSucceeded());
             assertFalse(h.running);
             assertNull("计划回合本来就在只读规划：不再弹第二次建议条", notices.poll(500, TimeUnit.MILLISECONDS));

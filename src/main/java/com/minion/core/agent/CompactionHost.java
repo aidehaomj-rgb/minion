@@ -40,4 +40,5 @@ interface CompactionHost {
     void configureTaskContext();
     void notifyCompressing(boolean active);
     void pushContextStats();
+    default void onCompactionAdopted() { }
 }

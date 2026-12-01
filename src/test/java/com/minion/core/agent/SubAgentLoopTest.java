@@ -24,6 +24,52 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class SubAgentLoopTest {
+    @Test public void roundLimitStopsARunawayChildWithoutRemoteReviewLoop() throws Exception {
+        FakeLlmClient llm=new FakeLlmClient();
+        ToolRegistry registry=new ToolRegistry();registry.register(new com.minion.core.tools.example.ExampleTool());
+        ToolCall call=new ToolCall();call.id="round";call.name="example";call.arguments="{\"text\":\"still working\"}";
+        llm.addTurnWithTools(Collections.singletonList(call),null);
+        SubAgentLoop sub=new SubAgentLoop("系统","持续处理",tmp.getRoot().toString(),llm,registry,
+                new ConfirmGate(Config.load(tmp.getRoot().toPath()),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi());
+        sub.roundLimit=2;
+        assertTrue(sub.run().contains("轮数上限"));
+        assertFalse(sub.succeeded());assertEquals(2,llm.requests.size());
+    }
+    @Test public void executionTimeoutStopsAChildEvenWhenToolsKeepReturning() throws Exception {
+        FakeLlmClient slow=new FakeLlmClient(){
+            @Override public void streamChat(List<Message> messages,List<JsonObject> tools,
+                                             com.minion.core.llm.StreamHandler handler)throws LlmException{
+                try{Thread.sleep(80);}catch(InterruptedException interrupted){
+                    Thread.currentThread().interrupt();
+                    throw new LlmException(LlmException.Type.TIMEOUT,"interrupted",false);
+                }
+                ToolCall call=new ToolCall();call.id="slow";call.name="example";call.arguments="{\"text\":\"tick\"}";
+                handler.onFinish("tool_calls",new com.minion.core.llm.Usage(),Collections.singletonList(call));
+            }
+        };
+        ToolRegistry registry=new ToolRegistry();registry.register(new com.minion.core.tools.example.ExampleTool());
+        SubAgentLoop sub=new SubAgentLoop("系统","执行限时任务",tmp.getRoot().toString(),slow,registry,
+                new ConfirmGate(Config.load(tmp.getRoot().toPath()),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi());
+        sub.setExecutionTimeoutMillis(20);
+        assertTrue(sub.run().contains("执行超时"));assertFalse(sub.succeeded());
+    }
+    @Test public void consecutiveToolFailuresTripAnIndependentCircuitBreaker() throws Exception {
+        FakeLlmClient llm=new FakeLlmClient();
+        ToolRegistry registry=new ToolRegistry();registry.register(new com.minion.core.tools.Tool(){
+            public String name(){return "fail";}
+            public String description(){return "always fails";}
+            public JsonObject schema(){return new JsonObject();}
+            public com.minion.core.tools.ToolResult execute(JsonObject args){
+                return com.minion.core.tools.ToolResult.errorWithoutSideEffects("boom");
+            }
+        });
+        ToolCall call=new ToolCall();call.id="bad";call.name="fail";call.arguments="{}";
+        llm.addTurnWithTools(Collections.singletonList(call),null);
+        SubAgentLoop sub=new SubAgentLoop("系统","失败熔断",tmp.getRoot().toString(),llm,registry,
+                new ConfirmGate(Config.load(tmp.getRoot().toPath()),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi());
+        sub.maxConsecutiveToolFailures=2;
+        assertTrue(sub.run().contains("连续工具失败"));assertFalse(sub.succeeded());
+    }
     @Test public void streamingLoopRecoversWithoutPollutingChildHistory() throws Exception {
         FakeLlmClient llm=new FakeLlmClient();llm.addTurn(com.minion.core.llm.RepetitionGuardTest.loopText());llm.addTurn("子任务核验完成");
         SubAgentLoop sub=new SubAgentLoop("系统","校验result_1",tmp.getRoot().toString(),llm,new ToolRegistry(),
@@ -94,6 +140,12 @@ public class SubAgentLoopTest {
         SubAgentLoop sub=new SubAgentLoop("系统","只查20-30行",tmp.getRoot().toString(),llm,registry,
                 new ConfirmGate(config,new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi());
         sub.setRecordPath(tmp.getRoot().toPath().resolve("child.json"));
+        java.lang.reflect.Field seeded=SubAgentLoop.class.getDeclaredField("messages");seeded.setAccessible(true);
+        @SuppressWarnings("unchecked") List<Message> seededMessages=(List<Message>)seeded.get(sub);
+        for(int i=0;i<10;i++){
+            seededMessages.add(Message.user(String.join("",java.util.Collections.nCopies(300,"旧资料"+i))));
+            seededMessages.add(Message.assistant(String.join("",java.util.Collections.nCopies(300,"旧回复"+i))));
+        }
         sub.setContextWindow(100,0.8); sub.run();
         assertFalse(llm.completeChatRequests.isEmpty());
         assertTrue(llm.lastRequestMessages.toString(),llm.lastRequestMessages.stream()

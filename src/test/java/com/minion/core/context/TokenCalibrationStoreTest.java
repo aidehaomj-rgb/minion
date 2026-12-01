@@ -33,7 +33,7 @@ public class TokenCalibrationStoreTest {
         store.observe("k", 2.0, 1); // 首次立即写
         String first = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
         assertTrue(first.contains("\"scale\":2.0"));
-        store.observe("k", 3.0, 2); // 30s 内节流
+        store.observe("k", 3.0, 2); // 30s 内节流；校准比例允许向上增长
         assertEquals(first, new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
         store.flush();
         TokenCalibrationStore reloaded = new TokenCalibrationStore(file);
