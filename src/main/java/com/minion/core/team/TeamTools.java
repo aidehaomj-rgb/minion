@@ -75,6 +75,10 @@ public final class TeamTools {
         }
     }
 
+    /** 消息类型白名单（与 {@link TeamMailbox.Message#type} 一致） */
+    static final List<String> MESSAGE_TYPES = java.util.Arrays.asList(
+            "text", "shutdown_request", "plan_approval_request", "plan_approval_response");
+
     /** SendMessage：向成员或广播（to=* 除自己）发消息；type 支持 text/shutdown_request 等 */
     public static final class SendMessageTool implements Tool {
         private final String workDir;
@@ -84,22 +88,30 @@ public final class TeamTools {
 
         @Override public String name() { return "SendMessage"; }
         @Override public String description() {
-            return "团队邮箱发消息（to=成员名或 * 广播；type: text/shutdown_request/plan_approval_request/response）";
+            return "团队邮箱发消息（to=成员名或 * 广播；type: text/shutdown_request/plan_approval_request/plan_approval_response）";
         }
         @Override public JsonObject schema() {
             return SchemaGenerator.objectSchema("发送团队消息",
                     new String[]{"team", "from", "to", "text"}, new String[]{"team", "from", "to", "text"});
         }
 
+        /** shutdown_request 会让一个成员当场停掉（正在跑的那一轮作废）：按高危工具走确认（2026-12-01 审查） */
+        @Override public boolean isHighRisk(JsonObject args) {
+            return "shutdown_request".equals(typeOf(args));
+        }
+
         @Override public ToolResult execute(JsonObject args) throws Exception {
             String team = args.has("team") ? args.get("team").getAsString().trim() : "";
             String from = args.has("from") ? args.get("from").getAsString().trim() : "lead";
             String to = args.has("to") ? args.get("to").getAsString().trim() : "";
-            String type = args.has("type") && !args.get("type").isJsonNull()
-                    ? args.get("type").getAsString() : "text";
+            String type = typeOf(args);
             String text = args.has("text") ? args.get("text").getAsString() : "";
             if (to.isEmpty() || text.trim().isEmpty())
                 return ToolResult.errorWithoutSideEffects("缺少 to/text 参数");
+            // 类型写错（shutdown / stop / Shutdown_Request）以前照常投递：成员把它当普通消息跑一轮，并不会停
+            if (!MESSAGE_TYPES.contains(type))
+                return ToolResult.errorWithoutSideEffects("type 不支持: " + type
+                        + "（可用: " + String.join("/", MESSAGE_TYPES) + "）");
             try {
                 TeamMailbox mailbox = new TeamMailbox(teamsRoot(workDir), team);
                 int delivered = mailbox.send(from, to, type, text);
@@ -110,6 +122,13 @@ public final class TeamTools {
             } catch (IOException failed) {
                 return ToolResult.errorWithoutSideEffects("投递失败: " + failed.getMessage());
             }
+        }
+
+        /** type 参数：缺省/空白按 text；大小写不敏感；非字符串按原样报错 */
+        private static String typeOf(JsonObject args) {
+            if (!args.has("type") || args.get("type").isJsonNull()) return "text";
+            String raw = args.get("type").isJsonPrimitive() ? args.get("type").getAsString().trim() : "";
+            return raw.isEmpty() ? "text" : raw.toLowerCase(java.util.Locale.ROOT);
         }
     }
 

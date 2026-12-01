@@ -33,6 +33,10 @@ import java.util.function.Supplier;
  */
 public final class TeammateRunner {
 
+    /** 回执投递次数与间隔（邮箱锁被别的进程占着时 TeamMailbox 最多等 5 秒才报错） */
+    static final int REPLY_ATTEMPTS = 3;
+    static final long REPLY_RETRY_MS = 700;
+
     /** 单个 teammate 的运行时状态 */
     public static final class Teammate {
         public final String name, team;
@@ -159,7 +163,14 @@ public final class TeammateRunner {
                             // 正常消息 → 跑一轮
                             self.status = "working";
                             String reply = executeOneTurn(team, self, msg.from, msg.text);
-                            self.mailbox.send(self.name, msg.from, "text", reply);
+                            // 回执写不回去（对方邮箱锁被占/磁盘满）以前落进下面的 catch：记成“消息处理失败”，这一轮的结果就没了。
+                            // 结果不能重跑出来（重放=再执行一遍有副作用的工具），所以只重试投递；仍失败就记事件、照常 ack
+                            if (!deliverReply(self, msg, reply)) {
+                                eventLog.add("reply-undelivered: " + team + ":" + self.name
+                                        + " id=" + msg.messageId + " to=" + msg.from);
+                                DiagnosticLog.warn("teammate", self.name + " 的回执没能写回 " + msg.from
+                                        + " 的邮箱（已重试 " + REPLY_ATTEMPTS + " 次），这一轮的结果已丢失；lead 可重新派发");
+                            }
                             self.status = "idle";
                         } catch (Exception messageFailure) {
                             // 单条毒丸消息不能永久重放：记录失败并确认跳过，lead 可重新派发。
@@ -186,6 +197,20 @@ public final class TeammateRunner {
             }
         }
         self.status = "stopped";
+    }
+
+    /** 回执投递：最多 {@link #REPLY_ATTEMPTS} 次、间隔 {@link #REPLY_RETRY_MS}；被停（中断）或仍失败返回 false */
+    static boolean deliverReply(Teammate self, TeamMailbox.Message msg, String reply) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                self.mailbox.send(self.name, msg.from, "text", reply);
+                return true;
+            } catch (IOException unavailable) {
+                if (attempt >= REPLY_ATTEMPTS) return false;
+                try { Thread.sleep(REPLY_RETRY_MS); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return false; }
+            }
+        }
     }
 
     /** 单轮执行：构造独立 AgentLoop（受限工具集）跑一次 prompt */

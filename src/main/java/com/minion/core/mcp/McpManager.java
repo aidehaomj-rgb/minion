@@ -82,13 +82,19 @@ public class McpManager {
                 client.connect();
                 List<McpToolInfo> tools = client.listTools();
                 synchronized (this) {
+                    // 握手要几秒，这期间管理器可能已经关闭、服务器被停用/删除，或用户点了“断开”。以前照样放进来：
+                    // 关停后多出一个没人管的子进程，用户的“断开”也被盖成“已连接”（2026-12-01 审查）
+                    if (closed || !s.enabled || s.state != McpServer.State.CONNECTING || !servers().contains(s)) {
+                        discard(client);
+                        return;
+                    }
                     clients.put(s.name, client);
                     s.tools = new ArrayList<McpToolInfo>(tools);
                     s.state = McpServer.State.CONNECTED;
                 }
                 heartbeatFailures.remove(s.name);
             } catch (Exception e) {
-                client.close();
+                discard(client);
                 throw e;
             }
         } catch (Exception e) {
@@ -98,6 +104,10 @@ public class McpManager {
             }
         }
         notifyListeners(s);
+    }
+
+    private static void discard(McpHandle client) {
+        try { client.close(); } catch (RuntimeException ignored) { }
     }
 
     /**
@@ -145,10 +155,19 @@ public class McpManager {
 
     /** 关闭连接：进程销毁 + 状态 DISCONNECTED + 清工具表 */
     public void disconnect(String name) {
+        disconnect(name, null);
+    }
+
+    /**
+     * 只在当前连接仍是 expected 时才断开。call 超时到抛异常之间，心跳可能已经重连出了新连接：
+     * 以前一律 disconnect(name)，把刚连上的新连接一起关掉（2026-12-01 审查）
+     */
+    private void disconnect(String name, McpHandle expected) {
         final McpServer s = find(name);
         if (s == null) return;
         McpHandle c;
         synchronized (this) {
+            if (expected != null && clients.get(name) != expected) return;
             c = clients.remove(name);
             s.state = McpServer.State.DISCONNECTED;
             s.tools = new ArrayList<McpToolInfo>();
@@ -266,7 +285,7 @@ public class McpManager {
             return c.callTool(toolName, args);
         } catch (McpConnectionException e) {
             // 连接层失败（进程退出/流断开/空闲超时）：断开置 DISCONNECTED，下次调用走 reconnect 自动重建
-            disconnect(serverName);
+            disconnect(serverName, c);
             throw e;
         }
     }
@@ -283,23 +302,34 @@ public class McpManager {
     private void heartbeatTick() {
         if (closed) return;
         for (McpServer server : new ArrayList<McpServer>(servers())) {
-            if (server.state != McpServer.State.CONNECTED) continue;
-            McpHandle client = clients.get(server.name);
-            if (client == null) continue;
+            // 单个服务器的意外异常（畸形响应、监听器抛错）不能把定时任务带走：scheduleWithFixedDelay
+            // 里抛出来的异常会让之后的每一次心跳都不再执行，服务器断了也没人重连（2026-12-01 审查）
             try {
-                client.ping();
+                probe(server);
+            } catch (Exception unexpected) {
+                com.minion.core.diagnostics.DiagnosticLog.warn("mcp",
+                        "心跳检查异常 " + server.name + ": " + unexpected);
+            }
+        }
+    }
+
+    private void probe(McpServer server) throws McpException {
+        if (server.state != McpServer.State.CONNECTED) return;
+        McpHandle client = clients.get(server.name);
+        if (client == null) return;
+        try {
+            client.ping();
+            heartbeatFailures.remove(server.name);
+        } catch (McpConnectionException failure) {
+            int count = heartbeatFailures.merge(server.name, 1, Integer::sum);
+            if (count >= 2) {
                 heartbeatFailures.remove(server.name);
-            } catch (McpConnectionException failure) {
-                int count = heartbeatFailures.merge(server.name, 1, Integer::sum);
-                if (count >= 2) {
-                    heartbeatFailures.remove(server.name);
-                    disconnect(server.name);
-                    ensureConnectedAsync(server.name);
-                }
-            } catch (McpException protocol) {
-                if (methodNotFound(protocol)) {
-                    heartbeatFailures.remove(server.name);
-                }
+                disconnect(server.name, client);
+                ensureConnectedAsync(server.name);
+            }
+        } catch (McpException protocol) {
+            if (methodNotFound(protocol)) {
+                heartbeatFailures.remove(server.name);
             }
         }
     }
@@ -318,7 +348,14 @@ public class McpManager {
         return null;
     }
 
+    /** 一个监听器抛错不影响其它监听器，也不往调用方（连接线程/心跳线程/设置页）冒泡 */
     private void notifyListeners(McpServer s) {
-        for (Listener l : listeners) l.onStateChanged(s);
+        for (Listener l : listeners) {
+            try {
+                l.onStateChanged(s);
+            } catch (RuntimeException broken) {
+                com.minion.core.diagnostics.DiagnosticLog.warn("mcp", "MCP 状态监听器异常（已忽略）: " + broken);
+            }
+        }
     }
 }
