@@ -360,9 +360,10 @@ public final class StopGate {
         }
         return decision;
     }
-    /** 请求层面的瞬时故障：核验器没有给出任何结论（与格式故障、4xx 拒绝不同） */
+    /** 请求层面的瞬时故障：核验器没有给出任何结论（与格式故障、4xx 拒绝不同）。
+     *  口径与主循环的瞬时错误判定（TurnSemantics.transientFailure：429/超时/可恢复网络错误/408/500/502/503/504/529）保持一致 */
     private static boolean transientReviewFailure(LlmException e) {
-        return e.retryable || e.type==LlmException.Type.TIMEOUT || e.httpCode==500 || e.httpCode==502;
+        return e.retryable || TurnSemantics.transientFailure(e);
     }
     private static boolean pauseReviewRetry(int attempt,java.util.function.BooleanSupplier cancelled) {
         long end=System.currentTimeMillis()+(attempt==0?1000L:2000L);

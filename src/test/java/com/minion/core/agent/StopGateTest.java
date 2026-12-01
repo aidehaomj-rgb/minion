@@ -38,6 +38,17 @@ public class StopGateTest {
         assertEquals("unknown",d.status);assertFalse(d.reviewUnavailable);
         assertEquals(1,llm.stopReviewRequests.size());
     }
+    /** 408/503/504/529 与 429 和主循环一样算瞬时故障：重试一次，仍失败则标 reviewUnavailable（以前 408 不重试） */
+    @Test public void serverBusyCodesAreRetriedLikeOtherTransientFailures() {
+        for(int code:new int[]{408,503,504,529}) {
+            FakeLlmClient llm=new FakeLlmClient();
+            llm.stopReviewError=LlmException.of(code,"busy");
+            StopGate.Decision d=StopGate.evaluate(llm,snapshot(""),null);
+            assertEquals("code "+code,"unknown",d.status);
+            assertTrue("code "+code,d.reviewUnavailable);
+            assertEquals("code "+code,2,llm.stopReviewRequests.size());
+        }
+    }
     /** 核验器正常给出结论：reviewUnavailable 恒为 false */
     @Test public void aRealVerdictIsNeverFlaggedUnavailable() {
         FakeLlmClient llm=new FakeLlmClient();
