@@ -98,6 +98,28 @@ public class TaskStateTest {
         state.begin("换一个项目做新任务",false);
         assertNotEquals(id,state.id);
     }
+    /** 追问不算纠偏：以前“还有”“不对”只要出现就重开刚完成的任务——“还有别的吗”“这样对不对？”也会被拉起来再跑一轮 */
+    @Test public void recentCompletedTaskTreatsFollowUpQuestionsAsNewInput() {
+        for(String question:new String[]{"还有别的吗","还有没有问题","这样对不对？","这样对不对",
+                "是不是还有问题","这个改动对不对呢","还有其它建议吗？","有没有遗漏的地方"}){
+            TaskState state=new TaskState();
+            state.begin("修改十个文件并运行测试",false);
+            String id=state.id;
+            state.finish(true);
+            state.begin(question,false);
+            assertNotEquals(question,id,state.id);
+        }
+        // 真纠偏仍沿用原任务：明确纠偏词，或只剩弱词但不是在追问
+        for(String correction:new String[]{"还有一处要改","第三步不对，应该先备份","测试没跑",
+                "还有三个文件没改完，测试也没跑","测试为什么没跑？","漏了导出功能；还有别的吗？"}){
+            TaskState state=new TaskState();
+            state.begin("修改十个文件并运行测试",false);
+            String id=state.id;
+            state.finish(true);
+            state.begin(correction,false);
+            assertEquals(correction,id,state.id);
+        }
+    }
     @Test public void earlyUsefulCorrectionCanBeRecalledAfterManyLaterSupplements() {
         TaskState state=new TaskState();state.begin("生成Excel",false);
         state.addGuidance("编号列必须保持文本格式，不得转换成数值");

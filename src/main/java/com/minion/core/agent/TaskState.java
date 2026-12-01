@@ -96,13 +96,26 @@ public final class TaskState {
                     || recentlyCompletedCorrection(input));
     }
 
+    /** 出现即认为在指刚完成的任务的纠偏词 */
+    private static final java.util.regex.Pattern STRONG_CORRECTION = java.util.regex.Pattern.compile(
+            "漏了|漏掉|没改完|没有改完|没跑|没有跑|不完整|再补|补一下|修正|纠正|重新检查|再检查");
+    /** 弱词（还有/不对）：单独出现且整句是追问时不算纠偏 */
+    private static final java.util.regex.Pattern WEAK_CORRECTION = java.util.regex.Pattern.compile("还有|不对");
+    /** 整句是追问：以吗/呢/问号收尾，或本身在问有没有/是不是/对不对 */
+    private static final java.util.regex.Pattern ASKING = java.util.regex.Pattern.compile(
+            "(?:[吗呢？?]\\s*[”\"’']*\\s*$)|还有没有|有没有|是不是|对不对");
+
     /** 刚完成的任务收到“漏了/还有/没改完”等纠偏时，应修订原任务而不是清零重建。 */
     private boolean recentlyCompletedCorrection(String input) {
         if (!"completed".equals(status) || lastFinishedAt <= 0 || input == null) return false;
         if (System.currentTimeMillis() - lastFinishedAt > 10 * 60_000L) return false;
         String text = input.trim();
         if (text.matches("(?is).*(?:新任务|另一个项目|另外一个项目|换个项目|换一个项目).*")) return false;
-        return text.matches("(?is).*(?:还有|漏了|漏掉|没改完|没有改完|没跑|没有跑|不对|不完整|再补|补一下|修正|纠正|重新检查|再检查).*");
+        if (STRONG_CORRECTION.matcher(text).find()) return true;
+        // 以前“还有”“不对”只要出现就重开已完成的任务：“还有别的吗”“这样对不对？”这类追问也会把刚结束的任务
+        // 再拉起来跑一轮。只剩弱词且整句是追问的，按新输入处理（2026-12-01 审查）
+        if (!WEAK_CORRECTION.matcher(text).find()) return false;
+        return !ASKING.matcher(text).find();
     }
 
     public synchronized boolean begin(String input, boolean forceNew) {

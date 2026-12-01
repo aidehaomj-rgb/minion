@@ -12,7 +12,7 @@ public class SystemPromptBuilderSeparationTest {
     @Rule public TemporaryFolder temp=new TemporaryFolder();
     @Test public void oldBuildComposesStableThenDynamicAndKeepsConservativeDefault() {
         SystemPromptBuilder builder=new SystemPromptBuilder(null,"project","tmp",true,"skills");
-        assertEquals(builder.buildStable()+builder.buildDynamic(null),builder.build(null));
+        assertEquals(builder.buildStable(ToolSchedulingPolicy.conservative())+builder.buildDynamic(null),builder.build(null));
         assertTrue(builder.build(null).contains("每轮最多生成一个工具调用"));
         assertTrue(builder.build(null).contains("不超过1000字符"));
         assertTrue(builder.build(null).contains("输出内容为空"));assertEquals("tmp",builder.tempDir());
@@ -45,5 +45,16 @@ public class SystemPromptBuilderSeparationTest {
         SystemPromptBuilder builder=new SystemPromptBuilder(null);
         assertFalse(builder.build(null).contains("cacheControl"));assertFalse(builder.build(null).contains("cache_control"));
         assertEquals("",builder.buildDynamic(Collections.<Skill>emptyList()));
+    }
+    /** 请求组装用的稳定段不写调度数字：以前固定写“每轮最多生成一个工具调用”，和尾部 [本轮工具调度策略] 的“最多 2 个”互相矛盾 */
+    @Test public void requestStablePrefixDefersDispatchNumbersToThePolicyTail() {
+        SystemPromptBuilder builder=new SystemPromptBuilder(null);
+        String stable=builder.buildStable();
+        assertFalse(stable.contains("每轮最多生成"));assertFalse(stable.contains("批量协议"));
+        assertFalse(stable.contains("每块content不超过1000字符"));assertTrue(stable.contains("[本轮工具调度策略]"));
+        assertTrue(stable.contains("写入、Shell、用户确认、共享浏览器动作不同时派发"));   // 与策略无关的约束仍在
+        // 没有尾部策略块的路径保留全文
+        assertTrue(builder.build(null).contains("每轮最多生成一个工具调用"));
+        assertTrue(builder.buildStable(ToolSchedulingPolicyTest.parallel(4)).contains("每轮最多生成4个"));
     }
 }

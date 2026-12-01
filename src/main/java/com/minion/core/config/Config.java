@@ -17,7 +17,10 @@ public class Config {
     public static final String EXTERNAL_FILE_NAME = "config.properties";
     private static final String DEFAULT_RESOURCE = "/config.properties";
 
-    private final Map<String, String> props = new HashMap<String, String>();
+    /** 并发容器：界面线程与工具线程都会读写（get 无锁）；写回文件由 fileLock 串行化 */
+    private final Map<String, String> props = new java.util.concurrent.ConcurrentHashMap<String, String>();
+    /** 串行化 set/appendWhitelist 的“读文件→改行→写回”：以前两个线程各改一个键再整份写回，先写的键被丢掉 */
+    private final Object fileLock = new Object();
     /** classpath 默认值快照（不含外部文件覆盖）：FeatureFlags 来源追溯用（§13.1） */
     private final Map<String, String> resourceDefaults = new HashMap<String, String>();
     private final Path externalFile;
@@ -395,25 +398,28 @@ public class Config {
      * skills.dir 由新会话 buildCtx 读取 → 新会话生效。
      */
     public void set(String key, String value) {
-        props.put(key, value);
-        try {
-            List<String> lines = Files.exists(externalFile)
-                    ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
-                    : new java.util.ArrayList<String>();
-            StringBuilder sb = new StringBuilder();
-            boolean replaced = false;
-            for (String line : lines) {
-                if (line.trim().startsWith(key + "=")) {
-                    sb.append(key).append('=').append(value).append('\n');
-                    replaced = true;
-                } else {
-                    sb.append(line).append('\n');
+        String v = value == null ? "" : value;
+        synchronized (fileLock) {
+            try {
+                List<String> lines = Files.exists(externalFile)
+                        ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
+                        : new java.util.ArrayList<String>();
+                StringBuilder sb = new StringBuilder();
+                boolean replaced = false;
+                for (String line : lines) {
+                    if (line.trim().startsWith(key + "=")) {
+                        sb.append(key).append('=').append(v).append('\n');
+                        replaced = true;
+                    } else {
+                        sb.append(line).append('\n');
+                    }
                 }
+                if (!replaced) sb.append(key).append('=').append(v).append('\n');
+                com.minion.core.tools.AtomicFiles.writeText(externalFile, sb.toString(), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                System.err.println("[minion] 写入配置失败: " + e.getMessage());
             }
-            if (!replaced) sb.append(key).append('=').append(value).append('\n');
-            Files.write(externalFile, sb.toString().getBytes(StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            System.err.println("[minion] 写入配置失败: " + e.getMessage());
+            props.put(key, v);   // 文件写失败时本次运行期仍生效（与旧行为一致）
         }
     }
 
@@ -421,34 +427,36 @@ public class Config {
     public void appendWhitelist(String section, String value) {
         String v = value.trim().toLowerCase();
         if (v.isEmpty()) return;
-        try {
-            String existing = props.containsKey(section) ? props.get(section) : "";
-            Set<String> set = csv(existing);
-            if (set.contains(v)) return;
-            List<String> lines = Files.exists(externalFile)
-                    ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
-                    : new java.util.ArrayList<String>();
-            StringBuilder sb = new StringBuilder();
-            sb.append("# ").append(v).append(" added by minion ").append(new java.util.Date()).append('\n');
-            boolean replaced = false;
-            for (String line : lines) {
-                if (line.trim().startsWith(section + "=")) {
-                    String sep = line.trim().endsWith("=") || set.isEmpty() ? "" : ",";
-                    sb.append(section).append('=').append(existing)
-                      .append(sep).append(v).append('\n');
-                    replaced = true;
-                } else {
-                    sb.append(line).append('\n');
+        synchronized (fileLock) {
+            try {
+                String existing = props.containsKey(section) ? props.get(section) : "";
+                Set<String> set = csv(existing);
+                if (set.contains(v)) return;
+                List<String> lines = Files.exists(externalFile)
+                        ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
+                        : new java.util.ArrayList<String>();
+                StringBuilder sb = new StringBuilder();
+                sb.append("# ").append(v).append(" added by minion ").append(new java.util.Date()).append('\n');
+                boolean replaced = false;
+                for (String line : lines) {
+                    if (line.trim().startsWith(section + "=")) {
+                        String sep = line.trim().endsWith("=") || set.isEmpty() ? "" : ",";
+                        sb.append(section).append('=').append(existing)
+                          .append(sep).append(v).append('\n');
+                        replaced = true;
+                    } else {
+                        sb.append(line).append('\n');
+                    }
                 }
+                if (!replaced) {
+                    sb.append(section).append('=').append(existing)
+                      .append(existing.isEmpty() ? "" : ",").append(v).append('\n');
+                }
+                com.minion.core.tools.AtomicFiles.writeText(externalFile, sb.toString(), StandardCharsets.UTF_8);
+                props.put(section, set.isEmpty() ? v : existing + "," + v);
+            } catch (IOException e) {
+                System.err.println("[minion] 写入白名单失败: " + e.getMessage());
             }
-            if (!replaced) {
-                sb.append(section).append('=').append(existing)
-                  .append(existing.isEmpty() ? "" : ",").append(v).append('\n');
-            }
-            Files.write(externalFile, sb.toString().getBytes(StandardCharsets.UTF_8));
-            props.put(section, set.isEmpty() ? v : existing + "," + v);
-        } catch (IOException e) {
-            System.err.println("[minion] 写入白名单失败: " + e.getMessage());
         }
     }
 }

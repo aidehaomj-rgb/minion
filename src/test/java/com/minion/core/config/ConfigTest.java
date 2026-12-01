@@ -8,7 +8,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.Assert.*;
@@ -48,6 +50,40 @@ public class ConfigTest {
         Config c2 = Config.load(root, TEST_DEFAULTS);
         assertEquals("/my/skills", c2.skillsDir());
         assertTrue(c2.confirmSkip());
+    }
+
+    /** 并发 set 不丢键：界面线程连续写设置的同时工具线程在追加白名单。以前各改各的再整份写回，先写的键被后写的
+     *  覆盖，内存里还在、重启后悄悄变回去；文件也是原地截断写，中途崩溃会留下半截配置 */
+    @Test
+    public void concurrentWritesDoNotLoseEachOthersKeys() throws Exception {
+        Path root = tmp.newFolder("concurrent-config").toPath();
+        final Config c = Config.load(root, TEST_DEFAULTS);
+        final java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        List<java.util.concurrent.Future<?>> jobs = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+        for (int t = 0; t < 4; t++) {
+            final int n = t;
+            jobs.add(pool.submit(() -> {
+                go.await();
+                for (int i = 0; i < 25; i++) c.set("race.key" + n, "v" + i);
+                c.appendWhitelist("confirm.whitelist.tools", "RaceTool" + n);
+                return null;
+            }));
+        }
+        go.countDown();
+        for (java.util.concurrent.Future<?> job : jobs) job.get();
+        pool.shutdownNow();
+        Config reloaded = Config.load(root, TEST_DEFAULTS);
+        String text = new String(Files.readAllBytes(c.externalFile()), StandardCharsets.UTF_8);
+        for (int t = 0; t < 4; t++) {
+            assertEquals("v24", reloaded.get("race.key" + t, null));
+            assertTrue(text, text.contains("race.key" + t + "=v24"));
+            assertTrue(text, reloaded.get("confirm.whitelist.tools", "").contains("racetool" + t));
+        }
+        // 原子写不留临时文件
+        try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(root)) {
+            for (Path p : ds) assertFalse(p.toString(), p.getFileName().toString().startsWith(".minion-write-"));
+        }
     }
 
     /** 子 Agent 连续空转上限：默认 2，夹 1..6，非法值回落默认 */

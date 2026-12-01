@@ -145,24 +145,30 @@ public final class MemoryConsolidator {
     /** Read-only over source memories; only the derived MEMORY.md projection is rewritten. */
     void consolidate() throws IOException {
         Files.createDirectories(memoryDir);
-        List<String> indexLines = new ArrayList<String>();
-        for(ProjectMemoryStore.Entry entry:new ProjectMemoryStore(projectRoot).list()){
-            if(!entry.verified||entry.disabled||entry.candidate||entry.text==null
-                    ||entry.text.trim().isEmpty())continue;
-            String relative="";
-            try{
-                Path source=Paths.get(entry.location);
-                if(source.startsWith(projectRoot))
-                    relative=projectRoot.relativize(source).toString().replace('\\','/');
-            }catch(Exception ignored){ }
-            if(relative.isEmpty())relative=".minion/memory/entries/"+entry.id+".md";
-            String desc=firstDescription(entry.text);
-            indexLines.add(MemoryIndex.line(entry.type,relative,desc));
+        ProjectMemoryStore store = new ProjectMemoryStore(projectRoot);
+        // 取快照→写索引全程与条目写操作互斥。写操作末尾会删掉 MEMORY.md（下次整理再生成）；不互斥的话，
+        // 这里的过期快照会在那次删除之后把旧索引写回去，刚新增/删除的条目最长要等下一轮整理（默认 24 小时）
+        // 才反映到索引里。整理不调模型，持锁期间只扫一遍条目文件
+        synchronized (store.mutationLock()) {
+            List<String> indexLines = new ArrayList<String>();
+            for (ProjectMemoryStore.Entry entry : store.list()) {
+                if (!entry.verified || entry.disabled || entry.candidate || entry.text == null
+                        || entry.text.trim().isEmpty()) continue;
+                String relative = "";
+                try {
+                    Path source = Paths.get(entry.location);
+                    if (source.startsWith(projectRoot))
+                        relative = projectRoot.relativize(source).toString().replace('\\', '/');
+                } catch (Exception ignored) { }
+                if (relative.isEmpty()) relative = ".minion/memory/entries/" + entry.id + ".md";
+                String desc = firstDescription(entry.text);
+                indexLines.add(MemoryIndex.line(entry.type, relative, desc));
+            }
+            StringBuilder warning = new StringBuilder();
+            String index = MemoryIndex.render(indexLines, warning);
+            com.minion.core.tools.AtomicFiles.writeText(memoryDir.resolve("MEMORY.md"), index, StandardCharsets.UTF_8);
+            if (warning.length() > 0) DiagnosticLog.warn("memory-dream", warning.toString());
         }
-        StringBuilder warning = new StringBuilder();
-        String index = MemoryIndex.render(indexLines, warning);
-        com.minion.core.tools.AtomicFiles.writeText(memoryDir.resolve("MEMORY.md"),index,StandardCharsets.UTF_8);
-        if(warning.length()>0)DiagnosticLog.warn("memory-dream",warning.toString());
     }
 
     private static String firstDescription(String text) {
