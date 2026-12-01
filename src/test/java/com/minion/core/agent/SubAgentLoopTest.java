@@ -385,6 +385,87 @@ public class SubAgentLoopTest {
         assertFalse(sub.lastStopDecision().reviewUnavailable);
     }
 
+    /** 本地已知还有待办没做完时，不因为核验器不可用就登记为“已返回待复核” */
+    @Test public void reviewerOutageDoesNotOverrideKnownPendingWork() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        ToolCall todo = new ToolCall(); todo.id = "todo"; todo.name = "TodoWrite";
+        todo.arguments = "{\"items\":[\"还没做的第二步\"]}";
+        llm.addTurnWithTools(Collections.singletonList(todo), null);
+        llm.addTurn("第一步已完成");
+        llm.stopReviewError = new LlmException(LlmException.Type.TIMEOUT, "结束核验请求失败: timeout", false);
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.contains("需主Agent处理"));
+        assertFalse("有待办未完成，不能登记为已返回", sub.succeeded());
+        assertTrue(sub.lastStopDecision().reviewUnavailable);
+    }
+
+    /** “核验没有完成”的提示必须排在回执最前面：回执会被 executeChild / finishChild / child_status 逐级截断 */
+    @Test public void unverifiedNoticeIsNotTruncatedAway() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        StringBuilder longResult = new StringBuilder("抽取结果：");
+        for (int i = 0; i < 600; i++) longResult.append("第").append(i).append("条已写入；");
+        llm.addTurn(longResult.toString());
+        llm.stopReviewError = new LlmException(LlmException.Type.TIMEOUT, "结束核验请求失败: timeout", false);
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.startsWith("[结束核验没有完成"));
+        assertTrue(result, result.contains("抽取结果："));
+    }
+
+    /** 有可见正文的轮次就是进展：空转计数要清零，否则“空转 → 正文续接 → 再空转一次”会被当成连续两次空转 */
+    @Test public void visibleTextResetsTheEmptyRoundCounters() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        llm.addTurnLength(null, "已经写出一半", null);
+        llm.addTurnLength(null, null, "又是思考");
+        llm.addTurn("最终结果");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        assertEquals("已经写出一半最终结果", sub.run());
+        assertEquals(4, llm.requests.size());
+    }
+
+    /** 进展心跳要在工具开跑之前就写出去：等到下一次模型响应再写，长工具执行期间 child_status 的 idleSeconds 会虚高，
+     *  主 Agent 可能据此误取消正在干活的子任务 */
+    @Test public void progressHeartbeatIsWrittenRightAfterTheModelResponds() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        final TaskState state = new TaskState(); state.begin("任务", true);
+        final TaskState.Child child = state.startChild("分工");
+        final long[] responseStartedAt = {0}, heartbeatSeenByTool = {0};
+        com.minion.core.tools.Tool probe = new com.minion.core.tools.Tool() {
+            public String name() { return "probe"; }
+            public String description() { return "记录执行时看到的心跳"; }
+            public JsonObject schema() { return new JsonObject(); }
+            public com.minion.core.tools.ToolResult execute(JsonObject args) {
+                heartbeatSeenByTool[0] = state.child(child.id).lastProgressAt;
+                return com.minion.core.tools.ToolResult.success("done");
+            }
+        };
+        ToolRegistry registry = new ToolRegistry(); registry.register(probe);
+        FakeLlmClient llm = new FakeLlmClient() {
+            @Override public void streamChat(List<Message> messages, List<JsonObject> tools,
+                                             com.minion.core.llm.StreamHandler handler) throws LlmException {
+                if (responseStartedAt[0] == 0) responseStartedAt[0] = System.currentTimeMillis();   // 只记第一次模型响应
+                super.streamChat(messages, tools, handler);
+            }
+        };
+        ToolCall call = new ToolCall(); call.id = "probe"; call.name = "probe"; call.arguments = "{}";
+        llm.addTurnWithTools(Collections.singletonList(call), null);
+        llm.addTurn("完成");
+        SubAgentLoop sub = new SubAgentLoop("系统", "任务", tmp.getRoot().getPath(), llm, registry,
+                new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setExecutionScope(new Workspace(tmp.getRoot().getPath()), state, child.id, new AgentToolPolicy(false, "", null));
+        assertEquals("完成", sub.run());
+        assertTrue("心跳应在模型响应之后、工具执行之前写入；实际心跳 " + heartbeatSeenByTool[0]
+                + "，模型开始响应 " + responseStartedAt[0], heartbeatSeenByTool[0] >= responseStartedAt[0]);
+    }
+
     /** I4-① 构造 AgentLoop 后 task 工具自动注册 */
     @Test
     public void agentLoop_autoRegistersTaskTool() throws Exception {

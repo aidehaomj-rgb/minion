@@ -92,9 +92,8 @@ public class SubAgentLoop {
     public void setLengthEscalation(int modelOutputTokens,int defaultCap,int escalatedTarget) {
         escalationModelOutputTokens=modelOutputTokens;escalationDefaultCap=defaultCap;escalationTarget=escalatedTarget;
     }
-    public long lastProgressAtMillis() { return lastProgressAt; }
     /** 当前连续空转轮数（只有思考 + 工具调用被截断） */
-    public int emptyRounds() { return emptyRounds+truncatedCalls; }
+    private int emptyRounds() { return emptyRounds+truncatedCalls; }
     /** 把进展心跳写给任务状态（child_status 的 idleSeconds / emptyRounds）；没有任务状态时是空操作 */
     private void reportProgress() {
         if(taskState!=null&&childId!=null)taskState.childProgress(childId,lastProgressAt,emptyRounds());
@@ -420,6 +419,11 @@ public class SubAgentLoop {
                     taskState.childStats(childId,context.estimate(messages),context.maxTokens(),measured);
                     reportProgress();
                 }
+                // 有可见正文的轮次本身就是进展：清掉连续空转计数、刷新进展心跳
+                if (hasVisibleText(content)) {
+                    emptyRounds=0;truncatedCalls=0;lastProgressAt=System.currentTimeMillis();
+                    if(taskState!=null)taskState.childProgress(childId,lastProgressAt,0);
+                }
                 if(usage[0]!=null&&!usage[0].estimated&&lastWireRequest!=null)
                     context.observeRequestTokens(lastWireRequest,lastWireHistory,lastSchemaTokens,usage[0].inputTokens);
                 com.minion.core.diagnostics.DiagnosticLog.info("subagent-response",
@@ -459,12 +463,18 @@ public class SubAgentLoop {
                         // 触发升档的那一次不计入空转：它是在默认档上被截断的，升档后还没有真正试过
                         if (!escalated) { if (thinkingOnly) emptyRounds++; else truncatedCalls++; }
                         int count = thinkingOnly ? emptyRounds : truncatedCalls;
+                        reportProgress();
                         if (count >= maxEmptyRounds) {
                             ui.onError("子 agent 连续 " + count + " 次" + (thinkingOnly ? "只有思考没有输出" : "工具调用被截断")
                                     + "，已停止自动续接");
                             return outputLimitFailure(thinkingOnly ? "达到输出上限且只有思考" : "工具调用在输出上限处被截断", count);
                         }
-                        lengthContinuationHint = thinkingOnly ? EMPTY_OUTPUT_HINT : TRUNCATED_CALL_HINT;
+                        // 最后一次机会前压缩一次：只有思考/空响应也可能是“有效窗口比配置的小”造成的，
+                        // 主循环对同一症状保留了这条救援。工具调用被截断是输出太大，压缩没有用
+                        boolean compacted = thinkingOnly && count == maxEmptyRounds-1 && context.estimate(messages) >= 4096
+                                && compactChild(true);
+                        // 压缩后的续接说明已经交代了“从最近工具结果继续”，不再叠加一句续接提示（避免尾部连着两条 USER）
+                        lengthContinuationHint = compacted ? null : thinkingOnly ? EMPTY_OUTPUT_HINT : TRUNCATED_CALL_HINT;
                         nextRequestWithoutThinking = true;
                         ui.onWarning("子 agent 输出达到单次上限但" + (thinkingOnly ? "没有正文和工具调用" : "工具调用不完整")
                                 + (escalated ? "，已升档 max_tokens=" + escalatedTo + " 后重发" : "")
@@ -492,6 +502,7 @@ public class SubAgentLoop {
                     // 正常结束却只有思考/空响应：与上面的空转共用同一个计数和上限
                     boolean hadThinking = hasVisibleText(thinking);
                     int count = ++emptyRounds;
+                    reportProgress();
                     if (count >= maxEmptyRounds) {
                         ui.onError("子 agent 连续 " + count + " 次只生成思考或空响应，已停止自动恢复");
                         return outputLimitFailure(hadThinking ? "只输出思考、没有正文和工具调用" : "返回空响应", count);
@@ -533,7 +544,9 @@ public class SubAgentLoop {
                         ui.onWarning("子Agent结束核验格式故障，正在有界恢复；不会误标记完成");
                         saveTranscript("running");continue;
                     }
-                    if("unknown".equals(stopDecision.status)&&stopDecision.reviewUnavailable) {
+                    // 本地已知还没做完（待办未清、缺证据）时不因为核验器不可用就登记为已返回
+                    if("unknown".equals(stopDecision.status)&&stopDecision.reviewUnavailable
+                            &&(snapshot.blocking==null||snapshot.blocking.isEmpty())) {
                         // 核验器没有给出结论（超时/网络/5xx 用尽重试）：这不是对交付的否定。
                         // 按“已返回待复核”登记——产物与证据保留，主 Agent 仍须读证据后 child_review；
                         // 完成门禁只认已复核/已验证的子任务，不会因此把没做完的事当成完成。
@@ -542,8 +555,8 @@ public class SubAgentLoop {
                         Message finalMessage=Message.assistant(content.toString());
                         finalMessage.reasoningContent=thinking.length()==0?null:thinking.toString();messages.add(finalMessage);
                         ui.onSubAgentDone(result);
-                        return result+"\n\n[注意] 子Agent已给出结果，但结束核验没有完成（"+stopDecision.reason
-                                +"）。产物与证据已保留；未经核验不等于完成，需主Agent实际读取证据后复核。";
+                        // 提示放在最前面：回执会被 executeChild / finishChild / child_status 逐级截断，放在末尾会被截掉
+                        return "[结束核验没有完成，需主Agent实际读取证据后复核："+stopDecision.reason+"]\n"+result;
                     }
                     if("unknown".equals(stopDecision.status)||"waiting_user".equals(stopDecision.status)) {
                         saveTranscript("paused");return "子Agent交付未确认，需主Agent处理: "+stopDecision.reason;
@@ -583,6 +596,7 @@ public class SubAgentLoop {
                 malformedRecoveries=0;
                 lengthContinuationAttempts = 0;
                 emptyRounds=0;truncatedCalls=0;lastProgressAt=System.currentTimeMillis();
+                reportProgress();   // 心跳要立刻写出去：等下一次模型响应再写，长工具执行期间 idleSeconds 会虚高
                 // assistant 工具调用消息先入历史——tool 消息必须紧跟含对应 tool_call_id 的
                 // assistant tool_calls 消息（DeepSeek/OpenAI 兼容 API 契约，否则 400）；
                 // reasoningContent 原样回传同样是硬性要求（思考模式 + 工具调用，缺失下轮 400）
@@ -599,6 +613,8 @@ public class SubAgentLoop {
                         return "子 agent 执行超时，未完成";
                     }
                     ToolResult result = runOneTool(call);
+                    // 每个工具返回都算一次进展：一批里有多个长工具时，主 Agent 看到的空闲时长不会从整批开始算
+                    lastProgressAt=System.currentTimeMillis();reportProgress();
                     if(result.ok){consecutiveToolFailures=0;toolCircuitOpen=false;}
                     else if(++consecutiveToolFailures>=maxConsecutiveToolFailures)toolCircuitOpen=true;
                     JsonObject receiptArgs = new JsonObject();

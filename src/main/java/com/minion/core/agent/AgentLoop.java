@@ -1392,7 +1392,11 @@ public class AgentLoop {
         if(child==null||!session.taskState.id.equals(child.taskId)) return "只能恢复当前任务的子Agent";
         if(child.coordinatedStep!=null)return "受协调器管理的子任务需AgentControl child_status/child_retry，禁止绕过scope/attempt重复执行";
         if(activeChildren.containsKey(id)) return "子Agent仍在运行";
-        if(!retry&&("reviewed".equals(child.status)||"returned_needs_review".equals(child.status))) return "子Agent已返回；请先核对，确需重新执行可使用重试";
+        // 只因核验器不可用而登记为“已返回待复核”的子 Agent 其实没有被核验过：仍允许恢复续跑
+        //（它以前算失败，本来就能恢复；否则主 Agent 只能复核或从头重试）
+        boolean unverifiedReturn="returned_needs_review".equals(child.status)
+                &&child.stopDecision!=null&&child.stopDecision.reviewUnavailable;
+        if(!retry&&("reviewed".equals(child.status)||("returned_needs_review".equals(child.status)&&!unverifiedReturn))) return "子Agent已返回；请先核对，确需重新执行可使用重试";
         String result=executeChild(child,!retry); persistSession(); return result;
     }
     public boolean stopSubAgent(String id) {
