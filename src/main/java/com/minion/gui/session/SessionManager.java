@@ -834,7 +834,8 @@ public class SessionManager {
             // §3.5 worktree 入口（无 .git 时工具 disabled）；Config 只读视图；StructuredOutput
             {
                 com.minion.core.tools.WorktreeTools worktree =
-                        new com.minion.core.tools.WorktreeTools(workspace, sessionId, ctx.confirmGate);
+                        new com.minion.core.tools.WorktreeTools(workspace, sessionId, ctx.confirmGate,
+                                entered -> session.worktree = entered);   // 会话只记自己切入的 worktree
                 registry.register(worktree.new EnterWorktreeTool());
                 registry.register(worktree.new ExitWorktreeTool());
             }
@@ -1664,7 +1665,11 @@ public class SessionManager {
             roots.add(tmpDirOf(parent.id+"-agent-"+id).toString());
             roots.add(ctx.skillsDir);
             isolated.setExtraAllowedDirs(roots);
-            if(executionRoot==null)isolated.restore(loop.workspace().cwd().toString());
+            // 主会话切在 worktree 里时，不带隔离目录的子 Agent 沿用同一个作用域：当前目录、cd 范围、写入范围都跟主会话一致
+            if(executionRoot==null){
+                if(loop.workspace().inWorktree())isolated.enterWorktree(loop.workspace().worktreeRoot());
+                isolated.restore(loop.workspace().cwd().toString());
+            }
             Session child=Session.create(isolated.workDir(),mc.modelName);
             child.id=parent.id+"-agent-"+id; child.modelDisplayName=mc.displayName;
             LlmClient client=newLlm(mc);
@@ -1730,6 +1735,7 @@ public class SessionManager {
         if(h.running) return "恢复/重试前请先停止主任务并等待结束，避免重复执行";
         TaskState.Child child=h.session.taskState.child(id);
         if(child==null||!java.util.Objects.equals(child.taskId,h.session.taskState.id)) return "未找到当前任务的子Agent";
+        if (!anyRunning(ctxByName.get(h.workspaceName))) h.loop.restoreWorktreeScope();   // 与 send 相同：先回到本会话自己的 worktree 作用域
         final long generation=h.beginDispatch(); promoteSession(h); notifyRunningChanged(h,true);
         h.pool.submit(() -> {
             try { h.controller.onSystem(h.loop.resumeSubAgent(id,"retry".equals(action))); }
@@ -2135,8 +2141,18 @@ public class SessionManager {
         }
         if (currentSession != null) currentSession.controller.eventList().setActive(false, null);
         currentSession = h;
+        // 同一项目的会话共用一个工作区：没有会话在跑时，当前查看的会话决定“当前目录”是不是它切入的 worktree，
+        // 别的会话切入的 worktree 不会带到这里；有会话在跑时它还在用共用的工作区，不动
+        if (!anyRunning(ctxByName.get(currentWorkspaceName))) h.loop.restoreWorktreeScope();
         h.controller.eventList().setActive(true, null);
         notifyActivated(h);
+    }
+
+    /** 这个工作空间里有没有会话正在跑（主循环在执行一轮） */
+    private static boolean anyRunning(WorkspaceCtx ctx) {
+        if (ctx == null) return false;
+        for (SessionHandle s : ctx.sessions) if (s.running) return true;
+        return false;
     }
 
     /** 取消激活态（关闭激活中会话的页签时调用）：
@@ -2378,6 +2394,9 @@ public class SessionManager {
         final WorkspaceCtx ctx = ctxByName.get(h.workspaceName);
         if (ctx == null) return;
         if (!ensureLoaded(h)) return;
+        // 开始一轮之前先让共用的工作区回到本会话自己的 worktree 作用域（没有会话在跑时）：
+        // 用户切看过别的会话之后，“当前目录”可能已经不是本会话切入的 worktree 了
+        if (!anyRunning(ctx)) h.loop.restoreWorktreeScope();
         final long dispatchGeneration = h.beginDispatch();
         final long submittedAtNanos=System.nanoTime();
         promoteSession(h);

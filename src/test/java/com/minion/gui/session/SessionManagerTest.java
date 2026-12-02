@@ -509,6 +509,62 @@ public class SessionManagerTest {
         assertEquals(h2, m.currentSession());
     }
 
+    /** 同一项目的会话共用工作区（EnterWorktree 真正切换之后，2026-12-02）：切到别的会话不会把它切入的 worktree 带过去，
+     *  切回来还在；有会话在跑时它还在用共用的工作区，这时不动 */
+    @Test
+    public void activatingASessionRestoresItsOwnWorktreeScope() throws Exception {
+        SessionManager m = newManager();
+        try {
+            SessionHandle a = m.createSession("甲"), b = m.createSession("乙");
+            m.activateSession(a);
+            Path project = a.loop.workspace().cwd().toAbsolutePath().normalize();
+            Path worktree = project.resolve(".minion/git-worktrees/wt");
+            Files.createDirectories(worktree);
+            // 甲会话切入 worktree（EnterWorktree 工具的效果：共用工作区的作用域 + 会话自己的记录）
+            assertNotNull(a.loop.workspace().enterWorktree(worktree));
+            a.session.worktree = worktree.toString();
+            m.activateSession(b);
+            assertFalse("乙会话没切入过 worktree", b.loop.workspace().inWorktree());
+            assertEquals(project, b.loop.workspace().cwd());
+            m.activateSession(a);
+            assertTrue("切回甲：甲切入的 worktree 还在", a.loop.workspace().inWorktree());
+            assertEquals(worktree, a.loop.workspace().worktreeRoot());
+            a.running = true;   // 甲还在后台跑：它仍在用共用的工作区
+            try {
+                m.activateSession(b);
+                assertTrue("有会话在跑时不动共用的工作区", b.loop.workspace().inWorktree());
+            } finally { a.running = false; }
+            m.activateSession(a);
+            m.activateSession(b);
+            assertFalse(b.loop.workspace().inWorktree());
+        } finally { m.shutdown(); }
+    }
+
+    /** 看过别的会话之后再给切入过 worktree 的会话发消息：开始一轮之前先回到它自己的 worktree */
+    @Test
+    public void sendingToASessionRestoresItsWorktreeScopeBeforeTheTurn() throws Exception {
+        Path jar = tmp.newFolder("worktree-send-jar").toPath();
+        SpyManager m = new SpyManager(FAKE_UI, Config.load(jar), jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        try {
+            SessionHandle a = m.createSession("甲"), b = m.createSession("乙");
+            FakeLlmClient llmA = m.created.get(0);
+            m.activateSession(a);
+            Path project = a.loop.workspace().cwd().toAbsolutePath().normalize();
+            Path worktree = project.resolve(".minion/git-worktrees/wt");
+            Files.createDirectories(worktree);
+            assertNotNull(a.loop.workspace().enterWorktree(worktree));
+            a.session.worktree = worktree.toString();
+            m.activateSession(b);
+            assertFalse(a.loop.workspace().inWorktree());
+            llmA.addTurn("完成");
+            m.send(a, "继续");
+            assertTrue("发消息时先切回甲的 worktree", a.loop.workspace().inWorktree());
+            assertEquals(worktree, a.loop.workspace().worktreeRoot());
+            a.pool.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertTrue("一轮跑完仍然在 worktree 里", a.loop.workspace().inWorktree());
+        } finally { m.shutdown(); }
+    }
+
     @Test
     public void explicitReactivate_notifiesCurrentSessionWithoutAffectingIdempotentActivation() throws Exception {
         SessionManager m = newManager();

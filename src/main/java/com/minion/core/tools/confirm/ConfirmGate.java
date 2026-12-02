@@ -91,10 +91,21 @@ public class ConfirmGate {
         }
     }
 
-    private static Path trustedExecutionRoot(Path path) {
+    /** 会话切入的 worktree（EnterWorktree）：它在外层 .minion 之下，文件工具不该因此每次都弹敏感路径确认；
+     *  worktree 内部的 .git / .minion / .vscode 照旧敏感（sensitiveTarget 只剥掉可信根自己的祖先段）。 */
+    private volatile Path sessionWorktreeRoot;
+    public void setSessionWorktreeRoot(Path root) {
+        sessionWorktreeRoot = root == null ? null : canonicalOrNormalized(root);
+    }
+
+    private Path trustedExecutionRoot(Path path) {
         if (path == null) return null;
         java.util.List<Path> roots = TRUSTED_EXECUTION_ROOTS.get();
-        if (roots == null) return null;
+        if (roots == null) {
+            Path session = sessionWorktreeRoot;
+            if (session == null) return null;
+            roots = java.util.Collections.singletonList(session);
+        }
         Path normalized = canonicalOrNormalized(path);
         Path best = null;
         for (Path root : roots) {
@@ -108,7 +119,7 @@ public class ConfirmGate {
      * Only strip the trusted execution root's own ancestors (for example the worktree's outer
      * .minion prefix). Sensitive segments inside that root still ask/deny as usual.
      */
-    private static boolean sensitiveTarget(Path lexical, Path real) {
+    private boolean sensitiveTarget(Path lexical, Path real) {
         if (hasUnresolvedSymlink(lexical)) return true; // dangling link: fail closed
         Path root = trustedExecutionRoot(lexical);
         if (root == null) root = trustedExecutionRoot(real);

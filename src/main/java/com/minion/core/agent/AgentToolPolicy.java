@@ -13,7 +13,9 @@ public final class AgentToolPolicy {
     /** 隔离输出目录下可见的内置文件工具 */
     private static final List<String> ISOLATED_FILE_TOOLS=Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","artifactverification");
     private static final Set<String> BLOCKED = new HashSet<String>(Arrays.asList(
-            "task","context","memory","agentcontrol","askuserquestion","skill","permission","secrets","update","discovertools","runtimejobs"));
+            "task","context","memory","agentcontrol","askuserquestion","skill","permission","secrets","update","discovertools","runtimejobs",
+            // 切入 / 退出 worktree 改的是同项目会话共用的“当前目录”，只能由主 Agent 决定
+            "enterworktree","exitworktree"));
     public AgentToolPolicy(boolean readOnly, String tools) {
         this(readOnly,tools,null);
     }

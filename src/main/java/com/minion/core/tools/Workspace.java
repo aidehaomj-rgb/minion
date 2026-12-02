@@ -14,6 +14,10 @@ public class Workspace {
     /** workDir 可变（工作空间路径修改实时生效；volatile 供会话线程读） */
     private volatile String workDir;
     private volatile Path cwd;
+    /** 会话切入的 worktree（EnterWorktree）；null = 没有切入。与 cwd 一样是会话态：随会话恢复，/new 与改工作空间路径时退出。
+     *  账本根 workDir 不变（子 Agent 记录、检查点、记忆都在项目根的 .minion 下）；切入只影响相对路径基准、cd 范围与写入范围。 */
+    private volatile Path worktreeRoot;
+    private Path cwdBeforeWorktree;
     /** 额外放行目录（项目级技能目录等）：替换语义，随工作空间配置热更新；volatile 供会话线程读 */
     private volatile java.util.List<String> extraAllowedDirs = new java.util.ArrayList<String>();
 
@@ -25,6 +29,32 @@ public class Workspace {
     public String workDir() { return workDir; }
 
     public Path cwd() { return cwd; }
+
+    /** 会话切入的 worktree；null = 没有切入 */
+    public Path worktreeRoot() { return worktreeRoot; }
+
+    /** 会话当前是否切入在 worktree 里 */
+    public boolean inWorktree() { return worktreeRoot != null; }
+
+    /** 切入 worktree：目录必须存在且在项目根内。成功后 cwd 就是 worktree 根；返回 null = 没切（目录不可用） */
+    public synchronized Path enterWorktree(Path root) {
+        if (root == null) return null;
+        Path target = root.toAbsolutePath().normalize();
+        if (!target.startsWith(root()) || !Files.isDirectory(target)) return null;
+        if (worktreeRoot == null) cwdBeforeWorktree = cwd;
+        worktreeRoot = target;
+        cwd = target;
+        return target;
+    }
+
+    /** 退出 worktree：清掉作用域，cwd 回到切入前的目录（已不存在则回项目根） */
+    public synchronized Path exitWorktree() {
+        worktreeRoot = null;
+        Path back = cwdBeforeWorktree;
+        cwdBeforeWorktree = null;
+        cwd = back != null && back.startsWith(root()) && Files.isDirectory(back) ? back : root();
+        return cwd;
+    }
 
     /**
      * 热更新工作区根目录（设置窗修改 work.dir 实时生效）：旧 cwd 可能已越出新根，回新根。
@@ -50,7 +80,7 @@ public class Workspace {
      * 空串/空白表示回到工作区根。
      */
     public Path cd(String path) {
-        Path base = root(); // 守卫基准一次读取，防 setWorkDir 竞态
+        Path base = worktreeRoot != null ? worktreeRoot : root(); // 守卫基准一次读取，防 setWorkDir 竞态；切入 worktree 时只能在 worktree 内 cd
         Path target;
         if (path == null || path.trim().isEmpty()) {
             target = base;
@@ -67,7 +97,8 @@ public class Workspace {
     public void restore(String cwdStr) {
         if (cwdStr == null || cwdStr.isEmpty()) return;
         Path p = Paths.get(cwdStr).toAbsolutePath().normalize();
-        if (p.startsWith(root()) && Files.isDirectory(p)) {
+        Path base = worktreeRoot != null ? worktreeRoot : root();
+        if (p.startsWith(base) && Files.isDirectory(p)) {
             cwd = p;
         }
     }
@@ -76,8 +107,10 @@ public class Workspace {
         return Paths.get(workDir).toAbsolutePath().normalize();
     }
 
-    /** 回到工作区根(新会话/清理时用) */
+    /** 回到工作区根(新会话/清理时用)；同时退出切入的 worktree */
     public void resetCwd() {
+        worktreeRoot = null;
+        cwdBeforeWorktree = null;
         cwd = Paths.get(workDir).toAbsolutePath().normalize();
     }
 }

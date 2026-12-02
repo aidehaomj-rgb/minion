@@ -1751,6 +1751,10 @@ public class AgentLoop {
      */
     public void persistSession() {
         session.cwd = workspace.cwd().toString();
+        // 只记本会话自己切入的 worktree（EnterWorktree 写入 session.worktree）：重启后恢复到同一个 worktree，相对路径不会悄悄落回主目录。
+        // 作用域挂在同项目会话共用的工作区上，别的会话切入的不认领；作用域已经被退出（谁退的都一样）时把自己的记录也清掉
+        if (session.worktree != null && (!workspace.inWorktree()
+                || !session.worktree.equals(workspace.worktreeRoot().toString()))) session.worktree = null;
         if (costTrackingEnabled) session.costJson = costTracker.persistJson();   // §1.1 成本快照随会话落盘
         saveSession();
     }
@@ -2038,7 +2042,7 @@ public class AgentLoop {
         scrubInvalidToolArguments();
         if (s.todos != null) session.todos.replace(s.todos.items); // 原地装载（replace 内部 clear+addAll）
         if (s.usage != null) session.usage.restore(s.usage);
-        workspace.restore(s.cwd);
+        session.worktree = s.worktree;   // 只带上记录；共用的“当前目录”在会话被激活或开始一轮时再切（restoreWorktreeScope）
         if(contextManager!=null)contextManager.clearObservedRequestTokens();
         if (recoverLinkedArtifacts() > 0) persistSession();
         // 挂起补充随会话恢复（旧文件缺字段时 Gson 初始化器已兜底，此处再防御一次）
@@ -2112,8 +2116,32 @@ public class AgentLoop {
         session.queuedTasks.clear();
         session.usage.reset();
         session.regenerateId();
-        workspace.resetCwd();
+        workspace.resetCwd();   // 同时退出切入的 worktree
+        session.worktree = null;
+        if (confirmGate != null) confirmGate.setSessionWorktreeRoot(null);
         if(contextManager!=null)contextManager.clearObservedRequestTokens();
+    }
+
+    /**
+     * 本会话被激活或开始一轮时，恢复它自己的 worktree 作用域：同一项目的会话共用一个工作区（当前目录是共用的），
+     * 没有会话在跑时由要看 / 要跑的这个会话决定“当前目录”是不是它切入的 worktree，别的会话的 worktree 不会带过来。
+     * 有会话在跑时它还在用共用的工作区，调用方这时不调。
+     */
+    public void restoreWorktreeScope() { restoreWorktreeScope(session); }
+
+    /** 先清掉上一个会话可能留下的 worktree 作用域，再按本会话的记录恢复；worktree 已被清理就回到项目根 */
+    private void restoreWorktreeScope(Session s) {
+        workspace.exitWorktree();
+        if (s.worktree != null && !s.worktree.trim().isEmpty()
+                && workspace.enterWorktree(java.nio.file.Paths.get(s.worktree)) == null) s.worktree = null;
+        // 没切入 worktree 的会话，落盘时的 cwd 可能是别的会话的 worktree 目录（共用工作区带过来的）：不恢复到别人的 worktree 里
+        java.nio.file.Path saved = s.cwd == null || s.cwd.trim().isEmpty() ? null
+                : java.nio.file.Paths.get(s.cwd).toAbsolutePath().normalize();
+        boolean foreign = !workspace.inWorktree() && saved != null && saved.startsWith(java.nio.file.Paths.get(workspace.workDir())
+                .toAbsolutePath().normalize().resolve(".minion").resolve("git-worktrees"));
+        if (!foreign) workspace.restore(s.cwd);
+        session.worktree = s.worktree;
+        if (confirmGate != null) confirmGate.setSessionWorktreeRoot(workspace.inWorktree() ? workspace.worktreeRoot() : null);
     }
 
     /**
@@ -3565,6 +3593,12 @@ public class AgentLoop {
      * Attach request-only controls to the last USER/TOOL block. Appending a synthetic USER
      * after ASSISTANT(tool_calls) -> TOOL breaks thinking-tool templates and SFM gateways.
      */
+    /** 切入 worktree 期间每次请求都带上：系统提示词里的“当前工作目录”是项目根，这里是会话态，只能动态交代 */
+    private String worktreeScopeNote(){
+        return "当前已切入 worktree：工作目录是 "+workspace.worktreeRoot()
+                +"；相对路径和 Bash 都落在这个 worktree 里，写入只允许在 worktree 内。要改主目录的文件，先 ExitWorktree。";
+    }
+
     private static void appendRequestControl(List<Message> request,String control){
         if(request==null||request.isEmpty()||control==null||control.trim().isEmpty())return;
         int target=-1;
@@ -3741,6 +3775,7 @@ public class AgentLoop {
                     if(workingFiles!=null&&workingFiles.content!=null)
                         dynamicControl.append("\n\n").append(workingFiles.content);
                 }
+                if(workspace.inWorktree())dynamicControl.append("\n\n").append(worktreeScopeNote());   // 切入 worktree 期间每次请求都交代清楚
                 appendRequestControl(request,dynamicControl.toString());
                 final int requestEstimatedTokens = TokenCounter.estimateMessages(request);
                 final boolean requestWithoutThinking = nextRequestWithoutThinking;

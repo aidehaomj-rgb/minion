@@ -47,6 +47,8 @@ public class Session {
     }
     /** 会话级工作目录(相对路径基准);null/空 = 跟随工作区根 */
     public String cwd;
+    /** 会话切入的 worktree（EnterWorktree）；null = 没有切入。随会话落盘，重启后恢复到同一个 worktree */
+    public String worktree;
     public List<Message> messages = new ArrayList<Message>();
     /** Null on old snapshots; reading must not materialize a new serialized field. */
     public List<GeneratedArtifact> artifacts;
