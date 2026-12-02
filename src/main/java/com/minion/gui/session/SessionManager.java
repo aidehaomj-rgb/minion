@@ -553,6 +553,10 @@ public class SessionManager {
         if (missingModel) controller.onWarning("原会话模型「" + previousModel
                 + "」已不存在，已回退到「" + mc.displayName + "」，可在输入框重新选择。");
         if (restored150k) controller.onWarning("已清除旧版会话学习到的低安全窗口，并将误填的 150K 手动安全上限改为自动；本会话按模型设置的自动压缩点重新判断（留空 = 默认 150K）。若服务端明确报上下文超限，仍会自动收紧。");
+        // 同一项目的会话共用一个工作区：装载会把“当前目录”切成本会话的。有别的会话正在跑时，装完要把共用的工作区
+        // 放回原样——不能从正在跑的会话脚下把目录（或它切入的 worktree）抽走
+        final com.minion.core.tools.Workspace shared = ctx.workspace;
+        final Path cwdBeforeLoad = shared.cwd(), worktreeBeforeLoad = shared.worktreeRoot();
         AgentLoop loop = new AgentLoop(llm, newRegistry(ctx, s),
                 new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
                         tmpDirOf(h.id).toString(), config.emptyOutputPlaceholder(), projSkills)
@@ -571,6 +575,7 @@ public class SessionManager {
         loop.setGlobalMemoryRoot(jarDir); // 只读显式核验的跨项目个人偏好，不检索其他工作区对话
         configureAgentRuntime(loop,ctx,s);
         loop.restoreSession(s); // 原地装载 + 半轮残留清洗 + cwd 恢复
+        if (anyRunning(ctx)) putBackWorkingDirectory(shared, cwdBeforeLoad, worktreeBeforeLoad);
         h.session = s; h.llm = llm; h.loop = loop;
         controller.setExternalWaitListener(job->{h.externalJob=job;for(Listener listener:listeners)listener.onExternalWaitChanged(h,job);});
         controller.setAskStateListener(new java.util.function.Consumer<String>() {
@@ -2153,6 +2158,13 @@ public class SessionManager {
         if (ctx == null) return false;
         for (SessionHandle s : ctx.sessions) if (s.running) return true;
         return false;
+    }
+
+    /** 把共用的工作区放回装载前的样子：当前目录与切入的 worktree（都没有就什么都不做） */
+    private static void putBackWorkingDirectory(com.minion.core.tools.Workspace shared, Path cwd, Path worktree) {
+        shared.exitWorktree();
+        if (worktree != null && shared.enterWorktree(worktree) == null) return;   // worktree 已经不在了：留在项目根
+        shared.restore(cwd == null ? null : cwd.toString());
     }
 
     /** 取消激活态（关闭激活中会话的页签时调用）：

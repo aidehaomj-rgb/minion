@@ -55,21 +55,18 @@ public class AgentLoopWorktreeScopeTest {
         assertEquals(worktree.toAbsolutePath().normalize().toString(), saved.worktree);
         assertEquals(worktree.resolve("sub").toAbsolutePath().normalize().toString(), saved.cwd);
 
-        // 重启：新建的 loop 只带上记录，不动共用的工作区（它可能正被别的会话用着）；会话被激活 / 开始一轮时才切过去
+        // 重启：新的 loop 实例按会话记录恢复到同一个 worktree、同一个 cwd（装载即恢复，原有契约；
+        // 有别的会话正在跑时由 SessionManager 在装载后把共用的工作区放回去）
         AgentLoop restored = loop(new Workspace(tmp.getRoot().getPath()), saved);
         restored.restoreSession(saved);
-        assertFalse("装载本身不切共用的工作区", restored.workspace().inWorktree());
-        assertEquals(saved.worktree, restored.session().worktree);
-        restored.restoreWorktreeScope();
         assertTrue(restored.workspace().inWorktree());
         assertEquals(worktree.toAbsolutePath().normalize(), restored.workspace().worktreeRoot());
         assertEquals(worktree.resolve("sub").toAbsolutePath().normalize(), restored.workspace().cwd());
         assertEquals(saved.worktree, restored.session().worktree);
 
         // /new 退出 worktree
-        AgentLoop fresh = loop();
+        AgentLoop fresh = loop(new Workspace(tmp.getRoot().getPath()), restored.session());
         fresh.restoreSession(restored.session());
-        fresh.restoreWorktreeScope();
         assertTrue(fresh.workspace().inWorktree());
         fresh.startNewSession();
         assertFalse(fresh.workspace().inWorktree());
@@ -81,7 +78,6 @@ public class AgentLoopWorktreeScopeTest {
         saved.worktree = project.resolve(".minion/git-worktrees/removed").toString();
         saved.cwd = project.resolve(".minion/git-worktrees/removed").toString();
         stale.restoreSession(saved);
-        stale.restoreWorktreeScope();
         assertFalse(stale.workspace().inWorktree());
         assertNull(stale.session().worktree);
         assertEquals(project.toAbsolutePath().normalize(), stale.workspace().cwd());

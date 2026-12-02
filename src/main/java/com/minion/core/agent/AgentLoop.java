@@ -2042,7 +2042,7 @@ public class AgentLoop {
         scrubInvalidToolArguments();
         if (s.todos != null) session.todos.replace(s.todos.items); // 原地装载（replace 内部 clear+addAll）
         if (s.usage != null) session.usage.restore(s.usage);
-        session.worktree = s.worktree;   // 只带上记录；共用的“当前目录”在会话被激活或开始一轮时再切（restoreWorktreeScope）
+        restoreWorktreeScope(s);   // cwd 恢复（原有契约）+ 本会话切入的 worktree 作用域；装载期间若抽走了正在跑的会话的目录，SessionManager 会放回去
         if(contextManager!=null)contextManager.clearObservedRequestTokens();
         if (recoverLinkedArtifacts() > 0) persistSession();
         // 挂起补充随会话恢复（旧文件缺字段时 Gson 初始化器已兜底，此处再防御一次）
