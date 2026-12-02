@@ -30,7 +30,8 @@ public final class WorktreeTools {
     public final class EnterWorktreeTool implements Tool {
         @Override public String name() { return "EnterWorktree"; }
         @Override public String description() {
-            return "创建隔离 git worktree 并把会话切入（基于当前 HEAD；合并验收走既有 requiresMerge）";
+            return "创建隔离 git worktree（基于当前 HEAD）。注意：只创建目录，本会话的工作根不切换；"
+                    + "改里面的文件用绝对路径，跑命令用 cd <worktree> && <命令>。合并验收走既有 requiresMerge";
         }
         @Override public JsonObject schema() {
             return SchemaGenerator.objectSchema("进入隔离 worktree",
@@ -54,8 +55,13 @@ public final class WorktreeTools {
                                 .create(sessionId, "worktree-" + name, name,
                                         new ArrayList<>(java.util.Collections.singletonList(".")));
                 active = Paths.get(record.worktree);
-                return ToolResult.success("已创建并切入 worktree: " + record.worktree
-                        + "\n后续工具以该目录为工作根；完成后 ExitWorktree 走合并验收");
+                // 2026-12-02 审查：这里以前告诉模型“后续工具以该目录为工作根”，实际会话的工作根并没有切换
+                // （空间级 Workspace 实例被同一项目的全部会话共用，不能在这里改根）。说清楚实际怎么用
+                return ToolResult.success("已创建 worktree: " + record.worktree
+                        + "\n注意：本会话的工作根仍是 " + workspace.workDir() + "，没有切进 worktree。"
+                        + "\n要改 worktree 里的文件，用绝对路径调用 Write/Edit/ApplyPatch；"
+                        + "\n要在里面跑命令，写成 cd \"" + record.worktree + "\" && <命令>。"
+                        + "\n完成后 ExitWorktree（cleanup=true 清理；合并验收走 requiresMerge 子任务）。");
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return ToolResult.errorWithoutSideEffects("创建被中断，保留现场待核对");

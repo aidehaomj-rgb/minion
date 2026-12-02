@@ -41,7 +41,13 @@ public class WorktreeToolsTest {
         assertTrue(enter.isEnabled());
         com.minion.core.tools.ToolResult in = enter.execute(new com.google.gson.JsonObject());
         assertTrue(in.output, in.ok);
-        String path = in.output.split("\n")[0].replace("已创建并切入 worktree: ", "");
+        // 说实话：工作根没有切进去（以前写“后续工具以该目录为工作根”，模型照着做就改错地方）
+        assertTrue(in.output, in.output.startsWith("已创建 worktree: "));
+        assertTrue(in.output, in.output.contains("没有切进 worktree"));
+        assertTrue(in.output, in.output.contains("cd \"") && in.output.contains("&& <命令>"));
+        assertEquals("Workspace 的根没被改动", repo.toAbsolutePath().normalize().toString(),
+                ws.cwd().toAbsolutePath().normalize().toString());
+        String path = in.output.split("\n")[0].replace("已创建 worktree: ", "");
         assertTrue(Files.isDirectory(java.nio.file.Paths.get(path)));
         // Exit keep：保留目录
         WorktreeTools.ExitWorktreeTool exit = tools.new ExitWorktreeTool();
