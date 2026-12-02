@@ -392,9 +392,11 @@ public class ContextManager {
         // 谁失败、第几次尝试、为什么被拒都看不见（2026-12-02 五路审查确认）。只保留最近 2 次 AgentControl 的调用与结果，
         // 更早的与其它内部控制（TodoWrite / Context / Skill）照旧不进请求——它们的状态已由任务状态渲染表达。
         Set<String> recentCoordination = new HashSet<String>();
+        Set<String> calledIds = new HashSet<String>();   // 只保留配对完整的：没有对应 tool_call 的孤立结果发给模型会 400
+        for (Message m : messages) if (m.toolCalls != null) for (com.minion.core.llm.ToolCall c : m.toolCalls) if (c.id != null) calledIds.add(c.id);
         for (int i = messages.size() - 1; i >= 0 && recentCoordination.size() < 2; i--) {
             Message m = messages.get(i);
-            if (m.role == Message.Role.TOOL && coordinationControl(m.name) && m.toolCallId != null)
+            if (m.role == Message.Role.TOOL && coordinationControl(m.name) && m.toolCallId != null && calledIds.contains(m.toolCallId))
                 recentCoordination.add(m.toolCallId);
         }
         java.util.Map<String,Integer> lastToolOutput=new java.util.HashMap<String,Integer>();
