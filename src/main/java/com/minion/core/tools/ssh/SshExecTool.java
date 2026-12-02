@@ -42,8 +42,11 @@ public class SshExecTool extends SshTool {
 
     @Override
     public boolean isHighRisk(JsonObject args) {
-        return args != null && args.has("command")
-                && DangerousCommands.isDangerousRemote(args.get("command").getAsString());
+        if (args == null || !args.has("command")) return false;
+        // 交互执行：在远端机器上执行命令一律确认（以前只拦黑名单，curl、rm 以外的都能零确认跑）；
+        // 非交互路径没法确认，沿用黑名单
+        if (!com.minion.core.tools.confirm.ConfirmGate.isNonInteractive()) return true;
+        return DangerousCommands.isDangerousRemote(args.get("command").getAsString());
     }
 
     @Override

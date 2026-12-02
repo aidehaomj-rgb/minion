@@ -85,7 +85,8 @@ public class BashTool implements Tool {
         // 2026-11-29 用户实测：模型把整页 HTML 压成一行再用 grep 的 .{0,N} 抠上下文，一条 45～120 秒，
         // 占了一次搜索任务一半以上的时间（Git Bash 的 grep 在 UTF-8 环境下走慢路径，同一条命令快慢差 55 倍）。
         // 不能全局改 shell 环境（中文文件名会变成问号），改为直接告诉模型该用哪个工具
-        return "在工作目录执行 shell 命令（默认超时120秒，危险命令需确认）。"
+        return "在工作目录执行 shell 命令（默认超时120秒）。只有查看类命令免确认（ls/cat/grep/git status 等只读命令），"
+                + "其余命令、联网或装包、改系统设置都会弹确认卡等用户点允许；需要确认的命令集中一次发，不要拆成很多条。"
                 + "打开网页不得用 start、Start-Process、chrome.exe 等重复拉起；"
                 + "有 Browser 工具时用 Browser(open)，否则用 OpenUrl 且每个 URL 只执行一次。"
                 + "读网页内容用 WebFetch（已转成带链接的纯文本）；解析 HTML/JSON/超长行文件用 Python 工具"
@@ -124,7 +125,11 @@ public class BashTool implements Tool {
         if (config != null && config.bashAnalyzerEnabled() == false)
             return DangerousCommands.isDangerous(command);
         com.minion.core.security.bash.BashCommandAnalyzer.Analysis a = analyzer().analyze(command);
-        return DangerousCommands.isDangerous(command) || a.asks();
+        if (DangerousCommands.isDangerous(command) || a.asks()) return true;
+        // 与主流一致：交互执行时只有只读命令免确认。以前只拦“黑名单 + 分析器告警”，其余一律放行——
+        // curl -d @.env、pip install、move/copy、mvn、node 这类都会零确认直接跑。后台子 Agent 这类非交互路径
+        // 没法弹确认（问 = 拒），沿用“只拦告警类”，否则它们连 mvn test、python 脚本都跑不了（2026-12-02 审查）
+        return !a.readOnly && !com.minion.core.tools.confirm.ConfirmGate.isNonInteractive();
     }
 
     private com.minion.core.security.bash.BashCommandAnalyzer analyzer;

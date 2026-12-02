@@ -262,7 +262,9 @@ public final class EvalCli {
         }
         cmd.add("-p");cmd.add(prompt);
         cmd.add("--output-format");cmd.add("stream-json");
-        cmd.add("--permission-mode");cmd.add("workspace-write");
+        // 评测在 fixture 的拷贝目录里无人值守地跑：用例要能执行构建 / 测试类命令。非只读命令从 2026-12-02 起
+        // 要确认，无界面模式下“问 = 拒”，所以这里显式用 bypassPermissions（与主流 eval 口径一致）
+        cmd.add("--permission-mode");cmd.add("bypassPermissions");
         cmd.add("--max-turns");cmd.add("80");
         return cmd;
     }

@@ -464,10 +464,20 @@ public class ConfirmGate {
         return rs;
     }
 
-    /** 工具级内容（Bash 命令全文；MCP 用 server 键前缀待 §4.1 命名统一后接入） */
+    /** 工具级内容：Bash / Process / SshExec 的命令全文、Python 的代码或脚本路径。
+     *  以前只有 BashTool 提供，针对 Python、Process、SshExec 的内容级 deny / ask / allow 规则永远匹配不上
+     *  （MCP 用 server 键前缀待 §4.1 命名统一后接入） */
     private static String contentOf(Tool tool, JsonObject args) {
-        if (tool instanceof BashTool && args.has("command") && args.get("command").isJsonPrimitive())
+        if (args == null) return null;
+        if ((tool instanceof BashTool || tool instanceof com.minion.core.tools.dev.ProcessTool
+                || tool instanceof com.minion.core.tools.ssh.SshExecTool)
+                && args.has("command") && args.get("command").isJsonPrimitive())
             return args.get("command").getAsString();
+        if (tool instanceof com.minion.core.tools.python.PythonTool) {
+            if (args.has("code") && args.get("code").isJsonPrimitive() && !args.get("code").getAsString().trim().isEmpty())
+                return args.get("code").getAsString();
+            if (args.has("path") && args.get("path").isJsonPrimitive()) return args.get("path").getAsString();
+        }
         return null;
     }
 
