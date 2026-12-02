@@ -33,7 +33,13 @@ public class StopReviewHttpTest {
         MockWebServer server=new MockWebServer();server.start();DeepSeekClient client=client(server,"deepseek");ExecutorService pool=Executors.newSingleThreadExecutor();
         try {
             client.stopReviewTimeoutMs=100;server.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE));
-            Future<?> audit=pool.submit(()->{try{client.reviewStop("snapshot","system");fail("Expected timeout");}catch(LlmException expected){assertTrue(expected.getMessage().contains("失败"));}});
+            Future<?> audit=pool.submit(()->{try{client.reviewStop("snapshot","system");fail("Expected timeout");}
+                catch(LlmException expected){
+                    assertTrue(expected.getMessage().contains("失败"));
+                    // 整次调用超时是 OkHttp 的 InterruptedIOException("timeout")：必须按 TIMEOUT + 可重试归类，否则结束核验一次超时就不重试、
+                    // 也不走“核验不可用→已返回待复核”，而是把已交付的子 Agent 判成失败（2026-12-01 办公室实测那条的根因）
+                    assertEquals(LlmException.Type.TIMEOUT,expected.type);assertTrue(expected.retryable);
+                }});
             assertNotNull(server.takeRequest(2,TimeUnit.SECONDS));
             server.enqueue(new MockResponse().setHeader("Content-Type","text/event-stream").setBodyDelay(300,TimeUnit.MILLISECONDS)
                     .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"正常执行\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));

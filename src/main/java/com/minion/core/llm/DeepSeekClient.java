@@ -780,7 +780,13 @@ public class DeepSeekClient implements LlmClient {
             Usage usage=metric.resolve(request,text);metric.finish=finish;
             return new StopReviewResponse(text,usage);
         } catch(IOException e) {
-            LlmException failure=new LlmException(isTimeout(e)?LlmException.Type.TIMEOUT:LlmException.Type.NETWORK,"结束核验请求失败: "+e.getMessage(),false);
+            // OkHttp 的整次调用超时是 InterruptedIOException("timeout")，不是 SocketTimeoutException（quickComplete 早已为此修过）：
+            // 以前这里把它判成 NETWORK + 不可重试，结束核验一次 30 秒整超时就既不重试、也不走“核验不可用→已返回待复核”，
+            // 而是把已经交付的子 Agent 判成“需主Agent处理”——正是 2026-12-01 办公室实测那条的根因（2026-12-02 审查补齐）。
+            // 连接被重置 / 提前 EOF 同样是请求层的瞬时故障，核验是只读的，允许重试。
+            boolean timedOut=isTimeout(e)||e instanceof java.io.InterruptedIOException;
+            boolean transientIo=timedOut||e instanceof java.net.SocketException||e instanceof java.io.EOFException;
+            LlmException failure=new LlmException(timedOut?LlmException.Type.TIMEOUT:LlmException.Type.NETWORK,"结束核验请求失败: "+e.getMessage(),transientIo);
             metric.failure=LlmRecovery.classify(failure);metric.recovery=LlmRecovery.action(failure);throw failure;
         } catch(LlmException e) {metric.failure=LlmRecovery.classify(e);metric.recovery=LlmRecovery.action(e);throw e;}
         catch(RuntimeException e){metric.failure=LlmRecovery.Category.FORMAT;throw new LlmRecovery.Failure(

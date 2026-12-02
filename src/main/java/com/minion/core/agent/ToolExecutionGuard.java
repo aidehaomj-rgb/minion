@@ -105,7 +105,7 @@ public final class ToolExecutionGuard {
             return Arrays.asList("network","console","page").contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
         if("Process".equals(name)&&args.has("action"))
             return Arrays.asList("list","status","output","wait").contains(args.get("action").getAsString());
-        if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex","LSP","Sleep","TaskOutput").contains(name)) return true;
+        if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex","LSP","Sleep","TaskOutput","StructuredOutput").contains(name)) return true;   // StructuredOutput 只输出结果，不该拿主目录写锁
         if("RuntimeJobs".equals(name)&&args.has("action"))return Arrays.asList("list","inspect","reconcile").contains(args.get("action").getAsString());
         if("Bash".equals(name)&&args.has("command")&&!args.get("command").isJsonNull())
             return BashTool.provablyReadOnly(args.get("command").getAsString());

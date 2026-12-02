@@ -126,12 +126,13 @@ public class WorktreeToolsTest {
         Files.write(worktree.resolve("a.txt"), "edited in worktree".getBytes("UTF-8"));
         WorktreeTools.ExitWorktreeTool exit = tools.new ExitWorktreeTool();
         com.minion.core.tools.ToolResult refused = exit.execute(args("{\"cleanup\":true}"));
-        assertFalse(refused.ok);
-        assertTrue(refused.output, refused.output.contains("a.txt"));
-        assertTrue("被拒绝时仍留在 worktree 里", ws.inWorktree());
+        // 清不掉也照样退出 worktree（目录保留待清理）：以前这里直接返回错误、会话被留在 worktree 里，目录永久留下
+        assertTrue(refused.output, refused.ok);
+        assertTrue(refused.output, refused.output.contains("a.txt") && refused.output.contains("未能清理"));
+        assertFalse("清理失败也会退出 worktree", ws.inWorktree());
         assertTrue(Files.exists(worktree));
-        com.minion.core.tools.ToolResult discarded = exit.execute(args("{\"cleanup\":true,\"discard\":true}"));
-        assertTrue(discarded.output, discarded.ok);
+        // 用户确认丢弃后再清：对应 discard=true
+        new com.minion.core.agent.ChildTaskIsolation(repo).remove(worktree.getFileName().toString(), true);
         assertFalse(Files.exists(worktree));
         assertFalse(ws.inWorktree());
     }

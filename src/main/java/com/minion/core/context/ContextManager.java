@@ -387,6 +387,16 @@ public class ContextManager {
         }
         List<Message> out = new ArrayList<Message>(messages.size());
         Set<String> droppedControlCalls = new HashSet<String>();
+        // 协调结果必须让模型看到（child_status / child_wait / child_review 的逐条状态、attempt、报错）：
+        // 以前控制类结果整段不进请求，模型只能从任务状态渲染里看到每条结果前后约 350 字的片段，多条子任务时
+        // 谁失败、第几次尝试、为什么被拒都看不见（2026-12-02 五路审查确认）。只保留最近 2 次 AgentControl 的调用与结果，
+        // 更早的与其它内部控制（TodoWrite / Context / Skill）照旧不进请求——它们的状态已由任务状态渲染表达。
+        Set<String> recentCoordination = new HashSet<String>();
+        for (int i = messages.size() - 1; i >= 0 && recentCoordination.size() < 2; i--) {
+            Message m = messages.get(i);
+            if (m.role == Message.Role.TOOL && coordinationControl(m.name) && m.toolCallId != null)
+                recentCoordination.add(m.toolCallId);
+        }
         java.util.Map<String,Integer> lastToolOutput=new java.util.HashMap<String,Integer>();
         for(int i=0;i<messages.size();i++) {
             Message m=messages.get(i);
@@ -398,7 +408,8 @@ public class ContextManager {
             if (src.role == Message.Role.TOOL && src.toolCallId != null
                     && droppedControlCalls.contains(src.toolCallId)) continue;
             if (src.role == Message.Role.TOOL && internalControl(src.name)
-                    && !preserved.contains(src.name.toLowerCase(java.util.Locale.ROOT))) continue;
+                    && !preserved.contains(src.name.toLowerCase(java.util.Locale.ROOT))
+                    && !recentCoordination.contains(src.toolCallId)) continue;
             if (SkillResidency.isSkill(src) || SkillResidency.isReference(src)) {
                 if (skills.resident.contains(i)) { /* body remains within the shared count/character budget */ }
                 else if (skills.references.contains(i)) { out.add(copyMessage(SkillResidency.reference(src))); continue; }
@@ -446,7 +457,8 @@ public class ContextManager {
                 List<com.minion.core.llm.ToolCall> calls = new ArrayList<com.minion.core.llm.ToolCall>();
                 for (com.minion.core.llm.ToolCall srcCall : m.toolCalls) {
                     if (internalControl(srcCall.name)
-                            && !preserved.contains(srcCall.name.toLowerCase(java.util.Locale.ROOT))) {
+                            && !preserved.contains(srcCall.name.toLowerCase(java.util.Locale.ROOT))
+                            && !recentCoordination.contains(srcCall.id)) {
                         if (srcCall.id != null) droppedControlCalls.add(srcCall.id);
                         continue;
                     }
@@ -520,6 +532,11 @@ public class ContextManager {
         return normalized.equals("agentcontrol") || normalized.equals("todowrite")
                 || normalized.equals("discovertools") || normalized.equals("context")
                 || normalized.equals("skill");
+    }
+
+    /** 子任务协调的控制面（child_status / child_wait / child_review / child_cancel / child_retry …）：结果必须回给模型 */
+    private static boolean coordinationControl(String name) {
+        return name != null && "agentcontrol".equals(name.toLowerCase(java.util.Locale.ROOT));
     }
 
     private static boolean visible(String text) {

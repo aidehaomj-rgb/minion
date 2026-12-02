@@ -33,6 +33,9 @@ public final class AgentToolPolicy {
     public boolean readOnly() { return readOnly; }
     public String isolatedOutput(){return isolatedOutput;}
     public boolean worktreeCommands(){return worktreeCommands;}
+    /** 主目录（worktree 子任务的 Bash 不许带着回到主目录的路径执行）；由 AgentLoop 在创建子 Agent 时设置 */
+    private String mainRoot;
+    public void setMainRoot(String root){mainRoot=root;}
     public boolean visible(String name) {
         String n=name.toLowerCase(Locale.ROOT);
         if(BLOCKED.contains(n)) return false;
@@ -44,7 +47,14 @@ public final class AgentToolPolicy {
     public boolean permits(String name, JsonObject args) {
         if(!visible(name)) return false;
         // worktree 自测工具的参数逐项核对（联网 / 装包 / 改系统 / git 写操作 / 后台进程在这里就拒绝，说明比权限门禁更具体）
-        if(worktreeCommands&&WorktreeCommandPolicy.isSelfCheckTool(name))return WorktreeCommandPolicy.permits(name,args);
+        if(worktreeCommands&&WorktreeCommandPolicy.isSelfCheckTool(name))return WorktreeCommandPolicy.permits(name,args,isolatedOutput,mainRoot);
+        // 只读 / 隔离的子任务：带导出路径的“只读”动作（如 Document gd_view + exportPath）也会写文件，导出只能落在自己的隔离目录里
+        if((readOnly||isolatedOutput!=null)&&args!=null&&args.has("exportPath")&&!args.get("exportPath").isJsonNull()){
+            if(readOnly||isolatedOutput==null)return false;
+            try{java.nio.file.Path dest=java.nio.file.Paths.get(args.get("exportPath").getAsString());
+                if(!dest.isAbsolute()||!com.minion.core.tools.PathsGuard.inside(isolatedOutput,dest))return false;
+            }catch(Exception invalid){return false;}
+        }
         if("Files".equalsIgnoreCase(name)&&(readOnly||isolatedOutput!=null))return ToolExecutionGuard.readOnly("Files",args);
         if("ArtifactVerification".equalsIgnoreCase(name)&&(readOnly||isolatedOutput!=null))return ToolExecutionGuard.readOnly("ArtifactVerification",args);
         if("Git".equalsIgnoreCase(name)&&readOnly)return ToolExecutionGuard.readOnly("Git",args);

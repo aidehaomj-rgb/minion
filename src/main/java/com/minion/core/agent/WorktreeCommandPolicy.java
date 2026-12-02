@@ -77,6 +77,50 @@ public final class WorktreeCommandPolicy {
         return "lsp".equals(tool);
     }
 
+    /** 同上，但知道主目录在哪：worktree 子任务的 Bash 不能带着“回到主目录”的路径执行（见 {@link #touchesMainDirectory}） */
+    public static boolean permits(String name, JsonObject args, String worktreeRoot, String mainRoot) {
+        if (worktreeRoot == null || mainRoot == null) return permits(name, args);
+        String tool = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        if (!"bash".equals(tool)) return permits(name, args);
+        if (flag(args, "run_in_background") || flag(args, "sandbox")) return false;
+        String command = args != null && args.has("command") && !args.get("command").isJsonNull()
+                ? args.get("command").getAsString() : null;
+        return commandAllowed(command) && !touchesMainDirectory(command, worktreeRoot, mainRoot);
+    }
+
+    /**
+     * 字面检查：命令里每个像路径的词（绝对路径、以 .. 开头的相对路径）解析后落在主目录内、又在 worktree 之外，就判为会碰主目录。
+     * 本机没有 OS 沙箱，做不到“防”；至少把最常见的误操作挡在执行前——cd ../../.. && mvn clean package、
+     * sed -i … D:/proj/src/Main.java、> D:/proj/out.txt：它们以前不弹确认就执行，改动落在主目录（别的子任务的范围、用户未提交的文件）。
+     */
+    static boolean touchesMainDirectory(String command, String worktreeRoot, String mainRoot) {
+        if (command == null || command.trim().isEmpty()) return false;
+        try {
+            String worktree = java.nio.file.Paths.get(worktreeRoot).toAbsolutePath().normalize().toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+            String main = java.nio.file.Paths.get(mainRoot).toAbsolutePath().normalize().toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+            if (worktree.equals(main)) return false;
+            for (String sub : BashCommandSplitter.split(command).subCommands) {
+                List<String> tokens = tokenize(sub);
+                if (tokens == null) return true;                        // 引号不配对等解析不了的情况：按会碰主目录处理
+                for (String token : tokens) {
+                    if (token.isEmpty() || token.startsWith("-")) continue;
+                    String candidate = token.replace('\\', '/');
+                    java.nio.file.Path resolved;
+                    if (candidate.length() > 2 && candidate.charAt(1) == ':' && candidate.charAt(2) == '/') {
+                        resolved = java.nio.file.Paths.get(candidate).toAbsolutePath().normalize();   // 绝对路径
+                    } else if (candidate.equals("..") || candidate.startsWith("../")) {
+                        resolved = java.nio.file.Paths.get(worktree).resolve(candidate).normalize();  // 相对 worktree 的 .. ：看它爬到哪里
+                    } else continue;
+                    String resolvedText = resolved.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+                    if (resolvedText.equals(main) || resolvedText.startsWith(main + "/")) {
+                        if (!(resolvedText.equals(worktree) || resolvedText.startsWith(worktree + "/"))) return true;
+                    }
+                }
+            }
+            return false;
+        } catch (Exception unparsable) { return true; }
+    }
+
     /** worktree 内可以执行的命令：不能被分析器判为告警类，且每一段里的 git 都只能是只读子命令 */
     public static boolean commandAllowed(String command) {
         if (command == null || command.trim().isEmpty()) return false;

@@ -113,8 +113,14 @@ public final class WorktreeTools {
                 try {
                     new com.minion.core.agent.ChildTaskIsolation(Paths.get(workspace.workDir())).remove(name, discard);
                 } catch (Exception failed) {
-                    return ToolResult.errorWithoutSideEffects(
-                            "worktree 未清理: " + failed.getMessage());
+                    // 清不掉（Windows 上 target/ 被 IDE 或另一个 JVM 占用是常态）也照样退出 worktree：目录保留待清理。
+                    // 以前这里直接返回，会话被留在 worktree 里、目录永久留下（Claude Code 删除失败同样只记日志、照常收尾）
+                    active = null;
+                    Path backOnFailure = workspace.exitWorktree();
+                    if (confirm != null) confirm.setSessionWorktreeRoot(null);
+                    if (scope != null) scope.accept(null);
+                    return ToolResult.success("已退出 worktree。当前目录回到: " + backOnFailure
+                            + "；worktree 目录未能清理（保留待清理，可稍后 EnterWorktree 后再 ExitWorktree cleanup=true）: " + failed.getMessage());
                 }
             }
             active = null;

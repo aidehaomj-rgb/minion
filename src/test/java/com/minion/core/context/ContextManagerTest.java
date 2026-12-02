@@ -138,10 +138,26 @@ public class ContextManagerTest {
                 Message.user("检查文件"),
                 controlCall,Message.toolResult("control-1","AgentControl","ok"),
                 activeCall,Message.toolResult("read-1","Read","content")));
-        assertEquals(3,prepared.size());
-        assertEquals("Read",prepared.get(1).toolCalls.get(0).name);
-        assertEquals("Read",prepared.get(2).name);
-        assertTrue(prepared.stream().noneMatch(m->"AgentControl".equals(m.name)));
+        // 协调结果（AgentControl）最近 2 次保留：模型必须看得到 child_status / child_wait 的真实返回（2026-12-02）
+        assertEquals(5,prepared.size());
+        assertEquals("AgentControl",prepared.get(1).toolCalls.get(0).name);
+        assertEquals("AgentControl",prepared.get(2).name);
+        assertEquals("Read",prepared.get(3).toolCalls.get(0).name);
+        assertEquals("Read",prepared.get(4).name);
+    }
+    /** 其它内部控制（TodoWrite / Context / Skill）照旧不进请求；AgentControl 只留最近 2 次 */
+    @Test public void requestProjectionKeepsOnlyTheLatestTwoCoordinationResultsAndHidesOtherControls() {
+        ContextManager cm=new ContextManager(1000000,0.9,12,new FakeLlmClient(),0);
+        List<Message> history=new ArrayList<Message>();history.add(Message.user("检查文件"));
+        String[] names={"AgentControl","TodoWrite","AgentControl","AgentControl","Context"};
+        for(int i=0;i<names.length;i++){
+            ToolCall call=new ToolCall();call.id="c"+i;call.name=names[i];call.type="function";call.arguments="{}";
+            Message assistant=Message.assistant(null);assistant.toolCalls=new ArrayList<ToolCall>();assistant.toolCalls.add(call);
+            history.add(assistant);history.add(Message.toolResult("c"+i,names[i],"r"+i));
+        }
+        List<Message> prepared=cm.prepareForRequest(history);
+        StringBuilder seen=new StringBuilder();for(Message m:prepared)if(m.role==Message.Role.TOOL)seen.append(m.content).append(',');
+        assertEquals("r2,r3,",seen.toString());   // 第 0 次 AgentControl 与 TodoWrite / Context 都不进请求
     }
 
     @Test public void requestProjectionBoundsLargeCurrentToolOutput() {
