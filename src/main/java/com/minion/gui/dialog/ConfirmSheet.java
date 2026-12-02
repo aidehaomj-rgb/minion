@@ -12,6 +12,8 @@ import javafx.event.ActionEvent;
 import javafx.event.EventHandler;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
+import javafx.scene.Parent;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -27,6 +29,8 @@ import javafx.scene.layout.VBox;
 import javafx.util.Duration;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Queue;
 import java.util.function.Consumer;
 
@@ -206,11 +210,48 @@ public class ConfirmSheet {
             if (e.getCode() == KeyCode.ESCAPE) {
                 e.consume();
                 finish(ConfirmUi.Decision.REJECT);
-            } else if (e.getCode() != KeyCode.ENTER) {
+            } else if (e.getCode() == KeyCode.TAB) {
+                // 焦点只在卡片内循环，不逃到侧栏
+                e.consume();
+                moveFocusWithinCard(e.isShiftDown() ? -1 : 1);
+            } else if (blocksKey(e.getCode(), insideCard(e.getTarget()))) {
+                // 卡片里的输入框（“允许并写规则”的建议规则可编辑）照常接收按键；以前这里一律拦截，那个输入框打不了字
                 e.consume();
             }
         }
     };
+
+    /** 这张卡片的键盘规则：Esc 拒绝、Tab 在卡片内循环、Enter 交给默认按钮；卡片里的输入控件照常打字，卡片外的按键拦掉 */
+    static boolean blocksKey(javafx.scene.input.KeyCode code, boolean insideCard) {
+        if (code == KeyCode.ESCAPE || code == KeyCode.TAB || code == KeyCode.ENTER) return false;   // 这三个另行处理
+        return !insideCard;
+    }
+
+    private static boolean insideCard(Object target) {
+        for (Node n = target instanceof Node ? (Node) target : null; n != null; n = n.getParent())
+            if (n == currentCard) return true;
+        return false;
+    }
+
+    /** 把焦点移到卡片里下一个（或上一个）可聚焦控件；卡片外或找不到焦点时回到第一个 */
+    private static void moveFocusWithinCard(int step) {
+        VBox card = currentCard;
+        if (card == null || card.getScene() == null) return;
+        List<Node> focusable = new ArrayList<Node>();
+        collectFocusable(card, focusable);
+        if (focusable.isEmpty()) return;
+        Node owner = card.getScene().getFocusOwner();
+        int index = focusable.indexOf(owner);
+        int next = index < 0 ? 0 : Math.floorMod(index + step, focusable.size());
+        focusable.get(next).requestFocus();
+    }
+
+    private static void collectFocusable(Parent parent, List<Node> out) {
+        for (Node child : parent.getChildrenUnmodifiable()) {
+            if (child.isFocusTraversable() && !child.isDisabled() && child.isVisible()) out.add(child);
+            if (child instanceof Parent) collectFocusable((Parent) child, out);
+        }
+    }
 
     private static void display(String message, final Consumer<ConfirmUi.Decision> callback) {
         showing = true;

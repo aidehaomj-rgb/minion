@@ -245,6 +245,9 @@ public class SessionManagerTest {
 
     @Test public void writingBeforeRoundBoundaryRetainsMutationProofForNextSegment() throws Exception {
         Path jar=tmp.newFolder("auto-resume-write-jar").toPath();
+        // 这个夹具的默认工作区就是进程当前目录：上一次运行留下的 result.txt 会让“新建文件”变成“覆盖已有文件”，
+        // read.ccSemantics 默认开启后覆盖须先 Read，用例就失败了。前后都清掉
+        Path leftover=java.nio.file.Paths.get("result.txt");Files.deleteIfExists(leftover);
         SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
         try {
             SessionHandle h=m.createSession("写入续接");FakeLlmClient llm=m.created.get(0);h.loop.roundLimit=1;
@@ -253,13 +256,16 @@ public class SessionManagerTest {
             llm.addTurnWithTools(java.util.Collections.singletonList(write),null);
             llm.stopKind="task";llm.addTurn("result.txt 已生成并交付。");
             m.send(h,"生成result.txt文件");h.pool.submit(()->{}).get(10,TimeUnit.SECONDS);
-            assertEquals(2,llm.requests.size());assertTrue(h.loop.lastTurnSucceeded());
+            assertEquals("requests="+llm.requests.size()+" messages="+h.session.messages.size(),2,llm.requests.size());
+            assertTrue("status="+h.session.taskState.status+" evidence="+h.session.taskState.evidence.size()
+                    +" tools="+h.session.messages.stream().filter(x->x.role==Message.Role.TOOL).map(x->String.valueOf(x.content)).limit(3).collect(java.util.stream.Collectors.joining(" | ")),
+                    h.loop.lastTurnSucceeded());
             assertEquals("completed",h.session.taskState.status);
             assertEquals(Boolean.TRUE,h.session.taskState.evidence.get(0).mutation);
             Session saved=new SessionStore(WorkspaceManager.sessionDirFor(jar,h.workspaceName)).load(h.id);
             assertEquals(Boolean.TRUE,saved.taskState.evidence.get(0).mutation);
             assertTrue(Files.isRegularFile(h.loop.workspace().cwd().resolve("result.txt")));
-        } finally {m.shutdown();}
+        } finally {m.shutdown();Files.deleteIfExists(leftover);}
     }
 
     @Test public void stagedGuidanceRunsAsNextTaskWithImages() throws Exception {

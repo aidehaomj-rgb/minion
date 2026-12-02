@@ -24,15 +24,18 @@ public class AcceptanceBaselineTest {
         // replica 行为开关（默认 false）
         assertFalse(config.hooksEnabled());
         assertFalse(config.microcompactEnabled());
-        assertFalse(config.toolSearchEnabled());
-        assertFalse(config.instructionsEnabled());
+        // 2026-12-02 用户决定毕业为默认开启（对办公有用、风险低）；省 token 的几项保持关闭
+        assertTrue(config.toolSearchEnabled());
+        assertTrue(config.instructionsEnabled());
+        assertTrue(config.readCcSemantics());
+        assertTrue(config.memoryDreamEnabled());
         assertFalse(config.teamEnabled());
         assertFalse(config.toolsMonitorEnabled());
         assertFalse(config.bashSnapshotEnabled());
         assertFalse(config.compactSessionMemoryEnabled());
         assertFalse(config.toolSummaryEnabled());
         assertFalse(config.autocompactFormula());
-        assertFalse(config.toolsParallelMetadataDriven());
+        assertTrue(config.toolsParallelMetadataDriven());
         assertFalse(config.toolsWebfetchIntranetEnabled());
         // 7 个安全修复例外（默认 on）
         assertTrue(config.permissionEngineV2());

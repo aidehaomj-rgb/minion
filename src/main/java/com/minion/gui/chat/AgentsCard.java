@@ -313,12 +313,27 @@ final class AgentsCard extends VBox implements BlockView {
         return out.toString();
     }
 
+    /** 每秒刷新时要不要跟着拉到底：只有本来就停在底部、且没有选中文字时才跟随 */
+    static boolean followsOutput(boolean atBottom, boolean nothingSelected) {
+        return atBottom && nothingSelected;
+    }
+
     private void refreshDetails() {
         if (details == null || detailsCell == null || !details.isShowing()) return;
         TaskState.Child state = child(detailsCell.id);
-        detailsText.setText(detailText(detailsCell, state == null ? null : state.mode,
-                state == null ? 0 : state.contextTokens, state == null ? null : state.steers));
-        detailsText.setScrollTop(Double.MAX_VALUE);
+        String next = detailText(detailsCell, state == null ? null : state.mode,
+                state == null ? 0 : state.contextTokens, state == null ? null : state.steers);
+        // 每秒刷新时：用户正在往上翻或选中了文字，就不再强行拉到底（以前每秒 setScrollTop(MAX)，运行期间没法看前面的输出）
+        double height = detailsText.getHeight();
+        javafx.scene.Node contentNode = detailsText.lookup(".content");
+        double content = contentNode instanceof javafx.scene.layout.Region
+                ? ((javafx.scene.layout.Region) contentNode).getHeight() : 0;
+        boolean atBottom = height <= 0 || content <= 0 || content - detailsText.getScrollTop() - height < 48;
+        boolean follow = followsOutput(atBottom, detailsText.getSelection().getLength() == 0);
+        double previousTop = detailsText.getScrollTop();
+        if (!next.equals(detailsText.getText())) detailsText.setText(next);
+        if (follow) detailsText.setScrollTop(Double.MAX_VALUE);
+        else detailsText.setScrollTop(previousTop);
         boolean running = detailsCell.running;
         stopButton.setVisible(running);
         stopButton.setManaged(running);

@@ -188,7 +188,7 @@ public class Config {
      * 整文件哈希冲突校验。默认 false 完整保留 V68（14.3 开关表）。读状态登记本身
      * 无条件（纯簿记不影响行为），仅消费侧受此开关控制。
      */
-    public boolean readCcSemantics() { return Boolean.parseBoolean(get("read.ccSemantics", "false")); }
+    public boolean readCcSemantics() { return Boolean.parseBoolean(get("read.ccSemantics", "true")); }
 
     /**
      * v2.4 §4.6 SecretStore 加固（默认 true，0.3 明示安全修复例外）：随机主密钥 + DPAPI/PBKDF2
@@ -241,7 +241,7 @@ public class Config {
      * v2.4 §2.2 元数据驱动并行（tools.parallel.metadataDriven 默认 false=沿用按名判定；
      * replica-offline 开启）。批大小上限 tools.maxConcurrency 仅新调度器生效（replica 默认 2）。
      */
-    public boolean toolsParallelMetadataDriven() { return Boolean.parseBoolean(get("tools.parallel.metadataDriven", "false")); }
+    public boolean toolsParallelMetadataDriven() { return Boolean.parseBoolean(get("tools.parallel.metadataDriven", "true")); }
 
     /** v2.4 §5.1 microcompact（默认 false=legacy；replica-offline 开启）；闲置阈值分钟数可配 */
     public boolean microcompactEnabled() { return Boolean.parseBoolean(get("microcompact.enabled", "false")); }
@@ -255,7 +255,7 @@ public class Config {
     public boolean compactRestoreEnabled() { return Boolean.parseBoolean(get("compact.restore.enabled", "true")); }
 
     /** v2.5: layered MINION.md discovery is enabled by default; --bare still disables it. */
-    public boolean instructionsEnabled() { return Boolean.parseBoolean(get("instructions.enabled", "false")); }
+    public boolean instructionsEnabled() { return Boolean.parseBoolean(get("instructions.enabled", "true")); }
 
     public int childRoundLimit() {
         try { return Math.max(1,Math.min(1000,Integer.parseInt(get("agent.child.roundLimit","100").trim()))); }
@@ -273,7 +273,7 @@ public class Config {
     }
 
     /** v2.4 §5.4 ToolSearch 延迟加载（默认 false 保守起步；验证 token 节省 ≥40% 后改默认 true） */
-    public boolean toolSearchEnabled() { return Boolean.parseBoolean(get("toolsearch.enabled", "false")); }
+    public boolean toolSearchEnabled() { return Boolean.parseBoolean(get("toolsearch.enabled", "true")); }
 
     /** v2.4 §8.2/§8.3 团队（team.enabled 默认 false；replica-offline 开启时注册 Team 工具） */
     public boolean teamEnabled() { return Boolean.parseBoolean(get("team.enabled", "false")); }
@@ -305,7 +305,7 @@ public class Config {
     public boolean toolsMonitorEnabled() { return Boolean.parseBoolean(get("tools.monitor.enabled", "false")); }
 
     /** v2.4 §6.2 autoDream 空闲整理（memory.dream.enabled 默认 false 保守起步） */
-    public boolean memoryDreamEnabled() { return Boolean.parseBoolean(get("memory.dream.enabled", "false")); }
+    public boolean memoryDreamEnabled() { return Boolean.parseBoolean(get("memory.dream.enabled", "true")); }
 
     public int memoryDreamMinHours() { return (int) longOf("memory.dream.minHours", 24); }
 

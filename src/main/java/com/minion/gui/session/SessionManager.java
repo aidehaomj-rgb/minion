@@ -158,6 +158,7 @@ public class SessionManager {
     private final java.util.Map<String, com.minion.core.tools.dev.ProcessTool> processBySession =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.tools.dev.ProcessTool>();
     private final java.util.Map<SessionHandle,com.minion.core.agent.LocalJobs> localJobs=new java.util.concurrent.ConcurrentHashMap<SessionHandle,com.minion.core.agent.LocalJobs>();
+    private final java.util.Map<String,com.minion.core.agent.LocalJobs> ledgersBySession=new java.util.concurrent.ConcurrentHashMap<String,com.minion.core.agent.LocalJobs>();
     private final java.util.Map<String,String> localJobErrors=new java.util.concurrent.ConcurrentHashMap<String,String>();
     private final java.util.concurrent.ScheduledExecutorService jobClock=java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"minion-local-jobs");t.setDaemon(true);return t;});
     /** 会话线程/MCP 连接线程/jobClock 线程都会触发 notify*；写少读多，用 COW 防遍历-注册竞态 */
@@ -296,9 +297,19 @@ public class SessionManager {
             }
         }
         com.minion.core.agent.LocalJobs existing=localJobs.get(h);if(existing!=null)return existing;
-        com.minion.core.agent.LocalJobs fresh=new com.minion.core.agent.LocalJobs(ctx.workspace,
-                root.resolve(".minion").resolve("reliability").resolve(h.id));
+        com.minion.core.agent.LocalJobs fresh=ledgerFor(h.id,ctx.workspace);
         com.minion.core.agent.LocalJobs prior=localJobs.putIfAbsent(h,fresh);localJobErrors.remove(h.id);return prior==null?fresh:prior;
+    }
+
+    /** 按会话 ID 共享的同一份计划任务账本。CronTool（Agent 建任务）和上面的调度器（按时触发）必须拿同一个实例：
+     *  账本只在构造时读一次文件、之后全在内存里，以前各 new 一个，Agent 建的任务调度器看不见，重启前不会触发，
+     *  调度器下一次保存还会用旧的内存列表把它覆盖掉（2026-12-02 审查） */
+    private com.minion.core.agent.LocalJobs ledgerFor(String sessionId,Workspace ws)throws java.io.IOException{
+        com.minion.core.agent.LocalJobs existing=ledgersBySession.get(sessionId);if(existing!=null)return existing;
+        com.minion.core.agent.LocalJobs fresh=new com.minion.core.agent.LocalJobs(ws,
+                Paths.get(ws.workDir()).resolve(".minion").resolve("reliability").resolve(sessionId));
+        com.minion.core.agent.LocalJobs prior=ledgersBySession.putIfAbsent(sessionId,fresh);
+        return prior==null?fresh:prior;
     }
     private void reportJobError(SessionHandle h,Exception e){
         String message=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();
@@ -806,9 +817,7 @@ public class SessionManager {
         }
         // §Cron 定时任务登记面：同一 LocalJobs 账本（唯一真源；新任务默认不启用，用户工作台门控）
         try {
-            registry.register(new com.minion.core.tools.CronTool(
-                    new com.minion.core.agent.LocalJobs(workspace, Paths.get(workspace.workDir())
-                            .resolve(".minion").resolve("reliability").resolve(sessionId))));
+            registry.register(new com.minion.core.tools.CronTool(ledgerFor(sessionId,workspace)));
         } catch (Exception jobsLedgerUnavailable) {
             com.minion.core.diagnostics.DiagnosticLog.warn("jobs",
                     "Cron 工具未注册（账本不可用）: " + jobsLedgerUnavailable.getMessage());
@@ -1550,8 +1559,10 @@ public class SessionManager {
         java.util.Set<String> keys = config.keysWithPrefix("cost.price.");
         java.util.Set<String> models = new java.util.LinkedHashSet<String>();
         for (String k : keys) {
-            String[] parts = k.split("\\.");
-            if (parts.length == 4) models.add(parts[2]);
+            // 键形如 cost.price.<模型名>.input；模型名本身可以带点（qwen3.5-plus、gpt-4.1），以前按 4 段切分就把它们丢了
+            String rest = k.substring("cost.price.".length());
+            int dot = rest.lastIndexOf('.');
+            if (dot > 0) models.add(rest.substring(0, dot));
         }
         for (String model : models) {
             tracker.setPrice(model, new com.minion.core.llm.CostTracker.Price(

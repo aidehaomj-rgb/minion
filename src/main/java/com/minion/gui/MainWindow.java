@@ -739,7 +739,10 @@ public class MainWindow {
                 if (projectSidebar != null) projectSidebar.showNewConversationMenu();
                 return;
             }
-            if (action != null) {
+            // 只吞主窗口真的处理的动作。以前凡是注册表认得的组合键一律 consume：Ctrl+Z 撤销、Ctrl+Shift+C 复制、
+            // Ctrl+Home/End 滚动被吞掉却什么也不做（输入框无法撤销）；Esc（注册为 interrupt）也在这一步被吞，
+            // 输入框里“Esc 终止当前运行”和下面的双击 Esc 回退都收不到（2026-12-02 审查）
+            if (handlesRegisteredAction(action)) {
                 SessionHandle h = manager.currentSession();
                 if (h == null) return;
                 // 查找框里 Shift+Tab 是普通的焦点移动，不能顺手改写全局权限（那还会落盘）
@@ -1598,6 +1601,12 @@ public class MainWindow {
         if(path!=null&&!path.trim().isEmpty()){
             if(updated)artifactPreview.openUpdated(path);else artifactPreview.open(path);
         }
+    }
+
+    /** 主窗口的快捷键分发真正处理的动作；其它注册过的组合键（撤销 / 复制 / 滚动 / Esc 中断）留给获得焦点的控件 */
+    static boolean handlesRegisteredAction(String action) {
+        return action != null && java.util.Arrays.asList("task_panel", "background_panel", "transcript_toggle",
+                "thinking_toggle", "permission_mode_cycle", "model_select", "history_search").contains(action);
     }
 
     private void closeArtifactPreview() {

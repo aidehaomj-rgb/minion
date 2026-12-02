@@ -28,7 +28,17 @@ public class ConfigTest {
     public void load_createsExternalFileWithDefaults() throws IOException {
         Config c = Config.load(tmp.getRoot().toPath(), TEST_DEFAULTS);
         assertFalse(c.confirmSkip());
-        assertFalse("instructions.enabled 默认保持关闭",c.instructionsEnabled());
+        // 2026-12-02 用户决定毕业为默认开启：项目规则文件、工具按需加载、并行调度、读文件语义、记忆整理。
+        // 省 token 的四项（microcompact / autocompact.formula / toolResults.budget / compact.sessionMemory）内网用不上，保持关闭
+        assertTrue("instructions.enabled 默认开启",c.instructionsEnabled());
+        assertTrue(c.toolSearchEnabled());
+        assertTrue(c.toolsParallelMetadataDriven());
+        assertTrue(c.readCcSemantics());
+        assertTrue(c.memoryDreamEnabled());
+        assertFalse("省 token 的优化在内网没必要，保持默认关闭",c.microcompactEnabled());
+        assertFalse(c.autocompactFormula());
+        assertFalse(c.toolResultsBudgetEnabled());
+        assertFalse(c.compactSessionMemoryEnabled());
         assertEquals(100,c.childRoundLimit());
         assertEquals(2,c.childMaxEmptyRounds());
         assertTrue(c.episodeMemoryEnabled());
