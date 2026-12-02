@@ -54,10 +54,8 @@ public final class RewindSelector {
         execute.getStyleClass().add("btn-approve");
         execute.setDefaultButton(true);
         execute.setOnAction(e -> {
-            if(handle.deleted||handle.session==null||handle.running||manager.currentSession()!=handle){
-                result.setText("当前会话已切换或正在运行，请重新打开回退选择器");
-                return;
-            }
+            String refused = refusal(manager, handle);
+            if (refused != null) { result.setText(refused); return; }
             String id=ids[0];
             if (id==null) { result.setText("先选择一个回退点"); return; }
             String selected=((RadioButton)modes.getSelectedToggle()).getUserData().toString();
@@ -81,6 +79,13 @@ public final class RewindSelector {
         scene.getStylesheets().addAll(Theme.STYLESHEET, Theme.WORKBENCH);
         stage.setScene(scene);
         stage.show();
+    }
+
+    /** 点“回退”前复核：选择器开着期间会话可能被删、切走或开始运行。返回不能执行的原因，可执行返回 null */
+    static String refusal(SessionManager manager, SessionHandle handle) {
+        if (handle.deleted || handle.session == null || handle.running || manager.currentSession() != handle)
+            return "当前会话已切换或正在运行，请重新打开回退选择器";
+        return null;
     }
 
     private static RadioButton mode(String label,String value,ToggleGroup group,boolean selected){

@@ -17,7 +17,10 @@ public class Config {
     public static final String EXTERNAL_FILE_NAME = "config.properties";
     private static final String DEFAULT_RESOURCE = "/config.properties";
 
-    private final Map<String, String> props = new HashMap<String, String>();
+    /** 并发容器：界面线程与工具线程都会读写（get 无锁）；写回文件由 fileLock 串行化 */
+    private final Map<String, String> props = new java.util.concurrent.ConcurrentHashMap<String, String>();
+    /** 串行化 set/appendWhitelist 的“读文件→改行→写回”：以前两个线程各改一个键再整份写回，先写的键被丢掉 */
+    private final Object fileLock = new Object();
     /** classpath 默认值快照（不含外部文件覆盖）：FeatureFlags 来源追溯用（§13.1） */
     private final Map<String, String> resourceDefaults = new HashMap<String, String>();
     private final Path externalFile;
@@ -185,7 +188,7 @@ public class Config {
      * 整文件哈希冲突校验。默认 false 完整保留 V68（14.3 开关表）。读状态登记本身
      * 无条件（纯簿记不影响行为），仅消费侧受此开关控制。
      */
-    public boolean readCcSemantics() { return Boolean.parseBoolean(get("read.ccSemantics", "false")); }
+    public boolean readCcSemantics() { return Boolean.parseBoolean(get("read.ccSemantics", "true")); }
 
     /**
      * v2.4 §4.6 SecretStore 加固（默认 true，0.3 明示安全修复例外）：随机主密钥 + DPAPI/PBKDF2
@@ -238,7 +241,7 @@ public class Config {
      * v2.4 §2.2 元数据驱动并行（tools.parallel.metadataDriven 默认 false=沿用按名判定；
      * replica-offline 开启）。批大小上限 tools.maxConcurrency 仅新调度器生效（replica 默认 2）。
      */
-    public boolean toolsParallelMetadataDriven() { return Boolean.parseBoolean(get("tools.parallel.metadataDriven", "false")); }
+    public boolean toolsParallelMetadataDriven() { return Boolean.parseBoolean(get("tools.parallel.metadataDriven", "true")); }
 
     /** v2.4 §5.1 microcompact（默认 false=legacy；replica-offline 开启）；闲置阈值分钟数可配 */
     public boolean microcompactEnabled() { return Boolean.parseBoolean(get("microcompact.enabled", "false")); }
@@ -252,19 +255,28 @@ public class Config {
     public boolean compactRestoreEnabled() { return Boolean.parseBoolean(get("compact.restore.enabled", "true")); }
 
     /** v2.5: layered MINION.md discovery is enabled by default; --bare still disables it. */
-    public boolean instructionsEnabled() { return Boolean.parseBoolean(get("instructions.enabled", "false")); }
+    public boolean instructionsEnabled() { return Boolean.parseBoolean(get("instructions.enabled", "true")); }
 
     public int childRoundLimit() {
         try { return Math.max(1,Math.min(1000,Integer.parseInt(get("agent.child.roundLimit","100").trim()))); }
         catch (RuntimeException invalid) { return 100; }
     }
 
+    /** 子 Agent 连续空转（只有思考 / 工具调用被截断）多少轮后以 output_limit 结束；默认 2，夹 1..6 */
+    public int childMaxEmptyRounds() {
+        try { return Math.max(1,Math.min(6,Integer.parseInt(get("agent.child.maxEmptyRounds","2").trim()))); }
+        catch (RuntimeException invalid) { return 2; }
+    }
+
+    /** 代码子任务（requiresMerge）在自己的 git worktree 里可以用 Bash / Build 编译、跑测试自测；默认开 */
+    public boolean childWorktreeSelfTest() { return Boolean.parseBoolean(get("agent.child.worktreeSelfTest", "true")); }
+
     public boolean episodeMemoryEnabled() {
         return Boolean.parseBoolean(get("memory.episodes.enabled", "true"));
     }
 
     /** v2.4 §5.4 ToolSearch 延迟加载（默认 false 保守起步；验证 token 节省 ≥40% 后改默认 true） */
-    public boolean toolSearchEnabled() { return Boolean.parseBoolean(get("toolsearch.enabled", "false")); }
+    public boolean toolSearchEnabled() { return Boolean.parseBoolean(get("toolsearch.enabled", "true")); }
 
     /** v2.4 §8.2/§8.3 团队（team.enabled 默认 false；replica-offline 开启时注册 Team 工具） */
     public boolean teamEnabled() { return Boolean.parseBoolean(get("team.enabled", "false")); }
@@ -296,7 +308,7 @@ public class Config {
     public boolean toolsMonitorEnabled() { return Boolean.parseBoolean(get("tools.monitor.enabled", "false")); }
 
     /** v2.4 §6.2 autoDream 空闲整理（memory.dream.enabled 默认 false 保守起步） */
-    public boolean memoryDreamEnabled() { return Boolean.parseBoolean(get("memory.dream.enabled", "false")); }
+    public boolean memoryDreamEnabled() { return Boolean.parseBoolean(get("memory.dream.enabled", "true")); }
 
     public int memoryDreamMinHours() { return (int) longOf("memory.dream.minHours", 24); }
 
@@ -389,25 +401,28 @@ public class Config {
      * skills.dir 由新会话 buildCtx 读取 → 新会话生效。
      */
     public void set(String key, String value) {
-        props.put(key, value);
-        try {
-            List<String> lines = Files.exists(externalFile)
-                    ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
-                    : new java.util.ArrayList<String>();
-            StringBuilder sb = new StringBuilder();
-            boolean replaced = false;
-            for (String line : lines) {
-                if (line.trim().startsWith(key + "=")) {
-                    sb.append(key).append('=').append(value).append('\n');
-                    replaced = true;
-                } else {
-                    sb.append(line).append('\n');
+        String v = value == null ? "" : value;
+        synchronized (fileLock) {
+            try {
+                List<String> lines = Files.exists(externalFile)
+                        ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
+                        : new java.util.ArrayList<String>();
+                StringBuilder sb = new StringBuilder();
+                boolean replaced = false;
+                for (String line : lines) {
+                    if (line.trim().startsWith(key + "=")) {
+                        sb.append(key).append('=').append(v).append('\n');
+                        replaced = true;
+                    } else {
+                        sb.append(line).append('\n');
+                    }
                 }
+                if (!replaced) sb.append(key).append('=').append(v).append('\n');
+                com.minion.core.tools.AtomicFiles.writeText(externalFile, sb.toString(), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                System.err.println("[minion] 写入配置失败: " + e.getMessage());
             }
-            if (!replaced) sb.append(key).append('=').append(value).append('\n');
-            Files.write(externalFile, sb.toString().getBytes(StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            System.err.println("[minion] 写入配置失败: " + e.getMessage());
+            props.put(key, v);   // 文件写失败时本次运行期仍生效（与旧行为一致）
         }
     }
 
@@ -415,34 +430,36 @@ public class Config {
     public void appendWhitelist(String section, String value) {
         String v = value.trim().toLowerCase();
         if (v.isEmpty()) return;
-        try {
-            String existing = props.containsKey(section) ? props.get(section) : "";
-            Set<String> set = csv(existing);
-            if (set.contains(v)) return;
-            List<String> lines = Files.exists(externalFile)
-                    ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
-                    : new java.util.ArrayList<String>();
-            StringBuilder sb = new StringBuilder();
-            sb.append("# ").append(v).append(" added by minion ").append(new java.util.Date()).append('\n');
-            boolean replaced = false;
-            for (String line : lines) {
-                if (line.trim().startsWith(section + "=")) {
-                    String sep = line.trim().endsWith("=") || set.isEmpty() ? "" : ",";
-                    sb.append(section).append('=').append(existing)
-                      .append(sep).append(v).append('\n');
-                    replaced = true;
-                } else {
-                    sb.append(line).append('\n');
+        synchronized (fileLock) {
+            try {
+                String existing = props.containsKey(section) ? props.get(section) : "";
+                Set<String> set = csv(existing);
+                if (set.contains(v)) return;
+                List<String> lines = Files.exists(externalFile)
+                        ? Files.readAllLines(externalFile, StandardCharsets.UTF_8)
+                        : new java.util.ArrayList<String>();
+                StringBuilder sb = new StringBuilder();
+                sb.append("# ").append(v).append(" added by minion ").append(new java.util.Date()).append('\n');
+                boolean replaced = false;
+                for (String line : lines) {
+                    if (line.trim().startsWith(section + "=")) {
+                        String sep = line.trim().endsWith("=") || set.isEmpty() ? "" : ",";
+                        sb.append(section).append('=').append(existing)
+                          .append(sep).append(v).append('\n');
+                        replaced = true;
+                    } else {
+                        sb.append(line).append('\n');
+                    }
                 }
+                if (!replaced) {
+                    sb.append(section).append('=').append(existing)
+                      .append(existing.isEmpty() ? "" : ",").append(v).append('\n');
+                }
+                com.minion.core.tools.AtomicFiles.writeText(externalFile, sb.toString(), StandardCharsets.UTF_8);
+                props.put(section, set.isEmpty() ? v : existing + "," + v);
+            } catch (IOException e) {
+                System.err.println("[minion] 写入白名单失败: " + e.getMessage());
             }
-            if (!replaced) {
-                sb.append(section).append('=').append(existing)
-                  .append(existing.isEmpty() ? "" : ",").append(v).append('\n');
-            }
-            Files.write(externalFile, sb.toString().getBytes(StandardCharsets.UTF_8));
-            props.put(section, set.isEmpty() ? v : existing + "," + v);
-        } catch (IOException e) {
-            System.err.println("[minion] 写入白名单失败: " + e.getMessage());
         }
     }
 }

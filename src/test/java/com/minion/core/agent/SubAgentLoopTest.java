@@ -231,6 +231,241 @@ public class SubAgentLoopTest {
         assertEquals(1, llm.withoutThinkingCalls);
     }
 
+    /** 办公室实测（2026-12-01）：子 agent 思考稍长就在 8192 的输出上限上被截断。主 Agent 撞上限会升档，子 agent 也要会 */
+    @Test public void lengthTruncationEscalatesOnceThenSucceeds() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "很长的思考");
+        llm.addTurn("实际结果");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(8192, 8192, 64000);
+        assertEquals("实际结果", sub.run());
+        assertEquals(64000, llm.lastMaxTokensOverride);
+        assertEquals(2, llm.requests.size());
+        assertTrue(llm.requests.get(1).messages.get(llm.requests.get(1).messages.size() - 1)
+                .content.contains("只有思考"));
+        assertEquals(1, llm.withoutThinkingCalls);
+    }
+
+    /** 只有思考的空转：升档那一次不计入，之后连续 2 次就以 output_limit 结束——最坏 3 次请求，而不是 12 次；
+     *  空转期间不再强制压缩子 agent 上下文（压缩只会逼它重读、再次膨胀） */
+    @Test public void thinkingOnlyLengthStopsFastAfterEscalation() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(8192, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertTrue(result, result.contains("已升档 max_tokens=64000"));
+        assertTrue(result, result.contains("由主Agent接手"));
+        assertFalse(sub.succeeded());
+        assertEquals(3, llm.requests.size());
+        assertTrue(String.valueOf(llm.completeChatRequests.size()), llm.completeChatRequests.isEmpty());
+    }
+
+    /** 与主 Agent 共用模型客户端时不许升档（会连带改掉主 Agent 的 max_tokens）：2 次空转后结束，并说明原因 */
+    @Test public void sharedClientNeverEscalatesAndSaysWhy() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setLengthEscalation(8192, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertTrue(result, result.contains("与主Agent共用客户端"));
+        assertFalse(sub.succeeded());
+        assertEquals(-1, llm.lastMaxTokensOverride);
+        assertEquals(2, llm.requests.size());
+    }
+
+    /** 用户已经显式配了更大的输出档：尊重，不升档 */
+    @Test public void explicitlyConfiguredLargerTierIsNotEscalated() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(16384, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("显式配置为 16384"));
+        assertEquals(-1, llm.lastMaxTokensOverride);
+        assertEquals(2, llm.requests.size());
+    }
+
+    /** 工具调用被截断（一次写一个很大的 JSON）：提示要改成“拆成多批”，而不是“从头重新生成整个调用”；
+     *  半截的参数永远不能被执行 */
+    @Test public void truncatedToolCallAsksForBatchesThenStops() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new com.minion.core.tools.example.ExampleTool());
+        ToolCall half = new ToolCall();
+        half.id = "half"; half.name = "example"; half.arguments = "{\"text\":\"abc";
+        llm.addTurnLength(Collections.singletonList(half), null, null);
+        RecordingUi ui = new RecordingUi();
+        SubAgentLoop sub = new SubAgentLoop("系统", "写一个大文件", tmp.getRoot().getPath(), llm, registry,
+                new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), ui);
+        sub.setOwnClient(true);
+        sub.setLengthEscalation(8192, 8192, 64000);
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertTrue(result, result.contains("工具调用在输出上限处被截断"));
+        assertFalse(sub.succeeded());
+        assertEquals(3, llm.requests.size());
+        assertTrue(llm.requests.get(1).messages.get(llm.requests.get(1).messages.size() - 1)
+                .content.contains("拆成多批"));
+        assertTrue("半截的工具调用不得执行", ui.toolCalls.isEmpty());
+    }
+
+    /** 正常结束却只有思考：和撞上限的空转共用同一个上限，连续 2 次就结束 */
+    @Test public void thinkingOnlyStopTwiceFailsFast() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnWithTools(null, null, "只有思考");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.contains("【output_limit】"));
+        assertFalse(sub.succeeded());
+        assertEquals(2, llm.requests.size());
+    }
+
+    /** 空转之后一旦有成功的工具轮，计数清零：偶发一两次空转不该让长任务提前失败 */
+    @Test public void emptyRoundsResetAfterAProductiveToolRound() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(new com.minion.core.tools.example.ExampleTool());
+        ToolCall call = new ToolCall(); call.id = "c1"; call.name = "example"; call.arguments = "{\"text\":\"干活\"}";
+        llm.addTurnLength(null, null, "只有思考");
+        llm.addTurnWithTools(Collections.singletonList(call), null);
+        llm.addTurnLength(null, null, "又是思考");
+        llm.addTurn("最终结果");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm, registry,
+                new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        assertEquals("最终结果", sub.run());
+        assertEquals(4, llm.requests.size());
+    }
+
+    /** 办公室实测（2026-12-01）：唯一跑完并写出 result_2.json 的子 Agent，因为结束核验请求超时被判成 failed_or_interrupted，
+     *  协调队列里“失败”的子任务不能再被复核释放。核验器没给出结论 ≠ 交付被否定：按“已返回待复核”登记，产物与证据保留 */
+    @Test public void reviewerOutageKeepsDeliverableAsReturnedNeedsReview() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurn("抽取结果已写入 result_2.json");
+        llm.stopReviewError = new LlmException(LlmException.Type.TIMEOUT, "结束核验请求失败: timeout", false);
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertEquals(SubAgentLoop.CHILD_STOP_REVIEW_ATTEMPTS, llm.stopReviewRequests.size());
+        assertTrue(result, result.contains("结束核验没有完成"));
+        assertTrue(result, result.contains("抽取结果已写入 result_2.json"));
+        assertTrue("应登记为已返回待复核，而不是失败", sub.succeeded());
+        assertTrue(sub.lastStopDecision().reviewUnavailable);
+        assertFalse(sub.lastStopDecision().valid);
+    }
+    /** 核验器给出了结论（需要用户补充）：不是请求故障，行为与修复前一致——不登记为已返回 */
+    @Test public void reviewerVerdictWaitingUserStillReturnsUnconfirmed() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurn("还差一份资料才能继续");
+        llm.stopStatuses.add("waiting_user");
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.contains("需主Agent处理"));
+        assertFalse(sub.succeeded());
+        assertFalse(sub.lastStopDecision().reviewUnavailable);
+    }
+
+    /** 本地已知还有待办没做完时，不因为核验器不可用就登记为“已返回待复核” */
+    @Test public void reviewerOutageDoesNotOverrideKnownPendingWork() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        ToolCall todo = new ToolCall(); todo.id = "todo"; todo.name = "TodoWrite";
+        todo.arguments = "{\"items\":[\"还没做的第二步\"]}";
+        llm.addTurnWithTools(Collections.singletonList(todo), null);
+        llm.addTurn("第一步已完成");
+        llm.stopReviewError = new LlmException(LlmException.Type.TIMEOUT, "结束核验请求失败: timeout", false);
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.contains("需主Agent处理"));
+        assertFalse("有待办未完成，不能登记为已返回", sub.succeeded());
+        assertTrue(sub.lastStopDecision().reviewUnavailable);
+    }
+
+    /** “核验没有完成”的提示必须排在回执最前面：回执会被 executeChild / finishChild / child_status 逐级截断 */
+    @Test public void unverifiedNoticeIsNotTruncatedAway() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        StringBuilder longResult = new StringBuilder("抽取结果：");
+        for (int i = 0; i < 600; i++) longResult.append("第").append(i).append("条已写入；");
+        llm.addTurn(longResult.toString());
+        llm.stopReviewError = new LlmException(LlmException.Type.TIMEOUT, "结束核验请求失败: timeout", false);
+        SubAgentLoop sub = new SubAgentLoop("系统", "抽取第 2 块", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        String result = sub.run();
+        assertTrue(result, result.startsWith("[结束核验没有完成"));
+        assertTrue(result, result.contains("抽取结果："));
+    }
+
+    /** 有可见正文的轮次就是进展：空转计数要清零，否则“空转 → 正文续接 → 再空转一次”会被当成连续两次空转 */
+    @Test public void visibleTextResetsTheEmptyRoundCounters() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.addTurnLength(null, null, "只有思考");
+        llm.addTurnLength(null, "已经写出一半", null);
+        llm.addTurnLength(null, null, "又是思考");
+        llm.addTurn("最终结果");
+        SubAgentLoop sub = new SubAgentLoop("系统", "长任务", tmp.getRoot().getPath(), llm,
+                new ToolRegistry(), new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        assertEquals("已经写出一半最终结果", sub.run());
+        assertEquals(4, llm.requests.size());
+    }
+
+    /** 进展心跳要在工具开跑之前就写出去：等到下一次模型响应再写，长工具执行期间 child_status 的 idleSeconds 会虚高，
+     *  主 Agent 可能据此误取消正在干活的子任务 */
+    @Test public void progressHeartbeatIsWrittenRightAfterTheModelResponds() throws Exception {
+        Config config = Config.load(tmp.getRoot().toPath());
+        final TaskState state = new TaskState(); state.begin("任务", true);
+        final TaskState.Child child = state.startChild("分工");
+        final long[] responseStartedAt = {0}, heartbeatSeenByTool = {0};
+        com.minion.core.tools.Tool probe = new com.minion.core.tools.Tool() {
+            public String name() { return "probe"; }
+            public String description() { return "记录执行时看到的心跳"; }
+            public JsonObject schema() { return new JsonObject(); }
+            public com.minion.core.tools.ToolResult execute(JsonObject args) {
+                heartbeatSeenByTool[0] = state.child(child.id).lastProgressAt;
+                return com.minion.core.tools.ToolResult.success("done");
+            }
+        };
+        ToolRegistry registry = new ToolRegistry(); registry.register(probe);
+        FakeLlmClient llm = new FakeLlmClient() {
+            @Override public void streamChat(List<Message> messages, List<JsonObject> tools,
+                                             com.minion.core.llm.StreamHandler handler) throws LlmException {
+                if (responseStartedAt[0] == 0) responseStartedAt[0] = System.currentTimeMillis();   // 只记第一次模型响应
+                super.streamChat(messages, tools, handler);
+            }
+        };
+        ToolCall call = new ToolCall(); call.id = "probe"; call.name = "probe"; call.arguments = "{}";
+        llm.addTurnWithTools(Collections.singletonList(call), null);
+        llm.addTurn("完成");
+        SubAgentLoop sub = new SubAgentLoop("系统", "任务", tmp.getRoot().getPath(), llm, registry,
+                new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.setExecutionScope(new Workspace(tmp.getRoot().getPath()), state, child.id, new AgentToolPolicy(false, "", null));
+        assertEquals("完成", sub.run());
+        assertTrue("心跳应在模型响应之后、工具执行之前写入；实际心跳 " + heartbeatSeenByTool[0]
+                + "，模型开始响应 " + responseStartedAt[0], heartbeatSeenByTool[0] >= responseStartedAt[0]);
+    }
+
     /** I4-① 构造 AgentLoop 后 task 工具自动注册 */
     @Test
     public void agentLoop_autoRegistersTaskTool() throws Exception {

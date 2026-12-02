@@ -19,6 +19,8 @@ import java.util.List;
 public class SubAgentLoop {
 
     public static final long DEFAULT_EXECUTION_TIMEOUT_MS=10L*60*1000;
+    /** 子 Agent 结束核验的最多请求次数（主循环是 2 次）：核验超时多半是几个子 Agent 同时打同一个接口造成的拥堵，多给一次机会 */
+    static final int CHILD_STOP_REVIEW_ATTEMPTS=3;
 
     private static final String SUB_SYSTEM_SUFFIX =
             "\n\n你是一个子 agent。只执行紧随其后的‘任务’和补充要求，不得执行历史主任务或其他子Agent任务。"
@@ -36,6 +38,14 @@ public class SubAgentLoop {
     public int maxConsecutiveToolFailures=8;
     private volatile long executionTimeoutMillis=DEFAULT_EXECUTION_TIMEOUT_MS;
     private volatile long deadlineAtMillis;
+    /** 连续空转上限：只有思考（无正文无工具）或工具调用被截断，达到即以 output_limit 结束（AgentLoop 注入，默认 2） */
+    public volatile int maxEmptyRounds=2;
+    /** §1.4 长度升档（与主循环同口径）：模型输出档 ≤ escalationDefaultCap 时，本次运行首次撞上限升到 escalationTarget；≤0 = 不升档 */
+    private int escalationModelOutputTokens=-1,escalationDefaultCap=8192,escalationTarget=0,escalatedTo=0;
+    private boolean lengthEscalationUsed;
+    private int emptyRounds,truncatedCalls;
+    /** 最近一次有效进展（成功的工具轮或新增正文）的时刻，供 child_status 的 idleSeconds 使用 */
+    private volatile long lastProgressAt;
     /** 工具空输出占位（AgentLoop 创建时注入；开启时成功空输出发「输出内容为空」占位） */
     public boolean emptyOutputPlaceholder = false;
     private List<Message> messages = new ArrayList<Message>();
@@ -78,17 +88,46 @@ public class SubAgentLoop {
     public void setExecutionTimeoutMillis(long timeoutMillis) {
         executionTimeoutMillis=timeoutMillis<=0?DEFAULT_EXECUTION_TIMEOUT_MS:timeoutMillis;
     }
+    /** AgentLoop 创建子 Agent 时注入；escalatedTarget ≤ 0 = 不升档 */
+    public void setLengthEscalation(int modelOutputTokens,int defaultCap,int escalatedTarget) {
+        escalationModelOutputTokens=modelOutputTokens;escalationDefaultCap=defaultCap;escalationTarget=escalatedTarget;
+    }
+    /** 当前连续空转轮数（只有思考 + 工具调用被截断） */
+    private int emptyRounds() { return emptyRounds+truncatedCalls; }
+    /** 把进展心跳写给任务状态（child_status 的 idleSeconds / emptyRounds）；没有任务状态时是空操作 */
+    private void reportProgress() {
+        if(taskState!=null&&childId!=null)taskState.childProgress(childId,lastProgressAt,emptyRounds());
+    }
     public void setExecutionScope(com.minion.core.tools.Workspace workspace,TaskState state,String id,AgentToolPolicy policy) {
         executionWorkspace=workspace; executionGuard=new ToolExecutionGuard(workspace,true); executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted()); taskState=state; childId=id; this.policy=policy;
         context.setTaskScope(childId,1,assignment,assignment);
         messages.get(0).content+="\n本次子任务工具权限: "+(policy.readOnly()?"只读探索，禁止写入/Shell/Python/未知插件":"worker；仍需通过工具授权")+"。白名单以工具列表为准。";
-        if(policy.isolatedOutput()!=null)messages.get(0).content+="\n本子任务启用独立输出目录: "+policy.isolatedOutput()+"。只能用内置Write/Edit/Document/Excel/Artwork写入此目录；Bash/Python及未知工具已禁用。返回具体产物路径，主Agent审阅后由用户合并。";
+        if(policy.isolatedOutput()!=null)messages.get(0).content+="\n本子任务启用独立输出目录: "+policy.isolatedOutput()+"。只能用内置Write/Edit/Document/Excel/Artwork写入此目录；"+(policy.worktreeCommands()?"Python及未知工具已禁用":"Bash/Python及未知工具已禁用")+"。返回具体产物路径，主Agent审阅后由用户合并。";
+        if(policy.worktreeCommands())messages.get(0).content+="\n本子任务在自己的 git worktree 里执行，可以在 worktree 内编译、跑测试自测（Bash 的当前目录就是 worktree；Build 可用 test/build/syntax_check），Git 只读。会被拒绝：联网 / 装包 / 改系统设置的命令，git 的提交 / 推送 / 改分支等写操作，后台进程。不要在 worktree 里提交；返回时给出真实的编译 / 测试结果。";
     }
-    public void interrupt() {
+    public void interrupt() { interrupt(null); }
+    /** 带原因的中断（超时 / 取消）：主 Agent 拿到的回执要能分清“到时限了”还是“被取消了”，主流 Agent 都区分这两种终态 */
+    public void interrupt(String reason) {
+        if(reason!=null&&interruptReason==null)interruptReason=reason;
         cancelled=true;
         llm.cancelStopReview(runnerThread);
         if(ownClient) llm.cancel();
         Thread t=runnerThread; if(t!=null) t.interrupt();
+    }
+    private volatile String interruptReason;
+    private String interruptedResult(){ return interruptReason==null?"子 agent 已中断":interruptReason; }
+    /** 本次运行已产出的正文（run() 里的 completedContent 就是它）：失败回执据此告诉主 Agent 有半成品可捡 */
+    private final StringBuilder produced=new StringBuilder();
+    /** 失败回执：已经有产出时告诉主 Agent 有半成品可捡（主流 Agent 出错/取消时都回传已有产出，而不是只剩一句失败） */
+    private String fail(String message){
+        return produced.length()==0?message
+                :message+"\n【已产出部分内容 "+produced.length()+" 字，完整记录见】"+(transcript==null?"(未配置)":transcript);
+    }
+    /** 权限 / 策略拒绝：没有副作用，不计入“连续工具失败”熔断；连续 3 次就让子 Agent 明确结束并交回主 Agent */
+    private int consecutiveRefusals;private boolean refusalCircuit;private String lastRefusal="";
+    private static final java.util.Set<String> BUILD_SELF_TEST=new java.util.HashSet<String>(java.util.Arrays.asList("test","build","syntax_check"));
+    private ToolResult refused(String message){
+        lastRefusal=message;if(++consecutiveRefusals>=3)refusalCircuit=true;return ToolResult.errorWithoutSideEffects(message);
     }
     /** 入队一条运行期补充指令（路线图 T15）。返回 false=已结束、内容为空，或已有 32 条未消费；可从任意线程调用。 */
     public boolean offerSteering(String text, boolean fromUser) {
@@ -154,6 +193,8 @@ public class SubAgentLoop {
         archiveExistingRecord();
     }
     public boolean succeeded() { return succeeded; }
+    /** 最近一次结束核验的结论（测试与界面用；未核验过时为 null） */
+    StopGate.Decision lastStopDecision() { return stopDecision; }
     public String recordPath() { return transcript == null ? "(未配置)" : transcript.toString(); }
     public void setRecordPath(java.nio.file.Path path) { transcript = path.toAbsolutePath().normalize(); }
     public void setContextWindow(int max, double threshold) {
@@ -190,6 +231,8 @@ public class SubAgentLoop {
         finished=false;
         ui.onSubAgentStart(messages.get(1).content);
         succeeded = false;
+        emptyRounds=0;truncatedCalls=0;lengthEscalationUsed=false;lastProgressAt=System.currentTimeMillis();
+        reportProgress();
         saveTranscript("running");
         int retries = 0;
         int contextRecoveries = 0;
@@ -205,7 +248,8 @@ public class SubAgentLoop {
         int repetitionRecoveries = 0;
         List<StopGate.Receipt> stopReceipts=new ArrayList<StopGate.Receipt>();
         StopGate.Progress stopProgress=new StopGate.Progress();
-        StringBuilder completedContent = new StringBuilder();
+        StringBuilder completedContent = produced;
+        produced.setLength(0);
         final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）；方法级：外层 InterruptedException 需访问
         try {
             deadlineAtMillis=System.currentTimeMillis()+executionTimeoutMillis;
@@ -213,15 +257,15 @@ public class SubAgentLoop {
                 // 中断路径：主循环 interrupt() 取消 in-flight 工具 future → 本线程中断 → 立即中止
                 if (cancelled || Thread.currentThread().isInterrupted()) {
                     ui.onWarning("子 agent 已中断");
-                    return "子 agent 已中断";
+                    return interruptedResult();
                 }
                 if(System.currentTimeMillis()>=deadlineAtMillis){
                     ui.onError("子 agent 达到独立执行时限（"+executionTimeoutMillis+"ms），任务未完成");
-                    return "子 agent 执行超时，未完成";
+                    return fail("子 agent 执行超时，未完成");
                 }
                 if(rounds>=roundLimit){
                     ui.onError("子 agent 达到独立轮数上限（"+roundLimit+"），任务未完成");
-                    return "子 agent 轮数上限已用尽，未完成";
+                    return fail("子 agent 轮数上限已用尽，未完成");
                 }
                 rounds++;
                 context.setRequestProfile(requestProfile);
@@ -230,6 +274,16 @@ public class SubAgentLoop {
                         || currentTokens>=lastIneffectiveCompressTokens+1024)) {
                     if(compactChild(false))lastIneffectiveCompressTokens=-1;
                     else lastIneffectiveCompressTokens=currentTokens;
+                }
+                // 压缩期间被取消 / 到时限：压缩那次请求已被取消，但之后的新请求不会再被取消——必须在这里停下，
+                // 否则子 Agent 会再完整跑一轮模型请求、把增量流到界面之后才退出（Claude Code runAgent 在查询循环后立刻检查 abort）
+                if(cancelled || Thread.currentThread().isInterrupted()) {
+                    ui.onWarning("子 agent 已中断");
+                    return interruptedResult();
+                }
+                if(System.currentTimeMillis()>=deadlineAtMillis){
+                    ui.onError("子 agent 达到独立执行时限（压缩后），任务未完成");
+                    return fail("子 agent 执行超时，未完成");
                 }
                 drainSteering();   // 轮间安全点（路线图 T15）：压缩之后、建请求之前，补充指令原样进入本次请求
                 final List<ToolCall>[] toolCalls = new List[1];
@@ -295,7 +349,7 @@ public class SubAgentLoop {
                     if (Thread.currentThread().isInterrupted()) {
                         // 已被主循环中断（cancel 引发的 Canceled 错误）：不重试
                         ui.onWarning("子 agent 已中断");
-                        return "子 agent 已中断";
+                        return interruptedResult();
                     }
                     if(!slowContextRecoveryAttempted && e.type==LlmException.Type.TIMEOUT
                             && noOutputYet(content,thinking) && context.estimate(messages)>=64000) {
@@ -323,7 +377,7 @@ public class SubAgentLoop {
                             if(System.currentTimeMillis()>=deadlineAtMillis){
                                 if(inRetry[0]){inRetry[0]=false;ui.onRetryProgress(RetryProgress.none());}
                                 ui.onError("子 agent 达到独立执行时限，已停止重试");
-                                return "子 agent 执行超时，未完成";
+                                return fail("子 agent 执行超时，未完成");
                             }
                             if(retryPolicy.attemptsExhausted(attempts)){
                                 if(inRetry[0]){inRetry[0]=false;ui.onRetryProgress(RetryProgress.none());}
@@ -361,7 +415,7 @@ public class SubAgentLoop {
                         if (inRetry[0]) { inRetry[0] = false; ui.onRetryProgress(RetryProgress.none()); } // 退出重试态统一复位（幂等）
                         if (Thread.currentThread().isInterrupted()) {
                             ui.onWarning("子 agent 已中断");
-                            return "子 agent 已中断";
+                            return interruptedResult();
                         }
                         if (exhausted) {
                             return "子 agent 失败: " + RetryProgress.tag(last) + " 持续 " + (elapsed / 60000) + " 分钟"; // 已 onError
@@ -383,7 +437,7 @@ public class SubAgentLoop {
                         continue; // 消息未变，直接重发本轮
                     } else {
                         ui.onError("子 agent 请求失败: " + e.getMessage());
-                        return "子 agent 失败: " + e.getMessage();
+                        return fail("子 agent 失败: " + e.getMessage());
                     }
                 }
                 if (streamError[0] != null || "error".equals(finish[0])) {
@@ -393,6 +447,12 @@ public class SubAgentLoop {
                 if(taskState!=null) {
                     Usage measured=usage[0]!=null?usage[0]:Usage.estimate(messages,content.toString());
                     taskState.childStats(childId,context.estimate(messages),context.maxTokens(),measured);
+                    reportProgress();
+                }
+                // 有可见正文的轮次本身就是进展：清掉连续空转计数、刷新进展心跳
+                if (hasVisibleText(content)) {
+                    emptyRounds=0;truncatedCalls=0;lastProgressAt=System.currentTimeMillis();
+                    if(taskState!=null)taskState.childProgress(childId,lastProgressAt,0);
                 }
                 if(usage[0]!=null&&!usage[0].estimated&&lastWireRequest!=null)
                     context.observeRequestTokens(lastWireRequest,lastWireHistory,lastSchemaTokens,usage[0].inputTokens);
@@ -400,7 +460,7 @@ public class SubAgentLoop {
                         "messages=" + messages.size() + " finish=" + finish[0]
                                 + " tools=" + (toolCalls[0] == null ? 0 : toolCalls[0].size()));
                 if (com.minion.core.llm.RepetitionGuard.FINISH.equals(finish[0])) {
-                    if(cancelled || Thread.currentThread().isInterrupted()) return "子 agent 已中断";
+                    if(cancelled || Thread.currentThread().isInterrupted()) return interruptedResult();
                     com.minion.core.diagnostics.DiagnosticLog.info("stream-repetition", "scope=child attempt=" + repetitionRecoveries);
                     if(repetitionRecoveries >= com.minion.core.llm.RepetitionGuard.MAX_RECOVERIES) {
                         ui.onError("子Agent流式循环恢复3次仍失败，任务未完成");
@@ -413,27 +473,81 @@ public class SubAgentLoop {
                     saveTranscript("running");
                     continue;
                 }
+                if ("incomplete".equalsIgnoreCase(finish[0]) && (toolCalls[0] == null || toolCalls[0].isEmpty())) {
+                    // 流在首个增量之后断开（finish=incomplete）：有半截正文就续接，只有思考就走空转恢复；
+                    // 以前半截回答被当成最终回答送核验（可能被批成 completed），只有思考时直接判“无最终正文”
+                    if (hasVisibleText(content)) {
+                        Message partial = Message.assistant(content.toString());
+                        partial.reasoningContent = thinking.length() == 0 ? null : thinking.toString();
+                        messages.add(partial);completedContent.append(content);lastProgressAt = System.currentTimeMillis();
+                        if (lengthContinuationAttempts >= 12) {
+                            ui.onError("子 agent 连续 12 次在输出中途断开，已停止自动续接");
+                            succeeded = true;
+                            String result = "子Agent响应连续 12 次在中途断开【output_limit】，最后一段可能没有写完；以下为已产出内容，需主Agent核对后接手：\n" + completedContent;
+                            ui.onSubAgentDone(result);
+                            return result;
+                        }
+                        lengthContinuationAttempts++;
+                        lengthContinuationHint = "[系统续接] 上一次响应在输出中途断开。请紧接已有内容继续任务，不要重复或提前总结。";
+                        ui.onWarning("子 agent 响应中途断开，正在自动续接（第 " + lengthContinuationAttempts + " 次）");
+                        saveTranscript("running");
+                        continue;
+                    }
+                    finish[0] = "stop";   // 只有思考 / 空：按“正常结束却没有动作”的空转恢复处理
+                }
                 if ("length".equalsIgnoreCase(finish[0])) {
                     boolean partialTool = toolCalls[0] != null && !toolCalls[0].isEmpty();
                     toolCalls[0] = null;
-                    if (hasVisibleText(content)) {
+                    boolean hasText = hasVisibleText(content);
+                    // §1.4 长度升档（一次性，与主循环同口径）：默认输出档被截断时先放大 max_tokens 再续接。
+                    // 与主 Agent 共用客户端时不升档（会连带改掉主 Agent 的 max_tokens）
+                    boolean escalated = escalateMaxTokens();
+                    if (hasText) {
                         Message partial = Message.assistant(content.toString());
                         partial.reasoningContent = thinking.length() == 0 ? null : thinking.toString();
                         messages.add(partial);
                         completedContent.append(content);
+                        lastProgressAt = System.currentTimeMillis();
+                    } else {
+                        // 空转：只有思考，或工具调用被截断。两者都不是“内容没写完”，
+                        // 让它“紧接已有内容”或“从头重新生成整个调用”只会原地打转（实测 12 次 × 85K token）
+                        boolean thinkingOnly = !partialTool;
+                        // 触发升档的那一次不计入空转：它是在默认档上被截断的，升档后还没有真正试过
+                        if (!escalated) { if (thinkingOnly) emptyRounds++; else truncatedCalls++; }
+                        int count = thinkingOnly ? emptyRounds : truncatedCalls;
+                        reportProgress();
+                        if (count >= maxEmptyRounds) {
+                            ui.onError("子 agent 连续 " + count + " 次" + (thinkingOnly ? "只有思考没有输出" : "工具调用被截断")
+                                    + "，已停止自动续接");
+                            return outputLimitFailure(thinkingOnly ? "达到输出上限且只有思考" : "工具调用在输出上限处被截断", count);
+                        }
+                        // 最后一次机会前压缩一次：只有思考/空响应也可能是“有效窗口比配置的小”造成的，
+                        // 主循环对同一症状保留了这条救援。工具调用被截断是输出太大，压缩没有用
+                        boolean compacted = thinkingOnly && count == maxEmptyRounds-1 && context.estimate(messages) >= 4096
+                                && compactChild(true);
+                        // 压缩后的续接说明已经交代了“从最近工具结果继续”，不再叠加一句续接提示（避免尾部连着两条 USER）
+                        lengthContinuationHint = compacted ? null : thinkingOnly ? EMPTY_OUTPUT_HINT : TRUNCATED_CALL_HINT;
+                        nextRequestWithoutThinking = true;
+                        ui.onWarning("子 agent 输出达到单次上限但" + (thinkingOnly ? "没有正文和工具调用" : "工具调用不完整")
+                                + (escalated ? "，已升档 max_tokens=" + escalatedTo + " 后重发" : "")
+                                + "，正在续接（第 " + count + " 次）");
+                        saveTranscript("running");
+                        continue;
                     }
                     if (lengthContinuationAttempts >= 12) {
+                        // 到限按“可识别的部分结果”交回（Claude Code 的 maxTurns、ZCode 的 maxTurns 都是这样）：
+                        // 以前这里把已产出的正文原样返回却保持 succeeded=false，主 Agent 看到的是“失败/中断”加一大段真实内容，只能整项重做
                         ui.onError("子 agent 连续 12 次达到单次输出上限，已停止自动续接");
-                        String result = completedContent.toString();
+                        completedContent.append(content);
+                        succeeded = true;
+                        String result = "子Agent长度续接已达 12 次【output_limit】，最后一段可能没有写完；以下为已产出内容，需主Agent核对后接手：\n" + completedContent;
                         ui.onSubAgentDone(result);
                         return result;
                     }
                     lengthContinuationAttempts++;
                     if (lengthContinuationAttempts == 2 && context.estimate(messages) >= 4096)
                         compactChild(true);
-                    lengthContinuationHint = partialTool
-                            ? "[系统续接] 上一次输出在工具调用中被截断，工具没有执行。请从头生成完整合法的工具调用并继续任务。"
-                            : "[系统续接] 上一次输出达到长度上限。请紧接已有内容继续任务，不要重复或提前总结。";
+                    lengthContinuationHint = "[系统续接] 上一次输出达到长度上限。请紧接已有内容继续任务，不要重复或提前总结。";
                     nextRequestWithoutThinking = true;
                     ui.onWarning("子 agent 输出达到单次上限，正在自动续接（第 "
                             + lengthContinuationAttempts + " 次）");
@@ -441,21 +555,18 @@ public class SubAgentLoop {
                 }
                 if (isNormalStopFinish(finish[0])
                         && (toolCalls[0] == null || toolCalls[0].isEmpty()) && !hasVisibleText(content)) {
-                    if (lengthContinuationAttempts >= 12) {
-                        ui.onError("子 agent 连续 12 次只生成思考或空响应，已停止自动恢复");
-                        String result = completedContent.toString();
-                        ui.onSubAgentDone(result);
-                        return result;
-                    }
-                    lengthContinuationAttempts++;
+                    // 正常结束却只有思考/空响应：与上面的空转共用同一个计数和上限
                     boolean hadThinking = hasVisibleText(thinking);
-                    if (lengthContinuationAttempts == 2 && context.estimate(messages) >= 4096)
-                        compactChild(true);
-                    lengthContinuationHint = buildNoActionRecoveryHint(
-                            lengthContinuationAttempts, hadThinking);
+                    int count = ++emptyRounds;
+                    reportProgress();
+                    if (count >= maxEmptyRounds) {
+                        ui.onError("子 agent 连续 " + count + " 次只生成思考或空响应，已停止自动恢复");
+                        return outputLimitFailure(hadThinking ? "只输出思考、没有正文和工具调用" : "返回空响应", count);
+                    }
+                    lengthContinuationHint = buildNoActionRecoveryHint(count, hadThinking);
                     nextRequestWithoutThinking = hadThinking;
-                    ui.onWarning("子 agent 未产生可执行动作，正在自动继续（第 "
-                            + lengthContinuationAttempts + " 次）");
+                    ui.onWarning("子 agent 未产生可执行动作，正在自动继续（第 " + count + " 次）");
+                    saveTranscript("running");
                     continue;
                 }
                 if (toolCalls[0] == null || toolCalls[0].isEmpty()
@@ -463,13 +574,13 @@ public class SubAgentLoop {
                     if(toolCalls[0]!=null&&!toolCalls[0].isEmpty()) finish[0]="tool_calls";
                     else {
                     String result=completedContent.toString()+content;
-                    if(!hasVisibleText(result)) return "子Agent无最终正文，未完成";
+                    if(!hasVisibleText(result)) return fail("子Agent无最终正文，未完成");
                     StopGate.Snapshot snapshot=childStopSnapshot(result,stopReceipts);
                     ui.onWarning("正在核验当前子任务是否完成");
                     stopDecision=StopGate.evaluate(llm,snapshot,measured -> {
                         if(taskState!=null)taskState.childStats(childId,context.estimate(messages),context.maxTokens(),measured);
-                    },()->cancelled||Thread.currentThread().isInterrupted());
-                    if(cancelled||Thread.currentThread().isInterrupted())return "子Agent已中断，未完成";
+                    },()->cancelled||Thread.currentThread().isInterrupted(),CHILD_STOP_REVIEW_ATTEMPTS);
+                    if(cancelled||Thread.currentThread().isInterrupted())return interruptedResult()+"，未完成";
                     if(!snapshot.sameFacts(childStopSnapshot(result,stopReceipts))) {
                         lengthContinuationHint="[系统结束检查] 子任务状态已改变，旧审批失效。重新核对分配目标。";continue;
                     }
@@ -489,16 +600,32 @@ public class SubAgentLoop {
                         ui.onWarning("子Agent结束核验格式故障，正在有界恢复；不会误标记完成");
                         saveTranscript("running");continue;
                     }
+                    // 本地已知还没做完（待办未清、缺证据）时不因为核验器不可用就登记为已返回
+                    if("unknown".equals(stopDecision.status)&&stopDecision.reviewUnavailable
+                            &&(snapshot.blocking==null||snapshot.blocking.isEmpty())) {
+                        // 核验器没有给出结论（超时/网络/5xx 用尽重试）：这不是对交付的否定。
+                        // 按“已返回待复核”登记——产物与证据保留，主 Agent 仍须读证据后 child_review；
+                        // 完成门禁只认已复核/已验证的子任务，不会因此把没做完的事当成完成。
+                        // 办公室实测（2026-12-01）：唯一跑完并写出 result_2.json 的子 Agent 就是因为核验超时被判成了失败
+                        succeeded=true;
+                        Message finalMessage=Message.assistant(content.toString());
+                        finalMessage.reasoningContent=thinking.length()==0?null:thinking.toString();messages.add(finalMessage);
+                        ui.onSubAgentDone(result);
+                        // 提示放在最前面：回执会被 executeChild / finishChild / child_status 逐级截断，放在末尾会被截掉
+                        return "[结束核验没有完成，需主Agent实际读取证据后复核："+stopDecision.reason+"]\n"+result;
+                    }
                     if("unknown".equals(stopDecision.status)||"waiting_user".equals(stopDecision.status)) {
-                        saveTranscript("paused");return "子Agent交付未确认，需主Agent处理: "+stopDecision.reason;
+                        // 原因在前、子 Agent 的最后回复在后：主 Agent 要看得到它做到哪、还缺什么（Claude Code / OpenCode 出错时也回传已有产出）
+                        saveTranscript("paused");return "子Agent交付未确认，需主Agent处理: "+stopDecision.reason+"\n【子Agent最后回复】\n"+result;
                     }
                     if("continue".equals(stopDecision.status)) {
                         stopDecision.noProgress=stopProgress.deny();
                         if(taskState!=null)taskState.childStop(childId,stopDecision);
                         if(stopDecision.noProgress>StopGate.NO_PROGRESS_LIMIT) {
-                            saveTranscript("paused");return "子Agent无进展预算已用尽，未完成: "+stopDecision.reason;
+                            saveTranscript("paused");return "子Agent无进展预算已用尽，未完成: "+stopDecision.reason+"\n【子Agent最后回复】\n"+result;
                         }
                         Message interim=Message.assistant(content.toString());interim.reasoningContent=thinking.length()==0?null:thinking.toString();messages.add(interim);
+                        lengthContinuationAttempts = 0;   // 核验说“继续”是新的进展：续接计数不该跨核验累计到 12
                         lengthContinuationHint="[系统子任务结束检查] 尚未完成分配目标："+stopDecision.reason+"。下一步："+stopDecision.nextStep
                                 +("task".equals(stopDecision.kind)?"。立即调用已有授权工具落实；缺资料/授权返回主Agent说明，不扩大权限，不重跑已完成步骤。"
                                 :"。补足分配目标所需回答，不重写已交付段落，不增加未授权的文件操作或新任务。");
@@ -519,13 +646,15 @@ public class SubAgentLoop {
                     catch(Exception bad) { invalid=true; }
                 }
                 if(invalid) {
-                    if(++malformedRecoveries>4) { ui.onError("子Agent工具参数连续损坏，记录保留；请缩小分工后重试"); return "子Agent工具参数损坏，未完成"; }
+                    if(++malformedRecoveries>4) { ui.onError("子Agent工具参数连续损坏，记录保留；请缩小分工后重试"); return fail("子Agent工具参数损坏，未完成"); }
                     lengthContinuationHint="[系统修复] 上次工具参数不是完整JSON，工具未执行，坏参数没有写入历史。请生成单个完整工具调用；长文件分块，每块不超过1000字符。";
                     nextRequestWithoutThinking=true;
                     ui.onWarning("子Agent工具JSON损坏，正在重新生成（第 "+malformedRecoveries+" 次）"); continue;
                 }
                 malformedRecoveries=0;
                 lengthContinuationAttempts = 0;
+                emptyRounds=0;truncatedCalls=0;lastProgressAt=System.currentTimeMillis();
+                reportProgress();   // 心跳要立刻写出去：等下一次模型响应再写，长工具执行期间 idleSeconds 会虚高
                 // assistant 工具调用消息先入历史——tool 消息必须紧跟含对应 tool_call_id 的
                 // assistant tool_calls 消息（DeepSeek/OpenAI 兼容 API 契约，否则 400）；
                 // reasoningContent 原样回传同样是硬性要求（思考模式 + 工具调用，缺失下轮 400）
@@ -539,11 +668,13 @@ public class SubAgentLoop {
                 for (ToolCall call : toolCalls[0]) {
                     if(System.currentTimeMillis()>=deadlineAtMillis){
                         ui.onError("子 agent 达到独立执行时限，工具批未完成");
-                        return "子 agent 执行超时，未完成";
+                        return fail("子 agent 执行超时，未完成");
                     }
                     ToolResult result = runOneTool(call);
-                    if(result.ok){consecutiveToolFailures=0;toolCircuitOpen=false;}
-                    else if(++consecutiveToolFailures>=maxConsecutiveToolFailures)toolCircuitOpen=true;
+                    // 每个工具返回都算一次进展：一批里有多个长工具时，主 Agent 看到的空闲时长不会从整批开始算
+                    lastProgressAt=System.currentTimeMillis();reportProgress();
+                    if(result.ok){consecutiveToolFailures=0;consecutiveRefusals=0;toolCircuitOpen=false;}
+                    else if(++consecutiveToolFailures>=maxConsecutiveToolFailures)toolCircuitOpen=true;   // 权限拒绝另有 3 次的提前结束（见 refused），不靠这里
                     JsonObject receiptArgs = new JsonObject();
                     try { receiptArgs = JsonParser.parseString(call.arguments == null ? "{}" : call.arguments).getAsJsonObject(); }
                     catch (RuntimeException ignored) { }
@@ -559,17 +690,23 @@ public class SubAgentLoop {
                 saveTranscript("running");
                 if(toolCircuitOpen){
                     ui.onError("子 agent 连续工具失败 "+consecutiveToolFailures+" 次，已熔断");
-                    return "子 agent 连续工具失败，未完成";
+                    return fail("子 agent 连续工具失败，未完成");
+                }
+                if(refusalCircuit){
+                    // 主流做法（Codex / Claude Code / ZCode）：子 Agent 需要的批准拿不到时，把这条错误明确交回父流程，而不是让它一次次撞墙到轮数用尽
+                    ui.onError("子 agent 连续 "+consecutiveRefusals+" 次被权限/策略拒绝，已结束");
+                    return fail("子Agent连续 "+consecutiveRefusals+" 次被权限/策略拒绝，未完成。最后一条拒绝: "+lastRefusal
+                            +"。请主Agent在前台执行该操作，或放宽该子任务的 allowedTools / scope / 权限模式后重试");
                 }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt(); // 恢复中断标志，不吞掉中断
             if (inRetry[0]) { inRetry[0] = false; ui.onRetryProgress(RetryProgress.none()); } // 瞬时错误重试等待中被真实中断（future.cancel(true)）：复位指示器
             ui.onWarning("子 agent 已中断");
-            return "子 agent 已中断";
+            return interruptedResult();
         } catch (Exception e) {
             ui.onError("子 agent 异常: " + e.getMessage());
-            return "子 agent 异常: " + e.getMessage();
+            return fail("子 agent 异常: " + e.getMessage());
         } finally {
             finished = true;
             List<Steer> leftover = new ArrayList<Steer>();
@@ -587,6 +724,37 @@ public class SubAgentLoop {
         return TurnSemantics.transientFailure(e);
     }
 
+    private static final String EMPTY_OUTPUT_HINT = "[系统续接] 上一次响应只有思考，没有正文也没有工具调用，已达到单次输出上限。"
+            + "本次不要展开推理，直接给出下一步的工具调用（或最终正文）。";
+    private static final String TRUNCATED_CALL_HINT = "[系统续接] 上一次工具调用在输出上限处被截断，工具没有执行，也没有写入历史。"
+            + "不要一次输出整份内容：把要写的内容拆成多批（每批不超过约 2000 字符），本次只生成第一批的工具调用，"
+            + "后续批次在收到结果后再逐批追加。";
+
+    /** 首次撞上限时一次性放大 max_tokens（与 StreamRecoveryPolicy.escalateMaxTokens 同口径）：
+     *  只在子 Agent 自己持有客户端、且模型输出档还是默认档（用户没有显式配大档）时才升 */
+    private boolean escalateMaxTokens() {
+        if (lengthEscalationUsed || escalationTarget <= 0 || !ownClient) return false;
+        int model = escalationModelOutputTokens <= 0 ? 8192 : escalationModelOutputTokens;
+        if (model > escalationDefaultCap) return false;
+        int target = Math.min(escalationTarget, 65536);
+        if (target <= model) return false;
+        lengthEscalationUsed = true;
+        escalatedTo = target;
+        llm.setMaxTokensOverride(target);
+        return true;
+    }
+
+    /** 空转到达上限时的失败回执：原因和下一步要能让主 Agent 直接照着做 */
+    private String outputLimitFailure(String kind, int count) {
+        String how;
+        if (lengthEscalationUsed) how = "已升档 max_tokens=" + escalatedTo;
+        else if (escalationTarget > 0 && !ownClient) how = "未能升档：与主Agent共用客户端";
+        else if (escalationModelOutputTokens > escalationDefaultCap) how = "未升档：模型输出档已显式配置为 " + escalationModelOutputTokens;
+        else how = "未升档";
+        return "子Agent未完成【output_limit】：连续 " + count + " 次" + kind + "且没有产生有效输出（" + how + "）。"
+                + "请缩小该分工的输入或输出体量后重试，或由主Agent接手。";
+    }
+
     private void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
                             boolean withoutThinking, boolean forAction) throws LlmException {
         java.util.Set<String> childControls=java.util.Collections.singleton("todowrite");
@@ -601,16 +769,17 @@ public class SubAgentLoop {
     }
 
     private boolean compactChild(boolean force) {
+        reportProgress();   // 压缩是多次串行摘要请求，可达数分钟：不刷心跳的话主 Agent 看到的 idleSeconds 一路虚高，像卡住
         final List<Message> original=messages;final int originalSize=messages.size();
         final com.minion.core.context.ContextManager originalContext=context;
         final long revision=taskState==null?0:taskState.revision();
         final String taskId=taskState==null?null:taskState.id;
         List<Message> compacted = force
-                ? context.compressForRecovery(messages, "子任务清单:\n" + localTodos.render(), assignment)
+                ? context.compressNewestForRecovery(messages, "子任务清单:\n" + localTodos.render(), assignment)
                 : context.compress(messages, "子任务清单:\n" + localTodos.render(), assignment);
         if(!compactionCurrent(original,originalSize,originalContext,taskId,revision))return false;
         if(!force && compacted==messages && context.shouldCompress(messages))
-            compacted=context.compressForRecovery(messages,"子任务清单:\n" + localTodos.render(),assignment);
+            compacted=context.compressNewestForRecovery(messages,"子任务清单:\n" + localTodos.render(),assignment);
         if (compacted != messages) {
             String invalid = com.minion.core.context.StructuredCheckpoint.validate(compacted);
             if (invalid != null) { ui.onWarning("子Agent" + invalid + "，原文未替换"); return false; }
@@ -799,11 +968,17 @@ public class SubAgentLoop {
             } catch (Exception e) {
                 return ToolResult.error("工具参数 JSON 解析失败: " + e.getMessage());
             }
-            if(!policy.permits(call.name,args)) return ToolResult.error("子Agent工具权限拒绝: "+call.name+"；只读模式禁止写入、Shell、Python及未列入白名单的工具");
-            if (!confirmGate.check(tool, args)) {
+            if(!policy.permits(call.name,args)) return refused("子Agent工具权限拒绝: "+call.name+"；"+(policy.worktreeCommands()
+                    ?"worktree 内只能跑自测类命令：不能联网 / 装包 / 改系统设置，git 只读（不能提交、推送），不起后台进程"
+                    :"只读模式禁止写入、Shell、Python及未列入白名单的工具"));
+            // worktree 自测的 Build test/build/syntax_check：参数已由 WorktreeCommandPolicy 逐项核对、authorizer 也豁免，
+            // 但 BuildTool.isHighRisk 把它们算高危——默认权限模式下非交互“问 = 拒”会把自测整个挡掉，只剩 Bash 一条路
+            String action=args.has("action")&&!args.get("action").isJsonNull()?args.get("action").getAsString().toLowerCase(java.util.Locale.ROOT):"";
+            boolean selfTestBuild=policy.worktreeCommands()&&"Build".equals(call.name)&&BUILD_SELF_TEST.contains(action);
+            if (!selfTestBuild && !confirmGate.check(tool, args)) {
                 if (ConfirmGate.isNonInteractive())
-                    return ToolResult.error("后台子Agent无法交互确认，高危操作已自动拒绝（" + call.name
-                            + "）；请改用只读替代，或把该操作写入报告交主Agent前台执行");
+                    return refused("后台子Agent无法交互确认，高危操作已自动拒绝（"+call.name
+                            +"）；请改用只读替代，或把该操作写入报告交主Agent前台执行。同一子任务连续 3 次被拒就会结束");
                 return ToolResult.error("用户拒绝了该操作（" + call.name + "）");
             }
             ui.onToolCall(call.name, args);

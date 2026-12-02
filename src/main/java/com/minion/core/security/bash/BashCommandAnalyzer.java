@@ -2,9 +2,11 @@ package com.minion.core.security.bash;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -35,13 +37,17 @@ public final class BashCommandAnalyzer {
         public boolean asks() { return kind != Kind.SIMPLE || !findings.isEmpty(); }
     }
 
-    /** 默认只读命令白名单（首词；可经配置扩展——扩展只收紧） */
+    /** 默认只读命令白名单（首词；可经配置扩展——扩展只收紧）。
+     *  2026-12-02：去掉 sed（-i 原地改文件）、python / java（执行任意代码），它们以前让
+     *  `sed -i s/a/b/ f.txt`、`python -c "shutil.rmtree('src')"` 被判成只读、零确认执行；
+     *  加入 git（只读子命令由 GitDiffValidator 判）和 Windows 的查看类命令 */
     private static final Set<String> DEFAULT_READONLY = new HashSet<String>(Arrays.asList(
             "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "find", "pwd", "echo",
             "which", "where", "wc", "file", "stat", "du", "df", "whoami", "hostname", "date",
             "uname", "env", "printenv", "type", "command", "id", "groups", "tty", "true",
-            "rg", "sort", "uniq", "cut", "awk", "sed", "diff", "cmp", "md5sum", "sha1sum",
-            "sha256sum", "basename", "dirname", "realpath", "readlink", "java", "python"));
+            "rg", "sort", "uniq", "cut", "awk", "diff", "cmp", "md5sum", "sha1sum",
+            "sha256sum", "basename", "dirname", "realpath", "readlink", "git",
+            "dir", "tree", "tasklist", "ver", "ipconfig", "systeminfo", "findstr", "vol", "cd"));
 
     private final Set<String> readonlyCommands;
 
@@ -83,6 +89,9 @@ public final class BashCommandAnalyzer {
                 findings.add(new BashChecks.Finding("find-mutating", "find 含改变文件系统的动作 flag"));
             if (word.equals("git") && !GitDiffValidator.passes(sub))
                 findings.add(new BashChecks.Finding("git-mutating", "git 子命令含输出/写参数"));
+            ExternalEffect.Finding external = ExternalEffect.finding(sub);
+            if (external != null)
+                findings.add(new BashChecks.Finding("external-effect", external.reason));
             all.addAll(findings);
             for (BashChecks.Finding f : findings)
                 if (f.check.startsWith("command-substitution") || f.check.startsWith("process-substitution")
@@ -116,8 +125,19 @@ public final class BashCommandAnalyzer {
         // 逐命令验证器
         if (word.equals("find") && !FindValidator.passes(sub)) return false;
         if (word.equals("git") && !GitDiffValidator.passes(sub)) return false;
+        // ipconfig 只有“不带参数”和“/all”是查看；/release /renew /flushdns /dnsclientregisterdns 改网络状态
+        if (word.equals("ipconfig") && !IpconfigValidator.passes(sub)) return false;
         if (!GenericValidator.passes(sub)) return false;
         return true;
+    }
+
+    /** ipconfig：无参数或 /all 才算只读 */
+    static final class IpconfigValidator {
+        static boolean passes(String sub) {
+            String[] tokens = sub.trim().split("\\s+");
+            if (tokens.length <= 1) return true;
+            return tokens.length == 2 && tokens[1].equalsIgnoreCase("/all");
+        }
     }
 
     /** 管道本身允许只读链（ls | grep）；重定向出文件则非只读（> 目标在上层已拦） */
@@ -174,6 +194,66 @@ public final class BashCommandAnalyzer {
 
     // ==================== 逐命令验证器 ====================
 
+    /**
+     * 联网 / 装包 / 改系统状态类命令：离开本机或改动本机配置，不论交互与否都要过人
+     * （交互执行 → 弹确认；后台子 Agent 这类非交互路径 → 拒绝）。以前 curl -d @.env、wget、pip install、
+     * npm install、net user、certutil、sc stop 都是“简单命令、无告警”，零确认直接跑（2026-12-02 审查）。
+     */
+    static final class ExternalEffect {
+        static final class Finding { final String reason; Finding(String r) { reason = r; } }
+
+        private static final Set<String> ALWAYS = new HashSet<String>(Arrays.asList(
+                "curl", "wget", "certutil", "bitsadmin", "npx", "bcdedit", "diskpart", "vssadmin", "netsh",
+                "rundll32", "regsvr32", "mshta", "wscript", "cscript", "schtasks", "winget", "choco", "scoop",
+                "ftp", "tftp", "telnet", "nc", "ncat", "ssh", "scp", "sftp", "msbuild"));
+        private static final Map<String, Set<String>> CONDITIONAL = new HashMap<String, Set<String>>();
+
+        static {
+            CONDITIONAL.put("pip", set("install", "uninstall", "download"));
+            CONDITIONAL.put("pip3", set("install", "uninstall", "download"));
+            CONDITIONAL.put("npm", set("install", "i", "add", "update", "up", "uninstall", "remove", "rm",
+                    "publish", "exec", "x", "init", "link", "ln"));
+            CONDITIONAL.put("yarn", set("add", "remove", "install", "publish", "dlx"));
+            CONDITIONAL.put("pnpm", set("add", "remove", "install", "publish", "dlx"));
+            CONDITIONAL.put("net", set("user", "localgroup", "group", "share", "start", "stop", "accounts",
+                    "sessions", "password", "time", "file", "computer"));
+            CONDITIONAL.put("sc", set("config", "delete", "start", "stop", "create", "failure", "boot", "flag", "sdset"));
+            CONDITIONAL.put("reg", set("add", "delete", "import", "export", "load", "unload", "restore", "restorekey"));
+            CONDITIONAL.put("wmic", set("delete", "call"));
+            CONDITIONAL.put("git", set("push", "pull", "fetch", "clone", "remote"));
+            CONDITIONAL.put("python", set("-m"));
+            CONDITIONAL.put("python3", set("-m"));
+        }
+
+        private static Set<String> set(String... values) {
+            return new HashSet<String>(Arrays.asList(values));
+        }
+
+        static Finding finding(String sub) {
+            String[] tokens = sub.trim().split("\\s+");
+            if (tokens.length == 0) return null;
+            String word = com.minion.core.tools.DangerousCommands.firstToken(tokens[0]);
+            if (word.isEmpty()) return null;
+            if (ALWAYS.contains(word)) return new Finding("联网 / 改系统状态类命令: " + word);
+            Set<String> verbs = CONDITIONAL.get(word);
+            if (verbs == null || tokens.length < 2) return null;
+            String verb = tokens[1].toLowerCase(Locale.ROOT);
+            if (word.equals("git")) {
+                // git remote / git remote -v 只是查看
+                if (verb.equals("remote") && (tokens.length == 2 || tokens[2].equals("-v"))) return null;
+                return verbs.contains(verb) ? new Finding("git 联网子命令: " + verb) : null;
+            }
+            if (word.startsWith("python") && verb.equals("-m")) {
+                // python -m pip install / python -m http.server 之类：模块名在下一个词
+                String module = tokens.length >= 3 ? tokens[2].toLowerCase(Locale.ROOT) : "";
+                if (module.equals("pip") || module.equals("http") || module.equals("ensurepip"))
+                    return new Finding("python -m " + module + ": 装包或起服务");
+                return null;
+            }
+            return verbs.contains(verb) ? new Finding(word + " " + verb + ": 改系统状态 / 装包") : null;
+        }
+    }
+
     /** find：封禁改变文件系统的动作 flag（-delete/-exec/-execdir/-ok/-okdir 及 fprint 族） */
     static final class FindValidator {
         private static final String[] BANNED = {"-delete", "-exec", "-execdir", "-ok", "-okdir",
@@ -205,8 +285,9 @@ public final class BashCommandAnalyzer {
             String subCmd = tokens[1];
             if (!SAFE_SUB.contains(subCmd)) return false;                               // push/reset/commit... 非只读
             if (subCmd.equals("remote") && tokens.length >= 3 && !tokens[2].equals("-v")) return false;
-            if (subCmd.equals("branch") && tokens.length >= 3 && (tokens[2].equals("-d") || tokens[2].equals("-D") || tokens[2].equals("-m"))) return false;
-            if (subCmd.equals("tag") && tokens.length >= 3 && (tokens[2].equals("-d") || tokens[2].equals("-f"))) return false;
+            // branch / tag：带任何非开关参数就是新建、改名或删除（git branch foo、git tag v1），只有纯列出才算只读
+            if ((subCmd.equals("branch") || subCmd.equals("tag")) && tokens.length >= 3)
+                for (int i = 2; i < tokens.length; i++) if (!tokens[i].startsWith("-")) return false;
             if (subCmd.equals("stash") && tokens.length >= 3 && !tokens[2].equals("list")) return false;
             // diff 段 safeFlags 校验
             boolean isDiff = false;

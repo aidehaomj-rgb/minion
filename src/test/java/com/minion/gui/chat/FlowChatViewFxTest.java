@@ -35,7 +35,7 @@ import static org.junit.Assert.assertFalse;
  * 块序判定本身由 TranscriptModelTest 锁定，这里只验证模型 → 节点的渲染。
  */
 public class FlowChatViewFxTest {
-    @BeforeClass public static void startFx() { new JFXPanel(); Platform.setImplicitExit(false); }
+    @BeforeClass public static void startFx() { StreamCoalescer.viewIntervalNanos = 0; new JFXPanel(); Platform.setImplicitExit(false); }
 
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
 

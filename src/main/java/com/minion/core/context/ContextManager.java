@@ -1,5 +1,6 @@
 package com.minion.core.context;
 
+import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.llm.LlmClient;
 import com.minion.core.llm.Message;
 
@@ -63,6 +64,13 @@ public class ContextManager {
     private static final int AUTO_COMPACT_TRIP_AFTER = 3;
     private volatile int keepRecent;
     private volatile LlmClient llm;
+    /** 压缩期间用户中断：置位后各段递归立即放弃、本次 compress 原样返回；每次 compress 开头复位。
+     *  2026-12-02 内网实测：停止按钮只取消了当前那一个请求，递归的其余各段照发——按了停止还要等整棵压缩树跑完。
+     *  与 Claude Code 一致：用户中止直接结束压缩，不报错、不重试。 */
+    private volatile boolean compressionAborted;
+    private volatile int compressionCalls;
+    /** 恢复路径只概括最新一段时，写进摘要请求的说明：更早的回合没有纳入摘要（原文已归档） */
+    private volatile String compressionTruncationNote;
     private final int systemTokens;    // system 提示词 token 估算在构造时固定，保持不变
     /** 最近一次 compress 是否真正尝试过压缩（take>0）：false = 真无可压缩（条数/token 未达），
      *  true = 已尝试但 LLM 调用失败原样返回。供 AgentLoop 区分"暂无可压缩"与"压缩失败"提示 */
@@ -178,6 +186,9 @@ public class ContextManager {
 
     /** 最近一次 compress 是否真正尝试过压缩（供"压缩失败"与"暂无可压缩"文案区分） */
     public boolean lastCompressAttempted() { return lastCompressAttempted; }
+
+    /** 最近一次 compress 是否因用户中断而整项放弃（原历史未改动） */
+    public boolean compressionAborted() { return compressionAborted; }
 
     /** 比例线的比例（0~1，如 0.8 = 窗口的 80%）。自动压缩点留空时才参与；显式填写后只用于给子 Agent 传参 */
     public double threshold() { return threshold; }
@@ -376,6 +387,18 @@ public class ContextManager {
         }
         List<Message> out = new ArrayList<Message>(messages.size());
         Set<String> droppedControlCalls = new HashSet<String>();
+        // 协调结果必须让模型看到（child_status / child_wait / child_review 的逐条状态、attempt、报错）：
+        // 以前控制类结果整段不进请求，模型只能从任务状态渲染里看到每条结果前后约 350 字的片段，多条子任务时
+        // 谁失败、第几次尝试、为什么被拒都看不见（2026-12-02 五路审查确认）。只保留最近 2 次 AgentControl 的调用与结果，
+        // 更早的与其它内部控制（TodoWrite / Context / Skill）照旧不进请求——它们的状态已由任务状态渲染表达。
+        Set<String> recentCoordination = new HashSet<String>();
+        Set<String> calledIds = new HashSet<String>();   // 只保留配对完整的：没有对应 tool_call 的孤立结果发给模型会 400
+        for (Message m : messages) if (m.toolCalls != null) for (com.minion.core.llm.ToolCall c : m.toolCalls) if (c.id != null) calledIds.add(c.id);
+        for (int i = messages.size() - 1; i >= 0 && recentCoordination.size() < 2; i--) {
+            Message m = messages.get(i);
+            if (m.role == Message.Role.TOOL && coordinationControl(m.name) && m.toolCallId != null && calledIds.contains(m.toolCallId))
+                recentCoordination.add(m.toolCallId);
+        }
         java.util.Map<String,Integer> lastToolOutput=new java.util.HashMap<String,Integer>();
         for(int i=0;i<messages.size();i++) {
             Message m=messages.get(i);
@@ -387,7 +410,8 @@ public class ContextManager {
             if (src.role == Message.Role.TOOL && src.toolCallId != null
                     && droppedControlCalls.contains(src.toolCallId)) continue;
             if (src.role == Message.Role.TOOL && internalControl(src.name)
-                    && !preserved.contains(src.name.toLowerCase(java.util.Locale.ROOT))) continue;
+                    && !preserved.contains(src.name.toLowerCase(java.util.Locale.ROOT))
+                    && !recentCoordination.contains(src.toolCallId)) continue;
             if (SkillResidency.isSkill(src) || SkillResidency.isReference(src)) {
                 if (skills.resident.contains(i)) { /* body remains within the shared count/character budget */ }
                 else if (skills.references.contains(i)) { out.add(copyMessage(SkillResidency.reference(src))); continue; }
@@ -435,7 +459,8 @@ public class ContextManager {
                 List<com.minion.core.llm.ToolCall> calls = new ArrayList<com.minion.core.llm.ToolCall>();
                 for (com.minion.core.llm.ToolCall srcCall : m.toolCalls) {
                     if (internalControl(srcCall.name)
-                            && !preserved.contains(srcCall.name.toLowerCase(java.util.Locale.ROOT))) {
+                            && !preserved.contains(srcCall.name.toLowerCase(java.util.Locale.ROOT))
+                            && !recentCoordination.contains(srcCall.id)) {
                         if (srcCall.id != null) droppedControlCalls.add(srcCall.id);
                         continue;
                     }
@@ -509,6 +534,11 @@ public class ContextManager {
         return normalized.equals("agentcontrol") || normalized.equals("todowrite")
                 || normalized.equals("discovertools") || normalized.equals("context")
                 || normalized.equals("skill");
+    }
+
+    /** 子任务协调的控制面（child_status / child_wait / child_review / child_cancel / child_retry …）：结果必须回给模型 */
+    private static boolean coordinationControl(String name) {
+        return name != null && "agentcontrol".equals(name.toLowerCase(java.util.Locale.ROOT));
     }
 
     private static boolean visible(String text) {
@@ -663,7 +693,25 @@ public class ContextManager {
 
     private List<Message> compress(List<Message> messages, int requestedKeep, boolean force,
                                    String taskState, String objective) {
+        return compress(messages, requestedKeep, force, taskState, objective, false);
+    }
+
+    /**
+     * 服务端超限 / 首 token 超时后的自动恢复用这个，而不是 {@link #compressForRecovery}：只发一次请求概括最新的一段历史，
+     * 更早的链不再逐段摘要（随采纳一起归档，Memory.read_task 仍可读到）。
+     * 与 Claude Code 的 compact 一致——一次请求概括全部，请求本身过长就丢弃最早的部分重试（CC-1180）。
+     * 内网慢模型吞不下整段历史：原先切段摘要再两两合并，9.8 万 token 要 7～8 次串行请求、十几分钟。
+     */
+    public List<Message> compressNewestForRecovery(List<Message> messages, String taskState, String objective) {
+        return compress(messages, EMERGENCY_KEEP, true, taskState, objective, true);
+    }
+
+    private List<Message> compress(List<Message> messages, int requestedKeep, boolean force,
+                                   String taskState, String objective, boolean newestOnly) {
         lastCompressedPrefixCount.set(0);
+        compressionAborted = false;
+        compressionCalls = 0;
+        compressionTruncationNote = null;
         // 超长单链先按消息均分拆成 ≤ SEGMENT_MIN 的子链：否则单链段无法在链边界二分，
         // splitByTokens 会把 mid 钳回 from，产生同参数递归 → 无限递归栈溢出
         List<List<Message>> chains = splitOversizedChains(chunkChains(messages));
@@ -693,8 +741,8 @@ public class ContextManager {
         if (compressionControl != null && latestRequirement != null && !latestRequirement.equals(controlObjective))
             compressionControl += "\n【最新有效用户要求：高于冲突的原目标、旧摘要和旧计划】\n" + compactTask(latestRequirement);
         SegResult res;
-        try { res = compressChains(chains, 0, take, oldSummary); }
-        finally { compressionControl = null; }
+        try { res = newestOnly ? compressNewest(chains, take, oldSummary) : compressChains(chains, 0, take, oldSummary); }
+        finally { compressionControl = null; compressionTruncationNote = null; }
         if (res == null) {
             System.err.println("[minion] 压缩失败，跳过本轮");
             return messages;
@@ -810,6 +858,7 @@ public class ContextManager {
      *  整体成功 → 单摘要；失败且段 > SEGMENT_MIN → token 均衡二分递归；
      *  失败且已最小段 → prefix(如有)+原文。返回 null = 本段整体失败。 */
     private SegResult compressChains(List<List<Message>> chains, int from, int to, String prefix) {
+        if (compressionAborted) return null;   // 用户已中断：余下各段不再发请求，整次压缩按失败返回
         String batch=buildBatch(chains, from, to);
         // A nominal 1M chat window does not mean the local summarizer can digest a
         // 200K+ batch reliably. Split before sending, rather than waiting for a 400/timeout.
@@ -864,15 +913,40 @@ public class ContextManager {
         return new SegResult(null, out);
     }
 
+    /**
+     * 恢复路径：取最新的、连同已有摘要和控制记录不超过单批上限的几条链，一次请求概括；[0, from) 的早期链不进入结果
+     * （Claude Code 的 truncateHeadForPTLRetry：丢掉最早的部分，有损但能解困）。这一段仍超长（单条巨型链）
+     * 或摘要失败时沿用 {@link #compressChains} 的二分降级；整段失败返回 null，调用方原样返回历史。
+     */
+    private SegResult compressNewest(List<List<Message>> chains, int take, String prefix) {
+        int from = take - 1;
+        while (from > 0 && batchTokens(chains, from - 1, take, prefix) <= COMPRESS_BATCH_SAFE_TOKENS) from--;
+        if (from > 0) compressionTruncationNote = "\n[更早的 " + from + " 个回合没有纳入本次摘要：原文已归档，可按来源检索；"
+                + "其中未在已有摘要或当前控制记录里出现的内容，不得凭空推断。]\n";
+        return compressChains(chains, from, take, prefix);
+    }
+
+    private int batchTokens(List<List<Message>> chains, int from, int to, String prefix) {
+        return TokenCounter.estimate(buildBatch(chains, from, to)) + TokenCounter.estimate(prefix)
+                + TokenCounter.estimate(compressionControl);
+    }
+
     /** 拼压缩批次文本；prefix 非空时置于批次前（上游摘要参与下游合并） */
     private String callLlm(String prefix, String batch) {
+        if (compressionAborted) return null;
         StringBuilder sb = new StringBuilder();
         if (compressionControl != null) sb.append(compressionControl).append('\n');
         if (prefix != null) sb.append(prefix).append('\n');
+        if (compressionTruncationNote != null) sb.append(compressionTruncationNote);
         sb.append(batch);
-        // §1.6 SideQuery：侧路压缩摘要统一通道（≤2 次重试、限流/过载即弃、失败不中断主循环）
-        return com.minion.core.llm.SideQuery.complete(llm,
+        // §1.6 SideQuery：侧路压缩摘要统一通道（≤2 次重试、限流/过载即弃、失败不中断主循环）。
+        // 被用户取消的请求不得重试，并要让整次压缩立即放弃：否则按了停止，其余各段的请求照发
+        com.minion.core.llm.SideQuery.Outcome outcome = com.minion.core.llm.SideQuery.completeTracked(llm,
                 Collections.singletonList(Message.taskControl(sb.toString())), COMPRESS_SYSTEM, "compact");
+        if (outcome.cancelled) compressionAborted = true;
+        compressionCalls++;
+        DiagnosticLog.info("compact", "压缩摘要请求 " + compressionCalls + (outcome.text == null ? " 失败" : " 完成"));
+        return outcome.text;
     }
 
     private String buildBatch(List<List<Message>> chains, int from, int to) {

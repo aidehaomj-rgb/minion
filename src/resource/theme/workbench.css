@@ -1991,7 +1991,8 @@
 .minion-workbench .palette-footer { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 4 4 0 4; }
 .minion-workbench .global-search-scope { -fx-text-fill: -wb-secondary; -fx-font-size: 12px; }
 
-/* ===== 一体顶栏（路线图 T10，仅新对话界面）：单行 38px；经典界面的 .topbar 两行布局不受影响 ===== */
+/* ===== 一体顶栏（路线图 T10，仅新对话界面）：单行；经典界面的 .topbar 两行布局不受影响。
+   栏高与这里的文字大小以文末「左侧栏与一体顶栏的字号」一节为准（2026-12-02 起 44px、19px） ===== */
 .minion-workbench .unified-topbar {
     -fx-padding: 0 6 0 10; -fx-spacing: 8; -fx-alignment: center-left;
     -fx-min-height: 38; -fx-pref-height: 38; -fx-max-height: 38;
@@ -2016,7 +2017,7 @@
     -fx-background-color: -wb-surface; -fx-background-radius: 4; -fx-padding: 1 6;
     -fx-border-color: -wb-border; -fx-border-radius: 4; -fx-text-fill: -wb-secondary; -fx-font-size: 11px;
 }
-/* 紧凑页签：22px 高的胶囊页签，不带底边线；选中态与经典界面同色 */
+/* 紧凑页签：胶囊页签，不带底边线；选中态与经典界面同色（高度以文末那一节为准） */
 .minion-workbench .unified-topbar .conversation-tabs > .tab-header-area { -fx-padding: 2 0 0 0; -fx-pref-height: 24; }
 .minion-workbench .unified-topbar .conversation-tabs .tab-header-background { -fx-background-color: transparent; }
 .minion-workbench .unified-topbar .conversation-tabs { -fx-tab-min-height: 22; -fx-tab-max-height: 24; }
@@ -2167,3 +2168,29 @@
 .minion-workbench .dashboard-share-text-1 { -fx-text-fill: -wb-success; }
 .minion-workbench .dashboard-share-text-2 { -fx-text-fill: -wb-tool; }
 .minion-workbench .dashboard-share-text-3 { -fx-text-fill: -wb-warn; }
+
+/* ===== 左侧栏与一体顶栏的字号（2026-12-02）：与中间正文一致 =====
+   2.4.14 把中间正文调大（用户消息气泡 .log-body、输入框 19px）时，左侧栏仍是 13～15px、一体顶栏仍是 11～13px，
+   看上去小一号。用户要求“与中间的文字大小一致”：这两处的文字统一用正文的 19px，层级只靠颜色和粗细区分。
+   为了放得下大字，顶栏里的页签与搜索入口加高了几像素；布局、配色、图标都没动。经典界面的两行顶栏不在这里。 */
+.minion-workbench .project-sidebar .sidebar-nav,
+.minion-workbench .project-sidebar .project-heading,
+.minion-workbench .project-sidebar .sidebar-count,
+.minion-workbench .project-sidebar .cell-time,
+.minion-workbench .project-sidebar .sidebar-more,
+.minion-workbench .project-sidebar .sidebar-empty,
+.minion-workbench .project-sidebar .sidebar-row-label,
+.minion-workbench .project-sidebar .list-cell.project-row .sidebar-row-label,
+.minion-workbench .project-sidebar .text-field,
+.minion-workbench .project-sidebar .project-hint,
+.minion-workbench .topbar-crumb,
+.minion-workbench .unified-topbar .workspace-top-action,
+.minion-workbench .unified-topbar .conversation-tabs .tab-label,
+.minion-workbench .palette-trigger-hint,
+.minion-workbench .palette-trigger-key {
+    -fx-font-size: 19px;
+}
+.minion-workbench .unified-topbar { -fx-min-height: 44; -fx-pref-height: 44; -fx-max-height: 44; }
+.minion-workbench .unified-topbar .conversation-tabs { -fx-tab-min-height: 28; -fx-tab-max-height: 30; }
+.minion-workbench .unified-topbar .conversation-tabs > .tab-header-area { -fx-pref-height: 30; }
+.minion-workbench .palette-trigger { -fx-min-height: 30; -fx-background-radius: 15; -fx-border-radius: 15; }

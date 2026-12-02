@@ -45,6 +45,7 @@ public class CompactionServiceFenceTest {
         @Override public void noteAutoCompressOutcome(boolean ok) { outcomes.add(ok); }
         @Override public List<Message> compress(List<Message> messages, String state, String objective) { return run(false); }
         @Override public List<Message> compressForRecovery(List<Message> messages, String state, String objective) { return run(true); }
+        @Override public List<Message> compressNewestForRecovery(List<Message> messages, String state, String objective) { return run(true); }
         private List<Message> run(boolean recovery) {
             compressCalls++; lastRecovery = recovery; duringCompress.run(); return result;
         }

@@ -14,6 +14,10 @@ import java.util.*;
 public final class SyntaxDiagnostics {
     private SyntaxDiagnostics(){}
 
+    /** JS/TS：这些关键字后面出现的 / 是正则字面量的开头，不是除法 */
+    private static final Set<String> REGEX_KEYWORDS=new HashSet<String>(Arrays.asList(
+            "return","case","typeof","instanceof","in","of","new","delete","void","throw","do","else","yield","await"));
+
     public static String check(Workspace workspace,Path file){
         if(file==null)return "";
         try{
@@ -45,12 +49,16 @@ public final class SyntaxDiagnostics {
         String triple="";
         boolean python="py".equals(language),rust="rs".equals(language);
         boolean js=Arrays.asList("js","ts","jsx","tsx").contains(language);
+        // 三引号字符串：Python、Java 文本块、Kotlin 原始字符串、C# 原始字符串。以前只认 Python，
+        // Java 文本块里的每个 " 都按普通字符串开/闭来数，块里有一个落单的引号或一个撇号，后面的代码就全部数错
+        boolean tripleQuotes=python||Arrays.asList("java","kt","kts","cs").contains(language);
         for(int i=0;i<text.length();i++){
             char c=text.charAt(i),n=i+1<text.length()?text.charAt(i+1):0;
             if(lineComment){if(c=='\n')lineComment=false;continue;}
             if(blockComment){if(c=='*'&&n=='/'){blockComment=false;i++;}continue;}
             if(!triple.isEmpty()){
-                if(text.startsWith(triple,i)){triple="";i+=2;}
+                // 连续四个以上引号时前一个是内容、最后三个才是结束（"""" = 一个引号 + 结束符）
+                if(text.startsWith(triple,i)&&!(i+3<text.length()&&text.charAt(i+3)==triple.charAt(0))){triple="";i+=2;}
                 else if(c=='\\')i++;
                 continue;
             }
@@ -65,6 +73,11 @@ public final class SyntaxDiagnostics {
             if(js&&c=='/'){
                 int p=i-1;while(p>=0&&Character.isWhitespace(text.charAt(p)))p--;
                 boolean regex=p<0||"=(:,[!&|?{};>".indexOf(text.charAt(p))>=0;
+                if(!regex&&p>=0&&(Character.isLetter(text.charAt(p))||text.charAt(p)=='_')){
+                    // return /[(]/ 、 case /x/: 、 typeof /x/ 后面的斜杠是正则不是除法
+                    int s=p;while(s>=0&&(Character.isLetterOrDigit(text.charAt(s))||text.charAt(s)=='_'))s--;
+                    regex=REGEX_KEYWORDS.contains(text.substring(s+1,p+1));
+                }
                 if(regex){
                     boolean inClass=false;
                     for(i=i+1;i<text.length();i++){
@@ -79,7 +92,7 @@ public final class SyntaxDiagnostics {
                 }
             }
             if(python&&c=='#'){lineComment=true;continue;}
-            if(python&&(text.startsWith("\"\"\"",i)||text.startsWith("'''",i))){
+            if((tripleQuotes&&text.startsWith("\"\"\"",i))||(python&&text.startsWith("'''",i))){
                 triple=text.substring(i,i+3);i+=2;continue;
             }
             if(c=='`'&&!python){backtick=true;continue;}

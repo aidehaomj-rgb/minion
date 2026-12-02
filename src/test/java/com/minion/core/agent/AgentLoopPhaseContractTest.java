@@ -102,9 +102,11 @@ public class AgentLoopPhaseContractTest {
         return names;
     }
 
+    // 2026-12-02：callModelWithRetry 首次首 token 超时不再立刻压缩，改走退避重试；重试中再次超时才压缩一次，
+    // 并借用循环后的那一个“重进下一轮”出口（restartRound 6 → 5，内层 break 6 → 7）
     private static final String[][] EXITS = {
         // method signature fragment, holder inside the method, exitTurn, restartRound, inner break, inner continue
-        {"callModelWithRetry\\(",      "response", "5",  "6",  "6", "0"},
+        {"callModelWithRetry\\(",      "response", "5",  "5",  "7",  "0"},
         {"classifyStreamOutcome\\(",  "out",      "11", "10", "1", "0"},
         {"evaluateCompletionGate\\(", "out",      "10", "9",  "1", "0"},
         {"dispatchToolBatch\\(",       "out",      "0",  "0",  "1", "1"},

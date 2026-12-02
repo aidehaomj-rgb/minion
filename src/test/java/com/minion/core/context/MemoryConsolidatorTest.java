@@ -18,6 +18,34 @@ public class MemoryConsolidatorTest {
 
     private Path root() throws Exception { return tmp.newFolder().toPath(); }
 
+    /** 整理与条目写操作互斥：写操作持锁期间整理要等它结束再取快照。不互斥的话，整理按过期快照写出的索引会被
+     *  写操作末尾的“删掉 MEMORY.md”删掉（或反过来把刚删的条目又写回索引），下次整理默认要等 24 小时 */
+    @Test public void consolidateWaitsForAnInFlightMutation() throws Exception {
+        Path project = root();
+        ProjectMemoryStore store = new ProjectMemoryStore(project);
+        ProjectMemoryStore.Entry entry = store.remember("project", "项目约定：报告使用 A4", "用户明确要求");
+        store.setVerified(entry.id, true);
+        final Object lock = store.mutationLock();
+        final java.util.concurrent.CountDownLatch held = new java.util.concurrent.CountDownLatch(1);
+        Thread writer = new Thread(() -> {
+            synchronized (lock) {
+                held.countDown();
+                try { Thread.sleep(600); }
+                catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                try { store.setDisabled(entry.id, true); }
+                catch (java.io.IOException ignored) { }
+            }
+        }, "mutation-holder");
+        writer.start();
+        assertTrue(held.await(10, java.util.concurrent.TimeUnit.SECONDS));
+        new MemoryConsolidator(project, null, 24).consolidate();
+        writer.join(10000);
+        Path index = project.resolve(".minion").resolve("memory").resolve("MEMORY.md");
+        assertTrue("整理结束后索引应在（写操作已先完成并删除旧索引，整理重写了新的）", Files.isRegularFile(index));
+        String text = new String(Files.readAllBytes(index), StandardCharsets.UTF_8);
+        assertFalse(text, text.contains("报告使用 A4"));   // 快照取自写操作之后
+    }
+
     /** 时间门：上次整理 <24h 拦截 */
     @Test public void timeGateBlocksFreshConsolidation() throws Exception {
         Path project = root();

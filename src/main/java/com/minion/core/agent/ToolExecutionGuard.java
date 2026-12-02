@@ -105,7 +105,7 @@ public final class ToolExecutionGuard {
             return Arrays.asList("network","console","page").contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
         if("Process".equals(name)&&args.has("action"))
             return Arrays.asList("list","status","output","wait").contains(args.get("action").getAsString());
-        if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex","LSP","Sleep","TaskOutput").contains(name)) return true;
+        if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex","LSP","Sleep","TaskOutput","StructuredOutput").contains(name)) return true;   // StructuredOutput 只输出结果，不该拿主目录写锁
         if("RuntimeJobs".equals(name)&&args.has("action"))return Arrays.asList("list","inspect","reconcile").contains(args.get("action").getAsString());
         if("Bash".equals(name)&&args.has("command")&&!args.get("command").isJsonNull())
             return BashTool.provablyReadOnly(args.get("command").getAsString());
@@ -216,6 +216,31 @@ public final class ToolExecutionGuard {
         catch(InterruptedException cancelled){Thread.currentThread().interrupt();throw cancelled;}
         finally{if(hooked)fileLock.writeLock().unlock();}
     }
+    /**
+     * 会话切入 worktree 期间（EnterWorktree）：带路径的写操作只能落在 worktree 里，主目录的文件要改先 ExitWorktree。
+     * 只拦“项目根之内、worktree 之外”的目标；临时目录、技能目录这些额外放行目录不受影响。
+     * Bash 这类不带路径的命令管不到（本机没有 OS 沙箱），它们的当前目录就是 worktree。
+     */
+    private ToolResult worktreeWriteBoundary(Tool tool,JsonObject args){
+        Path worktree=workspace.worktreeRoot();if(worktree==null||args==null)return null;
+        Path project=Paths.get(workspace.workDir()).toAbsolutePath().normalize();
+        java.util.List<String> raws=new ArrayList<String>(com.minion.core.tools.TextEditTools.targetPaths(tool.name(),args));
+        for(String key:new String[]{"path","notebook_path","outputPath","cwd"})
+            if(args.has(key)&&args.get(key).isJsonPrimitive()&&args.get(key).getAsJsonPrimitive().isString())raws.add(args.get(key).getAsString());
+        for(String raw:raws){
+            if(raw==null||raw.trim().isEmpty())continue;
+            Path target;
+            try{target=PathsGuard.resolve(workspace.cwd().toString(),raw).toAbsolutePath().normalize();}
+            catch(java.nio.file.InvalidPathException unparsable){return blockedByWorktree(worktree,raw);}   // 解析不了的路径：不放行
+            if(target.startsWith(worktree)||!target.startsWith(project))continue;
+            return blockedByWorktree(worktree,target.toString());
+        }
+        return null;
+    }
+    private static ToolResult blockedByWorktree(Path worktree,String target){
+        return ToolResult.errorWithoutSideEffects("当前已切入 worktree（"+worktree+"），不能改主目录的文件: "+target
+                +"；要改主目录的文件请先 ExitWorktree");
+    }
     private ToolResult executeCore(Tool tool,JsonObject args) throws Exception {
         if(readOnlyTurn&&!readOnly(tool,args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.error("当前为计划/审查只读回合，禁止写入、执行型命令或外部副作用: "+tool.name());
@@ -288,6 +313,7 @@ public final class ToolExecutionGuard {
                 if(child&&Files.exists(guarded)&&seen==null) return ToolResult.error("子Agent修改已有文件必须先Read，避免覆盖其他Agent结果: "+guarded);
             }
             boolean sideEffect=!readOnly(tool,args);
+            if(sideEffect){ToolResult outside=worktreeWriteBoundary(tool,args);if(outside!=null)return outside;}
             boolean mutation=sideEffect&&!ReliabilityService.repeatableValidation(tool.name(),args);
             if(sideEffect&&mutationAuthorizer!=null)try{mutationAuthorizer.authorize(tool.name(),args);}
             catch(Exception denied){if(denied instanceof InterruptedException)Thread.currentThread().interrupt();return ToolResult.errorWithoutSideEffects("写入范围/调度核对未通过，本次未执行: "+denied.getMessage());}

@@ -47,7 +47,11 @@ public class FeatureFlagsTest {
         assertEquals("true", secret.legacyDefault);
         FeatureFlags.Flag read = find("read.ccSemantics");
         assertFalse(read.securityException);
-        assertEquals("false", read.legacyDefault);
+        assertEquals("false", find("hooks.enabled").legacyDefault);
+        // 2026-12-02 毕业为默认开启的几项
+        for (String graduated : new String[]{"read.ccSemantics", "instructions.enabled", "toolsearch.enabled",
+                "tools.parallel.metadataDriven", "memory.dream.enabled"})
+            assertEquals(graduated, "true", find(graduated).legacyDefault);
     }
 
     private static FeatureFlags.Flag find(String key) {
@@ -57,7 +61,7 @@ public class FeatureFlagsTest {
 
     @Test public void readsDefaultValueWithSourceTrace() throws Exception {
         FeatureFlags flags = new FeatureFlags(configWith(null));
-        assertFalse(flags.enabled("read.ccSemantics"));
+        assertFalse(flags.enabled("read.ccSemantics"));   // 本测试的 classpath 默认资源里显式写的是 false
         assertEquals("默认值（legacy）", flags.source("read.ccSemantics"));
         assertTrue(flags.enabled("secret.store.v2"));
         assertEquals("默认值（legacy）", flags.source("secret.store.v2"));

@@ -28,7 +28,8 @@ public final class ProjectMemoryStore {
     private final SourceFingerprintBatch.Hasher sourceHasher;
     private static final Object[] MUTATIONS = new Object[64];
     static { for (int i = 0; i < MUTATIONS.length; i++) MUTATIONS[i] = new Object(); }
-    private Object mutationLock() {
+    /** 条目目录对应的变更锁（静态条带）。包内可见：MemoryConsolidator 重建 MEMORY.md 时与条目写操作互斥 */
+    Object mutationLock() {
         String key = entries.toAbsolutePath().normalize().toString();
         if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) key = key.toLowerCase(Locale.ROOT);
         return MUTATIONS[(key.hashCode() & 0x7fffffff) % MUTATIONS.length];

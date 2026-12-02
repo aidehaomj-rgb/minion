@@ -158,6 +158,7 @@ public class SessionManager {
     private final java.util.Map<String, com.minion.core.tools.dev.ProcessTool> processBySession =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.tools.dev.ProcessTool>();
     private final java.util.Map<SessionHandle,com.minion.core.agent.LocalJobs> localJobs=new java.util.concurrent.ConcurrentHashMap<SessionHandle,com.minion.core.agent.LocalJobs>();
+    private final java.util.Map<String,com.minion.core.agent.LocalJobs> ledgersBySession=new java.util.concurrent.ConcurrentHashMap<String,com.minion.core.agent.LocalJobs>();
     private final java.util.Map<String,String> localJobErrors=new java.util.concurrent.ConcurrentHashMap<String,String>();
     private final java.util.concurrent.ScheduledExecutorService jobClock=java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"minion-local-jobs");t.setDaemon(true);return t;});
     /** 会话线程/MCP 连接线程/jobClock 线程都会触发 notify*；写少读多，用 COW 防遍历-注册竞态 */
@@ -296,9 +297,19 @@ public class SessionManager {
             }
         }
         com.minion.core.agent.LocalJobs existing=localJobs.get(h);if(existing!=null)return existing;
-        com.minion.core.agent.LocalJobs fresh=new com.minion.core.agent.LocalJobs(ctx.workspace,
-                root.resolve(".minion").resolve("reliability").resolve(h.id));
+        com.minion.core.agent.LocalJobs fresh=ledgerFor(h.id,ctx.workspace);
         com.minion.core.agent.LocalJobs prior=localJobs.putIfAbsent(h,fresh);localJobErrors.remove(h.id);return prior==null?fresh:prior;
+    }
+
+    /** 按会话 ID 共享的同一份计划任务账本。CronTool（Agent 建任务）和上面的调度器（按时触发）必须拿同一个实例：
+     *  账本只在构造时读一次文件、之后全在内存里，以前各 new 一个，Agent 建的任务调度器看不见，重启前不会触发，
+     *  调度器下一次保存还会用旧的内存列表把它覆盖掉（2026-12-02 审查） */
+    private com.minion.core.agent.LocalJobs ledgerFor(String sessionId,Workspace ws)throws java.io.IOException{
+        com.minion.core.agent.LocalJobs existing=ledgersBySession.get(sessionId);if(existing!=null)return existing;
+        com.minion.core.agent.LocalJobs fresh=new com.minion.core.agent.LocalJobs(ws,
+                Paths.get(ws.workDir()).resolve(".minion").resolve("reliability").resolve(sessionId));
+        com.minion.core.agent.LocalJobs prior=ledgersBySession.putIfAbsent(sessionId,fresh);
+        return prior==null?fresh:prior;
     }
     private void reportJobError(SessionHandle h,Exception e){
         String message=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();
@@ -542,6 +553,10 @@ public class SessionManager {
         if (missingModel) controller.onWarning("原会话模型「" + previousModel
                 + "」已不存在，已回退到「" + mc.displayName + "」，可在输入框重新选择。");
         if (restored150k) controller.onWarning("已清除旧版会话学习到的低安全窗口，并将误填的 150K 手动安全上限改为自动；本会话按模型设置的自动压缩点重新判断（留空 = 默认 150K）。若服务端明确报上下文超限，仍会自动收紧。");
+        // 同一项目的会话共用一个工作区：装载会把“当前目录”切成本会话的。有别的会话正在跑时，装完要把共用的工作区
+        // 放回原样——不能从正在跑的会话脚下把目录（或它切入的 worktree）抽走
+        final com.minion.core.tools.Workspace shared = ctx.workspace;
+        final Path cwdBeforeLoad = shared.cwd(), worktreeBeforeLoad = shared.worktreeRoot();
         AgentLoop loop = new AgentLoop(llm, newRegistry(ctx, s),
                 new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
                         tmpDirOf(h.id).toString(), config.emptyOutputPlaceholder(), projSkills)
@@ -560,6 +575,7 @@ public class SessionManager {
         loop.setGlobalMemoryRoot(jarDir); // 只读显式核验的跨项目个人偏好，不检索其他工作区对话
         configureAgentRuntime(loop,ctx,s);
         loop.restoreSession(s); // 原地装载 + 半轮残留清洗 + cwd 恢复
+        if (anyRunning(ctx)) putBackWorkingDirectory(shared, cwdBeforeLoad, worktreeBeforeLoad);
         h.session = s; h.llm = llm; h.loop = loop;
         controller.setExternalWaitListener(job->{h.externalJob=job;for(Listener listener:listeners)listener.onExternalWaitChanged(h,job);});
         controller.setAskStateListener(new java.util.function.Consumer<String>() {
@@ -806,9 +822,7 @@ public class SessionManager {
         }
         // §Cron 定时任务登记面：同一 LocalJobs 账本（唯一真源；新任务默认不启用，用户工作台门控）
         try {
-            registry.register(new com.minion.core.tools.CronTool(
-                    new com.minion.core.agent.LocalJobs(workspace, Paths.get(workspace.workDir())
-                            .resolve(".minion").resolve("reliability").resolve(sessionId))));
+            registry.register(new com.minion.core.tools.CronTool(ledgerFor(sessionId,workspace)));
         } catch (Exception jobsLedgerUnavailable) {
             com.minion.core.diagnostics.DiagnosticLog.warn("jobs",
                     "Cron 工具未注册（账本不可用）: " + jobsLedgerUnavailable.getMessage());
@@ -825,7 +839,8 @@ public class SessionManager {
             // §3.5 worktree 入口（无 .git 时工具 disabled）；Config 只读视图；StructuredOutput
             {
                 com.minion.core.tools.WorktreeTools worktree =
-                        new com.minion.core.tools.WorktreeTools(workspace, sessionId, ctx.confirmGate);
+                        new com.minion.core.tools.WorktreeTools(workspace, sessionId, ctx.confirmGate,
+                                entered -> session.worktree = entered);   // 会话只记自己切入的 worktree
                 registry.register(worktree.new EnterWorktreeTool());
                 registry.register(worktree.new ExitWorktreeTool());
             }
@@ -1550,8 +1565,10 @@ public class SessionManager {
         java.util.Set<String> keys = config.keysWithPrefix("cost.price.");
         java.util.Set<String> models = new java.util.LinkedHashSet<String>();
         for (String k : keys) {
-            String[] parts = k.split("\\.");
-            if (parts.length == 4) models.add(parts[2]);
+            // 键形如 cost.price.<模型名>.input；模型名本身可以带点（qwen3.5-plus、gpt-4.1），以前按 4 段切分就把它们丢了
+            String rest = k.substring("cost.price.".length());
+            int dot = rest.lastIndexOf('.');
+            if (dot > 0) models.add(rest.substring(0, dot));
         }
         for (String model : models) {
             tracker.setPrice(model, new com.minion.core.llm.CostTracker.Price(
@@ -1569,6 +1586,7 @@ public class SessionManager {
 
     private void configureAgentRuntime(AgentLoop loop,WorkspaceCtx ctx,Session parent) {
         loop.setChildRoundLimit(config.childRoundLimit());
+        loop.setChildMaxEmptyRounds(config.childMaxEmptyRounds());
         loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
         // §13.1 分层链随活动空间装配（configureAgentRuntime 在会话创建/恢复时执行）
         config.attachSettingsChain(ctx.settingsChain);
@@ -1592,6 +1610,7 @@ public class SessionManager {
         loop.toolsParallelMetadataDriven = config.toolsParallelMetadataDriven();
         loop.coordinatorMode = config.agentCoordinatorMode();   // §8.2 协调器分工段（默认 false）
         loop.childConcurrency = config.childConcurrency();   // J 批协调队列并行度（默认 4）
+        loop.childWorktreeSelfTest = config.childWorktreeSelfTest();   // 代码子任务在自己的 worktree 里可编译 / 测试自测（默认开）
         loop.sessionMemoryCompactEnabled = config.compactSessionMemoryEnabled();   // §5.7
         loop.toolSummaryEnabled = config.toolSummaryEnabled();   // §5.8
         // §5.1/5.2/5.3 上下文体系（默认值=V68 现状；microcompact 默认关、公式制默认关、恢复默认开）
@@ -1651,7 +1670,11 @@ public class SessionManager {
             roots.add(tmpDirOf(parent.id+"-agent-"+id).toString());
             roots.add(ctx.skillsDir);
             isolated.setExtraAllowedDirs(roots);
-            if(executionRoot==null)isolated.restore(loop.workspace().cwd().toString());
+            // 主会话切在 worktree 里时，不带隔离目录的子 Agent 沿用同一个作用域：当前目录、cd 范围、写入范围都跟主会话一致
+            if(executionRoot==null){
+                if(loop.workspace().inWorktree())isolated.enterWorktree(loop.workspace().worktreeRoot());
+                isolated.restore(loop.workspace().cwd().toString());
+            }
             Session child=Session.create(isolated.workDir(),mc.modelName);
             child.id=parent.id+"-agent-"+id; child.modelDisplayName=mc.displayName;
             LlmClient client=newLlm(mc);
@@ -1717,6 +1740,7 @@ public class SessionManager {
         if(h.running) return "恢复/重试前请先停止主任务并等待结束，避免重复执行";
         TaskState.Child child=h.session.taskState.child(id);
         if(child==null||!java.util.Objects.equals(child.taskId,h.session.taskState.id)) return "未找到当前任务的子Agent";
+        if (!anyRunning(ctxByName.get(h.workspaceName))) h.loop.restoreWorktreeScope();   // 与 send 相同：先回到本会话自己的 worktree 作用域
         final long generation=h.beginDispatch(); promoteSession(h); notifyRunningChanged(h,true);
         h.pool.submit(() -> {
             try { h.controller.onSystem(h.loop.resumeSubAgent(id,"retry".equals(action))); }
@@ -2122,8 +2146,25 @@ public class SessionManager {
         }
         if (currentSession != null) currentSession.controller.eventList().setActive(false, null);
         currentSession = h;
+        // 同一项目的会话共用一个工作区：没有会话在跑时，当前查看的会话决定“当前目录”是不是它切入的 worktree，
+        // 别的会话切入的 worktree 不会带到这里；有会话在跑时它还在用共用的工作区，不动
+        if (!anyRunning(ctxByName.get(currentWorkspaceName))) h.loop.restoreWorktreeScope();
         h.controller.eventList().setActive(true, null);
         notifyActivated(h);
+    }
+
+    /** 这个工作空间里有没有会话正在跑（主循环在执行一轮） */
+    private static boolean anyRunning(WorkspaceCtx ctx) {
+        if (ctx == null) return false;
+        for (SessionHandle s : ctx.sessions) if (s.running) return true;
+        return false;
+    }
+
+    /** 把共用的工作区放回装载前的样子：当前目录与切入的 worktree（都没有就什么都不做） */
+    private static void putBackWorkingDirectory(com.minion.core.tools.Workspace shared, Path cwd, Path worktree) {
+        shared.exitWorktree();
+        if (worktree != null && shared.enterWorktree(worktree) == null) return;   // worktree 已经不在了：留在项目根
+        shared.restore(cwd == null ? null : cwd.toString());
     }
 
     /** 取消激活态（关闭激活中会话的页签时调用）：
@@ -2365,6 +2406,9 @@ public class SessionManager {
         final WorkspaceCtx ctx = ctxByName.get(h.workspaceName);
         if (ctx == null) return;
         if (!ensureLoaded(h)) return;
+        // 开始一轮之前先让共用的工作区回到本会话自己的 worktree 作用域（没有会话在跑时）：
+        // 用户切看过别的会话之后，“当前目录”可能已经不是本会话切入的 worktree 了
+        if (!anyRunning(ctx)) h.loop.restoreWorktreeScope();
         final long dispatchGeneration = h.beginDispatch();
         final long submittedAtNanos=System.nanoTime();
         promoteSession(h);
@@ -2776,7 +2820,12 @@ public class SessionManager {
         String trimmedPrefix = text == null ? "" : text.trim();
         if (trimmedPrefix.length() > 1 && trimmedPrefix.startsWith("!")) {
             h.controller.onUserMessage(text);
-            h.controller.onSystem(bashDirect(h, trimmedPrefix.substring(1)));
+            // 放后台线程：确认卡要靠界面线程弹出，在界面线程上同步等确认会永久卡死（!git push、含 $() 的命令）；
+            // 命令本身也可能跑很久（Bash 默认超时 120 秒），同步执行期间整个界面没有响应
+            final SessionHandle target = h;
+            final String command = trimmedPrefix.substring(1);
+            if (!background(() -> target.controller.onSystem(bashDirect(target, command))))
+                h.controller.onSystem("已拒绝：Minion 正在关闭");
             return;
         }
         if (trimmedPrefix.length() > 1 && trimmedPrefix.startsWith("&")) {

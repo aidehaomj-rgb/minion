@@ -29,4 +29,14 @@ public class ProjectSearchDialogTest {
         Path root=tmp.getRoot().toPath();
         assertNull(ProjectSearchDialog.parse(root,"..\\outside.txt:1:secret"));
     }
+
+    /** 有结果时 stderr 只是警告（ripgrep 对读不了的文件报警告，但照常输出匹配），以前结果列出来了却写“搜索失败” */
+    @Test public void stderrWithResultsIsAWarningNotAFailure(){
+        String partial=ProjectSearchDialog.statusText(12,false,"a.log: 拒绝访问\nb.log: 拒绝访问");
+        assertTrue(partial,partial.startsWith("12 条（双击打开）"));
+        assertTrue(partial,partial.contains("部分文件未能搜索：a.log: 拒绝访问"));
+        assertEquals("300+ 条（双击打开）",ProjectSearchDialog.statusText(300,true,""));
+        assertEquals("没有匹配",ProjectSearchDialog.statusText(0,false,""));
+        assertEquals("搜索失败: boom",ProjectSearchDialog.statusText(0,false,"boom\nmore"));
+    }
 }

@@ -245,6 +245,9 @@ public class SessionManagerTest {
 
     @Test public void writingBeforeRoundBoundaryRetainsMutationProofForNextSegment() throws Exception {
         Path jar=tmp.newFolder("auto-resume-write-jar").toPath();
+        // 这个夹具的默认工作区就是进程当前目录：上一次运行留下的 result.txt 会让“新建文件”变成“覆盖已有文件”，
+        // read.ccSemantics 默认开启后覆盖须先 Read，用例就失败了。前后都清掉
+        Path leftover=java.nio.file.Paths.get("result.txt");Files.deleteIfExists(leftover);
         SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
         try {
             SessionHandle h=m.createSession("写入续接");FakeLlmClient llm=m.created.get(0);h.loop.roundLimit=1;
@@ -253,13 +256,16 @@ public class SessionManagerTest {
             llm.addTurnWithTools(java.util.Collections.singletonList(write),null);
             llm.stopKind="task";llm.addTurn("result.txt 已生成并交付。");
             m.send(h,"生成result.txt文件");h.pool.submit(()->{}).get(10,TimeUnit.SECONDS);
-            assertEquals(2,llm.requests.size());assertTrue(h.loop.lastTurnSucceeded());
+            assertEquals("requests="+llm.requests.size()+" messages="+h.session.messages.size(),2,llm.requests.size());
+            assertTrue("status="+h.session.taskState.status+" evidence="+h.session.taskState.evidence.size()
+                    +" tools="+h.session.messages.stream().filter(x->x.role==Message.Role.TOOL).map(x->String.valueOf(x.content)).limit(3).collect(java.util.stream.Collectors.joining(" | ")),
+                    h.loop.lastTurnSucceeded());
             assertEquals("completed",h.session.taskState.status);
             assertEquals(Boolean.TRUE,h.session.taskState.evidence.get(0).mutation);
             Session saved=new SessionStore(WorkspaceManager.sessionDirFor(jar,h.workspaceName)).load(h.id);
             assertEquals(Boolean.TRUE,saved.taskState.evidence.get(0).mutation);
             assertTrue(Files.isRegularFile(h.loop.workspace().cwd().resolve("result.txt")));
-        } finally {m.shutdown();}
+        } finally {m.shutdown();Files.deleteIfExists(leftover);}
     }
 
     @Test public void stagedGuidanceRunsAsNextTaskWithImages() throws Exception {
@@ -501,6 +507,115 @@ public class SessionManagerTest {
         m.activateSession(h2);
         assertEquals(2, activated.size());
         assertEquals(h2, m.currentSession());
+    }
+
+    /** 同一项目的会话共用工作区（EnterWorktree 真正切换之后，2026-12-02）：切到别的会话不会把它切入的 worktree 带过去，
+     *  切回来还在；有会话在跑时它还在用共用的工作区，这时不动 */
+    @Test
+    public void activatingASessionRestoresItsOwnWorktreeScope() throws Exception {
+        SessionManager m = newManager();
+        try {
+            SessionHandle a = m.createSession("甲"), b = m.createSession("乙");
+            m.activateSession(a);
+            Path project = a.loop.workspace().cwd().toAbsolutePath().normalize();
+            Path worktree = project.resolve(".minion/git-worktrees/wt");
+            Files.createDirectories(worktree);
+            // 甲会话切入 worktree（EnterWorktree 工具的效果：共用工作区的作用域 + 会话自己的记录）
+            assertNotNull(a.loop.workspace().enterWorktree(worktree));
+            a.session.worktree = worktree.toString();
+            m.activateSession(b);
+            assertFalse("乙会话没切入过 worktree", b.loop.workspace().inWorktree());
+            assertEquals(project, b.loop.workspace().cwd());
+            m.activateSession(a);
+            assertTrue("切回甲：甲切入的 worktree 还在", a.loop.workspace().inWorktree());
+            assertEquals(worktree, a.loop.workspace().worktreeRoot());
+            a.running = true;   // 甲还在后台跑：它仍在用共用的工作区
+            try {
+                m.activateSession(b);
+                assertTrue("有会话在跑时不动共用的工作区", b.loop.workspace().inWorktree());
+            } finally { a.running = false; }
+            m.activateSession(a);
+            m.activateSession(b);
+            assertFalse(b.loop.workspace().inWorktree());
+        } finally { m.shutdown(); }
+    }
+
+    /** 有会话正在跑时装载 / 新建别的会话：共用的工作区（当前目录、切入的 worktree）保持原样，不从正在跑的会话脚下抽走 */
+    @Test
+    public void loadingOrCreatingAnotherSessionKeepsTheRunningSessionsWorkingDirectory() throws Exception {
+        Path jar = tmp.newFolder("worktree-lazy-jar").toPath();
+        WorkspaceManager ws = WorkspaceManager.load(jar);
+        SessionManager first = new SessionManager(FAKE_UI, Config.load(jar), jar, ws, ModelManager.load(jar),
+                new ArrayList<Skill>(), null, null);
+        SessionHandle a, c;
+        Path project, worktree;
+        try {
+            a = first.createSession("甲");
+            first.activateSession(a);
+            project = java.nio.file.Paths.get(a.loop.workspace().workDir()).toAbsolutePath().normalize();
+            worktree = project.resolve(".minion/git-worktrees/wt");
+            Files.createDirectories(worktree.resolve("sub"));
+            assertNotNull(a.loop.workspace().enterWorktree(worktree));
+            assertEquals(worktree.resolve("sub").toAbsolutePath().normalize(), a.loop.workspace().cd("sub"));
+            a.session.worktree = worktree.toString();   // EnterWorktree 工具的回调
+            a.session.cwd = a.loop.workspace().cwd().toString();
+            first.saveSettings(a);
+            c = first.createSession("丙");
+            first.saveSettings(c);
+        } finally { first.shutdown(); }
+        final Path worktreeDir = worktree, projectDir = project;
+        // 重启：会话都是懒装载的
+        SessionManager m = new SessionManager(FAKE_UI, Config.load(jar), jar, WorkspaceManager.load(jar), ModelManager.load(jar),
+                new ArrayList<Skill>(), null, null);
+        try {
+            SessionHandle again = m.findSession(a.id);
+            assertFalse(again.isLoaded());
+            m.activateSession(again);   // 装载：恢复到甲切入的 worktree 与当前目录
+            assertTrue(again.loop.workspace().inWorktree());
+            assertEquals(worktreeDir.resolve("sub").toAbsolutePath().normalize(), again.loop.workspace().cwd());
+            again.running = true;       // 甲在后台跑
+            SessionHandle created = m.createSession("乙");
+            assertTrue("新建会话不抽走正在跑的会话的 worktree", again.loop.workspace().inWorktree());
+            assertEquals(worktreeDir.resolve("sub").toAbsolutePath().normalize(), again.loop.workspace().cwd());
+            SessionHandle other = m.findSession(c.id);
+            assertFalse(other.isLoaded());
+            m.activateSession(other);   // 装载另一个会话：装完把共用的工作区放回去
+            assertTrue(other.isLoaded());
+            assertTrue("装载别的会话不抽走正在跑的会话的 worktree", again.loop.workspace().inWorktree());
+            assertEquals(worktreeDir.resolve("sub").toAbsolutePath().normalize(), again.loop.workspace().cwd());
+            again.running = false;      // 甲跑完了：这时切到哪个会话，工作区就跟哪个会话
+            m.activateSession(created);
+            assertFalse(created.loop.workspace().inWorktree());
+            assertEquals(projectDir, created.loop.workspace().cwd());
+            m.activateSession(again);
+            assertTrue(again.loop.workspace().inWorktree());
+            assertEquals(worktreeDir.resolve("sub").toAbsolutePath().normalize(), again.loop.workspace().cwd());
+        } finally { m.shutdown(); }
+    }
+
+    /** 看过别的会话之后再给切入过 worktree 的会话发消息：开始一轮之前先回到它自己的 worktree */
+    @Test
+    public void sendingToASessionRestoresItsWorktreeScopeBeforeTheTurn() throws Exception {
+        Path jar = tmp.newFolder("worktree-send-jar").toPath();
+        SpyManager m = new SpyManager(FAKE_UI, Config.load(jar), jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        try {
+            SessionHandle a = m.createSession("甲"), b = m.createSession("乙");
+            FakeLlmClient llmA = m.created.get(0);
+            m.activateSession(a);
+            Path project = a.loop.workspace().cwd().toAbsolutePath().normalize();
+            Path worktree = project.resolve(".minion/git-worktrees/wt");
+            Files.createDirectories(worktree);
+            assertNotNull(a.loop.workspace().enterWorktree(worktree));
+            a.session.worktree = worktree.toString();
+            m.activateSession(b);
+            assertFalse(a.loop.workspace().inWorktree());
+            llmA.addTurn("完成");
+            m.send(a, "继续");
+            assertTrue("发消息时先切回甲的 worktree", a.loop.workspace().inWorktree());
+            assertEquals(worktree, a.loop.workspace().worktreeRoot());
+            a.pool.submit(() -> {}).get(10, TimeUnit.SECONDS);
+            assertTrue("一轮跑完仍然在 worktree 里", a.loop.workspace().inWorktree());
+        } finally { m.shutdown(); }
     }
 
     @Test

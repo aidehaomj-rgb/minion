@@ -8,7 +8,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.Assert.*;
@@ -26,8 +28,19 @@ public class ConfigTest {
     public void load_createsExternalFileWithDefaults() throws IOException {
         Config c = Config.load(tmp.getRoot().toPath(), TEST_DEFAULTS);
         assertFalse(c.confirmSkip());
-        assertFalse("instructions.enabled 默认保持关闭",c.instructionsEnabled());
+        // 2026-12-02 用户决定毕业为默认开启：项目规则文件、工具按需加载、并行调度、读文件语义、记忆整理。
+        // 省 token 的四项（microcompact / autocompact.formula / toolResults.budget / compact.sessionMemory）内网用不上，保持关闭
+        assertTrue("instructions.enabled 默认开启",c.instructionsEnabled());
+        assertTrue(c.toolSearchEnabled());
+        assertTrue(c.toolsParallelMetadataDriven());
+        assertTrue(c.readCcSemantics());
+        assertTrue(c.memoryDreamEnabled());
+        assertFalse("省 token 的优化在内网没必要，保持默认关闭",c.microcompactEnabled());
+        assertFalse(c.autocompactFormula());
+        assertFalse(c.toolResultsBudgetEnabled());
+        assertFalse(c.compactSessionMemoryEnabled());
         assertEquals(100,c.childRoundLimit());
+        assertEquals(2,c.childMaxEmptyRounds());
         assertTrue(c.episodeMemoryEnabled());
         assertEquals("./skills", c.skillsDir());
         Path external = c.externalFile();
@@ -47,6 +60,53 @@ public class ConfigTest {
         Config c2 = Config.load(root, TEST_DEFAULTS);
         assertEquals("/my/skills", c2.skillsDir());
         assertTrue(c2.confirmSkip());
+    }
+
+    /** 并发 set 不丢键：界面线程连续写设置的同时工具线程在追加白名单。以前各改各的再整份写回，先写的键被后写的
+     *  覆盖，内存里还在、重启后悄悄变回去；文件也是原地截断写，中途崩溃会留下半截配置 */
+    @Test
+    public void concurrentWritesDoNotLoseEachOthersKeys() throws Exception {
+        Path root = tmp.newFolder("concurrent-config").toPath();
+        final Config c = Config.load(root, TEST_DEFAULTS);
+        final java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        List<java.util.concurrent.Future<?>> jobs = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+        for (int t = 0; t < 4; t++) {
+            final int n = t;
+            jobs.add(pool.submit(() -> {
+                go.await();
+                for (int i = 0; i < 25; i++) c.set("race.key" + n, "v" + i);
+                c.appendWhitelist("confirm.whitelist.tools", "RaceTool" + n);
+                return null;
+            }));
+        }
+        go.countDown();
+        for (java.util.concurrent.Future<?> job : jobs) job.get();
+        pool.shutdownNow();
+        Config reloaded = Config.load(root, TEST_DEFAULTS);
+        String text = new String(Files.readAllBytes(c.externalFile()), StandardCharsets.UTF_8);
+        for (int t = 0; t < 4; t++) {
+            assertEquals("v24", reloaded.get("race.key" + t, null));
+            assertTrue(text, text.contains("race.key" + t + "=v24"));
+            assertTrue(text, reloaded.get("confirm.whitelist.tools", "").contains("racetool" + t));
+        }
+        // 原子写不留临时文件
+        try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(root)) {
+            for (Path p : ds) assertFalse(p.toString(), p.getFileName().toString().startsWith(".minion-write-"));
+        }
+    }
+
+    /** 子 Agent 连续空转上限：默认 2，夹 1..6，非法值回落默认 */
+    @Test
+    public void childMaxEmptyRounds_defaultAndClamp() throws IOException {
+        Config c = Config.load(tmp.newFolder("empty-rounds").toPath(), TEST_DEFAULTS);
+        assertEquals(2, c.childMaxEmptyRounds());
+        c.set("agent.child.maxEmptyRounds", "9");
+        assertEquals(6, c.childMaxEmptyRounds());
+        c.set("agent.child.maxEmptyRounds", "0");
+        assertEquals(1, c.childMaxEmptyRounds());
+        c.set("agent.child.maxEmptyRounds", "abc");
+        assertEquals(2, c.childMaxEmptyRounds());
     }
 
     /** 共享知识库目录写入后，所有新旧会话使用同一配置，重启后仍保留。 */

@@ -63,9 +63,21 @@ public final class MinionCli {
         return false;
     }
 
-    /** 解析命令行参数；无法识别的参数收集到 unknown（不炸，打印警告） */
+    /** 解析命令行参数：{@code --flag=value} 与 {@code --flag value} 等价；未知参数、非法取值直接报错
+     *  （Boot 打印到 stderr、退出码 1）。以前两者都悄悄丢掉：{@code --model=x} 不生效，调用方以为换了模型；
+     *  {@code --output-format=stream-json} 被丢掉后进程按普通文本跑，调用方拿着散文当 NDJSON 解析（2026-12-01 审查） */
     public static Args parse(String[] argv) {
         Args args = new Args();
+        List<String> tokens = new ArrayList<String>();
+        for (String a : argv) {
+            int eq = a.startsWith("--") ? a.indexOf('=') : -1;
+            if (eq > 2) {
+                tokens.add(a.substring(0, eq));
+                tokens.add(a.substring(eq + 1));
+            } else tokens.add(a);
+        }
+        argv = tokens.toArray(new String[0]);
+        boolean permissionModeGiven = false;
         List<String> positional = new ArrayList<String>();
         for (int i = 0; i < argv.length; i++) {
             String a = argv[i];
@@ -74,11 +86,12 @@ public final class MinionCli {
                 case "--output-format": args.outputFormat = value(argv, ++i, a); break;
                 case "--input-format": args.inputFormat = value(argv, ++i, a); break;
                 case "--model": args.model = value(argv, ++i, a); break;
-                case "--permission-mode": args.permissionMode = value(argv, ++i, a); break;
+                case "--permission-mode":
+                    args.permissionMode = value(argv, ++i, a); permissionModeGiven = true; break;
                 case "--allowedTools": case "--allowed-tools":
                     args.allowedTools.addAll(Arrays.asList(value(argv, ++i, a).split(","))); break;
-                case "--max-turns": args.maxTurns = Integer.parseInt(value(argv, ++i, a)); break;
-                case "--max-budget": args.maxBudget = Long.parseLong(value(argv, ++i, a)); break;
+                case "--max-turns": args.maxTurns = Integer.parseInt(number(argv, ++i, a)); break;
+                case "--max-budget": args.maxBudget = Long.parseLong(number(argv, ++i, a)); break;
                 case "--system-prompt": args.systemPrompt = value(argv, ++i, a); break;
                 case "--system-prompt-file":
                     args.systemPrompt = readFile(value(argv, ++i, a)); break;
@@ -94,15 +107,21 @@ public final class MinionCli {
                 case "--settings":   // §13.1 CLI 层：可重复，settings.json 文件路径
                     args.settingsFiles.add(value(argv, ++i, a));
                     break;
+                // 布尔开关（当前版本不消费）：不能吃掉后面的 token，以前 --no-session-persistence -p hi 会把 -p 一起吃掉
+                case "--fork-session": case "--no-session-persistence":
+                case "--relaunched":   // Boot 自举子进程时透传的内部标记
+                case "--version":      // Boot 按“没有提示词”打印版本
+                    break;
                 case "--json-schema": case "--fallback-model": case "--agent": case "--agents":
-                case "--session-id": case "--fork-session": case "--no-session-persistence":
+                case "--session-id":
                 case "--disallowedTools": case "--tools": case "--add-dir": case "--mcp-config":
                 case "--strict-mcp-config": case "--setting-sources":
                 case "--plugin-dir": case "--disable-slash-commands": case "-n": case "--name":
                     ++i;   // 带值参数：跳过值（当前版本不消费）
                     break;
                 default:
-                    if (a.startsWith("-") && !a.startsWith("--") && a.length() > 1) {
+                    if (a.startsWith("--")) throw new IllegalArgumentException("未知参数: " + a);
+                    if (a.startsWith("-") && a.length() > 1) {
                         // 短参数组合（如 -vp）
                         for (char c : a.substring(1).toCharArray())
                             if (c == 'p') args.print = true;
@@ -115,12 +134,26 @@ public final class MinionCli {
             }
         }
         if (!positional.isEmpty()) args.prompt = String.join(" ", positional);
+        if (!Arrays.asList("text", "json", "stream-json").contains(args.outputFormat))
+            throw new IllegalArgumentException("--output-format 仅支持 text|json|stream-json: " + args.outputFormat);
+        if (!Arrays.asList("text", "stream-json").contains(args.inputFormat))
+            throw new IllegalArgumentException("--input-format 仅支持 text|stream-json: " + args.inputFormat);
+        // 以前写错的模式被静默忽略、按默认模式跑；合法值以 PermissionContext.parseMode 为准
+        if (permissionModeGiven && com.minion.core.security.permission.PermissionContext.parseMode(args.permissionMode) == null)
+            throw new IllegalArgumentException("--permission-mode 不支持: " + args.permissionMode);
         return args;
     }
 
     private static String value(String[] argv, int index, String flag) {
         if (index >= argv.length) throw new IllegalArgumentException(flag + " 缺少值");
         return argv[index];
+    }
+
+    /** 数值型参数：非法时连参数名一起报，而不是一个裸的 NumberFormatException */
+    private static String number(String[] argv, int index, String flag) {
+        String raw = value(argv, index, flag);
+        try { Long.parseLong(raw); return raw; }
+        catch (NumberFormatException invalid) { throw new IllegalArgumentException(flag + " 的值无效: " + raw); }
     }
 
     private static String readFile(String path) {

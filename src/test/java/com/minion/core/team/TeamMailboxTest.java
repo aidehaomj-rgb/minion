@@ -135,6 +135,43 @@ public class TeamMailboxTest {
         assertEquals(2, mb.inboxSnapshot("lead").size());
     }
 
+    /** 另一个进程占着邮箱锁：最多等 lockWaitSeconds 秒就报错。以前是无限期 lock()，卡住时手里还攥着进程级的条带锁 */
+    @Test public void lockHeldByAnotherProcessFailsWithinBound() throws Exception {
+        TeamMailbox mb = box("iota");
+        Path lock = tmp.getRoot().toPath().resolve("teams").resolve("iota")
+                .resolve("inboxes").resolve("dev1.json.lock");
+        Process holder = LockHolder.hold(lock.toString(), 6000);
+        int previous = TeamMailbox.lockWaitSeconds;
+        TeamMailbox.lockWaitSeconds = 1;
+        try {
+            long started = System.currentTimeMillis();
+            try { mb.send("lead", "dev1", "text", "x"); fail("锁被别的进程占着，应该报错"); }
+            catch (IOException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("占用")); }
+            long elapsed = System.currentTimeMillis() - started;
+            assertTrue("等了 " + elapsed + " 毫秒", elapsed < 5000);
+            assertTrue(mb.inboxSnapshot("dev1").isEmpty());   // 没写进去
+        } finally {
+            TeamMailbox.lockWaitSeconds = previous;
+            holder.destroyForcibly();
+        }
+    }
+
+    /** 同一进程里别处已占着这把锁：报成 IOException（SendMessage 能如实转给模型），不是未检查的 OverlappingFileLockException */
+    @Test public void lockHeldElsewhereInThisProcessIsReportedAsIoError() throws Exception {
+        TeamMailbox mb = box("kappa");
+        Path lock = tmp.getRoot().toPath().resolve("teams").resolve("kappa")
+                .resolve("inboxes").resolve("dev1.json.lock");
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(lock,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE);
+             java.nio.channels.FileLock held = ch.lock()) {
+            try { mb.send("lead", "dev1", "text", "x"); fail("应该报错"); }
+            catch (IOException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("重复获取")); }
+        }
+        // 锁释放后恢复
+        mb.send("lead", "dev1", "text", "y");
+        assertEquals(1, mb.inboxSnapshot("dev1").size());
+    }
+
     private void writeInbox(String team, String agent, String json) throws IOException {
         Path inbox = tmp.getRoot().toPath().resolve("teams").resolve(team)
                 .resolve("inboxes").resolve(agent + ".json");

@@ -37,6 +37,8 @@ public final class ChildTaskHost implements AutoCloseable {
     }
     public ChildTaskCoordinator coordinator(){return coordinator;}
     public boolean matches(){synchronized(state){return Objects.equals(taskId,state.id)&&revision==state.revision();}}
+    /** 当前修订是否登记过协调子任务 */
+    public boolean hasRecords(){return !coordinator.snapshot().records.isEmpty();}
     public ToolResult submit(JsonObject args){
         if(!matches()||closed)return ToolResult.errorWithoutSideEffects("子任务所属修订已失效，请重新读取当前要求");
         if(recovered)return ToolResult.errorWithoutSideEffects("已恢复协调记录，先child_status核对；child_resume_queue需明确旧执行已退出的依据，不自动重放");
@@ -97,7 +99,14 @@ public final class ChildTaskHost implements AutoCloseable {
         out.addProperty("currentRevision",state.revision());out.addProperty("recoveryHold",recovered);
         out.addProperty("activeExecutions",coordinator.activeExecutions());out.addProperty("total",snapshot.records.size());
         out.addProperty("capacity",coordinator.capacity());
-        if(coordinator.controlError()!=null)out.addProperty("controlError",coordinator.controlError());
+        if(coordinator.controlError()!=null){out.addProperty("controlError",coordinator.controlError());
+            out.addProperty("controlNote","协调记录落盘失败，派发已暂停并每 5 秒自动重试；已返回的可 child_review，失败的可 child_dismiss / child_retry");}
+        if(coordinator.capacity()==0){int waiting=0;for(ChildTaskCoordinator.Record r:snapshot.records)if("queued".equals(r.status))waiting++;
+            if(waiting>0)out.addProperty("note","容量为 0，"+waiting+" 个排队子任务不会启动；用 child_capacity(capacity=k) 恢复");}
+        // 需要主 Agent 处理的记录一步说清该做什么：以前这些记录只在 blocking() 里拦住收尾，模型不知道该调哪个动作
+        JsonArray attention=new JsonArray();
+        for(ChildTaskCoordinator.Record r:snapshot.records){String hint=attentionHint(r);if(hint!=null)attention.add(hint);}
+        if(attention.size()>0)out.add("needsAttention",attention);
         int start=Math.max(0,Math.min(offset,snapshot.records.size())),end=Math.min(snapshot.records.size(),start+Math.max(1,Math.min(16,limit)));
         JsonArray records=new JsonArray();for(ChildTaskCoordinator.Record r:snapshot.records.subList(start,end)){
             JsonObject item=new JsonObject();item.addProperty("stepId",r.assignment.stepId);item.addProperty("attempt",r.attempt);
@@ -106,13 +115,41 @@ public final class ChildTaskHost implements AutoCloseable {
             item.add("scope",gson.toJsonTree(r.assignment.scope));item.add("dependsOn",gson.toJsonTree(r.assignment.dependsOn));
             item.addProperty("acceptance",clip(r.assignment.acceptance,1200));item.addProperty("error",clip(r.error,1200));
             item.addProperty("executionRoot",r.executionRoot);item.addProperty("requiresMerge",r.assignment.requiresMerge);
+            // 运行中的记录带上进展：主 Agent（和用户）据此判断谁卡住了，决定等待还是 child_cancel
+            if(r.childId!=null&&r.startedAt>0)item.addProperty("runningSeconds",Math.max(0,(System.currentTimeMillis()-r.startedAt)/1000));
+            if(r.childId!=null&&coordinator.executionAlive(r.assignment.stepId))
+                item.addProperty("threadAlive",true);   // 记录已终态（超时/取消/失败）但线程还没退出：名额、写租约、写闸门仍被它占着
+            if(coordinator.waitingForWriteLease(r.assignment.stepId))
+                item.addProperty("waitingForWriteLease",true);   // 在等别的会话 / 旧 attempt 的同范围子任务释放写租约
+            if("running".equals(r.status)&&r.childId!=null){
+                TaskState.Child beat=state.child(r.childId);
+                if(beat!=null&&beat.lastProgressAt>0){
+                    long now=System.currentTimeMillis();
+                    item.addProperty("idleSeconds",Math.max(0,(now-beat.lastProgressAt)/1000));
+                    item.addProperty("emptyRounds",beat.emptyRounds);
+                }
+            }
             if(r.outcome!=null){item.addProperty("summary",clip(r.outcome.summary,2000));item.addProperty("acceptanceReport",clip(r.outcome.acceptanceReport,2000));item.add("evidencePaths",gson.toJsonTree(r.outcome.evidencePaths));}
             records.add(item);
         }out.add("records",records);out.addProperty("nextOffset",end);return out;
     }
+    /** 需要主 Agent 处理的记录：一句话说清状态、原因和下一步该调的动作；不需要处理的返回 null */
+    private String attentionHint(ChildTaskCoordinator.Record r){
+        String step=r.assignment.stepId,status=r.status;
+        if("returned_needs_review".equals(status))return step+" 已返回待复核：实际 Read 证据文件后 child_review(stepId="+step+",attempt="+r.attempt+",receiptIds=…,note=…)";
+        if("merged_needs_validation".equals(status))return step+" 已合并待联合验证";
+        if(Arrays.asList("failed","timed_out","interrupted_needs_review").contains(status))
+            return step+" ["+status+"] "+clip(r.error,200)+"："+(coordinator.executionAlive(step)?"旧执行线程尚未退出，先 child_wait 等它退出；":"")
+                    +"核对副作用后 child_retry(stepId="+step+",attempt="+r.attempt+",sideEffectsChecked=true,note=…) 重试，或 child_dismiss(stepId="+step+",attempt="+r.attempt+",note=…) 放弃";
+        if("cancelled".equals(status)&&r.error!=null&&r.error.startsWith("依赖未通过: "))
+            return step+" 因上游 "+r.error.substring("依赖未通过: ".length())+" 失败被取消：上游处理完后 child_dismiss(stepId="+step+",attempt="+r.attempt+",note=…)，或上游重试成功后 child_retry";
+        return null;
+    }
     public String blocking(){
-        if(!matches())return null;if(recovered)return "子任务协调记录重启后等待人工核对，不自动重放";
-        if(coordinator.controlError()!=null)return "子任务协调器故障: "+coordinator.controlError();
+        if(!matches())return null;if(recovered)return "子任务协调记录重启后等待人工核对，不自动重放。依次：① child_status 核对；② 对 interrupted_needs_review / failed 的记录逐条 child_dismiss 或 child_retry(sideEffectsChecked=true)；③ 最后 child_resume_queue(note=旧进程已退出的依据) 恢复排队任务";
+        if(coordinator.controlError()!=null)for(ChildTaskCoordinator.Record r:coordinator.snapshot().records)
+            if("queued".equals(r.status)||"running".equals(r.status))
+                return "子任务协调器故障: "+coordinator.controlError()+"（落盘每 5 秒自动重试；子线程结束后可 child_status 核对、child_dismiss / child_retry）";
         for(ChildTaskCoordinator.Record r:coordinator.snapshot().records){
             boolean explicitlyCancelled="cancelled".equals(r.status)
                     && r.error!=null && !r.error.startsWith("依赖未通过:") && !"协调器关闭".equals(r.error);
@@ -135,6 +172,7 @@ public final class ChildTaskHost implements AutoCloseable {
         if("all".equals(mode)){
             for(ChildTaskCoordinator.Record r:records){
                 boolean explicitlyCancelled=isExplicitlyCancelled(r);
+                if(coordinator.executionAlive(r.assignment.stepId))return true;   // 线程还没退出（超时/取消后收尾中）：名额与写租约仍被占着，等它
                 if(explicitlyCancelled)continue;
                 if(r.assignment.requiresMerge&&"reviewed".equals(r.status))return false;
                 if("running".equals(r.status))return true;
@@ -144,6 +182,7 @@ public final class ChildTaskHost implements AutoCloseable {
         }
         boolean pending=false;
         for(ChildTaskCoordinator.Record r:records){
+            if(coordinator.executionAlive(r.assignment.stepId)){pending=true;continue;}
             if(isExplicitlyCancelled(r))continue;
             // A result needing parent review wakes the parent immediately. Old reviewed/validated
             // records do not disable waiting for a newer concurrent batch.
@@ -202,7 +241,7 @@ public final class ChildTaskHost implements AutoCloseable {
         }
         if(note.trim().isEmpty())return ToolResult.errorWithoutSideEffects("协调控制必须有note实际依据");
         if("child_resume_queue".equals(action)){coordinator.confirmRecoveryQuiescent(note);recovered=false;save.run();return ToolResult.success(status(0,8).toString());}
-        if("child_capacity".equals(action)){coordinator.setCapacity(number(args,"capacity",2));return ToolResult.success(status(0,8).toString());}
+        if("child_capacity".equals(action)){coordinator.setCapacity(number(args,"capacity",coordinator.capacity()));return ToolResult.success(status(0,8).toString());}   // 缺省 = 保持当前容量，不能悄悄降到 2
         ChildTaskCoordinator.Record r=coordinator.record(step);if(r==null)return ToolResult.errorWithoutSideEffects("stepId未登记");
         int attempt=number(args,"attempt",0);if(attempt!=r.attempt)return ToolResult.errorWithoutSideEffects("需child_status中的当前attempt，防止过期控制");
         if("child_cancel".equals(action))coordinator.cancel(step,note);
@@ -225,7 +264,10 @@ public final class ChildTaskHost implements AutoCloseable {
             if(found==null)throw new IOException("回执不是子结果返回后的当前主任务实际成功动作: "+id);
             if(found.file!=null&&"unchanged".equals(found.file.verify()))for(FileEvidence expected:r.evidence)
                 if(Objects.equals(expected.path,found.file.path)&&Objects.equals(expected.sha256,found.file.sha256))fileRead=true;
-        }}if(!fileRead)throw new IOException("至少实际Read/验证一个子任务返回的证据文件，再登记其主Agent回执ID");
+        }}String transcript=root.resolve(".minion/subagents").resolve(sessionId).resolve(r.childId+".json").toString();
+        // 只读子任务（explore）的证据只有记录文件本身：没有改动的文件可核对，主任务的实际成功回执就够了
+        boolean fileEvidence=false;for(FileEvidence expected:r.evidence)if(expected!=null&&expected.path!=null&&!expected.path.equals(transcript))fileEvidence=true;
+        if(!fileRead&&fileEvidence)throw new IOException("至少实际Read/验证一个子任务返回的证据文件，再登记其主Agent回执ID");
     }
     /** Mirror existing OutputMerge facts; coordinator cannot invent a merge or accept stale tests. */
     public void refreshMerges(Workspace workspace,com.minion.core.checkpoint.CheckpointStore checkpoints)throws Exception {
@@ -243,6 +285,9 @@ public final class ChildTaskHost implements AutoCloseable {
             List<String> paths=new ArrayList<String>();for(OutputMerge.AppliedFile f:merge.files)paths.add(f.target);
             coordinator.markMerged(r.assignment.stepId,r.attempt,paths);
             coordinator.validateFromParent(r.assignment.stepId,r.attempt,true,merge.validationReport,merge.validationReceiptIds);
+            // 合并已联合验证：这个 worktree 的使命结束，顺手清掉（Claude Code 的子 Agent 结束时同样 cleanupWorktreeIfNeeded）；
+            // 清不掉（有改动 / 被占用）就留着，不影响已验证的状态
+            if(r.childId!=null)try{new ChildTaskIsolation(root).remove("child-"+r.childId);}catch(Exception keep){/* 保留给用户 */}
         }
     }
     public void cancelAll(String reason){try{coordinator.cancelAll(reason);}catch(Exception ignored){}sync();}

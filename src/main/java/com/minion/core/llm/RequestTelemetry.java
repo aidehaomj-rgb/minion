@@ -21,6 +21,9 @@ public final class RequestTelemetry {
         final ContextBudget.Estimate estimate;
         long networkStart = -1, networkEnd = -1, headers = -1, first = -1;
         int apiInput = -1, apiOutput = -1, apiReasoning = -1;
+        /** 前缀缓存命中/未命中（DeepSeek prompt_cache_hit/miss_tokens，或 OpenAI 口径 prompt_tokens_details.cached_tokens）；未提供 = false */
+        int apiCacheHit = -1, apiCacheMiss = -1;
+        boolean cacheReported;
         boolean sse, cachedRejection;
         Usage usage;
         String finish;
@@ -40,6 +43,12 @@ public final class RequestTelemetry {
                 int reasoning=count(o.getAsJsonObject("completion_tokens_details"),"reasoning_tokens");
                 if(reasoning>=0)apiReasoning=reasoning;
             }
+            // 缓存字段三口径与 Usage.fromJson 一致。2026-12-01 审查：以前这里不读缓存字段、resolve() 又新建
+            // Usage，cacheReported 恒为 false——缓存打破检测永远走 unknown，用量与费用面板全按未命中计
+            try {
+                Usage cache=Usage.fromJson(o);
+                if(cache.cacheReported){apiCacheHit=cache.cacheHitTokens;apiCacheMiss=count(o,"prompt_cache_miss_tokens");cacheReported=true;}
+            } catch(RuntimeException malformedCacheFields) { cacheReported=false; }
         }
         /** 缺失字段逐项估算，保留真实字段；混合值 estimated=true，禁止参与校准。 */
         Usage resolve(List<Message> messages,String output) {
@@ -47,6 +56,12 @@ public final class RequestTelemetry {
             u.inputTokens=apiInput>=0?apiInput:estimate.total();
             u.outputTokens=apiOutput>=0?apiOutput:TokenCounter.estimate(output);
             u.reasoningTokens=apiReasoning>=0?apiReasoning:0;
+            u.cacheReported=cacheReported;
+            if(cacheReported) {
+                u.cacheHitTokens=Math.max(0,apiCacheHit);
+                // 只给了命中数（OpenAI 口径）时，未命中 = 输入 − 命中
+                u.cacheMissTokens=Math.max(0,apiCacheMiss>=0?apiCacheMiss:(apiInput>=0?apiInput-u.cacheHitTokens:0));
+            }
             u.totalTokens=u.inputTokens+u.outputTokens;usage=u;return u;
         }
         private static int count(JsonObject o,String key) {
@@ -78,6 +93,9 @@ public final class RequestTelemetry {
             o.addProperty("calibrationScope","same_request_total_only; no_threshold_or_model_changes");
             JsonObject actual=new JsonObject();actual.addProperty("inputTokens",apiInput);
             actual.addProperty("outputTokens",apiOutput);actual.addProperty("reasoningTokens",apiReasoning);
+            actual.addProperty("cacheHitTokens",cacheReported?Math.max(0,apiCacheHit):-1);
+            actual.addProperty("cacheMissTokens",cacheReported&&apiCacheMiss>=0?apiCacheMiss:-1);
+            actual.addProperty("cacheReported",cacheReported);
             actual.addProperty("componentTokens","unknown");o.add("apiUsage",actual);
             if(usage!=null) {
                 JsonObject resolved=new JsonObject();resolved.addProperty("inputTokens",usage.inputTokens);

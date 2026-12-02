@@ -30,8 +30,16 @@ public final class HeadlessUi implements com.minion.core.agent.AgentUi {
     @Override public void onToolCall(String callId,String name,JsonObject args){
         if(protocol!=null){
             protocol.toolProgress(sessionId,callId,name,"start",args==null?"":clip(args.toString(),4000));
-            protocol.sessionStateChanged(sessionId,"requires_action");
+            // 不在这里发 requires_action：那是“正在等人”的意思。以前每次工具调用（含只读、已放行的）都发一次，
+            // 按协议语义实现的 SDK 宿主会把每次调用都当成等待人工动作，并行工具时状态来回跳（2026-12-01 审查）
         }
+    }
+    /** 只有真的在等用户回答时才告诉宿主 requires_action；回答完回到 running */
+    @Override public void onAskUserStart(String question){
+        if(protocol!=null)protocol.sessionStateChanged(sessionId,"requires_action");
+    }
+    @Override public void onAskUserDone(String answer){
+        if(protocol!=null)protocol.sessionStateChanged(sessionId,"running");
     }
     @Override public void onToolResult(String callId,String name,ToolResult result){
         if(protocol!=null){

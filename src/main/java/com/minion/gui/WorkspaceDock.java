@@ -58,10 +58,14 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         files.setRoot(handle==null||handle.loop==null?null:java.nio.file.Paths.get(handle.loop.workspace().workDir()));
     }
     void showPreview(){if(fullDock)tabs.getSelectionModel().select(0);}
+    /** 工作区收起时文件树不再跟着磁盘变化刷新：看门线程照常收事件，重新展开时补刷一次 */
+    void suspend(){if(fullDock)files.suspend();}
+    void resume(){if(fullDock)files.resume();}
     void showChanges(){if(fullDock){tabs.getSelectionModel().select(2);changes.refresh();}}
     void showRuntime(){if(fullDock){tabs.getSelectionModel().select(3);runtime.setSession(owner);}}
     ArtifactPreviewPane preview(){return preview;}
     void openPreview(String path){showPreview();preview.open(path);}
-    void clear(){preview.clear();if(fullDock){changes.setSession(null);runtime.setSession(null);files.setRoot(null);tabs.getSelectionModel().select(0);}}
+    // owner 必须一起清掉：setSession 以 owner==handle 短路，A → B → A 切回来后变更页会一直停在“无活动会话”
+    void clear(){owner=null;preview.clear();if(fullDock){changes.setSession(null);runtime.setSession(null);files.setRoot(null);tabs.getSelectionModel().select(0);}}
     @Override public void close(){preview.close();if(fullDock){runtime.close();files.close();}}
 }

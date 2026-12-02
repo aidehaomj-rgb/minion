@@ -1,0 +1,56 @@
+package com.minion.core.team;
+
+import com.google.gson.JsonObject;
+import com.minion.core.tools.ToolResult;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import static org.junit.Assert.*;
+
+/** SendMessage 的类型校验与高危判定（2026-12-01 审查） */
+public class TeamToolsTest {
+
+    @Rule public TemporaryFolder tmp = new TemporaryFolder();
+
+    private static JsonObject args(String json) {
+        return com.google.gson.JsonParser.parseString(json).getAsJsonObject();
+    }
+
+    /** shutdown_request 会让成员当场停掉：按高危走确认；其它类型与缺省 text 不是 */
+    @Test public void shutdownRequestIsHighRiskAndOtherTypesAreNot() {
+        TeamTools.SendMessageTool send = new TeamTools.SendMessageTool(tmp.getRoot().toString());
+        assertTrue(send.isHighRisk(args("{\"type\":\"shutdown_request\"}")));
+        assertTrue(send.isHighRisk(args("{\"type\":\"Shutdown_Request\"}")));
+        assertTrue(send.isHighRisk(args("{\"type\":\" SHUTDOWN_REQUEST \"}")));
+        assertFalse(send.isHighRisk(args("{\"type\":\"text\"}")));
+        assertFalse(send.isHighRisk(args("{\"type\":\"plan_approval_request\"}")));
+        assertFalse(send.isHighRisk(args("{}")));
+        assertFalse(send.isHighRisk(args("{\"type\":\"\"}")));
+    }
+
+    /** 类型写错以前照常投递：成员把它当普通消息跑一轮，并不会停。现在拒绝并列出可用类型 */
+    @Test public void unknownTypeIsRejectedInsteadOfBeingDeliveredAsText() throws Exception {
+        String workDir = tmp.getRoot().toString();
+        assertTrue(new TeamTools.TeamCreateTool(workDir)
+                .execute(args("{\"team\":\"alpha\",\"members\":[\"lead\",\"dev1\"]}")).ok);
+        TeamMailbox mailbox = new TeamMailbox(TeamTools.teamsRoot(workDir), "alpha");
+        TeamTools.SendMessageTool send = new TeamTools.SendMessageTool(workDir);
+        for (String bad : new String[]{"shutdown", "stop", "SHUTDOWN", "通知"}) {
+            ToolResult rejected = send.execute(args("{\"team\":\"alpha\",\"from\":\"lead\",\"to\":\"dev1\",\"type\":\""
+                    + bad + "\",\"text\":\"收工\"}"));
+            assertFalse(bad, rejected.ok);
+            assertTrue(rejected.output, rejected.output.contains("type 不支持"));
+            assertTrue(rejected.output, rejected.output.contains("shutdown_request"));
+        }
+        assertTrue(mailbox.inboxSnapshot("dev1").isEmpty());   // 一条都没投出去
+        // 大小写不规范但语义正确的类型照常投递，落盘的是规范名
+        assertTrue(send.execute(args("{\"team\":\"alpha\",\"from\":\"lead\",\"to\":\"dev1\","
+                + "\"type\":\"Shutdown_Request\",\"text\":\"收工\"}")).ok);
+        assertEquals("shutdown_request", mailbox.inboxSnapshot("dev1").get(0).type);
+        // 空白类型按 text
+        assertTrue(send.execute(args("{\"team\":\"alpha\",\"from\":\"lead\",\"to\":\"dev1\","
+                + "\"type\":\"  \",\"text\":\"进度\"}")).ok);
+        assertEquals("text", mailbox.inboxSnapshot("dev1").get(1).type);
+    }
+}

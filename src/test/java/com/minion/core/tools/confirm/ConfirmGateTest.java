@@ -121,6 +121,103 @@ public class ConfirmGateTest {
         assertEquals(2,ui.asked.size());
     }
 
+    /** ApplyPatch 一次改多个文件：针对其中一个目录的 deny 规则，不能因为补丁把无害文件排在首位就被绕过
+     *  （2026-12-01 审查：路径规则以前只对第一个目标求值） */
+    @Test
+    public void pathRulesApplyToEveryTargetOfAMultiFilePatch() throws Exception {
+        FakeConfirmUi ui = new FakeConfirmUi(ConfirmUi.Decision.APPROVE);
+        ConfirmGate g = new ConfirmGate(config, ui);
+        g.setWorkspaceRoot(tmp.getRoot().toPath());
+        assertTrue(g.setSessionPermissionMode("default"));   // 默认模式：工作区内的高危写入也要询问，便于区分“规则放行”和“询问”
+        JsonObject deny = new JsonObject();
+        deny.addProperty("behavior", "deny"); deny.addProperty("tool", "ApplyPatch"); deny.addProperty("pattern", "secret/**");
+        com.google.gson.JsonArray rules = new com.google.gson.JsonArray(); rules.add(deny);
+        g.applySessionPermissionUpdates(rules);
+
+        JsonObject mixed = args("{\"patch\":\"*** Begin Patch\\n*** Update File: a.txt\\n@@\\n-x\\n+y\\n"
+                + "*** Update File: secret/k.txt\\n@@\\n-x\\n+y\\n*** End Patch\"}");
+        assertFalse("任一目标命中 deny 就整体拒绝", g.check(patchTool(), mixed));
+        assertTrue("被 deny 的调用不询问", ui.asked.isEmpty());
+
+        JsonObject safe = args("{\"patch\":\"*** Begin Patch\\n*** Update File: a.txt\\n@@\\n-x\\n+y\\n*** End Patch\"}");
+        assertTrue(g.check(patchTool(), safe));
+        assertEquals("只改无害文件时照常询问一次", 1, ui.asked.size());
+    }
+
+    /** 放行规则只覆盖一个目录时，同时改到目录外的补丁不能被整体放行 */
+    @Test
+    public void anAllowRuleForOneDirectoryDoesNotCoverAReachingBeyondIt() throws Exception {
+        Files.createDirectories(tmp.getRoot().toPath().resolve("src"));
+        FakeConfirmUi ui = new FakeConfirmUi(ConfirmUi.Decision.REJECT, ConfirmUi.Decision.REJECT, ConfirmUi.Decision.REJECT);
+        ConfirmGate g = new ConfirmGate(config, ui);
+        g.setWorkspaceRoot(tmp.getRoot().toPath());
+        assertTrue(g.setSessionPermissionMode("default"));
+        JsonObject allow = new JsonObject();
+        allow.addProperty("behavior", "allow"); allow.addProperty("tool", "ApplyPatch"); allow.addProperty("pattern", "src/*");
+        com.google.gson.JsonArray rules = new com.google.gson.JsonArray(); rules.add(allow);
+        g.applySessionPermissionUpdates(rules);
+        assertTrue("只改 src 下的文件：规则放行", g.check(patchTool(), patchArgs(patch("src/A.java"))));
+        assertTrue(ui.asked.isEmpty());
+        assertFalse("改到 src 之外：规则覆盖不到，必须询问（这里拒绝）",
+                g.check(patchTool(), patchArgs(patch("src/A.java", "b.txt"))));
+        assertEquals(1, ui.asked.size());
+        assertFalse("顺序反过来也一样：改到 src 之外的文件必须询问（拒绝）",
+                g.check(patchTool(), patchArgs(patch("b.txt", "src/A.java"))));
+        assertEquals(2, ui.asked.size());
+    }
+
+    /** 构造一份改动多个文件的补丁（真正的换行；不经 JSON 字符串转义） */
+    private static String patch(String... files) {
+        StringBuilder patch = new StringBuilder("*** Begin Patch\n");
+        for (String file : files) patch.append("*** Update File: ").append(file).append("\n@@\n-x\n+y\n");
+        return patch.append("*** End Patch").toString();
+    }
+
+    private static JsonObject patchArgs(String patch) {
+        JsonObject args = new JsonObject(); args.addProperty("patch", patch); return args;
+    }
+
+    private com.minion.core.tools.Tool patchTool() {
+        return new com.minion.core.tools.Tool() {
+            public String name() { return "ApplyPatch"; }
+            public String description() { return "fixture"; }
+            public JsonObject schema() { return new JsonObject(); }
+            public boolean isHighRisk(JsonObject args) { return true; }
+            public com.minion.core.tools.ToolResult execute(JsonObject args) { return com.minion.core.tools.ToolResult.success("ok"); }
+        };
+    }
+
+    /** 确认卡开着（用户还没回答）的时候，别的线程上不需要用户回答的检查不能被卡住：
+     *  后台子 Agent 与主循环共用同一个确认门，以前它们的每一次工具调用都排在“等用户”的那把锁后面 */
+    @Test
+    public void aPendingConfirmationDoesNotBlockChecksThatNeedNoAnswer() throws Exception {
+        final java.util.concurrent.CountDownLatch asked = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch answer = new java.util.concurrent.CountDownLatch(1);
+        ConfirmUi waiting = new ConfirmUi() {
+            @Override public ConfirmUi.Decision ask(String message) {
+                asked.countDown();
+                try { answer.await(15, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                return ConfirmUi.Decision.REJECT;
+            }
+        };
+        final ConfirmGate g = new ConfirmGate(config, waiting);
+        final java.util.concurrent.atomic.AtomicBoolean readAllowed = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread foreground = new Thread(() -> g.check(writeTool(), args("{\"path\":\"a.txt\"}")), "gate-foreground");   // 高危覆盖写 → 询问 → 等用户
+        Thread background = new Thread(() -> readAllowed.set(g.check(readTool(), args("{\"path\":\"a.txt\",\"limit\":5}"))), "gate-background");
+        try {
+            foreground.start();
+            assertTrue("前台应进入询问", asked.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            background.start();
+            background.join(3000);
+            assertFalse("不需要用户回答的检查被等用户的锁卡住了", background.isAlive());
+            assertTrue(readAllowed.get());
+        } finally {
+            answer.countDown();
+            foreground.join(15000); background.join(15000);
+        }
+    }
+
     @Test
     public void whitelistWrite_persistsToExternalConfig() throws Exception {
         FakeConfirmUi ui = new FakeConfirmUi(ConfirmUi.Decision.APPROVE_WHITELIST);

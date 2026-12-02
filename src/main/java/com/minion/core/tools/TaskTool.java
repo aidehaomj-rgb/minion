@@ -47,7 +47,9 @@ public class TaskTool implements Tool {
                 + "只有需要隔离写范围的分工才用 stepId/scope/dependsOn/acceptance 进入协调队列。"
                 + "要一次派多个独立子任务就用 assignments 数组（每个元素一条分工：stepId/description/mode/scope/dependsOn/acceptance），"
                 + "登记后依赖就绪即并行执行，不必逐个派发逐个等；顶层 revision 省略即当前修订。"
-                + "排队和已登记都不算完成，不能把排队当结果。";
+                + "排队和已登记都不算完成，不能把排队当结果。"
+                + "分工按输入体量切分：每个子任务要读取的内容尽量不超过3万字符，超长文档先切块或用脚本预处理；大批量同质的抽取、转换优先写脚本逐条处理。"
+                + "子任务因output_limit失败时缩小该分工的体量后重派，不要原样重试。";
     }
 
     @Override public JsonObject schema() {
@@ -76,8 +78,8 @@ public class TaskTool implements Tool {
         array(props, "scope", "仅结构化用法需要。允许写入的相对路径前缀数组，如 [\"src/\"]；只读任务可填 [\".\"]。");
         array(props, "dependsOn", "仅结构化用法需要。依赖的前置 stepId 数组；没有依赖填 []。");
         describe(props, "acceptance", "仅结构化用法需要。验收条件：子 agent 必须交付什么、用什么证据证明。");
-        typed(props, "timeoutMillis", "integer", "可选。子任务最长执行时间（毫秒），1000 到 86400000，默认 600000。");
-        typed(props, "requiresMerge", "boolean", "可选。true=在独立 worktree 执行，返回后需要合并验证。");
+        typed(props, "timeoutMillis", "integer", "可选。子任务时限（毫秒），1000 到 86400000。单个子任务默认 600000；批量分工默认 1800000（30 分钟），从登记起算、包含排队时间。");
+        typed(props, "requiresMerge", "boolean", "可选。true=在独立 worktree 执行，子任务可在 worktree 内用 Bash/Build 编译测试自测（不能提交），返回后需要合并验证。");
         typed(props, "revision", "integer", "仅结构化用法需要。当前任务修订号，即任务状态里“指令修订: N”的 N。");
         JsonObject batchProp = new JsonObject();
         batchProp.addProperty("type", "array");

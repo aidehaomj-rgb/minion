@@ -31,6 +31,8 @@ public class PythonTool implements Tool {
     @Override public boolean isHighRisk(JsonObject args) {
         String action = str(args, "action").toLowerCase(Locale.ROOT);
         if ("run_file".equals(action)) return true;
+        if ("run_code".equals(action) && !com.minion.core.tools.confirm.ConfirmGate.isNonInteractive())
+            return true;   // 交互执行：run_code 是任意代码，一律确认（以前只认 8 个子串，open(..,'w')、os.system、pathlib 都放行）
         String code = str(args, "code").toLowerCase(Locale.ROOT);
         return code.contains("os.remove") || code.contains("os.unlink") || code.contains("shutil.rmtree")
                 || code.contains("subprocess") || code.contains("winreg") || code.contains("requests.")

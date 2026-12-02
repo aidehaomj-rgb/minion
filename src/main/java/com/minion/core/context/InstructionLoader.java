@@ -113,7 +113,7 @@ public final class InstructionLoader {
     /** frontmatter `paths:` 条件激活（gitignore glob 语义近似：模式与触碰路径后缀匹配即可激活） */
     private boolean pathsActivated(Path ruleFile, Path touchedDir) {
         try {
-            String text = new String(Files.readAllBytes(ruleFile), StandardCharsets.UTF_8);
+            String text = readText(ruleFile);
             if (!text.startsWith("---")) return true;   // 无 frontmatter → 恒激活
             int end = text.indexOf("\n---", 3);
             if (end < 0) return true;
@@ -147,12 +147,18 @@ public final class InstructionLoader {
             Path real = file.toRealPath();
             if (!seen.add(real.toString())) return;   // 相同 realpath 去重
             StringBuilder sb = new StringBuilder();
-            expandImports(file, new String(Files.readAllBytes(real), StandardCharsets.UTF_8), 0,
+            expandImports(file, readText(real), 0,
                     new HashSet<String>(Arrays.asList(real.toString())), sb);
             out.add(new Layer(real, sb.toString()));
         } catch (IOException unreadable) {
             // 缺失/不可读：静默忽略（规格）
         }
+    }
+
+    /** 规则文件多半是用记事本写的：ANSI（GBK）保存的 MINION.md 若严格按 UTF-8 解码会整篇变成替换字符，
+     *  再随每轮请求发给模型。UTF-8 严格优先、失败降级 GBK（与 Read 工具同一套口径） */
+    private static String readText(Path file) throws IOException {
+        return com.minion.core.tools.TextFiles.decode(Files.readAllBytes(file)).text;
     }
 
     /**
@@ -176,7 +182,7 @@ public final class InstructionLoader {
                     try { key = target.toRealPath().toString(); } catch (IOException e) { key = target.toString(); }
                     if (processed.add(key)) {
                         try {
-                            expandImports(target, new String(Files.readAllBytes(target), StandardCharsets.UTF_8),
+                            expandImports(target, readText(target),
                                     depth + 1, processed, out);   // 被包含者在包含者之前
                         } catch (IOException unreadable) { /* 静默 */ }
                         continue;

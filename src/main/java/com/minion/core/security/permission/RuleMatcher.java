@@ -121,10 +121,22 @@ public final class RuleMatcher {
         String rel = stripLeading(pattern);
         if (anyLayer)                                  // **/foo.md → 任意层下的 foo.md
             return abs.endsWith("/" + rel) || abs.equals(rel);
-        if (rel.contains("*")) {                       // 单层文件名通配（仅最后一段）
-            String name = target.getFileName() == null ? "" : target.getFileName().toString();
-            Pattern p = compileWildcard(rel.substring(rel.lastIndexOf('/') + 1));
-            return p != null && p.matcher(name).matches();
+        if (rel.contains("*")) {                       // 通配：文件名单层通配；带目录前缀时目录段也要对上
+            // 2026-12-01 审查：以前只拿最后一段文件名去匹配，目录前缀从不参与——用户保存的
+            // `Edit(src/main/*)` 实际上成了“任意目录下的任意文件”，整工具放行
+            int slash = rel.lastIndexOf('/');
+            StringBuilder regex = new StringBuilder("(?:^|.*/)");
+            for (int i = 0; i <= slash; i++) {
+                char c = i == slash ? '/' : rel.charAt(i);
+                if (i < slash && c == '\\' && i + 1 < slash && rel.charAt(i + 1) == '*') { regex.append("\\*"); i++; continue; }
+                if (i < slash && c == '*') { regex.append("[^/]*"); continue; }   // 目录段里的星不跨目录
+                regex.append(Pattern.quote(String.valueOf(c)));
+            }
+            Pattern p = compileWildcard(rel.substring(slash + 1));
+            if (p == null) return false;
+            regex.append(p.pattern(), 1, p.pattern().length() - 1).append('$');   // 去掉 compileWildcard 加的 ^ 和 $
+            try { return Pattern.compile(regex.toString()).matcher(abs).find(); }
+            catch (RuntimeException malformed) { return false; }
         }
         return abs.endsWith("/" + rel) || abs.equals(rel);   // 精确相对路径
     }

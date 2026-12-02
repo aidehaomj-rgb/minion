@@ -32,7 +32,7 @@ public final class PromptCacheBreakDetector {
     private long lastHit = -1;
     private long lastRequestAt;
     private final List<Break> breaks = new ArrayList<Break>();
-    /** microcompact 预约的「预期打破」标记（下一次 break 不计） */
+    /** microcompact / 压缩前预约的「预期打破」标记：只对紧接着的下一次带缓存字段的响应生效 */
     private boolean breakExpected;
 
     /** 调用前记录稳定前缀（system 串 + schema 串；调用方剔除易变段） */
@@ -46,7 +46,7 @@ public final class PromptCacheBreakDetector {
         }
     }
 
-    /** microcompact/显式清理前预约：下一次检测到的 break 视为预期，不记事件 */
+    /** microcompact / 压缩 / 显式清理前预约：紧接着的响应若出现缓存命中下降，视为预期，不记事件 */
     public synchronized void expectBreak() { breakExpected = true; }
 
     /** 调用后判定；返回本次归因的 break（未触发返回 null） */
@@ -58,14 +58,16 @@ public final class PromptCacheBreakDetector {
             return null;
         }
         Break detected = null;
+        // 预约只管这一次响应：以前 breakExpected 只在真的检测到打破时才复位，预约后没发生打破的话，
+        // 下一次真正的打破会被当成“预期”吞掉（2026-12-01 审查）
+        boolean expected = breakExpected;
+        breakExpected = false;
         if (lastHit >= 0 && usage.cacheHitTokens < lastHit * 0.95
                 && lastHit - usage.cacheHitTokens >= 2000) {
-            String cause = breakExpected ? "预期打破（主动清理）" : attribute(now);
-            if (!breakExpected) {
-                detected = new Break(now, lastHit, usage.cacheHitTokens, cause);
+            if (!expected) {
+                detected = new Break(now, lastHit, usage.cacheHitTokens, attribute(now));
                 breaks.add(detected);
             }
-            breakExpected = false;
         }
         lastHit = usage.cacheHitTokens;
         lastRequestAt = now;

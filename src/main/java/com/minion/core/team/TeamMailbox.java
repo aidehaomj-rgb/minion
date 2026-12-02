@@ -161,14 +161,43 @@ public final class TeamMailbox {
         jvmLock.lock();
         try {
             Path lockFile = file.resolveSibling(file.getFileName().toString() + ".lock");
+            // 等文件锁要有上限：这里持有的是进程级的条带锁，无限期地等一个被别的进程（或崩溃残留的实例）
+            // 占着的 .lock 文件，会让落到同一条带的无关文件写入一起卡住（2026-12-01 审查）
             try (FileChannel ch = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                 FileLock ignored = ch.lock()) {
+                 FileLock ignored = acquire(ch, lockFile)) {
                 Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
                 Files.write(tmp, GSON.toJson(messages).getBytes(StandardCharsets.UTF_8));
                 Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             }
         } finally {
             jvmLock.unlock();
+        }
+    }
+
+    /** 等文件锁的秒数（测试用；默认 5 秒） */
+    static volatile int lockWaitSeconds = 5;
+
+    /** 带超时地取文件锁（FileChannel 没有带超时的 tryLock，按 50ms 轮询）；另一个进程一直占着就抛 IOException，
+     *  调用方（SendMessage）把它如实报给模型 */
+    private static FileLock acquire(FileChannel channel, Path lockFile) throws IOException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS
+                .toNanos(Math.max(0, lockWaitSeconds));
+        while (true) {
+            try {
+                FileLock lock = channel.tryLock();
+                if (lock != null) return lock;
+            } catch (java.nio.channels.OverlappingFileLockException overlapping) {
+                throw new IOException("团队邮箱锁在本进程内被重复获取: " + lockFile);
+            }
+            if (System.nanoTime() >= deadline)
+                throw new IOException("团队邮箱正被另一个 Minion 进程占用，" + lockWaitSeconds
+                        + " 秒内没有释放: " + lockFile);
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("等待团队邮箱锁时被中断: " + lockFile);
+            }
         }
     }
 

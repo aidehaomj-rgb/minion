@@ -46,6 +46,12 @@ public final class EvalEngine {
     /** --run must assert against the copied fixture that the child process actually modified. */
     public static Result evaluate(EvalCase evalCase, EvalTrace trace, Path fixtureRoot) throws Exception {
         Result result = new Result(evalCase, trace);
+        // 子进程超时被杀 / 非零退出 / 轨迹末行写了一半：这一轮没有正常结束，不能靠子进程自己没报错就算通过
+        // （以前超时标记带 duration_ms:0，max_duration_ms 反而通过）
+        String runFailure = trace.runFailure();
+        if (trace.truncatedTail || !runFailure.isEmpty())
+            result.checks.add(new Check("run_completed", false, "子进程未正常结束: "
+                    + (trace.truncatedTail ? "轨迹末行不完整（写入中途被截断）" : runFailure)));
         Path root = fixtureRoot.toAbsolutePath().normalize();
         for (Map<String, Object> assertion : evalCase.assertions) {
             String type = string(assertion.get("type"));

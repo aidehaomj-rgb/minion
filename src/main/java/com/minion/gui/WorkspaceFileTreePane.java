@@ -173,8 +173,19 @@ final class WorkspaceFileTreePane extends BorderPane implements AutoCloseable {
         }
     }
 
+    /** 不在界面上（工作区已收起）：看门线程照常收事件，flushDirty 直接返回并保留脏标记，resume 时补刷一次 */
+    private volatile boolean suspended;
+
+    void suspend(){suspended=true;}
+
+    void resume(){
+        if(closed||!suspended)return;
+        suspended=false;
+        if(!dirty.isEmpty())Platform.runLater(this::flushDirty);
+    }
+
     private void flushDirty(){
-        if(closed||tree.getRoot()==null)return;
+        if(closed||suspended||tree.getRoot()==null)return;
         List<Path> paths=new ArrayList<Path>(dirty);dirty.clear();
         for(Path dir:paths){
             TreeItem<Path> item=find(tree.getRoot(),dir);

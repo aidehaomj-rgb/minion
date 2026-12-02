@@ -37,8 +37,10 @@ public class SystemPromptBuilder {
           + "多阶段任务：先用AgentControl plan_steps登记当前revision的步骤、范围、依赖和验收，再start该步骤并执行。运行测试步骤填写validationKind=test，complete必须引用启动后真实成功工具证据（evidence可分页取ID）；文件哈希只证明版本，不能当作业务正确。用户改要求后先重绑计划并审计取消/替代，不能复活旧任务或抹掉旧步骤。压缩后直接从当前未完成步骤续做。开发后必须实际运行适当测试；语法检查、零测试、命令退出0都不能冒充功能验证通过。\n"
           + "子任务最常用写法：多个相互独立的子任务用 task(assignments=[每元素一条分工{stepId,description,mode,scope数组,acceptance}], revision省略即当前修订) 一次登记，依赖就绪即并行执行（默认4并行），不要逐个派发逐个等；单个只读调查用 task(description=自包含任务说明, mode=\"explore\", run_in_background=true)，登记后立即返回 childId，可连续派发多个，再用AgentControl child_wait等待；返回结果会注入对话，先核对实际证据再用AgentControl review(childId,note)登记，登记/排队/返回都不等于完成。"
           + "只有需要隔离写范围的分工才用 task(description,revision,stepId,scope数组,dependsOn数组,acceptance)；同一worker范围不可重叠。"
-          + "代码隔离用requiresMerge，非代码产物用isolatedOutput；范围worker只用内置单文件工具，绝对路径，主Agent负责运行测试/命令。"
-          + "AgentControl child_status/child_wait查看队列；协调子任务返回后先Read实际证据，再用child_review(stepId,attempt,receiptIds,note)复核，之后才释放依赖；副作用不明禁止直接重试。"
+          + "代码隔离用requiresMerge：子任务在自己的 worktree 里可以用 Bash/Build 编译、跑测试自测（不能提交），返回后主Agent复核、合并并联合验证；非代码产物用isolatedOutput；其余范围worker只用内置单文件工具，绝对路径，主Agent负责运行测试/命令。"
+          + "AgentControl child_status/child_wait查看队列（返回里的needsAttention列出每条该做什么）；协调子任务返回后先Read实际证据，再用child_review(stepId,attempt,receiptIds,note)复核，之后才释放依赖；副作用不明禁止直接重试。"
+          + "子任务 failed/timed_out 时：先child_status看error，再child_retry(stepId,attempt,sideEffectsChecked=true,note)重试或child_dismiss(stepId,attempt,note)放弃，不要原样重派；线程未退出（threadAlive）时先child_wait等它退出。停止或取消不会作废已返回的结果，仍可child_review。"
+          + "分工按输入体量切分：每个子任务需要读取的内容尽量控制在3万字符以内；超长文档先切块或用脚本预处理再分给子任务；大批量同质的抽取、转换优先写脚本逐条处理。子任务因output_limit或no_progress失败时不要原样重试：缩小该分工的体量后重派，或由你接手。"
           + "主任务等待执行时不重复请求模型。worktree保留用户脏文件，不强制覆盖；合并后实际Build通过、validate_merge，再child_status刷新联合验收。\n"
           + "读图：用户给出本地图片路径时，必须调用Read或ViewImage让真实像素进入视觉上下文，文件名/OCR/列目录不能替代看图；裁剪/旋转等复核细节加载image-reading技能。\n"
           + "1.语言要求(重要):思考和回答使用中文，回答要简洁。\n"
@@ -109,8 +111,20 @@ public class SystemPromptBuilder {
         return buildStable(policy) + buildDynamic(allSkills);
     }
 
-    /** 独立系统提示词构建 */
-    public String buildStable() { return buildStable(ToolSchedulingPolicy.conservative()); }
+    /** 请求组装用：稳定段不写随模型能力翻转的调度数字（每轮数量/分块上限），由请求末尾的 [本轮工具调度策略] 给出。
+     *  以前稳定段固定写“每轮最多生成一个工具调用”，尾部策略块却说“最多 2 个”，两处互相矛盾；而且策略一变稳定段就得变，
+     *  会打掉提示缓存（2026-12-01 审查） */
+    public String buildStable() { return buildStable(null, false); }
+
+    /** 没有尾部策略块的路径（子 Agent 复用、旧版单系统消息 build、token 估算）：规则 11 写入该策略全文 */
+    public String buildStable(ToolSchedulingPolicy policy) { return buildStable(policy, true); }
+
+    private static final String RULE11_BY_TAIL =
+            "11.每轮可同轮发出的工具调用数、Write 分块上限，以请求末尾的[本轮工具调度策略]为准。"
+            + "先读后改、依赖前一结果的动作分轮执行；写入、Shell、用户确认、共享浏览器动作不同时派发。"
+            + "Edit每次只修改一处；Write根据本轮输出预算分块，首块mode=overwrite，后续块mode=append，"
+            + "每块content不超过[本轮工具调度策略]给出的字符数（JSON转义与其他参数也占预算，必要时进一步减小）。"
+            + "工具JSON截断或协议失败后回退单调用和1000字符保守分块，不更换模型。\n";
 
     /** replica 布局追加段开关（instructions.enabled=true 时追加 D.2 四段） */
     private volatile boolean replicaLayout;
@@ -142,10 +156,11 @@ public class SystemPromptBuilder {
     }
 
     /** Independent of task state, cwd, project.md contents, skill list and discovery order. */
-    public String buildStable(ToolSchedulingPolicy policy) {
+    private String buildStable(ToolSchedulingPolicy policy, boolean inlinePolicy) {
         String base = "proactive".equals(clarifyPolicy) ? BUILTIN.replace(RULE2_CONSERVATIVE, RULE2_PROACTIVE) : BUILTIN;
         StringBuilder sb = new StringBuilder(base);
-        sb.append('\n').append((policy == null ? ToolSchedulingPolicy.conservative() : policy).promptRules());
+        sb.append('\n').append(inlinePolicy
+                ? (policy == null ? ToolSchedulingPolicy.conservative() : policy).promptRules() : RULE11_BY_TAIL);
         if (emptyOutputPlaceholder) {
             sb.append("\n12.工具执行成功但无输出时，返回结果将为「输出内容为空」（如 mvn -q 输出重定向、读取空文件）：")
               .append("表示命令成功、无输出内容，请按成功结果处理，不要视为失败或重复调用同一工具。\n");

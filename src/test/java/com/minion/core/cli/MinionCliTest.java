@@ -77,6 +77,47 @@ public class MinionCliTest {
         assertFalse(MinionCli.isCliInvocation(new String[]{"普通文本"}));
     }
 
+    /** --flag=value 与 --flag value 等价；以前 = 写法的参数整段被丢掉 */
+    @Test public void inlineEqualsFormIsEquivalentToSpaceSeparated() {
+        MinionCli.Args args = MinionCli.parse(new String[]{"--model=m1", "--max-turns=5", "--max-budget=2500",
+                "--output-format=stream-json", "--allowedTools=Read,Grep", "--permission-mode=plan", "-p", "hi"});
+        assertEquals("m1", args.model);
+        assertEquals(5, args.maxTurns);
+        assertEquals(2500L, args.maxBudget);
+        assertEquals("stream-json", args.outputFormat);
+        assertEquals(Arrays.asList("Read", "Grep"), args.allowedTools);
+        assertEquals("plan", args.permissionMode);
+        assertEquals("hi", args.prompt);
+        // 提示词里的等号不受影响
+        assertEquals("a=b", MinionCli.parse(new String[]{"-p", "a=b"}).prompt);
+    }
+
+    /** 未知参数、非法取值直接报错（Boot 打到 stderr、退出 1），不再悄悄忽略 */
+    @Test public void unknownOrInvalidValuesAreRejected() {
+        String[][] bad = {
+                {"--modle=m1", "-p", "hi"}, {"--no-such-flag", "hi"},
+                {"--output-format", "jso", "hi"}, {"--input-format", "json", "hi"},
+                {"--permission-mode", "pla", "-p", "hi"}, {"--max-turns", "abc", "-p", "hi"},
+                {"--max-budget"}, {"--model"}};
+        String[] expected = {"--modle", "未知参数", "--output-format", "--input-format", "--permission-mode",
+                "--max-turns", "--max-budget", "--model"};
+        for (int i = 0; i < bad.length; i++) {
+            try { MinionCli.parse(bad[i]); fail("应该报错: " + String.join(" ", bad[i])); }
+            catch (IllegalArgumentException rejected) { assertTrue(rejected.getMessage(), rejected.getMessage().contains(expected[i])); }
+        }
+        // 没写 --permission-mode 时默认值照旧
+        assertEquals("default", MinionCli.parse(new String[]{"-p", "hi"}).permissionMode);
+        assertEquals("acceptEdits", MinionCli.parse(new String[]{"--permission-mode", "acceptEdits", "hi"}).permissionMode);
+    }
+
+    /** 不消费的布尔开关不能吃掉后面的 token；Boot 透传的内部标记与 --version 也不报错 */
+    @Test public void booleanSwitchesDoNotSwallowTheNextToken() {
+        MinionCli.Args args = MinionCli.parse(new String[]{"--no-session-persistence", "--fork-session", "-p", "hi"});
+        assertTrue(args.print);
+        assertEquals("hi", args.prompt);
+        assertNull(MinionCli.parse(new String[]{"--relaunched", "--version"}).prompt);
+    }
+
     // ==================== stream-json 协议 ====================
 
     @Test public void protocolEmitsNdJsonLines() throws java.io.UnsupportedEncodingException {

@@ -45,6 +45,9 @@ public class AgentLoop {
     public static final int DEFAULT_ROUND_LIMIT = 1000;
     private volatile int childRoundLimit=100;
     public void setChildRoundLimit(int limit){childRoundLimit=Math.max(1,Math.min(1000,limit));}
+    /** 子 Agent 连续空转（只有思考 / 工具调用被截断）多少轮后以 output_limit 结束；agent.child.maxEmptyRounds，夹 1..6 */
+    private volatile int childMaxEmptyRounds=2;
+    public void setChildMaxEmptyRounds(int rounds){childMaxEmptyRounds=Math.max(1,Math.min(6,rounds));}
     private volatile boolean episodeMemoryEnabled=true;
     public void setEpisodeMemoryEnabled(boolean enabled){episodeMemoryEnabled=enabled;}
     /** 两次有明确执行计划但无动作后升级协议，不能靠反复“继续”耗尽上下文。 */
@@ -409,6 +412,9 @@ public class AgentLoop {
     public boolean coordinatorMode;
     /** J 批：协调队列并行度（agent.childConcurrency 默认 4，夹 1..16）；运行期 child_capacity 可覆盖 */
     public int childConcurrency = 4;
+    /** 代码子任务（requiresMerge）在自己的 git worktree 里可以用 Bash / Build 编译、跑测试自测
+     *  （agent.child.worktreeSelfTest 默认 true）；口径见 {@link WorktreeCommandPolicy} */
+    public volatile boolean childWorktreeSelfTest = true;
     /** §5.7 会话记忆辅助压缩（compact.sessionMemory.enabled 默认 false=legacy） */
     public boolean sessionMemoryCompactEnabled;
     /** §5.8 工具批摘要（toolSummary.enabled 默认 false=legacy；经 SideQuery 异步） */
@@ -683,6 +689,7 @@ public class AgentLoop {
         @Override public void markLengthEscalationUsed() { lengthEscalationUsed = true; }
         @Override public void notifyCompressing(boolean active) { AgentLoop.this.notifyCompressing(active); }
         @Override public List<Message> compressSnapshot(List<Message> history, boolean recovery) { return AgentLoop.this.compressSnapshot(history, recovery); }
+        @Override public List<Message> compressForOverflow(List<Message> history) { return compaction.compressForOverflow(history); }
         @Override public boolean adoptCompaction(List<Message> before, List<Message> compacted) { return AgentLoop.this.adoptCompaction(before, compacted); }
         @Override public void pushContextStats() { AgentLoop.this.pushContextStats(); }
         @Override public void discardCompactionTicket() { compaction.discardTicket(); }
@@ -723,6 +730,8 @@ public class AgentLoop {
         @Override public void onCompactionAdopted() {
             if(contextManager!=null)contextManager.clearObservedRequestTokens();
             clearFixedRecall();
+            // 压缩改写了大段历史，稳定前缀之外的部分不再命中是必然的：预约一次，别记成“服务端原因”的缓存打破
+            cacheBreakDetector.expectBreak();
         }
     };
     /** T14-A2：压缩服务；AgentLoop 内 compactNow、压缩快照与采纳压缩为一行委托 */
@@ -816,7 +825,10 @@ public class AgentLoop {
         });
         this.executionGuard.mutationAuthorizer((name,args)->{
             for(ChildTaskHost retired:retiredChildHosts)if(retired.mutationsPending())throw new IllegalStateException("旧修订子任务尚未物理退出，暂不执行主任务写入");
-            ChildTaskHost host=childHost;if(host!=null&&host.mutationsPending())throw new IllegalStateException("子任务正在执行或等待依赖；先child_status/child_review/child_wait，写入工具未执行");
+            // 办公室实测（2026-12-01）：子任务空转时主 Agent 被这条拒绝拦住，提示只让它去查/登记/等，登记又因没有证据被拒，
+            // 于是反复尝试十几次。把出路写明白：可以取消，再缩小分工重派或自己接手
+            ChildTaskHost host=childHost;if(host!=null&&host.mutationsPending())throw new IllegalStateException("子任务正在执行或等待依赖；先child_status/child_review/child_wait，写入工具未执行。"
+                    + "若某子任务长时间没有新进展（见child_status的idleSeconds/emptyRounds），用child_cancel(stepId,attempt,note)取消它，再缩小分工重派或由你接手");
             // §8.1 后台写入型子任务没有写范围隔离：其在执行/排队期间主任务不写入，避免并发改同一文件
             if(backgroundWorkerBusy())throw new IllegalStateException("后台写入型子任务正在执行或排队，主任务暂不写入；先用 AgentControl child_wait 等其返回");
         });
@@ -1011,7 +1023,7 @@ public class AgentLoop {
     /** 后台线程主体：看门狗负责超时/取消中断（执行线程可能阻塞在模型流上，仅靠线程中断不够） */
     private void runBackgroundChild(BackgroundChild job) {
         Thread watchdog = new Thread(() -> {
-            long deadline = System.currentTimeMillis() + job.timeoutMillis;
+            long deadline = System.currentTimeMillis() + job.timeoutMillis, graceEnd = 0;
             while (!job.finished.get()) {
                 boolean timedOut = System.currentTimeMillis() >= deadline;
                 if (job.cancelled.get() || timedOut) {
@@ -1019,9 +1031,11 @@ public class AgentLoop {
                     if (sub != null) {
                         if (timedOut && !job.cancelled.get())
                             DiagnosticLog.warn("agent", "后台子Agent超时(" + job.timeoutMillis + "ms)，已中断: " + job.childId);
-                        sub.interrupt();
-                        return;
-                    }
+                        sub.interrupt(timedOut && !job.cancelled.get() ? "子 agent 执行超时，未完成" : "子 agent 已取消，未完成");
+                        // 以前只中断一次就 return：线程没马上退出就没人再管。改为每 250ms 重发，最多再等 30 秒
+                        if (graceEnd == 0) graceEnd = System.currentTimeMillis() + 30000;
+                        else if (System.currentTimeMillis() >= graceEnd) { DiagnosticLog.warn("agent", "后台子Agent未能停止: " + job.childId); return; }
+                    } else if (timedOut || job.cancelled.get()) return;
                 }
                 try { Thread.sleep(250); } catch (InterruptedException done) { return; }
             }
@@ -1091,7 +1105,7 @@ public class AgentLoop {
             if (!which.test(job)) continue;
             job.cancelled.set(true);
             SubAgentLoop sub = activeChildren.get(job.childId);
-            if (sub != null) sub.interrupt();
+            if (sub != null) sub.interrupt("子 agent 已取消，未完成：" + reason);
             boolean stillQueued;
             synchronized (backgroundLock) { stillQueued = backgroundQueue.remove(job); }
             if (stillQueued) {
@@ -1129,12 +1143,17 @@ public class AgentLoop {
         return child != null && child.isolatedOutput;
     }
 
-    /** 有界等待后台子任务结束（当前任务/修订）；可被中断 */
+    /** 有界等待后台子任务结束（当前任务/修订）；可被中断。任一后台子任务出表、或协调队列里有需要处理的记录就提前醒，把剩余预算留给协调队列 */
     private void waitBackgroundChildren(long timeoutMillis) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMillis;
+        java.util.Set<String> before = new java.util.HashSet<String>();
+        synchronized (backgroundLock) { before.addAll(backgroundChildren.keySet()); }
         while (backgroundChildrenBusy()) {
             long remain = deadline - System.currentTimeMillis();
             if (remain <= 0) return;
+            synchronized (backgroundLock) { if (!before.isEmpty() && !backgroundChildren.keySet().containsAll(before)) return; }
+            ChildTaskHost host=childHost;
+            if(host!=null&&host.matches()&&host.hasRecords()&&!host.onlyExecuting()) return;
             Thread.sleep(Math.min(200, remain));
         }
     }
@@ -1296,6 +1315,13 @@ public class AgentLoop {
                                 ToolExecutionGuard.MutationAuthorizer authorizer,
                                 ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
                                 long timeoutMillis) {
+        return executeChild(child,resume,executionRoot,authorizer,cancellation,requestedModel,timeoutMillis,false);
+    }
+    /** worktreeCommands：代码子任务在自己的 git worktree 里执行时为 true，子 Agent 可以在 worktree 内编译 / 测试自测 */
+    private String executeChild(TaskState.Child child,boolean resume,String executionRoot,
+                                ToolExecutionGuard.MutationAuthorizer authorizer,
+                                ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
+                                long timeoutMillis,boolean worktreeCommands) {
         String result="子Agent未执行"; SubAgentLoop sub=null; boolean registered=false, duplicate=false;
         ChildAgentUi childUi=new ChildAgentUi(ui,child.id,preStartedChildUi.remove(child.id));
         if(resume&&child.model!=null&&!child.model.trim().isEmpty()
@@ -1316,12 +1342,17 @@ public class AgentLoop {
             sub=new SubAgentLoop(buildSystemPrompt(),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,confirmGate,childUi);
             sub.roundLimit=childRoundLimit;
             sub.retryPolicy=retryPolicy;
+            sub.maxEmptyRounds=childMaxEmptyRounds;
+            // §1.4 长度升档与主循环同口径：子 Agent 没有它时，思考稍长的回合只能在 8192 的上限上反复空转
+            if(llmAutoContinue)sub.setLengthEscalation(runtime.outputReserveTokens,llmDefaultMaxTokensCap,llmEscalatedMaxTokens);
             sub.setExecutionTimeoutMillis(timeoutMillis);
             if(child.isolatedOutput){java.nio.file.Path dir=java.nio.file.Paths.get(child.outputDir);
                 if(!com.minion.core.tools.PathsGuard.inside(workspace.workDir(),dir))throw new IllegalArgumentException("子Agent隔离目录越界");
                 java.nio.file.Files.createDirectories(dir);}
             sub.setContextWindow(runtime.maxContext,runtime.threshold,runtime.outputReserveTokens,runtime.stableContextTokens);
-            sub.setExecutionScope(runtime.workspace,session.taskState,child.id,new AgentToolPolicy("explore".equals(child.mode)||"plan".equals(child.mode),child.allowedTools,authorizer!=null?runtime.workspace.workDir():child.isolatedOutput?child.outputDir:null));
+            AgentToolPolicy childPolicy=new AgentToolPolicy("explore".equals(child.mode)||"plan".equals(child.mode),child.allowedTools,authorizer!=null?runtime.workspace.workDir():child.isolatedOutput?child.outputDir:null,worktreeCommands);
+            if(childPolicy.worktreeCommands())childPolicy.setMainRoot(workspace.workDir());   // worktree 子任务的 Bash 不许带着回到主目录的路径执行
+            sub.setExecutionScope(runtime.workspace,session.taskState,child.id,childPolicy);
             sub.setMutationAuthorizer(authorizer);
             sub.setReliability(reliability);
             sub.setOwnClient(runtime.owned);
@@ -1331,7 +1362,10 @@ public class AgentLoop {
             sub.emptyOutputPlaceholder=emptyOutputPlaceholder;
             if(activeChildren.putIfAbsent(child.id,sub)!=null) { duplicate=true; return "子Agent已在运行，未重复派发"; }
             registered=true;
-            if(cancellation!=null){final SubAgentLoop cancellable=sub;cancellation.onCancel(cancellable::interrupt);cancellation.check();}
+            if(cancellation!=null){final SubAgentLoop cancellable=sub;cancellation.onCancel(()->cancellable.interrupt(cancellation.reason()));cancellation.check();}
+            // 构造期（新建客户端、注册工具）里被 child_cancel：登记后先看一眼任务状态，别让已取消的子 Agent 照样跑完
+            {TaskState.Child latest=session.taskState.child(child.id);
+             if(latest!=null&&"cancelled".equals(latest.status))return "子Agent失败: 已取消，未执行";}
             if(resume) sub.restoreRecord(record);
             else if(java.nio.file.Files.exists(record)) sub.archiveExistingRecord();
             session.taskState.configureChild(child.id,child.mode,child.allowedTools,runtime.model,record.toString());
@@ -1346,7 +1380,7 @@ public class AgentLoop {
                 }
             }
             String report = result == null ? "" : result.trim();
-            if (report.length() > 2000) report = report.substring(0, 2000) + "…[子Agent原文过长，见完整记录]";
+            if (report.length() > 2000) report = report.substring(0, 1500) + "\n…[中略，完整原文见记录]…\n" + report.substring(report.length() - 500);   // 头尾都留：子 Agent 的“未完成事项”按约定写在末尾（ZCode TaskOutput 截断同样保尾部）
             result = "子Agent ID: " + child.id + "\n【状态】"
                     + (sub.succeeded() ? "已返回，主Agent需核对" : "失败/中断，未完成")
                     + "\n【已完成（子Agent自报，非核验事实）】" + report
@@ -1383,7 +1417,11 @@ public class AgentLoop {
         if(child==null||!session.taskState.id.equals(child.taskId)) return "只能恢复当前任务的子Agent";
         if(child.coordinatedStep!=null)return "受协调器管理的子任务需AgentControl child_status/child_retry，禁止绕过scope/attempt重复执行";
         if(activeChildren.containsKey(id)) return "子Agent仍在运行";
-        if(!retry&&("reviewed".equals(child.status)||"returned_needs_review".equals(child.status))) return "子Agent已返回；请先核对，确需重新执行可使用重试";
+        // 只因核验器不可用而登记为“已返回待复核”的子 Agent 其实没有被核验过：仍允许恢复续跑
+        //（它以前算失败，本来就能恢复；否则主 Agent 只能复核或从头重试）
+        boolean unverifiedReturn="returned_needs_review".equals(child.status)
+                &&child.stopDecision!=null&&child.stopDecision.reviewUnavailable;
+        if(!retry&&("reviewed".equals(child.status)||("returned_needs_review".equals(child.status)&&!unverifiedReturn))) return "子Agent已返回；请先核对，确需重新执行可使用重试";
         String result=executeChild(child,!retry); persistSession(); return result;
     }
     public boolean stopSubAgent(String id) {
@@ -1725,6 +1763,10 @@ public class AgentLoop {
      */
     public void persistSession() {
         session.cwd = workspace.cwd().toString();
+        // 只记本会话自己切入的 worktree（EnterWorktree 写入 session.worktree）：重启后恢复到同一个 worktree，相对路径不会悄悄落回主目录。
+        // 作用域挂在同项目会话共用的工作区上，别的会话切入的不认领；作用域已经被退出（谁退的都一样）时把自己的记录也清掉
+        if (session.worktree != null && (!workspace.inWorktree()
+                || !session.worktree.equals(workspace.worktreeRoot().toString()))) session.worktree = null;
         if (costTrackingEnabled) session.costJson = costTracker.persistJson();   // §1.1 成本快照随会话落盘
         saveSession();
     }
@@ -2012,7 +2054,7 @@ public class AgentLoop {
         scrubInvalidToolArguments();
         if (s.todos != null) session.todos.replace(s.todos.items); // 原地装载（replace 内部 clear+addAll）
         if (s.usage != null) session.usage.restore(s.usage);
-        workspace.restore(s.cwd);
+        restoreWorktreeScope(s);   // cwd 恢复（原有契约）+ 本会话切入的 worktree 作用域；装载期间若抽走了正在跑的会话的目录，SessionManager 会放回去
         if(contextManager!=null)contextManager.clearObservedRequestTokens();
         if (recoverLinkedArtifacts() > 0) persistSession();
         // 挂起补充随会话恢复（旧文件缺字段时 Gson 初始化器已兜底，此处再防御一次）
@@ -2086,8 +2128,32 @@ public class AgentLoop {
         session.queuedTasks.clear();
         session.usage.reset();
         session.regenerateId();
-        workspace.resetCwd();
+        workspace.resetCwd();   // 同时退出切入的 worktree
+        session.worktree = null;
+        if (confirmGate != null) confirmGate.setSessionWorktreeRoot(null);
         if(contextManager!=null)contextManager.clearObservedRequestTokens();
+    }
+
+    /**
+     * 本会话被激活或开始一轮时，恢复它自己的 worktree 作用域：同一项目的会话共用一个工作区（当前目录是共用的），
+     * 没有会话在跑时由要看 / 要跑的这个会话决定“当前目录”是不是它切入的 worktree，别的会话的 worktree 不会带过来。
+     * 有会话在跑时它还在用共用的工作区，调用方这时不调。
+     */
+    public void restoreWorktreeScope() { restoreWorktreeScope(session); }
+
+    /** 先清掉上一个会话可能留下的 worktree 作用域，再按本会话的记录恢复；worktree 已被清理就回到项目根 */
+    private void restoreWorktreeScope(Session s) {
+        workspace.exitWorktree();
+        if (s.worktree != null && !s.worktree.trim().isEmpty()
+                && workspace.enterWorktree(java.nio.file.Paths.get(s.worktree)) == null) s.worktree = null;
+        // 没切入 worktree 的会话，落盘时的 cwd 可能是别的会话的 worktree 目录（共用工作区带过来的）：不恢复到别人的 worktree 里
+        java.nio.file.Path saved = s.cwd == null || s.cwd.trim().isEmpty() ? null
+                : java.nio.file.Paths.get(s.cwd).toAbsolutePath().normalize();
+        boolean foreign = !workspace.inWorktree() && saved != null && saved.startsWith(java.nio.file.Paths.get(workspace.workDir())
+                .toAbsolutePath().normalize().resolve(".minion").resolve("git-worktrees"));
+        if (!foreign) workspace.restore(s.cwd);
+        session.worktree = s.worktree;
+        if (confirmGate != null) confirmGate.setSessionWorktreeRoot(workspace.inWorktree() ? workspace.worktreeRoot() : null);
     }
 
     /**
@@ -2477,12 +2543,9 @@ public class AgentLoop {
                 appendPartialAssistant(content, thinking);
                 return response.exitTurn();
             }
-            if (!response.slowContextRecoveryAttempted && contextManager != null
-                    && e.type == LlmException.Type.TIMEOUT && noOutputYet(content, thinking)
-                    && contextManager.estimate(session.messages) >= 64000) {
-                response.slowContextRecoveryAttempted = true;
-                if (recoverFromSilentResponses("首个模型输出超时")) return response.restartRound();
-            }
+            // 首个模型输出超时不再在这里处理：按主流做法先当瞬时故障走下面的退避重试（Claude Code 对超时只重试，
+            // 压缩只针对明确的超限）。同一请求重试后再次超时才说明“这个大小当前服务端跑不动”，在重试循环里压缩一次
+            // （2026-12-02 内网实测：以前一超时就强制压缩，9.8 万 token 上切段摘要要十几分钟，期间按停止也停不下来）
             if (isImageRejection(e) && historyHasImages() && recoverFromImageRejection()) {
                 return response.restartRound();
             }
@@ -2522,6 +2585,7 @@ public class AgentLoop {
                 long retryStart = System.currentTimeMillis(); // 墙钟基准：含每次请求自身耗时
                 LlmException last = e;
                 boolean fallbackSwitched = false;
+                boolean slowRecovered = false;   // 重试中再次超时后强制压缩成功：跳出重试循环，重建请求
                 inRetry[0] = true;
                 while (true) {
                     attempts++;
@@ -2562,6 +2626,14 @@ public class AgentLoop {
                             }
                             break;
                         }
+                        // 同一请求重试后再次首 token 超时且零输出：不是瞬时抖动，强制压缩一次再重建请求（本轮只做这一次）
+                        if (!response.slowContextRecoveryAttempted && contextManager != null
+                                && re.type == LlmException.Type.TIMEOUT && noOutputYet(content, thinking)
+                                && contextManager.estimate(session.messages) >= 64000) {
+                            response.slowContextRecoveryAttempted = true;
+                            if (recoverFromSilentResponses("首个模型输出超时")) { slowRecovered = true; break; }
+                            // 没压缩成功（含用户在压缩期间按了停止）：照常走下面的退避重试；已停止时 sleepWithInterruptCheck 会让循环退出
+                        }
                         if (!isTransientError(re) || !noOutputYet(content, thinking)) {
                             ui.onError("请求失败: " + re.getMessage());
                             break;
@@ -2574,7 +2646,7 @@ public class AgentLoop {
                     appendPartialAssistant(content, thinking);
                     return response.exitTurn();
                 }
-                if (fallbackSwitched) return response.restartRound();   // §1.3：轮循环重建请求整发（新客户端）
+                if (fallbackSwitched || slowRecovered) return response.restartRound();   // §1.3：轮循环重建请求整发（新客户端）
                 if (finish[0] == null && usage[0] == null) {
                     return response.exitTurn(); // 未成功（超时/换错已提示），结束本轮
                 }
@@ -3067,7 +3139,9 @@ public class AgentLoop {
                 if (backgroundChildrenBusy()) {
                     ui.onWarning("后台子Agent仍在执行，等待其返回…");
                     ui.onPhase(PHASE_CHILDREN);   // 仅界面遥测：等待后台子Agent返回
-                    while (!interrupted && backgroundChildrenBusy()) {
+                    // 最多等 60 秒：以前这里无上限，某个子 Agent 线程退出不了主循环就永久卡在这里
+                    long waitUntil=System.currentTimeMillis()+60000;
+                    while (!interrupted && backgroundChildrenBusy() && System.currentTimeMillis()<waitUntil) {
                         try { Thread.sleep(200); }
                         catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
                     }
@@ -3076,7 +3150,7 @@ public class AgentLoop {
                     boolean stillBusy = backgroundChildrenBusy();
                     drainControlNotices();
                     out.lengthContinuationHint = stillBusy
-                            ? "[系统等待] 收到新的用户补充；后台子Agent仍可继续运行。先处理最新补充，"
+                            ? "[系统等待] 后台子Agent仍未全部返回（等待已超过 60 秒），它们可以继续运行。先处理最新补充，"
                                 + "只汇总已经返回的子结果，不要等待或重跑慢子任务。"
                             : "[系统等待] 后台子Agent已全部返回，结果已附在对话里。"
                                 + "请核对后用 AgentControl review(childId,note) 复核，再继续当前目标；"
@@ -3181,7 +3255,14 @@ public class AgentLoop {
                             && !ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
                             && (snapshot.contract.mutation||!turnHasWork);
                     boolean needsChildSemanticReview=snapshot.reviewedChildren>0 && !childDeliveryConfirmed;
-                    if(decision==null && (executionMode.requiresCompletionReview()||reviewSuspicious||needsChildSemanticReview)) {
+                    // 回复自己说还有下一步、且没有别的东西要核（副作用不明 / 子任务未确认 / 控制面缺项 / 回复本身可疑）：
+                    // 结论只可能是“继续”，不必花一次核验请求。普通模式也做完成核验后，这一类停点仍走本地续接
+                    boolean selfEvidentHandoff=(looksLikeInterimAnswer(visibleCandidate)
+                            ||ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate))
+                            && !looksLikeUserBlock(visibleCandidate) && uncertainSteps.size()==0
+                            && !needsChildSemanticReview && snapshot.blocking.isEmpty() && !reviewSuspicious;
+                    if(decision==null && ((executionMode.requiresCompletionReview()&&!selfEvidentHandoff)
+                            ||reviewSuspicious||needsChildSemanticReview)) {
                         remoteReview=true;
                         decision=evaluateStop(snapshot);
                     }
@@ -3242,10 +3323,8 @@ public class AgentLoop {
                 // information/authorization. Let the bounded continuation loop try it.
                 if(("waiting_user".equals(decision.status)||"unknown".equals(decision.status)) && decision.valid
                         && !ReliabilityService.hasUnobservedOutcome(uncertainSteps)
-                         // 主流对齐第二轮补丁：普通模式下有真实工作的回合，模型停下=合法等待；
-                         // GOAL/REVIEW 持续目标模式保留原改写（用户显式要求盯到完成）
-                         && !(turnHasWork && executionMode==ExecutionMode.NORMAL)
-                         && looksLikeInterimAnswer(StopGate.visibleCandidate(candidate))
+                        // 普通模式也持续到完成（“做到底”是默认行为，不再有护航开关）：候选回复还有明确步骤就继续
+                        && looksLikeInterimAnswer(StopGate.visibleCandidate(candidate))
                          && !looksLikeUserBlock(StopGate.visibleCandidate(candidate))) {
                     decision.status="continue";
                     decision.kind="task";
@@ -3528,6 +3607,12 @@ public class AgentLoop {
      * Attach request-only controls to the last USER/TOOL block. Appending a synthetic USER
      * after ASSISTANT(tool_calls) -> TOOL breaks thinking-tool templates and SFM gateways.
      */
+    /** 切入 worktree 期间每次请求都带上：系统提示词里的“当前工作目录”是项目根，这里是会话态，只能动态交代 */
+    private String worktreeScopeNote(){
+        return "当前已切入 worktree：工作目录是 "+workspace.worktreeRoot()
+                +"；相对路径和 Bash 都落在这个 worktree 里，写入只允许在 worktree 内。要改主目录的文件，先 ExitWorktree。";
+    }
+
     private static void appendRequestControl(List<Message> request,String control){
         if(request==null||request.isEmpty()||control==null||control.trim().isEmpty())return;
         int target=-1;
@@ -3608,9 +3693,13 @@ public class AgentLoop {
                     exitCode = "task_budget"; ui.onWarning(exitReason); break;
                 }
                 configureTaskContext();
+                retireOutdatedCoordination();   // 用户补充让修订号变了：旧分工立刻停止，不等模型下一次调协调动作（此前旧子任务会白跑到那时）
                 ChildTaskHost pendingHost=childHost;
                 if(pendingHost!=null){
-                    try{while(!interrupted&&pendingHost.matches()&&pendingHost.onlyExecuting()){
+                    // 不计模型调用地睡等：用户此时发来补充要立刻醒来；也封顶 10 分钟——到点回到模型看一次 child_status
+                    long sleepCap=System.currentTimeMillis()+CHILD_SLEEP_SLICE_MS;
+                    try{while(!interrupted&&pendingHost.matches()&&pendingHost.onlyExecuting()
+                            &&!hasPendingSupplements()&&System.currentTimeMillis()<sleepCap){
                         Thread.sleep(100);
                     }}
                     finally{pendingHost.sync();}
@@ -3704,6 +3793,7 @@ public class AgentLoop {
                     if(workingFiles!=null&&workingFiles.content!=null)
                         dynamicControl.append("\n\n").append(workingFiles.content);
                 }
+                if(workspace.inWorktree())dynamicControl.append("\n\n").append(worktreeScopeNote());   // 切入 worktree 期间每次请求都交代清楚
                 appendRequestControl(request,dynamicControl.toString());
                 final int requestEstimatedTokens = TokenCounter.estimateMessages(request);
                 final boolean requestWithoutThinking = nextRequestWithoutThinking;
@@ -3780,6 +3870,7 @@ public class AgentLoop {
             ui.onError("异常: " + e.getMessage());
         } finally {
             executionGuard.setReadOnlyTurn(false);
+            settleChildrenAfterFailedTurn(taskCompleted,exitCode);
         }
         finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId,
                 reportTaskId, finalReferenceOwner, finalReferenceText, finalReferenceCwd, automatic);
@@ -3875,6 +3966,19 @@ public class AgentLoop {
                 new StopAdjudicator.StopContext(childHost,runtimeJobs,runtimeJobProblem,this::hasPendingTodos));
     }
 
+    private static final long CHILD_SLEEP_SLICE_MS=10*60*1000L;
+    /**
+     * 主 Agent 回合没完成就结束（模型请求失败、异常、控制循环停机、轮数/续接到限、token 预算…）时收尾子任务：
+     * 此前没有任何地方管它们——继续跑只会白耗 token、继续写文件，下一次发消息时又会被当作旧修订整体取消，在途工作作废。
+     * 用户停止（interrupt() 已取消）和等待用户回答（子任务可以继续）不在此列；主流 Agent 的子 Agent 都跟着发起回合的终止信号走。
+     */
+    private void settleChildrenAfterFailedTurn(boolean taskCompleted,String exitCode){
+        if(taskCompleted||exitCode==null||!java.util.Arrays.asList("model_error","exception","control_loop","job_unknown","hook_failed","task_budget","round_limit","repetition").contains(exitCode))return;
+        String reason="主Agent回合异常结束（"+exitCode+"），取消子任务";
+        ChildTaskHost host=childHost;if(host!=null)host.cancelAll(reason);
+        cancelBackgroundChildren(job->true,reason);
+        for(SubAgentLoop child:activeChildren.values())child.interrupt(reason+"：子 agent 已取消");
+    }
     private boolean hasPendingSupplements() {
         synchronized(session.pendingSupplements){return !session.pendingSupplements.isEmpty();}
     }
@@ -4469,7 +4573,7 @@ public class AgentLoop {
             for (TaskState.Child c : session.taskState.childSnapshot()) {
                 if (c.coordinatedStep != null) continue;
                 SubAgentLoop sub = activeChildren.get(c.id);
-                if (sub != null) sub.interrupt();
+                if (sub != null) sub.interrupt("子 agent 已取消，未完成：" + reason);
                 if (session.taskState.cancelChild(c.id, reason)) cancelledIds.add(c.id);
             }
             ChildTaskHost host = childHost;
@@ -4482,7 +4586,7 @@ public class AgentLoop {
             if (child != null && child.coordinatedStep == null && java.util.Objects.equals(session.taskState.id, child.taskId)) {
                 cancelBackgroundChildren(job -> targetId.equals(job.childId), reason);
                 SubAgentLoop sub = activeChildren.get(targetId);
-                if (sub != null) sub.interrupt();
+                if (sub != null) sub.interrupt("子 agent 已取消，未完成：" + reason);
                 if (session.taskState.cancelChild(targetId, reason)) cancelledIds.add(targetId);
             } else {
                 ChildTaskHost host = childHost;
@@ -4545,6 +4649,12 @@ public class AgentLoop {
                 }
             }
             long started=System.currentTimeMillis();   // 含等待后台子任务的时间：child_wait 是否真的等过
+            // “空等”只看调用前有没有可等的东西：以前按耗时算（<500ms），模型用 timeoutMillis=0 轮询时子任务明明在跑也被记成空等，三次即停机
+            boolean nothingToWait=false;
+            if("child_wait".equals(action)){
+                ChildTaskHost current=childHost;
+                nothingToWait=!backgroundChildrenBusy()&&(current==null||!current.matches()||!current.onlyExecuting());
+            }
             if("child_wait".equals(action)){
                 // §8.1 后台子Agent纳入等待：先等后台子任务，再把剩余预算交给协调队列（同一超时预算）
                 long budget=10000;
@@ -4560,12 +4670,20 @@ public class AgentLoop {
             ToolResult result=host.control(args);
             if(("child_status".equals(action)||"child_wait".equals(action))&&result.ok){
                 // 实际阻塞时长留给控制循环检测：child_wait 立即返回=当时已没有可等的子任务
-                if("child_wait".equals(action))lastChildWaitIdle = System.currentTimeMillis() - started < IDLE_CHILD_WAIT_MS;
+                if("child_wait".equals(action))lastChildWaitIdle = nothingToWait;
                 return ToolResult.success(withBackgroundChildren(result.output));
             }
             return result;
         }catch(InterruptedException e){Thread.currentThread().interrupt();return ToolResult.errorWithoutSideEffects("等待子任务已取消");}
         catch(Exception e){return ToolResult.errorWithoutSideEffects("子任务控制未通过: "+e.getMessage());}
+    }
+    /** 重试的子 Agent 要知道上一轮为什么失败、做到哪：以前它拿到的分工文本和第一次一模一样，只能靠主 Agent 的 sideEffectsChecked 兜底 */
+    private static String retryNote(ChildTaskCoordinator.Record record){
+        if(record.previousAttempts==null||record.previousAttempts.isEmpty())return "";
+        ChildTaskCoordinator.Attempt last=record.previousAttempts.get(record.previousAttempts.size()-1);
+        String error=last.error==null?"":last.error;
+        return "[重试 attempt "+record.attempt+"] 上一次失败/超时原因: "+(error.length()>500?error.substring(0,500)+"…":error)
+                +(last.executionRoot==null?"":"；上一轮执行根: "+last.executionRoot+"（先核对那里的已有产物，再决定复用还是重做）")+"\n";
     }
     private ChildTaskCoordinator.Outcome executeCoordinatedChild(ChildTaskHost host,ChildTaskCoordinator.Assignment assignment,
                                                                 ChildTaskCoordinator.Cancellation cancellation)throws Exception {
@@ -4574,12 +4692,16 @@ public class AgentLoop {
                 assignment.modelTier==null||assignment.modelTier.trim().isEmpty()?"inherit":assignment.modelTier.trim(),
                 assignment.mode);
         final String resolvedModel=resolvedTier.model;
+        // 代码子任务在自己的 git worktree 里可以编译 / 测试自测（2026-12-02；以前改完代码没法自测）；口径见 WorktreeCommandPolicy
+        final boolean selfTest=assignment.requiresMerge&&childWorktreeSelfTest;
         TaskState.Child child;
         synchronized(session.taskState){
             if(!host.matches())throw new IllegalStateException("用户指令已修订，不执行旧分工");
-            child=session.taskState.startChild(assignment.description+"\n补充要求: "+assignment.prompt
+            child=session.taskState.startChild(retryNote(record)+assignment.description+"\n补充要求: "+assignment.prompt
                     +"\n限定写范围（相对于执行根）: "+assignment.scope+"\n验收契约: "+assignment.acceptance
-                    +"\n必须返回具体证据路径、已完成/未完成和实际检查结果。使用绝对文件路径；不要运行越界命令。");
+                    +(selfTest?"\n你在自己的 git worktree 里执行：改完后用 Bash / Build 在 worktree 内实际编译、跑测试自测，并如实报告结果；不要 git commit / push。":"")
+                    +"\n必须返回具体证据路径、已完成/未完成和实际检查结果。使用绝对文件路径；不要运行越界命令。"
+                    +"\n要写的内容分批写入，每批不超过约2000字符；需要读取的内容很多时先切块、按块处理，不要一次读入全部。");
             session.taskState.coordinateChild(child.id,assignment.stepId,record.attempt);
             String transcript=java.nio.file.Paths.get(workspace.workDir(),".minion","subagents",session.id,child.id+".json").toAbsolutePath().toString();
             session.taskState.configureChild(child.id,assignment.mode,assignment.allowedTools,resolvedModel,transcript);
@@ -4600,6 +4722,9 @@ public class AgentLoop {
         child=session.taskState.child(child.id);final int attempt=record.attempt;final java.nio.file.Path executionRoot=root;
         ToolExecutionGuard.MutationAuthorizer authorizer=(name,args)->{
             cancellation.check();if(!host.matches())throw new IllegalStateException("旧指令修订的写入已停止");
+            // worktree 自测工具（Bash / Build / Git / LSP）：参数已由 AgentToolPolicy 逐项核对（联网 / 提交 / 后台进程在那边就拒了），
+            // 不再按“只允许确定单文件的内置写入”拦。没有 worktree 的范围 worker 不走这里：它们的命令会落在主目录
+            if(selfTest&&WorktreeCommandPolicy.isSelfCheckTool(name))return;
             String key=java.util.Arrays.asList("Write","Edit","MultiEdit").contains(name)?"path"
                     :java.util.Arrays.asList("Excel","Document","Artwork","Chart").contains(name)?"outputPath":null;
             if("ApplyPatch".equals(name)){
@@ -4616,20 +4741,19 @@ public class AgentLoop {
         final TaskState.Child executingChild=child;
         final ToolExecutionGuard.MutationAuthorizer executingAuthorizer=
                 "explore".equals(assignment.mode)?null:authorizer;
+        // 执行根就是可信根。以前执行根等于主目录时把它置空，结果非隔离的范围 worker 在非交互下连 Edit / MultiEdit / ApplyPatch
+        // 都被“问 = 拒”挡掉、只能新建文件；而它的写入本来就由上面的 authorizer 逐个核对 scope，可信根放给主目录不会越界
         java.nio.file.Path trustedExecutionRoot=executionRoot;
-        try{
-            if(trustedExecutionRoot!=null&&com.minion.core.tools.PathIdentity.same(
-                    java.nio.file.Paths.get(workspace.workDir()),trustedExecutionRoot))
-                trustedExecutionRoot=null;
-        }catch(java.io.IOException unresolved){trustedExecutionRoot=null;}
         String result=ConfirmGate.nonInteractiveWithin(trustedExecutionRoot, () ->
                 executeChild(executingChild,false,executionRoot.toString(),
-                        executingAuthorizer,cancellation,resolvedModel,assignment.timeoutMillis));
+                        executingAuthorizer,cancellation,resolvedModel,assignment.timeoutMillis,selfTest));
         cancellation.check();TaskState.Child returned=session.taskState.child(child.id);
         if(returned==null||!"returned_needs_review".equals(returned.status))return ChildTaskCoordinator.Outcome.failed(result);
+        // 只把子 Agent 实际改动过的文件当证据：以前连它 Read 过的每个文件都算，主 Agent 复核前改了其中任何一个
+        //（哪怕只是修一下只读子任务调查过的文件）复核就被拒，依赖它的下游任务也会在启动前被判“证据已变化”（主流 Agent 的子 Agent 结果只是文本 + 它产出的文件）
         java.util.LinkedHashSet<String> paths=new java.util.LinkedHashSet<String>();
         synchronized(session.taskState){for(TaskState.Evidence e:session.taskState.evidence)
-            if(child.id.equals(e.scope)&&record.taskId.equals(e.taskId)&&e.success&&e.file!=null&&"present".equals(e.file.status)&&paths.size()<127)paths.add(e.file.path);}
+            if(child.id.equals(e.scope)&&record.taskId.equals(e.taskId)&&e.success&&Boolean.TRUE.equals(e.mutation)&&e.file!=null&&"present".equals(e.file.status)&&paths.size()<127)paths.add(e.file.path);}
         if(returned.transcript!=null)paths.add(returned.transcript);
         return ChildTaskCoordinator.Outcome.returned(result,"子Agent返回；实际文件/完整工具记录见证据，尚需主Agent按验收契约核对。",new ArrayList<String>(paths));
     }

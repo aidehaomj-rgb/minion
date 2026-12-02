@@ -347,6 +347,7 @@ public class MainWindow {
         artifactPreview.setSelectionListener(path->{SessionHandle h=previewOwner;if(h!=null&&manager.currentSession()==h&&!h.deleted)h.selectedArtifactPath=path.toString();});
         artifactPreview.setFocusAction(this::focusArtifactWorkspace);
         workspaceDock=new WorkspaceDock(stage,manager,artifactPreview,flow);
+        workspaceDock.suspend();   // 工作区默认收起：文件树不跟着磁盘变化刷新（以前看门线程在面板收起后照样每变必刷）
         if (Boolean.parseBoolean(MinionApp.config().get("ui.workspaceScan.enabled", "true"))) {
             artifactPreview.setWorkspaceScanner(new ArtifactPreviewPane.WorkspaceScanner() {
                 @Override public java.util.List<java.nio.file.Path> scan() throws Exception {
@@ -705,18 +706,12 @@ public class MainWindow {
                 else showGlobalSearch();
                 return;
             }
-            if ("chat_find".equals(action)) {
-                if(!flowUi)return;
-                e.consume();
-                showChatFind();
-                return;
-            }
             if (globalSearch != null && globalSearch.isShowing()) {
                 if (globalSearch.handle(e)) e.consume();
                 return;
             }
             if ("command_palette".equals(action)) {
-                if(!flowUi)return;
+                // 两种对话界面都可用：classic 顶栏没有面板入口，加 flowUi 判断会让 classic 用户彻底失去面板
                 e.consume();
                 if (palette.isShowing()) palette.hide(); else showPalette();
                 return;
@@ -732,14 +727,26 @@ public class MainWindow {
                 if (palette.handle(e)) e.consume();
                 return;
             }
+            if ("chat_find".equals(action)) {
+                // 排在全局搜索与命令面板之后：它们显示着的时候 Ctrl+F 不抢走焦点
+                if(!flowUi)return;
+                e.consume();
+                showChatFind();
+                return;
+            }
             if ("new_session".equals(action)) {
                 e.consume();
                 if (projectSidebar != null) projectSidebar.showNewConversationMenu();
                 return;
             }
-            if (action != null) {
+            // 只吞主窗口真的处理的动作。以前凡是注册表认得的组合键一律 consume：Ctrl+Z 撤销、Ctrl+Shift+C 复制、
+            // Ctrl+Home/End 滚动被吞掉却什么也不做（输入框无法撤销）；Esc（注册为 interrupt）也在这一步被吞，
+            // 输入框里“Esc 终止当前运行”和下面的双击 Esc 回退都收不到（2026-12-02 审查）
+            if (handlesRegisteredAction(action)) {
                 SessionHandle h = manager.currentSession();
                 if (h == null) return;
+                // 查找框里 Shift+Tab 是普通的焦点移动，不能顺手改写全局权限（那还会落盘）
+                if ("permission_mode_cycle".equals(action) && chatFindBar.isVisible()) return;
                 e.consume();
                 if ("task_panel".equals(action) || "background_panel".equals(action)) {
                     new TaskDashboard(stage, manager, h).show();
@@ -867,7 +874,7 @@ public class MainWindow {
                 manager.keyBindings().shortcutOf("global_search"), this::showGlobalSearch));
         if(live)items.add(new com.minion.gui.command.PaletteModel.Item("搜索","搜索项目源码",
                 "ripgrep · 双击结果打开行",()->com.minion.gui.dialog.ProjectSearchDialog.show(
-                        stage,current,path->openArtifactPreview(current,path)),false));
+                        stage,manager::currentSession,path->openArtifactPreview(manager.currentSession(),path)),false));
         if (!live) {
             palette.show(items);
             return;
@@ -940,9 +947,12 @@ public class MainWindow {
         performChatFind(false);
     }
     private void hideChatFind(){
+        boolean findHadFocus=chatFindInput.isFocused();
         chatFindBar.setVisible(false);chatFindBar.setManaged(false);
         if(lastChatFindHit!=null)lastChatFindHit.getStyleClass().remove("search-hit");
         lastChatFindHit=null;chatFindHits.clear();chatFindIndex=-1;chatFindQuery="";chatFindStatus.setText("");
+        // 焦点不能留在已经隐藏的输入框上（留在那里时按键没人响应）
+        if(findHadFocus&&inputView!=null)inputView.focusInput();
     }
     private void performChatFind(boolean next){
         String query=chatFindInput.getText()==null?"":chatFindInput.getText().trim();
@@ -1214,7 +1224,7 @@ public class MainWindow {
         sidebarToggle.getStyleClass().addAll("btn-ghost", "topbar-icon-button");
         sidebarToggle.setTooltip(new Tooltip("收起 / 展开左侧栏"));
         sidebarToggle.setOnAction(e -> toggleSidebar());
-        workspaceCrumb = new Label(manager.workspaces().currentName());
+        workspaceCrumb = new Label(crumbText(manager.workspaces().currentName()));
         workspaceCrumb.getStyleClass().add("topbar-crumb");
         compactTabs(sessionTabs);
         taskBadge = taskButton;
@@ -1312,8 +1322,13 @@ public class MainWindow {
         }
     }
 
-    private void refreshCrumb() {
-        if (workspaceCrumb != null) workspaceCrumb.setText(manager.workspaces().currentName());
+    /** 顶栏项目名：与侧栏、/new 提示用同一个显示名（默认工作空间显示为「默认项目」） */
+    static String crumbText(String workspaceName) {
+        return com.minion.gui.session.ProjectPicker.displayName(workspaceName);
+    }
+
+    void refreshCrumb() {
+        if (workspaceCrumb != null) workspaceCrumb.setText(crumbText(manager.workspaces().currentName()));
     }
 
     /** 任务徽章：当前会话运行中的子 Agent 数；主任务或子 Agent 运行期间每秒刷新，否则停表 */
@@ -1582,6 +1597,7 @@ public class MainWindow {
         workspaceDock.showPreview();
         if (!workspaceSplit.getItems().contains(workspaceDock)) {
             workspaceSplit.getItems().add(workspaceDock);
+            workspaceDock.resume();
             restoreWorkspaceDivider();
             reportButton.getStyleClass().add("workspace-top-active");
         }
@@ -1592,11 +1608,18 @@ public class MainWindow {
         }
     }
 
+    /** 主窗口的快捷键分发真正处理的动作；其它注册过的组合键（撤销 / 复制 / 滚动 / Esc 中断）留给获得焦点的控件 */
+    static boolean handlesRegisteredAction(String action) {
+        return action != null && java.util.Arrays.asList("task_panel", "background_panel", "transcript_toggle",
+                "thinking_toggle", "permission_mode_cycle", "model_select", "history_search").contains(action);
+    }
+
     private void closeArtifactPreview() {
         if (workspaceSplit != null && workspaceDock != null) {
             if(workspaceFocused)focusArtifactWorkspace(false);
             rememberWorkspaceDivider();
             artifactPreview.suspend();
+            workspaceDock.suspend();
             previewOwner=null;
             workspaceSplit.getItems().remove(workspaceDock);
             if(reportButton!=null)reportButton.getStyleClass().remove("workspace-top-active");

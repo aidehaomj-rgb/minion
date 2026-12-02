@@ -77,6 +77,9 @@ public final class TaskState {
         public String outputDir;
         public int contextTokens,maxContextTokens,inputTokens,outputTokens,reasoningTokens;
         public boolean usageEstimated;
+        /** 子 Agent 的进展心跳（child_status 的 idleSeconds / emptyRounds）：最近一次有效进展的时刻；0 = 还没有心跳 */
+        public long lastProgressAt;
+        public int emptyRounds;
         public StopGate.Decision stopDecision;
         public Long revision;
         public String coordinatedStep;
@@ -93,13 +96,26 @@ public final class TaskState {
                     || recentlyCompletedCorrection(input));
     }
 
+    /** 出现即认为在指刚完成的任务的纠偏词 */
+    private static final java.util.regex.Pattern STRONG_CORRECTION = java.util.regex.Pattern.compile(
+            "漏了|漏掉|没改完|没有改完|没跑|没有跑|不完整|再补|补一下|修正|纠正|重新检查|再检查");
+    /** 弱词（还有/不对）：单独出现且整句是追问时不算纠偏 */
+    private static final java.util.regex.Pattern WEAK_CORRECTION = java.util.regex.Pattern.compile("还有|不对");
+    /** 整句是追问：以吗/呢/问号收尾，或本身在问有没有/是不是/对不对 */
+    private static final java.util.regex.Pattern ASKING = java.util.regex.Pattern.compile(
+            "(?:[吗呢？?]\\s*[”\"’']*\\s*$)|还有没有|有没有|是不是|对不对");
+
     /** 刚完成的任务收到“漏了/还有/没改完”等纠偏时，应修订原任务而不是清零重建。 */
     private boolean recentlyCompletedCorrection(String input) {
         if (!"completed".equals(status) || lastFinishedAt <= 0 || input == null) return false;
         if (System.currentTimeMillis() - lastFinishedAt > 10 * 60_000L) return false;
         String text = input.trim();
         if (text.matches("(?is).*(?:新任务|另一个项目|另外一个项目|换个项目|换一个项目).*")) return false;
-        return text.matches("(?is).*(?:还有|漏了|漏掉|没改完|没有改完|没跑|没有跑|不对|不完整|再补|补一下|修正|纠正|重新检查|再检查).*");
+        if (STRONG_CORRECTION.matcher(text).find()) return true;
+        // 以前“还有”“不对”只要出现就重开已完成的任务：“还有别的吗”“这样对不对？”这类追问也会把刚结束的任务
+        // 再拉起来跑一轮。只剩弱词且整句是追问的，按新输入处理（2026-12-01 审查）
+        if (!WEAK_CORRECTION.matcher(text).find()) return false;
+        return !ASKING.matcher(text).find();
     }
 
     public synchronized boolean begin(String input, boolean forceNew) {
@@ -483,6 +499,10 @@ public final class TaskState {
     public synchronized Child child(String childId) { for(Child c:children) if(c.id.equals(childId)) return copy(c); return null; }
     public synchronized void setChildStatus(String childId,String status){
         List<Child> next=new ArrayList<Child>();for(Child old:children){Child c=copy(old);if(c.id.equals(childId))c.status=status;next.add(c);}children=next;
+    }
+    /** 子 Agent 的进展心跳：最近一次有效进展的时刻与当前连续空转轮数；子 Agent 不存在时不做任何事。 */
+    public synchronized void childProgress(String childId,long lastProgressAt,int emptyRounds){
+        List<Child> next=new ArrayList<Child>();for(Child old:children){Child c=copy(old);if(c.id.equals(childId)){c.lastProgressAt=lastProgressAt;c.emptyRounds=emptyRounds;}next.add(c);}children=next;
     }
     /** 记一条已送达子 Agent 的补充指令（路线图 T15）：最多留 20 条、每条截到 2000 字；子 Agent 不存在时返回 false。 */
     public synchronized boolean recordChildSteer(String childId,String note) {

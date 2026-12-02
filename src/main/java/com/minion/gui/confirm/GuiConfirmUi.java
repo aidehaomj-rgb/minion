@@ -22,6 +22,7 @@ public class GuiConfirmUi implements ConfirmUi {
 
     @Override
     public Decision ask(String message) {
+        if (Platform.isFxApplicationThread()) return Decision.REJECT;   // 见 askDetailed 的说明
         final LinkedBlockingQueue<Decision> q = new LinkedBlockingQueue<Decision>(1);
         try {
             Platform.runLater(new Runnable() {
@@ -41,6 +42,9 @@ public class GuiConfirmUi implements ConfirmUi {
     /** §10.3 结构化富卡片；「允许并写规则」先记录用户编辑的规则文本再回决策 */
     @Override
     public Decision askDetailed(final PermissionExplainer.Explanation ex, String message) {
+        // 确认卡靠 Platform.runLater 投递到界面线程；在界面线程上调用时下面的 q.take() 会把界面线程堵住，
+        // 卡片永远弹不出来，整个界面永久卡死（2026-12-01 审查：`!` 直执命令曾走到这里）。拒绝而不是卡死。
+        if (Platform.isFxApplicationThread()) return Decision.REJECT;
         lastEditedRule = null;
         final LinkedBlockingQueue<Decision> q = new LinkedBlockingQueue<Decision>(1);
         try {

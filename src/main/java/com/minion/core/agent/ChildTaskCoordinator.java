@@ -42,6 +42,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         public String resolvedTier="inherit", resolvedModelName;
         public long revision, submittedAt, startedAt, finishedAt;
         public int attempt=1;
+        /** 排队原因是写租约被别的同范围子任务占着（另一个会话或旧 attempt）：child_status 据此告诉主 Agent 在等谁 */
+        public boolean leaseWait;
         public Outcome outcome;
         public String executionRoot;
         public ChildTaskIsolation.Record isolation;
@@ -68,12 +70,16 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private static final ThreadPoolExecutor CANCEL_CALLBACKS=new ThreadPoolExecutor(2,2,0L,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<Runnable>(128),DAEMON,new ThreadPoolExecutor.AbortPolicy());
     public static final class Cancellation {
         private volatile boolean cancelled;
+        private volatile String reason;
         private volatile Runnable hook;
         public boolean isCancelled(){return cancelled||Thread.currentThread().isInterrupted();}
+        /** 取消原因（超时 / 主 Agent 放弃 / 用户停止…）：子 Agent 的回执据此区分“到时限了”还是“被取消了” */
+        public String reason(){return reason;}
         /** 只能登记一个非阻塞钩子，通常为 SubAgentLoop.interrupt；无主线程阻塞调用。 */
         public synchronized void onCancel(Runnable action){if(hook!=null)throw new IllegalStateException("取消钩子已登记");hook=Objects.requireNonNull(action);if(cancelled)invoke(action);}
         public void check() throws InterruptedException{if(isCancelled())throw new InterruptedException("子任务已取消");}
-        private synchronized void cancel(){if(cancelled)return;cancelled=true;if(hook!=null)invoke(hook);}
+        private synchronized void cancel(){cancel(null);}
+        private synchronized void cancel(String why){if(cancelled)return;cancelled=true;reason=why;if(hook!=null)invoke(hook);}
         private static void invoke(Runnable action){try{CANCEL_CALLBACKS.execute(action);}catch(RejectedExecutionException ignored){/* 线程中断仍有效；槽和写租约绝不提前释放。 */}}
     }
     private static final class Running { Thread thread; Cancellation cancellation=new Cancellation(); String lease; }
@@ -186,16 +192,23 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     }
     /** 独立物理槽：Future.cancel 不等于旧线程已退出，绝不靠它释放槽。 */
     private void tick()throws Exception{
-        if(closed||controlError!=null)return;long now=System.currentTimeMillis();boolean changed=false;
+        if(closed)return;
+        if(controlError!=null){   // 落盘失败后的自愈：每 5 秒再试一次，成功即恢复调度（以前一次失败本修订就永久不可用，连 child_retry/child_dismiss 都被拒）
+            long probe=System.currentTimeMillis();if(probe<controlRetryAt)return;controlRetryAt=probe+5000;
+            try{persist();}catch(Exception stillFailing){return;}
+        }
+        long now=System.currentTimeMillis();boolean changed=false;
         for(Record r:records.values())if(("queued".equals(r.status)||"running".equals(r.status))&&now-r.submittedAt>=r.assignment.timeoutMillis){stop(r,"timed_out","排队/执行超时");changed=true;}
         boolean propagated;do{propagated=false;for(Record r:records.values())if("queued".equals(r.status))for(String dep:r.assignment.dependsOn)if(failure(records.get(dep).status)){stop(r,"cancelled","依赖未通过: "+dep);changed=propagated=true;break;}}while(propagated);
         if(changed)persist();if(recoveryHold)return;
         for(Record r:records.values()){
-            if(running.size()>=capacity)break;
-            if(!"queued".equals(r.status)||!dependenciesReady(r))continue;
+            if(liveRunning()>=capacity)break;
+            if(!"queued".equals(r.status)||!dependenciesReady(r)){r.leaseWait=false;continue;}
             try{for(String dep:r.assignment.dependsOn){Record parent=records.get(dep);verify(parent.assignment.requiresMerge?parent.mergedFiles:parent.evidence);}}
             catch(IOException e){r.status="failed";r.error="已复核依赖证据变化: "+e.getMessage();persist();continue;}
-            String lease=acquire(r);if(lease==null)continue;
+            String lease=acquire(r);
+            if(lease==null){if(!r.leaseWait){r.leaseWait=true;persist();}continue;}   // 静默排队会让主 Agent 以为在等依赖：把原因标出来
+            r.leaseWait=false;
             Running active=new Running();active.lease=lease;int attempt=r.attempt;String step=r.assignment.stepId;
             active.thread=new Thread(()->execute(step,attempt,active),"minion-child-"+step);active.thread.setDaemon(true);
             r.status="running";r.startedAt=now;running.put(step,active);
@@ -254,7 +267,9 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     }
     /** 只重试已静止的失败记录；不自动猜测副作用安全性，不创建重复scope记录。 */
     public synchronized Record retryFromParent(String stepId,int attempt,String reason,boolean sideEffectsChecked)throws Exception{
-        ensureOpen();Record r=records.get(stepId);if(r==null||r.attempt!=attempt||!failure(r.status)||running.containsKey(stepId)||!sideEffectsChecked)throw new IOException("重试需失败记录、正确attempt、旧执行已退出且已核对副作用");
+        ensureOpen();Record r=records.get(stepId);
+        if(r==null||r.attempt!=attempt||!failure(r.status)||!sideEffectsChecked)throw new IOException("重试需失败/超时/中断记录、正确的attempt，且已核对副作用（sideEffectsChecked=true）");
+        if(running.containsKey(stepId))throw new IOException("旧执行线程尚未退出（已超时/已请求取消），它仍占着并发名额与写租约；请先 child_wait 等它退出再重试，不要原样重派同一范围");
         required(reason,"重试依据");if(r.attempt>=32)throw new IOException("同一分工手动重试已达32次，请重新检查任务范围/服务状态");
         Attempt prior=new Attempt();prior.number=r.attempt;prior.childId=r.childId;prior.status=r.status;prior.error=r.error;
         prior.executionRoot=r.executionRoot;prior.isolation=r.isolation;prior.outcome=r.outcome;
@@ -267,11 +282,27 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     /** Parent explicitly abandons a terminal failure. This is not a review and never grants its dependents. */
     public synchronized Record dismissFromParent(String stepId,int attempt,String reason)throws Exception{
         ensureOpen();Record r=records.get(stepId);
-        if(r==null||r.attempt!=attempt||!failure(r.status)||running.containsKey(stepId))
-            throw new IOException("child_dismiss 仅接受已静止的失败/超时/中断待复核记录");
+        if(r==null||r.attempt!=attempt||!failure(r.status))
+            throw new IOException("child_dismiss 仅接受已失败/超时/中断待复核的记录（当前 "+(r==null?"不存在":r.status)+"）");
         String note=required(reason,"放弃原因");
-        r.status="cancelled";r.error="主Agent放弃: "+note;r.finishedAt=System.currentTimeMillis();
-        persist();return copy(r,Record.class);
+        boolean alive=running.containsKey(stepId);
+        r.status="cancelled";r.error="主Agent放弃: "+note+(alive?"（旧执行线程尚未退出，已请求取消；它退出前仍占着名额与写租约）":"");r.finishedAt=System.currentTimeMillis();
+        // 依赖它而被连带取消的下游（直接与传递）一并视为放弃：否则链式依赖下主 Agent 要逐条 dismiss 才能收尾
+        boolean cascaded;do{cascaded=false;for(Record x:records.values())
+            if("cancelled".equals(x.status)&&x.error!=null&&x.error.startsWith("依赖未通过: ")){
+                Record upstream=records.get(x.error.substring("依赖未通过: ".length()));
+                if(upstream!=null&&upstream.error!=null&&upstream.error.startsWith("主Agent放弃: ")){x.error="主Agent放弃: 上游 "+upstream.assignment.stepId+" 已放弃；"+note;cascaded=true;}
+            }}while(cascaded);
+        persist();
+        // 这一步各次尝试的 worktree：干净的顺手清掉（合并产物已在主目录），有改动或仍被占用的留给用户，不因清理失败影响放弃本身
+        for(ChildTaskIsolation.Record iso:isolationsOf(r))try{new ChildTaskIsolation(root).remove(iso.name);}catch(Exception keep){/* dirty / 仍占用：保留 */}
+        return copy(r,Record.class);
+    }
+    private static List<ChildTaskIsolation.Record> isolationsOf(Record r){
+        List<ChildTaskIsolation.Record> out=new ArrayList<ChildTaskIsolation.Record>();
+        if(r.isolation!=null)out.add(r.isolation);
+        if(r.previousAttempts!=null)for(Attempt a:r.previousAttempts)if(a.isolation!=null)out.add(a.isolation);
+        return out;
     }
     public synchronized void bindChild(String stepId,int attempt,String childId)throws Exception{Record r=records.get(stepId);if(r==null||r.attempt!=attempt)throw new IOException("过期step/attempt");r.childId=required(childId,"childId");persist();}
     public synchronized void bindModel(String stepId,int attempt,String tier,String modelName)throws Exception{
@@ -301,9 +332,19 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         return false;
     }
     public synchronized void setCapacity(int available)throws Exception{ensureOpen();if(available<0||available>maximum)throw new IllegalArgumentException("容量越界");capacity=available;}
-    public synchronized void cancel(String stepId,String reason)throws Exception{ensureOpen();Record r=records.get(stepId);if(r==null)throw new IOException("step不存在");if("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status))stop(r,"cancelled",required(reason,"取消原因"));tick();persist();}
-    public synchronized void cancelAll(String reason)throws Exception{ensureOpen();required(reason,"取消原因");for(Record r:records.values())if("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status))stop(r,"cancelled",reason);persist();}
-    private void stop(Record r,String status,String reason){r.status=status;r.error=reason;r.finishedAt=System.currentTimeMillis();Running active=running.get(r.assignment.stepId);if(active!=null){active.cancellation.cancel();active.thread.interrupt();}}
+    public synchronized void cancel(String stepId,String reason)throws Exception{ensureOpen();Record r=records.get(stepId);if(r==null)throw new IOException("step不存在");
+        if(!("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status)))
+            throw new IOException("子任务 "+stepId+" 已是终态 ["+r.status+"]，child_cancel 没有改变任何东西；要放弃它请用 child_dismiss，要重跑请用 child_retry");
+        stop(r,"cancelled",required(reason,"取消原因"));tick();persist();}
+    /** 取消所有还在排队/运行的子任务。已返回待复核的结果不作废：线程已退出、产物已到手，主 Agent 仍可 child_review（主流 Agent 的 TaskStop 也只停运行中的）。 */
+    public synchronized void cancelAll(String reason)throws Exception{ensureOpen();required(reason,"取消原因");for(Record r:records.values())if("queued".equals(r.status)||"running".equals(r.status))stop(r,"cancelled",reason);persist();}
+    private void stop(Record r,String status,String reason){r.status=status;r.error=reason;r.finishedAt=System.currentTimeMillis();Running active=running.get(r.assignment.stepId);if(active!=null){active.cancellation.cancel(reason);active.thread.interrupt();}}
+    /** 该步的执行线程是否还物理存活（记录可能已是 timed_out / cancelled / failed，但线程尚未退出：名额与写租约仍被它占着） */
+    public synchronized boolean executionAlive(String stepId){return running.containsKey(stepId);}
+    /** 状态仍是 running 的执行数：tick 的容量判断用它，已终态但线程未退出的“僵尸”不再挡住排队任务 */
+    private int liveRunning(){int n=0;for(String step:running.keySet()){Record r=records.get(step);if(r==null||"running".equals(r.status))n++;}return n;}
+    /** 记录是否在等写租约（另一个会话 / 旧 attempt 的同范围子任务还占着） */
+    public synchronized boolean waitingForWriteLease(String stepId){Record r=records.get(stepId);return r!=null&&r.leaseWait;}
     public synchronized Record record(String stepId){Record r=records.get(stepId);return r==null?null:copy(r,Record.class);}
     public synchronized int activeExecutions(){return running.size();}
     /** Physically live write-capable workers, including hosts already retired by control-plane. */
@@ -322,7 +363,9 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     /** 新实例恢复；运行中的旧任务统一转复核，并暂停调度直到宿主确认旧进程静止。 */
     public synchronized void restore(Snapshot snapshot)throws Exception{
         ensureOpen();if(!records.isEmpty()||snapshot==null||snapshot.version!=1||snapshot.records==null||snapshot.records.size()>1024||!taskId.equals(snapshot.taskId)||revision!=snapshot.revision||!root.toString().equals(snapshot.workspace))throw new IOException("协调快照版本/任务/修订/工作区不匹配");
-        Map<String,Record> next=new LinkedHashMap<String,Record>();for(Record original:snapshot.records){Record r=copy(original,Record.class);validate(r.assignment);if(!taskId.equals(r.taskId)||r.revision!=revision||r.attempt<1||!Arrays.asList("queued","running","returned_needs_review","reviewed","failed","cancelled","timed_out","interrupted_needs_review","merged_needs_validation","validated").contains(r.status)||next.put(r.assignment.stepId,r)!=null)throw new IOException("协调快照重复/跨任务/状态非法");if("running".equals(r.status)){r.status="interrupted_needs_review";r.error="重启时运行状态不明，不自动重放";}}
+        Map<String,Record> next=new LinkedHashMap<String,Record>();for(Record original:snapshot.records){Record r=copy(original,Record.class);validate(r.assignment);if(!taskId.equals(r.taskId)||r.revision!=revision||r.attempt<1||!Arrays.asList("queued","running","returned_needs_review","reviewed","failed","cancelled","timed_out","interrupted_needs_review","merged_needs_validation","validated").contains(r.status)||next.put(r.assignment.stepId,r)!=null)throw new IOException("协调快照重复/跨任务/状态非法");if("running".equals(r.status)){r.status="interrupted_needs_review";r.error="重启时运行状态不明，不自动重放";
+            // worktree 登记也停在 running 的话 remove() 永远拒绝，这个 worktree 就再也清不掉：旧进程已不在，登记同步转为“已失败待复核”
+            if(r.isolation!=null)try{r.isolation=new ChildTaskIsolation(root).recoverQuiescentFromParent(r.isolation,"重启时运行状态不明，不自动重放");}catch(Exception ignored){}}}
         validateGraph(next);validateScopes(next);records.putAll(next);recoveryHold=true;persist();
     }
     public synchronized void restoreFromFile(Path path)throws Exception{
@@ -336,9 +379,19 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         while(!running.isEmpty()){long left=TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());if(left<=0)return false;wait(Math.max(1,left));}return true;
     }
     @Override public synchronized void close(){if(closed)return;for(Record r:records.values())if("queued".equals(r.status)||"running".equals(r.status))stop(r,"cancelled","协调器关闭");closed=true;timer.shutdownNow();try{persist();}catch(Exception e){controlError=e.toString();}}
-    private void persist()throws Exception{if(journal!=null)try{AtomicFiles.writeText(journal,gson.toJson(snapshot()),StandardCharsets.UTF_8);}catch(Exception e){failControl(e);throw e;}}
-    private void failControl(Throwable e){controlError=e.toString();for(Record r:records.values())if("running".equals(r.status)||"queued".equals(r.status))stop(r,"failed","协调持久化/调度失败: "+controlError);}
-    private void ensureOpen()throws IOException{if(closed||controlError!=null)throw new IOException("协调器关闭/故障: "+controlError);}
+    private void persist()throws Exception{
+        if(journal==null)return;
+        Exception last=null;
+        for(int attempt=0;;attempt++){   // Windows 上杀毒/索引器短暂占用目标文件就会让一次 move 失败：有界重试后再放弃
+            try{AtomicFiles.writeText(journal,gson.toJson(snapshot()),StandardCharsets.UTF_8);controlError=null;return;}
+            catch(Exception e){last=e;if(attempt>=2)break;try{Thread.sleep(100);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();break;}}
+        }
+        failControl(last);throw last;
+    }
+    private long controlRetryAt;
+    /** 落盘/调度失败：记下故障并暂停派发，但不再连带中断其它正在跑的子任务（它们的回执与产物都还有用）；下一次成功落盘自动解除 */
+    private void failControl(Throwable e){if(e!=null)controlError=e.toString();}
+    private void ensureOpen()throws IOException{if(closed)throw new IOException("协调器关闭: "+controlError);}
     private Record expected(String step,int attempt,String status)throws IOException{Record r=records.get(step);if(r==null||r.attempt!=attempt||!status.equals(r.status))throw new IOException("过期step/attempt或状态不符: "+status);return r;}
     private static void verify(List<FileEvidence> evidence)throws IOException{if(evidence==null||evidence.isEmpty())throw new IOException("无文件证据");long total=0;for(FileEvidence e:evidence){if(e==null||e.path==null||!Files.isRegularFile(Paths.get(e.path))||Files.size(Paths.get(e.path))!=e.size||(total+=e.size)>50L*1024*1024||!"unchanged".equals(e.verify()))throw new IOException("证据缺失/已改变/过大: "+(e==null?"null":e.path));}}
     private static void checkReceipts(List<String> ids){if(ids==null||ids.isEmpty())throw new IllegalArgumentException("主任务成功receipt id不能为空");Set<String> seen=new HashSet<String>();for(String id:ids)if(!seen.add(required(id,"receipt id")))throw new IllegalArgumentException("重复receipt id");}

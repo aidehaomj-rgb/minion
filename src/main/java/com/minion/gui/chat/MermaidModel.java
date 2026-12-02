@@ -10,6 +10,20 @@ import java.util.regex.Pattern;
 /** Minimal parser for Mermaid flowchart and sequenceDiagram blocks. */
 public final class MermaidModel {
 
+    /** 离线渲染上限：每个节点/连线都是一个 Label，模型吐出几千个节点时 FX 线程会被卡死；超限只显示源码 */
+    public static final int MAX_NODES = 60;
+    public static final int MAX_EDGES = 120;
+    public static final int MAX_MESSAGES = 120;
+
+    private static final Pattern EDGE_LABEL = Pattern.compile(
+            "([A-Za-z0-9_.-]+(?:\\[[^\\]]*\\]|\\([^)]*\\))?)\\s+--\\s+([^>]+?)\\s+-->\\s+");
+    private static final Pattern ARROW = Pattern.compile("\\s*(-->|---|==>|-\\.->)\\s*(?:\\|([^|]*)\\|)?\\s*");
+    private static final Pattern NODE = Pattern.compile(
+            "^([A-Za-z0-9_.-]+)\\s*(?:\\[\\(([^)]*)\\)\\]|\\[([^\\]]*)\\]|\\(\\[([^\\]]*)\\]\\)|\\(([^)]*)\\)|\\{([^}]*)\\})?$");
+    private static final Pattern PARTICIPANT = Pattern.compile(
+            "^(?:participant|actor)\\s+(\\S+)(?:\\s+as\\s+(.+))?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern MESSAGE = Pattern.compile("^([^\\s:]+?)\\s*(-->>|->>|-->|->)\\s*([^:]+):\\s*(.+)$");
+
     public enum Type { FLOWCHART, SEQUENCE }
 
     public static final class Node {
@@ -93,9 +107,8 @@ public final class MermaidModel {
                 if (standalone == null) continue;
                 continue;
             }
-            line = line.replaceAll("([A-Za-z0-9_.-]+(?:\\[[^\\]]*\\]|\\([^)]*\\))?)\\s+--\\s+([^>]+?)\\s+-->\\s+",
-                    "$1 -->|$2| ");
-            Matcher arrow = Pattern.compile("\\s*(-->|---|==>|-\\.->)\\s*(?:\\|([^|]*)\\|)?\\s*").matcher(line);
+            line = EDGE_LABEL.matcher(line).replaceAll("$1 -->|$2| ");
+            Matcher arrow = ARROW.matcher(line);
             List<String> parts = new ArrayList<String>();
             List<String> labels = new ArrayList<String>();
             int cursor = 0;
@@ -116,7 +129,8 @@ public final class MermaidModel {
                 previous = next;
             }
         }
-        String error = edges.isEmpty() ? "没有找到可解析的流程图连线" : null;
+        String error = limitError(nodes.size(), edges.size(), 0);
+        if (error == null && edges.isEmpty()) error = "没有找到可解析的流程图连线";
         return new MermaidModel(Type.FLOWCHART, direction, new ArrayList<Node>(nodes.values()),
                 edges, new ArrayList<Message>(), error);
     }
@@ -130,31 +144,37 @@ public final class MermaidModel {
                     || line.startsWith("autonumber") || line.equals("end")
                     || line.startsWith("alt ") || line.startsWith("else")
                     || line.startsWith("loop ") || line.startsWith("opt ")) continue;
-            Matcher participant = Pattern.compile("^(?:participant|actor)\\s+(\\S+)(?:\\s+as\\s+(.+))?$",
-                    Pattern.CASE_INSENSITIVE).matcher(line);
+            Matcher participant = PARTICIPANT.matcher(line);
             if (participant.matches()) {
                 String id = participant.group(1);
                 String label = participant.group(2) == null ? id : participant.group(2).trim();
                 participants.put(id, new Node(id, strip(label)));
                 continue;
             }
-            Matcher message = Pattern.compile("^([^\\s:]+?)\\s*(-->>|->>|-->|->)\\s*([^:]+):\\s*(.+)$")
-                    .matcher(line);
+            Matcher message = MESSAGE.matcher(line);
             if (!message.matches()) continue;
             Node from = participant(participants, message.group(1).trim());
             Node to = participant(participants, message.group(3).trim());
             boolean dashed = message.group(2).contains("--");
             messages.add(new Message(from, to, message.group(4).trim(), dashed));
         }
-        String error = messages.isEmpty() ? "没有找到可解析的时序消息" : null;
+        String error = limitError(participants.size(), 0, messages.size());
+        if (error == null && messages.isEmpty()) error = "没有找到可解析的时序消息";
         return new MermaidModel(Type.SEQUENCE, "LR", new ArrayList<Node>(participants.values()),
                 new ArrayList<Edge>(), messages, error);
     }
 
+    /** 超过离线渲染上限返回原因（调用方据此只显示源码），否则 null */
+    private static String limitError(int nodes, int edges, int messages) {
+        if (nodes > MAX_NODES) return "节点太多（" + nodes + " 个，离线渲染上限 " + MAX_NODES + "），已改为显示源码";
+        if (edges > MAX_EDGES) return "连线太多（" + edges + " 条，离线渲染上限 " + MAX_EDGES + "），已改为显示源码";
+        if (messages > MAX_MESSAGES) return "消息太多（" + messages + " 条，离线渲染上限 " + MAX_MESSAGES + "），已改为显示源码";
+        return null;
+    }
+
     private static Node node(Map<String, Node> nodes, String raw) {
         String text = raw.trim();
-        Matcher matcher = Pattern.compile("^([A-Za-z0-9_.-]+)\\s*(?:\\[\\(([^)]*)\\)\\]|\\[([^\\]]*)\\]|\\(\\[([^\\]]*)\\]\\)|\\(([^)]*)\\)|\\{([^}]*)\\})?$")
-                .matcher(text);
+        Matcher matcher = NODE.matcher(text);
         if (!matcher.matches()) return null;
         String id = matcher.group(1);
         String label = matcher.group(2) != null ? matcher.group(2)
