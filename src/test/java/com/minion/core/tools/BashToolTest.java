@@ -180,13 +180,21 @@ public class BashToolTest {
      *  进程退出后只给 reader 300ms 收尾（读完不了就是有后台子进程占着管道），所以整条命令 1s 左右就该返回 */
     @Test
     public void execute_subshellBackground_noLeak() throws Exception {
+        // 先量一条普通命令的耗时做基线：下面量的是“杀进程链 + 300ms 宽限”，不是绝对墙钟。
+        // 2026-12-02 全量回归偶发：机器一忙，连续拉起 bash / ps / taskkill 就会超过写死的 3000ms（人为加压可复现 3999ms，
+        // 单独跑 955～1591ms），功能并没有问题。旧毛病是“白等满 5 秒的 reader.join 且不杀孤儿”：
+        // 相对基线的上界 + 下面的进程残留断言一样能盯住它
+        long referenceStart = System.currentTimeMillis();
+        bash.execute(args("{\"command\":\"true\",\"timeoutSeconds\":3}"));
+        long reference = System.currentTimeMillis() - referenceStart;
         java.util.Set<String> before = sleepPids();
         long start = System.currentTimeMillis();
         ToolResult r = bash.execute(args("{\"command\":\"(sleep 30 &)\",\"timeoutSeconds\":3}"));
         long elapsed = System.currentTimeMillis() - start;
         // bash 立即退出 = 命令"完成"（子 shell 后台任务不被 trap 等待），但孙进程必须被兜底清杀
         assertTrue("命令应完成（bash 已退出）: " + r.output, r.ok);
-        assertTrue("返回过慢（reader 被孤儿进程拖住，白等 5 秒）: " + elapsed, elapsed < 3000);
+        assertTrue("返回过慢（reader 被孤儿进程拖住，白等 5 秒）: " + elapsed + "（参考 " + reference + "）",
+                elapsed < reference * 4 + 2600);
         assertNoNewProcess(before);
     }
 
