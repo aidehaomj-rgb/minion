@@ -1224,7 +1224,7 @@ public class MainWindow {
         sidebarToggle.getStyleClass().addAll("btn-ghost", "topbar-icon-button");
         sidebarToggle.setTooltip(new Tooltip("收起 / 展开左侧栏"));
         sidebarToggle.setOnAction(e -> toggleSidebar());
-        workspaceCrumb = new Label(manager.workspaces().currentName());
+        workspaceCrumb = new Label(crumbText(manager.workspaces().currentName()));
         workspaceCrumb.getStyleClass().add("topbar-crumb");
         compactTabs(sessionTabs);
         taskBadge = taskButton;
@@ -1322,8 +1322,13 @@ public class MainWindow {
         }
     }
 
-    private void refreshCrumb() {
-        if (workspaceCrumb != null) workspaceCrumb.setText(manager.workspaces().currentName());
+    /** 顶栏项目名：与侧栏、/new 提示用同一个显示名（默认工作空间显示为「默认项目」） */
+    static String crumbText(String workspaceName) {
+        return com.minion.gui.session.ProjectPicker.displayName(workspaceName);
+    }
+
+    void refreshCrumb() {
+        if (workspaceCrumb != null) workspaceCrumb.setText(crumbText(manager.workspaces().currentName()));
     }
 
     /** 任务徽章：当前会话运行中的子 Agent 数；主任务或子 Agent 运行期间每秒刷新，否则停表 */
