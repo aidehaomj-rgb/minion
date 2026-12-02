@@ -10,7 +10,8 @@ public class SettingsDialogTest {
     @Test
     public void aboutShowsReleaseVersion() {
         java.util.List<String> lines = SettingsDialog.aboutText();
-        assertTrue(lines.get(1).contains("应用版本：2.4.14"));
+        // 版本号每次发版都会变：对照 BuildInfo，而不是写死某一个版本
+        assertTrue(lines.get(1).contains("应用版本：" + com.minion.core.BuildInfo.VERSION));
     }
 
     // ===== MCP 页表单辅助（纯逻辑，无 JavaFX） =====
