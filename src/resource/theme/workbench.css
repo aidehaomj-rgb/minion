@@ -1991,7 +1991,8 @@
 .minion-workbench .palette-footer { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 4 4 0 4; }
 .minion-workbench .global-search-scope { -fx-text-fill: -wb-secondary; -fx-font-size: 12px; }
 
-/* ===== 一体顶栏（路线图 T10，仅新对话界面）：单行 38px；经典界面的 .topbar 两行布局不受影响 ===== */
+/* ===== 一体顶栏（路线图 T10，仅新对话界面）：单行；经典界面的 .topbar 两行布局不受影响。
+   栏高与这里的文字大小以文末「左侧栏与一体顶栏的字号」一节为准（2026-12-02 起 44px、19px） ===== */
 .minion-workbench .unified-topbar {
     -fx-padding: 0 6 0 10; -fx-spacing: 8; -fx-alignment: center-left;
     -fx-min-height: 38; -fx-pref-height: 38; -fx-max-height: 38;
@@ -2016,7 +2017,7 @@
     -fx-background-color: -wb-surface; -fx-background-radius: 4; -fx-padding: 1 6;
     -fx-border-color: -wb-border; -fx-border-radius: 4; -fx-text-fill: -wb-secondary; -fx-font-size: 11px;
 }
-/* 紧凑页签：22px 高的胶囊页签，不带底边线；选中态与经典界面同色 */
+/* 紧凑页签：胶囊页签，不带底边线；选中态与经典界面同色（高度以文末那一节为准） */
 .minion-workbench .unified-topbar .conversation-tabs > .tab-header-area { -fx-padding: 2 0 0 0; -fx-pref-height: 24; }
 .minion-workbench .unified-topbar .conversation-tabs .tab-header-background { -fx-background-color: transparent; }
 .minion-workbench .unified-topbar .conversation-tabs { -fx-tab-min-height: 22; -fx-tab-max-height: 24; }
