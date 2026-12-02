@@ -710,11 +710,11 @@ public class SubAgentLoop {
         final long revision=taskState==null?0:taskState.revision();
         final String taskId=taskState==null?null:taskState.id;
         List<Message> compacted = force
-                ? context.compressForRecovery(messages, "子任务清单:\n" + localTodos.render(), assignment)
+                ? context.compressNewestForRecovery(messages, "子任务清单:\n" + localTodos.render(), assignment)
                 : context.compress(messages, "子任务清单:\n" + localTodos.render(), assignment);
         if(!compactionCurrent(original,originalSize,originalContext,taskId,revision))return false;
         if(!force && compacted==messages && context.shouldCompress(messages))
-            compacted=context.compressForRecovery(messages,"子任务清单:\n" + localTodos.render(),assignment);
+            compacted=context.compressNewestForRecovery(messages,"子任务清单:\n" + localTodos.render(),assignment);
         if (compacted != messages) {
             String invalid = com.minion.core.context.StructuredCheckpoint.validate(compacted);
             if (invalid != null) { ui.onWarning("子Agent" + invalid + "，原文未替换"); return false; }

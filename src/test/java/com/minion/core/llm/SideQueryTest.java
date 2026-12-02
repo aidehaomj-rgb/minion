@@ -99,4 +99,42 @@ public class SideQueryTest {
         assertNull(SideQuery.complete(llm, new ArrayList<Message>(), "sys", "x"));
         assertEquals(1, llm.calls);
     }
+
+    /** 用户中断（停止按钮 / 子 agent 被取消）：底层归为 CANCELLED。以前被当成普通网络错误再重试一次，新请求照发——
+     *  内网实测按了停止压缩还跑十几分钟（2026-12-02）。与 Claude Code 一致：用户中止立即结束，不重试。 */
+    @Test public void userCancellationIsNotRetriedAndIsReportedAsCancelled() {
+        Scripted llm = new Scripted();
+        llm.script.add(cancelled());
+        SideQuery.Outcome outcome = SideQuery.completeTracked(llm, new ArrayList<Message>(), "sys", "compact");
+        assertNull(outcome.text);
+        assertTrue("要把“已取消”告诉调用方，整项侧路操作才能立即放弃", outcome.cancelled);
+        assertEquals("被取消的请求不得重试", 1, llm.calls);
+
+        Scripted plain = new Scripted();
+        plain.script.add(cancelled());
+        assertNull(SideQuery.complete(plain, new ArrayList<Message>(), "sys", "title"));   // 老接口：仍只返回 null
+        assertEquals(1, plain.calls);
+    }
+
+    /** 普通失败不带“已取消”：调用方照各自的降级路径走（瞬时错误仍重试一次） */
+    @Test public void ordinaryFailureOutcomeIsNotMarkedCancelled() {
+        Scripted llm = new Scripted();
+        llm.script.add(transient500());
+        llm.script.add(transient500());
+        SideQuery.Outcome outcome = SideQuery.completeTracked(llm, new ArrayList<Message>(), "sys", "compact");
+        assertNull(outcome.text);
+        assertFalse(outcome.cancelled);
+        assertEquals(SideQuery.MAX_RETRIES, llm.calls);
+
+        Scripted ok = new Scripted();
+        ok.script.add(transient500());
+        ok.script.add("恢复文本");
+        SideQuery.Outcome recovered = SideQuery.completeTracked(ok, new ArrayList<Message>(), "sys", "compact");
+        assertEquals("恢复文本", recovered.text);
+        assertFalse(recovered.cancelled);
+    }
+
+    private static LlmException cancelled() {
+        return new LlmRecovery.Failure(LlmRecovery.Category.CANCELLED, LlmException.Type.NETWORK, "请求已取消", false, 0, null);
+    }
 }

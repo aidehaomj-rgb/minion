@@ -102,7 +102,7 @@ final class StreamRecoveryPolicy {
             host.ui().onWarning("模型返回上下文超限，正在强制压缩并自动继续任务（第 "
                     + (attempt + 1) + " 次）");
             List<Message> old = host.session().messages;
-            List<Message> compacted = host.compressSnapshot(old,true);
+            List<Message> compacted = host.compressForOverflow(old);
             int after = host.contextManager().estimate(compacted);
             if (after >= before || !host.adoptCompaction(old, compacted)) {
                 host.ui().onWarning("强制压缩没有释放足够上下文，无法自动恢复");
@@ -135,7 +135,9 @@ final class StreamRecoveryPolicy {
             host.ui().onWarning("模型" + symptom + "，正在强制压缩上下文并重建请求（当前 "
                     + before + " token）");
             List<Message> old = host.session().messages;
-            List<Message> compacted = host.compressSnapshot(old,true);
+            // 同一请求重试后仍然超时：只概括最新的一段（一次请求），更早的归档。以前切段摘要再合并，
+            // 内网慢模型在 9.8 万 token 上要 7～8 次串行请求、十几分钟，期间状态条一直是“上下文压缩中”
+            List<Message> compacted = host.compressForOverflow(old);
             int after = host.contextManager().estimate(compacted);
             if (after >= before || !host.adoptCompaction(old, compacted)) {
                 host.ui().onWarning("空响应恢复压缩未成功，将切换思考策略继续尝试");

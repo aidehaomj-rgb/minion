@@ -686,6 +686,7 @@ public class AgentLoop {
         @Override public void markLengthEscalationUsed() { lengthEscalationUsed = true; }
         @Override public void notifyCompressing(boolean active) { AgentLoop.this.notifyCompressing(active); }
         @Override public List<Message> compressSnapshot(List<Message> history, boolean recovery) { return AgentLoop.this.compressSnapshot(history, recovery); }
+        @Override public List<Message> compressForOverflow(List<Message> history) { return compaction.compressForOverflow(history); }
         @Override public boolean adoptCompaction(List<Message> before, List<Message> compacted) { return AgentLoop.this.adoptCompaction(before, compacted); }
         @Override public void pushContextStats() { AgentLoop.this.pushContextStats(); }
         @Override public void discardCompactionTicket() { compaction.discardTicket(); }
@@ -2492,12 +2493,9 @@ public class AgentLoop {
                 appendPartialAssistant(content, thinking);
                 return response.exitTurn();
             }
-            if (!response.slowContextRecoveryAttempted && contextManager != null
-                    && e.type == LlmException.Type.TIMEOUT && noOutputYet(content, thinking)
-                    && contextManager.estimate(session.messages) >= 64000) {
-                response.slowContextRecoveryAttempted = true;
-                if (recoverFromSilentResponses("首个模型输出超时")) return response.restartRound();
-            }
+            // 首个模型输出超时不再在这里处理：按主流做法先当瞬时故障走下面的退避重试（Claude Code 对超时只重试，
+            // 压缩只针对明确的超限）。同一请求重试后再次超时才说明“这个大小当前服务端跑不动”，在重试循环里压缩一次
+            // （2026-12-02 内网实测：以前一超时就强制压缩，9.8 万 token 上切段摘要要十几分钟，期间按停止也停不下来）
             if (isImageRejection(e) && historyHasImages() && recoverFromImageRejection()) {
                 return response.restartRound();
             }
@@ -2537,6 +2535,7 @@ public class AgentLoop {
                 long retryStart = System.currentTimeMillis(); // 墙钟基准：含每次请求自身耗时
                 LlmException last = e;
                 boolean fallbackSwitched = false;
+                boolean slowRecovered = false;   // 重试中再次超时后强制压缩成功：跳出重试循环，重建请求
                 inRetry[0] = true;
                 while (true) {
                     attempts++;
@@ -2577,6 +2576,14 @@ public class AgentLoop {
                             }
                             break;
                         }
+                        // 同一请求重试后再次首 token 超时且零输出：不是瞬时抖动，强制压缩一次再重建请求（本轮只做这一次）
+                        if (!response.slowContextRecoveryAttempted && contextManager != null
+                                && re.type == LlmException.Type.TIMEOUT && noOutputYet(content, thinking)
+                                && contextManager.estimate(session.messages) >= 64000) {
+                            response.slowContextRecoveryAttempted = true;
+                            if (recoverFromSilentResponses("首个模型输出超时")) { slowRecovered = true; break; }
+                            // 没压缩成功（含用户在压缩期间按了停止）：照常走下面的退避重试；已停止时 sleepWithInterruptCheck 会让循环退出
+                        }
                         if (!isTransientError(re) || !noOutputYet(content, thinking)) {
                             ui.onError("请求失败: " + re.getMessage());
                             break;
@@ -2589,7 +2596,7 @@ public class AgentLoop {
                     appendPartialAssistant(content, thinking);
                     return response.exitTurn();
                 }
-                if (fallbackSwitched) return response.restartRound();   // §1.3：轮循环重建请求整发（新客户端）
+                if (fallbackSwitched || slowRecovered) return response.restartRound();   // §1.3：轮循环重建请求整发（新客户端）
                 if (finish[0] == null && usage[0] == null) {
                     return response.exitTurn(); // 未成功（超时/换错已提示），结束本轮
                 }

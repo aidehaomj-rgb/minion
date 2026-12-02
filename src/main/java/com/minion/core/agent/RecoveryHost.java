@@ -20,6 +20,8 @@ interface RecoveryHost {
     void markLengthEscalationUsed();
     void notifyCompressing(boolean active);
     List<Message> compressSnapshot(List<Message> history, boolean recovery);
+    /** 服务端超限 / 首 token 超时后的自动恢复压缩：只概括最新一段（一次请求），更早的归档。默认按恢复压缩处理。 */
+    default List<Message> compressForOverflow(List<Message> history) { return compressSnapshot(history, true); }
     boolean adoptCompaction(List<Message> before, List<Message> compacted);
     void pushContextStats();
     void discardCompactionTicket();

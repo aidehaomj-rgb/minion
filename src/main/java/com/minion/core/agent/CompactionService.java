@@ -32,6 +32,13 @@ final class CompactionService {
         String state=host.session().taskState.render(host.session().todos),objective=host.session().taskState.objective;
         return recovery?ticket.context.compressForRecovery(history,state,objective):ticket.context.compress(history,state,objective);
     }
+    /** 自动恢复压缩（服务端超限 / 反复首 token 超时）：只概括最新的一段历史，一次请求；更早的随采纳归档。
+     *  手动 /compact 仍走 {@link #compressSnapshot(history, true)} 的完整摘要。 */
+    List<Message> compressForOverflow(List<Message> history){
+        CompactionTicket ticket=new CompactionTicket(host,history);compactionTicket.set(ticket);
+        String state=host.session().taskState.render(host.session().todos),objective=host.session().taskState.objective;
+        return ticket.context.compressNewestForRecovery(history,state,objective);
+    }
 
     boolean adoptCompaction(List<Message> before, List<Message> compacted) {
         if (before == compacted || host.contextManager() == null) return false;
@@ -210,7 +217,7 @@ final class CompactionService {
                     // recovery keep-window before sending another very large prompt.
                     memoryReuseCutoff=0;
                     compactionTicket.remove();
-                    compacted = compressSnapshot(beforeMessages,true);
+                    compacted = compressForOverflow(beforeMessages);
                     afterTokens = host.contextManager().estimate(compacted);
                 }
                 if (afterTokens < beforeTokens && adoptCompaction(beforeMessages, compacted)) {
