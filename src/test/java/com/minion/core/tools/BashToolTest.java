@@ -6,6 +6,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -193,9 +194,159 @@ public class BashToolTest {
         long elapsed = System.currentTimeMillis() - start;
         // bash 立即退出 = 命令"完成"（子 shell 后台任务不被 trap 等待），但孙进程必须被兜底清杀
         assertTrue("命令应完成（bash 已退出）: " + r.output, r.ok);
+        // 先查残留再查耗时：慢只是症状，孤儿逃逸才是问题。2026-12-02 全量回归那次 4396ms 的组成
+        // （基线 + 300ms 宽限 + 组杀 + join 等满 3000ms）与“组杀落空一次 → 扫尾空转”吻合，
+        // 旧顺序在耗时断言就停了，残留没被记下来
+        assertNoNewProcess(before);
         assertTrue("返回过慢（reader 被孤儿进程拖住，白等 5 秒）: " + elapsed + "（参考 " + reference + "）",
                 elapsed < reference * 4 + 2600);
-        assertNoNewProcess(before);
+    }
+
+    private static int readPid(File pidFile) {
+        try {
+            return Integer.parseInt(Files.readAllLines(pidFile.toPath()).get(0).trim());
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** 兜底扫尾单独就能清掉真孤儿（不靠组杀）：组杀落空时它是唯一的一道。
+     *  2026-12-03 之前扫尾用的 `ps -o …` Git for Windows 自带的 ps 根本不支持（报 unknown option -- o，输出被丢掉），
+     *  这条兜底从加上起一直是空转。这里用和产品相同的方式起 bash（Java 直接 spawn = 进程组组长）、故意不组杀 */
+    @Test
+    public void sweepByPgid_aloneKillsOrphanHoldingStdout() throws Exception {
+        org.junit.Assume.assumeTrue(isWindows());
+        String bashExe = BashTool.findGitBashPublic();
+        org.junit.Assume.assumeNotNull(bashExe);
+        java.util.Set<String> before = sleepPids();
+        File pidFile = File.createTempFile("minion-pid", ".tmp");
+        File script = File.createTempFile("minion-cmd", ".sh");
+        try {
+            pidFile.deleteOnExit();
+            script.deleteOnExit();
+            Files.write(script.toPath(), ("echo \"$$\" > \"" + pidFile.getAbsolutePath() + "\"\n(sleep 30 &)\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            final Process leader = new ProcessBuilder(bashExe, script.getAbsolutePath())
+                    .redirectErrorStream(true).start();
+            final java.util.concurrent.CountDownLatch pipeClosed = new java.util.concurrent.CountDownLatch(1);
+            Thread reader = new Thread(() -> {
+                try {
+                    while (leader.getInputStream().read() != -1) { }
+                } catch (java.io.IOException ignored) {
+                } finally {
+                    pipeClosed.countDown();
+                }
+            }, "sweep-test-reader");
+            reader.setDaemon(true);
+            reader.start();
+            long deadline = System.currentTimeMillis() + 3000;
+            int pid;
+            while ((pid = readPid(pidFile)) <= 0 && System.currentTimeMillis() < deadline) Thread.sleep(50);
+            assertTrue("没读到 bash 写入的 pid", pid > 0);
+            assertTrue("bash 应立即退出", leader.waitFor(10, java.util.concurrent.TimeUnit.SECONDS));
+            // 组长已退出、孤儿 sleep 仍占着 stdout 管道：正是扫尾要处理的场景
+            assertFalse("孤儿应占着管道，否则本测试没有意义", pipeClosed.await(400, java.util.concurrent.TimeUnit.MILLISECONDS));
+            BashTool.sweepGroupByPgid(pid);
+            assertTrue("扫尾后管道应关闭（孤儿已被 taskkill）", pipeClosed.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertNoNewProcess(before);
+        } finally {
+            pidFile.delete();
+            script.delete();
+            killNewSleepProcesses(before); // 失败时别把孤儿留给机器上的其他人
+        }
+    }
+
+    /** 只杀本测试开始之后新出现的 sleep.exe（别人的 sleep 不碰） */
+    private static void killNewSleepProcesses(java.util.Set<String> before) throws Exception {
+        java.util.Set<String> left = sleepPids();
+        left.removeAll(before);
+        for (String pid : left) {
+            Process k = new ProcessBuilder("taskkill", "/F", "/PID", pid).redirectErrorStream(true).start();
+            readAll(k.getInputStream());
+            k.waitFor();
+        }
+    }
+
+    /** Git 自带的 sleep.exe 的绝对路径（由 bash.exe 位置推：<git>/bin 或 <git>/usr/bin）；找不到返回 null */
+    private static String msysSleep(String bashExe) {
+        File dir = new File(bashExe).getParentFile();
+        if (dir == null || !"bin".equalsIgnoreCase(dir.getName())) return null;
+        File usrBin = "usr".equalsIgnoreCase(dir.getParentFile().getName()) ? dir : new File(dir.getParentFile(), "usr/bin");
+        File sleep = new File(usrBin, "sleep.exe");
+        return sleep.isFile() ? sleep.getAbsolutePath() : null;
+    }
+
+    /** 一个占着 stdout 管道的进程和读它的线程：线程结束 = 管道写端全部关闭，和产品里 reader 的语义一致。
+     *  必须是单个进程（直接起 sleep.exe，不经过 bash）：`bash -c "sleep 30"` 的管道在 sleep 手里，杀 bash 关不了管道 */
+    private static final class PipeHolder {
+        final Process process;
+        final Thread reader;
+        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+
+        PipeHolder(String sleepExe) throws Exception {
+            process = new ProcessBuilder(sleepExe, "30")
+                    .redirectOutput(java.lang.ProcessBuilder.Redirect.PIPE).start();
+            reader = new Thread(() -> {
+                try {
+                    while (process.getInputStream().read() != -1) { }
+                } catch (java.io.IOException ignored) {
+                } finally {
+                    closed.countDown();
+                }
+            }, "reap-test-reader");
+            reader.setDaemon(true);
+            reader.start();
+        }
+
+        void dispose() { process.destroyForcibly(); }
+    }
+
+    /** 重试循环：前两次杀不中，第三次才杀中 → 杀中立刻停，不再多杀；管道关闭 = reader 结束 */
+    @Test
+    public void reapOrphans_retriesUntilThePipeCloses() throws Exception {
+        org.junit.Assume.assumeTrue(isWindows());
+        String bashExe = BashTool.findGitBashPublic();
+        org.junit.Assume.assumeNotNull(bashExe);
+        String sleepExe = msysSleep(bashExe);
+        org.junit.Assume.assumeNotNull(sleepExe);
+        PipeHolder holder = new PipeHolder(sleepExe);
+        try {
+            final int[] kills = {0};
+            long start = System.currentTimeMillis();
+            BashTool.reapOrphans(() -> {
+                if (++kills[0] >= 3) holder.process.destroyForcibly();
+            }, holder.reader, 5000, 200);
+            long elapsed = System.currentTimeMillis() - start;
+            assertEquals("杀中即停", 3, kills[0]);
+            assertTrue("管道应已关闭", holder.closed.await(1, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue("前两次各等一个重试间隔: " + elapsed, elapsed >= 400);
+            assertTrue("杀中后不该继续等: " + elapsed, elapsed < 4000);
+        } finally {
+            holder.dispose();
+        }
+    }
+
+    /** 窗口用尽就返回：一直杀不中也不能无限等，也不能提前放弃 */
+    @Test
+    public void reapOrphans_givesUpWhenTheWindowRunsOut() throws Exception {
+        org.junit.Assume.assumeTrue(isWindows());
+        String bashExe = BashTool.findGitBashPublic();
+        org.junit.Assume.assumeNotNull(bashExe);
+        String sleepExe = msysSleep(bashExe);
+        org.junit.Assume.assumeNotNull(sleepExe);
+        PipeHolder holder = new PipeHolder(sleepExe);
+        try {
+            final int[] kills = {0};
+            long start = System.currentTimeMillis();
+            BashTool.reapOrphans(() -> kills[0]++, holder.reader, 800, 100);
+            long elapsed = System.currentTimeMillis() - start;
+            assertEquals("管道没关，窗口内不该认为成功", 1, holder.closed.getCount());
+            assertTrue("至少重试了几轮: " + kills[0], kills[0] >= 3);
+            assertTrue("不应提前放弃: " + elapsed, elapsed >= 800);
+            assertTrue("不应无限等: " + elapsed, elapsed < 5000);
+        } finally {
+            holder.dispose();
+        }
     }
 
     /** 机器上现有 sleep.exe 的 PID。残留检测只看“本测试开始之后新出现的”：

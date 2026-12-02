@@ -30,6 +30,9 @@ public class BashTool implements Tool {
     public static final int MAX_TIMEOUT = 600;
     /** 命令进程已退出后，给输出读取线程收尾的时间：正常几毫秒就读完，超了说明有后台子进程占着管道 */
     private static final long READER_GRACE_MILLIS = 300;
+    /** 命令已结束但管道仍被孤儿占着：组杀重试的总窗口 / 每次杀完等管道关闭的时间（见 reapOrphans） */
+    private static final long ORPHAN_WINDOW_MILLIS = 3000;
+    private static final long ORPHAN_RETRY_MILLIS = 300;
 
     // 纯 cd 命令识别：整命令只有 cd [dir]，不含 && / | 等复合语法
     private static final Pattern CD_PATTERN =
@@ -265,15 +268,12 @@ public class BashTool implements Tool {
         } catch (InterruptedException e) {
             interrupted = true; // reader 已 daemon，不等也不阻塞 JVM 退出
         }
-        // 正常完成路径兜底：命令进程已退出但 reader 仍在读 → 有子进程持有 stdout 管道
-        //（trap 'wait' EXIT 之外的特殊退出方式，如子 shell 后台任务）→ 组杀清掉
+        // 命令进程已退出（或超时路径已组杀）但 reader 仍在读 → 有子进程持有 stdout 管道（trap 'wait' EXIT 管不到的
+        // 后台任务，如 `(sleep 30 &)`）。一次组杀不一定杀得中：有界窗口内重试到管道真正关闭，见 reapOrphans。
+        // 被中断（退出清理）时也至少杀这一次，绝不留下孤儿
         if (reader.isAlive()) {
-            killTree(process, bashPid);
-            try {
-                reader.join(3000);
-            } catch (InterruptedException e) {
-                interrupted = true;
-            }
+            reapOrphans(() -> killTree(process, bashPid), reader, ORPHAN_WINDOW_MILLIS, ORPHAN_RETRY_MILLIS);
+            if (Thread.currentThread().isInterrupted()) interrupted = true;
         }
         scriptFile.delete();
         pidFile.delete(); // 正常完成路径清理探针文件（超时路径在 killTree 内已删）
@@ -362,15 +362,39 @@ public class BashTool implements Tool {
         ProcessCleanup.terminate(process); // Windows cmd 分支也清理整棵进程树。
     }
 
+    /** 持有 stdout 管道的孤儿没杀干净时，在有界窗口内反复组杀，直到管道关闭（reader 结束）或窗口用尽。
+     *  以前只杀一次再死等 3 秒：2026-12-02 全量回归 `(sleep 30 &)` 那条耗时 4396ms，组成正好是
+     *  “基线 + 300ms 宽限 + 组杀 + join 等满 3000ms”，即组杀落空了一次、兜底扫尾又是空转（见 sweepGroupByPgid）；
+     *  当时先断言耗时，孤儿有没有留下没被记下来。落空的原因没能在加压下复现（忠实复刻产品时序的探针 28 次、
+     *  计时插桩 24 次全部杀中），所以这里不猜原因：管道没关就再杀。正常情况第一次就杀中，join 立刻返回，不比以前慢。 */
+    static void reapOrphans(Runnable killStep, Thread reader, long windowMillis, long retryMillis) {
+        long deadline = System.currentTimeMillis() + windowMillis;
+        while (reader.isAlive()) {
+            if (System.currentTimeMillis() >= deadline) return;
+            killStep.run();
+            try {
+                reader.join(Math.max(1L, retryMillis));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt(); // 清理等待被中断：killStep 已尽力，不再等
+                return;
+            }
+        }
+    }
+
     /** 兜底扫尾：ps -W 解析同 PGID 成员的 WINPID 并 taskkill（仅限本组，不误伤他人）。
      *  实测负载下 `(cmd &)` 的 bash 组长先退出，kill -9 -PGID 报 "No such process"
-     *  而孤儿子进程逃逸——按 PGID 逐成员杀可覆盖该窗口。 */
-    private static void sweepGroupByPgid(int pgid) {
+     *  而孤儿子进程逃逸——按 PGID 逐成员杀可覆盖该窗口。
+     *  2026-12-03 修正：以前写的是 `ps -o pid,pgid,winpid -W`，Git for Windows 自带的 ps 不支持 -o
+     *  （报 "unknown option -- o"，输出被静默丢弃），这条兜底从加上起一直是空转。默认长格式固定有
+     *  PID PPID PGID WINPID 等列，这里按表头找列、不写死列号；ps / awk 用绝对路径，不依赖用户的 PATH。 */
+    static void sweepGroupByPgid(int pgid) {
         try {
             String bash = findGitBash();
             if (bash == null) return;
             Process p = new ProcessBuilder(bash, "-c",
-                    "ps -o pid,pgid,winpid -W | awk -v g=" + pgid + " 'NR>1 && $2==g {print $3}'")
+                    "/usr/bin/ps -W | /usr/bin/awk -v pg=PGID -v wp=WINPID -v g=" + pgid
+                    + " 'NR == 1 { for (i = 1; i <= NF; i++) { if ($i == pg) p = i; if ($i == wp) w = i } next }"
+                    + " p && w && $p == g { print $w }'")
                     .redirectErrorStream(true).start();
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[2048];
