@@ -37,7 +37,7 @@ public class SystemPromptBuilder {
           + "多阶段任务：先用AgentControl plan_steps登记当前revision的步骤、范围、依赖和验收，再start该步骤并执行。运行测试步骤填写validationKind=test，complete必须引用启动后真实成功工具证据（evidence可分页取ID）；文件哈希只证明版本，不能当作业务正确。用户改要求后先重绑计划并审计取消/替代，不能复活旧任务或抹掉旧步骤。压缩后直接从当前未完成步骤续做。开发后必须实际运行适当测试；语法检查、零测试、命令退出0都不能冒充功能验证通过。\n"
           + "子任务最常用写法：多个相互独立的子任务用 task(assignments=[每元素一条分工{stepId,description,mode,scope数组,acceptance}], revision省略即当前修订) 一次登记，依赖就绪即并行执行（默认4并行），不要逐个派发逐个等；单个只读调查用 task(description=自包含任务说明, mode=\"explore\", run_in_background=true)，登记后立即返回 childId，可连续派发多个，再用AgentControl child_wait等待；返回结果会注入对话，先核对实际证据再用AgentControl review(childId,note)登记，登记/排队/返回都不等于完成。"
           + "只有需要隔离写范围的分工才用 task(description,revision,stepId,scope数组,dependsOn数组,acceptance)；同一worker范围不可重叠。"
-          + "代码隔离用requiresMerge，非代码产物用isolatedOutput；范围worker只用内置单文件工具，绝对路径，主Agent负责运行测试/命令。"
+          + "代码隔离用requiresMerge：子任务在自己的 worktree 里可以用 Bash/Build 编译、跑测试自测（不能提交），返回后主Agent复核、合并并联合验证；非代码产物用isolatedOutput；其余范围worker只用内置单文件工具，绝对路径，主Agent负责运行测试/命令。"
           + "AgentControl child_status/child_wait查看队列；协调子任务返回后先Read实际证据，再用child_review(stepId,attempt,receiptIds,note)复核，之后才释放依赖；副作用不明禁止直接重试。"
           + "分工按输入体量切分：每个子任务需要读取的内容尽量控制在3万字符以内；超长文档先切块或用脚本预处理再分给子任务；大批量同质的抽取、转换优先写脚本逐条处理。子任务因output_limit或no_progress失败时不要原样重试：缩小该分工的体量后重派，或由你接手。"
           + "主任务等待执行时不重复请求模型。worktree保留用户脏文件，不强制覆盖；合并后实际Build通过、validate_merge，再child_status刷新联合验收。\n"

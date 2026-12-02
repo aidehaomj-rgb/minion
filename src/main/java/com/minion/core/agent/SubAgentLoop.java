@@ -102,7 +102,8 @@ public class SubAgentLoop {
         executionWorkspace=workspace; executionGuard=new ToolExecutionGuard(workspace,true); executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted()); taskState=state; childId=id; this.policy=policy;
         context.setTaskScope(childId,1,assignment,assignment);
         messages.get(0).content+="\n本次子任务工具权限: "+(policy.readOnly()?"只读探索，禁止写入/Shell/Python/未知插件":"worker；仍需通过工具授权")+"。白名单以工具列表为准。";
-        if(policy.isolatedOutput()!=null)messages.get(0).content+="\n本子任务启用独立输出目录: "+policy.isolatedOutput()+"。只能用内置Write/Edit/Document/Excel/Artwork写入此目录；Bash/Python及未知工具已禁用。返回具体产物路径，主Agent审阅后由用户合并。";
+        if(policy.isolatedOutput()!=null)messages.get(0).content+="\n本子任务启用独立输出目录: "+policy.isolatedOutput()+"。只能用内置Write/Edit/Document/Excel/Artwork写入此目录；"+(policy.worktreeCommands()?"Python及未知工具已禁用":"Bash/Python及未知工具已禁用")+"。返回具体产物路径，主Agent审阅后由用户合并。";
+        if(policy.worktreeCommands())messages.get(0).content+="\n本子任务在自己的 git worktree 里执行，可以在 worktree 内编译、跑测试自测（Bash 的当前目录就是 worktree；Build 可用 test/build/syntax_check），Git 只读。会被拒绝：联网 / 装包 / 改系统设置的命令，git 的提交 / 推送 / 改分支等写操作，后台进程。不要在 worktree 里提交；返回时给出真实的编译 / 测试结果。";
     }
     public void interrupt() {
         cancelled=true;
@@ -903,7 +904,9 @@ public class SubAgentLoop {
             } catch (Exception e) {
                 return ToolResult.error("工具参数 JSON 解析失败: " + e.getMessage());
             }
-            if(!policy.permits(call.name,args)) return ToolResult.error("子Agent工具权限拒绝: "+call.name+"；只读模式禁止写入、Shell、Python及未列入白名单的工具");
+            if(!policy.permits(call.name,args)) return ToolResult.error("子Agent工具权限拒绝: "+call.name+"；"+(policy.worktreeCommands()
+                    ?"worktree 内只能跑自测类命令：不能联网 / 装包 / 改系统设置，git 只读（不能提交、推送），不起后台进程"
+                    :"只读模式禁止写入、Shell、Python及未列入白名单的工具"));
             if (!confirmGate.check(tool, args)) {
                 if (ConfirmGate.isNonInteractive())
                     return ToolResult.error("后台子Agent无法交互确认，高危操作已自动拒绝（" + call.name

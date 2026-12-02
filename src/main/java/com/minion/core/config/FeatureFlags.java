@@ -95,6 +95,7 @@ public final class FeatureFlags {
             {"intent.guard.mode", "OFF", "Sprint3-T16", "新会话", false},
             {"intent.guard.timeoutMs", "3000", "Sprint3-T16", "新会话", false},
             {"agent.child.maxEmptyRounds", "2", "v2.5", "新会话", false},
+            {"agent.child.worktreeSelfTest", "true", "v2.5", "新会话", false},
             {"memory.episodes.enabled", "true", "v2.5", "新会话", false},
         };
         for (Object[] r : rows)

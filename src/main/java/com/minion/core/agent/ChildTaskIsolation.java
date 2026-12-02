@@ -10,7 +10,10 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** 代码子任务的 worktree 生命周期与不可洗白的派发基线；永不提交/强清/checkout 用户文件。 */
+/**
+ * 代码子任务的 worktree 生命周期与不可洗白的派发基线；永不提交 / checkout 用户文件。
+ * 清理（{@link #remove}）只在“干净”、或“合并已验证且残留都在登记范围内”、或调用方已得到用户确认时进行。
+ */
 public final class ChildTaskIsolation {
     public static final class Record {
         public int version=1;
@@ -65,13 +68,34 @@ public final class ChildTaskIsolation {
     }}
     public void markMerged(Record supplied)throws Exception{synchronized(lock){Record record=registered(supplied);if(!Arrays.asList("ready","merged_needs_validation").contains(record.status))throw new IOException("隔离状态不允许合并");record.status="merged_needs_validation";save(record);}}
     public void validateFromParent(Record supplied,boolean success,String report)throws Exception{synchronized(lock){Record record=registered(supplied);if(!"merged_needs_validation".equals(record.status))throw new IOException("尚未合并");required(report,"联合验证报告");record.status=success?"validated":"validation_failed";record.error=success?null:report;save(record);}}
-    /** 只移除登记且完全干净（含ignored文件）的 worktree；拒绝 --force。 */
-    public void remove(String name)throws Exception{synchronized(lock){
+    /** 只移除登记且干净的 worktree；有改动时拒绝并把改动列出来。 */
+    public void remove(String name)throws Exception{remove(name,false);}
+    /**
+     * “干净”按 git 自己的口径，与 Claude Code 的 ExitWorktree 一致：没有已跟踪文件的改动、没有未跟踪的新文件、HEAD 没动。
+     * 被 .gitignore 忽略的构建产物不算——以前连 ignored 文件也算脏，子任务在 worktree 里编译一次就永远清不掉（2026-12-02）。
+     * 有改动时默认拒绝；discard=true 才丢弃（对应 Claude Code 的 discard_changes，调用方必须先得到用户确认）。
+     * 例外不用确认：合并已联合验证通过、HEAD 没动、残留改动都在登记范围内——这些都是子任务的产物。
+     */
+    public void remove(String name,boolean discard)throws Exception{synchronized(lock){
         Record record=load(name);if("removed".equals(record.status)||"running".equals(record.status)||"creating".equals(record.status))throw new IOException("worktree已移除/仍被任务占用，不能清理");assertMarker(record);
-        if(!record.head.equals(git(Paths.get(record.worktree),"rev-parse","HEAD").trim()))throw new IOException("worktree HEAD已变化，保留待人工检查");
-        if(!git(Paths.get(record.worktree),"status","--porcelain=v1","--untracked-files=all","--ignored").isEmpty())throw new IOException("dirty/ignored worktree保留，禁止强制清理");
-        git(root,"worktree","remove",record.worktree);record.status="removed";save(record);
+        Path worktree=Paths.get(record.worktree);
+        boolean headMoved=!record.head.equals(git(worktree,"rev-parse","HEAD").trim());
+        String dirty=git(worktree,"status","--porcelain=v1","--untracked-files=all").trim();
+        boolean clean=!headMoved&&dirty.isEmpty();
+        if(!clean){
+            boolean merged="validated".equals(record.status)&&!headMoved&&allInScope(record.scope,dirty);
+            if(!merged&&!discard)throw new IOException((headMoved?"worktree HEAD已变化，保留待人工检查":"dirty worktree保留，禁止强制清理")
+                    +"；要丢弃这些改动，需用户确认后带 discard 清理"+(dirty.isEmpty()?"":"\n"+firstLines(dirty,5)));
+        }
+        List<String> command=new ArrayList<String>(Arrays.asList("worktree","remove"));if(!clean)command.add("--force");command.add(record.worktree);
+        git(root,command);record.status="removed";save(record);
     }}
+    private static boolean allInScope(List<String> scope,String statusOutput){
+        for(String line:statusOutput.split("\\R")){if(line.length()<4)return false;String path=line.substring(3).trim();
+            if(path.isEmpty()||path.startsWith("\"")||path.contains(" -> ")||!inScope(scope,path))return false;}
+        return true;
+    }
+    private static String firstLines(String text,int limit){StringBuilder out=new StringBuilder();int n=0;for(String line:text.split("\\R")){if(n++>=limit){out.append("…");break;}if(n>1)out.append('\n');out.append(line.trim());}return out.toString();}
     private void assertScopeClean(Record record)throws Exception{List<String> args=new ArrayList<String>(Arrays.asList("status","--porcelain=v1","--untracked-files=all"));filters(args,record.scope);if(!git(root,args).isEmpty())throw new IOException("scope中存在用户未提交修改/未跟踪文件；不会覆盖或从旧HEAD代替它们");}
     private Record registered(Record supplied)throws Exception{if(supplied==null)throw new IOException("无隔离登记");Record actual=load(supplied.name);if(!Objects.equals(actual.taskId,supplied.taskId)||!Objects.equals(actual.stepId,supplied.stepId)||!Objects.equals(actual.head,supplied.head)||!Objects.equals(actual.worktree,supplied.worktree))throw new IOException("隔离登记不匹配");return actual;}
     private void assertMarker(Record r)throws Exception{if(r.gitMarkerHash==null||!r.gitMarkerHash.equals(FileEvidence.digest(Paths.get(r.worktree).resolve(".git"))))throw new IOException("worktree身份变化/创建不完整，保留人工核对");if(!PathsGuard.inside(root.toString(),Paths.get(r.worktree)))throw new IOException("worktree路径已越界");}

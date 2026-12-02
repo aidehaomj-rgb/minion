@@ -268,6 +268,9 @@ public class Config {
         catch (RuntimeException invalid) { return 2; }
     }
 
+    /** 代码子任务（requiresMerge）在自己的 git worktree 里可以用 Bash / Build 编译、跑测试自测；默认开 */
+    public boolean childWorktreeSelfTest() { return Boolean.parseBoolean(get("agent.child.worktreeSelfTest", "true")); }
+
     public boolean episodeMemoryEnabled() {
         return Boolean.parseBoolean(get("memory.episodes.enabled", "true"));
     }

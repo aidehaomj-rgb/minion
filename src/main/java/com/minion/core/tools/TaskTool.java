@@ -79,7 +79,7 @@ public class TaskTool implements Tool {
         array(props, "dependsOn", "仅结构化用法需要。依赖的前置 stepId 数组；没有依赖填 []。");
         describe(props, "acceptance", "仅结构化用法需要。验收条件：子 agent 必须交付什么、用什么证据证明。");
         typed(props, "timeoutMillis", "integer", "可选。子任务最长执行时间（毫秒），1000 到 86400000，默认 600000。");
-        typed(props, "requiresMerge", "boolean", "可选。true=在独立 worktree 执行，返回后需要合并验证。");
+        typed(props, "requiresMerge", "boolean", "可选。true=在独立 worktree 执行，子任务可在 worktree 内用 Bash/Build 编译测试自测（不能提交），返回后需要合并验证。");
         typed(props, "revision", "integer", "仅结构化用法需要。当前任务修订号，即任务状态里“指令修订: N”的 N。");
         JsonObject batchProp = new JsonObject();
         batchProp.addProperty("type", "array");

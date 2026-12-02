@@ -8,28 +8,41 @@ public final class AgentToolPolicy {
     private final boolean readOnly;
     private final Set<String> allowed;
     private final String isolatedOutput;
+    /** 代码子任务在自己的 git worktree 里执行（requiresMerge）：可以在 worktree 内跑编译 / 测试自测，口径见 {@link WorktreeCommandPolicy} */
+    private final boolean worktreeCommands;
+    /** 隔离输出目录下可见的内置文件工具 */
+    private static final List<String> ISOLATED_FILE_TOOLS=Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","artifactverification");
     private static final Set<String> BLOCKED = new HashSet<String>(Arrays.asList(
             "task","context","memory","agentcontrol","askuserquestion","skill","permission","secrets","update","discovertools","runtimejobs"));
     public AgentToolPolicy(boolean readOnly, String tools) {
         this(readOnly,tools,null);
     }
     public AgentToolPolicy(boolean readOnly,String tools,String isolatedOutput) {
+        this(readOnly,tools,isolatedOutput,false);
+    }
+    /** worktreeCommands 只对有隔离目录的代码子任务有意义：没有隔离目录时它不放开任何工具 */
+    public AgentToolPolicy(boolean readOnly,String tools,String isolatedOutput,boolean worktreeCommands) {
         this.readOnly=readOnly;
         this.isolatedOutput=isolatedOutput;
+        this.worktreeCommands=worktreeCommands&&isolatedOutput!=null;
         allowed=new HashSet<String>();
         if(tools!=null) for(String t:tools.split("[,，\\s]+")) if(!t.isEmpty()) allowed.add(t.toLowerCase(Locale.ROOT));
     }
     public boolean readOnly() { return readOnly; }
     public String isolatedOutput(){return isolatedOutput;}
+    public boolean worktreeCommands(){return worktreeCommands;}
     public boolean visible(String name) {
         String n=name.toLowerCase(Locale.ROOT);
         if(BLOCKED.contains(n)) return false;
-        if(isolatedOutput!=null&&!Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","artifactverification").contains(n))return false;
+        if(isolatedOutput!=null&&!ISOLATED_FILE_TOOLS.contains(n)
+                &&!(worktreeCommands&&WorktreeCommandPolicy.isSelfCheckTool(n)))return false;
         if(!allowed.isEmpty()&&!allowed.contains(n)) return false;
         return !readOnly || Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","knowledge","todowrite","document","excel","artwork","git","artifactverification").contains(n);
     }
     public boolean permits(String name, JsonObject args) {
         if(!visible(name)) return false;
+        // worktree 自测工具的参数逐项核对（联网 / 装包 / 改系统 / git 写操作 / 后台进程在这里就拒绝，说明比权限门禁更具体）
+        if(worktreeCommands&&WorktreeCommandPolicy.isSelfCheckTool(name))return WorktreeCommandPolicy.permits(name,args);
         if("Files".equalsIgnoreCase(name)&&(readOnly||isolatedOutput!=null))return ToolExecutionGuard.readOnly("Files",args);
         if("ArtifactVerification".equalsIgnoreCase(name)&&(readOnly||isolatedOutput!=null))return ToolExecutionGuard.readOnly("ArtifactVerification",args);
         if("Git".equalsIgnoreCase(name)&&readOnly)return ToolExecutionGuard.readOnly("Git",args);

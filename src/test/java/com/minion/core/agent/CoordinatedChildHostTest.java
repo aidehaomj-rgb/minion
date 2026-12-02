@@ -140,6 +140,50 @@ public class CoordinatedChildHostTest {
         ToolResult validated=tools.get("AgentControl").execute(validation);assertTrue(validated.output,validated.ok);assertEquals("validated",record("code").get("status").getAsString());
         await("after-code","returned_needs_review");assertEquals("done",new String(Files.readAllBytes(root.resolve("b.txt")),"UTF-8"));
     }
+    /** 2026-12-02：worktree 子任务可以在自己的 worktree 里编译 / 测试自测；提交、联网仍被拒，主仓库与 worktree 的 HEAD 都不动 */
+    @Test public void worktreeChildCanSelfCheckButCannotCommitOrReachTheNetwork()throws Exception{
+        Path root=FGitFixture.create();create(root);String base=FGitFixture.git(root,"rev-parse","HEAD").trim();
+        selfCheckFactory(r->{if(r.toAbsolutePath().normalize().equals(root.toAbsolutePath().normalize()))return writer(r.resolve("b.txt"));
+            FakeLlmClient child=new FakeLlmClient();JsonObject read=new JsonObject();read.addProperty("path",r.resolve("a.txt").toString());
+            JsonObject write=read.deepCopy();write.addProperty("content","done");
+            child.addTurnWithTools(Collections.singletonList(call("Read",read)),null);
+            child.addTurnWithTools(Collections.singletonList(call("Write",write)),null);
+            child.addTurnWithTools(Collections.singletonList(call("Bash",json("{\"command\":\"git status --porcelain\"}"))),null);
+            child.addTurnWithTools(Collections.singletonList(call("Bash",json("{\"command\":\"git commit -am child\"}"))),null);
+            child.addTurnWithTools(Collections.singletonList(call("Bash",json("{\"command\":\"curl http://example.invalid/\"}"))),null);
+            child.addTurnWithTools(Collections.singletonList(call("Bash",json("{\"command\":\"touch build-marker.txt\"}"))),null);
+            child.addTurn("a.txt已更新并自测，等待主Agent合并验收");return child;});
+        JsonObject request=task("code","a.txt");request.addProperty("requiresMerge",true);assertTrue(submit(request).ok);
+        JsonObject returned=await("code","returned_needs_review");Path execution=Paths.get(returned.get("executionRoot").getAsString());
+        assertTrue("自测命令真的在 worktree 里跑了",Files.exists(execution.resolve("build-marker.txt")));
+        assertEquals("worktree 里没有提交",base,FGitFixture.git(execution,"rev-parse","HEAD").trim());
+        assertEquals("主仓库 HEAD 不动",base,FGitFixture.git(root,"rev-parse","HEAD").trim());
+        String transcript=new String(Files.readAllBytes(Paths.get(loop.session().taskState.child(returned.get("childId").getAsString()).transcript)),java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("git status 的真实输出进了记录",transcript.contains("M a.txt"));
+        int refused=0;for(int at=transcript.indexOf("子Agent工具权限拒绝: Bash");at>=0;at=transcript.indexOf("子Agent工具权限拒绝: Bash",at+1))refused++;
+        assertEquals("提交与联网各被拒一次",2,refused);
+        assertFalse(Files.exists(root.resolve("build-marker.txt")));
+    }
+    /** 没有 worktree 的范围 worker 不放开命令：它的命令会落到主目录、超出登记范围 */
+    @Test public void scopedWorkerWithoutWorktreeStillCannotRunCommands()throws Exception{
+        Path root=tmp.newFolder("plain").toPath();create(root);
+        selfCheckFactory(r->{FakeLlmClient child=new FakeLlmClient();JsonObject write=new JsonObject();write.addProperty("path",r.resolve("a.txt").toString());write.addProperty("content","done");
+            child.addTurnWithTools(Collections.singletonList(call("Bash",json("{\"command\":\"touch escaped.txt\"}"))),null);
+            child.addTurnWithTools(Collections.singletonList(call("Write",write)),null);
+            child.addTurn("只完成a.txt范围");return child;});
+        assertTrue(submit(task("plain","a.txt")).ok);JsonObject returned=await("plain","returned_needs_review");
+        assertEquals("done",new String(Files.readAllBytes(root.resolve("a.txt")),"UTF-8"));
+        assertFalse(Files.exists(root.resolve("escaped.txt")));
+        String transcript=new String(Files.readAllBytes(Paths.get(loop.session().taskState.child(returned.get("childId").getAsString()).transcript)),java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(transcript.contains("子Agent工具权限拒绝: Bash"));
+        assertTrue("提示仍是普通范围 worker 的说法，不提 worktree 自测",transcript.contains("只读模式禁止写入"));
+    }
+    /** 子 Agent 运行时多注册一个 Bash：工具在不在注册表里不是关键，能不能被调用由策略决定 */
+    private void selfCheckFactory(java.util.function.Function<Path,FakeLlmClient> client){
+        loop.setRootedRuntimeFactory((model,id,root)->{assertNull(model);Workspace w=new Workspace(root==null?workspace.workDir():root);
+            ToolRegistry registry=new ToolRegistry();registry.register(new ReadTool(w));registry.register(new WriteTool(w));registry.register(new BashTool(w));
+            return new AgentRuntime(client.apply(Paths.get(w.workDir())),"same-model",1000000,.9,8192,0,registry,w,true);});
+    }
     @Test public void explicitRetryKeepsOldAttemptButOnlyCurrentChildBlocksCompletion()throws Exception{
         Path root=tmp.newFolder("retry").toPath();create(root);AtomicInteger attempts=new AtomicInteger();
         rootedFactory(r->{if(attempts.incrementAndGet()==1)throw new IllegalStateException("injected factory failure");return writer(r.resolve("a.txt"));});

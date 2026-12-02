@@ -412,6 +412,9 @@ public class AgentLoop {
     public boolean coordinatorMode;
     /** J 批：协调队列并行度（agent.childConcurrency 默认 4，夹 1..16）；运行期 child_capacity 可覆盖 */
     public int childConcurrency = 4;
+    /** 代码子任务（requiresMerge）在自己的 git worktree 里可以用 Bash / Build 编译、跑测试自测
+     *  （agent.child.worktreeSelfTest 默认 true）；口径见 {@link WorktreeCommandPolicy} */
+    public volatile boolean childWorktreeSelfTest = true;
     /** §5.7 会话记忆辅助压缩（compact.sessionMemory.enabled 默认 false=legacy） */
     public boolean sessionMemoryCompactEnabled;
     /** §5.8 工具批摘要（toolSummary.enabled 默认 false=legacy；经 SideQuery 异步） */
@@ -1305,6 +1308,13 @@ public class AgentLoop {
                                 ToolExecutionGuard.MutationAuthorizer authorizer,
                                 ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
                                 long timeoutMillis) {
+        return executeChild(child,resume,executionRoot,authorizer,cancellation,requestedModel,timeoutMillis,false);
+    }
+    /** worktreeCommands：代码子任务在自己的 git worktree 里执行时为 true，子 Agent 可以在 worktree 内编译 / 测试自测 */
+    private String executeChild(TaskState.Child child,boolean resume,String executionRoot,
+                                ToolExecutionGuard.MutationAuthorizer authorizer,
+                                ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
+                                long timeoutMillis,boolean worktreeCommands) {
         String result="子Agent未执行"; SubAgentLoop sub=null; boolean registered=false, duplicate=false;
         ChildAgentUi childUi=new ChildAgentUi(ui,child.id,preStartedChildUi.remove(child.id));
         if(resume&&child.model!=null&&!child.model.trim().isEmpty()
@@ -1333,7 +1343,7 @@ public class AgentLoop {
                 if(!com.minion.core.tools.PathsGuard.inside(workspace.workDir(),dir))throw new IllegalArgumentException("子Agent隔离目录越界");
                 java.nio.file.Files.createDirectories(dir);}
             sub.setContextWindow(runtime.maxContext,runtime.threshold,runtime.outputReserveTokens,runtime.stableContextTokens);
-            sub.setExecutionScope(runtime.workspace,session.taskState,child.id,new AgentToolPolicy("explore".equals(child.mode)||"plan".equals(child.mode),child.allowedTools,authorizer!=null?runtime.workspace.workDir():child.isolatedOutput?child.outputDir:null));
+            sub.setExecutionScope(runtime.workspace,session.taskState,child.id,new AgentToolPolicy("explore".equals(child.mode)||"plan".equals(child.mode),child.allowedTools,authorizer!=null?runtime.workspace.workDir():child.isolatedOutput?child.outputDir:null,worktreeCommands));
             sub.setMutationAuthorizer(authorizer);
             sub.setReliability(reliability);
             sub.setOwnClient(runtime.owned);
@@ -4601,11 +4611,14 @@ public class AgentLoop {
                 assignment.modelTier==null||assignment.modelTier.trim().isEmpty()?"inherit":assignment.modelTier.trim(),
                 assignment.mode);
         final String resolvedModel=resolvedTier.model;
+        // 代码子任务在自己的 git worktree 里可以编译 / 测试自测（2026-12-02；以前改完代码没法自测）；口径见 WorktreeCommandPolicy
+        final boolean selfTest=assignment.requiresMerge&&childWorktreeSelfTest;
         TaskState.Child child;
         synchronized(session.taskState){
             if(!host.matches())throw new IllegalStateException("用户指令已修订，不执行旧分工");
             child=session.taskState.startChild(assignment.description+"\n补充要求: "+assignment.prompt
                     +"\n限定写范围（相对于执行根）: "+assignment.scope+"\n验收契约: "+assignment.acceptance
+                    +(selfTest?"\n你在自己的 git worktree 里执行：改完后用 Bash / Build 在 worktree 内实际编译、跑测试自测，并如实报告结果；不要 git commit / push。":"")
                     +"\n必须返回具体证据路径、已完成/未完成和实际检查结果。使用绝对文件路径；不要运行越界命令。"
                     +"\n要写的内容分批写入，每批不超过约2000字符；需要读取的内容很多时先切块、按块处理，不要一次读入全部。");
             session.taskState.coordinateChild(child.id,assignment.stepId,record.attempt);
@@ -4628,6 +4641,9 @@ public class AgentLoop {
         child=session.taskState.child(child.id);final int attempt=record.attempt;final java.nio.file.Path executionRoot=root;
         ToolExecutionGuard.MutationAuthorizer authorizer=(name,args)->{
             cancellation.check();if(!host.matches())throw new IllegalStateException("旧指令修订的写入已停止");
+            // worktree 自测工具（Bash / Build / Git / LSP）：参数已由 AgentToolPolicy 逐项核对（联网 / 提交 / 后台进程在那边就拒了），
+            // 不再按“只允许确定单文件的内置写入”拦。没有 worktree 的范围 worker 不走这里：它们的命令会落在主目录
+            if(selfTest&&WorktreeCommandPolicy.isSelfCheckTool(name))return;
             String key=java.util.Arrays.asList("Write","Edit","MultiEdit").contains(name)?"path"
                     :java.util.Arrays.asList("Excel","Document","Artwork","Chart").contains(name)?"outputPath":null;
             if("ApplyPatch".equals(name)){
@@ -4652,7 +4668,7 @@ public class AgentLoop {
         }catch(java.io.IOException unresolved){trustedExecutionRoot=null;}
         String result=ConfirmGate.nonInteractiveWithin(trustedExecutionRoot, () ->
                 executeChild(executingChild,false,executionRoot.toString(),
-                        executingAuthorizer,cancellation,resolvedModel,assignment.timeoutMillis));
+                        executingAuthorizer,cancellation,resolvedModel,assignment.timeoutMillis,selfTest));
         cancellation.check();TaskState.Child returned=session.taskState.child(child.id);
         if(returned==null||!"returned_needs_review".equals(returned.status))return ChildTaskCoordinator.Outcome.failed(result);
         java.util.LinkedHashSet<String> paths=new java.util.LinkedHashSet<String>();
