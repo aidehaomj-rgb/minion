@@ -86,6 +86,9 @@ public final class FlowChatView extends VBox implements TranscriptView {
     private int bindEpoch;
     private boolean bound;
     private boolean replaying;
+    /** 流式增量合并闸门 + 到点刷新定时器（只在 FX 线程上用） */
+    private final StreamCoalescer coalescer = new StreamCoalescer(StreamCoalescer.viewIntervalNanos, System::nanoTime);
+    private javafx.animation.PauseTransition streamFlush;
     private boolean empty = true;
     private double savedVvalue = 1.0;
     private Runnable scrollBottomRequest;
@@ -125,6 +128,9 @@ public final class FlowChatView extends VBox implements TranscriptView {
         older.setOnAction(e -> {
             forwardPages.add(pageEnd);
             browsingHistory = true;
+            // 攒着的流式增量丢掉：历史页期间不往模型里加事件，回到最新页时会整页重建，再补就重复了
+            coalescer.reset();
+            if (streamFlush != null) streamFlush.stop();
             showPage(pageStart);
         });
         newer.setOnAction(e -> {
@@ -246,7 +252,9 @@ public final class FlowChatView extends VBox implements TranscriptView {
                 replayed++;
                 if (!browsingHistory) {
                     pageEnd = replayed;
-                    onEventFx(e);
+                    // 流式增量经合并闸门：间隔内的几段攒成一次刷新（见 StreamCoalescer），其它事件照常逐个处理
+                    for (Ev ready : coalescer.offer(e)) onEventFx(ready);
+                    if (coalescer.timerNeeded()) armStreamFlush(epoch);
                 } else if (e.kind == Kind.STEERING_UPDATE) {
                     onEventFx(e);
                 }
@@ -258,12 +266,30 @@ public final class FlowChatView extends VBox implements TranscriptView {
         } else {
             bound = false;
             bindEpoch++;
+            coalescer.reset();
+            if (streamFlush != null) streamFlush.stop();
             events.setActive(false, null);
         }
     }
 
+    /** 闸门说需要时安排一次到点刷新：同一个 80 毫秒窗口内只安排一次 */
+    private void armStreamFlush(final int epoch) {
+        if (streamFlush == null) {
+            streamFlush = new javafx.animation.PauseTransition(javafx.util.Duration.millis(
+                    StreamCoalescer.viewIntervalNanos / 1_000_000.0));
+            streamFlush.setOnFinished(event -> {
+                if (!bound || bindEpoch != epoch || browsingHistory) { coalescer.reset(); return; }
+                for (Ev ready : coalescer.flush()) onEventFx(ready);
+                updateHistoryBar();
+            });
+        }
+        streamFlush.playFromStart();
+    }
+
     @Override public void clear() {
         resetNodes();
+        coalescer.reset();
+        if (streamFlush != null) streamFlush.stop();
         forwardPages.clear();
         browsingHistory = false;
         pageStart = pageEnd = 0;

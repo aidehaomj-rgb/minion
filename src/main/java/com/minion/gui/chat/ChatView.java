@@ -76,6 +76,9 @@ public class ChatView extends VBox implements TranscriptView {
     private int bindEpoch = 0;
     private boolean bound = false;
     private boolean replaying = false;
+    /** 流式增量合并闸门 + 到点刷新定时器（只在 FX 线程上用） */
+    private final StreamCoalescer coalescer = new StreamCoalescer(StreamCoalescer.viewIntervalNanos, System::nanoTime);
+    private javafx.animation.PauseTransition streamFlush;
     private final Button older = new Button("更早");
     private final Button newer = new Button("较新");
     private final Button latest = new Button("回到最新");
@@ -175,6 +178,8 @@ public class ChatView extends VBox implements TranscriptView {
         older.setOnAction(e -> {
             forwardPages.add(pageEnd);
             browsingHistory = true;
+            coalescer.reset();
+            if (streamFlush != null) streamFlush.stop();
             showPage(pageStart);
         });
         newer.setOnAction(e -> {
@@ -218,7 +223,9 @@ public class ChatView extends VBox implements TranscriptView {
                 replayed++;
                 if (!browsingHistory) {
                     pageEnd = replayed;
-                    onEventFx(displayEvent(e));
+                    // 流式增量经合并闸门（见 StreamCoalescer），其它事件照常逐个处理
+                    for (Ev ready : coalescer.offer(e)) onEventFx(displayEvent(ready));
+                    if (coalescer.timerNeeded()) armStreamFlush(epoch);
                 } else if (e.kind == EventList.Kind.STEERING_UPDATE) onEventFx(e);
                 updateHistoryBar();
             });
@@ -230,8 +237,24 @@ public class ChatView extends VBox implements TranscriptView {
         } else {
             bound = false;
             bindEpoch++;
+            coalescer.reset();
+            if (streamFlush != null) streamFlush.stop();
             events.setActive(false, null);
         }
+    }
+
+    /** 闸门说需要时安排一次到点刷新：同一个窗口内只安排一次 */
+    private void armStreamFlush(final int epoch) {
+        if (streamFlush == null) {
+            streamFlush = new javafx.animation.PauseTransition(javafx.util.Duration.millis(
+                    StreamCoalescer.viewIntervalNanos / 1_000_000.0));
+            streamFlush.setOnFinished(event -> {
+                if (!bound || bindEpoch != epoch || browsingHistory) { coalescer.reset(); return; }
+                for (Ev ready : coalescer.flush()) onEventFx(displayEvent(ready));
+                updateHistoryBar();
+            });
+        }
+        streamFlush.playFromStart();
     }
 
     private void showPage(int before) {
@@ -307,6 +330,8 @@ public class ChatView extends VBox implements TranscriptView {
 
     public void clear() {
         resetNodes();
+        coalescer.reset();
+        if (streamFlush != null) streamFlush.stop();
         forwardPages.clear();
         browsingHistory = false;
         pageStart = pageEnd = 0;

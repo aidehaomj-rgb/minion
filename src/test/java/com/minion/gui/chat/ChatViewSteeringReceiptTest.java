@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 public class ChatViewSteeringReceiptTest {
-    @BeforeClass public static void startFx() { new JFXPanel(); Platform.setImplicitExit(false); }
+    @BeforeClass public static void startFx() { StreamCoalescer.viewIntervalNanos = 0; new JFXPanel(); Platform.setImplicitExit(false); }
 
     private static void fx(Runnable action) throws Exception {
         FutureTask<Void> task = new FutureTask<Void>(action, null);
