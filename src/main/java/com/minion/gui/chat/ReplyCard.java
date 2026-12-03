@@ -128,10 +128,15 @@ final class ReplyCard extends VBox implements BlockView {
     /** 富视图正文字号：与阅读列（ArtifactDocumentNodes.READING_SIZE）和 .log-body 一致；标题按级别在上浮 */
     static final int READING_SIZE = 19;
 
+    /** 富视图正文的字体族：跟随界面字体栈（theme.css：Segoe UI + 微软雅黑，可由 ui.font.family 覆盖）。
+     *  Text 的字体是显式设的、不吃 CSS 继承，不传的话富视图会退回系统默认字体，字母数字与中文不协调（2026-12-03 用户反馈） */
+    private static String bodyFamily() { return com.minion.gui.theme.Theme.bodyFamily(); }
+
     private void rebuildRich() {
         rich.getChildren().clear();
+        String family = bodyFamily();
         for (Block markdown : MarkdownRenderer.parse(ChatView.stripTaskMarker(block.text)))
-            rich.getChildren().add(BlockNodeFactory.create(markdown, onLink, linkMenu, READING_SIZE));
+            rich.getChildren().add(BlockNodeFactory.create(markdown, onLink, linkMenu, READING_SIZE, family));
     }
 
     private void copyAll() {

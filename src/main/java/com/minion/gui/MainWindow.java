@@ -686,6 +686,7 @@ public class MainWindow {
 
         Scene scene = new Scene(frame);
         scene.getStylesheets().addAll(Theme.STYLESHEET, Theme.WORKBENCH);
+        Theme.applyUiFont(frame);   // ui.font.family 配了就覆盖样式表默认字体栈（2026-12-03）
         stage.setScene(scene);
 
         // §10.1 快捷键注册表驱动（keybindings.json 可覆盖；切片 34）：

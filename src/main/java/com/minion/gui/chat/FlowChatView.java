@@ -554,7 +554,8 @@ public final class FlowChatView extends VBox implements TranscriptView {
             if (block.control) {
                 tag.setText("系统提示");
                 getStyleClass().add("flow-user-control");
-            } else if (block.steeringId != null) {
+            } else if (block.steeringId != null && ChatView.steeringBadgeVisible(handle)) {
+                // 运行中才显示引导徽标；重新打开旧对话（会话不在运行）按普通「你」显示（2026-12-03 用户反馈，与主流 Agent 回放一致）
                 SteeringReceipt receipt = events.steeringReceipt(block.steeringId);
                 tag.setText(ChatView.steeringBadge(receipt == null ? new SteeringReceipt() : receipt));
                 getStyleClass().add("flow-user-supplement");

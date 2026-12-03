@@ -571,19 +571,28 @@ public class ChatView extends VBox implements TranscriptView {
         SteeringReceipt receipt = latestSteering(e);
         if (receipt == null) { append("【输入】", "log-input", e.text, StreamKind.NONE); return; }
         // 始终保留初次/实际 USER 消息正文；后续 receipt.text 可能只是节选。
-        Seg seg = append(steeringBadge(receipt), "log-input", e.text, StreamKind.NONE);
+        // 2026-12-03（用户反馈）：关闭后重新打开旧对话时不再显示【引导·未读/已读】——会话不在运行就按普通输入显示
+        boolean badge = steeringBadgeVisible(handle);
+        Seg seg = append(badge ? steeringBadge(receipt) : "【输入】", "log-input", e.text, StreamKind.NONE);
         if (segs.contains(seg)) {
             seg.steeringId = receipt.id;
             steeringSegments.put(receipt.id, seg);
-            applySteering(seg, receipt);
+            applySteering(seg, receipt, handle);
         }
+    }
+
+    /** 引导徽标只在任务运行中有意义（运行中补充有没有被模型读到）。主流 Agent（Claude Code / Codex）回放历史时
+     *  都把运行中的补充当普通用户消息显示，不保留“已读 / 未读”这类运行期状态：会话不在运行（含重新打开旧对话）就按普通输入显示。
+     *  handle 未知（null，测试 / 无会话）时保持徽标。 */
+    static boolean steeringBadgeVisible(SessionHandle handle) {
+        return handle == null || handle.running;
     }
 
     private void updateSteering(Ev e) {
         SteeringReceipt receipt = latestSteering(e);
         if (receipt == null) return;
         Seg seg = steeringSegments.get(receipt.id);
-        if (seg != null && segs.contains(seg)) applySteering(seg, receipt);
+        if (seg != null && segs.contains(seg)) applySteering(seg, receipt, handle);
         // 原行不在本页时不补正文；翻回原页时 EventList 会附带最新状态。
     }
 
@@ -591,7 +600,13 @@ public class ChatView extends VBox implements TranscriptView {
         return "【引导·" + (receipt.isRead()?"已读":"未读") + "】";
     }
 
-    private static void applySteering(Seg seg, SteeringReceipt receipt) {
+    private static void applySteering(Seg seg, SteeringReceipt receipt, SessionHandle handle) {
+        if (!steeringBadgeVisible(handle)) {   // 会话不在运行：恢复普通输入标签，不带颜色与提示
+            seg.tag.setText("【输入】");
+            seg.tag.setStyle(null);
+            seg.tag.setTooltip(null);
+            return;
+        }
         seg.tag.setText(steeringBadge(receipt));
         seg.tag.setStyle("-fx-text-fill: " + (receipt.isRead() ? "#3fb950" : "#9da7b5") + ";");
         seg.tag.setTooltip(new Tooltip("当前状态：" + receipt.displayState()

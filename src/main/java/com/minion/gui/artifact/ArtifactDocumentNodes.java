@@ -26,7 +26,7 @@ public final class ArtifactDocumentNodes {
         if (block.type == MarkdownRenderer.Block.Type.TABLE) return table(block, width, open, menu);
         Node node;
         if (block.type == MarkdownRenderer.Block.Type.RULE) node = new Separator();
-        else node = BlockNodeFactory.create(block, open, menu, READING_SIZE);
+        else node = BlockNodeFactory.create(block, open, menu, READING_SIZE, com.minion.gui.theme.Theme.bodyFamily());
         if (node instanceof Region) {
             Region region=(Region)node;
             region.setMinWidth(0);
@@ -65,7 +65,7 @@ public final class ArtifactDocumentNodes {
                 MarkdownRenderer.Block cell=new MarkdownRenderer.Block(MarkdownRenderer.Block.Type.PARAGRAPH);
                 cell.text=row.cells.get(column);
                 if(column<row.cellSpans.size())cell.spans=row.cellSpans.get(column);
-                TextFlow text=(TextFlow)BlockNodeFactory.create(cell,open,menu,READING_SIZE);
+                TextFlow text=(TextFlow)BlockNodeFactory.create(cell,open,menu,READING_SIZE,com.minion.gui.theme.Theme.bodyFamily());
                 text.setMinWidth(0);
                 text.getStyleClass().add(row.header?"artifact-table-head":rowIndex%2==0?"artifact-table-even":"artifact-table-odd");
                 grid.add(text,column,rowIndex);

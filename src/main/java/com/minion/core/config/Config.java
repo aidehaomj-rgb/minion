@@ -371,6 +371,10 @@ public class Config {
     /** 每个会话目录下最多保留的检查点条数（checkpoint.maxEntries，默认 300；超出按创建时间淘汰最旧的；0 = 不淘汰） */
     public int checkpointMaxEntries() { return clampInt(get("checkpoint.maxEntries", "300"), 300, 0, 100000); }
 
+    /** 界面字体栈（ui.font.family，默认空 = 样式表里的 "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif）。
+     *  内网 Win7 若中文回落不理想，可填 "Microsoft YaHei UI", sans-serif 之类整条字体栈（2026-12-03） */
+    public String uiFontFamily() { String v = get("ui.font.family", ""); return v == null ? "" : v.trim(); }
+
     private static int clampInt(String raw, int fallback, int min, int max) {
         int v; try { v = Integer.parseInt(raw == null ? "" : raw.trim()); } catch (NumberFormatException e) { v = fallback; }
         return Math.max(min, Math.min(max, v));

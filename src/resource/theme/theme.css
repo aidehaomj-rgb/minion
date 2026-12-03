@@ -1,6 +1,9 @@
 /* minion 深色科技感主题 */
 .root {
-    -fx-font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    /* 2026-12-03：拉丁字母与数字优先用 Segoe UI（比例宽度、数字与汉字协调），中文回落到微软雅黑；
+       以前只写微软雅黑，它的拉丁 / 数字是等宽窄体，时间、编号夹在中文里显得不协调。
+       内网机器若中文回落不理想，可在 config.properties 用 ui.font.family 指定整条字体栈（如 "Microsoft YaHei UI", sans-serif） */
+    -fx-font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
     -fx-font-size: 16px;
     -fx-background-color: #0f1115;
 }

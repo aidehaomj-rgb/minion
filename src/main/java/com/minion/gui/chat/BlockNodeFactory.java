@@ -49,11 +49,19 @@ public class BlockNodeFactory {
 
     public static javafx.scene.Node create(Block b, Consumer<String> onLink,
                                            Function<String, ContextMenu> linkMenu, int bodySize) {
+        return create(b, onLink, linkMenu, bodySize, null);
+    }
+
+    /** bodyFamily：正文的字体族（null = 系统默认）。Text 节点的字体是显式设的，不吃 CSS 的 -fx-font-family，
+     *  所以富视图要用界面字体栈（Segoe UI + 微软雅黑）时得由调用方传进来；代码仍是 Consolas。 */
+    public static javafx.scene.Node create(Block b, Consumer<String> onLink,
+                                           Function<String, ContextMenu> linkMenu, int bodySize, String bodyFamily) {
+        String family = bodyFamily == null || bodyFamily.trim().isEmpty() ? Font.getDefault().getFamily() : bodyFamily.trim();
         switch (b.type) {
             case HEADING: {
                 int headingSize = bodySize + Math.max(1, 5 - b.level);
                 if (hasLinks(b.spans)) {
-                    TextFlow tf = flow(b.spans, b.text, onLink, linkMenu, "md-heading-text", headingSize, true);
+                    TextFlow tf = flow(b.spans, b.text, onLink, linkMenu, "md-heading-text", headingSize, true, family);
                     tf.getStyleClass().add("md-heading-flow");
                     return tf;
                 }
@@ -71,7 +79,7 @@ public class BlockNodeFactory {
                 return codeCard(b.lang, b.text);
             }
             case PARAGRAPH: {
-                TextFlow flow = flow(b.spans, b.text, onLink, linkMenu, "md-text", bodySize, false);
+                TextFlow flow = flow(b.spans, b.text, onLink, linkMenu, "md-text", bodySize, false, family);
                 flow.getStyleClass().add("md-paragraph");
                 flow.setPadding(new Insets(2, 0, 2, 0));
                 return flow;
@@ -85,7 +93,7 @@ public class BlockNodeFactory {
                     Label bullet = new Label("•");
                     bullet.getStyleClass().add("md-bullet");
                     bullet.setMinWidth(Region.USE_PREF_SIZE);
-                    TextFlow flow = flow(item.spans, item.text, onLink, linkMenu, "md-text", bodySize, false);
+                    TextFlow flow = flow(item.spans, item.text, onLink, linkMenu, "md-text", bodySize, false, family);
                     flow.setMinWidth(0);
                     HBox.setHgrow(flow, Priority.ALWAYS);
                     row.getChildren().addAll(bullet, flow);
@@ -95,7 +103,7 @@ public class BlockNodeFactory {
             }
             case QUOTE: {
                 if (hasLinks(b.spans)) {
-                    TextFlow flow = flow(b.spans, b.text, onLink, linkMenu, "md-quote-text", bodySize, false);
+                    TextFlow flow = flow(b.spans, b.text, onLink, linkMenu, "md-quote-text", bodySize, false, family);
                     flow.getStyleClass().add("md-quote");
                     return flow;
                 }
@@ -116,10 +124,10 @@ public class BlockNodeFactory {
                         javafx.scene.Node cellNode;
                         if (c < r.cellSpans.size() && hasLinks(r.cellSpans.get(c))) {
                             cellNode = flow(r.cellSpans.get(c), r.cells.get(c), onLink, linkMenu,
-                                    "md-table-text", bodySize, r.header);
+                                    "md-table-text", bodySize, r.header, family);
                         } else {
                             Text t = new Text(r.cells.get(c));
-                            t.setFont(Font.font(t.getFont().getFamily(),
+                            t.setFont(Font.font(family,
                                     r.header ? FontWeight.BOLD : FontWeight.NORMAL, bodySize));
                             t.getStyleClass().add(r.header ? "md-table-head-text" : "md-table-text");
                             cellNode = new TextFlow(t);
@@ -215,11 +223,11 @@ public class BlockNodeFactory {
 
     private static TextFlow flow(List<Span> spans, String fallback, Consumer<String> onLink,
                                  Function<String, ContextMenu> linkMenu, String textStyleClass,
-                                 double size, boolean bold) {
+                                 double size, boolean bold, String family) {
         TextFlow flow = new TextFlow();
         if (spans.isEmpty()) {
             Text text = new Text(fallback == null ? "" : fallback);
-            text.setFont(Font.font(Font.getDefault().getFamily(),
+            text.setFont(Font.font(family,
                     bold ? FontWeight.BOLD : FontWeight.NORMAL, size > 0 ? size : 16));
             text.getStyleClass().add(textStyleClass);
             flow.getChildren().add(text);
@@ -227,8 +235,7 @@ public class BlockNodeFactory {
         for (Span s : spans) {
             String style = s.style == null ? "" : s.style;
             boolean isCode = style.contains("code");
-            Font font = Font.getDefault();
-            font = Font.font(isCode ? "Consolas" : font.getFamily(),
+            Font font = Font.font(isCode ? "Consolas" : family,
                     bold || style.contains("bold") ? FontWeight.BOLD : FontWeight.NORMAL,
                     style.contains("italic") ? FontPosture.ITALIC : FontPosture.REGULAR,
                     size > 0 ? size : 16);

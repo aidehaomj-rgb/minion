@@ -90,5 +90,48 @@ public final class Theme {
             dialog.getDialogPane().getStylesheets().add(WORKBENCH);
         }
         applyNode(dialog.getDialogPane(), active);
+        applyUiFont(dialog.getDialogPane());
+    }
+
+    /** 用户配置的界面字体栈（ui.font.family）折成一行内联样式；留空 = 用样式表默认，返回空串。
+     *  挂在根节点上靠继承生效：代码块、diff 行号这些在 CSS 里写死 Consolas 的不受影响。 */
+    public static String uiFontStyle() {
+        com.minion.core.config.Config config = com.minion.gui.MinionApp.config();
+        String family = config == null ? "" : config.uiFontFamily();
+        if (family.isEmpty()) return "";
+        StringBuilder css = new StringBuilder("-fx-font-family:");
+        boolean any = false;
+        for (String part : family.split(",")) {
+            String name = part.trim().replace("\"", "");
+            if (name.isEmpty()) continue;
+            if (any) css.append(',');
+            css.append(" \"").append(name).append('"');
+            any = true;
+        }
+        return any ? css.append(';').toString() : "";
+    }
+
+    /** 样式表默认字体栈的第一项（字母与数字用的字体） */
+    static final String DEFAULT_BODY_FAMILY = "Segoe UI";
+
+    /** 正文 Text 节点用的字体族：JavaFX 8 的 Parent 没有 getFont()，CSS 的继承到不了显式设字体的 Text，
+     *  所以富文本正文按配置（ui.font.family 第一项）或样式表默认（Segoe UI）显式指定；中文由系统按字形回落到微软雅黑 */
+    public static String bodyFamily() {
+        com.minion.core.config.Config config = com.minion.gui.MinionApp.config();
+        String family = config == null ? "" : config.uiFontFamily();
+        if (!family.isEmpty()) {
+            String first = family.split(",")[0].trim().replace("\"", "");
+            if (!first.isEmpty()) return first;
+        }
+        return DEFAULT_BODY_FAMILY;
+    }
+
+    /** 把用户配置的字体栈加到节点已有的内联样式后面（根节点） */
+    public static void applyUiFont(javafx.scene.Node root) {
+        if (root == null) return;
+        String style = uiFontStyle();
+        if (style.isEmpty()) return;
+        String existing = root.getStyle();
+        root.setStyle((existing == null || existing.trim().isEmpty() ? "" : existing.trim() + " ") + style);
     }
 }
