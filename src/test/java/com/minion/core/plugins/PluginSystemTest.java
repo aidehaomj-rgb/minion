@@ -188,5 +188,64 @@ public class PluginSystemTest {
         PluginMarketplace m = new PluginMarketplace(jarDir);
         m.add("web", "github", "https://github.com/x/y");
         assertTrue("github 源登记后读回剔除", m.known().isEmpty());
+        // 2026-12-03：git 源里的公共托管站点同样不接受（内网市场只认内网 git 服务器）
+        assertTrue(m.add("web2", "git", "https://github.com/x/y.git").contains("在线源不接受"));
+        assertTrue(m.add("web3", "git", "git@gitlab.com:grp/rep.git").contains("在线源不接受"));
+        assertTrue(m.known().isEmpty());
+    }
+
+    /** 2026-12-03：git 源接入——登记时浅克隆到缓存，之后按 directory 一样列出 / 安装；update 做 pull；remove 删缓存 */
+    @Test public void gitMarketIsClonedListedInstalledAndUpdated() throws Exception {
+        Path source = dir("git-source");   // 用本地裸仓库模拟内网 git 服务器（file 路径克隆）
+        com.minion.core.tools.dev.GitCommand.run(source, java.util.Arrays.asList("init", "-q"), 20000, 1024);
+        com.minion.core.tools.dev.GitCommand.run(source, java.util.Arrays.asList("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "--allow-empty", "-m", "init"), 20000, 1024);
+        Path pluginDir = marketWithPlugin("gitm", "demo", "1.0.0", null);
+        // 把插件目录搬进源仓库根（市场 = 仓库根下的插件子目录）
+        copy(pluginDir, source.resolve("demo"));
+        com.minion.core.tools.dev.GitCommand.run(source, java.util.Arrays.asList("add", "-A"), 20000, 1024);
+        com.minion.core.tools.dev.GitCommand.run(source, java.util.Arrays.asList("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q", "-m", "demo 1.0.0"), 20000, 1024);
+
+        Path jarDir = dir("jar-git");
+        PluginMarketplace m = new PluginMarketplace(jarDir);
+        String added = m.add("intranet", "git", source.toAbsolutePath().toString());
+        assertTrue(added, added.contains("已登记市场 intranet（git"));
+        PluginMarketplace.Source git = m.known().get(0);
+        assertEquals("git", git.type);
+        assertNotNull("git 市场解析出克隆缓存目录", git.dir);
+        assertEquals(1, m.listPlugins(git).size());
+        assertEquals("demo", m.find("demo").name);
+        assertTrue("缓存不是源目录本身（克隆出来的）", !git.dir.toAbsolutePath().equals(source.toAbsolutePath()));
+
+        // 源仓库升级到 1.1.0：update 拉到新版本
+        write(source.resolve("demo/.minion-plugin/plugin.json"),
+                "{\"name\":\"demo\",\"version\":\"1.1.0\",\"description\":\"测试插件\"}");
+        com.minion.core.tools.dev.GitCommand.run(source, java.util.Arrays.asList("add", "-A"), 20000, 1024);
+        com.minion.core.tools.dev.GitCommand.run(source, java.util.Arrays.asList("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-q", "-m", "demo 1.1.0"), 20000, 1024);
+        assertTrue(m.update("intranet"), m.update("intranet").contains("已更新市场"));
+        assertEquals("1.1.0", m.find("demo").version);
+        assertTrue(m.add("local", "directory", pluginDir.toString()).contains("已登记"));
+        assertTrue("非 git 市场不能 update", m.update("local").contains("不是 git 源"));
+        assertEquals("未登记的市场", "未找到市场: nowhere", m.update("nowhere"));
+        assertTrue(m.remove("local").contains("已移除"));
+
+        PluginInstaller installer = new PluginInstaller(jarDir, m);
+        assertTrue(installer.install("demo"), installer.install("demo").contains("demo"));
+
+        assertTrue(m.remove("intranet").contains("已移除"));
+        assertTrue("移除时克隆缓存一并删", !Files.exists(git.dir));
+        assertTrue(m.known().isEmpty());
+        // 克隆不了的地址：登记失败、不留下半截记录
+        assertTrue(m.add("broken", "git", source.resolve("does-not-exist").toAbsolutePath().toString()).contains("克隆失败"));
+        assertTrue(m.known().isEmpty());
+    }
+
+    private static void copy(Path from, Path to) throws Exception {
+        Files.createDirectories(to);
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(from)) {
+            for (Path p : stream) {
+                if (Files.isDirectory(p)) copy(p, to.resolve(p.getFileName()));
+                else Files.copy(p, to.resolve(p.getFileName()));
+            }
+        }
     }
 }

@@ -37,4 +37,26 @@ public class CheckpointStoreTest {
         CheckpointStore store = new CheckpointStore(work, work.resolve(".minion/checkpoints/s1"));
         store.create(tmp.newFile("outside.txt").toPath(), "Write");
     }
+
+    /** 2026-12-03：检查点目录只增不减——现在按 checkpoint.maxEntries 淘汰最旧的（条目与它的快照一起删）；0 = 不淘汰 */
+    @Test public void oldestEntriesArePrunedBeyondTheRetainLimit() throws Exception {
+        CheckpointStore.retain(5);
+        try {
+            Path work = tmp.newFolder("work3").toPath();
+            CheckpointStore store = new CheckpointStore(work, work.resolve(".minion/checkpoints/s1"));
+            Path file = work.resolve("a.txt");
+            Files.write(file, "v0".getBytes(StandardCharsets.UTF_8));
+            CheckpointStore.Entry oldest = store.create(file, "Edit");
+            for (int i = 1; i <= 6; i++) { Files.write(file, ("v" + i).getBytes(StandardCharsets.UTF_8)); store.create(file, "Edit"); }
+            assertEquals("超出上限后只留 5 条", 5, store.list(10).size());
+            for (CheckpointStore.Entry e : store.list(10)) assertFalse("最旧的条目被淘汰: " + e.id, e.id.equals(oldest.id));
+            try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(store.root())) {
+               for (Path p : stream) assertFalse("快照随条目一起删: " + p, p.getFileName().toString().startsWith(oldest.id));
+            }
+            // 0 = 不淘汰
+            CheckpointStore.retain(0);
+            for (int i = 0; i < 4; i++) { Files.write(file, ("w" + i).getBytes(StandardCharsets.UTF_8)); store.create(file, "Edit"); }
+            assertEquals(9, store.list(100).size());
+        } finally { CheckpointStore.retain(300); }
+    }
 }

@@ -55,6 +55,23 @@ public class WebFetchToolTest {
         assertFalse(r.ok);
     }
 
+    /** 2026-12-03：User-Agent 可配（tools.webfetch.userAgent，默认 minion/0.1）——个别站点对非浏览器 UA 返回 403 */
+    @Test
+    public void userAgent_isConfigurableAndDefaultsToMinion() throws Exception {
+        assertEquals("minion/0.1", tool.userAgent());
+        server.enqueue(new MockResponse().setBody("<html><body><p>一</p></body></html>"));
+        tool.execute(args("{\"url\":\"" + server.url("/a").toString() + "\"}"));
+        assertEquals("minion/0.1", server.takeRequest().getHeader("User-Agent"));
+
+        tool.setUserAgent("Mozilla/5.0 (Windows NT 6.1) minion");
+        server.enqueue(new MockResponse().setBody("<html><body><p>二</p></body></html>"));
+        tool.execute(args("{\"url\":\"" + server.url("/b").toString() + "\"}"));
+        assertEquals("Mozilla/5.0 (Windows NT 6.1) minion", server.takeRequest().getHeader("User-Agent"));
+
+        tool.setUserAgent("   ");   // 空白不生效
+        assertEquals("Mozilla/5.0 (Windows NT 6.1) minion", tool.userAgent());
+    }
+
     @Test
     public void fetch_badUrl_returnsError() throws Exception {
         ToolResult r = tool.execute(args("{\"url\":\"not-a-url\"}"));

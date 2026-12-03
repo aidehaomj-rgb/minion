@@ -97,6 +97,15 @@ public final class FeatureFlags {
             {"agent.child.maxEmptyRounds", "2", "v2.5", "新会话", false},
             {"agent.child.worktreeSelfTest", "true", "v2.5", "新会话", false},
             {"memory.episodes.enabled", "true", "v2.5", "新会话", false},
+            // ===== 2026-12-03（2.4.20）=====
+            {"tools.webfetch.userAgent", "minion/0.1", "2.4.20", "立即", false},
+            {"autocompact.resetAfterTurns", "5", "2.4.20", "立即", false},
+            {"sidequery.rateLimitBudgetMs", "180000", "2.4.20", "立即", false},
+            {"agent.child.maxTokensPerRun", "0", "2.4.20", "新会话", false},
+            {"agent.child.readLockWaitMs", "2000", "2.4.20", "下一轮", false},
+            {"agent.admission.enabled", "true", "2.4.20", "下一轮", false},
+            {"agent.worktree.timeoutMs", "120000", "2.4.20", "立即", false},
+            {"checkpoint.maxEntries", "300", "2.4.20", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

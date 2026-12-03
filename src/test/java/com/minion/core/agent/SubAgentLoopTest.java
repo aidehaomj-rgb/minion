@@ -53,6 +53,34 @@ public class SubAgentLoopTest {
         sub.setExecutionTimeoutMillis(20);
         assertTrue(sub.run().contains("执行超时"));assertFalse(sub.succeeded());
     }
+    /** 2026-12-03（热修设计 §3.6）：单个子任务一次运行的输入 + 输出 + 思考 token 累计超过 agent.child.maxTokensPerRun 时按【budget】失败结束；
+     *  不配置（0）不限制。 */
+    @Test public void tokenBudgetPerRunStopsARunawayChild() throws Exception {
+        final int[] calls={0};
+        FakeLlmClient hungry=new FakeLlmClient(){
+            @Override public void streamChat(List<Message> messages,List<JsonObject> tools,
+                                             com.minion.core.llm.StreamHandler handler)throws LlmException{
+                calls[0]++;
+                ToolCall call=new ToolCall();call.id="tick";call.name="example";call.arguments="{\"text\":\"tick\"}";
+                com.minion.core.llm.Usage usage=new com.minion.core.llm.Usage();usage.inputTokens=400;usage.outputTokens=150;
+                handler.onFinish("tool_calls",usage,Collections.singletonList(call));
+            }
+        };
+        ToolRegistry registry=new ToolRegistry();registry.register(new com.minion.core.tools.example.ExampleTool());
+        SubAgentLoop sub=new SubAgentLoop("系统","token 预算任务",tmp.getRoot().toString(),hungry,registry,
+                new ConfirmGate(Config.load(tmp.getRoot().toPath()),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi());
+        sub.maxTokensPerRun=1000;   // 每轮 550：两轮后 1100 ≥ 1000
+        String result=sub.run();
+        assertTrue(result,result.contains("【budget】"));
+        assertTrue(result,result.contains("1000"));
+        assertFalse(sub.succeeded());
+        assertEquals("第 3 轮轮首停下：只发了 2 次请求",2,calls[0]);
+
+        SubAgentLoop unlimited=new SubAgentLoop("系统","token 预算任务",tmp.getRoot().toString(),hungry,registry,
+                new ConfirmGate(Config.load(tmp.getRoot().toPath()),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi());
+        unlimited.roundLimit=5;   // 不配置上限：只受轮数上限约束
+        assertTrue(unlimited.run().contains("轮数上限"));
+    }
     @Test public void consecutiveToolFailuresTripAnIndependentCircuitBreaker() throws Exception {
         FakeLlmClient llm=new FakeLlmClient();
         ToolRegistry registry=new ToolRegistry();registry.register(new com.minion.core.tools.Tool(){

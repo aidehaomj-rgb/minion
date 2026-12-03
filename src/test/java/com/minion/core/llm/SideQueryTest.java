@@ -57,17 +57,81 @@ public class SideQueryTest {
         assertEquals(2, llm.calls);
     }
 
-    /** 限流/过载：立即放弃（第 1 次失败不重试）——侧路请求不放大重试 */
-    @Test public void rateLimitGivesUpImmediately() {
-        Scripted rate = new Scripted();
-        rate.script.add(rateLimit());
-        assertNull(SideQuery.complete(rate, new ArrayList<Message>(), "sys", "compact"));
-        assertEquals(1, rate.calls);
+    /** 限流/过载：按主请求同口径退避重试，预算内成功就成功（2026-12-03；以前一次 429 即弃并计入熔断） */
+    @Test public void rateLimitWaitsWithinBudgetThenSucceeds() {
+        List<Long> slept = new ArrayList<Long>();
+        SideQuery.sleeperForTest(millis -> { slept.add(millis); return true; });
+        SideQuery.configureRateLimitRetry(new com.minion.core.agent.RetryPolicy(100, 0, 1000, 60000), 5000);
+        try {
+            Scripted rate = new Scripted();
+            rate.script.add(rateLimit());
+            rate.script.add("恢复文本");
+            SideQuery.Outcome outcome = SideQuery.completeTracked(rate, new ArrayList<Message>(), "sys", "compact");
+            assertEquals("恢复文本", outcome.text);
+            assertFalse(outcome.rateLimited);
+            assertEquals(2, rate.calls);
+            assertEquals(1, slept.size());
+            assertTrue("退避 ≥ 策略延迟 100ms", slept.get(0) >= 100);
 
-        Scripted overload = new Scripted();
-        overload.script.add(overload529());
-        assertNull(SideQuery.complete(overload, new ArrayList<Message>(), "sys", "compact"));
-        assertEquals(1, overload.calls);
+            // 服务端 Retry-After 比策略延迟大：取大值
+            Scripted overload = new Scripted();
+            overload.script.add(new LlmException(LlmException.Type.OTHER, "overloaded_error", true, 529, "", 4000));
+            overload.script.add("恢复文本");
+            slept.clear();
+            assertEquals("恢复文本", SideQuery.complete(overload, new ArrayList<Message>(), "sys", "compact"));
+            assertTrue("Retry-After 4000 应取大值", slept.get(0) >= 4000);
+        } finally { SideQuery.sleeperForTest(null); SideQuery.configureRateLimitRetry(null, SideQuery.DEFAULT_RATE_LIMIT_BUDGET_MS); }
+    }
+
+    /** 一直限流：预算用尽才放弃，结果标记 rateLimited（调用方据此不计入自动压缩熔断） */
+    @Test public void rateLimitGivesUpAfterBudgetAndIsFlagged() {
+        List<Long> slept = new ArrayList<Long>();
+        SideQuery.sleeperForTest(millis -> { slept.add(millis); return true; });
+        SideQuery.configureRateLimitRetry(new com.minion.core.agent.RetryPolicy(1000, 0, 1000, 60000), 2500);
+        try {
+            Scripted rate = new Scripted();
+            for (int i = 0; i < 10; i++) rate.script.add(rateLimit());
+            SideQuery.Outcome outcome = SideQuery.completeTracked(rate, new ArrayList<Message>(), "sys", "compact");
+            assertNull(outcome.text);
+            assertTrue("限流放弃要告诉调用方原因", outcome.rateLimited);
+            assertFalse(outcome.cancelled);
+            // 预算 2500：等 1000、1000 两次后第三次等待会超预算 → 共 3 次请求
+            assertEquals(3, rate.calls);
+            assertEquals(2, slept.size());
+        } finally { SideQuery.sleeperForTest(null); SideQuery.configureRateLimitRetry(null, SideQuery.DEFAULT_RATE_LIMIT_BUDGET_MS); }
+    }
+
+    /** 预算设为 0：限流立即放弃（2.4.19 之前的行为） */
+    @Test public void rateLimitGivesUpImmediatelyWhenBudgetIsZero() {
+        SideQuery.configureRateLimitRetry(null, 0);
+        try {
+            Scripted rate = new Scripted();
+            rate.script.add(rateLimit());
+            SideQuery.Outcome outcome = SideQuery.completeTracked(rate, new ArrayList<Message>(), "sys", "compact");
+            assertNull(outcome.text);
+            assertTrue(outcome.rateLimited);
+            assertEquals(1, rate.calls);
+
+            Scripted overload = new Scripted();
+            overload.script.add(overload529());
+            assertTrue(SideQuery.completeTracked(overload, new ArrayList<Message>(), "sys", "compact").rateLimited);
+            assertEquals(1, overload.calls);
+        } finally { SideQuery.configureRateLimitRetry(null, SideQuery.DEFAULT_RATE_LIMIT_BUDGET_MS); }
+    }
+
+    /** 限流等待期间被用户中断：不再重试，按“已取消”返回 */
+    @Test public void rateLimitWaitInterruptedByUserIsCancelled() {
+        SideQuery.sleeperForTest(millis -> false);   // 睡眠被打断
+        SideQuery.configureRateLimitRetry(null, 5000);
+        try {
+            Scripted rate = new Scripted();
+            rate.script.add(rateLimit());
+            rate.script.add("不该被请求到");
+            SideQuery.Outcome outcome = SideQuery.completeTracked(rate, new ArrayList<Message>(), "sys", "compact");
+            assertNull(outcome.text);
+            assertTrue(outcome.cancelled);
+            assertEquals(1, rate.calls);
+        } finally { SideQuery.sleeperForTest(null); SideQuery.configureRateLimitRetry(null, SideQuery.DEFAULT_RATE_LIMIT_BUDGET_MS); }
     }
 
     /** 一直失败：恰好 MAX_RETRIES 次后放弃返回 null（不抛） */

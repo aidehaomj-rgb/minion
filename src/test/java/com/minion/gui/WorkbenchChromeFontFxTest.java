@@ -68,13 +68,14 @@ public class WorkbenchChromeFontFxTest {
 
             // 一体顶栏：按 MainWindow 的结构搭
             Label crumb = label("默认项目", "topbar-crumb");
+            Label worktree = label("worktree · child-abc", "topbar-worktree");   // 2026-12-03：切入 worktree 时的标识
             TabPane tabs = new TabPane();
             tabs.getStyleClass().add("conversation-tabs");
             tabs.getTabs().add(new Tab("整理 12 月科室工作要点"));
             Label searchHint = label("搜索或执行…", "palette-trigger-hint"), key = label("Ctrl+K", "palette-trigger-key");
             Button action = new Button("任务");
             action.getStyleClass().add("workspace-top-action");
-            HBox bar = new HBox(8, crumb, tabs, searchHint, key, action);
+            HBox bar = new HBox(8, crumb, worktree, tabs, searchHint, key, action);
             bar.getStyleClass().addAll("topbar", "unified-topbar");
 
             // 对照：经典界面（不在一体顶栏里的页签、按钮与标题）和中间正文不该变
@@ -98,7 +99,7 @@ public class WorkbenchChromeFontFxTest {
             double expected = size(body);
             assertEquals("中间正文（用户消息气泡、输入框）的字号", 19, expected, 0.01);
             List<String> smaller = new ArrayList<String>();
-            for (Node node : new Node[] {nav, heading, project, count, conversation, time, more, empty, hint, crumb, searchHint, key, action})
+            for (Node node : new Node[] {nav, heading, project, count, conversation, time, more, empty, hint, crumb, worktree, searchHint, key, action})
                 if (size(node) != expected) smaller.add(((Labeled) node).getText() + "=" + size(node));
             if (size(search) != expected) smaller.add("搜索框=" + size(search));
             Node tabLabel = tabs.lookup(".tab-label");

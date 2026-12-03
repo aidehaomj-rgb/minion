@@ -201,6 +201,8 @@ git worktree add -b hotfix/2.4.15-subagent ..\minion-hotfix-2.4.15 2cbbbdd5
 
 ## 附录 A：可选的另一条修复（**需用户另行确认后才做**）
 
+> 2026-12-03 更新：这条已经做了——`ConfirmGate.pathOf()` 现在把 `ApplyPatch` 的全部目标路径（`ApplyPatchTool.targetPaths`）纳入敏感路径与 13 步裁决（2026-12-01 审查修复轮，见 `ConfirmGate.java` `evaluateTargets` 注释）。下文保留作为当时的分析记录。
+
 已发布版本里 `ApplyPatch` 没有接入敏感路径检查：`ConfirmGate.pathOf()`（`ConfirmGate.java:358-364`）只读工具参数里的 `path`，而 `ApplyPatch` 只有 `patch` 参数，所以改 `.git`、`.minion`、`.mcp.json`、`.bashrc` 这类文件时不会像 `Edit`/`Write` 那样强制询问。改法：在 `checkV2` 与 `evaluatePolicy` 计算敏感标记时，把 `ApplyPatchTool.targetPaths(patch)`（`ApplyPatchTool.java:67`）的每个路径（词法 + 真实路径）一并纳入；补一条「完全授权模式下 `ApplyPatch` 改 `.minion/` 下文件仍会询问」的测试。这条动的是确认门，**用户点头前不做**。
 
 ## 附录 B：办公室日志里可以顺手确认的两点（不阻塞实施）

@@ -63,6 +63,7 @@ public final class CheckpointStore {
         e.beforeHash=hash(normalized);
         if (existed) Files.copy(normalized, root.resolve(e.dataFile), StandardCopyOption.REPLACE_EXISTING);
         writeEntry(e);
+        pruneOldest();
         if(SEALS.get()!=null)SEALS.get().add(()->{try{seal(e);}catch(IOException ex){throw new IllegalStateException("检查点写后版本登记失败",ex);}});
         return e;
     }
@@ -223,6 +224,51 @@ public final class CheckpointStore {
     }
 
     public Path root() { return root; }
+
+    // ==================== 有界保留（2026-12-03）====================
+    /** 每个存储目录最多保留的检查点条数（checkpoint.maxEntries，默认 300；0 = 不淘汰）。
+     *  以前只增不减：每个文件检查点一个 .json + 一个 .bin（最大 50MB），只有 Checkpoint 工具的 clear 整目录清空才减 */
+    private static volatile int retainEntries = 300;
+    public static void retain(int entries) { retainEntries = Math.max(0, entries); }
+    public static int retain() { return retainEntries; }
+
+    /** 超出上限时按创建时间淘汰最旧的条目（连同它的 .bin）；同一次工具步的分组条目尽量一起淘汰。
+     *  淘汰失败（文件被占用）只记日志，不影响本次创建。 */
+    private void pruneOldest() {
+        int limit = retainEntries;
+        if (limit <= 0 || !Files.isDirectory(root)) return;
+        try {
+            java.util.List<Path> entries = new java.util.ArrayList<Path>();
+            java.util.List<Path> files = new java.util.ArrayList<Path>();
+            try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(root)) {
+                for (Path p : stream) if (Files.isRegularFile(p)) files.add(p);
+            }
+            for (Path p : files) if (p.getFileName().toString().endsWith(".json")) entries.add(p);
+            if (entries.size() <= limit) return;
+            java.util.Collections.sort(entries, new java.util.Comparator<Path>() {
+                @Override public int compare(Path a, Path b) { return Long.compare(createdAtOf(a), createdAtOf(b)); }
+            });
+            int excess = entries.size() - limit;
+            int removed = 0;
+            for (Path json : entries) {
+                if (removed >= excess) break;
+                String id = json.getFileName().toString().substring(0, json.getFileName().toString().length() - 5);
+                Path bin = root.resolve(id + ".bin");
+                if (Files.deleteIfExists(json)) { Files.deleteIfExists(bin); removed++; }   // 先删条目再删快照：不留“有条目没快照”的半截
+            }
+            if (removed > 0) com.minion.core.diagnostics.DiagnosticLog.info("checkpoint", "检查点超出上限 " + limit + "，淘汰最旧 " + removed + " 条");
+        } catch (Exception failure) {
+            com.minion.core.diagnostics.DiagnosticLog.warn("checkpoint", "检查点淘汰失败（不影响本次创建）: " + failure.getMessage());
+        }
+    }
+
+    /** 条目的创建时间（同一存储内严格递增）；读不出按文件修改时间 */
+    private long createdAtOf(Path json) {
+        try { Entry e = gson.fromJson(new String(Files.readAllBytes(json), StandardCharsets.UTF_8), Entry.class); if (e != null && e.createdAt > 0) return e.createdAt; }
+        catch (Exception ignored) { /* 坏条目按修改时间排 */
+        }
+        try { return Files.getLastModifiedTime(json).toMillis(); } catch (IOException e) { return 0; }
+    }
     /** 检查点允许落在哪里（工作区根） */
     public Path workspaceDir() { return workspaceRoot; }
 

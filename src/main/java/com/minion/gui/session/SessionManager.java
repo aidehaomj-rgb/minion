@@ -898,10 +898,12 @@ public class SessionManager {
         registry.register(new UpdateTool(jarDir));
         registry.register(new OpenUrlTool());
         // §3.9 WebFetch：默认纯公网（SSRF 基线）；内网模式开白名单（域名后缀/IP/CIDR，逐跳重定向校验）
-        registry.register(config.toolsWebfetchIntranetEnabled()
+        WebFetchTool webFetch = config.toolsWebfetchIntranetEnabled()
                 ? new WebFetchTool(false, new com.minion.core.tools.IntranetWebFetchPolicy(
                         config.toolsWebfetchIntranetAllowlist()))
-                : new WebFetchTool());
+                : new WebFetchTool();
+        webFetch.setUserAgent(config.toolsWebfetchUserAgent());   // tools.webfetch.userAgent（默认 minion/0.1）
+        registry.register(webFetch);
         // 可插拔工具：无条件注册并打插件标签，可见性交给 gate 在 schemas()/get() 时判定
         // （拉模式——改开关无需遍历会话，AgentLoop 下一轮 registry.schemas() 自动生效）
         if (plugins != null) {
@@ -1182,7 +1184,7 @@ public class SessionManager {
                         i.enabled ? "启用" : "停用", i.cacheDir));
             out.append(String.format("%n本地市场："));
             java.util.List<com.minion.core.plugins.PluginMarketplace.Source> markets = marketplace.known();
-            if (markets.isEmpty()) out.append("（无；/plugin market add <名> directory <路径>）");
+            if (markets.isEmpty()) out.append("（无；/plugin market add <名> directory <路径> 或 add <名> git <内网git地址>）");
             for (com.minion.core.plugins.PluginMarketplace.Source s : markets) {
                 out.append(String.format("%n  %s（%s）%s", s.name, s.type, s.location));
                 for (com.minion.core.plugins.PluginManifest m : marketplace.listPlugins(s))
@@ -1200,7 +1202,9 @@ public class SessionManager {
                 return marketplace.add(parts[3], parts[4], parts[5]);
             if ("remove".equals(parts.length > 2 ? parts[2] : "") && parts.length > 3)
                 return marketplace.remove(parts[3]);
-            return "用法: /plugin market add <名> <directory|git> <路径>｜/plugin market remove <名>";
+            if ("update".equals(parts.length > 2 ? parts[2] : "") && parts.length > 3)
+                return marketplace.update(parts[3]) + "\n/reload-plugins 生效";   // git 市场：git pull --ff-only
+            return "用法: /plugin market add <名> <directory|git> <路径或内网URL>｜/plugin market update <名>｜/plugin market remove <名>";
         }
         return "用法: /plugin [list|install|uninstall|enable|disable|rollback|market ...]；另见 /reload-plugins";
     }
@@ -1611,6 +1615,16 @@ public class SessionManager {
         loop.coordinatorMode = config.agentCoordinatorMode();   // §8.2 协调器分工段（默认 false）
         loop.childConcurrency = config.childConcurrency();   // J 批协调队列并行度（默认 4）
         loop.childWorktreeSelfTest = config.childWorktreeSelfTest();   // 代码子任务在自己的 worktree 里可编译 / 测试自测（默认开）
+        // ===== 2026-12-03（2.4.20）=====
+        // 侧路（压缩摘要 / 标题 / 召回）遇限流：与主请求同一套退避，在预算内等；预算用尽才放弃且不计入熔断
+        com.minion.core.llm.SideQuery.configureRateLimitRetry(loop.retryPolicy, config.sidequeryRateLimitBudgetMs());
+        ContextManager cmReset = loop.contextManager();
+        if (cmReset != null) cmReset.setAutoCompressResetAfterTurns(config.autocompactResetAfterTurns());   // 熔断后连续 N 次成功自动复位
+        loop.childMaxTokensPerRun = config.childMaxTokensPerRun();   // 单个子任务的 token 上限（0 = 不限制）
+        loop.admissionEnabled = config.agentAdmissionEnabled();       // 按端点共用限流准入
+        loop.childReadLockWaitMs = config.childReadLockWaitMs();     // 子 Agent 只读工具等读锁的上限
+        com.minion.core.agent.ChildTaskIsolation.setWorktreeTimeoutMs(config.worktreeTimeoutMs());   // worktree add 超时
+        com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());             // 检查点条数上限
         loop.sessionMemoryCompactEnabled = config.compactSessionMemoryEnabled();   // §5.7
         loop.toolSummaryEnabled = config.toolSummaryEnabled();   // §5.8
         // §5.1/5.2/5.3 上下文体系（默认值=V68 现状；microcompact 默认关、公式制默认关、恢复默认开）

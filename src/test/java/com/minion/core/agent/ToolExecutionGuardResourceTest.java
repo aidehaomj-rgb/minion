@@ -13,16 +13,42 @@ import java.util.concurrent.locks.*;
 import static org.junit.Assert.*;
 
 public class ToolExecutionGuardResourceTest {
+    /** 2026-12-03 起工作根锁是 striped（64 条带，与 PathLocks 同口径，不再按根累积锁对象）：不同根极少数伪冲突，
+     *  同一根永远同一条带。这里找一个不冲突的根验证“不同根可并行”，顺带验证同一根互相排斥。 */
     @Test public void workspaceLocksAreIsolatedByExecutionRoot()throws Exception{
         java.nio.file.Path first=java.nio.file.Files.createTempDirectory("minion-lock-a");
-        java.nio.file.Path second=java.nio.file.Files.createTempDirectory("minion-lock-b");
         java.util.concurrent.locks.Lock held=ToolExecutionGuard.exclusiveWorkspaceLock(first);
         held.lock();
         try{
-            java.util.concurrent.locks.Lock other=ToolExecutionGuard.exclusiveWorkspaceLock(second);
-            assertTrue("不同工作根不得共享全进程写锁",other.tryLock(100,java.util.concurrent.TimeUnit.MILLISECONDS));
-            other.unlock();
+            boolean independent=false;
+            for(int i=0;i<64&&!independent;i++){
+                java.nio.file.Path other=java.nio.file.Files.createTempDirectory("minion-lock-b"+i);
+                java.util.concurrent.locks.Lock candidate=ToolExecutionGuard.exclusiveWorkspaceLock(other);
+                if(candidate.tryLock(50,java.util.concurrent.TimeUnit.MILLISECONDS)){independent=true;candidate.unlock();}
+            }
+            assertTrue("64 个不同的根里至少有一个不与持锁根共享条带",independent);
         }finally{held.unlock();}
+    }
+    /** 2026-12-03：主 Agent 跑长命令（握主目录写锁）时，子 Agent 的只读工具最多等 readLockWaitMillis，之后直接读；
+     *  没设上限（<0）的仍一直等——主 Agent 自己的只读工具也不受影响。 */
+    @Test public void childReadOnlyToolsDoNotQueueBehindAMainAgentLongCommand() throws Exception {
+        Workspace w=workspace();ToolExecutionGuard main=new ToolExecutionGuard(w,false),child=new ToolExecutionGuard(w,true);
+        child.readLockWaitMillis(100);
+        CountDownLatch started=new CountDownLatch(1),release=new CountDownLatch(1);ExecutorService pool=Executors.newFixedThreadPool(3);
+        try {
+            Future<ToolResult> longCommand=pool.submit(()->main.execute(tool("Bash",x->hold(started,release)),args("{\"command\":\"mvn test\"}")));
+            assertTrue(started.await(3,TimeUnit.SECONDS));
+            long t0=System.currentTimeMillis();
+            Future<ToolResult> read=pool.submit(()->child.execute(tool("Read",x->ToolResult.success("content")),args("{\"path\":\"a.txt\"}")));
+            assertTrue("子 Agent 的只读工具不该等主 Agent 的长命令跑完",read.get(3,TimeUnit.SECONDS).ok);
+            assertTrue("等了 "+(System.currentTimeMillis()-t0)+"ms",System.currentTimeMillis()-t0<2500);
+            assertEquals("记一次跳过",1,child.readLockSkippedCount());
+            ToolExecutionGuard patient=new ToolExecutionGuard(w,true);
+            Future<ToolResult> blocked=pool.submit(()->patient.execute(tool("Read",x->ToolResult.success("content")),args("{\"path\":\"a.txt\"}")));
+            Thread.sleep(300);
+            assertFalse("没设上限的子 Agent 仍一直等",blocked.isDone());
+            release.countDown();assertTrue(blocked.get(3,TimeUnit.SECONDS).ok);assertTrue(longCommand.get(3,TimeUnit.SECONDS).ok);
+        } finally {release.countDown();pool.shutdownNow();}
     }
     @Test public void processWaitDoesNotHoldWorkspaceLock() throws Exception {
         Workspace w=workspace();ToolExecutionGuard waiter=new ToolExecutionGuard(w,false),writer=new ToolExecutionGuard(w,false);

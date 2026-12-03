@@ -13,7 +13,8 @@ public class ModelProbeTest {
         JsonObject result=ModelProbe.run(m,ignored->new SyntheticClient(),false);
         assertEquals("passed",result.getAsJsonArray("cases").get(0).getAsJsonObject().get("status").getAsString());
         assertEquals("passed",result.getAsJsonArray("cases").get(1).getAsJsonObject().get("status").getAsString());
-        String fp=ModelProbe.fingerprint(m);m.stableContextTokens=80000;assertNotEquals(fp,ModelProbe.fingerprint(m));
+        // 自动压缩点 / 比例 / 保留条数只改压缩时机，不进指纹：改了不该把已排期任务标成“模型配置已改变”而暂停
+        String fp=ModelProbe.fingerprint(m);m.stableContextTokens=80000;m.compressThreshold=0.5;m.keepRecentMessages=3;assertEquals(fp,ModelProbe.fingerprint(m));
         fp=ModelProbe.fingerprint(m);m.maxContextTokens=50000;assertNotEquals(fp,ModelProbe.fingerprint(m));
         assertFalse(result.toString().contains("hidden"));
     }

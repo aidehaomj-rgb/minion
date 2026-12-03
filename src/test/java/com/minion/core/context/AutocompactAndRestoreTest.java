@@ -59,6 +59,38 @@ public class AutocompactAndRestoreTest {
         assertTrue(cm.shouldCompress(big));
     }
 
+    /** 2026-12-03：熔断不再持续整个会话——切模型（setLlm）复位 */
+    @Test public void circuitBreakerResetsWhenModelSwitches() {
+        ContextManager cm = new ContextManager(131072, 0.8, 10, null, 0);
+        for (int i = 0; i < 3; i++) cm.noteAutoCompressOutcome(false);
+        assertTrue(cm.autoCompressTripped());
+        cm.setLlm(null);
+        assertFalse("换了模型还熔断着没有道理：连续失败多半是上一个模型/端点限流或窗口太小", cm.autoCompressTripped());
+        assertFalse(cm.autoCompressTripped());
+    }
+
+    /** 熔断后连续 N 次主请求成功自动复位（默认 5；≤0 关闭），并留一条提示给压缩决策处显示 */
+    @Test public void circuitBreakerAutoResetsAfterSuccessfulRequests() {
+        ContextManager cm = new ContextManager(131072, 0.8, 10, null, 0);
+        List<Message> history = new ArrayList<Message>();
+        history.add(Message.user("一段用于校准的历史"));
+        for (int i = 0; i < 3; i++) cm.noteAutoCompressOutcome(false);
+        assertTrue(cm.autoCompressTripped());
+        for (int i = 0; i < 4; i++) cm.observeRequestTokens(history, history, 0, 1000);
+        assertTrue("第 4 次成功还不够", cm.autoCompressTripped());
+        cm.observeRequestTokens(history, history, 0, 1000);
+        assertFalse("第 5 次成功应复位", cm.autoCompressTripped());
+        String notice = cm.takeAutoCompressResetNotice();
+        assertNotNull(notice); assertTrue(notice.contains("熔断已复位"));
+        assertNull("提示只取一次", cm.takeAutoCompressResetNotice());
+
+        // ≤0 = 不自动复位
+        cm.setAutoCompressResetAfterTurns(0);
+        for (int i = 0; i < 3; i++) cm.noteAutoCompressOutcome(false);
+        for (int i = 0; i < 20; i++) cm.observeRequestTokens(history, history, 0, 1000);
+        assertTrue(cm.autoCompressTripped());
+    }
+
     // ==================== §5.3 压缩后重读 ====================
 
     private Path file(String name, String content) throws Exception {

@@ -6,7 +6,8 @@ target/
 .minion/
 claudeinit.txt
 dependency-reduced-pom.xml
-src/resource/config.properties
+# src/resource/config.properties 是仓库规约要求同步维护的默认值文件（已跟踪），2026-12-03 起不再忽略——
+# 以前列在这里会让它被当成未跟踪文件漏提交
 /bak
 /run/
 # 本机离线依赖与临时校验文件：更新包放在下载目录，不提交到源码仓库

@@ -343,6 +343,43 @@ public class Config {
     /** §3.9 内网白名单（逗号分隔：域名后缀 / 单 IP / CIDR） */
     public String toolsWebfetchIntranetAllowlist() { return get("tools.webfetch.intranet.allowlist", ""); }
 
+    /** WebFetch / SiteSearch 的 User-Agent（tools.webfetch.userAgent，默认 minion/0.1；留空也按默认）。
+     *  个别站点对非浏览器 UA 返回 403，可改成浏览器式 UA（2026-12-03） */
+    public String toolsWebfetchUserAgent() {
+        String ua = get("tools.webfetch.userAgent", "minion/0.1");
+        return ua == null || ua.trim().isEmpty() ? "minion/0.1" : ua.trim();
+    }
+
+    /** 自动压缩熔断后连续多少次主请求成功就自动复位（autocompact.resetAfterTurns，默认 5；≤0 = 不自动复位） */
+    public int autocompactResetAfterTurns() { return clampInt(get("autocompact.resetAfterTurns", "5"), 5, 0, 100); }
+
+    /** 侧路请求（压缩摘要 / 标题 / 记忆召回）遇限流/过载时的等待预算，毫秒（sidequery.rateLimitBudgetMs，默认 180000；0 = 立即放弃） */
+    public long sidequeryRateLimitBudgetMs() { return clampLong(get("sidequery.rateLimitBudgetMs", "180000"), 180000L, 0L, 30 * 60 * 1000L); }
+
+    /** 单个子任务本次运行的输入 + 输出 token 上限（agent.child.maxTokensPerRun，默认 0 = 不限制；热修设计 §3.6） */
+    public long childMaxTokensPerRun() { return clampLong(get("agent.child.maxTokensPerRun", "0"), 0L, 0L, Long.MAX_VALUE / 4); }
+
+    /** 子 Agent 只读工具等主目录读锁的最长时间，毫秒（agent.child.readLockWaitMs，默认 2000；超时后不再等、直接读；≤0 = 一直等） */
+    public long childReadLockWaitMs() { return clampLong(get("agent.child.readLockWaitMs", "2000"), 2000L, 0L, 600000L); }
+
+    /** 并行子 Agent 与主 Agent 共用按端点的限流准入（agent.admission.enabled，默认开）：某一路撞 429/529 后其余路排队等，不再各自撞端点 */
+    public boolean agentAdmissionEnabled() { return Boolean.parseBoolean(get("agent.admission.enabled", "true")); }
+
+    /** git worktree add（代码子任务的隔离目录检出）的超时，毫秒（agent.worktree.timeoutMs，默认 120000）；其余隔离 git 操作仍 30 秒 */
+    public long worktreeTimeoutMs() { return clampLong(get("agent.worktree.timeoutMs", "120000"), 120000L, 5000L, 600000L); }
+
+    /** 每个会话目录下最多保留的检查点条数（checkpoint.maxEntries，默认 300；超出按创建时间淘汰最旧的；0 = 不淘汰） */
+    public int checkpointMaxEntries() { return clampInt(get("checkpoint.maxEntries", "300"), 300, 0, 100000); }
+
+    private static int clampInt(String raw, int fallback, int min, int max) {
+        int v; try { v = Integer.parseInt(raw == null ? "" : raw.trim()); } catch (NumberFormatException e) { v = fallback; }
+        return Math.max(min, Math.min(max, v));
+    }
+    private static long clampLong(String raw, long fallback, long min, long max) {
+        long v; try { v = Long.parseLong(raw == null ? "" : raw.trim()); } catch (NumberFormatException e) { v = fallback; }
+        return Math.max(min, Math.min(max, v));
+    }
+
     /** v2.4 §12.3 本地 IDE 桥接（ide.bridge.enabled 默认 false；开启后监听 127.0.0.1 供 VS Code 1.70+ 插件发现） */
     public boolean ideBridgeEnabled() { return Boolean.parseBoolean(get("ide.bridge.enabled", "false")); }
 

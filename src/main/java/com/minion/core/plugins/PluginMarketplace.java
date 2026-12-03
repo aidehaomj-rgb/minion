@@ -7,6 +7,7 @@ import com.google.gson.JsonParser;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -15,8 +16,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * §7.2 本地插件市场：只保留本地源（directory=目录直读；file=zip 解包目录说明的索引），
- * git 源需本机 git x64（内网 git 服务器），github/url/npm 一律剔除。
+ * §7.2 本地插件市场：directory=目录直读；git=内网 git 服务器地址（2026-12-03 接入：登记时浅克隆到
+ * {jarDir}/.minion/plugins/marketplaces/<名>，之后按 directory 一样直读，update 做 git pull --ff-only），
+ * github/url/npm 等在线源一律剔除。
  * 已知市场存 {jarDir}/.minion/plugins/known_marketplaces.json。
  */
 public final class PluginMarketplace {
@@ -37,7 +39,11 @@ public final class PluginMarketplace {
     }
 
     public static final String KNOWN_FILE = "known_marketplaces.json";
-    /** git 源暂不解析（需 Win7 实机 git x64 POC 证据后接入，§12.3 同口径） */
+    /** git 源（2026-12-03 接入；Win7 实机 git x64 的 POC 第 5 项 11-23 已通过）：登记时克隆到本地缓存目录，
+     *  之后按 directory 一样直读；/plugin market update <名> 做 git pull --ff-only。在线源（github/url/npm）照旧剔除。 */
+    static final long GIT_TIMEOUT_MS = 120 * 1000L;
+    /** 公共代码托管站点：内网市场不接受（与 §7.2 “在线源一律剔除”同口径） */
+    private static final String[] PUBLIC_FORGES = {"github.com", "gitlab.com", "bitbucket.org", "gitee.com", "codeberg.org"};
 
     private final Path knownFile;
 
@@ -63,7 +69,8 @@ public final class PluginMarketplace {
                 if ("github".equalsIgnoreCase(type) || "url".equalsIgnoreCase(type)
                         || "npm".equalsIgnoreCase(type))
                     continue;   // 在线源剔除（§7.2）
-                Path dir = "directory".equals(type) ? Paths.get(location) : null;
+                Path dir = "directory".equals(type) ? Paths.get(location)
+                        : "git".equals(type) ? cacheDir(name) : null;   // git 源：读克隆缓存（没克隆过 / 已删 = 空目录）
                 out.add(new Source(name, type, location, dir));
             }
         } catch (Exception ignored) {
@@ -71,7 +78,7 @@ public final class PluginMarketplace {
         return out;
     }
 
-    /** 登记本地市场（directory 须为存在的目录；git 记录待 POC 后启用解析） */
+    /** 登记市场：directory 须为存在的目录；git 须为内网 git URL（公共托管站点剔除），当场克隆到缓存目录，克隆失败不登记 */
     public synchronized String add(String name, String type, String location) {
         if (name == null || name.trim().isEmpty() || location == null || location.trim().isEmpty())
             return "用法: /plugin market add <名> <directory|git> <路径或内网URL>";
@@ -82,6 +89,23 @@ public final class PluginMarketplace {
             } catch (java.nio.file.InvalidPathException badPath) {
                 return "非法路径: " + location + "（directory 类型须为本地目录）";
             }
+        } else {
+            String forged = publicForge(location);
+            if (forged != null) return "在线源不接受（" + forged + "）：git 市场须为内网 git 服务器地址";
+            if (!name.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")) return "市场名只能用字母、数字、-、_（git 市场用它做缓存目录名）";
+            List<Source> known = known();
+            for (Source s : known)
+                if (s.name.equals(name)) return "市场已存在: " + name + "（先 remove）";
+            String cloned = clone(name, location);
+            if (cloned != null) return cloned;
+            List<Map<String, String>> rows = new ArrayList<Map<String, String>>();
+            for (Source s : known) row(rows, s);
+            Map<String, String> fresh = new LinkedHashMap<String, String>();
+            fresh.put("name", name);fresh.put("type", t);fresh.put("location", location);
+            rows.add(fresh);
+            String saved = saveRows(rows);
+            if (saved != null) return saved;
+            return "已登记市场 " + name + "（git，已克隆到 " + cacheDir(name) + "）";
         }
         List<Source> known = known();
         for (Source s : known)
@@ -93,42 +117,46 @@ public final class PluginMarketplace {
         fresh.put("type", t);
         fresh.put("location", location);
         rows.add(fresh);
-        try {
-            Files.createDirectories(knownFile.getParent());
-            JsonArray arr = new JsonArray();
-            for (Map<String, String> r : rows) {
-                JsonObject o = new JsonObject();
-                for (Map.Entry<String, String> e : r.entrySet()) o.addProperty(e.getKey(), e.getValue());
-                arr.add(o);
+        String saved = saveRows(rows);
+        return saved != null ? saved : "已登记市场 " + name + "（" + t + "）";
+    }
+
+    /** git 市场更新：缓存目录里 git pull --ff-only；非 git 市场直接说明 */
+    public synchronized String update(String name) {
+        for (Source s : known()) {
+            if (!s.name.equals(name)) continue;
+            if (!"git".equals(s.type)) return "市场 " + name + " 不是 git 源（directory 直接读目录，无需更新）";
+            Path cache = cacheDir(name);
+            if (!Files.isDirectory(cache)) {
+                String recloned = clone(name, s.location);
+                return recloned == null ? "缓存不存在，已重新克隆 " + name : recloned;
             }
-            Files.write(knownFile, arr.toString().getBytes(StandardCharsets.UTF_8));
-            return "已登记市场 " + name + "（" + t + "）";
-        } catch (Exception e) {
-            return "登记失败: " + e.getMessage();
+            try {
+                com.minion.core.tools.dev.GitCommand.Result r = com.minion.core.tools.dev.GitCommand.run(cache,
+                        java.util.Arrays.asList("pull", "--ff-only"), GIT_TIMEOUT_MS, 256 * 1024);
+                if (r.exitCode != 0) return "更新失败: " + (r.stderr == null || r.stderr.trim().isEmpty() ? r.text() : r.stderr).trim();
+                return "已更新市场 " + name + "（git pull --ff-only）";
+            } catch (Exception e) {
+                return "更新失败: " + e.getMessage();
+            }
         }
+        return "未找到市场: " + name;
     }
 
     public synchronized String remove(String name) {
         List<Source> known = known();
         boolean removed = false;
+        String type = null;
         List<Map<String, String>> rows = new ArrayList<Map<String, String>>();
         for (Source s : known) {
-            if (s.name.equals(name)) { removed = true; continue; }
+            if (s.name.equals(name)) { removed = true; type = s.type; continue; }
             row(rows, s);
         }
         if (!removed) return "未找到市场: " + name;
-        try {
-            JsonArray arr = new JsonArray();
-            for (Map<String, String> r : rows) {
-                JsonObject o = new JsonObject();
-                for (Map.Entry<String, String> e : r.entrySet()) o.addProperty(e.getKey(), e.getValue());
-                arr.add(o);
-            }
-            Files.write(knownFile, arr.toString().getBytes(StandardCharsets.UTF_8));
-            return "已移除市场 " + name;
-        } catch (Exception e) {
-            return "移除失败: " + e.getMessage();
-        }
+        String saved = saveRows(rows);
+        if (saved != null) return saved;
+        if ("git".equals(type)) deleteRecursively(cacheDir(name));   // 克隆缓存一并删；删不掉不影响登记已移除
+        return "已移除市场 " + name;
     }
 
     private static void row(List<Map<String, String>> rows, Source s) {
@@ -139,13 +167,71 @@ public final class PluginMarketplace {
         rows.add(r);
     }
 
-    /** 列出市场内插件（directory 类型直读子目录，逐个读 manifest） */
+    private String saveRows(List<Map<String, String>> rows) {
+        try {
+            Files.createDirectories(knownFile.getParent());
+            JsonArray arr = new JsonArray();
+            for (Map<String, String> r : rows) {
+                JsonObject o = new JsonObject();
+                for (Map.Entry<String, String> e : r.entrySet()) o.addProperty(e.getKey(), e.getValue());
+                arr.add(o);
+            }
+            Files.write(knownFile, arr.toString().getBytes(StandardCharsets.UTF_8));
+            return null;
+        } catch (Exception e) {
+            return "登记失败: " + e.getMessage();
+        }
+    }
+
+    /** git 市场的克隆缓存：{jarDir}/.minion/plugins/marketplaces/<名> */
+    Path cacheDir(String name) { return knownFile.getParent().resolve("marketplaces").resolve(name); }
+
+    /** 浅克隆到缓存目录；返回 null = 成功 */
+    private String clone(String name, String url) {
+        Path cache = cacheDir(name);
+        try {
+            if (Files.exists(cache)) deleteRecursively(cache);
+            Files.createDirectories(cache.getParent());
+            com.minion.core.tools.dev.GitCommand.Result r = com.minion.core.tools.dev.GitCommand.run(cache.getParent(),
+                    java.util.Arrays.asList("clone", "--depth", "1", "--", url, cache.toString()), GIT_TIMEOUT_MS, 256 * 1024);
+            if (r.exitCode != 0 || !Files.isDirectory(cache)) {
+                deleteRecursively(cache);
+                return "克隆失败: " + (r.stderr == null || r.stderr.trim().isEmpty() ? r.text() : r.stderr).trim()
+                        + "（需要本机 git；内网 git 服务器地址示例 http://git.内网/组/市场.git）";
+            }
+            return null;
+        } catch (Exception e) {
+            try { deleteRecursively(cache); } catch (Exception ignored) { /* 留给用户 */ }
+            return "克隆失败: " + e.getMessage();
+        }
+    }
+
+    /** URL 落在公共代码托管站点上就剔除（在线源不接受）；不是则返回 null */
+    static String publicForge(String url) {
+        String lower = url == null ? "" : url.toLowerCase(java.util.Locale.ROOT);
+        for (String forge : PUBLIC_FORGES) {
+            if (lower.contains("://" + forge + "/") || lower.contains("://" + forge + ":") || lower.startsWith(forge + ":")
+                    || lower.contains("@" + forge + ":") || lower.contains("@" + forge + "/")) return forge;
+        }
+        return null;
+    }
+
+    private static void deleteRecursively(Path dir) {
+        if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
+        try {
+            if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS))
+                try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) { for (Path p : stream) deleteRecursively(p); }
+            Files.deleteIfExists(dir);
+        } catch (Exception ignored) { /* 删不掉留着：登记已移除，不影响使用 */ }
+    }
+
+    /** 列出市场内插件（directory / git 的克隆缓存直读子目录，逐个读 manifest；.git 这类隐藏目录不算插件） */
     public List<PluginManifest> listPlugins(Source market) {
         List<PluginManifest> out = new ArrayList<PluginManifest>();
         if (market == null || market.dir == null || !Files.isDirectory(market.dir)) return out;
         try {
             for (Path child : Files.newDirectoryStream(market.dir)) {
-                if (!Files.isDirectory(child)) continue;
+                if (!Files.isDirectory(child) || child.getFileName() == null || child.getFileName().toString().startsWith(".")) continue;
                 try {
                     out.add(PluginManifest.load(child));
                 } catch (Exception bad) {   // 单个坏插件不阻断列表

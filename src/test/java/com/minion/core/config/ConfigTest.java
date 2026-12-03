@@ -109,6 +109,41 @@ public class ConfigTest {
         assertEquals(2, c.childMaxEmptyRounds());
     }
 
+    /** 2026-12-03（2.4.20）新增配置键：默认值、夹取与非法值回落 */
+    @Test
+    public void v2420Keys_defaultsAndClamp() throws IOException {
+        Config c = Config.load(tmp.newFolder("v2420").toPath(), TEST_DEFAULTS);
+        assertEquals("minion/0.1", c.toolsWebfetchUserAgent());
+        c.set("tools.webfetch.userAgent", "  ");
+        assertEquals("留空按默认", "minion/0.1", c.toolsWebfetchUserAgent());
+        c.set("tools.webfetch.userAgent", " Mozilla/5.0 minion ");
+        assertEquals("Mozilla/5.0 minion", c.toolsWebfetchUserAgent());
+
+        assertEquals(5, c.autocompactResetAfterTurns());
+        c.set("autocompact.resetAfterTurns", "999"); assertEquals(100, c.autocompactResetAfterTurns());
+        c.set("autocompact.resetAfterTurns", "-3"); assertEquals(0, c.autocompactResetAfterTurns());
+        c.set("autocompact.resetAfterTurns", "x"); assertEquals(5, c.autocompactResetAfterTurns());
+
+        assertEquals(180000L, c.sidequeryRateLimitBudgetMs());
+        c.set("sidequery.rateLimitBudgetMs", "0"); assertEquals(0L, c.sidequeryRateLimitBudgetMs());
+        c.set("sidequery.rateLimitBudgetMs", "999999999"); assertEquals(30 * 60 * 1000L, c.sidequeryRateLimitBudgetMs());
+
+        assertEquals(0L, c.childMaxTokensPerRun());
+        c.set("agent.child.maxTokensPerRun", "500000"); assertEquals(500000L, c.childMaxTokensPerRun());
+
+        assertEquals(2000L, c.childReadLockWaitMs());
+        c.set("agent.child.readLockWaitMs", "-1"); assertEquals(0L, c.childReadLockWaitMs());
+
+        assertTrue(c.agentAdmissionEnabled());
+        c.set("agent.admission.enabled", "false"); assertFalse(c.agentAdmissionEnabled());
+
+        assertEquals(120000L, c.worktreeTimeoutMs());
+        c.set("agent.worktree.timeoutMs", "1"); assertEquals(5000L, c.worktreeTimeoutMs());
+
+        assertEquals(300, c.checkpointMaxEntries());
+        c.set("checkpoint.maxEntries", "0"); assertEquals(0, c.checkpointMaxEntries());
+    }
+
     /** 共享知识库目录写入后，所有新旧会话使用同一配置，重启后仍保留。 */
     @Test
     public void sharedKnowledgeDir_persists() throws IOException {

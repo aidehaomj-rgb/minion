@@ -40,6 +40,10 @@ public class SubAgentLoop {
     private volatile long deadlineAtMillis;
     /** 连续空转上限：只有思考（无正文无工具）或工具调用被截断，达到即以 output_limit 结束（AgentLoop 注入，默认 2） */
     public volatile int maxEmptyRounds=2;
+    /** 单次运行的 token 上限（agent.child.maxTokensPerRun，默认 0 = 不限制）：输入 + 输出 + 思考累计超过即按【budget】失败结束。
+     *  兜住其它类型的空转（12 次 × 约 9 万 token 的续接一次就能烧上百万）；热修设计 §3.6 */
+    public volatile long maxTokensPerRun=0;
+    private long tokensThisRun;
     /** §1.4 长度升档（与主循环同口径）：模型输出档 ≤ escalationDefaultCap 时，本次运行首次撞上限升到 escalationTarget；≤0 = 不升档 */
     private int escalationModelOutputTokens=-1,escalationDefaultCap=8192,escalationTarget=0,escalatedTo=0;
     private boolean lengthEscalationUsed;
@@ -228,6 +232,7 @@ public class SubAgentLoop {
 
     public String run() {
         runnerThread=Thread.currentThread();
+        executionGuard.readLockWaitMillis(readLockWaitMs);   // 只读工具等主目录读锁的上限（主 Agent 跑长命令时不一直排队）
         finished=false;
         ui.onSubAgentStart(messages.get(1).content);
         succeeded = false;
@@ -268,6 +273,11 @@ public class SubAgentLoop {
                     return fail("子 agent 轮数上限已用尽，未完成");
                 }
                 rounds++;
+                if(maxTokensPerRun>0&&tokensThisRun>=maxTokensPerRun){
+                    ui.onError("子 agent 本次运行已用 "+tokensThisRun+" token，达到单个子任务上限（"+maxTokensPerRun+"）");
+                    return fail("子Agent未完成【budget】：本次运行累计 "+tokensThisRun+" token，超过单个子任务上限 "+maxTokensPerRun
+                            +"（agent.child.maxTokensPerRun）；请缩小该分工的输入或输出体量后重试，或由主Agent接手。");
+                }
                 context.setRequestProfile(requestProfile);
                 int currentTokens=context.estimate(messages);
                 if (context.shouldCompress(messages) && (lastIneffectiveCompressTokens<0
@@ -449,6 +459,7 @@ public class SubAgentLoop {
                     taskState.childStats(childId,context.estimate(messages),context.maxTokens(),measured);
                     reportProgress();
                 }
+                if(maxTokensPerRun>0){Usage measured=usage[0]!=null?usage[0]:Usage.estimate(messages,content.toString());tokensThisRun+=measured.inputTokens+measured.outputTokens+measured.reasoningTokens;}
                 // 有可见正文的轮次本身就是进展：清掉连续空转计数、刷新进展心跳
                 if (hasVisibleText(content)) {
                     emptyRounds=0;truncatedCalls=0;lastProgressAt=System.currentTimeMillis();
@@ -763,10 +774,22 @@ public class SubAgentLoop {
         lastWireRequest=bounded;lastWireHistory=context.prepareForRequest(messages,childControls);
         lastSchemaTokens=com.minion.core.context.ContextBudget.estimate(java.util.Collections.<Message>emptyList(),schemas).schema;
         context.requestOverhead(bounded,lastWireHistory,lastSchemaTokens);
-        if (forAction) llm.streamChatForAction(bounded, schemas, handler);
-        else if (withoutThinking) llm.streamChatWithoutThinking(bounded, schemas, handler);
-        else llm.streamChat(bounded, schemas, handler);
+        if (admission != null) admission.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS);   // 某一路撞限流后排队，不再各自撞端点
+        try {
+            if (forAction) llm.streamChatForAction(bounded, schemas, handler);
+            else if (withoutThinking) llm.streamChatWithoutThinking(bounded, schemas, handler);
+            else llm.streamChat(bounded, schemas, handler);
+        } catch (LlmException rateLimited) {
+            if (admission != null && ModelRequestAdmission.isRateLimit(rateLimited))
+                admission.noteRateLimited(rateLimited.retryAfterMs, retryPolicy.delayMs(1), rateLimited.httpCode > 0 ? String.valueOf(rateLimited.httpCode) : "overloaded");
+            throw rateLimited;
+        }
     }
+
+    /** 与主 Agent 共用的按端点限流准入（AgentLoop 注入；null = 不启用） */
+    volatile ModelRequestAdmission admission;
+    /** 子 Agent 只读工具等主目录读锁的上限（毫秒；AgentLoop 注入；≤0 = 一直等） */
+    public volatile long readLockWaitMs = -1;
 
     private boolean compactChild(boolean force) {
         reportProgress();   // 压缩是多次串行摘要请求，可达数分钟：不刷心跳的话主 Agent 看到的 idleSeconds 一路虚高，像卡住

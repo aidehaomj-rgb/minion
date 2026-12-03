@@ -23,6 +23,8 @@ public final class ChildTaskIsolation {
         public Map<String,String> baseline=new TreeMap<String,String>();
     }
     private static final Map<String,Object> LOCKS=new ConcurrentHashMap<String,Object>();
+    /** creating 登记停滞超过这个时长即视为创建它的进程已不在（分钟级） */
+    static final long STALE_CREATING_MS=10*60*1000L;
     private final Path root;
     private final Gson gson=new Gson();
     private final Object lock;
@@ -43,14 +45,42 @@ public final class ChildTaskIsolation {
             record.baseline.put(file,FileEvidence.digest(p));
         }
         assertScopeClean(record);if(!record.head.equals(git(root,"rev-parse","HEAD").trim()))throw new IOException("创建前HEAD已变化");
-        save(record);Files.createDirectories(target.getParent());
+        save(record);
         try{
-            git(root,"worktree","add","--detach",target.toString(),record.head);
+            Files.createDirectories(target.getParent());
+            git(root,worktreeTimeoutMs,Arrays.asList("worktree","add","--detach",target.toString(),record.head));
             record.gitMarkerHash=FileEvidence.digest(target.resolve(".git"));record.status="ready";
             assertScopeClean(record);if(!record.head.equals(git(root,"rev-parse","HEAD").trim()))throw new IOException("创建期间主基线已变化");
             save(record);return copy(record);
-        }catch(Exception e){record.status="creation_failed_needs_review";record.error=e.toString();save(record);throw e;} // 不删除失败/超时可能产生的 worktree。
+        }catch(Exception e){
+            // 2026-12-03：创建失败 / 超时留下的半成品 worktree 当场清理。target 在 create 开头已确认不存在，
+            // 目录里只可能是这次 git worktree add 检出的东西；清不掉才留给人工核对
+            record.status="creation_failed_needs_review";record.error=e.toString();
+            String cleanup=discardHalfMadeWorktree(record);
+            if(cleanup==null){record.status="creation_failed";record.error=e.toString()+"（半成品 worktree 已清理）";}
+            else record.error=e.toString()+"（半成品清理失败: "+cleanup+"）";
+            save(record);throw e;
+        }
     }}
+    /** git worktree add 的超时（agent.worktree.timeoutMs，默认 120 秒）：大仓库检出 30 秒不够；其余隔离 git 操作仍 30 秒 */
+    private static volatile long worktreeTimeoutMs=120000L;
+    public static void setWorktreeTimeoutMs(long millis){worktreeTimeoutMs=Math.max(5000L,Math.min(600000L,millis));}
+    /** 清掉创建失败的半成品 worktree：先 git worktree remove --force，目录还在就删目录，再 prune；返回 null = 已清理 */
+    private String discardHalfMadeWorktree(Record record){
+        Path worktree=Paths.get(record.worktree);
+        if(!PathsGuard.inside(root.toString(),worktree))return "路径越界，不动";
+        try{
+            if(Files.exists(worktree,LinkOption.NOFOLLOW_LINKS))try{git(root,Arrays.asList("worktree","remove","--force",worktree.toString()));}catch(Exception ignored){/* 不是 worktree 或已残缺：下面直接删目录 */}
+            if(Files.exists(worktree,LinkOption.NOFOLLOW_LINKS))deleteRecursively(worktree);
+            try{git(root,Arrays.asList("worktree","prune"));}catch(Exception ignored){/* prune 失败不影响目录已删 */}
+            return Files.exists(worktree,LinkOption.NOFOLLOW_LINKS)?"目录删除后仍存在":null;
+        }catch(Exception failure){return failure.toString();}
+    }
+    private static void deleteRecursively(Path dir)throws IOException{
+        if(!Files.exists(dir,LinkOption.NOFOLLOW_LINKS))return;
+        if(Files.isDirectory(dir,LinkOption.NOFOLLOW_LINKS))try(java.nio.file.DirectoryStream<Path> stream=Files.newDirectoryStream(dir)){for(Path p:stream)deleteRecursively(p);}
+        Files.deleteIfExists(dir);
+    }
     public Record load(String name)throws Exception{synchronized(lock){Path file=recordFile(name);if(!Files.isRegularFile(file)||Files.size(file)>4*1024*1024)throw new IOException("隔离登记不存在/过大");Record r=gson.fromJson(new String(Files.readAllBytes(file),StandardCharsets.UTF_8),Record.class);checkIdentity(r);return copy(r);}}
     public Record start(Record supplied)throws Exception{synchronized(lock){Record r=registered(supplied);if(!"ready".equals(r.status))throw new IOException("隔离尚未就绪/已占用");assertMarker(r);r.status="running";save(r);return copy(r);}}
     /** 必须在真实执行线程已经退出时调用；取消请求本身不能解除running保护。 */
@@ -77,7 +107,19 @@ public final class ChildTaskIsolation {
      * 例外不用确认：合并已联合验证通过、HEAD 没动、残留改动都在登记范围内——这些都是子任务的产物。
      */
     public void remove(String name,boolean discard)throws Exception{synchronized(lock){
-        Record record=load(name);if("removed".equals(record.status)||"running".equals(record.status)||"creating".equals(record.status))throw new IOException("worktree已移除/仍被任务占用，不能清理");assertMarker(record);
+        Record record=load(name);
+        if("removed".equals(record.status)||"running".equals(record.status))throw new IOException("worktree已移除/仍被任务占用，不能清理");
+        if("creating".equals(record.status)){
+            // creating 只应持续一次 create 调用（秒级到 worktree 超时）；登记文件十分钟以上没动，说明创建它的进程已不在
+            //（2026-12-03：以前这种登记永远清不掉）
+            long age=System.currentTimeMillis()-Files.getLastModifiedTime(recordFile(name)).toMillis();
+            if(age<STALE_CREATING_MS)throw new IOException("worktree正在创建中，不能清理");
+            String cleanup=discardHalfMadeWorktree(record);
+            if(cleanup!=null)throw new IOException("创建中断的 worktree 清理失败，保留人工核对: "+cleanup);
+            record.status="removed";record.error="创建中断（登记停滞 "+(age/60000)+" 分钟），半成品已清理";save(record);return;
+        }
+        if("creation_failed".equals(record.status)){record.status="removed";save(record);return;}   // 半成品已在 create 里清掉
+        assertMarker(record);
         Path worktree=Paths.get(record.worktree);
         boolean headMoved=!record.head.equals(git(worktree,"rev-parse","HEAD").trim());
         String dirty=git(worktree,"status","--porcelain=v1","--untracked-files=all").trim();
@@ -111,5 +153,6 @@ public final class ChildTaskIsolation {
     private static void filters(List<String> args,List<String> scope){args.add("--");for(String s:scope)args.add(":(top,literal)"+s);args.add(":(top,exclude).minion");}
     private static void required(String s,String name)throws IOException{if(s==null||s.trim().isEmpty())throw new IOException("缺少 "+name);}
     private static String git(Path root,String...args)throws Exception{return git(root,Arrays.asList(args));}
-    private static String git(Path root,List<String> args)throws Exception{GitCommand.Result r=GitCommand.run(root,args,30000,4*1024*1024);if(r.exitCode!=0||r.truncated)throw new IOException("Git隔离操作失败/输出不完整: "+r.text()+r.stderr);return r.text();}
+    private static String git(Path root,List<String> args)throws Exception{return git(root,30000L,args);}
+    private static String git(Path root,long timeoutMillis,List<String> args)throws Exception{GitCommand.Result r=GitCommand.run(root,args,timeoutMillis,4*1024*1024);if(r.exitCode!=0||r.truncated)throw new IOException("Git隔离操作失败/输出不完整: "+r.text()+r.stderr);return r.text();}
 }

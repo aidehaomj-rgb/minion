@@ -1226,15 +1226,34 @@ public class MainWindow {
         sidebarToggle.setOnAction(e -> toggleSidebar());
         workspaceCrumb = new Label(crumbText(manager.workspaces().currentName()));
         workspaceCrumb.getStyleClass().add("topbar-crumb");
+        // 2026-12-03：当前对话切入了 worktree 时在项目名后面亮一枚标识（以前界面上没有任何提示，只有模型自己知道）
+        worktreeChip = new Label();
+        worktreeChip.getStyleClass().add("topbar-worktree");
+        worktreeChip.setVisible(false); worktreeChip.setManaged(false);
         compactTabs(sessionTabs);
         taskBadge = taskButton;
         badgeTimer = new javafx.animation.Timeline(new javafx.animation.KeyFrame(Duration.seconds(1), e -> {
             SessionHandle h = manager.currentSession();
             showBadge(h == null ? 0 : runningChildren(h));
+            refreshWorktreeChip();   // 运行中 Enter / ExitWorktree 后一秒内跟上
         }));
         badgeTimer.setCycleCount(javafx.animation.Timeline.INDEFINITE);
-        return TitleBar.unified(stage, this::confirmClose, sidebarToggle, workspaceCrumb, sessionTabs,
+        return TitleBar.unified(stage, this::confirmClose, sidebarToggle, workspaceCrumb, worktreeChip, sessionTabs,
                 paletteTrigger(), ideLight(), taskButton, workspaceButton);
+    }
+    private Label worktreeChip;
+    /** 顶栏 worktree 标识：当前会话（已装载、未删除）的共用工作区切在 worktree 里才显示；别的会话切入的不算 */
+    void refreshWorktreeChip() {
+        if (worktreeChip == null) return;
+        SessionHandle h = manager.currentSession();
+        java.nio.file.Path root = null;
+        if (h != null && !h.deleted && h.isLoaded() && h.loop.workspace() != null) root = h.loop.workspace().worktreeRoot();
+        boolean show = root != null;
+        worktreeChip.setVisible(show); worktreeChip.setManaged(show);
+        if (show) {
+            worktreeChip.setText("worktree · " + root.getFileName());
+            worktreeChip.setTooltip(new Tooltip("当前对话已切入 worktree：" + root + "\n相对路径与命令的当前目录都在这里；ExitWorktree 退出"));
+        }
     }
 
     private javafx.scene.shape.Circle ideDot;
@@ -1329,10 +1348,12 @@ public class MainWindow {
 
     void refreshCrumb() {
         if (workspaceCrumb != null) workspaceCrumb.setText(crumbText(manager.workspaces().currentName()));
+        refreshWorktreeChip();
     }
 
     /** 任务徽章：当前会话运行中的子 Agent 数；主任务或子 Agent 运行期间每秒刷新，否则停表 */
     private void syncTaskBadge() {
+        refreshWorktreeChip();   // 切换会话 / 回合结束：顶栏 worktree 标识跟着当前会话走
         if (badgeTimer == null) return;
         SessionHandle h = manager.currentSession();
         int running = h == null ? 0 : runningChildren(h);

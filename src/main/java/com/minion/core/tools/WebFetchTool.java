@@ -71,6 +71,11 @@ public class WebFetchTool implements Tool {
         this.intranetPolicy = intranetPolicy;
     }
 
+    /** 请求头 User-Agent（tools.webfetch.userAgent，默认 minion/0.1）：个别站点对非浏览器 UA 返回 403，可配置成浏览器式 UA */
+    private volatile String userAgent = "minion/0.1";
+    public void setUserAgent(String userAgent) { if (userAgent != null && !userAgent.trim().isEmpty()) this.userAgent = userAgent.trim(); }
+    public String userAgent() { return userAgent; }
+
     /** §3.9 单跳校验：SSRF 基线 + 内网白名单（白名单启用时内网地址须命中） */
     boolean hopAllowed(String url) {
         if (allowPrivateHosts) return true;
@@ -147,7 +152,7 @@ public class WebFetchTool implements Tool {
         String current = startUrl;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             Request request = new Request.Builder().url(current)
-                    .header("User-Agent", "minion/0.1")
+                    .header("User-Agent", userAgent)
                     .build();
             Response response = http.newCall(request).execute();
             int code = response.code();

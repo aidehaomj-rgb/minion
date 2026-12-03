@@ -31,7 +31,7 @@ public class CompactionServiceFenceTest {
 
     /** 可编程的上下文管理器：是否到阈值、压缩结果、上次是否真调了模型，都由测试指定。 */
     private static final class ScriptedContext extends ContextManager {
-        boolean shouldCompress, attempted = true, tripped;
+        boolean shouldCompress, attempted = true, tripped, rateLimited;
         int autoCompressAt = 1000, compressCalls;
         Boolean lastRecovery;
         List<Message> result = new ArrayList<Message>();
@@ -41,6 +41,7 @@ public class CompactionServiceFenceTest {
         @Override public boolean shouldCompress(List<Message> messages) { return shouldCompress; }
         @Override public int autoCompressAtTokens() { return autoCompressAt; }
         @Override public boolean lastCompressAttempted() { return attempted; }
+        @Override public boolean lastCompressRateLimited() { return rateLimited; }
         @Override public boolean autoCompressTripped() { return tripped; }
         @Override public void noteAutoCompressOutcome(boolean ok) { outcomes.add(ok); }
         @Override public List<Message> compress(List<Message> messages, String state, String objective) { return run(false); }
@@ -298,6 +299,43 @@ public class CompactionServiceFenceTest {
         new CompactionService(h).maybeAutoCompact(5000);
         assertTrue(h.warnings.get(h.warnings.size() - 2).contains("本会话已停用自动压缩（熔断）"));
         assertTrue(h.warnings.get(h.warnings.size() - 1).contains("暂时没有可自动压缩的历史"));
+    }
+
+    /** 2026-12-03：压缩请求因限流/过载（429/529）失败不计入熔断——内网限流时压缩会无故熔断整个会话 */
+    @Test public void rateLimitedCompressionFailureDoesNotCountTowardTheBreaker() throws Exception {
+        FakeHost h = host();
+        context(h).shouldCompress = true;
+        context(h).rateLimited = true;
+        context(h).result = new ArrayList<Message>(Collections.singletonList(big()));   // 没压小
+        new CompactionService(h).maybeAutoCompact(5000);
+        assertTrue("限流失败不记熔断", context(h).outcomes.isEmpty());
+        assertEquals("上次没压动的基线照记，上下文再涨 1024 才重试", 5000, h.lastIneffective);
+        assertTrue(h.warnings.get(h.warnings.size() - 1).contains("限流/过载"));
+        assertTrue(h.warnings.toString(), !h.warnings.toString().contains("已停用自动压缩"));
+
+        // 同一场失败换成非限流：仍按熔断计数
+        context(h).rateLimited = false;
+        h.lastIneffective = -1;
+        new CompactionService(h).maybeAutoCompact(5000);
+        assertEquals(Collections.singletonList(false), context(h).outcomes);
+    }
+
+    /** 熔断自动复位后，下一次压缩决策把提示显示出来，且只显示一次（ContextManager 自己不碰界面） */
+    @Test public void autoResetNoticeIsShownOnceAtTheNextDecision() throws Exception {
+        FakeHost h = host();
+        final ContextManager real = new ContextManager(200000, .8, 2, h.llmClient(), 0) {
+            @Override public boolean shouldCompress(List<Message> messages) { return false; }
+        };
+        for (int i = 0; i < 3; i++) real.noteAutoCompressOutcome(false);
+        assertTrue(real.autoCompressTripped());
+        List<Message> history = h.session.messages;
+        for (int i = 0; i < 5; i++) real.observeRequestTokens(history, history, 0, 1000);
+        assertFalse(real.autoCompressTripped());
+        h.contextManager = real;
+        assertFalse(new CompactionService(h).maybeAutoCompact(5000));
+        assertTrue(h.warnings.toString(), h.warnings.get(0).contains("熔断已复位"));
+        assertFalse(new CompactionService(h).maybeAutoCompact(5000));
+        assertEquals("提示只显示一次", 1, h.warnings.size());
     }
 
     @Test public void sessionMemoryPathFallsBackToFullCompressionWithoutCache() throws Exception {

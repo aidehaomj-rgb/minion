@@ -161,6 +161,10 @@ final class CompactionService {
     /** 自动压缩决策（原 runTurn P3）。返回 true=压缩期间围栏票已失效，调用方应重进本轮（原 continue）；
      *  false=没到阈值或已处理完（采纳 / 记为无效），照常往下走。 */
     boolean maybeAutoCompact(int currentTokens) {
+        if (host.contextManager() != null) {
+            String reset = host.contextManager().takeAutoCompressResetNotice();
+            if (reset != null) host.ui().onWarning(reset);
+        }
         if (host.contextManager() != null && host.contextManager().shouldCompress(host.session().messages)
                 && (host.lastIneffectiveAutoCompressTokens() < 0
                 || currentTokens >= host.lastIneffectiveAutoCompressTokens() + 1024)) {
@@ -248,8 +252,15 @@ final class CompactionService {
                     }catch(RuntimeException ignored){ }
                 } else {
                     DiagnosticLog.info("context-compact","task="+host.session().taskState.id
-                            +" accepted=false beforeTokens="+beforeTokens+" afterTokens="+afterTokens);
+                            +" accepted=false beforeTokens="+beforeTokens+" afterTokens="+afterTokens
+                            +(host.contextManager().lastCompressRateLimited()?" rateLimited=true":""));
                     host.setLastIneffectiveAutoCompressTokens(beforeTokens);
+                    if (host.contextManager().lastCompressRateLimited()) {
+                        // 限流/过载（429/529）导致的失败不计入熔断：内网限流时压缩会无故熔断整个会话（2026-12-03）。
+                        // 上下文再增长 1024 token 后会再试；主请求此刻同样在被限流
+                        host.ui().onWarning("自动压缩遇到模型限流/过载，本次未执行（不计入熔断）；"
+                                + "上下文继续增长后会再试，或稍后手动 /compact");
+                    } else {
                     host.contextManager().noteAutoCompressOutcome(false);   // §5.2 熔断计数
                     if (host.contextManager().autoCompressTripped())
                         host.ui().onWarning("自动压缩已连续 3 次未成功，本会话已停用自动压缩（熔断）；"
@@ -257,6 +268,7 @@ final class CompactionService {
                     host.ui().onWarning(host.contextManager().lastCompressAttempted()
                             ? "自动压缩本次未成功，将在上下文继续增长后重试"
                             : "近期消息需要保留，暂时没有可自动压缩的历史");
+                    }
                 }
             } finally {
                 compactionTicket.remove();
@@ -281,6 +293,8 @@ final class CompactionService {
             List<Message> compacted = compressSnapshot(beforeMessages,true);
             int afterTokens = host.contextManager().estimate(compacted);
             if (adoptCompaction(beforeMessages, compacted)) {
+                // 手动压缩成功 = 压缩链路可用：自动压缩熔断一并复位（手动失败仍不计入熔断）
+                host.contextManager().noteAutoCompressOutcome(true);
                 host.ui().onWarning("已压缩上下文（" + beforeTokens + " → " + afterTokens + " token，历史摘要已置前）");
             } else if (host.contextManager().lastCompressAttempted()) {
                 // take>0 但压缩 LLM 调用失败（网络/超窗）原样返回：与"无可压缩"区分开，避免误导

@@ -307,7 +307,7 @@ public final class SiteSearchTool implements Tool {
     private Fetched fetch(String url) throws IOException {
         String current = url;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            Response response = http.newCall(new Request.Builder().url(current).header("User-Agent", "minion/0.1").build()).execute();
+            Response response = http.newCall(new Request.Builder().url(current).header("User-Agent", config.toolsWebfetchUserAgent()).build()).execute();
             try {
                 if (response.code() >= 300 && response.code() <= 399) {
                     String location = response.header("Location");

@@ -2001,6 +2001,11 @@
 .minion-workbench .topbar-icon-button { -fx-padding: 3; -fx-min-width: 26; -fx-background-radius: 5; }
 .minion-workbench .topbar-icon-button .workbench-outline-icon { -fx-stroke-width: 1.4; }
 .minion-workbench .topbar-crumb { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; -fx-font-weight: bold; }
+/* 2026-12-03：当前对话切入了 worktree 时项目名后面的标识（没切入时不占位）；字号随文末「左侧栏与一体顶栏的字号」一节 */
+.minion-workbench .topbar-worktree {
+    -fx-text-fill: -wb-accent-strong; -fx-font-weight: bold;
+    -fx-background-color: -wb-badge-bg; -fx-background-radius: 6; -fx-padding: 1 8 1 8;
+}
 .minion-workbench .unified-topbar .workspace-top-action { -fx-padding: 3 8; -fx-font-size: 13px; }
 /* 任务徽章：有子 Agent 在跑时用强调色 */
 .minion-workbench .workspace-top-action.topbar-live { -fx-text-fill: -wb-accent-strong; }
@@ -2184,6 +2189,7 @@
 .minion-workbench .project-sidebar .text-field,
 .minion-workbench .project-sidebar .project-hint,
 .minion-workbench .topbar-crumb,
+.minion-workbench .topbar-worktree,
 .minion-workbench .unified-topbar .workspace-top-action,
 .minion-workbench .unified-topbar .conversation-tabs .tab-label,
 .minion-workbench .palette-trigger-hint,

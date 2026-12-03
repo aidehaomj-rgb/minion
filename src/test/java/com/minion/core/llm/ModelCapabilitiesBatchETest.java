@@ -38,9 +38,10 @@ public class ModelCapabilitiesBatchETest {
         x=m.copy();x.reasoningEffort="low";assertNotEquals(fp,ModelProbe.fingerprint(x));
         x=m.copy();x.maxOutputTokens++;assertNotEquals(fp,ModelProbe.fingerprint(x));
         x=m.copy();x.maxContextTokens++;assertNotEquals(fp,ModelProbe.fingerprint(x));
-        x=m.copy();x.compressThreshold=0.7;assertNotEquals(fp,ModelProbe.fingerprint(x));
-        x=m.copy();x.stableContextTokens++;assertNotEquals(fp,ModelProbe.fingerprint(x));
-        x=m.copy();x.keepRecentMessages++;assertNotEquals(fp,ModelProbe.fingerprint(x));
+        // 2026-12-03：压缩点 / 比例 / 保留条数只改压缩时机，不进指纹——改了不该把已排期任务标成“模型配置已改变”而暂停
+        x=m.copy();x.compressThreshold=0.7;assertEquals(fp,ModelProbe.fingerprint(x));
+        x=m.copy();x.stableContextTokens++;assertEquals(fp,ModelProbe.fingerprint(x));
+        x=m.copy();x.keepRecentMessages++;assertEquals(fp,ModelProbe.fingerprint(x));
     }
     @Test public void missingProfileIsUnknownAndCreatesNothing() throws Exception {
         Path dir=temp.getRoot().toPath().resolve("not-created");

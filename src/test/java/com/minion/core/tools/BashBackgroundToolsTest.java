@@ -103,8 +103,11 @@ public class BashBackgroundToolsTest {
                 new com.minion.core.team.TeamTools.SendMessageTool(workDir);
         assertTrue(send.execute(args(
                 "{\"team\":\"alpha\",\"from\":\"lead\",\"to\":\"dev1\",\"text\":\"开始\"}")).ok);
-        assertTrue(send.execute(args(
+        // 2026-12-03：from 只能是 lead（本工具只有主 Agent 能调），冒用成员名被拒；广播由 lead 发
+        assertFalse(send.execute(args(
                 "{\"team\":\"alpha\",\"from\":\"dev1\",\"to\":\"*\",\"text\":\"站会\"}")).ok);
+        assertTrue(send.execute(args(
+                "{\"team\":\"alpha\",\"to\":\"*\",\"text\":\"站会\"}")).ok);
         // 非法目标
         assertFalse(send.execute(args(
                 "{\"team\":\"alpha\",\"from\":\"lead\",\"to\":\"ghost\",\"text\":\"x\"}")).ok);

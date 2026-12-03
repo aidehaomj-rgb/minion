@@ -45,6 +45,8 @@ final class ReplyCard extends VBox implements BlockView {
         getStyleClass().add("flow-reply");
         plain = new MessageTextPane("", true);
         plain.getStyleClass().add("flow-reply-body");
+        // 2026-12-03（用户定）：回复卡正文与中间正文一致取 .log-body 的 19px——2.4.14 调大正文、12-02 调大侧栏顶栏时它都还是 16px
+        plain.contentArea().getStyleClass().add("log-body");
 
         Label who = new Label("Minion");
         who.getStyleClass().add("flow-reply-who");
@@ -123,10 +125,13 @@ final class ReplyCard extends VBox implements BlockView {
         changes.setChanges(block.changes);
     }
 
+    /** 富视图正文字号：与阅读列（ArtifactDocumentNodes.READING_SIZE）和 .log-body 一致；标题按级别在上浮 */
+    static final int READING_SIZE = 19;
+
     private void rebuildRich() {
         rich.getChildren().clear();
         for (Block markdown : MarkdownRenderer.parse(ChatView.stripTaskMarker(block.text)))
-            rich.getChildren().add(BlockNodeFactory.create(markdown, onLink, linkMenu));
+            rich.getChildren().add(BlockNodeFactory.create(markdown, onLink, linkMenu, READING_SIZE));
     }
 
     private void copyAll() {

@@ -91,8 +91,9 @@ public final class TeamTools {
             return "团队邮箱发消息（to=成员名或 * 广播；type: text/shutdown_request/plan_approval_request/plan_approval_response）";
         }
         @Override public JsonObject schema() {
+            // 2026-12-03：from 不再必填——本工具只有主 Agent（lead）能调，发件人固定为 lead，不能冒用成员名
             return SchemaGenerator.objectSchema("发送团队消息",
-                    new String[]{"team", "from", "to", "text"}, new String[]{"team", "from", "to", "text"});
+                    new String[]{"team", "from", "to", "text"}, new String[]{"team", "to", "text"});
         }
 
         /** shutdown_request 会让一个成员当场停掉（正在跑的那一轮作废）：按高危工具走确认（2026-12-01 审查） */
@@ -102,12 +103,16 @@ public final class TeamTools {
 
         @Override public ToolResult execute(JsonObject args) throws Exception {
             String team = args.has("team") ? args.get("team").getAsString().trim() : "";
-            String from = args.has("from") ? args.get("from").getAsString().trim() : "lead";
+            String from = args.has("from") ? args.get("from").getAsString().trim() : "";
             String to = args.has("to") ? args.get("to").getAsString().trim() : "";
             String type = typeOf(args);
             String text = args.has("text") ? args.get("text").getAsString() : "";
             if (to.isEmpty() || text.trim().isEmpty())
                 return ToolResult.errorWithoutSideEffects("缺少 to/text 参数");
+            // 发件人只能是 lead：以前 from 可写成别的成员名，看板上的发件人就乱了（V2.5 记录 §5.2）
+            if (!from.isEmpty() && !"lead".equalsIgnoreCase(from))
+                return ToolResult.errorWithoutSideEffects("from 只能是 lead（本工具只有主 Agent 能调用，不能以成员名义发信）；发给成员请用 to");
+            from = "lead";
             // 类型写错（shutdown / stop / Shutdown_Request）以前照常投递：成员把它当普通消息跑一轮，并不会停
             if (!MESSAGE_TYPES.contains(type))
                 return ToolResult.errorWithoutSideEffects("type 不支持: " + type

@@ -53,4 +53,22 @@ public class TeamToolsTest {
                 + "\"type\":\"  \",\"text\":\"进度\"}")).ok);
         assertEquals("text", mailbox.inboxSnapshot("dev1").get(1).type);
     }
+
+    /** 2026-12-03：from 只能是 lead（本工具只有主 Agent 能调），不能冒用成员名；省略 from 等同 lead */
+    @Test public void senderMustBeTheLeadAndCannotBeSpoofed() throws Exception {
+        String workDir = tmp.getRoot().toString();
+        assertTrue(new TeamTools.TeamCreateTool(workDir)
+                .execute(args("{\"team\":\"alpha\",\"members\":[\"lead\",\"dev1\"]}")).ok);
+        TeamMailbox mailbox = new TeamMailbox(TeamTools.teamsRoot(workDir), "alpha");
+        TeamTools.SendMessageTool send = new TeamTools.SendMessageTool(workDir);
+        ToolResult spoofed = send.execute(args("{\"team\":\"alpha\",\"from\":\"dev1\",\"to\":\"lead\",\"text\":\"冒名\"}"));
+        assertFalse(spoofed.ok);
+        assertTrue(spoofed.output, spoofed.output.contains("lead"));
+        assertTrue(mailbox.inboxSnapshot("lead").isEmpty());
+        assertTrue(send.execute(args("{\"team\":\"alpha\",\"to\":\"dev1\",\"text\":\"省略 from\"}")).ok);
+        assertEquals("lead", mailbox.inboxSnapshot("dev1").get(0).from);
+        assertTrue(send.execute(args("{\"team\":\"alpha\",\"from\":\"LEAD\",\"to\":\"dev1\",\"text\":\"大小写\"}")).ok);
+        assertEquals("lead", mailbox.inboxSnapshot("dev1").get(1).from);
+        assertFalse("from 不再是必填", send.schema().getAsJsonArray("required").toString().contains("from"));
+    }
 }

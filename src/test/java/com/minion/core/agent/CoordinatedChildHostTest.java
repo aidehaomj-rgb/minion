@@ -241,4 +241,32 @@ public class CoordinatedChildHostTest {
             release.countDown();job.get(10,TimeUnit.SECONDS);assertEquals(1,parent.requests.size());assertEquals("paused_budget",loop.session().taskState.executionPhase());
         }finally{release.countDown();worker.shutdownNow();}
     }
+    /** 2026-12-03：指令修订后旧子任务的回执不再从模型视野消失——退役旧协调时把已返回 / 已结束的记录压成一条控制通知排空进历史；
+     *  没有可交代的记录（都还在排队 / 运行）就不发。 */
+    @Test public void retiredCoordinationLeavesOldReceiptsInTheModelView()throws Exception{
+        Path root=tmp.newFolder("retired").toPath();create(root);
+        rootedFactory(r->writer(r.resolve("a.txt")));
+        assertTrue(submit(task("a","a.txt")).ok);
+        await("a","returned_needs_review");
+        loop.session().taskState.addGuidance("补充：改成同时输出 b.txt");
+        java.lang.reflect.Method retire=AgentLoop.class.getDeclaredMethod("retireOutdatedCoordination");retire.setAccessible(true);
+        java.lang.reflect.Field field=AgentLoop.class.getDeclaredField("pendingControlNotices");field.setAccessible(true);
+        @SuppressWarnings("unchecked") java.util.concurrent.ConcurrentLinkedQueue<Message> notices=(java.util.concurrent.ConcurrentLinkedQueue<Message>)field.get(loop);
+        notices.clear();
+        retire.invoke(loop);
+        Message notice=null;for(Message m:notices)if(m.content!=null&&m.content.startsWith("[旧分工回执"))notice=m;
+        assertNotNull("修订后旧回执要以控制通知进历史，实际: "+notices,notice);
+        assertTrue(notice.content,notice.content.contains("a [returned_needs_review] attempt 1"));
+        assertTrue(notice.content,notice.content.contains("不要重复做"));
+
+        // 都在排队、没有结果：退役时不发空通知
+        Path quiet=tmp.newFolder("retired-quiet").toPath();create(quiet);
+        final java.util.concurrent.CountDownLatch release=new java.util.concurrent.CountDownLatch(1);
+        rootedFactory(r->{try{release.await(10,TimeUnit.SECONDS);}catch(InterruptedException ignored){}return writer(r.resolve("a.txt"));});
+        assertTrue(submit(task("q","a.txt")).ok);
+        loop.session().taskState.addGuidance("补充：再想想");
+        notices.clear();retire.invoke(loop);
+        for(Message m:notices)assertFalse("没有已结束记录不该发通知: "+m.content,m.content.startsWith("[旧分工回执"));
+        release.countDown();
+    }
 }

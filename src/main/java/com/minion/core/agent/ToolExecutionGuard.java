@@ -12,8 +12,11 @@ import java.util.concurrent.locks.*;
 public final class ToolExecutionGuard {
     // Unknown code can touch shared directories outside its project. Known resources
     // share the read gate and take ordered PathLocks; unknown scopes take the write gate.
-    private static final java.util.concurrent.ConcurrentHashMap<String,ReentrantReadWriteLock> FILE_LOCKS=
-            new java.util.concurrent.ConcurrentHashMap<String,ReentrantReadWriteLock>();
+    // 2026-12-03：按仓库根 striped（与 PathLocks 同口径）——以前每个新根（每个子任务 / worktree）都新增一把永不释放的
+    // ReentrantReadWriteLock，常驻进程里只增不减；同一根永远落在同一条带上，正确性不变，代价是极少数不同根伪冲突。
+    private static final int FILE_LOCK_STRIPES = 64;
+    private static final ReentrantReadWriteLock[] FILE_LOCKS = new ReentrantReadWriteLock[FILE_LOCK_STRIPES];
+    static { for (int i = 0; i < FILE_LOCK_STRIPES; i++) FILE_LOCKS[i] = new ReentrantReadWriteLock(true); }
     private static final ReentrantLock BROWSER_LOCK=new ReentrantLock(true);
     private static ReentrantReadWriteLock fileLock(Path root){
         Path base=root==null?Paths.get("."):root.toAbsolutePath().normalize();
@@ -21,9 +24,7 @@ public final class ToolExecutionGuard {
         String key=base.toString();
         if(System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win"))
             key=key.toLowerCase(Locale.ROOT);
-        ReentrantReadWriteLock created=new ReentrantReadWriteLock(true);
-        ReentrantReadWriteLock prior=FILE_LOCKS.putIfAbsent(key,created);
-        return prior==null?created:prior;
+        return FILE_LOCKS[(key.hashCode() & 0x7fffffff) % FILE_LOCK_STRIPES];
     }
     public static Lock exclusiveWorkspaceLock(Path root){return fileLock(root).writeLock();}
     /** Compatibility for callers that intentionally need the legacy process-wide bucket. */
@@ -77,6 +78,15 @@ public final class ToolExecutionGuard {
     }
     private final Map<String,String> observed=new HashMap<String,String>();
     public ToolExecutionGuard(Workspace workspace,boolean child) { this.workspace=workspace; this.child=child; }
+    /** 子 Agent 只读工具等主目录读锁的上限（毫秒；agent.child.readLockWaitMs，默认 2000；<0 = 一直等）。
+     *  主 Agent 跑长命令期间握着主目录写锁，非隔离 explore 子任务的 Read/Grep 会一直排队（2026-12-03）：
+     *  超时后不再等、直接读——读到的可能正在被写，子 Agent 自己的“读后已变”校验仍管后续写入 */
+    private volatile long readLockWaitMillis = -1;
+    public void readLockWaitMillis(long millis) { readLockWaitMillis = millis; }
+    public long readLockWaitMillis() { return readLockWaitMillis; }
+    /** 诊断：因超时而跳过读锁的次数 */
+    private final AtomicLong readLockSkipped = new AtomicLong();
+    public long readLockSkippedCount() { return readLockSkipped.get(); }
     private ReentrantReadWriteLock fileLock(){
         return fileLock(Paths.get(workspace.workDir()));
     }
@@ -280,7 +290,14 @@ public final class ToolExecutionGuard {
                     browserAcquired=BROWSER_LOCK.tryLock(2,TimeUnit.SECONDS);
                     if(!browserAcquired)return ToolResult.errorWithoutSideEffects("浏览器正在被另一会话使用；本次未执行，请稍后重试或先停止占用浏览器的会话");
                 }
-                if(held!=null){held.lockInterruptibly();gateAcquired=true;}
+                if(held!=null){
+                    if(child&&readLockWaitMillis>=0&&held==fileLock.readLock()){
+                        // 子 Agent 的只读工具：主 Agent 跑长命令（握写锁）时最多等 readLockWaitMillis，之后直接读
+                        gateAcquired=held.tryLock(readLockWaitMillis,TimeUnit.MILLISECONDS);
+                        if(!gateAcquired){held=null;readLockSkipped.incrementAndGet();
+                            com.minion.core.diagnostics.DiagnosticLog.info("guard","子Agent只读工具等主目录读锁 "+readLockWaitMillis+"ms 超时，不再排队直接读");}
+                    } else {held.lockInterruptibly();gateAcquired=true;}
+                }
                 // Stripe order avoids AB/BA deadlocks, including hash collisions and aliases.
                 for(ReentrantLock resourceLock:PathLocks.forPaths(resources.paths)){
                     resourceLock.lockInterruptibly();acquired.add(resourceLock);

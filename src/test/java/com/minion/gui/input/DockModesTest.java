@@ -8,15 +8,18 @@ import static org.junit.Assert.*;
 /** 输入舱底部：只读状态「规划中」的文字规则与输入舱宽度规则，纯函数。
  *  权限级别与当前模型由输入框下方的权限下拉、模型下拉一直显示（2026-11-28 用户更正：只去掉三段式胶囊），这里不重复。 */
 public class DockModesTest {
-    @Test public void theStatusOnlyNamesAnArmedPlan() {
+    @Test public void theStatusNamesEveryArmedModeExceptNormal() {
         assertNull("普通模式：不显示", DockModes.statusText(false, null));
+        assertNull(DockModes.statusText(false, ExecutionMode.NORMAL));
         assertEquals("规划中", DockModes.statusText(false, ExecutionMode.PLAN));
-        for (ExecutionMode mode : new ExecutionMode[]{ExecutionMode.NORMAL, ExecutionMode.GOAL, ExecutionMode.REVIEW})
-            assertNull(mode + " 不是规划：不显示", DockModes.statusText(false, mode));
+        // 2026-12-03（用户定）：/goal、/review 武装后同样显示状态
+        assertEquals("目标推进中", DockModes.statusText(false, ExecutionMode.GOAL));
+        assertEquals("审查中", DockModes.statusText(false, ExecutionMode.REVIEW));
     }
 
-    @Test public void anArmedPlanIsNotShownWhileATaskIsRunning() {
-        assertNull("武装的规划已被运行中的这条任务用掉", DockModes.statusText(true, ExecutionMode.PLAN));
+    @Test public void anArmedModeIsNotShownWhileATaskIsRunning() {
+        for (ExecutionMode mode : ExecutionMode.values())
+            assertNull("武装的 " + mode + " 已被运行中的这条任务用掉", DockModes.statusText(true, mode));
         assertNull(DockModes.statusText(true, null));
     }
 

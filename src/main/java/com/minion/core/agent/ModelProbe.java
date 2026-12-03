@@ -12,7 +12,10 @@ import javax.imageio.ImageIO;
 
 /** 仅用户显式触发的合成探测；不发项目文件、不自动重配上下文。 */
 public final class ModelProbe {
-    public static String fingerprint(ModelConfig m){return StopGate.digest(m.url+"\n"+StopGate.digest(String.valueOf(m.apiKey))+"\n"+m.modelName+"\n"+m.provider+"\n"+m.sessionId+"\n"+m.thinking+"\n"+m.reasoningEffort+"\n"+m.maxOutputTokens+"\n"+m.maxContextTokens+"\n"+m.compressThreshold+"\n"+m.stableContextTokens+"\n"+m.keepRecentMessages);}
+    /** 模型配置指纹：能力探测结果与计划任务都按它判“配置变没变”。只含决定请求本身的字段；
+     *  自动压缩点 / 比例 / 保留条数不进指纹——它们只改压缩时机，改了不该把已排期的任务标成“模型配置已改变”而暂停（2026-12-03）。
+     *  代价：升级到 2.4.20 后旧指纹全部失配一次，已排期任务会暂停一次、能力报告需重测一次。 */
+    public static String fingerprint(ModelConfig m){return StopGate.digest(m.url+"\n"+StopGate.digest(String.valueOf(m.apiKey))+"\n"+m.modelName+"\n"+m.provider+"\n"+m.sessionId+"\n"+m.thinking+"\n"+m.reasoningEffort+"\n"+m.maxOutputTokens+"\n"+m.maxContextTokens);}
     public static final class Response {
         public String text="",finish;
         public java.util.List<ToolCall> calls=new ArrayList<ToolCall>();

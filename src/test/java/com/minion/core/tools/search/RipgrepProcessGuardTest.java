@@ -59,6 +59,23 @@ public class RipgrepProcessGuardTest {
         }
     }
 
+    /** 2026-12-03 补回归：项目搜索连续输入时新搜索替换旧搜索——被替换的守卫要立刻关掉它的进程（竞态：
+     *  以前 getAndSet 与 close 之间有窗口，旧 rg 可能留到超时），最新那次照常跑到自己 close */
+    @Test
+    public void replacedGuardIsClosedWhileTheLatestKeepsRunning() throws Exception {
+        RipgrepSidecar.Guard first = start(30_000L);
+        RipgrepSidecar.Guard second = start(30_000L);
+        java.util.concurrent.atomic.AtomicReference<RipgrepSidecar.Guard> current =
+                new java.util.concurrent.atomic.AtomicReference<RipgrepSidecar.Guard>(first);
+        RipgrepSidecar.Guard replaced = current.getAndSet(second);   // ProjectSearchDialog 的替换序列
+        if (replaced != null && replaced != second) replaced.close();
+        assertTrue("被替换的守卫关闭后旧进程必须终止", waitFor(() -> !first.process().isAlive(), 5_000L));
+        assertTrue("最新那次不受影响", second.process().isAlive());
+        assertTrue(current.get() == second);
+        second.close();
+        assertTrue(waitFor(() -> !second.process().isAlive(), 5_000L));
+    }
+
     private static RipgrepSidecar.Guard start(long timeoutMs) throws Exception {
         boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
         Path java = Paths.get(System.getProperty("java.home"), "bin",

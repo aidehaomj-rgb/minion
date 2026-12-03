@@ -55,4 +55,26 @@ public class ChildTaskIsolationFTest {
         try{service.remove("committed");fail();}catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("HEAD"));}
         service.remove("committed",true);assertFalse(Files.exists(Paths.get(committed.worktree)));
     }
+    /** 2026-12-03：创建失败（建不了目录 / git 报错 / 超时）不再留下停在 creating 的登记；半成品当场清理，remove 可直接收口 */
+    @Test public void creationFailureLeavesNoStuckRecordOrHalfMadeWorktree()throws Exception{
+        Path root=FGitFixture.create();FGitFixture.write(root.resolve(".minion/git-worktrees"),"not a directory");   // 让 worktree 目录建不出来
+        ChildTaskIsolation service=new ChildTaskIsolation(root);
+        try{service.create("task","step","stuck",Collections.singletonList("a.txt"));fail();}catch(java.io.IOException expected){}
+        assertEquals("以前停在 creating，永远清不掉", "creation_failed",service.load("stuck").status);
+        assertTrue(service.load("stuck").error,service.load("stuck").error.contains("已清理"));
+        service.remove("stuck");assertEquals("removed",service.load("stuck").status);
+    }
+    /** creating 只应持续一次 create 调用：登记停滞十分钟以上即视为创建它的进程已不在，remove 清掉半成品；新鲜的 creating 仍拒绝 */
+    @Test public void staleCreatingRecordIsCleanedUpAfterTenMinutes()throws Exception{
+        Path root=FGitFixture.create();ChildTaskIsolation service=new ChildTaskIsolation(root);
+        ChildTaskIsolation.Record r=service.create("task","step","crashed",Collections.singletonList("a.txt"));
+        Path recordFile=root.resolve(".minion/git-worktree-records/crashed.json");
+        String json=new String(Files.readAllBytes(recordFile),java.nio.charset.StandardCharsets.UTF_8).replace("\"ready\"","\"creating\"");
+        Files.write(recordFile,json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        try{service.remove("crashed");fail();}catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("正在创建中"));}
+        Files.setLastModifiedTime(recordFile,java.nio.file.attribute.FileTime.from(java.time.Instant.now().minus(java.time.Duration.ofMinutes(11))));
+        service.remove("crashed");
+        assertEquals("removed",service.load("crashed").status);assertTrue(service.load("crashed").error,service.load("crashed").error.contains("半成品已清理"));
+        assertFalse(Files.exists(Paths.get(r.worktree)));
+    }
 }

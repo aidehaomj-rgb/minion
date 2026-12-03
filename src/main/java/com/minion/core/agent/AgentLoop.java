@@ -48,6 +48,12 @@ public class AgentLoop {
     /** 子 Agent 连续空转（只有思考 / 工具调用被截断）多少轮后以 output_limit 结束；agent.child.maxEmptyRounds，夹 1..6 */
     private volatile int childMaxEmptyRounds=2;
     public void setChildMaxEmptyRounds(int rounds){childMaxEmptyRounds=Math.max(1,Math.min(6,rounds));}
+    /** 单个子任务一次运行的 token 上限（agent.child.maxTokensPerRun，默认 0 = 不限制）；热修设计 §3.6 */
+    public volatile long childMaxTokensPerRun=0;
+    /** 按端点共用限流准入（agent.admission.enabled，默认开）：并行子 Agent 与主 Agent 某一路撞 429/529 后其余路排队等 */
+    public volatile boolean admissionEnabled=true;
+    /** 子 Agent 只读工具等主目录读锁的上限（agent.child.readLockWaitMs，默认 2000；≤0 = 一直等） */
+    public volatile long childReadLockWaitMs=2000;
     private volatile boolean episodeMemoryEnabled=true;
     public void setEpisodeMemoryEnabled(boolean enabled){episodeMemoryEnabled=enabled;}
     /** 两次有明确执行计划但无动作后升级协议，不能靠反复“继续”耗尽上下文。 */
@@ -1298,6 +1304,18 @@ public class AgentLoop {
                 // 传用户填的原始值（0 = 留空）：传已代入默认的 150K 会被子 Agent 当成显式的自动压缩点
                 contextManager==null?0:contextManager.configuredStableContextTokens(),registry,workspace,false);
     }
+    /** 子 Agent 从记录恢复时，原隔离目录若是 worktree，校验它仍是登记里那个 worktree；返回 null = 可以续接 */
+    private String worktreeResumeProblem(java.nio.file.Path dir){
+        java.nio.file.Path worktrees=java.nio.file.Paths.get(workspace.workDir(),".minion","git-worktrees").toAbsolutePath().normalize();
+        java.nio.file.Path normalized=dir.toAbsolutePath().normalize();
+        if(!normalized.startsWith(worktrees)||normalized.equals(worktrees)||normalized.getFileName()==null)return null;   // 不是 worktree：按原逻辑
+        try{
+            ChildTaskIsolation.Record record=new ChildTaskIsolation(java.nio.file.Paths.get(workspace.workDir())).load(normalized.getFileName().toString());
+            if("removed".equals(record.status))return "已被移除";
+            if(record.gitMarkerHash==null||!record.gitMarkerHash.equals(FileEvidence.digest(normalized.resolve(".git"))))return "身份已变化（不是登记里那个 worktree）";
+            return null;
+        }catch(Exception missing){return "的登记不存在或已损坏（"+missing.getMessage()+"）";}
+    }
     private String executeChild(TaskState.Child child,boolean resume) {
         return executeChild(child,resume,null,null,null,child.model);
     }
@@ -1343,11 +1361,17 @@ public class AgentLoop {
             sub.roundLimit=childRoundLimit;
             sub.retryPolicy=retryPolicy;
             sub.maxEmptyRounds=childMaxEmptyRounds;
+            sub.maxTokensPerRun=childMaxTokensPerRun;
+            sub.admission=admissionEnabled?admission():null;   // 与主 Agent 同端点共用的限流准入
+            sub.readLockWaitMs=childReadLockWaitMs;
             // §1.4 长度升档与主循环同口径：子 Agent 没有它时，思考稍长的回合只能在 8192 的上限上反复空转
             if(llmAutoContinue)sub.setLengthEscalation(runtime.outputReserveTokens,llmDefaultMaxTokensCap,llmEscalatedMaxTokens);
             sub.setExecutionTimeoutMillis(timeoutMillis);
             if(child.isolatedOutput){java.nio.file.Path dir=java.nio.file.Paths.get(child.outputDir);
                 if(!com.minion.core.tools.PathsGuard.inside(workspace.workDir(),dir))throw new IllegalArgumentException("子Agent隔离目录越界");
+                // 2026-12-03：从记录恢复时不再盲目按原目录续接——原目录若是已被清掉 / 已变化的 worktree，续接会把文件写进一个新建的空目录
+                if(resume){String problem=worktreeResumeProblem(dir);if(problem!=null)return "子Agent原执行的 worktree "+problem
+                        +"，不能按原目录续接；请核对记录后重试（重试会新建 worktree）";}
                 java.nio.file.Files.createDirectories(dir);}
             sub.setContextWindow(runtime.maxContext,runtime.threshold,runtime.outputReserveTokens,runtime.stableContextTokens);
             AgentToolPolicy childPolicy=new AgentToolPolicy("explore".equals(child.mode)||"plan".equals(child.mode),child.allowedTools,authorizer!=null?runtime.workspace.workDir():child.isolatedOutput?child.outputDir:null,worktreeCommands);
@@ -3911,13 +3935,33 @@ public class AgentLoop {
             public void onError(LlmException error){steeringFeedback(delivery,false);downstream.onError(error);}
         };
         try {
+        ModelRequestAdmission gate = admissionEnabled ? admission() : null;
+        if (gate != null) gate.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS);   // 某一路撞限流后端点关闭期间排队
+        try {
         if (forAction && !schemas.isEmpty()) {
             ui.onWarning("模型连续只返回执行计划，正在切换工具动作恢复；工具仍按原权限确认执行");
             DiagnosticLog.info("agent-continue", "reason=action_protocol_recovery");
             llm.streamChatForAction(request, schemas, handler);
         } else if (withoutThinking) llm.streamChatWithoutThinking(request, schemas, handler);
         else llm.streamChat(request, schemas, handler);
+        } catch (LlmException rateLimited) {
+            // 限流/过载：把端点关一会儿，并行的子 Agent 与其它会话请求排队等，不再各自撞端点
+            if (gate != null && ModelRequestAdmission.isRateLimit(rateLimited))
+                gate.noteRateLimited(rateLimited.retryAfterMs, retryPolicy.delayMs(1), rateLimited.httpCode > 0 ? String.valueOf(rateLimited.httpCode) : "overloaded");
+            throw rateLimited;
+        }
         } finally {steeringFeedback(delivery,false);}
+    }
+
+    /** 按模型 URL 共用的限流准入（同端点的会话与子 Agent 共用一个） */
+    private volatile ModelRequestAdmission admission;
+    private ModelRequestAdmission admission(){
+        ModelRequestAdmission gate=admission;
+        if(gate==null)synchronized(this){
+            if(admission==null)admission=ModelRequestAdmission.forEndpoint(session.runtimeModelConfig==null?null:session.runtimeModelConfig.url);
+            gate=admission;
+        }
+        return gate;
     }
 
     private void steeringFeedback(SteeringTracker.Request request,boolean feedback) {
@@ -4526,7 +4570,11 @@ public class AgentLoop {
     }
     private synchronized void retireOutdatedCoordination(){
         ChildTaskHost host=childHost;if(host!=null&&!host.matches()){
+            // 2026-12-03：修订一变旧回执就从模型视野消失（记录按修订分文件、旧修订已结束的子任务从任务状态里过滤），
+            // 主 Agent 可能重复做已做过的事——退役前把已返回 / 已结束的记录压成一条控制通知排空进历史
+            String receipts=host.retiredReceiptsNote(session.taskState.revision());
             host.cancelAll("最新用户指令已修订，旧分工停止；保留回执，不自动重派");host.close();retiredChildHosts.add(host);childHost=null;
+            if(receipts!=null)pendingControlNotices.add(Message.taskControl(receipts));
         }
         retiredChildHosts.removeIf(h->!h.mutationsPending());
         // §8.1 同理：指令修订后旧修订派发的后台子Agent停止（保留回执，不自动重派）

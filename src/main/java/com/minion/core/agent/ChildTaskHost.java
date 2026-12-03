@@ -288,10 +288,43 @@ public final class ChildTaskHost implements AutoCloseable {
             // 合并已联合验证：这个 worktree 的使命结束，顺手清掉（Claude Code 的子 Agent 结束时同样 cleanupWorktreeIfNeeded）；
             // 清不掉（有改动 / 被占用）就留着，不影响已验证的状态
             if(r.childId!=null)try{new ChildTaskIsolation(root).remove("child-"+r.childId);}catch(Exception keep){/* 保留给用户 */}
+            // 重试过的分工：之前各次尝试的 worktree 也一并清（干净的才清；有改动 / 仍占用的留给用户）——
+            // 以前重试总是新建 worktree，旧的只有 dismiss 才清，重试后合并成功的那条会一直留着（2026-12-03）
+            if(r.previousAttempts!=null)for(ChildTaskCoordinator.Attempt prior:r.previousAttempts)
+                if(prior.isolation!=null)try{new ChildTaskIsolation(root).remove(prior.isolation.name);}catch(Exception keep){/* dirty / 仍占用：保留 */}
         }
     }
     public void cancelAll(String reason){try{coordinator.cancelAll(reason);}catch(Exception ignored){}sync();}
     @Override public void close(){closed=true;coordinator.close();sync();}
+    /**
+     * 修订退役时留给主 Agent 的旧回执（2026-12-03）：修订一变，协调记录按修订分文件、旧修订已结束的子任务又从任务状态里过滤掉，
+     * 旧回执就从模型视野里消失，主 Agent 可能重复做已经做过的事。这里把已返回 / 已失败 / 已合并的记录各压成一行，
+     * 由 AgentLoop 在退役时作为控制通知排空进历史。没有可交代的记录返回 null。
+     */
+    String retiredReceiptsNote(long currentRevision){
+        List<ChildTaskCoordinator.Record> records=coordinator.snapshot().records;
+        StringBuilder out=new StringBuilder();int lines=0,omitted=0;
+        for(ChildTaskCoordinator.Record r:records){
+            boolean terminal=Arrays.asList("returned_needs_review","reviewed","merged_needs_validation","validated","validation_failed",
+                    "failed","timed_out","interrupted_needs_review","cancelled","failed_needs_review").contains(r.status==null?"":r.status);
+            boolean hasOutcome=r.outcome!=null&&r.outcome.summary!=null&&!r.outcome.summary.trim().isEmpty();
+            if(!terminal&&!hasOutcome)continue;
+            if(lines>=8){omitted++;continue;}
+            StringBuilder line=new StringBuilder("- ").append(r.assignment.stepId).append(" [").append(r.status).append("] attempt ").append(r.attempt);
+            if(hasOutcome)line.append("：").append(clip(r.outcome.summary,400));
+            if(r.error!=null)line.append("；错误: ").append(clip(r.error,200));
+            if(r.outcome!=null&&r.outcome.evidencePaths!=null&&!r.outcome.evidencePaths.isEmpty()){
+                line.append("；证据: ");int n=0;for(String p:r.outcome.evidencePaths){if(n++>=4){line.append("…");break;}if(n>1)line.append(", ");line.append(p);}
+            }
+            out.append('\n').append(line);lines++;
+        }
+        if(lines==0)return null;
+        String head="[旧分工回执·修订 "+revision+"→"+currentRevision+"] 用户指令已修订，旧分工已停止、不自动重派。"
+                +"以下是旧修订下已返回或已结束的子任务结果：已完成证据仍可核对，与最新指令冲突的要求和计划不得生成当前待办，"
+                +"已做过的事不要重复做；完整记录在 .minion/child-coordination 下修订 "+revision+" 的文件里。";
+        if(omitted>0)out.append('\n').append("（另有 ").append(omitted).append(" 条未列出，见完整记录）");
+        return head+out;
+    }
     private static String text(JsonObject o,String k){return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():"";}
     private static int number(JsonObject o,String k,int fallback){return ToolArguments.integer(o,k,fallback);}
     private static List<String> receipts(JsonObject args){List<String> out=new ArrayList<String>();for(String s:text(args,"receiptIds").split("[,;；\\s]+"))if(!s.isEmpty())out.add(s);return out;}

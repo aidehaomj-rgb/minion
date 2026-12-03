@@ -58,10 +58,17 @@ public class ContextManager {
     private volatile int configuredStableContextTokens;
     /** §5.2 公式制阈值（autocompact.formula，默认 false=150K 现状） */
     private volatile boolean autocompactFormula;
-    /** §5.2 熔断：连续自动压缩失败计数（≥AUTO_COMPACT_TRIP_AFTER 停自动；成功清零） */
+    /** §5.2 熔断：连续自动压缩失败计数（≥AUTO_COMPACT_TRIP_AFTER 停自动；成功清零）。
+     *  2026-12-03：熔断不再持续整个会话——切模型（setLlm）复位；熔断后连续 {@link #resetAfterTurns} 次主请求成功也复位
+     *  （限流/超窗这类原因过去之后，自动压缩要能自己回来） */
     private int consecutiveAutoFailures;
     private volatile boolean autoCompressTripped;
     private static final int AUTO_COMPACT_TRIP_AFTER = 3;
+    /** 熔断后连续多少次主请求成功就自动复位（autocompact.resetAfterTurns，默认 5；≤0 = 不自动复位） */
+    private volatile int resetAfterTurns = 5;
+    private int successfulTurnsSinceTripped;
+    /** 自动复位时生成一次提示文案，由压缩决策处取走显示 */
+    private volatile String autoCompressResetNotice;
     private volatile int keepRecent;
     private volatile LlmClient llm;
     /** 压缩期间用户中断：置位后各段递归立即放弃、本次 compress 原样返回；每次 compress 开头复位。
@@ -75,6 +82,8 @@ public class ContextManager {
     /** 最近一次 compress 是否真正尝试过压缩（take>0）：false = 真无可压缩（条数/token 未达），
      *  true = 已尝试但 LLM 调用失败原样返回。供 AgentLoop 区分"暂无可压缩"与"压缩失败"提示 */
     private volatile boolean lastCompressAttempted;
+    /** 最近一次 compress 失败的最后原因是限流/过载（429/529）：这类失败不该计入自动压缩熔断（2026-12-03） */
+    private volatile boolean lastCompressRateLimited;
     private volatile double inputTokenScale = 1.0;
     private volatile int lastObservedRequestTokens;
     private volatile int lastObservedMessageCount;
@@ -106,13 +115,20 @@ public class ContextManager {
         this.keepRecent = keepRecent;
     }
 
-    /** 换 LLM 客户端（模型切换后调用；压缩请求走新客户端） */
+    /** 换 LLM 客户端（模型切换后调用；压缩请求走新客户端）。
+     *  熔断同时复位：连续失败多半是上一个模型/端点限流或窗口太小造成的，换了模型还熔断着没有道理 */
     public void setLlm(LlmClient llm) {
         this.llm = llm; inputTokenScale = 1.0; calibrationSamples = 0; requestSchemaTokens=0;requestFixedOffset=0;
         lastObservedRequestTokens=0;
         lastObservedMessageCount=0;
         calibration="usage校准=unknown（模型已切换）";
+        if(autoCompressTripped){autoCompressTripped=false;consecutiveAutoFailures=0;successfulTurnsSinceTripped=0;
+            calibration+="；自动压缩熔断已随模型切换复位";}
     }
+
+    /** 熔断后连续多少次主请求成功就自动复位（autocompact.resetAfterTurns，默认 5；≤0 = 不自动复位） */
+    public void setAutoCompressResetAfterTurns(int turns) { resetAfterTurns = turns; }
+    public int autoCompressResetAfterTurns() { return resetAfterTurns; }
 
     /** 启用按模型指纹的持久化校准：换指纹时载入先验；同指纹且已有样本时保留会话内学习值。
      *  不修改配置窗口或 150K 压缩目标。 */
@@ -186,6 +202,9 @@ public class ContextManager {
 
     /** 最近一次 compress 是否真正尝试过压缩（供"压缩失败"与"暂无可压缩"文案区分） */
     public boolean lastCompressAttempted() { return lastCompressAttempted; }
+
+    /** 最近一次 compress 的最后一次失败是否为限流/过载（SideQuery 已按主请求同口径退避重试后才放弃） */
+    public boolean lastCompressRateLimited() { return lastCompressRateLimited; }
 
     /** 最近一次 compress 是否因用户中断而整项放弃（原历史未改动） */
     public boolean compressionAborted() { return compressionAborted; }
@@ -264,6 +283,7 @@ public class ContextManager {
         requestOverhead(request,projectedHistory,schemaTokens);
         long local=(long)TokenCounter.estimateMessages(request)+Math.max(0,schemaTokens);
         if(local<=0||actualTokens<=0)return;
+        noteSuccessfulRequest();
         lastObservedRequestTokens=actualTokens;
         lastObservedMessageCount=projectedHistory==null?0:projectedHistory.size();
         inputTokenScale=nextScale((double)actualTokens/local);
@@ -323,12 +343,28 @@ public class ContextManager {
         if (ok) {
             consecutiveAutoFailures = 0;
             autoCompressTripped = false;
+            successfulTurnsSinceTripped = 0;
+            autoCompressResetNotice = null;
             return;
         }
-        if (++consecutiveAutoFailures >= AUTO_COMPACT_TRIP_AFTER) autoCompressTripped = true;
+        if (++consecutiveAutoFailures >= AUTO_COMPACT_TRIP_AFTER) { autoCompressTripped = true; successfulTurnsSinceTripped = 0; }
     }
 
     public boolean autoCompressTripped() { return autoCompressTripped; }
+
+    /** 熔断期间每一次成功的主请求都记一次：连续 resetAfterTurns 次成功说明模型/端点已恢复，自动压缩自己回来 */
+    private void noteSuccessfulRequest() {
+        if (!autoCompressTripped || resetAfterTurns <= 0) return;
+        if (++successfulTurnsSinceTripped < resetAfterTurns) return;
+        autoCompressTripped = false; consecutiveAutoFailures = 0; successfulTurnsSinceTripped = 0;
+        autoCompressResetNotice = "自动压缩熔断已复位（此后连续 " + resetAfterTurns + " 次模型请求成功），"
+                + "上下文再达到自动压缩点时会再次尝试自动压缩";
+    }
+
+    /** 自动复位的一次性提示（取后即清；没有则 null） */
+    public String takeAutoCompressResetNotice() {
+        String notice = autoCompressResetNotice; autoCompressResetNotice = null; return notice;
+    }
 
     /** 设置页预览与运行时使用同一算法。小窗口保持旧版测试/本地模型的行为。 */
     public static int triggerAtTokens(int max, double ratio, int outputTokens) {
@@ -712,6 +748,7 @@ public class ContextManager {
         compressionAborted = false;
         compressionCalls = 0;
         compressionTruncationNote = null;
+        lastCompressRateLimited = false;
         // 超长单链先按消息均分拆成 ≤ SEGMENT_MIN 的子链：否则单链段无法在链边界二分，
         // splitByTokens 会把 mid 钳回 from，产生同参数递归 → 无限递归栈溢出
         List<List<Message>> chains = splitOversizedChains(chunkChains(messages));
@@ -939,11 +976,13 @@ public class ContextManager {
         if (prefix != null) sb.append(prefix).append('\n');
         if (compressionTruncationNote != null) sb.append(compressionTruncationNote);
         sb.append(batch);
-        // §1.6 SideQuery：侧路压缩摘要统一通道（≤2 次重试、限流/过载即弃、失败不中断主循环）。
+        // §1.6 SideQuery：侧路压缩摘要统一通道（≤2 次重试、认证错误即弃、限流/过载在预算内按主请求同口径退避、失败不中断主循环）。
         // 被用户取消的请求不得重试，并要让整次压缩立即放弃：否则按了停止，其余各段的请求照发
         com.minion.core.llm.SideQuery.Outcome outcome = com.minion.core.llm.SideQuery.completeTracked(llm,
                 Collections.singletonList(Message.taskControl(sb.toString())), COMPRESS_SYSTEM, "compact");
         if (outcome.cancelled) compressionAborted = true;
+        if (outcome.rateLimited) lastCompressRateLimited = true;   // 限流导致的失败不计入自动压缩熔断
+        else if (outcome.text != null) lastCompressRateLimited = false;
         compressionCalls++;
         DiagnosticLog.info("compact", "压缩摘要请求 " + compressionCalls + (outcome.text == null ? " 失败" : " 完成"));
         return outcome.text;
