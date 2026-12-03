@@ -164,6 +164,13 @@ public class ReliabilityFeaturesTest {
         OutputMerge merger=new OutputMerge(w,new CheckpointStore(root,root.resolve(".minion/checkpoints/safe-1")));
         OutputMerge.Plan plan=merger.inspect(state.child(child.id),"piece.txt","report.txt");Files.write(root.resolve("report.txt"),"user-edit".getBytes(StandardCharsets.UTF_8));
         try{merger.apply(plan,state);fail();}catch(IOException expected){assertTrue(expected.getMessage().contains("已修改"));}assertEquals("user-edit",new String(Files.readAllBytes(root.resolve("report.txt")),StandardCharsets.UTF_8));
-        OutputMerge.Plan fresh=merger.inspect(state.child(child.id),"piece.txt","report.txt");assertTrue(merger.apply(fresh,state).contains("已合并"));assertEquals("child",new String(Files.readAllBytes(root.resolve("report.txt")),StandardCharsets.UTF_8));
+        // 2026-12-03（开发说明 §5）：非隔离输出没有派发基线，目标已被用户改成不同内容——重新预览也不覆盖，明确冲突
+        OutputMerge.Plan fresh=merger.inspect(state.child(child.id),"piece.txt","report.txt");assertEquals("CONFLICT",fresh.mergeStatus);
+        try{merger.apply(fresh,state);fail("没有基线且目标已变，不得整文件覆盖");}catch(IOException expected){assertTrue(expected.getMessage(),expected.getMessage().contains("冲突"));}
+        assertEquals("user-edit",new String(Files.readAllBytes(root.resolve("report.txt")),StandardCharsets.UTF_8));
+        // 目标原本不存在（或为空）：采用子Agent产物
+        Files.delete(root.resolve("report.txt"));
+        OutputMerge.Plan freshNew=merger.inspect(state.child(child.id),"piece.txt","report.txt");assertEquals("TAKE_THEIRS",freshNew.mergeStatus);
+        assertTrue(merger.apply(freshNew,state).contains("已合并"));assertEquals("child",new String(Files.readAllBytes(root.resolve("report.txt")),StandardCharsets.UTF_8));
     }
 }

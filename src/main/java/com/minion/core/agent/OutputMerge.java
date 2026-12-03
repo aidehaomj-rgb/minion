@@ -18,10 +18,14 @@ public final class OutputMerge {
         public String sourceHash,targetHash;
         public long sourceSize;
         public String preview;
+        /** 三方合并判定（2026-12-03）：NO_CHANGE / TAKE_THEIRS / KEEP_OURS / MERGED / CONFLICT / BINARY_CONFLICT */
+        public String mergeStatus;
+        /** 写入目标后的预期哈希（MERGED / TAKE_THEIRS 时非空；冲突时为 null） */
+        public String mergeHash;
     }
     private static final class Issued {
         Path root,outputRoot,source,target,outputIdentity,sourceIdentity,targetIdentity;
-        String taskId,childId,sourceHash,targetHash,preview;
+        String taskId,childId,sourceHash,targetHash,preview,mergeStatus,mergeHash;
         long sourceSize;
         ChildTaskIsolation.Record isolation;
         boolean consumed;
@@ -30,6 +34,8 @@ public final class OutputMerge {
     private static final Map<Plan,Issued> ISSUED=Collections.synchronizedMap(new WeakHashMap<Plan,Issued>());
     public static final class AppliedFile {
         public String source,target,sourceHash,beforeHash,afterHash,backupId,status;
+        /** 三方合并判定（TAKE_THEIRS / MERGED…），审计用 */
+        public String mergeStatus;
         public long appliedAt;
     }
     public static final class MergeRecord {
@@ -56,13 +62,29 @@ public final class OutputMerge {
         Path source=relative(outputRoot,relativeSource),target=relative(root,relativeTarget);checkPaths(root,outputRoot,source,target);
         if(Files.size(source)>CheckpointStore.MAX_SNAPSHOT_BYTES||(Files.exists(target)&&Files.size(target)>CheckpointStore.MAX_SNAPSHOT_BYTES))throw new IOException("合并文件超过50MB检查点上限");
         Plan p=new Plan();p.taskId=child.taskId;p.childId=child.id;p.source=source;p.target=target;p.sourceSize=Files.size(source);p.sourceHash=FileEvidence.digest(source);p.targetHash=FileEvidence.digest(target);
-        if(isolation!=null){if(!Objects.equals(isolation.taskId,child.taskId)||!PathIdentity.same(Paths.get(isolation.worktree),outputRoot))throw new IOException("代码隔离不属于本任务/输出目录");String baseline=new ChildTaskIsolation(root).expectedTargetHash(isolation,root.relativize(target).toString());if(!baseline.equals(p.targetHash))throw new IOException("代码目标偏离派发基线");}
-        StringBuilder b=new StringBuilder("源: ").append(source).append("\n目标: ").append(target).append("\n源SHA256: ").append(p.sourceHash).append("\n目标SHA256: ").append(p.targetHash).append("\n字节: ").append(p.sourceSize);
-        if(p.sourceSize<50000&&(!Files.exists(target)||Files.size(target)<50000)){
-            String a=new String(Files.readAllBytes(source),StandardCharsets.UTF_8),old=Files.exists(target)?new String(Files.readAllBytes(target),StandardCharsets.UTF_8):"";
-            if(a.indexOf('\0')<0&&old.indexOf('\0')<0)b.append("\n--- 目标预览 ---\n").append(old.substring(0,Math.min(old.length(),6000))).append("\n+++ 子Agent产物预览 +++\n").append(a.substring(0,Math.min(a.length(),6000)));
-        }p.preview=b.append("\n合并后仍需主任务联合验证回执").toString();
+        ChildTaskIsolation isolationService=null;
+        if(isolation!=null){if(!Objects.equals(isolation.taskId,child.taskId)||!PathIdentity.same(Paths.get(isolation.worktree),outputRoot))throw new IOException("代码隔离不属于本任务/输出目录");
+            // 2026-12-03（开发说明 §5）：不再要求目标等于派发基线——主目录在派发后被改过的情况由三方合并处理；HEAD 基线变化仍拒绝
+            isolationService=new ChildTaskIsolation(root);isolationService.assertDispatchHead(isolation,root.relativize(target).toString());}
+        // 三方合并：base = 派发时目标（worktree 的派发提交；非隔离输出没有基线）、ours = 主目录当前、theirs = 子Agent产物
+        byte[] base=isolationService==null?null:isolationService.baseContent(isolation,root.relativize(target).toString());
+        ThreeWayMerge.Result merge=ThreeWayMerge.merge(base,Files.exists(target)?Files.readAllBytes(target):new byte[0],Files.readAllBytes(source));
+        StringBuilder b=new StringBuilder("源: ").append(source).append("\n目标: ").append(target).append("\n源SHA256: ").append(p.sourceHash).append("\n目标SHA256: ").append(p.targetHash).append("\n字节: ").append(p.sourceSize)
+                .append("\n合并判定: ").append(merge.status.name()).append(" — ").append(merge.summary);
+        if(merge.status==ThreeWayMerge.Status.CONFLICT||merge.status==ThreeWayMerge.Status.BINARY_CONFLICT){
+            if(merge.charset!=null){String preview=new String(merge.merged,merge.charset);b.append("\n--- 冲突预览（不会写入目标）---\n").append(preview.substring(0,Math.min(preview.length(),6000)));}
+            p.mergeStatus=merge.status.name();p.mergeHash=null;
+        } else if(merge.status==ThreeWayMerge.Status.MERGED||merge.status==ThreeWayMerge.Status.TAKE_THEIRS){
+            p.mergeStatus=merge.status.name();p.mergeHash=hash(merge.merged);
+            if(merge.status==ThreeWayMerge.Status.MERGED&&merge.charset!=null){String preview=new String(merge.merged,merge.charset);b.append("\n--- 合并结果预览 ---\n").append(preview.substring(0,Math.min(preview.length(),6000)));}
+            if(merge.status==ThreeWayMerge.Status.TAKE_THEIRS&&p.sourceSize<50000&&(!Files.exists(target)||Files.size(target)<50000)){
+                String a=new String(Files.readAllBytes(source),StandardCharsets.UTF_8),old=Files.exists(target)?new String(Files.readAllBytes(target),StandardCharsets.UTF_8):"";
+                if(a.indexOf('\0')<0&&old.indexOf('\0')<0)b.append("\n--- 目标预览 ---\n").append(old.substring(0,Math.min(old.length(),6000))).append("\n+++ 子Agent产物预览 +++\n").append(a.substring(0,Math.min(a.length(),6000)));
+            }
+        } else p.mergeStatus=merge.status.name();
+        p.preview=b.append("\n合并后仍需主任务联合验证回执").toString();
         Issued i=new Issued();i.root=root;i.outputRoot=outputRoot;i.source=source;i.target=target;i.taskId=p.taskId;i.childId=p.childId;i.sourceHash=p.sourceHash;i.targetHash=p.targetHash;i.sourceSize=p.sourceSize;i.preview=p.preview;
+        i.mergeStatus=p.mergeStatus;i.mergeHash=p.mergeHash;
         i.outputIdentity=realIdentity(outputRoot);i.sourceIdentity=realIdentity(source);i.targetIdentity=realIdentity(target);
         if(isolation!=null)i.isolation=gson.fromJson(gson.toJson(isolation),ChildTaskIsolation.Record.class);ISSUED.put(p,i);return p;
     }
@@ -77,18 +99,31 @@ public final class OutputMerge {
                 if(current==null||!Objects.equals(state.id,issued.taskId)||!Objects.equals(current.taskId,issued.taskId)||!reviewed(current.status)||!current.isolatedOutput||!PathIdentity.same(Paths.get(current.outputDir),issued.outputRoot))throw new IOException("子任务状态/输出根已变，合并预览失效");
                 if(!Paths.get(workspace.workDir()).toRealPath().equals(issued.root))throw new IOException("工作区已变化");checkPaths(issued.root,issued.outputRoot,issued.source,issued.target);
                 if(!issued.outputIdentity.equals(realIdentity(issued.outputRoot))||!issued.sourceIdentity.equals(realIdentity(issued.source))||!issued.targetIdentity.equals(realIdentity(issued.target)))throw new IOException("合并目录/文件真实路径身份变化，禁止覆盖");
-                if(issued.isolation!=null)new ChildTaskIsolation(issued.root).expectedTargetHash(issued.isolation,issued.root.relativize(issued.target).toString());
+                ChildTaskIsolation isolationService=null;
+                if(issued.isolation!=null){isolationService=new ChildTaskIsolation(issued.root);isolationService.assertDispatchHead(issued.isolation,issued.root.relativize(issued.target).toString());}
                 if(!issued.sourceHash.equals(FileEvidence.digest(issued.source))||!issued.targetHash.equals(FileEvidence.digest(issued.target)))throw new IOException("源或目标已修改，必须重新预览，不能覆盖");
-                byte[] bytes=Files.readAllBytes(issued.source);if(bytes.length!=issued.sourceSize||!issued.sourceHash.equals(hash(bytes)))throw new IOException("源在读取期间变化，未合并");
+                byte[] source=Files.readAllBytes(issued.source);if(source.length!=issued.sourceSize||!issued.sourceHash.equals(hash(source)))throw new IOException("源在读取期间变化，未合并");
                 MergeRecord record=loadRecord(state.id,current.id);if(!record.files.isEmpty()&&!"merged_needs_validation".equals(record.status))throw new IOException("已有合并状态不明/已关闭，不得继续合并");for(AppliedFile old:record.files)if(old.target.equals(issued.target.toString()))throw new IOException("同一子任务已提交过此目标；禁止重复输出，需重新核对分工");
+                byte[] ours=Files.exists(issued.target)?Files.readAllBytes(issued.target):new byte[0];
+                if(!issued.targetHash.equals(FileEvidence.digest(issued.target)))throw new IOException("目标在读取期间变化，未合并");
+                // 三方合并（2026-12-03）：禁止只拿子输出全文覆盖目标。按预览时同一套规则重算，结果须与预览一致
+                byte[] base=isolationService==null?null:isolationService.baseContent(issued.isolation,issued.root.relativize(issued.target).toString());
+                ThreeWayMerge.Result merge=ThreeWayMerge.merge(base,ours,source);
+                if(!merge.status.name().equals(issued.mergeStatus))throw new IOException("合并判定与预览不一致（"+issued.mergeStatus+" → "+merge.status+"），必须重新预览");
+                if(merge.status==ThreeWayMerge.Status.CONFLICT||merge.status==ThreeWayMerge.Status.BINARY_CONFLICT)
+                    throw new IOException("合并冲突，未写入目标（保留主目录现状与子Agent产物，等人工裁决）: "+merge.summary+(merge.charset==null?"":"\n"+clip(new String(merge.merged,merge.charset),4000)));
+                if(merge.status==ThreeWayMerge.Status.NO_CHANGE)return "无需合并：目标与子Agent产物一致。"+issued.target;
+                if(merge.status==ThreeWayMerge.Status.KEEP_OURS)return "无需合并：子Agent没有改这个文件，保留主目录现状。"+issued.target;
+                byte[] bytes=merge.merged;
+                if(issued.mergeHash==null||!issued.mergeHash.equals(hash(bytes)))throw new IOException("合并结果与预览不一致，必须重新预览");
                 CheckpointStore.Entry backup=checkpoints.create(issued.target,"child-merge");if(!issued.targetHash.equals(backup.beforeHash)||!issued.targetHash.equals(FileEvidence.digest(issued.target)))throw new IOException("备份期间目标已变化，未覆盖；检查点: "+backup.id);
-                AppliedFile file=new AppliedFile();file.source=issued.source.toString();file.target=issued.target.toString();file.sourceHash=issued.sourceHash;file.beforeHash=issued.targetHash;file.backupId=backup.id;file.status="applying";
+                AppliedFile file=new AppliedFile();file.source=issued.source.toString();file.target=issued.target.toString();file.sourceHash=issued.sourceHash;file.beforeHash=issued.targetHash;file.backupId=backup.id;file.status="applying";file.mergeStatus=merge.status.name();
                 record.files.add(file);record.priorReceiptIds=new ArrayList<String>();for(TaskState.Evidence evidence:state.evidence)if(Objects.equals(evidence.taskId,state.id)&&evidence.id!=null)record.priorReceiptIds.add(evidence.id);record.status="applying_needs_review";saveRecord(record);issued.consumed=true;
                 try{
-                    AtomicFiles.writeBytes(issued.target,bytes);checkpoints.seal(backup);file.afterHash=FileEvidence.digest(issued.target);if(!issued.sourceHash.equals(file.afterHash))throw new IOException("写后哈希不符（可能并发修改），保留检查点人工核对");
+                    AtomicFiles.writeBytes(issued.target,bytes);checkpoints.seal(backup);file.afterHash=FileEvidence.digest(issued.target);if(!hash(bytes).equals(file.afterHash))throw new IOException("写后哈希不符（可能并发修改），保留检查点人工核对");
                     file.appliedAt=System.currentTimeMillis();file.status="merged_needs_validation";record.status="merged_needs_validation";saveRecord(record);
                     if(issued.isolation!=null)new ChildTaskIsolation(issued.root).markMerged(issued.isolation);setChildStatus(state,current.id,"merged_needs_validation");
-                    return "已合并: "+issued.target+"\n检查点: "+backup.id+"\nSHA256: "+file.afterHash+"\n状态: merged_needs_validation（尚未联合验证，不能宣称任务完成）";
+                    return "已合并（"+merge.status.name()+"）: "+issued.target+"\n检查点: "+backup.id+"\nSHA256: "+file.afterHash+"\n状态: merged_needs_validation（尚未联合验证，不能宣称任务完成）";
                 }catch(Exception e){file.status="apply_failed_needs_review";record.status="apply_failed_needs_review";setChildStatus(state,current.id,"merge_failed_needs_review");try{saveRecord(record);}catch(Exception suppressed){e.addSuppressed(suppressed);}throw new IOException("合并失败/状态不明；保留备份 "+backup.id+"，不可盲目重试: "+e.getMessage(),e);}
             }
         }finally{for(int i=acquired-1;i>=0;i--)locks.get(i).unlock();workspaceLock.unlock();}
@@ -114,6 +149,7 @@ public final class OutputMerge {
     private static Path realIdentity(Path p)throws Exception{return PathIdentity.canonical(p);}
     private static Path relative(Path root,String raw)throws IOException{if(raw==null||Paths.get(raw).isAbsolute()||raw.replace('\\','/').matches("(^|.*/)\\.\\.(/.*|$)"))throw new IOException("只允许目录内相对路径");return root.resolve(raw).toAbsolutePath().normalize();}
     private static void checkPaths(Path root,Path output,Path source,Path target)throws Exception{if(!PathsGuard.inside(root.toString(),output)||!PathsGuard.inside(output.toString(),source)||!PathsGuard.inside(root.toString(),target)||!Files.isRegularFile(source,LinkOption.NOFOLLOW_LINKS)||Files.isDirectory(target)||Files.isSymbolicLink(target))throw new IOException("源或目标路径越界/不存在/类型不符");Path realTarget=realIdentity(target),realOutput=realIdentity(output),realRoot=realIdentity(root);if(realTarget.startsWith(realOutput))throw new IOException("合并目标指向子输出自身");if(!realTarget.startsWith(realRoot))throw new IOException("合并目标真实路径越界");Path relative=realRoot.relativize(realTarget);if(relative.getNameCount()>0&&Arrays.asList(".git",".minion").contains(relative.getName(0).toString().toLowerCase(Locale.ROOT)))throw new IOException("禁止合并覆盖Git/协调元数据");}
-    private static void checkPlan(Plan p,Issued i)throws IOException{if(i.consumed||!Objects.equals(p.taskId,i.taskId)||!Objects.equals(p.childId,i.childId)||!Objects.equals(p.source,i.source)||!Objects.equals(p.target,i.target)||!Objects.equals(p.sourceHash,i.sourceHash)||!Objects.equals(p.targetHash,i.targetHash)||!Objects.equals(p.preview,i.preview)||p.sourceSize!=i.sourceSize)throw new IOException("合并计划已使用或被篡改，需重新预览");}
+    private static void checkPlan(Plan p,Issued i)throws IOException{if(i.consumed||!Objects.equals(p.taskId,i.taskId)||!Objects.equals(p.childId,i.childId)||!Objects.equals(p.source,i.source)||!Objects.equals(p.target,i.target)||!Objects.equals(p.sourceHash,i.sourceHash)||!Objects.equals(p.targetHash,i.targetHash)||!Objects.equals(p.preview,i.preview)||!Objects.equals(p.mergeStatus,i.mergeStatus)||!Objects.equals(p.mergeHash,i.mergeHash)||p.sourceSize!=i.sourceSize)throw new IOException("合并计划已使用或被篡改，需重新预览");}
+    private static String clip(String text,int limit){return text.length()<=limit?text:text.substring(0,limit)+"…[已截断]";}
     private static String hash(byte[] bytes)throws Exception{StringBuilder b=new StringBuilder();for(byte value:java.security.MessageDigest.getInstance("SHA-256").digest(bytes))b.append(String.format("%02x",value&255));return b.toString();}
 }

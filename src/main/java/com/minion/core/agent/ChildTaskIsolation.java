@@ -87,7 +87,23 @@ public final class ChildTaskIsolation {
     public Record returned(Record supplied,boolean success)throws Exception{synchronized(lock){Record r=registered(supplied);if(!"running".equals(r.status))throw new IOException("隔离不在运行态");r.status=success?"returned_needs_review":"failed_needs_review";save(r);return copy(r);}}
     public Record reviewFromParent(Record supplied,String report)throws Exception{synchronized(lock){Record r=registered(supplied);if(!"returned_needs_review".equals(r.status))throw new IOException("隔离尚未返回待复核");required(report,"主Agent复核报告");r.status="ready";save(r);return copy(r);}}
     public Record recoverQuiescentFromParent(Record supplied,String report)throws Exception{synchronized(lock){Record r=registered(supplied);if(!"running".equals(r.status))throw new IOException("隔离无重启遗留运行状态");required(report,"旧执行已退出的核对依据");r.status="failed_needs_review";r.error=report;save(r);return copy(r);}}
-    /** 合并每个目标前调用；新目标必须在派发时不存在，已有文件必须仍等于派发基线。 */
+    /** 合并每个目标前调用（2026-12-03 起只校验身份与 HEAD 基线，不再要求目标等于派发时的哈希——
+     *  目标在派发后被用户 / 别的子任务改过的情况交给 OutputMerge 的三方合并处理）；返回该文件派发时是否存在。 */
+    public boolean assertDispatchHead(Record supplied,String relativeTarget)throws Exception{synchronized(lock){
+        Record record=registered(supplied);if(!Arrays.asList("ready","merged_needs_validation").contains(record.status))throw new IOException("worktree生命周期不允许合并: "+record.status);
+        assertMarker(record);if(!record.head.equals(git(root,"rev-parse","HEAD").trim()))throw new IOException("主仓库HEAD基线变化，必须重新派发/主Agent复核");
+        String relative=normalizeRelative(relativeTarget);if(!inScope(record.scope,relative))throw new IOException("合并目标不在登记scope");
+        return record.baseline.containsKey(relative);
+    }}
+    /** 派发时（isolation.head 那个提交）目标文件的内容：三方合并的 base。派发时不存在的文件返回 null。 */
+    public byte[] baseContent(Record supplied,String relativeTarget)throws Exception{synchronized(lock){
+        Record record=registered(supplied);String relative=normalizeRelative(relativeTarget);if(!record.baseline.containsKey(relative))return null;
+        Path worktree=Paths.get(record.worktree);if(!Files.isDirectory(worktree))throw new IOException("worktree目录不存在，取不到派发基线");
+        GitCommand.Result r=GitCommand.run(worktree,Arrays.asList("show",record.head+":"+relative),30000L,(int)com.minion.core.checkpoint.CheckpointStore.MAX_SNAPSHOT_BYTES);
+        if(r.exitCode!=0)return null;if(r.truncated)throw new IOException("派发基线文件过大/输出不完整: "+relative);
+        return r.bytes;
+    }}
+    /** 旧口径：目标必须仍等于派发基线（2026-12-03 起合并路径改走三方合并，此方法仅供测试 / 诊断） */
     public String expectedTargetHash(Record supplied,String relativeTarget)throws Exception{synchronized(lock){
         Record record=registered(supplied);if(!Arrays.asList("ready","merged_needs_validation").contains(record.status))throw new IOException("worktree生命周期不允许合并: "+record.status);
         assertMarker(record);if(!record.head.equals(git(root,"rev-parse","HEAD").trim()))throw new IOException("主仓库HEAD基线变化，必须重新派发/主Agent复核");
