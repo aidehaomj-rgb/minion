@@ -213,7 +213,7 @@ public class CoordinatedChildHostTest {
         ChildTaskCoordinator.Runner runner=(a,c)->{executions.incrementAndGet();Path proof=root.resolve("proof.txt");Files.write(proof,"proof".getBytes("UTF-8"));return ChildTaskCoordinator.Outcome.returned("返回","仅测试fixture",Collections.singletonList(proof.toString()));};
         ChildTaskHost first=new ChildTaskHost(root,"recovery-session",state,1,runner,()->{});first.coordinator().setCapacity(0);
         JsonObject assignment=json("{\"stepId\":\"one\",\"description\":\"读取测试资料\",\"acceptance\":\"记录证据\",\"scope\":[\".\"],\"dependsOn\":[],\"mode\":\"explore\",\"revision\":1}");assertTrue(first.submit(assignment).ok);
-        ChildTaskCoordinator.Snapshot persisted=first.coordinator().snapshot();first.close();
+        ChildTaskCoordinator.Snapshot persisted=first.coordinator().snapshotCopy();first.close();
         ChildTaskCoordinator.Record uncertain=new Gson().fromJson(new Gson().toJson(persisted.records.get(0)),ChildTaskCoordinator.Record.class);
         uncertain.id=UUID.randomUUID().toString();uncertain.assignment.stepId="uncertain";uncertain.status="running";persisted.records.add(uncertain);
         Path journal=root.resolve(".minion/child-coordination/recovery-session").resolve(state.id+"-r1.json");Files.write(journal,new Gson().toJson(persisted).getBytes("UTF-8"));

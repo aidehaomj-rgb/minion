@@ -21,6 +21,12 @@ public final class FileEvidence {
         try(InputStream in=Files.newInputStream(path)) { byte[] b=new byte[32768]; int n; while((n=in.read(b))!=-1) md.update(b,0,n); }
         StringBuilder s=new StringBuilder(); for(byte b:md.digest()) s.append(String.format("%02x",b&255)); return s.toString();
     }
+    /** 内存字节的 SHA-256（与 digest(Path) 同口径） */
+    public static String hash(byte[] bytes) {
+        MessageDigest md;try{md=MessageDigest.getInstance("SHA-256");}catch(java.security.NoSuchAlgorithmException impossible){throw new IllegalStateException(impossible);}
+        md.update(bytes==null?new byte[0]:bytes);
+        StringBuilder s=new StringBuilder(); for(byte b:md.digest()) s.append(String.format("%02x",b&255)); return s.toString();
+    }
     public String verify() {
         try {
             Path p=Paths.get(path);

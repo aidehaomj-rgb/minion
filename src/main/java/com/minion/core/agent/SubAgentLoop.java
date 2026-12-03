@@ -59,6 +59,10 @@ public class SubAgentLoop {
     private final ToolOutputStore outputs;
     private com.minion.core.context.ContextManager context;
     private java.nio.file.Path transcript;
+    /** 增量转录层（2026-12-03）：JSONL 追加 + 快照；按 transcript 路径惰性创建 */
+    private ChildTranscript transcriptLog;
+    /** 每多少条事件写一次快照（agent.child.transcript.snapshotEvery，默认 20；AgentLoop 注入） */
+    public volatile int transcriptSnapshotEvery = 20;
     private final List<String> archives = new ArrayList<String>();
     private boolean succeeded;
     private volatile boolean cancelled;
@@ -162,14 +166,20 @@ public class SubAgentLoop {
             java.nio.file.Path backup=transcript.resolveSibling(transcript.getFileName()+".retry-"+java.util.UUID.randomUUID()+".json");
             java.nio.file.Files.copy(transcript,backup); archives.add(backup.toString());
         }
+        // 事件日志也归档：新一次运行从零开始记事件（2026-12-03）
+        if(transcript!=null){ChildTranscript log=log();java.nio.file.Path moved=log.rotateLog("retry");if(moved!=null)archives.add(moved.toString());}
     }
+    private ChildTranscript log(){if(transcriptLog==null)transcriptLog=new ChildTranscript(transcript,transcriptSnapshotEvery);return transcriptLog;}
     public void restoreRecord(java.nio.file.Path record) throws Exception {
-        if(!java.nio.file.Files.isRegularFile(record)) throw new IllegalArgumentException("子Agent记录不存在，使用重试从分工重新开始");
-        if(java.nio.file.Files.size(record)>32*1024*1024) throw new IllegalArgumentException("子Agent记录过大，请先人工核对");
-        com.google.gson.Gson g=new com.google.gson.Gson();
-        JsonObject data=JsonParser.parseString(new String(java.nio.file.Files.readAllBytes(record),java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+        if(!java.nio.file.Files.isRegularFile(record)&&!java.nio.file.Files.isRegularFile(record.resolveSibling(record.getFileName().toString().replaceFirst("\\.json$","")+".jsonl")))
+            throw new IllegalArgumentException("子Agent记录不存在，使用重试从分工重新开始");
+        if(!record.equals(transcript))setRecordPath(record);
+        // 2026-12-03：快照流式读取 + 重放事件尾部；不再以 32MB 作为不可恢复边界（半行 / 缺口 / 哈希不符会抛出，不静默截断）
+        ChildTranscript.Restored restored=log().restore();
+        JsonObject data=restored.fields==null?new JsonObject():restored.fields;
+        if(!data.has("assignment")) throw new IllegalArgumentException("子Agent记录缺少分工，使用重试从分工重新开始");
+        Message[] old=restored.messages.toArray(new Message[0]);
         if(!assignment.equals(data.get("assignment").getAsString())) throw new IllegalArgumentException("子Agent记录分工不匹配");
-        Message[] old=g.fromJson(data.get("messages"),Message[].class);
         if(old==null||old.length==0) throw new IllegalArgumentException("子Agent记录无可恢复消息");
         // Retain only paired tool calls. Do not replay an unfinished action on restart.
         List<Message> repaired=new ArrayList<Message>();
@@ -192,15 +202,18 @@ public class SubAgentLoop {
         Message system=messages.get(0); messages=new ArrayList<Message>(); messages.add(system); messages.addAll(repaired);
         if(data.has("cwd")&&!data.get("cwd").isJsonNull()) executionWorkspace.restore(data.get("cwd").getAsString());
         messages.add(Message.user("恢复当前子任务: "+assignment+"。当前cwd: "+executionWorkspace.cwd()+"。先核对文件和已完成步骤，只完成尚未解决事项，不重新执行整项任务。"));
+        com.google.gson.Gson g=new com.google.gson.Gson();
         TodoList saved=g.fromJson(data.get("todos"),TodoList.class); if(saved!=null) localTodos.replace(saved.items);
         String[] prior=g.fromJson(data.get("archives"),String[].class); if(prior!=null) java.util.Collections.addAll(archives,prior);
         archiveExistingRecord();
+        // 恢复结果立刻写成新快照：旧事件日志已归档，新日志从零开始（否则下次恢复会把恢复提示再重放一遍）
+        saveTranscript("running");
     }
     public boolean succeeded() { return succeeded; }
     /** 最近一次结束核验的结论（测试与界面用；未核验过时为 null） */
     StopGate.Decision lastStopDecision() { return stopDecision; }
     public String recordPath() { return transcript == null ? "(未配置)" : transcript.toString(); }
-    public void setRecordPath(java.nio.file.Path path) { transcript = path.toAbsolutePath().normalize(); }
+    public void setRecordPath(java.nio.file.Path path) { transcript = path.toAbsolutePath().normalize(); transcriptLog=null; }
     public void setContextWindow(int max, double threshold) {
         context = new com.minion.core.context.ContextManager(max, threshold, 12, llm, 0);
         context.setTaskScope(childId==null?stopScope:childId, 1, assignment, assignment);
@@ -865,17 +878,15 @@ public class SubAgentLoop {
     private void saveTranscript(String status) {
         if (transcript == null) return;
         try {
-            JsonObject record = new JsonObject();
+            // 2026-12-03：新消息只追加事件；状态变化 / 每 snapshotEvery 条事件 / 压缩后才写整份快照
+            JsonObject fields = new JsonObject();
             com.google.gson.Gson gson = new com.google.gson.Gson();
-            record.addProperty("assignment", assignment); record.addProperty("status", status);
-            record.addProperty("cwd",executionWorkspace.cwd().toString());
-            record.add("todos", gson.toJsonTree(localTodos)); record.add("messages", gson.toJsonTree(messages));
-            record.add("archives", gson.toJsonTree(archives));
-            record.add("stopDecision",gson.toJsonTree(stopDecision));
-            java.nio.file.Files.createDirectories(transcript.getParent());
-            java.nio.file.Path temp = transcript.resolveSibling(transcript.getFileName() + ".tmp");
-            java.nio.file.Files.write(temp, gson.toJson(record).getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            java.nio.file.Files.move(temp, transcript, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            fields.addProperty("assignment", assignment);
+            fields.addProperty("cwd",executionWorkspace.cwd().toString());
+            fields.add("todos", gson.toJsonTree(localTodos));
+            fields.add("archives", gson.toJsonTree(archives));
+            fields.add("stopDecision",gson.toJsonTree(stopDecision));
+            log().save(status, messages, fields);
         } catch (Exception e) { ui.onWarning("子Agent记录保存失败: " + e.getMessage()); }
     }
 

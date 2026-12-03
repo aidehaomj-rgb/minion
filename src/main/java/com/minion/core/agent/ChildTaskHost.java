@@ -72,8 +72,11 @@ public final class ChildTaskHost implements AutoCloseable {
     public void sync(){
         ChildTaskCoordinator.Snapshot snapshot=coordinator.snapshot();
         synchronized(state){
+            // 先按 id 建索引：以前每条记录都 state.child(id) 线性扫一遍 children（records × children）
+            java.util.Map<String,TaskState.Child> byId=new java.util.HashMap<String,TaskState.Child>();
+            for(TaskState.Child c:state.children)if(c.id!=null)byId.put(c.id,c);
             for(ChildTaskCoordinator.Record r:snapshot.records)if(r.childId!=null){
-                TaskState.Child child=state.child(r.childId);
+                TaskState.Child child=byId.get(r.childId);
                 if(child==null){
                     child=new TaskState.Child();child.id=r.childId;child.taskId=r.taskId;child.revision=r.revision;
                     child.coordinatedStep=r.assignment.stepId;child.coordinatedAttempt=r.attempt;child.assignment=r.assignment.description;child.mode=r.assignment.mode;

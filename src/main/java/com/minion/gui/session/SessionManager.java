@@ -1623,6 +1623,7 @@ public class SessionManager {
         loop.childMaxTokensPerRun = config.childMaxTokensPerRun();   // 单个子任务的 token 上限（0 = 不限制）
         loop.admissionEnabled = config.agentAdmissionEnabled();       // 按端点共用限流准入
         loop.childReadLockWaitMs = config.childReadLockWaitMs();     // 子 Agent 只读工具等读锁的上限
+        loop.childTranscriptSnapshotEvery = config.childTranscriptSnapshotEvery();   // 子 Agent 转录快照节奏
         com.minion.core.agent.ChildTaskIsolation.setWorktreeTimeoutMs(config.worktreeTimeoutMs());   // worktree add 超时
         com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());             // 检查点条数上限
         loop.sessionMemoryCompactEnabled = config.compactSessionMemoryEnabled();   // §5.7

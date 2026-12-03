@@ -54,6 +54,8 @@ public class AgentLoop {
     public volatile boolean admissionEnabled=true;
     /** 子 Agent 只读工具等主目录读锁的上限（agent.child.readLockWaitMs，默认 2000；≤0 = 一直等） */
     public volatile long childReadLockWaitMs=2000;
+    /** 子 Agent 转录快照节奏（agent.child.transcript.snapshotEvery，默认 20） */
+    public volatile int childTranscriptSnapshotEvery=20;
     private volatile boolean episodeMemoryEnabled=true;
     public void setEpisodeMemoryEnabled(boolean enabled){episodeMemoryEnabled=enabled;}
     /** 两次有明确执行计划但无动作后升级协议，不能靠反复“继续”耗尽上下文。 */
@@ -1364,6 +1366,7 @@ public class AgentLoop {
             sub.maxTokensPerRun=childMaxTokensPerRun;
             sub.admission=admissionEnabled?admission():null;   // 与主 Agent 同端点共用的限流准入
             sub.readLockWaitMs=childReadLockWaitMs;
+            sub.transcriptSnapshotEvery=childTranscriptSnapshotEvery;
             // §1.4 长度升档与主循环同口径：子 Agent 没有它时，思考稍长的回合只能在 8192 的上限上反复空转
             if(llmAutoContinue)sub.setLengthEscalation(runtime.outputReserveTokens,llmDefaultMaxTokensCap,llmEscalatedMaxTokens);
             sub.setExecutionTimeoutMillis(timeoutMillis);

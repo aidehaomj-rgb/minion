@@ -93,10 +93,14 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private final Map<String,Record> records=new LinkedHashMap<String,Record>();
     private final Map<String,Running> running=new HashMap<String,Running>();
     private final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor(DAEMON);
+    /** 非终态调度字段的合并落盘窗口：避免 25ms tick 中每一点变化都整份序列化。 */
+    private static final long PERSIST_COALESCE_MS=150;
     private int capacity;
     private boolean closed, recoveryHold;
     private String controlError;
     private Path journal;
+    private boolean dirty;
+    private long dirtyDueAt;
 
     public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner)throws IOException{
         this.root=root.toRealPath();this.taskId=required(taskId,"taskId");this.revision=revision;
@@ -193,22 +197,24 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     /** 独立物理槽：Future.cancel 不等于旧线程已退出，绝不靠它释放槽。 */
     private void tick()throws Exception{
         if(closed)return;
+        long tickNow=System.currentTimeMillis();
+        if(dirty&&tickNow>=dirtyDueAt)persist();
         if(controlError!=null){   // 落盘失败后的自愈：每 5 秒再试一次，成功即恢复调度（以前一次失败本修订就永久不可用，连 child_retry/child_dismiss 都被拒）
-            long probe=System.currentTimeMillis();if(probe<controlRetryAt)return;controlRetryAt=probe+5000;
+            long probe=tickNow;if(probe<controlRetryAt)return;controlRetryAt=probe+5000;
             try{persist();}catch(Exception stillFailing){return;}
         }
-        long now=System.currentTimeMillis();boolean changed=false;
+        long now=tickNow;boolean changed=false;
         for(Record r:records.values())if(("queued".equals(r.status)||"running".equals(r.status))&&now-r.submittedAt>=r.assignment.timeoutMillis){stop(r,"timed_out","排队/执行超时");changed=true;}
         boolean propagated;do{propagated=false;for(Record r:records.values())if("queued".equals(r.status))for(String dep:r.assignment.dependsOn)if(failure(records.get(dep).status)){stop(r,"cancelled","依赖未通过: "+dep);changed=propagated=true;break;}}while(propagated);
         if(changed)persist();if(recoveryHold)return;
         for(Record r:records.values()){
             if(liveRunning()>=capacity)break;
-            if(!"queued".equals(r.status)||!dependenciesReady(r)){r.leaseWait=false;continue;}
+            if(!"queued".equals(r.status)||!dependenciesReady(r)){if(r.leaseWait){r.leaseWait=false;markDirty();}continue;}
             try{for(String dep:r.assignment.dependsOn){Record parent=records.get(dep);verify(parent.assignment.requiresMerge?parent.mergedFiles:parent.evidence);}}
             catch(IOException e){r.status="failed";r.error="已复核依赖证据变化: "+e.getMessage();persist();continue;}
             String lease=acquire(r);
-            if(lease==null){if(!r.leaseWait){r.leaseWait=true;persist();}continue;}   // 静默排队会让主 Agent 以为在等依赖：把原因标出来
-            r.leaseWait=false;
+            if(lease==null){if(!r.leaseWait){r.leaseWait=true;markDirty();}continue;}   // 静默排队会让主 Agent 以为在等依赖：把原因标出来
+            if(r.leaseWait){r.leaseWait=false;markDirty();}else r.leaseWait=false;
             Running active=new Running();active.lease=lease;int attempt=r.attempt;String step=r.assignment.stepId;
             active.thread=new Thread(()->execute(step,attempt,active),"minion-child-"+step);active.thread.setDaemon(true);
             r.status="running";r.startedAt=now;running.put(step,active);
@@ -358,7 +364,17 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     }
     public synchronized int capacity(){return capacity;}
     public synchronized String controlError(){return controlError;}
-    public synchronized Snapshot snapshot(){Snapshot s=new Snapshot();s.workspace=root.toString();s.taskId=taskId;s.revision=revision;for(Record r:records.values())s.records.add(copy(r,Record.class));return s;}
+    /** 快照缓存（2026-12-03 开发说明 §6.3）：以前每次调用都把全部记录 Gson 深拷贝一遍，child_wait 每 50ms 轮询、看板每秒刷新都在拷；
+     *  现在按变更版本缓存——每次 persist（所有状态变更都会 persist）递增版本，版本相同就复用同一份只读快照。
+     *  <b>调用方不得修改返回的快照</b>（要改先 copy）。 */
+    private volatile long version; private Snapshot cached; private long cachedVersion=-1;
+    public synchronized Snapshot snapshot(){
+        if(cached!=null&&cachedVersion==version)return cached;
+        Snapshot s=new Snapshot();s.workspace=root.toString();s.taskId=taskId;s.revision=revision;for(Record r:records.values())s.records.add(copy(r,Record.class));
+        s.records=Collections.unmodifiableList(s.records);
+        cached=s;cachedVersion=version;return s;}
+    /** 需要一份可改的深拷贝时用这个 */
+    public synchronized Snapshot snapshotCopy(){Snapshot s=snapshot();Snapshot c=new Snapshot();c.workspace=s.workspace;c.taskId=s.taskId;c.revision=s.revision;for(Record r:s.records)c.records.add(copy(r,Record.class));return c;}
     public synchronized void save(Path path)throws Exception{if(!PathsGuard.inside(root.toString(),path.toAbsolutePath()))throw new IOException("快照路径越界");AtomicFiles.writeText(path,gson.toJson(snapshot()),StandardCharsets.UTF_8);}
     /** 新实例恢复；运行中的旧任务统一转复核，并暂停调度直到宿主确认旧进程静止。 */
     public synchronized void restore(Snapshot snapshot)throws Exception{
@@ -380,6 +396,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     }
     @Override public synchronized void close(){if(closed)return;for(Record r:records.values())if("queued".equals(r.status)||"running".equals(r.status))stop(r,"cancelled","协调器关闭");closed=true;timer.shutdownNow();try{persist();}catch(Exception e){controlError=e.toString();}}
     private void persist()throws Exception{
+        dirty=false;dirtyDueAt=0;
+        version++;   // 任何状态变更都会走到这里：快照缓存随之失效
         if(journal==null)return;
         Exception last=null;
         for(int attempt=0;;attempt++){   // Windows 上杀毒/索引器短暂占用目标文件就会让一次 move 失败：有界重试后再放弃
@@ -387,6 +405,10 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
             catch(Exception e){last=e;if(attempt>=2)break;try{Thread.sleep(100);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();break;}}
         }
         failControl(last);throw last;
+    }
+    private void markDirty(){
+        dirty=true;dirtyDueAt=System.currentTimeMillis()+PERSIST_COALESCE_MS;
+        version++; // 内存快照立即反映排队原因，磁盘合并到窗口末尾
     }
     private long controlRetryAt;
     /** 落盘/调度失败：记下故障并暂停派发，但不再连带中断其它正在跑的子任务（它们的回执与产物都还有用）；下一次成功落盘自动解除 */

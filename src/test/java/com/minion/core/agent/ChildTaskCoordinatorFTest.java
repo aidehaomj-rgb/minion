@@ -77,8 +77,22 @@ public class ChildTaskCoordinatorFTest {
     }
     @Test public void restartSnapshotDoesNotReplayRunningAndQueueNeedsQuiescenceConfirmation()throws Exception{
         Path root=Files.createTempDirectory("minion-f-restore-");ChildTaskCoordinator.Snapshot snapshot;
-        try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->done(root,a.stepId))){c.setCapacity(0);c.submitBatch(Arrays.asList(task("one"),task("two")));snapshot=c.snapshot();snapshot.records.get(0).status="running";}
+        try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->done(root,a.stepId))){c.setCapacity(0);c.submitBatch(Arrays.asList(task("one"),task("two")));snapshot=c.snapshotCopy();snapshot.records.get(0).status="running";}
         AtomicInteger runs=new AtomicInteger();try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->{runs.incrementAndGet();return done(root,a.stepId);})){c.restore(new Gson().fromJson(new Gson().toJson(snapshot),ChildTaskCoordinator.Snapshot.class));Thread.sleep(80);assertEquals(0,runs.get());assertEquals("interrupted_needs_review",c.record("one").status);c.confirmRecoveryQuiescent("旧进程已退出");review(c,"two");assertEquals(1,runs.get());}
+    }
+    @Test public void unchangedSnapshotIsReusedButCopySeamStaysIndependent()throws Exception{
+        Path root=Files.createTempDirectory("minion-f-snapshot-cache-");
+        try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->done(root,a.stepId))){
+            c.setCapacity(0);c.submitBatch(Arrays.asList(task("one")));
+            ChildTaskCoordinator.Snapshot first=c.snapshot();
+            assertSame("无状态变化时不应反复深拷贝",first,c.snapshot());
+            ChildTaskCoordinator.Snapshot copy=c.snapshotCopy();
+            assertNotSame(first,copy);
+            copy.records.get(0).status="running";
+            assertEquals("queued",c.snapshot().records.get(0).status);
+            try{c.snapshot().records.add(copy.records.get(0));fail("只读快照列表不能被修改");}
+            catch(UnsupportedOperationException expected){}
+        }
     }
     @Test public void taskToolRejectsLegacyUnwiredAndPreservesDispatcherFailure()throws Exception{
         JsonObject args=new JsonObject();args.addProperty("description","task");args.addProperty("stepId","s");args.addProperty("acceptance","验收");JsonArray scope=new JsonArray();scope.add("src");args.add("scope",scope);args.add("dependsOn",new JsonArray());
