@@ -107,6 +107,7 @@ public final class FeatureFlags {
             {"agent.worktree.timeoutMs", "120000", "2.4.20", "立即", false},
             {"checkpoint.maxEntries", "300", "2.4.20", "立即", false},
             {"ui.font.family", "", "2.4.20", "重启", false},
+            {"team.outbox.maxAttempts", "300", "长任务可靠性-A", "下一轮", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

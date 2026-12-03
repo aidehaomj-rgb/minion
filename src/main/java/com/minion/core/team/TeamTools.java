@@ -26,10 +26,12 @@ public final class TeamTools {
         return String.join(", ", mailbox.members());
     }
 
-    /** TeamCreate：建团队（成员 inbox 初始化，幂等） */
+    /** TeamCreate：建团队（成员 inbox 初始化，幂等）。只有主会话（root/lead）能调用；teammate 注册时传 root=false（2026-12-03 §4.3） */
     public static final class TeamCreateTool implements Tool {
         private final String workDir;
-        public TeamCreateTool(String workDir) { this.workDir = workDir; }
+        private final boolean root;
+        public TeamCreateTool(String workDir) { this(workDir, true); }
+        public TeamCreateTool(String workDir, boolean root) { this.workDir = workDir; this.root = root; }
 
         @Override public String name() { return "TeamCreate"; }
         @Override public String description() { return "创建团队文件邮箱（成员含 lead；幂等）"; }
@@ -40,6 +42,7 @@ public final class TeamTools {
         @Override public boolean isHighRisk(JsonObject args) { return true; }
 
         @Override public ToolResult execute(JsonObject args) throws Exception {
+            if (!root) return ToolResult.errorWithoutSideEffects("只有主 Agent（lead）能创建团队");
             String team = args.has("team") ? args.get("team").getAsString().trim() : "";
             List<String> members = new ArrayList<String>();
             if (args.has("members") && args.get("members").isJsonArray())
@@ -56,10 +59,12 @@ public final class TeamTools {
         }
     }
 
-    /** TeamDelete：删除团队邮箱目录（不可逆，高危） */
+    /** TeamDelete：删除团队邮箱目录（不可逆，高危）。只有主会话（root/lead）能调用 */
     public static final class TeamDeleteTool implements Tool {
         private final String workDir;
-        public TeamDeleteTool(String workDir) { this.workDir = workDir; }
+        private final boolean root;
+        public TeamDeleteTool(String workDir) { this(workDir, true); }
+        public TeamDeleteTool(String workDir, boolean root) { this.workDir = workDir; this.root = root; }
 
         @Override public String name() { return "TeamDelete"; }
         @Override public String description() { return "删除团队邮箱目录（不可逆）"; }
@@ -69,6 +74,7 @@ public final class TeamTools {
         @Override public boolean isHighRisk(JsonObject args) { return true; }
 
         @Override public ToolResult execute(JsonObject args) throws Exception {
+            if (!root) return ToolResult.errorWithoutSideEffects("只有主 Agent（lead）能删除团队");
             String team = args.has("team") ? args.get("team").getAsString().trim() : "";
             new TeamMailbox(teamsRoot(workDir), team).deleteTeam();
             return ToolResult.success("团队邮箱已删除: " + team);
@@ -79,19 +85,26 @@ public final class TeamTools {
     static final List<String> MESSAGE_TYPES = java.util.Arrays.asList(
             "text", "shutdown_request", "plan_approval_request", "plan_approval_response");
 
-    /** SendMessage：向成员或广播（to=* 除自己）发消息；type 支持 text/shutdown_request 等 */
+    /** SendMessage：向成员或广播（to=* 除自己）发消息；type 支持 text/shutdown_request 等。
+     *  发件人来自运行时身份（2026-12-03 开发说明 §4.3）：主会话是 lead；teammate 是自己的成员名；没有身份的子 Agent 不能用。
+     *  模型传的 from 只在与身份不一致时提示，不作为发件人依据。 */
     public static final class SendMessageTool implements Tool {
         private final String workDir;
         private final Runnable wake;
-        public SendMessageTool(String workDir) { this(workDir, null); }
-        public SendMessageTool(String workDir, Runnable wake) { this.workDir = workDir; this.wake = wake; }
+        /** 运行时身份：lead / 成员名；null = 没有团队身份 */
+        private final String identity;
+        public SendMessageTool(String workDir) { this(workDir, null, "lead"); }
+        public SendMessageTool(String workDir, Runnable wake) { this(workDir, wake, "lead"); }
+        public SendMessageTool(String workDir, Runnable wake, String identity) {
+            this.workDir = workDir; this.wake = wake; this.identity = identity == null ? null : identity.trim();
+        }
 
         @Override public String name() { return "SendMessage"; }
         @Override public String description() {
             return "团队邮箱发消息（to=成员名或 * 广播；type: text/shutdown_request/plan_approval_request/plan_approval_response）";
         }
         @Override public JsonObject schema() {
-            // 2026-12-03：from 不再必填——本工具只有主 Agent（lead）能调，发件人固定为 lead，不能冒用成员名
+            // from 不必填：发件人由运行时身份决定，模型传了也不作数
             return SchemaGenerator.objectSchema("发送团队消息",
                     new String[]{"team", "from", "to", "text"}, new String[]{"team", "to", "text"});
         }
@@ -103,22 +116,32 @@ public final class TeamTools {
 
         @Override public ToolResult execute(JsonObject args) throws Exception {
             String team = args.has("team") ? args.get("team").getAsString().trim() : "";
-            String from = args.has("from") ? args.get("from").getAsString().trim() : "";
+            String claimed = args.has("from") ? args.get("from").getAsString().trim() : "";
             String to = args.has("to") ? args.get("to").getAsString().trim() : "";
             String type = typeOf(args);
             String text = args.has("text") ? args.get("text").getAsString() : "";
             if (to.isEmpty() || text.trim().isEmpty())
                 return ToolResult.errorWithoutSideEffects("缺少 to/text 参数");
-            // 发件人只能是 lead：以前 from 可写成别的成员名，看板上的发件人就乱了（V2.5 记录 §5.2）
-            if (!from.isEmpty() && !"lead".equalsIgnoreCase(from))
-                return ToolResult.errorWithoutSideEffects("from 只能是 lead（本工具只有主 Agent 能调用，不能以成员名义发信）；发给成员请用 to");
-            from = "lead";
+            if (identity == null || identity.isEmpty())
+                return ToolResult.errorWithoutSideEffects("当前执行上下文没有团队身份，不能发送团队消息（不会默认补成 lead）");
+            if ("lead".equalsIgnoreCase(identity)) {
+                // 主会话：from 写错直接提示（模型抄错成员名时能立刻改正）；以前 from 可写成别的成员名，看板上的发件人就乱了
+                if (!claimed.isEmpty() && !"lead".equalsIgnoreCase(claimed))
+                    return ToolResult.errorWithoutSideEffects("from 只能是 lead（本工具以主 Agent 身份发信，不能以成员名义发信）；发给成员请用 to");
+            }
+            // 成员身份：模型传的 from 不作数，一律以运行时身份发（开发说明 §4.3：身份来自运行时，不来自模型参数）
+            // 跨成员控制动作只有 lead 能发：成员之间只能发普通消息 / 审批类消息
+            if (!"lead".equalsIgnoreCase(identity) && "shutdown_request".equals(type))
+                return ToolResult.errorWithoutSideEffects("shutdown_request 只有主 Agent（lead）能发");
+            String from = identity;
             // 类型写错（shutdown / stop / Shutdown_Request）以前照常投递：成员把它当普通消息跑一轮，并不会停
             if (!MESSAGE_TYPES.contains(type))
                 return ToolResult.errorWithoutSideEffects("type 不支持: " + type
                         + "（可用: " + String.join("/", MESSAGE_TYPES) + "）");
             try {
                 TeamMailbox mailbox = new TeamMailbox(teamsRoot(workDir), team);
+                if (!mailbox.members().contains(from))
+                    return ToolResult.errorWithoutSideEffects("发件人不是团队 " + team + " 的成员: " + from);
                 int delivered = mailbox.send(from, to, type, text);
                 if (wake != null) wake.run();
                 return ToolResult.success("已投递 " + delivered + " 个邮箱（" + from + " → " + to + "）");

@@ -23,8 +23,8 @@ import com.minion.core.tools.PathLocks;
  * <p>消息类型：text、shutdown_request、plan_approval_request、plan_approval_response。
  * 每条消息唯一 messageId；<b>接收方持久化已读游标</b>（read-cursors/{agent}.json）防重启重复消费。
  * 写入在锁内「读取→追加→原子替换」；跨进程用 {@code .lock} 文件锁（java.nio FileLock）。
- * 广播（to="*"）逐 inbox 各写一份（每成员独立去重）。损坏 inbox 按空重建（fail-closed 告警），
- * 不静默合并他人数据。
+ * 广播（to="*"）逐 inbox 各写一份（每成员独立去重）。损坏的 inbox / 游标不再按空重建：复制为 .corrupt-{时间} 后抛 IOException，
+ * 停在 recovery_required（2026-12-03）。执行链与结果链见 {@link TeamDeliveryLedger}：ack 只在结果落盘并投递之后。
  */
 public final class TeamMailbox {
 
@@ -41,16 +41,22 @@ public final class TeamMailbox {
         public long time;
     }
 
+    private final Path teamsRoot;
+    private final String team;
     private final Path teamDir;
     private final Path inboxes;
     private final Path cursors;
 
     public TeamMailbox(Path teamsRoot, String team) {
         if (team == null || !team.matches("[A-Za-z0-9_.-]{1,64}")) throw new IllegalArgumentException("Invalid team name");
+        this.teamsRoot = teamsRoot;
+        this.team = team;
         this.teamDir = teamsRoot.resolve(team);
         this.inboxes = teamDir.resolve("inboxes");
         this.cursors = teamDir.resolve("read-cursors");
     }
+
+    public String team() { return team; }
 
     /** 创建团队目录与成员 inbox（幂等；members 至少含 lead） */
     public synchronized void create(List<String> members) throws IOException {
@@ -124,14 +130,26 @@ public final class TeamMailbox {
         return new ArrayList<Message>(read(inboxes.resolve(agent + ".json")));
     }
 
-    /** 确认消费到最后一条（游标原子持久化；重启不重复消费） */
+    /** 确认消费到最后一条（游标原子持久化；重启不重复消费）。
+     *  游标只向前推进：传入的 messageId 不在 inbox 里或已在前一次游标之前（补投旧 outbox 时会发生）则不动，避免倒退重投。 */
     public synchronized void ack(String agent, String lastMessageId) throws IOException {
         requireAgent(agent);
+        int target = indexOf(inboxes.resolve(agent + ".json"), lastMessageId);
+        if (target < 0) return;
+        String cursor = readCursor(agent);
+        int current = cursor == null ? -1 : indexOf(inboxes.resolve(agent + ".json"), cursor);
+        if (current >= target) return;
         Files.createDirectories(cursors);
         Path cur = cursors.resolve(agent + ".json");
         Path tmp = cursors.resolve(agent + ".json.tmp");
         Files.write(tmp, ("{\"lastMessageId\":\"" + lastMessageId + "\"}").getBytes(StandardCharsets.UTF_8));
         Files.move(tmp, cur, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private int indexOf(Path box, String messageId) throws IOException {
+        List<Message> messages = read(box);
+        for (int i = 0; i < messages.size(); i++) if (messageId.equals(messages.get(i).messageId)) return i;
+        return -1;
     }
 
     /** 删除团队：停成员、清目录由调用方确认；本方法删除 inbox/cursor 数据（不可逆） */
@@ -212,9 +230,18 @@ public final class TeamMailbox {
             for (Message m : parsed) if (m != null && m.messageId != null) unique.put(m.messageId, m);
             return new ArrayList<Message>(unique.values());
         } catch (RuntimeException corrupt) {
-            com.minion.core.diagnostics.DiagnosticLog.warn("team", "inbox 损坏按空重建: " + file);
-            return new ArrayList<Message>();
+            // 2026-12-03：损坏不再按空重建——那会把 inbox 里的消息和恢复证据静默清掉。隔离备份 + 停在 recovery_required
+            throw quarantine(file, corrupt);
         }
+    }
+
+    /** 把损坏的文件复制为 .corrupt-{时间} 后抛 IOException（调用方不得把它当空数据继续） */
+    private static IOException quarantine(Path file, RuntimeException corrupt) throws IOException {
+        Path backup = file.resolveSibling(file.getFileName() + ".corrupt-" + System.currentTimeMillis());
+        Files.createDirectories(file.getParent());
+        Files.copy(file, backup, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        com.minion.core.diagnostics.DiagnosticLog.warn("team", "团队邮箱文件损坏，已隔离到 " + backup + "；停在 recovery_required，不按空重建: " + corrupt);
+        return new IOException("团队邮箱文件损坏（已备份到 " + backup.getFileName() + "），需人工核对后再继续: " + file.getFileName());
     }
 
     private String readCursor(String agent) throws IOException {
@@ -226,9 +253,13 @@ public final class TeamMailbox {
             Object v = raw == null ? null : raw.get("lastMessageId");
             return v instanceof String ? (String) v : null;
         } catch (RuntimeException corrupt) {
-            return null;
+            // 游标损坏若按“没有游标”处理会把整箱消息重投一遍（= 重复执行）：同样隔离 + 停下
+            throw quarantine(cur, corrupt);
         }
     }
+
+    /** 执行链 / 结果链账本（与邮箱同一团队目录；2026-12-03） */
+    public TeamDeliveryLedger ledger() { return new TeamDeliveryLedger(teamsRoot, team); }
 
     private static void requireAgent(String name) {
         if (name == null || !name.matches("[A-Za-z0-9_.-]{1,64}"))

@@ -375,6 +375,9 @@ public class Config {
      *  内网 Win7 若中文回落不理想，可填 "Microsoft YaHei UI", sans-serif 之类整条字体栈（2026-12-03） */
     public String uiFontFamily() { String v = get("ui.font.family", ""); return v == null ? "" : v.trim(); }
 
+    /** 团队回执投递失败多少次后进 dead_letter（team.outbox.maxAttempts，默认 300；之后仍可人工重投） */
+    public int teamOutboxMaxAttempts() { return clampInt(get("team.outbox.maxAttempts", "300"), 300, 1, 100000); }
+
     private static int clampInt(String raw, int fallback, int min, int max) {
         int v; try { v = Integer.parseInt(raw == null ? "" : raw.trim()); } catch (NumberFormatException e) { v = fallback; }
         return Math.max(min, Math.min(max, v));

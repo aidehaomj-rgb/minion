@@ -41,9 +41,9 @@ public class TeammateRunnerTest {
         runner.stopAll();
     }
 
-    /** 回执写不回去（lead 的邮箱锁被占）：重试后仍失败就记事件、照常 ack——不重放（重放=再跑一遍有副作用的工具），
-     *  也不记成“消息处理失败”（那一轮其实成功了） */
-    @Test public void undeliverableReplyIsReportedAndStillAcked() throws Exception {
+    /** 回执写不回去（lead 的邮箱锁被占，2026-12-03 开发说明 §4.2）：结果落 outbox、不 ack、不重跑；
+     *  锁一释放下一轮先补投，补投成功才推进游标。全程只执行一次。 */
+    @Test public void undeliverableReplyStaysInOutboxAndIsRedeliveredWithoutRerun() throws Exception {
         Path work = tmp.newFolder().toPath();
         com.minion.core.config.Config config = com.minion.core.config.Config.load(work);
         com.minion.core.llm.FakeLlmClient llm = new com.minion.core.llm.FakeLlmClient();
@@ -61,17 +61,107 @@ public class TeammateRunnerTest {
              java.nio.channels.FileLock held = ch.lock()) {
             assertEquals(1, mailbox.send("lead", "worker1", "text", "去看看"));
             long deadline = System.currentTimeMillis() + 20000;
-            while (System.currentTimeMillis() < deadline
-                    && (!runner.events().toString().contains("reply-undelivered") || !"idle".equals(t.status())))
+            while (System.currentTimeMillis() < deadline && !runner.events().toString().contains("reply-undelivered"))
                 Thread.sleep(100);
             assertTrue(runner.events().toString(), runner.events().toString().contains("reply-undelivered"));
             assertFalse(runner.events().toString(), runner.events().toString().contains("message-failed"));
-            assertEquals("idle", t.status());
+            // 不 ack：消息仍在游标之后；结果已落 outbox
+            assertEquals("没 ack，消息仍可读到", 1, mailbox.receive("worker1").size());
+            java.util.List<TeamDeliveryLedger.OutboxRecord> outbox = mailbox.ledger().outbox("worker1");
+            assertEquals(1, outbox.size());
+            assertEquals(TeamDeliveryLedger.OUTBOX_PENDING, outbox.get(0).status);
+            assertTrue(outbox.get(0).text, outbox.get(0).text.contains("完成：已读 3 个文件"));
+            assertEquals("attempt 停在 returned_pending", TeamDeliveryLedger.RETURNED_PENDING,
+                    mailbox.ledger().latestFor("worker1", mailbox.receive("worker1").get(0).messageId).status);
         }
-        // 确实 ack 了：worker1 不会再收到这条消息（不会重跑）
+        // 锁释放：下一轮补投成功，游标推进，不再重跑
+        long deadline = System.currentTimeMillis() + 20000;
+        while (System.currentTimeMillis() < deadline && !runner.events().toString().contains("reply-redelivered"))
+            Thread.sleep(100);
+        assertTrue(runner.events().toString(), runner.events().toString().contains("reply-redelivered"));
         assertTrue(mailbox.receive("worker1").isEmpty());
-        assertTrue(mailbox.inboxSnapshot("lead").isEmpty());
+        assertTrue(mailbox.inboxSnapshot("lead").get(0).text, mailbox.inboxSnapshot("lead").get(0).text.contains("完成：已读 3 个文件"));
+        assertEquals(TeamDeliveryLedger.OUTBOX_DELIVERED, mailbox.ledger().outbox("worker1").get(0).status);
+        assertEquals("只执行了一次（账本里只有一条尝试）", 1, mailbox.ledger().attempts("worker1").size());
         runner.stopAll();
+    }
+
+    /** 崩溃在 ack 前（2026-12-03 §4.2 第 5 条）：重启时 running 的尝试转 interrupted_needs_review，消息不重跑、游标推进、留记录 */
+    @Test public void crashBeforeAckIsNotReplayedAfterRestart() throws Exception {
+        Path work = tmp.newFolder().toPath();
+        com.minion.core.config.Config config = com.minion.core.config.Config.load(work);
+        com.minion.core.llm.FakeLlmClient llm = new com.minion.core.llm.FakeLlmClient();
+        llm.addTurn("不该被跑到");
+        com.minion.core.config.ModelConfig mc = new com.minion.core.config.ModelConfig();
+        mc.modelName = "fake"; mc.displayName = "fake";
+        TeamMailbox mailbox = new TeamMailbox(work.resolve(".minion").resolve("teams"), "t5");
+        mailbox.create(java.util.Arrays.asList("lead", "worker1"));
+        assertEquals(1, mailbox.send("lead", "worker1", "text", "上次跑到一半进程没了"));
+        String messageId = mailbox.receive("worker1").get(0).messageId;
+        // 模拟上一个进程：拿到租约、进入 running，然后消失（没 ack）
+        TeamDeliveryLedger stale = mailbox.ledger();
+        TeamDeliveryLedger.ExecutionAttempt ghost = stale.begin("worker1", messageId, "ghost-process", false);
+        assertNotNull(ghost);
+        stale.markRunning("worker1", ghost.attemptId);
+
+        TeammateRunner runner = new TeammateRunner(work.toString(), config, () -> mc, m -> llm);
+        TeammateRunner.Teammate t = runner.start("t5", "worker1");
+        long deadline = System.currentTimeMillis() + 20000;
+        while (System.currentTimeMillis() < deadline && !mailbox.receive("worker1").isEmpty())
+            Thread.sleep(100);
+        assertTrue("游标应推进（不再反复读到）", mailbox.receive("worker1").isEmpty());
+        assertEquals("不得重跑（没有新尝试）", 1, mailbox.ledger().attempts("worker1").size());
+        TeamDeliveryLedger.ExecutionAttempt latest = mailbox.ledger().latestFor("worker1", messageId);
+        assertEquals(TeamDeliveryLedger.INTERRUPTED_NEEDS_REVIEW, latest.status);
+        assertEquals("unknown", latest.sideEffectStatus);
+        assertTrue(runner.events().toString(), runner.events().toString().contains("skipped"));
+        assertTrue(mailbox.ledger().recoverySummary("worker1").contains("interrupted_needs_review"));
+        runner.stopAll();
+    }
+
+    /** 已证明没开始执行（副作用 none）的终态尝试：允许按原 messageId 新建 attempt，旧的保留审计 */
+    @Test public void provedNoSideEffectAttemptCanBeRetriedWithNewAttempt() throws Exception {
+        Path work = tmp.newFolder().toPath();
+        TeamMailbox mailbox = new TeamMailbox(work.resolve(".minion").resolve("teams"), "t6");
+        mailbox.create(java.util.Arrays.asList("lead", "worker1"));
+        TeamDeliveryLedger ledger = mailbox.ledger();
+        TeamDeliveryLedger.ExecutionAttempt first = ledger.begin("worker1", "m1", "p1", false);
+        ledger.finish("worker1", first.attemptId, TeamDeliveryLedger.FAILED, "none", "模型配置缺失，没开始执行");
+        assertNull("终态且不允许新建：不重跑", ledger.begin("worker1", "m1", "p2", false));
+        TeamDeliveryLedger.ExecutionAttempt second = ledger.begin("worker1", "m1", "p2", true);
+        assertNotNull(second);
+        assertNotEquals(first.attemptId, second.attemptId);
+        assertEquals(2, ledger.attempts("worker1").size());
+        assertEquals("旧尝试保留", TeamDeliveryLedger.FAILED, ledger.attempts("worker1").get(0).status);
+        // 有副作用不确定的终态：即便 allowNewAttempt 也不重跑
+        ledger.finish("worker1", second.attemptId, TeamDeliveryLedger.INTERRUPTED_NEEDS_REVIEW, "unknown", null);
+        assertNull(ledger.begin("worker1", "m1", "p3", true));
+        // 运行中：绝不重复启动
+        TeamDeliveryLedger.ExecutionAttempt live = ledger.begin("worker1", "m2", "p3", false);
+        ledger.markRunning("worker1", live.attemptId);
+        assertNull(ledger.begin("worker1", "m2", "p4", true));
+    }
+
+    /** 身份（2026-12-03 §4.3）：成员以自己的名义发信；没有身份拒绝；非 lead 不能发 shutdown_request / 建 / 删团队 */
+    @Test public void senderIdentityComesFromRuntimeNotFromModel() throws Exception {
+        String workDir = tmp.newFolder().toPath().toString();
+        TeamMailbox mailbox = new TeamMailbox(TeamTools.teamsRoot(workDir), "alpha");
+        mailbox.create(java.util.Arrays.asList("lead", "dev1", "dev2"));
+        com.google.gson.JsonObject args = new com.google.gson.JsonParser().parse(
+                "{\"team\":\"alpha\",\"from\":\"lead\",\"to\":\"dev2\",\"text\":\"我这边完成了\"}").getAsJsonObject();
+        com.minion.core.tools.ToolResult sent = new TeamTools.SendMessageTool(workDir, null, "dev1").execute(args);
+        assertTrue(sent.output, sent.ok);
+        assertEquals("忽略模型传的 from，用运行时身份", "dev1", mailbox.inboxSnapshot("dev2").get(0).from);
+        com.minion.core.tools.ToolResult noIdentity = new TeamTools.SendMessageTool(workDir, null, null).execute(args);
+        assertFalse(noIdentity.ok);
+        assertTrue(noIdentity.output, noIdentity.output.contains("没有团队身份"));
+        assertEquals(1, mailbox.inboxSnapshot("dev2").size());
+        com.google.gson.JsonObject shutdown = new com.google.gson.JsonParser().parse(
+                "{\"team\":\"alpha\",\"to\":\"dev2\",\"type\":\"shutdown_request\",\"text\":\"停\"}").getAsJsonObject();
+        com.minion.core.tools.ToolResult forbidden = new TeamTools.SendMessageTool(workDir, null, "dev1").execute(shutdown);
+        assertFalse("成员不能发 shutdown_request", forbidden.ok);
+        assertFalse(new TeamTools.TeamCreateTool(workDir, false).execute(args).ok);
+        assertFalse(new TeamTools.TeamDeleteTool(workDir, false).execute(args).ok);
     }
 
     /** 锁只是被短暂占着：投递会隔 REPLY_RETRY_MS 重试，锁一释放就送达；一直占着则试满 REPLY_ATTEMPTS 次才放弃 */

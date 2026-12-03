@@ -79,17 +79,39 @@ public class TeamMailboxTest {
         catch (IOException expected) { }
     }
 
-    /** 损坏 inbox：按空重建（fail-closed 告警，不抛异常不丢团队） */
-    @Test public void corruptInboxRebuildsAsEmpty() throws Exception {
-        TeamMailbox mb = box("eps");
+    /** 损坏 inbox（2026-12-03 起不再按空重建）：复制为 .corrupt-{时间}、抛 IOException 停在 recovery_required；
+     *  人工核对（删掉坏文件 / 用备份恢复）后才能继续，不静默清掉消息 */
+    @Test public void corruptInboxIsQuarantinedAndStopsRecovery() throws Exception {
+        Path root = tmp.newFolder("teams").toPath();
+        TeamMailbox mb = new TeamMailbox(root, "eps");
+        mb.create(Arrays.asList("lead", "dev1"));
         mb.send("lead", "dev1", "text", "old");
-        Path inbox = tmp.getRoot().toPath().resolve("teams").resolve("eps")
-                .resolve("inboxes").resolve("dev1.json");
+        Path inbox = root.resolve("eps").resolve("inboxes").resolve("dev1.json");
         Files.write(inbox, "not json".getBytes(StandardCharsets.UTF_8));
+        try { mb.receive("dev1"); fail("损坏应停下，不能按空处理"); }
+        catch (java.io.IOException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("损坏")); }
+        try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(inbox.getParent(), "dev1.json.corrupt-*")) {
+            assertTrue("应有隔离备份", ds.iterator().hasNext());
+        }
+        assertEquals("坏文件原样保留（不覆盖唯一副本）", "not json", new String(Files.readAllBytes(inbox), StandardCharsets.UTF_8).trim());
+        // 往损坏的 inbox 追加同样拒绝（不能把新消息写进坏文件）
+        try { mb.send("lead", "dev1", "text", "two"); fail("损坏的 inbox 不能追加"); }
+        catch (java.io.IOException expected) { }
+        // 人工恢复坏 inbox 后可继续收发
+        Files.write(inbox, "[]".getBytes(StandardCharsets.UTF_8));
         assertTrue(mb.receive("dev1").isEmpty());
-        // 重建后可继续收发
         mb.send("lead", "dev1", "text", "new");
         assertEquals(1, mb.receive("dev1").size());
+        // 游标损坏同样停下：按“没有游标”处理会把整箱消息重投一遍（= 重复执行）
+        Path root2 = tmp.newFolder("teams2").toPath();
+        TeamMailbox mb2 = new TeamMailbox(root2, "cur");
+        mb2.create(Arrays.asList("lead", "dev1"));
+        mb2.send("lead", "dev1", "text", "one");
+        mb2.ack("dev1", mb2.receive("dev1").get(0).messageId);
+        Path cursor = root2.resolve("cur").resolve("read-cursors").resolve("dev1.json");
+        Files.write(cursor, "{broken".getBytes(StandardCharsets.UTF_8));
+        try { mb2.receive("dev1"); fail("游标损坏应停下"); }
+        catch (java.io.IOException expected) { }
     }
 
     /** 非法团队/成员名拒绝（路径穿越防护） */
