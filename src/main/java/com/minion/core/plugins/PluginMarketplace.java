@@ -218,11 +218,24 @@ public final class PluginMarketplace {
 
     private static void deleteRecursively(Path dir) {
         if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
-        try {
-            if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS))
-                try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) { for (Path p : stream) deleteRecursively(p); }
-            Files.deleteIfExists(dir);
-        } catch (Exception ignored) { /* 删不掉留着：登记已移除，不影响使用 */ }
+        for(int attempt=0;attempt<3;attempt++){
+            try{
+                forceWritable(dir);
+                if (Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS))
+                    try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+                        for (Path p : stream) deleteRecursively(p);
+                    }
+                Files.deleteIfExists(dir);
+                if(!Files.exists(dir,LinkOption.NOFOLLOW_LINKS))return;
+            }catch(Exception ignored){ }
+            try{Thread.sleep(100);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();return;}
+        }
+    }
+
+    private static void forceWritable(Path path){
+        try{Files.setAttribute(path,"dos:readonly",false,LinkOption.NOFOLLOW_LINKS);}
+        catch(Exception ignored){ }
+        try{path.toFile().setWritable(true,true);}catch(Exception ignored){ }
     }
 
     /** 列出市场内插件（directory / git 的克隆缓存直读子目录，逐个读 manifest；.git 这类隐藏目录不算插件） */

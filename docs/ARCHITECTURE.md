@@ -198,6 +198,16 @@ com.minion
 
 > 改动以上常量须在设计阶段说明理由，不随手改。
 
+## 多子 Agent 长任务可靠性（2026-12-03）
+
+- 消息、执行、结果三链分离：`TeamDeliveryLedger` 以 messageId/attemptId 去重，结果先落 outbox，投递成功才 ack；崩溃在 ack 前只进入人工复核，不自动重放有副作用的执行。
+- `OutputMerge` 对隔离写任务使用 base/ours/theirs 行级三方合并；冲突或不确定编码不写主目标，合并后仍必须有新的联合验证回执。
+- 子 Agent 转录使用 `<id>.jsonl + <id>.json` 快照；大正文外置 blob，恢复流式读快照和事件尾部，半行、seq 缺口、未知版本或哈希不符会隔离备份并停止自动恢复。
+- 同一 `team + worker` 持有持久 Session、AgentLoop、LlmClient 和 ToolRegistry；每条消息继续同一上下文，模型变化只重建目标成员。
+- `AgentRunBudget` 由根任务持有并传给 DAG/team 子 Agent，累计 token、模型请求、子 Agent、墙钟和手工重试；0 表示不限制，达到边界进入 `paused_budget`。
+- `ModelRequestAdmission` 只保证进程内同端点公平准入；等待超时返回可重试限流失败，不再超时后直接发请求。
+- 上述隔离仍是协作式资源边界，不是 OS 沙箱；多个 Minion 进程之间也没有共享限流。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

@@ -153,8 +153,8 @@ public class AgentLoopPhaseContractTest {
         }
         // 门禁块内每条路径都以继续或结束收尾：放行后的那个 break 紧跟在“继续”映射之后
         assertTrue(has(runTurn, "if \\(gate\\.exit == RoundExit\\.RESTART_ROUND\\) continue;\\s*break;"));
-        // 循环里的裸出口共 8 处：循环头 5 个 break + 2 个 continue，三处相位编排各一对映射（含门禁放行的 break）
-        assertEquals(8, count(runTurn, "(?<![\\w.])break\\s*;"));
+        // 循环里的裸出口共 9 处：原有 8 处 + 根任务共享预算达到边界时的暂停出口
+        assertEquals(9, count(runTurn, "(?<![\\w.])break\\s*;"));
         assertEquals(5, count(runTurn, "(?<![\\w.])continue\\s*;"));
     }
 

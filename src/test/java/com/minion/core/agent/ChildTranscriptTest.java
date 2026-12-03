@@ -117,4 +117,20 @@ public class ChildTranscriptTest {
             assertTrue(expected.getMessage().contains("快照主版本未知"));
         }
     }
+
+    @Test public void legacyJsonOver32MbRestoresByStreaming()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("legacy-big.json");
+        int targetBytes=33*1024*1024;
+        char[] chunk=new char[8192];java.util.Arrays.fill(chunk,'x');
+        try(java.io.BufferedWriter writer=Files.newBufferedWriter(snapshot,StandardCharsets.UTF_8)){
+            writer.write("{\"assignment\":\"旧任务\",\"messages\":[{\"role\":\"USER\",\"content\":\"");
+            int written=0;
+            while(written<targetBytes){writer.write(chunk);written+=chunk.length;}
+            writer.write("\"}]}");
+        }
+        ChildTranscript.Restored restored=transcript(snapshot).restore();
+        assertEquals(1,restored.messages.size());
+        assertEquals("USER",restored.messages.get(0).role.name());
+        assertTrue(restored.messages.get(0).content.length()>=targetBytes);
+    }
 }
