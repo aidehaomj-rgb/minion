@@ -45,6 +45,46 @@ public class ChildTranscriptTest {
         assertEquals(new String(chars),restored.messages.get(2).content);
     }
 
+    @Test public void snapshotExternalizesLargeMessagesAndRestoresByHash()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("snapshot-ref.json");
+        ChildTranscript log=transcript(snapshot);
+        List<Message> messages=new ArrayList<Message>();
+        messages.add(Message.system("system"));
+        messages.add(Message.user("第一轮"));
+        log.save("running",messages,fields());
+        char[] chars=new char[70000];java.util.Arrays.fill(chars,'y');
+        messages.add(Message.user(new String(chars)));
+        log.save("paused",messages,fields());
+
+        String snapshotJson=new String(Files.readAllBytes(snapshot),StandardCharsets.UTF_8);
+        assertTrue("快照里的大正文必须是外置引用",snapshotJson.contains("\"messageRef\""));
+        assertFalse("快照文件不能再次内嵌 70KB 正文",snapshotJson.contains(new String(chars)));
+        ChildTranscript.Restored restored=transcript(snapshot).restore();
+        assertEquals(3,restored.messages.size());
+        assertEquals(new String(chars),restored.messages.get(2).content);
+    }
+
+    @Test public void anotherLiveWriterCannotInterleaveTheSameTranscript()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("writer.json");
+        long previous=ChildTranscript.ownerLeaseMillis;
+        ChildTranscript.ownerLeaseMillis=60_000L;
+        try{
+            List<Message> messages=new ArrayList<Message>();
+            messages.add(Message.system("system"));messages.add(Message.user("一"));
+            transcript(snapshot).save("running",messages,fields());
+            try{
+                transcript(snapshot).save("running",messages,fields());
+                fail("另一个新鲜写租约持有者必须被拒绝");
+            }catch(java.io.IOException expected){
+                assertTrue(expected.getMessage(),expected.getMessage().contains("另一个进程"));
+            }
+            ChildTranscript.ownerLeaseMillis=0L;
+            transcript(snapshot).save("paused",messages,fields());
+        }finally{
+            ChildTranscript.ownerLeaseMillis=previous;
+        }
+    }
+
     @Test public void shrinkingMessagesAfterCompactionResetsTranscriptCursor()throws Exception{
         Path snapshot=tmp.getRoot().toPath().resolve("child.json");
         ChildTranscript log=transcript(snapshot);

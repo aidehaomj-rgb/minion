@@ -52,6 +52,15 @@ public class TeamMailboxTest {
         assertTrue(mb.receive("dev2").isEmpty());
     }
 
+    @Test public void explicitMessageIdMakesRepeatedDeliveryIdempotent() throws Exception {
+        TeamMailbox mb = box("stable-id");
+        mb.send("lead", "dev1", "text", "同一个结果", "stable-delivery-1");
+        mb.send("lead", "dev1", "text", "同一个结果", "stable-delivery-1");
+        List<Message> messages = mb.inboxSnapshot("dev1");
+        assertEquals("稳定投递 id 重投不能产生第二条可见消息", 1, messages.size());
+        assertEquals("stable-delivery-1", messages.get(0).messageId);
+    }
+
     /** ack 前重读返回同批（at-least-once） */
     @Test public void receiveWithoutAckReplays() throws Exception {
         TeamMailbox mb = box("beta");

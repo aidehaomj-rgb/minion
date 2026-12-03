@@ -102,21 +102,29 @@ public class TeammateRunnerTest {
         TeamDeliveryLedger stale = mailbox.ledger();
         TeamDeliveryLedger.ExecutionAttempt ghost = stale.begin("worker1", messageId, "ghost-process", false);
         assertNotNull(ghost);
-        stale.markRunning("worker1", ghost.attemptId);
-
         TeammateRunner runner = new TeammateRunner(work.toString(), config, () -> mc, m -> llm);
-        TeammateRunner.Teammate t = runner.start("t5", "worker1");
-        long deadline = System.currentTimeMillis() + 20000;
-        while (System.currentTimeMillis() < deadline && !mailbox.receive("worker1").isEmpty())
-            Thread.sleep(100);
-        assertTrue("游标应推进（不再反复读到）", mailbox.receive("worker1").isEmpty());
-        assertEquals("不得重跑（没有新尝试）", 1, mailbox.ledger().attempts("worker1").size());
-        TeamDeliveryLedger.ExecutionAttempt latest = mailbox.ledger().latestFor("worker1", messageId);
-        assertEquals(TeamDeliveryLedger.INTERRUPTED_NEEDS_REVIEW, latest.status);
-        assertEquals("unknown", latest.sideEffectStatus);
-        assertTrue(runner.events().toString(), runner.events().toString().contains("skipped"));
-        assertTrue(mailbox.ledger().recoverySummary("worker1").contains("interrupted_needs_review"));
-        runner.stopAll();
+        long previousLease = TeamDeliveryLedger.leaseTtlMillis;
+        TeamDeliveryLedger.leaseTtlMillis = 1;
+        stale.markRunning("worker1", ghost.attemptId, "ghost-process");
+        Thread.sleep(20);
+        try {
+            TeammateRunner.Teammate t = runner.start("t5", "worker1");
+            long deadline = System.currentTimeMillis() + 20000;
+            while (System.currentTimeMillis() < deadline
+                    && !TeamDeliveryLedger.INTERRUPTED_NEEDS_REVIEW.equals(
+                    mailbox.ledger().latestFor("worker1", messageId).status))
+                Thread.sleep(100);
+            assertEquals("不得重跑（没有新尝试）", 1, mailbox.ledger().attempts("worker1").size());
+            TeamDeliveryLedger.ExecutionAttempt latest = mailbox.ledger().latestFor("worker1", messageId);
+            assertEquals(TeamDeliveryLedger.INTERRUPTED_NEEDS_REVIEW, latest.status);
+            assertEquals("unknown", latest.sideEffectStatus);
+            assertTrue("没有 delivered outbox 时不得 ack", !mailbox.receive("worker1").isEmpty());
+            assertTrue(runner.events().toString(), runner.events().toString().contains("skipped"));
+            assertTrue(mailbox.ledger().recoverySummary("worker1").contains("interrupted_needs_review"));
+        } finally {
+            TeamDeliveryLedger.leaseTtlMillis = previousLease;
+            runner.stopAll();
+        }
     }
 
     /** 已证明没开始执行（副作用 none）的终态尝试：允许按原 messageId 新建 attempt，旧的保留审计 */
@@ -138,7 +146,7 @@ public class TeammateRunnerTest {
         assertNull(ledger.begin("worker1", "m1", "p3", true));
         // 运行中：绝不重复启动
         TeamDeliveryLedger.ExecutionAttempt live = ledger.begin("worker1", "m2", "p3", false);
-        ledger.markRunning("worker1", live.attemptId);
+        ledger.markRunning("worker1", live.attemptId, "p3");
         assertNull(ledger.begin("worker1", "m2", "p4", true));
     }
 
@@ -300,6 +308,83 @@ public class TeammateRunnerTest {
             assertFalse(one.thread.isAlive());
             assertTrue("停止一个成员不能关闭另一个成员的线程",two.thread.isAlive());
         }finally{runner.stopAll();}
+    }
+
+    @Test public void resultPersistenceFailureNeverAcksTheMessage()throws Exception{
+        Path work=tmp.newFolder().toPath();
+        com.minion.core.config.Config config=com.minion.core.config.Config.load(work);
+        com.minion.core.llm.FakeLlmClient llm=new com.minion.core.llm.FakeLlmClient();
+        llm.addTurn("结果正文已经生成");
+        com.minion.core.config.ModelConfig mc=new com.minion.core.config.ModelConfig();
+        mc.modelName="fake";mc.displayName="fake";
+        TeamMailbox mailbox=new TeamMailbox(work.resolve(".minion").resolve("teams"),"persist-fail");
+        mailbox.create(java.util.Arrays.asList("lead","worker1"));
+        Path blockedOutbox=work.resolve(".minion/teams/persist-fail/outbox");
+        Files.write(blockedOutbox,new byte[]{1});
+        TeammateRunner runner=new TeammateRunner(work.toString(),config,()->mc,m->llm);
+        runner.start("persist-fail","worker1");
+        try{
+            mailbox.send("lead","worker1","text","生成结果");
+            long deadline=System.currentTimeMillis()+20000;
+            while(System.currentTimeMillis()<deadline&&!runner.events().toString().contains("persistence-failed"))
+                Thread.sleep(100);
+            assertTrue(runner.events().toString(),runner.events().toString().contains("persistence-failed"));
+            assertEquals("outbox 落盘失败时必须保留未 ack 的原消息",1,mailbox.receive("worker1").size());
+        }finally{runner.stopAll();}
+    }
+
+    @Test public void deadLetterIsNotAcknowledgedAsDelivered()throws Exception{
+        Path work=tmp.newFolder().toPath();
+        com.minion.core.config.Config config=com.minion.core.config.Config.load(work);
+        com.minion.core.llm.FakeLlmClient llm=new com.minion.core.llm.FakeLlmClient();
+        llm.addTurn("完成，但回执投不出去");
+        com.minion.core.config.ModelConfig mc=new com.minion.core.config.ModelConfig();
+        mc.modelName="fake";mc.displayName="fake";
+        TeamMailbox mailbox=new TeamMailbox(work.resolve(".minion").resolve("teams"),"dead");
+        mailbox.create(java.util.Arrays.asList("lead","worker1"));
+        TeammateRunner runner=new TeammateRunner(work.toString(),config,()->mc,m->llm);
+        int previous=TeamDeliveryLedger.maxDeliveryAttempts;
+        TeamDeliveryLedger.maxDeliveryAttempts=1;
+        Path lock=work.resolve(".minion/teams/dead/inboxes/lead.json.lock");
+        try(java.nio.channels.FileChannel ch=java.nio.channels.FileChannel.open(lock,
+                java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE);
+            java.nio.channels.FileLock held=ch.lock()){
+            runner.start("dead","worker1");
+            mailbox.send("lead","worker1","text","执行并回执");
+            long deadline=System.currentTimeMillis()+20000;
+            while(System.currentTimeMillis()<deadline&&mailbox.ledger().deadLetters("worker1").isEmpty())
+                Thread.sleep(100);
+            assertEquals("投递超界应进入 dead_letter",1,mailbox.ledger().deadLetters("worker1").size());
+            assertEquals("dead_letter 不是 delivered，不能 ack",1,mailbox.receive("worker1").size());
+            assertEquals(0,mailbox.inboxSnapshot("lead").size());
+        }finally{
+            TeamDeliveryLedger.maxDeliveryAttempts=previous;
+            runner.stopAll();
+        }
+    }
+
+    @Test public void sameWorkerCannotBeConsumedByTwoRunners()throws Exception{
+        Path work=tmp.newFolder().toPath();
+        com.minion.core.config.Config config=com.minion.core.config.Config.load(work);
+        TeamMailbox mailbox=new TeamMailbox(work.resolve(".minion").resolve("teams"),"one-owner");
+        mailbox.create(java.util.Arrays.asList("lead","worker1"));
+        mailbox.send("lead","worker1","text","只允许一个消费者");
+        Path lock=work.resolve(".minion/teams/one-owner/workers/worker1.runner.lock");
+        Files.createDirectories(lock.getParent());
+        try(java.nio.channels.FileChannel ch=java.nio.channels.FileChannel.open(lock,
+                java.nio.file.StandardOpenOption.CREATE,java.nio.file.StandardOpenOption.WRITE);
+            java.nio.channels.FileLock held=ch.lock()){
+            TeammateRunner runner=new TeammateRunner(work.toString(),config);
+            try{
+                TeammateRunner.Teammate t=runner.start("one-owner","worker1");
+                long deadline=System.currentTimeMillis()+10000;
+                while(System.currentTimeMillis()<deadline&&!runner.events().toString().contains("worker-lock"))
+                    Thread.sleep(50);
+                assertTrue(runner.events().toString(),runner.events().toString().contains("worker-lock"));
+                assertEquals("recovery_required",t.status);
+                assertEquals("未持有成员锁的 Runner 不得消费并 ack",1,mailbox.receive("worker1").size());
+            }finally{runner.stopAll();}
+        }
     }
 
     private static void awaitDelivered(TeamMailbox mailbox,String worker,int count)throws Exception{

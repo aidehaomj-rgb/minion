@@ -416,6 +416,8 @@ public class AgentLoop {
     public boolean budgetEnabled = true;
     /** 宿主控制的根任务预算；默认不限，由主循环共享给全部 DAG 子 Agent。 */
     public volatile AgentRunBudget runBudget = AgentRunBudget.unlimited();
+    /** true=交互式根会话；每轮用户任务开始时重置共享预算。Teammate 等后台根应关闭。 */
+    public volatile boolean resetRunBudgetOnRootTurn = true;
     /** §2.2 元数据驱动并行（tools.parallel.metadataDriven 默认 false=按名判定的 V68 现状） */
     public boolean toolsParallelMetadataDriven = false;
     /** §8.2 协调器模式（agent.coordinatorMode 默认 false）：system prompt 增补分工段 */
@@ -1344,7 +1346,8 @@ public class AgentLoop {
                                 ToolExecutionGuard.MutationAuthorizer authorizer,
                                 ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
                                 long timeoutMillis,boolean worktreeCommands) {
-        runBudget.childStarted();
+        if(!runBudget.tryStartChild())
+            return "根任务子 Agent 数达到上限，未启动新的子 Agent";
         String result="子Agent未执行"; SubAgentLoop sub=null; boolean registered=false, duplicate=false;
         ChildAgentUi childUi=new ChildAgentUi(ui,child.id,preStartedChildUi.remove(child.id));
         if(resume&&child.model!=null&&!child.model.trim().isEmpty()
@@ -1453,7 +1456,8 @@ public class AgentLoop {
         boolean unverifiedReturn="returned_needs_review".equals(child.status)
                 &&child.stopDecision!=null&&child.stopDecision.reviewUnavailable;
         if(!retry&&("reviewed".equals(child.status)||("returned_needs_review".equals(child.status)&&!unverifiedReturn))) return "子Agent已返回；请先核对，确需重新执行可使用重试";
-        if(retry)runBudget.manualRetry();
+        if(retry&&!runBudget.tryManualRetry())
+            return "根任务手工重试数达到上限，未启动新的重试";
         String result=executeChild(child,!retry); persistSession(); return result;
     }
     public boolean stopSubAgent(String id) {
@@ -2283,6 +2287,7 @@ public class AgentLoop {
 
     /** Queued inputs explicitly start a new task, even when their text says "continue". */
     public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) {
+        if (resetRunBudgetOnRootTurn) runBudget.beginRootRun();
         // §1.2/§1.4/§1.5 每轮状态重置：过载计数、升档标记、token 预算
         consecutiveOverloads = 0;
         lengthEscalationUsed = false;

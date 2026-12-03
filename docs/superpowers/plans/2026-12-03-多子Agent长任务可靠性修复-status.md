@@ -1,6 +1,6 @@
 # Minion 多子 Agent 长任务可靠性修复状态
 
-基线：`main` / `2.4.20` 之后的工作包 A-F。目标仍为 Windows 7 SP1 x64、8GB、JDK 8、JavaFX 8、内网离线。
+基线：`main` / `2.4.20` 之后的工作包 A-F 及 2.4.22 复审收口。目标仍为 Windows 7 SP1 x64、8GB、JDK 8、JavaFX 8、内网离线。
 
 ## 已完成代码与定向测试
 
@@ -10,6 +10,7 @@
 - [x] D 持久 Teammate：`0e5aea7a` / 同成员复用 Session/AgentLoop/client，重启恢复，单成员资源隔离。
 - [x] E 共享预算、准入与 headless：`8c5aebb8` / `AgentRunBudget`、准入超时 fail-closed、独立子客户端。
 - [x] F 自动化收口：全量 `mvn test`、Surefire XML 核对、README/ARCHITECTURE/实施状态同步。
+- [x] 复审收口：dead_letter 不 ack、持久化失败不 ack、稳定 deliveryId 防重、租约心跳/TTL、账本与成员 Runner 跨进程锁、普通子 Agent 身份隔离、预算原子准入与 reasoning token、ChildTranscript 单写者与大正文外置。
 
 ## 明确未完成的外部验收
 
@@ -28,9 +29,9 @@
 
 ## 本机自动化结果
 
-- 全量 `mvn test`：`3746` 项，`0` 失败，`0` 错误，`43` 跳过，`509` 个 Surefire 测试类。
+- 全量 `mvn test`：`3760` 项，`0` 失败，`0` 错误，`42` 跳过，`510` 个 Surefire 测试类。
 - 新增跳过项：Windows Job Object 拒绝 `taskkill` 子进程时，孤儿进程真实清扫测试按环境限制跳过；普通 Win7/桌面环境仍须实测。
 - JDK 8 `mvn -DskipTests package`：通过。
-- 构建产物：`target/minion-0.1.0.jar`，`28,726,429` bytes。
-- SHA-256：`D1DA0A8D2D7D794B714E039B4BB7D64D305DF1BA3AAB5C68043CEC167E517524`。
+- 构建产物：`target/minion-0.1.0.jar`，`28,765,481` bytes。
+- SHA-256：`6FC5E1574822B34BA7B823FB6955CA9A7400FF017119CB07013C8CE50C71BF84`。
 - 字节码 major `52`。

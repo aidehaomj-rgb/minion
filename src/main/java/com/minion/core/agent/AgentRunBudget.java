@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class AgentRunBudget {
     private final long maxTokens,maxWallMillis,maxRequests,maxChildren,maxManualRetries;
-    private final long startedNanos=System.nanoTime();
+    private final AtomicLong startedNanos=new AtomicLong(System.nanoTime());
     private final AtomicLong tokens=new AtomicLong();
     private final AtomicLong requests=new AtomicLong();
     private final AtomicLong children=new AtomicLong();
@@ -28,12 +28,35 @@ public final class AgentRunBudget {
     }
     public static AgentRunBudget ofTokens(long maxTokens){return of(maxTokens,0,0,0,0);}
 
+    /** 根用户任务真正开始时重置本次墙钟与计数；子 Agent 必须共享该对象，不能调用此方法。 */
+    public void beginRootRun(){
+        startedNanos.set(System.nanoTime());
+        tokens.set(0);requests.set(0);children.set(0);manualRetries.set(0);
+    }
+
     public void beginRequest(){requests.incrementAndGet();}
-    public void childStarted(){children.incrementAndGet();}
-    public void manualRetry(){manualRetries.incrementAndGet();}
+    /** 原子准入：最多恰好放行 N 个子 Agent；超额时计数不增加。 */
+    public boolean tryStartChild(){
+        if(maxChildren<=0)return true;
+        while(true){
+            long current=children.get();
+            if(current>=maxChildren)return false;
+            if(children.compareAndSet(current,current+1))return true;
+        }
+    }
+    /** 原子准入：最多恰好放行 N 次手工重试。 */
+    public boolean tryManualRetry(){
+        if(maxManualRetries<=0)return true;
+        while(true){
+            long current=manualRetries.get();
+            if(current>=maxManualRetries)return false;
+            if(manualRetries.compareAndSet(current,current+1))return true;
+        }
+    }
     public void record(Usage usage){
         if(usage==null)return;
-        long total=usage.totalTokens>0?usage.totalTokens:(long)usage.inputTokens+usage.outputTokens+usage.reasoningTokens;
+        long detailed=(long)usage.inputTokens+usage.outputTokens+usage.reasoningTokens;
+        long total=Math.max(Math.max(0,usage.totalTokens),Math.max(0,detailed));
         if(total>0)tokens.addAndGet(total);
     }
 
@@ -47,7 +70,7 @@ public final class AgentRunBudget {
         return null;
     }
 
-    public long elapsedMillis(){return Math.max(0,(System.nanoTime()-startedNanos)/1_000_000L);}
+    public long elapsedMillis(){return Math.max(0,(System.nanoTime()-startedNanos.get())/1_000_000L);}
     public long tokens(){return tokens.get();}
     public long requests(){return requests.get();}
     public long children(){return children.get();}

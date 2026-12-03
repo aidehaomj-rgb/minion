@@ -3,6 +3,7 @@ package com.minion.core.team;
 import com.google.gson.JsonObject;
 import com.minion.core.tools.SchemaGenerator;
 import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.ToolResult;
 
 import java.io.IOException;
@@ -16,6 +17,21 @@ import java.util.List;
  * 协调器模式切片接入；本切片先落邮箱工具与消息收发。
  */
 public final class TeamTools {
+
+    /** 工具注册身份：只有根会话可见 lead 管理工具；普通结构化子 Agent 没有团队身份。 */
+    public enum RegistrationRole { LEAD, NONE }
+
+    public static void register(ToolRegistry registry, String workDir, Runnable wake, RegistrationRole role) {
+        if (registry == null) throw new IllegalArgumentException("registry is required");
+        if (role == RegistrationRole.LEAD) {
+            registry.register(new TeamCreateTool(workDir, true));
+            registry.register(new TeamDeleteTool(workDir, true));
+            registry.register(new SendMessageTool(workDir, wake, "lead"));
+        } else {
+            // 保留工具面但明确拒绝，避免普通子 Agent 默认继承 lead 身份。
+            registry.register(new SendMessageTool(workDir, wake, null));
+        }
+    }
 
     /** 邮箱根：{workDir}/.minion/teams */
     public static Path teamsRoot(String workDir) {

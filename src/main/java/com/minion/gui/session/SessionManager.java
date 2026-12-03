@@ -772,6 +772,10 @@ public class SessionManager {
         return newRegistry(ctx,session,ctx.workspace);
     }
     private ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace) {
+        return newRegistry(ctx, session, workspace, com.minion.core.team.TeamTools.RegistrationRole.LEAD);
+    }
+    private ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace,
+                                     com.minion.core.team.TeamTools.RegistrationRole teamRole) {
         ToolRegistry registry = new ToolRegistry();
         String skillsDir = ctx.skillsDir;
         ConfirmGate gate = ctx.confirmGate;
@@ -815,10 +819,7 @@ public class SessionManager {
         }
         if (config.teamEnabled()) {   // §8.3 团队邮箱工具（默认 false；replica-offline 开启）
             String workDir = workspace.workDir();
-            registry.register(new com.minion.core.team.TeamTools.TeamCreateTool(workDir));
-            registry.register(new com.minion.core.team.TeamTools.TeamDeleteTool(workDir));
-            registry.register(new com.minion.core.team.TeamTools.SendMessageTool(
-                    workDir,teamRunnerFor(ctx)::wake));
+            com.minion.core.team.TeamTools.register(registry, workDir, teamRunnerFor(ctx)::wake, teamRole);
         }
         // §Cron 定时任务登记面：同一 LocalJobs 账本（唯一真源；新任务默认不启用，用户工作台门控）
         try {
@@ -1704,7 +1705,8 @@ public class SessionManager {
                 int safe=safeContextLimit(mc,child);
                 TaskState.Child prior=parent.taskState.child(id);
                 if(prior!=null&&mc.displayName.equals(prior.model)&&prior.maxContextTokens>=8192) safe=Math.min(safe,prior.maxContextTokens);
-                ToolRegistry tools=newRegistry(ctx,child,isolated);
+                ToolRegistry tools=newRegistry(ctx,child,isolated,
+                        com.minion.core.team.TeamTools.RegistrationRole.NONE);
                 tools.register(new com.minion.core.tools.TodoWriteTool(child.todos));
                 return new AgentRuntime(client,mc.displayName,safe,mc.compressThreshold,mc.maxOutputTokens,mc.stableContextTokens,tools,isolated,true);
             } catch(RuntimeException e) { client.close(); throw e; }

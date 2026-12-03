@@ -86,6 +86,14 @@ public final class TeamMailbox {
 
     /** 发送：to=* 广播到全部成员（不含发送者自己）；否则写入单个 inbox。返回送达 inbox 数 */
     public synchronized int send(String from, String to, String type, String text) throws IOException {
+        return send(from, to, type, text, null);
+    }
+
+    /**
+     * 发送并允许指定 messageId。outbox 重投使用稳定的 outboxId 作为 messageId：
+     * 若“已送达、状态尚未落盘”时崩溃，重启后再次发送同一 id 会被 inbox 去重，不会产生第二条可见消息。
+     */
+    public synchronized int send(String from, String to, String type, String text, String messageId) throws IOException {
         requireAgent(from);
         List<String> targets = new ArrayList<String>();
         if (BROADCAST.equals(to)) {
@@ -98,7 +106,9 @@ public final class TeamMailbox {
         }
         for (String target : targets) {
             Message m = new Message();
-            m.messageId = UUID.randomUUID().toString();
+            m.messageId = messageId == null || messageId.trim().isEmpty()
+                    ? UUID.randomUUID().toString()
+                    : messageId.trim();
             m.from = from;
             m.to = target;
             m.type = type == null || type.trim().isEmpty() ? "text" : type;
@@ -142,8 +152,14 @@ public final class TeamMailbox {
         Files.createDirectories(cursors);
         Path cur = cursors.resolve(agent + ".json");
         Path tmp = cursors.resolve(agent + ".json.tmp");
-        Files.write(tmp, ("{\"lastMessageId\":\"" + lastMessageId + "\"}").getBytes(StandardCharsets.UTF_8));
-        Files.move(tmp, cur, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        ReentrantLock cursorLock=PathLocks.forPath(cur);
+        cursorLock.lock();
+        try {
+            Files.write(tmp, ("{\"lastMessageId\":\"" + lastMessageId + "\"}").getBytes(StandardCharsets.UTF_8));
+            Files.move(tmp, cur, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            cursorLock.unlock();
+        }
     }
 
     private int indexOf(Path box, String messageId) throws IOException {
@@ -165,6 +181,13 @@ public final class TeamMailbox {
         jvmLock.lock();
         try {
             List<Message> current = read(box);
+            boolean duplicate = false;
+            for (Message existing : current)
+                if (existing != null && m.messageId.equals(existing.messageId)) {
+                    duplicate = true;
+                    break;
+                }
+            if (duplicate) return;
             current.add(m);
             writeLocked(box, current);
         } finally {
@@ -220,6 +243,16 @@ public final class TeamMailbox {
     }
 
     private List<Message> read(Path file) throws IOException {
+        ReentrantLock jvmLock=PathLocks.forPath(file);
+        jvmLock.lock();
+        try {
+            return readUnlocked(file);
+        } finally {
+            jvmLock.unlock();
+        }
+    }
+
+    private List<Message> readUnlocked(Path file) throws IOException {
         if (!Files.isRegularFile(file)) return new ArrayList<Message>();
         try {
             List<Message> parsed = GSON.fromJson(new String(Files.readAllBytes(file), StandardCharsets.UTF_8),
@@ -246,6 +279,16 @@ public final class TeamMailbox {
 
     private String readCursor(String agent) throws IOException {
         Path cur = cursors.resolve(agent + ".json");
+        ReentrantLock jvmLock=PathLocks.forPath(cur);
+        jvmLock.lock();
+        try {
+            return readCursorUnlocked(cur);
+        } finally {
+            jvmLock.unlock();
+        }
+    }
+
+    private String readCursorUnlocked(Path cur) throws IOException {
         if (!Files.isRegularFile(cur)) return null;
         try {
             Map<String, Object> raw = GSON.fromJson(new String(Files.readAllBytes(cur), StandardCharsets.UTF_8),

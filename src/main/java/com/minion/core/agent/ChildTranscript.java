@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -22,6 +23,9 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+
+import com.minion.core.tools.PathLocks;
 
 /**
  * 子 Agent 转录的增量层（2026-12-03，开发说明《多子 Agent 长任务可靠性修复》§6.1 / §6.2）。
@@ -44,13 +48,19 @@ final class ChildTranscript {
     static final int INLINE_LIMIT = 64 * 1024;
     /** 超过这个大小不再自动恢复（流式读取本可更大，但这么大的转录几乎必然是失控输出） */
     static final long HARD_LIMIT = 512L * 1024 * 1024;
+    /** 跨进程写租约；每个保存点续租。只有过期后才允许另一个进程接管。 */
+    static volatile long ownerLeaseMillis = 30L * 60 * 1000;
+    static volatile int lockWaitSeconds = 5;
 
     private static final Gson GSON = new Gson();
 
     private final Path snapshotFile;
     private final Path logFile;
     private final Path blobDir;
+    private final Path lockFile;
+    private final Path ownerFile;
     private final int snapshotEvery;
+    private final String ownerToken = UUID.randomUUID().toString();
 
     /** 已写成事件（或快照）的消息数：messages 下标小于它的都已持久化 */
     int transcribed;
@@ -64,6 +74,8 @@ final class ChildTranscript {
         String name = snapshotFile.getFileName().toString().replaceFirst("\\.json$", "");
         this.logFile = snapshotFile.resolveSibling(name + ".jsonl");
         this.blobDir = snapshotFile.resolveSibling(name + ".blobs");
+        this.lockFile = snapshotFile.resolveSibling(name + ".transcript.lock");
+        this.ownerFile = snapshotFile.resolveSibling(name + ".transcript.owner.json");
         this.snapshotEvery = Math.max(1, snapshotEvery);
     }
 
@@ -73,14 +85,21 @@ final class ChildTranscript {
      *  @param status 当前状态；非 running 一律写快照
      *  @param fields 快照里除 messages / lastEventSeq 之外的字段（调用方按当前状态填好） */
     void save(String status, List<Message> messages, JsonObject fields) throws IOException {
-        boolean shrunk = messages.size() < transcribed;
-        boolean full = !"running".equals(status) || eventsSinceSnapshot >= snapshotEvery
-                || !Files.exists(snapshotFile, LinkOption.NOFOLLOW_LINKS) || shrunk;
-        appendEvents(messages);
-        if (full) {
-            writeSnapshot(status, messages, fields);
-            transcribed = messages.size();
-        }
+        withTranscriptLock(new IoOp<Void>() {
+            @Override public Void run() throws IOException {
+                claimOwner(System.currentTimeMillis());
+                boolean shrunk = messages.size() < transcribed;
+                boolean full = !"running".equals(status) || eventsSinceSnapshot >= snapshotEvery
+                        || !Files.exists(snapshotFile, LinkOption.NOFOLLOW_LINKS) || shrunk;
+                appendEvents(messages);
+                if (full) {
+                    writeSnapshot(status, messages, fields);
+                    transcribed = messages.size();
+                }
+                if (!"running".equals(status)) Files.deleteIfExists(ownerFile);
+                return null;
+            }
+        });
     }
 
     private void appendEvents(List<Message> messages) throws IOException {
@@ -121,7 +140,24 @@ final class ChildTranscript {
         record.addProperty("schemaVersion", SCHEMA);
         record.addProperty("status", status);
         record.addProperty("lastEventSeq", lastSeq);
-        record.add("messages", GSON.toJsonTree(messages));
+        com.google.gson.JsonArray stored = new com.google.gson.JsonArray();
+        for (Message message : messages) {
+            String json = GSON.toJson(message);
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > INLINE_LIMIT) {
+                Files.createDirectories(blobDir);
+                String blobId = "snapshot-" + UUID.randomUUID().toString();
+                Path blob = blobDir.resolve(blobId);
+                Files.write(blob, bytes);
+                JsonObject ref = new JsonObject();
+                ref.addProperty("messageRef", blob.getFileName().toString());
+                ref.addProperty("payloadSha256", FileEvidence.hash(bytes));
+                stored.add(ref);
+            } else {
+                stored.add(GSON.toJsonTree(message));
+            }
+        }
+        record.add("messages", stored);
         Files.createDirectories(snapshotFile.getParent());
         Path temp = snapshotFile.resolveSibling(snapshotFile.getFileName() + ".tmp");
         Files.write(temp, GSON.toJson(record).getBytes(StandardCharsets.UTF_8));
@@ -137,6 +173,12 @@ final class ChildTranscript {
 
     /** 流式读快照 + 重放事件尾部。任何无法确认的情况都抛 IOException（调用方不自动恢复）。 */
     Restored restore() throws IOException {
+        return withTranscriptLock(new IoOp<Restored>() {
+            @Override public Restored run() throws IOException { return restoreLocked(); }
+        });
+    }
+
+    private Restored restoreLocked() throws IOException {
         Restored out = new Restored();
         long snapshotSeq = 0;
         if (Files.isRegularFile(snapshotFile)) {
@@ -151,7 +193,23 @@ final class ChildTranscript {
                     String name = reader.nextName();
                     if ("messages".equals(name)) {
                         reader.beginArray();
-                        while (reader.hasNext()) out.messages.add(GSON.fromJson(reader, Message.class));
+                        while (reader.hasNext()) {
+                            com.google.gson.JsonElement element = JsonParser.parseReader(reader);
+                            Message message;
+                            if (element.isJsonObject() && element.getAsJsonObject().has("messageRef")) {
+                                JsonObject ref = element.getAsJsonObject();
+                                Path blob = blobDir.resolve(ref.get("messageRef").getAsString());
+                                if (!Files.isRegularFile(blob) || !PathsGuardLike.inside(blobDir, blob))
+                                    throw quarantine(snapshotFile, "快照外置消息缺失: " + blob.getFileName());
+                                byte[] bytes = Files.readAllBytes(blob);
+                                if (!ref.has("payloadSha256") || !ref.get("payloadSha256").getAsString().equals(FileEvidence.hash(bytes)))
+                                    throw quarantine(snapshotFile, "快照外置消息哈希不符: " + blob.getFileName());
+                                message = GSON.fromJson(new String(bytes, StandardCharsets.UTF_8), Message.class);
+                            } else {
+                                message = GSON.fromJson(element, Message.class);
+                            }
+                            if (message != null) out.messages.add(message);
+                        }
                         reader.endArray();
                     } else if ("schemaVersion".equals(name)) {
                         schemaSeen = true;
@@ -229,6 +287,72 @@ final class ChildTranscript {
         }
     }
 
+    private interface IoOp<T> { T run() throws IOException; }
+
+    private <T> T withTranscriptLock(IoOp<T> operation) throws IOException {
+        ReentrantLock jvmLock = PathLocks.forPath(lockFile);
+        jvmLock.lock();
+        try {
+            Files.createDirectories(lockFile.getParent());
+            try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 FileLock ignored = acquireLock(channel)) {
+                return operation.run();
+            }
+        } finally {
+            jvmLock.unlock();
+        }
+    }
+
+    private static FileLock acquireLock(FileChannel channel) throws IOException {
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(Math.max(0, lockWaitSeconds));
+        while (true) {
+            try {
+                FileLock lock = channel.tryLock();
+                if (lock != null) return lock;
+            } catch (java.nio.channels.OverlappingFileLockException overlapping) {
+                throw new IOException("子Agent转录锁在本进程内被重复获取");
+            }
+            if (System.nanoTime() >= deadline)
+                throw new IOException("子Agent转录正被另一个 Minion 进程占用，" + lockWaitSeconds + " 秒内没有释放");
+            try { Thread.sleep(50); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("等待子Agent转录锁时被中断");
+            }
+        }
+    }
+
+    private static final class OwnerLease {
+        String token;
+        String process;
+        long updatedAt;
+    }
+
+    private void claimOwner(long now) throws IOException {
+        OwnerLease current = null;
+        if (Files.isRegularFile(ownerFile)) {
+            try {
+                current = GSON.fromJson(new String(Files.readAllBytes(ownerFile), StandardCharsets.UTF_8), OwnerLease.class);
+            } catch (RuntimeException corrupt) {
+                throw quarantine(ownerFile, "写租约损坏");
+            }
+        }
+        if (current != null && current.token != null && !ownerToken.equals(current.token)
+                && current.updatedAt > 0 && now - current.updatedAt < ownerLeaseMillis) {
+            throw new IOException("子Agent转录仍由另一个进程写入（owner=" + safeOwner(current.process)
+                    + "，最后心跳 " + (now - current.updatedAt) + "ms 前）");
+        }
+        OwnerLease lease = new OwnerLease();
+        lease.token = ownerToken;
+        lease.process = java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
+        lease.updatedAt = now;
+        com.minion.core.tools.AtomicFiles.writeText(ownerFile, GSON.toJson(lease), StandardCharsets.UTF_8);
+    }
+
+    private static String safeOwner(String value) {
+        return value == null ? "unknown" : value.replaceAll("[\\r\\n]", " ");
+    }
+
     private static void writeFully(FileChannel channel, ByteBuffer buffer) throws IOException {
         while (buffer.hasRemaining()) channel.write(buffer);
     }
@@ -242,11 +366,17 @@ final class ChildTranscript {
 
     /** 把当前日志挪到一边（恢复 / 重试后新日志从零开始）；返回归档路径，没有日志则 null */
     Path rotateLog(String reason) throws IOException {
-        if (!Files.isRegularFile(logFile)) return null;
-        Path moved = logFile.resolveSibling(logFile.getFileName() + "." + reason + "-" + UUID.randomUUID() + ".jsonl");
-        Files.move(logFile, moved, StandardCopyOption.REPLACE_EXISTING);
-        lastSeq = 0; eventsSinceSnapshot = 0;
-        return moved;
+        return withTranscriptLock(new IoOp<Path>() {
+            @Override public Path run() throws IOException {
+                claimOwner(System.currentTimeMillis());
+                if (!Files.isRegularFile(logFile)) return null;
+                Path moved = logFile.resolveSibling(logFile.getFileName() + "." + reason + "-" + UUID.randomUUID() + ".jsonl");
+                Files.move(logFile, moved, StandardCopyOption.REPLACE_EXISTING);
+                lastSeq = 0; eventsSinceSnapshot = 0;
+                Files.deleteIfExists(ownerFile);
+                return moved;
+            }
+        });
     }
 
     /** 外置正文目录（归档 / 清理用） */

@@ -71,4 +71,27 @@ public class TeamToolsTest {
         assertEquals("lead", mailbox.inboxSnapshot("dev1").get(1).from);
         assertFalse("from 不再是必填", send.schema().getAsJsonArray("required").toString().contains("from"));
     }
+
+    @Test public void onlyLeadRegistrationExposesManagementTools() throws Exception {
+        String workDir = tmp.getRoot().toString();
+        assertTrue(new TeamTools.TeamCreateTool(workDir)
+                .execute(args("{\"team\":\"roles\",\"members\":[\"lead\",\"dev1\"]}")).ok);
+
+        com.minion.core.tools.ToolRegistry lead = new com.minion.core.tools.ToolRegistry();
+        TeamTools.register(lead, workDir, null, TeamTools.RegistrationRole.LEAD);
+        assertNotNull(lead.get("TeamCreate"));
+        assertNotNull(lead.get("TeamDelete"));
+        assertTrue(lead.get("SendMessage").execute(args(
+                "{\"team\":\"roles\",\"to\":\"dev1\",\"text\":\"lead 消息\"}")).ok);
+
+        com.minion.core.tools.ToolRegistry child = new com.minion.core.tools.ToolRegistry();
+        TeamTools.register(child, workDir, null, TeamTools.RegistrationRole.NONE);
+        assertNull("普通结构化子 Agent 不能创建团队", child.get("TeamCreate"));
+        assertNull("普通结构化子 Agent 不能删除团队", child.get("TeamDelete"));
+        ToolResult denied = child.get("SendMessage").execute(args(
+                "{\"team\":\"roles\",\"to\":\"dev1\",\"text\":\"冒用 lead\"}"));
+        assertFalse(denied.ok);
+        assertTrue(denied.output, denied.output.contains("没有团队身份"));
+        assertEquals(1, new TeamMailbox(TeamTools.teamsRoot(workDir), "roles").inboxSnapshot("dev1").size());
+    }
 }

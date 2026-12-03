@@ -381,6 +381,16 @@ public class Config {
     /** 团队回执投递失败多少次后进 dead_letter（team.outbox.maxAttempts，默认 300；之后仍可人工重投） */
     public int teamOutboxMaxAttempts() { return clampInt(get("team.outbox.maxAttempts", "300"), 300, 1, 100000); }
 
+    /** 团队执行租约有效期（team.lease.ttlMs，默认 60000；进程崩溃后需等过期才允许恢复判定） */
+    public long teamLeaseTtlMillis() { return clampLong(get("team.lease.ttlMs", "60000"), 60000L, 5000L, 30 * 60 * 1000L); }
+
+    /** 团队执行租约心跳间隔（team.lease.heartbeatMs，默认 10000；自动限制为 TTL 的三分之一以内） */
+    public long teamLeaseHeartbeatMillis() {
+        long ttl = teamLeaseTtlMillis();
+        long value = clampLong(get("team.lease.heartbeatMs", "10000"), 10000L, 1000L, ttl);
+        return Math.max(1000L, Math.min(value, Math.max(1000L, ttl / 3)));
+    }
+
     private static int clampInt(String raw, int fallback, int min, int max) {
         int v; try { v = Integer.parseInt(raw == null ? "" : raw.trim()); } catch (NumberFormatException e) { v = fallback; }
         return Math.max(min, Math.min(max, v));

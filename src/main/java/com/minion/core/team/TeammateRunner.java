@@ -14,14 +14,20 @@ import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.confirm.ConfirmUi;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -121,7 +127,11 @@ public final class TeammateRunner {
         this.clientFactory=clientFactory;
         this.budgetSupplier=budgetSupplier;
         this.teamsRoot = Paths.get(workDir, ".minion", "teams");
-        if (config != null) TeamDeliveryLedger.maxDeliveryAttempts = config.teamOutboxMaxAttempts();
+        if (config != null) {
+            TeamDeliveryLedger.maxDeliveryAttempts = config.teamOutboxMaxAttempts();
+            TeamDeliveryLedger.leaseTtlMillis = config.teamLeaseTtlMillis();
+            TeamDeliveryLedger.leaseHeartbeatMillis = config.teamLeaseHeartbeatMillis();
+        }
     }
 
     /** 启动一个 teammate（线程即返回；线程内跑 AgentLoop 消费邮箱消息） */
@@ -198,26 +208,30 @@ public final class TeammateRunner {
      *  收到消息 → 取执行租约（同一 messageId 不重复启动）→ 跑一轮 → 结果先落 outbox → 投递成功才 ack。
      *  投不出去：不 ack、不重跑，下一轮先补投；崩溃在 ack 前：重启时 leased/running 转 interrupted_needs_review，不自动重放。 */
     private void runTeammate(String team, Teammate self) {
-        final String leaseOwner = "minion-teammate-" + self.name + "@" + Long.toHexString(System.currentTimeMillis());
+        final String leaseOwner = "minion-teammate-" + self.name + "@" + java.util.UUID.randomUUID();
         final TeamDeliveryLedger ledger = self.mailbox.ledger();
-        final TeamDeliveryLedger.Sender sender = (from, to, type, text) -> {
-            if (!deliverReply(self, from, to, type, text))
-                throw new IOException("回执写回 " + to + " 的邮箱失败（已重试 " + REPLY_ATTEMPTS + " 次）");
-        };
+        final WorkerLease workerLease;
         try {
-            int interrupted = ledger.recoverInterrupted(self.name, "重启时执行状态不明，不自动重放");
-            if (interrupted > 0) {
-                eventLog.add("recovery: " + team + ":" + self.name + " " + interrupted + " 条执行停在 interrupted_needs_review");
-                DiagnosticLog.warn("teammate", self.name + " 重启时发现 " + interrupted + " 条状态不明的执行，已标为待人工核对，不重跑");
-            }
-        } catch (IOException recoveryRequired) {
+            workerLease = WorkerLease.acquire(teamsRoot.resolve(team).resolve("workers"), self.name);
+        } catch (IOException occupied) {
             self.status = "recovery_required";
-            eventLog.add("recovery_required: " + team + ":" + self.name + " " + recoveryRequired.getMessage());
-            closeRuntime(self);
+            eventLog.add("worker-lock: " + team + ":" + self.name + " " + occupied.getMessage());
+            DiagnosticLog.warn("teammate", self.name + " 成员级锁不可用，本 Runner 不消费邮箱: " + occupied.getMessage());
             return;
         }
-        while (self.running.get()) {
+        final TeamDeliveryLedger.Sender sender = (deliveryId, from, to, type, text) -> {
+            if (!deliverReply(self, deliveryId, from, to, type, text))
+                throw new IOException("回执写回 " + to + " 的邮箱失败（已重试 " + REPLY_ATTEMPTS + " 次）");
+        };
+        final Set<String> reportedSkips = new HashSet<String>();
+        try {
+          while (self.running.get()) {
             try {
+                int interrupted = ledger.recoverInterrupted(self.name, "租约已过期，执行状态不明，不自动重放");
+                if (interrupted > 0) {
+                    eventLog.add("recovery: " + team + ":" + self.name + " " + interrupted + " 条过期租约停在 interrupted_needs_review");
+                    DiagnosticLog.warn("teammate", self.name + " 发现 " + interrupted + " 条过期执行，已标为待人工核对，不重跑");
+                }
                 // 上一轮没投出去的结果（锁被占 / 崩溃前）：先补投，不重跑
                 flushOutbox(team, self, ledger, sender);
                 List<TeamMailbox.Message> incoming = self.mailbox.receive(self.name);
@@ -231,37 +245,55 @@ public final class TeammateRunner {
                     }
                     TeamDeliveryLedger.ExecutionAttempt latest = ledger.latestFor(self.name, msg.messageId);
                     if (latest != null) {
-                        // 这条消息已有尝试：结果已落盘只补投；其余终态不重跑（人工核对），游标照常推进
+                        // 已有结果只补投；没有 delivered outbox 的消息绝不推进游标。
                         if (TeamDeliveryLedger.RETURNED_PENDING.equals(latest.status)) {
-                            if (ledger.deliverPending(self.name, sender)) {
+                            TeamDeliveryLedger.DeliveryResult delivered = ledger.deliverPending(self.name, sender);
+                            if (delivered.delivered(msg.messageId)) {
                                 self.mailbox.ack(self.name, msg.messageId);
                                 eventLog.add("reply-redelivered: " + team + ":" + self.name + " id=" + msg.messageId);
-                            } else eventLog.add("reply-undelivered: " + team + ":" + self.name + " id=" + msg.messageId);
+                            } else {
+                                eventLog.add("reply-undelivered: " + team + ":" + self.name + " id=" + msg.messageId);
+                            }
                         } else {
-                            eventLog.add("skipped: " + team + ":" + self.name + " id=" + msg.messageId + " 已有尝试 " + latest.status
-                                    + "，不重复执行（需人工核对）");
-                            self.mailbox.ack(self.name, msg.messageId);
+                            if (ledger.deliveredFor(self.name, msg.messageId)) {
+                                self.mailbox.ack(self.name, msg.messageId);
+                                eventLog.add("reply-reconciled: " + team + ":" + self.name + " id=" + msg.messageId);
+                            } else if (reportedSkips.add(msg.messageId)) {
+                                eventLog.add("skipped: " + team + ":" + self.name + " id=" + msg.messageId + " 已有尝试 " + latest.status
+                                        + "，没有 delivered 结果，不重复执行且不 ack（需人工核对）");
+                            }
                         }
                         continue;
                     }
                     TeamDeliveryLedger.ExecutionAttempt attempt = ledger.begin(self.name, msg.messageId, leaseOwner, false);
                     if (attempt == null) continue;   // 并发下别的线程刚拿到租约
-                    ledger.markRunning(self.name, attempt.attemptId);
+                    ledger.markRunning(self.name, attempt.attemptId, leaseOwner);
                     self.status = "working";
+                    final LeaseHeartbeat heartbeat = new LeaseHeartbeat(ledger, self.name, attempt.attemptId, leaseOwner);
+                    heartbeat.start();
                     try {
-                        String reply = executeOneTurn(team, self, msg.from, msg.text);
+                        String reply;
+                        try {
+                            reply = executeOneTurn(team, self, msg.from, msg.text);
+                        } catch (Exception messageFailure) {
+                            reply = "执行异常: " + messageFailure.getMessage();
+                            eventLog.add("message-failed: " + team + ":" + self.name
+                                    + " id=" + msg.messageId + " cause=" + messageFailure.getMessage());
+                        }
+                        heartbeat.assertHealthy();
                         ledger.persistResult(self.name, attempt.attemptId, msg.messageId, msg.from, reply);
-                    } catch (Exception messageFailure) {
-                        // 单条毒丸消息不能永久重放：记失败（副作用不确定）并确认跳过，lead 可重新派发
-                        ledger.finish(self.name, attempt.attemptId, TeamDeliveryLedger.FAILED, "unknown", messageFailure.getMessage());
-                        self.status = "error";
-                        eventLog.add("message-failed: " + team + ":" + self.name
-                                + " id=" + msg.messageId + " cause=" + messageFailure.getMessage());
-                        DiagnosticLog.warn("teammate", self.name + " 消息处理失败，已跳过: " + messageFailure.getMessage());
-                        self.mailbox.ack(self.name, msg.messageId);
-                        continue;
+                    } catch (Exception persistenceFailure) {
+                        // 业务失败也要先落 outbox；落盘失败则消息与租约都保留，绝不 ack。
+                        self.status = "persistence-failed";
+                        eventLog.add("persistence-failed: " + team + ":" + self.name
+                                + " id=" + msg.messageId + " cause=" + persistenceFailure.getMessage());
+                        DiagnosticLog.warn("teammate", self.name + " 结果持久化失败，不 ack: " + persistenceFailure.getMessage());
+                        return;
+                    } finally {
+                        heartbeat.close();
                     }
-                    if (ledger.deliverPending(self.name, sender)) {
+                    TeamDeliveryLedger.DeliveryResult delivered = ledger.deliverPending(self.name, sender);
+                    if (delivered.delivered(msg.messageId)) {
                         self.mailbox.ack(self.name, msg.messageId);
                         self.status = "idle";
                     } else {
@@ -288,9 +320,100 @@ public final class TeammateRunner {
                 self.status = "error";
                 try { Thread.sleep(5000); } catch (InterruptedException ie) { break; }
             }
+          }
+        } finally {
+            workerLease.close();
         }
         closeRuntime(self);
         self.status = "stopped";
+    }
+
+    /** 成员级跨进程独占锁：进程崩溃由 OS 自动释放，正常退出在 finally 释放。 */
+    private static final class WorkerLease implements AutoCloseable {
+        private final FileChannel channel;
+        private final FileLock lock;
+
+        private WorkerLease(FileChannel channel, FileLock lock) {
+            this.channel = channel;
+            this.lock = lock;
+        }
+
+        static WorkerLease acquire(Path workerRoot, String name) throws IOException {
+            Files.createDirectories(workerRoot);
+            Path lockFile = workerRoot.resolve(name + ".runner.lock");
+            FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            try {
+                FileLock lock = channel.tryLock();
+                if (lock == null) {
+                    channel.close();
+                    throw new IOException("同一团队成员正由另一个 Minion 进程运行: " + name);
+                }
+                return new WorkerLease(channel, lock);
+            } catch (java.nio.channels.OverlappingFileLockException occupied) {
+                channel.close();
+                throw new IOException("同一团队成员在本进程内已有 Runner: " + name);
+            } catch (IOException failed) {
+                try { channel.close(); } catch (IOException ignored) { }
+                throw failed;
+            }
+        }
+
+        @Override public void close() {
+            try { lock.release(); } catch (IOException ignored) { }
+            try { channel.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    /** 执行期间独立续租；续租失败会阻止结果持久化/ack，避免失效 owner 继续提交。 */
+    private static final class LeaseHeartbeat implements AutoCloseable {
+        private final TeamDeliveryLedger ledger;
+        private final String agent, attemptId, owner;
+        private final AtomicBoolean running = new AtomicBoolean(true);
+        private final java.util.concurrent.atomic.AtomicReference<IOException> failure =
+                new java.util.concurrent.atomic.AtomicReference<IOException>();
+        private Thread thread;
+
+        LeaseHeartbeat(TeamDeliveryLedger ledger, String agent, String attemptId, String owner) {
+            this.ledger = ledger; this.agent = agent; this.attemptId = attemptId; this.owner = owner;
+        }
+
+        void start() {
+            thread = new Thread(new Runnable() {
+                @Override public void run() {
+                    while (running.get()) {
+                        long wait = Math.max(250L, TeamDeliveryLedger.leaseHeartbeatMillis);
+                        try { Thread.sleep(wait); }
+                        catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
+                        if (!running.get()) return;
+                        try {
+                            if (!ledger.heartbeat(agent, attemptId, owner)) {
+                                failure.compareAndSet(null, new IOException("执行租约已失效: " + attemptId));
+                                return;
+                            }
+                        } catch (IOException failed) {
+                            failure.compareAndSet(null, failed);
+                            return;
+                        }
+                    }
+                }
+            }, "minion-team-lease-" + agent);
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        void assertHealthy() throws IOException {
+            IOException failed = failure.get();
+            if (failed != null) throw failed;
+        }
+
+        @Override public void close() {
+            running.set(false);
+            if (thread != null) {
+                thread.interrupt();
+                try { thread.join(TimeUnit.SECONDS.toMillis(2)); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            }
+        }
     }
 
     private void closeRuntime(Teammate self){
@@ -308,22 +431,24 @@ public final class TeammateRunner {
         for (TeamDeliveryLedger.OutboxRecord r : ledger.outbox(self.name))
             if (TeamDeliveryLedger.OUTBOX_PENDING.equals(r.status)) pending.add(r);
         if (pending.isEmpty()) return;
-        if (!ledger.deliverPending(self.name, sender)) {
+        TeamDeliveryLedger.DeliveryResult result = ledger.deliverPending(self.name, sender);
+        if (!result.pendingMessageIds.isEmpty() || !result.deadLetterMessageIds.isEmpty()) {
             eventLog.add("reply-undelivered: " + team + ":" + self.name + " " + pending.size() + " 条结果仍在 outbox");
-            return;
         }
         for (TeamDeliveryLedger.OutboxRecord r : pending) {
-            // 结果已送达：消息游标可以越过它（receive 按游标取，这里只推进到该条）
-            self.mailbox.ack(self.name, r.messageId);
-            eventLog.add("reply-redelivered: " + team + ":" + self.name + " id=" + r.messageId);
+            if (result.delivered(r.messageId)) {
+                // 只有 delivered 才能推进消息游标；dead_letter 留待人工重投。
+                self.mailbox.ack(self.name, r.messageId);
+                eventLog.add("reply-redelivered: " + team + ":" + self.name + " id=" + r.messageId);
+            }
         }
     }
 
     /** 回执投递：最多 {@link #REPLY_ATTEMPTS} 次、间隔 {@link #REPLY_RETRY_MS}；被停（中断）或仍失败返回 false */
-    static boolean deliverReply(Teammate self, String from, String to, String type, String text) {
+    static boolean deliverReply(Teammate self, String deliveryId, String from, String to, String type, String text) {
         for (int attempt = 1; ; attempt++) {
             try {
-                self.mailbox.send(from, to, type, text);
+                self.mailbox.send(from, to, type, text, deliveryId);
                 return true;
             } catch (IOException unavailable) {
                 if (attempt >= REPLY_ATTEMPTS) return false;
@@ -335,7 +460,7 @@ public final class TeammateRunner {
 
     /** 兼容旧测试 / 调用：以成员名义给 from 回一条 text */
     static boolean deliverReply(Teammate self, TeamMailbox.Message msg, String reply) {
-        return deliverReply(self, self.name, msg.from, "text", reply);
+        return deliverReply(self, java.util.UUID.randomUUID().toString(), self.name, msg.from, "text", reply);
     }
 
     /** 单轮执行：复用成员持久 Session/AgentLoop/client；模型配置变化时只重建本成员的运行时。 */
@@ -427,6 +552,7 @@ public final class TeammateRunner {
             loop.setSessionStore(store);
             loop.disableInteractiveQuestions(
                     "团队后台成员无人值守，必须使用现有资料继续；缺少信息时在回复中明确列出并交回 lead");
+            loop.resetRunBudgetOnRootTurn = false;
             if(Boolean.parseBoolean(config.get("trust.store.v2","true"))){
                 loop.ccHookSystem().attachTrustStore(
                         com.minion.core.security.ProjectTrustStore.load(Paths.get(workDir)));
