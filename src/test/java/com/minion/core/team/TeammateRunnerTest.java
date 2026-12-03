@@ -227,4 +227,90 @@ public class TeammateRunnerTest {
         runner.stopAll();
         assertTrue(runner.active().isEmpty());
     }
+
+    @Test public void sameWorkerReusesSessionAcrossMessages()throws Exception{
+        Path work=tmp.newFolder().toPath();
+        com.minion.core.config.Config config=com.minion.core.config.Config.load(work);
+        com.minion.core.llm.FakeLlmClient llm=new com.minion.core.llm.FakeLlmClient();
+        llm.addTurn("第一轮结论。"+com.minion.core.agent.AgentLoop.TASK_COMPLETE_MARKER);
+        llm.addTurn("第二轮已看到第一轮。"+com.minion.core.agent.AgentLoop.TASK_COMPLETE_MARKER);
+        com.minion.core.config.ModelConfig mc=new com.minion.core.config.ModelConfig();
+        mc.modelName="fake";mc.displayName="fake";
+        TeammateRunner runner=new TeammateRunner(work.toString(),config,()->mc,m->llm);
+        TeamMailbox mailbox=new TeamMailbox(work.resolve(".minion").resolve("teams"),"persist");
+        mailbox.create(java.util.Arrays.asList("lead","worker1"));
+        runner.start("persist","worker1");
+        try{
+            mailbox.send("lead","worker1","text","第一条任务");
+            awaitDelivered(mailbox,"worker1",1);
+            mailbox.send("lead","worker1","text","第二条任务");
+            awaitDelivered(mailbox,"worker1",2);
+            assertTrue("至少两轮模型请求",llm.requests.size()>=2);
+            assertTrue("第二轮请求必须包含第一轮真实结论",
+                    llm.requests.get(1).messages.stream().anyMatch(m->
+                            m.role==com.minion.core.llm.Message.Role.ASSISTANT
+                                    &&m.content!=null&&m.content.contains("第一轮结论")));
+            Path workerSession=work.resolve(".minion/teams/persist/workers/worker1/sessions");
+            try(java.util.stream.Stream<Path> files=Files.list(workerSession)){
+                assertTrue("持久成员必须有会话快照",files.anyMatch(p->p.getFileName().toString().endsWith(".json")));
+            }
+        }finally{runner.stopAll();}
+    }
+
+    @Test public void workerSessionSurvivesRunnerRestart()throws Exception{
+        Path work=tmp.newFolder().toPath();
+        com.minion.core.config.Config config=com.minion.core.config.Config.load(work);
+        com.minion.core.config.ModelConfig mc=new com.minion.core.config.ModelConfig();
+        mc.modelName="fake";mc.displayName="fake";
+        TeamMailbox mailbox=new TeamMailbox(work.resolve(".minion").resolve("teams"),"restart");
+        mailbox.create(java.util.Arrays.asList("lead","worker1"));
+        com.minion.core.llm.FakeLlmClient first=new com.minion.core.llm.FakeLlmClient();
+        first.addTurn("重启前的结论。"+com.minion.core.agent.AgentLoop.TASK_COMPLETE_MARKER);
+        TeammateRunner before=new TeammateRunner(work.toString(),config,()->mc,m->first);
+        before.start("restart","worker1");
+        try{
+            mailbox.send("lead","worker1","text","重启前任务");
+            awaitDelivered(mailbox,"worker1",1);
+        }finally{before.stopAll();}
+
+        com.minion.core.llm.FakeLlmClient after=new com.minion.core.llm.FakeLlmClient();
+        after.addTurn("重启后继续。"+com.minion.core.agent.AgentLoop.TASK_COMPLETE_MARKER);
+        TeammateRunner restarted=new TeammateRunner(work.toString(),config,()->mc,m->after);
+        restarted.start("restart","worker1");
+        try{
+            mailbox.send("lead","worker1","text","重启后任务");
+            awaitDelivered(mailbox,"worker1",2);
+            assertTrue("重启后的第二轮请求应恢复前一轮消息",
+                    after.lastRequestMessages.stream().anyMatch(m->
+                            m.role==com.minion.core.llm.Message.Role.ASSISTANT
+                                    &&m.content!=null&&m.content.contains("重启前的结论")));
+        }finally{restarted.stopAll();}
+    }
+
+    @Test public void stoppingOneTeammateDoesNotStopSibling()throws Exception{
+        Path work=tmp.newFolder().toPath();
+        com.minion.core.config.Config config=com.minion.core.config.Config.load(work);
+        TeammateRunner runner=new TeammateRunner(work.toString(),config);
+        new TeamMailbox(work.resolve(".minion").resolve("teams"),"owns").create(
+                java.util.Arrays.asList("lead","worker1","worker2"));
+        TeammateRunner.Teammate one=runner.start("owns","worker1");
+        TeammateRunner.Teammate two=runner.start("owns","worker2");
+        try{
+            runner.stop("worker1");
+            assertFalse(one.thread.isAlive());
+            assertTrue("停止一个成员不能关闭另一个成员的线程",two.thread.isAlive());
+        }finally{runner.stopAll();}
+    }
+
+    private static void awaitDelivered(TeamMailbox mailbox,String worker,int count)throws Exception{
+        long deadline=System.currentTimeMillis()+20000;
+        while(System.currentTimeMillis()<deadline){
+            int delivered=0;
+            for(TeamDeliveryLedger.OutboxRecord r:mailbox.ledger().outbox(worker))
+                if(TeamDeliveryLedger.OUTBOX_DELIVERED.equals(r.status))delivered++;
+            if(delivered>=count&&mailbox.receive(worker).isEmpty())return;
+            Thread.sleep(50);
+        }
+        fail("worker 未在时限内完成并投递 "+count+" 条结果："+mailbox.ledger().recoverySummary(worker));
+    }
 }

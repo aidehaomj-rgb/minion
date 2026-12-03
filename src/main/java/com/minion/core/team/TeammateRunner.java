@@ -7,6 +7,7 @@ import com.minion.core.config.ModelConfig;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.llm.DeepSeekClient;
 import com.minion.core.llm.LlmClient;
+import com.minion.core.storage.SessionStore;
 import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.confirm.ConfirmGate;
@@ -48,6 +49,9 @@ public final class TeammateRunner {
         /** 最近一轮的 loop（§4.7 TeammateIdle 通知借用其 ccHookSystem） */
         final java.util.concurrent.atomic.AtomicReference<com.minion.core.agent.AgentLoop> lastLoop =
                 new java.util.concurrent.atomic.AtomicReference<com.minion.core.agent.AgentLoop>();
+        /** 同一成员跨消息复用的 Session / AgentLoop / client（长任务可靠性 D）。 */
+        PersistentRuntime runtime;
+        final Object runtimeLock = new Object();
 
         Teammate(String team, String name, Thread thread, TeamMailbox mailbox) {
             this.team = team;
@@ -56,6 +60,37 @@ public final class TeammateRunner {
             this.mailbox = mailbox;
         }
         public String status() { return status; }
+    }
+
+    /** 一个成员独占的持久运行时；只由该成员的线程使用，关闭时只释放自己的资源。 */
+    private final class PersistentRuntime implements AutoCloseable {
+        final ModelConfig model;
+        final String fingerprint;
+        final Session session;
+        final SessionStore store;
+        final LlmClient llm;
+        final com.minion.core.agent.AgentLoop loop;
+        private boolean closed;
+
+        PersistentRuntime(ModelConfig model,String fingerprint,Session session,SessionStore store,
+                          LlmClient llm,com.minion.core.agent.AgentLoop loop){
+            this.model=model;this.fingerprint=fingerprint;this.session=session;this.store=store;this.llm=llm;this.loop=loop;
+        }
+
+        synchronized void checkpoint() {
+            if(closed)return;
+            try{loop.persistSession();}catch(Exception failed){
+                DiagnosticLog.warn("teammate","成员检查点保存失败: "+failed.getMessage());
+            }
+        }
+
+        @Override public synchronized void close(){
+            if(closed)return;
+            checkpoint();
+            closed=true;
+            try{loop.shutdown();}catch(Exception ignored){ }
+            try{llm.close();}catch(Exception ignored){ }
+        }
     }
 
     private final Path teamsRoot;
@@ -113,7 +148,12 @@ public final class TeammateRunner {
         if(loop!=null)loop.interrupt();
         if(t.thread!=null)t.thread.interrupt();
         try { t.thread.join(5000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-        eventLog.add("stopped: " + t.team + ":" + t.name);
+        if(t.thread==null||!t.thread.isAlive()){
+            closeRuntime(t);
+            eventLog.add("stopped: " + t.team + ":" + t.name);
+        }else{
+            eventLog.add("stop-timeout: " + t.team + ":" + t.name+"（线程未在 5 秒内退出，资源保持到线程自行收尾）");
+        }
     }
 
     /** 停止全部 */
@@ -165,6 +205,7 @@ public final class TeammateRunner {
         } catch (IOException recoveryRequired) {
             self.status = "recovery_required";
             eventLog.add("recovery_required: " + team + ":" + self.name + " " + recoveryRequired.getMessage());
+            closeRuntime(self);
             return;
         }
         while (self.running.get()) {
@@ -240,7 +281,17 @@ public final class TeammateRunner {
                 try { Thread.sleep(5000); } catch (InterruptedException ie) { break; }
             }
         }
+        closeRuntime(self);
         self.status = "stopped";
+    }
+
+    private void closeRuntime(Teammate self){
+        synchronized(self.runtimeLock){
+            PersistentRuntime runtime=self.runtime;
+            self.runtime=null;
+            self.lastLoop.set(null);
+            if(runtime!=null)runtime.close();
+        }
     }
 
     /** 补投 outbox 里 pending 的结果；投完才推进对应消息的游标 */
@@ -279,62 +330,116 @@ public final class TeammateRunner {
         return deliverReply(self, self.name, msg.from, "text", reply);
     }
 
-    /** 单轮执行：构造独立 AgentLoop（受限工具集）跑一次 prompt */
+    /** 单轮执行：复用成员持久 Session/AgentLoop/client；模型配置变化时只重建本成员的运行时。 */
     private String executeOneTurn(String team, Teammate self, String from, String prompt) {
         final String name = self.name;
-        LlmClient llm=null;
-        com.minion.core.agent.AgentLoop loop=null;
         try {
-            Workspace workspace = new Workspace(workDir);
             ModelConfig mc=modelSupplier==null?legacyModel():modelSupplier.get();
             if(mc==null)return "执行失败: 没有可用模型配置";
+            PersistentRuntime runtime=runtimeFor(team,self,mc.copy());
+            com.minion.core.agent.AgentLoop loop=runtime.loop;
+            Session session=runtime.session;
+            int fromIndex=session.messages.size();
+            loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
+                    +"\n来自 "+from+" 的任务:\n"+prompt);
+            boolean ok = loop.lastTurnSucceeded();
+            String reply=null;
+            // 只取本轮新追加的 assistant 消息，不能拿到上一轮结论
+            for (int i = session.messages.size() - 1; i >= fromIndex; i--) {
+                com.minion.core.llm.Message m = session.messages.get(i);
+                if (m.role == com.minion.core.llm.Message.Role.ASSISTANT
+                        && m.content != null && !m.content.trim().isEmpty()) {
+                    reply=(ok ? "" : "[部分完成] ") + m.content;break;
+                }
+            }
+            runtime.checkpoint();
+            reply=reply!=null?reply:(ok ? "（完成，无文本输出）" : "（执行失败）");
+            self.lastResult=reply;
+            notifyIdle(team,self,loop);
+            return reply;
+        } catch (Exception e) {
+            return "执行异常: " + e.getMessage();
+        }
+    }
+
+    private PersistentRuntime runtimeFor(String team,Teammate self,ModelConfig model)throws Exception{
+        synchronized(self.runtimeLock){
+            String fingerprint=fingerprint(model);
+            PersistentRuntime current=self.runtime;
+            if(current!=null&&!current.closed&&fingerprint.equals(current.fingerprint))return current;
+            if(current!=null)current.close();
+            PersistentRuntime created=createRuntime(team,self,model,fingerprint);
+            self.runtime=created;
+            self.lastLoop.set(created.loop);
+            return created;
+        }
+    }
+
+    private PersistentRuntime createRuntime(String team,Teammate self,ModelConfig model,String fingerprint)throws Exception{
+        Workspace workspace=new Workspace(workDir);
+        Path workerRoot=teamsRoot.resolve(team).resolve("workers").resolve(safeName(self.name));
+        Path sessions=workerRoot.resolve("sessions");
+        SessionStore store=new SessionStore(sessions);
+        String stableId="worker-"+java.util.UUID.nameUUIDFromBytes(
+                (team+":"+self.name).getBytes(StandardCharsets.UTF_8)).toString();
+        Path sessionFile=sessions.resolve(stableId+".json");
+        Session session;
+        if(Files.isRegularFile(sessionFile))session=store.load(stableId);
+        else{
+            session=Session.create(workDir,model.modelName);
+            session.id=stableId;
+            session.title="团队 "+team+" / "+self.name;
+            store.save(session);
+        }
+        session.workDir=workDir;
+        session.modelName=model.modelName;
+        session.modelDisplayName=model.displayName;
+        session.runtimeModelConfig=model;
+
+        LlmClient llm=null;
+        com.minion.core.agent.AgentLoop loop=null;
+        try{
             llm=clientFactory==null?new DeepSeekClient(
-                    mc.url,mc.apiKey,mc.modelName,mc.thinking,mc.reasoningEffort,
-                    mc.provider,mc.maxOutputTokens,mc.sessionId):clientFactory.apply(mc);
-            ToolRegistry registry = new ToolRegistry();
+                    model.url,model.apiKey,model.modelName,model.thinking,model.reasoningEffort,
+                    model.provider,model.maxOutputTokens,model.sessionId):clientFactory.apply(model);
+            ToolRegistry registry=new ToolRegistry();
             registry.register(new com.minion.core.tools.ReadTool(workspace));
             registry.register(new com.minion.core.tools.GlobTool(workspace));
             registry.register(new com.minion.core.tools.GrepTool(workspace));
-            // 2026-12-03 §4.3：成员可以自己的名义发消息；TeamCreate / TeamDelete / shutdown_request 只对 lead 开放，这里不注册
-            registry.register(new TeamTools.SendMessageTool(workDir, this::wake, name));
-            ConfirmGate gate = new ConfirmGate(config,
-                    new ConfirmUi() {
-                        @Override public Decision ask(String message) { return Decision.REJECT; }
-                    });
-            Session session = Session.create(workDir, mc.modelName);
-            session.modelDisplayName = mc.displayName;
-            loop = new com.minion.core.agent.AgentLoop(
-                    llm, registry, new SystemPromptBuilder(workDir + "/project.md"),
-                    gate, new com.minion.core.cli.HeadlessUi(null, session.id), null, workspace, session);
+            // 成员以自己的运行时身份发信；TeamCreate / TeamDelete / shutdown_request 仍只由 lead 暴露。
+            registry.register(new TeamTools.SendMessageTool(workDir,this::wake,self.name));
+            ConfirmGate gate=new ConfirmGate(config,new ConfirmUi(){
+                @Override public Decision ask(String message){return Decision.REJECT;}
+            });
+            loop=new com.minion.core.agent.AgentLoop(
+                    llm,registry,new SystemPromptBuilder(workDir+"/project.md"),
+                    gate,new com.minion.core.cli.HeadlessUi(null,session.id),null,workspace,session);
+            loop.setSessionStore(store);
             loop.disableInteractiveQuestions(
                     "团队后台成员无人值守，必须使用现有资料继续；缺少信息时在回复中明确列出并交回 lead");
-            // §10.9 持续信任：仅续用已批准 Hook 指纹（无弹窗；新/变化项在 teammate 内保持禁用）
-            if (Boolean.parseBoolean(config.get("trust.store.v2", "true"))) {
+            if(Boolean.parseBoolean(config.get("trust.store.v2","true"))){
                 loop.ccHookSystem().attachTrustStore(
                         com.minion.core.security.ProjectTrustStore.load(Paths.get(workDir)));
                 loop.ccHookSystem().tryResumeFromTrust();
             }
-            loop.roundLimit = 50;
-            self.lastLoop.set(loop);   // §4.7 TeammateIdle 通知借用
-            loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
-                    +"\n来自 "+from+" 的任务:\n"+prompt);
-            boolean ok = loop.lastTurnSucceeded();
-            // 取最后 assistant 消息
-            for (int i = session.messages.size() - 1; i >= 0; i--) {
-                com.minion.core.llm.Message m = session.messages.get(i);
-                if (m.role == com.minion.core.llm.Message.Role.ASSISTANT
-                        && m.content != null && !m.content.trim().isEmpty())
-                    return (ok ? "" : "[部分完成] ") + m.content;
-            }
-            return ok ? "（完成，无文本输出）" : "（执行失败）";
-        } catch (Exception e) {
-            return "执行异常: " + e.getMessage();
-        } finally {
-            notifyIdle(team,self,loop);
-            self.lastLoop.compareAndSet(loop,null);
-            if(loop!=null)try{loop.shutdown();}catch(Exception ignored){ }
-            if(llm!=null)try{llm.close();}catch(Exception ignored){ }
+            loop.roundLimit=50;
+            return new PersistentRuntime(model,fingerprint,session,store,llm,loop);
+        }catch(Exception failed){
+            if(loop!=null)try{loop.shutdown();}catch(Exception ignored){}
+            if(llm!=null)try{llm.close();}catch(Exception ignored){}
+            throw failed;
         }
+    }
+
+    private static String fingerprint(ModelConfig m){
+        return String.valueOf(m.displayName)+"\n"+m.url+"\n"+String.valueOf(m.apiKey)+"\n"+m.modelName+"\n"+m.provider+"\n"+m.sessionId+"\n"
+                +m.thinking+"\n"+m.reasoningEffort+"\n"+m.maxOutputTokens+"\n"+m.maxContextTokens+"\n"
+                +m.compressThreshold+"\n"+m.stableContextTokens+"\n"+m.keepRecentMessages;
+    }
+
+    private static String safeName(String value){
+        String safe=value==null?"worker":value.replaceAll("[^A-Za-z0-9_.-]","_");
+        return safe.length()>80?safe.substring(0,80):safe;
     }
 
     /** Fire while the turn's AgentLoop is still alive; the holder is cleared immediately after. */
