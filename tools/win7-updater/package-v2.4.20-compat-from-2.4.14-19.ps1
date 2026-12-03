@@ -399,6 +399,7 @@ echo Cancelled. No files changed.
 pause
 exit /b 2
 '@
+$CmdText = $CmdText -replace "`r?`n", "`r`n"
 [IO.File]::WriteAllText((Join-Path $PackageDir "Update-Minion-V2.4.20-Compat.cmd"),
     $CmdText, [Text.Encoding]::ASCII)
 
