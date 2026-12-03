@@ -437,6 +437,11 @@ public class Config {
 
     /** Host-owned budgets, never adjustable by a model tool call. */
     public int taskContinuationWindows() { return positiveBudget("agent.task.continuationWindows", 96, 10000); }
+    public long runBudgetMaxTokens(){return clampLong(get("agent.run.maxTokens","0"),0L,0L,Long.MAX_VALUE/4);}
+    public long runBudgetMaxWallMillis(){return clampLong(get("agent.run.maxWallMillis","0"),0L,0L,7L*24*3600*1000);}
+    public long runBudgetMaxRequests(){return clampLong(get("agent.run.maxRequests","0"),0L,0L,1_000_000L);}
+    public long runBudgetMaxChildren(){return clampLong(get("agent.run.maxChildren","0"),0L,0L,100_000L);}
+    public long runBudgetMaxManualRetries(){return clampLong(get("agent.run.maxManualRetries","0"),0L,0L,100_000L);}
     private int positiveBudget(String key, int fallback, int maximum) {
         try { int n = Integer.parseInt(get(key, String.valueOf(fallback))); return n > 0 && n <= maximum ? n : fallback; }
         catch (RuntimeException invalid) { return fallback; }

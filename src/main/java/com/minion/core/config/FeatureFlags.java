@@ -109,6 +109,11 @@ public final class FeatureFlags {
             {"ui.font.family", "", "2.4.20", "重启", false},
             {"team.outbox.maxAttempts", "300", "长任务可靠性-A", "下一轮", false},
             {"agent.child.transcript.snapshotEvery", "20", "长任务可靠性-C", "新会话", false},
+            {"agent.run.maxTokens", "0", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxWallMillis", "0", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxRequests", "0", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxChildren", "0", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxManualRetries", "0", "长任务可靠性-E", "新任务", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

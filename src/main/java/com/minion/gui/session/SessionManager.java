@@ -1234,7 +1234,11 @@ public class SessionManager {
         return teamRunners.computeIfAbsent(ctx.name,n ->
                 new com.minion.core.team.TeammateRunner(ctx.workspace.workDir(),config,
                         () -> models.defaultModel() == null ? null : models.defaultModel().copy(),
-                        mc -> newLlm(mc)));
+                        mc -> newLlm(mc),
+                        () -> {
+                            SessionHandle h=currentSession();
+                            return h==null||h.loop==null?com.minion.core.agent.AgentRunBudget.unlimited():h.loop.runBudget;
+                        }));
     }
 
     public Path teamsRoot() {
@@ -1624,6 +1628,9 @@ public class SessionManager {
         loop.admissionEnabled = config.agentAdmissionEnabled();       // 按端点共用限流准入
         loop.childReadLockWaitMs = config.childReadLockWaitMs();     // 子 Agent 只读工具等读锁的上限
         loop.childTranscriptSnapshotEvery = config.childTranscriptSnapshotEvery();   // 子 Agent 转录快照节奏
+        loop.runBudget = com.minion.core.agent.AgentRunBudget.of(
+                config.runBudgetMaxTokens(), config.runBudgetMaxWallMillis(), config.runBudgetMaxRequests(),
+                config.runBudgetMaxChildren(), config.runBudgetMaxManualRetries());
         com.minion.core.agent.ChildTaskIsolation.setWorktreeTimeoutMs(config.worktreeTimeoutMs());   // worktree add 超时
         com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());             // 检查点条数上限
         loop.sessionMemoryCompactEnabled = config.compactSessionMemoryEnabled();   // §5.7

@@ -414,6 +414,8 @@ public class AgentLoop {
     public int llmMaxContinueRecovery = 12;
     /** §1.5 预算开关（budget.enabled 默认 true；无预算输入零影响） */
     public boolean budgetEnabled = true;
+    /** 宿主控制的根任务预算；默认不限，由主循环共享给全部 DAG 子 Agent。 */
+    public volatile AgentRunBudget runBudget = AgentRunBudget.unlimited();
     /** §2.2 元数据驱动并行（tools.parallel.metadataDriven 默认 false=按名判定的 V68 现状） */
     public boolean toolsParallelMetadataDriven = false;
     /** §8.2 协调器模式（agent.coordinatorMode 默认 false）：system prompt 增补分工段 */
@@ -1342,6 +1344,7 @@ public class AgentLoop {
                                 ToolExecutionGuard.MutationAuthorizer authorizer,
                                 ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
                                 long timeoutMillis,boolean worktreeCommands) {
+        runBudget.childStarted();
         String result="子Agent未执行"; SubAgentLoop sub=null; boolean registered=false, duplicate=false;
         ChildAgentUi childUi=new ChildAgentUi(ui,child.id,preStartedChildUi.remove(child.id));
         if(resume&&child.model!=null&&!child.model.trim().isEmpty()
@@ -1367,6 +1370,7 @@ public class AgentLoop {
             sub.admission=admissionEnabled?admission():null;   // 与主 Agent 同端点共用的限流准入
             sub.readLockWaitMs=childReadLockWaitMs;
             sub.transcriptSnapshotEvery=childTranscriptSnapshotEvery;
+            sub.runBudget=runBudget;
             // §1.4 长度升档与主循环同口径：子 Agent 没有它时，思考稍长的回合只能在 8192 的上限上反复空转
             if(llmAutoContinue)sub.setLengthEscalation(runtime.outputReserveTokens,llmDefaultMaxTokensCap,llmEscalatedMaxTokens);
             sub.setExecutionTimeoutMillis(timeoutMillis);
@@ -1449,6 +1453,7 @@ public class AgentLoop {
         boolean unverifiedReturn="returned_needs_review".equals(child.status)
                 &&child.stopDecision!=null&&child.stopDecision.reviewUnavailable;
         if(!retry&&("reviewed".equals(child.status)||("returned_needs_review".equals(child.status)&&!unverifiedReturn))) return "子Agent已返回；请先核对，确需重新执行可使用重试";
+        if(retry)runBudget.manualRetry();
         String result=executeChild(child,!retry); persistSession(); return result;
     }
     public boolean stopSubAgent(String id) {
@@ -2728,6 +2733,7 @@ public class AgentLoop {
         out.nextRequestWithoutThinking = nextRequestWithoutThinking; out.nextRequestForAction = nextRequestForAction;
         if (response.usage != null) {
             session.usage.record(response.usage);
+            runBudget.record(response.usage);
             // §1.1 成本累计（真实 usage 才计费）与缓存打破判定（同轮 before/after 配对）
             if (costTrackingEnabled)
                 costTracker.record(session.modelName, response.usage,
@@ -3714,6 +3720,11 @@ public class AgentLoop {
                 if(runtimeJobWait.isCancelled())continue;
                 if(jobProblem!=null){exitReason=jobProblem;exitCode="job_unknown";ui.onWarning(jobProblem);break;}
                 refreshTaskBudgetUsage();
+                String rootBudgetProblem=runBudget.exhaustedReason();
+                if(rootBudgetProblem!=null){
+                    exitReason=rootBudgetProblem+"；已暂停并保留当前证据，未标记完成";
+                    exitCode="task_budget";ui.onWarning(exitReason);break;
+                }
                 ContinuationBudget budget = session.taskState.continuationBudget;
                 if (budget != null && budget.tokenLimit != null && budget.observedTokens() >= budget.tokenLimit) {
                     exitReason = "当前任务已达到用户配置的token预算，保留断点；尚未确认完成";
@@ -3939,7 +3950,12 @@ public class AgentLoop {
         };
         try {
         ModelRequestAdmission gate = admissionEnabled ? admission() : null;
-        if (gate != null) gate.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS);   // 某一路撞限流后端点关闭期间排队
+        if (gate != null && !gate.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS))
+            throw new com.minion.core.llm.LlmRecovery.Failure(
+                    com.minion.core.llm.LlmRecovery.Category.RATE_LIMIT,
+                    LlmException.Type.RATE_LIMIT,
+                    "等待端点限流准入超时；本轮不发送请求", true, 429, null);
+        runBudget.beginRequest();
         try {
         if (forAction && !schemas.isEmpty()) {
             ui.onWarning("模型连续只返回执行计划，正在切换工具动作恢复；工具仍按原权限确认执行");

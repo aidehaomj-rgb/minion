@@ -65,23 +65,7 @@ public final class HeadlessRunner {
         // 工具注册表（安全子集；--allowedTools 过滤）；ReadStateStore 共享（seed_read_state 可同步）
         final com.minion.core.security.ReadStateStore readState =
                 new com.minion.core.security.ReadStateStore();
-        ToolRegistry registry = new ToolRegistry();
-        registry.register(new com.minion.core.tools.ReadTool(workspace, null, null, null,
-                readState, config.readCcSemantics()));
-        registry.register(new com.minion.core.tools.GlobTool(workspace));
-        registry.register(new com.minion.core.tools.GrepTool(workspace));
-        registry.register(new com.minion.core.tools.WriteTool(workspace));
-        registry.register(new com.minion.core.tools.EditTool(workspace));
-        registry.register(new com.minion.core.tools.MultiEditTool(workspace));
-        registry.register(new com.minion.core.tools.ApplyPatchTool(workspace));
-        registry.register(new com.minion.core.tools.BashTool(workspace, null, config));
-        registry.register(new com.minion.core.tools.dev.FilesTool(workspace));
-        registry.register(new com.minion.core.tools.dev.GitTool(workspace));
-        registry.register(new com.minion.core.tools.NotebookEditTool(workspace));
-        registry.register(new com.minion.core.tools.StructuredOutputTool());
-        if (!args.allowedTools.isEmpty()) {
-            registry = filterRegistry(registry, args.allowedTools);
-        }
+        ToolRegistry registry = newRegistry(workspace, config, readState, args.allowedTools);
 
         // 确认：--dangerously-skip-permissions 或 ask→deny；SDK 双向模式经宿主 can_use_tool
         boolean bypass = "bypassPermissions".equals(args.permissionMode)
@@ -121,6 +105,10 @@ public final class HeadlessRunner {
             loop.ccHookSystem().tryResumeFromTrust();
         }
         if (args.maxTurns > 0) loop.roundLimit = args.maxTurns;
+        loop.runBudget = com.minion.core.agent.AgentRunBudget.of(
+                args.maxBudget >= 0 ? args.maxBudget : config.runBudgetMaxTokens(),
+                config.runBudgetMaxWallMillis(), config.runBudgetMaxRequests(),
+                config.runBudgetMaxChildren(), config.runBudgetMaxManualRetries());
         loop.setChildRoundLimit(config.childRoundLimit());
         loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
         if (args.bare) {
@@ -130,11 +118,25 @@ public final class HeadlessRunner {
             loop.setInstructionLoader(config.instructionsEnabled()
                     ?new com.minion.core.context.InstructionLoader(workDir,jarDir,true):null);
         }
-        if (args.maxBudget > 0) {
-            // token 预算：预算值以 +N 格式标记注入（AgentLoop 无 public setter）
-            // headless 模式预算作为提示注入（模型侧遵守）
-        }
-
+        final String rootModel=model;
+        final String rootUrl=url;
+        final String rootKey=apiKey;
+        final int childContextWindow=Math.max(8192,contextWindow);
+        final double childThreshold=compressThreshold;
+        loop.setRootedRuntimeFactory((requestedModel,id,executionRoot)->{
+            Path childDir=executionRoot==null||executionRoot.trim().isEmpty()?workDir:Paths.get(executionRoot);
+            Workspace childWorkspace=new Workspace(childDir.toString());
+            com.minion.core.security.ReadStateStore childReadState=new com.minion.core.security.ReadStateStore();
+            ToolRegistry childTools=newRegistry(childWorkspace,config,childReadState,args.allowedTools);
+            String childModel=requestedModel==null||requestedModel.trim().isEmpty()?rootModel:requestedModel.trim();
+            LlmClient childClient=new DeepSeekClient(rootUrl,rootKey,childModel,
+                    Boolean.parseBoolean(config.get("model.thinking","true")),
+                    config.get("model.reasoningEffort","max"),
+                    config.get("model.provider",""),
+                    Integer.parseInt(config.get("model.maxOutputTokens","8192")),null);
+            return new com.minion.core.agent.AgentRuntime(childClient,childModel,childContextWindow,childThreshold,
+                    context.outputReserveTokens(),context.configuredStableContextTokens(),childTools,childWorkspace,true);
+        });
         protocol.systemInit(session.id, model, registry.schemas().size(), args.permissionMode);
 
         // §12.2 SDK 双向模式：stdin/stdout NDJSON 循环（initialize/interrupt/can_use_tool/
@@ -246,6 +248,25 @@ public final class HeadlessRunner {
         } finally {
             try { llm.close(); } catch (Exception ignored) { }
         }
+    }
+
+    private static ToolRegistry newRegistry(Workspace workspace,Config config,
+            com.minion.core.security.ReadStateStore readState,java.util.List<String> allowedTools){
+        ToolRegistry registry=new ToolRegistry();
+        registry.register(new com.minion.core.tools.ReadTool(workspace,null,null,null,
+                readState,config.readCcSemantics()));
+        registry.register(new com.minion.core.tools.GlobTool(workspace));
+        registry.register(new com.minion.core.tools.GrepTool(workspace));
+        registry.register(new com.minion.core.tools.WriteTool(workspace));
+        registry.register(new com.minion.core.tools.EditTool(workspace));
+        registry.register(new com.minion.core.tools.MultiEditTool(workspace));
+        registry.register(new com.minion.core.tools.ApplyPatchTool(workspace));
+        registry.register(new com.minion.core.tools.BashTool(workspace,null,config));
+        registry.register(new com.minion.core.tools.dev.FilesTool(workspace));
+        registry.register(new com.minion.core.tools.dev.GitTool(workspace));
+        registry.register(new com.minion.core.tools.NotebookEditTool(workspace));
+        registry.register(new com.minion.core.tools.StructuredOutputTool());
+        return allowedTools==null||allowedTools.isEmpty()?registry:filterRegistry(registry,allowedTools);
     }
 
     /** 工具白名单过滤：只保留 allowedTools 列出的工具 */

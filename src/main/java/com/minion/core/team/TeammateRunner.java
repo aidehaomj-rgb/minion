@@ -98,20 +98,28 @@ public final class TeammateRunner {
     private final Config config;
     private final Supplier<ModelConfig> modelSupplier;
     private final Function<ModelConfig,LlmClient> clientFactory;
+    private final Supplier<com.minion.core.agent.AgentRunBudget> budgetSupplier;
     private final Map<String, Teammate> teammates = new ConcurrentHashMap<String, Teammate>();
     private final List<String> eventLog = new CopyOnWriteArrayList<String>();
     private final Object wakeLock = new Object();
 
     public TeammateRunner(String workDir, Config config) {
-        this(workDir,config,null,null);
+        this(workDir,config,null,null,null);
     }
 
     public TeammateRunner(String workDir,Config config,Supplier<ModelConfig> modelSupplier,
                            Function<ModelConfig,LlmClient> clientFactory) {
+        this(workDir,config,modelSupplier,clientFactory,null);
+    }
+
+    public TeammateRunner(String workDir,Config config,Supplier<ModelConfig> modelSupplier,
+                           Function<ModelConfig,LlmClient> clientFactory,
+                           Supplier<com.minion.core.agent.AgentRunBudget> budgetSupplier) {
         this.workDir = workDir;
         this.config = config;
         this.modelSupplier=modelSupplier;
         this.clientFactory=clientFactory;
+        this.budgetSupplier=budgetSupplier;
         this.teamsRoot = Paths.get(workDir, ".minion", "teams");
         if (config != null) TeamDeliveryLedger.maxDeliveryAttempts = config.teamOutboxMaxAttempts();
     }
@@ -338,6 +346,8 @@ public final class TeammateRunner {
             if(mc==null)return "执行失败: 没有可用模型配置";
             PersistentRuntime runtime=runtimeFor(team,self,mc.copy());
             com.minion.core.agent.AgentLoop loop=runtime.loop;
+            com.minion.core.agent.AgentRunBudget shared=budgetSupplier==null?null:budgetSupplier.get();
+            if(shared!=null)loop.runBudget=shared;
             Session session=runtime.session;
             int fromIndex=session.messages.size();
             loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
@@ -423,6 +433,8 @@ public final class TeammateRunner {
                 loop.ccHookSystem().tryResumeFromTrust();
             }
             loop.roundLimit=50;
+            loop.runBudget=budgetSupplier==null?com.minion.core.agent.AgentRunBudget.unlimited():budgetSupplier.get();
+            if(loop.runBudget==null)loop.runBudget=com.minion.core.agent.AgentRunBudget.unlimited();
             return new PersistentRuntime(model,fingerprint,session,store,llm,loop);
         }catch(Exception failed){
             if(loop!=null)try{loop.shutdown();}catch(Exception ignored){}

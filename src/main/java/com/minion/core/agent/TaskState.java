@@ -180,7 +180,7 @@ public final class TaskState {
         if ("running".equals(status) && ("waiting_user".equals(runtimePhase)||"waiting_external".equals(runtimePhase)||"verifying".equals(runtimePhase)||"retrying".equals(runtimePhase))) return runtimePhase;
         if ("running".equals(status)) return "running";
         if ("interrupted".equals(pauseCode)) return "interrupted";
-        if ("round_limit".equals(pauseCode)) return "paused_budget";
+        if ("round_limit".equals(pauseCode) || "task_budget".equals(pauseCode)) return "paused_budget";
         if (stopDecision != null && "waiting_user".equals(stopDecision.status)) return "waiting_user";
         return "paused".equals(status) ? "blocked" : status;
     }

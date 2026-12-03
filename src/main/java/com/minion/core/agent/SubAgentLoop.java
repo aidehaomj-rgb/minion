@@ -281,6 +281,11 @@ public class SubAgentLoop {
                     ui.onError("子 agent 达到独立执行时限（"+executionTimeoutMillis+"ms），任务未完成");
                     return fail("子 agent 执行超时，未完成");
                 }
+                String sharedBudgetProblem=runBudget.exhaustedReason();
+                if(sharedBudgetProblem!=null){
+                    ui.onError("子 agent 达到根任务共享预算："+sharedBudgetProblem);
+                    return fail("子Agent未完成【budget】："+sharedBudgetProblem);
+                }
                 if(rounds>=roundLimit){
                     ui.onError("子 agent 达到独立轮数上限（"+roundLimit+"），任务未完成");
                     return fail("子 agent 轮数上限已用尽，未完成");
@@ -467,12 +472,14 @@ public class SubAgentLoop {
                     ui.onError("子 agent 流响应失败: " + (streamError[0] == null ? "未知错误" : streamError[0].getMessage()));
                     return "子 agent 失败，未完成: " + (streamError[0] == null ? "流响应错误" : streamError[0].getMessage());
                 }
+                Usage measuredRun=usage[0]!=null?usage[0]:Usage.estimate(messages,content.toString());
+                runBudget.record(measuredRun);
                 if(taskState!=null) {
-                    Usage measured=usage[0]!=null?usage[0]:Usage.estimate(messages,content.toString());
+                    Usage measured=measuredRun;
                     taskState.childStats(childId,context.estimate(messages),context.maxTokens(),measured);
                     reportProgress();
                 }
-                if(maxTokensPerRun>0){Usage measured=usage[0]!=null?usage[0]:Usage.estimate(messages,content.toString());tokensThisRun+=measured.inputTokens+measured.outputTokens+measured.reasoningTokens;}
+                if(maxTokensPerRun>0)tokensThisRun+=measuredRun.inputTokens+measuredRun.outputTokens+measuredRun.reasoningTokens;
                 // 有可见正文的轮次本身就是进展：清掉连续空转计数、刷新进展心跳
                 if (hasVisibleText(content)) {
                     emptyRounds=0;truncatedCalls=0;lastProgressAt=System.currentTimeMillis();
@@ -787,7 +794,12 @@ public class SubAgentLoop {
         lastWireRequest=bounded;lastWireHistory=context.prepareForRequest(messages,childControls);
         lastSchemaTokens=com.minion.core.context.ContextBudget.estimate(java.util.Collections.<Message>emptyList(),schemas).schema;
         context.requestOverhead(bounded,lastWireHistory,lastSchemaTokens);
-        if (admission != null) admission.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS);   // 某一路撞限流后排队，不再各自撞端点
+        if (admission != null && !admission.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS))
+            throw new com.minion.core.llm.LlmRecovery.Failure(
+                    com.minion.core.llm.LlmRecovery.Category.RATE_LIMIT,
+                    LlmException.Type.RATE_LIMIT,
+                    "等待端点限流准入超时；子Agent本轮不发送请求", true, 429, null);
+        runBudget.beginRequest();
         try {
             if (forAction) llm.streamChatForAction(bounded, schemas, handler);
             else if (withoutThinking) llm.streamChatWithoutThinking(bounded, schemas, handler);
@@ -801,6 +813,7 @@ public class SubAgentLoop {
 
     /** 与主 Agent 共用的按端点限流准入（AgentLoop 注入；null = 不启用） */
     volatile ModelRequestAdmission admission;
+    volatile AgentRunBudget runBudget=AgentRunBudget.unlimited();
     /** 子 Agent 只读工具等主目录读锁的上限（毫秒；AgentLoop 注入；≤0 = 一直等） */
     public volatile long readLockWaitMs = -1;
 
