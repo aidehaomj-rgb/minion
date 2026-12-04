@@ -11,6 +11,7 @@
 - [x] E 共享预算、准入与 headless：`8c5aebb8` / `AgentRunBudget`、准入超时 fail-closed、独立子客户端。
 - [x] F 自动化收口：全量 `mvn test`、Surefire XML 核对、README/ARCHITECTURE/实施状态同步。
 - [x] 复审收口：dead_letter 不 ack、持久化失败不 ack、稳定 deliveryId 防重、租约心跳/TTL、账本与成员 Runner 跨进程锁、普通子 Agent 身份隔离、预算原子准入与 reasoning token、ChildTranscript 单写者与大正文外置。
+- [x] 2.4.24 审查复核修复轮：预算的“耗尽”与“准入”拆开，拿到名额的子 Agent / 手工重试不再被误停，主 Agent 不再整轮 `task_budget` 暂停；转录识别同条数的原地修改、日志归档后强制新快照、外置正文按内容哈希复用；压缩占位改用 Gson 构造（`38a5af0a` / `4319fad1` / `4522b840`，[记录](../specs/2026-12-04-2.4.24审查复核修复轮-record.md)）。
 
 ## 明确未完成的外部验收
 
@@ -29,7 +30,9 @@
 
 ## 本机自动化结果
 
-- 全量 `mvn test`：`3760` 项，`0` 失败，`0` 错误，`42` 跳过，`510` 个 Surefire 测试类。
+- 全量 `mvn test`（2.4.22 收口时）：`3760` 项，`0` 失败，`0` 错误，`42` 跳过，`510` 个 Surefire 测试类。
+- 全量 `mvn test`（2.4.24 审查复核修复轮之后，`4522b840`，独立工作树）：`3773` 项，`0` 失败，`0` 错误，`43` 跳过，`510` 个测试类。多出的 1 项跳过是 `NativeLibraryBootstrapTest` 的 JNA 用例，它需要 `target/minion-0.1.0.jar` 存在才执行，回归工作树里没有打包产物。
+- 下面的构建产物信息是 2.4.22 收口时留下的，之后这轮没有打包。
 - 新增跳过项：Windows Job Object 拒绝 `taskkill` 子进程时，孤儿进程真实清扫测试按环境限制跳过；普通 Win7/桌面环境仍须实测。
 - JDK 8 `mvn -DskipTests package`：通过。
 - 构建产物：`target/minion-0.1.0.jar`，`28,765,481` bytes。
