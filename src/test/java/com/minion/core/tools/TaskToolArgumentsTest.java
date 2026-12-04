@@ -120,5 +120,12 @@ public class TaskToolArgumentsTest {
         assertTrue(result.output, result.output.contains("mode只支持worker/explore/plan") && result.output.contains("admin"));
     }
 
+    @Test public void compactedHistoricalArgumentsAreRejectedAsNonExecutablePlaceholders() {
+        ToolResult result = task.execute(parse("{\"_minion_compacted\":true,\"_original_chars\":6129}"));
+        assertFalse(result.ok);
+        assertTrue(result.output, result.output.contains("历史参数压缩占位"));
+        assertTrue(result.output, result.output.contains("assignments"));
+    }
+
     private static JsonObject parse(String json) { return com.google.gson.JsonParser.parseString(json).getAsJsonObject(); }
 }

@@ -297,14 +297,37 @@ public class ContextManagerTest {
         assertNull(prepared.get(0).images);
         assertNotNull(oldUser.images); // 本地历史未改
         assertTrue(prepared.get(1).reasoningContent.length() < oldCall.reasoningContent.length());
-        assertEquals("{\"_minion_compacted\":true,\"_original_chars\":10011}",
-                prepared.get(1).toolCalls.get(0).arguments);
+        String compacted = prepared.get(1).toolCalls.get(0).arguments;
+        assertTrue(compacted.contains("\"_minion_compacted\":true"));
+        assertTrue(compacted.contains("\"_original_chars\":10011"));
+        assertTrue(compacted.contains("\"_do_not_copy\":true"));
         assertTrue(prepared.get(2).content.length() < oldTool.content.length());
         assertEquals("当前任务必须完整保留", prepared.get(4).content);
         assertTrue(prepared.get(5).reasoningContent.length() < currentCall.reasoningContent.length());
         assertEquals(currentCall.toolCalls.get(0).arguments, prepared.get(5).toolCalls.get(0).arguments);
         assertTrue(prepared.get(6).content.length() < currentTool.content.length());
         assertEquals(30000, currentTool.content.length());
+    }
+
+    /** task.assignments 是协调器的事实源：历史批次不能被不可恢复占位替代，否则模型会把占位当成真实调用。 */
+    @Test public void historicalTaskBatchArgumentsStayExecutable() {
+        ContextManager cm = new ContextManager(64000, .8, 12, new FakeLlmClient(), 0);
+        List<Message> history = new ArrayList<Message>();
+        history.add(Message.user("先完成前置步骤"));
+        Message batch = assistantWithTools("task");
+        String args = "{\"assignments\":[{\"stepId\":\"extract-0\",\"description\":\""
+                + repeat('a', 1500) + "\",\"mode\":\"worker\",\"scope\":[\".\"],\"acceptance\":\"JSON合法\"},"
+                + "{\"stepId\":\"extract-1\",\"description\":\"" + repeat('b', 1500)
+                + "\",\"mode\":\"worker\",\"scope\":[\".\"],\"acceptance\":\"JSON合法\"}]}";
+        batch.toolCalls.get(0).arguments = args;
+        history.add(batch);
+        history.add(Message.toolResult("c_task", "task", "已登记 2 条分工"));
+        history.add(Message.assistant("前置步骤完成"));
+        history.add(Message.user("现在派发第一批并行子 Agent"));
+
+        List<Message> prepared = cm.prepareForRequest(history);
+        assertEquals("旧 task.assignments 必须原样保留，不能被压缩成不可执行占位",
+                args, prepared.get(1).toolCalls.get(0).arguments);
     }
 
     private static ImagePart image(String name) {

@@ -45,6 +45,10 @@ public class ContextManager {
     private static final int OLD_ASSISTANT_CHARS = 6000;
     private static final int CURRENT_ASSISTANT_CHARS = 12000;
     private static final int OLD_ARGUMENT_CHARS = 3000;
+    /** task.assignments 是并行分工的事实源，不能被一个不可恢复的占位替代。 */
+    private static final int TASK_ARGUMENT_CHARS = 20000;
+    /** AgentControl 的参数通常很小，但 child_review/retry 的说明也应保留给后续轮次。 */
+    private static final int AGENT_CONTROL_ARGUMENT_CHARS = 12000;
     private static final int CURRENT_ARGUMENT_CHARS = 8000;
 
     // FX 线程 update/setLlm 写入、会话工作线程 shouldCompress/compress 读取——volatile 防 JMM 数据竞争
@@ -508,7 +512,10 @@ public class ContextManager {
                     // OpenAI 兼容服务直接报“tool call arguments must be valid JSON”。当前链保留
                     // 原参数，旧链用合法占位 JSON 替代（工具结果和本地历史仍完整）。
                     call.arguments = current ? srcCall.arguments
-                            : compactArguments(srcCall.arguments, OLD_ARGUMENT_CHARS);
+                            : compactArguments(srcCall.name, srcCall.arguments,
+                            "task".equalsIgnoreCase(srcCall.name) ? TASK_ARGUMENT_CHARS
+                                    : coordinationControl(srcCall.name) ? AGENT_CONTROL_ARGUMENT_CHARS
+                                    : OLD_ARGUMENT_CHARS);
                     calls.add(call);
                 }
                 m.toolCalls = calls.isEmpty() ? null : calls;
@@ -624,9 +631,11 @@ public class ContextManager {
                 + text.substring(text.length() - tail);
     }
 
-    private static String compactArguments(String json, int limit) {
+    private static String compactArguments(String tool, String json, int limit) {
         if (json == null || json.length() <= limit) return json;
-        return "{\"_minion_compacted\":true,\"_original_chars\":" + json.length() + "}";
+        return "{\"_minion_compacted\":true,\"_original_chars\":" + json.length()
+                + ",\"_do_not_copy\":true,\"_tool\":\"" + (tool == null ? "" : tool.replace("\"", ""))
+                + "\",\"_reason\":\"历史参数已压缩，这不是可执行参数；需要重派请重新生成完整参数\"}";
     }
 
     /** 按完整回合链切块。summary 消息跳过（已压缩过，不再参与）；技能及其引用跳过

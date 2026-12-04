@@ -106,6 +106,11 @@ public class TaskTool implements Tool {
     @Override public ToolResult execute(JsonObject args) {
         if (args==null) return ToolResult.errorWithoutSideEffects(
                 "缺少任务参数：至少提供 description（交给子 agent 的完整任务说明）");
+        if (args.has("_minion_compacted") && args.get("_minion_compacted").getAsBoolean())
+            return ToolResult.errorWithoutSideEffects(
+                    "task 收到的是历史参数压缩占位，不是实际分工；不能复制 _minion_compacted。"
+                            + "若有两项以上独立任务，不要退化成逐条单派；请重新生成一次完整的 assignments 数组"
+                            + "（每条含 stepId/description/scope/acceptance）。单项任务才重新生成完整 description。");
         if (args.has("model") && !args.get("model").isJsonNull())
             return ToolResult.error("子Agent模型已锁定为主会话模型，不能单独指定model");
         if (args.has("assignments") && !args.get("assignments").isJsonNull()) {
