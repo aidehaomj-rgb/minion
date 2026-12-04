@@ -13,23 +13,26 @@ public class AgentRunBudgetTest {
         assertNull(budget.exhaustedReason());
     }
 
-    @Test public void sharedCountersStopAtEveryConfiguredBoundary(){
+    @Test public void consumableBudgetsStopRunsWhileAdmissionLimitsOnlyRefuseNewWork(){
         AgentRunBudget requests=AgentRunBudget.of(0,0,1,0,0);
         requests.beginRequest();assertTrue(requests.exhaustedReason().contains("请求数"));
 
         AgentRunBudget children=AgentRunBudget.of(0,0,0,2,0);
         assertTrue("上限 2 必须恰好放行第 1 个",children.tryStartChild());assertNull(children.exhaustedReason());
-        assertTrue("上限 2 必须恰好放行第 2 个",children.tryStartChild());assertTrue(children.exhaustedReason().contains("子 Agent"));
+        assertTrue("上限 2 必须恰好放行第 2 个",children.tryStartChild());
+        assertNull("拿到名额的子 Agent 不算预算耗尽：它必须跑完，主 Agent 也不能因此整轮暂停",children.exhaustedReason());
         assertFalse("第 3 个不得先加计数再拒绝",children.tryStartChild());
         assertEquals(2,children.children());
+        assertNull("被拒绝的是第 3 次启动，不是在途执行",children.exhaustedReason());
 
         AgentRunBudget tokens=AgentRunBudget.of(1000,0,0,0,0);
         tokens.record(usage(600));tokens.record(usage(500));
         assertTrue(tokens.exhaustedReason().contains("token"));
 
         AgentRunBudget retries=AgentRunBudget.of(0,0,0,0,1);
-        assertTrue(retries.tryManualRetry());assertTrue(retries.exhaustedReason().contains("手工重试"));
+        assertTrue(retries.tryManualRetry());assertNull(retries.exhaustedReason());
         assertFalse(retries.tryManualRetry());
+        assertNull(retries.exhaustedReason());
     }
 
     @Test public void wallClockBoundaryIsObservable()throws Exception{

@@ -7,6 +7,10 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * 宿主控制的根任务运行预算（长任务可靠性修复 §8.1）。所有计数由主 Agent、DAG 子 Agent
  * 共享；模型工具不能修改。0 表示不限制，保持旧行为。
+ *
+ * <p>两类边界：墙钟 / token / 模型请求数是会被继续消耗的预算，用完就在 {@link #exhaustedReason()}
+ * 里报耗尽、在途执行停下；子 Agent 数 / 手工重试数只是准入上限（{@link #tryStartChild()} /
+ * {@link #tryManualRetry()}），拿到名额的那一个执行照常跑完，之后新的启动才被拒绝。
  */
 public final class AgentRunBudget {
     private final long maxTokens,maxWallMillis,maxRequests,maxChildren,maxManualRetries;
@@ -60,13 +64,15 @@ public final class AgentRunBudget {
         if(total>0)tokens.addAndGet(total);
     }
 
+    /** 在途执行该不该停：只看会被继续消耗的预算（墙钟 / token / 模型请求数）。
+     *  子 Agent 数与手工重试数是准入上限，只由 tryStartChild / tryManualRetry 把关：拿到名额的那一个必须跑完，
+     *  第 N+1 个才被拒绝。以前这两项也算“耗尽”，结果是上限 N 时第 N 个子 Agent 一开跑就被判预算耗尽，
+     *  主 Agent 下一轮也跟着以 task_budget 整轮暂停（哪怕子 Agent 早已正常跑完）。 */
     public String exhaustedReason(){
         long elapsed=elapsedMillis();
         if(maxWallMillis>0&&elapsed>=maxWallMillis)return "根任务运行时间达到上限 "+maxWallMillis+"ms";
         if(maxTokens>0&&tokens.get()>=maxTokens)return "根任务累计 token 达到上限 "+maxTokens;
         if(maxRequests>0&&requests.get()>=maxRequests)return "根任务模型请求数达到上限 "+maxRequests;
-        if(maxChildren>0&&children.get()>=maxChildren)return "根任务子 Agent 数达到上限 "+maxChildren;
-        if(maxManualRetries>0&&manualRetries.get()>=maxManualRetries)return "根任务手工重试数达到上限 "+maxManualRetries;
         return null;
     }
 
