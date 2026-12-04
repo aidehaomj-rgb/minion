@@ -631,11 +631,18 @@ public class ContextManager {
                 + text.substring(text.length() - tail);
     }
 
+    /** 历史工具调用的参数占位：必须始终是合法 JSON（assistant.tool_calls.function.arguments 的硬性要求）。
+     *  用 Gson 构造——工具名来自模型输出，可能带反斜杠 / 换行 / 控制字符，手工拼字符串时只去掉引号是不够的
+     *  （2026-12-04 审查）。字段顺序与以前一致。 */
     private static String compactArguments(String tool, String json, int limit) {
         if (json == null || json.length() <= limit) return json;
-        return "{\"_minion_compacted\":true,\"_original_chars\":" + json.length()
-                + ",\"_do_not_copy\":true,\"_tool\":\"" + (tool == null ? "" : tool.replace("\"", ""))
-                + "\",\"_reason\":\"历史参数已压缩，这不是可执行参数；需要重派请重新生成完整参数\"}";
+        com.google.gson.JsonObject placeholder = new com.google.gson.JsonObject();
+        placeholder.addProperty("_minion_compacted", true);
+        placeholder.addProperty("_original_chars", json.length());
+        placeholder.addProperty("_do_not_copy", true);
+        placeholder.addProperty("_tool", tool == null ? "" : tool);
+        placeholder.addProperty("_reason", "历史参数已压缩，这不是可执行参数；需要重派请重新生成完整参数");
+        return placeholder.toString();
     }
 
     /** 按完整回合链切块。summary 消息跳过（已压缩过，不再参与）；技能及其引用跳过

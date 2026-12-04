@@ -309,6 +309,29 @@ public class ContextManagerTest {
         assertEquals(30000, currentTool.content.length());
     }
 
+    /** 历史参数占位必须始终是合法 JSON：工具名来自模型输出，可能带引号、反斜杠、换行、控制字符。
+     *  2026-12-04 审查：以前是手工拼字符串、只去掉了引号，遇到反斜杠或换行就拼出非法 JSON，
+     *  整条请求都会被 OpenAI 兼容服务拒绝。 */
+    @Test public void compactedArgumentPlaceholderStaysValidJsonForHostileToolNames() {
+        ContextManager cm = new ContextManager(131072, 0.8, 10, new FakeLlmClient(), 0);
+        String hostile = "mcp__x\"y\\z\n\t\u0001</script>";
+        List<Message> messages = new ArrayList<Message>();
+        Message oldCall = assistantWithTools(hostile);
+        oldCall.toolCalls.get(0).arguments = "{\"text\":\"" + repeat('a', 10000) + "\"}";
+        messages.add(oldCall);
+        messages.add(Message.toolResult("c_" + hostile, hostile, "结果"));
+        messages.add(Message.assistant("旧任务完成"));
+        messages.add(Message.user("当前任务必须完整保留"));
+
+        List<Message> prepared = cm.prepareForRequest(messages);
+        String compacted = prepared.get(0).toolCalls.get(0).arguments;
+        com.google.gson.JsonObject placeholder = com.google.gson.JsonParser.parseString(compacted).getAsJsonObject();
+        assertTrue(placeholder.get("_minion_compacted").getAsBoolean());
+        assertEquals("工具名原样保留（靠转义保持合法），不再悄悄删字", hostile, placeholder.get("_tool").getAsString());
+        assertEquals(10011, placeholder.get("_original_chars").getAsInt());
+        assertEquals(hostile, prepared.get(0).toolCalls.get(0).name);
+    }
+
     /** task.assignments 是协调器的事实源：历史批次不能被不可恢复占位替代，否则模型会把占位当成真实调用。 */
     @Test public void historicalTaskBatchArgumentsStayExecutable() {
         ContextManager cm = new ContextManager(64000, .8, 12, new FakeLlmClient(), 0);
