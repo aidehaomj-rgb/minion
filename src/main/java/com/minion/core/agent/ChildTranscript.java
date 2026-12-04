@@ -33,8 +33,10 @@ import com.minion.core.tools.PathLocks;
  * <p>以前每次保存都把整段历史全量重写成一份 JSON，并以 32MB 作为不可恢复的硬边界。现在：
  * <ul>
  *   <li>{@code <id>.jsonl}：事件日志，只追加。每个新消息一条事件（{@code type=message}），
- *       大于 {@link #INLINE_LIMIT} 字节的正文放 {@code <id>.blobs/<eventId>} 外置文件，事件只记引用与 SHA-256；</li>
- *   <li>{@code <id>.json}：快照，状态变化、压缩、结束、退出时写，此外每 {@code snapshotEvery} 条事件写一次；</li>
+ *       大于 {@link #INLINE_LIMIT} 字节的正文放 {@code <id>.blobs/<sha256>} 外置文件（按内容寻址，同一份正文只存一个），
+ *       事件只记引用与 SHA-256；</li>
+ *   <li>{@code <id>.json}：快照，状态变化、压缩、结束、退出时写；此外每 {@code snapshotEvery} 条事件写一次；
+ *       已持久化的消息内容被原地改掉（条数不变）或日志刚被归档、事件序号重新计数时，也会立刻写一份新的；</li>
  *   <li>恢复：流式读快照（不整段载入）→ 重放 {@code seq > lastEventSeq} 的事件 → 校验；
  *       半行 / seq 缺口 / 未知主版本 / 哈希不符一律停止自动恢复、复制为 {@code .corrupt-{时间}} 并抛出，
  *       不静默截断。</li>
@@ -64,6 +66,22 @@ final class ChildTranscript {
 
     /** 已写成事件（或快照）的消息数：messages 下标小于它的都已持久化 */
     int transcribed;
+    /** 已持久化消息的跟踪项，下标与 messages 对应、长度恒等于 transcribed。
+     *  游标只数条数不够：同条数的原地修改（替换工具结果、条数恰好不变的压缩）不比对内容就发现不了，
+     *  崩溃恢复会回到旧内容（2026-12-04 审查） */
+    private static final class Tracked {
+        /** 对象图的身份签名：不序列化就能看出“可能变了” */
+        long signature;
+        /** 内容指纹（JSON 的 SHA-256）；null = 还没算过（刚恢复出来的消息） */
+        byte[] fingerprint;
+        Tracked(long signature, byte[] fingerprint) { this.signature = signature; this.fingerprint = fingerprint; }
+    }
+    private final List<Tracked> tracked = new ArrayList<Tracked>();
+    /** 日志被归档、事件 seq 从 1 重新计数之后：下一次保存必须先写整份快照。
+     *  否则磁盘上还是旧快照（旧内容 + 旧的 lastEventSeq），新事件 seq 比它小，恢复时会被整段跳过——
+     *  重试一个子 Agent 时甚至恢复成上一轮运行的内容 */
+    private boolean snapshotStale;
+    private final java.security.MessageDigest sha256 = newSha256();
     /** 日志里最后一个事件的 seq */
     private long lastSeq;
     /** 上次快照以来追加的事件数 */
@@ -89,17 +107,118 @@ final class ChildTranscript {
             @Override public Void run() throws IOException {
                 claimOwner(System.currentTimeMillis());
                 boolean shrunk = messages.size() < transcribed;
+                boolean rewritten = persistedPrefixChanged(messages);
                 boolean full = !"running".equals(status) || eventsSinceSnapshot >= snapshotEvery
-                        || !Files.exists(snapshotFile, LinkOption.NOFOLLOW_LINKS) || shrunk;
+                        || !Files.exists(snapshotFile, LinkOption.NOFOLLOW_LINKS) || shrunk || rewritten || snapshotStale;
                 appendEvents(messages);
                 if (full) {
                     writeSnapshot(status, messages, fields);
                     transcribed = messages.size();
+                    snapshotStale = false;
                 }
                 if (!"running".equals(status)) Files.deleteIfExists(ownerFile);
                 return null;
             }
         });
+    }
+
+    /** 已持久化的那一段里，有没有哪条消息的内容真的变了（条数不变的原地修改 / 同条数的压缩）。
+     *  先比身份签名（不序列化，每次保存都做）；签名变了才序列化算指纹确认——只是对象换了、内容没变的不算 */
+    private boolean persistedPrefixChanged(List<Message> messages) {
+        int limit = Math.min(transcribed, Math.min(messages.size(), tracked.size()));
+        boolean changed = false;
+        for (int i = 0; i < limit; i++) {
+            Message message = messages.get(i);
+            Tracked known = tracked.get(i);
+            long signature = identitySignature(message, SIGNATURE_DEPTH, 17L);
+            if (signature == known.signature) continue;
+            byte[] fingerprint = sha256(GSON.toJson(message).getBytes(StandardCharsets.UTF_8));
+            if (known.fingerprint != null && !java.util.Arrays.equals(fingerprint, known.fingerprint)) changed = true;
+            known.signature = signature;
+            known.fingerprint = fingerprint;
+        }
+        return changed;
+    }
+
+    private static final int SIGNATURE_DEPTH = 4;
+    private static final java.util.concurrent.ConcurrentMap<Class<?>, java.lang.reflect.Field[]> BEAN_FIELDS =
+            new java.util.concurrent.ConcurrentHashMap<Class<?>, java.lang.reflect.Field[]>();
+
+    /** 对象图的身份签名：任一字段换了对象、集合增删、基本类型改值，签名都会变；内容没变则不变。
+     *  按反射遍历全部实例字段，Message 以后加字段也自动覆盖。String / 包装类型 / 枚举不可变，身份就够 */
+    static long identitySignature(Object bean, int depth, long seed) {
+        long h = seed * 1000003L;
+        if (bean == null) return h;
+        if (bean instanceof String || bean instanceof Number || bean instanceof Boolean || bean instanceof Character || bean instanceof Enum)
+            return h + System.identityHashCode(bean);
+        if (bean instanceof List) {
+            List<?> list = (List<?>) bean;
+            h = h + 7919 + list.size();
+            if (depth > 0) for (Object item : list) h = identitySignature(item, depth - 1, h);
+            return h;
+        }
+        if (bean.getClass().isArray()) {
+            int length = java.lang.reflect.Array.getLength(bean);
+            h = h + 104729 + length;
+            if (depth > 0) for (int i = 0; i < length; i++) h = identitySignature(java.lang.reflect.Array.get(bean, i), depth - 1, h);
+            return h;
+        }
+        if (depth <= 0) return h + System.identityHashCode(bean);
+        for (java.lang.reflect.Field field : beanFields(bean.getClass())) {
+            try {
+                // 基本类型按“值”算：Long.valueOf 每次装箱可能是新对象，按身份算会让时间戳这类字段每次都“变了”
+                Class<?> type = field.getType();
+                if (type == boolean.class) h = h * 31L + (field.getBoolean(bean) ? 1231 : 1237);
+                else if (type == long.class) h = h * 31L + field.getLong(bean);
+                else if (type == int.class) h = h * 31L + field.getInt(bean);
+                else if (type == double.class) h = h * 31L + Double.doubleToLongBits(field.getDouble(bean));
+                else if (type == float.class) h = h * 31L + Float.floatToIntBits(field.getFloat(bean));
+                else if (type == char.class) h = h * 31L + field.getChar(bean);
+                else if (type.isPrimitive()) h = h * 31L + ((Object) field.get(bean)).hashCode();
+                else h = identitySignature(field.get(bean), depth - 1, h);
+            } catch (IllegalAccessException impossible) {
+                throw new IllegalStateException(impossible);
+            }
+        }
+        return h;
+    }
+
+    private static java.lang.reflect.Field[] beanFields(Class<?> type) {
+        java.lang.reflect.Field[] fields = BEAN_FIELDS.get(type);
+        if (fields == null) {
+            List<java.lang.reflect.Field> instance = new ArrayList<java.lang.reflect.Field>();
+            for (java.lang.reflect.Field field : type.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) continue;
+                field.setAccessible(true);
+                instance.add(field);
+            }
+            fields = instance.toArray(new java.lang.reflect.Field[instance.size()]);
+            BEAN_FIELDS.putIfAbsent(type, fields);
+            fields = BEAN_FIELDS.get(type);
+        }
+        return fields;
+    }
+
+    private static java.security.MessageDigest newSha256() {
+        try { return java.security.MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+
+    /** 与 {@link FileEvidence#hash} 同样的十六进制形式（这里不复用它：它每个字节都 String.format，逐条消息算太慢） */
+    private static String hex(byte[] digest) {
+        char[] out = new char[digest.length * 2];
+        final String digits = "0123456789abcdef";
+        for (int i = 0; i < digest.length; i++) {
+            out[i * 2] = digits.charAt((digest[i] & 0xf0) >>> 4);
+            out[i * 2 + 1] = digits.charAt(digest[i] & 0xf);
+        }
+        return new String(out);
+    }
+
+    private byte[] sha256(byte[] bytes) {
+        java.security.MessageDigest digest = sha256;
+        digest.reset();
+        return digest.digest(bytes);
     }
 
     private void appendEvents(List<Message> messages) throws IOException {
@@ -108,6 +227,8 @@ final class ChildTranscript {
         try (FileChannel ch = FileChannel.open(logFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
             for (int i = transcribed; i < messages.size(); i++) {
                 Message m = messages.get(i);
+                byte[] bytes = GSON.toJson(m).getBytes(StandardCharsets.UTF_8);
+                byte[] hash = sha256(bytes);
                 JsonObject event = new JsonObject();
                 String eventId = UUID.randomUUID().toString();
                 event.addProperty("schemaVersion", SCHEMA);
@@ -115,24 +236,38 @@ final class ChildTranscript {
                 event.addProperty("seq", ++lastSeq);
                 event.addProperty("timestamp", System.currentTimeMillis());
                 event.addProperty("type", "message");
-                String json = GSON.toJson(m);
-                byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
                 if (bytes.length > INLINE_LIMIT) {
-                    Files.createDirectories(blobDir);
-                    Path blob = blobDir.resolve(eventId);
-                    Files.write(blob, bytes);
+                    Path blob = writeBlob(bytes, hash);
                     event.addProperty("payloadRef", blob.getFileName().toString());
-                    event.addProperty("payloadSha256", FileEvidence.hash(bytes));
+                    event.addProperty("payloadSha256", hex(hash));
                 } else {
-                    event.add("payload", JsonParser.parseString(json));
+                    event.add("payload", JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)));
                 }
                 byte[] line = (event.toString() + "\n").getBytes(StandardCharsets.UTF_8);
                 writeFully(ch, ByteBuffer.wrap(line));
                 transcribed++;
                 eventsSinceSnapshot++;
+                tracked.add(new Tracked(identitySignature(m, SIGNATURE_DEPTH, 17L), hash));
             }
             ch.force(true);
         }
+    }
+
+    /** 外置正文按内容寻址：同一份正文只存一个文件，事件与快照引用同一个，反复写快照不再成倍占盘。
+     *  先写临时文件再原子改名：写到一半崩溃不会留下一个“存在但内容不全”的正文（那会让下次恢复因哈希不符而中止）。 */
+    private Path writeBlob(byte[] bytes, byte[] hash) throws IOException {
+        Files.createDirectories(blobDir);
+        String id = hex(hash);
+        Path blob = blobDir.resolve(id);
+        if (Files.isRegularFile(blob)) return blob;
+        Path temp = blobDir.resolve(id + ".tmp-" + ownerToken);
+        Files.write(temp, bytes);
+        try {
+            Files.move(temp, blob, StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.FileAlreadyExistsException alreadyThere) {
+            Files.deleteIfExists(temp);
+        }
+        return blob;
     }
 
     private void writeSnapshot(String status, List<Message> messages, JsonObject fields) throws IOException {
@@ -141,21 +276,20 @@ final class ChildTranscript {
         record.addProperty("status", status);
         record.addProperty("lastEventSeq", lastSeq);
         com.google.gson.JsonArray stored = new com.google.gson.JsonArray();
+        List<Tracked> persisted = new ArrayList<Tracked>(messages.size());
         for (Message message : messages) {
-            String json = GSON.toJson(message);
-            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = GSON.toJson(message).getBytes(StandardCharsets.UTF_8);
+            byte[] hash = sha256(bytes);
             if (bytes.length > INLINE_LIMIT) {
-                Files.createDirectories(blobDir);
-                String blobId = "snapshot-" + UUID.randomUUID().toString();
-                Path blob = blobDir.resolve(blobId);
-                Files.write(blob, bytes);
+                Path blob = writeBlob(bytes, hash);
                 JsonObject ref = new JsonObject();
                 ref.addProperty("messageRef", blob.getFileName().toString());
-                ref.addProperty("payloadSha256", FileEvidence.hash(bytes));
+                ref.addProperty("payloadSha256", hex(hash));
                 stored.add(ref);
             } else {
-                stored.add(GSON.toJsonTree(message));
+                stored.add(JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)));
             }
+            persisted.add(new Tracked(identitySignature(message, SIGNATURE_DEPTH, 17L), hash));
         }
         record.add("messages", stored);
         Files.createDirectories(snapshotFile.getParent());
@@ -163,6 +297,9 @@ final class ChildTranscript {
         Files.write(temp, GSON.toJson(record).getBytes(StandardCharsets.UTF_8));
         Files.move(temp, snapshotFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         eventsSinceSnapshot = 0;
+        // 快照写成功之后，已持久化的就是这 messages.size() 条（条数变少的压缩也在这里对齐）
+        tracked.clear();
+        tracked.addAll(persisted);
     }
 
     /** 一次恢复的结果：消息列表与快照里的其它字段 */
@@ -239,6 +376,9 @@ final class ChildTranscript {
         }
         if (Files.isRegularFile(logFile)) replay(out, snapshotSeq);
         transcribed = out.messages.size();
+        // 恢复出来的就是已持久化的内容：只登记身份签名（指纹等真正需要确认时再算）
+        tracked.clear();
+        for (Message message : out.messages) tracked.add(new Tracked(identitySignature(message, SIGNATURE_DEPTH, 17L), null));
         return out;
     }
 
@@ -373,6 +513,8 @@ final class ChildTranscript {
                 Path moved = logFile.resolveSibling(logFile.getFileName() + "." + reason + "-" + UUID.randomUUID() + ".jsonl");
                 Files.move(logFile, moved, StandardCopyOption.REPLACE_EXISTING);
                 lastSeq = 0; eventsSinceSnapshot = 0;
+                // 新日志从 seq 1 记起，磁盘上的旧快照却还带着旧的 lastEventSeq 与旧内容：下一次保存必须先换掉它
+                snapshotStale = true;
                 Files.deleteIfExists(ownerFile);
                 return moved;
             }

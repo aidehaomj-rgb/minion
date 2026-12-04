@@ -3,6 +3,7 @@ package com.minion.core.agent;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.minion.core.llm.Message;
+import com.minion.core.llm.ToolCall;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -172,5 +173,163 @@ public class ChildTranscriptTest {
         assertEquals(1,restored.messages.size());
         assertEquals("USER",restored.messages.get(0).role.name());
         assertTrue(restored.messages.get(0).content.length()>=targetBytes);
+    }
+
+    /** 条数不变、内容被原地改掉（替换工具结果 / 条数恰好不变的压缩）：必须写新快照，崩溃恢复不能回到旧内容。
+     *  2026-12-04 审查：游标以前只数条数，这类修改既不生成事件也不写快照 */
+    @Test public void sameCountInPlaceEditsArePersisted()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("child.json");
+        ChildTranscript log=new ChildTranscript(snapshot,1000);   // 快照节奏调大：不靠“每 N 条事件”碰巧写快照
+        List<Message> messages=new ArrayList<Message>();
+        messages.add(Message.system("system"));messages.add(Message.user("一"));messages.add(Message.user("二"));
+        log.save("running",messages,fields());
+
+        messages.get(1).content="改过的工具结果";
+        log.save("running",messages,fields());
+        ChildTranscript.Restored restored=transcript(snapshot).restore();
+        assertEquals("改过的工具结果",restored.messages.get(1).content);
+        assertEquals("二",restored.messages.get(2).content);
+
+        List<Message> compacted=new ArrayList<Message>();   // 压缩后条数恰好相同
+        compacted.add(messages.get(0));compacted.add(Message.user("摘要"));compacted.add(Message.user("最近一轮"));
+        log.save("running",compacted,fields());
+        restored=transcript(snapshot).restore();
+        assertEquals(3,restored.messages.size());
+        assertEquals("摘要",restored.messages.get(1).content);
+        assertEquals("最近一轮",restored.messages.get(2).content);
+    }
+
+    /** 内容没变的常规保存不写快照：指纹比对不能把增量层退化回“每次全量重写” */
+    @Test public void unchangedMessagesDoNotTriggerSnapshots()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("child.json");
+        ChildTranscript log=new ChildTranscript(snapshot,1000);
+        List<Message> messages=new ArrayList<Message>();
+        messages.add(Message.system("system"));messages.add(Message.user("一"));
+        log.save("running",messages,fields());
+        byte[] before=Files.readAllBytes(snapshot);
+        messages.add(Message.user("二"));messages.add(Message.toolResult("c1","Read","结果"));
+        log.save("running",messages,fields());
+        assertArrayEquals("没有原地修改就不该重写快照",before,Files.readAllBytes(snapshot));
+        // 只是对象换了、内容没变：字符串重新创建了一份 / 整条消息做了浅拷贝 —— 同样不算修改
+        messages.get(1).content=new String(messages.get(1).content);
+        messages.set(2,messages.get(2).copyForRequest());
+        log.save("running",messages,fields());
+        assertArrayEquals("内容相同的对象替换不该重写快照",before,Files.readAllBytes(snapshot));
+        assertEquals(4,transcript(snapshot).restore().messages.size());
+    }
+
+    /** 身份签名要能看出各种原地修改：正文字符串、嵌在工具调用里的参数、工具名、布尔标记、时间戳、列表增删 */
+    @Test public void everyKindOfInPlaceEditRewritesTheSnapshot()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("child.json");
+        ChildTranscript log=new ChildTranscript(snapshot,1000);
+        List<Message> messages=new ArrayList<Message>();
+        messages.add(Message.system("system"));
+        Message call=Message.assistant(null);
+        ToolCall toolCall=new ToolCall();toolCall.id="c1";toolCall.name="Read";toolCall.arguments="{}";
+        call.toolCalls=new ArrayList<ToolCall>(java.util.Collections.singletonList(toolCall));
+        messages.add(call);
+        Message result=Message.toolResult("c1","Read","结果");
+        messages.add(result);
+        log.save("running",messages,fields());
+
+        toolCall.arguments="{\"path\":\"改过的参数\"}";       // 嵌套对象里的字段
+        assertSnapshotRewritten(log,snapshot,messages);
+        result.name="Write";                                 // 字符串字段
+        assertSnapshotRewritten(log,snapshot,messages);
+        result.ts=123456789L;                                // 基本类型（时间戳）
+        assertSnapshotRewritten(log,snapshot,messages);
+        result.summary=true;                                 // 布尔标记
+        assertSnapshotRewritten(log,snapshot,messages);
+        ToolCall second=new ToolCall();second.id="c2";second.name="Grep";second.arguments="{}";
+        call.toolCalls.add(second);                          // 列表增删
+        assertSnapshotRewritten(log,snapshot,messages);
+        call.toolCalls.clear();
+        assertSnapshotRewritten(log,snapshot,messages);
+        ChildTranscript.Restored restored=transcript(snapshot).restore();
+        assertEquals(3,restored.messages.size());
+        assertTrue(restored.messages.get(1).toolCalls.isEmpty());
+        assertEquals("Write",restored.messages.get(2).name);
+        assertTrue(restored.messages.get(2).summary);
+        assertEquals(123456789L,restored.messages.get(2).ts);
+    }
+
+    private void assertSnapshotRewritten(ChildTranscript log,Path snapshot,List<Message> messages)throws Exception{
+        byte[] before=Files.readAllBytes(snapshot);
+        log.save("running",messages,fields());
+        assertFalse("原地修改之后必须写新快照",java.util.Arrays.equals(before,Files.readAllBytes(snapshot)));
+    }
+
+    /** 日志归档后事件从 seq 1 重新记：磁盘上的旧快照必须马上换掉。
+     *  否则新事件 seq 比旧快照的 lastEventSeq 小，下次恢复时整段被跳过（恢复续跑后的头几条消息悄悄丢失） */
+    @Test public void archivedLogForcesAFreshSnapshotSoNewEventsAreNotSkippedOnRestore()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("child.json");
+        long previous=ChildTranscript.ownerLeaseMillis;
+        ChildTranscript.ownerLeaseMillis=0L;   // 第二个转录对象就是“换了进程的续跑者”：这里不测写租约
+        try{
+            List<Message> messages=new ArrayList<Message>();
+            messages.add(Message.system("system"));messages.add(Message.user("一"));
+            ChildTranscript first=new ChildTranscript(snapshot,1000);
+            first.save("running",messages,fields());          // 快照 lastEventSeq=2
+            messages.add(Message.user("二"));messages.add(Message.user("三"));
+            first.save("running",messages,fields());          // 事件 seq 3、4，没有新快照
+
+            ChildTranscript resumed=new ChildTranscript(snapshot,1000);
+            resumed.restore();
+            resumed.rotateLog("retry");
+            List<Message> after=new ArrayList<Message>(messages);after.add(Message.user("恢复后继续"));
+            resumed.save("running",after,fields());           // 新日志里只有 seq 1 这一条事件
+
+            ChildTranscript.Restored restored=transcript(snapshot).restore();
+            assertEquals(5,restored.messages.size());
+            assertEquals("恢复后继续",restored.messages.get(4).content);
+        }finally{
+            ChildTranscript.ownerLeaseMillis=previous;
+        }
+    }
+
+    /** 重试 = 在同一条记录上从零开始一轮新的运行：旧记录归档后，崩溃恢复不能恢复成上一轮的内容 */
+    @Test public void retryOverAnExistingRecordDoesNotRestoreThePreviousRun()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("child.json");
+        long previous=ChildTranscript.ownerLeaseMillis;
+        ChildTranscript.ownerLeaseMillis=0L;
+        try{
+            List<Message> previousRun=new ArrayList<Message>();
+            previousRun.add(Message.system("system"));previousRun.add(Message.user("上一轮的任务"));previousRun.add(Message.user("上一轮做到一半"));
+            new ChildTranscript(snapshot,1000).save("running",previousRun,fields());   // 上一轮的快照（3 条事件）
+
+            ChildTranscript retry=new ChildTranscript(snapshot,1000);               // 新一轮运行：全新的转录对象
+            retry.rotateLog("retry");
+            List<Message> fresh=new ArrayList<Message>();
+            fresh.add(Message.system("system"));fresh.add(Message.user("这一轮的任务"));
+            retry.save("running",fresh,fields());                                   // 新日志只有 seq 1、2
+
+            ChildTranscript.Restored restored=transcript(snapshot).restore();
+            assertEquals(2,restored.messages.size());
+            assertEquals("这一轮的任务",restored.messages.get(1).content);
+        }finally{
+            ChildTranscript.ownerLeaseMillis=previous;
+        }
+    }
+
+    /** 快照里的大正文按内容寻址：与事件引用同一个文件，反复写快照不再成倍占盘 */
+    @Test public void snapshotsReuseContentAddressedBlobs()throws Exception{
+        Path snapshot=tmp.getRoot().toPath().resolve("child.json");
+        ChildTranscript log=new ChildTranscript(snapshot,1000);
+        char[] chars=new char[70000];java.util.Arrays.fill(chars,'z');
+        String big=new String(chars);
+        List<Message> messages=new ArrayList<Message>();
+        messages.add(Message.system("system"));messages.add(Message.user(big));
+        log.save("running",messages,fields());            // 事件外置
+        messages.add(Message.user("二"));
+        log.save("paused",messages,fields());             // 快照外置
+        log.save("failed_or_interrupted",messages,fields());
+        try(java.util.stream.Stream<Path> files=Files.list(log.blobDir())) {
+            assertEquals("同一份大正文只能有一个外置文件",1,files.count());
+        }
+        assertTrue(new String(Files.readAllBytes(snapshot),StandardCharsets.UTF_8).contains("\"messageRef\""));
+        ChildTranscript.Restored restored=transcript(snapshot).restore();
+        assertEquals(3,restored.messages.size());
+        assertEquals(big,restored.messages.get(1).content);
+        assertEquals("二",restored.messages.get(2).content);
     }
 }
