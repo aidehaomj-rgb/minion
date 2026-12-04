@@ -249,4 +249,19 @@ public class ToolExecutionGuardResourceTest {
         assertTrue(result.ok);assertEquals(1,guard.lockAttemptCount());assertTrue(guard.totalLockWaitMillis()>=0);
         guard.waitObserver(null);assertTrue(guard.execute(tool("Write",x->ToolResult.success("still unlocked")),args("{\"path\":\"new.txt\"}")).ok);
     }
+    /** 2026-12-05 审查：历史参数压缩占位会被模型原样抄回（旧回合里参数过长的任何工具都可能出现，不只是 task）。
+     *  任何工具都不执行，也不进步骤账本；task / AgentControl 留给它们自己给出针对性的重派指引 */
+    @Test public void copiedCompactionPlaceholderIsRefusedBeforeAnyToolRuns()throws Exception{
+        Workspace w=workspace();ToolExecutionGuard guard=new ToolExecutionGuard(w,false);AtomicInteger executions=new AtomicInteger();
+        Tool write=tool("Write",x->{executions.incrementAndGet();return ToolResult.success("written");});
+        for(String json:new String[]{"{\"_minion_compacted\":true,\"_original_chars\":9000,\"_do_not_copy\":true,\"_tool\":\"Write\"}",
+                "{\"path\":\"a.txt\",\"_minion_compacted\":null}","{\"path\":\"a.txt\",\"_do_not_copy\":false}"}){
+            ToolResult result=guard.execute(write,args(json));
+            assertFalse(json,result.ok);assertTrue("拒绝占位必须是无副作用的",result.noSideEffect);
+            assertTrue(result.output,result.output.contains("历史参数压缩占位"));
+        }
+        assertEquals("占位不能被执行",0,executions.get());
+        assertTrue("不带占位标记的调用照常执行",guard.execute(write,args("{\"path\":\"a.txt\"}")).ok);
+        assertEquals(1,executions.get());
+    }
 }

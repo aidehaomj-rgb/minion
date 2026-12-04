@@ -23,9 +23,10 @@ import static org.junit.Assert.*;
 public class TaskToolArgumentsTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
     private TaskTool task;
+    private AgentLoop loop;
 
     @Before public void setup() {
-        AgentLoop loop = new AgentLoop(new com.minion.core.llm.FakeLlmClient(), new ToolRegistry(), new SystemPromptBuilder(null),
+        loop = new AgentLoop(new com.minion.core.llm.FakeLlmClient(), new ToolRegistry(), new SystemPromptBuilder(null),
                 new ConfirmGate(Config.load(tmp.getRoot().toPath()), new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),
                 new AgentUi() {}, null, new Workspace(tmp.getRoot().getPath()),
                 Session.create(tmp.getRoot().getPath(), "test-model"));
@@ -125,6 +126,54 @@ public class TaskToolArgumentsTest {
         assertFalse(result.ok);
         assertTrue(result.output, result.output.contains("历史参数压缩占位"));
         assertTrue(result.output, result.output.contains("assignments"));
+    }
+
+    /** 2026-12-05 审查：占位标记的值可能是任何 JSON 类型。以前按布尔去读，碰到 null / 对象 / 数组会抛异常——
+     *  异常被兜成“有副作用”的错误，task 步骤因此被判成结果不确定，要人工 verify_step 才能解除；
+     *  值是 "false" / 0 时又根本认不出占位 */
+    @Test public void compactionPlaceholderIsRefusedWhateverItsValueLooksLike() {
+        for (String value : new String[]{"true", "false", "null", "\"true\"", "1", "0", "{\"a\":1}", "[true]"}) {
+            ToolResult result = task.execute(parse("{\"_minion_compacted\":" + value + ",\"_original_chars\":6129}"));
+            assertFalse(value, result.ok);
+            assertTrue("拒绝占位必须是无副作用的: " + value, result.noSideEffect);
+            assertTrue(value + " -> " + result.output, result.output.contains("历史参数压缩占位"));
+        }
+        ToolResult onlyMark = task.execute(parse("{\"_do_not_copy\":true,\"_tool\":\"task\"}"));
+        assertFalse(onlyMark.ok);
+        assertTrue(onlyMark.noSideEffect);
+        assertTrue(onlyMark.output, onlyMark.output.contains("历史参数压缩占位"));
+    }
+
+    /** 纯参数校验失败必须按“无副作用”交回：task 在步骤账本里是“有副作用的工具”，用 ToolResult.error 返回
+     *  或者从这里抛异常，都会被记成“结果不确定”，同一份参数不能重试、要人工 verify_step 才能解除。
+     *  可选参数塞个对象 / 数组是模型的常见写法，以前 isolatedOutput / run_in_background 会直接抛异常，
+     *  而且是在子 Agent 已经登记之后——现在在登记之前就拒绝 */
+    @Test public void refusalsBeforeDispatchAreReportedWithoutSideEffects() {
+        String[][] cases = {
+                {"{\"description\":\"x\",\"model\":\"sonnet\"}", "不能单独指定model"},
+                {"{\"description\":\"x\",\"timeoutMillis\":5}", "timeoutMillis"},
+                {"{\"description\":\"x\",\"timeoutMillis\":\"abc\"}", "timeoutMillis"},
+                {"{\"description\":\"x\",\"mode\":\"explore\",\"isolatedOutput\":{\"yes\":true}}", "isolatedOutput"},
+                {"{\"description\":\"x\",\"mode\":\"explore\",\"run_in_background\":[]}", "run_in_background"},
+                {"{\"description\":{\"a\":1},\"prompt\":[1,2],\"mode\":\"explore\",\"modelTier\":\"bogus\"}", "modelTier"},
+        };
+        for (String[] c : cases) {
+            ToolResult result = task.execute(parse(c[0]));
+            assertFalse(c[0], result.ok);
+            assertTrue("派发前被拒必须是无副作用的: " + c[0] + " -> " + result.output, result.noSideEffect);
+            assertTrue(c[0] + " -> " + result.output, result.output.contains(c[1]));
+        }
+        assertTrue("被拒的派发不能留下子 Agent 记录", loop.session().taskState.children.isEmpty());
+    }
+
+    /** 可选参数填 null = 没给：以前 isolatedOutput / run_in_background 为 null 时直接抛 UnsupportedOperationException，
+     *  而且是在子 Agent 已经登记之后。这里照常派发（假客户端没有轮次，子 Agent 以失败返回，不算派发前被拒） */
+    @Test public void nullOptionalFlagsMeanAbsentInsteadOfCrashingAfterRegistration() {
+        ToolResult result = task.execute(parse("{\"description\":\"x\",\"mode\":\"explore\",\"isolatedOutput\":null,\"run_in_background\":null}"));
+        assertNotNull(result);
+        assertFalse(result.ok);
+        assertTrue(result.output, !result.output.contains("工具执行异常") && !result.output.contains("UnsupportedOperationException"));
+        assertEquals("子 Agent 登记过一条", 1, loop.session().taskState.children.size());
     }
 
     private static JsonObject parse(String json) { return com.google.gson.JsonParser.parseString(json).getAsJsonObject(); }

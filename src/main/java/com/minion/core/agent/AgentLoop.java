@@ -234,6 +234,11 @@ public class AgentLoop {
      *  队列级去重：同名已在队列 → 跳过（同轮防重复插入）；历史级幂等由 Skill 工具报告、模型判断 */
     private final List<SkillLoad> pendingSkillLoads = new ArrayList<SkillLoad>();
     private java.util.function.Function<JsonObject, String> subAgentRunner; // Task 15 注入
+    /** 本线程最近一次同步派发里子 Agent 有没有真的开始执行（executeChild 里 sub.run() 之前置位）。
+     *  TaskTool 据此区分“跑过之后失败”（结果不确定）和“派发前就被拒”（参数不合法 / 排队已满 / 已取消：没有任何副作用）。
+     *  用线程变量：同一条 assistant 消息里的多个工具调用可能并行执行，共用一个字段会互相覆盖 */
+    private final ThreadLocal<Boolean> childRunStarted=new ThreadLocal<Boolean>();
+    public boolean childRunStarted() { return Boolean.TRUE.equals(childRunStarted.get()); }
 
     public int roundLimit = DEFAULT_ROUND_LIMIT;
     public void requestExecutionMode(ExecutionMode mode){pendingExecutionMode=mode==null?ExecutionMode.NORMAL:mode;}
@@ -1234,6 +1239,13 @@ public class AgentLoop {
     }
 
     private String launchChild(JsonObject args) {
+        childRunStarted.set(Boolean.FALSE);
+        // 参数在登记子 Agent 之前校验完。模型常给可选参数填 null 或塞个对象：以前 isolatedOutput / run_in_background
+        // 直接 getAsBoolean()，在子 Agent 已经登记之后才抛异常——这次调用被记成“结果不确定”，还留下一条永远不会执行的子 Agent 记录
+        // （2026-12-05 审查）
+        for(String flag:new String[]{"isolatedOutput","run_in_background"})
+            if(args.has(flag)&&!args.get(flag).isJsonNull()&&!args.get(flag).isJsonPrimitive())
+                return "子Agent失败: "+flag+" 必须是布尔值（true/false）";
         if (args.has("model"))
             return "子Agent失败: 模型已锁定为主会话模型，不能单独指定model";
         long timeoutMillis=SubAgentLoop.DEFAULT_EXECUTION_TIMEOUT_MS;
@@ -1256,7 +1268,7 @@ public class AgentLoop {
             }
         }
         String desc=text(args,"description","无描述");
-        if(args.has("prompt")&&!args.get("prompt").isJsonNull()) desc+="\n补充要求/返回格式: "+args.get("prompt").getAsString();
+        if(args.has("prompt")&&!args.get("prompt").isJsonNull()) desc+="\n补充要求/返回格式: "+text(args,"prompt","");
         String mode=text(args,"mode",session.subAgentMode==null?"worker":session.subAgentMode);
         if(!"worker".equals(mode)&&!"explore".equals(mode)&&!"plan".equals(mode)) return "子Agent失败: mode只支持worker/explore/plan";
         final ResolvedTier resolvedTier;
@@ -1271,17 +1283,20 @@ public class AgentLoop {
         String path=java.nio.file.Paths.get(workspace.workDir(),".minion","subagents",session.id,child.id+".json").toAbsolutePath().toString();
         session.taskState.configureChild(child.id,mode,text(args,"allowedTools",session.subAgentTools),resolvedModel,path);
         session.taskState.setChildModelTier(child.id,resolvedTier.effectiveTier);
-        if(args.has("isolatedOutput")&&args.get("isolatedOutput").getAsBoolean()){
+        if(ToolArguments.bool(args,"isolatedOutput")){
             java.nio.file.Path output=java.nio.file.Paths.get(workspace.workDir(),".minion","child-output",session.id,child.id).toAbsolutePath().normalize();
             session.taskState.isolateChild(child.id,output.toString());
         }
         // §8.1 run_in_background：后台池执行，立即返回 childId（与同步入口共用同一套校验与登记）
-        if(args.has("run_in_background")&&args.get("run_in_background").getAsBoolean())
+        if(ToolArguments.bool(args,"run_in_background"))
             return launchChildBackground(session.taskState.child(child.id),args);
         return executeChild(session.taskState.child(child.id),false,null,null,null,resolvedModel,timeoutMillis);
     }
+    /** 文本参数：缺失 / null 回退默认值；给了对象或数组就给它的 JSON 文本，不抛异常（抛出去同样会被记成“结果不确定”） */
     private static String text(JsonObject o,String key,String fallback) {
-        return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():fallback;
+        if(!o.has(key)||o.get(key).isJsonNull())return fallback;
+        com.google.gson.JsonElement value=o.get(key);
+        try{return value.getAsString();}catch(RuntimeException notText){return value.toString();}
     }
 
     /** §7.3：定义的 tools 白名单写入调用参数（显式 allowedTools 优先，调用方未传时生效） */
@@ -1403,6 +1418,7 @@ public class AgentLoop {
             if(resume) sub.restoreRecord(record);
             else if(java.nio.file.Files.exists(record)) sub.archiveExistingRecord();
             session.taskState.configureChild(child.id,child.mode,child.allowedTools,runtime.model,record.toString());
+            childRunStarted.set(Boolean.TRUE);   // 从这里起子 Agent 可能已经留下副作用：之后的失败按“结果不确定”交回
             result=sub.run();
             StringBuilder evidence = new StringBuilder();
             synchronized (session.taskState) {
@@ -4406,6 +4422,7 @@ public class AgentLoop {
             }
             ToolResult result;
             boolean databaseWait=tool instanceof com.minion.core.tools.db.DbTool&&args.has("action")
+                    &&args.get("action").isJsonPrimitive()
                     &&java.util.Arrays.asList("query","schema","describe","wait").contains(args.get("action").getAsString());
             long externalStarted=System.nanoTime();
             if(databaseWait){session.taskState.runtimePhase="waiting_external";ui.onExternalWaitChanged(true,call.id);}
@@ -4694,7 +4711,7 @@ public class AgentLoop {
 
     public ToolResult controlChildren(JsonObject args){
         try{
-            String action=args.has("action")&&!args.get("action").isJsonNull()?args.get("action").getAsString():"";
+            String action=ToolArguments.text(args,"action","");
             if("child_steer".equals(action)){
                 // 路线图 T15：给运行中的子 Agent 补充一句指令；它在当前工具批结束后的轮间安全点消费，不被打断
                 String steerId=text(args,"childId",""),steerNote=text(args,"note","");
@@ -4730,7 +4747,7 @@ public class AgentLoop {
             if("child_wait".equals(action)){
                 // §8.1 后台子Agent纳入等待：先等后台子任务，再把剩余预算交给协调队列（同一超时预算）
                 long budget=10000;
-                if(args.has("timeoutMillis")&&!args.get("timeoutMillis").isJsonNull())budget=args.get("timeoutMillis").getAsLong();
+                budget=ToolArguments.longVal(args,"timeoutMillis",budget);
                 budget=Math.max(0,Math.min(30000,budget));
                 long end=System.currentTimeMillis()+budget;
                 waitBackgroundChildren(budget);

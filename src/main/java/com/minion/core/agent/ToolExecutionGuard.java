@@ -208,6 +208,11 @@ public final class ToolExecutionGuard {
     public ToolResult execute(Tool tool,JsonObject args) throws Exception {
         // §4.7 PreToolUse 已上移至 runOneTool（权限门禁之前）；guard 内只保留
         // PostToolUse/Failure 事后通知（见 runCcPreToolUse/noteCcPostToolUse 注释）
+        // 模型把历史参数压缩占位原样抄了回来（旧回合里参数过长的任何工具都可能出现）：不是可执行参数，
+        // 任何工具都不执行，也不进步骤账本。task / AgentControl 在自己的 execute 里拒绝并给出针对性的重派指引，这里不抢在它们前面
+        if(!(tool instanceof com.minion.core.tools.TaskTool||tool instanceof com.minion.core.tools.AgentControlTool)
+                &&com.minion.core.tools.ToolArguments.isCompactedPlaceholder(args))
+            return ToolResult.errorWithoutSideEffects(tool.name()+" 收到的是历史参数压缩占位，不是可执行参数，本次未执行；不能照抄 _minion_compacted，请按当前需要重新生成完整参数");
         if(readOnlyTurn&&!readOnly(tool,args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.errorWithoutSideEffects("当前为计划/审查只读回合；"+tool.name()+" 的此动作不会执行");
         Set<String> scheduled=scheduledTools;

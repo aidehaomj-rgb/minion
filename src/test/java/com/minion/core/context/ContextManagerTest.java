@@ -329,6 +329,10 @@ public class ContextManagerTest {
         assertTrue(placeholder.get("_minion_compacted").getAsBoolean());
         assertEquals("工具名原样保留（靠转义保持合法），不再悄悄删字", hostile, placeholder.get("_tool").getAsString());
         assertEquals(10011, placeholder.get("_original_chars").getAsInt());
+        // 占位在这里生成、在工具侧识别：两边必须是同一对标记键（工具侧只看键在不在，不看值——2026-12-05）
+        assertTrue(placeholder.has(com.minion.core.tools.ToolArguments.COMPACTED_MARK));
+        assertTrue(placeholder.has(com.minion.core.tools.ToolArguments.DO_NOT_COPY_MARK));
+        assertTrue(com.minion.core.tools.ToolArguments.isCompactedPlaceholder(placeholder));
         assertEquals(hostile, prepared.get(0).toolCalls.get(0).name);
     }
 

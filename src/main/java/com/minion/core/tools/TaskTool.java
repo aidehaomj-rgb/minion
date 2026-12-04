@@ -106,13 +106,15 @@ public class TaskTool implements Tool {
     @Override public ToolResult execute(JsonObject args) {
         if (args==null) return ToolResult.errorWithoutSideEffects(
                 "缺少任务参数：至少提供 description（交给子 agent 的完整任务说明）");
-        if (args.has("_minion_compacted") && args.get("_minion_compacted").getAsBoolean())
+        // 纯参数校验一律 errorWithoutSideEffects：task 在步骤账本里是“有副作用的工具”，用 ToolResult.error 返回
+        // 或者从这里抛异常，都会被记成“结果不确定”，同一次调用不能重试、要人工 verify_step 才能解除（2026-12-05 审查）
+        if (ToolArguments.isCompactedPlaceholder(args))
             return ToolResult.errorWithoutSideEffects(
                     "task 收到的是历史参数压缩占位，不是实际分工；不能复制 _minion_compacted。"
                             + "若有两项以上独立任务，不要退化成逐条单派；请重新生成一次完整的 assignments 数组"
                             + "（每条含 stepId/description/scope/acceptance）。单项任务才重新生成完整 description。");
         if (args.has("model") && !args.get("model").isJsonNull())
-            return ToolResult.error("子Agent模型已锁定为主会话模型，不能单独指定model");
+            return ToolResult.errorWithoutSideEffects("子Agent模型已锁定为主会话模型，不能单独指定model");
         if (args.has("assignments") && !args.get("assignments").isJsonNull()) {
             if (!args.get("assignments").isJsonArray())
                 return ToolResult.errorWithoutSideEffects("assignments 必须是数组：每个元素一条子任务分工对象");
@@ -154,7 +156,12 @@ public class TaskTool implements Tool {
             if(text(call,"description").trim().isEmpty())return ToolResult.errorWithoutSideEffects(
                     "缺少description：请在 description 里写完整的任务说明（目标、相关文件绝对路径、要做什么、返回格式）");
             String text=legacyLoop.runSubAgent(call);
-            if(text==null||text.startsWith("子Agent失败")||text.contains("【状态】失败/中断")||text.startsWith("子Agent已在运行"))return ToolResult.error(text==null?"子Agent未返回结果":text);
+            if(text==null||text.startsWith("子Agent失败")||text.contains("【状态】失败/中断")||text.startsWith("子Agent已在运行")){
+                // 子 Agent 真的跑过才可能留下副作用（结果不确定）；派发之前就被拒的（参数不合法 / 排队已满 / 已取消 / 已在运行）什么都没发生，
+                // 记成“不确定”会让同一份参数无法重试、还要人工 verify_step 才能解除
+                String output=text==null?"子Agent未返回结果":text;
+                return legacyLoop.childRunStarted()?ToolResult.error(output):ToolResult.errorWithoutSideEffects(output);
+            }
             return ToolResult.success(text);
         }
         for(String key:new String[]{"description","stepId","scope","dependsOn","acceptance"})if(!args.has(key)||args.get(key).isJsonNull())return ToolResult.errorWithoutSideEffects("缺少 "+key+" 参数");

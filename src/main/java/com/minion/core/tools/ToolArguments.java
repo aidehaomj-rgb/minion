@@ -28,6 +28,36 @@ public final class ToolArguments {
         return value < min ? min : (value > max ? max : value);
     }
 
+    /** 布尔参数取值：缺失 / null / 对象 / 数组一律 false；布尔按值，数字按是否非 0，字符串只认 "true"（不区分大小写）。
+     *  不直接用 Gson 的 getAsBoolean()：它把数字一律当 false，而且对象 / 数组会抛异常。 */
+    public static boolean bool(JsonObject o, String key) {
+        if (o == null || key == null || !o.has(key)) return false;
+        com.google.gson.JsonElement value = o.get(key);
+        if (value.isJsonNull() || !value.isJsonPrimitive()) return false;
+        com.google.gson.JsonPrimitive primitive = value.getAsJsonPrimitive();
+        if (primitive.isBoolean()) return primitive.getAsBoolean();
+        if (primitive.isNumber()) return primitive.getAsNumber().doubleValue() != 0;
+        return "true".equalsIgnoreCase(primitive.getAsString().trim());
+    }
+
+    /** 宽松文本取值：缺失 / null 回退默认值；基本类型按文本读；对象 / 数组给它的 JSON 文本，不抛异常。 */
+    public static String text(JsonObject o, String key, String fallback) {
+        if (o == null || key == null || !o.has(key) || o.get(key).isJsonNull()) return fallback;
+        com.google.gson.JsonElement value = o.get(key);
+        try { return value.getAsString(); } catch (RuntimeException notText) { return value.toString(); }
+    }
+
+    /** 历史参数压缩占位的两个标记键（ContextManager.compactArguments 把旧回合里过长的工具参数换成带这两个键的对象） */
+    public static final String COMPACTED_MARK = "_minion_compacted";
+    public static final String DO_NOT_COPY_MARK = "_do_not_copy";
+
+    /** 模型把历史参数压缩占位原样抄了回来：这不是可执行参数，任何工具都不能照着执行。
+     *  只看标记键在不在，不看值——值是什么类型都说明这不是真参数；而按布尔去读，碰到 null / 对象 / 数组会抛异常
+     *  （2026-12-05 审查：异常被兜成“有副作用”的错误，task 步骤因此被判成结果不确定，要人工 verify_step 才能解除） */
+    public static boolean isCompactedPlaceholder(JsonObject o) {
+        return o != null && (o.has(COMPACTED_MARK) || o.has(DO_NOT_COPY_MARK));
+    }
+
     public static JsonObject parseObject(String raw) {
         String value = raw == null ? "{}" : raw.trim();
         if (value.isEmpty()) value = "{}";

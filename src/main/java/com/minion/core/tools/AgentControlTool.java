@@ -25,6 +25,11 @@ public final class AgentControlTool implements Tool {
         return schema;
     }
     public ToolResult execute(JsonObject args) throws Exception {
+        // 这里是参数校验：一律 errorWithoutSideEffects，而且不能从这里抛异常——抛出去会被兜成“有副作用”的错误（2026-12-05 审查）。
+        // 历史参数压缩占位与 task 同样会被模型抄回来（ContextManager 对两者的旧参数做同一种压缩），同样拒绝
+        if(ToolArguments.isCompactedPlaceholder(args))
+            return ToolResult.errorWithoutSideEffects("AgentControl 收到的是历史参数压缩占位，不是可执行参数；不能照抄 _minion_compacted。"
+                    +"请重新生成完整参数：action 以及该动作需要的字段（如 action=\"child_status\"、action=\"child_wait\"）");
         TaskState state=loop.session().taskState; String action=text(args,"action");
         if("hooks_status".equals(action))return ToolResult.success(loop.hooks().status().toString());
         if("verify_step".equals(action)) {
@@ -34,7 +39,7 @@ public final class AgentControlTool implements Tool {
             try {
                 loop.reliability().acknowledge(stepId,note);
                 return ToolResult.success("步骤 "+stepId+" 已核对并解除不确定状态；完成门禁将不再因它阻断");
-            } catch(Exception invalid){return ToolResult.error("核对失败: "+invalid.getMessage());}
+            } catch(Exception invalid){return ToolResult.errorWithoutSideEffects("核对失败: "+invalid.getMessage());}   // 核对没成功就没有改动任何记录
         }
         if("cancel_child".equals(action)){args=args.deepCopy();args.addProperty("action","child_cancel");action="child_cancel";}
         if(action.startsWith("child_"))return loop.controlChildren(args);
@@ -53,8 +58,8 @@ public final class AgentControlTool implements Tool {
             }catch(Exception invalid){return ToolResult.errorWithoutSideEffects("合并尚未通过联合验证: "+invalid.getMessage());}
         }
         if("evidence".equals(action)) { synchronized(state) {
-            int offset=args.has("offset")?Math.max(0,args.get("offset").getAsInt()):0;
-            int limit=args.has("limit")?Math.max(1,Math.min(16,args.get("limit").getAsInt())):8;
+            int offset=ToolArguments.intInRange(args,"offset",0,0,Integer.MAX_VALUE);
+            int limit=ToolArguments.intInRange(args,"limit",8,1,16);
             List<TaskState.Evidence> current=new ArrayList<TaskState.Evidence>();
             for(TaskState.Evidence evidence:state.evidence)if(Objects.equals(state.id,evidence.taskId))current.add(evidence);
             int start=Math.min(offset,current.size()),end=Math.min(current.size(),start+limit);
@@ -66,20 +71,26 @@ public final class AgentControlTool implements Tool {
             try { synchronized(state) {
                 if("workflow".equals(action)) {
                     if(state.workflow==null)return ToolResult.success("尚未登记版本化步骤；原有任务及断点仍有效");
-                    int offset=args.has("offset")?Math.max(0,args.get("offset").getAsInt()):0;
-                    int limit=args.has("limit")?Math.max(1,Math.min(16,args.get("limit").getAsInt())):8;
+                    int offset=ToolArguments.intInRange(args,"offset",0,0,Integer.MAX_VALUE);
+                    int limit=ToolArguments.intInRange(args,"limit",8,1,16);
                     com.google.gson.JsonObject out=new com.google.gson.JsonObject();out.addProperty("taskId",state.id);out.addProperty("revision",state.workflow.revision);
                     out.addProperty("currentRevision",state.revision());out.addProperty("total",state.workflow.steps.size());
                     int end=Math.min(state.workflow.steps.size(),offset+limit);
                     out.add("steps",new com.google.gson.Gson().toJsonTree(state.workflow.steps.subList(Math.min(offset,end),end)));
                     out.addProperty("nextOffset",end);return ToolResult.success(out.toString());
                 }
-                if(!args.has("revision")||args.get("revision").getAsLong()!=state.revision())return ToolResult.errorWithoutSideEffects("任务修订已改变或未提供revision（当前 revision="+state.revision()+"），请传 revision="+state.revision()+" 重试");
+                if(ToolArguments.longVal(args,"revision",Long.MIN_VALUE)!=state.revision())return ToolResult.errorWithoutSideEffects("任务修订已改变或未提供revision（当前 revision="+state.revision()+"），请传 revision="+state.revision()+" 重试");
                 if("plan_steps".equals(action)) {
                     com.google.gson.JsonElement definitions=args.get("steps");
-                    if(definitions==null)return ToolResult.errorWithoutSideEffects("缺少steps");
-                    if(definitions.isJsonPrimitive())definitions=com.google.gson.JsonParser.parseString(definitions.getAsString());
-                    state.workflow=TaskWorkflow.configure(state,definitions.getAsJsonArray(),state.revision());
+                    if(definitions==null||definitions.isJsonNull())return ToolResult.errorWithoutSideEffects("缺少steps");
+                    if(definitions.isJsonPrimitive()){
+                        try{definitions=com.google.gson.JsonParser.parseString(definitions.getAsString());}
+                        catch(RuntimeException notJson){return ToolResult.errorWithoutSideEffects("steps 不是合法 JSON：请传数组，每个元素一条步骤对象（id/title/scope/acceptance）");}
+                    }
+                    if(!definitions.isJsonArray())return ToolResult.errorWithoutSideEffects("steps 必须是数组：每个元素一条步骤对象（id/title/scope/acceptance）");
+                    try{state.workflow=TaskWorkflow.configure(state,definitions.getAsJsonArray(),state.revision());}
+                    catch(IllegalArgumentException rejected){throw rejected;}
+                    catch(RuntimeException malformed){return ToolResult.errorWithoutSideEffects("steps 格式不正确：每个元素须是含 id/title/scope/acceptance 的对象");}
                 } else {
                     if(state.workflow==null)return ToolResult.errorWithoutSideEffects("先plan_steps登记步骤");
                     List<FileEvidence> files=new ArrayList<FileEvidence>();
@@ -99,15 +110,15 @@ public final class AgentControlTool implements Tool {
         if("verify".equals(action)) return ToolResult.success(loop.authorizedCheckpointStatus());
         if("refresh_checkpoint".equals(action)) {
             String note=text(args,"note").trim();
-            if(note.isEmpty()) return ToolResult.error("refresh_checkpoint需note说明实际复核及文件合法更新的原因；不能仅凭完成声明刷新");
+            if(note.isEmpty()) return ToolResult.errorWithoutSideEffects("refresh_checkpoint需note说明实际复核及文件合法更新的原因；不能仅凭完成声明刷新");
             synchronized(state) {
-                if(state.checkpointFiles.isEmpty()) return ToolResult.error("没有已登记断点文件；请用checkpoint登记实际交付文件");
+                if(state.checkpointFiles.isEmpty()) return ToolResult.errorWithoutSideEffects("没有已登记断点文件；请用checkpoint登记实际交付文件");
                 List<FileEvidence> refreshed=new ArrayList<FileEvidence>();
                 for(FileEvidence old:state.checkpointFiles) {
                     Path p=Paths.get(old.path).toAbsolutePath().normalize();
-                    if(!loop.evidencePathAllowed(p)) return ToolResult.error("断点路径权限不允许，未刷新: "+p);
+                    if(!loop.evidencePathAllowed(p)) return ToolResult.errorWithoutSideEffects("断点路径权限不允许，未刷新: "+p);
                     FileEvidence e=FileEvidence.capture(p);
-                    if(!"present".equals(e.status)) return ToolResult.error("断点文件不存在，未刷新，原记录保留: "+p);
+                    if(!"present".equals(e.status)) return ToolResult.errorWithoutSideEffects("断点文件不存在，未刷新，原记录保留: "+p);
                     refreshed.add(e);
                 }
                 state.checkpoint("",state.processedRange,refreshed);
@@ -119,19 +130,20 @@ public final class AgentControlTool implements Tool {
             List<FileEvidence> files=new ArrayList<FileEvidence>();
             for(String raw:text(args,"files").split("[\\r\\n;；]+")) if(!raw.trim().isEmpty()) {
                 Path p=PathsGuard.resolve(workspace.cwd().toString(),raw.trim()).toAbsolutePath().normalize();
-                if(!loop.evidencePathAllowed(p)) return ToolResult.error("断点证据需位于工作区、会话临时目录或已允许目录: "+p);
-                FileEvidence e=FileEvidence.capture(p); if(!"present".equals(e.status)) return ToolResult.error("断点文件不存在，未保存完成声明: "+p); files.add(e);
-                if(files.size()>30) return ToolResult.error("每个断点最多30个文件，请分阶段登记");
+                if(!loop.evidencePathAllowed(p)) return ToolResult.errorWithoutSideEffects("断点证据需位于工作区、会话临时目录或已允许目录: "+p);
+                FileEvidence e=FileEvidence.capture(p); if(!"present".equals(e.status)) return ToolResult.errorWithoutSideEffects("断点文件不存在，未保存完成声明: "+p); files.add(e);
+                if(files.size()>30) return ToolResult.errorWithoutSideEffects("每个断点最多30个文件，请分阶段登记");
             }
             state.checkpoint(text(args,"nextStep"),text(args,"processedRange"),files);
             return ToolResult.success("断点已保存（存在/哈希核验，不代表业务结论正确）\n"+loop.authorizedCheckpointStatus());
         }
         if("review".equals(action)) {
-            if(text(args,"note").trim().isEmpty()) return ToolResult.error("review需note说明实际核对的证据");
-            if(!state.reviewChild(text(args,"childId"))) return ToolResult.error("只能核对当前任务已返回或已失败的子Agent；若子Agent仍在运行且需放弃，请调用 AgentControl(action=\"child_cancel\",childId=...,note=...)");
+            if(text(args,"note").trim().isEmpty()) return ToolResult.errorWithoutSideEffects("review需note说明实际核对的证据");
+            if(!state.reviewChild(text(args,"childId"))) return ToolResult.errorWithoutSideEffects("只能核对当前任务已返回或已失败的子Agent；若子Agent仍在运行且需放弃，请调用 AgentControl(action=\"child_cancel\",childId=...,note=...)");
             state.recordEvidence("root","child-review",true,text(args,"note"),null); loop.persistSession(); return ToolResult.success("子Agent已登记核对");
         }
-        return ToolResult.error("action支持status/checkpoint/verify/review/refresh_checkpoint/plan_steps/step_change/workflow/evidence/review_changes/validate_merge");
+        return ToolResult.errorWithoutSideEffects("action支持status/checkpoint/verify/review/refresh_checkpoint/plan_steps/step_change/workflow/evidence/review_changes/validate_merge");
     }
-    private static String text(JsonObject o,String key) { return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():""; }
+    /** 文本参数：缺失 / null 为空串；给了对象或数组就给它的 JSON 文本，不抛异常（抛出去会被兜成“有副作用”的错误） */
+    private static String text(JsonObject o,String key) { return ToolArguments.text(o,key,""); }
 }
