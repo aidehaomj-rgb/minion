@@ -1,12 +1,16 @@
 package com.minion.gui.chat;
 
 import com.google.gson.JsonParser;
+import com.minion.core.agent.Session;
+import com.minion.core.agent.SteeringReceipt;
 import com.minion.core.config.Config;
+import com.minion.core.llm.Message;
 import com.minion.core.tools.ToolResult;
 import com.minion.gui.session.EventList;
 import com.minion.gui.session.EventList.Ev;
 import com.minion.gui.session.EventList.Kind;
 import com.minion.gui.session.SessionController;
+import com.minion.gui.session.SessionHandle;
 import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
 import javafx.event.EventHandler;
@@ -221,6 +225,31 @@ public class FlowChatViewFxTest {
         fx(() -> {
             FlowChatView.UserRow row = (FlowChatView.UserRow) blocks(view).get(0);
             assertEquals("系统提示", ((javafx.scene.control.Label) row.getChildren().get(0)).getText());
+        });
+    }
+
+    @Test public void reopenedIdleSteeringRendersAsNormalUserInput() throws Exception {
+        Session session = Session.create(tmp.getRoot().toString(), "fake");
+        Message oldSteering = Message.userSupplement("旧对话里的引导正文");
+        oldSteering.steeringId = "old-guide";
+        session.messages.add(oldSteering);
+        SteeringReceipt receipt = new SteeringReceipt();
+        receipt.id = "old-guide";
+        receipt.text = "节选";
+        receipt.state = "read";
+        receipt.revision = 2L;
+        SessionController controller = new SessionController();
+        controller.replayHistory(session.messages, java.util.Collections.singletonList(receipt));
+        SessionHandle handle = new SessionHandle(session.id, "test", session, null,
+                controller, "旧对话", false, null);
+        FlowChatView view = new FlowChatView(controller.eventList(), handle);
+        fx(() -> view.bind(true));
+        fx(() -> {
+            FlowChatView.UserRow row = (FlowChatView.UserRow) blocks(view).get(0);
+            assertEquals("旧对话已结束，不再保留运行期的引导徽标", "你",
+                    ((javafx.scene.control.Label) row.getChildren().get(0)).getText());
+            assertFalse(row.getStyleClass().contains("flow-user-supplement"));
+            assertTrue(textOf(row).contains("旧对话里的引导正文"));
         });
     }
 
