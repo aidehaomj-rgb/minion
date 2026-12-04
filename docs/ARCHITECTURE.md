@@ -202,7 +202,8 @@ com.minion
 
 - 消息、执行、结果三链分离：`TeamDeliveryLedger` 以 messageId/attemptId 去重，结果先落 outbox，投递成功才 ack；崩溃在 ack 前只进入人工复核，不自动重放有副作用的执行。
 - `OutputMerge` 对隔离写任务使用 base/ours/theirs 行级三方合并；冲突或不确定编码不写主目标，合并后仍必须有新的联合验证回执。
-- 子 Agent 转录使用 `<id>.jsonl + <id>.json` 快照；大正文外置 blob，恢复流式读快照和事件尾部，半行、seq 缺口、未知版本或哈希不符会隔离备份并停止自动恢复。已持久化的消息被原地修改、或事件日志归档之后，下一次保存会重写整份快照；外置 blob 按内容 SHA-256 命名，事件和快照引用同一个文件。
+- 子 Agent 转录使用 `<id>.jsonl + <id>.json` 快照；大正文外置 blob，恢复流式读快照和事件尾部，半行、seq 缺口、未知版本或哈希不符会隔离备份并停止自动恢复。已持久化的消息被原地修改、或事件日志归档之后，下一次保存会重写整份快照；外置 blob 按内容 SHA-256 命名，事件和快照引用同一个文件。恢复时按恢复出来的内容登记指纹，之后的原地修改才比得出来；没有事件日志的记录，事件序号接着快照走。写租约 `<id>.transcript.owner.json`：过期后可被接管，同一台机器上原写入进程已退出的立即接管（查不清的一律不接管）。
+- 工具参数校验（2026-12-05）：纯参数校验失败一律 `ToolResult.errorWithoutSideEffects`，不能从工具里抛异常——task 这类“有副作用的工具”抛异常或返回 `ToolResult.error`，步骤会被记成“结果不确定”，要人工 `verify_step` 才能解除。历史参数压缩占位（`_minion_compacted` / `_do_not_copy` 标记键，按“键是否存在”识别）由执行闸门统一拒绝，任何工具都不执行；数值 / 布尔 / 文本取值用 `ToolArguments`。
 - 同一 `team + worker` 持有持久 Session、AgentLoop、LlmClient 和 ToolRegistry；每条消息继续同一上下文，模型变化只重建目标成员。
 - `AgentRunBudget` 由根任务持有并传给 DAG/team 子 Agent，累计 token、模型请求、子 Agent、墙钟和手工重试；0 表示不限制。墙钟 / token / 模型请求数达到上限时整轮进入 `paused_budget`；子 Agent 数和手工重试数是准入上限，只拒绝新的派发或重试，已拿到名额的执行照常跑完。
 - `ModelRequestAdmission` 只保证进程内同端点公平准入；等待超时返回可重试限流失败，不再超时后直接发请求。
