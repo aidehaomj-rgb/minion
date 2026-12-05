@@ -303,6 +303,49 @@ public class CrashDiagnosticsTest {
         assertEquals("默认处理器不该被动过", priorHandler, Thread.getDefaultUncaughtExceptionHandler());
     }
 
+    // ---------- /doctor 的只读清单 ----------
+
+    @Test public void describeDoesNotCreateAMissingLogsDirectory()throws Exception{
+        resetInstall();
+        Path jar=tmp.newFolder("doctor-empty").toPath();
+        String text=CrashDiagnostics.describe(jar);
+        assertTrue(text,text.contains("未落盘"));
+        assertFalse(Files.exists(jar.resolve("logs")));
+    }
+
+    @Test public void describeListsNamesAndSizesWithoutReadingStreamBodies()throws Exception{
+        resetInstall();
+        Path logs=Files.createDirectories(tmp.newFolder("doctor-files").toPath().resolve("logs"));
+        Files.write(logs.resolve("minion-stdout.log"),"stdout-secret".getBytes(StandardCharsets.UTF_8));
+        Files.write(logs.resolve("hs_err_pid123.log"),"fatal-secret".getBytes(StandardCharsets.UTF_8));
+        String text=CrashDiagnostics.describe(logs.getParent());
+        assertTrue(text,text.contains("minion-stdout.log")&&text.contains("hs_err_pid123.log"));
+        assertFalse("诊断只列 stdout 文件名，不能展开正文",text.contains("stdout-secret"));
+        assertFalse("JVM 报告也只列文件名",text.contains("fatal-secret"));
+    }
+
+    @Test public void describeIgnoresAnUncaughtFileWithoutAnExceptionLine()throws Exception{
+        resetInstall();
+        Path logs=Files.createDirectories(tmp.newFolder("doctor-no-exception").toPath().resolve("logs"));
+        Files.write(logs.resolve("uncaught-20261206-010203.log"),
+                "minion 未捕获异常\n时间: x\n线程: y\n\n".getBytes(StandardCharsets.UTF_8));
+        String text=CrashDiagnostics.describe(logs.getParent());
+        assertTrue(text,text.contains("未捕获异常 1 份"));
+        assertFalse("没有异常行就不编造摘要",text.contains("："));
+    }
+
+    @Test public void describeTruncatesAnOverlongExceptionLine()throws Exception{
+        resetInstall();
+        Path logs=Files.createDirectories(tmp.newFolder("doctor-long").toPath().resolve("logs"));
+        StringBuilder line=new StringBuilder("java.lang.RuntimeException: ");
+        for(int i=0;i<280;i++)line.append('x');
+        Files.write(logs.resolve("uncaught-20261206-010203.log"),
+                ("minion 未捕获异常\n时间: x\n线程: y\n\n"+line+"\n").getBytes(StandardCharsets.UTF_8));
+        String text=CrashDiagnostics.describe(logs.getParent());
+        assertTrue(text,text.contains("java.lang.RuntimeException: "));
+        assertFalse("异常行必须截到 200 字",text.contains(line.toString()));
+    }
+
     // ---------- 两个流的实现细节 ----------
 
     @Test

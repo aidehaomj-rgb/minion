@@ -239,6 +239,100 @@ public final class CrashDiagnostics {
         return newest;
     }
 
+    /** 崩溃现场清单，只读；目录不存在时不调用启动期的目录解析，也不创建任何文件。 */
+    public static String describe(Path jarDir) {
+        Path dir=logDir;
+        if(dir==null&&jarDir!=null&&Files.isDirectory(jarDir.resolve("logs")))dir=jarDir.resolve("logs");
+        if(dir==null)return "未落盘（崩溃现场没有装上，或 jar 同目录没有 logs 目录）";
+        try{
+            StringBuilder sb=new StringBuilder("目录 ").append(dir);
+            group(sb,dir,"minion-stdout*.log","stdout");
+            group(sb,dir,"minion-stderr*.log","stderr");
+            List<Path> uncaught=list(dir,"uncaught-*.log");
+            Collections.sort(uncaught);
+            sb.append("；未捕获异常 ").append(uncaught.size()).append(" 份");
+            if(!uncaught.isEmpty()){
+                Path newest=uncaught.get(uncaught.size()-1);
+                sb.append("，最近 ").append(newest.getFileName()).append(headOfUncaught(newest));
+            }
+            each(sb,dir,"heapdump*.hprof","堆转储");
+            each(sb,dir,"hs_err_pid*.log","JVM 致命错误报告");
+            return sb.toString();
+        }catch(IOException|RuntimeException unreadable){
+            return "目录 "+dir+"（读取失败: "+unreadable+"）";
+        }
+    }
+
+    private static List<Path> list(Path dir,String pattern)throws IOException{
+        List<Path> files=new ArrayList<Path>();
+        try(DirectoryStream<Path> stream=Files.newDirectoryStream(dir,pattern)){
+            for(Path file:stream)if(Files.isRegularFile(file))files.add(file);
+        }
+        return files;
+    }
+    private static void group(StringBuilder sb,Path dir,String pattern,String label)throws IOException{
+        List<Path> files=list(dir,pattern);
+        if(files.isEmpty()){sb.append("；").append(label).append(" 0 份");return;}
+        long total=0,newestTime=-1;Path newest=null;
+        for(Path file:files){
+            total+=Files.size(file);
+            long modified=Files.getLastModifiedTime(file).toMillis();
+            if(newest==null||modified>newestTime
+                    ||modified==newestTime&&file.getFileName().toString().compareTo(newest.getFileName().toString())>0){
+                newest=file;newestTime=modified;
+            }
+        }
+        sb.append('；').append(label).append(' ');
+        if(files.size()>1)sb.append(files.size()).append(" 份共 ");
+        sb.append(readableSize(total));
+        if(files.size()==1)sb.append(' ').append(newest.getFileName());
+        else sb.append("，最近 ").append(newest.getFileName());
+        sb.append("（最近写入 ").append(readableTime(newestTime)).append('）');
+    }
+    private static void each(StringBuilder sb,Path dir,String pattern,String label)throws IOException{
+        List<Path> files=list(dir,pattern);Collections.sort(files);
+        int shown=0;
+        for(int i=files.size()-1;i>=0&&shown<3;i--,shown++){
+            Path file=files.get(i);
+            sb.append('；').append(label).append(' ').append(file.getFileName()).append(' ')
+                    .append(readableSize(Files.size(file))).append("（最近写入 ")
+                    .append(readableTime(Files.getLastModifiedTime(file).toMillis())).append('）');
+        }
+        if(files.size()>shown)sb.append('；').append(label).append("另有 ").append(files.size()-shown).append(" 份未展开");
+    }
+    private static String headOfUncaught(Path file)throws IOException{
+        byte[] buffer=new byte[4096];int used=0;
+        try(java.io.InputStream in=Files.newInputStream(file)){
+            while(used<buffer.length){
+                int count=in.read(buffer,used,buffer.length-used);
+                if(count<0)break;
+                used+=count;
+            }
+        }
+        String[] lines=new String(buffer,0,used,StandardCharsets.UTF_8).split("\\r?\\n");
+        String exception="",frame="";
+        for(int i=4;i<lines.length;i++){
+            String line=lines[i].trim();
+            if(exception.isEmpty()){
+                if(!line.isEmpty())exception=line;
+                continue;
+            }
+            if(line.startsWith("at com.minion")){frame=line.substring(3);break;}
+        }
+        if(exception.isEmpty())return "";
+        return "："+clip(exception,200)+(frame.isEmpty()?"":" ← "+clip(frame,200));
+    }
+    private static String clip(String text,int max){return text.length()<=max?text:text.substring(0,max);}
+    private static String readableSize(long bytes){
+        if(bytes<1024)return bytes+" B";
+        if(bytes<1024L*1024)return String.format(Locale.ROOT,"%.1f KB",bytes/1024.0);
+        if(bytes<1024L*1024*1024)return String.format(Locale.ROOT,"%.1f MB",bytes/(1024.0*1024));
+        return String.format(Locale.ROOT,"%.1f GB",bytes/(1024.0*1024*1024));
+    }
+    private static String readableTime(long millis){
+        return new SimpleDateFormat("MM-dd HH:mm",Locale.ROOT).format(new Date(Math.max(0,millis)));
+    }
+
     /**
      * -Dminion.crashtest=oom|uncaught：装完兜底后自测并退出，不启动界面。
      * 返回 true = 已处理（调用方不要再往下启动）；没设开关返回 false。

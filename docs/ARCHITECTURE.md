@@ -26,8 +26,8 @@ com.minion
 
 ### com.minion（根）
 
-- `Boot`：shade 打包入口（自举启动器：PRISM/控制台/JDK8 探测与重启，--relaunched 防循环），直启或子进程调用 `Main` 进入正常装配。从 jar 启动时经 `JdkResolver` 重启子进程：转发父进程的 `-X/-XX/-D/javaagent` 选项（唯一排除 `file.encoding`——隐藏控制台路径下它从来没生效过，应用一直按平台默认编码运行），再按 jar 同目录 `config.properties` 的 `boot.*` 补默认值（`boot.heap.minMB=512`、`boot.heap.maxMB=1536`、`boot.metaspace.maxMB=256`、`boot.oom.heapDump=true`、`boot.oom.exit=true`，0 = 不设；堆上限只压不抬）。这些键由 Boot 直接读，不走 `Config` / `FeatureFlags`。更新包只换 jar，兜底必须由 jar 自己给
-- `CrashDiagnostics`：`startGui` 里先安装再进 `Main`。`System.out/err` 经 tee 落到 `<jarDir>/logs/minion-stdout.log`、`minion-stderr.log`（UTF-8，单份 20MB 滚动留 2 份；默认文件名被别的进程占用时带 pid），未捕获异常写 `logs/uncaught-<时间>.log`（留 20 份），日志目录可用 `-Dminion.log.dir` 指定；`-Dminion.crashtest=oom|uncaught` 是自测开关。注意它与 `DiagnosticLog` 的 `.minion/logs/minion.log` 是两处日志
+- `Boot`：shade 打包入口（自举启动器：PRISM/控制台/JDK8 探测与重启，--relaunched 防循环），直启或子进程调用 `Main` 进入正常装配。从 jar 启动时经 `JdkResolver` 重启子进程：转发父进程的 `-X/-XX/-D/javaagent` 选项（唯一排除 `file.encoding`——隐藏控制台路径下它从来没生效过，应用一直按平台默认编码运行），再按 jar 同目录 `config.properties` 的 `boot.*` 补默认值（`boot.heap.minMB=512`、`boot.heap.maxMB=1536`、`boot.metaspace.maxMB=256`、`boot.oom.heapDump=true`、`boot.oom.exit=true`，0 = 不设；堆上限只压不抬）。这些键由 Boot 直接读，不走 `Config` / `FeatureFlags`。更新包只换 jar，兜底必须由 jar 自己给；命令行 `doctor` 子命令也会打印崩溃现场清单
+- `CrashDiagnostics`：`startGui` 里先安装再进 `Main`。`System.out/err` 经 tee 落到 `<jarDir>/logs/minion-stdout.log`、`minion-stderr.log`（UTF-8，单份 20MB 滚动留 2 份；默认文件名被别的进程占用时带 pid），未捕获异常写 `logs/uncaught-<时间>.log`（留 20 份），日志目录可用 `-Dminion.log.dir` 指定；`-Dminion.crashtest=oom|uncaught` 是自测开关。`describe(Path)` 供界面 `/doctor` 与命令行 `doctor` 共用，只读列出目录、文件大小与时间、最近一份异常的头 4KB，不创建目录、不展开 stdout/stderr 正文。注意它与 `DiagnosticLog` 的 `.minion/logs/minion.log` 是两处日志
 - `Main`：程序入口。装配 Config / WorkspaceManager / ModelManager / SkillManager（技能扫描）/ McpManager（MCP，惰性连接）/ ChromeLauncher+CdpClient+BrowserSession（浏览器，`browser.path` 未配置则不创建，CDP 工具不加载）/ GuiConfirmUi，构造 `SessionManager` 后 `MinionApp.start` 启动 JavaFX。退出钩子统一收口：manager.shutdown（会话+LLM+MCP 子进程）→ chrome.stop。`Config.jarDir()` 为 jar 所在目录（配置文件与会话目录基准）。
 
 ### gui/

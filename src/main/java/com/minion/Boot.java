@@ -67,6 +67,9 @@ public class Boot {
             // 子命令：doctor
             if ("doctor".equals(parsed.prompt)) {
                 System.out.println("minion doctor（headless）：请运行 GUI 后使用 /doctor 获取完整诊断");
+                Path jarDir = Paths.get(Boot.class.getProtectionDomain().getCodeSource()
+                        .getLocation().toURI()).getParent();
+                System.out.println("崩溃日志  " + CrashDiagnostics.describe(jarDir));
                 return 0;
             }
             if ("--version".equals(parsed.prompt) || parsed.prompt == null) {

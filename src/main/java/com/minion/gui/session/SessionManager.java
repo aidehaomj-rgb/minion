@@ -1382,6 +1382,7 @@ public class SessionManager {
             }
         });
         check(out, "堆上限", () -> String.format("%.1f GB", Runtime.getRuntime().maxMemory() / 1e9));
+        check(out, "崩溃日志", () -> com.minion.CrashDiagnostics.describe(jarDir));
         // §13.1（切片 26b）：settings 分层 / env 显式映射未知键 / rg 哈希 / API 端点连通
         check(out, "settings 分层", () -> {
             com.minion.core.config.SettingsChain chain = config.settingsChain();
