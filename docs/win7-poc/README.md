@@ -17,7 +17,7 @@
 |---|------|----------|----------|------------------|
 | 1 | Zulu 8 x64 + JavaFX | `java -version`；启动 minion GUI | 显示 1.8.0_222（64-bit）；窗口正常渲染 | ✅ 2026-11-23 Win7 专业版 SP1 x64 (i5-6600) `/doctor`：`JDK 1.8.0_222（64 位）`，`JavaFX 可用`，堆上限 1.9 GB，GUI 正常启动 |
 | 2 | JNA / DPAPI | GUI 内 `/doctor` → JNA/DPAPI 行 | 「Crypt32 可用（DPAPI 正常）」 | ✅ 2026-11-23 `/doctor`：`Crypt32 可用（DPAPI 正常）`；PowerShell `ProtectedData` 往返 PASS |
-| 3 | rg.exe 架构/版本/哈希 | `ripgrep/rg.exe --version`；`sha256sum` | x64；版本 ≥ 13；记录 SHA-256 | ⚠️ 2026-11-23 未随包解压，`/doctor` 显示「Grep 回退 Java 实现」（待确认首次 Grep 自解压或随包放置 rg.exe） |
+| 3 | rg.exe 架构/版本/哈希 | `ripgrep/rg.exe --version`；`sha256sum` | x64；版本 ≥ 13；记录 SHA-256 | ✅ 2026-12-05 核实（外网机）：随包 rg.exe 在 jar 内（`/ripgrep/rg.exe`，ripgrep 13.0.0 rev af6b6c543b，x64，exe SHA-256 `ab5595a4f7a6b918cece0e7e22ebc883ead6163948571419a1dd5cd3c7f37972`，与 `RipgrepSidecar` 期望的一致），首次 Grep / Glob 时自解压到 `.session/tools/ripgrep-13.0.0-<哈希前 12 位>/rg.exe`。11-23 的观察早于随包机制（12-01 加入），不是现状。PE 导入表只有 ADVAPI32 / KERNEL32 / WS2_32 / USERENV，CRT 静态链接、不需要 VC++ 运行时，未导入 Win8+ 才有的函数（`RipgrepBinaryCompatibilityTest` 钉住，换二进制会被拦）。Win7 实机 `/doctor` 复测随 T3 冒烟在内网做 |
 | 4 | Git Bash | `bash --version`；Bash 工具跑 `echo ok` | ≥ 4.x；工具输出 ok | ✅ 2026-11-23 `/doctor`：`C:\Users\4602\AppData\Local\Programs\Git\bin\bash.exe`；实测「用 Bash 执行 echo ok」正常通过 |
 | 5 | Git x64 | `git --version` | x64 或 32 位可用（记录即可） | ✅ 2026-11-23 `git version 2.46.2.windows.1 (arch=x64)`；另测 Python 3.7.6 (`D:\Anaconda3\python.exe`) + `sqlite 3.39.4` 通过；Office COM `PowerPoint=True, Word=True` |
 | 6 | SystemTray + 声音 | ✋ GUI 通知（notify.channel=tray）出现气泡；声音播放 | 气泡可见、声音可闻 | 待实机确认 |

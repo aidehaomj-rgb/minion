@@ -11,3 +11,5 @@ minion 启动搜索时自动探测启用；探测不到则走 Java 遍历回退�
 - 二进制自报版本：`ripgrep 13.0.0 (rev af6b6c543b)`，与官方 13.0.0 标签提交一致。
 - 许可：MIT / Unlicense 双许可（见 LICENSE-MIT、UNLICENSE、COPYING），可自由随包分发。
 - 32 位 Windows 无对应 exe 时自动走 Java 回退，不影响使用。
+- Win7 兼容性（2026-12-05 查 PE 导入表）：只依赖 ADVAPI32 / KERNEL32 / WS2_32 / USERENV（Win7 自带），CRT 静态链接、不需要 VC++ 运行时，没有 Win8+ 才有的函数。`RipgrepBinaryCompatibilityTest` 同时校验 jar 内二进制的哈希与导入表，升级 rg 之前先过这一关。
+- 运行期不要求把 rg.exe 放在 jar 旁边：首次 Grep / Glob 时从 jar 自解压到 `.session/tools/ripgrep-13.0.0-<哈希前 12 位>/`；jar 同目录的 `rg.exe` / `tools/rg.exe` 仍可作为覆盖。
