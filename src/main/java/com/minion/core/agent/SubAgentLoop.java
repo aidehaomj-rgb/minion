@@ -371,6 +371,7 @@ public class SubAgentLoop {
                 nextRequestWithoutThinking = false;
                 final boolean requestForAction = nextRequestForAction;
                 nextRequestForAction = false;
+                final long requestStartedMillis=System.currentTimeMillis();
                 try {
                     streamChat(requestMessages, handler, requestWithoutThinking, requestForAction);
                 } catch (LlmException e) {
@@ -469,6 +470,7 @@ public class SubAgentLoop {
                     }
                 }
                 if (streamError[0] != null || "error".equals(finish[0])) {
+                    reportModelRequest(finish[0],usage[0],streamError[0],requestStartedMillis,toolCalls[0]);
                     ui.onError("子 agent 流响应失败: " + (streamError[0] == null ? "未知错误" : streamError[0].getMessage()));
                     return "子 agent 失败，未完成: " + (streamError[0] == null ? "流响应错误" : streamError[0].getMessage());
                 }
@@ -490,6 +492,7 @@ public class SubAgentLoop {
                 com.minion.core.diagnostics.DiagnosticLog.info("subagent-response",
                         "messages=" + messages.size() + " finish=" + finish[0]
                                 + " tools=" + (toolCalls[0] == null ? 0 : toolCalls[0].size()));
+                reportModelRequest(finish[0],usage[0],null,requestStartedMillis,toolCalls[0]);
                 if (com.minion.core.llm.RepetitionGuard.FINISH.equals(finish[0])) {
                     if(cancelled || Thread.currentThread().isInterrupted()) return interruptedResult();
                     com.minion.core.diagnostics.DiagnosticLog.info("stream-repetition", "scope=child attempt=" + repetitionRecoveries);
@@ -784,6 +787,15 @@ public class SubAgentLoop {
         else how = "未升档";
         return "子Agent未完成【output_limit】：连续 " + count + " 次" + kind + "且没有产生有效输出（" + how + "）。"
                 + "请缩小该分工的输入或输出体量后重试，或由主Agent接手。";
+    }
+
+    /** 请求观测只做记录（主循环同名方法同义）：无界面模式写 stream-json，经 ChildAgentUi 带上子任务标识；出错不影响子 Agent。 */
+    private void reportModelRequest(String finish, Usage usage, LlmException error, long startedMillis,
+                                    List<ToolCall> toolCalls) {
+        try {
+            ui.onModelRequest(ModelRequestObservation.of(finish, usage, error,
+                    System.currentTimeMillis() - startedMillis, -1L, toolCalls == null ? 0 : toolCalls.size()));
+        } catch (RuntimeException ignored) { }
     }
 
     private void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,

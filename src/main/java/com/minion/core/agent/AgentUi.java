@@ -54,4 +54,12 @@ public interface AgentUi {
     /** 瞬时错误长重试进度（attempt ≥ 1 进入/更新重试态，httpCode/body 为最近一次失败信息；
      *  attempt == 0 退出重试态恢复轮换） */
     default void onRetryProgress(RetryProgress p) { }
+    /** 主 Agent 的一次模型请求结束（成功 / 失败 / 被中断都算）。只做记录，不影响任何判定；界面不实现，
+     *  无界面模式写进 stream-json 供冒烟与评测逐条核对 finish_reason、耗时与 token（Win7 内网适配 T3）。 */
+    default void onModelRequest(ModelRequestObservation observation) { }
+    /** 子 Agent 的一次模型请求结束，childId 是稳定的子任务标识。单独一个回调而不走 onChildEvent：
+     *  界面的 EventList.Kind 按名字解析事件类型，新类型会抛异常。 */
+    default void onChildModelRequest(String childId, ModelRequestObservation observation) { }
+    /** 主 Agent 一轮里的多个工具调用执行完（单调用的批次不发）。只做记录；界面不实现。 */
+    default void onToolBatch(ToolBatchObservation batch) { }
 }

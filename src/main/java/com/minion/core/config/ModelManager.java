@@ -31,28 +31,7 @@ public class ModelManager {
         boolean loaded = false;
         if (Files.exists(m.file)) {
             try {
-                String json = new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8);
-                Holder h = new Gson().fromJson(json, Holder.class);
-                if (h != null && h.models != null && !h.models.isEmpty()) { // models 键存在且非空才采用
-                    for (ModelConfig c : h.models) {
-                        // 过滤 null / displayName 缺失条目，保证列表无不可用元素
-                        if (c != null && c.displayName != null && !c.displayName.trim().isEmpty()) {
-                            // reasoningEffort 缺失兜底：qwen 默认 xhigh（平台档位最高），其余默认 max
-                            if (c.reasoningEffort == null || c.reasoningEffort.trim().isEmpty()) {
-                                c.reasoningEffort = "qwen".equalsIgnoreCase(c.provider) ? "xhigh" : "max";
-                            }
-                            // 旧 model.json 没有该字段时 Gson 读为 0；迁移到安全默认值，
-                            // 避免服务端采用常见的 2048 默认上限截断思考/工具调用。
-                            if (c.maxOutputTokens <= 0) c.maxOutputTokens = 8192;
-                            m.models.add(c);
-                        }
-                    }
-                    if (h.currentModelName != null) m.currentName = h.currentModelName;
-                    m.defaultName = h.defaultModelName;
-                    m.contextTriggerMigrationVersion = h.contextTriggerMigrationVersion;
-                    loaded = true;
-                }
-                if (m.models.isEmpty()) loaded = false; // 无有效条目视为未加载成功
+                loaded = parseInto(m, new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8));
             } catch (Exception e) {
                 backupCorrupt(m.file);
             }
@@ -84,6 +63,50 @@ public class ModelManager {
             m.save();
         }
         return m;
+    }
+
+    /**
+     * 只读读取 jar 同目录 model.json（无界面模式 -p / eval --run 用，2026-12-06）：文件缺失或不可用时列表为空；
+     * 不生成默认模型、不备份、不迁移、不写盘——命令行不该改动用户配置。条目过滤与字段兜底同 {@link #load}。
+     * 返回的实例只供 {@link #list()} / {@link #get(String)} / {@link #defaultModel()} 读取；调用方不要调用会保存的方法。
+     */
+    public static ModelManager loadReadOnly(Path jarDir) {
+        ModelManager m = new ModelManager(jarDir.resolve(FILE_NAME));
+        if (Files.exists(m.file)) {
+            try {
+                parseInto(m, new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8));
+            } catch (Exception unusable) {
+                m.models.clear();
+            }
+        }
+        if (m.models.isEmpty()) return m;
+        if (m.get(m.currentName) == null) m.currentName = m.models.get(0).displayName;
+        if (m.get(m.defaultName) == null) m.defaultName = m.currentName;
+        return m;
+    }
+
+    /** 解析 model.json 文本；没有可用条目返回 false（调用方决定是重建默认还是当作没有配置） */
+    private static boolean parseInto(ModelManager m, String json) {
+        Holder h = new Gson().fromJson(json, Holder.class);
+        if (h != null && h.models != null && !h.models.isEmpty()) { // models 键存在且非空才采用
+            for (ModelConfig c : h.models) {
+                // 过滤 null / displayName 缺失条目，保证列表无不可用元素
+                if (c != null && c.displayName != null && !c.displayName.trim().isEmpty()) {
+                    // reasoningEffort 缺失兜底：qwen 默认 xhigh（平台档位最高），其余默认 max
+                    if (c.reasoningEffort == null || c.reasoningEffort.trim().isEmpty()) {
+                        c.reasoningEffort = "qwen".equalsIgnoreCase(c.provider) ? "xhigh" : "max";
+                    }
+                    // 旧 model.json 没有该字段时 Gson 读为 0；迁移到安全默认值，
+                    // 避免服务端采用常见的 2048 默认上限截断思考/工具调用。
+                    if (c.maxOutputTokens <= 0) c.maxOutputTokens = 8192;
+                    m.models.add(c);
+                }
+            }
+            if (h.currentModelName != null) m.currentName = h.currentModelName;
+            m.defaultName = h.defaultModelName;
+            m.contextTriggerMigrationVersion = h.contextTriggerMigrationVersion;
+        }
+        return !m.models.isEmpty(); // 无有效条目视为未加载成功
     }
 
     private static boolean usesRequested150kTrigger(ModelConfig c) {

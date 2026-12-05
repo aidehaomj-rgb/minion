@@ -24,6 +24,8 @@ public class Config {
     /** classpath 默认值快照（不含外部文件覆盖）：FeatureFlags 来源追溯用（§13.1） */
     private final Map<String, String> resourceDefaults = new HashMap<String, String>();
     private final Path externalFile;
+    /** 只在本次运行期生效的覆盖（命令行 --config）：不写文件、不进 props；优先级高于分层链与 config.properties */
+    private final Map<String, String> transientOverrides = new java.util.concurrent.ConcurrentHashMap<String, String>();
     /** §13.1 settings.json 分层链（可空=未装配，V68 原行为）；值优先于 config.properties */
     private volatile SettingsChain settingsChain;
 
@@ -99,6 +101,8 @@ public class Config {
     }
 
     public String get(String key, String def) {
+        String overridden = transientOverrides.get(key);
+        if (overridden != null && !overridden.isEmpty()) return overridden;   // 空值的覆盖视同没给
         // §13.1 分层链（企业→用户→项目→本地→CLI→env）优先于 config.properties；
         // 链未装配/未命中时完全保持 V68（classpath 默认 + config.properties 覆盖）
         SettingsChain chain = settingsChain;
@@ -487,6 +491,15 @@ public class Config {
             }
             props.put(key, v);   // 文件写失败时本次运行期仍生效（与旧行为一致）
         }
+    }
+
+    /**
+     * 只在本次运行期生效的覆盖（2026-12-06，命令行 --config）：不写外部文件、不进 props，get() 最先看它。
+     * 与 {@link #set} 的区别就在这里——set 是“运行时写回配置”，会重写 config.properties；
+     * 冒烟 / 评测给单个用例换输出上限、上下文窗口不该动用户的配置文件。
+     */
+    public void setTransient(String key, String value) {
+        transientOverrides.put(key, value == null ? "" : value);
     }
 
     /** 追加白名单（去重）。section 形如 confirm.whitelist.tools */

@@ -21,7 +21,7 @@ import java.util.Map;
  * <p>Boot 入口检测到 CLI 参数时路由本类；默认无参走 GUI。
  * {@code -p/--print} 非交互单次执行；{@code --input-format stream-json} 进入 NDJSON 双向协议。
  * 参数集：prompt/model/permission-mode/allowedTools/max-turns/output-format/session/resume/
- * system-prompt/append-system-prompt/bare/verbose。
+ * system-prompt/append-system-prompt/bare/verbose/config。
  */
 public final class MinionCli {
 
@@ -46,6 +46,8 @@ public final class MinionCli {
         public String resumeId;                    // -r/--resume <id|词>
         public boolean dangerouslySkipPermissions; // --dangerously-skip-permissions
         public boolean allowDangerouslySkipPermissions; // --allow-dangerously-skip-permissions
+        /** --config key=value（可重复）：只覆盖本次进程的配置项，不写文件。冒烟 / 评测给单个用例换输出上限、上下文窗口用 */
+        public List<String> configOverrides = new ArrayList<String>();
 
         boolean isCliMode() { return print || "stream-json".equals(outputFormat) || "stream-json".equals(inputFormat); }
     }
@@ -106,6 +108,9 @@ public final class MinionCli {
                 case "-r": case "--resume": args.resume = true; args.resumeId = value(argv, ++i, a); break;
                 case "--settings":   // §13.1 CLI 层：可重复，settings.json 文件路径
                     args.settingsFiles.add(value(argv, ++i, a));
+                    break;
+                case "--config":     // 可重复：key=value，只覆盖本次进程（2026-12-06）
+                    args.configOverrides.add(value(argv, ++i, a));
                     break;
                 // 布尔开关（当前版本不消费）：不能吃掉后面的 token，以前 --no-session-persistence -p hi 会把 -p 一起吃掉
                 case "--fork-session": case "--no-session-persistence":

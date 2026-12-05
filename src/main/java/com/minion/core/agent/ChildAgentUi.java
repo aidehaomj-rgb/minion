@@ -36,6 +36,8 @@ public final class ChildAgentUi implements AgentUi {
     }
     @Override public synchronized void onSubAgentDone(String text) { finish(text); }
     public synchronized void finish(String text) { if(!ended){ended=true;emit("DONE",text,null);} }
+    /** 子 Agent 的请求观测走专用回调，不作为新的 onChildEvent 类型（界面的 EventList.Kind 按名字解析） */
+    @Override public void onModelRequest(ModelRequestObservation observation) { parent.onChildModelRequest(id,observation); }
     @Override public void onWarning(String text) { emit("WARNING",text,null); }
     @Override public void onError(String text) { emit("ERROR",text,null); }
     @Override public void onRetryProgress(RetryProgress p) {

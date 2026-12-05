@@ -2,6 +2,8 @@ package com.minion.core.cli;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
+import com.minion.core.agent.ModelRequestObservation;
+import com.minion.core.agent.ToolBatchObservation;
 
 import java.io.PrintStream;
 
@@ -17,6 +19,8 @@ import java.io.PrintStream;
  * <li>{@code control_request}：Minion→宿主控制请求（如 can_use_tool）
  * <li>{@code control_response}：对宿主 control_request 的成功/失败响应
  * <li>{@code result}：success 或 error_*（§2.4 终止原因枚举）
+ * <li>{@code request} / {@code tool_batch} / {@code child} / {@code compaction}：请求级观测（2026-12-06，Win7 内网适配 T3），
+ *     只做记录、不影响任何判定，带发出时间 {@code ts}，供冒烟与评测核对 finish_reason、耗时、token 与并行情况
  * </ul>
  * 每条消息均附 {@code protocolVersion}（当前 1）。
  */
@@ -176,6 +180,43 @@ public final class StreamJsonProtocol {
         m.addProperty("role", "assistant");
         m.addProperty("content", content);
         return m;
+    }
+
+    /** 一次模型请求的收尾观测；agent = root 或 child:<子任务标识>。带发出时间，便于与子 Agent 的起止对齐 */
+    public void modelRequest(String sessionId, String agent, ModelRequestObservation observation) {
+        JsonObject o = observation.toJson();
+        o.addProperty("session_id", sessionId);
+        o.addProperty("agent", agent);
+        o.addProperty("ts", System.currentTimeMillis());
+        emit("request", o);
+    }
+
+    /** 主 Agent 一轮里的多个工具调用执行完（单调用的批次不发）；widest_wave > 1 才是只读工具并行执行过的证据 */
+    public void toolBatch(String sessionId, ToolBatchObservation batch) {
+        JsonObject o = batch.toJson();
+        o.addProperty("session_id", sessionId);
+        o.addProperty("ts", System.currentTimeMillis());
+        emit("tool_batch", o);
+    }
+
+    /** 子 Agent 的生命周期与工具调用（START / DONE / TOOL_CALL / TOOL_RESULT / WARNING / ERROR）；正文增量不在这里 */
+    public void childEvent(String sessionId, String childId, String kind, String text) {
+        JsonObject o = new JsonObject();
+        o.addProperty("session_id", sessionId);
+        o.addProperty("child_id", childId);
+        o.addProperty("kind", kind);
+        if (text != null) o.addProperty("text", text);
+        o.addProperty("ts", System.currentTimeMillis());
+        emit("child", o);
+    }
+
+    /** 上下文压缩开始 / 结束（成对发出） */
+    public void compaction(String sessionId, boolean started) {
+        JsonObject o = new JsonObject();
+        o.addProperty("session_id", sessionId);
+        o.addProperty("status", started ? "start" : "end");
+        o.addProperty("ts", System.currentTimeMillis());
+        emit("compaction", o);
     }
 
     /** result 终结消息 */

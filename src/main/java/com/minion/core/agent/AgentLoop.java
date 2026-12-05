@@ -2353,8 +2353,11 @@ public class AgentLoop {
         ToolOutputStore outputStore=new ToolOutputStore(workspace.workDir(), session.id);
         for (ToolCall call : calls) schemaRouter.remember(call.name);
         final ToolOwner owner=new ToolOwner(this);
-        List<Future<ToolResult>> futures = new ToolBatchScheduler(toolSchedulingPolicy,
-                registry, toolsParallelMetadataDriven).submit(calls,pool,call->runOneTool(call,owner));
+        final ToolBatchScheduler batchScheduler=new ToolBatchScheduler(toolSchedulingPolicy,
+                registry, toolsParallelMetadataDriven);
+        // 批调度前记下计划的波次：后面的策略观测会改 toolSchedulingPolicy，widestWave 必须是“这一批实际怎么执行的”
+        final int widestWave=widestWave(batchScheduler.plan(calls));
+        List<Future<ToolResult>> futures = batchScheduler.submit(calls,pool,call->runOneTool(call,owner));
         synchronized (inFlight) {
             inFlight.addAll(futures);
             if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);
@@ -2449,6 +2452,7 @@ public class AgentLoop {
                                 written.get("content").getAsString().length(),session.runtimeModelConfig.maxOutputTokens);
                     }catch(RuntimeException ignored){}
                 }
+                reportToolBatch(calls.size(),widestWave,batchResults);
             }
         } finally {
             phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.TOOL,elapsedMs(toolBatchStarted));
@@ -2504,6 +2508,31 @@ public class AgentLoop {
         }
         // 工具结果已入历史，每轮落盘一次（含中断取消提前退出的情况）
         persistSession();
+    }
+
+    private static int widestWave(List<List<ToolCall>> waves) {
+        int widest = 0;
+        for (List<ToolCall> wave : waves) widest = Math.max(widest, wave.size());
+        return widest;
+    }
+
+    /** 批次观测只做记录：单调用的批次不发；观测自身出错不能影响工具结果回填。 */
+    private void reportToolBatch(int calls, int widestWave, List<ToolResult> results) {
+        if (calls < 2) return;
+        boolean allOk = results.size() == calls;
+        for (ToolResult result : results) if (result == null || !result.ok) allOk = false;
+        try {
+            ui.onToolBatch(new ToolBatchObservation(calls, widestWave, allOk, toolSchedulingPolicy.maxParallelReads));
+        } catch (RuntimeException ignored) { }
+    }
+
+    /** 请求观测只做记录：无界面模式写 stream-json，界面不实现；观测自身出错不能影响请求结果。 */
+    private void reportModelRequest(String finish, Usage usage, LlmException error, long durationMs,
+                                    long firstDeltaMs, List<ToolCall> toolCalls) {
+        try {
+            ui.onModelRequest(ModelRequestObservation.of(finish, usage, error, durationMs, firstDeltaMs,
+                    toolCalls == null ? 0 : toolCalls.size()));
+        } catch (RuntimeException ignored) { }
     }
 
     /** 相位方法的出口（路线图 T14-A3a）：PROCEED=接着走下一相位；RESTART_ROUND=主循环直接进入下一轮（原 continue）；
@@ -2723,6 +2752,7 @@ public class AgentLoop {
             // Request wall time includes provider retry waits; not server-only compute time.
             phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.MODEL_REQUEST,elapsedMs(requestStartNs));
             if(firstDeltaMs[0]>=0)phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.FIRST_DELTA,firstDeltaMs[0]);
+            reportModelRequest(finish[0],usage[0],err[0],elapsedMs(requestStartNs),firstDeltaMs[0],toolCalls[0]);
         }
         response.request = request; response.modelMessages = modelMessages; response.requestEstimatedTokens = requestEstimatedTokens;
         response.requestStartNs = requestStartNs; response.firstDeltaMs = firstDeltaMs[0];

@@ -4,6 +4,7 @@ import com.minion.core.agent.AgentLoop;
 import com.minion.core.agent.Session;
 import com.minion.core.agent.SystemPromptBuilder;
 import com.minion.core.config.Config;
+import com.minion.core.config.ModelConfig;
 import com.minion.core.context.ContextManager;
 import com.minion.core.llm.DeepSeekClient;
 import com.minion.core.llm.LlmClient;
@@ -43,6 +44,8 @@ public final class HeadlessRunner {
     public int run() {
         long start = System.currentTimeMillis();
         Config config = Config.load(jarDir);
+        // --config key=value：只覆盖本次进程，不写文件（冒烟 / 评测给单个用例换输出上限、上下文窗口）
+        com.minion.core.config.ConfigOverrides.apply(config, args.configOverrides);
         Path workDir = args.sessionDir != null ? Paths.get(args.sessionDir)
                 : Paths.get(System.getProperty("user.dir"));
         Workspace workspace = new Workspace(workDir.toString());
@@ -52,15 +55,12 @@ public final class HeadlessRunner {
             config.attachSettingsChain(com.minion.core.config.SettingsChain.load(jarDir,
                     args.bare ? null : workDir, toPaths(args.settingsFiles)));
 
-        // 模型：--model 覆盖 / config 默认
-        String model = args.model != null ? args.model : config.get("model.name", "deepseek-v4-flash");
-        String url = config.get("model.url", "https://api.deepseek.com/v1/chat/completions");
-        String apiKey = config.get("model.key", "");
-        LlmClient llm = new DeepSeekClient(url, apiKey, model,
-                Boolean.parseBoolean(config.get("model.thinking", "true")),
-                config.get("model.reasoningEffort", "max"),
-                config.get("model.provider", ""),
-                Integer.parseInt(config.get("model.maxOutputTokens", "8192")), null);
+        // 模型：--model 指名 / config.properties 显式配置 / model.json 默认模型。2026-12-06 起也认界面里配置的模型
+        // （以前只读 config.properties 的 model.*，界面里填好密钥再跑命令行拿到的仍是空密钥），顺序见 HeadlessModelConfig
+        final ModelConfig modelConfig = com.minion.core.config.HeadlessModelConfig
+                .resolve(jarDir, config, args.model, args.configOverrides).model;
+        String model = modelConfig.modelName;
+        LlmClient llm = newLlmClient(modelConfig, modelConfig.modelName);
 
         // 工具注册表（安全子集；--allowedTools 过滤）；ReadStateStore 共享（seed_read_state 可同步）
         final com.minion.core.security.ReadStateStore readState =
@@ -90,14 +90,14 @@ public final class HeadlessRunner {
         // --system-prompt / --append-system-prompt：通过指令注入层追加（Builder 无替换口时用
         // InstructionLoader 请求侧注入实现追加语义；替换需 §11.3 系统提示词重构接线）
 
-        int contextWindow=8192;
-        try{contextWindow=Integer.parseInt(config.get("model.maxContextTokens","128000"));}
-        catch(NumberFormatException ignored){contextWindow=128000;}
-        double compressThreshold=.8;
-        try{compressThreshold=Double.parseDouble(config.get("model.compressThreshold",".8"));}
-        catch(NumberFormatException ignored){compressThreshold=.8;}
-        ContextManager context=new ContextManager(Math.max(8192,contextWindow),compressThreshold,50,llm,0);
+        int contextWindow=Math.max(8192,modelConfig.maxContextTokens);
+        double compressThreshold=modelConfig.compressThreshold;
+        ContextManager context=new ContextManager(contextWindow,compressThreshold,50,llm,0);
         AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate, ui, context, workspace, session);
+        // 与界面同一个来源（工作区 .minion/model-capabilities，按模型配置指纹归档）：做过“模型自检”且档案仍有效时，
+        // 无界面会话才会进入只读工具批量试用。以前这里从不设置，-p 模式永远单调用，冒烟测不出模型支不支持并行调用
+        final Path profileWorkspace = workDir;
+        loop.setToolProfileSupplier(() -> capabilityProfile(profileWorkspace, modelConfig));
         // §10.9 持续信任：附加 workspace 信任库并尝试恢复（仅续用已批准指纹；无弹窗，新/变化项保持禁用）
         if (config.trustStoreEnabled() && !args.bare) {
             loop.ccHookSystem().attachTrustStore(
@@ -118,22 +118,15 @@ public final class HeadlessRunner {
             loop.setInstructionLoader(config.instructionsEnabled()
                     ?new com.minion.core.context.InstructionLoader(workDir,jarDir,true):null);
         }
-        final String rootModel=model;
-        final String rootUrl=url;
-        final String rootKey=apiKey;
-        final int childContextWindow=Math.max(8192,contextWindow);
+        final int childContextWindow=contextWindow;
         final double childThreshold=compressThreshold;
         loop.setRootedRuntimeFactory((requestedModel,id,executionRoot)->{
             Path childDir=executionRoot==null||executionRoot.trim().isEmpty()?workDir:Paths.get(executionRoot);
             Workspace childWorkspace=new Workspace(childDir.toString());
             com.minion.core.security.ReadStateStore childReadState=new com.minion.core.security.ReadStateStore();
             ToolRegistry childTools=newRegistry(childWorkspace,config,childReadState,args.allowedTools);
-            String childModel=requestedModel==null||requestedModel.trim().isEmpty()?rootModel:requestedModel.trim();
-            LlmClient childClient=new DeepSeekClient(rootUrl,rootKey,childModel,
-                    Boolean.parseBoolean(config.get("model.thinking","true")),
-                    config.get("model.reasoningEffort","max"),
-                    config.get("model.provider",""),
-                    Integer.parseInt(config.get("model.maxOutputTokens","8192")),null);
+            String childModel=requestedModel==null||requestedModel.trim().isEmpty()?model:requestedModel.trim();
+            LlmClient childClient=newLlmClient(modelConfig,childModel);
             return new com.minion.core.agent.AgentRuntime(childClient,childModel,childContextWindow,childThreshold,
                     context.outputReserveTokens(),context.configuredStableContextTokens(),childTools,childWorkspace,true);
         });
@@ -248,6 +241,24 @@ public final class HeadlessRunner {
         } finally {
             try { llm.close(); } catch (Exception ignored) { }
         }
+    }
+
+    /** 与 SessionManager.newLlm 同一个构造；modelName 非空时替换模型名（子 Agent 指定了别的模型） */
+    static LlmClient newLlmClient(ModelConfig modelConfig, String modelName) {
+        return new DeepSeekClient(modelConfig.url, modelConfig.apiKey, modelName,
+                modelConfig.thinking, modelConfig.reasoningEffort, modelConfig.provider,
+                modelConfig.maxOutputTokens, modelConfig.sessionId);
+    }
+
+    /** 与 SessionManager 同一个读取方式（工作区 .minion/model-capabilities，按模型配置指纹归档）；
+     *  任何异常都按“没有档案”处理——退回单调用，不影响会话。 */
+    static com.minion.core.llm.ModelCapabilityProfile capabilityProfile(Path workDir, ModelConfig model) {
+        try {
+            Path root = workDir.resolve(".minion/model-capabilities");
+            if (!com.minion.core.tools.PathsGuard.inside(workDir.toString(), root)) return null;
+            return new com.minion.core.llm.ModelCapabilityStore(root)
+                    .load(com.minion.core.agent.ModelProbe.fingerprint(model.copy()));
+        } catch (Exception unavailable) { return null; }
     }
 
     private static ToolRegistry newRegistry(Workspace workspace,Config config,

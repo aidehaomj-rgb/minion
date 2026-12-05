@@ -1,17 +1,29 @@
 package com.minion.core.cli;
 
+import com.minion.core.agent.ModelRequestObservation;
+import com.minion.core.agent.ToolBatchObservation;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.tools.ToolResult;
 import com.google.gson.JsonObject;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Headless UI（§12）：收集 AgentLoop 回调供 CLI 输出——无 JavaFX。
  * 正文增量经 StreamJsonProtocol 转发；错误/警告到 stderr。
+ *
+ * <p>请求级观测（Win7 内网适配 T3）在这里落进 stream-json：每次模型请求的 finish_reason / 耗时 / token、
+ * 多调用工具批的执行方式、子 Agent 的起止与工具调用、上下文压缩。冒烟与评测只读轨迹文件就能逐条核对，
+ * 不必再翻日志；界面模式没有这些事件。
  */
 public final class HeadlessUi implements com.minion.core.agent.AgentUi {
+    /** 子 Agent 事件里写进轨迹的类型：起止、工具调用与结果、告警和错误。正文 / 思考增量与流式输出不写（量大且无核对价值） */
+    private static final Set<String> CHILD_KINDS = new HashSet<String>(Arrays.asList(
+            "START", "DONE", "TOOL_CALL", "TOOL_RESULT", "WARNING", "ERROR"));
     public final List<String> warnings = new CopyOnWriteArrayList<String>();
     public final List<String> errors = new CopyOnWriteArrayList<String>();
     private final StreamJsonProtocol protocol;
@@ -47,6 +59,21 @@ public final class HeadlessUi implements com.minion.core.agent.AgentUi {
                     result==null?"":clip(result.preview(),4000));
             protocol.sessionStateChanged(sessionId,"running");
         }
+    }
+    @Override public void onModelRequest(ModelRequestObservation observation){
+        if(protocol!=null)protocol.modelRequest(sessionId,"root",observation);
+    }
+    @Override public void onChildModelRequest(String childId,ModelRequestObservation observation){
+        if(protocol!=null)protocol.modelRequest(sessionId,"child:"+childId,observation);
+    }
+    @Override public void onToolBatch(ToolBatchObservation batch){
+        if(protocol!=null)protocol.toolBatch(sessionId,batch);
+    }
+    @Override public void onChildEvent(String id,String kind,String text,Object data){
+        if(protocol!=null&&CHILD_KINDS.contains(kind))protocol.childEvent(sessionId,id,kind,clip(text,2000));
+    }
+    @Override public void onCompressingChanged(boolean compressing){
+        if(protocol!=null)protocol.compaction(sessionId,compressing);
     }
     private static String clip(String value,int max){
         if(value==null)return "";
