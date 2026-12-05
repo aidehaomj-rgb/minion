@@ -92,17 +92,41 @@ public final class LocalFileLinks implements AutoCloseable {
         String link=path.toUri().toASCIIString();
         boolean directory=Files.isDirectory(path);
         MenuItem view=new MenuItem("在右侧预览");view.setId("file-preview");view.setDisable(directory);view.setOnAction(e->onFx(()->previewTarget.accept(path)));   // 目录没法预览
-        MenuItem open=new MenuItem(directory?"打开文件夹":"打开文件");open.setId("file-open");open.setDisable(!directory&&executable(path));open.setOnAction(e->open(link));
+        MenuItem open=new MenuItem(directory?"打开文件夹":executable(path)?"打开文件（可执行 / 脚本文件不从聊天链接自动运行）":"打开文件");
+        open.setId("file-open");open.setDisable(!directory&&executable(path));open.setOnAction(e->open(link));
         MenuItem pathCopy=new MenuItem("复制完整路径");pathCopy.setOnAction(e->copy(path.toString()));
         MenuItem linkCopy=new MenuItem("复制文件链接");linkCopy.setOnAction(e->copy(link));
         MenuItem fileCopy=new MenuItem("复制文件");fileCopy.setOnAction(e->{ClipboardContent c=new ClipboardContent();c.putFiles(Collections.singletonList(path.toFile()));Clipboard.getSystemClipboard().setContent(c);});
+        // 用哪个程序由用户在对话框里明确选，不做任何推断；程序与目标逐个传参，不拼 shell 字符串
+        MenuItem openWith=new MenuItem("用其他程序打开…");openWith.setId("file-open-with");openWith.setOnAction(e->openWith(path));
         if(directory) {
             // “打开文件位置”对目录就是打开它本身（SystemBackend.reveal），与“打开文件夹”重复；“另存为”只对普通文件有意义
-            menu.getItems().addAll(view,open,new SeparatorMenuItem(),pathCopy,linkCopy,fileCopy);return menu;
+            menu.getItems().addAll(view,open,openWith,new SeparatorMenuItem(),pathCopy,linkCopy,fileCopy);return menu;
         }
         MenuItem reveal=new MenuItem("打开文件位置");reveal.setId("file-reveal");reveal.setOnAction(e->reveal(link));
         MenuItem save=new MenuItem("另存为…");save.setId("file-save");save.setOnAction(e->saveAs(path));
-        menu.getItems().addAll(view,open,reveal,new SeparatorMenuItem(),pathCopy,linkCopy,fileCopy,save);return menu;
+        if(executable(path)) {
+            // 打开不了的时候把能做的放到最前面：定位、复制完整路径（粘到自己的终端里运行）、换个程序查看内容
+            menu.getItems().addAll(reveal,pathCopy,openWith,new SeparatorMenuItem(),view,linkCopy,fileCopy,save,new SeparatorMenuItem(),open);return menu;
+        }
+        menu.getItems().addAll(view,open,openWith,reveal,new SeparatorMenuItem(),pathCopy,linkCopy,fileCopy,save);return menu;
+    }
+    /** “用其他程序打开…”：程序由用户在文件对话框里明确选择（比如用 WPS 而不是 Word 打开 docx），不推断、不记忆。 */
+    public void openWith(Path path) {
+        FileChooser chooser=new FileChooser();
+        chooser.setTitle("选择用来打开「"+(path.getFileName()==null?path:path.getFileName())+"」的程序");
+        if(System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win"))
+            chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("程序","*.exe","*.bat","*.cmd","*.com"));
+        java.io.File chosen=chooser.showOpenDialog(owner.get());
+        if(chosen==null)return;
+        submit(()->{
+            if(!Files.exists(path))throw new IOException("文件不存在或已移动："+path);
+            new ProcessBuilder(openWithCommand(chosen.toPath(),path)).start();
+        });
+    }
+    /** 程序与目标各占一个参数（都转成绝对路径），不经 shell、不拼字符串 */
+    static List<String> openWithCommand(Path program,Path target) {
+        return Arrays.asList(program.toAbsolutePath().normalize().toString(),target.toAbsolutePath().normalize().toString());
     }
     public void saveAs(Path source) {
         FileChooser chooser=new FileChooser();chooser.setTitle("另存为（不修改原文件）");chooser.setInitialFileName(source.getFileName().toString());

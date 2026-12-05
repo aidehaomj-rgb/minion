@@ -70,8 +70,34 @@ public class LocalFileLinksTest {
                 if(!(item instanceof javafx.scene.control.SeparatorMenuItem))fileItems.add(item.getText()+(item.isDisable()?"(禁用)":""));
             links.close();
         });
-        assertEquals(java.util.Arrays.asList("在右侧预览(禁用)","打开文件夹","复制完整路径","复制文件链接","复制文件"),withoutSeparators(dirItems));
-        assertEquals("普通文件的菜单不变",java.util.Arrays.asList("在右侧预览","打开文件","打开文件位置","复制完整路径","复制文件链接","复制文件","另存为…"),withoutSeparators(fileItems));
+        assertEquals(java.util.Arrays.asList("在右侧预览(禁用)","打开文件夹","用其他程序打开…","复制完整路径","复制文件链接","复制文件"),withoutSeparators(dirItems));
+        assertEquals(java.util.Arrays.asList("在右侧预览","打开文件","用其他程序打开…","打开文件位置","复制完整路径","复制文件链接","复制文件","另存为…"),withoutSeparators(fileItems));
+    }
+
+    /** Win7 内网适配开发文档 T10：可执行 / 脚本文件不自动运行，但能做的放到最前面，并说明为什么 */
+    @Test public void executableMenuLeadsWithWhatTheUserCanDo()throws Exception {
+        Path script=Files.write(temp.newFolder().toPath().resolve("部署脚本.bat"),"echo hi".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        java.util.List<String> items=java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+        java.util.List<String> ids=java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+        fx(()->{
+            LocalFileLinks links=new LocalFileLinks(()->temp.getRoot().toPath(),()->null,p->{},m->{});
+            for(javafx.scene.control.MenuItem item:links.menu(script.toUri().toString()).getItems()) {
+                if(item instanceof javafx.scene.control.SeparatorMenuItem)continue;
+                items.add(item.getText()+(item.isDisable()?"(禁用)":""));ids.add(item.getId());
+            }
+            links.close();
+        });
+        assertEquals("打开文件位置置顶，其后是复制完整路径与换程序打开",java.util.Arrays.asList("打开文件位置","复制完整路径","用其他程序打开…",
+                "在右侧预览","复制文件链接","复制文件","另存为…","打开文件（可执行 / 脚本文件不从聊天链接自动运行）(禁用)"),items);
+        assertEquals("既有的节点 id 不变",java.util.Arrays.asList("file-reveal",null,"file-open-with","file-preview",null,null,"file-save","file-open"),ids);
+    }
+
+    /** “用其他程序打开…”：程序与目标各占一个参数，不经 shell */
+    @Test public void openWithPassesProgramAndTargetAsSeparateArguments()throws Exception {
+        Path target=temp.newFile("季度 报告(终稿).docx").toPath(),program=Paths.get(temp.getRoot().getAbsolutePath(),"工具","wps.exe");
+        java.util.List<String> command=LocalFileLinks.openWithCommand(program,target);
+        assertEquals(java.util.Arrays.asList(program.toAbsolutePath().normalize().toString(),target.toAbsolutePath().normalize().toString()),command);
+        assertEquals(2,command.size());
     }
     private static java.util.List<String> withoutSeparators(java.util.List<String> items){return items;}
     private static void fx(Runnable r)throws Exception {
