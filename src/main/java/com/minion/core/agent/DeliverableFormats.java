@@ -11,7 +11,7 @@ import java.util.Set;
 /**
  * “什么算面向用户的交付文件”的唯一定义。此前三处各写一份扩展名表、内容互不相同：
  * {@code AgentLoop.userFacingDelivery}（23 种）、{@link GeneratedArtifactCollector} 的措辞回执与 stdout 兜底扫描
- * （两处各一份）、{@code WorkspaceFilesPane} 的 F4 手动扫描（14 种）。后果是 OFD / 书生 GD 这类
+ * （两处各一份）、工作区扫描（现为 {@link DeliverableScanner}，当时在界面类 WorkspaceFilesPane 里，14 种）。后果是 OFD / 书生 GD 这类
  * 电子发票、报关单据的常见格式只靠措辞回执这一条路：脚本没打印“已生成”就登记不上，用户手动扫也扫不到
  * （Win7 内网适配开发文档 T9）。
  *

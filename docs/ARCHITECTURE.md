@@ -217,7 +217,7 @@ com.minion
 
 - **崩溃可诊断性**：见 §2 `Boot` / `CrashDiagnostics`。启动脚本（`offline-package/启动Minion.cmd`、`排障启动-显示控制台.cmd`）与 `boot.*` 默认值是同一组数；`tools/win7-updater/Smoke-Intranet.cmd` 是内网冒烟入口。
 - **资源兜底默认值**：见上一节 `AgentRunBudget`。`Config.childConcurrency()` 对写错 / 缺键的回落值也是 2。
-- **交付文件扩展名只有一处**：`core/agent/DeliverableFormats`（紧凑写法一份，展开 24 种，含 OFD / 书生 GD）。`AgentLoop.userFacingDelivery`、`GeneratedArtifactCollector`（回执正则与 stdout 兜底）、`WorkspaceFilesPane.isDeliverable` 都引用它；不要再建第四份列表。
+- **交付文件扩展名只有一处**：`core/agent/DeliverableFormats`（紧凑写法一份，展开 24 种，含 OFD / 书生 GD）。`AgentLoop.userFacingDelivery`、`GeneratedArtifactCollector`（回执正则与 stdout 兜底）、`DeliverableScanner` 都引用它；不要再建第四份列表。
 - **回复里的裸路径**：`core/agent/BarePaths` 纯字符串识别、零 IO（Windows 绝对路径、`file:///`、带分隔符且以交付扩展名结尾的相对路径、引号包起来的路径；不认 URL / 域名 / 时间 / 代码块）。`MarkdownRenderer` 在“路径:行号”切剩的空隙里找并链接化，`GeneratedArtifactCollector.references` 复用同一识别登记成果；存在性校验留给点击时的 `LocalFileLinks`。
 - **文件链接菜单**：`gui/artifact/LocalFileLinks`——目录能打开文件夹、能定位；文件多了“用其他程序打开…”（选一个程序，以该文件为参数启动）；可执行 / 脚本文件的菜单把能做的放到最前面，末尾保留禁用的说明项，不从聊天链接自动运行。
 - **回复大纲**：`gui/chat/ReplyOutline` + `ReplyCard` 头部的“大纲”按钮。只对已定稿并切成排版视图的回复生成，标题少于 3 个不出。

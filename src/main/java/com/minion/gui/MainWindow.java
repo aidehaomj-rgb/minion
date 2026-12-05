@@ -361,7 +361,7 @@ public class MainWindow {
                     for (String root : roots) {
                         if (root == null || root.trim().isEmpty()) continue;
                         try {
-                            for (java.nio.file.Path p : com.minion.gui.artifact.WorkspaceFilesPane.scanDeliverables(java.nio.file.Paths.get(root)))
+                            for (java.nio.file.Path p : com.minion.core.agent.DeliverableScanner.scan(java.nio.file.Paths.get(root)))
                                 if (seen.add(p.toAbsolutePath().normalize())) out.add(p);
                         } catch (java.io.IOException unreadable) { /* 单个根目录不可读不影响其余 */ }
                     }
