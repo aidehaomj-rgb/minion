@@ -65,7 +65,10 @@ public final class LocalFileLinks implements AutoCloseable {
         try {
             if(href!=null&&href.matches("(?is)^https?://.*")){URI uri=new URI(href);submit(()->backend.browse(uri));return;}
             final Path path=resolve(href,base.get());
-            submit(()->{requireFile(path);
+            submit(()->{
+            // 目录：打开文件夹窗口。以前一律 requireFile，目录必报“不是普通文件”——聊天里的目录链接点了就是一句报错
+            if(Files.isDirectory(path)){backend.open(path);return;}
+            requireFile(path);
             if(executable(path))throw new IOException("可执行文件不从聊天链接自动运行。请使用“打开文件位置”后自行核对运行："+path);
             backend.open(path);
             });
@@ -87,12 +90,17 @@ public final class LocalFileLinks implements AutoCloseable {
         Path path;
         try {path=resolve(href,base.get());}catch(Exception e){MenuItem invalid=new MenuItem("无效的本机文件链接");invalid.setDisable(true);menu.getItems().add(invalid);return menu;}
         String link=path.toUri().toASCIIString();
-        MenuItem view=new MenuItem("在右侧预览");view.setId("file-preview");view.setOnAction(e->onFx(()->previewTarget.accept(path)));
-        MenuItem open=new MenuItem("打开文件");open.setId("file-open");open.setDisable(executable(path));open.setOnAction(e->open(link));
-        MenuItem reveal=new MenuItem("打开文件位置");reveal.setId("file-reveal");reveal.setOnAction(e->reveal(link));
+        boolean directory=Files.isDirectory(path);
+        MenuItem view=new MenuItem("在右侧预览");view.setId("file-preview");view.setDisable(directory);view.setOnAction(e->onFx(()->previewTarget.accept(path)));   // 目录没法预览
+        MenuItem open=new MenuItem(directory?"打开文件夹":"打开文件");open.setId("file-open");open.setDisable(!directory&&executable(path));open.setOnAction(e->open(link));
         MenuItem pathCopy=new MenuItem("复制完整路径");pathCopy.setOnAction(e->copy(path.toString()));
         MenuItem linkCopy=new MenuItem("复制文件链接");linkCopy.setOnAction(e->copy(link));
         MenuItem fileCopy=new MenuItem("复制文件");fileCopy.setOnAction(e->{ClipboardContent c=new ClipboardContent();c.putFiles(Collections.singletonList(path.toFile()));Clipboard.getSystemClipboard().setContent(c);});
+        if(directory) {
+            // “打开文件位置”对目录就是打开它本身（SystemBackend.reveal），与“打开文件夹”重复；“另存为”只对普通文件有意义
+            menu.getItems().addAll(view,open,new SeparatorMenuItem(),pathCopy,linkCopy,fileCopy);return menu;
+        }
+        MenuItem reveal=new MenuItem("打开文件位置");reveal.setId("file-reveal");reveal.setOnAction(e->reveal(link));
         MenuItem save=new MenuItem("另存为…");save.setId("file-save");save.setOnAction(e->saveAs(path));
         menu.getItems().addAll(view,open,reveal,new SeparatorMenuItem(),pathCopy,linkCopy,fileCopy,save);return menu;
     }
@@ -110,11 +118,20 @@ public final class LocalFileLinks implements AutoCloseable {
     private void error(Exception e){onFx(()->errors.accept(e.getMessage()==null?e.toString():e.getMessage()));}
     private static void onFx(Runnable r){if(Platform.isFxApplicationThread())r.run();else try{Platform.runLater(r);}catch(IllegalStateException notStarted){r.run();}}
     @Override public void close(){io.shutdownNow();}
+    /** Windows：文件 = 在资源管理器里选中它；目录 = 直接打开这个文件夹（/select, 对目录只会选中它自己，进不去）。
+     *  explorer 用 %SystemRoot% 下的那一份，不在当前目录 / PATH 里找；参数逐个传，不拼命令行。 */
+    static List<String> revealCommand(Path path) {
+        String explorer=System.getenv("SystemRoot");
+        explorer=(explorer==null||explorer.trim().isEmpty()?"explorer.exe":explorer.trim()+System.getProperty("file.separator")+"explorer.exe");
+        String target=path.toAbsolutePath().toString();
+        return Files.isDirectory(path)?Arrays.asList(explorer,target):Arrays.asList(explorer,"/select,",target);
+    }
+
     private static final class SystemBackend implements Backend {
         @Override public void open(Path path)throws Exception {if(!Desktop.isDesktopSupported())throw new IOException("系统未提供文件关联，请在文件位置手动打开");Desktop.getDesktop().open(path.toFile());}
         @Override public void browse(URI uri)throws Exception {if(!Desktop.isDesktopSupported())throw new IOException("系统未提供默认浏览器");Desktop.getDesktop().browse(uri);}
         @Override public void reveal(Path path)throws Exception {
-            if(System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win"))new ProcessBuilder("explorer.exe","/select,",path.toString()).start();
+            if(System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win"))new ProcessBuilder(revealCommand(path)).start();
             else {Path parent=Files.isDirectory(path)?path:path.getParent();if(parent==null)throw new IOException("文件没有父目录");Desktop.getDesktop().open(parent.toFile());}
         }
     }

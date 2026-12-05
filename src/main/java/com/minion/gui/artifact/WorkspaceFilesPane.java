@@ -50,7 +50,8 @@ public final class WorkspaceFilesPane extends VBox implements AutoCloseable {
                 setText(row.path.getFileName().toString());
                 getStyleClass().add(row.directory?"workspace-file-dir":"workspace-file-item");
                 setTooltip(new Tooltip(row.path.toString()));
-                setContextMenu(row.directory?null:menu.apply(row.path.toUri().toString()));
+                // 目录也给菜单（LocalFileLinks 对目录给出“打开文件夹 / 复制路径”等）；以前直接给 null，右键目录什么都没有
+                setContextMenu(menu.apply(row.path.toUri().toString()));
             }
         });
         Runnable select=()->{Row row=rows.getSelectionModel().getSelectedItem();if(row!=null){if(row.directory)load(row.path);else open.accept(row.path);}};
