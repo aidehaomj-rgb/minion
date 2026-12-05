@@ -36,7 +36,8 @@ public class WorkspaceFilesPaneTest {
 
     // ---- F4 手动扫描（additive，旧用例上方逐字保留） ----
 
-    /** 递归命中交付扩展名；排除 .git/.minion/.session 与非交付文件 */
+    /** 递归命中交付扩展名；排除 .git/.minion/.session 与非交付文件。
+     *  2026-12-05 起扩展名表收敛为 DeliverableFormats（含 .txt：它一直在“面向用户的交付”那张表里，只是 F4 这份副本漏了） */
     @Test public void scanFindsDeliverablesAndExcludesInternal()throws Exception{
         Path root=temp.newFolder().toPath();
         Files.createFile(root.resolve("报告.docx"));
@@ -52,7 +53,19 @@ public class WorkspaceFilesPaneTest {
         }
         List<String> names=WorkspaceFilesPane.scanDeliverables(root).stream()
                 .map(p->p.getFileName().toString()).collect(Collectors.toList());
-        assertEquals(Arrays.asList("图.png","报告.docx","数据.xlsx"),names);
+        assertEquals(Arrays.asList("图.png","报告.docx","数据.xlsx","笔记.txt"),names);
+    }
+
+    /** Win7 内网适配开发文档 T9：OFD / 书生 GD 是电子发票、报关单据的常见格式，F4 手动扫描要能扫到 */
+    @Test public void scanKnowsOfdGdAndTheOtherUserFacingFormats()throws Exception{
+        Path root=temp.newFolder().toPath();
+        String[] deliverables={"报关单.ofd","书生.gd","合同.RTF","台账.ods","幻灯.odp","说明.markdown","网页.html","网页.htm","图.gif","图.bmp"};
+        for(String name:deliverables)Files.createFile(root.resolve(name));
+        Files.createFile(root.resolve("archive.zip"));
+        Files.createFile(root.resolve("脚本.py"));
+        List<String> names=WorkspaceFilesPane.scanDeliverables(root).stream()
+                .map(p->p.getFileName().toString()).collect(Collectors.toList());
+        assertEquals(new TreeSet<String>(Arrays.asList(deliverables)),new TreeSet<String>(names));
     }
 
     /** 深度护栏 ≤3 层：第 4 层目录内文件不扫 */

@@ -4195,13 +4195,8 @@ public class AgentLoop {
         return reply.toString();
     }
 
-    private static boolean userFacingDelivery(String path){
-        int slash=Math.max(path.lastIndexOf('/'),path.lastIndexOf('\\')),dot=path.lastIndexOf('.');
-        if(dot<=slash||dot+1>=path.length())return false;
-        return java.util.Arrays.asList("md","markdown","txt","doc","docx","pdf","ofd","gd",
-                "ppt","pptx","xls","xlsx","csv","png","jpg","jpeg","gif","bmp","rtf","odt","ods","odp")
-                .contains(path.substring(dot+1).toLowerCase(java.util.Locale.ROOT));
-    }
+    /** 面向用户的交付文件：扩展名表只有 DeliverableFormats 一份（工具写出的文件、回执、兜底扫描、F4 扫描共用） */
+    private static boolean userFacingDelivery(String path){ return DeliverableFormats.isDeliverable(path); }
 
     /** 程序生成完成时间，不让模型猜测；历史中保留末尾完成标记。 */
     private void appendCompletionTime(java.time.Clock clock) {

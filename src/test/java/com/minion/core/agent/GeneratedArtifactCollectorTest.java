@@ -174,6 +174,36 @@ public class GeneratedArtifactCollectorTest {
         assertEquals(10, collect(c, root, "Python", "{}", ToolResult.success(sb.toString())).size());
     }
 
+    // ---- Win7 内网适配开发文档 T9：交付扩展名收敛为 DeliverableFormats ----
+
+    /** OFD / 书生 GD 是电子发票、报关单据的常见格式，RTF / ODS 同理；此前兜底扫描不认，脚本只打印裸路径就登记不上 */
+    @Test public void fallbackScanKnowsOfdGdAndTheOtherUserFacingFormats() throws Exception {
+        Path root = temp.newFolder().toPath();
+        Path ofd = file(root, "报关单.ofd"), gd = file(root, "书生.gd"), rtf = file(root, "合同.rtf"), ods = file(root, "台账.ods");
+        GeneratedArtifactCollector c = collector(root);
+        List<GeneratedArtifact> found = collect(c, root, "Python", "{}", ToolResult.success(
+                ofd.toAbsolutePath().normalize() + "\n" + gd.toAbsolutePath().normalize() + "\n"
+                        + rtf.toAbsolutePath().normalize() + "\n" + ods.toAbsolutePath().normalize()));
+        assertEquals(found.toString(), 4, found.size());
+        Path requirements = file(root, "requirements.txt");
+        assertTrue("到处都是的 .txt 仍不靠裸路径登记：一条 ls 就能把成果列表刷满",
+                collect(c, root, "Bash", "{}", ToolResult.success(requirements.toAbsolutePath().normalize().toString())).isEmpty());
+        Path md = file(root, "说明.md");
+        assertEquals(".md 照旧认（以前就认）", 1, collect(c, root, "Bash", "{}", ToolResult.success("说明.md")).size());
+    }
+
+    @Test public void receiptsCoverTheSameExtensionSet() throws Exception {
+        Path root = temp.newFolder().toPath();
+        GeneratedArtifactCollector c = collector(root);
+        for (String name : new String[]{"合同.rtf", "汇报.odp", "报关单.ofd"}) {
+            Path p = file(root, name);
+            assertEquals("行首措辞回执: " + name, 1,
+                    collect(c, root, "Python", "{}", ToolResult.success("已生成 " + p.toAbsolutePath().normalize())).size());
+            assertEquals("行中措辞回执: " + name, 1,
+                    collect(c, root, "Bash", "{}", ToolResult.success("脚本完成，已输出: " + name)).size());
+        }
+    }
+
     /** ok==false 零登记（特征化：兜底/扩展均不改失败语义） */
     @Test public void failedResultNeverCollects() throws Exception {
         Path root = temp.newFolder().toPath(); file(root, "report.docx");

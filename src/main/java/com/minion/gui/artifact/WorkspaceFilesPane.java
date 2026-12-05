@@ -108,10 +108,9 @@ public final class WorkspaceFilesPane extends VBox implements AutoCloseable {
             }
         }
     }
+    /** 交付扩展名只有 com.minion.core.agent.DeliverableFormats 一份（F4 手动扫描与回执、兜底扫描、工具产出共用） */
     private static boolean isDeliverable(String lowerName){
-        for(String suffix:new String[]{".doc",".docx",".xls",".xlsx",".ppt",".pptx",".pdf",".md",".csv",".html",".htm",".png",".jpg",".jpeg"})
-            if(lowerName.endsWith(suffix))return true;
-        return false;
+        return com.minion.core.agent.DeliverableFormats.isDeliverable(lowerName);
     }
     static Scan list(Path base,Path directory)throws IOException {
         Path realBase=base.toRealPath(), real=directory.toRealPath();

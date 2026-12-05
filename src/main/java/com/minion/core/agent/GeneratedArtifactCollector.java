@@ -30,19 +30,16 @@ final class GeneratedArtifactCollector {
             "(?im)^\\s*(?:[-*•✅✓]\\s*)?"
             + "(?:saved(?:\\s+to)?|created|generated|exported|written(?:\\s+to)?|output(?:\\s+file)?"
             + "|已保存(?:至|到)?|保存(?:至|到|成功)?|已生成|生成(?:成功|完成|至|到)?|已输出|输出(?:文件|路径|至|到)?|已导出|导出(?:至|到|成功)?|已写入|写入(?:至|到)?|文件路径|交付文件)"
-            + "(?:\\s*(?:[:：=]|->|→)\\s*|\\s+)[\"'`《「]?(.+?\\.(?:md|markdown|txt|html?|docx?|pdf|ofd|gd|pptx?|xlsx?|csv|png|jpe?g|gif|bmp))[\"'`》」]?(?=\\s|$|[，。；,;（(])");
+            + "(?:\\s*(?:[:：=]|->|→)\\s*|\\s+)[\"'`《「]?(.+?\\.(?:" + DeliverableFormats.RECEIPT_ALTERNATION + "))[\"'`》」]?(?=\\s|$|[，。；,;（(])");
     /** F1 措辞容错（additive，旧 SAVED_RECEIPT 逐字保留）：中文回执允许行中出现（非行首锚定），
      *  覆盖“脚本完成，已生成 <path>”“文件：<path>”等 SAVED_RECEIPT 行首锚定漏掉的措辞。 */
     private static final Pattern EXTENDED_RECEIPT = Pattern.compile(
             "(?:已(?:生成|保存|写入|导出|输出)|(?:文件|产物|交付物|报告)(?:路径)?)"
-            + "(?:\\s*(?:[:：=]|->|→|到|至|为)\\s*|\\s+)[\"'`《「]?(.+?\\.(?:md|markdown|txt|html?|docx?|pdf|ofd|gd|pptx?|xlsx?|csv|png|jpe?g|gif|bmp))[\"'`》」]?(?=\\s|$|[，。；,;（(])");
-    /** F1 兜底扫描交付扩展名（不含 .txt，与旧回执特征化兼容）：只认盘上真实存在文件，不猜。
+            + "(?:\\s*(?:[:：=]|->|→|到|至|为)\\s*|\\s+)[\"'`《「]?(.+?\\.(?:" + DeliverableFormats.RECEIPT_ALTERNATION + "))[\"'`》」]?(?=\\s|$|[，。；,;（(])");
+    /** F1 兜底扫描交付扩展名（DeliverableFormats 全集，只有 .txt 不走裸路径）：只认盘上真实存在文件，不猜。
      *  线性分词（引号段含空格 / 裸 token）+ endsWith 判定，避免正则在超大 stdout 上逐位置回溯。 */
     private static final Pattern FALLBACK_TOKEN = Pattern.compile(
             "\"([^\"\\r\\n]{1,4096})\"|'([^'\\r\\n]{1,4096})'|([^\\s\"'`《「》」<>|*?（(\\r\\n]+)");
-    private static final String[] DELIV_SUFFIXES = {
-            ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf", ".md", ".csv",
-            ".html", ".htm", ".png", ".jpg", ".jpeg"};
     /** 每次工具结果兜底扫描登记上限（防 stdout 刷路径轰炸） */
     static final int MAX_FALLBACK = 10;
     private final Predicate<Path> allowed;
@@ -161,9 +158,7 @@ final class GeneratedArtifactCollector {
             while (raw.length() > 0 && "，。；,;）)】]》」`'\"".indexOf(raw.charAt(raw.length() - 1)) >= 0)
                 raw = raw.substring(0, raw.length() - 1);
             String lower = raw.toLowerCase(java.util.Locale.ROOT);
-            boolean deliverable = false;
-            for (String suffix : DELIV_SUFFIXES) if (lower.endsWith(suffix)) { deliverable = true; break; }
-            if (!deliverable) continue;
+            if (!DeliverableFormats.isFallbackDeliverable(lower)) continue;
             int before = found.size();
             add(found, raw, "", cwd, GeneratedArtifact.DELIVERABLE, taskId, revision, tool);
             if (found.size() > before) { added++; log("pattern=fallback-scan tool=" + tool + " path=" + raw); }
