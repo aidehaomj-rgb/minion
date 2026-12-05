@@ -337,6 +337,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         for(String part:parts)if(!".".equals(part)&&(part.contains(":")||part.endsWith(".")||part.endsWith(" ")))return true;
         return false;
     }
+    /** 配置给出的并行度上限（agent.childConcurrency）：运行期 child_capacity 只能在 0..maximum 内调整 */
+    public synchronized int maximum()throws Exception{ensureOpen();return maximum;}
     public synchronized void setCapacity(int available)throws Exception{ensureOpen();if(available<0||available>maximum)throw new IllegalArgumentException("容量越界");capacity=available;}
     public synchronized void cancel(String stepId,String reason)throws Exception{ensureOpen();Record r=records.get(stepId);if(r==null)throw new IOException("step不存在");
         if(!("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status)))

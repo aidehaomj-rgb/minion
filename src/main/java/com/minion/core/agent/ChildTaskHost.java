@@ -244,7 +244,14 @@ public final class ChildTaskHost implements AutoCloseable {
         }
         if(note.trim().isEmpty())return ToolResult.errorWithoutSideEffects("协调控制必须有note实际依据");
         if("child_resume_queue".equals(action)){coordinator.confirmRecoveryQuiescent(note);recovered=false;save.run();return ToolResult.success(status(0,8).toString());}
-        if("child_capacity".equals(action)){coordinator.setCapacity(number(args,"capacity",coordinator.capacity()));return ToolResult.success(status(0,8).toString());}   // 缺省 = 保持当前容量，不能悄悄降到 2
+        if("child_capacity".equals(action)){
+            // 缺省 = 保持当前容量，不能悄悄降到 2。越界在这里就说清上限，不让它变成一句“容量越界”
+            int maximum=coordinator.maximum(),capacity=number(args,"capacity",coordinator.capacity());
+            if(capacity<0||capacity>maximum)
+                return ToolResult.errorWithoutSideEffects("容量越界：capacity 只能是 0.."+maximum+"（上限 = agent.childConcurrency="+maximum
+                        +"，运行期只能在这个范围内调整；要调高请改 config.properties 的 agent.childConcurrency）");
+            coordinator.setCapacity(capacity);return ToolResult.success(status(0,8).toString());
+        }
         ChildTaskCoordinator.Record r=coordinator.record(step);if(r==null)return ToolResult.errorWithoutSideEffects("stepId未登记");
         int attempt=number(args,"attempt",0);if(attempt!=r.attempt)return ToolResult.errorWithoutSideEffects("需child_status中的当前attempt，防止过期控制");
         if("child_cancel".equals(action))coordinator.cancel(step,note);

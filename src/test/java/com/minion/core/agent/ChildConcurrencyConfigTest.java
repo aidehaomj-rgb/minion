@@ -139,6 +139,32 @@ public class ChildConcurrencyConfigTest {
         args.addProperty("note", "越界覆盖应被拒绝");
         ToolResult r = loop.controlChildren(args);
         assertFalse(r.ok);
+        assertTrue("拒绝文案要说清上限是多少: " + r.output, r.output.contains("0..3"));
+        assertEquals(3, capacity(loop));
+    }
+
+    /** Win7 内网适配开发文档 T5：描述里的上限此前写死 0..2，实现允许 0..agent.childConcurrency，模型会低估可用容量 */
+    @Test public void descriptionQuotesTheConfiguredCapacityMaximum() throws Exception {
+        AgentLoop three = rig(3), four = rig(4);
+        String described = new com.minion.core.tools.AgentControlTool(three, new Workspace(tmp.getRoot().getPath())).description();
+        assertTrue(described, described.contains("child_capacity(capacity=0..3)"));
+        String schemaText = new com.minion.core.tools.AgentControlTool(three, new Workspace(tmp.getRoot().getPath()))
+                .schema().get("description").getAsString();
+        assertTrue(schemaText, schemaText.contains("child_capacity(capacity=0..3)"));
+        four.childConcurrency = 4;
+        String wider = new com.minion.core.tools.AgentControlTool(four, new Workspace(tmp.getRoot().getPath())).description();
+        assertTrue(wider, wider.contains("child_capacity(capacity=0..4)"));
+    }
+
+    @Test public void capacityBelowTheConfiguredMaximumIsAccepted() throws Exception {
+        AgentLoop loop = rig(4);
+        assertTrue(loop.submitCoordinatedChild(single(loop)).ok);
+        JsonObject args = new JsonObject();
+        args.addProperty("action", "child_capacity");
+        args.addProperty("capacity", 3);
+        args.addProperty("note", "上限以内调整");
+        ToolResult r = loop.controlChildren(args);
+        assertTrue(r.output, r.ok);
         assertEquals(3, capacity(loop));
     }
 }
