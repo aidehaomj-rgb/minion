@@ -20,7 +20,7 @@ import java.util.Set;
  *
  * <p>V68 projectMd 保留独立事实源（调用方先行注入）；本类只负责自动发现层级（后加载优先级高）：
  * 企业 {ProgramData}/minion/MINION.md → 用户 {jarDir}/.minion/MINION.md →
- * 项目 {cwd}/MINION.md、{cwd}/.minion/MINION.md、{cwd}/.minion/rules/*.md（cwd 向上到根）→
+ * 项目 {cwd}/MINION.md（缺省回退 AGENTS.md → CLAUDE.md）、{cwd}/.minion/MINION.md、{cwd}/.minion/rules/*.md（cwd 向上到根）→
  * 本地 {cwd}/MINION.local.md。相同 realpath 去重。
  *
  * <p>支持 {@code @import}：`@path`/`@./`/`@~/`/`@/abs`；仅叶子文本节点生效（代码块内不展开）；
@@ -59,23 +59,32 @@ public final class InstructionLoader {
         Set<String> seen = new LinkedHashSet<String>();
         addIfExists(out, seen, enterprisePath());
         addIfExists(out, seen, jarDir == null ? null : jarDir.resolve(".minion").resolve("MINION.md"));
-        // 项目层级：cwd 向上逐级到根（每级 MINION.md 与 .minion/MINION.md）
+        // 项目层级：MINION.md 优先，缺省回退 AGENTS.md / CLAUDE.md；同一目录不重复注入三份。
         for (Path dir = cwd; dir != null; dir = dir.getParent()) {
-            addIfExists(out, seen, dir.resolve("MINION.md"));
+            addIfExists(out, seen, projectInstruction(dir));
             addIfExists(out, seen, dir.resolve(".minion").resolve("MINION.md"));
         }
         // rules/*.md：项目根（cwd）与触碰目录链上的，按 frontmatter paths 条件激活
         for (Path rulesDir : rulesDirs(touchedDir)) addRules(out, seen, rulesDir, touchedDir);
-        // 子目录按需：触碰目录链上的 MINION.md（cwd 以下部分，层级发现已覆盖 cwd 及以上）
+        // 子目录按需：触碰目录链上的项目指令（cwd 以下部分，层级发现已覆盖 cwd 及以上）
         if (touchedDir != null)
             for (Path dir = touchedDir.toAbsolutePath().normalize(); dir != null && dir.startsWith(cwd); dir = dir.getParent())
-                addIfExists(out, seen, dir.resolve("MINION.md"));
+                addIfExists(out, seen, projectInstruction(dir));
         addIfExists(out, seen, cwd.resolve("MINION.local.md"));
         int total = 0;
         for (Layer l : out) total += l.content.length();
         if (total > MAX_TOTAL_CHARS)
-            DiagnosticLog.warn("instructions", "MINION.md 合计 " + total + " 字符超过 " + MAX_TOTAL_CHARS + " 上限，请精简");
+            DiagnosticLog.warn("instructions", "项目指令合计 " + total + " 字符超过 " + MAX_TOTAL_CHARS + " 上限，请精简");
         return out;
+    }
+
+    private static Path projectInstruction(Path dir){
+        Path minion=dir.resolve("MINION.md");
+        if(Files.isRegularFile(minion))return minion;
+        Path agents=dir.resolve("AGENTS.md");
+        if(Files.isRegularFile(agents))return agents;
+        Path claude=dir.resolve("CLAUDE.md");
+        return Files.isRegularFile(claude)?claude:minion;
     }
 
     private Path enterprisePath() {

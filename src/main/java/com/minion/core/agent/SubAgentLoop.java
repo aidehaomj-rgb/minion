@@ -793,8 +793,10 @@ public class SubAgentLoop {
     private void reportModelRequest(String finish, Usage usage, LlmException error, long startedMillis,
                                     List<ToolCall> toolCalls) {
         try {
-            ui.onModelRequest(ModelRequestObservation.of(finish, usage, error,
-                    System.currentTimeMillis() - startedMillis, -1L, toolCalls == null ? 0 : toolCalls.size()));
+            ModelRequestObservation observation=ModelRequestObservation.of(finish,usage,error,
+                    System.currentTimeMillis()-startedMillis,-1L,toolCalls==null?0:toolCalls.size());
+            observation.taskId(taskState==null?null:taskState.id);
+            ui.onModelRequest(observation);
         } catch (RuntimeException ignored) { }
     }
 

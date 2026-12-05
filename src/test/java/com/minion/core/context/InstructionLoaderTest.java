@@ -56,7 +56,7 @@ public class InstructionLoaderTest {
         write(cwd, "loopa.md", "@loopb.md\nA尾"); write(cwd, "loopb.md", "@loopa.md\nB尾");
         InstructionLoader loader = new InstructionLoader(cwd, null, true);
         List<InstructionLoader.Layer> layers = loader.loadAll(null);
-        String text = layers.get(layers.size() - 1).content;   // MINION.md 本体
+        String text = onlyAt(cwd,layers).content;   // 当前目录的 MINION.md 本体，祖先兼容文件不影响定位
         // 被包含者在包含者之前（deep 链先于主文件）；子文件内容展开
         assertTrue(text.contains("子文件内容"));
         // 代码块内 @sub.md 不展开
@@ -127,6 +127,32 @@ public class InstructionLoaderTest {
         for (InstructionLoader.Layer l : layers) all.append(l.content);
         assertTrue(all.toString(), all.toString().contains("周报每周五提交"));
         assertFalse(all.toString(), all.toString().contains("\uFFFD"));
+    }
+
+    @Test public void projectInstructionsFallBackToAgentsThenClaudeWithoutDuplicates() throws Exception {
+        Path cwd=dir("fallback");
+        write(cwd,"CLAUDE.md","Claude项目规范");
+        List<InstructionLoader.Layer> layers=new InstructionLoader(cwd,null,true).loadAll(null);
+        assertEquals("Claude项目规范",onlyAt(cwd,layers).content.trim());
+        write(cwd,"AGENTS.md","Agents项目规范");
+        layers=new InstructionLoader(cwd,null,true).loadAll(null);
+        assertEquals("Agents项目规范",onlyAt(cwd,layers).content.trim());
+        write(cwd,"MINION.md","Minion项目规范");
+        layers=new InstructionLoader(cwd,null,true).loadAll(null);
+        assertEquals("Minion项目规范",onlyAt(cwd,layers).content.trim());
+        Path sub=Files.createDirectories(cwd.resolve("feature"));
+        write(sub,"AGENTS.md","子目录Agents规范");
+        layers=new InstructionLoader(cwd,null,true).loadAll(sub);
+        assertEquals("子目录Agents规范",onlyAt(sub,layers).content.trim());
+        assertEquals("Minion项目规范",onlyAt(cwd,layers).content.trim());
+    }
+
+    private static InstructionLoader.Layer onlyAt(Path dir,List<InstructionLoader.Layer> layers){
+        InstructionLoader.Layer found=null;
+        for(InstructionLoader.Layer layer:layers)if(dir.equals(layer.path.getParent())){
+            assertNull("同一目录不能重复注入多份项目指令: "+layers,found);found=layer;
+        }
+        assertNotNull("当前目录的项目指令未加载: "+dir,found);return found;
     }
 
     private static boolean containsContent(List<InstructionLoader.Layer> layers, String needle) {

@@ -2579,8 +2579,10 @@ public class AgentLoop {
     private void reportModelRequest(String finish, Usage usage, LlmException error, long durationMs,
                                     long firstDeltaMs, List<ToolCall> toolCalls) {
         try {
-            ui.onModelRequest(ModelRequestObservation.of(finish, usage, error, durationMs, firstDeltaMs,
-                    toolCalls == null ? 0 : toolCalls.size()));
+            ModelRequestObservation observation=ModelRequestObservation.of(finish,usage,error,durationMs,firstDeltaMs,
+                    toolCalls==null?0:toolCalls.size());
+            observation.taskId(session.taskState==null?null:session.taskState.id);
+            ui.onModelRequest(observation);
         } catch (RuntimeException ignored) { }
     }
 

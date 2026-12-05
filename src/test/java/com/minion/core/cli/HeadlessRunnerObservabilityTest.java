@@ -66,7 +66,12 @@ public class HeadlessRunnerObservabilityTest {
         for (JsonObject request : rootRequests) finishes.add(request.get("finish_reason").getAsString());
         assertTrue(finishes.contains("tool_calls"));
         assertTrue(finishes.contains("stop"));
-        assertTrue("子 Agent 的请求也逐条记录，并带子任务标识", eventsOf(events, "request", "child:").size() >= 4);
+        String taskId=rootRequests.get(0).get("task_id").getAsString();
+        assertFalse("根任务关联ID不能为空",taskId.trim().isEmpty());
+        for(JsonObject request:rootRequests)assertEquals(taskId,request.get("task_id").getAsString());
+        List<JsonObject> childRequests=eventsOf(events,"request","child:");
+        assertTrue("子 Agent 的请求也逐条记录，并带子任务标识",childRequests.size()>=4);
+        for(JsonObject request:childRequests)assertEquals("主/子请求必须关联同一个根任务",taskId,request.get("task_id").getAsString());
     }
 
     @Test public void childLifecycleAndToolBatchesAreRecorded() throws Exception {

@@ -34,4 +34,16 @@ public class TaskWorkingSetTest {
         assertEquals("waiting_external",s.executionPhase());s.runtimePhase="verifying";assertEquals("verifying",s.executionPhase());
         assertEquals("running",s.status);
     }
+    @Test public void compactionHandoffCarriesLiveChildrenAndStableRetrievalHandles() {
+        TaskState s=new TaskState();s.begin("长任务",true);s.latestUserEventId="event-live";
+        TaskState.Child child=s.startChild("仍在运行的只读调查");
+        s.configureChild(child.id,"explore","Read",null,"child-record.json");
+        String handoff=s.compactionHandoff(new TodoList());
+        assertTrue(handoff,handoff.contains(child.id)&&handoff.contains("running"));
+        assertTrue(handoff,handoff.contains("child-record.json"));
+        assertTrue(handoff,handoff.contains("event-live"));
+        assertTrue(handoff,handoff.contains("Memory.read_task")&&handoff.contains("Memory.read_history"));
+        s.finishChild(child.id,"已返回",true,child.transcript);
+        assertFalse("已结束子Agent不应再列为运行中",s.compactionHandoff(new TodoList()).contains("运行/排队子Agent "+child.id));
+    }
 }

@@ -24,6 +24,10 @@ public final class ModelRequestObservation {
     /** 首个流式增量到达的毫秒数；一个增量都没收到为 -1 */
     public final long firstDeltaMs;
     public final int toolCalls;
+    private String taskId;
+
+    /** 可选根任务关联；不参与请求结果或完成判定。 */
+    public void taskId(String taskId){this.taskId=taskId==null||taskId.trim().isEmpty()?null:taskId.trim();}
 
     public ModelRequestObservation(String finishReason, boolean ok, String error, int inputTokens, int outputTokens,
                                    int reasoningTokens, boolean usageEstimated, long durationMs, long firstDeltaMs,
@@ -69,6 +73,7 @@ public final class ModelRequestObservation {
         o.addProperty("duration_ms", durationMs);
         o.addProperty("first_delta_ms", firstDeltaMs);
         o.addProperty("tool_calls", toolCalls);
+        if(taskId!=null)o.addProperty("task_id",taskId);
         return o;
     }
 }

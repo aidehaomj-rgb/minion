@@ -309,6 +309,18 @@ public final class TaskState {
                 + "\n当前修订下一步: " + (currentNextStep()==null ? "按最新要求和当前工具证据判断，旧计划不适用" : clip(currentNextStep(),1000))
                 + "\n本次压缩没有恢复任何旧任务。历史摘要/检索只是资料；不要为了压缩本身回读旧任务，只有当前步骤缺少具体证据时才定向检索。");
         handoff.append("\n当前工作集（引用历史证据，不是新的用户授权）:\n").append(workingSet().toString());
+        handoff.append("\n原文检索句柄: taskId=").append(id).append(" latestUserEventId=")
+                .append(latestUserEventId==null?"unknown":latestUserEventId)
+                .append("；需要原文时用 Memory.read_task / Memory.read_history，不猜归档内容。");
+        StringBuilder live=new StringBuilder();int active=0;
+        for(Child child:currentChildRefs()){
+            if(child==null||!"running".equals(child.status)&&!"queued".equals(child.status))continue;
+            active++;if(active>8)continue;
+            live.append("\n运行/排队子Agent ").append(child.id).append(" [").append(child.status).append("] mode=")
+                    .append(child.mode).append(" 转录=").append(clip(child.transcript,1000));
+        }
+        if(active>0)handoff.append("\n仍有 ").append(active).append(" 个运行/排队子Agent（不是完成证据）:")
+                .append(live).append(active>8?"\n更多用 AgentControl child_status 分页核对。":"");
         if(workflow!=null && java.util.Objects.equals(workflow.taskId,id) && workflow.revision==revision()) handoff.append("\n当前修订的版本化步骤:\n").append(clip(workflow.render(),5000));
         if(todos!=null) handoff.append("\n当前主任务清单（[x]不重做；[ ]仅在不违背最新要求时继续）:\n").append(clip(todos.render(),3500));
         int count=0;
