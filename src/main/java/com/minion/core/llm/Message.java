@@ -241,7 +241,10 @@ public class Message {
             }
             o.add("content", parts);
         } else if (content != null) {
-            o.addProperty("content", content);
+            String projected=content;
+            if(role==Role.TOOL)projected=UntrustedContent.forTool(this);
+            else if(role==Role.USER&&origin==Origin.HISTORY_RECALL)projected=UntrustedContent.forHistory(this);
+            o.addProperty("content", projected);
         }
         if (role == Role.ASSISTANT) {
             if (reasoningContent != null) o.addProperty("reasoning_content", reasoningContent);

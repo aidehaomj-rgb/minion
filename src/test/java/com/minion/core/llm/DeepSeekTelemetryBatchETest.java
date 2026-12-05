@@ -144,5 +144,28 @@ public class DeepSeekTelemetryBatchETest {
         for(int i=0;i<35;i++){server.enqueue(ok(null));client.streamChat(messages(),null,sink());}
         assertEquals(35,client.telemetry().attempts());assertEquals(32,client.telemetry().recent().size());
     }
+    @Test public void http200DataErrorIsClassifiedInsteadOfReportedAsTruncation() throws Exception {
+        server.enqueue(new MockResponse().setBody("data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}\n\n"));
+        try{client.streamChat(messages(),null,sink());fail("HTTP 200 业务错误不能按普通断流处理");}
+        catch(LlmException e){assertEquals(400,e.httpCode);assertFalse(e.retryable);assertEquals(LlmRecovery.Category.CONTEXT_LIMIT,LlmRecovery.classify(e));}
+        assertEquals("CONTEXT_LIMIT",last().get("failure").getAsString());
+    }
+    @Test public void eventErrorRateLimitUsesTheSameRecoveryContract() throws Exception {
+        server.enqueue(new MockResponse().setBody("event: error\ndata: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"busy\"}}\n\n"));
+        try{client.streamChat(messages(),null,sink());fail("event:error 必须抛出业务错误");}
+        catch(LlmException e){assertEquals(429,e.httpCode);assertEquals(LlmException.Type.RATE_LIMIT,e.type);assertTrue(e.retryable);}
+        assertEquals("RATE_LIMIT",last().get("failure").getAsString());
+    }
+    @Test public void stopReviewRejectsHttp200AuthenticationError() throws Exception {
+        server.enqueue(new MockResponse().setBody("{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"bad key\"}}"));
+        try{client.reviewStop("synthetic","synthetic-system");fail("HTTP 200 鉴权错误不能变成格式错误");}
+        catch(LlmException e){assertEquals(LlmException.Type.AUTH,e.type);assertEquals(401,e.httpCode);assertFalse(e.retryable);}
+        assertEquals("AUTH",last().get("failure").getAsString());
+    }
+    @Test public void quickCompleteRejectsHttp200ServerError() throws Exception {
+        server.enqueue(new MockResponse().setBody("{\"error\":{\"type\":\"server_error\",\"code\":503,\"message\":\"unavailable\"}}"));
+        try{client.quickComplete(messages(),"synthetic-system",128,3000);fail("HTTP 200 服务端错误不能变成格式错误");}
+        catch(LlmException e){assertEquals(503,e.httpCode);assertTrue(e.retryable);assertEquals(LlmRecovery.Category.SERVER,LlmRecovery.classify(e));}
+    }
     static String repeat(char c){char[] chars=new char[64];Arrays.fill(chars,c);return new String(chars);}
 }

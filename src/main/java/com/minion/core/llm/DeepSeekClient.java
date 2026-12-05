@@ -440,8 +440,9 @@ public class DeepSeekClient implements LlmClient {
             if (!response.isSuccessful()) throw httpFailure(response);
             if (response.body() == null) throw new LlmException(LlmException.Type.OTHER, "空响应", false);
             BufferedSource source = response.body().source();
-            String line;
+            String line,eventName="";
             while ((line = source.readUtf8Line()) != null) {
+                if(line.startsWith("event:")){eventName=line.substring(6).trim();continue;}
                 if (!line.startsWith("data:")) continue;
                 String data = line.substring(5).trim();
                 if (data.isEmpty() || "[DONE]".equals(data)) continue;
@@ -449,6 +450,9 @@ public class DeepSeekClient implements LlmClient {
                 try { chunk = JsonParser.parseString(data).getAsJsonObject(); }
                 catch (RuntimeException ignored) { continue; }
                 metric.sse = true;
+                if("error".equalsIgnoreCase(eventName))throwBusinessError(chunk,data);
+                throwIfBusinessError(chunk,data);
+                eventName="";
                 if (chunk.has("usage") && chunk.get("usage").isJsonObject())
                     metric.observedUsage(chunk.getAsJsonObject("usage"));
                 JsonArray content = chunk.has("content") && chunk.get("content").isJsonArray()
@@ -556,6 +560,45 @@ public class DeepSeekClient implements LlmClient {
         } catch (IOException e) { throw new LlmException(LlmException.Type.OTHER, "无法计算图片请求指纹", false); }
     }
 
+    private static void throwIfBusinessError(JsonObject json,String raw)throws LlmException{
+        if(json==null||!json.has("error")||json.get("error").isJsonNull())return;
+        JsonElement error=json.get("error");
+        if(error.isJsonObject())throwBusinessError(error.getAsJsonObject(),raw);
+        else{
+            JsonObject wrapped=new JsonObject();wrapped.addProperty("message",error.getAsString());
+            throwBusinessError(wrapped,raw);
+        }
+    }
+    private static void throwBusinessError(JsonObject error,String raw)throws LlmException{
+        if(error!=null&&error.has("error")&&!error.get("error").isJsonNull()){
+            JsonElement nested=error.get("error");
+            if(nested.isJsonObject())throwBusinessError(nested.getAsJsonObject(),raw);
+            else{
+                JsonObject wrapped=new JsonObject();wrapped.addProperty("message",nested.getAsString());
+                throwBusinessError(wrapped,raw);
+            }
+            return;
+        }
+        String code=primitiveText(error,"code"),type=primitiveText(error,"type");
+        int status=0;
+        try{status=Integer.parseInt(code);}catch(RuntimeException ignored){}
+        if(status<400||status>599){
+            String kind=(code+" "+type).toLowerCase(java.util.Locale.ROOT);
+            if(kind.contains("invalid_api_key")||kind.contains("authentication")||kind.contains("unauthorized"))status=401;
+            else if(kind.contains("insufficient_quota")||kind.contains("permission")||kind.contains("forbidden"))status=403;
+            else if(kind.contains("rate_limit")||kind.contains("too_many"))status=429;
+            else if(kind.contains("overloaded"))status=529;
+            else if(kind.contains("not_found"))status=404;
+            else if(kind.contains("server_error")||kind.contains("internal_error"))status=500;
+            else status=400;
+        }
+        throw LlmException.of(status,raw);
+    }
+    private static String primitiveText(JsonObject json,String key){
+        if(json==null||!json.has(key)||json.get(key).isJsonNull()||!json.get(key).isJsonPrimitive())return "";
+        return json.get(key).getAsString();
+    }
+
     private void streamChatAttempt(List<Message> messages, List<JsonObject> tools, StreamHandler handler,
                                    Request request, RequestTelemetry.Attempt metric) throws LlmException {
         List<ToolCall> acc = new ArrayList<ToolCall>();
@@ -580,8 +623,9 @@ public class DeepSeekClient implements LlmClient {
             if (!response.isSuccessful()) throw httpFailure(response);
             if (response.body() == null) throw new LlmException(LlmException.Type.OTHER, "空响应", false);
             BufferedSource source = response.body().source();
-            String line;
+            String line,eventName="";
             while ((line = source.readUtf8Line()) != null) {
+                if(line.startsWith("event:")){eventName=line.substring(6).trim();continue;}
                 if (!line.startsWith("data:")) continue;
                 String data = line.substring(5).trim();
                 if (data.isEmpty()) continue;
@@ -590,6 +634,9 @@ public class DeepSeekClient implements LlmClient {
                 try { chunk = JsonParser.parseString(data).getAsJsonObject(); }
                 catch (RuntimeException malformed) { throw LlmRecovery.format(); }
                 metric.sse = true;
+                if("error".equalsIgnoreCase(eventName))throwBusinessError(chunk,data);
+                throwIfBusinessError(chunk,data);
+                eventName="";
                 JsonArray choices = chunk.has("choices") && chunk.get("choices").isJsonArray()
                         ? chunk.getAsJsonArray("choices") : null;
                 if (choices != null && choices.size() > 0) {
@@ -768,7 +815,9 @@ public class DeepSeekClient implements LlmClient {
             String raw=source.readUtf8();
             metric.networkEnd();
             if(!response.isSuccessful())throw LlmException.of(response.code(),raw);
-            JsonObject json=JsonParser.parseString(raw).getAsJsonObject();JsonObject choice=json.getAsJsonArray("choices").get(0).getAsJsonObject();
+            JsonObject json=JsonParser.parseString(raw).getAsJsonObject();
+            throwIfBusinessError(json,raw);
+            JsonObject choice=json.getAsJsonArray("choices").get(0).getAsJsonObject();
             String finish=choice.get("finish_reason").getAsString();JsonObject message=choice.getAsJsonObject("message");
             JsonElement proposedTools=message.get("tool_calls");
             boolean hasTools=proposedTools!=null&&!proposedTools.isJsonNull()
@@ -816,7 +865,9 @@ public class DeepSeekClient implements LlmClient {
             if(source.buffer().size()>STOP_REVIEW_MAX_BODY_BYTES)throw new LlmException(LlmException.Type.OTHER,"短问答响应过长",false);
             String raw=source.readUtf8();
             if(!response.isSuccessful())throw LlmException.of(response.code(),raw);
-            JsonObject choice=JsonParser.parseString(raw).getAsJsonObject().getAsJsonArray("choices").get(0).getAsJsonObject();
+            JsonObject json=JsonParser.parseString(raw).getAsJsonObject();
+            throwIfBusinessError(json,raw);
+            JsonObject choice=json.getAsJsonArray("choices").get(0).getAsJsonObject();
             com.google.gson.JsonElement finish=choice.get("finish_reason");
             if(finish!=null&&!finish.isJsonNull()&&!"stop".equals(finish.getAsString()))   // 被截断的半截 JSON 没法用，按“没结论”处理
                 throw new LlmException(LlmException.Type.OTHER,"短问答输出不完整（finish_reason="+finish.getAsString()+"）",false);

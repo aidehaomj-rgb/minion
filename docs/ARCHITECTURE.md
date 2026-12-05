@@ -72,8 +72,9 @@ com.minion
 
 | 类 | 职责 |
 |---|---|
-| LlmClient / DeepSeekClient | SSE 流式请求（内置 deepseek/qwen 思考参数适配）；HTTP 连接 30s / 读取 300s（写死常量） |
+| LlmClient / DeepSeekClient | SSE 流式请求（内置 deepseek/qwen 思考参数适配）；HTTP 连接 30s / 读取 300s（写死常量）；非 2xx 与 HTTP 200 `error` / `event: error` 统一进入 `LlmException` / `LlmRecovery`，主请求、结束核验和短问答同口径 |
 | Message | 消息模型（role/content/reasoningContent/toolCalls/toolCallId/name/summary/ts/images）；ts 为创建时间戳（毫秒，四个工厂方法打点，随会话 JSON 落盘，旧数据 ts==0 向后兼容）；assistant 的 reasoningContent 必须原样回传（DeepSeek 硬性要求）；user 带图时 toApiJson 输出 content 数组（text + image_url，OpenAI 兼容视觉协议） |
+| UntrustedContent | 仅 API 请求投影：工具证据与历史检索使用带稳定事件 ID 的资料边界并转义伪闭合标签；`TaskState` 动态文本中和伪 `minion_` 控制标签。持久原文与真实用户消息不改写，包装不替代权限裁决 |
 | ImagePart | 图片内容块（mime/base64/name；MAX_FILE_BYTES=5MB、MAX_IMAGES=3、IMAGE_TOKENS=500 粗估；displayText 拼「图片：<名>」占位） |
 | ToolCall / Usage / UsageTracker | 工具调用增量解析；按轮+会话累计 input/output/thinking |
 
@@ -224,6 +225,7 @@ com.minion
 - **无界面模式（`core/cli`）的请求级观测**：`AgentUi.onModelRequest / onChildModelRequest / onToolBatch` 是默认空实现的记录回调，`HeadlessUi` 把它们写成 stream-json 的 `request` / `tool_batch` / `child` / `compaction` / `retry` 事件（带 `ts`）。子 Agent 的请求观测**不能**走 `onChildEvent`：`SessionController` 用 `EventList.Kind.valueOf` 解析事件类型，新类型会抛异常。`ModelRequestObservation` / `ToolBatchObservation` 只含计数与耗时，不含正文、参数、地址或凭据。
 - **无界面模式取哪个模型**：`core/config/HeadlessModelConfig`——`--model` 命中 `model.json` → `config.properties` 有非空 `model.key` → `model.json` 的默认模型 → `config.properties`；`--config model.*` 叠加其上。`ModelManager.loadReadOnly` 只读（不生成、不备份、不迁移、不写盘）。`HeadlessRunner` 与界面读同一份模型能力档案（工作区 `.minion/model-capabilities`），这是只读工具批量试用的前提。
 - **`--config key=value`**：`core/config/ConfigOverrides` → `Config.setTransient`（只驻留内存）。不能走 `Config.set`，它会写回 jar 同目录的 `config.properties`。
+- **无界面续跑边界**：`-c / --continue / -r / --resume` 在 `-p`、stream-json、SDK 双向模式直接报错并退出 1，不发模型请求；界面模式行为不变。真正的无界面会话续跑没有实现。
 - **诊断行**：`DiagnosticLog.mirrorToStderr(true)` 在 `-p` 模式下把诊断行写到 stderr（原先无界面模式全部丢弃）；`HeadlessUi` 的警告 / 错误也打到 stderr。SDK 双向模式保持安静。
 - **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 12 条）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
 

@@ -663,6 +663,7 @@ public final class TaskState {
 
     private static String clip(String s,int n) {
         if(s==null) return "";
+        s=com.minion.core.llm.UntrustedContent.neutralizeControls(s);
         return s.length()<=n?s:s.substring(0,n*2/3)+"\n...[完整内容保存在会话任务记录中]...\n"+s.substring(s.length()-n/3);
     }
 }
