@@ -27,7 +27,7 @@ public class Boot {
             System.exit(runCli(args));
         }
         if (!isRunningFromJar() || hasFlag(args, RELAUNCH_FLAG)) {
-            Main.main(args);   // IDE 开发流或已自举：直接进入正常启动
+            startGui(args);   // IDE 开发流或已自举：直接进入正常启动
             return;
         }
 
@@ -42,11 +42,11 @@ public class Boot {
                 found != null ? found.toString() : null, consoleAttached);
         switch (d.plan) {
             case RUN_DIRECT:
-                Main.main(args);
+                startGui(args);
                 return;
             case RUN_WITH_WARN:
                 System.setProperty(WARN_PROPERTY, "1");
-                Main.main(args);
+                startGui(args);
                 return;
             case RELAUNCH:
                 relaunch(d, args);          // 内部 System.exit(0)，不会返回
@@ -162,24 +162,55 @@ public class Boot {
         return null;
     }
 
-    /** 以目标 java.exe 派生子进程（--relaunched + 原 args 透传），父进程退出 */
+    /**
+     * 以目标 java.exe 派生子进程（JVM 选项 + --relaunched + 原 args 透传），父进程退出。
+     * 子进程的 JVM 选项 = 启动器给当前进程的（JdkResolver.forwardJvmOptions 转发）+ 启动器没给的内存 / OOM 兜底
+     * （JdkResolver.withJvmDefaults）。此前子进程不带任何 JVM 选项：启动脚本写的 -Xmx / -XX 全停在父进程里，
+     * 而更新包只换 jar、不动启动脚本，所以兜底默认值必须在 jar 这一侧补。
+     */
     private static void relaunch(JdkResolver.Decision d, String[] args) throws Exception {
         String jarPath = new File(Boot.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getPath();
-        String jarDir = new File(jarPath).getParent();
+        Path jarDir = jarDir();
+        Path configFile = jarDir.resolve("config.properties");
         // 控制台隐藏（boot.console=false 默认）：exe 换 javaw.exe 直启，无窗口；
         // boot.console=true 恢复既有行为（java.exe + cmd start 开窗 / 继承控制台）
-        boolean hidden = JdkResolver.consoleHidden(Paths.get(jarDir, "config.properties"));
+        boolean hidden = JdkResolver.consoleHidden(configFile);
         String exe = hidden ? JdkResolver.javawExe(d.javaExe) : d.javaExe;
         boolean newConsole = hidden ? false : d.newConsole;
-        List<String> cmd = JdkResolver.buildCommand(exe, jarDir, jarPath, newConsole, args);
+        Path logDir = JdkResolver.resolveLogDir(CrashDiagnostics.preferredLogDir(), jarDir,
+                Paths.get(System.getProperty("user.home", ".")));
+        List<String> jvm = JdkResolver.withJvmDefaults(
+                JdkResolver.forwardJvmOptions(JdkResolver.currentJvmInputArguments()),
+                JdkResolver.loadProperties(configFile), Runtime.getRuntime().maxMemory(), logDir, newConsole);
+        List<String> cmd = JdkResolver.buildCommand(exe, jarDir.toString(), jarPath, newConsole, jvm, args);
         // 工作目录固定为 jar 目录：相对路径（config.properties/skills/workspace.json）按 jar 同目录解析
         try {
-            new ProcessBuilder(cmd).directory(new File(jarDir)).start();
+            new ProcessBuilder(cmd).directory(jarDir.toFile()).start();
         } catch (IOException e) {
             // javaw 双击场景异常上抛会静默无窗，统一走错误框兜底
             errorExit();
         }
         System.exit(0);
+    }
+
+    /**
+     * 界面启动路径的公共入口：先装崩溃现场（未捕获异常 / stdout / stderr 落盘，CrashDiagnostics），再进 Main。
+     * CLI 分流不走这里——它的 stdout 是给程序读的。
+     */
+    private static void startGui(String[] args) throws Exception {
+        CrashDiagnostics.install(jarDir());
+        if (CrashDiagnostics.selfTest()) return;   // -Dminion.crashtest=oom|uncaught：验收自测，不启动界面
+        Main.main(args);
+    }
+
+    /** Boot 所在 jar（IDE 下是 classes 目录）的上级目录 */
+    static Path jarDir() {
+        try {
+            Path dir = Paths.get(Boot.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getParent();
+            return dir != null ? dir : Paths.get(".");
+        } catch (Exception e) {
+            return Paths.get(".");
+        }
     }
 
     /** 无可用 JVM：stderr + Swing 错误框（替代被删 bat 的 exit /b 1；双击 javaw 无控制台也能看到） */
