@@ -85,6 +85,52 @@ public class AgentRunBudgetTest {
         assertEquals(0,budget.tokens());
     }
 
+    @Test public void wallClockDoesNotRunWhileWaitingForTheUser(){
+        long[] now={0};
+        AgentRunBudget budget=AgentRunBudget.ofWithClock(60_000,()->now[0]);
+        now[0]=10_000_000_000L;
+        budget.userWait(true);
+        now[0]+=2L*3600*1_000_000_000L;
+        budget.userWait(false);
+        assertNull(budget.exhaustedReason());
+        assertEquals(10_000,budget.elapsedMillis());
+        assertEquals(7_200_000,budget.userWaitMillis());
+        assertTrue(budget.describe().contains("userWait=7200000ms"));
+        now[0]+=51_000_000_000L;
+        String reason=budget.exhaustedReason();
+        assertTrue(reason,reason.contains("不含等用户确认")&&reason.contains("已等用户 2 小时"));
+    }
+
+    @Test public void waitingIsExcludedWhileInProgressAndNestingCountsOnce(){
+        long[] now={0};
+        AgentRunBudget budget=AgentRunBudget.ofWithClock(60_000,()->now[0]);
+        budget.userWait(true);budget.userWait(true);
+        now[0]=3L*3600*1_000_000_000L;
+        assertNull(budget.exhaustedReason());
+        assertEquals(0,budget.elapsedMillis());
+        budget.userWait(false);
+        assertEquals(10_800_000,budget.userWaitMillis());
+        now[0]+=1_000_000_000L;
+        budget.userWait(false);
+        assertEquals(10_801_000,budget.userWaitMillis());
+        assertNull(budget.exhaustedReason());
+    }
+
+    @Test public void rootRunStartAndAStrayEndResetTheWaitAccounting(){
+        long[] now={0};
+        AgentRunBudget budget=AgentRunBudget.ofWithClock(60_000,()->now[0]);
+        budget.userWait(false);
+        now[0]=5_000_000_000L;
+        assertNull(budget.exhaustedReason());
+        budget.userWait(true);
+        now[0]=10_000_000_000L;
+        budget.beginRootRun();
+        budget.userWait(false);
+        assertEquals(0,budget.userWaitMillis());
+        now[0]+=61_000_000_000L;
+        assertNotNull(budget.exhaustedReason());
+    }
+
     private static Usage usage(int total){
         Usage u=new Usage();u.inputTokens=total;u.totalTokens=total;return u;
     }

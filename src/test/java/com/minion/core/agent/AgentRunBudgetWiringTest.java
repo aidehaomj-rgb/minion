@@ -131,4 +131,78 @@ public class AgentRunBudgetWiringTest {
             assertEquals("被拒绝的重试不该再发模型请求",requests,child.requests.size());
         }finally{loop.shutdown();}
     }
+
+    private static final long WALL_LIMIT_MILLIS=1500;
+    private static final long USER_AWAY_MILLIS=2500;
+
+    @Test public void timeSpentWaitingForAConfirmationDoesNotCountAgainstTheWallClock()throws Exception{
+        FakeLlmClient llm=new FakeLlmClient();
+        com.minion.core.llm.ToolCall bash=new com.minion.core.llm.ToolCall();
+        bash.id="dangerous";bash.name="Bash";bash.arguments="{\"command\":\"rm -rf build\"}";
+        llm.stopKind="task";
+        llm.addTurnWithTools(java.util.Collections.singletonList(bash),null);
+        llm.addTurn("已处理。"+AgentLoop.TASK_COMPLETE_MARKER);
+        Workspace ws=new Workspace(tmp.getRoot().getPath());
+        Config config=Config.load(tmp.getRoot().toPath());
+        ToolRegistry registry=new ToolRegistry();
+        registry.register(new com.minion.core.tools.BashTool(ws,null,config));
+        final java.util.concurrent.atomic.AtomicInteger asks=new java.util.concurrent.atomic.AtomicInteger();
+        ConfirmUi slowUser=new ConfirmUi(){
+            @Override public Decision ask(String message){
+                asks.incrementAndGet();
+                try{Thread.sleep(USER_AWAY_MILLIS);}catch(InterruptedException e){Thread.currentThread().interrupt();}
+                return Decision.APPROVE;
+            }
+        };
+        Session session=Session.create(ws.workDir(),"test");
+        AgentLoop loop=new AgentLoop(llm,registry,new SystemPromptBuilder(null),
+                new ConfirmGate(config,slowUser),new AgentUi(){},null,ws,session);
+        loop.runBudget=AgentRunBudget.of(0,WALL_LIMIT_MILLIS,0,0,0);
+        try{
+            loop.runUserTurn("清理 build 目录");
+            assertEquals("用例前提：确认卡确实弹出并被批准",1,asks.get());
+            assertNotEquals("等用户确认的时间不算运行时间，批准之后不能以 task_budget 暂停",
+                    "task_budget",String.valueOf(session.taskState.pauseCode));
+            assertTrue("批准之后主 Agent 要能接着发请求，实际请求次数="+llm.requests.size(),llm.requests.size()>=2);
+        }finally{loop.shutdown();}
+    }
+
+    @Test public void timeSpentWaitingForAnAnswerDoesNotCountAgainstTheWallClock()throws Exception{
+        final FakeLlmClient llm=new FakeLlmClient();
+        com.minion.core.llm.ToolCall ask=new com.minion.core.llm.ToolCall();
+        ask.id="q1";ask.name="AskUserQuestion";ask.arguments="{\"question\":\"用哪个目录？\"}";
+        llm.stopKind="task";
+        llm.addTurnWithTools(java.util.Collections.singletonList(ask),null);
+        llm.addTurn("已处理。"+AgentLoop.TASK_COMPLETE_MARKER);
+        final AgentLoop loop=loop(llm);
+        final Session session=loop.session();
+        loop.runBudget=AgentRunBudget.of(0,WALL_LIMIT_MILLIS,0,0,0);
+        Thread answerer=new Thread(new Runnable(){
+            @Override public void run(){
+                long deadline=System.currentTimeMillis()+30000;
+                while(loop.pendingAskUserId()==null&&System.currentTimeMillis()<deadline){
+                    try{Thread.sleep(20);}catch(InterruptedException e){return;}
+                }
+                try{Thread.sleep(USER_AWAY_MILLIS);}catch(InterruptedException e){Thread.currentThread().interrupt();return;}
+                loop.answerAskUser("用默认目录");
+            }
+        },"test-answerer");
+        answerer.setDaemon(true);
+        try{
+            answerer.start();
+            loop.runUserTurn("开始整理");
+            assertTrue("用例前提：提问确实挂起并拿到了用户的回答: "+toolResultText(session,"AskUserQuestion"),
+                    toolResultText(session,"AskUserQuestion").contains("用默认目录"));
+            assertNotEquals("等用户回答的时间不算运行时间，回答之后不能以 task_budget 暂停",
+                    "task_budget",String.valueOf(session.taskState.pauseCode));
+            assertTrue("回答之后主 Agent 要能接着发请求，实际请求次数="+llm.requests.size(),llm.requests.size()>=2);
+        }finally{answerer.interrupt();loop.shutdown();}
+    }
+
+    private static String toolResultText(Session session,String toolName){
+        for(com.minion.core.llm.Message message:session.messages)
+            if(message.role==com.minion.core.llm.Message.Role.TOOL&&toolName.equals(message.name))
+                return String.valueOf(message.content);
+        return "(没有 "+toolName+" 工具结果)";
+    }
 }

@@ -34,6 +34,18 @@ public class ConfirmGate {
 
     private final Config config;
     private final ConfirmUi ui;
+    /** 只有真正弹给用户看的询问才通知；自动批准与后台拒绝不暂停墙钟。 */
+    public interface UserWaitListener { void waiting(boolean started); }
+    public interface UserWaitBody<T> { T run() throws Exception; }
+    private static final ThreadLocal<UserWaitListener> USER_WAIT_LISTENER=new ThreadLocal<UserWaitListener>();
+
+    /** ConfirmGate 在整个工作区共享，监听器必须随工具执行线程传递，不能暂停其它会话的预算。 */
+    public static <T> T withUserWaitListener(UserWaitListener listener,UserWaitBody<T> body)throws Exception{
+        UserWaitListener previous=USER_WAIT_LISTENER.get();
+        USER_WAIT_LISTENER.set(listener);
+        try{return body.run();}
+        finally{if(previous==null)USER_WAIT_LISTENER.remove();else USER_WAIT_LISTENER.set(previous);}
+    }
     private boolean sessionBypass = false;          // legacy 全局放行 + v2 BYPASS 提升
     private volatile boolean sessionAutoApprove = false;   // H2 对话级"自动审批/完全授权"的内存执行态；选择由 WorkspaceManager 持久化
     private volatile PermissionContext.Mode sessionModeOverride; // §12.2 会话级模式覆盖（不写盘、不影响其他会话）
@@ -145,6 +157,18 @@ public class ConfirmGate {
         return false;
     }
 
+    private void notifyUserWait(boolean started){
+        UserWaitListener listener=USER_WAIT_LISTENER.get();
+        if(listener==null)return;
+        try{listener.waiting(started);}
+        catch(RuntimeException listenerFailed){DiagnosticLog.warn("permission","等待通知的监听器出错: "+listenerFailed);}
+    }
+    private ConfirmUi.Decision waitingForUser(java.util.function.Supplier<ConfirmUi.Decision> ask){
+        notifyUserWait(true);
+        try{return ask.get();}
+        finally{notifyUserWait(false);}
+    }
+
     private ConfirmUi.Decision askUser(String prompt) {
         if (sessionAutoApprove) {
             DiagnosticLog.info("permission", "ALLOW session-auto " + prompt);
@@ -154,7 +178,7 @@ public class ConfirmGate {
             DiagnosticLog.info("permission", "DENY non-interactive " + prompt);
             return ConfirmUi.Decision.REJECT;
         }
-        return ui.ask(prompt);
+        return waitingForUser(()->ui.ask(prompt));
     }
 
     private ConfirmUi.Decision askUserDetailed(PermissionExplainer.Explanation ex, String prompt) {
@@ -166,7 +190,7 @@ public class ConfirmGate {
             DiagnosticLog.info("permission", "DENY non-interactive " + prompt);
             return ConfirmUi.Decision.REJECT;
         }
-        return ui.askDetailed(ex, prompt);
+        return waitingForUser(()->ui.askDetailed(ex, prompt));
     }
 
     /** §12.2 设置当前会话权限模式（仅影响本会话，不落盘）；未知模式返回 false */

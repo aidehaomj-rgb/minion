@@ -4307,6 +4307,11 @@ public class AgentLoop {
         DiagnosticLog.info("skills", "路径激活 " + newly.size() + " 个: " + touched);
     }
     private ToolResult runOneTool(ToolCall call,ToolOwner owner) throws Exception {
+        AgentRunBudget budget=runBudget;
+        return ConfirmGate.withUserWaitListener(started->budget.userWait(started),
+                ()->runOneToolInScope(call,owner));
+    }
+    private ToolResult runOneToolInScope(ToolCall call,ToolOwner owner) throws Exception {
         if(!owner.current(this)||Thread.currentThread().isInterrupted())return ToolResult.errorWithoutSideEffects("任务已取消或修订改变，本工具未执行");
         toolOwners.set(owner);
         long started = System.nanoTime();
@@ -4455,7 +4460,9 @@ public class AgentLoop {
                     &&args.get("action").isJsonPrimitive()
                     &&java.util.Arrays.asList("query","schema","describe","wait").contains(args.get("action").getAsString());
             long externalStarted=System.nanoTime();
+            AgentRunBudget answerWaitBudget="AskUserQuestion".equals(call.name)?runBudget:null;
             if(databaseWait){session.taskState.runtimePhase="waiting_external";ui.onExternalWaitChanged(true,call.id);}
+            if(answerWaitBudget!=null)answerWaitBudget.userWait(true);
             try {
                 owner.toolCwds.put(call,workspace.cwd());
                 try (com.minion.core.tools.ToolOutput.Scope live =
@@ -4467,6 +4474,7 @@ public class AgentLoop {
                 result = ToolResult.error("工具执行异常: " + e.getClass().getSimpleName() + ": " + e.getMessage()
                         + "。请读取最新状态并调整参数后重试");
             } finally {
+                if(answerWaitBudget!=null)answerWaitBudget.userWait(false);
                 if(databaseWait){
                     phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.EXTERNAL_WAIT,elapsedMs(externalStarted));
                     if(owner.current(this)){session.taskState.runtimePhase=null;ui.onExternalWaitChanged(false,call.id);}
