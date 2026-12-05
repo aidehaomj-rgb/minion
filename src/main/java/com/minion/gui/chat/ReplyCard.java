@@ -4,6 +4,7 @@ import com.minion.core.checkpoint.TurnChanges;
 import com.minion.gui.chat.MarkdownRenderer.Block;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
@@ -15,6 +16,7 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -34,6 +36,11 @@ final class ReplyCard extends VBox implements BlockView {
     private final Button copy = new Button("复制全文");
     private final Button selectCopy = new Button("选择复制");
     private final Button toggle = new Button("原文");
+    /** 大纲入口（Win7 内网适配 T11）：定稿且标题 ≥ 3 个才出现；点开是标题清单，点一条滚到那个标题 */
+    private final Button outline = new Button("大纲");
+    private List<ReplyOutline.Entry> outlineEntries = java.util.Collections.<ReplyOutline.Entry>emptyList();
+    /** 与 outlineEntries 一一对应的标题节点（排版视图里） */
+    private final List<Node> headingNodes = new java.util.ArrayList<Node>();
     private Consumer<String> onLink;
     private Function<String, ContextMenu> linkMenu;
     /** 用户点了“原文”：即使正文可以富渲染也保持文本区 */
@@ -67,7 +74,12 @@ final class ReplyCard extends VBox implements BlockView {
             userWantsPlain = richShown;
             update();
         });
-        HBox header = new HBox(8, who, spacer, selectCopy, copy, toggle);
+        outline.getStyleClass().add("flow-ghost-button");
+        outline.setId("reply-outline");
+        outline.setFocusTraversable(false);
+        outline.setTooltip(new Tooltip("这条回复的小节目录：点一条跳到对应位置"));
+        outline.setOnAction(e -> showOutline());
+        HBox header = new HBox(8, who, spacer, outline, selectCopy, copy, toggle);
         header.setAlignment(Pos.CENTER_LEFT);
         header.getStyleClass().add("flow-reply-header");
 
@@ -85,6 +97,31 @@ final class ReplyCard extends VBox implements BlockView {
 
     Button toggle() { return toggle; }
     Button selectCopy() { return selectCopy; }
+    Button outline() { return outline; }
+
+    /** 当前回复的大纲条目（标题层级与文字）；没有排版视图或标题不足时为空 */
+    List<ReplyOutline.Entry> outlineEntries() {
+        return richShown ? outlineEntries : java.util.Collections.<ReplyOutline.Entry>emptyList();
+    }
+
+    /** 点大纲的第 index 条：把对话滚到对应的标题。测试直接调它，菜单项也是调它 */
+    boolean jumpToHeading(int index) {
+        if (index < 0 || index >= headingNodes.size()) return false;
+        return ReplyOutline.scrollTo(headingNodes.get(index));
+    }
+
+    private void showOutline() {
+        if (!richShown || outlineEntries.size() < ReplyOutline.MIN_HEADINGS) return;
+        ContextMenu menu = new ContextMenu();
+        for (int i = 0; i < outlineEntries.size(); i++) {
+            final int index = i;
+            javafx.scene.control.MenuItem item = new javafx.scene.control.MenuItem(
+                    ReplyOutline.menuText(outlineEntries.get(i)));
+            item.setOnAction(e -> jumpToHeading(index));
+            menu.getItems().add(item);
+        }
+        menu.show(outline, javafx.geometry.Side.BOTTOM, 0, 4);
+    }
 
     /** 点“本轮变更”里的一行时交给宿主打开对照 */
     void setChangeOpener(Consumer<TurnChanges.FileChange> opener) { changes.setOpener(opener); }
@@ -116,6 +153,10 @@ final class ReplyCard extends VBox implements BlockView {
         toggle.setText(richShown ? "原文" : "排版");
         toggle.setVisible(canRich);
         toggle.setManaged(canRich);
+        // 大纲只在排版视图建好之后出现：流式过程中不重建，不会闪
+        boolean showOutline = richShown && outlineEntries.size() >= ReplyOutline.MIN_HEADINGS;
+        outline.setVisible(showOutline);
+        outline.setManaged(showOutline);
 
         String line = block.stats == null ? "" : block.stats;
         if (line.startsWith("⏱ ")) line = line.substring(2);
@@ -134,9 +175,17 @@ final class ReplyCard extends VBox implements BlockView {
 
     private void rebuildRich() {
         rich.getChildren().clear();
+        headingNodes.clear();
         String family = bodyFamily();
-        for (Block markdown : MarkdownRenderer.parse(ChatView.stripTaskMarker(block.text)))
-            rich.getChildren().add(BlockNodeFactory.create(markdown, onLink, linkMenu, READING_SIZE, family));
+        List<Block> blocks = MarkdownRenderer.parse(ChatView.stripTaskMarker(block.text));
+        outlineEntries = ReplyOutline.of(blocks);
+        for (Block markdown : blocks) {
+            Node node = BlockNodeFactory.create(markdown, onLink, linkMenu, READING_SIZE, family);
+            // 与 ReplyOutline.of 同一个口径：有文字的标题才进大纲，条数封顶
+            if (markdown.type == MarkdownRenderer.Block.Type.HEADING && headingNodes.size() < outlineEntries.size()
+                    && markdown.text != null && !markdown.text.trim().isEmpty()) headingNodes.add(node);
+            rich.getChildren().add(node);
+        }
     }
 
     private void copyAll() {
