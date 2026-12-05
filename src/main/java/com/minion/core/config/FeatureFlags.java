@@ -101,7 +101,7 @@ public final class FeatureFlags {
             {"tools.webfetch.userAgent", "minion/0.1", "2.4.20", "立即", false},
             {"autocompact.resetAfterTurns", "5", "2.4.20", "立即", false},
             {"sidequery.rateLimitBudgetMs", "180000", "2.4.20", "立即", false},
-            {"agent.child.maxTokensPerRun", "0", "2.4.20", "新会话", false},
+            {"agent.child.maxTokensPerRun", "3000000", "2.4.20", "新会话", false},
             {"agent.child.readLockWaitMs", "2000", "2.4.20", "下一轮", false},
             {"agent.admission.enabled", "true", "2.4.20", "下一轮", false},
             {"agent.worktree.timeoutMs", "120000", "2.4.20", "立即", false},
@@ -109,11 +109,13 @@ public final class FeatureFlags {
             {"ui.font.family", "", "2.4.20", "重启", false},
             {"team.outbox.maxAttempts", "300", "长任务可靠性-A", "下一轮", false},
             {"agent.child.transcript.snapshotEvery", "20", "长任务可靠性-C", "新会话", false},
-            {"agent.run.maxTokens", "0", "长任务可靠性-E", "新任务", false},
-            {"agent.run.maxWallMillis", "0", "长任务可靠性-E", "新任务", false},
-            {"agent.run.maxRequests", "0", "长任务可靠性-E", "新任务", false},
-            {"agent.run.maxChildren", "0", "长任务可靠性-E", "新任务", false},
-            {"agent.run.maxManualRetries", "0", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxTokens", "30000000", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxWallMillis", "7200000", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxRequests", "400", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxChildren", "24", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxManualRetries", "6", "长任务可靠性-E", "新任务", false},
+            // ===== 2026-12-05（Win7 内网适配）=====
+            {"agent.childConcurrency", "2", "Win7内网适配-T2", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

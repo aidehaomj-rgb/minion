@@ -42,6 +42,32 @@ public class AgentRunBudgetTest {
         assertTrue(budget.describe().contains("wall="));
     }
 
+    /** 拒绝 / 暂停文案要说清是哪个上限、上限是多少：模型和用户才知道该调哪个键 */
+    @Test public void exhaustionMessagesNameTheKeyAndTheLimit()throws Exception{
+        AgentRunBudget requests=AgentRunBudget.of(0,0,1,0,0);
+        requests.beginRequest();
+        assertTrue(requests.exhaustedReason().contains("agent.run.maxRequests=1"));
+        AgentRunBudget tokens=AgentRunBudget.of(1000,0,0,0,0);
+        tokens.record(usage(2000));
+        assertTrue(tokens.exhaustedReason().contains("agent.run.maxTokens=1000"));
+        AgentRunBudget wall=AgentRunBudget.of(0,30,0,0,0);
+        assertNull("还没到上限就不能报耗尽",wall.exhaustedReason());
+        Thread.sleep(50);
+        assertTrue(wall.exhaustedReason().contains("agent.run.maxWallMillis=30"));
+        assertTrue("时长要写成人能读的数，不是只有裸毫秒",wall.exhaustedReason().contains("30 毫秒"));
+        assertEquals("2 小时",AgentRunBudget.humanMillis(7_200_000L));
+        assertEquals("1 分钟 30 秒",AgentRunBudget.humanMillis(90_000L));
+        assertEquals("45 秒",AgentRunBudget.humanMillis(45_000L));
+        assertEquals("3 小时 5 分钟",AgentRunBudget.humanMillis((3*60+5)*60_000L));
+        assertEquals("0 毫秒",AgentRunBudget.humanMillis(0));
+    }
+
+    @Test public void limitsAreReadableSoRefusalMessagesCanQuoteThem(){
+        AgentRunBudget budget=AgentRunBudget.of(11,22,33,24,6);
+        assertEquals(24,budget.maxChildren());
+        assertEquals(6,budget.maxManualRetries());
+    }
+
     @Test public void reasoningTokensAreNotLostWhenProviderTotalOmitsThem(){
         AgentRunBudget budget=AgentRunBudget.of(1000,0,0,0,0);
         Usage u=new Usage();u.inputTokens=100;u.outputTokens=10;u.reasoningTokens=50;u.totalTokens=110;

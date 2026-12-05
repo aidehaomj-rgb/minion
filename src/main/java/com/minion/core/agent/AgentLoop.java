@@ -48,7 +48,7 @@ public class AgentLoop {
     /** 子 Agent 连续空转（只有思考 / 工具调用被截断）多少轮后以 output_limit 结束；agent.child.maxEmptyRounds，夹 1..6 */
     private volatile int childMaxEmptyRounds=2;
     public void setChildMaxEmptyRounds(int rounds){childMaxEmptyRounds=Math.max(1,Math.min(6,rounds));}
-    /** 单个子任务一次运行的 token 上限（agent.child.maxTokensPerRun，默认 0 = 不限制）；热修设计 §3.6 */
+    /** 单个子任务一次运行的累计 token 上限（agent.child.maxTokensPerRun，默认 3000000；0 = 不限制）；热修设计 §3.6 */
     public volatile long childMaxTokensPerRun=0;
     /** 按端点共用限流准入（agent.admission.enabled，默认开）：并行子 Agent 与主 Agent 某一路撞 429/529 后其余路排队等 */
     public volatile boolean admissionEnabled=true;
@@ -1361,8 +1361,11 @@ public class AgentLoop {
                                 ToolExecutionGuard.MutationAuthorizer authorizer,
                                 ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
                                 long timeoutMillis,boolean worktreeCommands) {
+        // 文案说清三件事：哪个上限、本次用户消息以来已启动多少、怎么调（参照 ChildTaskHost 的 note 写法）
         if(!runBudget.tryStartChild())
-            return "根任务子 Agent 数达到上限，未启动新的子 Agent";
+            return "根任务子 Agent 数达到上限，未启动新的子 Agent（agent.run.maxChildren="+runBudget.maxChildren()
+                    +"，本次用户消息以来已启动 "+runBudget.children()+" 个；每来一条新用户消息重新计数，"
+                    +"要调高请改 config.properties 的 agent.run.maxChildren）";
         String result="子Agent未执行"; SubAgentLoop sub=null; boolean registered=false, duplicate=false;
         ChildAgentUi childUi=new ChildAgentUi(ui,child.id,preStartedChildUi.remove(child.id));
         if(resume&&child.model!=null&&!child.model.trim().isEmpty()
@@ -1473,7 +1476,9 @@ public class AgentLoop {
                 &&child.stopDecision!=null&&child.stopDecision.reviewUnavailable;
         if(!retry&&("reviewed".equals(child.status)||("returned_needs_review".equals(child.status)&&!unverifiedReturn))) return "子Agent已返回；请先核对，确需重新执行可使用重试";
         if(retry&&!runBudget.tryManualRetry())
-            return "根任务手工重试数达到上限，未启动新的重试";
+            return "根任务手工重试数达到上限，未启动新的重试（agent.run.maxManualRetries="+runBudget.maxManualRetries()
+                    +"，本次用户消息以来已重试 "+runBudget.manualRetries()+" 次；每来一条新用户消息重新计数，"
+                    +"要调高请改 config.properties 的 agent.run.maxManualRetries）";
         String result=executeChild(child,!retry); persistSession(); return result;
     }
     public boolean stopSubAgent(String id) {
@@ -3743,7 +3748,7 @@ public class AgentLoop {
                 refreshTaskBudgetUsage();
                 String rootBudgetProblem=runBudget.exhaustedReason();
                 if(rootBudgetProblem!=null){
-                    exitReason=rootBudgetProblem+"；已暂停并保留当前证据，未标记完成";
+                    exitReason=rootBudgetProblem+"；已暂停并保留当前证据，未标记完成，发一条新消息即可继续";
                     exitCode="task_budget";ui.onWarning(exitReason);break;
                 }
                 ContinuationBudget budget = session.taskState.continuationBudget;

@@ -88,6 +88,28 @@ public class AgentRunBudgetWiringTest {
         }finally{loop.shutdown();}
     }
 
+    /** 文案要说清是哪个上限、当前计数、怎么调（Win7 内网适配开发文档 T2 验收：第 25 个被拒） */
+    @Test public void theTwentyFifthChildIsRefusedWithLimitAndCountInTheMessage()throws Exception{
+        FakeLlmClient child=new FakeLlmClient(); for(int i=0;i<24;i++)child.addTurn("子任务已完成");
+        AgentLoop loop=loop(new FakeLlmClient());
+        loop.setAgentRuntimeFactory((name,id)->new AgentRuntime(child,name==null?"parent":name,60000,.8,new ToolRegistry(),loop.workspace(),true));
+        loop.runBudget=AgentRunBudget.of(0,0,0,24,0);
+        try{
+            for(int i=0;i<24;i++){
+                String result=loop.runSubAgent(json("{\"description\":\"第 "+(i+1)+" 个\",\"mode\":\"explore\"}"));
+                assertTrue(result,result.contains("已返回"));
+            }
+            int requests=child.requests.size();
+            String refused=loop.runSubAgent(json("{\"description\":\"第 25 个\",\"mode\":\"explore\"}"));
+            assertTrue(refused,refused.contains("子 Agent 数达到上限"));
+            assertTrue("文案要说清是哪个上限、已启动多少、怎么调: "+refused,refused.contains("agent.run.maxChildren=24")
+                    &&refused.contains("已启动 24 个")&&refused.contains("config.properties"));
+            assertEquals("被拒绝的启动不该再发模型请求",requests,child.requests.size());
+            assertEquals(24,loop.runBudget.children());
+            assertNull("准入上限不等于预算耗尽",loop.runBudget.exhaustedReason());
+        }finally{loop.shutdown();}
+    }
+
     /** 上限 1 次手工重试：获准的那一次必须真的执行，第二次才被拒绝 */
     @Test public void approvedManualRetryReallyRuns()throws Exception{
         FakeLlmClient child=new FakeLlmClient(); child.addTurn("重试已完成");
@@ -104,6 +126,8 @@ public class AgentRunBudgetWiringTest {
             int requests=child.requests.size();
             String refused=loop.resumeSubAgent(failed.id,true);
             assertTrue(refused,refused.contains("手工重试数达到上限"));
+            assertTrue("文案要说清是哪个上限、已用多少、怎么调: "+refused,refused.contains("agent.run.maxManualRetries=1")
+                    &&refused.contains("已重试 1 次")&&refused.contains("config.properties"));
             assertEquals("被拒绝的重试不该再发模型请求",requests,child.requests.size());
         }finally{loop.shutdown();}
     }

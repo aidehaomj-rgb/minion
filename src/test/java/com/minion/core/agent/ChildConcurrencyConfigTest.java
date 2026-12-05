@@ -23,8 +23,9 @@ import java.util.Collections;
 import static org.junit.Assert.*;
 
 /**
- * J2 验收：协调队列并行度来自配置 agent.childConcurrency（默认 4，夹 1..16），
- * 运行期 child_capacity 覆盖能力保持不变。
+ * J2 验收：协调队列并行度来自配置 agent.childConcurrency（夹 1..16），运行期 child_capacity 覆盖能力保持不变。
+ * 默认值 2（Win7 / 8GB 资源兜底：每个子 Agent 是一个完整的 AgentLoop，8GB 机器上 4 个并行是 OOM 的直接来源）；
+ * 配置写错时也落到同一个保守值，而不是更高。
  */
 public class ChildConcurrencyConfigTest {
 
@@ -37,8 +38,8 @@ public class ChildConcurrencyConfigTest {
         return Config.load(dir);
     }
 
-    @Test public void defaultsToFourWhenUnset() throws Exception {
-        assertEquals(4, configWith(null).childConcurrency());
+    @Test public void defaultsToTwoWhenUnset() throws Exception {
+        assertEquals(2, configWith(null).childConcurrency());
     }
 
     @Test public void readsConfiguredValue() throws Exception {
@@ -49,7 +50,7 @@ public class ChildConcurrencyConfigTest {
         assertEquals(1, configWith("0").childConcurrency());
         assertEquals(1, configWith("-3").childConcurrency());
         assertEquals(16, configWith("99").childConcurrency());
-        assertEquals(4, configWith("abc").childConcurrency());
+        assertEquals("配置写错时落到同一个保守默认值，不能反而更高", 2, configWith("abc").childConcurrency());
     }
 
     /** 最小 rig：只验证协调器容量接线，子 agent 用 Read+结论 两段脚本走完完成闸门 */

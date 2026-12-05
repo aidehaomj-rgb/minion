@@ -1618,7 +1618,7 @@ public class SessionManager {
         loop.budgetEnabled = config.budgetEnabled();
         loop.toolsParallelMetadataDriven = config.toolsParallelMetadataDriven();
         loop.coordinatorMode = config.agentCoordinatorMode();   // §8.2 协调器分工段（默认 false）
-        loop.childConcurrency = config.childConcurrency();   // J 批协调队列并行度（默认 4）
+        loop.childConcurrency = config.childConcurrency();   // J 批协调队列并行度（agent.childConcurrency，出厂 2）
         loop.childWorktreeSelfTest = config.childWorktreeSelfTest();   // 代码子任务在自己的 worktree 里可编译 / 测试自测（默认开）
         // ===== 2026-12-03（2.4.20）=====
         // 侧路（压缩摘要 / 标题 / 召回）遇限流：与主请求同一套退避，在预算内等；预算用尽才放弃且不计入熔断

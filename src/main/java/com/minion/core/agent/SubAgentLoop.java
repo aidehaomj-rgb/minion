@@ -40,7 +40,7 @@ public class SubAgentLoop {
     private volatile long deadlineAtMillis;
     /** 连续空转上限：只有思考（无正文无工具）或工具调用被截断，达到即以 output_limit 结束（AgentLoop 注入，默认 2） */
     public volatile int maxEmptyRounds=2;
-    /** 单次运行的 token 上限（agent.child.maxTokensPerRun，默认 0 = 不限制）：输入 + 输出 + 思考累计超过即按【budget】失败结束。
+    /** 单次运行的累计 token 上限（由 SessionManager 按 agent.child.maxTokensPerRun 设置，出厂 3000000；字段初值 0 = 不限制）：输入 + 输出 + 思考累计超过即按【budget】失败结束。
      *  兜住其它类型的空转（12 次 × 约 9 万 token 的续接一次就能烧上百万）；热修设计 §3.6 */
     public volatile long maxTokensPerRun=0;
     private long tokensThisRun;

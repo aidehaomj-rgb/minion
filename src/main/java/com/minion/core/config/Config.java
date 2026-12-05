@@ -296,11 +296,12 @@ public class Config {
     /** v2.4 §8.2 协调器模式（agent.coordinatorMode 默认 false）：system prompt 增补协调器分工段 */
     public boolean agentCoordinatorMode() { return Boolean.parseBoolean(get("agent.coordinatorMode", "false")); }
 
-    /** J 批：协调队列默认并行度（agent.childConcurrency 默认 4，夹 1..16）；运行期仍可用 child_capacity 覆盖 */
+    /** J 批：协调队列默认并行度（agent.childConcurrency，夹 1..16）；运行期仍可用 child_capacity 覆盖。
+     *  键缺失或写错时的回落值是 2（Win7 / 8GB 资源兜底）：写错的配置不能反而换来更高的并行度 */
     public int childConcurrency() {
         int n;
-        try { n = Integer.parseInt(get("agent.childConcurrency", "4").trim()); }
-        catch (NumberFormatException e) { n = 4; }
+        try { n = Integer.parseInt(get("agent.childConcurrency", "2").trim()); }
+        catch (NumberFormatException e) { n = 2; }
         return Math.max(1, Math.min(16, n));
     }
 
@@ -356,7 +357,7 @@ public class Config {
     /** 侧路请求（压缩摘要 / 标题 / 记忆召回）遇限流/过载时的等待预算，毫秒（sidequery.rateLimitBudgetMs，默认 180000；0 = 立即放弃） */
     public long sidequeryRateLimitBudgetMs() { return clampLong(get("sidequery.rateLimitBudgetMs", "180000"), 180000L, 0L, 30 * 60 * 1000L); }
 
-    /** 单个子任务本次运行的输入 + 输出 token 上限（agent.child.maxTokensPerRun，默认 0 = 不限制；热修设计 §3.6） */
+    /** 单个子任务本次运行的累计 token 上限（agent.child.maxTokensPerRun，每次模型请求的输入 token 也算；出厂 3000000，0 = 不限制；热修设计 §3.6） */
     public long childMaxTokensPerRun() { return clampLong(get("agent.child.maxTokensPerRun", "0"), 0L, 0L, Long.MAX_VALUE / 4); }
 
     /** 子 Agent 只读工具等主目录读锁的最长时间，毫秒（agent.child.readLockWaitMs，默认 2000；超时后不再等、直接读；≤0 = 一直等） */

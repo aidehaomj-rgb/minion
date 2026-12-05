@@ -68,11 +68,16 @@ public final class AgentRunBudget {
      *  子 Agent 数与手工重试数是准入上限，只由 tryStartChild / tryManualRetry 把关：拿到名额的那一个必须跑完，
      *  第 N+1 个才被拒绝。以前这两项也算“耗尽”，结果是上限 N 时第 N 个子 Agent 一开跑就被判预算耗尽，
      *  主 Agent 下一轮也跟着以 task_budget 整轮暂停（哪怕子 Agent 早已正常跑完）。 */
+    /** 文案里带上键名、上限与口径：模型和用户才知道该调哪个键、为什么到上限了 */
     public String exhaustedReason(){
         long elapsed=elapsedMillis();
-        if(maxWallMillis>0&&elapsed>=maxWallMillis)return "根任务运行时间达到上限 "+maxWallMillis+"ms";
-        if(maxTokens>0&&tokens.get()>=maxTokens)return "根任务累计 token 达到上限 "+maxTokens;
-        if(maxRequests>0&&requests.get()>=maxRequests)return "根任务模型请求数达到上限 "+maxRequests;
+        if(maxWallMillis>0&&elapsed>=maxWallMillis)
+            return "根任务运行时间达到上限 "+humanMillis(maxWallMillis)+"（agent.run.maxWallMillis="+maxWallMillis+"，从收到用户消息起算）";
+        if(maxTokens>0&&tokens.get()>=maxTokens)
+            return "根任务累计 token 达到上限 "+String.format("%,d",maxTokens)
+                    +"（agent.run.maxTokens="+maxTokens+"；每次模型请求的输入 token 也计入，主 Agent 与子 Agent 共用）";
+        if(maxRequests>0&&requests.get()>=maxRequests)
+            return "根任务模型请求数达到上限 "+maxRequests+"（agent.run.maxRequests="+maxRequests+"；主 Agent 与子 Agent 的请求都算）";
         return null;
     }
 
@@ -81,6 +86,25 @@ public final class AgentRunBudget {
     public long requests(){return requests.get();}
     public long children(){return children.get();}
     public long manualRetries(){return manualRetries.get();}
+    /** 准入上限本身（0 = 不限制）：拒绝文案要原样引用，模型才知道该调哪个键、调成多少 */
+    public long maxChildren(){return maxChildren;}
+    public long maxManualRetries(){return maxManualRetries;}
+
+    /** 毫秒写成人能读的时长：7200000 → "2 小时"，90000 → "1 分钟 30 秒"，500 → "500 毫秒" */
+    static String humanMillis(long millis){
+        if(millis<1000)return millis+" 毫秒";
+        if(millis<60_000)return millis/1000+" 秒";
+        StringBuilder sb=new StringBuilder();
+        appendUnit(sb,millis/3_600_000L,"小时");
+        appendUnit(sb,millis%3_600_000L/60_000L,"分钟");
+        appendUnit(sb,millis%60_000L/1000L,"秒");
+        return sb.toString();
+    }
+    private static void appendUnit(StringBuilder sb,long value,String unit){
+        if(value<=0)return;
+        if(sb.length()>0)sb.append(' ');
+        sb.append(value).append(' ').append(unit);
+    }
 
     public String describe(){
         return "tokens="+(maxTokens>0?tokens.get()+"/"+maxTokens:String.valueOf(tokens.get()))
