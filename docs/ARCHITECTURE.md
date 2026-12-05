@@ -7,7 +7,8 @@
 
 ```
 com.minion
-├── Boot                    自举启动器（shade 打包入口）：PRISM/控制台/JDK8 探测与重启，--relaunched 防循环
+├── Boot                    自举启动器（shade 打包入口）：PRISM/控制台/JDK8 探测与重启，--relaunched 防循环；重启时转发启动脚本的 JVM 选项并补资源兜底默认值
+├── CrashDiagnostics        崩溃可诊断性：stdout/stderr 落盘、未捕获异常写 logs/uncaught-*.log、堆转储目录；GUI 启动路径安装，CLI 不装
 ├── Main                    入口：装配配置/技能/可插拔工具/MCP/GUI，启动 JavaFX 主窗口（GUI 默认；CLI/SDK 经 Boot 分流为附加入口）
 ├── gui/                    JavaFX 界面：主窗口、侧栏、聊天渲染、输入、弹窗、确认、图标、会话管理、plugin/（工具页与配置弹窗）
 └── core/
@@ -25,7 +26,8 @@ com.minion
 
 ### com.minion（根）
 
-- `Boot`：shade 打包入口（自举启动器：PRISM/控制台/JDK8 探测与重启，--relaunched 防循环），直启或子进程调用 `Main` 进入正常装配
+- `Boot`：shade 打包入口（自举启动器：PRISM/控制台/JDK8 探测与重启，--relaunched 防循环），直启或子进程调用 `Main` 进入正常装配。从 jar 启动时经 `JdkResolver` 重启子进程：转发父进程的 `-X/-XX/-D/javaagent` 选项（唯一排除 `file.encoding`——隐藏控制台路径下它从来没生效过，应用一直按平台默认编码运行），再按 jar 同目录 `config.properties` 的 `boot.*` 补默认值（`boot.heap.minMB=512`、`boot.heap.maxMB=1536`、`boot.metaspace.maxMB=256`、`boot.oom.heapDump=true`、`boot.oom.exit=true`，0 = 不设；堆上限只压不抬）。这些键由 Boot 直接读，不走 `Config` / `FeatureFlags`。更新包只换 jar，兜底必须由 jar 自己给
+- `CrashDiagnostics`：`startGui` 里先安装再进 `Main`。`System.out/err` 经 tee 落到 `<jarDir>/logs/minion-stdout.log`、`minion-stderr.log`（UTF-8，单份 20MB 滚动留 2 份；默认文件名被别的进程占用时带 pid），未捕获异常写 `logs/uncaught-<时间>.log`（留 20 份），日志目录可用 `-Dminion.log.dir` 指定；`-Dminion.crashtest=oom|uncaught` 是自测开关。注意它与 `DiagnosticLog` 的 `.minion/logs/minion.log` 是两处日志
 - `Main`：程序入口。装配 Config / WorkspaceManager / ModelManager / SkillManager（技能扫描）/ McpManager（MCP，惰性连接）/ ChromeLauncher+CdpClient+BrowserSession（浏览器，`browser.path` 未配置则不创建，CDP 工具不加载）/ GuiConfirmUi，构造 `SessionManager` 后 `MinionApp.start` 启动 JavaFX。退出钩子统一收口：manager.shutdown（会话+LLM+MCP 子进程）→ chrome.stop。`Config.jarDir()` 为 jar 所在目录（配置文件与会话目录基准）。
 
 ### gui/
@@ -205,9 +207,25 @@ com.minion
 - 子 Agent 转录使用 `<id>.jsonl + <id>.json` 快照；大正文外置 blob，恢复流式读快照和事件尾部，半行、seq 缺口、未知版本或哈希不符会隔离备份并停止自动恢复。已持久化的消息被原地修改、或事件日志归档之后，下一次保存会重写整份快照；外置 blob 按内容 SHA-256 命名，事件和快照引用同一个文件。恢复时按恢复出来的内容登记指纹，之后的原地修改才比得出来；没有事件日志的记录，事件序号接着快照走。写租约 `<id>.transcript.owner.json`：过期后可被接管，同一台机器上原写入进程已退出的立即接管（查不清的一律不接管）。
 - 工具参数校验（2026-12-05）：纯参数校验失败一律 `ToolResult.errorWithoutSideEffects`，不能从工具里抛异常——task 这类“有副作用的工具”抛异常或返回 `ToolResult.error`，步骤会被记成“结果不确定”，要人工 `verify_step` 才能解除。历史参数压缩占位（`_minion_compacted` / `_do_not_copy` 标记键，按“键是否存在”识别）由执行闸门统一拒绝，任何工具都不执行；数值 / 布尔 / 文本取值用 `ToolArguments`。
 - 同一 `team + worker` 持有持久 Session、AgentLoop、LlmClient 和 ToolRegistry；每条消息继续同一上下文，模型变化只重建目标成员。
-- `AgentRunBudget` 由根任务持有并传给 DAG/team 子 Agent，累计 token、模型请求、子 Agent、墙钟和手工重试；0 表示不限制。墙钟 / token / 模型请求数达到上限时整轮进入 `paused_budget`；子 Agent 数和手工重试数是准入上限，只拒绝新的派发或重试，已拿到名额的执行照常跑完。
+- `AgentRunBudget` 由根任务持有并传给 DAG/team 子 Agent，累计 token、模型请求、子 Agent、墙钟和手工重试；0 表示不限制。墙钟 / token / 模型请求数达到上限时整轮进入 `paused_budget`；子 Agent 数和手工重试数是准入上限，只拒绝新的派发或重试，已拿到名额的执行照常跑完。随包默认值（2026-12-05，8GB 内网机器的兜底）：`agent.childConcurrency=2`（同时运行的子 Agent 数，也是运行期 `AgentControl child_capacity` 的上限）、`agent.child.maxTokensPerRun=3000000`、`agent.run.maxChildren=24`、`maxTokens=30000000`、`maxWallMillis=7200000`、`maxRequests=400`、`maxManualRetries=6`。token 是累计口径（每次请求的输入也算，主 Agent 与全部子 Agent 共用）；墙钟从收到用户消息起算，含等用户确认的时间；各项每来一条新用户消息重新计数。`ResourceGuardDefaultsTest` 钉住这些值与它们之间的数量关系。
 - `ModelRequestAdmission` 只保证进程内同端点公平准入；等待超时返回可重试限流失败，不再超时后直接发请求。
 - 上述隔离仍是协作式资源边界，不是 OS 沙箱；多个 Minion 进程之间也没有共享限流。
+
+## Win7 内网适配（2026-12-05 / 12-06）
+
+开发文档：`superpowers/plans/2026-12-05-Win7内网适配与缺陷修复开发文档.md`；逐项记录：`superpowers/specs/2026-12-06-Win7内网适配与缺陷修复轮-record.md`。
+
+- **崩溃可诊断性**：见 §2 `Boot` / `CrashDiagnostics`。启动脚本（`offline-package/启动Minion.cmd`、`排障启动-显示控制台.cmd`）与 `boot.*` 默认值是同一组数；`tools/win7-updater/Smoke-Intranet.cmd` 是内网冒烟入口。
+- **资源兜底默认值**：见上一节 `AgentRunBudget`。`Config.childConcurrency()` 对写错 / 缺键的回落值也是 2。
+- **交付文件扩展名只有一处**：`core/agent/DeliverableFormats`（紧凑写法一份，展开 24 种，含 OFD / 书生 GD）。`AgentLoop.userFacingDelivery`、`GeneratedArtifactCollector`（回执正则与 stdout 兜底）、`WorkspaceFilesPane.isDeliverable` 都引用它；不要再建第四份列表。
+- **回复里的裸路径**：`core/agent/BarePaths` 纯字符串识别、零 IO（Windows 绝对路径、`file:///`、带分隔符且以交付扩展名结尾的相对路径、引号包起来的路径；不认 URL / 域名 / 时间 / 代码块）。`MarkdownRenderer` 在“路径:行号”切剩的空隙里找并链接化，`GeneratedArtifactCollector.references` 复用同一识别登记成果；存在性校验留给点击时的 `LocalFileLinks`。
+- **文件链接菜单**：`gui/artifact/LocalFileLinks`——目录能打开文件夹、能定位；文件多了“用其他程序打开…”（选一个程序，以该文件为参数启动）；可执行 / 脚本文件的菜单把能做的放到最前面，末尾保留禁用的说明项，不从聊天链接自动运行。
+- **回复大纲**：`gui/chat/ReplyOutline` + `ReplyCard` 头部的“大纲”按钮。只对已定稿并切成排版视图的回复生成，标题少于 3 个不出。
+- **无界面模式（`core/cli`）的请求级观测**：`AgentUi.onModelRequest / onChildModelRequest / onToolBatch` 是默认空实现的记录回调，`HeadlessUi` 把它们写成 stream-json 的 `request` / `tool_batch` / `child` / `compaction` / `retry` 事件（带 `ts`）。子 Agent 的请求观测**不能**走 `onChildEvent`：`SessionController` 用 `EventList.Kind.valueOf` 解析事件类型，新类型会抛异常。`ModelRequestObservation` / `ToolBatchObservation` 只含计数与耗时，不含正文、参数、地址或凭据。
+- **无界面模式取哪个模型**：`core/config/HeadlessModelConfig`——`--model` 命中 `model.json` → `config.properties` 有非空 `model.key` → `model.json` 的默认模型 → `config.properties`；`--config model.*` 叠加其上。`ModelManager.loadReadOnly` 只读（不生成、不备份、不迁移、不写盘）。`HeadlessRunner` 与界面读同一份模型能力档案（工作区 `.minion/model-capabilities`），这是只读工具批量试用的前提。
+- **`--config key=value`**：`core/config/ConfigOverrides` → `Config.setTransient`（只驻留内存）。不能走 `Config.set`，它会写回 jar 同目录的 `config.properties`。
+- **诊断行**：`DiagnosticLog.mirrorToStderr(true)` 在 `-p` 模式下把诊断行写到 stderr（原先无界面模式全部丢弃）；`HeadlessUi` 的警告 / 错误也打到 stderr。SDK 双向模式保持安静。
+- **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 12 条）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
 
 ## 附：v2.4 复刻新增包（切片 26-40）
 
@@ -217,7 +235,8 @@ core/
 │   └── permission/        PermissionEngine/RuleStore/PermissionContext（13 步裁决）+ RuleWriter（§10.3 作用域落盘）
 ├── plugins/               §7.2 离线插件：PluginManifest/PluginMarketplace（本地市场）/PluginInstaller（版本缓存+回退）/PluginLoader（装载+信任门控）
 ├── notify/                §10.8 通知：Notifier（Notification hook 先行→tray/sound/disabled）
-├── cli/                   §11.1/§12.2：MinionCli/HeadlessRunner/StreamJsonProtocol + SdkFrameIo/SdkDuplex/SdkHostBridge（双向 NDJSON）/SdkControlHandlers（二期十请求）
+├── cli/                   §11.1/§12.2：MinionCli/HeadlessRunner/StreamJsonProtocol + SdkFrameIo/SdkDuplex/SdkHostBridge（双向 NDJSON）/SdkControlHandlers（二期十请求）；--config 临时覆盖、请求级观测事件见「Win7 内网适配」
+├── eval/                  EvalCli（--run 跑真实模型 / --probe 能力探测 / --baseline 基线对比）、EvalCase/EvalTrace/EvalEngine；套件在仓库 evals/
 ├── ui/
 │   ├── outputstyles/      §10.5 输出样式（built-in<user<project）
 │   ├── statusline/        §10.4 自定义 statusLine（§10.9 信任+首行+超时）
