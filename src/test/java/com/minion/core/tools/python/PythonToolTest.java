@@ -70,4 +70,20 @@ public class PythonToolTest {
         JsonObject run=new JsonObject();run.addProperty("action","run_code");run.addProperty("code","print('中文-ok')");
         ToolResult result=tool.execute(run);assertTrue(result.output,result.ok);assertTrue(result.output.contains("中文-ok"));
     }
+
+    @Test public void nonInteractiveRunCodeIsHighRiskByDefault(){
+        JsonObject run=new JsonObject();run.addProperty("action","run_code");run.addProperty("code","from pathlib import Path; Path('x').write_text('x')");
+        boolean highRisk=com.minion.core.tools.confirm.ConfirmGate.nonInteractive(
+                ()->new PythonTool(null,null).isHighRisk(run));
+        assertTrue("后台任意run_code默认必须走拒绝，不能靠危险子串白名单放行",highRisk);
+    }
+
+    @Test public void nonInteractiveRunCodeOptInStillKeepsInteractiveAndDangerousChecks(){
+        JsonObject run=new JsonObject();run.addProperty("action","run_code");run.addProperty("code","print('analysis')");
+        PythonTool optIn=new PythonTool(null,null,true);
+        assertFalse("显式opt-in后才恢复非交互分析通道",com.minion.core.tools.confirm.ConfirmGate.nonInteractive(()->optIn.isHighRisk(run)));
+        assertTrue("交互执行仍必须确认",optIn.isHighRisk(run));
+        JsonObject dangerous=run.deepCopy();dangerous.addProperty("code","import subprocess; subprocess.run(['x'])");
+        assertTrue("危险子串在非交互opt-in下仍拒绝",com.minion.core.tools.confirm.ConfirmGate.nonInteractive(()->optIn.isHighRisk(dangerous)));
+    }
 }

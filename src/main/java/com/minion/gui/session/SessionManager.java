@@ -872,7 +872,7 @@ public class SessionManager {
         registry.register(new com.minion.core.tools.dev.ArtifactVerificationTool(workspace,()->
                 plugins!=null&&plugins.browserPlugin().enabled()&&plugins.browserPlugin().canEnable()
                         ?plugins.browserManager().session():null));
-        registry.register(new PythonTool(workspace, python));
+        registry.register(new PythonTool(workspace, python, config.agentChildPythonRunCode()));
         registry.register(new ExcelTool(workspace, python, checkpoints));
         registry.register(new SqliteTool(workspace, python));
         registry.register(new DatabaseTool(workspace, python, checkpoints, secretStore));

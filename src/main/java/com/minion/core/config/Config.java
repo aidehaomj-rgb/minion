@@ -363,6 +363,8 @@ public class Config {
 
     /** 单个子任务本次运行的累计 token 上限（agent.child.maxTokensPerRun，每次模型请求的输入 token 也算；出厂 3000000，0 = 不限制；热修设计 §3.6） */
     public long childMaxTokensPerRun() { return clampLong(get("agent.child.maxTokensPerRun", "0"), 0L, 0L, Long.MAX_VALUE / 4); }
+    /** 非交互子Agent的任意run_code默认拒绝；true=明确恢复旧的分析通道，仍有危险子串检查。 */
+    public boolean agentChildPythonRunCode(){return Boolean.parseBoolean(get("agent.child.pythonRunCode","false"));}
 
     /** 子 Agent 只读工具等主目录读锁的最长时间，毫秒（agent.child.readLockWaitMs，默认 2000；超时后不再等、直接读；≤0 = 一直等） */
     public long childReadLockWaitMs() { return clampLong(get("agent.child.readLockWaitMs", "2000"), 2000L, 0L, 600000L); }

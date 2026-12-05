@@ -20,8 +20,12 @@ import java.util.Locale;
 public class PythonTool implements Tool {
     private final Workspace workspace;
     private final PythonRuntime runtime;
+    private final boolean allowNonInteractiveRunCode;
 
-    public PythonTool(Workspace workspace, PythonRuntime runtime) { this.workspace = workspace; this.runtime = runtime; }
+    public PythonTool(Workspace workspace, PythonRuntime runtime) { this(workspace,runtime,false); }
+    public PythonTool(Workspace workspace, PythonRuntime runtime,boolean allowNonInteractiveRunCode) {
+        this.workspace=workspace;this.runtime=runtime;this.allowNonInteractiveRunCode=allowNonInteractiveRunCode;
+    }
     @Override public String name() { return "Python"; }
     @Override public String description() { return "调用本机 Python/Anaconda：status 检查环境，run_code 执行代码，run_file 执行工作区脚本；适合 pandas、数据分析、构建与自动化"; }
     @Override public JsonObject schema() {
@@ -31,8 +35,9 @@ public class PythonTool implements Tool {
     @Override public boolean isHighRisk(JsonObject args) {
         String action = str(args, "action").toLowerCase(Locale.ROOT);
         if ("run_file".equals(action)) return true;
-        if ("run_code".equals(action) && !com.minion.core.tools.confirm.ConfirmGate.isNonInteractive())
-            return true;   // 交互执行：run_code 是任意代码，一律确认（以前只认 8 个子串，open(..,'w')、os.system、pathlib 都放行）
+        if ("run_code".equals(action)
+                && (!com.minion.core.tools.confirm.ConfirmGate.isNonInteractive()||!allowNonInteractiveRunCode))
+            return true;
         String code = str(args, "code").toLowerCase(Locale.ROOT);
         return code.contains("os.remove") || code.contains("os.unlink") || code.contains("shutil.rmtree")
                 || code.contains("subprocess") || code.contains("winreg") || code.contains("requests.")

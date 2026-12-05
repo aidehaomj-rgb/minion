@@ -33,6 +33,7 @@ public class ResourceGuardDefaultsTest {
         assertEquals("2 小时", 7_200_000L, c.runBudgetMaxWallMillis());
         assertEquals(400L, c.runBudgetMaxRequests());
         assertEquals(6L, c.runBudgetMaxManualRetries());
+        assertFalse("后台任意Python默认拒绝",c.agentChildPythonRunCode());
     }
 
     @Test public void anInstallCanStillLiftOrTightenEveryLimit() throws Exception {
