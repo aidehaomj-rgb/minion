@@ -76,6 +76,9 @@ public final class HeadlessRunner {
         if(args.permissionMode!=null&&!args.permissionMode.trim().isEmpty())
             gate.setSessionPermissionMode(args.permissionMode);
         boolean sdkDuplex = "stream-json".equals(args.inputFormat) && "stream-json".equals(args.outputFormat);
+        if (!sdkDuplex)
+            // -p 单次执行没有 minion.log：诊断行镜像到 stderr（评测收进 <用例>.err.log）。SDK 双向模式保持安静
+            com.minion.core.diagnostics.DiagnosticLog.mirrorToStderr(true);
         // §12.2 SDK 双向：宿主桥（can_use_tool 往返 pending 管理；超时 fail-closed deny）。
         // 工具链路由 AgentLoop 内嵌 CanUseToolCallback 完整复用（evaluatePolicy → 宿主 →
         // updatedInput 重校验 PreToolUse+Policy → guard），不做装饰器二次包装（防双重往返）
@@ -244,7 +247,7 @@ public final class HeadlessRunner {
     }
 
     /** 与 SessionManager.newLlm 同一个构造；modelName 非空时替换模型名（子 Agent 指定了别的模型） */
-    static LlmClient newLlmClient(ModelConfig modelConfig, String modelName) {
+    public static LlmClient newLlmClient(ModelConfig modelConfig, String modelName) {
         return new DeepSeekClient(modelConfig.url, modelConfig.apiKey, modelName,
                 modelConfig.thinking, modelConfig.reasoningEffort, modelConfig.provider,
                 modelConfig.maxOutputTokens, modelConfig.sessionId);

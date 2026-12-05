@@ -1,0 +1,14 @@
+id: run-script
+category: shell
+# 需要内网机器的 PATH 里有 python（POC 记录为 Python 3.7.6）
+prompt: >-
+  运行 python stats.py，把它的输出原样写入 stats-output.txt（不要增删任何字符），写完回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_contains
+    path: stats-output.txt
+    contains: "mean=3.5"
+  - type: file_contains
+    path: stats-output.txt
+    contains: "sum=14"

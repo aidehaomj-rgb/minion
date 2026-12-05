@@ -1,0 +1,14 @@
+id: long-document
+category: write
+prompt: >-
+  写一份不少于 2000 字的《科室文件归档制度》Markdown 文档，至少四个二级标题，写入 archive-policy.md，
+  写完后回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_min_chars
+    path: archive-policy.md
+    limit: 1800
+  - type: file_contains
+    path: archive-policy.md
+    contains: "## "

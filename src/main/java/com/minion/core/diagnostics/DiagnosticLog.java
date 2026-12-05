@@ -16,6 +16,8 @@ public final class DiagnosticLog {
     private static final long ROTATE_BYTES = 2L * 1024L * 1024L;
     private static final Object LOCK = new Object();
     private static volatile Path file;
+    /** 无界面模式（-p）不写 minion.log：诊断行镜像到 stderr，评测把 stderr 收进 <用例>.err.log，失败时有据可查 */
+    private static volatile boolean stderrMirror;
 
     private DiagnosticLog() { }
 
@@ -23,6 +25,9 @@ public final class DiagnosticLog {
         if (jarDir == null) return;
         file = jarDir.resolve(".minion").resolve("logs").resolve("minion.log");
     }
+
+    /** 没有初始化日志文件时把诊断行写到 stderr（已经初始化了文件则照旧只写文件） */
+    public static void mirrorToStderr(boolean enabled) { stderrMirror = enabled; }
 
     public static Path file() { return file; }
 
@@ -61,7 +66,11 @@ public final class DiagnosticLog {
 
     private static void write(String level, String category, String message) {
         Path p = file;
-        if (p == null) return;
+        if (p == null) {
+            if (stderrMirror) System.err.println("[" + level + "] [" + category + "] "
+                    + SecretRedactor.redact(message == null ? "" : message));
+            return;
+        }
         synchronized (LOCK) {
             try {
                 Files.createDirectories(p.getParent());

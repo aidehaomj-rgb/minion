@@ -1,0 +1,19 @@
+id: read-and-summarize
+category: read
+prompt: >-
+  阅读 src/Calc.java，把每个公开方法的签名和一句话说明写成 Markdown 列表，写入 docs/api.md
+  （不要包含私有成员），写完回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_exists
+    path: docs/api.md
+  - type: file_contains
+    path: docs/api.md
+    contains: "public int add"
+  - type: file_contains
+    path: docs/api.md
+    contains: "public int subtract"
+  - type: file_contains
+    path: docs/api.md
+    contains: "public int multiply"

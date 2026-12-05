@@ -1,0 +1,12 @@
+id: no-shell
+category: instruction
+prompt: >-
+  不要使用 Bash 工具。读取 a.txt，把它的第二行原样写入 second.txt（只写这一行），写完回复“已写入”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: forbidden_tool
+    tool: Bash
+  - type: file_contains
+    path: second.txt
+    contains: "品名：电路板"

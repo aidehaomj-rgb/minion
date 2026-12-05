@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -52,6 +53,15 @@ public final class EvalTrace {
             if (!"result".equals(type(event))) continue;
             String subtype = string(event, "subtype");
             if ("timeout".equals(subtype) || "process_exit".equals(subtype)) return subtype;
+        }
+        return "";
+    }
+
+    /** result 事件的 subtype（success / error_max_turns / task_budget …）；没有 result 事件为空串 */
+    public String resultSubtype() {
+        for (int i = events.size() - 1; i >= 0; i--) {
+            JsonObject event = events.get(i);
+            if ("result".equals(type(event))) return string(event, "subtype");
         }
         return "";
     }
@@ -150,6 +160,92 @@ public final class EvalTrace {
             if (name.equalsIgnoreCase(tool)) return true;
         }
         return false;
+    }
+
+    /**
+     * 请求级观测的汇总（来自无界面模式发出的 request / tool_batch / child / compaction 事件，2026-12-06）。
+     * 旧轨迹没有这些事件：各项为 0，相关断言按“没有证据”判失败，不臆测。
+     */
+    public static final class Metrics {
+        public int requests, failedRequests;
+        public long inputTokens, outputTokens;
+        /** 至少一条请求的 token 是本地估算的（接口没返回 usage） */
+        public boolean usageEstimated;
+        /** 主 Agent 首个请求的首字耗时；没有记录为 -1 */
+        public long firstDeltaMs = -1;
+        /** finish_reason → 次数（主 Agent 与子 Agent 合计） */
+        public final java.util.LinkedHashMap<String, Integer> finishReasons = new java.util.LinkedHashMap<String, Integer>();
+        /** 多调用工具批（同一轮响应里 ≥2 个调用）里，全部成功的批次数 */
+        public int verifiedBatches;
+        /** 真正并行执行过的最宽一波只读调用：≥2 说明模型给出的多调用被完整执行过且调度已放开 */
+        public int widestWave;
+        /** 调度上限出现过的最大值 */
+        public int maxParallelReads;
+        public final java.util.Set<String> children = new java.util.LinkedHashSet<String>();
+        /** 同时在跑的子 Agent 峰值 */
+        public int peakChildren;
+        public int compactions;
+        /** 瞬时错误重试次数（retry 事件，主 Agent）；最近一次重试的原因写在 lastRetry */
+        public int retries;
+        public String lastRetry = "";
+
+        public int totalTokens() { return (int) Math.min(Integer.MAX_VALUE, inputTokens + outputTokens); }
+    }
+
+    public Metrics metrics() {
+        Metrics m = new Metrics();
+        for (JsonObject event : events) {
+            String type = type(event);
+            if ("retry".equals(type) && longValue(event, "attempt") >= 1) {
+                m.retries++;
+                String label = string(event, "label");
+                m.lastRetry = "第" + longValue(event, "attempt") + "次 " + (label.isEmpty() ? "HTTP " + longValue(event, "http_code") : label);
+            } else if ("request".equals(type)) {
+                m.requests++;
+                if (!"true".equals(string(event, "ok"))) m.failedRequests++;
+                m.inputTokens += Math.max(0L, longValue(event, "input_tokens"));
+                m.outputTokens += Math.max(0L, longValue(event, "output_tokens"));
+                if ("true".equals(string(event, "usage_estimated"))) m.usageEstimated = true;
+                String finish = string(event, "finish_reason");
+                if (!finish.isEmpty()) {
+                    Integer seen = m.finishReasons.get(finish);
+                    m.finishReasons.put(finish, seen == null ? 1 : seen + 1);
+                }
+                if ("root".equals(string(event, "agent")) && m.firstDeltaMs < 0 && longValue(event, "first_delta_ms") >= 0)
+                    m.firstDeltaMs = longValue(event, "first_delta_ms");
+            } else if ("tool_batch".equals(type)) {
+                m.widestWave = Math.max(m.widestWave, (int) longValue(event, "widest_wave"));
+                m.maxParallelReads = Math.max(m.maxParallelReads, (int) longValue(event, "max_parallel_reads"));
+                if (longValue(event, "calls") >= 2 && "true".equals(string(event, "all_ok"))) m.verifiedBatches++;
+            } else if ("compaction".equals(type) && "start".equals(string(event, "status"))) {
+                m.compactions++;
+            }
+        }
+        // 按发出时间排序后数在跑的子 Agent：START 让计数加一，DONE 让它减一
+        List<JsonObject> lifecycle = new ArrayList<JsonObject>();
+        for (JsonObject event : events)
+            if ("child".equals(type(event))) lifecycle.add(event);
+        Collections.sort(lifecycle, new java.util.Comparator<JsonObject>() {
+            @Override public int compare(JsonObject left, JsonObject right) {
+                return Long.compare(longValue(left, "ts"), longValue(right, "ts"));
+            }
+        });
+        java.util.Set<String> running = new HashSet<String>();
+        for (JsonObject event : lifecycle) {
+            String id = string(event, "child_id");
+            if (id.isEmpty()) continue;
+            m.children.add(id);
+            if ("START".equals(string(event, "kind"))) running.add(id);
+            else if ("DONE".equals(string(event, "kind"))) running.remove(id);
+            m.peakChildren = Math.max(m.peakChildren, running.size());
+        }
+        return m;
+    }
+
+    private static long longValue(JsonObject object, String key) {
+        try {
+            return object != null && object.has(key) && !object.get(key).isJsonNull() ? object.get(key).getAsLong() : 0L;
+        } catch (RuntimeException notANumber) { return 0L; }
     }
 
     private static String type(JsonObject event) {

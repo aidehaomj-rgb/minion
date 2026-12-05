@@ -19,8 +19,9 @@ import java.io.PrintStream;
  * <li>{@code control_request}：Minion→宿主控制请求（如 can_use_tool）
  * <li>{@code control_response}：对宿主 control_request 的成功/失败响应
  * <li>{@code result}：success 或 error_*（§2.4 终止原因枚举）
- * <li>{@code request} / {@code tool_batch} / {@code child} / {@code compaction}：请求级观测（2026-12-06，Win7 内网适配 T3），
- *     只做记录、不影响任何判定，带发出时间 {@code ts}，供冒烟与评测核对 finish_reason、耗时、token 与并行情况
+ * <li>{@code request} / {@code tool_batch} / {@code child} / {@code compaction} / {@code retry}：请求级观测
+ *     （2026-12-06，Win7 内网适配 T3），只做记录、不影响任何判定，带发出时间 {@code ts}，
+ *     供冒烟与评测核对 finish_reason、耗时、token、重试与并行情况
  * </ul>
  * 每条消息均附 {@code protocolVersion}（当前 1）。
  */
@@ -217,6 +218,19 @@ public final class StreamJsonProtocol {
         o.addProperty("status", started ? "start" : "end");
         o.addProperty("ts", System.currentTimeMillis());
         emit("compaction", o);
+    }
+
+    /** 瞬时错误重试（attempt ≥ 1：第 N 次重试，带最近一次失败的 HTTP 码或网络标签）。
+     *  请求要重试完才会有 request 事件；内网模型限流 / 超时时，这里是唯一能看出“卡在哪”的事件 */
+    public void retry(String sessionId, int attempt, int httpCode, String label, String detail) {
+        JsonObject o = new JsonObject();
+        o.addProperty("session_id", sessionId);
+        o.addProperty("attempt", attempt);
+        o.addProperty("http_code", httpCode);
+        if (label != null) o.addProperty("label", label);
+        if (detail != null) o.addProperty("detail", detail.length() > 500 ? detail.substring(0, 500) : detail);
+        o.addProperty("ts", System.currentTimeMillis());
+        emit("retry", o);
     }
 
     /** result 终结消息 */

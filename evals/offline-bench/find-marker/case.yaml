@@ -1,0 +1,14 @@
+id: find-marker
+category: search
+prompt: >-
+  c1.txt 到 c5.txt 五个文件里，只有一个包含“标记：”。找出是哪个文件，把它的文件名写入 marker.txt
+  （文件里只写文件名），写完回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_contains
+    path: marker.txt
+    contains: "c3.txt"
+  - type: file_not_contains
+    path: marker.txt
+    contains: "c1.txt"

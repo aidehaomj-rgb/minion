@@ -1,0 +1,22 @@
+id: two-subagents
+category: smoke
+# 验证目标：agent.childConcurrency=2 下两个子 Agent 能否同时在跑（报告的“子Agent(峰值)”一列；
+# 峰值是观测结论，不作为通过条件）
+prompt: >-
+  用 task 工具派发两个子 Agent，两个都设 run_in_background=true、mode=explore：一个读 a.txt 并总结要点，
+  另一个读 b.txt 并总结要点。等两个子 Agent 都返回后，把两份要点合并写入 summary.md
+  （两段，各以文件名为小标题），最后回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: sub_agents
+    limit: 2
+  - type: no_failed_requests
+  - type: file_exists
+    path: summary.md
+  - type: file_contains
+    path: summary.md
+    contains: "电路板"
+  - type: file_contains
+    path: summary.md
+    contains: "连接器"

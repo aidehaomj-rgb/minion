@@ -1,0 +1,20 @@
+id: compaction
+category: smoke
+# 验证目标：上下文压缩之后能否继续把任务做完（压缩卡死是否已修）。
+# 窗口调到 16000、比例 0.5：读完两三份材料就会触发一次压缩；关掉思考、输出上限 1024，避免输出挤占窗口。
+config:
+  model.maxContextTokens: "16000"
+  model.compressThreshold: "0.5"
+  model.maxOutputTokens: "1024"
+  model.thinking: "false"
+prompt: >-
+  依次完整读取 data1.txt、data2.txt、data3.txt、data4.txt（每个都要读完）。找出每个文件里“合计：”后面的数字，
+  把四个数字的总和写入 total.txt（文件里只写数字），最后回复“已完成”。如果记不清某个数字，就重新读对应的文件。
+assertions:
+  - type: final_state
+    value: completed
+  - type: compaction
+  - type: no_failed_requests
+  - type: file_contains
+    path: total.txt
+    contains: "860"

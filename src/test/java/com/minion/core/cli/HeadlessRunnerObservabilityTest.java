@@ -104,9 +104,23 @@ public class HeadlessRunnerObservabilityTest {
     }
 
     /** 跑一遍脚本化会话，返回解析后的 stream-json 事件；seedProfile = 预先放一份“工具协议可用”的模型能力档案 */
-    private List<JsonObject> run(boolean seedProfile) throws Exception {
+    @Test public void transientRetriesAreRecordedWithTheirCause() throws Exception {
+        List<JsonObject> retries = eventsOf(run(false, 1), "retry", null);
+        assertFalse("第一次请求 500 之后应有重试进度事件", retries.isEmpty());
+        JsonObject first = retries.get(0);
+        assertEquals(1, first.get("attempt").getAsInt());
+        assertEquals(500, first.get("http_code").getAsInt());
+        assertTrue(first.get("ts").getAsLong() > 0);
+    }
+
+    private List<JsonObject> run(boolean seedProfile) throws Exception { return run(seedProfile, 0); }
+
+    /** failFirst > 0：最先的几次请求返回 HTTP 500，用来验证重试进度事件 */
+    private List<JsonObject> run(boolean seedProfile, int failFirst) throws Exception {
         MockWebServer server = new MockWebServer();
-        server.setDispatcher(new ScriptedModel());
+        ScriptedModel model = new ScriptedModel();
+        model.failFirst = failFirst;
+        server.setDispatcher(model);
         server.start();
         Path home = tmp.newFolder("home").toPath();
         Path work = tmp.newFolder("work").toPath();
@@ -171,8 +185,13 @@ public class HeadlessRunnerObservabilityTest {
     /** 按脚本回答：对话里带 ROOT-PROMPT 的是主 Agent，否则是子 Agent；步数 = 历史里 assistant 消息的条数 */
     private static final class ScriptedModel extends Dispatcher {
         private int ids;
+        private int failFirst;
 
         @Override public MockResponse dispatch(RecordedRequest request) {
+            if (failFirst > 0) {
+                failFirst--;
+                return new MockResponse().setResponseCode(500);
+            }
             JsonObject body = JsonParser.parseString(request.getBody().readUtf8()).getAsJsonObject();
             boolean root = false;
             int assistantTurns = 0;

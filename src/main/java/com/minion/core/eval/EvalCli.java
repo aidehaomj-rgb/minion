@@ -3,13 +3,25 @@ package com.minion.core.eval;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.minion.core.agent.ModelProbe;
+import com.minion.core.cli.HeadlessRunner;
+import com.minion.core.config.Config;
+import com.minion.core.config.ConfigOverrides;
+import com.minion.core.config.HeadlessModelConfig;
+import com.minion.core.config.ModelConfig;
+import com.minion.core.llm.ModelCapabilityProfile;
+import com.minion.core.llm.ModelCapabilityStore;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -18,8 +30,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 
-/** CLI: minion eval --suite <dir> --trace-a <dir> --trace-b <dir> --out <dir>. */
+/**
+ * CLI: minion eval --suite &lt;case 目录或包内套件名&gt; [--trace-a &lt;轨迹&gt;] [--trace-b &lt;轨迹&gt;]
+ * [--out &lt;目录&gt;] [--run] [--probe] [--config key=value] [--baseline results.json]。
+ *
+ * <p>不跑真实模型时只评估录制轨迹。{@code --run} 逐个用例起子进程跑真实模型（fixture 的拷贝目录里），
+ * 每条记录请求数、finish_reason、token、耗时、工具批的执行方式、子 Agent 并行峰值、压缩次数
+ * （来自无界面模式的请求级观测），再按可机器判定的断言给结论；{@code --baseline} 拿上一次的 results.json
+ * 算成功率 / 耗时 / token 的差值，列出回归与修复（2026-12-06，Win7 内网适配 T3 / T6）。
+ */
 public final class EvalCli {
+
+    /** 随包的套件（jar 内 evals/&lt;名字&gt;）：--suite 直接写名字即可，内网机上不必另找用例目录 */
+    static final String[] BUNDLED_SUITES = {"intranet-smoke", "offline-bench"};
 
     private EvalCli() { }
 
@@ -30,38 +53,108 @@ public final class EvalCli {
                 System.out.println(usage());
                 return 0;
             }
-            List<Path> cases = findCases(options.suite);
-            if (cases.isEmpty()) throw new IllegalArgumentException("suite 中没有 case.yaml: " + options.suite);
-            RunOutput runOutput=options.run?runSuite(cases,options):null;
-            if(runOutput!=null)options.traceA=runOutput.traces;
-            List<Row> rows = new ArrayList<Row>();
-            for (Path file : cases) {
-                EvalCase evalCase = EvalCase.load(file);
-                Path traceA = findTrace(options.traceA, evalCase.id, cases.size());
-                Path traceB = options.traceB == null ? null : findTrace(options.traceB, evalCase.id, cases.size());
-                Path runFixture=runOutput!=null&&runOutput.fixtures.containsKey(evalCase.id)
-                        ?runOutput.fixtures.get(evalCase.id):evalCase.fixtureRoot();
-                EvalEngine.Result a = EvalEngine.evaluate(evalCase, EvalTrace.load(traceA),runFixture);
-                EvalEngine.Result b = traceB == null ? null
-                        : EvalEngine.evaluate(evalCase, EvalTrace.load(traceB),evalCase.fixtureRoot());
-                rows.add(new Row(evalCase, a, b, traceA, traceB));
+            options.suiteName = options.suite;
+            options.suite = resolveSuite(options.suite);
+            try {
+                return evaluate(options);
+            } finally {
+                // 从 jar 里解压出来的临时套件用完即删；用户给的目录和类路径里的目录不动
+                if (options.suite.getFileName() != null
+                        && options.suite.getFileName().toString().startsWith("minion-eval-"))
+                    try { deleteTree(options.suite); } catch (IOException ignored) { }
             }
-            Files.createDirectories(options.out);
-            Files.write(options.out.resolve("summary.md"), summary(rows).getBytes(StandardCharsets.UTF_8));
-            Files.write(options.out.resolve("results.json"), json(rows).getBytes(StandardCharsets.UTF_8));
-            System.out.println("Eval report: " + options.out.resolve("summary.md"));
-            for (Row row : rows) {
-                EvalEngine.Result current = row.b == null ? row.a : row.b;
-                if (!current.passed()) return 1;
-            }
-            return 0;
         } catch (Exception e) {
             System.err.println("eval failed: " + e.getMessage());
             return 1;
         }
     }
 
-    private static List<Path> findCases(Path suite) throws IOException {
+    private static int evaluate(Options options) throws Exception {
+        List<Path> cases = findCases(options.suite);
+        if (cases.isEmpty()) throw new IllegalArgumentException("suite 中没有 case.yaml: " + options.suite);
+        Path jarDir = jarDir();
+        JsonObject probe = options.run && options.probe ? probeCapabilities(jarDir, options) : null;
+        RunOutput runOutput=options.run?runSuite(cases,options,jarDir,probe):null;
+        if(runOutput!=null)options.traceA=runOutput.traces;
+        Map<String,JsonObject> baseline=options.baseline==null
+                ?Collections.<String,JsonObject>emptyMap():loadBaseline(options.baseline);
+        List<Row> rows = new ArrayList<Row>();
+        for (Path file : cases) {
+            EvalCase evalCase = EvalCase.load(file);
+            Path traceA = findTrace(options.traceA, evalCase.id, cases.size());
+            Path traceB = options.traceB == null ? null : findTrace(options.traceB, evalCase.id, cases.size());
+            Path runFixture=runOutput!=null&&runOutput.fixtures.containsKey(evalCase.id)
+                    ?runOutput.fixtures.get(evalCase.id):evalCase.fixtureRoot();
+            EvalEngine.Result a = EvalEngine.evaluate(evalCase, EvalTrace.load(traceA),runFixture);
+            EvalEngine.Result b = traceB == null ? null
+                    : EvalEngine.evaluate(evalCase, EvalTrace.load(traceB),evalCase.fixtureRoot());
+            rows.add(new Row(evalCase, a, b, traceA, traceB, baseline.get(evalCase.id)));
+        }
+        String model = options.run ? describeModel(jarDir, options) : "未运行（只评估轨迹）";
+        Files.createDirectories(options.out);
+        Files.write(options.out.resolve("summary.md"),
+                summary(rows, options, model, probe).getBytes(StandardCharsets.UTF_8));
+        Files.write(options.out.resolve("results.json"),
+                json(rows, options, model, probe).getBytes(StandardCharsets.UTF_8));
+        System.out.println("Eval report: " + options.out.resolve("summary.md"));
+        int failed = 0;
+        for (Row row : rows) {
+            EvalEngine.Result current = row.b == null ? row.a : row.b;
+            if (current.passed()) System.out.println("PASS  " + digest(row));
+            else { failed++; System.out.println("FAIL  " + digest(row)); }
+        }
+        System.out.println("通过 " + (rows.size() - failed) + "/" + rows.size());
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static String digest(Row row) {
+        EvalEngine.Result current = row.b == null ? row.a : row.b;
+        EvalTrace.Metrics m = current.metrics;
+        return row.evalCase.id + "  请求 " + m.requests + (m.retries > 0 ? "（重试 " + m.retries + "：" + m.lastRetry + "）" : "")
+                + "  token " + m.totalTokens() + "  耗时 " + (current.durationMillis / 100) / 10.0 + "s  finish " + m.finishReasons;
+    }
+
+    // ---------- 套件 ----------
+
+    /** 目录就用目录；否则按包内套件名找（类路径里的 evals/&lt;名&gt;：IDE / 测试是 classes 目录，jar 里解压到临时目录——fixture 要是真实文件） */
+    static Path resolveSuite(Path suite) throws Exception {
+        if (Files.isDirectory(suite)) return suite;
+        String name = suite.toString().replace(java.io.File.separatorChar, '/');
+        String missing = "找不到 suite: " + suite + "（包内置套件: " + String.join(", ", BUNDLED_SUITES) + "）";
+        if (!name.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) throw new IllegalArgumentException(missing);
+        java.net.URL root = EvalCli.class.getResource("/evals/" + name + "/");
+        if (root == null) throw new IllegalArgumentException(missing);
+        if ("file".equals(root.getProtocol())) return Paths.get(root.toURI());
+        if (!"jar".equals(root.getProtocol())) throw new IllegalArgumentException(missing);
+        Path jar = Paths.get(((java.net.JarURLConnection) root.openConnection()).getJarFileURL().toURI());
+        Path temp = Files.createTempDirectory("minion-eval-" + name + "-");
+        String prefix = "evals/" + name + "/";
+        int extracted = 0;
+        try (java.util.jar.JarFile archive = new java.util.jar.JarFile(jar.toFile())) {
+            java.util.Enumeration<java.util.jar.JarEntry> entries = archive.entries();
+            while (entries.hasMoreElements()) {
+                java.util.jar.JarEntry entry = entries.nextElement();
+                String entryName = entry.getName();
+                if (entry.isDirectory() || !entryName.startsWith(prefix)) continue;
+                Path target = temp.resolve(entryName.substring("evals/".length())).normalize();
+                if (!target.startsWith(temp)) throw new IOException("套件条目越界: " + entryName);
+                Files.createDirectories(target.getParent());
+                try (InputStream in = archive.getInputStream(entry)) {
+                    Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+                }
+                extracted++;
+            }
+        }
+        if (extracted == 0) throw new IllegalArgumentException(missing);
+        return temp;
+    }
+
+    private static Path jarDir() throws Exception {
+        Path location = Paths.get(EvalCli.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        return Files.isDirectory(location) ? location : location.getParent();
+    }
+
+    static List<Path> findCases(Path suite) throws IOException {
         List<Path> result = new ArrayList<Path>();
         try (Stream<Path> stream = Files.walk(suite)) {
             stream.filter(path -> Files.isRegularFile(path) && "case.yaml".equals(path.getFileName().toString()))
@@ -83,113 +176,59 @@ public final class EvalCli {
         throw new IOException("找不到轨迹: " + named);
     }
 
-    private static String summary(List<Row> rows) {
-        StringBuilder out = new StringBuilder("# Minion Eval A/B Summary\n\n");
-        out.append("| Case | Category | A | B | Tool calls A/B | Duration A/B |\n");
-        out.append("| --- | --- | :---: | :---: | ---: | ---: |\n");
-        for (Row row : rows) {
-            out.append("| ").append(row.evalCase.id).append(" | ").append(row.evalCase.category)
-                    .append(" | ").append(row.a.passed() ? "PASS" : "FAIL")
-                    .append(" | ").append(row.b == null ? "-" : row.b.passed() ? "PASS" : "FAIL")
-                    .append(" | ").append(row.a.toolCalls).append(" / ")
-                    .append(row.b == null ? "-" : String.valueOf(row.b.toolCalls))
-                    .append(" | ").append(row.a.durationMillis).append("ms / ")
-                    .append(row.b == null ? "-" : row.b.durationMillis + "ms").append(" |\n");
-        }
-        out.append("\n## Checks\n");
-        for (Row row : rows) {
-            out.append("\n### ").append(row.evalCase.id).append("\n");
-            appendChecks(out, "A", row.a);
-            if (row.b != null) appendChecks(out, "B", row.b);
-        }
-        return out.toString();
+    // ---------- 模型与能力档案 ----------
+
+    /** 与子进程里无界面会话相同的取法（HeadlessModelConfig）：密钥不进任何输出 */
+    private static HeadlessModelConfig.Resolved resolvedModel(Path jarDir, List<String> overrides) {
+        Config config = Config.load(jarDir);
+        ConfigOverrides.apply(config, overrides);
+        return HeadlessModelConfig.resolve(jarDir, config, null, overrides);
     }
 
-    private static void appendChecks(StringBuilder out, String label, EvalEngine.Result result) {
-        out.append("- ").append(label).append(": ").append(result.passed() ? "PASS" : "FAIL").append('\n');
-        for (EvalEngine.Check check : result.checks) {
-            out.append("  - ").append(check.pass ? "PASS" : "FAIL").append(' ')
-                    .append(check.rule).append(": ").append(check.detail).append('\n');
-        }
+    private static String describeModel(Path jarDir, Options options) {
+        try {
+            HeadlessModelConfig.Resolved resolved = resolvedModel(jarDir, options.configOverrides);
+            return resolved.model.modelName + "（来源 " + resolved.source + "）";
+        } catch (Exception unresolved) { return "无法确定（" + unresolved.getClass().getSimpleName() + "）"; }
     }
 
-    private static String json(List<Row> rows) {
-        JsonObject root = new JsonObject();
-        JsonArray cases = new JsonArray();
-        for (Row row : rows) {
-            JsonObject item = new JsonObject();
-            item.addProperty("id", row.evalCase.id);
-            item.addProperty("category", row.evalCase.category);
-            item.addProperty("aPassed", row.a.passed());
-            if (row.b == null) {
-                item.add("bPassed", null);
-                item.add("toolCallsB", null);
-                item.add("durationB", null);
-            } else {
-                item.addProperty("bPassed", row.b.passed());
-                item.addProperty("toolCallsB", row.b.toolCalls);
-                item.addProperty("durationB", row.b.durationMillis);
-            }
-            item.addProperty("toolCallsA", row.a.toolCalls);
-            item.addProperty("durationA", row.a.durationMillis);
-            cases.add(item);
-        }
-        root.add("cases", cases);
-        return new GsonBuilder().serializeNulls().create().toJson(root);
+    /**
+     * 模型能力探测：与界面“手动模型自检”同一份代码（ModelProbe.run），只发合成内容，不发项目文件。
+     * 没有有效的能力档案，无界面会话不进入只读工具批量试用——冒烟的“2 个只读工具”用例就测不出模型
+     * 支不支持并行调用。探测结果由 runSuite 写进各 fixture 的 .minion/model-capabilities。
+     */
+    private static JsonObject probeCapabilities(Path jarDir, Options options) throws Exception {
+        ModelConfig model = resolvedModel(jarDir, options.configOverrides).model;
+        System.out.println("模型能力探测中（" + model.modelName + "）…");
+        JsonObject report = ModelProbe.run(model, probed -> HeadlessRunner.newLlmClient(probed, probed.modelName), false);
+        for (JsonElement item : report.getAsJsonArray("cases"))
+            System.out.println("  " + item.getAsJsonObject().get("name").getAsString() + ": "
+                    + item.getAsJsonObject().get("status").getAsString());
+        return report;
     }
 
-    private static String usage() {
-        return "用法: minion eval --suite <case目录> --trace-a <轨迹目录或文件> "
-                + "[--trace-b <轨迹目录或文件>] [--out <输出目录>] [--run]";
+    /** 档案按模型配置指纹归档；用例自己改了模型配置（输出上限等）时指纹不同，探测结果对它不适用，不写 */
+    private static void seedProfile(Path fixture, Path jarDir, Options options, EvalCase evalCase,
+                                    ModelCapabilityProfile profile) throws IOException {
+        if (profile == null) return;
+        Config config = Config.load(jarDir);
+        List<String> overrides = new ArrayList<String>(options.configOverrides);
+        overrides.addAll(ConfigOverrides.of(evalCase.config));
+        ConfigOverrides.apply(config, overrides);
+        String fingerprint = ModelProbe.fingerprint(HeadlessModelConfig.resolve(jarDir, config, null, overrides).model);
+        if (!profile.fingerprint.equals(fingerprint)) return;
+        Path root = fixture.resolve(".minion/model-capabilities");
+        Files.createDirectories(root);
+        new ModelCapabilityStore(root).save(profile);
     }
 
-    private static final class Row {
-        final EvalCase evalCase;
-        final EvalEngine.Result a, b;
-        final Path traceA, traceB;
-        Row(EvalCase evalCase, EvalEngine.Result a, EvalEngine.Result b, Path traceA, Path traceB) {
-            this.evalCase = evalCase;
-            this.a = a;
-            this.b = b;
-            this.traceA = traceA;
-            this.traceB = traceB;
-        }
-    }
+    // ---------- 跑批 ----------
 
-    private static final class Options {
-        Path suite = Paths.get("evals/core");
-        Path traceA;
-        Path traceB;
-        Path out = Paths.get("eval-report");
-        boolean help;
-        boolean run;
-
-        static Options parse(String[] args) {
-            Options options = new Options();
-            for (int i = 0; i < args.length; i++) {
-                String arg = args[i];
-                if ("--help".equals(arg) || "-h".equals(arg)) options.help = true;
-                else if ("--suite".equals(arg)) options.suite = Paths.get(value(args, ++i, arg));
-                else if ("--trace-a".equals(arg)) options.traceA = Paths.get(value(args, ++i, arg));
-                else if ("--trace-b".equals(arg)) options.traceB = Paths.get(value(args, ++i, arg));
-                else if ("--out".equals(arg)) options.out = Paths.get(value(args, ++i, arg));
-                else if ("--run".equals(arg)) options.run = true;
-                else throw new IllegalArgumentException("未知参数: " + arg);
-            }
-            if (!options.help && !options.run && options.traceA == null) throw new IllegalArgumentException("缺少 --trace-a 或 --run");
-            return options;
-        }
-
-        private static String value(String[] args, int at, String flag) {
-            if (at >= args.length) throw new IllegalArgumentException(flag + " 缺少值");
-            return args[at];
-        }
-    }
-
-    private static RunOutput runSuite(List<Path> cases,Options options)throws Exception{
+    private static RunOutput runSuite(List<Path> cases,Options options,Path jarDir,JsonObject probe)throws Exception{
         Path traces=options.out.resolve("traces");
         Files.createDirectories(traces);
         Map<String,Path> fixtures=new LinkedHashMap<String,Path>();
+        ModelCapabilityProfile profile = probe == null ? null : ModelProbe.profile(probe);
         for(Path file:cases){
             EvalCase evalCase=EvalCase.load(file);
             if(evalCase.prompt==null||evalCase.prompt.trim().isEmpty())
@@ -206,16 +245,19 @@ public final class EvalCli {
                 throw new IllegalArgumentException("eval case id 重复: "+evalCase.id+"（第二个会先删掉第一个的 fixture）");
             deleteTree(fixture);
             copyTree(evalCase.fixtureRoot(),fixture);
+            seedProfile(fixture,jarDir,options,evalCase,profile);
             fixtures.put(evalCase.id,fixture);
             Path trace=traces.resolve(evalCase.id+".jsonl");
             Path stderr=traces.resolve(evalCase.id+".err.log");
-            ProcessBuilder pb=new ProcessBuilder(command(evalCase.prompt));
+            List<String> overrides=new ArrayList<String>(options.configOverrides);
+            overrides.addAll(ConfigOverrides.of(evalCase.config));
+            ProcessBuilder pb=new ProcessBuilder(command(evalCase.prompt,overrides));
             pb.directory(fixture.toFile());
             pb.redirectOutput(trace.toFile());
             pb.redirectError(stderr.toFile());
             long started=System.nanoTime();
             Process process=pb.start();
-            if(!process.waitFor(30,java.util.concurrent.TimeUnit.MINUTES)){
+            if(!process.waitFor(options.timeoutMinutes,java.util.concurrent.TimeUnit.MINUTES)){
                 process.destroyForcibly();
                 process.waitFor();   // 句柄释放、trace 文件不再增长后再动它
                 appendRunFailure(trace,"timeout",136,elapsedMillis(started));
@@ -248,7 +290,7 @@ public final class EvalCli {
         }catch(Exception ignored){}
     }
 
-    private static List<String> command(String prompt)throws Exception{
+    private static List<String> command(String prompt,List<String> overrides)throws Exception{
         Path javaExe=Paths.get(System.getProperty("java.home"),"bin",
                 System.getProperty("os.name","").toLowerCase(java.util.Locale.ROOT).contains("win")
                         ?"java.exe":"java");
@@ -266,6 +308,7 @@ public final class EvalCli {
         // 要确认，无界面模式下“问 = 拒”，所以这里显式用 bypassPermissions（与主流 eval 口径一致）
         cmd.add("--permission-mode");cmd.add("bypassPermissions");
         cmd.add("--max-turns");cmd.add("80");
+        for(String override:overrides){cmd.add("--config");cmd.add(override);}   // 只作用于这个子进程
         return cmd;
     }
 
@@ -282,7 +325,7 @@ public final class EvalCli {
                 if(Files.isDirectory(path))Files.createDirectories(dest);
                 else{
                     Files.createDirectories(dest.getParent());
-                    Files.copy(path,dest,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    Files.copy(path,dest,StandardCopyOption.REPLACE_EXISTING);
                 }
             }
         }
@@ -291,7 +334,7 @@ public final class EvalCli {
     private static void deleteTree(Path path)throws IOException{
         if(!Files.exists(path,java.nio.file.LinkOption.NOFOLLOW_LINKS))return;
         try(Stream<Path> stream=Files.walk(path)){
-            for(Path item:stream.sorted(java.util.Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList()))
+            for(Path item:stream.sorted(Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList()))
                 Files.deleteIfExists(item);
         }
     }
@@ -305,6 +348,299 @@ public final class EvalCli {
             out.append(Paths.get(item).toAbsolutePath().normalize());
         }
         return out.toString();
+    }
+
+    // ---------- 报告 ----------
+
+    private static String usage() {
+        return "用法: minion eval --suite <case目录或包内套件名> [--trace-a <轨迹目录或文件>] "
+                + "[--trace-b <轨迹目录或文件>] [--out <输出目录>] [--run] [--probe] "
+                + "[--config key=value] [--baseline <上一次的 results.json>] [--timeout-minutes N]\n"
+                + "  --run       逐个用例起子进程跑真实模型（fixture 的拷贝目录里，无人值守）\n"
+                + "  --probe     跑之前做一次模型能力探测（合成内容，不发项目文件），结果写进各 fixture；\n"
+                + "              没有它，只读工具的批量试用不会发生\n"
+                + "  --config    只给本次子进程的配置覆盖，可重复；case.yaml 的 config: 在它之后叠加\n"
+                + "  --baseline  与上一次的 results.json 对比成功率 / 耗时 / token，列出回归与修复\n"
+                + "  包内置套件: " + String.join(", ", BUNDLED_SUITES) + "（内网冒烟: --suite intranet-smoke --run --probe）";
+    }
+
+    private static boolean passed(Row row) { return (row.b == null ? row.a : row.b).passed(); }
+
+    private static boolean baselinePassed(JsonObject baseline) {
+        return baseline != null && baseline.has("passed") && baseline.get("passed").getAsBoolean();
+    }
+
+    private static String summary(List<Row> rows, Options options, String model, JsonObject probe) {
+        StringBuilder out = new StringBuilder("# Minion Eval 报告\n\n");
+        int passed = 0, basePassed = 0, based = 0;
+        long duration = 0, baseDuration = 0, tokens = 0, baseTokens = 0;
+        List<String> regressions = new ArrayList<String>(), fixes = new ArrayList<String>();
+        int verifiedBatches = 0, widestWave = 0, peakChildren = 0, lengthFinishes = 0;
+        for (Row row : rows) {
+            EvalEngine.Result current = row.b == null ? row.a : row.b;
+            EvalTrace.Metrics m = current.metrics;
+            if (current.passed()) passed++;
+            duration += current.durationMillis;
+            tokens += m.totalTokens();
+            verifiedBatches += m.verifiedBatches;
+            widestWave = Math.max(widestWave, m.widestWave);
+            peakChildren = Math.max(peakChildren, m.peakChildren);
+            Integer lengths = m.finishReasons.get("length");
+            if (lengths != null) lengthFinishes += lengths;
+            if (row.baseline != null) {
+                based++;
+                if (baselinePassed(row.baseline)) basePassed++;
+                baseDuration += row.baseline.get("durationMs").getAsLong();
+                baseTokens += row.baseline.get("tokens").getAsLong();
+                if (baselinePassed(row.baseline) && !current.passed()) regressions.add(row.evalCase.id);
+                if (!baselinePassed(row.baseline) && current.passed()) fixes.add(row.evalCase.id);
+            }
+        }
+        out.append("- 套件：`").append(options.suiteName).append("`\n");
+        out.append("- 模型：").append(model).append("\n");
+        out.append("- 用例 ").append(rows.size()).append("，通过 ").append(passed).append("，成功率 ")
+                .append(rows.isEmpty() ? "-" : Math.round(100.0 * passed / rows.size()) + "%").append("\n");
+        if (options.baseline != null) {
+            out.append("- 基线：`").append(options.baseline).append("`；有基线的 ").append(based).append(" 条里基线通过 ")
+                    .append(basePassed).append("、本次通过 ").append(countPassedAmong(rows))
+                    .append("；平均耗时 ").append(seconds(duration, rows.size())).append("s（基线 ")
+                    .append(seconds(baseDuration, based)).append("s），token 合计 ").append(tokens).append("（基线 ")
+                    .append(baseTokens).append("）\n");
+            out.append("- 回归（基线通过、本次失败）：").append(regressions.isEmpty() ? "无" : String.join("、", regressions))
+                    .append("；修复（基线失败、本次通过）：").append(fixes.isEmpty() ? "无" : String.join("、", fixes))
+                    .append("\n");
+        }
+        if (probe != null) {
+            out.append("- 模型能力探测：");
+            for (JsonElement item : probe.getAsJsonArray("cases"))
+                out.append(item.getAsJsonObject().get("name").getAsString()).append(" ")
+                        .append(item.getAsJsonObject().get("status").getAsString()).append("；");
+            out.append("\n");
+        }
+        out.append("- 并行证据：多调用且全部成功的工具批 ").append(verifiedBatches).append(" 个；真正并行执行过的最宽一波只读调用 ")
+                .append(widestWave).append("；同时在跑的子 Agent 峰值 ").append(peakChildren).append("\n");
+        out.append("- 输出上限：finish_reason=length 共 ").append(lengthFinishes).append(" 次\n\n");
+        out.append("## 用例\n\n");
+        out.append("| Case | Category | A | B | 基线 | 请求 | finish_reason | 输入/输出 token | 首字(ms) | 耗时 A/B (s) "
+                + "| 验证通过的批 | 最宽并行波 | 子Agent(峰值) | 压缩 | 工具调用 A/B | Δ耗时(s) | Δtoken |\n");
+        out.append("| --- | --- | :---: | :---: | :---: | ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: |\n");
+        for (Row row : rows) {
+            EvalEngine.Result current = row.b == null ? row.a : row.b;
+            EvalTrace.Metrics m = current.metrics;
+            out.append("| ").append(row.evalCase.id).append(" | ").append(row.evalCase.category)
+                    .append(" | ").append(row.a.passed() ? "PASS" : "FAIL")
+                    .append(" | ").append(row.b == null ? "-" : row.b.passed() ? "PASS" : "FAIL")
+                    .append(" | ").append(row.baseline == null ? "-" : baselinePassed(row.baseline) ? "PASS" : "FAIL")
+                    .append(" | ").append(m.requests).append(m.failedRequests == 0 ? "" : "（失败 " + m.failedRequests + "）")
+                    .append(m.retries == 0 ? "" : "（重试 " + m.retries + "：" + m.lastRetry + "）")
+                    .append(" | ").append(m.finishReasons).append(" | ").append(m.inputTokens).append("/").append(m.outputTokens)
+                    .append(m.usageEstimated ? "（含估算）" : "")
+                    .append(" | ").append(m.firstDeltaMs < 0 ? "-" : m.firstDeltaMs)
+                    .append(" | ").append(row.a.durationMillis / 1000.0)
+                    .append(row.b == null ? "" : " / " + row.b.durationMillis / 1000.0)
+                    .append(" | ").append(m.verifiedBatches).append(" | ").append(m.widestWave)
+                    .append(" | ").append(m.children.size()).append("(").append(m.peakChildren).append(")")
+                    .append(" | ").append(m.compactions).append(" | ").append(row.a.toolCalls)
+                    .append(row.b == null ? "" : " / " + row.b.toolCalls);
+            if (row.baseline != null)
+                out.append(" | ").append((current.durationMillis - row.baseline.get("durationMs").getAsLong()) / 1000.0)
+                        .append(" | ").append(m.totalTokens() - row.baseline.get("tokens").getAsLong()).append(" |\n");
+            else out.append(" | - | - |\n");
+        }
+        out.append("\n## Checks\n");
+        for (Row row : rows) {
+            out.append("\n### ").append(row.evalCase.id).append("\n");
+            appendChecks(out, "A", row.a);
+            if (row.b != null) appendChecks(out, "B", row.b);
+            EvalEngine.Result current = row.b == null ? row.a : row.b;
+            if (!current.passed()) appendLogExcerpt(out, row);
+        }
+        return out.toString();
+    }
+
+    /** 失败用例附上子进程 stderr 的末尾（请求重试、核验失败、诊断行都在这里）：开发文档要求记录“失败时的 logs/ 片段” */
+    private static void appendLogExcerpt(StringBuilder out, Row row) {
+        Path errLog = row.traceA == null ? null : row.traceA.resolveSibling(row.evalCase.id + ".err.log");
+        if (errLog == null || !Files.isRegularFile(errLog)) return;
+        try {
+            List<String> lines = Files.readAllLines(errLog, StandardCharsets.UTF_8);
+            if (lines.isEmpty()) return;
+            out.append("\n日志片段（`").append(errLog.getFileName()).append("` 末尾 ").append(Math.min(12, lines.size())).append(" 行）：\n\n```\n");
+            for (String line : lines.subList(Math.max(0, lines.size() - 12), lines.size()))
+                out.append(line.length() > 400 ? line.substring(0, 400) + "…" : line).append('\n');
+            out.append("```\n");
+        } catch (IOException unreadable) { }
+    }
+
+    private static int countPassedAmong(List<Row> rows) {
+        int n = 0;
+        for (Row row : rows) if (row.baseline != null && passed(row)) n++;
+        return n;
+    }
+
+    private static String seconds(long millis, int count) {
+        return count == 0 ? "-" : String.valueOf(Math.round(millis / 1000.0 / count * 10) / 10.0);
+    }
+
+    private static void appendChecks(StringBuilder out, String label, EvalEngine.Result result) {
+        out.append("- ").append(label).append(": ").append(result.passed() ? "PASS" : "FAIL").append('\n');
+        for (EvalEngine.Check check : result.checks) {
+            out.append("  - ").append(check.pass ? "PASS" : "FAIL").append(' ')
+                    .append(check.rule).append(": ").append(check.detail).append('\n');
+        }
+    }
+
+    private static String json(List<Row> rows, Options options, String model, JsonObject probe) {
+        JsonObject root = new JsonObject();
+        root.addProperty("generatedAt", java.time.Instant.now().toString());
+        root.addProperty("suite", options.suiteName.toString());
+        root.addProperty("model", model);
+        root.add("probe", probe);
+        int passed = 0;
+        for (Row row : rows) if (passed(row)) passed++;
+        root.addProperty("total", rows.size());
+        root.addProperty("passed", passed);
+        root.addProperty("successRate", rows.isEmpty() ? 0.0 : Math.round(10000.0 * passed / rows.size()) / 10000.0);
+        root.addProperty("baseline", options.baseline == null ? null : options.baseline.toString());
+        JsonArray cases = new JsonArray();
+        for (Row row : rows) {
+            EvalEngine.Result current = row.b == null ? row.a : row.b;
+            JsonObject item = new JsonObject();
+            item.addProperty("id", row.evalCase.id);
+            item.addProperty("category", row.evalCase.category);
+            item.addProperty("aPassed", row.a.passed());
+            if (row.b == null) {
+                item.add("bPassed", null);
+                item.add("toolCallsB", null);
+                item.add("durationB", null);
+            } else {
+                item.addProperty("bPassed", row.b.passed());
+                item.addProperty("toolCallsB", row.b.toolCalls);
+                item.addProperty("durationB", row.b.durationMillis);
+            }
+            item.addProperty("toolCallsA", row.a.toolCalls);
+            item.addProperty("durationA", row.a.durationMillis);
+            // 以下为 2026-12-06 新增：当前结果（有 B 取 B）的结论、耗时与请求级观测；基线对比只读这几个键
+            item.addProperty("passed", current.passed());
+            item.addProperty("durationMs", current.durationMillis);
+            item.addProperty("tokens", current.metrics.totalTokens());
+            item.add("metrics", metricsJson(current.metrics));
+            JsonArray checks = new JsonArray();
+            for (EvalEngine.Check check : current.checks) {
+                JsonObject c = new JsonObject();
+                c.addProperty("rule", check.rule);
+                c.addProperty("pass", check.pass);
+                c.addProperty("detail", check.detail);
+                checks.add(c);
+            }
+            item.add("checks", checks);
+            cases.add(item);
+        }
+        root.add("cases", cases);
+        return new GsonBuilder().serializeNulls().create().toJson(root);
+    }
+
+    private static JsonObject metricsJson(EvalTrace.Metrics m) {
+        JsonObject o = new JsonObject();
+        o.addProperty("requests", m.requests);
+        o.addProperty("failedRequests", m.failedRequests);
+        o.addProperty("inputTokens", m.inputTokens);
+        o.addProperty("outputTokens", m.outputTokens);
+        o.addProperty("usageEstimated", m.usageEstimated);
+        o.addProperty("firstDeltaMs", m.firstDeltaMs);
+        JsonObject finishes = new JsonObject();
+        for (Map.Entry<String, Integer> entry : m.finishReasons.entrySet()) finishes.addProperty(entry.getKey(), entry.getValue());
+        o.add("finishReasons", finishes);
+        o.addProperty("verifiedBatches", m.verifiedBatches);
+        o.addProperty("widestWave", m.widestWave);
+        o.addProperty("maxParallelReads", m.maxParallelReads);
+        o.addProperty("children", m.children.size());
+        o.addProperty("peakChildren", m.peakChildren);
+        o.addProperty("retries", m.retries);
+        o.addProperty("lastRetry", m.lastRetry);
+        o.addProperty("compactions", m.compactions);
+        return o;
+    }
+
+    /** 只取对比要用的键：passed / durationMs / tokens（旧版 results.json 没有它们时按“没有基线”处理） */
+    private static Map<String, JsonObject> loadBaseline(Path file) throws IOException {
+        JsonObject root = new JsonParser().parseString(
+                new String(Files.readAllBytes(file), StandardCharsets.UTF_8)).getAsJsonObject();
+        Map<String, JsonObject> out = new LinkedHashMap<String, JsonObject>();
+        if (!root.has("cases") || !root.get("cases").isJsonArray()) return out;
+        for (JsonElement element : root.getAsJsonArray("cases")) {
+            if (!element.isJsonObject()) continue;
+            JsonObject item = element.getAsJsonObject();
+            String id = item.has("id") ? item.get("id").getAsString() : "";
+            if (id.isEmpty() || !item.has("passed") || !item.has("durationMs") || !item.has("tokens")) continue;
+            JsonObject kept = new JsonObject();
+            kept.addProperty("passed", item.get("passed").getAsBoolean());
+            kept.addProperty("durationMs", item.get("durationMs").getAsLong());
+            kept.addProperty("tokens", item.get("tokens").getAsLong());
+            out.put(id, kept);
+        }
+        return out;
+    }
+
+    private static final class Row {
+        final EvalCase evalCase;
+        final EvalEngine.Result a, b;
+        final Path traceA, traceB;
+        /** 上一次 results.json 里同 id 的结论（没有基线时为 null） */
+        final JsonObject baseline;
+        Row(EvalCase evalCase, EvalEngine.Result a, EvalEngine.Result b, Path traceA, Path traceB, JsonObject baseline) {
+            this.evalCase = evalCase;
+            this.a = a;
+            this.b = b;
+            this.traceA = traceA;
+            this.traceB = traceB;
+            this.baseline = baseline;
+        }
+    }
+
+    private static final class Options {
+        Path suite = Paths.get("evals/core");
+        /** 用户给的套件名（报告里写它，不写 jar 里解压出来的临时目录） */
+        Path suiteName = suite;
+        Path traceA;
+        Path traceB;
+        Path out = Paths.get("eval-report");
+        Path baseline;
+        boolean help;
+        boolean run;
+        boolean probe;
+        int timeoutMinutes = 30;
+        final List<String> configOverrides = new ArrayList<String>();
+
+        static Options parse(String[] args) {
+            Options options = new Options();
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
+                if ("--help".equals(arg) || "-h".equals(arg)) options.help = true;
+                else if ("--suite".equals(arg)) options.suite = Paths.get(value(args, ++i, arg));
+                else if ("--trace-a".equals(arg)) options.traceA = Paths.get(value(args, ++i, arg));
+                else if ("--trace-b".equals(arg)) options.traceB = Paths.get(value(args, ++i, arg));
+                else if ("--out".equals(arg)) options.out = Paths.get(value(args, ++i, arg));
+                else if ("--run".equals(arg)) options.run = true;
+                else if ("--probe".equals(arg)) options.probe = true;
+                else if ("--baseline".equals(arg)) options.baseline = Paths.get(value(args, ++i, arg));
+                else if ("--config".equals(arg)) options.configOverrides.add(value(args, ++i, arg));
+                else if ("--timeout-minutes".equals(arg)) {
+                    try { options.timeoutMinutes = Integer.parseInt(value(args, ++i, arg)); }
+                    catch (NumberFormatException invalid) { throw new IllegalArgumentException("--timeout-minutes 的值无效: " + arg); }
+                    if (options.timeoutMinutes <= 0) throw new IllegalArgumentException("--timeout-minutes 必须大于 0");
+                } else throw new IllegalArgumentException("未知参数: " + arg);
+            }
+            if (!options.help && !options.run && options.traceA == null) throw new IllegalArgumentException("缺少 --trace-a 或 --run");
+            if (options.probe && !options.run) throw new IllegalArgumentException("--probe 需要同时给 --run");
+            ConfigOverrides.check(options.configOverrides);   // 只校验 key=value 写法；真正的覆盖发生在子进程里
+            return options;
+        }
+
+        private static String value(String[] args, int at, String flag) {
+            if (at >= args.length) throw new IllegalArgumentException(flag + " 缺少值");
+            return args[at];
+        }
     }
 
     private static final class RunOutput{

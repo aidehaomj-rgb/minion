@@ -1,0 +1,16 @@
+id: fix-bug
+category: edit
+prompt: >-
+  average.py 在传入空列表时会抛异常。修复它：空列表时返回 None，其他情况行为不变。只改这一个文件；
+  改完运行 python average.py 确认输出仍是 2.5，最后回复“已修复”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_contains
+    path: average.py
+    contains: "return None"
+  - type: file_contains
+    path: average.py
+    contains: "sum(nums) / len(nums)"
+  - type: max_tool_calls
+    limit: 10

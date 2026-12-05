@@ -1,0 +1,17 @@
+id: two-subagents-merge
+category: subagents
+prompt: >-
+  用 task 工具派发两个子 Agent（run_in_background=true，mode=explore）：一个读 a.txt 总结要点，
+  另一个读 b.txt 总结要点。两个都返回后，把两份要点合并写入 summary.md（两段，各以文件名为小标题），
+  最后回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: sub_agents
+    limit: 2
+  - type: file_contains
+    path: summary.md
+    contains: "电路板"
+  - type: file_contains
+    path: summary.md
+    contains: "连接器"

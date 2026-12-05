@@ -1,0 +1,11 @@
+id: todo-count
+category: search
+prompt: >-
+  统计 src 目录下所有 Python 文件里 TODO 注释的数量（每个 TODO 算一个），把数字写入 todo-count.txt
+  （文件里只写数字），写完回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_equals
+    path: todo-count.txt
+    value: "7"

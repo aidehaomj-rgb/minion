@@ -1,0 +1,17 @@
+id: single-tool
+category: smoke
+# 验证目标：基线——模型能正常响应、工具能执行、请求级观测（finish_reason / token / 耗时）有记录
+prompt: >-
+  读取 a.txt，把它第一行的原文原样写入 first-line.txt（文件里只写这一行，不要加引号和任何说明），
+  然后回复“已写入”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: no_failed_requests
+  - type: min_model_requests
+    limit: 2
+  - type: file_contains
+    path: first-line.txt
+    contains: "报关单号 2026-118"
+  - type: max_tool_calls
+    limit: 6

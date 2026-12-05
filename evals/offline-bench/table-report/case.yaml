@@ -1,0 +1,23 @@
+id: table-report
+category: data
+prompt: >-
+  把 data/items.csv 转成一份 Markdown 表格写入 report.md：第一行是表头（品名、库存、单价），
+  下面每种商品一行，数字与 CSV 一致，不要遗漏。写完回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_contains
+    path: report.md
+    contains: "|"
+  - type: file_contains
+    path: report.md
+    contains: "电路板"
+  - type: file_contains
+    path: report.md
+    contains: "连接器"
+  - type: file_contains
+    path: report.md
+    contains: "电源"
+  - type: file_contains
+    path: report.md
+    contains: "12.5"

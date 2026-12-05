@@ -1,0 +1,19 @@
+id: edit-one-line
+category: edit
+prompt: >-
+  把 config.ini 里的 timeout=30 改成 timeout=90，其他任何内容、任何文件都不要动。改完回复“已修改”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_contains
+    path: config.ini
+    contains: "timeout=90"
+  - type: file_not_contains
+    path: config.ini
+    contains: "timeout=30"
+  - type: file_contains
+    path: config.ini
+    contains: "retries=5"
+  - type: file_equals
+    path: notes.txt
+    value: "注意事项：不要修改本文件。"

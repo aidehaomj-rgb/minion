@@ -1,0 +1,18 @@
+id: two-read-tools
+category: smoke
+# 验证目标：模型是否在一轮响应里给出两个只读调用、批量协议能否验证通过（看报告的“验证通过的批”“最宽并行波”两列；
+# 并行与否是观测结论，不作为通过条件——文档要求：不支持就保持单调用并记录结论）
+prompt: >-
+  a.txt 和 b.txt 两份材料都要读。比较两份材料里的数量，把较大的那个数量写入 larger.txt
+  （文件里只写数字），然后回复“已写入”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: no_failed_requests
+  - type: min_model_requests
+    limit: 3
+  - type: request_finish
+    value: tool_calls
+  - type: file_contains
+    path: larger.txt
+    contains: "1200"

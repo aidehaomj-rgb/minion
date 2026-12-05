@@ -1,6 +1,7 @@
 package com.minion.core.cli;
 
 import com.minion.core.agent.ModelRequestObservation;
+import com.minion.core.agent.RetryProgress;
 import com.minion.core.agent.ToolBatchObservation;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.tools.ToolResult;
@@ -37,8 +38,16 @@ public final class HeadlessUi implements com.minion.core.agent.AgentUi {
     @Override public void onContent(String delta) {
         if (protocol != null) protocol.textDelta(sessionId, delta);
     }
-    @Override public void onWarning(String message) { warnings.add(message); }
-    @Override public void onError(String message) { errors.add(message); }
+    /** 警告 / 错误除了留在列表里还打到 stderr：以前只收不显，-p 模式下请求重试、核验失败全都看不见；
+     *  评测把 stderr 收进 <用例>.err.log，用例失败时有据可查（Win7 内网适配 T3） */
+    @Override public void onWarning(String message) {
+        warnings.add(message);
+        System.err.println("[minion] 警告: " + message);
+    }
+    @Override public void onError(String message) {
+        errors.add(message);
+        System.err.println("[minion] 错误: " + message);
+    }
     @Override public void onToolCall(String callId,String name,JsonObject args){
         if(protocol!=null){
             protocol.toolProgress(sessionId,callId,name,"start",args==null?"":clip(args.toString(),4000));
@@ -68,6 +77,10 @@ public final class HeadlessUi implements com.minion.core.agent.AgentUi {
     }
     @Override public void onToolBatch(ToolBatchObservation batch){
         if(protocol!=null)protocol.toolBatch(sessionId,batch);
+    }
+    @Override public void onRetryProgress(RetryProgress progress){
+        if(protocol!=null&&progress!=null&&progress.attempt>0)
+            protocol.retry(sessionId,progress.attempt,progress.httpCode,progress.label,progress.body);
     }
     @Override public void onChildEvent(String id,String kind,String text,Object data){
         if(protocol!=null&&CHILD_KINDS.contains(kind))protocol.childEvent(sessionId,id,kind,clip(text,2000));

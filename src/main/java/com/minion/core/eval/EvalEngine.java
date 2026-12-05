@@ -1,5 +1,6 @@
 package com.minion.core.eval;
 
+import com.google.gson.JsonObject;
 import com.minion.core.agent.FileEvidence;
 import com.minion.core.tools.PathsGuard;
 
@@ -28,10 +29,13 @@ public final class EvalEngine {
         public final List<Check> checks = new ArrayList<Check>();
         public final int toolCalls;
         public final long durationMillis;
+        /** 请求级观测的汇总（请求数、finish_reason、token、并行情况、子 Agent、压缩） */
+        public final EvalTrace.Metrics metrics;
         Result(EvalCase evalCase, EvalTrace trace) {
             this.evalCase = evalCase;
             this.toolCalls = trace.toolCalls();
             this.durationMillis = trace.durationMillis();
+            this.metrics = trace.metrics();
         }
         public boolean passed() {
             for (Check check : checks) if (!check.pass) return false;
@@ -52,6 +56,9 @@ public final class EvalEngine {
         if (trace.truncatedTail || !runFailure.isEmpty())
             result.checks.add(new Check("run_completed", false, "子进程未正常结束: "
                     + (trace.truncatedTail ? "轨迹末行不完整（写入中途被截断）" : runFailure)));
+        else if ("failed".equals(trace.finalState()))
+            // 子进程自己报了失败（轮数用尽 / 预算暂停 / 异常）：没有写 final_state 断言的用例也不能算通过
+            result.checks.add(new Check("run_completed", false, "回合没有成功结束: " + trace.resultSubtype()));
         Path root = fixtureRoot.toAbsolutePath().normalize();
         for (Map<String, Object> assertion : evalCase.assertions) {
             String type = string(assertion.get("type"));
@@ -65,6 +72,61 @@ public final class EvalEngine {
                 String actual = path != null && Files.isRegularFile(path) ? FileEvidence.digest(path) : "";
                 result.checks.add(new Check(type, expected.equalsIgnoreCase(actual),
                         "expected=" + expected + " actual=" + actual));
+            } else if ("file_contains".equals(type)) {
+                String expected = string(assertion.get("contains"));
+                String actual = fileText(path);
+                result.checks.add(new Check(type, actual.contains(expected),
+                        "expected=" + clip(expected) + " actualChars=" + actual.length()));
+            } else if ("file_not_contains".equals(type)) {
+                String forbidden = string(assertion.get("contains"));
+                String actual = fileText(path);
+                result.checks.add(new Check(type, !actual.contains(forbidden),
+                        "forbidden=" + clip(forbidden) + " actualChars=" + actual.length()));
+            } else if ("file_equals".equals(type)) {
+                String expected = string(assertion.get("value"));
+                String actual = fileText(path).trim();
+                result.checks.add(new Check(type, expected.equals(actual),
+                        "expected=" + clip(expected) + " actual=" + clip(actual)));
+            } else if ("file_min_chars".equals(type)) {
+                int limit = integer(assertion.get("limit"), 0);
+                int actual = fileText(path).trim().length();
+                result.checks.add(new Check(type, actual >= limit, "chars=" + actual + " min=" + limit));
+            } else if ("min_model_requests".equals(type)) {
+                int limit = integer(assertion.get("limit"), 0);
+                result.checks.add(new Check(type, result.metrics.requests >= limit,
+                        "requests=" + result.metrics.requests + " min=" + limit));
+            } else if ("request_finish".equals(type)) {
+                String expected = string(assertion.get("value"));
+                Integer seen = result.metrics.finishReasons.get(expected);
+                result.checks.add(new Check(type, seen != null,
+                        "finish=" + expected + " seen=" + result.metrics.finishReasons));
+            } else if ("no_failed_requests".equals(type)) {
+                result.checks.add(new Check(type, result.metrics.requests > 0 && result.metrics.failedRequests == 0,
+                        "requests=" + result.metrics.requests + " failed=" + result.metrics.failedRequests));
+            } else if ("tool_batch".equals(type)) {
+                int limit = integer(assertion.get("limit"), 2);
+                boolean ok = false;
+                int widestVerified = 0;
+                for (JsonObject event : trace.events)
+                    if ("tool_batch".equals(event.has("type") ? event.get("type").getAsString() : "")
+                            && "true".equals(event.has("all_ok") ? event.get("all_ok").getAsString() : ""))
+                        widestVerified = Math.max(widestVerified, event.get("calls").getAsInt());
+                result.checks.add(new Check(type, widestVerified >= limit,
+                        "widestVerifiedBatch=" + widestVerified + " min=" + limit));
+            } else if ("parallel_reads".equals(type)) {
+                result.checks.add(new Check(type, result.metrics.widestWave >= 2,
+                        "widestWave=" + result.metrics.widestWave + " maxParallelReads=" + result.metrics.maxParallelReads));
+            } else if ("sub_agents".equals(type)) {
+                int limit = integer(assertion.get("limit"), 1);
+                result.checks.add(new Check(type, result.metrics.children.size() >= limit,
+                        "children=" + result.metrics.children.size() + " min=" + limit));
+            } else if ("parallel_sub_agents".equals(type)) {
+                int limit = integer(assertion.get("limit"), 2);
+                result.checks.add(new Check(type, result.metrics.peakChildren >= limit,
+                        "peak=" + result.metrics.peakChildren + " min=" + limit));
+            } else if ("compaction".equals(type)) {
+                result.checks.add(new Check(type, result.metrics.compactions >= 1,
+                        "compactions=" + result.metrics.compactions));
             } else if ("max_tool_calls".equals(type)) {
                 int limit = integer(assertion.get("limit"), 0);
                 result.checks.add(new Check(type, result.toolCalls <= limit,
@@ -101,6 +163,21 @@ public final class EvalEngine {
     private static Path safePath(Path root, String value) {
         Path path = PathsGuard.resolve(root.toString(), value);
         return PathsGuard.inside(root.toString(), path) ? path : null;
+    }
+
+    /** 文件全文（UTF-8，去掉 BOM、换行统一成 LF）；文件不存在时为空串。比对只看内容，不受编辑器换行符影响 */
+    static String fileText(Path path) {
+        if (path == null || !Files.isRegularFile(path)) return "";
+        try {
+            String text = new String(Files.readAllBytes(path), java.nio.charset.StandardCharsets.UTF_8);
+            if (!text.isEmpty() && text.charAt(0) == '\ufeff') text = text.substring(1);
+            return text.replace("\r\n", "\n");
+        } catch (Exception unreadable) { return ""; }
+    }
+
+    private static String clip(String value) {
+        value = value.replace("\n", "\\n");
+        return value.length() <= 120 ? value : value.substring(0, 120) + "…";
     }
 
     private static String string(Object value) { return value == null ? "" : String.valueOf(value).trim(); }

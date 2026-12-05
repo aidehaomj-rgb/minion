@@ -18,15 +18,18 @@ public final class EvalCase {
     public final String category;
     public final String fixtureDir;
     public final String prompt;
+    /** 只给这个用例的 --config key=value（可空）：调小输出上限 / 上下文窗口等，让截断恢复、压缩在几百 token 内就能触发 */
+    public final Map<String, String> config;
     public final List<Map<String, Object>> assertions;
 
     private EvalCase(Path file, String id, String category, String fixtureDir,String prompt,
-                     List<Map<String, Object>> assertions) {
+                     Map<String, String> config, List<Map<String, Object>> assertions) {
         this.file = file;
         this.id = id;
         this.category = category;
         this.fixtureDir = fixtureDir;
         this.prompt = prompt;
+        this.config = config;
         this.assertions = assertions;
     }
 
@@ -55,7 +58,15 @@ public final class EvalCase {
                 }
             }
         }
-        return new EvalCase(file, id, category, fixture,prompt, Collections.unmodifiableList(assertions));
+        Map<String, String> config = new java.util.LinkedHashMap<String, String>();
+        Object configValues = map.get("config");
+        if (configValues instanceof Map) {
+            for (Map.Entry<Object, Object> entry : ((Map<Object, Object>) configValues).entrySet())
+                if (entry.getKey() != null && entry.getValue() != null)
+                    config.put(String.valueOf(entry.getKey()).trim(), String.valueOf(entry.getValue()).trim());
+        }
+        return new EvalCase(file, id, category, fixture,prompt, Collections.unmodifiableMap(config),
+                Collections.unmodifiableList(assertions));
     }
 
     public Path fixtureRoot() {

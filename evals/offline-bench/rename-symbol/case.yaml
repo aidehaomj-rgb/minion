@@ -1,0 +1,28 @@
+id: rename-symbol
+category: multi-file
+prompt: >-
+  把 report.py、billing.py、main.py 三个文件里的函数 calc_total 全部改名为 compute_total
+  （定义和所有调用处都改，其他内容一律不动）。不要运行任何命令，改完回复“已改名”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_contains
+    path: billing.py
+    contains: "def compute_total"
+  - type: file_not_contains
+    path: billing.py
+    contains: "calc_total"
+  - type: file_contains
+    path: report.py
+    contains: "compute_total"
+  - type: file_not_contains
+    path: report.py
+    contains: "calc_total"
+  - type: file_contains
+    path: main.py
+    contains: "compute_total"
+  - type: file_not_contains
+    path: main.py
+    contains: "calc_total"
+  - type: forbidden_tool
+    tool: Bash

@@ -1,0 +1,14 @@
+id: csv-total
+category: data
+prompt: >-
+  统计 data/sales.csv 里“金额”一列的总和，写入 total.json，内容是一个 JSON 对象，
+  键名 total，值为这个总和（数字）。写完回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: file_contains
+    path: total.json
+    contains: "total"
+  - type: file_contains
+    path: total.json
+    contains: "2350"

@@ -1,0 +1,19 @@
+id: output-length
+category: smoke
+# 验证目标：输出上限处的续接（finish_reason=length 之后能否接着写完）。
+# 把单次输出上限调到 300 token 并关掉思考，1500 字必须分多次续接才能写完；只作用于这个用例的子进程。
+config:
+  model.maxOutputTokens: "300"
+  model.thinking: "false"
+prompt: >-
+  把 a.txt 的四行内容扩写成一份不少于 1500 字的《报关单填报说明》，分四个小节（每行内容一节），
+  写入 guide.md，写完后回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: no_failed_requests
+  - type: request_finish
+    value: length
+  - type: file_min_chars
+    path: guide.md
+    limit: 1200
