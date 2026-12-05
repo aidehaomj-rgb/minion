@@ -81,8 +81,33 @@ final class GeneratedArtifactCollector {
 
     List<GeneratedArtifact> references(String answer, Path cwd, String taskId, long revision) {
         Map<String, GeneratedArtifact> found = new LinkedHashMap<String, GeneratedArtifact>();
-        links(found, bounded(answer), cwd, GeneratedArtifact.REFERENCE, taskId, revision, "assistant");
+        String text = bounded(answer);
+        links(found, text, cwd, GeneratedArtifact.REFERENCE, taskId, revision, "assistant");
+        bare(found, text, cwd, taskId, revision);
         return new ArrayList<GeneratedArtifact>(found.values());
+    }
+
+    /** 模型直接写路径、没写成 Markdown 链接的（Win7 内网适配开发文档 T7）：Windows 绝对路径 / file:/// / 带交付扩展名的相对路径。
+     *  与渲染层用同一个识别（BarePaths），“回复里能点的”和“登记为成果的”是同一批；代码块里的不算；
+     *  只登记交付文件——回复里顺口提到的可执行文件、配置文件不是成果；仍然只认盘上真实存在的文件。 */
+    private void bare(Map<String, GeneratedArtifact> found, String text, Path cwd, String taskId, long revision) {
+        int inspected = 0;
+        for (BarePaths.Match match : BarePaths.find(text)) {
+            if (inspected++ >= MAX_ARTIFACTS || found.size() >= MAX_ARTIFACTS) break;
+            if (!DeliverableFormats.isDeliverable(match.href) || alreadyLinked(found, match.href, cwd)) continue;
+            add(found, match.href, "", cwd, GeneratedArtifact.REFERENCE, taskId, revision, "assistant");
+        }
+    }
+
+    /** 同一个文件已经由 Markdown 链接登记过（带着标签）：不再登记，免得把标签覆盖成文件名 */
+    private static boolean alreadyLinked(Map<String, GeneratedArtifact> found, String raw, Path cwd) {
+        try {
+            Path p = raw.regionMatches(true, 0, "file:", 0, 5) ? Paths.get(new URI(raw)) : Paths.get(raw);
+            p = p.isAbsolute() ? p : cwd.resolve(p);
+            p = p.toAbsolutePath().normalize();
+            for (String known : found.keySet()) if (Paths.get(known).toAbsolutePath().normalize().equals(p)) return true;
+        } catch (Exception invalid) { /* 认不出就不算重复，交给 add() 按原规则处理 */ }
+        return false;
     }
 
     GeneratedArtifact executionRecord(Path file, String taskId, long revision) {

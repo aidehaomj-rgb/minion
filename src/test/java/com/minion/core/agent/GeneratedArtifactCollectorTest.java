@@ -11,6 +11,7 @@ import org.junit.rules.TemporaryFolder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -202,6 +203,34 @@ public class GeneratedArtifactCollectorTest {
             assertEquals("行中措辞回执: " + name, 1,
                     collect(c, root, "Bash", "{}", ToolResult.success("脚本完成，已输出: " + name)).size());
         }
+    }
+
+    /** 模型直接写路径、没写成 Markdown 链接的交付文件也登记为引用（Win7 内网适配开发文档 T7）：
+     *  与渲染层用同一个识别，所以“回复里能点的”和“登记为成果的”是同一批 */
+    @Test public void barePathsInTheFinalAnswerBecomeReferences() throws Exception {
+        Path root = temp.newFolder("root").toPath(), out = Files.createDirectories(root.resolve("out"));
+        Path ofd = file(root, "报关单.ofd"), docx = file(out, "报告.docx"), inCode = file(root, "代码里的.docx"), exe = file(root, "工具.exe");
+        GeneratedArtifactCollector c = collector(root);
+        String answer = "已生成 " + ofd.toAbsolutePath().normalize() + "\n"
+                + "还有 out/报告.docx" + "\n" + "```" + "\n" + inCode.toAbsolutePath().normalize()
+                + "\n" + "```" + "\n" + "顺带一提 " + exe.toAbsolutePath().normalize();
+        List<GeneratedArtifact> found = c.references(answer, root, "task", 1);
+        java.util.Set<String> paths = new java.util.HashSet<String>();
+        for (GeneratedArtifact a : found) {
+            paths.add(a.path);
+            assertEquals(GeneratedArtifact.REFERENCE, a.kind);
+            assertEquals("assistant", a.sourceTool);
+        }
+        assertEquals(new java.util.HashSet<String>(Arrays.asList(ofd.toRealPath().toString(), docx.toRealPath().toString())), paths);
+    }
+
+    /** 已经是 Markdown 链接的路径：裸路径识别不再登记一遍，免得把标签覆盖成文件名 */
+    @Test public void bareRecognitionKeepsTheLabelOfAnExplicitMarkdownLink() throws Exception {
+        Path root = temp.newFolder().toPath(), p = file(root, "季度报告.docx");
+        List<GeneratedArtifact> found = new GeneratedArtifactCollector(x -> true)
+                .references("[第二季度总结](" + p.toAbsolutePath().normalize() + ")", root, "task", 1);
+        assertEquals(1, found.size());
+        assertEquals("第二季度总结", found.get(0).title);
     }
 
     /** ok==false 零登记（特征化：兜底/扩展均不改失败语义） */

@@ -28,6 +28,7 @@ import com.vladsch.flexmark.ext.tables.TableHead;
 import com.vladsch.flexmark.ext.tables.TableRow;
 import com.vladsch.flexmark.ext.tables.TablesExtension;
 import com.vladsch.flexmark.parser.Parser;
+import com.minion.core.agent.BarePaths;
 import com.vladsch.flexmark.util.ast.Node;
 
 import java.util.ArrayList;
@@ -112,8 +113,10 @@ public class MarkdownRenderer {
         List<Block> out = new ArrayList<Block>();
         if (md == null || md.trim().isEmpty()) return out;
         Document doc = PARSER.get().parse(md);
+        // 整篇回复里裸路径链接的总预算：回复是不可信输出，不能让它变出无界的链接控件
+        int[] bareLinks = {BarePaths.MAX_MATCHES};
         for (Node n : doc.getChildren()) {
-            convert(n, out);
+            convert(n, out, bareLinks);
         }
         return out;
     }
@@ -208,27 +211,30 @@ public class MarkdownRenderer {
         StringBuilder text = new StringBuilder();
         for (int i = 0; i < spans.size();) {
             Span s = spans.get(i++);
-            text.append(s.text);
             if (s.href != null) {
                 // 一个链接内可能有多个强调/代码 span，目标只追加一次。
+                int labelStart = text.length();
+                text.append(s.text);
                 while (i < spans.size() && s.href.equals(spans.get(i).href)) text.append(spans.get(i++).text);
-                if (!actionableLinks.contains(s.href)) text.append('（').append(s.href).append('）');
-            }
+                // 裸路径链接的目标就是看得见的文字本身，不再重复追加
+                if (!actionableLinks.contains(s.href) && !s.href.equals(text.substring(labelStart)))
+                    text.append('（').append(s.href).append('）');
+            } else text.append(s.text);
         }
         out.append(text.toString().trim());
     }
 
-    private static void convert(Node n, List<Block> out) {
+    private static void convert(Node n, List<Block> out, int[] bareLinks) {
         if (n instanceof Heading) {
             Heading h = (Heading) n;
             Block b = new Block(Block.Type.HEADING);
             b.level = h.getLevel();
-            b.spans = collectSpans(h);
+            b.spans = collectSpans(h, bareLinks);
             b.text = spanLabel(b.spans);
             out.add(b);
         } else if (n instanceof Paragraph) {
             Block b = new Block(Block.Type.PARAGRAPH);
-            b.spans = collectSpans((Paragraph) n);
+            b.spans = collectSpans((Paragraph) n, bareLinks);
             b.text = spanLabel(b.spans);
             out.add(b);
         } else if (n instanceof FencedCodeBlock) {
@@ -245,7 +251,7 @@ public class MarkdownRenderer {
             for (Node child : n.getChildren()) {
                 if (child instanceof ListItem) {
                     Block item = new Block(Block.Type.PARAGRAPH);
-                    item.spans = collectSpans(child);
+                    item.spans = collectSpans(child, bareLinks);
                     item.text = spanLabel(item.spans);
                     b.items.add(item);
                 }
@@ -253,7 +259,7 @@ public class MarkdownRenderer {
             out.add(b);
         } else if (n instanceof BlockQuote) {
             Block b = new Block(Block.Type.QUOTE);
-            b.spans = collectSpans(n);
+            b.spans = collectSpans(n, bareLinks);
             b.text = spanLabel(b.spans);
             out.add(b);
         } else if (n instanceof ThematicBreak) {
@@ -268,7 +274,7 @@ public class MarkdownRenderer {
                     TableRowData row = new TableRowData(header);
                     for (Node cellNode : rowNode.getChildren()) {
                         if (cellNode instanceof TableCell) {
-                            List<Span> spans = collectSpans(cellNode);
+                            List<Span> spans = collectSpans(cellNode, bareLinks);
                             row.cells.add(spanLabel(spans));
                             row.cellSpans.add(spans);
                         }
@@ -279,25 +285,45 @@ public class MarkdownRenderer {
             out.add(b);
         } else if (!(n instanceof Reference)) {
             Block b = new Block(Block.Type.PARAGRAPH);
-            b.spans = collectSpans(n);
+            b.spans = collectSpans(n, bareLinks);
             b.text = spanLabel(b.spans);
             out.add(b);
         }
     }
 
     private static List<Span> collectSpans(Node node) {
+        return collectSpans(node, new int[]{BarePaths.MAX_MATCHES});
+    }
+
+    private static List<Span> collectSpans(Node node, int[] bareLinks) {
         List<Span> spans = new ArrayList<Span>();
-        walkInline(node, "", null, spans);
+        walkInline(node, "", null, spans, bareLinks);
         return spans;
     }
 
+    /** 裸文本里的一段空隙（不在“路径:行号”里的部分）：找出本机路径并链接化，预算用完就按普通文本 */
+    private static void bareGap(String text, int from, int to, String style, List<Span> spans, int[] bareLinks) {
+        if (to <= from) return;
+        String gap = text.substring(from, to);
+        if (!BarePaths.couldContain(gap)) { spans.add(new Span(gap, style)); return; }
+        int at = 0;
+        for (BarePaths.Match match : BarePaths.find(gap)) {
+            if (bareLinks[0] <= 0) break;
+            if (match.start > at) spans.add(new Span(gap.substring(at, match.start), style));
+            spans.add(new Span(gap.substring(match.start, match.end), style, match.href));
+            at = match.end;
+            bareLinks[0]--;
+        }
+        if (at < gap.length()) spans.add(new Span(gap.substring(at), style));
+    }
+
     /** 递归收集行内富文本 span；style 继承当前样式（可组合：boldcode 等） */
-    private static void walkInline(Node node, String style, String href, List<Span> spans) {
+    private static void walkInline(Node node, String style, String href, List<Span> spans, int[] bareLinks) {
         String target = linkHref(node);
         if (target != null) {
             int before = spans.size();
             if (node.hasChildren()) {
-                for (Node child : node.getChildren()) walkInline(child, style, target, spans);
+                for (Node child : node.getChildren()) walkInline(child, style, target, spans, bareLinks);
             } else {
                 // 自动链接没有 Text 子节点。
                 String label = node instanceof MailLink ? ((MailLink) node).getText().toString()
@@ -308,7 +334,7 @@ public class MarkdownRenderer {
             if (spans.size() == before) spans.add(new Span(target, style, target));
         } else if (node instanceof Text) {
             String t = ((Text) node).getChars().toString();
-            if (href != null || !LOCATION.matcher(t).find()) {
+            if (href != null || !(LOCATION.matcher(t).find() || BarePaths.couldContain(t))) {
                 if (!t.isEmpty()) spans.add(new Span(t, style, href));
                 return;
             }
@@ -317,25 +343,26 @@ public class MarkdownRenderer {
             Matcher m = LOCATION.matcher(t);
             int at = 0;
             while (m.find()) {
-                if (m.start() > at) spans.add(new Span(t.substring(at, m.start()), style, null));
+                // 先按“路径:行号”切；空隙里再找裸路径（Win7 内网适配开发文档 T7），两种规则不重叠
+                bareGap(t, at, m.start(), style, spans, bareLinks);
                 String column = m.group(3);
                 spans.add(new Span(m.group(), style, m.group(1) + "#L" + m.group(2) + (column == null ? "" : ":" + column)));
                 at = m.end();
             }
-            if (at < t.length()) spans.add(new Span(t.substring(at), style, null));
+            bareGap(t, at, t.length(), style, spans, bareLinks);
         } else if (node instanceof Code) {
             String t = stripCodeMarks(((Code) node).getChars().toString());
             if (!t.isEmpty()) spans.add(new Span(t, style + "code", href));
         } else if (node instanceof StrongEmphasis) {
-            for (Node child : node.getChildren()) walkInline(child, style + "bold", href, spans);
+            for (Node child : node.getChildren()) walkInline(child, style + "bold", href, spans, bareLinks);
         } else if (node instanceof Emphasis) {
-            for (Node child : node.getChildren()) walkInline(child, style + "italic", href, spans);
+            for (Node child : node.getChildren()) walkInline(child, style + "italic", href, spans, bareLinks);
         } else if (node instanceof Strikethrough) {
-            for (Node child : node.getChildren()) walkInline(child, style + "strike", href, spans);
+            for (Node child : node.getChildren()) walkInline(child, style + "strike", href, spans, bareLinks);
         } else if (node instanceof SoftLineBreak || node instanceof HardLineBreak) {
             spans.add(new Span("\n", style, href));
         } else {
-            for (Node child : node.getChildren()) walkInline(child, style, href, spans);
+            for (Node child : node.getChildren()) walkInline(child, style, href, spans, bareLinks);
         }
     }
 
