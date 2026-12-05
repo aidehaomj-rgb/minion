@@ -106,6 +106,34 @@ public class ChildTaskCoordinatorFTest {
         Path root=Files.createTempDirectory("minion-f-journal-");Path journal=root.resolve(".minion/coordinator.json");try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->done(root,a.stepId))){c.setCapacity(0);c.journal(journal);c.submitBatch(Collections.singletonList(task("pending")));assertTrue(Files.size(journal)>0);}
         byte[] before=Files.readAllBytes(journal);try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->done(root,a.stepId))){try{c.journal(journal);fail();}catch(java.io.IOException expected){}assertArrayEquals(before,Files.readAllBytes(journal));c.restoreFromFile(journal);assertEquals("cancelled",c.record("pending").status);}
     }
+    @Test public void queueWaitDoesNotConsumeTheExecutionTimeout()throws Exception{
+        Path root=Files.createTempDirectory("minion-f-queue-timeout-");CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
+        try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->{
+            if("blocker".equals(a.stepId)){entered.countDown();while(release.getCount()>0)try{release.await();}catch(InterruptedException ignored){}}
+            return done(root,a.stepId);
+        })){
+            ChildTaskCoordinator.Assignment blocker=task("blocker"),queued=task("queued");
+            blocker.mode=queued.mode="explore";blocker.scope=queued.scope=Collections.singletonList(".");
+            blocker.timeoutMillis=10000;queued.timeoutMillis=1000;
+            c.submitBatch(Collections.singletonList(blocker));assertTrue(entered.await(2,TimeUnit.SECONDS));
+            JsonObject args=new Gson().toJsonTree(queued).getAsJsonObject();args.addProperty("queueTimeoutMillis",5000);
+            c.submitBatchArgs(Collections.singletonList(args));
+            Thread.sleep(1200);
+            assertEquals("排队不能耗尽执行时限", "queued", c.record("queued").status);
+            release.countDown();waitFor(()->"returned_needs_review".equals(c.record("queued").status));
+            assertTrue(c.record("queued").startedAt-c.record("queued").submittedAt>=1000);
+        }finally{release.countDown();}
+    }
+    @Test public void queueHasItsOwnBoundedTimeout()throws Exception{
+        Path root=Files.createTempDirectory("minion-f-queue-deadline-");
+        try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->done(root,a.stepId))){
+            c.setCapacity(0);ChildTaskCoordinator.Assignment queued=task("queued");queued.timeoutMillis=10000;
+            JsonObject args=new Gson().toJsonTree(queued).getAsJsonObject();args.addProperty("queueTimeoutMillis",1000);
+            c.submitBatchArgs(Collections.singletonList(args));
+            waitFor(()->"timed_out".equals(c.record("queued").status));
+            assertEquals("排队超时",c.record("queued").error);assertEquals(0,c.activeExecutions());
+        }
+    }
     @Test public void toolPoolOfOneCanEnqueueWhileIndependentRunnerIsBusy()throws Exception{
         Path root=Files.createTempDirectory("minion-f-toolpool-");CountDownLatch release=new CountDownLatch(1);ExecutorService tools=Executors.newSingleThreadExecutor();
         try(ChildTaskCoordinator c=new ChildTaskCoordinator(root,"parent",1,1,(a,cancel)->{release.await();return done(root,a.stepId);})){TaskTool tool=new TaskTool(c);for(int i=0;i<2;i++){final int n=i;ToolResult r=tools.submit(()->{JsonObject a=new Gson().toJsonTree(task("pool"+n)).getAsJsonObject();return tool.execute(a);}).get(1,TimeUnit.SECONDS);assertTrue(r.output,r.ok);}assertEquals(2,c.snapshot().records.size());}

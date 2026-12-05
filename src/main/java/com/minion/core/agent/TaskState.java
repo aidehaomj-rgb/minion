@@ -86,6 +86,9 @@ public final class TaskState {
         public Integer coordinatedAttempt;
         /** 路线图 T15：运行期送达的补充指令（来源前缀 + 正文摘要），只增不减；旧记录没有该字段时为空列表 */
         public List<String> steers = new ArrayList<String>();
+        /** 已返回后的显式续跑次数与最近一次补充；失败重试不计入。 */
+        public int continuations;
+        public String lastContinuation;
     }
 
     /** begin() 的判定本身、不改状态：这条输入是否沿用它所属的任务。意图守卫据此决定要不要为新输入花一次小调用。 */
@@ -509,6 +512,11 @@ public final class TaskState {
         List<Child> next=new ArrayList<Child>();boolean found=false;
         for(Child old:children){Child c=copy(old);if(c.id.equals(childId)){found=true;if(c.steers==null)c.steers=new ArrayList<String>();
             if(c.steers.size()>=20)c.steers.remove(0);c.steers.add(note.length()>2000?note.substring(0,2000):note);}next.add(c);}
+        if(found)children=next;return found;
+    }
+    public synchronized boolean recordChildContinuation(String childId,String note) {
+        List<Child> next=new ArrayList<Child>();boolean found=false;
+        for(Child old:children){Child c=copy(old);if(c.id.equals(childId)){found=true;c.continuations++;c.lastContinuation=note;}next.add(c);}
         if(found)children=next;return found;
     }
     public synchronized void coordinateChild(String childId,String step){

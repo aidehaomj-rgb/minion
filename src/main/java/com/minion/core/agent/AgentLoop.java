@@ -119,6 +119,7 @@ public class AgentLoop {
     private volatile String childExploreDefaultTier="inherit";
     private volatile java.util.function.Supplier<String> childExploreDefaultTierSupplier;
     private volatile ChildTaskHost childHost;
+    private final Map<String,String> childContinuationNotes=new java.util.concurrent.ConcurrentHashMap<String,String>();
     private final List<ChildTaskHost> retiredChildHosts=new java.util.concurrent.CopyOnWriteArrayList<ChildTaskHost>();
     public void setRootedRuntimeFactory(RootedRuntimeFactory factory){rootedRuntimeFactory=factory;}
     public void setChildModelTierResolver(java.util.function.Function<String,String> resolver){childModelTierResolver=resolver;}
@@ -1136,6 +1137,19 @@ public class AgentLoop {
         }
     }
 
+    /** 修订退役只取消排队与写任务；已在跑的只读调查没有副作用，可完成并走原回执通道。 */
+    private void retireBackgroundChildren(java.util.function.Predicate<BackgroundChild> which,String reason){
+        List<BackgroundChild> targets;
+        synchronized(backgroundLock){targets=new ArrayList<BackgroundChild>(backgroundChildren.values());}
+        for(BackgroundChild job:targets){
+            if(!which.test(job))continue;
+            boolean soft;
+            synchronized(backgroundLock){soft=job.started&&!job.finished.get()&&"explore".equals(job.mode);}
+            if(soft)continue;
+            cancelBackgroundChildren(candidate->candidate==job,reason);
+        }
+    }
+
     /** 当前任务/修订下是否还有后台子任务在排队或运行 */
     private boolean backgroundChildrenBusy() {
         String task = session.taskState.id;
@@ -1418,7 +1432,12 @@ public class AgentLoop {
             // 构造期（新建客户端、注册工具）里被 child_cancel：登记后先看一眼任务状态，别让已取消的子 Agent 照样跑完
             {TaskState.Child latest=session.taskState.child(child.id);
              if(latest!=null&&"cancelled".equals(latest.status))return "子Agent失败: 已取消，未执行";}
-            if(resume) sub.restoreRecord(record);
+            if(resume){
+                sub.restoreRecord(record);
+                String continuation=childContinuationNotes.get(child.id);
+                if(continuation!=null&&!sub.offerSteering(continuation,false))
+                    throw new IllegalArgumentException("续跑补充未能进入子Agent队列，本次未执行");
+            }
             else if(java.nio.file.Files.exists(record)) sub.archiveExistingRecord();
             session.taskState.configureChild(child.id,child.mode,child.allowedTools,runtime.model,record.toString());
             childRunStarted.set(Boolean.TRUE);   // 从这里起子 Agent 可能已经留下副作用：之后的失败按“结果不确定”交回
@@ -1480,6 +1499,36 @@ public class AgentLoop {
                     +"，本次用户消息以来已重试 "+runBudget.manualRetries()+" 次；每来一条新用户消息重新计数，"
                     +"要调高请改 config.properties 的 agent.run.maxManualRetries）";
         String result=executeChild(child,!retry); persistSession(); return result;
+    }
+    private ToolResult continueChild(JsonObject args){
+        String id=text(args,"childId","").trim(),note=text(args,"note","").trim();
+        if(id.isEmpty())return ToolResult.errorWithoutSideEffects("child_continue 需要提供 childId");
+        if(note.isEmpty())return ToolResult.errorWithoutSideEffects("child_continue 需要提供 note（本次续跑的新要求）");
+        if(note.length()>4000)return ToolResult.errorWithoutSideEffects("child_continue 的 note 最多4000字符，请把长资料落文件后引用路径");
+        TaskState.Child child=session.taskState.child(id);
+        if(child==null||!java.util.Objects.equals(session.taskState.id,child.taskId))
+            return ToolResult.errorWithoutSideEffects("只能续跑当前任务的子Agent");
+        if(child.coordinatedStep!=null)
+            return ToolResult.errorWithoutSideEffects("协调记录必须保留scope/attempt契约，不能绕过协调器续跑；失败后核对副作用并child_retry");
+        if(activeChildren.containsKey(id))return ToolResult.errorWithoutSideEffects("子Agent仍在运行，运行中补充请用child_steer");
+        if(!"returned_needs_review".equals(child.status)&&!"reviewed".equals(child.status))
+            return ToolResult.errorWithoutSideEffects("child_continue 仅用于已返回/已复核的子Agent；失败、取消或超时请核对副作用后child_retry");
+        if(childContinuationNotes.putIfAbsent(id,note)!=null)
+            return ToolResult.errorWithoutSideEffects("该子Agent已有续跑正在登记，未重复执行");
+        Boolean previous=childRunStarted.get();childRunStarted.set(Boolean.FALSE);
+        try{
+            String result=executeChild(child,true);
+            boolean started=Boolean.TRUE.equals(childRunStarted.get());
+            if(started){
+                session.taskState.recordChildContinuation(id,note);
+                persistSession();
+                return ToolResult.success(result);
+            }
+            return ToolResult.errorWithoutSideEffects(result);
+        }finally{
+            childContinuationNotes.remove(id,note);
+            if(previous==null)childRunStarted.remove();else childRunStarted.set(previous);
+        }
     }
     public boolean stopSubAgent(String id) {
         boolean stopped = false;
@@ -4656,9 +4705,9 @@ public class AgentLoop {
             if(receipts!=null)pendingControlNotices.add(Message.taskControl(receipts));
         }
         retiredChildHosts.removeIf(h->!h.mutationsPending());
-        // §8.1 同理：指令修订后旧修订派发的后台子Agent停止（保留回执，不自动重派）
-        cancelBackgroundChildren(job -> !job.matches(session.taskState.id,session.taskState.revision()),
-                "用户指令已修订，旧后台子任务停止；保留回执");
+        // 旧修订的排队与写任务停止；已运行的只读调查保留到返回，结果仍走原通知与转录。
+        retireBackgroundChildren(job -> !job.matches(session.taskState.id,session.taskState.revision()),
+                "用户指令已修订，旧后台排队/写任务停止；只读调查可完成并保留回执");
     }
     public ToolResult submitCoordinatedChild(JsonObject args){
         try{
@@ -4750,6 +4799,7 @@ public class AgentLoop {
     public ToolResult controlChildren(JsonObject args){
         try{
             String action=ToolArguments.text(args,"action","");
+            if("child_continue".equals(action))return continueChild(args);
             if("child_steer".equals(action)){
                 // 路线图 T15：给运行中的子 Agent 补充一句指令；它在当前工具批结束后的轮间安全点消费，不被打断
                 String steerId=text(args,"childId",""),steerNote=text(args,"note","");

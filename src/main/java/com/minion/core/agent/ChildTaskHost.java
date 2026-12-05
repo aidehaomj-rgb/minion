@@ -120,6 +120,16 @@ public final class ChildTaskHost implements AutoCloseable {
             item.addProperty("executionRoot",r.executionRoot);item.addProperty("requiresMerge",r.assignment.requiresMerge);
             // 运行中的记录带上进展：主 Agent（和用户）据此判断谁卡住了，决定等待还是 child_cancel
             if(r.childId!=null&&r.startedAt>0)item.addProperty("runningSeconds",Math.max(0,(System.currentTimeMillis()-r.startedAt)/1000));
+            if("queued".equals(r.status)||"running".equals(r.status)){
+                long now=System.currentTimeMillis(),anchor="queued".equals(r.status)?r.submittedAt:r.startedAt;
+                long timeoutLimit="queued".equals(r.status)?r.assignment.queueTimeoutMillis:r.assignment.timeoutMillis;
+                if(anchor>0&&timeoutLimit>0){
+                    long remaining=Math.max(0,anchor+timeoutLimit-now);
+                    if("queued".equals(r.status))item.addProperty("queueSeconds",Math.max(0,(now-anchor)/1000));
+                    item.addProperty("remainingTimeoutSeconds",remaining/1000);
+                    if(remaining<=timeoutLimit/5)item.addProperty("timeoutWarning",true);
+                }
+            }
             if(r.childId!=null&&coordinator.executionAlive(r.assignment.stepId))
                 item.addProperty("threadAlive",true);   // 记录已终态（超时/取消/失败）但线程还没退出：名额、写租约、写闸门仍被它占着
             if(coordinator.waitingForWriteLease(r.assignment.stepId))

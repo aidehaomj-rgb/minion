@@ -56,7 +56,7 @@ public class TaskTool implements Tool {
         boolean structured = dispatcher != null;
         JsonObject schema = SchemaGenerator.objectSchema("派发子 agent",
                 new String[]{"description", "prompt", "mode", "allowedTools", "subagent_type", "run_in_background",
-                        "isolatedOutput", "modelTier", "stepId", "scope", "dependsOn", "acceptance", "timeoutMillis",
+                        "isolatedOutput", "modelTier", "stepId", "scope", "dependsOn", "acceptance", "timeoutMillis", "queueTimeoutMillis",
                         "requiresMerge", "revision", "assignments"},
                 structured
                         ? new String[]{"description", "stepId", "scope", "dependsOn", "acceptance"}
@@ -78,7 +78,8 @@ public class TaskTool implements Tool {
         array(props, "scope", "仅结构化用法需要。允许写入的相对路径前缀数组，如 [\"src/\"]；只读任务可填 [\".\"]。");
         array(props, "dependsOn", "仅结构化用法需要。依赖的前置 stepId 数组；没有依赖填 []。");
         describe(props, "acceptance", "仅结构化用法需要。验收条件：子 agent 必须交付什么、用什么证据证明。");
-        typed(props, "timeoutMillis", "integer", "可选。子任务时限（毫秒），1000 到 86400000。单个子任务默认 600000；批量分工默认 1800000（30 分钟），从登记起算、包含排队时间。");
+        typed(props, "timeoutMillis", "integer", "可选。实际执行时限（毫秒），1000 到 86400000。单个子任务默认 600000；批量分工默认 1800000（30 分钟），从真正开始执行起算。");
+        typed(props, "queueTimeoutMillis", "integer", "仅协调队列使用。排队时限（毫秒），1000 到 86400000；省略则与 timeoutMillis 相同，不再让排队占用执行时限。");
         typed(props, "requiresMerge", "boolean", "可选。true=在独立 worktree 执行，子任务可在 worktree 内用 Bash/Build 编译测试自测（不能提交），返回后需要合并验证。");
         typed(props, "revision", "integer", "仅结构化用法需要。当前任务修订号，即任务状态里“指令修订: N”的 N。");
         JsonObject batchProp = new JsonObject();
@@ -87,7 +88,7 @@ public class TaskTool implements Tool {
                 + "每个元素是一条分工对象；用 assignments 时顶层只读 assignments 与 revision（省略即当前修订），"
                 + "顶层 stepId/scope 等单条键可不填。整批原子：任一条非法整批不登记。");
         JsonObject item = SchemaGenerator.objectSchema("一条子任务分工",
-                new String[]{"stepId", "description", "mode", "modelTier", "scope", "dependsOn", "acceptance"},
+                new String[]{"stepId", "description", "mode", "modelTier", "scope", "dependsOn", "acceptance", "timeoutMillis", "queueTimeoutMillis"},
                 new String[]{"stepId", "description", "acceptance"});
         JsonObject itemProps = item.getAsJsonObject("properties");
         describe(itemProps, "stepId", "本步唯一标识：英文、数字、下划线、点、短横线，如 extract-1；批内不能重复。");
@@ -97,6 +98,8 @@ public class TaskTool implements Tool {
         array(itemProps, "scope", "允许写入的相对路径前缀数组，如 [\"src/\"]；只读任务可填 [\".\"]。");
         array(itemProps, "dependsOn", "依赖的前置 stepId 数组；没有依赖填 [] 或省略。");
         describe(itemProps, "acceptance", "验收条件：子 agent 必须交付什么、用什么证据证明。");
+        typed(itemProps, "timeoutMillis", "integer", "实际执行时限，从真正开始执行起算。");
+        typed(itemProps, "queueTimeoutMillis", "integer", "排队时限；省略与 timeoutMillis 相同。");
         batchProp.add("items", item);
         props.add("assignments", batchProp);
         schema.addProperty("additionalProperties", false);

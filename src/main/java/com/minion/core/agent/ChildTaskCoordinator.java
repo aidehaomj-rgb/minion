@@ -26,8 +26,10 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         public String stepId, description, prompt="", acceptance, mode="worker", allowedTools="", modelTier="inherit";
         public List<String> scope=new ArrayList<String>(), dependsOn=new ArrayList<String>();
         public boolean isolatedOutput, requiresMerge;
-        /** 从登记开始计时，包含排队；1 秒到 24 小时，防止依赖无限等待。 */
+        /** 实际执行时限；1 秒到 24 小时。 */
         public long timeoutMillis=30*60*1000L;
+        /** 排队时限；0 = 与 timeoutMillis 相同，旧快照也按此回填。 */
+        public long queueTimeoutMillis;
     }
     public static final class Outcome {
         public boolean success;
@@ -143,6 +145,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         if(args.has("modelTier"))a.modelTier=string(args,"modelTier");
         if(args.has("isolatedOutput"))a.isolatedOutput=args.get("isolatedOutput").getAsBoolean();if(args.has("requiresMerge"))a.requiresMerge=args.get("requiresMerge").getAsBoolean();
         if(args.has("timeoutMillis"))a.timeoutMillis=args.get("timeoutMillis").getAsLong();
+        if(args.has("queueTimeoutMillis"))a.queueTimeoutMillis=args.get("queueTimeoutMillis").getAsLong();
         return a;
     }
     public synchronized List<Record> submitBatch(List<Assignment> assignments)throws Exception{
@@ -172,6 +175,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         if(!Arrays.asList("inherit","fast","strong","vision").contains(a.modelTier))
             throw new IllegalArgumentException("modelTier 只支持 inherit/fast/strong/vision，收到「"+a.modelTier+"」");
         if(a.timeoutMillis<1000||a.timeoutMillis>TimeUnit.HOURS.toMillis(24))throw new IllegalArgumentException("timeoutMillis 须为 1000..86400000 毫秒（如 600000 表示 10 分钟），收到 "+a.timeoutMillis);
+        if(a.queueTimeoutMillis==0)a.queueTimeoutMillis=a.timeoutMillis;
+        if(a.queueTimeoutMillis<1000||a.queueTimeoutMillis>TimeUnit.HOURS.toMillis(24))throw new IllegalArgumentException("queueTimeoutMillis 须为 1000..86400000 毫秒，或省略与timeoutMillis相同，收到 "+a.queueTimeoutMillis);
         if(a.scope==null||a.scope.isEmpty())throw new IllegalArgumentException("缺少 scope：请给出允许写入的相对路径前缀数组（如 [\"src/\"]）；只读任务可填 [\".\"]");
         if(a.scope.size()>128||a.dependsOn==null||a.dependsOn.size()>128)throw new IllegalArgumentException("scope 与 dependsOn 各最多 128 项；没有依赖时 dependsOn 填 []");
         List<String> scopes=new ArrayList<String>();for(String s:a.scope){
@@ -204,7 +209,12 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
             try{persist();}catch(Exception stillFailing){return;}
         }
         long now=tickNow;boolean changed=false;
-        for(Record r:records.values())if(("queued".equals(r.status)||"running".equals(r.status))&&now-r.submittedAt>=r.assignment.timeoutMillis){stop(r,"timed_out","排队/执行超时");changed=true;}
+        for(Record r:records.values()){
+            boolean queued="queued".equals(r.status),running="running".equals(r.status);
+            if(!queued&&!running)continue;
+            long anchor=queued?r.submittedAt:r.startedAt,limit=queued?r.assignment.queueTimeoutMillis:r.assignment.timeoutMillis;
+            if(anchor>0&&now-anchor>=limit){stop(r,"timed_out",queued?"排队超时":"执行超时");changed=true;}
+        }
         boolean propagated;do{propagated=false;for(Record r:records.values())if("queued".equals(r.status))for(String dep:r.assignment.dependsOn)if(failure(records.get(dep).status)){stop(r,"cancelled","依赖未通过: "+dep);changed=propagated=true;break;}}while(propagated);
         if(changed)persist();if(recoveryHold)return;
         for(Record r:records.values()){

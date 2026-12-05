@@ -385,6 +385,34 @@ public class BackgroundChildAgentTest {
         }
     }
 
+    @Test public void oldRevisionExploreIsSoftRetiredInsteadOfInterrupted() throws Exception {
+        Rig r = newRig();
+        CountDownLatch release = new CountDownLatch(1);
+        r.child.blockUntil = release;
+        r.childReplies((id, script) -> script.addTurn("旧修订只读结果。" + AgentLoop.TASK_COMPLETE_MARKER));
+        r.loop.session().taskState.begin("调研", false);
+        try {
+            String launched = r.loop.runSubAgent(JsonParser.parseString(
+                    "{\"description\":\"旧修订只读调查\",\"mode\":\"explore\",\"run_in_background\":true}").getAsJsonObject());
+            assertTrue(launched, launched.contains("childId="));
+            long deadline = System.currentTimeMillis() + 5000;
+            while (r.child.requests.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(20);
+            assertEquals(1, r.child.requests.get());
+            r.loop.session().taskState.addGuidance("用户修订：只读旧调查可以返回，但不自动重派");
+            java.lang.reflect.Method retire = AgentLoop.class.getDeclaredMethod("retireOutdatedCoordination");
+            retire.setAccessible(true);
+            retire.invoke(r.loop);
+            Thread.sleep(300);
+            assertFalse("旧修订explore不应被中断", r.child.aborted);
+            assertEquals("running", r.children().get(0).status);
+            release.countDown();
+            r.awaitChildrenSettled(5000);
+            assertEquals("只读旧结果必须保留待复核", "returned_needs_review", r.children().get(0).status);
+        } finally {
+            release.countDown();
+        }
+    }
+
     @Test public void backgroundConcurrencyIsClampedToTheSameRangeAsTheCoordinationQueue() {
         assertEquals(1, AgentLoop.backgroundConcurrency(0));
         assertEquals(1, AgentLoop.backgroundConcurrency(-3));
