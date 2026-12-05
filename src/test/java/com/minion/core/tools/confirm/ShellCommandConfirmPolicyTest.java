@@ -56,15 +56,18 @@ public class ShellCommandConfirmPolicyTest {
         assertTrue(rm);
     }
 
-    @Test public void pythonRunCodeAsksWhenInteractiveAndKeepsTheHeuristicOtherwise() throws Exception {
+    @Test public void pythonRunCodeAsksWhenInteractiveAndRequiresOptInOtherwise() throws Exception {
         Workspace ws = new Workspace(tmp.getRoot().toString());
         PythonTool tool = new PythonTool(ws, new PythonRuntime("python-missing-for-test"));
         assertTrue("run_code 是任意代码，交互时一律确认", tool.isHighRisk(python("run_code", "open('x.txt','w').write('hi')")));
         assertFalse("status 只是查看环境", tool.isHighRisk(python("status", null)));
         Boolean plain = ConfirmGate.nonInteractive(() -> tool.isHighRisk(python("run_code", "print(1 + 1)")));
         Boolean removes = ConfirmGate.nonInteractive(() -> tool.isHighRisk(python("run_code", "import shutil; shutil.rmtree('x')")));
-        assertFalse(plain);
+        assertTrue("默认后台任意run_code都按高危拒绝", plain);
         assertTrue(removes);
+        PythonTool optIn = new PythonTool(ws, new PythonRuntime("python-missing-for-test"), true);
+        assertFalse("显式opt-in后才恢复旧的分析启发式", ConfirmGate.nonInteractive(() -> optIn.isHighRisk(python("run_code", "print(1 + 1)"))));
+        assertTrue("opt-in仍保留危险子串检查", ConfirmGate.nonInteractive(() -> optIn.isHighRisk(python("run_code", "import shutil; shutil.rmtree('x')"))));
     }
 
     /** 内容级规则以前只对 Bash 生效：针对 Python 的 deny 规则永远匹配不上 */
