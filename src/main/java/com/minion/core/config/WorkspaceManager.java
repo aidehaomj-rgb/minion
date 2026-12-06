@@ -93,7 +93,10 @@ public class WorkspaceManager {
                 trimOrNull(projectSkillsDir));
         if (!pathsUsable(c)) return false;
         workspaces.add(c);
-        save();
+        if (!save()) {
+            workspaces.remove(c);
+            return false;
+        }
         return true;
     }
 
@@ -116,20 +119,33 @@ public class WorkspaceManager {
         newName = newName.trim(); // 先 trim 再校验
         if (!isValidName(newName, namesExcept(oldName))) return false;
         WorkspaceConfig w = get(oldName);
+        String previousCurrent = currentName;
         w.workSpaceName = newName;
-        // 会话目录随工作空间名迁移（目录不存在则跳过）
+        // 会话目录随工作空间名迁移（目录不存在则跳过）；配置写失败时目录也回滚。
         Path oldDir = sessionDirFor(file.getParent(), oldName);
         Path newDir = sessionDirFor(file.getParent(), newName);
+        boolean moved = false;
         if (Files.isDirectory(oldDir)) {
             try {
                 Files.move(oldDir, newDir);
+                moved = true;
             } catch (IOException e) {
                 w.workSpaceName = oldName; // 迁移失败回滚
                 return false;
             }
         }
         if (currentName.equals(oldName)) currentName = newName;
-        save();
+        if (!save()) {
+            w.workSpaceName = oldName;
+            currentName = previousCurrent;
+            if (moved) {
+                try { Files.move(newDir, oldDir); }
+                catch (IOException rollbackFailure) {
+                    System.err.println("[minion] 会话目录回滚失败: " + rollbackFailure.getMessage());
+                }
+            }
+            return false;
+        }
         return true;
     }
 
@@ -144,10 +160,18 @@ public class WorkspaceManager {
         WorkspaceConfig c = new WorkspaceConfig(name, trimOrNull(workDir), trimOrNull(projectMd),
                 trimOrNull(projectSkillsDir));
         if (!pathsUsable(c)) return false;
+        String previousWorkDir = w.workDir;
+        String previousProjectMd = w.projectMd;
+        String previousSkillsDir = w.projectSkillsDir;
         w.workDir = c.workDir;
         w.projectMd = c.projectMd;
         w.projectSkillsDir = c.projectSkillsDir;
-        save();
+        if (!save()) {
+            w.workDir = previousWorkDir;
+            w.projectMd = previousProjectMd;
+            w.projectSkillsDir = previousSkillsDir;
+            return false;
+        }
         return true;
     }
 
@@ -167,24 +191,37 @@ public class WorkspaceManager {
     }
 
     public boolean remove(String name) {
-        if (get(name) == null || workspaces.size() <= 1) return false;
-        workspaces.remove(get(name));
+        WorkspaceConfig removed = get(name);
+        if (removed == null || workspaces.size() <= 1) return false;
+        int index = workspaces.indexOf(removed);
+        String previousCurrent = currentName;
+        workspaces.remove(removed);
         if (currentName.equals(name)) currentName = workspaces.get(0).workSpaceName;
+        if (!save()) {
+            workspaces.add(index, removed);
+            currentName = previousCurrent;
+            return false;
+        }
+        // 配置成功落盘后才允许删除会话数据；写盘失败时目录保持原样。
         try {
             Path sessionRoot = file.getParent().resolve("session").toAbsolutePath().normalize();
             Path dir = sessionDirFor(file.getParent(), name).toAbsolutePath().normalize();
             if (dir.startsWith(sessionRoot) && !dir.equals(sessionRoot)) deleteRecursively(dir);
-        } catch (IOException ignored) {
-            // 目录删除失败不阻断配置删除
+        } catch (IOException deletionFailure) {
+            System.err.println("[minion] 会话目录删除失败（配置已删除）: " + deletionFailure.getMessage());
         }
-        save();
         return true;
     }
 
-    public void setCurrent(String name) {
-        if (get(name) == null) return;
+    public boolean setCurrent(String name) {
+        if (get(name) == null) return false;
+        String previous = currentName;
         currentName = name;
-        save();
+        if (!save()) {
+            currentName = previous;
+            return false;
+        }
+        return true;
     }
 
     /** 移动工作空间顺序（UI 拖拽排序）；名字不存在或索引越界返回 false；位置不变视为成功不落盘 */

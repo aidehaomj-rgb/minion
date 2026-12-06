@@ -267,4 +267,31 @@ public class ModelManagerTest {
         assertNotNull(models);
         assertEquals(3, models.size());
     }
+
+    @Test public void writeFailureReturnsFalseAndRollsBackEveryMutation() throws Exception {
+        Path dir = jarDir();
+        ModelManager m = ModelManager.load(dir);
+        String original = m.currentName();
+        ModelConfig edited = m.current().copy();
+        edited.apiKey = "must-not-leak-into-memory-after-failed-save";
+        Path moved = dir.resolveSibling(dir.getFileName() + "-moved");
+        Files.move(dir, moved);
+        Files.write(dir, new byte[]{1}); // 以普通文件阻塞 <jarDir>/model.json 的创建
+
+        ModelConfig added = ModelManager.createQwen();
+        added.displayName = "write-failure-probe";
+        assertFalse(m.add(added));
+        assertEquals(2, m.list().size());
+        assertNull(m.get(added.displayName));
+        assertFalse(m.update(edited));
+        assertEquals(original, m.currentName());
+        assertFalse("must-not-leak-into-memory-after-failed-save".equals(m.current().apiKey));
+        assertFalse(m.setDefault("qwen3-max"));
+        assertEquals(original, m.defaultName());
+        assertFalse(m.setCurrent("qwen3-max"));
+        assertEquals(original, m.currentName());
+        assertFalse(m.remove("qwen3-max"));
+        assertNotNull(m.get("qwen3-max"));
+        assertFalse(Files.exists(dir.resolve("model.json")));
+    }
 }

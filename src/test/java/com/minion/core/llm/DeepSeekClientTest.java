@@ -647,24 +647,19 @@ public class DeepSeekClientTest {
         c.close();
     }
 
-    /** 域名解析失败：永久性网络故障，retryable=false（主/子循环据此短路不重试） */
+    /** 域名解析失败：永久性网络故障；用包装异常验证，不依赖本机 DNS、代理或防火墙如何回答 .invalid。 */
     @Test
-    public void unresolvableHost_isNonRetryableNetworkError() {
-        DeepSeekClient c = new DeepSeekClient("http://minion-nonexistent-host.invalid/v1/chat/completions",
-                "sk-test", "m", false, "low", "deepseek");
-        try {
-            c.streamChat(Collections.<Message>singletonList(Message.user("hi")), null, new StreamHandler() {
-                @Override public void onContent(String delta) { }
-                @Override public void onFinish(String f, Usage u, List<ToolCall> t) { }
-            });
-            fail("解析不出的域名必须报错");
-        } catch (LlmException e) {
-            assertEquals(LlmException.Type.NETWORK, e.type);
-            assertFalse("DNS 失败属永久性故障，不得进长重试", e.retryable);
-            assertTrue(e.getMessage(), e.getMessage().contains("请检查设置中的 API 地址"));
-        } finally {
-            c.close();
-        }
+    public void unresolvableHost_isNonRetryableNetworkError() throws Exception {
+        java.io.IOException wrapped = new java.io.IOException("DNS lookup failed",
+                new java.net.UnknownHostException("minion-nonexistent-host.invalid"));
+        LlmException dns = DeepSeekClient.networkFailure(wrapped);
+        assertEquals(LlmException.Type.NETWORK, dns.type);
+        assertFalse("DNS 失败属永久性故障，不得进长重试", dns.retryable);
+        assertTrue(dns.getMessage(), dns.getMessage().contains("请检查设置中的 API 地址"));
+
+        LlmException eof = DeepSeekClient.networkFailure(new java.io.EOFException("unexpected end of stream"));
+        assertEquals(LlmException.Type.NETWORK, eof.type);
+        assertTrue("EOF 是瞬时传输故障，不应被误当成 DNS 配置错误", eof.retryable);
     }
 
     /** 视觉滚动窗口（内网 1210 根因修复）：历史图片只随请求携带最近 N 张，更早的降级纯文本 */

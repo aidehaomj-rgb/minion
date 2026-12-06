@@ -170,57 +170,88 @@ public class ModelManager {
     public ModelConfig defaultModel() { return get(defaultName()); }
     public boolean setDefault(String displayName) {
         if (get(displayName) == null) return false;
+        String previous = defaultName;
         defaultName = displayName;
-        save();
+        if (!save()) {
+            defaultName = previous;
+            return false;
+        }
         return true;
     }
 
     public boolean add(ModelConfig c) {
         if (c == null || c.displayName == null || c.displayName.trim().isEmpty()) return false;
         if (get(c.displayName) != null) return false;
+        String previousCurrent = currentName;
         models.add(c);
         if (models.size() == 1) currentName = c.displayName;
-        save();
+        if (!save()) {
+            models.remove(c);
+            currentName = previousCurrent;
+            return false;
+        }
         return true;
     }
 
-    public void update(ModelConfig c) {
-        if (c == null || c.displayName == null) return;
+    public boolean update(ModelConfig c) {
+        if (c == null || c.displayName == null) return false;
         ModelConfig old = get(c.displayName);
-        if (old == null) return;
-        old.url = c.url;
-        old.apiKey = c.apiKey;
-        old.modelName = c.modelName;
-        old.provider = c.provider;
-        old.sessionId = c.sessionId;
-        old.thinking = c.thinking;
-        old.reasoningEffort = c.reasoningEffort;
-        old.maxOutputTokens = c.maxOutputTokens <= 0 ? 8192 : c.maxOutputTokens;
-        old.maxContextTokens = c.maxContextTokens;
-        old.compressThreshold = c.compressThreshold;
-        old.stableContextTokens = c.stableContextTokens;
-        old.keepRecentMessages = c.keepRecentMessages;
-        save();
+        if (old == null) return false;
+        ModelConfig merged = old.copy();
+        merged.url = c.url;
+        merged.apiKey = c.apiKey;
+        merged.modelName = c.modelName;
+        merged.provider = c.provider;
+        merged.sessionId = c.sessionId;
+        merged.thinking = c.thinking;
+        merged.reasoningEffort = c.reasoningEffort;
+        merged.maxOutputTokens = c.maxOutputTokens <= 0 ? 8192 : c.maxOutputTokens;
+        merged.maxContextTokens = c.maxContextTokens;
+        merged.compressThreshold = c.compressThreshold;
+        merged.stableContextTokens = c.stableContextTokens;
+        merged.keepRecentMessages = c.keepRecentMessages;
+        int index = models.indexOf(old);
+        models.set(index, merged);
+        if (!save()) {
+            models.set(index, old);
+            return false;
+        }
+        return true;
     }
 
     public boolean remove(String displayName) {
         ModelConfig c = get(displayName);
         if (c == null || models.size() <= 1) return false;
+        int index = models.indexOf(c);
+        String previousCurrent = currentName;
+        String previousDefault = defaultName;
         models.remove(c);
         if (currentName.equals(displayName)) currentName = models.get(0).displayName;
         if (displayName.equals(defaultName)) defaultName = currentName;
-        save();
+        if (!save()) {
+            models.add(index, c);
+            currentName = previousCurrent;
+            defaultName = previousDefault;
+            return false;
+        }
         return true;
     }
 
-    public void setCurrent(String displayName) {
-        if (get(displayName) == null) return;
+    public boolean setCurrent(String displayName) {
+        if (get(displayName) == null) return false;
+        String previousCurrent = currentName;
+        String previousDefault = defaultName;
         currentName = displayName;
         defaultName = displayName; // 保留旧“激活”API设置新会话默认值的兼容行为。
-        save();
+        if (!save()) {
+            currentName = previousCurrent;
+            defaultName = previousDefault;
+            return false;
+        }
+        return true;
     }
 
-    private void save() {
+    private boolean save() {
         // 原子写：先写 *.tmp 再 move 覆盖，避免半截文件；失败清理 tmp 并告警
         Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
         try {
@@ -232,11 +263,13 @@ public class ModelManager {
             Files.createDirectories(file.getParent());
             Files.write(tmp, new Gson().toJson(h).getBytes(StandardCharsets.UTF_8));
             Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return true;
         } catch (IOException e) {
             try {
                 Files.deleteIfExists(tmp);
             } catch (IOException ignored) { }
             System.err.println("[minion] 写入 model.json 失败: " + e.getMessage());
+            return false;
         }
     }
 

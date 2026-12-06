@@ -121,10 +121,14 @@ public class SettingsDialog {
         defaultModel.setMaxWidth(Double.MAX_VALUE);
         refreshDefaultModel(defaultModel, models);
         defaultModel.valueProperty().addListener((obs, old, selected) -> {
-            if (selected != null && !selected.equals(models.defaultName())) models.setDefault(selected);
+            if (selected != null && !selected.equals(models.defaultName()) && !models.setDefault(selected)) {
+                error("保存失败", "默认模型未修改；请检查安装目录 model.json 是否可写");
+                defaultModel.setValue(models.defaultName());
+            }
         });
         Label defaultHelp = new Label("选择后立即保存；仅影响新会话，旧会话保留原模型。");
         defaultHelp.setWrapText(true);
+        final ModelRoleSettings roleSettings = new ModelRoleSettings(models, config);
         final ListView<String> list = new ListView<String>();
         list.setCellFactory(lv -> modelListCell(models));
         refresh(list, models);
@@ -145,7 +149,8 @@ public class SettingsDialog {
             if (idx < 0) return;
             String name = list.getItems().get(idx);
             if (!canActivate(name, models.defaultName())) return;
-            models.setDefault(name);
+            if (!models.setDefault(name))
+                error("保存失败", "默认模型未修改；请检查安装目录 model.json 是否可写");
             refreshDefaultModel(defaultModel, models);
             refresh(list, models);
         });
@@ -159,22 +164,30 @@ public class SettingsDialog {
         add.setOnAction(e -> {
             ModelConfig mc = form(null);
             if (mc != null) {
-                if (!models.add(mc)) error("新建失败", "标识名非法或已存在");
-                if (models.currentName().equals(mc.displayName)) manager.applyModelChanged();
+                if (!models.add(mc)) {
+                    error("新建失败", "标识名非法、已存在，或 model.json 无法写入；配置未修改");
+                } else if (models.currentName().equals(mc.displayName)) {
+                    manager.applyModelChanged();
+                }
             }
             refresh(list, models);
             refreshDefaultModel(defaultModel, models);
+            roleSettings.refresh();
         });
         edit.setOnAction(e -> {
             int idx = list.getSelectionModel().getSelectedIndex();
             if (idx < 0) return;
             ModelConfig mc = form(models.get(list.getItems().get(idx)));
             if (mc != null) {
-                models.update(mc);
-                manager.applyModelChanged(); // 参数修改实时生效（含运行中会话，下一轮生效）
+                if (models.update(mc)) {
+                    manager.applyModelChanged(); // 参数修改实时生效（含运行中会话，下一轮生效）
+                } else {
+                    error("保存失败", "模型配置未修改；请检查安装目录 model.json 是否可写");
+                }
             }
             refresh(list, models);
             refreshDefaultModel(defaultModel, models);
+            roleSettings.refresh();
         });
         del.setOnAction(e -> {
             int idx = list.getSelectionModel().getSelectedIndex();
@@ -186,11 +199,15 @@ public class SettingsDialog {
             a.setTitle("删除模型");
             Optional<ButtonType> r = a.showAndWait();
             if (r.isPresent() && r.get() == ButtonType.OK) {
-                if (!models.remove(name)) error("删除失败", "至少保留一个模型");
-                manager.applyModelChanged(); // 删除后 current 可能回落，统一 propagate
+                if (models.remove(name)) {
+                    manager.applyModelChanged(); // 删除后 current 可能回落，统一 propagate
+                } else {
+                    error("删除失败", "至少保留一个模型，且 model.json 必须可写；配置未修改");
+                }
             }
             refresh(list, models);
             refreshDefaultModel(defaultModel, models);
+            roleSettings.refresh();
         });
         actions.getChildren().addAll(activate, add, edit, del);
 
@@ -216,7 +233,7 @@ public class SettingsDialog {
         VBox box = new VBox(10);
         box.setPadding(new Insets(10));
         box.getChildren().addAll(new Label("新会话默认模型"), defaultModel, defaultHelp, list, actions,
-                fallbackLabel, fallbackChain, fallbackHelp);
+                fallbackLabel, fallbackChain, fallbackHelp, roleSettings.root());
         return box;
     }
 

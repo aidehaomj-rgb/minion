@@ -391,4 +391,33 @@ public class WorkspaceManagerTest {
         assertTrue(Files.exists(keep));
         assertTrue(Files.exists(jar.resolve("workspace.json")));
     }
+
+    @Test public void writeFailureRollsBackAndNeverDeletesSessions() throws Exception {
+        Path jar = jarDir();
+        WorkspaceManager m = WorkspaceManager.load(jar);
+        assertTrue(m.add("projA", dir("a"), "", null));
+        assertTrue(m.setCurrent("projA"));
+        Path session = WorkspaceManager.sessionDirFor(jar, "projA").resolve("keep.json");
+        Files.createDirectories(session.getParent());
+        Files.write(session, new byte[]{1});
+        WorkspaceConfig changed = m.get("projA");
+        String oldWorkDir = changed.workDir;
+        Path moved = jar.resolveSibling(jar.getFileName() + "-moved");
+        Files.move(jar, moved);
+        Files.write(jar, new byte[]{1}); // 后续 workspace.json 写入必然失败
+
+        assertFalse(m.add("projB", dir("b"), "", null));
+        assertNull(m.get("projB"));
+        assertFalse(m.update("projA", dir("c"), "", null));
+        assertEquals(oldWorkDir, m.get("projA").workDir);
+        assertFalse(m.rename("projA", "renamed"));
+        assertNotNull(m.get("projA"));
+        assertNull(m.get("renamed"));
+        assertFalse(m.setCurrent("default"));
+        assertEquals("projA", m.currentName());
+        assertFalse(m.remove("projA"));
+        assertNotNull(m.get("projA"));
+        assertEquals("projA", m.currentName());
+        assertTrue(Files.exists(moved.resolve("session/projA/keep.json")));
+    }
 }

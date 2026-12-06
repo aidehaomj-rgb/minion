@@ -76,7 +76,7 @@ public final class FeatureFlags {
             {"team.enabled", "false", "8.2", "重启", false},
             {"agent.coordinatorMode", "false", "8.3", "重启", false},
             {"session.transcript.jsonl", "false", "9.1", "新会话", false},
-            {"checkpoint.messageLevel", "false", "9.2", "新会话", false},
+            {"checkpoint.messageLevel", "true", "9.2", "新会话", false},
             {"session.cleanupPeriodDays", "0", "9.1", "重启", false},
             {"lsp.enabled", "false", "3.1", "重启", false},
             {"ide.bridge.enabled", "false", "12.3", "重启", false},

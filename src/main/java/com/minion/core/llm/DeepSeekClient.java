@@ -477,9 +477,7 @@ public class DeepSeekClient implements LlmClient {
             if (watchdogFired[0]) throw new LlmException(LlmException.Type.TIMEOUT,
                     "请求超时：" + thresholdText() + "内未收到模型输出", true);
             if (isTimeout(e)) throw new LlmException(LlmException.Type.TIMEOUT, "请求超时: " + e.getMessage(), true);
-            if (isDnsFailure(e)) throw new LlmException(LlmException.Type.NETWORK,
-                    "网络错误: " + e.getMessage() + "（域名无法解析，请检查设置中的 API 地址）", false);
-            throw new LlmException(LlmException.Type.NETWORK, "网络错误: " + e.getMessage(), true);
+            throw networkFailure(e);
         } finally {
             metric.networkEnd();
             watchdog.cancel(false); inFlightCalls.remove(call);
@@ -709,11 +707,7 @@ public class DeepSeekClient implements LlmClient {
             if (isTimeout(e)) {
                 throw new LlmException(LlmException.Type.TIMEOUT, "请求超时: " + e.getMessage(), true);
             }
-            if (isDnsFailure(e)) {
-                throw new LlmException(LlmException.Type.NETWORK,
-                        "网络错误: " + e.getMessage() + "（域名无法解析，请检查设置中的 API 地址）", false);
-            }
-            throw new LlmException(LlmException.Type.NETWORK, "网络错误: " + e.getMessage(), true);
+            throw networkFailure(e);
             }
         } finally {
             metric.networkEnd();
@@ -917,10 +911,17 @@ public class DeepSeekClient implements LlmClient {
                 ? (firstTokenTimeoutMs / 1000) + " 秒" : firstTokenTimeoutMs + " 毫秒";
     }
 
+    /** 将网络异常映射为统一重试语义；独立方法便于不依赖本机 DNS/代理环境做确定性测试。 */
+    static LlmException networkFailure(IOException e) {
+        if (isDnsFailure(e)) return new LlmException(LlmException.Type.NETWORK,
+                "网络错误: " + e.getMessage() + "（域名无法解析，请检查设置中的 API 地址）", false);
+        return new LlmException(LlmException.Type.NETWORK, "网络错误: " + e.getMessage(), true);
+    }
+
     /** 域名解析失败（API 地址配错 / 本机断网）：永久性故障，标记 retryable=false 交调用方短路。
      *  okhttp 可能直抛 UnknownHostException，也可能包成 IOException，故沿 cause 链查（限深 5 层防自环）。
      *  只认 DNS——ConnectException（服务重启期必然短暂拒连）与 SSLException 仍按可恢复处理 */
-    private boolean isDnsFailure(Throwable e) {
+    private static boolean isDnsFailure(Throwable e) {
         Throwable t = e;
         for (int i = 0; i < 5 && t != null; i++) {
             if (t instanceof java.net.UnknownHostException) return true;

@@ -42,6 +42,9 @@ public interface LlmClient {
     /** 只取消指定线程发起的结束检查，不影响共享客户端上的其他请求。 */
     default void cancelStopReview(Thread owner) { }
 
+    /** 返回指定内部角色使用的视图。普通客户端不区分角色，保持原行为。 */
+    default LlmClient forRole(String role) { return this; }
+
     /** 中断进行中的请求（Ctrl+C / 用户打断） */
     default void cancel() { }
 
