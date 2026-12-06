@@ -56,30 +56,32 @@ public final class DocumentTool implements Tool {
     }
     @Override public String name() { return "Document"; }
     @Override public String description() {
-        return "离线文档：inspect/extract；schema(path=文件给出章节树/表头类型/书签大纲，path=目录给出各文档结构摘要)；OFD用ofd_read按页提取文字，ofd_view附页内嵌扫描图/方位裁剪，ofd_ocr用已有本地Tesseract读内嵌图（非整页渲染/验签）；GD用gd_read（识别PDF/OFD内容；原生书生GD须给出exportPath或配置离线转换程序），gd_view显示PDF副本某页或OFD内嵌图；PDF用pdf_read按页文字/pdf_view单页图像(页码1起、dpi72-200、x/y/width/height裁剪、rotate旋转)；ocr执行本地图片OCR并附原图/ocr_status；pdf_merge/pdf_split；docx_create/docx_replace/pptx_create；docx_template模板占位符/docx_report带来源材料(章节可配images插图)/pptx_report标题页+分节幻灯片(要点/表格/配图)/docx_validate结构核验/office_preview转PDF。配图先用 Chart 工具按真实数据生成PNG。";
+        return "离线文档：inspect/extract/schema结构读取；OFD/GD用ofd_read、ofd_view、ofd_ocr、gd_read、gd_view；PDF用pdf_read/pdf_view，pdf_merge/pdf_split合并拆分，pdf_pages旋转/裁剪/删除/重排，pdf_ocr用本地Tesseract添加不可见文字层；pdf_bookmarks写入真实页书签，pdf_extract_images递归提取去重位图，pdf_redact按坐标永久重栅格化脱敏，pdf_table按显式行列坐标提取文本层表格为CSV；ocr识别图片/ocr_status检查引擎；docx_create/docx_replace/pptx_create；docx_template模板占位符、docx_mail_merge最多500行批量套打并出回执、docx_compare对比正文/表格/页眉页脚并生成报告、docx_report带来源材料、docx_patch按段落/标题/单元格/文字定点修改、docx_review结构与显式规范检查、docx_format按显式配置排版、pptx_report复用可选PPTX模板并生成幻灯片/原生图表/备注、pptx_patch按页和shapeId/shapeName局部改文字、docx_validate结构核验；office_preview/office_convert/office_batch_convert统一调用本机Office/WPS/LibreOffice把DOCX/PPTX/XLSX转PDF并返回真实引擎。生成或转换后仍须pdf_view逐页复核。配图先用Chart按真实数据生成PNG。";
     }
     @Override public JsonObject schema() {
         JsonObject schema=SchemaGenerator.objectSchema("Word/PDF/OFD/GD/PPT 文档工具",
-                new String[]{"action","path","paths","outputPath","exportPath","data","find","replace","startPage","endPage","pageTextOffset","imageIndex","dpi","x","y","width","height","rotate","language","psm"}, new String[]{"action"});
+                new String[]{"action","path","otherPath","paths","outputPath","exportPath","data","find","replace","startPage","endPage","pageTextOffset","imageIndex","dpi","x","y","width","height","rotate","language","psm","fontPath","minConfidence","autoOrient"}, new String[]{"action"});
         schema.getAsJsonObject("properties").getAsJsonObject("data").addProperty("description",
-                "JSON字符串。docx_template: {fields:{占位符名:文字}}，模板为{{名}}；docx_report: {title,fields,styles:{body:样式名},evidence:[{id,source,location}],sections:[{heading,level:1,status:原文/分析/已核对/待核实,evidenceIds:[id],paragraphs:[文字],tables:[二维数组],images:[{path,caption,widthCm}]}]}，原文/已核对必须有证据ID，登记不代表已核验；pptx_report: {title,subtitle,sections:[{heading,bullets:[文字],tables:[二维数组],images:[{path,caption}]}]}，每个小节一页，配图单独成页。images 的 path 须是工作区内的 PNG/JPG（如 Chart 工具的输出）。");
+                "JSON字符串。docx_template:{fields:{名:文字}}；docx_mail_merge:{rows:[{字段:值}],nameField:文件名可选字段,conflict:error|skip|overwrite,resume:false,continueOnError:true}，outputPath为输出目录；docx_compare用otherPath指定第二个DOCX；docx_report:{title,fields,styles,evidence:[{id,source,location}],sections:[...]}，原文/已核对必须有证据ID；docx_patch:{operations:[{type:paragraph,index:1,text:文字}|{type:heading,match:标题,text:文字,occurrence:1}|{type:cell,table:1,row:1,column:1,text:文字}|{type:replace,find:旧文字,replace:新文字,scope:body|all}],allowNoop:false}；docx_review:{rules:{requiredFonts:[字体],bodyFontSizePt:数值,datePattern:正则,requiredAttachments:[文字]}}；docx_format:{page:{marginCm:数值},body:{font:字体,sizePt:数值,lineSpacing:数值},headings:{1:{font:字体,sizePt:数值,bold:布尔}},table:{font:字体,sizePt:数值}}，仅修改明确提供的配置；pptx_report:{title,subtitle,keepTemplateSlides:false,sections:[{heading,bullets,tables,notes,charts:[{type:column|bar|line|pie,title,categories:[...],series:[{name,values:[数值]}]}],images}]}，path可指定PPTX模板；pptx_patch:{operations:[{slide:1,shapeId:可选,shapeName:可选,find:旧文字,replace:新文字}]}，也可用{text:新文字}并必须指定形状；pdf_pages:{rotate:[{pages:[1],angle:90}],crop:[{pages:[1],x:0,y:0,width:300,height:400}],deletePages:[2],order:[3,1]}，order含全部保留源页码；pdf_bookmarks:{items:[{title:书签文字,page:1}],replaceExisting:false}；pdf_extract_images:{pages:[1,2],overwrite:false}，省略pages处理全部页；pdf_redact:{dpi:150,regions:[{pages:[1],x:0,y:0,width:100,height:30}]}，坐标相对cropBox且原点左下，输出所有页均重栅格化；pdf_table:{regions:[{page:1,rowBoundaries:[0,100,200],columnBoundaries:[0,100,200]}]}，边界为cropBox相对PDF点且原点左下、严格递增，仅支持文本层和0度旋转页，扫描件先OCR；office_batch_convert:{conflict:error|skip|overwrite,resume:false,continueOnError:true}，paths为DOCX/PPTX/XLSX列表。images须为工作区内PNG/JPG。");
         schema.getAsJsonObject("properties").getAsJsonObject("startPage").addProperty("description","从1开始；pdf_view/ofd_view/ofd_ocr每次1页；pdf_read/ofd_read每次最多20页（OFD默认5页）");
         schema.getAsJsonObject("properties").getAsJsonObject("pageTextOffset").addProperty("description","只用于ofd_read；按返回的续读偏移继续同页，同时设置startPage=endPage");
         schema.getAsJsonObject("properties").getAsJsonObject("imageIndex").addProperty("description","只用于ofd_view/ofd_ocr；一页多个内嵌图时选择第几张，从1开始");
         schema.getAsJsonObject("properties").getAsJsonObject("exportPath").addProperty("description","GD操作可选：用户指定的书生阅读器导出TXT/PDF/OFD副本，不是输出路径");
-        schema.getAsJsonObject("properties").getAsJsonObject("outputPath").addProperty("description","输出新文件：模板/报告为.docx，预览为.pdf；缺LibreOffice预览会失败");
+        schema.getAsJsonObject("properties").getAsJsonObject("outputPath").addProperty("description","输出新文件：PPT模板/报告/局部编辑为.pptx，Word为.docx，PDF页面/OCR/书签/脱敏/Office转换为.pdf，pdf_table为.csv；docx_mail_merge/pdf_extract_images/office_batch_convert为输出目录；默认不覆盖源文件");
+        schema.getAsJsonObject("properties").getAsJsonObject("autoOrient").addProperty("description","pdf_ocr可选：布尔值；空白页依次尝试90/180/270度及PSM6重试，仍须人工验收方向");
+        schema.getAsJsonObject("properties").getAsJsonObject("fontPath").addProperty("description","pdf_ocr可选：支持识别语言的TTF字体；中文环境建议指定黑体/微软雅黑TTF，不联网下载字体");
         return schema;
     }
     @Override public boolean isHighRisk(JsonObject args) {
         String a=text(args,"action").toLowerCase(Locale.ROOT);
-        if (!(a.contains("create")||a.contains("replace")||a.equals("pdf_merge")||a.equals("pdf_split")||a.equals("pptx_report")
-                ||a.equals("docx_template")||a.equals("docx_report")||a.equals("office_preview"))) return false;
+        if (!(a.contains("create")||a.contains("replace")||a.equals("pdf_merge")||a.equals("pdf_split")||a.equals("pdf_pages")||a.equals("pdf_ocr")||a.equals("pptx_report")
+                ||a.equals("pptx_patch")||a.equals("docx_template")||a.equals("docx_report")||a.equals("docx_mail_merge")||a.equals("docx_compare")||a.equals("docx_patch")||a.equals("docx_format")||a.equals("pdf_bookmarks")||a.equals("pdf_extract_images")||a.equals("pdf_redact")||a.equals("pdf_table")||a.equals("office_preview")||a.equals("office_convert")||a.equals("office_batch_convert"))) return false;
         String out=text(args,"outputPath");
         return out.isEmpty()||Files.exists(resolve(out))
                 ||(a.equals("docx_report")&&Files.exists(resolve(out+".material-state.json")));
     }
     public static boolean readOnlyAction(String action) {
-        return Arrays.asList("inspect","extract","schema","pdf_read","pdf_view","ofd_read","ofd_view","ofd_ocr","gd_read","gd_view","ocr","ocr_status","docx_validate").contains(action);
+        return Arrays.asList("inspect","extract","schema","pdf_read","pdf_view","ofd_read","ofd_view","ofd_ocr","gd_read","gd_view","ocr","ocr_status","docx_validate","docx_review","pptx_review").contains(action);
     }
     @Override public ToolResult execute(JsonObject args) throws Exception {
         String action=text(args,"action").toLowerCase(Locale.ROOT);
@@ -112,7 +114,8 @@ public final class DocumentTool implements Tool {
             ToolResult r=LocalOcr.read(config==null?"tesseract":config.ocrPath(),lang,input,integer(args,"psm",3));
             if(r.ok)r.images=pixels.images;return r;
         }
-        if (java.util.Arrays.asList("docx_template","docx_report","pptx_report","docx_validate","office_preview").contains(action))
+        if ("office_batch_convert".equals(action)) return batchConvertOffice(args);
+        if (java.util.Arrays.asList("docx_template","docx_mail_merge","docx_compare","docx_report","docx_patch","docx_review","docx_format","pptx_report","pptx_review","pptx_patch","docx_validate","office_preview","office_convert").contains(action))
             return enhancedOffice(action,args);
         if ("schema".equals(action)) return schema(args);
         if ("extract".equals(action)||"inspect".equals(action)) {
@@ -130,6 +133,9 @@ public final class DocumentTool implements Tool {
         }
         if ("pdf_merge".equals(action)) return mergePdf(args);
         if ("pdf_split".equals(action)) return splitPdf(args);
+        if ("pdf_pages".equals(action)) return editPdfPages(args);
+        if ("pdf_ocr".equals(action)) return ocrPdf(args);
+        if (Arrays.asList("pdf_bookmarks","pdf_extract_images","pdf_redact","pdf_table").contains(action)) return enhancePdf(action,args);
         if ("docx_create".equals(action)||"docx_replace".equals(action)||"pptx_create".equals(action)) return pythonOffice(action,args);
         return ToolResult.error("未知 action: "+action+"；请参照Document工具说明");
     }
@@ -226,6 +232,63 @@ public final class DocumentTool implements Tool {
         } finally { doc.close(); }
     }
 
+    private ToolResult editPdfPages(JsonObject args)throws Exception{
+        Path input=requireInput(args);Path out=requireOutput(args,"pdf_pages");
+        if(out==null)return ToolResult.error("pdf_pages需要outputPath");
+        if(!"pdf".equals(ext(input))||!"pdf".equals(ext(out)))return ToolResult.error("pdf_pages输入输出须为PDF");
+        if(input.equals(out))return ToolResult.error("请输出新文件，不覆盖源PDF");
+        if(Files.size(input)>50L*1024*1024)return ToolResult.error("PDF超过50MB，请先拆分");
+        checkpoint(out,"Document.pdf_pages");
+        JsonObject data=new Gson().fromJson(text(args,"data"),JsonObject.class);
+        if(data==null)data=new JsonObject();
+        PdfPageEditor.Receipt receipt=PdfPageEditor.edit(input,out,data);
+        return ToolResult.success("已生成页面编辑副本: "+out+"\n"+receipt.summary());
+    }
+
+    private ToolResult enhancePdf(String action,JsonObject args)throws Exception{
+        Path input=requireInput(args);Path out=requireOutput(args,action);
+        if(out==null)return ToolResult.error(action+"需要工作区内outputPath");
+        if(!"pdf".equals(ext(input)))return ToolResult.error(action+"输入须为PDF");
+        if(Files.size(input)>50L*1024*1024)return ToolResult.error("PDF超过50MB，请先拆分");
+        boolean directory="pdf_extract_images".equals(action);
+        String expected="pdf_table".equals(action)?"csv":"pdf";
+        if(!directory&&(!expected.equals(ext(out))||input.equals(out)))
+            return ToolResult.error("输出须为新的."+expected+"文件，不覆盖源文件");
+        JsonObject data=new Gson().fromJson(text(args,"data"),JsonObject.class);
+        if(data==null)data=new JsonObject();
+        if("pdf_bookmarks".equals(action)){
+            checkpoint(out,"Document."+action);
+            int count=PdfEnhancements.bookmarks(input,out,data);
+            return ToolResult.success("已写入 "+count+" 个PDF书签: "+out+"；源文件未修改。");
+        }
+        if("pdf_extract_images".equals(action)){
+            List<String> images=PdfEnhancements.extractImages(input,out,data);
+            return ToolResult.success("已提取 "+images.size()+" 张去重图片到: "+out
+                    +(images.isEmpty()?"\n选定页面没有可直接提取的内嵌位图。":"\n"+String.join("\n",images)));
+        }
+        checkpoint(out,"Document."+action);
+        if("pdf_table".equals(action))
+            return ToolResult.success(PdfEnhancements.extractTables(input,out,data)+"\n输出: "+out);
+        return ToolResult.success(PdfEnhancements.redact(input,out,data)+"\n输出: "+out);
+    }
+
+    private ToolResult ocrPdf(JsonObject args)throws Exception{
+        Path input=requireInput(args);Path out=requireOutput(args,"pdf_ocr");
+        if(out==null)return ToolResult.error("pdf_ocr需要outputPath");
+        if(!"pdf".equals(ext(input))||!"pdf".equals(ext(out)))return ToolResult.error("pdf_ocr输入输出须为PDF");
+        if(input.equals(out))return ToolResult.error("请输出新文件，不覆盖源PDF");
+        if(Files.size(input)>50L*1024*1024)return ToolResult.error("PDF超过50MB，请先拆分");
+        checkpoint(out,"Document.pdf_ocr");
+        Path font=text(args,"fontPath").isEmpty()?null:requireInput(args,"fontPath");
+        String language=text(args,"language");if(language.isEmpty())language=config==null?"chi_sim+eng":config.ocrLanguage();
+        int start=integer(args,"startPage",1),end=integer(args,"endPage",start);
+        PdfOcr.Receipt receipt=PdfOcr.searchable(input,out,workspace.cwd().resolve(".minion/tmp"),
+                config==null?"tesseract":config.ocrPath(),language,integer(args,"psm",3),integer(args,"dpi",150),
+                start,end,args.has("minConfidence")?args.get("minConfidence").getAsDouble():0,font,
+                args.has("autoOrient")&&args.get("autoOrient").getAsBoolean());
+        return ToolResult.success("已生成带OCR文字层的PDF副本: "+out+"\n"+receipt.summary());
+    }
+
     private ToolResult pythonOffice(String action,JsonObject args)throws Exception{
         Path input=null;
         if("docx_replace".equals(action))input=requireInput(args);
@@ -245,23 +308,42 @@ public final class DocumentTool implements Tool {
     }
 
     private ToolResult enhancedOffice(String action,JsonObject args)throws Exception {
-        Path input="docx_report".equals(action)&&text(args,"path").isEmpty()||"pptx_report".equals(action)?null:requireInput(args);
-        if(input!=null&&!"docx".equals(ext(input)))return ToolResult.error("此动作仅支持DOCX");
-        Path out="docx_validate".equals(action)?null:requireOutput(args,action);
-        if(!"docx_validate".equals(action)&&out==null)return ToolResult.error("需要outputPath，默认不覆盖原文件");
+        boolean conversion="office_preview".equals(action)||"office_convert".equals(action);
+        boolean presentation="pptx_report".equals(action)||"pptx_review".equals(action)||"pptx_patch".equals(action);
+        boolean directoryOutput="docx_mail_merge".equals(action);
+        boolean optionalInput=("docx_report".equals(action)||"pptx_report".equals(action))&&text(args,"path").isEmpty();
+        Path input=optionalInput?null:requireInput(args);
+        if(input!=null){
+            String extension=ext(input);
+            boolean supported=conversion?Arrays.asList("docx","pptx","xlsx").contains(extension)
+                    :presentation?"pptx".equals(extension):"docx".equals(extension);
+            if(!supported)return ToolResult.error(conversion?"此动作仅支持DOCX/PPTX/XLSX"
+                    :presentation?"此动作仅支持PPTX":"此动作仅支持DOCX");
+        }
+        Path other="docx_compare".equals(action)?requireInput(args,"otherPath"):null;
+        if(other!=null&&!"docx".equals(ext(other)))return ToolResult.error("docx_compare的otherPath仅支持DOCX");
+        if(other!=null&&Files.size(other)>50L*1024*1024)return ToolResult.error("对比DOCX超过50MB");
+        if("pptx_patch".equals(action)&&input==null)return ToolResult.error("pptx_patch需要path");
+        boolean readOnly="docx_validate".equals(action)||"docx_review".equals(action)||"pptx_review".equals(action);
+        Path out=readOnly?null:requireOutput(args,action);
+        if(!readOnly&&out==null)return ToolResult.error("需要outputPath，默认不覆盖原文件");
         if(out!=null&&input!=null&&out.equals(input))return ToolResult.error("请输出新文件，不覆盖源模板/文档");
+        if(out!=null&&other!=null&&out.equals(other))return ToolResult.error("对比报告不能覆盖任一输入文档");
         if(out!=null){
-            String expected="office_preview".equals(action)?"pdf":"pptx_report".equals(action)?"pptx":"docx";
-            if(!expected.equals(ext(out)))return ToolResult.error("outputPath须为."+expected);
+            String expected=conversion?"pdf":presentation?"pptx":"docx";
+            if(!directoryOutput&&!expected.equals(ext(out)))return ToolResult.error("outputPath须为."+expected);
             if("docx_report".equals(action)) {
                 ToolResult guard=PathsGuard.errorIfOutside(workspace.workDir(),resolve(out+".material-state.json"));
                 if(guard!=null)return guard;
             }
-            checkpoint(out,action);
+            if(!directoryOutput)checkpoint(out,action);
             if("docx_report".equals(action))checkpoint(resolve(out+".material-state.json"),action+".state");
         }
+        if(input!=null&&Files.size(input)>50L*1024*1024)return ToolResult.error("Office文件超过50MB，请拆分处理");
+        if(conversion)return convertOffice(input,out);
         JsonObject payload=new JsonObject();payload.addProperty("action",action);
         payload.addProperty("path",input==null?"":input.toString());payload.addProperty("outputPath",out==null?"":out.toString());
+        payload.addProperty("otherPath",other==null?"":other.toString());
         payload.addProperty("workspace",workspace.cwd().toString());
         payload.addProperty("office",config==null?"soffice":config.officePath());
         payload.addProperty("data",text(args,"data"));
@@ -271,8 +353,69 @@ public final class DocumentTool implements Tool {
             if(Files.isRegularFile(state)&&PathsGuard.errorIfOutside(workspace,null,null,state)==null&&Files.size(state)<=2L*1024*1024)
                 payload.addProperty("statePath",state.toString());
         }
-        if(input!=null&&Files.size(input)>50L*1024*1024)return ToolResult.error("DOCX超过50MB，请拆分处理");
         return ResourcePython.run(python,workspace.cwd(),"office_workflow.py",payload);
+    }
+
+    /** 批量转换与单文件使用同一真实本地引擎，逐文件回执记录成功、失败、跳过及引擎。 */
+    private ToolResult batchConvertOffice(JsonObject args)throws Exception{
+        List<Path> inputs=paths(text(args,"paths"));
+        if(inputs.isEmpty()||inputs.size()>200)return ToolResult.error("office_batch_convert的paths须含1到200个DOCX/PPTX/XLSX");
+        for(Path input:inputs){
+            if(!Files.isRegularFile(input))return ToolResult.error("输入文件不存在: "+input);
+            if(!Arrays.asList("docx","pptx","xlsx").contains(ext(input)))
+                return ToolResult.error("批量转换仅支持DOCX/PPTX/XLSX: "+input);
+            if(Files.size(input)>50L*1024*1024)return ToolResult.error("Office文件超过50MB: "+input);
+        }
+        Path out=requireOutput(args,"office_batch_convert");
+        if(out==null)return ToolResult.error("office_batch_convert需要工作区内outputPath目录");
+        JsonObject data=new JsonObject();
+        if(!text(args,"data").trim().isEmpty())data=new Gson().fromJson(text(args,"data"),JsonObject.class);
+        String conflict=data.has("conflict")?data.get("conflict").getAsString():"error";
+        boolean resume=data.has("resume")&&data.get("resume").getAsBoolean();
+        boolean continueOnError=!data.has("continueOnError")||data.get("continueOnError").getAsBoolean();
+        OfficeBatchConversion.Summary summary=OfficeBatchConversion.run(inputs,out,conflict,resume,continueOnError,input->{
+            validateOfficePackage(input);
+            com.minion.gui.artifact.OfficePreviewConverter.Conversion converted=
+                    com.minion.gui.artifact.OfficePreviewConverter.convert(input,config==null?null:config.officePath());
+            return converted==null?null:new OfficeBatchConversion.Result(converted.pdf,converted.engine);
+        });
+        return ToolResult.success(summary.text());
+    }
+
+    /** One conversion path for Word, PowerPoint and Excel; the receipt names the real local engine. */
+    private ToolResult convertOffice(Path input,Path out)throws Exception{
+        validateOfficePackage(input);
+        com.minion.gui.artifact.OfficePreviewConverter.Conversion converted=
+                com.minion.gui.artifact.OfficePreviewConverter.convert(input,config==null?null:config.officePath());
+        if(converted==null)return ToolResult.error("Office转换失败：未找到可用的Microsoft Office/WPS/LibreOffice，或转换超时；未生成PDF");
+        Path stage=Files.createTempFile(out.getParent(),".office-convert-",".pdf");
+        try{
+            Files.copy(converted.pdf,stage,java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            try{Files.move(stage,out,java.nio.file.StandardCopyOption.REPLACE_EXISTING,java.nio.file.StandardCopyOption.ATOMIC_MOVE);}
+            catch(java.nio.file.AtomicMoveNotSupportedException e){Files.move(stage,out,java.nio.file.StandardCopyOption.REPLACE_EXISTING);}
+        }finally{Files.deleteIfExists(stage);}
+        return ToolResult.success("已转换PDF: "+out+"\n实际转换引擎: "+converted.engine
+                +"\n转换成功不代表已视觉核验，请用Document pdf_view逐页检查。");
+    }
+
+    private static void validateOfficePackage(Path input)throws Exception{
+        ZipFile zip=new ZipFile(input.toFile());
+        try{
+            long expanded=0;int entryCount=0;Enumeration<? extends ZipEntry> entries=zip.entries();
+            while(entries.hasMoreElements()){
+                if(++entryCount>10000)throw new IllegalArgumentException("Office包条目超过10000，未转换");
+                ZipEntry entry=entries.nextElement();expanded+=Math.max(0,entry.getSize());
+                if(expanded>100L*1024*1024)throw new IllegalArgumentException("Office解压体积超过100MB，未转换");
+                String name=entry.getName().replace('\\','/').toLowerCase(Locale.ROOT);
+                if(name.contains("vbaproject")||name.contains("/activex/")||name.contains("/embeddings/"))
+                    throw new IllegalArgumentException("转换拒绝含宏、ActiveX或嵌入对象的文档，请先人工另存为安全副本");
+                if(name.endsWith(".rels")){
+                    String xml=readLimited(zip.getInputStream(entry),10*1024*1024);
+                    if(java.util.regex.Pattern.compile("TargetMode\\s*=\\s*['\\\"]External['\\\"]",java.util.regex.Pattern.CASE_INSENSITIVE).matcher(xml).find())
+                        throw new IllegalArgumentException("转换拒绝外部关系链接，防止Office更新链接访问外网；请先另存安全副本");
+                }
+            }
+        }finally{zip.close();}
     }
 
     private Path requireInput(JsonObject args)throws Exception{
@@ -315,7 +458,8 @@ public final class DocumentTool implements Tool {
             StringBuilder sb=new StringBuilder();for(ZipEntry e:sheets)sb.append("\n["+e.getName()+"]\n").append(xmlText(read(zip.getInputStream(e)),"</row>"));return limit(sb.toString());
         }finally{zip.close();}
     }
-    private static String read(InputStream in)throws Exception{try{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1)out.write(b,0,n);return new String(out.toByteArray(),StandardCharsets.UTF_8);}finally{in.close();}}
+    private static String read(InputStream in)throws Exception{return readLimited(in,100*1024*1024);}
+    private static String readLimited(InputStream in,int maxBytes)throws Exception{try{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];int n;int total=0;while((n=in.read(b))!=-1){total+=n;if(total>maxBytes)throw new IllegalArgumentException("Office内部条目解压超过上限");out.write(b,0,n);}return new String(out.toByteArray(),StandardCharsets.UTF_8);}finally{in.close();}}
     private static String xmlText(String xml,String paragraphEnd){String s=xml.replace(paragraphEnd,"\n").replace("</w:tr>","\n").replace("</a:tr>","\n");s=s.replaceAll("<[^>]+>","");s=s.replace("&lt;","<").replace("&gt;",">").replace("&amp;","&").replace("&quot;","\"").replace("&#39;","'");return limit(s.trim());}
     private static String limit(String s){return s.length()>MAX_TEXT?s.substring(0,MAX_TEXT)+"\n[内容已截断]":s;}
     private static String ext(Path p){String n=p.getFileName().toString();int i=n.lastIndexOf('.');return i<0?"":n.substring(i+1).toLowerCase(Locale.ROOT);}

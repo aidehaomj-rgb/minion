@@ -34,13 +34,13 @@ public class ExcelTool implements Tool {
         return java.util.Arrays.asList("inspect","read","profile","batch_profile","validate","merge_audit").contains(action);
     }
     @Override public String description() {
-        return "Excel/CSV：inspect/read/profile/batch_profile/filter；read/filter支持offset(0起)和rows分页，textColumns指定按文本读的单号列；merge_audit审查重复键及未匹配/validate检查sheet、公式、ID和Decimal合计；patch_cells按data=[{sheet,cell,value}]回填新工作簿，保留普通sheet/样式/公式；原有write/append/merge/pivot/groupby/export/chart。写操作要求outputPath，不能把分页样本当全表。";
+        return "Excel/CSV：inspect/read/profile/batch_profile/filter；read/filter支持offset(0起)和rows分页，textColumns指定按文本读的单号列；merge_audit审查重复键及未匹配/validate检查sheet、公式、ID和Decimal合计；reconcile按唯一键和指定列生成完整对账CSV，拒绝空键/重复键，数值用Decimal及显式容差；csv_chunk把大型UTF-8/GBK CSV/TSV流式拆成UTF-8 BOM分块及清单；patch_cells按data=[{sheet,cell,value}]回填新工作簿，保留普通sheet/样式/公式；原有write/append/merge/pivot/groupby/export/chart。写操作要求outputPath，不能把分页样本当全表。";
     }
     @Override public JsonObject schema() {
         JsonObject schema=SchemaGenerator.objectSchema("Excel/CSV 分析与写出",
                 new String[]{"action","path","paths","sheet","rows","offset","textColumns","columns","filter","outputPath","data","otherPath","on","how","index","valueColumn","agg","chartType","x","y"},
                 new String[]{"action"});
-        schema.getAsJsonObject("properties").getAsJsonObject("data").addProperty("description","JSON字符串；patch_cells为[{sheet,cell:如B2,value:标量,formula:可选布尔}]。长单号必须字符串，只有formula=true才写公式。write/append仍为行对象数组。");
+        schema.getAsJsonObject("properties").getAsJsonObject("data").addProperty("description","JSON字符串；patch_cells为[{sheet,cell:如B2,value:标量,formula:可选布尔}]。长单号必须字符串，只有formula=true才写公式。write/append仍为行对象数组。reconcile用on指定唯一键、valueColumn指定比较列，data={tolerance:'0.00'}可选；csv_chunk用data={rowsPerChunk:50000,encoding:'auto|utf-8|gbk',columns:[可选列名]}。");
         schema.getAsJsonObject("properties").getAsJsonObject("textColumns").addProperty("description","按文本读取的ID列名，英文逗号分隔；保留文本前导零，不能修复源数值已损失精度");
         schema.getAsJsonObject("properties").getAsJsonObject("offset").addProperty("description","read/filter数据行偏移，从0开始（表头不计）");
         return schema;
@@ -67,13 +67,13 @@ public class ExcelTool implements Tool {
         }
 
         Path other = null;
-        if ("merge".equals(action)||"merge_audit".equals(action)) {
+        if ("merge".equals(action)||"merge_audit".equals(action)||"reconcile".equals(action)) {
             String value = text(args, "otherPath");
-            if (value.isEmpty()) return ToolResult.error("merge 缺少 otherPath");
+            if (value.isEmpty()) return ToolResult.error(action + " 缺少 otherPath");
             other = resolve(value);
             ToolResult guard = PathsGuard.errorIfOutside(workspace,null,null,other);
             if (guard != null) return guard;
-            if (!Files.isRegularFile(other)) return ToolResult.error("合并文件不存在: " + other);
+            if (!Files.isRegularFile(other) || !supportedInput(other)) return ToolResult.error("第二个数据文件不存在或格式不支持: " + other);
         }
 
         String batchPaths = "";
@@ -104,6 +104,15 @@ public class ExcelTool implements Tool {
                 if(!("xlsx".equals(ext)||"xlsm".equals(ext))||!ext.equals(extension(output.toString())))
                     return ToolResult.error("patch_cells支持xlsx/xlsm，输出扩展名须与输入一致");
             }
+            if("reconcile".equals(action)){
+                if(!"csv".equals(extension(output.toString())))return ToolResult.error("reconcile的outputPath须为.csv");
+                if(output.equals(input)||output.equals(other))return ToolResult.error("对账报告不能覆盖任一输入文件");
+            }
+            if("csv_chunk".equals(action)){
+                if(input==null||!java.util.Arrays.asList("csv","tsv").contains(extension(input.toString())))
+                    return ToolResult.error("csv_chunk仅支持CSV/TSV输入");
+                if(Files.exists(output))return ToolResult.error("csv_chunk输出目录必须不存在，禁止混入旧分块: "+output);
+            }
             if (output.getParent() != null) Files.createDirectories(output.getParent());
             if (checkpoints != null) {
                 try { checkpoints.create(output, "Excel." + action); }
@@ -127,7 +136,7 @@ public class ExcelTool implements Tool {
     private Path resolve(String raw) { return PathsGuard.resolve(workspace.cwd().toString(), raw).toAbsolutePath().normalize(); }
     private boolean insideWorkspace(Path p) { return PathsGuard.inside(workspace.workDir(), p.toAbsolutePath().normalize()); }
     private static boolean supportedInput(Path p) { String e=extension(p.getFileName().toString()); return "xlsx".equals(e)||"xls".equals(e)||"xlsm".equals(e)||"csv".equals(e)||"tsv".equals(e); }
-    private static boolean isWriteAction(String a) { return "patch_cells".equals(a)||"write".equals(a)||"append".equals(a)||"merge".equals(a)||"pivot".equals(a)||"groupby".equals(a)||"export".equals(a)||"chart".equals(a); }
+    private static boolean isWriteAction(String a) { return "patch_cells".equals(a)||"reconcile".equals(a)||"csv_chunk".equals(a)||"write".equals(a)||"append".equals(a)||"merge".equals(a)||"pivot".equals(a)||"groupby".equals(a)||"export".equals(a)||"chart".equals(a); }
     private static String text(JsonObject o,String k) {return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():"";}
 
     private static int integer(JsonObject o, String k, int d) { return ToolArguments.integer(o, k, d); }

@@ -58,6 +58,11 @@ public final class OfficePreviewConverter {
     }
 
     public static Conversion convert(Path source) {
+        return convert(source, null);
+    }
+
+    /** configuredOffice is the active project's setting; null keeps GUI auto-discovery. */
+    public static Conversion convert(Path source, String configuredOffice) {
         if (source == null || Boolean.getBoolean("minion.preview.office.disabled"))
             return null;
         String kind = kind(source);
@@ -84,7 +89,7 @@ public final class OfficePreviewConverter {
                 }
                 Files.deleteIfExists(targetPdf);
                 // 3：LibreOffice headless（真正无窗口，适合 Office/WPS 均不可用的机器）
-                String office = findLibreOffice();
+                String office = findLibreOffice(configuredOffice);
                 if (office != null && runLibreOffice(office, source, directory)) {
                     long deadline = System.currentTimeMillis() + 8_000L;
                     while (System.currentTimeMillis() < deadline) {
@@ -304,7 +309,13 @@ public final class OfficePreviewConverter {
         Files.deleteIfExists(path);
     }
 
-    private static String findLibreOffice() {
+    private static String findLibreOffice(String configuredOffice) {
+        if (configuredOffice != null && !configuredOffice.trim().isEmpty()
+                && !"soffice".equalsIgnoreCase(configuredOffice.trim())
+                && !"soffice.exe".equalsIgnoreCase(configuredOffice.trim())) {
+            Path configured = Paths.get(configuredOffice.trim());
+            return Files.isRegularFile(configured) ? configured.toString() : null;
+        }
         List<String> candidates = new ArrayList<String>();
         candidates.add(System.getProperty("minion.libreoffice.path"));
         candidates.add(System.getenv("MINION_LIBREOFFICE"));

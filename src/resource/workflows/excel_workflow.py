@@ -132,6 +132,134 @@ def patch_cells():
     print('回填并重新打开核验通过: %s；修改%d格；保留sheet=%s' % (output, len(changes), before))
     print('保留普通单元格样式/公式；含复杂绘图/控件的工作簿仍须人工核对。')
 
+def reconcile():
+    a, b = load(path, opt.get('sheet', '')), load(opt['otherPath'])
+    keys, compared = cols('on'), cols('valueColumn')
+    if not keys or not compared:
+        raise ValueError('reconcile需要on唯一键列和valueColumn比较列')
+    for c in keys + compared:
+        if c not in a.columns or c not in b.columns:
+            raise ValueError('两侧必须都存在列: %s' % c)
+    config = json.loads(opt.get('data') or '{}')
+    tolerance = Decimal(str(config.get('tolerance', '0')))
+    if not tolerance.is_finite() or tolerance < 0 or len(str(tolerance)) > 200:
+        raise ValueError('tolerance须为有限非负Decimal')
+    def key_value(value):
+        if pd.isna(value) or str(value).strip() == '': return None
+        return str(value).strip()
+    left_keys = [tuple(key_value(v) for v in row) for row in a[keys].itertuples(index=False, name=None)]
+    right_keys = [tuple(key_value(v) for v in row) for row in b[keys].itertuples(index=False, name=None)]
+    if any(any(v is None for v in key) for key in left_keys + right_keys):
+        raise ValueError('对账拒绝空键，请先明确清洗口径')
+    if len(set(left_keys)) != len(left_keys) or len(set(right_keys)) != len(right_keys):
+        raise ValueError('对账拒绝重复键，请先明确去重或汇总口径；可用merge_audit定位')
+    left_rows = {key: i for i, key in enumerate(left_keys)}
+    right_rows = {key: i for i, key in enumerate(right_keys)}
+    ordered_keys = list(dict.fromkeys(left_keys + right_keys))
+    def text(value):
+        return '' if pd.isna(value) else str(value).strip()
+    def number(value):
+        raw = text(value)
+        if not raw or len(raw) > 200: return None
+        try:
+            result = Decimal(raw)
+            if not result.is_finite() or abs(result.as_tuple().exponent) > 200: return None
+            return result
+        except (InvalidOperation, ValueError):
+            return None
+    records = []
+    counts = {'match': 0, 'mismatch': 0, 'left_only': 0, 'right_only': 0}
+    for key in ordered_keys:
+        li, ri = left_rows.get(key), right_rows.get(key)
+        record = {c: key[n] for n, c in enumerate(keys)}
+        differences, details = [], []
+        if li is None or ri is None:
+            status = 'left_only' if ri is None else 'right_only'
+        else:
+            for c in compared:
+                lv, rv = a.iloc[li][c], b.iloc[ri][c]
+                record['left_' + c], record['right_' + c] = text(lv), text(rv)
+                ln, rn = number(lv), number(rv)
+                if ln is not None and rn is not None:
+                    with localcontext() as context:
+                        context.prec = 500
+                        delta = ln - rn
+                        equal = abs(delta) <= tolerance
+                    difference = str(delta)
+                else:
+                    equal, difference = text(lv) == text(rv), ''
+                if not equal:
+                    differences.append(c)
+                    details.append('%s: 左=%s 右=%s%s' % (c, text(lv), text(rv), ' 差值=' + difference if difference else ''))
+            status = 'mismatch' if differences else 'match'
+        counts[status] += 1
+        record['status'] = status
+        record['differenceColumns'] = ';'.join(differences)
+        record['details'] = ' | '.join(details)
+        records.append(record)
+    atomic_save(pd.DataFrame(records), output)
+    print(json.dumps({'output': output, 'leftRows': len(a), 'rightRows': len(b),
+                      'uniqueKeys': len(ordered_keys), 'counts': counts,
+                      'tolerance': str(tolerance), 'outputSha256': digest(output)}, ensure_ascii=False))
+    print('对账覆盖全量唯一键；数值按Decimal比较，文本按去首尾空白后的精确值比较；不自动恢复源数值精度。')
+
+def csv_chunk():
+    if not path.lower().endswith(('.csv', '.tsv')):
+        raise ValueError('csv_chunk仅支持CSV/TSV')
+    if os.path.lexists(output):
+        raise ValueError('csv_chunk输出目录必须不存在')
+    config = json.loads(opt.get('data') or '{}')
+    size = config.get('rowsPerChunk', 50000)
+    if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= 200000:
+        raise ValueError('rowsPerChunk须为1到200000的整数')
+    encoding_option = str(config.get('encoding', 'auto')).lower()
+    if encoding_option not in ('auto', 'utf-8', 'utf-8-sig', 'gbk'):
+        raise ValueError('encoding仅支持auto/utf-8/gbk')
+    selected_columns = config.get('columns', [])
+    if not isinstance(selected_columns, list) or any(not isinstance(c, str) or not c for c in selected_columns):
+        raise ValueError('columns须为列名数组')
+    parent = os.path.dirname(os.path.abspath(output))
+    stage = tempfile.mkdtemp(prefix='.minion-csv-chunks-', dir=parent)
+    total, chunks = 0, []
+    try:
+        encodings = ['utf-8-sig', 'gbk'] if encoding_option == 'auto' else [encoding_option]
+        for attempt, encoding in enumerate(encodings):
+            if attempt:
+                for old in os.listdir(stage): os.unlink(os.path.join(stage, old))
+                total, chunks = 0, []
+            options = {'chunksize': size, 'encoding': encoding,
+                       'sep': '\t' if path.lower().endswith('.tsv') else ','}
+            if cols('textColumns'):
+                options.update({'dtype': {c: str for c in cols('textColumns')}, 'keep_default_na': False})
+            try:
+                for frame in pd.read_csv(path, **options):
+                    if selected_columns: frame = frame[selected_columns]
+                    if len(chunks) >= 10000: raise ValueError('分块数超过10000，未继续')
+                    filename = 'part-%05d.csv' % (len(chunks) + 1)
+                    target = os.path.join(stage, filename)
+                    frame.to_csv(target, index=False, encoding='utf-8-sig')
+                    total += len(frame)
+                    chunks.append({'file': filename, 'rows': len(frame), 'sha256': digest(target)})
+                manifest = {'source': path, 'sourceSha256': digest(path), 'encodingDetected': encoding,
+                            'rows': total, 'rowsPerChunk': size, 'columns': selected_columns,
+                            'chunks': chunks, 'format': 'UTF-8 BOM CSV'}
+                with open(os.path.join(stage, 'manifest.json'), 'w', encoding='utf-8') as handle:
+                    json.dump(manifest, handle, ensure_ascii=False, indent=2)
+                break
+            except UnicodeDecodeError:
+                if encoding_option != 'auto' or encoding == 'gbk': raise
+        else:
+            raise ValueError('无法识别CSV编码')
+        if os.path.lexists(output): raise ValueError('输出目录在处理期间被创建，未覆盖')
+        os.rename(stage, output)
+        print(json.dumps({'output': output, 'encoding': encoding, 'rows': total,
+                          'chunks': len(chunks), 'manifest': os.path.join(output, 'manifest.json')}, ensure_ascii=False))
+        print('流式分块完成；清单记录源/分块SHA256、行数与编码。分块完整落盘后才发布目录。')
+    finally:
+        if os.path.isdir(stage):
+            import shutil
+            shutil.rmtree(stage)
+
 def validate():
     d = load(path, opt.get('sheet', ''))
     result = {'file': path, 'sha256': digest(path), 'rows': len(d), 'columns': list(map(str, d.columns)),
@@ -185,6 +313,10 @@ if cols('textColumns'):
     print('文本列: %s；已损失的数值精度不能恢复，空值以空字符串保留。' % ','.join(cols('textColumns')))
 if action == 'patch_cells':
     patch_cells()
+elif action == 'reconcile':
+    reconcile()
+elif action == 'csv_chunk':
+    csv_chunk()
 elif action == 'validate':
     validate()
 elif action == 'merge_audit':
