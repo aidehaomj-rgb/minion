@@ -90,7 +90,7 @@ public final class CompactionRestore {
     }
 
     private static String normalize(String path) {
-        try { return Paths.get(path).toAbsolutePath().normalize().toString(); }
+        try { return com.minion.core.tools.PathIdentity.key(Paths.get(path)); }
         catch (RuntimeException invalid) { return path; }
     }
 

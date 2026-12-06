@@ -140,8 +140,9 @@ public class ConfirmGate {
                     || com.minion.core.security.permission.SensitivePaths.hits(real);
         Path safeReal = canonicalOrNormalized(real);
         if (!safeReal.startsWith(root)) return true; // symlink/junction escape through an authorized root
-        Path relativeLexical = lexical != null && lexical.toAbsolutePath().normalize().startsWith(root)
-                ? root.relativize(lexical.toAbsolutePath().normalize()) : lexical;
+        Path canonicalLexical = canonicalOrNormalized(lexical);
+        Path relativeLexical = canonicalLexical != null && canonicalLexical.startsWith(root)
+                ? root.relativize(canonicalLexical) : lexical;
         Path relativeReal = root.relativize(safeReal);
         return com.minion.core.security.permission.SensitivePaths.hits(relativeLexical)
                 || com.minion.core.security.permission.SensitivePaths.hits(relativeReal);

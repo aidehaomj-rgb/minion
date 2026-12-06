@@ -148,8 +148,9 @@ public class InstructionLoaderTest {
     }
 
     private static InstructionLoader.Layer onlyAt(Path dir,List<InstructionLoader.Layer> layers){
+        Path canonicalDir=com.minion.core.tools.PathIdentity.canonicalOrNormalized(dir);
         InstructionLoader.Layer found=null;
-        for(InstructionLoader.Layer layer:layers)if(dir.equals(layer.path.getParent())){
+        for(InstructionLoader.Layer layer:layers)if(canonicalDir.equals(layer.path.getParent())){
             assertNull("同一目录不能重复注入多份项目指令: "+layers,found);found=layer;
         }
         assertNotNull("当前目录的项目指令未加载: "+dir,found);return found;

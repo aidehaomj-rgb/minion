@@ -55,15 +55,15 @@ public final class ToolExecutionGuard {
     public void setReadOnlyTurn(boolean enabled){readOnlyTurn=enabled;}
     /** 本会话的计划文件（路线图 T16）：计划/审查回合里唯一允许写入的文件；未设置时计划回合不含任何写入口。 */
     private volatile java.nio.file.Path planFile;
-    public void setPlanFile(java.nio.file.Path file){planFile=file==null?null:file.toAbsolutePath().normalize();}
+    public void setPlanFile(java.nio.file.Path file){planFile=PathIdentity.canonicalOrNormalized(file);}
     /** 计划回合的放行例外：提问、进出计划模式本身没有副作用；写操作只放行“写计划文件本身”。
      *  只作用于 readOnlyTurn 的两处检查——静态 readOnly() 另被 StopGate 当作“变更证据”判定，不能动。 */
     private boolean planTurnAllowed(String name,JsonObject args) {
         if("AskUserQuestion".equals(name)||"EnterPlanMode".equals(name)||"ExitPlanMode".equals(name))return true;
         java.nio.file.Path target=planFile;
         if(target==null||!("Write".equals(name)||"Edit".equals(name))||args==null||!args.has("path")||args.get("path").isJsonNull())return false;
-        // 相对路径按 Write / Edit 实际使用的 cwd 解析：cd 之后不能把“写到别处的同名文件”也当成计划文件放行
-        try{return PathsGuard.resolve(workspace.cwd().toString(),args.get("path").getAsString()).toAbsolutePath().normalize().equals(target);}
+        // 相对路径按 Write / Edit 实际使用的 cwd 解析；短路径、符号链接与真实路径按同一文件身份比较。
+        try{return PathIdentity.canonicalOrNormalized(PathsGuard.resolve(workspace.cwd().toString(),args.get("path").getAsString())).equals(target);}
         catch(RuntimeException invalid){return false;}
     }
     private java.util.function.Supplier<String> taskId;
@@ -238,14 +238,15 @@ public final class ToolExecutionGuard {
      */
     private ToolResult worktreeWriteBoundary(Tool tool,JsonObject args){
         Path worktree=workspace.worktreeRoot();if(worktree==null||args==null)return null;
-        Path project=Paths.get(workspace.workDir()).toAbsolutePath().normalize();
+        worktree=PathIdentity.canonicalOrNormalized(worktree);
+        Path project=PathIdentity.canonicalOrNormalized(Paths.get(workspace.workDir()));
         java.util.List<String> raws=new ArrayList<String>(com.minion.core.tools.TextEditTools.targetPaths(tool.name(),args));
         for(String key:new String[]{"path","notebook_path","outputPath","cwd"})
             if(args.has(key)&&args.get(key).isJsonPrimitive()&&args.get(key).getAsJsonPrimitive().isString())raws.add(args.get(key).getAsString());
         for(String raw:raws){
             if(raw==null||raw.trim().isEmpty())continue;
             Path target;
-            try{target=PathsGuard.resolve(workspace.cwd().toString(),raw).toAbsolutePath().normalize();}
+            try{target=PathIdentity.canonicalOrNormalized(PathsGuard.resolve(workspace.cwd().toString(),raw));}
             catch(java.nio.file.InvalidPathException unparsable){return blockedByWorktree(worktree,raw);}   // 解析不了的路径：不放行
             if(target.startsWith(worktree)||!target.startsWith(project))continue;
             return blockedByWorktree(worktree,target.toString());

@@ -92,6 +92,74 @@ public class SessionEventJournalTest {
         assertEquals(1, store().load(s.id).messages.size());
     }
 
+    @Test public void repeatedSaveAndQueueReplaceExistingSnapshots() throws Exception {
+        SessionStore store=store(); Session s=session();
+        s.messages.add(Message.user("第一版"));
+        store.save(s);
+        s.messages.get(0).content="第二版";
+        s.taskState.begin("第二轮任务",true);
+        Session.QueuedTask queued=new Session.QueuedTask(); queued.text="后续任务";
+        s.queuedTasks.add(queued);
+        store.save(s); store.saveQueue(s);
+        s.messages.get(0).content="第三版";
+        s.taskState.finish(true,null);
+        s.queuedTasks.clear();
+        store.save(s); store.saveQueue(s);
+
+        Session restored=store().load(s.id);
+        assertEquals("第三版",restored.messages.get(0).content);
+        assertEquals("completed",restored.taskState.status);
+        assertTrue(restored.queuedTasks.isEmpty());
+    }
+
+    @Test public void lightweightStateRestoresMessageTailAndTaskAfterRestart() throws Exception {
+        SessionStore store=store(); Session s=session();
+        s.messages.add(Message.user("保留首条")); store.save(s);
+        Message tail=Message.assistant("崩溃前已写入尾部");
+        store.appendMessage(s,tail); s.messages.add(tail);
+        s.taskState.begin("轻量保存任务",true);
+        s.title="状态标题"; s.cwd="C:/offline/project";
+        Path snapshot=tmp.getRoot().toPath().resolve("sessions/"+s.id+".json");
+        byte[] before=Files.readAllBytes(snapshot);
+        store.saveState(s);
+        assertArrayEquals(before,Files.readAllBytes(snapshot));
+
+        Session restored=store().load(s.id);
+        assertEquals(2,restored.messages.size());
+        assertEquals("崩溃前已写入尾部",restored.messages.get(1).content);
+        assertEquals(s.taskState.id,restored.taskState.id);
+        assertEquals("轻量保存任务",restored.taskState.objective);
+        assertEquals("状态标题",restored.title);
+        assertEquals("C:/offline/project",restored.cwd);
+        restored.taskState.finish(true,null);
+        store().saveState(restored);
+        assertEquals("completed",store().load(s.id).taskState.status);
+    }
+
+    @Test public void stateEventDoesNotCopyLongMessageBodies() throws Exception {
+        SessionStore store=store(); Session s=session();
+        String marker="UNIQUE-LONG-MESSAGE-MARKER";
+        StringBuilder body=new StringBuilder(marker);
+        for(int i=0;i<20000;i++)body.append("0123456789abcdef");
+        s.messages.add(Message.user(body.toString())); store.save(s);
+        store.saveState(s);
+        Path state=tmp.getRoot().toPath().resolve("sessions/.events/"+s.id+"/0000000000000002.json");
+        String event=new String(Files.readAllBytes(state),StandardCharsets.UTF_8);
+        assertFalse(event.contains(marker));
+        assertEquals(body.toString(),store().load(s.id).messages.get(0).content);
+    }
+
+    @Test public void periodicStateSaveMaterializesFullSnapshot() throws Exception {
+        SessionStore store=store(); Session s=session();
+        s.messages.add(Message.user("正文")); store.save(s);
+        for(int i=0;i<20;i++) { s.title="标题-"+i; store.saveState(s); }
+        Path snapshot=tmp.getRoot().toPath().resolve("sessions/"+s.id+".json");
+        assertTrue(new String(Files.readAllBytes(snapshot),StandardCharsets.UTF_8).contains("标题-19"));
+        Session restored=store().load(s.id);
+        assertEquals("标题-19",restored.title);
+        assertEquals("正文",restored.messages.get(0).content);
+    }
+
     @Test public void userEventRestoresLatestTaskControlPlane() throws Exception {
         SessionStore store = store(); Session s = session(); store.save(s);
         s.taskState.begin("新任务：只分析今年", true);

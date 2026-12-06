@@ -168,12 +168,9 @@ public final class ReadStateStore {
         return n;
     }
 
-    /** 三工具一致的路径键：已存在路径取真实路径（防符号链接别名绕过读状态），否则绝对规范化 */
+    /** 全工具一致的路径键：真实路径解析到最近的已存在祖先，未创建后缀保持不变。 */
     public static String keyOf(Path p) {
-        try {
-            if (Files.exists(p)) return p.toRealPath().toString();
-        } catch (IOException ignored) { /* 真实路径解析失败退回词法规范化 */ }
-        return p.toAbsolutePath().normalize().toString();
+        return com.minion.core.tools.PathIdentity.key(p);
     }
 
     /** 整文件流式 SHA-256（hex）：不为大文件分配整文件 byte[]（规格 §3.1 写入二次校验同口径） */

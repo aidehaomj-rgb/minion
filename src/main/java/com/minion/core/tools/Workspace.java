@@ -36,11 +36,16 @@ public class Workspace {
     /** 会话当前是否切入在 worktree 里 */
     public boolean inWorktree() { return worktreeRoot != null; }
 
+    /** 路径文本保留调用方习惯；只有安全边界比较使用真实路径身份。 */
+    private static boolean inside(Path target, Path base) {
+        return PathIdentity.canonicalOrNormalized(target).startsWith(PathIdentity.canonicalOrNormalized(base));
+    }
+
     /** 切入 worktree：目录必须存在且在项目根内。成功后 cwd 就是 worktree 根；返回 null = 没切（目录不可用） */
     public synchronized Path enterWorktree(Path root) {
         if (root == null) return null;
         Path target = root.toAbsolutePath().normalize();
-        if (!target.startsWith(root()) || !Files.isDirectory(target)) return null;
+        if (!inside(target, root()) || !Files.isDirectory(target)) return null;
         if (worktreeRoot == null) cwdBeforeWorktree = cwd;
         worktreeRoot = target;
         cwd = target;
@@ -52,7 +57,7 @@ public class Workspace {
         worktreeRoot = null;
         Path back = cwdBeforeWorktree;
         cwdBeforeWorktree = null;
-        cwd = back != null && back.startsWith(root()) && Files.isDirectory(back) ? back : root();
+        cwd = back != null && inside(back, root()) && Files.isDirectory(back) ? back : root();
         return cwd;
     }
 
@@ -87,7 +92,7 @@ public class Workspace {
         } else {
             target = cwd.resolve(path).normalize().toAbsolutePath();
         }
-        if (!target.startsWith(base)) return null;
+        if (!inside(target, base)) return null;
         if (!Files.isDirectory(target)) return null;
         cwd = target;
         return cwd;
@@ -98,7 +103,7 @@ public class Workspace {
         if (cwdStr == null || cwdStr.isEmpty()) return;
         Path p = Paths.get(cwdStr).toAbsolutePath().normalize();
         Path base = worktreeRoot != null ? worktreeRoot : root();
-        if (p.startsWith(base) && Files.isDirectory(p)) {
+        if (inside(p, base) && Files.isDirectory(p)) {
             cwd = p;
         }
     }
@@ -111,6 +116,6 @@ public class Workspace {
     public void resetCwd() {
         worktreeRoot = null;
         cwdBeforeWorktree = null;
-        cwd = Paths.get(workDir).toAbsolutePath().normalize();
+        cwd = root();
     }
 }

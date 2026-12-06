@@ -40,7 +40,7 @@ public final class InstructionLoader {
     private final boolean enabled;
 
     public InstructionLoader(Path cwd, Path jarDir, boolean enabled) {
-        this.cwd = cwd == null ? Paths.get(".") : cwd.toAbsolutePath().normalize();
+        this.cwd = com.minion.core.tools.PathIdentity.canonicalOrNormalized(cwd == null ? Paths.get(".") : cwd);
         this.jarDir = jarDir;
         this.enabled = enabled;
     }
@@ -68,7 +68,7 @@ public final class InstructionLoader {
         for (Path rulesDir : rulesDirs(touchedDir)) addRules(out, seen, rulesDir, touchedDir);
         // 子目录按需：触碰目录链上的项目指令（cwd 以下部分，层级发现已覆盖 cwd 及以上）
         if (touchedDir != null)
-            for (Path dir = touchedDir.toAbsolutePath().normalize(); dir != null && dir.startsWith(cwd); dir = dir.getParent())
+            for (Path dir = com.minion.core.tools.PathIdentity.canonicalOrNormalized(touchedDir); dir != null && dir.startsWith(cwd); dir = dir.getParent())
                 addIfExists(out, seen, projectInstruction(dir));
         addIfExists(out, seen, cwd.resolve("MINION.local.md"));
         int total = 0;
@@ -96,7 +96,7 @@ public final class InstructionLoader {
         List<Path> dirs = new ArrayList<Path>();
         Set<String> seen = new HashSet<String>();
         for (Path dir : Arrays.asList(cwd, touchedDir))
-            for (Path d = dir == null ? null : dir.toAbsolutePath().normalize();
+            for (Path d = dir == null ? null : com.minion.core.tools.PathIdentity.canonicalOrNormalized(dir);
                  d != null && d.startsWith(cwd); d = d.getParent()) {
                 Path rules = d.resolve(".minion").resolve("rules");
                 if (seen.add(rules.toString())) dirs.add(rules);
@@ -132,7 +132,7 @@ public final class InstructionLoader {
                 String patterns = line.substring("paths:".length()).trim().replace("[", "").replace("]", "");
                 if (patterns.isEmpty()) return true;
                 if (touchedDir == null) return false;
-                String touched = touchedDir.toAbsolutePath().normalize().toString().replace('\\', '/');
+                String touched = com.minion.core.tools.PathIdentity.canonicalOrNormalized(touchedDir).toString().replace('\\', '/');
                 for (String pattern : patterns.split(",")) {
                     String p = pattern.trim().replace("\"", "");
                     if (p.isEmpty()) continue;

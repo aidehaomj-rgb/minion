@@ -67,8 +67,8 @@ public final class AgentDefinitions {
         return null;
     }
 
-    /** 解析 frontmatter（--- 分隔的 YAML 子集：key: value 行） */
-    static Definition parse(Path file) {
+    /** Parse one project or plugin agent definition; invalid input is ignored. */
+    public static Definition parse(Path file) {
         try {
             String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
             if (!text.startsWith("---")) return null;

@@ -47,4 +47,38 @@ public class AgentLoopChildRuntimeConfigTest {
                     ContextManager.triggerLine(explicit.maxContext, explicit.threshold, explicit.outputReserveTokens, explicit.stableContextTokens));
         } finally { loop.interrupt(); loop.shutdown(); }
     }
+
+    @Test public void explicitIndependentReviewModelReachesTheChildRuntimeFactory() throws Exception {
+        Path root = tmp.newFolder("explicit-review-model").toPath();
+        ContextManager cm = new ContextManager(131072, 0.8, 50, new FakeLlmClient(), 0);
+        AgentLoop loop = new AgentLoop(new FakeLlmClient(), new ToolRegistry(),
+                new SystemPromptBuilder(root.resolve("project.md").toString()),
+                new ConfirmGate(Config.load(root), new FakeConfirmUi(ConfirmUi.Decision.REJECT)), new AgentUi(){}, cm,
+                new Workspace(root.toString()), Session.create(root.toString(), "parent-model"));
+        final String[] selected = {null};
+        try {
+            loop.setAgentRuntimeFactory((model, id) -> {
+                selected[0] = model;
+                FakeLlmClient child = new FakeLlmClient();
+                child.addTurn("只读审查完成");
+                return new AgentRuntime(child, model, 32768, 0.8,
+                        new ToolRegistry(), new Workspace(root.toString()), true);
+            });
+            com.google.gson.JsonObject args = new com.google.gson.JsonObject();
+            args.addProperty("description", "独立只读代码审查");
+            args.addProperty("mode", "explore");
+            args.addProperty("model", "Dedicated reviewer");
+            java.lang.reflect.Method launch = AgentLoop.class.getDeclaredMethod("launchChild", com.google.gson.JsonObject.class);
+            launch.setAccessible(true);
+            String denied = (String) launch.invoke(loop, args);
+            assertTrue(denied, denied.contains("模型已锁定"));
+            assertNull("model-authored Task arguments must not select a model", selected[0]);
+            java.lang.reflect.Method trusted = AgentLoop.class.getDeclaredMethod(
+                    "launchChild", com.google.gson.JsonObject.class, boolean.class);
+            trusted.setAccessible(true);
+            String result = (String) trusted.invoke(loop, args, true);
+            assertEquals("Dedicated reviewer", selected[0]);
+            assertTrue(result, result.contains("只读审查完成"));
+        } finally { loop.interrupt(); loop.shutdown(); }
+    }
 }

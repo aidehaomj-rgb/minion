@@ -104,8 +104,9 @@ final class GeneratedArtifactCollector {
         try {
             Path p = raw.regionMatches(true, 0, "file:", 0, 5) ? Paths.get(new URI(raw)) : Paths.get(raw);
             p = p.isAbsolute() ? p : cwd.resolve(p);
-            p = p.toAbsolutePath().normalize();
-            for (String known : found.keySet()) if (Paths.get(known).toAbsolutePath().normalize().equals(p)) return true;
+            p = com.minion.core.tools.PathIdentity.canonicalOrNormalized(p);
+            for (String known : found.keySet())
+                if (com.minion.core.tools.PathIdentity.canonicalOrNormalized(Paths.get(known)).equals(p)) return true;
         } catch (Exception invalid) { /* 认不出就不算重复，交给 add() 按原规则处理 */ }
         return false;
     }

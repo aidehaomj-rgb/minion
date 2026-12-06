@@ -14,7 +14,7 @@ public class WorkflowValidationGateTest {
     private Path root;private BuildTool build;
     @Before public void setup()throws Exception {
         String exe=System.getProperty("minion.test.python","");Assume.assumeTrue("需显式已有Python环境",Files.isRegularFile(Paths.get(exe)));
-        root=tmp.newFolder("actual-tests").toPath();Files.write(root.resolve("main.py"),"value=2\n".getBytes("UTF-8"));
+        root=tmp.newFolder("actual-tests").toPath().toRealPath();Files.write(root.resolve("main.py"),"value=2\n".getBytes("UTF-8"));
         Files.write(root.resolve("test_logic.py"),("import unittest\nfrom main import value\nclass RealTest(unittest.TestCase):\n    def test_value(self): self.assertEqual(value,2)\n").getBytes("UTF-8"));
         build=new BuildTool(new Workspace(root.toString()),new PythonRuntime(exe));
     }

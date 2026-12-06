@@ -22,6 +22,7 @@ public class SessionStore {
     private final Path dir;
     private final SessionIndex index;
     private final Map<String, SessionEventJournal> journals = new HashMap<String, SessionEventJournal>();
+    private final Map<String, Integer> stateSaves = new HashMap<String, Integer>();
     /** v2.4 §9.1 transcript JSONL 根目录（null = 开关关闭，零行为变化）；key=sessionId */
     private final Path transcriptsRoot;
     private final Map<String, TranscriptJsonl> transcripts = new HashMap<String, TranscriptJsonl>();
@@ -115,8 +116,34 @@ public class SessionStore {
         Path tmp = dir.resolve(session.id + ".json.tmp");
         Path target = dir.resolve(session.id + ".json");
         Files.write(tmp, json.getBytes(StandardCharsets.UTF_8));
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        moveReplacing(tmp, target);
         index.saved(session, target);
+        synchronized (this) { stateSaves.remove(session.id); }
+        return target;
+    }
+
+    /**
+     * Lightweight control-plane save. Message and compaction events are already written
+     * before their in-memory transition, so only metadata needs a new event here.
+     * A full snapshot is still materialized periodically to bound restart replay work.
+     */
+    public Path saveState(Session session) throws IOException {
+        Path target = dir.resolve(session.id + ".json");
+        if (!Files.isRegularFile(target)) return save(session);
+        synchronized(session.queuedTasks) {
+            synchronized(session.taskState) {
+                synchronized(session.todos) { journal(session.id).recordState(session); }
+            }
+        }
+        session.journalSequence = journal(session.id).sequence();
+        index.saved(session, target);
+        int count;
+        synchronized (this) {
+            Integer prior = stateSaves.get(session.id);
+            count = prior == null ? 1 : prior + 1;
+            stateSaves.put(session.id, count);
+        }
+        if (count >= 20) return save(session);
         return target;
     }
 
@@ -151,7 +178,16 @@ public class SessionStore {
             Files.createDirectories(dir);
             Path target=dir.resolve(session.id + ".queue.json"), temp=dir.resolve(session.id + ".queue.json.tmp");
             Files.write(temp,gson.toJson(session.queuedTasks).getBytes(StandardCharsets.UTF_8));
-            Files.move(temp,target,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
+            moveReplacing(temp,target);
+        }
+    }
+
+    /** Windows 7 的部分文件系统不接受 ATOMIC_MOVE 与 REPLACE_EXISTING 组合。 */
+    private static void moveReplacing(Path temp, Path target) throws IOException {
+        try {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException atomicMoveFailed) {
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

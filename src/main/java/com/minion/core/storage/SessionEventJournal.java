@@ -23,6 +23,14 @@ import java.util.UUID;
 /** Immutable per-message write-ahead records; the session JSON is only a materialized checkpoint. */
 final class SessionEventJournal {
     private final Gson gson = new Gson();
+    /** State events intentionally exclude the potentially very large message transcript. */
+    private final Gson stateGson = new com.google.gson.GsonBuilder().addSerializationExclusionStrategy(
+            new com.google.gson.ExclusionStrategy() {
+                @Override public boolean shouldSkipField(com.google.gson.FieldAttributes f) {
+                    return f.getDeclaringClass() == Session.class && "messages".equals(f.getName());
+                }
+                @Override public boolean shouldSkipClass(Class<?> type) { return false; }
+            }).create();
     private final Path root;
     private final Map<String, String> seen = new HashMap<String, String>();
     private long sequence;
@@ -66,7 +74,21 @@ final class SessionEventJournal {
         write(e);
     }
 
+    /** Persist task/control metadata without reading or copying the message transcript. */
+    synchronized void recordState(Session session) throws IOException {
+        initialize();
+        Event e = base(session, "state");
+        e.state = gson.fromJson(stateGson.toJson(session), Session.class);
+        e.state.messages = null;
+        write(e);
+    }
+
     synchronized void replay(Session session) throws IOException {
+        // A SessionManager and an external caller may use different SessionStore instances.
+        // Refresh only on replay so newly appended state events are visible without making
+        // every message/state write rescan the journal directory.
+        initialized = false;
+        sequence = 0;
         initialize();
         if (session.journalSequence > sequence)
             throw new IOException("Session snapshot refers to missing journal events");
@@ -90,11 +112,32 @@ final class SessionEventJournal {
                     }
                 }
                 if (!replaced) session.messages.add(e.message);
+            } else if ("state".equals(e.kind)) {
+                applyState(session, e.state);
             }
             if ("message".equals(e.kind)) seen.put(e.eventId, sha256(gson.toJson(e.message)));
             if (e.taskState != null) session.taskState = e.taskState;
         }
         session.journalSequence = sequence;
+    }
+
+    /** Copy persisted state fields in place, retaining the replayed transcript and transient runtime services. */
+    private static void applyState(Session target, Session state) throws IOException {
+        try {
+            for (Class<?> type = Session.class; type != null; type = type.getSuperclass()) {
+                for (java.lang.reflect.Field field : type.getDeclaredFields()) {
+                    int modifiers = field.getModifiers();
+                    if (java.lang.reflect.Modifier.isStatic(modifiers)
+                            || java.lang.reflect.Modifier.isTransient(modifiers)
+                            || field.isSynthetic() || "messages".equals(field.getName())
+                            || "journalSequence".equals(field.getName())) continue;
+                    field.setAccessible(true);
+                    field.set(target, field.get(state));
+                }
+            }
+        } catch (IllegalAccessException e) {
+            throw new IOException("Cannot restore session state", e);
+        }
     }
 
     synchronized void delete() throws IOException {
@@ -150,12 +193,16 @@ final class SessionEventJournal {
         try {
             Event e = gson.fromJson(new String(Files.readAllBytes(file), StandardCharsets.UTF_8), Event.class);
             if (e == null || e.sequence != n || e.hash == null) throw new IOException("Invalid journal event: " + file);
+            // State never contains a transcript; Gson's field initializer would otherwise
+            // turn the omitted value into an empty list and change the canonical checksum.
+            if (e.state != null) e.state.messages = null;
             String stored = e.hash;
             e.hash = null;
             if (!stored.equals(sha256(gson.toJson(e)))) throw new IOException("Journal checksum mismatch: " + file);
             e.hash = stored;
             if (!("message".equals(e.kind) && e.eventId != null && e.message != null)
-                    && !("compact".equals(e.kind) && e.messages != null))
+                    && !("compact".equals(e.kind) && e.messages != null)
+                    && !("state".equals(e.kind) && e.state != null))
                 throw new IOException("Invalid journal payload: " + file);
             return e;
         } catch (RuntimeException bad) { throw new IOException("Invalid journal event: " + file, bad); }
@@ -193,6 +240,7 @@ final class SessionEventJournal {
         List<String> filePaths;
         Message message;
         Message[] messages;
+        Session state;
         String hash;
     }
 }

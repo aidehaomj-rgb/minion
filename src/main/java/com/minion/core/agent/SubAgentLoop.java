@@ -269,8 +269,9 @@ public class SubAgentLoop {
         StringBuilder completedContent = produced;
         produced.setLength(0);
         final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）；方法级：外层 InterruptedException 需访问
+        deadlineAtMillis=System.currentTimeMillis()+executionTimeoutMillis;
+        Thread timeoutWatchdog=startExecutionWatchdog();
         try {
-            deadlineAtMillis=System.currentTimeMillis()+executionTimeoutMillis;
             while (true) {
                 // 中断路径：主循环 interrupt() 取消 in-flight 工具 future → 本线程中断 → 立即中止
                 if (cancelled || Thread.currentThread().isInterrupted()) {
@@ -743,6 +744,7 @@ public class SubAgentLoop {
             return fail("子 agent 异常: " + e.getMessage());
         } finally {
             finished = true;
+            if (timeoutWatchdog != null) timeoutWatchdog.interrupt();
             List<Steer> leftover = new ArrayList<Steer>();
             steering.drainTo(leftover);
             // 补充只在轮间安全点消费；最后一段回答期间到达的来不及生效，如实告知而不是悄悄丢掉
@@ -750,6 +752,32 @@ public class SubAgentLoop {
             saveTranscript(succeeded ? "returned_needs_review" : "failed_or_interrupted");
             runnerThread=null;
         }
+    }
+
+    /**
+     * Covers model calls and synchronous tools, not just the top of a round.
+     * Java threads are never force-killed: a tool that ignores interruption keeps
+     * this run physically active until it returns.
+     */
+    private Thread startExecutionWatchdog() {
+        Thread watchdog = new Thread(() -> {
+            try {
+                while (!finished && !cancelled) {
+                    long remaining = deadlineAtMillis - System.currentTimeMillis();
+                    if (remaining <= 0) {
+                        interrupt("子 agent 执行超时，未完成");
+                        ui.onWarning("子 agent 已到执行时限，已请求协作中断；不响应中断的工具仍会保持运行");
+                        return;
+                    }
+                    Thread.sleep(Math.min(250L, remaining));
+                }
+            } catch (InterruptedException normalCompletion) {
+                // run() finished before the deadline.
+            }
+        }, "minion-child-deadline-" + Integer.toHexString(System.identityHashCode(this)));
+        watchdog.setDaemon(true);
+        watchdog.start();
+        return watchdog;
     }
 
     /** 瞬时错误（429 / 500 / 502 / 网络超时 / 可恢复网络错误）：可进长重试（与主循环字面一致）。

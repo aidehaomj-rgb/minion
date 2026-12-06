@@ -27,6 +27,18 @@ public final class PathIdentity {
         return resolved.normalize();
     }
 
+    /** Canonical identity for comparisons; inaccessible paths retain an absolute normalized fallback. */
+    public static Path canonicalOrNormalized(Path path) {
+        if (path == null) return null;
+        try { return canonical(path); }
+        catch (IOException | RuntimeException unavailable) { return path.toAbsolutePath().normalize(); }
+    }
+
+    /** Stable string key for deduplication. */
+    public static String key(Path path) {
+        return canonicalOrNormalized(path).toString();
+    }
+
     public static boolean same(Path first, Path second) throws IOException {
         return canonical(first).equals(canonical(second));
     }

@@ -15,6 +15,7 @@ public final class AgentRuntime implements AutoCloseable {
     public final ToolRegistry tools;
     public final Workspace workspace;
     public final boolean owned;
+    private Runnable closeAction;
     public AgentRuntime(LlmClient client,String model,int max,double threshold,ToolRegistry tools,Workspace workspace,boolean owned) {
         this(client,model,max,threshold,8192,tools,workspace,owned);
     }
@@ -26,5 +27,17 @@ public final class AgentRuntime implements AutoCloseable {
         this.outputReserveTokens=outputReserveTokens;
         this.stableContextTokens=stableContextTokens;
     }
-    public void close() { if(owned) client.close(); }
+    public AgentRuntime onClose(Runnable action) {
+        this.closeAction = action;
+        return this;
+    }
+    public void close() {
+        try {
+            if (owned) client.close();
+        } finally {
+            Runnable action = closeAction;
+            closeAction = null;
+            if (action != null) action.run();
+        }
+    }
 }
