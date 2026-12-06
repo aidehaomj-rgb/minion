@@ -60,7 +60,7 @@ public class BytecodeComplianceTest {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
                 ZipEntry e = entries.nextElement();
-                if (!e.getName().endsWith(".class")) continue;
+                if (!isJdk8LoadedClass(e.getName())) continue;
                 InputStream in = zip.getInputStream(e);
                 DataInputStream data = new DataInputStream(in);
                 try {
@@ -78,6 +78,13 @@ public class BytecodeComplianceTest {
             zip.close();
         }
         return count;
+    }
+
+    /** JDK8 只加载多版本 JAR 的基础类；版本目录和模块描述符不是 JDK8 运行输入。 */
+    private static boolean isJdk8LoadedClass(String entry) {
+        return entry.endsWith(".class")
+                && !entry.startsWith("META-INF/versions/")
+                && !"module-info.class".equals(entry);
     }
 
     private static void checkClass(String label, String path, List<String> violations) {

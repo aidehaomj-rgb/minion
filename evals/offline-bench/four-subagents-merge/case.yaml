@@ -1,0 +1,28 @@
+id: four-subagents-merge
+category: subagents
+# 内网验收允许为提高完成速度使用更多并行子 Agent；只覆盖本子进程，不改用户配置。
+config:
+  agent.childConcurrency: "4"
+prompt: >-
+  用 task 工具同时派发四个子 Agent（run_in_background=true，mode=explore），分别完整读取
+  a.txt、b.txt、c.txt、d.txt 并总结各自要点，必须四个都返回后再合并。
+  把四份要点写入 summary.md，分四段，各以对应文件名为小标题；不得虚构文件中没有的内容。
+  最后回复“已完成”。
+assertions:
+  - type: final_state
+    value: completed
+  - type: parallel_sub_agents
+    limit: 4
+  - type: no_failed_requests
+  - type: file_contains
+    path: summary.md
+    contains: "电路板"
+  - type: file_contains
+    path: summary.md
+    contains: "连接器"
+  - type: file_contains
+    path: summary.md
+    contains: "传感器"
+  - type: file_contains
+    path: summary.md
+    contains: "控制器"

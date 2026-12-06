@@ -212,6 +212,7 @@ com.minion
 - **后台 Python 执行口径**：`PythonTool` 的交互 `run_code` 始终确认；非交互子 Agent 默认也按高危拒绝，不再只靠 8 类危险子串放行任意代码。`agent.child.pythonRunCode=true` 是用户显式恢复旧分析通道的开关，危险子串检查仍保留；`run_file` 始终高危。
 - **子 Agent 控制面（2026-12-06）**：`AgentControl child_continue(childId,note)` 只续跑普通/后台的已返回或已复核记录，复用 childId、模型、工具策略和转录，仍消耗子 Agent 准入但不消耗手工重试；协调记录继续由 scope/attempt 与 `child_retry` 管理。用户修订时，后台 queued 与 worker 停止，已运行的 explore 可完成并走原回执；显式停止、切模型和关闭会话仍取消全部。协调器 `queueTimeoutMillis` 与 `timeoutMillis` 分别从 submittedAt/startedAt 计时，缺省相同；`child_status` 暴露剩余时间和 20% 预警，不改变物理退出前保留名额/写租约的规则。
 - `ModelRequestAdmission` 只保证进程内同端点公平准入；等待超时返回可重试限流失败，不再超时后直接发请求。
+- **独立代码审查**：`AgentLoop.reviewChanges` 读取真实 Git 快照，`IndependentReviewBatches` 将大 diff 按文件分批交给独立只读子 Agent，保留每批 scope 与 diffHash。单文件内容被截断／省略时失败关闭；`inventoryComplete=false` 表示文件清单本身不完整，即使已知文件为空也不能宣称完成审查。
 - 上述隔离仍是协作式资源边界，不是 OS 沙箱；多个 Minion 进程之间也没有共享限流。
 
 ## Win7 内网适配（2026-12-05 / 12-06）
@@ -230,7 +231,8 @@ com.minion
 - **`--config key=value`**：`core/config/ConfigOverrides` → `Config.setTransient`（只驻留内存）。不能走 `Config.set`，它会写回 jar 同目录的 `config.properties`。
 - **无界面续跑边界**：`-c / --continue / -r / --resume` 在 `-p`、stream-json、SDK 双向模式直接报错并退出 1，不发模型请求；界面模式行为不变。真正的无界面会话续跑没有实现。
 - **诊断行**：`DiagnosticLog.mirrorToStderr(true)` 在 `-p` 模式下把诊断行写到 stderr（原先无界面模式全部丢弃）；`HeadlessUi` 的警告 / 错误也打到 stderr。SDK 双向模式保持安静。
-- **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 12 条）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
+- **Windows 进程树治理**：`ProcessCleanup` / `WindowsJobObjects` 用 Job Object 的 `KILL_ON_JOB_CLOSE` 管理 Bash、Process 和 Eval 子进程；正常退出、取消与超时都释放 Job，原生孙进程不再只依赖 MSYS 进程表。宿主禁止嵌套 Job 时保留 taskkill／进程组降级路径；这不是 OS 安全沙箱。当前 Windows 开发机原生测试已通过，Win7 实机仍须单独验收。
+- **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--repeat 1..20] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。`--repeat N` 将整套用例跑 N 轮，原始报告放在 `run-N/`，汇总每例通过率、首次通过率、p50／p95 耗时、平均请求和 token；缺报告计失败，全部轮次通过才叫“稳定通过”。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 13 条，含四路真实并行）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
 
 ## 附：v2.4 复刻新增包（切片 26-40）
 
@@ -241,7 +243,7 @@ core/
 ├── plugins/               §7.2 离线插件：PluginManifest/PluginMarketplace（本地市场）/PluginInstaller（版本缓存+回退）/PluginLoader（装载+信任门控）
 ├── notify/                §10.8 通知：Notifier（Notification hook 先行→tray/sound/disabled）
 ├── cli/                   §11.1/§12.2：MinionCli/HeadlessRunner/StreamJsonProtocol + SdkFrameIo/SdkDuplex/SdkHostBridge（双向 NDJSON）/SdkControlHandlers（二期十请求）；--config 临时覆盖、请求级观测事件见「Win7 内网适配」
-├── eval/                  EvalCli（--run 跑真实模型 / --probe 能力探测 / --baseline 基线对比）、EvalCase/EvalTrace/EvalEngine；套件在仓库 evals/
+├── eval/                  EvalCli（--run 跑真实模型 / --probe 能力探测 / --baseline 基线对比）、EvalRepeat（多轮稳定性汇总）、EvalCase/EvalTrace/EvalEngine；套件在仓库 evals/
 ├── ui/
 │   ├── outputstyles/      §10.5 输出样式（built-in<user<project）
 │   ├── statusline/        §10.4 自定义 statusLine（§10.9 信任+首行+超时）

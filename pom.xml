@@ -174,6 +174,9 @@
               <transformers>
                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                   <mainClass>com.minion.Boot</mainClass>
+                  <manifestEntries>
+                    <Implementation-Version>${project.version}</Implementation-Version>
+                  </manifestEntries>
                 </transformer>
                 <!-- 必需：mysql/postgresql/ojdbc8 都带 META-INF/services/java.sql.Driver，
                      不合并则互相覆盖，fat jar 里只剩一个驱动能被服务发现加载 -->

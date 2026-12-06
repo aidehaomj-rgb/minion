@@ -48,6 +48,7 @@ public final class EvalCli {
 
     public static int run(String[] args) {
         try {
+            if (EvalRepeat.requested(args)) return EvalRepeat.run(args);
             Options options = Options.parse(args);
             if (options.help) {
                 System.out.println(usage());
@@ -257,14 +258,19 @@ public final class EvalCli {
             pb.redirectError(stderr.toFile());
             long started=System.nanoTime();
             Process process=pb.start();
-            if(!process.waitFor(options.timeoutMinutes,java.util.concurrent.TimeUnit.MINUTES)){
-                process.destroyForcibly();
-                process.waitFor();   // 句柄释放、trace 文件不再增长后再动它
-                appendRunFailure(trace,"timeout",136,elapsedMillis(started));
-                continue;
+            com.minion.core.tools.ProcessCleanup.track(process);
+            try{
+                if(!process.waitFor(options.timeoutMinutes,java.util.concurrent.TimeUnit.MINUTES)){
+                    com.minion.core.tools.ProcessCleanup.terminate(process);
+                    process.waitFor();   // 句柄释放、trace 文件不再增长后再动它
+                    appendRunFailure(trace,"timeout",136,elapsedMillis(started));
+                    continue;
+                }
+                if(process.exitValue()!=0)
+                    appendRunFailure(trace,"process_exit",process.exitValue(),elapsedMillis(started));
+            }finally{
+                com.minion.core.tools.ProcessCleanup.release(process);
             }
-            if(process.exitValue()!=0)
-                appendRunFailure(trace,"process_exit",process.exitValue(),elapsedMillis(started));
         }
         return new RunOutput(traces,fixtures);
     }
@@ -355,8 +361,10 @@ public final class EvalCli {
     private static String usage() {
         return "用法: minion eval --suite <case目录或包内套件名> [--trace-a <轨迹目录或文件>] "
                 + "[--trace-b <轨迹目录或文件>] [--out <输出目录>] [--run] [--probe] "
-                + "[--config key=value] [--baseline <上一次的 results.json>] [--timeout-minutes N]\n"
+                + "[--config key=value] [--baseline <上一次的 results.json>] [--timeout-minutes N] [--repeat N]\n"
                 + "  --run       逐个用例起子进程跑真实模型（fixture 的拷贝目录里，无人值守）\n"
+                + "  --repeat    整套真实模型用例重复 N 次（1～20），汇总每例稳定性与 p50/p95 耗时；\n"
+                + "              原始报告在 run-N/，缺报告也计失败，必须配合 --run\n"
                 + "  --probe     跑之前做一次模型能力探测（合成内容，不发项目文件），结果写进各 fixture；\n"
                 + "              没有它，只读工具的批量试用不会发生\n"
                 + "  --config    只给本次子进程的配置覆盖，可重复；case.yaml 的 config: 在它之后叠加\n"
