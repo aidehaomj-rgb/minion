@@ -71,4 +71,12 @@ public class BuiltinSkillsDomainTest {
         Skill s = find("visual-design");
         assertTrue(s.instructions.contains("文字溢出须修正"));
     }
+
+    @Test public void intranetWritingAndMaintenanceWorkflowsAreAvailable() {
+        assertTrue(find("long-text-summary").instructions.contains("覆盖清单"));
+        assertTrue(find("meeting-minutes").instructions.contains("不编造负责人"));
+        assertTrue(find("chinese-proofreading").instructions.contains("docx_patch"));
+        assertTrue(find("intranet-maintenance").instructions.contains("readOnly=true"));
+        assertTrue(find("browser-automation").instructions.contains("table_export"));
+    }
 }

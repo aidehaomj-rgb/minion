@@ -43,6 +43,8 @@ public class PluginSystemTest {
         write(pluginDir.resolve("skills/inner/SKILL.md"),
                 "---\nname: inner\ndescription: " + plugin + " 内置技能\n---\n内置技能正文");
         write(pluginDir.resolve("commands/deploy.md"), "执行部署：按项目 README 步骤");
+        write(pluginDir.resolve("agents/office-worker.md"),
+                "---\nname: office-worker\ndescription: 文档处理\ntools: Read,Document,Write\nmodel: inherit\n---\n只处理文档任务");
         if (hookCommand != null)
             write(pluginDir.resolve("hooks/hooks.json"),
                     "{\"hooks\":{\"Stop\":[{\"matcher\":\"\",\"hooks\":[{\"type\":\"command\","
@@ -80,6 +82,9 @@ public class PluginSystemTest {
         assertEquals(1, runtime.commands.size());
         assertEquals("deploy", runtime.commands.get(0).name);
         assertTrue(runtime.commands.get(0).promptBody.contains("部署"));
+        assertEquals(1,runtime.agents.size());
+        assertEquals("office-worker",runtime.agents.get(0).name);
+        assertEquals("Read,Document,Write",runtime.agents.get(0).tools);
         assertTrue(runtime.pendingTrust.isEmpty());
     }
 
@@ -96,6 +101,7 @@ public class PluginSystemTest {
         PluginLoader.Runtime runtime = loader.loadEnabled();
         assertTrue("禁用=技能完全消失", runtime.skills.isEmpty());
         assertTrue("禁用=命令完全消失", runtime.commands.isEmpty());
+        assertTrue("禁用=子Agent定义完全消失",runtime.agents.isEmpty());
         assertFalse(installer.installed().get(0).enabled);
     }
 
@@ -143,8 +149,8 @@ public class PluginSystemTest {
         assertEquals("旧版本保留", "1.0.0", installer.installed().get(0).version);
     }
 
-    /** 未过 §10.9 信任的执行声明（hook/statusLine）不注册执行、进待信任清单 */
-    @Test public void untrustedDeclarationsPendingNotExecuted() throws Exception {
+    /** 当前没有执行接线的声明必须明确标为不支持，信任状态也不会触发执行。 */
+    @Test public void unsupportedDeclarationsVisibleAndNeverExecuted() throws Exception {
         Path jarDir = dir("jar5");
         marketWithPlugin("m5", "demo", "1.0.0", "cmd /c echo status");
         PluginInstaller installer = new PluginInstaller(jarDir,
@@ -153,23 +159,11 @@ public class PluginSystemTest {
 
         PluginLoader loader = new PluginLoader(installer, ProjectTrustStore.load(jarDir));
         PluginLoader.Runtime runtime = loader.loadEnabled();
-        // 资料（技能/命令）可装载；执行声明（hook + statusLine）待信任
         assertEquals(1, runtime.skills.size());
-        assertEquals(2, runtime.pendingTrust.size());   // hook 命令 + statusLine
-        assertTrue(runtime.pendingTrust.get(0).contains("hook"));
-
-        // 批准后（模拟指纹已信任）：statusLine 声明的指纹写进信任库再装载
-        java.nio.file.Path cacheDir = installer.installed().get(0).cacheDir;
-        com.minion.core.security.TrustedExecutable spec = com.minion.core.security.TrustedExecutable.of(
-                "plugin", com.minion.core.security.TrustedExecutable.shortId("demo statusLine|cmd /c echo status"),
-                "plugin", "cmd /c echo status", java.util.Collections.<String>emptyList(),
-                java.util.Collections.<String, String>emptyMap(), cacheDir.toString(),
-                com.minion.core.security.TrustedExecutable.referencedScripts("cmd /c echo status", cacheDir));
-        ProjectTrustStore trust = ProjectTrustStore.load(jarDir);
-        trust.approve(spec);
-        PluginLoader approved = new PluginLoader(installer, trust);
-        assertTrue("批准后不再待信任",
-                approved.loadEnabled().pendingTrust.size() < 2);
+        assertTrue(runtime.pendingTrust.isEmpty());
+        assertEquals(2, runtime.unsupportedCapabilities.size());
+        assertTrue(runtime.unsupportedCapabilities.get(0).contains("不会执行"));
+        assertTrue(runtime.unsupportedCapabilities.get(1).contains("不会执行"));
     }
 
     /** manifest 缺失：目录约定推断（name=目录名，version=0.0.0） */

@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -33,6 +34,8 @@ public final class PluginManifest {
     public final Map<String, String> lspServers;
     /** hooks/hooks.json 声明的可执行命令（信任复核清单用） */
     public final List<String> hookCommands;
+    /** 可选的包完整性清单：插件根目录相对路径 → 小写 SHA-256。 */
+    public final Map<String, String> integrity;
     /** statusLine 命令（可空） */
     public final String statusLine;
     public final Path dir;
@@ -40,7 +43,7 @@ public final class PluginManifest {
     private PluginManifest(String name, String version, String description,
             Map<String, String> dependencies, Map<String, JsonObject> mcpServers,
             Map<String, String> lspServers, List<String> hookCommands,
-            String statusLine, Path dir) {
+            Map<String, String> integrity, String statusLine, Path dir) {
         this.name = name;
         this.version = version;
         this.description = description;
@@ -48,6 +51,7 @@ public final class PluginManifest {
         this.mcpServers = mcpServers;
         this.lspServers = lspServers;
         this.hookCommands = hookCommands;
+        this.integrity = integrity;
         this.statusLine = statusLine;
         this.dir = dir;
     }
@@ -65,6 +69,7 @@ public final class PluginManifest {
         Map<String, String> deps = new LinkedHashMap<String, String>();
         Map<String, JsonObject> mcp = new LinkedHashMap<String, JsonObject>();
         Map<String, String> lsp = new LinkedHashMap<String, String>();
+        Map<String, String> integrity = new LinkedHashMap<String, String>();
         if (root != null) {
             if (str(root, "name") != null) name = str(root, "name");
             if (str(root, "version") != null) version = str(root, "version");
@@ -79,12 +84,18 @@ public final class PluginManifest {
             if (root.has("lspServers") && root.get("lspServers").isJsonObject())
                 for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("lspServers").entrySet())
                     if (e.getValue().isJsonPrimitive()) lsp.put(e.getKey(), e.getValue().getAsString());
+            if (root.has("integrity") && root.get("integrity").isJsonObject())
+                for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("integrity").entrySet()) {
+                    if (!e.getValue().isJsonPrimitive())
+                        throw new IOException("integrity." + e.getKey() + " 必须是 SHA-256 字符串");
+                    integrity.put(e.getKey(), e.getValue().getAsString().toLowerCase(java.util.Locale.ROOT));
+                }
         }
         return new PluginManifest(name, version, description,
                 Collections.unmodifiableMap(deps), Collections.unmodifiableMap(mcp),
                 Collections.unmodifiableMap(lsp),
                 Collections.unmodifiableList(readHookCommands(pluginDir)),
-                statusLine, pluginDir);
+                Collections.unmodifiableMap(integrity), statusLine, pluginDir);
     }
 
     /** hooks/hooks.json（CC 结构）中的 command 值列表——§10.9 信任复核清单 */
@@ -125,6 +136,6 @@ public final class PluginManifest {
         return new PluginManifest(dir.getFileName() == null ? "plugin" : dir.getFileName().toString(),
                 "?", "(manifest 无效)", Collections.<String, String>emptyMap(),
                 Collections.<String, JsonObject>emptyMap(), Collections.<String, String>emptyMap(),
-                Collections.<String>emptyList(), null, dir);
+                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), null, dir);
     }
 }

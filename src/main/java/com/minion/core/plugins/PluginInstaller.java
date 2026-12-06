@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
@@ -16,17 +17,15 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
- * §7.2 插件安装器：复制到版本化缓存 plugins/cache/{market}/{plugin}/{version}/，
- * 元数据 installed_plugins.json（含启用版本）；缺依赖安装失败并保留旧版本（不半安装）；
- * 版本升级缓存隔离（每版本独立目录，回退=改元数据指向旧目录）。
- * 启用状态存 settings.json enabledPlugins（经 SettingsChain/Config 读取；写入走
- * jarDir config.properties 键 plugins.enabled.<name>，settings.json 由用户/上层维护）。
+ * 本地／内网插件安装器。版本目录隔离；先校验并写暂存目录，再原子替换元数据，
+ * 任一步失败均保留旧版本。不会在依赖解析或安装过程中访问互联网。
  */
 public final class PluginInstaller {
 
-    /** 已安装条目 */
     public static final class Installed {
         public final String name, market, version;
         public final boolean enabled;
@@ -41,8 +40,30 @@ public final class PluginInstaller {
         }
     }
 
-    private final Path cacheRoot;      // {jarDir}/.minion/plugins/cache
-    private final Path installedFile;  // {jarDir}/.minion/plugins/installed_plugins.json
+    /** 单个插件的只读健康报告；healthy=false 时插件不应被视为可可靠使用。 */
+    public static final class Health {
+        public final String name;
+        public final String version;
+        public final boolean enabled;
+        public final List<String> issues;
+
+        Health(String name, String version, boolean enabled, List<String> issues) {
+            this.name = name;
+            this.version = version;
+            this.enabled = enabled;
+            this.issues = java.util.Collections.unmodifiableList(new ArrayList<String>(issues));
+        }
+
+        public boolean healthy() { return issues.isEmpty(); }
+
+        public String text() {
+            return name + "@" + version + " [" + (enabled ? "启用" : "停用") + "] "
+                    + (healthy() ? "健康" : "异常：" + String.join("；", issues));
+        }
+    }
+
+    private final Path cacheRoot;
+    private final Path installedFile;
     private final PluginMarketplace market;
 
     public PluginInstaller(Path jarDir, PluginMarketplace market) {
@@ -54,7 +75,6 @@ public final class PluginInstaller {
 
     public Path cacheRoot() { return cacheRoot; }
 
-    /** 已安装列表（enabledPlugins 逗号键经 enabledOf 判定） */
     public List<Installed> installed() {
         List<Installed> out = new ArrayList<Installed>();
         try {
@@ -65,19 +85,67 @@ public final class PluginInstaller {
             for (JsonElement e : parsed.getAsJsonArray()) {
                 if (!e.isJsonObject()) continue;
                 JsonObject o = e.getAsJsonObject();
-                String name = o.has("name") ? o.get("name").getAsString() : null;
-                String ver = o.has("version") ? o.get("version").getAsString() : "?";
-                String mk = o.has("market") ? o.get("market").getAsString() : "local";
-                String dir = o.has("dir") ? o.get("dir").getAsString() : null;
+                String name = primitive(o, "name");
+                String ver = primitive(o, "version") == null ? "?" : primitive(o, "version");
+                String mk = primitive(o, "market") == null ? "local" : primitive(o, "market");
+                String dir = primitive(o, "dir");
                 if (name == null || dir == null) continue;
-                out.add(new Installed(name, mk, ver, enabledNames().contains(name), Paths(dir)));
+                out.add(new Installed(name, mk, ver, enabledNames().contains(name), java.nio.file.Paths.get(dir)));
             }
         } catch (Exception ignored) {
+            // health() 会对无法解析的元数据给出显式异常，而不是“没有插件”的健康假象。
         }
         return out;
     }
 
-    /** settings.json enabledPlugins（JSON 数组文本）或 config.properties plugins.enabled 列表 */
+    public List<Health> health() {
+        List<Health> reports = new ArrayList<Health>();
+        try {
+            if (Files.isRegularFile(installedFile)) {
+                JsonElement parsed = JsonParser.parseString(new String(Files.readAllBytes(installedFile), StandardCharsets.UTF_8));
+                if (!parsed.isJsonArray()) throw new IOException("installed_plugins.json 不是数组");
+            }
+        } catch (Exception e) {
+            reports.add(new Health("<metadata>", "?", false,
+                    java.util.Collections.singletonList("插件元数据不可读: " + e.getMessage())));
+            return reports;
+        }
+        for (Installed installed : installed()) reports.add(inspect(installed));
+        return reports;
+    }
+
+    public Health health(String pluginName) {
+        for (Installed installed : installed()) if (installed.name.equals(pluginName)) return inspect(installed);
+        return new Health(pluginName, "?", false, java.util.Collections.singletonList("未安装"));
+    }
+
+    private Health inspect(Installed installed) {
+        List<String> issues = new ArrayList<String>();
+        try {
+            Path root = installed.cacheDir.toAbsolutePath().normalize();
+            if (!root.startsWith(cacheRoot.toAbsolutePath().normalize()))
+                issues.add("缓存目录越出插件缓存根目录");
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(root)) {
+                issues.add("缓存目录缺失或是符号链接");
+            } else {
+                PluginManifest manifest = PluginManifest.load(root);
+                if (!installed.name.equals(manifest.name)) issues.add("manifest 名称与安装记录不一致");
+                if (!installed.version.equals(manifest.version)) issues.add("manifest 版本与安装记录不一致");
+                issues.addAll(PluginPackageVerifier.verify(manifest));
+                for (Map.Entry<String, String> dependency : manifest.dependencies.entrySet()) {
+                    PluginManifest found = market.find(dependency.getKey());
+                    if (found == null) issues.add("本地市场缺少依赖 " + dependency.getKey());
+                    else if (!PluginVersion.satisfies(found.version, dependency.getValue()))
+                        issues.add("依赖 " + dependency.getKey() + " "
+                                + PluginVersion.describeError(found.version, dependency.getValue()));
+                }
+            }
+        } catch (Exception e) {
+            issues.add("manifest 或缓存不可读: " + e.getMessage());
+        }
+        return new Health(installed.name, installed.version, installed.enabled, issues);
+    }
+
     public java.util.Set<String> enabledNames() {
         java.util.Set<String> names = new java.util.LinkedHashSet<String>();
         try {
@@ -101,40 +169,73 @@ public final class PluginInstaller {
         return names;
     }
 
-    private Path enabledFile() {
-        return installedFile.getParent().resolve("settings.json");
-    }
+    private Path enabledFile() { return installedFile.getParent().resolve("settings.json"); }
 
-    /**
-     * 安装/升级：依赖本地市场解析（缺任一依赖 → 失败保留旧版本）；成功=复制到
-     * 版本化缓存目录 + 元数据指向新目录（旧版本目录保留=缓存隔离，可回退）。
-     */
     public synchronized String install(String pluginName) {
         PluginManifest found = market.find(pluginName);
         if (found == null) return "未在本地市场找到插件: " + pluginName;
-        // 依赖检查：全部依赖须能在本地市场找到（禁止联网解析）
-        for (String dep : found.dependencies.keySet()) {
-            if (market.find(dep) == null)
-                return "安装失败：缺少依赖 " + dep + "（本地市场无此插件，禁止联网解析）；已保留原版本";
+        if (!safeSegment(found.name) || !safeSegment(found.version) || !PluginVersion.valid(found.version))
+            return "安装失败：插件名或版本无效（名称须为安全目录段，版本须为语义化版本）；已保留原版本";
+        for (Map.Entry<String, String> dependency : found.dependencies.entrySet()) {
+            PluginManifest dep = market.find(dependency.getKey());
+            if (dep == null)
+                return "安装失败：缺少依赖 " + dependency.getKey() + "（本地市场无此插件，禁止联网解析）；已保留原版本";
+            if (!PluginVersion.satisfies(dep.version, dependency.getValue()))
+                return "安装失败：依赖 " + dependency.getKey() + " "
+                        + PluginVersion.describeError(dep.version, dependency.getValue()) + "；已保留原版本";
         }
-        Path target = cacheRoot.resolve(marketNameOf(found)).resolve(found.name).resolve(found.version);
         try {
-            if (Files.exists(target)) deleteRecursively(target);   // 同版本重装=干净覆盖
-            copyRecursively(found.dir, target);
+            PluginPackageVerifier.requireValid(found);
         } catch (Exception e) {
-            return "安装失败（缓存复制）: " + e.getMessage() + "；已保留原版本";
+            return "安装失败（源包校验）: " + e.getMessage() + "；已保留原版本";
         }
-        PluginManifest cached;
+
+        Path parent = cacheRoot.resolve(marketNameOf(found)).resolve(found.name);
+        Path target = parent.resolve(found.version);
+        Path staging = parent.resolve(".installing-" + UUID.randomUUID().toString());
+        Path backup = parent.resolve(".backup-" + UUID.randomUUID().toString());
+        boolean targetMoved = false;
+        boolean installedNew = false;
         try {
-            cached = PluginManifest.load(target);
+            copyRecursively(found.dir, staging);
+            PluginManifest cached = PluginManifest.load(staging);
+            if (!found.name.equals(cached.name) || !found.version.equals(cached.version))
+                throw new IOException("复制后的 manifest 名称或版本发生变化");
+            PluginPackageVerifier.requireValid(cached);
+            Files.createDirectories(parent);
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                Files.move(target, backup);
+                targetMoved = true;
+            }
+            Files.move(staging, target);
+            installedNew = true;
+            saveMetadata(cached.name, cached, target);
+            if (targetMoved) {
+                try { deleteRecursively(backup); } catch (Exception ignored) {
+                    // 安装已经成功，旧缓存清理失败不能触发事务回滚或删除新版本。
+                }
+            }
+            String enableNotice = "";
+            if (!enabledNames().contains(cached.name)) {
+                String enabled = setEnabled(cached.name, true);
+                if (!enabled.startsWith("已启用")) enableNotice = "；" + enabled;
+            }
+            Health health = health(cached.name);
+            return "已安装 " + cached.name + "@" + cached.version + "（缓存隔离目录 " + target
+                    + "；" + (health.healthy() ? "健康检查通过" : health.text()) + enableNotice + "）";
         } catch (Exception e) {
-            try { deleteRecursively(target); } catch (Exception ignored) { }
-            return "安装失败（缓存 manifest 无效）: " + e.getMessage() + "；已保留原版本";
+            try {
+                if (installedNew && Files.exists(target, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(target);
+                if (targetMoved && Files.exists(backup, LinkOption.NOFOLLOW_LINKS)
+                        && !Files.exists(target, LinkOption.NOFOLLOW_LINKS)) Files.move(backup, target);
+            } catch (Exception rollbackError) {
+                return "安装失败: " + e.getMessage() + "；恢复原缓存也失败: " + rollbackError.getMessage()
+                        + "（旧安装记录未主动改写，请先执行 /plugin health）";
+            }
+            return "安装失败: " + e.getMessage() + "；已保留原版本";
+        } finally {
+            try { if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(staging); } catch (Exception ignored) { }
         }
-        saveMetadata(cached.name, found, target);
-        if (!enabledNames().contains(cached.name)) setEnabled(cached.name, true);   // 默认启用
-        return "已安装 " + cached.name + "@" + cached.version
-                + "（缓存隔离目录 " + target + "；默认启用，/plugin disable 关闭）";
     }
 
     public synchronized String uninstall(String pluginName) {
@@ -145,22 +246,24 @@ public final class PluginInstaller {
             kept.add(record(i));
         }
         if (!removed) return "未安装: " + pluginName;
-        writeMetadata(kept);
-        return "已卸载 " + pluginName + "（缓存目录保留可重装；彻底清理请手动删除 "
-                + cacheRoot.resolve("*/" + pluginName) + "）";
+        try {
+            writeMetadata(kept);
+            return "已卸载 " + pluginName + "（缓存目录保留可重装；彻底清理请手动删除 "
+                    + cacheRoot.resolve("*/" + pluginName) + "）";
+        } catch (Exception e) {
+            return "卸载失败（元数据未更新）: " + e.getMessage();
+        }
     }
 
     public synchronized String setEnabled(String pluginName, boolean enabled) {
         java.util.Set<String> names = enabledNames();
-        if (enabled) names.add(pluginName);
-        else names.remove(pluginName);
+        if (enabled) names.add(pluginName); else names.remove(pluginName);
         try {
             JsonObject root = new JsonObject();
             JsonArray arr = new JsonArray();
             for (String n : names) arr.add(n);
             root.add("enabledPlugins", arr);
-            Files.createDirectories(enabledFile().getParent());
-            Files.write(enabledFile(), root.toString().getBytes(StandardCharsets.UTF_8));
+            writeAtomically(enabledFile(), root.toString().getBytes(StandardCharsets.UTF_8));
             return (enabled ? "已启用 " : "已停用 ") + pluginName
                     + (enabled ? "（技能/命令生效需 /reload-plugins 或新会话）" : "（下一轮起完全失效）");
         } catch (Exception e) {
@@ -168,7 +271,6 @@ public final class PluginInstaller {
         }
     }
 
-    /** 回退到上一个缓存版本（版本目录按名排序的前一个） */
     public synchronized String rollback(String pluginName) {
         List<Installed> all = installed();
         Installed current = null;
@@ -176,30 +278,35 @@ public final class PluginInstaller {
         if (current == null) return "未安装: " + pluginName;
         Path versionsRoot = current.cacheDir.getParent();
         List<String> versions = new ArrayList<String>();
-        try {
-            for (Path p : Files.newDirectoryStream(versionsRoot))
-                if (Files.isDirectory(p)) versions.add(p.getFileName().toString());
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(versionsRoot)) {
+            for (Path p : stream)
+                if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(p)
+                        && !p.getFileName().toString().startsWith(".")) versions.add(p.getFileName().toString());
         } catch (IOException e) {
             return "读取版本目录失败: " + e.getMessage();
         }
-        versions.sort(Comparator.naturalOrder());
+        versions.sort((a, b) -> {
+            if (PluginVersion.valid(a) && PluginVersion.valid(b)) return PluginVersion.compare(a, b);
+            return a.compareTo(b);
+        });
         int idx = versions.indexOf(current.version);
         if (idx <= 0) return "无更早版本可回退（当前 " + current.version + "）";
         String previous = versions.get(idx - 1);
-        for (Installed i : all) if (i.name.equals(pluginName)) {
-            saveMetadata(i.name, previous, versionsRoot.resolve(previous), i.market);
+        try {
+            PluginManifest previousManifest = PluginManifest.load(versionsRoot.resolve(previous));
+            PluginPackageVerifier.requireValid(previousManifest);
+            saveMetadata(current.name, previous, versionsRoot.resolve(previous), current.market);
             return "已回退 " + pluginName + ": " + current.version + " → " + previous;
+        } catch (Exception e) {
+            return "回退失败（已保留当前版本）: " + e.getMessage();
         }
-        return "回退失败";
     }
 
-    // ==================== 内部 ====================
-
-    private void saveMetadata(String name, PluginManifest m, Path dir) {
+    private void saveMetadata(String name, PluginManifest m, Path dir) throws IOException {
         saveMetadata(name, m.version, dir, marketNameOf(m));
     }
 
-    private void saveMetadata(String name, String version, Path dir, String marketName) {
+    private void saveMetadata(String name, String version, Path dir, String marketName) throws IOException {
         List<JsonObject> rows = new ArrayList<JsonObject>();
         for (Installed i : installed()) if (!i.name.equals(name)) rows.add(record(i));
         JsonObject fresh = new JsonObject();
@@ -220,15 +327,34 @@ public final class PluginInstaller {
         return o;
     }
 
-    private void writeMetadata(List<JsonObject> rows) {
+    private void writeMetadata(List<JsonObject> rows) throws IOException {
+        JsonArray arr = new JsonArray();
+        for (JsonObject o : rows) arr.add(o);
+        writeAtomically(installedFile, arr.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void writeAtomically(Path file, byte[] content) throws IOException {
+        Files.createDirectories(file.getParent());
+        Path temporary = file.resolveSibling(file.getFileName().toString() + ".tmp-" + UUID.randomUUID().toString());
         try {
-            Files.createDirectories(installedFile.getParent());
-            JsonArray arr = new JsonArray();
-            for (JsonObject o : rows) arr.add(o);
-            Files.write(installedFile, arr.toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            System.err.println("[minion] 写入插件元数据失败: " + e.getMessage());
+            Files.write(temporary, content);
+            try {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
         }
+    }
+
+    private static String primitive(JsonObject object, String key) {
+        return object.has(key) && object.get(key).isJsonPrimitive() ? object.get(key).getAsString() : null;
+    }
+
+    private static boolean safeSegment(String value) {
+        return value != null && value.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+                && !".".equals(value) && !"..".equals(value);
     }
 
     private static String marketNameOf(PluginManifest m) {
@@ -236,15 +362,18 @@ public final class PluginInstaller {
                 ? "local" : m.dir.getParent().getFileName().toString();
     }
 
-    private static void copyRecursively(Path from, Path to) throws IOException {
+    private static void copyRecursively(final Path from, final Path to) throws IOException {
         Files.walkFileTree(from, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs)
                     throws IOException {
+                if (Files.isSymbolicLink(dir)) throw new IOException("不允许复制目录符号链接: " + from.relativize(dir));
                 Files.createDirectories(to.resolve(from.relativize(dir).toString()));
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
                     throws IOException {
+                if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+                    throw new IOException("不允许复制符号链接或非普通文件: " + from.relativize(file));
                 Path dest = to.resolve(from.relativize(file).toString());
                 Files.createDirectories(dest.getParent());
                 Files.copy(file, dest, StandardCopyOption.REPLACE_EXISTING);
@@ -254,7 +383,7 @@ public final class PluginInstaller {
     }
 
     private static void deleteRecursively(Path dir) throws IOException {
-        if (!Files.exists(dir)) return;
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
         Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
                     throws IOException {
@@ -263,12 +392,10 @@ public final class PluginInstaller {
             }
             @Override public FileVisitResult postVisitDirectory(Path d, IOException e)
                     throws IOException {
+                if (e != null) throw e;
                 Files.delete(d);
                 return FileVisitResult.CONTINUE;
             }
         });
     }
-
-    /** 兼容 Paths.get 单参（避免与 java.nio.file.Paths 混用的局部别名） */
-    private static Path Paths(String path) { return java.nio.file.Paths.get(path); }
 }

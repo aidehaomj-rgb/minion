@@ -159,22 +159,14 @@ public class SkillTool implements Tool {
         return SkillExpansion.substituteShellOutputs(expanded, outputs);
     }
 
-    /** §7.1 fork：受限工具面子代理（allowed-tools 白名单外不注册；默认 Read/Glob/Grep） */
+    /** §7.1 fork：复用主会话已经装配好的工具及权限链，再按 allowed-tools 收窄。
+     *  不能在子代理里另造 Read/Write/Office 工具，否则会绕过会话插件、检查点和后台账本。 */
     private ToolResult runForked(Skill skill, String expandedBody, String argsText) {
         try {
-            ToolRegistry sub = new ToolRegistry();
-            com.minion.core.tools.Workspace ws =
-                    new com.minion.core.tools.Workspace(loop.workspace().workDir());
-            boolean restricts = !skill.allowedTools.isEmpty();
-            if (!restricts || skill.allowedTools.contains("Read"))
-                sub.register(new ReadTool(ws));
-            if (!restricts || skill.allowedTools.contains("Glob"))
-                sub.register(new GlobTool(ws));
-            if (!restricts || skill.allowedTools.contains("Grep"))
-                sub.register(new GrepTool(ws));
-            String assignment = "按技能 " + skill.name + " 的方法执行：\n\n" + expandedBody
+            ToolRegistry sub = forkRegistry(skill.allowedTools);
+            String assignment = "按技能 " + skill.name + " 的方法执行：\n\n" + baseDirHeader(skill) + expandedBody
                     + (argsText == null ? "" : "\n\n用户参数: " + argsText)
-                    + "\n\n完成后给出结果（不包含中间步骤全文）。";
+                    + "\n\n完成后给出结果和真实产物路径（不包含中间步骤全文）。";
             SubAgentLoop fork = new SubAgentLoop(loop.buildSystemPrompt(), assignment,
                     loop.workspace().workDir(), loop.llmClient(), sub, loop.confirmGate(),
                     new com.minion.core.agent.AgentUi() {
@@ -189,6 +181,29 @@ public class SkillTool implements Tool {
             return ToolResult.error("技能 " + skill.name + " fork 子代理执行失败: " + e.getMessage()
                     + "；可用 inline 模式（技能 frontmatter context: inline）重试");
         }
+    }
+
+    /** Default fork skills remain read-only. An explicit whitelist can enable assembled write tools. */
+    static ToolRegistry forkRegistry(ToolRegistry assembled, List<String> allowedTools) {
+        java.util.Set<String> allowed = new java.util.HashSet<String>();
+        if (allowedTools == null || allowedTools.isEmpty()) {
+            allowed.add("read"); allowed.add("glob"); allowed.add("grep");
+        } else {
+            for (String name : allowedTools) if (name != null)
+                allowed.add(name.trim().toLowerCase(java.util.Locale.ROOT));
+        }
+        ToolRegistry sub = new ToolRegistry();
+        for (Tool tool : assembled.all()) {
+            String name = tool.name().toLowerCase(java.util.Locale.ROOT);
+            // No nested orchestration: it would bypass the skill's declared tool surface.
+            if ("skill".equals(name) || "task".equals(name) || "agentcontrol".equals(name)) continue;
+            if (allowed.contains(name)) sub.register(tool);
+        }
+        return sub;
+    }
+
+    private ToolRegistry forkRegistry(List<String> allowedTools) {
+        return forkRegistry(loop.registry(), allowedTools);
     }
 
     private static Map<String, String> namedOf(JsonObject args) {
