@@ -43,6 +43,9 @@ public final class Win32Gui {
 
     public static class RECT extends Structure {
         public int left, top, right, bottom;
+        @Override protected List<String> getFieldOrder() {
+            return java.util.Arrays.asList("left", "top", "right", "bottom");
+        }
     }
 
     private static final User32Lib U;
@@ -83,6 +86,20 @@ public final class Win32Gui {
         }
     }
 
+    /** Native handle + pid + title: detects a foreground change even when two titles are equal. */
+    static String foregroundFingerprint() {
+        if (U == null) return "";
+        try {
+            Pointer fg = U.GetForegroundWindow();
+            if (fg == null) return "";
+            IntByReference pid = new IntByReference();
+            U.GetWindowThreadProcessId(fg, pid);
+            return Long.toHexString(Pointer.nativeValue(fg)) + ":" + pid.getValue() + ":" + foregroundTitle();
+        } catch (Throwable unavailable) {
+            return "";
+        }
+    }
+
     public static final class WindowInfo {
         public final Pointer hwnd;
         public final String title;
@@ -117,36 +134,48 @@ public final class Win32Gui {
         return out;
     }
 
-    /** 按标题模糊匹配找第一个窗口（包含子串，忽略大小写）；找不到返回 null */
-    public static WindowInfo findWindow(String titlePart) {
-        if (titlePart == null || titlePart.trim().isEmpty()) return null;
+    static List<WindowInfo> matchingWindows(List<WindowInfo> windows, String titlePart) {
+        List<WindowInfo> matches = new ArrayList<WindowInfo>();
+        if (titlePart == null || titlePart.trim().isEmpty()) return matches;
         String needle = titlePart.trim().toLowerCase(java.util.Locale.ROOT);
-        for (WindowInfo w : visibleWindows())
-            if (w.title.toLowerCase(java.util.Locale.ROOT).contains(needle)) return w;
-        return null;
+        for (WindowInfo w : windows)
+            if (w.title.toLowerCase(java.util.Locale.ROOT).contains(needle)) matches.add(w);
+        return matches;
     }
 
-    /** 前台激活：SetForegroundWindow 受 Windows 前台锁定限制，AttachThreadInput 绑定输入队列后再置前 */
+    public static List<WindowInfo> findWindows(String titlePart) {
+        return matchingWindows(visibleWindows(), titlePart);
+    }
+
+    /** Compatibility lookup. WindowTool uses findWindows and rejects ambiguous matches. */
+    public static WindowInfo findWindow(String titlePart) {
+        List<WindowInfo> matches = findWindows(titlePart);
+        return matches.isEmpty() ? null : matches.get(0);
+    }
+
+    /** 前台激活：所有成功建立的输入队列绑定都用原线程对成对解绑。 */
     public static boolean activate(WindowInfo w) {
         if (U == null) return false;
         Pointer fg = U.GetForegroundWindow();
         if (fg != null && fg.equals(w.hwnd)) return true;
-        boolean attached = false;
+        boolean attachedThis = false, attachedTarget = false;
         int thisThread = K.GetCurrentThreadId();
+        int fgThread = 0, targetThread = 0;
         if (fg != null) {
             IntByReference unused = new IntByReference();
-            int fgThread = U.GetWindowThreadProcessId(fg, unused);
-            int targetThread = U.GetWindowThreadProcessId(w.hwnd, unused);
-            if (fgThread != 0) {
-                attached = U.AttachThreadInput(thisThread, fgThread, true);
-                U.AttachThreadInput(targetThread, fgThread, true);
+            fgThread = U.GetWindowThreadProcessId(fg, unused);
+            targetThread = U.GetWindowThreadProcessId(w.hwnd, unused);
+            if (fgThread != 0 && targetThread != 0) {
+                attachedThis = U.AttachThreadInput(thisThread, fgThread, true);
+                attachedTarget = U.AttachThreadInput(targetThread, fgThread, true);
             }
         }
         try {
             U.ShowWindow(w.hwnd, SW_RESTORE);
             return U.SetForegroundWindow(w.hwnd);
         } finally {
-            if (attached) U.AttachThreadInput(thisThread, 0, false);   // 解绑自身即可，不扰动目标对
+            if (attachedTarget) U.AttachThreadInput(targetThread, fgThread, false);
+            if (attachedThis) U.AttachThreadInput(thisThread, fgThread, false);
         }
     }
 

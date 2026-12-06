@@ -26,6 +26,7 @@ import javax.imageio.ImageIO;
  *  multiMonitorEnabled=true 时“全屏”是虚拟屏幕（多显示器外接矩形），否则是主屏——与 Mouse 的钳制范围一致。 */
 public final class ScreenTool implements Tool {
     private final ComputerUseConfig config;
+    private final ComputerUseSession session;
     private final String ocrExe, ocrLanguage;
     /** 临时 PNG 的存放目录（会话临时目录；null = 系统临时目录）。用完立即删除，不做周期清理。 */
     private final Path tempDir;
@@ -35,7 +36,13 @@ public final class ScreenTool implements Tool {
     public ScreenTool(ComputerUseConfig config) { this(config, "tesseract", "chi_sim+eng", null); }
 
     public ScreenTool(ComputerUseConfig config, String ocrExe, String ocrLanguage, Path tempDir) {
+        this(config, ocrExe, ocrLanguage, tempDir, new ComputerUseSession());
+    }
+
+    public ScreenTool(ComputerUseConfig config, String ocrExe, String ocrLanguage, Path tempDir,
+            ComputerUseSession session) {
         this.config = config;
+        this.session = session;
         this.ocrExe = ocrExe == null || ocrExe.trim().isEmpty() ? "tesseract" : ocrExe.trim();
         this.ocrLanguage = ocrLanguage == null || ocrLanguage.trim().isEmpty() ? "chi_sim+eng" : ocrLanguage.trim();
         this.tempDir = tempDir;
@@ -45,7 +52,7 @@ public final class ScreenTool implements Tool {
 
     @Override public String description() {
         return "计算机使用-屏幕（只读）。action=screenshot：全屏或区域截图，图像自动附入你的视觉上下文；"
-                + "返回屏幕实际尺寸、截图尺寸与 scale（Mouse 坐标换算用，操作时把该 scale 传给 Mouse）。"
+                + "返回屏幕实际尺寸、截图尺寸、scale 与 observationId。Mouse 点击/拖拽必须传 observationId，自动换算缩放与区域原点。"
                 + "action=windows：列出当前可见顶层窗口（标题/PID/位置，按前台到后台排序）。"
                 + "action=ocr：对全屏或区域截图做本地文字识别，每行文字给出可直接点击的屏幕坐标（老客户端按钮没有视觉模型也能定位；psm 3–13）。"
                 + "action=diff：与上次全屏截图逐像素对比，输出变化占比与区域，验证操作是否生效（需先有一次全屏 screenshot）。"
@@ -91,8 +98,9 @@ public final class ScreenTool implements Tool {
             BufferedImage full = new Robot().createScreenCapture(region);
             Shot shot = shrink(full);
             if (region.equals(ScreenArea.bounds(config.multiMonitorEnabled))) rememberBaseline(shot.image); // C4：仅全屏截图建立/刷新 diff 基线
+            ComputerUseSession.Observation observation = session.observe(region, shot.scale);
             String caption = "屏幕截图。屏幕区域=" + region.width + "x" + region.height + "（原点 " + region.x + "," + region.y + "）；"
-                    + shot.caption();
+                    + shot.caption() + " observationId=" + observation.id + "；Mouse 点击/拖拽必须携带此 ID。";
             return ToolResult.image(caption, png(shot.image));
         } catch (Exception e) {
             return ToolResult.error("截图失败: " + e.getClass().getSimpleName() + ": " + e.getMessage()
@@ -111,8 +119,10 @@ public final class ScreenTool implements Tool {
             BufferedImage full = new Robot().createScreenCapture(region);
             Shot shot = shrink(full);
             ToolResult tsv = withTempPng(full, png -> OcrBridge.tsv(ocrExe, ocrLanguage, png, psm));
+            ComputerUseSession.Observation observation = session.observe(region, shot.scale);
             StringBuilder caption = new StringBuilder("屏幕 OCR。屏幕区域=").append(region.width).append('x').append(region.height)
-                    .append("（原点 ").append(region.x).append(',').append(region.y).append("）；").append(shot.caption()).append('\n');
+                    .append("（原点 ").append(region.x).append(',').append(region.y).append("）；").append(shot.caption())
+                    .append(" observationId=").append(observation.id).append("；Mouse 点击/拖拽必须携带此 ID。\n");
             List<OcrBoxes.Line> lines = tsv.ok ? OcrBoxes.lines(OcrBoxes.parse(tsv.output)) : null;
             if (lines == null) caption.append("OCR 不可用（").append(tsv.output).append("）；下面仍是截图，可改用视觉定位。\n");
             else if (lines.isEmpty()) caption.append("OCR 没有识别到文字（可能是图片界面或语言包不匹配）。\n");
@@ -153,7 +163,7 @@ public final class ScreenTool implements Tool {
         Shot(BufferedImage image, double scale) { this.image = image; this.scale = scale; }
         String caption() {
             return "本图=" + image.getWidth() + "x" + image.getHeight() + "；scale=" + String.format(Locale.ROOT, "%.4f", scale)
-                    + "。本图左上角为 (0,0)；把此 scale 传给 Mouse 换算屏幕坐标。";
+                    + "。本图左上角为 (0,0)；Mouse 使用 observationId 自动换算缩放与区域原点。";
         }
     }
 

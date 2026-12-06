@@ -406,6 +406,15 @@ public class BrowserToolsTest {
         return n;
     }
 
+    @Test public void tableCsvEscapesColumnsAndSpreadsheetFormulas() {
+        com.google.gson.JsonArray rows = new com.google.gson.JsonArray();
+        rows.add(new com.google.gson.JsonParser().parse("[\"姓名\",\"说明\"]"));
+        rows.add(new com.google.gson.JsonParser().parse("[\"甲,乙\",\"=1+1\"]"));
+        String csv = BrowserActionTool.tableCsv(rows);
+        assertTrue(csv.startsWith("﻿"));
+        assertTrue(csv, csv.contains("\"甲,乙\",\"'=1+1\""));
+    }
+
     private static JsonObject json2(String k1, String v1, String k2, String v2) {
         JsonObject o = new JsonObject();
         o.addProperty(k1, v1);

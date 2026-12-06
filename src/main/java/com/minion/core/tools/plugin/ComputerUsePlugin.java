@@ -45,15 +45,17 @@ public final class ComputerUsePlugin implements ToolPlugin {
         // C5：全部 computeruse 工具经审计包装（分类元数据原样委托，门禁行为不变）
         // 三批 C1（路线图 T20）：Screen 的 ocr 动作沿用设置里的 ocr.path / ocr.language；临时 PNG 放会话临时目录、用完即删
         boolean configured = ctx.config != null;
+        com.minion.core.tools.computeruse.ComputerUseSession session =
+                new com.minion.core.tools.computeruse.ComputerUseSession();
         ScreenTool screen = new ScreenTool(config,
                 configured ? ctx.config.ocrPath() : null, configured ? ctx.config.ocrLanguage() : null,
-                ctx.tmpDir == null ? null : java.nio.file.Paths.get(ctx.tmpDir));
+                ctx.tmpDir == null ? null : java.nio.file.Paths.get(ctx.tmpDir), session);
         return Arrays.<Tool>asList(
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(screen, config),
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(new MouseTool(config), config),
+                new com.minion.core.tools.computeruse.ComputerUseAuditor(screen, config, session),
+                new com.minion.core.tools.computeruse.ComputerUseAuditor(new MouseTool(config, session), config, session),
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(
-                        new KeyboardTool(new com.minion.core.tools.computeruse.AwtClipboard(), config.clipboardRestoreDelayMsSafe()), config),
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(new com.minion.core.tools.computeruse.ClipboardTool(), config),
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(new WindowTool(), config));
+                        new KeyboardTool(new com.minion.core.tools.computeruse.AwtClipboard(), config.clipboardRestoreDelayMsSafe()), config, session),
+                new com.minion.core.tools.computeruse.ComputerUseAuditor(new com.minion.core.tools.computeruse.ClipboardTool(), config, session),
+                new com.minion.core.tools.computeruse.ComputerUseAuditor(new WindowTool(), config, session));
     }
 }

@@ -55,8 +55,16 @@ public final class WindowTool implements Tool {
             return ToolResult.error("action 必须是 list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close");
         String title = str(args, "title");
         if (title.isEmpty()) return ToolResult.error("除 list 外的动作都需要 title（标题子串）");
-        Win32Gui.WindowInfo w = Win32Gui.findWindow(title);
-        if (w == null) return ToolResult.error("未找到标题包含「" + title + "」的可见窗口；可用 action=list 查看当前窗口");
+        List<Win32Gui.WindowInfo> matches = Win32Gui.findWindows(title);
+        if (matches.isEmpty()) return ToolResult.error("未找到标题包含「" + title + "」的可见窗口；可用 action=list 查看当前窗口");
+        if (matches.size() > 1) {
+            StringBuilder ambiguous = new StringBuilder("标题匹配到 ").append(matches.size())
+                    .append(" 个窗口，拒绝猜测。请提供更完整标题：");
+            for (Win32Gui.WindowInfo candidate : matches)
+                ambiguous.append("\n- ").append(candidate.title).append(" | pid=").append(candidate.pid);
+            return ToolResult.error(ambiguous.toString());
+        }
+        Win32Gui.WindowInfo w = matches.get(0);
         if ("activate".equals(action)) {
             boolean ok = Win32Gui.activate(w);
             return ok ? ToolResult.success("已激活窗口：" + w.title)

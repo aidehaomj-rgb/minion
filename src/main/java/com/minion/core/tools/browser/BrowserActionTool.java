@@ -21,7 +21,7 @@ public class BrowserActionTool implements Tool {
     /** 注册应使用 manager，保留插件启用 gate；不要捕获旧的 session。 */
     public BrowserActionTool(BrowserManager manager,Workspace workspace) { this.fixed=null;this.manager=manager;this.workspace=workspace; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN，再用 ref=@e3 点击/输入并传回 expectedVersion。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。下载配置≠完成；分页输出覆盖证据。"; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN，再用 ref=@e3 点击/输入并传回 expectedVersion。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。"; }
     @Override public JsonObject schema() {
         JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
@@ -63,8 +63,48 @@ public class BrowserActionTool implements Tool {
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(r.waitFor(selector,frame,!a.has("interactive")||a.get("interactive").getAsBoolean(),integer(a,"timeoutMs",10000)));
         if(Arrays.asList("click","type","select").contains(action))return ok(r.act(action,a));
         if("text".equals(action))return ok(r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000)));
-        if("table".equals(action)){r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000));return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"var list=d.querySelectorAll("+js(selector)+");if(list.length!==1)throw Error('表格必须唯一');return Array.prototype.map.call(list[0].querySelectorAll('tr'),function(r){return Array.prototype.map.call(r.querySelectorAll('th,td'),function(c){return (c.innerText||'').trim()})})})()"));}
+        if("table".equals(action)||"table_export".equals(action)){
+            r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000));
+            String raw=s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"var list=d.querySelectorAll("+js(selector)+");if(list.length!==1)throw Error('表格必须唯一');return Array.prototype.map.call(list[0].querySelectorAll('tr'),function(r){return Array.prototype.map.call(r.querySelectorAll('th,td'),function(c){return (c.innerText||'').trim()})})})()");
+            if("table".equals(action))return ToolResult.success(raw);
+            return exportTable(raw,a);
+        }
         return ToolResult.error("未知 action: "+action);
+    }
+    private ToolResult exportTable(String raw,JsonObject a)throws Exception {
+        JsonElement parsed=new JsonParser().parse(raw);
+        if(!parsed.isJsonArray())return ToolResult.error("页面表格结果不是二维数组，未导出");
+        JsonArray rows=parsed.getAsJsonArray();int expected=integer(a,"expectedRecords",-1);
+        if(expected>=0&&rows.size()!=expected)return ToolResult.error("表格行数验收失败：期望 "+expected+"，实际 "+rows.size()+"（含表头）；未导出");
+        String rawOutput=text(a,"outputPath");if(rawOutput.isEmpty())return ToolResult.error("table_export需要新outputPath .csv");
+        Path output=path(rawOutput);if(!output.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))
+            return ToolResult.error("table_export的outputPath须为.csv");
+        if(Files.exists(output))return ToolResult.error("表格CSV已存在，不覆盖: "+output);
+        if(output.getParent()!=null)Files.createDirectories(output.getParent());
+        String csv=tableCsv(rows);Path stage=Files.createTempFile(output.getParent(),".minion-table-",".csv");
+        try{
+            Files.write(stage,csv.getBytes(StandardCharsets.UTF_8));
+            try{Files.move(stage,output,StandardCopyOption.ATOMIC_MOVE);}
+            catch(AtomicMoveNotSupportedException unsupported){Files.move(stage,output);}
+        }finally{Files.deleteIfExists(stage);}
+        return ToolResult.success("网页表格已导出："+rows.size()+" 行（含表头）\n"+output
+                +"\nSHA-256="+ArtifactVerifier.sha256(output)+"\n已按CSV规则转义，并对= + - @开头的单元格前置单引号，降低表格公式注入风险。");
+    }
+    static String tableCsv(JsonArray rows) {
+        StringBuilder csv=new StringBuilder("﻿");int cells=0;
+        for(JsonElement rowValue:rows){
+            if(!rowValue.isJsonArray())throw new IllegalArgumentException("表格行不是数组");
+            JsonArray row=rowValue.getAsJsonArray();
+            for(int c=0;c<row.size();c++){
+                if(++cells>100000)throw new IllegalArgumentException("表格超过100000单元格，请分页导出");
+                String value=row.get(c).isJsonNull()?"":row.get(c).getAsString();
+                if(value.length()>100000)throw new IllegalArgumentException("单元格超过100000字符");
+                if(value.startsWith("=")||value.startsWith("+")||value.startsWith("-")||value.startsWith("@"))value="'"+value;
+                if(c>0)csv.append(',');csv.append('"').append(value.replace("\"","\"\"")).append('"');
+            }
+            csv.append("\r\n");
+        }
+        return csv.toString();
     }
     private ToolResult upload(BrowserSession s,JsonObject a)throws Exception {
         String selector=text(a,"selector");if(selector.isEmpty()||text(a,"path").isEmpty())return ToolResult.error("upload需要selector/path");

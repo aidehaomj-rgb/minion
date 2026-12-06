@@ -13,10 +13,28 @@ import com.minion.core.tools.ValidationResult;
 public final class ComputerUseAuditor implements Tool {
     private final Tool delegate;
     private final ComputerUseConfig config;
+    private final java.util.concurrent.atomic.AtomicInteger actionCounter;
+    private final ComputerUseSession session;
 
     public ComputerUseAuditor(Tool delegate, ComputerUseConfig config) {
+        this(delegate, config, config.actionCounter(), null);
+    }
+
+    public ComputerUseAuditor(Tool delegate, ComputerUseConfig config,
+            java.util.concurrent.atomic.AtomicInteger actionCounter) {
+        this(delegate, config, actionCounter, null);
+    }
+
+    public ComputerUseAuditor(Tool delegate, ComputerUseConfig config, ComputerUseSession session) {
+        this(delegate, config, session.actionCounter(), session);
+    }
+
+    private ComputerUseAuditor(Tool delegate, ComputerUseConfig config,
+            java.util.concurrent.atomic.AtomicInteger actionCounter, ComputerUseSession session) {
         this.delegate = delegate;
         this.config = config;
+        this.actionCounter = actionCounter;
+        this.session = session;
     }
 
     @Override public String name() { return delegate.name(); }
@@ -36,10 +54,10 @@ public final class ComputerUseAuditor implements Tool {
         String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
                 ? args.get("action").getAsString() : "";
         int max = config.maxActionsPerSessionSafe();
-        if (max > 0 && config.actionCounter().incrementAndGet() > max) {
+        if (max > 0 && actionCounter.incrementAndGet() > max) {
             DiagnosticLog.tool(name(), 0, false, "action=" + action + " | rejected=action_limit(" + max + ")");
             return ToolResult.error("computeruse 动作已达上限（maxActionsPerSession=" + max
-                    + "）：累计已执行 " + max + " 次计算机使用动作，本次未执行。"
+                    + "）：本会话累计已执行 " + max + " 次计算机使用动作，本次未执行。"
                     + "如需继续，请在 tools.json 调大 computeruse.maxActionsPerSession 或新建会话");
         }
         long start = System.currentTimeMillis();
@@ -53,13 +71,34 @@ public final class ComputerUseAuditor implements Tool {
                     "action=" + action + " | exception=" + e.getClass().getSimpleName() + ": " + e.getMessage()
                             + " | 前台=" + Win32Gui.foregroundTitle());
             throw e;
+        } finally {
+            // Any non-screen action may have changed the UI even when its result is an error.
+            // Conservatively invalidate the old observation instead of permitting a stale click.
+            if (session != null && !"Screen".equals(name())) session.invalidate();
         }
     }
 
-    /** 参数摘要：压成单行并预截断，给前台标题留出审计行空间 */
+    /** 审计保留安全的动作和数值参数；任意其他字符串（尤其 text）只记长度，绝不记正文。 */
     private static String argsSummary(JsonObject args) {
         if (args == null) return "{}";
-        String s = args.toString().replaceAll("\\s+", " ");
+        JsonObject safe = new JsonObject();
+        for (java.util.Map.Entry<String, com.google.gson.JsonElement> entry : args.entrySet()) {
+            String key = entry.getKey();
+            com.google.gson.JsonElement value = entry.getValue();
+            if (value != null && value.isJsonPrimitive()) {
+                com.google.gson.JsonPrimitive primitive = value.getAsJsonPrimitive();
+                if (primitive.isNumber() || primitive.isBoolean()
+                        || "action".equals(key) || "direction".equals(key)
+                        || "observationId".equals(key) || "key".equals(key)) {
+                    safe.add(key, primitive);
+                } else {
+                    safe.addProperty(key, "<redacted:" + primitive.getAsString().length() + ">");
+                }
+            } else {
+                safe.addProperty(key, "<complex>");
+            }
+        }
+        String s = safe.toString().replaceAll("\\s+", " ");
         return s.length() <= 200 ? s : s.substring(0, 200) + "…";
     }
 }

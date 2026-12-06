@@ -31,18 +31,23 @@ public class SshExecTool extends SshTool {
         return "在 ssh 当前连接（" + c.label() + "）上执行远程命令并返回输出。"
                 + "command 原样交给远端 shell（需要登录 shell 环境时用 bash -lc '...' 包裹）；"
                 + "timeoutSeconds 可选，默认 120，超时断开连接（远端可能残留进程）。"
-                + "危险命令（rm/dd/reboot/systemctl/apt 等）会弹确认窗。输出超长自动截断并落盘。";
+                + "危险命令（rm/dd/reboot/systemctl/apt 等）会弹确认窗。readOnly=true时启用本地白名单，只允许巡检读取命令并拒绝管道/重定向/写入参数。输出超长自动截断并落盘。";
     }
 
     @Override
     public JsonObject schema() {
-        return SchemaGenerator.objectSchema("ssh 远程执行命令",
-                new String[]{"command", "timeoutSeconds"}, new String[]{"command"});
+        JsonObject schema=SchemaGenerator.objectSchema("ssh 远程执行命令",
+                new String[]{"command", "timeoutSeconds", "readOnly"}, new String[]{"command"});
+        JsonObject readOnly=new JsonObject();readOnly.addProperty("type","boolean");
+        readOnly.addProperty("description","true时启用只读巡检白名单；不符合时本地拒绝，不发送远端");
+        schema.getAsJsonObject("properties").add("readOnly",readOnly);return schema;
     }
 
     @Override
     public boolean isHighRisk(JsonObject args) {
         if (args == null || !args.has("command")) return false;
+        if (isReadOnlyRequested(args)
+                && SshReadOnlyGuard.validate(args.get("command").getAsString()).isEmpty()) return false;
         // 交互执行：在远端机器上执行命令一律确认（以前只拦黑名单，curl、rm 以外的都能零确认跑）；
         // 非交互路径没法确认，沿用黑名单
         if (!com.minion.core.tools.confirm.ConfirmGate.isNonInteractive()) return true;
@@ -51,11 +56,15 @@ public class SshExecTool extends SshTool {
 
     @Override
     public ToolResult execute(JsonObject args) {
-        SshConnection c = current();
-        if (c == null) return noConnectionError();
         if (args == null || !args.has("command")) return ToolResult.error("缺少 command 参数");
         String command = args.get("command").getAsString().trim();
         if (command.isEmpty()) return ToolResult.error("command 不能为空");
+        if (isReadOnlyRequested(args)) {
+            String invalid = SshReadOnlyGuard.validate(command);
+            if (!invalid.isEmpty()) return ToolResult.errorWithoutSideEffects(invalid + "；未发送远端");
+        }
+        SshConnection c = current();
+        if (c == null) return noConnectionError();
         final int timeout;
         if (args.has("timeoutSeconds")) {
             try {
@@ -77,5 +86,10 @@ public class SshExecTool extends SshTool {
         } catch (SshOpException e) {
             return ToolResult.error(e.getMessage());
         }
+    }
+
+    private static boolean isReadOnlyRequested(JsonObject args) {
+        return args != null && args.has("readOnly") && args.get("readOnly").isJsonPrimitive()
+                && args.get("readOnly").getAsBoolean();
     }
 }
