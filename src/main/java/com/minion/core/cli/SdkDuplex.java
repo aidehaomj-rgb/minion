@@ -169,6 +169,10 @@ public final class SdkDuplex {
             if (error == null) protocol.controlResponseSuccess(requestId, new JsonObject());
             else protocol.controlResponseError(requestId, "invalid_mode", error);
         } else if ("set_model".equals(subtype)) {
+            if (inFlight != null && !inFlight.isDone()) {
+                protocol.controlResponseError(requestId, "busy", "请等待当前轮结束后再切换模型");
+                return;
+            }
             String error = engine.setModel(str(frame, "model"));
             if (error == null) protocol.controlResponseSuccess(requestId, new JsonObject());
             else protocol.controlResponseError(requestId, "invalid_model", error);
@@ -177,14 +181,20 @@ public final class SdkDuplex {
         } else if ("initialize".equals(subtype)) {
             protocol.controlResponseError(requestId, "already_initialized", "会话已初始化");
         } else if (handlers != null && handlers.containsKey(subtype)) {
-            dispatchExtended(requestId, subtype, frame);
+            dispatchExtended(requestId, subtype, frame, inFlight);
         } else {
             protocol.controlResponseError(requestId, "unknown_request", "未知控制请求: " + subtype);
         }
     }
 
     /** §12.2 二期扩展请求：异步执行 + 30s 有界超时（慢请求不阻塞读循环 interrupt 响应） */
-    private void dispatchExtended(final String requestId, final String subtype, JsonObject frame) {
+    private void dispatchExtended(final String requestId, final String subtype, JsonObject frame,
+                                  Future<?> inFlight) {
+        if (("tools/call".equals(subtype) || "rewind_files".equals(subtype))
+                && inFlight != null && !inFlight.isDone()) {
+            protocol.controlResponseError(requestId, "busy", "当前轮运行中，暂不允许 " + subtype);
+            return;
+        }
         final JsonObject body = frame.has("body") && frame.get("body").isJsonObject()
                 ? frame.getAsJsonObject("body") : new JsonObject();
         final SdkRequestHandler handler = handlers.get(subtype);

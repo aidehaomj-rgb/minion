@@ -34,6 +34,16 @@ public final class SdkControlHandlers {
             final McpManager mcp, final ProjectTrustStore trust,
             final AgentLoop loop, final RewindService rewind,
             final ReadStateStore readState, final Session session) {
+        return build(config, jarDir, workDir, mcp, trust, loop, rewind, readState, session, null, null);
+    }
+
+    public static Map<String, SdkRequestHandler> build(
+            final Config config, final Path jarDir, final Path workDir,
+            final McpManager mcp, final ProjectTrustStore trust,
+            final AgentLoop loop, final RewindService rewind,
+            final ReadStateStore readState, final Session session,
+            final com.minion.core.tools.ToolRegistry registry,
+            final com.minion.core.storage.SessionStore sessions) {
         Map<String, SdkRequestHandler> out = new LinkedHashMap<String, SdkRequestHandler>();
 
         // ===== MCP 控制 =====
@@ -130,15 +140,40 @@ public final class SdkControlHandlers {
             return result;
         });
         out.put("rewind_files", body -> {
-            if (rewind == null)
-                throw new SdkRequestHandler.SdkRequestError("no_history", "会话无文件历史（未恢复持久会话）");
+            if (loop == null && rewind == null)
+                throw new SdkRequestHandler.SdkRequestError("no_history", "会话无可用回退历史");
             String messageId = str(body, "message_id");
             String mode = str(body, "mode") == null ? "code" : str(body, "mode");
             if (messageId == null)
                 throw new SdkRequestHandler.SdkRequestError("invalid_request", "缺少 message_id");
             try {
-                RewindService.Result r = rewind.rewind(session, messageId, mode, null);
                 JsonObject result = new JsonObject();
+                if (loop != null) {
+                    com.minion.core.checkpoint.MessageRewindService.Result r =
+                            new com.minion.core.checkpoint.MessageRewindService(workDir, session.id)
+                                    .rewind(session, messageId, mode, sessions);
+                    result.addProperty("ok", r.ok);
+                    result.addProperty("mode", r.mode);
+                    result.addProperty("filesRestored", r.filesRestored);
+                    result.addProperty("filesUnchanged", r.filesUnchanged);
+                    result.addProperty("filesDeleted", r.filesDeleted);
+                    result.addProperty("messagesBefore", r.messagesBefore);
+                    result.addProperty("messagesAfter", r.messagesAfter);
+                    JsonArray notes = new JsonArray();
+                    for (String note : r.notes) notes.add(note);
+                    result.add("notes", notes);
+                    JsonArray conflicts = new JsonArray();
+                    for (com.minion.core.checkpoint.MessageRewindService.Conflict c : r.conflicts) {
+                        JsonObject row = new JsonObject();
+                        row.addProperty("path", c.path);
+                        row.addProperty("checkpointId", c.checkpointId);
+                        row.addProperty("reason", c.reason);
+                        conflicts.add(row);
+                    }
+                    result.add("conflicts", conflicts);
+                    return result;
+                }
+                RewindService.Result r = rewind.rewind(session, messageId, mode, null);
                 result.addProperty("ok", r.ok);
                 result.addProperty("mode", r.mode);
                 result.addProperty("filesRestored", r.filesRestored);
@@ -159,6 +194,43 @@ public final class SdkControlHandlers {
             } catch (Exception e) {
                 throw new SdkRequestHandler.SdkRequestError("rewind_failed", e.getMessage());
             }
+        });
+
+        // ===== 本地工具协议（与模型工具调用共用权限和执行守卫） =====
+        out.put("tools/list", body -> {
+            if (registry == null)
+                throw new SdkRequestHandler.SdkRequestError("unavailable", "ToolRegistry 未装配");
+            JsonObject result = new JsonObject();
+            JsonArray tools = new JsonArray();
+            for (JsonObject schema : registry.schemas()) tools.add(schema);
+            result.add("tools", tools);
+            return result;
+        });
+        out.put("tools/call", body -> {
+            if (loop == null || registry == null)
+                throw new SdkRequestHandler.SdkRequestError("unavailable", "安全工具执行链未装配");
+            String name = str(body, "name");
+            if (name == null || name.trim().isEmpty())
+                throw new SdkRequestHandler.SdkRequestError("invalid_request", "缺少 name");
+            JsonObject arguments = body.has("arguments") && body.get("arguments").isJsonObject()
+                    ? body.getAsJsonObject("arguments") : new JsonObject();
+            com.minion.core.tools.ToolResult toolResult = loop.executeSdkTool(name, arguments);
+            JsonObject result = new JsonObject();
+            result.addProperty("ok", toolResult.ok);
+            result.addProperty("noSideEffect", toolResult.noSideEffect);
+            result.addProperty("output", toolResult.output == null ? "" : toolResult.output);
+            return result;
+        });
+        out.put("get_capabilities", body -> {
+            JsonObject result = new JsonObject();
+            result.addProperty("protocolVersion", StreamJsonProtocol.PROTOCOL_VERSION);
+            result.addProperty("offline", true);
+            result.addProperty("sessionPersistence", sessions != null);
+            result.addProperty("messageCheckpoints", config.checkpointMessageLevel());
+            result.addProperty("toolList", registry != null);
+            result.addProperty("guardedToolCall", loop != null && registry != null);
+            result.addProperty("toolCount", registry == null ? 0 : registry.schemas().size());
+            return result;
         });
 
         // ===== 状态与运维 =====
@@ -223,7 +295,27 @@ public final class SdkControlHandlers {
             JsonObject result = new JsonObject();
             result.addProperty("skills", runtime.skills.size());
             result.addProperty("commands", runtime.commands.size());
+            result.addProperty("agents", runtime.agents.size());
             result.addProperty("pendingTrust", runtime.pendingTrust.size());
+            JsonArray unsupported = new JsonArray();
+            for (String capability : runtime.unsupportedCapabilities) unsupported.add(capability);
+            result.add("unsupportedCapabilities", unsupported);
+            JsonArray loadIssues = new JsonArray();
+            for (String issue : runtime.loadIssues) loadIssues.add(issue);
+            result.add("loadIssues", loadIssues);
+            JsonArray health = new JsonArray();
+            for (com.minion.core.plugins.PluginInstaller.Health report : installer.health()) {
+                JsonObject item = new JsonObject();
+                item.addProperty("name", report.name);
+                item.addProperty("version", report.version);
+                item.addProperty("enabled", report.enabled);
+                item.addProperty("healthy", report.healthy());
+                JsonArray issues = new JsonArray();
+                for (String issue : report.issues) issues.add(issue);
+                item.add("issues", issues);
+                health.add(item);
+            }
+            result.add("health", health);
             return result;
         });
         out.put("stop_task", body -> {

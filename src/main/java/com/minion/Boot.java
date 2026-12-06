@@ -66,14 +66,22 @@ public class Boot {
             com.minion.core.cli.MinionCli.Args parsed = com.minion.core.cli.MinionCli.parse(args);
             // 子命令：doctor
             if ("doctor".equals(parsed.prompt)) {
-                System.out.println("minion doctor（headless）：请运行 GUI 后使用 /doctor 获取完整诊断");
-                Path jarDir = Paths.get(Boot.class.getProtectionDomain().getCodeSource()
-                        .getLocation().toURI()).getParent();
+                Path jarDir = jarDir();
+                Path workDir = Paths.get(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+                com.minion.core.config.Config config = com.minion.core.config.Config.load(jarDir);
+                com.minion.core.tools.Workspace workspace = new com.minion.core.tools.Workspace(workDir.toString());
+                com.minion.core.tools.python.PythonRuntime python =
+                        new com.minion.core.tools.python.PythonRuntime(config.pythonPath());
+                com.minion.core.tools.system.DiagnosticsTool diagnostics =
+                        new com.minion.core.tools.system.DiagnosticsTool(config, workspace, python, jarDir);
+                com.google.gson.JsonObject request = new com.google.gson.JsonObject();
+                request.addProperty("action", "run");
+                System.out.println(diagnostics.execute(request).output);
                 System.out.println("崩溃日志  " + CrashDiagnostics.describe(jarDir));
                 return 0;
             }
-            if ("--version".equals(parsed.prompt) || parsed.prompt == null) {
-                System.out.println("minion 0.1.0 (v2.4 replica)");
+            if (versionOnly(parsed)) {
+                System.out.println("minion " + Version.current());
                 return parsed.print ? 1 : 0;   // -p 无 prompt 报错
             }
             boolean stream = "stream-json".equals(parsed.outputFormat);
@@ -87,6 +95,12 @@ public class Boot {
             System.err.println("[minion] CLI 错误: " + e.getMessage());
             return 1;
         }
+    }
+
+    /** NDJSON duplex has no positional prompt by design; its input arrives on stdin. */
+    static boolean versionOnly(com.minion.core.cli.MinionCli.Args parsed) {
+        return "--version".equals(parsed.prompt) || parsed.prompt == null
+                && !"stream-json".equals(parsed.inputFormat);
     }
 
     /**

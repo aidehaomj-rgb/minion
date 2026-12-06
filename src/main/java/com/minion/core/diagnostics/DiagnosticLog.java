@@ -24,6 +24,7 @@ public final class DiagnosticLog {
     public static void initialize(Path jarDir) {
         if (jarDir == null) return;
         file = jarDir.resolve(".minion").resolve("logs").resolve("minion.log");
+        LocalMetrics.initialize(jarDir);
     }
 
     /** 没有初始化日志文件时把诊断行写到 stderr（已经初始化了文件则照旧只写文件） */
@@ -36,6 +37,7 @@ public final class DiagnosticLog {
     public static void error(String category, String message) { write("ERROR", category, message); }
 
     public static void tool(String name, long elapsedMs, boolean ok, String detail) {
+        LocalMetrics.recordTool(name, elapsedMs, ok);
         write(ok ? "INFO" : "WARN", "tool",
                 name + " elapsedMs=" + elapsedMs + " ok=" + ok + " " + safeOneLine(detail));
     }

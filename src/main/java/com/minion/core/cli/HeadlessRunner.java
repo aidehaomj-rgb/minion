@@ -55,17 +55,39 @@ public final class HeadlessRunner {
             config.attachSettingsChain(com.minion.core.config.SettingsChain.load(jarDir,
                     args.bare ? null : workDir, toPaths(args.settingsFiles)));
 
-        // 模型：--model 指名 / config.properties 显式配置 / model.json 默认模型。2026-12-06 起也认界面里配置的模型
-        // （以前只读 config.properties 的 model.*，界面里填好密钥再跑命令行拿到的仍是空密钥），顺序见 HeadlessModelConfig
+        final com.minion.core.storage.SessionStore sessionStore = HeadlessSessions.store(workDir);
+        Session resumed = null;
+        if (args.resume) {
+            try { resumed = HeadlessSessions.resume(sessionStore, workDir, args.resumeId); }
+            catch (Exception unavailable) {
+                System.err.println("[minion] 会话续跑失败: " + unavailable.getMessage());
+                return 1;
+            }
+        }
+        final Session restored = resumed;
+
+        // 模型：显式 --model 优先；续跑未显式指定时沿用原会话的连接配置和实际模型名。
+        String modelSelector = args.model;
+        boolean modelFlag = modelSelector != null && !modelSelector.trim().isEmpty();
+        if (!modelFlag && restored != null)
+            modelSelector = restored.modelDisplayName == null || restored.modelDisplayName.trim().isEmpty()
+                    ? restored.modelName : restored.modelDisplayName;
         final ModelConfig modelConfig = com.minion.core.config.HeadlessModelConfig
-                .resolve(jarDir, config, args.model, args.configOverrides).model;
+                .resolve(jarDir, config, modelSelector, args.configOverrides).model;
+        boolean modelNameOverridden = false;
+        if (args.configOverrides != null) for (String override : args.configOverrides)
+            if (override != null && override.startsWith("model.name=")) modelNameOverridden = true;
+        // modelDisplayName identifies the stored endpoint/credentials. A later SDK set_model changes
+        // only modelName; resolving the named profile alone would silently resurrect its old model.
+        if (!modelFlag && !modelNameOverridden && restored != null
+                && restored.modelName != null && !restored.modelName.trim().isEmpty())
+            modelConfig.modelName = restored.modelName.trim();
         String model = modelConfig.modelName;
         LlmClient llm = newLlmClient(modelConfig, modelConfig.modelName);
 
         // 工具注册表（安全子集；--allowedTools 过滤）；ReadStateStore 共享（seed_read_state 可同步）
         final com.minion.core.security.ReadStateStore readState =
                 new com.minion.core.security.ReadStateStore();
-        ToolRegistry registry = newRegistry(workspace, config, readState, args.allowedTools);
 
         // 确认：--dangerously-skip-permissions 或 ask→deny；SDK 双向模式经宿主 can_use_tool
         boolean bypass = "bypassPermissions".equals(args.permissionMode)
@@ -84,9 +106,13 @@ public final class HeadlessRunner {
         // updatedInput 重校验 PreToolUse+Policy → guard），不做装饰器二次包装（防双重往返）
         final SdkHostBridge bridge = sdkDuplex ? new SdkHostBridge(protocol, SdkHostBridge.DEFAULT_TIMEOUT_MS) : null;
 
-        // 会话
-        Session session = Session.create(workDir.toString(), model);
+        // 会话：新会话立即落盘；续跑保留原 ID、消息、任务状态和原 cwd。
+        Session session = restored == null ? Session.create(workDir.toString(), model) : restored;
+        session.modelName = modelConfig.modelName;
+        session.modelDisplayName = modelConfig.displayName;
+        session.runtimeModelConfig = modelConfig.copy();
         session.readState=readState;
+        ToolRegistry registry = newRegistry(workspace, config, readState, args.allowedTools, session.id);
         HeadlessUi ui = new HeadlessUi(protocol, session.id);
 
         SystemPromptBuilder promptBuilder = new SystemPromptBuilder(workDir.resolve("project.md").toString());
@@ -97,6 +123,16 @@ public final class HeadlessRunner {
         double compressThreshold=modelConfig.compressThreshold;
         ContextManager context=new ContextManager(contextWindow,compressThreshold,50,llm,0);
         AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate, ui, context, workspace, session);
+        com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());
+        loop.setSessionStore(sessionStore);
+        loop.setMessageCheckpointTracking(config.checkpointMessageLevel());
+        if (restored != null) loop.restoreSession(session);
+        try { sessionStore.saveState(session); }
+        catch (java.io.IOException persistenceFailure) {
+            System.err.println("[minion] headless 会话初始落盘失败，未发起模型请求: " + persistenceFailure.getMessage());
+            try { llm.close(); } catch (Exception ignored) { }
+            return 1;
+        }
         // 与界面同一个来源（工作区 .minion/model-capabilities，按模型配置指纹归档）：做过“模型自检”且档案仍有效时，
         // 无界面会话才会进入只读工具批量试用。以前这里从不设置，-p 模式永远单调用，冒烟测不出模型支不支持并行调用
         final Path profileWorkspace = workDir;
@@ -123,12 +159,14 @@ public final class HeadlessRunner {
         }
         final int childContextWindow=contextWindow;
         final double childThreshold=compressThreshold;
+        final java.util.concurrent.atomic.AtomicReference<String> activeModel =
+                new java.util.concurrent.atomic.AtomicReference<String>(model);
         loop.setRootedRuntimeFactory((requestedModel,id,executionRoot)->{
             Path childDir=executionRoot==null||executionRoot.trim().isEmpty()?workDir:Paths.get(executionRoot);
             Workspace childWorkspace=new Workspace(childDir.toString());
             com.minion.core.security.ReadStateStore childReadState=new com.minion.core.security.ReadStateStore();
-            ToolRegistry childTools=newRegistry(childWorkspace,config,childReadState,args.allowedTools);
-            String childModel=requestedModel==null||requestedModel.trim().isEmpty()?model:requestedModel.trim();
+            ToolRegistry childTools=newRegistry(childWorkspace,config,childReadState,args.allowedTools,null);
+            String childModel=requestedModel==null||requestedModel.trim().isEmpty()?activeModel.get():requestedModel.trim();
             LlmClient childClient=newLlmClient(modelConfig,childModel);
             return new com.minion.core.agent.AgentRuntime(childClient,childModel,childContextWindow,childThreshold,
                     context.outputReserveTokens(),context.configuredStableContextTokens(),childTools,childWorkspace,true);
@@ -177,12 +215,9 @@ public final class HeadlessRunner {
                             sdkTrust, config.trustStoreEnabled(),
                             com.minion.core.security.TrustGate.DENY));   // headless 无 UI：未批准不连
                 }
-                com.minion.core.storage.RewindService sdkRewind =
-                        new com.minion.core.storage.RewindService(
-                                new com.minion.core.storage.MessageFileHistory(workDir), workDir);
                 java.util.Map<String, SdkRequestHandler> handlers = SdkControlHandlers.build(
-                        config, jarDir, workDir, sdkMcp, sdkTrust, loop, sdkRewind,
-                        readState, session);
+                        config, jarDir, workDir, sdkMcp, sdkTrust, loop, null,
+                        readState, session, registry, sessionStore);
                 return new SdkDuplex(protocol, new SdkDuplex.TurnEngine() {
                     @Override public String sessionId() { return sdkLoop.session().id; }
                     @Override public void runUserTurn(String prompt) throws Exception { sdkLoop.runUserTurn(prompt); }
@@ -196,8 +231,43 @@ public final class HeadlessRunner {
                     }
                     @Override public String setModel(String name) {
                         if (name == null || name.trim().isEmpty()) return "缺少 model";
-                        cfg.set("model.name", name.trim());   // 记录目标；当前 LLM 实例不热切（下一会话生效）
-                        return null;
+                        String selected = name.trim();
+                        LlmClient previous = sdkLoop.llmClient();
+                        LlmClient replacement = null;
+                        String previousName = sdkLoop.session().modelName;
+                        String previousOverride = sdkLoop.session().modelOverride;
+                        com.minion.core.config.ModelConfig previousConfig = sdkLoop.session().runtimeModelConfig;
+                        String previousActive = activeModel.get();
+                        try {
+                            com.minion.core.config.ModelConfig selectedConfig = modelConfig.copy();
+                            selectedConfig.modelName = selected;
+                            replacement = newLlmClient(selectedConfig, selected);
+                            sdkLoop.setLlm(replacement);
+                            context.setLlm(replacement);
+                            sdkLoop.session().modelName = selected;
+                            sdkLoop.session().modelOverride = null;
+                            sdkLoop.session().runtimeModelConfig = selectedConfig;
+                            activeModel.set(selected);
+                            sdkLoop.persistSessionOrThrow();
+                            if (previous != null) try { previous.close(); } catch (Exception ignored) { }
+                            return null;
+                        } catch (Exception e) {
+                            // A failed durable save must not be reported as failure while the live
+                            // client has already changed. Restore both planes and retain the old client.
+                            if (replacement != null) {
+                                try {
+                                    sdkLoop.setLlm(previous);
+                                    context.setLlm(previous);
+                                    sdkLoop.session().modelName = previousName;
+                                    sdkLoop.session().modelOverride = previousOverride;
+                                    sdkLoop.session().runtimeModelConfig = previousConfig;
+                                    activeModel.set(previousActive);
+                                    sdkLoop.persistSession();
+                                } catch (Exception rollbackFailure) { e.addSuppressed(rollbackFailure); }
+                                try { replacement.close(); } catch (Exception closeFailure) { e.addSuppressed(closeFailure); }
+                            }
+                            return "模型切换失败: " + e.getMessage();
+                        }
                     }
                 }, bridge, handlers).run(new java.io.BufferedReader(new java.io.InputStreamReader(
                         System.in, java.nio.charset.StandardCharsets.UTF_8)));
@@ -205,7 +275,8 @@ public final class HeadlessRunner {
                 System.err.println("[sdk] stdin 读取失败: " + e.getMessage());
                 return 1;
             } finally {
-                try { llm.close(); } catch (Exception ignored) { }
+                loop.persistSession();
+                try { if (loop.llmClient() != null) loop.llmClient().close(); } catch (Exception ignored) { }
             }
         }
 
@@ -242,6 +313,7 @@ public final class HeadlessRunner {
             System.err.println("[minion] 执行失败: " + e.getMessage());
             return 1;
         } finally {
+            loop.persistSession();
             try { llm.close(); } catch (Exception ignored) { }
         }
     }
@@ -265,16 +337,24 @@ public final class HeadlessRunner {
     }
 
     private static ToolRegistry newRegistry(Workspace workspace,Config config,
-            com.minion.core.security.ReadStateStore readState,java.util.List<String> allowedTools){
+            com.minion.core.security.ReadStateStore readState,java.util.List<String> allowedTools,
+            String checkpointSessionId){
         ToolRegistry registry=new ToolRegistry();
+        com.minion.core.checkpoint.CheckpointStore checkpoints=checkpointSessionId==null?null
+                :com.minion.core.checkpoint.TurnChanges.store(
+                        java.nio.file.Paths.get(workspace.workDir()),checkpointSessionId);
         registry.register(new com.minion.core.tools.ReadTool(workspace,null,null,null,
                 readState,config.readCcSemantics()));
         registry.register(new com.minion.core.tools.GlobTool(workspace));
         registry.register(new com.minion.core.tools.GrepTool(workspace));
-        registry.register(new com.minion.core.tools.WriteTool(workspace));
-        registry.register(new com.minion.core.tools.EditTool(workspace));
-        registry.register(new com.minion.core.tools.MultiEditTool(workspace));
-        registry.register(new com.minion.core.tools.ApplyPatchTool(workspace));
+        registry.register(new com.minion.core.tools.WriteTool(workspace,null,null,checkpoints,null,
+                readState,config.readCcSemantics()));
+        registry.register(new com.minion.core.tools.EditTool(workspace,null,null,checkpoints,null,
+                readState,config.readCcSemantics()));
+        registry.register(new com.minion.core.tools.MultiEditTool(workspace,null,null,checkpoints,null,
+                readState,config.readCcSemantics()));
+        registry.register(new com.minion.core.tools.ApplyPatchTool(workspace,null,null,checkpoints,null,
+                readState,config.readCcSemantics()));
         registry.register(new com.minion.core.tools.BashTool(workspace,null,config));
         registry.register(new com.minion.core.tools.dev.FilesTool(workspace));
         registry.register(new com.minion.core.tools.dev.GitTool(workspace));

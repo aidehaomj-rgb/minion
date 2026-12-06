@@ -1,5 +1,6 @@
 package com.minion.core.cli;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.agent.Session;
@@ -146,6 +147,61 @@ public class SdkControlHandlersTest {
         ok(hs.get("stop_task"), "{}");                     // 幂等重复
         JsonObject hook = ok(hs.get("hook_callback"), "{}");
         assertFalse(hook.get("registered").getAsBoolean());
+    }
+
+    @Test public void toolsListAndCallUseAgentPermissionPipeline() throws Exception {
+        Path work = tmp.newFolder("sdk-tools").toPath();
+        com.minion.core.tools.ToolRegistry registry = new com.minion.core.tools.ToolRegistry();
+        java.util.concurrent.atomic.AtomicInteger executions = new java.util.concurrent.atomic.AtomicInteger();
+        com.minion.core.tools.Tool probe = new com.minion.core.tools.Tool() {
+            @Override public String name() { return "Probe"; }
+            @Override public String description() { return "SDK 权限探针"; }
+            @Override public JsonObject schema() { return new JsonObject(); }
+            @Override public boolean isHighRisk(JsonObject args) { return true; }
+            @Override public com.minion.core.tools.ToolResult execute(JsonObject args) {
+                executions.incrementAndGet();
+                return com.minion.core.tools.ToolResult.success("executed:" + args.get("x").getAsInt());
+            }
+        };
+        registry.register(probe);
+        com.minion.core.llm.FakeLlmClient llm = new com.minion.core.llm.FakeLlmClient();
+        com.minion.core.agent.AgentLoop loop = new com.minion.core.agent.AgentLoop(llm, registry,
+                new com.minion.core.agent.SystemPromptBuilder(null),
+                new com.minion.core.tools.confirm.ConfirmGate(Config.load(work),
+                        new com.minion.core.tools.confirm.FakeConfirmUi(
+                                com.minion.core.tools.confirm.ConfirmUi.Decision.APPROVE)),
+                new com.minion.core.agent.AgentUi() { }, null,
+                new com.minion.core.tools.Workspace(work.toString()), Session.create(work.toString(), "test"));
+        try {
+            Map<String, SdkRequestHandler> hs = SdkControlHandlers.build(Config.load(work), work, work,
+                    null, null, loop, null, new ReadStateStore(), loop.session(), registry,
+                    new com.minion.core.storage.SessionStore(work.resolve("sessions")));
+            JsonArray listed = ok(hs.get("tools/list"), "{}").getAsJsonArray("tools");
+            assertTrue(listed.toString().contains("\"name\":\"Probe\""));
+            assertTrue(ok(hs.get("get_capabilities"), "{}").get("guardedToolCall").getAsBoolean());
+
+            loop.setCanUseToolCallback(new com.minion.core.agent.AgentLoop.CanUseToolCallback() {
+                @Override public boolean requireForAllTools() { return true; }
+                @Override public Decision check(String id, com.minion.core.tools.Tool tool, JsonObject input) {
+                    return Decision.deny("宿主策略拒绝");
+                }
+            });
+            JsonObject denied = ok(hs.get("tools/call"), "{\"name\":\"Probe\",\"arguments\":{\"x\":1}}");
+            assertFalse(denied.get("ok").getAsBoolean());
+            assertTrue(denied.get("noSideEffect").getAsBoolean());
+            assertEquals(0, executions.get());
+
+            loop.setCanUseToolCallback(new com.minion.core.agent.AgentLoop.CanUseToolCallback() {
+                @Override public boolean requireForAllTools() { return true; }
+                @Override public Decision check(String id, com.minion.core.tools.Tool tool, JsonObject input) {
+                    return Decision.allow(null, null);
+                }
+            });
+            JsonObject allowed = ok(hs.get("tools/call"), "{\"name\":\"Probe\",\"arguments\":{\"x\":2}}");
+            assertTrue(allowed.get("ok").getAsBoolean());
+            assertEquals("executed:2", allowed.get("output").getAsString());
+            assertEquals(1, executions.get());
+        } finally { loop.shutdown(); }
     }
 
     /** SdkDuplex 集成：扩展请求成功响应（request_id 关联）+ 未知请求报错 */

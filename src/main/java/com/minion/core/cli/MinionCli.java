@@ -23,8 +23,8 @@ import java.util.Map;
  * 参数集：prompt/model/permission-mode/allowedTools/max-turns/output-format/session/resume/
  * system-prompt/append-system-prompt/bare/verbose/config。
  *
- * <p>resume（-c / --continue / -r / --resume）只有界面以外的调用方才会用，而无界面模式没有会话恢复：
- * 带这两个参数的无界面调用直接报错退出，不再静默新建会话（见 {@link #parse}）。</p>
+ * <p>resume（-c / --continue / -r / --resume &lt;精确ID&gt;）从当前工作区独立的
+ * headless 会话库恢复；新会话和续跑都会持久化，进程重启后仍可继续。</p>
  */
 public final class MinionCli {
 
@@ -149,11 +149,8 @@ public final class MinionCli {
         // 以前写错的模式被静默忽略、按默认模式跑；合法值以 PermissionContext.parseMode 为准
         if (permissionModeGiven && com.minion.core.security.permission.PermissionContext.parseMode(args.permissionMode) == null)
             throw new IllegalArgumentException("--permission-mode 不支持: " + args.permissionMode);
-        // -c / -r 原先只有解析、没有任何代码使用：无界面模式照常新建会话跑一遍，调用方以为接着上次的会话，
-        // 拿到的却是不带上下的新回答。无界面模式没有会话恢复，明确拒绝；界面模式不读这两个参数，保持原样
-        if (args.resume && args.isCliMode())
-            throw new IllegalArgumentException("-c / --continue / -r / --resume：无界面模式（-p、stream-json、SDK 双向）不支持续跑，"
-                    + "每次执行都是新会话（这两个参数原先被静默忽略）。请在界面里打开原来的对话继续");
+        // -c / -r 由 HeadlessRunner 从当前工作区的 .minion/headless-sessions 装载；
+        // 无历史、未知 ID 或跨工作区会话会在任何模型请求之前明确失败。
         return args;
     }
 
