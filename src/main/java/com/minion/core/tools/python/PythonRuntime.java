@@ -186,6 +186,7 @@ public final class PythonRuntime {
 
     private static Path findOnPath() {
         for (String name : new String[]{"python.exe", "python3.exe"}) {
+            if (Thread.currentThread().isInterrupted()) return null;
             Process p = null;
             try {
                 p = new ProcessBuilder("where", name).redirectErrorStream(true).start();
@@ -195,6 +196,10 @@ public final class PythonRuntime {
                 }
                 if (!p.waitFor(10, TimeUnit.SECONDS)) { p.destroyForcibly(); continue; }
                 if (first != null && Files.isRegularFile(Paths.get(first.trim()))) return Paths.get(first.trim()).toAbsolutePath();
+            } catch (InterruptedException interrupted) {
+                if (p != null) p.destroyForcibly();
+                Thread.currentThread().interrupt();
+                return null;
             } catch (Exception ignored) {
                 if (p != null) p.destroyForcibly();
             }
@@ -210,6 +215,9 @@ public final class PythonRuntime {
      */
     static void configurePythonEnvironment(Map<String, String> env, Path executable) {
         if (env == null || executable == null) return;
+        // 宿主的全局缓存重定向会让项目测试读取项目外的旧字节码，破坏源码与验证回执的绑定。
+        // 恢复 Python 默认的项目内 __pycache__；清缓存时也只需处理项目内文件。
+        env.remove("PYTHONPYCACHEPREFIX");
         Path prefix = executable.toAbsolutePath().normalize().getParent();
         if (prefix == null) return;
         List<Path> candidates = Arrays.asList(prefix, prefix.resolve("DLLs"),

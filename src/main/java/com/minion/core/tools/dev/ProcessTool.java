@@ -202,6 +202,7 @@ public final class ProcessTool implements Tool {
                 if(Thread.currentThread().isInterrupted()){jobs.cancel(handle.jobId,"interrupted before process launch");throw new InterruptedException("process start cancelled");}
                 if(!jobs.isCurrent(jobs.get(handle.jobId)))return ToolResult.errorWithoutSideEffects("任务版本已变化，登记已归档，进程未启动: "+handle.jobId);
                 process=pb.start();
+                ProcessCleanup.track(process);
                 Managed managed=new Managed(handle,process,result,jobs);
                 processes.put(handle.jobId,managed);
                 // Begin draining before any further disk I/O; terminal notification waits for it.
@@ -324,6 +325,7 @@ public final class ProcessTool implements Tool {
                 jobs.publish(handle,end,null,result.toString(),code,detail);
             } catch(InterruptedException e){Thread.currentThread().interrupt();controlError="process exit observer interrupted (not resubmitted)";}
             catch(IOException e){controlError=e.toString();}
+            finally {ProcessCleanup.release(process);}
         }
     }
 }

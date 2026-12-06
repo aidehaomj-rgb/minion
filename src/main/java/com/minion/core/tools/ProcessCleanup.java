@@ -22,9 +22,16 @@ public final class ProcessCleanup {
             return ((Number)field.get(p)).longValue();
         } catch (Exception | LinkageError e) { return -1; }
     }
+    /** Best-effort native Job tracking. False means the host forbids nested Jobs and the old fallback remains in use. */
+    public static boolean track(Process p) { return WindowsJobObjects.track(p); }
+    /** Release after normal process exit; KILL_ON_JOB_CLOSE also cleans up remaining descendants. */
+    public static void release(Process p) { WindowsJobObjects.release(p); }
+    public static boolean isTracked(Process p) { return WindowsJobObjects.isTracked(p); }
+    public static int activeProcessCount(Process p) { return WindowsJobObjects.activeProcessCount(p); }
     public static void terminate(Process p) {
         boolean interrupted=Thread.interrupted();
         try {
+            if(WindowsJobObjects.terminate(p)) return;
             long pid=pidOf(p);
             if(pid>0 && p.isAlive() && System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
                 Process killer=new ProcessBuilder("taskkill.exe","/PID",Long.toString(pid),"/T","/F").redirectErrorStream(true).start();

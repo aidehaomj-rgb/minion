@@ -108,16 +108,16 @@ public final class GitTool implements Tool {
         JsonObject scope=new JsonObject();scope.addProperty("root",root.toString());JsonArray filterJson=new JsonArray();for(String f:filters)filterJson.add(f);scope.add("paths",filterJson);
         JsonArray included=new JsonArray();included.add("staged");included.add("unstaged");included.add("untracked");scope.add("includes",included);
         result.add("scope",scope);java.util.Map<String,java.util.Set<String>> names=new java.util.TreeMap<String,java.util.Set<String>>();
-        boolean truncated=false;
+        boolean truncated=false,inventoryComplete=true;
         String[][] listings={{"staged","diff","--cached","--name-only","--no-renames","-z"},{"unstaged","diff","--name-only","--no-renames","-z"},{"untracked","ls-files","--others","--exclude-standard","-z"}};
         for(String[] listing:listings){
             List<String> command=new ArrayList<String>(Arrays.asList(listing).subList(1,listing.length));literalFilters(command,filters);
             GitCommand.Result listed=snapshotGit(root,command,deadline,1024*1024);
-            if(listed.truncated){truncated=true;continue;} // NUL 列表截断不能解析半条路径。
+            if(listed.truncated){truncated=true;inventoryComplete=false;continue;} // NUL 列表截断不能解析半条路径。
             for(String name:listed.text().split("\u0000")){
                 if(name.isEmpty()||excludedSnapshotPath(name))continue;
                 Path p=root.resolve(name).normalize();if(!p.startsWith(root)||!com.minion.core.tools.PathsGuard.inside(root.toString(),p))throw new java.io.IOException("快照路径越界/符号链接: "+name);
-                if(!names.containsKey(name)){if(names.size()>=SNAPSHOT_FILES){truncated=true;continue;}names.put(name,new java.util.TreeSet<String>());}
+                if(!names.containsKey(name)){if(names.size()>=SNAPSHOT_FILES){truncated=true;inventoryComplete=false;continue;}names.put(name,new java.util.TreeSet<String>());}
                 names.get(name).add(listing[0]);
             }
         }
@@ -152,7 +152,7 @@ public final class GitTool implements Tool {
             }
             file.addProperty("binary",isBinary);file.addProperty("omitted",omitted);files.add(file);
         }
-        String text=diff.toString();result.add("files",files);result.addProperty("diffText",text);result.addProperty("diffHash",snapshotHash(text));result.addProperty("truncated",truncated);
+        String text=diff.toString();result.add("files",files);result.addProperty("diffText",text);result.addProperty("diffHash",snapshotHash(text));result.addProperty("truncated",truncated);result.addProperty("inventoryComplete",inventoryComplete);
         result.addProperty("guidance",truncated?"快照不完整；必须收窄paths，不得据此宣称完整语义审查通过":"仅为内容快照；另需独立只读语义审查，报告文件/行号/风险/证据；binary未审查");return result;
     }
     private static byte[] readSnapshotFile(Path path,int limit)throws Exception{

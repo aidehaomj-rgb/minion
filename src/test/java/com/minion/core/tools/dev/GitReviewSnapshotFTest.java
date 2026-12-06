@@ -33,4 +33,9 @@ public class GitReviewSnapshotFTest {
         Path p=repo();write(p.resolve("small.txt"),"one");JsonObject first=JsonParser.parseString(snapshot(p,null).output).getAsJsonObject();write(p.resolve("small.txt"),"two");JsonObject second=JsonParser.parseString(snapshot(p,null).output).getAsJsonObject();assertNotEquals(first.get("diffHash"),second.get("diffHash"));
         Files.write(p.resolve("large.txt"),new byte[140000]);JsonObject large=JsonParser.parseString(snapshot(p,null).output).getAsJsonObject();assertTrue(large.get("truncated").getAsBoolean());assertTrue(large.get("guidance").getAsString().contains("收窄"));
     }
+    @Test public void excessiveFileInventoryIsExplicitlyIncomplete()throws Exception{
+        Path p=repo();for(int i=0;i<513;i++)write(p.resolve(String.format("f%03d.txt",i)),"");
+        JsonObject result=JsonParser.parseString(snapshot(p,null).output).getAsJsonObject();
+        assertEquals(512,result.getAsJsonArray("files").size());assertTrue(result.get("truncated").getAsBoolean());assertFalse(result.get("inventoryComplete").getAsBoolean());
+    }
 }

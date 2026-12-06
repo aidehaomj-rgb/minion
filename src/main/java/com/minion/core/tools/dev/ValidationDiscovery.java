@@ -41,10 +41,14 @@ final class ValidationDiscovery {
             }
             @Override public java.nio.file.FileVisitResult visitFile(Path file,java.nio.file.attribute.BasicFileAttributes a)throws IOException {
                 if(++visited[0]>20000)throw new IOException("Python缓存检查超过20000项，请收窄项目范围");
-                String name=file.getFileName().toString();int tag=name.lastIndexOf(".cpython-");
-                if("__pycache__".equals(file.getParent().getFileName().toString())&&name.endsWith(".pyc")&&tag>0&&!Files.isSymbolicLink(file)) {
-                    Path source=file.getParent().getParent().resolve(name.substring(0,tag)+".py");
-                    if(Files.isRegularFile(source)&&!Files.isSymbolicLink(source)){requireInside(root,file);requireInside(root,source);if(Files.deleteIfExists(file))count[0]++;}
+                String name=file.getFileName().toString();
+                if("__pycache__".equals(file.getParent().getFileName().toString())&&name.endsWith(".pyc")&&!Files.isSymbolicLink(file)) {
+                    // PEP 3147 的标签不只有 cpython（PyPy 等也合法）；优化级别位于标签之后。
+                    String stem=name.substring(0,name.length()-4).replaceFirst("\\.opt-[0-9]+$","");
+                    int tag=stem.lastIndexOf('.');
+                    String module=tag>=0?stem.substring(0,tag):stem;
+                    Path source=file.getParent().getParent().resolve(module+".py");
+                    if(!module.isEmpty()&&Files.isRegularFile(source)&&!Files.isSymbolicLink(source)){requireInside(root,file);requireInside(root,source);if(Files.deleteIfExists(file))count[0]++;}
                 }return java.nio.file.FileVisitResult.CONTINUE;
             }
         });return count[0];

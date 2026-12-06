@@ -201,7 +201,13 @@ public class BashTool implements Tool {
         pb.redirectErrorStream(true);
         long start = System.currentTimeMillis();
         final Process process = pb.start();
-        final TruncatedOutput out = TruncatedOutput.open(tmpDir, "bash");
+        ProcessCleanup.track(process); // 原生孙进程也纳入取消/超时清理；宿主禁止嵌套 Job 时沿用既有组杀。
+        final TruncatedOutput out;
+        boolean finished = false;
+        boolean interrupted = false;
+        int exitCode = -1;
+        try {
+        out = TruncatedOutput.open(tmpDir, "bash");
 
         Thread reader = new Thread(() -> {
             ToolOutput.Stream live = ToolOutput.stream();
@@ -239,14 +245,11 @@ public class BashTool implements Tool {
         // 中断（退出清理 shutdownNow）视同截止：同样走进程树清理，绝不留下孤儿子进程——
         // 旧实现 waitFor 抛 InterruptedException 直接上抛，killTree 不执行，bash 子进程
         // 变孤儿继续运行（占 CPU），reader 线程阻塞读管道拖住 JVM 无法退出（关窗残留根因）
-        boolean finished = false;
-        boolean interrupted = false;
         try {
             finished = process.waitFor(timeout, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             interrupted = true;
         }
-        int exitCode = -1;
         if (finished) {
             exitCode = process.exitValue();
         } else {
@@ -275,8 +278,11 @@ public class BashTool implements Tool {
             reapOrphans(() -> killTree(process, bashPid), reader, ORPHAN_WINDOW_MILLIS, ORPHAN_RETRY_MILLIS);
             if (Thread.currentThread().isInterrupted()) interrupted = true;
         }
-        scriptFile.delete();
-        pidFile.delete(); // 正常完成路径清理探针文件（超时路径在 killTree 内已删）
+        } finally {
+            scriptFile.delete();
+            pidFile.delete(); // 正常完成路径清理探针文件（超时路径在 killTree 内已删）
+            ProcessCleanup.release(process); // 正常退出或异常均关闭 Job，并清理仍持有管道的后代。
+        }
         if (interrupted) {
             Thread.currentThread().interrupt(); // 恢复中断位：上层（AgentLoop/会话池）依赖它感知退出
             throw new InterruptedException("Bash 执行被中断（已清理子进程）: " + command);

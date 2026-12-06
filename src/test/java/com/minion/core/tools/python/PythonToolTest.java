@@ -23,7 +23,9 @@ public class PythonToolTest {
         Files.createDirectories(root.resolve("Scripts"));
         Map<String,String> env = new HashMap<String,String>();
         env.put("PATH", "C:\\Windows");
+        env.put("PYTHONPYCACHEPREFIX", "C:\\host-global-pycache");
         PythonRuntime.configurePythonEnvironment(env, root.resolve("python.exe"));
+        assertFalse("项目 Python 不应继承宿主的全局字节码重定向", env.containsKey("PYTHONPYCACHEPREFIX"));
         String path = env.get("PATH");
         assertTrue(path.contains(root.resolve("DLLs").toString()));
         assertTrue(path.contains(root.resolve("Library/bin").toString()));

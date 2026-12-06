@@ -249,6 +249,8 @@ public final class ValidationRunner {
     private static String bounded(String s, int n) { return s.length() <= n ? s : s.substring(0, n) + "…"; }
 
     private static void configurePythonPath(ProcessBuilder pb, String executable) {
+        // 与 PythonRuntime 一致：外部全局 pycache 可能绕过本项目源码的版本校验。
+        pb.environment().remove("PYTHONPYCACHEPREFIX");
         // 复用既有 Conda DLL 搜索目录约定，不修改 PythonRuntime 或系统环境。
         Path prefix = Paths.get(executable).toAbsolutePath().getParent();
         if (prefix == null || !Files.isRegularFile(prefix.resolve("python.exe"))) return;
