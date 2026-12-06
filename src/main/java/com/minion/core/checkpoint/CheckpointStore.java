@@ -24,8 +24,11 @@ public final class CheckpointStore {
     private final Path workspaceRoot;
     private final Path root;
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
-    /** 最近一条检查点的创建时间：保证同一存储内创建时间严格递增 */
-    private long lastCreated;
+    /** Process-shared clock per checkpoint root: tool instances and child merges cannot issue equal marks. */
+    private static final java.util.concurrent.ConcurrentMap<String, Clock> CLOCKS =
+            new java.util.concurrent.ConcurrentHashMap<String, Clock>();
+    private static final class Clock { long last; }
+    private final Clock clock;
     private static final ThreadLocal<String> GROUP=new ThreadLocal<String>();
     private static final ThreadLocal<List<Runnable>> SEALS=new ThreadLocal<List<Runnable>>();
     public static void beginGroup(String id){GROUP.set(id);SEALS.set(new ArrayList<Runnable>());}
@@ -38,9 +41,22 @@ public final class CheckpointStore {
         } catch (IOException invalid) {
             throw new IllegalArgumentException("检查点目录无法解析: " + invalid.getMessage(), invalid);
         }
+        clock = CLOCKS.computeIfAbsent(this.root.toString(), key -> {
+            Clock initial = new Clock();
+            try {
+                for (Entry entry : list(Integer.MAX_VALUE))
+                    if (entry != null) initial.last = Math.max(initial.last, entry.createdAt);
+                initial.last = Math.max(initial.last, prunedThrough());
+            } catch (IOException ignored) { /* an absent/new store starts at zero */ }
+            return initial;
+        });
     }
 
     public synchronized Entry create(Path target, String action) throws IOException {
+        return createInternal(target, action, true);
+    }
+
+    private Entry createInternal(Path target, String action, boolean prune) throws IOException {
         Path normalized = safeTarget(target);
         boolean existed = Files.exists(normalized);
         if (existed && Files.isDirectory(normalized)) throw new IOException("无法为目录创建检查点: " + normalized);
@@ -55,15 +71,16 @@ public final class CheckpointStore {
         e.groupId=GROUP.get()==null?id:GROUP.get();
         e.target = normalized.toString();
         e.existed = existed;
-        // 同一个存储内创建时间严格递增：同一毫秒内的连续写入也有确定先后（单文件回滚要按它排检查点链）
-        e.createdAt = Math.max(System.currentTimeMillis(), lastCreated + 1);
-        lastCreated = e.createdAt;
+        synchronized (clock) {
+            e.createdAt = Math.max(System.currentTimeMillis(), clock.last + 1);
+            clock.last = e.createdAt;
+        }
         e.action = action == null ? "modify" : action;
         e.dataFile = existed ? id + ".bin" : "";
         e.beforeHash=hash(normalized);
         if (existed) Files.copy(normalized, root.resolve(e.dataFile), StandardCopyOption.REPLACE_EXISTING);
         writeEntry(e);
-        pruneOldest();
+        if (prune) pruneOldest();
         if(SEALS.get()!=null)SEALS.get().add(()->{try{seal(e);}catch(IOException ex){throw new IllegalStateException("检查点写后版本登记失败",ex);}});
         return e;
     }
@@ -123,6 +140,90 @@ public final class CheckpointStore {
         return singlePreflight(singleChain(id));
     }
 
+    public static final class RestoreBatchResult {
+        public int restored;
+        public int unchanged;
+        public int deleted;
+        public final List<String> backupIds = new ArrayList<String>();
+    }
+
+    /**
+     * Restore one earliest anchor per file as a single user operation. All chains are checked under
+     * the workspace and file locks before any backup or write. Backups are not allowed to prune the
+     * very anchors being restored. If an I/O error occurs midway, already-written files are rolled
+     * forward from their backups before the failure is reported.
+     */
+    public RestoreBatchResult restoreAnchors(List<String> ids) throws IOException {
+        java.util.concurrent.locks.Lock workspaceLock=com.minion.core.agent.ToolExecutionGuard.exclusiveWorkspaceLock(workspaceRoot);
+        try{workspaceLock.lockInterruptibly();}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("恢复被中断",e);}
+        try{synchronized(this){
+            List<Entry> anchors=new ArrayList<Entry>();
+            java.util.Set<String> targets=new java.util.HashSet<String>();
+            if(ids!=null)for(String id:ids){
+                Entry anchor=get(id);
+                if(!targets.add(anchor.target))throw new IOException("同一文件存在多个恢复锚点: "+anchor.target);
+                anchors.add(anchor);
+            }
+            anchors.sort(Comparator.comparingLong(e->e.createdAt));
+            List<java.util.concurrent.locks.ReentrantLock> locks=com.minion.core.tools.PathLocks.forPaths(
+                    anchors.stream().map(e->Paths.get(e.target)).collect(java.util.stream.Collectors.toList()));
+            for(java.util.concurrent.locks.ReentrantLock lock:locks)lock.lock();
+            try{
+                RestoreBatchResult result=new RestoreBatchResult();
+                java.util.Map<String,String> afterVersions=new java.util.HashMap<String,String>();
+                java.util.Map<String,List<Entry>> checkedChains=new java.util.HashMap<String,List<Entry>>();
+                for(Entry anchor:anchors){
+                    List<Entry> chain=singleChain(anchor.id);
+                    String reason=singlePreflight(chain);
+                    if(reason!=null)throw new IOException("恢复预检失败，所有文件均未改动: "+anchor.target+"："+reason);
+                    afterVersions.put(anchor.id,chain.get(chain.size()-1).afterHash);
+                    checkedChains.put(anchor.id,chain);
+                }
+                List<Entry> backups=new ArrayList<Entry>();
+                try{
+                    for(Entry anchor:anchors)backups.add(createInternal(Paths.get(anchor.target),"restore-backup",false));
+                }catch(IOException backupFailure){
+                    for(Entry backup:backups)try{seal(backup);}catch(Exception suppressed){backupFailure.addSuppressed(suppressed);}
+                    throw backupFailure;
+                }
+                for(Entry backup:backups)result.backupIds.add(backup.id);
+                // Backup creation performs I/O and leaves a race window for non-cooperating
+                // external writers. Recheck the original chains before the first write; the new,
+                // deliberately unsealed backups are not part of those chains for this check.
+                for(Entry anchor:anchors){
+                    String reason=singlePreflight(checkedChains.get(anchor.id));
+                    if(reason!=null){
+                        for(Entry backup:backups)seal(backup); // keep the interrupted chain valid
+                        throw new IOException("恢复写入前复核失败，本次恢复未写入目标文件: "+anchor.target+"："+reason
+                                +"；恢复前备份ID: "+result.backupIds);
+                    }
+                }
+                try{
+                    for(Entry anchor:anchors){
+                        String before=anchor.existed?anchor.beforeHash:"<missing>";
+                        boolean unchanged=java.util.Objects.equals(before,afterVersions.get(anchor.id));
+                        restore(anchor.id);
+                        if(unchanged)result.unchanged++;
+                        else if(!anchor.existed)result.deleted++;
+                        else result.restored++;
+                    }
+                    for(Entry backup:backups)seal(backup);
+                }catch(IOException failure){
+                    StringBuilder rollback=new StringBuilder();
+                    for(Entry backup:backups)try{restore(backup.id);seal(backup);}
+                    catch(IOException rollbackFailure){rollback.append(backup.target).append(": ").append(rollbackFailure.getMessage()).append('；');}
+                    pruneOldest();
+                    IOException error=new IOException(rollback.length()==0
+                            ?"恢复写入失败，已用备份恢复全部已触碰文件；备份ID: "+result.backupIds
+                            :"恢复写入失败，且部分文件回滚失败: "+rollback+"备份ID: "+result.backupIds,failure);
+                    throw error;
+                }
+                pruneOldest();
+                return result;
+            }finally{for(int i=locks.size()-1;i>=0;i--)locks.get(i).unlock();}
+        }}finally{workspaceLock.unlock();}
+    }
+
     /** 单文件回滚（用户发起）：预检通过才继续——先为当前版本建备份，再恢复到锚点之前的版本；任一步不满足整体不动。
      *  锁与顺序同 restoreGroup，只是范围限定为一个文件；既有 restore / restoreGroup 的语义不变。 */
     public String restoreSingle(String id) throws IOException {
@@ -138,10 +239,16 @@ public final class CheckpointStore {
         java.util.concurrent.locks.ReentrantLock lock=com.minion.core.tools.PathLocks.forPaths(Collections.singletonList(Paths.get(anchor.target))).get(0);
         lock.lock();
         try {
-            reason=singlePreflight(singleChain(id));            // 拿到文件锁后再核一遍
+            chain=singleChain(id);
+            reason=singlePreflight(chain);                       // 拿到文件锁后再核一遍
             if(reason!=null)throw new IOException("还原预检失败，未做任何改动："+reason);
-            Entry backup=create(Paths.get(anchor.target),"restore-backup");
-            try{restore(anchor.id);seal(backup);}
+            Entry backup=createInternal(Paths.get(anchor.target),"restore-backup",false);
+            reason=singlePreflight(chain);                       // 备份 I/O 后、真正写入前再核一遍
+            if(reason!=null){
+                seal(backup);
+                throw new IOException("还原写入前复核失败，未写入目标文件："+reason+"；恢复前备份为 "+backup.id);
+            }
+            try{restore(anchor.id);seal(backup);pruneOldest();}
             catch(IOException failure){throw new IOException("还原中途失败，未做任何后续改动；还原前的版本保存在检查点 "+backup.id,failure);}
             return "已把 "+anchor.target+" 还原到检查点 "+anchor.id+" 之前的版本；还原前的版本备份为 "+backup.id;
         }finally{lock.unlock();}
@@ -211,19 +318,40 @@ public final class CheckpointStore {
     public synchronized int clear() throws IOException {
         if (!Files.isDirectory(root)) return 0;
         int count = 0;
-        java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(root);
-        try {
-            for (Path p : stream) {
-                if (Files.isRegularFile(p)) {
-                    Files.deleteIfExists(p);
-                    count++;
-                }
-            }
-        } finally { stream.close(); }
+        List<Path> paths;
+        try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
+            paths = walk.collect(java.util.stream.Collectors.toList());
+        }
+        paths.sort(Collections.reverseOrder());
+        for (Path path : paths) {
+            if (path.equals(root)) continue;
+            if (Files.isRegularFile(path)) count++;
+            Files.deleteIfExists(path);
+        }
+        synchronized (clock) { clock.last = 0; }
         return count;
     }
 
     public Path root() { return root; }
+
+    /** Highest checkpoint timestamp deliberately pruned/cleared, or zero when history is complete. */
+    public long prunedThrough() throws IOException {
+        Path marker = root.resolve(".retention");
+        if (!Files.isRegularFile(marker)) return 0;
+        try { return Long.parseLong(new String(Files.readAllBytes(marker), StandardCharsets.UTF_8).trim()); }
+        catch (RuntimeException malformed) { throw new IOException("检查点淘汰标记损坏，无法证明回退历史完整"); }
+    }
+
+    private void recordPruned(long createdAt) throws IOException {
+        synchronized (clock) {
+            long value = Math.max(prunedThrough(), createdAt);
+            Files.createDirectories(root);
+            Path marker = root.resolve(".retention"), temp = root.resolve(".retention.tmp");
+            Files.write(temp, Long.toString(value).getBytes(StandardCharsets.UTF_8));
+            try { Files.move(temp, marker, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
+            catch (IOException unsupported) { Files.move(temp, marker, StandardCopyOption.REPLACE_EXISTING); }
+        }
+    }
 
     // ==================== 有界保留（2026-12-03）====================
     /** 每个存储目录最多保留的检查点条数（checkpoint.maxEntries，默认 300；0 = 不淘汰）。
@@ -254,6 +382,8 @@ public final class CheckpointStore {
                 if (removed >= excess) break;
                 String id = json.getFileName().toString().substring(0, json.getFileName().toString().length() - 5);
                 Path bin = root.resolve(id + ".bin");
+                long createdAt = createdAtOf(json);
+                recordPruned(createdAt);   // fail closed: mark the gap before deleting its metadata
                 if (Files.deleteIfExists(json)) { Files.deleteIfExists(bin); removed++; }   // 先删条目再删快照：不留“有条目没快照”的半截
             }
             if (removed > 0) com.minion.core.diagnostics.DiagnosticLog.info("checkpoint", "检查点超出上限 " + limit + "，淘汰最旧 " + removed + " 条");

@@ -45,8 +45,13 @@ public final class RewindSelector {
         });
         ToggleGroup modes=new ToggleGroup();
         RadioButton conversation=mode("仅回退对话","conversation",modes,true);
-        RadioButton summarize=mode("压缩到该回退点","summarize",modes,false);
-        HBox modeRow=new HBox(12,new Label("范围"),conversation,summarize);
+        RadioButton code=mode("仅回退代码","code",modes,false);
+        RadioButton both=mode("代码和对话","both",modes,false);
+        RadioButton summarize=mode("截断到该点（不生成摘要）","summarize",modes,false);
+        HBox modeRow=new HBox(12,new Label("范围"),conversation,code);
+        HBox secondaryModeRow=new HBox(12,both,summarize);
+        secondaryModeRow.setAlignment(Pos.CENTER_LEFT);
+        VBox modeRows=new VBox(6,modeRow,secondaryModeRow);
         Label result = new Label();
         result.setWrapText(true);
 
@@ -59,7 +64,14 @@ public final class RewindSelector {
             String id=ids[0];
             if (id==null) { result.setText("先选择一个回退点"); return; }
             String selected=((RadioButton)modes.getSelectedToggle()).getUserData().toString();
-            result.setText(manager.rewindExecuteFor(handle.session, id, selected));
+            String output = manager.rewindExecuteFor(handle.session, id, selected);
+            result.setText(output);
+            java.util.List<String> refreshed = new java.util.ArrayList<String>();
+            for (String line : manager.rewindListFor(handle.session).split("\n"))
+                if (line.trim().startsWith("e")) refreshed.add(line.trim());
+            list.getItems().setAll(refreshed);
+            list.getSelectionModel().clearSelection();
+            ids[0] = null;
         });
         Button close = new Button("关闭");
         close.getStyleClass().add("btn-ghost");
@@ -70,7 +82,7 @@ public final class RewindSelector {
         Label note = new Label("任何恢复前自动创建「rewind 前」恢复点；外部修改冲突将逐项列出，不会静默覆盖。");
         note.setWrapText(true);
 
-        VBox root = new VBox(10, note, modeRow, list, row, result);
+        VBox root = new VBox(10, note, modeRows, list, row, result);
         root.getStyleClass().addAll("minion-workbench","runtime-workbench");
         root.setPadding(new Insets(12));
         VBox.setVgrow(list, javafx.scene.layout.Priority.ALWAYS);

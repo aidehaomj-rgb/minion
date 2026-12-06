@@ -141,8 +141,8 @@ public final class TurnChanges {
 
     private static String displayPath(Path workDir, Path target) {
         try {
-            Path base = workDir.toAbsolutePath().normalize();
-            Path path = target.toAbsolutePath().normalize();
+            Path base = com.minion.core.tools.PathIdentity.canonicalOrNormalized(workDir);
+            Path path = com.minion.core.tools.PathIdentity.canonicalOrNormalized(target);
             return path.startsWith(base) ? base.relativize(path).toString() : path.toString();
         } catch (RuntimeException differentRoots) {
             return target.toString();
