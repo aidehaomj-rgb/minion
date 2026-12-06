@@ -275,8 +275,8 @@
 .tab-pane .tab-label { -fx-text-fill: #a8b0bb; }
 .tab-pane .tab:selected .tab-label { -fx-text-fill: #f0f2f6; }
 
-/* 页签溢出：隐藏控制按钮（下拉箭头/滚动），超出宽度由 header 裁剪，不显示滚动条 */
-.tab-pane > .tab-header-area > .control-buttons-tab { visibility: hidden; }
+/* 页签溢出：保留下拉入口，页签过多时可从菜单切换，避免被裁剪后无法到达 */
+.tab-pane > .tab-header-area > .control-buttons-tab { visibility: visible; }
 .tab-pane .tab { -fx-min-width: 0; }
 
 /* 消息 */

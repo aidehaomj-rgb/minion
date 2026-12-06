@@ -171,12 +171,12 @@ public class WorkspaceListView extends ListView<String> {
             return;
         }
         if (!v.workSpaceName.equals(name) && !manager.renameWorkspace(name, v.workSpaceName)) {
-            error("重命名失败", "名称非法或已存在");
+            error("重命名失败", "名称非法、已存在，或 workspace.json 无法写入；配置未修改");
             return;
         }
         if (!manager.updateWorkspace(v.workSpaceName, v.workDir, v.projectMd, v.projectSkillsDir)) {
-            error("修改失败", "路径不合法：项目路径须为已存在文件夹、主说明文件须为已存在文件、"
-                    + "技能路径须为已存在文件夹（后两项留空视为合法）");
+            error("修改失败", "路径不合法或 workspace.json 无法写入；配置未修改。项目路径须为已存在文件夹、"
+                    + "主说明文件须为已存在文件、技能路径须为已存在文件夹（后两项留空视为合法）");
         }
     }
 

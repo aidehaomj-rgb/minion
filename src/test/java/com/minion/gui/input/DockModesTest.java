@@ -28,9 +28,9 @@ public class DockModesTest {
         assertEquals("窄窗口：铺满可用宽度", 600, DockModes.composerWidth(600, true, 880, 500, 960), 0.001);
         assertEquals("上限为 0 表示不设上限", 1400, DockModes.composerWidth(1400, true, 0, 500, 960), 0.001);
         assertEquals("过窄时保留最小宽度", 240, DockModes.composerWidth(100, true, 880, 500, 960), 0.001);
-        assertEquals("自适应时与阅读列一起展开", 1344,
+        assertEquals("自适应时与阅读列一起展开", 1100,
                 DockModes.composerWidth(1400, true, 880, true, 500, 960), 0.001);
-        assertEquals("自适应超宽屏封顶 1600px", 1600,
+        assertEquals("自适应超宽屏封顶 1100px", 1100,
                 DockModes.composerWidth(2200, true, 880, true, 500, 960), 0.001);
     }
 

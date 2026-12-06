@@ -301,9 +301,9 @@ public class FlowChatViewFxTest {
         assertEquals(600, FlowChatView.columnWidth(600, 880), 0.001);
         assertEquals(2000, FlowChatView.columnWidth(2000, 0), 0.001);
         assertEquals("过窄时保留最小可读宽度", 240, FlowChatView.columnWidth(100, 880), 0.001);
-        assertEquals("自适应宽窗口使用几乎全部对话区", 1344,
+        assertEquals("自适应宽窗口使用舒适阅读列", 1100,
                 FlowChatView.columnWidth(1400, 880, true), 0.001);
-        assertEquals("自适应超宽屏封顶 1600px", 1600,
+        assertEquals("自适应超宽屏封顶 1100px", 1100,
                 FlowChatView.columnWidth(2200, 880, true), 0.001);
     }
 }

@@ -9,7 +9,7 @@ package com.minion.gui.layout;
 public final class ReadingWidth {
     public static final double MIN_WIDTH = 240;
     public static final double ADAPTIVE_RATIO = 0.96;
-    public static final double ADAPTIVE_MAX_WIDTH = 1600;
+    public static final double ADAPTIVE_MAX_WIDTH = 1100;
 
     private ReadingWidth() { }
 

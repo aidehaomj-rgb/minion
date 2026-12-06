@@ -25,8 +25,8 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 
-/** 左侧栏与一体顶栏的文字大小（2026-12-02，用户要求“与中间的文字大小一致”）：这两处的文字都取正文 .log-body 的字号；
- *  中间正文、经典界面的两行顶栏与整行页签栏不受影响；顶栏放得下大字（控件不超出栏高，页签不裁字）。 */
+/** 工作台采用紧凑导航与舒适正文的字号层级：侧栏、一体顶栏和页签为 15px，正文保持 19px；
+ *  经典界面的两行顶栏与整行页签栏不受影响；控件不超出栏高，页签不裁字。 */
 public class WorkbenchChromeFontFxTest {
     @BeforeClass public static void toolkit() throws Exception { javax.swing.SwingUtilities.invokeAndWait(() -> new JFXPanel()); Platform.setImplicitExit(false); }
 
@@ -43,7 +43,7 @@ public class WorkbenchChromeFontFxTest {
         return ((javafx.scene.control.TextInputControl) node).getFont().getSize();
     }
 
-    @Test public void sidebarAndTopbarTextMatchesTheConversationBody() throws Exception {
+    @Test public void sidebarAndTopbarUseCompactChromeTypography() throws Exception {
         fx(() -> {
             TextArea body = new TextArea("正文");
             body.getStyleClass().add("log-body");
@@ -96,22 +96,22 @@ public class WorkbenchChromeFontFxTest {
             root.applyCss();
             root.layout();
 
-            double expected = size(body);
-            assertEquals("中间正文（用户消息气泡、输入框）的字号", 19, expected, 0.01);
-            List<String> smaller = new ArrayList<String>();
+            double bodySize = size(body), chromeSize = 15;
+            assertEquals("中间正文（用户消息气泡、输入框）的字号", 19, bodySize, 0.01);
+            List<String> mismatched = new ArrayList<String>();
             for (Node node : new Node[] {nav, heading, project, count, conversation, time, more, empty, hint, crumb, worktree, searchHint, key, action})
-                if (size(node) != expected) smaller.add(((Labeled) node).getText() + "=" + size(node));
-            if (size(search) != expected) smaller.add("搜索框=" + size(search));
+                if (size(node) != chromeSize) mismatched.add(((Labeled) node).getText() + "=" + size(node));
+            if (size(search) != chromeSize) mismatched.add("搜索框=" + size(search));
             Node tabLabel = tabs.lookup(".tab-label");
             assertNotNull("页签标题应已渲染", tabLabel);
-            if (size(tabLabel) != expected) smaller.add("页签=" + size(tabLabel));
-            assertTrue("左侧栏与一体顶栏的文字应与正文同为 " + expected + "px，不同的有: " + smaller, smaller.isEmpty());
+            if (size(tabLabel) != chromeSize) mismatched.add("页签=" + size(tabLabel));
+            assertTrue("左侧栏与一体顶栏应统一为紧凑的 " + chromeSize + "px，不一致的有: " + mismatched, mismatched.isEmpty());
 
             assertEquals("经典界面顶栏标题不受影响", 18, size(classicTitle), 0.01);
             assertEquals("经典界面整行页签栏不受影响", 15, size(classicTabs.lookup(".tab-label")), 0.01);
             assertEquals("经典界面页签栏里的按钮不受影响", 14, size(classicAction), 0.01);
 
-            // 顶栏放得下大字：控件不超出栏高，页签不裁字
+            // 顶栏控件不超出栏高，页签不裁字
             assertEquals(44, bar.getHeight(), 0.01);
             for (Node child : bar.getChildrenUnmodifiable())
                 assertTrue("顶栏控件超出栏高: " + child + " " + child.getLayoutBounds().getHeight(), child.getLayoutBounds().getHeight() <= bar.getHeight());

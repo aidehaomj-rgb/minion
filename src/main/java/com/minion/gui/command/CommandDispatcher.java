@@ -460,7 +460,7 @@ public class CommandDispatcher {
                 + "/skill <名> [参数]  加载技能到当前会话（可附参数，下一轮请求生效）\n"
                 + "/compact         立即压缩上下文\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
-                + "/logs [行数]     查看脱敏诊断日志\n"
+                + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
                 + "/update          检查离线更新包与备份\n"
                 + "/checkpoints     查看文件修改检查点\n"
                 + "/queue add <任务>  排队到当前任务结束后执行\n"
@@ -643,7 +643,12 @@ public class CommandDispatcher {
     private static JsonObject logsArgs(String[] parts) {
         JsonObject o = new JsonObject(); o.addProperty("action", "tail");
         if (parts.length > 1) {
-            if ("export".equalsIgnoreCase(parts[1])) { o.addProperty("action", "export"); if (parts.length > 2) o.addProperty("path", parts[2]); }
+            if ("export".equalsIgnoreCase(parts[1]) || "metrics-export".equalsIgnoreCase(parts[1])) {
+                o.addProperty("action", parts[1].toLowerCase(java.util.Locale.ROOT));
+                if (parts.length > 2) o.addProperty("path", parts[2]);
+            }
+            else if ("metrics".equalsIgnoreCase(parts[1]) || "status".equalsIgnoreCase(parts[1])
+                    || "clear".equalsIgnoreCase(parts[1])) o.addProperty("action", parts[1].toLowerCase(java.util.Locale.ROOT));
             else o.addProperty("lines", parts[1]);
         }
         return o;

@@ -376,6 +376,12 @@ public class InputView extends VBox {
         bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, selector);
     }
 
+    /** Compact session action next to the model/permission selectors. */
+    public void setSessionAction(Node action) {
+        if (action == null) return;
+        bottomRow.getChildren().add(bottomRow.getChildren().size() - 1, action);
+    }
+
     public void setAfterCommand(Runnable hook) { this.afterCommand = hook; }
 
     public void setDockStatusSource(java.util.function.Supplier<String> source) {

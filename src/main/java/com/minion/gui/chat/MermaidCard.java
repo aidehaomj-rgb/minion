@@ -82,6 +82,8 @@ final class MermaidCard extends VBox {
             return;
         }
         if (model.type == MermaidModel.Type.SEQUENCE) renderSequence(model);
+        else if (model.type == MermaidModel.Type.GANTT) renderGantt(model);
+        else if (model.type == MermaidModel.Type.MINDMAP) renderMindmap(model);
         else renderFlowchart(model);
     }
 
@@ -136,6 +138,39 @@ final class MermaidCard extends VBox {
             grid.add(text, 0, row++, Math.max(1, ids.size()), 1);
         }
         diagram.getChildren().add(grid);
+    }
+
+    private void renderGantt(MermaidModel model) {
+        if (!model.title.isEmpty()) {
+            Label title = new Label(model.title);
+            title.getStyleClass().add("mermaid-kind");
+            diagram.getChildren().add(title);
+        }
+        String section = null;
+        for (MermaidModel.GanttTask task : model.ganttTasks) {
+            if (!task.section.equals(section)) {
+                section = task.section;
+                Label heading = new Label(section);
+                heading.getStyleClass().add("mermaid-kind");
+                diagram.getChildren().add(heading);
+            }
+            String status = task.done ? "已完成" : task.active ? "进行中" : "未开始";
+            Label row = new Label(status + "  ·  " + task.name + "    " + task.start + " → " + task.end);
+            row.setWrapText(true);
+            row.getStyleClass().addAll("mermaid-relation", task.done ? "mermaid-edge" : "mermaid-message");
+            diagram.getChildren().add(row);
+        }
+    }
+
+    private void renderMindmap(MermaidModel model) {
+        for (MermaidModel.MindNode root : model.mindmapRoots) renderMindNode(root, 0);
+    }
+
+    private void renderMindNode(MermaidModel.MindNode modelNode, int depth) {
+        Label label = node(modelNode.label);
+        label.setPadding(new Insets(4, 8, 4, 8 + depth * 20));
+        diagram.getChildren().add(label);
+        for (MermaidModel.MindNode child : modelNode.children) renderMindNode(child, depth + 1);
     }
 
     private static String labelFor(MermaidModel model, String id) {
