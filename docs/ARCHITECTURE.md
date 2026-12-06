@@ -232,6 +232,7 @@ com.minion
 - **无界面续跑边界**：`-c / --continue / -r / --resume` 在 `-p`、stream-json、SDK 双向模式直接报错并退出 1，不发模型请求；界面模式行为不变。真正的无界面会话续跑没有实现。
 - **诊断行**：`DiagnosticLog.mirrorToStderr(true)` 在 `-p` 模式下把诊断行写到 stderr（原先无界面模式全部丢弃）；`HeadlessUi` 的警告 / 错误也打到 stderr。SDK 双向模式保持安静。
 - **Windows 进程树治理**：`ProcessCleanup` / `WindowsJobObjects` 用 Job Object 的 `KILL_ON_JOB_CLOSE` 管理 Bash、Process 和 Eval 子进程；正常退出、取消与超时都释放 Job，原生孙进程不再只依赖 MSYS 进程表。宿主禁止嵌套 Job 时保留 taskkill／进程组降级路径；这不是 OS 安全沙箱。当前 Windows 开发机原生测试已通过，Win7 实机仍须单独验收。
+- **Job 挂入之前出生的子孙进程（2026-12-07）**：根进程是启动之后才被挂进 Job 的，挂入之前它已经拉起的子孙进程不在 Job 里。JVM 里第一次 `track()` 要加载 JNA（实测约 295ms），cmd 几毫秒就把 `start /b` 的子进程生出来，所以每个 JVM 第一条被跟踪的命令必然漏；之后只是碰巧赢了窗口。现在 `track()` 挂入根进程后，会把当时已存在的子孙进程一并收养进 Job（Toolhelp 快照找后代，逐个 `AssignProcessToJobObject`，多轮直到没有新增）；每一级都要求子进程的创建时间不早于父进程，父 PID 被系统复用时不会误收无关进程。之后出生的子进程按继承自动在 Job 里。`WindowsJobObjectsTest.trackingAdoptsDescendantsSpawnedBeforeAssignment` 是这条的确定性回归。
 - **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--repeat 1..20] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。`--repeat N` 将整套用例跑 N 轮，原始报告放在 `run-N/`，汇总每例通过率、首次通过率、p50／p95 耗时、平均请求和 token；缺报告计失败，全部轮次通过才叫“稳定通过”。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 13 条，含四路真实并行）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
 
 ## 附：v2.4 复刻新增包（切片 26-40）
