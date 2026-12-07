@@ -79,4 +79,92 @@ public class ModelRequestAdmissionTest {
         assertFalse(ModelRequestAdmission.isRateLimit(new LlmException(LlmException.Type.OTHER, "500", true, 500, "", 0)));
         assertFalse(ModelRequestAdmission.isRateLimit(null));
     }
+
+    // ==================== W13：并发窗口（AIMD） ====================
+
+    @Test public void rateLimitHalvesTheConcurrencyWindowDownToOne() {
+        ModelRequestAdmission gate = ModelRequestAdmission.forEndpoint("http://admission-aimd-halve/v1");
+        gate.concurrencyLimit(8);
+        assertEquals(8, gate.window());
+        gate.noteRateLimited(0, 0, "429"); assertEquals(4, gate.window());
+        gate.noteRateLimited(0, 0, "529"); assertEquals(2, gate.window());
+        gate.noteRateLimited(0, 0, "429"); assertEquals(1, gate.window());
+        gate.noteRateLimited(0, 0, "429"); assertEquals("下限 1", 1, gate.window());
+    }
+
+    @Test public void windowGrowsByOneAfterFiveStraightSuccessesUpToTheLimit() throws Exception {
+        ModelRequestAdmission gate = ModelRequestAdmission.forEndpoint("http://admission-aimd-grow/v1");
+        gate.concurrencyLimit(4);
+        gate.noteRateLimited(0, 0, "429"); gate.noteRateLimited(0, 0, "429");
+        assertEquals(1, gate.window());
+        for (int i = 0; i < 4; i++) { assertTrue(gate.acquireSlot(0)); gate.releaseSlot(true); }
+        assertEquals("连续 4 次成功还不够", 1, gate.window());
+        assertTrue(gate.acquireSlot(0)); gate.releaseSlot(true);
+        assertEquals("第 5 次成功 +1", 2, gate.window());
+        for (int i = 0; i < 40; i++) { assertTrue(gate.acquireSlot(0)); gate.releaseSlot(true); }
+        assertEquals("最多恢复到配置上限", 4, gate.window());
+    }
+
+    @Test public void failureBreaksTheSuccessStreak() throws Exception {
+        ModelRequestAdmission gate = ModelRequestAdmission.forEndpoint("http://admission-aimd-streak/v1");
+        gate.concurrencyLimit(4);
+        gate.noteRateLimited(0, 0, "429"); gate.noteRateLimited(0, 0, "429");
+        for (int i = 0; i < 4; i++) { gate.acquireSlot(0); gate.releaseSlot(true); }
+        gate.acquireSlot(0); gate.releaseSlot(false);                       // 一次失败打断连续成功
+        gate.acquireSlot(0); gate.releaseSlot(true);
+        assertEquals("失败之后要重新数满 5 次", 1, gate.window());
+        for (int i = 0; i < 4; i++) { gate.acquireSlot(0); gate.releaseSlot(true); }
+        assertEquals(2, gate.window());
+    }
+
+    @Test public void slotsCapInFlightAndReleasingWakesAWaiter() throws Exception {
+        ModelRequestAdmission gate = ModelRequestAdmission.forEndpoint("http://admission-aimd-slots/v1");
+        gate.concurrencyLimit(2);
+        assertTrue(gate.acquireSlot(1000));
+        assertTrue(gate.acquireSlot(1000));
+        assertEquals(2, gate.inFlight());
+        assertFalse("窗口已满、等不到名额：返回 false，调用方照发", gate.acquireSlot(100));
+        FutureTask<Boolean> waiter = new FutureTask<Boolean>((Callable<Boolean>) () -> gate.acquireSlot(5000));
+        Thread queued = new Thread(waiter, "admission-slot-waiter");
+        queued.start();
+        Thread.sleep(200);
+        assertFalse("窗口还满着：排队的不该拿到名额", waiter.isDone());
+        gate.releaseSlot(true);
+        assertTrue("有人释放后排队者拿到名额", waiter.get(5, TimeUnit.SECONDS));
+        assertEquals(2, gate.inFlight());
+        gate.releaseSlot(true); gate.releaseSlot(true);
+        assertEquals(0, gate.inFlight());
+    }
+
+    @Test public void slotWaitIsCancellableAndLeavesNoSlotBehind() throws Exception {
+        final ModelRequestAdmission gate = ModelRequestAdmission.forEndpoint("http://admission-aimd-cancel/v1");
+        gate.concurrencyLimit(1);
+        assertTrue(gate.acquireSlot(5000));
+        FutureTask<LlmException> task = new FutureTask<LlmException>((Callable<LlmException>) () -> {
+            try { gate.acquireSlot(10000); return null; } catch (LlmException e) { return e; }
+        });
+        Thread waiter = new Thread(task, "admission-slot-cancel");
+        waiter.start();
+        Thread.sleep(100);
+        waiter.interrupt();
+        LlmException e = task.get(5, TimeUnit.SECONDS);
+        assertNotNull("被中断应抛 CANCELLED", e);
+        assertEquals(LlmRecovery.Category.CANCELLED, LlmRecovery.classify(e));
+        assertEquals("被取消的等待不占名额", 1, gate.inFlight());
+        gate.releaseSlot(true);
+        assertEquals(0, gate.inFlight());
+    }
+
+    @Test public void loweringTheLimitShrinksTheWindowButRaisingItDoesNotJumpBack() throws Exception {
+        ModelRequestAdmission gate = ModelRequestAdmission.forEndpoint("http://admission-aimd-limit/v1");
+        gate.concurrencyLimit(8);
+        gate.noteRateLimited(0, 0, "429");
+        assertEquals(4, gate.window());
+        gate.concurrencyLimit(2);
+        assertEquals("上限调低时窗口跟着收", 2, gate.window());
+        gate.concurrencyLimit(8);
+        assertEquals("上限调回去不自动放开：要靠连续成功恢复", 2, gate.window());
+        gate.concurrencyLimit(0);
+        assertEquals("上限夹到 1", 1, gate.window());
+    }
 }

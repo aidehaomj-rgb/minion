@@ -82,6 +82,7 @@ public final class ModelRequestAdmission {
 
     /** 某一路撞限流 / 过载：把端点关一会儿（Retry-After 与策略退避取大值，封顶 MAX_CLOSE_MS），其余路排队等 */
     public void noteRateLimited(long retryAfterMs, long policyDelayMs, String reason) {
+        shrink();   // W13：撞限流 / 过载的同时把并发窗口减半（下限 1）
         long close = Math.min(MAX_CLOSE_MS, Math.max(Math.max(retryAfterMs, policyDelayMs), 0));
         long until = System.currentTimeMillis() + close;
         long prior;
@@ -104,6 +105,85 @@ public final class ModelRequestAdmission {
     }
 
     public void noteSuccess() { /* 端点关闭时刻不回拨：到期自然开放；这里只留钩子，便于诊断扩展 */ }
+
+    // ==================== W13：并发窗口（AIMD） ====================
+
+    /** 连续多少次成功之后窗口 +1 */
+    static final int AIMD_SUCCESS_STREAK = 5;
+    /** 等在途名额的上限：等不到就照发，由各自的限流重试兜底（不让任何请求死在队伍里） */
+    static final long SLOT_WAIT_MS = 60 * 1000L;
+    private final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger successStreak = new java.util.concurrent.atomic.AtomicInteger();
+    private volatile int concurrencyLimit = 2;
+    /** ≤0 = 还没被限流缩过，按上限 */
+    private volatile int window;
+
+    /** 窗口上限（配置的并发子 Agent 数，夹 1..16）；调低时当前窗口跟着收 */
+    public void concurrencyLimit(int limit) {
+        int clamped = Math.max(1, Math.min(16, limit));
+        concurrencyLimit = clamped;
+        if (window > clamped) window = clamped;
+    }
+
+    /** 当前允许同时在途的子 Agent 请求数 */
+    public int window() { int w = window; return w > 0 ? w : concurrencyLimit; }
+    public int inFlight() { return inFlight.get(); }
+
+    /**
+     * 子 Agent 发请求前拿一个在途名额：窗口已满时排队（封顶 maxWaitMs），有人释放就接着上。
+     * @return false = 等不到名额（调用方照发）；等待期间被中断则抛 CANCELLED
+     */
+    public boolean acquireSlot(long maxWaitMs) throws LlmException {
+        long deadline = System.currentTimeMillis() + Math.max(0, maxWaitMs);
+        while (true) {
+            int used = inFlight.get();
+            if (used < window() && inFlight.compareAndSet(used, used + 1)) return true;
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                DiagnosticLog.warn("admission", "端点 " + endpoint + " 并发窗口 " + window() + " 已满，等待 " + maxWaitMs + " 毫秒仍无名额，本次照发");
+                return false;
+            }
+            try {
+                synchronized (this) {
+                    if (inFlight.get() < window()) continue;
+                    wait(Math.max(1, Math.min(50L, remaining)));
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new com.minion.core.llm.LlmRecovery.Failure(com.minion.core.llm.LlmRecovery.Category.CANCELLED,
+                        LlmException.Type.NETWORK, "等待端点并发名额时被中断", false, 0, null);
+            }
+        }
+    }
+
+    /** 请求结束归还名额；成功的一次计入恢复窗口的连续成功数（撞限流的那次走 {@link #noteRateLimited}，窗口减半），
+     *  其它失败打断连续成功数 */
+    public void releaseSlot(boolean succeeded) {
+        int used;
+        do { used = inFlight.get(); } while (used > 0 && !inFlight.compareAndSet(used, used - 1));
+        if (succeeded) noteRequestSuccess(); else successStreak.set(0);
+        synchronized (this) { notifyAll(); }
+    }
+
+    private void noteRequestSuccess() {
+        if (successStreak.incrementAndGet() < AIMD_SUCCESS_STREAK) return;
+        successStreak.set(0);
+        int limit = concurrencyLimit, w = window();
+        if (w < limit) {
+            window = w + 1;
+            DiagnosticLog.info("admission", "端点 " + endpoint + " 连续 " + AIMD_SUCCESS_STREAK + " 次请求成功，并发窗口恢复到 " + window);
+        }
+    }
+
+    /** 撞限流 / 过载：窗口减半，下限 1，连续成功数清零 */
+    private void shrink() {
+        successStreak.set(0);
+        int next = Math.max(1, window() / 2);
+        if (next < window()) {
+            window = next;
+            DiagnosticLog.warn("admission", "端点 " + endpoint + " 并发窗口减半到 " + window);
+        }
+    }
 
     /** 一行状态（child_status / 诊断用） */
     public String statusText() {

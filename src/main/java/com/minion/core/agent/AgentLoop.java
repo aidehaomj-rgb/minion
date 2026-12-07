@@ -4349,6 +4349,8 @@ public class AgentLoop {
             if(admission==null)admission=ModelRequestAdmission.forEndpoint(session.runtimeModelConfig==null?null:session.runtimeModelConfig.url);
             gate=admission;
         }
+        // W13：并发窗口的上限就是配置的并发子 Agent 数（agent.childConcurrency，运行期 child_capacity 覆盖）
+        gate.concurrencyLimit(childConcurrency);
         return gate;
     }
 

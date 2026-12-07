@@ -908,20 +908,27 @@ public class SubAgentLoop {
         lastWireRequest=bounded;lastWireHistory=context.prepareForRequest(messages,childControls);
         lastSchemaTokens=com.minion.core.context.ContextBudget.estimate(java.util.Collections.<Message>emptyList(),schemas).schema;
         context.requestOverhead(bounded,lastWireHistory,lastSchemaTokens);
+        final ModelRequestAdmission admission = this.admission;   // 整个方法里用同一份（字段是 volatile）
         if (admission != null && !admission.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS))
             throw new com.minion.core.llm.LlmRecovery.Failure(
                     com.minion.core.llm.LlmRecovery.Category.RATE_LIMIT,
                     LlmException.Type.RATE_LIMIT,
                     "等待端点限流准入超时；子Agent本轮不发送请求", true, 429, null);
+        // W13：并发窗口（AIMD）——同端点同时在途的子 Agent 请求有上限，撞 429/529 时减半、连续成功再恢复
+        final boolean slot = admission != null && admission.acquireSlot(ModelRequestAdmission.SLOT_WAIT_MS);
+        boolean completed = false;
         runBudget.beginRequest();
         try {
             if (forAction) llm.streamChatForAction(bounded, schemas, handler);
             else if (withoutThinking) llm.streamChatWithoutThinking(bounded, schemas, handler);
             else llm.streamChat(bounded, schemas, handler);
+            completed = true;
         } catch (LlmException rateLimited) {
             if (admission != null && ModelRequestAdmission.isRateLimit(rateLimited))
                 admission.noteRateLimited(rateLimited.retryAfterMs, retryPolicy.delayMs(1), rateLimited.httpCode > 0 ? String.valueOf(rateLimited.httpCode) : "overloaded");
             throw rateLimited;
+        } finally {
+            if (slot) admission.releaseSlot(completed);   // 名额一定归还：成功、失败、被中断都走这里
         }
     }
 
