@@ -6,6 +6,17 @@ public class ToolResult {
     /** The tool rejected the request before any user-visible operation began. */
     public final boolean noSideEffect;
     public java.util.List<com.minion.core.llm.ImagePart> images;
+    /** 工具自己报告的成果文件（2026-12-07 W7：脚本工具的 JSON 回执）。路径可以相对工作区当前目录；
+     *  登记为成果时再核验文件存在与路径白名单（GeneratedArtifactCollector），这里只负责带到。 */
+    public java.util.List<Artifact> artifacts;
+
+    /** 一个成果文件：path + 给人看的标题（可空） */
+    public static final class Artifact {
+        public final String path;
+        public final String title;
+        public Artifact(String path, String title) { this.path = path; this.title = title; }
+        @Override public String toString() { return title == null || title.trim().isEmpty() ? path : title + " (" + path + ")"; }
+    }
 
     public static ToolResult image(String output, com.minion.core.llm.ImagePart image) {
         ToolResult r = success(output);

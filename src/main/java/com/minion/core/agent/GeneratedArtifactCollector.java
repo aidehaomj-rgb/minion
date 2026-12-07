@@ -76,6 +76,12 @@ final class GeneratedArtifactCollector {
             extended(found, output, cwd, taskId, revision, tool);
             fallbackScan(found, output, cwd, taskId, revision, tool);
         }
+        // 工具自己带来的成果文件（2026-12-07 W7：脚本工具的 JSON 回执）：同样只认白名单内、盘上真实存在的普通文件
+        if (result.artifacts != null)
+            for (ToolResult.Artifact artifact : result.artifacts) {
+                if (found.size() >= MAX_ARTIFACTS) break;
+                add(found, artifact.path, artifact.title, cwd, GeneratedArtifact.DELIVERABLE, taskId, revision, tool);
+            }
         return new ArrayList<GeneratedArtifact>(found.values());
     }
 

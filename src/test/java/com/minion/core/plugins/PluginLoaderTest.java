@@ -346,4 +346,69 @@ public class PluginLoaderTest {
         assertTrue(runtime.unsupportedCapabilities.get(0), runtime.unsupportedCapabilities.get(0).contains("lsp:java"));
         assertTrue(runtime.unsupportedCapabilities.get(1), runtime.unsupportedCapabilities.get(1).contains("statusLine"));
     }
+
+    private static String tool(String name, String entry) {
+        return "{\"name\":\"" + name + "\",\"description\":\"d\",\"runtime\":\"cmd\",\"entry\":\"" + entry + "\","
+                + "\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
+    }
+
+    /** W7：包根 tools/ 与技能目录 tools/ 里的脚本工具声明同样走信任复核；坏声明只跳过自己；一个插件最多 16 个 */
+    @Test public void scriptToolsAreReviewedLikeOtherExecutables() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        Path plugin = tmp.newFolder("market").toPath().resolve("demo");
+        JsonObject manifest = new JsonObject();
+        manifest.addProperty("name", "demo");
+        manifest.addProperty("version", "1.0.0");
+        manifest.addProperty("description", "loader");
+        write(plugin.resolve(".minion-plugin/plugin.json"), manifest.toString());
+        write(plugin.resolve("scripts/stamp.cmd"), "@echo off\r\n");
+        write(plugin.resolve("tools/stamp.json"), tool("stamp", "scripts/stamp.cmd"));
+        write(plugin.resolve("skills/doc/SKILL.md"), "---\nname: doc\ndescription: 文档\n---\n正文\n");
+        write(plugin.resolve("skills/doc/scripts/count.cmd"), "@echo off\r\n");
+        write(plugin.resolve("skills/doc/tools/count.json"), tool("count", "scripts/count.cmd"));
+        write(plugin.resolve("tools/bad.json"), "{");
+        PluginInstaller installer = installed(plugin, jar);
+        ProjectTrustStore store = ProjectTrustStore.load(jar);
+
+        PluginLoader.Runtime held = new PluginLoader(installer, store).loadEnabled();
+        assertTrue("没批准的脚本工具不进 Runtime.tools", held.tools.isEmpty());
+        List<PluginLoader.Approval> pendingTools = new ArrayList<PluginLoader.Approval>();
+        for (PluginLoader.Approval a : held.pendingApprovalsOf("demo"))
+            if (PluginLoader.Approval.KIND_TOOL.equals(a.kind)) pendingTools.add(a);
+        assertEquals("包根的与技能目录里的都算这个插件的", 2, pendingTools.size());
+        assertTrue(held.pendingTrust.get(0), held.pendingTrust.get(0).contains("脚本工具 plugin_demo_stamp 未获批准"));
+        assertTrue(held.pendingTrust.get(0), held.pendingTrust.get(0).contains("运行时: cmd；脚本: scripts/stamp.cmd"));
+        assertEquals(held.loadIssues.toString(), 1, held.loadIssues.size());
+        assertTrue(held.loadIssues.get(0), held.loadIssues.get(0).contains("tools/bad.json 已跳过"));
+
+        for (PluginLoader.Approval a : pendingTools) store.approve(a.spec);
+        PluginLoader.Runtime approved = new PluginLoader(installer, store).loadEnabled();
+        assertEquals(2, approved.tools.size());
+        assertEquals("包根 tools/ 在前，技能目录 tools/ 在后", "plugin_demo_stamp", approved.tools.get(0).toolName);
+        assertEquals("plugin_demo_count", approved.tools.get(1).toolName);
+        assertEquals("demo", approved.tools.get(1).ownerKey());
+        assertEquals("plugin:demo:tool:count", approved.tools.get(1).trustId());
+        assertTrue(approved.pendingTrust.toString(), approved.pendingTrust.isEmpty());
+
+        // 一个插件最多 16 个：多出来的不装载并说明（新脚本放在另一个目录，不动已批准工具的脚本目录）
+        Path cache = cacheDir(installer);
+        for (int i = 0; i < 20; i++) {
+            write(cache.resolve("more/t" + i + ".cmd"), "@echo off\r\n");
+            write(cache.resolve("tools/t" + i + ".json"), tool("t" + i, "more/t" + i + ".cmd"));
+        }
+        PluginLoader.Runtime capped = new PluginLoader(installer, store).loadEnabled();
+        // 排在第 17 位之后的（t15..t19 与技能里的 count）不装载并说明；没批准的本来就不进 tools，所以只剩 stamp
+        List<String> live = new ArrayList<String>();
+        for (ScriptToolDeclaration d : capped.tools) live.add(d.toolName);
+        assertEquals(Arrays.asList("plugin_demo_stamp"), live);
+        int over = 0;
+        boolean countCapped = false;
+        for (String issue : capped.loadIssues)
+            if (issue.contains("最多声明 16 个脚本工具")) {
+                over++;
+                if (issue.contains("plugin_demo_count")) countCapped = true;
+            }
+        assertEquals(6, over);
+        assertTrue("已批准的 count 排到上限之外也不装载", countCapped);
+    }
 }

@@ -500,7 +500,8 @@ public class CommandDispatcher {
                 + "/secrets         列出已配置密钥名称\n"
                 + "/mcp [list]      查看 MCP 服务器与连接状态\n"
                 + "/plugin [list|health|install|enable|disable|rollback|approve|market ...]  插件管理"
-                + "（/plugins 同 /plugin list；/plugin approve <名> 批准插件的 Hook / MCP；插件命令写作 /<插件>:<命令>）\n"
+                + "（/plugins 同 /plugin list；/plugin approve <名> 批准插件的 Hook / MCP / 脚本工具，技能目录里的脚本工具写作 skill:<技能名>；"
+                + "插件命令写作 /<插件>:<命令>）\n"
                 + "/capabilities    显示本机 Agent 能力与使用入口\n"
                 + "/tokens          显示 token 用量统计";
     }

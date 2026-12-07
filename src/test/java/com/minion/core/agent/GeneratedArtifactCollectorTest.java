@@ -240,6 +240,24 @@ public class GeneratedArtifactCollectorTest {
         assertTrue(collect(c, root, "Bash", "{}", ToolResult.error("report.docx 已生成")).isEmpty());
     }
 
+    /** 2026-12-07 W7：脚本工具用 ToolResult.artifacts 自带成果文件（JSON 回执里的 artifacts）。口径不变——
+     *  只认白名单内、盘上真实存在的普通文件；标题用回执里给的；越界的、不存在的、目录都不登记；失败的结果零登记 */
+    @Test public void toolReportedArtifactsAreCollectedUnderTheSameRules() throws Exception {
+        Path root = temp.newFolder("root").toPath(), outside = temp.newFolder("outside").toPath();
+        Path report = file(root, "报告.docx"); Path out = file(outside, "no.docx");
+        GeneratedArtifactCollector c = collector(root);
+        ToolResult r = ToolResult.success("排版完成");
+        r.artifacts = Arrays.asList(new ToolResult.Artifact("报告.docx", "公文"), new ToolResult.Artifact(out.toString(), "越界"),
+                new ToolResult.Artifact("missing.docx", ""), new ToolResult.Artifact(outside.toString(), "目录"));
+        List<GeneratedArtifact> a = collect(c, root, "plugin_demo_doc_check", "{}", r);
+        assertEquals(1, a.size()); assertEquals(report.toRealPath().toString(), a.get(0).path);
+        assertEquals("公文", a.get(0).title); assertEquals(GeneratedArtifact.DELIVERABLE, a.get(0).kind);
+        assertEquals("plugin_demo_doc_check", a.get(0).sourceTool);
+        ToolResult failed = ToolResult.error("排版失败");
+        failed.artifacts = Arrays.asList(new ToolResult.Artifact("报告.docx", ""));
+        assertTrue(collect(c, root, "plugin_demo_doc_check", "{}", failed).isEmpty());
+    }
+
     /** F6 诊断：accept/drop 落 artifact-collect 标签（未初始化时安全 no-op，不影响上方用例） */
     @Test public void diagnosticsCaptureAcceptAndDrop() throws Exception {
         Path logDir = temp.newFolder("log").toPath();

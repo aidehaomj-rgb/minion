@@ -37,4 +37,8 @@ public interface Tool {
 
     /** 单次结果字符上限（超限由既有截断层处理） */
     default int maxResultSizeChars() { return 30000; }
+
+    /** 确认卡上说明这次调用要做什么的一句话；null = 用默认写法（命令 / path / 工具名）。
+     *  没有命令参数的动态工具（脚本工具等）用它把「哪个包的哪个脚本」说清楚。 */
+    default String riskDetail(JsonObject args) { return null; }
 }

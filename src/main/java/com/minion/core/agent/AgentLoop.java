@@ -4584,6 +4584,20 @@ public class AgentLoop {
         pendingControlNotices.add(Message.taskControl(hint.toString()));
         DiagnosticLog.info("skills", "路径激活 " + newly.size() + " 个: " + touched);
     }
+    /** §2.1 工具输入校验（权限门禁之前；2026-12-07 W7 起才真正有调用方，此前 validateInput 没人调）：
+     *  通过返回 null，不通过返回一条没有副作用的失败结果。校验器自己抛异常也按不通过处理。 */
+    private static ToolResult invalidInput(Tool tool, JsonObject args) {
+        com.minion.core.tools.ValidationResult validation;
+        try {
+            validation = tool.validateInput(args);
+        } catch (RuntimeException broken) {
+            validation = com.minion.core.tools.ValidationResult.invalid(
+                    broken.getClass().getSimpleName() + ": " + broken.getMessage());
+        }
+        return validation == null || validation.ok ? null
+                : ToolResult.errorWithoutSideEffects(tool.name() + " 参数无效: " + validation.message);
+    }
+
     private ToolResult runOneTool(ToolCall call,ToolOwner owner) throws Exception {
         AgentRunBudget budget=runBudget;
         return ConfirmGate.withUserWaitListener(started->budget.userWait(started),
@@ -4626,6 +4640,12 @@ public class AgentLoop {
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
                 return result;
             }
+            // §2.1 输入校验在权限门禁之前：参数不合声明的调用直接拒绝，不弹确认卡
+            ToolResult invalidInput = invalidInput(tool, args);
+            if (invalidInput != null) {
+                DiagnosticLog.tool(call.name, elapsedMs(started), false, invalidInput.output);
+                return invalidInput;
+            }
             String externalKey=ExternalOpenPolicy.keyFor(call.name,args);
             boolean externalReserved=false;
             if(externalKey!=null){
@@ -4648,7 +4668,17 @@ public class AgentLoop {
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
                 return result;
             }
-            if (ccPre.updatedInput != null) args = ccPre.updatedInput;
+            if (ccPre.updatedInput != null) {
+                args = ccPre.updatedInput;
+                // Hook 改写过的参数同样要先过输入校验
+                ToolResult rewrittenInvalid = invalidInput(tool, args);
+                if (rewrittenInvalid != null) {
+                    ToolResult result = ToolResult.errorWithoutSideEffects("Hook 改写后的参数未通过校验，本次未执行: "
+                            + rewrittenInvalid.output);
+                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
+                    return result;
+                }
+            }
             // 路线图 T16 GATE：待澄清期间，有副作用的工具在权限门禁之前返回可操作的错误
             if (intentGate.blocks(call.name, args)) {
                 if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}

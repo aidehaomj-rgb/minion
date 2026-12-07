@@ -281,7 +281,7 @@ com.minion
 
 ## 内网效能升级 Phase 1（2026-12-07）
 
-开发文档同上。W6 没有新增配置键：信任复核的开关就是既有的 `trust.store.v2`。
+开发文档同上。W6 没有新增配置键：信任复核的开关就是既有的 `trust.store.v2`。W7 新增一个键：`plugins.scriptTools.readOnlySkipConfirm`（默认 false）。
 
 ### W6 外部包插件的贡献点
 
@@ -297,6 +297,22 @@ com.minion
 - **生效时机**：技能与子代理定义进的是会话级快照（新会话生效，已开着的会话不变）；命令、hook、托管 MCP 重载后立即对所有会话生效。停用 / 卸载 / 撤销批准后，托管 MCP 的子进程随即退出。
 - 回归：`PluginContributionsIntegrationTest`（真实 `SessionManager` + 伪 MCP 服务器，从「未批准 → 批准 → 撤销 → 再批准 → 停用」走完整条链）、`PluginLoaderTest`、`HookSystemPluginTest`、`McpManagerManagedTest`、`SubAgentDefinitionDispatchTest`、`ProjectTrustStoreTest`。代码与离线单测通过，待内网实机验收。
 
+### W7 声明式脚本工具
+
+- **声明**：包目录里的 `tools/<名>.json`。包是已启用的插件（包根的 `tools/` 与它每个技能目录下的 `tools/` 都算，归属仍是插件）或项目 / 内置的技能目录。内网团队不改 Java、不重打 fat jar 就能加工具：写一个脚本、配一份 JSON Schema。字段：`name`（字母开头，只含字母 / 数字 / 下划线，不超过 40 个字符）、`description`（给模型看的用途说明）、`runtime`（`python` / `cmd` / `powershell` / `bash`）、`entry`（入口脚本，相对包目录，须在包目录内、各级都不是符号链接、扩展名与运行时匹配）、`parameters`（JSON Schema，`type: object` 且带 `properties`）、`readOnly`（默认 false）、`highRisk`（默认 false）、`timeoutSeconds`（1..600，默认 60）。一个包最多声明 16 个；单条不合规矩只跳过它自己并记入 `loadIssues`，同包的技能、Hook、别的工具照常。
+- **模型看到的工具名**：`plugin_<插件>_<名>` / `skill_<技能>_<名>`（插件 / 技能名里不是 ASCII 字母数字下划线的字符换成 `_`），不超过 64 个字符；与内置 / MCP 工具重名时不覆盖、记日志。
+- **调用协议**（`ScriptToolRunner`）：校验后的参数写进一个临时 UTF-8 JSON 文件，路径经环境变量 `MINION_INPUT_JSON` 和第 1 个命令行参数交给脚本（Win7 的 GBK 命令行放不下也不该放中文和长参数）；另给只读上下文 `MINION_ENTRY`（入口脚本）、`MINION_PLUGIN_DIR`（包目录）、`MINION_WORKSPACE`（工作区根）。工作目录是工作区当前目录。标准输出可以是纯文本，也可以是一个约定 JSON 回执 `{"ok":true,"output":"..","error":"..","artifacts":["路径", {"path":"..","title":".."}]}`。python 用 `-X utf8 -u` 起（解释器沿用 `python.path` 的解析与环境）；bash 走 Git Bash；powershell 走 `-NoProfile -NonInteractive -ExecutionPolicy Bypass` 加一段固定的包装命令（输出统一 UTF-8；`.ps1` 要带 UTF-8 BOM，否则 Win7 的 PowerShell 2.0 会把中文读坏）；cmd 入口是 `.exe` 就直接起，`.cmd` / `.bat` 经一层固定的 ASCII 包装脚本 `cmd /d /c` 调用——路径只经环境变量传，带空格、中文的路径不会被 cmd 的引号规则拆碎（批处理文件本身保持 ASCII）。输出编码：开头 8KiB 按严格 UTF-8 解得通就是 UTF-8，否则按 GBK 解。
+- **闸门一：装载与批准**。声明进 `PluginLoader.Runtime.tools`（`Approval.KIND_TOOL`），指纹口径与 hook / MCP 相同——运行时、脚本路径、脚本内容**连同脚本所在目录（含子目录）下的其余文件**（`__pycache__` / `.pyc` 不算，上限 64 个文件；入口就在包根上时只算它自己）。改说明、改参数 schema 不用重新批准；换脚本、改脚本内容、插件升级换了缓存目录都要。执行前每次重新枚举脚本目录（`spec()` 现算，不在解析时定死）：批准之后目录里多出一个模块、脚本被改过、或批准被撤销 → 不起进程，提示 `/plugin approve <名>` 重新批准；脚本目录里出现符号链接 → 这份声明不认。
+- **闸门二：参数**。按声明的 schema 校验（必填、`type`、`enum`；写了 `additionalProperties: false` 才拒绝未声明的参数），在权限确认**之前**执行（`AgentLoop.invalidInput`）——参数不对的调用不弹确认卡；PreToolUse hook 改过参数后再校验一次。`Tool.validateInput` 这个接口此前没有调用方，现在调度侧对所有工具都调（现有工具都没覆写，行为不变）。
+- **闸门三：确认**。`ScriptPluginTool.isHighRisk` 默认恒为 true：每次调用都要用户确认，确认卡上写明是哪个包的哪个脚本。只有「声明了 `readOnly: true` + 确实经过批准（复核没关、指纹仍然对得上）+ 配置 `plugins.scriptTools.readOnlySkipConfirm=true`（默认 false）」才免确认；声明了 `highRisk: true` 的永远确认。确认之后仍可以用权限规则（「总是允许」）放行，口径与 MCP 工具相同。
+- **闸门四：资源锁**。工具不自述只读（`isReadOnly` 恒 false）：脚本什么都能碰，调度侧按「未知代码」给它工作区写锁，计划 / 只读回合里不执行。
+- **进程治理**：子进程 `ProcessCleanup.track` 挂进 Windows Job；超过 `timeoutSeconds` 整棵树强杀；脚本正常退出后关掉它的 Job，留在后台的子孙进程一并结束（要长跑走后台任务，不要在脚本工具里起）。stdout 走 `TruncatedOutput`（内存头尾 + 超限落盘），stderr 内存截断到 16000 字符。这不是 OS 沙箱：脚本以当前用户的全部权限运行，靠的是批准前的信任复核与每次调用的确认。
+- **批准落在哪**：插件脚本工具随插件批准（`/plugin approve <插件名>`，信任库编号 `plugin:<插件>:tool:<名>`）；技能目录里的写作 `/plugin approve skill:<技能名>`（编号 `skill:<技能>:tool:<名>`，`/plugin revoke skill:<技能名>` 撤销）。批准一律落 jar 目录的用户级信任库，不落项目目录——仓库里带一份 `trust.json` 不能预先批准代码。没批准的不注册；技能是会话级快照，所以建会话时装一次，批准之后补进所有已打开的会话、撤销之后从所有会话摘掉（`syncScriptTools` / `registerSkillToolsToAllSessions` / `removeSkillToolsFromAllSessions`）。建会话时有没批准的，系统行提示怎么批准；信任复核关掉（`trust.store.v2=false`）时照常注册，但系统行同样明示「没有经过信任复核」（每次调用仍要确认）；`/plugin list` 列出当前空间技能目录里的脚本工具和批准状态。
+- **成果文件**：回执里的 `artifacts` 进 `ToolResult.artifacts`，由 `GeneratedArtifactCollector` 按与别的工具报告的路径相同的规则收集。
+- **与开发文档的差异**：§7.2 没有列 `plugins.scriptTools.readOnlySkipConfirm` 这个键（新增，默认 false；回退 = 配置里删掉这一行）；技能的脚本工具没有单独做成一个 `SkillScriptTool` 工具，而是技能目录下的 `tools/<名>.json`，走与插件同一条批准链。
+- **已知限制 / 待实机**：开发机上是 Python 3.14 跑的测试，内网目标是 3.7.6（测试脚本避开了 3.8+ 的语法）；`HeadlessRunner` 还不装载插件（W8）；cmd 脚本里的中文输出按 GBK 解，脚本文件本身保持 ASCII。
+- 回归：`ScriptPluginToolTest`（四种运行时实跑、篡改后拒绝执行、超时杀整棵树、后台子孙进程回收、编码探测、坏声明跳过）、`ScriptToolSessionIntegrationTest`（真实 `SessionManager`：未批准不注册 → 批准 → 已打开和新建的会话里都有 → 参数校验先于确认 → 撤销后各会话摘掉 → 技能前缀）、`PluginLoaderTest.scriptToolsAreReviewedLikeOtherExecutables`、`GeneratedArtifactCollectorTest`。代码与离线单测通过，待内网实机验收。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```
@@ -304,6 +320,7 @@ core/
 ├── security/              §10.9 持续信任：TrustedExecutable（指纹值对象）、ProjectTrustStore（trust.json 持久+损坏 fail-closed）、TrustGate（子进程启动前复核）
 │   └── permission/        PermissionEngine/RuleStore/PermissionContext（13 步裁决）+ RuleWriter（§10.3 作用域落盘）
 ├── plugins/               §7.2 离线插件：PluginManifest/PluginMarketplace（本地市场）/PluginInstaller（版本缓存+回退）/PluginLoader（装载+信任门控）
+│   └── ScriptTool*        2026-12-07 W7 声明式脚本工具：ScriptToolDeclaration（tools/<名>.json 解析+指纹）/ScriptToolRunner（调用协议+进程治理）/ScriptPluginTool（工具层闸门）
 ├── notify/                §10.8 通知：Notifier（Notification hook 先行→tray/sound/disabled）
 ├── cli/                   §11.1/§12.2：MinionCli/HeadlessRunner/StreamJsonProtocol + SdkFrameIo/SdkDuplex/SdkHostBridge（双向 NDJSON）/SdkControlHandlers（二期十请求）；--config 临时覆盖、请求级观测事件见「Win7 内网适配」
 ├── eval/                  EvalCli（--run 跑真实模型 / --probe 能力探测 / --baseline 基线对比）、EvalRepeat（多轮稳定性汇总）、EvalCase/EvalTrace/EvalEngine；套件在仓库 evals/

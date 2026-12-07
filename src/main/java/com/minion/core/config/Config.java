@@ -222,6 +222,15 @@ public class Config {
     public boolean trustStoreEnabled() { return Boolean.parseBoolean(get("trust.store.v2", "true")); }
 
     /**
+     * 2026-12-07 内网效能升级 W7：声明了 readOnly=true 且批准仍然有效的脚本工具（插件 / 技能目录 tools/ 下的声明）
+     * 每次调用是否免确认。默认 false = 每次调用都确认；脚本以当前用户全部权限运行，本机没有 OS 沙箱，
+     * 免确认只认「声明只读 + 批准有效 + 这里打开」，声明 highRisk=true 的永远确认。
+     */
+    public boolean pluginsScriptToolsReadOnlySkipConfirm() {
+        return Boolean.parseBoolean(get("plugins.scriptTools.readOnlySkipConfirm", "false"));
+    }
+
+    /**
      * v2.4 §4.7 CC 语义 Hook 系统（hooks.enabled 默认 false=legacy 不启用；replica-offline 开启）。
      * 启用后仍需会话内批准 cc-hooks.json 快照；hooks.disableAll 为应急总闸（true 时强制关）。
      */

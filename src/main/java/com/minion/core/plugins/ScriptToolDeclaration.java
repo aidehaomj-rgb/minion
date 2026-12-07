@@ -1,0 +1,358 @@
+package com.minion.core.plugins;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.minion.core.security.TrustedExecutable;
+import com.minion.core.tools.ValidationResult;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * 声明式脚本工具的一条声明（2026-12-07 内网效能升级 W7）：包目录里的 {@code tools/<名>.json}。
+ * 包是插件（包根的 tools 目录与它每个技能目录下的 tools 目录都算）或技能目录。内网团队不改 Java、不重打 fat jar 就能加工具：
+ * 写一个脚本、配一份 JSON Schema，模型按 schema 传参，参数写进临时 UTF-8 文件交给脚本。
+ *
+ * <p>声明里只有「可执行」的部分进信任指纹：运行时、脚本路径、脚本内容（连同脚本所在目录下的其余文件）。
+ * 改说明、改参数 schema 不用重新批准；换脚本、改脚本内容、插件升级换了缓存目录都要。
+ * 指纹里的路径是绝对路径，所以同一个包换地方放也算变化。
+ */
+public final class ScriptToolDeclaration {
+    /** 一个包里最多声明几个脚本工具 */
+    public static final int MAX_PER_PACKAGE = 16;
+    public static final int DEFAULT_TIMEOUT_SECONDS = 60;
+    public static final int MAX_TIMEOUT_SECONDS = 600;
+    public static final String KIND_PLUGIN = "plugin";
+    public static final String KIND_SKILL = "skill";
+    /** 技能的脚本工具在批准命令里的写法：/plugin approve skill:&lt;技能名&gt; */
+    public static final String SKILL_KEY_PREFIX = "skill:";
+    /** 进指纹的文件数上限（入口脚本 + 脚本目录下的其余文件） */
+    static final int MAX_FINGERPRINT_FILES = 64;
+
+    private static final int MAX_NAME = 40, MAX_TOOL_NAME = 64, MAX_DESCRIPTION = 1024, MAX_DECLARATION_BYTES = 65536;
+    /** 运行时白名单 → 入口脚本允许的扩展名 */
+    private static final Map<String, String[]> EXTENSIONS = new LinkedHashMap<String, String[]>();
+    static {
+        EXTENSIONS.put("python", new String[]{".py"});
+        EXTENSIONS.put("cmd", new String[]{".cmd", ".bat", ".exe"});
+        EXTENSIONS.put("powershell", new String[]{".ps1"});
+        EXTENSIONS.put("bash", new String[]{".sh"});
+    }
+
+    public final String kind;
+    /** 插件名，或技能名 */
+    public final String owner;
+    /** 声明里的 name */
+    public final String name;
+    /** 模型看到的工具名：plugin_&lt;插件&gt;_&lt;名&gt; / skill_&lt;技能&gt;_&lt;名&gt; */
+    public final String toolName;
+    public final String description;
+    public final boolean readOnly;
+    /** 声明里写了 highRisk=true：即使只读且已批准，每次调用仍然确认 */
+    public final boolean alwaysConfirm;
+    public final int timeoutSeconds;
+    public final String runtime;
+    /** 入口脚本的绝对路径（已核验在包目录内、不是符号链接） */
+    public final Path entry;
+    /** 包目录的绝对路径 */
+    public final Path dir;
+    /** 入口脚本相对包目录的写法（正斜杠） */
+    public final String entryRelative;
+    /** JSON Schema（type: object，带 properties），原样给模型 */
+    public final JsonObject parameters;
+    private final List<String> required;
+    private final String scope;
+    private final String trustId;
+
+    private ScriptToolDeclaration(String kind, String owner, String name, String toolName, String description,
+            boolean readOnly, boolean alwaysConfirm, int timeoutSeconds, String runtime, Path entry, Path dir,
+            String entryRelative, JsonObject parameters, List<String> required, String scope, String trustId) {
+        this.kind = kind;
+        this.owner = owner;
+        this.name = name;
+        this.toolName = toolName;
+        this.description = description;
+        this.readOnly = readOnly;
+        this.alwaysConfirm = alwaysConfirm;
+        this.timeoutSeconds = timeoutSeconds;
+        this.runtime = runtime;
+        this.entry = entry;
+        this.dir = dir;
+        this.entryRelative = entryRelative;
+        this.parameters = parameters;
+        this.required = Collections.unmodifiableList(new ArrayList<String>(required));
+        this.scope = scope;
+        this.trustId = trustId;
+    }
+
+    /** 批准命令里怎么写它：插件就是插件名；技能的脚本工具写作 skill:&lt;技能名&gt; */
+    public String ownerKey() { return KIND_SKILL.equals(kind) ? SKILL_KEY_PREFIX + owner : owner; }
+
+    /** 信任库里的编号：plugin:&lt;插件&gt;:tool:&lt;名&gt; / skill:&lt;技能&gt;:tool:&lt;名&gt;（撤销时按前缀清） */
+    public String trustId() { return trustId; }
+
+    /** 给清单用的一句话：运行时 + 脚本 */
+    public String summary() { return runtime + " " + entryRelative; }
+
+    /**
+     * 信任规格。每次调用都重新枚举脚本目录：批准之后目录里多出来一个公共模块，等于换了可能要执行的代码，
+     * 旧批准不作数（文件清单不能在解析声明时定死）。目录里出现符号链接、或文件多到数不过来时返回 null = 无法核对。
+     */
+    public TrustedExecutable spec() {
+        List<Path> files;
+        try {
+            files = fingerprintFiles(dir, entry);
+        } catch (IOException undigestible) {
+            return null;
+        }
+        return TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, trustId, scope, runtime + " " + entryRelative,
+                Collections.singletonList(toolName), Collections.<String, String>emptyMap(), dir.toString(), files);
+    }
+
+    /**
+     * 解析并校验一条声明。任何不合规矩的地方都抛 IOException（消息里带「已跳过」），由装载方记为问题后跳过这一条。
+     *
+     * @param scope 信任作用域（入指纹）
+     */
+    public static ScriptToolDeclaration parse(Path file, Path packageDir, String kind, String owner, String scope)
+            throws IOException {
+        String where = (KIND_SKILL.equals(kind) ? "技能 " : "插件 ") + owner + " 的脚本工具 "
+                + packageDir.toAbsolutePath().normalize().relativize(file.toAbsolutePath().normalize())
+                        .toString().replace('\\', '/') + " 已跳过：";
+        if (Files.size(file) > MAX_DECLARATION_BYTES) throw new IOException(where + "声明文件超过 64KiB");
+        JsonElement parsed;
+        try {
+            parsed = JsonParser.parseString(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+        } catch (RuntimeException notJson) {
+            throw new IOException(where + "不是合法的 JSON");
+        }
+        if (!parsed.isJsonObject()) throw new IOException(where + "最外层须是 JSON 对象");
+        JsonObject o = parsed.getAsJsonObject();
+        String name = string(o, "name");
+        if (name == null || !name.matches("[A-Za-z][A-Za-z0-9_]{0," + (MAX_NAME - 1) + "}"))
+            throw new IOException(where + "name 须以字母开头，只含字母、数字、下划线，不超过 " + MAX_NAME + " 个字符");
+        String description = string(o, "description");
+        if (description == null || description.trim().isEmpty())
+            throw new IOException(where + "缺少 description（给模型看的用途说明）");
+        if (description.length() > MAX_DESCRIPTION)
+            throw new IOException(where + "description 超过 " + MAX_DESCRIPTION + " 个字符");
+        String toolName = (KIND_SKILL.equals(kind) ? "skill_" : "plugin_") + segment(owner) + "_" + name;
+        if (toolName.length() > MAX_TOOL_NAME)
+            throw new IOException(where + "工具名 " + toolName + " 超过 " + MAX_TOOL_NAME + " 个字符");
+        boolean readOnly = bool(o, "readOnly", false), alwaysConfirm = bool(o, "highRisk", false);
+        JsonElement timeout = o.get("timeoutSeconds");
+        int timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
+        if (timeout != null && !timeout.isJsonNull()) {
+            if (!timeout.isJsonPrimitive() || !timeout.getAsJsonPrimitive().isNumber()
+                    || timeout.getAsDouble() != Math.rint(timeout.getAsDouble())
+                    || timeout.getAsDouble() < 1 || timeout.getAsDouble() > MAX_TIMEOUT_SECONDS)
+                throw new IOException(where + "timeoutSeconds 须是 1.." + MAX_TIMEOUT_SECONDS + " 之间的整数");
+            timeoutSeconds = (int) timeout.getAsDouble();
+        }
+        String runtime = string(o, "runtime");
+        if (runtime == null || !EXTENSIONS.containsKey(runtime))
+            throw new IOException(where + "runtime 只支持 python / cmd / powershell / bash");
+        String entry = string(o, "entry");
+        if (entry == null || entry.trim().isEmpty())
+            throw new IOException(where + "缺少 entry（入口脚本相对包目录的路径）");
+        Path dir = packageDir.toAbsolutePath().normalize();
+        Path candidate;
+        try {
+            if (java.nio.file.Paths.get(entry.trim()).isAbsolute())
+                throw new IOException(where + "entry 须是包目录内的相对路径（" + entry + "）");
+            candidate = dir.resolve(entry.trim()).normalize();
+        } catch (java.nio.file.InvalidPathException unparsable) {
+            throw new IOException(where + "entry 不是合法路径（" + entry + "）");
+        }
+        if (!candidate.startsWith(dir) || candidate.equals(dir))
+            throw new IOException(where + "entry 越出了包目录（" + entry + "）");
+        if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(candidate))
+            throw new IOException(where + "entry 文件不存在或是符号链接（" + entry + "）");
+        // 中间任何一级都不能是符号链接：真实路径必须仍在包目录的真实路径之内
+        if (!candidate.toRealPath().startsWith(dir.toRealPath()))
+            throw new IOException(where + "entry 经符号链接指到了包目录之外（" + entry + "）");
+        String lower = candidate.getFileName().toString().toLowerCase(Locale.ROOT);
+        boolean extensionOk = false;
+        for (String extension : EXTENSIONS.get(runtime)) if (lower.endsWith(extension)) extensionOk = true;
+        if (!extensionOk)
+            throw new IOException(where + "runtime=" + runtime + " 的入口脚本须是 "
+                    + String.join(" / ", EXTENSIONS.get(runtime)) + " 文件（" + entry + "）");
+        JsonObject parameters = o.has("parameters") && o.get("parameters").isJsonObject()
+                ? o.getAsJsonObject("parameters") : null;
+        if (parameters == null || !"object".equals(string(parameters, "type"))
+                || !(parameters.has("properties") && parameters.get("properties").isJsonObject()))
+            throw new IOException(where + "parameters 须是 JSON Schema 对象（type 为 object，且带 properties）");
+        List<String> required = new ArrayList<String>();
+        if (parameters.has("required")) {
+            JsonElement requiredList = parameters.get("required");
+            if (!requiredList.isJsonArray()) throw new IOException(where + "parameters.required 须是字符串数组");
+            for (JsonElement r : requiredList.getAsJsonArray())
+                if (!r.isJsonPrimitive() || !r.getAsJsonPrimitive().isString()
+                        || !parameters.getAsJsonObject("properties").has(r.getAsString()))
+                    throw new IOException(where + "parameters.required 里的 " + r + " 须是 properties 里声明过的参数名");
+                else required.add(r.getAsString());
+        }
+        String relative = dir.relativize(candidate).toString().replace('\\', '/');
+        String id = (KIND_SKILL.equals(kind) ? SKILL_KEY_PREFIX : KIND_PLUGIN + ":") + owner + ":tool:" + name;
+        ScriptToolDeclaration declaration = new ScriptToolDeclaration(kind, owner, name, toolName, description.trim(),
+                readOnly, alwaysConfirm, timeoutSeconds, runtime, candidate, dir, relative, parameters, required,
+                scope, id);
+        try {
+            // 解析时先走一遍：脚本目录里有符号链接、文件过多，这份声明现在就不认
+            fingerprintFiles(dir, candidate);
+        } catch (IOException undigestible) {
+            throw new IOException(where + undigestible.getMessage());
+        }
+        return declaration;
+    }
+
+    /** 列出并解析包目录 tools/ 下的全部声明；单条不合规矩的记进 issues 后跳过，不让整包装载失败 */
+    public static List<ScriptToolDeclaration> loadTools(Path packageDir, String kind, String owner, String scope,
+            List<String> issues) {
+        List<ScriptToolDeclaration> out = new ArrayList<ScriptToolDeclaration>();
+        Path tools = packageDir.resolve("tools");
+        if (!Files.isDirectory(tools)) return out;
+        List<Path> files = new ArrayList<Path>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(tools, "*.json")) {
+            for (Path file : stream) if (Files.isRegularFile(file)) files.add(file);
+        } catch (IOException unreadable) {
+            issues.add((KIND_SKILL.equals(kind) ? "技能 " : "插件 ") + owner + " 的 tools 目录读取失败: " + unreadable.getMessage());
+            return out;
+        }
+        Collections.sort(files);
+        for (Path file : files) {
+            try {
+                out.add(parse(file, packageDir, kind, owner, scope));
+            } catch (IOException invalid) {
+                issues.add(invalid.getMessage());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 内容进指纹的文件：入口脚本，加上脚本所在目录（含子目录）下的其余文件——入口 import 的公共模块改了内容，
+     * 等于换了要执行的代码。入口就在包目录根上时只算它自己（包目录下还有技能、Hook 等别的东西）。
+     * 目录里出现符号链接、或文件多到数不过来，都不认这份声明。
+     */
+    private static List<Path> fingerprintFiles(Path dir, Path entry) throws IOException {
+        final List<Path> files = new ArrayList<Path>();
+        files.add(entry);
+        Path parent = entry.getParent();
+        if (parent == null || parent.equals(dir)) return files;
+        Files.walkFileTree(parent, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) throws IOException {
+                if (Files.isSymbolicLink(d)) throw new IOException("脚本目录里有符号链接: " + d.getFileName());
+                if ("__pycache__".equals(d.getFileName() == null ? "" : d.getFileName().toString()))
+                    return FileVisitResult.SKIP_SUBTREE;   // Python 首次 import 时会在这里生成 .pyc，不算脚本内容
+                return FileVisitResult.CONTINUE;
+            }
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                if (Files.isSymbolicLink(file)) throw new IOException("脚本目录里有符号链接: " + file.getFileName());
+                String name = file.getFileName() == null ? "" : file.getFileName().toString();
+                if (name.endsWith(".pyc") || name.endsWith(".pyo")) return FileVisitResult.CONTINUE;
+                if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && !file.equals(entry)) files.add(file);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        if (files.size() > MAX_FINGERPRINT_FILES)
+            throw new IOException("脚本目录 " + dir.relativize(parent) + " 下的文件超过 " + MAX_FINGERPRINT_FILES
+                    + " 个，无法把内容全部记入指纹（把工具脚本单独放一个子目录）");
+        return files;
+    }
+
+    /** 工具名里只留 ASCII 字母、数字、下划线；其它的字符换成下划线（插件名里可以有点、横线，中文也能用） */
+    static String segment(String owner) {
+        StringBuilder sb = new StringBuilder(owner.length());
+        for (int i = 0; i < owner.length(); i++) {
+            char c = owner.charAt(i);
+            sb.append(c == '_' || (c < 128 && Character.isLetterOrDigit(c)) ? c : '_');
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 按 schema 校验模型给的参数：必填的不缺、类型对得上、枚举取值在范围内。在权限确认之前执行——
+     * 参数都不对的调用不该弹确认卡。未在 properties 里声明的参数按 JSON Schema 的默认口径放行
+     * （写了 additionalProperties: false 才拒绝）。
+     */
+    public ValidationResult validate(JsonObject args) {
+        if (args == null) return ValidationResult.invalid("参数须是 JSON 对象");
+        JsonObject properties = parameters.getAsJsonObject("properties");
+        for (String key : required)
+            if (!args.has(key) || args.get(key).isJsonNull()) return ValidationResult.invalid("缺少必填参数: " + key);
+        boolean closed = parameters.has("additionalProperties") && parameters.get("additionalProperties").isJsonPrimitive()
+                && !parameters.get("additionalProperties").getAsBoolean();
+        for (Map.Entry<String, JsonElement> e : args.entrySet()) {
+            JsonElement schema = properties.get(e.getKey());
+            if (schema == null || !schema.isJsonObject()) {
+                if (closed && !e.getValue().isJsonNull())
+                    return ValidationResult.invalid("未声明的参数: " + e.getKey()
+                            + "（可用: " + String.join(", ", properties.keySet()) + "）");
+                continue;
+            }
+            String problem = typeProblem(schema.getAsJsonObject(), e.getValue());
+            if (problem != null) return ValidationResult.invalid("参数 " + e.getKey() + ": " + problem);
+        }
+        return ValidationResult.ok();
+    }
+
+    /** 值与 schema 的 type / enum 对不上时返回一句说明；对得上返回 null */
+    private static String typeProblem(JsonObject schema, JsonElement value) {
+        if (value.isJsonNull()) return null;
+        List<String> types = new ArrayList<String>();
+        if (schema.has("type")) {
+            if (schema.get("type").isJsonPrimitive()) types.add(schema.get("type").getAsString());
+            else if (schema.get("type").isJsonArray())
+                for (JsonElement t : schema.getAsJsonArray("type")) types.add(t.getAsString());
+        }
+        boolean matched = types.isEmpty();
+        for (String type : types) if (matches(type, value)) matched = true;
+        if (!matched) return "须是 " + String.join(" 或 ", types) + " 类型";
+        if (schema.has("enum") && schema.get("enum").isJsonArray()) {
+            boolean listed = false;
+            for (JsonElement option : schema.getAsJsonArray("enum")) if (option.equals(value)) listed = true;
+            if (!listed) return "取值须在 " + schema.get("enum") + " 之内";
+        }
+        return null;
+    }
+
+    private static boolean matches(String type, JsonElement value) {
+        if ("string".equals(type)) return value.isJsonPrimitive() && value.getAsJsonPrimitive().isString();
+        if ("boolean".equals(type)) return value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean();
+        if ("number".equals(type)) return value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber();
+        if ("integer".equals(type)) {
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return false;
+            return value.getAsJsonPrimitive().getAsString().matches("-?\\d+");
+        }
+        if ("object".equals(type)) return value.isJsonObject();
+        if ("array".equals(type)) return value.isJsonArray();
+        if ("null".equals(type)) return value.isJsonNull();
+        return true;   // 没写 type，或写的是这里不认识的类型：不拦
+    }
+
+    private static String string(JsonObject o, String key) {
+        JsonElement e = o.get(key);
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() ? e.getAsString() : null;
+    }
+
+    private static boolean bool(JsonObject o, String key, boolean fallback) {
+        JsonElement e = o.get(key);
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isBoolean() ? e.getAsBoolean() : fallback;
+    }
+}

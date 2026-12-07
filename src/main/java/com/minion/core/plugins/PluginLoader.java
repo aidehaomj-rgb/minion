@@ -21,11 +21,11 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * 已启用且健康的插件装载 skills/commands/agents 资料级能力，并复核 hooks / mcpServers 这两类可执行能力
- * （2026-12-07 内网效能升级 W6）。
+ * 已启用且健康的插件装载 skills/commands/agents 资料级能力，并复核 hooks / mcpServers / 脚本工具这三类可执行能力
+ * （2026-12-07 内网效能升级 W6、W7）。
  *
- * <p>可执行能力<b>绝不静默启用</b>：每条 hook、每个 MCP 服务器各有一份信任规格（命令、参数、env、引用脚本内容
- * 都在 SHA-256 指纹里），指纹已在信任库里的才进 {@link Runtime#hooks} / {@link Runtime#mcpServers}；
+ * <p>可执行能力<b>绝不静默启用</b>：每条 hook、每个 MCP 服务器、每个脚本工具各有一份信任规格（命令、参数、env、引用脚本内容
+ * 都在 SHA-256 指纹里），指纹已在信任库里的才进 {@link Runtime#hooks} / {@link Runtime#mcpServers} / {@link Runtime#tools}；
  * 没批准的被阻止并逐条记进 {@link Runtime#pendingTrust}，等 {@code /plugin approve <插件名>} 或启用时的确认。
  * 信任复核被 {@code trust.store.v2=false} 关掉时照其余可执行配置的口径放行，但在 {@link Runtime#trustNotices} 里明示。
  *
@@ -41,6 +41,8 @@ public final class PluginLoader {
         public final List<HookSystem.PluginHook> hooks = new ArrayList<HookSystem.PluginHook>();
         /** 已过信任复核、可以登记进 McpManager 的托管 MCP 声明 */
         public final List<ManagedMcp> mcpServers = new ArrayList<ManagedMcp>();
+        /** 已过信任复核、可以注册进会话的脚本工具（W7：包根 tools 目录与各技能目录 tools 目录里的声明） */
+        public final List<ScriptToolDeclaration> tools = new ArrayList<ScriptToolDeclaration>();
         /** 每个已启用插件的全部可执行能力（待批准与已批准都在），供审批界面与清单用 */
         public final List<Approval> approvals = new ArrayList<Approval>();
         /** 确实没有执行接线的声明（lsp / statusLine） */
@@ -154,10 +156,11 @@ public final class PluginLoader {
         }
     }
 
-    /** 插件的一项可执行能力（一条 hook 或一个 MCP 服务器）与它的信任规格 */
+    /** 插件的一项可执行能力（一条 hook、一个 MCP 服务器或一个脚本工具）与它的信任规格 */
     public static final class Approval {
         public static final String KIND_HOOK = "hook";
         public static final String KIND_MCP = "mcp";
+        public static final String KIND_TOOL = "tool";
         public final String plugin;
         public final String kind;
         /** 人看的名字，如「Hook PreToolUse（Bash|Write）」「MCP 服务 tools」 */
@@ -175,6 +178,12 @@ public final class PluginLoader {
             this.detail = detail;
             this.spec = spec;
             this.approved = approved;
+        }
+
+        /** 装配方给不在插件包里的可执行能力（技能目录的脚本工具）建批准项：plugin 写批准命令里的键，如 skill:&lt;技能名&gt; */
+        public static Approval of(String plugin, String kind, String label, String detail,
+                TrustedExecutable spec, boolean approved) {
+            return new Approval(plugin, kind, label, detail, spec, approved);
         }
     }
 
@@ -314,6 +323,59 @@ public final class PluginLoader {
                     detailOf(managed), managed.spec);
             if (approval.approved) out.mcpServers.add(managed);
         }
+        // tools/*.json 与技能目录里的 tools/*.json：声明式脚本工具（W7）。单条声明不合规矩只跳过它自己
+        List<ScriptToolDeclaration> declared = new ArrayList<ScriptToolDeclaration>();
+        collectScriptTools(dir, plugin, declared, out.loadIssues);
+        java.util.Set<String> toolNames = new java.util.HashSet<String>();
+        for (int i = 0; i < declared.size(); i++) {
+            ScriptToolDeclaration d = declared.get(i);
+            if (i >= ScriptToolDeclaration.MAX_PER_PACKAGE) {
+                out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：一个插件最多声明 "
+                        + ScriptToolDeclaration.MAX_PER_PACKAGE + " 个脚本工具");
+                continue;
+            }
+            if (!toolNames.add(d.toolName)) {
+                out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 重复声明，只保留第一个");
+                continue;
+            }
+            TrustedExecutable spec = d.spec();
+            if (spec == null) {
+                out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：脚本目录里有符号链接，或文件多到无法全部记入指纹");
+                continue;
+            }
+            Approval approval = review(out, plugin, Approval.KIND_TOOL, "脚本工具 " + d.toolName,
+                    scriptToolDetail(d, spec.referencedScripts.size()), spec);
+            if (approval.approved) out.tools.add(d);
+        }
+    }
+
+    /** 插件包 tools/ 下的声明，加上它每个技能目录 tools/ 下的声明（技能自带的脚本工具随插件一起批准） */
+    private static void collectScriptTools(Path dir, String plugin, List<ScriptToolDeclaration> out,
+            List<String> issues) {
+        out.addAll(ScriptToolDeclaration.loadTools(dir, ScriptToolDeclaration.KIND_PLUGIN, plugin, "user", issues));
+        Path skills = dir.resolve("skills");
+        if (!Files.isDirectory(skills)) return;
+        List<Path> children = new ArrayList<Path>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(skills)) {
+            for (Path child : stream) if (Files.isDirectory(child)) children.add(child);
+        } catch (java.io.IOException unreadable) {
+            issues.add(plugin + " 的 skills 目录读取失败: " + unreadable.getMessage());
+            return;
+        }
+        Collections.sort(children);
+        for (Path child : children)
+            out.addAll(ScriptToolDeclaration.loadTools(child, ScriptToolDeclaration.KIND_PLUGIN, plugin, "user", issues));
+    }
+
+    /** 批准清单里一个脚本工具要执行什么（fingerprintFiles = 内容进指纹的文件数，含入口脚本）；技能目录的脚本工具也用它 */
+    public static String scriptToolDetail(ScriptToolDeclaration d, int fingerprintFiles) {
+        StringBuilder sb = new StringBuilder("运行时: ").append(d.runtime).append("；脚本: ").append(d.entryRelative)
+                .append("（内容已记入指纹");
+        if (fingerprintFiles > 1)
+            sb.append("，连同脚本目录下其余 ").append(fingerprintFiles - 1).append(" 个文件");
+        sb.append("）；声明只读: ").append(d.readOnly ? "是" : "否")
+                .append("；超时 ").append(d.timeoutSeconds).append(" 秒");
+        return sb.toString();
     }
 
     /**

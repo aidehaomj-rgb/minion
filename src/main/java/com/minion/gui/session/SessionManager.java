@@ -630,6 +630,7 @@ public class SessionManager {
         controller.setOutputDeltaListener(delta->notifyOutputDelta(h,delta));
 
         registerConnectedMcpTools(h); // 兜底：恢复会话也带 MCP 工具（连接已完成场景）
+        registerSkillScriptTools(h); // 技能目录里已批准的脚本工具（W7）
         if (restored150k) persistSnapshot(h);
     }
 
@@ -954,6 +955,8 @@ public class SessionManager {
                 registerMcpTools(registry, s);    // 已连接（恢复场景）：直接注册
             }
         }
+        // §7.2 W7：已批准的插件脚本工具。技能目录里的脚本工具等会话建好后再装（要在系统行里提示怎么批准）
+        registerScriptTools(registry, pluginScriptTools, workspace, Paths.get(tmpDir));
         return registry;
     }
 
@@ -1107,6 +1110,9 @@ public class SessionManager {
                     + " 声明了 Hook / MCP 等可执行能力，批准之前不会执行或连接。"
                     + "要启用：/plugin approve <插件名>（先列出它要执行什么再确认）；/plugin list 查看明细");
         }
+        // 技能目录里带的脚本工具（W7）：没批准的不注册，在这里说明怎么批准
+        String pendingSkillTools = registerSkillScriptTools(h);
+        if (pendingSkillTools != null) h.controller.onSystem(pendingSkillTools);
         try {
             ctx.store.save(s); // 立即落盘（含空会话）
         } catch (Exception e) {
@@ -1139,6 +1145,8 @@ public class SessionManager {
     /** §7.2 已批准的插件 hook（W6）：新会话装配时附上，重载时补给已打开的会话 */
     private volatile List<com.minion.core.hooks.HookSystem.PluginHook> pluginHooks =
             Collections.emptyList();
+    /** §7.2 已批准的插件脚本工具（W7）：新会话装配时注册，重载时与各会话里的注册对齐（立即生效） */
+    private volatile List<com.minion.core.plugins.ScriptToolDeclaration> pluginScriptTools = Collections.emptyList();
     /** §7.2 插件运行时（/plugin 处理与重载） */
     private volatile com.minion.core.plugins.PluginLoader pluginLoader;
     /** 最近一次装载的结果（/plugin list 读它，不重新扫盘） */
@@ -1177,6 +1185,8 @@ public class SessionManager {
                     new ArrayList<com.minion.core.plugins.PluginLoader.PluginCommand>(runtime.commands));
             pluginHooks = Collections.unmodifiableList(
                     new ArrayList<com.minion.core.hooks.HookSystem.PluginHook>(runtime.hooks));
+            pluginScriptTools = Collections.unmodifiableList(
+                    new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>(runtime.tools));
             pluginLoader = loader;
             pluginRuntime = runtime;
             java.util.Set<String> waiting = new java.util.LinkedHashSet<String>();
@@ -1188,6 +1198,7 @@ public class SessionManager {
             skillCache.clear();   // 快照失效：下一会话并入插件技能
             attachPluginHooksToAllSessions();
             syncManagedMcp(runtime.mcpServers);
+            syncScriptTools();
             if (!runtime.trustNotices.isEmpty())
                 notifyError("插件的可执行能力没有经过信任复核就启用了（trust.store.v2=false）: "
                         + runtime.trustNotices);
@@ -1249,6 +1260,211 @@ public class SessionManager {
                         registry.remove(tool.name());
             }
         }
+    }
+
+    // ==================== 声明式脚本工具（2026-12-07 W7） ====================
+
+    /** 插件与技能脚本工具的信任库（jar 目录的用户级库）；null = 信任复核已关闭（trust.store.v2=false） */
+    private com.minion.core.security.ProjectTrustStore scriptTrustStore() {
+        return config.trustStoreEnabled() ? com.minion.core.security.ProjectTrustStore.shared(jarDir) : null;
+    }
+
+    private com.minion.core.plugins.ScriptToolRunner scriptRunner() {
+        return new com.minion.core.plugins.ScriptToolRunner(new PythonRuntime(config.pythonPath()), BashTool::findGitBashPublic);
+    }
+
+    /** 给一份注册表装上脚本工具（调用方已确认它们获批）。同名位置上已是别的工具（内置 / MCP）时不覆盖，记日志 */
+    private void registerScriptTools(ToolRegistry registry,
+                                     List<com.minion.core.plugins.ScriptToolDeclaration> declarations,
+                                     Workspace workspace, Path tmpDir) {
+        if (declarations.isEmpty()) return;
+        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
+        com.minion.core.plugins.ScriptToolRunner runner = null;
+        for (com.minion.core.plugins.ScriptToolDeclaration d : declarations) {
+            Tool existing = registry.get(d.toolName);
+            if (existing != null && !(existing instanceof com.minion.core.plugins.ScriptPluginTool)) {
+                DiagnosticLog.warn("plugins", "脚本工具 " + d.toolName + " 与已有工具重名，没有注册");
+                continue;
+            }
+            if (runner == null) runner = scriptRunner();
+            registry.register(new com.minion.core.plugins.ScriptPluginTool(d, trust,
+                    config.pluginsScriptToolsReadOnlySkipConfirm(), runner, workspace, tmpDir));
+        }
+    }
+
+    /** 已批准的插件脚本工具与各会话里的注册保持一致：批准的补进所有已打开的会话，不再批准的（撤销 / 停用 / 脚本变了）摘掉 */
+    private void syncScriptTools() {
+        java.util.Set<String> keep = new java.util.HashSet<String>();
+        for (com.minion.core.plugins.ScriptToolDeclaration d : pluginScriptTools) keep.add(d.toolName);
+        for (WorkspaceCtx ctx : ctxByName.values())
+            for (SessionHandle h : ctx.sessions) {
+                if (!h.isLoaded() || h.loop == null) continue;
+                ToolRegistry registry = h.loop.registry();
+                for (Tool tool : registry.all())
+                    if (tool instanceof com.minion.core.plugins.ScriptPluginTool
+                            && com.minion.core.plugins.ScriptToolDeclaration.KIND_PLUGIN.equals(
+                                    ((com.minion.core.plugins.ScriptPluginTool) tool).declaration().kind)
+                            && !keep.contains(tool.name()))
+                        registry.remove(tool.name());
+                registerScriptTools(registry, pluginScriptTools, h.loop.workspace(), tmpDirOf(h.id));
+            }
+    }
+
+    /** 一份技能表里带脚本工具声明的技能（项目 / 内置来源；插件技能的随插件批准） */
+    private static List<Skill> skillsWithTools(List<Skill> skills) {
+        List<Skill> out = new ArrayList<Skill>();
+        java.util.Set<Path> seen = new java.util.HashSet<Path>();
+        for (Skill skill : skills) {
+            if (skill.file == null || Skill.SOURCE_PLUGIN.equals(skill.source)) continue;
+            Path dir = Paths.get(skill.file).toAbsolutePath().normalize().getParent();
+            if (dir != null && Files.isDirectory(dir.resolve("tools")) && seen.add(dir)) out.add(skill);
+        }
+        return out;
+    }
+
+    /** 技能目录 tools/ 下的脚本工具声明；坏声明只跳过自己，问题记进 issues */
+    private static List<com.minion.core.plugins.ScriptToolDeclaration> skillTools(Skill skill, List<String> issues) {
+        Path dir = Paths.get(skill.file).toAbsolutePath().normalize().getParent();
+        return com.minion.core.plugins.ScriptToolDeclaration.loadTools(dir,
+                com.minion.core.plugins.ScriptToolDeclaration.KIND_SKILL, skill.name, "user", issues);
+    }
+
+    /**
+     * 给会话装上技能目录里的脚本工具：没批准的不注册，返回一句「怎么批准」的提示（没有待批准的返回 null）。
+     * 批准一律落 jar 目录的用户级信任库——不落项目目录，仓库里带一份 trust.json 不能预先批准代码。
+     * 技能是会话级快照，所以只在建会话时装；批准之后由 registerSkillToolsToAllSessions 补进已打开的会话。
+     * 信任复核关掉时照常注册，但同样提示一句（与插件的 trustNotices 同口径），不悄悄启用。
+     */
+    private String registerSkillScriptTools(SessionHandle h) {
+        List<Skill> skills = skillsWithTools(h.loop.allSkills());
+        if (skills.isEmpty()) return null;
+        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
+        com.minion.core.plugins.ScriptToolRunner runner = null;
+        List<String> pending = new ArrayList<String>();
+        List<String> unchecked = new ArrayList<String>();
+        for (Skill skill : skills) {
+            List<String> issues = new ArrayList<String>();
+            for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, issues)) {
+                com.minion.core.security.TrustedExecutable spec = d.spec();
+                if (trust == null || (spec != null && trust.isTrusted(spec))) {
+                    if (runner == null) runner = scriptRunner();
+                    h.loop.registry().register(new com.minion.core.plugins.ScriptPluginTool(d, trust,
+                            config.pluginsScriptToolsReadOnlySkipConfirm(), runner, h.loop.workspace(), tmpDirOf(h.id)));
+                    if (trust == null) unchecked.add(d.toolName);
+                } else pending.add(d.toolName + "（/plugin approve " + d.ownerKey() + "）");
+            }
+            for (String issue : issues) DiagnosticLog.warn("plugins", issue);
+        }
+        if (!pending.isEmpty())
+            return "技能的脚本工具未获批准，没有注册（脚本以当前用户的全部权限运行，批准之前不执行）: "
+                    + String.join("、", pending) + "；/plugin list 查看明细";
+        if (!unchecked.isEmpty())
+            return "技能的脚本工具没有经过信任复核就注册了（trust.store.v2=false；每次调用仍然要确认）: "
+                    + String.join("、", unchecked);
+        return null;
+    }
+
+    /** 某个技能的脚本工具批准之后：补进所有看得到这个技能的已打开会话 */
+    private void registerSkillToolsToAllSessions(String skillName) {
+        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
+        if (trust == null) return;
+        for (WorkspaceCtx ctx : ctxByName.values())
+            for (SessionHandle h : ctx.sessions) {
+                if (!h.isLoaded() || h.loop == null) continue;
+                List<com.minion.core.plugins.ScriptToolDeclaration> approved =
+                        new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>();
+                for (Skill skill : skillsWithTools(h.loop.allSkills()))
+                    if (skill.name.equalsIgnoreCase(skillName))
+                        for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, new ArrayList<String>()))
+                            if (trust.isTrusted(d.spec())) approved.add(d);
+                registerScriptTools(h.loop.registry(), approved, h.loop.workspace(), tmpDirOf(h.id));
+            }
+    }
+
+    /** 某个技能的脚本工具从所有会话里摘掉（批准被撤销：留着的话模型点下去只会被拒绝） */
+    private void removeSkillToolsFromAllSessions(String skillName) {
+        for (WorkspaceCtx ctx : ctxByName.values())
+            for (SessionHandle h : ctx.sessions) {
+                if (!h.isLoaded() || h.loop == null) continue;
+                ToolRegistry registry = h.loop.registry();
+                for (Tool tool : registry.all()) {
+                    if (!(tool instanceof com.minion.core.plugins.ScriptPluginTool)) continue;
+                    com.minion.core.plugins.ScriptToolDeclaration d =
+                            ((com.minion.core.plugins.ScriptPluginTool) tool).declaration();
+                    if (com.minion.core.plugins.ScriptToolDeclaration.KIND_SKILL.equals(d.kind)
+                            && d.owner.equalsIgnoreCase(skillName)) registry.remove(tool.name());
+                }
+            }
+    }
+
+    /** /plugin list 里当前空间技能目录带的脚本工具（已批准的与等着批准的都列） */
+    private String skillToolsListing() {
+        List<Skill> skills = skillsWithTools(skillsOf(currentWorkspaceName).skills);
+        if (skills.isEmpty()) return "";
+        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
+        StringBuilder out = new StringBuilder("\n技能目录里声明的脚本工具：");
+        for (Skill skill : skills) {
+            List<String> issues = new ArrayList<String>();
+            for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, issues)) {
+                com.minion.core.security.TrustedExecutable spec = d.spec();
+                boolean approved = trust != null && spec != null && trust.isTrusted(spec);
+                out.append(String.format("%n  技能 %s 的 %s — %s（%s）%s", skill.name, d.toolName, d.summary(),
+                        d.readOnly ? "声明只读" : "读写", approved ? "" : "  [未获批准，不注册 → /plugin approve " + d.ownerKey() + "]"));
+            }
+            for (String issue : issues) out.append("\n  ").append(issue);
+        }
+        return out.toString();
+    }
+
+    /** /plugin approve|revoke skill:&lt;技能名&gt;：技能目录 tools/ 下的脚本工具（当前空间的技能表里找） */
+    private String skillToolsCommand(String skillName, boolean approve) {
+        Skill skill = null;
+        for (Skill s : skillsOf(currentWorkspaceName).skills) if (s.name.equalsIgnoreCase(skillName)) skill = s;
+        if (skill == null) return "当前空间没有名为 " + skillName + " 的技能；/skills 查看技能";
+        if (Skill.SOURCE_PLUGIN.equals(skill.source))
+            return "技能 " + skillName + " 来自插件，它的脚本工具随插件一起批准：/plugin approve <插件名>";
+        if (!Files.isDirectory(Paths.get(skill.file).toAbsolutePath().normalize().getParent().resolve("tools")))
+            return "技能 " + skillName + " 没有声明脚本工具（技能目录下没有 tools 目录）";
+        List<String> issues = new ArrayList<String>();
+        List<com.minion.core.plugins.ScriptToolDeclaration> declarations = skillTools(skill, issues);
+        String problems = issues.isEmpty() ? "" : "\n有声明不可用: " + String.join("；", issues);
+        com.minion.core.security.ProjectTrustStore store = com.minion.core.security.ProjectTrustStore.shared(jarDir);
+        String key = com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX + skill.name;
+        if (!approve) {
+            String prefix = key + ":tool:";
+            int revoked = 0;
+            java.util.Map<String, com.minion.core.security.ProjectTrustStore.TrustRecord> entries =
+                    store.entries().get(com.minion.core.security.TrustedExecutable.TYPE_PLUGIN);
+            if (entries != null)
+                for (String id : new ArrayList<String>(entries.keySet()))
+                    if (id.startsWith(prefix) && store.remove(com.minion.core.security.TrustedExecutable.TYPE_PLUGIN, id)) revoked++;
+            if (revoked > 0) removeSkillToolsFromAllSessions(skill.name);
+            return revoked == 0 ? "技能 " + skillName + " 没有已批准的脚本工具"
+                    : "已撤销技能 " + skillName + " 的 " + revoked + " 项脚本工具批准，它们随即从各会话摘掉";
+        }
+        if (!config.trustStoreEnabled())
+            return "信任复核已关闭（trust.store.v2=false），脚本工具不需要批准" + problems;
+        List<com.minion.core.plugins.PluginLoader.Approval> all = new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
+        final List<com.minion.core.plugins.PluginLoader.Approval> pending =
+                new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
+        for (final com.minion.core.plugins.ScriptToolDeclaration d : declarations) {
+            com.minion.core.security.TrustedExecutable spec = d.spec();
+            boolean approved = spec != null && store.isTrusted(spec);
+            com.minion.core.plugins.PluginLoader.Approval a = com.minion.core.plugins.PluginLoader.Approval.of(key,
+                    com.minion.core.plugins.PluginLoader.Approval.KIND_TOOL, "脚本工具 " + d.toolName,
+                    com.minion.core.plugins.PluginLoader.scriptToolDetail(d, spec == null ? 1 : spec.referencedScripts.size()),
+                    spec, approved);
+            (approved ? all : pending).add(a);
+        }
+        if (pending.isEmpty()) return "技能 " + skillName + " 的脚本工具都已批准：\n" + approvalLines(all)
+                + "\n要撤销用 /plugin revoke " + key + problems;
+        askApprovalInBackground(key, pending, store, "技能 " + skillName, new ApprovalAction() {
+            @Override public String run() {
+                registerSkillToolsToAllSessions(skillName);
+                return "，已注册进各会话";
+            }
+        });
+        return "技能 " + skillName + " 有 " + pending.size() + " 项脚本工具等待批准：\n" + approvalLines(pending) + "\n" + problems;
     }
 
     /** §10.7 后台账本只读访问（任务面板/停止；null=无该会话注册表） */
@@ -1323,8 +1539,11 @@ public class SessionManager {
         if ("approve".equals(action) || "revoke".equals(action)) {
             boolean approve = "approve".equals(action);
             if (parts.length < 3)
-                return "用法: /plugin " + action + " <插件名>"
-                        + (approve ? "（查看它声明的 Hook / MCP 要执行什么，确认后批准）" : "（撤销对它 Hook / MCP 的批准）");
+                return "用法: /plugin " + action + " <插件名|skill:技能名>"
+                        + (approve ? "（查看它声明的 Hook / MCP / 脚本工具要执行什么，确认后批准）" : "（撤销对它可执行能力的批准）");
+            if (parts[2].startsWith(com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX))
+                return skillToolsCommand(parts[2].substring(
+                        com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX.length()), approve);
             return approve ? approvePlugin(parts[2], installer) : revokePlugin(parts[2], installer);
         }
         if ("health".equals(action)) {
@@ -1351,6 +1570,7 @@ public class SessionManager {
                 if (runtime != null && i.enabled) out.append(contributionsOf(runtime, i.name, i.cacheDir));
             }
             out.append(String.format("%n本地市场："));
+            out.append(skillToolsListing());
             java.util.List<com.minion.core.plugins.PluginMarketplace.Source> markets = marketplace.known();
             if (markets.isEmpty()) out.append("（无；/plugin market add <名> directory <路径> 或 add <名> git <内网git地址>）");
             for (com.minion.core.plugins.PluginMarketplace.Source s : markets) {
@@ -1404,9 +1624,10 @@ public class SessionManager {
         StringBuilder sb = new StringBuilder("技能 " + runtime.skills.size() + "、子代理 " + runtime.agents.size()
                 + "、命令 " + runtime.commands.size() + "、已批准的 Hook " + runtime.hooks.size()
                 + "、已批准的 MCP 服务 " + runtime.mcpServers.size());
+        if (!runtime.tools.isEmpty()) sb.append("、已批准的脚本工具 ").append(runtime.tools.size());
         if (!runtime.pendingTrust.isEmpty()) sb.append("；另有 ").append(runtime.pendingTrust.size())
-                .append(" 项 Hook / MCP 未获批准，不会执行（/plugin list 查看，/plugin approve <名> 批准）");
-        sb.append("。命令、Hook、MCP 对已打开的会话立即生效；技能与子代理对新会话生效");
+                .append(" 项 Hook / MCP / 脚本工具未获批准，不会执行（/plugin list 查看，/plugin approve <名> 批准）");
+        sb.append("。命令、Hook、MCP、脚本工具对已打开的会话立即生效；技能与子代理对新会话生效");
         return sb.toString();
     }
 
@@ -1421,38 +1642,59 @@ public class SessionManager {
 
     /** 刚启用的插件有没批准的可执行能力时，另起线程弹确认，返回一句说明；没有就返回空串 */
     private String requestApprovalInBackground(String plugin, com.minion.core.plugins.PluginLoader.Runtime runtime) {
-        final java.util.List<com.minion.core.plugins.PluginLoader.Approval> pending = runtime.pendingApprovalsOf(plugin);
+        return askApprovalInBackground(plugin, runtime.pendingApprovalsOf(plugin),
+                com.minion.core.security.ProjectTrustStore.shared(jarDir), "插件 " + plugin, new ApprovalAction() {
+                    @Override public String run() {
+                        com.minion.core.plugins.PluginLoader.Runtime reloaded = loadPlugins();
+                        return reloaded == null ? "；重载失败，详见错误提示" : "，已生效";
+                    }
+                });
+    }
+
+    /** 批准之后要做的事；返回一句附加说明（可空） */
+    private interface ApprovalAction { String run(); }
+
+    /**
+     * 另起线程弹确认（界面线程上等不了确认卡）：批准则把这几项的指纹写进信任库、再做后续动作；拒绝则原样保持阻止。
+     * 结果回到当前会话的系统行。返回一句说明，没有待批准项返回空串。
+     *
+     * @param key 批准命令里怎么写它：插件名，或 skill:&lt;技能名&gt;
+     */
+    private String askApprovalInBackground(final String key,
+            final List<com.minion.core.plugins.PluginLoader.Approval> pending,
+            final com.minion.core.security.ProjectTrustStore store, final String subject, final ApprovalAction afterApprove) {
         if (pending.isEmpty()) return "";
-        final String name = plugin;
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
-                String outcome = approvePluginExecutables(name, pending);
+                String outcome = approveExecutables(key, subject, pending, store, afterApprove);
                 SessionHandle view = currentSession;
                 if (view != null && view.isLoaded()) view.controller.onSystem(outcome);
                 else notifyError(outcome);
             }
-        }, "minion-plugin-approve-" + plugin);
+        }, "minion-plugin-approve-" + key.replace(':', '-'));
         t.setDaemon(true);
         t.start();
-        return "；它的 " + pending.size() + " 项可执行能力（Hook / MCP）正在请求批准，批准之前不会执行";
+        return "；它的 " + pending.size() + " 项可执行能力正在请求批准，批准之前不会执行";
     }
 
-    /** 确认后把这几项的指纹落进信任库并重载；拒绝则原样保持阻止 */
-    private String approvePluginExecutables(String plugin, List<com.minion.core.plugins.PluginLoader.Approval> approvals) {
-        if (confirmUi.ask(approvalMessage(plugin, approvals)) != ConfirmUi.Decision.APPROVE)
-            return "没有批准：插件 " + plugin + " 的 " + approvals.size() + " 项可执行能力（Hook / MCP）不会执行或连接。"
-                    + "以后要启用用 /plugin approve " + plugin;
-        com.minion.core.security.ProjectTrustStore store = com.minion.core.security.ProjectTrustStore.shared(jarDir);
+    /** 确认后把这几项的指纹落进信任库再做后续动作；拒绝则原样保持阻止 */
+    private String approveExecutables(String key, String subject, List<com.minion.core.plugins.PluginLoader.Approval> approvals,
+            com.minion.core.security.ProjectTrustStore store, ApprovalAction afterApprove) {
+        if (confirmUi.ask(approvalMessage(key, approvals)) != ConfirmUi.Decision.APPROVE)
+            return "没有批准：" + subject + " 的 " + approvals.size() + " 项可执行能力不会执行或连接。"
+                    + "以后要启用用 /plugin approve " + key;
         for (com.minion.core.plugins.PluginLoader.Approval a : approvals) store.approve(a.spec);
-        com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
-        return "已批准插件 " + plugin + " 的 " + approvals.size() + " 项可执行能力（指纹已落盘；命令、参数、环境变量、"
-                + "脚本内容任何一项再变化都要重新批准）"
-                + (runtime == null ? "；重载失败，详见错误提示" : "，已生效");
+        String note = afterApprove == null ? null : afterApprove.run();
+        return "已批准" + subject + " 的 " + approvals.size() + " 项可执行能力（指纹已落盘；命令、参数、环境变量、"
+                + "脚本内容任何一项再变化都要重新批准）" + (note == null ? "" : note);
     }
 
-    /** 审批弹窗的正文：每项要执行什么，逐条列出（环境变量只列名字） */
+    /** 审批弹窗的正文：每项要执行什么，逐条列出（环境变量只列名字）。技能的脚本工具（skill:&lt;名&gt;）标题写「技能」 */
     static String approvalMessage(String plugin, List<com.minion.core.plugins.PluginLoader.Approval> approvals) {
-        StringBuilder sb = new StringBuilder("插件可执行能力批准（§7.2 / §10.9）\n插件: ").append(plugin)
+        boolean skill = plugin.startsWith(com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX);
+        StringBuilder sb = new StringBuilder(skill ? "技能可执行能力批准（§7.2 / §10.9）\n技能: "
+                : "插件可执行能力批准（§7.2 / §10.9）\n插件: ").append(skill ? plugin.substring(
+                        com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX.length()) : plugin)
                 .append("\n下面这些能力获批后会执行本地命令、启动子进程或连接外部服务，请逐条核对：");
         for (int i = 0; i < approvals.size(); i++) {
             com.minion.core.plugins.PluginLoader.Approval a = approvals.get(i);
@@ -1474,7 +1716,7 @@ public class SessionManager {
         com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
         if (runtime == null) return "插件装载失败，详见错误提示";
         List<com.minion.core.plugins.PluginLoader.Approval> all = approvalsOf(runtime, pluginName);
-        if (all.isEmpty()) return "插件 " + pluginName + " 没有声明可执行能力（Hook / MCP），不需要批准";
+        if (all.isEmpty()) return "插件 " + pluginName + " 没有声明可执行能力（Hook / MCP / 脚本工具），不需要批准";
         List<com.minion.core.plugins.PluginLoader.Approval> pending = runtime.pendingApprovalsOf(pluginName);
         if (pending.isEmpty()) return "插件 " + pluginName + " 的可执行能力都已批准：\n" + approvalLines(all)
                 + "\n要撤销用 /plugin revoke " + pluginName;
@@ -1521,7 +1763,7 @@ public class SessionManager {
         for (Skill s : runtime.skills)
             if (Skill.SOURCE_PLUGIN.equals(s.source) && root != null && s.file != null
                     && Paths.get(s.file).toAbsolutePath().normalize().toString().startsWith(root)) skills++;
-        int agents = 0, hooks = 0, mcp = 0, pending = 0;
+        int agents = 0, hooks = 0, mcp = 0, tools = 0, pending = 0;
         StringBuilder commands = new StringBuilder();
         for (com.minion.core.agent.AgentDefinitions.Definition d : runtime.agents)
             if (com.minion.core.agent.AgentDefinitions.pluginSource(plugin).equals(d.source)) agents++;
@@ -1529,11 +1771,14 @@ public class SessionManager {
             if (c.plugin.equals(plugin)) commands.append(commands.length() == 0 ? "" : "、").append('/').append(c.qualified());
         for (com.minion.core.plugins.PluginLoader.Approval a : runtime.approvals) {
             if (!a.plugin.equals(plugin)) continue;
-            if (com.minion.core.plugins.PluginLoader.Approval.KIND_HOOK.equals(a.kind)) hooks++; else mcp++;
+            if (com.minion.core.plugins.PluginLoader.Approval.KIND_HOOK.equals(a.kind)) hooks++;
+            else if (com.minion.core.plugins.PluginLoader.Approval.KIND_TOOL.equals(a.kind)) tools++;
+            else mcp++;
             if (!a.approved) pending++;
         }
         StringBuilder sb = new StringBuilder("\n    技能 " + skills + "、子代理 " + agents + "、命令 "
                 + (commands.length() == 0 ? "0" : commands.toString()) + "、Hook " + hooks + "、MCP " + mcp);
+        if (tools > 0) sb.append("、脚本工具 ").append(tools);
         if (pending > 0) sb.append("；其中 ").append(pending).append(" 项未获批准，不会执行 → /plugin approve ").append(plugin);
         return sb.toString();
     }

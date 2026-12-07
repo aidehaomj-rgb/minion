@@ -136,6 +136,18 @@ public final class PythonRuntime {
         return p;
     }
 
+    /** 给外面自己起的 Python 子进程补上与 {@link #run} 相同的环境（UTF-8 输出、Conda 的 DLL 路径）；
+     *  2026-12-07 W7 的脚本工具用它。 */
+    public static void prepareEnvironment(ProcessBuilder pb, Path executable) {
+        Map<String, String> env = pb.environment();
+        env.put("PYTHONIOENCODING", "utf-8");
+        env.put("PYTHONUTF8", "1");
+        configurePythonEnvironment(env, executable);
+    }
+
+    /** 「未找到 Python」的提示原文（脚本工具等自己起进程的调用方复用） */
+    public static String notFoundMessage() { return NOT_FOUND; }
+
     static final String NOT_FOUND = "未找到 Python。请在设置中配置 python.path"
             + "（例如 C:\\ProgramData\\Anaconda3\\python.exe，或 python.org 默认安装的 "
             + "C:\\Users\\<用户名>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe）";

@@ -647,6 +647,8 @@ public class ConfirmGate {
     }
 
     private String highRiskDetail(Tool tool, JsonObject args) {
+        String own = tool.riskDetail(args);   // 工具自己说得清的（脚本工具等没有命令参数的动态工具）优先
+        if (own != null && !own.trim().isEmpty()) return own;
         if (tool instanceof BashTool && args.has("command")) {
             return "Bash → " + args.get("command").getAsString();
         }
