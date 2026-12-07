@@ -376,10 +376,11 @@ public class SessionManager {
     /** MCP 管理器（设置窗 MCP 页/启用开关共用；Main 装配后非 null） */
     public McpManager mcpManager() { return mcp; }
 
-    /** /mcp：各服务器的端点、连接状态、工具数与失败原因（2026-12-07 W4；以前这条命令调的是不存在的 "MCP" 工具） */
+    /** /mcp：各服务器的端点、连接状态、工具数与失败原因（2026-12-07 W4；以前这条命令调的是不存在的 "MCP" 工具）。
+     *  插件托管的（plugin:<插件>:<服务>）服务器一并列出 */
     String mcpStatusText() {
         return mcp == null ? "MCP 未装配（本次运行没有接 MCP 管理器）"
-                : com.minion.core.mcp.McpStatusReport.render(mcp.servers());
+                : com.minion.core.mcp.McpStatusReport.render(mcp.allServers());
     }
 
     /** 可插拔工具管理器（设置窗「工具」页共用；Main 装配后非 null） */
@@ -945,7 +946,9 @@ public class SessionManager {
             registry.setGate(plugins);
         }
         if (mcp != null) {
-            for (McpServer s : mcp.servers()) {
+            // allServers：用户配置的 + 插件托管（plugin:<插件>:<服务>）的都要注册；只遍历用户表的话，
+            // 批准插件之后新建的会话拿不到托管服务器的工具（连接回调只补得到当时已开着的会话）
+            for (McpServer s : mcp.allServers()) {
                 if (!s.enabled) continue;
                 mcp.ensureConnectedAsync(s.name); // 惰性预连接：首次建会话即后台拉起，连接完成后工具补注册
                 registerMcpTools(registry, s);    // 已连接（恢复场景）：直接注册
@@ -1007,7 +1010,7 @@ public class SessionManager {
      */
     private void registerConnectedMcpTools(SessionHandle h) {
         if (mcp == null) return;
-        for (McpServer s : mcp.servers()) {
+        for (McpServer s : mcp.allServers()) {
             if (s.state == McpServer.State.CONNECTED && !s.tools.isEmpty()) {
                 registerMcpTools(h.loop.registry(), s);
             }

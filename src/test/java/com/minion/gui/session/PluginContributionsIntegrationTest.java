@@ -243,6 +243,11 @@ public class PluginContributionsIntegrationTest {
             assertFalse("MCP 是内存登记，不进 mcp.json", new String(Files.readAllBytes(jar.resolve("mcp.json")),
                     StandardCharsets.UTF_8).contains("plugin:demo"));
             int firstPid = pidOf(pidFile);
+            // 批准之后新建的会话：建会话时直接从已连接的服务器注册工具，不靠连接回调
+            SessionHandle late = manager.createSession("批准后新建的会话");
+            assertNotNull("批准后新建的会话拿得到托管 MCP 的工具", late.loop.registry().get("fake_tool"));
+            assertTrue("/mcp 清单里也有插件托管的服务器", manager.mcpStatusText().contains(SERVER));
+            assertFalse("/mcp 清单不回显启动参数", manager.mcpStatusText().contains("PidFakeMcpServer"));
 
             // ===== 3. 端到端：/插件:命令、子 Agent 角色提示词、Hook 拦截、托管 MCP 工具 =====
             // 结束核验要有成功的工具回执，所以根与子代理各读一次文件
@@ -286,6 +291,7 @@ public class PluginContributionsIntegrationTest {
             assertFalse(h.loop.ccHookSystem().matches(HookSystem.PRE_TOOL_USE, "Glob"));
             assertNull(server(mcp, SERVER));
             assertNull("工具从会话里摘掉", h.loop.registry().get("fake_tool"));
+            assertNull("后建的会话里也摘掉", late.loop.registry().get("fake_tool"));
             assertTrue("MCP 子进程退出", await(15_000, () -> !ProcessCleanup.isAlive(firstPid)));
 
             // ===== 5. 再批准一次，然后停用插件：全部失效且无残留进程 =====
