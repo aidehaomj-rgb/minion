@@ -15,7 +15,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * 后台运行命令，stdout 逐行作为事件注入会话——行缓冲 + 限速聚合（10 行或 5s 批量
  * flush，防高频输出撑爆上下文），单监控总事件 ≤500、行去重；退出即结束。
  * 进程生命周期复用会话 {@link ProcessTool}（唯一真源：账本/取消围栏/TaskStop 可停）。
- */
+ * 事件不直接写 session.messages：监听线程经 {@link Session#postControlNotice} 投到会话循环的线程安全队列，
+ * 由 AgentLoop 在轮边界（工具结果全部落完后、下一轮请求前）统一注入——既不会与遍历历史的线程撞出
+ * ConcurrentModificationException，也不会把消息插进 assistant(tool_calls) 与 tool 结果之间。 */
 public final class MonitorTool implements Tool {
 
     private static final int FLUSH_LINES = 10;
@@ -67,7 +69,7 @@ public final class MonitorTool implements Tool {
                 + "）；事件按批注入会话；TaskStop " + jobId + " 可终止");
     }
 
-    /** 轮询 tail-follow 读取结果文件并按批注入 session.messages（taskControl，不入 UI 用户行）。
+    /** 轮询 tail-follow 读取结果文件并按批投递会话（taskControl，经轮边界注入通道，不入 UI 用户行）。
      *  文件异步追加：静态 readLine 会在当前 EOF 提前结束，须按增长轮询；
      *  退出条件 = 进程已结算且无新增字节，或 MAX_EVENTS 上限（TaskStop 随时可终止）。 */
     private void runListener(String jobId, String description, CopyOnWriteArrayList<String> buffer, long start) {
@@ -111,7 +113,7 @@ public final class MonitorTool implements Tool {
                 if (fileOffset == before && length == fileOffset && jobSettled(jobId)) break;
             }
             if (!buffer.isEmpty()) flush(jobId, description, buffer);
-            session.messages.add(Message.taskControl("[监控结束] " + description + "（" + jobId
+            session.postControlNotice(Message.taskControl("[监控结束] " + description + "（" + jobId
                     + "，共 " + totalEvents + " 行事件，耗时 "
                     + (System.currentTimeMillis() - start) / 1000 + "s）"));
         } catch (InterruptedException stopped) {
@@ -139,7 +141,7 @@ public final class MonitorTool implements Tool {
         StringBuilder sb = new StringBuilder("[监控事件] " + description + "（" + jobId + "）：\n");
         for (String line : buffer) sb.append("  ").append(line).append('\n');
         buffer.clear();
-        session.messages.add(Message.taskControl(sb.toString()));
+        session.postControlNotice(Message.taskControl(sb.toString()));
     }
 
     private java.nio.file.Path resultPath(String jobId) {

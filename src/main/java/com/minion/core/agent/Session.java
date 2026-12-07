@@ -50,6 +50,18 @@ public class Session {
     /** 会话切入的 worktree（EnterWorktree）；null = 没有切入。随会话落盘，重启后恢复到同一个 worktree */
     public String worktree;
     public List<Message> messages = new ArrayList<Message>();
+    /** 后台线程产生的控制消息入口（Monitor 等），由 AgentLoop 构造时绑定到它的轮边界注入通道；不落盘。
+     *  messages 是普通 ArrayList，且后台线程直接 add 会把消息插进 assistant(tool_calls) 与 tool 结果之间（网关 400），
+     *  所以后台线程一律走 {@link #postControlNotice}，不直接写 messages。 */
+    public transient volatile java.util.function.Consumer<Message> controlNoticeSink;
+
+    /** 投递一条控制消息；返回 false = 当前没有会话循环接收（已丢弃，调用方可据此收尾） */
+    public boolean postControlNotice(Message message) {
+        java.util.function.Consumer<Message> sink = controlNoticeSink;
+        if (sink == null || message == null) return false;
+        sink.accept(message);
+        return true;
+    }
     /** Null on old snapshots; reading must not materialize a new serialized field. */
     public List<GeneratedArtifact> artifacts;
     /** Normalize persisted technical receipts before GUI history replay; never mutates raw messages. */

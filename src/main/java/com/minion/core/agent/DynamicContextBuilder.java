@@ -67,7 +67,8 @@ public final class DynamicContextBuilder {
             sb.append("\n[可用技能摘要]\n");
             int shown = 0;
             for (com.minion.core.skills.Skill s : inputs.skills) {
-                if (s.isConditional()) continue;   // 条件技能初始不入清单（§7.1）
+                // 条件技能初始不入清单（§7.1）；disable-model-invocation 的只能由用户 /skill 调用，不告诉模型
+                if (s.isConditional() || s.disableModelInvocation) continue;
                 sb.append("- ").append(s.hint()).append('\n');
                 if (++shown >= 50) { sb.append("…（共 ").append(inputs.skills.size()).append(" 个）\n"); break; }
             }

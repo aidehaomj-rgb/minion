@@ -174,7 +174,7 @@ public class SessionManager {
     /** 技能快照按空间缓存。仅 FX 线程访问：读于 createSession / currentSkills（及构造期
      *  restoreSessions），失效于 updateWorkspace / renameWorkspace / deleteWorkspace 的同步段
      *  （finishDeleteWorkspace 的后台 daemon 段不触碰）——与 ctxByName 同一线程模型 */
-    private final Map<String, SkillSet.Result> skillCache = new HashMap<String, SkillSet.Result>();
+    private final Map<String, SkillSet.Result> skillCache = new java.util.concurrent.ConcurrentHashMap<String, SkillSet.Result>();
     private String currentWorkspaceName;
     private SessionHandle currentSession;
 
@@ -686,8 +686,9 @@ public class SessionManager {
         for (com.minion.core.skills.Skill s : snapshot)
             (s.isConditional() ? conditional : regular).add(s);
         loop.setAllSkills(regular);
-        loop.skillPathActivation = conditional.isEmpty() ? null
-                : new com.minion.core.skills.SkillPathActivation(conditional);
+        // 没有条件技能也要建激活器：嵌套 .minion/skills 的发现挂在它上面（以前 conditional 为空就置 null，
+        // 子目录里的技能永远发现不了）。上界是工作区根，被 .gitignore 忽略的目录不进
+        loop.skillPathActivation = skillActivation(conditional, ctx.workspace.workDir());
         final com.minion.core.security.TrustGate gate = trustGateOf(ctx);
         final com.minion.core.tools.Workspace ws = ctx.workspace;
         final BashTool skillBash = new BashTool(ws, null, config);
@@ -719,6 +720,17 @@ public class SessionManager {
                 return r.output == null ? "" : r.output;
             }
         };
+    }
+
+    /**
+     * 条件技能拆分出的路径激活器。嵌套 .minion/skills 的向上发现以工作区根为上界（越不出工作区），
+     * 被 .gitignore 忽略的目录（含 .git、node_modules 这类固定名单）里的技能不生效。
+     */
+    static com.minion.core.skills.SkillPathActivation skillActivation(
+            java.util.List<com.minion.core.skills.Skill> conditional, String workDir) {
+        final java.nio.file.Path root = java.nio.file.Paths.get(workDir);
+        return new com.minion.core.skills.SkillPathActivation(conditional, root,
+                dir -> com.minion.core.tools.search.GitignoreFilter.isIgnoredDirectory(root, dir));
     }
 
     /**
@@ -897,7 +909,8 @@ public class SessionManager {
         registry.register(new ContextTool(session, safeContextLimit(contextModel, session), config));
         registry.register(new PermissionTool(config));
         registry.register(new SecretsTool(secretStore));
-        registry.register(new SkillAdminTool(skillsDir, workspace));
+        // 改了技能集就清掉空间级技能快照缓存：此前新建会话还会拿到改动前的缓存，要等插件重载或改空间配置才刷新
+        registry.register(new SkillAdminTool(skillsDir, workspace, () -> skillCache.clear()));
         registry.register(new CheckpointTool(checkpoints));
         registry.register(new DiagnosticsTool(config, workspace, python, jarDir,
                 plugins == null ? null : plugins.store().browserConfig()));

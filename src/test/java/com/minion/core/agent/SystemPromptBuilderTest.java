@@ -144,4 +144,20 @@ public class SystemPromptBuilderTest {
                 java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 30_000));
         assertEquals("缓存后（改长了）", SystemPromptBuilder.loadProjectMd(md.toString()));
     }
+
+    /** 2026-12-07 W3-1：disable-model-invocation 的技能只许用户经 /skill 调用，不向模型暴露 */
+    @Test
+    public void skillsHiddenFromTheModelAreNotListed() {
+        com.minion.core.skills.Skill visible = new com.minion.core.skills.Skill("visible-skill", "谁都能调用",
+                "正文", "/skills/visible-skill/SKILL.md");
+        com.minion.core.skills.Skill hidden = new com.minion.core.skills.Skill("hidden-skill", "只许用户调用",
+                "正文", "/skills/hidden-skill/SKILL.md", com.minion.core.skills.Skill.SOURCE_GLOBAL,
+                null, null, null, null, null, null, true, true, "inline", null, null);
+        SystemPromptBuilder builder = new SystemPromptBuilder(null);
+        String both = builder.buildDynamic(Arrays.asList(visible, hidden));
+        assertTrue(both, both.contains("visible-skill"));
+        assertFalse("隐藏技能不该出现在给模型的清单里", both.contains("hidden-skill"));
+        String onlyHidden = builder.buildDynamic(Collections.singletonList(hidden));
+        assertFalse("全是隐藏技能时整段技能清单都不出", onlyHidden.contains("可用技能"));
+    }
 }

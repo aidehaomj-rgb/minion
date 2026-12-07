@@ -44,10 +44,14 @@ public final class SkillAdminTool implements Tool {
     private final Path root;
     private final Workspace workspace;
     private final Path history;
+    /** 技能集变化后的回调（装配方用它让会话的技能快照缓存失效）；null = 不通知 */
+    private final Runnable onChanged;
 
-    public SkillAdminTool(String skillsDir, Workspace workspace) {
+    public SkillAdminTool(String skillsDir, Workspace workspace) { this(skillsDir, workspace, null); }
+    public SkillAdminTool(String skillsDir, Workspace workspace, Runnable onChanged) {
         this.root = Paths.get(skillsDir).toAbsolutePath().normalize(); this.workspace = workspace;
         this.history = root.resolveSibling(root.getFileName().toString() + ".history");
+        this.onChanged = onChanged;
     }
     @Override public String name() { return "SkillAdmin"; }
     @Override public String description() {
@@ -67,7 +71,7 @@ public final class SkillAdminTool implements Tool {
     @Override public ToolResult execute(JsonObject args)throws Exception {
         String action=text(args,"action").toLowerCase(Locale.ROOT),name=safeName(text(args,"name"));Files.createDirectories(root);
         if("list".equals(action))return list();
-        if("import".equals(action))return importSkill(text(args,"path"),text(args,"name"));
+        if("import".equals(action))return settled(importSkill(text(args,"path"),text(args,"name")));
         if(name.isEmpty())return ToolResult.error(action+" 缺少合法 name（请使用字母、数字、点、下划线或连字符）");
         Path dir=root.resolve(name),file=dir.resolve("SKILL.md"),disabled=dir.resolve("SKILL.md.disabled");
         if("read".equals(action))return Files.exists(file)?ToolResult.success(new String(Files.readAllBytes(file),StandardCharsets.UTF_8)):ToolResult.error("技能不存在或已禁用: "+name);
@@ -75,22 +79,26 @@ public final class SkillAdminTool implements Tool {
         if("audit".equals(action))return validate(name,dir,true);
         if("history".equals(action))return history(name);
         if("export".equals(action))return export(name,dir,text(args,"outputPath"));
-        if("rollback".equals(action))return rollback(name,text(args,"version"));
+        if("rollback".equals(action))return settled(rollback(name,text(args,"version")));
         if("create".equals(action)||"update".equals(action)||"capture".equals(action))
-            return save(action,name,dir,file,disabled,args);
+            return settled(save(action,name,dir,file,disabled,args));
         if("golden".equals(action))return golden(name,dir,text(args,"data"));
         if("disable".equals(action)){
             if(!Files.exists(file))return ToolResult.error("技能不存在或已禁用: "+name);
             String version=backup(name,dir,"disable");Files.move(file,disabled,StandardCopyOption.REPLACE_EXISTING);
-            return ToolResult.success("已禁用: "+name+"（新建会话后生效）；备份版本: "+version);
+            return settled(ToolResult.success("已禁用: "+name+"（新建会话后生效）；备份版本: "+version));
         }
         if("enable".equals(action)){
             if(!Files.exists(disabled))return ToolResult.error("未找到已禁用技能: "+name);
             String version=backup(name,dir,"enable");Files.move(disabled,file,StandardCopyOption.REPLACE_EXISTING);
-            return ToolResult.success("已启用: "+name+"（新建会话后生效）；备份版本: "+version);
+            return settled(ToolResult.success("已启用: "+name+"（新建会话后生效）；备份版本: "+version));
         }
         return ToolResult.error("未知 action（支持 capture/list/read/validate/audit/create/update/enable/disable/import/export/history/rollback/golden）");
     }
+
+    /** 改动技能集的操作成功后通知装配方（会话的技能快照缓存随之失效，新建会话立即看到变化） */
+    private ToolResult settled(ToolResult result){if(result.ok)changed();return result;}
+    private void changed(){if(onChanged!=null)try{onChanged.run();}catch(RuntimeException ignored){/* 失效回调失败不影响已完成的保存*/}}
 
     private ToolResult list()throws Exception {
         List<Skill> skills=new SkillManager(root.toString()).scan();StringBuilder out=new StringBuilder("外部技能（").append(skills.size()).append("）：");
@@ -104,10 +112,76 @@ public final class SkillAdminTool implements Tool {
         String description=text(args,"description").replace("\n"," ").trim();
         if("capture".equals(action)&&description.isEmpty())return ToolResult.error("capture 缺少 description（必须说明以后何时调用）");
         List<Path> resources=resourcePaths(text(args,"resourcePaths"));String version=Files.exists(dir)?backup(name,dir,action):"";
-        Files.createDirectories(dir);String body="---\nname: "+name+"\ndescription: "+(description.isEmpty()?"本地自定义技能":description)+"\n---\n\n"+content.trim()+"\n";
+        Files.createDirectories(dir);
+        // 更新已有技能：原 frontmatter 里本次没传的键（when_to_use / paths / context / allowed-tools / version / agent / model …）
+        // 逐字保留，只换 name 与 description；没传 description 就沿用原来的。
+        // 以前 update 把整个 frontmatter 重写成只有 name 和 description，这些高级字段一改就丢。
+        String existing=Files.isRegularFile(file)?new String(Files.readAllBytes(file),StandardCharsets.UTF_8):null;
+        String frontmatter=existing!=null?frontmatterOf(existing):null;
+        java.util.Map<String,String> replacements=new java.util.LinkedHashMap<String,String>();
+        replacements.put("name",name);
+        if(frontmatter==null||!description.isEmpty())
+            replacements.put("description",description.isEmpty()?"本地自定义技能":description);
+        String head=frontmatter==null?render(replacements):replaceTopLevelKeys(frontmatter,replacements);
+        String body="---\n"+head+"---\n\n"+content.trim()+"\n";
         AtomicFiles.writeText(file,body,StandardCharsets.UTF_8);Files.deleteIfExists(disabled);int copied=copyResources(resources,dir.resolve("assets"));
         return ToolResult.success("已保存技能: "+file+(copied>0?"；已收录 "+copied+" 个资源文件":"")
                 +(version.isEmpty()?"":"；修改前版本: "+version)+"。请用validate/audit校验，新建会话后生效");
+    }
+    /** 文件开头两个 --- 之间的 frontmatter 文本（不含定界符）；没有闭合的 frontmatter 返回 null */
+    static String frontmatterOf(String text){
+        if(text==null||!text.startsWith("---"))return null;
+        int end=text.indexOf("\n---",3);
+        return end<0?null:text.substring(3,end);
+    }
+    private static String render(java.util.Map<String,String> entries){
+        StringBuilder out=new StringBuilder();
+        for(java.util.Map.Entry<String,String> e:entries.entrySet())out.append(e.getKey()).append(": ").append(yamlScalar(e.getValue())).append('\n');
+        return out.toString();
+    }
+    /**
+     * 把 frontmatter 里的顶层键换成给定值；其余行（注释、未知键、嵌套结构、顺序）逐字保留，
+     * 被换掉的键原来的续行 / 列表项 / 块标量一并换掉。frontmatter 里没有的键追加在末尾。
+     */
+    static String replaceTopLevelKeys(String frontmatter,java.util.Map<String,String> replacements){
+        String[] lines=frontmatter.replace("\r\n","\n").split("\n",-1);
+        List<String> out=new ArrayList<String>();java.util.Set<String> written=new java.util.HashSet<String>();
+        int i=0;
+        while(i<lines.length&&lines[i].trim().isEmpty())i++;   // 开头的 --- 之后那个换行
+        for(;i<lines.length;i++){
+            String key=topLevelKey(lines[i]);
+            if(key!=null&&replacements.containsKey(key)){
+                out.add(key+": "+yamlScalar(replacements.get(key)));written.add(key);
+                int j=i+1;   // 跳过原块的缩进续行；块尾的空行是条目间的分隔，留在外面
+                while(j<lines.length&&(indented(lines[j])||lines[j].trim().isEmpty()))j++;
+                while(j>i+1&&lines[j-1].trim().isEmpty())j--;
+                i=j-1;continue;
+            }
+            out.add(lines[i]);
+        }
+        for(java.util.Map.Entry<String,String> e:replacements.entrySet())
+            if(!written.contains(e.getKey())){out.add(e.getKey()+": "+yamlScalar(e.getValue()));written.add(e.getKey());}
+        while(!out.isEmpty()&&out.get(out.size()-1).trim().isEmpty())out.remove(out.size()-1);
+        StringBuilder result=new StringBuilder();
+        for(String line:out)result.append(line).append('\n');
+        return result.toString();
+    }
+    /** frontmatter 里的一行是不是顶层键（`name: x`）；缩进的续行、列表项、注释都返回 null */
+    private static String topLevelKey(String line){
+        if(line.isEmpty()||line.charAt(0)==' '||line.charAt(0)=='\t'||line.charAt(0)=='#'||line.charAt(0)=='-')return null;
+        int colon=line.indexOf(':');
+        if(colon<=0)return null;
+        String after=line.substring(colon+1);
+        if(!after.isEmpty()&&after.charAt(0)!=' ')return null;   // 冒号后必须跟空格或行尾，排除 "a:b" 这类
+        String key=line.substring(0,colon).trim();
+        return key.isEmpty()||key.contains(" ")||key.contains("\t")?null:key;
+    }
+    private static boolean indented(String line){return line.startsWith(" ")||line.startsWith("\t");}
+    /** 单个字符串的 YAML 写法（SnakeYAML 负责引号与转义：含冒号、#、前后空格的一律加引号） */
+    private static String yamlScalar(String value){
+        String dumped=new org.yaml.snakeyaml.Yaml().dump(value==null?"":value);
+        int end=dumped.indexOf("\n...\n");
+        return end>=0?dumped.substring(0,end):dumped.trim();
     }
     private ToolResult validate(String name,Path dir,boolean audit)throws Exception {
         Path file=Files.exists(dir.resolve("SKILL.md"))?dir.resolve("SKILL.md"):dir.resolve("SKILL.md.disabled");

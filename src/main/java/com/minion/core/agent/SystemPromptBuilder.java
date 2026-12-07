@@ -196,14 +196,17 @@ public class SystemPromptBuilder {
         if (!projectMd.isEmpty()) {
             sb.append("\n\n=== 项目介绍 ===\n").append(projectMd.trim());
         }
-        if (allSkills != null && !allSkills.isEmpty()) {
+        // disable-model-invocation 的技能只能由用户经 /skill 调用，不向模型暴露（SkillTool 也会拒绝模型调用）
+        List<Skill> modelVisible = new ArrayList<Skill>();
+        if (allSkills != null) for (Skill s : allSkills) if (!s.disableModelInvocation) modelVisible.add(s);
+        if (!modelVisible.isEmpty()) {
             sb.append("\n\n=== 可用技能 ===\n");
             sb.append("当任务与某技能描述匹配时，调用 Skill 工具加载（正文将作为一条用户消息注入，立即生效）。")
               .append("技能描述是路由条件——先看\"何时用/何时不用\"，匹配才加载，不匹配不要加载。")
               .append("同一技能不要重复加载；技能正文中引用的 Claude Code 专属机制（plan mode、ExitPlanMode、/loop 等）在本环境中不可用，相关审查确认用 AskUserQuestion 代替。\n");
             sb.append("技能源文件可能在工作路径之外，如需读取技能参考文档，可直接用 Read 工具读取其绝对路径：\n");
             sb.append("[内置] 来自软件配置 skills.dir；[项目] 来自当前工作空间的项目级技能路径，同名时项目级优先。\n");
-            List<Skill> sorted = new ArrayList<Skill>(allSkills);
+            List<Skill> sorted = new ArrayList<Skill>(modelVisible);
             Collections.sort(sorted, Comparator.comparing((Skill s) -> String.valueOf(s.name))
                     .thenComparing(s -> String.valueOf(s.source)).thenComparing(s -> String.valueOf(s.file)));
             for (Skill s : sorted) sb.append("- ").append(s.hint()).append("（").append(s.file).append("）\n");

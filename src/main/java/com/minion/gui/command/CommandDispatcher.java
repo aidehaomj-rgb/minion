@@ -542,19 +542,36 @@ public class CommandDispatcher {
         return sb.toString();
     }
 
+    /** /skill <名> [参数]：与模型调用同一条链路（AgentLoop.loadSkillByUser → SkillTool），
+     *  正文展开、fork、常驻限额都不再被绕过。fork 子代理 / 内联 shell 会阻塞（模型调用、确认弹窗），
+     *  而且可能跑很久：单独起线程，不占会话工作线程池（/compact、/pin 等命令还要用它），结果回到系统行。 */
     private String dispatchSkill(SessionHandle h, String[] parts) {
         if (parts.length < 2) return "用法: /skill <技能名> [参数]（/skills 查看列表）";
-        for (Skill s : skillsOf(h)) {
-            if (s.name.equalsIgnoreCase(parts[1])) {
-                String args = joinTail(parts, 2);
-                h.loop.offerSkillLoad(s, args);
-                if (args.isEmpty()) {
-                    return "已加载技能: " + s.name + "（正文将注入，下一轮请求生效）";
+        String typed = parts[1], args = joinTail(parts, 2);
+        Skill skill = null;
+        for (Skill s : skillsOf(h)) if (s.name.equalsIgnoreCase(typed)) { skill = s; break; }
+        if (skill == null || h.loop == null) return "未找到技能: " + typed + "（/skills 查看列表）";
+        final String name = skill.name;   // 提示里用技能的规范名，不用用户敲的大小写
+        if (h.loop.skillInvocationMayBlock(name)) {
+            Thread runner = new Thread(new Runnable() {
+                @Override public void run() {
+                    h.controller.onSystem(skillLoadMessage(h.loop.loadSkillByUser(name, args), name, args));
                 }
-                return "已加载技能: " + s.name + "（含参数: " + args + "，下一轮请求生效）";
-            }
+            }, "minion-skill-" + name);
+            runner.setDaemon(true);
+            runner.start();
+            return "正在加载技能: " + name + "（要跑 fork 子代理或内联 shell，完成后在系统提示里给结果）";
         }
-        return "未找到技能: " + parts[1] + "（/skills 查看列表）";
+        return skillLoadMessage(h.loop.loadSkillByUser(name, args), name, args);
+    }
+
+    private static String skillLoadMessage(com.minion.core.tools.ToolResult result, String name, String args) {
+        if (result == null) return "技能 " + name + " 加载失败：没有返回结果";
+        if (result.output == null) return "技能 " + name + " 加载失败：没有返回结果";
+        // 未找到、已常驻、超限、fork 结果：原样转述；只有真正加载成功才换成给用户的说法
+        if (!result.ok || !result.output.startsWith("已加载技能")) return result.output;
+        if (args.isEmpty()) return "已加载技能: " + name + "（正文将注入，下一轮请求生效）";
+        return "已加载技能: " + name + "（含参数: " + args + "，下一轮请求生效）";
     }
 
     /** 尾随文字拼接为技能参数（split 已折叠连续空白，此处以单空格还原） */

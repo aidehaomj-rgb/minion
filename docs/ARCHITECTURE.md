@@ -257,6 +257,14 @@ com.minion
 - **仍然走 Java 回退的情形**：没有 rg；rg 退出码 >1（如环视、反向引用这类 Rust 正则不支持的语法）；正则含非 ASCII 字符或 `\b\w\d\s` 这类转义（rg 按 UTF-8 搜索，GBK 文件里的中文会漏配，Java 遍历有 GBK 回退）；搜索根是单个文件。`multiline=true` 只在 rg 路径可用，回退时明确报错，不悄悄按行匹配。
 - **rg 进程挂进 Job**：`RipgrepSidecar.Guard` 启动时 `ProcessCleanup.track`，`close()` 时释放（Grep / Glob / 项目搜索对话框共用）。rg 是控制台程序，启动时会带一个 `conhost.exe`，`track()` 的收养逻辑把它一并挂进 Job，关闭时一起收掉、不留孤儿。JVM 里第一次 `track()` 要先加载 JNA（约 300ms），瞬间就结束的进程可能来不及挂入——`track()` 返回 false、不跟踪，不影响结果。
 
+### W3 技能发现、斜杠技能、frontmatter 与 MonitorTool
+
+- **嵌套技能发现**：`SessionManager.applySkillEnhancements` 现在**总是**创建 `SkillPathActivation`（没有条件技能也建）；以前条件技能为空就置 `null`，`AgentLoop.notifySkillActivation` 见 `null` 直接返回，子目录里的 `.minion/skills` 永远发现不了。向上发现以工作区根为上界（`AgentLoop` 每次传 `workspace.workDir()` 的当前值，根目录可热更新、会话可能切进 worktree），越不出工作区。是否“不可见”自顶向下判断：目录自己或任一祖先在固定名单（`.git`、`node_modules`、`target`、`build`、`dist`）里，或被 `.gitignore` 忽略（`GitignoreFilter.isIgnoredDirectory`，祖先被忽略即整棵子树），那里的技能不生效；`.minion/` 自己被忽略不算（项目常把它写进 `.gitignore`，技能照样可用）。会话快照里已有的同名技能不再重复提示。嵌套技能目录有扫描缓存：指纹只取技能文件的（路径, mtime, 大小），目录时间戳不进指纹（NTFS 上目录的修改时间在新建之后还会再变一次，刚建好就比对必然失配）。无界面模式（`HeadlessRunner`）没有接这条装配，行为不变。静态 `SkillPathActivation.discoverNested(Path)` 保留旧行为（不设上界），只为既有调用方。
+- **`disable-model-invocation`**：这类技能不向模型暴露——`SystemPromptBuilder` 与 `DynamicContextBuilder` 的技能清单都滤掉它，路径激活也不提示；仍然收进会话技能清单，用户 `/skill` 可以调用。
+- **斜杠技能走同一条链路**：`/skill <名> [参数]` 和 `/<技能名>` 都经 `AgentLoop.loadSkillByUser` → `SkillTool.executeUserInvoked`，正文展开（`$ARGUMENTS`、`${SKILL_DIR}`、命名参数、内联 shell 三道检查）、`context: fork`、24000 字符常驻限额全部生效。以前 `CommandDispatcher` 直接 `offerSkillLoad(原文)`，这些全被绕过。会不会阻塞由 `SkillTool.mayBlock` 判断（fork 子代理 / 内联 shell）：会阻塞的单独起线程跑、结果回到系统行，不占会话工作线程池；其余同步返回。“是不是用户调用”是 `executeUserInvoked` 这个入口自带的内部标志，`SkillTool.execute`（模型调用）**不再读参数 JSON 里的 `userGesture`**——那个字段出自模型，以前模型自己写上就能绕过 `disable-model-invocation`。
+- **`SkillAdminTool`**：`update` 只换 `name` 与 `description`（没传 `description` 沿用原来的），其余 frontmatter 键（`when_to_use`、`paths`、`context`、`allowed-tools`、`argument-hint`、`arguments`、`model`、`version`、`agent`、`disable-model-invocation`，连同注释和未知键）逐字保留；以前整个 frontmatter 被重写成只剩 `name` 和 `description`。`create` / `capture` / `import` / `rollback` / `enable` / `disable` 成功后回调装配方，`SessionManager` 用它清空间级技能快照缓存（`skillCache`，已换成并发容器）——此前新建会话还会拿到改动前的缓存。改动仍然在新建会话时生效，已开着的会话不变。
+- **后台线程不写 `session.messages`**：`Session.controlNoticeSink` 由 `AgentLoop` 构造时绑到它的 `pendingControlNotices`（线程安全队列），循环关闭时解绑；后台工具一律 `session.postControlNotice(...)`，只入队。`AgentLoop` 在轮边界排空（工具结果全部落完、下一轮请求前；循环空闲时入队的等下一轮开始）。`MonitorTool` 以前由监听线程直接 `session.messages.add`：遍历历史的线程会抛 `ConcurrentModificationException`，还可能把消息插进 `assistant(tool_calls)` 与 `tool` 结果之间（OpenAI 兼容网关 400）。`ControlNoticeBoundaryTest` 钉住这两点。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

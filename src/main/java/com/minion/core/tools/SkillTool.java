@@ -18,7 +18,9 @@ import java.util.Map;
  *  判重以有界当前技能投影为准，不能把历史存在当作仍常驻。
  *  §7.1 增强：正文展开（$ARGUMENTS/命名参数/${SKILL_DIR}/${SESSION_ID}）、内联 shell
  *  三道检查（分析器→权限→信任；插件/MCP 来源默认禁）、context:fork 经受限子代理隔离执行、
- *  disable-model-invocation 拒模型自动调用、技能基目录提示（二级加载）。 */
+ *  disable-model-invocation 拒模型自动调用、技能基目录提示（二级加载）。
+ *  两条入口共用 {@link #load}：模型调用（{@link #execute}）和用户经 /skill 的显式调用
+ *  （{@link #executeUserInvoked}）——斜杠技能不再绕过展开 / fork / 常驻限额。 */
 public class SkillTool implements Tool {
 
     private final AgentLoop loop;
@@ -64,32 +66,59 @@ public class SkillTool implements Tool {
 
     @Override
     public ToolResult execute(JsonObject args) {
-        List<Skill> all = loop.allSkills();
-        if (all == null || all.isEmpty()) {
-            return ToolResult.error("当前无可用的技能（未配置技能目录 skills.dir 或无技能文件）");
-        }
         String name = args.has("name") && !args.get("name").isJsonNull()
                 ? args.get("name").getAsString() : "";
         if (name.trim().isEmpty()) {
             return ToolResult.error("缺少参数 name（技能名），请参考可用技能列表");
         }
-        Skill skill = null;
-        for (Skill s : all) {
-            if (s.name.equalsIgnoreCase(name)) { skill = s; break; }
-        }
-        if (skill == null) {
-            return ToolResult.error("未找到技能: " + name + "（/skills 查看可用列表）");
-        }
-        // §7.1 disable-model-invocation：仅用户 /skill 显式调用（用户路由携带 userGesture 标记）
-        if (skill.disableModelInvocation && !args.has("userGesture")) {
-            return ToolResult.error("技能 " + skill.name + " 设置了 disable-model-invocation，"
-                    + "只能由用户经 /skill 命令显式调用");
-        }
         String argsText = args.has("args") && !args.get("args").isJsonNull()
                 ? args.get("args").getAsString() : null;
         if (argsText != null && argsText.trim().isEmpty()) argsText = null;
-        Map<String, String> named = namedOf(args);
+        // 模型调用：参数 JSON 里的任何字段（包括 userGesture）都出自模型，不能当作“用户显式调用”的凭据
+        return load(name.trim(), argsText, namedOf(args), false);
+    }
 
+    /**
+     * 用户经 /skill（或技能别名）显式调用：与模型调用同一条渲染 / 展开 / fork / 常驻链路，
+     * 区别只在“用户调用”这个内部可信标志——disable-model-invocation 的技能只放行这条路。
+     */
+    public ToolResult executeUserInvoked(String skillName, String argsText) {
+        if (skillName == null || skillName.trim().isEmpty()) {
+            return ToolResult.error("缺少参数 name（技能名），请参考可用技能列表");
+        }
+        String args = argsText == null || argsText.trim().isEmpty() ? null : argsText;
+        return load(skillName.trim(), args, null, true);
+    }
+
+    /** 这次调用会不会阻塞（fork 子代理、内联 shell）：分发方据此决定要不要挪到会话工作线程 */
+    public boolean mayBlock(String skillName) {
+        Skill skill = find(skillName);
+        if (skill == null) return false;
+        if (skill.isFork() && loop.skillsExtended) return true;
+        return !SkillExpansion.extractShellInjections(skill.instructions).isEmpty();
+    }
+
+    private Skill find(String name) {
+        List<Skill> all = loop.allSkills();
+        if (all == null) return null;
+        for (Skill s : all) if (s.name.equalsIgnoreCase(name)) return s;
+        return null;
+    }
+
+    private ToolResult load(String name, String argsText, Map<String, String> named, boolean userInvoked) {
+        List<Skill> all = loop.allSkills();
+        if (all == null || all.isEmpty()) {
+            return ToolResult.error("当前无可用的技能（未配置技能目录 skills.dir 或无技能文件）");
+        }
+        Skill skill = find(name);
+        if (skill == null) {
+            return ToolResult.error("未找到技能: " + name + "（/skills 查看可用列表）");
+        }
+        // §7.1 disable-model-invocation：只放行用户经 /skill 的显式调用（内部标志，不是模型参数）
+        if (skill.disableModelInvocation && !userInvoked) {
+            return ToolResult.error("技能 " + skill.name + " 设置了 disable-model-invocation，"
+                    + "只能由用户经 /skill 命令显式调用");
+        }
         // §7.1 正文展开（变量替换 + 内联 shell 三道检查）
         String expanded;
         try {

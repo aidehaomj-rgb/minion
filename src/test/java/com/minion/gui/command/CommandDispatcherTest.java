@@ -22,6 +22,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -153,6 +154,76 @@ public class CommandDispatcherTest {
     @Test public void skill_missingArgShowsUsage() {
         String r = dispatcher.dispatch(h, "/skill");
         assertTrue(r.contains("用法"));
+    }
+
+    // ==================== 2026-12-07 W3-2：/skill 与技能别名走 SkillTool 的完整链路 ====================
+
+    private Skill skill(String name, String file, String body, String context, boolean disableModelInvocation) {
+        return new Skill(name, "描述 " + name, body, file, Skill.SOURCE_GLOBAL,
+                null, null, null, null, null, null, disableModelInvocation, true, context, null, null);
+    }
+
+    private Path skillFile(String name) throws Exception {
+        Path file = tmp.newFolder("skills-" + name).toPath().resolve(name).resolve("SKILL.md");
+        java.nio.file.Files.createDirectories(file.getParent());
+        java.nio.file.Files.write(file, ("---\nname: " + name + "\n---\n\n正文\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return file;
+    }
+
+    /** 以前 /skill 直接入队原文：$ARGUMENTS、${SKILL_DIR} 原样进上下文 */
+    @Test public void slashSkillExpandsArgumentsAndSkillDir() throws Exception {
+        Path file = skillFile("deploy");
+        h.loop.setAllSkills(Arrays.asList(skill("deploy", file.toString(),
+                "参数=[$ARGUMENTS]\n技能目录=${SKILL_DIR}", "inline", false)));
+        String r = dispatcher.dispatch(h, "/skill deploy prod-01");
+        assertTrue(r, r.contains("已加载技能: deploy") && r.contains("prod-01"));
+        llm.addTurn("好的。" + AgentLoop.TASK_COMPLETE_MARKER);
+        h.loop.runUserTurn("开始");
+        Message injected = h.loop.messages().get(0);
+        assertTrue(injected.content, injected.content.contains("参数=[prod-01]"));
+        assertTrue(injected.content, injected.content.contains("技能目录=" + file.getParent()));
+        assertFalse("展开后的正文才进上下文，不是原文", injected.content.contains("$ARGUMENTS"));
+    }
+
+    @Test public void skillAliasTakesTheSamePathAsSlashSkill() throws Exception {
+        Path file = skillFile("verify");
+        h.loop.setAllSkills(Arrays.asList(skill("verify", file.toString(), "检查 ${SKILL_DIR} 的产物：$ARGUMENTS", "inline", false)));
+        String r = dispatcher.dispatch(h, "/verify 报表.xlsx");
+        assertTrue(r, r.contains("已加载技能: verify"));
+        llm.addTurn("好的。" + AgentLoop.TASK_COMPLETE_MARKER);
+        h.loop.runUserTurn("开始");
+        Message injected = h.loop.messages().get(0);
+        assertTrue(injected.content, injected.content.contains("检查 " + file.getParent() + " 的产物：报表.xlsx"));
+    }
+
+    /** context: fork 的技能经 /skill 调用也走 fork 子代理（在会话工作线程跑），结果回到系统行，正文不进主上下文 */
+    @Test public void forkSkillRunsASubAgentAndReportsToTheSystemLine() throws Exception {
+        Path file = skillFile("review-me");
+        h.loop.setAllSkills(Arrays.asList(skill("review-me", file.toString(), "按清单审查", "fork", false)));
+        llm.addTurn("fork 子代理给出的结果");   // fork 的 SubAgentLoop 与主循环共用同一个 LLM 客户端
+        String r = dispatcher.dispatch(h, "/skill review-me 模块A");
+        assertTrue(r, r.contains("正在加载技能: review-me"));
+        boolean reported = false;
+        for (long deadline = System.currentTimeMillis() + 20_000; System.currentTimeMillis() < deadline && !reported; Thread.sleep(50))
+            for (EventList.Ev e : controller.eventList().snapshot())
+                if (e.kind == EventList.Kind.SYSTEM && e.text != null
+                        && e.text.contains("fork 子代理执行结果") && e.text.contains("fork 子代理给出的结果")) reported = true;
+        assertTrue("fork 结果应回到系统行", reported);
+        assertTrue("fork 技能的正文不进主上下文", h.loop.messages().isEmpty());
+    }
+
+    /** disable-model-invocation：模型在自己参数里写 userGesture 不算用户调用；用户经 /skill 才可以 */
+    @Test public void userOnlySkillIsRefusedForTheModelEvenWithAForgedFlag() throws Exception {
+        Path file = skillFile("user-only");
+        h.loop.setAllSkills(Arrays.asList(skill("user-only", file.toString(), "只给用户的流程", "inline", true)));
+        com.minion.core.tools.ToolResult forged = new com.minion.core.tools.SkillTool(h.loop).execute(
+                com.google.gson.JsonParser.parseString("{\"name\":\"user-only\",\"userGesture\":true}").getAsJsonObject());
+        assertFalse(forged.output, forged.ok);
+        assertTrue(forged.output, forged.output.contains("disable-model-invocation"));
+        assertTrue("被拒绝的调用不进上下文", h.loop.messages().isEmpty());
+        String r = dispatcher.dispatch(h, "/skill user-only");
+        assertTrue(r, r.contains("已加载技能: user-only"));
     }
 
     @Test public void skill_unknownName() {

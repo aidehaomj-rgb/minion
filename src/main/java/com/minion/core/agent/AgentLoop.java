@@ -891,6 +891,8 @@ public class AgentLoop {
         // restoreSession/startNewSession 原地装载保证引用持续有效——与旧 Main 接线语义一致；
         // 每会话独立 registry 下模型可见 todo 工具，此前仅 TaskTool 自动注册导致 TodoWrite 静默丢失）
         registry.register(new com.minion.core.tools.TodoWriteTool(session.todos));
+        // 后台工具（Monitor）的控制消息经 Session 转进本循环的轮边界通道，不再直写 session.messages
+        session.controlNoticeSink = controlNoticeSink;
         this.askUserTool = new com.minion.core.tools.AskUserQuestionTool(new AgentUi() {
             @Override public void onAskUserStart(String question) {
                 session.taskState.runtimePhase="waiting_user";AgentLoop.this.ui.onAskUserStart(question);
@@ -1261,6 +1263,16 @@ public class AgentLoop {
      */
     private final java.util.concurrent.ConcurrentLinkedQueue<Message> pendingControlNotices =
             new java.util.concurrent.ConcurrentLinkedQueue<Message>();
+    /** 绑给 Session.controlNoticeSink 的那一个实例：关闭时按引用比对解绑，不误摘别的循环绑上的 */
+    private final java.util.function.Consumer<Message> controlNoticeSink = this::queueControlNotice;
+
+    /** 后台线程（Monitor、技能路径激活、后台子 Agent）投递控制消息的唯一入口：只入队，不碰 session.messages */
+    public void queueControlNotice(Message notice) {
+        if (notice != null) pendingControlNotices.add(notice);
+    }
+
+    /** 测试 / 诊断视图：等待在轮边界注入的控制消息条数 */
+    public int pendingControlNoticeCount() { return pendingControlNotices.size(); }
 
     private void drainControlNotices() {
         List<Message> batch = new ArrayList<Message>();
@@ -1648,6 +1660,24 @@ public class AgentLoop {
 
     /** 技能加载入队（手动 /skill 与 Skill 工具共用）；同名已在队列 → 跳过（同轮防重复插入） */
     public void offerSkillLoad(Skill skill) { offerSkillLoad(skill, null); }
+
+    /**
+     * 用户显式加载技能（/skill 与技能别名的统一入口）：走 SkillTool 的完整链路——正文展开、fork、常驻限额——
+     * 并带上内部可信的“用户调用”标志。以前斜杠命令直接 offerSkillLoad 原文，这些全都绕过。
+     */
+    public ToolResult loadSkillByUser(String name, String argsText) {
+        Tool skill = registry == null ? null : registry.get("skill");
+        if (!(skill instanceof com.minion.core.tools.SkillTool))
+            return ToolResult.error("当前会话没有可用的 Skill 工具，无法加载技能: " + name);
+        return ((com.minion.core.tools.SkillTool) skill).executeUserInvoked(name, argsText);
+    }
+
+    /** 这次用户加载会不会阻塞（fork 子代理、内联 shell）：分发方据此决定要不要挪到会话工作线程 */
+    public boolean skillInvocationMayBlock(String name) {
+        Tool skill = registry == null ? null : registry.get("skill");
+        return skill instanceof com.minion.core.tools.SkillTool
+                && ((com.minion.core.tools.SkillTool) skill).mayBlock(name);
+    }
 
     /** 技能加载入队（带参数）：参数以「用户参数: <文本>」附加在技能正文后注入；
      *  去重按技能名——同名不同参数连调，第二次跳过（参数以第一次为准） */
@@ -2190,6 +2220,7 @@ public class AgentLoop {
     /** 关闭工具执行池（会话删除/应用退出时调用；daemon 线程，shutdownNow 不等任务完成） */
     public void shutdown() {
         sessionHooks.disable();
+        if (session.controlNoticeSink == controlNoticeSink) session.controlNoticeSink = null;   // 之后后台投递直接丢弃
         runtimeJobWait.cancel();
         for(com.minion.core.tools.db.DbTool db:boundDatabaseTools)db.shutdown();
         RuntimeJobRegistry jobs=runtimeJobs;if(jobs!=null)try{jobs.close();}catch(java.io.IOException ignored){}
@@ -4480,8 +4511,16 @@ public class AgentLoop {
         com.minion.core.skills.SkillPathActivation activation = skillPathActivation;
         if (activation == null || !skillsExtended || interrupted) return;
         java.util.List<Skill> newly = new ArrayList<Skill>(activation.onFileTouched(touched.toString()));
-        for (Skill nested : com.minion.core.skills.SkillPathActivation.discoverNested(touched))
-            if (activation.adopt(nested)) newly.add(nested);
+        // 向上发现嵌套 .minion/skills：上界传工作区根的当前值（根目录可热更新、会话可能切进 worktree），越不出工作区
+        java.nio.file.Path bound = workspace == null ? null
+                : java.nio.file.Paths.get(workspace.workDir());
+        for (Skill nested : activation.discoverNestedWithin(touched, bound)) {
+            boolean alreadyVisible = false;   // 会话快照里已有的（顶层项目技能）不用再提示
+            for (Skill s : allSkills) if (s.name.equalsIgnoreCase(nested.name)) { alreadyVisible = true; break; }
+            if (!alreadyVisible && activation.adopt(nested)) newly.add(nested);
+        }
+        // disable-model-invocation 的技能收进清单供用户 /skill 调用，但不提示模型去加载
+        for (int i = newly.size() - 1; i >= 0; i--) if (newly.get(i).disableModelInvocation) newly.remove(i);
         if (newly.isEmpty()) return;
         StringBuilder hint = new StringBuilder("[技能激活] ");
         for (Skill s : newly) hint.append(s.hint()).append("；");

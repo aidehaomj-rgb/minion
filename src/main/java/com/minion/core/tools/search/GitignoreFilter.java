@@ -58,6 +58,28 @@ public final class GitignoreFilter {
         return name != null && ".git".equals(name.toString());
     }
 
+    /**
+     * root 下的某个目录是否被忽略：祖先目录被忽略即整棵子树忽略（与 git 一致），.git 恒忽略；
+     * 逐层加载沿途的 .gitignore，规则就近叠加。目录不在 root 内、或就是 root 本身 → 不忽略；
+     * 读不到 .gitignore 时按无规则处理。用于“某个路径上的东西要不要生效”这类单点判断。
+     */
+    public static boolean isIgnoredDirectory(Path root, Path dir) {
+        Path base = root.toAbsolutePath().normalize(), target = dir.toAbsolutePath().normalize();
+        if (!target.startsWith(base) || target.equals(base)) return false;
+        try {
+            GitignoreFilter filter = new GitignoreFilter(base);
+            Path current = base;
+            for (Path part : base.relativize(target)) {
+                current = current.resolve(part);
+                if (isAlwaysSkippedDirectory(current) || filter.isIgnored(current, true)) return true;
+                filter.enterDirectory(current);
+            }
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
+        return false;
+    }
+
     public boolean isIgnored(Path path, boolean isDir) {
         Path abs = path.toAbsolutePath().normalize();
         if (abs.equals(root)) return false;
