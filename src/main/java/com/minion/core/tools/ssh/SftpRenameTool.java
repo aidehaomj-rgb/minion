@@ -18,7 +18,7 @@ public class SftpRenameTool extends SshTool {
     public String description() {
         SshConnection c = current();
         if (c == null) {
-            return "在 ssh 当前连接远端改名或移动文件/目录（当前未选择连接，调用会返回提示，请在 设置 → 工具 → ssh 中选择）。"
+            return "在 ssh 当前连接远端改名或移动文件/目录（当前未选择连接，调用会返回提示，请在 设置 → 插件与工具 → ssh 中选择）。"
                     + "srcPath 原路径；dstPath 目标路径。";
         }
         return "在 ssh 当前连接（" + c.label() + "）远端改名/移动（同一服务器内）。"

@@ -117,7 +117,7 @@ public class Main {
                 }));
 
         // 可插拔工具（tools.json）：浏览器懒启动 Chrome、数据库每次调用新建连接；
-        // 四项默认不启用，启用状态由设置页「工具」页实时改，全局会话下一轮请求生效
+        // 四项默认不启用，启用状态由设置页「插件与工具」页实时改，全局会话下一轮请求生效
         final ToolPluginManager plugins = new ToolPluginManager(
                 ToolStore.load(jarDir, secretStore, config.credentialsProtect()));
 

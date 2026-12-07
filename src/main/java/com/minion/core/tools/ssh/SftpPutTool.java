@@ -21,7 +21,7 @@ public class SftpPutTool extends SshTool {
     public String description() {
         SshConnection c = current();
         if (c == null) {
-            return "上传本地文件到 ssh 当前连接的远端（当前未选择连接，调用会返回提示，请在 设置 → 工具 → ssh 中选择）。"
+            return "上传本地文件到 ssh 当前连接的远端（当前未选择连接，调用会返回提示，请在 设置 → 插件与工具 → ssh 中选择）。"
                     + "localPath 本地文件路径（工作区内）；remotePath 远端目标路径。会覆盖同名远端文件（弹确认）。";
         }
         return "上传本地工作区文件到 ssh 当前连接（" + c.label() + "）的远端。"

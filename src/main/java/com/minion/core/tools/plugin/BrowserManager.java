@@ -16,7 +16,7 @@ public class BrowserManager {
 
     /** 未就绪（未配置 path）时 4 个浏览器工具共用的指引文案 */
     public static final String NOT_READY =
-            "浏览器未就绪：请在 设置 → 工具 → 浏览器操作 → 配置 中填写浏览器路径";
+            "浏览器未就绪：请在 设置 → 插件与工具 → 浏览器操作 → 配置 中填写浏览器路径";
 
     private BrowserConfig config;
     private ChromeLauncher launcher;

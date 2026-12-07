@@ -120,7 +120,7 @@ jar 自举行为（启动器内置，双击 / 命令行同样生效）：
 | `model.json` | 模型配置（多模型：url/apiKey/modelName/provider/thinking/maxContextTokens/stableContextTokens（即「自动压缩点」，0 = 默认 150K）等）；设置窗「模型」页管理 |
 | `config.properties` | python.path（Anaconda/Python）、permission/confirm（权限模式与高危确认）、context（输出/读取策略）、agent（工具空输出占位）、paths（空间外读/写）、skills.dir（技能目录）、boot.console（自举控制台窗口开关）；设置窗「基础设置」页可改并可浏览选择 Python 和技能目录；浏览器改由 `tools.json` 管理 |
 | `mcp.json` | MCP 服务器列表（名称/传输/命令/参数/环境变量/URL/请求头/启用开关）；设置窗「MCP」页管理（列表+状态点+启用开关+新建/编辑/删除/重连） |
-| `tools.json` | 可插拔工具配置：`browser`（路径/端口/用户数据目录/无头/超时 + 启用）、`mysql`/`postgresql`/`oracle`（启用 + 数据源列表 + 当前选中）、`ssh`（启用 + 连接列表 + 当前选中）；设置窗「工具」页管理，改动即落盘、全局会话下一轮生效 |
+| `tools.json` | 可插拔工具配置：`browser`（路径/端口/用户数据目录/无头/超时 + 启用）、`mysql`/`postgresql`/`oracle`（启用 + 数据源列表 + 当前选中）、`ssh`（启用 + 连接列表 + 当前选中）；设置窗「插件与工具」页管理，改动即落盘、全局会话下一轮生效 |
 
 工作空间弹窗（新建/修改）各字段的填写要求与含义：
 
@@ -247,9 +247,9 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 
 ## 浏览器工具(登录、点击、查询、调试网页)
 
-对接本机 Chrome(CDP 协议,零额外依赖)。首次使用自动启动 Chrome(默认有头窗口,便于观察调试;自动化场景可配置无头)。**默认不启用**——在 设置 → 工具 勾选「浏览器操作」的启用开关并在「配置」里填好浏览器路径后，模型才看得到这几个工具（改完下一轮对话即生效；配置保存会关闭已由本软件启动的 Chrome 并按新配置重建，已打开的页面随之关闭）。
+对接本机 Chrome(CDP 协议,零额外依赖)。首次使用自动启动 Chrome(默认有头窗口,便于观察调试;自动化场景可配置无头)。**默认不启用**——在 设置 → 插件与工具 勾选「浏览器操作」的启用开关并在「配置」里填好浏览器路径后，模型才看得到这几个工具（改完下一轮对话即生效；配置保存会关闭已由本软件启动的 Chrome 并按新配置重建，已打开的页面随之关闭）。
 
-配置项（存 `tools.json`，设置窗「工具」页管理）：
+配置项（存 `tools.json`，设置窗「插件与工具」页管理）：
 
     path=          # Chrome 可执行文件路径,留空自动探测常见安装位置(也可改配置)
     port=9222      # 调试端口(Chrome 默认只绑定本机,不暴露局域网)
@@ -292,9 +292,9 @@ Playwright 示例（需要 Node.js 18+，可在 [nodejs.org](https://nodejs.org)
 1. 设置 → MCP → 新建：名称 `playwright`、传输 `stdio`、命令 `npx`、参数 `@playwright/mcp`，保存后勾选「启用」
 2. 新建会话，对话里让模型「打开 https://www.baidu.com 并返回标题」→ 模型会调用 playwright 的浏览器工具完成操作
 
-与浏览器（CDP）工具的关系：MCP 是独立通道，二者可共存；浏览器工具需在 设置 → 工具 页启用并配置路径后才可用（未启用时模型看不到这些工具，MCP 不受影响）。
+与浏览器（CDP）工具的关系：MCP 是独立通道，二者可共存；浏览器工具需在 设置 → 插件与工具 页启用并配置路径后才可用（未启用时模型看不到这些工具，MCP 不受影响）。
 
-## 可插拔工具与只读数据库工具（设置 → 工具）
+## 可插拔工具与只读数据库工具（设置 → 插件与工具）
 
 默认全部不启用。启用开关就是「工具描述是否注入」的开关——不启用时模型在系统提示与 schemas 里完全看不到该工具，调用返回「工具不存在或已停用」。改动即落盘 `tools.json`，全局会话下一轮请求生效，无需重启。
 
@@ -303,14 +303,14 @@ Playwright 示例（需要 Node.js 18+，可在 [nodejs.org](https://nodejs.org)
   - **只支持读操作**：SQL 白名单（SELECT/WITH/SHOW/DESC/DESCRIBE/EXPLAIN，拒绝多语句与 INTO OUTFILE / FOR UPDATE 等），连接层 setReadOnly(true)，且每次调用**新建连接、用后即关**（不落连接池）——建议给只读账号（低权限）以求纵深防御
   - postgreSQL 仅支持 query；schema/describe 会返回禁用提示（MySQL/Oracle 支持 query+schema+describe）
   - 结果上限 100 行（超出在表头标注「行数超上限，已截断」）、单格超 120 字符截断、超 30k 字符落盘到会话临时目录并给路径
-  - 数据源在 设置 → 工具 的行内下拉框选择当前数据源（切换即落盘生效，无需进管理弹窗），「数据源管理」里新建/修改/删除/测试连接；URL 示例：
+  - 数据源在 设置 → 插件与工具 的行内下拉框选择当前数据源（切换即落盘生效，无需进管理弹窗），「数据源管理」里新建/修改/删除/测试连接；URL 示例：
     - MySQL：`jdbc:mysql://127.0.0.1:3306/db?useSSL=false&allowPublicKeyRetrieval=true&useInformationSchema=true`（连 5.x 需前两项；`useInformationSchema=true` 让表注释 REMARKS 有值）
     - PostgreSQL：`jdbc:postgresql://127.0.0.1:5432/db`
     - Oracle：`jdbc:oracle:thin:@127.0.0.1:1521:ORCL`
   - 密码明文存 `tools.json`（与 `model.json` 的 apiKey 同口径）；长查询 300 秒超时，超时不一定真能打断数据库侧的查询
 - **ssh**（远程运维）：`SshExec`（远程执行命令，危险命令如 rm/dd/systemctl/apt 弹确认，默认超时 120s，输出超长自动截断落盘）+ `SftpLs`/`SftpGet`/`SftpPut`/`SftpRm`/`SftpMkdir`/`SftpRename` 六文件操作（SftpPut 覆盖与 SftpRm 删除弹确认；SftpRm 不递归，递归删除用 SshExec 的 rm -rf）
   - tools.json 段 `ssh`：`enabled` + `current` + `connections[]`（name/host/port/user/password/privateKeyPath/passphrase）；密码与私钥口令明文存（与 apiKey 同口径）
-  - 设置 → 工具 → ssh：启用开关 + 当前连接下拉 + 「连接管理」（表单先选「密码/私钥」再填对应项，保存时两套字段互斥）
+  - 设置 → 插件与工具 → ssh：启用开关 + 当前连接下拉 + 「连接管理」（表单先选「密码/私钥」再填对应项，保存时两套字段互斥）
   - 认证支持密码与私钥（可选口令）；连接/命令均每次新建即关；known_hosts 指纹默认校验（`ssh.strictHostKey=true`，§4.8 TOFU：首次连接记录、之后变化即拒）；限内网/测试服务器要在 `config.properties` 写 `ssh.strictHostKey=false` 才回退 `StrictHostKeyChecking=no`
   - 依赖：com.github.mwiede:jsch 2.28.7（JDK8 兼容、零传递依赖）
 

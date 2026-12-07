@@ -55,7 +55,8 @@ com.minion
 | session/EventList | 事件缓冲：工作线程写、FX 线程读（`bind(true)` 全量重放） |
 | session/AutoScrollPolicy | 消息区自动滚动贴底策略（纯逻辑，无 JavaFX 依赖，归一化语义）：sync(vvalue,eps) 滚动位置变化重算贴底（动态半屏容差 eps=0.5×视口高/可滚动行程，随内容变长收窄；eps>=1 恒贴底），forceFollow() 用户发消息强制贴底；MainWindow 监听 vvalue + 内容节点 layoutBounds 高度变化驱动置底（vmax 恒 1.0 不可用，无 onVmaxChanged） |
 | WheelScrollAccelerator | 正文消息区滚轮加速：ScrollEvent 过滤器把滚轮增量换算为固定像素（每格 100px，Windows WHEEL_DELTA=40 基准，平滑滚轮小数增量连续换算），setVvalue + consume 阻止皮肤默认比例滚动；Ctrl/Shift 修饰或无滚动行程放行皮肤；MainWindow 构造 chatScroll 后 attach 一次（换 content 无需重挂） |
-| plugin/ToolsPane、DataSourceDialog、BrowserConfigDialog、PluginUi | 设置窗「工具」页（每行=显示名+状态文案+启用开关+配置入口；开关/下拉改动即落 tools.json）+ 数据源管理弹窗（新建/修改/删除/测试连接）+ 浏览器配置弹窗（保存即重建 Chrome）+ 表单共用件（row/errorLabel/alert/parsePositiveInt） |
+| plugin/ToolsPane、DataSourceDialog、BrowserConfigDialog、PluginUi | 设置窗「插件与工具」页上半屏的内置工具插件区块（每行=显示名+状态文案+启用开关+配置入口；开关/下拉改动即落 tools.json）+ 数据源管理弹窗（新建/修改/删除/测试连接）+ 浏览器配置弹窗（保存即重建 Chrome）+ 表单共用件（row/errorLabel/alert/parsePositiveInt） |
+| plugin/PluginManagerPane、PluginPackagesPane、PluginBridge、PluginMarketDialog、PluginDialogs、PluginTasks | 设置窗「插件与工具」页（2026-12-07 W9）：下半屏「扩展插件包」区块（启停 / 安装离线包 / 回退 / 卸载 / 重载 / 首次启用的审批弹窗）+ 离线市场源管理弹窗（登记 / 更新 / 移除 / 从市场安装）；界面经 `PluginBridge`（`SessionManager` 实现）碰安装器与 `PluginControl`，读盘一律在后台线程 |
 
 ### core/agent/
 
@@ -172,7 +173,7 @@ com.minion
 - 视图放 `gui/` 对应子包（主窗口组装在 MainWindow.show）；会话事件经 SessionController 写入 EventList，视图用 `bind` 重放
 - 新增弹窗放 `gui/dialog/`；静态注入经 `MinionApp` 传递，不在视图内直接 new 核心对象
 
-### 新增可插拔工具（设置 → 工具 可见、可启停）
+### 新增可插拔工具（设置 → 插件与工具 可见、可启停）
 
 1. 实现 `ToolPlugin`（id 唯一 → tools.json 段名 = registry 插件标签；enable 落盘用注入的 saver）
 2. `ToolPluginManager` 里装配：`store.<id>Config()` 新配置键 + 构造插件实例 + 加进 `plugins()` 列表
@@ -268,7 +269,7 @@ com.minion
 ### W4 回退选择器、工具页、死命令与凭据收口
 
 - **回退选择器**（`RewindSelector`）：回退点行的解析只有一份（`parseRewindEntries`），初始化与回退后的刷新共用。以前刷新时另写了一套“`e` 开头才算”的过滤，而 `eventId` 是随机 UUID，只有约 1/16 以 `e` 开头——回退一次后约 94% 的回退点从界面消失。回退本身挪到后台线程（`minion-rewind`，daemon）：要恢复的文件多时不再卡住 FX 线程；期间「回退」「关闭」禁用，关窗请求被拦下（恢复做到一半退出，代码会和对话对不上）；结果与刷新后的列表经 `Platform.runLater` 回 FX 线程。选择器对主窗口 `WINDOW_MODAL`（开着时不能发新一轮）。窗口只装配不显示的入口是 `RewindSelector.build`，单测走它。
-- **设置窗「工具」页**（`ToolsPane`）：每行的配置入口按插件 id 显式区分（`configEntry`）——数据库 → 数据源管理，ssh → 连接管理，`browser` → 浏览器配置，`computerUse` → 只读说明（`ComputerUseInfoDialog`：当前生效的截图上限、点击间隔、剪贴板恢复延迟、动作上限、多显示器，以及“改 `tools.json` 的 `computerUse` 段、重启生效”和安全提示），不认识的插件不给配置入口。以前除数据库和 ssh 外的行全走 else 打开浏览器配置框。弹窗入口收成一个 `Dialogs` 接口，单测传记录器、不开真窗口。
+- **设置窗「插件与工具」页**（`ToolsPane`）：每行的配置入口按插件 id 显式区分（`configEntry`）——数据库 → 数据源管理，ssh → 连接管理，`browser` → 浏览器配置，`computerUse` → 只读说明（`ComputerUseInfoDialog`：当前生效的截图上限、点击间隔、剪贴板恢复延迟、动作上限、多显示器，以及“改 `tools.json` 的 `computerUse` 段、重启生效”和安全提示），不认识的插件不给配置入口。以前除数据库和 ssh 外的行全走 else 打开浏览器配置框。弹窗入口收成一个 `Dialogs` 接口，单测传记录器、不开真窗口。
 - **斜杠命令**：`/plugins` 并进 `/plugin` 分支，等价 `/plugin list`（以前落在一段永远到不了的死分支后面，回“本版本无 CLI 插件命令”的过时提示）；`/mcp [list]` 经 `CommandDispatcher.mcpStatus` 取 `McpStatusReport.render(mcp.servers())`——每个服务器一行：名称、传输与端点、连接状态、工具数（含因重名跳过的数量）、未启用标记、失败原因（以前去调全库不存在的 `"MCP"` 工具，回“MCP 功能尚未注册”）。清单不回显启动参数、env、headers（里面常带令牌）：stdio 只给程序名，地址去掉查询串与用户信息，路径里超过 24 个字符的段打码。两条命令都进了 `/help` 与 Ctrl+K 面板。
 - **凭据不再明文落盘**（`SecretRef` + `CredentialProtector`，接到 `ToolStore` 与 `McpStore` 上）：
   - 范围：`tools.json` 里三种数据库的数据源密码、ssh 连接的密码与私钥口令；`mcp.json` 里 `Authorization` 头和名字含 `token / secret / key / password` 的 headers / env（不分大小写，`SecretRef.isSecretKey`）。其它字段原样留在文件里。
@@ -326,6 +327,16 @@ com.minion
 - **无界面模式装载插件**（`HeadlessPlugins`）：`minion -p` 与 SDK 双向模式和界面看到同一份插件——内置工具插件按 tools.json 的启用状态进注册表（受 `--allowedTools` 约束，子代理的注册表共用同一个 `ToolPluginManager`）；默认已启用的已安装插件照常装载；`--plugin-dir <目录>`（可重复）不经安装器直接装载，目录本身是一个插件包、或它的每个子目录是（`PluginLoader.loadDir`：不查安装记录与锁文件，包结构 / integrity / 签名的口径与安装的一样）。没有审批界面：Hook / MCP / 脚本工具只续用界面上批准过的，没批准的记在 `pendingTrust` 里（`-p` 模式写到 stderr）。`reload_plugins` 经 `HeadlessPlugins` 重新装载并写回活跃的 `AgentLoop`（技能、子代理定义、脚本工具、Hook、托管 MCP），回报里 `applied: true`；插件命令在无界面模式下没有分发入口，不装载；`-p` 单次模式没有 McpManager，托管 MCP 只在 SDK 双向模式下登记。
 - **与开发文档的差异**：文档写「按 PluginVersion 做 BFS」，实现为深度优先的后序遍历（同样的约束检查，直接得到拓扑序）；「运行时对照已批准权限执行最小权限检查」实现为上面权限声明那一条的三处效力（不假装能拦文件与网络）；文档引用的停用文案「下一轮起完全失效」在现有代码里已不存在。
 - 回归：`PluginPlatformLifecycleTest`（14 项：离线导入、清单外文件、RSA / ECDSA 验签与篡改、强制验签、ZipSlip / 重名 / 上限、系统代码页条目名、传递依赖与锁文件、循环与冲突、共享依赖升级、移除市场后的健康检查、锁文件摘要、事务中途失败回滚）、`PluginLoaderTest`（权限声明 4 项）、`ScriptToolSessionIntegrationTest.disablingAPluginTakesEffectOnTheNextTurnOfTheSameSession`、`HeadlessPluginsTest`（`-p` 端到端 + `reload_plugins` 写回）、`McpManagerManagedTest`、`PluginPermissionListingTest`。验签与 `--plugin-dir` 只在本机单测里验证过，内网的密钥管理与签发流程待实机验收。
+
+### W9 设置页「插件与工具」
+
+- **入口**：`SettingsDialog` 左列导航的「工具」改名为「插件与工具」，内容换成 `PluginManagerPane`：上半屏是原「工具」页的 6 行（`ToolsPane` 原样保留），下半屏是「扩展插件包」区块（`PluginPackagesPane`），整页可滚动。各处提示文案里的「设置 → 工具 → …」统一改成「设置 → 插件与工具 → …」。
+- **扩展插件包区块**：每个已安装的包插件一行 = 启用开关 + 名字与版本 + 来源（ZIP / 本地目录 / 内网 Git）+ 健康检查 + 贡献能力（技能 / 子代理 / 命令 / 脚本工具 / Hook / MCP 各几个，只看目录与清单，与启没启用无关）+ 权限声明摘要；行上的操作是「查看权限与详情」「回退上一版本」（没有更早版本时置灰）「卸载」（先确认），有未获批准的能力时多一个「N 项未获批准…」。操作栏：安装离线包（.zip）/ 管理市场源 / 从市场安装 / 重载全部。
+- **桥**（`PluginBridge`）：界面不直接碰安装器。`SessionManager.pluginBridge()` 给出实现：启停、装卸、回退都经 `PluginControl`（与 `/plugin` 命令同一个门面），市场操作经 `PluginMarketplace`，批准把指纹写进 jar 目录的用户级信任库。安装记录里存的市场名是市场目录的名字（缓存子目录用它），不一定是登记时的名字，来源一栏按「登记名 → 目录名最后一段」对。
+- **线程**：读盘的方法（列插件 + 健康检查要算整包摘要、安装、卸载、回退、市场、克隆）一律在后台线程上调（`PluginTasks`），回到界面线程才动控件；`SessionManager.loadPlugins()` 拆成 `readPlugins()`（纯扫盘，后台线程）与 `applyPlugins()`（对各会话生效，界面线程）两步；`PluginBridge.reload(done)` 在哪个线程上调都可以（界面线程上调会自己挪到后台线程），生效与回调在界面线程。一轮动作里在飞的后台步骤数归零之前按钮全部置灰，一次只跑一个。
+- **首次启用的审批**：启用（或刚装上）一个带脚本工具 / Hook / MCP 的插件 → 重载生效 → 列表刷新完 → 还有没批准的就弹审批（归设置窗所有的模态框，逐项列出要执行什么；「暂不批准」是默认按钮，回车不会误批）→ 批准后再重载一次。拒绝的话行上继续提示，可以从那里再批。聊天区 `/plugin enable` 那条路径的行为不变（另起线程弹聊天区的确认卡）。
+- **与开发文档的差异**：文档的操作栏写「安装本地包（目录 / .zip）」。.zip 走 `installArchive`；「目录」没有做成「直接选一个插件目录就装」（安装器的口径是从市场里装），而是放进「管理市场源」：登记一个本地目录市场，再从里面挑插件安装。
+- 回归：`PluginManagerPaneFxTest`（6 项：同屏展示、启停经 PluginControl 落盘并对已打开的会话生效 + 首次启用弹审批、拒绝审批、回退 / 卸载后列表刷新、详情逐项列出批准状态、市场源登记 / 从市场安装 / 移除），用的是真的装配方与安装器，桥外面裹一层线程哨兵——「读盘方法在界面线程上调」与「界面线程抛异常」都有断言。只在本机单测里验证过，Win7 实机上的弹窗、滚动与克隆待验收。
 
 ## 附：v2.4 复刻新增包（切片 26-40）
 

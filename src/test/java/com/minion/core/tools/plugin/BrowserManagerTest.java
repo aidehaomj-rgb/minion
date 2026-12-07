@@ -74,7 +74,7 @@ public class BrowserManagerTest {
 
     @Test
     public void notReadyMessagePointsToSettingsPage() {
-        assertEquals("浏览器未就绪：请在 设置 → 工具 → 浏览器操作 → 配置 中填写浏览器路径",
+        assertEquals("浏览器未就绪：请在 设置 → 插件与工具 → 浏览器操作 → 配置 中填写浏览器路径",
                 BrowserManager.NOT_READY);
     }
 }

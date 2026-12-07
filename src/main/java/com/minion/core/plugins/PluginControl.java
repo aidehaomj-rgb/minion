@@ -48,7 +48,7 @@ public final class PluginControl {
         if (!isBuiltin(id)) return null;
         ToolPlugin plugin = builtins.plugin(id);
         if (enabled && !plugin.canEnable() && !plugin.enabled())
-            return "启用失败：" + id + " 尚未完成必要配置，请先在“工具”设置页配置";
+            return "启用失败：" + id + " 尚未完成必要配置，请先在“插件与工具”设置页配置";
         builtins.setEnabled(id, enabled);
         return (enabled ? "已启用内置工具插件 " : "已停用内置工具插件 ") + id + "（各会话下一轮工具请求生效）";
     }

@@ -20,7 +20,7 @@ public class SftpGetTool extends SshTool {
     public String description() {
         SshConnection c = current();
         if (c == null) {
-            return "从 ssh 当前连接的远端下载文件到本地（当前未选择连接，调用会返回提示，请在 设置 → 工具 → ssh 中选择）。"
+            return "从 ssh 当前连接的远端下载文件到本地（当前未选择连接，调用会返回提示，请在 设置 → 插件与工具 → ssh 中选择）。"
                     + "remotePath 远端文件路径；localPath 本地保存路径（工作区内，同名文件将被覆盖）。";
         }
         return "从 ssh 当前连接（" + c.label() + "）下载远端文件到本地工作区"

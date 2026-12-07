@@ -100,7 +100,7 @@ public class DbTool implements Tool, AutoCloseable {
         sb.append(type.displayName()).append(" 只读查询（");
         DataSourceConfig ds = config == null ? null : config.currentDataSource();
         if (ds == null) {
-            sb.append("当前未选择数据源，调用会返回提示，请在 设置 → 工具 中选择数据源");
+            sb.append("当前未选择数据源，调用会返回提示，请在 设置 → 插件与工具 中选择数据源");
         } else {
             sb.append("当前数据源: ").append(DbSecrets.redact(ds.name, ds)).append("，")
               .append(DbSecrets.redact(ds.url, ds)).append("；用户查询上限 ")
@@ -184,7 +184,7 @@ public class DbTool implements Tool, AutoCloseable {
             return ToolResult.errorWithoutSideEffects("查询上限只取用户数据源 queryTimeoutSeconds，模型不可覆盖；结果只写授权 tmp，timeoutMillis 仅供 wait");
         DataSourceConfig ds = config == null ? null : config.currentDataSource();
         if (ds == null) {
-            return ToolResult.error(type.displayName() + " 插件未选择数据源，请在 设置 → 工具 → "
+            return ToolResult.error(type.displayName() + " 插件未选择数据源，请在 设置 → 插件与工具 → "
                     + type.displayName() + " 中选择");
         }
         if ("query".equals(action) || submit) {

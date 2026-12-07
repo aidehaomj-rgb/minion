@@ -29,7 +29,7 @@ public abstract class SshTool implements Tool {
 
     /** 未选连接的指引文案（同 db 口径） */
     protected ToolResult noConnectionError() {
-        return ToolResult.error("ssh 插件未选择连接，请在 设置 → 工具 → ssh 中选择");
+        return ToolResult.error("ssh 插件未选择连接，请在 设置 → 插件与工具 → ssh 中选择");
     }
 
     /** 本地路径守卫：越界返回错误（内部覆盖工作路径/额外放行/技能/tmp 四类命中判定）；

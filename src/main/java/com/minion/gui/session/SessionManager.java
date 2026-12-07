@@ -383,7 +383,7 @@ public class SessionManager {
                 : com.minion.core.mcp.McpStatusReport.render(mcp.allServers());
     }
 
-    /** 可插拔工具管理器（设置窗「工具」页共用；Main 装配后非 null） */
+    /** 可插拔工具管理器（设置窗「插件与工具」页共用；Main 装配后非 null） */
     public ToolPluginManager plugins() { return plugins; }
 
     public void addListener(Listener l) { listeners.add(l); }
@@ -1171,8 +1171,31 @@ public class SessionManager {
      * 命令每次分发时取、Hook 当场附到已打开的会话上、托管 MCP 与脚本工具当场登记、注销——这几类重载后对所有会话立即生效。
      * Hook / MCP 要先过 §10.9 信任复核（W6）：没批准的不执行、不连接，记在 Runtime.pendingTrust 里等 /plugin approve。
      * 返回这次的装载结果；装载本身失败返回 null。
+     *
+     * <p>分两步（2026-12-07 W9）：{@link #readPlugins()} 只扫盘、不碰会话，可以放后台线程；
+     * {@link #applyPlugins} 才对各会话生效，要在界面线程上调用。
      */
     public com.minion.core.plugins.PluginLoader.Runtime loadPlugins() {
+        return applyPlugins(readPlugins());
+    }
+
+    /** 一次装载的原始结果：{@link #readPlugins} 的产物，还没有对各会话生效 */
+    private static final class PluginLoad {
+        final com.minion.core.plugins.PluginLoader loader;
+        final com.minion.core.plugins.PluginLoader.Runtime runtime;
+        /** 装载本身失败时的原因（这时上面两个都是 null） */
+        final String error;
+
+        PluginLoad(com.minion.core.plugins.PluginLoader loader,
+                   com.minion.core.plugins.PluginLoader.Runtime runtime, String error) {
+            this.loader = loader;
+            this.runtime = runtime;
+            this.error = error;
+        }
+    }
+
+    /** 扫盘装载已启用的插件：纯文件 I/O，不碰任何会话、不弹提示（设置页把它放在后台线程上跑，W9） */
+    private PluginLoad readPlugins() {
         try {
             com.minion.core.plugins.PluginMarketplace marketplace =
                     new com.minion.core.plugins.PluginMarketplace(jarDir);
@@ -1182,7 +1205,21 @@ public class SessionManager {
             // 与 MCP 闸门、IDE 桥接共用同一个信任库实例：各持一份内存副本时，后批准的会把别人批准的条目覆盖掉
             com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
                     installer, review ? com.minion.core.security.ProjectTrustStore.shared(jarDir) : null, review);
-            com.minion.core.plugins.PluginLoader.Runtime runtime = loader.loadEnabled();
+            return new PluginLoad(loader, loader.loadEnabled(), null);
+        } catch (Exception e) {
+            return new PluginLoad(null, null, "插件装载失败: " + e.getMessage());
+        }
+    }
+
+    /** 把一次装载的结果对各会话生效（刷新各份快照、失效技能缓存、补给 Hook / 托管 MCP / 脚本工具、提示没批准的项） */
+    private com.minion.core.plugins.PluginLoader.Runtime applyPlugins(PluginLoad load) {
+        if (load.error != null) {
+            notifyError(load.error);
+            return null;
+        }
+        com.minion.core.plugins.PluginLoader loader = load.loader;
+        com.minion.core.plugins.PluginLoader.Runtime runtime = load.runtime;
+        try {
             pluginSkills = runtime.skills.isEmpty()
                     ? null : new ArrayList<Skill>(runtime.skills);
             pluginAgents = new ArrayList<com.minion.core.agent.AgentDefinitions.Definition>(runtime.agents);
@@ -1220,9 +1257,283 @@ public class SessionManager {
                 notifyError("插件装载时有条目被跳过: " + runtime.loadIssues);
             return runtime;
         } catch (Exception e) {
-            notifyError("插件装载失败: " + e.getMessage());
+            notifyError("插件装载结果生效失败: " + e.getMessage());
             return null;
         }
+    }
+
+    // ==================== 设置页「插件与工具」的桥（2026-12-07 W9） ====================
+
+    /**
+     * 设置页「扩展插件包」区块用的桥：列插件、启停、装卸、回退、重载都从这里走，界面不直接碰安装器。
+     * 每次调用给一份新的（设置窗每开一次拿一次；里面只有安装器记着「刚装的是谁」这一样状态）。
+     */
+    public com.minion.gui.plugin.PluginBridge pluginBridge() {
+        return new SettingsPluginBridge();
+    }
+
+    private final class SettingsPluginBridge implements com.minion.gui.plugin.PluginBridge {
+        private final com.minion.core.plugins.PluginMarketplace marketplace =
+                new com.minion.core.plugins.PluginMarketplace(jarDir);
+        private final com.minion.core.plugins.PluginInstaller installer =
+                new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
+        /**
+         * 启停 / 装卸 / 回退与 /plugin 命令走同一个门面。这里不接重载：界面在动作之后自己调 {@link #reload}，
+         * 把「后台线程扫盘 + 界面线程生效」排好。命令那条路径的重载会另起线程弹聊天区的确认卡，不适合设置页
+         * （设置页的审批弹窗归设置窗所有）。
+         */
+        private final com.minion.core.plugins.PluginControl control =
+                new com.minion.core.plugins.PluginControl(installer, plugins);
+
+        @Override public List<com.minion.gui.plugin.PluginBridge.Row> rows() {
+            List<com.minion.core.plugins.PluginMarketplace.Source> markets = marketplace.known();
+            List<com.minion.gui.plugin.PluginBridge.Row> out =
+                    new ArrayList<com.minion.gui.plugin.PluginBridge.Row>();
+            for (com.minion.core.plugins.PluginInstaller.Installed i : installer.installed()) {
+                com.minion.gui.plugin.PluginBridge.Row row = new com.minion.gui.plugin.PluginBridge.Row();
+                row.name = i.name;
+                row.version = i.version;
+                row.enabled = i.enabled;
+                row.source = sourceOf(i, markets);
+                com.minion.core.plugins.PluginInstaller.Health health = installer.health(i.name);
+                row.healthy = health.healthy();
+                row.health = health.healthy() ? "健康" : "异常：" + String.join("；", health.issues);
+                row.canRollback = installer.hasEarlierVersion(i.name);
+                row.contributions = declaredCapabilities(i.cacheDir);
+                row.permissions = permissionSummaryOf(i.name, i.cacheDir);
+                row.pending = pending(i.name);
+                out.add(row);
+            }
+            return out;
+        }
+
+        @Override public List<com.minion.core.plugins.PluginMarketplace.Source> markets() {
+            return marketplace.known();
+        }
+
+        @Override public List<com.minion.core.plugins.PluginManifest> marketPlugins(
+                com.minion.core.plugins.PluginMarketplace.Source market) {
+            return marketplace.listPlugins(market);
+        }
+
+        @Override public String addMarket(String name, String type, String location) {
+            return marketplace.add(name, type, location);
+        }
+
+        @Override public String removeMarket(String name) { return marketplace.remove(name); }
+
+        @Override public String updateMarket(String name) {
+            String result = marketplace.update(name);
+            // 原样带上的说明：已安装的插件不会自己跟到新版本（回退 / 卸载以已安装的那份为准）
+            return result.startsWith("已更新") ? result + "（已安装的插件要用「安装」跟到新版本）" : result;
+        }
+
+        @Override public String enable(String plugin, boolean enabled) {
+            return control.setEnabled(plugin, enabled);
+        }
+
+        @Override public String install(String nameOrArchive) { return control.install(nameOrArchive); }
+
+        @Override public String lastInstalled() { return installer.lastInstalled(); }
+
+        @Override public String uninstall(String plugin) { return control.uninstall(plugin); }
+
+        @Override public String rollback(String plugin) { return control.rollback(plugin); }
+
+        @Override public void reload(final Runnable done) {
+            if (javafx.application.Platform.isFxApplicationThread()) {
+                // 界面线程上调用的：挪到后台线程去扫盘，不在界面线程上读盘
+                Thread worker = new Thread(new Runnable() {
+                    @Override public void run() { reload(done); }
+                }, "minion-plugin-reload");
+                worker.setDaemon(true);
+                worker.start();
+                return;
+            }
+            final PluginLoad load = readPlugins();   // 扫盘在调用线程上
+            javafx.application.Platform.runLater(new Runnable() {
+                @Override public void run() {
+                    applyPlugins(load);
+                    if (done != null) done.run();
+                }
+            });
+        }
+
+        @Override public int pending(String plugin) {
+            com.minion.core.plugins.PluginLoader.Runtime runtime = pluginRuntime;
+            return runtime == null ? 0 : runtime.pendingApprovalsOf(plugin).size();
+        }
+
+        @Override public String approvalText(String plugin) {
+            com.minion.core.plugins.PluginLoader.Runtime runtime = pluginRuntime;
+            return approvalMessage(plugin, runtime == null
+                    ? Collections.<com.minion.core.plugins.PluginLoader.Approval>emptyList()
+                    : runtime.pendingApprovalsOf(plugin));
+        }
+
+        @Override public String approve(String plugin) {
+            com.minion.core.plugins.PluginLoader.Runtime runtime = pluginRuntime;
+            List<com.minion.core.plugins.PluginLoader.Approval> pending =
+                    runtime == null ? Collections.<com.minion.core.plugins.PluginLoader.Approval>emptyList()
+                            : runtime.pendingApprovalsOf(plugin);
+            if (pending.isEmpty()) return "插件 " + plugin + " 没有待批准的权限声明或可执行能力";
+            com.minion.core.security.ProjectTrustStore store = com.minion.core.security.ProjectTrustStore.shared(jarDir);
+            for (com.minion.core.plugins.PluginLoader.Approval a : pending) store.approve(a.spec);
+            return "已批准插件 " + plugin + " 的 " + pending.size() + " 项权限声明 / 可执行能力（指纹已落盘；命令、参数、"
+                    + "环境变量、脚本内容任何一项再变化都要重新批准）";
+        }
+
+        @Override public String detail(String plugin) {
+            com.minion.gui.plugin.PluginBridge.Row row = null;
+            Path cacheDir = null;
+            for (com.minion.gui.plugin.PluginBridge.Row r : rows()) if (r.name.equals(plugin)) row = r;
+            for (com.minion.core.plugins.PluginInstaller.Installed i : installer.installed())
+                if (i.name.equals(plugin)) cacheDir = i.cacheDir;
+            if (row == null || cacheDir == null) return installer.health(plugin).text();
+            StringBuilder sb = new StringBuilder();
+            sb.append("插件: ").append(row.name).append(" ").append(row.version)
+                    .append("（来源：").append(row.source).append("）\n");
+            sb.append("状态: ").append(row.enabled ? "已启用" : "已停用")
+                    .append("；健康检查：").append(row.health).append('\n');
+            sb.append("贡献: ").append(row.contributions.isEmpty() ? "（没有技能 / 子代理 / 命令 / 工具 / Hook / MCP）"
+                    : row.contributions).append('\n');
+            sb.append("权限声明: ").append(row.permissions.isEmpty() ? "（没有声明 permissions）" : row.permissions)
+                    .append('\n');
+            com.minion.core.plugins.PluginLoader.Runtime runtime = pluginRuntime;
+            List<com.minion.core.plugins.PluginLoader.Approval> approvals = runtime == null
+                    ? Collections.<com.minion.core.plugins.PluginLoader.Approval>emptyList() : approvalsOf(runtime, plugin);
+            if (approvals.isEmpty()) {
+                sb.append("可执行能力: ").append(row.enabled
+                        ? "没有声明脚本工具 / Hook / MCP" : "插件未启用；启用后在这里逐项列出要执行什么，批准之后才会执行")
+                        .append('\n');
+            } else {
+                sb.append("可执行能力（逐项的批准状态）:\n");
+                for (com.minion.core.plugins.PluginLoader.Approval a : approvals)
+                    sb.append("  [").append(a.approved ? "已批准" : "未获批准").append("] ")
+                            .append(a.label).append(" — ").append(a.detail).append('\n');
+            }
+            try {
+                com.minion.core.plugins.PluginManifest manifest = com.minion.core.plugins.PluginManifest.load(cacheDir);
+                sb.append("依赖: ");
+                if (manifest.dependencies.isEmpty()) sb.append("（无）");
+                for (Map.Entry<String, String> dependency : manifest.dependencies.entrySet())
+                    sb.append(dependency.getKey()).append(' ').append(dependency.getValue())
+                            .append("（").append(dependencyState(dependency.getKey())).append("）、");
+                sb.append('\n');
+                StringBuilder dependents = new StringBuilder();
+                for (com.minion.core.plugins.PluginInstaller.Installed other : installer.installed()) {
+                    if (other.name.equals(plugin)) continue;
+                    try {
+                        if (com.minion.core.plugins.PluginManifest.load(other.cacheDir).dependencies.containsKey(plugin))
+                            dependents.append(other.name).append('（')
+                                    .append(other.enabled ? "已启用" : "已停用").append("）、");
+                    } catch (Exception unreadable) { /* 别人的清单读不了：不算它 */ }
+                }
+                sb.append("被依赖: ").append(dependents.length() == 0
+                        ? "（没有已安装的插件依赖它）" : dependents.toString()).append('\n');
+            } catch (Exception unreadable) {
+                sb.append("依赖: 清单读不了（").append(unreadable.getMessage()).append("）\n");
+            }
+            sb.append("缓存目录: ").append(cacheDir);
+            return sb.toString().replaceAll("、\n", "\n");
+        }
+
+        /** 一个依赖现在装没装、启没启用（版本合不合要求由健康检查一栏说明） */
+        private String dependencyState(String name) {
+            for (com.minion.core.plugins.PluginInstaller.Installed i : installer.installed())
+                if (i.name.equals(name)) return i.version + (i.enabled ? "，已启用" : "，已停用");
+            return "未安装";
+        }
+
+        /**
+         * 来源一栏：离线包导入的写 ZIP；从登记的市场装的按市场类型写。安装记录里存的是市场目录的名字
+         * （缓存子目录用它），不一定是登记时的名字——所以先按名字对，再按目录名的最后一段对
+         */
+        private String sourceOf(com.minion.core.plugins.PluginInstaller.Installed installed,
+                List<com.minion.core.plugins.PluginMarketplace.Source> markets) {
+            if (com.minion.core.plugins.PluginInstaller.ARCHIVE_MARKET.equals(installed.market)) return "ZIP";
+            for (com.minion.core.plugins.PluginMarketplace.Source s : markets)
+                if (s.name.equals(installed.market)) return typeLabel(s);
+            for (com.minion.core.plugins.PluginMarketplace.Source s : markets)
+                if (lastSegment(s.dir == null ? s.location : s.dir.toString()).equals(installed.market))
+                    return typeLabel(s);
+            return installed.market == null ? "本地" : installed.market;
+        }
+
+        private String typeLabel(com.minion.core.plugins.PluginMarketplace.Source source) {
+            return "git".equals(source.type) ? "内网 Git" : "directory".equals(source.type) ? "本地目录" : source.type;
+        }
+
+        private String lastSegment(String path) {
+            int cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+            return cut < 0 ? path : path.substring(cut + 1);
+        }
+
+        /** 权限声明的摘要；没声明 = 空串。已启用的写批准状态；没启用的说明启用时要先批准 */
+        private String permissionSummaryOf(String plugin, Path cacheDir) {
+            com.minion.core.plugins.PluginLoader.Runtime runtime = pluginRuntime;
+            com.minion.core.plugins.PluginLoader.Approval approved = runtime == null ? null : runtime.permissionsOf(plugin);
+            if (approved != null) return approved.detail + "（" + (approved.approved ? "已批准" : "未获批准") + "）";
+            try {
+                com.minion.core.plugins.PluginPermissions permissions =
+                        com.minion.core.plugins.PluginPermissions.parse(
+                                com.minion.core.plugins.PluginManifest.load(cacheDir).permissions);
+                return permissions == null ? "" : permissions.summary() + "（插件未启用；启用时要先批准）";
+            } catch (Exception unreadable) {
+                return "声明读不了: " + unreadable.getMessage();
+            }
+        }
+    }
+
+    /**
+     * 一个插件包目录里声明了哪些能力（只看目录与清单，与启没启用、批没批准无关；设置页的「贡献」一栏，W9）。
+     * 读不了的条目（清单坏了、目录读不了）不数，健康检查一栏另有说明。
+     */
+    static String declaredCapabilities(Path dir) {
+        int skills = 0, agents = 0, commands = 0, tools = 0, hooks = 0, mcp = 0;
+        try {
+            Path skillsDir = dir.resolve("skills");
+            if (Files.isDirectory(skillsDir)) {
+                skills = com.minion.core.skills.SkillManager.scanTree(skillsDir, 4, 64).skills.size();
+                tools += countBySuffix(dir.resolve("skills"), ".json", true);
+            }
+            agents = countBySuffix(dir.resolve("agents"), ".md", false);
+            commands = countBySuffix(dir.resolve("commands"), ".md", false);
+            tools += countBySuffix(dir.resolve("tools"), ".json", false);
+            com.minion.core.plugins.PluginManifest manifest = com.minion.core.plugins.PluginManifest.load(dir);
+            hooks = manifest.hookCommands.size();
+            mcp = manifest.mcpServers.size();
+        } catch (Exception ignored) { /* 目录或清单坏了：数到哪算哪，健康检查一栏另有说明 */ }
+        StringBuilder sb = new StringBuilder();
+        badge(sb, "技能", skills);
+        badge(sb, "子代理", agents);
+        badge(sb, "命令", commands);
+        badge(sb, "脚本工具", tools);
+        badge(sb, "Hook", hooks);
+        badge(sb, "MCP", mcp);
+        return sb.toString();
+    }
+
+    /** 目录下（skillsWithTools = 连各技能子目录的 tools/ 一起）某种后缀的文件数；目录不存在 = 0 */
+    private static int countBySuffix(Path dir, String suffix, boolean skillToolDirs) {
+        int count = 0;
+        if (!Files.isDirectory(dir)) return 0;
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path child : stream) {
+                if (Files.isRegularFile(child) && child.getFileName().toString().endsWith(suffix)) count++;
+                else if (skillToolDirs && Files.isDirectory(child))
+                    count += countBySuffix(child.resolve("tools"), suffix, false);
+            }
+        } catch (java.io.IOException unreadable) {
+            return count;
+        }
+        return count;
+    }
+
+    private static void badge(StringBuilder sb, String label, int count) {
+        if (count <= 0) return;
+        if (sb.length() > 0) sb.append('、');
+        sb.append(label).append(' ').append(count);
     }
 
     /** 把已批准的插件 hook 附到所有已打开的会话上（清单变了就整体替换；正在执行的那一次跑完为止） */

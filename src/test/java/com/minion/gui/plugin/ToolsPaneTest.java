@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 /**
- * 设置窗「工具」页每行的配置入口（2026-12-07 W4）：以前除数据库和 ssh 外的行全走 else 打开浏览器配置框，
+ * 设置窗「插件与工具」页每行的配置入口（2026-12-07 W4）：以前除数据库和 ssh 外的行全走 else 打开浏览器配置框，
  * 点「计算机使用」的「配置」弹出来的是浏览器设置。弹窗入口换成记录器，不开真窗口。
  */
 public class ToolsPaneTest {

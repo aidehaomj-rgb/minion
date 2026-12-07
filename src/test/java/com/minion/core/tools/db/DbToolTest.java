@@ -59,7 +59,7 @@ public class DbToolTest {
     @Test
     public void descriptionWhenNoDataSourceSelected() {
         String d = new DbTool(DbType.ORACLE, emptyConfig(), (java.nio.file.Path) null).description();
-        assertTrue(d, d.contains("当前未选择数据源，调用会返回提示，请在 设置 → 工具 中选择数据源"));
+        assertTrue(d, d.contains("当前未选择数据源，调用会返回提示，请在 设置 → 插件与工具 中选择数据源"));
     }
 
     @Test
@@ -95,7 +95,7 @@ public class DbToolTest {
         ToolResult r = new DbTool(DbType.MYSQL, emptyConfig(), (java.nio.file.Path) null)
                 .execute(json("action", "query", "sql", "SELECT 1"));
         assertFalse(r.ok);
-        assertEquals("mysql 插件未选择数据源，请在 设置 → 工具 → mysql 中选择", r.output);
+        assertEquals("mysql 插件未选择数据源，请在 设置 → 插件与工具 → mysql 中选择", r.output);
     }
 
     @Test

@@ -80,8 +80,8 @@ public final class PluginInstaller {
     /** 已解析插件树的锁文件：<jarDir>/.minion/plugins/plugins-lock.json */
     private final PluginLock lock;
 
-    /** 离线包导入进缓存时登记的来源名 */
-    static final String ARCHIVE_MARKET = "zip";
+    /** 离线包导入进缓存时登记的来源名（设置页据此把来源显示成 ZIP，2026-12-07 W9） */
+    public static final String ARCHIVE_MARKET = "zip";
     static final long MAX_ARCHIVE_BYTES = 256L * 1024 * 1024;
     static final long MAX_ARCHIVE_TOTAL_BYTES = 256L * 1024 * 1024;
     static final long MAX_ARCHIVE_ENTRY_BYTES = 64L * 1024 * 1024;
@@ -662,26 +662,20 @@ public final class PluginInstaller {
         Installed current = null;
         for (Installed i : all) if (i.name.equals(pluginName)) { current = i; break; }
         if (current == null) return "未安装: " + pluginName;
-        Path versionsRoot = current.cacheDir.getParent();
-        List<String> versions = new ArrayList<String>();
-        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(versionsRoot)) {
-            for (Path p : stream)
-                if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(p)
-                        && !p.getFileName().toString().startsWith(".")) versions.add(p.getFileName().toString());
+        List<String> versions;
+        try {
+            versions = versionsOf(current);
         } catch (IOException e) {
             return "读取版本目录失败: " + e.getMessage();
         }
-        versions.sort((a, b) -> {
-            if (PluginVersion.valid(a) && PluginVersion.valid(b)) return PluginVersion.compare(a, b);
-            return a.compareTo(b);
-        });
         int idx = versions.indexOf(current.version);
         if (idx <= 0) return "无更早版本可回退（当前 " + current.version + "）";
         String previous = versions.get(idx - 1);
+        Path previousDir = current.cacheDir.getParent().resolve(previous);
         try {
-            PluginManifest previousManifest = PluginManifest.load(versionsRoot.resolve(previous));
+            PluginManifest previousManifest = PluginManifest.load(previousDir);
             PluginPackageVerifier.requireValid(previousManifest, trustedKeysDir, requireSignature);
-            saveMetadata(current.name, previous, versionsRoot.resolve(previous), current.market);
+            saveMetadata(current.name, previous, previousDir, current.market);
             String lockNote = refreshLock();
             Health health = health(current.name);
             return "已回退 " + pluginName + ": " + current.version + " → " + previous + lockNote
@@ -689,6 +683,36 @@ public final class PluginInstaller {
         } catch (Exception e) {
             return "回退失败（已保留当前版本）: " + e.getMessage();
         }
+    }
+
+    /**
+     * 缓存里有没有比当前版本更早的版本可以回退（2026-12-07 W9：设置页的「回退上一版本」按钮据此置灰）。
+     * 只读版本目录，不校验那个版本还能不能用——能不能回退以 {@link #rollback} 的结果为准。
+     */
+    public boolean hasEarlierVersion(String pluginName) {
+        Installed current = named(installed(), pluginName);
+        if (current == null) return false;
+        try {
+            return versionsOf(current).indexOf(current.version) > 0;
+        } catch (IOException unreadable) {
+            return false;
+        }
+    }
+
+    /** 一个插件的缓存版本目录里的全部版本（跳过符号链接与点开头的目录），按版本从旧到新排 */
+    private static List<String> versionsOf(Installed current) throws IOException {
+        Path versionsRoot = current.cacheDir.getParent();
+        List<String> versions = new ArrayList<String>();
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(versionsRoot)) {
+            for (Path p : stream)
+                if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(p)
+                        && !p.getFileName().toString().startsWith(".")) versions.add(p.getFileName().toString());
+        }
+        versions.sort((a, b) -> {
+            if (PluginVersion.valid(a) && PluginVersion.valid(b)) return PluginVersion.compare(a, b);
+            return a.compareTo(b);
+        });
+        return versions;
     }
 
     private void saveMetadata(String name, String version, Path dir, String marketName) throws IOException {

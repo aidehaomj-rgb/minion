@@ -5,7 +5,7 @@ import com.minion.core.tools.Tool;
 import java.util.List;
 
 /**
- * 可插拔工具插件：一个插件 = 设置页「工具」里的一行 = tools.json 里的一个段 = registry 里的一个标签。
+ * 可插拔工具插件：一个插件 = 设置页「插件与工具」里的一行 = tools.json 里的一个段 = registry 里的一个标签。
  * 新增一种可插拔工具只需实现本接口 + 在 gui/plugin 下加一个配置面板，不动会话装配主干。
  * 实现类不得依赖任何 javafx 类型（GUI 面板通过 ToolPluginManager 读写同一批配置对象）。
  */
