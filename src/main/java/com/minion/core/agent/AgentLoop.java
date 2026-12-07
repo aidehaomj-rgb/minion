@@ -1499,6 +1499,12 @@ public class AgentLoop {
                                 long timeoutMillis) {
         return executeChild(child,resume,executionRoot,authorizer,cancellation,requestedModel,timeoutMillis,false);
     }
+    /** W13：子 Agent 的技能只读加载器——会话装配了主会话的 Skill 工具才有；按调用时的技能表解析（动态技能也跟得上） */
+    private SubAgentLoop.SkillLoader childSkillLoader(){
+        Tool skill=registry()==null?null:registry().get("Skill");
+        return skill instanceof com.minion.core.tools.SkillTool
+                ?((com.minion.core.tools.SkillTool)skill).subAgentLoader():null;
+    }
     /** worktreeCommands：代码子任务在自己的 git worktree 里执行时为 true，子 Agent 可以在 worktree 内编译 / 测试自测 */
     private String executeChild(TaskState.Child child,boolean resume,String executionRoot,
                                 ToolExecutionGuard.MutationAuthorizer authorizer,
@@ -1550,6 +1556,7 @@ public class AgentLoop {
             AgentToolPolicy childPolicy=new AgentToolPolicy("explore".equals(child.mode)||"plan".equals(child.mode),child.allowedTools,authorizer!=null?runtime.workspace.workDir():child.isolatedOutput?child.outputDir:null,worktreeCommands);
             if(childPolicy.worktreeCommands())childPolicy.setMainRoot(workspace.workDir());   // worktree 子任务的 Bash 不许带着回到主目录的路径执行
             sub.setExecutionScope(runtime.workspace,session.taskState,child.id,childPolicy);
+            sub.skillLoader=childSkillLoader();   // W13：子 Agent 只读加载技能（正文作为工具结果返回；会话没有技能工具时为 null = 不可用）
             sub.setMutationAuthorizer(authorizer);
             sub.setReliability(reliability);
             sub.setOwnClient(runtime.owned);

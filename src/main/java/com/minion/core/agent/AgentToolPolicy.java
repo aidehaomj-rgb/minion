@@ -10,10 +10,11 @@ public final class AgentToolPolicy {
     private final String isolatedOutput;
     /** 代码子任务在自己的 git worktree 里执行（requiresMerge）：可以在 worktree 内跑编译 / 测试自测，口径见 {@link WorktreeCommandPolicy} */
     private final boolean worktreeCommands;
-    /** 隔离输出目录下可见的内置文件工具 */
-    private static final List<String> ISOLATED_FILE_TOOLS=Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","artifactverification");
+    /** 隔离输出目录下可见的内置文件工具（skill 是 W13 的只读版本：正文作为工具结果返回，不写任何东西） */
+    private static final List<String> ISOLATED_FILE_TOOLS=Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","artifactverification","skill");
     private static final Set<String> BLOCKED = new HashSet<String>(Arrays.asList(
-            "task","context","memory","agentcontrol","askuserquestion","skill","permission","secrets","update","discovertools","runtimejobs",
+            // skill 不在这里：W13 起子 Agent 可以只读加载技能（SubAgentLoop.skillLoader；没有加载器的入口仍按禁用处理）
+            "task","context","memory","agentcontrol","askuserquestion","permission","secrets","update","discovertools","runtimejobs",
             // 切入 / 退出 worktree 改的是同项目会话共用的“当前目录”，只能由主 Agent 决定
             "enterworktree","exitworktree"));
     public AgentToolPolicy(boolean readOnly, String tools) {
@@ -42,7 +43,7 @@ public final class AgentToolPolicy {
         if(isolatedOutput!=null&&!ISOLATED_FILE_TOOLS.contains(n)
                 &&!(worktreeCommands&&WorktreeCommandPolicy.isSelfCheckTool(n)))return false;
         if(!allowed.isEmpty()&&!allowed.contains(n)) return false;
-        return !readOnly || Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","knowledge","todowrite","document","excel","artwork","git","artifactverification").contains(n);
+        return !readOnly || Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","knowledge","todowrite","document","excel","artwork","git","artifactverification","skill").contains(n);
     }
     public boolean permits(String name, JsonObject args) {
         if(!visible(name)) return false;

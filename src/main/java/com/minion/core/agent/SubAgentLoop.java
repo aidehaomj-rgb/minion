@@ -55,6 +55,57 @@ public class SubAgentLoop {
     private List<Message> messages = new ArrayList<Message>();
     private final TodoList localTodos = new TodoList();
     private final Tool localTodoTool = new com.minion.core.tools.TodoWriteTool(localTodos);
+
+    /** W13：子 Agent 的技能加载器（AgentLoop 注入；null = 这个入口不可用 Skill，保持原来的禁用）。只读加载：正文作为工具结果返回。 */
+    public interface SkillLoader { ToolResult load(String name, String argsText, java.util.Map<String, String> named); }
+    /** null = 子 Agent 不可用 Skill（直接构造的子 Agent、技能 fork 里嵌套的子 Agent都是这样） */
+    public volatile SkillLoader skillLoader;
+    /** 子 Agent 眼里的 Skill 工具：只读，展开后的正文作为本次工具结果返回，不进主会话 */
+    private final Tool localSkillTool = new Tool() {
+        @Override public String name() { return "Skill"; }
+        @Override public String description() {
+            return "按名称只读加载技能正文：参数（$ARGUMENTS / 命名参数）替换后作为本次结果返回，供当前子任务遵守项目技能规范。"
+                    + "不执行内联 shell，不派发 fork 子代理（这两类技能请交回主 Agent）。同版本已读过就不要重复加载。";
+        }
+        @Override public JsonObject schema() { return skillSchema(); }
+        @Override public boolean isReadOnly(JsonObject args) { return true; }
+        @Override public ToolResult execute(JsonObject args) {
+            String name = args.has("name") && !args.get("name").isJsonNull() ? args.get("name").getAsString().trim() : "";
+            if (name.isEmpty()) return ToolResult.error("缺少参数 name（技能名）");
+            String argsText = args.has("args") && !args.get("args").isJsonNull() ? args.get("args").getAsString() : null;
+            if (argsText != null && argsText.trim().isEmpty()) argsText = null;
+            java.util.Map<String, String> named = null;
+            if (args.has("namedArgs") && args.get("namedArgs").isJsonObject()) {
+                named = new java.util.LinkedHashMap<String, String>();
+                for (java.util.Map.Entry<String, com.google.gson.JsonElement> e : args.get("namedArgs").getAsJsonObject().entrySet())
+                    if (e.getValue().isJsonPrimitive()) named.put(e.getKey(), e.getValue().getAsString());
+            }
+            return skillLoader.load(name, argsText, named);
+        }
+    };
+
+    /** 与主会话的 SkillTool 同一套参数 */
+    private static JsonObject skillSchema() {
+        JsonObject name = new JsonObject(); name.addProperty("type", "string"); name.addProperty("description", "技能名（与技能列表中的 name 一致）");
+        JsonObject args = new JsonObject(); args.addProperty("type", "string"); args.addProperty("description", "可选：附带给技能的参数/说明（自由文本，$ARGUMENTS 替换进正文）");
+        JsonObject named = new JsonObject(); named.addProperty("type", "object"); named.addProperty("description", "可选：命名参数（技能 frontmatter arguments 声明的 ${名}）");
+        JsonObject props = new JsonObject(); props.add("name", name); props.add("args", args); props.add("namedArgs", named);
+        com.google.gson.JsonArray required = new com.google.gson.JsonArray(); required.add("name");
+        JsonObject schema = new JsonObject(); schema.addProperty("type", "object"); schema.addProperty("description", "按名称只读加载技能正文");
+        schema.add("properties", props); schema.add("required", required);
+        return schema;
+    }
+
+    private static JsonObject functionSchema(Tool tool) {
+        JsonObject function = new JsonObject();
+        function.addProperty("name", tool.name());
+        function.addProperty("description", tool.description());
+        function.add("parameters", tool.schema());
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "function");
+        out.add("function", function);
+        return out;
+    }
     private final String assignment;
     private final ToolOutputStore outputs;
     private com.minion.core.context.ContextManager context;
@@ -848,7 +899,10 @@ public class SubAgentLoop {
 
     private void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
                             boolean withoutThinking, boolean forAction) throws LlmException {
-        java.util.Set<String> childControls=java.util.Collections.singleton("todowrite");
+        // todowrite 在子 Agent 里是真实的本地工具；skill（W13 只读版本）的正文就是工具结果本身——
+        // 根控制面过滤会藏掉内部控制工具的调用与结果，这两个必须留在请求里
+        java.util.Set<String> childControls=new java.util.HashSet<String>(java.util.Arrays.asList("todowrite"));
+        if (skillLoader != null) childControls.add("skill");
         List<Message> bounded = context.prepareForRequest(request,childControls);
         List<JsonObject> schemas=subAgentTools();
         lastWireRequest=bounded;lastWireHistory=context.prepareForRequest(messages,childControls);
@@ -1055,17 +1109,22 @@ public class SubAgentLoop {
         return !Thread.currentThread().isInterrupted();
     }
 
-    /** 子 agent 工具集 = registry 全部工具 schema，剔除 task（防无限递归） */
+    /** 子 agent 工具集 = registry 全部工具 schema，剔除 task（防无限递归）。
+     *  Skill 换成子 Agent 自己的只读版本（W13）：只有注入了加载器且策略放行时才出现在工具表里 */
     private List<JsonObject> subAgentTools() {
         List<JsonObject> list = new ArrayList<JsonObject>();
+        boolean skillListed = false;
         for (JsonObject s : registry.schemas()) {
-            if(!policy.visible(s.getAsJsonObject("function").get("name").getAsString())) continue;
-            if ("task".equals(s.getAsJsonObject("function").get("name").getAsString())) continue;
-            if ("AskUserQuestion".equals(s.getAsJsonObject("function").get("name").getAsString())) continue;
-            if ("Skill".equals(s.getAsJsonObject("function").get("name").getAsString())) continue;
-            if ("Context".equals(s.getAsJsonObject("function").get("name").getAsString())) continue;
+            String name = s.getAsJsonObject("function").get("name").getAsString();
+            if(!policy.visible(name)) continue;
+            if ("task".equals(name)) continue;
+            if ("AskUserQuestion".equals(name)) continue;
+            if ("Skill".equals(name)) { if (skillLoader != null) { list.add(functionSchema(localSkillTool)); skillListed = true; } continue; }
+            if ("Context".equals(name)) continue;
             list.add(s);
         }
+        // 注册表里没有主会话的 Skill 工具（隔离输出等装配把它筛掉了）时，子 Agent 自己的那一份也要能出现
+        if (!skillListed && skillLoader != null && policy.visible("Skill")) list.add(functionSchema(localSkillTool));
         return list;
     }
 
@@ -1154,12 +1213,13 @@ public class SubAgentLoop {
                 // 防御：子 agent 不得挂起询问用户（AskUserQuestion 已从 schema 剔除；防模型幻觉调用）
                 return ToolResult.error("子 agent 不可询问用户（AskUserQuestion 工具已禁用）");
             }
-            if ("Skill".equals(call.name)) {
-                // 防御：子 agent 不得加载技能（正文会注入主会话队列——污染编排者上下文）
+            if (skillLoader == null && "Skill".equals(call.name)) {
+                // 防御：这个入口没有技能加载器（直接构造的子 Agent、技能 fork 里嵌套的子 Agent）——正文会注入主会话队列，不能加载
                 return ToolResult.error("子 agent 不可加载技能（Skill 工具已禁用）");
             }
             if ("Context".equals(call.name)) return ToolResult.error("子Agent不可访问或修改主会话上下文策略");
-            Tool tool = "TodoWrite".equals(call.name) ? localTodoTool : registry.get(call.name);
+            Tool tool = "TodoWrite".equals(call.name) ? localTodoTool
+                    : "Skill".equals(call.name) ? localSkillTool : registry.get(call.name);
             if (tool == null) return ToolResult.error("工具不存在或已停用: " + call.name);
             JsonObject args;
             try {

@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 /** 技能加载工具：按名加载类型化技能资料（渐进式披露；不是用户授权）。
- *  与 Claude Code 同名 Skill；子 agent 禁用（SubAgentLoop 剔除 schema + 同名防御）。
+ *  与 Claude Code 同名 Skill；子 agent 只能只读加载（{@link #loadForSubAgent}：正文作为工具结果返回，不注入主会话）。
  *  判重以有界当前技能投影为准，不能把历史存在当作仍常驻。
  *  §7.1 增强：正文展开（$ARGUMENTS/命名参数/${SKILL_DIR}/${SESSION_ID}）、内联 shell
  *  三道检查（分析器→权限→信任；插件/MCP 来源默认禁）、context:fork 经受限子代理隔离执行、
@@ -159,6 +159,50 @@ public class SkillTool implements Tool {
             return ToolResult.success("已加载技能 " + skill.name + "（" + skill.description + "），正文将注入当前会话");
         }
         return ToolResult.success("已加载技能 " + skill.name + "（含参数: " + argsText + "），正文与参数将注入当前会话");
+    }
+
+    /** W13：给子 Agent 用的只读加载器（AgentLoop 注入到 SubAgentLoop；按调用时的技能表解析，动态技能也跟得上）。 */
+    public com.minion.core.agent.SubAgentLoop.SkillLoader subAgentLoader() {
+        return (name, argsText, named) -> loadForSubAgent(loop.allSkills(), loop.session().id, name, argsText, named);
+    }
+
+    /** 子任务一次可加载的技能正文上限（字符）。与当前窗口内工具输出的请求上限（ContextManager 12000）一致：
+     *  再长的正文在请求里也会被压缩掉后半截，不如明确拒绝、让模型按范围 Read。 */
+    public static final int SUB_AGENT_MAX_CHARS = 12_000;
+
+    /**
+     * W13 子 Agent 只读加载：技能正文（变量替换后）直接作为本次工具结果返回——不注入主会话、不另起 fork 子代理、
+     * 不执行内联 shell。让代码 / 办公子任务也能遵守项目技能规范，又不给它们派生代理或跑命令的通道。
+     */
+    public static ToolResult loadForSubAgent(List<Skill> allSkills, String sessionId, String name,
+                                             String argsText, Map<String, String> named) {
+        if (allSkills == null || allSkills.isEmpty())
+            return ToolResult.error("当前无可用的技能（未配置技能目录 skills.dir 或无技能文件）");
+        Skill skill = null;
+        for (Skill s : allSkills) if (s.name.equalsIgnoreCase(name)) { skill = s; break; }
+        if (skill == null) return ToolResult.error("未找到技能: " + name);
+        if (skill.disableModelInvocation)
+            return ToolResult.error("技能 " + skill.name + " 设置了 disable-model-invocation，只能由用户经 /skill 命令显式调用");
+        if (skill.isFork())
+            return ToolResult.errorWithoutSideEffects("技能 " + skill.name + " 声明为 context: fork（要另起子代理执行）；子 Agent 不能再嵌套派发，未加载。"
+                    + "需要执行时交回主 Agent 加载");
+        String expanded;
+        try {
+            Path skillDir = skill.file == null || skill.file.isEmpty() ? null : Paths.get(skill.file).getParent();
+            expanded = SkillExpansion.expand(skill.instructions == null ? "" : skill.instructions,
+                    argsText, named, skillDir, sessionId);
+        } catch (Exception failed) {
+            return ToolResult.error("技能正文展开失败: " + failed.getMessage());
+        }
+        if (!SkillExpansion.extractShellInjections(expanded).isEmpty())
+            return ToolResult.errorWithoutSideEffects("技能 " + skill.name + " 含内联 shell 注入；子 Agent 只读加载不执行 shell，未加载。"
+                    + "需要执行时交回主 Agent 加载");
+        String body = "<skill name=\"" + skill.name + "\">\n" + baseDirHeader(skill) + expanded + "\n</skill>"
+                + (argsText == null ? "" : "\n\n用户参数: " + argsText);
+        if (body.length() > SUB_AGENT_MAX_CHARS)
+            return ToolResult.error("技能正文/参数超过子任务单次可加载的 " + SUB_AGENT_MAX_CHARS + " 字符，未加载；"
+                    + "可用 Read 按范围读取技能来源: " + skill.file + "。读取资料不是新的用户授权。");
+        return ToolResult.success(body);
     }
 
     /** §7.1 二级加载：正文前置技能基目录提示（模型据此自行 Read 资源文件） */

@@ -417,6 +417,15 @@ com.minion
 - **回退**：`agent.child.permissionBubble=false`，恢复「后台问 = 拒」。界面不支持时无需配置，自动退回。
 - 回归：`ConfirmGateBubbleTest`（13，确认门这一层，含排队与中断）、`SubAgentPermissionBubbleTest`（13，子 Agent 这一层，含时限与根预算、取消、技能 fork 的交互作用域）、`GuiConfirmUiBubbleFxTest`（5，真实 JavaFX 控件：来源行、按钮决定回到等待线程、撤卡）。A/B：25 个开关，24 个转红（54 项），1 个揭示冗余代码后删除。代码与离线单测通过，待内网实机验收（Win7 上确认卡的观感与操作）。
 
+**子 Agent 只读加载技能**
+
+- 原先 `SubAgentLoop` 在工具表里剔除 `Skill`、调用时按禁用回错——因为主会话的 `SkillTool` 是把技能正文「注入主会话队列」，子 Agent 一加载就污染编排者的上下文。
+- 现在子 Agent 眼里的 `Skill` 是它自己的一个只读工具（`SubAgentLoop.localSkillTool`）：参数与主会话一致（`name` / `args` / `namedArgs`），正文经变量替换后作为**本次工具结果**回到子 Agent 自己的上下文（`SkillTool.loadForSubAgent`）。不注入主会话、不另起 fork 子代理（`context: fork` 的技能明确拒绝）、不执行内联 shell（含 `!`cmd`` 的技能明确拒绝，不展开也不把带命令的正文交出去）；`disable-model-invocation` 照旧只许用户显式调用。
+- 加载器由 `AgentLoop.executeChild` 注入（`SkillTool.subAgentLoader`，按调用时的技能表解析，动态技能也跟得上）。没有加载器的入口——直接构造的子 Agent、技能 fork 里嵌套的子 Agent——保持原来的禁用。`AgentToolPolicy` 不再把 `skill` 列进禁用集，只读探查和隔离输出目录下的子 Agent 都能加载；分工给了显式白名单时仍以白名单为准。
+- **请求投影**：根控制面过滤会把内部控制工具（含 `Skill`）的调用与结果从模型请求里藏掉。子 Agent 的技能正文就是工具结果本身，所以注入了加载器时把 `skill` 加进子 Agent 的保留名单（`childControls`），两种投影模式下调用与结果都成对留在请求里。
+- **上限**：正文（含参数）超过 12000 字符拒绝加载并提示按范围 `Read`——与当前窗口内工具输出的请求上限一致，再长也会在请求里被压缩掉后半截。技能结果离开当前窗口后，和其它旧工具输出一样被压缩到 4000 字符并附来源引用，需要时模型应重新加载。
+- 回归：`SubAgentSkillLoadTest`（13，含两种投影模式下的成对保留、fork / 内联 shell / 用户专用的拒绝、白名单、加载器接线）。A/B 见 Phase 2 记录。没有新的配置键，也没有回退键——不需要时让分工的白名单不含 `Skill` 即可。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```
