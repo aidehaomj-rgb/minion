@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -16,9 +17,12 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.zip.ZipInputStream;
 
 /**
  * 本地／内网插件安装器。版本目录隔离；先校验并写暂存目录，再原子替换元数据，
@@ -65,15 +69,44 @@ public final class PluginInstaller {
     private final Path cacheRoot;
     private final Path installedFile;
     private final PluginMarketplace market;
+    /** 企业离线验签的受信公钥目录：<jarDir>/.minion/trusted-keys */
+    private final Path trustedKeysDir;
+    /** plugins.requireSignature：true = 没有受信公钥签名的包一律不装、不装载 */
+    private final boolean requireSignature;
+    /** 压缩包条目名既没打 UTF-8 标记、又解不出 UTF-8 时（Win7 资源管理器压的包用系统代码页）退回的字符集 */
+    private Charset archiveFallbackCharset = Charset.defaultCharset();
+    /** 最近一次装成功的插件名（离线包导入后调用方据此重载、请求批准） */
+    private String lastInstalled;
+
+    /** 离线包导入进缓存时登记的来源名 */
+    static final String ARCHIVE_MARKET = "zip";
+    static final long MAX_ARCHIVE_BYTES = 256L * 1024 * 1024;
+    static final long MAX_ARCHIVE_TOTAL_BYTES = 256L * 1024 * 1024;
+    static final long MAX_ARCHIVE_ENTRY_BYTES = 64L * 1024 * 1024;
+    static final int MAX_ARCHIVE_FILES = 4096;
 
     public PluginInstaller(Path jarDir, PluginMarketplace market) {
+        this(jarDir, market, false);
+    }
+
+    public PluginInstaller(Path jarDir, PluginMarketplace market, boolean requireSignature) {
         Path plugins = jarDir.resolve(".minion").resolve("plugins");
         this.cacheRoot = plugins.resolve("cache");
         this.installedFile = plugins.resolve("installed_plugins.json");
         this.market = market;
+        this.trustedKeysDir = jarDir.resolve(".minion").resolve("trusted-keys");
+        this.requireSignature = requireSignature;
     }
 
     public Path cacheRoot() { return cacheRoot; }
+    public Path trustedKeysDir() { return trustedKeysDir; }
+    public boolean requireSignature() { return requireSignature; }
+
+    /** 最近一次装成功的插件名（离线包导入时命令里给的是文件路径，调用方从这里拿插件名）；没装过 = null */
+    public String lastInstalled() { return lastInstalled; }
+
+    /** 压缩包条目名的备用字符集（默认系统代码页；测试显式指定，不依赖跑测试的机器） */
+    void archiveFallbackCharset(Charset charset) { this.archiveFallbackCharset = charset; }
 
     public List<Installed> installed() {
         List<Installed> out = new ArrayList<Installed>();
@@ -131,7 +164,7 @@ public final class PluginInstaller {
                 PluginManifest manifest = PluginManifest.load(root);
                 if (!installed.name.equals(manifest.name)) issues.add("manifest 名称与安装记录不一致");
                 if (!installed.version.equals(manifest.version)) issues.add("manifest 版本与安装记录不一致");
-                issues.addAll(PluginPackageVerifier.verify(manifest));
+                issues.addAll(PluginPackageVerifier.verify(manifest, trustedKeysDir, requireSignature));
                 for (Map.Entry<String, String> dependency : manifest.dependencies.entrySet()) {
                     PluginManifest found = market.find(dependency.getKey());
                     if (found == null) issues.add("本地市场缺少依赖 " + dependency.getKey());
@@ -176,32 +209,233 @@ public final class PluginInstaller {
         if (found == null) return "未在本地市场找到插件: " + pluginName;
         if (!safeSegment(found.name) || !safeSegment(found.version) || !PluginVersion.valid(found.version))
             return "安装失败：插件名或版本无效（名称须为安全目录段，版本须为语义化版本）；已保留原版本";
-        for (Map.Entry<String, String> dependency : found.dependencies.entrySet()) {
-            PluginManifest dep = market.find(dependency.getKey());
-            if (dep == null)
-                return "安装失败：缺少依赖 " + dependency.getKey() + "（本地市场无此插件，禁止联网解析）；已保留原版本";
-            if (!PluginVersion.satisfies(dep.version, dependency.getValue()))
-                return "安装失败：依赖 " + dependency.getKey() + " "
-                        + PluginVersion.describeError(dep.version, dependency.getValue()) + "；已保留原版本";
-        }
+        String dependencyProblem = dependencyProblem(found);
+        if (dependencyProblem != null) return dependencyProblem;
         try {
-            PluginPackageVerifier.requireValid(found);
+            PluginPackageVerifier.requireValid(found, trustedKeysDir, requireSignature);
         } catch (Exception e) {
             return "安装失败（源包校验）: " + e.getMessage() + "；已保留原版本";
         }
 
         Path parent = cacheRoot.resolve(marketNameOf(found)).resolve(found.name);
-        Path target = parent.resolve(found.version);
         Path staging = parent.resolve(".installing-" + UUID.randomUUID().toString());
-        Path backup = parent.resolve(".backup-" + UUID.randomUUID().toString());
-        boolean targetMoved = false;
-        boolean installedNew = false;
         try {
             copyRecursively(found.dir, staging);
             PluginManifest cached = PluginManifest.load(staging);
             if (!found.name.equals(cached.name) || !found.version.equals(cached.version))
                 throw new IOException("复制后的 manifest 名称或版本发生变化");
-            PluginPackageVerifier.requireValid(cached);
+            PluginPackageVerifier.requireValid(cached, trustedKeysDir, requireSignature);
+            return publish(cached, staging, marketNameOf(found), "");
+        } catch (Exception e) {
+            return "安装失败: " + e.getMessage() + "；已保留原版本";
+        } finally {
+            try { if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(staging); } catch (Exception ignored) { }
+        }
+    }
+
+    /** 这个插件的依赖现在满足不了时返回一句失败说明（调用方原样返回），满足返回 null */
+    private String dependencyProblem(PluginManifest plugin) {
+        for (Map.Entry<String, String> dependency : plugin.dependencies.entrySet()) {
+            String name = dependency.getKey(), constraint = dependency.getValue();
+            PluginManifest dep = market.find(name);
+            String version = dep == null ? installedVersion(name) : dep.version;
+            if (version == null)
+                return "安装失败：缺少依赖 " + name + "（本地市场无此插件，禁止联网解析）；已保留原版本";
+            if (!PluginVersion.satisfies(version, constraint))
+                return "安装失败：依赖 " + name + " " + PluginVersion.describeError(version, constraint) + "；已保留原版本";
+        }
+        return null;
+    }
+
+    /** 已安装的某个插件的版本号（未安装 = null） */
+    private String installedVersion(String pluginName) {
+        for (Installed i : installed()) if (i.name.equals(pluginName)) return i.version;
+        return null;
+    }
+
+    /**
+     * 单包离线导入（2026-12-07 W8）：把 .zip 解到缓存根下的暂存目录，包名、版本、完整性清单、数字签名、依赖
+     * 全部通过后才原子换成正式版本目录；任何一步失败都不留半截安装。压缩包里要么只有一个插件目录，
+     * 要么 .minion-plugin/plugin.json 就在压缩包的根上；离线包必须带 plugin.json（写明 name 与 version）。
+     * 依赖不会联网解析：须已安装，或在本地市场里。
+     */
+    public synchronized String installArchive(Path archive) {
+        if (archive == null || !Files.isRegularFile(archive))
+            return "离线包不存在: " + archive + "（/plugin install <包.zip>）";
+        Path zip = archive.toAbsolutePath().normalize();
+        Path staging = null;
+        try {
+            if (Files.size(zip) > MAX_ARCHIVE_BYTES)
+                return "安装失败：离线包超过 " + describeBytes(MAX_ARCHIVE_BYTES) + "；已保留原版本";
+            staging = Files.createDirectories(cacheRoot).resolve(".staging-" + UUID.randomUUID().toString());
+            Extracted extracted = extract(zip, staging);
+            Path root = extracted.root;
+            if (!Files.isRegularFile(root.resolve(".minion-plugin").resolve("plugin.json")))
+                throw new IOException("离线包里没有 .minion-plugin/plugin.json（离线包必须写明 name 与 version）");
+            PluginManifest manifest = PluginManifest.load(root);
+            if (!safeSegment(manifest.name) || !safeSegment(manifest.version) || !PluginVersion.valid(manifest.version))
+                throw new IOException("插件名或版本无效（名称须为安全目录段，版本须为语义化版本）");
+            PluginPackageVerifier.requireValid(manifest, trustedKeysDir, requireSignature);
+            String dependencyProblem = dependencyProblem(manifest);
+            if (dependencyProblem != null) return dependencyProblem;
+            PluginSignature.Status signature = PluginSignature.verify(root, trustedKeysDir);
+            String note = "离线包 " + zip + "；" + extracted.files + " 个文件；验签: "
+                    + (signature.verified() ? "通过（" + signature.detail + "）" : signature.detail)
+                    + (manifest.integrity.isEmpty() ? "；未提供 integrity 清单"
+                            : "；integrity 清单 " + manifest.integrity.size() + " 项全部核对通过") + "；";
+            return publish(manifest, root, ARCHIVE_MARKET, note);
+        } catch (Exception e) {
+            return "安装失败（离线包校验）: " + (e.getMessage() == null ? e.toString() : e.getMessage()) + "；已保留原版本";
+        } finally {
+            try { if (staging != null && Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(staging); }
+            catch (Exception ignored) { }
+        }
+    }
+
+    /** 解压结果：插件根目录（暂存目录本身，或它下面唯一的那个子目录）与文件数 */
+    private static final class Extracted {
+        final Path root;
+        final int files;
+        Extracted(Path root, int files) { this.root = root; this.files = files; }
+    }
+
+    /** 先按 UTF-8 解条目名；解不出（没打 UTF-8 标记的系统代码页包）就清掉暂存目录，按备用字符集重来一遍 */
+    private Extracted extract(Path zip, Path staging) throws IOException {
+        try {
+            return extract(zip, staging, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException malformedName) {
+            deleteRecursively(staging);
+            Files.createDirectories(staging);
+            return extract(zip, staging, archiveFallbackCharset);
+        }
+    }
+
+    /**
+     * 安全解压：只建普通文件和目录（不建链接）；拒绝路径穿越、绝对路径、反斜杠、冒号、Windows 不允许的字符、
+     * 重复条目与大小写重名；限制条目数、单文件大小、解压后总大小（防压缩炸弹）。
+     */
+    private Extracted extract(Path zip, Path staging, Charset charset) throws IOException {
+        Map<String, String> casing = new LinkedHashMap<String, String>();   // 小写路径 → 第一次出现的写法
+        java.util.Set<String> files = new java.util.HashSet<String>();
+        int count = 0, fileCount = 0;
+        long total = 0;
+        try (ZipInputStream in = new ZipInputStream(
+                new java.io.BufferedInputStream(Files.newInputStream(zip), 64 * 1024), charset)) {
+            java.util.zip.ZipEntry entry;
+            byte[] buffer = new byte[64 * 1024];
+            while ((entry = in.getNextEntry()) != null) {
+                String name = entry.getName();
+                boolean directory = name.endsWith("/");
+                String relative = directory ? name.substring(0, name.length() - 1) : name;
+                String problem = entryProblem(relative);
+                if (problem != null) throw new IOException("压缩包条目 " + name + " " + problem);
+                if (++count > MAX_ARCHIVE_FILES)
+                    throw new IOException("压缩包里的条目超过 " + MAX_ARCHIVE_FILES + " 个");
+                // 文件对文件：同名（不分大小写）重复；目录对目录的大小写冲突由 registerCasing 报
+                boolean duplicateFile = !directory && !files.add(relative.toLowerCase(Locale.ROOT));
+                if (duplicateFile) throw new IOException("压缩包里有重复条目或大小写重名: " + name);
+                registerCasing(casing, relative);
+                Path target = staging.resolve(relative).normalize();
+                if (!target.startsWith(staging) || target.equals(staging))
+                    throw new IOException("压缩包条目 " + name + " 越出了暂存目录");
+                if (directory) {
+                    ensureDirectory(target, name);
+                    continue;
+                }
+                if (entry.getSize() > MAX_ARCHIVE_ENTRY_BYTES)
+                    throw new IOException("压缩包条目 " + name + " 超过 " + describeBytes(MAX_ARCHIVE_ENTRY_BYTES));
+                ensureDirectory(target.getParent(), name);
+                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+                    throw new IOException("压缩包里同一路径既是文件又是目录: " + name);
+                fileCount++;
+                try (java.io.OutputStream out = Files.newOutputStream(target)) {
+                    int read;
+                    long written = 0;
+                    while ((read = in.read(buffer)) >= 0) {
+                        if (read == 0) continue;
+                        written += read;
+                        total += read;
+                        if (written > MAX_ARCHIVE_ENTRY_BYTES)
+                            throw new IOException("压缩包条目 " + name + " 超过 " + describeBytes(MAX_ARCHIVE_ENTRY_BYTES));
+                        if (total > MAX_ARCHIVE_TOTAL_BYTES)
+                            throw new IOException("压缩包解压后超过 " + describeBytes(MAX_ARCHIVE_TOTAL_BYTES));
+                        out.write(buffer, 0, read);
+                    }
+                }
+            }
+        }
+        if (Files.isRegularFile(staging.resolve(".minion-plugin").resolve("plugin.json")))
+            return new Extracted(staging, fileCount);
+        List<Path> children = new ArrayList<Path>();
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(staging)) {
+            for (Path child : stream) children.add(child);
+        }
+        if (children.size() == 1 && Files.isDirectory(children.get(0), LinkOption.NOFOLLOW_LINKS)
+                && !Files.isSymbolicLink(children.get(0)))
+            return new Extracted(children.get(0), fileCount);
+        throw new IOException("压缩包里须只有一个插件目录（或 .minion-plugin/plugin.json 在压缩包的根上）");
+    }
+
+    /** 建目录；它或它的哪一级上级已经是文件 = 压缩包里同一路径既当文件又当目录 */
+    private static void ensureDirectory(Path dir, String entryName) throws IOException {
+        try {
+            Files.createDirectories(dir);
+        } catch (java.nio.file.FileAlreadyExistsException isFile) {
+            throw new IOException("压缩包里同一路径既是文件又是目录: " + entryName);
+        }
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("压缩包里同一路径既是文件又是目录: " + entryName);
+    }
+
+    /** 同一个路径（含每一级目录）只能有一种大小写写法：Windows 不分大小写，a.md 与 A.md 会互相覆盖 */
+    private static void registerCasing(Map<String, String> casing, String relative) throws IOException {
+        String[] segments = relative.split("/");
+        StringBuilder path = new StringBuilder();
+        for (String segment : segments) {
+            if (path.length() > 0) path.append('/');
+            path.append(segment);
+            String seen = casing.put(path.toString().toLowerCase(Locale.ROOT), path.toString());
+            if (seen != null && !seen.equals(path.toString()))
+                throw new IOException("压缩包里有大小写重名: " + seen + " 与 " + path);
+        }
+    }
+
+    /** 条目名不合规时返回原因（合规返回 null）：在 Windows 上落不了盘、或者能越出暂存目录的写法都拒 */
+    private static String entryProblem(String relative) {
+        if (relative.isEmpty()) return "名字为空";
+        if (relative.indexOf('\\') >= 0) return "用了反斜杠分隔符";
+        if (relative.startsWith("/")) return "是绝对路径";
+        for (String segment : relative.split("/", -1)) {
+            if (segment.isEmpty()) return "含空路径段";
+            if (".".equals(segment) || "..".equals(segment)) return "含 . 或 .. 路径段（路径穿越）";
+            if (segment.indexOf(':') >= 0) return "含冒号（盘符 / 备用数据流）";
+            if (segment.endsWith(".") || segment.endsWith(" ")) return "以点或空格结尾";
+            for (int i = 0; i < segment.length(); i++) {
+                char c = segment.charAt(i);
+                if (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
+                    return "含 Windows 不允许的字符";
+            }
+        }
+        return null;
+    }
+
+    private static String describeBytes(long bytes) {
+        return (bytes / (1024 * 1024)) + " MiB";
+    }
+
+    /**
+     * 把校验过的暂存目录原子换成正式版本目录，登记元数据并启用。任何一步失败都恢复原版本
+     * （旧版本目录先挪到备份，新的落位后再删备份）。staging 由调用方清理，这里只负责搬走或原样留着。
+     *
+     * @param note 结果说明里「缓存隔离目录」前面的一段（离线包的来源、验签、清单）
+     */
+    private String publish(PluginManifest cached, Path staging, String marketName, String note) {
+        Path parent = cacheRoot.resolve(marketName).resolve(cached.name);
+        Path target = parent.resolve(cached.version);
+        Path backup = parent.resolve(".backup-" + UUID.randomUUID().toString());
+        boolean targetMoved = false;
+        boolean installedNew = false;
+        try {
             Files.createDirectories(parent);
             if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
                 Files.move(target, backup);
@@ -209,7 +443,7 @@ public final class PluginInstaller {
             }
             Files.move(staging, target);
             installedNew = true;
-            saveMetadata(cached.name, cached, target);
+            saveMetadata(cached.name, cached.version, target, marketName);
             if (targetMoved) {
                 try { deleteRecursively(backup); } catch (Exception ignored) {
                     // 安装已经成功，旧缓存清理失败不能触发事务回滚或删除新版本。
@@ -221,7 +455,8 @@ public final class PluginInstaller {
                 if (!enabled.startsWith("已启用")) enableNotice = "；" + enabled;
             }
             Health health = health(cached.name);
-            return "已安装 " + cached.name + "@" + cached.version + "（缓存隔离目录 " + target
+            lastInstalled = cached.name;
+            return "已安装 " + cached.name + "@" + cached.version + "（" + note + "缓存隔离目录 " + target
                     + "；" + (health.healthy() ? "健康检查通过" : health.text()) + enableNotice + "）";
         } catch (Exception e) {
             try {
@@ -233,8 +468,6 @@ public final class PluginInstaller {
                         + "（旧安装记录未主动改写，请先执行 /plugin health）";
             }
             return "安装失败: " + e.getMessage() + "；已保留原版本";
-        } finally {
-            try { if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(staging); } catch (Exception ignored) { }
         }
     }
 
@@ -295,7 +528,7 @@ public final class PluginInstaller {
         String previous = versions.get(idx - 1);
         try {
             PluginManifest previousManifest = PluginManifest.load(versionsRoot.resolve(previous));
-            PluginPackageVerifier.requireValid(previousManifest);
+            PluginPackageVerifier.requireValid(previousManifest, trustedKeysDir, requireSignature);
             saveMetadata(current.name, previous, versionsRoot.resolve(previous), current.market);
             return "已回退 " + pluginName + ": " + current.version + " → " + previous;
         } catch (Exception e) {

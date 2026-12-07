@@ -1172,7 +1172,7 @@ public class SessionManager {
             com.minion.core.plugins.PluginMarketplace marketplace =
                     new com.minion.core.plugins.PluginMarketplace(jarDir);
             com.minion.core.plugins.PluginInstaller installer =
-                    new com.minion.core.plugins.PluginInstaller(jarDir, marketplace);
+                    new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
             boolean review = config.trustStoreEnabled();
             // 与 MCP 闸门、IDE 桥接共用同一个信任库实例：各持一份内存副本时，后批准的会把别人批准的条目覆盖掉
             com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
@@ -1528,7 +1528,7 @@ public class SessionManager {
         com.minion.core.plugins.PluginMarketplace marketplace =
                 new com.minion.core.plugins.PluginMarketplace(jarDir);
         com.minion.core.plugins.PluginInstaller installer =
-                new com.minion.core.plugins.PluginInstaller(jarDir, marketplace);
+                new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
         com.minion.core.plugins.PluginControl control =
                 new com.minion.core.plugins.PluginControl(installer, plugins);
         String action = parts.length > 1 ? parts[1] : "list";
@@ -1589,8 +1589,10 @@ public class SessionManager {
             return out.toString();
         }
         if ("install".equals(action) && parts.length > 2) {
-            String result = installer.install(parts[2]);
-            return result.startsWith("已安装") ? result + reloadAfterChange(parts[2]) : result;
+            // 参数是一个存在的文件（.zip 离线包）就按离线包导入；否则到本地市场里找同名插件
+            Path archive = Paths.get(parts[2]);
+            String result = Files.isRegularFile(archive) ? installer.installArchive(archive) : installer.install(parts[2]);
+            return result.startsWith("已安装") ? result + reloadAfterChange(installer.lastInstalled()) : result;
         }
         if ("uninstall".equals(action) && parts.length > 2) {
             String result = installer.uninstall(parts[2]);
@@ -1616,7 +1618,8 @@ public class SessionManager {
                 return marketplace.update(parts[3]) + "（已安装的插件要跟到新版本用 /plugin install <名>）";
             return "用法: /plugin market add <名> <directory|git> <路径或内网URL>｜/plugin market update <名>｜/plugin market remove <名>";
         }
-        return "用法: /plugin [list|health [名]|install|uninstall|enable|disable|rollback|approve|revoke|market ...]；另见 /reload-plugins";
+        return "用法: /plugin [list|health [名]|install <名|包.zip>|uninstall|enable|disable|rollback|approve|revoke|market ...]；"
+                + "install 的参数是一个 .zip 文件时按离线包导入（离线市场没有登记也能装）；另见 /reload-plugins";
     }
 
     /** 重载结果的数字说明（/plugin reload 与各变更命令共用） */

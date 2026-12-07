@@ -1,5 +1,6 @@
 package com.minion.core.plugins;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -9,15 +10,35 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
-/** 插件包的 fail-closed 文件与完整性校验，不跟随包内符号链接。 */
+/**
+ * 插件包的 fail-closed 文件与完整性校验，不跟随包内符号链接。
+ *
+ * <p>2026-12-07 内网效能升级 W8 收紧两处：
+ * <ul>
+ *   <li>{@code integrity} 清单一旦提供就必须<b>覆盖包里的每一个文件</b>——清单外的未声明文件按篡改处理
+ *       （只有 plugin.json 自己、签名文件 signature.sig、Python 运行时生成的 __pycache__ / .pyc / .pyo 不算）；
+ *       没提供清单的包照旧只做结构检查。</li>
+ *   <li>数字签名（{@link PluginSignature}）：带 signature.sig 的包必须有一把受信公钥验得过，否则无论是否强制验签都拒；
+ *     {@code plugins.requireSignature=true} 时没有签名的包一律拒；带签名的包必须同时带 integrity 清单
+ *     （签名只盖住 plugin.json，靠清单盖住其余文件）。</li>
+ * </ul>
+ */
 final class PluginPackageVerifier {
     private PluginPackageVerifier() { }
 
-    static List<String> verify(PluginManifest manifest) {
+    /**
+     * @param trustedKeysDir 受信公钥目录（&lt;jarDir&gt;/.minion/trusted-keys）；null = 没有受信公钥
+     * @param requireSignature plugins.requireSignature：true = 没有签名的包一律拒
+     */
+    static List<String> verify(PluginManifest manifest, Path trustedKeysDir, boolean requireSignature) {
         final List<String> issues = new ArrayList<String>();
         Path root = manifest.dir;
         if (root == null || !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
@@ -25,6 +46,7 @@ final class PluginPackageVerifier {
             return issues;
         }
         final Path normalizedRoot = root.toAbsolutePath().normalize();
+        final Set<String> present = new TreeSet<String>();
         try {
             Files.walkFileTree(normalizedRoot, new SimpleFileVisitor<Path>() {
                 @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
@@ -35,11 +57,15 @@ final class PluginPackageVerifier {
                     return FileVisitResult.CONTINUE;
                 }
                 @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+                    if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                         issues.add("不允许符号链接或非普通文件: " + normalizedRoot.relativize(file));
+                        return FileVisitResult.CONTINUE;
+                    }
+                    String relative = normalizedRoot.relativize(file).toString().replace('\\', '/');
+                    if (!excludedFromCoverage(relative)) present.add(relative);
                     return FileVisitResult.CONTINUE;
                 }
-                @Override public FileVisitResult visitFileFailed(Path file, java.io.IOException error) {
+                @Override public FileVisitResult visitFileFailed(Path file, IOException error) {
                     issues.add("无法读取: " + normalizedRoot.relativize(file) + "（" + error.getMessage() + "）");
                     return FileVisitResult.CONTINUE;
                 }
@@ -47,7 +73,14 @@ final class PluginPackageVerifier {
         } catch (Exception e) {
             issues.add("遍历插件包失败: " + e.getMessage());
         }
-        for (Map.Entry<String, String> entry : manifest.integrity.entrySet()) {
+        PluginSignature.Status signature = PluginSignature.verify(normalizedRoot, trustedKeysDir);
+        if (signature.state == PluginSignature.Status.INVALID)
+            issues.add("插件包的数字签名无效: " + signature.detail);
+        else if (!signature.present() && requireSignature)
+            issues.add("插件包没有数字签名（plugins.requireSignature=true：须由 .minion/trusted-keys 里的公钥签发）");
+        else if (signature.verified() && manifest.integrity.isEmpty())
+            issues.add("带数字签名的插件包必须同时提供 integrity 清单（签名只盖住 plugin.json，其余文件靠清单盖住）");
+        for (Map.Entry<String, String> entry : new TreeMap<String, String>(manifest.integrity).entrySet()) {
             String relative = entry.getKey();
             try {
                 if (relative == null || relative.trim().isEmpty() || relative.indexOf('\\') >= 0) {
@@ -75,23 +108,48 @@ final class PluginPackageVerifier {
                 issues.add("校验失败 " + relative + ": " + e.getMessage());
             }
         }
+        // 覆盖检查：清单里有的文件都已核对过；包里还有清单没列的文件 = 来源不明，拒
+        if (!manifest.integrity.isEmpty()) {
+            List<String> undeclared = new ArrayList<String>();
+            for (String file : present) if (!manifest.integrity.containsKey(file)) undeclared.add(file);
+            if (!undeclared.isEmpty())
+                issues.add("integrity 清单没有覆盖包里的这些文件: " + String.join("、", undeclared));
+        }
         return issues;
     }
 
-    static void requireValid(PluginManifest manifest) throws java.io.IOException {
-        List<String> issues = verify(manifest);
-        if (!issues.isEmpty()) throw new java.io.IOException(String.join("；", issues));
+    /** 不进覆盖检查的文件：清单与签名自己（盖不住自己），以及 Python 首次 import 时生成的缓存 */
+    private static boolean excludedFromCoverage(String relative) {
+        if (".minion-plugin/plugin.json".equals(relative) || ".minion-plugin/signature.sig".equals(relative)
+                || "signature.sig".equals(relative)) return true;
+        for (String segment : relative.split("/"))
+            if ("__pycache__".equals(segment)) return true;
+        return relative.endsWith(".pyc") || relative.endsWith(".pyo");
     }
 
-    private static String sha256(Path file) throws Exception {
+    static void requireValid(PluginManifest manifest, Path trustedKeysDir, boolean requireSignature) throws IOException {
+        List<String> issues = verify(manifest, trustedKeysDir, requireSignature);
+        if (!issues.isEmpty()) throw new IOException(String.join("；", issues));
+    }
+
+    /** 清单文件名排序后的列表（离线包导入的结果说明用） */
+    static List<String> integrityFiles(PluginManifest manifest) {
+        return Collections.unmodifiableList(new ArrayList<String>(new TreeSet<String>(manifest.integrity.keySet())));
+    }
+
+    static String sha256(Path file) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         try (InputStream in = Files.newInputStream(file)) {
             byte[] buffer = new byte[8192];
             int read;
             while ((read = in.read(buffer)) >= 0) if (read > 0) digest.update(buffer, 0, read);
         }
-        StringBuilder hex = new StringBuilder(64);
-        for (byte b : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
-        return hex.toString();
+        return hex(digest.digest());
+    }
+
+    static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) out.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        return out.toString();
     }
 }

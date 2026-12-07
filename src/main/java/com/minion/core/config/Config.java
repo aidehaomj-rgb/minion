@@ -231,6 +231,14 @@ public class Config {
     }
 
     /**
+     * 2026-12-07 内网效能升级 W8：外部插件包（市场安装与 .zip 离线导入）是否必须有受信公钥的数字签名。
+     * 默认 false = 不强制；内网推广后管理员切 true。无论取值如何，带了签名却验不过的包一律拒。
+     */
+    public boolean pluginsRequireSignature() {
+        return Boolean.parseBoolean(get("plugins.requireSignature", "false"));
+    }
+
+    /**
      * v2.4 §4.7 CC 语义 Hook 系统（hooks.enabled 默认 false=legacy 不启用；replica-offline 开启）。
      * 启用后仍需会话内批准 cc-hooks.json 快照；hooks.disableAll 为应急总闸（true 时强制关）。
      */

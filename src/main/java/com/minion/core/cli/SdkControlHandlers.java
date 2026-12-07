@@ -288,7 +288,7 @@ public final class SdkControlHandlers {
             com.minion.core.plugins.PluginMarketplace marketplace =
                     new com.minion.core.plugins.PluginMarketplace(jarDir);
             com.minion.core.plugins.PluginInstaller installer =
-                    new com.minion.core.plugins.PluginInstaller(jarDir, marketplace);
+                    new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
             com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
                     installer, trust, config.trustStoreEnabled());
             com.minion.core.plugins.PluginLoader.Runtime runtime = loader.loadEnabled();
