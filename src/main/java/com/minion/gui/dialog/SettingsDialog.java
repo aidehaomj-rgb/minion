@@ -471,7 +471,9 @@ public class SettingsDialog {
                 String metaText = McpFormPolicy.labelOf(item.transport)
                         + (item.state == McpServer.State.CONNECTED
                             ? "  " + (item.tools.size() - item.skippedTools) + " 工具"
-                            : item.state == McpServer.State.FAILED ? "  失败: " + shorten(item.failReason)
+                              + (item.renamedTools > 0 ? "（" + item.renamedTools + " 个因重名加了 mcp__ 前缀）" : "")
+                            : item.state == McpServer.State.FAILED || item.failReason != null
+                                && !item.failReason.isEmpty() ? "  " + shorten(item.failReason)
                             : item.state == McpServer.State.CONNECTING ? "  连接中…" : "");
                 Label meta = new Label(metaText);
                 meta.getStyleClass().add("msg-thinking");

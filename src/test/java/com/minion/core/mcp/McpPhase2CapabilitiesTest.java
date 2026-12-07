@@ -13,52 +13,79 @@ import static org.junit.Assert.*;
  */
 public class McpPhase2CapabilitiesTest {
 
-    /** elicitation：字段解析 + 上限（≤8 字段、≤60 标签）+ 畸形拒绝 */
-    @Test public void elicitationFieldParsing() {
-        JsonObject params = JsonParser.parseString("{\"fields\":["
-                + "{\"name\":\"host\",\"label\":\"主机\",\"type\":\"text\",\"required\":true},"
-                + "{\"name\":\"secret\",\"label\":\"密钥\",\"type\":\"password\"}"
-                + "]}").getAsJsonObject();
-        McpElicitation.Field[] fields = McpElicitation.parseFields(params);
-        assertEquals(2, fields.length);
-        assertEquals("host", fields[0].name);
-        assertTrue(fields[0].required);
-        assertEquals("password", fields[1].type);
-        assertFalse(fields[1].required);
+    private static final String SCHEMA = "{\"message\":\"连哪个主机\",\"requestedSchema\":{\"type\":\"object\","
+            + "\"properties\":{"
+            + "\"host\":{\"type\":\"string\",\"title\":\"主机\",\"description\":\"内网地址\"},"
+            + "\"secret\":{\"type\":\"string\",\"format\":\"password\",\"title\":\"密钥\"},"
+            + "\"port\":{\"type\":\"integer\",\"title\":\"端口\"},"
+            + "\"verbose\":{\"type\":\"boolean\"},"
+            + "\"level\":{\"title\":\"级别\",\"enum\":[\"low\",\"high\"]},"
+            + "\"token\":{\"type\":\"string\",\"writeOnly\":true,\"title\":\"令牌\"}"
+            + "},\"required\":[\"host\"]}}";
 
-        // 空字段 / 超过 8 个 / 缺 name → null 拒绝
-        assertNull(McpElicitation.parseFields(null));
-        assertNull(McpElicitation.parseFields(new JsonObject()));
-        StringBuilder tooMany = new StringBuilder("{\"fields\":[");
-        for (int i = 0; i < 9; i++) {
-            if (i > 0) tooMany.append(',');
-            tooMany.append("{\"name\":\"f").append(i).append("\"}");
-        }
-        tooMany.append("]}");
-        assertNull("超过 8 个字段须拒绝", McpElicitation.parseFields(
-                JsonParser.parseString(tooMany.toString()).getAsJsonObject()));
-        assertNull("缺 name 须拒绝", McpElicitation.parseFields(
-                JsonParser.parseString("{\"fields\":[{\"label\":\"无 name\"}]}").getAsJsonObject()));
+    private static McpElicitation.Field field(McpElicitation.Field[] fields, String name) {
+        for (McpElicitation.Field f : fields) if (f.name.equals(name)) return f;
+        return null;
     }
 
-    /** elicitation：必填校验 + 值长度限制 + accept/decline 响应结构 */
-    @Test public void elicitationValidationAndResponse() {
-        JsonObject params = JsonParser.parseString("{\"fields\":["
-                + "{\"name\":\"host\",\"label\":\"主机\",\"required\":true},"
-                + "{\"name\":\"port\",\"label\":\"端口\"}]}").getAsJsonObject();
-        McpElicitation.Field[] fields = McpElicitation.parseFields(params);
+    /** elicitation（2026-12-07 W10 按 2025-06-18 标准的 requestedSchema）：五种字段类型 + 上限（≤8 字段）+ 看不懂的回绝 */
+    @Test public void elicitationFieldParsing() {
+        McpElicitation.Field[] fields = McpElicitation.parseRequestedSchema(JsonParser.parseString(SCHEMA).getAsJsonObject());
+        assertEquals(6, fields.length);
+        McpElicitation.Field host = field(fields, "host");
+        assertEquals("text", host.type);
+        assertTrue(host.required);
+        assertEquals("主机", host.label);
+        assertEquals("内网地址", host.placeholder);
+        assertTrue("password 格式按密码处理", field(fields, "secret").isSecret());
+        assertEquals("password", field(fields, "secret").type);
+        assertFalse(field(fields, "secret").required);
+        assertEquals("integer", field(fields, "port").type);
+        assertEquals("boolean", field(fields, "verbose").type);
+        assertEquals("enum", field(fields, "level").type);
+        assertEquals(java.util.Arrays.asList("low", "high"), field(fields, "level").options);
+        assertEquals("writeOnly 也按密码处理", "password", field(fields, "token").type);
 
-        // 正常输入
+        // 没有requestedSchema / 空对象 / 超过 8 个字段 / 缺类型 / 嵌套对象 → null（整份回绝）
+        assertNull(McpElicitation.parseRequestedSchema(null));
+        assertNull(McpElicitation.parseRequestedSchema(new JsonObject()));
+        StringBuilder tooMany = new StringBuilder("{\"requestedSchema\":{\"type\":\"object\",\"properties\":{");
+        for (int i = 0; i < 9; i++) {
+            if (i > 0) tooMany.append(',');
+            tooMany.append("\"f").append(i).append("\":{\"type\":\"string\"}");
+        }
+        tooMany.append("}}}");
+        assertNull("超过 8 个字段须拒绝", McpElicitation.parseRequestedSchema(
+                JsonParser.parseString(tooMany.toString()).getAsJsonObject()));
+        assertNull("缺类型须拒绝", McpElicitation.parseRequestedSchema(JsonParser.parseString(
+                "{\"requestedSchema\":{\"properties\":{\"x\":{\"title\":\"没类型\"}}}}").getAsJsonObject()));
+        assertNull("嵌套对象看不懂须拒绝", McpElicitation.parseRequestedSchema(JsonParser.parseString(
+                "{\"requestedSchema\":{\"properties\":{\"x\":{\"type\":\"object\",\"properties\":{}}}}}").getAsJsonObject()));
+        assertNull("以前自造的 fields 写法不是标准，不再认", McpElicitation.parseRequestedSchema(JsonParser.parseString(
+                "{\"fields\":[{\"name\":\"host\",\"label\":\"主机\",\"type\":\"text\"}]}").getAsJsonObject()));
+    }
+
+    /** elicitation：按类型校验（必填 / 长度 / 整数 / 布尔 / 枚举）+ accept / decline / cancel 响应结构 */
+    @Test public void elicitationValidationAndResponse() {
+        McpElicitation.Field[] fields = McpElicitation.parseRequestedSchema(JsonParser.parseString(SCHEMA).getAsJsonObject());
+
+        // 正常输入：字符串按原样、整数收成数字、枚举必须在候选里、布尔收成布尔
         JsonObject input = new JsonObject();
         input.addProperty("host", "192.168.1.1");
-        input.addProperty("port", "8080");
+        input.addProperty("port", 8080);
+        input.addProperty("level", "high");
+        input.addProperty("verbose", true);
         JsonObject content = McpElicitation.validate(fields, input);
         assertNotNull(content);
         assertEquals("192.168.1.1", content.get("host").getAsString());
+        assertTrue(content.get("port").getAsJsonPrimitive().isNumber());
+        assertEquals(8080L, content.get("port").getAsLong());
+        assertTrue(content.get("verbose").getAsBoolean());
+        assertEquals("high", content.get("level").getAsString());
 
         // 必填缺失 → null
         JsonObject missing = new JsonObject();
-        missing.addProperty("port", "8080");
+        missing.addProperty("port", 8080);
         assertNull("必填缺失须拒绝", McpElicitation.validate(fields, missing));
 
         // 超长值 → null
@@ -66,13 +93,34 @@ public class McpPhase2CapabilitiesTest {
         tooLong.addProperty("host", new String(new char[501]).replace('\0', 'x'));
         assertNull("超 500 字符须拒绝", McpElicitation.validate(fields, tooLong));
 
-        // 响应结构
+        // 类型不对 → null
+        JsonObject notInteger = new JsonObject();
+        notInteger.addProperty("host", "h");
+        notInteger.addProperty("port", 80.5);
+        assertNull("整数给了小数须拒绝", McpElicitation.validate(fields, notInteger));
+        JsonObject notNumber = new JsonObject();
+        notNumber.addProperty("host", "h");
+        notNumber.addProperty("port", "abc");
+        assertNull("整数给了字符串须拒绝", McpElicitation.validate(fields, notNumber));
+        JsonObject notBoolean = new JsonObject();
+        notBoolean.addProperty("host", "h");
+        notBoolean.addProperty("verbose", "yes");
+        assertNull("布尔给了字符串须拒绝", McpElicitation.validate(fields, notBoolean));
+        JsonObject notInEnum = new JsonObject();
+        notInEnum.addProperty("host", "h");
+        notInEnum.addProperty("level", "medium");
+        assertNull("枚举给了候选之外的值须拒绝", McpElicitation.validate(fields, notInEnum));
+
+        // 响应结构（标准：只带 action 与 content，decline 不带多余字段）
         McpElicitation.Response declined = McpElicitation.Response.decline();
-        assertFalse(declined.accepted);
+        assertFalse(declined.accepted());
         assertEquals("decline", declined.toResult().get("action").getAsString());
-        assertTrue(declined.toResult().has("reason"));
+        assertEquals("decline 只有 action", 1, declined.toResult().entrySet().size());
+        McpElicitation.Response cancelled = McpElicitation.Response.cancel();
+        assertEquals("cancel", cancelled.toResult().get("action").getAsString());
         McpElicitation.Response accepted = McpElicitation.Response.accept(content);
-        assertTrue(accepted.toResult().get("action").getAsString().equals("accept"));
+        assertTrue(accepted.accepted());
+        assertEquals("accept", accepted.toResult().get("action").getAsString());
         assertTrue(accepted.toResult().has("content"));
     }
 
@@ -137,5 +185,12 @@ public class McpPhase2CapabilitiesTest {
         assertTrue(partial.tools);
         assertFalse(partial.prompts);
         assertFalse(partial.elicitation);
+
+        // 标准写法是 {}（2026-12-07 W10 修：以前当成布尔取值会抛 ClassCastException）
+        McpProgressAndCancel.Capabilities objectForm = McpProgressAndCancel.Capabilities.parse(JsonParser.parseString(
+                "{\"capabilities\":{\"tools\":{},\"elicitation\":{},\"logging\":{},\"prompts\":true}}").getAsJsonObject());
+        assertTrue(objectForm.elicitation);
+        assertTrue(objectForm.logging);
+        assertTrue(objectForm.prompts);
     }
 }

@@ -177,6 +177,19 @@ public class Config {
     public boolean mcpConfirmSkip() { return Boolean.parseBoolean(get("mcp.confirm.skip", "false")); }
 
     /**
+     * MCP 的 HTTPS 连接要信任的企业根证书（2026-12-07 W10）：内网 MCP 服务器多用企业 CA 自签的证书，
+     * JVM 默认信任库里没有。值是 JKS / PKCS12 密钥库或 PEM 证书文件的路径；与 JVM 默认信任<b>叠加</b>（不是替换），
+     * 只给 MCP 的 HTTP 传输用。空 = 不配。
+     */
+    public String mcpSslTrustStore() {
+        String value = get("mcp.ssl.trustStore", "");
+        return value == null ? "" : value.trim();
+    }
+
+    /** 上面那个密钥库的口令（PEM 证书文件不需要）；不写按 keytool 的默认口令 changeit */
+    public String mcpSslTrustStorePassword() { return get("mcp.ssl.trustStorePassword", "changeit"); }
+
+    /**
      * 权限引擎 v2（默认 true，开发说明 v2.4 §4.1，属 0.3 明示安全修复）：
      * 13 步统一裁决管线（deny 前置、内容级 deny 免疫 bypass、模式映射）。
      * false 仅用于 legacy 对照排障。

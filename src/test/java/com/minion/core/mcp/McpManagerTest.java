@@ -175,10 +175,15 @@ public class McpManagerTest {
         tick.setAccessible(true);
         tick.invoke(manager);   // 第 1 次失败：只计数
         assertSame(dead, clients().get("fake"));
-        tick.invoke(manager);   // 第 2 次失败：断开（监听器在这里抛错）→ 重新连接
+        tick.invoke(manager);   // 第 2 次失败：断开（监听器在这里抛错）→ 按退避安排重连
         assertTrue("监听器抛错后心跳没有继续走到断开", dead.closed);
-        assertTrue(notifications.get() >= 2);
+        assertTrue("断开要通知到（监听器在这里抛错也不影响收尾）", notifications.get() >= 1);
         assertNotEquals(McpServer.State.CONNECTED, manager.servers().get(0).state);
+        // 退避之后自动重连（2026-12-07 W10：第一次失败 5 秒后；以前是立刻重连）：监听器抛错不能把它挡住
+        long deadline = System.currentTimeMillis() + 20000;
+        while (System.currentTimeMillis() < deadline
+                && manager.servers().get(0).state != McpServer.State.CONNECTED) Thread.sleep(100);
+        assertEquals("退避之后应该自动重连上", McpServer.State.CONNECTED, manager.servers().get(0).state);
         awaitThreadGone("mcp-connect-fake", 20000);
     }
 

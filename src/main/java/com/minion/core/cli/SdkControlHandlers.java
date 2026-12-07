@@ -103,6 +103,8 @@ public final class SdkControlHandlers {
             TrustGate gate = trust == null ? null
                     : new TrustGate(trust, true, TrustGate.DENY);   // headless 无 UI：未批准即不连
             JsonArray status = new JsonArray();
+            // 换清单之前先把旧连接断掉（回收 stdio 子进程）：以前直接 clear，旧的子进程没人管（2026-12-07 W10）
+            for (McpServer old : new java.util.ArrayList<McpServer>(mcp.servers())) mcp.disconnect(old.name);
             mcp.servers().clear();
             for (com.google.gson.JsonElement element : body.getAsJsonArray("servers")) {
                 if (!element.isJsonObject()) continue;
@@ -122,6 +124,7 @@ public final class SdkControlHandlers {
                     for (Map.Entry<String, com.google.gson.JsonElement> e : spec.getAsJsonObject("env").entrySet())
                         if (e.getValue().isJsonPrimitive()) s.env.put(e.getKey(), e.getValue().getAsString());
                 mcp.servers().add(s);
+                mcp.resume(s.name);   // 新的定义：退避 / 熔断 / 手动断开都不沿用到它身上
                 JsonObject row = new JsonObject();
                 row.addProperty("name", s.name);
                 if (gate != null && "stdio".equals(McpServer.normalizedTransport(s.transport))) {

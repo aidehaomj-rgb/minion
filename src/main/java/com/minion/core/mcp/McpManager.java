@@ -1,25 +1,42 @@
 package com.minion.core.mcp;
 
 import com.google.gson.JsonObject;
+import com.minion.core.config.Config;
+import com.minion.core.diagnostics.DiagnosticLog;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /** MCP 管理器：状态机 + 惰性连接（首次 ensureConnectedAsync 才建连接）+ 全局工具表 + 路由（基于 aj-mcp-client 标准实现）
  *  2026-12-07 W6：另有一类<b>托管</b>服务器（插件声明的 mcpServers，名字形如 plugin:&lt;插件&gt;:&lt;服务&gt;），
- *  只登记在内存里、不进 mcp.json；连接 / 调用 / 心跳 / 清单与用户配置的服务器一视同仁，由装配方在插件停用或卸载时注销。 */
+ *  只登记在内存里、不进 mcp.json；连接 / 调用 / 心跳 / 清单与用户配置的服务器一视同仁，由装配方在插件停用或卸载时注销。
+ *  2026-12-07 W10：自有的三种传输（子进程进 Windows Job、SSE 自定义请求头、企业根证书）、断连即时回调、
+ *  短超时的并行心跳、指数退避重连与熔断、Roots / tools/list_changed / elicitation 接线。 */
 public class McpManager {
 
     /** 重连（同步等待）上限：设置页「重连」与 call 路由的等待时间 */
     private static final long RECONNECT_TIMEOUT_MS = 10_000;
     /** 托管服务器名字前缀（插件声明） */
     public static final String MANAGED_PREFIX = "plugin:";
+    /** 心跳探测的超时：挂死的服务器只拖这一次探测（以前用 120s 的调用超时，一个挂死的服务器就把整个心跳线程占住） */
+    static final long HEARTBEAT_TIMEOUT_MS = 5_000;
+    /** 心跳与重连的线程池：1 个线程跑定时的心跳协调（等结果），其余的并行探测，多个服务器互不队头阻塞 */
+    static final int HEARTBEAT_THREADS = 5;
+    /** 自动重连的退避：5s → 15s → 45s（之后一直是 45s）；测试把它改短 */
+    static final long[] BACKOFF_MS = {5_000, 15_000, 45_000};
+    private volatile long[] backoff = BACKOFF_MS;
+    /** 连续失败这么多次就熔断：不再自动重连，等手动重连（设置页按钮 / 开关 / 改配置） */
+    static final int BREAKER_AFTER = 5;
+    /** 连接活了这么久才算稳：它再断的时候失败计数清零，重新给满重试次数 */
+    static final long STABLE_MS = 60_000;
 
     /** 托管服务器登记项：配置 + 登记时的信任规格（stdio 才有本地子进程）与它所在的信任库 */
     public static final class Managed {
@@ -53,20 +70,34 @@ public class McpManager {
     private final McpStore store;
     /** §10.9 持续信任闸门（可空=不复核：单测/旧装配；stdio 启动子进程前必须通过） */
     private volatile com.minion.core.security.TrustGate trustGate;
-    /** 连接线程触发通知、FX 线程增删；COW 迭代器天然支持回调中 removeListener 自注销 */
+    /** 连接线程、心跳线程、传输读线程触发通知，FX 线程增删；COW 迭代器天然支持回调中 removeListener 自注销 */
     private final List<Listener> listeners = new java.util.concurrent.CopyOnWriteArrayList<Listener>();
     /** name → 已建立的客户端（连接成功后放入，disconnect/shutdown 移除） */
     private final Map<String, McpHandle> clients = new ConcurrentHashMap<String, McpHandle>();
     /** 托管服务器（插件声明）：name → 登记项。登记 / 注销走 synchronized 方法，读走并发表 */
     private final Map<String, Managed> managed = new ConcurrentHashMap<String, Managed>();
     private final Map<String, Integer> heartbeatFailures = new ConcurrentHashMap<String, Integer>();
+    /** 连续失败次数（连接失败、或没活满一分钟的连接断掉）：决定退避与熔断 */
+    private final Map<String, Integer> failures = new ConcurrentHashMap<String, Integer>();
+    /** 连上的时刻：断的时候看它活了多久 */
+    private final Map<String, Long> connectedAt = new ConcurrentHashMap<String, Long>();
+    /** 熔断中的服务器：不再自动重连 */
+    private final Set<String> paused = ConcurrentHashMap.newKeySet();
+    /** 用户手动断开的：不自动重连（开关 / 重连 / 惰性连接会解除） */
+    private final Set<String> held = ConcurrentHashMap.newKeySet();
     private final java.util.List<String> roots = new java.util.concurrent.CopyOnWriteArrayList<String>();
-    private final ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
+    private final ScheduledExecutorService heartbeat = Executors.newScheduledThreadPool(HEARTBEAT_THREADS, r -> {
         Thread t = new Thread(r, "minion-mcp-heartbeat");
         t.setDaemon(true);
         return t;
     });
     private volatile boolean closed;
+    /** 企业根证书（mcp.ssl.trustStore）：null = 只有 JVM 默认信任 */
+    private volatile javax.net.ssl.X509TrustManager trustManager;
+    private volatile String sslWarning;
+    private volatile okhttp3.OkHttpClient httpClient;
+    /** elicitation 的界面入口（W10）：没接 = 服务器来问就回绝，不阻塞 */
+    private volatile Function<McpElicitation.Request, McpElicitation.Response> elicitationUi;
 
     public McpManager(McpStore store) {
         this.store = store;
@@ -75,6 +106,32 @@ public class McpManager {
 
     /** §10.9 装配信任闸门（Main/SessionManager；stdio 服务器启动命令/参数/env 指纹持久信任） */
     public void setTrustGate(com.minion.core.security.TrustGate gate) { this.trustGate = gate; }
+
+    /**
+     * 装配来自配置的东西（W10）：企业根证书。不调 = 只有 JVM 默认信任。
+     * 信任库读不了不抛：记下原因（{@link #sslWarning}），连接失败的原因里带着它。
+     */
+    public synchronized McpManager configure(Config config) {
+        if (config == null) return this;
+        httpClient = null;
+        try {
+            trustManager = McpSsl.trustManager(config.mcpSslTrustStore(), config.mcpSslTrustStorePassword());
+            sslWarning = null;
+        } catch (Exception unreadable) {
+            trustManager = null;
+            sslWarning = "mcp.ssl.trustStore 读不了，企业根证书没有生效: " + unreadable.getMessage();
+            DiagnosticLog.error("mcp", sslWarning);
+        }
+        return this;
+    }
+
+    /** 企业根证书那一项的警告（/doctor 与设置页用）；没有 = null */
+    public String sslWarning() { return sslWarning; }
+
+    /** 接上 elicitation 的界面（W10）：服务器向用户要输入时调它，在传输的读线程上，返回 null = 回绝。没接就回绝 */
+    public void setElicitationUi(Function<McpElicitation.Request, McpElicitation.Response> ui) {
+        this.elicitationUi = ui;
+    }
 
     /** mcp.json 里的服务器（可改：设置页增删、SDK 覆盖都直接动这个表）；不含插件声明的托管服务器 */
     public List<McpServer> servers() { return store.list(); }
@@ -117,6 +174,7 @@ public class McpManager {
         if (find(server.name) != null) return "与已有 MCP 服务器重名: " + server.name;
         server.enabled = true;
         managed.put(server.name, new Managed(server, spec, trustStore, permissionSpec));
+        resume(server.name);   // （重新）登记 = 配置变了：退避与熔断从头来
         return null;
     }
 
@@ -155,21 +213,12 @@ public class McpManager {
     /** 注销监听（设置窗关闭时自注销，防反复开关累积面板引用） */
     public void removeListener(Listener l) { listeners.remove(l); }
 
-    /** 惰性连接入口（幂等）：CONNECTING/CONNECTED 直接返回；否则后台线程连接 */
+    /** 惰性连接入口（幂等）：CONNECTING/CONNECTED 直接返回；否则后台线程连接。显式调用解除「手动断开」 */
     public void ensureConnectedAsync(final String name) {
-        final McpServer s = find(name);
+        held.remove(name);
+        McpServer s = find(name);
         if (s == null || !s.enabled) return;
-        synchronized (this) {
-            if (s.state == McpServer.State.CONNECTING || s.state == McpServer.State.CONNECTED) return;
-            s.state = McpServer.State.CONNECTING;
-            s.failReason = null;
-        }
-        notifyListeners(s);
-        Thread t = new Thread(new Runnable() {
-            @Override public void run() { doConnect(s); }
-        }, "mcp-connect-" + name);
-        t.setDaemon(true);
-        t.start();
+        ensureConnectedAsyncInternal(name, s);
     }
 
     /** 连接流程（连接线程内执行）：信任复核（stdio）→ 建客户端 → 握手 → 工具清单 → CONNECTED；异常 → FAILED + 原因 */
@@ -177,7 +226,7 @@ public class McpManager {
         try {
             Managed owner = managed.get(s.name);
             if (owner != null) managedTrustCheck(owner); else trustCheck(s);
-            McpHandle client = new AjMcpClient(transportOf(s));
+            McpHandle client = newClient(s);
             try {
                 client.connect();
                 List<McpToolInfo> tools = client.listTools();
@@ -191,6 +240,7 @@ public class McpManager {
                     clients.put(s.name, client);
                     s.tools = new ArrayList<McpToolInfo>(tools);
                     s.state = McpServer.State.CONNECTED;
+                    connectedAt.put(s.name, System.currentTimeMillis());
                 }
                 heartbeatFailures.remove(s.name);
             } catch (Exception e) {
@@ -198,12 +248,54 @@ public class McpManager {
                 throw e;
             }
         } catch (Exception e) {
+            int count;
             synchronized (this) {
+                // 连接的这会儿用户点了「断开」/ 关停：保留用户看到的状态，不计失败、不重试
+                if (closed || !s.enabled || s.state != McpServer.State.CONNECTING) return;
+                count = failures.merge(s.name, 1, Integer::sum);
+                // 先写原因再写状态：别的线程看到 FAILED 时原因一定已经在（两个字段分开读，中间不能让人读到空）
+                s.failReason = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage())
+                        + sslNote(s) + retryNote(count);
                 s.state = McpServer.State.FAILED;
-                s.failReason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             }
+            afterFailure(s.name, count);
         }
         notifyListeners(s);   // 成功与失败都要通知（会话管理器靠它把工具补进各会话）；上面被丢弃的那条路径直接 return
+    }
+
+    /** 一次失败之后：没到熔断线就按退避安排重连，到了就停下来等手动重连 */
+    private void afterFailure(String name, int count) {
+        if (count >= BREAKER_AFTER) {
+            trip(name);
+            return;
+        }
+        scheduleRetry(name, backoffMs(count));
+    }
+
+    /** 企业根证书没读进来（{@link #sslWarning}）的时候，HTTPS 连接失败的原因后面补一句：多半就是它的事 */
+    private String sslNote(McpServer s) {
+        String warning = sslWarning;
+        return warning != null && s.url != null && s.url.trim().toLowerCase(java.util.Locale.ROOT).startsWith("https:")
+                ? "；" + warning : "";
+    }
+
+    /** 一个建好的连接：协商协议、报根目录、接 tools/list_changed、断连回调、elicitation */
+    private McpHandle newClient(final McpServer s) throws McpException {
+        AjMcpClient client = new AjMcpClient(version -> {
+            try {
+                return transportOf(s);
+            } catch (McpException broken) {   // 传输造不出来（缺 URL / HTTPS 初始化失败）：按握手失败报
+                throw new IllegalStateException(broken.getMessage(), broken);
+            }
+        }).named(s.name);
+        final McpHandle[] self = new McpHandle[1];
+        self[0] = client;
+        client.setRoots(roots());
+        client.setOnToolsListChanged(() -> refreshTools(s.name));
+        client.setOnDisconnect(() -> connectionLost(s, self[0]));
+        Function<McpElicitation.Request, McpElicitation.Response> ui = elicitationUi;
+        if (ui != null) client.setElicitationHandler(ui);
+        return client;
     }
 
     private static void discard(McpHandle client) {
@@ -244,46 +336,42 @@ public class McpManager {
             throw new McpException("MCP 服务器 " + s.name + " 启动命令未通过持续信任复核（命令/参数/env 已变化或未批准，§10.9），已拒绝启动子进程");
     }
 
-    /** 按传输类型构造库传输：stdio 经 McpCommands 组装命令；streamable 带请求头；sse 为旧版端点 */
-    private static com.ajaxjs.mcp.client.transport.McpTransport transportOf(McpServer s) throws McpException {
+    /**
+     * 按传输类型造一条传输（2026-12-07 W10 起都是自有的）：stdio 子进程挂进 Windows Job；
+     * streamable 带请求头、开事件流；sse（旧版端点）也带请求头；HTTPS 可以带企业根证书。
+     */
+    private com.ajaxjs.mcp.client.transport.McpTransport transportOf(McpServer s) throws McpException {
         String t = McpServer.normalizedTransport(s.transport);
         if (McpServer.STREAMABLE.equals(t) || McpServer.SSE.equals(t)) {
             if (s.url == null || s.url.trim().isEmpty())
                 throw new McpException("MCP 服务器缺少 URL 配置: " + s.name);
+            okhttp3.OkHttpClient http;
+            try {
+                http = httpClient();
+            } catch (McpException broken) {
+                throw new McpException(broken.getMessage() + (sslWarning == null ? "" : "；" + sslWarning));
+            }
+            if (McpServer.STREAMABLE.equals(t)) return new McpStreamableHttpTransport(http, s.url.trim(), s.headers);
+            return new McpLegacySseTransport(http, s.url.trim(), s.headers);
         }
-        if (McpServer.STREAMABLE.equals(t)) {
-            return com.ajaxjs.mcp.client.transport.StreamableHttpTransport.builder()
-                    .endpointUrl(s.url.trim())
-                    .openEventStream(false)
-                    .timeout(java.time.Duration.ofMillis(McpHandle.CALL_TIMEOUT_MS))
-                    .requestHeaders(s.headers)
-                    .build();
-        }
-        if (McpServer.SSE.equals(t)) {
-            return com.ajaxjs.mcp.client.transport.HttpMcpTransport.builder().sseUrl(s.url.trim()).build();
-        }
-        return com.ajaxjs.mcp.client.transport.StdioTransport.builder()
-                .command(McpCommands.build(s.command, s.args))
-                .environment(s.env)
-                .logEvents(false)
-                .build();
+        return new McpStdioTransport(McpCommands.build(s.command, s.args), s.env);
     }
 
-    /** 关闭连接：进程销毁 + 状态 DISCONNECTED + 清工具表 */
+    private synchronized okhttp3.OkHttpClient httpClient() throws McpException {
+        if (httpClient == null)
+            try {
+                httpClient = McpHttpTransport.okHttpClient(trustManager);
+            } catch (java.security.GeneralSecurityException e) {
+                throw new McpException("MCP 的 HTTPS 初始化失败: " + e.getMessage());
+            }
+        return httpClient;
+    }
+
+    /** 用户断开：清状态、回收子进程，并且不再自动重连（开关 / 重连按钮 / 惰性连接会解除） */
     public void disconnect(String name) {
-        disconnect(name, null);
-    }
-
-    /**
-     * 只在当前连接仍是 expected 时才断开。call 超时到抛异常之间，心跳可能已经重连出了新连接：
-     * 以前一律 disconnect(name)，把刚连上的新连接一起关掉（2026-12-01 审查）
-     */
-    private void disconnect(String name, McpHandle expected) {
-        final McpServer s = find(name);
+        McpServer s = find(name);
         if (s == null) return;
-        synchronized (this) {
-            if (expected != null && clients.get(name) != expected) return;
-        }
+        held.add(name);
         drop(s);
     }
 
@@ -296,19 +384,34 @@ public class McpManager {
             s.tools = new ArrayList<McpToolInfo>();
             s.failReason = null;
             heartbeatFailures.remove(s.name);
+            connectedAt.remove(s.name);
         }
-        if (c != null) c.close();
+        if (c != null) discard(c);
         notifyListeners(s);
     }
 
-    /** 重连（同步等待结果 ≤10s）：设置页「重连」按钮与 call 路由前调用 */
+    /** 用户点的重连：解除「手动断开」与熔断，失败计数从头来，立刻连一次并等结果（≤10s） */
     public void reconnect(String name) {
-        final McpServer s = find(name);
+        McpServer s = find(name);
         if (s == null) return;
+        resume(name);
         ensureConnectedAsync(name);
+        awaitSettled(s);
+    }
+
+    /** 调用路由前的自动重连（同步等结果）：不动熔断与「手动断开」 */
+    private void reconnectForCall(String name) {
+        McpServer s = find(name);
+        if (s == null || held.contains(name)) return;
+        ensureConnectedAsyncInternal(name, s);
+        awaitSettled(s);
+    }
+
+    private void awaitSettled(McpServer s) {
         long deadline = System.currentTimeMillis() + RECONNECT_TIMEOUT_MS;
         while (System.currentTimeMillis() < deadline) {
-            if (s.state == McpServer.State.CONNECTED || s.state == McpServer.State.FAILED) return;
+            if (s.state == McpServer.State.CONNECTED || s.state == McpServer.State.FAILED
+                    || s.state == McpServer.State.DISCONNECTED) return;
             try {
                 Thread.sleep(50);
             } catch (InterruptedException e) {
@@ -318,6 +421,131 @@ public class McpManager {
         }
     }
 
+    // ==================== 2026-12-07 W10：断连、退避重连与熔断 ====================
+
+    /**
+     * 连接意外断了（子进程退出、事件流断掉、心跳探测失败、调用撞上连接层错误）：当场切状态、回收连接、按退避安排重连。
+     * 传输的读线程、心跳线程、调用线程都可能调它。
+     *
+     * @param expected 出错的那条连接；它已经不是当前连接（这期间已经重连出了新的）就什么也不做——
+     *                 别把刚连上的新连接一起关掉（2026-12-01 审查）
+     */
+    private void connectionLost(McpServer s, McpHandle expected) {
+        connectionLost(s, expected, null);
+    }
+
+    /** 同上，带上这次撞到的错误（调用超时 / 心跳探测失败）；没给就从传输那里取它报上来的原因 */
+    private void connectionLost(McpServer s, McpHandle expected, String cause) {
+        McpHandle client = clients.get(s.name);
+        long lived;
+        boolean stable;
+        int count;
+        String why = cause;
+        // 传输报上来的原因更具体（子进程退出码 + stderr 末尾）：有它就用它
+        if (client instanceof AjMcpClient) {
+            String reported = ((AjMcpClient) client).disconnectReason();
+            if (reported != null && !reported.trim().isEmpty()) why = reported;
+        }
+        synchronized (this) {
+            if (closed || client == null || s.state != McpServer.State.CONNECTED) return;
+            if (expected != null && client != expected) return;
+            clients.remove(s.name);
+            s.tools = new ArrayList<McpToolInfo>();
+            Long since = connectedAt.remove(s.name);
+            lived = since == null ? Long.MAX_VALUE : System.currentTimeMillis() - since;
+            stable = lived >= STABLE_MS;
+            if (stable) failures.remove(s.name);   // 活够久的连接断了：不算它失败，重试次数给满
+            count = failures.merge(s.name, 1, Integer::sum);
+            // 先写原因再写状态：别的线程看到 DISCONNECTED 时原因一定已经在
+            s.failReason = "连接断开" + (why == null || why.trim().isEmpty() ? "" : "：" + clip(why, REASON_CHARS))
+                    + (since == null ? "" : "（连接活了 " + lived / 1000 + " 秒）") + retryNote(count);
+            s.state = McpServer.State.DISCONNECTED;
+        }
+        discard(client);
+        notifyListeners(s);
+        afterFailure(s.name, count);
+    }
+
+    /** 断连原因在状态里最多留这么多字（stderr 末尾可能很长） */
+    static final int REASON_CHARS = 200;
+
+    static String clip(String text, int max) {
+        return text.length() <= max ? text : text.substring(0, max) + "…";
+    }
+
+    /** 失败说明后面跟的一句：多久后自动重试，或者已经熔断 */
+    String retryNote(int count) {
+        if (count >= BREAKER_AFTER)
+            return "（连续 " + count + " 次失败，已暂停自动重连；在设置页点「重连」或开关一次即可恢复）";
+        long delay = backoffMs(count);
+        return "（第 " + count + " 次失败，" + (delay % 1000 == 0 ? delay / 1000 : String.format(java.util.Locale.ROOT,
+                "%.1f", delay / 1000.0)) + " 秒后自动重试）";
+    }
+
+    long backoffMs(int count) {
+        long[] steps = backoff;
+        return steps[Math.max(0, Math.min(count, steps.length) - 1)];
+    }
+
+    /** 测试用：把退避改短（单测等不了 5s → 45s），用完 {@link #restoreBackoff} */
+    void backoffForTest(long... steps) { backoff = steps; }
+
+    void restoreBackoff() { backoff = BACKOFF_MS; }
+
+    /** 按退避安排一次自动重连；熔断 / 用户断开 / 已关闭的不安排 */
+    private void scheduleRetry(String name, long delayMs) {
+        if (paused.contains(name) || held.contains(name) || closed) return;
+        try {
+            heartbeat.schedule(new Runnable() {
+                @Override public void run() { retry(name); }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException shutdown) {
+            // 关停了
+        }
+    }
+
+    /** 到点的那一次自动重连：服务器还在、还启用、熔断与手动断开都没挡着、状态是失败 / 断开，才连 */
+    private void retry(String name) {
+        if (closed || paused.contains(name) || held.contains(name)) return;
+        McpServer s = find(name);
+        if (s == null || !s.enabled) return;
+        if (s.state != McpServer.State.FAILED && s.state != McpServer.State.DISCONNECTED) return;
+        ensureConnectedAsyncInternal(name, s);
+    }
+
+    /** ensureConnectedAsync 的主体：不动「手动断开」标记（自动重连用） */
+    private void ensureConnectedAsyncInternal(String name, McpServer s) {
+        synchronized (this) {
+            if (s.state == McpServer.State.CONNECTING || s.state == McpServer.State.CONNECTED) return;
+            s.state = McpServer.State.CONNECTING;
+            s.failReason = null;
+        }
+        notifyListeners(s);
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() { doConnect(s); }
+        }, "mcp-connect-" + name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** 解除熔断，失败计数从头来（手动重连、重新登记、改配置） */
+    public void resume(String name) {
+        paused.remove(name);
+        held.remove(name);
+        failures.remove(name);
+    }
+
+    /** 熔断：连续失败到了线，停掉自动重连（设置页的状态里写明；手动重连解除） */
+    private void trip(String name) {
+        paused.add(name);
+    }
+
+    /** 现在是不是熔断中（设置页展示；测试断言） */
+    public boolean isPaused(String name) { return paused.contains(name); }
+
+    /** 连续失败次数（设置页展示；测试断言） */
+    public int failuresOf(String name) { return failures.getOrDefault(name, 0); }
+
     public List<McpToolInfo> toolsOf(String name) {
         synchronized(this){
             McpServer s = find(name);
@@ -325,25 +553,34 @@ public class McpManager {
         }
     }
 
-    /** Set the roots exposed by this host to MCP servers (kept local; roots/list is served by server adapters). */
+    /**
+     * 把工作区根目录报给 MCP 服务器（W10 真正接通）：服务端问 roots/list 时按它答；
+     * 连着的服务器当场收到 notifications/roots/list_changed，没连的下次握手时带上。
+     */
     public void setRoots(java.util.List<String> values) {
-        roots.clear();
+        List<String> kept = new ArrayList<String>();
         if (values != null) for (String value : values)
-            if (value != null && !value.trim().isEmpty()) roots.add(value.trim());
+            if (value != null && !value.trim().isEmpty()) kept.add(value.trim());
+        roots.clear();
+        roots.addAll(kept);
+        for (McpHandle client : clients.values())
+            try {
+                client.setRoots(kept);
+            } catch (RuntimeException notSupported) { /* 不支持 roots 的服务器：忽略 */ }
     }
     public java.util.List<String> roots() { return new ArrayList<String>(roots); }
 
-    /** Refresh tools without reconnecting; used by tools/list_changed or a settings refresh. */
+    /** 重新取工具清单（不重连）；tools/list_changed 或设置页刷新时调 */
     public void refreshTools(String name) {
         McpHandle client;
+        McpServer server = find(name);
+        if (server == null) return;
         synchronized (this) { client = clients.get(name); }
         if (client == null) return;
         try {
             List<McpToolInfo> tools = client.listTools();
-            McpServer server;
             synchronized(this){
-                server = find(name);
-                if (server == null) return;
+                if (clients.get(name) != client) return;   // 取清单的这会儿换了连接：以新连接的为准
                 String before = new com.google.gson.Gson().toJson(server.tools);
                 String after = new com.google.gson.Gson().toJson(tools);
                 if (before.equals(after)) return;
@@ -357,6 +594,33 @@ public class McpManager {
 
     /** Adapter entry for notifications/tools/list_changed; never reconnects the server. */
     public void onToolsListChanged(String name){ refreshTools(name); }
+
+    /** 工具调用的结构化结果（W10）：文本 + 图片（给视觉模型）+ structuredContent。失败抛 McpException */
+    public McpToolResult callToolResult(String serverName, String toolName, JsonObject args) throws Exception {
+        McpServer s = find(serverName);
+        if (s == null) throw new McpException("MCP 服务器不存在: " + serverName);
+        McpHandle c;
+        synchronized (this) {
+            c = clients.get(serverName);
+        }
+        if (c == null) {
+            reconnectForCall(serverName);
+            synchronized (this) {
+                c = clients.get(serverName);
+            }
+        }
+        if (c == null) {
+            String reason = s.failReason == null ? "未连接" : s.failReason;
+            throw new McpException("MCP 服务器不可用(" + serverName + "): " + reason);
+        }
+        try {
+            return c.callToolResult(toolName, args);
+        } catch (McpConnectionException e) {
+            // 连接层失败（进程退出/流断开/空闲超时）：当场断开并按退避重连；这一次调用照常报错
+            connectionLost(s, c, e.getMessage());
+            throw e;
+        }
+    }
 
     // ==================== §3.7 二期：resources / prompts（委托已连接客户端） ====================
 
@@ -396,7 +660,7 @@ public class McpManager {
             c = clients.get(serverName);
         }
         if (c == null) {
-            reconnect(serverName);
+            reconnectForCall(serverName);
             synchronized (this) {
                 c = clients.get(serverName);
             }
@@ -408,8 +672,8 @@ public class McpManager {
         try {
             return c.callTool(toolName, args);
         } catch (McpConnectionException e) {
-            // 连接层失败（进程退出/流断开/空闲超时）：断开置 DISCONNECTED，下次调用走 reconnect 自动重建
-            disconnect(serverName, c);
+            // 连接层失败（进程退出/流断开/空闲超时）：当场断开并按退避重连；这一次调用照常报错
+            connectionLost(s, c, e.getMessage());
             throw e;
         }
     }
@@ -421,22 +685,45 @@ public class McpManager {
         List<Managed> leftovers = new ArrayList<Managed>(managed.values());
         managed.clear();
         for (McpServer s : new ArrayList<McpServer>(servers())) {
-            disconnect(s.name);
+            drop(s);
         }
         for (Managed m : leftovers) drop(m.server);
     }
 
+    /**
+     * 一次心跳：每个连着的服务器一个探测任务，丢进线程池并行跑，全部回来才返回。
+     * 以前在唯一的那个心跳线程上一个接一个地探测，探测又用 120s 的调用超时——排在挂死服务器后面的都得等它超时
+     * （队头阻塞）。现在每个探测最多 5s、彼此并行；协调线程自己不探测，只等结果。
+     */
     private void heartbeatTick() {
         if (closed) return;
-        for (McpServer server : allServers()) {
-            // 单个服务器的意外异常（畸形响应、监听器抛错）不能把定时任务带走：scheduleWithFixedDelay
-            // 里抛出来的异常会让之后的每一次心跳都不再执行，服务器断了也没人重连（2026-12-01 审查）
+        List<McpServer> connected = new ArrayList<McpServer>();
+        for (McpServer server : allServers()) if (server.state == McpServer.State.CONNECTED) connected.add(server);
+        if (connected.isEmpty()) return;
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(connected.size());
+        for (final McpServer server : connected) {
             try {
-                probe(server);
-            } catch (Exception unexpected) {
-                com.minion.core.diagnostics.DiagnosticLog.warn("mcp",
-                        "心跳检查异常 " + server.name + ": " + unexpected);
+                heartbeat.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            probe(server);
+                        } catch (Exception unexpected) {
+                            // 单个服务器的意外异常（畸形响应、监听器抛错）不能把别的探测带走
+                            DiagnosticLog.warn("mcp", "心跳检查异常 " + server.name + ": " + unexpected);
+                        } finally {
+                            done.countDown();
+                        }
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException shutdown) {
+                return;
             }
+        }
+        try {
+            // 探测最多 5s；留足余量等它们全部回来（关停时 shutdownNow 会把这段等待打断）
+            done.await(HEARTBEAT_TIMEOUT_MS + 15_000, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException shutdown) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -445,15 +732,14 @@ public class McpManager {
         McpHandle client = clients.get(server.name);
         if (client == null) return;
         try {
-            client.ping();
+            client.ping(HEARTBEAT_TIMEOUT_MS);
             heartbeatFailures.remove(server.name);
         } catch (McpConnectionException failure) {
+            // 连着两次探测都失败才断：网络抖一下不重连。子进程退出一般等不到这里——传输的读线程先回调 connectionLost
             int count = heartbeatFailures.merge(server.name, 1, Integer::sum);
-            if (count >= 2) {
-                heartbeatFailures.remove(server.name);
-                disconnect(server.name, client);
-                ensureConnectedAsync(server.name);
-            }
+            if (count < 2) return;
+            heartbeatFailures.remove(server.name);
+            connectionLost(server, client, failure.getMessage());
         } catch (McpException protocol) {
             if (methodNotFound(protocol)) {
                 heartbeatFailures.remove(server.name);

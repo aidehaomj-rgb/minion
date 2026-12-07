@@ -15,7 +15,7 @@ com.minion
     ├── agent/              AgentLoop（主循环）、SubAgentLoop（子 agent）、Session、TodoList、SystemPromptBuilder、TitleGenerator、RetryPolicy（指数退避+抖动长重试策略，尊重 Retry-After）、RetryProgress（重试进度值对象）
     ├── llm/                DeepSeekClient（SSE 流式，内置 deepseek/qwen 思考参数适配）、Message、ImagePart（图片内容块，content 数组化）、ToolCall、Usage、UsageTracker
     ├── tools/              Tool 接口、ToolRegistry（带插件 gate）、13 个内置工具、db/（只读数据库）、plugin/（可插拔工具）、browser/、mcp/（McpProxyTool）、PathsGuard
-    ├── mcp/                MCP 客户端：McpManager（状态机/惰性连接/路由）、AjMcpClient（aj-mcp-client 包装，stdio/SSE/Streamable 三传输）、McpCommands、McpJson、McpStore（mcp.json）、McpServer
+    ├── mcp/                MCP 客户端：McpManager（状态机/惰性连接/路由/退避重连/熔断）、AjMcpClient（aj-mcp-client 包装 + 协议协商/Roots/list_changed/elicitation）、McpStdioTransport / McpStreamableHttpTransport / McpLegacySseTransport（2026-12-07 W10 自有传输）、McpSsl（企业根证书）、McpCommands、McpJson、McpStore（mcp.json）、McpServer
     ├── skills/             SkillManager（scanTree 递归扫描）、SkillSet（内置+项目合并快照）、Skill（YAML frontmatter 解析）
     ├── context/            ContextManager、TokenCounter
     ├── storage/            SessionStore
@@ -98,9 +98,11 @@ com.minion
 
 ### core/mcp/（MCP 客户端核心，基于 aj-mcp-client 1.5 标准实现，JDK8）
 
-- `McpManager`：状态机（DISCONNECTED/CONNECTING/CONNECTED/FAILED）+ 惰性连接（幂等去重）+ 全局工具表 + call 路由（未连接先同步重连 ≤10s，连接层异常自动断开待下次重建）+ `save()` + shutdown；`addListener` 连接线程回调（GUI 层 Platform.runLater 刷新）
-- `AjMcpClient`：包装库客户端——`McpClient.builder().transport(t)` 完成握手/版本协商/JSON-RPC 帧；`tools/list`（游标分页）与 `tools/call` 走同一 transport 的原始请求取 JsonNode 转 gson（inputSchema 零损耗；非 text 内容序列化为 JSON 文本）；传输失败抛 `McpConnectionException`（区别于工具业务错误）
-- `McpTransports` 工厂逻辑在 `McpManager.transportOf`：stdio → `StdioTransport`（命令经 `McpCommands` 组装，Windows npx→cmd /c）；sse → `HttpMcpTransport`（旧版 endpoint 事件握手）；streamable → `StreamableHttpTransport`（`Mcp-Session-Id`/`MCP-Protocol-Version` 头 + 请求头）
+- `McpManager`：状态机（DISCONNECTED/CONNECTING/CONNECTED/FAILED）+ 惰性连接（幂等去重）+ 全局工具表 + call 路由（未连接先同步重连 ≤10s，连接层异常当场断开并按退避重连）；断连回调 / 心跳探测 / 调用撞上连接层错误都走 `connectionLost`；`save()` + shutdown；`addListener` 连接线程回调（GUI 层 Platform.runLater 刷新）
+- `AjMcpClient`：包装库客户端——握手 / 版本协商 / JSON-RPC 帧交给库，传输是自有的；协商在 `connect()` 里做（先报 2025-06-18，不成换一条新传输降一级：2025-03-26 → 2024-11-05）；`tools/list`（游标分页）与 `tools/call` 走同一 transport 的原始请求取 JsonNode 转 gson（inputSchema 零损耗）；断连回调、tools/list_changed、elicitation 一律挪到自己的线程上，不占传输的读线程；传输失败抛 `McpConnectionException`（区别于工具业务错误）
+- 传输（2026-12-07 W10 起都是自有的，见 `McpManager.transportOf`）：`McpStdioTransport`（进程一起来就挂进 Windows Job，UTF-8 JSON Lines，进程退出当场回调）、`McpStreamableHttpTransport`（`Mcp-Session-Id` / `MCP-Protocol-Version` 头 + 自定义请求头 + GET 事件流）、`McpLegacySseTransport`（旧版 endpoint 事件握手 + 自定义请求头）；后两个共用基类 `McpHttpTransport`，SSE 帧由 `McpSse` 解；三者都实现 `McpOwnTransport`（断连回调带原因、服务端请求预处理、直接回报文）
+- `McpSsl`：企业根证书（`mcp.ssl.trustStore`），叠加在 JVM 默认信任之上，只给 MCP 的 HTTP 传输用
+- `McpElicitation` / `McpToolResult`：elicitation 的 schema 解析与答案校验 / tools/call 的结构化结果（文本 + 图片 + structuredContent）
 - `McpCommands`：stdio 命令组装（Windows `.cmd/.bat` 自动 `cmd /c` 包装，PATH 探测 npx→npx.cmd）
 - `McpJson`：Jackson JsonNode → gson 转换（仅转换不解析）
 - `McpStore`：jarDir/mcp.json 单文件多服务器（原子写，损坏备份 .bak）
@@ -130,7 +132,7 @@ com.minion
 - **每会话一个 AgentLoop + 独占工作线程**（真并行，切换工作空间/会话不打断后台运行）
 - **每工作空间一套上下文**（WorkspaceCtx：Workspace/SessionStore/ConfirmGate 空间级共享），恢复/新建会话时经 `SessionManager.newRegistry` 注册工具——**每会话独立 ToolRegistry**（TaskTool 绑定本会话 loop，防 task 事件串流）
 - **会话级技能快照**：`Main` 启动扫内置技能 → `SessionManager` 建/恢复会话时 `SkillSet.resolve(项目级技能目录)`（项目覆盖同名内置，`WorkspacePaths` 按各空间 workDir 解析相对路径；结果按空间缓存，配置变更时失效）→ **不可变快照**塞进 `AgentLoop.setAllSkills` → `SystemPromptBuilder` 每轮渲染快照（`[项目]/[内置]` 标注 + 目录行）。快照随会话固化，切换工作空间/改配置互不串台、只对新会话生效；`/skills` 与 `@`/`/` 补全读 `SessionManager.currentSkills()`（激活会话快照；无会话时按当前空间缓存结果实算）
-- **MCP 接线**：newRegistry 对每个启用服务器触发 `ensureConnectedAsync`（首次建会话即后台预连接，不阻塞界面）；连接完成（McpManager.Listener）补注册该服务器工具进所有存活会话的 registry（AgentLoop 每轮动态 `registry.schemas()`，下一轮即可被模型调用）；与内置工具/其它服务器重名跳过并计数 skippedTools——重连/兜底重复注册时本服务器已注册工具幂等跳过不计跳过数（否则设置页「N 工具」误显示 0）；新建/恢复会话另有兜底补注册（覆盖连接完成于会话注册前毫秒级竞态）
+- **MCP 接线**：newRegistry 对每个启用服务器触发 `ensureConnectedAsync`（首次建会话即后台预连接，不阻塞界面）；连接完成（McpManager.Listener）补注册该服务器工具进所有存活会话的 registry（AgentLoop 每轮动态 `registry.schemas()`，下一轮即可被模型调用）；与内置工具/其它服务器重名的工具改用 `mcp__<server>__<tool>` 注册（连前缀名也被占才跳过并计数 skippedTools，2026-12-07 W10）——重连/兜底重复注册时本服务器已注册工具幂等跳过不计跳过数（否则设置页「N 工具」误显示 0）；服务器推来 tools/list_changed 时重新取清单并补注册/摘除（不重连）；新建/恢复会话另有兜底补注册（覆盖连接完成于会话注册前毫秒级竞态）
 - **事件缓冲**：工作线程只写 EventList，FX 线程读取渲染（UI 不被工具执行阻塞）
 - **确认交互**：GuiConfirmUi 经 Platform.runLater 投递 ConfirmSheet，工具线程 take() 无限等点击（不阻塞 FX 线程；点击结果即决策，无超时竞态）；无 GUI 环境防御性 REJECT
 - 会话落盘：`loop.setSessionStore(store)` 每轮/退出兜底落盘；关闭窗口 `shutdown()` 终止全部运行中会话（有运行中会话先弹确认）
@@ -337,6 +339,24 @@ com.minion
 - **首次启用的审批**：启用（或刚装上）一个带脚本工具 / Hook / MCP 的插件 → 重载生效 → 列表刷新完 → 还有没批准的就弹审批（归设置窗所有的模态框，逐项列出要执行什么；「暂不批准」是默认按钮，回车不会误批）→ 批准后再重载一次。拒绝的话行上继续提示，可以从那里再批。聊天区 `/plugin enable` 那条路径的行为不变（另起线程弹聊天区的确认卡）。
 - **与开发文档的差异**：文档的操作栏写「安装本地包（目录 / .zip）」。.zip 走 `installArchive`；「目录」没有做成「直接选一个插件目录就装」（安装器的口径是从市场里装），而是放进「管理市场源」：登记一个本地目录市场，再从里面挑插件安装。
 - 回归：`PluginManagerPaneFxTest`（6 项：同屏展示、启停经 PluginControl 落盘并对已打开的会话生效 + 首次启用弹审批、拒绝审批、回退 / 卸载后列表刷新、详情逐项列出批准状态、市场源登记 / 从市场安装 / 移除），用的是真的装配方与安装器，桥外面裹一层线程哨兵——「读盘方法在界面线程上调」与「界面线程抛异常」都有断言。只在本机单测里验证过，Win7 实机上的弹窗、滚动与克隆待验收。
+
+### W10 MCP 协议加固与生命周期（之一）
+
+- **三种传输都换成自有实现**（基于 aj-mcp 的 `McpTransport` 基类 + okhttp 4.12，不引新依赖）：`McpStdioTransport`、`McpStreamableHttpTransport`、`McpLegacySseTransport`（后两个共用基类 `McpHttpTransport`，SSE 帧由 `McpSse` 解）。库里的那三个传输做不到四件事：子进程在启动那一刻挂进 Windows Job、SSE / Streamable 带自定义请求头、换一个带企业根证书的 OkHttpClient、连接断了给回调。
+- **stdio**：进程一起来就 `ProcessCleanup.track`（孙进程一出生就在 Job 里），关闭时整棵树回收；JSON Lines 一律 UTF-8（库用平台代码页，中文会乱）；进程退出在读线程上当场判在途请求失败并回调管理器（不用等下一次心跳），退出码与 stderr 末尾几行写进状态里的原因。不是 JSON 的行（启动横幅）跳过。
+- **Streamable HTTP**：握手响应里的 `Mcp-Session-Id` 之后每个请求都带；`MCP-Protocol-Version` 握手时写我们请求的版本、协商完写协商到的版本；每个请求都带用户配置的请求头（内网网关要的 Authorization / 网关头）；响应是整段 JSON 或一段 SSE 都认；第一个正式请求时另开一条 GET 事件流（服务器回 405 很常见，忽略）——服务端主动的通知与服务端请求从这里来，也可能夹在 POST 的 SSE 响应里。
+- **老版 HTTP+SSE**：GET 事件流带请求头，`endpoint` 事件给出消息端点，请求 POST 过去（回 202），响应与通知从事件流回来；事件流断了就算连接断开。
+- **协议协商**（`AjMcpClient.connect`）：先报 `2025-06-18`，握手不了（服务端回错、HTTP 400、或选了我们不支持的版本）就用一条新传输降一级重试：`2025-03-26` → `2024-11-05`。握手失败的那条传输立即关掉（stdio = 子进程回收），不等到熔断。
+- **Roots**：握手前 `setRoots`（服务端问 `roots/list` 按它答，并向服务端声明 `roots.listChanged`）；`McpManager.setRoots` 改根目录时连着的服务器当场收到 `notifications/roots/list_changed`。
+- **tools/list_changed**：登记回调 → `McpManager.refreshTools` 重新取清单、通知监听器，各会话的注册表随之增删，不用重连。
+- **elicitation（2025-06-18 才有）**：只在报到这个版本的那次握手里向服务端声明。服务端请求在传输层被预处理器接走（`McpOwnTransport.intercept`），另起线程调界面入口（`ElicitationDialog.await` 回界面线程弹表单，最多等 10 分钟），答案写回服务端。只认标准的 `requestedSchema`：字符串（`format: password` / `writeOnly` 按密码）、数字、整数、布尔、枚举五种；嵌套对象、数组这类看不懂的整份回 cancel（标准要求客户端拒绝它不理解的 schema）。限制：字段 ≤8、标签 ≤60、单值 ≤500、枚举候选 ≤32。界面给的答案按 schema 再核一遍才发出；没接界面（无界面运行）回 decline，不让服务端干等。
+- **读线程不被占住**：断连回调、tools/list_changed、elicitation 一律不在传输的读线程上执行。stdio 下在读线程上同步发 `tools/list` 会自己等自己到 120 秒超时（推送等于失效）；表单开着的时候同一条连接上的其它响应也会停住（队头阻塞）。
+- **结构化结果**（`McpToolResult`）：`tools/call` 的 image 内容块单独带回去给视觉模型（`McpProxyTool` 写进 `ToolResult.images`），不再把一大串 base64 当正文；最多 3 张、单张 ≤5 MiB，超出的不带并在文本里说明；`structuredContent` 原样保留，只有图片时它作为文本一并给模型。
+- **重名工具**：与内置工具或别的服务器重名的 MCP 工具不再丢弃，改用 `mcp__<server>__<tool>` 注册（`McpProxyTool.prefixedName`，名字里不是字母、数字、下划线、短横的字符换成下划线），调用时仍用远端原名；连前缀名也被占才跳过。`/mcp` 清单与设置页分别写出「改用前缀」与「跳过」各几个。
+- **生命周期**（`McpManager`）：连接意外断开当场切 DISCONNECTED，原因里带着发生了什么（子进程退出码 + stderr 末尾 / HTTP 状态 / 事件流断开 / 探测超时），之后按退避自动重连 5 秒 → 15 秒 → 45 秒；连续失败 5 次熔断（不再自动重连，设置页点「重连」、开关一次、改配置、`mcp_set_servers` 都能恢复，恢复后计数从头来）；活满 60 秒的连接断了不算失败；用户手动点的「断开」不是故障，不自动重连。心跳由「一个线程串行探测、每次用 120 秒的调用超时」改成线程池并行、每个探测最多 5 秒：一台挂死的服务器只拖它自己那一次探测，不再堵住排在后面的；连着两次探测失败才断开（网络抖一下不重连）。SDK 的 `mcp_set_servers` 换清单前先把旧连接断开（以前直接 clear，旧的子进程没人管）。
+- **企业根证书**（`McpSsl`）：`mcp.ssl.trustStore`（JKS / PKCS12 密钥库，或 PEM / DER 编码的 .pem / .crt / .cer 证书文件）+ `mcp.ssl.trustStorePassword`（默认 `changeit`）。**叠加**在 JVM 默认信任之上而不是替换——公网证书照常能用；只给 MCP 的 HTTP 传输用，不影响模型 API 等其它连接；只用 JDK 自带的加密库。读不了不致命：`sslWarning()` 记一句，HTTPS 连接失败的原因后面带着它，明文 HTTP 不受影响。握手失败的原因里保留异常链上的类型名（SSLHandshakeException / ValidatorException），一眼看得出是证书的事。
+- **与开发文档的差异**：文档只列了 `mcp.ssl.trustStore` 一个键，另加了 `mcp.ssl.trustStorePassword`（密钥库多数有口令）；文档写「协商 2025-06-18 / 2025-03-26 / 2024-11-05」，库自己只发一次 initialize、不重试，所以协商在 `AjMcpClient` 里做；elicitation 的 decline 不再带 `reason`（标准里 decline 只有 action）。
+- 回归：`McpLifecycleResilienceTest`（14 项：子进程崩溃当场发现并退避自愈、两台挂死 + 一台健康的心跳互不阻塞、list_changed 推送、Roots 上报与变更通知、elicitation 到界面入口与三种答复、表单开着时连接照常、关连接回收孙进程、退避 → 熔断 → 手动重连、手动断开不重试、稳过的连接重试次数给满、协商逐级下降且不泄漏子进程、老版本一次握手成功、`mcp_set_servers` 断开旧的、图片与 structuredContent 分开带）、`McpHttpTransportTest`（9 项：请求头 / 会话头 / 版本头、握手被拒后降级、三个版本都被拒、事件流上的 list_changed、POST 的 SSE 响应、事件流上的 elicitation 且不占读线程、老版 SSE 的请求头与断流即断连、企业根证书、信任库路径写错），TLS 用例用 keytool 现场生成自签证书。只在本机单测里验证过，内网网关的请求头与企业根证书、Win7 上的 Job 回收待实机验收。
 
 ## 附：v2.4 复刻新增包（切片 26-40）
 

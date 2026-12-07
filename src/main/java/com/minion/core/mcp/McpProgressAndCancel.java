@@ -44,8 +44,15 @@ public final class McpProgressAndCancel {
                     !caps.has("tools") || caps.get("tools").isJsonObject() || caps.get("tools").getAsBoolean(),
                     caps.has("prompts") && (caps.get("prompts").isJsonObject() || caps.get("prompts").getAsBoolean()),
                     caps.has("resources") && (caps.get("resources").isJsonObject() || caps.get("resources").getAsBoolean()),
-                    caps.has("elicitation") && caps.get("elicitation").getAsBoolean(),
-                    caps.has("logging") && caps.get("logging").getAsBoolean());
+                    caps.has("elicitation") && declared(caps.get("elicitation")),
+                    caps.has("logging") && declared(caps.get("logging")));
+        }
+
+        /** 能力项有两种写法：{@code {}}（标准写法， elicitation / logging 常这么写）或 {@code true} */
+        private static boolean declared(com.google.gson.JsonElement capability) {
+            return capability.isJsonObject()
+                    || (capability.isJsonPrimitive() && capability.getAsJsonPrimitive().isBoolean()
+                            && capability.getAsBoolean());
         }
     }
 

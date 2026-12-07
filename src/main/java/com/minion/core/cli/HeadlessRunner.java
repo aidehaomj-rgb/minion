@@ -236,6 +236,7 @@ public final class HeadlessRunner {
                     sdkMcp = new com.minion.core.mcp.McpManager(com.minion.core.mcp.McpStore.load(jarDir,
                             com.minion.core.security.SecretStore.shared(jarDir, config.secretStoreV2()),
                             config.credentialsProtect()));
+                    sdkMcp.configure(config);   // 企业根证书等（2026-12-07 W10）；headless 没有界面，elicitation 一律回绝
                     sdkMcp.setTrustGate(new com.minion.core.security.TrustGate(
                             sdkTrust, config.trustStoreEnabled(),
                             com.minion.core.security.TrustGate.DENY));   // headless 无 UI：未批准不连

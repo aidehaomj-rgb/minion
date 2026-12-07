@@ -44,4 +44,6 @@ public class McpServer {
     public transient volatile List<McpToolInfo> tools = new ArrayList<McpToolInfo>();
     /** 因与内置工具/其它 MCP 服务器重名被跳过的工具数（设置页展示；本服务器已注册的幂等跳过不计入） */
     public transient volatile int skippedTools;
+    /** 因重名改用 mcp__&lt;server&gt;__&lt;tool&gt; 注册的工具数（2026-12-07 W10；以前这类直接跳过） */
+    public transient volatile int renamedTools;
 }

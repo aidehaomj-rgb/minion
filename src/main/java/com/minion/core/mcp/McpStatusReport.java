@@ -76,6 +76,7 @@ public final class McpStatusReport {
         StringBuilder sb = new StringBuilder(label);
         sb.append("  工具 ").append(s.tools == null ? 0 : s.tools.size());
         if (s.skippedTools > 0) sb.append("（").append(s.skippedTools).append(" 个因重名跳过）");
+        if (s.renamedTools > 0) sb.append("（").append(s.renamedTools).append(" 个因重名改用 mcp__ 前缀）");
         if (!s.enabled) sb.append("  [未启用]");
         if (s.failReason != null && !s.failReason.isEmpty()) sb.append("  原因: ").append(s.failReason);
         return sb.toString();

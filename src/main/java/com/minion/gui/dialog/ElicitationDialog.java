@@ -9,16 +9,18 @@ import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.TextField;
+import javafx.scene.control.TextInputControl;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 
 /**
- * v2.4 §3.7 P1：MCP elicitation JavaFX 表单对话框（server 发起的用户输入请求）。
- * 限制字段数（≤8 由 McpElicitation.parseFields 保证）、单字段标签≤60、输入≤500
+ * MCP elicitation JavaFX 表单对话框（server 发起的用户输入请求；v2.4 §3.7 P1 立的骨架，
+ * 2026-12-07 W10 接通并按标准的 requestedSchema 渲染五种字段：文本 / 密码 / 数字 / 整数 / 布尔 / 枚举）。
+ * 限制字段数（≤8 由 McpElicitation.parseRequestedSchema 保证）、单字段标签≤60、输入≤500
  * 由 McpElicitation.validate 保证；password 类型掩码渲染（明文不回显但值照常传回
- * server，不落日志）；超时/取消回 decline。模态阻塞（showAndWait）。
+ * server，不落日志）；取消 / 关窗回 decline。模态阻塞（showAndWait），要在界面线程上调。
  */
 public final class ElicitationDialog {
 
@@ -26,12 +28,12 @@ public final class ElicitationDialog {
 
     /**
      * 显示表单并等待用户提交；返回 accept（含 content）或 decline。
-     * fields 已由 McpElicitation.parseFields 验证（≤8、标签≤60）。
+     * fields 已由 McpElicitation.parseRequestedSchema 验证（≤8、标签≤60）。
      */
     public static McpElicitation.Response show(Stage owner, String serverName,
             String message, McpElicitation.Field[] fields) {
         Stage stage = new Stage();
-        stage.initOwner(owner);
+        if (owner != null) stage.initOwner(owner);
         stage.setTitle("MCP 输入请求 — " + serverName);
         stage.initModality(javafx.stage.Modality.APPLICATION_MODAL);
 
@@ -46,18 +48,35 @@ public final class ElicitationDialog {
         GridPane form = new GridPane();
         form.setHgap(10);
         form.setVgap(8);
-        final TextField[] inputs = new TextField[fields.length];
+        final javafx.scene.control.Control[] inputs = new javafx.scene.control.Control[fields.length];
         for (int i = 0; i < fields.length; i++) {
             McpElicitation.Field f = fields[i];
             Label label = new Label(f.label + (f.required ? " *" : ""));
             if (f.placeholder != null && !f.placeholder.isEmpty()) {
                 label.setTooltip(new javafx.scene.control.Tooltip(f.placeholder));
             }
-            inputs[i] = "password".equals(f.type) ? new PasswordField() : new TextField();
-            inputs[i].setPromptText(f.placeholder == null ? "" : f.placeholder);
-            inputs[i].setPrefColumnCount(Math.min(30, Math.max(15, f.label.length() + 10)));
+            javafx.scene.control.Control input;
+            if (f.isSecret()) {
+                PasswordField password = new PasswordField();
+                password.setPromptText(f.placeholder == null ? "" : f.placeholder);
+                input = password;
+            } else if (McpElicitation.TYPE_BOOLEAN.equals(f.type)) {
+                input = new javafx.scene.control.CheckBox();
+            } else if (McpElicitation.TYPE_ENUM.equals(f.type)) {
+                javafx.scene.control.ComboBox<String> combo = new javafx.scene.control.ComboBox<String>();
+                combo.getItems().addAll(f.options);
+                input = combo;
+            } else {
+                TextField text = new TextField();
+                text.setPromptText(f.placeholder == null ? "" : f.placeholder);
+                if (McpElicitation.TYPE_INTEGER.equals(f.type) || McpElicitation.TYPE_NUMBER.equals(f.type))
+                    text.setPrefColumnCount(10);
+                input = text;
+            }
+            input.setPrefWidth(260);
+            inputs[i] = input;
             form.add(label, 0, i);
-            form.add(inputs[i], 1, i);
+            form.add(input, 1, i);
         }
 
         final McpElicitation.Response[] result = new McpElicitation.Response[1];
@@ -66,12 +85,32 @@ public final class ElicitationDialog {
         submit.setDefaultButton(true);
         submit.setOnAction(e -> {
             com.google.gson.JsonObject content = new com.google.gson.JsonObject();
-            for (int i = 0; i < fields.length; i++)
-                content.addProperty(fields[i].name, inputs[i].getText());
-            // 校验（必填/长度）
+            for (int i = 0; i < fields.length; i++) {
+                McpElicitation.Field f = fields[i];
+                javafx.scene.control.Control control = inputs[i];
+                if (control instanceof javafx.scene.control.CheckBox) {
+                    content.addProperty(f.name, ((javafx.scene.control.CheckBox) control).isSelected());
+                } else if (control instanceof javafx.scene.control.ComboBox) {
+                    Object picked = ((javafx.scene.control.ComboBox<?>) control).getValue();
+                    if (picked != null) content.addProperty(f.name, String.valueOf(picked));
+                } else {
+                    String typed = ((TextInputControl) control).getText();
+                    if (typed.trim().isEmpty()) continue;   // 没填：必填与否交给 validate 判
+                    boolean numeric = McpElicitation.TYPE_INTEGER.equals(f.type) || McpElicitation.TYPE_NUMBER.equals(f.type);
+                    if (numeric)
+                        try {
+                            content.addProperty(f.name, new java.math.BigDecimal(typed.trim()));   // 数字字段按数字收
+                        } catch (NumberFormatException notANumber) {
+                            content.addProperty(f.name, typed);   // 校验会拒掉，界面提示
+                        }
+                    else
+                        content.addProperty(f.name, typed);
+                }
+            }
+            // 校验（必填 / 长度 / 类型 / 枚举候选）
             com.google.gson.JsonObject validated = McpElicitation.validate(fields, content);
             if (validated == null) {
-                msg.setText("必填项不能为空且单值不超过 500 字符，请修正后重试。");
+                msg.setText("有项目不合要求：必填项不能为空，数字要填数字，枚举要从列表里选，单值不超过 500 字符。请修正后重试。");
                 return;
             }
             result[0] = McpElicitation.Response.accept(validated);
@@ -100,5 +139,35 @@ public final class ElicitationDialog {
         if (fields.length > 0) inputs[0].requestFocus();
         stage.showAndWait();
         return result[0] == null ? McpElicitation.Response.decline() : result[0];
+    }
+
+    /**
+     * 给后台线程用的入口（2026-12-07 W10）：回到界面线程弹表单并等用户。
+     * 超时 / 被中断 / 界面线程没起来（单测、无界面）= cancel，不阻塞——MCP 的传输读线程调它。
+     *
+     * @param timeoutMs 最长等多久；服务器在等这个答案，不能一直挂着
+     */
+    public static McpElicitation.Response await(McpElicitation.Request request, long timeoutMs) {
+        if (request == null) return McpElicitation.Response.cancel();
+        final java.util.concurrent.CompletableFuture<McpElicitation.Response> answer =
+                new java.util.concurrent.CompletableFuture<McpElicitation.Response>();
+        try {
+            javafx.application.Platform.runLater(() -> {
+                try {
+                    answer.complete(show(null, request.server, request.message, request.fields));
+                } catch (RuntimeException broken) {
+                    answer.complete(McpElicitation.Response.cancel());
+                }
+            });
+        } catch (IllegalStateException noToolkit) {
+            return McpElicitation.Response.cancel();   // 没有界面：明确拒绝，不阻塞
+        }
+        try {
+            return answer.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException | InterruptedException
+                | java.util.concurrent.ExecutionException noAnswer) {
+            if (noAnswer instanceof InterruptedException) Thread.currentThread().interrupt();
+            return McpElicitation.Response.cancel();
+        }
     }
 }

@@ -256,6 +256,9 @@ public class SessionManager {
                     }
                 });
         if (mcp != null) {
+            // 企业根证书（mcp.ssl.trustStore）与 elicitation 的界面入口（2026-12-07 W10）：服务器向用户要输入时弹表单
+            mcp.configure(config);
+            mcp.setElicitationUi(request -> com.minion.gui.dialog.ElicitationDialog.await(request, 10 * 60_000));
             // 连接完成（后台线程）：补注册 MCP 工具进所有存活会话（下一轮 schemas() 可见）
             mcp.addListener(new McpManager.Listener() {
                 @Override public void onStateChanged(McpServer server) {
@@ -962,7 +965,8 @@ public class SessionManager {
     }
 
     /**
-     * 注册 MCP 服务器工具：与内置/其它服务器工具重名者跳过并计数（设置页展示 skippedTools）。
+     * 注册 MCP 服务器工具：与内置/其它服务器工具重名者不再静默丢弃——改用 mcp__&lt;server&gt;__&lt;tool&gt; 注册
+     * （2026-12-07 W10），连这个名字也被占才跳过并计数（设置页展示 skippedTools）。
      * 幂等：本服务器工具已注册（重连/兜底路径重复回调）→ 跳过且不计跳过数，
      * 只把「真冲突」（内置或其它 MCP 服务器占名）计入 skipped——否则重复注册会把
      * 全部工具算成跳过，设置页「N 工具」显示 0 而工具实际可用。
@@ -972,10 +976,10 @@ public class SessionManager {
         for(McpToolInfo info:server.tools)advertised.add(info.name.toLowerCase(java.util.Locale.ROOT));
         for(Tool tool:registry.all()){
             if(tool instanceof McpProxyTool&&server.name.equals(((McpProxyTool)tool).serverName())
-                    &&!advertised.contains(tool.name().toLowerCase(java.util.Locale.ROOT)))
+                    &&!advertised.contains(((McpProxyTool)tool).remoteName().toLowerCase(java.util.Locale.ROOT)))
                 registry.remove(tool.name());
         }
-        int skipped = 0;
+        int skipped = 0, renamed = 0;
         for (McpToolInfo info : server.tools) {
             Tool exist = registry.get(info.name);
             if (exist == null) {
@@ -983,13 +987,24 @@ public class SessionManager {
                 continue;
             }
             if (exist instanceof McpProxyTool
-                    && server.name.equals(((McpProxyTool) exist).serverName())) {
+                    && server.name.equals(((McpProxyTool) exist).serverName())
+                    && info.name.equals(((McpProxyTool) exist).remoteName())) {
                 registry.register(new McpProxyTool(mcp, server.name, info, !config.mcpConfirmSkip()));
                 continue; // 更新 schema/description，不覆盖其他服务器或内置工具
             }
-            skipped++; // 与内置工具或其它 MCP 服务器同名：本服务器此工具注册不上
+            // 与内置工具或其它 MCP 服务器同名：改用 mcp__<server>__<tool>；这个名字也被占（别的服务器同名工具）才跳过
+            String prefixed = McpProxyTool.prefixedName(server.name, info.name);
+            Tool taken = registry.get(prefixed);
+            if (taken == null || (taken instanceof McpProxyTool
+                    && server.name.equals(((McpProxyTool) taken).serverName()))) {
+                registry.register(new McpProxyTool(mcp, server.name, info, !config.mcpConfirmSkip(), prefixed));
+                renamed++;
+                continue;
+            }
+            skipped++;
         }
         server.skippedTools = skipped;
+        server.renamedTools = renamed;
         // §3.7 二期：MCP resources 只读工具（一次注册全局共享；服务器过滤在执行时做）
         if (registry.get("ListMcpResources") == null && mcp != null) {
             registry.register(new com.minion.core.tools.mcp.McpResourceTools.ListTool(mcp));
