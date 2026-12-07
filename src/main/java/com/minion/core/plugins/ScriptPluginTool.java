@@ -58,7 +58,7 @@ public final class ScriptPluginTool implements Tool {
 
     @Override public boolean isHighRisk(JsonObject args) {
         if (declaration.alwaysConfirm || !declaration.readOnly || !readOnlySkipConfirm) return true;
-        return !approved();   // 免确认只认「声明只读 + 批准仍然有效」
+        return !approved() || !permitted();   // 免确认只认「声明只读 + 脚本与权限声明的批准都仍然有效」
     }
 
     /** 不自述只读：脚本能碰任何东西，调度侧给它写锁，计划 / 只读回合里不执行 */
@@ -78,10 +78,19 @@ public final class ScriptPluginTool implements Tool {
         return trust != null && spec != null && trust.isTrusted(spec);
     }
 
+    /** 所属插件的权限声明（W8）是否仍然有效；技能目录的脚本工具、没声明权限的插件恒为 true */
+    private boolean permitted() {
+        TrustedExecutable permission = declaration.permissionSpec;
+        return permission == null || (trust != null && trust.isTrusted(permission));
+    }
+
     @Override public ToolResult execute(JsonObject args) throws Exception {
         TrustedExecutable spec = declaration.spec();
         if (trust != null && (spec == null || !trust.isTrusted(spec)))
             return ToolResult.errorWithoutSideEffects(declaration.toolName + " 的脚本（或脚本目录）在批准之后发生了变化"
+                    + "（或批准已被撤销），重新批准前不执行：/plugin approve " + declaration.ownerKey());
+        if (!permitted())
+            return ToolResult.errorWithoutSideEffects(declaration.toolName + " 所属插件的权限声明在批准之后发生了变化"
                     + "（或批准已被撤销），重新批准前不执行：/plugin approve " + declaration.ownerKey());
         ScriptToolRunner.Outcome o;
         try {

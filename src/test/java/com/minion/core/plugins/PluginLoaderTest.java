@@ -2,6 +2,7 @@ package com.minion.core.plugins;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.minion.core.mcp.McpServer;
 import com.minion.core.security.ProjectTrustStore;
@@ -424,5 +425,173 @@ public class PluginLoaderTest {
             }
         assertEquals(6, over);
         assertTrue("已批准的 count 排到上限之外也不装载", countCapped);
+    }
+
+    // ==================== W8：权限声明 ====================
+
+    private static final String DECLARED =
+            "{'fsRead':['workspace'],'fsWrite':[],'exec':true,'network':[],'mcp':false}".replace('\'', '"');
+
+    /** 换掉缓存里的 plugin.json（改 permissions 等），并刷新锁文件摘要 */
+    private static void rewriteManifest(PluginInstaller installer, String manifestJson) throws Exception {
+        write(cacheDir(installer).resolve(".minion-plugin/plugin.json"), manifestJson);
+        settle(installer);
+    }
+
+    @Test public void thePermissionDeclarationIsApprovedFirstAndGatesEveryExecutable() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        Path plugin = plugin(m -> m.add("permissions", JsonParser.parseString(DECLARED)));
+        PluginInstaller installer = installed(plugin, jar);
+        ProjectTrustStore store = ProjectTrustStore.load(jar);
+
+        PluginLoader.Runtime held = new PluginLoader(installer, store).loadEnabled();
+        PluginLoader.Approval permission = held.permissionsOf("demo");
+        assertNotNull(permission);
+        assertEquals(PluginLoader.Approval.KIND_PERMISSIONS, permission.kind);
+        assertEquals("权限声明排在批准清单第一项", permission, held.approvals.get(0));
+        assertEquals("读取范围: workspace；写入范围: 无；执行本地命令: 是；联网: 无；MCP: 否", permission.detail);
+        assertFalse(permission.approved);
+        assertEquals("plugin:demo:permissions", permission.spec.id);
+        assertTrue("声明本身不算可执行能力，插件的 Hook 算", held.hasExecutables("demo"));
+        assertTrue(held.pendingTrust.toString(), held.pendingTrust.get(0).startsWith("demo 的权限声明未获批准，它的可执行能力一并搁置"));
+        assertTrue("权限声明没批准：Hook 自己的指纹对得上也不启用", held.hooks.isEmpty());
+
+        // 只批准 Hook 那一条：还是不启用，并说明要先看权限声明
+        store.approve(approvalOf(held, PluginLoader.Approval.KIND_HOOK).spec);
+        PluginLoader.Runtime half = new PluginLoader(installer, store).loadEnabled();
+        assertTrue(half.hooks.isEmpty());
+        assertTrue(half.pendingTrust.toString(), half.pendingTrust.get(1).contains("先看上面的「权限声明」"));
+
+        // 批准权限声明：Hook 放行（它自己的批准还在）
+        store.approve(permission.spec);
+        PluginLoader.Runtime live = new PluginLoader(installer, store).loadEnabled();
+        assertEquals(1, live.hooks.size());
+        assertTrue(live.permissionsOf("demo").approved);
+        assertTrue(live.pendingTrust.toString(), live.pendingTrust.isEmpty());
+
+        // 权限扩大（多了联网）：声明这条记录对不上，整个插件的可执行能力一起变回待批准
+        String manifest = new String(Files.readAllBytes(cacheDir(installer).resolve(".minion-plugin/plugin.json")),
+                StandardCharsets.UTF_8);
+        rewriteManifest(installer, manifest.replace("\"network\":[]", "\"network\":[\"intranet\"]"));
+        PluginLoader.Runtime widened = new PluginLoader(installer, store).loadEnabled();
+        assertTrue("权限扩大后 Hook 重新待批准", widened.hooks.isEmpty());
+        assertFalse(widened.permissionsOf("demo").approved);
+        assertTrue(widened.permissionsOf("demo").detail, widened.permissionsOf("demo").detail.contains("联网: intranet"));
+        assertEquals(2, widened.pendingTrust.size());
+        store.approve(widened.permissionsOf("demo").spec);
+        assertEquals("重新批准权限声明后，Hook 自己的批准仍然有效", 1,
+                new PluginLoader(installer, store).loadEnabled().hooks.size());
+    }
+
+    @Test public void entriesThatContradictThePermissionDeclarationAreSkipped() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        Path plugin = plugin(m -> m.add("permissions", JsonParser.parseString(
+                "{\"fsRead\":[\"workspace\"],\"fsWrite\":[],\"exec\":false,\"network\":[],\"mcp\":false}")));
+        PluginInstaller installer = installed(plugin, jar);
+        ProjectTrustStore store = ProjectTrustStore.load(jar);
+        Path cache = cacheDir(installer);
+        write(cache.resolve("tools/w.json"), tool("w", "hooks/stamp.cmd"));
+        write(cache.resolve("tools/r.json"), tool("r", "hooks/stamp.cmd").replace("{\"name\"", "{\"readOnly\":true,\"name\""));
+        settle(installer);
+
+        PluginLoader.Runtime runtime = new PluginLoader(installer, store).loadEnabled();
+        String issues = String.join("\n", runtime.loadIssues);
+        assertTrue(issues, issues.contains("声明了 exec:false（不启动本地命令），却带有 1 条 Hook：已跳过"));
+        assertTrue(issues, issues.contains("的脚本工具 plugin_demo_r 已跳过：声明了 exec:false（不启动本地命令）"));
+        assertTrue(issues, issues.contains("的脚本工具 plugin_demo_w 已跳过：声明了 exec:false（不启动本地命令）"));
+        assertEquals("互相矛盾的条目不进批准清单：只剩权限声明",
+                java.util.Collections.singletonList(PluginLoader.Approval.KIND_PERMISSIONS), kinds(runtime));
+        assertEquals("资料级能力照常", 1, runtime.skills.size());
+
+        // exec:true、fsWrite 为空：不声明只读的脚本工具自相矛盾；只读的那个照常走复核
+        rewriteManifest(installer, "{\"name\":\"demo\",\"version\":\"1.0.0\",\"description\":\"loader\","
+                + "\"permissions\":{\"fsRead\":[\"workspace\"],\"fsWrite\":[],\"exec\":true,\"network\":[],\"mcp\":true}}");
+        PluginLoader.Runtime writes = new PluginLoader(installer, store).loadEnabled();
+        assertTrue(String.join("\n", writes.loadIssues),
+                String.join("\n", writes.loadIssues).contains("的脚本工具 plugin_demo_w 已跳过：声明了 fsWrite 为空（不写文件）"));
+        assertEquals(java.util.Arrays.asList(PluginLoader.Approval.KIND_PERMISSIONS, PluginLoader.Approval.KIND_HOOK,
+                PluginLoader.Approval.KIND_TOOL), kinds(writes));
+
+        // exec:false 却有要启动子进程的 MCP；network 为空却有远程 MCP
+        rewriteManifest(installer, "{\"name\":\"demo\",\"version\":\"1.0.0\",\"description\":\"loader\","
+                + "\"permissions\":{\"fsRead\":[\"workspace\"],\"fsWrite\":[\"workspace\"],\"exec\":false,\"network\":[],\"mcp\":true},"
+                + "\"mcpServers\":{\"local\":" + stdio("scripts/serve.cmd") + ",\"remote\":" + remote() + "}}");
+        PluginLoader.Runtime mcp = new PluginLoader(installer, store).loadEnabled();
+        String mcpIssues = String.join("\n", mcp.loadIssues);
+        assertTrue(mcpIssues, mcpIssues.contains("的 MCP 服务 local 已跳过：声明了 exec:false（不启动本地命令），MCP 服务却要启动本地子进程"));
+        assertTrue(mcpIssues, mcpIssues.contains("的 MCP 服务 remote 已跳过：声明了 network 为空（不联网），MCP 服务却是远程传输"));
+        assertTrue(mcp.mcpServers.isEmpty());
+
+        // mcp:false 却声明了 MCP
+        rewriteManifest(installer, "{\"name\":\"demo\",\"version\":\"1.0.0\",\"description\":\"loader\","
+                + "\"permissions\":{\"fsRead\":[\"workspace\"],\"fsWrite\":[],\"exec\":true,\"network\":[\"intranet\"],\"mcp\":false},"
+                + "\"mcpServers\":{\"remote\":" + remote() + "}}");
+        PluginLoader.Runtime noMcp = new PluginLoader(installer, store).loadEnabled();
+        assertTrue(String.join("\n", noMcp.loadIssues),
+                String.join("\n", noMcp.loadIssues).contains("的 MCP 服务 remote 已跳过：声明了 mcp:false，却声明了 MCP 服务"));
+        assertTrue(noMcp.mcpServers.isEmpty());
+    }
+
+    private static List<String> kinds(PluginLoader.Runtime runtime) {
+        List<String> out = new ArrayList<String>();
+        for (PluginLoader.Approval a : runtime.approvals) out.add(a.kind);
+        return out;
+    }
+
+    @Test public void aMalformedPermissionDeclarationHoldsEverything() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        Path plugin = plugin(m -> m.add("permissions", JsonParser.parseString("{\"fsRead\":\"workspace\"}")));
+        PluginInstaller installer = installed(plugin, jar);
+        ProjectTrustStore store = ProjectTrustStore.load(jar);
+
+        PluginLoader.Runtime runtime = new PluginLoader(installer, store).loadEnabled();
+        assertTrue(String.join("\n", runtime.loadIssues), String.join("\n", runtime.loadIssues)
+                .contains("permissions 声明无效，它的可执行能力一律不启用: fsRead 须是字符串数组"));
+        assertTrue("声明无效：登记不出权限声明记录", runtime.permissionsOf("demo") == null);
+        assertTrue(runtime.hooks.isEmpty());
+        assertTrue(runtime.pendingTrust.toString(), runtime.pendingTrust.get(0).contains("权限声明无效或还没批准"));
+        store.approve(approvalOf(runtime, PluginLoader.Approval.KIND_HOOK).spec);
+        assertTrue("给 Hook 自己的批准也救不回来", new PluginLoader(installer, store).loadEnabled().hooks.isEmpty());
+
+        // 各种写错的地方都说清楚
+        String[][] bad = {
+                {"[]", "permissions 须是 JSON 对象"},
+                {"{\"root\":true}", "不认识的键 root"},
+                {"{\"exec\":\"yes\"}", "exec 须是 true 或 false"},
+                {"{\"network\":[1]}", "network 里的每一项须是字符串"},
+                {"{\"fsWrite\":\"workspace\"}", "fsWrite 须是字符串数组"},
+                {"{\"fsRead\":[\"a\\\"b\"]}", "范围名不合规矩"},
+        };
+        for (String[] c : bad) {
+            try {
+                PluginPermissions.parse(JsonParser.parseString(c[0]));
+                fail(c[0] + " 应当被拒绝");
+            } catch (java.io.IOException expected) {
+                assertTrue(c[0] + " → " + expected.getMessage(), expected.getMessage().contains(c[1]));
+            }
+        }
+        // 没写的键 = 未表态（不作限制）；范围名去重排序后进指纹
+        PluginPermissions partial = PluginPermissions.parse(JsonParser.parseString(
+                "{\"fsRead\":[\"b\",\"a\",\"a\"],\"mcp\":true}"));
+        assertNull(partial.exec);
+        assertFalse(partial.forbidsExec());
+        assertEquals(java.util.Arrays.asList("a", "b"), partial.fsRead);
+        assertTrue(partial.summary(), partial.summary().contains("执行本地命令: 未表态") && partial.summary().contains("MCP: 是"));
+        PluginPermissions reordered = PluginPermissions.parse(JsonParser.parseString(
+                "{\"mcp\":true,\"fsRead\":[\"a\",\"b\"]}"));
+        assertEquals("键的顺序、重复项不影响指纹", partial.spec(plugin, "demo").fingerprint(),
+                reordered.spec(plugin, "demo").fingerprint());
+        assertNull("没声明 permissions", PluginPermissions.parse(null));
+        assertNull(PluginPermissions.parse(JsonParser.parseString("null")));
+    }
+
+    /** 没声明 permissions 的插件：没有权限声明记录，其余行为与 W6 / W7 相同 */
+    @Test public void aPluginWithoutPermissionsBehavesAsBefore() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        PluginInstaller installer = installed(plugin(null), jar);
+        PluginLoader.Runtime runtime = new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled();
+        assertNull(runtime.permissionsOf("demo"));
+        assertEquals(java.util.Arrays.asList(PluginLoader.Approval.KIND_HOOK), kinds(runtime));
+        assertNull("脚本工具没有权限声明记录可复核", runtime.tools.isEmpty() ? null : runtime.tools.get(0).permissionSpec);
     }
 }

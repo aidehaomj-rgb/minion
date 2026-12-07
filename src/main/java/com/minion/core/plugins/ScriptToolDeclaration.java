@@ -78,6 +78,9 @@ public final class ScriptToolDeclaration {
     private final List<String> required;
     private final String scope;
     private final String trustId;
+    /** 所属插件的权限声明记录（W8）：每次执行前与脚本指纹一起复核，声明变了 / 批准撤销了就不执行。
+     *  技能目录的脚本工具、插件没声明 permissions 时为 null */
+    public TrustedExecutable permissionSpec;
 
     private ScriptToolDeclaration(String kind, String owner, String name, String toolName, String description,
             boolean readOnly, boolean alwaysConfirm, int timeoutSeconds, String runtime, Path entry, Path dir,

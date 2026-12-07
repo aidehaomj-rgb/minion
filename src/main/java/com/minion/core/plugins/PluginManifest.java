@@ -39,11 +39,13 @@ public final class PluginManifest {
     /** statusLine 命令（可空） */
     public final String statusLine;
     public final Path dir;
+    /** 可选的权限声明 permissions（2026-12-07 W8）的原始 JSON；没声明 = null。解析与口径见 {@link PluginPermissions} */
+    public final JsonElement permissions;
 
     private PluginManifest(String name, String version, String description,
             Map<String, String> dependencies, Map<String, JsonObject> mcpServers,
             Map<String, String> lspServers, List<String> hookCommands,
-            Map<String, String> integrity, String statusLine, Path dir) {
+            Map<String, String> integrity, String statusLine, Path dir, JsonElement permissions) {
         this.name = name;
         this.version = version;
         this.description = description;
@@ -54,6 +56,7 @@ public final class PluginManifest {
         this.integrity = integrity;
         this.statusLine = statusLine;
         this.dir = dir;
+        this.permissions = permissions;
     }
 
     public static PluginManifest load(Path pluginDir) throws Exception {
@@ -95,7 +98,8 @@ public final class PluginManifest {
                 Collections.unmodifiableMap(deps), Collections.unmodifiableMap(mcp),
                 Collections.unmodifiableMap(lsp),
                 Collections.unmodifiableList(readHookCommands(pluginDir)),
-                Collections.unmodifiableMap(integrity), statusLine, pluginDir);
+                Collections.unmodifiableMap(integrity), statusLine, pluginDir,
+                root == null ? null : root.get("permissions"));
     }
 
     /** hooks/hooks.json（CC 结构）中的 command 值列表——§10.9 信任复核清单 */
@@ -136,6 +140,6 @@ public final class PluginManifest {
         return new PluginManifest(dir.getFileName() == null ? "plugin" : dir.getFileName().toString(),
                 "?", "(manifest 无效)", Collections.<String, String>emptyMap(),
                 Collections.<String, JsonObject>emptyMap(), Collections.<String, String>emptyMap(),
-                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), null, dir);
+                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), null, dir, null);
     }
 }

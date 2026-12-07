@@ -166,4 +166,47 @@ public class McpManagerManagedTest {
         m.servers().remove(user);
         assertEquals(1, m.allServers().size());
     }
+
+    /** W8：所属插件的权限声明记录在连接前一并复核；同一份声明重复登记（重载时会发生）不掐断连接 */
+    @Test public void managedServerIsHeldWhileThePluginsPermissionRecordIsUnapproved() throws Exception {
+        McpManager m = fresh();
+        Path pidFile = tmp.getRoot().toPath().resolve("mcp.pid");
+        McpServer managed = pidServer("plugin:demo:fake", pidFile);
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar-trust").toPath());
+        String cmdLike = managed.command + " " + String.join(" ", managed.args);
+        TrustedExecutable spec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:demo:mcp:fake", "user",
+                managed.command, managed.args, managed.env, "",
+                TrustedExecutable.referencedScripts(cmdLike, jar));
+        TrustedExecutable permission = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:demo:permissions",
+                "user", "permissions {}", Collections.singletonList("declare"), Collections.<String, String>emptyMap(),
+                jar.toString(), Collections.<java.nio.file.Path>emptyList());
+        store.approve(spec);                           // 命令自己批准了
+        assertNull(m.registerManaged(managed, spec, store, permission));
+
+        m.ensureConnectedAsync(managed.name);
+        assertTrue(await(15_000, () -> server(m, managed.name) != null
+                && server(m, managed.name).state == McpServer.State.FAILED));
+        assertTrue(server(m, managed.name).failReason,
+                server(m, managed.name).failReason.contains("权限声明在批准之后发生了变化"));
+        assertFalse("权限声明没批准就没有子进程", Files.exists(pidFile));
+
+        store.approve(permission);
+        m.ensureConnectedAsync(managed.name);
+        assertTrue("批准后连上", await(30_000, () -> server(m, managed.name) != null
+                && server(m, managed.name).state == McpServer.State.CONNECTED));
+
+        TrustedExecutable sameDeclaration = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:demo:permissions",
+                "user", "permissions {}", Collections.singletonList("declare"), Collections.<String, String>emptyMap(),
+                jar.toString(), Collections.<java.nio.file.Path>emptyList());
+        assertNull(m.registerManaged(managed, spec, store, sameDeclaration));
+        assertEquals("同一份声明重复登记：连接不动", McpServer.State.CONNECTED, server(m, managed.name).state);
+
+        // 批准被撤销：重连时拦住
+        assertTrue(store.remove(TrustedExecutable.TYPE_PLUGIN, permission.id));
+        m.disconnect(managed.name);
+        m.ensureConnectedAsync(managed.name);
+        assertTrue(await(15_000, () -> server(m, managed.name) != null
+                && server(m, managed.name).state == McpServer.State.FAILED));
+        assertTrue(server(m, managed.name).failReason, server(m, managed.name).failReason.contains("权限声明"));
+    }
 }

@@ -489,4 +489,36 @@ public class ScriptPluginToolTest {
         assertEquals("skill:doc-tools", s.ownerKey());
         assertEquals("skill:doc-tools:tool:echo", s.spec().id);
     }
+
+    /** W8：所属插件的权限声明记录每次执行前与脚本指纹一起复核——声明变了、批准撤销了，脚本批准还在也不执行 */
+    @Test public void thePluginsPermissionRecordIsRecheckedBeforeEveryRun() throws Exception {
+        Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑", windows());
+        Path pkg = pkg();
+        write(pkg.resolve("scripts/stamp.cmd"), "@echo off\r\necho ran> \"%MINION_WORKSPACE%\\ran.txt\"\r\necho done\r\n");
+        ScriptToolDeclaration d = declare(pkg, "stamp", "cmd", "scripts/stamp.cmd", ",\"readOnly\":true");
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar").toPath());
+        d.permissionSpec = PluginPermissions.parse(JsonParser.parseString(
+                "{\"fsRead\":[\"workspace\"],\"fsWrite\":[],\"exec\":true,\"network\":[],\"mcp\":false}")).spec(pkg, "demo");
+        store.approve(d.spec());                       // 脚本自己批准了
+        ScriptPluginTool tool = tool(d, store, true);  // 只读免确认开着
+        Path ran = work.resolve("ran.txt");
+
+        ToolResult refused = tool.execute(args("测试"));
+        assertFalse(refused.output, refused.ok);
+        assertTrue(refused.output, refused.output.contains("所属插件的权限声明在批准之后发生了变化"));
+        assertFalse("权限声明没批准：脚本没跑", Files.exists(ran));
+        assertTrue("权限声明没批准：即使只读也不免确认", tool.isHighRisk(args("测试")));
+
+        store.approve(d.permissionSpec);
+        assertFalse("权限声明批准后，只读工具按配置免确认", tool.isHighRisk(args("测试")));
+        assertTrue(tool.execute(args("测试")).ok);
+        assertTrue(Files.exists(ran));
+
+        // 批准被撤销：下次调用不执行（脚本自己的批准还在）
+        assertTrue(store.remove(com.minion.core.security.TrustedExecutable.TYPE_PLUGIN, PluginPermissions.id("demo")));
+        Files.delete(ran);
+        refused = tool.execute(args("测试"));
+        assertFalse(refused.output, refused.ok);
+        assertFalse("权限声明撤销后脚本没跑", Files.exists(ran));
+    }
 }

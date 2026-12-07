@@ -27,12 +27,21 @@ public class McpManager {
         /** stdio 且开着信任复核时的规格；远程传输或复核关闭 = null（连接前不复核） */
         final com.minion.core.security.TrustedExecutable spec;
         final com.minion.core.security.ProjectTrustStore trustStore;
+        /** 所属插件的权限声明记录（2026-12-07 W8）：连接前一并复核；没有 = null */
+        final com.minion.core.security.TrustedExecutable permissionSpec;
 
         Managed(McpServer server, com.minion.core.security.TrustedExecutable spec,
                 com.minion.core.security.ProjectTrustStore trustStore) {
+            this(server, spec, trustStore, null);
+        }
+
+        Managed(McpServer server, com.minion.core.security.TrustedExecutable spec,
+                com.minion.core.security.ProjectTrustStore trustStore,
+                com.minion.core.security.TrustedExecutable permissionSpec) {
             this.server = server;
             this.spec = spec;
             this.trustStore = trustStore;
+            this.permissionSpec = permissionSpec;
         }
     }
 
@@ -89,16 +98,25 @@ public class McpManager {
     public synchronized String registerManaged(McpServer server,
             com.minion.core.security.TrustedExecutable spec,
             com.minion.core.security.ProjectTrustStore trustStore) {
+        return registerManaged(server, spec, trustStore, null);
+    }
+
+    /** 同上，并带上所属插件的权限声明记录（W8）：连接前与 spec 一起复核 */
+    public synchronized String registerManaged(McpServer server,
+            com.minion.core.security.TrustedExecutable spec,
+            com.minion.core.security.ProjectTrustStore trustStore,
+            com.minion.core.security.TrustedExecutable permissionSpec) {
         if (server == null || server.name == null || server.name.trim().isEmpty()) return "托管服务器缺少名字";
         if (!server.name.startsWith(MANAGED_PREFIX))
             return "托管服务器名必须以 " + MANAGED_PREFIX + " 开头: " + server.name;
         Managed old = managed.get(server.name);
-        if (old != null && sameConfig(old.server, server)) return null;
+        if (old != null && sameConfig(old.server, server) && sameSpec(old.permissionSpec, permissionSpec))
+            return null;
         if (old != null) drop(old.server);
         managed.remove(server.name);
         if (find(server.name) != null) return "与已有 MCP 服务器重名: " + server.name;
         server.enabled = true;
-        managed.put(server.name, new Managed(server, spec, trustStore));
+        managed.put(server.name, new Managed(server, spec, trustStore, permissionSpec));
         return null;
     }
 
@@ -117,6 +135,13 @@ public class McpManager {
         return java.util.Objects.equals(a.transport, b.transport) && java.util.Objects.equals(a.command, b.command)
                 && java.util.Objects.equals(a.args, b.args) && java.util.Objects.equals(a.env, b.env)
                 && java.util.Objects.equals(a.url, b.url) && java.util.Objects.equals(a.headers, b.headers);
+    }
+
+    /** 两份信任规格是不是同一份（按指纹比：TrustedExecutable 没有重写 equals） */
+    private static boolean sameSpec(com.minion.core.security.TrustedExecutable a,
+            com.minion.core.security.TrustedExecutable b) {
+        if (a == null || b == null) return a == b;
+        return a.fingerprint().equals(b.fingerprint());
     }
 
     /** 持久化服务器配置（设置页新建/编辑/删除后调用） */
@@ -190,7 +215,12 @@ public class McpManager {
      * 批准之后被改过、或批准被撤销 → 不启动子进程，状态 FAILED、原因可见。登记时没有规格（远程传输、或复核已关闭）则不复核。
      */
     private static void managedTrustCheck(Managed owner) throws McpException {
-        if (owner.spec == null || owner.trustStore == null) return;
+        if (owner.trustStore == null) return;
+        // 所属插件的权限声明（W8）：声明变了 / 批准撤销了，不连接（本地与远程传输一视同仁）
+        if (owner.permissionSpec != null && !owner.trustStore.isTrusted(owner.permissionSpec))
+            throw new McpException("插件 MCP 服务器 " + owner.server.name
+                    + " 所属插件的权限声明在批准之后发生了变化（或批准已被撤销），重新批准前不连接：/plugin approve <插件名>");
+        if (owner.spec == null) return;
         if (!owner.trustStore.isTrusted(owner.spec))
             throw new McpException("插件 MCP 服务器 " + owner.server.name
                     + " 的命令或脚本在批准之后发生了变化（或批准已被撤销），重新批准前不启动子进程：/plugin approve <插件名>");

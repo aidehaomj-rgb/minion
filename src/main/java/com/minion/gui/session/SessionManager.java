@@ -1191,7 +1191,8 @@ public class SessionManager {
             pluginRuntime = runtime;
             java.util.Set<String> waiting = new java.util.LinkedHashSet<String>();
             for (com.minion.core.plugins.PluginLoader.Approval a : runtime.approvals)
-                if (!a.approved) waiting.add(a.plugin);
+                if (!a.approved && !com.minion.core.plugins.PluginLoader.Approval.KIND_PERMISSIONS.equals(a.kind))
+                    waiting.add(a.plugin);
             if (!waiting.isEmpty() && !waiting.equals(new java.util.LinkedHashSet<String>(pluginsAwaitingApproval)))
                 approvalNoticePending = true;   // 有新的待批准项：下一个新建的会话里提示一次
             pluginsAwaitingApproval = new ArrayList<String>(waiting);
@@ -1236,7 +1237,7 @@ public class SessionManager {
         java.util.Set<String> keep = new java.util.HashSet<String>();
         for (com.minion.core.plugins.PluginLoader.ManagedMcp m : approved) {
             keep.add(m.server.name);
-            String problem = mcp.registerManaged(m.server, m.spec, m.trustStore);
+            String problem = mcp.registerManaged(m.server, m.spec, m.trustStore, m.permissionSpec);
             if (problem != null) {
                 notifyError("插件的 MCP 服务没有登记: " + problem);
                 continue;
@@ -1629,7 +1630,7 @@ public class SessionManager {
                 + "、已批准的 MCP 服务 " + runtime.mcpServers.size());
         if (!runtime.tools.isEmpty()) sb.append("、已批准的脚本工具 ").append(runtime.tools.size());
         if (!runtime.pendingTrust.isEmpty()) sb.append("；另有 ").append(runtime.pendingTrust.size())
-                .append(" 项 Hook / MCP / 脚本工具未获批准，不会执行（/plugin list 查看，/plugin approve <名> 批准）");
+                .append(" 项权限声明 / Hook / MCP / 脚本工具未获批准，不会执行（/plugin list 查看，/plugin approve <名> 批准）");
         sb.append("。命令、Hook、MCP、脚本工具对已打开的会话立即生效；技能与子代理对新会话生效");
         return sb.toString();
     }
@@ -1758,8 +1759,8 @@ public class SessionManager {
         return sb.toString().replaceAll("\\n$", "");
     }
 
-    /** /plugin list 里一个已启用插件贡献了什么（技能 / 子代理 / 命令 / Hook / MCP，以及还没批准的） */
-    private static String contributionsOf(com.minion.core.plugins.PluginLoader.Runtime runtime, String plugin,
+    /** /plugin list 里一个已启用插件贡献了什么（技能 / 子代理 / 命令 / Hook / MCP、权限声明，以及还没批准的） */
+    static String contributionsOf(com.minion.core.plugins.PluginLoader.Runtime runtime, String plugin,
             Path cacheDir) {
         int skills = 0;
         String root = cacheDir == null ? null : cacheDir.toAbsolutePath().normalize().toString();
@@ -1776,13 +1777,18 @@ public class SessionManager {
             if (!a.plugin.equals(plugin)) continue;
             if (com.minion.core.plugins.PluginLoader.Approval.KIND_HOOK.equals(a.kind)) hooks++;
             else if (com.minion.core.plugins.PluginLoader.Approval.KIND_TOOL.equals(a.kind)) tools++;
-            else mcp++;
-            if (!a.approved) pending++;
+            else if (!com.minion.core.plugins.PluginLoader.Approval.KIND_PERMISSIONS.equals(a.kind)) mcp++;
+            // 权限声明自己算一行（下面单写）；这里只数没批准的可执行能力
+            if (!a.approved && !com.minion.core.plugins.PluginLoader.Approval.KIND_PERMISSIONS.equals(a.kind)) pending++;
         }
         StringBuilder sb = new StringBuilder("\n    技能 " + skills + "、子代理 " + agents + "、命令 "
                 + (commands.length() == 0 ? "0" : commands.toString()) + "、Hook " + hooks + "、MCP " + mcp);
         if (tools > 0) sb.append("、脚本工具 ").append(tools);
         if (pending > 0) sb.append("；其中 ").append(pending).append(" 项未获批准，不会执行 → /plugin approve ").append(plugin);
+        com.minion.core.plugins.PluginLoader.Approval permission = runtime.permissionsOf(plugin);
+        if (permission != null)
+            sb.append("\n    权限声明（").append(permission.approved ? "已批准" : "未获批准").append("）：")
+                    .append(permission.detail);
         return sb.toString();
     }
 

@@ -60,9 +60,24 @@ public final class PluginLoader {
             return out;
         }
 
-        /** 某个插件有没有声明任何可执行能力（批准过与否都算） */
+        /** 某个插件有没有声明任何可执行能力（批准过与否都算；权限声明本身不算） */
         public boolean hasExecutables(String plugin) {
-            for (Approval a : approvals) if (a.plugin.equals(plugin)) return true;
+            for (Approval a : approvals)
+                if (a.plugin.equals(plugin) && !Approval.KIND_PERMISSIONS.equals(a.kind)) return true;
+            return false;
+        }
+
+        /** 某个插件的权限声明批准项（没声明 permissions = null） */
+        public Approval permissionsOf(String plugin) {
+            for (Approval a : approvals)
+                if (a.plugin.equals(plugin) && Approval.KIND_PERMISSIONS.equals(a.kind)) return a;
+            return null;
+        }
+
+        /** 某个插件的待批准项里除了权限声明还有没有别的（决定要不要提示「批准之前不会执行」） */
+        public boolean hasPendingExecutables(String plugin) {
+            for (Approval a : approvals)
+                if (a.plugin.equals(plugin) && !a.approved && !Approval.KIND_PERMISSIONS.equals(a.kind)) return true;
             return false;
         }
     }
@@ -145,6 +160,8 @@ public final class PluginLoader {
         /** 信任复核开着时的规格（连接前再核一次）；复核关闭 = null */
         public final TrustedExecutable spec;
         public final ProjectTrustStore trustStore;
+        /** 所属插件的权限声明记录（W8）：连接前与 spec 一起复核；插件没声明权限或复核关闭 = null */
+        public TrustedExecutable permissionSpec;
 
         ManagedMcp(String plugin, String serverId, McpServer server, TrustedExecutable spec,
                 ProjectTrustStore trustStore) {
@@ -161,6 +178,8 @@ public final class PluginLoader {
         public static final String KIND_HOOK = "hook";
         public static final String KIND_MCP = "mcp";
         public static final String KIND_TOOL = "tool";
+        /** 权限声明（W8）：不是可执行能力，是插件自己声明的权限范围；它没批准时插件的可执行能力一并搁置 */
+        public static final String KIND_PERMISSIONS = PluginPermissions.KIND;
         public final String plugin;
         public final String kind;
         /** 人看的名字，如「Hook PreToolUse（Bash|Write）」「MCP 服务 tools」 */
@@ -291,6 +310,23 @@ public final class PluginLoader {
         }
         collectUnsupportedCapabilities(m, installed.name, out);
         String plugin = installed.name;
+        // 权限声明（W8）：先复核它。声明无效或没获批准时，这个插件的可执行能力一律搁置
+        PluginPermissions permissions = null;
+        TrustedExecutable permissionSpec = null;
+        boolean permitted = true;
+        try {
+            permissions = PluginPermissions.parse(m.permissions);
+        } catch (java.io.IOException invalid) {
+            permitted = false;
+            out.loadIssues.add(plugin + " 的 permissions 声明无效，它的可执行能力一律不启用: " + invalid.getMessage());
+        }
+        if (permissions != null) {
+            permissionSpec = permissions.spec(dir, plugin);
+            permitted = review(out, plugin, Approval.KIND_PERMISSIONS, "权限声明", permissions.summary(),
+                    permissionSpec, true).approved;
+        }
+        final boolean allowed = permitted;
+        final TrustedPermissions declared = new TrustedPermissions(permissions, permissionSpec);
         // 复核关闭时不给 hook 信任库：执行前那次复核也一并跳过（与项目 hook 在 trust.store.v2=false 时相同）
         ProjectTrustStore hookStore = trustReview ? trustStore : null;
         List<HookSystem.PluginHook> hooks;
@@ -300,11 +336,16 @@ public final class PluginLoader {
             out.loadIssues.add(plugin + " hooks/hooks.json 无效，它的 hook 一条都不接: " + invalid.getMessage());
             hooks = Collections.emptyList();
         }
+        if (declared.permissions != null && declared.permissions.forbidsExec() && !hooks.isEmpty()) {
+            out.loadIssues.add(plugin + " 声明了 exec:false（不启动本地命令），却带有 " + hooks.size()
+                    + " 条 Hook：已跳过");
+            hooks = Collections.emptyList();
+        }
         for (HookSystem.PluginHook h : hooks) {
             String matcher = h.matcher();
             String label = "Hook " + h.event() + (matcher.isEmpty() ? "" : "（" + matcher + "）");
             Approval approval = review(out, plugin, Approval.KIND_HOOK, label,
-                    "命令: " + h.command() + scriptsOf(h.spec()), h.spec());
+                    "命令: " + h.command() + scriptsOf(h.spec()), h.spec(), allowed);
             if (approval.approved) out.hooks.add(h);
         }
         for (Map.Entry<String, JsonObject> e : new TreeMap<String, JsonObject>(m.mcpServers).entrySet()) {
@@ -319,16 +360,22 @@ public final class PluginLoader {
                         + "args 须是字符串数组，env / headers 须是字符串对");
                 continue;
             }
+            String contradiction = permissionContradiction(declared.permissions, managed);
+            if (contradiction != null) {
+                out.loadIssues.add(plugin + " 的 MCP 服务 " + id + " 已跳过：" + contradiction);
+                continue;
+            }
+            managed.permissionSpec = declared.spec;
             Approval approval = review(out, plugin, Approval.KIND_MCP, "MCP 服务 " + id,
-                    detailOf(managed), managed.spec);
+                    detailOf(managed), managed.spec, allowed);
             if (approval.approved) out.mcpServers.add(managed);
         }
         // tools/*.json 与技能目录里的 tools/*.json：声明式脚本工具（W7）。单条声明不合规矩只跳过它自己
-        List<ScriptToolDeclaration> declared = new ArrayList<ScriptToolDeclaration>();
-        collectScriptTools(dir, plugin, declared, out.loadIssues);
+        List<ScriptToolDeclaration> declaredTools = new ArrayList<ScriptToolDeclaration>();
+        collectScriptTools(dir, plugin, declaredTools, out.loadIssues);
         java.util.Set<String> toolNames = new java.util.HashSet<String>();
-        for (int i = 0; i < declared.size(); i++) {
-            ScriptToolDeclaration d = declared.get(i);
+        for (int i = 0; i < declaredTools.size(); i++) {
+            ScriptToolDeclaration d = declaredTools.get(i);
             if (i >= ScriptToolDeclaration.MAX_PER_PACKAGE) {
                 out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：一个插件最多声明 "
                         + ScriptToolDeclaration.MAX_PER_PACKAGE + " 个脚本工具");
@@ -338,15 +385,46 @@ public final class PluginLoader {
                 out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 重复声明，只保留第一个");
                 continue;
             }
+            if (declared.permissions != null && declared.permissions.forbidsExec()) {
+                out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：声明了 exec:false（不启动本地命令）");
+                continue;
+            }
+            if (declared.permissions != null && declared.permissions.forbidsWrites() && !d.readOnly) {
+                out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：声明了 fsWrite 为空（不写文件），"
+                        + "工具却没有声明 readOnly:true");
+                continue;
+            }
             TrustedExecutable spec = d.spec();
             if (spec == null) {
                 out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：脚本目录里有符号链接，或文件多到无法全部记入指纹");
                 continue;
             }
+            d.permissionSpec = declared.spec;
             Approval approval = review(out, plugin, Approval.KIND_TOOL, "脚本工具 " + d.toolName,
-                    scriptToolDetail(d, spec.referencedScripts.size()), spec);
+                    scriptToolDetail(d, spec.referencedScripts.size()), spec, allowed);
             if (approval.approved) out.tools.add(d);
         }
+    }
+
+    /** 一个插件解析后的权限声明与它的信任记录（都没声明 = 两个 null） */
+    private static final class TrustedPermissions {
+        final PluginPermissions permissions;
+        final TrustedExecutable spec;
+        TrustedPermissions(PluginPermissions permissions, TrustedExecutable spec) {
+            this.permissions = permissions;
+            this.spec = spec;
+        }
+    }
+
+    /** 声明与这个 MCP 服务器对不上时返回原因（null = 对得上） */
+    private static String permissionContradiction(PluginPermissions declared, ManagedMcp managed) {
+        if (declared == null) return null;
+        if (declared.forbidsMcp()) return "声明了 mcp:false，却声明了 MCP 服务";
+        boolean local = McpServer.STDIO.equals(McpServer.normalizedTransport(managed.server.transport));
+        if (declared.forbidsExec() && local)
+            return "声明了 exec:false（不启动本地命令），MCP 服务却要启动本地子进程";
+        if (declared.forbidsNetwork() && !local) return "声明了 network 为空（不联网），MCP 服务却是远程传输";
+        return null;
     }
 
     /** 插件包 tools/ 下的声明，加上它每个技能目录 tools/ 下的声明（技能自带的脚本工具随插件一起批准） */
@@ -381,21 +459,29 @@ public final class PluginLoader {
     /**
      * 复核一项可执行能力，登记它的批准状态。复核开着：指纹已在信任库才算批准，否则阻止并记入 pendingTrust。
      * 复核关闭（trust.store.v2=false）：算已批准，但在 trustNotices 里写明没有复核过。
+     *
+     * @param permitted 所属插件的权限声明是否已经批准（或声明无效时为 false）；false 时这一项指纹对得上也不启用
      */
     private Approval review(Runtime out, String plugin, String kind, String label, String detail,
-            TrustedExecutable spec) {
+            TrustedExecutable spec, boolean permitted) {
         boolean approved;
         if (!trustReview) {
             approved = true;
             out.trustNotices.add(plugin + " " + label + "：trust.store.v2=false，信任复核已关闭，未经复核即启用");
         } else {
-            approved = trustStore != null && trustStore.isTrusted(spec);
+            approved = permitted && trustStore != null && trustStore.isTrusted(spec);
         }
         Approval approval = new Approval(plugin, kind, label, detail, spec, approved);
         out.approvals.add(approval);
-        if (!approved)
-            out.pendingTrust.add(plugin + " " + label + " 未获批准，不会执行或连接。" + detail
-                    + "（/plugin approve " + plugin + " 查看并批准）");
+        if (!approved) {
+            if (Approval.KIND_PERMISSIONS.equals(kind))
+                out.pendingTrust.add(plugin + " 的权限声明未获批准，它的可执行能力一并搁置。" + detail
+                        + "（/plugin approve " + plugin + " 查看并批准）");
+            else
+                out.pendingTrust.add(plugin + " " + label + " 未获批准，不会执行或连接。" + detail
+                        + (permitted ? "" : "（它所属插件的权限声明无效或还没批准，先看上面的「权限声明」）")
+                        + "（/plugin approve " + plugin + " 查看并批准）");
+        }
         return approval;
     }
 
