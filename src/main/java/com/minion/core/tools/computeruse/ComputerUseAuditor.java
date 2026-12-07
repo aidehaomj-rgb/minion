@@ -61,11 +61,12 @@ public final class ComputerUseAuditor implements Tool {
                     + "如需继续，请在 tools.json 调大 computeruse.maxActionsPerSession 或新建会话");
         }
         long start = System.currentTimeMillis();
+        ToolResult result = null;
         try {
-            ToolResult r = delegate.execute(args);
-            DiagnosticLog.tool(name(), System.currentTimeMillis() - start, r.ok,
+            result = delegate.execute(args);
+            DiagnosticLog.tool(name(), System.currentTimeMillis() - start, result.ok,
                     "action=" + action + " | args=" + argsSummary(args) + " | 前台=" + Win32Gui.foregroundTitle());
-            return r;
+            return result;
         } catch (Exception e) {
             DiagnosticLog.tool(name(), System.currentTimeMillis() - start, false,
                     "action=" + action + " | exception=" + e.getClass().getSimpleName() + ": " + e.getMessage()
@@ -74,8 +75,13 @@ public final class ComputerUseAuditor implements Tool {
         } finally {
             // Any non-screen action may have changed the UI even when its result is an error.
             // Conservatively invalidate the old observation instead of permitting a stale click.
-            if (session != null && !"Screen".equals(name())) session.invalidate();
+            // ui_tree 例外：它只读，而且自己产出一份新的观察（之后的 click_control 靠它核对前台窗口）。
+            if (session != null && !keepsObservation(name(), action, result)) session.invalidate();
         }
+    }
+
+    private static boolean keepsObservation(String tool, String action, ToolResult result) {
+        return "Window".equals(tool) && "ui_tree".equals(action) && result != null && result.ok;
     }
 
     /** 审计保留安全的动作和数值参数；任意其他字符串（尤其 text）只记长度，绝不记正文。 */

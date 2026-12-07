@@ -101,7 +101,8 @@ final class OcrBoxes {
     static String render(List<Line> lines, int originX, int originY, double scale, double dpiScale) {
         StringBuilder out = new StringBuilder("OCR 识别到 ").append(lines.size()).append(" 行文字。每行给两份中心坐标：")
                 .append("屏幕=屏幕坐标（Mouse 可直接用，传 scale=1）；截图=本次截图的像素坐标（把本结果的 scale 传给 Mouse）。")
-                .append("dpiScale=").append(String.format(Locale.ROOT, "%.2f", dpiScale)).append('\n');
+                .append("dpiScale=").append(String.format(Locale.ROOT, "%.2f", dpiScale))
+                .append("（物理像素/逻辑像素，仅作说明；上面两份坐标都已换算好，直接用）").append('\n');
         int i = 1;
         for (Line line : lines) {
             out.append(i++).append(". 屏幕=").append(originX + line.cx).append(',').append(originY + line.cy)

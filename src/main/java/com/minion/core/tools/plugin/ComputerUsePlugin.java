@@ -56,6 +56,8 @@ public final class ComputerUsePlugin implements ToolPlugin {
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(
                         new KeyboardTool(new com.minion.core.tools.computeruse.AwtClipboard(), config.clipboardRestoreDelayMsSafe()), config, session),
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(new com.minion.core.tools.computeruse.ClipboardTool(), config, session),
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(new WindowTool(), config, session));
+                // W12：Window 的 ui_tree 与共享的 ComputerUseSession 绑在一起——它产出的 observationId 供 click_control 等核对前台窗口
+                new com.minion.core.tools.computeruse.ComputerUseAuditor(
+                        new WindowTool(session, new com.minion.core.tools.computeruse.UiaBridge()), config, session));
     }
 }

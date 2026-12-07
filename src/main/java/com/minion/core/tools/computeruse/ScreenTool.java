@@ -67,6 +67,9 @@ public final class ScreenTool implements Tool {
         return schema;
     }
 
+    /** 截图、窗口清单、OCR、diff 都只读：计划回合与意图守卫放行，也不去拿主目录的写锁（W12 以前没声明，被当成写操作拦下）。 */
+    @Override public boolean isReadOnly(JsonObject args) { return true; }
+
     @Override public ToolResult execute(JsonObject args) {
         String action = text(args, "action");
         if ("windows".equals(action)) {
@@ -110,7 +113,7 @@ public final class ScreenTool implements Tool {
 
     /** 三批 C1（路线图 T20）：全分辨率截图 → 临时 PNG → 本地 tesseract 的 TSV → 按行聚合，给出屏幕坐标与截图像素坐标。
      *  临时 PNG 在 finally 里立即删除（屏幕常含公文、密码）；OCR 文本只进工具输出，不落盘。
-     *  DPI 只报告不修正：截图、点击、Toolkit 是否在同一坐标系必须在实机确认。 */
+     *  DPI：截图、点击、Toolkit 都在本进程的逻辑坐标里，本来就一致；dpiScale（W12 起是真实缩放）只印出来作说明。 */
     private ToolResult ocr(JsonObject args) {
         try {
             int psm = ToolArguments.integer(args, "psm", 3);

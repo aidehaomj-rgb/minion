@@ -391,6 +391,18 @@ com.minion
 - **没有回退键**：开发说明没有为 W11 定义 `config.properties` 键，原生输入与扁平化附着也就没有开关；需要旧行为时只能改代码（`planRef` 末尾的 `plan.nativeInput`、`ensureConnected` 里优先取浏览器级端点的那两行）。新增的只有 tools.json 里的 `browser.attach`，默认 `false`。
 - 回归：见 Phase 2 记录里的 W11 一节（`BrowserIframeAndCdpInputTest` 本机真实 Chrome 7 项、`BrowserFlattenSessionTest` 模拟调试端点 5 项，另有 `CdpClientTest` / `AccessibilitySnapshotTest` / `ChromeLauncherTest` / `BrowserManagerTest` / `BrowserConfigDialogTest` 的新增用例）。
 
+### W12 Computer Use：原生 UIA 控件树、DPI 坐标换算、Screen 只读
+
+- **通道（`UiaBridge`）**。用系统自带的 Windows PowerShell + .NET 的 `UIAutomationClient`，零第三方依赖、不落盘。脚本内嵌在 Java 常量里（纯 ASCII，只用 PowerShell 2.0 就有的语法），以 `-EncodedCommand` 传入；请求走 `MINION_UIA_*` 环境变量；输出是制表符分隔的 UTF-8 行。脚本只通过自建的 `StreamWriter` 写标准输出：javaw 起的子进程没有控制台，`[Console]::OutputEncoding` 会抛异常，PowerShell 自己的输出编码是 OEM 代码页。子进程挂进 Job Object，默认 30 秒超时后整棵树收掉。
+- **四个动作（`WindowTool`）**。`ui_tree` 按 `title` / `hwnd` 读控件树（都不给就取前台窗口；深度默认 6、最多 300 个），编号 `@c1..@cN`，并产出一个新的 observationId。`click_control` 点控件中心；`ui_invoke` 走控件的 `InvokePattern`，控件不支持就改点中心；`ui_set_value` 走 `ValuePattern`，不支持而控件是编辑框类时直接 `WM_SETTEXT`（不需要焦点，不发按键）。三个动作都要带同一棵树的 observationId 与 ref，都是高危；`list` 与 `ui_tree` 只读。
+- **动手前的四道核对**。一是 observationId 必须属于最新一棵树，且 `ComputerUseSession` 的观察没有被之后的截图或操作作废。二是脚本按 `ui_tree` 时记下的 RuntimeId、类型、自动化 ID、类名重新找到控件并核对，对不上就报「控件已变化」。三是点坐标之前做命中检查：UIA 的 `FromPoint(中心)` 必须是目标自己或它的子孙控件，换算后的点还必须落在它自己的窗口里（`WindowFromPoint` + `GetAncestor`）。四是点之前再核对一次前台窗口指纹。菜单栏的项走 Win32 直读：点之前重读菜单，文字或位置变了就拒绝。
+- **DPI 换算（`DpiMapper`、`Win32Gui.screenScale`）**。minion 的 JVM 是 DPI 不感知的，系统把桌面虚拟化之后才给它看：截图、Robot 点击、`GetWindowRect`、菜单矩形都在同一套逻辑坐标里，本来就一致；只有 UIA 给的是物理像素。`screenScale()` 用 `GetDeviceCaps` 的 `DESKTOPHORZRES / HORZRES` 取真实缩放——原来的 `dpiScale()` 读 `LOGPIXELSX`，对不感知进程恒为 96，所以在任何缩放下都报 1.0。每次 `ui_tree` 还拿同一个窗口的两份宽度做交叉校验：UIA 的窗口宽 ÷ 本进程看到的宽必须等于 `screenScale`，对不上就判定坐标不可信，拒绝一切按坐标的点击（按 Pattern 的操作不受影响）。没有调 `SetProcessDPIAware`：它会改变整个 JavaFX 界面和截图的坐标系，而且必须在建任何窗口之前调。
+- **菜单栏**。UIA 在 Win11 + .NET 4.8 的托管客户端里不暴露传统程序的菜单栏，所以 `ui_tree` 发现 UIA 树里没有菜单项时，用 JNA 直读窗口菜单栏（`GetMenu` / `GetMenuItemRect`，给的就是逻辑坐标）补上；UIA 自己列了菜单就不重复补。
+- **审计与只读**。`ScreenTool.isReadOnly` 返回 true：以前它没声明，守卫把截图当成写操作，计划回合和意图守卫会拦，截图还会去拿主目录的写锁。`ComputerUseAuditor` 对成功的 `ui_tree` 不再作废观察（它自己产出新的观察），失败时照旧作废。插件把共享的 `ComputerUseSession` 交给 `WindowTool`，`Mouse` 带上 `ui_tree` 的 observationId 时坐标就是屏幕坐标。
+- **在开发机（Win11，200% 缩放）上实测得到的事实**：`IsProcessDPIAware=false`、`LOGPIXELSX=96`、`HORZRES=1440`、`DESKTOPHORZRES=2880`；记事本（DPI 感知）在本进程里 `GetWindowRect` 是 `123,123 1080x629`，UIA 给的是 `245,245 2160x1257`；传统 Win32 控件（含 WinForms）在这套客户端下不暴露任何 Pattern，类型全是 `Pane`；JDK 8 的 `ProcessImpl_md.c` 默认带 `CREATE_NO_WINDOW`，javaw 起子进程不会闪控制台窗口；JNA 的 `char[]` 参数没有结尾符，字符串参数要用 `WString`；`GetMenuState` 的高位有未公开的标志，不能拿 0x800 判断分隔线；Java 设成空串的环境变量在 PowerShell 里读出来是 `$null`，控件自己的自动化 ID 也可能是 `$null` 或空串，所以比较前两边都转成字符串（防御性的：本机上两边本来都是 `$null`，去掉转换也不出错）。
+- **已知限制 / 待实机**：Win7 + PowerShell 2.0 + 125% / 150% 的实际表现要内网实机验收（本机只验证了 Win11 / 200%）；原生测试只做定位，不真的移动鼠标；`InvokePattern` / `ValuePattern` 在这台机器上找不到可用的控件，正向路径只有假桥单测；混合 DPI 的多显示器（Win8.1 起的每显示器 DPI）下换算不保证；下拉出来的弹出菜单不在 `ui_tree` 里；每次 `ui_tree` 要起一个 PowerShell，约一秒。
+- **没有回退键**：开发说明没有为 W12 定义 `config.properties` 键；新动作不用就不会触发。顺带的可见变化只有两处——OCR 输出里的 `dpiScale` 现在是真实缩放（仅作说明），`WindowTool` 的 `list` 每行多了 `hwnd=`。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

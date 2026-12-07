@@ -4,6 +4,7 @@ import com.sun.jna.Callback;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
 import com.sun.jna.Structure;
+import com.sun.jna.WString;
 import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.win32.StdCallLibrary;
 
@@ -37,6 +38,22 @@ public final class Win32Gui {
         int GetSystemMetrics(int index);
         Pointer GetDC(Pointer hwnd);
         int ReleaseDC(Pointer hwnd, Pointer hdc);
+        // W12：DPI 状态、菜单栏直读、跨进程控件文本、坐标命中
+        boolean IsProcessDPIAware();
+        int GetClassNameW(Pointer hwnd, char[] text, int max);
+        // WString：JNA 一律按带结尾的宽字符串编组；char[] 参数没有结尾符，只能当输出缓冲区用
+        Pointer FindWindowExW(Pointer parent, Pointer after, WString cls, WString title);
+        Pointer GetMenu(Pointer hwnd);
+        int GetMenuItemCount(Pointer hmenu);
+        int GetMenuStringW(Pointer hmenu, int id, char[] text, int max, int flags);
+        int GetMenuState(Pointer hmenu, int id, int flags);
+        boolean GetMenuItemRect(Pointer hwnd, Pointer hmenu, int index, RECT rect);
+        Pointer WindowFromPoint(POINT.ByValue pt);
+        Pointer GetAncestor(Pointer hwnd, int flags);
+        Pointer SendMessageTimeoutW(Pointer hwnd, int msg, Pointer wParam, char[] buffer, int flags, int timeoutMs,
+                com.sun.jna.ptr.PointerByReference result);
+        Pointer SendMessageTimeoutW(Pointer hwnd, int msg, Pointer wParam, WString text, int flags, int timeoutMs,
+                com.sun.jna.ptr.PointerByReference result);
     }
     interface Kernel32Lib extends StdCallLibrary { int GetCurrentThreadId(); }
     interface Gdi32Lib extends StdCallLibrary { int GetDeviceCaps(Pointer hdc, int index); }
@@ -46,6 +63,15 @@ public final class Win32Gui {
         @Override protected List<String> getFieldOrder() {
             return java.util.Arrays.asList("left", "top", "right", "bottom");
         }
+    }
+
+    /** WindowFromPoint 的参数按值传递，所以要一个 ByValue 子类。 */
+    public static class POINT extends Structure {
+        public int x, y;
+        @Override protected List<String> getFieldOrder() {
+            return java.util.Arrays.asList("x", "y");
+        }
+        public static class ByValue extends POINT implements Structure.ByValue { }
     }
 
     private static final User32Lib U;
@@ -67,7 +93,10 @@ public final class Win32Gui {
     private static final int WM_CLOSE = 0x0010;
     private static final int SW_RESTORE = 9, SW_MINIMIZE = 6, SW_MAXIMIZE = 3;
     private static final int SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010;
-    private static final int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79, LOGPIXELSX = 88;
+    private static final int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
+    private static final int HORZRES = 8, DESKTOPHORZRES = 118;
+    private static final int MF_BYPOSITION = 0x0400, MF_GRAYED = 0x1, MF_DISABLED = 0x2;
+    private static final int WM_GETTEXT = 0x000D, WM_SETTEXT = 0x000C, SMTO_ABORTIFHUNG = 0x0002, GA_ROOT = 2;
     private static final Pointer HWND_TOPMOST = new Pointer(-1), HWND_NOTOPMOST = new Pointer(-2);
 
     public static boolean available() { return U != null; }
@@ -147,6 +176,40 @@ public final class Win32Gui {
         return matchingWindows(visibleWindows(), titlePart);
     }
 
+    /** 前台窗口的信息；没有前台窗口（桌面未激活、锁屏）或出错返回 null。 */
+    public static WindowInfo foregroundWindow() {
+        if (U == null) return null;
+        try {
+            Pointer foreground = U.GetForegroundWindow();
+            return foreground == null ? null : describe(foreground);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    /** 按句柄取顶层窗口的信息；句柄无效，或它只是某个窗口的子窗口时返回 null。 */
+    public static WindowInfo topLevelWindow(long handle) {
+        if (U == null || handle <= 0) return null;
+        try {
+            Pointer hwnd = new Pointer(handle);
+            Pointer root = U.GetAncestor(hwnd, GA_ROOT);
+            return root == null || !root.equals(hwnd) ? null : describe(hwnd);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    private static WindowInfo describe(Pointer hwnd) {
+        char[] buf = new char[512];
+        int n = U.GetWindowTextW(hwnd, buf, buf.length);
+        RECT r = new RECT();
+        if (!U.GetWindowRect(hwnd, r)) return null;
+        IntByReference pid = new IntByReference();
+        U.GetWindowThreadProcessId(hwnd, pid);
+        return new WindowInfo(hwnd, n > 0 ? new String(buf, 0, n) : "", pid.getValue(), r.left, r.top,
+                r.right - r.left, r.bottom - r.top);
+    }
+
     /** Compatibility lookup. WindowTool uses findWindows and rejects ambiguous matches. */
     public static WindowInfo findWindow(String titlePart) {
         List<WindowInfo> matches = findWindows(titlePart);
@@ -220,17 +283,152 @@ public final class Win32Gui {
         }
     }
 
-    /** 系统 DPI 缩放（LOGPIXELSX / 96，125% → 1.25）。只作报告：截图、点击、Toolkit 是否在同一坐标系必须实机校准，这里不做任何修正。 */
+    /** 系统 DPI 缩放（物理像素 / 本进程逻辑像素；125% → 1.25）。Screen 的 OCR 结果用它做说明；UIA 桥的物理坐标按它换算。
+     *  以前这里读 LOGPIXELSX，而 DPI 不感知的进程拿到的 LOGPIXELSX 恒为 96，所以缩放下永远报 1.0——见 screenScale()。 */
     public static double dpiScale() {
-        if (U == null || G == null) return 1.0;
-        Pointer dc = null;
+        return screenScale();
+    }
+
+    private static volatile double scaleCache;
+
+    /** 物理像素 / 本进程逻辑像素（W12）。minion 的 JVM 是 DPI 不感知的，系统把整个桌面虚拟化后再给它看：
+     *  GetDeviceCaps 的 HORZRES 是虚拟化后的逻辑宽度，DESKTOPHORZRES 是物理宽度，两者之比就是缩放。
+     *  截图、Robot 点击、GetWindowRect 都在这套逻辑坐标里，彼此本来就一致；只有 UIA 给的是物理像素，要除以它。
+     *  这里不调 SetProcessDPIAware：那会改变整个 JavaFX 界面和截图的坐标系，且必须在建任何窗口之前调。
+     *  缩放在进程生命周期内不变，算一次缓存。 */
+    public static double screenScale() {
+        double cached = scaleCache;
+        if (cached > 0) return cached;
+        double scale = 1.0;
+        if (U != null && G != null) {
+            Pointer dc = null;
+            try {
+                dc = U.GetDC(null);
+                if (dc != null) {
+                    int logical = G.GetDeviceCaps(dc, HORZRES), physical = G.GetDeviceCaps(dc, DESKTOPHORZRES);
+                    scale = U.IsProcessDPIAware() ? 1.0 : DpiMapper.scaleOf(physical, logical);
+                }
+            } catch (Throwable unavailable) {
+                scale = 1.0;
+            } finally {
+                if (dc != null) try { U.ReleaseDC(null, dc); } catch (Throwable ignored) { }
+            }
+        }
+        scaleCache = scale;
+        return scale;
+    }
+
+    public static final class MenuItem {
+        public final int index;
+        public final String text;
+        public final int x, y, w, h;
+        public final boolean enabled;
+        MenuItem(int index, String text, int x, int y, int w, int h, boolean enabled) {
+            this.index = index; this.text = text; this.x = x; this.y = y; this.w = w; this.h = h; this.enabled = enabled;
+        }
+    }
+
+    /** 顶层窗口菜单栏上的各项（按位置；坐标是本进程的逻辑坐标，不必再换算）。分隔线没有文字，自然被跳过。
+     *  UIA 在有的系统上不暴露传统程序的菜单栏（Win11 + .NET 4.8 的客户端就没有），ui_tree 用这份直读结果补齐。 */
+    public static List<MenuItem> menuBar(Pointer hwnd) {
+        List<MenuItem> out = new ArrayList<MenuItem>();
+        if (U == null || hwnd == null) return out;
         try {
-            dc = U.GetDC(null);
-            return dc == null ? 1.0 : G.GetDeviceCaps(dc, LOGPIXELSX) / 96.0;
+            Pointer menu = U.GetMenu(hwnd);
+            int count = menu == null ? 0 : U.GetMenuItemCount(menu);
+            for (int i = 0; i < count; i++) {
+                // 不按 GetMenuState 里的 0x800 位判断分隔线：高位里还有未公开的标志（实测“文件”就带着它），只认文字和矩形
+                int state = U.GetMenuState(menu, i, MF_BYPOSITION);
+                char[] buf = new char[256];
+                int len = U.GetMenuStringW(menu, i, buf, buf.length, MF_BYPOSITION);
+                RECT r = new RECT();
+                if (len <= 0 || !U.GetMenuItemRect(hwnd, menu, i, r)) continue;
+                if (r.right <= r.left || r.bottom <= r.top) continue;
+                out.add(new MenuItem(i, menuText(new String(buf, 0, len)), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        (state & (MF_GRAYED | MF_DISABLED)) == 0));
+            }
         } catch (Throwable unavailable) {
-            return 1.0;
-        } finally {
-            if (dc != null) try { U.ReleaseDC(null, dc); } catch (Throwable ignored) { }
+        }
+        return out;
+    }
+
+    /** 菜单项文字里的加速键标记：&F → F（只去掉 & 本身，字母是要显示的），&& → &。和资源管理器、UIA 显示的一致。 */
+    static String menuText(String raw) {
+        StringBuilder out = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c != '&') { out.append(c); continue; }
+            if (i + 1 >= raw.length()) continue;   // 末尾孤零零的 & 什么也不显示
+            if (raw.charAt(i + 1) == '&') { out.append('&'); i++; }   // && 是字面的 &
+            // 其余情况只吞掉 &，下一个字符照常输出
+        }
+        return out.toString().trim();
+    }
+
+    public static String windowClass(Pointer hwnd) {
+        if (U == null || hwnd == null) return "";
+        try {
+            char[] buf = new char[256];
+            int n = U.GetClassNameW(hwnd, buf, buf.length);
+            return n > 0 ? new String(buf, 0, n) : "";
+        } catch (Throwable unavailable) {
+            return "";
+        }
+    }
+
+    /** parent 的第一个指定类名的直接子窗口（after=null）；找不到返回 null。 */
+    public static Pointer childWindow(Pointer parent, Pointer after, String className) {
+        if (U == null || parent == null || className == null) return null;
+        try {
+            return U.FindWindowExW(parent, after, new WString(className), null);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    /** 类名像不像可输入文本的编辑框（Edit / RichEdit / WindowsForms10.EDIT…）。ui_set_value 的 WM_SETTEXT 兜底只对这类控件做。 */
+    static boolean isEditLike(String className) {
+        return className != null && className.toLowerCase(java.util.Locale.ROOT).contains("edit");
+    }
+
+    /** 读别的进程里控件的文字（WM_GETTEXT，带超时）。GetWindowTextW 读不到其他进程里无标题控件的文字。 */
+    public static String controlText(Pointer hwnd) {
+        if (U == null || hwnd == null) return "";
+        try {
+            char[] buf = new char[4096];
+            com.sun.jna.ptr.PointerByReference result = new com.sun.jna.ptr.PointerByReference();
+            Pointer done = U.SendMessageTimeoutW(hwnd, WM_GETTEXT, new Pointer(buf.length), buf, SMTO_ABORTIFHUNG, 2000, result);
+            if (done == null) return "";
+            int n = Math.min(result.getValue() == null ? 0 : (int) Pointer.nativeValue(result.getValue()), buf.length);
+            return n > 0 ? new String(buf, 0, n) : "";
+        } catch (Throwable unavailable) {
+            return "";
+        }
+    }
+
+    /** 往别的进程的编辑框里写文字（WM_SETTEXT，带超时）：不需要焦点，不发按键。只应对 isEditLike 的控件调用。 */
+    public static boolean setControlText(Pointer hwnd, String text) {
+        if (U == null || hwnd == null || text == null || text.indexOf('\0') >= 0) return false;
+        try {
+            return U.SendMessageTimeoutW(hwnd, WM_SETTEXT, null, new WString(text), SMTO_ABORTIFHUNG, 2000,
+                    new com.sun.jna.ptr.PointerByReference()) != null;
+        } catch (Throwable unavailable) {
+            return false;
+        }
+    }
+
+    /** 逻辑坐标 (x,y) 处最上层的窗口是不是 root 自己或它的子窗口：用来确认要点的地方没被别的窗口盖住。 */
+    public static boolean pointBelongsTo(int x, int y, Pointer root) {
+        if (U == null || root == null) return false;
+        try {
+            POINT.ByValue pt = new POINT.ByValue();
+            pt.x = x; pt.y = y;
+            Pointer hit = U.WindowFromPoint(pt);
+            if (hit == null) return false;
+            Pointer top = U.GetAncestor(hit, GA_ROOT);
+            return root.equals(top != null ? top : hit);
+        } catch (Throwable unavailable) {
+            return false;
         }
     }
 }

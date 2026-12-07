@@ -4,67 +4,140 @@ import com.google.gson.JsonObject;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.ToolResult;
+import com.sun.jna.Pointer;
 
+import java.awt.Robot;
+import java.awt.event.InputEvent;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
-/** 计算机使用·窗口：按标题找窗口并激活 / 最大化 / 还原 / 最小化 / 移动 / 缩放 / 置顶 / 温和关闭。列表只读；激活低干扰；
- *  移动、缩放、置顶、关闭是高危（走确认）；关闭走 WM_CLOSE（等同点关闭按钮，应用可弹保存确认）。 */
+/** 计算机使用·窗口：按标题找窗口并激活 / 最大化 / 还原 / 最小化 / 移动 / 缩放 / 置顶 / 温和关闭。
+ *  W12 起加上原生控件通道（面向没有调试端口的桌面软件）：action=ui_tree 列出窗口的 UIA 控件树并编号 @c1..@cN，
+ *  click_control / ui_invoke / ui_set_value 按编号操作控件，三者都要带 ui_tree 返回的 observationId（见 ComputerUseSession：
+ *  之后只要前台窗口变了或做过别的操作，这份观察就作废）。
+ *  list 与 ui_tree 只读；激活低干扰；移动、缩放、置顶、关闭和三个控件操作是高危（走确认）。 */
 public final class WindowTool implements Tool {
-    public WindowTool() {}
+    private static final List<String> CONTROL_ACTIONS = Arrays.asList("click_control", "ui_invoke", "ui_set_value");
+    private static final String ACTION_LIST = "list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close/ui_tree/click_control/ui_invoke/ui_set_value";
+    private static final int TREE_OUTPUT_LIMIT = 28000;
+
+    /** 真正的鼠标点击（坐标已换算成本进程的逻辑像素）。单测换成只记录的实现，不动真实鼠标。 */
+    interface Clicker { void click(int x, int y) throws Exception; }
+
+    /** 读写别的进程里控件文字的途径；生产环境是 WM_SETTEXT / WM_GETTEXT。 */
+    interface ControlText { boolean set(Pointer hwnd, String value); String get(Pointer hwnd); }
+
+    /** 逻辑坐标处最上层窗口是否属于 root。 */
+    interface HitTest { boolean belongs(int x, int y, Pointer root); }
+
+    private static final Clicker ROBOT_CLICKER = new Clicker() {
+        @Override public void click(int x, int y) throws Exception {
+            Robot robot = new Robot();
+            robot.mouseMove(x, y);
+            robot.delay(150);
+            robot.mousePress(InputEvent.BUTTON1_DOWN_MASK);
+            robot.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
+        }
+    };
+
+    private final ComputerUseSession session;
+    private final UiaClient uia;
+    private final Clicker clicker;
+    // 把对 Win32Gui 的静态调用收成可替换的口子：生产环境就是真实实现，单测换成假窗口、假缩放
+    java.util.function.Function<String, List<Win32Gui.WindowInfo>> windows = Win32Gui::findWindows;
+    java.util.function.Function<Long, Win32Gui.WindowInfo> byHandle = Win32Gui::topLevelWindow;
+    java.util.function.Supplier<Win32Gui.WindowInfo> foreground = Win32Gui::foregroundWindow;
+    java.util.function.Function<Pointer, List<Win32Gui.MenuItem>> menu = Win32Gui::menuBar;
+    java.util.function.Function<Pointer, String> windowClass = Win32Gui::windowClass;
+    java.util.function.Supplier<Double> scale = Win32Gui::screenScale;
+    ControlText text = new ControlText() {
+        @Override public boolean set(Pointer hwnd, String value) { return Win32Gui.setControlText(hwnd, value); }
+        @Override public String get(Pointer hwnd) { return Win32Gui.controlText(hwnd); }
+    };
+    HitTest hitTest = new HitTest() {
+        @Override public boolean belongs(int x, int y, Pointer root) { return Win32Gui.pointBelongsTo(x, y, root); }
+    };
+    long uiaTimeoutMs = UiaBridge.DEFAULT_TIMEOUT_MS;
+
+    public WindowTool() { this(new ComputerUseSession(), new UiaBridge(), ROBOT_CLICKER); }
+    public WindowTool(ComputerUseSession session, UiaClient uia) { this(session, uia, ROBOT_CLICKER); }
+    WindowTool(ComputerUseSession session, UiaClient uia, Clicker clicker) {
+        this.session = session;
+        this.uia = uia;
+        this.clicker = clicker;
+    }
 
     @Override public String name() { return "Window"; }
 
     @Override public String description() {
-        return "计算机使用-窗口管理。action=list：可见窗口清单（标题/PID/矩形，同 Screen windows）；"
+        return "计算机使用-窗口管理。action=list：可见窗口清单（标题/PID/矩形/句柄）；"
                 + "action=activate：按标题模糊匹配把窗口切到前台；"
                 + "action=maximize / restore / minimize：最大化 / 还原 / 最小化（可逆）；"
                 + "action=move：移动并缩放到 x,y,w,h；action=resize：只改大小 w,h；action=alwaysOnTop：置顶（on=true）或取消（on=false）；"
-                + "action=close：温和关闭（等同点关闭按钮，未保存内容应用会弹确认）。"
-                + "title 为标题子串（忽略大小写）。操作后可 Screen 截图验证。";
+                + "action=close：温和关闭（等同点关闭按钮，未保存内容应用会弹确认）；"
+                + "action=ui_tree：列出窗口的原生控件树（@c1..@cN：类型/名称/类名/屏幕矩形，深度≤6、最多 300 个，传统菜单栏一并列出），"
+                + "返回 observationId；不给 title 和 hwnd 时取当前前台窗口；"
+                + "action=click_control / ui_invoke / ui_set_value：按 ref 操作 ui_tree 里的控件（都要带同一个 observationId），"
+                + "click_control 点控件中心，ui_invoke 走控件的 InvokePattern（不支持就改点中心），ui_set_value 填入 value。"
+                + "title 为标题子串（忽略大小写），hwnd 为 list 给出的窗口句柄。操作后可 Screen 截图或再 ui_tree 验证。";
     }
 
     @Override public JsonObject schema() {
         JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema(description(),
-                new String[]{"action", "title", "x", "y", "w", "h", "on"}, new String[]{"action"});
+                new String[]{"action", "title", "hwnd", "x", "y", "w", "h", "on", "ref", "observationId", "value", "depth", "maxControls"},
+                new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");
-        for (String k : new String[]{"x", "y", "w", "h"}) props.getAsJsonObject(k).addProperty("type", "integer");
+        for (String k : new String[]{"x", "y", "w", "h", "depth", "maxControls"}) props.getAsJsonObject(k).addProperty("type", "integer");
         JsonObject on = new JsonObject(); on.addProperty("type", "boolean"); props.add("on", on);
         return schema;
     }
 
-    /** 改变窗口位置、大小、层级或关闭窗口都可能影响用户正在做的事：进确认。list / activate / maximize / restore / minimize 低危。 */
+    /** 改变窗口位置、大小、层级、关闭窗口，或在别的程序里点击/调用控件/填文字，都可能影响用户正在做的事：进确认。
+     *  list / ui_tree / activate / maximize / restore / minimize 低危。 */
     @Override public boolean isHighRisk(JsonObject args) {
         String a = str(args, "action");
-        return "close".equals(a) || "move".equals(a) || "resize".equals(a) || "alwaysOnTop".equals(a);
+        return "close".equals(a) || "move".equals(a) || "resize".equals(a) || "alwaysOnTop".equals(a) || CONTROL_ACTIONS.contains(a);
+    }
+
+    /** list 与 ui_tree 只读：计划回合和意图守卫放行（ui_tree 会跑一次 PowerShell 读控件树，但不改变任何东西）。 */
+    @Override public boolean isReadOnly(JsonObject args) {
+        String a = str(args, "action");
+        return "list".equals(a) || "ui_tree".equals(a);
+    }
+
+    /** 确认卡上说明这次要对哪个控件做什么（ref 只有 ui_tree 之后才有意义）。 */
+    @Override public String riskDetail(JsonObject args) {
+        String a = str(args, "action"), ref = str(args, "ref");
+        if ("click_control".equals(a)) return "点击窗口里的控件 " + ref;
+        if ("ui_invoke".equals(a)) return "调用窗口里的控件 " + ref;
+        if ("ui_set_value".equals(a)) return "给窗口里的控件 " + ref + " 填入文本";
+        return null;
     }
 
     @Override public ToolResult execute(JsonObject args) {
         String action = str(args, "action");
         if ("list".equals(action)) {
-            List<Win32Gui.WindowInfo> windows = Win32Gui.visibleWindows();
+            List<Win32Gui.WindowInfo> found = Win32Gui.visibleWindows();
             StringBuilder sb = new StringBuilder("可见窗口（前台在前）：\n");
             int i = 1;
-            for (Win32Gui.WindowInfo w : windows) {
+            for (Win32Gui.WindowInfo w : found) {
                 if (sb.length() > 6000) { sb.append("…（已截断）"); break; }
                 sb.append(i++).append(". ").append(w.title).append(" | pid=").append(w.pid)
-                        .append(" | 矩形=").append(w.x).append(',').append(w.y).append(' ').append(w.w).append('x').append(w.h).append('\n');
+                        .append(" | 矩形=").append(w.x).append(',').append(w.y).append(' ').append(w.w).append('x').append(w.h)
+                        .append(" | hwnd=").append(hex(w.hwnd)).append('\n');
             }
             return ToolResult.success(sb.toString());
         }
-        if (!java.util.Arrays.asList("activate", "maximize", "restore", "minimize", "move", "resize", "alwaysOnTop", "close").contains(action))
-            return ToolResult.error("action 必须是 list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close");
-        String title = str(args, "title");
-        if (title.isEmpty()) return ToolResult.error("除 list 外的动作都需要 title（标题子串）");
-        List<Win32Gui.WindowInfo> matches = Win32Gui.findWindows(title);
-        if (matches.isEmpty()) return ToolResult.error("未找到标题包含「" + title + "」的可见窗口；可用 action=list 查看当前窗口");
-        if (matches.size() > 1) {
-            StringBuilder ambiguous = new StringBuilder("标题匹配到 ").append(matches.size())
-                    .append(" 个窗口，拒绝猜测。请提供更完整标题：");
-            for (Win32Gui.WindowInfo candidate : matches)
-                ambiguous.append("\n- ").append(candidate.title).append(" | pid=").append(candidate.pid);
-            return ToolResult.error(ambiguous.toString());
-        }
-        Win32Gui.WindowInfo w = matches.get(0);
+        if (!Arrays.asList("activate", "maximize", "restore", "minimize", "move", "resize", "alwaysOnTop", "close",
+                "ui_tree", "click_control", "ui_invoke", "ui_set_value").contains(action))
+            return ToolResult.error("action 必须是 " + ACTION_LIST);
+        if ("ui_tree".equals(action)) return uiTree(args);
+        if (CONTROL_ACTIONS.contains(action)) return controlAction(action, args);
+        Resolved target = resolve(str(args, "title"));
+        if (target.error != null) return ToolResult.error(target.error);
+        Win32Gui.WindowInfo w = target.window;
         if ("activate".equals(action)) {
             boolean ok = Win32Gui.activate(w);
             return ok ? ToolResult.success("已激活窗口：" + w.title)
@@ -83,7 +156,7 @@ public final class WindowTool implements Tool {
             if (width < 50 || width > 20000 || height < 50 || height > 20000)
                 return ToolResult.error(whole ? "move 需要 w、h 在 50–20000 像素之间" : "resize 需要 w、h（50–20000 像素）");
             return Win32Gui.move(w, x, y, width, height)
-                    ? ToolResult.success((whole ? "已移动窗口：" : "已调整大小：") + w.title + " → 矩形 " + x + ',' + y + ' ' + width + 'x' + height)
+                    ? ToolResult.success((whole ? "已移动窗口：" : "已调整大小：") + w.title + " → 矩形 " + x + ',' + y + ' ' + width + "x" + height)
                     : ToolResult.error("窗口移动 / 缩放失败：" + w.title);
         }
         if ("alwaysOnTop".equals(action)) {
@@ -97,7 +170,335 @@ public final class WindowTool implements Tool {
             return ok ? ToolResult.success("已发送关闭请求（WM_CLOSE）：" + w.title + "；若有未保存内容应用会弹确认")
                     : ToolResult.error("关闭请求发送失败：" + w.title);
         }
-        return ToolResult.error("action 必须是 list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close");   // 上面已校验过动作名，这里只为编译器
+        return ToolResult.error("action 必须是 " + ACTION_LIST);   // 上面已校验过动作名，这里只为编译器
+    }
+
+    // ---- 原生控件通道（W12）----
+
+    /** 控件树里的一项：UIA 控件，或菜单栏里直读出来的菜单项。矩形已换算成本进程的逻辑像素。 */
+    static final class Entry {
+        final String ref;
+        final int depth;
+        final UiaBridge.Control control;   // null = 菜单栏直读的项
+        final Win32Gui.MenuItem item;
+        final int[] rect;                  // x,y,w,h
+
+        Entry(String ref, int depth, UiaBridge.Control control, Win32Gui.MenuItem item, int[] rect) {
+            this.ref = ref;
+            this.depth = depth;
+            this.control = control;
+            this.item = item;
+            this.rect = rect;
+        }
+
+        String name() { return control != null ? control.name : item.text; }
+        String type() { return control != null ? control.controlType : "MenuItem"; }
+        boolean enabled() { return control != null ? control.enabled : item.enabled; }
+    }
+
+    /** 最近一次 ui_tree 的结果，和它产出的观察绑在一起：观察作废，这份树也就不能再用。 */
+    static final class Tree {
+        final String observationId;
+        final String title;
+        final int pid;
+        final Pointer hwnd;
+        final long handle;
+        final List<Entry> entries;
+        final int uiaCount;
+        final boolean truncated;
+        final int menuCount;
+        /** 物理像素 / 逻辑像素 */
+        final double factor;
+        /** UIA 的窗口宽度与本进程看到的是否对得上；对不上时 UIA 控件的坐标不可信，不能按坐标点击 */
+        final boolean coordsTrusted;
+
+        Tree(String observationId, String title, int pid, Pointer hwnd, List<Entry> entries, int uiaCount, boolean truncated,
+                int menuCount, double factor, boolean coordsTrusted) {
+            this.observationId = observationId;
+            this.title = title;
+            this.pid = pid;
+            this.hwnd = hwnd;
+            this.handle = hwnd == null ? 0 : Pointer.nativeValue(hwnd);
+            this.entries = entries;
+            this.uiaCount = uiaCount;
+            this.truncated = truncated;
+            this.menuCount = menuCount;
+            this.factor = factor;
+            this.coordsTrusted = coordsTrusted;
+        }
+
+        Entry find(String ref) {
+            for (Entry e : entries) if (e.ref.equals(ref)) return e;
+            return null;
+        }
+    }
+
+    private volatile Tree tree;
+
+    /** 最近一次 ui_tree 的结果（单测用）；还没有则返回 null。 */
+    Tree tree() { return tree; }
+
+    private static final class Resolved {
+        final Win32Gui.WindowInfo window;
+        final String error;
+
+        Resolved(Win32Gui.WindowInfo window, String error) {
+            this.window = window;
+            this.error = error;
+        }
+    }
+
+    private Resolved resolve(String title) {
+        if (title.isEmpty()) return new Resolved(null, "除 list 外的动作都需要 title（标题子串）");
+        return resolveByTitle(title);
+    }
+
+    private Resolved resolveByTitle(String title) {
+        List<Win32Gui.WindowInfo> matches = windows.apply(title);
+        if (matches.isEmpty()) return new Resolved(null, "未找到标题包含「" + title + "」的可见窗口；可用 action=list 查看当前窗口");
+        if (matches.size() > 1) {
+            StringBuilder ambiguous = new StringBuilder("标题匹配到 ").append(matches.size())
+                    .append(" 个窗口，拒绝猜测。请提供更完整标题：");
+            for (Win32Gui.WindowInfo candidate : matches)
+                ambiguous.append("\n- ").append(candidate.title).append(" | pid=").append(candidate.pid)
+                        .append(" | hwnd=").append(hex(candidate.hwnd));
+            return new Resolved(null, ambiguous.toString());
+        }
+        return new Resolved(matches.get(0), null);
+    }
+
+    private ToolResult uiTree(JsonObject args) {
+        String title = str(args, "title"), handle = str(args, "hwnd");
+        Win32Gui.WindowInfo w;
+        if (!handle.isEmpty()) {
+            Long parsed = parseHandle(handle);
+            if (parsed == null) return ToolResult.error("hwnd 要是 list 给出的窗口句柄（十进制或 0x 开头的十六进制）");
+            w = byHandle.apply(parsed);
+            if (w == null) return ToolResult.error("句柄 " + handle + " 不是顶层窗口的句柄（窗口可能已关闭）；可用 action=list 查看当前窗口");
+        } else if (!title.isEmpty()) {
+            Resolved target = resolveByTitle(title);
+            if (target.error != null) return ToolResult.error(target.error);
+            w = target.window;
+        } else {
+            w = foreground.get();
+            if (w == null) return ToolResult.error("当前没有前台窗口；请用 title 或 hwnd 指定窗口，或先 action=list 查看");
+        }
+        if (w.hwnd == null) return ToolResult.error("拿不到这个窗口的句柄，读不了控件树");
+        int depth = ToolArguments.intInRange(args, "depth", 6, 1, 12);
+        int maxControls = ToolArguments.intInRange(args, "maxControls", 300, 1, 300);
+        long handleValue = Pointer.nativeValue(w.hwnd);
+        UiaBridge.Result result = uia.run(UiaBridge.Request.tree(handleValue, depth, maxControls), uiaTimeoutMs);
+        String failure = failure(result);
+        if (failure != null) return ToolResult.error(failure);
+
+        double factor = scale.get();
+        // 用同一个窗口的两份宽度交叉校验：UIA 给的是物理像素，本进程 GetWindowRect 给的是逻辑像素
+        DpiMapper.Calibration calibration = result.controls.isEmpty() ? DpiMapper.Calibration.UNKNOWN
+                : DpiMapper.calibration(result.controls.get(0).w, w.w, factor);
+        List<Entry> entries = new ArrayList<Entry>();
+        for (UiaBridge.Control c : result.controls)
+            entries.add(new Entry("@c" + c.ref, c.depth, c, null, DpiMapper.rectToLogical(c.x, c.y, c.w, c.h, factor)));
+        boolean uiaHasMenu = false;
+        for (UiaBridge.Control c : result.controls)
+            if ("MenuItem".equals(c.controlType) || "MenuBar".equals(c.controlType) || "Menu".equals(c.controlType)) uiaHasMenu = true;
+        List<Win32Gui.MenuItem> menuItems = uiaHasMenu ? java.util.Collections.<Win32Gui.MenuItem>emptyList() : menu.apply(w.hwnd);
+        for (Win32Gui.MenuItem item : menuItems)
+            entries.add(new Entry("@c" + (entries.size() + 1), 1, null, item, new int[] {item.x, item.y, item.w, item.h}));
+
+        // 观察的范围取整个主屏、比例 1：之后 Mouse 带这个 observationId 时，坐标就是屏幕坐标
+        ComputerUseSession.Observation observation = session.observe(ScreenArea.bounds(false), 1.0);
+        Tree built = new Tree(observation.id, w.title, w.pid, w.hwnd, entries, result.controls.size(), result.truncated, menuItems.size(),
+                factor, calibration == DpiMapper.Calibration.CONSISTENT);
+        tree = built;
+        return ToolResult.success(render(built, result, menuItems, calibration));
+    }
+
+    private String render(Tree t, UiaBridge.Result result, List<Win32Gui.MenuItem> menuItems, DpiMapper.Calibration calibration) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("控件树：窗口「").append(t.title).append("」 pid=").append(t.pid).append(" hwnd=").append(hex(t.hwnd))
+                .append(" | UIA 控件 ").append(result.controls.size()).append(" 个").append(result.truncated ? "（已截断）" : "");
+        if (!menuItems.isEmpty()) sb.append(" | 菜单栏 ").append(menuItems.size()).append(" 项");
+        sb.append(" | observationId=").append(t.observationId).append('\n');
+        sb.append("矩形=屏幕坐标（本机逻辑像素，左上角为原点）。");
+        if (calibration == DpiMapper.Calibration.CONSISTENT) {
+            sb.append("UIA 给的物理像素已按 dpiScale=").append(String.format(Locale.ROOT, "%.2f", t.factor)).append(" 换算。");
+        } else if (calibration == DpiMapper.Calibration.UNKNOWN) {
+            sb.append("窗口太小或已最小化，坐标没有经过校准（按 dpiScale=").append(String.format(Locale.ROOT, "%.2f", t.factor)).append(" 换算）。");
+        } else {
+            sb.append("UIA 报告的窗口宽度与本进程看到的对不上（dpiScale=").append(String.format(Locale.ROOT, "%.2f", t.factor))
+                    .append("），坐标不可信：不要按坐标点击，ui_set_value 不受影响。");
+        }
+        sb.append("Mouse 可直接用这些坐标并带上本 observationId。\n");
+        for (Entry e : t.entries) {
+            if (sb.length() > TREE_OUTPUT_LIMIT) { sb.append("…（控件太多，已截断；可减小 depth 或 maxControls）\n"); break; }
+            for (int i = 0; i < Math.min(e.depth, 12); i++) sb.append("  ");
+            sb.append(e.ref).append(' ').append(e.type()).append(" 「").append(shorten(e.name(), 60)).append("」");
+            if (e.control == null) sb.append(" 菜单栏");
+            else if (!e.control.className.isEmpty()) sb.append(" 类=").append(shorten(e.control.className, 60));
+            if (e.control != null && !e.control.automationId.isEmpty()) sb.append(" 自动化ID=").append(shorten(e.control.automationId, 40));
+            sb.append(" 矩形=").append(e.rect[0]).append(',').append(e.rect[1]).append(' ').append(e.rect[2]).append('x').append(e.rect[3]);
+            if (e.control != null && e.control.supports("Invoke")) sb.append(" 可调用");
+            if (e.control != null && e.control.supports("Value")) sb.append(" 可填值");
+            if (!e.enabled()) sb.append(" 禁用");
+            if (e.control != null && e.control.offscreen) sb.append(" 离屏");
+            sb.append('\n');
+        }
+        return sb.append("操作：click_control 点控件中心，ui_invoke 调用控件，ui_set_value 填入 value；都带上本 observationId 与 ref。")
+                .toString();
+    }
+
+    private ToolResult controlAction(String action, JsonObject args) {
+        String observationId = str(args, "observationId");
+        String ref = str(args, "ref");
+        if (ref.startsWith("@")) ref = ref.substring(1);
+        if (!ref.isEmpty()) ref = "@" + ref;
+        if (observationId.isEmpty())
+            return ToolResult.error("需要 observationId：先 Window(action=ui_tree) 读控件树，再用它返回的 observationId");
+        if (ref.isEmpty()) return ToolResult.error("需要 ref（ui_tree 里的 @c1、@c2…）");
+        Tree t = tree;
+        if (t == null || !t.observationId.equals(observationId))
+            return ToolResult.error("这个 observationId 没有对应的控件树（已被之后的截图或操作取代）：请重新 Window(action=ui_tree)");
+        Entry entry = t.find(ref);
+        if (entry == null) return ToolResult.error("ref " + ref + " 不在这次控件树里（范围 @c1 到 @c" + t.entries.size() + "）");
+        ComputerUseSession.Observation observation = session.observation(observationId);
+        String invalid = remedy(session.validate(observation));
+        if (invalid != null) return ToolResult.error(invalid);
+        if (!entry.enabled()) return ToolResult.error(label(entry) + " 当前是禁用的，未操作");
+        if ("ui_set_value".equals(action)) return setValue(t, entry, args);
+        if ("ui_invoke".equals(action) && entry.control != null && entry.control.supports("Invoke")) return invoke(t, entry);
+        return clickControl(t, entry, observation, action);
+    }
+
+    /** ComputerUseSession 的提示是按截图写的；这里的观察来自 ui_tree，把补救办法换成对应的动作。 */
+    private static String remedy(String message) {
+        if (message == null) return null;
+        return message.replace("Screen(action=screenshot)", "Window(action=ui_tree)").replace("重新截图", "重新 ui_tree");
+    }
+
+    /** 桥调用失败时给出模型看得懂的原因；成功返回 null。 */
+    private String failure(UiaBridge.Result result) {
+        if (result == null) return "UIA 桥没有返回";
+        if (!result.complete)
+            return (result.error == null ? "UIA 桥没有正常返回" : result.error)
+                    + "。UIA 桥依赖系统自带的 Windows PowerShell（.NET UIAutomationClient）";
+        if (result.error == null) return null;
+        String e = result.error;
+        if (e.startsWith("control not found") || e.startsWith("control changed"))
+            return "控件已变化（" + e + "）：窗口内容和 ui_tree 时不一样了，请重新 Window(action=ui_tree)";
+        if (e.startsWith("window not found")) return "窗口已不存在：" + e + "；可用 action=list 查看当前窗口";
+        return "UIA 桥报错：" + e;
+    }
+
+    private static String label(Entry e) {
+        return e.ref + "「" + shorten(e.name(), 40) + "」";
+    }
+
+    private ToolResult setValue(Tree t, Entry entry, JsonObject args) {
+        String label = label(entry);
+        if (entry.control == null) return ToolResult.error(label + " 是菜单项，不能设置值");
+        String value = ToolArguments.text(args, "value", null);
+        if (value == null) return ToolResult.error("需要 value（要填入的文本）");
+        if (value.length() > UiaBridge.VALUE_LIMIT) return ToolResult.error("value 太长（最多 " + UiaBridge.VALUE_LIMIT + " 字符）");
+        if (value.indexOf('\0') >= 0) return ToolResult.error("value 不能包含空字符");
+        UiaBridge.Control c = entry.control;
+        if (c.supports("Value")) {
+            String failure = failure(uia.run(UiaBridge.Request.act("setValue", t.handle, c, value), uiaTimeoutMs));
+            if (failure != null) return ToolResult.error(failure);
+            session.invalidate();
+            return ToolResult.success("已通过 ValuePattern 给 " + label + "（" + c.controlType + "）填入 " + value.length()
+                    + " 个字符。请用 ui_tree 或 Screen 截图验证。");
+        }
+        if (c.hwnd == 0 || !Win32Gui.isEditLike(c.className))
+            return ToolResult.error(label + " 既不支持 ValuePattern，也不是编辑框：请 click_control 定位后用 Keyboard 输入");
+        Pointer hwnd = new Pointer(c.hwnd);
+        if (!c.className.equals(windowClass.apply(hwnd))) return ToolResult.error(label + " 已变化（窗口类名不同）：请重新 ui_tree");
+        if (!text.set(hwnd, value))
+            return ToolResult.error("写入 " + label + " 失败：目标没有响应（可能已关闭、权限更高或不是编辑框）");
+        session.invalidate();
+        String now = text.get(hwnd);
+        return ToolResult.success("已直接写入 " + label + "（" + c.className + "），当前值=「" + shorten(now, 200) + "」"
+                + (value.equals(now) ? "。" : "（与要填的内容不完全一致，请复核）。"));
+    }
+
+    private ToolResult invoke(Tree t, Entry entry) {
+        String failure = failure(uia.run(UiaBridge.Request.act("invoke", t.handle, entry.control, null), uiaTimeoutMs));
+        if (failure != null) return ToolResult.error(failure);
+        session.invalidate();
+        return ToolResult.success("已通过 InvokePattern 调用 " + label(entry) + "。窗口在后台时有些传统控件不响应："
+                + "请用 ui_tree 或 Screen 截图验证，没有反应就改用 click_control。");
+    }
+
+    private ToolResult clickControl(Tree t, Entry entry, ComputerUseSession.Observation observation, String action) {
+        String label = label(entry);
+        int x, y;
+        int[] rect;
+        if (entry.control != null) {
+            if (!t.coordsTrusted)
+                return ToolResult.error(label + " 的坐标没有通过校准（UIA 报告的窗口宽度与本进程看到的不一致）：不能按坐标点击；"
+                        + "ui_set_value 不受影响");
+            UiaBridge.Result r = uia.run(UiaBridge.Request.act("locate", t.handle, entry.control, null), uiaTimeoutMs);
+            String failure = failure(r);
+            if (failure != null) return ToolResult.error(failure);
+            if (r.target == null) return ToolResult.error("UIA 桥没有返回 " + label + " 的位置");
+            rect = DpiMapper.rectToLogical(r.target.x, r.target.y, r.target.w, r.target.h, t.factor);
+            x = DpiMapper.toLogical(r.centerX, t.factor);
+            y = DpiMapper.toLogical(r.centerY, t.factor);
+            if (!r.inside)
+                return ToolResult.error(label + " 的中心点现在点不到它" + hitDescription(r)
+                        + "：控件可能被别的窗口挡住、滚出了屏幕或已经变化。先把窗口切到前台（action=activate）再重新 ui_tree");
+            if (!hitTest.belongs(x, y, t.hwnd))
+                return ToolResult.error(label + " 换算后的点击位置 (" + x + "," + y + ") 不在它所在的窗口里（缩放换算可疑），已拒绝点击");
+        } else {
+            Win32Gui.MenuItem fresh = null;
+            for (Win32Gui.MenuItem item : menu.apply(t.hwnd))
+                if (item.index == entry.item.index && item.text.equals(entry.item.text)) fresh = item;
+            if (fresh == null) return ToolResult.error("菜单项已变化（" + label + " 不在原来的位置了）：请重新 Window(action=ui_tree)");
+            rect = new int[] {fresh.x, fresh.y, fresh.w, fresh.h};
+            x = fresh.x + fresh.w / 2;
+            y = fresh.y + fresh.h / 2;
+            if (!hitTest.belongs(x, y, t.hwnd))
+                return ToolResult.error(label + " 被别的窗口挡住（" + x + "," + y + " 处不是它所在的窗口）：先把窗口切到前台（action=activate）再重新 ui_tree");
+        }
+        if (!ScreenArea.bounds(false).contains(x, y)) return ToolResult.error(label + " 的中心点 (" + x + "," + y + ") 不在主屏幕内，无法点击");
+        // 定位花了几秒：点之前再核对一次前台窗口
+        String invalid = remedy(session.validate(observation));
+        if (invalid != null) return ToolResult.error(invalid);
+        try {
+            clicker.click(x, y);
+        } catch (Exception e) {
+            session.invalidate();
+            return ToolResult.error("点击 " + label + " 失败：" + e.getMessage());
+        }
+        session.invalidate();
+        return ToolResult.success(("ui_invoke".equals(action) ? "该控件不支持 InvokePattern，改为点击中心：已点击 " : "已点击 ") + label
+                + " 屏幕坐标 " + x + "," + y + "（控件矩形 " + rect[0] + "," + rect[1] + " " + rect[2] + "x" + rect[3] + "）。"
+                + "请用 ui_tree 或 Screen 截图验证。");
+    }
+
+    private static String hitDescription(UiaBridge.Result r) {
+        if ("offscreen".equals(r.hitType)) return "（控件不在屏幕上）";
+        if ("nothing".equals(r.hitType)) return "（那个位置上没有控件）";
+        String type = r.hitType.startsWith("ControlType.") ? r.hitType.substring(12) : r.hitType;
+        return "（那里现在是「" + shorten(r.hitName, 40) + "」" + (type.isEmpty() ? "" : " " + type) + "）";
+    }
+
+    private static Long parseHandle(String text) {
+        String s = text.trim();
+        try {
+            if (s.regionMatches(true, 0, "0x", 0, 2)) return Long.parseUnsignedLong(s.substring(2), 16);
+            return Long.parseLong(s);
+        } catch (NumberFormatException notAHandle) {
+            return null;
+        }
+    }
+
+    private static String hex(Pointer hwnd) {
+        return hwnd == null ? "-" : "0x" + Long.toHexString(Pointer.nativeValue(hwnd));
+    }
+
+    private static String shorten(String text, int max) {
+        if (text == null) return "";
+        return text.length() <= max ? text : text.substring(0, max) + "…";
     }
 
     private static String str(JsonObject o, String k) {
