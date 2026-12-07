@@ -235,6 +235,17 @@ com.minion
 - **Job 挂入之前出生的子孙进程（2026-12-07）**：根进程是启动之后才被挂进 Job 的，挂入之前它已经拉起的子孙进程不在 Job 里。JVM 里第一次 `track()` 要加载 JNA（实测约 295ms），cmd 几毫秒就把 `start /b` 的子进程生出来，所以每个 JVM 第一条被跟踪的命令必然漏；之后只是碰巧赢了窗口。现在 `track()` 挂入根进程后，会把当时已存在的子孙进程一并收养进 Job（Toolhelp 快照找后代，逐个 `AssignProcessToJobObject`，多轮直到没有新增）；每一级都要求子进程的创建时间不早于父进程，父 PID 被系统复用时不会误收无关进程。之后出生的子进程按继承自动在 Job 里。`WindowsJobObjectsTest.trackingAdoptsDescendantsSpawnedBeforeAssignment` 是这条的确定性回归。
 - **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--repeat 1..20] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。`--repeat N` 将整套用例跑 N 轮，原始报告放在 `run-N/`，汇总每例通过率、首次通过率、p50／p95 耗时、平均请求和 token；缺报告计失败，全部轮次通过才叫“稳定通过”。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 13 条，含四路真实并行）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
 
+## 内网模型提速（2026-12-07）
+
+开发文档：`superpowers/plans/2026-12-06-内网效能升级与统一插件平台开发说明.md`；逐项记录：`superpowers/specs/2026-12-07-内网效能升级与统一插件平台-Phase0-record.md`。以下三项的 TTFT 收益要在内网真实模型上才能量到，当前只有离线单测与请求体逐字节比对。
+
+- **请求前缀保持（`context.preservePrefixCache=true`）**：推理服务的前缀缓存只认逐字节相同，所以请求布局固定为 `[system][稳定项目上下文][历史投影…][尾部动态控制]`，会变的东西一律放最后一条消息里。开启时 `ContextManager.prepareForRequest` 走 `preserveProjection`：不改写已发出去的历史（不做重复工具输出去重、不删中部的 AgentControl、不重贴任务标签、不重渲染摘要），只按当前额度截断超长的单条消息（工具结果、思考、助手正文）；`system` 不再拼记忆索引，索引改随尾部动态控制块走。关掉即回旧投影（原地改写）。子 Agent（`SubAgentLoop`、`SkillTool` 的 fork）继承主循环的开关。正式的历史压缩仍由 `CompactionService` 负责，与这里无关。
+- **工具 schema 路由（`tools.schemaRouter.enabled=false`）**：路由开着时 `ToolSchemaRouter` 按任务关键词增删重型工具，任务文本一变 `tools` 数组就变、缓存从头算；内网默认关掉，每次请求带全量已启用工具，`DiscoverTools` 两种设置下都能用。
+- **Qwen 并行工具调用（`llm.qwen.parallelToolCalls=auto`）**：以前对 Qwen 固定发 `parallel_tool_calls=false`，和提示词里的批量协议自相矛盾。`false` = 旧行为；`true` = 只在 `requireAction` 恢复轮发 `false`；`auto` = 输出上限不足 4096 token、或关思考、或 `requireAction` 的恢复轮才发 `false`。非 Qwen 服务商不发这个字段。
+- **单轮投影缓存**：同一轮里 `estimate` / `shouldCompress` / 建请求 / `requestOverhead` 对同一份历史只投影一次（按消息列表身份 + 每条消息的字段指纹命中，任务、技能、请求档位、预算变化时失效）。界面状态行的两次估算对应两个不同的历史状态（assistant 入历史后、工具结果入历史后），各算一次，`AgentHttpCachePrefixTest` 钉住这个数。
+- **小文件读取缓存（`core/tools/CachedTextFile`）**：`project.md` 与项目指令每轮请求都要读，现在按（真实路径, mtime, 大小）缓存，没改过不再读盘解码。文件时间戳的刻度比墙钟粗（FAT32 是 2 秒），同一刻度内连续两次写入可能 mtime 与大小都不变，所以**修改后 4 秒内的文件不进缓存**，每次实读。`MEMORY.md` 的索引原本就按 mtime/大小缓存，未改。`registry.schemas()` 没有加缓存（与说明的方案 3 有出入）：它每轮在内存里重建 JSON、不读盘；插件开关是拉模式生效（每次 `schemas()` 现查 `PluginGate`），加缓存要另做失效；默认开启的缓存打破检测（`cacheBreakDetectEnabled`）还会把 system + 全量 schema 序列化后算一次 SHA-256，开发机实测约 1.3ms/次（合成 90 个工具、约 9.5 万字符），相对模型请求耗时可忽略，不值得为它引入 schema 变陈旧的风险。
+- 三个开关都在 `config.properties`；全部设回旧值（`false / true / false`）即恢复 W1 之前的请求行为。无界面模式（`HeadlessRunner`）与界面（`SessionManager`）读同一份配置。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

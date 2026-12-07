@@ -99,7 +99,11 @@ public class ContextManager {
     private volatile int requestSchemaTokens, requestFixedOffset;
     private volatile String calibration = "usage校准=unknown";
     private volatile String requestProfile="balanced";
-    public void setRequestProfile(String profile) { requestProfile="compact".equals(profile)?"compact":"balanced"; }
+    public void setRequestProfile(String profile) {
+        String next="compact".equals(profile)?"compact":"balanced";
+        if (!next.equals(requestProfile)) projectionEpoch++;
+        requestProfile=next;
+    }
 
     public ContextManager(int maxContextTokens, double threshold, int keepRecent,
                           LlmClient llm, int systemTokens) {
@@ -222,10 +226,18 @@ public class ContextManager {
     private java.util.Set<String> activeSkillNames;
     public void setTaskScope(String taskId, long revision, String objective, String latest) {
         if (!java.util.Objects.equals(activeTaskId, taskId) || activeRevision != revision) activeSkillNames = null;
+        boolean changed = !java.util.Objects.equals(activeTaskId, taskId) || activeRevision != revision
+                || !java.util.Objects.equals(activeObjective, objective)
+                || !java.util.Objects.equals(latestRequirement, latest);
         activeTaskId=taskId; activeRevision=revision; activeObjective=objective; latestRequirement=latest;
+        if (changed) projectionEpoch++;   // 旧模式的投影带任务标签：任务范围变了就重新投影
     }
     /** Optional explicit current-step selection: null = recent bounded set; empty = unload all. */
-    public void setActiveSkills(List<String> names) { activeSkillNames = SkillResidency.activeNames(names); }
+    public void setActiveSkills(List<String> names) {
+        java.util.Set<String> next = SkillResidency.activeNames(names);
+        if (!java.util.Objects.equals(next, activeSkillNames)) projectionEpoch++;
+        activeSkillNames = next;
+    }
 
     /** A fresh Skill load may switch an explicit step filter, but never extends an old body's lease. */
     public void activateSkill(String name) {
@@ -235,6 +247,7 @@ public class ContextManager {
         String key = validated.iterator().next(); names.remove(key); names.add(key);
         while (names.size() > SkillResidency.MAX_RESIDENT_SKILLS) names.remove(names.iterator().next());
         activeSkillNames = Collections.unmodifiableSet(names);
+        projectionEpoch++;
     }
 
     /** Shared by SkillTool and AgentLoop.drainPendingSkillLoads; history presence != residency. */
@@ -303,6 +316,7 @@ public class ContextManager {
     public void clearObservedRequestTokens(){
         lastObservedRequestTokens=0;
         lastObservedMessageCount=0;
+        projectionEpoch++;   // 调用方刚改写过本地历史
     }
     public int lastCompressedPrefixCount(){Integer value=lastCompressedPrefixCount.get();return value==null?0:value;}
 
@@ -410,12 +424,28 @@ public class ContextManager {
     /**
      * Child agents use TodoWrite as a real local tool; the root control-plane filter must not
      * erase its call/result pair from the child request. Other internal controls stay hidden.
+     * 同一轮里 estimate / shouldCompress / 建请求 / requestOverhead 会连续取同一份历史：源列表没变就复用上一次的投影
+     * （{@link #projectionComputations()} 只在真正重算时加一）。
      */
     public List<Message> prepareForRequest(List<Message> messages, Set<String> preservedControlTools) {
         if (messages == null || messages.isEmpty()) return messages;
         final Set<String> preserved = new HashSet<String>();
         if (preservedControlTools != null) for (String name : preservedControlTools)
             if (name != null) preserved.add(name.toLowerCase(java.util.Locale.ROOT));
+        Projection cached = memo;
+        if (cached != null && cached.epoch == projectionEpoch && cached.preserved.equals(preserved)
+                && cached.covers(messages)) return copyProjection(cached.result);
+        projectionComputations++;
+        List<Message> projected = preservePrefixCache
+                ? preserveProjection(messages, preserved) : legacyProjection(messages, preserved);
+        memo = new Projection(messages, preserved, projectionEpoch, projected);
+        return copyProjection(projected);
+    }
+
+    /** 真正重算投影的次数（测试用：一轮请求内应为 1） */
+    public int projectionComputations() { return projectionComputations; }
+
+    private List<Message> legacyProjection(List<Message> messages, final Set<String> preserved) {
         SkillResidency.Selection skills = SkillResidency.select(messages, activeTaskId, activeRevision, activeSkillNames);
         int protectedFrom = Math.max(0, messages.size() - 12);
         for (int i = messages.size() - 1; i >= 0; i--) {
@@ -540,6 +570,153 @@ public class ContextManager {
     /** §5.7 记忆复用窗口（压缩保留尾窗条数；与压缩 keepRecent 同源） */
     public int keepRecentWindow() { return keepRecent; }
 
+    // ==================== 前缀稳定与单轮投影缓存（context.preservePrefixCache，2026-12-07） ====================
+
+    /** context.preservePrefixCache；不设置时为关 = 旧行为。SessionManager / HeadlessRunner 按配置显式设置，子 Agent 沿用根任务的值 */
+    private volatile boolean preservePrefixCache;
+    /** 投影缓存：会话工作线程写，别的线程只读取完整快照 */
+    private volatile Projection memo;
+    private volatile long projectionEpoch;
+    private volatile int projectionComputations;
+
+    public void setPreservePrefixCache(boolean enabled) { preservePrefixCache = enabled; projectionEpoch++; }
+    public boolean preservePrefixCache() { return preservePrefixCache; }
+
+    /**
+     * 前缀稳定模式：每条消息的投影只由它自己决定，与位置、当前任务和后来的消息都无关，所以发出去的历史逐字节不变、只追加，
+     * 推理服务的前缀缓存才能一路复用。旧模式里会改写已发历史的几处这里都不做——滑出保护窗后降限额、重复工具输出去重、
+     * 只留最近 2 次 AgentControl、任务切换给旧消息加前缀、摘要按当前任务重渲染、移除旧图片、工具结果预算；
+     * 上下文只靠正式压缩收敛（压缩会重写整段历史，前缀在那里重置）。任务边界与最新要求由请求尾部的动态控制块交代。
+     * 不发送任何私有缓存头。
+     */
+    private List<Message> preserveProjection(List<Message> messages, Set<String> preserved) {
+        boolean compact = "compact".equals(requestProfile);
+        int toolLimit = compact ? 6000 : CURRENT_TOOL_CHARS;
+        int reasoningLimit = compact ? 4000 : CURRENT_REASONING_CHARS;
+        Set<String> droppedControlCalls = new HashSet<String>();
+        List<Message> out = new ArrayList<Message>(messages.size());
+        for (Message src : messages) {
+            if (src.role == Message.Role.TOOL && src.toolCallId != null && droppedControlCalls.contains(src.toolCallId))
+                continue;
+            // 协调结果（child_status / child_wait / child_review …）必须回给模型，每次都留；其余内部控制照旧不进请求
+            boolean coordination = coordinationControl(src.name);
+            if (src.role == Message.Role.TOOL && !coordination && internalControl(src.name)
+                    && !preserved.contains(lower(src.name))) continue;
+            if (SkillResidency.isReference(src)) { out.add(copyMessage(src)); continue; }
+            Message m = copyMessage(src);
+            m.origin = src.contextOrigin();
+            if (m.origin != null && m.origin != Message.Origin.REAL_USER) m.userAuthored = false;
+            if (m.role == Message.Role.TOOL) {
+                m.content = Boolean.FALSE.equals(m.toolSucceeded) ? m.content
+                        : compactForRequest(m.content, toolLimit, "工具输出");
+            } else if (m.role == Message.Role.ASSISTANT) {
+                m.content = compactForRequest(m.content, CURRENT_ASSISTANT_CHARS, "助手正文");
+                m.reasoningContent = compactForRequest(m.reasoningContent, reasoningLimit, "历史思考");
+            }
+            if (m.toolCalls != null && !m.toolCalls.isEmpty()) {
+                List<com.minion.core.llm.ToolCall> calls = new ArrayList<com.minion.core.llm.ToolCall>();
+                for (com.minion.core.llm.ToolCall srcCall : m.toolCalls) {
+                    if (!coordinationControl(srcCall.name) && internalControl(srcCall.name)
+                            && !preserved.contains(lower(srcCall.name))) {
+                        if (srcCall.id != null) droppedControlCalls.add(srcCall.id);
+                        continue;
+                    }
+                    com.minion.core.llm.ToolCall call = new com.minion.core.llm.ToolCall();
+                    call.id = srcCall.id;
+                    call.type = srcCall.type;
+                    call.name = srcCall.name;
+                    call.arguments = srcCall.arguments;   // 历史参数原样保留，不换成占位
+                    calls.add(call);
+                }
+                m.toolCalls = calls.isEmpty() ? null : calls;
+                if (calls.isEmpty() && !visible(m.content)) continue;
+            }
+            // Provider schemas stay unchanged; material provenance is visible inside USER content only.
+            if (m.role == Message.Role.USER && m.origin != null && m.origin != Message.Origin.REAL_USER
+                    && m.content != null) {
+                String label = "[origin=" + m.origin.name().toLowerCase(java.util.Locale.ROOT) + "]\n";
+                if (SkillResidency.isSkill(m)) label = SkillResidency.bodyLabel(m);
+                if (!m.content.startsWith(label)) m.content = label + m.content;
+                if (SkillResidency.isSkill(m)) m.skillName = SkillResidency.nameOf(src);
+            }
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static String lower(String name) {
+        return name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** 交给调用方的永远是独立副本：调用方改自己那份，不会污染缓存里的 */
+    private static List<Message> copyProjection(List<Message> projected) {
+        List<Message> out = new ArrayList<Message>(projected.size());
+        for (Message m : projected) out.add(m == null ? null : copyMessage(m));
+        return out;
+    }
+
+    private static final int STAMP_SLOTS = 25;
+
+    /** 缓存键：源列表本身，加上每条消息上会影响投影的字段的当时值；只做引用 / 值比较，不序列化任何内容 */
+    private static final class Projection {
+        final List<Message> source;
+        final Set<String> preserved;
+        final long epoch;
+        final List<Message> result;
+        final Object[] stamps;
+
+        Projection(List<Message> source, Set<String> preserved, long epoch, List<Message> result) {
+            this.source = source;
+            this.preserved = preserved;
+            this.epoch = epoch;
+            this.result = result;
+            stamps = new Object[source.size() * STAMP_SLOTS];
+            for (int i = 0; i < source.size(); i++) stamp(source.get(i), stamps, i * STAMP_SLOTS);
+        }
+
+        boolean covers(List<Message> messages) {
+            if (messages != source || stamps.length != source.size() * STAMP_SLOTS) return false;
+            try {
+                for (int i = 0; i < source.size(); i++)
+                    if (!unchanged(messages.get(i), stamps, i * STAMP_SLOTS)) return false;
+            } catch (RuntimeException concurrentChange) { return false; }
+            return true;
+        }
+
+        private static void stamp(Message m, Object[] a, int s) {
+            a[s] = m; a[s + 1] = m.role; a[s + 2] = m.content; a[s + 3] = m.reasoningContent;
+            a[s + 4] = callsHash(m.toolCalls); a[s + 5] = m.toolCallId; a[s + 6] = m.name;
+            a[s + 7] = m.summary; a[s + 8] = m.pinned; a[s + 9] = m.images; a[s + 10] = m.supplement;
+            a[s + 11] = m.userAuthored; a[s + 12] = m.toolImage; a[s + 13] = m.replyToToolCallId;
+            a[s + 14] = m.steeringId; a[s + 15] = m.ts; a[s + 16] = m.eventId; a[s + 17] = m.taskId;
+            a[s + 18] = m.taskRevision; a[s + 19] = m.origin; a[s + 20] = m.sourceEventId;
+            a[s + 21] = m.skillName; a[s + 22] = m.sourcePath; a[s + 23] = m.sourceVersion;
+            a[s + 24] = m.toolSucceeded;
+        }
+
+        private static boolean unchanged(Message m, Object[] a, int s) {
+            return m == a[s] && m.role == a[s + 1] && m.content == a[s + 2] && m.reasoningContent == a[s + 3]
+                    && callsHash(m.toolCalls) == (Integer) a[s + 4] && m.toolCallId == a[s + 5] && m.name == a[s + 6]
+                    && m.summary == (Boolean) a[s + 7] && m.pinned == (Boolean) a[s + 8] && m.images == a[s + 9]
+                    && m.supplement == (Boolean) a[s + 10] && m.userAuthored == (Boolean) a[s + 11]
+                    && m.toolImage == (Boolean) a[s + 12] && m.replyToToolCallId == a[s + 13]
+                    && m.steeringId == a[s + 14] && m.ts == (Long) a[s + 15] && m.eventId == a[s + 16]
+                    && m.taskId == a[s + 17] && m.taskRevision == a[s + 18] && m.origin == a[s + 19]
+                    && m.sourceEventId == a[s + 20] && m.skillName == a[s + 21] && m.sourcePath == a[s + 22]
+                    && m.sourceVersion == a[s + 23] && m.toolSucceeded == a[s + 24];
+        }
+
+        /** 工具调用列表可能被原地改（换 arguments）：按内容算一个轻量摘要，String 的 hashCode 自带缓存 */
+        private static int callsHash(List<com.minion.core.llm.ToolCall> calls) {
+            if (calls == null) return 0;
+            int h = calls.size();
+            for (com.minion.core.llm.ToolCall c : calls)
+                h = h * 31 + (c.id == null ? 0 : c.id.hashCode()) + (c.name == null ? 0 : c.name.hashCode())
+                        + (c.arguments == null ? 0 : c.arguments.hashCode());
+            return h;
+        }
+    }
+
     // ==================== §5.6 工具结果预算（toolResults.budget.enabled 默认 false） ====================
 
     /** 旧工具结果超预算时在请求副本中替换为摘要（保留尾部保护窗原样；会话原文不动） */
@@ -549,6 +726,7 @@ public class ContextManager {
     public void setToolResultBudget(boolean enabled, int chars) {
         this.toolResultBudgetEnabled = enabled;
         this.toolResultBudgetChars = Math.max(500, chars);
+        projectionEpoch++;
     }
 
     private List<Message> applyToolResultBudget(List<Message> projected) {

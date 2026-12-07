@@ -220,6 +220,8 @@ public class SessionManager {
         // §4.6 SecretStore v2（secret.store.v2 默认 true）：随机主密钥 + DPAPI/GCM；false 应急回退旧实现
         this.secretStore = new SecretStore(jarDir, config.secretStoreV2(), null);
         this.featureFlags = new com.minion.core.config.FeatureFlags(config);
+        // 模型客户端在各处新建（主会话 / 子 Agent / 团队成员），出厂值在这里按配置统一设置；无界面模式在 HeadlessRunner 同样设置
+        com.minion.core.llm.DeepSeekClient.setQwenParallelToolCallsDefault(config.qwenParallelToolCalls());
         this.dispatcher = new CommandDispatcher().featureFlags(() -> featureFlags)
                 .stats(this::statsText)
                 .doctor(this::doctorText)
@@ -1736,7 +1738,11 @@ public class SessionManager {
             cmFormula.setAutocompactFormula(config.autocompactFormula());
             // §5.6 工具结果预算（默认 false；请求副本折叠旧超限结果，会话原文不动）
             cmFormula.setToolResultBudget(config.toolResultsBudgetEnabled(), config.toolResultsBudgetChars());
+            // 2026-12-07 内网模型提速：发出去的历史不再被原地改写（context.preservePrefixCache，默认开）
+            cmFormula.setPreservePrefixCache(config.preservePrefixCache());
         }
+        // tools 数组稳定：关掉按任务关键词裁剪重型工具 schema（tools.schemaRouter.enabled，默认关）
+        loop.setSchemaRouterEnabled(config.toolsSchemaRouterEnabled());
         // §6.1 MINION.md 自动发现（默认关；projectMd 原行为不变）+ 附录 D.2 replica 布局
         // （setReplicaLayout 在 SystemPromptBuilder 构造处接线，见 AgentLoop 构造调用）
         if (config.instructionsEnabled())

@@ -147,6 +147,22 @@ public class InstructionLoaderTest {
         assertEquals("Minion项目规范",onlyAt(cwd,layers).content.trim());
     }
 
+    /** 2026-12-07 W1：没改过的指令文件走缓存、不再读盘；改过（大小或 mtime 变化）下一次加载就是新内容 */
+    @Test public void stableRuleFilesAreCachedWhileUnchangedAndReloadedOnceEdited() throws Exception {
+        Path cwd=dir("cached");
+        Path rule=write(cwd,"MINION.md","缓存前");
+        java.nio.file.attribute.FileTime oldTime=java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()-60_000);
+        Files.setLastModifiedTime(rule,oldTime);
+        com.minion.core.tools.CachedTextFile.clear();
+        String first=onlyAt(cwd,new InstructionLoader(cwd,null,true).loadAll(null)).content;
+        assertEquals("缓存前",first.trim());
+        assertTrue("稳定文件应当进了缓存",com.minion.core.tools.CachedTextFile.cachedEntries()>=1);
+        assertEquals(first,onlyAt(cwd,new InstructionLoader(cwd,null,true).loadAll(null)).content);
+        Files.write(rule,"缓存后（改长了）".getBytes(StandardCharsets.UTF_8));
+        Files.setLastModifiedTime(rule,java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()-30_000));
+        assertEquals("缓存后（改长了）",onlyAt(cwd,new InstructionLoader(cwd,null,true).loadAll(null)).content.trim());
+    }
+
     private static InstructionLoader.Layer onlyAt(Path dir,List<InstructionLoader.Layer> layers){
         Path canonicalDir=com.minion.core.tools.PathIdentity.canonicalOrNormalized(dir);
         InstructionLoader.Layer found=null;

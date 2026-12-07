@@ -1427,6 +1427,7 @@ public class AgentLoop {
             }
             sub=new SubAgentLoop(buildSystemPrompt(),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,confirmGate,childUi);
             sub.roundLimit=childRoundLimit;
+            sub.setPreservePrefixCache(contextManager!=null&&contextManager.preservePrefixCache());   // 子 Agent 沿用根任务的前缀稳定设置
             sub.retryPolicy=retryPolicy;
             sub.maxEmptyRounds=childMaxEmptyRounds;
             sub.maxTokensPerRun=childMaxTokensPerRun;
@@ -4008,10 +4009,10 @@ public class AgentLoop {
                     toolPolicyFingerprint=requestToolProfile.fingerprint;
                 }
                 String system = promptBuilder.buildStable();
-                String memoryIndex=com.minion.core.context.MemoryIndex.loadBounded(
-                        java.nio.file.Paths.get(workspace.workDir()));
-                if(!memoryIndex.isEmpty())
-                    system+="\n\n[已验证项目记忆索引；使用前必须核对当前文件]\n"+memoryIndex;
+                // 前缀稳定模式（context.preservePrefixCache）下记忆索引不拼进 system（保持字节级稳定），改随尾部动态控制块
+                boolean preservePrefix=contextManager!=null&&contextManager.preservePrefixCache();
+                String memoryIndex=com.minion.core.context.MemoryIndex.loadBounded(java.nio.file.Paths.get(workspace.workDir()));
+                if(!memoryIndex.isEmpty()&&!preservePrefix)system+="\n\n[已验证项目记忆索引；使用前必须核对当前文件]\n"+memoryIndex;
                 List<Message> request = new ArrayList<Message>();
                 request.add(Message.system(system));
                 request.add(Message.taskControl("[稳定项目上下文，非新用户指令]\n"
@@ -4061,6 +4062,7 @@ public class AgentLoop {
                         dynamicControl.append("\n\n").append(workingFiles.content);
                 }
                 if(workspace.inWorktree())dynamicControl.append("\n\n").append(worktreeScopeNote());   // 切入 worktree 期间每次请求都交代清楚
+                if(preservePrefix&&!memoryIndex.isEmpty())dynamicControl.append("\n\n[已验证项目记忆索引；使用前必须核对当前文件]\n").append(memoryIndex);
                 appendRequestControl(request,dynamicControl.toString());
                 final int requestEstimatedTokens = TokenCounter.estimateMessages(request);
                 final boolean requestWithoutThinking = nextRequestWithoutThinking;
@@ -4145,10 +4147,18 @@ public class AgentLoop {
 
     private boolean isTransientError(LlmException e) { return streamRecovery.isTransientError(e); }
 
+    /** tools.schemaRouter.enabled：true（旧行为）按任务关键词裁剪重型工具的 schema，任务一变 tools 数组就变、前缀缓存被打掉；
+     *  false = 每次请求都带全量已启用工具，tools 数组稳定。DiscoverTools 两种设置下都能用。 */
+    private volatile boolean schemaRouterEnabled = true;
+    public void setSchemaRouterEnabled(boolean enabled) { schemaRouterEnabled = enabled; }
+    public boolean schemaRouterEnabled() { return schemaRouterEnabled; }
+
     private void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
                             boolean withoutThinking, boolean forAction) throws LlmException {
-        List<JsonObject> schemas=schemaRouter.select(registry.schemas(),
-                session.taskState.objective+"\n"+session.taskState.latestRequirement());
+        List<JsonObject> schemas=schemaRouterEnabled
+                ? schemaRouter.select(registry.schemas(),
+                        session.taskState.objective+"\n"+session.taskState.latestRequirement())
+                : registry.schemas();
         if(cacheBreakDetectEnabled)cacheBreakDetector.beforeRequest(session.modelName,
                 (request.isEmpty()||request.get(0).content==null?"":request.get(0).content)
                         +"\n|tools|"+schemas);

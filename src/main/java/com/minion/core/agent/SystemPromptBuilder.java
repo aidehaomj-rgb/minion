@@ -224,8 +224,9 @@ public class SystemPromptBuilder {
         try {
             Path p = Paths.get(path);
             if (Files.exists(p) && Files.isRegularFile(p)) {
-                byte[] bytes = Files.readAllBytes(p);
-                return new String(bytes, StandardCharsets.UTF_8);
+                // 每轮请求都会走到这里：按 (mtime, 大小) 缓存，project.md 没改过就不再读盘
+                return com.minion.core.tools.CachedTextFile.read(p,
+                        bytes -> new String(bytes, StandardCharsets.UTF_8));
             }
         } catch (IOException e) {
             System.err.println("[minion] 读取 project.md 失败: " + e.getMessage());

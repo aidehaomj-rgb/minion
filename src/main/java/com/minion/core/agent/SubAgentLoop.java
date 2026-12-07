@@ -214,8 +214,15 @@ public class SubAgentLoop {
     StopGate.Decision lastStopDecision() { return stopDecision; }
     public String recordPath() { return transcript == null ? "(未配置)" : transcript.toString(); }
     public void setRecordPath(java.nio.file.Path path) { transcript = path.toAbsolutePath().normalize(); transcriptLog=null; }
+    /** 沿用根任务的 context.preservePrefixCache；setContextWindow 新建上下文管理器时带过去 */
+    private boolean preservePrefixCache;
+    public void setPreservePrefixCache(boolean enabled) {
+        preservePrefixCache = enabled;
+        if (context != null) context.setPreservePrefixCache(enabled);
+    }
     public void setContextWindow(int max, double threshold) {
         context = new com.minion.core.context.ContextManager(max, threshold, 12, llm, 0);
+        context.setPreservePrefixCache(preservePrefixCache);
         context.setTaskScope(childId==null?stopScope:childId, 1, assignment, assignment);
     }
     public void setContextWindow(int max, double threshold, int outputReserveTokens) {

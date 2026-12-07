@@ -203,6 +203,107 @@ public class DeepSeekClientTest {
     }
 
     @Test
+    public void qwen_auto_allowsParallelToolCallsWhenOutputBudgetIsSufficient() throws Exception {
+        server.enqueue(new MockResponse().setBody("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+        DeepSeekClient client = new DeepSeekClient(server.url("/").toString(),
+                "sk-test", "qwen", true, "xhigh", "qwen", 8192);
+        client.streamChat(Collections.singletonList(Message.user("列出文件")), oneTool(), new StreamHandler() {
+            @Override public void onFinish(String reason, Usage usage, List<ToolCall> calls) { }
+        });
+        JsonObject body = JsonParser.parseString(server.takeRequest().getBody().readUtf8()).getAsJsonObject();
+        assertTrue(body.has("tools"));
+        assertFalse("输出预算充足时不应强制单调用: " + body.get("parallel_tool_calls"),
+                body.has("parallel_tool_calls"));
+        client.close();
+    }
+
+    @Test
+    public void qwen_auto_forcesSingleToolCallWhenOutputBudgetIsSmall() throws Exception {
+        JsonObject body = qwenRequest("auto", 2048, false, false);
+        assertFalse(body.get("parallel_tool_calls").getAsBoolean());
+    }
+
+    @Test
+    public void qwen_false_keepsLegacySingleToolCall() throws Exception {
+        JsonObject body = qwenRequest("false", 16384, false, false);
+        assertFalse(body.get("parallel_tool_calls").getAsBoolean());
+    }
+
+    @Test
+    public void qwen_true_onlyForcesSingleToolCallOnActionRecovery() throws Exception {
+        assertFalse("true：普通请求不强制", qwenRequest("true", 2048, false, false).has("parallel_tool_calls"));
+        assertFalse("true：关思考的恢复请求也不强制", qwenRequest("true", 2048, true, false).has("parallel_tool_calls"));
+        JsonObject action = qwenRequest("true", 2048, true, true);
+        assertFalse("true：动作恢复轮收回", action.get("parallel_tool_calls").getAsBoolean());
+        assertEquals("required", action.get("tool_choice").getAsString());
+    }
+
+    @Test
+    public void qwen_auto_recoveryTurnsStaySingleToolCall() throws Exception {
+        assertFalse("auto：关思考的恢复请求只允许一个", qwenRequest("auto", 16384, true, false).get("parallel_tool_calls").getAsBoolean());
+        JsonObject action = qwenRequest("auto", 16384, true, true);
+        assertFalse("auto：动作恢复轮只允许一个", action.get("parallel_tool_calls").getAsBoolean());
+    }
+
+    @Test
+    public void qwenParallelDefault_appliesToNewInstancesAndIgnoresTypos() throws Exception {
+        DeepSeekClient.setQwenParallelToolCallsDefault("false");
+        try {
+            JsonObject body = qwenRequest(null, 16384, false, false);
+            assertFalse(body.get("parallel_tool_calls").getAsBoolean());
+            DeepSeekClient.setQwenParallelToolCallsDefault("yes-please");
+            assertFalse("写错按 auto", qwenRequest(null, 16384, false, false).has("parallel_tool_calls"));
+        } finally {
+            DeepSeekClient.setQwenParallelToolCallsDefault("auto");
+        }
+    }
+
+    @Test
+    public void nonQwenProviders_neverSendParallelToolCalls() throws Exception {
+        server.enqueue(new MockResponse().setBody("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+        DeepSeekClient client = new DeepSeekClient(server.url("/").toString(),
+                "sk-test", "deepseek-v4", true, "max", "deepseek", 8192);
+        client.streamChat(Collections.singletonList(Message.user("hi")), oneTool(), new StreamHandler() {
+            @Override public void onFinish(String reason, Usage usage, List<ToolCall> calls) { }
+        });
+        JsonObject body = JsonParser.parseString(server.takeRequest().getBody().readUtf8()).getAsJsonObject();
+        assertFalse(body.has("parallel_tool_calls"));
+        client.close();
+    }
+
+    /** 起一个 Qwen 请求并返回请求体；mode 为 null 表示沿用出厂值 */
+    private JsonObject qwenRequest(String mode, int maxOutputTokens,
+                                   boolean withoutThinking, boolean forAction) throws Exception {
+        server.enqueue(new MockResponse().setBody("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+        DeepSeekClient client = new DeepSeekClient(server.url("/").toString(),
+                "sk-test", "qwen", true, "xhigh", "qwen", maxOutputTokens);
+        if (mode != null) client.setQwenParallelToolCalls(mode);
+        StreamHandler handler = new StreamHandler() {
+            @Override public void onFinish(String reason, Usage usage, List<ToolCall> calls) { }
+        };
+        List<JsonObject> tools = forAction ? oneTool() : withoutThinking ? null : oneTool();
+        if (forAction) client.streamChatForAction(Collections.singletonList(Message.user("执行")), tools, handler);
+        else if (withoutThinking) client.streamChatWithoutThinking(Collections.singletonList(Message.user("继续")), tools, handler);
+        else client.streamChat(Collections.singletonList(Message.user("列出文件")), tools, handler);
+        JsonObject body = JsonParser.parseString(server.takeRequest().getBody().readUtf8()).getAsJsonObject();
+        client.close();
+        return body;
+    }
+
+    private static List<JsonObject> oneTool() {
+        JsonObject fn = new JsonObject();
+        fn.addProperty("name", "Read");
+        fn.addProperty("description", "read a file");
+        fn.add("parameters", new JsonObject());
+        JsonObject tool = new JsonObject();
+        tool.addProperty("type", "function");
+        tool.add("function", fn);
+        List<JsonObject> out = new ArrayList<JsonObject>();
+        out.add(tool);
+        return out;
+    }
+
+    @Test
     public void streamChat_parsesToolCallDeltas() throws Exception {
         String sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"Read\",\"arguments\":\"\"}}]}}]}\n\n"
                 + "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n"
@@ -511,7 +612,8 @@ public class DeepSeekClientTest {
         JsonObject json = JsonParser.parseString(req.getBody().readUtf8()).getAsJsonObject();
         assertTrue(json.get("enable_thinking").getAsBoolean());
         assertTrue(json.getAsJsonObject("chat_template_kwargs").get("enable_thinking").getAsBoolean());
-        assertFalse(json.get("parallel_tool_calls").getAsBoolean());
+        assertFalse("普通请求（非恢复轮）在 auto 下不再强制单调用: " + json.get("parallel_tool_calls"),
+                json.has("parallel_tool_calls"));
         assertFalse(json.has("thinking"));
         assertEquals("max", json.get("reasoning_effort").getAsString());
         assertTrue(json.getAsJsonObject("stream_options").get("include_usage").getAsBoolean());
@@ -532,7 +634,7 @@ public class DeepSeekClientTest {
         JsonObject json = JsonParser.parseString(req.getBody().readUtf8()).getAsJsonObject();
         assertFalse(json.get("enable_thinking").getAsBoolean());
         assertFalse(json.getAsJsonObject("chat_template_kwargs").get("enable_thinking").getAsBoolean());
-        assertFalse(json.get("parallel_tool_calls").getAsBoolean());
+        assertFalse("普通请求（非恢复轮）在 auto 下不再强制单调用", json.has("parallel_tool_calls"));
         assertTrue(json.getAsJsonObject("stream_options").get("include_usage").getAsBoolean());
     }
 

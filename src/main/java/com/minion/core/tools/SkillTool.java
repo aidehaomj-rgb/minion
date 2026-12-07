@@ -174,6 +174,7 @@ public class SkillTool implements Tool {
                         public void onWarning(String s) { }
                         public void onError(String s) { }
                     });
+            fork.setPreservePrefixCache(loop.contextManager() != null && loop.contextManager().preservePrefixCache());
             String result = fork.run();
             return ToolResult.success("[技能 " + skill.name + " fork 子代理执行结果]\n"
                     + (result == null || result.trim().isEmpty() ? "（无文本输出）" : result));

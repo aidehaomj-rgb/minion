@@ -126,4 +126,22 @@ public class SystemPromptBuilderTest {
         assertTrue(p.contains("不要逐个派发逐个等"));
         assertTrue(p.contains("assignments 数组一次登记、依赖就绪即并行"));
     }
+
+    /** 2026-12-07 W1：project.md 每轮请求都会重读。没改过走缓存；改过（大小或 mtime 变化）下一次读就是新内容 */
+    @Test
+    public void loadProjectMd_isCachedWhileUnchangedAndReloadedOnceEdited() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("mdcache");
+        java.nio.file.Path md = dir.resolve("project.md");
+        java.nio.file.Files.write(md, "缓存前".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        java.nio.file.Files.setLastModifiedTime(md,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 60_000));
+        com.minion.core.tools.CachedTextFile.clear();
+        assertEquals("缓存前", SystemPromptBuilder.loadProjectMd(md.toString()));
+        assertEquals("稳定文件应当进了缓存", 1, com.minion.core.tools.CachedTextFile.cachedEntries());
+        assertEquals("缓存前", SystemPromptBuilder.loadProjectMd(md.toString()));
+        java.nio.file.Files.write(md, "缓存后（改长了）".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        java.nio.file.Files.setLastModifiedTime(md,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 30_000));
+        assertEquals("缓存后（改长了）", SystemPromptBuilder.loadProjectMd(md.toString()));
+    }
 }

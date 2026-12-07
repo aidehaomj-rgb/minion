@@ -57,6 +57,13 @@ public class DeepSeekClient implements LlmClient {
     private volatile boolean closed;
     /** 仅实例内记忆网关能力；不修改用户模型配置。 */
     private volatile boolean requiredToolChoiceUnsupported;
+    private static final String QWEN_PARALLEL_AUTO = "auto";
+    /** llm.qwen.parallelToolCalls 的新实例出厂值（auto）；装配处按配置设置，子 Agent / 团队成员等各处新建的客户端一并生效 */
+    private static volatile String qwenParallelToolCallsDefault = QWEN_PARALLEL_AUTO;
+    /** auto 模式下，单次输出预算达到这个数才放开并行：额度有限时并行调用会把多个 JSON 一起截断 */
+    static final int QWEN_PARALLEL_MIN_OUTPUT_TOKENS = 4096;
+    /** 本实例的 llm.qwen.parallelToolCalls：auto | true | false */
+    private volatile String qwenParallelToolCalls = qwenParallelToolCallsDefault;
     private final Map<Thread,okhttp3.Call> stopReviews=new ConcurrentHashMap<Thread,okhttp3.Call>();
     private static final int STOP_REVIEW_MAX_OUTPUT_TOKENS=1024;
     private static final int STOP_REVIEW_MAX_BODY_BYTES=65536;
@@ -97,6 +104,30 @@ public class DeepSeekClient implements LlmClient {
         this.maxOutputTokens = Math.max(256, Math.min(maxOutputTokens <= 0 ? 8192 : maxOutputTokens, 65536));
         this.gatewaySessionId = sessionId == null ? "" : sessionId.trim();
         // HTTP/SSL initialization is deferred until the first request.
+    }
+
+    /** 装配处按配置设置新实例的出厂值（llm.qwen.parallelToolCalls：auto / true / false；写错按 auto） */
+    public static void setQwenParallelToolCallsDefault(String mode) {
+        qwenParallelToolCallsDefault = normalizeQwenParallel(mode);
+    }
+
+    /** 只改本实例（单测或显式指定某个客户端时用） */
+    public void setQwenParallelToolCalls(String mode) {
+        qwenParallelToolCalls = normalizeQwenParallel(mode);
+    }
+
+    private static String normalizeQwenParallel(String mode) {
+        if ("true".equalsIgnoreCase(mode) || "false".equalsIgnoreCase(mode))
+            return mode.toLowerCase(java.util.Locale.ROOT);
+        return QWEN_PARALLEL_AUTO;
+    }
+
+    /** Qwen 这一轮是否只允许一个工具调用。恢复轮（关思考的请求，或带 requireAction 的动作恢复）始终只允许一个 */
+    private boolean qwenSingleToolCall(boolean disableThinking, boolean requireAction) {
+        String mode = qwenParallelToolCalls;
+        if ("false".equals(mode)) return true;
+        if (requireAction) return true;
+        return "auto".equals(mode) && (disableThinking || maxOutputTokens < QWEN_PARALLEL_MIN_OUTPUT_TOKENS);
     }
 
     /** 把接口地址补全成 chat/completions 端点。OpenAI 兼容的服务在文档里大多按“基础地址”写
@@ -235,8 +266,10 @@ public class DeepSeekClient implements LlmClient {
             JsonObject templateArgs = new JsonObject();
             templateArgs.addProperty("enable_thinking", thinking && !disableThinking);
             body.add("chat_template_kwargs", templateArgs);
-            // 工具参数输出额度有限时，并行调用会把多个 JSON 一起截断；每轮只允许一个。
-            body.addProperty("parallel_tool_calls", false);
+            // 工具参数输出额度有限时，并行调用会把多个 JSON 一起截断。llm.qwen.parallelToolCalls：
+            // false 保持每轮只允许一个；true 只在动作恢复轮收回；auto（默认）在输出预算充足且不是恢复轮时放开
+            if (qwenSingleToolCall(disableThinking, requireAction))
+                body.addProperty("parallel_tool_calls", false);
             JsonObject so = new JsonObject();
             so.addProperty("include_usage", true);
             body.add("stream_options", so);

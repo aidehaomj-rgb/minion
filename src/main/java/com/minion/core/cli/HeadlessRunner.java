@@ -46,6 +46,8 @@ public final class HeadlessRunner {
         Config config = Config.load(jarDir);
         // --config key=value：只覆盖本次进程，不写文件（冒烟 / 评测给单个用例换输出上限、上下文窗口）
         com.minion.core.config.ConfigOverrides.apply(config, args.configOverrides);
+        // 模型客户端的出厂值按配置统一设置（与界面 SessionManager 同一口径）
+        com.minion.core.llm.DeepSeekClient.setQwenParallelToolCallsDefault(config.qwenParallelToolCalls());
         Path workDir = args.sessionDir != null ? Paths.get(args.sessionDir)
                 : Paths.get(System.getProperty("user.dir"));
         Workspace workspace = new Workspace(workDir.toString());
@@ -122,7 +124,10 @@ public final class HeadlessRunner {
         int contextWindow=Math.max(8192,modelConfig.maxContextTokens);
         double compressThreshold=modelConfig.compressThreshold;
         ContextManager context=new ContextManager(contextWindow,compressThreshold,50,llm,0);
+        // 2026-12-07 内网模型提速：与界面同一口径——历史不被原地改写、tools 数组稳定（子 Agent 沿用根任务的设置）
+        context.setPreservePrefixCache(config.preservePrefixCache());
         AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate, ui, context, workspace, session);
+        loop.setSchemaRouterEnabled(config.toolsSchemaRouterEnabled());
         com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());
         loop.setSessionStore(sessionStore);
         loop.setMessageCheckpointTracking(config.checkpointMessageLevel());

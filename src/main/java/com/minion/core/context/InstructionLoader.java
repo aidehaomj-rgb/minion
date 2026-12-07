@@ -167,7 +167,9 @@ public final class InstructionLoader {
     /** 规则文件多半是用记事本写的：ANSI（GBK）保存的 MINION.md 若严格按 UTF-8 解码会整篇变成替换字符，
      *  再随每轮请求发给模型。UTF-8 严格优先、失败降级 GBK（与 Read 工具同一套口径） */
     private static String readText(Path file) throws IOException {
-        return com.minion.core.tools.TextFiles.decode(Files.readAllBytes(file)).text;
+        // 每轮请求都会重新加载指令：按 (mtime, 大小) 缓存，文件没改过就不再读盘解码
+        return com.minion.core.tools.CachedTextFile.read(file,
+                bytes -> com.minion.core.tools.TextFiles.decode(bytes).text);
     }
 
     /**

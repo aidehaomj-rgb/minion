@@ -255,6 +255,15 @@ public class Config {
     /** v2.4 §5.2 autocompact 公式制阈值（默认 false=沿用 150K 现状） */
     public boolean autocompactFormula() { return Boolean.parseBoolean(get("autocompact.formula", "false")); }
 
+    /** Qwen 并行工具调用（2026-12-07）：auto（单次输出预算 ≥4096 且不是恢复轮时放开）/ true / false（每轮只允许一个，即此前行为） */
+    public String qwenParallelToolCalls() { return get("llm.qwen.parallelToolCalls", "auto"); }
+
+    /** 保持请求前缀稳定（2026-12-07）：发出去的历史不再被原地改写，只靠正式压缩收敛；不发任何私有缓存头 */
+    public boolean preservePrefixCache() { return Boolean.parseBoolean(get("context.preservePrefixCache", "true")); }
+
+    /** 是否按任务关键词动态裁剪重型工具的 schema（2026-12-07）；关掉则每次请求都带全量已启用工具，tools 数组稳定 */
+    public boolean toolsSchemaRouterEnabled() { return Boolean.parseBoolean(get("tools.schemaRouter.enabled", "false")); }
+
     /** v2.4 §5.3 压缩后文件重读（默认 true；无读状态时零影响） */
     public boolean compactRestoreEnabled() { return Boolean.parseBoolean(get("compact.restore.enabled", "true")); }
 
