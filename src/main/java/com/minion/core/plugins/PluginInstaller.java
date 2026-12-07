@@ -77,6 +77,8 @@ public final class PluginInstaller {
     private Charset archiveFallbackCharset = Charset.defaultCharset();
     /** 最近一次装成功的插件名（离线包导入后调用方据此重载、请求批准） */
     private String lastInstalled;
+    /** 已解析插件树的锁文件：<jarDir>/.minion/plugins/plugins-lock.json */
+    private final PluginLock lock;
 
     /** 离线包导入进缓存时登记的来源名 */
     static final String ARCHIVE_MARKET = "zip";
@@ -96,11 +98,14 @@ public final class PluginInstaller {
         this.market = market;
         this.trustedKeysDir = jarDir.resolve(".minion").resolve("trusted-keys");
         this.requireSignature = requireSignature;
+        this.lock = new PluginLock(plugins);
     }
 
     public Path cacheRoot() { return cacheRoot; }
     public Path trustedKeysDir() { return trustedKeysDir; }
     public boolean requireSignature() { return requireSignature; }
+    /** 锁文件路径（plugins-lock.json） */
+    public Path lockFile() { return lock.file(); }
 
     /** 最近一次装成功的插件名（离线包导入时命令里给的是文件路径，调用方从这里拿插件名）；没装过 = null */
     public String lastInstalled() { return lastInstalled; }
@@ -154,6 +159,8 @@ public final class PluginInstaller {
 
     private Health inspect(Installed installed) {
         List<String> issues = new ArrayList<String>();
+        List<Installed> installedNow = installed();
+        Map<String, PluginLock.Entry> locked = lock.read();
         try {
             Path root = installed.cacheDir.toAbsolutePath().normalize();
             if (!root.startsWith(cacheRoot.toAbsolutePath().normalize()))
@@ -165,18 +172,32 @@ public final class PluginInstaller {
                 if (!installed.name.equals(manifest.name)) issues.add("manifest 名称与安装记录不一致");
                 if (!installed.version.equals(manifest.version)) issues.add("manifest 版本与安装记录不一致");
                 issues.addAll(PluginPackageVerifier.verify(manifest, trustedKeysDir, requireSignature));
+                // 依赖只看已安装的：装的时候已经解析过、装进了缓存，原市场源还在不在都不影响（2026-12-07 W8）
                 for (Map.Entry<String, String> dependency : manifest.dependencies.entrySet()) {
-                    PluginManifest found = market.find(dependency.getKey());
-                    if (found == null) issues.add("本地市场缺少依赖 " + dependency.getKey());
-                    else if (!PluginVersion.satisfies(found.version, dependency.getValue()))
+                    Installed dep = named(installedNow, dependency.getKey());
+                    if (dep == null)
+                        issues.add("依赖 " + dependency.getKey() + " 未安装（/plugin install " + installed.name
+                                + " 会按本地市场自动安装依赖）");
+                    else if (!PluginVersion.satisfies(dep.version, dependency.getValue()))
                         issues.add("依赖 " + dependency.getKey() + " "
-                                + PluginVersion.describeError(found.version, dependency.getValue()));
+                                + PluginVersion.describeError(dep.version, dependency.getValue()));
+                    else if (!dep.enabled)
+                        issues.add("依赖 " + dependency.getKey() + " 已停用（/plugin enable " + dependency.getKey() + "）");
                 }
+                PluginLock.Entry entry = locked.get(installed.name);
+                if (entry != null && installed.version.equals(entry.version) && !entry.sha256.isEmpty()
+                        && !entry.sha256.equals(PluginLock.packageSha256(root)))
+                    issues.add("包内容与 plugins-lock.json 记录的摘要不一致（安装之后被改过；要用改过的内容请重新安装）");
             }
         } catch (Exception e) {
             issues.add("manifest 或缓存不可读: " + e.getMessage());
         }
         return new Health(installed.name, installed.version, installed.enabled, issues);
+    }
+
+    private static Installed named(List<Installed> installed, String name) {
+        for (Installed i : installed) if (i.name.equals(name)) return i;
+        return null;
     }
 
     public java.util.Set<String> enabledNames() {
@@ -204,53 +225,220 @@ public final class PluginInstaller {
 
     private Path enabledFile() { return installedFile.getParent().resolve("settings.json"); }
 
+    /**
+     * 从本地市场安装（2026-12-07 W8 起连同传递依赖一起）：缺的依赖按「被依赖的在前」的顺序自动装，
+     * 循环依赖、版本冲突、缺依赖在动任何文件之前报清楚；任何一步失败，这一步之前的全部撤销。
+     */
     public synchronized String install(String pluginName) {
         PluginManifest found = market.find(pluginName);
         if (found == null) return "未在本地市场找到插件: " + pluginName;
         if (!safeSegment(found.name) || !safeSegment(found.version) || !PluginVersion.valid(found.version))
             return "安装失败：插件名或版本无效（名称须为安全目录段，版本须为语义化版本）；已保留原版本";
-        String dependencyProblem = dependencyProblem(found);
-        if (dependencyProblem != null) return dependencyProblem;
+        PluginDependencies.Plan plan;
         try {
-            PluginPackageVerifier.requireValid(found, trustedKeysDir, requireSignature);
-        } catch (Exception e) {
-            return "安装失败（源包校验）: " + e.getMessage() + "；已保留原版本";
+            plan = resolve(found);
+            // 动文件之前先把每个要装的源包都校验一遍
+            for (PluginManifest source : plan.order)
+                PluginPackageVerifier.requireValid(source, trustedKeysDir, requireSignature);
+        } catch (IOException e) {
+            return "安装失败：" + e.getMessage() + "；已保留原版本";
         }
+        List<Source> sources = new ArrayList<Source>();
+        for (PluginManifest source : plan.order) sources.add(new Source(source, null, marketNameOf(source)));
+        return installPlan(sources, "", plan);
+    }
 
-        Path parent = cacheRoot.resolve(marketNameOf(found)).resolve(found.name);
-        Path staging = parent.resolve(".installing-" + UUID.randomUUID().toString());
+    /** 解析一个插件的传递依赖（只看已安装的与本地市场里的）；依赖的插件名 / 版本不合规也在这里报 */
+    private PluginDependencies.Plan resolve(PluginManifest root) throws IOException {
+        PluginDependencies.Plan plan = PluginDependencies.resolve(root, sources());
+        for (PluginManifest source : plan.order)
+            if (!safeSegment(source.name) || !safeSegment(source.version) || !PluginVersion.valid(source.version))
+                throw new IOException("依赖 " + source.name + " 的插件名或版本无效（名称须为安全目录段，版本须为语义化版本）");
+        return plan;
+    }
+
+    /** 依赖解析怎么看「已安装的」与「本地市场里的」 */
+    private PluginDependencies.Sources sources() {
+        final List<Installed> installedNow = installed();
+        return new PluginDependencies.Sources() {
+            @Override public String installedVersion(String name) {
+                Installed found = named(installedNow, name);
+                return found == null ? null : found.version;
+            }
+
+            @Override public PluginManifest installedManifest(String name) throws IOException {
+                Installed found = named(installedNow, name);
+                if (found == null) return null;
+                try {
+                    return PluginManifest.load(found.cacheDir);
+                } catch (Exception broken) {
+                    throw new IOException("依赖 " + name + " 的已安装版本读不出来（" + broken.getMessage()
+                            + "）：先 /plugin health " + name + " 查看，或重装它");
+                }
+            }
+
+            @Override public PluginManifest marketManifest(String name) { return market.find(name); }
+
+            @Override public List<PluginManifest> allInstalled() {
+                List<PluginManifest> out = new ArrayList<PluginManifest>();
+                for (Installed i : installedNow)
+                    try { out.add(PluginManifest.load(i.cacheDir)); } catch (Exception ignored) { }
+                return out;
+            }
+        };
+    }
+
+    /** 事务里要装的一个插件：来源清单 + 市场名；离线包的直接给已经解好、校验过的目录 */
+    private static final class Source {
+        final PluginManifest manifest;
+        final Path staged;
+        final String market;
+        Source(PluginManifest manifest, Path staged, String market) {
+            this.manifest = manifest;
+            this.staged = staged;
+            this.market = market;
+        }
+    }
+
+    /** 事务里落位的每一步：失败时按相反顺序撤销，全部成功才删备份 */
+    private static final class Step {
+        final Path target;
+        /** 原来就有这个版本目录时，它被挪到了这里；null = 原来没有 */
+        final Path backup;
+        Step(Path target, Path backup) { this.target = target; this.backup = backup; }
+
+        void commit() throws IOException { if (backup != null) deleteRecursively(backup); }
+
+        void undo() {
+            try { deleteRecursively(target); } catch (Exception ignored) { }
+            if (backup == null) return;
+            try {
+                if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS) && !Files.exists(target, LinkOption.NOFOLLOW_LINKS))
+                    Files.move(backup, target);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * 按解析好的顺序把一组插件装上（被依赖的在前，最后一个是要装的那个）。任何一步失败：这一步之前的
+     * 全部撤销，安装记录与启用状态恢复到事务开始之前；全部成功才删备份、重写锁文件。
+     *
+     * @param note   写在「已安装 X@V（」后面的那一段（离线包的来源、验签、清单）
+     * @param plan   依赖解析结果（自动装了哪些依赖、哪些依赖原先是停用的）；单装一个传 null
+     */
+    private String installPlan(List<Source> sources, String note, PluginDependencies.Plan plan) {
+        byte[] metadataBefore = snapshot(installedFile), enabledBefore = snapshot(enabledFile());
+        List<Step> steps = new ArrayList<Step>();
+        List<Path> cleanups = new ArrayList<Path>();
+        Source root = sources.get(sources.size() - 1);
         try {
-            copyRecursively(found.dir, staging);
-            PluginManifest cached = PluginManifest.load(staging);
-            if (!found.name.equals(cached.name) || !found.version.equals(cached.version))
-                throw new IOException("复制后的 manifest 名称或版本发生变化");
-            PluginPackageVerifier.requireValid(cached, trustedKeysDir, requireSignature);
-            return publish(cached, staging, marketNameOf(found), "");
+            for (Source source : sources) {
+                Path staging = source.staged;
+                if (staging == null) {
+                    Path parent = cacheRoot.resolve(source.market).resolve(source.manifest.name);
+                    staging = parent.resolve(".installing-" + UUID.randomUUID().toString());
+                    cleanups.add(staging);
+                    copyRecursively(source.manifest.dir, staging);
+                }
+                PluginManifest cached = PluginManifest.load(staging);
+                if (!source.manifest.name.equals(cached.name) || !source.manifest.version.equals(cached.version))
+                    throw new IOException("复制后的 manifest 名称或版本发生变化");
+                PluginPackageVerifier.requireValid(cached, trustedKeysDir, requireSignature);
+                Step step = place(cached, staging, source.market);
+                steps.add(step);
+                saveMetadata(cached.name, cached.version, step.target, source.market);
+            }
+            List<String> notes = new ArrayList<String>();
+            for (Source source : sources)
+                if (!enabledNames().contains(source.manifest.name)) {
+                    String enabled = setEnabled(source.manifest.name, true);
+                    if (!enabled.startsWith("已启用")) notes.add(enabled);
+                }
+            // 依赖已安装、版本也对，只是被停用过：这次要用它，启用并说明
+            if (plan != null)
+                for (String name : plan.reused)
+                    if (!enabledNames().contains(name)) {
+                        setEnabled(name, true);
+                        notes.add("已启用原先停用的依赖 " + name);
+                    }
+            for (Step step : steps) step.commit();
+            writeLock();
+            lastInstalled = root.manifest.name;
+            Health health = health(root.manifest.name);
+            StringBuilder out = new StringBuilder("已安装 ").append(root.manifest.name).append('@')
+                    .append(root.manifest.version).append("（").append(note).append("缓存隔离目录 ")
+                    .append(cacheRoot.resolve(root.market).resolve(root.manifest.name).resolve(root.manifest.version))
+                    .append("；").append(health.healthy() ? "健康检查通过" : health.text());
+            if (plan != null && !plan.dependencyLabels().isEmpty())
+                out.append("；自动安装了依赖 ").append(String.join("、", plan.dependencyLabels()));
+            for (String extra : notes) out.append("；").append(extra);
+            return out.append("）").toString();
         } catch (Exception e) {
-            return "安装失败: " + e.getMessage() + "；已保留原版本";
+            for (int i = steps.size() - 1; i >= 0; i--) steps.get(i).undo();
+            restore(installedFile, metadataBefore);
+            restore(enabledFile(), enabledBefore);
+            return "安装失败: " + (e.getMessage() == null ? e.toString() : e.getMessage()) + "；已保留原版本";
         } finally {
-            try { if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(staging); } catch (Exception ignored) { }
+            for (Path path : cleanups)
+                try { if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(path); } catch (Exception ignored) { }
         }
     }
 
-    /** 这个插件的依赖现在满足不了时返回一句失败说明（调用方原样返回），满足返回 null */
-    private String dependencyProblem(PluginManifest plugin) {
-        for (Map.Entry<String, String> dependency : plugin.dependencies.entrySet()) {
-            String name = dependency.getKey(), constraint = dependency.getValue();
-            PluginManifest dep = market.find(name);
-            String version = dep == null ? installedVersion(name) : dep.version;
-            if (version == null)
-                return "安装失败：缺少依赖 " + name + "（本地市场无此插件，禁止联网解析）；已保留原版本";
-            if (!PluginVersion.satisfies(version, constraint))
-                return "安装失败：依赖 " + name + " " + PluginVersion.describeError(version, constraint) + "；已保留原版本";
+    /** 把校验过的暂存目录换成正式版本目录：原来就有这个版本时先挪到备份（事务成功后才删）；搬不进去就地恢复 */
+    private Step place(PluginManifest cached, Path staging, String marketName) throws IOException {
+        Path parent = cacheRoot.resolve(marketName).resolve(cached.name);
+        Path target = parent.resolve(cached.version);
+        Files.createDirectories(parent);
+        Path backup = null;
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+            backup = parent.resolve(".backup-" + UUID.randomUUID().toString());
+            Files.move(target, backup);
         }
-        return null;
+        try {
+            Files.move(staging, target);
+        } catch (IOException moveFailed) {
+            if (backup != null)
+                try { Files.move(backup, target); } catch (IOException restoreFailed) { moveFailed.addSuppressed(restoreFailed); }
+            throw moveFailed;
+        }
+        return new Step(target, backup);
     }
 
-    /** 已安装的某个插件的版本号（未安装 = null） */
-    private String installedVersion(String pluginName) {
-        for (Installed i : installed()) if (i.name.equals(pluginName)) return i.version;
-        return null;
+    /** 文件的当前内容（不存在 = null），事务失败时原样写回 */
+    private static byte[] snapshot(Path file) {
+        try { return Files.isRegularFile(file) ? Files.readAllBytes(file) : null; } catch (IOException unreadable) { return null; }
+    }
+
+    private static void restore(Path file, byte[] content) {
+        try {
+            if (content == null) Files.deleteIfExists(file);
+            else writeAtomically(file, content);
+        } catch (Exception ignored) { }
+    }
+
+    /** 按当前的安装记录重写锁文件：版本、来源、包级摘要、对各依赖的版本约束 */
+    private void writeLock() throws IOException {
+        List<PluginLock.Entry> entries = new ArrayList<PluginLock.Entry>();
+        for (Installed i : installed()) {
+            String sha256 = "";
+            Map<String, String> requires = java.util.Collections.<String, String>emptyMap();
+            try {
+                requires = PluginManifest.load(i.cacheDir).dependencies;
+                sha256 = PluginLock.packageSha256(i.cacheDir);
+            } catch (Exception unreadable) { }
+            entries.add(new PluginLock.Entry(i.name, i.version, i.market, sha256, requires));
+        }
+        lock.write(entries);
+    }
+
+    /** 锁文件写不进去不算安装失败：返回一句提醒（空串 = 正常） */
+    private String refreshLock() {
+        try {
+            writeLock();
+            return "";
+        } catch (IOException e) {
+            return "（plugins-lock.json 没能更新: " + e.getMessage() + "）";
+        }
     }
 
     /**
@@ -276,14 +464,19 @@ public final class PluginInstaller {
             if (!safeSegment(manifest.name) || !safeSegment(manifest.version) || !PluginVersion.valid(manifest.version))
                 throw new IOException("插件名或版本无效（名称须为安全目录段，版本须为语义化版本）");
             PluginPackageVerifier.requireValid(manifest, trustedKeysDir, requireSignature);
-            String dependencyProblem = dependencyProblem(manifest);
-            if (dependencyProblem != null) return dependencyProblem;
+            PluginDependencies.Plan plan = resolve(manifest);
             PluginSignature.Status signature = PluginSignature.verify(root, trustedKeysDir);
             String note = "离线包 " + zip + "；" + extracted.files + " 个文件；验签: "
                     + (signature.verified() ? "通过（" + signature.detail + "）" : signature.detail)
                     + (manifest.integrity.isEmpty() ? "；未提供 integrity 清单"
                             : "；integrity 清单 " + manifest.integrity.size() + " 项全部核对通过") + "；";
-            return publish(manifest, root, ARCHIVE_MARKET, note);
+            List<Source> sources = new ArrayList<Source>();
+            for (PluginManifest source : plan.order)
+                sources.add(source == manifest ? new Source(manifest, root, ARCHIVE_MARKET)
+                        : new Source(source, null, marketNameOf(source)));
+            return installPlan(sources, note, plan);
+        } catch (IOException e) {
+            return "安装失败（离线包校验）: " + e.getMessage() + "；已保留原版本";
         } catch (Exception e) {
             return "安装失败（离线包校验）: " + (e.getMessage() == null ? e.toString() : e.getMessage()) + "；已保留原版本";
         } finally {
@@ -423,54 +616,6 @@ public final class PluginInstaller {
         return (bytes / (1024 * 1024)) + " MiB";
     }
 
-    /**
-     * 把校验过的暂存目录原子换成正式版本目录，登记元数据并启用。任何一步失败都恢复原版本
-     * （旧版本目录先挪到备份，新的落位后再删备份）。staging 由调用方清理，这里只负责搬走或原样留着。
-     *
-     * @param note 结果说明里「缓存隔离目录」前面的一段（离线包的来源、验签、清单）
-     */
-    private String publish(PluginManifest cached, Path staging, String marketName, String note) {
-        Path parent = cacheRoot.resolve(marketName).resolve(cached.name);
-        Path target = parent.resolve(cached.version);
-        Path backup = parent.resolve(".backup-" + UUID.randomUUID().toString());
-        boolean targetMoved = false;
-        boolean installedNew = false;
-        try {
-            Files.createDirectories(parent);
-            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                Files.move(target, backup);
-                targetMoved = true;
-            }
-            Files.move(staging, target);
-            installedNew = true;
-            saveMetadata(cached.name, cached.version, target, marketName);
-            if (targetMoved) {
-                try { deleteRecursively(backup); } catch (Exception ignored) {
-                    // 安装已经成功，旧缓存清理失败不能触发事务回滚或删除新版本。
-                }
-            }
-            String enableNotice = "";
-            if (!enabledNames().contains(cached.name)) {
-                String enabled = setEnabled(cached.name, true);
-                if (!enabled.startsWith("已启用")) enableNotice = "；" + enabled;
-            }
-            Health health = health(cached.name);
-            lastInstalled = cached.name;
-            return "已安装 " + cached.name + "@" + cached.version + "（" + note + "缓存隔离目录 " + target
-                    + "；" + (health.healthy() ? "健康检查通过" : health.text()) + enableNotice + "）";
-        } catch (Exception e) {
-            try {
-                if (installedNew && Files.exists(target, LinkOption.NOFOLLOW_LINKS)) deleteRecursively(target);
-                if (targetMoved && Files.exists(backup, LinkOption.NOFOLLOW_LINKS)
-                        && !Files.exists(target, LinkOption.NOFOLLOW_LINKS)) Files.move(backup, target);
-            } catch (Exception rollbackError) {
-                return "安装失败: " + e.getMessage() + "；恢复原缓存也失败: " + rollbackError.getMessage()
-                        + "（旧安装记录未主动改写，请先执行 /plugin health）";
-            }
-            return "安装失败: " + e.getMessage() + "；已保留原版本";
-        }
-    }
-
     public synchronized String uninstall(String pluginName) {
         List<JsonObject> kept = new ArrayList<JsonObject>();
         boolean removed = false;
@@ -479,13 +624,21 @@ public final class PluginInstaller {
             kept.add(record(i));
         }
         if (!removed) return "未安装: " + pluginName;
+        List<String> dependents = new ArrayList<String>();
+        for (PluginManifest other : sources().allInstalled())
+            if (other.dependencies.containsKey(pluginName)) dependents.add(other.name);
         try {
             writeMetadata(kept);
-            return "已卸载 " + pluginName + "（缓存目录保留可重装；彻底清理请手动删除 "
-                    + cacheRoot.resolve("*/" + pluginName) + "）";
         } catch (Exception e) {
             return "卸载失败（元数据未更新）: " + e.getMessage();
         }
+        // 成功的提示在 try 之外拼：以前它拼在 try 里，Windows 上路径里的 * 让它抛异常，
+        // 结果元数据明明更新了却回报「卸载失败（元数据未更新）」（2026-12-07 W8 修）
+        String outcome = "已卸载 " + pluginName + "（缓存目录保留可重装；彻底清理请手动删除 "
+                + cacheRoot + java.io.File.separator + "<市场名>" + java.io.File.separator + pluginName + "）";
+        return outcome + (dependents.isEmpty() ? "" : "；注意：已安装的 " + String.join("、", dependents)
+                + " 依赖它，它们会因「依赖未安装」不再装载（重装它们会自动把 " + pluginName + " 装回来）")
+                + refreshLock();
     }
 
     public synchronized String setEnabled(String pluginName, boolean enabled) {
@@ -530,14 +683,13 @@ public final class PluginInstaller {
             PluginManifest previousManifest = PluginManifest.load(versionsRoot.resolve(previous));
             PluginPackageVerifier.requireValid(previousManifest, trustedKeysDir, requireSignature);
             saveMetadata(current.name, previous, versionsRoot.resolve(previous), current.market);
-            return "已回退 " + pluginName + ": " + current.version + " → " + previous;
+            String lockNote = refreshLock();
+            Health health = health(current.name);
+            return "已回退 " + pluginName + ": " + current.version + " → " + previous + lockNote
+                    + (health.healthy() ? "" : "；" + health.text());
         } catch (Exception e) {
             return "回退失败（已保留当前版本）: " + e.getMessage();
         }
-    }
-
-    private void saveMetadata(String name, PluginManifest m, Path dir) throws IOException {
-        saveMetadata(name, m.version, dir, marketNameOf(m));
     }
 
     private void saveMetadata(String name, String version, Path dir, String marketName) throws IOException {

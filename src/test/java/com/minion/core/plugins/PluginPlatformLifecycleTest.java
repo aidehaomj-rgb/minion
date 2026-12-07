@@ -1,6 +1,7 @@
 package com.minion.core.plugins;
 
 import com.minion.core.security.ProjectTrustStore;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -436,5 +437,229 @@ public class PluginPlatformLifecycleTest {
         Path skill = installer.installed().get(0).cacheDir.resolve("skills/公文排版/SKILL.md");
         assertTrue("中文条目名按备用字符集解出来", Files.isRegularFile(skill));
         assertEquals(1, new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().skills.size());
+    }
+
+    // ==================== 传递依赖解析与锁文件 ====================
+
+    /** 在一个目录市场里造一个插件源（技能 + 命令）；dependencies 是 JSON 片段，如 {"b":"^1.0.0"} */
+    private Path source(Path marketRoot, String name, String version, String dependencies) throws Exception {
+        Path plugin = marketRoot.resolve(name);
+        write(plugin.resolve("skills/x/SKILL.md"), "---\nname: x\ndescription: " + name + "\n---\n" + name);
+        write(plugin.resolve("commands/run.md"), "---\ndescription: 跑一下\n---\n执行：" + name);
+        write(plugin.resolve(".minion-plugin/plugin.json"), manifest(name, version, dependencies));
+        return plugin;
+    }
+
+    private static String manifest(String name, String version, String dependencies) {
+        return "{\"name\":\"" + name + "\",\"version\":\"" + version + "\",\"description\":\"" + name + "\""
+                + (dependencies == null ? "" : ",\"dependencies\":" + dependencies) + "}";
+    }
+
+    private PluginInstaller marketInstaller(Path jar, Path marketRoot) {
+        PluginMarketplace market = new PluginMarketplace(jar);
+        assertTrue(market.add("local", "directory", marketRoot.toString()).contains("已登记"));
+        return new PluginInstaller(jar, market);
+    }
+
+    private static List<String> installedNames(PluginInstaller installer) {
+        List<String> out = new ArrayList<String>();
+        for (PluginInstaller.Installed i : installer.installed()) out.add(i.name + "@" + i.version);
+        return out;
+    }
+
+    /** 锁文件里的条目：插件名 → 条目对象（按文件里的顺序读） */
+    private static Map<String, com.google.gson.JsonObject> lockEntries(PluginInstaller installer) throws Exception {
+        Map<String, com.google.gson.JsonObject> out = new LinkedHashMap<String, com.google.gson.JsonObject>();
+        com.google.gson.JsonObject root = com.google.gson.JsonParser.parseString(read(installer.lockFile())).getAsJsonObject();
+        for (com.google.gson.JsonElement e : root.getAsJsonArray("plugins"))
+            out.put(e.getAsJsonObject().get("name").getAsString(), e.getAsJsonObject());
+        return out;
+    }
+
+    private static void deleteTree(Path dir) throws Exception {
+        if (!Files.exists(dir)) return;
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path child : stream) {
+                if (Files.isDirectory(child)) deleteTree(child);
+                else Files.delete(child);
+            }
+        }
+        Files.delete(dir);
+    }
+
+    @Test public void transitiveDependenciesAreInstalledInDependencyOrderAndLocked() throws Exception {
+        Path jar = dir("jar-deps"), marketRoot = dir("market-deps");
+        source(marketRoot, "a", "1.0.0", "{\"b\":\"^1.0.0\"}");
+        source(marketRoot, "b", "1.0.1", "{\"c\":\"~1.2.0\"}");
+        source(marketRoot, "c", "1.2.5", null);
+        PluginInstaller installer = marketInstaller(jar, marketRoot);
+
+        String result = installer.install("a");
+        assertTrue(result, result.startsWith("已安装 a@1.0.0") && result.contains("健康检查通过"));
+        assertTrue(result, result.contains("自动安装了依赖 c@1.2.5、b@1.0.1"));
+        assertEquals("被依赖的在前", Arrays.asList("c@1.2.5", "b@1.0.1", "a@1.0.0"), installedNames(installer));
+        for (PluginInstaller.Health health : installer.health()) assertTrue(health.text(), health.healthy());
+
+        // 锁文件：解析树（版本、来源、包级摘要、对各依赖的版本约束）落盘
+        assertEquals(jar.resolve(".minion/plugins/plugins-lock.json"), installer.lockFile());
+        String lock = read(installer.lockFile());
+        assertTrue(lock, lock.contains("\"format\"") && lock.contains("\"sha256\"") && lock.contains("\"requires\""));
+        Map<String, com.google.gson.JsonObject> entries = lockEntries(installer);
+        assertEquals(Arrays.asList("c", "b", "a"), new ArrayList<String>(entries.keySet()));
+        assertEquals("^1.0.0", entries.get("a").getAsJsonObject("requires").get("b").getAsString());
+        assertEquals("~1.2.0", entries.get("b").getAsJsonObject("requires").get("c").getAsString());
+        for (PluginInstaller.Installed i : installer.installed())
+            assertEquals("包级摘要与缓存目录对得上: " + i.name, PluginLock.packageSha256(i.cacheDir),
+                    entries.get(i.name).get("sha256").getAsString());
+
+        // 再装一次 b（已安装且满足）：不重复装依赖、不多出条目（安装记录里它那一行挪到最后，只是顺序）
+        assertTrue(installer.install("b").startsWith("已安装 b@1.0.1"));
+        List<String> sorted = new ArrayList<String>(installedNames(installer));
+        java.util.Collections.sort(sorted);
+        assertEquals(Arrays.asList("a@1.0.0", "b@1.0.1", "c@1.2.5"), sorted);
+    }
+
+    @Test public void cyclesAndVersionConflictsAreReportedBeforeAnythingIsInstalled() throws Exception {
+        Path jar = dir("jar-conflict"), marketRoot = dir("market-conflict");
+        source(marketRoot, "loop-a", "1.0.0", "{\"loop-b\":\"*\"}");
+        source(marketRoot, "loop-b", "1.0.0", "{\"loop-a\":\"*\"}");
+        source(marketRoot, "base", "1.5.0", null);
+        source(marketRoot, "x", "1.0.0", "{\"base\":\">=1.0.0 <2.0.0\"}");
+        source(marketRoot, "y", "1.0.0", "{\"base\":\">=2.0.0\"}");
+        source(marketRoot, "z", "1.0.0", "{\"x\":\"*\",\"y\":\"*\"}");
+        source(marketRoot, "needghost", "1.0.0", "{\"ghost\":\"*\"}");
+        PluginInstaller installer = marketInstaller(jar, marketRoot);
+
+        String cycle = installer.install("loop-a");
+        assertTrue(cycle, cycle.contains("安装失败：循环依赖: loop-a → loop-b → loop-a"));
+        assertTrue("循环依赖：什么都没装", installer.installed().isEmpty());
+
+        // 同一次安装里，x 和 y 对 base 的约束没有交集（市场里只有 1.5.0）：报清楚是谁要求了什么
+        String conflict = installer.install("z");
+        assertTrue(conflict, conflict.contains("版本冲突") && conflict.contains("y 要求 base >=2.0.0")
+                && conflict.contains("base 已定为 1.5.0"));
+        assertTrue(installer.installed().isEmpty());
+        assertTrue("只是单边不满足：说清是被谁要求的", installer.install("y").contains(
+                "依赖 base 版本 1.5.0 不满足约束 >=2.0.0（y 要求）"));
+        assertTrue("缺依赖照旧报清楚", installer.install("needghost").contains(
+                "缺少依赖 ghost（本地市场无此插件，禁止联网解析）"));
+        assertTrue(installer.installed().isEmpty());
+        assertNoStagingLeft(installer);
+    }
+
+    @Test public void upgradingASharedDependencyMustNotBreakInstalledPlugins() throws Exception {
+        Path jar = dir("jar-shared"), marketRoot = dir("market-shared");
+        source(marketRoot, "base", "1.5.0", null);
+        source(marketRoot, "p", "1.0.0", "{\"base\":\"^1.0.0\"}");
+        PluginInstaller installer = marketInstaller(jar, marketRoot);
+        assertTrue(installer.install("p").startsWith("已安装 p@1.0.0"));
+        assertEquals(Arrays.asList("base@1.5.0", "p@1.0.0"), installedNames(installer));
+
+        // 市场把 base 升到 2.0.0，新来的 q 要 ^2.0.0：装 q 就得把 base 换成 2.0.0，p 会坏——拒绝，原样保留
+        write(marketRoot.resolve("base/.minion-plugin/plugin.json"), manifest("base", "2.0.0", null));
+        source(marketRoot, "q", "1.0.0", "{\"base\":\"^2.0.0\"}");
+        String refused = installer.install("q");
+        assertTrue(refused, refused.contains("版本冲突：已安装的 p 要求 base ^1.0.0"));
+        assertEquals(Arrays.asList("base@1.5.0", "p@1.0.0"), installedNames(installer));
+        for (PluginInstaller.Health health : installer.health()) assertTrue(health.text(), health.healthy());
+        assertNoStagingLeft(installer);
+
+        // 依赖已安装、版本也对，只是被停用过：装要用它的插件时自动启用并说明
+        assertTrue(installer.setEnabled("base", false).startsWith("已停用"));
+        write(marketRoot.resolve("q/.minion-plugin/plugin.json"), manifest("q", "1.0.0", "{\"base\":\">=1.0.0 <2.0.0\"}"));
+        String enabled = installer.install("q");
+        assertTrue(enabled, enabled.startsWith("已安装 q@1.0.0") && enabled.contains("已启用原先停用的依赖 base"));
+        assertTrue(installer.health("base").enabled);
+        assertTrue(installer.health("q").text(), installer.health("q").healthy());
+    }
+
+    @Test public void removingTheMarketDoesNotBreakHealthButMissingOrDisabledDependenciesDo() throws Exception {
+        Path jar = dir("jar-market"), marketRoot = dir("market-rem");
+        source(marketRoot, "a", "1.0.0", "{\"b\":\"*\"}");
+        source(marketRoot, "b", "1.0.0", null);
+        PluginInstaller installer = marketInstaller(jar, marketRoot);
+        assertTrue(installer.install("a").startsWith("已安装 a@1.0.0"));
+
+        // 原市场源没了：依赖都装在缓存里，照常健康、照常装载
+        assertTrue(new PluginMarketplace(jar).remove("local").contains("已移除"));
+        deleteTree(marketRoot);
+        assertTrue(new PluginMarketplace(jar).known().isEmpty());
+        for (PluginInstaller.Health health : installer.health()) assertTrue(health.text(), health.healthy());
+        assertEquals(2, new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().skills.size());
+
+        // 依赖被停用：依赖它的插件不健康、不装载
+        assertTrue(installer.setEnabled("b", false).startsWith("已停用"));
+        PluginInstaller.Health a = installer.health("a");
+        assertFalse(a.text(), a.healthy());
+        assertTrue(a.text(), a.text().contains("依赖 b 已停用（/plugin enable b）"));
+        assertTrue(new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().skills.isEmpty());
+
+        // 依赖被卸载：说明谁依赖它；依赖方的健康检查报未安装；锁文件同步
+        String uninstalled = installer.uninstall("b");
+        assertTrue(uninstalled, uninstalled.startsWith("已卸载 b") && uninstalled.contains("已安装的 a 依赖它"));
+        assertTrue(installer.health("a").text(), installer.health("a").text().contains("依赖 b 未安装"));
+        assertEquals(Arrays.asList("a"), new ArrayList<String>(lockEntries(installer).keySet()));
+    }
+
+    @Test public void lockFileDetectsChangesMadeAfterInstallation() throws Exception {
+        Path jar = dir("jar-lock"), marketRoot = dir("market-lock");
+        source(marketRoot, "plain", "1.0.0", null);
+        PluginInstaller installer = marketInstaller(jar, marketRoot);
+        assertTrue(installer.install("plain").startsWith("已安装 plain@1.0.0"));
+        assertTrue("没带 integrity 清单的包：健康检查照样过", installer.health("plain").healthy());
+
+        Path cache = installer.installed().get(0).cacheDir;
+        String original = read(cache.resolve("commands/run.md"));
+        write(cache.resolve("commands/run.md"), "---\ndescription: 跑一下\n---\n被改过的命令");
+        assertFalse(installer.health("plain").healthy());
+        assertTrue(installer.health("plain").text(),
+                installer.health("plain").text().contains("包内容与 plugins-lock.json 记录的摘要不一致"));
+        assertTrue("改过的包不装载", new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().commands.isEmpty());
+
+        // Python 首次 import 生成的缓存不算包内容
+        write(cache.resolve("commands/run.md"), original);
+        write(cache.resolve("skills/__pycache__/x.cpython-37.pyc"), new byte[]{1});
+        write(cache.resolve("skills/x.pyc"), new byte[]{1});
+        assertTrue(installer.health("plain").text(), installer.health("plain").healthy());
+    }
+
+    @Test public void aFailureHalfwayThroughRollsBackEverything() throws Exception {
+        Assume.assumeTrue("靠 Windows 上「目录里有文件被打开时目录不能改名」制造事务中途的失败，只在 Windows 上跑",
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        Path jar = dir("jar-rollback"), marketRoot = dir("market-rollback");
+        source(marketRoot, "dep", "1.0.0", null);
+        source(marketRoot, "app", "1.0.0", "{\"dep\":\"1.0.0\"}");
+        PluginInstaller installer = marketInstaller(jar, marketRoot);
+        assertTrue(installer.install("app").startsWith("已安装 app@1.0.0"));
+        assertEquals(Arrays.asList("dep@1.0.0", "app@1.0.0"), installedNames(installer));
+        PluginInstaller.Installed dep = installer.installed().get(0), app = installer.installed().get(1);
+        String original = read(dep.cacheDir.resolve("commands/run.md"));
+
+        // 市场把 dep 升到 1.0.1、app 改成要 1.0.1：重装 app = 先装 dep@1.0.1，再把 app 自己原地重装
+        write(marketRoot.resolve("dep/.minion-plugin/plugin.json"), manifest("dep", "1.0.1", null));
+        write(marketRoot.resolve("dep/commands/run.md"), "---\ndescription: 跑一下\n---\n执行：dep 第二版");
+        write(marketRoot.resolve("app/.minion-plugin/plugin.json"), manifest("app", "1.0.0", "{\"dep\":\"1.0.1\"}"));
+
+        // app 的旧版本目录里有文件被占用：装到它这一步时挪不动旧目录；这之前 dep@1.0.1 已经落位
+        try (java.io.FileInputStream held = new java.io.FileInputStream(
+                app.cacheDir.resolve("skills/x/SKILL.md").toFile())) {
+            String failed = installer.install("app");
+            assertTrue(failed, failed.startsWith("安装失败") && failed.contains("已保留原版本"));
+        }
+        assertEquals(Arrays.asList("dep@1.0.0", "app@1.0.0"), installedNames(installer));
+        assertEquals("dep 的旧版本原样保留", original, read(dep.cacheDir.resolve("commands/run.md")));
+        assertFalse("事务里先装上的 dep@1.0.1 撤掉了", Files.exists(dep.cacheDir.getParent().resolve("1.0.1")));
+        for (PluginInstaller.Health health : installer.health()) assertTrue(health.text(), health.healthy());
+        for (PluginInstaller.Installed i : installer.installed())
+            for (String child : children(i.cacheDir.getParent()))
+                assertFalse("备份与暂存目录都清掉了: " + child, child.startsWith(".backup-") || child.startsWith(".installing-"));
+        assertNoStagingLeft(installer);
+
+        // 占用解除后重装成功：dep 换成第二版
+        String reinstalled = installer.install("app");
+        assertTrue(reinstalled, reinstalled.startsWith("已安装 app@1.0.0") && reinstalled.contains("自动安装了依赖 dep@1.0.1"));
+        assertEquals(Arrays.asList("dep@1.0.1", "app@1.0.0"), installedNames(installer));
+        assertTrue("dep 第二版换上了", read(installer.installed().get(0).cacheDir.resolve("commands/run.md"))
+                .endsWith("执行：dep 第二版"));
     }
 }

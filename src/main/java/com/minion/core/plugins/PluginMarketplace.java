@@ -242,8 +242,8 @@ public final class PluginMarketplace {
     public List<PluginManifest> listPlugins(Source market) {
         List<PluginManifest> out = new ArrayList<PluginManifest>();
         if (market == null || market.dir == null || !Files.isDirectory(market.dir)) return out;
-        try {
-            for (Path child : Files.newDirectoryStream(market.dir)) {
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(market.dir)) {
+            for (Path child : stream) {
                 if (!Files.isDirectory(child) || child.getFileName() == null || child.getFileName().toString().startsWith(".")) continue;
                 try {
                     out.add(PluginManifest.load(child));

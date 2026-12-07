@@ -68,6 +68,15 @@ public class PluginLoaderTest {
         return installer.installed().get(0).cacheDir;
     }
 
+    /** 测试直接往缓存目录里写文件之后，把锁文件里的包级摘要刷新一遍（生产路径上装完就没人再改缓存，改了就该报） */
+    private static void settle(PluginInstaller installer) throws Exception {
+        List<PluginLock.Entry> entries = new ArrayList<PluginLock.Entry>();
+        for (PluginInstaller.Installed i : installer.installed())
+            entries.add(new PluginLock.Entry(i.name, i.version, i.market, PluginLock.packageSha256(i.cacheDir),
+                    java.util.Collections.<String, String>emptyMap()));
+        new PluginLock(installer.lockFile().getParent()).write(entries);
+    }
+
     private static JsonObject servers(String id, JsonObject server) {
         JsonObject all = new JsonObject();
         all.add(id, server);
@@ -160,6 +169,7 @@ public class PluginLoaderTest {
 
         // 批准后 hook 脚本变了：这一条重新变成待批准，MCP 那条不受影响
         write(cache.resolve("hooks/stamp.cmd"), "@echo off\r\nrem stamp v2\r\n");
+        settle(installer);
         PluginLoader.Runtime changed = new PluginLoader(installer, store).loadEnabled();
         assertTrue(changed.hooks.isEmpty());
         assertEquals(1, changed.mcpServers.size());
@@ -168,10 +178,12 @@ public class PluginLoaderTest {
 
         // 脚本改回原样：指纹对上，旧批准继续有效，不用再批一次
         write(cache.resolve("hooks/stamp.cmd"), STAMP_V1);
+        settle(installer);
         assertEquals(1, new PluginLoader(installer, store).loadEnabled().hooks.size());
 
         // 反过来：MCP 的脚本变了，只有 MCP 那条失效
         write(cache.resolve("scripts/serve.cmd"), "@echo off\r\nrem serve v2\r\n");
+        settle(installer);
         PluginLoader.Runtime other = new PluginLoader(installer, store).loadEnabled();
         assertEquals(1, other.hooks.size());
         assertTrue(other.mcpServers.isEmpty());
@@ -292,6 +304,7 @@ public class PluginLoaderTest {
         String[] invalid = {"{not json", "{\"hooks\":{\"Nope\":[]}}", "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"\"}]}]}}"};
         for (String content : invalid) {
             write(cacheDir(installer).resolve("hooks/hooks.json"), content);
+            settle(installer);
             PluginLoader.Runtime runtime = new PluginLoader(installer, store).loadEnabled();
             assertTrue(runtime.hooks.isEmpty());
             assertEquals(runtime.loadIssues.toString(), 1, runtime.loadIssues.size());
@@ -396,6 +409,7 @@ public class PluginLoaderTest {
             write(cache.resolve("more/t" + i + ".cmd"), "@echo off\r\n");
             write(cache.resolve("tools/t" + i + ".json"), tool("t" + i, "more/t" + i + ".cmd"));
         }
+        settle(installer);
         PluginLoader.Runtime capped = new PluginLoader(installer, store).loadEnabled();
         // 排在第 17 位之后的（t15..t19 与技能里的 count）不装载并说明；没批准的本来就不进 tools，所以只剩 stamp
         List<String> live = new ArrayList<String>();
