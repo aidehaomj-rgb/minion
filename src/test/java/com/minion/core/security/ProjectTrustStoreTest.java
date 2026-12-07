@@ -200,4 +200,37 @@ public class ProjectTrustStoreTest {
         assertEquals(1, withScript.referencedScripts.size());
         assertFalse(store.isTrusted(withScript));
     }
+
+    /**
+     * 2026-12-07 W6：同一个 trust.json 在进程内只对应一个实例。以前装配方各 load 一份（jar 目录那一份被 MCP 闸门、
+     * 插件、IDE 桥接各持一个），每个实例把整份条目读进内存、批准时整份写回——后批准的实例会把它加载之后
+     * 别人批准的条目覆盖掉。
+     */
+    @Test public void separateLoadsClobberEachOtherWhileSharedOnesDoNot() throws Exception {
+        Path root = tmp.newFolder().toPath();
+        TrustedExecutable first = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:a:hook:1", "user", "echo a",
+                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), "", Collections.<Path>emptyList());
+        TrustedExecutable second = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:b:hook:1", "user", "echo b",
+                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), "", Collections.<Path>emptyList());
+
+        // 旧做法：两个实例各读各的。a 先批准，b 再批准时把它内存里那份（没有 a）写回去，a 丢了
+        ProjectTrustStore a = ProjectTrustStore.load(root);
+        ProjectTrustStore b = ProjectTrustStore.load(root);
+        a.approve(first);
+        b.approve(second);
+        assertTrue(ProjectTrustStore.load(root).isTrusted(second));
+        assertFalse("这就是原来会丢批准的原因", ProjectTrustStore.load(root).isTrusted(first));
+
+        // 共享实例：同一个文件同一个对象，批准互相看得见
+        ProjectTrustStore sharedA = ProjectTrustStore.shared(root);
+        ProjectTrustStore sharedB = ProjectTrustStore.shared(root);
+        assertSame(sharedA, sharedB);
+        sharedA.approve(first);
+        sharedB.approve(second);
+        assertTrue(sharedA.isTrusted(second));
+        assertTrue(ProjectTrustStore.load(root).isTrusted(first));
+        assertTrue(ProjectTrustStore.load(root).isTrusted(second));
+        assertTrue("写法不同的同一个根也落到同一个实例",
+                ProjectTrustStore.shared(root.toAbsolutePath().normalize()) == sharedA);
+    }
 }

@@ -41,7 +41,7 @@ public final class McpResourceTools {
             String server = args.has("server") && !args.get("server").isJsonNull()
                     ? args.get("server").getAsString() : null;
             StringBuilder sb = new StringBuilder();
-            for (com.minion.core.mcp.McpServer s : manager.servers()) {
+            for (com.minion.core.mcp.McpServer s : manager.allServers()) {   // 含插件声明的托管服务器
                 if (server != null && !server.isEmpty() && !s.name.equals(server)) continue;
                 if (s.state != com.minion.core.mcp.McpServer.State.CONNECTED) continue;
                 try {

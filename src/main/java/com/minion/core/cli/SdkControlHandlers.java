@@ -50,7 +50,7 @@ public final class SdkControlHandlers {
         out.put("mcp_status", body -> {
             if (mcp == null) throw new SdkRequestHandler.SdkRequestError("unavailable", "headless 未装配 MCP");
             JsonArray servers = new JsonArray();
-            for (McpServer s : mcp.servers()) {
+            for (McpServer s : mcp.allServers()) {   // 含插件声明的托管服务器（名字以 plugin: 开头）
                 JsonObject o = new JsonObject();
                 o.addProperty("name", s.name);
                 o.addProperty("transport", McpServer.normalizedTransport(s.transport));
@@ -290,13 +290,20 @@ public final class SdkControlHandlers {
             com.minion.core.plugins.PluginInstaller installer =
                     new com.minion.core.plugins.PluginInstaller(jarDir, marketplace);
             com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
-                    installer, trust);
+                    installer, trust, config.trustStoreEnabled());
             com.minion.core.plugins.PluginLoader.Runtime runtime = loader.loadEnabled();
             JsonObject result = new JsonObject();
             result.addProperty("skills", runtime.skills.size());
             result.addProperty("commands", runtime.commands.size());
             result.addProperty("agents", runtime.agents.size());
+            // W6：Hook / MCP 过了信任复核才计入下面两项；没批准的在 pendingTrust 里（headless 没有审批界面，
+            // 只续用界面上批准过的指纹）
+            result.addProperty("hooks", runtime.hooks.size());
+            result.addProperty("mcpServers", runtime.mcpServers.size());
             result.addProperty("pendingTrust", runtime.pendingTrust.size());
+            JsonArray pendingTrust = new JsonArray();
+            for (String pending : runtime.pendingTrust) pendingTrust.add(pending);
+            result.add("pendingTrustItems", pendingTrust);
             JsonArray unsupported = new JsonArray();
             for (String capability : runtime.unsupportedCapabilities) unsupported.add(capability);
             result.add("unsupportedCapabilities", unsupported);

@@ -100,8 +100,10 @@ public class Main {
         McpManager mcpManager = new McpManager(
                 McpStore.load(jarDir, secretStore, config.credentialsProtect()));
         final ConfirmUi mcpConfirmUi = new GuiConfirmUi();
+        // §10.9：stdio 启动命令经持续信任闸门（jarDir 根——用户作用域配置随配置本身保存信任）
+        // 信任库取进程内共享实例（2026-12-07 W6）：插件批准、IDE 桥接也写同一份 trust.json，各持一份内存副本会互相覆盖
         mcpManager.setTrustGate(new com.minion.core.security.TrustGate(
-                com.minion.core.security.ProjectTrustStore.load(jarDir),
+                com.minion.core.security.ProjectTrustStore.shared(jarDir),
                 config.trustStoreEnabled(),
                 new com.minion.core.security.TrustGate.Prompt() {
                     @Override public boolean askApproval(

@@ -1,5 +1,6 @@
 package com.minion.gui.input;
 
+import com.minion.core.plugins.PluginLoader.PluginCommand;
 import com.minion.core.skills.Skill;
 import org.junit.Test;
 
@@ -48,5 +49,35 @@ public class SlashSuggesterTest {
                 new Skill("brainstorming", "需求头脑风暴", "正文", "f.md", Skill.SOURCE_GLOBAL)));
         assertEquals(1, only.size());
         assertEquals(Suggestion.Type.SKILL, only.get(0).type);
+    }
+
+    /** 2026-12-07 W6：插件命令进补全，写作 /<插件>:<命令>，标 [插件:<名>]；技能来源分项目 / 内置 / 插件三种 */
+    @Test public void pluginCommandsAreNamespacedAndTaggedWithTheirPlugin() {
+        PluginCommand deploy = PluginCommand.parse("demo", "deploy", java.nio.file.Paths.get("C:/plugins/demo"),
+                "---\ndescription: 按清单部署\nargument-hint: <环境>\n---\n正文");
+        PluginCommand bare = PluginCommand.parse("team", "check", java.nio.file.Paths.get("C:/plugins/team"), "检查");
+        List<Suggestion> entries = SlashSuggester.pluginCommandEntries(Arrays.asList(deploy, bare));
+        assertEquals(2, entries.size());
+        assertEquals("/demo:deploy", entries.get(0).label);
+        assertEquals("/demo:deploy <环境>", entries.get(0).insertText);
+        assertEquals("[插件:demo] 按清单部署", entries.get(0).desc);
+        assertEquals(Suggestion.Type.COMMAND, entries.get(0).type);
+        assertEquals("/team:check ", entries.get(1).insertText);
+        assertEquals("没写 description 的给一句占位", "[插件:team] 插件命令", entries.get(1).desc);
+        assertTrue(SlashSuggester.pluginCommandEntries(null).isEmpty());
+
+        List<Suggestion> all = SlashSuggester.all(Arrays.<Skill>asList(), Arrays.asList(deploy));
+        assertEquals("内置 + /session + 技能 + 插件命令",
+                com.minion.gui.command.CommandDispatcher.helpCatalog().size() + 1 + 1, all.size());
+        assertEquals("/help", all.get(0).insertText);
+        assertEquals("/demo:deploy", all.get(all.size() - 1).label);
+
+        List<Suggestion> tags = SlashSuggester.skillEntries(Arrays.asList(
+                new Skill("p", "项目技能", "正文", "f.md", Skill.SOURCE_PROJECT),
+                new Skill("g", "内置技能", "正文", "f.md", Skill.SOURCE_GLOBAL),
+                new Skill("x", "插件技能", "正文", "f.md", Skill.SOURCE_PLUGIN)));
+        assertEquals("[项目] 项目技能", tags.get(0).desc);
+        assertEquals("[内置] 内置技能", tags.get(1).desc);
+        assertEquals("以前插件技能被标成内置", "[插件] 插件技能", tags.get(2).desc);
     }
 }

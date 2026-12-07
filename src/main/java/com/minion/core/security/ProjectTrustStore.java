@@ -65,6 +65,16 @@ public final class ProjectTrustStore {
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
+    /**
+     * 进程内按信任库文件共享的实例（2026-12-07）。每个实例把整份条目读进内存、批准时整份写回：
+     * 同一个 trust.json 被装配方各自 load 成几个实例时，后批准的实例会把它加载之后别的实例批准的条目覆盖掉
+     * （jar 目录那一份就是这样：MCP 闸门、插件、IDE 桥接各持一个）。要长期持有、会写库的调用方一律取 shared。
+     */
+    private static final java.util.concurrent.ConcurrentMap<String, ProjectTrustStore> SHARED =
+            new java.util.concurrent.ConcurrentHashMap<String, ProjectTrustStore>();
+    /** 共享实例表上限（每个实例很小；正常进程只有 jar 目录与若干工作区） */
+    private static final int MAX_SHARED = 256;
+
     private final Path root;
     private final Path file;
     private final Map<String, Map<String, TrustRecord>> entries =
@@ -85,6 +95,27 @@ public final class ProjectTrustStore {
         s.read();
         return s;
     }
+
+    /**
+     * 同一信任库文件在进程内只对应一个实例（装配方反复取也拿到同一个，批准互相可见、不会互相覆盖）。
+     * 只读一次、不写库的场合仍可直接用 {@link #load}。两个根目录的 {@code .minion/trust.json} 路径相同即视为同一个库。
+     */
+    public static ProjectTrustStore shared(Path rootDir) {
+        Path resolved;
+        try { resolved = rootDir.toRealPath(); }
+        catch (IOException e) { resolved = rootDir.toAbsolutePath().normalize(); }
+        final Path real = resolved;
+        final String key = real.resolve(".minion").resolve(FILE_NAME).toAbsolutePath().normalize().toString();
+        ProjectTrustStore existing = SHARED.get(key);
+        if (existing != null) return existing;
+        ProjectTrustStore fresh = load(real);
+        if (SHARED.size() >= MAX_SHARED) return fresh;   // 打开过的根很多的长驻进程：不再缓存，避免只增不减
+        ProjectTrustStore raced = SHARED.putIfAbsent(key, fresh);
+        return raced == null ? fresh : raced;
+    }
+
+    /** 测试辅助：清共享实例表 */
+    static void clearShared() { SHARED.clear(); }
 
     public Path root() { return root; }
     public Path file() { return file; }

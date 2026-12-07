@@ -1,6 +1,7 @@
 package com.minion.gui.command;
 
 import com.google.gson.JsonObject;
+import com.minion.core.plugins.PluginLoader.PluginCommand;
 import com.minion.core.skills.Skill;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
@@ -60,6 +61,22 @@ public class CommandDispatcher {
 
     public CommandDispatcher mcpStatus(java.util.function.Supplier<String> supplier) {
         this.mcpStatus = supplier;
+        return this;
+    }
+
+    private static final List<PluginCommand> NO_PLUGIN_COMMANDS = java.util.Collections.emptyList();
+    /** §7.2 插件命令清单（已启用插件的 commands/*.md）；每次分发时取，/plugin reload 之后立即跟着变 */
+    private volatile java.util.function.Supplier<List<PluginCommand>> pluginCommands = () -> NO_PLUGIN_COMMANDS;
+    /** 插件命令展开后的发送通道：把文本作为用户消息发进该会话（没接线就只展开不发送） */
+    private volatile java.util.function.BiConsumer<SessionHandle, String> pluginPromptSender = (h, text) -> { };
+
+    public CommandDispatcher pluginCommands(java.util.function.Supplier<List<PluginCommand>> supplier) {
+        this.pluginCommands = supplier == null ? () -> NO_PLUGIN_COMMANDS : supplier;
+        return this;
+    }
+
+    public CommandDispatcher pluginPromptSender(java.util.function.BiConsumer<SessionHandle, String> sender) {
+        this.pluginPromptSender = sender == null ? (h, text) -> { } : sender;
         return this;
     }
 
@@ -259,19 +276,9 @@ public class CommandDispatcher {
         if ("/review".equals(cmd) || "/审查".equals(cmd)) return armMode(h,ExecutionMode.REVIEW);
         if ("/normal".equals(cmd) || "/普通".equals(cmd)) return armMode(h,ExecutionMode.NORMAL);
         if ("/task".equals(cmd) || "/agents".equals(cmd)) {
-            // §7.3 /agents：任务视图 + 自定义子代理定义清单（编辑直接改 .minion/agents/*.md）
+            // §7.3 /agents：任务视图 + 子代理清单（内置 + 项目 + 已启用插件，标明来源）
             StringBuilder taskView = new StringBuilder(h.session.taskState.render(h.session.todos));
-            if ("/agents".equals(cmd) && h.loop != null) {
-                java.util.List<com.minion.core.agent.AgentDefinitions.Definition> defs =
-                        com.minion.core.agent.AgentDefinitions.loadAll(h.loop.workspace().workDir());
-                if (!defs.isEmpty()) {
-                    taskView.append("\n\n自定义子代理（.minion/agents/*.md，直接编辑文件管理）：");
-                    for (com.minion.core.agent.AgentDefinitions.Definition d : defs)
-                        taskView.append("\n  ").append(d.name).append(" — ")
-                                .append(d.description.isEmpty() ? "（无描述）" : d.description)
-                                .append(d.tools.isEmpty() ? "" : "（tools: " + d.tools + "）");
-                }
-            }
+            if ("/agents".equals(cmd) && h.loop != null) taskView.append(agentsText(h.loop.agentDefinitions()));
             return taskView.toString();
         }
         if ("/context".equals(cmd) || "/上下文".equals(cmd)) {
@@ -313,6 +320,12 @@ public class CommandDispatcher {
                     return dispatchSkill(h, forwarded);
                 }
             }
+        }
+        // §7.2 插件命令：/<插件>:<命令> [参数]（没有重名时 /<命令> 也行）。正文展开后作为用户消息发进当前会话，
+        // 排在内置命令与技能别名之后、MCP 提示命令之前
+        if (cmd.length() > 1) {
+            String pluginHit = dispatchPluginCommand(h, cmd.substring(1), arguments(input));
+            if (pluginHit != null) return pluginHit;
         }
         // §3.7 二期：MCP prompts 命名空间斜杠命令 /server:prompt [参数]——
         // server 前缀防命令冲突；展开后的消息作为 prompt 发送（走正常 send 路径）
@@ -486,7 +499,8 @@ public class CommandDispatcher {
                 + "/permissions [模式]  查看或切换全局权限策略（落盘）\n"
                 + "/secrets         列出已配置密钥名称\n"
                 + "/mcp [list]      查看 MCP 服务器与连接状态\n"
-                + "/plugin [list|health|install|enable|disable|market ...]  插件管理（/plugins 同 /plugin list）\n"
+                + "/plugin [list|health|install|enable|disable|rollback|approve|market ...]  插件管理"
+                + "（/plugins 同 /plugin list；/plugin approve <名> 批准插件的 Hook / MCP；插件命令写作 /<插件>:<命令>）\n"
                 + "/capabilities    显示本机 Agent 能力与使用入口\n"
                 + "/tokens          显示 token 用量统计";
     }
@@ -533,6 +547,68 @@ public class CommandDispatcher {
                 + "可发送“检查 Python 环境”，Agent 会调用 Python status。";
     }
 
+
+    /**
+     * §7.2 插件命令（W6）：typed 是斜杠后面的第一个词（已转小写），arguments 是它后面的原文（不折叠空白）。
+     * 「插件:命令」精确匹配；只写「命令」时要在已启用的插件里独一无二。返回 null = 不是插件命令，交给后面的分支。
+     */
+    private String dispatchPluginCommand(SessionHandle h, String typed, String arguments) {
+        List<PluginCommand> commands = pluginCommands.get();
+        if (commands == null || commands.isEmpty()) return null;
+        PluginCommand command = null;
+        List<PluginCommand> rivals = null;
+        int colon = typed.indexOf(':');
+        if (colon > 0) {
+            String plugin = typed.substring(0, colon), name = typed.substring(colon + 1);
+            for (PluginCommand c : commands)
+                if (c.plugin.equalsIgnoreCase(plugin) && c.name.equalsIgnoreCase(name)) { command = c; break; }
+            if (command == null) return null;   // 不是插件命令：可能是 MCP 提示命令
+        } else {
+            for (PluginCommand c : commands) {
+                if (!c.name.equalsIgnoreCase(typed)) continue;
+                if (command == null) command = c;
+                else {
+                    if (rivals == null) rivals = new ArrayList<PluginCommand>();
+                    rivals.add(c);
+                }
+            }
+            if (command == null) return null;
+            if (rivals != null) {
+                StringBuilder names = new StringBuilder("/" + command.qualified());
+                for (PluginCommand r : rivals) names.append("、/").append(r.qualified());
+                return "插件命令 /" + typed + " 在多个插件里都有（" + names + "），请写全 /<插件>:<命令>";
+            }
+        }
+        // 只看模板正文：没有 $ARGUMENTS 的空模板带上参数时，展开结果只剩「参数: …」，那不是要发给模型的东西
+        if (command.promptBody.trim().isEmpty())
+            return "插件命令 /" + command.qualified() + " 没有正文（commands/" + command.name + ".md 是空文件或只有 frontmatter），未发送";
+        String expanded = command.expand(arguments);
+        pluginPromptSender.accept(h, expanded);
+        return "已发送插件命令 /" + command.qualified() + "（" + command.summary() + "，展开 "
+                + expanded.length() + " 字符）";
+    }
+
+    /** /agents 的子代理清单：内置三个 + 项目定义 + 已启用插件的定义，标明来源、工具面与模型层级 */
+    static String agentsText(List<com.minion.core.agent.AgentDefinitions.Definition> definitions) {
+        StringBuilder sb = new StringBuilder("\n\n子代理（task 工具的 subagent_type）：");
+        sb.append("\n  [内置] general-purpose — 通用子代理，完整工具集");
+        sb.append("\n  [内置] Explore — 只读调查（不改文件）");
+        sb.append("\n  [内置] Plan — 只读规划");
+        for (com.minion.core.agent.AgentDefinitions.Definition d : definitions) {
+            sb.append("\n  [").append(sourceLabel(d.source)).append("] ").append(d.name).append(" — ")
+                    .append(d.description.isEmpty() ? "（无描述）" : d.description);
+            if (!d.tools.isEmpty()) sb.append("（tools: ").append(d.tools).append("）");
+            if (!d.modelTier.isEmpty()) sb.append("（模型层级: ").append(d.modelTier).append("）");
+            if (!d.systemPrompt.isEmpty()) sb.append("（角色提示词 ").append(d.systemPrompt.length()).append(" 字符）");
+        }
+        sb.append("\n项目定义直接编辑 .minion/agents/*.md；插件定义随插件启用（/plugin list 查看）。");
+        return sb.toString();
+    }
+
+    static String sourceLabel(String source) {
+        if (source != null && source.startsWith("plugin:")) return "插件 " + source.substring("plugin:".length());
+        return "项目";
+    }
 
     /** 技能清单来自会话快照（每会话一份，切换会话/空间自然跟着变） */
     private static List<Skill> skillsOf(SessionHandle h) {

@@ -279,6 +279,24 @@ com.minion
   - 可见性：`/doctor` 多了「凭据引用」一行——解不开的引用（点名 `tools.json` / `mcp.json` 与条数）、密钥库退回明文的原因、或回退开关关着的状态。`Secrets` 工具不列 `cred.` 条目、也拒绝经它改删（改了会被下一次保存覆盖，删了会让对应密码变空）。
   - 升级影响：首次启动会把现有明文就地迁移。`.minion/master.key` 与 `secrets.json` 绑定当前 Windows 用户与电脑——把整个安装目录拷到别的机器或别的用户名下，凭据解不开，要重新填写（`Import-Old-Settings.ps1` 为此补上 `master.key` 的拷贝）。要把 `tools.json` 连同密码分发到多台机器时，先设 `credentials.protect=false`。MCP stdio 的启动参数、`model.json` 的 apiKey 不在本次范围内，仍是明文。
 
+## 内网效能升级 Phase 1（2026-12-07）
+
+开发文档同上。W6 没有新增配置键：信任复核的开关就是既有的 `trust.store.v2`。
+
+### W6 外部包插件的贡献点
+
+- **插件能贡献什么**（`PluginLoader.Runtime`）：skills / commands / agents 是资料级能力，照常装载；`hooks/hooks.json` 与清单里的 `mcpServers` 是可执行能力，**每条各有一份信任规格**（`TrustedExecutable`，类型 `plugin`、编号 `plugin:<插件>:hook:<短哈希>` / `plugin:<插件>:mcp:<服务>`、作用域 `user`），指纹里有插件目录、命令、参数、env、请求头、引用脚本的真实路径与内容。指纹已在信任库里的才进 `Runtime.hooks` / `Runtime.mcpServers`；没批准的不执行、不连接，逐条记入 `Runtime.pendingTrust`，等 `/plugin approve <插件名>`。`lsp` / `statusLine` 没有执行接线，无论信任状态都列为不支持（`unsupportedCapabilities`）。
+- **单条畸形声明只跳过它自己**：`mcpServers` 的键不合规、缺 `command` / `url`、`args` 不是字符串数组、`env` / `headers` 的值不是字符串 → 这一条跳过并记入 `loadIssues`，技能、命令、别的服务器照常；`hooks/hooks.json` 无效 → 这个插件的 hook 一条都不接并说明原因。以前读 `command` 时拿到的是整个 JSON 对象，一条畸形就让整个装载抛异常，所有插件的技能一起消失。
+- **信任复核的开关**：复核开关就是 `trust.store.v2`。关掉 = 应急排障口径：可执行能力不经复核即启用，但在 `Runtime.trustNotices` 里逐条写明「未经复核即启用」，执行前、连接前的复核也一并跳过。没有信任库可用（装配方传 null）= 一律记为待批准，不冒充已复核。
+- **批准落在哪**：jar 目录的用户级信任库（`<jarDir>/.minion/trust.json`），与 MCP 闸门、IDE 桥接同一个文件。`/plugin approve <名>` 列出待批准项（命令与参数、环境变量 / 请求头的**名字**、引用脚本；值不显示）→ 确认后写库 → 重新装载；`/plugin revoke <名>` 撤销该插件的全部批准。脚本内容变了、插件升级换了缓存目录 → 指纹对不上，这一条重新变成待批准；脚本改回原样则旧批准继续有效。装载结果的系统行与下一个新建会话各提示一次哪个插件有几项在等，`/plugin list` 的每个插件行后面也标。
+- **插件 hook**（`HookSystem`）：结构与项目的 `cc-hooks.json` 相同，`${CLAUDE_PLUGIN_ROOT}` 换成插件目录；在插件目录里运行（命令里的相对脚本路径找得到）。附到每个会话的 `HookSystem` 上（`attachPluginHooks`），与项目 hook 共用事件点；重载时当场附到已打开的会话上，摘掉即全部摘除。执行前按它自己的信任规格再核一次（`Hook.pluginTrust`），指纹变了就跳过这一条。hook 进程现在 `ProcessCleanup.track` 挂进 Job：它留在后台的子孙进程随它一起结束，超时 / 中断时整棵树回收。项目 hook 的指纹口径逐字段没变，W6 之前的批准继续有效。`Outcome.executed` 现在是真正起了进程的条数（被复核跳过的不计，以前按匹配数报）。
+- **托管 MCP**（`McpManager.registerManaged`）：名字固定 `plugin:<插件>:<服务>`，只在内存里、不进 `mcp.json`（用户的服务器表照旧）；连接、调用、工具注册与用户配置的服务器走同一条路（`doConnect`），`.cmd` / `.bat` 入口同样由 `McpCommands` 包 `cmd /c`。stdio 启动前按登记时的规格再核一次：批准后被改过或被撤销 → 不起子进程，状态 FAILED、原因写明去哪里重新批准。注销即断开、子进程退出、工具从所有会话摘掉。远程传输（`sse` / `http` / `streamable` + `url` + `headers`）没有本地子进程，但地址与请求头同样纳入批准。
+- **信任库在进程内只对应一个实例**（`ProjectTrustStore.shared(jarDir)`）：以前装配方各 `load` 一份，每个实例把整份条目读进内存、批准时整份写回，后批准的实例会把它加载之后别人批准的条目覆盖掉。`Main`（MCP 闸门）、`SessionManager`（插件、IDE 桥接）现在都取共享实例；只读一次、不写库的场合仍可直接 `load`。
+- **子代理定义**（`AgentDefinitions`）：Markdown 正文就是该子代理的角色提示词（以前 frontmatter 之后直接丢掉），放在系统提示词最前面，通用工具规则跟在后面；换行统一成 `\n`，超过 16384 字符截断（不留下半个代理对）。`modelTier`（或老写法 `model` 恰好是层级名）→ 调用方没指定层级时按定义的；写清单以外的值由派发处明确拒绝，不悄悄换成主模型。项目里的同名定义优先于插件里的。技能 frontmatter 的 `agent` 指向一个定义时，fork 子代理沿用它的角色提示词。`/agents` 列出内置三个 + 项目 + 已启用插件的定义，标明来源、工具面、模型层级、角色提示词长度。
+- **插件命令**（`commands/<名>.md` → `/<插件>:<命令>`）：frontmatter 的 `description` / `argument-hint`，正文是提示模板（`${CLAUDE_PLUGIN_ROOT}` → 插件目录，`$ARGUMENTS` → 参数原文，不折叠空白；正文没有 `$ARGUMENTS` 却带了参数时参数跟在后面）。只写 `/命令` 时要在已启用的插件里独一无二，重名时列出带斜杠的候选。只有 frontmatter 的空命令不发。命令每次分发时取，重载后对所有会话立即生效；内置命令与技能别名排在它前面（插件起了个 `/help` 同名的命令也抢不走 `/help`）。进了 `/help`、Ctrl+K 面板与 `/` 弹层（标 `[插件:<名>]`）；技能来源标签分项目 / 内置 / 插件三种（以前插件技能被标成内置）。
+- **生效时机**：技能与子代理定义进的是会话级快照（新会话生效，已开着的会话不变）；命令、hook、托管 MCP 重载后立即对所有会话生效。停用 / 卸载 / 撤销批准后，托管 MCP 的子进程随即退出。
+- 回归：`PluginContributionsIntegrationTest`（真实 `SessionManager` + 伪 MCP 服务器，从「未批准 → 批准 → 撤销 → 再批准 → 停用」走完整条链）、`PluginLoaderTest`、`HookSystemPluginTest`、`McpManagerManagedTest`、`SubAgentDefinitionDispatchTest`、`ProjectTrustStoreTest`。代码与离线单测通过，待内网实机验收。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

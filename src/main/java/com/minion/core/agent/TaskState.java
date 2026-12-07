@@ -73,6 +73,8 @@ public final class TaskState {
     public static final class Child {
         public String id, taskId, assignment, status, result, transcript;
         public String mode="worker", allowedTools="", model, modelTier="inherit";
+        /** 经 subagent_type 派发时的定义名（W6）：随记录落盘，续跑时按名重新找到定义、沿用它的角色提示词；旧记录为 null */
+        public String subagentType;
         public boolean isolatedOutput;
         public String outputDir;
         public int contextTokens,maxContextTokens,inputTokens,outputTokens,reasoningTokens;

@@ -1,6 +1,12 @@
 package com.minion.core.plugins;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.minion.core.agent.AgentDefinitions;
+import com.minion.core.hooks.HookSystem;
+import com.minion.core.mcp.McpServer;
 import com.minion.core.security.ProjectTrustStore;
+import com.minion.core.security.TrustedExecutable;
 import com.minion.core.skills.Skill;
 import com.minion.core.skills.SkillManager;
 
@@ -9,41 +15,188 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
- * 已启用且健康的插件装载 skills/commands/agents 资料级能力。
- * hooks/MCP/LSP/statusLine 尚无执行接线，无论信任状态均明确展示为不支持且不会执行。
+ * 已启用且健康的插件装载 skills/commands/agents 资料级能力，并复核 hooks / mcpServers 这两类可执行能力
+ * （2026-12-07 内网效能升级 W6）。
+ *
+ * <p>可执行能力<b>绝不静默启用</b>：每条 hook、每个 MCP 服务器各有一份信任规格（命令、参数、env、引用脚本内容
+ * 都在 SHA-256 指纹里），指纹已在信任库里的才进 {@link Runtime#hooks} / {@link Runtime#mcpServers}；
+ * 没批准的被阻止并逐条记进 {@link Runtime#pendingTrust}，等 {@code /plugin approve <插件名>} 或启用时的确认。
+ * 信任复核被 {@code trust.store.v2=false} 关掉时照其余可执行配置的口径放行，但在 {@link Runtime#trustNotices} 里明示。
+ *
+ * <p>lsp / statusLine 仍然没有执行接线，无论信任状态都明确列为不支持、不会执行。
  */
 public final class PluginLoader {
 
     public static final class Runtime {
         public final List<Skill> skills = new ArrayList<Skill>();
         public final List<PluginCommand> commands = new ArrayList<PluginCommand>();
-        public final List<com.minion.core.agent.AgentDefinitions.Definition> agents =
-                new ArrayList<com.minion.core.agent.AgentDefinitions.Definition>();
+        public final List<AgentDefinitions.Definition> agents = new ArrayList<AgentDefinitions.Definition>();
+        /** 已过信任复核、可以直接附到会话上的插件 hook */
+        public final List<HookSystem.PluginHook> hooks = new ArrayList<HookSystem.PluginHook>();
+        /** 已过信任复核、可以登记进 McpManager 的托管 MCP 声明 */
+        public final List<ManagedMcp> mcpServers = new ArrayList<ManagedMcp>();
+        /** 每个已启用插件的全部可执行能力（待批准与已批准都在），供审批界面与清单用 */
+        public final List<Approval> approvals = new ArrayList<Approval>();
+        /** 确实没有执行接线的声明（lsp / statusLine） */
         public final List<String> unsupportedCapabilities = new ArrayList<String>();
         public final List<String> loadIssues = new ArrayList<String>();
-        /** 兼容旧调用方；插件声明不再提供误导性的“信任后即可执行”入口。 */
+        /** 未获批准、已被阻止的 hook / mcpServers，每条一句 */
         public final List<String> pendingTrust = new ArrayList<String>();
-    }
+        /** 信任复核关闭时可执行能力未经复核就启用的明示 */
+        public final List<String> trustNotices = new ArrayList<String>();
 
-    public static final class PluginCommand {
-        public final String plugin;
-        public final String name;
-        public final String promptBody;
+        /** 某个插件还没批准的可执行能力 */
+        public List<Approval> pendingApprovalsOf(String plugin) {
+            List<Approval> out = new ArrayList<Approval>();
+            for (Approval a : approvals) if (a.plugin.equals(plugin) && !a.approved) out.add(a);
+            return out;
+        }
 
-        PluginCommand(String plugin, String name, String promptBody) {
-            this.plugin = plugin;
-            this.name = name;
-            this.promptBody = promptBody;
+        /** 某个插件有没有声明任何可执行能力（批准过与否都算） */
+        public boolean hasExecutables(String plugin) {
+            for (Approval a : approvals) if (a.plugin.equals(plugin)) return true;
+            return false;
         }
     }
 
+    /** commands/&lt;名&gt;.md：frontmatter（description / argument-hint）之后的正文是提示模板 */
+    public static final class PluginCommand {
+        public final String plugin;
+        public final String name;
+        /** 提示模板：可含 $ARGUMENTS 与 ${CLAUDE_PLUGIN_ROOT} */
+        public final String promptBody;
+        /** frontmatter description（没写为空） */
+        public final String description;
+        /** frontmatter argument-hint（没写为空） */
+        public final String argumentHint;
+        /** 插件目录（缓存里的绝对路径） */
+        public final Path dir;
+
+        PluginCommand(String plugin, String name, String promptBody, String description, String argumentHint, Path dir) {
+            this.plugin = plugin;
+            this.name = name;
+            this.promptBody = promptBody;
+            this.description = description;
+            this.argumentHint = argumentHint;
+            this.dir = dir;
+        }
+
+        /** 解析一个 commands/&lt;名&gt;.md：frontmatter（description / argument-hint）之后的正文是提示模板 */
+        public static PluginCommand parse(String plugin, String name, Path dir, String text) {
+            String description = "", hint = "";
+            String content = text.startsWith("\uFEFF") ? text.substring(1) : text;
+            String body = content;
+            if (content.startsWith("---")) {
+                int end = content.indexOf("\n---", 3);
+                if (end >= 0) {
+                    for (String line : content.substring(3, end).split("\n")) {
+                        int colon = line.indexOf(':');
+                        if (colon <= 0) continue;
+                        String key = line.substring(0, colon).trim();
+                        String value = line.substring(colon + 1).trim().replace("\"", "");
+                        if ("description".equals(key)) description = value;
+                        else if ("argument-hint".equals(key) || "argumentHint".equals(key)) hint = value;
+                    }
+                    int lineEnd = content.indexOf('\n', end + 1);
+                    // 换行统一成 \n：提示模板的发包内容不随文件是 CRLF 还是 LF 而变
+                    body = lineEnd < 0 ? "" : content.substring(lineEnd + 1)
+                            .replace("\r\n", "\n").replaceFirst("^[\\n]+", "");
+                }
+            }
+            return new PluginCommand(plugin, name, body.replaceAll("[\\r\\n\\s]+$", ""), description, hint,
+                    dir.toAbsolutePath().normalize());
+        }
+
+        /** 命名空间写法 */
+        public String qualified() { return plugin + ":" + name; }
+
+        /** 给补全弹层 / 清单用的一句话说明 */
+        public String summary() {
+            return description.isEmpty() ? "插件命令" : description;
+        }
+
+        /**
+         * 把模板展开成要发给模型的文本：${CLAUDE_PLUGIN_ROOT} 换成插件目录；$ARGUMENTS 换成用户给的参数。
+         * 正文里没有 $ARGUMENTS 却带了参数时，参数跟在正文后面，不丢。
+         */
+        public String expand(String arguments) {
+            String args = arguments == null ? "" : arguments.trim();
+            String out = promptBody.replace("${CLAUDE_PLUGIN_ROOT}", dir.toString());
+            if (out.contains("$ARGUMENTS")) return out.replace("$ARGUMENTS", args);
+            return args.isEmpty() ? out : out + "\n\n参数: " + args;
+        }
+    }
+
+    /** 插件声明的一个 MCP 服务器（已过复核才进入 {@link Runtime#mcpServers}） */
+    public static final class ManagedMcp {
+        public final String plugin;
+        /** 插件清单里的键 */
+        public final String serverId;
+        /** 名字固定为 {@link #managedName}，enabled = true；只在内存里，不进 mcp.json */
+        public final McpServer server;
+        /** 信任复核开着时的规格（连接前再核一次）；复核关闭 = null */
+        public final TrustedExecutable spec;
+        public final ProjectTrustStore trustStore;
+
+        ManagedMcp(String plugin, String serverId, McpServer server, TrustedExecutable spec,
+                ProjectTrustStore trustStore) {
+            this.plugin = plugin;
+            this.serverId = serverId;
+            this.server = server;
+            this.spec = spec;
+            this.trustStore = trustStore;
+        }
+    }
+
+    /** 插件的一项可执行能力（一条 hook 或一个 MCP 服务器）与它的信任规格 */
+    public static final class Approval {
+        public static final String KIND_HOOK = "hook";
+        public static final String KIND_MCP = "mcp";
+        public final String plugin;
+        public final String kind;
+        /** 人看的名字，如「Hook PreToolUse（Bash|Write）」「MCP 服务 tools」 */
+        public final String label;
+        /** 要执行什么：命令与参数、环境变量的名字（值不显示）、引用脚本；审批弹窗与 /plugin 清单用 */
+        public final String detail;
+        public final TrustedExecutable spec;
+        /** 这次装载时是否已获批准 */
+        public final boolean approved;
+
+        Approval(String plugin, String kind, String label, String detail, TrustedExecutable spec, boolean approved) {
+            this.plugin = plugin;
+            this.kind = kind;
+            this.label = label;
+            this.detail = detail;
+            this.spec = spec;
+            this.approved = approved;
+        }
+    }
+
+    /** 托管 MCP 服务器的名字：<插件>:<服务>，与用户在 mcp.json 里配的服务器不会重名 */
+    public static String managedName(String plugin, String serverId) {
+        return com.minion.core.mcp.McpManager.MANAGED_PREFIX + plugin + ":" + serverId;
+    }
+
     private final PluginInstaller installer;
+    /** jar 目录的用户级信任库；null = 没有信任库可用，可执行能力一律记为待批准 */
+    private final ProjectTrustStore trustStore;
+    /** 是否做信任复核（trust.store.v2）；关掉 = 应急排障，可执行能力不经复核即启用，但明示 */
+    private final boolean trustReview;
 
     public PluginLoader(PluginInstaller installer, ProjectTrustStore trustStore) {
+        this(installer, trustStore, true);
+    }
+
+    public PluginLoader(PluginInstaller installer, ProjectTrustStore trustStore, boolean trustReview) {
         this.installer = installer;
+        this.trustStore = trustStore;
+        this.trustReview = trustReview;
     }
 
     public Runtime loadEnabled() {
@@ -58,8 +211,8 @@ public final class PluginLoader {
             Path dir = installed.cacheDir;
             loadSkills(installed, dir, out);
             loadCommands(installed, dir, out);
-            loadAgents(dir, out);
-            collectUnsupportedCapabilities(installed, dir, out);
+            loadAgents(installed, dir, out);
+            loadExecutables(installed, dir, out);   // 里面顺带把 lsp / statusLine 列为不支持
         }
         return out;
     }
@@ -79,45 +232,224 @@ public final class PluginLoader {
         Path commands = dir.resolve("commands");
         if (!Files.isDirectory(commands)) return;
         try (DirectoryStream<Path> files = DirectoryStreamUtil.markdown(commands)) {
-            for (Path file : files) {
-                String name = file.getFileName().toString();
-                name = name.substring(0, name.length() - 3);
+            List<Path> sorted = new ArrayList<Path>();
+            for (Path file : files) sorted.add(file);
+            Collections.sort(sorted, (a, b) -> a.getFileName().toString().compareTo(b.getFileName().toString()));
+            for (Path file : sorted) {
+                String fileName = file.getFileName().toString();
+                String name = fileName.substring(0, fileName.length() - 3);
+                if (!validCommandName(name)) {
+                    out.loadIssues.add(installed.name + " 命令 " + fileName + " 已跳过：名字不能为空，"
+                            + "也不能含空白、冒号或斜杠");
+                    continue;
+                }
                 String body = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-                out.commands.add(new PluginCommand(installed.name, name, body));
+                out.commands.add(PluginCommand.parse(installed.name, name, dir, body));
             }
         } catch (Exception e) {
             out.loadIssues.add(installed.name + " commands 读取失败: " + e.getMessage());
         }
     }
 
-    private void loadAgents(Path dir, Runtime out) {
+    /** 命令名进的是 /<插件>:<命令>，所以不能带空白、冒号（命名空间分隔符）、斜杠 */
+    static boolean validCommandName(String name) {
+        return name != null && !name.isEmpty() && name.length() <= 64
+                && name.matches("[^\\s:/\\\\]+");
+    }
+
+    private void loadAgents(PluginInstaller.Installed installed, Path dir, Runtime out) {
         Path agents = dir.resolve("agents");
         if (!Files.isDirectory(agents)) return;
         try (DirectoryStream<Path> files = DirectoryStreamUtil.markdown(agents)) {
             for (Path file : files) {
-                com.minion.core.agent.AgentDefinitions.Definition definition =
-                        com.minion.core.agent.AgentDefinitions.parse(file);
+                AgentDefinitions.Definition definition =
+                        AgentDefinitions.parse(file, AgentDefinitions.pluginSource(installed.name));
                 if (definition != null) out.agents.add(definition);
             }
         } catch (Exception e) {
-            out.loadIssues.add("agents 读取失败: " + e.getMessage());
+            out.loadIssues.add(installed.name + " agents 读取失败: " + e.getMessage());
         }
     }
 
-    private void collectUnsupportedCapabilities(PluginInstaller.Installed installed, Path dir, Runtime out) {
+    /** hooks 与 mcpServers：逐条建信任规格、复核；过了才进 Runtime，没过的记入 pendingTrust */
+    private void loadExecutables(PluginInstaller.Installed installed, Path dir, Runtime out) {
+        PluginManifest m;
         try {
-            PluginManifest m = PluginManifest.load(dir);
-            for (String command : m.hookCommands)
-                out.unsupportedCapabilities.add(installed.name + " hook → 当前不支持，不会执行: " + command);
-            for (java.util.Map.Entry<String, com.google.gson.JsonObject> e : m.mcpServers.entrySet())
-                out.unsupportedCapabilities.add(installed.name + " mcp:" + e.getKey() + " → 当前不支持，不会连接或执行");
-            for (java.util.Map.Entry<String, String> e : m.lspServers.entrySet())
-                out.unsupportedCapabilities.add(installed.name + " lsp:" + e.getKey() + " → 当前不支持，不会启动");
-            if (m.statusLine != null && !m.statusLine.isEmpty())
-                out.unsupportedCapabilities.add(installed.name + " statusLine → 当前不支持，不会执行: " + m.statusLine);
+            m = PluginManifest.load(dir);
         } catch (Exception e) {
             out.loadIssues.add(installed.name + " manifest 读取失败: " + e.getMessage());
+            return;
         }
+        collectUnsupportedCapabilities(m, installed.name, out);
+        String plugin = installed.name;
+        // 复核关闭时不给 hook 信任库：执行前那次复核也一并跳过（与项目 hook 在 trust.store.v2=false 时相同）
+        ProjectTrustStore hookStore = trustReview ? trustStore : null;
+        List<HookSystem.PluginHook> hooks;
+        try {
+            hooks = HookSystem.parsePluginHooks(dir, plugin, hookStore);
+        } catch (Exception invalid) {
+            out.loadIssues.add(plugin + " hooks/hooks.json 无效，它的 hook 一条都不接: " + invalid.getMessage());
+            hooks = Collections.emptyList();
+        }
+        for (HookSystem.PluginHook h : hooks) {
+            String matcher = h.matcher();
+            String label = "Hook " + h.event() + (matcher.isEmpty() ? "" : "（" + matcher + "）");
+            Approval approval = review(out, plugin, Approval.KIND_HOOK, label,
+                    "命令: " + h.command() + scriptsOf(h.spec()), h.spec());
+            if (approval.approved) out.hooks.add(h);
+        }
+        for (Map.Entry<String, JsonObject> e : new TreeMap<String, JsonObject>(m.mcpServers).entrySet()) {
+            String id = e.getKey();
+            if (!id.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")) {
+                out.loadIssues.add(plugin + " 的 MCP 服务 " + id + " 已跳过：名字只能用字母、数字、_ . -");
+                continue;
+            }
+            ManagedMcp managed = managedMcp(plugin, id, e.getValue(), dir);
+            if (managed == null) {
+                out.loadIssues.add(plugin + " 的 MCP 服务 " + id + " 已跳过：stdio 要有 command，远程传输要有 url；"
+                        + "args 须是字符串数组，env / headers 须是字符串对");
+                continue;
+            }
+            Approval approval = review(out, plugin, Approval.KIND_MCP, "MCP 服务 " + id,
+                    detailOf(managed), managed.spec);
+            if (approval.approved) out.mcpServers.add(managed);
+        }
+    }
+
+    /**
+     * 复核一项可执行能力，登记它的批准状态。复核开着：指纹已在信任库才算批准，否则阻止并记入 pendingTrust。
+     * 复核关闭（trust.store.v2=false）：算已批准，但在 trustNotices 里写明没有复核过。
+     */
+    private Approval review(Runtime out, String plugin, String kind, String label, String detail,
+            TrustedExecutable spec) {
+        boolean approved;
+        if (!trustReview) {
+            approved = true;
+            out.trustNotices.add(plugin + " " + label + "：trust.store.v2=false，信任复核已关闭，未经复核即启用");
+        } else {
+            approved = trustStore != null && trustStore.isTrusted(spec);
+        }
+        Approval approval = new Approval(plugin, kind, label, detail, spec, approved);
+        out.approvals.add(approval);
+        if (!approved)
+            out.pendingTrust.add(plugin + " " + label + " 未获批准，不会执行或连接。" + detail
+                    + "（/plugin approve " + plugin + " 查看并批准）");
+        return approval;
+    }
+
+    /** 清单里的一条 mcpServers 声明 → 托管服务器；结构不对（缺 command / url、字段类型不对、JSON 畸形）返回 null */
+    ManagedMcp managedMcp(String plugin, String id, JsonObject spec, Path dir) {
+        try {
+            return buildManagedMcp(plugin, id, spec, dir);
+        } catch (RuntimeException malformed) {   // 单条声明畸形只跳过它自己，不让整个插件的装载失败
+            return null;
+        }
+    }
+
+    private ManagedMcp buildManagedMcp(String plugin, String id, JsonObject spec, Path dir) {
+        if (spec == null) return null;
+        McpServer server = new McpServer();
+        server.name = managedName(plugin, id);
+        String transport = text(spec, "transport", text(spec, "type", McpServer.STDIO));
+        if ("http".equalsIgnoreCase(transport)) transport = McpServer.STREAMABLE;
+        server.transport = McpServer.normalizedTransport(transport);
+        TrustedExecutable trustSpec;
+        if (McpServer.STDIO.equals(server.transport)) {
+            server.command = expandRoot(text(spec, "command", ""), dir);
+            if (server.command.trim().isEmpty()) return null;
+            server.args = stringList(spec.get("args"), dir);
+            if (server.args == null) return null;
+            if (spec.has("env") && spec.get("env").isJsonObject()) {
+                for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("env").entrySet()) {
+                    if (!isString(e.getValue())) return null;
+                    server.env.put(e.getKey(), expandRoot(e.getValue().getAsString(), dir));
+                }
+            }
+            StringBuilder cmdLike = new StringBuilder(server.command);
+            for (String a : server.args) cmdLike.append(' ').append(a);
+            trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
+                    "user", server.command, server.args, server.env, "",
+                    TrustedExecutable.referencedScripts(cmdLike.toString(), dir));
+        } else {
+            server.url = text(spec, "url", "");
+            if (server.url.trim().isEmpty()) return null;
+            if (spec.has("headers") && spec.get("headers").isJsonObject()) {
+                for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("headers").entrySet()) {
+                    if (!isString(e.getValue())) return null;
+                    server.headers.put(e.getKey(), e.getValue().getAsString());
+                }
+            }
+            // 远程服务器没有本地子进程，但它带来的工具照样能做事：地址与请求头同样纳入批准
+            trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
+                    "user", server.url.trim(), new ArrayList<String>(), server.headers, "",
+                    new ArrayList<Path>());
+        }
+        server.enabled = true;
+        // 复核关闭时不带信任库：连接前那次复核一并跳过
+        return new ManagedMcp(plugin, id, server, trustSpec, trustReview ? trustStore : null);
+    }
+
+    private static String expandRoot(String value, Path dir) {
+        return value.replace("${CLAUDE_PLUGIN_ROOT}", dir.toAbsolutePath().normalize().toString());
+    }
+
+    /** args：字符串数组才认；混进非字符串（数字 / 对象 / null）返回 null */
+    private static List<String> stringList(JsonElement array, Path dir) {
+        List<String> out = new ArrayList<String>();
+        if (array == null || array.isJsonNull()) return out;
+        if (!array.isJsonArray()) return null;
+        for (JsonElement e : array.getAsJsonArray()) {
+            if (!isString(e)) return null;
+            out.add(expandRoot(e.getAsString(), dir));
+        }
+        return out;
+    }
+
+    private static String text(JsonObject o, String key, String fallback) {
+        return o != null && o.has(key) && isString(o.get(key)) ? o.get(key).getAsString() : fallback;
+    }
+
+    /** 清单里的标量只认字符串：数字 / 布尔不悄悄转成字符串（写错的声明按畸形处理：跳过这一条并说明） */
+    private static boolean isString(JsonElement e) {
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString();
+    }
+
+    /** stdio：命令与参数、环境变量的名字、引用脚本；远程：地址与请求头的名字（值一律不显示） */
+    private static String detailOf(ManagedMcp managed) {
+        StringBuilder sb = new StringBuilder();
+        if (McpServer.STDIO.equals(managed.server.transport)) {
+            sb.append("命令: ").append(managed.spec.command);
+            for (String arg : managed.spec.args) sb.append(' ').append(arg);
+            sb.append(envNames("；环境变量", managed.spec.env)).append(scriptsOf(managed.spec));
+        } else {
+            sb.append("地址: ").append(managed.server.url).append(envNames("；请求头", managed.spec.env));
+        }
+        return sb.toString();
+    }
+
+    /** 引用脚本（内容指纹已记录）的名字；没有就空 */
+    private static String scriptsOf(TrustedExecutable spec) {
+        if (spec.referencedScripts.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder("；引用脚本（内容已记入指纹）: ");
+        for (int i = 0; i < spec.referencedScripts.size(); i++) {
+            if (i > 0) sb.append("、");
+            sb.append(spec.referencedScripts.get(i).getFileName());
+        }
+        return sb.toString();
+    }
+
+    /** 环境变量的名字（值不显示）；没有就空 */
+    private static String envNames(String prefix, Map<String, String> env) {
+        if (env == null || env.isEmpty()) return "";
+        return prefix + "（值不显示）: " + String.join("、", env.keySet());   // TreeMap：键序稳定
+    }
+
+    /** lsp / statusLine：确实没有执行接线的声明，明确列为不支持 */
+    private static void collectUnsupportedCapabilities(PluginManifest m, String plugin, Runtime out) {
+        for (Map.Entry<String, String> e : m.lspServers.entrySet())
+            out.unsupportedCapabilities.add(plugin + " lsp:" + e.getKey() + " → 当前不支持，不会启动");
+        if (m.statusLine != null && !m.statusLine.isEmpty())
+            out.unsupportedCapabilities.add(plugin + " statusLine → 当前不支持，不会执行: " + m.statusLine);
     }
 
     public PluginInstaller installer() { return installer; }

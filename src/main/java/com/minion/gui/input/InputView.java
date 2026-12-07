@@ -713,7 +713,8 @@ public class InputView extends VBox {
             CompletionParser.Token t = CompletionParser.parse(text, caret);
             switch (t.mode) {
                 case SLASH:
-                    popup.show(frame, SlashSuggester.all(manager.currentSkills()), t.query);
+                    // 技能 + 插件命令（/<插件>:<命令>，标 [插件:<名>]）一起进补全
+                    popup.show(frame, SlashSuggester.all(manager.currentSkills(), manager.pluginCommandsSnapshot()), t.query);
                     lastToken = t;
                     break;
                 case SLASH_SKILL:

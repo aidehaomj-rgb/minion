@@ -265,7 +265,8 @@ public final class PluginInstaller {
             root.add("enabledPlugins", arr);
             writeAtomically(enabledFile(), root.toString().getBytes(StandardCharsets.UTF_8));
             return (enabled ? "已启用 " : "已停用 ") + pluginName
-                    + (enabled ? "（技能/命令生效需 /reload-plugins 或新会话）" : "（下一轮起完全失效）");
+                    + (enabled ? "（技能/命令生效需 /reload-plugins 或新会话）"
+                               : "（已打开的会话要等 /plugin reload 或新会话才看不到它的技能）");
         } catch (Exception e) {
             return "写入启用状态失败: " + e.getMessage();
         }

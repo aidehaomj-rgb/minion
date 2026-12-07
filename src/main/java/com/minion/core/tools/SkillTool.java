@@ -189,14 +189,15 @@ public class SkillTool implements Tool {
     }
 
     /** §7.1 fork：复用主会话已经装配好的工具及权限链，再按 allowed-tools 收窄。
-     *  不能在子代理里另造 Read/Write/Office 工具，否则会绕过会话插件、检查点和后台账本。 */
+     *  不能在子代理里另造 Read/Write/Office 工具，否则会绕过会话插件、检查点和后台账本。
+     *  W6：frontmatter 的 agent 按同名查子代理定义，fork 子代理沿用它的角色提示词；工具面仍只由技能自己的 allowed-tools 决定。 */
     private ToolResult runForked(Skill skill, String expandedBody, String argsText) {
         try {
             ToolRegistry sub = forkRegistry(skill.allowedTools);
             String assignment = "按技能 " + skill.name + " 的方法执行：\n\n" + baseDirHeader(skill) + expandedBody
                     + (argsText == null ? "" : "\n\n用户参数: " + argsText)
                     + "\n\n完成后给出结果和真实产物路径（不包含中间步骤全文）。";
-            SubAgentLoop fork = new SubAgentLoop(loop.buildSystemPrompt(), assignment,
+            SubAgentLoop fork = new SubAgentLoop(loop.forkSystemPrompt(skill.agent), assignment,
                     loop.workspace().workDir(), loop.llmClient(), sub, loop.confirmGate(),
                     new com.minion.core.agent.AgentUi() {
                         public void onContent(String s) { }

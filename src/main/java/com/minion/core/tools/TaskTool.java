@@ -69,7 +69,8 @@ public class TaskTool implements Tool {
         describe(props, "mode", "可选，默认 worker。worker=可读写；explore=只读调查（不改文件）；plan=只读规划。");
         describe(props, "modelTier", "可选，默认 inherit。只支持 inherit/fast/strong/vision；层级必须已在设置/config 中映射到现有模型，未配置则派发前拒绝。");
         describe(props, "allowedTools", "可选。逗号分隔的工具名白名单，限制子 agent 可用的工具。");
-        describe(props, "subagent_type", "可选。general-purpose/Explore/Plan，或 .minion/agents/*.md 里定义的名称。");
+        describe(props, "subagent_type", "可选。general-purpose/Explore/Plan，或 .minion/agents/*.md 与已启用插件的 agents/*.md 里定义的名称"
+                + "（定义的正文就是该子 agent 的角色要求；定义写了 modelTier 而这里没给时按定义的层级；/agents 查看清单）。");
         typed(props, "run_in_background", "boolean",
                 "可选。true=后台执行：立即返回 childId，可继续派发其他子 agent，之后用 AgentControl child_wait 等待；"
                         + "省略或 false=同步执行，等子 agent 返回才继续。");

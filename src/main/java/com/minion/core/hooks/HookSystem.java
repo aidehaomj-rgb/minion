@@ -50,6 +50,11 @@ import java.util.regex.PatternSyntaxException;
  * 进程异常杀进程树并按 hooks.timeoutBehavior（仅 ask|deny，无 continue）处理；headless 由调用方
  * 把 ask 转 deny。同事件多 hook 并行，权限决策按最严格合并。Hook allow 不跳过任何工具自检、
  * safetyCheck 或宿主权限回调（PreToolUse 先于权限管线但只收紧不放宽）。
+ *
+ * <p>2026-12-07（内网效能升级 W6）：除了项目的 cc-hooks.json，还可以附着<b>插件 hook</b>
+ * （{@link PluginHook}，来自插件包的 hooks/hooks.json）。两者共用事件点、匹配与执行，区别是：
+ * 插件 hook 在插件目录里运行，信任规格记在 jar 目录的用户级信任库（类型 plugin），执行前按它逐条复核；
+ * 装配方只附着已批准的条目。hook 进程现在挂进 Windows Job，正常退出后它留下的后台子孙进程一并结束。
  */
 public final class HookSystem {
 
@@ -115,10 +120,30 @@ public final class HookSystem {
         String event, matcher, command;
         long timeoutMs = DEFAULT_TIMEOUT_MS;
         boolean explicitTimeout;
+        /** 插件 hook 专有（项目 hook 全为 null，指纹口径不变）：进程工作目录、信任规格的类型 / 编号 / 作用域、复核用的信任库 */
+        Path dir;
+        String trustType, trustId, scope;
+        com.minion.core.security.ProjectTrustStore pluginTrust;
     }
 
+    /**
+     * 插件贡献的一条 hook（2026-12-07 W6）：来自插件包的 hooks/hooks.json（与本系统同一结构）。
+     * 由 {@link #parsePluginHooks} 解析；装配方只把<b>已过信任复核</b>的条目经 {@link #attachPluginHooks} 附到会话上。
+     */
+    public static final class PluginHook {
+        final Hook hook;
+        PluginHook(Hook hook) { this.hook = hook; }
+
+        public String event() { return hook.event; }
+        public String matcher() { return hook.matcher == null ? "" : hook.matcher; }
+        public String command() { return hook.command; }
+        /** 信任规格：命令 / 引用脚本内容都在指纹里，批准落盘后任一变化即失效 */
+        public com.minion.core.security.TrustedExecutable spec() { return HookSystem.specOf(hook, hook.dir); }
+    }
     private final Path root, config;
     private volatile List<Hook> approvedHooks;
+    /** 已附着的插件 hook（每条自带工作目录与信任库；空 = 没有插件 hook） */
+    private volatile List<Hook> pluginHooks = Collections.emptyList();
     private volatile String approvedHash;
     private final AtomicLong epoch = new AtomicLong();
     /** §10.9 持续信任：附加后 approve 落盘指纹、tryResumeFromTrust 跨会话续用、执行前逐条复核 */
@@ -133,17 +158,76 @@ public final class HookSystem {
     public void attachTrustStore(com.minion.core.security.ProjectTrustStore store) { this.trustStore = store; }
     public com.minion.core.security.ProjectTrustStore trustStore() { return trustStore; }
 
-    /** 单 hook 的可执行指纹规格：id=event|matcher|command 压缩（重排不影响），引用脚本纳入内容 */
+    /**
+     * 单 hook 的可执行指纹规格：id=event|matcher|command 压缩（重排不影响），引用脚本纳入内容。
+     * 根目录取这条 hook 自己的：项目 hook 是项目目录，插件 hook 是插件目录（与装载时 {@link PluginHook#spec()} 同一口径）。
+     */
     com.minion.core.security.TrustedExecutable specOf(Hook h) {
+        return specOf(h, h.dir == null ? root : h.dir);
+    }
+
+    /** 项目 hook：类型 hook / 作用域 project / 根为项目目录（口径与 W6 之前逐字段相同，旧批准继续有效）；
+     *  插件 hook：类型 plugin、编号 plugin:&lt;名&gt;:hook:&lt;短哈希&gt;、作用域 user、根为插件目录 */
+    private static com.minion.core.security.TrustedExecutable specOf(Hook h, Path base) {
         String rawId = h.event + "|" + (h.matcher == null ? "" : h.matcher) + "|" + h.command;
         return com.minion.core.security.TrustedExecutable.of(
-                com.minion.core.security.TrustedExecutable.TYPE_HOOK,
-                com.minion.core.security.TrustedExecutable.shortId(rawId),
-                "project", h.command,
+                h.trustType == null ? com.minion.core.security.TrustedExecutable.TYPE_HOOK : h.trustType,
+                h.trustId == null ? com.minion.core.security.TrustedExecutable.shortId(rawId) : h.trustId,
+                h.scope == null ? "project" : h.scope,
+                h.command,
                 java.util.Collections.<String>emptyList(),
                 java.util.Collections.<String, String>emptyMap(),
-                root.toString(),
-                com.minion.core.security.TrustedExecutable.referencedScripts(h.command, root));
+                base.toString(),
+                com.minion.core.security.TrustedExecutable.referencedScripts(h.command, base));
+    }
+
+    /**
+     * 解析插件包的 hooks/hooks.json（结构与项目的 cc-hooks.json 相同）。命令里的 {@code ${CLAUDE_PLUGIN_ROOT}}
+     * 换成插件目录的绝对路径（解析后才开始算指纹，所以写不写这个变量不影响批准）。配置无效抛 IOException（该插件不接 hook）。
+     * 指纹里有插件目录与引用脚本的真实路径：插件升级换了缓存目录、或脚本内容变了，都要重新批准。
+     */
+    public static List<PluginHook> parsePluginHooks(Path pluginDir, String pluginName,
+            com.minion.core.security.ProjectTrustStore trustStore) throws IOException {
+        Path file = pluginDir.resolve("hooks").resolve("hooks.json");
+        if (!Files.isRegularFile(file)) return Collections.emptyList();
+        if (Files.size(file) > MAX_CONFIG) throw new IOException("hooks.json 超过 64KiB: " + file);
+        List<Hook> parsed = parse(Files.readAllBytes(file));
+        Path dir = pluginDir.toAbsolutePath().normalize();
+        String prefix = "plugin:" + pluginName + ":hook:";
+        List<PluginHook> out = new ArrayList<PluginHook>();
+        for (Hook h : parsed) {
+            h.command = h.command.replace("${CLAUDE_PLUGIN_ROOT}", dir.toString());
+            h.dir = dir;
+            h.trustType = com.minion.core.security.TrustedExecutable.TYPE_PLUGIN;
+            h.trustId = prefix + com.minion.core.security.TrustedExecutable.shortId(
+                    h.event + "|" + (h.matcher == null ? "" : h.matcher) + "|" + h.command);
+            h.scope = "user";
+            h.pluginTrust = trustStore;
+            out.add(new PluginHook(h));
+        }
+        return out;
+    }
+
+    /** 附着插件 hook（装配方先做信任复核；这里不再问）。传空表 = 全部摘除，正在执行的那一次跑完为止 */
+    public void attachPluginHooks(List<PluginHook> hooks) {
+        if (hooks == null || hooks.isEmpty()) {
+            pluginHooks = Collections.emptyList();
+            return;
+        }
+        List<Hook> copy = new ArrayList<Hook>(hooks.size());
+        for (PluginHook h : hooks) if (h != null && h.hook != null) copy.add(h.hook);
+        pluginHooks = Collections.unmodifiableList(copy);
+    }
+
+    /** 当前参与匹配的 hook：项目 hook（已批准的）+ 插件 hook（已附着的） */
+    private List<Hook> activeHooks() {
+        List<Hook> project = approvedHooks, plugin = pluginHooks;
+        if (project == null || project.isEmpty()) return plugin == null ? Collections.<Hook>emptyList() : plugin;
+        if (plugin == null || plugin.isEmpty()) return project;
+        List<Hook> both = new ArrayList<Hook>(project.size() + plugin.size());
+        both.addAll(project);
+        both.addAll(plugin);
+        return both;
     }
 
     /**
@@ -197,13 +281,12 @@ public final class HookSystem {
         approvedHash = null;
     }
 
-    public boolean enabled() { return approvedHooks != null; }
+    /** 有没有任何 hook 可跑（项目 hook 已批准，或附着了插件 hook） */
+    public boolean enabled() { return approvedHooks != null || !pluginHooks.isEmpty(); }
 
     /** 是否存在匹配该事件+目标（工具名等）的已批准 hook（先查后跑，便宜路径） */
     public boolean matches(String event, String target) {
-        List<Hook> hooks = approvedHooks;
-        if (hooks == null) return false;
-        for (Hook h : hooks)
+        for (Hook h : activeHooks())
             if (h.event.equals(event) && matcherMatches(h.matcher, target)) return true;
         return false;
     }
@@ -214,8 +297,8 @@ public final class HookSystem {
      * blocked=true 时调用方必须拒绝后续动作；ask=true 时 headless 场景按 deny 处理。
      */
     public Outcome run(String event, String target, JsonObject payload) throws InterruptedException {
-        List<Hook> hooks = approvedHooks;
-        if (hooks == null) return Outcome.PASS;
+        List<Hook> hooks = activeHooks();
+        if (hooks.isEmpty()) return Outcome.PASS;
         List<Hook> matched = new ArrayList<Hook>();
         for (Hook h : hooks) if (h.event.equals(event) && matcherMatches(h.matcher, target)) matched.add(h);
         if (matched.isEmpty()) return Outcome.PASS;
@@ -232,12 +315,14 @@ public final class HookSystem {
             for (final Hook h : matched)
                 futures.add(pool.submit(() -> executeOne(h, stdin, myEpoch)));
             boolean blocked = false, ask = false, proceedStop = false;
+            int executed = 0;   // 真正起了进程的条数；被信任复核跳过的不计
             String reason = null, systemMessage = null;
             JsonObject updated = null;
             for (Future<Outcome> f : futures) {
                 Outcome one;
                 try { one = f.get(); }
                 catch (ExecutionException e) { one = new Outcome(false, true, "hook 执行异常", null, null, 1); }
+                executed += one.executed;
                 if (one.blocked) blocked = true;
                 if (one.ask) ask = true;
                 // 首个非空原因（阻断或 ask 的 reason 都要带回给调用方）
@@ -245,7 +330,7 @@ public final class HookSystem {
                 if (one.systemMessage != null && systemMessage == null) systemMessage = one.systemMessage;
                 if (one.updatedInput != null && updated == null) updated = one.updatedInput;
             }
-            return new Outcome(blocked, ask, reason, systemMessage, updated, matched.size());
+            return new Outcome(blocked, ask, reason, systemMessage, updated, executed);
         } finally {
             pool.shutdownNow();
         }
@@ -257,7 +342,9 @@ public final class HookSystem {
         if (Thread.currentThread().isInterrupted()) return new Outcome(false, true, "hook 取消", null, null, 1);
         // §10.9 执行前逐条复核：指纹变化（git pull/外部编辑/引用脚本内容变化）→ 不执行新内容，
         // 该条跳过（视为不存在），其余未变化 hook 照常；零子进程保证——检查在 ProcessBuilder 之前
-        com.minion.core.security.ProjectTrustStore ts = trustStore;
+        // （插件 hook 查的是它自己的信任库；trustStore 为 null = 装配时就没有信任库这一层）
+        com.minion.core.security.ProjectTrustStore ts =
+                h.pluginTrust != null ? h.pluginTrust : trustStore;
         if (ts != null && !ts.isTrusted(specOf(h))) {
             DiagnosticLog.warn("hooks", "hook 指纹变化未重新批准，跳过执行: " + clip(h.command, 120));
             return new Outcome(false, false, null,
@@ -266,14 +353,17 @@ public final class HookSystem {
         // SessionEnd 未显式配 timeout 时默认 1.5s（会话收尾不得被慢 hook 拖住）
         long timeout = SESSION_END.equals(h.event) && !h.explicitTimeout
                 ? Math.min(SESSION_END_TIMEOUT_MS, h.timeoutMs) : h.timeoutMs;
+        final Path workingDir = h.dir == null ? root : h.dir;   // 插件 hook 在插件目录里跑，命令里的相对脚本路径才找得到
         Process p = null;
         try {
             ProcessBuilder pb = onWindows()
                     ? new ProcessBuilder("cmd.exe", "/c", h.command)
                     : new ProcessBuilder("sh", "-c", h.command);
-            pb.directory(root.toFile());
+            pb.directory(workingDir.toFile());
             p = pb.start();
             final Process process = p;
+            // W6：hook 进程挂进 Job——它带出来的子孙进程一并收入，超时 / 中断时整棵树回收，正常退出后也不留后台进程
+            ProcessCleanup.track(process);
             final ByteArrayOutputStream stdout = new ByteArrayOutputStream(), stderr = new ByteArrayOutputStream();
             Thread drain = new Thread(() -> {
                 try (InputStream in = process.getInputStream()) {
@@ -305,6 +395,8 @@ public final class HookSystem {
                 DiagnosticLog.warn("hooks", "hook 超时被杀（" + h.event + "）: " + h.command);
                 return new Outcome(false, true, "hook 超时（" + timeout + "ms），按 ask 处理", null, null, 1);
             }
+            // 正常退出：关掉 Job 句柄，hook 留下的后台子孙进程随之结束
+            ProcessCleanup.release(process);
             if (epoch.get() != myEpoch) return new Outcome(false, true, "hook 已取消", null, null, 1);
             joinQuietly(drain);
             joinQuietly(drainErr);

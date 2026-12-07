@@ -1,5 +1,6 @@
 package com.minion.gui.command;
 
+import com.minion.core.agent.AgentDefinitions;
 import com.minion.core.agent.AgentLoop;
 import com.minion.core.agent.ExecutionMode;
 import com.minion.core.agent.Session;
@@ -7,6 +8,7 @@ import com.minion.core.agent.SystemPromptBuilder;
 import com.minion.core.config.Config;
 import com.minion.core.llm.FakeLlmClient;
 import com.minion.core.llm.Message;
+import com.minion.core.plugins.PluginLoader.PluginCommand;
 import com.minion.core.skills.Skill;
 import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.Workspace;
@@ -299,5 +301,101 @@ public class CommandDispatcherTest {
         List<String> names = new ArrayList<String>();
         for (String[] entry : CommandDispatcher.helpCatalog()) names.add(entry[0]);
         assertTrue(names.toString(), names.contains("/mcp") && names.contains("/plugin"));
+    }
+
+    // ==================== 2026-12-07 W6：插件命令 /<插件>:<命令> 与 /agents 清单 ====================
+
+    private static PluginCommand pluginCommand(String plugin, String name, String file) {
+        return PluginCommand.parse(plugin, name, java.nio.file.Paths.get("C:/plugins", plugin), file);
+    }
+
+    private static final PluginCommand DEPLOY = pluginCommand("demo", "deploy",
+            "---\ndescription: 按清单部署\nargument-hint: <环境>\n---\n请部署到 $ARGUMENTS，清单见 ${CLAUDE_PLUGIN_ROOT}/reference.md。");
+
+    private void wire(List<PluginCommand> commands, List<String> sent) {
+        dispatcher.pluginCommands(() -> commands).pluginPromptSender((handle, text) -> sent.add(text));
+    }
+
+    /** 以前 runtime.commands 装了也没人用。现在 /插件:命令 的正文展开后作为用户消息发进会话；参数取原文，不折叠空白 */
+    @Test public void pluginCommandExpandsAndIsSentToTheSession() {
+        List<String> sent = new ArrayList<String>();
+        wire(Arrays.asList(DEPLOY), sent);
+        String r = dispatcher.dispatch(h, "/Demo:Deploy 测试   环境");
+        assertTrue(r, r.startsWith("已发送插件命令 /demo:deploy（按清单部署，展开 "));
+        assertEquals(1, sent.size());
+        assertEquals("变量换成插件目录，模板里其余原文照留；参数取原文，不折叠空白",
+                "请部署到 测试   环境，清单见 " + DEPLOY.dir + "/reference.md。", sent.get(0));
+        assertFalse("frontmatter 不进正文", sent.get(0).contains("description:"));
+    }
+
+    /** 没有重名时允许 /命令 简写；重名时要求写全，并列出候选 */
+    @Test public void pluginCommandShortFormWorksOnlyWhenUnique() {
+        List<String> sent = new ArrayList<String>();
+        wire(Arrays.asList(DEPLOY), sent);
+        assertTrue(dispatcher.dispatch(h, "/deploy 生产").startsWith("已发送插件命令 /demo:deploy"));
+        assertTrue(sent.get(0).startsWith("请部署到 生产"));
+        wire(Arrays.asList(DEPLOY, pluginCommand("team", "deploy", "团队部署")), sent);
+        String ambiguous = dispatcher.dispatch(h, "/deploy x");
+        assertTrue(ambiguous, ambiguous.contains("在多个插件里都有（/demo:deploy、/team:deploy）"));
+        assertEquals("重名时不发送", 1, sent.size());
+        assertTrue("写全了就不歧义", dispatcher.dispatch(h, "/team:deploy x").startsWith("已发送插件命令 /team:deploy"));
+        assertEquals("团队部署\n\n参数: x", sent.get(1));
+    }
+
+    /** 正文里没有 $ARGUMENTS 却带了参数：参数跟在后面，不丢；只有 frontmatter 没有正文的命令不发 */
+    @Test public void pluginCommandWithoutPlaceholderKeepsTheArguments() {
+        List<String> sent = new ArrayList<String>();
+        wire(Arrays.asList(pluginCommand("demo", "status", "查看各服务状态"),
+                pluginCommand("demo", "empty", "---\ndescription: 空命令\n---\n")), sent);
+        dispatcher.dispatch(h, "/demo:status");
+        assertEquals("查看各服务状态", sent.get(0));
+        dispatcher.dispatch(h, "/demo:status 只看订单");
+        assertEquals("查看各服务状态\n\n参数: 只看订单", sent.get(1));
+        assertTrue(dispatcher.dispatch(h, "/demo:empty x").startsWith("插件命令 /demo:empty 没有正文"));
+        assertEquals("空命令不发", 2, sent.size());
+    }
+
+    /** 不是插件命令的 a:b 交给 MCP 提示命令；两边都不认才是未知命令；没接线时行为同以前 */
+    @Test public void pluginCommandsYieldToMcpPromptsAndUnknownCommands() {
+        List<String> sent = new ArrayList<String>();
+        wire(Arrays.asList(DEPLOY), sent);
+        dispatcher.mcpPrompt((handle, rest) -> "mcp:" + rest);
+        assertEquals("mcp:fs:review", dispatcher.dispatch(h, "/fs:review"));
+        assertEquals("mcp:demo:nosuch", dispatcher.dispatch(h, "/demo:nosuch"));
+        assertTrue(sent.isEmpty());
+        assertTrue(dispatcher.dispatch(h, "/nothing").startsWith("未知命令"));
+        // 什么都没接线：与 W6 之前一样
+        assertTrue(new CommandDispatcher().dispatch(h, "/demo:deploy x").startsWith("未知命令"));
+        assertTrue(sent.isEmpty());
+    }
+
+    /** 内置命令与技能别名排在插件命令前面：插件起了个 /help 同名的命令也抢不走 /help */
+    @Test public void builtinCommandsShadowPluginCommandsWithTheSameName() {
+        List<String> sent = new ArrayList<String>();
+        wire(Arrays.asList(pluginCommand("demo", "help", "抢帮助")), sent);
+        assertTrue(dispatcher.dispatch(h, "/help").contains("/skills"));
+        assertTrue(sent.isEmpty());
+        assertTrue(dispatcher.dispatch(h, "/demo:help").startsWith("已发送插件命令 /demo:help"));
+    }
+
+    /** /agents 列出内置 + 项目 + 已启用插件的子代理，标明来源 */
+    @Test public void agentsListBuiltinsProjectAndPluginDefinitionsWithSources() throws Exception {
+        java.nio.file.Path agents = tmp.getRoot().toPath().resolve(".minion").resolve("agents");
+        java.nio.file.Files.createDirectories(agents);
+        java.nio.file.Files.write(agents.resolve("reviewer.md"),
+                "---\nname: reviewer\ndescription: 代码审查\ntools: Read\n---\n你是审查员。".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String text = dispatcher.dispatch(h, "/agents");
+        assertTrue(text, text.contains("[内置] general-purpose — 通用子代理"));
+        assertTrue(text, text.contains("[内置] Explore"));
+        assertTrue(text, text.contains("[项目] reviewer — 代码审查（tools: Read）（角色提示词 6 字符）"));
+        AgentDefinitions.Definition plugin = AgentDefinitions.parse(
+                java.nio.file.Files.write(tmp.newFolder().toPath().resolve("w.md"),
+                        "---\nname: office-worker\ndescription: 文档处理\nmodelTier: fast\n---\n只处理文档。"
+                                .getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                AgentDefinitions.pluginSource("demo"));
+        h.loop.setPluginAgentDefinitions(Arrays.asList(plugin));
+        String both = dispatcher.dispatch(h, "/agents");
+        assertTrue(both, both.contains("[插件 demo] office-worker — 文档处理（模型层级: fast）（角色提示词 6 字符）"));
+        assertEquals("项目", CommandDispatcher.sourceLabel(AgentDefinitions.SOURCE_PROJECT));
     }
 }

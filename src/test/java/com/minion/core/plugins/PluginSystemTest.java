@@ -149,7 +149,10 @@ public class PluginSystemTest {
         assertEquals("旧版本保留", "1.0.0", installer.installed().get(0).version);
     }
 
-    /** 当前没有执行接线的声明必须明确标为不支持，信任状态也不会触发执行。 */
+    /**
+     * 没有执行接线的声明（statusLine / lsp）继续明确标为不支持、不会执行。
+     * hook 现在有执行接线了（2026-12-07 W6）：没批准就不进 hooks、逐条记入 pendingTrust——信任状态不会让它自己执行。
+     */
     @Test public void unsupportedDeclarationsVisibleAndNeverExecuted() throws Exception {
         Path jarDir = dir("jar5");
         marketWithPlugin("m5", "demo", "1.0.0", "cmd /c echo status");
@@ -160,10 +163,13 @@ public class PluginSystemTest {
         PluginLoader loader = new PluginLoader(installer, ProjectTrustStore.load(jarDir));
         PluginLoader.Runtime runtime = loader.loadEnabled();
         assertEquals(1, runtime.skills.size());
-        assertTrue(runtime.pendingTrust.isEmpty());
-        assertEquals(2, runtime.unsupportedCapabilities.size());
+        assertTrue("没批准的 hook 不会被附着", runtime.hooks.isEmpty());
+        assertEquals("没批准的 hook 逐条记入 pendingTrust", 1, runtime.pendingTrust.size());
+        assertTrue(runtime.pendingTrust.get(0), runtime.pendingTrust.get(0).contains("cmd /c echo status"));
+        assertTrue(runtime.pendingTrust.get(0), runtime.pendingTrust.get(0).contains("/plugin approve demo"));
+        assertEquals("只剩 statusLine 没有执行接线", 1, runtime.unsupportedCapabilities.size());
+        assertTrue(runtime.unsupportedCapabilities.get(0).contains("statusLine"));
         assertTrue(runtime.unsupportedCapabilities.get(0).contains("不会执行"));
-        assertTrue(runtime.unsupportedCapabilities.get(1).contains("不会执行"));
     }
 
     /** manifest 缺失：目录约定推断（name=目录名，version=0.0.0） */

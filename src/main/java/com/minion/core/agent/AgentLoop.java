@@ -132,6 +132,13 @@ public class AgentLoop {
             if (definition.name.equalsIgnoreCase(type)) return definition;
         return null;
     }
+    /** 当前可用的子代理定义：项目的（.minion/agents/*.md）在前、已启用插件的在后（/agents 清单用） */
+    public List<AgentDefinitions.Definition> agentDefinitions() {
+        List<AgentDefinitions.Definition> out = new ArrayList<AgentDefinitions.Definition>(
+                AgentDefinitions.loadAll(workspace.workDir()));
+        out.addAll(pluginAgentDefinitions);
+        return out;
+    }
     private volatile ChildTaskHost childHost;
     private final Map<String,String> childContinuationNotes=new java.util.concurrent.ConcurrentHashMap<String,String>();
     private final List<ChildTaskHost> retiredChildHosts=new java.util.concurrent.CopyOnWriteArrayList<ChildTaskHost>();
@@ -1305,6 +1312,7 @@ public class AgentLoop {
                 return "子Agent失败: timeoutMillis须为1000..86400000毫秒";
         }
         // §7.3 自定义子代理：subagent_type → .minion/agents/*.md 定义（tools 白名单合并进本调用）
+        AgentDefinitions.Definition definition = null;
         {
             String type = text(args, "subagent_type", null);
             if (type != null && !type.trim().isEmpty()
@@ -1312,8 +1320,14 @@ public class AgentLoop {
                 AgentDefinitions.Definition def = findAgentDefinition(type);
                 if (def == null)
                     return "子Agent失败: 未知 subagent_type: " + type + "（内置 general-purpose/Explore/Plan 或 .minion/agents/*.md 定义）";
+                definition = def;
                 if (!def.tools.isEmpty() && !args.has("allowedTools"))
                     args = mergeToolWhitelist(args, def);
+                // W6：定义写了 modelTier 而调用方没指定 → 按定义的层级。清单以外的值（外部模型名）由下面的
+                // resolveChildTier 拒绝并报错，不悄悄换成主模型；调用方显式给了 modelTier / model 时以调用方为准
+                if (!def.modelTier.isEmpty()
+                        && (!args.has("modelTier") || args.get("modelTier").isJsonNull()))
+                    args = withModelTier(args, def.modelTier);
             }
         }
         String desc=text(args,"description","无描述");
@@ -1333,6 +1347,7 @@ public class AgentLoop {
         synchronized(session.taskState){
             if("worker".equals(mode)&&childHost!=null&&childHost.mutationsPending())return "子Agent失败: 协调子任务尚未静止，不混用无范围的旧worker入口；使用stepId/scope或等待";
             child=session.taskState.startChild(desc);
+            child.subagentType = definition == null ? null : definition.name;   // W6：子 Agent 记住自己是哪个定义
         }
         String path=java.nio.file.Paths.get(workspace.workDir(),".minion","subagents",session.id,child.id+".json").toAbsolutePath().toString();
         session.taskState.configureChild(child.id,mode,text(args,"allowedTools",session.subAgentTools),resolvedModel,path);
@@ -1358,6 +1373,47 @@ public class AgentLoop {
         JsonObject merged = args.deepCopy();
         merged.addProperty("allowedTools", def.tools);
         return merged;
+    }
+
+    /** W6：定义的 modelTier 写入调用参数（原参数是 null 时一并改掉，免得下面按 null 解析） */
+    private static JsonObject withModelTier(JsonObject args, String tier) {
+        JsonObject merged = args.deepCopy();
+        merged.addProperty("modelTier", tier);
+        return merged;
+    }
+
+    /** 子 Agent 这次对应的定义：记录里的 subagentType 按名查表（项目定义优先于插件定义）；内置类型 / 没写 = null */
+    private AgentDefinitions.Definition definitionOf(TaskState.Child child) {
+        String type = child == null ? null : child.subagentType;
+        if (type == null || type.trim().isEmpty()
+                || java.util.Arrays.asList("general-purpose", "Explore", "Plan").contains(type)) return null;
+        return findAgentDefinition(type);
+    }
+
+    /**
+     * W6：定义的 Markdown 正文是该子代理的角色提示词，放在系统提示词最前面，工具规则等通用部分照旧跟在后面。
+     * 没有定义、定义没写正文、或定义在派发后被删掉：就是原来的主提示词（行为不变）。
+     */
+    private String rolePrompt(AgentDefinitions.Definition def) {
+        String base = buildSystemPrompt();
+        if (def == null || def.systemPrompt == null || def.systemPrompt.trim().isEmpty()) return base;
+        return "[子代理角色定义 " + def.name + "]\n" + def.systemPrompt.trim()
+                + "\n\n[以上角色要求优先；以下是通用的工具与行为规则，同样必须遵守]\n" + base;
+    }
+
+    private String childSystemPrompt(TaskState.Child child) {
+        return rolePrompt(definitionOf(child));
+    }
+
+    /** 技能 frontmatter 的 agent 指向一个子代理定义时，fork 子代理沿用该定义的角色提示词；没写或找不到定义 = 主提示词 */
+    public String forkSystemPrompt(String agent) {
+        if (agent == null || agent.trim().isEmpty()) return buildSystemPrompt();
+        return rolePrompt(findAgentDefinition(agent.trim()));
+    }
+
+    /** 插件 / 项目里有没有这个名的子代理定义（技能 frontmatter 的 agent 核对用） */
+    public boolean hasAgentDefinition(String name) {
+        return name != null && findAgentDefinition(name.trim()) != null;
     }
 
     /** §8.2 协调器分工段（自撰文案；调度器强制并发安全，不只靠提示词） */
@@ -1437,7 +1493,7 @@ public class AgentLoop {
                         +"」；为避免跨模型续接旧推理，请核对文件后选择重试";
                 return result;
             }
-            sub=new SubAgentLoop(buildSystemPrompt(),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,confirmGate,childUi);
+            sub=new SubAgentLoop(childSystemPrompt(child),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,confirmGate,childUi);
             sub.roundLimit=childRoundLimit;
             sub.setPreservePrefixCache(contextManager!=null&&contextManager.preservePrefixCache());   // 子 Agent 沿用根任务的前缀稳定设置
             sub.retryPolicy=retryPolicy;

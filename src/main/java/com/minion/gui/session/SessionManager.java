@@ -233,6 +233,9 @@ public class SessionManager {
                 .styleSetter((h, name) -> config.set("output.style", name))
                 .themeSetter(id -> config.set("ui.theme", id))
                 .mcpPrompt(this::dispatchMcpPrompt)
+                // §7.2 插件命令（W6）：清单每次分发时取（重载后立即生效），展开后的正文走同一条 send 路径
+                .pluginCommands(this::pluginCommandsSnapshot)
+                .pluginPromptSender((h, text) -> send(h, text))
                 .mcpStatus(this::mcpStatusText)
                 .queuePriority((h, text, priority) -> sendPrioritized(h, text, priority))
                 // 输入舱按钮 2026-11-28 起改为命令驱动：/model、/auto、/full、/default 在这里落到真正的会话级开关
@@ -1094,6 +1097,13 @@ public class SessionManager {
             saveSessionOrder(ctx);
         }}
         registerConnectedMcpTools(h); // 兜底：连接已完成场景（listener 遍历不到新建会话时）
+        // 启动时插件就有没批准的 Hook / MCP：那时还没有会话，错误通知发不出去。在这里提示一次怎么批准
+        if (approvalNoticePending && !pluginsAwaitingApproval.isEmpty()) {
+            approvalNoticePending = false;
+            h.controller.onSystem("插件 " + String.join("、", pluginsAwaitingApproval)
+                    + " 声明了 Hook / MCP 等可执行能力，批准之前不会执行或连接。"
+                    + "要启用：/plugin approve <插件名>（先列出它要执行什么再确认）；/plugin list 查看明细");
+        }
         try {
             ctx.store.save(s); // 立即落盘（含空会话）
         } catch (Exception e) {
@@ -1120,35 +1130,121 @@ public class SessionManager {
     private volatile List<Skill> pluginSkills;
     private volatile List<com.minion.core.agent.AgentDefinitions.Definition> pluginAgents =
             Collections.emptyList();
+    /** §7.2 插件命令快照（W6）：<插件>:<命令> 每次分发时读这里，所以重载对所有已打开的会话立即生效 */
+    private volatile List<com.minion.core.plugins.PluginLoader.PluginCommand> pluginCommandsSnapshot =
+            Collections.emptyList();
+    /** §7.2 已批准的插件 hook（W6）：新会话装配时附上，重载时补给已打开的会话 */
+    private volatile List<com.minion.core.hooks.HookSystem.PluginHook> pluginHooks =
+            Collections.emptyList();
     /** §7.2 插件运行时（/plugin 处理与重载） */
     private volatile com.minion.core.plugins.PluginLoader pluginLoader;
+    /** 最近一次装载的结果（/plugin list 读它，不重新扫盘） */
+    private volatile com.minion.core.plugins.PluginLoader.Runtime pluginRuntime;
+    /** 还有没批准的可执行能力的插件名（非空时，下一个新建的会话里提示一次怎么批准） */
+    private volatile List<String> pluginsAwaitingApproval = Collections.emptyList();
+    private volatile boolean approvalNoticePending;
+
+    /** 当前已启用插件的命令清单（补全弹层用） */
+    public List<com.minion.core.plugins.PluginLoader.PluginCommand> pluginCommandsSnapshot() {
+        return pluginCommandsSnapshot;
+    }
 
     /**
-     * §7.2 装载已启用插件（构造期与 /reload-plugins 调用）：刷新插件技能快照并失效
-     * 技能缓存（新会话生效；插件技能 SOURCE_PLUGIN 默认禁内联 shell，hooks/MCP/LSP
-     * 声明经 §10.9 信任复核——未批准仅展示不执行）。
+     * §7.2 装载已启用插件（构造期与 /plugin reload 调用）：刷新技能 / 子代理 / 命令 / Hook 快照并失效技能缓存。
+     * 技能与子代理定义进的是会话级快照（新会话生效）；命令每次分发时取、Hook 当场附到已打开的会话上、
+     * 托管 MCP 当场登记或注销——这三类重载后对所有会话立即生效。
+     * Hook / MCP 要先过 §10.9 信任复核（W6）：没批准的不执行、不连接，记在 Runtime.pendingTrust 里等 /plugin approve。
+     * 返回这次的装载结果；装载本身失败返回 null。
      */
-    public void loadPlugins() {
+    public com.minion.core.plugins.PluginLoader.Runtime loadPlugins() {
         try {
             com.minion.core.plugins.PluginMarketplace marketplace =
                     new com.minion.core.plugins.PluginMarketplace(jarDir);
             com.minion.core.plugins.PluginInstaller installer =
                     new com.minion.core.plugins.PluginInstaller(jarDir, marketplace);
+            boolean review = config.trustStoreEnabled();
+            // 与 MCP 闸门、IDE 桥接共用同一个信任库实例：各持一份内存副本时，后批准的会把别人批准的条目覆盖掉
             com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
-                    installer, com.minion.core.security.ProjectTrustStore.load(jarDir));
+                    installer, review ? com.minion.core.security.ProjectTrustStore.shared(jarDir) : null, review);
             com.minion.core.plugins.PluginLoader.Runtime runtime = loader.loadEnabled();
             pluginSkills = runtime.skills.isEmpty()
                     ? null : new ArrayList<Skill>(runtime.skills);
             pluginAgents = new ArrayList<com.minion.core.agent.AgentDefinitions.Definition>(runtime.agents);
+            pluginCommandsSnapshot = Collections.unmodifiableList(
+                    new ArrayList<com.minion.core.plugins.PluginLoader.PluginCommand>(runtime.commands));
+            pluginHooks = Collections.unmodifiableList(
+                    new ArrayList<com.minion.core.hooks.HookSystem.PluginHook>(runtime.hooks));
             pluginLoader = loader;
+            pluginRuntime = runtime;
+            java.util.Set<String> waiting = new java.util.LinkedHashSet<String>();
+            for (com.minion.core.plugins.PluginLoader.Approval a : runtime.approvals)
+                if (!a.approved) waiting.add(a.plugin);
+            if (!waiting.isEmpty() && !waiting.equals(new java.util.LinkedHashSet<String>(pluginsAwaitingApproval)))
+                approvalNoticePending = true;   // 有新的待批准项：下一个新建的会话里提示一次
+            pluginsAwaitingApproval = new ArrayList<String>(waiting);
             skillCache.clear();   // 快照失效：下一会话并入插件技能
+            attachPluginHooksToAllSessions();
+            syncManagedMcp(runtime.mcpServers);
+            if (!runtime.trustNotices.isEmpty())
+                notifyError("插件的可执行能力没有经过信任复核就启用了（trust.store.v2=false）: "
+                        + runtime.trustNotices);
+            if (!runtime.pendingTrust.isEmpty())
+                notifyError("插件声明了 Hook / MCP，批准之前不会执行或连接: " + runtime.pendingTrust
+                        + "；用 /plugin approve <插件名> 查看并批准");
             if (!runtime.unsupportedCapabilities.isEmpty())
-                notifyError("插件包含当前不支持的执行能力（不会执行）: "
-                        + runtime.unsupportedCapabilities);
+                notifyError("插件包含当前不支持的声明（不会执行）: " + runtime.unsupportedCapabilities);
             if (!runtime.loadIssues.isEmpty())
-                notifyError("异常插件已跳过装载: " + runtime.loadIssues);
+                notifyError("插件装载时有条目被跳过: " + runtime.loadIssues);
+            return runtime;
         } catch (Exception e) {
             notifyError("插件装载失败: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** 把已批准的插件 hook 附到所有已打开的会话上（清单变了就整体替换；正在执行的那一次跑完为止） */
+    private void attachPluginHooksToAllSessions() {
+        final List<com.minion.core.hooks.HookSystem.PluginHook> hooks = pluginHooks;
+        for (WorkspaceCtx ctx : ctxByName.values()) {
+            for (SessionHandle h : ctx.sessions) {
+                if (!h.isLoaded() || h.loop == null) continue;
+                h.loop.ccHookSystem().attachPluginHooks(hooks);
+            }
+        }
+    }
+
+    /**
+     * 让 McpManager 里的托管服务器与装载结果一致（W6）：复核通过的登记并连接；上次登记过、这次不在清单里的
+     * （插件停用 / 卸载 / 批准被撤销 / 脚本变了）断开连接回收子进程，并把它的工具从所有会话摘掉。
+     */
+    private void syncManagedMcp(List<com.minion.core.plugins.PluginLoader.ManagedMcp> approved) {
+        if (mcp == null) return;
+        java.util.Set<String> keep = new java.util.HashSet<String>();
+        for (com.minion.core.plugins.PluginLoader.ManagedMcp m : approved) {
+            keep.add(m.server.name);
+            String problem = mcp.registerManaged(m.server, m.spec, m.trustStore);
+            if (problem != null) {
+                notifyError("插件的 MCP 服务没有登记: " + problem);
+                continue;
+            }
+            mcp.ensureConnectedAsync(m.server.name);   // 幂等：已连接 / 连接中不动；连上后监听器把工具补进各会话
+        }
+        for (McpServer s : mcp.allServers()) {
+            if (!s.name.startsWith(McpManager.MANAGED_PREFIX) || keep.contains(s.name)) continue;
+            if (mcp.unregisterManaged(s.name)) removeMcpToolsFromAllSessions(s.name);
+        }
+    }
+
+    /** 某个 MCP 服务器的工具从所有已打开的会话里摘掉（服务器已注销：留着的话模型看到的工具点下去只会报错） */
+    private void removeMcpToolsFromAllSessions(String serverName) {
+        for (WorkspaceCtx ctx : ctxByName.values()) {
+            for (SessionHandle h : ctx.sessions) {
+                if (!h.isLoaded() || h.loop == null) continue;
+                ToolRegistry registry = h.loop.registry();
+                for (Tool tool : registry.all())
+                    if (tool instanceof McpProxyTool && serverName.equals(((McpProxyTool) tool).serverName()))
+                        registry.remove(tool.name());
+            }
         }
     }
 
@@ -1186,6 +1282,13 @@ public class SessionManager {
         String server = key.substring(0, split);
         String prompt = key.substring(split + 1);
         if (server.isEmpty() || prompt.isEmpty()) return null;
+        // 服务器名对不上任何已登记的 MCP 服务器：现在 /<名>:<命令> 也可能是插件命令（插件停用了、或写错了），
+        // 照旧往下会报成“未连接”，把人引去查连接——这里直接说清楚是什么情况
+        boolean knownServer = false;
+        for (McpServer s : mcp.allServers()) if (s.name.equals(server)) knownServer = true;
+        if (!knownServer)
+            return "没有名为 " + server + " 的 MCP 服务器，也不是已启用插件提供的命令（" + key + "）："
+                    + "/plugin list 查看已启用的插件，/mcp 查看 MCP 服务器";
         try {
             java.util.Map<String, Object> arguments = new java.util.LinkedHashMap<String, Object>();
             if (!args.isEmpty()) arguments.put("input", args);
@@ -1198,7 +1301,10 @@ public class SessionManager {
         }
     }
 
-    /** §7.2 /plugin 命令处理（列表/安装/卸载/启停/回退/市场管理） */
+    /**
+     * §7.2 /plugin 命令处理（列表/安装/卸载/启停/回退/批准与撤销/市场管理）。
+     * 装了、启停、回退、批准之后当场重载：命令、Hook、托管 MCP 对所有已打开的会话立即生效，技能与子代理对新会话生效。
+     */
     public String pluginCommand(String[] parts) {
         com.minion.core.plugins.PluginMarketplace marketplace =
                 new com.minion.core.plugins.PluginMarketplace(jarDir);
@@ -1208,8 +1314,15 @@ public class SessionManager {
                 new com.minion.core.plugins.PluginControl(installer, plugins);
         String action = parts.length > 1 ? parts[1] : "list";
         if ("reload".equals(action)) {
-            loadPlugins();
-            return "插件已重载（技能缓存失效，新会话生效；不支持的能力和异常项见错误通知）";
+            com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
+            return runtime == null ? "插件重载失败，详见错误提示" : "插件已重载：" + reloadSummary(runtime);
+        }
+        if ("approve".equals(action) || "revoke".equals(action)) {
+            boolean approve = "approve".equals(action);
+            if (parts.length < 3)
+                return "用法: /plugin " + action + " <插件名>"
+                        + (approve ? "（查看它声明的 Hook / MCP 要执行什么，确认后批准）" : "（撤销对它 Hook / MCP 的批准）");
+            return approve ? approvePlugin(parts[2], installer) : revokePlugin(parts[2], installer);
         }
         if ("health".equals(action)) {
             if (parts.length > 2) {
@@ -1229,8 +1342,11 @@ public class SessionManager {
             for (String health : control.builtinHealth()) out.append(String.format("%n  %s", health));
             java.util.List<com.minion.core.plugins.PluginInstaller.Installed> all = installer.installed();
             if (all.isEmpty()) out.append(String.format("%n  包插件：（无）"));
-            for (com.minion.core.plugins.PluginInstaller.Installed i : all)
+            com.minion.core.plugins.PluginLoader.Runtime runtime = pluginRuntime;
+            for (com.minion.core.plugins.PluginInstaller.Installed i : all) {
                 out.append(String.format("%n  包 %s %s", installer.health(i.name).text(), i.cacheDir));
+                if (runtime != null && i.enabled) out.append(contributionsOf(runtime, i.name, i.cacheDir));
+            }
             out.append(String.format("%n本地市场："));
             java.util.List<com.minion.core.plugins.PluginMarketplace.Source> markets = marketplace.known();
             if (markets.isEmpty()) out.append("（无；/plugin market add <名> directory <路径> 或 add <名> git <内网git地址>）");
@@ -1239,31 +1355,184 @@ public class SessionManager {
                 for (com.minion.core.plugins.PluginManifest m : marketplace.listPlugins(s))
                     out.append(String.format("%n    - %s@%s %s", m.name, m.version, m.description));
             }
-            if (pluginLoader != null) {
-                com.minion.core.plugins.PluginLoader.Runtime runtime = pluginLoader.loadEnabled();
+            if (runtime != null) {
                 for (String capability : runtime.unsupportedCapabilities)
                     out.append(String.format("%n  不支持：%s", capability));
+                if (!runtime.pendingTrust.isEmpty()) {
+                    out.append(String.format("%n待批准的可执行能力（批准之前不执行、不连接）："));
+                    for (String pending : runtime.pendingTrust) out.append(String.format("%n  %s", pending));
+                }
             }
             return out.toString();
         }
-        if ("install".equals(action) && parts.length > 2) return installer.install(parts[2]) + "\n/reload-plugins 生效";
-        if ("uninstall".equals(action) && parts.length > 2) return installer.uninstall(parts[2]);
+        if ("install".equals(action) && parts.length > 2) {
+            String result = installer.install(parts[2]);
+            return result.startsWith("已安装") ? result + reloadAfterChange(parts[2]) : result;
+        }
+        if ("uninstall".equals(action) && parts.length > 2) {
+            String result = installer.uninstall(parts[2]);
+            return result.startsWith("已卸载") ? result + reloadAfterChange(null) : result;
+        }
         if (("enable".equals(action) || "disable".equals(action)) && parts.length > 2) {
             boolean enable = "enable".equals(action);
             String builtin = control.setBuiltinEnabled(parts[2], enable);
-            return builtin != null ? builtin : installer.setEnabled(parts[2], enable);
+            if (builtin != null) return builtin;
+            // 包插件：状态落盘后当场重载。刚启用的插件要是带着没批准的 Hook / MCP，另起线程弹确认（界面线程上等不了确认卡）
+            return installer.setEnabled(parts[2], enable) + reloadAfterChange(enable ? parts[2] : null);
         }
-        if ("rollback".equals(action) && parts.length > 2) return installer.rollback(parts[2]);
+        if ("rollback".equals(action) && parts.length > 2) {
+            String result = installer.rollback(parts[2]);
+            return result.startsWith("已回退") ? result + reloadAfterChange(parts[2]) : result;
+        }
         if ("market".equals(action)) {
             if ("add".equals(parts.length > 2 ? parts[2] : "") && parts.length > 5)
                 return marketplace.add(parts[3], parts[4], parts[5]);
             if ("remove".equals(parts.length > 2 ? parts[2] : "") && parts.length > 3)
                 return marketplace.remove(parts[3]);
             if ("update".equals(parts.length > 2 ? parts[2] : "") && parts.length > 3)
-                return marketplace.update(parts[3]) + "\n/reload-plugins 生效";
+                return marketplace.update(parts[3]) + "（已安装的插件要跟到新版本用 /plugin install <名>）";
             return "用法: /plugin market add <名> <directory|git> <路径或内网URL>｜/plugin market update <名>｜/plugin market remove <名>";
         }
-        return "用法: /plugin [list|health [名称]|install|uninstall|enable|disable|rollback|market ...]；另见 /reload-plugins";
+        return "用法: /plugin [list|health [名]|install|uninstall|enable|disable|rollback|approve|revoke|market ...]；另见 /reload-plugins";
+    }
+
+    /** 重载结果的数字说明（/plugin reload 与各变更命令共用） */
+    private static String reloadSummary(com.minion.core.plugins.PluginLoader.Runtime runtime) {
+        StringBuilder sb = new StringBuilder("技能 " + runtime.skills.size() + "、子代理 " + runtime.agents.size()
+                + "、命令 " + runtime.commands.size() + "、已批准的 Hook " + runtime.hooks.size()
+                + "、已批准的 MCP 服务 " + runtime.mcpServers.size());
+        if (!runtime.pendingTrust.isEmpty()) sb.append("；另有 ").append(runtime.pendingTrust.size())
+                .append(" 项 Hook / MCP 未获批准，不会执行（/plugin list 查看，/plugin approve <名> 批准）");
+        sb.append("。命令、Hook、MCP 对已打开的会话立即生效；技能与子代理对新会话生效");
+        return sb.toString();
+    }
+
+    /** 装了 / 启停 / 回退之后重载，返回一句结果；刚启用的插件带着没批准的 Hook / MCP 时另起线程弹确认 */
+    private String reloadAfterChange(String focusPlugin) {
+        com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
+        if (runtime == null) return "；插件重载失败，详见错误提示";
+        StringBuilder sb = new StringBuilder("；已重载：").append(reloadSummary(runtime));
+        if (focusPlugin != null) sb.append(requestApprovalInBackground(focusPlugin, runtime));
+        return sb.toString();
+    }
+
+    /** 刚启用的插件有没批准的可执行能力时，另起线程弹确认，返回一句说明；没有就返回空串 */
+    private String requestApprovalInBackground(String plugin, com.minion.core.plugins.PluginLoader.Runtime runtime) {
+        final java.util.List<com.minion.core.plugins.PluginLoader.Approval> pending = runtime.pendingApprovalsOf(plugin);
+        if (pending.isEmpty()) return "";
+        final String name = plugin;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                String outcome = approvePluginExecutables(name, pending);
+                SessionHandle view = currentSession;
+                if (view != null && view.isLoaded()) view.controller.onSystem(outcome);
+                else notifyError(outcome);
+            }
+        }, "minion-plugin-approve-" + plugin);
+        t.setDaemon(true);
+        t.start();
+        return "；它的 " + pending.size() + " 项可执行能力（Hook / MCP）正在请求批准，批准之前不会执行";
+    }
+
+    /** 确认后把这几项的指纹落进信任库并重载；拒绝则原样保持阻止 */
+    private String approvePluginExecutables(String plugin, List<com.minion.core.plugins.PluginLoader.Approval> approvals) {
+        if (confirmUi.ask(approvalMessage(plugin, approvals)) != ConfirmUi.Decision.APPROVE)
+            return "没有批准：插件 " + plugin + " 的 " + approvals.size() + " 项可执行能力（Hook / MCP）不会执行或连接。"
+                    + "以后要启用用 /plugin approve " + plugin;
+        com.minion.core.security.ProjectTrustStore store = com.minion.core.security.ProjectTrustStore.shared(jarDir);
+        for (com.minion.core.plugins.PluginLoader.Approval a : approvals) store.approve(a.spec);
+        com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
+        return "已批准插件 " + plugin + " 的 " + approvals.size() + " 项可执行能力（指纹已落盘；命令、参数、环境变量、"
+                + "脚本内容任何一项再变化都要重新批准）"
+                + (runtime == null ? "；重载失败，详见错误提示" : "，已生效");
+    }
+
+    /** 审批弹窗的正文：每项要执行什么，逐条列出（环境变量只列名字） */
+    static String approvalMessage(String plugin, List<com.minion.core.plugins.PluginLoader.Approval> approvals) {
+        StringBuilder sb = new StringBuilder("插件可执行能力批准（§7.2 / §10.9）\n插件: ").append(plugin)
+                .append("\n下面这些能力获批后会执行本地命令、启动子进程或连接外部服务，请逐条核对：");
+        for (int i = 0; i < approvals.size(); i++) {
+            com.minion.core.plugins.PluginLoader.Approval a = approvals.get(i);
+            sb.append("\n  ").append(i + 1).append(". ").append(a.label);
+            sb.append("\n     ").append(a.detail);
+        }
+        sb.append("\n批准后指纹持久生效：命令、参数、环境变量、脚本内容任何一项变化都要重新批准。是否批准这 ")
+                .append(approvals.size()).append(" 项？");
+        return sb.toString();
+    }
+
+    /** /plugin approve <名>：列出它等待批准的能力并另起线程弹确认（界面线程上等不了确认卡） */
+    private String approvePlugin(String pluginName, com.minion.core.plugins.PluginInstaller installer) {
+        boolean enabled = false;
+        for (com.minion.core.plugins.PluginInstaller.Installed i : installer.installed())
+            if (i.name.equals(pluginName)) enabled = i.enabled;
+        if (!enabled) return "插件 " + pluginName + " 没有启用（" + installer.health(pluginName).text()
+                + "）；先 /plugin enable " + pluginName;
+        com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
+        if (runtime == null) return "插件装载失败，详见错误提示";
+        List<com.minion.core.plugins.PluginLoader.Approval> all = approvalsOf(runtime, pluginName);
+        if (all.isEmpty()) return "插件 " + pluginName + " 没有声明可执行能力（Hook / MCP），不需要批准";
+        List<com.minion.core.plugins.PluginLoader.Approval> pending = runtime.pendingApprovalsOf(pluginName);
+        if (pending.isEmpty()) return "插件 " + pluginName + " 的可执行能力都已批准：\n" + approvalLines(all)
+                + "\n要撤销用 /plugin revoke " + pluginName;
+        String asking = requestApprovalInBackground(pluginName, runtime);
+        return "插件 " + pluginName + " 有 " + pending.size() + " 项可执行能力等待批准：\n" + approvalLines(pending) + "\n"
+                + (asking.isEmpty() ? "" : asking.substring(1));
+    }
+
+    /** /plugin revoke <名>：撤掉对它 Hook / MCP 的批准并重载（它们随即停止执行、断开连接） */
+    private String revokePlugin(String pluginName, com.minion.core.plugins.PluginInstaller installer) {
+        com.minion.core.security.ProjectTrustStore store = com.minion.core.security.ProjectTrustStore.shared(jarDir);
+        String prefix = McpManager.MANAGED_PREFIX + pluginName + ":";
+        int revoked = 0;
+        java.util.Map<String, com.minion.core.security.ProjectTrustStore.TrustRecord> entries =
+                store.entries().get(com.minion.core.security.TrustedExecutable.TYPE_PLUGIN);
+        if (entries != null)
+            for (String id : new ArrayList<String>(entries.keySet()))
+                if (id.startsWith(prefix)
+                        && store.remove(com.minion.core.security.TrustedExecutable.TYPE_PLUGIN, id)) revoked++;
+        if (revoked == 0) return "插件 " + pluginName + " 没有已批准的可执行能力（" + installer.health(pluginName).text() + "）";
+        com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
+        return "已撤销插件 " + pluginName + " 的 " + revoked + " 项批准" + (runtime == null ? "" : "：" + reloadSummary(runtime));
+    }
+
+    private static List<com.minion.core.plugins.PluginLoader.Approval> approvalsOf(
+            com.minion.core.plugins.PluginLoader.Runtime runtime, String plugin) {
+        List<com.minion.core.plugins.PluginLoader.Approval> out = new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
+        for (com.minion.core.plugins.PluginLoader.Approval a : runtime.approvals) if (a.plugin.equals(plugin)) out.add(a);
+        return out;
+    }
+
+    private static String approvalLines(List<com.minion.core.plugins.PluginLoader.Approval> approvals) {
+        StringBuilder sb = new StringBuilder();
+        for (com.minion.core.plugins.PluginLoader.Approval a : approvals)
+            sb.append("  ").append(a.label).append(" — ").append(a.detail).append('\n');
+        return sb.toString().replaceAll("\\n$", "");
+    }
+
+    /** /plugin list 里一个已启用插件贡献了什么（技能 / 子代理 / 命令 / Hook / MCP，以及还没批准的） */
+    private static String contributionsOf(com.minion.core.plugins.PluginLoader.Runtime runtime, String plugin,
+            Path cacheDir) {
+        int skills = 0;
+        String root = cacheDir == null ? null : cacheDir.toAbsolutePath().normalize().toString();
+        for (Skill s : runtime.skills)
+            if (Skill.SOURCE_PLUGIN.equals(s.source) && root != null && s.file != null
+                    && Paths.get(s.file).toAbsolutePath().normalize().toString().startsWith(root)) skills++;
+        int agents = 0, hooks = 0, mcp = 0, pending = 0;
+        StringBuilder commands = new StringBuilder();
+        for (com.minion.core.agent.AgentDefinitions.Definition d : runtime.agents)
+            if (com.minion.core.agent.AgentDefinitions.pluginSource(plugin).equals(d.source)) agents++;
+        for (com.minion.core.plugins.PluginLoader.PluginCommand c : runtime.commands)
+            if (c.plugin.equals(plugin)) commands.append(commands.length() == 0 ? "" : "、").append('/').append(c.qualified());
+        for (com.minion.core.plugins.PluginLoader.Approval a : runtime.approvals) {
+            if (!a.plugin.equals(plugin)) continue;
+            if (com.minion.core.plugins.PluginLoader.Approval.KIND_HOOK.equals(a.kind)) hooks++; else mcp++;
+            if (!a.approved) pending++;
+        }
+        StringBuilder sb = new StringBuilder("\n    技能 " + skills + "、子代理 " + agents + "、命令 "
+                + (commands.length() == 0 ? "0" : commands.toString()) + "、Hook " + hooks + "、MCP " + mcp);
+        if (pending > 0) sb.append("；其中 ").append(pending).append(" 项未获批准，不会执行 → /plugin approve ").append(plugin);
+        return sb.toString();
     }
 
     /** 项目级技能目录绝对路径（相对写法按该空间项目路径解析）；未配置 → null */
@@ -1736,6 +2005,7 @@ public class SessionManager {
             catch (Exception e) { com.minion.core.diagnostics.DiagnosticLog.warn("trust",
                     "Hook 信任恢复失败（保持禁用）: " + e.getMessage()); }
         }
+        loop.ccHookSystem().attachPluginHooks(pluginHooks);   // §7.2/W6：已批准的插件 hook（信任复核在装载时做过）
         // §1.2 retry.profile（legacy 默认；cc 复刻参数）+ §1.3 模型降级链（默认空=完全保持现状）
         loop.retryPolicy = com.minion.core.agent.RetryPolicy.fromProfile(config);
         loop.setModelFallback(config.get("model.fallbackChain", ""),
@@ -3247,8 +3517,9 @@ public class SessionManager {
     private com.minion.core.bridge.IdeBridge ensureIdeBridge(Path wsPath, String wsKey) throws IOException {
         com.minion.core.bridge.IdeBridge existing = ideBridges.get(wsKey);
         if (existing != null && existing.isRunning()) return existing;
+        // 与 MCP 闸门、插件批准共用同一个信任库实例（同一份 trust.json 各持一份内存副本时会互相覆盖批准）
         com.minion.core.security.ProjectTrustStore trustStore = config.trustStoreEnabled()
-                ? com.minion.core.security.ProjectTrustStore.load(jarDir) : null;
+                ? com.minion.core.security.ProjectTrustStore.shared(jarDir) : null;
         com.minion.core.bridge.IdeBridge.PluginTrustApprover approver = trustStore == null ? null
                 : (spec, check) -> confirmUi.ask("本地 IDE 插件信任确认（§10.9 / §12.3）\n插件: " + spec.preview()
                         + "\n原因: " + check.reason
