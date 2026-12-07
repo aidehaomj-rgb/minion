@@ -237,6 +237,7 @@ public class SessionManager {
                 .pluginCommands(this::pluginCommandsSnapshot)
                 .pluginPromptSender((h, text) -> send(h, text))
                 .mcpStatus(this::mcpStatusText)
+                .skillEval(this::skillEvalCommand)
                 .queuePriority((h, text, priority) -> sendPrioritized(h, text, priority))
                 // 输入舱按钮 2026-11-28 起改为命令驱动：/model、/auto、/full、/default 在这里落到真正的会话级开关
                 .sessionControls(new CommandDispatcher.SessionControls() {
@@ -384,6 +385,66 @@ public class SessionManager {
     String mcpStatusText() {
         return mcp == null ? "MCP 未装配（本次运行没有接 MCP 管理器）"
                 : com.minion.core.mcp.McpStatusReport.render(mcp.allServers());
+    }
+
+    /** 斜杠命令分发器（同包的测试直接发命令用；界面走 dispatchCommand） */
+    CommandDispatcher dispatcher() { return dispatcher; }
+
+    /**
+     * /skill-eval（2026-12-07 W10）：后台跑技能的金样例评测（等价于 {@code minion eval skill <名> --run}），
+     * 每个金样例起一个无界面子进程，跑的是这个会话当前的模型（地址、密钥、名称以 {@code --config} 交给子进程），
+     * 结果回系统行。要几十秒到几分钟，所以另起线程——不占会话的工作线程（那会挡住这个会话自己的对话）。
+     */
+    String skillEvalCommand(final SessionHandle h, final String target) {
+        if (h == null || h.loop == null) return "无活动会话";
+        if (!com.minion.core.eval.SkillGoldenEval.validTarget(target))
+            return "技能名只能是单段目录名（或 all）: " + target;
+        final ModelConfig model = modelForSession(h);
+        if (model == null || model.url == null || model.url.trim().isEmpty())
+            return "当前会话的模型没有配置接口地址，不能评测：先在模型设置里把地址填好";
+        final Path workDir = Paths.get(h.loop.workspace().workDir());
+        // 金样例放在哪：工作区自己指定的技能目录优先，没指定就是工作目录下的 skills/
+        final String configured = projectSkillsDirOf(h.workspaceName);
+        final String skillsRoot = configured != null ? configured : workDir.resolve("skills").toString();
+        final Path out = workDir.resolve("eval-report").resolve("skill-" + target).toAbsolutePath().normalize();
+        final List<String> args = new ArrayList<String>();
+        Collections.addAll(args, "skill", target, "--run", "--out", out.toString(), "--skills-root", skillsRoot);
+        for (String override : com.minion.core.eval.SkillGoldenEval.modelOverrides(model)) {
+            args.add("--config");
+            args.add(override);
+        }
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                // 评测的 PASS / FAIL 行打在标准输出上；界面没有控制台，截下来放进系统行
+                java.io.ByteArrayOutputStream console = new java.io.ByteArrayOutputStream();
+                java.io.PrintStream originalOut = System.out;
+                java.io.PrintStream originalErr = System.err;
+                int exit;
+                try {
+                    System.setOut(new java.io.PrintStream(console, true, "UTF-8"));
+                    System.setErr(new java.io.PrintStream(console, true, "UTF-8"));
+                    exit = com.minion.core.eval.SkillGoldenEval.run(args.toArray(new String[0]));
+                } catch (Exception failed) {
+                    exit = -1;
+                    byte[] message = ("评测没有跑起来: " + failed).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    console.write(message, 0, message.length);
+                } finally {
+                    System.setOut(originalOut);
+                    System.setErr(originalErr);
+                }
+                StringBuilder text = new StringBuilder("技能评测 ").append(target)
+                        .append(exit == 0 ? "：全部通过。" : exit == -1 ? "：没有跑起来。" : "：有没通过的用例。")
+                        .append(" 报告：").append(out.resolve("summary.md")).append('\n');
+                for (String line : new String(console.toByteArray(), java.nio.charset.StandardCharsets.UTF_8).split("\n"))
+                    if (line.startsWith("PASS") || line.startsWith("FAIL") || line.startsWith("通过")
+                            || line.startsWith("技能 ") || line.contains("failed:"))
+                        text.append(line.trim()).append('\n');
+                h.controller.onSystem(text.toString());
+            }
+        }, "minion-skill-eval");
+        worker.setDaemon(true);
+        worker.start();
+        return "正在评测技能 " + target + "（每个金样例起一个无界面子进程跑真实模型，完成后结果显示在这里）…";
     }
 
     /** 可插拔工具管理器（设置窗「插件与工具」页共用；Main 装配后非 null） */

@@ -64,6 +64,14 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /skill-eval <技能名|all>（2026-12-07 W10）：后台跑技能的金样例评测；返回一句“已开始”，结果稍后回系统行。未接线 = null */
+    private volatile java.util.function.BiFunction<SessionHandle, String, String> skillEval = (h, target) -> null;
+
+    public CommandDispatcher skillEval(java.util.function.BiFunction<SessionHandle, String, String> handler) {
+        this.skillEval = handler;
+        return this;
+    }
+
     private static final List<PluginCommand> NO_PLUGIN_COMMANDS = java.util.Collections.emptyList();
     /** §7.2 插件命令清单（已启用插件的 commands/*.md）；每次分发时取，/plugin reload 之后立即跟着变 */
     private volatile java.util.function.Supplier<List<PluginCommand>> pluginCommands = () -> NO_PLUGIN_COMMANDS;
@@ -262,6 +270,7 @@ public class CommandDispatcher {
         if ("/init".equals(cmd) || "/初始化".equals(cmd)) return initText(h);
         // ==================== 既有命令 ====================
         if ("/skills".equals(cmd)) return skillsText(h);
+        if ("/skill-eval".equals(cmd) || "/技能评测".equals(cmd)) return skillEvalText(h, parts);
         if ("/skill".equals(cmd)) return dispatchSkill(h, parts);
         if ("/tokens".equals(cmd)) return tokensText(h);
         if ("/compact".equals(cmd)) return dispatchCompact(h);
@@ -471,12 +480,27 @@ public class CommandDispatcher {
                 + "使用 Read/Glob/Grep 工具探索代码后，用 Write 工具生成 MINION.md。";
     }
 
+    /**
+     * /skill-eval <技能名|all>（2026-12-07 W10）：跑该技能 golden.json 的金样例——每个金样例起一个无界面子进程跑真实模型，
+     * 要几十秒到几分钟，所以装配方在后台跑，结果回系统行。命令本身立刻返回一句“已开始”。
+     */
+    private String skillEvalText(SessionHandle h, String[] parts) {
+        String target = parts.length > 1 ? parts[1].trim() : "";
+        if (target.isEmpty())
+            return "用法: /skill-eval <技能名|all>（跑 skills/<技能名>/golden.json 的金样例；每个金样例起一个无界面子进程跑真实模型，"
+                    + "结果稍后显示在这里，报告在工作区的 eval-report/skill-<名>/summary.md）";
+        if (h == null) return "无活动会话";
+        String started = skillEval.apply(h, target);
+        return started == null ? "技能评测未接线" : started;
+    }
+
     private static String helpText() {
         return "可用命令：\n"
                 + "/help            显示本帮助\n"
                 + "/config [过滤]   查看行为开关的值、来源与生效范围\n"
                 + "/skills          列出可用技能\n"
                 + "/skill <名> [参数]  加载技能到当前会话（可附参数，下一轮请求生效）\n"
+                + "/skill-eval <名|all>  跑技能的金样例评测（golden.json；真实模型，结果稍后显示在这里）\n"
                 + "/compact         立即压缩上下文\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"

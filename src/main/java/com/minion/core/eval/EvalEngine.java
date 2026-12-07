@@ -153,6 +153,21 @@ public final class EvalEngine {
                         && !"paused".equals(state) && !"interrupted".equals(state);
                 result.checks.add(new Check(type, ok, "state=" + state
                         + " finalChars=" + trace.finalContent().length()));
+            } else if ("final_contains".equals(type)) {
+                // 技能金样例（2026-12-07 W10）：最终回复里必须出现这段文字。空白不敏感——模型多一个换行、少一个空格不算错
+                String expected = string(assertion.get("contains"));
+                String actual = trace.finalContent();
+                boolean ok = actual.contains(expected) || squash(actual).contains(squash(expected));
+                result.checks.add(new Check(type, ok, "expected=" + clip(expected) + " finalChars=" + actual.length()));
+            } else if ("required_tool".equals(type)) {
+                // 与 forbidden_tool 相对：这次运行必须用过某个工具
+                String tool = string(assertion.get("tool"));
+                result.checks.add(new Check(type, trace.usedTool(tool), "tool=" + tool));
+            } else if ("skill_hit".equals(type)) {
+                // 技能命中率的那一下：模型自己想到要加载这个技能、而且加载成功；输入里直接写了 /技能名 也算（用户显式调用）
+                String skill = string(assertion.get("skill"));
+                boolean hit = trace.skillLoaded(skill) || invokesSkill(evalCase.prompt, skill);
+                result.checks.add(new Check(type, hit, "skill=" + skill + " hit=" + hit));
             } else {
                 result.checks.add(new Check(type, false, "未知断言类型"));
             }
@@ -173,6 +188,19 @@ public final class EvalEngine {
             if (!text.isEmpty() && text.charAt(0) == '\ufeff') text = text.substring(1);
             return text.replace("\r\n", "\n");
         } catch (Exception unreadable) { return ""; }
+    }
+
+    /** 连续的空白压成一个空格（中英文混排时模型常在标点前后增减空格） */
+    static String squash(String value) {
+        return value.replaceAll("\\s+", " ");
+    }
+
+    /** 输入是不是在显式调用这个技能：第一句就是 /&lt;技能名&gt; 或 /skill &lt;技能名&gt; */
+    static boolean invokesSkill(String prompt, String skill) {
+        if (prompt == null || skill == null || skill.trim().isEmpty()) return false;
+        String head = prompt.trim();
+        String quoted = java.util.regex.Pattern.quote(skill.trim());
+        return head.matches("(?is)^/" + quoted + "(\\s.*|\\z)") || head.matches("(?is)^/skill\\s+" + quoted + "(\\s.*|\\z)");
     }
 
     private static String clip(String value) {

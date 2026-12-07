@@ -236,7 +236,7 @@ com.minion
 - **诊断行**：`DiagnosticLog.mirrorToStderr(true)` 在 `-p` 模式下把诊断行写到 stderr（原先无界面模式全部丢弃）；`HeadlessUi` 的警告 / 错误也打到 stderr。SDK 双向模式保持安静。
 - **Windows 进程树治理**：`ProcessCleanup` / `WindowsJobObjects` 用 Job Object 的 `KILL_ON_JOB_CLOSE` 管理 Bash、Process 和 Eval 子进程；正常退出、取消与超时都释放 Job，原生孙进程不再只依赖 MSYS 进程表。宿主禁止嵌套 Job 时保留 taskkill／进程组降级路径；这不是 OS 安全沙箱。当前 Windows 开发机原生测试已通过，Win7 实机仍须单独验收。
 - **Job 挂入之前出生的子孙进程（2026-12-07）**：根进程是启动之后才被挂进 Job 的，挂入之前它已经拉起的子孙进程不在 Job 里。JVM 里第一次 `track()` 要加载 JNA（实测约 295ms），cmd 几毫秒就把 `start /b` 的子进程生出来，所以每个 JVM 第一条被跟踪的命令必然漏；之后只是碰巧赢了窗口。现在 `track()` 挂入根进程后，会把当时已存在的子孙进程一并收养进 Job（Toolhelp 快照找后代，逐个 `AssignProcessToJobObject`，多轮直到没有新增）；每一级都要求子进程的创建时间不早于父进程，父 PID 被系统复用时不会误收无关进程。之后出生的子进程按继承自动在 Job 里。`WindowsJobObjectsTest.trackingAdoptsDescendantsSpawnedBeforeAssignment` 是这条的确定性回归。
-- **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--repeat 1..20] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。`--repeat N` 将整套用例跑 N 轮，原始报告放在 `run-N/`，汇总每例通过率、首次通过率、p50／p95 耗时、平均请求和 token；缺报告计失败，全部轮次通过才叫“稳定通过”。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 13 条，含四路真实并行）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
+- **评测**：`core/eval/EvalCli`——`eval --suite <目录|包内套件名> --run [--probe] [--repeat 1..20] [--config k=v] [--baseline results.json]`。逐用例起子进程跑真实模型，报告含请求数、finish_reason、token、首字耗时、重试、工具批是否验证通过、最宽并行波、子 Agent 峰值、压缩次数，失败用例附 stderr 末尾。`--repeat N` 将整套用例跑 N 轮，原始报告放在 `run-N/`，汇总每例通过率、首次通过率、p50／p95 耗时、平均请求和 token；缺报告计失败，全部轮次通过才叫“稳定通过”。`eval skill <技能名|all>`（2026-12-07 W10）把 `skills/<技能名>/golden.json` 的金样例转成用例（见下文「W10 技能金样例评测（之二）」），聊天里的等价命令是 `/skill-eval`。套件在 `evals/`（随包打进 jar）：`intranet-smoke`（内网冒烟 5 条）、`offline-bench`（离线评测 13 条，含四路真实并行）。新断言与基线对比的口径见 `2026-12-06-内网真实模型冒烟-record.md`。
 
 ## 内网效能升级 Phase 0（2026-12-07）
 
@@ -358,6 +358,16 @@ com.minion
 - **与开发文档的差异**：文档只列了 `mcp.ssl.trustStore` 一个键，另加了 `mcp.ssl.trustStorePassword`（密钥库多数有口令）；文档写「协商 2025-06-18 / 2025-03-26 / 2024-11-05」，库自己只发一次 initialize、不重试，所以协商在 `AjMcpClient` 里做；elicitation 的 decline 不再带 `reason`（标准里 decline 只有 action）。
 - 回归：`McpLifecycleResilienceTest`（14 项：子进程崩溃当场发现并退避自愈、两台挂死 + 一台健康的心跳互不阻塞、list_changed 推送、Roots 上报与变更通知、elicitation 到界面入口与三种答复、表单开着时连接照常、关连接回收孙进程、退避 → 熔断 → 手动重连、手动断开不重试、稳过的连接重试次数给满、协商逐级下降且不泄漏子进程、老版本一次握手成功、`mcp_set_servers` 断开旧的、图片与 structuredContent 分开带）、`McpHttpTransportTest`（9 项：请求头 / 会话头 / 版本头、握手被拒后降级、三个版本都被拒、事件流上的 list_changed、POST 的 SSE 响应、事件流上的 elicitation 且不占读线程、老版 SSE 的请求头与断流即断连、企业根证书、信任库路径写错），TLS 用例用 keytool 现场生成自签证书。只在本机单测里验证过，内网网关的请求头与企业根证书、Win7 上的 Job 回收待实机验收。
 
+### W10 技能金样例评测（之二）
+
+- **`minion eval skill <技能名|all>`**（`SkillGoldenEval`，挂在 `EvalCli` 下）：读 `skills/<技能名>/golden.json`（`SkillAdminTool` 的 golden 子命令写出的格式，校验口径相同：1–100 例，name / input / expectedContains 必填且非空，不重名，requiredTools ≤50），每个金样例现搭成一个评测用例（临时套件目录，用完即删）：输入就是 prompt，断言依次是 `skill_hit`、每个 `requiredTools` 一条 `required_tool`、每个 `expectedContains` 一条 `final_contains`；用例的 fixture 里原样带一份技能目录（`skills/<目录名>/`），所以 `--run` 起的无界面子进程在自己的工作区里看得到这个技能。其余（`--run` / `--trace-a` / `--baseline` / `--repeat` / `--config` / 报告）与 `minion eval` 同一套。`--skills-root <目录>` 指定技能根（`<根>/<技能名>/` 或 `<根>/skills/<技能名>/`，再往深处找 4 层）；不写 = 当前目录与 jar 同目录的 `skills/`。`all` = 各根目录下所有带 golden.json 的技能（没带的不评也不报错）。
+- **三条新断言**（`EvalEngine`）：`skill_hit`（模型调了 `Skill` 工具、名字指向这个技能、而且那次调用成功——只调没成不算；输入自己就是显式调用的 `/技能名 …` 或 `/skill 技能名 …` 也算，不要求模型再加载一次）、`required_tool`、`final_contains`（空白不敏感：原样包含，或把连续空白压成一个空格后包含）。`EvalTrace.toolUses()` 按 call id 把 `tool_call` / `tool_progress` / 落盘消息里的工具调用并成一份，带着调用结果。
+- **报告**：与 `eval` 同格式，多出技能命中率——控制台每个技能一行「技能 X 命中 M/N（命中率 P%）」，`summary.md` 每个技能一行，`results.json` 每个用例多 `skill` / `skillHit`、顶层多 `skills: [{name, cases, hit, hitRate}]`；suite 标签是 `skill:<目标>`。用例行按路径字符串排序（与普通套件一致），所以 `invoice-demo-2` 排在 `invoice-demo` 前面。
+- **无界面会话装载项目技能**（`HeadlessPlugins.mergedSkills`）：以前 `minion -p` / SDK 只带插件技能，工作区里的 `skills/` 在无界面模式下看不到；现在与界面同一个口径——项目技能在前、插件技能并上且同名不覆盖。内置技能仍然不带（它们是照着界面的工具面写的），`--bare` 不变。
+- **斜杠命令 `/skill-eval <技能名|all>`**（`CommandDispatcher` → `SessionManager.skillEvalCommand`）：等价于 `minion eval skill <名> --run`，在后台线程上跑（命令立刻回一句「正在评测…」，不占会话的工作线程），完成后把通过 / 未通过与每个技能的命中数回在系统行，报告在工作区的 `eval-report/skill-<名>/`。评测跑的是**这个会话当前的模型**：地址、密钥、名称、供应方、思考开关（以及设了的推理强度 / 输出上限 / 上下文窗口 / 压缩阈值）以 `--config` 交给子进程，子进程不去读它自己的 model.json / config.properties（报告里「模型」一栏因此也是会话的模型）。技能根取工作区自己指定的技能目录，没指定就是工作目录下的 `skills/`。目标名只收单段目录名；当前模型没有接口地址时直接拒绝（否则子进程会按它自己的默认配置去连公网模型）。
+- **与开发文档的差异**：文档写「输出与 `eval` 同格式的 summary.md 和 results.json」——原有字段不变，另多了上面那几项技能字段；`--skills-root` 是文档没写的选项（项目把技能放在别的目录时要用）；设了 `disable-model-invocation` 的技能直接报错不评（模型不能自己加载它，命中率无从谈起）；`/skill-eval` 的密钥经子进程命令行传递（与手工 `minion eval --config model.key=…` 相同，子进程运行期间本机可见），没有为此另做环境变量通道。
+- 回归：`SkillGoldenEvalTest`（7 项：真实 `--run` 的三个子进程打在 MockWebServer 的脚本化模型上——通过、没命中技能、用错工具三种用例各一，核对报告与命中率；只评估手写轨迹（含「调了但加载失败不算命中」）；显式调用算命中；golden.json 写坏的六种说法、找不到技能、没有 golden.json、缺目标、不跑也不给轨迹、`--help`；`all`；用例 id 安全且不重名；会话模型 → `--config` 的映射与目标名校验）、`SkillEvalCommandTest`（3 项：命令进 /help 与补全并路由到处理器、后台跑完把结果回系统行且报告里是会话的模型、坏目标名与没有接口地址的模型被拒且不起后台线程）。测试用的模型都是 MockWebServer，工作区与 jar 目录都在临时目录里，不连真实网络、不往仓库里写东西。真实模型上的命中率要内网实机跑。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```
@@ -369,7 +379,7 @@ core/
 │       （W8：PluginSignature 离线验签、PluginPermissions 权限声明、PluginDependencies 传递依赖、PluginLock 锁文件、PluginControl 统一门面）
 ├── notify/                §10.8 通知：Notifier（Notification hook 先行→tray/sound/disabled）
 ├── cli/                   §11.1/§12.2：MinionCli/HeadlessRunner/StreamJsonProtocol + SdkFrameIo/SdkDuplex/SdkHostBridge（双向 NDJSON）/SdkControlHandlers（二期十请求）；--config 临时覆盖、请求级观测事件见「Win7 内网适配」
-├── eval/                  EvalCli（--run 跑真实模型 / --probe 能力探测 / --baseline 基线对比）、EvalRepeat（多轮稳定性汇总）、EvalCase/EvalTrace/EvalEngine；套件在仓库 evals/
+├── eval/                  EvalCli（--run 跑真实模型 / --probe 能力探测 / --baseline 基线对比）、EvalRepeat（多轮稳定性汇总）、EvalCase/EvalTrace/EvalEngine、SkillGoldenEval（eval skill：技能的金样例评测，2026-12-07 W10）；套件在仓库 evals/
 ├── ui/
 │   ├── outputstyles/      §10.5 输出样式（built-in<user<project）
 │   ├── statusline/        §10.4 自定义 statusLine（§10.9 信任+首行+超时）

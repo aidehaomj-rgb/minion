@@ -49,6 +49,7 @@ public final class EvalCli {
     public static int run(String[] args) {
         try {
             if (EvalRepeat.requested(args)) return EvalRepeat.run(args);
+            if (args.length > 0 && "skill".equals(args[0])) return SkillGoldenEval.run(args);   // 技能金样例（W10）
             Options options = Options.parse(args);
             if (options.help) {
                 System.out.println(usage());
@@ -70,7 +71,7 @@ public final class EvalCli {
         }
     }
 
-    private static int evaluate(Options options) throws Exception {
+    static int evaluate(Options options) throws Exception {
         List<Path> cases = findCases(options.suite);
         if (cases.isEmpty()) throw new IllegalArgumentException("suite 中没有 case.yaml: " + options.suite);
         Path jarDir = jarDir();
@@ -105,7 +106,30 @@ public final class EvalCli {
             else { failed++; System.out.println("FAIL  " + digest(row)); }
         }
         System.out.println("通过 " + (rows.size() - failed) + "/" + rows.size());
+        for (Map.Entry<String, int[]> skill : skillStats(rows).entrySet())
+            System.out.println("技能 " + skill.getKey() + " 命中 " + skill.getValue()[1] + "/" + skill.getValue()[0]
+                    + hitRateLabel(skill.getValue()[0], skill.getValue()[1]));
         return failed == 0 ? 0 : 1;
+    }
+
+    /** 技能金样例的用例（category 形如 skill:&lt;技能名&gt;）：技能名 → {用例数, 命中数}。普通套件返回空表 */
+    static Map<String, int[]> skillStats(List<Row> rows) {
+        Map<String, int[]> out = new LinkedHashMap<String, int[]>();
+        for (Row row : rows) {
+            if (row.evalCase.category == null || !row.evalCase.category.startsWith(SkillGoldenEval.CATEGORY_PREFIX)) continue;
+            String skill = row.evalCase.category.substring(SkillGoldenEval.CATEGORY_PREFIX.length());
+            int[] counts = out.get(skill);
+            if (counts == null) out.put(skill, counts = new int[2]);
+            counts[0]++;
+            EvalEngine.Result current = row.b == null ? row.a : row.b;
+            for (EvalEngine.Check check : current.checks)
+                if ("skill_hit".equals(check.rule) && check.pass) counts[1]++;
+        }
+        return out;
+    }
+
+    static String hitRateLabel(int cases, int hit) {
+        return cases == 0 ? "（-）" : "（命中率 " + Math.round(100.0 * hit / cases) + "%）";
     }
 
     private static String digest(Row row) {
@@ -318,7 +342,7 @@ public final class EvalCli {
         return cmd;
     }
 
-    private static void copyTree(Path source,Path target)throws IOException{
+    static void copyTree(Path source,Path target)throws IOException{
         if(!Files.exists(source))throw new IOException("fixture 不存在: "+source);
         if(!Files.isDirectory(source))throw new IOException("fixture 不是目录: "+source);
         if(Files.isSymbolicLink(source))throw new IOException("fixture 不能是符号链接: "+source);
@@ -337,7 +361,7 @@ public final class EvalCli {
         }
     }
 
-    private static void deleteTree(Path path)throws IOException{
+    static void deleteTree(Path path)throws IOException{
         if(!Files.exists(path,java.nio.file.LinkOption.NOFOLLOW_LINKS))return;
         try(Stream<Path> stream=Files.walk(path)){
             for(Path item:stream.sorted(Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList()))
@@ -358,6 +382,11 @@ public final class EvalCli {
 
     // ---------- 报告 ----------
 
+    /** 报告里写的套件名：技能金样例是 skill:<名>（不是路径），普通套件是用户给的名字 / 目录 */
+    static String suiteLabel(Options options) {
+        return options.suiteLabel != null ? options.suiteLabel : options.suiteName.toString();
+    }
+
     private static String usage() {
         return "用法: minion eval --suite <case目录或包内套件名> [--trace-a <轨迹目录或文件>] "
                 + "[--trace-b <轨迹目录或文件>] [--out <输出目录>] [--run] [--probe] "
@@ -369,6 +398,9 @@ public final class EvalCli {
                 + "              没有它，只读工具的批量试用不会发生\n"
                 + "  --config    只给本次子进程的配置覆盖，可重复；case.yaml 的 config: 在它之后叠加\n"
                 + "  --baseline  与上一次的 results.json 对比成功率 / 耗时 / token，列出回归与修复\n"
+                + "技能金样例（2026-12-07 W10）：minion eval skill <技能名|all> [--skills-root <目录>] 与上面同一组参数——\n"
+                + "              读 skills/<技能名>/golden.json，每个金样例转成一个用例（校验最终回复含 expectedContains、\n"
+                + "              用过 requiredTools、技能被加载），报告同格式，另给技能命中率\n"
                 + "  包内置套件: " + String.join(", ", BUNDLED_SUITES) + "（内网冒烟: --suite intranet-smoke --run --probe）";
     }
 
@@ -404,7 +436,7 @@ public final class EvalCli {
                 if (!baselinePassed(row.baseline) && current.passed()) fixes.add(row.evalCase.id);
             }
         }
-        out.append("- 套件：`").append(options.suiteName).append("`\n");
+        out.append("- 套件：`").append(suiteLabel(options)).append("`\n");
         out.append("- 模型：").append(model).append("\n");
         out.append("- 用例 ").append(rows.size()).append("，通过 ").append(passed).append("，成功率 ")
                 .append(rows.isEmpty() ? "-" : Math.round(100.0 * passed / rows.size()) + "%").append("\n");
@@ -427,8 +459,13 @@ public final class EvalCli {
         }
         out.append("- 并行证据：多调用且全部成功的工具批 ").append(verifiedBatches).append(" 个；真正并行执行过的最宽一波只读调用 ")
                 .append(widestWave).append("；同时在跑的子 Agent 峰值 ").append(peakChildren).append("\n");
-        out.append("- 输出上限：finish_reason=length 共 ").append(lengthFinishes).append(" 次\n\n");
-        out.append("## 用例\n\n");
+        out.append("- 输出上限：finish_reason=length 共 ").append(lengthFinishes).append(" 次\n");
+        // 技能金样例（W10）：每个技能一行命中率
+        for (Map.Entry<String, int[]> skill : skillStats(rows).entrySet())
+            out.append("- 技能 `").append(skill.getKey()).append("`：金样例 ").append(skill.getValue()[0])
+                    .append(" 例，技能命中 ").append(skill.getValue()[1]).append(" ")
+                    .append(hitRateLabel(skill.getValue()[0], skill.getValue()[1])).append("\n");
+        out.append("\n## 用例\n\n");
         out.append("| Case | Category | A | B | 基线 | 请求 | finish_reason | 输入/输出 token | 首字(ms) | 耗时 A/B (s) "
                 + "| 验证通过的批 | 最宽并行波 | 子Agent(峰值) | 压缩 | 工具调用 A/B | Δ耗时(s) | Δtoken |\n");
         out.append("| --- | --- | :---: | :---: | :---: | ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: |\n");
@@ -501,7 +538,7 @@ public final class EvalCli {
     private static String json(List<Row> rows, Options options, String model, JsonObject probe) {
         JsonObject root = new JsonObject();
         root.addProperty("generatedAt", java.time.Instant.now().toString());
-        root.addProperty("suite", options.suiteName.toString());
+        root.addProperty("suite", suiteLabel(options));
         root.addProperty("model", model);
         root.add("probe", probe);
         int passed = 0;
@@ -542,10 +579,34 @@ public final class EvalCli {
                 checks.add(c);
             }
             item.add("checks", checks);
+            // 技能金样例（W10）：属于哪个技能、这次有没有命中
+            if (row.evalCase.category != null && row.evalCase.category.startsWith(SkillGoldenEval.CATEGORY_PREFIX)) {
+                item.addProperty("skill", row.evalCase.category.substring(SkillGoldenEval.CATEGORY_PREFIX.length()));
+                item.addProperty("skillHit", skillHit(current));
+            }
             cases.add(item);
         }
         root.add("cases", cases);
+        Map<String, int[]> skills = skillStats(rows);
+        if (!skills.isEmpty()) {
+            JsonArray skillArray = new JsonArray();
+            for (Map.Entry<String, int[]> skill : skills.entrySet()) {
+                JsonObject s = new JsonObject();
+                s.addProperty("name", skill.getKey());
+                s.addProperty("cases", skill.getValue()[0]);
+                s.addProperty("hit", skill.getValue()[1]);
+                s.addProperty("hitRate", skill.getValue()[0] == 0 ? 0.0
+                        : Math.round(10000.0 * skill.getValue()[1] / skill.getValue()[0]) / 10000.0);
+                skillArray.add(s);
+            }
+            root.add("skills", skillArray);
+        }
         return new GsonBuilder().serializeNulls().create().toJson(root);
+    }
+
+    static boolean skillHit(EvalEngine.Result result) {
+        for (EvalEngine.Check check : result.checks) if ("skill_hit".equals(check.rule)) return check.pass;
+        return false;
     }
 
     private static JsonObject metricsJson(EvalTrace.Metrics m) {
@@ -606,10 +667,14 @@ public final class EvalCli {
         }
     }
 
-    private static final class Options {
+    static final class Options {
         Path suite = Paths.get("evals/core");
         /** 用户给的套件名（报告里写它，不写 jar 里解压出来的临时目录） */
         Path suiteName = suite;
+        /** 技能金样例（eval skill）：技能目录的根（下面是 &lt;技能名&gt;/ 或 skills/&lt;技能名&gt;/）；null = 当前目录的 skills/ 与 jar 同目录的 skills/ */
+        Path skillsRoot;
+        /** 报告里写的套件名（技能金样例写成 skill:<名>，不是路径，所以不走 suiteName） */
+        String suiteLabel;
         Path traceA;
         Path traceB;
         Path out = Paths.get("eval-report");
@@ -632,6 +697,7 @@ public final class EvalCli {
                 else if ("--run".equals(arg)) options.run = true;
                 else if ("--probe".equals(arg)) options.probe = true;
                 else if ("--baseline".equals(arg)) options.baseline = Paths.get(value(args, ++i, arg));
+                else if ("--skills-root".equals(arg)) options.skillsRoot = Paths.get(value(args, ++i, arg));
                 else if ("--config".equals(arg)) options.configOverrides.add(value(args, ++i, arg));
                 else if ("--timeout-minutes".equals(arg)) {
                     try { options.timeoutMinutes = Integer.parseInt(value(args, ++i, arg)); }

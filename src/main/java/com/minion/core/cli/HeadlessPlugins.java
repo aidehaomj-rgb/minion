@@ -129,7 +129,7 @@ final class HeadlessPlugins {
      */
     PluginLoader.Runtime apply(AgentLoop loop, Workspace workspace, Path tmpDir, List<String> allowedTools, McpManager mcp) {
         PluginLoader.Runtime runtime = load();
-        loop.setAllSkills(new ArrayList<com.minion.core.skills.Skill>(runtime.skills));
+        loop.setAllSkills(mergedSkills(workspace, runtime));
         loop.setPluginAgentDefinitions(runtime.agents);
         loop.ccHookSystem().attachPluginHooks(runtime.hooks);
         ToolRegistry registry = loop.registry();
@@ -154,6 +154,17 @@ final class HeadlessPlugins {
                 if (s.name.startsWith(McpManager.MANAGED_PREFIX) && !keep.contains(s.name)) mcp.unregisterManaged(s.name);
         }
         return runtime;
+    }
+
+    /**
+     * 会话能看到的全集（2026-12-07 W10 以前这里只有插件技能：工作区 {@code skills/} 下的项目技能无界面模式看不到，
+     * Skill 工具等于摆设，{@code eval skill} 也无从评起）：工作区里的项目技能（与界面同一套扫描）在前，
+     * 插件技能并上、同名不覆盖。内置技能不带——它们是照着界面的工具面写的。
+     */
+    private List<com.minion.core.skills.Skill> mergedSkills(Workspace workspace, PluginLoader.Runtime runtime) {
+        com.minion.core.skills.SkillSet project = new com.minion.core.skills.SkillSet(
+                new ArrayList<com.minion.core.skills.Skill>());
+        return com.minion.core.skills.SkillSet.withExtra(project.resolve(workspace.workDir()), runtime.skills).skills;
     }
 
     /** 装载结果里给 reload_plugins 回报的一句话（装载问题与待批准项；没有 = 空串） */

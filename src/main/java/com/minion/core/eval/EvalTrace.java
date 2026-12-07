@@ -162,6 +162,86 @@ public final class EvalTrace {
         return false;
     }
 
+    // ==================== 2026-12-07 W10：技能金样例评测要看的两样东西 ====================
+
+    /** 轨迹里的一次工具调用：工具名、开始时的参数（拿不到 = null）、结果（true 成功 / false 失败 / null 没看到结果） */
+    public static final class ToolUse {
+        public final String name;
+        public final JsonObject arguments;
+        public final Boolean succeeded;
+        ToolUse(String name, JsonObject arguments, Boolean succeeded) {
+            this.name = name;
+            this.arguments = arguments;
+            this.succeeded = succeeded;
+        }
+    }
+
+    /** 按出现顺序列出工具调用；同一次调用（按 id）既出现在 tool_call 又出现在 tool_progress 里只算一次 */
+    public List<ToolUse> toolUses() {
+        java.util.Map<String, ToolUse> byId = new java.util.LinkedHashMap<String, ToolUse>();
+        List<ToolUse> out = new ArrayList<ToolUse>();
+        for (JsonObject event : events) {
+            String kind = type(event);
+            if ("tool_call".equals(kind)) {
+                String callId = id(event);
+                JsonObject arguments = object(event, "arguments");
+                if (arguments == null) arguments = object(event, "input");
+                ToolUse use = new ToolUse(firstString(event, "tool", "name"), arguments, null);
+                if (callId.isEmpty()) out.add(use); else byId.put(callId, use);
+            } else if ("tool_progress".equals(kind)) {
+                String callId = string(event, "tool_use_id");
+                String status = string(event, "status");
+                boolean done = "success".equals(status) || "error".equals(status) || "completed".equals(status);
+                JsonObject arguments = null;
+                String detail = string(event, "detail");
+                if (!done && detail.trim().startsWith("{"))
+                    try {
+                        JsonElement parsed = JsonParser.parseString(detail);
+                        if (parsed.isJsonObject()) arguments = parsed.getAsJsonObject();
+                    } catch (RuntimeException notJson) { /* 参数被截断或不是 JSON：当没有参数 */ }
+                ToolUse use = new ToolUse(string(event, "tool_name"), arguments, done ? Boolean.valueOf("success".equals(status)) : null);
+                if (callId.isEmpty()) {
+                    out.add(use);
+                } else if (done && byId.containsKey(callId)) {
+                    ToolUse started = byId.get(callId);   // 补上这次调用的结果
+                    byId.put(callId, new ToolUse(started.name, started.arguments, use.succeeded));
+                } else if (!byId.containsKey(callId)) {
+                    byId.put(callId, use);   // 只看到结果、没看到开始的调用（轨迹不全）：照常记一笔
+                }
+            } else if ("message".equals(kind)) {
+                JsonObject message = object(event, "payload.message");
+                if (message != null && message.has("toolCalls") && message.get("toolCalls").isJsonArray())
+                    for (JsonElement call : message.getAsJsonArray("toolCalls")) {
+                        if (!call.isJsonObject()) continue;
+                        JsonObject item = call.getAsJsonObject();
+                        String callId = id(item);
+                        JsonObject arguments = object(item, "arguments");
+                        if (arguments == null && item.has("arguments") && item.get("arguments").isJsonPrimitive())
+                            try {
+                                JsonElement parsed = JsonParser.parseString(item.get("arguments").getAsString());
+                                if (parsed.isJsonObject()) arguments = parsed.getAsJsonObject();
+                            } catch (RuntimeException notJson) { /* 不是 JSON 的参数文本 */ }
+                        ToolUse use = new ToolUse(firstString(item, "name", "tool"), arguments, null);
+                        if (callId.isEmpty()) out.add(use); else byId.put(callId, use);
+                    }
+            }
+        }
+        out.addAll(byId.values());
+        return out;
+    }
+
+    /**
+     * 这次运行里技能有没有真的加载进来：模型调了 Skill 工具、name 指向它，而且那次调用成功了。
+     * 只调没成（技能不存在、只许用户显式调用、正文超限）不算命中。
+     */
+    public boolean skillLoaded(String skill) {
+        for (ToolUse use : toolUses())
+            if ("Skill".equalsIgnoreCase(use.name) && use.arguments != null && skill != null
+                    && skill.equalsIgnoreCase(string(use.arguments, "name")) && Boolean.TRUE.equals(use.succeeded))
+                return true;
+        return false;
+    }
+
     /**
      * 请求级观测的汇总（来自无界面模式发出的 request / tool_batch / child / compaction 事件，2026-12-06）。
      * 旧轨迹没有这些事件：各项为 0，相关断言按“没有证据”判失败，不臆测。
