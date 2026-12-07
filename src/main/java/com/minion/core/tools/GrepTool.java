@@ -14,21 +14,50 @@ import java.nio.file.FileSystems;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.PathMatcher;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
-/** 正则内容搜索。参数: pattern(必), path(可选搜索起点), ignoreCase, maxResults。
- *  单行内容截断 1000 字符；显示层 250 条 + 30k 字符双上限，超限全量落盘
- *  会话临时目录 <jarDir>/.session/tmp/<sessionId>/grep-*.txt（模型可用 Read 查看）。 */
+/** 正则内容搜索。参数: pattern(必), path(可选搜索起点), ignoreCase, maxResults,
+ *  glob, type, output_mode, context, head_limit, offset, multiline。
+ *  有随包 rg.exe 时全部参数都交给 rg（含增强参数与 multiline），没有 rg 或 rg 出错时回退纯 Java 遍历；
+ *  两条路径把命中喂给同一份结果整形，输出格式相同。单行内容截断 1000 字符；显示层有条数与 3 万字符双上限，
+ *  超限全量落盘到会话临时目录 <jarDir>/.session/tmp/<sessionId>/grep-*.txt（模型可用 Read 查看）。 */
 public class GrepTool implements Tool {
 
     private static final int MAX_RESULTS = 250;    // 显示条数默认与钳制上限
     private static final int LINE_MAX = 1000;      // 单行内容截断（防 minified JS/单行 JSON 爆炸）
     private static final int DISPLAY_CHARS = 30000; // 显示总字符上限
+
+    /** type 的取值 → 扩展名。登记过的类型名按表展开（如 js 含 jsx / mjs / cjs），其余取值当扩展名本身 */
+    static final Map<String, String[]> TYPE_EXTENSIONS = new LinkedHashMap<String, String[]>();
+    static {
+        TYPE_EXTENSIONS.put("java", new String[]{"java"});
+        TYPE_EXTENSIONS.put("py", new String[]{"py", "pyw", "pyi"});
+        TYPE_EXTENSIONS.put("js", new String[]{"js", "jsx", "mjs", "cjs"});
+        TYPE_EXTENSIONS.put("ts", new String[]{"ts", "tsx"});
+        TYPE_EXTENSIONS.put("json", new String[]{"json"});
+        TYPE_EXTENSIONS.put("xml", new String[]{"xml"});
+        TYPE_EXTENSIONS.put("md", new String[]{"md", "markdown"});
+        TYPE_EXTENSIONS.put("sql", new String[]{"sql"});
+        TYPE_EXTENSIONS.put("yml", new String[]{"yml", "yaml"});
+        TYPE_EXTENSIONS.put("yaml", new String[]{"yml", "yaml"});
+        TYPE_EXTENSIONS.put("properties", new String[]{"properties"});
+        TYPE_EXTENSIONS.put("css", new String[]{"css"});
+        TYPE_EXTENSIONS.put("html", new String[]{"html", "htm"});
+    }
 
     private final Workspace workspace;
     private final String skillsDir;
@@ -59,13 +88,19 @@ public class GrepTool implements Tool {
     @Override public boolean isConcurrencySafe(JsonObject args) { return true; }
 
     @Override
-    public String description() { return "在工作路径内按正则搜索文件内容，输出 文件:行号:内容"; }
+    public String description() {
+        return "在工作路径内按正则搜索文件内容，输出 文件:行号:内容（有随包 rg.exe 时走 rg，否则逐文件搜索，结果格式相同）。"
+                + "output_mode：content（默认；context>0 时上下文行记作 文件:行号-）| files_with_matches（只列文件）| count（文件:匹配行数）。"
+                + "glob 为逗号分隔的多个通配，! 开头表示排除；type 为扩展名或类型名（java/py/js/ts/json/xml/md/sql/yml/properties/css/html 等）。"
+                + "head_limit / offset：content 模式按输出行计（含上下文行），files_with_matches / count 按 offset 跳过前几个文件。"
+                + "multiline=true（跨行匹配）需要随包 rg.exe。";
+    }
 
     @Override
     public JsonObject schema() {
         return SchemaGenerator.objectSchema("正则搜索文件内容",
                 new String[]{"pattern", "path", "ignoreCase", "maxResults",
-                        "glob", "type", "output_mode", "context", "head_limit", "offset"},
+                        "glob", "type", "output_mode", "context", "head_limit", "offset", "multiline"},
                 new String[]{"pattern"});
     }
 
@@ -102,70 +137,207 @@ public class GrepTool implements Tool {
         }
         if (max < 0) return ToolResult.error("参数 maxResults 不能为负: " + max);
 
-        // §3.1 参数补全（切片 29）：glob/type/output_mode/context/head_limit/offset——
-        // 任一增强参数在用即走 Java 遍历缓冲整形（rg 旁路仅服务旧语义快速路径）；
-        // multiline 明确不支持（回退模式按规格声明报错，不静默）
+        // §3.1 参数补全（切片 29）：glob/type/output_mode/context/head_limit/offset，另加 multiline。
+        // 有随包 rg.exe 时全部原生映射给 rg；没有 rg 或 rg 出错时回退 Java 遍历（multiline 除外：明确报错，不静默降级）
         final String globFilter = args.has("glob") ? args.get("glob").getAsString() : "";
         final String typeFilter = args.has("type") ? args.get("type").getAsString() : "";
         final String outputMode = args.has("output_mode") ? args.get("output_mode").getAsString() : "content";
-        if (!java.util.Arrays.asList("content", "files_with_matches", "count").contains(outputMode))
+        if (!Arrays.asList("content", "files_with_matches", "count").contains(outputMode))
             return ToolResult.error("output_mode 仅支持 content|files_with_matches|count: " + outputMode);
-        if (args.has("multiline") && args.get("multiline").getAsBoolean())
-            return ToolResult.error("multiline 模式当前不支持（Java 回退实现按行匹配）；请改写为逐行模式或分多次搜索");
+        final boolean multiline = args.has("multiline") && args.get("multiline").getAsBoolean();
         final int contextLines = intOf(args, "context", 0);
         if (contextLines < 0 || contextLines > 10)
             return ToolResult.error("context 范围 0..10");
-        final int headLimit = args.has("head_limit")
-                ? args.get("head_limit").getAsInt() : max;
+        final int headLimit = intOf(args, "head_limit", max);
+        // 显式传 head_limit：≤0 表示不限（切片 29 的写法）；没传时沿用 maxResults（0 就是 0 条）
+        final int displayLimit = args.has("head_limit") && headLimit <= 0 ? Integer.MAX_VALUE : headLimit;
         final int offset = intOf(args, "offset", 0);
         if (offset < 0) return ToolResult.error("参数 offset 不能为负");
-        final boolean enhanced = !globFilter.isEmpty() || !typeFilter.isEmpty()
-                || !"content".equals(outputMode) || contextLines > 0
-                || args.has("head_limit") || offset > 0;
-        final java.util.List<java.nio.file.PathMatcher> globs = new java.util.ArrayList<java.nio.file.PathMatcher>();
-        for (String g : globFilter.split(","))
-            if (!g.trim().isEmpty()) globs.add(FileSystems.getDefault().getPathMatcher("glob:" + g.trim()));
-        final java.util.Set<String> typeExts = new java.util.HashSet<String>();
-        for (String t : typeFilter.split(","))
-            for (String ext : t.trim().isEmpty() ? new String[0] : t.trim().split("\\s+|\\.|,"))
-                if (!ext.isEmpty()) typeExts.add(ext.toLowerCase());
-        final java.util.List<String> fileHits = new java.util.ArrayList<String>();   // files_with_matches
-        final java.util.List<int[]> countHits = new java.util.ArrayList<int[]>();     // count（hash 文件→条数用并行表）
-        final java.util.List<String> countFiles = new java.util.ArrayList<String>();
-        final java.util.List<String> buffered = new java.util.ArrayList<String>();    // content+context 缓冲
+        final List<String> globs = new ArrayList<String>();
+        final List<PathMatcher> includeGlobs = new ArrayList<PathMatcher>();
+        final List<PathMatcher> excludeGlobs = new ArrayList<PathMatcher>();
+        try {
+            for (String g : globFilter.split(",")) {
+                String trimmed = g.trim();
+                if (trimmed.isEmpty()) continue;
+                boolean exclude = trimmed.startsWith("!");
+                globs.add(trimmed);
+                (exclude ? excludeGlobs : includeGlobs).add(FileSystems.getDefault()
+                        .getPathMatcher("glob:" + (exclude ? trimmed.substring(1) : trimmed)));
+            }
+        } catch (IllegalArgumentException invalid) {
+            return ToolResult.error("glob 语法错误: " + invalid.getMessage());
+        }
+        final Set<String> typeExts = typeExtensions(typeFilter);
 
-        // 落盘：全量匹配流式写入；失败降级（dumpWriter[0] == null 纯内存截断，不阻断执行）
-        final Path dumpPath = OutputDump.write(tmpDir, "grep", "");
-        final BufferedWriter[] dumpWriter = { dumpPath == null ? null
-                : Files.newBufferedWriter(dumpPath, StandardCharsets.UTF_8) };
+        // 落盘：全量匹配流式写入；失败降级（没有落盘文件时纯内存截断，不阻断执行）。
         // 跳过落盘目录：jar 目录可能嵌套/重叠工作空间（如 jar 放在项目目录运行），
         // dump 文件内容本身含匹配文本，遍历到会自噬（自身被匹配再写入自身）
+        final Path dumpPath = OutputDump.write(tmpDir, "grep", "");
         final Path dumpDirPath = tmpDir == null ? null : tmpDir.toAbsolutePath().normalize();
-
-        final StringBuilder disp = new StringBuilder();  // 显示层（≤max 条 且 ≤30k 字符）
-        final int[] dispCount = {0};   // 已入显示层条数
-        final int[] totalCount = {0};  // 全量匹配条数（含落盘）
-        final boolean[] dispFull = {false}; // 显示层已满：继续遍历落盘，不再 append
-        final com.minion.core.tools.search.GitignoreFilter ignore =
-                new com.minion.core.tools.search.GitignoreFilter(root);
         final Path rootNormalized = root.toAbsolutePath().normalize();
 
-        // ripgrep 旁路：命中则显示/落盘状态已填好；失败自动重置并回退 Java 遍历
-        // （增强参数在用时走 Java 路径——rg 旁路不携带 glob/type/output_mode/offset 语义）
+        final GrepSink sink = new GrepSink(outputMode, rootInWork ? rootAbs : null, offset, displayLimit, dumpPath);
         boolean rgDone = false;
         String rg = RipgrepSidecar.resolve();
-        if (!enhanced && rg != null && rgSafePattern(pattern) && Files.isDirectory(root)) {
-            rgDone = tryRipgrep(rg, pattern, ignoreCase, root, rootInWork, rootNormalized,
-                    dumpPath, dumpWriter, dumpDirPath, disp, dispCount, totalCount, dispFull, max);
+        if (rg != null && rgSafePattern(pattern) && Files.isDirectory(root)) {
+            rgDone = tryRipgrep(rg, pattern, ignoreCase, root, rootNormalized, dumpPath, dumpDirPath,
+                    globs, typeExts, contextLines, multiline, outputMode, sink);
         }
-        if (!rgDone) Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+        if (rgDone) return sink.finish(pattern);
+        if (multiline) {
+            sink.discard();
+            return ToolResult.error("multiline 模式只有随包 rg.exe 支持；当前 rg 不可用，或正则含非 ASCII 字符、"
+                    + "\\b\\w\\d\\s 这类转义而回退了 Java 逐行搜索，不支持 multiline。请改写为逐行模式或分多次搜索");
+        }
+        javaSearch(root, rootNormalized, dumpPath, dumpDirPath, p, includeGlobs, excludeGlobs,
+                typeExts, contextLines, sink);
+        return sink.finish(pattern);
+    }
+
+    // ==================== 结果整形（rg 路径与 Java 回退路径共用） ====================
+
+    /**
+     * 三种 output_mode、offset / head_limit、落盘与截断提示只有这一份实现：rg 路径和 Java 回退路径喂进同样的命中，
+     * 出来的输出就相同。content 模式逐行流式处理，不把结果攒在内存里。
+     */
+    private static final class GrepSink {
+        private final String outputMode;
+        /** 搜索根在工作目录内：输出相对 cwd 的路径；null = 输出绝对路径 */
+        private final Path cwd;
+        private final int offset;
+        private final int displayLimit;
+        private final Path dumpPath;
+        private BufferedWriter dumpWriter;
+        private final StringBuilder disp = new StringBuilder();  // 显示层
+        private int shown;       // 已入显示层的条数
+        private int total;       // 全量条数（含落盘）
+        private boolean displayFull;   // 显示层已满：继续落盘，不再 append
+        /** files_with_matches / count：文件 → 匹配行数（只存文件名） */
+        private final Map<String, Integer> files = new LinkedHashMap<String, Integer>();
+
+        GrepSink(String outputMode, Path cwd, int offset, int displayLimit, Path dumpPath) throws IOException {
+            this.outputMode = outputMode;
+            this.cwd = cwd;
+            this.offset = offset;
+            this.displayLimit = displayLimit;
+            this.dumpPath = dumpPath;
+            this.dumpWriter = dumpPath == null ? null : Files.newBufferedWriter(dumpPath, StandardCharsets.UTF_8);
+        }
+
+        private String name(Path file) {
+            Path rel = cwd == null ? file : cwd.relativize(file);
+            return rel.toString().replace('\\', '/');
+        }
+
+        /** files_with_matches / count：某文件命中（lines = 该文件的匹配行数，或 rg -c 给出的计数） */
+        void match(Path file, int lines) {
+            String name = name(file);
+            Integer previous = files.get(name);
+            if (previous == null) { files.put(name, lines); total++; }
+            else files.put(name, previous + lines);
+        }
+
+        /** content：一条输出行——匹配行，或 context 模式下它前后的上下文行 */
+        void line(Path file, int lineNo, String text, boolean match) {
+            total++;
+            String entry = name(file) + ":" + lineNo + (match ? ": " : "- ")
+                    + truncateLine(text.trim()) + "\n";
+            if (dumpWriter != null) {
+                try { dumpWriter.write(entry); } catch (IOException ignored) { }
+            }
+            if (displayFull || total - 1 < offset) return;
+            // 先检查后 append：max=0 时显示 0 条（旧实现先 append 后检查会多显示 1 条）
+            if (shown >= displayLimit || disp.length() >= DISPLAY_CHARS) displayFull = true;
+            else { disp.append(entry); shown++; }
+        }
+
+        ToolResult finish(String pattern) throws IOException {
+            if (!"content".equals(outputMode)) {
+                // files_with_matches / count：搜索结束后一次性整形，超出显示层的整份落盘
+                StringBuilder all = new StringBuilder();
+                int index = 0;
+                for (Map.Entry<String, Integer> e : files.entrySet()) {
+                    String entry = "count".equals(outputMode)
+                            ? e.getKey() + ":" + e.getValue() + "\n" : e.getKey() + "\n";
+                    all.append(entry);
+                    if (index++ < offset) continue;
+                    if (disp.length() >= DISPLAY_CHARS) displayFull = true;
+                    else { disp.append(entry); shown++; }
+                }
+                if (dumpWriter != null && shown < total) {
+                    try { dumpWriter.write(all.toString()); } catch (IOException ignored) { }
+                }
+            }
+            if (dumpWriter != null) {
+                try { dumpWriter.close(); } catch (IOException ignored) { }
+                dumpWriter = null;
+            }
+            if (shown >= total) {
+                if (dumpPath != null) {
+                    dumpPath.toFile().delete();
+                    // 顺带删空的 tmp 目录，保证"不超限不落盘"零磁盘痕迹
+                    try { Files.deleteIfExists(dumpPath.getParent()); } catch (IOException ignored) { }
+                }
+                return ToolResult.success(disp.toString().trim().isEmpty()
+                        ? "未匹配: " + pattern : disp.toString().trim());
+            }
+            // 分页（offset / head_limit）与显示层装不下的，都交代总数与全量结果的去处
+            String skipped = offset > 0 ? "（已跳过前 " + Math.min(offset, total) + " 条）" : "";
+            String note = dumpPath == null
+                    ? "\n... 共 " + total + " 条" + skipped + "，落盘失败未保存完整结果，以上为仅存内容\n"
+                    : "\n... 共 " + total + " 条" + skipped + "，完整结果已保存到 " + dumpPath.toAbsolutePath()
+                    + "，可用 Read 查看\n";
+            return ToolResult.success(disp.toString() + note);
+        }
+
+        /** rg 中途失败、或结果作废：丢弃已经写进显示层和落盘文件的全部内容 */
+        void discard() {
+            if (dumpWriter != null) {
+                try { dumpWriter.close(); } catch (IOException ignored) { }
+                dumpWriter = null;
+            }
+            disp.setLength(0); shown = 0; total = 0; displayFull = false;
+            files.clear();
+            if (dumpPath != null) {
+                try {
+                    Files.deleteIfExists(dumpPath);
+                    Files.deleteIfExists(dumpPath.getParent());
+                } catch (IOException ignored) { }
+            }
+        }
+
+        /** 失败重置：显示层 / 计数清零，落盘文件重建，保证 Java 回退从零开始 */
+        void reset() {
+            discard();
+            if (dumpPath == null) return;
+            try {
+                // discard 可能已删掉空的 tmp 目录，newBufferedWriter 不建父目录，必须先重建
+                Files.createDirectories(dumpPath.getParent());
+                dumpWriter = Files.newBufferedWriter(dumpPath, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                dumpWriter = null;
+            }
+        }
+    }
+
+    // ==================== Java 回退（没有 rg 或 rg 出错时） ====================
+
+    private void javaSearch(final Path root, final Path rootNormalized, final Path dumpPath, final Path dumpDirPath,
+            final Pattern p, final List<PathMatcher> includeGlobs, final List<PathMatcher> excludeGlobs,
+            final Set<String> typeExts, final int contextLines, final GrepSink sink) throws IOException {
+        final boolean content = "content".equals(sink.outputMode);
+        final boolean filesOnly = "files_with_matches".equals(sink.outputMode);
+        final com.minion.core.tools.search.GitignoreFilter ignore =
+                new com.minion.core.tools.search.GitignoreFilter(root);
+        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                 boolean isDumpDir = dumpDirPath != null
                         && dir.toAbsolutePath().normalize().equals(dumpDirPath);
                 // 仅当命中落盘目录且不是搜索根时才跳过：root==tmpDir 时根自身即落盘目录，
                 // 跳过会导致"未匹配"（模型 grep 自己的临时目录与"可自由读写"承诺相悖）
-                if (isDumpDir && !dir.toAbsolutePath().normalize().equals(root.toAbsolutePath().normalize())) {
+                if (isDumpDir && !dir.toAbsolutePath().normalize().equals(rootNormalized)) {
                     return FileVisitResult.SKIP_SUBTREE;
                 }
                 if (com.minion.core.tools.search.GitignoreFilter.isAlwaysSkippedDirectory(dir)) {
@@ -191,111 +363,79 @@ public class GrepTool implements Tool {
                 }
                 if (ignore.isIgnored(file, false)) return FileVisitResult.CONTINUE;
                 if (com.minion.core.tools.search.GitignoreFilter.isBinary(file)) return FileVisitResult.CONTINUE;
-                // §3.1 glob/type 文件过滤（增强路径）
-                String fileName = file.getFileName().toString();
-                if (!globs.isEmpty()) {
-                    boolean globHit = false;
-                    for (java.nio.file.PathMatcher m : globs)
-                        if (m.matches(file.getFileName()) || m.matches(file)) { globHit = true; break; }
-                    if (!globHit) return FileVisitResult.CONTINUE;
-                }
-                if (!typeExts.isEmpty()) {
-                    int dot = fileName.lastIndexOf('.');
-                    String ext = dot < 0 ? "" : fileName.substring(dot + 1).toLowerCase();
-                    if (!typeExts.contains(ext)) return FileVisitResult.CONTINUE;
-                }
-                Path rel = rootInWork ? workspace.cwd().relativize(file) : file;
+                if (!accepted(file, root, includeGlobs, excludeGlobs, typeExts)) return FileVisitResult.CONTINUE;
                 try {
-                    java.util.List<String> lines = TextFiles.readAllLines(file).lines;
-                    // 不提前终止：全量收集写落盘，显示层受双上限约束
-                    for (int i = 0; i < lines.size(); i++) {
-                        String line = lines.get(i);
-                        if (p.matcher(line).find()) {
-                            if (enhanced) {
-                                // 增强路径：缓冲整条（content+context）/文件名（files_with_matches）/计数（count）
-                                String relName = rel.toString().replace('\\', '/');
-                                int countIndex = countFiles.indexOf(relName);
-                                if (countIndex < 0) { countFiles.add(relName); countHits.add(new int[]{1}); }
-                                else countHits.get(countIndex)[0]++;
-                                if ("files_with_matches".equals(outputMode)) {
-                                    if (!fileHits.contains(relName)) fileHits.add(relName);
-                                } else if (!"count".equals(outputMode)) {
-                                    buffered.add(relName + ":" + (i + 1) + ": " + truncateLine(line.trim()));
-                                    for (int c = 1; c <= contextLines; c++) {
-                                        if (i - c >= 0)
-                                            buffered.add(relName + ":" + (i + 1 - c) + "- " + truncateLine(lines.get(i - c).trim()));
-                                        if (i + c < lines.size())
-                                            buffered.add(relName + ":" + (i + 1 + c) + "- " + truncateLine(lines.get(i + c).trim()));
-                                    }
-                                }
-                                totalCount[0]++;
-                                continue;
-                            }
-                            totalCount[0]++;
-                            String entry = rel.toString().replace('\\', '/') + ":" + (i + 1)
-                                    + ": " + truncateLine(line.trim()) + "\n";
-                            if (dumpWriter[0] != null) {
-                                try { dumpWriter[0].write(entry); } catch (IOException ignored) { }
-                            }
-                            if (!dispFull[0]) {
-                                // 先检查后 append：max=0 时显示 0 条（旧实现先 append 后检查会多显示 1 条）
-                                if (dispCount[0] >= max || disp.length() >= DISPLAY_CHARS) {
-                                    dispFull[0] = true; // 显示层满了，继续遍历但不再 append
-                                } else {
-                                    disp.append(entry);
-                                    dispCount[0]++;
-                                }
-                            }
+                    // 逐文件读入（只占当前文件的大小），读完即丢
+                    List<String> lines = TextFiles.readAllLines(file).lines;
+                    if (!content) {
+                        int hits = 0;
+                        for (String line : lines) {
+                            if (p.matcher(line).find() && ++hits == 1 && filesOnly) break;
                         }
+                        if (hits > 0) sink.match(file, hits);
+                        return FileVisitResult.CONTINUE;
+                    }
+                    // 与 rg -C 同样的分组：每个命中带前后 contextLines 行，相邻的组并成一段，同一行只出一次，
+                    // 按文件顺序输出；落在别人的上下文里的命中行仍然按匹配行（:）输出
+                    List<Integer> hits = new ArrayList<Integer>();
+                    java.util.BitSet isHit = contextLines == 0 ? null : new java.util.BitSet();
+                    for (int i = 0; i < lines.size(); i++)
+                        if (p.matcher(lines.get(i)).find()) { hits.add(i); if (isHit != null) isHit.set(i); }
+                    int lastEnd = -1;
+                    for (int h : hits) {
+                        int from = Math.max(h - contextLines, lastEnd + 1);
+                        int to = Math.min(lines.size() - 1, h + contextLines);
+                        for (int i = from; i <= to; i++)
+                            sink.line(file, i + 1, lines.get(i), contextLines == 0 || isHit.get(i));
+                        lastEnd = Math.max(lastEnd, to);
                     }
                 } catch (IOException ignored) { }
                 return FileVisitResult.CONTINUE;
             }
         });
-        if (dumpWriter[0] != null) {
-            try { dumpWriter[0].close(); } catch (IOException ignored) { }
-        }
-
-        // §3.1 增强整形：offset 跳过 + head_limit 截取 + output_mode 三态
-        if (enhanced) {
-            StringBuilder shaped = new StringBuilder();
-            if ("files_with_matches".equals(outputMode)) {
-                for (int i = offset; i < fileHits.size() && shaped.length() < DISPLAY_CHARS; i++)
-                    shaped.append(fileHits.get(i)).append('\n');
-            } else if ("count".equals(outputMode)) {
-                for (int i = offset; i < countFiles.size() && shaped.length() < DISPLAY_CHARS; i++)
-                    shaped.append(countFiles.get(i)).append(':').append(countHits.get(i)[0]).append('\n');
-            } else {
-                int limit = headLimit <= 0 ? Integer.MAX_VALUE : headLimit;
-                int shown = 0;
-                for (int i = 0; i < buffered.size() && shown < limit
-                        && shaped.length() < DISPLAY_CHARS; i++) {
-                    if (i < offset) continue;
-                    shaped.append(buffered.get(i)).append('\n');
-                    shown++;
-                }
-            }
-            String text = shaped.toString().trim();
-            return ToolResult.success(text.isEmpty() ? "未匹配: " + pattern : text);
-        }
-
-        boolean truncated = totalCount[0] > max || disp.length() >= DISPLAY_CHARS;
-        if (!truncated) {
-            if (dumpPath != null) {
-                dumpPath.toFile().delete();
-                // 顺带删空的 tmp 目录，保证"不超限不落盘"零磁盘痕迹
-                try { Files.deleteIfExists(dumpPath.getParent()); } catch (IOException ignored) { }
-            }
-            return ToolResult.success(disp.toString().trim().isEmpty()
-                    ? "未匹配: " + pattern : disp.toString());
-        }
-        String note = dumpPath == null
-                ? "\n... 共 " + totalCount[0] + " 条，落盘失败未保存完整结果，以上为仅存内容\n"
-                : "\n... 共 " + totalCount[0] + " 条，完整结果已保存到 "
-                        + dumpPath.toAbsolutePath()
-                        + "，可用 Read 查看\n";
-        return ToolResult.success(disp.toString() + note);
     }
+
+    /** glob / type 文件过滤：有正向 glob 时必须命中其一；! 开头的排除 glob 命中即排除；type 看扩展名 */
+    private static boolean accepted(Path file, Path root, List<PathMatcher> includeGlobs,
+            List<PathMatcher> excludeGlobs, Set<String> typeExts) {
+        Path rel = root.relativize(file);
+        if (!includeGlobs.isEmpty() && !anyMatches(includeGlobs, file, rel)) return false;
+        if (anyMatches(excludeGlobs, file, rel)) return false;
+        if (!typeExts.isEmpty()) {
+            String fileName = file.getFileName().toString();
+            int dot = fileName.lastIndexOf('.');
+            String ext = dot < 0 ? "" : fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
+            if (!typeExts.contains(ext)) return false;
+        }
+        return true;
+    }
+
+    /** 与 rg -g 对齐：不带目录的写法匹配文件名，带目录的写法匹配相对搜索根的路径 */
+    private static boolean anyMatches(List<PathMatcher> matchers, Path file, Path rel) {
+        for (PathMatcher m : matchers) {
+            try {
+                if (m.matches(file.getFileName()) || m.matches(rel) || m.matches(file)) return true;
+            } catch (IllegalArgumentException malformed) { /* 个别写法只对其中一种路径合法 */ }
+        }
+        return false;
+    }
+
+    /** type 取值 → 扩展名集合：按空白 / 逗号 / 点切开后逐个查表；没登记的取值当扩展名本身（兼容 type="py"、type="java,xml"） */
+    static Set<String> typeExtensions(String typeFilter) {
+        Set<String> out = new LinkedHashSet<String>();
+        if (typeFilter == null) return out;
+        for (String token : typeFilter.split("[\\s,]+"))
+            for (String piece : token.split("\\."))
+                if (!piece.isEmpty()) {
+                    String key = piece.toLowerCase(Locale.ROOT);
+                    String[] exts = TYPE_EXTENSIONS.get(key);
+                    if (exts != null) for (String ext : exts) out.add(ext);
+                    else out.add(key);
+                }
+        return out;
+    }
+
+    // ==================== ripgrep 旁路 ====================
 
     /** .git 目录恒不进入（与 Java 遍历一致；--no-require-git 下 rg 不再特判 .git，双保险） */
     private static boolean inGitDir(Path root, Path file) {
@@ -315,9 +455,6 @@ public class GrepTool implements Tool {
         }
     }
 
-    /** rg 输出行解析：路径:行号:内容（路径取到第一个 ":数字:" 为止） */
-    private static final Pattern RG_LINE = Pattern.compile("^(.*?):(\\d+):(.*)$");
-
     /** 旁路适用性：非 ASCII 模式回退（rg 按 UTF-8 搜索，GBK 文件中文会漏配，Java 遍历有 GBK 回退）；
      *  \b\w\d\s 类转义回退（Java 默认 ASCII 语义，rg 是 Unicode 语义，中文邻接处行为不同）。
      *  rg 不支持的语法（环视/反向引用等）会退出码 2，运行时自动回退。 */
@@ -335,22 +472,33 @@ public class GrepTool implements Tool {
         return true;
     }
 
-    /** ripgrep 旁路。成功（退出码 0/1）返回 true；任何失败重置显示/计数/落盘状态后返回 false。 */
-    private boolean tryRipgrep(String rg, String pattern, boolean ignoreCase, Path root,
-            boolean rootInWork, Path rootNormalized, Path dumpPath, BufferedWriter[] dumpWriter,
-            Path dumpDirPath, StringBuilder disp, int[] dispCount, int[] totalCount,
-            boolean[] dispFull, int max) throws IOException, InterruptedException {
-        Process proc = null;
+    /** rg -0 输出里路径之后的部分：{@code 行号} + {@code :}（匹配行）或 {@code -}（上下文行）+ 正文 */
+    private static final Pattern RG_TAIL = Pattern.compile("^(\\d+)([:\\-])(.*)$");
+
+    /** rg -0 输出里 -c 模式路径之后的部分：计数 */
+    private static final Pattern RG_COUNT = Pattern.compile("^(\\d+)$");
+
+    /**
+     * ripgrep 旁路：全部参数原生映射给随包 rg.exe。成功（退出码 0/1）返回 true；
+     * 任何失败（退出码 >1、启动失败）丢弃已有结果后返回 false，调用方回退 Java 遍历。
+     * 进程由 RipgrepSidecar.Guard 托管：超时 / 取消时终止，close 时释放 Job。
+     */
+    private boolean tryRipgrep(String rg, String pattern, boolean ignoreCase, Path root, Path rootNormalized,
+            Path dumpPath, Path dumpDirPath, List<String> globs, Set<String> typeExts, int contextLines,
+            boolean multiline, String outputMode, GrepSink sink) throws IOException, InterruptedException {
         RipgrepSidecar.Guard guard = null;
         try {
-            java.util.List<String> cmd = new java.util.ArrayList<String>();
+            List<String> cmd = new ArrayList<String>();
             cmd.add(rg);
             // 与 Java 遍历对齐：不读全局/父目录/.ignore/exclude 规则；含隐藏文件
             cmd.add("--no-config"); cmd.add("--no-require-git");
             cmd.add("--no-ignore-parent"); cmd.add("--no-ignore-dot"); cmd.add("--no-ignore-exclude");
             cmd.add("--hidden"); cmd.add("--no-messages");
-            cmd.add("--no-heading"); cmd.add("--with-filename"); cmd.add("--line-number");
             cmd.add("--sort"); cmd.add("path"); cmd.add("--color"); cmd.add("never");
+            final boolean content = "content".equals(outputMode);
+            final boolean count = "count".equals(outputMode);
+            // 路径后接 NUL：路径 / 行号 / 正文的边界不靠正则猜（正文里出现 "12:30:45" 也不会认错）
+            if (content || count) cmd.add("-0");
             if (ignoreCase) cmd.add("-i");
             // .git 恒不进入：--no-require-git 下 rg 不再特判 .git，需显式排除
             cmd.add("-g"); cmd.add("!.git");
@@ -359,23 +507,33 @@ public class GrepTool implements Tool {
                 if (dumpDirPath.equals(rootNormalized)) {
                     cmd.add("-g"); cmd.add("!" + dumpPath.getFileName().toString());
                 } else if (dumpDirPath.startsWith(rootNormalized)) {
-                    cmd.add("-g"); cmd.add("!" + rootNormalized.relativize(dumpDirPath).toString().replace('\\', '/') + "/");
+                    cmd.add("-g");
+                    cmd.add("!" + rootNormalized.relativize(dumpDirPath).toString().replace('\\', '/') + "/");
                 }
             }
+            for (String g : globs) { cmd.add("-g"); cmd.add(g); }
+            // type 一律映射成 -g *.<扩展名>：不依赖 rg 的 --type 定义随版本变化
+            for (String ext : typeExts) { cmd.add("-g"); cmd.add("*." + ext); }
+            if ("files_with_matches".equals(outputMode)) cmd.add("-l");
+            else if (count) cmd.add("-c");
+            else {
+                cmd.add("--no-heading"); cmd.add("--with-filename"); cmd.add("--line-number");
+                if (contextLines > 0) { cmd.add("-C"); cmd.add(String.valueOf(contextLines)); }
+            }
+            if (multiline) { cmd.add("-U"); cmd.add("--multiline-dotall"); }
             cmd.add("-e"); cmd.add(pattern);
             cmd.add(".");
             // cwd=root：输出相对路径，避免 Windows 盘符冒号与 文件:行号 格式歧义
             guard = RipgrepSidecar.startGuarded(
                     new ProcessBuilder(cmd).directory(root.toFile()), "Grep");
-            proc = guard.process();
-            final Process fp = proc;
+            final Process proc = guard.process();
             final StringBuilder err = new StringBuilder();
             Thread drain = new Thread(new Runnable() {
                 @Override public void run() {
                     byte[] buf = new byte[4096];
                     try {
                         int n;
-                        while ((n = fp.getErrorStream().read(buf)) >= 0) {
+                        while ((n = proc.getErrorStream().read(buf)) >= 0) {
                             if (err.length() < 2048) err.append(new String(buf, 0, n, StandardCharsets.UTF_8));
                         }
                     } catch (IOException ignored) { }
@@ -388,25 +546,30 @@ public class GrepTool implements Tool {
             String line;
             while ((line = reader.readLine()) != null) {
                 guard.throwIfAborted();
-                Matcher m = RG_LINE.matcher(line);
-                if (!m.matches()) continue;
-                Path file = root.resolve(m.group(1)).normalize();
+                Path file;
+                if (content) {
+                    int nul = line.indexOf('\0');
+                    if (nul <= 0) continue;   // 上下文分组之间的 "--"
+                    Matcher m = RG_TAIL.matcher(line.substring(nul + 1));
+                    if (!m.matches()) continue;
+                    file = root.resolve(line.substring(0, nul)).normalize();
+                    if (inGitDir(rootNormalized, file)) continue;
+                    sink.line(file, Integer.parseInt(m.group(1)), m.group(3), ":".equals(m.group(2)));
+                    continue;
+                }
+                int hits = 1;
+                if (count) {
+                    int nul = line.indexOf('\0');
+                    if (nul <= 0) continue;
+                    Matcher m = RG_COUNT.matcher(line.substring(nul + 1));
+                    if (!m.matches()) continue;
+                    hits = Integer.parseInt(m.group(1));
+                    file = root.resolve(line.substring(0, nul)).normalize();
+                } else {
+                    file = root.resolve(line).normalize();   // files_with_matches：整行就是路径
+                }
                 if (inGitDir(rootNormalized, file)) continue;
-                Path rel = rootInWork ? workspace.cwd().relativize(file) : file;
-                totalCount[0]++;
-                String entry = rel.toString().replace('\\', '/') + ":" + m.group(2)
-                        + ": " + truncateLine(m.group(3).trim()) + "\n";
-                if (dumpWriter[0] != null) {
-                    try { dumpWriter[0].write(entry); } catch (IOException ignored) { }
-                }
-                if (!dispFull[0]) {
-                    if (dispCount[0] >= max || disp.length() >= DISPLAY_CHARS) {
-                        dispFull[0] = true;
-                    } else {
-                        disp.append(entry);
-                        dispCount[0]++;
-                    }
-                }
+                sink.match(file, hits);
             }
             int exit = proc.waitFor();
             guard.throwIfAborted();
@@ -415,54 +578,24 @@ public class GrepTool implements Tool {
             DiagnosticLog.warn("grep", "rg 退出码 " + exit + "，回退 Java 遍历: " + err);
         } catch (IOException e) {
             if (guard != null && guard.timedOut()) {
-                discardRipgrepOutput(dumpPath, dumpWriter, disp, dispCount, totalCount, dispFull);
+                sink.discard();
                 throw new IOException(guard.abortMessage(), e);
             }
             if (guard != null && guard.cancelled()) {
-                discardRipgrepOutput(dumpPath, dumpWriter, disp, dispCount, totalCount, dispFull);
+                sink.discard();
                 Thread.currentThread().interrupt();
                 throw new InterruptedException(guard.abortMessage());
             }
             DiagnosticLog.warn("grep", "rg 执行失败，回退 Java 遍历: " + e);
         } catch (InterruptedException e) {
-            discardRipgrepOutput(dumpPath, dumpWriter, disp, dispCount, totalCount, dispFull);
+            sink.discard();
             Thread.currentThread().interrupt();
             throw e;
         } finally {
-            if (guard != null) guard.close();
-            else if (proc != null) proc.destroyForcibly();
+            if (guard != null) guard.close();   // 终止没退干净的进程，并释放 Job 句柄
         }
-        // 失败重置：显示层/计数清零，落盘文件重建，保证 Java 回退从零开始
-        resetRipgrepOutput(dumpPath, dumpWriter, disp, dispCount, totalCount, dispFull);
+        sink.reset();   // 失败重置：显示层 / 计数清零，落盘文件重建，保证 Java 回退从零开始
         return false;
-    }
-
-    private static void discardRipgrepOutput(Path dumpPath, BufferedWriter[] dumpWriter,
-            StringBuilder disp, int[] dispCount, int[] totalCount, boolean[] dispFull) {
-        disp.setLength(0); dispCount[0] = 0; totalCount[0] = 0; dispFull[0] = false;
-        if (dumpWriter[0] != null) {
-            try { dumpWriter[0].close(); } catch (IOException ignored) { }
-            dumpWriter[0] = null;
-        }
-        if (dumpPath != null) {
-            try {
-                Files.deleteIfExists(dumpPath);
-                Files.deleteIfExists(dumpPath.getParent());
-            } catch (IOException ignored) { }
-        }
-    }
-
-    private static void resetRipgrepOutput(Path dumpPath, BufferedWriter[] dumpWriter,
-            StringBuilder disp, int[] dispCount, int[] totalCount, boolean[] dispFull) {
-        discardRipgrepOutput(dumpPath, dumpWriter, disp, dispCount, totalCount, dispFull);
-        if (dumpPath == null) return;
-        try {
-            // discard 可能已删掉空的 tmp 目录，newBufferedWriter 不建父目录，必须先重建
-            Files.createDirectories(dumpPath.getParent());
-            dumpWriter[0] = Files.newBufferedWriter(dumpPath, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            dumpWriter[0] = null;
-        }
     }
 
     /** 单行截断：>1000 字符截断并加省略号（落盘与显示同格式，文件大小可控） */

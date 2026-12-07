@@ -72,11 +72,17 @@ public class GrepParamsTest {
         assertTrue(offset.output, offset.ok && offset.output.contains("MATCH2") && !offset.output.contains("MATCH\n"));
     }
 
-    @Test public void multilineExplicitlyUnsupported() throws Exception {
+    /** 2026-12-07 W2：multiline 交给随包 rg.exe（-U --multiline-dotall）。没有 rg 时仍然明确报错，不静默按行匹配 */
+    @Test public void multilineUsesRipgrepAndIsReportedWhenItIsMissing() throws Exception {
+        file("e/multi.txt", "start\nfoo\nbar\nend\n");
         ToolResult r = tool().execute(args(
-                "{\"pattern\":\"a.*b\",\"multiline\":true}"));
-        assertFalse(r.ok);
-        assertTrue(r.output.contains("不支持"));
+                "{\"pattern\":\"foo\\nbar\",\"multiline\":true}"));
+        if (com.minion.core.tools.search.RipgrepSidecar.resolve() == null) {
+            assertFalse(r.output, r.ok);
+            assertTrue(r.output, r.output.contains("不支持") && r.output.contains("multiline"));
+        } else {
+            assertTrue(r.output, r.ok && r.output.contains("multi.txt:2: foo") && r.output.contains("multi.txt:3: bar"));
+        }
     }
 
     @Test public void legacyParamsUnchanged() throws Exception {

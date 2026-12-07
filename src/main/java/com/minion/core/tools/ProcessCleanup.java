@@ -28,6 +28,10 @@ public final class ProcessCleanup {
     public static void release(Process p) { WindowsJobObjects.release(p); }
     public static boolean isTracked(Process p) { return WindowsJobObjects.isTracked(p); }
     public static int activeProcessCount(Process p) { return WindowsJobObjects.activeProcessCount(p); }
+    /** 诊断 / 测试视图：此刻挂在这个根进程下面的子孙进程 pid（控制台程序会带一个 conhost）；不可用时为空 */
+    public static java.util.Set<Integer> descendantPids(Process p) { return WindowsJobObjects.descendantPids(p); }
+    /** 诊断 / 测试视图：这个 pid 的进程是否还在运行 */
+    public static boolean isAlive(int pid) { return WindowsJobObjects.isAlive(pid); }
     public static void terminate(Process p) {
         boolean interrupted=Thread.interrupted();
         try {

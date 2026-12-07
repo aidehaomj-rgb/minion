@@ -46,6 +46,9 @@ public final class RipgrepSidecar {
 
     static void overrideForTests(String path) { override = path; }
 
+    /** 测试观察点：最近一次 startGuarded 启动的进程（验证某次搜索确实走了 rg、进程退出后 Job 已释放） */
+    static volatile Process lastLaunchedForTests;
+
     /** 整体搜索截止：可由启动参数覆盖，钳制到 0.5 秒..30 分钟，防止错误配置造成永不超时。 */
     public static long configuredTimeoutMs() {
         long value = Long.getLong(SEARCH_TIMEOUT_PROPERTY, DEFAULT_SEARCH_TIMEOUT_MS);
@@ -61,12 +64,16 @@ public final class RipgrepSidecar {
             throws IOException {
         if (builder == null) throw new IllegalArgumentException("ProcessBuilder is required");
         if (timeoutMs <= 0) throw new IllegalArgumentException("timeoutMs must be positive");
-        return new Guard(builder.start(), label, timeoutMs);
+        Guard guard = new Guard(builder.start(), label, timeoutMs);
+        lastLaunchedForTests = guard.process();
+        return guard;
     }
 
     /**
      * ripgrep 进程守卫。 watchdog 每 50ms 检查总截止与调用线程中断，
      * 因此即使主线程阻塞在 BufferedReader.readLine()，也能强杀进程并解除管道等待。
+     * 进程同时交给 {@link ProcessCleanup#track} 挂进 Job Object（宿主禁止嵌套 Job 时为未跟踪），
+     * {@link #close()} 里释放：正常退出后不留句柄，没退干净的一并收掉。
      */
     public static final class Guard implements AutoCloseable {
         private final Process process;
@@ -76,6 +83,7 @@ public final class RipgrepSidecar {
         private final long deadlineNanos;
         private final Object monitor = new Object();
         private final Thread watchdog;
+        private final boolean tracked;
         private volatile boolean finished;
         private volatile boolean timedOut;
         private volatile boolean cancelled;
@@ -86,6 +94,7 @@ public final class RipgrepSidecar {
             this.label = label == null || label.isEmpty() ? "ripgrep" : label;
             this.timeoutMs = timeoutMs;
             this.deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            this.tracked = ProcessCleanup.track(process);
             this.watchdog = new Thread(this::watch, "minion-rg-guard");
             this.watchdog.setDaemon(true);
             this.watchdog.start();
@@ -141,11 +150,13 @@ public final class RipgrepSidecar {
             }
         }
 
+        /** 停掉 watchdog；进程还活着就终止，然后释放 Job 句柄（KILL_ON_JOB_CLOSE 兜底收尾）。 */
         @Override public void close() {
             finished = true;
             synchronized (monitor) { monitor.notifyAll(); }
             watchdog.interrupt();
             if (process.isAlive()) ProcessCleanup.terminate(process);
+            if (tracked) ProcessCleanup.release(process);
         }
     }
 
