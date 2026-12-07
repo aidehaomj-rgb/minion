@@ -51,6 +51,8 @@ public final class MinionCli {
         public boolean allowDangerouslySkipPermissions; // --allow-dangerously-skip-permissions
         /** --config key=value（可重复）：只覆盖本次进程的配置项，不写文件。冒烟 / 评测给单个用例换输出上限、上下文窗口用 */
         public List<String> configOverrides = new ArrayList<String>();
+        /** --plugin-dir（可重复，2026-12-07 W8）：不经安装器直接装载的插件目录——本身是一个插件包，或它的每个子目录是 */
+        public List<String> pluginDirs = new ArrayList<String>();
 
         boolean isCliMode() { return print || "stream-json".equals(outputFormat) || "stream-json".equals(inputFormat); }
     }
@@ -115,6 +117,9 @@ public final class MinionCli {
                 case "--config":     // 可重复：key=value，只覆盖本次进程（2026-12-06）
                     args.configOverrides.add(value(argv, ++i, a));
                     break;
+                case "--plugin-dir": // 可重复：直接装载的插件目录（2026-12-07 W8）
+                    args.pluginDirs.add(value(argv, ++i, a));
+                    break;
                 // 布尔开关（当前版本不消费）：不能吃掉后面的 token，以前 --no-session-persistence -p hi 会把 -p 一起吃掉
                 case "--fork-session": case "--no-session-persistence":
                 case "--relaunched":   // Boot 自举子进程时透传的内部标记
@@ -124,7 +129,7 @@ public final class MinionCli {
                 case "--session-id":
                 case "--disallowedTools": case "--tools": case "--add-dir": case "--mcp-config":
                 case "--strict-mcp-config": case "--setting-sources":
-                case "--plugin-dir": case "--disable-slash-commands": case "-n": case "--name":
+                case "--disable-slash-commands": case "-n": case "--name":
                     ++i;   // 带值参数：跳过值（当前版本不消费）
                     break;
                 default:

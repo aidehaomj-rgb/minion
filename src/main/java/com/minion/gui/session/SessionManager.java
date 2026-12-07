@@ -590,6 +590,7 @@ public class SessionManager {
         loop.setMessageCheckpointTracking(config.checkpointMessageLevel());
         loop.setGlobalMemoryRoot(jarDir); // 只读显式核验的跨项目个人偏好，不检索其他工作区对话
         configureAgentRuntime(loop,ctx,s);
+        followPluginSnapshot(() -> h.workspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         loop.restoreSession(s); // 原地装载 + 半轮残留清洗 + cwd 恢复
         if (anyRunning(ctx)) putBackWorkingDirectory(shared, cwdBeforeLoad, worktreeBeforeLoad);
         h.session = s; h.llm = llm; h.loop = loop;
@@ -1060,6 +1061,7 @@ public class SessionManager {
         loop.setMessageCheckpointTracking(config.checkpointMessageLevel());
         loop.setGlobalMemoryRoot(jarDir);
         configureAgentRuntime(loop,ctx,s);
+        followPluginSnapshot(() -> currentWorkspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         SessionHandle h = new SessionHandle(s.id, currentWorkspaceName, s, loop, controller,
                 title, title == null, llm);
         controller.setExternalWaitListener(job->{h.externalJob=job;for(Listener listener:listeners)listener.onExternalWaitChanged(h,job);});
@@ -1154,6 +1156,9 @@ public class SessionManager {
     /** 还有没批准的可执行能力的插件名（非空时，下一个新建的会话里提示一次怎么批准） */
     private volatile List<String> pluginsAwaitingApproval = Collections.emptyList();
     private volatile boolean approvalNoticePending;
+    /** 当前插件快照（技能 + 子代理定义，带版本号，W8）：每次重载版本号加一，已打开的会话在下一轮开始前比对后刷新 */
+    private final java.util.concurrent.atomic.AtomicReference<com.minion.core.agent.PluginRuntimeSnapshot> pluginSnapshot =
+            new java.util.concurrent.atomic.AtomicReference<>(com.minion.core.agent.PluginRuntimeSnapshot.empty());
 
     /** 当前已启用插件的命令清单（补全弹层用） */
     public List<com.minion.core.plugins.PluginLoader.PluginCommand> pluginCommandsSnapshot() {
@@ -1162,8 +1167,8 @@ public class SessionManager {
 
     /**
      * §7.2 装载已启用插件（构造期与 /plugin reload 调用）：刷新技能 / 子代理 / 命令 / Hook 快照并失效技能缓存。
-     * 技能与子代理定义进的是会话级快照（新会话生效）；命令每次分发时取、Hook 当场附到已打开的会话上、
-     * 托管 MCP 当场登记或注销——这三类重载后对所有会话立即生效。
+     * 技能与子代理定义换一份快照（版本号加一）：新会话按它装，已打开的会话在下一轮开始前自己跟上（W8）；
+     * 命令每次分发时取、Hook 当场附到已打开的会话上、托管 MCP 与脚本工具当场登记、注销——这几类重载后对所有会话立即生效。
      * Hook / MCP 要先过 §10.9 信任复核（W6）：没批准的不执行、不连接，记在 Runtime.pendingTrust 里等 /plugin approve。
      * 返回这次的装载结果；装载本身失败返回 null。
      */
@@ -1189,6 +1194,9 @@ public class SessionManager {
                     new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>(runtime.tools));
             pluginLoader = loader;
             pluginRuntime = runtime;
+            // 技能与子代理定义换了一版：已打开的会话下一轮开始前各自刷新（AgentLoop 比对版本号）
+            pluginSnapshot.set(new com.minion.core.agent.PluginRuntimeSnapshot(pluginSnapshot.get().version + 1,
+                    pluginSkills == null ? Collections.<Skill>emptyList() : pluginSkills, pluginAgents));
             java.util.Set<String> waiting = new java.util.LinkedHashSet<String>();
             for (com.minion.core.plugins.PluginLoader.Approval a : runtime.approvals)
                 if (!a.approved && !com.minion.core.plugins.PluginLoader.Approval.KIND_PERMISSIONS.equals(a.kind))
@@ -1523,15 +1531,18 @@ public class SessionManager {
 
     /**
      * §7.2 /plugin 命令处理（列表/安装/卸载/启停/回退/批准与撤销/市场管理）。
-     * 装了、启停、回退、批准之后当场重载：命令、Hook、托管 MCP 对所有已打开的会话立即生效，技能与子代理对新会话生效。
+     * 装了、启停、回退、批准之后经 PluginControl 当场重载：命令、Hook、托管 MCP、脚本工具对所有已打开的会话
+     * 立即生效；技能与子代理定义从各会话的下一轮起生效（W8）。
      */
     public String pluginCommand(String[] parts) {
         com.minion.core.plugins.PluginMarketplace marketplace =
                 new com.minion.core.plugins.PluginMarketplace(jarDir);
         com.minion.core.plugins.PluginInstaller installer =
                 new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
-        com.minion.core.plugins.PluginControl control =
-                new com.minion.core.plugins.PluginControl(installer, plugins);
+        // 统一门面（W8）：内置工具插件与包插件的启停 / 装卸 / 回退 / 健康检查都从这里走，状态一变就重载。
+        // 刚启用的插件要是带着没批准的 Hook / MCP，另起线程弹确认（界面线程上等不了确认卡）
+        com.minion.core.plugins.PluginControl control = new com.minion.core.plugins.PluginControl(installer, plugins)
+                .onReload(focus -> reloadAfterChange(focus));
         String action = parts.length > 1 ? parts[1] : "list";
         if ("reload".equals(action)) {
             com.minion.core.plugins.PluginLoader.Runtime runtime = loadPlugins();
@@ -1548,16 +1559,11 @@ public class SessionManager {
             return approve ? approvePlugin(parts[2], installer) : revokePlugin(parts[2], installer);
         }
         if ("health".equals(action)) {
-            if (parts.length > 2) {
-                String builtin = control.builtinHealth(parts[2]);
-                return builtin != null ? builtin : installer.health(parts[2]).text();
-            }
+            if (parts.length > 2) return control.health(parts[2]);
             StringBuilder report = new StringBuilder("插件健康检查：");
-            for (String health : control.builtinHealth()) report.append(String.format("%n  %s", health));
-            java.util.List<com.minion.core.plugins.PluginInstaller.Health> reports = installer.health();
-            for (com.minion.core.plugins.PluginInstaller.Health health : reports)
-                report.append(String.format("%n  %s", health.text()));
-            if (control.builtinHealth().isEmpty() && reports.isEmpty()) report.append("（无已安装插件）");
+            java.util.List<String> reports = control.listAll();
+            for (String health : reports) report.append(String.format("%n  %s", health));
+            if (reports.isEmpty()) report.append("（无已安装插件）");
             return report.toString();
         }
         if ("list".equals(action)) {
@@ -1589,27 +1595,11 @@ public class SessionManager {
             }
             return out.toString();
         }
-        if ("install".equals(action) && parts.length > 2) {
-            // 参数是一个存在的文件（.zip 离线包）就按离线包导入；否则到本地市场里找同名插件
-            Path archive = Paths.get(parts[2]);
-            String result = Files.isRegularFile(archive) ? installer.installArchive(archive) : installer.install(parts[2]);
-            return result.startsWith("已安装") ? result + reloadAfterChange(installer.lastInstalled()) : result;
-        }
-        if ("uninstall".equals(action) && parts.length > 2) {
-            String result = installer.uninstall(parts[2]);
-            return result.startsWith("已卸载") ? result + reloadAfterChange(null) : result;
-        }
-        if (("enable".equals(action) || "disable".equals(action)) && parts.length > 2) {
-            boolean enable = "enable".equals(action);
-            String builtin = control.setBuiltinEnabled(parts[2], enable);
-            if (builtin != null) return builtin;
-            // 包插件：状态落盘后当场重载。刚启用的插件要是带着没批准的 Hook / MCP，另起线程弹确认（界面线程上等不了确认卡）
-            return installer.setEnabled(parts[2], enable) + reloadAfterChange(enable ? parts[2] : null);
-        }
-        if ("rollback".equals(action) && parts.length > 2) {
-            String result = installer.rollback(parts[2]);
-            return result.startsWith("已回退") ? result + reloadAfterChange(parts[2]) : result;
-        }
+        if ("install".equals(action) && parts.length > 2) return control.install(parts[2]);
+        if ("uninstall".equals(action) && parts.length > 2) return control.uninstall(parts[2]);
+        if (("enable".equals(action) || "disable".equals(action)) && parts.length > 2)
+            return control.setEnabled(parts[2], "enable".equals(action));
+        if ("rollback".equals(action) && parts.length > 2) return control.rollback(parts[2]);
         if ("market".equals(action)) {
             if ("add".equals(parts.length > 2 ? parts[2] : "") && parts.length > 5)
                 return marketplace.add(parts[3], parts[4], parts[5]);
@@ -1631,7 +1621,7 @@ public class SessionManager {
         if (!runtime.tools.isEmpty()) sb.append("、已批准的脚本工具 ").append(runtime.tools.size());
         if (!runtime.pendingTrust.isEmpty()) sb.append("；另有 ").append(runtime.pendingTrust.size())
                 .append(" 项权限声明 / Hook / MCP / 脚本工具未获批准，不会执行（/plugin list 查看，/plugin approve <名> 批准）");
-        sb.append("。命令、Hook、MCP、脚本工具对已打开的会话立即生效；技能与子代理对新会话生效");
+        sb.append("。命令、Hook、MCP、脚本工具对已打开的会话立即生效；技能与子代理定义从各会话的下一轮起生效");
         return sb.toString();
     }
 
@@ -2245,6 +2235,28 @@ public class SessionManager {
     private static Double doubleOrNull(String v) {
         if (v == null || v.trim().isEmpty()) return null;
         try { return Double.parseDouble(v.trim()); } catch (NumberFormatException e) { return null; }
+    }
+
+    /**
+     * 让会话跟着插件快照走（W8）：AgentLoop 每轮开始前比对 {@link #pluginSnapshot} 的版本号，变了就调这里，
+     * 把这个会话的技能与子代理定义换成当前快照——启用 / 停用插件对已打开的会话下一轮生效，不用新建会话。
+     * 在该会话的线程上、本轮开始前调用。
+     */
+    private void followPluginSnapshot(final java.util.function.Supplier<String> workspaceName, final AgentLoop loop) {
+        loop.setPluginSnapshotSource(new AgentLoop.PluginSnapshotSource() {
+            @Override public com.minion.core.agent.PluginRuntimeSnapshot current() { return pluginSnapshot.get(); }
+
+            @Override public void refresh() {
+                String name = workspaceName.get();
+                WorkspaceCtx ctx = ctxByName.get(name);
+                if (ctx == null) return;
+                // 不走空间级缓存（那是给界面线程用的）：这里在会话线程上直接按当前插件技能重装一遍
+                SkillSet.Result sk = SkillSet.withExtra(skillSet.resolve(projectSkillsDirOf(name)), pluginSkills);
+                loop.setAllSkills(sk.skills);
+                applySkillEnhancements(loop, ctx);
+                loop.setPluginAgentDefinitions(pluginAgents);
+            }
+        });
     }
 
     private void configureAgentRuntime(AgentLoop loop,WorkspaceCtx ctx,Session parent) {

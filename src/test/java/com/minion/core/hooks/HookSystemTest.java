@@ -163,9 +163,10 @@ public class HookSystemTest {
         HookSystem hs = systemWith(json);
         approve(hs);
         HookSystem.Outcome o = hs.run(HookSystem.PRE_TOOL_USE, "Bash", new JsonObject());
-        assertTrue(o.blocked);
-        assertTrue(o.reason.contains("second-deny"));
-        assertEquals(2, o.executed);
+        String outcome = "ask=" + o.ask + " reason=" + o.reason + " executed=" + o.executed;
+        assertTrue(outcome, o.blocked);
+        assertTrue(outcome, o.reason.contains("second-deny"));
+        assertEquals(outcome, 2, o.executed);
     }
 
     /** stdin JSON 契约：hook 能读到 session 元数据与 tool_input；找不到关键字则阻断（证明往返） */

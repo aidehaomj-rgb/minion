@@ -115,6 +115,11 @@ public final class HeadlessRunner {
         session.runtimeModelConfig = modelConfig.copy();
         session.readState=readState;
         ToolRegistry registry = newRegistry(workspace, config, readState, args.allowedTools, session.id);
+        // 插件（2026-12-07 W8）：内置工具插件按 tools.json 的启用状态进注册表（受 --allowedTools 约束）；
+        // 包插件（默认已启用的 + --plugin-dir 指定的目录）在会话建好后应用。--bare 极简模式不装插件。
+        // 没有审批界面：可执行能力只续用界面上批准过的
+        final HeadlessPlugins headlessPlugins = args.bare ? null
+                : HeadlessPlugins.attach(config, jarDir, args.pluginDirs, registry, workspace, gate, args.allowedTools);
         HeadlessUi ui = new HeadlessUi(protocol, session.id);
 
         SystemPromptBuilder promptBuilder = new SystemPromptBuilder(workDir.resolve("project.md").toString());
@@ -171,11 +176,24 @@ public final class HeadlessRunner {
             Workspace childWorkspace=new Workspace(childDir.toString());
             com.minion.core.security.ReadStateStore childReadState=new com.minion.core.security.ReadStateStore();
             ToolRegistry childTools=newRegistry(childWorkspace,config,childReadState,args.allowedTools,null);
+            // 子代理的注册表同样带上内置工具插件（W8）：与根会话看到同一套工具
+            if (headlessPlugins != null)
+                headlessPlugins.builtinsInto(childTools, childWorkspace, gate, args.allowedTools);
             String childModel=requestedModel==null||requestedModel.trim().isEmpty()?activeModel.get():requestedModel.trim();
             LlmClient childClient=newLlmClient(modelConfig,childModel);
             return new com.minion.core.agent.AgentRuntime(childClient,childModel,childContextWindow,childThreshold,
                     context.outputReserveTokens(),context.configuredStableContextTokens(),childTools,childWorkspace,true);
         });
+        // 插件的技能、子代理定义、已批准的 Hook 与脚本工具装到这个会话上（W8）；装载问题写到 stderr（SDK 双向模式保持安静）
+        if (headlessPlugins != null) {
+            com.minion.core.plugins.PluginLoader.Runtime plugins = headlessPlugins.apply(loop, workspace,
+                    Paths.get(System.getProperty("java.io.tmpdir")), args.allowedTools, null);
+            if (!sdkDuplex) {
+                for (String issue : plugins.loadIssues) System.err.println("[minion] 插件装载: " + issue);
+                for (String pending : plugins.pendingTrust) System.err.println("[minion] 插件: " + pending);
+                if (!plugins.trustNotices.isEmpty()) System.err.println("[minion] 插件: " + plugins.trustNotices);
+            }
+        }
         protocol.systemInit(session.id, model, registry.schemas().size(), args.permissionMode);
 
         // §12.2 SDK 双向模式：stdin/stdout NDJSON 循环（initialize/interrupt/can_use_tool/
@@ -222,9 +240,15 @@ public final class HeadlessRunner {
                             sdkTrust, config.trustStoreEnabled(),
                             com.minion.core.security.TrustGate.DENY));   // headless 无 UI：未批准不连
                 }
+                // 插件声明的托管 MCP（W8）：headless 没有审批界面，只续用界面上批准过的
+                if (sdkMcp != null && headlessPlugins != null)
+                    headlessPlugins.apply(loop, workspace, Paths.get(System.getProperty("java.io.tmpdir")), args.allowedTools, sdkMcp);
+                final com.minion.core.mcp.McpManager activeMcp = sdkMcp;
                 java.util.Map<String, SdkRequestHandler> handlers = SdkControlHandlers.build(
                         config, jarDir, workDir, sdkMcp, sdkTrust, loop, null,
-                        readState, session, registry, sessionStore);
+                        readState, session, registry, sessionStore,
+                        headlessPlugins == null ? null : () -> headlessPlugins.apply(loop, workspace,
+                                Paths.get(System.getProperty("java.io.tmpdir")), args.allowedTools, activeMcp));
                 return new SdkDuplex(protocol, new SdkDuplex.TurnEngine() {
                     @Override public String sessionId() { return sdkLoop.session().id; }
                     @Override public void runUserTurn(String prompt) throws Exception { sdkLoop.runUserTurn(prompt); }

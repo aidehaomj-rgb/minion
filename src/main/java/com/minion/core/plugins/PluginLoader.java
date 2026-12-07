@@ -13,6 +13,7 @@ import com.minion.core.skills.SkillManager;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -227,6 +228,7 @@ public final class PluginLoader {
         this.trustReview = trustReview;
     }
 
+    /** 装载所有已启用且健康的已安装插件 */
     public Runtime loadEnabled() {
         Runtime out = new Runtime();
         for (PluginInstaller.Installed installed : installer.installed()) {
@@ -236,16 +238,47 @@ public final class PluginLoader {
                 out.loadIssues.add(health.text());
                 continue;
             }
-            Path dir = installed.cacheDir;
-            loadSkills(installed, dir, out);
-            loadCommands(installed, dir, out);
-            loadAgents(installed, dir, out);
-            loadExecutables(installed, dir, out);   // 里面顺带把 lsp / statusLine 列为不支持
+            load(installed.name, installed.cacheDir, out);
         }
         return out;
     }
 
-    private void loadSkills(PluginInstaller.Installed installed, Path dir, Runtime out) {
+    /**
+     * 装载一个不经过安装器的插件目录（Headless 的 --plugin-dir，2026-12-07 W8）：不查安装记录与锁文件，
+     * 但包结构、integrity 清单、数字签名的口径与安装的一样；可执行能力照常过信任复核。
+     *
+     * @return 装上了没有（没装上时原因记在 out.loadIssues 里）
+     */
+    public boolean loadDir(Path pluginDir, Runtime out) {
+        Path dir = pluginDir == null ? null : pluginDir.toAbsolutePath().normalize();
+        if (dir == null || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            out.loadIssues.add("插件目录不存在: " + pluginDir);
+            return false;
+        }
+        try {
+            PluginManifest manifest = PluginManifest.load(dir);
+            List<String> issues = PluginPackageVerifier.verify(manifest, installer.trustedKeysDir(),
+                    installer.requireSignature());
+            if (!issues.isEmpty()) {
+                out.loadIssues.add(manifest.name + "（" + dir + "）不予装载：" + String.join("；", issues));
+                return false;
+            }
+            load(manifest.name, dir, out);
+            return true;
+        } catch (Exception e) {
+            out.loadIssues.add(dir + " 装载失败: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+            return false;
+        }
+    }
+
+    private void load(String plugin, Path dir, Runtime out) {
+        loadSkills(plugin, dir, out);
+        loadCommands(plugin, dir, out);
+        loadAgents(plugin, dir, out);
+        loadExecutables(plugin, dir, out);   // 里面顺带把 lsp / statusLine 列为不支持
+    }
+
+    private void loadSkills(String plugin, Path dir, Runtime out) {
         Path skills = dir.resolve("skills");
         if (!Files.isDirectory(skills)) return;
         SkillManager.ScanResult scan = SkillManager.scanTree(skills, 4, 64);
@@ -256,7 +289,7 @@ public final class PluginLoader {
                     s.context, s.agent, s.paths));
     }
 
-    private void loadCommands(PluginInstaller.Installed installed, Path dir, Runtime out) {
+    private void loadCommands(String plugin, Path dir, Runtime out) {
         Path commands = dir.resolve("commands");
         if (!Files.isDirectory(commands)) return;
         try (DirectoryStream<Path> files = DirectoryStreamUtil.markdown(commands)) {
@@ -267,15 +300,15 @@ public final class PluginLoader {
                 String fileName = file.getFileName().toString();
                 String name = fileName.substring(0, fileName.length() - 3);
                 if (!validCommandName(name)) {
-                    out.loadIssues.add(installed.name + " 命令 " + fileName + " 已跳过：名字不能为空，"
+                    out.loadIssues.add(plugin + " 命令 " + fileName + " 已跳过：名字不能为空，"
                             + "也不能含空白、冒号或斜杠");
                     continue;
                 }
                 String body = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-                out.commands.add(PluginCommand.parse(installed.name, name, dir, body));
+                out.commands.add(PluginCommand.parse(plugin, name, dir, body));
             }
         } catch (Exception e) {
-            out.loadIssues.add(installed.name + " commands 读取失败: " + e.getMessage());
+            out.loadIssues.add(plugin + " commands 读取失败: " + e.getMessage());
         }
     }
 
@@ -285,31 +318,30 @@ public final class PluginLoader {
                 && name.matches("[^\\s:/\\\\]+");
     }
 
-    private void loadAgents(PluginInstaller.Installed installed, Path dir, Runtime out) {
+    private void loadAgents(String plugin, Path dir, Runtime out) {
         Path agents = dir.resolve("agents");
         if (!Files.isDirectory(agents)) return;
         try (DirectoryStream<Path> files = DirectoryStreamUtil.markdown(agents)) {
             for (Path file : files) {
                 AgentDefinitions.Definition definition =
-                        AgentDefinitions.parse(file, AgentDefinitions.pluginSource(installed.name));
+                        AgentDefinitions.parse(file, AgentDefinitions.pluginSource(plugin));
                 if (definition != null) out.agents.add(definition);
             }
         } catch (Exception e) {
-            out.loadIssues.add(installed.name + " agents 读取失败: " + e.getMessage());
+            out.loadIssues.add(plugin + " agents 读取失败: " + e.getMessage());
         }
     }
 
     /** hooks 与 mcpServers：逐条建信任规格、复核；过了才进 Runtime，没过的记入 pendingTrust */
-    private void loadExecutables(PluginInstaller.Installed installed, Path dir, Runtime out) {
+    private void loadExecutables(String plugin, Path dir, Runtime out) {
         PluginManifest m;
         try {
             m = PluginManifest.load(dir);
         } catch (Exception e) {
-            out.loadIssues.add(installed.name + " manifest 读取失败: " + e.getMessage());
+            out.loadIssues.add(plugin + " manifest 读取失败: " + e.getMessage());
             return;
         }
-        collectUnsupportedCapabilities(m, installed.name, out);
-        String plugin = installed.name;
+        collectUnsupportedCapabilities(m, plugin, out);
         // 权限声明（W8）：先复核它。声明无效或没获批准时，这个插件的可执行能力一律搁置
         PluginPermissions permissions = null;
         TrustedExecutable permissionSpec = null;

@@ -41,6 +41,8 @@ public class ScriptToolSessionIntegrationTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
 
     private static final String TOOL = "plugin_demo_stamp", SKILL_TOOL = "skill_doc_tools_echo";
+    /** 插件技能的说明：出现在发给模型的请求里，停用插件后的下一轮起不再出现 */
+    private static final String SKILL_DESCRIPTION = "插件内置技能的说明文字";
     private static final String PARAMETERS = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}";
     /** 脚本每跑一次往上一级的 ran.log 追加一行，并输出约定的 JSON 回执（.cmd 里只放 ASCII：cmd 按 GBK 读批处理） */
     private static final String STAMP = "@echo off\r\necho ran>> \"%MINION_PLUGIN_DIR%\\..\\ran.log\"\r\n"
@@ -100,6 +102,7 @@ public class ScriptToolSessionIntegrationTest {
         manifest.addProperty("version", "1.0.0");
         manifest.addProperty("description", "带脚本工具的测试插件");
         write(plugin.resolve(".minion-plugin/plugin.json"), manifest.toString());
+        write(plugin.resolve("skills/x/SKILL.md"), "---\nname: x\ndescription: " + SKILL_DESCRIPTION + "\n---\n插件技能正文\n");
         write(plugin.resolve("tools/stamp.json"), declaration("stamp", "scripts/stamp.cmd").toString());
         write(plugin.resolve("scripts/stamp.cmd"), STAMP);
         PluginMarketplace marketplace = new PluginMarketplace(jar);
@@ -254,6 +257,95 @@ public class ScriptToolSessionIntegrationTest {
             assertNotNull("复核关掉时不需要批准，照常注册", h.loop.registry().get(SKILL_TOOL));
             assertTrue("系统行要明示没有经过复核: " + lastSystem(h),
                     lastSystem(h).contains(SKILL_TOOL) && lastSystem(h).contains("没有经过信任复核"));
+        } finally {
+            manager.shutdown();
+            mcp.shutdown();
+        }
+    }
+
+    private static boolean hasSkill(SessionHandle h, String name) {
+        for (Skill s : h.loop.allSkills()) if (s.name.equalsIgnoreCase(name)) return true;
+        return false;
+    }
+
+    /** 第 from 次请求之后的那些请求 */
+    private static List<FakeLlmClient.RequestRecord> requestsSince(List<FakeLlmClient.RequestRecord> all, int from) {
+        return new ArrayList<FakeLlmClient.RequestRecord>(all.subList(from, all.size()));
+    }
+
+    private static boolean anyTool(List<FakeLlmClient.RequestRecord> requests, String tool) {
+        for (FakeLlmClient.RequestRecord r : requests)
+            for (com.google.gson.JsonObject schema : r.tools)
+                if (schema.has("function") && tool.equals(schema.getAsJsonObject("function").get("name").getAsString())) return true;
+        return false;
+    }
+
+    /** 跑一轮：模型先按脚本里的安排回一段工具调用，再收尾；返回这一轮里发给模型的请求 */
+    private List<FakeLlmClient.RequestRecord> turn(Manager manager, SessionHandle h, String prompt,
+            String callId, String arguments) throws Exception {
+        manager.llm.addTurnWithTools(Collections.singletonList(call(callId, TOOL, arguments)), null);
+        manager.llm.addTurn("做完了。" + AgentLoop.TASK_COMPLETE_MARKER);
+        int before = manager.llm.requests.size();
+        manager.dispatchCommand(h, prompt);
+        assertTrue("这一轮要跑完", await(120_000, () -> manager.llm.requests.size() > before && !h.running));
+        return requestsSince(manager.llm.requests, before);
+    }
+
+    /**
+     * W8 验收：同一个活跃会话里，第 1 轮用得上插件的技能与脚本工具；停用插件后第 2 轮立即不再注入
+     * （脚本工具当场摘掉，技能与说明在下一轮开始前换掉），不用新建会话；重新启用后第 3 轮又回来。
+     */
+    @Test public void disablingAPluginTakesEffectOnTheNextTurnOfTheSameSession() throws Exception {
+        Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑",
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        Path jar = tmpFolder("jar-hot"), work = tmpFolder("work-hot");
+        Path pluginRuns = installPlugin(jar);
+        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        assertTrue(workspaces.add("ws", work.toString(), null, null));
+        assertTrue(workspaces.setCurrent("ws"));
+        McpManager mcp = new McpManager(McpStore.load(jar));
+        ScriptedConfirmUi confirmUi = new ScriptedConfirmUi();
+        confirmUi.pluginDecision = Decision.APPROVE;
+        Manager manager = new Manager(confirmUi, Config.load(jar), jar, workspaces, mcp);
+        try {
+            SessionHandle h = manager.createSession("热生效验收");
+            manager.activateSession(h);
+            manager.pluginCommand(new String[]{"/plugin", "approve", "demo"});
+            assertTrue(await(30_000, () -> h.loop.registry().get(TOOL) != null));
+            assertTrue("插件启用着：会话里有它的技能", hasSkill(h, "x"));
+
+            // 第 1 轮：技能说明进了请求，脚本工具调得动
+            List<FakeLlmClient.RequestRecord> first = turn(manager, h, "第一轮", "t1", "{\"name\":\"x\"}");
+            assertEquals(1, lines(pluginRuns));
+            assertTrue(anyMessage(first, "stamp done"));
+            assertTrue("第 1 轮：系统提示里有插件的技能说明", h.loop.buildSystemPrompt().contains(SKILL_DESCRIPTION));
+            assertTrue(anyTool(first, TOOL));
+
+            // 停用：同一个会话，不新建。脚本工具当场摘掉；技能要等下一轮开始前才换
+            String disabled = manager.pluginCommand(new String[]{"/plugin", "disable", "demo"});
+            assertTrue(disabled, disabled.startsWith("已停用 demo") && disabled.contains("已重载"));
+            assertNull("脚本工具当场从会话里摘掉", h.loop.registry().get(TOOL));
+            assertEquals("这一轮还没开始：技能说明还在", true, hasSkill(h, "x"));
+            assertTrue(h.loop.buildSystemPrompt().contains(SKILL_DESCRIPTION));
+
+            // 第 2 轮：开始前换掉——技能说明与工具都不再给模型；模型再点这个工具，脚本不会跑
+            List<FakeLlmClient.RequestRecord> second = turn(manager, h, "第二轮", "t2", "{\"name\":\"y\"}");
+            assertFalse("下一轮开始前技能已换掉", hasSkill(h, "x"));
+            assertFalse("第 2 轮：系统提示里没有插件的技能说明", h.loop.buildSystemPrompt().contains(SKILL_DESCRIPTION));
+            assertFalse("第 2 轮的工具表里没有它", anyTool(second, TOOL));
+            assertEquals("脚本没有再跑", 1, lines(pluginRuns));
+
+            // 重新启用：第 3 轮又回来了（脚本没变，批准继续有效）
+            String enabled = manager.pluginCommand(new String[]{"/plugin", "enable", "demo"});
+            assertTrue(enabled, enabled.startsWith("已启用 demo") && enabled.contains("已重载"));
+            assertNotNull(h.loop.registry().get(TOOL));
+            List<FakeLlmClient.RequestRecord> third = turn(manager, h, "第三轮", "t3", "{\"name\":\"z\"}");
+            assertTrue("启用后下一轮起技能又有了", hasSkill(h, "x"));
+            assertTrue(h.loop.buildSystemPrompt().contains(SKILL_DESCRIPTION));
+            assertEquals("脚本又能跑了", 2, lines(pluginRuns));
+
+            SessionHandle late = manager.createSession("启用后新建的会话");
+            assertTrue("新会话照常拿到", hasSkill(late, "x") && late.loop.registry().get(TOOL) != null);
         } finally {
             manager.shutdown();
             mcp.shutdown();

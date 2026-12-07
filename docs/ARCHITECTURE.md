@@ -281,7 +281,7 @@ com.minion
 
 ## 内网效能升级 Phase 1（2026-12-07）
 
-开发文档同上。W6 没有新增配置键：信任复核的开关就是既有的 `trust.store.v2`。W7 新增一个键：`plugins.scriptTools.readOnlySkipConfirm`（默认 false）。
+开发文档同上。W6 没有新增配置键：信任复核的开关就是既有的 `trust.store.v2`。W7 新增一个键：`plugins.scriptTools.readOnlySkipConfirm`（默认 false）。W8 新增一个键：`plugins.requireSignature`（默认 false）。
 
 ### W6 外部包插件的贡献点
 
@@ -294,7 +294,7 @@ com.minion
 - **信任库在进程内只对应一个实例**（`ProjectTrustStore.shared(jarDir)`）：以前装配方各 `load` 一份，每个实例把整份条目读进内存、批准时整份写回，后批准的实例会把它加载之后别人批准的条目覆盖掉。`Main`（MCP 闸门）、`SessionManager`（插件、IDE 桥接）现在都取共享实例；只读一次、不写库的场合仍可直接 `load`。
 - **子代理定义**（`AgentDefinitions`）：Markdown 正文就是该子代理的角色提示词（以前 frontmatter 之后直接丢掉），放在系统提示词最前面，通用工具规则跟在后面；换行统一成 `\n`，超过 16384 字符截断（不留下半个代理对）。`modelTier`（或老写法 `model` 恰好是层级名）→ 调用方没指定层级时按定义的；写清单以外的值由派发处明确拒绝，不悄悄换成主模型。项目里的同名定义优先于插件里的。技能 frontmatter 的 `agent` 指向一个定义时，fork 子代理沿用它的角色提示词。`/agents` 列出内置三个 + 项目 + 已启用插件的定义，标明来源、工具面、模型层级、角色提示词长度。
 - **插件命令**（`commands/<名>.md` → `/<插件>:<命令>`）：frontmatter 的 `description` / `argument-hint`，正文是提示模板（`${CLAUDE_PLUGIN_ROOT}` → 插件目录，`$ARGUMENTS` → 参数原文，不折叠空白；正文没有 `$ARGUMENTS` 却带了参数时参数跟在后面）。只写 `/命令` 时要在已启用的插件里独一无二，重名时列出带斜杠的候选。只有 frontmatter 的空命令不发。命令每次分发时取，重载后对所有会话立即生效；内置命令与技能别名排在它前面（插件起了个 `/help` 同名的命令也抢不走 `/help`）。进了 `/help`、Ctrl+K 面板与 `/` 弹层（标 `[插件:<名>]`）；技能来源标签分项目 / 内置 / 插件三种（以前插件技能被标成内置）。
-- **生效时机**：技能与子代理定义进的是会话级快照（新会话生效，已开着的会话不变）；命令、hook、托管 MCP 重载后立即对所有会话生效。停用 / 卸载 / 撤销批准后，托管 MCP 的子进程随即退出。
+- **生效时机**：命令、hook、托管 MCP、脚本工具重载后立即对所有会话生效；技能与子代理定义原先是会话级快照（新会话生效），W8 起已打开的会话在下一轮开始前自动跟上（见下面 W8 的「热生效」）。停用 / 卸载 / 撤销批准后，托管 MCP 的子进程随即退出。
 - 回归：`PluginContributionsIntegrationTest`（真实 `SessionManager` + 伪 MCP 服务器，从「未批准 → 批准 → 撤销 → 再批准 → 停用」走完整条链）、`PluginLoaderTest`、`HookSystemPluginTest`、`McpManagerManagedTest`、`SubAgentDefinitionDispatchTest`、`ProjectTrustStoreTest`。代码与离线单测通过，待内网实机验收。
 
 ### W7 声明式脚本工具
@@ -310,8 +310,22 @@ com.minion
 - **批准落在哪**：插件脚本工具随插件批准（`/plugin approve <插件名>`，信任库编号 `plugin:<插件>:tool:<名>`）；技能目录里的写作 `/plugin approve skill:<技能名>`（编号 `skill:<技能>:tool:<名>`，`/plugin revoke skill:<技能名>` 撤销）。批准一律落 jar 目录的用户级信任库，不落项目目录——仓库里带一份 `trust.json` 不能预先批准代码。没批准的不注册；技能是会话级快照，所以建会话时装一次，批准之后补进所有已打开的会话、撤销之后从所有会话摘掉（`syncScriptTools` / `registerSkillToolsToAllSessions` / `removeSkillToolsFromAllSessions`）。建会话时有没批准的，系统行提示怎么批准；信任复核关掉（`trust.store.v2=false`）时照常注册，但系统行同样明示「没有经过信任复核」（每次调用仍要确认）；`/plugin list` 列出当前空间技能目录里的脚本工具和批准状态。
 - **成果文件**：回执里的 `artifacts` 进 `ToolResult.artifacts`，由 `GeneratedArtifactCollector` 按与别的工具报告的路径相同的规则收集。
 - **与开发文档的差异**：§7.2 没有列 `plugins.scriptTools.readOnlySkipConfirm` 这个键（新增，默认 false；回退 = 配置里删掉这一行）；技能的脚本工具没有单独做成一个 `SkillScriptTool` 工具，而是技能目录下的 `tools/<名>.json`，走与插件同一条批准链。
-- **已知限制 / 待实机**：开发机上是 Python 3.14 跑的测试，内网目标是 3.7.6（测试脚本避开了 3.8+ 的语法）；`HeadlessRunner` 还不装载插件（W8）；cmd 脚本里的中文输出按 GBK 解，脚本文件本身保持 ASCII。
+- **已知限制 / 待实机**：开发机上是 Python 3.14 跑的测试，内网目标是 3.7.6（测试脚本避开了 3.8+ 的语法）；cmd 脚本里的中文输出按 GBK 解，脚本文件本身保持 ASCII。无界面模式装载插件见下面 W8。
 - 回归：`ScriptPluginToolTest`（四种运行时实跑、篡改后拒绝执行、超时杀整棵树、后台子孙进程回收、编码探测、坏声明跳过）、`ScriptToolSessionIntegrationTest`（真实 `SessionManager`：未批准不注册 → 批准 → 已打开和新建的会话里都有 → 参数校验先于确认 → 撤销后各会话摘掉 → 技能前缀）、`PluginLoaderTest.scriptToolsAreReviewedLikeOtherExecutables`、`GeneratedArtifactCollectorTest`。代码与离线单测通过，待内网实机验收。
+
+### W8 离线分发、验签、权限声明、依赖锁定与热生效
+
+- **单包离线导入**（`PluginInstaller.installArchive`）：`/plugin install <包.zip>`，不依赖任何市场。解到缓存根下的暂存目录，包名、版本、integrity、签名、依赖全部通过后才原子换成正式版本目录（来源登记为 `zip`）。压缩包里要么只有一个插件目录（右键压缩一个文件夹），要么 `.minion-plugin/plugin.json` 就在压缩包的根上；必须带 plugin.json。安全解压：只建普通文件和目录（不建链接），拒绝路径穿越、绝对路径、反斜杠、冒号、Windows 不允许的字符、重复条目与大小写重名、文件 / 目录同路径冲突；条目数不超过 4096、单文件不超过 64 MiB、解压后不超过 256 MiB。条目名先按 UTF-8 解，解不出（Win7 资源管理器压的包用系统代码页）按系统代码页重来一遍。
+- **完整性收紧**（`PluginPackageVerifier`）：`integrity` 清单一旦提供就必须覆盖包里的每一个文件，清单外的文件按篡改处理（只有 plugin.json 自己、`signature.sig`、`__pycache__` 与 `.pyc` / `.pyo` 除外）。没提供清单的包照旧只做结构检查。integrity 的格式沿用现有的 `{ "<相对路径>": "<sha256>" }`。
+- **验签**（`PluginSignature`）：只用 JDK 自带的 `SHA256withRSA` / `SHA256withECDSA`。签的是 `.minion-plugin/plugin.json` 的原始字节，签名放 `.minion-plugin/signature.sig`（DER、Base64 文本或 PEM 都行）；公钥放 `<jarDir>/.minion/trusted-keys/*.pub` / `*.pem`（X.509，DER 或 PEM），任意一把验得过就通过。三条口径：带了签名却验不过的包，无论是否强制验签都拒；`plugins.requireSignature=true` 时没有签名的包一律拒（装、回退、健康检查、装载同一口径）；带签名的包必须同时带 integrity 清单（签名只盖住 plugin.json，其余文件靠清单盖住）。内网用 openssl 签发与导出公钥，私钥不出内网。**没有签名、只有 integrity 清单的包挡不住蓄意篡改**（清单自己就能被整份换掉），那种情况靠的是每条可执行能力的信任复核。
+- **权限声明**（`PluginPermissions`）：`plugin.json` 可选的 `permissions: { fsRead: [], fsWrite: [], exec, network: [], mcp }`。本机没有 OS 沙箱，fsRead / fsWrite / network 拦不住脚本，所以效力在三处：进批准材料（批准弹窗第一项、`/plugin list` 每个插件行）；进指纹（声明本身是一条信任记录 `plugin:<插件>:permissions`——没批准或声明无效时插件的所有可执行能力一律搁置，声明一变全部变回待批准，脚本工具每次执行前、MCP 每次连接前把这条记录与各自的指纹一起复核）；可机械核对的一致性（`exec:false` 却带 Hook / 脚本工具 / stdio MCP、`mcp:false` 却声明 MCP、`fsWrite:[]` 却有不声明只读的脚本工具、`network:[]` 却有远程 MCP，这些互相矛盾的条目直接跳过）。声明写错按无效处理；没写的键算未表态；没声明 permissions 的插件行为不变。
+- **传递依赖与锁文件**（`PluginDependencies` / `PluginLock`）：装一个插件时从它出发做深度优先的传递解析，只看已安装的与本地市场里的，不联网。缺的依赖按「被依赖的在前」自动装；循环依赖、缺依赖、版本不满足在动任何文件之前报清楚；版本冲突写明是谁要求了什么，包括与别的已安装插件的要求冲突（升级公共依赖不能把别的插件弄坏）。已安装且满足的依赖直接沿用，被停用过的自动启用并说明。安装是事务（`installPlan`）：多插件按序落位，任何一步失败，之前的全部撤销，安装记录与启用状态恢复到事务开始之前。`.minion/plugins/plugins-lock.json` 每次装 / 卸 / 回退成功后原子重写，记录版本、来源、包级 SHA-256（每个文件的「相对路径 + 内容摘要」再摘要，不含 `__pycache__` / `.pyc`）与对各依赖的版本约束；健康检查发现包内容与锁文件摘要不一致即报——没带 integrity 清单的包装好之后被改过也能发现。
+- **健康检查**（`PluginInstaller.health`）：依赖只校验「已安装、已启用、版本满足」，原市场源移除后不再误报。卸载时说明谁依赖它。
+- **统一门面**（`PluginControl`）：内置工具插件与包插件的 `listAll` / `enable` / `disable` / `install` / `uninstall` / `rollback` / `health` / `reload` 只此一套；装配方用 `onReload` 接上「状态一变就重载」。界面的 `/plugin` 各子命令都经它走。
+- **热生效**（`PluginRuntimeSnapshot`）：`SessionManager` 在 `AtomicReference<PluginRuntimeSnapshot>` 里维护当前快照（插件技能 + 子代理定义，带版本号），每次重载版本号加一；每个会话的 `AgentLoop` 在**每轮开始前**比对版本号，变了就让装配方把这个会话的技能与子代理定义换成当前快照（按原来的装配口径重装一遍：paths 条件技能拆分、项目级同名优先）。所以停用 / 启用插件：命令、Hook、托管 MCP、脚本工具当场对所有会话生效，技能与子代理定义从各会话的下一轮起生效，不用新建会话。内置工具插件的启停本来就是下一轮工具请求生效（注册表的 gate 拉模式）。
+- **无界面模式装载插件**（`HeadlessPlugins`）：`minion -p` 与 SDK 双向模式和界面看到同一份插件——内置工具插件按 tools.json 的启用状态进注册表（受 `--allowedTools` 约束，子代理的注册表共用同一个 `ToolPluginManager`）；默认已启用的已安装插件照常装载；`--plugin-dir <目录>`（可重复）不经安装器直接装载，目录本身是一个插件包、或它的每个子目录是（`PluginLoader.loadDir`：不查安装记录与锁文件，包结构 / integrity / 签名的口径与安装的一样）。没有审批界面：Hook / MCP / 脚本工具只续用界面上批准过的，没批准的记在 `pendingTrust` 里（`-p` 模式写到 stderr）。`reload_plugins` 经 `HeadlessPlugins` 重新装载并写回活跃的 `AgentLoop`（技能、子代理定义、脚本工具、Hook、托管 MCP），回报里 `applied: true`；插件命令在无界面模式下没有分发入口，不装载；`-p` 单次模式没有 McpManager，托管 MCP 只在 SDK 双向模式下登记。
+- **与开发文档的差异**：文档写「按 PluginVersion 做 BFS」，实现为深度优先的后序遍历（同样的约束检查，直接得到拓扑序）；「运行时对照已批准权限执行最小权限检查」实现为上面权限声明那一条的三处效力（不假装能拦文件与网络）；文档引用的停用文案「下一轮起完全失效」在现有代码里已不存在。
+- 回归：`PluginPlatformLifecycleTest`（14 项：离线导入、清单外文件、RSA / ECDSA 验签与篡改、强制验签、ZipSlip / 重名 / 上限、系统代码页条目名、传递依赖与锁文件、循环与冲突、共享依赖升级、移除市场后的健康检查、锁文件摘要、事务中途失败回滚）、`PluginLoaderTest`（权限声明 4 项）、`ScriptToolSessionIntegrationTest.disablingAPluginTakesEffectOnTheNextTurnOfTheSameSession`、`HeadlessPluginsTest`（`-p` 端到端 + `reload_plugins` 写回）、`McpManagerManagedTest`、`PluginPermissionListingTest`。验签与 `--plugin-dir` 只在本机单测里验证过，内网的密钥管理与签发流程待实机验收。
 
 ## 附：v2.4 复刻新增包（切片 26-40）
 
@@ -321,6 +335,7 @@ core/
 │   └── permission/        PermissionEngine/RuleStore/PermissionContext（13 步裁决）+ RuleWriter（§10.3 作用域落盘）
 ├── plugins/               §7.2 离线插件：PluginManifest/PluginMarketplace（本地市场）/PluginInstaller（版本缓存+回退）/PluginLoader（装载+信任门控）
 │   └── ScriptTool*        2026-12-07 W7 声明式脚本工具：ScriptToolDeclaration（tools/<名>.json 解析+指纹）/ScriptToolRunner（调用协议+进程治理）/ScriptPluginTool（工具层闸门）
+│       （W8：PluginSignature 离线验签、PluginPermissions 权限声明、PluginDependencies 传递依赖、PluginLock 锁文件、PluginControl 统一门面）
 ├── notify/                §10.8 通知：Notifier（Notification hook 先行→tray/sound/disabled）
 ├── cli/                   §11.1/§12.2：MinionCli/HeadlessRunner/StreamJsonProtocol + SdkFrameIo/SdkDuplex/SdkHostBridge（双向 NDJSON）/SdkControlHandlers（二期十请求）；--config 临时覆盖、请求级观测事件见「Win7 内网适配」
 ├── eval/                  EvalCli（--run 跑真实模型 / --probe 能力探测 / --baseline 基线对比）、EvalRepeat（多轮稳定性汇总）、EvalCase/EvalTrace/EvalEngine；套件在仓库 evals/

@@ -650,9 +650,8 @@ public final class PluginInstaller {
             for (String n : names) arr.add(n);
             root.add("enabledPlugins", arr);
             writeAtomically(enabledFile(), root.toString().getBytes(StandardCharsets.UTF_8));
-            return (enabled ? "已启用 " : "已停用 ") + pluginName
-                    + (enabled ? "（技能/命令生效需 /reload-plugins 或新会话）"
-                               : "（已打开的会话要等 /plugin reload 或新会话才看不到它的技能）");
+            // 只报落盘结果；重载与「下一轮生效」的说明由 PluginControl 接上重载后补（2026-12-07 W8）
+            return (enabled ? "已启用 " : "已停用 ") + pluginName;
         } catch (Exception e) {
             return "写入启用状态失败: " + e.getMessage();
         }

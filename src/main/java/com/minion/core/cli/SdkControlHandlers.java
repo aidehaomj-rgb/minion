@@ -44,6 +44,21 @@ public final class SdkControlHandlers {
             final ReadStateStore readState, final Session session,
             final com.minion.core.tools.ToolRegistry registry,
             final com.minion.core.storage.SessionStore sessions) {
+        return build(config, jarDir, workDir, mcp, trust, loop, rewind, readState, session, registry, sessions, null);
+    }
+
+    /**
+     * @param pluginReloader 插件重载器（2026-12-07 W8）：给了的话 reload_plugins 经它装载并<b>写回活跃的 AgentLoop</b>
+     *                       （技能、子代理定义、脚本工具、Hook、托管 MCP），返回这次的装载结果；没给 = 只装载回报数字
+     */
+    public static Map<String, SdkRequestHandler> build(
+            final Config config, final Path jarDir, final Path workDir,
+            final McpManager mcp, final ProjectTrustStore trust,
+            final AgentLoop loop, final RewindService rewind,
+            final ReadStateStore readState, final Session session,
+            final com.minion.core.tools.ToolRegistry registry,
+            final com.minion.core.storage.SessionStore sessions,
+            final java.util.function.Supplier<com.minion.core.plugins.PluginLoader.Runtime> pluginReloader) {
         Map<String, SdkRequestHandler> out = new LinkedHashMap<String, SdkRequestHandler>();
 
         // ===== MCP 控制 =====
@@ -289,10 +304,17 @@ public final class SdkControlHandlers {
                     new com.minion.core.plugins.PluginMarketplace(jarDir);
             com.minion.core.plugins.PluginInstaller installer =
                     new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
-            com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
-                    installer, trust, config.trustStoreEnabled());
-            com.minion.core.plugins.PluginLoader.Runtime runtime = loader.loadEnabled();
+            com.minion.core.plugins.PluginLoader.Runtime runtime;
+            if (pluginReloader != null) {
+                // W8：经 HeadlessPlugins 装载并写回活跃的 AgentLoop（技能 / 子代理定义 / 脚本工具 / Hook / 托管 MCP）
+                runtime = pluginReloader.get();
+            } else {
+                com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
+                        installer, trust, config.trustStoreEnabled());
+                runtime = loader.loadEnabled();
+            }
             JsonObject result = new JsonObject();
+            result.addProperty("applied", pluginReloader != null);
             result.addProperty("skills", runtime.skills.size());
             result.addProperty("commands", runtime.commands.size());
             result.addProperty("agents", runtime.agents.size());
@@ -300,6 +322,7 @@ public final class SdkControlHandlers {
             // 只续用界面上批准过的指纹）
             result.addProperty("hooks", runtime.hooks.size());
             result.addProperty("mcpServers", runtime.mcpServers.size());
+            if (!runtime.tools.isEmpty()) result.addProperty("scriptTools", runtime.tools.size());
             result.addProperty("pendingTrust", runtime.pendingTrust.size());
             JsonArray pendingTrust = new JsonArray();
             for (String pending : runtime.pendingTrust) pendingTrust.add(pending);

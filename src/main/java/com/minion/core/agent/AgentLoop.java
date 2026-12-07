@@ -125,6 +125,37 @@ public class AgentLoop {
         pluginAgentDefinitions = definitions == null ? java.util.Collections.<AgentDefinitions.Definition>emptyList()
                 : new ArrayList<AgentDefinitions.Definition>(definitions);
     }
+
+    /**
+     * 插件快照提供方（装配方装配，2026-12-07 内网效能升级 W8）。AgentLoop 每轮开始前比对版本号：变了就调
+     * {@link #refresh()} 换掉本会话的插件技能与子代理定义——启用 / 停用插件对已打开的会话下一轮生效。
+     */
+    public interface PluginSnapshotSource {
+        PluginRuntimeSnapshot current();
+
+        /** 把本会话的插件技能与子代理定义换成当前快照（在 AgentLoop 线程上、本轮开始前调用） */
+        void refresh();
+    }
+
+    private volatile PluginSnapshotSource pluginSnapshotSource;
+    /** 本会话的技能与子代理定义对应的快照版本 */
+    private volatile long pluginSnapshotVersion = Long.MIN_VALUE;
+
+    public void setPluginSnapshotSource(PluginSnapshotSource source) {
+        pluginSnapshotSource = source;
+        PluginRuntimeSnapshot now = source == null ? null : source.current();
+        pluginSnapshotVersion = now == null ? Long.MIN_VALUE : now.version;   // 会话是按这个快照装出来的
+    }
+
+    /** 插件快照版本变了（启用 / 停用 / 重载）就让装配方刷新本会话；每轮开始前调用 */
+    private void refreshPluginSnapshot() {
+        PluginSnapshotSource source = pluginSnapshotSource;
+        if (source == null) return;
+        PluginRuntimeSnapshot snapshot = source.current();
+        if (snapshot == null || snapshot.version == pluginSnapshotVersion) return;
+        source.refresh();
+        pluginSnapshotVersion = snapshot.version;
+    }
     private AgentDefinitions.Definition findAgentDefinition(String type) {
         AgentDefinitions.Definition project = AgentDefinitions.find(workspace.workDir(), type);
         if (project != null) return project; // Project definitions take precedence over plugins.
@@ -2566,6 +2597,7 @@ public class AgentLoop {
 
     /** Queued inputs explicitly start a new task, even when their text says "continue". */
     public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) {
+        refreshPluginSnapshot();   // 插件启用 / 停用 / 重载：本轮起生效（W8）
         if (resetRunBudgetOnRootTurn) runBudget.beginRootRun();
         // §1.2/§1.4/§1.5 每轮状态重置：过载计数、升档标记、token 预算
         consecutiveOverloads = 0;
@@ -2595,6 +2627,7 @@ public class AgentLoop {
 
     /** Internal safe-boundary continuation; no fabricated user message or new task. */
     public boolean runContinuationTurn() {
+        refreshPluginSnapshot();   // 续跑的轮次同样按当前插件快照走（W8）
         refreshTaskBudgetUsage();
         if(interrupted || Thread.currentThread().isInterrupted()
                 || !session.taskState.beginAutomaticContinuation()) return false;
