@@ -1517,6 +1517,7 @@
     -fx-text-fill: -wb-ink;
 }
 .minion-workbench .sheet-hint { -fx-text-fill: -wb-muted; }
+.minion-workbench .sheet-source { -fx-text-fill: -wb-warn; }
 .minion-workbench .btn-approve {
     -fx-background-color: linear-gradient(to bottom, -wb-success, -wb-dot-done);
     -fx-text-fill: #ffffff;

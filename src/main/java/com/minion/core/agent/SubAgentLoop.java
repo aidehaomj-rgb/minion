@@ -256,6 +256,7 @@ public class SubAgentLoop {
         finished=false;
         ui.onSubAgentStart(messages.get(1).content);
         succeeded = false;
+        userDenied=false;userDenialDetail="";
         emptyRounds=0;truncatedCalls=0;lengthEscalationUsed=false;lastProgressAt=System.currentTimeMillis();
         reportProgress();
         saveTranscript("running");
@@ -730,6 +731,15 @@ public class SubAgentLoop {
                 }
                 messages.addAll(imageContexts);
                 saveTranscript("running");
+                if(userDenied){
+                    // W13：用户在确认卡上拒绝了这个子 Agent 的高危操作。不是可重试的工具失败，也不是权限熔断：
+                    // 把原因明确交回主流程（同批里排在后面的工具没有执行）
+                    if (cancelled || Thread.currentThread().isInterrupted()) return interruptedResult();
+                    ui.onError("用户拒绝了子 Agent 的高危操作（"+userDenialDetail+"），子 Agent 结束");
+                    saveTranscript("paused");
+                    return fail("子Agent未完成【用户拒绝】：用户在确认卡上拒绝了 "+userDenialDetail+"，该操作没有执行。"
+                            +"请改用只读 / 低危方式完成，或由主Agent在前台执行该操作");
+                }
                 if(toolCircuitOpen){
                     ui.onError("子 agent 连续工具失败 "+consecutiveToolFailures+" 次，已熔断");
                     return fail("子 agent 连续工具失败，未完成");
@@ -770,6 +780,7 @@ public class SubAgentLoop {
         Thread watchdog = new Thread(() -> {
             try {
                 while (!finished && !cancelled) {
+                    if (userWaitStartedAt > 0) { Thread.sleep(250L); continue; }   // 等用户审批不扣执行时限（W13）
                     long remaining = deadlineAtMillis - System.currentTimeMillis();
                     if (remaining <= 0) {
                         interrupt("子 agent 执行超时，未完成");
@@ -865,6 +876,24 @@ public class SubAgentLoop {
     volatile AgentRunBudget runBudget=AgentRunBudget.unlimited();
     /** 子 Agent 只读工具等主目录读锁的上限（毫秒；AgentLoop 注入；≤0 = 一直等） */
     public volatile long readLockWaitMs = -1;
+
+    /** W13：高危确认冒泡到主界面（agent.child.permissionBubble，默认开；AgentLoop 注入）。界面支持时，需要用户决定的确认
+     *  带着来源标记交给主界面并挂起等待，等待期间不扣这个子任务的执行时限，也不扣根任务墙钟；
+     *  关闭、或界面不支持（命令行 / 无界面）时保持原来的“后台问 = 拒”。 */
+    public volatile boolean permissionBubble = true;
+    /** 正在等用户决定（>0 = 等待开始的时刻）：执行时限看门狗看到它就不再按时限中断 */
+    private volatile long userWaitStartedAt;
+    private volatile long remainingBeforeUserWait;
+    /** 本次运行等用户决定的累计时长与次数（诊断 / 测试） */
+    private volatile long userWaitMillis;
+    private volatile int userWaits;
+    /** 用户在冒泡卡上拒绝了高危操作：同批剩下的工具不再执行，随即以明确原因结束 */
+    private volatile boolean userDenied;
+    private String userDenialDetail = "";
+
+    /** 本次运行等用户决定的累计时长（毫秒） */
+    public long userWaitMillis() { return userWaitMillis; }
+    public int userWaits() { return userWaits; }
 
     private boolean compactChild(boolean force) {
         reportProgress();   // 压缩是多次串行摘要请求，可达数分钟：不刷心跳的话主 Agent 看到的 idleSeconds 一路虚高，像卡住
@@ -1040,9 +1069,83 @@ public class SubAgentLoop {
         return list;
     }
 
+    /** 冒泡关闭或界面不支持：直接走确认门（后台“问 = 拒”），逐字保持原来的行为 */
+    private boolean confirmForChild(Tool tool, JsonObject args) {
+        if (!permissionBubble || !confirmGate.supportsBubble()) return confirmGate.check(tool, args);
+        final boolean[] asked = {false};
+        boolean allowed = ConfirmGate.bubblingFrom(bubbleSource(),
+                () -> withUserWaitClock(tool, args, asked, () -> confirmGate.check(tool, args)));
+        if (!allowed && asked[0] && ConfirmGate.isNonInteractive()) {
+            // 后台子 Agent 问到了用户，用户说不行。界面没弹成卡（界面被关掉等）时同样落在这里：按拒绝结束，不会当成可重试的失败。
+            // 不在非交互作用域里的（技能 fork 跑在主会话线程上）保持原样：拒绝只是一次工具失败，不结束
+            userDenied = true;
+            userDenialDetail = riskyDetail(tool, args);
+        }
+        return allowed;
+    }
+
+    /** 在用户等待监听器里执行确认：等用户期间暂停本子任务的执行时限和根任务墙钟（见 userWaiting），
+     *  并把通知接给外层已有的监听器（技能 fork 跑在主会话线程上时，外层是主循环的预算计时，不能被这里顶掉） */
+    private <T> T withUserWaitClock(final Tool tool, final JsonObject args, final boolean[] asked,
+                                    java.util.function.Supplier<T> body) {
+        final ConfirmGate.UserWaitListener outer = ConfirmGate.currentUserWaitListener();
+        try {
+            return ConfirmGate.withUserWaitListener(started -> {
+                if (started) {
+                    if (!asked[0]) ui.onWarning("子 Agent 请求执行高危操作，已提交到确认卡等待你的决定：" + riskyDetail(tool, args));
+                    asked[0] = true;
+                }
+                try { userWaiting(started); }
+                finally { if (outer != null) outer.waiting(started); }
+            }, body::get);
+        } catch (RuntimeException e) { throw e; }
+        catch (Exception e) { throw new IllegalStateException("权限确认失败: " + e.getMessage(), e); }
+    }
+
+    /** 开始 / 结束等用户决定。开始时先登记“正在等待”再改时限，看门狗看到标记就不再按时限中断；
+     *  结束时把剩余时限原样接上——等了多久都不扣这个子任务的执行时限，idleSeconds 也不把等待算成卡住 */
+    private void userWaiting(boolean started) {
+        long now = System.currentTimeMillis();
+        runBudget.userWait(started);   // 根任务墙钟预算同样不含等用户的时间
+        if (started) {
+            remainingBeforeUserWait = Math.max(0, deadlineAtMillis - now);
+            userWaitStartedAt = now;
+            userWaits++;
+            return;
+        }
+        if (userWaitStartedAt <= 0) return;
+        long waited = now - userWaitStartedAt;
+        userWaitStartedAt = 0;
+        deadlineAtMillis = now + remainingBeforeUserWait;
+        userWaitMillis += waited;
+        lastProgressAt = now;
+        reportProgress();
+    }
+
+    /** 冒泡卡上的来源标记：子Agent:<childId>/<角色>；角色取派发时的定义名，没有就用模式（worker / explore / plan） */
+    private String bubbleSource() {
+        TaskState.Child child = taskState == null || childId == null ? null : taskState.child(childId);
+        String role = "worker";
+        if (child != null && child.subagentType != null && !child.subagentType.trim().isEmpty()) role = child.subagentType.trim();
+        else if (child != null && child.mode != null && !child.mode.trim().isEmpty()) role = child.mode.trim();
+        String id = childId == null ? "s" + Integer.toHexString(System.identityHashCode(this)) : childId;
+        return "子Agent:" + id + "/" + role;
+    }
+
+    /** 结束原因里带上被拒绝的是什么：工具自己说得清的优先，否则是命令或路径 */
+    private static String riskyDetail(Tool tool, JsonObject args) {
+        if (args == null) return tool.name();
+        String own = tool.riskDetail(args);
+        if (own != null && !own.trim().isEmpty()) return tool.name() + "：" + own.trim();
+        if (args.has("command") && args.get("command").isJsonPrimitive()) return tool.name() + " → " + args.get("command").getAsString();
+        if (args.has("path") && args.get("path").isJsonPrimitive()) return tool.name() + " → " + args.get("path").getAsString();
+        return tool.name();
+    }
+
     /** 单工具执行：任何异常均转为错误 ToolResult，单个工具失败不终止整个子 agent */
     private ToolResult runOneTool(ToolCall call) {
         try {
+            if (userDenied) return ToolResult.errorWithoutSideEffects("未执行：用户已拒绝同一批里的高危操作，子 Agent 即将结束");
             if ("task".equals(call.name)) {
                 // 防御：即使模型违规调用，也不得再派发子 agent（防无限递归）
                 return ToolResult.error("子 agent 不可再派发子 agent（task 工具已禁用）");
@@ -1071,7 +1174,9 @@ public class SubAgentLoop {
             // 但 BuildTool.isHighRisk 把它们算高危——默认权限模式下非交互“问 = 拒”会把自测整个挡掉，只剩 Bash 一条路
             String action=args.has("action")&&!args.get("action").isJsonNull()?args.get("action").getAsString().toLowerCase(java.util.Locale.ROOT):"";
             boolean selfTestBuild=policy.worktreeCommands()&&"Build".equals(call.name)&&BUILD_SELF_TEST.contains(action);
-            if (!selfTestBuild && !confirmGate.check(tool, args)) {
+            if (!selfTestBuild && !confirmForChild(tool, args)) {
+                if (userDenied)
+                    return ToolResult.errorWithoutSideEffects("用户在确认卡上拒绝了该操作（"+call.name+"），子 Agent 将就此结束");
                 if (ConfirmGate.isNonInteractive())
                     return refused("后台子Agent无法交互确认，高危操作已自动拒绝（"+call.name
                             +"）；请改用只读替代，或把该操作写入报告交主Agent前台执行。同一子任务连续 3 次被拒就会结束");

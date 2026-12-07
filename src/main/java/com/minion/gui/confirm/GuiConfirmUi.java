@@ -15,6 +15,7 @@ import java.util.concurrent.LinkedBlockingQueue;
  * 点击即送达、无限等待：工具线程一直等到用户点击（或会话关闭中断），
  * 杜绝「用户已点同意但超时被抢先判拒绝」的竞态。
  * §10.3：askDetailed 渲染富卡片（来源/风险/diff/可编辑规则）；editedRule 回传编辑文本。
+ * W13：后台子 Agent / 团队成员的权限冒泡——同一张卡片，多一行来源标记；等待方被取消时把卡片撤掉。
  */
 public class GuiConfirmUi implements ConfirmUi {
 
@@ -60,6 +61,48 @@ public class GuiConfirmUi implements ConfirmUi {
             return q.take();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return Decision.REJECT;
+        }
+    }
+
+    /** W13：界面工具包已启动、且主窗口已注册确认卡宿主，才支持冒泡
+     *  （JDK8 实测无 toolkit 时 Platform.runLater 抛 IllegalStateException） */
+    @Override
+    public boolean supportsBubble() {
+        if (!ConfirmSheet.ready()) return false;
+        try { Platform.runLater(NOOP); return true; }
+        catch (IllegalStateException notStarted) { return false; }
+    }
+
+    private static final Runnable NOOP = new Runnable() { @Override public void run() { } };
+
+    /**
+     * W13：后台的确认请求带着来源标记投到主界面的确认卡队列；调用线程阻塞到用户决定。
+     * 等待期间线程被中断（子 Agent 被取消 / 会话停止）时卡片随即撤掉——不留下一张点了也没人接收的卡。
+     * 撤卡与投卡都排在界面线程上，先后有保证：卡还没显示就从队列里出队，已显示就按拒绝收尾。
+     */
+    @Override
+    public Decision askBubbled(final String source, final PermissionExplainer.Explanation ex, String message) {
+        if (Platform.isFxApplicationThread()) return Decision.REJECT;
+        lastEditedRule = null;
+        final LinkedBlockingQueue<Decision> q = new LinkedBlockingQueue<Decision>(1);
+        final java.util.function.Consumer<Decision> callback = q::offer;
+        try {
+            Platform.runLater(new Runnable() {
+                @Override public void run() {
+                    if (ex == null) ConfirmSheet.show(source, message, callback);
+                    else ConfirmSheet.show(source, ex, message, callback, text -> lastEditedRule = text);
+                }
+            });
+        } catch (IllegalStateException e) {
+            return Decision.REJECT;
+        }
+        try {
+            return q.take();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            try { Platform.runLater(() -> ConfirmSheet.dismiss(callback)); }
+            catch (IllegalStateException ignored) { }
             return Decision.REJECT;
         }
     }

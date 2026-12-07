@@ -67,6 +67,13 @@ public final class IdeConfirmUi implements ConfirmUi {
     /** 本地通道的“允许并写规则”仍可能带回编辑过的规则文本 */
     @Override public String editedRule() { return local.editedRule(); }
 
+    /** W13：后台子 Agent / 团队成员的确认请求冒泡到主界面（本地确认卡，带来源标记）；本地界面不支持时同样不支持 */
+    @Override public boolean supportsBubble() { return local.supportsBubble(); }
+
+    @Override public Decision askBubbled(String source, PermissionExplainer.Explanation explanation, String message) {
+        return local.askBubbled(source, explanation, message);
+    }
+
     private Channel connectedChannel() {
         Channel channel = workspaceChannel.get();
         return channel != null && channel.connected() ? channel : null;

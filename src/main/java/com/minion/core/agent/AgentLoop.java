@@ -54,6 +54,8 @@ public class AgentLoop {
     public volatile boolean admissionEnabled=true;
     /** 子 Agent 只读工具等主目录读锁的上限（agent.child.readLockWaitMs，默认 2000；≤0 = 一直等） */
     public volatile long childReadLockWaitMs=2000;
+    /** 子 Agent 的高危确认冒泡到主界面确认卡、等用户决定（agent.child.permissionBubble，默认开；界面不支持时自动退回“问 = 拒”） */
+    public volatile boolean childPermissionBubble=true;
     /** 子 Agent 转录快照节奏（agent.child.transcript.snapshotEvery，默认 20） */
     public volatile int childTranscriptSnapshotEvery=20;
     private volatile boolean episodeMemoryEnabled=true;
@@ -1532,6 +1534,7 @@ public class AgentLoop {
             sub.maxTokensPerRun=childMaxTokensPerRun;
             sub.admission=admissionEnabled?admission():null;   // 与主 Agent 同端点共用的限流准入
             sub.readLockWaitMs=childReadLockWaitMs;
+            sub.permissionBubble=childPermissionBubble;   // 高危确认冒泡：卡片带「子Agent:<childId>/<角色>」来源，等用户期间不扣子任务墙钟
             sub.transcriptSnapshotEvery=childTranscriptSnapshotEvery;
             sub.runBudget=runBudget;
             // §1.4 长度升档与主循环同口径：子 Agent 没有它时，思考稍长的回合只能在 8192 的上限上反复空转

@@ -2683,6 +2683,7 @@ public class SessionManager {
         loop.childMaxTokensPerRun = config.childMaxTokensPerRun();   // 单个子任务的 token 上限（0 = 不限制）
         loop.admissionEnabled = config.agentAdmissionEnabled();       // 按端点共用限流准入
         loop.childReadLockWaitMs = config.childReadLockWaitMs();     // 子 Agent 只读工具等读锁的上限
+        loop.childPermissionBubble = config.childPermissionBubble(); // 子 Agent 的高危确认冒泡到主界面确认卡
         loop.childTranscriptSnapshotEvery = config.childTranscriptSnapshotEvery();   // 子 Agent 转录快照节奏
         loop.runBudget = com.minion.core.agent.AgentRunBudget.of(
                 config.runBudgetMaxTokens(), config.runBudgetMaxWallMillis(), config.runBudgetMaxRequests(),

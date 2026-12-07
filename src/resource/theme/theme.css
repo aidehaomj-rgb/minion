@@ -485,6 +485,8 @@
     -fx-font-size: 13px;
 }
 .sheet-hint { -fx-text-fill: #7a828e; -fx-font-size: 11px; }
+/* W13：后台子 Agent / 团队成员的权限冒泡卡——来源行用警示色，和主 Agent 自己的确认卡区分 */
+.sheet-source { -fx-text-fill: #e3b341; -fx-font-size: 12px; }
 .btn-approve {
     -fx-background-color: linear-gradient(to bottom, #3fb950, #2ea043);
     -fx-text-fill: white;

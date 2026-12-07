@@ -418,6 +418,10 @@ public class Config {
     /** 并行子 Agent 与主 Agent 共用按端点的限流准入（agent.admission.enabled，默认开）：某一路撞 429/529 后其余路排队等，不再各自撞端点 */
     public boolean agentAdmissionEnabled() { return Boolean.parseBoolean(get("agent.admission.enabled", "true")); }
 
+    /** 后台子 Agent / 团队成员的高危确认是否冒泡到主界面的确认卡（agent.child.permissionBubble，默认开）；
+     *  关掉、或界面不支持（命令行 / 无界面）时保持原来的“后台问 = 拒” */
+    public boolean childPermissionBubble() { return Boolean.parseBoolean(get("agent.child.permissionBubble", "true")); }
+
     /** git worktree add（代码子任务的隔离目录检出）的超时，毫秒（agent.worktree.timeoutMs，默认 120000）；其余隔离 git 操作仍 30 秒 */
     public long worktreeTimeoutMs() { return clampLong(get("agent.worktree.timeoutMs", "120000"), 120000L, 5000L, 600000L); }
 

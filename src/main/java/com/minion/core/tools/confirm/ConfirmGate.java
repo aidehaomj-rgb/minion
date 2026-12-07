@@ -46,6 +46,8 @@ public class ConfirmGate {
         try{return body.run();}
         finally{if(previous==null)USER_WAIT_LISTENER.remove();else USER_WAIT_LISTENER.set(previous);}
     }
+    /** 当前线程上已安装的用户等待监听器（嵌套安装时用来接上外层的那一个）；没有则 null */
+    public static UserWaitListener currentUserWaitListener(){return USER_WAIT_LISTENER.get();}
     private boolean sessionBypass = false;          // legacy 全局放行 + v2 BYPASS 提升
     private volatile boolean sessionAutoApprove = false;   // H2 对话级"自动审批/完全授权"的内存执行态；选择由 WorkspaceManager 持久化
     private volatile PermissionContext.Mode sessionModeOverride; // §12.2 会话级模式覆盖（不写盘、不影响其他会话）
@@ -69,7 +71,8 @@ public class ConfirmGate {
     private static final ThreadLocal<java.util.List<Path>> TRUSTED_EXECUTION_ROOTS =
             new ThreadLocal<java.util.List<Path>>();
 
-    /** 后台子 agent 执行作用域：期间一切交互确认自动拒绝（不弹卡、不持锁等待）；前台路径不包则逐字不变。 */
+    /** 后台子 agent 执行作用域：期间一切交互确认自动拒绝（不弹卡、不持锁等待）；前台路径不包则逐字不变。
+     *  W13：处在冒泡作用域（{@link #bubblingFrom}）且界面支持时，改为带着来源标记交给用户决定。 */
     public static <T> T nonInteractive(java.util.function.Supplier<T> body) {
         Boolean prev = NON_INTERACTIVE.get();
         NON_INTERACTIVE.set(Boolean.TRUE);
@@ -80,6 +83,38 @@ public class ConfirmGate {
     }
 
     public static boolean isNonInteractive() { return Boolean.TRUE.equals(NON_INTERACTIVE.get()); }
+
+    // ==================== W13：后台子 Agent 的权限冒泡 ====================
+
+    private static final ThreadLocal<String> BUBBLE_SOURCE = new ThreadLocal<String>();
+
+    /**
+     * 冒泡作用域：非交互作用域里遇到需要用户决定的确认时不再直接拒绝，而是带着来源标记（如「子Agent:c-3/worker」）
+     * 交给界面并挂起等待。只对声明支持冒泡的界面生效（{@link ConfirmUi#supportsBubble}）；其余界面逐字保持“问 = 拒”。
+     */
+    public static <T> T bubblingFrom(String source, java.util.function.Supplier<T> body) {
+        String previous = BUBBLE_SOURCE.get();
+        BUBBLE_SOURCE.set(source == null || source.trim().isEmpty() ? null : source.trim());
+        try { return body.get(); }
+        finally { if (previous == null) BUBBLE_SOURCE.remove(); else BUBBLE_SOURCE.set(previous); }
+    }
+
+    /** 当前线程是否处在冒泡作用域里（诊断与测试用） */
+    static String bubbleSource() { return BUBBLE_SOURCE.get(); }
+
+    /** 当前提问的界面能否把后台的确认请求冒泡给用户 */
+    public boolean supportsBubble() { return ui.supportsBubble(); }
+
+    /** 非交互作用域里的询问：处于冒泡作用域且界面支持时交给用户决定，否则拒绝 */
+    private ConfirmUi.Decision bubbleOrReject(PermissionExplainer.Explanation ex, String prompt) {
+        String source = BUBBLE_SOURCE.get();
+        if (source == null || !ui.supportsBubble()) {
+            DiagnosticLog.info("permission", "DENY non-interactive " + prompt);
+            return ConfirmUi.Decision.REJECT;
+        }
+        DiagnosticLog.info("permission", "BUBBLE " + source + " " + prompt);
+        return waitingForUser(() -> ui.askBubbled(source, ex, prompt));
+    }
 
     /**
      * Trust only the already-authorized execution root for sensitive-path prompts.
@@ -164,34 +199,35 @@ public class ConfirmGate {
         try{listener.waiting(started);}
         catch(RuntimeException listenerFailed){DiagnosticLog.warn("permission","等待通知的监听器出错: "+listenerFailed);}
     }
+    /** 嵌套等待的深度：W13 起冒泡询问套在“排队等询问锁”的等待里，只由最外层通知监听器（开始、结束各一次） */
+    private static final ThreadLocal<int[]> WAIT_DEPTH = new ThreadLocal<int[]>();
+
     private ConfirmUi.Decision waitingForUser(java.util.function.Supplier<ConfirmUi.Decision> ask){
-        notifyUserWait(true);
+        int[] depth=WAIT_DEPTH.get();
+        if(depth==null){depth=new int[1];WAIT_DEPTH.set(depth);}
+        if(depth[0]++==0)notifyUserWait(true);
         try{return ask.get();}
-        finally{notifyUserWait(false);}
+        finally{if(--depth[0]==0){WAIT_DEPTH.remove();notifyUserWait(false);}}
     }
 
     private ConfirmUi.Decision askUser(String prompt) {
-        if (sessionAutoApprove) {
-            DiagnosticLog.info("permission", "ALLOW session-auto " + prompt);
-            return ConfirmUi.Decision.APPROVE;
-        }
-        if (isNonInteractive()) {
-            DiagnosticLog.info("permission", "DENY non-interactive " + prompt);
-            return ConfirmUi.Decision.REJECT;
-        }
-        return waitingForUser(()->ui.ask(prompt));
+        ConfirmUi.Decision d = askUserOrBubble(null, prompt);
+        return d != null ? d : waitingForUser(()->ui.ask(prompt));
     }
 
     private ConfirmUi.Decision askUserDetailed(PermissionExplainer.Explanation ex, String prompt) {
+        ConfirmUi.Decision d = askUserOrBubble(ex, prompt);
+        return d != null ? d : waitingForUser(()->ui.askDetailed(ex, prompt));
+    }
+
+    /** 不经界面就能定的结论：自动批准，或非交互作用域（冒泡给用户 / 拒绝）；返回 null = 需要交给界面询问 */
+    private ConfirmUi.Decision askUserOrBubble(PermissionExplainer.Explanation ex, String prompt) {
         if (sessionAutoApprove) {
             DiagnosticLog.info("permission", "ALLOW session-auto " + prompt);
             return ConfirmUi.Decision.APPROVE;
         }
-        if (isNonInteractive()) {
-            DiagnosticLog.info("permission", "DENY non-interactive " + prompt);
-            return ConfirmUi.Decision.REJECT;
-        }
-        return waitingForUser(()->ui.askDetailed(ex, prompt));
+        if (isNonInteractive()) return bubbleOrReject(ex, prompt);
+        return null;
     }
 
     /** §12.2 设置当前会话权限模式（仅影响本会话，不落盘）；未知模式返回 false */
@@ -356,9 +392,6 @@ public class ConfirmGate {
 
     // ==================== v2：13 步裁决 + 交互 ====================
 
-    /** 等用户回答期间串行化询问用；不与裁决阶段共用 ConfirmGate 自己的监视器 */
-    private final Object askLock = new Object();
-
     /** 裁决之后还需要用户回答的部分 */
     private static final class PendingAsk {
         final PermissionExplainer.Explanation explanation;
@@ -368,6 +401,9 @@ public class ConfirmGate {
         }
     }
 
+    /** 等用户回答期间串行化询问：同一时刻只有一个询问在等回答；不与裁决阶段共用 ConfirmGate 自己的监视器 */
+    private final java.util.concurrent.locks.ReentrantLock askLock = new java.util.concurrent.locks.ReentrantLock(true);
+
     /** v2：裁决阶段持锁（读会话模式与规则库），询问阶段不持锁。确认卡可能开很久（用户离开了），
      *  持锁等用户会让后台子 Agent 的每一次工具调用都卡在这把锁上——它们与主循环共用同一个确认门，
      *  而协调器的超时照常计时（2026-12-01 审查）。裁决顺序本身不变。 */
@@ -376,9 +412,21 @@ public class ConfirmGate {
         synchronized (this) { outcome = adjudicate(tool, args); }
         if (outcome instanceof Boolean) return (Boolean) outcome;
         PendingAsk pending = (PendingAsk) outcome;
-        ConfirmUi.Decision d;
-        synchronized (askLock) { d = askUserDetailed(pending.explanation, "! 高危操作 " + pending.detail); }
+        // W13：排队等前一张确认卡的时间同样算“等用户”（监听器据此不扣子任务执行时限与根任务墙钟）——先登记等待，再排询问队列
+        ConfirmUi.Decision d = waitingForUser(() -> askInTurn(pending));
         synchronized (this) { return applyUserDecision(tool, args, pending, d); }
+    }
+
+    /** 排队问用户（持询问锁）。回合已被停止——线程带着中断标志进来，或排队中被中断——时拿不到锁，
+     *  直接按拒绝返回，不再弹卡 */
+    private ConfirmUi.Decision askInTurn(PendingAsk pending) {
+        try { askLock.lockInterruptibly(); }
+        catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return ConfirmUi.Decision.REJECT; }
+        try {
+            String prompt = "! 高危操作 " + pending.detail;
+            ConfirmUi.Decision d = askUserOrBubble(pending.explanation, prompt);
+            return d != null ? d : ui.askDetailed(pending.explanation, prompt);
+        } finally { askLock.unlock(); }
     }
 
     /** 裁决（持锁调用）：返回 Boolean.TRUE / FALSE（已判定）或 PendingAsk（需要问用户） */

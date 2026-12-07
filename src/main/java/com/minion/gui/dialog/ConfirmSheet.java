@@ -44,7 +44,13 @@ public class ConfirmSheet {
 
     private static StackPane host;
     private static boolean showing;
-    private static final Queue<Runnable> pending = new ArrayDeque<Runnable>();
+    /** 排队中的确认卡；按回调认领，等待方离开时可以撤回（W13） */
+    private static final class Pending {
+        final Consumer<ConfirmUi.Decision> callback;
+        final Runnable display;
+        Pending(Consumer<ConfirmUi.Decision> callback, Runnable display) { this.callback = callback; this.display = display; }
+    }
+    private static final Queue<Pending> pending = new ArrayDeque<Pending>();
     private static VBox currentCard;
     private static Region currentScrim;
     private static Consumer<ConfirmUi.Decision> currentCallback;
@@ -54,47 +60,63 @@ public class ConfirmSheet {
     /** MainWindow 注册右侧面板栈（遮罩与卡片的挂载点） */
     public static void setHost(StackPane h) { host = h; }
 
+    /** 卡片有没有地方挂（主窗口还没注册、或纯测试环境）：没有就不能把后台的确认请求交给用户 */
+    public static boolean ready() { return host != null; }
+
     private static Consumer<Boolean> visibilityListener;
 
     /** 注册弹窗可见性回调：true=显示，false=完全关闭（淡出完成）；MainWindow 用于挂起/恢复运行状态指示器 */
     public static void setVisibilityListener(Consumer<Boolean> listener) { visibilityListener = listener; }
 
-    public static void show(String message, Consumer<ConfirmUi.Decision> callback) {
+    public static void show(String message, Consumer<ConfirmUi.Decision> callback) { show(null, message, callback); }
+
+    /** W13：带来源标记的纯文本卡（后台子 Agent / 团队成员的权限冒泡）；source 为 null 时与普通卡片一致 */
+    public static void show(String source, String message, Consumer<ConfirmUi.Decision> callback) {
         if (host == null) {
             System.err.println("[minion] ConfirmSheet host 未注册，确认请求自动拒绝");
             callback.accept(ConfirmUi.Decision.REJECT);
             return;
         }
-        Runnable job = new Runnable() {
-            @Override public void run() { display(message, callback); }
-        };
+        Pending job = new Pending(callback, () -> display(source, message, callback));
         if (showing) { pending.add(job); return; }
-        job.run();
+        job.display.run();
     }
 
     /** §10.3 结构化富卡片：来源/风险/diff/可编辑规则建议 + 「允许并写规则」取编辑文本 */
     public static void show(final com.minion.core.tools.confirm.PermissionExplainer.Explanation ex,
             String message, final Consumer<ConfirmUi.Decision> callback,
             final java.util.function.Consumer<String> ruleCollector) {
+        show(null, ex, message, callback, ruleCollector);
+    }
+
+    /** W13：带来源标记的富卡片（后台子 Agent / 团队成员的权限冒泡）；source 为 null 时与普通卡片一致 */
+    public static void show(String source, final com.minion.core.tools.confirm.PermissionExplainer.Explanation ex,
+            String message, final Consumer<ConfirmUi.Decision> callback,
+            final java.util.function.Consumer<String> ruleCollector) {
         if (host == null) {
             callback.accept(ConfirmUi.Decision.REJECT);
             return;
         }
-        Runnable job = new Runnable() {
-            @Override public void run() { display(ex, message, callback, ruleCollector); }
-        };
+        Pending job = new Pending(callback, () -> display(source, ex, message, callback, ruleCollector));
         if (showing) { pending.add(job); return; }
-        job.run();
+        job.display.run();
     }
 
-    private static void display(final com.minion.core.tools.confirm.PermissionExplainer.Explanation ex,
+    /** W13：等待方已经离开（子 Agent 被取消 / 会话停止）：撤掉它的卡。还在排队的直接出队，正在展示的按拒绝收尾 */
+    public static void dismiss(Consumer<ConfirmUi.Decision> callback) {
+        if (callback == null) return;
+        pending.removeIf(job -> job.callback == callback);
+        if (currentCallback == callback) finish(ConfirmUi.Decision.REJECT);
+    }
+
+    private static void display(final String source, final com.minion.core.tools.confirm.PermissionExplainer.Explanation ex,
             String message, final Consumer<ConfirmUi.Decision> callback,
             final java.util.function.Consumer<String> ruleCollector) {
         showing = true;
         if (visibilityListener != null) visibilityListener.accept(true);
         final Region scrim = new Region();
         scrim.getStyleClass().add("sheet-scrim");
-        final VBox card = buildRichCard(ex, message, ruleCollector);
+        final VBox card = buildRichCard(source, ex, message, ruleCollector);
         StackPane.setAlignment(card, Pos.BOTTOM_CENTER);
         StackPane.setMargin(card, new Insets(0, 16, 24, 16));
         card.maxWidthProperty().bind(Bindings.min(640, host.widthProperty().subtract(32)));
@@ -107,8 +129,8 @@ public class ConfirmSheet {
         card.requestFocus();
     }
 
-    /** §10.3 富卡片：判定来源行 | 风险行 | Write/Edit 对照 | 可编辑规则建议 | 四键 */
-    private static VBox buildRichCard(
+    /** §10.3 富卡片：来源行 | 风险行 | Write/Edit 对照 | 可编辑规则建议 | 四键 */
+    private static VBox buildRichCard(String source,
             final com.minion.core.tools.confirm.PermissionExplainer.Explanation ex,
             String message, final java.util.function.Consumer<String> ruleCollector) {
         VBox card = new VBox();
@@ -123,16 +145,17 @@ public class ConfirmSheet {
         body.setWrapText(true);
         body.getStyleClass().add("sheet-message");
 
-        Label source = new Label("[判定来源] " + ex.decisionSource);
-        source.setWrapText(true);
-        source.getStyleClass().add("sheet-meta");
+        Label decisionSource = new Label("[判定来源] " + ex.decisionSource);
+        decisionSource.setWrapText(true);
+        decisionSource.getStyleClass().add("sheet-meta");
         Label risk = new Label("[风险] " + ex.riskLevel + " — " + ex.riskDetail);
         risk.setWrapText(true);
         risk.getStyleClass().add("sheet-meta");
 
         VBox content = new VBox(6);
         content.setPadding(new Insets(8, 14, 8, 14));
-        content.getChildren().addAll(body, source, risk);
+        if (source != null) content.getChildren().add(sourceLine(source));
+        content.getChildren().addAll(body, decisionSource, risk);
 
         // Write/Edit 对照（数据展示；路径 + 统一差异，新旧都有时一眼看出改了哪几行）
         if (ex.diffNew != null || ex.diffOld != null) {
@@ -253,7 +276,7 @@ public class ConfirmSheet {
         }
     }
 
-    private static void display(String message, final Consumer<ConfirmUi.Decision> callback) {
+    private static void display(String source, String message, final Consumer<ConfirmUi.Decision> callback) {
         showing = true;
         if (visibilityListener != null) visibilityListener.accept(true);
 
@@ -271,7 +294,7 @@ public class ConfirmSheet {
             scrimIn.play();
         }
 
-        final VBox card = buildCard(message);
+        final VBox card = buildCard(source, message);
         StackPane.setAlignment(card, Pos.BOTTOM_CENTER);
         StackPane.setMargin(card, new Insets(0, 16, 24, 16)); // 距底 24px ≈ 1 行（行高单位同输入框 6*24）
         // 宽度随右侧面板收缩（分栏拖窄时不越过分隔线），上限 640
@@ -301,8 +324,8 @@ public class ConfirmSheet {
         });
     }
 
-    /** 卡片：顶部琥珀危险饰条 | 消息 | 按钮行（压缩为两行，去掉标题行与快捷键提示行） */
-    private static VBox buildCard(String message) {
+    /** 卡片：顶部琥珀危险饰条 | 消息 | 按钮行（压缩为两行，去掉标题行与快捷键提示行）；source 非 null 时消息上方多一行来源 */
+    private static VBox buildCard(String source, String message) {
         VBox card = new VBox();
         card.getStyleClass().add("sheet-card");
         card.setPrefWidth(560);
@@ -336,9 +359,18 @@ public class ConfirmSheet {
 
         VBox content = new VBox(6);
         content.setPadding(new Insets(8, 14, 8, 14));
+        if (source != null) content.getChildren().add(sourceLine(source));
         content.getChildren().addAll(body, buttons);
         card.getChildren().addAll(accent, content);
         return card;
+    }
+
+    /** W13 来源行：后台子 Agent / 团队成员的请求要让用户一眼看出不是主 Agent 发的，同意前先核对它要做什么 */
+    static Label sourceLine(String source) {
+        Label origin = new Label("[来源] " + source + "（后台任务在等你决定；同意前请核对它要做的操作）");
+        origin.setWrapText(true);
+        origin.getStyleClass().add("sheet-source");
+        return origin;
     }
 
     /** 收尾：移除拦截 → 120ms 淡出 → 卸载节点 → 回调结果 → 出队展示下一个 */
@@ -359,8 +391,8 @@ public class ConfirmSheet {
                 showing = false;
                 if (visibilityListener != null) visibilityListener.accept(false);
                 callback.accept(d);
-                Runnable next = pending.poll();
-                if (next != null) next.run();
+                Pending next = pending.poll();
+                if (next != null) next.display.run();
             }
         };
         if (Motion.reduced()) { complete.run(); return; }
