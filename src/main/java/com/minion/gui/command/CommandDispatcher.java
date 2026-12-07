@@ -55,6 +55,14 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /mcp：MCP 服务器清单与状态（装配方从 McpManager 取；null=未接线）。2026-12-07 W4 以前调的是全库不存在的 "MCP" 工具 */
+    private volatile java.util.function.Supplier<String> mcpStatus = () -> null;
+
+    public CommandDispatcher mcpStatus(java.util.function.Supplier<String> supplier) {
+        this.mcpStatus = supplier;
+        return this;
+    }
+
     /** /queue add 的优先发送通道（§2.3 now 含中断在途）；未接线时走普通入队 */
     public interface QueuePriority {
         void apply(SessionHandle h, String text, String priority);
@@ -197,10 +205,10 @@ public class CommandDispatcher {
             return com.minion.core.agent.TaskBoardModel.render(
                     com.minion.core.agent.TaskBoardModel.snapshot(h.loop.session(), jobs));
         }
-        if ("/plugin".equals(cmd) || "/插件".equals(cmd) || "/reload-plugins".equals(cmd)) {
-            // §7.2 /plugin 系（/reload-plugins 等价 /plugin reload）
-            String[] effective = "/reload-plugins".equals(cmd)
-                    ? new String[]{"/plugin", "reload"} : parts;
+        if ("/plugin".equals(cmd) || "/插件".equals(cmd) || "/plugins".equals(cmd) || "/reload-plugins".equals(cmd)) {
+            // §7.2 /plugin 系（/plugins 等价 /plugin list，/reload-plugins 等价 /plugin reload）
+            String[] effective = "/plugins".equals(cmd) ? new String[]{"/plugin", "list"}
+                    : "/reload-plugins".equals(cmd) ? new String[]{"/plugin", "reload"} : parts;
             String result = plugin.apply(effective);
             return result == null ? "插件管理未接线" : result;
         }
@@ -228,9 +236,7 @@ public class CommandDispatcher {
         if ("/branch".equals(cmd) || "/fork".equals(cmd) || "/分叉".equals(cmd)) return branchText();
         if ("/btw".equals(cmd) || "/旁支".equals(cmd)) return btwText(parts);
         if ("/insights".equals(cmd) || "/洞察".equals(cmd)) return "Insights 属 prompt 命令（分析历史会话）；请直接发送分析请求";
-        if ("/plugin".equals(cmd) || "/plugins".equals(cmd) || "/reload-plugins".equals(cmd))
-            return "插件管理：请使用 GUI 设置窗口；本版本无 CLI 插件命令（§7.2 Plugins 随后端切片）";
-        if ("/mcp".equals(cmd)) return dispatchLocalTool(h, "MCP", simpleAction(parts, "list"));
+        if ("/mcp".equals(cmd)) return mcpStatusText(parts);
         if ("/security-review".equals(cmd) || "/安全审查".equals(cmd)) return armMode(h, ExecutionMode.REVIEW);
         if ("/commit".equals(cmd) || "/提交".equals(cmd)) return commitText(parts);
         if ("/statusline".equals(cmd)) return "StatusLine：随第 10 章 UI 切片实现";
@@ -479,6 +485,8 @@ public class CommandDispatcher {
                 + "/memory [status|read]  查看项目长期记忆\n"
                 + "/permissions [模式]  查看或切换全局权限策略（落盘）\n"
                 + "/secrets         列出已配置密钥名称\n"
+                + "/mcp [list]      查看 MCP 服务器与连接状态\n"
+                + "/plugin [list|health|install|enable|disable|market ...]  插件管理（/plugins 同 /plugin list）\n"
                 + "/capabilities    显示本机 Agent 能力与使用入口\n"
                 + "/tokens          显示 token 用量统计";
     }
@@ -618,6 +626,14 @@ public class CommandDispatcher {
             ToolResult result = tool.execute(args);
             return (result.ok ? "" : "失败: ") + result.output;
         } catch (Exception e) { return name + " 执行异常: " + e.getMessage(); }
+    }
+
+    /** /mcp [list]：MCP 服务器清单与状态（数据来自装配方接进来的 McpManager）；其它子命令给出用法 */
+    private String mcpStatusText(String[] parts) {
+        if (parts.length > 1 && !"list".equalsIgnoreCase(parts[1]))
+            return "用法: /mcp [list]（列出 MCP 服务器与连接状态；增删改在设置窗口的「MCP」页）";
+        String text = mcpStatus.get();
+        return text == null ? "MCP 状态未接线（本会话没有装配 MCP 管理器）" : text;
     }
 
     private String dispatchQueue(SessionHandle h, String[] parts) {

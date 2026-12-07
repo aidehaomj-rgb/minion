@@ -60,6 +60,16 @@ public final class SecretStore {
 
     public SecretStore(Path jarDir) { this(jarDir, true, null); }
 
+    /** 按 (jarDir, 模式) 缓存的共享实例：tools.json / mcp.json 的凭据与 Secrets 工具读写同一个密钥库 */
+    private static final java.util.concurrent.ConcurrentMap<String, SecretStore> SHARED =
+            new java.util.concurrent.ConcurrentHashMap<String, SecretStore>();
+
+    /** 同一 jarDir、同一模式共用一个实例（主密钥与主密码状态只加载一次）。要注入 Dpapi 的测试请用构造函数 */
+    public static SecretStore shared(Path jarDir, boolean v2) {
+        final Path dir = jarDir.toAbsolutePath().normalize();
+        return SHARED.computeIfAbsent(dir.toString() + "|" + v2, key -> new SecretStore(dir, v2, null));
+    }
+
     public SecretStore(Path jarDir, boolean v2, Dpapi dpapi) {
         this.file = jarDir.resolve(".minion").resolve("secrets.json");
         this.keyFile = jarDir.resolve(".minion").resolve("master.key");

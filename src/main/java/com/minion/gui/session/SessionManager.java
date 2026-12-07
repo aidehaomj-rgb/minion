@@ -217,8 +217,9 @@ public class SessionManager {
         this.mcp = mcp;
         DiagnosticLog.initialize(jarDir);
         DiagnosticLog.info("startup", "SessionManager 初始化，jarDir=" + jarDir);
-        // §4.6 SecretStore v2（secret.store.v2 默认 true）：随机主密钥 + DPAPI/GCM；false 应急回退旧实现
-        this.secretStore = new SecretStore(jarDir, config.secretStoreV2(), null);
+        // §4.6 SecretStore v2（secret.store.v2 默认 true）：随机主密钥 + DPAPI/GCM；false 应急回退旧实现。
+        // 与 Main 里 tools.json / mcp.json 凭据收口用的是同一个实例（2026-12-07 W4）
+        this.secretStore = SecretStore.shared(jarDir, config.secretStoreV2());
         this.featureFlags = new com.minion.core.config.FeatureFlags(config);
         // 模型客户端在各处新建（主会话 / 子 Agent / 团队成员），出厂值在这里按配置统一设置；无界面模式在 HeadlessRunner 同样设置
         com.minion.core.llm.DeepSeekClient.setQwenParallelToolCallsDefault(config.qwenParallelToolCalls());
@@ -232,6 +233,7 @@ public class SessionManager {
                 .styleSetter((h, name) -> config.set("output.style", name))
                 .themeSetter(id -> config.set("ui.theme", id))
                 .mcpPrompt(this::dispatchMcpPrompt)
+                .mcpStatus(this::mcpStatusText)
                 .queuePriority((h, text, priority) -> sendPrioritized(h, text, priority))
                 // 输入舱按钮 2026-11-28 起改为命令驱动：/model、/auto、/full、/default 在这里落到真正的会话级开关
                 .sessionControls(new CommandDispatcher.SessionControls() {
@@ -370,6 +372,12 @@ public class SessionManager {
     public ModelManager models() { return models; }
     /** MCP 管理器（设置窗 MCP 页/启用开关共用；Main 装配后非 null） */
     public McpManager mcpManager() { return mcp; }
+
+    /** /mcp：各服务器的端点、连接状态、工具数与失败原因（2026-12-07 W4；以前这条命令调的是不存在的 "MCP" 工具） */
+    String mcpStatusText() {
+        return mcp == null ? "MCP 未装配（本次运行没有接 MCP 管理器）"
+                : com.minion.core.mcp.McpStatusReport.render(mcp.servers());
+    }
 
     /** 可插拔工具管理器（设置窗「工具」页共用；Main 装配后非 null） */
     public ToolPluginManager plugins() { return plugins; }
@@ -1471,6 +1479,21 @@ public class SessionManager {
         check(out, "密钥存储", () -> java.nio.file.Files
                 .isRegularFile(jarDir.resolve(".minion").resolve("master.key"))
                 ? "v2 master.key 存在" : "未初始化（首次 set 时生成）");
+        check(out, "凭据引用", () -> {
+            // 2026-12-07 W4：tools.json / mcp.json 里的 secret: 引用解不开时，对应密码在内存里是空的，连接会失败
+            if (!config.credentialsProtect())
+                return "已关闭（credentials.protect=false）：凭据明文保存在 tools.json / mcp.json";
+            java.util.List<String> problems = new java.util.ArrayList<String>();
+            if (plugins != null) {
+                String warning = plugins.store().credentialWarning();
+                if (warning != null) problems.add("tools.json：" + warning);
+            }
+            if (mcp != null) {
+                String warning = mcp.credentialWarning();
+                if (warning != null) problems.add("mcp.json：" + warning);
+            }
+            return problems.isEmpty() ? "无解不开的凭据" : "[警告] " + String.join("；", problems);
+        });
         check(out, "未知配置键", () -> {
             java.util.Set<String> unknown = new java.util.LinkedHashSet<String>();
             for (String key : config.keysWithPrefix(""))

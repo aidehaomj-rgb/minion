@@ -92,7 +92,13 @@ public class Main {
 
         // MCP 服务器管理（mcp.json；惰性连接，退出钩子关停子进程）
         // §10.9：stdio 启动命令经持续信任闸门（jarDir 根——用户作用域配置随配置本身保存信任）
-        McpManager mcpManager = new McpManager(McpStore.load(jarDir));
+        // 2026-12-07 W4：mcp.json / tools.json 里的凭据收口进 SecretStore（与下面 SessionManager 里的密钥库是同一个实例）。
+        // 诊断日志先于配置读入初始化：迁移、密钥库不可用这些告警发生在 SessionManager 构造之前，晚初始化会丢
+        com.minion.core.diagnostics.DiagnosticLog.initialize(jarDir);
+        final com.minion.core.security.SecretStore secretStore =
+                com.minion.core.security.SecretStore.shared(jarDir, config.secretStoreV2());
+        McpManager mcpManager = new McpManager(
+                McpStore.load(jarDir, secretStore, config.credentialsProtect()));
         final ConfirmUi mcpConfirmUi = new GuiConfirmUi();
         mcpManager.setTrustGate(new com.minion.core.security.TrustGate(
                 com.minion.core.security.ProjectTrustStore.load(jarDir),
@@ -110,7 +116,8 @@ public class Main {
 
         // 可插拔工具（tools.json）：浏览器懒启动 Chrome、数据库每次调用新建连接；
         // 四项默认不启用，启用状态由设置页「工具」页实时改，全局会话下一轮请求生效
-        final ToolPluginManager plugins = new ToolPluginManager(ToolStore.load(jarDir));
+        final ToolPluginManager plugins = new ToolPluginManager(
+                ToolStore.load(jarDir, secretStore, config.credentialsProtect()));
 
         ConfirmUi confirmUi = new GuiConfirmUi();
         SessionManager manager = new SessionManager(confirmUi, config, jarDir,

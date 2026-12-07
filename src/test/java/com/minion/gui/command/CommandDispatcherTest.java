@@ -23,6 +23,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -261,5 +262,42 @@ public class CommandDispatcherTest {
     @Test public void unknownCommand_returnsErrorText() {
         String r = dispatcher.dispatch(h, "/nosuchcmd");
         assertTrue(r.contains("未知命令"));
+    }
+
+    // ==================== 2026-12-07 W4-3：死命令分支 ====================
+
+    /** 以前 /plugins 落在一段永远到不了的死分支后面，回的是“本版本无 CLI 插件命令”的过时提示 */
+    @Test public void pluginsIsAnAliasOfPluginList() {
+        final List<String[]> seen = new ArrayList<String[]>();
+        dispatcher.plugin(parts -> { seen.add(parts); return "插件：浏览器操作"; });
+        assertEquals("插件：浏览器操作", dispatcher.dispatch(h, "/plugins"));
+        assertEquals(1, seen.size());
+        assertEquals("/plugin", seen.get(0)[0]);
+        assertEquals("list", seen.get(0)[1]);
+        assertEquals(2, seen.get(0).length);
+        // 带参数的 /plugin 原样交给处理器
+        dispatcher.dispatch(h, "/plugin health");
+        assertEquals("health", seen.get(1)[1]);
+    }
+
+    /** 以前 /mcp 去调全库不存在的 "MCP" 工具，回“MCP 功能尚未注册” */
+    @Test public void mcpListsServersFromTheManager() {
+        final String report = "MCP 服务器（1 个）：\n  fs  stdio node.exe  已连接  工具 3";
+        dispatcher.mcpStatus(() -> report);
+        assertEquals(report, dispatcher.dispatch(h, "/mcp"));
+        assertEquals("/mcp list 与 /mcp 相同", report, dispatcher.dispatch(h, "/mcp list"));
+        assertTrue(dispatcher.dispatch(h, "/mcp bogus").startsWith("用法: /mcp"));
+    }
+
+    @Test public void mcpWithoutAManagerSaysSoInsteadOfPokingATool() {
+        String r = dispatcher.dispatch(h, "/mcp");
+        assertTrue(r, r.contains("MCP 状态未接线"));
+        assertFalse(r, r.contains("尚未注册"));
+    }
+
+    @Test public void helpListsMcpAndPluginSoThePaletteGetsThem() {
+        List<String> names = new ArrayList<String>();
+        for (String[] entry : CommandDispatcher.helpCatalog()) names.add(entry[0]);
+        assertTrue(names.toString(), names.contains("/mcp") && names.contains("/plugin"));
     }
 }

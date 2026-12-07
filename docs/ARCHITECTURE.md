@@ -265,6 +265,20 @@ com.minion
 - **`SkillAdminTool`**：`update` 只换 `name` 与 `description`（没传 `description` 沿用原来的），其余 frontmatter 键（`when_to_use`、`paths`、`context`、`allowed-tools`、`argument-hint`、`arguments`、`model`、`version`、`agent`、`disable-model-invocation`，连同注释和未知键）逐字保留；以前整个 frontmatter 被重写成只剩 `name` 和 `description`。`create` / `capture` / `import` / `rollback` / `enable` / `disable` 成功后回调装配方，`SessionManager` 用它清空间级技能快照缓存（`skillCache`，已换成并发容器）——此前新建会话还会拿到改动前的缓存。改动仍然在新建会话时生效，已开着的会话不变。
 - **后台线程不写 `session.messages`**：`Session.controlNoticeSink` 由 `AgentLoop` 构造时绑到它的 `pendingControlNotices`（线程安全队列），循环关闭时解绑；后台工具一律 `session.postControlNotice(...)`，只入队。`AgentLoop` 在轮边界排空（工具结果全部落完、下一轮请求前；循环空闲时入队的等下一轮开始）。`MonitorTool` 以前由监听线程直接 `session.messages.add`：遍历历史的线程会抛 `ConcurrentModificationException`，还可能把消息插进 `assistant(tool_calls)` 与 `tool` 结果之间（OpenAI 兼容网关 400）。`ControlNoticeBoundaryTest` 钉住这两点。
 
+### W4 回退选择器、工具页、死命令与凭据收口
+
+- **回退选择器**（`RewindSelector`）：回退点行的解析只有一份（`parseRewindEntries`），初始化与回退后的刷新共用。以前刷新时另写了一套“`e` 开头才算”的过滤，而 `eventId` 是随机 UUID，只有约 1/16 以 `e` 开头——回退一次后约 94% 的回退点从界面消失。回退本身挪到后台线程（`minion-rewind`，daemon）：要恢复的文件多时不再卡住 FX 线程；期间「回退」「关闭」禁用，关窗请求被拦下（恢复做到一半退出，代码会和对话对不上）；结果与刷新后的列表经 `Platform.runLater` 回 FX 线程。选择器对主窗口 `WINDOW_MODAL`（开着时不能发新一轮）。窗口只装配不显示的入口是 `RewindSelector.build`，单测走它。
+- **设置窗「工具」页**（`ToolsPane`）：每行的配置入口按插件 id 显式区分（`configEntry`）——数据库 → 数据源管理，ssh → 连接管理，`browser` → 浏览器配置，`computerUse` → 只读说明（`ComputerUseInfoDialog`：当前生效的截图上限、点击间隔、剪贴板恢复延迟、动作上限、多显示器，以及“改 `tools.json` 的 `computerUse` 段、重启生效”和安全提示），不认识的插件不给配置入口。以前除数据库和 ssh 外的行全走 else 打开浏览器配置框。弹窗入口收成一个 `Dialogs` 接口，单测传记录器、不开真窗口。
+- **斜杠命令**：`/plugins` 并进 `/plugin` 分支，等价 `/plugin list`（以前落在一段永远到不了的死分支后面，回“本版本无 CLI 插件命令”的过时提示）；`/mcp [list]` 经 `CommandDispatcher.mcpStatus` 取 `McpStatusReport.render(mcp.servers())`——每个服务器一行：名称、传输与端点、连接状态、工具数（含因重名跳过的数量）、未启用标记、失败原因（以前去调全库不存在的 `"MCP"` 工具，回“MCP 功能尚未注册”）。清单不回显启动参数、env、headers（里面常带令牌）：stdio 只给程序名，地址去掉查询串与用户信息，路径里超过 24 个字符的段打码。两条命令都进了 `/help` 与 Ctrl+K 面板。
+- **凭据不再明文落盘**（`SecretRef` + `CredentialProtector`，接到 `ToolStore` 与 `McpStore` 上）：
+  - 范围：`tools.json` 里三种数据库的数据源密码、ssh 连接的密码与私钥口令；`mcp.json` 里 `Authorization` 头和名字含 `token / secret / key / password` 的 headers / env（不分大小写，`SecretRef.isSecretKey`）。其它字段原样留在文件里。
+  - 形态：磁盘上写 `secret:<密钥名>`，值在 `.minion/secrets.json`（`SecretStore`，主密钥由 DPAPI 按当前 Windows 用户保护）；**内存对象里始终是明文**，连接、弹窗、脱敏这些读取方都没改。密钥名是 `cred.tools.<段>.<条目名片段>-<哈希>.<字段>` / `cred.mcp.<服务器>.h|e.<键>`，由条目名决定：改名即换名，旧名下的条目在文件写成功后回收（`retain`，只在本存储的前缀下、且文件里确实有引用时才动）。
+  - 迁移：启动读入时，文件里还是旧明文的格先转存密钥库，再把文件上那一格改成引用并原子写回（`.tmp` + move）。之后每次保存，内存里的明文转存密钥库后只落引用。解不开的引用（密钥库条目丢了）在内存里是空串，落盘时占位原样保留——密钥库恢复后还能解开，用户重新填写则写回同一个密钥名下。
+  - 回退：密钥库不可用（DPAPI 不可用又没设主密码）时读写自动退回明文，不丢配置；配置键 `credentials.protect=false` 关掉整套收口（回旧行为），此时读到的引用会被还原成明文写回文件。没接密钥库的单参 `ToolStore.load / McpStore.load` 仍是明文。
+  - 装配：`SecretStore.shared(jarDir, v2)` 按 jar 目录共用一个实例，`Main` / `HeadlessRunner` / `SessionManager` 里的密钥库是同一个。`DiagnosticLog` 在 `Main` 里提前到配置读入之前初始化，迁移与回退的告警不再丢。
+  - 可见性：`/doctor` 多了「凭据引用」一行——解不开的引用（点名 `tools.json` / `mcp.json` 与条数）、密钥库退回明文的原因、或回退开关关着的状态。`Secrets` 工具不列 `cred.` 条目、也拒绝经它改删（改了会被下一次保存覆盖，删了会让对应密码变空）。
+  - 升级影响：首次启动会把现有明文就地迁移。`.minion/master.key` 与 `secrets.json` 绑定当前 Windows 用户与电脑——把整个安装目录拷到别的机器或别的用户名下，凭据解不开，要重新填写（`Import-Old-Settings.ps1` 为此补上 `master.key` 的拷贝）。要把 `tools.json` 连同密码分发到多台机器时，先设 `credentials.protect=false`。MCP stdio 的启动参数、`model.json` 的 apiKey 不在本次范围内，仍是明文。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

@@ -11,12 +11,17 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 可插拔工具配置：jarDir/tools.json 单文件（仿 McpStore）。
  * 文件不存在 → 生成默认（全部工具不启用）；损坏 → 备份 .bak 后重建；写入用 .tmp + move 原子覆盖。
+ *
+ * <p>2026-12-07 W4：数据库密码、SSH 密码与私钥口令不再明文落盘。文件里写 {@code secret:<密钥名>}，
+ * 值在 SecretStore 里；内存对象里仍是明文。旧版本的明文文件读入时自动迁移并写回；没接密钥库
+ * （{@link #load(Path)}）或密钥库不可用时保持明文，行为与此前一致。
  */
 public class ToolStore {
 
@@ -35,29 +40,61 @@ public class ToolStore {
     private final Path file;
     private final Root root;
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
+    private final com.minion.core.security.CredentialProtector credentials;
 
-    private ToolStore(Path file, Root root) {
+    /** 敏感格：三种数据库的数据源密码、ssh 连接的密码与私钥口令。密钥名 = 段名 + 条目名 + 字段 */
+    private static final com.minion.core.security.CredentialProtector.Slots CREDENTIAL_SLOTS =
+            new com.minion.core.security.CredentialProtector.Slots() {
+                @Override public List<com.minion.core.security.CredentialProtector.Slot> of(
+                        com.google.gson.JsonElement tree) {
+                    return credentialSlots(tree);
+                }
+            };
+
+    private ToolStore(Path file, Root root, com.minion.core.security.CredentialProtector credentials) {
         this.file = file;
         this.root = root;
+        this.credentials = credentials;
     }
 
-    /** jar 同目录 tools.json；缺失生成默认；损坏备份 .bak 后重建 */
+    /** jar 同目录 tools.json；缺失生成默认；损坏备份 .bak 后重建。不接密钥库：凭据按明文读写 */
     public static ToolStore load(Path jarDir) {
+        return load(jarDir, null, true);
+    }
+
+    /**
+     * 同上，并接入凭据密钥库：secrets 为 null 或 protect 为 false（回退开关 credentials.protect）时凭据保持明文；
+     * 否则文件里只存 secret: 引用，旧明文读入时自动迁移并写回。
+     */
+    public static ToolStore load(Path jarDir, com.minion.core.security.SecretStore secrets, boolean protect) {
         Path file = jarDir.resolve(FILE_NAME);
-        Root loaded = null;
+        com.minion.core.security.CredentialProtector protector = new com.minion.core.security.CredentialProtector(
+                secrets, protect, com.minion.core.security.SecretRef.MANAGED_PREFIX + "tools");
+        Root root = null;
+        boolean write = false;
         if (Files.exists(file)) {
             try {
                 String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-                loaded = new Gson().fromJson(json, Root.class);
+                com.google.gson.JsonElement onDisk = com.google.gson.JsonParser.parseString(json);
+                if (!onDisk.isJsonObject()) throw new IllegalStateException("顶层不是 JSON 对象");
+                com.google.gson.JsonElement inMemory = onDisk.deepCopy();
+                // 旧明文转存密钥库；成功转存的格要写回成引用
+                write = protector.load(onDisk, inMemory, CREDENTIAL_SLOTS);
+                root = new Gson().fromJson(inMemory, Root.class);
             } catch (Exception e) {
                 System.err.println("[minion] tools.json 解析失败: " + e.getMessage());
+                root = null;
+                write = false;
             }
-            if (loaded == null) backupCorrupt(file);
+            if (root == null) backupCorrupt(file);
         }
-        Root root = loaded == null ? new Root() : loaded;
-        ToolStore store = new ToolStore(file, root);
+        if (root == null) {
+            root = new Root();      // 缺失/损坏：默认值
+            write = true;
+        }
+        ToolStore store = new ToolStore(file, root, protector);
         store.normalize();
-        if (loaded == null) store.save();   // 缺失/损坏：立即落一份默认值
+        if (write) store.save();
         return store;
     }
 
@@ -110,18 +147,70 @@ public class ToolStore {
         }
     }
 
+    /** 给 /doctor 看的凭据状态：有解不开的引用或密钥库退回了明文时是一句警告，否则 null */
+    public String credentialWarning() { return credentials.warning(); }
+
     public void save() {
         Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
         try {
             if (file.getParent() != null) Files.createDirectories(file.getParent());
-            Files.write(tmp, gson.toJson(root).getBytes(StandardCharsets.UTF_8));
+            // 落盘的树里凭据换成 secret: 引用（内存对象不动）；没开收口或密钥库不可用时就是明文树
+            com.google.gson.JsonElement tree = credentials.forDisk(gson.toJsonTree(root), CREDENTIAL_SLOTS);
+            Files.write(tmp, gson.toJson(tree).getBytes(StandardCharsets.UTF_8));
             Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            credentials.retain(tree, CREDENTIAL_SLOTS);   // 写成功后再回收没人引用的密钥条目
         } catch (IOException e) {
             try {
                 Files.deleteIfExists(tmp);
             } catch (IOException ignored) { }
             System.err.println("[minion] 写入 tools.json 失败: " + e.getMessage());
         }
+    }
+
+    /** 配置树里的全部敏感格。顺序只由结构决定，磁盘树与它的副本遍历出来一一对应 */
+    static List<com.minion.core.security.CredentialProtector.Slot> credentialSlots(
+            com.google.gson.JsonElement tree) {
+        List<com.minion.core.security.CredentialProtector.Slot> slots =
+                new ArrayList<com.minion.core.security.CredentialProtector.Slot>();
+        if (tree == null || !tree.isJsonObject()) return slots;
+        com.google.gson.JsonObject root = tree.getAsJsonObject();
+        String managed = com.minion.core.security.SecretRef.MANAGED_PREFIX;
+        for (String id : new String[]{"mysql", "postgresql", "oracle"})
+            for (com.google.gson.JsonElement e : array(member(root, id), "dataSources")) {
+                if (!e.isJsonObject()) continue;
+                com.google.gson.JsonObject source = e.getAsJsonObject();
+                slots.add(com.minion.core.security.CredentialProtector.Slot.of(source, "password",
+                        com.minion.core.security.SecretRef.name(managed + "tools", id,
+                                com.minion.core.security.SecretRef.slug(string(source, "name")), "password")));
+            }
+        for (com.google.gson.JsonElement e : array(member(root, "ssh"), "connections")) {
+            if (!e.isJsonObject()) continue;
+            com.google.gson.JsonObject connection = e.getAsJsonObject();
+            String base = managed + "tools.ssh";
+            String slug = com.minion.core.security.SecretRef.slug(string(connection, "name"));
+            slots.add(com.minion.core.security.CredentialProtector.Slot.of(connection, "password",
+                    com.minion.core.security.SecretRef.name(base, slug, "password")));
+            slots.add(com.minion.core.security.CredentialProtector.Slot.of(connection, "passphrase",
+                    com.minion.core.security.SecretRef.name(base, slug, "passphrase")));
+        }
+        return slots;
+    }
+
+    private static com.google.gson.JsonObject member(com.google.gson.JsonObject parent, String key) {
+        return parent != null && parent.has(key) && parent.get(key).isJsonObject()
+                ? parent.getAsJsonObject(key) : null;
+    }
+
+    /** parent.key 这个数组；缺失或不是数组按空处理 */
+    private static List<com.google.gson.JsonElement> array(com.google.gson.JsonObject parent, String key) {
+        List<com.google.gson.JsonElement> out = new ArrayList<com.google.gson.JsonElement>();
+        if (parent != null && parent.has(key) && parent.get(key).isJsonArray())
+            for (com.google.gson.JsonElement e : parent.getAsJsonArray(key)) out.add(e);
+        return out;
+    }
+
+    private static String string(com.google.gson.JsonObject parent, String key) {
+        return parent.has(key) && parent.get(key).isJsonPrimitive() ? parent.get(key).getAsString() : "";
     }
 
     private static void backupCorrupt(Path file) {

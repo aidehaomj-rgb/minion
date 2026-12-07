@@ -214,8 +214,10 @@ public final class HeadlessRunner {
                 com.minion.core.security.ProjectTrustStore sdkTrust = null;
                 if (!args.bare) {
                     sdkTrust = com.minion.core.security.ProjectTrustStore.load(jarDir);
-                    sdkMcp = new com.minion.core.mcp.McpManager(
-                            com.minion.core.mcp.McpStore.load(jarDir));
+                    // 2026-12-07 W4：mcp.json 里的凭据同样收口进 SecretStore（与 GUI 共用同一套文件与开关）
+                    sdkMcp = new com.minion.core.mcp.McpManager(com.minion.core.mcp.McpStore.load(jarDir,
+                            com.minion.core.security.SecretStore.shared(jarDir, config.secretStoreV2()),
+                            config.credentialsProtect()));
                     sdkMcp.setTrustGate(new com.minion.core.security.TrustGate(
                             sdkTrust, config.trustStoreEnabled(),
                             com.minion.core.security.TrustGate.DENY));   // headless 无 UI：未批准不连

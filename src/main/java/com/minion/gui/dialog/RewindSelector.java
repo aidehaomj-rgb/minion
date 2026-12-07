@@ -3,6 +3,7 @@ package com.minion.gui.dialog;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
 import com.minion.gui.theme.Theme;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
@@ -13,7 +14,9 @@ import javafx.scene.control.RadioButton;
 import javafx.scene.control.ToggleGroup;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
+import javafx.stage.Modality;
 import javafx.stage.Stage;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -21,25 +24,37 @@ import java.util.List;
  * 按 both/conversation/code/summarize 恢复；恢复前自动建「rewind 前」恢复点
  * （RewindService 语义），冲突不静默覆盖（结果文本回显）。FX 薄壳：数据与执行
  * 全部走 SessionManager.rewind*（唯一真源），本类只收集选择。
+ *
+ * <p>2026-12-07 W4：回退点行的解析只有一份（{@link #parseRewindEntries}），初始化与回退后的刷新共用——
+ * 以前刷新时另写了一套“e 开头才算”的过滤，而 eventId 是随机 UUID，只有约 1/16 以 e 开头，
+ * 回退一次后列表几乎清空。回退本身挪到后台线程（要恢复的文件多时不能卡住 FX 线程），
+ * 期间禁用「回退」与「关闭」防连点、防半途退出。
  */
 public final class RewindSelector {
 
     private RewindSelector() { }
 
+    /** 可回退点一行的形状：eventId（至少 16 位十六进制/横线）+ 至少两个空白 + 预览 */
+    private static final String ENTRY_PATTERN = "[0-9a-fA-F-]{16,}\\s{2,}.*";
+
     public static void show(Stage owner, SessionManager manager, SessionHandle handle) {
-        if (handle == null || handle.deleted || handle.session == null || handle.running) return;
+        Stage stage = build(owner, manager, handle);
+        if (stage != null) stage.show();
+    }
+
+    /** 装配选择器窗口（不显示；单测据此检查装配与回退流程）；会话不可回退（已删/未装载/运行中）时返回 null */
+    static Stage build(Stage owner, SessionManager manager, SessionHandle handle) {
+        if (handle == null || handle.deleted || handle.session == null || handle.running) return null;
         Stage stage = new Stage();
         stage.initOwner(owner);
+        // 对主窗口模态：选择器开着时不能再发新一轮（回退期间会话历史正在被改）
+        stage.initModality(Modality.WINDOW_MODAL);
         stage.setTitle("回退选择器 — " + (handle.title == null ? handle.id : handle.title));
 
-        List<String> entries=new java.util.ArrayList<String>();
-        String[] ids={null};
-        for(String line:manager.rewindListFor(handle.session).split("\\r?\\n")){
-            String trim=line.trim();
-            if(trim.matches("[0-9a-fA-F-]{16,}\\s{2,}.*")){entries.add(trim);}
-        }
+        List<String> entries = parseRewindEntries(manager.rewindListFor(handle.session));
         ListView<String> list=new ListView<String>(javafx.collections.FXCollections.observableArrayList(entries));
         list.setPrefHeight(260);
+        String[] ids={null};
         list.getSelectionModel().selectedItemProperty().addListener((o,a,b)->{
             if(b!=null)ids[0]=b.split("\\s+",2)[0];
         });
@@ -58,24 +73,21 @@ public final class RewindSelector {
         Button execute = new Button("回退");
         execute.getStyleClass().add("btn-approve");
         execute.setDefaultButton(true);
+        Button close = new Button("关闭");
+        close.getStyleClass().add("btn-ghost");
         execute.setOnAction(e -> {
             String refused = refusal(manager, handle);
             if (refused != null) { result.setText(refused); return; }
             String id=ids[0];
             if (id==null) { result.setText("先选择一个回退点"); return; }
             String selected=((RadioButton)modes.getSelectedToggle()).getUserData().toString();
-            String output = manager.rewindExecuteFor(handle.session, id, selected);
-            result.setText(output);
-            java.util.List<String> refreshed = new java.util.ArrayList<String>();
-            for (String line : manager.rewindListFor(handle.session).split("\n"))
-                if (line.trim().startsWith("e")) refreshed.add(line.trim());
-            list.getItems().setAll(refreshed);
-            list.getSelectionModel().clearSelection();
-            ids[0] = null;
+            rewind(manager, handle, id, selected, execute, close, list, result, new Runnable() {
+                @Override public void run() { ids[0] = null; }   // 选中项已随列表刷新清掉
+            });
         });
-        Button close = new Button("关闭");
-        close.getStyleClass().add("btn-ghost");
         close.setOnAction(e -> stage.close());
+        // 回退进行中不许关窗：磁盘恢复做到一半被退出，代码可能与对话对不上
+        stage.setOnCloseRequest(e -> { if (execute.isDisabled()) e.consume(); });
         HBox row = new HBox(8, execute, close);
         row.setAlignment(Pos.CENTER_LEFT);
 
@@ -90,7 +102,58 @@ public final class RewindSelector {
         Scene scene = new Scene(root, 560, 420);
         scene.getStylesheets().addAll(Theme.STYLESHEET, Theme.WORKBENCH);
         stage.setScene(scene);
-        stage.show();
+        return stage;
+    }
+
+    /**
+     * 从 {@code rewindListFor} 的文本里取出可回退点行。初始化与回退后的刷新都走这里
+     * （以前刷新时写死 {@code line.trim().startsWith("e")}，与加载时的正则是两套口径）。
+     */
+    static List<String> parseRewindEntries(String raw) {
+        List<String> entries = new ArrayList<String>();
+        if (raw == null) return entries;
+        for (String line : raw.split("\\r?\\n")) {
+            String trim = line.trim();
+            if (trim.matches(ENTRY_PATTERN)) entries.add(trim);
+        }
+        return entries;
+    }
+
+    /** 回退点行里的 eventId（第一个空白串之前的部分） */
+    static String eventIdOf(String entry) {
+        return entry == null ? null : entry.split("\\s+", 2)[0];
+    }
+
+    /**
+     * 执行一次回退：磁盘恢复放后台线程，期间「回退」「关闭」禁用；结果文本与刷新后的列表回 FX 线程写。
+     * 列表刷新与初始化用同一个解析，回退点的事件 ID 不以 e 开头也不会从界面消失。
+     *
+     * @param selectionCleared 列表刷新、选中项清掉之后在 FX 线程回调（调用方据此复位自己记的 eventId）
+     */
+    static void rewind(final SessionManager manager, final SessionHandle handle, final String eventId,
+                       final String mode, final Button execute, final Button close,
+                       final ListView<String> list, final Label result, final Runnable selectionCleared) {
+        execute.setDisable(true);
+        close.setDisable(true);
+        result.setText("正在回退…");
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                final String output = manager.rewindExecuteFor(handle.session, eventId, mode);
+                final List<String> refreshed = parseRewindEntries(manager.rewindListFor(handle.session));
+                Platform.runLater(new Runnable() {
+                    @Override public void run() {
+                        list.getItems().setAll(refreshed);
+                        list.getSelectionModel().clearSelection();
+                        if (selectionCleared != null) selectionCleared.run();
+                        execute.setDisable(false);
+                        close.setDisable(false);
+                        result.setText(output);
+                    }
+                });
+            }
+        }, "minion-rewind");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     /** 点“回退”前复核：选择器开着期间会话可能被删、切走或开始运行。返回不能执行的原因，可执行返回 null */

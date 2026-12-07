@@ -51,6 +51,9 @@ public class McpManager {
     /** 持久化服务器配置（设置页新建/编辑/删除后调用） */
     public void save() { store.save(); }
 
+    /** mcp.json 的凭据状态，供 /doctor 提示（有解不开的引用或密钥库退回明文时是一句警告，否则 null） */
+    public String credentialWarning() { return store.credentialWarning(); }
+
     public void addListener(Listener l) { if (l != null) listeners.add(l); }
 
     /** 注销监听（设置窗关闭时自注销，防反复开关累积面板引用） */

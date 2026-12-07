@@ -201,6 +201,13 @@ public class Config {
     public boolean secretStoreV2() { return Boolean.parseBoolean(get("secret.store.v2", "true")); }
 
     /**
+     * 2026-12-07 W4：tools.json（数据库密码、SSH 密码/口令）与 mcp.json（鉴权头、名字含 token/secret/key/password
+     * 的 headers/env）里的凭据是否收口进 SecretStore——磁盘上只存 secret: 引用，旧明文读入时自动迁移并写回。
+     * 默认 true；写 false 回退明文落盘（与此前一致）。密钥库不可用时两种设置都自动退回明文，不丢配置。重启生效。
+     */
+    public boolean credentialsProtect() { return Boolean.parseBoolean(get("credentials.protect", "true")); }
+
+    /**
      * v2.4 §4.8 SSH TOFU（默认 true，0.3 明示安全修复例外）：首次连接未知主机警告并询问
      * （确认后记录 known_hosts），指纹变化按中间人拒绝。false 回退旧 StrictHostKeyChecking=no。
      */

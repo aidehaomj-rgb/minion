@@ -78,7 +78,7 @@ public class ToolStoreTest {
         assertNotNull(prod);
         assertEquals("jdbc:mysql://h:3306/db", prod.url);
         assertEquals("u1", prod.user);
-        assertEquals("p@ss", prod.password);   // 密码明文往返
+        assertEquals("p@ss", prod.password);   // 不接密钥库（单参 load）时密码仍是明文往返；接了密钥库见 CredentialMigrationTest
         assertFalse(s2.dbConfig("oracle").enabled);
         assertTrue(s2.dbConfig("oracle").dataSources.isEmpty());
     }

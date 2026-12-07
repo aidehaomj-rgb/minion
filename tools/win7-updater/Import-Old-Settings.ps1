@@ -6,7 +6,9 @@ $target=(Resolve-Path -LiteralPath $target).Path.TrimEnd('\')
 if($old -eq $target){throw 'Source and destination must differ.'}
 if(-not (Test-Path -LiteralPath (Join-Path $old 'minion-0.1.0.jar'))){throw 'Old installation JAR not found.'}
 # Only copy user-owned configuration/history, never old JARs, runtimes or diagnostic caches.
-$names=@('model.json','workspace.json','config.properties','mcp.json','tools.json','session','skills','.minion\memory','.minion\secrets.json')
+# .minion\master.key must travel with .minion\secrets.json and with the secret: references inside tools.json / mcp.json:
+# without it the imported credentials cannot be decrypted, even on the same Windows user (2026-12-07).
+$names=@('model.json','workspace.json','config.properties','mcp.json','tools.json','session','skills','.minion\memory','.minion\master.key','.minion\secrets.json')
 foreach($name in $names){
     if((Test-Path -LiteralPath (Join-Path $old $name)) -and (Test-Path -LiteralPath (Join-Path $target $name))){
         throw ('Destination already exists; nothing copied: '+$name)

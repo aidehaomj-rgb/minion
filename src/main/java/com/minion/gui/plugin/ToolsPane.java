@@ -21,15 +21,37 @@ import java.util.List;
 
 /**
  * 设置窗「工具」页：每个可插拔工具一行 = 启用开关 + 显示名 + 状态文案 + 该工具专属配置入口。
- * 行数固定（浏览器 + 三个数据库 + ssh）、每行控件不同，故用 VBox 直接拼装而非 ListView。
+ * 行数固定（浏览器 + 三个数据库 + ssh + 计算机使用）、每行控件不同，故用 VBox 直接拼装而非 ListView。
  * 启用开关与数据源下拉改动即落 tools.json —— 生效由 ToolRegistry 的 gate 在下一轮 schemas() 判定
  * （拉模式），本页不需要通知任何会话。
  * 缺关键配置（浏览器无路径/数据库无数据源）时「启用」置灰（canEnable），先配置后启用。
+ *
+ * <p>2026-12-07 W4：每行的配置入口按插件 id 显式区分（{@link #configEntry}）。以前除数据库和 ssh 外的行
+ * 全走 else 打开浏览器配置框，点「计算机使用」的「配置」弹出来的是浏览器设置；不认识的插件也是。
  */
 public class ToolsPane {
 
+    /** 一行的配置区放什么 */
+    enum ConfigEntry { DATA_SOURCE_MANAGE, SSH_MANAGE, BROWSER_CONFIG, COMPUTER_USE_INFO, NONE }
+
+    /** 弹窗入口：正式版开真窗口；单测换成记录器，不弹窗也能断言点的是哪一个 */
+    interface Dialogs {
+        void browserConfig(Window owner, ToolPluginManager plugins);
+        void computerUseInfo(Window owner, com.minion.core.tools.computeruse.ComputerUseConfig config);
+    }
+
+    static final Dialogs REAL_DIALOGS = new Dialogs() {
+        @Override public void browserConfig(Window owner, ToolPluginManager plugins) {
+            BrowserConfigDialog.show(owner, plugins);
+        }
+        @Override public void computerUseInfo(Window owner, com.minion.core.tools.computeruse.ComputerUseConfig config) {
+            ComputerUseInfoDialog.show(owner, config);
+        }
+    };
+
     private final ToolPluginManager plugins;
     private final Window owner;
+    private final Dialogs dialogs;
     private final VBox root = new VBox(10);
     private final List<Row> rows = new ArrayList<Row>();
     /** refresh 期间抑制 ComboBox/CheckBox 的 onAction 回环 */
@@ -53,6 +75,11 @@ public class ToolsPane {
 
     /** 设置窗调用入口；plugins 为 null（未装配的异常路径）返回提示页 */
     public static Node build(ToolPluginManager plugins, Window owner) {
+        return build(plugins, owner, REAL_DIALOGS);
+    }
+
+    /** dialogs：弹窗入口（单测传记录器）；其余同上 */
+    static Node build(ToolPluginManager plugins, Window owner, Dialogs dialogs) {
         if (plugins == null) {
             VBox empty = new VBox(10);
             empty.setPadding(new Insets(10));
@@ -61,7 +88,7 @@ public class ToolsPane {
             empty.getChildren().add(tip);
             return empty;
         }
-        final ToolsPane pane = new ToolsPane(plugins, owner);
+        final ToolsPane pane = new ToolsPane(plugins, owner, dialogs);
         pane.layout();
         // 变更监听：刷新面板的唯一途径（含后台线程落盘如测试连接、数据源管理弹窗改动）。
         // 设置窗关闭后 root 脱离场景 → 自注销，防每次打开设置窗累积一个面板引用；
@@ -84,20 +111,38 @@ public class ToolsPane {
         return pane.root;
     }
 
-    private ToolsPane(ToolPluginManager plugins, Window owner) {
+    private ToolsPane(ToolPluginManager plugins, Window owner, Dialogs dialogs) {
         this.plugins = plugins;
         this.owner = owner;
+        this.dialogs = dialogs;
+    }
+
+    /** 一行的配置入口（纯决策）：按插件 id 显式区分。不认识的插件不给配置入口，更不能拿浏览器的配置框顶上 */
+    static ConfigEntry configEntry(ToolPlugin plugin, DbPlugin db) {
+        if (db != null) return ConfigEntry.DATA_SOURCE_MANAGE;
+        String id = plugin == null ? null : plugin.id();
+        if ("ssh".equals(id)) return ConfigEntry.SSH_MANAGE;
+        if ("browser".equals(id)) return ConfigEntry.BROWSER_CONFIG;
+        if ("computerUse".equals(id)) return ConfigEntry.COMPUTER_USE_INFO;
+        return ConfigEntry.NONE;
+    }
+
+    /** 「启用」置灰的原因（悬停提示）；null = 这一行没有前置配置 */
+    private static String cannotEnableTip(ConfigEntry entry) {
+        switch (entry) {
+            case DATA_SOURCE_MANAGE: return "需先在「数据源管理」新建数据源才能启用";
+            case SSH_MANAGE: return "需先在「连接管理」新建连接才能启用";
+            case BROWSER_CONFIG: return "需先在「配置」中填写浏览器路径才能启用";
+            default: return null;
+        }
     }
 
     private void layout() {
         root.setPadding(PluginUi.padding());
         for (ToolPlugin p : plugins.plugins()) {
             DbPlugin db = plugins.dbPlugin(p.id());
-            // 置灰原因（悬停提示）：数据库行需先有数据源；ssh 行需先有连接；浏览器行需先配路径
-            final String tip = db != null ? "需先在「数据源管理」新建数据源才能启用"
-                    : "ssh".equals(p.id()) ? "需先在「连接管理」新建连接才能启用"
-                    : "需先在「配置」中填写浏览器路径才能启用";
-            final Row row = new Row(p, tip);
+            final ConfigEntry entry = configEntry(p, db);
+            final Row row = new Row(p, cannotEnableTip(entry));
 
             Label name = new Label(p.displayName());
             name.setMinWidth(100);
@@ -112,7 +157,7 @@ public class ToolsPane {
             });
 
             HBox configArea = new HBox(8);
-            if (db != null) {
+            if (entry == ConfigEntry.DATA_SOURCE_MANAGE) {
                 row.db = db;
                 row.sources = new ComboBox<String>();
                 row.sources.setPrefWidth(180);
@@ -125,7 +170,7 @@ public class ToolsPane {
                 Button manage = ghost("数据源管理");
                 manage.setOnAction(e -> DataSourceDialog.show(owner, plugins, row.db));
                 configArea.getChildren().addAll(row.sources, manage);
-            } else if ("ssh".equals(p.id())) {
+            } else if (entry == ConfigEntry.SSH_MANAGE) {
                 row.ssh = (SshPlugin) p;
                 row.sources = new ComboBox<String>();
                 row.sources.setPrefWidth(180);
@@ -138,11 +183,17 @@ public class ToolsPane {
                 Button manage = ghost("连接管理");
                 manage.setOnAction(e -> SshConnectionsDialog.show(owner, plugins, row.ssh));
                 configArea.getChildren().addAll(row.sources, manage);
-            } else {
+            } else if (entry == ConfigEntry.BROWSER_CONFIG) {
                 Button cfg = ghost("配置");
-                cfg.setOnAction(e -> BrowserConfigDialog.show(owner, plugins));
+                cfg.setOnAction(e -> dialogs.browserConfig(owner, plugins));
                 configArea.getChildren().add(cfg);
+            } else if (entry == ConfigEntry.COMPUTER_USE_INFO) {
+                // 这一行没有可填的表单：只读说明（当前参数、在 tools.json 里怎么改、安全提示）
+                Button info = ghost("说明");
+                info.setOnAction(e -> dialogs.computerUseInfo(owner, plugins.store().computerUseConfig()));
+                configArea.getChildren().add(info);
             }
+            // 不认识的插件（NONE）：没有配置入口
 
             // 启用开关第一列（最左）；数据库/ssh 行状态列恒空——当前选中/（无连接）均由下拉框表达
             HBox line = new HBox(8, row.enabled, name, row.status, configArea);
@@ -163,7 +214,8 @@ public class ToolsPane {
                 // 缺关键配置（无数据源/无浏览器路径）→ 置灰不可勾选，悬停说明原因
                 boolean canEnable = row.plugin.canEnable();
                 row.enabled.setDisable(!canEnable);
-                row.enabled.setTooltip(canEnable ? null : new javafx.scene.control.Tooltip(row.cannotEnableTip));
+                row.enabled.setTooltip(canEnable || row.cannotEnableTip == null ? null
+                        : new javafx.scene.control.Tooltip(row.cannotEnableTip));
                 if (row.plugin.enabled() && !canEnable) {
                     // 已启用却把配置清空（数据源删光/路径清空）→ 自动停用；落盘通知再来一轮即稳定
                     row.plugin.setEnabled(false);
