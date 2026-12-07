@@ -134,7 +134,7 @@ public class BashToolTest {
             java.util.concurrent.Future<?> f = ex.submit(new Runnable() {
                 @Override public void run() {
                     try {
-                        bash.execute(args("{\"command\":\"sleep 30\"}"));
+                        bash.execute(args("{\"command\":\"sleep " + SLEEP_MARK + "\"}"));
                     } catch (Throwable t) {
                         thrown[0] = t; // 捕获（含 InterruptedException），finally 置完成标志
                     } finally {
@@ -166,7 +166,7 @@ public class BashToolTest {
     public void execute_backgroundChild_blocksUntilTimeoutAndNotLeaked() throws Exception {
         java.util.Set<String> before = sleepPids();
         long start = System.currentTimeMillis();
-        ToolResult r = bash.execute(args("{\"command\":\"sleep 30 &\",\"timeoutSeconds\":3}"));
+        ToolResult r = bash.execute(args("{\"command\":\"sleep " + SLEEP_MARK + " &\",\"timeoutSeconds\":3}"));
         long elapsed = System.currentTimeMillis() - start;
         assertFalse("后台任务应让命令保持运行直至超时，实际 ok=" + r.ok + " 输出: " + r.output, r.ok);
         // 3s 超时 + 组杀收尾，正常 4.2s 左右；出问题时 reader 被孤儿拖满 5s，要到 8s 以上
@@ -190,7 +190,7 @@ public class BashToolTest {
         long reference = System.currentTimeMillis() - referenceStart;
         java.util.Set<String> before = sleepPids();
         long start = System.currentTimeMillis();
-        ToolResult r = bash.execute(args("{\"command\":\"(sleep 30 &)\",\"timeoutSeconds\":3}"));
+        ToolResult r = bash.execute(args("{\"command\":\"(sleep " + SLEEP_MARK + " &)\",\"timeoutSeconds\":3}"));
         long elapsed = System.currentTimeMillis() - start;
         // bash 立即退出 = 命令"完成"（子 shell 后台任务不被 trap 等待），但孙进程必须被兜底清杀
         assertTrue("命令应完成（bash 已退出）: " + r.output, r.ok);
@@ -224,7 +224,7 @@ public class BashToolTest {
         try {
             pidFile.deleteOnExit();
             script.deleteOnExit();
-            Files.write(script.toPath(), ("echo \"$$\" > \"" + pidFile.getAbsolutePath() + "\"\n(sleep 5 &)\n")
+            Files.write(script.toPath(), ("echo \"$$\" > \"" + pidFile.getAbsolutePath() + "\"\n(sleep " + SLEEP_MARK + " &)\n")
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8));
             final Process leader = new ProcessBuilder(bashExe, script.getAbsolutePath())
                     .redirectErrorStream(true).start();
@@ -256,18 +256,30 @@ public class BashToolTest {
         } finally {
             pidFile.delete();
             script.delete();
-            killNewSleepProcesses(before); // 失败时别把孤儿留给机器上的其他人
+            killLeakedSleepProcesses(before); // 失败时别把孤儿留给机器上的其他人（别人的 sleep 不碰）
         }
     }
 
-    /** 只杀本测试开始之后新出现的 sleep.exe（别人的 sleep 不碰） */
-    private static void killNewSleepProcesses(java.util.Set<String> before) throws Exception {
-        java.util.Set<String> left = sleepPids();
-        left.removeAll(before);
-        for (String pid : left) {
-            Process k = new ProcessBuilder("taskkill", "/F", "/PID", pid).redirectErrorStream(true).start();
-            readAll(k.getInputStream());
-            k.waitFor();
+    /** 收尾：只杀本类起的 sleep.exe（命令行带 SLEEP_MARK）。用例通过时已经没有，立刻返回；
+     *  取不到命令行时退回：新出现的 sleep 里活到 LEAK_AFTER_MS 的才算本测试的，杀了 */
+    private static void killLeakedSleepProcesses(java.util.Set<String> before) throws Exception {
+        if (!isWindows()) return;
+        long deadline = System.currentTimeMillis() + LEAK_AFTER_MS + 1500;
+        java.util.Map<String, Long> firstSeen = new java.util.HashMap<String, Long>();
+        while (true) {
+            long now = System.currentTimeMillis();
+            java.util.Set<String> alive = sleepPids();
+            alive.removeAll(before);
+            if (alive.isEmpty()) return;
+            java.util.Set<String> ours = markedSleepPids();
+            if (ours == null) ours = leakedSince(firstSeen, alive, now);
+            for (String pid : ours) {
+                Process k = new ProcessBuilder("taskkill", "/F", "/PID", pid).redirectErrorStream(true).start();
+                readAll(k.getInputStream());
+                k.waitFor();
+            }
+            if (ours.size() == alive.size() || now >= deadline) return;
+            Thread.sleep(250);
         }
     }
 
@@ -370,18 +382,78 @@ public class BashToolTest {
     private static final java.util.regex.Pattern PID_ROW =
             java.util.regex.Pattern.compile("\"sleep\\.exe\",\"(\\d+)\"", java.util.regex.Pattern.CASE_INSENSITIVE);
 
-    /** 本测试启动的 sleep 进程必须已被清杀（有界轮询 ≤6s：组杀在 OS 层生效有延迟，真实泄漏 6 秒后仍存活照样失败） */
+    /** 本类起的 sleep 都写这个时长：命令行里带着它，残留检测就只认这些（机器上别的程序——另一个代理的等待循环、
+     *  用户的脚本——随时会起 sleep.exe，1 秒的、20 秒的都有；2026-12-07 的几次广域回归就被它们误报过） */
+    private static final String SLEEP_MARK = "30.007";
+
+    /** 退路（取不到命令行时）用：新出现的 sleep.exe 活多久才算残留 */
+    private static final long LEAK_AFTER_MS = 8_000;
+
+    /** 机器上由本类起的 sleep.exe（命令行带 SLEEP_MARK）的 PID；null = 取不到命令行（PowerShell 起不来等）。
+     *  先 tasklist（快）：机器上一个 sleep.exe 都没有就不用再起 PowerShell；有才用 WMI 取命令行
+     *  （Get-WmiObject 从 PowerShell 2.0 起就有，Win7 上也能用；wmic 在新版 Windows 11 上已经没有了） */
+    private static java.util.Set<String> markedSleepPids() throws Exception {
+        java.util.Set<String> pids = new java.util.HashSet<String>();
+        if (sleepPids().isEmpty()) return pids;
+        String command = "$ProgressPreference = 'SilentlyContinue'; Get-WmiObject Win32_Process -Filter \"Name='sleep.exe'\" "
+                + "| ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }";
+        // 命令用 -EncodedCommand 传：经 Java 拼命令行，-Command 里的双引号会被吃掉（成了 -Filter Name=sleep.exe，查不出来）
+        Process p = new ProcessBuilder("powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                java.util.Base64.getEncoder().encodeToString(command.getBytes(java.nio.charset.StandardCharsets.UTF_16LE)))
+                .start();
+        Thread stderrDrain = new Thread(() -> {
+            try (java.io.InputStream in = p.getErrorStream()) {
+                while (in.read(new byte[2048]) != -1) { }
+            } catch (java.io.IOException ignored) { }
+        }, "bash-test-wmi-stderr");
+        stderrDrain.setDaemon(true);
+        stderrDrain.start();
+        // 输出里可能有非 ASCII 的路径：按字节原样读进来，标记本身是 ASCII
+        String out = new String(readAll(p.getInputStream()), "ISO-8859-1");
+        if (p.waitFor() != 0) return null;
+        for (String line : out.split("\r?\n")) {
+            int bar = line.indexOf('|');
+            if (bar > 0 && line.substring(bar + 1).contains(SLEEP_MARK)) pids.add(line.substring(0, bar).trim());
+        }
+        return pids;
+    }
+
+    /** 本测试启动的 sleep 进程必须已被清杀（组杀在 OS 层生效有延迟：有界轮询，6 秒后还活着照样失败）。
+     *  只认命令行带 SLEEP_MARK 的；机器上新出现的别的 sleep 不算，等它自己走（上限两倍 LEAK_AFTER_MS）。
+     *  取不到命令行时退回按存活时长判：新出现的 sleep 活到 LEAK_AFTER_MS 还没走才算残留 */
     private static void assertNoNewProcess(java.util.Set<String> before) throws Exception {
         if (!isWindows()) return; // 非 Windows 环境跳过（进程组杀由 kill -9 覆盖）
-        long deadline = System.currentTimeMillis() + 6000;
-        java.util.Set<String> left;
-        do {
-            left = sleepPids();
-            left.removeAll(before);
-            if (left.isEmpty()) return;   // 已清杀干净
-            Thread.sleep(250);            // 等组杀在 OS 层生效后复查
-        } while (System.currentTimeMillis() < deadline);
-        fail("本测试启动的 sleep 进程残留: " + left);
+        long started = System.currentTimeMillis();
+        java.util.Map<String, Long> firstSeen = new java.util.HashMap<String, Long>();
+        while (true) {
+            long now = System.currentTimeMillis();
+            java.util.Set<String> alive = sleepPids();
+            alive.removeAll(before);
+            if (alive.isEmpty()) return;   // 机器上没有新出现的 sleep 了：已清杀干净
+            java.util.Set<String> ours = markedSleepPids();
+            if (ours == null) {
+                java.util.Set<String> leaked = leakedSince(firstSeen, alive, now);
+                if (!leaked.isEmpty()) fail("本测试启动的 sleep 进程残留: " + leaked);
+                if (now - started >= 2 * LEAK_AFTER_MS) return;
+            } else {
+                if (ours.isEmpty()) return;                                   // 新出现的都是别人的
+                if (now - started >= 6000) fail("本测试启动的 sleep 进程残留: " + ours);
+            }
+            Thread.sleep(250);
+        }
+    }
+
+    /** 更新“新出现的 sleep.exe 第一次被看到的时间”（已经走了的不再跟踪），返回其中已经活了 ≥ LEAK_AFTER_MS 的 */
+    private static java.util.Set<String> leakedSince(java.util.Map<String, Long> firstSeen,
+            java.util.Set<String> alive, long now) {
+        java.util.Set<String> leaked = new java.util.HashSet<String>();
+        for (String pid : alive) {
+            Long seen = firstSeen.get(pid);
+            if (seen == null) firstSeen.put(pid, now);
+            else if (now - seen >= LEAK_AFTER_MS) leaked.add(pid);
+        }
+        firstSeen.keySet().retainAll(alive);
+        return leaked;
     }
 
     private static boolean isWindows() {

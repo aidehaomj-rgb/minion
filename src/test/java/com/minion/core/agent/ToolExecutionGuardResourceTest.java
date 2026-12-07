@@ -182,8 +182,9 @@ public class ToolExecutionGuardResourceTest {
             assertTrue(first.await(3,TimeUnit.SECONDS));
             Future<ToolResult> fb=pool.submit(()->gb.execute(tool("Python",x->{second.countDown();return ToolResult.success("ok");}),
                     args("{\"code\":\"print('b')\"}")));
+            // 被另一棵执行树的闸门挡住的话永远等不到，等多久都一样会失败；机器忙时 3 秒不够线程排上（2026-12-07 广域回归偶发一次）
             assertTrue("different execution roots must not share the unknown-code write gate",
-                    second.await(3,TimeUnit.SECONDS));
+                    second.await(15,TimeUnit.SECONDS));
             release.countDown();assertTrue(fa.get(3,TimeUnit.SECONDS).ok);assertTrue(fb.get(3,TimeUnit.SECONDS).ok);
         }finally{release.countDown();pool.shutdownNow();}
     }
