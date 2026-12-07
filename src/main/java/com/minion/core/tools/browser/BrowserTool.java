@@ -12,14 +12,18 @@ import java.io.IOException;
 public class BrowserTool implements Tool {
 
     private final BrowserManager browser;
+    /** 本会话绑定的页签；没有它（测试里的固定用法）就用会话的默认页签 */
+    private final BrowserTabHandle handle;
 
-    public BrowserTool(BrowserManager browser) { this.browser = browser; }
+    public BrowserTool(BrowserManager browser) { this(browser, null); }
+
+    public BrowserTool(BrowserManager browser, BrowserTabHandle handle) { this.browser = browser; this.handle = handle; }
 
     @Override
     public String name() { return "Browser"; }
 
     @Override
-    public String description() { return "浏览器导航:open(url) 打开页面 / back 后退 / refresh 刷新 / status 当前页面状态(首次调用自动启动 Chrome)"; }
+    public String description() { return "浏览器导航:open(url) 打开页面 / back 后退 / refresh 刷新 / status 当前页面状态(首次调用自动启动 Chrome；始终作用在本会话绑定的页签上)"; }
 
     @Override
     public JsonObject schema() {
@@ -34,14 +38,18 @@ public class BrowserTool implements Tool {
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         String action = args.get("action").getAsString();
         try {
-            if ("open".equals(action)) {
-                if (!args.has("url")) return ToolResult.error("open 需要 url 参数");
-                return ToolResult.success(session.open(args.get("url").getAsString()));
-            }
-            if ("back".equals(action)) return ToolResult.success(session.back());
-            if ("refresh".equals(action)) return ToolResult.success(session.refresh());
-            if ("status".equals(action)) return ToolResult.success(session.pageInfo());
-            return ToolResult.error("未知 action: " + action + "(支持 open/back/refresh/status)");
+            return session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+                @Override public ToolResult run() throws IOException {
+                    if ("open".equals(action)) {
+                        if (!args.has("url")) return ToolResult.error("open 需要 url 参数");
+                        return ToolResult.success(session.open(args.get("url").getAsString()));
+                    }
+                    if ("back".equals(action)) return ToolResult.success(session.back());
+                    if ("refresh".equals(action)) return ToolResult.success(session.refresh());
+                    if ("status".equals(action)) return ToolResult.success(session.pageInfo());
+                    return ToolResult.error("未知 action: " + action + "(支持 open/back/refresh/status)");
+                }
+            });
         } catch (IOException e) {
             return ToolResult.error(e.getMessage());
         }

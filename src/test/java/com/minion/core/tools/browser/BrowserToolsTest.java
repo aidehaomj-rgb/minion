@@ -29,6 +29,10 @@ public class BrowserToolsTest {
             super("", 1, Paths.get("."), false, 100);
         }
         @Override
+        public String browserEndpoint() throws Exception {
+            throw new IOException("未找到 Chrome(测试)");
+        }
+        @Override
         public String pageEndpoint() throws Exception {
             throw new IOException("未找到 Chrome(测试)");
         }
@@ -39,6 +43,9 @@ public class BrowserToolsTest {
         FakeLauncher() {
             super("", 1, Paths.get("."), false, 100);
         }
+        /** 这些用例走直连页面端点的老路径：不去探测本机真实端口上的浏览器级端点 */
+        @Override
+        public String browserEndpoint() { return null; }
         @Override
         public String pageEndpoint() {
             return "ws://127.0.0.1:1/devtools/page/1";

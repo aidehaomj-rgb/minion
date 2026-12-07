@@ -13,6 +13,11 @@ public class BrowserConfig {
     public String userDataDir = "./.minion/browser-profile";
     public boolean headless = false;
     public int timeoutMs = 30000;
+    /**
+     * 附着模式：只连接端口上已经运行的 Chrome（用户自己启动、带着 UKey/SSO 登录态的那个），
+     * 绝不启动新进程；这时 path 可以为空。默认 false = minion 自己启动 Chrome。
+     */
+    public boolean attach = false;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -23,6 +28,7 @@ public class BrowserConfig {
         c.userDataDir = userDataDir;
         c.headless = headless;
         c.timeoutMs = timeoutMs;
+        c.attach = attach;
         return c;
     }
 
@@ -35,5 +41,6 @@ public class BrowserConfig {
         this.userDataDir = other.userDataDir;
         this.headless = other.headless;
         this.timeoutMs = other.timeoutMs;
+        this.attach = other.attach;
     }
 }

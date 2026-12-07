@@ -20,6 +20,8 @@ public class BrowserScreenshotTool implements Tool {
     private final String skillsDir;
     private final String tmpDir;
     private final ConfirmGate confirm;
+    /** 本会话绑定的页签；没有它（测试里的固定用法）就用会话的默认页签 */
+    private final BrowserTabHandle handle;
 
     public BrowserScreenshotTool(BrowserManager browser, Workspace workspace, String skillsDir) {
         this(browser, workspace, skillsDir, null, null);
@@ -32,11 +34,17 @@ public class BrowserScreenshotTool implements Tool {
 
     public BrowserScreenshotTool(BrowserManager browser, Workspace workspace, String skillsDir,
                                  String tmpDir, ConfirmGate confirm) {
+        this(browser, workspace, skillsDir, tmpDir, confirm, null);
+    }
+
+    public BrowserScreenshotTool(BrowserManager browser, Workspace workspace, String skillsDir,
+                                 String tmpDir, ConfirmGate confirm, BrowserTabHandle handle) {
         this.browser = browser;
         this.workspace = workspace;
         this.skillsDir = skillsDir;
         this.tmpDir = tmpDir;
         this.confirm = confirm;
+        this.handle = handle;
     }
 
     @Override
@@ -65,7 +73,11 @@ public class BrowserScreenshotTool implements Tool {
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         try {
-            return ToolResult.success(session.screenshot(p.toString(), fullPage));
+            return session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+                @Override public ToolResult run() throws IOException {
+                    return ToolResult.success(session.screenshot(p.toString(), fullPage));
+                }
+            });
         } catch (IOException e) {
             return ToolResult.error(e.getMessage());
         }

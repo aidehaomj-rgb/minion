@@ -1,9 +1,11 @@
 package com.minion.gui.plugin;
 
+import com.minion.core.tools.browser.ChromeLauncher;
 import com.minion.core.tools.plugin.BrowserConfig;
 import com.minion.core.tools.plugin.BrowserPlugin;
 import com.minion.core.tools.plugin.ToolPluginManager;
 import com.minion.gui.theme.Theme;
+import javafx.application.Platform;
 import javafx.event.ActionEvent;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
@@ -11,6 +13,8 @@ import javafx.scene.control.CheckBox;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextField;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
@@ -18,11 +22,15 @@ import javafx.stage.FileChooser;
 import javafx.stage.Window;
 
 import java.io.File;
+import java.nio.file.Paths;
 
 /**
- * 浏览器工具配置弹窗：path / port / userDataDir / headless / timeoutMs，全部读写 tools.json。
+ * 浏览器工具配置弹窗：path / port / userDataDir / headless / timeoutMs / attach，全部读写 tools.json。
  * 保存即生效——BrowserPlugin.onConfigChanged() 会关掉 minion 自启的 Chrome 并按新配置重建
- * （已打开的页面会丢失，弹窗顶部有明确标注）。
+ * （已打开的页面会丢失，弹窗顶部有明确标注）；附着模式只断开自己的调试连接，不动用户自己的 Chrome。
+ *
+ * <p>「附着到已有 Chrome」：用户按弹窗给的命令自己启动带调试端口的 Chrome，在里面手工完成一次
+ * UKey/SSO 登录，之后 minion 直接连这个端口（登录态留在那个用户数据目录里），不再启动新进程。</p>
  */
 public class BrowserConfigDialog {
 
@@ -36,7 +44,8 @@ public class BrowserConfigDialog {
         d.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
         Theme.style(d);
 
-        Label note = new Label("保存立即生效；已打开的浏览器页面会被关闭");
+        final Label note = new Label(noteText(cfg.attach));
+        note.setWrapText(true);
         note.getStyleClass().add("msg-thinking");
         final Label error = PluginUi.errorLabel();
 
@@ -62,41 +71,75 @@ public class BrowserConfigDialog {
 
         final TextField port = new TextField(String.valueOf(cfg.port));
         final TextField userDataDir = new TextField(cfg.userDataDir);
+        final CheckBox attach = new CheckBox("附着到已运行的 Chrome（不启动新进程，直接复用它里面的登录态）");
+        attach.setSelected(cfg.attach);
         final CheckBox headless = new CheckBox("无头模式");
         headless.setSelected(cfg.headless);
+        headless.setDisable(cfg.attach);
         final TextField timeoutMs = new TextField(String.valueOf(cfg.timeoutMs));
+
+        // 自己启动一个「可附着」的 Chrome 的命令：路径/端口/用户数据目录改了就跟着变
+        final Label command = new Label();
+        command.setWrapText(true);
+        command.getStyleClass().add("msg-code");
+        final Label probe = new Label();
+        probe.setWrapText(true);
+        probe.getStyleClass().add("msg-thinking");
+        Button copy = new Button("复制启动命令");
+        copy.getStyleClass().add("btn-ghost");
+        copy.setOnAction(e -> {
+            String text = attachCommandFor(path.getText(), port.getText(), userDataDir.getText());
+            ClipboardContent content = new ClipboardContent();
+            content.putString(text);
+            Clipboard.getSystemClipboard().setContent(content);
+        });
+        Button test = new Button("测试连接");
+        test.getStyleClass().add("btn-ghost");
+        test.setOnAction(e -> testConnection(port.getText(), probe));
+        HBox actions = new HBox(6, copy, test);
+        VBox attachHelp = new VBox(6, new Label("手工启动指引：在命令行里运行下面这行，在那个 Chrome 里登录一次内网 SSO/UKey，再点「测试连接」"), command, actions, probe);
+        attachHelp.setVisible(attach.isSelected());
+        attachHelp.setManaged(attach.isSelected());
+        attach.selectedProperty().addListener((obs, was, on) -> {
+            attachHelp.setVisible(on);
+            attachHelp.setManaged(on);
+            headless.setDisable(on);
+            note.setText(noteText(on));
+            refreshCommand(command, path.getText(), port.getText(), userDataDir.getText());
+        });
+        refreshCommand(command, path.getText(), port.getText(), userDataDir.getText());
+        path.textProperty().addListener((obs, o, n) -> refreshCommand(command, n, port.getText(), userDataDir.getText()));
+        port.textProperty().addListener((obs, o, n) -> { refreshCommand(command, path.getText(), n, userDataDir.getText()); probe.setText(""); });
+        userDataDir.textProperty().addListener((obs, o, n) -> refreshCommand(command, path.getText(), port.getText(), n));
 
         VBox rows = new VBox(10);
         rows.setPadding(PluginUi.padding());
         rows.getChildren().addAll(note, error,
+                PluginUi.row("运行方式:", attach),
                 PluginUi.row("浏览器路径:", pathBox),
                 PluginUi.row("调试端口:", port),
                 PluginUi.row("用户数据目录:", userDataDir),
                 PluginUi.row("无头模式:", headless),
-                PluginUi.row("超时(ms):", timeoutMs));
+                PluginUi.row("超时(ms):", timeoutMs),
+                attachHelp);
         d.getDialogPane().setContent(rows);
-        d.getDialogPane().setPrefWidth(600);
+        d.getDialogPane().setPrefWidth(620);
 
         // DialogPane 对任意按钮点击都会关窗，校验失败必须用捕获阶段 filter 先 consume（同「应用」按钮技巧）
         Button ok = (Button) d.getDialogPane().lookupButton(ButtonType.OK);
         ok.addEventFilter(ActionEvent.ACTION, ev -> {
-            int p = PluginUi.parsePositiveInt(port.getText());
-            int t = PluginUi.parsePositiveInt(timeoutMs.getText());
-            if (p < 0) {
-                showError(error, "调试端口必须是正整数，未保存");
-                ev.consume();
-                return;
-            }
-            if (t < 0) {
-                showError(error, "超时(ms) 必须是正整数，未保存");
+            String problem = validate(path.getText(), attach.isSelected(), port.getText(), timeoutMs.getText());
+            if (!problem.isEmpty()) {
+                showError(error, problem);
                 ev.consume();
                 return;
             }
             cfg.path = path.getText().trim();
-            cfg.port = p;
+            cfg.port = PluginUi.parsePositiveInt(port.getText());
             cfg.userDataDir = userDataDir.getText().trim();
+            cfg.attach = attach.isSelected();
             cfg.headless = headless.isSelected();
-            cfg.timeoutMs = t;
+            cfg.timeoutMs = PluginUi.parsePositiveInt(timeoutMs.getText());
             plugins.save();
             plugin.onConfigChanged();   // 关旧 Chrome + 按新配置懒建
         });
@@ -105,6 +148,59 @@ public class BrowserConfigDialog {
         timeoutMs.textProperty().addListener((obs, o, n) -> hideError(error));
 
         d.showAndWait();
+    }
+
+    static String noteText(boolean attach) {
+        return attach
+                ? "保存立即生效。附着模式只连接你自己启动的 Chrome（见下方启动指引），不启动也不关闭它；minion 第一次使用时会自己开一个页签，不动你已打开的页签"
+                : "保存立即生效；已打开的浏览器页面会被关闭";
+    }
+
+    /** 保存前的校验；没问题返回空串（非附着模式下路径留空等于「未配置」，与以前一致） */
+    static String validate(String path, boolean attach, String port, String timeoutMs) {
+        if (PluginUi.parsePositiveInt(port) < 0) return "调试端口必须是正整数，未保存";
+        if (PluginUi.parsePositiveInt(timeoutMs) < 0) return "超时(ms) 必须是正整数，未保存";
+        return "";
+    }
+
+    /** 给用户看的「自己启动一个可附着的 Chrome」命令；路径没填就用自动探测到的 Chrome，端口不合法时返回空串 */
+    static String attachCommandFor(String path, String port, String userDataDir) {
+        int p = PluginUi.parsePositiveInt(port);
+        if (p < 0) return "";
+        String chrome = path == null ? "" : path.trim();
+        if (chrome.isEmpty()) chrome = ChromeLauncher.findChrome();
+        if (chrome == null) chrome = "<chrome.exe 的完整路径>";
+        return ChromeLauncher.attachCommand(chrome, p, Paths.get(userDataDir == null || userDataDir.trim().isEmpty()
+                ? "./.minion/browser-profile" : userDataDir.trim()).toAbsolutePath().toString());
+    }
+
+    private static void refreshCommand(Label command, String path, String port, String userDataDir) {
+        String text = attachCommandFor(path, port, userDataDir);
+        command.setText(text.isEmpty() ? "（端口填成正整数后显示启动命令）" : text);
+    }
+
+    /** 探测端口上有没有可附着的 Chrome：HTTP 探测放后台线程，结果回 JavaFX 线程显示，不卡住弹窗 */
+    static void testConnection(String port, Label result) {
+        final int p = PluginUi.parsePositiveInt(port);
+        if (p < 0) {
+            result.setText("端口不是正整数");
+            return;
+        }
+        result.setText("正在连接 127.0.0.1:" + p + " …");
+        Thread worker = new Thread(() -> {
+            String text;
+            try {
+                // 附着模式的 launcher 只探测，绝不会替用户启动 Chrome
+                new ChromeLauncher("", p, Paths.get("."), true, 3000, true).browserEndpoint();
+                text = "已连上：127.0.0.1:" + p + " 上有可附着的 Chrome";
+            } catch (Exception e) {
+                text = e.getMessage() == null ? "连接失败" : e.getMessage();
+            }
+            final String shown = text;
+            Platform.runLater(() -> result.setText(shown));
+        }, "minion-browser-probe");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private static void showError(Label error, String message) {

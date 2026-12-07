@@ -42,7 +42,10 @@ public class BrowserProtocolGTest {
                 JsonObject response=new JsonObject();response.add("id",m.get("id"));response.add("result",result);ws.send(response.toString());
             }
         }));cdp.start();client=new CdpClient(2000,1000);
-        ChromeLauncher launcher=new ChromeLauncher("",1,tmp.getRoot().toPath(),false,100){@Override public String pageEndpoint(){return cdp.url("/devtools/page/g").toString().replace("http:","ws:");}};
+        ChromeLauncher launcher=new ChromeLauncher("",1,tmp.getRoot().toPath(),false,100){
+            @Override public String browserEndpoint(){return null;}   // 本类回放的是直连页面端点的老路径
+            @Override public String pageEndpoint(){return cdp.url("/devtools/page/g").toString().replace("http:","ws:");}
+        };
         session=new BrowserSession(launcher,client);session.diagnosticCursor();
     }
     @After public void teardown()throws Exception{client.disconnect();cdp.shutdown();}

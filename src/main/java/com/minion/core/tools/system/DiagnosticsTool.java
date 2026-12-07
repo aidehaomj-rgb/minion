@@ -83,7 +83,10 @@ public final class DiagnosticsTool implements Tool {
         sb.append("工作区: ").append(workspace.workDir()).append(" | ")
                 .append(Files.isDirectory(workspace.cwd()) ? "ok" : "missing").append('\n');
         appendExecutable(sb, "Git", "git", "--version");
-        appendExecutable(sb, "Chrome", resolvedBrowser(), "--version");
+        // 附着模式不自启浏览器：没填路径就不去探测版本（chrome --version 在 Windows 上会白跑一次）
+        if (browser != null && browser.attach && (browser.path == null || browser.path.trim().isEmpty()))
+            sb.append("Chrome: 附着模式（连接已运行的 Chrome，不启动）\n");
+        else appendExecutable(sb, "Chrome", resolvedBrowser(), "--version");
         appendExecutable(sb, "Node", "node", "--version");
         appendExecutable(sb, "OCR Tesseract", config.ocrPath(), "--version");
         sb.append("OCR语言: ").append(config.ocrLanguage()).append("（实际语言包须ocr试读验证）\n");
@@ -97,7 +100,8 @@ public final class DiagnosticsTool implements Tool {
             sb.append("Python: missing/error | ").append(e.getMessage()).append('\n');
         }
         sb.append("浏览器配置: port=").append(browser == null ? 9222 : browser.port)
-                .append(" headless=").append(browser != null && browser.headless).append('\n');
+                .append(" headless=").append(browser != null && browser.headless)
+                .append(" attach=").append(browser != null && browser.attach).append('\n');
         sb.append("读越界: ").append(config.readAllowOutside()).append(" | 跳过高危确认: ")
                 .append(config.confirmSkip()).append('\n');
         sb.append("日志: ").append(DiagnosticLog.file() == null ? "未初始化" : DiagnosticLog.file()).append('\n');

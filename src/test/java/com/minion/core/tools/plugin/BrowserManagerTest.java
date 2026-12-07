@@ -1,11 +1,14 @@
 package com.minion.core.tools.plugin;
 
+import com.minion.core.tools.Tool;
+import com.minion.core.tools.Workspace;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
 import org.junit.Test;
 
 import java.nio.file.Paths;
+import java.util.List;
 
 import static org.junit.Assert.*;
 
@@ -58,6 +61,38 @@ public class BrowserManagerTest {
         next.path = "";
         m.reconfigure(next);
         assertNull(m.session());
+    }
+
+    /** 附着模式：连接用户已经启动的 Chrome，不需要浏览器路径；attach 跟着配置的复制/覆盖走 */
+    @Test
+    public void attachModeWorksWithoutPathAndFollowsConfigCopy() {
+        BrowserConfig c = new BrowserConfig();
+        c.attach = true;
+        BrowserManager m = new BrowserManager(c);
+        assertNotNull("附着模式下 path 为空也有会话", m.session());
+        assertTrue(c.copy().attach);
+        BrowserConfig next = new BrowserConfig();
+        next.attach = false;
+        c.copyFrom(next);
+        assertFalse(c.attach);
+        assertNull(m.session());
+    }
+
+    /** 插件开关：附着模式下没填路径也能启用，状态里说明是附着 */
+    @Test
+    public void pluginCanBeEnabledInAttachModeWithoutAPath() {
+        BrowserConfig c = new BrowserConfig();
+        BrowserPlugin plugin = new BrowserPlugin(c, new BrowserManager(c), null);
+        assertFalse(plugin.canEnable());
+        assertEquals("未配置", plugin.statusText());
+        c.attach = true;
+        assertTrue(plugin.canEnable());
+        assertEquals("端口 9222（附着已有 Chrome）", plugin.statusText());
+        BrowserConfig toolsForTwoSessions = c.copy();
+        List<Tool> first = plugin.createTools(new ToolContext(new Workspace("."), null, null, null));
+        List<Tool> second = plugin.createTools(new ToolContext(new Workspace("."), null, null, null));
+        assertEquals(5, first.size());
+        assertNotSame("两个会话的浏览器工具各是各的实例，页签绑定互不影响", first.get(0), second.get(0));
     }
 
     @Test

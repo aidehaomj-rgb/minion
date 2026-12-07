@@ -16,17 +16,20 @@ public class BrowserActionTool implements Tool {
     private final BrowserSession fixed;
     private final BrowserManager manager;
     private final Workspace workspace;
+    /** 本会话绑定的页签（注册表里 5 个浏览器工具共用）；固定 session 的旧构造没有它，用会话默认页签 */
+    private final BrowserTabHandle handle;
     public BrowserActionTool(BrowserSession session) { this(session,null); }
-    public BrowserActionTool(BrowserSession session,Workspace workspace) { this.fixed=session;this.manager=null;this.workspace=workspace; }
+    public BrowserActionTool(BrowserSession session,Workspace workspace) { this.fixed=session;this.manager=null;this.workspace=workspace;this.handle=null; }
     /** 注册应使用 manager，保留插件启用 gate；不要捕获旧的 session。 */
-    public BrowserActionTool(BrowserManager manager,Workspace workspace) { this.fixed=null;this.manager=manager;this.workspace=workspace; }
+    public BrowserActionTool(BrowserManager manager,Workspace workspace) { this(manager,workspace,null); }
+    public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN，再用 ref=@e3 点击/输入并传回 expectedVersion。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。"; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。"; }
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
-        for(String k:Arrays.asList("interactive","userConfirmed")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
+        for(String k:Arrays.asList("interactive","userConfirmed","switch")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
     }
     @Override public ToolResult execute(JsonObject args) {
         BrowserSession session=manager==null?fixed:manager.session();
@@ -42,9 +45,25 @@ public class BrowserActionTool implements Tool {
         if("download_status".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));return result(s.downloadStatus(text(a,"guid"),p,integer(a,"timeoutMs",10000),this::allowed));}
         r.assertAutomaticAllowed();
         if("tabs".equals(action))return ToolResult.success(s.tabs());
-        if("new_tab".equals(action))return ToolResult.success(s.newTab(text(a,"value")));
-        if("switch_tab".equals(action))return ToolResult.success(s.switchTab(text(a,"targetId")));
+        if("new_tab".equals(action)){
+            String id=s.createTab(text(a,"value"));
+            String out=id.isEmpty()?"已创建标签页: 完成":"已创建标签页: "+id;
+            // switch=true：新页签直接归本会话用，后面的动作都落在它上面（多 Agent 并行时各用各的页签）
+            if(!id.isEmpty()&&a.has("switch")&&a.get("switch").getAsBoolean()){out+="；"+s.switchTab(id);if(handle!=null)handle.bind(id);}
+            return ToolResult.success(out);
+        }
+        if("switch_tab".equals(action)){String out=s.switchTab(text(a,"targetId"));if(handle!=null)handle.bind(text(a,"targetId"));return ToolResult.success(out);}
         if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId")));
+        final JsonObject args=a;
+        if(handle!=null&&!text(a,"targetId").isEmpty())handle.bind(text(a,"targetId"));
+        // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走
+        return s.withHandle(handle,new BrowserSession.TabCall<ToolResult>(){
+            @Override public ToolResult run()throws IOException{try{return onPage(s,args);}catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}}
+        });
+    }
+    private ToolResult onPage(BrowserSession s,JsonObject a)throws Exception {
+        String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
+        BrowserReliability r=s.reliability();
         if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(integer(a,"timeoutMs",15000),800));
         if("download_setup".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));Files.createDirectories(p);return ToolResult.success(s.configureDownloads(p.toString()));}
         if("upload".equals(action))return upload(s,a);
@@ -57,7 +76,7 @@ public class BrowserActionTool implements Tool {
         if(!text(a,"ref").isEmpty()) {
             if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action))
                 return ok(s.accessibilityAction(action,a));
-            return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view");
+            return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view/upload");
         }
         if(selector.isEmpty())return ToolResult.error(action+" 需要 selector 参数");
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(r.waitFor(selector,frame,!a.has("interactive")||a.get("interactive").getAsBoolean(),integer(a,"timeoutMs",10000)));
@@ -106,21 +125,30 @@ public class BrowserActionTool implements Tool {
         }
         return csv.toString();
     }
+    /** 上传：selector（可配 frameSelector 指明控件在同源 frame 里）或 ax_snapshot 给的 ref（跨进程 iframe 也行）。 */
     private ToolResult upload(BrowserSession s,JsonObject a)throws Exception {
-        String selector=text(a,"selector");if(selector.isEmpty()||text(a,"path").isEmpty())return ToolResult.error("upload需要selector/path");
-        if(!text(a,"frameSelector").isEmpty())return ToolResult.error("iframe上传尚未支持；未回退主页面");
+        String selector=text(a,"selector"),ref=text(a,"ref");
+        if(selector.isEmpty()&&ref.isEmpty())return ToolResult.error("upload需要selector或ref");
+        if(text(a,"path").isEmpty())return ToolResult.error("upload需要path");
         List<String> files=new ArrayList<String>();for(String raw:text(a,"path").split("[,\\n]")){if(raw.trim().isEmpty())continue;Path p=path(raw.trim());if(!Files.isRegularFile(p))throw new IOException("上传文件不存在");files.add(p.toString());}
         if(files.isEmpty())return ToolResult.error("没有可上传文件");
-        String receipt=text(a,"receiptSelector");
-        if(!receipt.isEmpty()&&BrowserReliability.matches(s.reliability().probe(receipt,"",false),text(a,"receiptText")))return ToolResult.error("上传回执在选择文件前已存在，不能将旧回执当本次上传成功；未执行");
-        s.reliability().beginUncertain("upload");
-        try{
-            String selected=s.uploadUnchecked(selector,files);
-            if(receipt.isEmpty()){s.reliability().finishUncertain();return ToolResult.success(selected);}
-            JsonObject observed=s.reliability().waitFor(receipt,"",false,integer(a,"timeoutMs",10000));
-            if(!BrowserReliability.matches(observed,text(a,"receiptText")))throw new IOException("上传页面回执不匹配");
-            s.reliability().finishUncertain();JsonObject out=new JsonObject();out.addProperty("status","passed");out.addProperty("scope","page_upload_receipt_not_server_content_hash");out.add("receipt",observed);return ok(out);
-        }catch(Exception e){s.reliability().failedUncertain("上传结果不确定，人工核对后恢复");throw e;}
+        String receipt=text(a,"receiptSelector"),frame=text(a,"frameSelector");
+        if(!receipt.isEmpty()&&BrowserReliability.matches(s.receiptProbe(a,receipt,false),text(a,"receiptText")))return ToolResult.error("上传回执在选择文件前已存在，不能将旧回执当本次上传成功；未执行");
+        String selected;
+        if(!ref.isEmpty()){
+            // 版本/登录/页面版本校验与不确定闩锁都在 accessibilityAction 里
+            JsonObject args=a.deepCopy();JsonArray list=new JsonArray();for(String file:files)list.add(file);args.add("files",list);
+            s.accessibilityAction("upload",args);
+            selected="已选择 "+files.size()+" 个文件（尚未验证上传成功，必须核对服务端页面回执）";
+        }else{
+            s.reliability().beginUncertain("upload");
+            try{selected=s.uploadUnchecked(selector,frame,files);}
+            catch(Exception e){s.reliability().failedUncertain("上传结果不确定，人工核对后恢复");throw e;}
+        }
+        if(receipt.isEmpty()){s.reliability().finishUncertain();return ToolResult.success(selected);}
+        JsonObject observed=s.receiptWait(a,receipt,integer(a,"timeoutMs",10000));
+        if(!BrowserReliability.matches(observed,text(a,"receiptText"))){s.reliability().failedUncertain("上传页面回执不匹配，人工核对后恢复");throw new IOException("上传页面回执不匹配");}
+        s.reliability().finishUncertain();JsonObject out=new JsonObject();out.addProperty("status","passed");out.addProperty("scope","page_upload_receipt_not_server_content_hash");out.add("receipt",observed);return ok(out);
     }
     private ToolResult paginate(BrowserSession s,JsonObject a)throws Exception {
         String container=text(a,"selector"),row=text(a,"rowSelector"),key=text(a,"keySelector"),attribute=text(a,"keyAttribute"),marker=text(a,"pageSelector"),frame=text(a,"frameSelector"),next=text(a,"nextSelector");

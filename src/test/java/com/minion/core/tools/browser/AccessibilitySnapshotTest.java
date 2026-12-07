@@ -103,6 +103,59 @@ public class AccessibilitySnapshotTest {
         assertNotNull(snapshot.resolve("e400"));
     }
 
+    /** 跨 iframe：主框架引用不变，子 frame 的引用带 f 前缀并记住自己该在哪条会话上解析 */
+    @Test public void childFramesGetPrefixedRefsAndResolveOnTheirOwnSession() {
+        JsonObject main = tree(new String[][]{{"m", "button", "提交", "11"}});
+        JsonObject child = tree(new String[][]{{"c1", "textbox", "姓名", "21"}, {"c2", "button", "保存", "22"}});
+        JsonObject remote = tree(new String[][]{{"o1", "button", "保存", "31"}});
+        java.util.List<AccessibilitySnapshot.Frame> frames = java.util.Arrays.asList(
+                new AccessibilitySnapshot.Frame("", null, "", "http://oa/top", main, null),
+                new AccessibilitySnapshot.Frame("F1", null, "", "http://oa/frame", child, null),
+                new AccessibilitySnapshot.Frame("IF1", "S-OOP", "F1", "http://other/frame", remote, null));
+
+        AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(frames, 1280, 720, 3, "pv", "t", "u");
+
+        assertEquals(4, snapshot.refs().size());
+        assertEquals(2, snapshot.frameCount());
+        assertEquals("e1", snapshot.resolve("@e1").ref);
+        AccessibilitySnapshot.Ref inProcess = snapshot.resolve("@F1:E2");
+        assertEquals("f1:e2", inProcess.ref);
+        assertEquals("F1", inProcess.frameId);
+        assertEquals("进程内 frame 没有自己的会话", "S-PAGE", inProcess.sessionFor("S-PAGE"));
+        assertFalse("子 frame 的边界是它自己视口里的，不标 in-viewport", inProcess.inViewport);
+        AccessibilitySnapshot.Ref oop = snapshot.resolve("f2:e4");
+        assertEquals("IF1", oop.frameId);
+        assertEquals("跨进程 iframe 用自己的会话", "S-OOP", oop.sessionFor("S-PAGE"));
+        assertNull(snapshot.resolve("f9:e1"));
+        assertNull(snapshot.resolve("f0:e1"));
+        assertNull(snapshot.resolve("f1:e99"));
+        assertTrue(snapshot.text(), snapshot.text().contains("[frame f1 http://oa/frame]"));
+        assertTrue(snapshot.text(), snapshot.text().contains("[f2:e4] button \"保存\""));
+        assertEquals(3, snapshot.frames().size());
+        assertEquals("F1", snapshot.frames().get(2).parentId);
+        assertEquals(2, snapshot.toJson().get("frames").getAsInt());
+        assertTrue(snapshot.toJson().get("inViewportUnavailable").getAsBoolean());
+
+        // 上限是全页 400 个：主框架占满后，子 frame 里还有节点就算截断
+        JsonObject big = new JsonObject();
+        JsonArray nodes = new JsonArray();
+        for (int i = 1; i <= 400; i++) nodes.add(node("x" + i, "button", "x" + i, 2000 + i));
+        big.add("nodes", nodes);
+        AccessibilitySnapshot capped = AccessibilitySnapshot.from(java.util.Arrays.asList(
+                new AccessibilitySnapshot.Frame("", null, "", "http://oa/top", big, null),
+                new AccessibilitySnapshot.Frame("F1", null, "", "http://oa/frame", child, null)), 0, 0, 1, "p", "t", "u");
+        assertEquals(400, capped.refs().size());
+        assertTrue(capped.toJson().get("truncated").getAsBoolean());
+    }
+
+    private static JsonObject tree(String[][] rows) {
+        JsonObject tree = new JsonObject();
+        JsonArray nodes = new JsonArray();
+        for (String[] row : rows) nodes.add(node(row[0], row[1], row[2], Integer.parseInt(row[3])));
+        tree.add("nodes", nodes);
+        return tree;
+    }
+
     private static JsonObject node(String id, String role, String name, int backend) {
         JsonObject node = new JsonObject();
         node.addProperty("nodeId", id);

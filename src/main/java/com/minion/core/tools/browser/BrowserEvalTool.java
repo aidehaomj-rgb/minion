@@ -16,8 +16,12 @@ import java.io.IOException;
 public class BrowserEvalTool implements Tool {
 
     private final BrowserManager browser;
+    /** 本会话绑定的页签；没有它（测试里的固定用法）就用会话的默认页签 */
+    private final BrowserTabHandle handle;
 
-    public BrowserEvalTool(BrowserManager browser) { this.browser = browser; }
+    public BrowserEvalTool(BrowserManager browser) { this(browser, null); }
+
+    public BrowserEvalTool(BrowserManager browser, BrowserTabHandle handle) { this.browser = browser; this.handle = handle; }
 
     @Override
     public String name() { return "BrowserEval"; }
@@ -39,8 +43,12 @@ public class BrowserEvalTool implements Tool {
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         boolean await = !args.has("awaitPage") || args.get("awaitPage").getAsBoolean();
         try {
-            if (await) session.waitForPage(10000); // 未连接时直接返回,由 evaluate 兜底
-            return ToolResult.success(session.evaluate(args.get("expression").getAsString()));
+            return session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+                @Override public ToolResult run() throws IOException {
+                    if (await) session.waitForPage(10000); // 未连接时直接返回,由 evaluate 兜底
+                    return ToolResult.success(session.evaluate(args.get("expression").getAsString()));
+                }
+            });
         } catch (IOException e) {
             return ToolResult.error(e.getMessage());
         }

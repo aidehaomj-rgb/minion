@@ -10,26 +10,74 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.Base64;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.PathsGuard;
 
 /**
  * 浏览器会话:懒启动 Chrome、封装 CDP 命令、网络/console 事件查询。
  * 应用内单例(BrowserSession 非线程安全,工具执行已串行化)。
+ *
+ * <p>连接有两种形态。「直连」连的是单个页面的调试端点，整条连接只服务一个页签（测试替身与老路径）。
+ * 「扁平化附着」连浏览器级端点，一条连接上用 Target.attachToTarget(flatten=true) 挂多个页签，
+ * 每个页签各有自己的会话与 AX 快照，切换页签不断线；跨进程 iframe（OOPIF）由 Target.setAutoAttach
+ * 自动挂到所属页签的会话下。两条路径对外的方法完全一样。</p>
  */
 public class BrowserSession {
 
+    /** 一次页签作用域内的调用 */
+    public interface TabCall<T> { T run() throws IOException; }
+
+    /** 一个页签（或扁平化附着后的一个 Target/Session）；直连时只有一个 targetId 为空串的页签 */
+    private static final class Tab {
+        final String targetId;
+        String sessionId;
+        boolean domainsEnabled, helperInjected, autoAttached;
+        /** 页签被关掉后由 CDP 事件置位（别的线程写） */
+        volatile boolean detached;
+        long accessibilitySnapshotVersion;
+        AccessibilitySnapshot accessibilitySnapshot;
+        Tab(String targetId, String sessionId) { this.targetId = targetId; this.sessionId = sessionId; }
+    }
+
+    /** 快照时的一个 frame：frameId 是 CDP 标识，sessionId 为 null 表示与页签同会话（进程内 iframe） */
+    static final class FrameInfo {
+        String frameId = "", parentId = "", url = "", sessionId;
+        int order;
+    }
+
+    /** 一次 ax_snapshot 里用到的 frame 清单（按 parentId 可以拼出父子关系） */
+    private static final class FrameList {
+        final Map<String, FrameInfo> byId = new LinkedHashMap<String, FrameInfo>();
+        FrameInfo main;
+    }
+
+    /** 最多遍历这么多个 frame，防止广告位把快照拖垮；超出的算截断 */
+    static final int MAX_FRAMES = 30;
+
     private final ChromeLauncher launcher;
     private final CdpClient client;
+    private volatile boolean flatten;
     private volatile String currentUrl = "";
-    private volatile boolean domainsEnabled;
-    private volatile boolean helperInjected;
-    private volatile long accessibilitySnapshotVersion;
-    private volatile AccessibilitySnapshot accessibilitySnapshot;
+    private final Map<String, Tab> tabs = new LinkedHashMap<String, Tab>();
+    /** 会话 id → 所属页签（扁平化）：页签自己的会话和它下面跨进程 iframe 的会话都登记在这里 */
+    private final ConcurrentMap<String, Tab> tabBySession = new ConcurrentHashMap<String, Tab>();
+    /** 跨进程 iframe 的会话 id → frameId(即 targetId)，由 setAutoAttach 的事件维护 */
+    private final ConcurrentMap<String, String> frameBySession = new ConcurrentHashMap<String, String>();
+    private Tab current;
+    /** 附着模式下 minion 自己开的页签：不动用户手工打开的页签 */
+    private volatile String ownedTargetId = "";
     private final BrowserReliability reliability = new BrowserReliability(this);
     private Path downloadDirectory;
     private long downloadCursor;
@@ -40,40 +88,143 @@ public class BrowserSession {
     public synchronized void assertAutomaticAllowed() throws IOException { reliability.assertAutomaticAllowed(); }
     public synchronized JsonObject automationState() { return reliability.state(); }
 
+    /** 是否连在浏览器级端点上（一条连接多个页签） */
+    public synchronized boolean isFlatten() { return flatten; }
+
+    /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
+    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); }
+
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
         this.client = client;
+        client.setSessionListener(new CdpClient.SessionListener() {
+            @Override public void attachedToTarget(String parent, String sessionId, String targetId, String type) {
+                if (!"iframe".equals(type) || sessionId == null || sessionId.isEmpty() || parent == null) return;
+                Tab owner = tabBySession.get(parent);
+                if (owner == null) return;
+                tabBySession.put(sessionId, owner);
+                frameBySession.put(sessionId, targetId);
+            }
+            @Override public void detachedFromTarget(String sessionId, String targetId) {
+                if (sessionId == null || sessionId.isEmpty()) return;
+                frameBySession.remove(sessionId);
+                Tab tab = tabBySession.remove(sessionId);
+                if (tab != null && sessionId.equals(tab.sessionId)) tab.detached = true;
+            }
+        });
     }
 
     // 注意:AgentLoop 同回合并行执行工具,公开方法用 synchronized 串行化,
     // 避免多个工具并发触发 ensureConnected 的双连接竞态。
 
     private void ensureConnected() throws IOException {
-        if (client.isConnected()) return;
+        if (client.isConnected()) {
+            if (flatten) ensureCurrentTab();
+            else if (current == null) current = new Tab("", null);
+            return;
+        }
         // 断线重连:旧页面的域启用/辅助函数注入均失效,需重新执行
-        domainsEnabled = false;
-        helperInjected = false;
-        String ws;
         try {
-            ws = launcher.pageEndpoint();
+            String browserWs = launcher.browserEndpoint();
+            if (browserWs != null) {
+                client.connect(browserWs);
+                flatten = true;
+            } else {
+                client.connect(launcher.pageEndpoint());
+                flatten = false;
+            }
         } catch (Exception e) {
             throw new IOException("浏览器启动失败: " + e.getMessage());
         }
-        client.connect(ws);
+        tabs.clear();
+        tabBySession.clear();
+        frameBySession.clear();
+        current = null;
+        if (flatten) ensureCurrentTab();
+        else current = new Tab("", null);
     }
 
-    private void invalidateAccessibilitySnapshot() {
-        accessibilitySnapshotVersion++;
-        accessibilitySnapshot = null;
+    /** 扁平化下选定默认页签：附着模式用 minion 自己开的页签（没有就开一个），启动模式用第一个页面 */
+    private void ensureCurrentTab() throws IOException {
+        if (current != null && !current.detached) return;
+        current = null;
+        if (launcher.attachOnly()) {
+            Tab owned = ownedTargetId.isEmpty() ? null : attachExisting(ownedTargetId, false);
+            if (owned == null) {
+                JsonObject p = new JsonObject(); p.addProperty("url", "about:blank");
+                String id = value(browserCommand("Target.createTarget", p), "targetId");
+                if (id.isEmpty()) throw new IOException("无法在已运行的 Chrome 里打开页签");
+                ownedTargetId = id;
+                owned = attach(id);
+            }
+            current = owned;
+        } else {
+            String first = firstPageTarget();
+            if (first.isEmpty()) throw new IOException("Chrome 里没有可用的页面标签");
+            current = attach(first);
+        }
+        client.setDefaultSession(current.sessionId);
+    }
+
+    /**
+     * 启动模式的默认页签：沿用原来直连路径的口径——/json 列表里的第一个页面（页签顺序稳定）。
+     * Target.getTargets 的顺序会变（同一进程里连续两次取「第一个页面」可能拿到不同页签，A/B 时实际碰到），
+     * 只在 /json 取不到时兜底。
+     */
+    private String firstPageTarget() throws IOException {
+        try {
+            JsonArray pages = JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();
+            for (JsonElement e : pages)
+                if (e.isJsonObject() && "page".equals(value(e.getAsJsonObject(), "type"))) {
+                    String id = value(e.getAsJsonObject(), "id");
+                    if (!id.isEmpty()) return id;
+                }
+        } catch (RuntimeException | IOException unavailable) { }
+        for (JsonObject t : pageTargets())
+            if (value(t, "type").equals("page")) return value(t, "targetId");
+        return "";
+    }
+
+    private List<JsonObject> pageTargets() throws IOException {
+        List<JsonObject> out = new ArrayList<JsonObject>();
+        JsonObject result = browserCommand("Target.getTargets", new JsonObject());
+        JsonArray infos = result.getAsJsonArray("targetInfos");
+        if (infos != null) for (JsonElement e : infos) if (e.isJsonObject()) out.add(e.getAsJsonObject());
+        return out;
+    }
+
+    /** 扁平化附着一个页签并请求自动挂接它的跨进程 iframe */
+    private Tab attach(String targetId) throws IOException {
+        JsonObject p = new JsonObject(); p.addProperty("targetId", targetId); p.addProperty("flatten", true);
+        String sessionId = value(client.command(CdpClient.BROWSER, "Target.attachToTarget", p), "sessionId");
+        if (sessionId.isEmpty()) throw new IOException("附着页签失败: " + targetId);
+        Tab tab = new Tab(targetId, sessionId);
+        tabs.put(targetId, tab);
+        tabBySession.put(sessionId, tab);
+        return tab;
+    }
+
+    /** 浏览器级命令（Target.* / Browser.*）：扁平化走浏览器会话，直连走页面连接 */
+    private JsonObject browserCommand(String method, JsonObject params) throws IOException {
+        return flatten ? client.command(CdpClient.BROWSER, method, params) : client.command(method, params);
     }
 
     /** Network/Runtime 事件域启用(幂等):网络记录与 console 日志的前提 */
     private void enableDomains() throws IOException {
-        if (domainsEnabled) return;
-        client.command("Network.enable", new JsonObject());
-        client.command("Runtime.enable", new JsonObject());
-        client.command("Page.enable", new JsonObject());
-        domainsEnabled = true;
+        Tab tab = current;
+        if (tab == null || tab.domainsEnabled) return;
+        cmd("Network.enable", new JsonObject());
+        cmd("Runtime.enable", new JsonObject());
+        cmd("Page.enable", new JsonObject());
+        tab.domainsEnabled = true;
+        if (flatten && !tab.autoAttached) {
+            JsonObject p = new JsonObject();
+            p.addProperty("autoAttach", true);
+            p.addProperty("waitForDebuggerOnStart", false);
+            p.addProperty("flatten", true);
+            client.command(tab.sessionId, "Target.setAutoAttach", p);
+            tab.autoAttached = true;
+        }
     }
 
     /**
@@ -82,12 +233,156 @@ public class BrowserSession {
      * 模型填表时直接用,不用手写事件细节。
      */
     private void ensureHelper() throws IOException {
-        if (helperInjected) return;
+        Tab tab = current;
+        if (tab == null || tab.helperInjected) return;
         JsonObject params = new JsonObject();
         params.addProperty("expression", SET_VALUE_HELPER);
         params.addProperty("returnByValue", true);
-        client.command("Runtime.evaluate", params);
-        helperInjected = true;
+        cmd("Runtime.evaluate", params);
+        tab.helperInjected = true;
+    }
+
+    private JsonObject cmd(String method, JsonObject params) throws IOException {
+        return cmd(current, method, params);
+    }
+
+    /** 在页签会话上发命令；直连（sessionId 为 null）等同不带 sessionId */
+    private JsonObject cmd(Tab tab, String method, JsonObject params) throws IOException {
+        if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
+        return client.command(tab.sessionId, method, params);
+    }
+
+    /** 在某个 frame 上发命令：frame 有自己的会话（跨进程 iframe）就用它，否则用页签会话 */
+    JsonObject cmdInFrame(String frameSessionId, String method, JsonObject params) throws IOException {
+        Tab tab = current;
+        if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
+        return client.command(frameSessionId == null ? tab.sessionId : frameSessionId, method, params);
+    }
+
+    /** 当前页签的 CDP 会话（直连时为 null） */
+    String mainSession() { return current == null ? null : current.sessionId; }
+
+    /** 取某个 frame 的 iframe 元素对象（在它父文档的执行环境里）；frame 已不在页面上时抛 IOException */
+    String frameOwnerObject(String frameId) throws IOException {
+        ensureConnected();
+        Tab tab = current;
+        JsonObject p = new JsonObject(); p.addProperty("frameId", frameId);
+        JsonObject owner = cmdInFrame(tab.sessionId, "DOM.getFrameOwner", p);
+        if (!owner.has("backendNodeId")) throw new IOException("frame 已不在页面上: " + frameId);
+        JsonObject resolve = new JsonObject();
+        resolve.addProperty("backendNodeId", owner.get("backendNodeId").getAsInt());
+        resolve.addProperty("objectGroup", "minion-probe");
+        JsonObject resolved = cmdInFrame(tab.sessionId, "DOM.resolveNode", resolve);
+        String objectId = resolved.has("object") ? value(resolved.getAsJsonObject("object"), "objectId") : "";
+        if (objectId.isEmpty()) throw new IOException("取不到 frame 的 iframe 元素: " + frameId);
+        return objectId;
+    }
+
+    /**
+     * 回执/状态到哪个文档里探测：receiptFrame（本次快照里的 frame 编号，如 f2）优先，其次 frameSelector
+     * （顶层文档里某个同源 iframe 的选择器），都没有就是顶层文档。
+     */
+    public synchronized JsonObject receiptProbe(JsonObject args, String selector, boolean interactive) throws IOException {
+        String label = text(args, "receiptFrame").trim().toLowerCase(Locale.ROOT);
+        String frameSelector = text(args, "frameSelector");
+        if (label.isEmpty()) return reliability.probe(selector, frameSelector, interactive);
+        if (!frameSelector.isEmpty()) throw new IOException("frameSelector 与 receiptFrame 只能指定一个");
+        AccessibilitySnapshot snapshot = current == null ? null : current.accessibilitySnapshot;
+        if (snapshot == null) throw new IOException("ref 动作需要先执行 ax_snapshot；未执行");
+        if (label.startsWith("f")) label = label.substring(1);
+        int index = -1;
+        try { index = Integer.parseInt(label); } catch (RuntimeException invalid) { index = -1; }
+        List<AccessibilitySnapshot.Frame> frames = snapshot.frames();
+        if (index < 1 || index >= frames.size()) throw new IOException("receiptFrame 不是本次快照里的 frame: " + label);
+        return reliability.probeIn(frames.get(index), selector, interactive);
+    }
+
+    /** 同 {@link #receiptProbe} 的探测范围，等到元素真正可见为止 */
+    public synchronized JsonObject receiptWait(JsonObject args, String selector, int timeout) throws IOException {
+        if (text(args, "receiptFrame").trim().isEmpty()) return reliability.waitFor(selector, text(args, "frameSelector"), false, timeout);
+        long end = BrowserReliability.deadline(timeout);
+        JsonObject last;
+        do {
+            last = receiptProbe(args, selector, false);
+            if (BrowserReliability.bool(last, "authRequired")) {
+                reliability.pause("检测到可见登录/验证码控件，需要人工接管");
+                throw new IOException(reliability.state().toString());
+            }
+            if (BrowserReliability.bool(last, "visible")) return last;
+            ArtifactVerifier.pause(100);
+        } while (System.nanoTime() < end);
+        throw new IOException("等待真正可见/可交互元素超时: " + last);
+    }
+
+    /** 在指定页签上执行一次调用；targetId 为空用默认页签。别的会话切页签不影响这里。 */
+    public synchronized <T> T onTab(String targetId, TabCall<T> call) throws IOException {
+        ensureConnected();
+        Tab tab = current;
+        if (targetId != null && !targetId.isEmpty() && !targetId.equals(tab.targetId)) tab = lookupTab(targetId);
+        Tab previous = current;
+        if (tab != previous) {
+            current = tab;
+            client.setDefaultSession(tab.sessionId);
+            enableDomains();
+        }
+        try { return call.run(); }
+        finally {
+            if (previous != null && previous != current) {
+                current = previous;
+                client.setDefaultSession(previous.sessionId);
+            }
+        }
+    }
+
+    /**
+     * 一个 minion 会话的 5 个浏览器工具共用一个 handle：第一次调用时绑定当时的默认页签，
+     * 之后别的会话 switch_tab 不会把它带走；本会话自己 switch_tab / 传 targetId 才会改绑。
+     */
+    public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException {
+        // 没有页签绑定（固定 session 的用法）就不在这里建连接：参数校验类的失败应该先于「浏览器启动失败」
+        if (handle == null) return call.run();
+        if (!handle.bound()) {
+            ensureConnected();
+            handle.bind(current == null ? "" : current.targetId);
+        }
+        try { return onTab(handle.targetId(), call); }
+        catch (IOException e) {
+            if (e.getMessage() != null && e.getMessage().startsWith("标签页不存在")) handle.reset();
+            throw e;
+        }
+    }
+
+    private Tab lookupTab(String targetId) throws IOException {
+        if (!flatten) { switchLegacy(targetId); return current; }
+        Tab tab = tabs.get(targetId);
+        if (tab != null && !tab.detached) return tab;
+        Tab found = attachExisting(targetId, true);
+        return found;
+    }
+
+    /** 已知 targetId 的页签不在表里（附着后第一次用、或别的客户端先附着过）：确认还在就附着 */
+    private Tab attachExisting(String targetId, boolean required) throws IOException {
+        for (JsonObject t : pageTargets()) {
+            if (targetId.equals(value(t, "targetId")) && value(t, "type").equals("page")) return attach(targetId);
+        }
+        if (required) throw new IOException("标签页不存在: " + targetId + "（可能已关闭或浏览器已重启；可用 tabs 查看后 switch_tab）");
+        return null;
+    }
+
+    /** 直连只有一条连接：切页签就是断开再连那个页面的端点（老路径） */
+    private void switchLegacy(String targetId) throws IOException {
+        JsonArray pages = JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();
+        String endpoint = null, url = "";
+        for (JsonElement e : pages) { JsonObject p = e.getAsJsonObject(); if (targetId.equals(value(p, "id"))) { endpoint = value(p, "webSocketDebuggerUrl"); url = value(p, "url"); break; } }
+        if (endpoint == null || endpoint.isEmpty()) throw new IOException("标签页不存在: " + targetId);
+        client.disconnect(); current = null; client.connect(endpoint); current = new Tab("", null); currentUrl = url; enableDomains();
+    }
+
+    private void invalidateAccessibilitySnapshot() {
+        Tab tab = current;
+        if (tab == null) return;
+        tab.accessibilitySnapshotVersion++;
+        tab.accessibilitySnapshot = null;
     }
 
     public synchronized String open(String url) throws IOException {
@@ -96,9 +391,9 @@ public class BrowserSession {
         enableDomains();
         JsonObject params = new JsonObject();
         params.addProperty("url", url);
-        JsonObject navigation = client.command("Page.navigate", params);
+        JsonObject navigation = cmd("Page.navigate", params);
         if (navigation.has("errorText")) throw new IOException("导航失败: " + navigation.get("errorText").getAsString());
-        helperInjected = false;
+        current.helperInjected = false;
         invalidateAccessibilitySnapshot();
         currentUrl = url;
         if (navigation.has("loaderId")) waitForLoader(navigation.get("loaderId").getAsString(),15000);
@@ -110,13 +405,13 @@ public class BrowserSession {
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
-        JsonObject history = client.command("Page.getNavigationHistory", new JsonObject());
+        JsonObject history = cmd("Page.getNavigationHistory", new JsonObject());
         int index = history.get("currentIndex").getAsInt();
         if (index <= 0) throw new IOException("没有可后退的历史页面");
         JsonObject back = new JsonObject();
         back.addProperty("entryId", history.getAsJsonArray("entries").get(index - 1).getAsJsonObject().get("id").getAsInt());
-        client.command("Page.navigateToHistoryEntry", back);
-        helperInjected = false;
+        cmd("Page.navigateToHistoryEntry", back);
+        current.helperInjected = false;
         invalidateAccessibilitySnapshot();
         waitForPage(15000);
         return "已后退";
@@ -126,8 +421,8 @@ public class BrowserSession {
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
-        client.command("Page.reload", new JsonObject());
-        helperInjected = false;
+        cmd("Page.reload", new JsonObject());
+        current.helperInjected = false;
         invalidateAccessibilitySnapshot();
         waitForPage(15000);
         return "已刷新";
@@ -135,14 +430,14 @@ public class BrowserSession {
 
     /** 等待页面加载完成(readyState=complete,上限 timeoutMs;未连接/SPA 无 load 事件时不阻塞) */
     public synchronized void waitForPage(int timeoutMs) throws IOException {
-        if (!client.isConnected()) return; // 未连接由后续 ensureConnected 负责
+        if (!client.isConnected() || current == null) return; // 未连接由后续 ensureConnected 负责
         long deadline = BrowserReliability.deadline(timeoutMs);
         while (System.nanoTime() < deadline) {
             try {
                 JsonObject params = new JsonObject();
                 params.addProperty("expression", "document.readyState");
                 params.addProperty("returnByValue", true);
-                JsonObject r = client.command("Runtime.evaluate", params);
+                JsonObject r = cmd("Runtime.evaluate", params);
                 if(r.has("exceptionDetails"))throw new IOException("JS 异常: "+r.getAsJsonObject("exceptionDetails"));
                 if (r.has("result") && r.getAsJsonObject("result").has("value")
                         && "complete".equals(r.getAsJsonObject("result").get("value").getAsString())) {
@@ -160,7 +455,7 @@ public class BrowserSession {
     private void waitForLoader(String loaderId,int timeoutMs)throws IOException {
         long end=BrowserReliability.deadline(timeoutMs);
         do {
-            JsonObject tree=client.command("Page.getFrameTree",new JsonObject());
+            JsonObject tree=cmd("Page.getFrameTree",new JsonObject());
             if(tree.has("frameTree")&&loaderId.equals(value(tree.getAsJsonObject("frameTree").getAsJsonObject("frame"),"loaderId")))return;
             ArtifactVerifier.pause(100);
         }while(System.nanoTime()<end);
@@ -182,7 +477,7 @@ public class BrowserSession {
         // 语义click/SPA/用户导航可替换document，不能仅依赖Java侧helperInjected缓存。
         params.addProperty("expression", "if(typeof window.__minion_set_value!=='function'){"+SET_VALUE_HELPER+"}\n"+expression);
         params.addProperty("returnByValue", true);
-        JsonObject r = client.command("Runtime.evaluate", params);
+        JsonObject r = cmd("Runtime.evaluate", params);
         if (r.has("exceptionDetails")) {
             String text = r.getAsJsonObject("exceptionDetails").get("text").getAsString();
             throw new IOException("JS 异常: " + text + consoleErrors(3));
@@ -197,7 +492,7 @@ public class BrowserSession {
         ensureConnected();
         JsonObject params = new JsonObject();
         if (fullPage) params.addProperty("captureBeyondViewport", true);
-        JsonObject r = client.command("Page.captureScreenshot", params);
+        JsonObject r = cmd("Page.captureScreenshot", params);
         if (!r.has("data")) return "截图失败: 无数据";
         byte[] png = Base64.getDecoder().decode(r.get("data").getAsString());
         Path target = Paths.get(absPath);
@@ -279,14 +574,15 @@ public class BrowserSession {
 
     /** 当前页面信息:标题 + URL(已连接时实时查询;未连接提示先 open) */
     public String pageInfo() {
-        if (!client.isConnected()) {
+        Tab tab = current;
+        if (!client.isConnected() || tab == null) {
             return "当前页面: (未打开,可用 action=open 打开)";
         }
         try {
             JsonObject params = new JsonObject();
             params.addProperty("expression", "document.title + ' | ' + location.href");
             params.addProperty("returnByValue", true);
-            JsonObject r = client.command("Runtime.evaluate", params);
+            JsonObject r = client.command(tab.sessionId, "Runtime.evaluate", params);
             if (r.has("result") && r.getAsJsonObject("result").has("value")) {
                 return "当前页面: " + r.getAsJsonObject("result").get("value").getAsString();
             }
@@ -319,26 +615,60 @@ public class BrowserSession {
     /** 使用 CDP 为 file input 设置本机文件，绕过脚本无法写入 input.files 的浏览器限制。 */
     public synchronized String upload(String selector, List<String> files) throws IOException {
         assertAutomaticAllowed();
-        return uploadUnchecked(selector,files);
+        return uploadUnchecked(selector, "", files);
     }
 
-    synchronized String uploadUnchecked(String selector, List<String> files) throws IOException {
+    /** selector 在顶层文档里找；给了 frameSelector 就在那个 frame 的文档里找（同源 frame，跨域报错不回退顶层）。 */
+    synchronized String uploadUnchecked(String selector, String frame, List<String> files) throws IOException {
         ensureConnected();
-        JsonObject doc=client.command("DOM.getDocument",new JsonObject());
-        int root=doc.getAsJsonObject("root").get("nodeId").getAsInt();
-        JsonObject query=new JsonObject();query.addProperty("nodeId",root);query.addProperty("selector",selector);
-        JsonObject result=client.command("DOM.querySelectorAll",query);JsonArray nodes=result.getAsJsonArray("nodeIds");
-        if(nodes==null||nodes.size()!=1)throw new IOException("上传控件必须唯一匹配: "+selector);
-        int node=nodes.get(0).getAsInt();
-        JsonObject params=new JsonObject();params.addProperty("nodeId",node);JsonArray paths=new JsonArray();for(String file:files)paths.add(file);params.add("files",paths);
-        client.command("DOM.setFileInputFiles",params);
-        return "已选择 "+files.size()+" 个文件（尚未验证上传成功，必须核对服务端页面回执）";
+        int node = 0;
+        String objectId = "";
+        if (frame.isEmpty()) {
+            JsonObject doc = cmd("DOM.getDocument", new JsonObject());
+            int root = doc.getAsJsonObject("root").get("nodeId").getAsInt();
+            JsonObject query = new JsonObject(); query.addProperty("nodeId", root); query.addProperty("selector", selector);
+            JsonObject result = cmd("DOM.querySelectorAll", query); JsonArray nodes = result.getAsJsonArray("nodeIds");
+            if (nodes == null || nodes.size() != 1) throw new IOException("上传控件必须唯一匹配: " + selector);
+            node = nodes.get(0).getAsInt();
+        } else {
+            // 直接用远程对象 id：这个会话没取过 DOM.getDocument，requestNode 换出来的 nodeId 是 0
+            objectId = nodeInFrame(frame, selector);
+        }
+        setFiles(current.sessionId, node, 0, objectId, files);
+        return "已选择 " + files.size() + " 个文件（尚未验证上传成功，必须核对服务端页面回执）";
+    }
+
+    /** 在 frameSelector 指向的文档里按选择器取唯一节点，返回它的远程对象 id；匹配不唯一/不是同源 frame 都报错 */
+    private String nodeInFrame(String frame, String selector) throws IOException {
+        JsonObject params = new JsonObject();
+        params.addProperty("expression", "(function(){" + BrowserReliability.documentScript(frame)
+                + "var list=d.querySelectorAll(" + BrowserReliability.js(selector) + ");if(list.length!==1)throw Error('上传控件必须唯一匹配');return list[0];})()");
+        JsonObject r = cmd("Runtime.evaluate", params);
+        if (r.has("exceptionDetails")) {
+            JsonObject detail = r.getAsJsonObject("exceptionDetails");
+            String reason = value(detail.getAsJsonObject("exception"), "description");
+            throw new IOException("frame 内取不到上传控件: " + (reason.isEmpty() ? value(detail, "text") : reason));
+        }
+        String objectId = r.has("result") ? value(r.getAsJsonObject("result"), "objectId") : "";
+        if (objectId.isEmpty()) throw new IOException("frame 内取不到上传控件: " + selector);
+        return objectId;
+    }
+
+    /** DOM.setFileInputFiles：节点标识（nodeId / backendNodeId / objectId）只在拿到它的那条会话里有意义，会话必须跟节点走 */
+    private void setFiles(String sessionId, int nodeId, int backendNodeId, String objectId, List<String> files) throws IOException {
+        JsonObject params = new JsonObject();
+        if (nodeId > 0) params.addProperty("nodeId", nodeId);
+        if (backendNodeId > 0) params.addProperty("backendNodeId", backendNodeId);
+        if (objectId != null && !objectId.isEmpty()) params.addProperty("objectId", objectId);
+        JsonArray paths = new JsonArray(); for (String file : files) paths.add(file);
+        params.add("files", paths);
+        cmdInFrame(sessionId, "DOM.setFileInputFiles", params);
     }
 
     public synchronized String configureDownloads(String path) throws IOException {
         assertAutomaticAllowed();
         ensureConnected();JsonObject p=new JsonObject();p.addProperty("behavior","allow");p.addProperty("downloadPath",path);p.addProperty("eventsEnabled",true);
-        try{client.command("Browser.setDownloadBehavior",p);}catch(IOException e){client.command("Page.setDownloadBehavior",p);}
+        try{browserCommand("Browser.setDownloadBehavior",p);}catch(IOException e){cmd("Page.setDownloadBehavior",p);}
         downloadDirectory = Paths.get(path).toAbsolutePath().normalize(); downloadCursor = client.eventCursor();
         existingDownloads.clear();
         try(java.nio.file.DirectoryStream<Path> files=Files.newDirectoryStream(downloadDirectory)){
@@ -354,45 +684,174 @@ public class BrowserSession {
     }
 
     public synchronized String newTab(String url) throws IOException {
+        String id = createTab(url);
+        return "已创建标签页: "+(id.isEmpty()?"完成":id);
+    }
+
+    /** 新建页签并返回 targetId（直连的老路径拿不到 id 时为空串）；新页签不会自动成为当前页签 */
+    public synchronized String createTab(String url) throws IOException {
         assertAutomaticAllowed();
-        ensureConnected();JsonObject p=new JsonObject();p.addProperty("url",url==null||url.trim().isEmpty()?"about:blank":url);JsonObject r=client.command("Target.createTarget",p);
-        return "已创建标签页: "+(r.has("targetId")?r.get("targetId").getAsString():"完成");
+        ensureConnected();
+        JsonObject p=new JsonObject();p.addProperty("url",url==null||url.trim().isEmpty()?"about:blank":url);
+        return value(browserCommand("Target.createTarget",p),"targetId");
     }
 
     public synchronized String switchTab(String targetId) throws IOException {
         assertAutomaticAllowed();
-        JsonArray pages=JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();String endpoint=null,url="";
-        for(JsonElement e:pages){JsonObject p=e.getAsJsonObject();if(targetId.equals(value(p,"id"))){endpoint=value(p,"webSocketDebuggerUrl");url=value(p,"url");break;}}
-        if(endpoint==null||endpoint.isEmpty())throw new IOException("标签页不存在: "+targetId);
-        client.disconnect();domainsEnabled=false;helperInjected=false;invalidateAccessibilitySnapshot();client.connect(endpoint);currentUrl=url;enableDomains();
+        ensureConnected();
+        Tab tab = lookupTab(targetId);
+        current = tab;
+        String url = currentUrl;   // 直连路径在 lookupTab 里已经切过去并记下了地址
+        if (flatten) {
+            client.setDefaultSession(tab.sessionId);
+            enableDomains();
+            url = pageInfoUrl();
+            currentUrl = url;
+        }
         return "已切换标签页: "+targetId+"  "+url;
+    }
+
+    /** 当前页签的地址（查不到时退回上次 open 的地址） */
+    private String pageInfoUrl() {
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("expression", "location.href");
+            params.addProperty("returnByValue", true);
+            String url = value(client.command(current.sessionId, "Runtime.evaluate", params).getAsJsonObject("result"), "value");
+            return url.isEmpty() ? currentUrl : url;
+        } catch (RuntimeException | IOException ignored) { return currentUrl; }
+    }
+
+    public synchronized String closeTab(String targetId) throws IOException {
+        assertAutomaticAllowed();
+        ensureConnected();JsonObject p=new JsonObject();p.addProperty("targetId",targetId);browserCommand("Target.closeTarget",p);
+        Tab closed = tabs.remove(targetId);
+        if (closed != null) tabBySession.remove(closed.sessionId);
+        if (ownedTargetId.equals(targetId)) ownedTargetId = "";
+        if (closed != null && closed == current) current = null;
+        return "已关闭标签页: "+targetId;
+    }
+
+    private static String value(JsonObject o,String key){return o!=null&&o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():"";}
+    private static String text(JsonObject o,String key){return value(o,key);}
+    private static int integer(JsonObject o,String key,int fallback){
+        try{return o!=null&&o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsInt():fallback;}
+        catch(RuntimeException invalid){return fallback;}
+    }
+
+    private List<JsonObject> eventData(String prefix) {
+        List<JsonObject> out = new java.util.ArrayList<JsonObject>();
+        for (JsonObject e : client.events(prefix)) out.add(e.has("params") ? e.getAsJsonObject("params") : e);
+        return out;
+    }
+
+    /** 本页签下挂着的跨进程 iframe 会话：[frameId, sessionId]，按 frameId 排序让每次快照的编号稳定 */
+    private List<String[]> frameSessions(Tab tab) {
+        List<String[]> out = new ArrayList<String[]>();
+        for (Map.Entry<String, String> e : frameBySession.entrySet())
+            if (tab == tabBySession.get(e.getKey())) out.add(new String[]{e.getValue(), e.getKey()});
+        Collections.sort(out, new Comparator<String[]>() {
+            @Override public int compare(String[] a, String[] b) { return a[0].compareTo(b[0]); }
+        });
+        return out;
+    }
+
+    /**
+     * 列出页签里的全部 frame。Page.getFrameTree 只有进程内的 frame（远程 frame 不在内），
+     * 跨进程 iframe 各自在它的会话上再取一次，根节点的 parentId 指回它的父 frame。
+     */
+    private FrameList collectFrames(Tab tab) throws IOException {
+        FrameList out = new FrameList();
+        JsonObject tree = cmd(tab, "Page.getFrameTree", new JsonObject());
+        if (!tree.has("frameTree") || !tree.get("frameTree").isJsonObject()) return out;
+        // 进程内 frame 的 sessionId 记为 null（= 与页签同会话）；只有跨进程 iframe 才有自己的会话
+        walkLocal(tree.getAsJsonObject("frameTree"), "", null, out, new int[1]);
+        for (FrameInfo first : out.byId.values()) { out.main = first; break; }
+        List<String[]> sessions = frameSessions(tab);
+        int[] remoteOrder = {1000};
+        for (int pass = 0; pass < 4; pass++) {
+            int before = out.byId.size();
+            for (String[] fs : sessions) {
+                if (out.byId.containsKey(fs[0])) continue;
+                try {
+                    JsonObject t = client.command(fs[1], "Page.getFrameTree", new JsonObject());
+                    if (!t.has("frameTree") || !t.get("frameTree").isJsonObject()) continue;
+                    JsonObject root = t.getAsJsonObject("frameTree").getAsJsonObject("frame");
+                    // 父 frame 还没入表（嵌套在另一个跨进程 iframe 里）：等下一轮
+                    if (!value(root, "parentId").isEmpty() && !out.byId.containsKey(value(root, "parentId"))) continue;
+                    walkLocal(t.getAsJsonObject("frameTree"), value(root, "parentId"), fs[1], out, remoteOrder);
+                } catch (IOException gone) { /* 这个跨进程 iframe 已经随导航离开了 */ }
+            }
+            if (out.byId.size() == before) break;
+        }
+        return out;
+    }
+
+    private static void walkLocal(JsonObject node, String parentId, String sessionId, FrameList out, int[] counter) {
+        if (!node.has("frame") || !node.get("frame").isJsonObject()) return;
+        JsonObject frame = node.getAsJsonObject("frame");
+        FrameInfo info = new FrameInfo();
+        info.frameId = value(frame, "id"); info.parentId = parentId; info.sessionId = sessionId; info.url = value(frame, "url");
+        info.order = counter[0]++;
+        if (!info.frameId.isEmpty() && !out.byId.containsKey(info.frameId)) out.byId.put(info.frameId, info);
+        if (node.has("childFrames") && node.get("childFrames").isJsonArray())
+            for (JsonElement child : node.getAsJsonArray("childFrames")) if (child.isJsonObject()) walkLocal(child.getAsJsonObject(), info.frameId, sessionId, out, counter);
+    }
+
+    /** 父子在前的深度优先顺序（同一父 frame 下先进程内的、后跨进程的），最多 MAX_FRAMES 个 */
+    private static List<FrameInfo> orderFrames(FrameList frames) {
+        List<FrameInfo> out = new ArrayList<FrameInfo>();
+        if (frames.main == null) return out;
+        List<FrameInfo> all = new ArrayList<FrameInfo>(frames.byId.values());
+        Collections.sort(all, new Comparator<FrameInfo>() {
+            @Override public int compare(FrameInfo a, FrameInfo b) {
+                return a.order != b.order ? Integer.compare(a.order, b.order) : a.frameId.compareTo(b.frameId);
+            }
+        });
+        java.util.Set<String> visited = new java.util.HashSet<String>();
+        java.util.ArrayDeque<FrameInfo> stack = new java.util.ArrayDeque<FrameInfo>();
+        stack.push(frames.main);
+        while (!stack.isEmpty() && out.size() < MAX_FRAMES) {
+            FrameInfo frame = stack.pop();
+            if (!visited.add(frame.frameId)) continue;
+            out.add(frame);
+            List<FrameInfo> children = new ArrayList<FrameInfo>();
+            for (FrameInfo candidate : all) if (candidate.parentId.equals(frame.frameId)) children.add(candidate);
+            for (int i = children.size() - 1; i >= 0; i--) stack.push(children.get(i));
+        }
+        return out;
     }
 
     /**
      * Read the current page's accessibility tree and assign model-facing refs e1..eN.
      * Layout bounds are best-effort; semantic nodes remain usable when DOMSnapshot is unavailable.
+     *
+     * <p>子 frame 的内容不在主框架的 AX 树里（主树里只有一个 Iframe 节点），要逐帧取：进程内 frame 用 frameId
+     * 在页签会话上取，跨进程 iframe 在它自己的会话上取。引用全页连续编号，子 frame 带 f 前缀（f1:e12）。</p>
      */
     public synchronized JsonObject accessibilitySnapshot() throws IOException {
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
-        client.command("Accessibility.enable", new JsonObject());
-        client.command("DOM.enable", new JsonObject());
+        Tab tab = current;
+        cmd("Accessibility.enable", new JsonObject());
+        cmd("DOM.enable", new JsonObject());
+        FrameList frames = collectFrames(tab);
         JsonObject treeParams = new JsonObject();
         treeParams.addProperty("depth", -1);
         treeParams.addProperty("fetchRelatives", false);
-        JsonObject tree = client.command("Accessibility.getFullAXTree", treeParams);
+        JsonObject mainTree = cmd("Accessibility.getFullAXTree", treeParams);
         JsonObject domSnapshot = new JsonObject();
         try {
             JsonObject params = new JsonObject();
             params.addProperty("includeDOMRects", true);
-            domSnapshot = client.command("DOMSnapshot.captureSnapshot", params);
+            domSnapshot = cmd("DOMSnapshot.captureSnapshot", params);
         } catch (IOException unavailable) {
             // Bounds are advisory. Visibility filtering still uses CDP's ignored/hidden flags.
         }
         int width = 0, height = 0;
         try {
-            JsonObject metrics = client.command("Page.getLayoutMetrics", new JsonObject());
+            JsonObject metrics = cmd("Page.getLayoutMetrics", new JsonObject());
             JsonObject viewport = metrics.has("cssLayoutViewport")
                     ? metrics.getAsJsonObject("cssLayoutViewport")
                     : metrics.has("layoutViewport") ? metrics.getAsJsonObject("layoutViewport") : null;
@@ -402,28 +861,146 @@ public class BrowserSession {
             }
         } catch (IOException ignored) { }
         JsonObject page = reliability.probe("", "", false);
-        long version = ++accessibilitySnapshotVersion;
-        AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(
-                tree, domSnapshot, width, height, version,
+        List<AccessibilitySnapshot.Frame> parts = new ArrayList<AccessibilitySnapshot.Frame>();
+        List<FrameInfo> ordered = orderFrames(frames);
+        FrameInfo main = ordered.isEmpty() ? null : ordered.get(0);
+        parts.add(new AccessibilitySnapshot.Frame(main == null ? "" : main.frameId, null, "", main == null ? "" : main.url, mainTree, domSnapshot));
+        for (int i = 1; i < ordered.size(); i++) {
+            FrameInfo f = ordered.get(i);
+            JsonObject params = new JsonObject();
+            params.addProperty("depth", -1);
+            params.addProperty("fetchRelatives", false);
+            JsonObject ax;
+            try {
+                if (f.sessionId == null) {
+                    params.addProperty("frameId", f.frameId);
+                    ax = cmd(tab, "Accessibility.getFullAXTree", params);
+                } else {
+                    ax = client.command(f.sessionId, "Accessibility.getFullAXTree", params);
+                }
+            } catch (IOException gone) {
+                continue; // 这个 frame 在取树的过程中随导航消失了，本次快照不含它
+            }
+            parts.add(new AccessibilitySnapshot.Frame(f.frameId, f.sessionId, f.parentId, f.url, ax,
+                    f.sessionId == null ? domSnapshot : null));
+        }
+        long version = ++tab.accessibilitySnapshotVersion;
+        AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(parts, width, height, version,
                 value(page, "pageVersion"), value(page, "title"), value(page, "url"));
-        accessibilitySnapshot = snapshot;
-        return snapshot.toJson();
+        noteFrameVersions(tab, snapshot);
+        tab.accessibilitySnapshot = snapshot;
+        JsonObject out = snapshot.toJson();
+        if (frames.byId.size() > ordered.size()) out.addProperty("framesTruncated", true);
+        return out;
     }
 
-    /** Execute a semantic action against a ref from the latest accessibility snapshot. */
+    /** 记下每个子 frame 取快照时的文档版本：之后在它里面做动作前要原样对上，对不上就是 stale_page */
+    private void noteFrameVersions(Tab tab, AccessibilitySnapshot snapshot) throws IOException {
+        String objectGroup = "minion-axv-" + UUID.randomUUID();
+        try {
+            for (final AccessibilitySnapshot.Frame frame : snapshot.frames()) {
+                if (frame.frameId.isEmpty()) continue;
+                List<AccessibilitySnapshot.Ref> refs = snapshot.refsOf(labelOf(snapshot, frame.frameId));
+                if (refs.isEmpty()) continue;
+                final AccessibilitySnapshot.Ref ref = refs.get(0);
+                String sessionId = ref.sessionFor(tab.sessionId);
+                JsonObject resolve = new JsonObject();
+                resolve.addProperty("backendNodeId", ref.backendNodeId);
+                resolve.addProperty("objectGroup", objectGroup);
+                JsonObject resolved = cmdInFrame(sessionId, "DOM.resolveNode", resolve);
+                String objectId = resolved.has("object") ? value(resolved.getAsJsonObject("object"), "objectId") : "";
+                if (objectId.isEmpty()) continue;
+                JsonObject version = callOn(objectGroup, sessionId, objectId, docVersionFunction());
+                if (!value(version, "version").isEmpty()) snapshot.noteFrameVersion(frame.frameId, value(version, "version"));
+            }
+        } catch (IOException unavailable) {
+            // 取不到版本不算失败：没有记录版本的 frame 在动作时不做版本比对
+        } finally {
+            release(objectGroup, tab.sessionId);
+            for (AccessibilitySnapshot.Frame frame : snapshot.frames()) release(objectGroup, frame.sessionId);
+        }
+    }
+
+    private void release(String objectGroup, String sessionId) {
+        try {
+            JsonObject release = new JsonObject();
+            release.addProperty("objectGroup", objectGroup);
+            cmdInFrame(sessionId, "Runtime.releaseObjectGroup", release);
+        } catch (IOException ignored) { }
+    }
+
+    private static String labelOf(AccessibilitySnapshot snapshot, String frameId) {
+        for (AccessibilitySnapshot.Ref ref : snapshot.refs()) if (ref.frameId.equals(frameId)) return ref.frameRef;
+        return "";
+    }
+
+    /** 文档版本：与 BrowserReliability.script 里的 version() 同一套（首次调用时挂 MutationObserver），在节点自己的执行环境里跑 */
+    private static String docVersionExpression() {
+        return "(function(x){if(!x)return '';if(!x.__minionVersion){x.__minionVersion={id:Date.now()+'-'+Math.random(),rev:0};"
+                + "try{var ob=new x.defaultView.MutationObserver(function(){x.__minionVersion.rev++});"
+                + "ob.observe(x,{subtree:true,childList:true,attributes:true,characterData:true});x.__minionVersion.ob=ob;}catch(e){}}"
+                + "return x.__minionVersion.id+'|'+x.location.href+'|'+x.__minionVersion.rev;})";
+    }
+
+    private static String docVersionFunction() {
+        return "function(){return {version:(" + docVersionExpression() + ")(this.ownerDocument)};}";
+    }
+
+    /** 在节点对象上执行函数（带 objectGroup 便于回收）；JS 异常按失败处理 */
+    JsonObject callOn(String objectGroup, String sessionId, String objectId, String function, String... args) throws IOException {
+        JsonObject call = new JsonObject();
+        call.addProperty("objectId", objectId);
+        call.addProperty("objectGroup", objectGroup);
+        call.addProperty("returnByValue", true);
+        call.addProperty("awaitPromise", false);
+        call.addProperty("functionDeclaration", function);
+        if (args.length > 0) {
+            JsonArray arguments = new JsonArray();
+            for (String arg : args) { JsonObject a = new JsonObject(); a.addProperty("value", arg); arguments.add(a); }
+            call.add("arguments", arguments);
+        }
+        JsonObject response = cmdInFrame(sessionId, "Runtime.callFunctionOn", call);
+        if (response.has("exceptionDetails")) {
+            throw new IOException("AX 动作 JS 异常: " + value(response.getAsJsonObject("exceptionDetails"), "text"));
+        }
+        return response.has("result") && response.get("result").isJsonObject() && response.getAsJsonObject("result").has("value")
+                && response.getAsJsonObject("result").get("value").isJsonObject()
+                ? response.getAsJsonObject("result").getAsJsonObject("value") : new JsonObject();
+    }
+
+    /** 动作还没发出去就确定不会执行（被遮挡、不是文件框、frame 已不在） */
+    private static final class NotExecuted extends IOException {
+        NotExecuted(String reason) { super("AX 动作明确未执行: " + reason); }
+    }
+
+    /** 发送前的准备结果：nativeInput=true 走 CDP 原生输入，否则走脚本 */
+    private static final class Plan {
+        String objectId, frameSession;
+        boolean nativeInput;
+        double x, y;
+        String before = "";
+    }
+
+    /** 一次 ref 动作的定位信息 */
+    private static final class FrameGeometry { double offsetX, offsetY; String outermostFrameId = ""; }
+
+    /**
+     * Execute a semantic action against a ref from the latest accessibility snapshot.
+     * click/hover 走 CDP 鼠标事件、type 走 Input.insertText（isTrusted=true，老系统的 isTrusted 校验能过）；
+     * 拿不到可见盒模型时才退回脚本 click()。目标在哪个 frame 就在哪条会话上解析。
+     */
     public synchronized JsonObject accessibilityAction(String action, JsonObject args) throws IOException {
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
-        AccessibilitySnapshot snapshot = accessibilitySnapshot;
+        Tab tab = current;
+        AccessibilitySnapshot snapshot = tab.accessibilitySnapshot;
         String rawRef = text(args, "ref");
         AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(rawRef);
         if (snapshot == null || target == null)
             throw new IOException("ref 不存在或快照已失效；请先执行 action=ax_snapshot");
-        if (!text(args, "frameSelector").isEmpty())
-            throw new IOException("ref 动作只作用于顶层 AX 快照；iframe 请使用明确 selector");
         String expected = text(args, "expectedVersion");
-        boolean sideEffect = Arrays.asList("click", "type", "select").contains(action);
+        boolean sideEffect = Arrays.asList("click", "type", "select", "upload").contains(action);
         if (expected.isEmpty() && sideEffect)
             throw new IOException("ref 动作需要 ax_snapshot 返回的 expectedVersion；未执行");
         if (!expected.isEmpty() && !expected.equals("ax-" + snapshot.version())
@@ -438,11 +1015,12 @@ public class BrowserSession {
                 && !snapshot.pageVersion().equals(text(beforePage, "pageVersion")))
             throw new IOException("stale_page: AX 快照生成后页面已变化，请重新执行 ax_snapshot；未执行");
 
+        // 回执到哪个文档里核对由 frameSelector / receiptFrame 指定；目标在哪由 ref（连同它的 frame）决定
         String receiptSelector = text(args, "receiptSelector");
         if ("click".equals(action)) {
             if (receiptSelector.isEmpty())
                 throw new IOException("click 必须指定动作后 receiptSelector，禁止无回执提交");
-            JsonObject prior = reliability.probe(receiptSelector, "", false);
+            JsonObject prior = receiptProbe(args, receiptSelector, false);
             if (BrowserReliability.matches(prior, text(args, "receiptText"))) {
                 JsonObject out = new JsonObject();
                 out.addProperty("status", "already_satisfied");
@@ -452,40 +1030,39 @@ public class BrowserSession {
                 return out;
             }
         }
+        if ("upload".equals(action) && files(args).isEmpty())
+            throw new IOException("upload 需要上传的文件路径；未执行");
 
         String objectGroup = "minion-ax-" + UUID.randomUUID();
+        String frameSession = target.sessionFor(tab.sessionId);
         boolean uncertainStarted = false;
         boolean definiteNoExecution = false;
         try {
             JsonObject resolve = new JsonObject();
             resolve.addProperty("backendNodeId", target.backendNodeId);
             resolve.addProperty("objectGroup", objectGroup);
-            JsonObject resolved = client.command("DOM.resolveNode", resolve);
+            JsonObject resolved = cmdInFrame(frameSession, "DOM.resolveNode", resolve);
             if (!resolved.has("object") || !resolved.getAsJsonObject("object").has("objectId"))
                 throw new IOException("AX ref 无法解析到 DOM 节点；未执行");
             String objectId = resolved.getAsJsonObject("object").get("objectId").getAsString();
 
-            JsonObject call = new JsonObject();
-            call.addProperty("objectId", objectId);
-            call.addProperty("returnByValue", true);
-            call.addProperty("awaitPromise", false);
-            call.addProperty("functionDeclaration", accessibilityFunction());
-            JsonArray arguments = new JsonArray();
-            JsonObject actionArg = new JsonObject(); actionArg.addProperty("value", action); arguments.add(actionArg);
-            JsonObject valueArg = new JsonObject(); valueArg.addProperty("value", text(args, "value")); arguments.add(valueArg);
-            call.add("arguments", arguments);
+            String value = text(args, "value");
+            // 节点状态 + 所在 frame 的版本 + 滚动/聚焦 + 坐标与命中：这些都还没发出动作，失败就是「明确未执行」
+            JsonObject state = callOn(objectGroup, frameSession, objectId, precheckFunction(), action, value);
+            if (!"true".equals(value(state, "executed"))) {
+                definiteNoExecution = true;
+                throw new IOException("AX 动作明确未执行: " + value(state, "reason"));
+            }
+            String recorded = snapshot.frameVersion(target.frameId);
+            String currentVersion = value(state, "docVersion");
+            if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
+                throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
+            Plan plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value);
             if (sideEffect) {
                 reliability.beginUncertain("ax_" + action + ":" + target.ref);
                 uncertainStarted = true;
             }
-            JsonObject response = client.command("Runtime.callFunctionOn", call);
-            if (response.has("exceptionDetails")) {
-                throw new IOException("AX 动作 JS 异常: "
-                        + value(response.getAsJsonObject("exceptionDetails"), "text"));
-            }
-            JsonObject observed = response.has("result") && response.getAsJsonObject("result").has("value")
-                    && response.getAsJsonObject("result").get("value").isJsonObject()
-                    ? response.getAsJsonObject("result").getAsJsonObject("value") : new JsonObject();
+            JsonObject observed = executeRef(tab, target, objectGroup, plan, action, value, files(args));
             if (!"true".equals(value(observed, "executed"))) {
                 if (uncertainStarted) {
                     reliability.finishUncertain();
@@ -499,7 +1076,7 @@ public class BrowserSession {
             if ("click".equals(action)) {
                 long end = BrowserReliability.deadline(integer(args, "timeoutMs", 10000));
                 do {
-                    after = reliability.probe(receiptSelector, "", false);
+                    after = receiptProbe(args, receiptSelector, false);
                     if (BrowserReliability.bool(after, "authRequired"))
                         throw new IOException("动作后登录失效/验证码");
                     if (BrowserReliability.matches(after, text(args, "receiptText"))) break;
@@ -518,14 +1095,20 @@ public class BrowserSession {
             receipt.addProperty("status", "passed");
             receipt.addProperty("action", action);
             receipt.addProperty("ref", target.ref);
+            receipt.addProperty("frame", target.frameRef);
+            receipt.addProperty("input", value(observed, "input"));
             receipt.addProperty("role", target.role);
             receipt.addProperty("name", target.name);
             receipt.addProperty("snapshotVersion", "ax-" + snapshot.version());
             receipt.add("beforePage", beforePage);
             receipt.add("afterPage", after);
+            if ("click".equals(action)) receipt.add("receipt", after);   // 动作后核对到的那份回执
             receipt.add("executedNode", observed);
             reliability.addReceipt(receipt);
             return receipt;
+        } catch (NotExecuted e) {
+            definiteNoExecution = true;
+            throw e;
         } catch (IOException e) {
             if (uncertainStarted) {
                 reliability.failedUncertain("AX ref 动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
@@ -534,14 +1117,222 @@ public class BrowserSession {
             if (definiteNoExecution) throw e;
             throw new IOException(e.getMessage(), e);
         } finally {
-            try {
-                JsonObject release = new JsonObject();
-                release.addProperty("objectGroup", objectGroup);
-                client.command("Runtime.releaseObjectGroup", release);
-            } catch (IOException ignored) { }
+            release(objectGroup, frameSession);
+            release(objectGroup, tab.sessionId);
         }
     }
 
+    /** 发送动作前的定位：聚焦/滚动、取盒模型、frame 坐标换算、命中测试 */
+    private Plan planRef(Tab tab, AccessibilitySnapshot snapshot, AccessibilitySnapshot.Ref target,
+                         String objectGroup, String frameSession, String objectId, String action, String value) throws IOException {
+        Plan plan = new Plan();
+        plan.objectId = objectId;
+        plan.frameSession = frameSession;
+        JsonObject prepared = callOn(objectGroup, frameSession, objectId, prepareFunction(), action, value);
+        if (!"true".equals(value(prepared, "executed")))
+            throw new NotExecuted(value(prepared, "reason"));
+        if ("type".equals(action)) {
+            // 聚焦不了（不可编辑的节点、或被 inert 挡住）：文本会打进别的元素，必须退回脚本赋值
+            plan.nativeInput = "true".equals(value(prepared, "focused"));
+            plan.before = value(prepared, "before");
+            return plan;
+        }
+        if ("upload".equals(action)) {
+            JsonObject kind = callOn(objectGroup, frameSession, objectId,
+                    "function(){return {executed:this.tagName==='INPUT'&&String(this.type).toLowerCase()==='file'};}");
+            if (!"true".equals(value(kind, "executed"))) throw new NotExecuted("not_file_input");
+            plan.nativeInput = true;
+            return plan;
+        }
+        // select / scroll_into_view 走脚本（scroll_into_view 的滚动已经在 prepare 里做完）
+        if (!"click".equals(action) && !"hover".equals(action)) return plan;
+        try {
+            double[] box = contentBox(frameSession, target.backendNodeId);
+            // 没有可见盒模型（display:contents、零尺寸的自绘控件、取不到位置）：退回脚本
+            if (box == null || box[2] <= 0 || box[3] <= 0) return plan;
+            // frame 内的遮挡判断要用 frame 自己的坐标系（getBoundingClientRect）；盒模型可能是主视口坐标
+            JsonObject local = prepared.has("rect") && prepared.get("rect").isJsonObject() ? prepared.getAsJsonObject("rect") : null;
+            if (local == null) return plan;
+            if (!"true".equals(value(callOn(objectGroup, frameSession, objectId, hitSelfFunction(),
+                    local.get("x").getAsString(), local.get("y").getAsString(),
+                    local.get("width").getAsString(), local.get("height").getAsString()), "hit")))
+                throw new NotExecuted("covered");
+            FrameGeometry geometry = frameGeometry(tab, snapshot, target);
+            plan.x = geometry.offsetX + box[4];
+            plan.y = geometry.offsetY + box[5];
+            if (!geometry.outermostFrameId.isEmpty()) {
+                // 目标在子 frame 里：主文档的这个坐标上必须是那个 iframe 元素本身，不能是盖在上面的别的东西
+                JsonObject p = new JsonObject(); p.addProperty("frameId", geometry.outermostFrameId);
+                JsonObject owner = cmdInFrame(tab.sessionId, "DOM.getFrameOwner", p);
+                JsonObject resolve = new JsonObject();
+                resolve.addProperty("backendNodeId", owner.get("backendNodeId").getAsInt());
+                resolve.addProperty("objectGroup", objectGroup);
+                JsonObject resolved = cmdInFrame(tab.sessionId, "DOM.resolveNode", resolve);
+                String ownerObject = resolved.has("object") ? value(resolved.getAsJsonObject("object"), "objectId") : "";
+                if (ownerObject.isEmpty() || !"true".equals(value(callOn(objectGroup, tab.sessionId, ownerObject,
+                        hitOwnerFunction(), String.valueOf(plan.x), String.valueOf(plan.y)), "hit")))
+                    throw new NotExecuted("covered");
+            }
+            plan.nativeInput = true;
+        } catch (NotExecuted covered) {
+            throw covered;
+        } catch (IOException | RuntimeException noGeometry) {
+            // 取不到 frame 的位置就退回脚本路径（它自己还有一层 frame 内的遮挡判断）
+            plan.nativeInput = false;
+        }
+        return plan;
+    }
+
+    private JsonObject executeRef(Tab tab, AccessibilitySnapshot.Ref target, String objectGroup, Plan plan,
+                                  String action, String value, List<String> files) throws IOException {
+        JsonObject info = new JsonObject();
+        if ("upload".equals(action)) {
+            setFiles(plan.frameSession, 0, target.backendNodeId, null, files);
+            info.addProperty("executed", true);
+            info.addProperty("input", "native");
+            info.addProperty("files", files.size());
+            return info;
+        }
+        if ("type".equals(action) && plan.nativeInput) {
+            JsonObject insert = new JsonObject();
+            insert.addProperty("text", value);
+            cmdInFrame(tab.sessionId, "Input.insertText", insert);
+            info = callOn(objectGroup, plan.frameSession, plan.objectId, typeFinishFunction(), value, plan.before);
+            info.addProperty("input", "native");
+            return info;
+        }
+        if (plan.nativeInput) {
+            dispatchMouse(tab.sessionId, plan.x, plan.y, "click".equals(action));
+            info.addProperty("executed", true);
+            info.addProperty("input", "native");
+            info.addProperty("x", plan.x);
+            info.addProperty("y", plan.y);
+            return info;
+        }
+        info = callOn(objectGroup, plan.frameSession, plan.objectId, accessibilityFunction(), action, value);
+        info.addProperty("input", "js");
+        return info;
+    }
+
+    /** CDP 鼠标事件一律发在页签会话上：浏览器按坐标把事件路由到进程内或跨进程的 frame */
+    private void dispatchMouse(String sessionId, double x, double y, boolean click) throws IOException {
+        JsonObject move = new JsonObject();
+        move.addProperty("type", "mouseMoved"); move.addProperty("x", x); move.addProperty("y", y);
+        cmdInFrame(sessionId, "Input.dispatchMouseEvent", move);
+        if (!click) return;
+        JsonObject press = new JsonObject();
+        press.addProperty("type", "mousePressed"); press.addProperty("x", x); press.addProperty("y", y);
+        press.addProperty("button", "left"); press.addProperty("clickCount", 1);
+        cmdInFrame(sessionId, "Input.dispatchMouseEvent", press);
+        JsonObject release = new JsonObject();
+        release.addProperty("type", "mouseReleased"); release.addProperty("x", x); release.addProperty("y", y);
+        release.addProperty("button", "left"); release.addProperty("clickCount", 1);
+        cmdInFrame(sessionId, "Input.dispatchMouseEvent", release);
+    }
+
+    /**
+     * 目标所在 frame 的坐标系换算。进程内 frame 的盒模型本来就是主视口坐标；只有跨进程 iframe（有自己的会话）
+     * 的盒模型是相对它自己的视口，要用父 frame 里的 iframe 元素逐级把偏移加回来。
+     */
+    private FrameGeometry frameGeometry(Tab tab, AccessibilitySnapshot snapshot, AccessibilitySnapshot.Ref target) throws IOException {
+        FrameGeometry geometry = new FrameGeometry();
+        List<AccessibilitySnapshot.Frame> frames = snapshot.frames();
+        String mainId = frames.isEmpty() ? "" : frames.get(0).frameId;
+        if (target.frameId.isEmpty() || mainId.isEmpty()) return geometry;
+        String frameId = target.frameId;
+        java.util.Set<String> seen = new java.util.HashSet<String>();
+        for (int hop = 0; hop < 8 && !frameId.isEmpty() && !frameId.equals(mainId) && seen.add(frameId); hop++) {
+            AccessibilitySnapshot.Frame frame = snapshot.frame(frameId);
+            if (frame == null) break;
+            boolean topLevel = frame.parentId.isEmpty() || frame.parentId.equals(mainId);
+            String own = frame.sessionId == null ? tab.sessionId : frame.sessionId;
+            AccessibilitySnapshot.Frame parent = frame.parentId.equals(mainId) ? null : snapshot.frame(frame.parentId);
+            String parentSession = parent == null || parent.sessionId == null ? tab.sessionId : parent.sessionId;
+            if (topLevel) geometry.outermostFrameId = frameId;
+            if (own.equals(parentSession) && !topLevel) { frameId = frame.parentId; continue; }
+            JsonObject p = new JsonObject(); p.addProperty("frameId", frameId);
+            JsonObject owner = cmdInFrame(parentSession, "DOM.getFrameOwner", p);
+            double[] box = owner.has("backendNodeId") ? contentBox(parentSession, owner.get("backendNodeId").getAsInt()) : null;
+            if (box != null && !own.equals(parentSession)) { geometry.offsetX += box[0]; geometry.offsetY += box[1]; }
+            frameId = frame.parentId;
+        }
+        return geometry;
+    }
+
+    /** DOM.getBoxModel 的内容盒：[x, y, 宽, 高, 中心x, 中心y]；没有盒模型返回 null */
+    private double[] contentBox(String sessionId, int backendNodeId) throws IOException {
+        JsonObject p = new JsonObject(); p.addProperty("backendNodeId", backendNodeId);
+        return contentQuad(cmdInFrame(sessionId, "DOM.getBoxModel", p));
+    }
+
+    private static double[] contentQuad(JsonObject response) {
+        try {
+            JsonObject model = response.has("model") ? response.getAsJsonObject("model") : response;
+            JsonArray quad = model.getAsJsonArray("content");
+            if (quad == null || quad.size() < 8) return null;
+            double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
+            for (int i = 0; i < 8; i += 2) {
+                double px = quad.get(i).getAsDouble(), py = quad.get(i + 1).getAsDouble();
+                if (Double.isNaN(px) || Double.isNaN(py)) return null;
+                minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+                minY = Math.min(minY, py); maxY = Math.max(maxY, py);
+            }
+            return new double[]{minX, minY, maxX - minX, maxY - minY, (minX + maxX) / 2, (minY + maxY) / 2};
+        } catch (RuntimeException invalid) { return null; }
+    }
+
+    private static List<String> files(JsonObject args) {
+        List<String> out = new ArrayList<String>();
+        if (args.has("files") && args.get("files").isJsonArray())
+            for (JsonElement e : args.getAsJsonArray("files")) if (!e.isJsonNull()) out.add(e.getAsString());
+        return out;
+    }
+
+    /** 节点状态 + 所在 frame 的文档版本；不是可见、可用的节点就明确不执行 */
+    private static String precheckFunction() {
+        return "function(action,value){"
+                + "var e=this;if(!e||!e.isConnected)return {executed:false,reason:'not_connected'};"
+                + "var x=e.ownerDocument,w=x.defaultView;"
+                + "function visible(el){if(!el||!el.getClientRects().length)return false;for(var n=el;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
+                + "if(!visible(e))return {executed:false,reason:'not_visible'};"
+                + "var disabled=!!(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]'));"
+                + "if(disabled)return {executed:false,reason:'disabled'};"
+                + "return {executed:true,docVersion:(" + docVersionExpression() + ")(x)};}";
+    }
+
+    /** 点击/悬停先滚进视野；type 先聚焦并全选（insertText 会替换选中的旧值） */
+    private static String prepareFunction() {
+        return "function(action,value){"
+                + "var e=this,x=e.ownerDocument;"
+                + "if(action==='type'){var before=(e.value!==undefined&&e.value!==null)?String(e.value):String(e.textContent||'');e.focus();"
+                + "if(!e.isContentEditable&&e.getAttribute('contenteditable')===null&&e.select){try{e.select();}catch(err){}}"
+                + "return {executed:true,focused:x.activeElement===e,before:before};}"
+                + "e.scrollIntoView({block:'center',inline:'nearest'});var r=e.getBoundingClientRect();"
+                + "return {executed:true,rect:{x:r.left,y:r.top,width:r.width,height:r.height}};}";
+    }
+
+    /** insertText 之后：取值没变就是没输进去（被页面拒绝了），否则补一个 change 事件（与脚本路径一致） */
+    private static String typeFinishFunction() {
+        return "function(value,before){"
+                + "var e=this,w=e.ownerDocument.defaultView;"
+                + "var now=(e.value!==undefined&&e.value!==null)?String(e.value):String(e.textContent||'');"
+                + "if(now===before&&now!==value)return {executed:false,reason:'value_unchanged',value:now};"
+                + "e.dispatchEvent(new w.Event('change',{bubbles:true}));"
+                + "return {executed:true,value:now,text:String(e.innerText||e.textContent||'').slice(0,300)};}";
+    }
+
+    /** frame 内的命中：这块矩形（frame 自己的坐标系，取自 getBoundingClientRect）中心点最上面的元素得是目标或它的子孙 */
+    private static String hitSelfFunction() {
+        return "function(x,y,w,h){var h=this.ownerDocument.elementFromPoint(Number(x)+Number(w)/2,Number(y)+Number(h)/2);"
+                + "return {hit:!!h&&(h===this||this.contains(h))};}";
+    }
+
+    /** 主文档里的命中：这个坐标上必须正是那个 iframe 元素 */
+    private static String hitOwnerFunction() {
+        return "function(cx,cy){var h=document.elementFromPoint(Number(cx),Number(cy));return {hit:h===this};}";
+    }
+
+    /** 脚本路径（select / scroll_into_view，以及拿不到盒模型时的 click / 聚焦不了的 type） */
     private static String accessibilityFunction() {
         return "function(action,value){"
                 + "var e=this;if(!e||!e.isConnected)return {executed:false,reason:'not_connected'};"
@@ -557,24 +1348,6 @@ public class BrowserSession {
                 + "if(action==='hover'){e.dispatchEvent(new w.MouseEvent('mouseover',{bubbles:true,view:w}));e.dispatchEvent(new w.MouseEvent('mouseenter',{bubbles:false,view:w}));info.executed=true;return info;}"
                 + "if(action==='scroll_into_view'){info.executed=true;return info;}"
                 + "return {executed:false,reason:'unsupported_action'};}";
-    }
-
-    public synchronized String closeTab(String targetId) throws IOException {
-        assertAutomaticAllowed();
-        ensureConnected();JsonObject p=new JsonObject();p.addProperty("targetId",targetId);client.command("Target.closeTarget",p);return "已关闭标签页: "+targetId;
-    }
-
-    private static String value(JsonObject o,String key){return o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():"";}
-    private static String text(JsonObject o,String key){return value(o,key);}
-    private static int integer(JsonObject o,String key,int fallback){
-        try{return o!=null&&o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsInt():fallback;}
-        catch(RuntimeException invalid){return fallback;}
-    }
-
-    private List<JsonObject> eventData(String prefix) {
-        List<JsonObject> out = new java.util.ArrayList<JsonObject>();
-        for (JsonObject e : client.events(prefix)) out.add(e.has("params") ? e.getAsJsonObject("params") : e);
-        return out;
     }
 
     public synchronized long diagnosticCursor() throws IOException { ensureConnected(); enableDomains(); return client.eventCursor(); }
@@ -616,12 +1389,13 @@ public class BrowserSession {
         ArtifactVerifier.checkPath(file, allowed);
         if (!PathsGuard.inside(downloadDirectory.toString(), file)) throw new IOException("文件不在本次下载目录内");
         JsonObject out = new JsonObject(); out.addProperty("status","unknown"); out.addProperty("guid",guid);
+        // 下载事件是浏览器级的，不带 sessionId：扁平化附着下也必须跨会话看
         if (guid.isEmpty()) { JsonArray downloads = new JsonArray();
-            for (JsonObject e : client.eventsSince("",downloadCursor)) if (value(e,"method").endsWith("downloadWillBegin")) downloads.add(e.getAsJsonObject("params").deepCopy());
+            for (JsonObject e : client.allEventsSince(downloadCursor)) if (value(e,"method").endsWith("downloadWillBegin")) downloads.add(e.getAsJsonObject("params").deepCopy());
             out.add("downloads", downloads); out.addProperty("reason","选择明确guid及其文件路径后核验；没有事件不等于完成"); return out;
         }
         JsonObject begin = null, progress = null;
-        for (JsonObject e : client.eventsSince("",downloadCursor)) {
+        for (JsonObject e : client.allEventsSince(downloadCursor)) {
             String method = value(e,"method"); JsonObject p = e.has("params") ? e.getAsJsonObject("params") : new JsonObject();
             if (!guid.equals(value(p,"guid"))) continue;
             if (method.endsWith("downloadWillBegin")) begin=p;

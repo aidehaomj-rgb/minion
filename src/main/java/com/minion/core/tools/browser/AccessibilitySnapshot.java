@@ -41,9 +41,13 @@ public final class AccessibilitySnapshot {
     private final Map<String, Ref> byRef;
     private final String text;
     private final boolean truncated;
+    /** 子 frame 个数（不含主框架） */
+    private final int frameCount;
+    /** 有 frame 拿不到布局边界：这些引用不标 in-viewport，不是截断 */
+    private final boolean noLayout;
 
     private AccessibilitySnapshot(long version, String pageVersion, String title, String url,
-                                  List<Ref> refs, String text, boolean truncated) {
+                                  List<Ref> refs, String text, boolean truncated, int frames, boolean noLayout) {
         this.version = version;
         this.pageVersion = clean(pageVersion);
         this.title = clean(title);
@@ -54,14 +58,24 @@ public final class AccessibilitySnapshot {
         this.byRef = Collections.unmodifiableMap(map);
         this.text = text;
         this.truncated = truncated;
+        this.frameCount = frames;
+        this.noLayout = noLayout;
     }
 
     public long version() { return version; }
     public String pageVersion() { return pageVersion; }
     public String text() { return text; }
     public List<Ref> refs() { return refs; }
+    /** 子 frame 个数（不含主框架） */
+    public int frameCount() { return frameCount; }
+    /** 某个 frame 里的引用（frameRef 如 f1；传 "" 取主框架的） */
+    public List<Ref> refsOf(String frameRef) {
+        List<Ref> out = new ArrayList<Ref>();
+        for (Ref ref : refs) if (ref.frameRef.equals(frameRef)) out.add(ref);
+        return out;
+    }
 
-    /** Accepts both {@code e3} and {@code @e3}. */
+    /** 接受 e3、@e3、f1:e12、@f1:e12。 */
     public Ref resolve(String rawRef) {
         String ref = normalizeRef(rawRef);
         return ref.isEmpty() ? null : byRef.get(ref);
@@ -75,72 +89,144 @@ public final class AccessibilitySnapshot {
         out.addProperty("title", title);
         out.addProperty("url", url);
         out.addProperty("count", refs.size());
+        out.addProperty("frames", frameCount);
         out.addProperty("truncated", truncated);
+        if (noLayout) out.addProperty("inViewportUnavailable", true);
         out.addProperty("scope", "semantic_ax_nodes_visible_to_chrome; refs_expire_on_new_snapshot_or_navigation");
+        out.addProperty("refUsage", frameCount > 0 ? "子 frame 的引用带 frame 前缀（如 @f1:e12），click/type/select/hover/upload 均按 ref 所在 frame 解析" : "");
         out.addProperty("tree", text);
         return out;
     }
 
+    /** 单帧（顶层）快照；跨 iframe 用 {@link #from(List, int, int, long, String, String, String)}。 */
     public static AccessibilitySnapshot from(JsonObject tree, JsonObject domSnapshot,
                                              int viewportWidth, int viewportHeight,
                                              long version, String pageVersion,
                                              String title, String url) {
-        JsonArray nodes = tree != null && tree.has("nodes") && tree.get("nodes").isJsonArray()
-                ? tree.getAsJsonArray("nodes") : new JsonArray();
-        Map<String, JsonObject> byNodeId = new LinkedHashMap<String, JsonObject>();
-        Map<String, String> parent = new HashMap<String, String>();
-        for (JsonElement raw : nodes) {
-            if (raw == null || !raw.isJsonObject()) continue;
-            JsonObject node = raw.getAsJsonObject();
-            String id = string(node, "nodeId");
-            if (id.isEmpty()) continue;
-            byNodeId.put(id, node);
-            if (node.has("childIds") && node.get("childIds").isJsonArray())
-                for (JsonElement child : node.getAsJsonArray("childIds")) {
-                    String childId = primitive(child);
-                    if (!childId.isEmpty()) parent.put(childId, id);
-                }
+        return from(Collections.singletonList(new Frame("", null, "", url, tree, domSnapshot)),
+                viewportWidth, viewportHeight, version, pageVersion, title, url);
+    }
+
+    /**
+     * 一个 frame 的 AX 树。列表第一个是主框架（引用仍是 e1..eN），其余依次编号 f1、f2…，引用写成 f1:e12。
+     * sessionId 为 null 表示与主框架同会话（进程内 iframe）；跨进程 iframe（OOPIF）用它自己的 CDP 会话。
+     */
+    public static final class Frame {
+        public final String frameId;
+        public final String sessionId;
+        public final String parentId;
+        public final String url;
+        public final JsonObject tree;
+        public final JsonObject domSnapshot;
+        /** 布局边界不可用（跨进程 iframe 的会话不支持 DOMSnapshot）时为 true，不算截断 */
+        public final boolean noLayout;
+
+        public Frame(String frameId, String sessionId, String parentId, String url,
+                     JsonObject tree, JsonObject domSnapshot) {
+            this(frameId, sessionId, parentId, url, tree, domSnapshot, domSnapshot == null);
         }
 
-        Map<Integer, Rect> rects = parseRects(domSnapshot);
-        List<Ref> refs = new ArrayList<Ref>();
-        Set<String> includedNodeIds = new HashSet<String>();
-        boolean truncated = false;
-        int next = 1;
-        for (JsonObject node : byNodeId.values()) {
-            if (bool(node, "ignored", false)) continue;
-            String role = valueObject(node, "role");
-            if (!SEMANTIC.contains(role)) continue;
-            String name = clip(stringObject(node, "name"), 180);
-            String value = valueOf(node);
-            Integer backendNodeId = integer(node, "backendDOMNodeId");
-            if (INTERACTIVE.contains(role) && (backendNodeId == null || backendNodeId <= 0)) continue;
-            if (!INTERACTIVE.contains(role) && name.isEmpty() && value.isEmpty()) continue;
-            if (propertyBool(node, "hidden") || propertyBool(node, "invisible")) continue;
-            if (refs.size() >= MAX_REFS) {
-                truncated = true;
-                break;
-            }
+        public Frame(String frameId, String sessionId, String parentId, String url,
+                     JsonObject tree, JsonObject domSnapshot, boolean noLayout) {
+            this.frameId = frameId == null ? "" : frameId;
+            this.sessionId = sessionId;
+            this.parentId = parentId == null ? "" : parentId;
+            this.url = url == null ? "" : url;
+            this.tree = tree == null ? new JsonObject() : tree;
+            this.domSnapshot = domSnapshot;
+            this.noLayout = noLayout;
+        }
+    }
 
-            Ref ref = new Ref();
-            ref.ref = "e" + next++;
-            ref.role = role;
-            ref.name = name;
-            ref.value = clip(value, 160);
-            ref.backendNodeId = backendNodeId == null ? 0 : backendNodeId;
-            ref.interactive = INTERACTIVE.contains(role);
-            ref.disabled = propertyBool(node, "disabled");
-            ref.checked = propertyBooleanObject(node, "checked");
-            ref.rect = ref.backendNodeId > 0 ? rects.get(ref.backendNodeId) : null;
-            ref.inViewport = ref.rect != null && ref.rect.inViewport(viewportWidth, viewportHeight);
-            ref.depth = semanticDepth(string(node, "nodeId"), parent, byNodeId, includedNodeIds);
-            refs.add(ref);
-            includedNodeIds.add(string(node, "nodeId"));
+    /** 跨 iframe 的整体快照：引用全页连续编号（e1、e2…，子 frame 里带 f 前缀），总数仍受 MAX_REFS 约束。 */
+    public static AccessibilitySnapshot from(List<Frame> frames, int viewportWidth, int viewportHeight,
+                                             long version, String pageVersion, String title, String url) {
+        List<Ref> refs = new ArrayList<Ref>();
+        boolean truncated = false, noLayout = false;
+        int next = 1, index = 0;
+        for (; index < frames.size(); index++) {
+            if (refs.size() >= MAX_REFS) { truncated = true; break; }
+            Frame frame = frames.get(index);
+            String label = index == 0 ? "" : "f" + index;
+            if (frame.noLayout) noLayout = true;
+            Map<Integer, Rect> rects = parseRects(frame.domSnapshot);
+            Map<String, JsonObject> byNodeId = new LinkedHashMap<String, JsonObject>();
+            Map<String, String> parent = new HashMap<String, String>();
+            JsonArray nodes = frame.tree.has("nodes") && frame.tree.get("nodes").isJsonArray()
+                    ? frame.tree.getAsJsonArray("nodes") : new JsonArray();
+            for (JsonElement raw : nodes) {
+                if (raw == null || !raw.isJsonObject()) continue;
+                JsonObject node = raw.getAsJsonObject();
+                String id = string(node, "nodeId");
+                if (id.isEmpty()) continue;
+                byNodeId.put(id, node);
+                if (node.has("childIds") && node.get("childIds").isJsonArray())
+                    for (JsonElement child : node.getAsJsonArray("childIds")) {
+                        String childId = primitive(child);
+                        if (!childId.isEmpty()) parent.put(childId, id);
+                    }
+            }
+            Set<String> includedNodeIds = new HashSet<String>();
+            for (JsonObject node : byNodeId.values()) {
+                if (bool(node, "ignored", false)) continue;
+                String role = valueObject(node, "role");
+                if (!SEMANTIC.contains(role)) continue;
+                String name = clip(stringObject(node, "name"), 180);
+                String value = valueOf(node);
+                Integer backendNodeId = integer(node, "backendDOMNodeId");
+                if (INTERACTIVE.contains(role) && (backendNodeId == null || backendNodeId <= 0)) continue;
+                if (!INTERACTIVE.contains(role) && name.isEmpty() && value.isEmpty()) continue;
+                if (propertyBool(node, "hidden") || propertyBool(node, "invisible")) continue;
+                if (refs.size() >= MAX_REFS) {
+                    truncated = true;
+                    break;
+                }
+
+                Ref ref = new Ref();
+                ref.ref = (label.isEmpty() ? "" : label + ":") + "e" + next++;
+                ref.frameRef = label;
+                ref.frameId = frame.frameId;
+                ref.frameUrl = frame.url;
+                ref.sessionId = frame.sessionId;
+                ref.role = role;
+                ref.name = name;
+                ref.value = clip(value, 160);
+                ref.backendNodeId = backendNodeId == null ? 0 : backendNodeId;
+                ref.interactive = INTERACTIVE.contains(role);
+                ref.disabled = propertyBool(node, "disabled");
+                ref.checked = propertyBooleanObject(node, "checked");
+                ref.rect = ref.backendNodeId > 0 ? rects.get(ref.backendNodeId) : null;
+                // 子 frame 的边界是相对它自己的视口，没有 frame 偏移就不能断言在主视口内
+                ref.inViewport = label.isEmpty() && ref.rect != null && ref.rect.inViewport(viewportWidth, viewportHeight);
+                ref.depth = semanticDepth(string(node, "nodeId"), parent, byNodeId, includedNodeIds);
+                refs.add(ref);
+                includedNodeIds.add(string(node, "nodeId"));
+            }
         }
 
         String text = render(version, pageVersion, title, url, refs);
-        return new AccessibilitySnapshot(version, pageVersion, title, url, refs, text, truncated);
+        List<Frame> copy = new ArrayList<Frame>(frames.size());
+        for (Frame frame : frames) copy.add(new Frame(frame.frameId, frame.sessionId, frame.parentId, frame.url, null, null, frame.noLayout));
+        AccessibilitySnapshot snapshot = new AccessibilitySnapshot(version, pageVersion, title, url, refs, text, truncated, frames.size() - 1, noLayout);
+        snapshot.frames.addAll(copy);
+        return snapshot;
     }
+
+    /** 快照时的 frame 清单（主框架在第一个）：动作时按它找 frame 的会话与父子关系，不存 AX 树 */
+    private final List<Frame> frames = new ArrayList<Frame>();
+    /** 各 frame 取快照时的文档版本（frameId → 版本串）；取不到的不在里面 */
+    private final Map<String, String> frameVersions = new HashMap<String, String>();
+
+    List<Frame> frames() { return Collections.unmodifiableList(frames); }
+
+    Frame frame(String frameId) {
+        for (Frame frame : frames) if (frame.frameId.equals(frameId)) return frame;
+        return null;
+    }
+
+    void noteFrameVersion(String frameId, String version) { frameVersions.put(frameId, version); }
+
+    String frameVersion(String frameId) { return frameId == null ? "" : frameVersions.getOrDefault(frameId, ""); }
 
     private static int semanticDepth(String nodeId, Map<String, String> parent,
                                      Map<String, JsonObject> nodes, Set<String> included) {
@@ -162,7 +248,13 @@ public final class AccessibilitySnapshot {
         out.append("[page ax-").append(version).append("] ");
         if (title != null && !title.trim().isEmpty()) out.append(title.trim()).append(" ");
         if (url != null && !url.trim().isEmpty()) out.append('(').append(url.trim()).append(')');
+        String currentFrame = "";
         for (Ref ref : refs) {
+            if (!ref.frameRef.equals(currentFrame)) {
+                // 子 frame 另起一段：引用里的 f 前缀对应这一行，模型不必自己猜节点属于哪个 frame
+                currentFrame = ref.frameRef;
+                out.append("\n[frame ").append(currentFrame).append(' ').append(ref.frameUrl.isEmpty() ? "(unknown url)" : ref.frameUrl).append(']');
+            }
             out.append('\n');
             for (int i = 0; i < ref.depth; i++) out.append("  ");
             out.append('[').append(ref.ref).append("] ").append(ref.role);
@@ -288,7 +380,7 @@ public final class AccessibilitySnapshot {
         if (raw == null) return "";
         String ref = raw.trim().toLowerCase(Locale.ROOT);
         if (ref.startsWith("@")) ref = ref.substring(1);
-        return ref.matches("e[1-9][0-9]{0,3}") ? ref : "";
+        return ref.matches("e[1-9][0-9]{0,3}") || ref.matches("f[1-9][0-9]{0,2}:e[1-9][0-9]{0,3}") ? ref : "";
     }
 
     private static String clip(String value, int max) {
@@ -302,11 +394,17 @@ public final class AccessibilitySnapshot {
 
     public static final class Ref {
         public String ref, role, name, value;
+        /** 引用所在 frame：frameRef 形如 f1（主框架为空串），frameId 是 CDP 的 frame 标识 */
+        public String frameRef = "", frameId = "", frameUrl = "";
+        /** 跨进程 iframe 用它自己的 CDP 会话解析节点；null = 主框架所在会话 */
+        public String sessionId;
         public Integer backendNodeId;
         public boolean interactive, disabled, inViewport;
         public Boolean checked;
         public Rect rect;
         public int depth;
+        /** 节点必须在哪条会话上解析：子 frame 的会话优先，否则主框架的 */
+        public String sessionFor(String mainSessionId) { return sessionId == null ? mainSessionId : sessionId; }
     }
 
     public static final class Rect {

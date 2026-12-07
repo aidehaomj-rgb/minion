@@ -4,6 +4,7 @@ import com.minion.core.tools.Tool;
 import com.minion.core.tools.browser.BrowserDebugTool;
 import com.minion.core.tools.browser.BrowserEvalTool;
 import com.minion.core.tools.browser.BrowserScreenshotTool;
+import com.minion.core.tools.browser.BrowserTabHandle;
 import com.minion.core.tools.browser.BrowserTool;
 
 import java.util.ArrayList;
@@ -34,17 +35,17 @@ public class BrowserPlugin implements ToolPlugin {
     public String statusText() {
         String path = config.path == null ? "" : config.path.trim();
         // 工具页只露端口号即可（文件名/有头无头这些细节进「配置」弹窗看）
-        if (path.isEmpty()) return "未配置";
-        return "端口 " + config.port;
+        if (path.isEmpty() && !config.attach) return "未配置";
+        return "端口 " + config.port + (config.attach ? "（附着已有 Chrome）" : "");
     }
 
     @Override public boolean enabled() { return config.enabled; }
 
-    /** 未配置浏览器路径时不允许启用（勾选框置灰；避免模型拿到工具却打不开 Chrome） */
+    /** 未配置浏览器路径、也不是附着模式时不允许启用（勾选框置灰；避免模型拿到工具却打不开 Chrome） */
     @Override
     public boolean canEnable() {
         String path = config.path == null ? "" : config.path.trim();
-        return !path.isEmpty();
+        return !path.isEmpty() || config.attach;
     }
 
     @Override
@@ -55,16 +56,19 @@ public class BrowserPlugin implements ToolPlugin {
 
     @Override
     public List<Tool> createTools(ToolContext ctx) {
+        // 一个 minion 会话的 5 个浏览器工具共用一个页签绑定：多个 Agent 并行时各用各的页签
+        BrowserTabHandle handle = new BrowserTabHandle();
         List<Tool> list = new ArrayList<Tool>();
-        list.add(new BrowserTool(manager));
-        list.add(new BrowserEvalTool(manager));
+        list.add(new BrowserTool(manager, handle));
+        list.add(new BrowserEvalTool(manager, handle));
         list.add(new BrowserScreenshotTool(manager,
                 ctx == null ? null : ctx.workspace,
                 ctx == null ? null : ctx.skillsDir,
                 ctx == null ? null : ctx.tmpDir,
-                ctx == null ? null : ctx.confirmGate));
-        list.add(new BrowserDebugTool(manager));
-        list.add(new com.minion.core.tools.browser.BrowserActionTool(manager,ctx==null?null:ctx.workspace));
+                ctx == null ? null : ctx.confirmGate,
+                handle));
+        list.add(new BrowserDebugTool(manager, handle));
+        list.add(new com.minion.core.tools.browser.BrowserActionTool(manager,ctx==null?null:ctx.workspace,handle));
         return list;
     }
 

@@ -53,6 +53,26 @@ final class BrowserReliability {
         return object(session.inspect(script(frame, selector, interactive, "return info;")));
     }
 
+    /**
+     * 到指定的 frame 文档里探测（ref 动作的回执可能在它所在的 iframe 里）。
+     * 跨进程 iframe 有自己的会话，直接在它里面求值；进程内 frame 借它的 iframe 元素对象
+     * （this.contentDocument 就是 frame 当前的文档，frame 导航后也跟得上），跨域进不去就报错。
+     */
+    JsonObject probeIn(AccessibilitySnapshot.Frame frame, String selector, boolean interactive) throws IOException {
+        if (frame.sessionId != null) {
+            JsonObject params = new JsonObject();
+            params.addProperty("expression", script("", selector, interactive, "return info;"));
+            params.addProperty("returnByValue", true);
+            JsonObject r = session.cmdInFrame(frame.sessionId, "Runtime.evaluate", params);
+            if (r.has("exceptionDetails")) throw new IOException("JS 异常: " + text(r.getAsJsonObject("exceptionDetails"), "text"));
+            return object(r.has("result") ? r.getAsJsonObject("result").get("value") : null);
+        }
+        String owner = session.frameOwnerObject(frame.frameId);
+        JsonObject wrapped = session.callOn("minion-probe", session.mainSession(), owner,
+                "function(sel){" + ownerDocumentScript() + core(null, interactive, "") + "return {info:info};}", selector.isEmpty() ? "" : selector);
+        return wrapped.has("info") && wrapped.get("info").isJsonObject() ? wrapped.getAsJsonObject("info") : new JsonObject();
+    }
+
     JsonObject waitFor(String selector, String frame, boolean interactive, int timeout) throws IOException {
         long end = deadline(timeout); JsonObject last = null;
         do {
@@ -131,25 +151,43 @@ final class BrowserReliability {
             + "frameEl=ff[0];try{d=frameEl.contentDocument;if(!d||!d.documentElement)throw Error('unavailable');}catch(x){throw Error('跨域或未就绪frame，禁止回退顶层');}");
     }
 
+    /** 借 iframe 元素对象调用时的开头：this 是那个元素，它的 contentDocument 就是 frame 当前的文档（frame 导航后也跟得上） */
+    private static String ownerDocumentScript() {
+        return "var topDoc=document,d=this.contentDocument,frameEl=this;if(!d||!d.documentElement)throw Error('跨域或未就绪frame，禁止回退顶层');";
+    }
+
     static String script(String frame, String selector, boolean interactive, String body) {
-        return "(function(){" + documentScript(frame)
-            + "function version(x){if(!x.__minionVersion){x.__minionVersion={id:Date.now()+'-'+Math.random(),rev:0};"
+        return "(function(){" + documentScript(frame) + core(selector, interactive, body) + "})()";
+    }
+
+    /** 探测脚本主体（文档定位之后）：版本、可见性、命中、登录控件、info 对象，最后拼接调用方给的 body。selector 为 null 时由参数 sel 传入 */
+    static String core(String selector, boolean interactive, String body) {
+        return "function version(x){if(!x.__minionVersion){x.__minionVersion={id:Date.now()+'-'+Math.random(),rev:0};"
             + "var ob=new x.defaultView.MutationObserver(function(){x.__minionVersion.rev++});ob.observe(x,{subtree:true,childList:true,attributes:true,characterData:true});x.__minionVersion.ob=ob;}"
             + "return x.__minionVersion.id+'|'+x.location.href+'|'+x.__minionVersion.rev;}"
             + "function visible(x){if(!x||!x.isConnected||!x.getClientRects().length)return false;var w=x.ownerDocument.defaultView;for(var n=x;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}var r=x.getBoundingClientRect();return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight;}"
-            + "var nodes=" + (selector.isEmpty() ? "[d.documentElement]" : "d.querySelectorAll("+js(selector)+")") + ";var e=nodes.length===1?nodes[0]:null;"
+            + "var nodes=" + (selector == null ? "sel?d.querySelectorAll(sel):[d.documentElement]" : selector.isEmpty() ? "[d.documentElement]" : "d.querySelectorAll("+js(selector)+")") + ";var e=nodes.length===1?nodes[0]:null;"
             + (interactive ? "if(e&&e.isConnected&&e.getClientRects().length)e.scrollIntoView({block:'center',inline:'nearest'});" : "")
             + "var v=visible(e)&&(!frameEl||visible(frameEl)),r=e?e.getBoundingClientRect():{left:0,top:0,width:0,height:0};var hit=v?d.elementFromPoint(r.left+r.width/2,r.top+r.height/2):null;"
             + "if(frameEl&&v){var fr=frameEl.getBoundingClientRect(),fh=topDoc.elementFromPoint(fr.left+r.left+r.width/2,fr.top+r.top+r.height/2);if(fh!==frameEl)hit=null;}"
             + "var disabled=!!(e&&(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]')||e.getAttribute('aria-disabled')==='true'));"
             + "var auth=Array.prototype.some.call(d.querySelectorAll('input[type=password],iframe[src*=recaptcha],iframe[src*=hcaptcha],[data-sitekey],input[autocomplete=one-time-code]'),visible);"
             + "var info={pageVersion:version(topDoc)+'::'+version(d),url:d.location.href,title:d.title,matches:nodes.length,visible:v,interactive:v&&!disabled&&!!hit&&(e===hit||e.contains(hit)),disabled:disabled,authRequired:auth,text:e?String(e.innerText||e.textContent||'').slice(0,8000):''};"
-            + body + "})()";
+            + body;
     }
 
     static JsonObject object(String raw) throws IOException {
-        try { JsonElement e = JsonParser.parseString(raw); if (e.isJsonPrimitive() && e.getAsJsonPrimitive().isString()) e=JsonParser.parseString(e.getAsString()); return e.getAsJsonObject(); }
-        catch (Exception e) { throw new IOException("浏览器未返回结构化证据: " + raw, e); }
+        try { return object((JsonElement) JsonParser.parseString(raw)); }
+        catch (RuntimeException e) { throw new IOException("浏览器未返回结构化证据: " + raw, e); }
+    }
+    /** returnByValue 求值拿到的值：字符串再解析一层，对象直接用 */
+    static JsonObject object(JsonElement value) throws IOException {
+        try {
+            JsonElement e = value;
+            if (e == null) throw new IllegalStateException("null");
+            if (e.isJsonPrimitive() && e.getAsJsonPrimitive().isString()) e = JsonParser.parseString(e.getAsString());
+            return e.getAsJsonObject();
+        } catch (Exception ex) { throw new IOException("浏览器未返回结构化证据: " + value); }
     }
     static String js(String s) { return new Gson().toJson(s == null ? "" : s); }
     static String text(JsonObject o,String k) { return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():""; }

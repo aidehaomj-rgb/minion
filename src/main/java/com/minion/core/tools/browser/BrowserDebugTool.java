@@ -6,12 +6,18 @@ import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.plugin.BrowserManager;
 
+import java.io.IOException;
+
 /** 网页调试:网络请求 / console 日志 / 页面信息 */
 public class BrowserDebugTool implements Tool {
 
     private final BrowserManager browser;
+    /** 本会话绑定的页签；没有它（测试里的固定用法）就用会话的默认页签 */
+    private final BrowserTabHandle handle;
 
-    public BrowserDebugTool(BrowserManager browser) { this.browser = browser; }
+    public BrowserDebugTool(BrowserManager browser) { this(browser, null); }
+
+    public BrowserDebugTool(BrowserManager browser, BrowserTabHandle handle) { this.browser = browser; this.handle = handle; }
 
     @Override
     public String name() { return "BrowserDebug"; }
@@ -39,9 +45,18 @@ public class BrowserDebugTool implements Tool {
                 return ToolResult.error("参数 limit 格式错误: " + e.getMessage());
             }
         }
-        if ("network".equals(action)) return ToolResult.success(session.debugNetwork(limit));
-        if ("console".equals(action)) return ToolResult.success(session.debugConsole(limit));
-        if ("page".equals(action)) return ToolResult.success(session.pageInfo());
-        return ToolResult.error("未知 action: " + action + "(支持 network/console/page)");
+        final int count = limit;
+        try {
+            return session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+                @Override public ToolResult run() throws IOException {
+                    if ("network".equals(action)) return ToolResult.success(session.debugNetwork(count));
+                    if ("console".equals(action)) return ToolResult.success(session.debugConsole(count));
+                    if ("page".equals(action)) return ToolResult.success(session.pageInfo());
+                    return ToolResult.error("未知 action: " + action + "(支持 network/console/page)");
+                }
+            });
+        } catch (IOException e) {
+            return ToolResult.error(e.getMessage());
+        }
     }
 }

@@ -41,14 +41,14 @@ public class BrowserManager {
     /** 当前配置（GUI 弹窗预填、SessionManager 判断是否装配用） */
     public BrowserConfig config() { return config; }
 
-    /** 当前会话；path 为空（未配置）返回 null，工具据此回 NOT_READY */
+    /** 当前会话；没配置（既不是附着模式、path 又为空）返回 null，工具据此回 NOT_READY */
     public synchronized BrowserSession session() {
         if (fixed) return session;
         String path = config.path == null ? "" : config.path.trim();
-        if (path.isEmpty()) return null;
+        if (path.isEmpty() && !config.attach) return null;
         if (session == null) {
             launcher = new ChromeLauncher(path, config.port, Paths.get(config.userDataDir),
-                    config.headless, config.timeoutMs);
+                    config.headless, config.timeoutMs, config.attach);
             session = new BrowserSession(launcher, new CdpClient(10000, config.timeoutMs));
         }
         return session;
@@ -56,20 +56,27 @@ public class BrowserManager {
 
     /**
      * 配置变更：关掉 minion 自启的 Chrome（当前已打开页面会丢失），下次 session() 按新配置懒建。
-     * 复用外部 Chrome 实例时 launcher.stop() 是空操作（process 为 null）。
+     * 复用外部 Chrome 实例时 launcher.stop() 是空操作（process 为 null），只断开自己的调试连接。
      */
     public synchronized void reconfigure(BrowserConfig next) {
         if (fixed) return;
         if (next != null) config.copyFrom(next);
         stopLauncher();
-        session = null;
+        dropSession();
     }
 
     /** 退出钩子调用 */
     public synchronized void shutdown() {
         if (fixed) return;
         stopLauncher();
-        session = null;
+        dropSession();
+    }
+
+    private void dropSession() {
+        if (session != null) {
+            try { session.close(); } catch (RuntimeException ignored) { }
+            session = null;
+        }
     }
 
     private void stopLauncher() {
