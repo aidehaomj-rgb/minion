@@ -53,10 +53,16 @@ public class WorktreeCommandPolicyTest {
             assertFalse(no, WorktreeCommandPolicy.commandAllowed(no));
     }
 
-    /** 分析器那道闸先于本策略：它只认「git + 只读子命令」这一种形态（git -C、--no-pager、config、worktree 都算含写参数）。要在别的目录看状态用 cd */
+    /** 分析器那道闸先于本策略。W14 起分析器认得 git 的全局选项：`git -C . status`、`git --no-pager log` 不再被当成写操作，
+     *  接下来由本策略自己的 git 解析接着管——只放行只读子命令；能换仓库的 --git-dir / --work-tree 分析器放行、这里不放行；
+     *  -C 的目录爬回主目录的，permits 那一层按路径拦（见 policyOnlyOpensTheseToolsForWorktreeChildren）。 */
     @Test public void theCommandAnalyzerRunsFirstAndIsNotRelaxed() {
-        assertFalse(WorktreeCommandPolicy.commandAllowed("git -C . status"));
-        assertFalse(WorktreeCommandPolicy.commandAllowed("git --no-pager log"));
+        assertTrue(WorktreeCommandPolicy.commandAllowed("git -C . status"));
+        assertTrue(WorktreeCommandPolicy.commandAllowed("git --no-pager log"));
+        assertTrue(WorktreeCommandPolicy.commandAllowed("git --literal-pathspecs diff --stat"));
+        assertFalse("分析器放行它，但 worktree 子任务不能换仓库", WorktreeCommandPolicy.commandAllowed("git --git-dir=x status"));
+        assertFalse(WorktreeCommandPolicy.commandAllowed("git -C sub commit -m x"));
+        assertFalse("awk 程序来自文件：分析器要确认，本策略就不放行", WorktreeCommandPolicy.commandAllowed("awk -f evil.awk file"));
         assertFalse(WorktreeCommandPolicy.commandAllowed("git config --get user.name"));
         assertFalse(WorktreeCommandPolicy.commandAllowed("git worktree list"));
         assertFalse(WorktreeCommandPolicy.commandAllowed("git remote get-url origin"));
@@ -104,12 +110,18 @@ public class WorktreeCommandPolicyTest {
         AgentToolPolicy worktree = new AgentToolPolicy(false, "", worktreeDir.toString(), true);
         for (String open : new String[]{"Bash", "Build", "Git", "LSP", "Read", "Write", "Edit", "ApplyPatch", "Glob", "Grep"})
             assertTrue(open, worktree.visible(open));
-        for (String closed : new String[]{"Python", "Process", "TaskOutput", "Task", "Memory", "mcp__x__y", "Skill"})
+        for (String closed : new String[]{"Python", "Process", "TaskOutput", "Task", "Memory", "mcp__x__y"})
             assertFalse(closed, worktree.visible(closed));
+        assertTrue("W13 起子 Agent 可以只读加载技能（正文作为工具结果返回）", worktree.visible("Skill"));
         assertTrue(worktree.permits("Bash", json("{\"command\":\"mvn test\"}")));
         assertFalse(worktree.permits("Bash", json("{\"command\":\"git push\"}")));
         assertTrue(worktree.permits("Write", json("{\"path\":\"" + slash(worktreeDir.resolve("a.txt")) + "\",\"content\":\"x\"}")));
         assertFalse("worktree 之外（主目录）的文件不能写", worktree.permits("Write", json("{\"path\":\"" + slash(repo.resolve("outside.txt")) + "\",\"content\":\"x\"}")));
+        // W14：分析器认得 git 的全局选项之后，-C 换目录看状态可以；爬回主目录的不行
+        worktree.setMainRoot(repo.toString());
+        assertTrue("在自己的 worktree 里换目录看状态", worktree.permits("Bash", json("{\"command\":\"git -C . status\"}")));
+        assertFalse("git -C .. 爬回主目录", worktree.permits("Bash", json("{\"command\":\"git -C .. status\"}")));
+        assertFalse(WorktreeCommandPolicy.commandAllowed("git -C .. push"));
 
         // 只读探索：即使带了开关也看不到 Bash
         AgentToolPolicy explore = new AgentToolPolicy(true, "", worktreeDir.toString(), true);

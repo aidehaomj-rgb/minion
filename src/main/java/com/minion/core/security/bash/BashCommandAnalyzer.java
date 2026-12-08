@@ -89,6 +89,9 @@ public final class BashCommandAnalyzer {
                 findings.add(new BashChecks.Finding("find-mutating", "find 含改变文件系统的动作 flag"));
             if (word.equals("git") && !GitDiffValidator.passes(sub))
                 findings.add(new BashChecks.Finding("git-mutating", "git 子命令含输出/写参数"));
+            String awkProblem = word.equals("awk") ? AwkValidator.failure(sub) : null;
+            if (awkProblem != null)
+                findings.add(new BashChecks.Finding("awk-mutating", awkProblem));
             ExternalEffect.Finding external = ExternalEffect.finding(sub);
             if (external != null)
                 findings.add(new BashChecks.Finding("external-effect", external.reason));
@@ -239,8 +242,12 @@ public final class BashCommandAnalyzer {
             if (verbs == null || tokens.length < 2) return null;
             String verb = tokens[1].toLowerCase(Locale.ROOT);
             if (word.equals("git")) {
+                // W14：先跳过全局选项再找子命令，git -C sub push 才不会被当成“-C 这个动词”漏过去
+                int at = GitDiffValidator.subcommandStart(tokens);
+                if (at >= tokens.length) return null;
+                verb = tokens[at].toLowerCase(Locale.ROOT);
                 // git remote / git remote -v 只是查看
-                if (verb.equals("remote") && (tokens.length == 2 || tokens[2].equals("-v"))) return null;
+                if (verb.equals("remote") && (tokens.length == at + 1 || tokens[at + 1].equals("-v"))) return null;
                 return verbs.contains(verb) ? new Finding("git 联网子命令: " + verb) : null;
             }
             if (word.startsWith("python") && verb.equals("-m")) {
@@ -276,19 +283,45 @@ public final class BashCommandAnalyzer {
                 "--stat", "--name-only", "--name-status", "-p", "--patch", "--shortstat",
                 "--numstat", "--raw", "--cached", "--staged", "HEAD", "--summary", "--check",
                 "--color", "--no-color", "-U0", "-U1", "-U3", "--word-diff", "--ignore-all-space",
-                "-w", "--ignore-space-change", "-b", "--exit-code", "--quiet", "--merge-base"));
+                "-w", "--ignore-space-change", "-b", "--exit-code", "--quiet", "--merge-base",
+                "--"));   // -- 之后是路径（git diff -- a.txt）：只是路径分隔符，以前被当成未知 flag 拦下来
+
+        /** 定位子命令时跳过的全局选项：不带值，也不改程序查找路径 */
+        private static final Set<String> GLOBAL_FLAGS = new HashSet<String>(Arrays.asList(
+                "--no-pager", "-P", "--literal-pathspecs", "--no-optional-locks", "--no-replace-objects"));
+
+        /**
+         * W14：子命令在第几个 token。以前直接取第 2 个 token，`git -C sub status`、`git --no-pager diff`、
+         * `git --literal-pathspecs diff -- a.txt` 都因为“-C 不是只读子命令”被判成写操作，白白弹确认。
+         * 只跳过这几类：`-C <dir>`（可紧贴写成 -Cdir）、`--git-dir` / `--work-tree`（带值，可用 = 或空格）、
+         * 以及 {@link #GLOBAL_FLAGS}。其余全局选项一律不跳——`-c` 能注入配置（`git -c alias.status='!…' status`
+         * 会执行任意命令）、`--exec-path` 能改写程序查找路径、`-p` 会起分页器，后面跟着 status 也不能放行。
+         */
+        static int subcommandStart(String[] tokens) {
+            int i = 1;
+            while (i < tokens.length) {
+                String t = tokens[i];
+                if (t.equals("-C") || t.equals("--git-dir") || t.equals("--work-tree")) { i += 2; continue; }
+                if (t.startsWith("-C") || t.startsWith("--git-dir=") || t.startsWith("--work-tree=")) { i++; continue; }
+                if (GLOBAL_FLAGS.contains(t)) { i++; continue; }
+                return i;
+            }
+            return i;
+        }
 
         static boolean passes(String sub) {
             String[] tokens = sub.trim().split("\\s+");
             if (tokens.length == 0 || !tokens[0].equalsIgnoreCase("git")) return true;   // 非 git 命令不适用
             if (tokens.length == 1) return true;                                        // 裸 git
-            String subCmd = tokens[1];
+            int at = subcommandStart(tokens);
+            if (at >= tokens.length) return true;                                       // 只有全局选项
+            String subCmd = tokens[at];
             if (!SAFE_SUB.contains(subCmd)) return false;                               // push/reset/commit... 非只读
-            if (subCmd.equals("remote") && tokens.length >= 3 && !tokens[2].equals("-v")) return false;
+            if (subCmd.equals("remote") && tokens.length >= at + 2 && !tokens[at + 1].equals("-v")) return false;
             // branch / tag：带任何非开关参数就是新建、改名或删除（git branch foo、git tag v1），只有纯列出才算只读
-            if ((subCmd.equals("branch") || subCmd.equals("tag")) && tokens.length >= 3)
-                for (int i = 2; i < tokens.length; i++) if (!tokens[i].startsWith("-")) return false;
-            if (subCmd.equals("stash") && tokens.length >= 3 && !tokens[2].equals("list")) return false;
+            if ((subCmd.equals("branch") || subCmd.equals("tag")) && tokens.length >= at + 2)
+                for (int i = at + 1; i < tokens.length; i++) if (!tokens[i].startsWith("-")) return false;
+            if (subCmd.equals("stash") && tokens.length >= at + 2 && !tokens[at + 1].equals("list")) return false;
             // diff 段 safeFlags 校验
             boolean isDiff = false;
             for (String t : tokens) {
@@ -300,6 +333,129 @@ public final class BashCommandAnalyzer {
                         && !t.startsWith("--dst-prefix")) return false;
             }
             return true;
+        }
+    }
+
+    /**
+     * W14：awk 专用验证器。awk 的程序能写文件、起进程，以前只要首词是 awk 就算只读——
+     * `awk -f evil.awk file`（程序来自文件，内容根本没看过）、`awk 'BEGIN{system("…")}'` 都是零确认。
+     * 拦这几类：程序来自文件（-f / --file、-E / --exec、-i / --include）；程序里执行命令或读管道（system、getline）；
+     * 程序里的输出重定向和管道（print / printf 语句里的 {@code >}、{@code >>}、{@code |}，以及任何不在 print 语句里的单个 |）；
+     * gawk 的 @include / @load；不在白名单里的选项（fail-closed）。
+     * print / printf 语句之外的 {@code >} 是比较运算（`NR > 1`、`$3 > 100`）——awk 的重定向只能出现在 print 语句里——照常放行。
+     */
+    static final class AwkValidator {
+        /** 程序来自文件的选项 */
+        private static final Set<String> FILE_OPTIONS = new HashSet<String>(Arrays.asList(
+                "-f", "--file", "-E", "--exec", "-i", "--include"));
+        /** 带一个值的选项（值可紧贴、可用 = 连接、也可以是下一个参数） */
+        private static final Set<String> VALUE_OPTIONS = new HashSet<String>(Arrays.asList(
+                "-F", "--field-separator", "-v", "--assign"));
+        /** 不带值的选项 */
+        private static final Set<String> FLAG_OPTIONS = new HashSet<String>(Arrays.asList(
+                "-b", "--characters-as-bytes", "-n", "--non-decimal-data", "-N", "--use-lc-numeric",
+                "-r", "--re-interval", "-s", "--no-optimize", "-S", "--sandbox", "--posix", "--traditional",
+                "-O", "--optimize", "--"));
+        private static final java.util.regex.Pattern EXECUTION = java.util.regex.Pattern.compile("\\b(?:system|getline)\\b");
+
+        /** 这条 awk 命令不能当只读命令的原因；可以就返回 null（非 awk 命令也返回 null） */
+        static String failure(String sub) {
+            List<String> args = splitArgs(sub);
+            if (args.isEmpty() || !args.get(0).equalsIgnoreCase("awk")) return null;
+            StringBuilder program = new StringBuilder();
+            boolean programSeen = false, endOfOptions = false;
+            for (int i = 1; i < args.size(); i++) {
+                String arg = args.get(i);
+                // gawk 用 GNU getopt：程序后面长得像选项的参数照样按选项解析。所以不管出现在程序前还是程序后，
+                // 只要像选项就按选项对待（-- 之后的才算数据文件名）
+                if (endOfOptions || arg.isEmpty() || arg.charAt(0) != '-') {
+                    if (!programSeen) { program.append(arg).append('\n'); programSeen = true; }   // 第一个操作数是程序，其余是数据文件
+                    continue;
+                }
+                int equals = arg.indexOf('=');
+                // 短选项的值只能紧贴（-F:、-vx=1）；长选项可以用 = 连接（--field-separator=:），也可以放在下一个参数里
+                boolean attached = arg.startsWith("--") ? equals >= 0 : arg.length() > 2;
+                String name = arg.startsWith("--") ? (equals >= 0 ? arg.substring(0, equals) : arg)
+                        : arg.substring(0, Math.min(2, arg.length()));
+                if (FILE_OPTIONS.contains(name)) return "awk 程序来自文件（" + name + "）：程序内容没经过检查，不能当只读命令";
+                if (VALUE_OPTIONS.contains(name)) { if (!attached) i++; continue; }
+                if (!FLAG_OPTIONS.contains(name)) return "awk 带了不在只读白名单里的选项: " + name;
+                if (name.equals("--")) endOfOptions = true;
+            }
+            return failureInProgram(program.toString());
+        }
+
+        /** 程序正文里的问题。先去掉注释和字符串字面量（字符串里的 > 不算，注释里的 system 也不算），再按语句看。
+         *  往文件里写、接管道只可能出现在 print / printf 语句里，所以只盯它：从 print / printf 起到 ; 或 } 为止，
+         *  里面出现 >、| 或 / 就拦（/ 可能是正则字面量，里面能藏 ; 把语句截断——静态分不清就按不行处理）。
+         *  换行不结束 print 语句：`print "a" ||` 换行 `"b" > "out"` 在 awk 里是同一条语句。
+         *  print 语句之外的 > 是比较运算（`NR > 1`、`$3 > 100`），|| 是逻辑或，照常放行。 */
+        private static String failureInProgram(String program) {
+            StringBuilder code = new StringBuilder();
+            boolean inString = false;
+            for (int i = 0; i < program.length(); i++) {
+                char c = program.charAt(i);
+                if (inString) {
+                    if (c == '\\' && i + 1 < program.length()) i++;
+                    else if (c == '"') inString = false;
+                    continue;
+                }
+                if (c == '"') { inString = true; code.append(' '); continue; }
+                if (c == '#') { while (i + 1 < program.length() && program.charAt(i + 1) != '\n') i++; continue; }
+                if (c == '\\' && i + 1 < program.length()) { i++; continue; }
+                code.append(c);
+            }
+            if (inString) return "awk 程序里的引号没有配对";
+            String text = code.toString();
+            if (EXECUTION.matcher(text).find()) return "awk 程序里执行命令或读管道（system / getline）";
+            // gawk 的 @ 只用于 @include / @load / @/正则/ 和间接调用函数（@f(…) 能绕着弯调 system）
+            if (text.indexOf('@') >= 0) return "awk 程序里用了 @：引用别的程序文件或间接调用函数";
+            boolean inPrint = false;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (!inPrint && c == 'p' && !identifierChar(charAt(text, i - 1))) {
+                    if (text.startsWith("printf", i) && !identifierChar(charAt(text, i + 6))) { inPrint = true; i += 5; continue; }
+                    if (text.startsWith("print", i) && !identifierChar(charAt(text, i + 5))) { inPrint = true; i += 4; continue; }
+                }
+                if (c == ';' || c == '}') { inPrint = false; continue; }
+                if (c == '>') { if (inPrint) return "awk 程序往文件里写（print / printf 的 > 重定向）"; continue; }
+                if (c == '/') { if (inPrint) return "awk 的 print 语句里有除法或正则字面量，静态判断不了"; continue; }
+                if (c == '|') { if (charAt(text, i + 1) == '|') { i++; continue; } return "awk 程序用了管道（|）"; }
+            }
+            return null;
+        }
+
+        private static char charAt(String text, int index) { return index >= 0 && index < text.length() ? text.charAt(index) : ' '; }
+
+        private static boolean identifierChar(char c) {
+            return c == '_' || Character.isLetterOrDigit(c);
+        }
+
+        /** 按shell 的规则把一条子命令拆成参数：引号去掉、引号外的反斜杠转义去掉；参数里的空格保留 */
+        static List<String> splitArgs(String sub) {
+            List<String> out = new ArrayList<String>();
+            StringBuilder current = new StringBuilder();
+            char quote = 0;
+            boolean started = false;
+            for (int i = 0; i < sub.length(); i++) {
+                char c = sub.charAt(i);
+                if (quote != 0) {
+                    if (c == '\\' && quote == '"' && i + 1 < sub.length()) current.append(sub.charAt(++i));
+                    else if (c == quote) quote = 0;
+                    else current.append(c);
+                    continue;
+                }
+                if (c == '\'' || c == '"') { quote = c; started = true; continue; }
+                if (c == '\\' && i + 1 < sub.length()) { current.append(sub.charAt(++i)); started = true; continue; }
+                if (c == ' ' || c == '\t') {
+                    if (started) { out.add(current.toString()); current.setLength(0); started = false; }
+                    continue;
+                }
+                current.append(c);
+                started = true;
+            }
+            if (started) out.add(current.toString());
+            return out;
         }
     }
 

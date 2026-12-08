@@ -481,6 +481,14 @@ com.minion
 - 没有新的配置键，也没有回退键（开发说明未定义）。
 - 回归：`ConfirmGateSessionIsolationTest` 10 项（并发下会话 A `/full` / `/auto` 不影响 B 弹确认、本会话允许不外泄、宿主会话规则不外泄、落盘规则全项目共享、切入的 worktree 不外泄、确认卡仍一次一张、工作区根共享、视图与会话号），`RuleStoreSessionViewTest` 5 项，`SessionManagerCommandControlsTest` 新增 3 项（同项目两个对话各改各的、重启后各回各的级别、走真实回合的端到端：切了 `/full` 的对话高危命令与越界读放行，默认级别的对话被拦）。A/B 见 Phase 2 记录。主界面权限下拉在不同对话间切换时的显示待内网实机验收。
 
+**Bash 分析器纠偏（`BashCommandAnalyzer.GitDiffValidator` / `AwkValidator`）**
+
+- git：以前只看第 2 个 token，`git -C sub status`、`git --no-pager diff`、`git --literal-pathspecs diff -- a.txt` 都因为“-C 不是只读子命令”被判成写操作，白白弹确认（开发说明点名的 W14 验收项）。现在 `GitDiffValidator.subcommandStart` 先跳过全局选项再定位子命令：`-C <dir>`（可紧贴）、`--git-dir` / `--work-tree`（带值，可用 = 或空格）、`--no-pager` / `-P`、`--literal-pathspecs`、`--no-optional-locks`、`--no-replace-objects`。其余全局选项一律不跳——`-c` 能注入配置（`git -c alias.status='!…' status` 会执行任意命令）、`--exec-path` 能改写程序查找路径、`-p` 会起分页器——后面跟着 status 也按写操作处理。联网类子命令的理由现在说的是真正的子命令（`git -C sub push` → “git 联网子命令: push”）。顺带：`git diff -- a.txt` 的路径分隔符 `--` 以前被当成未知 flag，现在放行。
+- worktree 子任务的自测口径（`WorktreeCommandPolicy`）比分析器更严：它自己还有一层 git 解析，`--git-dir` / `--work-tree` 分析器放行、它不放行（子任务不能换仓库），`-C` 的目录爬回主目录的由路径检查拦。W14 起 `git -C . status` 在子任务里也能用了。
+- awk：以前只要首词是 awk 就算只读，`awk -f evil.awk file`（程序来自文件、内容没看过）零确认。新增 `AwkValidator`：拦程序来自文件（`-f` / `--file`、`-E` / `--exec`、`-i` / `--include`）、程序里执行命令或读管道（`system`、`getline`）、程序里的输出重定向和管道（只盯 `print` / `printf` 语句，到 `;` 或 `}` 为止，里面的 `>`、`|`、`/` 都拦——`/` 可能是正则字面量、能藏住分号；换行不结束 print 语句）、gawk 的 `@`（`@include` / `@load` / 间接调用函数），以及不在白名单里的选项（fail-closed；选项按 gawk 的 GNU getopt 口径，程序后面长得像选项的也按选项对待）。`print` 语句之外的 `>` 是比较运算（`NR > 1`），`||` 是逻辑或，照常放行。注意分析器原有的保守口径不变：命令里只要出现 `>`（引号里的也算）、`$`、`{ }` 就不是只读——所以真正能算只读的 awk 只有 `awk 'NR==2' f` 这一类；验证器是加在它下面的又一道闸。
+- 与开发说明的出入：没有。没有新的配置键，也没有回退键。
+- 回归：新增 `BashCommandAnalyzerTest` 14 项（全局选项后的只读 git 放行、写操作与联网子命令照样拦、能注入配置的选项不放行、理由说的是真子命令、`awk -f` 家族拦截并核对理由、普通过滤放行、白名单外的选项拦截、验证器只看程序不看数据文件、写文件 / 管道 / 执行命令的识别、print 语句带不带空格都认得、换行续行的 print 重定向、参数拆分的引号规则）。`WorktreeCommandPolicyTest` 随新口径更新了两条断言，并修正了一条 W13 遗留的旧断言（`Skill` 自 W13 起对隔离子任务可见，当时没有同步更新这条测试，也没被回归过滤到）。A/B 见 Phase 2 记录。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```
