@@ -529,6 +529,32 @@ com.minion
 - 与开发说明的出入：① 开发说明写“块级回滚（`git apply -R` 思路）”；这里没有起 `git apply`，而是按字节在内存里反向套用——不依赖索引状态、不产生 `.rej`、CRLF 文件不会混出一半 LF。② 换回的行跟随文件换行符、2 MB 对照上限、3000 行对照上限、2000 行行号上限是开发说明没写的保护值。③ 没有新的配置键，也没有回退键。
 - 回归：`LineDiffHunksTest` 6 项，`HunkRevertTest` 7 项，`UnifiedDiffViewFxTest` 新增 4 项，`WorkspaceChangesPaneTest` 新增 8 项（关键字与分类筛选、原始状态码、对照的是提交而不是暂存区、真实 Git 仓库上回滚一块而其余改动保留、对照之后文件变过则拒绝、CRLF 文件、内容按 UTF-8 解码、未跟踪 / 二进制 / 超大文件），`BlockNodeFactoryTest` 新增 2 项。A/B 见 Phase 2 记录。面板在右侧栏里的实际观感、块链接在真实主题下的样子、确认框的流程，待内网实机验收。
 
+### W15 代码库检索增强与 `LspTool` 协议缺陷修复
+
+**`CodeIndexTool`：编码探测、目录校验继承、单文件符号缓存（连同 `RepoMap`）**
+
+- 开发说明的证据核实属实：`CodeIndexTool` 确实写死 `new String(data, UTF_8)`；每个条目（目录和文件）都走一遍 `allowed()`，里面是 `PathsGuard.inside` 的两次 `toRealPath`。
+- 编码：源文件不再一律按 UTF-8 解。带 BOM 的 UTF-16（LE / BE）就地认出来；其余交给 `TextFiles.decode`（UTF-8 严格解码，失败退到 GBK——Windows 记事本 ANSI 保存的内网老代码）。两种编码都解不了的（Latin-1 存的源码之类）按以前的办法硬解（`TextFiles` 在这种字节上会抛异常，一个文件就能把整次扫描带崩）。带 NUL 字节的仍当二进制跳过（UTF-16 里的 NUL 不算），UTF-16 写坏了的也不进。行号、列号、片段按解码后的文字算，`sha256` 仍按文件的原始字节算。同一工具的 `map` 动作（`RepoMap`）原来另有一步写死的 UTF-8，一并换成同一个 `CodeIndexTool.decode`。
+- 与开发说明的出入：说明写“复用 `TextFiles` 编码自动探测（UTF-8 / GBK / UTF-16）”，`TextFiles` 实际只探测 UTF-8 / GBK。UTF-16（带 BOM）是在 `CodeIndexTool` 里补的，没有改 `TextFiles`——它被 Read / Edit / Write 共用，改它等于改这些工具的读写口径。不带 BOM 的 UTF-16 认不出来（按二进制跳过）。
+- 目录级路径校验：一次扫描里每个目录只在进入时（`preVisitDirectory`）完整校验一次——真实路径在工作区内、不是符号链接、从锚点到它没有一段在跳过名单里；目录下的文件继承这个结论，自己只看是不是普通文件、是不是符号链接、名字在不在跳过名单里。`walkFileTree` 不跟符号链接，父目录校验过之后子条目的真实路径跑不出工作区。单独选中的文件（扫描起点就是它）没有父目录可继承，照旧走完整校验。**目录的结论不跨调用记**：一次扫描里每个目录本来只进一次，要省的是每个文件那两次 `toRealPath`；而目录在两次调用之间被换成符号链接的风险不值得冒。`RepoMap` 原来就是这个做法，现在两边一致。
+- 单文件符号缓存（内存 LRU，不落盘；每个工具实例一份，最多 256 个文件、400 万字符）：缓存的是“分析结果”——原文、摘要、掩码后认出来的全部标识符以及哪些是定义。每次调用照样把文件读完（字节预算、二进制判断、摘要都要它），路径 + mtime + size + **内容摘要**都对得上才复用，省掉的只是掩码和几遍正则。符号过滤、结果条数上限、取消仍按每次调用的参数做，`symbols` / `references` / `impact` 共用同一份分析。
+- 与开发说明的出入：说明写“基于 mtime+size”；这里在 mtime + size 之外还比内容摘要。只看 mtime + size，“同尺寸同 mtime 的改写”会拿到旧结果，而“不拿到旧结果”是类注释和现有单测（`noStaleCacheEvenSameSizeAndMtimeThenDelete`）明确保证的性质。
+- `RepoMap` 榜单的口径没动：只收被引用过的名字，符号榜另要求 3 个字符以上——两个字的中文标识符（订单、用户）进不了符号榜，文件的 `top` 里可以有。已记入待完善清单。
+
+**`LspTool`：按 LSP 3.17 修协议（`lsp.enabled` 仍默认 `false`）**
+
+- 开发说明的证据核实属实：`textDocument` 传成了字符串；注释写着 `didOpen`，代码里从来没发过；`incomingCalls` 把文件 uri 当 `item` 直接发第二段；响应循环不认 `id`，来一个带 `result` 的就算数。
+- 请求结构：`textDocument` 是 `{"uri": …}`；行 / 列由 1-based 换成 0-based；`workspace/symbol` 只带 `query`；相对路径的 `filePath` 按工作区解析（以前按进程的当前目录，界面里那不是工作区）。
+- 文档同步：查一个文件之前先 `textDocument/didOpen`（带 `languageId`、版本、全文——LSP 规定打开的文档以客户端发来的全文为准，服务端不去读磁盘）；同一会话里同一文件只打开一次；之后磁盘上的内容变了就发 `textDocument/didChange`（全文同步，版本号加一），没变什么都不发。全文按 `TextFiles` 的探测解码。`workspace/symbol` 不需要打开文档。
+- 调用层级：两段协议。先 `textDocument/prepareCallHierarchy` 在这个位置上取符号条目，再拿条目去问 `callHierarchy/incomingCalls` 或 `callHierarchy/outgoingCalls`。返回 `{"symbols": [...], "calls": [...]}`；一个位置上有多个条目（重载）时最多逐个查 8 个；位置上没有符号时直接说明，不发第二段。
+- 响应匹配：按 `id` 精确匹配。上一回超时之后才到的迟到答复、根本没发过的编号，一律丢掉。`result: null` 是合法答复（这个位置上没有定义），以前被当成超时。输出统一包成 `{"result": …}`，值为 null 的成员照样打印（Gson 默认会把它丢掉）。服务端反过来发的请求（带 `id` 又带 `method`）按 JSON-RPC 必须答：`workspace/configuration` 按它的 items 逐项答 null，进度条创建答 null，别的一律答“方法不支持”——以前当通知丢掉，服务端会卡在那里等。
+- 能力：记下 `initialize` 应答里的 `capabilities`，没声明的能力不发对应请求（LSP：缺省就是不支持），直接说明缺哪一项，server 不受影响。`initialize` 多带 `clientInfo`、`workspaceFolders` 和真实的父进程号（以前写 0；服务端拿它盯着父进程，父进程没了自己退出）。握手本身也是带编号的请求。
+- 失败的分级（**行为变化**）：服务端对某一次请求回错误对象，只是这一次请求失败，server 接着用——以前任何异常都把 server 在本会话里禁用。输出断了（进程没了）报“关闭了输出”，不再报成“超时”，并且本会话里不再重新拉起（以前下一次调用又拉起一个，起来就死的话每次白等一轮超时）；握手失败时把已经起来的进程收掉（以前留在那儿）。
+- 启动命令：按空白拆，双引号里的算一个（`"C:\Program Files\…\jdtls.bat" -data "D:\ws data" --stdio`）；引号里只有 `\"` 是一个双引号，反斜线是路径的一部分。不带引号的命令拆法与以前一样，已批准的信任指纹不变；带引号的配置以前根本起不来，现在能用了（指纹按拆开后的程序和参数算）。
+- 收尾：`shutdown()` 按 LSP 的顺序——`shutdown` 请求 → `exit` 通知，服务端自己退出；两段等待各限 1 秒，不配合就强杀。**`shutdown()` 目前没有接线到会话关闭或程序退出**（原有状况）：LSP 开启时服务端进程要等程序退出、stdin 关闭后才结束。已记入待完善清单。
+- 默认关：`Config.lspEnabled()` 缺省 `false`，离线预设 `replica-offline.properties` 里写明 `lsp.enabled=false`，`SessionManager` 只在开关打开且配了 server 时才登记这个工具。没有新的配置键，也没有回退键。
+- 回归：`CodeIndexToolTest` 新增 7 项（GBK 的 Java / Python 文件、带 BOM 的 UTF-16、两种编码都解不了的文件不打断扫描、没变的文件复用而变了的重新分析、缓存的文件数与字符数上限、淘汰的是最久没用的、目录只校验一次而文件继承），`RepoMapTest` 新增 2 项；新增 `LspToolProtocolTest` 14 项，配一个只用 JDK 的本地 Mock stdio server（`MockLspServer`，子进程）：它把收到的每一帧记进 trace 文件，答复每个请求之前先插乱序通知、一条编号对不上的响应、别的文件的诊断；用例对着 trace 核对 `initialize → initialized → didOpen → definition / references / callHierarchy` 的报文，以及空结果、错误答复、服务端反向请求、`didChange`、服务端中途死掉、收尾顺序、相对路径、带引号的命令、默认关。A/B 见 Phase 2 记录。`jdtls` / `pyright` 在内网 Win7 上的真实往返待实机验收。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

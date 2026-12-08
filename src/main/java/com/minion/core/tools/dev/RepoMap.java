@@ -225,7 +225,7 @@ final class RepoMap {
                     }
                 } catch (IOException e) { scan.errors++; return FileVisitResult.CONTINUE; }
                 byte[] data = out.toByteArray();
-                for (byte b : data) if (b == 0) { scan.skipped++; return FileVisitResult.CONTINUE; }   // 二进制
+                if (CodeIndexTool.binary(data)) { scan.skipped++; return FileVisitResult.CONTINUE; }   // 二进制（带 BOM 的 UTF-16 不算）
                 scan.files++;
                 Path absolute = p.toAbsolutePath().normalize();
                 String path = anchor(absolute).relativize(absolute).toString().replace('\\', '/');
@@ -255,7 +255,9 @@ final class RepoMap {
         // 一遍：逐文件解码、掩码、取定义，统计每个标识符的出现次数与出现它的文件数；处理完的正文立即释放
         for (Source source : scan.sources) {
             if (cancellation.getAsBoolean() || Thread.currentThread().isInterrupted()) { scan.cancelled = true; scan.reasons.add("cancelled"); break; }
-            String code = CodeIndexTool.mask(new String(source.data, StandardCharsets.UTF_8), source.python(), source.sql());
+            String text = CodeIndexTool.decode(source.data);   // W15：与 symbols / references 同一套编码探测（UTF-8 / GBK / 带 BOM 的 UTF-16）
+            if (text == null) continue;   // UTF-16 写坏了：这个文件不参与
+            String code = CodeIndexTool.mask(text, source.python(), source.sql());
             for (Def d : definitions(source, code)) {
                 List<Def> same = definitionsByName.get(d.name);
                 if (same == null) definitionsByName.put(d.name, same = new ArrayList<Def>());
@@ -369,7 +371,7 @@ final class RepoMap {
                 + "Names defined in more than 3 files (types: 12) are treated as generic names and left out of the hot lists. "
                 + "orphans = specific names never mentioned elsewhere in the scanned files; entry points invoked from outside (main, handlers) are included. "
                 + "Java skeleton: type declarations, modifier-bearing members at any nesting, unmodified members of top-level types; locals and parameters never count. "
-                + "SQL names are case-insensitive and keep the last schema-qualified segment. UTF-8 only; comments/strings excluded.");
+                + "SQL names are case-insensitive and keep the last schema-qualified segment. Text is decoded as UTF-8, falling back to GBK, or as UTF-16 when it starts with a BOM; comments/strings excluded.");
         out.addProperty("cache", "miss");
         out.addProperty("truncated", scan.truncated);
         out.addProperty("cancelled", scan.cancelled);

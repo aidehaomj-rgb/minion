@@ -49,6 +49,40 @@ public class RepoMapTest {
         return null;
     }
 
+    /** W15：map 动作与 symbols / references 用同一套编码探测——GBK 老代码里的中文标识符不再成乱码。
+     *  （榜单原有的口径不变：只收被引用过的名字） */
+    @Test public void gbkSourcesAreDecodedForTheMapToo() throws Exception {
+        Path p = tmp.getRoot().toPath().resolve("src/订单服务.java");
+        Files.createDirectories(p.getParent());
+        Files.write(p, ("public class 订单服务 {\n    public String 编号;\n    public String 取编号() { return 编号; }\n"
+                + "    public 订单服务 复制() { return new 订单服务(); }\n}\n").getBytes("GBK"));
+        JsonObject map = run(args());
+        assertEquals(1, map.get("files_scanned").getAsInt());
+        assertEquals(java.util.Collections.singletonList("src/订单服务.java"), strings(map.get("hot_files"), "file"));
+        assertEquals("文件榜单里是被引用过的名字，按次数排：订单服务 2 次（返回类型、new）、编号 1 次；没人引用的取编号不列",
+                java.util.Arrays.asList("订单服务", "编号"),
+                strings(map.getAsJsonArray("hot_files").get(0).getAsJsonObject().getAsJsonArray("top"), "symbol"));
+        assertEquals("class", symbol(map, "订单服务").get("kind").getAsString());
+        assertEquals(2, symbol(map, "订单服务").get("refs").getAsInt());
+        assertEquals("src/订单服务.java", symbol(map, "订单服务").get("file").getAsString());
+        assertTrue("没人引用的方法进孤儿样本", map.getAsJsonObject("orphans").get("sample").toString().contains("取编号"));
+        assertFalse(map.toString(), map.toString().contains("\uFFFD"));
+        assertTrue(map.toString(), map.get("notice").getAsString().contains("GBK"));
+        assertFalse(map.toString(), map.get("notice").getAsString().contains("UTF-8 only"));
+    }
+
+    /** 带 BOM 的 UTF-16 里有 NUL 字节：不能再当二进制跳过 */
+    @Test public void utf16SourcesWithABomAreMappedToo() throws Exception {
+        Path p = tmp.getRoot().toPath().resolve("src/Svc.java");
+        Files.createDirectories(p.getParent());
+        Files.write(p, ("\uFEFFpublic class Svc {\n    public Svc() { helper(); }\n    public void helper() { }\n}\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
+        JsonObject map = run(args());
+        assertEquals(1, map.get("files_scanned").getAsInt());
+        assertEquals(java.util.Collections.singletonList("src/Svc.java"), strings(map.get("hot_files"), "file"));
+        assertEquals("helper", symbol(map, "helper").get("symbol").getAsString());
+    }
+
     @Test public void ranksFilesAndSymbolsByInboundReferences() throws Exception {
         write("src/core/Order.java", "public class Order {\n    private String id;\n    public String getId() { return id; }\n}\n");
         write("src/core/OrderService.java", "public class OrderService {\n    public Order load(String id) { return new Order(); }\n    public OrderService() { load(\"x\"); }\n}\n");

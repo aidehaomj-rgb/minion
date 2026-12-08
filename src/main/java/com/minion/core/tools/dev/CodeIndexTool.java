@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.minion.core.tools.*;
 import java.io.*;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -13,12 +14,18 @@ import java.util.function.BooleanSupplier;
 import java.util.regex.*;
 
 /** On-demand, bounded lexical index. No daemon, persistent cache, LSP or semantic proof.
- * Each call re-reads content (even same-size/same-mtime edits invalidate prior results).
+ * Each call re-reads content (even same-size/same-mtime edits invalidate prior results); a file whose
+ * bytes are unchanged reuses its parsed tokens from a small in-memory LRU (W15).
  * impact is a flat set of candidate occurrences, NOT a transitive call graph.
  */
 public final class CodeIndexTool implements Tool {
     private final Workspace workspace;
     private final BooleanSupplier cancellation;
+    /** 单文件符号结果的内存 LRU（W15）：每个工具实例一份，不落盘 */
+    private final SymbolCache cache;
+    /** 测试观测用：分析过 / 从缓存复用过多少个文件、做过多少次完整路径校验 */
+    static final java.util.concurrent.atomic.AtomicInteger ANALYSED = new java.util.concurrent.atomic.AtomicInteger(),
+            REUSED = new java.util.concurrent.atomic.AtomicInteger(), PATH_CHECKS = new java.util.concurrent.atomic.AtomicInteger();
     static final Set<String> SKIP = new HashSet<String>(Arrays.asList(
             ".git", ".minion", "target", "node_modules", "venv", ".venv", "env",
             "__pycache__", ".idea", ".gradle", "build", "dist", ".next", "vendor"));
@@ -32,9 +39,12 @@ public final class CodeIndexTool implements Tool {
     private static final Pattern JAVA_METHOD = Pattern.compile("(?:^[ \t]*|[;{}][ \t\r\n]{0,80})(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\\s+)*(?:" + ID + "(?:\\[\\])?(?:<[^;{}\\n]{1,120}>)?\\s+)(" + ID + ")\\s*\\([^;{}]*\\)\\s*(?:throws\\s+[^;{}]+)?[;{]", Pattern.MULTILINE);
 
     public CodeIndexTool(Workspace workspace) { this(workspace, () -> false); }
-    public CodeIndexTool(Workspace workspace, BooleanSupplier cancellation) {
+    public CodeIndexTool(Workspace workspace, BooleanSupplier cancellation) { this(workspace, cancellation, MAX_CACHED_FILES, MAX_CACHED_CHARS); }
+    /** 测试用：把缓存上限定小，好验证淘汰 */
+    CodeIndexTool(Workspace workspace, BooleanSupplier cancellation, int maxFiles, long maxChars) {
         this.workspace = Objects.requireNonNull(workspace);
         this.cancellation = Objects.requireNonNull(cancellation);
+        this.cache = new SymbolCache(maxFiles, maxChars);
     }
     @Override public String name() { return "CodeIndex"; }
     /** §2.1 标注：查询类，只读、并发安全 */
@@ -100,7 +110,11 @@ public final class CodeIndexTool implements Tool {
             return false;
         }
         void cut(String reason) { truncated=true; reasons.add(reason); }
+        /** 这次扫描里已经校验过的目录（walkFileTree 对每个目录只进一次）。目录下的文件继承它的结论 */
+        private final Set<Path> checkedDirectories = new HashSet<Path>();
+        /** 完整校验（目录，以及单独选中的文件）：真实路径在工作区内、不是符号链接、从锚点到它没有一段在跳过名单里 */
         boolean allowed(Path p) {
+            PATH_CHECKS.incrementAndGet();
             if (!PathsGuard.inside(boundary,p) || Files.isSymbolicLink(p)) return false;
             Path absolute=p.toAbsolutePath().normalize();
             Path anchor = anchor(absolute);
@@ -108,6 +122,15 @@ public final class CodeIndexTool implements Tool {
             for (Path part: anchor.relativize(absolute))
                 if (SKIP.contains(part.toString().toLowerCase(Locale.ROOT))) return false;
             return true;
+        }
+        /** 文件的校验（W15）。所在目录这次扫描里已经校验过（没被整棵跳过）就继承它的结论，自己只看三样：
+         *  普通文件、不是符号链接、自己的名字不在跳过名单里。以前每个条目都走一遍 allowed()——那是两次
+         *  toRealPath（见 PathsGuard.inside），大仓库光这一项就是几十万次系统调用。walkFileTree 不跟符号链接，
+         *  父目录校验过之后子条目的真实路径不可能跑出工作区。单独选中的文件（扫描起点就是它）没有父目录可继承，走完整校验 */
+        boolean allowedFile(Path p, BasicFileAttributes a) {
+            if (!a.isRegularFile() || a.isSymbolicLink()) return false;
+            if (!checkedDirectories.contains(p.getParent())) return allowed(p);
+            return !SKIP.contains(p.getFileName().toString().toLowerCase(Locale.ROOT));
         }
         Path anchor(Path absolute) {
             return absolute.startsWith(logicalBase) ? logicalBase
@@ -122,12 +145,13 @@ public final class CodeIndexTool implements Tool {
         @Override public FileVisitResult preVisitDirectory(Path p, BasicFileAttributes a) {
             FileVisitResult r=enter(p); if(r!=null)return r;
             if(!allowed(p)){skipped++;return FileVisitResult.SKIP_SUBTREE;}
+            checkedDirectories.add(p);
             return FileVisitResult.CONTINUE;
         }
         @Override public FileVisitResult visitFile(Path p, BasicFileAttributes a) throws IOException {
             FileVisitResult r=enter(p); if(r!=null)return r;
             if(a.isDirectory()){cut("max_depth");return FileVisitResult.CONTINUE;}
-            if(!a.isRegularFile() || !allowed(p)){skipped++;return FileVisitResult.CONTINUE;}
+            if(!allowedFile(p,a)){skipped++;return FileVisitResult.CONTINUE;}
             String name=p.getFileName().toString().toLowerCase(Locale.ROOT);
             if(!name.matches(".*\\.(java|py|js|jsx|ts|tsx|mjs|cjs)$"))return FileVisitResult.CONTINUE;
             if(files>=maxFiles){cut("max_files");return FileVisitResult.TERMINATE;}
@@ -150,31 +174,28 @@ public final class CodeIndexTool implements Tool {
                 }
             } catch(IOException e){errors++;return FileVisitResult.CONTINUE;}
             byte[] data=out.toByteArray();
-            for(byte b:data)if(b==0){skipped++;return FileVisitResult.CONTINUE;}
-            String source=new String(data,StandardCharsets.UTF_8);
-            String code=mask(source,name.endsWith(".py"),false);
-            Map<Integer,String> definitions=new HashMap<Integer,String>();
-            definitions(code,DECL,definitions); definitions(code,VAR,definitions);
-            if(name.endsWith(".java")){definitions(code,JAVA_METHOD,definitions);definitions(code,JAVA_FIELD,definitions);}
-            if(name.endsWith(".py"))definitions(code,ASSIGN,definitions);
-            String hash=sha256(data);
-            Matcher tokens=TOKEN.matcher(code);int line=1, cursor=0;
-            while(tokens.find()){
+            Parsed parsed=parsed(p,a,data);
+            if(parsed==null){skipped++;return FileVisitResult.CONTINUE;}   // 二进制（带 NUL 字节）
+            String source=parsed.source,hash=parsed.sha256;
+            Path absolute=p.toAbsolutePath().normalize();
+            String file=anchor(absolute).relativize(absolute).toString().replace('\\','/');
+            int line=1, cursor=0;
+            for(int i=0;i<parsed.values.length;i++){
                 if(stop())return FileVisitResult.TERMINATE;
-                String value=tokens.group();if(value.length()>256)continue;boolean definition=definitions.containsKey(tokens.start());
+                String value=parsed.values[i];boolean definition=parsed.definitions[i];
+                int tokenStart=parsed.starts[i],tokenEnd=parsed.ends[i];
                 if(!symbol.isEmpty()&&!symbol.equals(value))continue;
                 if("symbols".equals(action)&&!definition)continue;
                 if("references".equals(action)&&definition)continue;
                 if(hits.size()>=maxResults){cut("max_results");return FileVisitResult.TERMINATE;}
-                while(cursor<tokens.start())if(source.charAt(cursor++)=='\n')line++;
-                int start=source.lastIndexOf('\n',tokens.start()-1)+1;
-                int end=source.indexOf('\n',tokens.start());if(end<0)end=source.length();
+                while(cursor<tokenStart)if(source.charAt(cursor++)=='\n')line++;
+                int start=source.lastIndexOf('\n',tokenStart-1)+1;
+                int end=source.indexOf('\n',tokenStart);if(end<0)end=source.length();
                 // Snippet around occurrence, not an unbounded source line.
-                int from=Math.max(start,tokens.start()-100), to=Math.min(end,tokens.end()+160);
-                Path absolute=p.toAbsolutePath().normalize();
+                int from=Math.max(start,tokenStart-100), to=Math.min(end,tokenEnd+160);
                 JsonObject hit=new JsonObject();
-                hit.addProperty("file",anchor(absolute).relativize(absolute).toString().replace('\\','/'));
-                hit.addProperty("line",line);hit.addProperty("column",tokens.start()-start+1);
+                hit.addProperty("file",file);
+                hit.addProperty("line",line);hit.addProperty("column",tokenStart-start+1);
                 hit.addProperty("symbol",value);hit.addProperty("kind",definition?"definition":"reference");
                 hit.addProperty("sha256",hash);hit.addProperty("snippet",source.substring(from,to));hits.add(hit);
             }
@@ -188,7 +209,7 @@ public final class CodeIndexTool implements Tool {
         }
         JsonObject output(){
             JsonObject o=new JsonObject();o.addProperty("action",action);
-            o.addProperty("approximate",true);o.addProperty("notice","Lexical approximation, not LSP or semantic proof; impact is non-transitive candidate occurrences. UTF-8 only; comments/strings excluded; overloads/scopes/import aliases unresolved.");
+            o.addProperty("approximate",true);o.addProperty("notice","Lexical approximation, not LSP or semantic proof; impact is non-transitive candidate occurrences. Text is decoded as UTF-8, falling back to GBK, or as UTF-16 when it starts with a BOM; comments/strings excluded; overloads/scopes/import aliases unresolved.");
             o.addProperty("truncated",truncated);o.addProperty("cancelled",cancelled);
             o.addProperty("complete",!truncated&&!cancelled&&errors==0);
             o.addProperty("files_scanned",files);o.addProperty("bytes_read",bytes);o.addProperty("entries_visited",entries);
@@ -198,6 +219,124 @@ public final class CodeIndexTool implements Tool {
     }
     private static void definitions(String code,Pattern pattern,Map<Integer,String> out){
         Matcher m=pattern.matcher(code);while(m.find())out.put(m.start(1),m.group(1));
+    }
+    // ==================== W15：编码探测、单文件符号缓存 ====================
+
+    /** 一个文件的分析结果，可以跨调用复用：原文、摘要，以及掩码后认出来的全部标识符（超过 256 字符的不要） */
+    static final class Parsed {
+        final String source,sha256;
+        final int[] starts,ends;
+        final String[] values;
+        final boolean[] definitions;
+        Parsed(String source,String sha256,int[] starts,int[] ends,String[] values,boolean[] definitions){
+            this.source=source;this.sha256=sha256;this.starts=starts;this.ends=ends;this.values=values;this.definitions=definitions;
+        }
+        int chars(){int n=source.length();for(String value:values)n+=value.length();return n;}
+    }
+
+    /** 符号缓存的上限：最多记这么多文件、这么多字符（Java 8 里一个字符占两个字节） */
+    static final int MAX_CACHED_FILES=256;
+    static final long MAX_CACHED_CHARS=4_000_000L;
+
+    /** 单文件符号结果的 LRU（按最久没用的先淘汰，落在内存、不落盘）。条目记着分析那次的 mtime / size / 内容摘要。
+     *  每次调用照样把文件读完——字节预算、二进制判断、摘要都要它——三项都对得上才复用：“同尺寸同 mtime 的改写”
+     *  内容摘要不同，照样重新分析，不会拿到旧结果。省掉的只是掩码和几遍正则 */
+    static final class SymbolCache {
+        private static final class Entry{
+            final long mtime,size;final String digest;final Parsed parsed;
+            Entry(long mtime,long size,String digest,Parsed parsed){this.mtime=mtime;this.size=size;this.digest=digest;this.parsed=parsed;}
+        }
+        private final int maxFiles;private final long maxChars;
+        private final LinkedHashMap<String,Entry> entries=new LinkedHashMap<String,Entry>(64,0.75f,true);
+        private long chars;
+        SymbolCache(){this(MAX_CACHED_FILES,MAX_CACHED_CHARS);}
+        SymbolCache(int maxFiles,long maxChars){this.maxFiles=maxFiles;this.maxChars=maxChars;}
+        synchronized Parsed get(String path,long mtime,long size,String digest){
+            Entry entry=entries.get(path);   // accessOrder：读到就挪到队尾
+            if(entry==null||entry.mtime!=mtime||entry.size!=size||!entry.digest.equals(digest))return null;
+            return entry.parsed;
+        }
+        synchronized void put(String path,long mtime,long size,String digest,Parsed parsed){
+            Entry old=entries.remove(path);
+            if(old!=null)chars-=old.parsed.chars();
+            entries.put(path,new Entry(mtime,size,digest,parsed));
+            chars+=parsed.chars();
+            Iterator<Entry> order=entries.values().iterator();   // 队首是最久没用的
+            while(order.hasNext()&&(entries.size()>maxFiles||chars>maxChars)){chars-=order.next().parsed.chars();order.remove();}
+        }
+        synchronized int files(){return entries.size();}
+        synchronized long chars(){return chars;}
+        synchronized Set<String> paths(){return new LinkedHashSet<String>(entries.keySet());}
+    }
+
+    int cachedFiles(){return cache.files();}
+    long cachedChars(){return cache.chars();}
+    Set<String> cachedPaths(){return cache.paths();}
+
+    /** 取一个文件的分析结果：缓存里有内容相同的就用，没有就分析一份存进去。带 NUL 字节的（二进制）返回 null */
+    private Parsed parsed(Path p,BasicFileAttributes a,byte[] data){
+        String digest=sha256(data),path=p.toString();
+        long mtime=a.lastModifiedTime().toMillis(),size=a.size();
+        Parsed hit=cache.get(path,mtime,size,digest);
+        if(hit!=null){REUSED.incrementAndGet();return hit;}
+        ANALYSED.incrementAndGet();
+        String source=decode(data);
+        if(source==null)return null;
+        String name=p.getFileName().toString().toLowerCase(Locale.ROOT);
+        String code=mask(source,name.endsWith(".py"),false);
+        Map<Integer,String> definitions=new HashMap<Integer,String>();
+        definitions(code,DECL,definitions); definitions(code,VAR,definitions);
+        if(name.endsWith(".java")){definitions(code,JAVA_METHOD,definitions);definitions(code,JAVA_FIELD,definitions);}
+        if(name.endsWith(".py"))definitions(code,ASSIGN,definitions);
+        List<Integer> starts=new ArrayList<Integer>(),ends=new ArrayList<Integer>();
+        List<String> values=new ArrayList<String>();List<Boolean> definitionsHere=new ArrayList<Boolean>();
+        Matcher tokens=TOKEN.matcher(code);
+        while(tokens.find()){
+            String value=tokens.group();if(value.length()>256)continue;
+            starts.add(tokens.start());ends.add(tokens.end());values.add(value);definitionsHere.add(definitions.containsKey(tokens.start()));
+        }
+        int[] startsArray=new int[starts.size()],endsArray=new int[ends.size()];
+        for(int i=0;i<startsArray.length;i++){startsArray[i]=starts.get(i);endsArray[i]=ends.get(i);}
+        String[] valuesArray=values.toArray(new String[values.size()]);
+        boolean[] definitionsArray=new boolean[definitionsHere.size()];
+        for(int i=0;i<definitionsArray.length;i++)definitionsArray[i]=definitionsHere.get(i);
+        Parsed fresh=new Parsed(source,digest,startsArray,endsArray,valuesArray,definitionsArray);
+        cache.put(path,mtime,size,digest,fresh);
+        return fresh;
+    }
+
+    /** 是不是带 BOM 的 UTF-16：是就返回它的编码（LE / BE），否则 null。UTF-32 的 BOM 开头与 UTF-16LE 相同，靠后两个字节区分 */
+    static Charset utf16Bom(byte[] data){
+        if(data.length<2)return null;
+        boolean le=(data[0]&255)==0xFF&&(data[1]&255)==0xFE,be=(data[0]&255)==0xFE&&(data[1]&255)==0xFF;
+        if(!le&&!be)return null;
+        if(data.length>=4&&data[2]==0&&data[3]==0)return null;
+        return le?StandardCharsets.UTF_16LE:StandardCharsets.UTF_16BE;
+    }
+
+    /** 开头一段里有 NUL 字节就当二进制（Git 的口径）；带 BOM 的 UTF-16 里面有 NUL 字节，不算 */
+    static boolean binary(byte[] data){
+        if(utf16Bom(data)!=null)return false;
+        for(byte b:data)if(b==0)return true;
+        return false;
+    }
+
+    /** 源文件的文字（W15）：带 BOM 的 UTF-16 就地认出来；其余交给 TextFiles（UTF-8 严格解码，失败退到 GBK——
+     *  Windows 记事本 ANSI 保存的内网老代码）。两种编码都解不了的（Latin-1 存的源码之类）按以前的办法硬解，
+     *  不能让一个文件把整次扫描带崩。二进制或 UTF-16 写坏了返回 null */
+    static String decode(byte[] data){
+        Charset utf16=utf16Bom(data);
+        if(utf16!=null){
+            try{
+                String text=utf16.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(data,2,data.length-2)).toString();
+                return text.startsWith("\uFEFF")?text.substring(1):text;
+            }catch(java.nio.charset.CharacterCodingException broken){return null;}
+        }
+        if(binary(data))return null;
+        try{return TextFiles.decode(data).text;}
+        catch(IllegalStateException neitherUtf8NorGbk){return new String(data,StandardCharsets.UTF_8);}
     }
     /** Preserve offsets/newlines while masking common strings and comments. Regex literals and
      * template interpolation are deliberately not parsed (templates are masked in full).

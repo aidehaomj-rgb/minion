@@ -2,10 +2,12 @@ package com.minion.core.tools.dev;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.tools.SchemaGenerator;
+import com.minion.core.tools.TextFiles;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
 
@@ -28,10 +30,17 @@ import java.util.concurrent.TimeUnit;
  * <p>操作：goToDefinition/findReferences/hover/documentSymbol/workspaceSymbol/goToImplementation/
  * incomingCalls/outgoingCalls；filePath+line+character（1-based）。被动诊断缓存仅供显式查询；
  * 编辑后先失效旧缓存，绝不把修复前诊断冒充当前证据。
- * server 由配置声明（lsp.servers.<lang>=command args）；能力探测失败禁用该 server 并明确
- * 提示，不影响 Minion 启动。
+ * server 由配置声明（lsp.servers.&lt;lang&gt;=command args，带空格的路径可以加引号）；握手失败或中途断掉的
+ * server 在本会话里禁用并明确提示，不影响 Minion 启动。
+ *
+ * <p>W15（按 LSP 3.17 修协议）：textDocument 传 {"uri": …}；文档先 didOpen 才能查，磁盘上的内容变了发 didChange；
+ * 响应按 id 精确匹配（迟到的、编号对不上的答复丢掉；result:null 是合法答复，不是超时）；调用层级先
+ * textDocument/prepareCallHierarchy 再 callHierarchy/incomingCalls 或 outgoingCalls；服务端反过来发的请求要答。
  */
 public final class LspTool implements Tool {
+
+    /** 调用层级：prepareCallHierarchy 在一个位置上可能返回几个条目（重载），最多逐个往下查这么多 */
+    static final int MAX_CALL_HIERARCHY_ITEMS = 8;
 
     /** 会话级 LSP 会话（按语言缓存；进程生命周期随会话） */
     public static final class LanguageSession {
@@ -41,6 +50,11 @@ public final class LspTool implements Tool {
         final FrameReader reader;
         volatile boolean healthy = true;
         int nextId = 1;
+        /** initialize 应答里的 capabilities：没声明的能力不发对应的请求 */
+        JsonObject capabilities = new JsonObject();
+        /** 打开过的文档（uri → 服务端手上的全文与版本号） */
+        final java.util.Map<String, OpenDocument> openDocuments =
+                new java.util.concurrent.ConcurrentHashMap<String, OpenDocument>();
 
         LanguageSession(Process process) {
             this.process = process;
@@ -48,6 +62,18 @@ public final class LspTool implements Tool {
             this.reader = new FrameReader(new java.io.BufferedInputStream(process.getInputStream(), 64 * 1024));
             this.reader.start();
         }
+    }
+
+    /** 一个打开过的文档。LSP 规定打开的文档以客户端发来的全文为准（服务端不去读磁盘）：所以磁盘内容变了要告诉它 */
+    static final class OpenDocument {
+        String text;
+        int version = 1;
+        OpenDocument(String text) { this.text = text; }
+    }
+
+    /** 服务端对某一次请求回了错误对象（JSON-RPC error）：这一次请求没成，连接还是好的 */
+    static final class LspErrorException extends IllegalStateException {
+        LspErrorException(String message) { super(message); }
     }
 
     /** 读帧线程的结束标记（EOF 或流已关闭） */
@@ -104,6 +130,8 @@ public final class LspTool implements Tool {
 
     private static final int INIT_TIMEOUT_MS = 15000;
     private static final int REQUEST_TIMEOUT_MS = 10000;
+    /** 收尾时等服务端回 shutdown、等它自己退出的时限，各算一次 */
+    private static final int SHUTDOWN_TIMEOUT_MS = 1000;
 
     public LspTool(String workDir, java.util.Map<String, String> serverCommands) {
         this(workDir, serverCommands, null);
@@ -121,7 +149,8 @@ public final class LspTool implements Tool {
 
     @Override public String description() {
         return "语言服务器查询（goToDefinition/findReferences/hover/documentSymbol/workspaceSymbol/"
-                + "goToImplementation/incomingCalls/outgoingCalls）；line/character 1-based";
+                + "goToImplementation/incomingCalls/outgoingCalls）；line/character 1-based；"
+                + "incomingCalls/outgoingCalls 的 line/character 要落在函数或方法名上";
     }
 
     @Override public JsonObject schema() {
@@ -155,6 +184,8 @@ public final class LspTool implements Tool {
                     + "goToImplementation/incomingCalls/outgoingCalls）");
         if (filePath.isEmpty()) return ToolResult.errorWithoutSideEffects("缺少 filePath");
         Path file = Paths.get(filePath);
+        // 相对路径按工作区算。以前按进程的当前目录解析——界面里那不是工作区，相对路径一律“文件不存在”
+        if (!file.isAbsolute()) file = Paths.get(workDir).resolve(filePath);
         if (!Files.isRegularFile(file)) return ToolResult.errorWithoutSideEffects("文件不存在: " + filePath);
         String language = languageOf(file);
         String serverCommand = serverCommands.get(language);
@@ -164,27 +195,50 @@ public final class LspTool implements Tool {
         LanguageSession session = sessionOf(language, serverCommand);
         if (session == null || !session.healthy)
             return ToolResult.errorWithoutSideEffects("LSP server（" + language + "）不可用；本语言查询已禁用");
+        // 服务端在 initialize 里没声明的能力不发请求（LSP：缺省就是不支持），省一个来回，也免得换来一个错误答复
+        if (!supports(session.capabilities, operation))
+            return ToolResult.errorWithoutSideEffects("LSP server（" + language + "）没有提供 " + operation
+                    + "（initialize 应答的 capabilities 里没有 " + providerOf(operation) + "）");
         try {
             String uri = file.toUri().toString();
-            String text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-            JsonElement reply = request(session, lspRequest(operation, uri, args, text));
+            if (needsDocument(operation))
+                syncDocument(session, uri, language, TextFiles.decode(Files.readAllBytes(file)).text);
+            JsonElement reply = "incomingCalls".equals(operation) || "outgoingCalls".equals(operation)
+                    ? callHierarchy(session, operation, uri, args)
+                    : request(session, lspRequest(operation, uri, args), REQUEST_TIMEOUT_MS);
             if (reply == null) return ToolResult.error("LSP 响应超时（" + REQUEST_TIMEOUT_MS + "ms）: " + operation);
-            return ToolResult.success(pretty(reply));
-        } catch (Exception failed) {
+            return reply(operation, reply);
+        } catch (LspErrorException failed) {   // 服务端明确回了错误：只是这一次请求没成，server 还是好的
+            return ToolResult.error("LSP 查询失败: " + failed.getMessage());
+        } catch (Exception failed) {           // 连接层面的故障：本会话不再用它
             session.healthy = false;
+            close(session);
             return ToolResult.error("LSP 查询失败（该 server 本会话禁用）: " + failed.getMessage());
         }
     }
 
+    /** 给模型看的结果：统一包一层 {"result": …}。result:null 是合法答复（这个位置上没有可查的内容），不是超时 */
+    private static ToolResult reply(String operation, JsonElement reply) {
+        JsonObject out = new JsonObject();
+        out.add("result", reply);
+        if (reply.isJsonNull())
+            out.addProperty("notice", "LSP server 对 " + operation + " 返回了空结果：这个位置上没有可查的内容");
+        return ToolResult.success(pretty(out));
+    }
+
     // ==================== LSP 协议 ====================
 
-    private JsonObject lspRequest(String operation, String uri, JsonObject args, String fileText) {
-        int line = intOf(args, "line", 1) - 1;        // 1-based → 0-based
-        int character = intOf(args, "character", 1) - 1;
+    private static JsonObject textDocument(String uri) {
+        JsonObject document = new JsonObject();
+        document.addProperty("uri", uri);
+        return document;
+    }
+
+    private JsonObject lspRequest(String operation, String uri, JsonObject args) {
         JsonObject params = new JsonObject();
-        params.addProperty("textDocument", uri);
-        params.addProperty("uri", uri);
-        params.add("position", position(line, character));
+        // TextDocumentIdentifier 是对象 {"uri": …}。以前传成了字符串，按规范实现的服务端只能报参数错误
+        params.add("textDocument", textDocument(uri));
+        params.add("position", position(intOf(args, "line", 1) - 1, intOf(args, "character", 1) - 1));   // 1-based → 0-based
         switch (operation) {
             case "goToDefinition": return method("textDocument/definition", params);
             case "goToImplementation": return method("textDocument/implementation", params);
@@ -194,15 +248,9 @@ public final class LspTool implements Tool {
             case "hover": return method("textDocument/hover", params);
             case "documentSymbol": return method("textDocument/documentSymbol", params);
             case "workspaceSymbol":
-                params.remove("textDocument");
-                params.remove("position");
-                params.addProperty("query", text(args, "query"));
-                return method("workspace/symbol", params);
-            case "incomingCalls":
-            case "outgoingCalls":
-                params.addProperty("item", uri);   // 简化：完整调用需先查 symbol（两段协议）
-                return method(operation.equals("incomingCalls")
-                        ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls", params);
+                JsonObject query = new JsonObject();   // 工作区级的查询只带 query，不带文档和位置
+                query.addProperty("query", text(args, "query"));
+                return method("workspace/symbol", query);
             default:
                 throw new IllegalArgumentException("未知 operation: " + operation
                         + "（支持 goToDefinition/findReferences/hover/documentSymbol/workspaceSymbol/"
@@ -210,10 +258,122 @@ public final class LspTool implements Tool {
         }
     }
 
+    /** 调用层级是两段协议（LSP 3.17）：先 textDocument/prepareCallHierarchy 取出这个位置上的符号条目，
+     *  再拿条目去问 callHierarchy/incomingCalls 或 outgoingCalls。以前把文件的 uri 当成 item 直接发第二段，服务端只能报错。
+     *  返回 {"symbols": [...], "calls": [...]}；位置上没有符号时 calls 为空并带一句说明 */
+    private JsonElement callHierarchy(LanguageSession session, String operation, String uri, JsonObject args) throws Exception {
+        JsonObject params = new JsonObject();
+        params.add("textDocument", textDocument(uri));
+        int line = intOf(args, "line", 1), character = intOf(args, "character", 1);
+        params.add("position", position(line - 1, character - 1));
+        JsonElement prepared = request(session, method("textDocument/prepareCallHierarchy", params), REQUEST_TIMEOUT_MS);
+        List<JsonObject> items = objects(prepared);
+        if (items.isEmpty())
+            throw new LspErrorException("这个位置（line " + line + ", character " + character + "）上没有可以查调用层级的符号；"
+                    + "请把 line / character 对到函数或方法名上");
+        JsonArray symbols = new JsonArray(), calls = new JsonArray();
+        for (int i = 0; i < items.size() && i < MAX_CALL_HIERARCHY_ITEMS; i++) {
+            JsonObject item = items.get(i);
+            for (String field : new String[]{"name", "kind", "uri", "range", "selectionRange"})
+                if (!item.has(field))
+                    throw new LspErrorException("prepareCallHierarchy 返回的条目缺 " + field + "，没法继续查");
+            JsonObject ask = new JsonObject();
+            ask.add("item", item);
+            JsonElement reply = request(session, method("incomingCalls".equals(operation)
+                    ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls", ask), REQUEST_TIMEOUT_MS);
+            symbols.add(item.get("name"));
+            for (JsonObject call : objects(reply)) calls.add(call);
+        }
+        JsonObject out = new JsonObject();
+        out.add("symbols", symbols);
+        out.add("calls", calls);
+        if (items.size() > MAX_CALL_HIERARCHY_ITEMS)
+            out.addProperty("notice", "这个位置上有 " + items.size() + " 个符号（重载），只查了前 " + MAX_CALL_HIERARCHY_ITEMS + " 个");
+        return out;
+    }
+
+    /** LSP 里“数组或 null”的结果：null 当空；条目必须是对象 */
+    private static List<JsonObject> objects(JsonElement reply) {
+        List<JsonObject> out = new ArrayList<JsonObject>();
+        if (reply == null || reply.isJsonNull()) return out;
+        if (!reply.isJsonArray()) throw new LspErrorException("LSP 应答不是数组: " + reply);
+        JsonArray array = reply.getAsJsonArray();
+        for (JsonElement element : array) {
+            if (!element.isJsonObject()) throw new LspErrorException("LSP 应答里的条目不是对象: " + element);
+            out.add(element.getAsJsonObject());
+        }
+        return out;
+    }
+
+    /** 这个操作对应服务端的哪一项能力 */
+    static String providerOf(String operation) {
+        switch (operation) {
+            case "goToDefinition": return "definitionProvider";
+            case "goToImplementation": return "implementationProvider";
+            case "findReferences": return "referencesProvider";
+            case "hover": return "hoverProvider";
+            case "documentSymbol": return "documentSymbolProvider";
+            case "workspaceSymbol": return "workspaceSymbolProvider";
+            default: return "callHierarchyProvider";
+        }
+    }
+
+    /** 服务端声明了这项能力没有：缺省、null、false 都是没有；true 或一个对象（带选项的）都是有 */
+    static boolean supports(JsonObject capabilities, String operation) {
+        JsonElement provider = capabilities == null ? null : capabilities.get(providerOf(operation));
+        if (provider == null || provider.isJsonNull()) return false;
+        return !provider.isJsonPrimitive() || !provider.getAsJsonPrimitive().isBoolean() || provider.getAsBoolean();
+    }
+
+    private static boolean needsDocument(String operation) { return !"workspaceSymbol".equals(operation); }
+
+    /** LSP 的 languageId */
+    static String languageId(String language) {
+        switch (language) {
+            case "js": return "javascript";
+            case "jsx": return "javascriptreact";
+            case "ts": return "typescript";
+            case "tsx": return "typescriptreact";
+            default: return language;
+        }
+    }
+
+    /** 让服务端手上的这份文档与磁盘一致：第一次见它发 textDocument/didOpen；之后内容变了发 didChange（全文同步）。
+     *  以前从不打开文档就直接查——按规范实现的服务端（jdtls、pyright）把它当没打开的文件，只能去猜磁盘上的内容 */
+    private void syncDocument(LanguageSession session, String uri, String language, String text) throws Exception {
+        synchronized (session) {
+            OpenDocument open = session.openDocuments.get(uri);
+            if (open == null) {
+                JsonObject document = new JsonObject();
+                document.addProperty("uri", uri);
+                document.addProperty("languageId", languageId(language));
+                document.addProperty("version", 1);
+                document.addProperty("text", text);
+                JsonObject params = new JsonObject();
+                params.add("textDocument", document);
+                notify(session, "textDocument/didOpen", params);
+                session.openDocuments.put(uri, open = new OpenDocument(text));
+            } else if (!open.text.equals(text)) {
+                JsonObject document = new JsonObject();
+                document.addProperty("uri", uri);
+                document.addProperty("version", ++open.version);
+                JsonObject change = new JsonObject();
+                change.addProperty("text", text);
+                JsonArray changes = new JsonArray();
+                changes.add(change);
+                JsonObject params = new JsonObject();
+                params.add("textDocument", document);
+                params.add("contentChanges", changes);
+                notify(session, "textDocument/didChange", params);
+                open.text = text;
+            }
+        }
+    }
+
     private static JsonObject position(int line, int character) {
         JsonObject p = new JsonObject();
-        p.addProperty("line", line);
-        p.addProperty("character", character);
+        p.addProperty("line", Math.max(0, line));
+        p.addProperty("character", Math.max(0, character));
         return p;
     }
 
@@ -248,31 +408,77 @@ public final class LspTool implements Tool {
                     + "（命令/参数已变化或未批准，§10.9），已拒绝启动子进程");
     }
 
-    /** 会话获取/初始化（initialize + initialized 通知 + didOpen）；§10.9 启动前信任复核
-     *  （复核在 compute 外：拒绝原因直达调用方，不被会话失败兜底吞成「不可用」） */
+    /** 启动命令拆成程序和参数：按空白分，双引号里的算一个（"C:\\Program Files\\...\\jdtls.bat"），引号里的 \\" 是一个双引号 */
+    static List<String> splitCommand(String command) {
+        List<String> out = new ArrayList<String>();
+        StringBuilder word = new StringBuilder();
+        boolean quoted = false, started = false;
+        String text = command == null ? "" : command.trim();
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (quoted && ch == '\\' && i + 1 < text.length() && text.charAt(i + 1) == '"') { word.append('"'); i++; continue; }
+            if (ch == '"') { quoted = !quoted; started = true; continue; }
+            if (!quoted && Character.isWhitespace(ch)) {
+                if (started) { out.add(word.toString()); word.setLength(0); started = false; }
+                continue;
+            }
+            word.append(ch);
+            started = true;
+        }
+        if (started) out.add(word.toString());
+        return out;
+    }
+
+    /** 自己的进程号（LSP 用它盯着父进程，父进程没了服务端自己退出）；取不到给 null */
+    private static Integer processId() {
+        String name = java.lang.management.ManagementFactory.getRuntimeMXBean().getName();
+        int at = name.indexOf('@');
+        if (at <= 0) return null;
+        try { return Integer.valueOf(name.substring(0, at)); } catch (NumberFormatException notANumber) { return null; }
+    }
+
+    /** 会话获取/初始化（initialize + initialized 通知）；§10.9 启动前信任复核
+     *  （复核在 compute 外：拒绝原因直达调用方，不被会话失败兜底吞成「不可用」）。
+     *  本会话里已经禁用的 server 不再重启——每次调用都重新拉起一个起来就死的服务端，等于每次都白等一轮超时 */
     private LanguageSession sessionOf(String language, String serverCommand) {
-        List<String> cmd = new ArrayList<String>();
-        for (String part : serverCommand.trim().split("\\s+")) cmd.add(part);
+        List<String> cmd = splitCommand(serverCommand);
         trustCheck(language, serverCommand, cmd);
+        LanguageSession known = sessions.get(language);
+        if (known != null) return known;
         return sessions.compute(language, (lang, existing) -> {
-            if (existing != null && existing.healthy) return existing;
+            if (existing != null) return existing;
+            LanguageSession fresh = null;
             try {
                 Process p = new ProcessBuilder(cmd)
                         .directory(new java.io.File(workDir))
                         .redirectErrorStream(false)
                         .start();
-                LanguageSession fresh = new LanguageSession(p);
+                fresh = new LanguageSession(p);
                 // initialize 握手
+                String rootUri = Paths.get(workDir).toAbsolutePath().normalize().toUri().toString();
                 JsonObject initParams = new JsonObject();
-                initParams.addProperty("processId", 0);
-                initParams.addProperty("rootUri", Paths.get(workDir).toUri().toString());
-                JsonObject capabilities = new JsonObject();
-                initParams.add("capabilities", capabilities);
-                JsonElement reply = roundTrip(fresh, method("initialize", initParams), INIT_TIMEOUT_MS);
+                Integer pid = processId();
+                if (pid == null) initParams.add("processId", JsonNull.INSTANCE); else initParams.addProperty("processId", pid);
+                initParams.addProperty("rootUri", rootUri);
+                JsonObject clientInfo = new JsonObject();
+                clientInfo.addProperty("name", "minion");
+                initParams.add("clientInfo", clientInfo);
+                JsonArray folders = new JsonArray();
+                JsonObject folder = new JsonObject();
+                folder.addProperty("uri", rootUri);
+                folder.addProperty("name", new java.io.File(workDir).getName());
+                folders.add(folder);
+                initParams.add("workspaceFolders", folders);
+                initParams.add("capabilities", new JsonObject());
+                JsonElement reply = request(fresh, method("initialize", initParams), INIT_TIMEOUT_MS);   // 握手也是带编号的请求：答复按编号认
                 if (reply == null) throw new IllegalStateException("initialize 超时");
+                if (reply.isJsonObject() && reply.getAsJsonObject().has("capabilities")
+                        && reply.getAsJsonObject().get("capabilities").isJsonObject())
+                    fresh.capabilities = reply.getAsJsonObject().getAsJsonObject("capabilities");
                 notify(fresh, "initialized", new JsonObject());
                 return fresh;
             } catch (Exception failed) {
+                if (fresh != null) close(fresh);   // 握手没成：别把已经起来的进程留在那儿
                 DiagnosticLog.warn("lsp", "server 启动失败（语言 " + lang + " 禁用）: " + failed.getMessage());
                 return null;
             }
@@ -280,36 +486,66 @@ public final class LspTool implements Tool {
     }
 
     /** 发送请求并等对应 id 的响应（后台线程同时收割 notification/diagnostics） */
-    private JsonElement request(LanguageSession session, JsonObject request) throws Exception {
-        int id;
+    private JsonElement request(LanguageSession session, JsonObject request, int timeoutMs) throws Exception {
         synchronized (session) {
-            id = session.nextId++;
-            request.addProperty("id", id);
+            request.addProperty("id", session.nextId++);
         }
-        return roundTrip(session, request, REQUEST_TIMEOUT_MS);
+        return roundTrip(session, request, timeoutMs);
     }
 
-    /** 单请求往返：写帧，等到同 id 的响应为止（中间的 notification 分发进 diagnostics 缓存）；
-     *  超时返回 null。读帧在会话的读线程上进行，这里只在剩余时间内取结果 */
+    /** 单请求往返：写帧，等到编号相同的响应为止。中间到的别的帧各有去处：通知进诊断缓存；服务端反过来发的请求要答；
+     *  编号对不上的响应（上一回超时之后才到的迟到答复、根本没发过的编号）丢掉。
+     *  以前不认编号，来一个带 result 的就当答复——迟到的旧答复会被当成本次的结果。超时返回 null */
     private JsonElement roundTrip(LanguageSession session, JsonObject request, int timeoutMs) throws Exception {
-        writeFrame(session.stdin, request.toString());
+        JsonElement waiting = request.get("id");
+        writeFrame(session, request.toString());
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (true) {
             long remaining = deadline - System.currentTimeMillis();
             if (remaining <= 0) return null;
             Object incoming = session.reader.poll(remaining);
             if (incoming == null) return null;                       // 超时
-            if (incoming == EOF) return null;                        // server 关闭了输出
+            if (incoming == EOF)                                     // 不是超时：服务端的输出断了
+                throw new IllegalStateException("LSP server 关闭了输出（进程已退出）");
             if (incoming instanceof Exception) throw (Exception) incoming;
             JsonObject frame = (JsonObject) incoming;
-            if (frame.has("id") && frame.has("result")) {
-                JsonElement result = frame.get("result");
-                return result.isJsonObject() || result.isJsonArray() ? result : null;
+            boolean hasId = frame.has("id") && !frame.get("id").isJsonNull();
+            if (hasId && frame.has("method")) { answer(session, frame); continue; }
+            if (hasId) {
+                if (waiting == null || !waiting.equals(frame.get("id"))) continue;
+                if (frame.has("error")) throw new LspErrorException("LSP error: " + frame.get("error"));
+                // result:null 是合法答复（这个位置上没有定义 / 没有 hover 内容），以前把它当成超时
+                return frame.has("result") && !frame.get("result").isJsonNull() ? frame.get("result") : JsonNull.INSTANCE;
             }
-            if (frame.has("id") && frame.has("error"))
-                throw new IllegalStateException("LSP error: " + frame.get("error"));
             if (frame.has("method")) dispatchNotification(frame);
         }
+    }
+
+    /** 服务端反过来发的请求（带 id 又带 method）：按 JSON-RPC 必须答，晾着会让服务端卡在那一处。
+     *  客户端能力是空的，守规矩的服务端不会发；真发了——workspace/configuration 按它的 items 逐项答 null（没这项配置），
+     *  进度条创建答 null（收到也不显示），别的一律答“方法不支持” */
+    private void answer(LanguageSession session, JsonObject request) {
+        JsonObject reply = new JsonObject();
+        reply.addProperty("jsonrpc", "2.0");
+        reply.add("id", request.get("id"));
+        String method = request.get("method").getAsString();
+        if ("workspace/configuration".equals(method)) {
+            JsonArray values = new JsonArray();
+            if (request.has("params") && request.get("params").isJsonObject()) {
+                JsonObject params = request.getAsJsonObject("params");
+                if (params.has("items") && params.get("items").isJsonArray())
+                    for (JsonElement ignored : params.getAsJsonArray("items")) values.add(JsonNull.INSTANCE);
+            }
+            reply.add("result", values);
+        } else if ("window/workDoneProgress/create".equals(method)) {
+            reply.add("result", JsonNull.INSTANCE);
+        } else {
+            JsonObject error = new JsonObject();
+            error.addProperty("code", -32601);
+            error.addProperty("message", "Method not found: " + method);
+            reply.add("error", error);
+        }
+        try { writeFrame(session, reply.toString()); } catch (Exception ignored) { }
     }
 
     /** server→client 通知分发（publishDiagnostics 缓存为被动诊断附件） */
@@ -332,15 +568,17 @@ public final class LspTool implements Tool {
         n.addProperty("jsonrpc", "2.0");
         n.addProperty("method", method);
         n.add("params", params);
-        writeFrame(session.stdin, n.toString());
+        writeFrame(session, n.toString());
     }
 
-    /** Content-Length 帧写（LSP stdio 协议） */
-    private static void writeFrame(BufferedWriter out, String json) throws Exception {
-        byte[] body = json.getBytes(StandardCharsets.UTF_8);
-        out.write("Content-Length: " + body.length + "\r\n\r\n");
-        out.write(json);
-        out.flush();
+    /** Content-Length 帧写（LSP stdio 协议）。一个会话的写入串行化：答复服务端请求与收尾都可能从别的线程写 */
+    private static void writeFrame(LanguageSession session, String json) throws Exception {
+        synchronized (session) {
+            byte[] body = json.getBytes(StandardCharsets.UTF_8);
+            session.stdin.write("Content-Length: " + body.length + "\r\n\r\n");
+            session.stdin.write(json);
+            session.stdin.flush();
+        }
     }
 
     /** Content-Length 帧读（按字节）：头读到空行为止，正文读满 Content-Length 个字节再按 UTF-8 解码。
@@ -380,14 +618,26 @@ public final class LspTool implements Tool {
         return new String(bytes, 0, length, StandardCharsets.ISO_8859_1);
     }
 
-    /** 会话关闭（进程树终止；随会话生命周期） */
+    /** 会话关闭（随会话生命周期）：先按协议收尾，再确保进程树终止 */
     public void shutdown() {
-        for (LanguageSession s : sessions.values()) {
-            try { s.stdin.close(); } catch (Exception ignored) { }
-            s.reader.close();
-            s.process.destroyForcibly();
-        }
+        for (LanguageSession s : sessions.values()) close(s);
         sessions.clear();
+    }
+
+    /** LSP 规定的收尾顺序：shutdown 请求 → exit 通知，服务端自己退出；不配合（超时、不回话）就强杀。两段等待都有限时 */
+    void close(LanguageSession session) {
+        try {
+            if (session.process.isAlive()) {
+                try { request(session, method("shutdown", new JsonObject()), SHUTDOWN_TIMEOUT_MS); } catch (Exception ignored) { }
+                try { notify(session, "exit", new JsonObject()); } catch (Exception ignored) { }
+                try { session.process.waitFor(SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            }
+        } finally {
+            try { session.stdin.close(); } catch (Exception ignored) { }
+            session.reader.close();
+            session.process.destroyForcibly();
+        }
     }
 
     private static String languageOf(Path file) {
@@ -403,7 +653,8 @@ public final class LspTool implements Tool {
     }
 
     private static String pretty(JsonElement e) {
-        return new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(e);
+        // serializeNulls：Gson 默认不打印值为 null 的成员，result:null 会从输出里消失
+        return new com.google.gson.GsonBuilder().setPrettyPrinting().serializeNulls().create().toJson(e);
     }
 
     private static String text(JsonObject o, String key) {
