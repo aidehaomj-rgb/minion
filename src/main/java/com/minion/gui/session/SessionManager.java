@@ -95,6 +95,8 @@ import java.util.stream.Stream;
  * 切换不打断后台运行，EventList 事件缓冲由 UI 重放。
  */
 public class SessionManager {
+    /** W17 拆分：实现搬到了 ToolAssembler，这里只剩转调；状态仍在本类，协作者经 manager 读写 */
+    final ToolAssembler toolAssembler = new ToolAssembler(this);
 
     public interface Listener {
         void onSessionTitleChanged(SessionHandle h);
@@ -148,17 +150,17 @@ public class SessionManager {
     private static final long DELETE_TERMINATE_TIMEOUT_SECONDS = 5;
 
     private final ConfirmUi confirmUi;
-    private final Config config;
-    private final Path jarDir;
+    final Config config;
+    final Path jarDir;
     private final WorkspaceManager workspaces;
     private final ModelManager models;
-    private final SkillSet skillSet; // 内置列表 + 项目实扫合并；建会话时取一次不可变快照
-    private final ToolPluginManager plugins; // 可为 null（测试）；可插拔工具的启用判定与配置来源
-    private final McpManager mcp; // 可为 null（测试）；MCP 服务器管理：惰性连接 + 工具补注册
+    final SkillSet skillSet; // 内置列表 + 项目实扫合并；建会话时取一次不可变快照
+    final ToolPluginManager plugins; // 可为 null（测试）；可插拔工具的启用判定与配置来源
+    final McpManager mcp; // 可为 null（测试）；MCP 服务器管理：惰性连接 + 工具补注册
     private final CommandDispatcher dispatcher; // 斜杠命令本地分发（GUI 输入路径）
-    private final SecretStore secretStore;
+    final SecretStore secretStore;
     /** §13.1 FeatureFlags：全部行为开关统一读取（/config 视图 + 会话内存覆盖） */
-    private final com.minion.core.config.FeatureFlags featureFlags;
+    final com.minion.core.config.FeatureFlags featureFlags;
     /** §10.9 每工作空间信任闸门缓存（workspace realpath → ProjectTrustStore+ConfirmUi 弹窗） */
     private final java.util.Map<String, com.minion.core.security.TrustGate> trustGates =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.security.TrustGate>();
@@ -166,7 +168,7 @@ public class SessionManager {
     private final java.util.Map<String, com.minion.core.bridge.IdeBridge> ideBridges =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.bridge.IdeBridge>();
     /** §10.7 会话 → 后台进程唯一真源（newRegistry 登记；/tasks 与任务面板经此取注册表） */
-    private final java.util.Map<String, com.minion.core.tools.dev.ProcessTool> processBySession =
+    final java.util.Map<String, com.minion.core.tools.dev.ProcessTool> processBySession =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.tools.dev.ProcessTool>();
     private final java.util.Map<SessionHandle,com.minion.core.agent.LocalJobs> localJobs=new java.util.concurrent.ConcurrentHashMap<SessionHandle,com.minion.core.agent.LocalJobs>();
     private final java.util.Map<String,com.minion.core.agent.LocalJobs> ledgersBySession=new java.util.concurrent.ConcurrentHashMap<String,com.minion.core.agent.LocalJobs>();
@@ -177,20 +179,20 @@ public class SessionManager {
 
     /** 工作空间名 → 上下文。除 FX 线程外，MCP 连接线程（registerMcpToolsToAllSessions）、
      *  jobClock 线程（tickJobs）与导航加载线程也会读——用并发容器，遍历不再依赖「仅 FX 线程」假设 */
-    private final Map<String, WorkspaceCtx> ctxByName = new java.util.concurrent.ConcurrentHashMap<String, WorkspaceCtx>();
+    final Map<String, WorkspaceCtx> ctxByName = new java.util.concurrent.ConcurrentHashMap<String, WorkspaceCtx>();
     /** One local Team mailbox runner per workspace. */
     private final Map<String, com.minion.core.team.TeammateRunner> teamRunners =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.team.TeammateRunner>();
     /** 技能快照按空间缓存。仅 FX 线程访问：读于 createSession / currentSkills（及构造期
      *  restoreSessions），失效于 updateWorkspace / renameWorkspace / deleteWorkspace 的同步段
      *  （finishDeleteWorkspace 的后台 daemon 段不触碰）——与 ctxByName 同一线程模型 */
-    private final Map<String, SkillSet.Result> skillCache = new java.util.concurrent.ConcurrentHashMap<String, SkillSet.Result>();
-    private String currentWorkspaceName;
-    private SessionHandle currentSession;
+    final Map<String, SkillSet.Result> skillCache = new java.util.concurrent.ConcurrentHashMap<String, SkillSet.Result>();
+    String currentWorkspaceName;
+    SessionHandle currentSession;
 
     /** 每工作空间上下文（空间级共享对象；工具注册与工作线程下沉到每会话）。
      *  name/store 可变：工作空间重命名时同步（store 目录已迁移，须重建指向新目录，防旧路径复活）。 */
-    private static class WorkspaceCtx {
+    static class WorkspaceCtx {
         String name;
         final Workspace workspace;
         SessionStore store;
@@ -394,7 +396,7 @@ public class SessionManager {
     /** 按会话 ID 共享的同一份计划任务账本。CronTool（Agent 建任务）和上面的调度器（按时触发）必须拿同一个实例：
      *  账本只在构造时读一次文件、之后全在内存里，以前各 new 一个，Agent 建的任务调度器看不见，重启前不会触发，
      *  调度器下一次保存还会用旧的内存列表把它覆盖掉（2026-12-02 审查） */
-    private com.minion.core.agent.LocalJobs ledgerFor(String sessionId,Workspace ws)throws java.io.IOException{
+    com.minion.core.agent.LocalJobs ledgerFor(String sessionId,Workspace ws)throws java.io.IOException{
         com.minion.core.agent.LocalJobs existing=ledgersBySession.get(sessionId);if(existing!=null)return existing;
         com.minion.core.agent.LocalJobs fresh=new com.minion.core.agent.LocalJobs(ws,
                 Paths.get(ws.workDir()).resolve(".minion").resolve("reliability").resolve(sessionId));
@@ -597,7 +599,7 @@ public class SessionManager {
         autoStartIdeBridge();   // 路线图 T22：开启后打开工作区即监听
         for (Listener l : listeners) l.onWorkspaceChanged();
     }
-    private void notifyError(String msg) {
+    void notifyError(String msg) {
         DiagnosticLog.error("session", msg);
         for (Listener l : listeners) l.onError(msg);
     }
@@ -834,76 +836,16 @@ public class SessionManager {
         return ctx;
     }
 
-    /**
-     * §7.1 Skills 增强装配（setAllSkills 之后）：
-     * ① skills.enabled=false（应急）→ 只禁扩展，V68 快照行为保留；
-     * ② paths 条件技能从快照拆出进 {@link com.minion.core.skills.SkillPathActivation}
-     *    （触碰匹配文件才激活并注入提示）；
-     * ③ 内联 shell 三道检查通道：§10.9 信任 → ConfirmGate 权限 → BashTool 内置分析器。
-     */
-    private void applySkillEnhancements(AgentLoop loop, WorkspaceCtx ctx) {
-        loop.skillsExtended = config.skillsExtendedEnabled();
-        java.util.List<com.minion.core.skills.Skill> snapshot = loop.allSkills();
-        if (!loop.skillsExtended) { loop.skillPathActivation = null; loop.skillShellRunner = null; return; }
-        java.util.List<com.minion.core.skills.Skill> regular =
-                new java.util.ArrayList<com.minion.core.skills.Skill>();
-        java.util.List<com.minion.core.skills.Skill> conditional =
-                new java.util.ArrayList<com.minion.core.skills.Skill>();
-        for (com.minion.core.skills.Skill s : snapshot)
-            (s.isConditional() ? conditional : regular).add(s);
-        loop.setAllSkills(regular);
-        // 没有条件技能也要建激活器：嵌套 .minion/skills 的发现挂在它上面（以前 conditional 为空就置 null，
-        // 子目录里的技能永远发现不了）。上界是工作区根，被 .gitignore 忽略的目录不进
-        loop.skillPathActivation = skillActivation(conditional, ctx.workspace.workDir());
-        final com.minion.core.security.TrustGate gate = trustGateOf(ctx);
-        final com.minion.core.tools.Workspace ws = ctx.workspace;
-        final BashTool skillBash = new BashTool(ws, null, config);
-        loop.skillShellRunner = new com.minion.core.skills.SkillExpansion.ShellRunner() {
-            @Override public String run(String command) throws Exception {
-                // ① §10.9 信任（skillshell 类型；引用脚本内容入指纹）
-                if (gate != null) {
-                    com.minion.core.security.TrustedExecutable spec =
-                            com.minion.core.security.TrustedExecutable.of(
-                                    com.minion.core.security.TrustedExecutable.TYPE_SKILL_SHELL,
-                                    com.minion.core.security.TrustedExecutable.shortId(command),
-                                    "project", command,
-                                    java.util.Collections.<String>emptyList(),
-                                    java.util.Collections.<String, String>emptyMap(),
-                                    ws.workDir(),
-                                    com.minion.core.security.TrustedExecutable.referencedScripts(
-                                            command, java.nio.file.Paths.get(ws.workDir())));
-                    if (!gate.ensureTrusted(spec))
-                        throw new IllegalStateException("内联 shell 未通过 §10.9 持续信任复核，已拒绝执行");
-                }
-                // ②+③ 权限门（PermissionEngine/ConfirmGate）→ 分析器（BashTool 内置）→ 执行
-                com.google.gson.JsonObject bashArgs = new com.google.gson.JsonObject();
-                bashArgs.addProperty("command", command);
-                if (!loop.confirmGate().check(skillBash, bashArgs))   // W14：按这个对话自己的权限级别
-                    throw new IllegalStateException("内联 shell 未通过权限确认，已拒绝执行");
-                com.minion.core.tools.ToolResult r = skillBash.execute(bashArgs);
-                if (!r.ok) throw new IllegalStateException("内联 shell 执行失败: "
-                        + (r.output == null ? "" : r.output));
-                return r.output == null ? "" : r.output;
-            }
-        };
-    }
+    void applySkillEnhancements(AgentLoop loop, WorkspaceCtx ctx) { toolAssembler.applySkillEnhancements(loop, ctx); }
 
-    /**
-     * 条件技能拆分出的路径激活器。嵌套 .minion/skills 的向上发现以工作区根为上界（越不出工作区），
-     * 被 .gitignore 忽略的目录（含 .git、node_modules 这类固定名单）里的技能不生效。
-     */
     static com.minion.core.skills.SkillPathActivation skillActivation(
-            java.util.List<com.minion.core.skills.Skill> conditional, String workDir) {
-        final java.nio.file.Path root = java.nio.file.Paths.get(workDir);
-        return new com.minion.core.skills.SkillPathActivation(conditional, root,
-                dir -> com.minion.core.tools.search.GitignoreFilter.isIgnoredDirectory(root, dir));
-    }
+            java.util.List<com.minion.core.skills.Skill> conditional, String workDir) { return ToolAssembler.skillActivation(conditional, workDir); }
 
     /**
      * §10.9 工作空间信任闸门（按 workDir 缓存；workspace realpath 为信任库根）：
      * 未信任/指纹变化经 {@link ConfirmUi} 弹窗批准，批准落盘后续用；关闭（应急）时返回 null。
      */
-    private com.minion.core.security.TrustGate trustGateOf(WorkspaceCtx ctx) {
+    com.minion.core.security.TrustGate trustGateOf(WorkspaceCtx ctx) {
         if (!config.trustStoreEnabled()) return null;
         String key = ctx.workspace.workDir();
         com.minion.core.security.TrustGate gate = trustGates.get(key);
@@ -928,7 +870,7 @@ public class SessionManager {
     }
 
     /** 会话临时目录：jarDir/.session/tmp/<sessionId>（工具落盘与模型临时文件统一位置） */
-    private Path tmpDirOf(String sessionId) {
+    Path tmpDirOf(String sessionId) {
         return jarDir.resolve(".session").resolve("tmp").resolve(sessionId);
     }
 
@@ -942,249 +884,16 @@ public class SessionManager {
         } catch (IOException ignored) { }
     }
 
-    /**
-     * 每会话独立 ToolRegistry：AgentLoop 构造时按名注册 TaskTool(this)，若同空间共享
-     * 单个 registry，task 工具会永远绑定最后构造的 loop（会话 A 的 task 调用事件流入会话 B）。
-     * 工具对象本身无状态（构造参数 workspace/skillsDir 为空间级共享对象；gate 是这个对话自己的确认门——
-     * W14 起每个对话一扇会话视图，不再全项目共用一扇），
-     * 每次 new ToolRegistry 复制注册同样的工具即可；TaskTool 由 AgentLoop 自动注册、绑定本会话。
-     * 文件工具（Read/Write/Edit/Glob/Grep/BrowserScreenshot/Bash）携带会话级临时目录
-     * （tmpDirOf(sessionId)），工具对象随会话创建、随会话删除。
-     */
-    private ToolRegistry newRegistry(WorkspaceCtx ctx, Session session) {
-        return newRegistry(ctx,session,ctx.workspace);
-    }
-    private ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace) {
-        return newRegistry(ctx, session, workspace, com.minion.core.team.TeamTools.RegistrationRole.LEAD);
-    }
-    private ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace,
-                                     com.minion.core.team.TeamTools.RegistrationRole teamRole) {
-        ToolRegistry registry = new ToolRegistry();
-        String skillsDir = ctx.skillsDir;
-        String sessionId = session.id;
-        ConfirmGate gate = ctx.gateFor(sessionId);   // W14：这个对话自己的门（项目门的会话视图）
-        String tmpDir = tmpDirOf(sessionId).toString();
-        CheckpointStore checkpoints = new CheckpointStore(Paths.get(workspace.workDir()),
-                Paths.get(workspace.workDir()).resolve(".minion").resolve("checkpoints").resolve(sessionId));
-        // §4.5 读状态：同一会话的 Read/Edit/Write 共用 session.readState；ccSemantics 只控制消费侧
-        com.minion.core.security.ReadStateStore readState = session.readState;
-        boolean ccSemantics = config.readCcSemantics();
-        registry.register(new ReadTool(workspace, skillsDir, tmpDir, gate, readState, ccSemantics));
-        registry.register(new com.minion.core.tools.ViewImageTool(workspace, skillsDir, tmpDir, gate));
-        registry.register(new com.minion.core.tools.artwork.ArtworkTool(workspace,tmpDir));
-        registry.register(new com.minion.core.tools.chart.ChartTool(workspace, tmpDir));   // 路线图 T21：真实数据的柱/折/饼图（Java2D，零依赖）
-        registry.register(new WriteTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
-        registry.register(new EditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
-        registry.register(new MultiEditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
-        registry.register(new ApplyPatchTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
-        registry.register(new GlobTool(workspace, skillsDir, tmpDir, gate));
-        registry.register(new GrepTool(workspace, skillsDir, tmpDir, gate));
-        ProcessTool processTool = new ProcessTool(workspace);
-        registry.register(processTool);
-        processBySession.put(session.id, processTool);   // §10.7 /tasks 与任务面板取后台账本
-        // §3.2：Bash run_in_background 委托同一后台账本（唯一真源）；TaskOutput/TaskStop/Sleep 补齐
-        {
-            BashTool bash = new BashTool(workspace, tmpDirOf(sessionId), config);
-            // §3.3 shell 快照（bash.snapshot.enabled 默认 false）：会话创建时捕获一次，
-            // 之后每次 Bash 新 shell source 恢复；存会话临时目录（随会话清理，生命周期等价
-            // 于规格的 {jarDir}/.minion/shell-snapshot-{sessionId}.sh 且免手工删除）
-            if (config.bashSnapshotEnabled()) {
-                java.nio.file.Path snap = com.minion.core.tools.bash.ShellSnapshot.capture(
-                        tmpDirOf(sessionId).resolve("shell-snapshot.sh"));
-                if (snap != null) bash.setShellSnapshot(snap);
-            }
-            bash.setBackgroundRunner(processTool);
-            registry.register(bash);
-            registry.register(new com.minion.core.tools.TaskOutputTool(processTool));
-            registry.register(new com.minion.core.tools.TaskStopTool(processTool));
-            registry.register(new com.minion.core.tools.SleepTool(() -> session.taskState != null
-                    && "interrupted_needs_review".equals(session.taskState.status)));
-        }
-        if (config.teamEnabled()) {   // §8.3 团队邮箱工具（默认 false；replica-offline 开启）
-            String workDir = workspace.workDir();
-            com.minion.core.team.TeamTools.register(registry, workDir, teamRunnerFor(ctx)::wake, teamRole);
-        }
-        // §Cron 定时任务登记面：同一 LocalJobs 账本（唯一真源；新任务默认不启用，用户工作台门控）
-        try {
-            registry.register(new com.minion.core.tools.CronTool(ledgerFor(sessionId,workspace)));
-        } catch (Exception jobsLedgerUnavailable) {
-            com.minion.core.diagnostics.DiagnosticLog.warn("jobs",
-                    "Cron 工具未注册（账本不可用）: " + jobsLedgerUnavailable.getMessage());
-        }
-        // §3.4 TaskV2（唯一事实源=TaskWorkflow/TaskState）+ NotebookEdit；计划模式工具对随
-        // AgentLoop 构造注册（需要 loop 引用）
-        {
-            com.minion.core.tools.TaskV2Tools taskV2 = new com.minion.core.tools.TaskV2Tools(session);
-            registry.register(com.minion.core.tools.TaskV2Tools.action("TaskCreate", taskV2, "create"));
-            registry.register(com.minion.core.tools.TaskV2Tools.action("TaskGet", taskV2, "get"));
-            registry.register(com.minion.core.tools.TaskV2Tools.action("TaskUpdate", taskV2, "update"));
-            registry.register(com.minion.core.tools.TaskV2Tools.action("TaskList", taskV2, "list"));
-            registry.register(new com.minion.core.tools.NotebookEditTool(workspace, readState, ccSemantics));
-            // §3.5 worktree 入口（无 .git 时工具 disabled）；Config 只读视图；StructuredOutput
-            {
-                com.minion.core.tools.WorktreeTools worktree =
-                        new com.minion.core.tools.WorktreeTools(workspace, sessionId, gate,
-                                entered -> session.worktree = entered);   // 会话只记自己切入的 worktree
-                registry.register(worktree.new EnterWorktreeTool());
-                registry.register(worktree.new ExitWorktreeTool());
-            }
-            registry.register(new com.minion.core.tools.ConfigViewTool(featureFlags));
-            registry.register(new com.minion.core.tools.StructuredOutputTool());
-            registry.register(new com.minion.core.tools.BriefTool(session));   // §D.9 读取当前会话的真实工具回执
-            // §3.1 LSP（lsp.enabled 默认 false；server 表空时工具 isEnabled=false）+ §10.9 启动前信任复核
-            if (config.lspEnabled() && !config.lspServers().isEmpty())
-                registry.register(new com.minion.core.tools.dev.LspTool(
-                        workspace.workDir(), config.lspServers(), trustGateOf(ctx)));
-            // §5.4 ToolSearch 工具（toolsearch.enabled 默认 false）；§3.2 Monitor（tools.monitor.enabled 默认 false）
-            if (config.toolSearchEnabled())
-                registry.register(new com.minion.core.tools.ToolSearchTool(registry));
-            if (config.toolsMonitorEnabled())
-                registry.register(new com.minion.core.tools.MonitorTool(processTool, session));
-        }
-        PythonRuntime python = new PythonRuntime(config.pythonPath());
-        registry.register(new FilesTool(workspace));
-        {   // §13.2 提交归因（attribution.commit 默认 true）：commit 追加 Generated with Minion + 模型共同作者
-            GitTool git = new GitTool(workspace);
-            if (config.attributionCommit()) git.setAttribution(session.modelDisplayName == null
-                    ? session.modelName : session.modelDisplayName);
-            registry.register(git);
-        }
-        registry.register(new com.minion.core.tools.dev.CodeIndexTool(workspace));
-        registry.register(new ProjectTool(workspace));
-        registry.register(new BuildTool(workspace, python, processTool));
-        registry.register(new com.minion.core.tools.dev.ArtifactVerificationTool(workspace,()->
-                plugins!=null&&plugins.browserPlugin().enabled()&&plugins.browserPlugin().canEnable()
-                        ?plugins.browserManager().session():null));
-        registry.register(new PythonTool(workspace, python, config.agentChildPythonRunCode()));
-        registry.register(new ExcelTool(workspace, python, checkpoints));
-        registry.register(new SqliteTool(workspace, python));
-        registry.register(new DatabaseTool(workspace, python, checkpoints, secretStore));
-        registry.register(new DocumentTool(workspace, python, checkpoints,config,gate));
-        registry.register(new TextProcessTool(workspace, checkpoints));
-        registry.register(new com.minion.core.tools.data.FileBatchTool(workspace, checkpoints));
-        registry.register(new com.minion.core.tools.data.OfflineDraftTool(workspace, checkpoints));
-        registry.register(new KnowledgeTool(workspace, config));
-        // 路线图 T19 / 三批 B2：内网站点离线检索（默认不注册；只抓 tools.webfetch.intranet.allowlist 列出的主机）
-        if (config.knowledgeSiteEnabled())
-            registry.register(new com.minion.core.tools.knowledge.SiteSearchTool(workspace, config,
-                    new com.minion.core.tools.IntranetWebFetchPolicy(config.toolsWebfetchIntranetAllowlist())));
-        registry.register(new MemoryTool(workspace, checkpoints, ctx.store, session.id, session, jarDir));
-        // 三批 B3：会话历史主动召回（只读，session.recall.enabled 默认 true，仅当前项目）
-        if (config.sessionRecallEnabled())
-            registry.register(new com.minion.core.tools.context.SessionRecallTool(ctx.store, workspace.workDir()));
-        ModelConfig contextModel = modelForSession(session);
-        registry.register(new ContextTool(session, safeContextLimit(contextModel, session), config));
-        registry.register(new PermissionTool(config));
-        registry.register(new SecretsTool(secretStore));
-        // 改了技能集就清掉空间级技能快照缓存：此前新建会话还会拿到改动前的缓存，要等插件重载或改空间配置才刷新
-        registry.register(new SkillAdminTool(skillsDir, workspace, () -> skillCache.clear()));
-        registry.register(new CheckpointTool(checkpoints));
-        registry.register(new DiagnosticsTool(config, workspace, python, jarDir,
-                plugins == null ? null : plugins.store().browserConfig()));
-        registry.register(new LogsTool(workspace));
-        registry.register(new UpdateTool(jarDir));
-        registry.register(new OpenUrlTool());
-        // §3.9 WebFetch：默认纯公网（SSRF 基线）；内网模式开白名单（域名后缀/IP/CIDR，逐跳重定向校验）
-        WebFetchTool webFetch = config.toolsWebfetchIntranetEnabled()
-                ? new WebFetchTool(false, new com.minion.core.tools.IntranetWebFetchPolicy(
-                        config.toolsWebfetchIntranetAllowlist()))
-                : new WebFetchTool();
-        webFetch.setUserAgent(config.toolsWebfetchUserAgent());   // tools.webfetch.userAgent（默认 minion/0.1）
-        registry.register(webFetch);
-        // 可插拔工具：无条件注册并打插件标签，可见性交给 gate 在 schemas()/get() 时判定
-        // （拉模式——改开关无需遍历会话，AgentLoop 下一轮 registry.schemas() 自动生效）
-        if (plugins != null) {
-            ToolContext tc = new ToolContext(workspace, skillsDir, tmpDir, gate, config);
-            for (ToolPlugin p : plugins.plugins()) {
-                for (Tool t : p.createTools(tc)) registry.register(p.id(), t);
-            }
-            registry.setGate(plugins);
-        }
-        if (mcp != null) {
-            // allServers：用户配置的 + 插件托管（plugin:<插件>:<服务>）的都要注册；只遍历用户表的话，
-            // 批准插件之后新建的会话拿不到托管服务器的工具（连接回调只补得到当时已开着的会话）
-            for (McpServer s : mcp.allServers()) {
-                if (!s.enabled) continue;
-                mcp.ensureConnectedAsync(s.name); // 惰性预连接：首次建会话即后台拉起，连接完成后工具补注册
-                registerMcpTools(registry, s);    // 已连接（恢复场景）：直接注册
-            }
-        }
-        // §7.2 W7：已批准的插件脚本工具。技能目录里的脚本工具等会话建好后再装（要在系统行里提示怎么批准）
-        registerScriptTools(registry, pluginScriptTools, workspace, Paths.get(tmpDir));
-        return registry;
-    }
+    ToolRegistry newRegistry(WorkspaceCtx ctx, Session session) { return toolAssembler.newRegistry(ctx, session); }
+    ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace) { return toolAssembler.newRegistry(ctx, session, workspace); }
+    ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace,
+                                     com.minion.core.team.TeamTools.RegistrationRole teamRole) { return toolAssembler.newRegistry(ctx, session, workspace, teamRole); }
 
-    /**
-     * 注册 MCP 服务器工具：与内置/其它服务器工具重名者不再静默丢弃——改用 mcp__&lt;server&gt;__&lt;tool&gt; 注册
-     * （2026-12-07 W10），连这个名字也被占才跳过并计数（设置页展示 skippedTools）。
-     * 幂等：本服务器工具已注册（重连/兜底路径重复回调）→ 跳过且不计跳过数，
-     * 只把「真冲突」（内置或其它 MCP 服务器占名）计入 skipped——否则重复注册会把
-     * 全部工具算成跳过，设置页「N 工具」显示 0 而工具实际可用。
-     */
-    private void registerMcpTools(ToolRegistry registry, McpServer server) {
-        java.util.Set<String> advertised=new java.util.HashSet<String>();
-        for(McpToolInfo info:server.tools)advertised.add(info.name.toLowerCase(java.util.Locale.ROOT));
-        for(Tool tool:registry.all()){
-            if(tool instanceof McpProxyTool&&server.name.equals(((McpProxyTool)tool).serverName())
-                    &&!advertised.contains(((McpProxyTool)tool).remoteName().toLowerCase(java.util.Locale.ROOT)))
-                registry.remove(tool.name());
-        }
-        int skipped = 0, renamed = 0;
-        for (McpToolInfo info : server.tools) {
-            Tool exist = registry.get(info.name);
-            if (exist == null) {
-                registry.register(new McpProxyTool(mcp, server.name, info, !config.mcpConfirmSkip()));
-                continue;
-            }
-            if (exist instanceof McpProxyTool
-                    && server.name.equals(((McpProxyTool) exist).serverName())
-                    && info.name.equals(((McpProxyTool) exist).remoteName())) {
-                registry.register(new McpProxyTool(mcp, server.name, info, !config.mcpConfirmSkip()));
-                continue; // 更新 schema/description，不覆盖其他服务器或内置工具
-            }
-            // 与内置工具或其它 MCP 服务器同名：改用 mcp__<server>__<tool>；这个名字也被占（别的服务器同名工具）才跳过
-            String prefixed = McpProxyTool.prefixedName(server.name, info.name);
-            Tool taken = registry.get(prefixed);
-            if (taken == null || (taken instanceof McpProxyTool
-                    && server.name.equals(((McpProxyTool) taken).serverName()))) {
-                registry.register(new McpProxyTool(mcp, server.name, info, !config.mcpConfirmSkip(), prefixed));
-                renamed++;
-                continue;
-            }
-            skipped++;
-        }
-        server.skippedTools = skipped;
-        server.renamedTools = renamed;
-        // §3.7 二期：MCP resources 只读工具（一次注册全局共享；服务器过滤在执行时做）
-        if (registry.get("ListMcpResources") == null && mcp != null) {
-            registry.register(new com.minion.core.tools.mcp.McpResourceTools.ListTool(mcp));
-            registry.register(new com.minion.core.tools.mcp.McpResourceTools.ReadTool(mcp));
-        }
-    }
+    void registerMcpTools(ToolRegistry registry, McpServer server) { toolAssembler.registerMcpTools(registry, server); }
 
-    /** 连接完成（工具表变化）：补注册进所有存活会话（连接线程回调，只读遍历会话列表） */
-    private void registerMcpToolsToAllSessions(McpServer server) {
-        for (WorkspaceCtx ctx : ctxByName.values()) {
-            for (SessionHandle h : ctx.sessions) {
-                if (!h.isLoaded()) continue;
-                registerMcpTools(h.loop.registry(), server);
-            }
-        }
-    }
+    void registerMcpToolsToAllSessions(McpServer server) { toolAssembler.registerMcpToolsToAllSessions(server); }
 
-    /**
-     * 新会话兜底：注册连接已完成的 MCP 工具。
-     * 覆盖「newRegistry 时未连接、连接完成于 sessions.add 之前」的竞态窗口——
-     * 彼时 listener 遍历不到本会话，而 newRegistry 又早于工具填充。
-     */
-    private void registerConnectedMcpTools(SessionHandle h) {
-        if (mcp == null) return;
-        for (McpServer s : mcp.allServers()) {
-            if (s.state == McpServer.State.CONNECTED && !s.tools.isEmpty()) {
-                registerMcpTools(h.loop.registry(), s);
-            }
-        }
-    }
+    void registerConnectedMcpTools(SessionHandle h) { toolAssembler.registerConnectedMcpTools(h); }
 
     /** 创建会话（恢复会话传 title；新建传 null → titlePending） */
     public SessionHandle createSession(String title) {
@@ -1292,22 +1001,10 @@ public class SessionManager {
         return h;
     }
 
-    /**
-     * 该空间当次配置解析出的技能快照（项目级覆盖同名内置）；扫描告警由调用方提示。
-     * 空间级缓存：同一空间内创建/恢复多个会话、无会话时补全展示都只扫一次盘；
-     * 配置变更（updateWorkspace/renameWorkspace/deleteWorkspace）时失效。
-     */
-    private SkillSet.Result skillsOf(String workspaceName) {
-        SkillSet.Result hit = skillCache.get(workspaceName);
-        if (hit != null) return hit;
-        SkillSet.Result r = SkillSet.withExtra(
-                skillSet.resolve(projectSkillsDirOf(workspaceName)), pluginSkills);
-        skillCache.put(workspaceName, r);
-        return r;
-    }
+    SkillSet.Result skillsOf(String workspaceName) { return toolAssembler.skillsOf(workspaceName); }
 
     /** §7.2 插件运行时技能快照（loadPlugins 时刷新；null=无插件体系） */
-    private volatile List<Skill> pluginSkills;
+    volatile List<Skill> pluginSkills;
     private volatile List<com.minion.core.agent.AgentDefinitions.Definition> pluginAgents =
             Collections.emptyList();
     /** §7.2 插件命令快照（W6）：<插件>:<命令> 每次分发时读这里，所以重载对所有已打开的会话立即生效 */
@@ -1317,7 +1014,7 @@ public class SessionManager {
     private volatile List<com.minion.core.hooks.HookSystem.PluginHook> pluginHooks =
             Collections.emptyList();
     /** §7.2 已批准的插件脚本工具（W7）：新会话装配时注册，重载时与各会话里的注册对齐（立即生效） */
-    private volatile List<com.minion.core.plugins.ScriptToolDeclaration> pluginScriptTools = Collections.emptyList();
+    volatile List<com.minion.core.plugins.ScriptToolDeclaration> pluginScriptTools = Collections.emptyList();
     /** §7.2 插件运行时（/plugin 处理与重载） */
     private volatile com.minion.core.plugins.PluginLoader pluginLoader;
     /** 最近一次装载的结果（/plugin list 读它，不重新扫盘） */
@@ -1654,56 +1351,11 @@ public class SessionManager {
         }
     }
 
-    /**
-     * 一个插件包目录里声明了哪些能力（只看目录与清单，与启没启用、批没批准无关；设置页的「贡献」一栏，W9）。
-     * 读不了的条目（清单坏了、目录读不了）不数，健康检查一栏另有说明。
-     */
-    static String declaredCapabilities(Path dir) {
-        int skills = 0, agents = 0, commands = 0, tools = 0, hooks = 0, mcp = 0;
-        try {
-            Path skillsDir = dir.resolve("skills");
-            if (Files.isDirectory(skillsDir)) {
-                skills = com.minion.core.skills.SkillManager.scanTree(skillsDir, 4, 64).skills.size();
-                tools += countBySuffix(dir.resolve("skills"), ".json", true);
-            }
-            agents = countBySuffix(dir.resolve("agents"), ".md", false);
-            commands = countBySuffix(dir.resolve("commands"), ".md", false);
-            tools += countBySuffix(dir.resolve("tools"), ".json", false);
-            com.minion.core.plugins.PluginManifest manifest = com.minion.core.plugins.PluginManifest.load(dir);
-            hooks = manifest.hookCommands.size();
-            mcp = manifest.mcpServers.size();
-        } catch (Exception ignored) { /* 目录或清单坏了：数到哪算哪，健康检查一栏另有说明 */ }
-        StringBuilder sb = new StringBuilder();
-        badge(sb, "技能", skills);
-        badge(sb, "子代理", agents);
-        badge(sb, "命令", commands);
-        badge(sb, "脚本工具", tools);
-        badge(sb, "Hook", hooks);
-        badge(sb, "MCP", mcp);
-        return sb.toString();
-    }
+    static String declaredCapabilities(Path dir) { return ToolAssembler.declaredCapabilities(dir); }
 
-    /** 目录下（skillsWithTools = 连各技能子目录的 tools/ 一起）某种后缀的文件数；目录不存在 = 0 */
-    private static int countBySuffix(Path dir, String suffix, boolean skillToolDirs) {
-        int count = 0;
-        if (!Files.isDirectory(dir)) return 0;
-        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
-            for (Path child : stream) {
-                if (Files.isRegularFile(child) && child.getFileName().toString().endsWith(suffix)) count++;
-                else if (skillToolDirs && Files.isDirectory(child))
-                    count += countBySuffix(child.resolve("tools"), suffix, false);
-            }
-        } catch (java.io.IOException unreadable) {
-            return count;
-        }
-        return count;
-    }
+    static int countBySuffix(Path dir, String suffix, boolean skillToolDirs) { return ToolAssembler.countBySuffix(dir, suffix, skillToolDirs); }
 
-    private static void badge(StringBuilder sb, String label, int count) {
-        if (count <= 0) return;
-        if (sb.length() > 0) sb.append('、');
-        sb.append(label).append(' ').append(count);
-    }
+    static void badge(StringBuilder sb, String label, int count) { ToolAssembler.badge(sb, label, count); }
 
     /** 把已批准的插件 hook 附到所有已打开的会话上（清单变了就整体替换；正在执行的那一次跑完为止） */
     private void attachPluginHooksToAllSessions() {
@@ -1716,259 +1368,41 @@ public class SessionManager {
         }
     }
 
-    /**
-     * 让 McpManager 里的托管服务器与装载结果一致（W6）：复核通过的登记并连接；上次登记过、这次不在清单里的
-     * （插件停用 / 卸载 / 批准被撤销 / 脚本变了）断开连接回收子进程，并把它的工具从所有会话摘掉。
-     */
-    private void syncManagedMcp(List<com.minion.core.plugins.PluginLoader.ManagedMcp> approved) {
-        if (mcp == null) return;
-        java.util.Set<String> keep = new java.util.HashSet<String>();
-        for (com.minion.core.plugins.PluginLoader.ManagedMcp m : approved) {
-            keep.add(m.server.name);
-            String problem = mcp.registerManaged(m.server, m.spec, m.trustStore, m.permissionSpec);
-            if (problem != null) {
-                notifyError("插件的 MCP 服务没有登记: " + problem);
-                continue;
-            }
-            mcp.ensureConnectedAsync(m.server.name);   // 幂等：已连接 / 连接中不动；连上后监听器把工具补进各会话
-        }
-        for (McpServer s : mcp.allServers()) {
-            if (!s.name.startsWith(McpManager.MANAGED_PREFIX) || keep.contains(s.name)) continue;
-            if (mcp.unregisterManaged(s.name)) removeMcpToolsFromAllSessions(s.name);
-        }
-    }
+    void syncManagedMcp(List<com.minion.core.plugins.PluginLoader.ManagedMcp> approved) { toolAssembler.syncManagedMcp(approved); }
 
-    /** 某个 MCP 服务器的工具从所有已打开的会话里摘掉（服务器已注销：留着的话模型看到的工具点下去只会报错） */
-    private void removeMcpToolsFromAllSessions(String serverName) {
-        for (WorkspaceCtx ctx : ctxByName.values()) {
-            for (SessionHandle h : ctx.sessions) {
-                if (!h.isLoaded() || h.loop == null) continue;
-                ToolRegistry registry = h.loop.registry();
-                for (Tool tool : registry.all())
-                    if (tool instanceof McpProxyTool && serverName.equals(((McpProxyTool) tool).serverName()))
-                        registry.remove(tool.name());
-            }
-        }
-    }
+    void removeMcpToolsFromAllSessions(String serverName) { toolAssembler.removeMcpToolsFromAllSessions(serverName); }
 
     // ==================== 声明式脚本工具（2026-12-07 W7） ====================
 
-    /** 插件与技能脚本工具的信任库（jar 目录的用户级库）；null = 信任复核已关闭（trust.store.v2=false） */
-    private com.minion.core.security.ProjectTrustStore scriptTrustStore() {
-        return config.trustStoreEnabled() ? com.minion.core.security.ProjectTrustStore.shared(jarDir) : null;
-    }
+    com.minion.core.security.ProjectTrustStore scriptTrustStore() { return toolAssembler.scriptTrustStore(); }
 
-    private com.minion.core.plugins.ScriptToolRunner scriptRunner() {
-        return new com.minion.core.plugins.ScriptToolRunner(new PythonRuntime(config.pythonPath()), BashTool::findGitBashPublic);
-    }
+    com.minion.core.plugins.ScriptToolRunner scriptRunner() { return toolAssembler.scriptRunner(); }
 
-    /** 给一份注册表装上脚本工具（调用方已确认它们获批）。同名位置上已是别的工具（内置 / MCP）时不覆盖，记日志 */
-    private void registerScriptTools(ToolRegistry registry,
+    void registerScriptTools(ToolRegistry registry,
                                      List<com.minion.core.plugins.ScriptToolDeclaration> declarations,
-                                     Workspace workspace, Path tmpDir) {
-        if (declarations.isEmpty()) return;
-        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
-        com.minion.core.plugins.ScriptToolRunner runner = null;
-        for (com.minion.core.plugins.ScriptToolDeclaration d : declarations) {
-            Tool existing = registry.get(d.toolName);
-            if (existing != null && !(existing instanceof com.minion.core.plugins.ScriptPluginTool)) {
-                DiagnosticLog.warn("plugins", "脚本工具 " + d.toolName + " 与已有工具重名，没有注册");
-                continue;
-            }
-            if (runner == null) runner = scriptRunner();
-            registry.register(new com.minion.core.plugins.ScriptPluginTool(d, trust,
-                    config.pluginsScriptToolsReadOnlySkipConfirm(), runner, workspace, tmpDir));
-        }
-    }
+                                     Workspace workspace, Path tmpDir) { toolAssembler.registerScriptTools(registry, declarations, workspace, tmpDir); }
 
-    /** 已批准的插件脚本工具与各会话里的注册保持一致：批准的补进所有已打开的会话，不再批准的（撤销 / 停用 / 脚本变了）摘掉 */
-    private void syncScriptTools() {
-        java.util.Set<String> keep = new java.util.HashSet<String>();
-        for (com.minion.core.plugins.ScriptToolDeclaration d : pluginScriptTools) keep.add(d.toolName);
-        for (WorkspaceCtx ctx : ctxByName.values())
-            for (SessionHandle h : ctx.sessions) {
-                if (!h.isLoaded() || h.loop == null) continue;
-                ToolRegistry registry = h.loop.registry();
-                for (Tool tool : registry.all())
-                    if (tool instanceof com.minion.core.plugins.ScriptPluginTool
-                            && com.minion.core.plugins.ScriptToolDeclaration.KIND_PLUGIN.equals(
-                                    ((com.minion.core.plugins.ScriptPluginTool) tool).declaration().kind)
-                            && !keep.contains(tool.name()))
-                        registry.remove(tool.name());
-                registerScriptTools(registry, pluginScriptTools, h.loop.workspace(), tmpDirOf(h.id));
-            }
-    }
+    void syncScriptTools() { toolAssembler.syncScriptTools(); }
 
-    /** 一份技能表里带脚本工具声明的技能（项目 / 内置来源；插件技能的随插件批准） */
-    private static List<Skill> skillsWithTools(List<Skill> skills) {
-        List<Skill> out = new ArrayList<Skill>();
-        java.util.Set<Path> seen = new java.util.HashSet<Path>();
-        for (Skill skill : skills) {
-            if (skill.file == null || Skill.SOURCE_PLUGIN.equals(skill.source)) continue;
-            Path dir = Paths.get(skill.file).toAbsolutePath().normalize().getParent();
-            if (dir != null && Files.isDirectory(dir.resolve("tools")) && seen.add(dir)) out.add(skill);
-        }
-        return out;
-    }
+    static List<Skill> skillsWithTools(List<Skill> skills) { return ToolAssembler.skillsWithTools(skills); }
 
-    /** 技能目录 tools/ 下的脚本工具声明；坏声明只跳过自己，问题记进 issues */
-    private static List<com.minion.core.plugins.ScriptToolDeclaration> skillTools(Skill skill, List<String> issues) {
-        Path dir = Paths.get(skill.file).toAbsolutePath().normalize().getParent();
-        return com.minion.core.plugins.ScriptToolDeclaration.loadTools(dir,
-                com.minion.core.plugins.ScriptToolDeclaration.KIND_SKILL, skill.name, "user", issues);
-    }
+    static List<com.minion.core.plugins.ScriptToolDeclaration> skillTools(Skill skill, List<String> issues) { return ToolAssembler.skillTools(skill, issues); }
 
-    /**
-     * 给会话装上技能目录里的脚本工具：没批准的不注册，返回一句「怎么批准」的提示（没有待批准的返回 null）。
-     * 批准一律落 jar 目录的用户级信任库——不落项目目录，仓库里带一份 trust.json 不能预先批准代码。
-     * 技能是会话级快照，所以只在建会话时装；批准之后由 registerSkillToolsToAllSessions 补进已打开的会话。
-     * 信任复核关掉时照常注册，但同样提示一句（与插件的 trustNotices 同口径），不悄悄启用。
-     */
-    private String registerSkillScriptTools(SessionHandle h) {
-        List<Skill> skills = skillsWithTools(h.loop.allSkills());
-        if (skills.isEmpty()) return null;
-        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
-        com.minion.core.plugins.ScriptToolRunner runner = null;
-        List<String> pending = new ArrayList<String>();
-        List<String> unchecked = new ArrayList<String>();
-        for (Skill skill : skills) {
-            List<String> issues = new ArrayList<String>();
-            for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, issues)) {
-                com.minion.core.security.TrustedExecutable spec = d.spec();
-                if (trust == null || (spec != null && trust.isTrusted(spec))) {
-                    if (runner == null) runner = scriptRunner();
-                    h.loop.registry().register(new com.minion.core.plugins.ScriptPluginTool(d, trust,
-                            config.pluginsScriptToolsReadOnlySkipConfirm(), runner, h.loop.workspace(), tmpDirOf(h.id)));
-                    if (trust == null) unchecked.add(d.toolName);
-                } else pending.add(d.toolName + "（/plugin approve " + d.ownerKey() + "）");
-            }
-            for (String issue : issues) DiagnosticLog.warn("plugins", issue);
-        }
-        if (!pending.isEmpty())
-            return "技能的脚本工具未获批准，没有注册（脚本以当前用户的全部权限运行，批准之前不执行）: "
-                    + String.join("、", pending) + "；/plugin list 查看明细";
-        if (!unchecked.isEmpty())
-            return "技能的脚本工具没有经过信任复核就注册了（trust.store.v2=false；每次调用仍然要确认）: "
-                    + String.join("、", unchecked);
-        return null;
-    }
+    String registerSkillScriptTools(SessionHandle h) { return toolAssembler.registerSkillScriptTools(h); }
 
-    /** 某个技能的脚本工具批准之后：补进所有看得到这个技能的已打开会话 */
-    private void registerSkillToolsToAllSessions(String skillName) {
-        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
-        if (trust == null) return;
-        for (WorkspaceCtx ctx : ctxByName.values())
-            for (SessionHandle h : ctx.sessions) {
-                if (!h.isLoaded() || h.loop == null) continue;
-                List<com.minion.core.plugins.ScriptToolDeclaration> approved =
-                        new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>();
-                for (Skill skill : skillsWithTools(h.loop.allSkills()))
-                    if (skill.name.equalsIgnoreCase(skillName))
-                        for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, new ArrayList<String>()))
-                            if (trust.isTrusted(d.spec())) approved.add(d);
-                registerScriptTools(h.loop.registry(), approved, h.loop.workspace(), tmpDirOf(h.id));
-            }
-    }
+    void registerSkillToolsToAllSessions(String skillName) { toolAssembler.registerSkillToolsToAllSessions(skillName); }
 
-    /** 某个技能的脚本工具从所有会话里摘掉（批准被撤销：留着的话模型点下去只会被拒绝） */
-    private void removeSkillToolsFromAllSessions(String skillName) {
-        for (WorkspaceCtx ctx : ctxByName.values())
-            for (SessionHandle h : ctx.sessions) {
-                if (!h.isLoaded() || h.loop == null) continue;
-                ToolRegistry registry = h.loop.registry();
-                for (Tool tool : registry.all()) {
-                    if (!(tool instanceof com.minion.core.plugins.ScriptPluginTool)) continue;
-                    com.minion.core.plugins.ScriptToolDeclaration d =
-                            ((com.minion.core.plugins.ScriptPluginTool) tool).declaration();
-                    if (com.minion.core.plugins.ScriptToolDeclaration.KIND_SKILL.equals(d.kind)
-                            && d.owner.equalsIgnoreCase(skillName)) registry.remove(tool.name());
-                }
-            }
-    }
+    void removeSkillToolsFromAllSessions(String skillName) { toolAssembler.removeSkillToolsFromAllSessions(skillName); }
 
-    /** /plugin list 里当前空间技能目录带的脚本工具（已批准的与等着批准的都列） */
-    private String skillToolsListing() {
-        List<Skill> skills = skillsWithTools(skillsOf(currentWorkspaceName).skills);
-        if (skills.isEmpty()) return "";
-        com.minion.core.security.ProjectTrustStore trust = scriptTrustStore();
-        StringBuilder out = new StringBuilder("\n技能目录里声明的脚本工具：");
-        for (Skill skill : skills) {
-            List<String> issues = new ArrayList<String>();
-            for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, issues)) {
-                com.minion.core.security.TrustedExecutable spec = d.spec();
-                boolean approved = trust != null && spec != null && trust.isTrusted(spec);
-                out.append(String.format("%n  技能 %s 的 %s — %s（%s）%s", skill.name, d.toolName, d.summary(),
-                        d.readOnly ? "声明只读" : "读写", approved ? "" : "  [未获批准，不注册 → /plugin approve " + d.ownerKey() + "]"));
-            }
-            for (String issue : issues) out.append("\n  ").append(issue);
-        }
-        return out.toString();
-    }
+    String skillToolsListing() { return toolAssembler.skillToolsListing(); }
 
-    /** /plugin approve|revoke skill:&lt;技能名&gt;：技能目录 tools/ 下的脚本工具（当前空间的技能表里找） */
-    private String skillToolsCommand(String skillName, boolean approve) {
-        Skill skill = null;
-        for (Skill s : skillsOf(currentWorkspaceName).skills) if (s.name.equalsIgnoreCase(skillName)) skill = s;
-        if (skill == null) return "当前空间没有名为 " + skillName + " 的技能；/skills 查看技能";
-        if (Skill.SOURCE_PLUGIN.equals(skill.source))
-            return "技能 " + skillName + " 来自插件，它的脚本工具随插件一起批准：/plugin approve <插件名>";
-        if (!Files.isDirectory(Paths.get(skill.file).toAbsolutePath().normalize().getParent().resolve("tools")))
-            return "技能 " + skillName + " 没有声明脚本工具（技能目录下没有 tools 目录）";
-        List<String> issues = new ArrayList<String>();
-        List<com.minion.core.plugins.ScriptToolDeclaration> declarations = skillTools(skill, issues);
-        String problems = issues.isEmpty() ? "" : "\n有声明不可用: " + String.join("；", issues);
-        com.minion.core.security.ProjectTrustStore store = com.minion.core.security.ProjectTrustStore.shared(jarDir);
-        String key = com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX + skill.name;
-        if (!approve) {
-            String prefix = key + ":tool:";
-            int revoked = 0;
-            java.util.Map<String, com.minion.core.security.ProjectTrustStore.TrustRecord> entries =
-                    store.entries().get(com.minion.core.security.TrustedExecutable.TYPE_PLUGIN);
-            if (entries != null)
-                for (String id : new ArrayList<String>(entries.keySet()))
-                    if (id.startsWith(prefix) && store.remove(com.minion.core.security.TrustedExecutable.TYPE_PLUGIN, id)) revoked++;
-            if (revoked > 0) removeSkillToolsFromAllSessions(skill.name);
-            return revoked == 0 ? "技能 " + skillName + " 没有已批准的脚本工具"
-                    : "已撤销技能 " + skillName + " 的 " + revoked + " 项脚本工具批准，它们随即从各会话摘掉";
-        }
-        if (!config.trustStoreEnabled())
-            return "信任复核已关闭（trust.store.v2=false），脚本工具不需要批准" + problems;
-        List<com.minion.core.plugins.PluginLoader.Approval> all = new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
-        final List<com.minion.core.plugins.PluginLoader.Approval> pending =
-                new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
-        for (final com.minion.core.plugins.ScriptToolDeclaration d : declarations) {
-            com.minion.core.security.TrustedExecutable spec = d.spec();
-            boolean approved = spec != null && store.isTrusted(spec);
-            com.minion.core.plugins.PluginLoader.Approval a = com.minion.core.plugins.PluginLoader.Approval.of(key,
-                    com.minion.core.plugins.PluginLoader.Approval.KIND_TOOL, "脚本工具 " + d.toolName,
-                    com.minion.core.plugins.PluginLoader.scriptToolDetail(d, spec == null ? 1 : spec.referencedScripts.size()),
-                    spec, approved);
-            (approved ? all : pending).add(a);
-        }
-        if (pending.isEmpty()) return "技能 " + skillName + " 的脚本工具都已批准：\n" + approvalLines(all)
-                + "\n要撤销用 /plugin revoke " + key + problems;
-        askApprovalInBackground(key, pending, store, "技能 " + skillName, new ApprovalAction() {
-            @Override public String run() {
-                registerSkillToolsToAllSessions(skillName);
-                return "，已注册进各会话";
-            }
-        });
-        return "技能 " + skillName + " 有 " + pending.size() + " 项脚本工具等待批准：\n" + approvalLines(pending) + "\n" + problems;
-    }
+    String skillToolsCommand(String skillName, boolean approve) { return toolAssembler.skillToolsCommand(skillName, approve); }
 
-    /** §10.7 后台账本只读访问（任务面板/停止；null=无该会话注册表） */
-    public com.minion.core.agent.RuntimeJobRegistry backgroundRegistryOf(String sessionId) {
-        SessionHandle h=sessionById(sessionId);
-        return h==null||h.loop==null?null:h.loop.peekRuntimeJobs();
-    }
+    public com.minion.core.agent.RuntimeJobRegistry backgroundRegistryOf(String sessionId) { return toolAssembler.backgroundRegistryOf(sessionId); }
 
-    /** §10.7 停止后台任务（按账本 job.kind 分发；不触发 ProcessTool 惰性自建） */
-    public String stopBackgroundTask(String sessionId, String jobId) {
-        SessionHandle h=sessionById(sessionId);
-        return h==null||h.loop==null?"无该会话的运行账本":h.loop.stopRuntimeJob(jobId);
-    }
+    public String stopBackgroundTask(String sessionId, String jobId) { return toolAssembler.stopBackgroundTask(sessionId, jobId); }
 
-    private SessionHandle sessionById(String sessionId){
+    SessionHandle sessionById(String sessionId){
         if(sessionId==null)return null;
         for(WorkspaceCtx ctx:ctxByName.values())
             for(SessionHandle h:ctx.sessions)if(sessionId.equals(h.id))return h;
@@ -2126,7 +1560,7 @@ public class SessionManager {
     }
 
     /** 批准之后要做的事；返回一句附加说明（可空） */
-    private interface ApprovalAction { String run(); }
+    interface ApprovalAction { String run(); }
 
     /**
      * 另起线程弹确认（界面线程上等不了确认卡）：批准则把这几项的指纹写进信任库、再做后续动作；拒绝则原样保持阻止。
@@ -2134,7 +1568,7 @@ public class SessionManager {
      *
      * @param key 批准命令里怎么写它：插件名，或 skill:&lt;技能名&gt;
      */
-    private String askApprovalInBackground(final String key,
+    String askApprovalInBackground(final String key,
             final List<com.minion.core.plugins.PluginLoader.Approval> pending,
             final com.minion.core.security.ProjectTrustStore store, final String subject, final ApprovalAction afterApprove) {
         if (pending.isEmpty()) return "";
@@ -2222,7 +1656,7 @@ public class SessionManager {
         return out;
     }
 
-    private static String approvalLines(List<com.minion.core.plugins.PluginLoader.Approval> approvals) {
+    static String approvalLines(List<com.minion.core.plugins.PluginLoader.Approval> approvals) {
         StringBuilder sb = new StringBuilder();
         for (com.minion.core.plugins.PluginLoader.Approval a : approvals)
             sb.append("  ").append(a.label).append(" — ").append(a.detail).append('\n');
@@ -2263,7 +1697,7 @@ public class SessionManager {
     }
 
     /** 项目级技能目录绝对路径（相对写法按该空间项目路径解析）；未配置 → null */
-    private String projectSkillsDirOf(String workspaceName) {
+    String projectSkillsDirOf(String workspaceName) {
         return WorkspacePaths.projectSkillsDir(workspaces.get(workspaceName));
     }
 
@@ -2272,18 +1706,14 @@ public class SessionManager {
         return WorkspacePaths.projectMd(workspaces.get(workspaceName));
     }
 
-    /** 当前应展示的技能清单：激活会话用其快照；无会话则按当前空间实算 */
-    public List<Skill> currentSkills() {
-        if (currentSession != null) return currentSession.loop.allSkills();
-        return skillsOf(currentWorkspaceName).skills;
-    }
+    public List<Skill> currentSkills() { return toolAssembler.currentSkills(); }
 
     public com.minion.core.team.TeammateRunner teamRunner() {
         WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
         return ctx==null?null:teamRunnerFor(ctx);
     }
 
-    private com.minion.core.team.TeammateRunner teamRunnerFor(WorkspaceCtx ctx) {
+    com.minion.core.team.TeammateRunner teamRunnerFor(WorkspaceCtx ctx) {
         return teamRunners.computeIfAbsent(ctx.name,n -> {
             final String ideKey = ideBridgeKey(Paths.get(ctx.workspace.workDir()));
             return new com.minion.core.team.TeammateRunner(ctx.workspace.workDir(),config,
@@ -3014,7 +2444,7 @@ public class SessionManager {
         return h == null ? models.defaultModel() : modelForSession(h.session);
     }
 
-    private ModelConfig modelForSession(Session session) {
+    ModelConfig modelForSession(Session session) {
         ModelConfig chosen = session.modelDisplayName == null
                 ? null : models.get(session.modelDisplayName);
         if (chosen != null) return chosen;
@@ -3141,7 +2571,7 @@ public class SessionManager {
         return tokenCalibrationStore;
     }
 
-    private static int safeContextLimit(ModelConfig mc, Session session) {
+    static int safeContextLimit(ModelConfig mc, Session session) {
         int safe = mc.maxContextTokens;
         // 以实际模型名判断；用户沿用旧“千问3.8”标识配置DeepSeek时也不能误套60K。
         String id = (mc.modelName != null && !mc.modelName.trim().isEmpty() ? mc.modelName
