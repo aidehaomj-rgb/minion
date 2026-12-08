@@ -160,6 +160,47 @@ public final class ProjectMemoryStore {
         }
     }
 
+    /** W16：空闲整理从近期会话里提炼出的候选。只进待核验区（要不要自动核验由调用方按 memory.autoApproveVerified
+     *  决定）；不看项目的 auto-extract 开关——空闲整理有自己的开关 memory.dream.enabled。details 用来带上与已有条目的替代/冲突关系。 */
+    public Entry proposeDreamCandidate(String type, String text, String source, Details details,
+                                       String evidenceQuote, double confidence) throws IOException {
+        if (global) throw new IllegalStateException("空闲整理只写项目记忆");
+        String content = text == null ? "" : text.trim();
+        if (content.length() < 6 || content.length() > 4000)
+            throw new IllegalArgumentException("候选记忆内容须为 6–4000 字符");
+        if (confidence < AutoDreamExtractor.MIN_CONFIDENCE) return null;
+        Entry entry = remember(type, content, source, details);
+        synchronized (mutationLock()) {
+            Entry stored = rawRead(entry.id);
+            if (stored.verified || stored.candidate) return stored;
+            stored.candidate = true;
+            stored.candidateTrigger = "dream";
+            stored.evidenceQuote = evidenceQuote == null ? ""
+                    : evidenceQuote.length() > 1200 ? evidenceQuote.substring(0, 1200) : evidenceQuote;
+            stored.confidence = Math.max(0, Math.min(1, confidence));
+            stored.updatedAt = System.currentTimeMillis();
+            write(stored);
+            return stored;
+        }
+    }
+
+    /** 另一个会话提炼出同一条待核验候选：置信度取高者，来源里补上那个会话，方便人工核对 */
+    public Entry noteDreamCandidate(String id, String sessionId, double confidence) throws IOException {
+        synchronized (mutationLock()) {
+            Entry stored = rawRead(id);
+            if (!stored.candidate || stored.verified) return stored;
+            stored.confidence = Math.max(stored.confidence, Math.max(0, Math.min(1, confidence)));
+            String note = "另见会话 " + (sessionId == null ? "未知" : sessionId);
+            if (!stored.source.contains(note)) {
+                String merged = stored.source + "；" + note;
+                stored.source = merged.length() > 1000 ? merged.substring(0, 1000) : merged;
+            }
+            stored.updatedAt = System.currentTimeMillis();
+            write(stored);
+            return stored;
+        }
+    }
+
     private static String safeToken(String value) {
         String token = value == null ? "" : value.replaceAll("[^A-Za-z0-9_.-]", "_");
         return token.length() > 80 ? token.substring(0, 80) : token;

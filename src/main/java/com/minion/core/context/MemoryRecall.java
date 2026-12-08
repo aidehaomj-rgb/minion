@@ -10,8 +10,10 @@ import com.minion.core.llm.SideQuery;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * 记忆召回选择器（开发说明 v2.4 §6.2）：记忆文件头清单经 {@link SideQuery} 让小模型
@@ -21,6 +23,9 @@ import java.util.Locale;
 public final class MemoryRecall {
 
     public static final int MAX_SELECT = 5;
+    /** W16 精排：词法召回先取这么多条给模型挑（默认路径仍是 3 条） */
+    public static final int RERANK_POOL = 8;
+    public static final int RERANK_KEEP = 3;
 
     private MemoryRecall() { }
 
@@ -39,6 +44,65 @@ public final class MemoryRecall {
             if (picked != null) return picked;
         }
         return keywordFallback(candidates, query);
+    }
+
+    /**
+     * W16 精排（memory.llmRecall.enabled，默认关）：词法召回的候选行让模型按相关度重排，只留确实相关的至多
+     * {@value #RERANK_KEEP} 条。候选不足两条、侧路失败、模型一条都没挑：原样返回词法结果。
+     *
+     * @param llm     侧路客户端（null=直接返回词法结果）
+     * @param lexical 词法召回的结果（已核验条目）
+     * @param query   当前任务/问题
+     */
+    public static List<ProjectMemoryStore.Entry> rerank(LlmClient llm, List<ProjectMemoryStore.Entry> lexical, String query) {
+        if (llm == null || lexical == null || lexical.size() <= 1) return lexical;
+        List<String> headers = new ArrayList<String>();
+        Map<String, ProjectMemoryStore.Entry> byHeader = new LinkedHashMap<String, ProjectMemoryStore.Entry>();
+        for (ProjectMemoryStore.Entry e : lexical) {
+            if (e == null) continue;
+            String header = AutoDreamExtractor.header(e);
+            if (byHeader.put(header, e) == null) headers.add(header);
+        }
+        if (headers.size() <= 1) return lexical;
+        List<String> picked = rerankSelect(llm, headers, query);
+        if (picked == null || picked.isEmpty()) return lexical;
+        List<ProjectMemoryStore.Entry> out = new ArrayList<ProjectMemoryStore.Entry>();
+        for (String header : picked) {
+            ProjectMemoryStore.Entry e = byHeader.get(header);
+            if (e != null) out.add(e);
+        }
+        return out;
+    }
+
+    /** 让模型输出编号而不是整行原文：轻量模型照抄长行容易走样，回编号稳 */
+    private static List<String> rerankSelect(LlmClient llm, List<String> headers, String query) {
+        StringBuilder sb = new StringBuilder("下面是按关键词找到的项目记忆（每行一条，行首是编号）。"
+                + "按与任务的相关度从高到低重新排列，只保留确实相关的，至多 " + RERANK_KEEP + " 条。\n");
+        for (int i = 0; i < headers.size(); i++) sb.append(i + 1).append(". ").append(headers.get(i)).append('\n');
+        String task = query == null ? "" : query;
+        sb.append("\n任务：").append(task.length() > 300 ? task.substring(0, 300) : task);
+        String answer = SideQuery.complete(llm,
+                new ArrayList<Message>(Arrays.asList(Message.user(sb.toString()))),
+                "你是记忆检索助手。只输出 JSON 数组，元素是编号（整数），不要其他文字。", "memory-recall-rerank");
+        if (answer == null) return null;
+        try {
+            String json = answer.trim();
+            int l = json.indexOf('['), r = json.lastIndexOf(']');
+            if (l < 0 || r <= l) return null;
+            List<String> picked = new ArrayList<String>();
+            for (JsonElement e : JsonParser.parseString(json.substring(l, r + 1)).getAsJsonArray()) {
+                if (picked.size() >= RERANK_KEEP) break;
+                int index;
+                try { index = e.getAsInt(); }
+                catch (RuntimeException notANumber) { continue; }
+                if (index >= 1 && index <= headers.size() && !picked.contains(headers.get(index - 1)))
+                    picked.add(headers.get(index - 1));
+            }
+            return picked;   // 可能为空：模型判断都不相关
+        } catch (RuntimeException malformed) {
+            DiagnosticLog.warn("memory", "召回精排输出畸形（保留词法顺序）: " + answer.substring(0, Math.min(120, answer.length())));
+            return null;
+        }
     }
 
     private static List<String> filterCandidates(List<String> headers, List<String> alreadyShown) {

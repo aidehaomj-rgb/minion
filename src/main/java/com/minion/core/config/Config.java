@@ -363,6 +363,13 @@ public class Config {
 
     public int memoryDreamMinHours() { return (int) longOf("memory.dream.minHours", 24); }
 
+    /** W16 空闲整理提炼的候选记忆：默认 false 一律进待核验区（记忆面板里人工确认）；
+     *  true 时置信度 ≥0.9 且与已有条目不矛盾的才自动核验 */
+    public boolean memoryAutoApproveVerified() { return Boolean.parseBoolean(get("memory.autoApproveVerified", "false")); }
+
+    /** W16 召回精排：词法召回之后再让审查角色的模型选一遍（多一次侧路请求）；默认关，内网低延迟模型可开 */
+    public boolean memoryLlmRecallEnabled() { return Boolean.parseBoolean(get("memory.llmRecall.enabled", "false")); }
+
     /** v2.4 §5.6 工具结果预算（toolResults.budget.enabled 默认 false；超预算旧结果请求侧折叠） */
     public boolean toolResultsBudgetEnabled() { return Boolean.parseBoolean(get("toolResults.budget.enabled", "false")); }
 

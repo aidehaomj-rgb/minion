@@ -22,6 +22,8 @@ public final class ProjectMemoryPane extends VBox {
     private Boolean lastAuto;
     private final Button autoToggle=new Button("自动候选：未知（读取中）");
     private static final String SCOPE_NOTE="仅按当前已知 scope 解释（任务/修订；path 未提供）。路径限定项显示 not_applicable 仅表示本次缺少匹配路径，不代表永久失效；列表状态也不是完整范围核验。";
+    /** 列表行：待核验的机器候选带来源标记——dream = 空闲整理从近期会话里提炼的（W16），其余是轮末的确定性候选 */
+    static String label(ProjectMemoryStore.Entry e){return (e.candidate&&!e.verified?"[候选"+(e.candidateTrigger==null||e.candidateTrigger.isEmpty()?"":"·"+e.candidateTrigger)+"] ":"")+e.id+" ["+e.state+"] "+e.text;}
     private void showState(String message){state.setText("自动候选最后确认状态："+(lastAuto==null?"未知":lastAuto?"开启":"关闭")+"；"+message);}
 
     public ProjectMemoryPane(Window owner, SessionManager manager, SessionHandle handle) {
@@ -30,11 +32,17 @@ public final class ProjectMemoryPane extends VBox {
         detail.setEditable(false); detail.setWrapText(true);
         list.setCellFactory(v -> new ListCell<ProjectMemoryStore.Entry>() {
             protected void updateItem(ProjectMemoryStore.Entry e, boolean empty) {
-                super.updateItem(e,empty); setText(empty||e==null?null
-                        :(e.candidate&&!e.verified?"[候选] ":"")+e.id+" ["+e.state+"] "+e.text);
+                super.updateItem(e,empty); setText(empty||e==null?null:label(e));
             }
         });
         list.getSelectionModel().selectedItemProperty().addListener((o,a,e)->{if(e!=null) explain(e.id);});
+        // 空闲整理（W16）可能在这个面板开着的时候写入新候选：窗口重新拿到焦点时读一遍，不用手点「刷新」
+        sceneProperty().addListener((o, wasScene, scene) -> {
+            if (scene == null) return;
+            scene.windowProperty().addListener((w, oldWindow, window) -> {
+                if (window != null) window.focusedProperty().addListener((f, wasFocused, focused) -> { if (focused) reload(); });
+            });
+        });
         Button reload=new Button("刷新本项目"), approve=new Button("人工确认并启用召回"), edit=new Button("编辑（降为待核验）"), remove=new Button("删除到回收区"), toggle=new Button("切换所选启用/关闭"), auto=autoToggle;
         reload.setOnAction(e->reload());
         approve.setOnAction(ev->{ProjectMemoryStore.Entry e=selected();if(e==null)return;
@@ -62,5 +70,5 @@ public final class ProjectMemoryPane extends VBox {
     private ProjectMemoryStore.Scope scope(){ProjectMemoryStore.Scope s=new ProjectMemoryStore.Scope();synchronized(handle.session.taskState){s.taskId=handle.session.taskState.id;s.revision=handle.session.taskState.revision();}return s;}
     private void explain(String id){final ProjectMemoryStore.Scope s=scope();manager.background(()->{String value;try{value=store.explain(id,s);}catch(Exception e){value=e.getMessage();}final String out=value;Platform.runLater(()->{ProjectMemoryStore.Entry e=list.getSelectionModel().getSelectedItem();if(!handle.deleted&&e!=null&&id.equals(e.id))detail.setText(SCOPE_NOTE+"\n\n"+out);});});}
     private void work(java.util.concurrent.Callable<?> action){if(busy||handle.deleted)return;busy=true;setDisable(true);showState("正在处理，开关尚未重新读取；请勿将最后确认状态视为操作结果");manager.background(()->{String error=null;try{if(handle.deleted)throw new IllegalStateException("会话已删除");action.call();}catch(Exception e){error=e.getMessage();}final String message=error;Platform.runLater(()->{busy=false;setDisable(false);if(message!=null)showState("未完成: "+message+"；当前开关需重新读取确认");else reload();});});}
-    private void reload(){if(busy||handle.deleted)return;busy=true;setDisable(true);showState("正在读取本项目；以上为最后确认状态");manager.background(()->{try{final java.util.List<ProjectMemoryStore.Entry> entries=store.list();final boolean auto=store.autoExtractEnabled();int candidates=0;for(ProjectMemoryStore.Entry entry:entries)if(entry.candidate&&!entry.verified)candidates++;final int candidateCount=candidates;Platform.runLater(()->{busy=false;setDisable(false);if(handle.deleted)return;lastAuto=auto;autoToggle.setText("自动候选："+(auto?"开启（点击关闭）":"关闭（点击开启）"));pending.setText("待人工确认的新记忆（"+candidateCount+"）；确认后会进入已验证记忆，并在后续匹配任务中被召回。请先核对来源与证据摘录。");list.getItems().setAll(entries);detail.clear();showState("项目: "+handle.loop.workspace().workDir()+"；候选始终待人工确认");});}catch(Exception e){Platform.runLater(()->{busy=false;setDisable(false);showState("读取失败: "+e.getMessage()+"；当前状态未知，以上仅最后确认值");});}});}
+    private void reload(){if(busy||handle.deleted)return;busy=true;setDisable(true);showState("正在读取本项目；以上为最后确认状态");manager.background(()->{try{final java.util.List<ProjectMemoryStore.Entry> entries=store.list();final boolean auto=store.autoExtractEnabled();int candidates=0,dreams=0;for(ProjectMemoryStore.Entry entry:entries)if(entry.candidate&&!entry.verified){candidates++;if("dream".equals(entry.candidateTrigger))dreams++;}final int candidateCount=candidates,dreamCount=dreams;Platform.runLater(()->{busy=false;setDisable(false);if(handle.deleted)return;lastAuto=auto;autoToggle.setText("自动候选："+(auto?"开启（点击关闭）":"关闭（点击开启）"));pending.setText("待人工确认的新记忆（"+candidateCount+"，其中空闲整理从近期会话提炼的 "+dreamCount+" 条）；确认后会进入已验证记忆，并在后续匹配任务中被召回。请先核对来源与证据摘录。");list.getItems().setAll(entries);detail.clear();showState("项目: "+handle.loop.workspace().workDir()+"；候选默认待人工确认（memory.autoApproveVerified=true 时置信度 ≥0.9 且不矛盾的自动核验）");});}catch(Exception e){Platform.runLater(()->{busy=false;setDisable(false);showState("读取失败: "+e.getMessage()+"；当前状态未知，以上仅最后确认值");});}});}
 }

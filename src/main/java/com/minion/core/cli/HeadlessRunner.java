@@ -160,6 +160,7 @@ public final class HeadlessRunner {
                 config.runBudgetMaxChildren(), config.runBudgetMaxManualRetries());
         loop.setChildRoundLimit(config.childRoundLimit());
         loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
+        loop.setLlmRecallEnabled(config.memoryLlmRecallEnabled());   // W16：召回精排（默认关）
         if (args.bare) {
             // --bare：跳过 hooks/MINION.md/插件（指令发现不启用）
             loop.setInstructionLoader(null);

@@ -1,5 +1,6 @@
 package com.minion.core.context;
 
+import com.minion.core.llm.FakeLlmClient;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -8,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.List;
 
 import static org.junit.Assert.*;
 
@@ -133,5 +135,132 @@ public class MemoryConsolidatorTest {
         assertFalse("禁用记忆后不得继续注入旧 MEMORY.md",Files.exists(index));
         new MemoryConsolidator(project,null,24).consolidate();
         assertFalse(new String(Files.readAllBytes(index),StandardCharsets.UTF_8).contains("报告使用 A4"));
+    }
+
+    // ==================== W16：读近期会话提炼候选记忆 ====================
+
+    private static final String BUILD_ANSWER = "{\"memories\":[{\"type\":\"project\",\"text\":\"构建一律走离线 mvn -o，不联网下依赖\","
+            + "\"confidence\":0.9,\"evidence\":\"不要联网下依赖\",\"relation\":\"new\",\"related\":\"\"}]}";
+
+    /** 三重门过了才读会话、才请求模型；带了模型才提炼候选，默认只进待核验区并标着来源会话 */
+    @Test public void theDreamDistillsCandidatesOnlyWhenAGatePassesAndAModelIsGiven() throws Exception {
+        Path project = root();
+        Path sessions = project.resolve("sessions");
+        for (int i = 0; i < 5; i++)
+            MemorySnapshots.write(sessions, "done-" + i, "已结束的对话 " + i,
+                    MemorySnapshots.repeat("为什么构建要去联网下载依赖", 4),
+                    i == 2 ? "构建一律用 mvn -o test，不要联网下依赖" : "这是第 " + i + " 个对话的回复");
+        MemorySnapshots.write(sessions, "current", "正在用的对话", MemorySnapshots.repeat("当前会话的内容", 6), "还在进行");
+        FakeLlmClient model = new FakeLlmClient();
+        model.compressResult = BUILD_ANSWER;
+
+        assertNull(new MemoryConsolidator(project, "current", 24, model, false)
+                .tryConsolidate(sessions, System.currentTimeMillis()));
+
+        assertEquals("只请求一次", 1, model.completeChatRequests.size());
+        assertFalse("不读触发整理的那个会话", model.completeChatRequests.get(0).contains("当前会话的内容"));
+        assertTrue(model.completeChatRequests.get(0).contains("会话 done-2"));
+        List<ProjectMemoryStore.Entry> all = new ProjectMemoryStore(project).list();
+        assertEquals(1, all.size());
+        assertTrue(all.get(0).candidate);
+        assertFalse("默认进待核验区", all.get(0).verified);
+        assertEquals("dream", all.get(0).candidateTrigger);
+        assertTrue(all.get(0).source, all.get(0).source.contains("会话 done-2"));
+        int files = 0;
+        try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(sessions)) { for (Path p : ds) files++; }
+        assertEquals("会话文件只读不写", 6, files);
+
+        // 刚整理过：时间门拦下，不再请求模型，也不多写条目
+        FakeLlmClient again = new FakeLlmClient();
+        again.compressResult = BUILD_ANSWER;
+        String blocked = new MemoryConsolidator(project, "current", 24, again, true)
+                .tryConsolidate(sessions, System.currentTimeMillis());
+        assertTrue(blocked, blocked.contains("时间门"));
+        assertTrue(again.completeChatRequests.isEmpty());
+        assertEquals(1, new ProjectMemoryStore(project).list().size());
+    }
+
+    /** 没给模型（或开关关着）：不读会话、不写候选，索引照常重建 */
+    @Test public void withoutAModelNothingIsDistilledAndTheIndexIsStillRebuilt() throws Exception {
+        Path project = root();
+        Path sessions = project.resolve("sessions");
+        for (int i = 0; i < 5; i++)
+            MemorySnapshots.write(sessions, "done-" + i, "已结束的对话 " + i, MemorySnapshots.repeat("为什么构建要去联网下载依赖", 4), null);
+        ProjectMemoryStore store = new ProjectMemoryStore(project);
+        ProjectMemoryStore.Entry verified = store.remember("project", "独立事实：内容 C", "用户明确要求");
+        store.setVerified(verified.id, true);
+        MemoryConsolidator c = new MemoryConsolidator(project, null, 24);
+        assertNull(c.dream(sessions, 0));
+        assertNull(c.tryConsolidate(sessions, System.currentTimeMillis()));
+        assertEquals(1, store.list().size());
+        assertTrue(Files.isRegularFile(project.resolve(".minion/memory/MEMORY.md")));
+    }
+
+    /** 只读上次整理之后有新内容的会话 */
+    @Test public void onlySessionsNewerThanThePreviousRunAreRead() throws Exception {
+        Path project = root();
+        Path sessions = project.resolve("sessions");
+        MemorySnapshots.write(sessions, "old", "很早的对话", MemorySnapshots.repeat("很早的问题", 5), "旧会话里的约定：每周备份一次");
+        Path lock = project.resolve(".minion").resolve(".consolidate-lock");
+        Files.createDirectories(lock.getParent());
+        Files.write(lock, "999999999".getBytes(StandardCharsets.UTF_8));
+        long previous = System.currentTimeMillis() - 48 * 3600_000L;
+        Files.setLastModifiedTime(lock, java.nio.file.attribute.FileTime.fromMillis(previous));
+        Files.setLastModifiedTime(sessions.resolve("old.json"), java.nio.file.attribute.FileTime.fromMillis(previous - 3600_000L));
+        for (int i = 0; i < 5; i++)
+            MemorySnapshots.write(sessions, "fresh-" + i, "新近的对话 " + i, MemorySnapshots.repeat("为什么构建要去联网下载依赖", 4), "不要联网下依赖");
+        FakeLlmClient model = new FakeLlmClient();
+        model.compressResult = BUILD_ANSWER;
+
+        assertNull(new MemoryConsolidator(project, null, 24, model, false).tryConsolidate(sessions, System.currentTimeMillis()));
+
+        assertEquals("读了会话就该请求一次模型", 1, model.completeChatRequests.size());
+        String prompt = model.completeChatRequests.get(0);
+        assertFalse("上次整理之前就结束的会话不读", prompt.contains("旧会话里的约定"));
+        assertTrue(prompt, prompt.contains("会话 fresh-1"));
+        List<ProjectMemoryStore.Entry> distilled = new ProjectMemoryStore(project).list();
+        assertEquals(1, distilled.size());
+        assertTrue(distilled.get(0).source.contains("会话 fresh-"));
+    }
+
+    /** 带模型的整理在单独的线程上跑，不占调用方的线程；同一个项目同时只跑一个 */
+    @Test public void theDreamRunsOffTheCallersThreadAndOnlyOncePerProject() throws Exception {
+        Path project = root();
+        Path sessions = project.resolve("sessions");
+        for (int i = 0; i < 5; i++)
+            MemorySnapshots.write(sessions, "done-" + i, "已结束的对话 " + i, MemorySnapshots.repeat("为什么构建要去联网下载依赖", 4), "不要联网下依赖");
+        final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicReference<String> thread = new java.util.concurrent.atomic.AtomicReference<String>();
+        FakeLlmClient slow = new FakeLlmClient() {
+            @Override public String completeChat(List<com.minion.core.llm.Message> m, String s) throws com.minion.core.llm.LlmException {
+                thread.set(Thread.currentThread().getName());
+                entered.countDown();
+                try { release.await(10, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException ignored) { }
+                return super.completeChat(m, s);
+            }
+        };
+        slow.compressResult = BUILD_ANSWER;
+
+        assertTrue(MemoryConsolidator.dreamAsync(slow, false, project, null, sessions, 24));
+        assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue(MemoryConsolidator.dreaming(project));
+        assertEquals("minion-memory-dream", thread.get());
+        org.junit.Assert.assertNotEquals(Thread.currentThread().getName(), thread.get());
+        assertFalse("同一个项目不并发整理", MemoryConsolidator.dreamAsync(new FakeLlmClient(), false, project, null, sessions, 24));
+        Path elsewhere = tmp.newFolder("elsewhere").toPath();       // 另一个没在整理的项目：只看「没有模型」这一个条件
+        assertFalse("没有模型不排", MemoryConsolidator.dreamAsync(null, false, elsewhere, null, sessions, 24));
+        assertFalse(MemoryConsolidator.dreaming(elsewhere));
+
+        release.countDown();
+        long deadline = System.currentTimeMillis() + 15000;
+        while (MemoryConsolidator.dreaming(project) && System.currentTimeMillis() < deadline) Thread.sleep(20);
+        assertFalse(MemoryConsolidator.dreaming(project));
+        List<ProjectMemoryStore.Entry> all = new ProjectMemoryStore(project).list();
+        assertEquals(1, all.size());
+        assertTrue(all.get(0).candidate);
+        assertFalse(all.get(0).verified);
+        assertTrue("整理完锁文件记录的是本次时间", Files.isRegularFile(project.resolve(".minion").resolve(".consolidate-lock")));
     }
 }

@@ -244,6 +244,35 @@ public class ConfigTest {
         assertTrue(c2.confirmSkip());
     }
 
+    /** W16：空闲整理的自动核验与召回精排都默认关，外部文件可以打开 */
+    @Test
+    public void dreamAutoApproveAndLlmRecallAreOffByDefault() throws IOException {
+        Path root = tmp.getRoot().toPath();
+        Config defaults = Config.load(root, TEST_DEFAULTS);
+        assertFalse(defaults.memoryAutoApproveVerified());
+        assertFalse(defaults.memoryLlmRecallEnabled());
+        Files.write(defaults.externalFile(), "memory.autoApproveVerified=true\nmemory.llmRecall.enabled=true\n"
+                        .getBytes(StandardCharsets.UTF_8),
+                java.nio.file.StandardOpenOption.APPEND);
+        Config on = Config.load(root, TEST_DEFAULTS);
+        assertTrue(on.memoryAutoApproveVerified());
+        assertTrue(on.memoryLlmRecallEnabled());
+    }
+
+    /** W16：出厂配置与离线预设里这两个键都明确写成关 */
+    @Test
+    public void shippedPropertiesKeepAutoApproveAndLlmRecallOff() throws Exception {
+        for (String file : new String[]{"src/resource/config.properties", "src/resource/replica-offline.properties"}) {
+            java.util.Properties props = new java.util.Properties();
+            try (java.io.Reader in = new java.io.InputStreamReader(
+                    Files.newInputStream(java.nio.file.Paths.get(file)), StandardCharsets.UTF_8)) {
+                props.load(in);
+            }
+            assertEquals(file, "false", props.getProperty("memory.autoApproveVerified"));
+            assertEquals(file, "false", props.getProperty("memory.llmRecall.enabled"));
+        }
+    }
+
     /** 空间外写：默认 false，外部配置可覆盖为 true */
     @Test
     public void writeAllowOutside_defaultFalse_andExternalOverride() throws IOException {

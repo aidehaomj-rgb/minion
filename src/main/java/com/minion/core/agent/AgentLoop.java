@@ -60,6 +60,10 @@ public class AgentLoop {
     public volatile int childTranscriptSnapshotEvery=20;
     private volatile boolean episodeMemoryEnabled=true;
     public void setEpisodeMemoryEnabled(boolean enabled){episodeMemoryEnabled=enabled;}
+    /** W16：memory.llmRecall.enabled（默认关）——词法召回之后让审查角色的模型按相关度再排一遍 */
+    private volatile boolean llmRecallEnabled=false;
+    public void setLlmRecallEnabled(boolean enabled){llmRecallEnabled=enabled;}
+    public boolean llmRecallEnabled(){return llmRecallEnabled;}
     /** 两次有明确执行计划但无动作后升级协议，不能靠反复“继续”耗尽上下文。 */
     private static final int ACTION_RECOVERY_AFTER = 2;
     /** 核验器格式故障不能批准完成，但也不应在首次故障时丢下仍可执行的任务。 */
@@ -2031,7 +2035,8 @@ public class AgentLoop {
                             ?root.relativize(normalized).toString():null;
                 }catch(RuntimeException outside){memoryScope.path=null;}
             }
-            List<ProjectMemoryStore.Entry> memoryHits = memory.recall(recallQueries, 3,memoryScope);
+            // W16 精排开着：词法多召回几条交给模型挑（挑不出来就还是词法结果）；关着（默认）是原来的 3 条
+            List<ProjectMemoryStore.Entry> memoryHits = llmRecallEnabled ? com.minion.core.context.MemoryRecall.rerank(llm == null ? null : llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW), memory.recall(recallQueries, com.minion.core.context.MemoryRecall.RERANK_POOL, memoryScope), userText) : memory.recall(recallQueries, 3,memoryScope);
             if (memoryHits.isEmpty() && !recallSameTaskOnly && generalDecisionRecall(userText)) {
                 for (ProjectMemoryStore.Entry entry : memory.list()) {
                     if (entry.verified && "decision".equals(entry.type)) memoryHits.add(entry);

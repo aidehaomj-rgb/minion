@@ -308,20 +308,67 @@ public class SessionManager {
         // tick 直接在 jobClock 线程执行：账本读取/目录扫描是磁盘 IO，不再经 runLater 占用 FX 线程；
         // 到期派发走 send（后台线程安全），界面刷新由各监听器自行 runLater。
         jobClock.scheduleWithFixedDelay(() -> { try { tickJobs(); } catch (RuntimeException t) { DiagnosticLog.error("jobs", String.valueOf(t)); } }, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
-        // §6.2 autoDream 空闲整理（memory.dream.enabled 默认 false）：每小时检查三重门
+        // §6.2 autoDream 空闲整理（memory.dream.enabled）：每小时检查三重门。W16：有活着的对话就拿它的审查角色模型读近期会话、
+        // 提炼候选记忆（在单独的线程上跑，不占这条调度线程）；没有可用模型时只重建索引
         if (config.memoryDreamEnabled())
             jobClock.scheduleWithFixedDelay(() -> {
                 try {
                     WorkspaceCtx ctx = ctxByName.get(currentWorkspaceName);
-                    if (ctx != null)
-                        com.minion.core.context.MemoryConsolidator.runIfEnabled(true,
-                                Paths.get(ctx.workspace.workDir()), null,
-                                WorkspaceManager.sessionDirFor(jarDir, ctx.name),
-                                config.memoryDreamMinHours());
+                    if (ctx != null) attemptDream(ctx, null, reviewClient(ctx));
                 } catch (RuntimeException t) {
                     DiagnosticLog.warn("memory-dream", "整理调度异常: " + t);
                 }
             }, 10, 3600, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    /** W16：挑一个还活着的对话的审查角色模型（配了轻量审查模型就走它，没配就是主模型） */
+    private static com.minion.core.llm.LlmClient reviewClient(WorkspaceCtx ctx) {
+        for (SessionHandle h : ctx.sessions)
+            if (!h.deleted && h.llm != null)
+                return h.llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW);
+        return null;
+    }
+
+    /** 空闲窗口：对话停下来这么久之后才试整理——用户接着追问时不要被侧路请求抢带宽 */
+    private static final long DREAM_IDLE_MILLIS = 5 * 60_000L;
+    /** 每个工作空间最近一次排上整理的时间（同一个空间 5 分钟内不重复排） */
+    private final java.util.concurrent.ConcurrentMap<String, Long> dreamRequested =
+            new java.util.concurrent.ConcurrentHashMap<String, Long>();
+
+    /** W16：对话空闲后过一会儿试一次记忆整理。三重门（时间 / 新会话数 / 进程锁）在 MemoryConsolidator 里，这里只管排期。
+     *  @return true=这次排上了；false=开关关着、对话没了，或这个空间 5 分钟内已经排过 */
+    boolean scheduleDream(SessionHandle h) {
+        if (h == null || h.deleted || h.workspaceName == null || !config.memoryDreamEnabled()) return false;
+        final long now = System.currentTimeMillis();
+        Long previous = dreamRequested.get(h.workspaceName);
+        if (previous != null && now - previous < DREAM_IDLE_MILLIS) return false;
+        dreamRequested.put(h.workspaceName, now);
+        jobClock.schedule(() -> {
+            try { dreamNow(h); }
+            catch (RuntimeException t) {
+                DiagnosticLog.warn("memory-dream", "空闲整理调度异常: " + t);
+            }
+        }, DREAM_IDLE_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        return true;
+    }
+
+    /** 到点后的动作（排的就是它；测试直接调，不用等 5 分钟）：对话还在就用它的审查角色模型整理 */
+    void dreamNow(SessionHandle h) {
+        if (h == null || h.deleted || h.workspaceName == null) return;
+        WorkspaceCtx ctx = ctxByName.get(h.workspaceName);
+        if (ctx != null) attemptDream(ctx, h.id, reviewClient(ctx));
+    }
+
+    /** 真正发起整理（到点后调用）。有模型：后台线程读会话提炼候选；没有：只重建索引 */
+    private void attemptDream(WorkspaceCtx ctx, String sessionId, com.minion.core.llm.LlmClient review) {
+        if (!config.memoryDreamEnabled() || ctx == null) return;
+        Path root = Paths.get(ctx.workspace.workDir());
+        Path sessions = WorkspaceManager.sessionDirFor(jarDir, ctx.name);
+        if (review == null)
+            com.minion.core.context.MemoryConsolidator.runIfEnabled(true, root, sessionId, sessions, config.memoryDreamMinHours());
+        else
+            com.minion.core.context.MemoryConsolidator.dreamAsync(review, config.memoryAutoApproveVerified(),
+                    root, sessionId, sessions, config.memoryDreamMinHours());
     }
     public com.minion.core.agent.LocalJobs jobs(SessionHandle h)throws java.io.IOException {
         if(h==null||h.deleted)throw new java.io.IOException("会话不存在");
@@ -503,6 +550,8 @@ public class SessionManager {
                 }
                 h.closeRetired();
             }
+            // W16：对话停下来了——过一会儿试一次记忆整理（读近期会话提炼候选；三重门不过就什么都不做）
+            try { scheduleDream(h); } catch (RuntimeException t) { DiagnosticLog.warn("memory-dream", "排空闲整理失败: " + t); }
             // §10.8 通知：任务结束（Notification hook 先行；失败不影响主任务）。点一下通知就回到这个对话（W14）
             notifier().notify(h.loop == null ? null : h.loop.ccHookSystem(), "Minion 任务结束",
                     (h.title == null ? h.id : h.title) + " — "
@@ -2700,6 +2749,7 @@ public class SessionManager {
         loop.setChildRoundLimit(config.childRoundLimit());
         loop.setChildMaxEmptyRounds(config.childMaxEmptyRounds());
         loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
+        loop.setLlmRecallEnabled(config.memoryLlmRecallEnabled());   // W16：召回精排（默认关）
         // §13.1 分层链随活动空间装配（configureAgentRuntime 在会话创建/恢复时执行）
         config.attachSettingsChain(ctx.settingsChain);
         // §10.9 持续信任：Hook 附加 workspace 持久信任库并尝试跨会话恢复（全部指纹匹配才免提示启用）

@@ -16,6 +16,7 @@ import static org.junit.Assert.*;
 
 /** §6.2 记忆索引双上限 + 召回选择（SideQuery/回退）验收 */
 public class MemoryIndexAndRecallTest {
+    @org.junit.Rule public org.junit.rules.TemporaryFolder tmp = new org.junit.rules.TemporaryFolder();
 
     // ==================== 读文件：编码与截断 ====================
 
@@ -113,5 +114,50 @@ public class MemoryIndexAndRecallTest {
         assertTrue(picked.get(0).contains("db"));
         // 无匹配词 → 空
         assertTrue(MemoryRecall.select(null, headers, "完全无关词", null).isEmpty());
+    }
+
+    /** W16 精排：模型回的是编号，按它给的顺序取，最多 3 条 */
+    @Test public void rerankFollowsTheModelsOrderAndCapsAtThree() throws Exception {
+        List<ProjectMemoryStore.Entry> pool = verifiedPool();
+        FakeLlmClient llm = new FakeLlmClient();
+        llm.compressResult = "```json\n[3,1,4,2]\n```";
+        List<ProjectMemoryStore.Entry> out = MemoryRecall.rerank(llm, pool, "第 0 条和第 3 条的约定");
+        assertEquals(Arrays.asList(pool.get(2), pool.get(0), pool.get(3)), out);
+        assertEquals(MemoryRecall.RERANK_KEEP, out.size());
+        String prompt = llm.completeChatRequests.get(0);
+        assertTrue(prompt, prompt.contains("\n1. project | "));
+        assertTrue(prompt, prompt.contains("\n4. project | "));
+        assertTrue(prompt, prompt.contains("\n任务：第 0 条和第 3 条的约定"));
+    }
+
+    /** 模型一条没挑、回的不是编号、侧路失败、没给模型、只有一条：都保留词法结果 */
+    @Test public void rerankFallsBackToTheLexicalOrderWhenTheModelDoesNotDecide() throws Exception {
+        List<ProjectMemoryStore.Entry> pool = verifiedPool();
+        for (String answer : new String[]{"[]", "[9,-1,\"x\"]", "不是数组", "{}"}) {
+            FakeLlmClient llm = new FakeLlmClient();
+            llm.compressResult = answer;
+            assertSame(answer, pool, MemoryRecall.rerank(llm, pool, "约定"));
+        }
+        assertSame("没有模型", pool, MemoryRecall.rerank(null, pool, "约定"));
+        LlmClient broken = new LlmClient() {
+            public String completeChat(List<Message> m, String s) throws LlmException { throw new LlmException(LlmException.Type.OTHER, "挂了", true, 500, "", 0); }
+            public void streamChat(List<Message> m, List<JsonObject> t, StreamHandler h) throws LlmException { throw new UnsupportedOperationException(); }
+        };
+        assertSame("侧路失败", pool, MemoryRecall.rerank(broken, pool, "约定"));
+        List<ProjectMemoryStore.Entry> single = java.util.Collections.singletonList(pool.get(0));
+        assertSame(single, MemoryRecall.rerank(new FakeLlmClient(), single, "约定"));
+    }
+
+    /** 四条已核验的项目记忆，互不相干 */
+    private List<ProjectMemoryStore.Entry> verifiedPool() throws Exception {
+        ProjectMemoryStore store = new ProjectMemoryStore(tmp.newFolder().toPath());
+        List<ProjectMemoryStore.Entry> pool = new ArrayList<ProjectMemoryStore.Entry>();
+        String[] texts = {"部署约定：先停服务再替换 jar", "周报约定：周报固定周五下午提交", "数据库约定：备份在凌晨两点执行", "评审约定：合并前要有两人复核"};
+        for (String text : texts) {
+            ProjectMemoryStore.Entry e = store.remember("project", text, "用户明确要求");
+            store.setVerified(e.id, true);
+            pool.add(store.read(e.id));
+        }
+        return pool;
     }
 }
