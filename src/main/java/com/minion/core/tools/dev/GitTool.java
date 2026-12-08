@@ -172,7 +172,8 @@ public final class GitTool implements Tool {
         int low=0,high=Math.min(value.length(),Math.max(0,available));while(low<high){int mid=low+(high-low+1)/2;if(value.substring(0,mid).getBytes(StandardCharsets.UTF_8).length<=available)low=mid;else high=mid-1;}int end=low;
         if(end>0&&Character.isHighSurrogate(value.charAt(end-1)))end--;out.append(value,0,end);return true;
     }
-    private static String snapshotHash(String text)throws Exception{byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:digest)out.append(String.format("%02x",b&255));return out.toString();}
+    /** 快照正文的 SHA-256（十六进制）：审查批次与切分出来的每一份都用它标明“审的是哪段文本” */
+    public static String snapshotHash(String text)throws Exception{byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));StringBuilder out=new StringBuilder();for(byte b:digest)out.append(String.format("%02x",b&255));return out.toString();}
     private Path worktreeTarget(JsonObject args)throws Exception{
         String name=text(args,"name");if(!name.matches("[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}"))throw new IllegalArgumentException("worktree名称仅支持1-64位英数字/短横线/下划线");
         Path root=workspace.cwd().resolve(".minion").resolve("git-worktrees").toAbsolutePath().normalize();

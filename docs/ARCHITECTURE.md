@@ -434,6 +434,15 @@ com.minion
 - 没有新的配置键，也没有回退键（开发说明未定义）：上限就是 `agent.childConcurrency`。
 - 回归：`ModelRequestAdmissionTest` 新增 6 项（减半到 1、五连升、失败打断、名额与唤醒、可取消、上限升降），`SubAgentAdmissionWindowTest` 4 项（两个子 Agent 的在途峰值不超过窗口、失败与过载都归还名额）。A/B 见 Phase 2 记录。
 
+**独立复核：单文件按 hunk 切分与生成物跳过（`IndependentReviewBatches`）**
+
+- 「实际 Git 差异 → 同模型只读子 Agent」原来的分块规则：整体放不下按文件分批；单个文件自己就超过 60000 字符时整次拒绝。于是一个大文件就能让整次复核做不了。
+- 现在单文件过大、且拿得到完整内容时按份切：带 `@@` 行头的差异按 hunk 切（单个 hunk 超过一份预算时正文按行再切，续块重复它自己的 `@@` 行头）；没有 hunk 的原样内容（未跟踪文件）按约 8000 字符的行块切，从不把一行劈开。每份都带原来的文件头（节标题 + `diff --git … +++` 行），`diffHash` 按每份正文重算，`files[0].hunks` / `lines` 是这一份里的条数，另带 `split{path, by, part, parts}` 和提醒「结论须结合同文件的其它份」的 `guidance`。
+- 仍然整次拒绝（fail-closed）的情形没变：快照 `truncated`、文件 `omitted`、文件清单不完整，以及切到一行仍放不下（单个 hunk / 单行过长）。
+- 整体放不下时生成物默认不送审：`.min.js` / `.min.css` / `*.js.map` / `*.css.map` / `*.lock` / `*-lock.json` / `*-lock.yaml` / `*.lockb` / `go.sum`（`isGenerated`）。只在整体放不下时才跳过，全部放得下时锁文件照常送审。调用方用 `paths` 点了名的生成物（点名它本身或它所在的目录；`.`、空这类「整个仓库」不算点名）也不跳——明确要审锁文件就照常审，放不下照样按份切。跳过的文件进 `Plan.skipped`；`AgentLoop.reviewChanges` 在结果里输出 `skipped:[{path, reason}]`，`result` 文本开头列「## 未送审（已跳过）」并写明「以下结论不覆盖这些文件。」，`coverage` 为 `textual_changes_only_with_skipped_generated_files`。范围内只有生成物时不起子 Agent，直接说明「所选范围只有未送审的生成物；没有审阅任何代码差异，未运行测试」。
+- 没有新的配置键，也没有回退键（开发说明未定义）：跳过名单是代码里的固定后缀，不会送审的内容一律在结果里点名，要审就在 `paths` 里点名。
+- 回归：`IndependentReviewBatchesTest` 14 项（hunk 切分 16 万字符不抛异常且各份拼回原文、单个巨型 hunk 按行切、未跟踪长文按行块切、超长单行仍拒绝、生成物只在放不下时跳过、点名 `paths` 的生成物不跳、截断 / 省略仍拒绝），`IndependentReviewPolicyTest` 8 项（真实 git 仓库里锁文件被跳过并在结果里点名、只有生成物时不起子 Agent、点名锁文件后按份送审且拼回全文、12 万字符以上单文件走完整流程按 hunk 分批、空范围照旧提示没有差异）。A/B 见 Phase 2 记录。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

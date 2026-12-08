@@ -2153,8 +2153,21 @@ public class AgentLoop {
             ToolResult snapshot=new com.minion.core.tools.dev.GitTool(workspace).execute(arguments);
             if(!snapshot.ok)return snapshot;
             JsonObject data=JsonParser.parseString(snapshot.output).getAsJsonObject();
-            List<JsonObject> batches=IndependentReviewBatches.plan(data,this::independentReviewSnapshot);
-            if(batches.isEmpty())return ToolResult.success("没有所选范围的代码差异；未运行测试，也未声称功能正确");
+            // W13：单文件差异过大时按 hunk 切分；生成物（锁文件等）整体放不下时默认不送审，但必须在结果里标明
+            IndependentReviewBatches.Plan plan=IndependentReviewBatches.planWithSkips(data,this::independentReviewSnapshot);
+            List<JsonObject> batches=plan.batches;
+            if(batches.isEmpty()&&plan.skipped.isEmpty())return ToolResult.success("没有所选范围的代码差异；未运行测试，也未声称功能正确");
+            com.google.gson.JsonArray skipped=new com.google.gson.JsonArray();
+            StringBuilder skippedNote=new StringBuilder();
+            if(!plan.skipped.isEmpty()){
+                skippedNote.append("## 未送审（已跳过）\n");
+                for(IndependentReviewBatches.Skipped item:plan.skipped){
+                    JsonObject entry=new JsonObject();entry.addProperty("path",item.path);entry.addProperty("reason",item.reason);skipped.add(entry);
+                    skippedNote.append("- ").append(item.path).append("：").append(item.reason).append('\n');
+                }
+                skippedNote.append("以下结论不覆盖这些文件。\n\n");
+            }
+            if(batches.isEmpty())return ToolResult.success(skippedNote+"所选范围只有未送审的生成物；没有审阅任何代码差异，未运行测试，也未声称功能正确");
             com.google.gson.JsonArray reviews=new com.google.gson.JsonArray();
             StringBuilder combined=new StringBuilder();boolean failed=false;
             String independentReviewModel=null;
@@ -2191,7 +2204,10 @@ public class AgentLoop {
             if(batches.size()==1)out.add("diffHash",batches.get(0).get("diffHash").deepCopy());
             out.addProperty("status",failed?"incomplete":"returned_for_parent_review");out.addProperty("testsRun",false);
             out.addProperty("batchCount",batches.size());out.add("batches",reviews);
-            out.addProperty("result",combined.toString());out.addProperty("coverage",batches.size()==1?"textual_changes_only":"textual_changes_only_chunked");
+            if(!plan.skipped.isEmpty())out.add("skipped",skipped);   // 按份切开的文件必然产生多批，不必再单独标注
+            out.addProperty("result",skippedNote+combined.toString());
+            out.addProperty("coverage",plan.skipped.isEmpty()?(batches.size()>1?"textual_changes_only_chunked":"textual_changes_only")
+                    :"textual_changes_only_with_skipped_generated_files");
             return failed?ToolResult.error(out.toString()):ToolResult.success(out.toString());
         }catch(Exception invalid){return ToolResult.error("独立审查未完成: "+invalid.getMessage());}
     }
