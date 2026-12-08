@@ -788,6 +788,10 @@
 .md-code-copy:hover .icon-copy { -fx-fill: #f0f4fa; }
 .md-code-copy.copied { -fx-text-fill: #3fb950; }
 .md-code-copy.copied .icon-copy { -fx-fill: #3fb950; }
+/* 代码卡行号栏（W14）：行号弱化、右对齐，与同一行的代码等高 */
+.md-code-line-no { -fx-text-fill: #5d6b80; -fx-font-size: 13px; -fx-font-family: "Consolas", monospace; -fx-padding: 0 10 0 0; -fx-alignment: center-right; }
+.md-code-row { -fx-padding: 0; }
+.md-code-line { -fx-background-color: transparent; }
 .md-code-body {
     -fx-background-color: transparent;
     -fx-border-color: transparent;

@@ -105,4 +105,93 @@ public class UnifiedDiffViewFxTest {
             assertTrue(view[0].getWidth() > 0);
         });
     }
+
+    // ==================== W14：撑满高度、块级操作、纯文本 ====================
+
+    private static final String TEN = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+    private static final String TEN_CHANGED = "l1\nL2\nl3\nl4\nl5\nnew a\nnew b\nl6\nl7\nl8\nl10\n";
+
+    @Test public void theListCanFillTheAvailableHeightInsteadOfCappingRows() throws Exception {
+        final UnifiedDiffView[] view = new UnifiedDiffView[1];
+        fx(() -> {
+            view[0] = new UnifiedDiffView("a\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n", 2);
+            assertEquals(2 * 21, view[0].list().getPrefHeight(), 0.001);
+            view[0].fillHeight();
+            assertEquals(javafx.scene.layout.Region.USE_COMPUTED_SIZE, view[0].list().getPrefHeight(), 0.001);
+            assertEquals(javafx.scene.layout.Priority.ALWAYS, javafx.scene.layout.VBox.getVgrow(view[0].list()));
+            view[0].expandButton().fire();                       // 重新渲染也不改回定高
+            assertEquals(javafx.scene.layout.Region.USE_COMPUTED_SIZE, view[0].list().getPrefHeight(), 0.001);
+        });
+    }
+
+    @Test public void hunkActionsSitOnTheFirstRowOfEachHunkAndHandOverThatHunk() throws Exception {
+        final List<LineDiff.Hunk> got = new ArrayList<LineDiff.Hunk>();
+        final UnifiedDiffView[] view = new UnifiedDiffView[1];
+        fx(() -> {
+            view[0] = new UnifiedDiffView(TEN, TEN_CHANGED);
+            assertTrue("没设操作就没有链接", view[0].hunks().isEmpty());
+            view[0].setHunkAction("回滚此块", got::add);
+            assertEquals(java.util.Arrays.asList("-2,1 +2,1", "-6,0 +6,2", "-9,1 +11,0"),
+                    java.util.Arrays.asList(String.valueOf(view[0].hunks().get(0)), String.valueOf(view[0].hunks().get(1)),
+                            String.valueOf(view[0].hunks().get(2))));
+        });
+        fx(() -> {
+            StackPane holder = new StackPane(view[0]);
+            holder.getStyleClass().addAll("minion-workbench", "theme-obsidian");
+            Scene scene = new Scene(holder, 700, 600);
+            scene.getStylesheets().addAll(com.minion.gui.theme.Theme.STYLESHEET, com.minion.gui.theme.Theme.WORKBENCH);
+            holder.applyCss();
+            holder.layout();
+            List<javafx.scene.control.Hyperlink> links = new ArrayList<javafx.scene.control.Hyperlink>();
+            for (javafx.scene.Node node : view[0].list().lookupAll(".diff-hunk-action"))
+                if (node instanceof javafx.scene.control.Hyperlink) links.add((javafx.scene.control.Hyperlink) node);
+            assertEquals("5 行变更行、3 个块：链接只挂在每块的第一行", 3, links.size());
+            List<String> rows = new ArrayList<String>();
+            for (javafx.scene.control.Hyperlink link : links) {
+                assertEquals("回滚此块", link.getText());
+                rows.add(codeTextOf(link.getParent()));
+                link.fire();
+            }
+            java.util.Collections.sort(rows);
+            assertEquals("链接所在的行：被改的那行、新增的第一行、被删的那行", java.util.Arrays.asList("l2", "l9", "new a"), rows);
+            assertEquals(3, got.size());
+            assertEquals(String.valueOf(view[0].hunks()), String.valueOf(got));
+        });
+    }
+
+    /** 这一行里的代码文字（行号与标记不算）：把对照文字节点拼起来 */
+    private static String codeTextOf(javafx.scene.Node row) {
+        StringBuilder out = new StringBuilder();
+        for (javafx.scene.Node part : ((javafx.scene.Parent) row).getChildrenUnmodifiable())
+            if (part.getStyleClass().contains("diff-text"))
+                for (javafx.scene.Node text : ((javafx.scene.Parent) part).getChildrenUnmodifiable())
+                    if (text instanceof javafx.scene.text.Text) out.append(((javafx.scene.text.Text) text).getText());
+        return out.toString();
+    }
+
+    @Test public void aHunkCutByTheRowLimitGetsNoAction() throws Exception {
+        fx(() -> {
+            StringBuilder before = new StringBuilder(), after = new StringBuilder();
+            for (int i = 0; i < 4000; i++) { before.append("old").append(i).append('\n'); after.append("new").append(i).append('\n'); }
+            UnifiedDiffView view = new UnifiedDiffView(before.toString(), after.toString());
+            final List<LineDiff.Hunk> got = new ArrayList<LineDiff.Hunk>();
+            view.setHunkAction("回滚此块", got::add);
+            assertTrue("对照只列了前 3000 行，那段只是块的一部分：不给操作", view.hunks().isEmpty());
+            assertEquals("-1,4000 +1,4000", LineDiff.of(before.toString(), after.toString()).hunks.get(0).toString());
+        });
+    }
+
+    @Test public void plainTextCopiesSignsNumbersAndContent() throws Exception {
+        final UnifiedDiffView[] view = new UnifiedDiffView[1];
+        fx(() -> {
+            view[0] = new UnifiedDiffView(TEN, TEN_CHANGED);
+            view[0].expandButton().fire();
+            assertTrue(view[0].toPlainText(), view[0].toPlainText().startsWith("  1\t1\tl1\n- 2\t\tl2\n+ \t2\tL2\n  3\t3\tl3\n"));
+            StringBuilder twenty = new StringBuilder(), twentyOne = new StringBuilder();
+            for (int i = 1; i <= 20; i++) { twenty.append("l").append(i).append('\n'); twentyOne.append("l").append(i).append('\n'); }
+            view[0] = new UnifiedDiffView(twenty.toString(), twentyOne + "extra\n");
+            assertTrue(view[0].toPlainText(), view[0].toPlainText().contains("… 省略 17 行未改动 …\n"));
+            assertTrue(view[0].toPlainText(), view[0].toPlainText().endsWith("  20\t20\tl20\n+ \t21\textra\n"));
+        });
+    }
 }

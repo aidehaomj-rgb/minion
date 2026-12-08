@@ -148,4 +148,109 @@ public class BlockNodeFactoryTest {
                     .getFont().getSize() >= 16);
         });
     }
+
+    // ==================== W14：代码卡的行号栏 ====================
+
+    private static javafx.scene.control.Button headerButton(Node card, String text) {
+        Node header = ((javafx.scene.layout.VBox) card).getChildren().get(0);
+        for (Node child : ((Parent) header).getChildrenUnmodifiable())
+            if (child instanceof javafx.scene.control.Button && text.equals(((javafx.scene.control.Button) child).getText()))
+                return (javafx.scene.control.Button) child;
+        return null;
+    }
+
+    private static void collect(Node node, List<String> classes, StringBuilder text) {
+        if (node instanceof javafx.scene.text.Text) {
+            text.append(((javafx.scene.text.Text) node).getText());
+            for (String style : node.getStyleClass()) if (style.startsWith("md-token-")) classes.add(style);
+        } else if (node instanceof Parent)
+            for (Node child : ((Parent) node).getChildrenUnmodifiable()) collect(child, classes, text);
+    }
+
+    private static List<String> tokenKinds(Node body) {
+        List<String> classes = new ArrayList<String>();
+        collect(body, classes, new StringBuilder());
+        List<String> kinds = new ArrayList<String>(new java.util.TreeSet<String>(classes));
+        return kinds;
+    }
+
+    /** 行号栏正文里每一行的代码文字；空行用一个空格占位 */
+    private static List<String> numberedLines(Node body) {
+        List<String> lines = new ArrayList<String>();
+        for (Node row : ((Parent) body).getChildrenUnmodifiable()) {
+            StringBuilder text = new StringBuilder();
+            collect(((Parent) row).getChildrenUnmodifiable().get(1), new ArrayList<String>(), text);
+            lines.add(text.toString());
+        }
+        return lines;
+    }
+
+    private static List<String> numbers(Node body) {
+        List<String> out = new ArrayList<String>();
+        for (Node row : ((Parent) body).getChildrenUnmodifiable())
+            out.add(((javafx.scene.control.Label) ((Parent) row).getChildrenUnmodifiable().get(0)).getText());
+        return out;
+    }
+
+    @Test public void codeCardsOfferAnOptionalLineNumberGutter() throws Exception {
+        onFx(() -> {
+            BlockNodeFactory.wantLineNumbers(BlockNodeFactory.LINE_NUMBERS_BY_DEFAULT);
+            try {
+                String code = "int x = 1;\n\n/* 多行\n   注释 */\nreturn x; // 末尾\n";
+                MarkdownRenderer.Block block = MarkdownRenderer.parse("```java\n" + code + "```").get(0);
+                Node card = BlockNodeFactory.create(block);
+                javafx.scene.layout.VBox box = (javafx.scene.layout.VBox) card;
+                assertFalse("行号栏是可选项：默认不带（开发说明 W14）", BlockNodeFactory.LINE_NUMBERS_BY_DEFAULT);
+                assertEquals("卡片还是头 + 正文两部分", 2, box.getChildren().size());
+                Node plainBody = box.getChildren().get(1);
+                assertTrue("默认不带行号：还是整块正文", plainBody instanceof TextFlow);
+                List<String> expected = new ArrayList<String>();
+                for (String line : com.minion.core.diff.LineDiff.lines(block.text)) expected.add(line.isEmpty() ? " " : line);
+                assertEquals(5, expected.size());
+
+                javafx.scene.control.Button toggle = headerButton(card, "行号");
+                assertNotNull("头部有「行号」开关", toggle);
+                assertNotNull("复制按钮还在", headerButton(card, "复制"));
+                assertFalse(toggle.isDisable());
+                toggle.fire();
+                assertEquals("隐藏行号", toggle.getText());
+                Node numbered = box.getChildren().get(1);
+                assertTrue("点了「行号」：正文变成一行一个容器", numbered instanceof javafx.scene.layout.VBox);
+                assertTrue(numbered.getStyleClass().containsAll(java.util.Arrays.asList("code-block", "md-code-body")));
+                assertEquals("1 到 5", java.util.Arrays.asList("1", "2", "3", "4", "5"), numbers(numbered));
+                assertEquals("行号与代码一行对一行（跨行注释、空行都对得上）", expected, numberedLines(numbered));
+                assertEquals("带行号时高亮不掉：token 种类与整块正文一致", tokenKinds(plainBody), tokenKinds(numbered));
+                assertTrue("选择记住了：之后新建的卡也带行号", BlockNodeFactory.lineNumbersWanted());
+
+                Node next = BlockNodeFactory.create(MarkdownRenderer.parse("```\na\nb\n```").get(0));
+                assertTrue(((javafx.scene.layout.VBox) next).getChildren().get(1) instanceof javafx.scene.layout.VBox);
+                headerButton(card, "隐藏行号").fire();
+                assertEquals("行号", toggle.getText());
+                assertTrue("再点一下回到整块正文", box.getChildren().get(1) instanceof TextFlow);
+                assertFalse(BlockNodeFactory.lineNumbersWanted());
+            } finally { BlockNodeFactory.wantLineNumbers(BlockNodeFactory.LINE_NUMBERS_BY_DEFAULT); }
+        });
+    }
+
+    @Test public void cardsWithTooManyLinesKeepThePlainBodyAndSayWhy() throws Exception {
+        onFx(() -> {
+            BlockNodeFactory.wantLineNumbers(BlockNodeFactory.LINE_NUMBERS_BY_DEFAULT);
+            try {
+                StringBuilder fence = new StringBuilder("```\n");
+                for (int i = 0; i <= BlockNodeFactory.MAX_NUMBERED_LINES; i++) fence.append("line ").append(i).append('\n');
+                fence.append("```");
+                Node card = BlockNodeFactory.create(MarkdownRenderer.parse(fence.toString()).get(0));
+                javafx.scene.control.Button toggle = headerButton(card, "行号");
+                assertNotNull(toggle);
+                assertTrue("行数太多的卡排不了行号（一行一个容器太慢）", toggle.isDisable());
+                assertFalse(((javafx.scene.layout.VBox) card).getChildren().get(1) instanceof javafx.scene.layout.VBox);
+                BlockNodeFactory.wantLineNumbers(true);
+                Node again = BlockNodeFactory.create(MarkdownRenderer.parse(fence.toString()).get(0));
+                assertFalse("即使选了带行号，太多行的卡也保持整块正文",
+                        ((javafx.scene.layout.VBox) again).getChildren().get(1) instanceof javafx.scene.layout.VBox);
+                Node small = BlockNodeFactory.create(MarkdownRenderer.parse("```\na\n```").get(0));
+                assertEquals(java.util.Collections.singletonList("1"), numbers(((javafx.scene.layout.VBox) small).getChildren().get(1)));
+            } finally { BlockNodeFactory.wantLineNumbers(BlockNodeFactory.LINE_NUMBERS_BY_DEFAULT); }
+        });
+    }
 }

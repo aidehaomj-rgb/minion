@@ -1350,6 +1350,9 @@
 .minion-workbench .md-code-copy:hover .icon-copy { -fx-fill: -wb-accent; }
 .minion-workbench .md-code-copy.copied { -fx-text-fill: -wb-success; }
 .minion-workbench .md-code-copy.copied .icon-copy { -fx-fill: -wb-success; }
+.minion-workbench .md-code-line-no { -fx-text-fill: -wb-muted; -fx-font-size: 13px; -fx-font-family: "Consolas", monospace; -fx-padding: 0 10 0 0; -fx-alignment: center-right; }
+.minion-workbench .md-code-row { -fx-padding: 0; }
+.minion-workbench .md-code-line { -fx-background-color: transparent; }
 .minion-workbench .md-code-body {
     -fx-background-color: transparent;
     -fx-border-color: transparent;
@@ -2051,6 +2054,9 @@
 .minion-workbench .diff-text .diff-change-del { -fx-fill: -wb-danger; -fx-font-weight: bold; }
 .minion-workbench .diff-text .diff-change-ins { -fx-fill: -wb-success; -fx-font-weight: bold; }
 .minion-workbench .diff-skip { -fx-text-fill: -wb-muted; -fx-font-size: 12px; -fx-padding: 2 0 2 0; }
+/* 变更块上的块级操作链接（W14）：小字、靠右，悬停才明显 */
+.minion-workbench .diff-hunk-action { -fx-text-fill: -wb-accent; -fx-font-size: 11px; -fx-padding: 0 4 0 4; -fx-border-color: transparent; -fx-border-width: 0; }
+.minion-workbench .diff-hunk-action:hover { -fx-text-fill: -wb-ink; -fx-underline: true; }
 .minion-workbench .diff-dialog-title { -fx-text-fill: -wb-ink; -fx-font-size: 16px; -fx-font-weight: bold; }
 .minion-workbench .diff-dialog-names { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; }
 .minion-workbench .diff-dialog-note { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }

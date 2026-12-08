@@ -1,26 +1,53 @@
 package com.minion.gui;
 
+import com.minion.core.diff.HunkRevert;
+import com.minion.core.diff.LineDiff;
+import com.minion.core.tools.AtomicFiles;
+import com.minion.core.tools.TextFiles;
 import com.minion.core.tools.dev.GitCommand;
+import com.minion.gui.artifact.UnifiedDiffView;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.theme.Theme;
 import javafx.application.Platform;
+import javafx.beans.binding.Bindings;
+import javafx.beans.property.ObjectProperty;
+import javafx.beans.property.SimpleObjectProperty;
 import javafx.collections.FXCollections;
+import javafx.collections.ObservableList;
+import javafx.collections.transformation.FilteredList;
 import javafx.geometry.Pos;
 import javafx.scene.control.*;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.*;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 
-/** Read-only Git changes and diff reviewer for the right workspace. */
+/** Git changes and diff reviewer for the right workspace（W14：彩色分块对照、文件筛选、整文件与块级回滚）。 */
 final class WorkspaceChangesPane extends BorderPane {
-    private final ListView<Change> files=new ListView<Change>();
-    private final TextArea diff=new TextArea();
-    private final Label status=new Label();
+    /** 一次对照最多读这么多字节：再大的文件不做逐行对照（只提示） */
+    static final int MAX_DIFF_BYTES = 2 * 1024 * 1024;
+    /** 文件列表的分类筛选，第一项是“全部” */
+    static final List<String> GROUPS = Arrays.asList("全部", "未暂存改动", "已暂存", "未跟踪", "删除或重命名");
+
+    private final ObservableList<Change> all = FXCollections.observableArrayList();
+    private final FilteredList<Change> filtered = new FilteredList<Change>(all, change -> true);
+    private final ListView<Change> files = new ListView<Change>(filtered);
+    private final StackPane diffHost = new StackPane();
+    private final Label placeholder = new Label();
+    private final ObjectProperty<UnifiedDiffView> diffView = new SimpleObjectProperty<UnifiedDiffView>();
+    private final TextField filter = new TextField();
+    private final ComboBox<String> group = new ComboBox<String>();
+    private final Label status = new Label();
     private final java.util.function.Consumer<Path> open;
     private SessionHandle handle;
+    /** 当前对照的那个文件，以及对照时看到的两个字节串（块回滚动手前要核对它们没变） */
+    private Change shown;
+    private volatile byte[] workingSeen, headSeen;
     private volatile long viewGeneration;
     /** 差异读取单独计数：与列表刷新共用一个代次时，用户在刷新途中点另一行会让那次刷新的结果被丢弃，状态栏停在“正在读取…” */
     private volatile long diffGeneration;
@@ -29,44 +56,58 @@ final class WorkspaceChangesPane extends BorderPane {
     WorkspaceChangesPane(java.util.function.Consumer<Path> open){
         this.open=open;
         getStyleClass().add("workspace-changes");
-        Button refresh=new Button("刷新");refresh.setOnAction(e->refresh());
+        Button refresh=new Button("刷新");refresh.setOnAction(e->refresh(null));
         Button openFile=new Button("打开文件");
         openFile.disableProperty().bind(files.getSelectionModel().selectedItemProperty().isNull());
-        openFile.setOnAction(e->{Change c=files.getSelectionModel().getSelectedItem();if(c!=null)open.accept(c.path);});
+        openFile.setOnAction(e->{Change c=selected();if(c!=null)open.accept(c.path);});
         Button restoreFile=new Button("还原所选");
         restoreFile.disableProperty().bind(files.getSelectionModel().selectedItemProperty().isNull());
         restoreFile.setOnAction(e->restoreSelected());
+        Button copyDiff=new Button("复制差异");
+        copyDiff.disableProperty().bind(Bindings.isNull(diffView));
+        copyDiff.setOnAction(e->copyDiff());
         status.getStyleClass().add("artifact-meta");
         Region spacer=new Region();HBox.setHgrow(spacer,Priority.ALWAYS);
-        HBox tools=new HBox(8,new Label("Git 变更"),status,spacer,refresh,openFile,restoreFile);
+        HBox tools=new HBox(8,new Label("Git 变更"),status,spacer,refresh,openFile,restoreFile,copyDiff);
         tools.setAlignment(Pos.CENTER_LEFT);setTop(tools);
+        filter.setPromptText("筛选文件…");
+        filter.textProperty().addListener((o,a,b)->refilter());
+        group.getItems().addAll(GROUPS);group.getSelectionModel().selectFirst();
+        group.valueProperty().addListener((o,a,b)->refilter());
         files.setCellFactory(v->new ListCell<Change>(){
             @Override protected void updateItem(Change item,boolean empty){
                 super.updateItem(item,empty);setText(empty||item==null?null:item.label());
             }
         });
         files.getSelectionModel().selectedItemProperty().addListener((o,a,b)->loadDiff(b));
-        diff.setEditable(false);diff.setWrapText(false);
-        SplitPane split=new SplitPane(files,diff);split.setDividerPositions(.32);
+        placeholder.getStyleClass().add("artifact-meta");placeholder.setWrapText(true);
+        diffHost.getChildren().add(placeholder);
+        SplitPane split=new SplitPane(files,diffHost);split.setDividerPositions(.32);
         setCenter(split);
-        setBottom(new Label("只读审查：可通过聊天中的本轮变更栏执行回退或保留。"));
+        Label hint=new Label("回滚都要先确认，动手前留底到 .minion/restore-backup：还原所选 = 整个文件回到最近一次提交；块上的「回滚此块」= 只撤销那一处。");
+        hint.setWrapText(true);hint.getStyleClass().add("artifact-meta");
+        setBottom(new VBox(6,filter,group,hint));
     }
 
     void setSession(SessionHandle handle){
         this.handle=handle;
         restoreGeneration++;
-        refresh();
+        refresh(null);
     }
 
-    void refresh(){
+    void refresh(){refresh(null);}
+
+    /** 重新读取文件列表。keep 非 null 时刷新后重新选回这个路径的文件（块回滚之后用） */
+    void refresh(Path keep){
         // 先换代次：清空界面时在途的读取结果也不能再落回来（切项目后把旧项目的文件列表显示出来）
         long ticket=++viewGeneration;diffGeneration++;
         SessionHandle current=handle;
         if(current==null||current.loop==null){
-            files.setItems(FXCollections.observableArrayList());diff.clear();status.setText("无活动会话");return;
+            all.clear();showDiff(null,null);
+            placeholder.setText("无活动会话");status.setText("无活动会话");return;
         }
         Path root=Paths.get(current.loop.workspace().workDir()).toAbsolutePath().normalize();
-        files.getItems().clear();diff.clear();status.setText("正在读取…");
+        all.clear();showDiff(null,null);status.setText("正在读取…");
         Thread worker=new Thread(()->{
             List<Change> rows=new ArrayList<Change>();String error="";boolean cut=false;
             try{
@@ -81,16 +122,45 @@ final class WorkspaceChangesPane extends BorderPane {
                 else {rows.addAll(parseStatus(result.bytes,repoRoot,root));cut=result.truncated;}
             }catch(Exception failed){error=failed.getMessage();}
             final String message=error==null?"":error;final List<Change> ready=rows;final boolean truncated=cut;
+            final Path keepPath=keep;
             Platform.runLater(()->{
                 if(ticket!=viewGeneration)return;
-                files.setItems(FXCollections.observableArrayList(ready));
+                all.setAll(ready);
                 // Git 输出被截断时列表不完整：要说出来，不能让用户以为只有这些变更
                 status.setText(!message.isEmpty()?"读取失败: "+message
                         :ready.size()+" 个文件"+(truncated?"（文件太多，列表不完整）":""));
-                if(!ready.isEmpty())files.getSelectionModel().selectFirst();else diff.clear();
+                Change again=null;
+                for(Change change:ready)if(keepPath!=null&&change.path.equals(keepPath))again=change;
+                // 块回滚之后重新选回同一个文件：选中会重新对照（文件已经变了，旧的那份对照不能留）
+                if(again!=null)files.getSelectionModel().select(again);
+                else if(!files.getItems().isEmpty())files.getSelectionModel().selectFirst();
+                else showDiff(null,null);
             });
         },"minion-workspace-git");
         worker.setDaemon(true);worker.start();
+    }
+
+    private Change selected(){return files.getSelectionModel().getSelectedItem();}
+
+    private void refilter(){
+        filtered.setPredicate(change->visible(change,filter.getText(),group.getValue()));
+        if(files.getItems().isEmpty())showDiff(null,null);
+    }
+
+    /** 文件列表的筛选：路径里含关键字（不分大小写），并且属于所选的那一类 */
+    static boolean visible(Change change,String query,String category){
+        if(change==null)return false;
+        if(query!=null&&!query.trim().isEmpty()){
+            String needle=query.trim().toLowerCase(Locale.ROOT);
+            if(!change.repoRelative.toLowerCase(Locale.ROOT).contains(needle))return false;
+        }
+        String chosen=category==null?GROUPS.get(0):category;
+        if(GROUPS.get(0).equals(chosen))return true;
+        if(GROUPS.get(1).equals(chosen))return change.unstaged();
+        if(GROUPS.get(2).equals(chosen))return change.staged();
+        if(GROUPS.get(3).equals(chosen))return change.untracked();
+        if(GROUPS.get(4).equals(chosen))return change.code.contains("D")||change.code.contains("R");
+        return true;
     }
 
     static List<Change> parseStatus(byte[] bytes,Path repoRoot,Path workRoot){
@@ -111,44 +181,118 @@ final class WorkspaceChangesPane extends BorderPane {
                 Path resolved=repoRoot.resolve(relative).normalize().toAbsolutePath();
                 Path lexicalWork=workRoot.toAbsolutePath().normalize();
                 if(!resolved.startsWith(lexicalWork))continue;
-                if(java.nio.file.Files.exists(resolved)){
+                if(Files.exists(resolved)){
                     try{
-                        String realRoot=lexicalWork.toRealPath().toString().toLowerCase(java.util.Locale.ROOT);
-                        String realFile=resolved.toRealPath().toString().toLowerCase(java.util.Locale.ROOT);
+                        String realRoot=lexicalWork.toRealPath().toString().toLowerCase(Locale.ROOT);
+                        String realFile=resolved.toRealPath().toString().toLowerCase(Locale.ROOT);
                         if(!realFile.equals(realRoot)&&!realFile.startsWith(realRoot+java.io.File.separator))continue;
                     }catch(java.io.IOException unresolvedLink){continue;}
                 }
                 String repoRelative=repoRoot.relativize(resolved).toString().replace('\\','/');
-                out.add(new Change(code.trim(),resolved,repoRelative));
+                out.add(new Change(code,code.trim(),resolved,repoRelative));
             }catch(RuntimeException invalid){ /* Git can report an unrepresentable path; skip one row, not the page. */ }
         }
         return out;
     }
 
+    // ==================== 差异视图 ====================
+
+    /** 一个文件的对照内容。note 为 null = 可以逐行对照；否则 note 就是给用户看的那句话（二进制 / 太大 / 读不了） */
+    static final class DiffContent{
+        final byte[] working,head;
+        final List<String> before,after;
+        final String note;
+        DiffContent(byte[] working,byte[] head,String note){
+            this.working=working;this.head=head;this.note=note;
+            before=head==null?Collections.<String>emptyList():LineDiff.lines(TextFiles.decode(head).text);
+            after=working==null||working.length==0?Collections.<String>emptyList():LineDiff.lines(TextFiles.decode(working).text);
+        }
+        boolean same(){return before.equals(after);}
+    }
+
+    /** 读一个文件的对照内容：现在的文件，与最近一次提交里的那一份（未跟踪的新文件没有后一方） */
+    static DiffContent readDiff(Change change,Path workDir){
+        try{
+            Path root=workDir.toAbsolutePath().normalize();
+            byte[] working=Files.isRegularFile(change.path)?Files.readAllBytes(change.path):new byte[0];
+            byte[] head=headBlob(repoRoot(root),change.repoRelative);
+            if(working.length>MAX_DIFF_BYTES||head!=null&&head.length>MAX_DIFF_BYTES)
+                return new DiffContent(working,head,"文件太大（超过 "+(MAX_DIFF_BYTES/1024/1024)+" MB），不做逐行对照");
+            if(binary(working)||binary(head))return new DiffContent(working,head,"二进制文件，不显示逐行差异");
+            return new DiffContent(working,head,null);
+        }catch(Exception failed){return new DiffContent(null,null,"无法读取差异: "+failed.getMessage());}
+    }
+
+    /** 开头一段里有 NUL 字节就当二进制（Git 的口径） */
+    static boolean binary(byte[] data){
+        if(data==null)return false;
+        for(int i=0;i<Math.min(data.length,8000);i++)if(data[i]==0)return true;
+        return false;
+    }
+
+    static Path repoRoot(Path root) throws Exception {
+        GitCommand.Result top=GitCommand.run(root,Arrays.asList("rev-parse","--show-toplevel"),5000,64*1024);
+        return top.exitCode==0?Paths.get(top.text().trim()).toAbsolutePath().normalize():root;
+    }
+
+    /** 最近一次提交里的那一份；提交里没有这个文件（未跟踪、只在暂存区新增）返回 null。
+     *  读取上限比对照上限多 1 个字节：被截断的那一份正好超出上限，按“太大”处理 */
+    static byte[] headBlob(Path repoRoot,String repoRelative) throws Exception {
+        GitCommand.Result result=GitCommand.run(repoRoot,
+                Arrays.asList("--literal-pathspecs","show","HEAD:"+repoRelative),5000,MAX_DIFF_BYTES+1);
+        return result.exitCode!=0?null:result.bytes;
+    }
+
     private void loadDiff(Change change){
-        if(change==null||handle==null||handle.loop==null){diff.clear();return;}
-        SessionHandle current=handle;long ticket=++diffGeneration;
-        Path root=Paths.get(current.loop.workspace().workDir()).toAbsolutePath().normalize();
+        long ticket=++diffGeneration;
+        if(change==null||handle==null||handle.loop==null){showDiff(null,null);return;}
+        SessionHandle current=handle;
+        Path root=Paths.get(current.loop.workspace().workDir());
         Thread worker=new Thread(()->{
-            String text="";
-            try{
-                GitCommand.Result top=GitCommand.run(root,Arrays.asList("rev-parse","--show-toplevel"),5000,64*1024);
-                Path repoRoot=top.exitCode==0?Paths.get(top.text().trim()).toAbsolutePath().normalize():root;
-                GitCommand.Result result=GitCommand.run(repoRoot,Arrays.asList(
-                        "-c","core.quotepath=false","diff","--no-ext-diff","--",change.repoRelative),
-                        5000,2*1024*1024);
-                text=result.text();
-                if(result.exitCode!=0)text=result.stderr;
-                if(text.trim().isEmpty())text="未暂存差异为空（新文件或已暂存改动）。";
-            }catch(Exception failed){text="无法读取差异: "+failed.getMessage();}
-            final String ready=text;
-            Platform.runLater(()->{if(ticket==diffGeneration)diff.setText(ready);});
+            final DiffContent ready=readDiff(change,root);
+            Platform.runLater(()->{if(ticket==diffGeneration)showDiff(change,ready);});
         },"minion-workspace-git-diff");
         worker.setDaemon(true);worker.start();
     }
 
+    /** 把对照画出来。content 为 null = 清空；note 非 null = 只显示那句话 */
+    private void showDiff(Change change,DiffContent content){
+        UnifiedDiffView view=diffView.get();
+        if(view!=null){diffHost.getChildren().remove(view);diffView.set(null);}
+        shown=null;workingSeen=null;headSeen=null;
+        if(content==null){placeholder.setText("");setPlaceholder(true);return;}
+        if(content.note!=null){placeholder.setText(content.note);setPlaceholder(true);return;}
+        if(content.same()){placeholder.setText("与最近一次提交相比没有文本差异（改动只在暂存区，或只是换行符 / 权限变了）。");setPlaceholder(true);return;}
+        shown=change;workingSeen=content.working;headSeen=content.head;
+        UnifiedDiffView fresh=new UnifiedDiffView(content.before,content.after);
+        fresh.fillHeight();
+        // 块级回滚只给“提交里有、工作区里也有、不是未跟踪”的文件：其余情况整文件还原就够了
+        if(content.head!=null&&Files.isRegularFile(change.path)&&!change.code.contains("?"))
+            fresh.setHunkAction("回滚此块",hunk->revertHunk(change,hunk));
+        diffView.set(fresh);
+        setPlaceholder(false);
+        diffHost.getChildren().add(fresh);
+    }
+
+    private void setPlaceholder(boolean on){
+        placeholder.setVisible(on);placeholder.setManaged(on);
+    }
+
+    private void copyDiff(){
+        UnifiedDiffView view=diffView.get();
+        if(view==null||shown==null)return;
+        try{
+            ClipboardContent content=new ClipboardContent();
+            content.putString("对比 "+shown.repoRelative+"（最近一次提交 → 现在）\n"+view.toPlainText());
+            Clipboard.getSystemClipboard().setContent(content);
+            status.setText("差异已复制到剪贴板");
+        }catch(Exception failed){status.setText("复制失败");}
+    }
+
+    // ==================== 回滚 ====================
+
     private void restoreSelected(){
-        Change change=files.getSelectionModel().getSelectedItem();
+        Change change=selected();
         SessionHandle current=handle;
         if(change==null||current==null||current.loop==null)return;
         if(change.code.contains("?")){
@@ -172,10 +316,9 @@ final class WorkspaceChangesPane extends BorderPane {
             Platform.runLater(()->{
                 if(handle!=current||ticket!=restoreGeneration)return;
                 if(ready.startsWith("已还原 ")){
-                    files.getItems().remove(change);
-                    if(files.getItems().isEmpty())diff.clear();
-                    else if(files.getSelectionModel().getSelectedItem()==null)
-                        files.getSelectionModel().selectFirst();
+                    all.remove(change);
+                    if(files.getItems().isEmpty())showDiff(null,null);
+                    else if(selected()==null)files.getSelectionModel().selectFirst();
                 }
                 status.setText(ready);
             });
@@ -183,13 +326,60 @@ final class WorkspaceChangesPane extends BorderPane {
         worker.setDaemon(true);worker.start();
     }
 
+    /** 块级回滚：先确认，再把选中的那一处换回去，然后重新对照并刷新列表（文件可能与提交一致了，条目要消失） */
+    private void revertHunk(Change change,LineDiff.Hunk hunk){
+        SessionHandle current=handle;
+        if(current==null||current.loop==null)return;
+        Alert confirm=new Alert(Alert.AlertType.CONFIRMATION,
+                "回滚 "+change.repoRelative+" 的一处改动？\n"
+                + "只撤销选中的这一块："+hunk.newCount+" 行新内容换回原来的 "+hunk.oldCount+" 行，文件里其它改动保留。\n"
+                + "回滚前会把当前文件留一份底到 .minion/restore-backup，需要时可以手动找回。",
+                ButtonType.CANCEL,ButtonType.OK);
+        confirm.setHeaderText("回滚这一块");Theme.style(confirm);
+        try{if(getScene()!=null&&getScene().getWindow()!=null)confirm.initOwner(getScene().getWindow());}catch(Exception ignored){ }
+        if(confirm.showAndWait().orElse(ButtonType.CANCEL)!=ButtonType.OK)return;
+        long ticket=++restoreGeneration;
+        status.setText("正在回滚 "+change.relative+" 的一处改动…");
+        Path workDir=Paths.get(current.loop.workspace().workDir());
+        final byte[] working=workingSeen,head=headSeen;
+        Thread worker=new Thread(()->{
+            final String ready=revertHunk(change,workDir,hunk,working,head);
+            Platform.runLater(()->{
+                if(handle!=current||ticket!=restoreGeneration)return;
+                status.setText(ready);
+                if(ready.startsWith("已回滚 "))refresh(change.path);
+            });
+        },"minion-workspace-git-hunk");
+        worker.setDaemon(true);worker.start();
+    }
+
+    /** 把一个变更块反过来套用（块级回滚，W14）。对照时看到的两个字节串要原样传进来：动手前再读一遍，对不上就不动
+     *  （文件在对照之后变过）。不碰界面，可脱离窗口用真实 Git 仓库测试。返回给状态栏的文案，以“已回滚 ”开头表示成功。 */
+    static String revertHunk(Change change,Path workDir,LineDiff.Hunk hunk,byte[] workingSeen,byte[] headSeen){
+        try{
+            if(workingSeen==null||headSeen==null||hunk==null)return "没有可回滚的对照（文件在对照之后变过？请刷新后重试）";
+            Path root=workDir.toAbsolutePath().normalize();
+            byte[] workingNow=Files.readAllBytes(change.path);
+            byte[] headNow=headBlob(repoRoot(root),change.repoRelative);
+            if(!Arrays.equals(workingNow,workingSeen)||!Arrays.equals(headNow,headSeen))
+                return "文件在对照之后变过，没有回滚；请刷新后重试";
+            byte[] target=HunkRevert.revert(workingNow,headNow,hunk);
+            Path backup=backupBeforeRestore(change,root);
+            if(!Arrays.equals(Files.readAllBytes(change.path),workingNow))
+                return "文件在回滚时又被改动，没有写入；请刷新后重试";
+            AtomicFiles.writeBytes(change.path,target);
+            return "已回滚 "+change.relative+" 的一处改动（"+hunk.newCount+" 行换回 "+hunk.oldCount+" 行"
+                    +(backup!=null?"；回滚前的文件已留底到 "+backup:"；原文件未能留底")+"）";
+        }catch(IllegalArgumentException mismatch){return mismatch.getMessage();}
+        catch(Exception failed){return "回滚失败: "+failed.getMessage();}
+    }
+
     /** 还原一个文件到最近一次提交的版本：先留底，再检出。不碰界面，可脱离窗口用真实 Git 仓库测试。
      *  返回给状态栏的文案，以“已还原 ”开头表示成功。 */
     static String restoreFile(Change change,Path workDir){
         try{
             Path root=workDir.toAbsolutePath().normalize();
-            GitCommand.Result top=GitCommand.run(root,Arrays.asList("rev-parse","--show-toplevel"),5000,64*1024);
-            Path repoRoot=top.exitCode==0?Paths.get(top.text().trim()).toAbsolutePath().normalize():root;
+            Path repoRoot=repoRoot(root);
             Path backup=backupBeforeRestore(change,root);
             GitCommand.Result result=GitCommand.run(repoRoot,restoreCommand(change.repoRelative),5000,1024*1024);
             if(result.exitCode!=0)
@@ -210,19 +400,26 @@ final class WorkspaceChangesPane extends BorderPane {
      *  文件已不存在（工作区里被删除）时没有东西可留；留不了底不阻止还原。 */
     static Path backupBeforeRestore(Change change,Path workDir){
         try{
-            if(change.path==null||!java.nio.file.Files.isRegularFile(change.path))return null;
+            if(change.path==null||!Files.isRegularFile(change.path))return null;
             Path dir=workDir.resolve(".minion").resolve("restore-backup");
-            java.nio.file.Files.createDirectories(dir);
-            return java.nio.file.Files.copy(change.path,dir.resolve(System.currentTimeMillis()+"-"+change.relative));
+            Files.createDirectories(dir);
+            return Files.copy(change.path,dir.resolve(System.currentTimeMillis()+"-"+change.relative));
         }catch(Exception failed){return null;}
     }
 
     static final class Change{
         final String code,relative,repoRelative;final Path path;
-        Change(String code,Path path,String repoRelative){
+        /** 原样的两字符状态码（第一列 = 暂存区，第二列 = 工作区）；旧调用方给的可能是去过空格的，那就分不出暂存与未暂存 */
+        final String raw;
+        Change(String code,Path path,String repoRelative){this(code,code,path,repoRelative);}
+        Change(String raw,String code,Path path,String repoRelative){
+            this.raw=raw==null?"":raw;
             this.code=code;this.path=path;this.repoRelative=repoRelative;
             this.relative=path.getFileName().toString();
         }
         String label(){return (code.isEmpty()?"M":code)+"  "+repoRelative;}
+        boolean staged(){return !raw.isEmpty()&&!Character.isWhitespace(raw.charAt(0))&&raw.charAt(0)!='?';}
+        boolean unstaged(){return raw.length()>1&&!Character.isWhitespace(raw.charAt(1));}
+        boolean untracked(){return raw.startsWith("??");}
     }
 }

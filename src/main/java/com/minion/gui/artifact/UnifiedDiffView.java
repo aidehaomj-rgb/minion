@@ -6,6 +6,7 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.ContentDisplay;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
@@ -38,6 +39,14 @@ public final class UnifiedDiffView extends VBox {
     private final Label note = new Label();
     private final Button expand = new Button("展开未改动行");
     private boolean expanded;
+
+    /** 块级操作（W14）：设了之后每个变更块的第一行末尾带一个小链接，点一下把这个块交给调用方 */
+    private String hunkLabel;
+    private java.util.function.Consumer<LineDiff.Hunk> hunkAction;
+    /** 哪些对照行是一个变更块的开头、对应哪个块。对照行每次渲染都重新建，按对象身份认 */
+    private final java.util.Map<LineDiff.Row, LineDiff.Hunk> hunkHeads = new java.util.IdentityHashMap<LineDiff.Row, LineDiff.Hunk>();
+    /** 撑满可用高度（右侧栏那种整块区域用）；不设时按 visibleRows 定高 */
+    private boolean fillHeight;
 
     public UnifiedDiffView(String oldText, String newText) {
         this(oldText, newText, VISIBLE_ROWS);
@@ -88,6 +97,44 @@ public final class UnifiedDiffView extends VBox {
     Button expandButton() { return expand; }
     ListView<LineDiff.Row> list() { return list; }
 
+    /** 每个变更块上挂一个操作（W14）：label 显示在块的第一行末尾，点一下把这个块交给 action。
+     *  只给完整列出来的块——被行数上限截断的那段看到的只是一部分，不给操作 */
+    public void setHunkAction(String label, java.util.function.Consumer<LineDiff.Hunk> action) {
+        this.hunkLabel = label;
+        this.hunkAction = action;
+        render();
+    }
+
+    /** 列表撑满可用高度（整块区域里用）；之后行数再多也不改自己的高度 */
+    public void fillHeight() {
+        fillHeight = true;
+        VBox.setVgrow(list, Priority.ALWAYS);
+        list.setMaxHeight(Double.MAX_VALUE);
+        render();
+    }
+
+    /** 界面上挂着操作的变更块，按出现顺序；没设操作时是空的 */
+    public java.util.List<LineDiff.Hunk> hunks() {
+        java.util.List<LineDiff.Hunk> out = new java.util.ArrayList<LineDiff.Hunk>();
+        if (hunkAction == null) return out;
+        for (LineDiff.Row row : list.getItems()) if (hunkHeads.containsKey(row)) out.add(hunkHeads.get(row));
+        return out;
+    }
+
+    /** 列出来的对照行的纯文本（复制用）：标记、旧 / 新行号、内容 */
+    public String toPlainText() {
+        StringBuilder out = new StringBuilder();
+        for (LineDiff.Row row : list.getItems()) {
+            if (row.sign == '.') { out.append("… 省略 ").append(row.skipped).append(" 行未改动 …\n"); continue; }
+            out.append(row.sign).append(' ');
+            if (row.oldNumber > 0) out.append(row.oldNumber);
+            out.append('\t');
+            if (row.newNumber > 0) out.append(row.newNumber);
+            out.append('\t').append(row.text).append('\n');
+        }
+        return out.toString();
+    }
+
     private LineDiff.Result last;
     /** 上一次折叠渲染里有没有折叠行（有的话才需要“展开”按钮） */
     private boolean collapsible;
@@ -105,15 +152,40 @@ public final class UnifiedDiffView extends VBox {
         note.setManaged(last.truncated);
         expand.setVisible(collapsible);
         expand.setManaged(collapsible);
-        int rows = Math.max(1, Math.min(visibleRows, last.rows.size()));
-        list.setPrefHeight(rows * ROW_HEIGHT);
+        if (fillHeight) list.setPrefHeight(Region.USE_COMPUTED_SIZE);
+        else list.setPrefHeight(Math.max(1, Math.min(visibleRows, last.rows.size())) * ROW_HEIGHT);
+        indexHunkHeads();
         // 渲染后再回到顶部：重新填充后列表会保留原来的滚动位置
         if (Platform.isFxApplicationThread()) list.scrollTo(0);
     }
 
-    private static final class RowCell extends ListCell<LineDiff.Row> {
+    /** 对照行里第 n 段连着的变更行对应第 n 个块；行数对得上的才算完整列出来 */
+    private void indexHunkHeads() {
+        hunkHeads.clear();
+        int run = 0, length = 0;
+        LineDiff.Row head = null;
+        for (int i = 0; i <= last.rows.size(); i++) {
+            LineDiff.Row row = i < last.rows.size() ? last.rows.get(i) : null;
+            if (row != null && row.changed()) {
+                if (length == 0) head = row;
+                length++;
+                continue;
+            }
+            if (length == 0) continue;
+            if (run < last.hunks.size()) {
+                LineDiff.Hunk hunk = last.hunks.get(run);
+                if (hunk.oldCount + hunk.newCount == length) hunkHeads.put(head, hunk);
+            }
+            run++;
+            length = 0;
+        }
+    }
+
+    /** 块级操作的链接：点一下把这一行开头的那个块交出去。内部类：要用到外层的块索引与回调 */
+    private final class RowCell extends ListCell<LineDiff.Row> {
         private final Label oldNo = new Label(), newNo = new Label(), mark = new Label();
         private final TextFlow text = new TextFlow();
+        private final Hyperlink undo = new Hyperlink();
         private final HBox box = new HBox(oldNo, newNo, mark, text);
         private final Label skip = new Label();
 
@@ -122,6 +194,13 @@ public final class UnifiedDiffView extends VBox {
             newNo.getStyleClass().add("diff-no");
             mark.getStyleClass().add("diff-mark");
             text.getStyleClass().add("diff-text");
+            HBox.setHgrow(text, Priority.ALWAYS);
+            undo.getStyleClass().add("diff-hunk-action");
+            undo.setPadding(Insets.EMPTY);
+            undo.setFocusTraversable(false);
+            undo.setOnAction(event -> {
+                if (hunkAction != null) hunkAction.accept((LineDiff.Hunk) undo.getUserData());
+            });
             oldNo.setMinWidth(36);
             oldNo.setAlignment(Pos.CENTER_RIGHT);
             newNo.setMinWidth(36);
@@ -155,13 +234,25 @@ public final class UnifiedDiffView extends VBox {
             newNo.setText(row.newNumber > 0 ? String.valueOf(row.newNumber) : "");
             mark.setText(row.sign == '-' ? "-" : row.sign == '+' ? "+" : " ");
             text.getChildren().setAll(parts(row));
+            LineDiff.Hunk hunk = hunkOf(row);
+            if (hunk == null) box.getChildren().setAll(oldNo, newNo, mark, text);
+            else {
+                undo.setText(hunkLabel);
+                undo.setUserData(hunk);
+                box.getChildren().setAll(oldNo, newNo, mark, text, undo);
+            }
             setGraphic(box);
             if (row.sign == '-') getStyleClass().add("diff-row-del");
             else if (row.sign == '+') getStyleClass().add("diff-row-ins");
         }
 
+        /** 这一行是不是一个挂着操作的变更块的开头；是就返回那个块 */
+        private LineDiff.Hunk hunkOf(LineDiff.Row row) {
+            return hunkAction == null ? null : hunkHeads.get(row);
+        }
+
         /** 行内三段：公共前缀、变化部分、公共后缀；超长行截断 */
-        private static Text[] parts(LineDiff.Row row) {
+        private Text[] parts(LineDiff.Row row) {
             String line = row.text;
             boolean clipped = line.length() > MAX_LINE_CHARS;
             String shown = clipped ? line.substring(0, MAX_LINE_CHARS) : line;
@@ -174,7 +265,7 @@ public final class UnifiedDiffView extends VBox {
             return new Text[] {head, changed, tail};
         }
 
-        private static Text plain(String value) {
+        private Text plain(String value) {
             Text node = new Text(value);
             node.getStyleClass().add("diff-line");
             return node;

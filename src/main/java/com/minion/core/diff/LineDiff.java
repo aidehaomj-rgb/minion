@@ -6,6 +6,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -60,15 +61,41 @@ public final class LineDiff {
         public final int removed;
         /** 对照行数超出了上限、被截断 */
         public final boolean truncated;
+        /** 全部变更块，按出现顺序（W14，块级回滚用；不受折叠与截断影响） */
+        public final List<Hunk> hunks;
 
-        Result(List<Row> rows, int added, int removed, boolean truncated) {
+        Result(List<Row> rows, int added, int removed, boolean truncated, List<Hunk> hunks) {
             this.rows = rows;
             this.added = added;
             this.removed = removed;
             this.truncated = truncated;
+            this.hunks = Collections.unmodifiableList(new ArrayList<Hunk>(hunks));
         }
 
         public boolean identical() { return added == 0 && removed == 0; }
+    }
+
+    /** 对照里的一个变更块：两段未改动内容之间连着的一组删除 / 新增行（W14）。
+     *  位置都是 0 起的半开区间，可以直接当按行切开的数组的下标用。 */
+    public static final class Hunk {
+        /** 旧内容里被删掉的行 [oldStart, oldStart + oldCount)；只新增时 oldCount = 0，oldStart 是新行插在旧内容第几行之后 */
+        public final int oldStart, oldCount;
+        /** 新内容里新增的行 [newStart, newStart + newCount)；只删除时 newCount = 0 */
+        public final int newStart, newCount;
+
+        Hunk(int oldStart, int oldCount, int newStart, int newCount) {
+            this.oldStart = oldStart;
+            this.oldCount = oldCount;
+            this.newStart = newStart;
+            this.newCount = newCount;
+        }
+
+        public boolean insertionOnly() { return oldCount == 0; }
+        public boolean deletionOnly() { return newCount == 0; }
+
+        @Override public String toString() {
+            return "-" + (oldStart + 1) + "," + oldCount + " +" + (newStart + 1) + "," + newCount;
+        }
     }
 
     private static final int NONE = -1;
@@ -115,7 +142,23 @@ public final class LineDiff {
         collapse(rows(before, after, ops), Math.max(0, context), rows);
         boolean truncated = rows.size() > maxRows;
         if (truncated) rows = new ArrayList<Row>(rows.subList(0, Math.max(0, maxRows)));
-        return new Result(rows, added, removed, truncated);
+        return new Result(rows, added, removed, truncated, hunks(ops));
+    }
+
+    /** 对齐结果 → 变更块：两段未改动内容之间连着的删除 / 新增算一块（删除与新增交错的也算同一块，与对照行的分块一致） */
+    private static List<Hunk> hunks(int[] ops) {
+        List<Hunk> out = new ArrayList<Hunk>();
+        int oldIndex = 0, newIndex = 0, index = 0;
+        while (index < ops.length) {
+            if (ops[index] == 0) { oldIndex++; newIndex++; index++; continue; }
+            int oldStart = oldIndex, newStart = newIndex, oldCount = 0, newCount = 0;
+            while (index < ops.length && ops[index] != 0) {
+                if (ops[index] < 0) { oldCount++; oldIndex++; } else { newCount++; newIndex++; }
+                index++;
+            }
+            out.add(new Hunk(oldStart, oldCount, newStart, newCount));
+        }
+        return out;
     }
 
     /** 对齐：-1 删除旧行，0 未改动，+1 新增新行；按出现顺序排列（下标由调用方顺着数） */
