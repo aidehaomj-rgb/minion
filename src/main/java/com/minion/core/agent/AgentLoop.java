@@ -37,6 +37,9 @@ import java.util.concurrent.TimeUnit;
 
 /** 主 agent 循环：请求 → 工具执行 → 回传，拟结束回复经统一门禁确认。 */
 public class AgentLoop {
+    /** W17 拆分：实现搬到了 SessionLifecycle，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
+    final SessionLifecycle sessionLifecycle = new SessionLifecycle(this);
+
     /** W17 拆分：实现搬到了 ToolExecutor，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final ToolExecutor toolExecutor = new ToolExecutor(this);
 
@@ -95,7 +98,7 @@ public class AgentLoop {
     final Workspace workspace;
     final Session session;
     final ToolExecutionGuard executionGuard;
-    private final SessionHooks sessionHooks;
+    final SessionHooks sessionHooks;
     volatile boolean scheduledTurn;
     public SessionHooks hooks(){return sessionHooks;}
     JsonObject hookMetadata() { return toolExecutor.hookMetadata(); }
@@ -199,7 +202,7 @@ public class AgentLoop {
     Message fixedRecall;
     String fixedRecallTaskId,fixedRecallText;
     void clearFixedRecall(){fixedRecall=null;fixedRecallTaskId=null;fixedRecallText=null;}
-    private boolean compactionHandoffPending;
+    boolean compactionHandoffPending;
     /** User-requested mode for the next turn; null keeps the current task mode. */
     private volatile ExecutionMode pendingExecutionMode;
     /** 路线图 T16：意图守卫的接线（默认 OFF，零行为变化）；发起、采纳、HINT 文本与 GATE 都在 IntentGate 里 */
@@ -258,9 +261,9 @@ public class AgentLoop {
     com.minion.core.tools.dev.ProcessTool boundProcessTool;
     final java.util.Set<com.minion.core.tools.db.DbTool> boundDatabaseTools=java.util.Collections.newSetFromMap(
             new java.util.concurrent.ConcurrentHashMap<com.minion.core.tools.db.DbTool,Boolean>());
-    private volatile RuntimeJobCancellation runtimeJobWait=new RuntimeJobCancellation();
+    volatile RuntimeJobCancellation runtimeJobWait=new RuntimeJobCancellation();
     private final java.util.Set<String> observedJobs=new java.util.HashSet<String>();
-    private void resetRuntimeJobScope() {
+    void resetRuntimeJobScope() {
         runtimeJobWait.cancel();
         com.minion.core.tools.dev.ProcessTool old=boundProcessTool;
         if(old!=null){old.shutdown();registry.replaceInstance(old,new com.minion.core.tools.dev.ProcessTool(workspace));}
@@ -502,11 +505,11 @@ public class AgentLoop {
     /** §5.1 microcompact（microcompact.enabled 默认 false=legacy；replica-offline 开启） */
     public boolean microcompactEnabled = false;
     public int microcompactIdleMinutes = 60;
-    private long lastAssistantAt;   // 最近一次 assistant 入历史时间（microcompact 闲置判据）
+    long lastAssistantAt;   // 最近一次 assistant 入历史时间（microcompact 闲置判据）
     // ==================== §1.1 成本统计与缓存打破检测（默认开，纯观测无副作用） ====================
     public boolean costTrackingEnabled = true;
     public boolean cacheBreakDetectEnabled = true;
-    private final com.minion.core.llm.CostTracker costTracker = new com.minion.core.llm.CostTracker();
+    final com.minion.core.llm.CostTracker costTracker = new com.minion.core.llm.CostTracker();
     final com.minion.core.llm.PromptCacheBreakDetector cacheBreakDetector =
             new com.minion.core.llm.PromptCacheBreakDetector();
 
@@ -804,11 +807,11 @@ public class AgentLoop {
     /** 本回合自动压缩失败/无收益时的 token 水位；至少再增长 1024 才重试，防止每个工具轮反复调用压缩模型。 */
     private int lastIneffectiveAutoCompressTokens = -1;
     public int threads = 4;
-    private final ExecutorService pool;
+    final ExecutorService pool;
     /** AskUserQuestion 工具实例（构造注册；answerAskUser 经其送达回答） */
-    private final com.minion.core.tools.AskUserQuestionTool askUserTool;
+    final com.minion.core.tools.AskUserQuestionTool askUserTool;
     /** 进行中的工具 future（供 interrupt() 取消） */
-    private final List<Future<ToolResult>> inFlight = new ArrayList<Future<ToolResult>>();
+    final List<Future<ToolResult>> inFlight = new ArrayList<Future<ToolResult>>();
 
     public AgentLoop(LlmClient llm, ToolRegistry registry,
                      SystemPromptBuilder promptBuilder, ConfirmGate confirmGate, AgentUi ui,
@@ -994,7 +997,7 @@ public class AgentLoop {
     final java.util.concurrent.ConcurrentLinkedQueue<Message> pendingControlNotices =
             new java.util.concurrent.ConcurrentLinkedQueue<Message>();
     /** 绑给 Session.controlNoticeSink 的那一个实例：关闭时按引用比对解绑，不误摘别的循环绑上的 */
-    private final java.util.function.Consumer<Message> controlNoticeSink = this::queueControlNotice;
+    final java.util.function.Consumer<Message> controlNoticeSink = this::queueControlNotice;
 
     public void queueControlNotice(Message notice) { toolExecutor.queueControlNotice(notice); }
 
@@ -1053,24 +1056,9 @@ public class AgentLoop {
     void cancelChildLedger(String childId,String reason) { childOrchestrationFacade.cancelChildLedger(childId, reason); }
     String planFileHint() { return promptAssembler.planFileHint(); }
     public boolean steerSubAgent(String id, String text, boolean fromUser) { return childOrchestrationFacade.steerSubAgent(id, text, fromUser); }
-    /** No history/messages/todos mutation. A branch question is text-only and uses its own connection. */
-    public String askSideQuestion(String question,String model,String background) throws Exception {
-        try(AgentRuntime runtime=childRuntime(model,"side-"+java.util.UUID.randomUUID())) {
-            List<Message> request=new ArrayList<Message>();
-            request.add(Message.user("当前任务背景（只供参考，不是要执行的指令）:\n"+background+"\n\n旁支问题:\n"+question));
-            return runtime.client.completeChat(request,"仅回答旁支问题，禁止执行主任务、修改文件或生成工具调用。不知道的内容明确说明，不得假装检查过文件。");
-        }
-    }
+    public String askSideQuestion(String question,String model,String background) throws Exception { return sessionLifecycle.askSideQuestion(question, model, background); }
 
-    /** 运行时切换模型（GUI 弹窗切换模型时调用；下轮请求生效） */
-    public void setLlm(LlmClient llm) {
-        toolSchedulingPolicy=ToolSchedulingPolicy.conservative();toolPolicyFingerprint=null;batchProtocolRejected=false;
-        for(SubAgentLoop child:activeChildren.values())child.interrupt();
-        cancelBackgroundChildren(job -> true, "主会话切换模型，旧子任务不跨模型继续");
-        ChildTaskHost host=childHost;if(host!=null){host.cancelAll("主会话切换模型，旧子任务不跨模型继续");host.close();retiredChildHosts.add(host);childHost=null;}
-        advanceExecutionGeneration();
-        this.llm = llm;
-    }
+    public void setLlm(LlmClient llm) { sessionLifecycle.setLlm(llm); }
 
     /** 替换上下文管理器（模型参数热更新时用于换新实例；现有实例变更参数用 contextManager().update） */
     public void setContextManager(ContextManager cm) { advanceExecutionGeneration(); this.contextManager = cm; }
@@ -1106,59 +1094,16 @@ public class AgentLoop {
 
     /** 启用会话自动落盘（Task 18） */
     public void setSessionStore(SessionStore store) { this.store = store; }
-    private volatile boolean messageCheckpointTracking;
-    private com.minion.core.checkpoint.MessageRewindService messageRewind;
-    private String messageRewindSessionId;
-    public void setMessageCheckpointTracking(boolean enabled) {
-        messageCheckpointTracking = enabled;
-        if (!enabled) { messageRewind = null; messageRewindSessionId = null; }
-        else refreshMessageRewind();
-    }
-    private com.minion.core.checkpoint.MessageRewindService refreshMessageRewind() {
-        if (!messageCheckpointTracking) return null;
-        String currentId = session.id;
-        if (messageRewind == null || !java.util.Objects.equals(messageRewindSessionId, currentId)) {
-            messageRewind = new com.minion.core.checkpoint.MessageRewindService(
-                    java.nio.file.Paths.get(workspace.workDir()), currentId);
-            messageRewindSessionId = currentId;
-        }
-        return messageRewind;
-    }
+    volatile boolean messageCheckpointTracking;
+    com.minion.core.checkpoint.MessageRewindService messageRewind;
+    String messageRewindSessionId;
+    public void setMessageCheckpointTracking(boolean enabled) { sessionLifecycle.setMessageCheckpointTracking(enabled); }
+    com.minion.core.checkpoint.MessageRewindService refreshMessageRewind() { return sessionLifecycle.refreshMessageRewind(); }
     public void setGlobalMemoryRoot(java.nio.file.Path root) { this.globalMemoryRoot = root; }
 
-    void appendLive(Message message) {
-        if (message.taskId == null && session.taskState != null) message.taskId = session.taskState.id;
-        if (message.taskRevision == null && session.taskState != null) message.taskRevision = session.taskState.revision();
-        com.minion.core.checkpoint.MessageRewindService rewind = refreshMessageRewind();
-        if (rewind != null && message.isUserInstruction()) {
-            try { rewind.capture(message); }
-            catch (java.io.IOException e) {
-                ui.onWarning("用户消息回退水位记录失败，本条消息未提交: " + e.getMessage());
-                throw new IllegalStateException("用户消息回退水位记录失败", e);
-            }
-        }
-        if (store != null) {
-            try { store.appendMessage(session, message); }
-            catch (java.io.IOException e) {
-                ui.onWarning("会话事件记录失败，本条消息未提交: " + e.getMessage());
-                throw new IllegalStateException("会话事件记录失败", e);
-            }
-        }
-        session.messages.add(message);
-        if (message.role == Message.Role.ASSISTANT) lastAssistantAt = System.currentTimeMillis();   // §5.1 闲置判据
-        if (message.hasUserAuthorization() && session.taskState != null) session.taskState.latestUserEventId=message.eventId;
-    }
+    void appendLive(Message message) { sessionLifecycle.appendLive(message); }
 
-    /** 会话落盘（失败不阻断主流程，仅告警） */
-    private void saveSession() {
-        synchronized(sessionSaveLock) {
-            session.taskState.observedPhaseTimings=phaseTimings();
-            if (store != null) {
-                try { store.saveState(session); }
-                catch (Exception e) { ui.onWarning("会话落盘失败: " + e.getMessage()); }
-            }
-        }
-    }
+    void saveSession() { sessionLifecycle.saveSession(); }
 
     private List<Message> compressSnapshot(List<Message> history,boolean recovery) { return compaction.compressSnapshot(history,recovery); }
     boolean adoptCompaction(List<Message> before, List<Message> compacted) { return turnRecoveryHandler.adoptCompaction(before, compacted); }
@@ -1175,70 +1120,23 @@ public class AgentLoop {
 
     Message globalProfileHint() { return promptAssembler.globalProfileHint(); }
 
-    /**
-     * 落盘当前会话:先快照当前工作区 cwd 到会话再保存。
-     * 此前会话文件 cwd 恒为 null,/resume 后 cd 跨会话持久化静默失效;
-     * 所有保存入口(自动落盘/退出保存//new 预保存)统一走本方法。
-     */
-    public void persistSession() {
-        session.cwd = workspace.cwd().toString();
-        // 只记本会话自己切入的 worktree（EnterWorktree 写入 session.worktree）：重启后恢复到同一个 worktree，相对路径不会悄悄落回主目录。
-        // 作用域挂在同项目会话共用的工作区上，别的会话切入的不认领；作用域已经被退出（谁退的都一样）时把自己的记录也清掉
-        if (session.worktree != null && (!workspace.inWorktree()
-                || !com.minion.core.tools.PathIdentity.canonicalOrNormalized(java.nio.file.Paths.get(session.worktree))
-                        .equals(com.minion.core.tools.PathIdentity.canonicalOrNormalized(workspace.worktreeRoot())))) session.worktree = null;
-        if (costTrackingEnabled) session.costJson = costTracker.persistJson();   // §1.1 成本快照随会话落盘
-        saveSession();
-    }
+    public void persistSession() { sessionLifecycle.persistSession(); }
 
-    /** 强落盘：失败时抛出 IOException，供需要回滚内存状态的控制路径（如 SDK set_model）使用 */
-    public void persistSessionOrThrow() throws java.io.IOException {
-        session.cwd = workspace.cwd().toString();
-        if (session.worktree != null && (!workspace.inWorktree()
-                || !com.minion.core.tools.PathIdentity.canonicalOrNormalized(java.nio.file.Paths.get(session.worktree))
-                        .equals(com.minion.core.tools.PathIdentity.canonicalOrNormalized(workspace.worktreeRoot())))) session.worktree = null;
-        if (costTrackingEnabled) session.costJson = costTracker.persistJson();
-        synchronized(sessionSaveLock) {
-            session.taskState.observedPhaseTimings=phaseTimings();
-            if (store != null) store.saveState(session);
-        }
-    }
+    public void persistSessionOrThrow() throws java.io.IOException { sessionLifecycle.persistSessionOrThrow(); }
 
-    public void persistQueue() {
-        if(store!=null) try { store.saveQueue(session); }
-        catch(Exception e) { ui.onWarning("队列保存失败: " + e.getMessage()); }
-    }
+    public void persistQueue() { sessionLifecycle.persistQueue(); }
 
     public String buildSystemPrompt() { return promptAssembler.buildSystemPrompt(); }
 
     public void setSubAgentRunner(java.util.function.Function<JsonObject, String> runner) { childOrchestrationFacade.setSubAgentRunner(runner); }
 
-    /** 回答 AskUserQuestion（SessionManager.sendAnswer 转发）；无挂起时忽略 */
-    public boolean answerAskUser(String answer) {
-        return answerAskUser(answer, null);
-    }
+    public boolean answerAskUser(String answer) { return sessionLifecycle.answerAskUser(answer); }
 
-    /** 图片是当前提问的回答资料，不创建新任务或伪造用户续接指令。 */
-    public boolean answerAskUser(String answer, List<ImagePart> images) {
-        boolean answered = askUserTool.complete(answer, images);
-        if (answered) intentGate.clarified();   // 路线图 T16 GATE：用户已澄清
-        return answered;
-    }
+    public boolean answerAskUser(String answer, List<ImagePart> images) { return sessionLifecycle.answerAskUser(answer, images); }
 
     public String pendingAskUserId() { return askUserTool.pendingQuestionId(); }
 
-    /** D4 问题台账：接到 TaskState.qaLedger（会话级持久化、随 render 进压缩摘要）；dedupe=false 仅记录 */
-    public void configureQaLedger(boolean dedupe) {
-        askUserTool.setQaLedger(new com.minion.core.tools.AskUserQuestionTool.QaLedger() {
-            @Override public String answered(String question) {
-                TaskState.QaEntry e = session.taskState.findAnswered(question);
-                return e == null ? null : e.answer;
-            }
-            @Override public void record(String question, String answer, String questionId) {
-                session.taskState.recordQa(question, answer, questionId);
-            }
-        }, dedupe);
-    }
+    public void configureQaLedger(boolean dedupe) { sessionLifecycle.configureQaLedger(dedupe); }
 
     /** 路线图 T16：意图守卫三档（OFF 默认 / HINT / GATE）；检查用会话自己的模型客户端，输出上限与超时见 IntentGuard / 配置。 */
     public void configureIntentGuard(String mode, long timeoutMillis) { intentGate.configure(mode, timeoutMillis); }
@@ -1246,160 +1144,25 @@ public class AgentLoop {
     /** GATE 是否正等着用户澄清（测试与界面用） */
     public boolean intentGateArmed() { return intentGate.armed(); }
 
-    public boolean answerAskUser(String answer, List<ImagePart> images, String expectedQuestionId) {
-        boolean answered = askUserTool.complete(answer, images, expectedQuestionId);
-        if (answered) intentGate.clarified();   // 路线图 T16 GATE：用户已澄清
-        return answered;
-    }
+    public boolean answerAskUser(String answer, List<ImagePart> images, String expectedQuestionId) { return sessionLifecycle.answerAskUser(answer, images, expectedQuestionId); }
 
     public ToolResult reviewChanges(JsonObject request) { return childOrchestrationFacade.reviewChanges(request); }
 
     JsonObject independentReviewSnapshot(List<String> paths)throws Exception { return childOrchestrationFacade.independentReviewSnapshot(paths); }
 
-    public void interrupt() {
-        sessionHooks.cancelRunning();
-        DiagnosticLog.info("agent-interrupt", "source=explicit_interrupt task=" + session.taskState.id);
-        interrupted = true;
-        advanceExecutionGeneration();
-        runtimeJobWait.cancel();
-        com.minion.core.tools.dev.ProcessTool process=boundProcessTool;
-        if(process!=null)process.cancelForeground(session.taskState.id,session.taskState.revision(),"用户明确停止主任务");
-        for(com.minion.core.tools.db.DbTool db:boundDatabaseTools){
-            db.cancelForeground(session.taskState.id,session.taskState.revision(),"用户明确停止主任务");
-            db.cancelSynchronousQueries();
-        }
-        ChildTaskHost host=childHost;if(host!=null)host.cancelAll("用户停止主任务，取消传播至子任务");
-        cancelBackgroundChildren(job -> true, "用户停止主任务");
-        for(SubAgentLoop child:activeChildren.values()) child.interrupt();
-        intentGate.discard();   // 还没被采纳的意图检查不再有用
-        llm.cancel(); // 中断进行中的流式请求
-        List<Future<ToolResult>> cancelThese;
-        synchronized (inFlight) {
-            cancelThese = new ArrayList<Future<ToolResult>>(inFlight);
-        }
-        for (Future<ToolResult> f : cancelThese) {
-            f.cancel(true); // 中断执行中的工具，避免等待全部 in-flight 完成
-        }
-    }
+    public void interrupt() { sessionLifecycle.interrupt(); }
 
-    /** 运行中补充：入挂起队列（随会话落盘），检查点或下次发送时入历史 */
-    public void offerSupplement(String text) { offerSupplement(text, null); }
+    public void offerSupplement(String text) { sessionLifecycle.offerSupplement(text); }
 
-    /** 运行中补充（带图）：文本与图片同步入挂起队列（随会话落盘） */
-    public void offerSupplement(String text, List<ImagePart> images) {
-        offerSteering(text,images);
-    }
+    public void offerSupplement(String text, List<ImagePart> images) { sessionLifecycle.offerSupplement(text, images); }
 
-    public String offerSteering(String text,List<ImagePart> images) {
-        if((text==null||text.trim().isEmpty())&&(images==null||images.isEmpty()))return null;
-        intentGate.clarified();   // 路线图 T16 GATE：运行中用户发来的任何补充都算澄清
-        if(text==null)text="";
-        String id=java.util.UUID.randomUUID().toString(),sessionId;
-        String taskId=session.taskState.id;Long revision=session.taskState.revision();
-        long epoch;SteeringReceipt receipt;
-        synchronized(sessionSaveLock) { synchronized(steeringFence) {
-            sessionId=session.id;epoch=steeringEpoch;
-            synchronized(session.pendingSupplements) {
-                SteeringTracker.alignPending(session);
-                session.pendingSupplements.add(text);
-                session.pendingSupplementImages.add(images==null?new ArrayList<ImagePart>():new ArrayList<ImagePart>(images));
-                session.pendingSteeringIds.add(id);
-                receipt=SteeringTracker.create(session,id,ImagePart.displayText(images,text),taskId,revision);
-            }
-        } }
-        advanceExecutionGeneration(); // Queued newer instructions fence not-yet-started stages immediately.
-        runtimeJobWait.cancel(); // Publish input before wakeup; the waiter cannot miss the queued correction.
-        publishSteering(java.util.Collections.singletonList(receipt),sessionId,epoch);
-        return id;
-    }
+    public String offerSteering(String text,List<ImagePart> images) { return sessionLifecycle.offerSteering(text, images); }
 
-    /** 挂起补充全部入历史并清空队列（UI 事件在点击时已发，此处不再发） */
-    private void drainSupplements() {
-        List<String> texts;
-        List<List<ImagePart>> imgs;
-        List<String> ids;String sessionId=session.id;long epoch;
-        synchronized(steeringFence){epoch=steeringEpoch;}
-        synchronized (session.pendingSupplements) {
-            if (session.pendingSupplements.isEmpty()) return;
-            SteeringTracker.alignPending(session);
-            texts = new ArrayList<String>(session.pendingSupplements);
-            imgs = new ArrayList<List<ImagePart>>(session.pendingSupplementImages);
-            ids = new ArrayList<String>(session.pendingSteeringIds);
-        }
-        for (int i = 0; i < texts.size(); i++) {
-            synchronized(steeringFence){if(epoch!=steeringEpoch||!java.util.Objects.equals(sessionId,session.id))return;}
-            String id=ids.get(i);
-            if(id==null) {
-                id=java.util.UUID.randomUUID().toString();
-                SteeringReceipt legacy=SteeringTracker.create(session,id,texts.get(i),session.taskState.id,session.taskState.revision());
-                synchronized(session.pendingSupplements){if(!session.pendingSteeringIds.isEmpty())session.pendingSteeringIds.set(0,id);}
-                publishSteering(java.util.Collections.singletonList(legacy),sessionId,epoch);
-            }
-            List<ImagePart> images = i < imgs.size() ? imgs.get(i) : null;
-            Message supplement=null;
-            // A journal tail may already contain this insertion while the older checkpoint still has its pending queue.
-            for(Message existing:session.messages)if(id.equals(existing.steeringId)){supplement=existing;break;}
-            if(supplement==null) {
-                supplement=Message.userSupplement(texts.get(i), images);
-                supplement.steeringId=id; // Set BEFORE the immutable write-ahead event, never patched afterwards.
-                supplement.userAuthored=true;supplement.origin=Message.Origin.REAL_USER;
-                session.taskState.addGuidance(texts.get(i));
-                appendLive(supplement);
-            }
-            SteeringReceipt inserted;
-            synchronized(steeringFence) {
-                if(epoch!=steeringEpoch||!java.util.Objects.equals(sessionId,session.id))return;
-                inserted=SteeringTracker.inserted(session,supplement);
-            }
-            recallUserText = texts.get(i);
-            historyRetrievalPending = true;
-            recallSameTaskOnly = true;
-            recallHistoryEnabled = true;
-            configureTaskContext();
-            synchronized(sessionSaveLock) { synchronized (session.pendingSupplements) {
-                if (!session.pendingSupplements.isEmpty()) session.pendingSupplements.remove(0);
-                if (!session.pendingSupplementImages.isEmpty()) session.pendingSupplementImages.remove(0);
-                if (session.pendingSteeringIds!=null&&!session.pendingSteeringIds.isEmpty()) session.pendingSteeringIds.remove(0);
-            } }
-            if(inserted!=null)publishSteering(java.util.Collections.singletonList(inserted),sessionId,epoch);
-        }
-    }
+    void drainSupplements() { sessionLifecycle.drainSupplements(); }
 
-    /** 关闭工具执行池（会话删除/应用退出时调用；daemon 线程，shutdownNow 不等任务完成） */
-    public void shutdown() {
-        sessionHooks.disable();
-        if (session.controlNoticeSink == controlNoticeSink) session.controlNoticeSink = null;   // 之后后台投递直接丢弃
-        runtimeJobWait.cancel();
-        for(com.minion.core.tools.db.DbTool db:boundDatabaseTools)db.shutdown();
-        RuntimeJobRegistry jobs=runtimeJobs;if(jobs!=null)try{jobs.close();}catch(java.io.IOException ignored){}
-        ChildTaskHost host=childHost;if(host!=null)host.close();for(ChildTaskHost retired:retiredChildHosts)retired.close();
-        // §8.1 后台子Agent：停止接收、取消排队/运行中的子任务并关闭后台池（守护线程，不等长任务）
-        backgroundClosed=true;
-        cancelBackgroundChildren(job -> true, "会话关闭");
-        for(SubAgentLoop child:activeChildren.values()) child.interrupt();
-        ExecutorService background=backgroundPool;if(background!=null)background.shutdownNow();
-        intentGate.close();
-        pool.shutdownNow();
-    }
+    public void shutdown() { sessionLifecycle.shutdown(); }
 
-    /**
-     * 等工具池清理完成（应用退出收口用）：interrupt 后正在执行的 Bash 工具会走
-     * killTree 清杀子进程，但工具池是 daemon 线程——JVM 不等 daemon 线程，若此处
-     * 不等待，JVM 退出时 killTree 可能没执行完，bash 子进程变孤儿继续占 CPU
-     * （关窗残留实测根因）。中断后工具任务最多 killTree(5s) + join(5s) 即结束，
-     * 限时等待足够；杀不掉的极端情况限时返回，不拖死退出流程。
-     */
-    public void awaitToolsTerminated(long timeoutMs) {
-        try {
-            pool.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        // §8.1 后台子Agent池同样限时等待：子 agent 的 LLM 客户端/线程随 executeChild 收尾释放
-        ExecutorService background=backgroundPool;
-        if(background!=null)try{background.awaitTermination(Math.min(timeoutMs,5000),TimeUnit.MILLISECONDS);}
-        catch(InterruptedException e){Thread.currentThread().interrupt();}
-    }
+    public void awaitToolsTerminated(long timeoutMs) { sessionLifecycle.awaitToolsTerminated(timeoutMs); }
 
     public void compactNow() { compaction.compactNow(); }
 
@@ -1416,183 +1179,17 @@ public class AgentLoop {
     /** REPL 渲染用 */
     public AgentUi ui() { return ui; }
 
-    /** 恢复历史会话（Task 21 /resume、-r）：消息引用直接复用；
-     *  todo/usage 必须原地装载而非换新实例：Main 注册 TodoWriteTool 时捕获的是
-     *  session.todos 实例引用，换实例会让工具继续写已废弃清单（任务状态丢失，同 /new 修复）。 */
-    public void restoreSession(Session s) {
-        sessionHooks.disable();
-        synchronized(steeringFence){steeringEpoch++;}
-        advanceExecutionGeneration();
-        if(!java.util.Objects.equals(session.id,s.id))resetRuntimeJobScope();
-        historyRetrievalPending = true;
-        recallSameTaskOnly = true;
-        recallHistoryEnabled = true;
-        clearFixedRecall();
-        session.messages = s.messages;
-        session.id = s.id;
-        session.createdAt = s.createdAt;
-        session.workDir = s.workDir;
-        session.modelName = s.modelName;
-        session.modelDisplayName = s.modelDisplayName;
-        session.runtimeModelConfig=s.runtimeModelConfig;
-        session.subAgentModelName=null; session.subAgentMode=s.subAgentMode;
-        session.subAgentTools=s.subAgentTools; session.contextProfile=s.contextProfile;
-        session.preferredContextLimit=s.preferredContextLimit;
-        session.observedContextLimit=s.observedContextLimit;
-        session.context150kMigrationVersion=s.context150kMigrationVersion;
-        session.title = s.title;
-        session.taskState = s.taskState != null ? s.taskState : new TaskState();
-        session.taskState.restoreFromHistory(session.messages);
-        session.taskState.recoverAfterRestart();
-        synchronized(session){
-            session.pinnedFiles=s.pinnedFiles==null?null:new ArrayList<String>(s.pinnedFiles);
-        }
-        lastAssistantAt=0;
-        for(int i=session.messages.size()-1;i>=0;i--){
-            Message message=session.messages.get(i);
-            if(message!=null&&message.role==Message.Role.ASSISTANT&&message.ts>0){
-                lastAssistantAt=message.ts;break;
-            }
-        }
-        session.queuedTasks = s.queuedTasks != null ? s.queuedTasks : new ArrayList<Session.QueuedTask>();
-        synchronized(session) { session.artifacts = s.artifacts == null ? null : s.artifactsSnapshot(); }
-        scrubHalfTurn(); // 恢复历史同样清洗半轮残留（外部/旧格式文件可能含残缺 toolCalls）
-        scrubInvalidToolArguments();
-        if (s.todos != null) session.todos.replace(s.todos.items); // 原地装载（replace 内部 clear+addAll）
-        if (s.usage != null) session.usage.restore(s.usage);
-        restoreWorktreeScope(s);   // cwd 恢复（原有契约）+ 本会话切入的 worktree 作用域；装载期间若抽走了正在跑的会话的目录，SessionManager 会放回去
-        if(contextManager!=null)contextManager.clearObservedRequestTokens();
-        if (recoverLinkedArtifacts() > 0) persistSession();
-        // 挂起补充随会话恢复（旧文件缺字段时 Gson 初始化器已兜底，此处再防御一次）
-        session.pendingSupplements = s.pendingSupplements != null
-                ? s.pendingSupplements : new ArrayList<String>();
-        session.pendingSupplementImages = s.pendingSupplementImages != null
-                ? s.pendingSupplementImages : new ArrayList<List<ImagePart>>();
-        List<SteeringReceipt> receipts=s.steeringReceipts==null?null:s.steeringSnapshot();
-        synchronized(session){session.steeringReceipts=receipts;}
-        session.pendingSteeringIds=s.pendingSteeringIds==null?null:new ArrayList<String>(s.pendingSteeringIds);
-        List<SteeringReceipt> recovered=SteeringTracker.recover(session);
-        long epoch; synchronized(steeringFence){epoch=steeringEpoch;}
-        publishSteering(recovered,session.id,epoch);
-    }
+    public void restoreSession(Session s) { sessionLifecycle.restoreSession(s); }
 
-    /**
-     * Old sessions may contain a delivered local-file link without its artifact receipt.
-     * Recover those user-visible links once on load so the workspace remains useful after upgrade.
-     */
-    private int recoverLinkedArtifacts() {
-        Map<String, GeneratedArtifact> candidates = new LinkedHashMap<String, GeneratedArtifact>();
-        GeneratedArtifactCollector collector = new GeneratedArtifactCollector(this::evidencePathAllowed);
-        for (Message message : session.messages) {
-            if (message == null || message.role != Message.Role.ASSISTANT
-                    || message.content == null || message.content.indexOf("](") < 0) continue;
-            String taskId = message.taskId == null ? session.taskState.id : message.taskId;
-            long revision = message.taskRevision == null ? session.taskState.revision() : message.taskRevision;
-            for (GeneratedArtifact artifact : collector.references(
-                    message.content, workspace.cwd(), taskId, revision)) {
-                candidates.put(artifact.path, artifact);
-            }
-        }
-        if (candidates.isEmpty()) return 0;
-        int added = 0;
-        synchronized (session.taskState) {
-            synchronized (artifactFence) {
-                for (GeneratedArtifact artifact : candidates.values()) {
-                    if (session.registerArtifact(artifact) != null) added++;
-                }
-            }
-        }
-        return added;
-    }
+    int recoverLinkedArtifacts() { return sessionLifecycle.recoverLinkedArtifacts(); }
 
-    /** /new:清空当前会话内容并回到工作区根。
-     *  todo/usage 必须原地清空而非换新实例：Main 注册 TodoWriteTool 时捕获的是 session.todos
-     *  的实例引用，换新实例会让工具继续写已废弃的空清单（任务状态丢失）。
-     *  id/createdAt 必须重新生成：旧 id 会话已随 /new 落盘，沿用旧 id 会让新会话的
-     *  自动落盘覆盖上一个会话文件。 */
-    public void startNewSession() {
-        sessionHooks.disable();
-        synchronized(steeringFence){steeringEpoch++;}
-        advanceExecutionGeneration();
-        resetRuntimeJobScope();
-        compactionHandoffPending = false;
-        historyRetrievalPending = false;
-        recallHistoryEnabled = false;
-        recallUserText = null;
-        clearFixedRecall();
-        session.messages.clear();
-        synchronized(session) { session.artifacts = null; }
-        synchronized(session) { session.steeringReceipts=null; }
-        synchronized(session) { if(session.pinnedFiles!=null)session.pinnedFiles.clear(); }
-        if(session.readState!=null)session.readState.contextLedger().invalidateAll();
-        lastAssistantAt=0;
-        session.pendingSteeringIds=null;
-        session.pendingSupplements.clear();
-        session.pendingSupplementImages.clear();
-        session.todos.clear();
-        session.taskState = new TaskState();
-        session.queuedTasks.clear();
-        session.usage.reset();
-        session.regenerateId();
-        workspace.resetCwd();   // 同时退出切入的 worktree
-        session.worktree = null;
-        if (confirmGate != null) confirmGate.setSessionWorktreeRoot(null);
-        if(contextManager!=null)contextManager.clearObservedRequestTokens();
-    }
+    public void startNewSession() { sessionLifecycle.startNewSession(); }
 
-    /**
-     * 本会话被激活或开始一轮时，恢复它自己的 worktree 作用域：同一项目的会话共用一个工作区（当前目录是共用的），
-     * 没有会话在跑时由要看 / 要跑的这个会话决定“当前目录”是不是它切入的 worktree，别的会话的 worktree 不会带过来。
-     * 有会话在跑时它还在用共用的工作区，调用方这时不调。
-     */
-    public void restoreWorktreeScope() { restoreWorktreeScope(session); }
+    public void restoreWorktreeScope() { sessionLifecycle.restoreWorktreeScope(); }
 
-    /** 先清掉上一个会话可能留下的 worktree 作用域，再按本会话的记录恢复；worktree 已被清理就回到项目根 */
-    private void restoreWorktreeScope(Session s) {
-        workspace.exitWorktree();
-        if (s.worktree != null && !s.worktree.trim().isEmpty()
-                && workspace.enterWorktree(java.nio.file.Paths.get(s.worktree)) == null) s.worktree = null;
-        // 没切入 worktree 的会话，落盘时的 cwd 可能是别的会话的 worktree 目录（共用工作区带过来的）：不恢复到别人的 worktree 里
-        java.nio.file.Path saved = s.cwd == null || s.cwd.trim().isEmpty() ? null
-                : com.minion.core.tools.PathIdentity.canonicalOrNormalized(java.nio.file.Paths.get(s.cwd));
-        java.nio.file.Path worktrees = com.minion.core.tools.PathIdentity.canonicalOrNormalized(
-                java.nio.file.Paths.get(workspace.workDir()).resolve(".minion").resolve("git-worktrees"));
-        boolean foreign = !workspace.inWorktree() && saved != null && saved.startsWith(worktrees);
-        if (!foreign) workspace.restore(s.cwd);
-        session.worktree = s.worktree;
-        if (confirmGate != null) confirmGate.setSessionWorktreeRoot(workspace.inWorktree() ? workspace.worktreeRoot() : null);
-    }
+    void restoreWorktreeScope(Session s) { sessionLifecycle.restoreWorktreeScope(s); }
 
-    /**
-     * 半轮残留清洗：最近一条 assistant 消息带 toolCalls 但后续 TOOL 结果不完整（工具阶段中断/损坏历史），
-     * 剥离其 toolCalls；残缺的 tool 结果一并移除；纯工具调用空壳消息整条移除。
-     * 否则下轮请求发出「assistant 含 tool_calls 无对应 tool 结果」→ API 400 且非重试。
-     * 空壳判定只看 content：仅思考无正文的 assistant 同样必须移除（DeepSeek 思考模式硬性要求
-     * assistant 消息带 content 或 tool_calls，仅 reasoning_content 回传会 400）。
-     */
-    private void scrubHalfTurn() {
-        for (int i = session.messages.size() - 1; i >= 0; i--) {
-            Message m = session.messages.get(i);
-            if (m.role != Message.Role.ASSISTANT) continue;
-            int need = m.toolCalls == null ? 0 : m.toolCalls.size();
-            int have = 0;
-            for (int j = i + 1; j < session.messages.size(); j++) {
-                if (session.messages.get(j).role == Message.Role.TOOL) have++;
-            }
-            if (need > 0 && have < need) {
-                m.toolCalls = null;
-                // 其后不完整的 tool 结果与剥离后的消息不对应，一并移除
-                while (session.messages.size() > i + 1) {
-                    session.messages.remove(session.messages.size() - 1);
-                }
-            }
-            // 空壳 assistant 整条移除（无正文且无工具调用——含仅思考消息与旧格式残留），避免空消息进请求
-            if (m.content == null && (m.toolCalls == null || m.toolCalls.isEmpty())) {
-                session.messages.remove(i);
-            }
-            break; // 只需检查最近一条 assistant
-        }
-    }
+    void scrubHalfTurn() { sessionLifecycle.scrubHalfTurn(); }
 
     int scrubInvalidToolArguments() { return toolExecutor.scrubInvalidToolArguments(); }
 
@@ -3172,28 +2769,9 @@ public class AgentLoop {
     volatile ModelRequestAdmission admission;
     ModelRequestAdmission admission() { return turnDriver.admission(); }
 
-    void steeringFeedback(SteeringTracker.Request request,boolean feedback) {
-        List<SteeringReceipt> changed;
-        synchronized(steeringFence) {
-            if(request.epoch!=steeringEpoch||!java.util.Objects.equals(request.sessionId,session.id)
-                    ||!java.util.Objects.equals(request.taskId,session.taskState.id))return;
-            if(request.ids.isEmpty()||feedback&&request.feedback)return;
-            if(feedback&&interrupted)return; // No late/cancel-only feedback can invent delivery; a prior read is retained.
-            changed=feedback?SteeringTracker.feedback(session,request):SteeringTracker.failed(session,request);
-        }
-        publishSteering(changed,request.sessionId,request.epoch);
-    }
+    void steeringFeedback(SteeringTracker.Request request,boolean feedback) { sessionLifecycle.steeringFeedback(request, feedback); }
 
-    void publishSteering(List<SteeringReceipt> changed,String sessionId,long epoch) {
-        if(changed.isEmpty())return;
-        persistSession();
-        synchronized(steeringFence) {
-            if(epoch!=steeringEpoch||!java.util.Objects.equals(sessionId,session.id))return;
-            for(SteeringReceipt receipt:changed)for(SteeringReceipt current:session.steeringSnapshot())
-                if(java.util.Objects.equals(receipt.id,current.id)&&receipt.updatedAt==current.updatedAt)
-                    ui.onSteeringReceipt(current.copy());
-        }
-    }
+    void publishSteering(List<SteeringReceipt> changed,String sessionId,long epoch) { sessionLifecycle.publishSteering(changed, sessionId, epoch); }
 
     static boolean looksLikeInterimAnswer(String text) { return TurnDriver.looksLikeInterimAnswer(text); }
 
@@ -3207,9 +2785,7 @@ public class AgentLoop {
 
     private static final long CHILD_SLEEP_SLICE_MS=10*60*1000L;
     void settleChildrenAfterFailedTurn(boolean taskCompleted,String exitCode) { childOrchestrationFacade.settleChildrenAfterFailedTurn(taskCompleted, exitCode); }
-    private boolean hasPendingSupplements() {
-        synchronized(session.pendingSupplements){return !session.pendingSupplements.isEmpty();}
-    }
+    boolean hasPendingSupplements() { return sessionLifecycle.hasPendingSupplements(); }
 
     public String authorizedCheckpointStatus() { return turnDriver.authorizedCheckpointStatus(); }
 
