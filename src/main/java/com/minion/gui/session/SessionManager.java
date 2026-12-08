@@ -2191,14 +2191,19 @@ public class SessionManager {
     }
 
     private com.minion.core.team.TeammateRunner teamRunnerFor(WorkspaceCtx ctx) {
-        return teamRunners.computeIfAbsent(ctx.name,n ->
-                new com.minion.core.team.TeammateRunner(ctx.workspace.workDir(),config,
+        return teamRunners.computeIfAbsent(ctx.name,n -> {
+            final String ideKey = ideBridgeKey(Paths.get(ctx.workspace.workDir()));
+            return new com.minion.core.team.TeammateRunner(ctx.workspace.workDir(),config,
                         () -> models.defaultModel() == null ? null : models.defaultModel().copy(),
                         mc -> newLlm(mc),
                         () -> {
                             SessionHandle h=currentSession();
                             return h==null||h.loop==null?com.minion.core.agent.AgentRunBudget.unlimited():h.loop.runBudget;
-                        }));
+                        },
+                        // W13：团队成员需要用户决定的操作（比如跑构建）带着「团队成员:…」来源冒泡到主界面
+                        () -> new com.minion.core.bridge.IdeConfirmUi(confirmUi,
+                                () -> com.minion.core.bridge.IdeConfirmUi.channel(ideBridges.get(ideKey))));
+        });
     }
 
     public Path teamsRoot() {

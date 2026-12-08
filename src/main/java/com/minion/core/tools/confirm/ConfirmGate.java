@@ -105,9 +105,29 @@ public class ConfirmGate {
     /** 当前提问的界面能否把后台的确认请求冒泡给用户 */
     public boolean supportsBubble() { return ui.supportsBubble(); }
 
+    // ==================== W13：整条循环都无人值守（团队成员） ====================
+    // 子 Agent 在自己的线程里跑工具，线程上的非交互作用域够用；团队成员是整条 AgentLoop，工具在线程池里执行，
+    // 线程作用域传不过去。所以把“无人值守”记在这扇门上：需要用户决定时同样冒泡 / 拒绝，而不是卡在没人回答的询问上。
+
+    /** null = 交互式；空串 = 无人值守、问即拒；其它 = 无人值守、需要用户决定时带着这个来源冒泡 */
+    private volatile String unattendedSource;
+
+    /**
+     * 把这扇门标成无人值守。bubbleSource 为空 = 问答即拒；非空 = 需要用户决定时带着它冒泡到界面。
+     * trustedRoot 是这条循环的可信执行根（worktree / 输出目录），在它之下的读写不按敏感路径逐次询问。
+     */
+    public void setUnattended(String bubbleSource, Path trustedRoot) {
+        this.unattendedSource = bubbleSource == null ? "" : bubbleSource.trim();
+        if (trustedRoot != null) setSessionWorktreeRoot(trustedRoot);
+    }
+    /** 这扇门是否无人值守：线程上带着非交互作用域，或者门上标了 */
+    private boolean unattended() { return isNonInteractive() || unattendedSource != null; }
+
     /** 非交互作用域里的询问：处于冒泡作用域且界面支持时交给用户决定，否则拒绝 */
     private ConfirmUi.Decision bubbleOrReject(PermissionExplainer.Explanation ex, String prompt) {
-        String source = BUBBLE_SOURCE.get();
+        String threadSource = BUBBLE_SOURCE.get();
+        final String source = threadSource != null ? threadSource
+                : unattendedSource != null && !unattendedSource.isEmpty() ? unattendedSource : null;
         if (source == null || !ui.supportsBubble()) {
             DiagnosticLog.info("permission", "DENY non-interactive " + prompt);
             return ConfirmUi.Decision.REJECT;
@@ -226,7 +246,7 @@ public class ConfirmGate {
             DiagnosticLog.info("permission", "ALLOW session-auto " + prompt);
             return ConfirmUi.Decision.APPROVE;
         }
-        if (isNonInteractive()) return bubbleOrReject(ex, prompt);
+        if (unattended()) return bubbleOrReject(ex, prompt);
         return null;
     }
 
@@ -588,7 +608,7 @@ public class ConfirmGate {
 
     private Path effectiveWorkspaceRoot(Path target){
         Path trusted=trustedExecutionRoot(target);
-        if(isNonInteractive())return trusted;
+        if(unattended())return trusted;
         return trusted!=null?trusted:workspaceRoot;
     }
     private static String text(JsonObject args,String key){

@@ -255,6 +255,89 @@ public class ConfirmGateBubbleTest {
         assertTrue("已停止的线程不能再弹卡", ui.bubbles.isEmpty());
     }
 
+    // ==================== W13：整条循环都无人值守（团队成员）——作用域记在门上 ====================
+    // 团队成员是整条 AgentLoop，工具在线程池里执行，线程上的非交互 / 冒泡作用域传不到工具线程。
+
+    /** 在另一条线程上过门：那条线程上没有任何线程作用域，只有门上的标记起作用 */
+    private Boolean checkOnAnotherThread(final ConfirmGate gate) throws Exception {
+        final AtomicReference<Boolean> result = new AtomicReference<Boolean>();
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        Thread worker = new Thread(() -> {
+            try { result.set(gate.check(risky(), args())); } catch (Throwable t) { failure.set(t); }
+        }, "team-tool-thread");
+        worker.start();
+        worker.join(10000);
+        if (failure.get() != null) throw new AssertionError(failure.get());
+        return result.get();
+    }
+
+    @Test public void unattendedGate_bubblesWithItsSourceEvenWithoutAThreadScope() throws Exception {
+        BubbleUi ui = new BubbleUi();
+        ConfirmGate g = new ConfirmGate(config, ui);
+        g.setUnattended("团队成员:dev/coder/coder", tmp.newFolder("worktree").toPath());
+        assertTrue("用户同意后放行", checkOnAnotherThread(g));
+        assertEquals(1, ui.bubbles.size());
+        assertEquals("团队成员:dev/coder/coder", ui.bubbles.get(0)[0]);
+        assertTrue("卡片文案就是确认门的提示", ui.bubbles.get(0)[2].startsWith("! 高危操作 "));
+        assertTrue("不落到现在没人回答的前台询问", ui.foreground.isEmpty());
+    }
+
+    @Test public void unattendedGate_rejectsWhenTheUserSaysNoOrNobodyCanAnswer() throws Exception {
+        BubbleUi ui = new BubbleUi(); ui.answer = ConfirmUi.Decision.REJECT;
+        ConfirmGate g = new ConfirmGate(config, ui);
+        g.setUnattended("团队成员:dev/coder/coder", null);
+        assertFalse("用户拒绝就不放行", checkOnAnotherThread(g));
+        assertEquals(1, ui.bubbles.size());
+        ui.support = false;
+        assertFalse("界面不支持冒泡：问即拒", checkOnAnotherThread(g));
+        assertEquals(1, ui.bubbles.size());
+        assertTrue(ui.foreground.isEmpty());
+    }
+
+    @Test public void anUnmarkedGateStillAsksInTheForegroundOnAnotherThread() throws Exception {
+        BubbleUi ui = new BubbleUi();
+        final ConfirmGate g = new ConfirmGate(config, ui);
+        final AtomicReference<Boolean> allowed = new AtomicReference<Boolean>();
+        Thread worker = new Thread(() -> allowed.set(g.check(risky(), args())), "team-tool-thread");
+        worker.start();
+        worker.join(10000);
+        assertTrue("主会话的门照旧：交互式前台询问", allowed.get());
+        assertEquals(1, ui.foreground.size());
+        assertTrue("没有标记就不冒泡", ui.bubbles.isEmpty());
+    }
+
+    @Test public void unattendedGate_bubblesOutsideReadsAsPlainTextWithItsSource() throws Exception {
+        // 出厂配置 paths.read.allowOutside=false（越界读要确认）；测试用的空白配置没有这个键，显式写上
+        java.nio.file.Files.write(config.externalFile(), "paths.read.allowOutside=false\n".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                java.nio.file.StandardOpenOption.APPEND);
+        BubbleUi ui = new BubbleUi(); ui.answer = ConfirmUi.Decision.REJECT;
+        final ConfirmGate g = new ConfirmGate(com.minion.core.config.Config.load(tmp.getRoot().toPath()), ui);
+        g.setUnattended("团队成员:docs/drafter/office", tmp.newFolder("out").toPath());
+        final AtomicBoolean allowed = new AtomicBoolean(true);
+        Thread worker = new Thread(() -> allowed.set(g.checkReadOutside(risky(), args(), "D:/elsewhere/x.txt")), "team-tool-thread");
+        worker.start();
+        worker.join(10000);
+        assertFalse("用户拒绝越界读取", allowed.get());
+        assertEquals(1, ui.bubbles.size());
+        assertEquals("团队成员:docs/drafter/office", ui.bubbles.get(0)[0]);
+        assertTrue(ui.bubbles.get(0)[2].contains("越界读取"));
+    }
+
+    @Test public void unattendedGate_treatsItsRootAsTheTrustedWorkspaceOnAnyThread() throws Exception {
+        BubbleUi ui = new BubbleUi();
+        final ConfirmGate g = new ConfirmGate(config, ui);
+        java.nio.file.Path root = tmp.newFolder("project").toPath();
+        java.nio.file.Path worktree = root.resolve(".minion/teams/dev/worktrees/coder");
+        com.google.gson.JsonObject write = com.google.gson.JsonParser.parseString("{\"path\":\"" + worktree.resolve("src/App.java").toString().replace('\\', '/') + "\",\"content\":\"x\"}").getAsJsonObject();
+        g.setWorkspaceRoot(root);   // 可信根是 worktree 自己：它在 .minion 之下，没有它时这些路径按敏感路径逐次询问
+        assertTrue("没有可信根时按敏感路径处理", g.evaluatePolicy(new com.minion.core.tools.WriteTool(new com.minion.core.tools.Workspace(worktree.toString())), write).needsAsk());
+        g.setUnattended("团队成员:dev/coder/coder", worktree);
+        assertFalse("标了可信根之后，它之下的写入不再逐次询问", g.evaluatePolicy(new com.minion.core.tools.WriteTool(new com.minion.core.tools.Workspace(worktree.toString())), write).needsAsk());
+        assertTrue("可信根之下的 .git 仍然敏感", g.evaluatePolicy(new com.minion.core.tools.WriteTool(new com.minion.core.tools.Workspace(worktree.toString())),
+                com.google.gson.JsonParser.parseString("{\"path\":\"" + worktree.resolve(".git/config").toString().replace('\\', '/') + "\",\"content\":\"x\"}").getAsJsonObject()).needsAsk());
+        assertTrue(ui.bubbles.isEmpty());
+    }
+
     private static void await(CountDownLatch latch) {
         try { latch.await(15, TimeUnit.SECONDS); }
         catch (InterruptedException e) { Thread.currentThread().interrupt(); }

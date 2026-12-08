@@ -8,6 +8,7 @@ import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.llm.DeepSeekClient;
 import com.minion.core.llm.LlmClient;
 import com.minion.core.storage.SessionStore;
+import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.confirm.ConfirmGate;
@@ -21,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.HashSet;
@@ -58,6 +60,10 @@ public final class TeammateRunner {
         /** 同一成员跨消息复用的 Session / AgentLoop / client（长任务可靠性 D）。 */
         PersistentRuntime runtime;
         final Object runtimeLock = new Object();
+        /** W13：按成员名推断的工具角色（TeamRole.REVIEWER / CODER / OFFICE），启动时填 */
+        volatile String role = TeamRole.DEFAULT;
+        /** W13：这个成员的执行根（coder 的 worktree、office 的输出目录）；只读成员为 null */
+        volatile String executionRoot;
 
         Teammate(String team, String name, Thread thread, TeamMailbox mailbox) {
             this.team = team;
@@ -66,6 +72,7 @@ public final class TeammateRunner {
             this.mailbox = mailbox;
         }
         public String status() { return status; }
+        public String role() { return role; }
     }
 
     /** 一个成员独占的持久运行时；只由该成员的线程使用，关闭时只释放自己的资源。 */
@@ -76,11 +83,14 @@ public final class TeammateRunner {
         final SessionStore store;
         final LlmClient llm;
         final com.minion.core.agent.AgentLoop loop;
+        /** W13：执行根（可信根）和给这个成员的隔离说明；只读成员两者都是 null */
+        final String executionRoot, isolationNote;
         private boolean closed;
 
-        PersistentRuntime(ModelConfig model,String fingerprint,Session session,SessionStore store,
-                          LlmClient llm,com.minion.core.agent.AgentLoop loop){
+        PersistentRuntime(ModelConfig model,String fingerprint, Session session,SessionStore store,
+                          LlmClient llm,com.minion.core.agent.AgentLoop loop,String executionRoot,String isolationNote){
             this.model=model;this.fingerprint=fingerprint;this.session=session;this.store=store;this.llm=llm;this.loop=loop;
+            this.executionRoot=executionRoot;this.isolationNote=isolationNote;
         }
 
         synchronized void checkpoint() {
@@ -105,6 +115,10 @@ public final class TeammateRunner {
     private final Supplier<ModelConfig> modelSupplier;
     private final Function<ModelConfig,LlmClient> clientFactory;
     private final Supplier<com.minion.core.agent.AgentRunBudget> budgetSupplier;
+    /** W13：主界面的确认界面（可为 null = 没有界面，问 = 拒）。成员遇到需要用户决定的操作时带着「团队成员:…」来源冒泡到这里 */
+    private final Supplier<ConfirmUi> confirmUiSupplier;
+    /** W13：角色工具注册完之后再登记别的工具（测试 / 扩展用）；参数是角色和注册表 */
+    private volatile java.util.function.BiConsumer<String,ToolRegistry> extraToolRegistrar;
     private final Map<String, Teammate> teammates = new ConcurrentHashMap<String, Teammate>();
     private final List<String> eventLog = new CopyOnWriteArrayList<String>();
     private final Object wakeLock = new Object();
@@ -121,11 +135,19 @@ public final class TeammateRunner {
     public TeammateRunner(String workDir,Config config,Supplier<ModelConfig> modelSupplier,
                            Function<ModelConfig,LlmClient> clientFactory,
                            Supplier<com.minion.core.agent.AgentRunBudget> budgetSupplier) {
+        this(workDir,config,modelSupplier,clientFactory,budgetSupplier,null);
+    }
+
+    public TeammateRunner(String workDir,Config config,Supplier<ModelConfig> modelSupplier,
+                           Function<ModelConfig,LlmClient> clientFactory,
+                           Supplier<com.minion.core.agent.AgentRunBudget> budgetSupplier,
+                           Supplier<ConfirmUi> confirmUiSupplier) {
         this.workDir = workDir;
         this.config = config;
         this.modelSupplier=modelSupplier;
         this.clientFactory=clientFactory;
         this.budgetSupplier=budgetSupplier;
+        this.confirmUiSupplier=confirmUiSupplier;
         this.teamsRoot = Paths.get(workDir, ".minion", "teams");
         if (config != null) {
             TeamDeliveryLedger.maxDeliveryAttempts = config.teamOutboxMaxAttempts();
@@ -141,12 +163,13 @@ public final class TeammateRunner {
             if (existing != null && existing.thread.isAlive()) return existing;
             TeamMailbox mailbox = new TeamMailbox(teamsRoot, team);
             final Teammate holder = new Teammate(team, name, null, mailbox);
+            holder.role = TeamRole.of(name);
             Thread t = new Thread(() -> runTeammate(team, holder),
                     "minion-teammate-" + n);
             t.setDaemon(true);
             holder.thread = t;   // 构造后注入（volatile 保证可见性）
             t.start();
-            eventLog.add("started: " + n);
+            eventLog.add("started: " + n + "（角色 " + holder.role + "）");
             return holder;
         });
     }
@@ -463,6 +486,9 @@ public final class TeammateRunner {
         return deliverReply(self, java.util.UUID.randomUUID().toString(), self.name, msg.from, "text", reply);
     }
 
+    /** 测试 / 扩展用：角色工具注册完之后，再按（角色, 注册表）登记别的工具 */
+    void extraTools(java.util.function.BiConsumer<String,ToolRegistry> registrar){extraToolRegistrar=registrar;}
+
     /** 单轮执行：复用成员持久 Session/AgentLoop/client；模型配置变化时只重建本成员的运行时。 */
     private String executeOneTurn(String team, Teammate self, String from, String prompt) {
         final String name = self.name;
@@ -475,8 +501,17 @@ public final class TeammateRunner {
             if(shared!=null)loop.runBudget=shared;
             Session session=runtime.session;
             int fromIndex=session.messages.size();
-            loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
-                    +"\n来自 "+from+" 的任务:\n"+prompt);
+            // W13：成员是后台线程（问 = 拒）；处在冒泡作用域且主界面支持时，需要用户决定的操作带着来源交给用户。
+            // 执行根就是可信根：worktree / 输出目录在 .minion 之下，不这样包的话成员连自己的文件都读写不了
+            final java.nio.file.Path trustedRoot=runtime.executionRoot==null?null:java.nio.file.Paths.get(runtime.executionRoot);
+            ConfirmGate.nonInteractiveWithin(trustedRoot, () -> ConfirmGate.bubblingFrom(
+                    "团队成员:"+team+"/"+name+"/"+self.role, () -> {
+                loop.runUserTurn("[teammate:" + name + "]\n角色要求: "+TeamPresets.rolePrompt(name)
+                        +"\n工具角色（"+self.role+"）："+TeamRole.brief(self.role)
+                        +(runtime.isolationNote==null?"":"\n"+runtime.isolationNote)
+                        +"\n来自 "+from+" 的任务:\n"+prompt);
+                return null;
+            }));
             boolean ok = loop.lastTurnSucceeded();
             String reply=null;
             // 只取本轮新追加的 assistant 消息，不能拿到上一轮结论
@@ -538,14 +573,20 @@ public final class TeammateRunner {
                     model.url,model.apiKey,model.modelName,model.thinking,model.reasoningEffort,
                     model.provider,model.maxOutputTokens,model.sessionId):clientFactory.apply(model);
             ToolRegistry registry=new ToolRegistry();
-            registry.register(new com.minion.core.tools.ReadTool(workspace));
-            registry.register(new com.minion.core.tools.GlobTool(workspace));
-            registry.register(new com.minion.core.tools.GrepTool(workspace));
-            // 成员以自己的运行时身份发信；TeamCreate / TeamDelete / shutdown_request 仍只由 lead 暴露。
-            registry.register(new TeamTools.SendMessageTool(workDir,this::wake,self.name));
-            ConfirmGate gate=new ConfirmGate(config,new ConfirmUi(){
+            String role=TeamRole.of(self.name);self.role=role;
+            String[] isolationNote={null};
+            Path executionRoot=registerRoleTools(registry,workspace,team,self,role,isolationNote);
+            self.executionRoot=executionRoot==null?null:executionRoot.toString();
+            // W13：主界面给了确认界面就用它（成员需要用户决定的操作冒泡过去）；没给仍是“问 = 拒”
+            ConfirmUi mainUi=confirmUiSupplier==null?null:confirmUiSupplier.get();
+            ConfirmGate gate=new ConfirmGate(config,mainUi==null?new ConfirmUi(){
                 @Override public Decision ask(String message){return Decision.REJECT;}
-            });
+            }:mainUi);
+            // 可信根：coder 是它的 worktree，其余成员是项目目录（只读成员和 office 要读项目里的输入文件；
+            // office 能写哪儿由角色口径管）。这条循环整条无人值守：门上记下冒泡来源，工具线程里也按“问即拒 / 冒泡”处理
+            java.nio.file.Path trustedRoot=executionRoot==null?Paths.get(workDir):executionRoot;
+            gate.setWorkspaceRoot(trustedRoot);
+            gate.setUnattended("团队成员:"+team+"/"+self.name+"/"+role,trustedRoot);
             loop=new com.minion.core.agent.AgentLoop(
                     llm,registry,new SystemPromptBuilder(workDir+"/project.md"),
                     gate,new com.minion.core.cli.HeadlessUi(null,session.id),null,workspace,session);
@@ -561,12 +602,118 @@ public final class TeammateRunner {
             loop.roundLimit=50;
             loop.runBudget=budgetSupplier==null?com.minion.core.agent.AgentRunBudget.unlimited():budgetSupplier.get();
             if(loop.runBudget==null)loop.runBudget=com.minion.core.agent.AgentRunBudget.unlimited();
-            return new PersistentRuntime(model,fingerprint,session,store,llm,loop);
+            return new PersistentRuntime(model,fingerprint,session,store,llm,loop,
+                    executionRoot==null?null:executionRoot.toString(),isolationNote[0]);
         }catch(Exception failed){
             if(loop!=null)try{loop.shutdown();}catch(Exception ignored){}
             if(llm!=null)try{llm.close();}catch(Exception ignored){}
             throw failed;
         }
+    }
+
+    /**
+     * W13：按角色给成员配工具（以前所有成员都只有读工具和发消息）。返回执行根——coder 的 worktree、
+     * office 的输出目录，只读成员为 null；isolationNote[0] 收到给这个成员的隔离说明（没有就是 null）。
+     */
+    private Path registerRoleTools(ToolRegistry registry,Workspace workspace,String team,Teammate self,String role,
+                                   String[] isolationNote){
+        Path executionRoot=null;
+        com.minion.core.agent.AgentToolPolicy policy=null;
+        Workspace toolWorkspace=workspace;
+        List<Tool> gated=new ArrayList<Tool>();
+        if(TeamRole.CODER.equals(role)){
+            Path worktree=coderWorktree(team,self);
+            if(worktree==null){
+                // 没有隔离就不放开写：后台成员直接改主目录，出了事没人拦
+                isolationNote[0]="当前项目不是 git 仓库（或还没有任何提交），没有隔离 worktree：这次只能查看，不能改代码；"
+                        +"要派代码任务请先把项目纳入 git 并提交一次。";
+            }else{
+                executionRoot=worktree;toolWorkspace=new Workspace(worktree.toString());
+                policy=new com.minion.core.agent.AgentToolPolicy(false,
+                        "Read,Glob,Grep,Write,Edit,MultiEdit,ApplyPatch,Git,Bash,Build",worktree.toString(),true);
+                policy.setMainRoot(workDir);
+                isolationNote[0]="你在自己的 git worktree 里工作："+worktree+"。主目录 "+workDir+" 不会自动带上你的改动，也不要去改它；"
+                        +"改完在里面用 Bash / Build / Git 验证（不 commit / push），回执里列出改动的文件（绝对路径）和实际跑过的验证，由 lead 决定怎么合入。";
+                gated.add(new com.minion.core.tools.WriteTool(toolWorkspace));
+                gated.add(new com.minion.core.tools.EditTool(toolWorkspace));
+                gated.add(new com.minion.core.tools.MultiEditTool(toolWorkspace));
+                gated.add(new com.minion.core.tools.ApplyPatchTool(toolWorkspace));
+                gated.add(new com.minion.core.tools.dev.GitTool(toolWorkspace));
+                gated.add(new com.minion.core.tools.BashTool(toolWorkspace,null,config));
+                gated.add(new com.minion.core.tools.dev.BuildTool(toolWorkspace,
+                        new com.minion.core.tools.python.PythonRuntime(config.pythonPath()),
+                        new com.minion.core.tools.dev.ProcessTool(toolWorkspace)));
+            }
+        }else if(TeamRole.OFFICE.equals(role)){
+            Path out=teamsRoot.resolve(team).resolve("workers").resolve(safeName(self.name)).resolve("out");
+            try{Files.createDirectories(out);}
+            catch(IOException cannotCreate){DiagnosticLog.warn("teammate",self.name+" 的输出目录建不出来: "+cannotCreate.getMessage());}
+            executionRoot=out;
+            policy=new com.minion.core.agent.AgentToolPolicy(false,"Read,Glob,Grep,Write,Edit,Document,Excel",out.toString());
+            isolationNote[0]="产物只能写到你的输出目录 "+out+"（用绝对路径）；读取输入文件用项目目录 "+workDir+"。";
+            com.minion.core.tools.python.PythonRuntime python=new com.minion.core.tools.python.PythonRuntime(config.pythonPath());
+            gated.add(new com.minion.core.tools.WriteTool(workspace));
+            gated.add(new com.minion.core.tools.EditTool(workspace));
+            gated.add(new com.minion.core.tools.data.DocumentTool(workspace,python,null));
+            gated.add(new com.minion.core.tools.data.ExcelTool(workspace,python,null));
+        }
+        registry.register(new com.minion.core.tools.ReadTool(toolWorkspace));
+        registry.register(new com.minion.core.tools.GlobTool(toolWorkspace));
+        registry.register(new com.minion.core.tools.GrepTool(toolWorkspace));
+        // 成员以自己的运行时身份发信；TeamCreate / TeamDelete / shutdown_request 仍只由 lead 暴露。
+        registry.register(new TeamTools.SendMessageTool(workDir,this::wake,self.name));
+        // 角色口径：口径外的调用在进权限门禁之前就拒绝；口径内的后面还有门禁和向主界面的冒泡
+        for(Tool tool:gated)registry.register(new TeamRoleTools.Gated(tool,policy,role));
+        java.util.function.BiConsumer<String,ToolRegistry> extra=extraToolRegistrar;
+        if(extra!=null)extra.accept(role,registry);
+        return executionRoot;
+    }
+
+    /**
+     * coder 的隔离 worktree：每个成员一个，从主仓库当前的 HEAD 游离检出，已存在就沿用（lead 合入之前它一直在）。
+     * 主目录不是 git 仓库 / 还没有任何提交 / 检出失败：返回 null（调用方按“只能查看”处理），不留半成品。
+     */
+    private Path coderWorktree(String team,Teammate self){
+        Path target=teamsRoot.resolve(team).resolve("worktrees").resolve(safeName(self.name)).toAbsolutePath().normalize();
+        try{
+            if(Files.isRegularFile(target.resolve(".git"),java.nio.file.LinkOption.NOFOLLOW_LINKS))return target;
+            if(Files.exists(target)){DiagnosticLog.warn("teammate",self.name+" 的 worktree 位置被别的东西占着: "+target);return null;}
+            java.util.List<String> rootQuery=java.util.Arrays.asList("rev-parse","--show-toplevel");
+            com.minion.core.tools.dev.GitCommand.Result top=com.minion.core.tools.dev.GitCommand.run(Paths.get(workDir),rootQuery,30000L,1024*1024);
+            if(top.exitCode!=0||top.truncated)return null;
+            Path repository=Paths.get(top.text().trim()).toAbsolutePath().normalize();
+            if(!com.minion.core.tools.PathsGuard.inside(repository.toString(),target)){
+                DiagnosticLog.warn("teammate","worktree 必须在仓库目录之内: "+target+" 仓库: "+repository);return null;
+            }
+            com.minion.core.tools.dev.GitCommand.Result head=com.minion.core.tools.dev.GitCommand.run(repository,
+                    java.util.Arrays.asList("rev-parse","--verify","HEAD"),30000L,1024*1024);
+            if(head.exitCode!=0||head.truncated)return null;
+            Files.createDirectories(target.getParent());
+            com.minion.core.tools.dev.GitCommand.Result added=com.minion.core.tools.dev.GitCommand.run(repository,
+                    java.util.Arrays.asList("worktree","add","--detach",target.toString(),head.text().trim()),config.worktreeTimeoutMs(),4*1024*1024);
+            if(added.exitCode!=0||added.truncated||!Files.isRegularFile(target.resolve(".git"),java.nio.file.LinkOption.NOFOLLOW_LINKS)){
+                discardWorktree(repository,target);
+                DiagnosticLog.warn("teammate",self.name+" 的 worktree 检出失败（已清理半成品）: "+added.text().trim());
+                return null;
+            }
+            eventLog.add("worktree: "+team+":"+self.name+" "+target);
+            return target;
+        }catch(Exception failed){
+            DiagnosticLog.warn("teammate",self.name+" 的 worktree 建不出来: "+failed.getMessage());
+            return null;
+        }
+    }
+
+    /** 检出失败留下的半成品：从 git 的 worktree 登记里摘掉，目录还在就删掉（只可能是这次 add 检出来的东西） */
+    private static void discardWorktree(Path repository,Path target){
+        try{com.minion.core.tools.dev.GitCommand.run(repository,
+                java.util.Arrays.asList("worktree","remove","--force",target.toString()),30000L,1024*1024);}catch(Exception ignored){ }
+        try{if(Files.exists(target))deleteRecursively(target);}catch(Exception left){DiagnosticLog.warn("teammate","半成品 worktree 没清掉，留给人工核对: "+left.getMessage());}
+    }
+    private static void deleteRecursively(Path dir)throws IOException{
+        if(Files.isDirectory(dir,java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            try(java.util.stream.Stream<Path> children=Files.list(dir)){for(Path child:(Iterable<Path>)children::iterator)deleteRecursively(child);}
+        Files.deleteIfExists(dir);
     }
 
     private static String fingerprint(ModelConfig m){

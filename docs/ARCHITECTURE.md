@@ -458,6 +458,17 @@ com.minion
 - 没有新的配置键，也没有回退键（开发说明未定义）：账本不可用时工作照常，只是面板里看不到。
 - 回归：`UnifiedJobLedgerTest` 11 项（协调子任务登记 / 完成 / 从账本行停止 / 主任务停止、起不来的记失败、自动化回合登记 / 不带引用不登记 / 从账本行停止 / 自身失败记失败、浏览器与未知种类的停止、账本坏了不拦工作、带中断标志的线程写得进账本且不丢标志），`BackgroundChildAgentTest` 新增 3 项，`BrowserDownloadLedgerTest` 8 项（本地 MockWebServer 回放 CDP），`BrowserDownloadLedgerWiringTest` 2 项，`WorkspaceRuntimePaneRowsTest` 3 项。A/B 见 Phase 2 记录。代码与离线单测通过，面板观感待内网实机验收。
 
+**团队成员：角色化工具集、worktree 隔离、权限冒泡（`TeammateRunner` / `TeamRole` / `TeamRoleTools`）**
+
+- 原来所有团队成员（`dev-review` 的 coder、`doc-audit` 的 drafter 等）都只有 Read / Glob / Grep 和发消息：coder 没法改代码，drafter 没法产出文档。现在按成员名推断角色（`TeamRole.of`）：预设里的名字优先（coder → coder；drafter / formatter → office；reviewer / verifier / fact-checker / lead → reviewer），其余按名字里的**整词**匹配（coder / developer / dev / programmer / implementer / engineer → coder；doc / writer / author / report / excel / pdf 等 → office），认不出来一律按只读。
+- `reviewer`：照旧只读。`coder`：Read / Glob / Grep + Write / Edit / MultiEdit / ApplyPatch + Git（只读）+ Bash + Build，全部包在 `TeamRoleTools.Gated` 里，口径沿用代码子任务的 `AgentToolPolicy(…, isolatedOutput=worktree, worktreeCommands=true)` + `WorktreeCommandPolicy`（联网 / 装包 / 改系统 / 后台进程 / git 写操作一律不行；Bash 不能带着回到主目录的路径）。`office`：Read / Glob / Grep + Write / Edit + Document + Excel，产物只能写进自己的输出目录 `.minion/teams/<team>/workers/<name>/out`。
+- worktree 隔离：每个 coder 一个 `.minion/teams/<team>/worktrees/<name>`，从主仓库当前 HEAD 游离检出，已存在就沿用（成员换模型、运行时重建时也是沿用这一份；lead 合入之前它一直在，不会自动清理）。主目录不是 git 仓库 / 还没有提交 / 检出失败时 coder **退回只读**并在提示里说明原因和出路——后台成员不隔离就直接改主目录，出了事没人拦。检出失败会清掉半成品。coder 的回执里列出改动文件（绝对路径）和实际跑过的验证，由 lead 决定怎么合入（不自动合并）。
+- 角色口径在**权限门禁之前**生效：`Gated.validateInput` 对口径外的调用返回带说明的失败（主循环的门禁前输入校验，不弹确认），执行层再兜一次底。过了 worktree 口径的 Bash 不再按“非只读”逐条确认（与子 Agent 同口径）。
+- 权限冒泡：团队成员是整条 `AgentLoop`，工具在**线程池**里执行，子 Agent 那套线程上的非交互 / 冒泡作用域传不到工具线程（离线测试抓到的）。所以给 `ConfirmGate` 加了门上的标记 `setUnattended(来源, 可信根)`：这条循环无人值守，需要用户决定的操作（Build 的 test / build、高危插件工具、越界读写）带着 `团队成员:<team>/<name>/<role>` 冒泡到主界面（`SessionManager` 把主会话同一套 `IdeConfirmUi` 交给 `TeammateRunner`），没人能回答时问即拒。可信根是 worktree（coder）或项目目录（其余），它之下的读写不按敏感路径逐次询问。
+- 与开发说明的出入：`coder` 的 Git 是只读（沿用现有 worktree 口径：提交会让逐文件合并验收对不上）；“权限冒泡”对 coder 实际触发的是 Build / 高危工具和越界访问，Bash 仍由 `WorktreeCommandPolicy` 先拦。
+- 没有新的配置键，也没有回退键（开发说明未定义）。worktree 检出超时沿用 `agent.worktree.timeoutMs`。
+- 回归：`TeammateRolesTest` 11 项（角色推断、coder 在隔离 worktree 里改文件并以相对路径读回、`git diff` 验证且主目录不动、reviewer 只读、coder 写主目录 / 提交 / 推送 / 联网 / 装包全被拒、office 只写输出目录、非 git 仓库时只读并说明、高危操作冒泡到主界面并带来源 / 被拒 / 无界面时照旧拒绝、worktree 跨消息复用、换模型重建运行时时沿用已有 worktree），`TeamRoleToolsTest` 4 项，`ConfirmGateBubbleTest` 新增 5 项（门上的无人值守标记）。A/B 见 Phase 2 记录。`SessionManager` 里那行界面接线没有离线单测；确认卡在主界面上的观感、真实模型按提示使用 worktree 的情况待内网实机验收。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```
