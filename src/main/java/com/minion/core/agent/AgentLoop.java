@@ -37,6 +37,9 @@ import java.util.concurrent.TimeUnit;
 
 /** 主 agent 循环：请求 → 工具执行 → 回传，拟结束回复经统一门禁确认。 */
 public class AgentLoop {
+    /** W17 拆分：实现搬到了 TurnDriver，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
+    final TurnDriver turnDriver = new TurnDriver(this);
+
     /** W17 拆分：实现搬到了 TurnRecoveryHandler，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final TurnRecoveryHandler turnRecoveryHandler = new TurnRecoveryHandler(this);
 
@@ -88,9 +91,9 @@ public class AgentLoop {
     ContextManager contextManager; // null = 不启用压缩；final 移除
     final Workspace workspace;
     final Session session;
-    private final ToolExecutionGuard executionGuard;
+    final ToolExecutionGuard executionGuard;
     private final SessionHooks sessionHooks;
-    private volatile boolean scheduledTurn;
+    volatile boolean scheduledTurn;
     public SessionHooks hooks(){return sessionHooks;}
     private JsonObject hookMetadata(){
         JsonObject out=new JsonObject();ToolOwner owner=toolOwners.get();
@@ -100,15 +103,13 @@ public class AgentLoop {
         return out;
     }
     final ReliabilityService reliability;
-    private final StopAdjudicator stopAdjudicator;
-    private final java.util.concurrent.atomic.AtomicLong executionGeneration=new java.util.concurrent.atomic.AtomicLong();
+    final StopAdjudicator stopAdjudicator;
+    final java.util.concurrent.atomic.AtomicLong executionGeneration=new java.util.concurrent.atomic.AtomicLong();
     /** Linearizes receipt adoption with generation invalidation, never held during disk I/O. */
-    private final Object artifactFence=new Object();
+    final Object artifactFence=new Object();
     final Object steeringFence=new Object(), sessionSaveLock=new Object();
     long steeringEpoch;
-    private void advanceExecutionGeneration() {
-        synchronized(artifactFence) { executionGeneration.incrementAndGet(); }
-    }
+    void advanceExecutionGeneration() { turnDriver.advanceExecutionGeneration(); }
     private final ThreadLocal<ToolOwner> toolOwners=new ThreadLocal<ToolOwner>();
     private static final class ToolOwner {
         final String sessionId,taskId;final long revision,generation;
@@ -205,10 +206,10 @@ public class AgentLoop {
     /** User-requested mode for the next turn; null keeps the current task mode. */
     private volatile ExecutionMode pendingExecutionMode;
     /** 路线图 T16：意图守卫的接线（默认 OFF，零行为变化）；发起、采纳、HINT 文本与 GATE 都在 IntentGate 里 */
-    private final IntentGate intentGate = new IntentGate();
+    final IntentGate intentGate = new IntentGate();
 
     volatile boolean interrupted = false;
-    private volatile boolean lastTurnSucceeded;
+    volatile boolean lastTurnSucceeded;
     public boolean lastTurnSucceeded() { return lastTurnSucceeded; }
     private volatile int lastTurnToolRounds;
     public int lastTurnToolRounds() { return lastTurnToolRounds; }
@@ -260,8 +261,8 @@ public class AgentLoop {
     private boolean recoverFromImageRejection() { return streamRecovery.recoverFromImageRejection(); }
     private long taskTokenLimit;
     private transient ContinuationBudget boundProgressBudget;
-    private volatile RuntimeJobRegistry runtimeJobs;
-    private volatile String runtimeJobProblem;
+    volatile RuntimeJobRegistry runtimeJobs;
+    volatile String runtimeJobProblem;
     private com.minion.core.tools.dev.ProcessTool boundProcessTool;
     private final java.util.Set<com.minion.core.tools.db.DbTool> boundDatabaseTools=java.util.Collections.newSetFromMap(
             new java.util.concurrent.ConcurrentHashMap<com.minion.core.tools.db.DbTool,Boolean>());
@@ -454,7 +455,7 @@ public class AgentLoop {
         }
         refreshTaskBudgetUsage();
     }
-    private void refreshTaskBudgetUsage() {
+    void refreshTaskBudgetUsage() {
         if (session.taskState.continuationBudget == null) return;
         long input = session.taskState.taskInputBaseline == null ? 0 : session.taskState.taskInputBaseline;
         long output = session.taskState.taskOutputBaseline == null ? 0 : session.taskState.taskOutputBaseline;
@@ -474,7 +475,7 @@ public class AgentLoop {
     volatile String[] fallbackChain = new String[0];
     volatile java.util.function.UnaryOperator<String> fallbackSwitch;
     /** §1.2 连续过载计数（529/overloaded_error）：≥3 触发降级或报"服务反复过载" */
-    private int consecutiveOverloads;
+    int consecutiveOverloads;
 
     // ==================== §1.4 长度升档 + §1.5 token 预算（默认值=V68 现状） ====================
     /** §1.4 总开关（llm.autoContinue.enabled 默认 true） */
@@ -721,12 +722,12 @@ public class AgentLoop {
     /** 武装/解除本会话工具只读门禁（计划/审查模式内部使用；宿主与测试可直呼） */
     public void armReadOnlyGuard(boolean on) { executionGuard.setReadOnlyTurn(on); }
     /** SessionStart 只在会话首次用户输入触发一次 */
-    private boolean ccSessionStarted;
+    boolean ccSessionStarted;
 
     public com.minion.core.hooks.HookSystem ccHookSystem() { return ccHookSystem; }
 
     /** 运行非工具类 Hook 事件；blocked 时返回原因（调用方决定是否中止），异常不外抛 */
-    private String runCcHook(String event, com.google.gson.JsonObject payload) {
+    String runCcHook(String event, com.google.gson.JsonObject payload) {
         try {
             com.minion.core.hooks.HookSystem hs = ccHookSystem;
             if (hs == null || !hs.enabled() || !hs.matches(event, "")) return null;
@@ -758,7 +759,7 @@ public class AgentLoop {
         p.addProperty("reason", reason == null ? "" : reason);
         notifyHook(com.minion.core.hooks.HookSystem.PERMISSION_DENIED, p);
     }
-    private boolean lengthEscalationUsed;
+    boolean lengthEscalationUsed;
     /** T14-A1：流恢复策略的宿主适配（包内匿名类，私有成员不出类） */
     private final RecoveryHost recoveryHost = new RecoveryHost() {
         @Override public Session session() { return AgentLoop.this.session(); }
@@ -819,9 +820,9 @@ public class AgentLoop {
     };
     /** T14-A2：压缩服务；AgentLoop 内 compactNow、压缩快照与采纳压缩为一行委托 */
     final CompactionService compaction = new CompactionService(compactionHost);
-    private Long turnTokenBudget;
-    private long turnUsedTokens, lastRoundTokens = -1, prevRoundTokens = -1;
-    private int budgetContinuations;
+    Long turnTokenBudget;
+    long turnUsedTokens, lastRoundTokens = -1, prevRoundTokens = -1;
+    int budgetContinuations;
 
     public void setModelFallback(String chainCsv, java.util.function.UnaryOperator<String> switcher) { turnRecoveryHandler.setModelFallback(chainCsv, switcher); }
 
@@ -831,29 +832,7 @@ public class AgentLoop {
 
     private boolean escalateMaxTokens() { return streamRecovery.escalateMaxTokens(); }
 
-    /**
-     * §1.5 预算 nudge：未达 90% 注入 meta 提醒并继续；达 90%/收益递减/续写穷尽返回 false（正常停）。
-     */
-    private boolean budgetNudgeWanted() {
-        Long b = turnTokenBudget;
-        if (b == null || b <= 0) return false;
-        long budget = b;
-        // 收益递减：已续写 ≥3 次且最近两轮增量都 <500 token
-        if (budgetContinuations >= 3 && lastRoundTokens >= 0 && lastRoundTokens < 500
-                && prevRoundTokens >= 0 && prevRoundTokens < 500) {
-            DiagnosticLog.info("budget", "收益递减停止：两轮增量 " + prevRoundTokens + "/" + lastRoundTokens);
-            return false;
-        }
-        if (turnUsedTokens >= budget * 9 / 10) return false;   // 达 90% 预算停止
-        if (budgetContinuations >= 10) return false;           // nudge 熔断（防预算过大无限续写）
-        budgetContinuations++;
-        int pct = (int) (turnUsedTokens * 100 / budget);
-        session.messages.add(Message.taskControl(
-                "[预算提醒] 本轮 token 预算 " + budget + "，已用约 " + pct
-                        + "%。继续完成剩余工作，不要总结、不要道歉；工作做完再交付。"));
-        persistSession();
-        return true;
-    }
+    boolean budgetNudgeWanted() { return turnDriver.budgetNudgeWanted(); }
     /** 工具空输出占位（配置 agent.emptyOutput.placeholder 注入；开启时成功空输出发「输出内容为空」占位） */
     public boolean emptyOutputPlaceholder = false;
     /** 连续工具失败止损阈值：达到后注入提醒让模型停止尝试并请求用户补充信息 */
@@ -1259,11 +1238,7 @@ public class AgentLoop {
 
     static boolean generalDecisionRecall(String text) { return PromptAssembler.generalDecisionRecall(text); }
 
-    private void configureTaskContext() {
-        retireOutdatedCoordination();
-        if (contextManager != null) contextManager.setTaskScope(session.taskState.id, session.taskState.revision(),
-                session.taskState.objective, session.taskState.latestRequirement());
-    }
+    void configureTaskContext() { turnDriver.configureTaskContext(); }
 
     static String clipMemorySource(String source) { return PromptAssembler.clipMemorySource(source); }
 
@@ -1737,100 +1712,23 @@ public class AgentLoop {
         return removed;
     }
 
-    public void runUserTurn(String input) { runUserTurn(input, null); }
+    public void runUserTurn(String input) { turnDriver.runUserTurn(input); }
 
-    public void runUserTurn(String input, List<ImagePart> images) {
-        runUserTurn(input, images, false);
-    }
+    public void runUserTurn(String input, List<ImagePart> images) { turnDriver.runUserTurn(input, images); }
 
-    /** A timer/file-triggered turn cannot silently acquire write, shell or child-agent permissions. */
-    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools){
-        runScheduledTurn(input,forceNewTask,allowedTools,null,null);
-    }
-    /** automation = {计划任务 id, 任务名}：这一回合代表它执行，登记进运行任务账本（面板上看得到、停得下） */
-    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation){
-        runScheduledTurn(input,forceNewTask,allowedTools,automation,null);
-    }
-    /** job = 这一回合代表的那项计划任务：带着用户在工作台授予的扩展授权（AutomationGrants）。授权只在本回合有效——
-     *  执行守卫与确认门各认一次（守卫决定计划任务回合里能不能调，确认门决定要不要问用户），回合结束两边都清掉 */
+    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools) { turnDriver.runScheduledTurn(input, forceNewTask, allowedTools); }
+    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation) { turnDriver.runScheduledTurn(input, forceNewTask, allowedTools, automation); }
     public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation,
-                                 com.minion.core.agent.LocalJobs.Job job){
-        scheduledTurn=true;
-        executionGuard.scheduledReadOnly(allowedTools);
-        final java.nio.file.Path workspaceRoot=java.nio.file.Paths.get(workspace.workDir()).toAbsolutePath().normalize();
-        java.nio.file.Path deliverDir=null;
-        if(job!=null&&job.grants!=null&&!job.grants.isEmpty()){
-            if(AutomationGrants.has(job.grants,AutomationGrants.DELIVER)&&job.deliverDir!=null&&!job.deliverDir.trim().isEmpty())
-                deliverDir=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),job.deliverDir).toAbsolutePath().normalize();
-            final java.nio.file.Path delivery=deliverDir;
-            executionGuard.scheduledGrant(job.grants,deliverDir,workspaceRoot);
-            if(confirmGate!=null)confirmGate.setScheduledGrant((name,args)->AutomationGrants.covers(job.grants,delivery,workspaceRoot,name,args));
-        }
-        pendingAutomation=automation;
-        try{runUserTurn(input,null,forceNewTask);}
-        finally{
-            executionGuard.clearScheduled();scheduledTurn=false;pendingAutomation=null;
-            if(confirmGate!=null)confirmGate.setScheduledGrant(null);
-            finishAutomation();
-        }
-    }
+                                 com.minion.core.agent.LocalJobs.Job job) { turnDriver.runScheduledTurn(input, forceNewTask, allowedTools, automation, job); }
     /** 等着登记的自动化回合：任务开始后才登记，账本记录归属它实际所在的那个任务 */
-    private String[] pendingAutomation;
-    private Object automationTicket;
-    private void startAutomationIfPending(){
-        String[] automation=pendingAutomation;if(automation==null)return;pendingAutomation=null;
-        automationTicket=trackBackgroundWork(AUTOMATION_JOB_KIND,"自动化："+firstLine(automation.length>1?automation[1]:""),
-                automation.length>0?automation[0]:null,null,com.minion.core.tools.BackgroundWorkLedger.RUNNING,null);
-    }
-    private void finishAutomation(){
-        Object ticket=automationTicket;automationTicket=null;if(ticket==null)return;
-        boolean ok=lastTurnSucceeded();
-        finishBackgroundWork(ticket,ok?com.minion.core.tools.BackgroundWorkLedger.COMPLETED
-                :interrupted?com.minion.core.tools.BackgroundWorkLedger.CANCELLED:com.minion.core.tools.BackgroundWorkLedger.FAILED,null,
-                ok?"自动化回合结束；是否达成以会话记录为准，这里不替计划任务下结论"
-                        :interrupted?"用户停止了自动化回合；计划任务转为暂停，等待人工处理"
-                        :"自动化回合没有完成（失败 / 被阻断）；计划任务转为暂停，等待人工处理");
-    }
+    String[] pendingAutomation;
+    Object automationTicket;
+    void startAutomationIfPending() { turnDriver.startAutomationIfPending(); }
+    void finishAutomation() { turnDriver.finishAutomation(); }
 
-    /** Queued inputs explicitly start a new task, even when their text says "continue". */
-    public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) {
-        refreshPluginSnapshot();   // 插件启用 / 停用 / 重载：本轮起生效（W8）
-        if (resetRunBudgetOnRootTurn) runBudget.beginRootRun();
-        // §1.2/§1.4/§1.5 每轮状态重置：过载计数、升档标记、token 预算
-        consecutiveOverloads = 0;
-        lengthEscalationUsed = false;
-        turnTokenBudget = budgetEnabled ? TokenBudget.parse(input) : null;
-        turnUsedTokens = 0;
-        lastRoundTokens = -1;
-        prevRoundTokens = -1;
-        budgetContinuations = 0;
-        // §4.7 生命周期事件：SessionStart（首条用户输入）与 UserPromptSubmit（阻断=丢弃本轮输入）
-        if (!ccSessionStarted) {
-            ccSessionStarted = true;
-            runCcHook(com.minion.core.hooks.HookSystem.SESSION_START, new com.google.gson.JsonObject());
-        }
-        com.google.gson.JsonObject promptPayload = new com.google.gson.JsonObject();
-        promptPayload.addProperty("prompt", input);
-        String promptBlocked = runCcHook(com.minion.core.hooks.HookSystem.USER_PROMPT_SUBMIT, promptPayload);
-        if (promptBlocked != null) {
-            lastTurnSucceeded = false;
-            ui.onError("UserPromptSubmit Hook 阻断，本轮输入未执行: " + promptBlocked);
-            return;
-        }
-        // 路线图 T16：异步发起意图检查（默认 OFF 时只推进回合序号）；结论只在 prepareTurn 里、确认是交互式新任务时才采纳
-        intentGate.beginTurn(input, images, llm, scheduledTurn, session.taskState.keepsTask(input, forceNewTask));
-        runTurn(input,images,forceNewTask,false);
-    }
+    public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) { turnDriver.runUserTurn(input, images, forceNewTask); }
 
-    /** Internal safe-boundary continuation; no fabricated user message or new task. */
-    public boolean runContinuationTurn() {
-        refreshPluginSnapshot();   // 续跑的轮次同样按当前插件快照走（W8）
-        refreshTaskBudgetUsage();
-        if(interrupted || Thread.currentThread().isInterrupted()
-                || !session.taskState.beginAutomaticContinuation()) return false;
-        runTurn(null,null,false,true);
-        return true;
-    }
+    public boolean runContinuationTurn() { return turnDriver.runContinuationTurn(); }
 
     /** 工具批执行与结果回填（路线图 T14-A3a，原 runTurn P8）。本相位没有跳出主循环的出口：
      *  调度、收割、回执登记、图像上下文注入、调度策略观察与落盘做完即返回，下一轮由主循环发起。 */
@@ -3127,53 +3025,8 @@ public class AgentLoop {
         ui.onContextStats(currentCtx, maxCtx); // 轮次结束兜底推送（含中断/异常路径）
     }
 
-    /**
-     * Turn-end memory extraction is deterministic and opt-in. It never consumes a model call and
-     * never verifies a candidate; the memory pane remains the only approval surface.
-     */
-    private void extractTurnMemoryCandidates(boolean taskCompleted, int rounds, boolean automatic,
-                                             long turnStartedAt, String taskId) {
-        if (automatic) return;
-        try {
-            ProjectMemoryStore store = new ProjectMemoryStore(java.nio.file.Paths.get(workspace.workDir()));
-            if (!store.autoExtractEnabled()) return;
-            AutoMemoryExtractor.Turn turn = new AutoMemoryExtractor.Turn();
-            turn.completed = taskCompleted && lastTurnSucceeded && "completed".equals(session.taskState.status);
-            turn.automatic = automatic;
-            turn.rounds = rounds;
-            turn.latestRequirement = null;
-            synchronized (session.messages) {
-                for (int i = session.messages.size() - 1; i >= 0; i--) {
-                    Message message = session.messages.get(i);
-                    if (message == null || message.ts < turnStartedAt || !message.isUserInstruction()) continue;
-                    turn.latestRequirement = message.content;
-                    break;
-                }
-            }
-            synchronized (session.taskState) {
-                turn.objective = session.taskState.objective;
-                if (session.taskState.evidence != null) for (TaskState.Evidence evidence : session.taskState.evidence) {
-                    if (evidence == null || evidence.time < turnStartedAt) continue;
-                    AutoMemoryExtractor.Signal signal = new AutoMemoryExtractor.Signal();
-                    signal.tool = evidence.tool;
-                    signal.success = evidence.success;
-                    signal.result = evidence.result;
-                    signal.time = evidence.time;
-                    turn.evidence.add(signal);
-                }
-            }
-            for (GeneratedArtifact artifact : session.artifactsSnapshot()) {
-                if (artifact != null && GeneratedArtifact.DELIVERABLE.equals(artifact.kind)
-                        && artifact.path != null && java.util.Objects.equals(taskId, artifact.taskId))
-                    turn.artifacts.add(artifact.path);
-            }
-            for (AutoMemoryExtractor.Candidate candidate : new AutoMemoryExtractor().extract(turn))
-                store.proposeCandidate(candidate, session.id);
-        } catch (Exception failed) {
-            DiagnosticLog.warn("memory", "turn-candidate-failed task=" + session.taskState.id
-                    + " cause=" + failed.getClass().getSimpleName() + ": " + failed.getMessage());
-        }
-    }
+    void extractTurnMemoryCandidates(boolean taskCompleted, int rounds, boolean automatic,
+                                             long turnStartedAt, String taskId) { turnDriver.extractTurnMemoryCandidates(taskCompleted, rounds, automatic, turnStartedAt, taskId); }
 
     String worktreeScopeNote() { return promptAssembler.worktreeScopeNote(); }
 
@@ -3440,17 +3293,8 @@ public class AgentLoop {
                             boolean withoutThinking, boolean forAction) throws LlmException { turnRecoveryHandler.streamChat(request, handler, withoutThinking, forAction); }
 
     /** 按模型 URL 共用的限流准入（同端点的会话与子 Agent 共用一个） */
-    private volatile ModelRequestAdmission admission;
-    ModelRequestAdmission admission(){
-        ModelRequestAdmission gate=admission;
-        if(gate==null)synchronized(this){
-            if(admission==null)admission=ModelRequestAdmission.forEndpoint(session.runtimeModelConfig==null?null:session.runtimeModelConfig.url);
-            gate=admission;
-        }
-        // W13：并发窗口的上限就是配置的并发子 Agent 数（agent.childConcurrency，运行期 child_capacity 覆盖）
-        gate.concurrencyLimit(childConcurrency);
-        return gate;
-    }
+    volatile ModelRequestAdmission admission;
+    ModelRequestAdmission admission() { return turnDriver.admission(); }
 
     void steeringFeedback(SteeringTracker.Request request,boolean feedback) {
         List<SteeringReceipt> changed;
@@ -3475,28 +3319,15 @@ public class AgentLoop {
         }
     }
 
-    /** 仅用于识别有明确下一步却无工具调用的阶段性回复；不能据此批准完成。 */
-    static boolean looksLikeInterimAnswer(String text) {
-        return ReplyHeuristics.looksLikeInterimAnswer(text);
-    }
+    static boolean looksLikeInterimAnswer(String text) { return TurnDriver.looksLikeInterimAnswer(text); }
 
-    /** 旧措辞诊断与测试兼容；生产waiting_user由统一结束核验决定。 */
-    static boolean looksLikeUserBlock(String text) {
-        return ReplyHeuristics.looksLikeUserBlock(text);
-    }
+    static boolean looksLikeUserBlock(String text) { return TurnDriver.looksLikeUserBlock(text); }
 
-    static boolean hasConcreteHumanDependency(String text,String blocking) {
-        return ReplyHeuristics.hasConcreteHumanDependency(text, blocking);
-    }
+    static boolean hasConcreteHumanDependency(String text,String blocking) { return TurnDriver.hasConcreteHumanDependency(text, blocking); }
 
-    private boolean hasStructuredWork() {
-        return stopAdjudicator.hasStructuredWork();
-    }
+    boolean hasStructuredWork() { return turnDriver.hasStructuredWork(); }
 
-    private StopGate.Snapshot stopSnapshot(String candidate,List<StopGate.Receipt> current,int historicalCount,int fromIndex) {
-        return stopAdjudicator.snapshot(candidate,current,historicalCount,fromIndex,
-                new StopAdjudicator.StopContext(childHost,runtimeJobs,runtimeJobProblem,this::hasPendingTodos));
-    }
+    StopGate.Snapshot stopSnapshot(String candidate,List<StopGate.Receipt> current,int historicalCount,int fromIndex) { return turnDriver.stopSnapshot(candidate, current, historicalCount, fromIndex); }
 
     private static final long CHILD_SLEEP_SLICE_MS=10*60*1000L;
     void settleChildrenAfterFailedTurn(boolean taskCompleted,String exitCode) { childOrchestrationFacade.settleChildrenAfterFailedTurn(taskCompleted, exitCode); }
@@ -3504,54 +3335,17 @@ public class AgentLoop {
         synchronized(session.pendingSupplements){return !session.pendingSupplements.isEmpty();}
     }
 
-    public String authorizedCheckpointStatus() {
-        StringBuilder b=new StringBuilder();List<FileEvidence> files;
-        synchronized(session.taskState){b.append("处理范围: ").append(session.taskState.processedRange).append("\n下一步: ").append(session.taskState.currentNextStep()==null?"旧计划已失效或未登记，按最新要求判断":session.taskState.currentNextStep());files=new ArrayList<FileEvidence>(session.taskState.checkpointFiles);}
-        for(FileEvidence file:files) {
-            String status="permission_denied";
-            try{if(evidencePathAllowed(java.nio.file.Paths.get(file.path)))status=file.verify();}catch(Exception ignored){}
-            b.append("\n文件 [").append(status).append("] ").append(file.path).append(" | ").append(file.size).append(" bytes | SHA256 ").append(file.sha256);
-        }
-        return b.toString();
-    }
+    public String authorizedCheckpointStatus() { return turnDriver.authorizedCheckpointStatus(); }
 
     static boolean isNormalStopFinish(String finish) { return TurnRecoveryHandler.isNormalStopFinish(finish); }
 
-    private static boolean isChecklistOrControlTool(String tool, String args) {
-        if (ProgressEvidencePolicy.controlOnly(tool, args)) return true;
-        return java.util.Arrays.asList("TaskCreate", "TaskUpdate", "TaskGet", "TaskList").contains(tool);
-    }
+    static boolean isChecklistOrControlTool(String tool, String args) { return TurnDriver.isChecklistOrControlTool(tool, args); }
 
-    private static boolean hasRealWorkReceipt(List<StopGate.Receipt> receipts) {
-        if (receipts == null) return false;
-        for (StopGate.Receipt r : receipts) {
-            if (r != null && !isChecklistOrControlTool(r.tool, r.args)) return true;
-        }
-        return false;
-    }
+    static boolean hasRealWorkReceipt(List<StopGate.Receipt> receipts) { return TurnDriver.hasRealWorkReceipt(receipts); }
 
-    private static boolean hasSuccessfulRealWorkReceipt(List<StopGate.Receipt> receipts) {
-        if (receipts == null) return false;
-        for (StopGate.Receipt r : receipts) {
-            if (r != null && r.ok && !isChecklistOrControlTool(r.tool, r.args)) return true;
-        }
-        return false;
-    }
+    static boolean hasSuccessfulRealWorkReceipt(List<StopGate.Receipt> receipts) { return TurnDriver.hasSuccessfulRealWorkReceipt(receipts); }
 
-    private boolean taskHasCurrentRevisionEvidence(long revision, boolean requireMutation) {
-        synchronized (session.taskState) {
-            String taskId = session.taskState.id;
-            if (taskId == null) return false;
-            for (int i = session.taskState.evidence.size() - 1; i >= 0; i--) {
-                TaskState.Evidence e = session.taskState.evidence.get(i);
-                if (e == null || !e.success || !taskId.equals(e.taskId) || !"root".equals(e.scope)) continue;
-                if (e.revision != null && e.revision.longValue() != revision) continue;
-                if (isChecklistOrControlTool(e.tool, "")) continue;
-                if (!requireMutation || Boolean.TRUE.equals(e.mutation)) return true;
-            }
-        }
-        return false;
-    }
+    boolean taskHasCurrentRevisionEvidence(long revision, boolean requireMutation) { return turnDriver.taskHasCurrentRevisionEvidence(revision, requireMutation); }
 
     static boolean looksLikeInterruptedReply(String text) { return TurnRecoveryHandler.looksLikeInterruptedReply(text); }
 
@@ -3571,64 +3365,18 @@ public class AgentLoop {
 
     static String repeatedControlAction(ToolCall call) { return StreamRecoveryPolicy.repeatedControlAction(call); }
 
-    /** Converts a repeated terminal checkpoint into a deterministic delivery once files are verified. */
-    private String checkpointLoopDeliveryReply(){
-        List<FileEvidence> candidates=new ArrayList<FileEvidence>();
-        String range;
-        synchronized(session.taskState){
-            range=session.taskState.processedRange;
-            for(FileEvidence file:session.taskState.checkpointFiles){
-                if(file==null||file.path==null||!userFacingDelivery(file.path))continue;
-                if(file.path.replace('\\','/').contains("/.session/tmp/"))continue;
-                if("unchanged".equals(file.verify()))candidates.add(file);
-            }
-            if(candidates.isEmpty()||range==null||range.trim().isEmpty())return null;
-            session.taskState.checkpoint("",range,candidates);
-        }
-        StringBuilder reply=new StringBuilder("任务已完成并生成以下成果：\n\n");
-        for(FileEvidence file:candidates){
-            java.nio.file.Path path=java.nio.file.Paths.get(file.path);
-            String title=path.getFileName().toString().replace("\\","\\\\")
-                    .replace("[","\\[").replace("]","\\]");
-            reply.append("- [").append(title).append("](<").append(path.toUri().toASCIIString()).append(">)")
-                    .append(" — ").append(file.size).append(" bytes\n");
-        }
-        reply.append("\n交付文件已通过存在性、稳定性和 SHA256 版本核验。\n\n")
-                .append(TASK_COMPLETE_MARKER);
-        return reply.toString();
-    }
+    String checkpointLoopDeliveryReply() { return turnDriver.checkpointLoopDeliveryReply(); }
 
     /** 面向用户的交付文件：扩展名表只有 DeliverableFormats 一份（工具写出的文件、回执、兜底扫描、F4 扫描共用） */
-    private static boolean userFacingDelivery(String path){ return DeliverableFormats.isDeliverable(path); }
+    static boolean userFacingDelivery(String path){ return DeliverableFormats.isDeliverable(path); }
 
-    /** 程序生成完成时间，不让模型猜测；历史中保留末尾完成标记。 */
-    private void appendCompletionTime(java.time.Clock clock) {
-        if (session.messages.isEmpty()) return;
-        Message reply = session.messages.get(session.messages.size() - 1);
-        if (reply.role != Message.Role.ASSISTANT || reply.content==null) return;
-        String line = completionTimeLine(clock);
-        String body = reply.content.trim();
-        if(hasTaskCompleteMarker(body)) body = body.substring(0, body.length() - TASK_COMPLETE_MARKER.length()).trim();
-        reply.content = body + "\n\n" + line + "\n\n" + TASK_COMPLETE_MARKER;
-        session.taskState.progress(reply.content);
-        ui.onTaskCompletionTime(line);
-    }
+    void appendCompletionTime(java.time.Clock clock) { turnDriver.appendCompletionTime(clock); }
 
-    static String completionTimeLine(java.time.Clock clock) {
-        return "完成时间：" + java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-                .withZone(java.time.ZoneId.of("Asia/Shanghai")).format(clock.instant()) + "（北京时间）";
-    }
+    static String completionTimeLine(java.time.Clock clock) { return TurnDriver.completionTimeLine(clock); }
 
-    static boolean hasTaskCompleteMarker(String text) {
-        return ReplyHeuristics.hasTaskCompleteMarker(text);
-    }
+    static boolean hasTaskCompleteMarker(String text) { return TurnDriver.hasTaskCompleteMarker(text); }
 
-    private boolean hasPendingTodos() {
-        synchronized(session.todos) {
-            for (TodoList.TodoItem item : session.todos.items) if (!item.done) return true;
-        }
-        return false;
-    }
+    boolean hasPendingTodos() { return turnDriver.hasPendingTodos(); }
 
     static String buildNoActionRecoveryHint(int attempt, boolean hadThinking) { return StreamRecoveryPolicy.buildNoActionRecoveryHint(attempt, hadThinking); }
 
@@ -3996,13 +3744,7 @@ public class AgentLoop {
 
     void reportRetryProgress(RetryProgress progress) { turnRecoveryHandler.reportRetryProgress(progress); }
 
-    private StopGate.Decision evaluateStop(StopGate.Snapshot snapshot) {
-        ui.onPhase(PHASE_VERIFYING);   // 仅界面遥测：完成度门禁核验中
-        try(com.minion.core.llm.PhaseTimings.Span span=phaseTimings.begin(com.minion.core.llm.PhaseTimings.Phase.FINAL_VERIFICATION)) {
-            return StopGate.evaluate(llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW),
-                    snapshot,session.usage::record,()->interrupted||Thread.currentThread().isInterrupted());
-        } finally { ui.onPhase(null); }
-    }
+    StopGate.Decision evaluateStop(StopGate.Snapshot snapshot) { return turnDriver.evaluateStop(snapshot); }
     synchronized void notifyCompressing(boolean active) { turnRecoveryHandler.notifyCompressing(active); }
 
     public String runSubAgent(JsonObject args) { return childOrchestrationFacade.runSubAgent(args); }
@@ -4023,4 +3765,9 @@ public class AgentLoop {
     ChildTaskCoordinator.Outcome runCoordinatedAssignment(ChildTaskHost host,ChildTaskCoordinator.Assignment assignment,
                                                                 ChildTaskCoordinator.Cancellation cancellation,String childId,
                                                                 String resolvedModel)throws Exception { return childOrchestrationFacade.runCoordinatedAssignment(host, assignment, cancellation, childId, resolvedModel); }
+
+    // ==================== W17 拆分：给协作者用的入口 ====================
+    /** 下面每个方法的声明被测试按源码核对（名字、可见性、出口数），不能放宽；协作者经这些包内可见的转调进入，行为与直接调用相同 */
+    /** W17 拆分：runTurn 的声明保持 private（测试按源码核对），协作者经此转调 */
+    void runTurnForCollaborator(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) { runTurn(input, images, forceNewTask, automatic); }
 }

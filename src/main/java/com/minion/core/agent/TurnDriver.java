@@ -1,0 +1,377 @@
+package com.minion.core.agent;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.minion.core.diagnostics.DiagnosticLog;
+import com.minion.core.context.ContextManager;
+import com.minion.core.context.AutoMemoryExtractor;
+import com.minion.core.context.ProjectMemoryStore;
+import com.minion.core.context.TokenCounter;
+import com.minion.core.llm.ImagePart;
+import com.minion.core.llm.LlmClient;
+import com.minion.core.llm.LlmException;
+import com.minion.core.llm.Message;
+import com.minion.core.llm.ToolCall;
+import com.minion.core.llm.Usage;
+import com.minion.core.llm.UsageTracker;
+import com.minion.core.skills.Skill;
+import com.minion.core.storage.SessionStore;
+import com.minion.core.storage.HistoryArchive;
+import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolArguments;
+import com.minion.core.tools.ToolRegistry;
+import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.Workspace;
+import com.minion.core.tools.confirm.ConfirmGate;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 回合外围与完成判定依据（W17 从 AgentLoop 拆出）：回合开始前的任务上下文配置、执行代次推进、
+ * 用户回合 / 定时回合 / 自动化 / 预算续写的入口、轮末记忆候选，以及判定是否收尾用到的依据
+ * （停止快照、真实工作回执、任务完成标记、待办、检查点回执）。
+ * 主循环的相位方法（runTurn / prepareTurn / admitUserInput / evaluateCompletionGate / finishTurn）
+ * 由 AgentLoopPhaseContractTest 按源码核对，留在 AgentLoop。
+ *
+ * <p>纯拆分：方法体原样搬过来，状态仍在 AgentLoop 里，经 agentLoop 读写；AgentLoop 上留一行转调。
+ */
+final class TurnDriver {
+
+    /** 回指原对象：这里的方法读写它的状态（纯拆分第一步，状态归属不动） */
+    private final AgentLoop agentLoop;
+
+    TurnDriver(AgentLoop agentLoop) { this.agentLoop = agentLoop; }
+
+    void advanceExecutionGeneration() {
+        synchronized(agentLoop.artifactFence) { agentLoop.executionGeneration.incrementAndGet(); }
+    }
+
+    /**
+     * §1.5 预算 nudge：未达 90% 注入 meta 提醒并继续；达 90%/收益递减/续写穷尽返回 false（正常停）。
+     */
+    boolean budgetNudgeWanted() {
+        Long b = agentLoop.turnTokenBudget;
+        if (b == null || b <= 0) return false;
+        long budget = b;
+        // 收益递减：已续写 ≥3 次且最近两轮增量都 <500 token
+        if (agentLoop.budgetContinuations >= 3 && agentLoop.lastRoundTokens >= 0 && agentLoop.lastRoundTokens < 500
+                && agentLoop.prevRoundTokens >= 0 && agentLoop.prevRoundTokens < 500) {
+            DiagnosticLog.info("budget", "收益递减停止：两轮增量 " + agentLoop.prevRoundTokens + "/" + agentLoop.lastRoundTokens);
+            return false;
+        }
+        if (agentLoop.turnUsedTokens >= budget * 9 / 10) return false;   // 达 90% 预算停止
+        if (agentLoop.budgetContinuations >= 10) return false;           // nudge 熔断（防预算过大无限续写）
+        agentLoop.budgetContinuations++;
+        int pct = (int) (agentLoop.turnUsedTokens * 100 / budget);
+        agentLoop.session.messages.add(Message.taskControl(
+                "[预算提醒] 本轮 token 预算 " + budget + "，已用约 " + pct
+                        + "%。继续完成剩余工作，不要总结、不要道歉；工作做完再交付。"));
+        agentLoop.persistSession();
+        return true;
+    }
+
+    void configureTaskContext() {
+        agentLoop.retireOutdatedCoordination();
+        if (agentLoop.contextManager != null) agentLoop.contextManager.setTaskScope(agentLoop.session.taskState.id, agentLoop.session.taskState.revision(),
+                agentLoop.session.taskState.objective, agentLoop.session.taskState.latestRequirement());
+    }
+
+    public void runUserTurn(String input) { runUserTurn(input, null); }
+
+    public void runUserTurn(String input, List<ImagePart> images) {
+        runUserTurn(input, images, false);
+    }
+
+    /** Queued inputs explicitly start a new task, even when their text says "continue". */
+    public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) {
+        agentLoop.refreshPluginSnapshot();   // 插件启用 / 停用 / 重载：本轮起生效（W8）
+        if (agentLoop.resetRunBudgetOnRootTurn) agentLoop.runBudget.beginRootRun();
+        // §1.2/§1.4/§1.5 每轮状态重置：过载计数、升档标记、token 预算
+        agentLoop.consecutiveOverloads = 0;
+        agentLoop.lengthEscalationUsed = false;
+        agentLoop.turnTokenBudget = agentLoop.budgetEnabled ? TokenBudget.parse(input) : null;
+        agentLoop.turnUsedTokens = 0;
+        agentLoop.lastRoundTokens = -1;
+        agentLoop.prevRoundTokens = -1;
+        agentLoop.budgetContinuations = 0;
+        // §4.7 生命周期事件：SessionStart（首条用户输入）与 UserPromptSubmit（阻断=丢弃本轮输入）
+        if (!agentLoop.ccSessionStarted) {
+            agentLoop.ccSessionStarted = true;
+            agentLoop.runCcHook(com.minion.core.hooks.HookSystem.SESSION_START, new com.google.gson.JsonObject());
+        }
+        com.google.gson.JsonObject promptPayload = new com.google.gson.JsonObject();
+        promptPayload.addProperty("prompt", input);
+        String promptBlocked = agentLoop.runCcHook(com.minion.core.hooks.HookSystem.USER_PROMPT_SUBMIT, promptPayload);
+        if (promptBlocked != null) {
+            agentLoop.lastTurnSucceeded = false;
+            agentLoop.ui.onError("UserPromptSubmit Hook 阻断，本轮输入未执行: " + promptBlocked);
+            return;
+        }
+        // 路线图 T16：异步发起意图检查（默认 OFF 时只推进回合序号）；结论只在 prepareTurn 里、确认是交互式新任务时才采纳
+        agentLoop.intentGate.beginTurn(input, images, agentLoop.llm, agentLoop.scheduledTurn, agentLoop.session.taskState.keepsTask(input, forceNewTask));
+        agentLoop.runTurnForCollaborator(input,images,forceNewTask,false);
+    }
+
+    /** A timer/file-triggered turn cannot silently acquire write, shell or child-agent permissions. */
+    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools){
+        runScheduledTurn(input,forceNewTask,allowedTools,null,null);
+    }
+
+    /** automation = {计划任务 id, 任务名}：这一回合代表它执行，登记进运行任务账本（面板上看得到、停得下） */
+    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation){
+        runScheduledTurn(input,forceNewTask,allowedTools,automation,null);
+    }
+
+    /** job = 这一回合代表的那项计划任务：带着用户在工作台授予的扩展授权（AutomationGrants）。授权只在本回合有效——
+     *  执行守卫与确认门各认一次（守卫决定计划任务回合里能不能调，确认门决定要不要问用户），回合结束两边都清掉 */
+    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation,
+                                 com.minion.core.agent.LocalJobs.Job job){
+        agentLoop.scheduledTurn=true;
+        agentLoop.executionGuard.scheduledReadOnly(allowedTools);
+        final java.nio.file.Path workspaceRoot=java.nio.file.Paths.get(agentLoop.workspace.workDir()).toAbsolutePath().normalize();
+        java.nio.file.Path deliverDir=null;
+        if(job!=null&&job.grants!=null&&!job.grants.isEmpty()){
+            if(AutomationGrants.has(job.grants,AutomationGrants.DELIVER)&&job.deliverDir!=null&&!job.deliverDir.trim().isEmpty())
+                deliverDir=com.minion.core.tools.PathsGuard.resolve(agentLoop.workspace.cwd().toString(),job.deliverDir).toAbsolutePath().normalize();
+            final java.nio.file.Path delivery=deliverDir;
+            agentLoop.executionGuard.scheduledGrant(job.grants,deliverDir,workspaceRoot);
+            if(agentLoop.confirmGate!=null)agentLoop.confirmGate.setScheduledGrant((name,args)->AutomationGrants.covers(job.grants,delivery,workspaceRoot,name,args));
+        }
+        agentLoop.pendingAutomation=automation;
+        try{runUserTurn(input,null,forceNewTask);}
+        finally{
+            agentLoop.executionGuard.clearScheduled();agentLoop.scheduledTurn=false;agentLoop.pendingAutomation=null;
+            if(agentLoop.confirmGate!=null)agentLoop.confirmGate.setScheduledGrant(null);
+            finishAutomation();
+        }
+    }
+
+    void startAutomationIfPending(){
+        String[] automation=agentLoop.pendingAutomation;if(automation==null)return;agentLoop.pendingAutomation=null;
+        agentLoop.automationTicket=agentLoop.trackBackgroundWork(AgentLoop.AUTOMATION_JOB_KIND,"自动化："+AgentLoop.firstLine(automation.length>1?automation[1]:""),
+                automation.length>0?automation[0]:null,null,com.minion.core.tools.BackgroundWorkLedger.RUNNING,null);
+    }
+
+    void finishAutomation(){
+        Object ticket=agentLoop.automationTicket;agentLoop.automationTicket=null;if(ticket==null)return;
+        boolean ok=agentLoop.lastTurnSucceeded();
+        agentLoop.finishBackgroundWork(ticket,ok?com.minion.core.tools.BackgroundWorkLedger.COMPLETED
+                :agentLoop.interrupted?com.minion.core.tools.BackgroundWorkLedger.CANCELLED:com.minion.core.tools.BackgroundWorkLedger.FAILED,null,
+                ok?"自动化回合结束；是否达成以会话记录为准，这里不替计划任务下结论"
+                        :agentLoop.interrupted?"用户停止了自动化回合；计划任务转为暂停，等待人工处理"
+                        :"自动化回合没有完成（失败 / 被阻断）；计划任务转为暂停，等待人工处理");
+    }
+
+    /** Internal safe-boundary continuation; no fabricated user message or new task. */
+    public boolean runContinuationTurn() {
+        agentLoop.refreshPluginSnapshot();   // 续跑的轮次同样按当前插件快照走（W8）
+        agentLoop.refreshTaskBudgetUsage();
+        if(agentLoop.interrupted || Thread.currentThread().isInterrupted()
+                || !agentLoop.session.taskState.beginAutomaticContinuation()) return false;
+        agentLoop.runTurnForCollaborator(null,null,false,true);
+        return true;
+    }
+
+    /**
+     * Turn-end memory extraction is deterministic and opt-in. It never consumes a model call and
+     * never verifies a candidate; the memory pane remains the only approval surface.
+     */
+    void extractTurnMemoryCandidates(boolean taskCompleted, int rounds, boolean automatic,
+                                             long turnStartedAt, String taskId) {
+        if (automatic) return;
+        try {
+            ProjectMemoryStore store = new ProjectMemoryStore(java.nio.file.Paths.get(agentLoop.workspace.workDir()));
+            if (!store.autoExtractEnabled()) return;
+            AutoMemoryExtractor.Turn turn = new AutoMemoryExtractor.Turn();
+            turn.completed = taskCompleted && agentLoop.lastTurnSucceeded && "completed".equals(agentLoop.session.taskState.status);
+            turn.automatic = automatic;
+            turn.rounds = rounds;
+            turn.latestRequirement = null;
+            synchronized (agentLoop.session.messages) {
+                for (int i = agentLoop.session.messages.size() - 1; i >= 0; i--) {
+                    Message message = agentLoop.session.messages.get(i);
+                    if (message == null || message.ts < turnStartedAt || !message.isUserInstruction()) continue;
+                    turn.latestRequirement = message.content;
+                    break;
+                }
+            }
+            synchronized (agentLoop.session.taskState) {
+                turn.objective = agentLoop.session.taskState.objective;
+                if (agentLoop.session.taskState.evidence != null) for (TaskState.Evidence evidence : agentLoop.session.taskState.evidence) {
+                    if (evidence == null || evidence.time < turnStartedAt) continue;
+                    AutoMemoryExtractor.Signal signal = new AutoMemoryExtractor.Signal();
+                    signal.tool = evidence.tool;
+                    signal.success = evidence.success;
+                    signal.result = evidence.result;
+                    signal.time = evidence.time;
+                    turn.evidence.add(signal);
+                }
+            }
+            for (GeneratedArtifact artifact : agentLoop.session.artifactsSnapshot()) {
+                if (artifact != null && GeneratedArtifact.DELIVERABLE.equals(artifact.kind)
+                        && artifact.path != null && java.util.Objects.equals(taskId, artifact.taskId))
+                    turn.artifacts.add(artifact.path);
+            }
+            for (AutoMemoryExtractor.Candidate candidate : new AutoMemoryExtractor().extract(turn))
+                store.proposeCandidate(candidate, agentLoop.session.id);
+        } catch (Exception failed) {
+            DiagnosticLog.warn("memory", "turn-candidate-failed task=" + agentLoop.session.taskState.id
+                    + " cause=" + failed.getClass().getSimpleName() + ": " + failed.getMessage());
+        }
+    }
+
+    ModelRequestAdmission admission(){
+        ModelRequestAdmission gate=agentLoop.admission;
+        if(gate==null)synchronized(agentLoop){
+            if(agentLoop.admission==null)agentLoop.admission=ModelRequestAdmission.forEndpoint(agentLoop.session.runtimeModelConfig==null?null:agentLoop.session.runtimeModelConfig.url);
+            gate=agentLoop.admission;
+        }
+        // W13：并发窗口的上限就是配置的并发子 Agent 数（agent.childConcurrency，运行期 child_capacity 覆盖）
+        gate.concurrencyLimit(agentLoop.childConcurrency);
+        return gate;
+    }
+
+    /** 仅用于识别有明确下一步却无工具调用的阶段性回复；不能据此批准完成。 */
+    static boolean looksLikeInterimAnswer(String text) {
+        return ReplyHeuristics.looksLikeInterimAnswer(text);
+    }
+
+    /** 旧措辞诊断与测试兼容；生产waiting_user由统一结束核验决定。 */
+    static boolean looksLikeUserBlock(String text) {
+        return ReplyHeuristics.looksLikeUserBlock(text);
+    }
+
+    static boolean hasConcreteHumanDependency(String text,String blocking) {
+        return ReplyHeuristics.hasConcreteHumanDependency(text, blocking);
+    }
+
+    boolean hasStructuredWork() {
+        return agentLoop.stopAdjudicator.hasStructuredWork();
+    }
+
+    StopGate.Snapshot stopSnapshot(String candidate,List<StopGate.Receipt> current,int historicalCount,int fromIndex) {
+        return agentLoop.stopAdjudicator.snapshot(candidate,current,historicalCount,fromIndex,
+                new StopAdjudicator.StopContext(agentLoop.childHost,agentLoop.runtimeJobs,agentLoop.runtimeJobProblem,agentLoop::hasPendingTodos));
+    }
+
+    public String authorizedCheckpointStatus() {
+        StringBuilder b=new StringBuilder();List<FileEvidence> files;
+        synchronized(agentLoop.session.taskState){b.append("处理范围: ").append(agentLoop.session.taskState.processedRange).append("\n下一步: ").append(agentLoop.session.taskState.currentNextStep()==null?"旧计划已失效或未登记，按最新要求判断":agentLoop.session.taskState.currentNextStep());files=new ArrayList<FileEvidence>(agentLoop.session.taskState.checkpointFiles);}
+        for(FileEvidence file:files) {
+            String status="permission_denied";
+            try{if(agentLoop.evidencePathAllowed(java.nio.file.Paths.get(file.path)))status=file.verify();}catch(Exception ignored){}
+            b.append("\n文件 [").append(status).append("] ").append(file.path).append(" | ").append(file.size).append(" bytes | SHA256 ").append(file.sha256);
+        }
+        return b.toString();
+    }
+
+    static boolean isChecklistOrControlTool(String tool, String args) {
+        if (ProgressEvidencePolicy.controlOnly(tool, args)) return true;
+        return java.util.Arrays.asList("TaskCreate", "TaskUpdate", "TaskGet", "TaskList").contains(tool);
+    }
+
+    static boolean hasRealWorkReceipt(List<StopGate.Receipt> receipts) {
+        if (receipts == null) return false;
+        for (StopGate.Receipt r : receipts) {
+            if (r != null && !isChecklistOrControlTool(r.tool, r.args)) return true;
+        }
+        return false;
+    }
+
+    static boolean hasSuccessfulRealWorkReceipt(List<StopGate.Receipt> receipts) {
+        if (receipts == null) return false;
+        for (StopGate.Receipt r : receipts) {
+            if (r != null && r.ok && !isChecklistOrControlTool(r.tool, r.args)) return true;
+        }
+        return false;
+    }
+
+    boolean taskHasCurrentRevisionEvidence(long revision, boolean requireMutation) {
+        synchronized (agentLoop.session.taskState) {
+            String taskId = agentLoop.session.taskState.id;
+            if (taskId == null) return false;
+            for (int i = agentLoop.session.taskState.evidence.size() - 1; i >= 0; i--) {
+                TaskState.Evidence e = agentLoop.session.taskState.evidence.get(i);
+                if (e == null || !e.success || !taskId.equals(e.taskId) || !"root".equals(e.scope)) continue;
+                if (e.revision != null && e.revision.longValue() != revision) continue;
+                if (isChecklistOrControlTool(e.tool, "")) continue;
+                if (!requireMutation || Boolean.TRUE.equals(e.mutation)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Converts a repeated terminal checkpoint into a deterministic delivery once files are verified. */
+    String checkpointLoopDeliveryReply(){
+        List<FileEvidence> candidates=new ArrayList<FileEvidence>();
+        String range;
+        synchronized(agentLoop.session.taskState){
+            range=agentLoop.session.taskState.processedRange;
+            for(FileEvidence file:agentLoop.session.taskState.checkpointFiles){
+                if(file==null||file.path==null||!AgentLoop.userFacingDelivery(file.path))continue;
+                if(file.path.replace('\\','/').contains("/.session/tmp/"))continue;
+                if("unchanged".equals(file.verify()))candidates.add(file);
+            }
+            if(candidates.isEmpty()||range==null||range.trim().isEmpty())return null;
+            agentLoop.session.taskState.checkpoint("",range,candidates);
+        }
+        StringBuilder reply=new StringBuilder("任务已完成并生成以下成果：\n\n");
+        for(FileEvidence file:candidates){
+            java.nio.file.Path path=java.nio.file.Paths.get(file.path);
+            String title=path.getFileName().toString().replace("\\","\\\\")
+                    .replace("[","\\[").replace("]","\\]");
+            reply.append("- [").append(title).append("](<").append(path.toUri().toASCIIString()).append(">)")
+                    .append(" — ").append(file.size).append(" bytes\n");
+        }
+        reply.append("\n交付文件已通过存在性、稳定性和 SHA256 版本核验。\n\n")
+                .append(AgentLoop.TASK_COMPLETE_MARKER);
+        return reply.toString();
+    }
+
+    /** 程序生成完成时间，不让模型猜测；历史中保留末尾完成标记。 */
+    void appendCompletionTime(java.time.Clock clock) {
+        if (agentLoop.session.messages.isEmpty()) return;
+        Message reply = agentLoop.session.messages.get(agentLoop.session.messages.size() - 1);
+        if (reply.role != Message.Role.ASSISTANT || reply.content==null) return;
+        String line = completionTimeLine(clock);
+        String body = reply.content.trim();
+        if(hasTaskCompleteMarker(body)) body = body.substring(0, body.length() - AgentLoop.TASK_COMPLETE_MARKER.length()).trim();
+        reply.content = body + "\n\n" + line + "\n\n" + AgentLoop.TASK_COMPLETE_MARKER;
+        agentLoop.session.taskState.progress(reply.content);
+        agentLoop.ui.onTaskCompletionTime(line);
+    }
+
+    static String completionTimeLine(java.time.Clock clock) {
+        return "完成时间：" + java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+                .withZone(java.time.ZoneId.of("Asia/Shanghai")).format(clock.instant()) + "（北京时间）";
+    }
+
+    static boolean hasTaskCompleteMarker(String text) {
+        return ReplyHeuristics.hasTaskCompleteMarker(text);
+    }
+
+    boolean hasPendingTodos() {
+        synchronized(agentLoop.session.todos) {
+            for (TodoList.TodoItem item : agentLoop.session.todos.items) if (!item.done) return true;
+        }
+        return false;
+    }
+
+    StopGate.Decision evaluateStop(StopGate.Snapshot snapshot) {
+        agentLoop.ui.onPhase(AgentLoop.PHASE_VERIFYING);   // 仅界面遥测：完成度门禁核验中
+        try(com.minion.core.llm.PhaseTimings.Span span=agentLoop.phaseTimings.begin(com.minion.core.llm.PhaseTimings.Phase.FINAL_VERIFICATION)) {
+            return StopGate.evaluate(agentLoop.llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW),
+                    snapshot,agentLoop.session.usage::record,()->agentLoop.interrupted||Thread.currentThread().isInterrupted());
+        } finally { agentLoop.ui.onPhase(null); }
+    }
+
+}
