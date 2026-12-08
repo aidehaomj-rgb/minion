@@ -132,6 +132,16 @@ public class SessionManager {
         /** 会话被删除（deleteSession / deleteWorkspace 均通知，含非当前空间）：UI 清理页签与缓存 */
         default void onSessionDeleted(SessionHandle h) { }
         default void onSessionQueueChanged(SessionHandle h) { }
+        /** W14：用户点了「任务结束」的气泡通知——对话已经打开（focusFromNotification 里），界面把主窗口提到前面 */
+        default void onNotificationClicked(SessionHandle h) { }
+    }
+
+    /** W14：用户点了气泡通知。打开对应的对话（在别的项目里也行，加载完再切过去），再通知界面把窗口提到前面。
+     *  通知通道在 JavaFX 线程上调用它 */
+    public void focusFromNotification(final SessionHandle h) {
+        if (h == null || h.deleted) return;
+        openSessionAcrossProjects(h, null);
+        for (Listener l : listeners) l.onNotificationClicked(h);
     }
 
     /** 删除工作空间时等待会话退出的总超时（秒）：AgentLoop 中断后走退出落盘路径，正常远快于此 */
@@ -493,12 +503,13 @@ public class SessionManager {
                 }
                 h.closeRetired();
             }
-            // §10.8 通知：任务结束（Notification hook 先行；失败不影响主任务）
+            // §10.8 通知：任务结束（Notification hook 先行；失败不影响主任务）。点一下通知就回到这个对话（W14）
             notifier().notify(h.loop == null ? null : h.loop.ccHookSystem(), "Minion 任务结束",
                     (h.title == null ? h.id : h.title) + " — "
                             + ("completed".equals(h.session.taskState.status) ? "已完成"
                                     : "paused".equals(h.session.taskState.status)
-                                            ? "已暂停（" + h.session.taskState.pauseCode + "）" : "已停止"));
+                                            ? "已暂停（" + h.session.taskState.pauseCode + "）" : "已停止"),
+                    () -> focusFromNotification(h));
         }
         for (Listener l : listeners) l.onSessionRunningChanged(h, running);
     }
@@ -3528,10 +3539,20 @@ public class SessionManager {
         send(h,text,images,queuedTask,null);
     }
 
+    /** 计划任务的提示词。带扩展授权的任务（W14）在后面附上用户授予了什么、交付目录在哪——模型得知道，用户回看记录也看得见 */
+    static String scheduledPrompt(com.minion.core.agent.LocalJobs.Job job) {
+        if (job.grants == null || job.grants.isEmpty()) return job.prompt;
+        StringBuilder note = new StringBuilder(job.prompt).append("\n\n[自动化授权] 用户已授权本任务使用：")
+                .append(com.minion.core.agent.AutomationGrants.describe(job.grants));
+        if (com.minion.core.agent.AutomationGrants.has(job.grants, com.minion.core.agent.AutomationGrants.DELIVER))
+            note.append("；交付目录：").append(job.deliverDir).append("（文档类产物只能写进这个目录）");
+        return note.append("。授权只对本回合有效。").toString();
+    }
+
     private void sendScheduled(final SessionHandle h,final com.minion.core.agent.LocalJobs.Job job){
         try {
             if(!ensureLoaded(h)){finishScheduled(h,job,false);return;}
-            send(h,job.prompt,null,true,job);
+            send(h,scheduledPrompt(job),null,true,job);
         } catch(RuntimeException e){finishScheduled(h,job,false);reportJobError(h,e);}
     }
 
@@ -3596,7 +3617,7 @@ public class SessionManager {
                             }
                             // W13：带上计划任务 id / 名称，这一回合登记进运行任务账本（右侧「运行」面板看得到、停得下）
                             else if(scheduledTurn)h.loop.runScheduledTurn(currentText,forceNew,new java.util.HashSet<String>(scheduledJob.allowedTools),
-                                    new String[]{scheduledJob.id,scheduledJob.title});
+                                    new String[]{scheduledJob.id,scheduledJob.title},scheduledJob);   // W14：任务自带的扩展授权只在本回合有效
                             else h.loop.runUserTurn(currentText, currentImages, forceNew);
                             if(!dispatchTimingRecorded){h.loop.recordQueueWait(dispatchQueueMillis);dispatchTimingRecorded=true;}
                             synchronized(h) {

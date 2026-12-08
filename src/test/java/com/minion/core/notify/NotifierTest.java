@@ -126,4 +126,44 @@ public class NotifierTest {
         assertTrue(received.contains("hello-notify"));
         assertTrue(received.contains("Notification"));
     }
+
+    // ==================== W14：点一下通知回到对应的对话 ====================
+
+    /** 点击动作原样交给发送通道；发的时候不执行，用户点了才执行。老调用方（不带点击动作）传下去的是 null */
+    @Test public void clickHandlerReachesTheSenderAndRunsOnlyWhenClicked() {
+        final java.util.List<Runnable> clicks = new java.util.ArrayList<Runnable>();
+        final int[] sent = {0};
+        Notifier.Sender clickable = new Notifier.Sender() {
+            @Override public boolean send(String title, String message) { throw new AssertionError("带点击动作的发送应走三参数的 send"); }
+            @Override public boolean send(String title, String message, Runnable onClick) { sent[0]++; clicks.add(onClick); return true; }
+        };
+        Notifier n = new Notifier("tray", clickable);
+        final int[] ran = {0};
+        n.notify(null, "Minion 任务结束", "日报 — 已完成", () -> ran[0]++);
+        assertEquals(1, sent[0]);
+        assertEquals("发送时不执行点击动作", 0, ran[0]);
+        assertNotNull(clicks.get(0));
+        clicks.get(0).run();
+        assertEquals("点了气泡才执行", 1, ran[0]);
+        n.notify(null, "标题", "内容");
+        assertEquals("不带点击动作的老调用方：传下去的是 null", 2, clicks.size());
+        assertNull(clicks.get(1));
+    }
+
+    /** 只实现了两参数 send 的通道（以及声音）：带不带点击动作都照常发送，不出错，也不执行点击 */
+    @Test public void aSenderWithoutClickSupportStillSends() {
+        final int[] sent = {0};
+        Notifier.Sender legacy = (title, message) -> { sent[0]++; return true; };
+        Notifier n = new Notifier("tray", legacy);
+        n.notify(null, "标题", "内容", () -> { throw new AssertionError("没有可点的东西，不应执行点击"); });
+        assertEquals(1, sent[0]);
+    }
+
+    /** 通道不可用降级为声音：点击动作不会落到别的通道上去执行，也不抛异常 */
+    @Test public void fallingBackToSoundNeverRunsTheClickHandler() {
+        Notifier n = new Notifier("tray", (title, message) -> false);   // 托盘建不起来
+        n.notify(null, "标题", "内容", () -> { throw new AssertionError("声音通道没有可点的东西"); });
+        Notifier sound = new Notifier("sound", (title, message) -> { throw new AssertionError("声音通道不走注入的发送器"); });
+        sound.notify(null, "标题", "内容", () -> { throw new AssertionError("声音通道没有可点的东西"); });
+    }
 }

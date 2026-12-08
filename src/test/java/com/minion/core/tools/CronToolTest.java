@@ -49,4 +49,54 @@ public class CronToolTest {
         assertFalse(cron.execute(args("{\"action\":\"pause\"}")).ok);
         assertFalse(cron.execute(args("{\"action\":\"remove\",\"id\":\"\"}")).ok);
     }
+
+    // ==================== W14：标准 Cron 时间表；扩展授权模型给不了 ====================
+
+    /** 带上 cron 就是按标准 5 字段时间表触发的任务；照样默认停用，等用户在工作台启用 */
+    @Test public void aStandardCronScheduleRegistersADisabledCronJob() throws Exception {
+        CronTool cron = tool();
+        ToolResult added = cron.execute(args(
+                "{\"action\":\"add\",\"title\":\"工作日晨报\",\"prompt\":\"汇总今日进展\",\"cron\":\"0 9 * * 1-5\"}"));
+        assertTrue(added.output, added.ok);
+        assertTrue(added.output, added.output.contains("按 Cron「0 9 * * 1-5」"));
+        assertTrue(added.output, added.output.contains("默认未启用"));
+        LocalJobs.Job job = new ArrayList<>(cron.jobs().snapshot()).get(0);
+        assertEquals("cron", job.kind);
+        assertEquals("0 9 * * 1-5", job.cron);
+        assertFalse(job.enabled);
+        assertTrue("没有用户确认过：登记不出扩展授权", job.grants.isEmpty());
+        String listed = cron.execute(args("{\"action\":\"list\"}")).output;
+        assertTrue(listed, listed.contains("按 Cron「0 9 * * 1-5」"));
+        assertTrue(listed, listed.contains("工作日晨报"));
+    }
+
+    @Test public void aBrokenOrImpossibleCronIsRejected() throws Exception {
+        CronTool cron = tool();
+        ToolResult fields = cron.execute(args("{\"action\":\"add\",\"prompt\":\"x\",\"cron\":\"9 * * *\"}"));
+        assertFalse(fields.ok);
+        assertTrue(fields.output, fields.output.contains("5 个字段"));
+        ToolResult never = cron.execute(args("{\"action\":\"add\",\"prompt\":\"x\",\"cron\":\"0 0 30 2 *\"}"));
+        assertFalse(never.ok);
+        assertTrue(never.output, never.output.contains("等不到触发日期"));
+        assertTrue("被拒的登记什么都不留", cron.jobs().snapshot().isEmpty());
+    }
+
+    /** 只读数据库查询、内网站点检索、写交付目录：只能由用户在工作台授予并在确认卡上点过“允许” */
+    @Test public void theModelCannotGrantItselfExtendedCapabilities() throws Exception {
+        CronTool cron = tool();
+        String[] attempts = {
+            "{\"action\":\"add\",\"prompt\":\"查库\",\"cron\":\"0 8 * * *\",\"grants\":[\"db.readonly\"]}",
+            "{\"action\":\"add\",\"prompt\":\"检索\",\"grants\":[\"intranet.search\"]}",
+            "{\"action\":\"add\",\"prompt\":\"写日报\",\"deliverDir\":\"deliver\"}",
+            "{\"action\":\"add\",\"prompt\":\"写日报\",\"grants\":[\"deliver.docs\"],\"deliverDir\":\"deliver\"}"};
+        for (String attempt : attempts) {
+            ToolResult refused = cron.execute(args(attempt));
+            assertFalse(attempt, refused.ok);
+            assertTrue(attempt, refused.output.contains("只能由用户在「自动化」窗口里逐项授予"));
+        }
+        assertTrue(cron.jobs().snapshot().isEmpty());
+        ToolResult empty = cron.execute(args("{\"action\":\"add\",\"prompt\":\"只是空的授权清单\",\"grants\":[]}"));
+        assertTrue(empty.output, empty.ok);                         // 空清单等于没要
+        assertTrue(cron.jobs().snapshot().get(0).grants.isEmpty());
+    }
 }

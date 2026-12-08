@@ -687,6 +687,13 @@ public class MainWindow {
                     if (chatView != null && chatView.handle() == h) clearChatPane();
                 });
             }
+            /** W14：用户点了气泡通知——对话已由 SessionManager 打开，这里把主窗口提到前面（最小化了就还原） */
+            @Override public void onNotificationClicked(SessionHandle h) {
+                Platform.runLater(() -> {
+                    if (stage.isIconified()) stage.setIconified(false);
+                    stage.toFront();
+                });
+            }
             @Override public void onError(String message) {
                 Platform.runLater(() -> {
                     if (chatView != null) chatView.appendSystemLine(message);

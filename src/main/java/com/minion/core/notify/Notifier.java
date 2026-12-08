@@ -12,12 +12,14 @@ import com.minion.core.hooks.HookSystem;
  */
 public final class Notifier implements AutoCloseable {
 
-    /** 实际发送通道（tray/sound 实现方；返回 false=通道不可用） */
+    /** 实际发送通道（tray/sound 实现方；返回 false=通道不可用）。 */
     public interface Sender {
         boolean send(String title, String message);
+        /** W14：带点击动作的发送。onClick 是用户点了这条通知之后要做的事；通道没有可点的东西（声音）就忽略它 */
+        default boolean send(String title, String message, Runnable onClick) { return send(title, message); }
     }
 
-    /** 声音通道：Toolkit.beep（Win7 可用；无音频设备时系统自吞） */
+    /** 声音通道：Toolkit.beep（Win7 可用；无音频设备时系统自吞）；没有可点的东西（点击动作按默认实现忽略） */
     static final Sender SOUND = new Sender() {
         @Override public boolean send(String title, String message) {
             java.awt.Toolkit.getDefaultToolkit().beep();
@@ -46,6 +48,11 @@ public final class Notifier implements AutoCloseable {
 
     /** 通知入口：hook 先行（可带 payload 字段），再按通道发送 */
     public void notify(HookSystem hooks, String title, String message) {
+        notify(hooks, title, message, null);
+    }
+
+    /** W14：带点击动作的通知。用户点了气泡就在 JavaFX 线程上执行 onClick（比如打开对应的对话）；通知失败不影响主任务 */
+    public void notify(HookSystem hooks, String title, String message, Runnable onClick) {
         if (closed) return;
         try {
             if (hooks != null && hooks.enabled()
@@ -60,7 +67,7 @@ public final class Notifier implements AutoCloseable {
         if ("disabled".equals(channel)) return;
         try {
             if ("sound".equals(channel)) {
-                SOUND.send(title, message);
+                SOUND.send(title, message, onClick);
                 return;
             }
             Sender current = sender;
@@ -71,11 +78,11 @@ public final class Notifier implements AutoCloseable {
                 }
             }
             if (closed) return;
-            if (current == null || !current.send(title, message)) {
-                SOUND.send(title, message);                   // 无托盘降级为声音
+            if (current == null || !current.send(title, message, onClick)) {
+                SOUND.send(title, message, onClick);              // 无托盘降级为声音
                 return;
             }
-            if (soundAlso) SOUND.send(title, message);
+            if (soundAlso) SOUND.send(title, message, onClick);
         } catch (Exception failed) {
             DiagnosticLog.warn("notify", "通知发送失败（不影响主任务）: " + failed.getMessage());
         }
@@ -130,15 +137,32 @@ public final class Notifier implements AutoCloseable {
         private final java.awt.SystemTray tray;
         private volatile java.awt.TrayIcon icon;
         private volatile boolean closed;
+        /** 最近一条通知的点击动作（AWT 事件线程读写） */
+        private volatile Runnable pendingClick;
 
         TraySender(java.awt.SystemTray tray, java.awt.TrayIcon icon) {
             this.tray = tray;
             this.icon = icon;
+            // Windows 上点气泡会触发 TrayIcon 的 ActionEvent：把点击转到 JavaFX 线程，交给发通知的人去处理
+            icon.addActionListener(event -> {
+                Runnable click = pendingClick;
+                if (click == null || closed) return;
+                try {
+                    javafx.application.Platform.runLater(click);
+                } catch (RuntimeException noFxToolkit) {          // 没有 JavaFX 界面（无界面模式）：就地执行
+                    click.run();
+                } catch (Throwable failed) {
+                    DiagnosticLog.warn("notify", "通知的点击动作执行失败（不影响主任务）: " + failed.getMessage());
+                }
+            });
         }
 
-        @Override public boolean send(String title, String message) {
+        @Override public boolean send(String title, String message) { return send(title, message, null); }
+
+        @Override public boolean send(String title, String message, Runnable onClick) {
             java.awt.TrayIcon current = icon;
             if (closed || current == null) return false;
+            pendingClick = onClick;
             current.displayMessage(title, message, java.awt.TrayIcon.MessageType.INFO);
             return true;
         }
@@ -151,6 +175,7 @@ public final class Notifier implements AutoCloseable {
                 current = icon;
                 icon = null;
             }
+            pendingClick = null;
             if (current != null) tray.remove(current);
         }
     }

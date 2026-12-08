@@ -97,6 +97,14 @@ public class ConfirmGate {
     /** 这扇门信任的会话 worktree 根（没有切入就是 null）。会话视图各自记各自的（测试与诊断用） */
     public Path sessionWorktreeRoot() { return sessionWorktreeRoot; }
 
+    /**
+     * W14：计划任务的扩展授权（{@link com.minion.core.agent.AutomationGrants#covers}）。裁决为“要问用户”的调用如果落在
+     * 授权范围内就直接放行——用户在创建这项任务时确认过；deny 规则照旧。回合结束由调用方清掉。
+     * 记在门上而不是线程上：主循环的工具在线程池里执行，线程作用域传不过去。
+     */
+    public void setScheduledGrant(java.util.function.BiPredicate<String, JsonObject> covers) { this.scheduledGrant = covers; }
+    private volatile java.util.function.BiPredicate<String, JsonObject> scheduledGrant;
+
     /** 项目门；自己就是项目门时返回 this */
     private ConfirmGate owner() { return project != null ? project : this; }
 
@@ -522,6 +530,13 @@ public class ConfirmGate {
             DiagnosticLog.info("permission", "DENY v2 step" + v.step + " " + tool.name() + " " + v.reason);
             return Boolean.FALSE;
         }
+        // W14：计划任务的扩展授权——用户在创建这项任务时确认过。规则没有放行、也没有拒绝的调用，落在授权范围内就不再问；
+        // deny 规则与内容级 deny 仍然在上一步生效（先判 deny，再看授权）
+        java.util.function.BiPredicate<String, JsonObject> grant = scheduledGrant;
+        if (grant != null && grant.test(tool.name(), args)) {
+            DiagnosticLog.info("permission", "ALLOW scheduled-grant " + highRiskDetail(tool, args));
+            return Boolean.TRUE;
+        }
         // ask：交互决策（拒绝理由回传见 §10.3 UI 增强）
         String detail = highRiskDetail(tool, args);
         // §10.3 结构化解释（来源/风险/diff/可编辑规则建议）；默认实现回落纯文本询问
@@ -702,6 +717,8 @@ public class ConfirmGate {
         if ("read-only".equals(mode)) { DiagnosticLog.info("permission", "DENY read-only " + highRiskDetail(tool,args)); return false; }
         if ("full".equals(mode) || sessionBypass || config.confirmSkip()) { DiagnosticLog.info("permission", "ALLOW bypass " + highRiskDetail(tool,args)); return true; }
         if (isWhitelisted(tool, args)) { DiagnosticLog.info("permission", "ALLOW whitelist " + highRiskDetail(tool,args)); return true; }
+        java.util.function.BiPredicate<String, JsonObject> grant = scheduledGrant;
+        if (grant != null && grant.test(tool.name(), args)) { DiagnosticLog.info("permission", "ALLOW scheduled-grant " + highRiskDetail(tool,args)); return true; }
 
         String detail = highRiskDetail(tool, args);
         // ⚠ 在 mintty 默认字体链中渲染为 ?，高危确认用 ASCII 的 !

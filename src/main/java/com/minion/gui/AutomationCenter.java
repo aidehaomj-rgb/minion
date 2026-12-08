@@ -1,8 +1,11 @@
 package com.minion.gui;
 
+import com.minion.core.agent.AutomationGrants;
+import com.minion.core.agent.CronExpr;
 import com.minion.core.agent.LocalJobs;
 import com.minion.core.agent.ModelProbe;
 import com.minion.core.config.WorkspaceConfig;
+import com.minion.gui.session.ProjectPicker;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
 import com.minion.gui.theme.Theme;
@@ -24,6 +27,8 @@ import java.util.List;
 
 /** Offline automation manager over the existing per-conversation LocalJobs ledger. */
 public final class AutomationCenter {
+    /** 触发方式的下拉项，顺序即 kindIndex：每隔一段时间 / 目录文件变化 / 按 Cron 时间表 */
+    private static final String[] KINDS={"每隔一段时间","目录文件变化","按 Cron 时间表"};
     private final SessionManager manager;
     private final Stage stage=new Stage();
     private final ComboBox<String> projects=new ComboBox<String>();
@@ -36,6 +41,8 @@ public final class AutomationCenter {
     private final Timeline clock;
     private LocalJobs ledger;
     private String rendered;
+    /** 有一张扩展授权确认卡在等用户点（窗口这会儿收着） */
+    private boolean grantPending;
 
     public AutomationCenter(SessionManager manager,Window owner){
         this.manager=manager;
@@ -45,6 +52,7 @@ public final class AutomationCenter {
         Label intro=new Label("定时运行或监听目录变动。仅在 Minion 打开时调度，不补跑关机期间的任务。");
         intro.getStyleClass().add("automation-muted");intro.setWrapText(true);
         projects.setPromptText("选择项目");sessions.setPromptText("选择绑定对话");
+        projects.setConverter(projectNames());   // W14：默认工作空间显示为「默认项目」，选项里存的仍是内部名
         sessions.setConverter(new StringConverter<SessionHandle>(){
             @Override public String toString(SessionHandle h){
                 if(h==null)return "";
@@ -88,6 +96,13 @@ public final class AutomationCenter {
         stage.setOnHidden(e->clock.stop());
         showDetails();
     }
+    /** 项目下拉的显示名：内部名 default 显示为「默认项目」（与侧栏一致）；下拉里选中的值仍是内部名 */
+    static StringConverter<String> projectNames(){
+        return new StringConverter<String>(){
+            @Override public String toString(String name){return name==null?"":ProjectPicker.displayName(name);}
+            @Override public String fromString(String text){return null;}
+        };
+    }
     public void show(){
         if(!stage.isShowing()){loadProjects(manager.currentSession());stage.show();clock.play();}
         stage.toFront();
@@ -110,7 +125,7 @@ public final class AutomationCenter {
     private void loadLedger(){
         ledger=null;rendered=null;
         SessionHandle h=sessions.getValue();
-        notice.setText(h==null?"请先创建一个对话，再将自动化绑定到它。":"新增或编辑后默认停用。启用前请核对提示词和只读工具。");
+        notice.setText(h==null?"请先创建一个对话，再将自动化绑定到它。":"新增或编辑后默认停用。启用前请核对提示词、只读工具和扩展授权。");
         try{if(h!=null)ledger=manager.jobs(h);}
         catch(Exception e){notice.setText("读取失败："+e.getMessage());}
         refreshRows();
@@ -129,18 +144,20 @@ public final class AutomationCenter {
     private void showDetails(){
         LocalJobs.Job j=selected();
         boolean active=j!=null&&"dispatched".equals(j.status);
-        add.setDisable(ledger==null);edit.setDisable(j==null||active);
+        add.setDisable(ledger==null||grantPending);edit.setDisable(j==null||active);   // 确认卡没点之前不再开第二张编辑框
         remove.setDisable(j==null||active);toggle.setDisable(j==null||active&&!j.enabled);
         toggle.setText(j!=null&&j.enabled?"暂停":"启用");
         details.setText(j==null?"":title(j)+"\n"+schedule(j)+"\n状态："+status(j)
                 +"\n最近触发："+(j.lastRun<=0?"尚未触发":new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date(j.lastRun)))
-                +"\n工具："+String.join("、",j.allowedTools)+"\n\n"+j.prompt);
+                +"\n工具："+String.join("、",j.allowedTools)+"\n扩展授权："+AutomationGrants.describe(j.grants)
+                +(AutomationGrants.has(j.grants,AutomationGrants.DELIVER)?"（交付目录："+j.deliverDir+"）":"")
+                +"\n\n"+j.prompt);
     }
     private void toggle(){
         SessionHandle h=sessions.getValue();LocalJobs.Job j=selected();
         if(h==null||j==null)return;
         boolean enable=!j.enabled;
-        if(enable&&!confirm("启用「"+title(j)+"」？","将使用所选对话当前模型和指定只读工具执行，不会立即补跑。"))return;
+        if(enable&&!confirm("启用「"+title(j)+"」？",enableMessage(j)))return;
         try{
             manager.jobs(h).setEnabled(j.id,enable,ModelProbe.fingerprint(manager.modelForSession(h)));
             notice.setText(enable?"已启用，等待下一次触发。":"已暂停后续触发；正在执行的轮次不会被强制终止。");
@@ -160,23 +177,31 @@ public final class AutomationCenter {
     }
     private void editor(LocalJobs.Job original){
         SessionHandle owner=sessions.getValue();
-        if(owner==null||ledger==null)return;
+        if(owner==null||ledger==null||grantPending)return;
         LocalJobs.Job initial=original==null?new LocalJobs.Job():original;
         Dialog<ButtonType> dialog=new Dialog<ButtonType>();dialog.initOwner(stage);
         dialog.setTitle(original==null?"新建自动化":"编辑自动化");Theme.style(dialog);
         dialog.getDialogPane().getStyleClass().add("automation-center");
-        dialog.getDialogPane().setPrefWidth(560);
+        dialog.getDialogPane().setPrefWidth(600);
         ButtonType save=new ButtonType("保存为停用",ButtonBar.ButtonData.OK_DONE);
         dialog.getDialogPane().getButtonTypes().addAll(save,ButtonType.CANCEL);
         TextField name=new TextField(initial.title==null?"":initial.title);name.setPromptText("可选，例如：每日资料巡检");
-        ComboBox<String> kind=new ComboBox<String>();kind.getItems().addAll("每隔一段时间","目录文件变化");
-        kind.getSelectionModel().select("file".equals(initial.kind)?1:0);
+        ComboBox<String> kind=new ComboBox<String>();kind.getItems().addAll(KINDS);
+        kind.getSelectionModel().select(kindIndex(initial.kind));
         TextField minutes=new TextField(Integer.toString(initial.intervalMinutes));
-        TextField directory=new TextField(initial.watchDir);directory.setPromptText("项目内相对路径或已授权的目录");
+        TextField directory=new TextField(initial.watchDir);directory.setPromptText("项目内相对路径，如 src 或 reports");
+        TextField depth=new TextField(Integer.toString(initial.watchDepth));
+        TextField cron=new TextField(initial.cron==null?"":initial.cron);cron.setPromptText("分 时 日 月 周，如 0 9 * * 1-5");
+        Label preview=new Label();preview.setWrapText(true);preview.getStyleClass().add("automation-muted");
+        Runnable refreshPreview=()->preview.setText(cronPreview(cron.getText()));
+        cron.textProperty().addListener((o,a,b)->refreshPreview.run());refreshPreview.run();
         VBox timer=new VBox(4,new Label("间隔（分钟）"),minutes);
-        VBox file=new VBox(4,new Label("监听目录（仅第一层，稳定 30 秒后触发）"),directory);
-        Runnable visibility=()->{boolean watching=kind.getSelectionModel().getSelectedIndex()==1;
-            file.setVisible(watching);file.setManaged(watching);timer.setVisible(!watching);timer.setManaged(!watching);};
+        VBox file=new VBox(4,new Label("监听目录（项目内相对路径；文件稳定 30 秒后触发）"),directory,
+                new Label("往深处看几层（1 = 只看第一层，最多 "+LocalJobs.MAX_WATCH_DEPTH+"）"),depth);
+        VBox cronBox=new VBox(4,new Label("Cron 时间表（分 时 日 月 周；0 9 * * 1-5 = 周一到周五 9 点）"),cron,preview);
+        Runnable visibility=()->{int i=kind.getSelectionModel().getSelectedIndex();
+            timer.setVisible(i==0);timer.setManaged(i==0);file.setVisible(i==1);file.setManaged(i==1);
+            cronBox.setVisible(i==2);cronBox.setManaged(i==2);};
         kind.valueProperty().addListener((o,a,b)->visibility.run());visibility.run();
         TextArea prompt=new TextArea(initial.prompt);prompt.setWrapText(true);prompt.setPrefRowCount(5);
         FlowPane tools=new FlowPane(9,6);
@@ -184,27 +209,129 @@ public final class AutomationCenter {
         for(String tool:new String[]{"Read","ViewImage","Glob","Grep","Knowledge","Document","Excel"}){
             CheckBox c=new CheckBox(tool);c.setSelected(initial.allowedTools.contains(tool));checks.add(c);tools.getChildren().add(c);
         }
+        // W14：扩展授权。保存前过一张确认卡（见 persist）；运行期只在代表这项任务的回合里对这几类调用放行
+        FlowPane grants=new FlowPane(9,6);
+        List<CheckBox> grantChecks=new ArrayList<CheckBox>();
+        for(String grant:AutomationGrants.SUPPORTED){
+            CheckBox c=new CheckBox(AutomationGrants.label(grant));c.setUserData(grant);
+            c.setSelected(initial.grants!=null&&initial.grants.contains(grant));grantChecks.add(c);grants.getChildren().add(c);
+        }
+        TextField deliver=new TextField(initial.deliverDir==null?"":initial.deliverDir);deliver.setPromptText("项目内已存在的目录，如 reports");
+        VBox deliverBox=new VBox(4,new Label("交付目录（必须已存在、在项目之内；文档只能写进这里）"),deliver);
+        Runnable deliverVisibility=()->{boolean on=false;
+            for(CheckBox c:grantChecks)if(c.isSelected()&&AutomationGrants.DELIVER.equals(c.getUserData()))on=true;
+            deliverBox.setVisible(on);deliverBox.setManaged(on);};
+        for(CheckBox c:grantChecks)c.selectedProperty().addListener((o,a,b)->deliverVisibility.run());deliverVisibility.run();
+        Label grantNote=new Label("扩展授权只对这项任务有效。保存时会在主窗口出一张确认卡，列出授了什么；启用后它无人值守运行，这几类调用不再逐次确认。");
+        grantNote.setWrapText(true);grantNote.getStyleClass().add("automation-muted");
         Label error=new Label();error.setWrapText(true);error.getStyleClass().add("automation-error");
-        dialog.getDialogPane().setContent(new VBox(7,new Label("任务名称"),name,new Label("触发方式"),kind,timer,file,
-                new Label("要执行的指令"),prompt,new Label("允许的工具（仅只读动作）"),tools,error));
+        VBox fields=new VBox(7,new Label("任务名称"),name,new Label("触发方式"),kind,timer,file,cronBox,
+                new Label("要执行的指令"),prompt,new Label("允许的工具（仅只读动作）"),tools,
+                new Label("扩展授权（可选，需要确认）"),grants,deliverBox,grantNote,error);
+        ScrollPane scroll=new ScrollPane(fields);scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);scroll.setFitToWidth(true);scroll.setMaxHeight(470);
+        dialog.getDialogPane().setContent(scroll);
+        final LocalJobs.Job[] drafted=new LocalJobs.Job[1];
         dialog.getDialogPane().lookupButton(save).addEventFilter(javafx.event.ActionEvent.ACTION,e->{
             try{
-                LocalJobs.Job form=new LocalJobs.Job();form.title=name.getText();form.prompt=prompt.getText();
-                form.kind=kind.getSelectionModel().getSelectedIndex()==1?"file":"timer";
-                form.intervalMinutes="timer".equals(form.kind)?Integer.parseInt(minutes.getText().trim()):60;
-                form.watchDir=directory.getText();form.allowedTools.clear();
-                for(CheckBox c:checks)if(c.isSelected())form.allowedTools.add(c.getText());
-                manager.jobs(owner).saveJob(original==null?null:original.id,form,ModelProbe.fingerprint(manager.modelForSession(owner)));
-                notice.setText("已保存为停用。检查无误后可单独启用。");refreshRows();
-            }catch(Exception ex){error.setText(ex instanceof NumberFormatException?"间隔须为正整数分钟":ex.getMessage());e.consume();}
+                drafted[0]=form(name.getText(),kind.getSelectionModel().getSelectedIndex(),minutes.getText(),directory.getText(),
+                        depth.getText(),cron.getText(),prompt.getText(),checks,grantChecks,deliver.getText());
+                String problem=ledger.problemWith(original==null?null:original.id,drafted[0]);
+                if(problem!=null){error.setText(problem);e.consume();}
+            }catch(NumberFormatException bad){error.setText(bad.getMessage());e.consume();}
+            catch(Exception ex){error.setText(ex.getMessage());e.consume();}
         });
         dialog.showAndWait();
+        if(drafted[0]!=null)persist(owner,original,drafted[0]);
+    }
+    /** 编辑框里的内容整理成任务表单；数字填得不对时抛 NumberFormatException，消息直接给人看 */
+    private static LocalJobs.Job form(String title,int kindIndex,String minutes,String directory,String depth,String cron,
+                                      String prompt,List<CheckBox> tools,List<CheckBox> grants,String deliver){
+        LocalJobs.Job form=new LocalJobs.Job();form.title=title;form.prompt=prompt;
+        form.kind=kindOf(kindIndex);
+        form.intervalMinutes=0==kindIndex?positive(minutes,"间隔须为正整数分钟"):60;
+        form.watchDepth=1==kindIndex?(depth.trim().isEmpty()?1:positive(depth,"监听深度须为 1 到 "+LocalJobs.MAX_WATCH_DEPTH+" 的整数")):1;
+        form.watchDir=directory;form.cron=2==kindIndex?cron:"";
+        form.allowedTools.clear();for(CheckBox c:tools)if(c.isSelected())form.allowedTools.add(c.getText());
+        form.grants=new ArrayList<String>();for(CheckBox c:grants)if(c.isSelected())form.grants.add((String)c.getUserData());
+        form.deliverDir=deliver;
+        return form;
+    }
+    private static int positive(String raw,String message){
+        try{return Integer.parseInt(raw.trim());}catch(NumberFormatException bad){throw new NumberFormatException(message);}
+    }
+    /** 编辑框关掉之后落盘。新建的、或者扩展授权改过的，先过一张确认卡（{@link AutomationGrants#confirmWith}） */
+    private void persist(SessionHandle owner,LocalJobs.Job original,LocalJobs.Job form){
+        LocalJobs jobs;
+        try{jobs=manager.jobs(owner);}catch(Exception e){notice.setText("读取失败："+e.getMessage());return;}
+        String id=original==null?null:original.id,fingerprint=ModelProbe.fingerprint(manager.modelForSession(owner));
+        boolean sameGrants=original!=null&&sameGrants(original,form);
+        if(form.grants.isEmpty()||sameGrants){
+            try{jobs.saveJob(id,form,fingerprint,sameGrants);notice.setText("已保存为停用。检查无误后可单独启用。");}
+            catch(Exception ex){notice.setText("保存失败："+ex.getMessage());}
+            refreshRows();return;
+        }
+        requestGrants(owner,jobs,id,form,fingerprint);
+    }
+    /** 授权和交付目录跟原来一样（只是改了提示词之类的）：不用再确认一遍 */
+    static boolean sameGrants(LocalJobs.Job stored,LocalJobs.Job form){
+        return new ArrayList<String>(stored.grants==null?java.util.Collections.<String>emptyList():stored.grants)
+                .equals(new ArrayList<String>(form.grants==null?java.util.Collections.<String>emptyList():form.grants))
+                &&(stored.deliverDir==null?"":stored.deliverDir.trim()).equals(form.deliverDir==null?"":form.deliverDir.trim());
+    }
+    /** 确认卡在主窗口里，本窗口永远盖在主窗口上面：先把本窗口收起来，用户点了再回来 */
+    private void requestGrants(final SessionHandle owner,final LocalJobs jobs,final String id,final LocalJobs.Job form,final String fingerprint){
+        grantPending=true;add.setDisable(true);
+        stage.hide();
+        Thread worker=new Thread(()->{
+            boolean allowed=false;String failure=null;
+            try{allowed=AutomationGrants.confirmWith(owner.loop==null?null:owner.loop.confirmGate(),form.title,form.grants,form.deliverDir);}
+            catch(RuntimeException failed){failure=failed.getMessage()==null?failed.getClass().getSimpleName():failed.getMessage();}
+            final boolean ok=allowed;final String why=failure;
+            try{javafx.application.Platform.runLater(()->grantDecided(owner,jobs,id,form,fingerprint,ok,why));}
+            catch(IllegalStateException exiting){grantPending=false;}   // 界面已经关了（程序在退出）
+        },"automation-grant-confirm");
+        worker.setDaemon(true);worker.start();
+    }
+    private void grantDecided(SessionHandle owner,LocalJobs jobs,String id,LocalJobs.Job form,String fingerprint,boolean ok,String why){
+        grantPending=false;add.setDisable(ledger==null);
+        if(!stage.isShowing()){stage.show();clock.play();}
+        if(owner.deleted){notice.setText("绑定对话已删除，任务没有保存。");refreshRows();return;}
+        if(ok){
+            try{jobs.saveJob(id,form,fingerprint,true);notice.setText("扩展授权已确认，已保存为停用。检查无误后可单独启用。");}
+            catch(Exception ex){notice.setText("保存失败："+ex.getMessage());}
+        }else notice.setText(why==null?"扩展授权没有确认，任务未保存。可以去掉扩展授权后再保存。"
+                :"扩展授权没有确认（"+why+"），任务未保存。可以去掉扩展授权后再保存。");
+        refreshRows();
     }
     private static String title(LocalJobs.Job j){
         if(j.title!=null&&!j.title.trim().isEmpty())return j.title;
         String text=j.prompt.replaceAll("\\s+"," ").trim();return text.length()>32?text.substring(0,32)+"…":text;
     }
-    private static String schedule(LocalJobs.Job j){return "file".equals(j.kind)?"目录变化 · "+j.watchDir:"每 "+j.intervalMinutes+" 分钟";}
+    static int kindIndex(String kind){return "file".equals(kind)?1:"cron".equals(kind)?2:0;}
+    static String kindOf(int index){return 1==index?"file":2==index?"cron":"timer";}
+    /** 这项任务怎么触发（列表与详情里的一句话） */
+    static String schedule(LocalJobs.Job j){
+        if("file".equals(j.kind))return "目录变化 · "+j.watchDir+(j.watchDepth>1?"（往下 "+j.watchDepth+" 层）":"");
+        if("cron".equals(j.kind))return "Cron "+j.cron;
+        return "每 "+j.intervalMinutes+" 分钟";
+    }
+    /** Cron 输入框下面的一行：下一次什么时候触发；写错了就说哪里不对 */
+    static String cronPreview(String raw){
+        String text=raw==null?"":raw.trim();
+        if(text.isEmpty())return "填好 5 个字段后这里显示下一次触发时间";
+        try{
+            long next=CronExpr.nextAfter(text,System.currentTimeMillis());
+            return next<0?"这个时间表等不到触发日期（如 2 月 30 日）":"下一次："
+                    +new SimpleDateFormat("yyyy-MM-dd HH:mm（EEE）").format(new Date(next));
+        }catch(IllegalArgumentException bad){return bad.getMessage();}
+    }
+    /** 启用前的确认文字：带扩展授权的把授了什么、交付目录在哪写明白 */
+    static String enableMessage(LocalJobs.Job j){
+        String text="将使用所选对话当前模型和指定只读工具执行，不会立即补跑。";
+        if(j.grants==null||j.grants.isEmpty())return text;
+        return text+"\n\n扩展授权（无人值守运行时这几类调用不再逐次确认）："+AutomationGrants.describe(j.grants)
+                +(AutomationGrants.has(j.grants,AutomationGrants.DELIVER)?"；交付目录："+j.deliverDir:"");
+    }
     private static String status(LocalJobs.Job j){
         if("dispatched".equals(j.status))return j.enabled?"运行中":"运行中（后续已暂停）";
         if(j.status!=null&&j.status.startsWith("paused:"))return "已暂停 · "+j.status.substring(7).trim();

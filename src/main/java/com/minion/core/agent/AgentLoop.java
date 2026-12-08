@@ -2717,16 +2717,32 @@ public class AgentLoop {
 
     /** A timer/file-triggered turn cannot silently acquire write, shell or child-agent permissions. */
     public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools){
-        runScheduledTurn(input,forceNewTask,allowedTools,null);
+        runScheduledTurn(input,forceNewTask,allowedTools,null,null);
     }
     /** automation = {计划任务 id, 任务名}：这一回合代表它执行，登记进运行任务账本（面板上看得到、停得下） */
     public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation){
+        runScheduledTurn(input,forceNewTask,allowedTools,automation,null);
+    }
+    /** job = 这一回合代表的那项计划任务：带着用户在工作台授予的扩展授权（AutomationGrants）。授权只在本回合有效——
+     *  执行守卫与确认门各认一次（守卫决定计划任务回合里能不能调，确认门决定要不要问用户），回合结束两边都清掉 */
+    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation,
+                                 com.minion.core.agent.LocalJobs.Job job){
         scheduledTurn=true;
         executionGuard.scheduledReadOnly(allowedTools);
+        final java.nio.file.Path workspaceRoot=java.nio.file.Paths.get(workspace.workDir()).toAbsolutePath().normalize();
+        java.nio.file.Path deliverDir=null;
+        if(job!=null&&job.grants!=null&&!job.grants.isEmpty()){
+            if(AutomationGrants.has(job.grants,AutomationGrants.DELIVER)&&job.deliverDir!=null&&!job.deliverDir.trim().isEmpty())
+                deliverDir=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),job.deliverDir).toAbsolutePath().normalize();
+            final java.nio.file.Path delivery=deliverDir;
+            executionGuard.scheduledGrant(job.grants,deliverDir,workspaceRoot);
+            if(confirmGate!=null)confirmGate.setScheduledGrant((name,args)->AutomationGrants.covers(job.grants,delivery,workspaceRoot,name,args));
+        }
         pendingAutomation=automation;
         try{runUserTurn(input,null,forceNewTask);}
         finally{
             executionGuard.clearScheduled();scheduledTurn=false;pendingAutomation=null;
+            if(confirmGate!=null)confirmGate.setScheduledGrant(null);
             finishAutomation();
         }
     }
@@ -4935,6 +4951,14 @@ public class AgentLoop {
                     }
                 }
             } else {
+                // W14：计划任务回合里反正会被只读限制拦下的调用，不先去问用户——问也是白问（批了也不执行），
+                // 无人值守时还会把整个回合挂在确认卡上。直接把拦截原因告诉模型，让它换成授权范围内的做法
+                ToolResult scheduledRefusal=scheduledTurn?executionGuard.scheduledRefusal(tool,args):null;
+                if(scheduledRefusal!=null){
+                    if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
+                    DiagnosticLog.tool(call.name,elapsedMs(started),false,scheduledRefusal.output);
+                    return scheduledRefusal;
+                }
                 if (!confirmGate.check(tool, args)) {
                     if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
                     String detail = args.has("command") ? args.get("command").getAsString()

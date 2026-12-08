@@ -48,8 +48,31 @@ public final class ToolExecutionGuard {
     // The agent dispatches tool calls on worker threads, so this turn-scoped policy
     // must be visible across that pool. SessionManager serializes turns per session.
     private volatile Set<String> scheduledTools;
-    public void scheduledReadOnly(Set<String> allowed){scheduledTools=Collections.unmodifiableSet(new HashSet<String>(allowed));}
-    public void clearScheduled(){scheduledTools=null;}
+    /** W14：这项计划任务拿到的扩展授权（用户在工作台授予、创建期过了一次确认）。只对代表它执行的那一回合有效 */
+    private volatile List<String> scheduledGrants;
+    private volatile java.nio.file.Path scheduledDeliverDir, scheduledWorkspaceRoot;
+    public void scheduledReadOnly(Set<String> allowed){
+        scheduledTools=Collections.unmodifiableSet(new HashSet<String>(allowed));
+        scheduledGrants=null;scheduledDeliverDir=null;scheduledWorkspaceRoot=null;
+    }
+    /** 计划任务的扩展授权：只读之外多出来的能力（{@link AutomationGrants#covers}）。调用前先 scheduledReadOnly */
+    public void scheduledGrant(List<String> grants,java.nio.file.Path deliverDir,java.nio.file.Path workspaceRoot){
+        scheduledGrants=grants==null?Collections.<String>emptyList():Collections.unmodifiableList(new ArrayList<String>(grants));
+        scheduledDeliverDir=deliverDir;scheduledWorkspaceRoot=workspaceRoot;
+    }
+    public void clearScheduled(){scheduledTools=null;scheduledGrants=null;scheduledDeliverDir=null;scheduledWorkspaceRoot=null;}
+    /** 计划任务回合里这个调用会不会被“只读清单 + 扩展授权”拦下：会就返回拦截结果，不会返回 null。
+     *  主循环在问用户之前先问它——反正批了也执行不了（W14） */
+    public ToolResult scheduledRefusal(Tool tool,JsonObject args) {
+        return scheduledBlocked(tool,args)?ToolResult.errorWithoutSideEffects("计划任务不允许此工具动作"):null;
+    }
+    /** 计划任务回合里这个调用被拦吗：不在只读清单里、也不是用户授予的扩展能力 */
+    private boolean scheduledBlocked(Tool tool,JsonObject args) {
+        Set<String> scheduled=scheduledTools;
+        if(scheduled==null)return false;
+        if(scheduled.contains(tool.name())&&readOnly(tool,args))return false;
+        return !AutomationGrants.covers(scheduledGrants,scheduledDeliverDir,scheduledWorkspaceRoot,tool.name(),args);
+    }
     /** PLAN/REVIEW are mechanically read-only even if the model ignores its prompt rules. */
     private volatile boolean readOnlyTurn;
     public void setReadOnlyTurn(boolean enabled){readOnlyTurn=enabled;}
@@ -216,7 +239,7 @@ public final class ToolExecutionGuard {
         if(readOnlyTurn&&!readOnly(tool,args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.errorWithoutSideEffects("当前为计划/审查只读回合；"+tool.name()+" 的此动作不会执行");
         Set<String> scheduled=scheduledTools;
-        if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool,args)))
+        if(scheduledBlocked(tool,args))
             return ToolResult.errorWithoutSideEffects("计划任务不允许此工具动作");
         if(reliability!=null&&!reliability.permits(tool.name(),args))return ToolResult.errorWithoutSideEffects("本地兼容模式禁止此工具");
         // Approved commands may touch unknown resources; serialize only matching hook invocations.
@@ -261,7 +284,7 @@ public final class ToolExecutionGuard {
         if(readOnlyTurn&&!readOnly(tool,args)&&!planTurnAllowed(tool.name(),args))
             return ToolResult.error("当前为计划/审查只读回合，禁止写入、执行型命令或外部副作用: "+tool.name());
         Set<String> scheduled=scheduledTools;
-        if(scheduled!=null&&(!scheduled.contains(tool.name())||!readOnly(tool,args)))
+        if(scheduledBlocked(tool,args))
             return ToolResult.error("本地计划任务仅允许已选定的只读动作；请手动启动需要写入或执行代码的任务: "+tool.name());
         if(reliability!=null&&!reliability.permits(tool.name(),args))return ToolResult.error("严格本地兼容模式禁止此工具: "+tool.name()+"。请使用固定Document/Excel工作流或由用户调整模式；此模式不是OS沙箱。");
         if(control(tool.name())) { // Never hold workspace locks while waiting for a child/user.
