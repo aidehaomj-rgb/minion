@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /** Windows Job Object lifetime management; available on Windows 7 and later, with no external command dependency. */
 final class WindowsJobObjects {
@@ -117,10 +118,44 @@ final class WindowsJobObjects {
         return true;
     }
 
-    /** Close after normal exit. KILL_ON_JOB_CLOSE also reaps descendants that outlived the root shell. */
+    /**
+     * Close after normal exit. KILL_ON_JOB_CLOSE also reaps descendants that outlived the root shell.
+     *
+     * <p>For a short moment after a process has become signalled the kernel is still finishing that process's
+     * exit bookkeeping. Closing the Job handle inside that moment terminates the freshly exited root a second
+     * time and rewrites its exit code to 0 (measured 2026-12-08 on Windows 11: about 1% of runs, so a hook's
+     * "exit 2 = block" could turn into "pass"). Once the root has exited, let the bookkeeping finish first.
+     */
     static void release(Process process) {
         Pointer job = detach(process);
-        if (job != null) close(job);
+        if (job == null) return;
+        if (!process.isAlive()) settle(process);
+        close(job);
+    }
+
+    /** Minimum pause between "root has exited" and "Job handle closed" (see {@link #release}). */
+    static final long EXIT_SETTLE_NANOS = TimeUnit.MILLISECONDS.toNanos(2);
+    /** How long to wait for the kernel to record the exit time at most; then the handle is closed regardless. */
+    static final long EXIT_SETTLE_LIMIT_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
+
+    private static void settle(Process process) {
+        long start = System.nanoTime();
+        Pointer handle = processHandle(process);
+        boolean recorded = exitTimeRecorded(handle);
+        while (true) {
+            long elapsed = System.nanoTime() - start;
+            if (elapsed >= EXIT_SETTLE_NANOS && (recorded || elapsed >= EXIT_SETTLE_LIMIT_NANOS)) break;
+            Thread.yield();
+            if (!recorded) recorded = exitTimeRecorded(handle);
+        }
+    }
+
+    /** Whether the kernel has recorded the process's exit time yet (no = still finishing). An unknown handle counts as recorded. */
+    private static boolean exitTimeRecorded(Pointer process) {
+        if (process == null) return true;
+        FileTime created = new FileTime(), exited = new FileTime(), kernel = new FileTime(), user = new FileTime();
+        if (!Api.INSTANCE.GetProcessTimes(process, created, exited, kernel, user)) return true;
+        return exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0;
     }
 
     static boolean isTracked(Process process) {

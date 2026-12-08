@@ -3,6 +3,10 @@ package com.minion.core.tools;
 import org.junit.Assume;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +62,77 @@ public class WindowsJobObjectsTest {
         assertTrue(process.waitFor(5, TimeUnit.SECONDS));
         ProcessCleanup.release(process);
         assertFalse(ProcessCleanup.isTracked(process));
+    }
+
+    /**
+     * 竞态回归：退出码一可读，JDK 的 waitFor() 就会返回，可这时内核还在给进程收尾。此时关 Job 句柄，KILL_ON_JOB_CLOSE
+     * 会把它再终止一次，退出码被改写成 0（2026-12-08 实测：自旋等退出码时 600 次里 594 次被改写；按 HookSystem 的
+     * 流程约 1%，hook 的 exit 2 = 阻断就成了放行）。release() 必须等收尾完再关句柄。
+     */
+    @Test public void releaseRightAfterTheExitCodeAppearsKeepsIt() throws Exception {
+        Assume.assumeTrue(isWindows());
+        warmUpJobTracking();
+        int broken = 0;
+        for (int i = 0; i < 40; i++) {
+            Process hook = new ProcessBuilder("cmd.exe", "/d", "/c", "echo second-deny 1>&2 & exit /b 2").start();
+            Assume.assumeTrue("宿主 Job 禁止嵌套时走既有降级清理", ProcessCleanup.track(hook));
+            Thread stdout = drain(hook.getInputStream()), stderr = drain(hook.getErrorStream());
+            try (OutputStream stdin = hook.getOutputStream()) {
+                stdin.write("{}".getBytes(StandardCharsets.UTF_8));
+            } catch (IOException earlyExit) { /* hook 提前退出不写 stdin：按其退出码处理 */ }
+            int exitCode = 0;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (true) {
+                try { exitCode = hook.exitValue(); break; }   // 一可读就走，不等 waitFor
+                catch (IllegalThreadStateException stillRunning) {
+                    assertTrue("30 秒内 hook 应退出", System.nanoTime() < deadline);
+                }
+            }
+            ProcessCleanup.release(hook);
+            assertTrue(hook.waitFor(30, TimeUnit.SECONDS));
+            if (hook.exitValue() != exitCode) broken++;
+            stdout.join(5000);
+            stderr.join(5000);
+        }
+        assertEquals("release() 之后退出码被改写了 " + broken + " 次", 0, broken);
+    }
+
+    /** release() 先等内核收尾（最短 EXIT_SETTLE_NANOS）再关句柄：这一步不能被省掉 */
+    @Test public void releaseWaitsForTheKernelToFinishBeforeClosingTheJob() throws Exception {
+        Assume.assumeTrue(isWindows());
+        warmUpJobTracking();
+        long floor = WindowsJobObjects.EXIT_SETTLE_NANOS - TimeUnit.MILLISECONDS.toNanos(1);
+        for (int i = 0; i < 3; i++) {
+            Process process = new ProcessBuilder("cmd.exe", "/d", "/c", "exit 0").start();
+            Assume.assumeTrue("宿主 Job 禁止嵌套时走既有降级清理", ProcessCleanup.track(process));
+            assertTrue(process.waitFor(5, TimeUnit.SECONDS));
+            long started = System.nanoTime();
+            ProcessCleanup.release(process);
+            long elapsed = System.nanoTime() - started;
+            assertTrue("release() 应至少等 " + WindowsJobObjects.EXIT_SETTLE_NANOS / 1000000 + "ms，实际 "
+                    + elapsed / 1000000 + "ms", elapsed >= floor);
+            assertFalse(ProcessCleanup.isTracked(process));
+        }
+    }
+
+    /** 第一次 track() 要加载 JNA（约 300ms），hook 这类短命进程那时已经退出了：先拿一个长命进程把 JNA 加载好 */
+    private static void warmUpJobTracking() throws Exception {
+        Process warm = new ProcessBuilder("cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul").start();
+        ProcessCleanup.track(warm);
+        ProcessCleanup.terminate(warm);
+        assertTrue(warm.waitFor(10, TimeUnit.SECONDS));
+    }
+
+    private static Thread drain(final InputStream in) {
+        Thread reader = new Thread(() -> {
+            try (InputStream stream = in) {
+                byte[] buffer = new byte[2048];
+                while (stream.read(buffer) != -1) { /* 只排空 */ }
+            } catch (IOException ignored) { }
+        }, "minion-job-test-drain");
+        reader.setDaemon(true);
+        reader.start();
+        return reader;
     }
 
     private static Process startGrandchildren() throws Exception {
