@@ -95,6 +95,9 @@ import java.util.stream.Stream;
  * 切换不打断后台运行，EventList 事件缓冲由 UI 重放。
  */
 public class SessionManager {
+    /** W17 拆分：实现搬到了 WorkspaceRegistry，这里只剩转调；状态仍在本类，协作者经 manager 读写 */
+    final WorkspaceRegistry workspaceRegistry = new WorkspaceRegistry(this);
+
     /** W17 拆分：实现搬到了 ToolAssembler，这里只剩转调；状态仍在本类，协作者经 manager 读写 */
     final ToolAssembler toolAssembler = new ToolAssembler(this);
 
@@ -138,16 +141,10 @@ public class SessionManager {
         default void onNotificationClicked(SessionHandle h) { }
     }
 
-    /** W14：用户点了气泡通知。打开对应的对话（在别的项目里也行，加载完再切过去），再通知界面把窗口提到前面。
-     *  通知通道在 JavaFX 线程上调用它 */
-    public void focusFromNotification(final SessionHandle h) {
-        if (h == null || h.deleted) return;
-        openSessionAcrossProjects(h, null);
-        for (Listener l : listeners) l.onNotificationClicked(h);
-    }
+    public void focusFromNotification(final SessionHandle h) { workspaceRegistry.focusFromNotification(h); }
 
     /** 删除工作空间时等待会话退出的总超时（秒）：AgentLoop 中断后走退出落盘路径，正常远快于此 */
-    private static final long DELETE_TERMINATE_TIMEOUT_SECONDS = 5;
+    static final long DELETE_TERMINATE_TIMEOUT_SECONDS = 5;
 
     private final ConfirmUi confirmUi;
     final Config config;
@@ -230,10 +227,7 @@ public class SessionManager {
         void forgetGate(String sessionId) { sessionGates.remove(sessionId); }
     }
 
-    static boolean isConversationPermission(String value) {
-        return value != null && java.util.Arrays.asList("default", "auto", "full")
-                .contains(value.trim().toLowerCase(java.util.Locale.ROOT));
-    }
+    static boolean isConversationPermission(String value) { return WorkspaceRegistry.isConversationPermission(value); }
 
     public SessionManager(ConfirmUi confirmUi, Config config, Path jarDir,
                           WorkspaceManager workspaces, ModelManager models,
@@ -420,42 +414,17 @@ public class SessionManager {
 
     public WorkspaceManager workspaces() { return workspaces; }
     public Path sidebarPreferencesPath(){return jarDir.resolve("sidebar-view.json");}
-    private final java.util.concurrent.atomic.AtomicLong navigationSerial=new java.util.concurrent.atomic.AtomicLong();
-    private volatile boolean navigationClosed;
+    final java.util.concurrent.atomic.AtomicLong navigationSerial=new java.util.concurrent.atomic.AtomicLong();
+    volatile boolean navigationClosed;
     // Separate from side-question/model work; a slow model must not block opening local history.
-    private final java.util.concurrent.ExecutorService navigationLoader=new java.util.concurrent.ThreadPoolExecutor(
+    final java.util.concurrent.ExecutorService navigationLoader=new java.util.concurrent.ThreadPoolExecutor(
             2,2,30,java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.ArrayBlockingQueue<Runnable>(16),r->{
                 Thread t=new Thread(r,"minion-session-navigation");t.setDaemon(true);return t;
             },new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
-    /** Latest explicit navigation wins; slow old history loading must not steal the user's focus. */
-    public void openSessionAcrossProjects(SessionHandle h,java.util.function.Consumer<String> feedback){
-        if(navigationClosed)return;
-        final long ticket=navigationSerial.incrementAndGet();
-        if(!owns(h)){if(feedback!=null)feedback.accept("对话已移除或项目不存在");return;}
-        Runnable commit=()->{
-            if(ticket!=navigationSerial.get()||!owns(h))return;
-            if(!h.isLoaded()){if(feedback!=null)feedback.accept("加载失败，原记录保留");return;}
-            if(!h.workspaceName.equals(currentWorkspaceName))switchWorkspace(h.workspaceName);
-            activateSession(h,true);if(feedback!=null)feedback.accept("");
-        };
-        if(h.isLoaded()){commit.run();return;}
-        if(feedback!=null)feedback.accept("正在打开对话…");
-        navigationLoader.execute(()->{
-            if(navigationClosed||ticket!=navigationSerial.get()||!owns(h))return;
-            prepareNavigation(h);
-            if(navigationClosed){shutdownSessionTools(h);if(h.loop!=null)h.loop.shutdown();h.closeAll();return;}
-            if(ticket==navigationSerial.get()&&owns(h))javafx.application.Platform.runLater(commit);
-        });
-    }
+    public void openSessionAcrossProjects(SessionHandle h,java.util.function.Consumer<String> feedback) { workspaceRegistry.openSessionAcrossProjects(h, feedback); }
     protected boolean prepareNavigation(SessionHandle h){return ensureLoaded(h,false);}
-    private boolean owns(SessionHandle h){
-        WorkspaceCtx ctx=h==null?null:ctxByName.get(h.workspaceName);
-        return h!=null&&!h.deleted&&ctx!=null&&ctx.sessions.contains(h);
-    }
-    public void setArchived(SessionHandle h,boolean archived){
-        if(!owns(h)||h.running||!ensureLoaded(h))return;
-        h.session.archived=archived;persist(h);notifyTitleChanged(h);
-    }
+    boolean owns(SessionHandle h) { return workspaceRegistry.owns(h); }
+    public void setArchived(SessionHandle h,boolean archived) { workspaceRegistry.setArchived(h, archived); }
     public ModelManager models() { return models; }
     /** MCP 管理器（设置窗 MCP 页/启用开关共用；Main 装配后非 null） */
     public McpManager mcpManager() { return mcp; }
@@ -532,7 +501,7 @@ public class SessionManager {
 
     public void addListener(Listener l) { listeners.add(l); }
 
-    private void notifyTitleChanged(SessionHandle h) {
+    void notifyTitleChanged(SessionHandle h) {
         for (Listener l : listeners) l.onSessionTitleChanged(h);
     }
     /** running 回调：会话空闲时顺带回收换模型遗留的旧客户端（防 okhttp 资源滞留） */
@@ -595,7 +564,7 @@ public class SessionManager {
     private void notifyActivated(SessionHandle h) {
         for (Listener l : listeners) l.onSessionActivated(h);
     }
-    private void notifyWorkspaceChanged() {
+    void notifyWorkspaceChanged() {
         autoStartIdeBridge();   // 路线图 T22：开启后打开工作区即监听
         for (Listener l : listeners) l.onWorkspaceChanged();
     }
@@ -635,39 +604,13 @@ public class SessionManager {
     private void notifyIntentGuardSuggested(SessionHandle h,com.minion.core.agent.IntentGuardNotice notice) {
         for(Listener l:listeners)l.onIntentGuardSuggested(h,notice);   // 通知对象不可变，各监听器共用一份
     }
-    private void notifySessionDeleted(SessionHandle h) {
+    void notifySessionDeleted(SessionHandle h) {
         for (Listener l : listeners) l.onSessionDeleted(h);
     }
 
-    /** 装配所有工作空间上下文（对照 Main 现有注册代码），并恢复历史会话 */
-    private void loadWorkspaceContexts() {
-        loadPlugins();   // §7.2 先装载插件技能（buildCtx 内 skillsOf 合并需插件快照就绪）
-        for (WorkspaceConfig w : workspaces.list()) {
-            WorkspaceCtx ctx = buildCtx(w);
-            ctxByName.put(w.workSpaceName, ctx);
-            restoreSessions(ctx);
-        }
-    }
+    void loadWorkspaceContexts() { workspaceRegistry.loadWorkspaceContexts(); }
 
-    /** 启动只恢复列表头，不加载消息、事件、模型客户端或工具。 */
-    private void restoreSessions(WorkspaceCtx ctx) {
-        try {
-            for (SessionStore.SessionMeta meta : ctx.store.list()) {
-                Session s = new Session();
-                s.id = meta.id; s.createdAt = meta.createdAt; s.title = meta.title;
-                s.workDir = meta.workDir == null ? ctx.workspace.workDir() : meta.workDir;
-                s.modelName = meta.modelName; s.modelDisplayName = meta.modelDisplayName;
-                ModelConfig mc = modelForSession(s);
-                s.modelDisplayName = mc.displayName;
-                s.pinned = meta.pinned; s.archived = meta.archived;
-                SessionHandle h = new SessionHandle(s.id, ctx.name, s, null,
-                        new SessionController(), s.title, false, null);
-                h.listPreview = meta.preview; h.listSummary = meta.lastSummary;
-                h.listMessageTs = meta.lastMessageTs;
-                ctx.sessions.add(h);
-            }
-        } catch (Exception e) { notifyError("恢复会话列表失败: " + e.getMessage()); }
-    }
+    void restoreSessions(WorkspaceCtx ctx) { workspaceRegistry.restoreSessions(ctx); }
 
     /** 只在打开/操作该会话时加载；失败时不允许把列表占位数据覆盖到原快照。 */
     public boolean ensureLoaded(final SessionHandle h) {return ensureLoaded(h,true);}
@@ -803,86 +746,18 @@ public class SessionManager {
         return changed;
     }
 
-    private WorkspaceCtx buildCtx(WorkspaceConfig w) {
-        String skillsDir = Paths.get(config.skillsDir()).toAbsolutePath().normalize().toString();
-        Workspace workspace = new Workspace(w.workDir);
-        String projSkills = WorkspacePaths.projectSkillsDir(w);
-        workspace.setExtraAllowedDirs(projSkills == null
-                ? new ArrayList<String>() : java.util.Collections.singletonList(projSkills));
-        // v2.4 §4.1 项目/本地层权限规则来源（settings.json；文件缺失=空来源）
-        // §12.3 该工作区有已连接的 IDE 时，确认改在 IDE 里弹；未连接/通道故障回落 confirmUi
-        final String ideKey = ideBridgeKey(Paths.get(w.workDir));
-        ConfirmGate gate = new ConfirmGate(config, new com.minion.core.bridge.IdeConfirmUi(confirmUi,
-                () -> com.minion.core.bridge.IdeConfirmUi.channel(ideBridges.get(ideKey))));
-        gate.setWorkspaceRoot(Paths.get(w.workDir));
-        applyConversationPermission(gate, w.conversationPermission);
-        gate.setProjectSettings(
-                java.nio.file.Paths.get(w.workDir, ".minion", "settings.json"),
-                java.nio.file.Paths.get(w.workDir, ".minion", "settings.local.json"));
-        WorkspaceCtx ctx = new WorkspaceCtx(w.workSpaceName, workspace,
-                new SessionStore(WorkspaceManager.sessionDirFor(jarDir, w.workSpaceName),
-                        config.transcriptJsonl() ? jarDir.resolve(".minion").resolve("transcripts").resolve(w.workSpaceName) : null),
-                gate, skillsDir);
-        // W14：项目级的选择是新对话的起点；之后每个对话各记各的（Session.conversationPermission）
-        ctx.defaultConversationPermission = isConversationPermission(w.conversationPermission)
-                ? w.conversationPermission.trim().toLowerCase(java.util.Locale.ROOT) : "default";
-        // §13.1 settings.json 分层链（企业→用户→项目→本地→env）附加到共享 Config：
-        // GUI 单活动会话模型——链按当前活动工作空间装配（多空间后台任务读通用键时以活动空间为准，
-        // 已知且有界；权限规则不受此影响：RuleStore 经 ConfirmGate 逐空间装配）
-        ctx.settingsChain = com.minion.core.config.SettingsChain.load(
-                jarDir, java.nio.file.Paths.get(w.workDir), null);
-        try { ctx.order.addAll(ctx.store.loadOrder()); }
-        catch (IOException e) { notifyError("读取会话顺序失败: " + e.getMessage()); }
-        return ctx;
-    }
+    WorkspaceCtx buildCtx(WorkspaceConfig w) { return workspaceRegistry.buildCtx(w); }
 
     void applySkillEnhancements(AgentLoop loop, WorkspaceCtx ctx) { toolAssembler.applySkillEnhancements(loop, ctx); }
 
     static com.minion.core.skills.SkillPathActivation skillActivation(
             java.util.List<com.minion.core.skills.Skill> conditional, String workDir) { return ToolAssembler.skillActivation(conditional, workDir); }
 
-    /**
-     * §10.9 工作空间信任闸门（按 workDir 缓存；workspace realpath 为信任库根）：
-     * 未信任/指纹变化经 {@link ConfirmUi} 弹窗批准，批准落盘后续用；关闭（应急）时返回 null。
-     */
-    com.minion.core.security.TrustGate trustGateOf(WorkspaceCtx ctx) {
-        if (!config.trustStoreEnabled()) return null;
-        String key = ctx.workspace.workDir();
-        com.minion.core.security.TrustGate gate = trustGates.get(key);
-        if (gate == null) {
-            final com.minion.core.security.ProjectTrustStore store =
-                    com.minion.core.security.ProjectTrustStore.load(java.nio.file.Paths.get(key));
-            gate = new com.minion.core.security.TrustGate(store, true,
-                    new com.minion.core.security.TrustGate.Prompt() {
-                        @Override public boolean askApproval(
-                                com.minion.core.security.TrustedExecutable spec,
-                                String reason, String summary) {
-                            return confirmUi.ask("可执行配置持续信任确认（§10.9）\n类型: " + spec.type
-                                    + "  作用域: " + spec.scope + "\n命令: " + summary
-                                    + "\n原因: " + reason
-                                    + "\n\n批准后此指纹持久生效，内容再变化须重新批准。是否批准执行？")
-                                    == ConfirmUi.Decision.APPROVE;
-                        }
-                    });
-            trustGates.put(key, gate);
-        }
-        return gate;
-    }
+    com.minion.core.security.TrustGate trustGateOf(WorkspaceCtx ctx) { return workspaceRegistry.trustGateOf(ctx); }
 
-    /** 会话临时目录：jarDir/.session/tmp/<sessionId>（工具落盘与模型临时文件统一位置） */
-    Path tmpDirOf(String sessionId) {
-        return jarDir.resolve(".session").resolve("tmp").resolve(sessionId);
-    }
+    Path tmpDirOf(String sessionId) { return workspaceRegistry.tmpDirOf(sessionId); }
 
-    /** 递归删除目录（文件占用失败静默跳过；JDK8 Files.walk 需 try-with-resources 关流） */
-    private void deleteRecursively(Path dir) {
-        if (!Files.isDirectory(dir)) return;
-        try (Stream<Path> s = Files.walk(dir)) {
-            s.sorted(Comparator.reverseOrder()).forEach(p -> {
-                try { Files.deleteIfExists(p); } catch (IOException ignored) { }
-            });
-        } catch (IOException ignored) { }
-    }
+    void deleteRecursively(Path dir) { workspaceRegistry.deleteRecursively(dir); }
 
     ToolRegistry newRegistry(WorkspaceCtx ctx, Session session) { return toolAssembler.newRegistry(ctx, session); }
     ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace) { return toolAssembler.newRegistry(ctx, session, workspace); }
@@ -1696,15 +1571,9 @@ public class SessionManager {
         return sb.toString();
     }
 
-    /** 项目级技能目录绝对路径（相对写法按该空间项目路径解析）；未配置 → null */
-    String projectSkillsDirOf(String workspaceName) {
-        return WorkspacePaths.projectSkillsDir(workspaces.get(workspaceName));
-    }
+    String projectSkillsDirOf(String workspaceName) { return workspaceRegistry.projectSkillsDirOf(workspaceName); }
 
-    /** 项目主说明文件绝对路径；取代原先按进程 cwd 解析的 projectMdPath（跨空间串台根因） */
-    private String projectMdOf(String workspaceName) {
-        return WorkspacePaths.projectMd(workspaces.get(workspaceName));
-    }
+    String projectMdOf(String workspaceName) { return workspaceRegistry.projectMdOf(workspaceName); }
 
     public List<Skill> currentSkills() { return toolAssembler.currentSkills(); }
 
@@ -2803,209 +2672,27 @@ public class SessionManager {
         }
     }
 
-    /** 工作空间切换（UI 层负责换绑视图；配置落盘失败时不切换上下文）。 */
-    public boolean switchWorkspace(String name) {
-        navigationSerial.incrementAndGet();
-        if (ctxByName.get(name) == null) return false;
-        if (!workspaces.setCurrent(name)) {
-            notifyError("工作空间切换失败：workspace.json 无法写入，当前项目未修改");
-            return false;
-        }
-        if (currentSession != null) currentSession.controller.eventList().setActive(false, null);
-        currentWorkspaceName = name;
-        currentSession = null;
-        syncMcpRoots();
-        notifyWorkspaceChanged();
-        return true;
-    }
+    public boolean switchWorkspace(String name) { return workspaceRegistry.switchWorkspace(name); }
 
-    private void syncMcpRoots() {
-        if(mcp==null)return;
-        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
-        if(ctx==null)return;
-        try {
-            mcp.setRoots(java.util.Collections.singletonList(
-                    Paths.get(ctx.workspace.workDir()).toUri().toString()));
-        } catch (Exception ignored) {
-            // Roots are advisory; a bad path must not prevent workspace switching.
-        }
-    }
+    void syncMcpRoots() { workspaceRegistry.syncMcpRoots(); }
 
-    /** 新建工作空间：配置落盘 + 建上下文（不自动切换，用户点击列表项切换）。false=名称非法或重名 */
-    public boolean addWorkspace(String name, String workDir, String projectMd, String projectSkillsDir) {
-        if (!workspaces.add(name, workDir, projectMd, projectSkillsDir)) return false;
-        ctxByName.put(name, buildCtx(workspaces.get(name)));
-        return true;
-    }
+    public boolean addWorkspace(String name, String workDir, String projectMd, String projectSkillsDir) { return workspaceRegistry.addWorkspace(name, workDir, projectMd, projectSkillsDir); }
 
-    /**
-     * /new [项目名]：在指定项目新建对话并打开（留空 = 当前项目）。项目名精确 → 前缀 → 包含，有歧义时让用户写全名。
-     * 路径与侧栏一致：需要时先切换工作空间，再 createSession + activateSession（会话只能在所属工作空间激活）。
-     * 返回反馈文案。
-     */
-    public String newConversationIn(String projectQuery) {
-        List<String> names = workspaceNames();
-        String target = currentWorkspaceName;
-        String query = projectQuery == null ? "" : projectQuery.trim();
-        if (!query.isEmpty()) {
-            // 用户在界面上看到的是显示名（「默认项目」），所以显示名精确匹配也算；其次是内部名的精确 / 前缀 / 包含
-            String exact = ProjectPicker.exact(names, query);
-            List<String> hits = exact != null ? Collections.<String>singletonList(exact) : ProjectPicker.candidates(names, query);
-            if (hits.isEmpty())
-                return "没有叫「" + query + "」的项目。可用：" + String.join("、", ProjectPicker.displayNames(names)) + "（新项目请在侧栏「新建项目」）";
-            if (hits.size() > 1)
-                return "有 " + hits.size() + " 个项目都匹配「" + query + "」：" + String.join("、", ProjectPicker.displayNames(hits)) + "；请写全名";
-            target = hits.get(0);
-        }
-        if (target == null) return "请先打开或新建项目";
-        WorkspaceConfig project = workspaces.get(target);
-        if (project == null || !WorkspacePaths.isExistingDir(project.workDir, null))
-            return "项目「" + ProjectPicker.displayName(target) + "」的目录不可用，未新建对话；请在项目设置中核对路径。";
-        if (!target.equals(currentWorkspaceName)) {
-            switchWorkspace(target);
-            // 项目正在删除时上下文已拆、配置还没落盘：switchWorkspace 静默不动，不能让对话建到别的项目里
-            if (!target.equals(currentWorkspaceName)) return "项目「" + ProjectPicker.displayName(target) + "」正在删除，未新建对话；请稍后再试";
-        }
-        SessionHandle h = createSession(null);
-        if (h == null) return "没有建成对话：项目「" + ProjectPicker.displayName(target) + "」正在删除，请稍后再试";
-        activateSession(h);
-        StringBuilder feedback = new StringBuilder("已在「").append(ProjectPicker.displayName(target)).append("」新建对话");
-        if (query.isEmpty() && names.size() > 1) {
-            List<String> others = new ArrayList<String>(names);
-            others.remove(target);
-            feedback.append("（其他项目：").append(String.join("、", ProjectPicker.displayNames(others))).append("；用 /new <项目名> 指定）");
-        }
-        return feedback.toString();
-    }
+    public String newConversationIn(String projectQuery) { return workspaceRegistry.newConversationIn(projectQuery); }
 
-    /** 全部项目的内部名（侧栏顺序） */
-    public List<String> workspaceNames() {
-        List<String> names = new ArrayList<String>();
-        for (WorkspaceConfig w : workspaces.list()) names.add(w.workSpaceName);
-        return names;
-    }
+    public List<String> workspaceNames() { return workspaceRegistry.workspaceNames(); }
 
-    /** 没有打开的对话时在输入框里发 /new：由这里直接新建，不能再先造一个“载体”对话（否则会多出一个空对话）。
-     *  命令回显和结果写进新打开的那个对话。返回 false = 不是 /new，调用方按普通流程处理。 */
-    public boolean newConversationWithoutSession(String text) {
-        if (text == null || !CommandDispatcher.isNewConversation(text)) return false;
-        String feedback = newConversationIn(CommandDispatcher.arguments(text));
-        SessionHandle view = currentSession;
-        if (view != null && view.controller != null) {
-            view.controller.onUserMessage(text);
-            view.controller.onSystem(feedback);
-        }
-        return true;
-    }
+    public boolean newConversationWithoutSession(String text) { return workspaceRegistry.newConversationWithoutSession(text); }
 
-    /**
-     * 重命名：配置迁移 + 会话目录迁移（WorkspaceManager.rename 内部完成）+ ctx 换键 + 当前名同步
-     * + 全部会话 workspaceName 同步（否则 activateSession 守卫「非当前空间不激活」拒绝页签切换、
-     * send/persist 按旧名查 ctx 落空）+ store 重建指向新目录。false=新名非法/重名
-     */
-    public boolean renameWorkspace(String oldName, String newName) {
-        if (!workspaces.rename(oldName, newName)) return false;
-        skillCache.remove(oldName); // 快照键跟随空间名迁移，防旧键残留（重新添加同名空间时误命中）
-        WorkspaceCtx ctx = ctxByName.remove(oldName);
-        ctx.name = newName;
-        ctxByName.put(newName, ctx);
-        ctx.store = new SessionStore(WorkspaceManager.sessionDirFor(jarDir, newName),
-                config.transcriptJsonl() ? jarDir.resolve(".minion").resolve("transcripts").resolve(newName) : null); // 目录已迁移，store 跟随
-        for (SessionHandle h : ctx.sessions) h.workspaceName = newName;
-        if (currentWorkspaceName.equals(oldName)) currentWorkspaceName = newName;
-        notifyWorkspaceChanged();
-        return true;
-    }
+    public boolean renameWorkspace(String oldName, String newName) { return workspaceRegistry.renameWorkspace(oldName, newName); }
 
-    /**
-     * 修改工作空间：配置落盘 + workDir 热更新（所有会话共享同一 workspace 实例，
-     * setWorkDir 后下一轮工具调用即按新根守卫，无需重启）；projectMd 对新会话生效（运行中会话
-     * 的 system prompt 在创建时构建，不热换）。技能放行目录同样按新配置刷新，
-     * 但已存活会话的技能快照与提示词不刷新（新会话才用新配置）。
-     * false = 空间不存在或项目路径为空（core 已拒绝，此处不产生任何副作用）。
-     */
-    public boolean updateWorkspace(String name, String workDir, String projectMd, String projectSkillsDir) {
-        if (!workspaces.update(name, workDir, projectMd, projectSkillsDir)) return false;
-        skillCache.remove(name); // 技能目录配置可能已变：空间快照缓存失效，下次解析重扫
-        WorkspaceCtx ctx = ctxByName.get(name);
-        if (ctx == null) return true;
-        ctx.workspace.setWorkDir(workDir);
-        String abs = projectSkillsDirOf(name);   // 按更新后的配置重新解析
-        ctx.workspace.setExtraAllowedDirs(abs == null
-                ? new ArrayList<String>() : java.util.Collections.singletonList(abs));
-        return true;
-    }
+    public boolean updateWorkspace(String name, String workDir, String projectMd, String projectSkillsDir) { return workspaceRegistry.updateWorkspace(name, workDir, projectMd, projectSkillsDir); }
 
-    /**
-     * 工作空间拖拽排序：转发 WorkspaceManager（不发通知——notifyWorkspaceChanged 会触发
-     * MainWindow 的 clearChatPane 清空右侧聊天区，拖拽排序不应清内容；UI 侧 drop 后自行 refresh）。
-     */
-    public boolean moveWorkspace(String name, int newIndex) {
-        return workspaces.move(name, newIndex);
-    }
+    public boolean moveWorkspace(String name, int newIndex) { return workspaceRegistry.moveWorkspace(name, newIndex); }
 
-    /**
-     * 删除工作空间：先终止该空间所有会话（置 deleted + 中断 + 关闭，等退出完成）
-     * → 再删配置/目录（remove 内部递归删 session/<name>/）→ 当前名同步。
-     * 顺序不可颠倒：AgentLoop 所有退出路径无条件 persistSession（createDirectories 复活目录），
-     * 必须先等会话退出完再删目录。运行中会话的等待最长 DELETE_TERMINATE_TIMEOUT_SECONDS 秒；
-     * 可能被 FX 线程调用（右键菜单 onAction），有运行中会话时整个终止+删除流程放后台
-     * daemon 线程执行，FX 线程只发起。false=空间不存在或删最后一个被拒绝
-     */
-    public boolean deleteWorkspace(final String name) {
-        WorkspaceCtx ctx = ctxByName.get(name);
-        if (ctx == null) return false;
-        if (workspaces.list().size() <= 1) return false; // 删最后一个被拒（与 remove 同判据），会话上下文不动
-        boolean hasRunning = false;
-        for (SessionHandle h : ctx.sessions) {
-            h.deleted = true; // 先置位：send 中据此中止，防已删除会话的文件/事件复活
-            notifySessionDeleted(h);
-            if (h.running) { h.loop.interrupt(); hasRunning = true; } // 终止运行中循环（stop 语义）
-            shutdownSessionTools(h);
-            if (h.isLoaded()) h.loop.shutdown();
-            h.pool.shutdownNow();
-            h.closeAll(); // 工作空间删除即释放其全部会话的 LLM 客户端（当前 + 待回收）
-            h.controller.eventList().setActive(false, null); // 移除被删会话的 active 残留
-            deleteRecursively(tmpDirOf(h.id)); // 工作空间删除：会话临时目录一并清理
-        }
-        ctxByName.remove(name);
-        skillCache.remove(name); // 空间已删：快照一并清，防同名重建后误用旧扫描结果
-        if (hasRunning) {
-            // 运行中会话的 awaitTermination 可能阻塞（最长超时）：后台 daemon 线程执行，不阻塞 FX 线程
-            Thread t = new Thread(new Runnable() {
-                @Override public void run() { finishDeleteWorkspace(ctx, name); }
-            }, "minion-ws-delete");
-            t.setDaemon(true);
-            t.start();
-        } else {
-            finishDeleteWorkspace(ctx, name); // 无运行中会话：awaitTermination 即时返回，可同步完成
-        }
-        return true;
-    }
+    public boolean deleteWorkspace(final String name) { return workspaceRegistry.deleteWorkspace(name); }
 
-    /** 等待该空间所有会话退出（超时按继续，AgentLoop 有 stop 语义正常不会存活）→ 删配置/目录 → 当前名同步 */
-    private void finishDeleteWorkspace(WorkspaceCtx ctx, String name) {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(DELETE_TERMINATE_TIMEOUT_SECONDS);
-        for (SessionHandle h : ctx.sessions) {
-            long remain = deadline - System.nanoTime();
-            if (remain <= 0) break;
-            try {
-                h.pool.awaitTermination(remain, TimeUnit.NANOSECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        if (!workspaces.remove(name)) {
-            notifyError("工作空间删除失败：workspace.json 无法写入，会话目录未删除；请检查安装目录权限");
-            return;
-        }
-        if (currentWorkspaceName.equals(name)) {
-            currentWorkspaceName = workspaces.currentName(); // remove 已回落 currentName
-            currentSession = null;
-            notifyWorkspaceChanged();
-        }
-    }
+    void finishDeleteWorkspace(WorkspaceCtx ctx, String name) { workspaceRegistry.finishDeleteWorkspace(ctx, name); }
 
     /** 发送：新会话（titlePending）先本地置标题，再跑正式任务 */
     public void send(final SessionHandle h, final String text) { send(h, text, null); }
@@ -3293,26 +2980,9 @@ public class SessionManager {
         if(accepted)promoteSession(h);return accepted;
     }
 
-    /** 当前工作空间 workDir（文件补全遍历根；无当前空间返回 null） */
-    public String currentWorkspaceDir() {
-        WorkspaceCtx ctx = ctxByName.get(currentWorkspaceName);
-        return ctx == null ? null : ctx.workspace.workDir();
-    }
+    public String currentWorkspaceDir() { return workspaceRegistry.currentWorkspaceDir(); }
 
-    /** §10.10 转录：全量消息含完整工具输入输出（与消息/事件层同源——session.messages） */
-    private String transcriptOf(SessionHandle h) {
-        StringBuilder sb = new StringBuilder("转录（全量消息；q/Esc 关闭窗口退出）");
-        synchronized (h.session.messages) {
-            for (com.minion.core.llm.Message m : h.session.messages) {
-                sb.append("\n[").append(m.role).append(']');
-                if (m.content != null && !m.content.isEmpty()) sb.append(' ').append(m.content);
-                if (m.toolCalls != null && !m.toolCalls.isEmpty())
-                    for (com.minion.core.llm.ToolCall c : m.toolCalls)
-                        sb.append("\n  → ").append(c.name).append('(').append(c.arguments).append(')');
-            }
-        }
-        return sb.length() > 60000 ? sb.substring(0, 60000) + "\n…（已截断，完整见会话 JSONL）" : sb.toString();
-    }
+    String transcriptOf(SessionHandle h) { return workspaceRegistry.transcriptOf(h); }
 
     /** §10.1 Alt+T：会话思考开关（model.thinking 翻转；下一轮请求生效） */
     public void toggleThinking() {
@@ -3334,71 +3004,13 @@ public class SessionManager {
         return current + " → " + next;
     }
 
-    /** 对话级权限选择。W14 起作用域是**当前这个对话**：它和它的子Agent 共用一扇自己的确认门，
-     *  选了之后别的对话照旧按各自的级别弹确认；deny 规则仍拒绝。这个对话的选择随会话落盘，重启后还是它。
-     *  workspace.json 里的项目级选择仍然保存，留作之后在本项目新建对话的起点。
-     *  choice: default=逐次确认 / auto=自动审批 / full=完全授权。返回反馈文案。 */
-    public String setConversationPermission(String choice) {
-        SessionHandle h = currentSession;
-        WorkspaceCtx ctx = h == null ? null : ctxByName.get(h.workspaceName);
-        if (ctx == null) return "无活动会话，权限选择未生效";
-        String normalized = choice == null ? "" : choice.trim().toLowerCase(java.util.Locale.ROOT);
-        if (!isConversationPermission(normalized))
-            return "对话权限：未知选项，未修改";
-        if (!workspaces.setConversationPermission(ctx.name, normalized))
-            return "对话权限保存失败，未修改；请检查安装目录 workspace.json 是否可写";
-        // W14：只改当前这个对话的门；别的对话各自保持自己的级别
-        ConfirmGate gate = ctx.gateFor(h.id);
-        applyConversationPermission(gate, normalized);
-        if (h.session != null) {
-            h.session.conversationPermission = normalized;
-            persistSnapshot(h);
-        }
-        if ("auto".equals(normalized))
-            return "对话权限：自动审批——本对话（含它的子Agent）不再弹确认；本项目之后新建的对话也默认用它。已记住并在重启后保留（deny 规则仍拒绝）";
-        if ("full".equals(normalized))
-            return "对话权限：完全授权——本对话（含它的子Agent）高危操作直接放行；本项目之后新建的对话也默认用它。已记住并在重启后保留（deny 规则仍拒绝）";
-        return "对话权限：默认——本对话恢复逐次确认；本项目之后新建的对话也默认逐次确认。已记住";
-    }
+    public String setConversationPermission(String choice) { return workspaceRegistry.setConversationPermission(choice); }
 
-    private static void applyConversationPermission(ConfirmGate gate, String choice) {
-        String normalized = choice == null ? "default" : choice.trim().toLowerCase(java.util.Locale.ROOT);
-        gate.clearSessionPermissionMode();
-        if ("auto".equals(normalized)) {
-            gate.setSessionAutoApprove(true);
-        } else if ("full".equals(normalized)) {
-            gate.setSessionPermissionMode("full");
-            gate.setSessionAutoApprove(true);
-        } else {
-            gate.setSessionAutoApprove(false);
-        }
-    }
+    static void applyConversationPermission(ConfirmGate gate, String choice) { WorkspaceRegistry.applyConversationPermission(gate, choice); }
 
-    /** H2 当前对话权限选择（由当前对话那扇门的会话态反推，供 GUI 选择器同步显示） */
-    public String conversationPermission() {
-        SessionHandle h = currentSession;
-        WorkspaceCtx ctx = h == null ? null : ctxByName.get(h.workspaceName);
-        if (ctx == null) return "default";
-        ConfirmGate gate = ctx.gateFor(h.id);
-        if (!gate.sessionAutoApprove()) return "default";
-        return gate.effectiveMode() == com.minion.core.security.permission.PermissionContext.Mode.BYPASS
-                ? "full" : "auto";
-    }
+    public String conversationPermission() { return workspaceRegistry.conversationPermission(); }
 
-    /** §4.7 二期通知：ConfigChange（运行时配置变更；活动会话 hook fire-and-forget） */
-    private void notifyConfigChange(String key, String value) {
-        SessionHandle h = currentSession;
-        if (h == null || h.loop == null) return;
-        try {
-            if (h.loop.ccHookSystem().enabled()
-                    && h.loop.ccHookSystem().matches(com.minion.core.hooks.HookSystem.CONFIG_CHANGE, "")) {
-                com.google.gson.JsonObject p = new com.google.gson.JsonObject();
-                p.addProperty("key", key);
-                p.addProperty("value", value);
-                h.loop.ccHookSystem().run(com.minion.core.hooks.HookSystem.CONFIG_CHANGE, "", p);
-            }
-        } catch (Exception ignored) { }
-    }
+    void notifyConfigChange(String key, String value) { workspaceRegistry.notifyConfigChange(key, value); }
 
     /** §10.1 Vim 模式（/vim 开关，默认关） */
     private volatile boolean vimEnabled;
@@ -3598,12 +3210,12 @@ public class SessionManager {
         try {if(raw.trim().isEmpty())return "用法: /session import <工作区内 Markdown 路径>";WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);Path root=Paths.get(ctx.workspace.workDir()).toAbsolutePath().normalize(),source=root.resolve(raw).normalize().toAbsolutePath();if(!PathsGuard.inside(ctx.workspace.workDir(),source)||!Files.isRegularFile(source))return "导入文件不存在或越出工作区";if(Files.size(source)>2*1024*1024)return "导入文件超过 2MB，请先精简或分段";String body=new String(Files.readAllBytes(source),StandardCharsets.UTF_8);SessionHandle imported=createSession("导入-"+source.getFileName());imported.titlePending=false;imported.session.messages.add(Message.user("以下是导入的历史记录，请作为上下文参考：\n\n"+body));imported.controller.replayHistory(imported.session.messages);persistSnapshot(imported);notifyTitleChanged(imported);return "已导入为新会话: "+imported.id;}catch(Exception e){return "导入失败: "+e.getMessage();}
     }
 
-    private void persist(SessionHandle h) {
+    void persist(SessionHandle h) {
         persist(h, false);
     }
 
     /** Direct transcript replacements (fork/import) must also record missing message events. */
-    private void persistSnapshot(SessionHandle h) {
+    void persistSnapshot(SessionHandle h) {
         persist(h, true);
     }
 
@@ -3714,7 +3326,7 @@ public class SessionManager {
     }
 
     /** 桥接表键：工作区目录 realpath（取不到时退回归一化绝对路径） */
-    private static String ideBridgeKey(Path wsPath) {
+    static String ideBridgeKey(Path wsPath) {
         try { return wsPath.toRealPath().toString(); }
         catch (Exception e) { return wsPath.toAbsolutePath().normalize().toString(); }
     }
@@ -3800,10 +3412,7 @@ public class SessionManager {
         }
     }
 
-    private Path currentWorkspacePath() {
-        WorkspaceCtx ctx = ctxByName.get(currentWorkspaceName);
-        return ctx == null ? null : Paths.get(ctx.workspace.workDir());
-    }
+    Path currentWorkspacePath() { return workspaceRegistry.currentWorkspacePath(); }
 
     /** 把桥接线程上的事件转给界面监听者（它们自己切回 FX 线程）。 */
     private final com.minion.core.bridge.IdeBridge.Listener ideEvents = new com.minion.core.bridge.IdeBridge.Listener() {
@@ -3847,9 +3456,22 @@ public class SessionManager {
     }
 
     /** 回收由开发工作台启动的后台服务，防止关窗/删会话后残留 cmd、Python 或 Node 进程。 */
-    private static void shutdownSessionTools(SessionHandle h) {
+    static void shutdownSessionTools(SessionHandle h) {
         if (!h.isLoaded()) return;
         com.minion.core.tools.Tool tool = h.loop.registry().get("Process");
         if (tool instanceof ProcessTool) ((ProcessTool) tool).shutdown();
     }
+
+    // ==================== W17 拆分：给协作者用的入口 ====================
+    /** 下面每个方法 / 字段的声明被测试钉住（按源码核对，或测试子类里有同名变量），不能放宽可见性；协作者经这些包内可见的入口进入，行为与原来相同 */
+    /** W17 拆分：workspaces 字段保持 private（测试子类里有同名变量），协作者经此读取 */
+    WorkspaceManager workspacesForCollaborator() { return workspaces; }
+    /** W17 拆分：confirmUi 字段保持 private（测试子类里有同名变量），协作者经此读取 */
+    ConfirmUi confirmUiForCollaborator() { return confirmUi; }
+    /** W17 拆分：ideBridges 字段保持 private（测试子类里有同名变量），协作者经此读取 */
+    java.util.Map<String, com.minion.core.bridge.IdeBridge> ideBridgesForCollaborator() { return ideBridges; }
+    /** W17 拆分：trustGates 字段保持 private（测试子类里有同名变量），协作者经此读取 */
+    java.util.Map<String, com.minion.core.security.TrustGate> trustGatesForCollaborator() { return trustGates; }
+    /** W17 拆分：listeners 字段保持 private（测试子类里有同名变量），协作者经此读取 */
+    List<Listener> listenersForCollaborator() { return listeners; }
 }
