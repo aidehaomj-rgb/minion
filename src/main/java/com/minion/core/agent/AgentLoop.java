@@ -37,6 +37,9 @@ import java.util.concurrent.TimeUnit;
 
 /** 主 agent 循环：请求 → 工具执行 → 回传，拟结束回复经统一门禁确认。 */
 public class AgentLoop {
+    /** W17 拆分：实现搬到了 ToolExecutor，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
+    final ToolExecutor toolExecutor = new ToolExecutor(this);
+
     /** W17 拆分：实现搬到了 TurnDriver，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final TurnDriver turnDriver = new TurnDriver(this);
 
@@ -95,13 +98,7 @@ public class AgentLoop {
     private final SessionHooks sessionHooks;
     volatile boolean scheduledTurn;
     public SessionHooks hooks(){return sessionHooks;}
-    private JsonObject hookMetadata(){
-        JsonObject out=new JsonObject();ToolOwner owner=toolOwners.get();
-        out.addProperty("sessionId",owner==null?session.id:owner.sessionId);
-        out.addProperty("taskId",owner==null?session.taskState.id:owner.taskId);
-        out.addProperty("revision",owner==null?session.taskState.revision():owner.revision);
-        return out;
-    }
+    JsonObject hookMetadata() { return toolExecutor.hookMetadata(); }
     final ReliabilityService reliability;
     final StopAdjudicator stopAdjudicator;
     final java.util.concurrent.atomic.AtomicLong executionGeneration=new java.util.concurrent.atomic.AtomicLong();
@@ -110,8 +107,8 @@ public class AgentLoop {
     final Object steeringFence=new Object(), sessionSaveLock=new Object();
     long steeringEpoch;
     void advanceExecutionGeneration() { turnDriver.advanceExecutionGeneration(); }
-    private final ThreadLocal<ToolOwner> toolOwners=new ThreadLocal<ToolOwner>();
-    private static final class ToolOwner {
+    final ThreadLocal<ToolOwner> toolOwners=new ThreadLocal<ToolOwner>();
+    static final class ToolOwner {
         final String sessionId,taskId;final long revision,generation;
         /** F2：会话身份引用。AgentLoop.session 为 final（/new、restore 均新建 loop），
          *  此判定是防御性护栏——会话对象一旦可替换，迟到登记不得污染新会话登记表。 */
@@ -239,19 +236,14 @@ public class AgentLoop {
     /** 已给下一条任务武装的执行模式（/plan 等）；null=没有武装，下一条任务用默认模式 */
     public ExecutionMode armedExecutionMode(){return pendingExecutionMode;}
     private int taskWindowLimit;
-    private volatile ToolSchedulingPolicy toolSchedulingPolicy=ToolSchedulingPolicy.conservative();
-    private volatile String toolPolicyFingerprint;
-    private boolean batchProtocolRejected;
+    volatile ToolSchedulingPolicy toolSchedulingPolicy=ToolSchedulingPolicy.conservative();
+    volatile String toolPolicyFingerprint;
+    boolean batchProtocolRejected;
     private long policyObservedAt;
     private volatile String pendingEditDiagnostics;
-    private java.util.function.Supplier<com.minion.core.llm.ModelCapabilityProfile> toolProfileSupplier;
-    public void setToolProfileSupplier(java.util.function.Supplier<com.minion.core.llm.ModelCapabilityProfile> supplier) {
-        toolProfileSupplier=supplier;toolSchedulingPolicy=ToolSchedulingPolicy.conservative();toolPolicyFingerprint=null;batchProtocolRejected=false;
-    }
-    private com.minion.core.llm.ModelCapabilityProfile currentToolProfile() {
-        try { return toolProfileSupplier==null?null:toolProfileSupplier.get(); }
-        catch(RuntimeException unavailable){return null;}
-    }
+    java.util.function.Supplier<com.minion.core.llm.ModelCapabilityProfile> toolProfileSupplier;
+    public void setToolProfileSupplier(java.util.function.Supplier<com.minion.core.llm.ModelCapabilityProfile> supplier) { toolExecutor.setToolProfileSupplier(supplier); }
+    com.minion.core.llm.ModelCapabilityProfile currentToolProfile() { return toolExecutor.currentToolProfile(); }
     /** 视觉能力拒绝回调：上游明确拒绝图片输入时回调，由 SessionManager 写入模型能力存储，
      *  重启/换会话后注入前检查立即生效 */
     private volatile java.util.function.Consumer<Boolean> visionRejectionSink;
@@ -263,8 +255,8 @@ public class AgentLoop {
     private transient ContinuationBudget boundProgressBudget;
     volatile RuntimeJobRegistry runtimeJobs;
     volatile String runtimeJobProblem;
-    private com.minion.core.tools.dev.ProcessTool boundProcessTool;
-    private final java.util.Set<com.minion.core.tools.db.DbTool> boundDatabaseTools=java.util.Collections.newSetFromMap(
+    com.minion.core.tools.dev.ProcessTool boundProcessTool;
+    final java.util.Set<com.minion.core.tools.db.DbTool> boundDatabaseTools=java.util.Collections.newSetFromMap(
             new java.util.concurrent.ConcurrentHashMap<com.minion.core.tools.db.DbTool,Boolean>());
     private volatile RuntimeJobCancellation runtimeJobWait=new RuntimeJobCancellation();
     private final java.util.Set<String> observedJobs=new java.util.HashSet<String>();
@@ -280,7 +272,7 @@ public class AgentLoop {
         runtimeJobProblem=null;observedJobs.clear();boundProgressBudget=null;
         runtimeJobWait=new RuntimeJobCancellation();
     }
-    private synchronized RuntimeJobRegistry runtimeJobs() throws java.io.IOException {
+    synchronized RuntimeJobRegistry runtimeJobs() throws java.io.IOException {
         if(runtimeJobs==null) {
             java.nio.file.Path path=java.nio.file.Paths.get(workspace.workDir(),".minion","runtime-jobs",session.id+".json");
             if(!com.minion.core.tools.PathsGuard.inside(workspace.workDir(),path))throw new java.io.IOException("运行任务账本越界");
@@ -309,8 +301,8 @@ public class AgentLoop {
     /** 本会话的后台账本入口：给需要登记后台工作的工具用（浏览器下载） */
     public com.minion.core.tools.BackgroundWorkLedger backgroundWorkLedger(){return backgroundLedger;}
     /** 浏览器下载的取消入口：由 BrowserActionTool 在首次使用时接上（发 Browser.cancelDownload） */
-    private volatile java.util.function.Predicate<String> browserDownloadCanceller;
-    private com.minion.core.tools.browser.BrowserActionTool boundBrowserTool;
+    volatile java.util.function.Predicate<String> browserDownloadCanceller;
+    com.minion.core.tools.browser.BrowserActionTool boundBrowserTool;
 
     /** 把一件后台工作记进运行任务账本并标为 status（归属当前任务）；账本不可用时提示一句并返回 null */
     Object trackBackgroundWork(String kind,String description,String externalId,String resultPath,String status,String detail){
@@ -463,7 +455,7 @@ public class AgentLoop {
                 + Math.max(0, (long)session.usage.sessionOutput() - output));
     }
     final ToolSchemaRouter schemaRouter=new ToolSchemaRouter();
-    private final java.util.Set<String> externalOpenedThisTurn=
+    final java.util.Set<String> externalOpenedThisTurn=
             java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
     final com.minion.core.llm.PhaseTimings phaseTimings=new com.minion.core.llm.PhaseTimings();
     long compressionStartedNanos;
@@ -710,14 +702,12 @@ public class AgentLoop {
         Decision check(String toolUseId, Tool tool, JsonObject input) throws InterruptedException;
     }
 
-    private volatile CanUseToolCallback canUseToolCallback;
+    volatile CanUseToolCallback canUseToolCallback;
 
-    public void setCanUseToolCallback(CanUseToolCallback callback) {
-        this.canUseToolCallback = callback;
-    }
+    public void setCanUseToolCallback(CanUseToolCallback callback) { toolExecutor.setCanUseToolCallback(callback); }
 
     /** §4.7 CC 语义 Hook 系统（PreToolUse 等工具事件已由 guard 接线；其余事件点见 runCcHook） */
-    private final com.minion.core.hooks.HookSystem ccHookSystem;
+    final com.minion.core.hooks.HookSystem ccHookSystem;
 
     /** 武装/解除本会话工具只读门禁（计划/审查模式内部使用；宿主与测试可直呼） */
     public void armReadOnlyGuard(boolean on) { executionGuard.setReadOnlyTurn(on); }
@@ -726,39 +716,11 @@ public class AgentLoop {
 
     public com.minion.core.hooks.HookSystem ccHookSystem() { return ccHookSystem; }
 
-    /** 运行非工具类 Hook 事件；blocked 时返回原因（调用方决定是否中止），异常不外抛 */
-    String runCcHook(String event, com.google.gson.JsonObject payload) {
-        try {
-            com.minion.core.hooks.HookSystem hs = ccHookSystem;
-            if (hs == null || !hs.enabled() || !hs.matches(event, "")) return null;
-            com.minion.core.hooks.HookSystem.Outcome o = hs.run(event, "", payload);
-            return o.blocked ? (o.reason == null ? "Hook 阻断" : o.reason) : null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return "Hook 被中断";
-        } catch (Exception failed) {
-            DiagnosticLog.warn("hooks", event + " 执行失败（忽略）: " + failed.getMessage());
-            return null;
-        }
-    }
+    String runCcHook(String event, com.google.gson.JsonObject payload) { return toolExecutor.runCcHook(event, payload); }
 
-    /**
-     * §4.7 二期通知类事件（切片 37a）：fire-and-forget——PermissionDenied/StopFailure/
-     * TaskCreated/TaskCompleted/WorktreeCreate/WorktreeRemove/ConfigChange/TeammateIdle。
-     * 通知不改变主流程（blocked 忽略——这些事件没有阻断语义位）；超时/失败按 §4.7 ask/deny
-     * 由 HookSystem 内部处理（对通知类等效忽略）。
-     */
-    private void notifyHook(String event, com.google.gson.JsonObject payload) {
-        runCcHook(event, payload);
-    }
+    void notifyHook(String event, com.google.gson.JsonObject payload) { toolExecutor.notifyHook(event, payload); }
 
-    /** §4.7 二期 PermissionDenied 统一载荷 */
-    private void notifyPermissionDenied(String toolName, String reason) {
-        com.google.gson.JsonObject p = new com.google.gson.JsonObject();
-        p.addProperty("tool", toolName);
-        p.addProperty("reason", reason == null ? "" : reason);
-        notifyHook(com.minion.core.hooks.HookSystem.PERMISSION_DENIED, p);
-    }
+    void notifyPermissionDenied(String toolName, String reason) { toolExecutor.notifyPermissionDenied(toolName, reason); }
     boolean lengthEscalationUsed;
     /** T14-A1：流恢复策略的宿主适配（包内匿名类，私有成员不出类） */
     private final RecoveryHost recoveryHost = new RecoveryHost() {
@@ -1023,15 +985,7 @@ public class AgentLoop {
 
     int backgroundReturnedCount() { return childOrchestrationFacade.backgroundReturnedCount(); }
 
-    /** 取工具参数里的 action（解析失败返回空串） */
-    private static String toolAction(ToolCall call) {
-        if (call == null || call.arguments == null) return "";
-        try {
-            JsonObject args = JsonParser.parseString(call.arguments).getAsJsonObject();
-            return args.has("action") && args.get("action").isJsonPrimitive()
-                    ? args.get("action").getAsString().trim() : "";
-        } catch (RuntimeException malformed) { return ""; }
-    }
+    static String toolAction(ToolCall call) { return ToolExecutor.toolAction(call); }
 
     /**
      * 检查点排空：后台线程产生的控制消息（技能路径激活、后台子Agent返回）在此注入主对话。
@@ -1042,20 +996,12 @@ public class AgentLoop {
     /** 绑给 Session.controlNoticeSink 的那一个实例：关闭时按引用比对解绑，不误摘别的循环绑上的 */
     private final java.util.function.Consumer<Message> controlNoticeSink = this::queueControlNotice;
 
-    /** 后台线程（Monitor、技能路径激活、后台子 Agent）投递控制消息的唯一入口：只入队，不碰 session.messages */
-    public void queueControlNotice(Message notice) {
-        if (notice != null) pendingControlNotices.add(notice);
-    }
+    public void queueControlNotice(Message notice) { toolExecutor.queueControlNotice(notice); }
 
     /** 测试 / 诊断视图：等待在轮边界注入的控制消息条数 */
     public int pendingControlNoticeCount() { return pendingControlNotices.size(); }
 
-    private void drainControlNotices() {
-        List<Message> batch = new ArrayList<Message>();
-        Message notice;
-        while ((notice = pendingControlNotices.poll()) != null) batch.add(notice);
-        for (Message message : batch) appendLive(message);
-    }
+    void drainControlNotices() { toolExecutor.drainControlNotices(); }
 
     String launchChild(JsonObject args) { return childOrchestrationFacade.launchChild(args); }
 
@@ -1137,22 +1083,7 @@ public class AgentLoop {
     /** §7.1 SkillTool fork 用（受限子代理共享会话 LLM 与确认门） */
     public com.minion.core.llm.LlmClient llmClient() { return llm; }
 
-    /** SDK tools/call entry point: exactly the same hooks, permission policy and execution guard as model calls. */
-    public ToolResult executeSdkTool(String name, JsonObject arguments) {
-        if (name == null || name.trim().isEmpty()) return ToolResult.errorWithoutSideEffects("缺少工具名称");
-        ToolCall call = new ToolCall();
-        call.id = "sdk-" + java.util.UUID.randomUUID().toString();
-        call.name = name.trim();
-        call.arguments = arguments == null ? "{}" : arguments.toString();
-        try {
-            return runOneTool(call, new ToolOwner(this));
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return ToolResult.errorWithoutSideEffects("工具调用已中断");
-        } catch (Exception e) {
-            return ToolResult.error("工具调用失败: " + e.getMessage());
-        }
-    }
+    public ToolResult executeSdkTool(String name, JsonObject arguments) { return toolExecutor.executeSdkTool(name, arguments); }
 
     public ConfirmGate confirmGate() { return confirmGate; }
 
@@ -1663,54 +1594,11 @@ public class AgentLoop {
         }
     }
 
-    /** 清洗旧版本落盘的非法 tool arguments；否则服务端校验历史时会让会话永久 400。 */
-    private int scrubInvalidToolArguments() {
-        List<String> invalidIds = new ArrayList<String>();
-        for (int i = session.messages.size() - 1; i >= 0; i--) {
-            Message m = session.messages.get(i);
-            if (m.role != Message.Role.ASSISTANT || m.toolCalls == null) continue;
-            List<ToolCall> valid = new ArrayList<ToolCall>();
-            for (ToolCall tc : m.toolCalls) {
-                if (normalizeAndValidateToolArguments(tc)) valid.add(tc);
-                else if (tc != null && tc.id != null) invalidIds.add(tc.id);
-            }
-            m.toolCalls = valid.isEmpty() ? null : valid;
-            if (!hasVisibleText(m.content) && (m.toolCalls == null || m.toolCalls.isEmpty())) {
-                session.messages.remove(i);
-            }
-        }
-        for (int i = session.messages.size() - 1; i >= 0; i--) {
-            Message m = session.messages.get(i);
-            if (m.role == Message.Role.TOOL && invalidIds.contains(m.toolCallId)) session.messages.remove(i);
-        }
-        return invalidIds.size();
-    }
+    int scrubInvalidToolArguments() { return toolExecutor.scrubInvalidToolArguments(); }
 
-    private static boolean normalizeAndValidateToolArguments(ToolCall tc) {
-        if (tc == null) return false;
-        if (tc.arguments == null || tc.arguments.trim().isEmpty()) {
-            tc.arguments = "{}";
-            return true;
-        }
-        try {
-            return new JsonParser().parse(tc.arguments).isJsonObject();
-        } catch (RuntimeException e) {
-            return false;
-        }
-    }
+    static boolean normalizeAndValidateToolArguments(ToolCall tc) { return ToolExecutor.normalizeAndValidateToolArguments(tc); }
 
-    /** 原地保留合法调用，返回被丢弃的损坏调用数；一个坏调用不再连带丢弃同批合法调用。 */
-    private static int removeInvalidToolCalls(List<ToolCall> calls) {
-        if (calls == null) return 0;
-        int removed = 0;
-        for (int i = calls.size() - 1; i >= 0; i--) {
-            if (!normalizeAndValidateToolArguments(calls.get(i))) {
-                calls.remove(i);
-                removed++;
-            }
-        }
-        return removed;
-    }
+    static int removeInvalidToolCalls(List<ToolCall> calls) { return ToolExecutor.removeInvalidToolCalls(calls); }
 
     public void runUserTurn(String input) { turnDriver.runUserTurn(input); }
 
@@ -1896,21 +1784,9 @@ public class AgentLoop {
         persistSession();
     }
 
-    private static int widestWave(List<List<ToolCall>> waves) {
-        int widest = 0;
-        for (List<ToolCall> wave : waves) widest = Math.max(widest, wave.size());
-        return widest;
-    }
+    static int widestWave(List<List<ToolCall>> waves) { return ToolExecutor.widestWave(waves); }
 
-    /** 批次观测只做记录：单调用的批次不发；观测自身出错不能影响工具结果回填。 */
-    private void reportToolBatch(int calls, int widestWave, List<ToolResult> results) {
-        if (calls < 2) return;
-        boolean allOk = results.size() == calls;
-        for (ToolResult result : results) if (result == null || !result.ok) allOk = false;
-        try {
-            ui.onToolBatch(new ToolBatchObservation(calls, widestWave, allOk, toolSchedulingPolicy.maxParallelReads));
-        } catch (RuntimeException ignored) { }
-    }
+    void reportToolBatch(int calls, int widestWave, List<ToolResult> results) { toolExecutor.reportToolBatch(calls, widestWave, results); }
 
     void reportModelRequest(String finish, Usage usage, LlmException error, long durationMs,
                                     long firstDeltaMs, List<ToolCall> toolCalls) { turnRecoveryHandler.reportModelRequest(finish, usage, error, durationMs, firstDeltaMs, toolCalls); }
@@ -3388,359 +3264,21 @@ public class AgentLoop {
 
     void appendPartialAssistant(StringBuilder content, StringBuilder thinking) { turnRecoveryHandler.appendPartialAssistant(content, thinking); }
 
-    /** Compatibility seam for existing isolated host tests; live batches capture ownership at dispatch. */
-    private ToolResult runOneTool(ToolCall call) throws Exception { return runOneTool(call,new ToolOwner(this)); }
+    ToolResult runOneTool(ToolCall call) throws Exception { return toolExecutor.runOneTool(call); }
 
     void notifySkillActivation(java.nio.file.Path touched) { promptAssembler.notifySkillActivation(touched); }
-    /** §2.1 工具输入校验（权限门禁之前；2026-12-07 W7 起才真正有调用方，此前 validateInput 没人调）：
-     *  通过返回 null，不通过返回一条没有副作用的失败结果。校验器自己抛异常也按不通过处理。 */
-    private static ToolResult invalidInput(Tool tool, JsonObject args) {
-        com.minion.core.tools.ValidationResult validation;
-        try {
-            validation = tool.validateInput(args);
-        } catch (RuntimeException broken) {
-            validation = com.minion.core.tools.ValidationResult.invalid(
-                    broken.getClass().getSimpleName() + ": " + broken.getMessage());
-        }
-        return validation == null || validation.ok ? null
-                : ToolResult.errorWithoutSideEffects(tool.name() + " 参数无效: " + validation.message);
-    }
+    static ToolResult invalidInput(Tool tool, JsonObject args) { return ToolExecutor.invalidInput(tool, args); }
 
-    private ToolResult runOneTool(ToolCall call,ToolOwner owner) throws Exception {
-        AgentRunBudget budget=runBudget;
-        return ConfirmGate.withUserWaitListener(started->budget.userWait(started),
-                ()->runOneToolInScope(call,owner));
-    }
-    private ToolResult runOneToolInScope(ToolCall call,ToolOwner owner) throws Exception {
-        if(!owner.current(this)||Thread.currentThread().isInterrupted())return ToolResult.errorWithoutSideEffects("任务已取消或修订改变，本工具未执行");
-        toolOwners.set(owner);
-        long started = System.nanoTime();
-        try {
-            Tool tool = registry.get(call.name);
-            if(tool instanceof com.minion.core.tools.dev.ProcessTool && tool!=boundProcessTool) {
-                ((com.minion.core.tools.dev.ProcessTool)tool).bind(runtimeJobs(),()->session.taskState.id,()->session.taskState.revision(),
-                        (job,waiting)->{session.taskState.runtimePhase=waiting?"waiting_external":null;ui.onExternalWaitChanged(waiting,job.jobId);});
-                boundProcessTool=(com.minion.core.tools.dev.ProcessTool)tool;
-            }
-            if(tool instanceof com.minion.core.tools.TaskStopTool) {
-                ((com.minion.core.tools.TaskStopTool)tool).setSubAgentStopper(spec -> {
-                    int nl = spec == null ? -1 : spec.indexOf('\n');
-                    String id = nl >= 0 ? spec.substring(0, nl).trim() : (spec == null ? "" : spec.trim());
-                    String note = nl >= 0 ? spec.substring(nl + 1).trim() : "TaskStop 主动终止子任务";
-                    return tryCancelSubAgent(id, note);
-                });
-            }
-            if(tool instanceof com.minion.core.tools.db.DbTool&&!boundDatabaseTools.contains(tool)) {
-                com.minion.core.tools.db.DbTool db=(com.minion.core.tools.db.DbTool)tool;
-                db.bind(runtimeJobs(),()->session.taskState.id,()->session.taskState.revision());boundDatabaseTools.add(db);
-            }
-            if(tool instanceof com.minion.core.tools.browser.BrowserActionTool&&tool!=boundBrowserTool) {
-                // W13：浏览器下载登记进运行任务账本；面板上停下载时经它发 Browser.cancelDownload
-                boundBrowserTool=(com.minion.core.tools.browser.BrowserActionTool)tool;
-                boundBrowserTool.bindBackgroundLedger(backgroundWorkLedger());
-                browserDownloadCanceller=boundBrowserTool::requestDownloadCancel;
-            }
-            if (tool == null) {
-                ToolResult result = ToolResult.error("工具不存在或已停用: " + call.name);
-                DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                return result;
-            }
-            JsonObject args;
-            try {
-                args = ToolArguments.parseObject(call.arguments);
-            } catch (Exception e) {
-                ToolResult result = ToolResult.error("工具参数 JSON 解析失败: " + e.getMessage()
-                        + "。请仅返回符合 schema 的 JSON 对象后重试，不要使用 Markdown 代码围栏");
-                DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                return result;
-            }
-            // §2.1 输入校验在权限门禁之前：参数不合声明的调用直接拒绝，不弹确认卡
-            ToolResult invalidInput = invalidInput(tool, args);
-            if (invalidInput != null) {
-                DiagnosticLog.tool(call.name, elapsedMs(started), false, invalidInput.output);
-                return invalidInput;
-            }
-            String externalKey=ExternalOpenPolicy.keyFor(call.name,args);
-            boolean externalReserved=false;
-            if(externalKey!=null){
-                synchronized(externalOpenedThisTurn){
-                    if(externalOpenedThisTurn.contains(externalKey)) {
-                        ToolResult result=ToolResult.errorWithoutSideEffects(
-                                "本轮已打开过该 URL，系统已阻止重复启动浏览器；请直接检查现有页面或使用 Browser 工具继续操作");
-                        DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                        return result;
-                    }
-                    externalOpenedThisTurn.add(externalKey);externalReserved=true;
-                }
-            }
-            // §4.7 PreToolUse：先于权限门禁——deny 阻断；updatedInput 替换 args 后由下方
-            // confirmGate 重过完整确认管线；ask 在门禁后显式询问（只收紧不放宽）
-            ToolExecutionGuard.PreToolUseOutcome ccPre = executionGuard.runCcPreToolUse(tool, args);
-            if (ccPre.blocked) {
-                ToolResult result = ToolResult.errorWithoutSideEffects(
-                        "Hook 阻断（PreToolUse）: " + ccPre.reason);
-                DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                return result;
-            }
-            if (ccPre.updatedInput != null) {
-                args = ccPre.updatedInput;
-                // Hook 改写过的参数同样要先过输入校验
-                ToolResult rewrittenInvalid = invalidInput(tool, args);
-                if (rewrittenInvalid != null) {
-                    ToolResult result = ToolResult.errorWithoutSideEffects("Hook 改写后的参数未通过校验，本次未执行: "
-                            + rewrittenInvalid.output);
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    return result;
-                }
-            }
-            // 路线图 T16 GATE：待澄清期间，有副作用的工具在权限门禁之前返回可操作的错误
-            if (intentGate.blocks(call.name, args)) {
-                if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                ToolResult result = ToolResult.errorWithoutSideEffects(intentGate.refusal());
-                DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                return result;
-            }
-            CanUseToolCallback hostCallback = this.canUseToolCallback;
-            if (hostCallback != null) {
-                // §12.2 SDK 双向模式：完整复用 PreToolUse → PermissionEngine → can_use_tool →
-                // updatedInput 重校验（PreToolUse + PermissionEngine）→ ToolExecutionGuard
-                com.minion.core.security.permission.PermissionEngine.Verdict verdict =
-                        confirmGate.evaluatePolicy(tool, args);
-                if (verdict.denied()) {
-                    if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                    ToolResult result = ToolResult.errorWithoutSideEffects(
-                            "权限策略拒绝该操作（" + call.name + "）: " + verdict.reason);
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    notifyPermissionDenied(call.name, verdict.reason);   // §4.7 二期通知
-                    return result;
-                }
-                boolean needsHostCheck = verdict.needsAsk() || ccPre.ask || hostCallback.requireForAllTools();
-                if (needsHostCheck) {
-                    CanUseToolCallback.Decision hostDecision = hostCallback.check(call.id, tool, args);
-                    if (hostDecision == null || !hostDecision.allow) {
-                        if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                        String denyReason = (hostDecision != null && hostDecision.reason != null)
-                                ? hostDecision.reason : "宿主拒绝或超时未响应";
-                        ToolResult result = ToolResult.errorWithoutSideEffects(
-                                "宿主拒绝执行工具（can_use_tool: " + call.name + "）: " + denyReason);
-                        DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                        notifyPermissionDenied(call.name, denyReason);   // §4.7 二期通知
-                        return result;
-                    }
-                    if (hostDecision.permissionUpdates != null) {
-                        confirmGate.applySessionPermissionUpdates(hostDecision.permissionUpdates);
-                    }
-                    if (hostDecision.updatedInput != null) {
-                        args = hostDecision.updatedInput;
-                        // updatedInput 必须重过 PreToolUse 与完整权限管线，不能借此绕过策略或提权
-                        ToolExecutionGuard.PreToolUseOutcome rePre = executionGuard.runCcPreToolUse(tool, args);
-                        if (rePre.blocked) {
-                            if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                            ToolResult result = ToolResult.errorWithoutSideEffects(
-                                    "Hook 阻断（updatedInput 重校验）: " + rePre.reason);
-                            DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                            return result;
-                        }
-                        if (rePre.updatedInput != null) args = rePre.updatedInput;
-                        com.minion.core.security.permission.PermissionEngine.Verdict reVerdict =
-                                confirmGate.evaluatePolicy(tool, args);
-                        if (reVerdict.denied() || (reVerdict.needsAsk() && !verdict.needsAsk()) || rePre.ask) {
-                            if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                            ToolResult result = ToolResult.errorWithoutSideEffects(
-                                    "updatedInput 未通过权限重校验（" + call.name + "）: " + reVerdict.reason);
-                            DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                            return result;
-                        }
-                    }
-                }
-            } else {
-                // W14：计划任务回合里反正会被只读限制拦下的调用，不先去问用户——问也是白问（批了也不执行），
-                // 无人值守时还会把整个回合挂在确认卡上。直接把拦截原因告诉模型，让它换成授权范围内的做法
-                ToolResult scheduledRefusal=scheduledTurn?executionGuard.scheduledRefusal(tool,args):null;
-                if(scheduledRefusal!=null){
-                    if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                    DiagnosticLog.tool(call.name,elapsedMs(started),false,scheduledRefusal.output);
-                    return scheduledRefusal;
-                }
-                if (!confirmGate.check(tool, args)) {
-                    if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                    String detail = args.has("command") ? args.get("command").getAsString()
-                            : (args.has("path") ? args.get("path").getAsString() : args.toString());
-                    ToolResult result = ToolResult.error("用户拒绝了该操作（" + call.name + " → " + detail + "），请调整方案");
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    notifyPermissionDenied(call.name, detail);   // §4.7 二期通知
-                    return result;
-                }
-                if (ccPre.ask && !confirmGate.hookAsk(tool, args)) {
-                    if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                    ToolResult result = ToolResult.errorWithoutSideEffects(
-                            "Hook 要求确认该操作，用户未批准；请调整方案");
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    notifyPermissionDenied(call.name, "hook-ask 未批准");   // §4.7 二期通知
-                    return result;
-                }
-            }
-            ui.onToolCall(call.id, call.name, args);
-            if(!owner.current(this)) {
-                if(externalReserved)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-                return ToolResult.errorWithoutSideEffects("任务归属已改变，确认后的工具未执行");
-            }
-            ToolResult result;
-            boolean databaseWait=tool instanceof com.minion.core.tools.db.DbTool&&args.has("action")
-                    &&args.get("action").isJsonPrimitive()
-                    &&java.util.Arrays.asList("query","schema","describe","wait").contains(args.get("action").getAsString());
-            long externalStarted=System.nanoTime();
-            AgentRunBudget answerWaitBudget="AskUserQuestion".equals(call.name)?runBudget:null;
-            if(databaseWait){session.taskState.runtimePhase="waiting_external";ui.onExternalWaitChanged(true,call.id);}
-            if(answerWaitBudget!=null)answerWaitBudget.userWait(true);
-            try {
-                owner.toolCwds.put(call,workspace.cwd());
-                try (com.minion.core.tools.ToolOutput.Scope live =
-                             com.minion.core.tools.ToolOutput.bind((chunk, stderr) ->
-                                     ui.onToolOutput(call.id, call.name, chunk, stderr))) {
-                    result = executionGuard.execute(tool,args);
-                }
-            } catch (Exception e) {
-                result = ToolResult.error("工具执行异常: " + e.getClass().getSimpleName() + ": " + e.getMessage()
-                        + "。请读取最新状态并调整参数后重试");
-            } finally {
-                if(answerWaitBudget!=null)answerWaitBudget.userWait(false);
-                if(databaseWait){
-                    phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.EXTERNAL_WAIT,elapsedMs(externalStarted));
-                    if(owner.current(this)){session.taskState.runtimePhase=null;ui.onExternalWaitChanged(false,call.id);}
-                }
-            }
-            if(externalReserved&&!result.ok)synchronized(externalOpenedThisTurn){externalOpenedThisTurn.remove(externalKey);}
-            intentGate.noteResult(call.name, result.ok);
-            DiagnosticLog.tool(call.name, elapsedMs(started), result.ok, result.output);
-            List<FileEvidence> evidenceFiles=new ArrayList<FileEvidence>();
-            List<java.nio.file.Path> evidenceTargets=new ArrayList<java.nio.file.Path>();
-            if(result.ok) {
-                // §4.7 二期通知：WorktreeCreate / WorktreeRemove（成功进出工作树）
-                if ("EnterWorktree".equals(call.name) || "ExitWorktree".equals(call.name)) {
-                    com.google.gson.JsonObject p = new com.google.gson.JsonObject();
-                    p.addProperty("tool", call.name);
-                    p.addProperty("input", args.toString());
-                    notifyHook("ExitWorktree".equals(call.name)
-                            ? com.minion.core.hooks.HookSystem.WORKTREE_REMOVE
-                            : com.minion.core.hooks.HookSystem.WORKTREE_CREATE, p);
-                }
-                List<String> rawTargets=new ArrayList<String>(
-                        com.minion.core.tools.TextEditTools.targetPaths(call.name,args));
-                if(java.util.Arrays.asList("Read","ArtifactVerification").contains(call.name)
-                        &&args.has("path")&&!args.get("path").isJsonNull())
-                    rawTargets.add(args.get("path").getAsString());
-                if("Artwork".equals(call.name)&&"template".equals(args.has("action")?args.get("action").getAsString():"")
-                        &&args.has("path")&&!args.get("path").isJsonNull())
-                    rawTargets.add(args.get("path").getAsString());
-                if(StopGate.mutationEvidence(call.name,args)
-                        &&java.util.Arrays.asList("Excel","Document","Database","Artwork","Chart").contains(call.name)
-                        &&args.has("outputPath")&&!args.get("outputPath").isJsonNull())
-                    rawTargets.add(args.get("outputPath").getAsString());
-                java.util.LinkedHashSet<java.nio.file.Path> uniqueTargets=new java.util.LinkedHashSet<java.nio.file.Path>();
-                for(String raw:rawTargets)if(raw!=null&&!raw.trim().isEmpty())try {
-                    uniqueTargets.add(com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),raw));
-                }catch(Exception ignored){ }
-                for(java.nio.file.Path target:uniqueTargets)try {
-                    if(evidencePathAllowed(target)&&java.nio.file.Files.exists(target)) {
-                        evidenceFiles.add(FileEvidence.capture(target));
-                        evidenceTargets.add(target);
-                    }
-                } catch(Exception ignored) { }
-                // §7.1 paths 条件激活：Read/Write/Edit 成功触碰匹配文件 → 条件技能激活（含向上嵌套发现）
-                if(skillPathActivation!=null&&skillsExtended
-                        &&("Read".equals(call.name)||com.minion.core.tools.TextEditTools.isTextEdit(call.name))) {
-                    for(java.nio.file.Path target:evidenceTargets)try {
-                        notifySkillActivation(target);
-                    } catch(Exception ignored) { }
-                }
-            }
-            synchronized(session.taskState) {
-                if(owner.current(this)) {
-                    if(!"task".equals(call.name)) {
-                        if(evidenceFiles.isEmpty()) session.taskState.recordToolEvidence(call.name,result.ok,result.output,null,
-                                StopGate.mutationEvidence(call.name,args),this::evidencePathAllowed);
-                        else for(FileEvidence evidence:evidenceFiles)
-                            session.taskState.recordToolEvidence(call.name,result.ok,result.output,evidence,
-                                    StopGate.mutationEvidence(call.name,args),this::evidencePathAllowed);
-                    }
-                    session.taskState.observeToolProgress(call.name,args.toString(),result.ok,result.output,
-                            evidenceFiles.isEmpty()?null:evidenceFiles.get(0));
-                    schemaRouter.remember(call.name);
-                } else {
-                    DiagnosticLog.warn("late-tool-result","task="+owner.taskId+" revision="+owner.revision+" generation="+owner.generation+" tool="+call.name+"；仅保留原任务运行记录，不推进当前任务");
-                }
-            }
-            return result;
-        } catch (RuntimeException e) {
-            // 防御：参数类型非法等 unchecked 异常不得穿透执行线程
-            ToolResult result = ToolResult.error("工具执行异常: " + e.getMessage());
-            DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-            return result;
-        } finally { toolOwners.remove();
-        }
-    }
+    ToolResult runOneTool(ToolCall call,ToolOwner owner) throws Exception { return toolExecutor.runOneTool(call, owner); }
+    ToolResult runOneToolInScope(ToolCall call,ToolOwner owner) throws Exception { return toolExecutor.runOneToolInScope(call, owner); }
 
-    /** Only the ordered consumer adopts files, using ownership captured at batch dispatch.
-     *  F2：owner 失效但会话未变 → 降级为迟到展示登记（late=true），不再整体丢弃；
-     *  证据通道（stopReceipts :3120 的 owner.current 守卫）完全独立、逐字保留。 */
-    private void adoptToolArtifacts(ToolCall call,ToolResult result,ToolOwner owner) {
-        if(owner.sessionChanged(this)){
-            DiagnosticLog.info("artifact-late-adopt","drop=session-changed tool="+call.name);return;
-        }
-        java.nio.file.Path cwd=owner.toolCwds.get(call);
-        if(cwd==null)return; // A tool that never started cannot have generated a file.
-        adoptArtifacts(owner,new GeneratedArtifactCollector(this::evidencePathAllowed)
-                .fromTool(call,result,cwd,owner.taskId,owner.revision));
-    }
+    void adoptToolArtifacts(ToolCall call,ToolResult result,ToolOwner owner) { toolExecutor.adoptToolArtifacts(call, result, owner); }
 
-    /** F4 手动扫描采纳（用户显式点击）：仅展示登记 late=true，不进证据通道；白名单不放宽。 */
-    public void adoptScannedArtifact(java.nio.file.Path path) {
-        if(path==null)return;
-        java.nio.file.Path normalized=path.toAbsolutePath().normalize();
-        if(!evidencePathAllowed(normalized)||!java.nio.file.Files.isRegularFile(normalized))return;
-        GeneratedArtifact a=new GeneratedArtifact();
-        a.path=normalized.toString();a.title=normalized.getFileName().toString();
-        a.kind=GeneratedArtifact.DELIVERABLE;a.taskId=session.taskState.id;
-        a.revision=session.taskState.revision();a.sourceTool="WorkspaceScan";a.late=true;
-        try{a.size=java.nio.file.Files.size(normalized);}catch(java.io.IOException gone){return;}
-        a.updatedAt=System.currentTimeMillis();
-        adoptArtifacts(new ToolOwner(this),java.util.Collections.singletonList(a));
-    }
+    public void adoptScannedArtifact(java.nio.file.Path path) { toolExecutor.adoptScannedArtifact(path); }
 
-    private void adoptArtifacts(ToolOwner owner,List<GeneratedArtifact> artifacts) {
-        if(owner.sessionChanged(this)){
-            DiagnosticLog.info("artifact-late-adopt","drop=session-changed count="+artifacts.size());return;
-        }
-        boolean stale=!owner.current(this);
-        List<GeneratedArtifact> registered=new ArrayList<GeneratedArtifact>();
-        synchronized(session.taskState) {
-            synchronized(artifactFence) {
-                for(GeneratedArtifact artifact:artifacts) {
-                    if(stale)artifact.late=true;
-                    GeneratedArtifact receipt=session.registerArtifact(artifact);
-                    if(receipt!=null)registered.add(receipt);
-                }
-            }
-        }
-        if(registered.isEmpty())return;
-        if(stale)DiagnosticLog.info("artifact-late-adopt","adopted="+registered.size()
-                +" generation="+owner.generation+" task="+owner.taskId);
-        // Persist outside the task monitor (SessionStore has its own lock order), before UI events.
-        persistSession();
-        synchronized(session.taskState) {
-            synchronized(artifactFence) {
-                for(GeneratedArtifact receipt:registered) {
-                    ui.onArtifactCreated(receipt.path);
-                }
-            }
-        }
-        // GUI resolves this unchanged path-only event against Session.artifactsSnapshot().
-    }
+    void adoptArtifacts(ToolOwner owner,List<GeneratedArtifact> artifacts) { toolExecutor.adoptArtifacts(owner, artifacts); }
 
-    static long elapsedMs(long startedNanos) {
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
-    }
+    static long elapsedMs(long startedNanos) { return ToolExecutor.elapsedMs(startedNanos); }
 
     void reportRetryProgress(RetryProgress progress) { turnRecoveryHandler.reportRetryProgress(progress); }
 
