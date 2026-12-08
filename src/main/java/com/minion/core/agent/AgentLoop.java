@@ -162,8 +162,6 @@ public class AgentLoop {
 
     public void setPluginSnapshotSource(PluginSnapshotSource source) { childOrchestrationFacade.setPluginSnapshotSource(source); }
 
-    void refreshPluginSnapshot() { childOrchestrationFacade.refreshPluginSnapshot(); }
-    AgentDefinitions.Definition findAgentDefinition(String type) { return childOrchestrationFacade.findAgentDefinition(type); }
     public List<AgentDefinitions.Definition> agentDefinitions() { return childOrchestrationFacade.agentDefinitions(); }
     volatile ChildTaskHost childHost;
     final Map<String,String> childContinuationNotes=new java.util.concurrent.ConcurrentHashMap<String,String>();
@@ -187,10 +185,6 @@ public class AgentLoop {
         final String model;
         ResolvedTier(String effectiveTier,String model){this.effectiveTier=effectiveTier;this.model=model;}
     }
-
-    ResolvedTier resolveChildTier(String requested,String mode) { return childOrchestrationFacade.resolveChildTier(requested, mode); }
-
-    void validateTierArgs(JsonObject args) { childOrchestrationFacade.validateTierArgs(args); }
 
     /** 可选：会话自动落盘（Task 18）。null = 不保存 */
     SessionStore store;
@@ -265,7 +259,6 @@ public class AgentLoop {
             new java.util.concurrent.ConcurrentHashMap<com.minion.core.tools.db.DbTool,Boolean>());
     volatile RuntimeJobCancellation runtimeJobWait=new RuntimeJobCancellation();
     final java.util.Set<String> observedJobs=new java.util.HashSet<String>();
-    void resetRuntimeJobScope() { runtimeLedger.resetRuntimeJobScope(); }
     synchronized RuntimeJobRegistry runtimeJobs() throws java.io.IOException { return runtimeLedger.runtimeJobs(); }
     /** Read-only snapshot access for GUI; never creates/binds a ProcessTool or a new ledger. */
     public RuntimeJobRegistry peekRuntimeJobs(){return runtimeJobs;}
@@ -292,8 +285,6 @@ public class AgentLoop {
     com.minion.core.tools.browser.BrowserActionTool boundBrowserTool;
 
     Object trackBackgroundWork(String kind,String description,String externalId,String resultPath,String status,String detail) { return runtimeLedger.trackBackgroundWork(kind, description, externalId, resultPath, status, detail); }
-    Object trackBackgroundWork(String taskId,long revision,String kind,String description,String externalId,
-                                       String resultPath,String status,String detail) { return runtimeLedger.trackBackgroundWork(taskId, revision, kind, description, externalId, resultPath, status, detail); }
     void finishBackgroundWork(Object ticket,String status,String resultPath,String detail) { runtimeLedger.finishBackgroundWork(ticket, status, resultPath, detail); }
     static RuntimeJobRegistry.Status ledgerStatus(String status) { return RuntimeLedger.ledgerStatus(status); }
     static String firstLine(String text) { return RuntimeLedger.firstLine(text); }
@@ -378,8 +369,6 @@ public class AgentLoop {
 
     public boolean unpinFile(String raw) { return contextInspector.unpinFile(raw); }
 
-    String pinnedKey(java.nio.file.Path absolute) { return contextInspector.pinnedKey(absolute); }
-
     public List<Object[]> largestToolOutputs(int limit) { return contextInspector.largestToolOutputs(limit); }
 
     public ToolResult pruneToolOutput(String callId) { return contextInspector.pruneToolOutput(callId); }
@@ -437,7 +426,6 @@ public class AgentLoop {
 
     void notifyHook(String event, com.google.gson.JsonObject payload) { toolExecutor.notifyHook(event, payload); }
 
-    void notifyPermissionDenied(String toolName, String reason) { toolExecutor.notifyPermissionDenied(toolName, reason); }
     boolean lengthEscalationUsed;
     /** T14-A1：流恢复策略的宿主适配（包内匿名类，私有成员不出类） */
     private final RecoveryHost recoveryHost = new RecoveryHost() {
@@ -672,35 +660,11 @@ public class AgentLoop {
     /** child_wait 实际阻塞不足这个时长视为立即返回 */
     private static final long IDLE_CHILD_WAIT_MS = 500L;
 
-    String launchChildBackground(TaskState.Child registered, JsonObject args) { return childOrchestrationFacade.launchChildBackground(registered, args); }
-
-    boolean enqueueBackgroundChild(BackgroundChild job) { return childOrchestrationFacade.enqueueBackgroundChild(job); }
-
-    void pumpBackgroundChildren() { childOrchestrationFacade.pumpBackgroundChildren(); }
-
-    ExecutorService backgroundPool() { return childOrchestrationFacade.backgroundPool(); }
-
-    void runBackgroundChild(BackgroundChild job) { childOrchestrationFacade.runBackgroundChild(job); }
-
     static String clipNotice(String text) { return ChildOrchestrationFacade.clipNotice(text); }
-
-    void backgroundFinished(BackgroundChild job) { childOrchestrationFacade.backgroundFinished(job); }
-
-    void cancelBackgroundChildren(java.util.function.Predicate<BackgroundChild> which, String reason) { childOrchestrationFacade.cancelBackgroundChildren(which, reason); }
-
-    void retireBackgroundChildren(java.util.function.Predicate<BackgroundChild> which,String reason) { childOrchestrationFacade.retireBackgroundChildren(which, reason); }
 
     boolean backgroundChildrenBusy() { return childOrchestrationFacade.backgroundChildrenBusy(); }
 
     boolean backgroundWorkerBusy() { return childOrchestrationFacade.backgroundWorkerBusy(); }
-
-    boolean backgroundChildIsolated(String childId) { return childOrchestrationFacade.backgroundChildIsolated(childId); }
-
-    void waitBackgroundChildren(long timeoutMillis) throws InterruptedException { childOrchestrationFacade.waitBackgroundChildren(timeoutMillis); }
-
-    String withBackgroundChildren(String json) { return childOrchestrationFacade.withBackgroundChildren(json); }
-
-    int backgroundReturnedCount() { return childOrchestrationFacade.backgroundReturnedCount(); }
 
     static String toolAction(ToolCall call) { return ToolExecutor.toolAction(call); }
 
@@ -729,12 +693,6 @@ public class AgentLoop {
 
     static JsonObject withModelTier(JsonObject args, String tier) { return ChildOrchestrationFacade.withModelTier(args, tier); }
 
-    AgentDefinitions.Definition definitionOf(TaskState.Child child) { return childOrchestrationFacade.definitionOf(child); }
-
-    String rolePrompt(AgentDefinitions.Definition def) { return childOrchestrationFacade.rolePrompt(def); }
-
-    String childSystemPrompt(TaskState.Child child) { return childOrchestrationFacade.childSystemPrompt(child); }
-
     public String forkSystemPrompt(String agent) { return promptAssembler.forkSystemPrompt(agent); }
 
     public boolean hasAgentDefinition(String name) { return childOrchestrationFacade.hasAgentDefinition(name); }
@@ -746,28 +704,10 @@ public class AgentLoop {
             + "worker 失败时用 SendMessage 带错误上下文续用同一 worker；方向性错误先 TaskStop 再重定向。";
     AgentRuntime childRuntime(String model,String id) { return childOrchestrationFacade.childRuntime(model, id); }
     AgentRuntime childRuntime(String model,String id,String root) { return childOrchestrationFacade.childRuntime(model, id, root); }
-    String worktreeResumeProblem(java.nio.file.Path dir) { return childOrchestrationFacade.worktreeResumeProblem(dir); }
-    String executeChild(TaskState.Child child,boolean resume) { return childOrchestrationFacade.executeChild(child, resume); }
-    String executeChild(TaskState.Child child,boolean resume,String executionRoot,
-                                ToolExecutionGuard.MutationAuthorizer authorizer,ChildTaskCoordinator.Cancellation cancellation) { return childOrchestrationFacade.executeChild(child, resume, executionRoot, authorizer, cancellation); }
-    String executeChild(TaskState.Child child,boolean resume,String executionRoot,
-                                ToolExecutionGuard.MutationAuthorizer authorizer,
-                                ChildTaskCoordinator.Cancellation cancellation,String requestedModel) { return childOrchestrationFacade.executeChild(child, resume, executionRoot, authorizer, cancellation, requestedModel); }
-    String executeChild(TaskState.Child child,boolean resume,String executionRoot,
-                                ToolExecutionGuard.MutationAuthorizer authorizer,
-                                ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
-                                long timeoutMillis) { return childOrchestrationFacade.executeChild(child, resume, executionRoot, authorizer, cancellation, requestedModel, timeoutMillis); }
     SubAgentLoop.SkillLoader childSkillLoader() { return childOrchestrationFacade.childSkillLoader(); }
-    String executeChild(TaskState.Child child,boolean resume,String executionRoot,
-                                ToolExecutionGuard.MutationAuthorizer authorizer,
-                                ChildTaskCoordinator.Cancellation cancellation,String requestedModel,
-                                long timeoutMillis,boolean worktreeCommands) { return childOrchestrationFacade.executeChild(child, resume, executionRoot, authorizer, cancellation, requestedModel, timeoutMillis, worktreeCommands); }
 
-    boolean sameModelName(String left,String right) { return childOrchestrationFacade.sameModelName(left, right); }
     public String resumeSubAgent(String id,boolean retry) { return childOrchestrationFacade.resumeSubAgent(id, retry); }
-    ToolResult continueChild(JsonObject args) { return childOrchestrationFacade.continueChild(args); }
     public boolean stopSubAgent(String id) { return childOrchestrationFacade.stopSubAgent(id); }
-    void cancelChildLedger(String childId,String reason) { childOrchestrationFacade.cancelChildLedger(childId, reason); }
     String planFileHint() { return promptAssembler.planFileHint(); }
     public boolean steerSubAgent(String id, String text, boolean fromUser) { return childOrchestrationFacade.steerSubAgent(id, text, fromUser); }
     public String askSideQuestion(String question,String model,String background) throws Exception { return sessionLifecycle.askSideQuestion(question, model, background); }
@@ -812,12 +752,9 @@ public class AgentLoop {
     com.minion.core.checkpoint.MessageRewindService messageRewind;
     String messageRewindSessionId;
     public void setMessageCheckpointTracking(boolean enabled) { sessionLifecycle.setMessageCheckpointTracking(enabled); }
-    com.minion.core.checkpoint.MessageRewindService refreshMessageRewind() { return sessionLifecycle.refreshMessageRewind(); }
     public void setGlobalMemoryRoot(java.nio.file.Path root) { this.globalMemoryRoot = root; }
 
     void appendLive(Message message) { sessionLifecycle.appendLive(message); }
-
-    void saveSession() { sessionLifecycle.saveSession(); }
 
     private List<Message> compressSnapshot(List<Message> history,boolean recovery) { return compaction.compressSnapshot(history,recovery); }
     boolean adoptCompaction(List<Message> before, List<Message> compacted) { return turnRecoveryHandler.adoptCompaction(before, compacted); }
@@ -831,8 +768,6 @@ public class AgentLoop {
     void configureTaskContext() { turnDriver.configureTaskContext(); }
 
     static String clipMemorySource(String source) { return PromptAssembler.clipMemorySource(source); }
-
-    Message globalProfileHint() { return promptAssembler.globalProfileHint(); }
 
     public void persistSession() { sessionLifecycle.persistSession(); }
 
@@ -862,8 +797,6 @@ public class AgentLoop {
 
     public ToolResult reviewChanges(JsonObject request) { return childOrchestrationFacade.reviewChanges(request); }
 
-    JsonObject independentReviewSnapshot(List<String> paths)throws Exception { return childOrchestrationFacade.independentReviewSnapshot(paths); }
-
     public void interrupt() { sessionLifecycle.interrupt(); }
 
     public void offerSupplement(String text) { sessionLifecycle.offerSupplement(text); }
@@ -890,13 +823,9 @@ public class AgentLoop {
 
     public void restoreSession(Session s) { sessionLifecycle.restoreSession(s); }
 
-    int recoverLinkedArtifacts() { return sessionLifecycle.recoverLinkedArtifacts(); }
-
     public void startNewSession() { sessionLifecycle.startNewSession(); }
 
     public void restoreWorktreeScope() { sessionLifecycle.restoreWorktreeScope(); }
-
-    void restoreWorktreeScope(Session s) { sessionLifecycle.restoreWorktreeScope(s); }
 
     void scrubHalfTurn() { sessionLifecycle.scrubHalfTurn(); }
 
@@ -918,7 +847,6 @@ public class AgentLoop {
     String[] pendingAutomation;
     Object automationTicket;
     void startAutomationIfPending() { turnDriver.startAutomationIfPending(); }
-    void finishAutomation() { turnDriver.finishAutomation(); }
 
     public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) { turnDriver.runUserTurn(input, images, forceNewTask); }
 
@@ -2476,11 +2404,6 @@ public class AgentLoop {
 
     /** 按模型 URL 共用的限流准入（同端点的会话与子 Agent 共用一个） */
     volatile ModelRequestAdmission admission;
-    ModelRequestAdmission admission() { return turnDriver.admission(); }
-
-    void steeringFeedback(SteeringTracker.Request request,boolean feedback) { sessionLifecycle.steeringFeedback(request, feedback); }
-
-    void publishSteering(List<SteeringReceipt> changed,String sessionId,long epoch) { sessionLifecycle.publishSteering(changed, sessionId, epoch); }
 
     static boolean looksLikeInterimAnswer(String text) { return TurnDriver.looksLikeInterimAnswer(text); }
 
@@ -2537,8 +2460,6 @@ public class AgentLoop {
 
     static boolean hasTaskCompleteMarker(String text) { return TurnDriver.hasTaskCompleteMarker(text); }
 
-    boolean hasPendingTodos() { return turnDriver.hasPendingTodos(); }
-
     static String buildNoActionRecoveryHint(int attempt, boolean hadThinking) { return StreamRecoveryPolicy.buildNoActionRecoveryHint(attempt, hadThinking); }
 
     static String buildMalformedToolRecoveryHint(int attempt) { return StreamRecoveryPolicy.buildMalformedToolRecoveryHint(attempt); }
@@ -2551,11 +2472,9 @@ public class AgentLoop {
 
     ToolResult runOneTool(ToolCall call) throws Exception { return toolExecutor.runOneTool(call); }
 
-    void notifySkillActivation(java.nio.file.Path touched) { promptAssembler.notifySkillActivation(touched); }
     static ToolResult invalidInput(Tool tool, JsonObject args) { return ToolExecutor.invalidInput(tool, args); }
 
     ToolResult runOneTool(ToolCall call,ToolOwner owner) throws Exception { return toolExecutor.runOneTool(call, owner); }
-    ToolResult runOneToolInScope(ToolCall call,ToolOwner owner) throws Exception { return toolExecutor.runOneToolInScope(call, owner); }
 
     void adoptToolArtifacts(ToolCall call,ToolResult result,ToolOwner owner) { toolExecutor.adoptToolArtifacts(call, result, owner); }
 
@@ -2578,16 +2497,8 @@ public class AgentLoop {
     public ToolResult submitCoordinatedChildBatch(JsonObject args) { return childOrchestrationFacade.submitCoordinatedChildBatch(args); }
     public ToolResult cancelOrDismissChild(String targetId, String note) { return childOrchestrationFacade.cancelOrDismissChild(targetId, note); }
 
-    ToolResult tryCancelSubAgent(String targetId, String reason) { return childOrchestrationFacade.tryCancelSubAgent(targetId, reason); }
-
     public ToolResult controlChildren(JsonObject args) { return childOrchestrationFacade.controlChildren(args); }
     static String retryNote(ChildTaskCoordinator.Record record) { return ChildOrchestrationFacade.retryNote(record); }
-    ChildTaskCoordinator.Outcome executeCoordinatedChild(ChildTaskHost host,ChildTaskCoordinator.Assignment assignment,
-                                                                ChildTaskCoordinator.Cancellation cancellation)throws Exception { return childOrchestrationFacade.executeCoordinatedChild(host, assignment, cancellation); }
-
-    ChildTaskCoordinator.Outcome runCoordinatedAssignment(ChildTaskHost host,ChildTaskCoordinator.Assignment assignment,
-                                                                ChildTaskCoordinator.Cancellation cancellation,String childId,
-                                                                String resolvedModel)throws Exception { return childOrchestrationFacade.runCoordinatedAssignment(host, assignment, cancellation, childId, resolvedModel); }
 
     // ==================== W17 拆分：给协作者用的入口 ====================
     /** 下面每个方法的声明被测试按源码核对（名字、可见性、出口数），不能放宽；协作者经这些包内可见的转调进入，行为与直接调用相同 */

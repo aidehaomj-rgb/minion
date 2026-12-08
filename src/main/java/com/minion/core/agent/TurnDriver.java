@@ -93,7 +93,7 @@ final class TurnDriver {
 
     /** Queued inputs explicitly start a new task, even when their text says "continue". */
     public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) {
-        agentLoop.refreshPluginSnapshot();   // 插件启用 / 停用 / 重载：本轮起生效（W8）
+        agentLoop.childOrchestrationFacade.refreshPluginSnapshot();   // 插件启用 / 停用 / 重载：本轮起生效（W8）
         if (agentLoop.resetRunBudgetOnRootTurn) agentLoop.runBudget.beginRootRun();
         // §1.2/§1.4/§1.5 每轮状态重置：过载计数、升档标记、token 预算
         agentLoop.consecutiveOverloads = 0;
@@ -157,7 +157,7 @@ final class TurnDriver {
 
     void startAutomationIfPending(){
         String[] automation=agentLoop.pendingAutomation;if(automation==null)return;agentLoop.pendingAutomation=null;
-        agentLoop.automationTicket=agentLoop.trackBackgroundWork(AgentLoop.AUTOMATION_JOB_KIND,"自动化："+AgentLoop.firstLine(automation.length>1?automation[1]:""),
+        agentLoop.automationTicket=agentLoop.runtimeLedger.trackBackgroundWork(AgentLoop.AUTOMATION_JOB_KIND,"自动化："+AgentLoop.firstLine(automation.length>1?automation[1]:""),
                 automation.length>0?automation[0]:null,null,com.minion.core.tools.BackgroundWorkLedger.RUNNING,null);
     }
 
@@ -173,7 +173,7 @@ final class TurnDriver {
 
     /** Internal safe-boundary continuation; no fabricated user message or new task. */
     public boolean runContinuationTurn() {
-        agentLoop.refreshPluginSnapshot();   // 续跑的轮次同样按当前插件快照走（W8）
+        agentLoop.childOrchestrationFacade.refreshPluginSnapshot();   // 续跑的轮次同样按当前插件快照走（W8）
         agentLoop.refreshTaskBudgetUsage();
         if(agentLoop.interrupted || Thread.currentThread().isInterrupted()
                 || !agentLoop.session.taskState.beginAutomaticContinuation()) return false;
@@ -260,7 +260,7 @@ final class TurnDriver {
 
     StopGate.Snapshot stopSnapshot(String candidate,List<StopGate.Receipt> current,int historicalCount,int fromIndex) {
         return agentLoop.stopAdjudicator.snapshot(candidate,current,historicalCount,fromIndex,
-                new StopAdjudicator.StopContext(agentLoop.childHost,agentLoop.runtimeJobs,agentLoop.runtimeJobProblem,agentLoop::hasPendingTodos));
+                new StopAdjudicator.StopContext(agentLoop.childHost,agentLoop.runtimeJobs,agentLoop.runtimeJobProblem,agentLoop.turnDriver::hasPendingTodos));
     }
 
     public String authorizedCheckpointStatus() {

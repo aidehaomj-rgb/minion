@@ -232,7 +232,7 @@ final class ToolExecutor {
                     int nl = spec == null ? -1 : spec.indexOf('\n');
                     String id = nl >= 0 ? spec.substring(0, nl).trim() : (spec == null ? "" : spec.trim());
                     String note = nl >= 0 ? spec.substring(nl + 1).trim() : "TaskStop 主动终止子任务";
-                    return agentLoop.tryCancelSubAgent(id, note);
+                    return agentLoop.childOrchestrationFacade.tryCancelSubAgent(id, note);
                 });
             }
             if(tool instanceof com.minion.core.tools.db.DbTool&&!agentLoop.boundDatabaseTools.contains(tool)) {
@@ -456,7 +456,7 @@ final class ToolExecutor {
                 if(agentLoop.skillPathActivation!=null&&agentLoop.skillsExtended
                         &&("Read".equals(call.name)||com.minion.core.tools.TextEditTools.isTextEdit(call.name))) {
                     for(java.nio.file.Path target:evidenceTargets)try {
-                        agentLoop.notifySkillActivation(target);
+                        agentLoop.promptAssembler.notifySkillActivation(target);
                     } catch(Exception ignored) { }
                 }
             }

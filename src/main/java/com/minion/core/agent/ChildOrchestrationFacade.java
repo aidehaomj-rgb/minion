@@ -247,7 +247,7 @@ final class ChildOrchestrationFacade {
                 DiagnosticLog.info("child-dispatch", "childId=" + target.id + " mode=" + target.mode
                         + " revision=" + job.revision + " assignment=" + assignmentBrief);
                 // W13：登记进运行任务账本，右侧「运行」面板和别的后台作业一起看、一起停（归属它自己的任务 / 修订）
-                job.ledgerTicket = agentLoop.trackBackgroundWork(job.taskId, job.revision, AgentLoop.CHILD_JOB_KIND, "后台子任务（" + target.mode + "）：" + AgentLoop.firstLine(target.assignment),
+                job.ledgerTicket = agentLoop.runtimeLedger.trackBackgroundWork(job.taskId, job.revision, AgentLoop.CHILD_JOB_KIND, "后台子任务（" + target.mode + "）：" + AgentLoop.firstLine(target.assignment),
                         target.id, target.transcript, com.minion.core.tools.BackgroundWorkLedger.RUNNING, null);
                 // G2：后台执行期间交互确认自动拒绝——不弹卡、不持 ConfirmGate 锁等待，主 agent 确认链路不被堵
                 java.nio.file.Path trustedRoot = target.outputDir == null ? null
@@ -622,7 +622,7 @@ final class ChildOrchestrationFacade {
             sub.retryPolicy=agentLoop.retryPolicy;
             sub.maxEmptyRounds=agentLoop.childMaxEmptyRounds;
             sub.maxTokensPerRun=agentLoop.childMaxTokensPerRun;
-            sub.admission=agentLoop.admissionEnabled?agentLoop.admission():null;   // 与主 Agent 同端点共用的限流准入
+            sub.admission=agentLoop.admissionEnabled?agentLoop.turnDriver.admission():null;   // 与主 Agent 同端点共用的限流准入
             sub.readLockWaitMs=agentLoop.childReadLockWaitMs;
             sub.permissionBubble=agentLoop.childPermissionBubble;   // 高危确认冒泡：卡片带「子Agent:<childId>/<角色>」来源，等用户期间不扣子任务墙钟
             sub.transcriptSnapshotEvery=agentLoop.childTranscriptSnapshotEvery;
@@ -806,7 +806,7 @@ final class ChildOrchestrationFacade {
             if(!snapshot.ok)return snapshot;
             JsonObject data=JsonParser.parseString(snapshot.output).getAsJsonObject();
             // W13：单文件差异过大时按 hunk 切分；生成物（锁文件等）整体放不下时默认不送审，但必须在结果里标明
-            IndependentReviewBatches.Plan plan=IndependentReviewBatches.planWithSkips(data,agentLoop::independentReviewSnapshot);
+            IndependentReviewBatches.Plan plan=IndependentReviewBatches.planWithSkips(data,agentLoop.childOrchestrationFacade::independentReviewSnapshot);
             List<JsonObject> batches=plan.batches;
             if(batches.isEmpty()&&plan.skipped.isEmpty())return ToolResult.success("没有所选范围的代码差异；未运行测试，也未声称功能正确");
             com.google.gson.JsonArray skipped=new com.google.gson.JsonArray();
@@ -1102,7 +1102,7 @@ final class ChildOrchestrationFacade {
         // W13：这件子任务登记进运行任务账本，和别的后台作业在同一个面板里看、停。账本只做登记，不影响子任务本身
         final String transcript;   // startChild 返回的是配置记录路径之前的副本：从任务状态里重新取
         synchronized(agentLoop.session.taskState){TaskState.Child configured=agentLoop.session.taskState.child(child.id);transcript=configured==null?null:configured.transcript;}
-        Object ticket=agentLoop.trackBackgroundWork(AgentLoop.CHILD_JOB_KIND,"子任务（第 "+record.attempt+" 次）："+AgentLoop.firstLine(assignment.description),
+        Object ticket=agentLoop.runtimeLedger.trackBackgroundWork(AgentLoop.CHILD_JOB_KIND,"子任务（第 "+record.attempt+" 次）："+AgentLoop.firstLine(assignment.description),
                 child.id,transcript,com.minion.core.tools.BackgroundWorkLedger.RUNNING,null);
         final String[] ledgerEnd={com.minion.core.tools.BackgroundWorkLedger.CANCELLED,"子任务被取消（用户停止 / 主 Agent 放弃 / 指令修订）"};
         try{

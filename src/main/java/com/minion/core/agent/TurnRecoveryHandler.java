@@ -107,22 +107,22 @@ final class TurnRecoveryHandler {
             delivery=SteeringTracker.snapshot(agentLoop.session,request,agentLoop.steeringEpoch);
             sending=SteeringTracker.sending(agentLoop.session,delivery);
         }
-        agentLoop.publishSteering(sending,delivery.sessionId,delivery.epoch);
+        agentLoop.sessionLifecycle.publishSteering(sending,delivery.sessionId,delivery.epoch);
         final com.minion.core.llm.StreamHandler downstream=handler;
         handler=new com.minion.core.llm.StreamHandler() {
             public boolean shouldStopResponse(){return downstream.shouldStopResponse();}
-            public void onThinking(String delta){if(delta!=null&&!delta.isEmpty())agentLoop.steeringFeedback(delivery,true);downstream.onThinking(delta);}
-            public void onContent(String delta){if(delta!=null&&!delta.isEmpty())agentLoop.steeringFeedback(delivery,true);downstream.onContent(delta);}
-            public void onToolCallDelta(){agentLoop.steeringFeedback(delivery,true);downstream.onToolCallDelta();}
+            public void onThinking(String delta){if(delta!=null&&!delta.isEmpty())agentLoop.sessionLifecycle.steeringFeedback(delivery,true);downstream.onThinking(delta);}
+            public void onContent(String delta){if(delta!=null&&!delta.isEmpty())agentLoop.sessionLifecycle.steeringFeedback(delivery,true);downstream.onContent(delta);}
+            public void onToolCallDelta(){agentLoop.sessionLifecycle.steeringFeedback(delivery,true);downstream.onToolCallDelta();}
             public void onUsage(Usage usage){downstream.onUsage(usage);}
             public void onFinish(String reason,Usage usage,List<ToolCall> calls){
-                agentLoop.steeringFeedback(delivery,java.util.Arrays.asList("stop","tool_calls","length","content_filter","function_call").contains(reason));
+                agentLoop.sessionLifecycle.steeringFeedback(delivery,java.util.Arrays.asList("stop","tool_calls","length","content_filter","function_call").contains(reason));
                 downstream.onFinish(reason,usage,calls);
             }
-            public void onError(LlmException error){agentLoop.steeringFeedback(delivery,false);downstream.onError(error);}
+            public void onError(LlmException error){agentLoop.sessionLifecycle.steeringFeedback(delivery,false);downstream.onError(error);}
         };
         try {
-        ModelRequestAdmission gate = agentLoop.admissionEnabled ? agentLoop.admission() : null;
+        ModelRequestAdmission gate = agentLoop.admissionEnabled ? agentLoop.turnDriver.admission() : null;
         if (gate != null && !gate.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS))
             throw new com.minion.core.llm.LlmRecovery.Failure(
                     com.minion.core.llm.LlmRecovery.Category.RATE_LIMIT,
@@ -142,7 +142,7 @@ final class TurnRecoveryHandler {
                 gate.noteRateLimited(rateLimited.retryAfterMs, agentLoop.retryPolicy.delayMs(1), rateLimited.httpCode > 0 ? String.valueOf(rateLimited.httpCode) : "overloaded");
             throw rateLimited;
         }
-        } finally {agentLoop.steeringFeedback(delivery,false);}
+        } finally {agentLoop.sessionLifecycle.steeringFeedback(delivery,false);}
     }
 
     static boolean isNormalStopFinish(String finish) {

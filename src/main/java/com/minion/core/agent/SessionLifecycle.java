@@ -52,7 +52,7 @@ final class SessionLifecycle {
     public void setLlm(LlmClient llm) {
         agentLoop.toolSchedulingPolicy=ToolSchedulingPolicy.conservative();agentLoop.toolPolicyFingerprint=null;agentLoop.batchProtocolRejected=false;
         for(SubAgentLoop child:agentLoop.activeChildren.values())child.interrupt();
-        agentLoop.cancelBackgroundChildren(job -> true, "主会话切换模型，旧子任务不跨模型继续");
+        agentLoop.childOrchestrationFacade.cancelBackgroundChildren(job -> true, "主会话切换模型，旧子任务不跨模型继续");
         ChildTaskHost host=agentLoop.childHost;if(host!=null){host.cancelAll("主会话切换模型，旧子任务不跨模型继续");host.close();agentLoop.retiredChildHosts.add(host);agentLoop.childHost=null;}
         agentLoop.advanceExecutionGeneration();
         agentLoop.llm = llm;
@@ -187,7 +187,7 @@ final class SessionLifecycle {
             db.cancelSynchronousQueries();
         }
         ChildTaskHost host=agentLoop.childHost;if(host!=null)host.cancelAll("用户停止主任务，取消传播至子任务");
-        agentLoop.cancelBackgroundChildren(job -> true, "用户停止主任务");
+        agentLoop.childOrchestrationFacade.cancelBackgroundChildren(job -> true, "用户停止主任务");
         for(SubAgentLoop child:agentLoop.activeChildren.values()) child.interrupt();
         agentLoop.intentGate.discard();   // 还没被采纳的意图检查不再有用
         agentLoop.llm.cancel(); // 中断进行中的流式请求
@@ -293,7 +293,7 @@ final class SessionLifecycle {
         ChildTaskHost host=agentLoop.childHost;if(host!=null)host.close();for(ChildTaskHost retired:agentLoop.retiredChildHosts)retired.close();
         // §8.1 后台子Agent：停止接收、取消排队/运行中的子任务并关闭后台池（守护线程，不等长任务）
         agentLoop.backgroundClosed=true;
-        agentLoop.cancelBackgroundChildren(job -> true, "会话关闭");
+        agentLoop.childOrchestrationFacade.cancelBackgroundChildren(job -> true, "会话关闭");
         for(SubAgentLoop child:agentLoop.activeChildren.values()) child.interrupt();
         ExecutorService background=agentLoop.backgroundPool;if(background!=null)background.shutdownNow();
         agentLoop.intentGate.close();
@@ -326,7 +326,7 @@ final class SessionLifecycle {
         agentLoop.sessionHooks.disable();
         synchronized(agentLoop.steeringFence){agentLoop.steeringEpoch++;}
         agentLoop.advanceExecutionGeneration();
-        if(!java.util.Objects.equals(agentLoop.session.id,s.id))agentLoop.resetRuntimeJobScope();
+        if(!java.util.Objects.equals(agentLoop.session.id,s.id))agentLoop.runtimeLedger.resetRuntimeJobScope();
         agentLoop.historyRetrievalPending = true;
         agentLoop.recallSameTaskOnly = true;
         agentLoop.recallHistoryEnabled = true;
@@ -417,7 +417,7 @@ final class SessionLifecycle {
         agentLoop.sessionHooks.disable();
         synchronized(agentLoop.steeringFence){agentLoop.steeringEpoch++;}
         agentLoop.advanceExecutionGeneration();
-        agentLoop.resetRuntimeJobScope();
+        agentLoop.runtimeLedger.resetRuntimeJobScope();
         agentLoop.compactionHandoffPending = false;
         agentLoop.historyRetrievalPending = false;
         agentLoop.recallHistoryEnabled = false;

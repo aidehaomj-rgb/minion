@@ -295,7 +295,7 @@ final class PromptAssembler {
     /** 技能 frontmatter 的 agent 指向一个子代理定义时，fork 子代理沿用该定义的角色提示词；没写或找不到定义 = 主提示词 */
     public String forkSystemPrompt(String agent) {
         if (agent == null || agent.trim().isEmpty()) return buildSystemPrompt();
-        return agentLoop.rolePrompt(agentLoop.findAgentDefinition(agent.trim()));
+        return agentLoop.childOrchestrationFacade.rolePrompt(agentLoop.childOrchestrationFacade.findAgentDefinition(agent.trim()));
     }
 
     /**
