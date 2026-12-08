@@ -82,13 +82,18 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
         manager.background(()->{
             List<Row> rows=new ArrayList<Row>();
             try{
+                // W13：子任务现在也登记在运行任务账本里；同一个子 Agent 在上面 TaskState 行里信息更全、能 resume，账本里那行就不再重复列
+                Set<String> listedChildren=new HashSet<String>();
                 synchronized(current.session.taskState){
-                    for(TaskState.Child child:current.session.taskState.childSnapshot())
-                        rows.add(Row.child(child));
+                    for(TaskState.Child child:current.session.taskState.childSnapshot()){
+                        rows.add(Row.child(child));listedChildren.add(child.id);
+                    }
                 }
                 com.minion.core.agent.RuntimeJobRegistry registry=manager.backgroundRegistryOf(current.session.id);
-                if(registry!=null)for(com.minion.core.agent.RuntimeJobRegistry.JobRecord job:registry.list())
+                if(registry!=null)for(com.minion.core.agent.RuntimeJobRegistry.JobRecord job:registry.list()){
+                    if(Row.duplicatesChild(job,listedChildren))continue;
                     rows.add(Row.job(job));
+                }
             }catch(Exception ignored){ }
             final List<Row> ready=rows;
             Platform.runLater(()->{
@@ -142,7 +147,7 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
     @Override public void close(){closed=true;generation++;timer.stop();agents.getItems().clear();}
 
     private enum Type{CHILD,JOB}
-    private static final class Row{
+    static final class Row{
         final Type type;final String id;final String status;final String label;final String detail;
         Row(Type type,String id,String status,String label,String detail){
             this.type=type;this.id=id;this.status=status;this.label=label;this.detail=detail;
@@ -155,11 +160,24 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
                     +"\n结果:\n"+safe(child.result)+"\n记录: "+safe(child.transcript);
             return new Row(Type.CHILD,id,child.status,label,detail);
         }
+        /** 账本里的子任务行和上面某个 TaskState 行是同一个子 Agent：只列信息更全的那一行 */
+        static boolean duplicatesChild(com.minion.core.agent.RuntimeJobRegistry.JobRecord job,Set<String> listedChildren){
+            return com.minion.core.agent.AgentLoop.CHILD_JOB_KIND.equals(job.kind)&&job.externalInstanceId!=null
+                    &&listedChildren.contains(job.externalInstanceId);
+        }
+        /** 面板上给这类作业看的名字：统一账本里的三类写明白，其余仍叫“后台” */
+        static String kindLabel(com.minion.core.agent.RuntimeJobRegistry.JobRecord job){
+            String kind=job.kind==null?"":job.kind.toLowerCase(Locale.ROOT);
+            if(com.minion.core.agent.AgentLoop.CHILD_JOB_KIND.equals(kind))return "子任务";
+            if(com.minion.core.agent.AgentLoop.AUTOMATION_JOB_KIND.equals(kind))return "自动化";
+            if(kind.startsWith(com.minion.core.agent.AgentLoop.BROWSER_JOB_KIND_PREFIX))return "浏览器下载";
+            return "后台";
+        }
         static Row job(com.minion.core.agent.RuntimeJobRegistry.JobRecord job){
             String id=safe(job.jobId);
             String jobStatus=job.status==null?"unknown":job.status.name().toLowerCase(Locale.ROOT);
-            String label=shortId(id)+"  [后台 "+jobStatus+"]  "+safe(job.description);
-            String detail="类型: 后台作业\nID: "+id+"\n状态: "+jobStatus
+            String label=shortId(id)+"  ["+kindLabel(job)+" "+jobStatus+"]  "+safe(job.description);
+            String detail="类型: "+kindLabel(job)+"\nID: "+id+"\n状态: "+jobStatus
                     +"\n种类: "+safe(job.kind)+"\n说明: "+safe(job.description)
                     +"\n详情: "+safe(job.detail)+"\n结果: "+safe(job.resultPath)
                     +"\n取消: "+(job.cancelRequested?"已请求 "+(job.cancelReason==null?"":job.cancelReason):"否");

@@ -3555,7 +3555,9 @@ public class SessionManager {
                                 automaticContinuation=false;
                                 if(!h.loop.runContinuationTurn()) break;
                             }
-                            else if(scheduledTurn)h.loop.runScheduledTurn(currentText,forceNew,new java.util.HashSet<String>(scheduledJob.allowedTools));
+                            // W13：带上计划任务 id / 名称，这一回合登记进运行任务账本（右侧「运行」面板看得到、停得下）
+                            else if(scheduledTurn)h.loop.runScheduledTurn(currentText,forceNew,new java.util.HashSet<String>(scheduledJob.allowedTools),
+                                    new String[]{scheduledJob.id,scheduledJob.title});
                             else h.loop.runUserTurn(currentText, currentImages, forceNew);
                             if(!dispatchTimingRecorded){h.loop.recordQueueWait(dispatchQueueMillis);dispatchTimingRecorded=true;}
                             synchronized(h) {

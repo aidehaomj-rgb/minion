@@ -686,4 +686,108 @@ public class BackgroundChildAgentTest {
         assertFalse(policy.permits("Files", JsonParser.parseString("{\"action\":\"write\",\"path\":\"a.txt\"}").getAsJsonObject()));
         assertFalse(policy.permits("Bash", JsonParser.parseString("{\"command\":\"echo hi\"}").getAsJsonObject()));
     }
+
+    // ==================== W13：后台子任务登记进运行任务账本（统一查看、一键停止） ====================
+
+    /** 账本里某个子 Agent 的那条记录 */
+    private static RuntimeJobRegistry.JobRecord ledgerChild(AgentLoop loop, String childId) {
+        RuntimeJobRegistry jobs = loop.peekRuntimeJobs();
+        if (jobs == null) return null;
+        for (RuntimeJobRegistry.JobRecord job : jobs.list())
+            if (AgentLoop.CHILD_JOB_KIND.equals(job.kind) && childId.equals(job.externalInstanceId)) return job;
+        return null;
+    }
+
+    /** 后台子任务接手执行时登记进账本，返回后记“完成”——完成只表示子 Agent 返回了，不代表复核通过 */
+    @Test public void backgroundChildIsRegisteredInTheRuntimeLedger() throws Exception {
+        Rig r = newRig();
+        r.childReplies((id, script) -> script.addTurn("子任务结论：共 3 个要点。" + AgentLoop.TASK_COMPLETE_MARKER));
+        r.dispatch("调研文档结构", ",\"mode\":\"explore\"");
+        r.main.text("已派发，等待结果");
+        r.reviewAllPending();
+        r.main.text("全部完成。" + AgentLoop.TASK_COMPLETE_MARKER);
+        r.loop.runUserTurn("调研");
+        r.awaitChildrenSettled(10000);
+
+        TaskState.Child child = r.children().get(0);
+        RuntimeJobRegistry.JobRecord job = ledgerChild(r.loop, child.id);
+        assertNotNull("后台子任务应登记进运行任务账本", job);
+        assertEquals(AgentLoop.CHILD_JOB_KIND, job.kind);
+        assertEquals("后台子任务（explore）：调研文档结构", job.description);
+        assertEquals(RuntimeJobRegistry.Status.COMPLETED, job.status);
+        assertEquals(child.transcript, job.resultPath);
+        assertEquals("登记的是子任务实际所在的那个任务", child.taskId, job.taskId);
+        assertFalse("后台工作不等结果：不占前台等待", job.waitForCompletion);
+        assertTrue(job.detail, job.detail.contains("尚需主 Agent"));
+    }
+
+    /** 从账本那一行停后台子任务：子 Agent 被停，账本记“已取消”，收尾后也不被改写成失败 */
+    @Test public void stoppingABackgroundChildFromItsLedgerRowCancelsIt() throws Exception {
+        Rig r = newRig();
+        r.child.blockUntil = new CountDownLatch(1);
+        r.childReplies((id, script) -> script.addTurn("不会被用到"));
+        r.dispatch("长时间调研", ",\"mode\":\"explore\"");
+        r.main.text("等待");
+        Thread turn = new Thread(() -> { try { r.loop.runUserTurn("开始"); } catch (Throwable ignored) { } }, "test-main-turn");
+        turn.start();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (r.child.active.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(50);
+        assertEquals("子 agent 应已在执行", 1, r.child.active.get());
+        RuntimeJobRegistry.JobRecord running = null;
+        while (running == null && System.currentTimeMillis() < deadline) {
+            running = ledgerChild(r.loop, r.children().get(0).id); Thread.sleep(20);
+        }
+        assertNotNull("运行中的后台子任务应在账本里", running);
+        assertEquals(RuntimeJobRegistry.Status.RUNNING, running.status);
+
+        String reply = r.loop.stopRuntimeJob(running.jobId);
+        assertTrue(reply, reply.contains("已请求停止子任务") && reply.contains("长时间调研"));
+        RuntimeJobRegistry.JobRecord after = r.loop.peekRuntimeJobs().get(running.jobId);
+        assertEquals(RuntimeJobRegistry.Status.CANCELLED, after.status);
+        assertTrue(after.cancelRequested);
+
+        r.child.blockUntil.countDown();
+        turn.join(TimeUnit.SECONDS.toMillis(10));
+        assertFalse("主回合应结束", turn.isAlive());
+        r.awaitChildrenSettled(10000);
+        assertEquals("收尾后仍是“已取消”", RuntimeJobRegistry.Status.CANCELLED,
+                r.loop.peekRuntimeJobs().get(running.jobId).status);
+        assertEquals("只登记了一次", 1, countKind(r.loop, AgentLoop.CHILD_JOB_KIND));
+    }
+
+    private static int countKind(AgentLoop loop, String kind) {
+        int n = 0;
+        for (RuntimeJobRegistry.JobRecord job : loop.peekRuntimeJobs().list()) if (kind.equals(job.kind)) n++;
+        return n;
+    }
+
+    /** 主任务被停：还在跑的后台子任务在账本里记“已取消”（不是失败），子 Agent 线程带着中断标志收尾也不影响记账 */
+    @Test public void interruptingTheMainTaskRecordsRunningBackgroundChildrenAsCancelled() throws Exception {
+        Rig r = newRig();
+        r.child.blockUntil = new CountDownLatch(1);
+        r.childReplies((id, script) -> script.addTurn("不会被用到"));
+        r.dispatch("长时间调研", ",\"mode\":\"explore\"");
+        r.main.text("等待");
+        Thread turn = new Thread(() -> { try { r.loop.runUserTurn("开始"); } catch (Throwable ignored) { } }, "test-main-turn");
+        turn.start();
+        long deadline = System.currentTimeMillis() + 10000;
+        while (r.child.active.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(50);
+        assertEquals("子 agent 应已在执行", 1, r.child.active.get());
+        RuntimeJobRegistry.JobRecord running = null;
+        while (running == null && System.currentTimeMillis() < deadline) {
+            running = ledgerChild(r.loop, r.children().get(0).id); Thread.sleep(20);
+        }
+        assertNotNull(running);
+
+        r.loop.interrupt();
+        r.child.blockUntil.countDown();
+        turn.join(TimeUnit.SECONDS.toMillis(10));
+        r.awaitChildrenSettled(10000);
+        RuntimeJobRegistry.JobRecord after = null;
+        deadline = System.currentTimeMillis() + 10000;
+        while (System.currentTimeMillis() < deadline) { after = r.loop.peekRuntimeJobs().get(running.jobId); if (after.status.settled()) break; Thread.sleep(20); }
+        assertNotNull("账本记录应已收尾", after);
+        assertEquals("主任务停下带走的后台子任务：记“已取消”，不当成失败", RuntimeJobRegistry.Status.CANCELLED, after.status);
+        assertTrue(after.detail, after.detail.contains("停止了后台子任务"));
+    }
 }

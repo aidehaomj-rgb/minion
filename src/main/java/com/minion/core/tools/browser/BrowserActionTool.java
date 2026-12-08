@@ -18,6 +18,14 @@ public class BrowserActionTool implements Tool {
     private final Workspace workspace;
     /** 本会话绑定的页签（注册表里 5 个浏览器工具共用）；固定 session 的旧构造没有它，用会话默认页签 */
     private final BrowserTabHandle handle;
+    /** W13：运行任务账本入口（下载登记进去，右侧「运行」面板统一查看、一键停止）；没接上时为 null，下载照常核验 */
+    private volatile com.minion.core.tools.BackgroundWorkLedger backgroundLedger;
+    public void bindBackgroundLedger(com.minion.core.tools.BackgroundWorkLedger ledger){backgroundLedger=ledger;}
+    /** 请求浏览器取消某个下载；不占会话锁，面板线程可以直接调。浏览器没连上 / 请求没送达返回 false */
+    public boolean requestDownloadCancel(String guid){
+        BrowserSession session=manager==null?fixed:manager.session();
+        return session!=null&&session.requestDownloadCancel(guid);
+    }
     public BrowserActionTool(BrowserSession session) { this(session,null); }
     public BrowserActionTool(BrowserSession session,Workspace workspace) { this.fixed=session;this.manager=null;this.workspace=workspace;this.handle=null; }
     /** 注册应使用 manager，保留插件启用 gate；不要捕获旧的 session。 */
@@ -42,7 +50,7 @@ public class BrowserActionTool implements Tool {
         if("status".equals(action)){JsonObject state=r.state();state.add("page",r.probe(selector,frame,false));return ok(state);}
         if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));
         if("resume".equals(action))return ok(r.resume(a));
-        if("download_status".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));return result(s.downloadStatus(text(a,"guid"),p,integer(a,"timeoutMs",10000),this::allowed));}
+        if("download_status".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));return result(s.downloadStatus(text(a,"guid"),p,integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));}
         r.assertAutomaticAllowed();
         if("tabs".equals(action))return ToolResult.success(s.tabs());
         if("new_tab".equals(action)){

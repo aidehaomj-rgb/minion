@@ -443,6 +443,21 @@ com.minion
 - 没有新的配置键，也没有回退键（开发说明未定义）：跳过名单是代码里的固定后缀，不会送审的内容一律在结果里点名，要审就在 `paths` 里点名。
 - 回归：`IndependentReviewBatchesTest` 14 项（hunk 切分 16 万字符不抛异常且各份拼回原文、单个巨型 hunk 按行切、未跟踪长文按行块切、超长单行仍拒绝、生成物只在放不下时跳过、点名 `paths` 的生成物不跳、截断 / 省略仍拒绝），`IndependentReviewPolicyTest` 8 项（真实 git 仓库里锁文件被跳过并在结果里点名、只有生成物时不起子 Agent、点名锁文件后按份送审且拼回全文、12 万字符以上单文件走完整流程按 hunk 分批、空范围照旧提示没有差异）。A/B 见 Phase 2 记录。
 
+**统一作业账本（子任务 / 自动化回合 / 浏览器下载 → `RuntimeJobRegistry`）**
+
+- 原来运行任务账本里只有 `ProcessTool` 和 JDBC 的作业；右侧「运行」面板把 TaskState 的子 Agent 行和账本行拼在一起列，自动化回合和浏览器下载则完全看不到、停不了。
+- 新增中性接口 `core.tools.BackgroundWorkLedger`（`started(kind, description, externalId, resultPath, status, detail)` / `update(ticket, status, resultPath, detail)`）；`AgentLoop.backgroundWorkLedger()` 把它接到会话自己的账本（`<工作区>/.minion/runtime-jobs/<sessionId>.json`）。工具层不认识 `RuntimeJobRegistry`。账本只是「看得到、停得下」的登记处：登记 / 更新失败（账本没开、写失败、满了）只 `onWarning` 一句，返回 null 票据，**从不拦工作本身**；`waitForCompletion=false`，所以不进前台等待、不影响停止裁定。
+- 三类登记（`kind` 即停止时的分发键）：
+  - `child`：协调子任务（`executeCoordinatedChild`，登记在 `bindChild` 之后，归属协调器的任务 / 修订；返回 = `completed`，没能返回 / 起不来 = `failed`，被取消 = `cancelled`）和后台子任务（`task` 的 `run_in_background`，接手执行时登记，归属它自己的任务 / 修订——它可能比所属任务活得久）。`completed` 只表示子 Agent 返回了，详情里写明仍需主 Agent 复核。
+  - `automation`：`SessionManager.send` 把计划任务 id / 名称交给 `AgentLoop.runScheduledTurn(…, String[]{id, title})`，在该回合真正开始的任务之下登记；回合成功 = `completed`，被用户停 = `cancelled`，其它 = `failed`。不带计划任务引用的调用（3 参数重载）不登记。
+  - `browser:download`：`BrowserAction.download_status` 把账本传给 `BrowserSession.downloadStatus`，每次轮询把看到的每个下载登记 / 更新。浏览器报 `inProgress` → `waiting_external`（带已接收 / 总字节），报 `completed` 但还没核验 → `verifying`（**不记完成**；模型不核验就一直停着，重启后转 `unknown`），`canceled` → `cancelled`；核验通过才记 `completed` 并带上文件路径，核验不过记 `failed`。重新配置下载目录时，上一轮没记终态的记成 `unknown`。
+- 一键停止（`AgentLoop.stopRuntimeJob` 按种类分发）：`child` → `stopSubAgent`（同时把它的账本记录标成已取消，与面板上 TaskState 行的停止入口口径一致）；`automation` → 账本记取消 + `interrupt()`，回合结束后 `LocalJobs` 照旧把该计划任务转为暂停；`browser:*` → 经 `BrowserActionTool.requestDownloadCancel` 发 `Browser.cancelDownload`（不占会话锁，面板线程可直接调）+ 账本记取消，回复里写明浏览器回报 `canceled` 之前不视为已停止；浏览器没连上时如实说明请求没送达。其它种类走原来的通用取消。
+- 写账本的线程可能带着中断标志（协调器取消子任务时会中断子 Agent 线程，而账本落盘走可中断通道）：`finishBackgroundWork` 先 `Thread.interrupted()` 摘掉标志、写完原样恢复。
+- 面板（`WorkspaceRuntimePane`）：账本行按种类标成「子任务 / 自动化 / 浏览器下载」；同一个子 Agent 已有 TaskState 行（信息更全、能 resume）时不再重复列账本行。
+- 核对开发说明时的出入：子任务本来就能在该面板看到和停止（来自 TaskState），这次补的是账本登记（可审计的历史 / 取消记录）、与其它作业一致的停止入口，以及后台子任务这类原先不在账本里的工作。`WorkspaceRuntimePane.refresh` 里那行去重没有离线单测（需要 JavaFX 和 `SessionManager`），其余都有。
+- 没有新的配置键，也没有回退键（开发说明未定义）：账本不可用时工作照常，只是面板里看不到。
+- 回归：`UnifiedJobLedgerTest` 11 项（协调子任务登记 / 完成 / 从账本行停止 / 主任务停止、起不来的记失败、自动化回合登记 / 不带引用不登记 / 从账本行停止 / 自身失败记失败、浏览器与未知种类的停止、账本坏了不拦工作、带中断标志的线程写得进账本且不丢标志），`BackgroundChildAgentTest` 新增 3 项，`BrowserDownloadLedgerTest` 8 项（本地 MockWebServer 回放 CDP），`BrowserDownloadLedgerWiringTest` 2 项，`WorkspaceRuntimePaneRowsTest` 3 项。A/B 见 Phase 2 记录。代码与离线单测通过，面板观感待内网实机验收。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

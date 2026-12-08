@@ -355,6 +355,65 @@ public class AgentLoop {
     }
     /** Read-only snapshot access for GUI; never creates/binds a ProcessTool or a new ledger. */
     public RuntimeJobRegistry peekRuntimeJobs(){return runtimeJobs;}
+
+    // ==================== W13：统一作业账本 ====================
+    // 子任务、自动化回合、浏览器下载都登记进本会话的运行任务账本：右侧「运行」面板统一查看、一键停止。
+    // 账本只是“看得到、停得下”的登记处：登记失败（账本没开 / 写失败 / 满了）只提示，从不拦工作本身。
+
+    /** 账本里的作业种类；停止时按它分发（browser: 前缀下面再分下载等） */
+    public static final String CHILD_JOB_KIND="child",AUTOMATION_JOB_KIND="automation",BROWSER_JOB_KIND_PREFIX="browser:";
+
+    private final com.minion.core.tools.BackgroundWorkLedger backgroundLedger=new com.minion.core.tools.BackgroundWorkLedger(){
+        @Override public Object started(String kind,String description,String externalId,String resultPath,String status,String detail){
+            return trackBackgroundWork(kind,description,externalId,resultPath,status,detail);
+        }
+        @Override public void update(Object ticket,String status,String resultPath,String detail){
+            finishBackgroundWork(ticket,status,resultPath,detail);
+        }
+    };
+    /** 本会话的后台账本入口：给需要登记后台工作的工具用（浏览器下载） */
+    public com.minion.core.tools.BackgroundWorkLedger backgroundWorkLedger(){return backgroundLedger;}
+    /** 浏览器下载的取消入口：由 BrowserActionTool 在首次使用时接上（发 Browser.cancelDownload） */
+    private volatile java.util.function.Predicate<String> browserDownloadCanceller;
+    private com.minion.core.tools.browser.BrowserActionTool boundBrowserTool;
+
+    /** 把一件后台工作记进运行任务账本并标为 status（归属当前任务）；账本不可用时提示一句并返回 null */
+    private Object trackBackgroundWork(String kind,String description,String externalId,String resultPath,String status,String detail){
+        return trackBackgroundWork(session.taskState.id,session.taskState.revision(),kind,description,externalId,resultPath,status,detail);
+    }
+    /** 归属指定任务 / 修订：后台子任务可能比它所属的任务活得更久，不能跟着“当前任务”走 */
+    private Object trackBackgroundWork(String taskId,long revision,String kind,String description,String externalId,
+                                       String resultPath,String status,String detail){
+        try{
+            if(taskId==null||taskId.trim().isEmpty()||revision<1)throw new IllegalArgumentException("还没有可归属的任务");
+            RuntimeJobRegistry jobs=runtimeJobs();
+            RuntimeJobRegistry.Handle handle=jobs.register(taskId,revision,1,kind,description,resultPath,false);
+            jobs.publish(handle,ledgerStatus(status),externalId,null,null,detail);
+            return handle;
+        }catch(Exception failed){
+            ui.onWarning("后台工作没有登记进运行账本（不影响执行，只是右侧「运行」面板里看不到）："+failed.getMessage());
+            return null;
+        }
+    }
+    /** 更新 / 收尾一件已登记的后台工作；票据为 null（当时没登记上）时什么都不做 */
+    private void finishBackgroundWork(Object ticket,String status,String resultPath,String detail){
+        if(!(ticket instanceof RuntimeJobRegistry.Handle)||runtimeJobs==null)return;
+        boolean interrupted=Thread.interrupted();   // 被取消的子 Agent 线程带着中断标志：账本落盘走可中断通道，会被它打断；写完原样恢复
+        try{runtimeJobs.publish((RuntimeJobRegistry.Handle)ticket,ledgerStatus(status),null,resultPath,null,detail);}
+        catch(Exception failed){ui.onWarning("后台工作的结束状态没有写进运行账本："+failed);}
+        finally{if(interrupted)Thread.currentThread().interrupt();}
+    }
+    private static RuntimeJobRegistry.Status ledgerStatus(String status){
+        try{return RuntimeJobRegistry.Status.valueOf(String.valueOf(status).toUpperCase(java.util.Locale.ROOT));}
+        catch(RuntimeException unknown){return RuntimeJobRegistry.Status.UNKNOWN;}
+    }
+    private static String firstLine(String text){
+        if(text==null)return "";
+        String line=text.trim();int nl=line.indexOf('\n');
+        line=nl>=0?line.substring(0,nl):line;
+        return line.length()>120?line.substring(0,120)+"…":line;
+    }
+
     /** User gesture from the workspace: dispatch by recorded job kind, not by ProcessTool assumptions. */
     public String stopRuntimeJob(String jobId){
         RuntimeJobRegistry jobs=peekRuntimeJobs();
@@ -363,6 +422,23 @@ public class AgentLoop {
             RuntimeJobRegistry.JobRecord job=jobs.get(jobId);
             if(job==null)return "未找到运行任务: "+jobId;
             String kind=job.kind==null?"":job.kind.toLowerCase(java.util.Locale.ROOT);
+            // W13：子任务 / 自动化回合 / 浏览器下载——同一个面板里的一键停止
+            if(CHILD_JOB_KIND.equals(kind)){
+                boolean stopped=stopSubAgent(job.externalInstanceId);   // 顺带把它的账本记录标成已取消
+                return stopped?"已请求停止子任务 "+firstLine(job.description)+"；子 Agent 的记录与断点保留"
+                        :"子 Agent 已不在运行（可能刚结束）";
+            }
+            if(AUTOMATION_JOB_KIND.equals(kind)){
+                jobs.cancel(jobId,"用户在右侧运行工作区请求停止");interrupt();
+                return "已请求停止自动化回合 "+firstLine(job.description)+"；本轮结束后该计划任务转为暂停，等待人工处理";
+            }
+            if(kind.startsWith(BROWSER_JOB_KIND_PREFIX)){
+                java.util.function.Predicate<String> cancel=browserDownloadCanceller;
+                boolean sent=cancel!=null&&cancel.test(job.externalInstanceId);
+                jobs.cancel(jobId,"用户在右侧运行工作区请求停止");
+                return sent?"已请求浏览器取消下载 "+firstLine(job.description)+"；浏览器回报 canceled 之前不视为已停止"
+                        :"浏览器没有连着，取消请求没有送达；已登记取消请求，下载是否停下需要你核对";
+            }
             if(kind.startsWith("process")&&boundProcessTool!=null){
                 com.google.gson.JsonObject args=new com.google.gson.JsonObject();
                 args.addProperty("action","stop");args.addProperty("id",jobId);
@@ -999,6 +1075,8 @@ public class AgentLoop {
         final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
         /** 是否已被后台池接走（决定收尾时是否归还并发名额） */
         boolean started;
+        /** W13：运行任务账本里的登记票据（接手执行时登记；账本不可用时为 null） */
+        volatile Object ledgerTicket;
 
         BackgroundChild(String childId, String taskId, long revision, String mode, long timeoutMillis) {
             this.childId = childId; this.taskId = taskId; this.revision = revision;
@@ -1128,6 +1206,9 @@ public class AgentLoop {
                 if (assignmentBrief.length() > 120) assignmentBrief = assignmentBrief.substring(0, 120) + "…";
                 DiagnosticLog.info("child-dispatch", "childId=" + target.id + " mode=" + target.mode
                         + " revision=" + job.revision + " assignment=" + assignmentBrief);
+                // W13：登记进运行任务账本，右侧「运行」面板和别的后台作业一起看、一起停（归属它自己的任务 / 修订）
+                job.ledgerTicket = trackBackgroundWork(job.taskId, job.revision, CHILD_JOB_KIND, "后台子任务（" + target.mode + "）：" + firstLine(target.assignment),
+                        target.id, target.transcript, com.minion.core.tools.BackgroundWorkLedger.RUNNING, null);
                 // G2：后台执行期间交互确认自动拒绝——不弹卡、不持 ConfirmGate 锁等待，主 agent 确认链路不被堵
                 java.nio.file.Path trustedRoot = target.outputDir == null ? null
                         : java.nio.file.Paths.get(target.outputDir);
@@ -1164,6 +1245,17 @@ public class AgentLoop {
     /** 收尾（幂等）：出表、归还名额、继续启动排队任务 */
     private void backgroundFinished(BackgroundChild job) {
         if (!job.finished.compareAndSet(false, true)) return;
+        Object ticket = job.ledgerTicket;
+        if (ticket != null) {   // W13：账本里记下它怎么结束的（用户停的记“已取消”，不当成失败）
+            TaskState.Child child = session.taskState.child(job.childId);
+            boolean returned = child != null && "returned_needs_review".equals(child.status);
+            finishBackgroundWork(ticket, job.cancelled.get() ? com.minion.core.tools.BackgroundWorkLedger.CANCELLED
+                    : returned ? com.minion.core.tools.BackgroundWorkLedger.COMPLETED : com.minion.core.tools.BackgroundWorkLedger.FAILED,
+                    child == null ? null : child.transcript,
+                    job.cancelled.get() ? "用户或主 Agent 停止了后台子任务；已做过的改动保留在原处"
+                            : returned ? "子 Agent 已返回；结果尚需主 Agent 用 AgentControl review 核对"
+                            : "子 Agent 未能返回（失败 / 超时 / 中断）：" + (child == null || child.result == null ? "" : firstLine(child.result)));
+        }
         synchronized (backgroundLock) {
             backgroundChildren.remove(job.childId);
             if (job.started) {
@@ -1676,7 +1768,16 @@ public class AgentLoop {
             if (backgroundChildren.containsKey(id)) stopped = true;
         }
         cancelBackgroundChildren(job -> id != null && id.equals(job.childId), "用户手动停止子任务");
+        cancelChildLedger(id,"用户手动停止子任务");   // W13：账本里这件子任务记成“已取消”，面板上两条停止入口口径一致
         return stopped;
+    }
+    /** 把某个子 Agent 尚未结束的账本记录标成已取消（取消是用户的决定，不代表子 Agent 线程已经退出） */
+    private void cancelChildLedger(String childId,String reason){
+        RuntimeJobRegistry jobs=peekRuntimeJobs();
+        if(jobs==null||childId==null)return;
+        try{for(RuntimeJobRegistry.JobRecord job:jobs.list())
+                if(CHILD_JOB_KIND.equals(job.kind)&&childId.equals(job.externalInstanceId)&&!job.status.settled())jobs.cancel(job.jobId,reason);}
+        catch(Exception failed){ui.onWarning("子任务的取消没有写进运行账本："+failed.getMessage());}
     }
     /** 计划回合的系统提示补充（路线图 T16 修复）：告诉模型计划文件在哪、怎么交付审批。
      *  此前提示里没有这个路径，只读守卫又会拦掉“写计划”，模型只能把计划当正文输出。 */
@@ -2616,9 +2717,35 @@ public class AgentLoop {
 
     /** A timer/file-triggered turn cannot silently acquire write, shell or child-agent permissions. */
     public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools){
+        runScheduledTurn(input,forceNewTask,allowedTools,null);
+    }
+    /** automation = {计划任务 id, 任务名}：这一回合代表它执行，登记进运行任务账本（面板上看得到、停得下） */
+    public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation){
         scheduledTurn=true;
         executionGuard.scheduledReadOnly(allowedTools);
-        try{runUserTurn(input,null,forceNewTask);}finally{executionGuard.clearScheduled();scheduledTurn=false;}
+        pendingAutomation=automation;
+        try{runUserTurn(input,null,forceNewTask);}
+        finally{
+            executionGuard.clearScheduled();scheduledTurn=false;pendingAutomation=null;
+            finishAutomation();
+        }
+    }
+    /** 等着登记的自动化回合：任务开始后才登记，账本记录归属它实际所在的那个任务 */
+    private String[] pendingAutomation;
+    private Object automationTicket;
+    private void startAutomationIfPending(){
+        String[] automation=pendingAutomation;if(automation==null)return;pendingAutomation=null;
+        automationTicket=trackBackgroundWork(AUTOMATION_JOB_KIND,"自动化："+firstLine(automation.length>1?automation[1]:""),
+                automation.length>0?automation[0]:null,null,com.minion.core.tools.BackgroundWorkLedger.RUNNING,null);
+    }
+    private void finishAutomation(){
+        Object ticket=automationTicket;automationTicket=null;if(ticket==null)return;
+        boolean ok=lastTurnSucceeded();
+        finishBackgroundWork(ticket,ok?com.minion.core.tools.BackgroundWorkLedger.COMPLETED
+                :interrupted?com.minion.core.tools.BackgroundWorkLedger.CANCELLED:com.minion.core.tools.BackgroundWorkLedger.FAILED,null,
+                ok?"自动化回合结束；是否达成以会话记录为准，这里不替计划任务下结论"
+                        :interrupted?"用户停止了自动化回合；计划任务转为暂停，等待人工处理"
+                        :"自动化回合没有完成（失败 / 被阻断）；计划任务转为暂停，等待人工处理");
     }
 
     /** Queued inputs explicitly start a new task, even when their text says "continue". */
@@ -3413,6 +3540,7 @@ public class AgentLoop {
         ExecutionMode armedMode = pendingExecutionMode;
         if (!automatic) pendingExecutionMode = null;
         boolean newTask = automatic ? false : session.taskState.begin(input, forceNewTask);
+        if (!automatic) startAutomationIfPending();   // W13：自动化回合现在有了归属的任务，登记进账本
         if (newTask) {   // §4.7 二期：TaskCreated 通知（目标开启，fire-and-forget）
             com.google.gson.JsonObject p = new com.google.gson.JsonObject();
             p.addProperty("task_id", session.taskState.id);
@@ -4687,6 +4815,12 @@ public class AgentLoop {
                 com.minion.core.tools.db.DbTool db=(com.minion.core.tools.db.DbTool)tool;
                 db.bind(runtimeJobs(),()->session.taskState.id,()->session.taskState.revision());boundDatabaseTools.add(db);
             }
+            if(tool instanceof com.minion.core.tools.browser.BrowserActionTool&&tool!=boundBrowserTool) {
+                // W13：浏览器下载登记进运行任务账本；面板上停下载时经它发 Browser.cancelDownload
+                boundBrowserTool=(com.minion.core.tools.browser.BrowserActionTool)tool;
+                boundBrowserTool.bindBackgroundLedger(backgroundWorkLedger());
+                browserDownloadCanceller=boundBrowserTool::requestDownloadCancel;
+            }
             if (tool == null) {
                 ToolResult result = ToolResult.error("工具不存在或已停用: " + call.name);
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
@@ -5206,18 +5340,45 @@ public class AgentLoop {
         }
         coordinator.bindChild(assignment.stepId,record.attempt,child.id);
         coordinator.bindModel(assignment.stepId,record.attempt,resolvedTier.effectiveTier,resolvedModel);
+        // W13：这件子任务登记进运行任务账本，和别的后台作业在同一个面板里看、停。账本只做登记，不影响子任务本身
+        final String transcript;   // startChild 返回的是配置记录路径之前的副本：从任务状态里重新取
+        synchronized(session.taskState){TaskState.Child configured=session.taskState.child(child.id);transcript=configured==null?null:configured.transcript;}
+        Object ticket=trackBackgroundWork(CHILD_JOB_KIND,"子任务（第 "+record.attempt+" 次）："+firstLine(assignment.description),
+                child.id,transcript,com.minion.core.tools.BackgroundWorkLedger.RUNNING,null);
+        final String[] ledgerEnd={com.minion.core.tools.BackgroundWorkLedger.CANCELLED,"子任务被取消（用户停止 / 主 Agent 放弃 / 指令修订）"};
+        try{
+            ChildTaskCoordinator.Outcome outcome=runCoordinatedAssignment(host,assignment,cancellation,child.id,resolvedModel);
+            ledgerEnd[0]=outcome.success?com.minion.core.tools.BackgroundWorkLedger.COMPLETED:com.minion.core.tools.BackgroundWorkLedger.FAILED;
+            ledgerEnd[1]=outcome.success?"子 Agent 已返回；产物尚需主 Agent 按验收契约核对，这里不替验收下结论"
+                    :"子 Agent 未能返回："+firstLine(outcome.summary);
+            return outcome;
+        }catch(InterruptedException cancelled){throw cancelled;}
+        catch(Exception|Error failure){
+            ledgerEnd[0]=com.minion.core.tools.BackgroundWorkLedger.FAILED;
+            ledgerEnd[1]="子任务没能启动 / 执行出错："+firstLine(failure.getMessage());throw failure;
+        }finally{finishBackgroundWork(ticket,ledgerEnd[0],transcript,ledgerEnd[1]);}
+    }
+
+    /** 上面登记好之后的实际执行（建隔离目录、跑子 Agent、整理证据）；返回的 Outcome 不代表验收通过 */
+    private ChildTaskCoordinator.Outcome runCoordinatedAssignment(ChildTaskHost host,ChildTaskCoordinator.Assignment assignment,
+                                                                ChildTaskCoordinator.Cancellation cancellation,String childId,
+                                                                String resolvedModel)throws Exception {
+        ChildTaskCoordinator coordinator=host.coordinator();ChildTaskCoordinator.Record record=coordinator.record(assignment.stepId);
+        // 代码子任务在自己的 git worktree 里可以编译 / 测试自测（2026-12-02；以前改完代码没法自测）；口径见 WorktreeCommandPolicy
+        final boolean selfTest=assignment.requiresMerge&&childWorktreeSelfTest;
+        TaskState.Child child=null;
         java.nio.file.Path root=java.nio.file.Paths.get(workspace.workDir()).toAbsolutePath().normalize();
         if(assignment.requiresMerge){
             if(rootedRuntimeFactory==null)throw new IllegalStateException("当前入口无隔离根运行时，未创建worktree/未执行");
-            ChildTaskIsolation.Record isolation=new ChildTaskIsolation(root).create(record.taskId,assignment.stepId,"child-"+child.id,assignment.scope);
+            ChildTaskIsolation.Record isolation=new ChildTaskIsolation(root).create(record.taskId,assignment.stepId,"child-"+childId,assignment.scope);
             coordinator.bindIsolation(assignment.stepId,record.attempt,isolation);root=java.nio.file.Paths.get(isolation.worktree);
-            session.taskState.isolateChild(child.id,root.toString());
+            session.taskState.isolateChild(childId,root.toString());
         }else if(assignment.isolatedOutput){
             if(rootedRuntimeFactory==null)throw new IllegalStateException("当前入口无隔离根运行时，未执行");
-            root=root.resolve(".minion/child-output").resolve(session.id).resolve(child.id);java.nio.file.Files.createDirectories(root);
-            coordinator.bindExecutionRoot(assignment.stepId,record.attempt,root);session.taskState.isolateChild(child.id,root.toString());
+            root=root.resolve(".minion/child-output").resolve(session.id).resolve(childId);java.nio.file.Files.createDirectories(root);
+            coordinator.bindExecutionRoot(assignment.stepId,record.attempt,root);session.taskState.isolateChild(childId,root.toString());
         }
-        child=session.taskState.child(child.id);final int attempt=record.attempt;final java.nio.file.Path executionRoot=root;
+        child=session.taskState.child(childId);final int attempt=record.attempt;final java.nio.file.Path executionRoot=root;
         ToolExecutionGuard.MutationAuthorizer authorizer=(name,args)->{
             cancellation.check();if(!host.matches())throw new IllegalStateException("旧指令修订的写入已停止");
             // worktree 自测工具（Bash / Build / Git / LSP）：参数已由 AgentToolPolicy 逐项核对（联网 / 提交 / 后台进程在那边就拒了），
@@ -5245,13 +5406,13 @@ public class AgentLoop {
         String result=ConfirmGate.nonInteractiveWithin(trustedExecutionRoot, () ->
                 executeChild(executingChild,false,executionRoot.toString(),
                         executingAuthorizer,cancellation,resolvedModel,assignment.timeoutMillis,selfTest));
-        cancellation.check();TaskState.Child returned=session.taskState.child(child.id);
+        cancellation.check();TaskState.Child returned=session.taskState.child(childId);
         if(returned==null||!"returned_needs_review".equals(returned.status))return ChildTaskCoordinator.Outcome.failed(result);
         // 只把子 Agent 实际改动过的文件当证据：以前连它 Read 过的每个文件都算，主 Agent 复核前改了其中任何一个
         //（哪怕只是修一下只读子任务调查过的文件）复核就被拒，依赖它的下游任务也会在启动前被判“证据已变化”（主流 Agent 的子 Agent 结果只是文本 + 它产出的文件）
         java.util.LinkedHashSet<String> paths=new java.util.LinkedHashSet<String>();
         synchronized(session.taskState){for(TaskState.Evidence e:session.taskState.evidence)
-            if(child.id.equals(e.scope)&&record.taskId.equals(e.taskId)&&e.success&&Boolean.TRUE.equals(e.mutation)&&e.file!=null&&"present".equals(e.file.status)&&paths.size()<127)paths.add(e.file.path);}
+            if(childId.equals(e.scope)&&record.taskId.equals(e.taskId)&&e.success&&Boolean.TRUE.equals(e.mutation)&&e.file!=null&&"present".equals(e.file.status)&&paths.size()<127)paths.add(e.file.path);}
         if(returned.transcript!=null)paths.add(returned.transcript);
         return ChildTaskCoordinator.Outcome.returned(result,"子Agent返回；实际文件/完整工具记录见证据，尚需主Agent按验收契约核对。",new ArrayList<String>(paths));
     }

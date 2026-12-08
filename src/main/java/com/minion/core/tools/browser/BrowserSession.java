@@ -671,6 +671,11 @@ public class BrowserSession {
         try{browserCommand("Browser.setDownloadBehavior",p);}catch(IOException e){cmd("Page.setDownloadBehavior",p);}
         downloadDirectory = Paths.get(path).toAbsolutePath().normalize(); downloadCursor = client.eventCursor();
         existingDownloads.clear();
+        // W13：上一轮还没记终态的下载，之后的事件不再覆盖它们——记成“状态不明”，不猜它完成还是没完成
+        for (TrackedDownload tracked : trackedDownloads.values())
+            if (tracked.ticket != null && !tracked.done) downloadLedger.update(tracked.ticket,
+                    com.minion.core.tools.BackgroundWorkLedger.UNKNOWN,null,"下载目录已重新配置，之后的下载事件不再覆盖它；是否完成未核验");
+        trackedDownloads.clear();
         try(java.nio.file.DirectoryStream<Path> files=Files.newDirectoryStream(downloadDirectory)){
             for(Path file:files){if(existingDownloads.size()>=10000)throw new IOException("下载目录文件过多，请使用新的独立目录");if(Files.isRegularFile(file))existingDownloads.put(file.toAbsolutePath().normalize(),Files.size(file)+"|"+Files.getLastModifiedTime(file).toMillis());}
         }
@@ -1385,10 +1390,24 @@ public class BrowserSession {
     }
 
     public synchronized JsonObject downloadStatus(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed) throws Exception {
+        return downloadStatus(guid,file,timeoutMs,allowed,null);
+    }
+
+    /** 账本里的作业种类（停止时按前缀 browser: 分发到 {@link #requestDownloadCancel}） */
+    public static final String DOWNLOAD_JOB_KIND = "browser:download";
+
+    /**
+     * W13：ledger 不为 null 时，把这次看到的下载登记进运行任务账本（右侧「运行」面板和别的后台作业一起看、一起停）。
+     * 浏览器报什么就记什么：inProgress 记「等待外部」，completed 记「核验中」，canceled 记「已取消」；
+     * guid 这一个的终态留给下面的核验结论，不替它收尾。账本只是登记，不改变核验口径。
+     */
+    public synchronized JsonObject downloadStatus(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed,
+                                                  com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception {
         if (downloadDirectory == null) throw new IOException("请先配置受控下载目录");
         ArtifactVerifier.checkPath(file, allowed);
         if (!PathsGuard.inside(downloadDirectory.toString(), file)) throw new IOException("文件不在本次下载目录内");
         JsonObject out = new JsonObject(); out.addProperty("status","unknown"); out.addProperty("guid",guid);
+        observeDownloads(ledger, guid);
         // 下载事件是浏览器级的，不带 sessionId：扁平化附着下也必须跨会话看
         if (guid.isEmpty()) { JsonArray downloads = new JsonArray();
             for (JsonObject e : client.allEventsSince(downloadCursor)) if (value(e,"method").endsWith("downloadWillBegin")) downloads.add(e.getAsJsonObject("params").deepCopy());
@@ -1403,20 +1422,103 @@ public class BrowserSession {
         }
         if (begin != null) out.add("download",begin.deepCopy()); if (progress != null) out.add("progress",progress.deepCopy());
         out.addProperty("eventsComplete",!client.hasEventGap(downloadCursor));
-        if (progress != null && "canceled".equals(value(progress,"state"))) { out.addProperty("status","failed"); return out; }
+        if (progress != null && "canceled".equals(value(progress,"state"))) {
+            out.addProperty("status","failed"); settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.CANCELLED,null,"浏览器报告下载已取消"); return out;
+        }
         if (begin==null || progress==null || !"completed".equals(value(progress,"state")) || client.hasEventGap(downloadCursor)) {
             out.addProperty("reason","下载事件缺失/未完成/截断，不能认定完成"); return out;
         }
-        String actual = value(progress,"filePath");
-        if (!actual.isEmpty() ? !Paths.get(actual).toAbsolutePath().normalize().equals(file.toAbsolutePath().normalize())
-                : !value(begin,"suggestedFilename").equals(file.getFileName().toString())) throw new IOException("guid与文件名不匹配，不能将其他文件当下载成果");
-        JsonObject receipt = ArtifactVerifier.stableFile(file,500,timeoutMs,allowed);
-        long size = receipt.get("size").getAsLong();
-        String baseline=existingDownloads.get(file.toAbsolutePath().normalize());
-        if(baseline!=null&&baseline.equals(size+"|"+receipt.get("modifiedAt").getAsLong()))throw new IOException("文件与下载配置前相同，不能将已有文件冒充新下载");
-        if (progress.has("receivedBytes") && progress.get("receivedBytes").getAsLong()!=size) throw new IOException("实际文件大小与下载接收字节不符");
-        if (progress.has("totalBytes") && progress.get("totalBytes").getAsLong()>0 && progress.get("totalBytes").getAsLong()!=size) throw new IOException("下载总字节不符");
-        out.add("file",receipt); out.addProperty("status","passed"); out.addProperty("scope","cdp_completed_and_stable_file_not_content_validation"); return out;
+        JsonObject receipt;
+        try {
+            String actual = value(progress,"filePath");
+            if (!actual.isEmpty() ? !Paths.get(actual).toAbsolutePath().normalize().equals(file.toAbsolutePath().normalize())
+                    : !value(begin,"suggestedFilename").equals(file.getFileName().toString())) throw new IOException("guid与文件名不匹配，不能将其他文件当下载成果");
+            receipt = ArtifactVerifier.stableFile(file,500,timeoutMs,allowed);
+            long size = receipt.get("size").getAsLong();
+            String baseline=existingDownloads.get(file.toAbsolutePath().normalize());
+            if(baseline!=null&&baseline.equals(size+"|"+receipt.get("modifiedAt").getAsLong()))throw new IOException("文件与下载配置前相同，不能将已有文件冒充新下载");
+            if (progress.has("receivedBytes") && progress.get("receivedBytes").getAsLong()!=size) throw new IOException("实际文件大小与下载接收字节不符");
+            if (progress.has("totalBytes") && progress.get("totalBytes").getAsLong()>0 && progress.get("totalBytes").getAsLong()!=size) throw new IOException("下载总字节不符");
+        } catch (IOException verificationFailed) {   // 核验没过：账本里记失败，不能留着“浏览器说完成了”
+            settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.FAILED,null,"下载没有通过核验："+verificationFailed.getMessage());
+            throw verificationFailed;
+        }
+        out.add("file",receipt); out.addProperty("status","passed"); out.addProperty("scope","cdp_completed_and_stable_file_not_content_validation");
+        settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.COMPLETED,file.toString(),
+                "CDP 报告 completed 且文件稳定（大小 / 修改时间 / SHA-256 见回执）；不含内容校验");
+        return out;
+    }
+
+    /** 一件已登记的下载：票据可能为 null（账本不可用），done = 已经记过终态 */
+    private static final class TrackedDownload { Object ticket; String state = ""; boolean done; }
+    private final java.util.Map<String, TrackedDownload> trackedDownloads = new java.util.HashMap<String, TrackedDownload>();
+    private com.minion.core.tools.BackgroundWorkLedger downloadLedger;
+
+    /** 浏览器报过的每个下载：没登记的登记，状态变了的更新；except 这个的终态由核验结论给 */
+    private void observeDownloads(com.minion.core.tools.BackgroundWorkLedger ledger, String except) {
+        if (ledger == null) return;
+        downloadLedger = ledger;
+        java.util.LinkedHashMap<String,JsonObject> begins = new java.util.LinkedHashMap<String,JsonObject>();
+        java.util.LinkedHashMap<String,JsonObject> latest = new java.util.LinkedHashMap<String,JsonObject>();
+        for (JsonObject e : client.allEventsSince(downloadCursor)) {
+            String method = value(e,"method"); JsonObject p = e.has("params") ? e.getAsJsonObject("params") : new JsonObject();
+            if (method.endsWith("downloadWillBegin")) begins.put(value(p,"guid"), p);
+            else if (method.endsWith("downloadProgress")) latest.put(value(p,"guid"), p);
+        }
+        for (java.util.Map.Entry<String,JsonObject> entry : begins.entrySet()) {
+            String guid = entry.getKey(); JsonObject progress = latest.get(guid);
+            if (progress == null) continue;   // 只有开始事件、浏览器还没报过它的状态
+            TrackedDownload tracked = trackedDownloads.get(guid);
+            if (tracked != null && tracked.done) continue;
+            String state = value(progress,"state");
+            if (tracked == null) {
+                tracked = new TrackedDownload();
+                // 登记那一刻就是“进行中”的：started 已经带着这个状态，下面不必再补一条相同的更新
+                tracked.state = "inProgress".equals(state) ? state : "";
+                tracked.ticket = ledger.started(DOWNLOAD_JOB_KIND,"浏览器下载："+value(entry.getValue(),"suggestedFilename"),guid,null,
+                        com.minion.core.tools.BackgroundWorkLedger.WAITING_EXTERNAL,downloadDetail(progress));
+                trackedDownloads.put(guid, tracked);
+            }
+            if (state.equals(tracked.state)) continue;
+            tracked.state = state;
+            if (tracked.ticket == null) continue;
+            if ("inProgress".equals(state)) {
+                ledger.update(tracked.ticket,com.minion.core.tools.BackgroundWorkLedger.WAITING_EXTERNAL,null,downloadDetail(progress));
+            } else if ("completed".equals(state)) {
+                // 没经 download_status 核验的下载不能记成完成：停在「核验中」，等模型核验；不核验就一直停着（重启后转 unknown）
+                ledger.update(tracked.ticket,com.minion.core.tools.BackgroundWorkLedger.VERIFYING,null,
+                        "浏览器报告下载完成；尚未经 download_status 核验文件是否完好");
+            } else if (!guid.equals(except)) {
+                settleDownload(guid,"canceled".equals(state)?com.minion.core.tools.BackgroundWorkLedger.CANCELLED
+                        :com.minion.core.tools.BackgroundWorkLedger.FAILED,null,"浏览器报告下载没有完成（state="+state+"）");
+            }
+        }
+    }
+
+    /** 给某个下载记终态；没登记过（或账本不可用）时只标 done，不补写 */
+    private void settleDownload(String guid,String status,String resultPath,String detail) {
+        TrackedDownload tracked = trackedDownloads.get(guid);
+        if (tracked == null || tracked.done) return;
+        tracked.done = true;
+        if (tracked.ticket != null) downloadLedger.update(tracked.ticket,status,resultPath,detail);
+    }
+
+    private static String downloadDetail(JsonObject progress) {
+        String detail = "浏览器报告状态：" + value(progress,"state");
+        if (progress.has("receivedBytes")) detail += "；已接收 " + progress.get("receivedBytes").getAsLong() + " 字节";
+        if (progress.has("totalBytes") && progress.get("totalBytes").getAsLong() > 0) detail += " / 共 " + progress.get("totalBytes").getAsLong() + " 字节";
+        return detail;
+    }
+
+    /**
+     * 请求浏览器取消某个下载（Browser.cancelDownload）。不占会话锁：面板线程调它时，模型线程可能正拿着锁做别的浏览器操作。
+     * 只表示“请求已送达”，下载是否真的停下要等浏览器的 canceled 事件。浏览器没连上返回 false。
+     */
+    public boolean requestDownloadCancel(String guid) {
+        if (guid == null || guid.trim().isEmpty() || !client.isConnected()) return false;
+        JsonObject params = new JsonObject(); params.addProperty("guid", guid);
+        try { browserCommand("Browser.cancelDownload", params); return true; }
+        catch (IOException | RuntimeException notDelivered) { return false; }
     }
 
     private static String truncate(String s, int n) {
