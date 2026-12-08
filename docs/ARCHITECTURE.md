@@ -370,7 +370,7 @@ com.minion
 
 ## 内网效能升级 Phase 2（2026-12-07）
 
-开发文档：`superpowers/plans/2026-12-06-内网效能升级与统一插件平台开发说明.md`；逐项记录：`superpowers/specs/2026-12-07-内网效能升级与统一插件平台-Phase2-record.md`（阶段末写）。W11 的附着模式与内网 OA 系统要在 Win7 + Chrome 109 实机上验收；当前只有本机真实 Chrome 上的离线用例，和不依赖 Chrome 的模拟调试端点用例。
+开发文档：`superpowers/plans/2026-12-06-内网效能升级与统一插件平台开发说明.md`；逐项记录：`superpowers/specs/2026-12-08-内网效能升级与统一插件平台-Phase2-record.md`。W11 的附着模式与内网 OA 系统要在 Win7 + Chrome 109 实机上验收；当前只有本机真实 Chrome 上的离线用例，和不依赖 Chrome 的模拟调试端点用例。
 
 ### W11 浏览器：跨 iframe、CDP 原生输入、附着已有 Chrome
 
@@ -415,7 +415,7 @@ com.minion
 - **询问的串行化**。`askLock` 从对象监视器换成公平的 `ReentrantLock`，用 `lockInterruptibly`：排队中被停止（线程中断）的线程立即按拒绝返回、不再弹卡；带着中断标志进来的线程同样拿不到锁。嵌套等待（冒泡询问套在「排队等锁」的等待里）只由最外层通知监听器。子 Agent 自己安装的等待监听器会把通知接给外层已有的监听器——技能 fork 跑在主会话线程上时，外层是主循环的预算计时，不能被子 Agent 的监听器顶掉。
 - **实测得到的事实**：surefire 的 `-Dtest=a,b,c` 里如果某个值本身以 `-Dtest=` 开头，这一个类会被悄悄跳过而不报错（A/B 脚本因此改成自动剥掉这个前缀，并在每批之后打印本次实际运行的类和项数）；`askInTurn` 里「线程已中断则不弹卡」的显式检查是冗余的——A/B 去掉它没有用例转红，因为可中断的锁本身就拦住了，这行已删掉。
 - **回退**：`agent.child.permissionBubble=false`，恢复「后台问 = 拒」。界面不支持时无需配置，自动退回。
-- 回归：`ConfirmGateBubbleTest`（13，确认门这一层，含排队与中断）、`SubAgentPermissionBubbleTest`（13，子 Agent 这一层，含时限与根预算、取消、技能 fork 的交互作用域）、`GuiConfirmUiBubbleFxTest`（5，真实 JavaFX 控件：来源行、按钮决定回到等待线程、撤卡）。A/B：25 个开关，24 个转红（54 项），1 个揭示冗余代码后删除。代码与离线单测通过，待内网实机验收（Win7 上确认卡的观感与操作）。
+- 回归：`ConfirmGateBubbleTest`（13，确认门这一层，含排队与中断）、`SubAgentPermissionBubbleTest`（13，子 Agent 这一层，含时限与根预算、取消、技能 fork 的交互作用域）、`GuiConfirmUiBubbleFxTest`（5，真实 JavaFX 控件：来源行、按钮决定回到等待线程、撤卡）。A/B：26 个开关，25 个转红（55 项），1 个揭示冗余代码后删除（阶段收口时补上了「角色优先用定义名」这个先前两轮都没编译过的开关，见 Phase 2 记录）。代码与离线单测通过，待内网实机验收（Win7 上确认卡的观感与操作）。
 
 **子 Agent 只读加载技能**
 
