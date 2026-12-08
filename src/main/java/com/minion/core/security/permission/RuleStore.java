@@ -31,14 +31,30 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *
  * <p>线程安全：加载后规则表只读；会话追加走 COW。fail-closed：settings.json 损坏时
  * 该来源按空处理并告警（不中断启动），managedOnly 由策略来源显式声明。
+ *
+ * <p>W14 会话视图：{@link #sessionView()} 返回一份只承载本会话临时规则（{@code Source.SESSION}）的视图，
+ * 查询先看自己、再落到它的上级（项目规则库）。同一项目里各个对话的“本会话允许”、宿主下发的会话规则互不可见，
+ * 落盘的规则仍然是全项目共享的。
  */
 public final class RuleStore {
 
     private final List<PermissionRule> rules = new CopyOnWriteArrayList<PermissionRule>();
     private volatile boolean managedOnly;
     private boolean policyLoaded;
+    /** 会话视图的上级（项目规则库）；项目规则库自己是 null */
+    private volatile RuleStore parent;
 
     public RuleStore() { }
+
+    /** 这份规则库的会话视图：自己的表只放本会话的临时规则，其余查询都落到这里 */
+    public RuleStore sessionView() {
+        RuleStore view = new RuleStore();
+        view.parent = this;
+        return view;
+    }
+
+    /** 上级换了（规则落盘后规则库重建）时跟过去；自己的临时规则留着 */
+    public void follow(RuleStore latest) { parent = latest; }
 
     /** 注册一个分层来源并加载（文件缺失=空来源；损坏=空+告警） */
     public synchronized RuleStore addSource(Path settingsFile, PermissionRule.Source source) {
@@ -119,9 +135,11 @@ public final class RuleStore {
         addRule(new PermissionRule(PermissionRule.Behavior.ASK, toolName, content, PermissionRule.Source.SESSION));
     }
 
-    /** managedOnly（策略声明）时非策略来源全部失效 */
+    /** managedOnly（策略声明）时非策略来源全部失效；会话视图沿用上级的声明——临时规则同样失效 */
     public boolean managedOnly() {
-        return managedOnly && policyLoaded;
+        if (managedOnly && policyLoaded) return true;
+        RuleStore up = parent;
+        return up != null && up.managedOnly();
     }
 
     /** 是否存在命中规则：content 为 null 查整工具规则；路径类规则由 contentRule 检查 */
@@ -132,7 +150,8 @@ public final class RuleStore {
             if (r.content == null && content == null) return true;
             if (content != null && r.content == null) return true;    // 整工具规则覆盖任何内容
         }
-        return false;
+        RuleStore up = parent;
+        return up != null && up.has(toolLower, content, behavior);
     }
 
     /**
@@ -153,7 +172,8 @@ public final class RuleStore {
                 return r;
             }
         }
-        return null;
+        RuleStore up = parent;
+        return up != null ? up.contentRule(toolLower, content, ctx, behavior) : null;
     }
 
     /** managedOnly 时只保留策略来源；否则全部生效 */
@@ -164,13 +184,15 @@ public final class RuleStore {
         return only;
     }
 
-    /** 规则总数（诊断/测试用） */
-    public int size() { return rules.size(); }
+    /** 规则总数（诊断/测试用；会话视图含上级的） */
+    public int size() { return rules.size() + (parent == null ? 0 : parent.size()); }
 
-    /** 有效规则快照（测试与审计用） */
+    /** 有效规则快照（测试与审计用；会话视图里本会话的临时规则在前、项目规则在后） */
     public List<PermissionRule> snapshot() {
         List<PermissionRule> out = new ArrayList<PermissionRule>();
         for (PermissionRule r : effective()) out.add(r);
+        RuleStore up = parent;
+        if (up != null) out.addAll(up.snapshot());
         return out;
     }
 }

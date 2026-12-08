@@ -140,7 +140,7 @@ public class SessionManagerCommandControlsTest {
                 WorkspaceManager.load(currentJar), ModelManager.load(currentJar));
         SessionHandle restored = m.createSession("重启后");
         m.activateSession(restored);
-        assertEquals("项目级选择随 workspace.json 恢复", "auto", m.conversationPermission());
+        assertEquals("新建的对话从项目级选择起步（workspace.json）", "auto", m.conversationPermission());
         assertTrue(m.setConversationPermission("default").contains("已记住"));
         m.shutdown();
 
@@ -150,5 +150,122 @@ public class SessionManagerCommandControlsTest {
         m.activateSession(reset);
         assertEquals("default", m.conversationPermission());
         m.shutdown();
+    }
+
+    /** 高危探针：不带参数，只看这扇门的会话级别放不放行 */
+    private static final com.minion.core.tools.Tool RISKY = new com.minion.core.tools.Tool() {
+        @Override public String name() { return "Write"; }
+        @Override public String description() { return "高危探针"; }
+        @Override public com.google.gson.JsonObject schema() { return new com.google.gson.JsonObject(); }
+        @Override public com.minion.core.tools.ToolResult execute(com.google.gson.JsonObject args) {
+            return com.minion.core.tools.ToolResult.success("ran");
+        }
+        @Override public boolean isHighRisk(com.google.gson.JsonObject args) { return true; }
+    };
+
+    @Test public void aPermissionChoiceOnlyReachesTheConversationWhereItWasMade() throws Exception {
+        try {
+            SessionHandle a = open("permission-isolation", "权限隔离");
+            SessionHandle b = m.createSession("同项目的另一个对话");
+            m.activateSession(b);
+            assertNotNull(b.loop);
+            assertNotSame("每个对话有自己的一扇确认门", a.loop.confirmGate(), b.loop.confirmGate());
+
+            m.activateSession(a);
+            m.dispatchCommand(a, "/full");
+            assertEquals("full", m.conversationPermission());
+            assertTrue("A：完全授权，高危直接放行", a.loop.confirmGate().check(RISKY, new com.google.gson.JsonObject()));
+            assertFalse("B：照常弹确认（替身界面拒绝，所以不放行）",
+                    b.loop.confirmGate().check(RISKY, new com.google.gson.JsonObject()));
+            assertFalse(b.loop.confirmGate().sessionAutoApprove());
+
+            m.activateSession(b);
+            assertEquals("B 还是默认", "default", m.conversationPermission());
+            m.dispatchCommand(b, "/auto");
+            m.activateSession(a);
+            assertEquals("B 的选择不改 A", "full", m.conversationPermission());
+            assertEquals("auto", b.session.conversationPermission);
+
+            m.activateSession(b);
+            m.dispatchCommand(b, "/default");
+            assertTrue("B 改回默认也不影响 A", a.loop.confirmGate().check(RISKY, new com.google.gson.JsonObject()));
+            assertFalse(b.loop.confirmGate().check(RISKY, new com.google.gson.JsonObject()));
+        } finally { m.shutdown(); }
+    }
+
+    @Test public void eachConversationRemembersItsOwnLevelAcrossRestart() throws Exception {
+        SessionHandle a = open("permission-own", "记住自己的级别");
+        SessionHandle b = m.createSession("另一个对话");
+        m.activateSession(a);
+        m.dispatchCommand(a, "/auto");
+        m.activateSession(b);
+        m.dispatchCommand(b, "/default");     // 项目默认值随之改回 default
+        String idA = a.id;
+        m.shutdown();
+
+        m = new Manager(Config.load(currentJar), currentJar,
+                WorkspaceManager.load(currentJar), ModelManager.load(currentJar));
+        SessionHandle restoredA = null, restoredB = null;
+        for (SessionHandle h : m.sessions()) if (h.id.equals(idA)) restoredA = h; else restoredB = h;
+        assertNotNull(restoredA);
+        m.activateSession(restoredA);
+        assertEquals("A 回到它自己的自动审批", "auto", m.conversationPermission());
+        assertTrue(restoredA.loop.confirmGate().sessionAutoApprove());
+        m.activateSession(restoredB);
+        assertEquals("B 还是它自己的默认", "default", m.conversationPermission());
+        assertFalse(restoredB.loop.confirmGate().sessionAutoApprove());
+        m.shutdown();
+    }
+
+    private static String toolResults(SessionHandle h) {
+        StringBuilder out = new StringBuilder();
+        for (com.minion.core.llm.Message message : h.session.messages)
+            if (message.role == com.minion.core.llm.Message.Role.TOOL) out.append(message.content).append('\n');
+        return out.toString();
+    }
+
+    private static int probeCounter;
+
+    /** 在对话 h 里走一回合：模型只调一次 tool，然后收尾 */
+    private void probeTurn(SessionHandle h, String tool, String arguments) throws Exception {
+        com.minion.core.llm.ToolCall call = new com.minion.core.llm.ToolCall();
+        call.id = "probe-" + (++probeCounter);
+        call.name = tool;
+        call.arguments = arguments;
+        FakeLlmClient llm = (FakeLlmClient) h.llm;
+        llm.addTurnWithTools(java.util.Collections.singletonList(call), null);
+        llm.stopKind = "task";
+        llm.addTurn("探针跑完了。" + com.minion.core.agent.AgentLoop.TASK_COMPLETE_MARKER);
+        m.activateSession(h);
+        m.send(h, "帮我优化一下登录流程");
+        h.pool.submit(() -> {}).get(30, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    /** 走真实回合：同项目两个对话，只有 A 切了 /full。模型在两边发同样的高危（但无害）命令、做同样的越界读，
+     *  看工具实际按谁的意思办。高危命令的裁决走循环手里那扇门，越界读走登记表里工具自己带着的那扇——两扇都必须是这个对话的 */
+    @Test public void theToolsOfEachConversationFollowItsOwnLevelEndToEnd() throws Exception {
+        try {
+            SessionHandle a = open("permission-e2e", "权限端到端");
+            SessionHandle b = m.createSession("同项目的另一个对话");
+            Path outside = tmp.newFolder("outside-w14").toPath().resolve("note.txt");
+            java.nio.file.Files.write(outside, "OUTSIDE-OK-7781".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            m.activateSession(a);
+            m.dispatchCommand(a, "/full");
+            // 带重定向，分析器不把它当只读命令；真正执行只会打印 DONE（拒绝的回执里引用的是命令原文，写的是小写的 done）
+            for (SessionHandle h : new SessionHandle[] {a, b}) {
+                probeTurn(h, "Bash", "{\"command\":\"echo done > /dev/null; echo done|tr a-z A-Z\"}");
+                probeTurn(h, "Read", "{\"path\":\"" + outside.toString().replace('\\', '/') + "\"}");
+            }
+
+            assertTrue("A 是完全授权：高危命令真的执行了: " + toolResults(a), toolResults(a).contains("DONE"));
+            assertTrue("A 是完全授权：越界读放行: " + toolResults(a), toolResults(a).contains("OUTSIDE-OK-7781"));
+            assertFalse("B 是默认：高危命令被确认门拦下，没有执行: " + toolResults(b), toolResults(b).contains("DONE"));
+            assertTrue("B 收到的是拒绝: " + toolResults(b), toolResults(b).contains("用户拒绝了该操作"));
+            assertFalse("B 是默认：越界读被拦下: " + toolResults(b), toolResults(b).contains("OUTSIDE-OK-7781"));
+            m.activateSession(a);
+            assertEquals("A 还是完全授权", "full", m.conversationPermission());
+            m.activateSession(b);
+            assertEquals("B 还是默认", "default", m.conversationPermission());
+        } finally { m.shutdown(); }
     }
 }

@@ -469,6 +469,18 @@ com.minion
 - 没有新的配置键，也没有回退键（开发说明未定义）。worktree 检出超时沿用 `agent.worktree.timeoutMs`。
 - 回归：`TeammateRolesTest` 11 项（角色推断、coder 在隔离 worktree 里改文件并以相对路径读回、`git diff` 验证且主目录不动、reviewer 只读、coder 写主目录 / 提交 / 推送 / 联网 / 装包全被拒、office 只写输出目录、非 git 仓库时只读并说明、高危操作冒泡到主界面并带来源 / 被拒 / 无界面时照旧拒绝、worktree 跨消息复用、换模型重建运行时时沿用已有 worktree），`TeamRoleToolsTest` 4 项，`ConfirmGateBubbleTest` 新增 5 项（门上的无人值守标记）。A/B 见 Phase 2 记录。`SessionManager` 里那行界面接线没有离线单测；确认卡在主界面上的观感、真实模型按提示使用 worktree 的情况待内网实机验收。
 
+### W14 代码变更评审、会话级权限隔离、Bash 分析器、自动化任务
+
+**会话级权限隔离（`ConfirmGate.forSession` / `RuleStore.sessionView` / `SessionManager.WorkspaceCtx.gateFor`）**
+
+- 原来一个项目只有一扇 `ConfirmGate`，同项目的所有对话共用它的会话模式（`sessionModeOverride` / `sessionBypass` / 自动审批）、临时允许规则和切入的 worktree：在对话 A 里切 `/auto`、`/full`，对话 B 立刻也不再弹确认（开发说明点名的 W14 验收项）。
+- 现在一扇门分两层。**项目门**（`new ConfirmGate(config, ui)`）持有全项目共享的东西：落盘规则库、工作区根、设置文件、确认界面、询问队列（同一时刻仍然只排一张确认卡）。**会话视图**（`forSession(sessionId)`）只带自己的运行时状态：会话模式、自动审批、临时允许规则、切入的 worktree。`SessionManager` 每个对话取一扇（`WorkspaceCtx.gateFor`，按会话号记住），工具登记表、`AgentLoop`、worktree 入口、内联 shell 检查、`!` 直执用的都是这一扇；子 Agent 沿用主循环那扇。对话删除时一并丢掉。
+- 规则库同样分两层（`RuleStore.sessionView()`）：视图自己的表只放本会话的临时规则（“本会话允许”、宿主 `permissionUpdates`），查询先看自己再落到项目规则库；“允许并写规则”落盘后重建的是项目规则库，全项目（包括之后新建的对话）马上看得到，视图用 `follow` 跟着换上级。`managedOnly` 声明视图沿用上级——策略只认自己时，临时规则同样失效。
+- 对话权限的记忆方式随之变化（**行为变化**）：`/auto` `/full` `/default` 只改当前对话，这个选择记在会话上（`Session.conversationPermission`，随会话落盘；旧快照为 null = 还没有自己的记录，按项目默认值）。workspace.json 里的项目级选择仍然保存，含义变成“之后在本项目新建对话的起点”。反馈文案已改。
+- 单独构造、不建视图的门（无界面模式、团队成员、原有测试）两层合一，行为与以前一致。
+- 没有新的配置键，也没有回退键（开发说明未定义）。
+- 回归：`ConfirmGateSessionIsolationTest` 10 项（并发下会话 A `/full` / `/auto` 不影响 B 弹确认、本会话允许不外泄、宿主会话规则不外泄、落盘规则全项目共享、切入的 worktree 不外泄、确认卡仍一次一张、工作区根共享、视图与会话号），`RuleStoreSessionViewTest` 5 项，`SessionManagerCommandControlsTest` 新增 3 项（同项目两个对话各改各的、重启后各回各的级别、走真实回合的端到端：切了 `/full` 的对话高危命令与越界读放行，默认级别的对话被拦）。A/B 见 Phase 2 记录。主界面权限下拉在不同对话间切换时的显示待内网实机验收。
+
 ## 附：v2.4 复刻新增包（切片 26-40）
 
 ```

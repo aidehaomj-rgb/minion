@@ -49,6 +49,9 @@ public class Session {
     public String cwd;
     /** 会话切入的 worktree（EnterWorktree）；null = 没有切入。随会话落盘，重启后恢复到同一个 worktree */
     public String worktree;
+    /** W14：这个对话自己的对话权限（default / auto / full）。随会话落盘，重启后回到它自己的级别；
+     *  旧快照为 null = 还没有自己的记录，按 workspace.json 里的项目级选择。 */
+    public String conversationPermission;
     public List<Message> messages = new ArrayList<Message>();
     /** 后台线程产生的控制消息入口（Monitor 等），由 AgentLoop 构造时绑定到它的轮边界注入通道；不落盘。
      *  messages 是普通 ArrayList，且后台线程直接 add 会把消息插进 assistant(tool_calls) 与 tool 结果之间（网关 400），

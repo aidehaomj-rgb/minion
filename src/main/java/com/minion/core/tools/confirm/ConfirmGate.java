@@ -29,17 +29,28 @@ import java.nio.file.Paths;
  * <p>规则来源（v2）：企业策略与用户层 settings.json（构造时惰性加载）→
  * 项目/本地层（{@link #setProjectSettings} 由 SessionManager 装配时注入）→
  * V68 旧白名单运行时迁移为用户级 allow。
+ *
+ * <p>W14 会话级权限隔离：一扇门有两层——项目门（{@link ConfirmGate#ConfirmGate(Config, ConfirmUi)}）
+ * 持有全项目共享的东西：落盘规则库、工作区根、设置文件、询问队列、确认界面；
+ * {@link #forSession} 给每个对话一个会话视图，只有它自己的运行时状态：会话模式
+ * （{@code sessionModeOverride} / {@code sessionBypass} / 自动审批）、临时允许规则、切入的 worktree。
+ * 在对话 A 里切 {@code /auto}、{@code /full} 不再波及同一项目的对话 B。
+ * 单独构造、不建视图的门（无界面模式、团队成员、测试）两层合一，行为与以前一致。
  */
 public class ConfirmGate {
 
     private final Config config;
     private final ConfirmUi ui;
+    /** 项目门：会话视图共享它的规则库、工作区根、设置文件和询问队列；null = 这扇门自己就是项目门 */
+    private final ConfirmGate project;
+    /** 会话视图对应的会话号（诊断用）；项目门为 null */
+    private final String sessionId;
     /** 只有真正弹给用户看的询问才通知；自动批准与后台拒绝不暂停墙钟。 */
     public interface UserWaitListener { void waiting(boolean started); }
     public interface UserWaitBody<T> { T run() throws Exception; }
     private static final ThreadLocal<UserWaitListener> USER_WAIT_LISTENER=new ThreadLocal<UserWaitListener>();
 
-    /** ConfirmGate 在整个工作区共享，监听器必须随工具执行线程传递，不能暂停其它会话的预算。 */
+    /** 确认门的规则库在整个工作区共享，监听器必须随工具执行线程传递，不能暂停其它会话的预算。 */
     public static <T> T withUserWaitListener(UserWaitListener listener,UserWaitBody<T> body)throws Exception{
         UserWaitListener previous=USER_WAIT_LISTENER.get();
         USER_WAIT_LISTENER.set(listener);
@@ -51,19 +62,50 @@ public class ConfirmGate {
     private boolean sessionBypass = false;          // legacy 全局放行 + v2 BYPASS 提升
     private volatile boolean sessionAutoApprove = false;   // H2 对话级"自动审批/完全授权"的内存执行态；选择由 WorkspaceManager 持久化
     private volatile PermissionContext.Mode sessionModeOverride; // §12.2 会话级模式覆盖（不写盘、不影响其他会话）
-    private volatile RuleStore ruleStore;           // v2 惰性构建
+    private volatile RuleStore ruleStore;           // v2 惰性构建（项目规则库；项目门自己持有）
+    /** 会话视图的规则库：只放本会话的临时规则，查询落到项目规则库（W14） */
+    private volatile RuleStore sessionRules;
     private volatile Path projectSettings, localSettings;
     private volatile Path workspaceRoot;
 
     public ConfirmGate(Config config, ConfirmUi ui) {
+        this.project = null;
+        this.sessionId = null;
         this.config = config;
         this.ui = ui;
     }
 
+    private ConfirmGate(ConfirmGate project, String sessionId) {
+        this.project = project;
+        this.sessionId = sessionId;
+        this.config = project.config;
+        this.ui = project.ui;
+    }
+
+    /**
+     * W14：这扇门的会话视图。与项目门共享规则库（落盘的规则全项目一致）、工作区根、设置文件、
+     * 确认界面和询问队列（同一时刻仍然只有一张确认卡）；会话模式、自动审批、临时允许规则、
+     * 切入的 worktree 各会话各一份，互不影响。
+     */
+    public ConfirmGate forSession(String sessionId) {
+        return new ConfirmGate(this, sessionId == null ? "" : sessionId.trim());
+    }
+
+    /** 会话视图对应的会话号；项目门为 null */
+    public String sessionId() { return sessionId; }
+
+    /** 这扇门信任的会话 worktree 根（没有切入就是 null）。会话视图各自记各自的（测试与诊断用） */
+    public Path sessionWorktreeRoot() { return sessionWorktreeRoot; }
+
+    /** 项目门；自己就是项目门时返回 this */
+    private ConfirmGate owner() { return project != null ? project : this; }
+
     /** Relative paths in file tools are resolved against the active workspace, never JVM user.dir. */
     public void setWorkspaceRoot(Path root) {
-        this.workspaceRoot = root == null ? null : canonicalOrNormalized(root);
+        owner().workspaceRoot = root == null ? null : canonicalOrNormalized(root);
     }
+
+    private Path workspaceRoot() { return owner().workspaceRoot; }
 
     // ==================== G2：后台子 agent 非交互作用域 ====================
 
@@ -341,7 +383,7 @@ public class ConfirmGate {
         PermissionEngine.Verdict allowed = null, ask = null;
         for (Path target : targets) {
             // acceptEdits / workspace-write 只对“全部目标都在同一个根里”的工具调用生效（与原先对首个目标的判定一致）
-            Path contextRoot = target == null ? workspaceRoot : effectiveWorkspaceRoot(target);
+            Path contextRoot = target == null ? workspaceRoot() : effectiveWorkspaceRoot(target);
             if (contextRoot != null)
                 for (Path candidate : targets)
                     if (candidate != null && !canonicalOrNormalized(candidate).startsWith(contextRoot)) { contextRoot = null; break; }
@@ -381,12 +423,17 @@ public class ConfirmGate {
     /** §4.8：ssh.strictHostKey（默认 true）；false 时 SshExecutor 回退 StrictHostKeyChecking=no */
     public boolean sshTofuEnabled() { return config.sshStrictHostKey(); }
 
-    /** 项目/本地层 settings.json（SessionManager 装配时按 workspace 注入；规则下次构建时生效） */
+    /** 项目/本地层 settings.json（SessionManager 装配时按 workspace 注入；规则下次构建时生效）。全项目共享：写在项目门上 */
     public void setProjectSettings(Path projectSettings, Path localSettings) {
-        this.projectSettings = projectSettings;
-        this.localSettings = localSettings;
-        this.ruleStore = null;   // 失效重建
+        ConfirmGate owner = owner();
+        owner.projectSettings = projectSettings;
+        owner.localSettings = localSettings;
+        owner.ruleStore = null;   // 失效重建
     }
+
+    private Path projectSettingsFile() { return owner().projectSettings; }
+
+    private Path localSettingsFile() { return owner().localSettings; }
 
     /** 返回 true = 放行执行 */
     public boolean check(Tool tool, JsonObject args) {
@@ -421,7 +468,8 @@ public class ConfirmGate {
         }
     }
 
-    /** 等用户回答期间串行化询问：同一时刻只有一个询问在等回答；不与裁决阶段共用 ConfirmGate 自己的监视器 */
+    /** 等用户回答期间串行化询问：同一时刻只有一个询问在等回答；不与裁决阶段共用 ConfirmGate 自己的监视器。
+     *  全项目一把（会话视图用的是项目门的）：不同对话的确认卡照样排队，不会叠在一起 */
     private final java.util.concurrent.locks.ReentrantLock askLock = new java.util.concurrent.locks.ReentrantLock(true);
 
     /** v2：裁决阶段持锁（读会话模式与规则库），询问阶段不持锁。确认卡可能开很久（用户离开了），
@@ -440,13 +488,13 @@ public class ConfirmGate {
     /** 排队问用户（持询问锁）。回合已被停止——线程带着中断标志进来，或排队中被中断——时拿不到锁，
      *  直接按拒绝返回，不再弹卡 */
     private ConfirmUi.Decision askInTurn(PendingAsk pending) {
-        try { askLock.lockInterruptibly(); }
+        try { owner().askLock.lockInterruptibly(); }
         catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return ConfirmUi.Decision.REJECT; }
         try {
             String prompt = "! 高危操作 " + pending.detail;
             ConfirmUi.Decision d = askUserOrBubble(pending.explanation, prompt);
             return d != null ? d : ui.askDetailed(pending.explanation, prompt);
-        } finally { askLock.unlock(); }
+        } finally { owner().askLock.unlock(); }
     }
 
     /** 裁决（持锁调用）：返回 Boolean.TRUE / FALSE（已判定）或 PendingAsk（需要问用户） */
@@ -523,12 +571,12 @@ public class ConfirmGate {
         } catch (Exception bad) {
             rules().sessionAllow(tool.name(), null);
         }
-        Path settingsFile = "local".equals(ex.ruleScope) ? localSettings : projectSettings;
+        Path settingsFile = "local".equals(ex.ruleScope) ? localSettingsFile() : projectSettingsFile();
         if (settingsFile != null) {
             try {
                 com.minion.core.security.permission.RuleWriter.writeAllow(settingsFile, spec);
                 DiagnosticLog.info("permission", "RULE saved " + spec + " → " + settingsFile);
-                ruleStore = null;   // 下次构建重读（新规则经完整管线生效）
+                invalidateRules();   // 下次构建重读（新规则经完整管线生效）
                 return;
             } catch (Exception e) {
                 DiagnosticLog.warn("permission", "规则落盘失败（会话规则仍生效）: " + e.getMessage());
@@ -544,6 +592,7 @@ public class ConfirmGate {
     }
 
     private RuleStore rules() {
+        if (project != null) return sessionRules();
         RuleStore rs = ruleStore;
         if (rs == null) {
             synchronized (this) {
@@ -566,6 +615,25 @@ public class ConfirmGate {
             }
         }
         return rs;
+    }
+
+    /** 会话视图的规则库：自己的表只放本会话的临时规则，其余查询落到项目规则库；项目规则库重建后跟着换上级 */
+    private RuleStore sessionRules() {
+        RuleStore view = sessionRules;
+        if (view == null) {
+            synchronized (this) {
+                if (sessionRules == null) sessionRules = project.rules().sessionView();
+                view = sessionRules;
+            }
+        }
+        view.follow(project.rules());
+        return sessionRules;
+    }
+
+    /** 规则落盘之后让规则库下次重读。会话视图重建的是项目规则库——落盘的规则全项目都看得见；临时规则留着 */
+    private void invalidateRules() {
+        ConfirmGate owner = owner();
+        synchronized (owner) { owner.ruleStore = null; }
     }
 
     /** 工具级内容：Bash / Process / SshExec 的命令全文、Python 的代码或脚本路径。
@@ -595,7 +663,7 @@ public class ConfirmGate {
             raw.addAll(com.minion.core.tools.ApplyPatchTool.targetPaths(text(args,"patch")));
         java.util.List<Path> out=new java.util.ArrayList<Path>();
         java.util.List<Path> roots=TRUSTED_EXECUTION_ROOTS.get();
-        Path base=roots!=null&&!roots.isEmpty()?roots.get(roots.size()-1):workspaceRoot;
+        Path base=roots!=null&&!roots.isEmpty()?roots.get(roots.size()-1):workspaceRoot();
         for(String item:raw){
             if(item==null||item.trim().isEmpty())continue;
             try{
@@ -609,7 +677,7 @@ public class ConfirmGate {
     private Path effectiveWorkspaceRoot(Path target){
         Path trusted=trustedExecutionRoot(target);
         if(unattended())return trusted;
-        return trusted!=null?trusted:workspaceRoot;
+        return trusted!=null?trusted:workspaceRoot();
     }
     private static String text(JsonObject args,String key){
         return args!=null&&args.has(key)&&!args.get(key).isJsonNull()?args.get(key).getAsString():"";

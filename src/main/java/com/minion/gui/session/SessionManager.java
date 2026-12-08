@@ -191,6 +191,12 @@ public class SessionManager {
         /** FX 线程增删，MCP/jobClock/导航线程遍历——CopyOnWriteArrayList 防并发修改 */
         final List<SessionHandle> sessions = new java.util.concurrent.CopyOnWriteArrayList<SessionHandle>();
         final List<String> order = new ArrayList<String>();
+        /** W14：每个对话自己的确认门（项目门的会话视图），按会话号取；会话模式、临时规则互不影响。
+         *  对话权限的初值在 createSession / loadSession 里装进这扇门（那时才知道这个对话自己记住了什么） */
+        private final java.util.concurrent.ConcurrentMap<String, ConfirmGate> sessionGates =
+                new java.util.concurrent.ConcurrentHashMap<String, ConfirmGate>();
+        /** 新对话的初始对话权限（workspace.json 里的项目级选择）；每个对话之后可以各改各的 */
+        String defaultConversationPermission = "default";
 
         WorkspaceCtx(String name, Workspace workspace, SessionStore store,
                      ConfirmGate confirmGate, String skillsDir) {
@@ -200,6 +206,21 @@ public class SessionManager {
             this.confirmGate = confirmGate;
             this.skillsDir = skillsDir;
         }
+
+        ConfirmGate gateFor(String sessionId) {
+            ConfirmGate gate = sessionGates.get(sessionId);
+            if (gate != null) return gate;
+            ConfirmGate fresh = confirmGate.forSession(sessionId);
+            ConfirmGate raced = sessionGates.putIfAbsent(sessionId, fresh);
+            return raced != null ? raced : fresh;
+        }
+
+        void forgetGate(String sessionId) { sessionGates.remove(sessionId); }
+    }
+
+    static boolean isConversationPermission(String value) {
+        return value != null && java.util.Arrays.asList("default", "auto", "full")
+                .contains(value.trim().toLowerCase(java.util.Locale.ROOT));
     }
 
     public SessionManager(ConfirmUi confirmUi, Config config, Path jarDir,
@@ -636,6 +657,10 @@ public class SessionManager {
         // 放回原样——不能从正在跑的会话脚下把目录（或它切入的 worktree）抽走
         final com.minion.core.tools.Workspace shared = ctx.workspace;
         final Path cwdBeforeLoad = shared.cwd(), worktreeBeforeLoad = shared.worktreeRoot();
+        // W14：这个对话自己的确认门。先装上它记住的对话权限（旧快照没记就取项目默认值），再建工具和循环
+        ConfirmGate gate = ctx.gateFor(s.id);
+        applyConversationPermission(gate, isConversationPermission(s.conversationPermission)
+                ? s.conversationPermission : ctx.defaultConversationPermission);
         AgentLoop loop = new AgentLoop(llm, newRegistry(ctx, s),
                 new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
                         tmpDirOf(h.id).toString(), config.emptyOutputPlaceholder(), projSkills)
@@ -643,7 +668,7 @@ public class SessionManager {
                         .setOutputStyleBody(outputStyleBody())           // §10.5 输出样式风格段
                         .setClarifyPolicy(config.intentClarifyPolicy())  // 三批 D1 澄清策略（默认 conservative）
                         .setToolUsageSection(config.instructionsEnabled()),  // D.4 工具总则（replica）
-                ctx.confirmGate, controller, cm, ctx.workspace, s);
+                gate, controller, cm, ctx.workspace, s);
         loop.emptyOutputPlaceholder = config.emptyOutputPlaceholder(); // 工具空输出占位开关注入
         loop.configureQaLedger(config.intentLedgerDedupe()); // 三批 D4 问题台账（默认去重）
         loop.configureIntentGuard(config.intentGuardMode(), config.intentGuardTimeoutMs()); // 路线图 T16 意图守卫（默认 OFF）
@@ -736,6 +761,9 @@ public class SessionManager {
                 new SessionStore(WorkspaceManager.sessionDirFor(jarDir, w.workSpaceName),
                         config.transcriptJsonl() ? jarDir.resolve(".minion").resolve("transcripts").resolve(w.workSpaceName) : null),
                 gate, skillsDir);
+        // W14：项目级的选择是新对话的起点；之后每个对话各记各的（Session.conversationPermission）
+        ctx.defaultConversationPermission = isConversationPermission(w.conversationPermission)
+                ? w.conversationPermission.trim().toLowerCase(java.util.Locale.ROOT) : "default";
         // §13.1 settings.json 分层链（企业→用户→项目→本地→env）附加到共享 Config：
         // GUI 单活动会话模型——链按当前活动工作空间装配（多空间后台任务读通用键时以活动空间为准，
         // 已知且有界；权限规则不受此影响：RuleStore 经 ConfirmGate 逐空间装配）
@@ -790,7 +818,7 @@ public class SessionManager {
                 // ②+③ 权限门（PermissionEngine/ConfirmGate）→ 分析器（BashTool 内置）→ 执行
                 com.google.gson.JsonObject bashArgs = new com.google.gson.JsonObject();
                 bashArgs.addProperty("command", command);
-                if (!ctx.confirmGate.check(skillBash, bashArgs))
+                if (!loop.confirmGate().check(skillBash, bashArgs))   // W14：按这个对话自己的权限级别
                     throw new IllegalStateException("内联 shell 未通过权限确认，已拒绝执行");
                 com.minion.core.tools.ToolResult r = skillBash.execute(bashArgs);
                 if (!r.ok) throw new IllegalStateException("内联 shell 执行失败: "
@@ -857,7 +885,8 @@ public class SessionManager {
     /**
      * 每会话独立 ToolRegistry：AgentLoop 构造时按名注册 TaskTool(this)，若同空间共享
      * 单个 registry，task 工具会永远绑定最后构造的 loop（会话 A 的 task 调用事件流入会话 B）。
-     * 工具对象本身无状态（构造参数 workspace/skillsDir/gate 为空间级共享对象），
+     * 工具对象本身无状态（构造参数 workspace/skillsDir 为空间级共享对象；gate 是这个对话自己的确认门——
+     * W14 起每个对话一扇会话视图，不再全项目共用一扇），
      * 每次 new ToolRegistry 复制注册同样的工具即可；TaskTool 由 AgentLoop 自动注册、绑定本会话。
      * 文件工具（Read/Write/Edit/Glob/Grep/BrowserScreenshot/Bash）携带会话级临时目录
      * （tmpDirOf(sessionId)），工具对象随会话创建、随会话删除。
@@ -872,8 +901,8 @@ public class SessionManager {
                                      com.minion.core.team.TeamTools.RegistrationRole teamRole) {
         ToolRegistry registry = new ToolRegistry();
         String skillsDir = ctx.skillsDir;
-        ConfirmGate gate = ctx.confirmGate;
         String sessionId = session.id;
+        ConfirmGate gate = ctx.gateFor(sessionId);   // W14：这个对话自己的门（项目门的会话视图）
         String tmpDir = tmpDirOf(sessionId).toString();
         CheckpointStore checkpoints = new CheckpointStore(Paths.get(workspace.workDir()),
                 Paths.get(workspace.workDir()).resolve(".minion").resolve("checkpoints").resolve(sessionId));
@@ -934,7 +963,7 @@ public class SessionManager {
             // §3.5 worktree 入口（无 .git 时工具 disabled）；Config 只读视图；StructuredOutput
             {
                 com.minion.core.tools.WorktreeTools worktree =
-                        new com.minion.core.tools.WorktreeTools(workspace, sessionId, ctx.confirmGate,
+                        new com.minion.core.tools.WorktreeTools(workspace, sessionId, gate,
                                 entered -> session.worktree = entered);   // 会话只记自己切入的 worktree
                 registry.register(worktree.new EnterWorktreeTool());
                 registry.register(worktree.new ExitWorktreeTool());
@@ -1119,6 +1148,10 @@ public class SessionManager {
                         .build(sk.skills)));
         configureSafeContext(cm, mc, s);
         SessionController controller = new SessionController();
+        // W14：新对话从项目默认的对话权限起步，之后各记各的
+        s.conversationPermission = ctx.defaultConversationPermission;
+        ConfirmGate gate = ctx.gateFor(s.id);
+        applyConversationPermission(gate, s.conversationPermission);
         AgentLoop loop = new AgentLoop(llm, newRegistry(ctx, s),
                 new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
                         tmpDirOf(s.id).toString(), config.emptyOutputPlaceholder(), projSkills)
@@ -1126,7 +1159,7 @@ public class SessionManager {
                         .setOutputStyleBody(outputStyleBody())           // §10.5 输出样式风格段
                         .setClarifyPolicy(config.intentClarifyPolicy())  // 三批 D1 澄清策略（默认 conservative）
                         .setToolUsageSection(config.instructionsEnabled()),  // D.4 工具总则（replica）
-                ctx.confirmGate, controller, cm, ctx.workspace, s);
+                gate, controller, cm, ctx.workspace, s);
         loop.emptyOutputPlaceholder = config.emptyOutputPlaceholder(); // 工具空输出占位开关注入
         loop.configureQaLedger(config.intentLedgerDedupe()); // 三批 D4 问题台账（默认去重）
         loop.configureIntentGuard(config.intentGuardMode(), config.intentGuardTimeoutMs()); // 路线图 T16 意图守卫（默认 OFF）
@@ -3209,6 +3242,7 @@ public class SessionManager {
         h.pool.shutdownNow();
         h.closeAll(); // 会话删除即释放其 LLM 客户端（当前 + 待回收，okhttp 资源）
         ctx.sessions.remove(h);
+        ctx.forgetGate(h.id);   // W14：这个对话的确认门随对话一起走
         synchronized(ctx.order){if (ctx.order.remove(h.id)) saveSessionOrder(ctx);}
         try {
             ctx.store.delete(h.id);
@@ -3799,25 +3833,31 @@ public class SessionManager {
         return current + " → " + next;
     }
 
-    /** 对话级权限选择（按项目持久化）。作用域是本项目的全部对话：一个项目共用一扇 ConfirmGate，
-     *  主/子Agent 也共用它——选了之后本项目里所有对话都不再弹确认；deny 规则仍拒绝。
+    /** 对话级权限选择。W14 起作用域是**当前这个对话**：它和它的子Agent 共用一扇自己的确认门，
+     *  选了之后别的对话照旧按各自的级别弹确认；deny 规则仍拒绝。这个对话的选择随会话落盘，重启后还是它。
+     *  workspace.json 里的项目级选择仍然保存，留作之后在本项目新建对话的起点。
      *  choice: default=逐次确认 / auto=自动审批 / full=完全授权。返回反馈文案。 */
     public String setConversationPermission(String choice) {
         SessionHandle h = currentSession;
         WorkspaceCtx ctx = h == null ? null : ctxByName.get(h.workspaceName);
         if (ctx == null) return "无活动会话，权限选择未生效";
-        ConfirmGate gate = ctx.confirmGate;
         String normalized = choice == null ? "" : choice.trim().toLowerCase(java.util.Locale.ROOT);
-        if (!java.util.Arrays.asList("default", "auto", "full").contains(normalized))
+        if (!isConversationPermission(normalized))
             return "对话权限：未知选项，未修改";
         if (!workspaces.setConversationPermission(ctx.name, normalized))
             return "对话权限保存失败，未修改；请检查安装目录 workspace.json 是否可写";
+        // W14：只改当前这个对话的门；别的对话各自保持自己的级别
+        ConfirmGate gate = ctx.gateFor(h.id);
         applyConversationPermission(gate, normalized);
+        if (h.session != null) {
+            h.session.conversationPermission = normalized;
+            persistSnapshot(h);
+        }
         if ("auto".equals(normalized))
-            return "对话权限：自动审批——本项目的全部对话（含子Agent）不再弹确认，已记住并在重启后保留（deny 规则仍拒绝）";
+            return "对话权限：自动审批——本对话（含它的子Agent）不再弹确认；本项目之后新建的对话也默认用它。已记住并在重启后保留（deny 规则仍拒绝）";
         if ("full".equals(normalized))
-            return "对话权限：完全授权——本项目的全部对话（含子Agent）高危操作直接放行，已记住并在重启后保留（deny 规则仍拒绝）";
-        return "对话权限：默认——恢复逐次确认，已记住";
+            return "对话权限：完全授权——本对话（含它的子Agent）高危操作直接放行；本项目之后新建的对话也默认用它。已记住并在重启后保留（deny 规则仍拒绝）";
+        return "对话权限：默认——本对话恢复逐次确认；本项目之后新建的对话也默认逐次确认。已记住";
     }
 
     private static void applyConversationPermission(ConfirmGate gate, String choice) {
@@ -3833,12 +3873,12 @@ public class SessionManager {
         }
     }
 
-    /** H2 当前对话权限选择（由 gate 会话态反推，供 GUI 选择器同步显示） */
+    /** H2 当前对话权限选择（由当前对话那扇门的会话态反推，供 GUI 选择器同步显示） */
     public String conversationPermission() {
         SessionHandle h = currentSession;
         WorkspaceCtx ctx = h == null ? null : ctxByName.get(h.workspaceName);
         if (ctx == null) return "default";
-        ConfirmGate gate = ctx.confirmGate;
+        ConfirmGate gate = ctx.gateFor(h.id);
         if (!gate.sessionAutoApprove()) return "default";
         return gate.effectiveMode() == com.minion.core.security.permission.PermissionContext.Mode.BYPASS
                 ? "full" : "auto";
@@ -3966,7 +4006,7 @@ public class SessionManager {
                     new com.minion.core.tools.BashTool(ctx.workspace, null, config);
             com.google.gson.JsonObject args = new com.google.gson.JsonObject();
             args.addProperty("command", command);
-            if (!ctx.confirmGate.check(bash, args)) return "已拒绝（权限确认未通过）";
+            if (!ctx.gateFor(h.id).check(bash, args)) return "已拒绝（权限确认未通过）";
             com.minion.core.tools.ToolResult r = bash.execute(args);
             String output = (r.output == null ? "" : r.output);
             String summary = "[! 直接执行] " + command + "\n" + (output.isEmpty() ? "（无输出）" : output);
