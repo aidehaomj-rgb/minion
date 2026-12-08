@@ -95,6 +95,9 @@ import java.util.stream.Stream;
  * 切换不打断后台运行，EventList 事件缓冲由 UI 重放。
  */
 public class SessionManager {
+    /** W17 拆分：实现搬到了 RuntimeConfigurer，这里只剩转调；状态仍在本类，协作者经 manager 读写 */
+    final RuntimeConfigurer runtimeConfigurer = new RuntimeConfigurer(this);
+
     /** W17 拆分：实现搬到了 SessionLoader，这里只剩转调；状态仍在本类，协作者经 manager 读写 */
     final SessionLoader sessionLoader = new SessionLoader(this);
 
@@ -170,9 +173,9 @@ public class SessionManager {
     /** §10.7 会话 → 后台进程唯一真源（newRegistry 登记；/tasks 与任务面板经此取注册表） */
     final java.util.Map<String, com.minion.core.tools.dev.ProcessTool> processBySession =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.tools.dev.ProcessTool>();
-    private final java.util.Map<SessionHandle,com.minion.core.agent.LocalJobs> localJobs=new java.util.concurrent.ConcurrentHashMap<SessionHandle,com.minion.core.agent.LocalJobs>();
-    private final java.util.Map<String,com.minion.core.agent.LocalJobs> ledgersBySession=new java.util.concurrent.ConcurrentHashMap<String,com.minion.core.agent.LocalJobs>();
-    private final java.util.Map<String,String> localJobErrors=new java.util.concurrent.ConcurrentHashMap<String,String>();
+    final java.util.Map<SessionHandle,com.minion.core.agent.LocalJobs> localJobs=new java.util.concurrent.ConcurrentHashMap<SessionHandle,com.minion.core.agent.LocalJobs>();
+    final java.util.Map<String,com.minion.core.agent.LocalJobs> ledgersBySession=new java.util.concurrent.ConcurrentHashMap<String,com.minion.core.agent.LocalJobs>();
+    final java.util.Map<String,String> localJobErrors=new java.util.concurrent.ConcurrentHashMap<String,String>();
     private final java.util.concurrent.ScheduledExecutorService jobClock=java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"minion-local-jobs");t.setDaemon(true);return t;});
     /** 会话线程/MCP 连接线程/jobClock 线程都会触发 notify*；写少读多，用 COW 防遍历-注册竞态 */
     private final List<Listener> listeners = new java.util.concurrent.CopyOnWriteArrayList<Listener>();
@@ -181,7 +184,7 @@ public class SessionManager {
      *  jobClock 线程（tickJobs）与导航加载线程也会读——用并发容器，遍历不再依赖「仅 FX 线程」假设 */
     final Map<String, WorkspaceCtx> ctxByName = new java.util.concurrent.ConcurrentHashMap<String, WorkspaceCtx>();
     /** One local Team mailbox runner per workspace. */
-    private final Map<String, com.minion.core.team.TeammateRunner> teamRunners =
+    final Map<String, com.minion.core.team.TeammateRunner> teamRunners =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.team.TeammateRunner>();
     /** 技能快照按空间缓存。仅 FX 线程访问：读于 createSession / currentSkills（及构造期
      *  restoreSessions），失效于 updateWorkspace / renameWorkspace / deleteWorkspace 的同步段
@@ -369,26 +372,7 @@ public class SessionManager {
             com.minion.core.context.MemoryConsolidator.dreamAsync(review, config.memoryAutoApproveVerified(),
                     root, sessionId, sessions, config.memoryDreamMinHours());
     }
-    public com.minion.core.agent.LocalJobs jobs(SessionHandle h)throws java.io.IOException {
-        if(h==null||h.deleted)throw new java.io.IOException("会话不存在");
-        WorkspaceCtx ctx=ctxByName.get(h.workspaceName);
-        if(ctx==null||!ctx.sessions.contains(h))throw new java.io.IOException("工作空间或会话不存在");
-        // The legacy ledger is keyed by physical project root + session ID.
-        // Refuse ambiguous copies rather than sharing a rule or running it twice.
-        Path root=Paths.get(ctx.workspace.workDir()).toAbsolutePath().normalize();
-        for(WorkspaceCtx other:ctxByName.values())if(other!=ctx){
-            boolean duplicate=false;
-            for(SessionHandle candidate:other.sessions)if(!candidate.deleted&&h.id.equals(candidate.id)){duplicate=true;break;}
-            if(duplicate){
-                Path path=Paths.get(other.workspace.workDir()).toAbsolutePath().normalize();
-                if(root.equals(path)||(Files.isDirectory(root)&&Files.isDirectory(path)&&Files.isSameFile(root,path)))
-                    throw new IOException("该目录下存在跨项目同 ID 对话，无法安全绑定自动化。请在本项目新建专用对话。");
-            }
-        }
-        com.minion.core.agent.LocalJobs existing=localJobs.get(h);if(existing!=null)return existing;
-        com.minion.core.agent.LocalJobs fresh=ledgerFor(h.id,ctx.workspace);
-        com.minion.core.agent.LocalJobs prior=localJobs.putIfAbsent(h,fresh);localJobErrors.remove(h.id);return prior==null?fresh:prior;
-    }
+    public com.minion.core.agent.LocalJobs jobs(SessionHandle h)throws java.io.IOException { return runtimeConfigurer.jobs(h); }
 
     /** 按会话 ID 共享的同一份计划任务账本。CronTool（Agent 建任务）和上面的调度器（按时触发）必须拿同一个实例：
      *  账本只在构造时读一次文件、之后全在内存里，以前各 new 一个，Agent 建的任务调度器看不见，重启前不会触发，
@@ -400,20 +384,9 @@ public class SessionManager {
         com.minion.core.agent.LocalJobs prior=ledgersBySession.putIfAbsent(sessionId,fresh);
         return prior==null?fresh:prior;
     }
-    private void reportJobError(SessionHandle h,Exception e){
-        String message=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();
-        if(h!=null&&!message.equals(localJobErrors.put(h.id,message)))notifyError("本地计划任务已暂停，请检查配置: "+message);
-    }
-    public void armJobs(SessionHandle h){try{jobs(h);}catch(Exception e){reportJobError(h,e);}}
-    private void tickJobs(){
-        for(WorkspaceCtx ctx:ctxByName.values())for(SessionHandle h:new ArrayList<SessionHandle>(ctx.sessions)){
-            if(h.deleted)continue;
-            if(!localJobs.containsKey(h)&&!Files.isRegularFile(Paths.get(ctx.workspace.workDir(),".minion","reliability",h.id,"jobs.json")))continue;
-            try{com.minion.core.agent.LocalJobs.Job due=jobs(h).tick(System.currentTimeMillis(),h.running,false,com.minion.core.agent.ModelProbe.fingerprint(modelForSession(h)));
-                if(due!=null)sendScheduled(h,due);
-            }catch(Exception e){reportJobError(h,e);}
-        }
-    }
+    void reportJobError(SessionHandle h,Exception e) { runtimeConfigurer.reportJobError(h, e); }
+    public void armJobs(SessionHandle h) { runtimeConfigurer.armJobs(h); }
+    void tickJobs() { runtimeConfigurer.tickJobs(); }
 
     public WorkspaceManager workspaces() { return workspaces; }
     public Path sidebarPreferencesPath(){return jarDir.resolve("sidebar-view.json");}
@@ -508,7 +481,7 @@ public class SessionManager {
         for (Listener l : listeners) l.onSessionTitleChanged(h);
     }
     /** running 回调：会话空闲时顺带回收换模型遗留的旧客户端（防 okhttp 资源滞留） */
-    private void notifyRunningChanged(SessionHandle h, boolean running) {
+    void notifyRunningChanged(SessionHandle h, boolean running) {
         if (!running && h.running) return; // A newer dispatch already started; do not swap its live client.
         if(!running)h.externalJob=null;
         h.completionUnread = !running && "completed".equals(h.session.taskState.status);
@@ -652,13 +625,13 @@ public class SessionManager {
 
     /** §7.2 插件运行时技能快照（loadPlugins 时刷新；null=无插件体系） */
     volatile List<Skill> pluginSkills;
-    private volatile List<com.minion.core.agent.AgentDefinitions.Definition> pluginAgents =
+    volatile List<com.minion.core.agent.AgentDefinitions.Definition> pluginAgents =
             Collections.emptyList();
     /** §7.2 插件命令快照（W6）：<插件>:<命令> 每次分发时读这里，所以重载对所有已打开的会话立即生效 */
     private volatile List<com.minion.core.plugins.PluginLoader.PluginCommand> pluginCommandsSnapshot =
             Collections.emptyList();
     /** §7.2 已批准的插件 hook（W6）：新会话装配时附上，重载时补给已打开的会话 */
-    private volatile List<com.minion.core.hooks.HookSystem.PluginHook> pluginHooks =
+    volatile List<com.minion.core.hooks.HookSystem.PluginHook> pluginHooks =
             Collections.emptyList();
     /** §7.2 已批准的插件脚本工具（W7）：新会话装配时注册，重载时与各会话里的注册对齐（立即生效） */
     volatile List<com.minion.core.plugins.ScriptToolDeclaration> pluginScriptTools = Collections.emptyList();
@@ -670,7 +643,7 @@ public class SessionManager {
     volatile List<String> pluginsAwaitingApproval = Collections.emptyList();
     volatile boolean approvalNoticePending;
     /** 当前插件快照（技能 + 子代理定义，带版本号，W8）：每次重载版本号加一，已打开的会话在下一轮开始前比对后刷新 */
-    private final java.util.concurrent.atomic.AtomicReference<com.minion.core.agent.PluginRuntimeSnapshot> pluginSnapshot =
+    final java.util.concurrent.atomic.AtomicReference<com.minion.core.agent.PluginRuntimeSnapshot> pluginSnapshot =
             new java.util.concurrent.atomic.AtomicReference<>(com.minion.core.agent.PluginRuntimeSnapshot.empty());
 
     /** 当前已启用插件的命令清单（补全弹层用） */
@@ -1344,54 +1317,18 @@ public class SessionManager {
 
     public List<Skill> currentSkills() { return toolAssembler.currentSkills(); }
 
-    public com.minion.core.team.TeammateRunner teamRunner() {
-        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
-        return ctx==null?null:teamRunnerFor(ctx);
-    }
+    public com.minion.core.team.TeammateRunner teamRunner() { return runtimeConfigurer.teamRunner(); }
 
-    com.minion.core.team.TeammateRunner teamRunnerFor(WorkspaceCtx ctx) {
-        return teamRunners.computeIfAbsent(ctx.name,n -> {
-            final String ideKey = ideBridgeKey(Paths.get(ctx.workspace.workDir()));
-            return new com.minion.core.team.TeammateRunner(ctx.workspace.workDir(),config,
-                        () -> models.defaultModel() == null ? null : models.defaultModel().copy(),
-                        mc -> newLlm(mc),
-                        () -> {
-                            SessionHandle h=currentSession();
-                            return h==null||h.loop==null?com.minion.core.agent.AgentRunBudget.unlimited():h.loop.runBudget;
-                        },
-                        // W13：团队成员需要用户决定的操作（比如跑构建）带着「团队成员:…」来源冒泡到主界面
-                        () -> new com.minion.core.bridge.IdeConfirmUi(confirmUi,
-                                () -> com.minion.core.bridge.IdeConfirmUi.channel(ideBridges.get(ideKey))));
-        });
-    }
+    com.minion.core.team.TeammateRunner teamRunnerFor(WorkspaceCtx ctx) { return runtimeConfigurer.teamRunnerFor(ctx); }
 
-    public Path teamsRoot() {
-        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
-        return ctx==null?null:com.minion.core.team.TeamTools.teamsRoot(ctx.workspace.workDir());
-    }
+    public Path teamsRoot() { return runtimeConfigurer.teamsRoot(); }
 
-    public List<String> teamPresetNames() { return com.minion.core.team.TeamPresets.names(); }
-    public List<String> teamRoles(String preset) { return com.minion.core.team.TeamPresets.roles(preset); }
+    public List<String> teamPresetNames() { return runtimeConfigurer.teamPresetNames(); }
+    public List<String> teamRoles(String preset) { return runtimeConfigurer.teamRoles(preset); }
 
-    public String startTeamPreset(String team,String preset) {
-        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
-        if(ctx==null)return "当前没有可用工作区";
-        try {
-            List<String> roles=com.minion.core.team.TeamPresets.roles(preset);
-            new com.minion.core.team.TeamMailbox(com.minion.core.team.TeamTools.teamsRoot(
-                    ctx.workspace.workDir()),team).create(roles);
-            com.minion.core.team.TeammateRunner runner=teamRunnerFor(ctx);
-            for(String role:com.minion.core.team.TeamPresets.workerRoles(preset))runner.start(team,role);
-            return "团队 "+team+" 已启动（"+preset+"）："+String.join("、",roles);
-        }catch(Exception e){return "团队启动失败: "+e.getMessage();}
-    }
+    public String startTeamPreset(String team,String preset) { return runtimeConfigurer.startTeamPreset(team, preset); }
 
-    public String stopTeam(String team) {
-        WorkspaceCtx ctx=ctxByName.get(currentWorkspaceName);
-        if(ctx==null)return "当前没有可用工作区";
-        teamRunnerFor(ctx).stopTeam(team);
-        return "团队 "+team+" 已停止";
-    }
+    public String stopTeam(String team) { return runtimeConfigurer.stopTeam(team); }
 
     /** 新建 LlmClient（模型配置工厂；GUI 弹窗切模型也用它） */
     public LlmClient newLlm(ModelConfig mc) {
@@ -1399,51 +1336,13 @@ public class SessionManager {
                 mc.thinking, mc.reasoningEffort, mc.provider, mc.maxOutputTokens, mc.sessionId);
     }
 
-    /**
-     * Parent-session client with optional, lazy side-query routes. Child/team factories keep
-     * using newLlm directly so an auxiliary role can never recursively create another router.
-     */
-    LlmClient newSessionLlm(ModelConfig mc) {
-        LlmClient primary = newLlm(mc);
-        Map<String, com.minion.core.llm.RoleRoutedLlmClient.RoleFactory> routes =
-                new LinkedHashMap<String, com.minion.core.llm.RoleRoutedLlmClient.RoleFactory>();
-        addModelRoleRoute(routes, com.minion.core.llm.RoleRoutedLlmClient.TITLE, mc);
-        addModelRoleRoute(routes, com.minion.core.llm.RoleRoutedLlmClient.COMPACTION, mc);
-        addModelRoleRoute(routes, com.minion.core.llm.RoleRoutedLlmClient.REVIEW, mc);
-        return routes.isEmpty() ? primary : new com.minion.core.llm.RoleRoutedLlmClient(primary, routes);
-    }
+    LlmClient newSessionLlm(ModelConfig mc) { return runtimeConfigurer.newSessionLlm(mc); }
 
-    private void addModelRoleRoute(
+    void addModelRoleRoute(
             Map<String, com.minion.core.llm.RoleRoutedLlmClient.RoleFactory> routes,
-            String role, ModelConfig primary) {
-        String configured = config.get("model.role." + role, "");
-        if (configured == null || configured.trim().isEmpty()) return;
-        ModelConfig selected = models.get(configured.trim());
-        if (selected == null) for (ModelConfig candidate : models.list())
-            if (candidate.displayName != null && candidate.displayName.equalsIgnoreCase(configured.trim())) {
-                selected = candidate; break;
-            }
-        if (selected == null) {
-            DiagnosticLog.warn("model-role", "role=" + role + " 的模型不存在，回退会话主模型");
-            return;
-        }
-        if (primary != null && selected.displayName.equalsIgnoreCase(primary.displayName)) return;
-        final ModelConfig roleConfig = selected.copy();
-        routes.put(role, new com.minion.core.llm.RoleRoutedLlmClient.RoleFactory() {
-            @Override public LlmClient create() { return newLlm(roleConfig); }
-        });
-    }
+            String role, ModelConfig primary) { runtimeConfigurer.addModelRoleRoute(routes, role, primary); }
 
-    /** Display name for independent code review; null means inherit the parent model. */
-    private String reviewModelDisplay() {
-        String configured = config.get("model.role.review", "");
-        if (configured == null || configured.trim().isEmpty()) return null;
-        ModelConfig selected = models.get(configured.trim());
-        if (selected == null) for (ModelConfig candidate : models.list())
-            if (candidate.displayName != null && candidate.displayName.equalsIgnoreCase(configured.trim()))
-                return candidate.displayName;
-        return selected == null ? null : selected.displayName;
-    }
+    String reviewModelDisplay() { return runtimeConfigurer.reviewModelDisplay(); }
 
     public String rewindListFor(Session s) { return sessionLoader.rewindListFor(s); }
 
@@ -1670,285 +1569,26 @@ public class SessionManager {
         return out.toString();
     }
 
-    /**
-     * §1.3 模型降级切换（仅本会话）：替换 loop/ContextManager 客户端并同步 handle 与 Session
-     * 模型字段；不动 ModelManager.setCurrent（那只影响新会话默认，不得用于降级）。
-     * 返回实际切换的模型名；找不到配置或构造失败返回 null（调用方取链中下一项）。
-     */
-    private String switchFallbackModel(AgentLoop loop, WorkspaceCtx ctx, Session parent, String modelName) {
-        try {
-            ModelConfig mc = models.get(modelName);
-            if (mc == null) return null;
-            LlmClient fresh = newSessionLlm(mc);
-            loop.setLlm(fresh);
-            ContextManager cm = loop.contextManager();
-            if (cm != null) {
-                cm.setLlm(fresh.forRole(com.minion.core.llm.RoleRoutedLlmClient.COMPACTION));
-                cm.update(mc.maxContextTokens, mc.compressThreshold, mc.keepRecentMessages);
-                // 输出余量、自动压缩点、安全窗口与校准都要跟着换成的模型走（update 只换窗口/比例/保留条数），
-                // 否则主 Agent 沿用原模型的压缩线，而此后派发的子 Agent 用的是备用模型的，两边对不上
-                configureSafeContext(cm, mc, parent);
-            }
-            parent.runtimeModelConfig = mc;
-            parent.modelDisplayName = mc.displayName;
-            parent.modelName = mc.modelName;
-            for (SessionHandle h : ctx.sessions)
-                if (h.session == parent) { h.llm = fresh; break; }
-            return mc.modelName;
-        } catch (Exception failed) {
-            return null;
-        }
-    }
+    String switchFallbackModel(AgentLoop loop, WorkspaceCtx ctx, Session parent, String modelName) { return runtimeConfigurer.switchFallbackModel(loop, ctx, parent, modelName); }
 
-    /** §1.1 单价表注册：cost.price.<model>.{input,output,cacheRead,cacheWrite}（元/百万 token）；
-     *  cacheRead/Write 缺省按参考比例（0.1×/1.25× input）；默认模型作为未配置模型的回退价 */
-    private void registerCostPrices(AgentLoop loop, Session parent) {
-        com.minion.core.llm.CostTracker tracker = loop.costTracker();
-        String defaultModel = parent.runtimeModelConfig == null ? parent.modelName
-                : parent.runtimeModelConfig.modelName;
-        tracker.setDefaultModel(defaultModel);
-        java.util.Set<String> keys = config.keysWithPrefix("cost.price.");
-        java.util.Set<String> models = new java.util.LinkedHashSet<String>();
-        for (String k : keys) {
-            // 键形如 cost.price.<模型名>.input；模型名本身可以带点（qwen3.5-plus、gpt-4.1），以前按 4 段切分就把它们丢了
-            String rest = k.substring("cost.price.".length());
-            int dot = rest.lastIndexOf('.');
-            if (dot > 0) models.add(rest.substring(0, dot));
-        }
-        for (String model : models) {
-            tracker.setPrice(model, new com.minion.core.llm.CostTracker.Price(
-                    doubleOrNull(config.get("cost.price." + model + ".input", null)),
-                    doubleOrNull(config.get("cost.price." + model + ".output", null)),
-                    doubleOrNull(config.get("cost.price." + model + ".cacheRead", null)),
-                    doubleOrNull(config.get("cost.price." + model + ".cacheWrite", null))));
-        }
-    }
+    void registerCostPrices(AgentLoop loop, Session parent) { runtimeConfigurer.registerCostPrices(loop, parent); }
 
-    private static Double doubleOrNull(String v) {
-        if (v == null || v.trim().isEmpty()) return null;
-        try { return Double.parseDouble(v.trim()); } catch (NumberFormatException e) { return null; }
-    }
+    static Double doubleOrNull(String v) { return RuntimeConfigurer.doubleOrNull(v); }
 
-    /**
-     * 让会话跟着插件快照走（W8）：AgentLoop 每轮开始前比对 {@link #pluginSnapshot} 的版本号，变了就调这里，
-     * 把这个会话的技能与子代理定义换成当前快照——启用 / 停用插件对已打开的会话下一轮生效，不用新建会话。
-     * 在该会话的线程上、本轮开始前调用。
-     */
-    void followPluginSnapshot(final java.util.function.Supplier<String> workspaceName, final AgentLoop loop) {
-        loop.setPluginSnapshotSource(new AgentLoop.PluginSnapshotSource() {
-            @Override public com.minion.core.agent.PluginRuntimeSnapshot current() { return pluginSnapshot.get(); }
+    void followPluginSnapshot(final java.util.function.Supplier<String> workspaceName, final AgentLoop loop) { runtimeConfigurer.followPluginSnapshot(workspaceName, loop); }
 
-            @Override public void refresh() {
-                String name = workspaceName.get();
-                WorkspaceCtx ctx = ctxByName.get(name);
-                if (ctx == null) return;
-                // 不走空间级缓存（那是给界面线程用的）：这里在会话线程上直接按当前插件技能重装一遍
-                SkillSet.Result sk = SkillSet.withExtra(skillSet.resolve(projectSkillsDirOf(name)), pluginSkills);
-                loop.setAllSkills(sk.skills);
-                applySkillEnhancements(loop, ctx);
-                loop.setPluginAgentDefinitions(pluginAgents);
-            }
-        });
-    }
+    void configureAgentRuntime(AgentLoop loop,WorkspaceCtx ctx,Session parent) { runtimeConfigurer.configureAgentRuntime(loop, ctx, parent); }
 
-    void configureAgentRuntime(AgentLoop loop,WorkspaceCtx ctx,Session parent) {
-        loop.setPluginAgentDefinitions(pluginAgents);
-        loop.setChildRoundLimit(config.childRoundLimit());
-        loop.setChildMaxEmptyRounds(config.childMaxEmptyRounds());
-        loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
-        loop.setLlmRecallEnabled(config.memoryLlmRecallEnabled());   // W16：召回精排（默认关）
-        // §13.1 分层链随活动空间装配（configureAgentRuntime 在会话创建/恢复时执行）
-        config.attachSettingsChain(ctx.settingsChain);
-        // §10.9 持续信任：Hook 附加 workspace 持久信任库并尝试跨会话恢复（全部指纹匹配才免提示启用）
-        com.minion.core.security.TrustGate gate = trustGateOf(ctx);
-        loop.ccHookSystem().attachTrustStore(gate == null ? null : gate.store());
-        if (gate != null) {
-            try { loop.ccHookSystem().tryResumeFromTrust(); }
-            catch (Exception e) { com.minion.core.diagnostics.DiagnosticLog.warn("trust",
-                    "Hook 信任恢复失败（保持禁用）: " + e.getMessage()); }
-        }
-        loop.ccHookSystem().attachPluginHooks(pluginHooks);   // §7.2/W6：已批准的插件 hook（信任复核在装载时做过）
-        // §1.2 retry.profile（legacy 默认；cc 复刻参数）+ §1.3 模型降级链（默认空=完全保持现状）
-        loop.retryPolicy = com.minion.core.agent.RetryPolicy.fromProfile(config);
-        loop.setModelFallback(config.get("model.fallbackChain", ""),
-                next -> switchFallbackModel(loop, ctx, parent, next));
-        // §1.4 长度升档/续写上限 + §1.5 token 预算（默认值=V68 现状）
-        loop.llmAutoContinue = config.llmAutoContinueEnabled();
-        loop.llmEscalatedMaxTokens = config.llmEscalatedMaxTokens();
-        loop.llmMaxContinueRecovery = config.llmMaxContinueRecovery();
-        loop.budgetEnabled = config.budgetEnabled();
-        loop.toolsParallelMetadataDriven = config.toolsParallelMetadataDriven();
-        loop.coordinatorMode = config.agentCoordinatorMode();   // §8.2 协调器分工段（默认 false）
-        loop.childConcurrency = config.childConcurrency();   // J 批协调队列并行度（agent.childConcurrency，出厂 2）
-        loop.childWorktreeSelfTest = config.childWorktreeSelfTest();   // 代码子任务在自己的 worktree 里可编译 / 测试自测（默认开）
-        // ===== 2026-12-03（2.4.20）=====
-        // 侧路（压缩摘要 / 标题 / 召回）遇限流：与主请求同一套退避，在预算内等；预算用尽才放弃且不计入熔断
-        com.minion.core.llm.SideQuery.configureRateLimitRetry(loop.retryPolicy, config.sidequeryRateLimitBudgetMs());
-        ContextManager cmReset = loop.contextManager();
-        if (cmReset != null) cmReset.setAutoCompressResetAfterTurns(config.autocompactResetAfterTurns());   // 熔断后连续 N 次成功自动复位
-        loop.childMaxTokensPerRun = config.childMaxTokensPerRun();   // 单个子任务的 token 上限（0 = 不限制）
-        loop.admissionEnabled = config.agentAdmissionEnabled();       // 按端点共用限流准入
-        loop.childReadLockWaitMs = config.childReadLockWaitMs();     // 子 Agent 只读工具等读锁的上限
-        loop.childPermissionBubble = config.childPermissionBubble(); // 子 Agent 的高危确认冒泡到主界面确认卡
-        loop.childTranscriptSnapshotEvery = config.childTranscriptSnapshotEvery();   // 子 Agent 转录快照节奏
-        loop.runBudget = com.minion.core.agent.AgentRunBudget.of(
-                config.runBudgetMaxTokens(), config.runBudgetMaxWallMillis(), config.runBudgetMaxRequests(),
-                config.runBudgetMaxChildren(), config.runBudgetMaxManualRetries());
-        com.minion.core.agent.ChildTaskIsolation.setWorktreeTimeoutMs(config.worktreeTimeoutMs());   // worktree add 超时
-        com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());             // 检查点条数上限
-        loop.sessionMemoryCompactEnabled = config.compactSessionMemoryEnabled();   // §5.7
-        loop.toolSummaryEnabled = config.toolSummaryEnabled();   // §5.8
-        // §5.1/5.2/5.3 上下文体系（默认值=V68 现状；microcompact 默认关、公式制默认关、恢复默认开）
-        loop.microcompactEnabled = config.microcompactEnabled();
-        loop.microcompactIdleMinutes = config.microcompactIdleMinutes();
-        loop.compactRestoreEnabled = config.compactRestoreEnabled();
-        ContextManager cmFormula = loop.contextManager();
-        if (cmFormula != null) {
-            cmFormula.setAutocompactFormula(config.autocompactFormula());
-            // §5.6 工具结果预算（默认 false；请求副本折叠旧超限结果，会话原文不动）
-            cmFormula.setToolResultBudget(config.toolResultsBudgetEnabled(), config.toolResultsBudgetChars());
-            // 2026-12-07 内网模型提速：发出去的历史不再被原地改写（context.preservePrefixCache，默认开）
-            cmFormula.setPreservePrefixCache(config.preservePrefixCache());
-        }
-        // tools 数组稳定：关掉按任务关键词裁剪重型工具 schema（tools.schemaRouter.enabled，默认关）
-        loop.setSchemaRouterEnabled(config.toolsSchemaRouterEnabled());
-        // §6.1 MINION.md 自动发现（默认关；projectMd 原行为不变）+ 附录 D.2 replica 布局
-        // （setReplicaLayout 在 SystemPromptBuilder 构造处接线，见 AgentLoop 构造调用）
-        if (config.instructionsEnabled())
-            loop.setInstructionLoader(new com.minion.core.context.InstructionLoader(
-                    Paths.get(loop.workspace().workDir()), jarDir, true));
-        // §1.1 成本统计/缓存检测开关 + 单价表注册（cost.price.<model>.{input,output,cacheRead,cacheWrite}）
-        loop.costTrackingEnabled = config.costTrackingEnabled();
-        loop.cacheBreakDetectEnabled = config.cacheBreakDetectEnabled();
-        registerCostPrices(loop, parent);
-        loop.setToolProfileSupplier(()->{
-            try {
-                ModelConfig current=parent.runtimeModelConfig==null?modelForSession(parent):parent.runtimeModelConfig;
-                String fingerprint=com.minion.core.agent.ModelProbe.fingerprint(current.copy());
-                Path root=Paths.get(loop.workspace().workDir()).resolve(".minion/model-capabilities");
-                if(!com.minion.core.tools.PathsGuard.inside(loop.workspace().workDir(),root))return null;
-                return new com.minion.core.llm.ModelCapabilityStore(root).load(fingerprint);
-            }catch(Exception unavailable){return null;}
-        });
-        // 视觉拒绝自愈：上游 400 拒图（如 1210）时把 VISION=UNSUPPORTED 写入能力存储，
-        // 本会话立即剥图重试，重启/新会话由注入前检查直接跳过图片
-        loop.setVisionRejectionSink(mark -> {
-            if (mark == null || !mark) return;
-            try {
-                ModelConfig current=parent.runtimeModelConfig==null?modelForSession(parent):parent.runtimeModelConfig;
-                String fingerprint=com.minion.core.agent.ModelProbe.fingerprint(current.copy());
-                Path root=Paths.get(loop.workspace().workDir()).resolve(".minion/model-capabilities");
-                if(!com.minion.core.tools.PathsGuard.inside(loop.workspace().workDir(),root))return;
-                com.minion.core.llm.ModelCapabilityStore store=new com.minion.core.llm.ModelCapabilityStore(root);
-                com.minion.core.llm.ModelCapabilityProfile profile=store.load(fingerprint);
-                store.save(profile.withCapability(
-                        com.minion.core.llm.ModelCapabilityProfile.Capability.VISION,
-                        com.minion.core.llm.ModelCapabilityProfile.State.UNSUPPORTED));
-            }catch(Exception unavailable){/* 能力存储写失败不影响当前会话的运行期抑制 */}
-        });
-        loop.setChildModelTierResolver(this::modelDisplayForTier);
-        loop.setIndependentReviewModelSupplier(this::reviewModelDisplay);
-        loop.setChildExploreDefaultTierSupplier(()->config.get("agent.child.exploreDefaultTier","inherit"));
-        loop.setRootedRuntimeFactory((name,id,executionRoot) -> {
-            ModelConfig mc=name==null||name.trim().isEmpty()
-                    ? (parent.runtimeModelConfig==null?modelForSession(parent):parent.runtimeModelConfig.copy())
-                    : models.get(name); // Explicit child model must resolve to a user-configured display name.
-            if(mc==null) throw new IllegalArgumentException("指定模型不存在: "+name);
-            Workspace isolated=new Workspace(executionRoot==null?ctx.workspace.workDir():executionRoot);
-            List<String> roots=new ArrayList<String>(ctx.workspace.extraAllowedDirs());
-            roots.add(tmpDirOf(parent.id).toString());
-            roots.add(tmpDirOf(parent.id+"-agent-"+id).toString());
-            roots.add(ctx.skillsDir);
-            isolated.setExtraAllowedDirs(roots);
-            // 主会话切在 worktree 里时，不带隔离目录的子 Agent 沿用同一个作用域：当前目录、cd 范围、写入范围都跟主会话一致
-            if(executionRoot==null){
-                if(loop.workspace().inWorktree())isolated.enterWorktree(loop.workspace().worktreeRoot());
-                isolated.restore(loop.workspace().cwd().toString());
-            }
-            Session child=Session.create(isolated.workDir(),mc.modelName);
-            child.id=parent.id+"-agent-"+id; child.modelDisplayName=mc.displayName;
-            LlmClient client=newLlm(mc);
-            try {
-                int safe=safeContextLimit(mc,child);
-                TaskState.Child prior=parent.taskState.child(id);
-                if(prior!=null&&mc.displayName.equals(prior.model)&&prior.maxContextTokens>=8192) safe=Math.min(safe,prior.maxContextTokens);
-                ToolRegistry tools=newRegistry(ctx,child,isolated,
-                        com.minion.core.team.TeamTools.RegistrationRole.NONE);
-                tools.register(new com.minion.core.tools.TodoWriteTool(child.todos));
-                AgentRuntime runtime=new AgentRuntime(client,mc.displayName,safe,mc.compressThreshold,mc.maxOutputTokens,mc.stableContextTokens,tools,isolated,true);
-                runtime.onClose(() -> releaseChildRuntime(child.id));
-                return runtime;
-            } catch(RuntimeException e) { releaseChildRuntime(child.id); client.close(); throw e; }
-        });
-    }
+    void releaseChildRuntime(String childSessionId) { runtimeConfigurer.releaseChildRuntime(childSessionId); }
 
-    /** Release only this child's live registries; durable transcripts and job receipts stay on disk. */
-    private void releaseChildRuntime(String childSessionId) {
-        com.minion.core.tools.dev.ProcessTool process = processBySession.remove(childSessionId);
-        if (process != null) process.shutdown();
-        ledgersBySession.remove(childSessionId);
-        deleteRecursively(tmpDirOf(childSessionId));
-    }
+    String modelDisplayForTier(String tier) { return runtimeConfigurer.modelDisplayForTier(tier); }
 
-    private String modelDisplayForTier(String tier) {
-        String configured=config.get("model.tier."+tier,"");
-        if(configured==null||configured.trim().isEmpty())return null;
-        ModelConfig exact=models.get(configured.trim());
-        if(exact==null)for(ModelConfig candidate:models.list())
-            if(candidate.displayName!=null&&candidate.displayName.equalsIgnoreCase(configured.trim())){exact=candidate;break;}
-        if(exact!=null)return exact.displayName;
-        ModelConfig unique=null;
-        for(ModelConfig candidate:models.list())if(candidate.modelName!=null&&candidate.modelName.equalsIgnoreCase(configured.trim())) {
-            if(unique!=null)return null;
-            unique=candidate;
-        }
-        return unique==null?null:unique.displayName;
-    }
+    public void configureAgentDefaults(SessionHandle h,String model,String mode,String tools) { runtimeConfigurer.configureAgentDefaults(h, model, mode, tools); }
 
-    public void configureAgentDefaults(SessionHandle h,String model,String mode,String tools) {
-        if(h==null||h.deleted) throw new IllegalArgumentException("会话不存在");
-        if(!ensureLoaded(h)) throw new IllegalStateException("会话加载失败");
-        if(model!=null&&!model.trim().isEmpty()) throw new IllegalArgumentException("子Agent模型已锁定为主会话模型，不能单独配置");
-        if(!"worker".equals(mode)&&!"explore".equals(mode)) throw new IllegalArgumentException("模式只支持worker/explore");
-        h.session.subAgentModelName=null; h.session.subAgentMode=mode; h.session.subAgentTools=tools==null?"":tools.trim();
-        if(!h.running) persist(h);
-    }
+    public void configureContext(SessionHandle h,String profile,int safeWindow) { runtimeConfigurer.configureContext(h, profile, safeWindow); }
+    public void resetObservedContext(SessionHandle h) { runtimeConfigurer.resetObservedContext(h); }
 
-    public void configureContext(SessionHandle h,String profile,int safeWindow) {
-        if(h==null||h.deleted) throw new IllegalArgumentException("会话不存在");
-        if(!ensureLoaded(h)) throw new IllegalStateException("会话加载失败");
-        int configured=modelForSession(h).maxContextTokens;
-        if(safeWindow!=0&&(safeWindow<8192||safeWindow>configured)) throw new IllegalArgumentException("安全窗口需为8192到模型配置上限之间；0表示自动");
-        if(!"compact".equals(profile)&&!"balanced".equals(profile)) throw new IllegalArgumentException("profile支持balanced/compact");
-        h.session.contextProfile=profile; h.session.preferredContextLimit=safeWindow;
-        ContextManager cm=h.loop.contextManager();
-        if(cm!=null) { cm.setRequestProfile(profile); configureSafeContext(cm,modelForSession(h),h.session); }
-        if(!h.running) persist(h);
-    }
-    public void resetObservedContext(SessionHandle h) {
-        if(h==null||h.deleted||h.running) throw new IllegalArgumentException("请等待会话空闲后重置；请先确认服务端窗口已调整");
-        if(!ensureLoaded(h)) throw new IllegalStateException("会话加载失败");
-        h.session.observedContextLimit=0;
-        configureSafeContext(h.loop.contextManager(),modelForSession(h),h.session); persist(h);
-    }
-
-    /** Restore a single child without re-issuing the user's root task or draining queued work. */
-    public String controlSubAgent(SessionHandle h,String id,String action) {
-        if(h==null||h.deleted) return "会话不存在";
-        if(!ensureLoaded(h)) return "会话加载失败";
-        if("stop".equals(action)) return h.loop.stopSubAgent(id)?"已请求停止子Agent，保留断点":"子Agent不在运行";
-        if(!"resume".equals(action)&&!"retry".equals(action)) return "支持stop/resume/retry";
-        if(h.running) return "恢复/重试前请先停止主任务并等待结束，避免重复执行";
-        TaskState.Child child=h.session.taskState.child(id);
-        if(child==null||!java.util.Objects.equals(child.taskId,h.session.taskState.id)) return "未找到当前任务的子Agent";
-        if (!anyRunning(ctxByName.get(h.workspaceName))) h.loop.restoreWorktreeScope();   // 与 send 相同：先回到本会话自己的 worktree 作用域
-        final long generation=h.beginDispatch(); promoteSession(h); notifyRunningChanged(h,true);
-        h.pool.submit(() -> {
-            try { h.controller.onSystem(h.loop.resumeSubAgent(id,"retry".equals(action))); }
-            finally { if(h.finishDispatch(generation)) notifyRunningChanged(h,false); }
-        });
-        return "已安排单个子Agent"+("retry".equals(action)?"重试（新一轮，旧记录归档）":"从记录恢复（先核对文件，仅补缺项）");
-    }
+    public String controlSubAgent(SessionHandle h,String id,String action) { return runtimeConfigurer.controlSubAgent(h, id, action); }
 
     public boolean cancelQueued(SessionHandle h,int index) {
         if(!ensureLoaded(h)) return false;
@@ -2021,162 +1661,25 @@ public class SessionManager {
         return h == null ? models.defaultModel() : modelForSession(h.session);
     }
 
-    ModelConfig modelForSession(Session session) {
-        ModelConfig chosen = session.modelDisplayName == null
-                ? null : models.get(session.modelDisplayName);
-        if (chosen != null) return chosen;
-        // 旧版会话只保存服务端modelName；只有唯一匹配才迁移，避免同名不同接口误选。
-        if (session.modelDisplayName == null || session.modelDisplayName.trim().isEmpty()) {
-            ModelConfig unique = null;
-            for (ModelConfig candidate : models.list()) {
-                if (session.modelName != null && session.modelName.equals(candidate.modelName)) {
-                    if (unique != null) return models.current();
-                    unique = candidate;
-                }
-            }
-            if (unique != null) return unique;
-            return models.current(); // 无法识别的旧会话保留旧版全局回退规则。
-        }
-        return models.defaultModel();
-    }
+    ModelConfig modelForSession(Session session) { return runtimeConfigurer.modelForSession(session); }
 
-    /** 只切换指定会话；不修改全局默认模型。 */
-    public boolean selectModelForSession(SessionHandle h, String name) {
-        ModelConfig mc = models.get(name);
-        WorkspaceCtx ctx = h == null ? null : ctxByName.get(h.workspaceName);
-        if (mc == null || ctx == null || h.deleted || !ctx.sessions.contains(h)) return false;
-        if (!ensureLoaded(h)) return false;
-        synchronized (h) {
-            if (name.equals(h.session.modelDisplayName)) return true;
-            if (h.running) {
-                h.controller.onWarning("当前任务或子Agent仍在运行；为保证模型一致，请结束任务后再切换主模型");
-                return false;
-            }
-            replaceSessionModel(h, mc);
-            persist(h);
-        }
-        return true;
-    }
+    public boolean selectModelForSession(SessionHandle h, String name) { return runtimeConfigurer.selectModelForSession(h, name); }
 
-    /** 可用模型的显示名（/model 清单用） */
-    private List<String> modelNames() {
-        List<String> names = new ArrayList<String>();
-        for (ModelConfig mc : models.list()) names.add(mc.displayName);
-        return names;
-    }
+    List<String> modelNames() { return runtimeConfigurer.modelNames(); }
 
-    /** /model <名> 的反馈版：只切换当前会话，不动全局默认。先按显示名匹配（不分大小写，须唯一），再按服务端模型名
-     *  匹配（同样须唯一）——同名不同接口不猜。任务运行中直接说明原因；其余被拒的情况由 {@link #selectModelForSession} 兜底。 */
-    public String modelSwitchFeedback(SessionHandle h, String name) {
-        String query = name == null ? "" : name.trim();
-        if (query.isEmpty()) return "用法：/model <模型名>。可用：" + String.join("、", modelNames());
-        ModelConfig target = models.get(query);
-        if (target == null) {
-            List<ModelConfig> byDisplayName = new ArrayList<ModelConfig>(), byModelName = new ArrayList<ModelConfig>();
-            for (ModelConfig candidate : models.list()) {
-                if (candidate.displayName != null && candidate.displayName.equalsIgnoreCase(query)) byDisplayName.add(candidate);
-                else if (candidate.modelName != null && candidate.modelName.equalsIgnoreCase(query)) byModelName.add(candidate);
-            }
-            if (byDisplayName.size() == 1) target = byDisplayName.get(0);
-            else if (byDisplayName.size() > 1)
-                return "有 " + byDisplayName.size() + " 个模型的显示名都是「" + query + "」（只差大小写），无法确定切到哪个";
-            else if (byModelName.size() > 1) {
-                List<String> twins = new ArrayList<String>();
-                for (ModelConfig twin : byModelName) twins.add(twin.displayName);
-                return "有 " + byModelName.size() + " 个模型的服务端名称都是「" + query + "」：" + String.join("、", twins)
-                        + "；请改用显示名，如 /model " + twins.get(0);
-            } else if (byModelName.size() == 1) target = byModelName.get(0);
-        }
-        if (target == null)
-            return "没有叫「" + query + "」的模型。可用：" + String.join("、", modelNames()) + "（新增或修改请到设置里）";
-        if (h == null || h.deleted) return "没有活动会话，模型未切换";
-        if (target.displayName.equals(h.session.modelDisplayName)) return "当前已经是：" + target.displayName;
-        if (h.running) return "未切换：当前任务或子 Agent 仍在运行，请结束任务后再切换主模型";
-        return selectModelForSession(h, target.displayName)
-                ? "已切换为：" + target.displayName + "（只影响本会话，全局默认不变）"
-                : "未切换：当前会话不可用，或任务刚开始运行";
-    }
+    public String modelSwitchFeedback(SessionHandle h, String name) { return runtimeConfigurer.modelSwitchFeedback(h, name); }
 
-    private void replaceSessionModel(SessionHandle h, ModelConfig mc) {
-        LlmClient fresh = newSessionLlm(mc);
-        // 手动安全窗口属于旧模型；切换到另一个模型时不能把旧60K窗口带过去。
-        // 修改同一模型设置时仍保留本会话的手动窗口。
-        if (!java.util.Objects.equals(h.session.modelDisplayName, mc.displayName)
-                || !java.util.Objects.equals(h.session.modelName, mc.modelName))
-            h.session.preferredContextLimit = 0;
-        LlmClient old = h.llm;
-        h.llm = fresh;
-        h.retireLlm(old);
-        h.loop.setLlm(fresh);
-        ContextManager cm = h.loop.contextManager();
-        if (cm != null) {
-            cm.setLlm(fresh.forRole(com.minion.core.llm.RoleRoutedLlmClient.COMPACTION));
-            cm.update(mc.maxContextTokens, mc.compressThreshold, mc.keepRecentMessages);
-            h.session.observedContextLimit = 0;
-            configureSafeContext(cm, mc, h.session);
-        }
-        Tool contextTool = h.loop.registry().get("Context");
-        if (contextTool instanceof ContextTool)
-            ((ContextTool) contextTool).setMaxTokens(cm == null ? mc.maxContextTokens : cm.maxTokens());
-        h.session.modelName = mc.modelName;
-        h.session.modelDisplayName = mc.displayName;
-        h.session.runtimeModelConfig = mc.copy();
-        h.pendingModelRefresh = false;
-    }
+    void replaceSessionModel(SessionHandle h, ModelConfig mc) { runtimeConfigurer.replaceSessionModel(h, mc); }
 
-    /**
-     * 旧版针对用户内网Qwen3.8空响应现象的经验保护，不代表模型官方窗口。
-     * 对旧版非Flash型号的自动模式先按60k运行；Flash部署可按模型配置使用更大窗口。
-     * 若服务端实际窗口更小，
-     * AgentLoop 只从明确的 HTTP 上下文超限学习，并把结果保存在 session.observedContextLimit。
-     */
-    void configureSafeContext(ContextManager cm, ModelConfig mc, Session session) {
-        cm.setOutputReserveTokens(mc.maxOutputTokens);
-        cm.setStableContextTokens(mc.stableContextTokens);
-        cm.setInitialSafeMax(safeContextLimit(mc, session));
-        cm.enableCalibration(com.minion.core.context.TokenCalibrationStore.key(mc.provider, mc.url, mc.modelName),
-                tokenCalibrationStore());
-    }
+    void configureSafeContext(ContextManager cm, ModelConfig mc, Session session) { runtimeConfigurer.configureSafeContext(cm, mc, session); }
 
-    private com.minion.core.context.TokenCalibrationStore tokenCalibrationStore;
+    com.minion.core.context.TokenCalibrationStore tokenCalibrationStore;
 
-    private com.minion.core.context.TokenCalibrationStore tokenCalibrationStore() {
-        if (tokenCalibrationStore == null) {
-            tokenCalibrationStore = new com.minion.core.context.TokenCalibrationStore(
-                    jarDir.resolve(".session").resolve("token-calibration.json"));
-        }
-        return tokenCalibrationStore;
-    }
+    com.minion.core.context.TokenCalibrationStore tokenCalibrationStore() { return runtimeConfigurer.tokenCalibrationStore(); }
 
-    static int safeContextLimit(ModelConfig mc, Session session) {
-        int safe = mc.maxContextTokens;
-        // 以实际模型名判断；用户沿用旧“千问3.8”标识配置DeepSeek时也不能误套60K。
-        String id = (mc.modelName != null && !mc.modelName.trim().isEmpty() ? mc.modelName
-                : mc.displayName == null ? "" : mc.displayName).toLowerCase(java.util.Locale.ROOT);
-        if ((session==null||session.preferredContextLimit==0)&&!id.contains("flash")
-                &&(id.contains("qwen3.8") || id.contains("qwen-3.8")
-                || id.contains("qwen_3.8") || id.contains("千问3.8"))) {
-            safe = Math.min(safe, 60000);
-        }
-        if(session!=null&&session.preferredContextLimit>0) safe=Math.min(safe,session.preferredContextLimit);
-        if (session != null && session.observedContextLimit > 0)
-            safe = Math.min(safe, session.observedContextLimit);
-        return safe;
-    }
+    static int safeContextLimit(ModelConfig mc, Session session) { return RuntimeConfigurer.safeContextLimit(mc, session); }
 
-    /** 配置修改后按各会话自己的选择刷新客户端；修改新会话默认值不调用本方法。 */
-    public void applyModelChanged() {
-        for (WorkspaceCtx ctx : ctxByName.values()) {
-            for (SessionHandle h : ctx.sessions) {
-                if (!h.isLoaded()) continue; // 未打开会话在首次加载时直接使用最新配置。
-                synchronized (h) {
-                    if (h.running) { h.pendingModelRefresh = true; continue; }
-                    replaceSessionModel(h, modelForSession(h));
-                    persist(h);
-                }
-            }
-        }
-    }
+    public void applyModelChanged() { runtimeConfigurer.applyModelChanged(); }
 
     public List<SessionHandle> sessions() { return sessions(currentWorkspaceName,false); }
 
@@ -2400,30 +1903,13 @@ public class SessionManager {
         send(h,text,images,queuedTask,null);
     }
 
-    /** 计划任务的提示词。带扩展授权的任务（W14）在后面附上用户授予了什么、交付目录在哪——模型得知道，用户回看记录也看得见 */
-    static String scheduledPrompt(com.minion.core.agent.LocalJobs.Job job) {
-        if (job.grants == null || job.grants.isEmpty()) return job.prompt;
-        StringBuilder note = new StringBuilder(job.prompt).append("\n\n[自动化授权] 用户已授权本任务使用：")
-                .append(com.minion.core.agent.AutomationGrants.describe(job.grants));
-        if (com.minion.core.agent.AutomationGrants.has(job.grants, com.minion.core.agent.AutomationGrants.DELIVER))
-            note.append("；交付目录：").append(job.deliverDir).append("（文档类产物只能写进这个目录）");
-        return note.append("。授权只对本回合有效。").toString();
-    }
+    static String scheduledPrompt(com.minion.core.agent.LocalJobs.Job job) { return RuntimeConfigurer.scheduledPrompt(job); }
 
-    private void sendScheduled(final SessionHandle h,final com.minion.core.agent.LocalJobs.Job job){
-        try {
-            if(!ensureLoaded(h)){finishScheduled(h,job,false);return;}
-            send(h,scheduledPrompt(job),null,true,job);
-        } catch(RuntimeException e){finishScheduled(h,job,false);reportJobError(h,e);}
-    }
+    void sendScheduled(final SessionHandle h,final com.minion.core.agent.LocalJobs.Job job) { runtimeConfigurer.sendScheduled(h, job); }
 
-    private void finishScheduled(SessionHandle h,com.minion.core.agent.LocalJobs.Job job,boolean success){
-        if(job==null||h.deleted)return;
-        com.minion.core.agent.LocalJobs ledger=localJobs.get(h);
-        if(ledger!=null)try{ledger.finish(job.id,success);}catch(IOException e){reportJobError(h,e);}
-    }
+    void finishScheduled(SessionHandle h,com.minion.core.agent.LocalJobs.Job job,boolean success) { runtimeConfigurer.finishScheduled(h, job, success); }
 
-    private void send(final SessionHandle h, final String text, final List<ImagePart> images, final boolean queuedTask,
+    void send(final SessionHandle h, final String text, final List<ImagePart> images, final boolean queuedTask,
                       final com.minion.core.agent.LocalJobs.Job scheduledJob) {
         if (h == null) return;
         final WorkspaceCtx ctx = ctxByName.get(h.workspaceName);
@@ -3140,4 +2626,7 @@ public class SessionManager {
     /** 下面每个方法 / 字段的声明被测试钉住（按源码核对，或测试子类里有同名变量），不能放宽可见性；协作者经这些包内可见的入口进入，行为与原来相同 */
     /** W17 拆分：models 字段保持 private（测试子类里有同名变量），协作者经此读取 */
     ModelManager modelsForCollaborator() { return models; }
+
+    // ==================== W17 拆分：给协作者用的入口 ====================
+    /** 下面每个方法 / 字段的声明被测试钉住（按源码核对，或测试子类里有同名变量），不能放宽可见性；协作者经这些包内可见的入口进入，行为与原来相同 */
 }
