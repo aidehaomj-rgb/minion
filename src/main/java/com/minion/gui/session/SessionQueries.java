@@ -174,8 +174,8 @@ final class SessionQueries {
         if (h == null || h.deleted || h.session.pinned == pinned) return;
         if (!manager.ensureLoaded(h)) return;
         h.session.pinned = pinned;
-        manager.persist(h);
-        manager.promoteSession(h);
+        manager.sessionLoader.persist(h);
+        manager.sessionLoader.promoteSession(h);
     }
 
     /** 按 id 查找会话（跨所有工作空间）：页签点击路径——页签与工作空间无关 */
@@ -198,7 +198,7 @@ final class SessionQueries {
         if (!manager.ensureLoaded(h)) return;
         h.title = newTitle;
         h.session.title = newTitle;
-        manager.persist(h);
+        manager.sessionLoader.persist(h);
         manager.notifyTitleChanged(h);
     }
 
@@ -214,7 +214,7 @@ final class SessionQueries {
         h.closeAll(); // 会话删除即释放其 LLM 客户端（当前 + 待回收，okhttp 资源）
         ctx.sessions.remove(h);
         ctx.forgetGate(h.id);   // W14：这个对话的确认门随对话一起走
-        synchronized(ctx.order){if (ctx.order.remove(h.id)) manager.saveSessionOrder(ctx);}
+        synchronized(ctx.order){if (ctx.order.remove(h.id)) manager.sessionLoader.saveSessionOrder(ctx);}
         try {
             ctx.store.delete(h.id);
         } catch (Exception e) {
@@ -222,8 +222,8 @@ final class SessionQueries {
         }
         // 会话临时目录一并清理；运行中删除时落盘文件可能被占用（Windows 句柄），
         // 删除失败静默容错（deleteRecursively 内部吞错），由启动清理（Main 3 天过期清理）兜底
-        manager.deleteRecursively(manager.tmpDirOf(h.id));
-        manager.deleteRecursively(ctx.workspace.cwd().resolve(".minion/artifact-history").resolve(h.id));
+        manager.workspaceRegistry.deleteRecursively(manager.workspaceRegistry.tmpDirOf(h.id));
+        manager.workspaceRegistry.deleteRecursively(ctx.workspace.cwd().resolve(".minion/artifact-history").resolve(h.id));
         h.controller.eventList().setActive(false, null); // 移除被删会话的 active 残留
         if (manager.currentSession == h) manager.currentSession = null;
     }

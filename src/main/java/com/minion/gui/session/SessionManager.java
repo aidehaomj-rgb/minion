@@ -393,7 +393,6 @@ public class SessionManager {
         com.minion.core.agent.LocalJobs prior=ledgersBySession.putIfAbsent(sessionId,fresh);
         return prior==null?fresh:prior;
     }
-    void reportJobError(SessionHandle h,Exception e) { runtimeConfigurer.reportJobError(h, e); }
     public void armJobs(SessionHandle h) { runtimeConfigurer.armJobs(h); }
     void tickJobs() { runtimeConfigurer.tickJobs(); }
 
@@ -408,7 +407,6 @@ public class SessionManager {
             },new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
     public void openSessionAcrossProjects(SessionHandle h,java.util.function.Consumer<String> feedback) { workspaceRegistry.openSessionAcrossProjects(h, feedback); }
     protected boolean prepareNavigation(SessionHandle h){return ensureLoaded(h,false);}
-    boolean owns(SessionHandle h) { return workspaceRegistry.owns(h); }
     public void setArchived(SessionHandle h,boolean archived) { workspaceRegistry.setArchived(h, archived); }
     public ModelManager models() { return models; }
     /** MCP 管理器（设置窗 MCP 页/启用开关共用；Main 装配后非 null） */
@@ -535,42 +533,19 @@ public class SessionManager {
 
     void loadWorkspaceContexts() { workspaceRegistry.loadWorkspaceContexts(); }
 
-    void restoreSessions(WorkspaceCtx ctx) { workspaceRegistry.restoreSessions(ctx); }
-
     public boolean ensureLoaded(final SessionHandle h) { return sessionLoader.ensureLoaded(h); }
     boolean ensureLoaded(final SessionHandle h,boolean reportError) { return sessionLoader.ensureLoaded(h, reportError); }
 
-    void loadSession(WorkspaceCtx ctx, final SessionHandle h) throws IOException { sessionLoader.loadSession(ctx, h); }
-
     static boolean migrateLegacy150kSession(Session s, ModelConfig mc) { return SessionLoader.migrateLegacy150kSession(s, mc); }
-
-    WorkspaceCtx buildCtx(WorkspaceConfig w) { return workspaceRegistry.buildCtx(w); }
-
-    void applySkillEnhancements(AgentLoop loop, WorkspaceCtx ctx) { toolAssembler.applySkillEnhancements(loop, ctx); }
 
     static com.minion.core.skills.SkillPathActivation skillActivation(
             java.util.List<com.minion.core.skills.Skill> conditional, String workDir) { return ToolAssembler.skillActivation(conditional, workDir); }
-
-    com.minion.core.security.TrustGate trustGateOf(WorkspaceCtx ctx) { return workspaceRegistry.trustGateOf(ctx); }
-
-    Path tmpDirOf(String sessionId) { return workspaceRegistry.tmpDirOf(sessionId); }
-
-    void deleteRecursively(Path dir) { workspaceRegistry.deleteRecursively(dir); }
-
-    ToolRegistry newRegistry(WorkspaceCtx ctx, Session session) { return toolAssembler.newRegistry(ctx, session); }
-    ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace) { return toolAssembler.newRegistry(ctx, session, workspace); }
-    ToolRegistry newRegistry(WorkspaceCtx ctx, Session session, Workspace workspace,
-                                     com.minion.core.team.TeamTools.RegistrationRole teamRole) { return toolAssembler.newRegistry(ctx, session, workspace, teamRole); }
 
     void registerMcpTools(ToolRegistry registry, McpServer server) { toolAssembler.registerMcpTools(registry, server); }
 
     void registerMcpToolsToAllSessions(McpServer server) { toolAssembler.registerMcpToolsToAllSessions(server); }
 
-    void registerConnectedMcpTools(SessionHandle h) { toolAssembler.registerConnectedMcpTools(h); }
-
     public SessionHandle createSession(String title) { return sessionLoader.createSession(title); }
-
-    SkillSet.Result skillsOf(String workspaceName) { return toolAssembler.skillsOf(workspaceName); }
 
     /** §7.2 插件运行时技能快照（loadPlugins 时刷新；null=无插件体系） */
     volatile List<Skill> pluginSkills;
@@ -841,43 +816,15 @@ public class SessionManager {
 
     static void badge(StringBuilder sb, String label, int count) { ToolAssembler.badge(sb, label, count); }
 
-    void attachPluginHooksToAllSessions() { pluginCenter.attachPluginHooksToAllSessions(); }
-
-    void syncManagedMcp(List<com.minion.core.plugins.PluginLoader.ManagedMcp> approved) { toolAssembler.syncManagedMcp(approved); }
-
-    void removeMcpToolsFromAllSessions(String serverName) { toolAssembler.removeMcpToolsFromAllSessions(serverName); }
-
     // ==================== 声明式脚本工具（2026-12-07 W7） ====================
-
-    com.minion.core.security.ProjectTrustStore scriptTrustStore() { return toolAssembler.scriptTrustStore(); }
-
-    com.minion.core.plugins.ScriptToolRunner scriptRunner() { return toolAssembler.scriptRunner(); }
-
-    void registerScriptTools(ToolRegistry registry,
-                                     List<com.minion.core.plugins.ScriptToolDeclaration> declarations,
-                                     Workspace workspace, Path tmpDir) { toolAssembler.registerScriptTools(registry, declarations, workspace, tmpDir); }
-
-    void syncScriptTools() { toolAssembler.syncScriptTools(); }
 
     static List<Skill> skillsWithTools(List<Skill> skills) { return ToolAssembler.skillsWithTools(skills); }
 
     static List<com.minion.core.plugins.ScriptToolDeclaration> skillTools(Skill skill, List<String> issues) { return ToolAssembler.skillTools(skill, issues); }
 
-    String registerSkillScriptTools(SessionHandle h) { return toolAssembler.registerSkillScriptTools(h); }
-
-    void registerSkillToolsToAllSessions(String skillName) { toolAssembler.registerSkillToolsToAllSessions(skillName); }
-
-    void removeSkillToolsFromAllSessions(String skillName) { toolAssembler.removeSkillToolsFromAllSessions(skillName); }
-
-    String skillToolsListing() { return toolAssembler.skillToolsListing(); }
-
-    String skillToolsCommand(String skillName, boolean approve) { return toolAssembler.skillToolsCommand(skillName, approve); }
-
     public com.minion.core.agent.RuntimeJobRegistry backgroundRegistryOf(String sessionId) { return toolAssembler.backgroundRegistryOf(sessionId); }
 
     public String stopBackgroundTask(String sessionId, String jobId) { return toolAssembler.stopBackgroundTask(sessionId, jobId); }
-
-    SessionHandle sessionById(String sessionId) { return sessionLoader.sessionById(sessionId); }
 
     String dispatchMcpPrompt(SessionHandle h, String rest) { return pluginCenter.dispatchMcpPrompt(h, rest); }
 
@@ -885,25 +832,10 @@ public class SessionManager {
 
     static String reloadSummary(com.minion.core.plugins.PluginLoader.Runtime runtime) { return PluginCenter.reloadSummary(runtime); }
 
-    String reloadAfterChange(String focusPlugin) { return pluginCenter.reloadAfterChange(focusPlugin); }
-
-    String requestApprovalInBackground(String plugin, com.minion.core.plugins.PluginLoader.Runtime runtime) { return pluginCenter.requestApprovalInBackground(plugin, runtime); }
-
     /** 批准之后要做的事；返回一句附加说明（可空） */
     interface ApprovalAction { String run(); }
 
-    String askApprovalInBackground(final String key,
-            final List<com.minion.core.plugins.PluginLoader.Approval> pending,
-            final com.minion.core.security.ProjectTrustStore store, final String subject, final ApprovalAction afterApprove) { return pluginCenter.askApprovalInBackground(key, pending, store, subject, afterApprove); }
-
-    String approveExecutables(String key, String subject, List<com.minion.core.plugins.PluginLoader.Approval> approvals,
-            com.minion.core.security.ProjectTrustStore store, ApprovalAction afterApprove) { return pluginCenter.approveExecutables(key, subject, approvals, store, afterApprove); }
-
     static String approvalMessage(String plugin, List<com.minion.core.plugins.PluginLoader.Approval> approvals) { return PluginCenter.approvalMessage(plugin, approvals); }
-
-    String approvePlugin(String pluginName, com.minion.core.plugins.PluginInstaller installer) { return pluginCenter.approvePlugin(pluginName, installer); }
-
-    String revokePlugin(String pluginName, com.minion.core.plugins.PluginInstaller installer) { return pluginCenter.revokePlugin(pluginName, installer); }
 
     static List<com.minion.core.plugins.PluginLoader.Approval> approvalsOf(
             com.minion.core.plugins.PluginLoader.Runtime runtime, String plugin) { return PluginCenter.approvalsOf(runtime, plugin); }
@@ -913,15 +845,9 @@ public class SessionManager {
     static String contributionsOf(com.minion.core.plugins.PluginLoader.Runtime runtime, String plugin,
             Path cacheDir) { return PluginCenter.contributionsOf(runtime, plugin, cacheDir); }
 
-    String projectSkillsDirOf(String workspaceName) { return workspaceRegistry.projectSkillsDirOf(workspaceName); }
-
-    String projectMdOf(String workspaceName) { return workspaceRegistry.projectMdOf(workspaceName); }
-
     public List<Skill> currentSkills() { return toolAssembler.currentSkills(); }
 
     public com.minion.core.team.TeammateRunner teamRunner() { return runtimeConfigurer.teamRunner(); }
-
-    com.minion.core.team.TeammateRunner teamRunnerFor(WorkspaceCtx ctx) { return runtimeConfigurer.teamRunnerFor(ctx); }
 
     public Path teamsRoot() { return runtimeConfigurer.teamsRoot(); }
 
@@ -938,14 +864,6 @@ public class SessionManager {
                 mc.thinking, mc.reasoningEffort, mc.provider, mc.maxOutputTokens, mc.sessionId);
     }
 
-    LlmClient newSessionLlm(ModelConfig mc) { return runtimeConfigurer.newSessionLlm(mc); }
-
-    void addModelRoleRoute(
-            Map<String, com.minion.core.llm.RoleRoutedLlmClient.RoleFactory> routes,
-            String role, ModelConfig primary) { runtimeConfigurer.addModelRoleRoute(routes, role, primary); }
-
-    String reviewModelDisplay() { return runtimeConfigurer.reviewModelDisplay(); }
-
     public String rewindListFor(Session s) { return sessionLoader.rewindListFor(s); }
 
     public String rewindExecuteFor(Session s, String eventId, String mode) { return sessionLoader.rewindExecuteFor(s, eventId, mode); }
@@ -953,8 +871,6 @@ public class SessionManager {
     String rewindList(Session s) { return sessionLoader.rewindList(s); }
 
     String rewindExecute(Session s, String eventId, String mode) { return sessionLoader.rewindExecute(s, eventId, mode); }
-
-    SessionHandle handleOf(Session s) { return sessionLoader.handleOf(s); }
 
     public String doctorText() { return pluginCenter.doctorText(); }
 
@@ -968,19 +884,7 @@ public class SessionManager {
 
     public String statsText() { return pluginCenter.statsText(); }
 
-    String switchFallbackModel(AgentLoop loop, WorkspaceCtx ctx, Session parent, String modelName) { return runtimeConfigurer.switchFallbackModel(loop, ctx, parent, modelName); }
-
-    void registerCostPrices(AgentLoop loop, Session parent) { runtimeConfigurer.registerCostPrices(loop, parent); }
-
     static Double doubleOrNull(String v) { return RuntimeConfigurer.doubleOrNull(v); }
-
-    void followPluginSnapshot(final java.util.function.Supplier<String> workspaceName, final AgentLoop loop) { runtimeConfigurer.followPluginSnapshot(workspaceName, loop); }
-
-    void configureAgentRuntime(AgentLoop loop,WorkspaceCtx ctx,Session parent) { runtimeConfigurer.configureAgentRuntime(loop, ctx, parent); }
-
-    void releaseChildRuntime(String childSessionId) { runtimeConfigurer.releaseChildRuntime(childSessionId); }
-
-    String modelDisplayForTier(String tier) { return runtimeConfigurer.modelDisplayForTier(tier); }
 
     public void configureAgentDefaults(SessionHandle h,String model,String mode,String tools) { runtimeConfigurer.configureAgentDefaults(h, model, mode, tools); }
 
@@ -1021,11 +925,7 @@ public class SessionManager {
 
     void replaceSessionModel(SessionHandle h, ModelConfig mc) { runtimeConfigurer.replaceSessionModel(h, mc); }
 
-    void configureSafeContext(ContextManager cm, ModelConfig mc, Session session) { runtimeConfigurer.configureSafeContext(cm, mc, session); }
-
     com.minion.core.context.TokenCalibrationStore tokenCalibrationStore;
-
-    com.minion.core.context.TokenCalibrationStore tokenCalibrationStore() { return runtimeConfigurer.tokenCalibrationStore(); }
 
     static int safeContextLimit(ModelConfig mc, Session session) { return RuntimeConfigurer.safeContextLimit(mc, session); }
 
@@ -1043,10 +943,6 @@ public class SessionManager {
     public List<SessionHandle> sessions(String workspaceName,boolean includeArchived) { return sessionQueries.sessions(workspaceName, includeArchived); }
 
     public boolean reorderSession(SessionHandle source, SessionHandle target, boolean before) { return sessionQueries.reorderSession(source, target, before); }
-
-    void saveSessionOrder(WorkspaceCtx ctx) { sessionLoader.saveSessionOrder(ctx); }
-
-    void promoteSession(SessionHandle h) { sessionLoader.promoteSession(h); }
 
     public void setPinned(SessionHandle h, boolean pinned) { sessionQueries.setPinned(h, pinned); }
 
@@ -1089,22 +985,11 @@ public class SessionManager {
 
     public boolean deleteWorkspace(final String name) { return workspaceRegistry.deleteWorkspace(name); }
 
-    void finishDeleteWorkspace(WorkspaceCtx ctx, String name) { workspaceRegistry.finishDeleteWorkspace(ctx, name); }
-
     public void send(final SessionHandle h, final String text) { sessionDispatcher.send(h, text); }
 
     public void send(final SessionHandle h, final String text, final List<ImagePart> images) { sessionDispatcher.send(h, text, images); }
 
-    void send(final SessionHandle h, final String text, final List<ImagePart> images, final boolean queuedTask) { sessionDispatcher.send(h, text, images, queuedTask); }
-
     static String scheduledPrompt(com.minion.core.agent.LocalJobs.Job job) { return RuntimeConfigurer.scheduledPrompt(job); }
-
-    void sendScheduled(final SessionHandle h,final com.minion.core.agent.LocalJobs.Job job) { runtimeConfigurer.sendScheduled(h, job); }
-
-    void finishScheduled(SessionHandle h,com.minion.core.agent.LocalJobs.Job job,boolean success) { runtimeConfigurer.finishScheduled(h, job, success); }
-
-    void send(final SessionHandle h, final String text, final List<ImagePart> images, final boolean queuedTask,
-                      final com.minion.core.agent.LocalJobs.Job scheduledJob) { sessionDispatcher.send(h, text, images, queuedTask, scheduledJob); }
 
     public void stop(SessionHandle h) { sessionDispatcher.stop(h); }
 
@@ -1122,8 +1007,6 @@ public class SessionManager {
 
     public String sendPrioritized(final SessionHandle h, final String text, final String priority) { return sessionDispatcher.sendPrioritized(h, text, priority); }
 
-    void dispatchQueuedIfIdle(SessionHandle h) { sessionDispatcher.dispatchQueuedIfIdle(h); }
-
     public void sendSupplement(final SessionHandle h, final String text, final List<ImagePart> images) { sessionDispatcher.sendSupplement(h, text, images); }
 
     public void sendAnswer(final SessionHandle h, final String text) { sessionDispatcher.sendAnswer(h, text); }
@@ -1134,8 +1017,6 @@ public class SessionManager {
 
     public String currentWorkspaceDir() { return workspaceRegistry.currentWorkspaceDir(); }
 
-    String transcriptOf(SessionHandle h) { return workspaceRegistry.transcriptOf(h); }
-
     public void toggleThinking() { sessionDispatcher.toggleThinking(); }
 
     public String cyclePermissionMode() { return sessionDispatcher.cyclePermissionMode(); }
@@ -1145,8 +1026,6 @@ public class SessionManager {
     static void applyConversationPermission(ConfirmGate gate, String choice) { WorkspaceRegistry.applyConversationPermission(gate, choice); }
 
     public String conversationPermission() { return workspaceRegistry.conversationPermission(); }
-
-    void notifyConfigChange(String key, String value) { workspaceRegistry.notifyConfigChange(key, value); }
 
     /** §10.1 Vim 模式（/vim 开关，默认关） */
     volatile boolean vimEnabled;
@@ -1164,27 +1043,9 @@ public class SessionManager {
 
     public java.util.List<Object[]> largestToolOutputs(SessionHandle h, int limit) { return sessionDispatcher.largestToolOutputs(h, limit); }
 
-    void notifyContextPrunablesChanged(SessionHandle h) { sessionDispatcher.notifyContextPrunablesChanged(h); }
-
     public void dispatchCommand(SessionHandle h, String text) { sessionDispatcher.dispatchCommand(h, text); }
 
-    String bashDirect(SessionHandle h, String command) { return sessionDispatcher.bashDirect(h, command); }
-
-    String backgroundDirect(SessionHandle h, String command) { return sessionDispatcher.backgroundDirect(h, command); }
-
-    String dispatchSessionCommand(SessionHandle h, String input) { return sessionDispatcher.dispatchSessionCommand(h, input); }
-
-    String forkSession(SessionHandle source) { return sessionLoader.forkSession(source); }
-
-    String exportSession(SessionHandle h,String raw) { return sessionLoader.exportSession(h, raw); }
-
-    String importSession(String raw) { return sessionLoader.importSession(raw); }
-
     void persist(SessionHandle h) { sessionLoader.persist(h); }
-
-    void persistSnapshot(SessionHandle h) { sessionLoader.persistSnapshot(h); }
-
-    void persist(SessionHandle h, boolean snapshot) { sessionLoader.persist(h, snapshot); }
 
     /** 是否有会话正在后台运行（窗口关闭确认用，跨工作空间） */
     public boolean hasRunning() {
@@ -1200,8 +1061,6 @@ public class SessionManager {
 
     static String ideBridgeKey(Path wsPath) { return SessionDispatcher.ideBridgeKey(wsPath); }
 
-    com.minion.core.bridge.IdeBridge ensureIdeBridge(Path wsPath, String wsKey) throws IOException { return sessionDispatcher.ensureIdeBridge(wsPath, wsKey); }
-
     public boolean ideConnected() { return sessionDispatcher.ideConnected(); }
 
     public boolean ideBridgeEnabled() { return sessionDispatcher.ideBridgeEnabled(); }
@@ -1212,11 +1071,7 @@ public class SessionManager {
 
     public String ideClientName() { return sessionDispatcher.ideClientName(); }
 
-    com.minion.core.bridge.IdeBridge currentIdeBridge() { return sessionDispatcher.currentIdeBridge(); }
-
     public void autoStartIdeBridge() { sessionDispatcher.autoStartIdeBridge(); }
-
-    Path currentWorkspacePath() { return workspaceRegistry.currentWorkspacePath(); }
 
     /** 把桥接线程上的事件转给界面监听者（它们自己切回 FX 线程）。 */
     final com.minion.core.bridge.IdeBridge.Listener ideEvents = new com.minion.core.bridge.IdeBridge.Listener() {

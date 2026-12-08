@@ -415,7 +415,7 @@ final class WorkspaceRegistry {
         applyConversationPermission(gate, normalized);
         if (h.session != null) {
             h.session.conversationPermission = normalized;
-            manager.persistSnapshot(h);
+            manager.sessionLoader.persistSnapshot(h);
         }
         if ("auto".equals(normalized))
             return "对话权限：自动审批——本对话（含它的子Agent）不再弹确认；本项目之后新建的对话也默认用它。已记住并在重启后保留（deny 规则仍拒绝）";
@@ -540,7 +540,7 @@ final class WorkspaceRegistry {
 
     public void setArchived(SessionHandle h,boolean archived){
         if(!owns(h)||h.running||!manager.ensureLoaded(h))return;
-        h.session.archived=archived;manager.persist(h);manager.notifyTitleChanged(h);
+        h.session.archived=archived;manager.sessionLoader.persist(h);manager.notifyTitleChanged(h);
     }
 
     /** §10.10 转录：全量消息含完整工具输入输出（与消息/事件层同源——session.messages） */

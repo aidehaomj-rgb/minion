@@ -110,7 +110,7 @@ final class RuntimeConfigurer {
         // §13.1 分层链随活动空间装配（configureAgentRuntime 在会话创建/恢复时执行）
         manager.config.attachSettingsChain(ctx.settingsChain);
         // §10.9 持续信任：Hook 附加 workspace 持久信任库并尝试跨会话恢复（全部指纹匹配才免提示启用）
-        com.minion.core.security.TrustGate gate = manager.trustGateOf(ctx);
+        com.minion.core.security.TrustGate gate = manager.workspaceRegistry.trustGateOf(ctx);
         loop.ccHookSystem().attachTrustStore(gate == null ? null : gate.store());
         if (gate != null) {
             try { loop.ccHookSystem().tryResumeFromTrust(); }
@@ -196,8 +196,8 @@ final class RuntimeConfigurer {
                         com.minion.core.llm.ModelCapabilityProfile.State.UNSUPPORTED));
             }catch(Exception unavailable){/* 能力存储写失败不影响当前会话的运行期抑制 */}
         });
-        loop.setChildModelTierResolver(manager::modelDisplayForTier);
-        loop.setIndependentReviewModelSupplier(manager::reviewModelDisplay);
+        loop.setChildModelTierResolver(manager.runtimeConfigurer::modelDisplayForTier);
+        loop.setIndependentReviewModelSupplier(manager.runtimeConfigurer::reviewModelDisplay);
         loop.setChildExploreDefaultTierSupplier(()->manager.config.get("agent.child.exploreDefaultTier","inherit"));
         loop.setRootedRuntimeFactory((name,id,executionRoot) -> {
             ModelConfig mc=name==null||name.trim().isEmpty()
@@ -206,8 +206,8 @@ final class RuntimeConfigurer {
             if(mc==null) throw new IllegalArgumentException("指定模型不存在: "+name);
             Workspace isolated=new Workspace(executionRoot==null?ctx.workspace.workDir():executionRoot);
             List<String> roots=new ArrayList<String>(ctx.workspace.extraAllowedDirs());
-            roots.add(manager.tmpDirOf(parent.id).toString());
-            roots.add(manager.tmpDirOf(parent.id+"-agent-"+id).toString());
+            roots.add(manager.workspaceRegistry.tmpDirOf(parent.id).toString());
+            roots.add(manager.workspaceRegistry.tmpDirOf(parent.id+"-agent-"+id).toString());
             roots.add(ctx.skillsDir);
             isolated.setExtraAllowedDirs(roots);
             // 主会话切在 worktree 里时，不带隔离目录的子 Agent 沿用同一个作用域：当前目录、cd 范围、写入范围都跟主会话一致
@@ -222,7 +222,7 @@ final class RuntimeConfigurer {
                 int safe=safeContextLimit(mc,child);
                 TaskState.Child prior=parent.taskState.child(id);
                 if(prior!=null&&mc.displayName.equals(prior.model)&&prior.maxContextTokens>=8192) safe=Math.min(safe,prior.maxContextTokens);
-                ToolRegistry tools=manager.newRegistry(ctx,child,isolated,
+                ToolRegistry tools=manager.toolAssembler.newRegistry(ctx,child,isolated,
                         com.minion.core.team.TeamTools.RegistrationRole.NONE);
                 tools.register(new com.minion.core.tools.TodoWriteTool(child.todos));
                 AgentRuntime runtime=new AgentRuntime(client,mc.displayName,safe,mc.compressThreshold,mc.maxOutputTokens,mc.stableContextTokens,tools,isolated,true);
@@ -238,7 +238,7 @@ final class RuntimeConfigurer {
         if(model!=null&&!model.trim().isEmpty()) throw new IllegalArgumentException("子Agent模型已锁定为主会话模型，不能单独配置");
         if(!"worker".equals(mode)&&!"explore".equals(mode)) throw new IllegalArgumentException("模式只支持worker/explore");
         h.session.subAgentModelName=null; h.session.subAgentMode=mode; h.session.subAgentTools=tools==null?"":tools.trim();
-        if(!h.running) manager.persist(h);
+        if(!h.running) manager.sessionLoader.persist(h);
     }
 
     public void configureContext(SessionHandle h,String profile,int safeWindow) {
@@ -250,7 +250,7 @@ final class RuntimeConfigurer {
         h.session.contextProfile=profile; h.session.preferredContextLimit=safeWindow;
         ContextManager cm=h.loop.contextManager();
         if(cm!=null) { cm.setRequestProfile(profile); configureSafeContext(cm,manager.modelForSession(h),h.session); }
-        if(!h.running) manager.persist(h);
+        if(!h.running) manager.sessionLoader.persist(h);
     }
 
     /**
@@ -335,9 +335,9 @@ final class RuntimeConfigurer {
                 SessionManager.WorkspaceCtx ctx = manager.ctxByName.get(name);
                 if (ctx == null) return;
                 // 不走空间级缓存（那是给界面线程用的）：这里在会话线程上直接按当前插件技能重装一遍
-                SkillSet.Result sk = SkillSet.withExtra(manager.skillSet.resolve(manager.projectSkillsDirOf(name)), manager.pluginSkills);
+                SkillSet.Result sk = SkillSet.withExtra(manager.skillSet.resolve(manager.workspaceRegistry.projectSkillsDirOf(name)), manager.pluginSkills);
                 loop.setAllSkills(sk.skills);
-                manager.applySkillEnhancements(loop, ctx);
+                manager.toolAssembler.applySkillEnhancements(loop, ctx);
                 loop.setPluginAgentDefinitions(manager.pluginAgents);
             }
         });
@@ -472,7 +472,7 @@ final class RuntimeConfigurer {
                 return false;
             }
             replaceSessionModel(h, mc);
-            manager.persist(h);
+            manager.sessionLoader.persist(h);
         }
         return true;
     }
@@ -544,7 +544,7 @@ final class RuntimeConfigurer {
                 synchronized (h) {
                     if (h.running) { h.pendingModelRefresh = true; continue; }
                     replaceSessionModel(h, manager.modelForSession(h));
-                    manager.persist(h);
+                    manager.sessionLoader.persist(h);
                 }
             }
         }
@@ -554,7 +554,7 @@ final class RuntimeConfigurer {
         if(h==null||h.deleted||h.running) throw new IllegalArgumentException("请等待会话空闲后重置；请先确认服务端窗口已调整");
         if(!manager.ensureLoaded(h)) throw new IllegalStateException("会话加载失败");
         h.session.observedContextLimit=0;
-        configureSafeContext(h.loop.contextManager(),manager.modelForSession(h),h.session); manager.persist(h);
+        configureSafeContext(h.loop.contextManager(),manager.modelForSession(h),h.session); manager.sessionLoader.persist(h);
     }
 
     /** Restore a single child without re-issuing the user's root task or draining queued work. */
@@ -567,7 +567,7 @@ final class RuntimeConfigurer {
         TaskState.Child child=h.session.taskState.child(id);
         if(child==null||!java.util.Objects.equals(child.taskId,h.session.taskState.id)) return "未找到当前任务的子Agent";
         if (!SessionManager.anyRunning(manager.ctxByName.get(h.workspaceName))) h.loop.restoreWorktreeScope();   // 与 send 相同：先回到本会话自己的 worktree 作用域
-        final long generation=h.beginDispatch(); manager.promoteSession(h); manager.notifyRunningChanged(h,true);
+        final long generation=h.beginDispatch(); manager.sessionLoader.promoteSession(h); manager.notifyRunningChanged(h,true);
         h.pool.submit(() -> {
             try { h.controller.onSystem(h.loop.resumeSubAgent(id,"retry".equals(action))); }
             finally { if(h.finishDispatch(generation)) manager.notifyRunningChanged(h,false); }
@@ -580,7 +580,7 @@ final class RuntimeConfigurer {
         com.minion.core.tools.dev.ProcessTool process = manager.processBySession.remove(childSessionId);
         if (process != null) process.shutdown();
         manager.ledgersBySession.remove(childSessionId);
-        manager.deleteRecursively(manager.tmpDirOf(childSessionId));
+        manager.workspaceRegistry.deleteRecursively(manager.workspaceRegistry.tmpDirOf(childSessionId));
     }
 
     public void armJobs(SessionHandle h){try{jobs(h);}catch(Exception e){reportJobError(h,e);}}
@@ -635,7 +635,7 @@ final class RuntimeConfigurer {
     void sendScheduled(final SessionHandle h,final com.minion.core.agent.LocalJobs.Job job){
         try {
             if(!manager.ensureLoaded(h)){finishScheduled(h,job,false);return;}
-            manager.send(h,scheduledPrompt(job),null,true,job);
+            manager.sessionDispatcher.send(h,scheduledPrompt(job),null,true,job);
         } catch(RuntimeException e){finishScheduled(h,job,false);reportJobError(h,e);}
     }
 

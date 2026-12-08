@@ -124,7 +124,7 @@ final class SessionDispatcher {
         if (!SessionManager.anyRunning(ctx)) h.loop.restoreWorktreeScope();
         final long dispatchGeneration = h.beginDispatch();
         final long submittedAtNanos=System.nanoTime();
-        manager.promoteSession(h);
+        manager.sessionLoader.promoteSession(h);
         h.pool.submit(new Runnable() {
             @Override public void run() {
                 final long dispatchQueueMillis=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-submittedAtNanos);
@@ -137,7 +137,7 @@ final class SessionDispatcher {
                         if (h.deleted) return; // 摘要期间被删除：不再落盘/通知
                         h.titlePending = false;
                         h.session.title = h.title;
-                        manager.persist(h);
+                        manager.sessionLoader.persist(h);
                         manager.notifyTitleChanged(h);
                         // §6.3 LLM 标题升级：SideQuery 异步（≤8 字；失败静默保留本地标题，不阻塞首轮）
                         final String titleSource = text;
@@ -148,7 +148,7 @@ final class SessionDispatcher {
                                 if (upgraded == null || h.deleted || h.titlePending) return;
                                 h.title = upgraded;
                                 h.session.title = upgraded;
-                                manager.persist(h);
+                                manager.sessionLoader.persist(h);
                                 manager.notifyTitleChanged(h);
                             } catch (Exception ignored) { /* 标题升级失败保留本地截取 */ }
                         });
@@ -180,7 +180,7 @@ final class SessionDispatcher {
                                     }
                                 }
                             }
-                            if(scheduledTurn)manager.finishScheduled(h,scheduledJob,h.loop.lastTurnSucceeded());
+                            if(scheduledTurn)manager.runtimeConfigurer.finishScheduled(h,scheduledJob,h.loop.lastTurnSucceeded());
                             if (!h.loop.lastTurnSucceeded()) {
                                 // Resume only an ordinary task stopped by the tool-round boundary.
                                 // A queued user instruction, interruption, scheduled read-only job,
@@ -217,7 +217,7 @@ final class SessionDispatcher {
                             scheduledTurn = false;
                         }
                     } finally {
-                        manager.finishScheduled(h,scheduledJob,false); // no-op when the scheduled turn recorded its result
+                        manager.runtimeConfigurer.finishScheduled(h,scheduledJob,false); // no-op when the scheduled turn recorded its result
                         if (h.deleted) {
                             // 运行中被删除：runUserTurn 退出路径已把文件写回（deleted 对 AgentLoop 不可见），
                             // 此处补删，防重启后 restore 复活
@@ -234,7 +234,7 @@ final class SessionDispatcher {
                         }
                     }
                 } catch (Exception e) {
-                    manager.finishScheduled(h,scheduledJob,false);
+                    manager.runtimeConfigurer.finishScheduled(h,scheduledJob,false);
                     if (h.finishDispatch(dispatchGeneration)) {
                         if (h.askPending) { // 中断路径 onAskUserDone 不回调，此处兜底复位
                             h.askPending = false;
@@ -346,19 +346,19 @@ final class SessionDispatcher {
     /** 返回是否接收；失败时输入框保留草稿，不转成新任务或运行中补充。 */
     public boolean sendAnswer(final SessionHandle h, final String text, final List<ImagePart> images) {
         boolean accepted=h!=null&&!h.deleted&&h.running&&h.loop!=null&&h.loop.answerAskUser(text,images);
-        if(accepted)manager.promoteSession(h);return accepted;
+        if(accepted)manager.sessionLoader.promoteSession(h);return accepted;
     }
 
     public boolean sendAnswer(final SessionHandle h, final String text, final List<ImagePart> images, final String expectedQuestionId) {
         boolean accepted=h!=null&&!h.deleted&&h.running&&h.loop!=null&&h.loop.answerAskUser(text,images,expectedQuestionId);
-        if(accepted)manager.promoteSession(h);return accepted;
+        if(accepted)manager.sessionLoader.promoteSession(h);return accepted;
     }
 
     /** §10.1 Alt+T：会话思考开关（model.thinking 翻转；下一轮请求生效） */
     public void toggleThinking() {
         boolean next = !Boolean.parseBoolean(manager.config.get("model.thinking", "true"));
         manager.config.set("model.thinking", String.valueOf(next));
-        manager.notifyConfigChange("model.thinking", String.valueOf(next));
+        manager.workspaceRegistry.notifyConfigChange("model.thinking", String.valueOf(next));
         SessionHandle h = manager.currentSession;
         if (h != null && h.controller != null)
             h.controller.onSystem("思考模式已" + (next ? "开启" : "关闭") + "（下一轮请求生效）");
@@ -370,7 +370,7 @@ final class SessionDispatcher {
         String next = "read-only".equals(current) ? "workspace-write"
                 : "workspace-write".equals(current) ? "full" : "read-only";
         manager.config.set("permission.mode", next);
-        manager.notifyConfigChange("permission.mode", next);
+        manager.workspaceRegistry.notifyConfigChange("permission.mode", next);
         return current + " → " + next;
     }
 
@@ -478,7 +478,7 @@ final class SessionDispatcher {
             String output = (r.output == null ? "" : r.output);
             String summary = "[! 直接执行] " + command + "\n" + (output.isEmpty() ? "（无输出）" : output);
             h.session.messages.add(com.minion.core.llm.Message.taskControl(summary));
-            manager.persist(h);
+            manager.sessionLoader.persist(h);
             return output.isEmpty() ? "（无输出，exit " + (r.ok ? 0 : "非零") + "）" : output;
         } catch (Exception e) {
             return "执行失败: " + e.getMessage();
@@ -513,7 +513,7 @@ final class SessionDispatcher {
         if("/keybindings".equalsIgnoreCase(trimmed) || "/键位".equalsIgnoreCase(trimmed))
             return keyBindings().describe();   // §10.1 快捷键注册表（keybindings.json 可覆盖）
         if("/verbose".equalsIgnoreCase(trimmed) || "/转录".equalsIgnoreCase(trimmed))
-            return manager.transcriptOf(h);           // §10.10 转录模式：全量消息含完整工具输入输出
+            return manager.workspaceRegistry.transcriptOf(h);           // §10.10 转录模式：全量消息含完整工具输入输出
         if("/budget".equalsIgnoreCase(trimmed)) return h.loop.contextBudget();
         if("/agents".equalsIgnoreCase(trimmed)) return h.session.taskState.render(null);
         if(trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("/agent ")) {
@@ -541,10 +541,10 @@ final class SessionDispatcher {
         if(parts.length<2)return "用法: /session pin|unpin|archive|unarchive|fork|export [路径]|import <路径>";
         String action=parts[1].toLowerCase();
         if("pin".equals(action)||"unpin".equals(action)){manager.setPinned(h,"pin".equals(action));return h.session.pinned?"会话已置顶":"已取消置顶";}
-        if("archive".equals(action)||"unarchive".equals(action)){h.session.archived="archive".equals(action);manager.persist(h);manager.notifyTitleChanged(h);return h.session.archived?"会话已归档（/sessions archived 查看）":"会话已恢复";}
-        if("fork".equals(action))return manager.forkSession(h);
-        if("export".equals(action))return manager.exportSession(h,parts.length>2?parts[2]:"");
-        if("import".equals(action))return manager.importSession(parts.length>2?parts[2]:"");
+        if("archive".equals(action)||"unarchive".equals(action)){h.session.archived="archive".equals(action);manager.sessionLoader.persist(h);manager.notifyTitleChanged(h);return h.session.archived?"会话已归档（/sessions archived 查看）":"会话已恢复";}
+        if("fork".equals(action))return manager.sessionLoader.forkSession(h);
+        if("export".equals(action))return manager.sessionLoader.exportSession(h,parts.length>2?parts[2]:"");
+        if("import".equals(action))return manager.sessionLoader.importSession(parts.length>2?parts[2]:"");
         return "未知会话操作: "+action;
     }
 
@@ -636,7 +636,7 @@ final class SessionDispatcher {
     public void autoStartIdeBridge() {
         if (!manager.config.ideBridgeEnabled()) return;
         try {
-            Path dir = manager.currentWorkspacePath();
+            Path dir = manager.workspaceRegistry.currentWorkspacePath();
             if (dir != null) ensureIdeBridge(dir, ideBridgeKey(dir));
         } catch (Exception unavailable) {
             DiagnosticLog.warn("ide", "IDE 桥接自动启动失败（可 /ide start 重试）: " + unavailable.getMessage());
@@ -644,7 +644,7 @@ final class SessionDispatcher {
     }
 
     com.minion.core.bridge.IdeBridge currentIdeBridge() {
-        Path dir = manager.currentWorkspacePath();
+        Path dir = manager.workspaceRegistry.currentWorkspacePath();
         return dir == null ? null : manager.ideBridgesForCollaborator().get(ideBridgeKey(dir));
     }
 
@@ -780,7 +780,7 @@ final class SessionDispatcher {
         catch (java.util.concurrent.RejectedExecutionException closed) { return false; }
     }
 
-    public void saveSettings(SessionHandle h) { if(manager.ensureLoaded(h)&&!h.running) manager.persist(h); }
+    public void saveSettings(SessionHandle h) { if(manager.ensureLoaded(h)&&!h.running) manager.sessionLoader.persist(h); }
 
     public com.minion.core.ui.vim.VimMachine vim() { return manager.vim; }
 

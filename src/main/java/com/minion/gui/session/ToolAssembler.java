@@ -124,7 +124,7 @@ final class ToolAssembler {
         String skillsDir = ctx.skillsDir;
         String sessionId = session.id;
         ConfirmGate gate = ctx.gateFor(sessionId);   // W14：这个对话自己的门（项目门的会话视图）
-        String tmpDir = manager.tmpDirOf(sessionId).toString();
+        String tmpDir = manager.workspaceRegistry.tmpDirOf(sessionId).toString();
         CheckpointStore checkpoints = new CheckpointStore(Paths.get(workspace.workDir()),
                 Paths.get(workspace.workDir()).resolve(".minion").resolve("checkpoints").resolve(sessionId));
         // §4.5 读状态：同一会话的 Read/Edit/Write 共用 session.readState；ccSemantics 只控制消费侧
@@ -145,13 +145,13 @@ final class ToolAssembler {
         manager.processBySession.put(session.id, processTool);   // §10.7 /tasks 与任务面板取后台账本
         // §3.2：Bash run_in_background 委托同一后台账本（唯一真源）；TaskOutput/TaskStop/Sleep 补齐
         {
-            BashTool bash = new BashTool(workspace, manager.tmpDirOf(sessionId), manager.config);
+            BashTool bash = new BashTool(workspace, manager.workspaceRegistry.tmpDirOf(sessionId), manager.config);
             // §3.3 shell 快照（bash.snapshot.enabled 默认 false）：会话创建时捕获一次，
             // 之后每次 Bash 新 shell source 恢复；存会话临时目录（随会话清理，生命周期等价
             // 于规格的 {jarDir}/.minion/shell-snapshot-{sessionId}.sh 且免手工删除）
             if (manager.config.bashSnapshotEnabled()) {
                 java.nio.file.Path snap = com.minion.core.tools.bash.ShellSnapshot.capture(
-                        manager.tmpDirOf(sessionId).resolve("shell-snapshot.sh"));
+                        manager.workspaceRegistry.tmpDirOf(sessionId).resolve("shell-snapshot.sh"));
                 if (snap != null) bash.setShellSnapshot(snap);
             }
             bash.setBackgroundRunner(processTool);
@@ -163,7 +163,7 @@ final class ToolAssembler {
         }
         if (manager.config.teamEnabled()) {   // §8.3 团队邮箱工具（默认 false；replica-offline 开启）
             String workDir = workspace.workDir();
-            com.minion.core.team.TeamTools.register(registry, workDir, manager.teamRunnerFor(ctx)::wake, teamRole);
+            com.minion.core.team.TeamTools.register(registry, workDir, manager.runtimeConfigurer.teamRunnerFor(ctx)::wake, teamRole);
         }
         // §Cron 定时任务登记面：同一 LocalJobs 账本（唯一真源；新任务默认不启用，用户工作台门控）
         try {
@@ -195,7 +195,7 @@ final class ToolAssembler {
             // §3.1 LSP（lsp.enabled 默认 false；server 表空时工具 isEnabled=false）+ §10.9 启动前信任复核
             if (manager.config.lspEnabled() && !manager.config.lspServers().isEmpty())
                 registry.register(new com.minion.core.tools.dev.LspTool(
-                        workspace.workDir(), manager.config.lspServers(), manager.trustGateOf(ctx)));
+                        workspace.workDir(), manager.config.lspServers(), manager.workspaceRegistry.trustGateOf(ctx)));
             // §5.4 ToolSearch 工具（toolsearch.enabled 默认 false）；§3.2 Monitor（tools.monitor.enabled 默认 false）
             if (manager.config.toolSearchEnabled())
                 registry.register(new com.minion.core.tools.ToolSearchTool(registry));
@@ -415,7 +415,7 @@ final class ToolAssembler {
                                     ((com.minion.core.plugins.ScriptPluginTool) tool).declaration().kind)
                             && !keep.contains(tool.name()))
                         registry.remove(tool.name());
-                registerScriptTools(registry, manager.pluginScriptTools, h.loop.workspace(), manager.tmpDirOf(h.id));
+                registerScriptTools(registry, manager.pluginScriptTools, h.loop.workspace(), manager.workspaceRegistry.tmpDirOf(h.id));
             }
     }
 
@@ -458,7 +458,7 @@ final class ToolAssembler {
                 if (trust == null || (spec != null && trust.isTrusted(spec))) {
                     if (runner == null) runner = scriptRunner();
                     h.loop.registry().register(new com.minion.core.plugins.ScriptPluginTool(d, trust,
-                            manager.config.pluginsScriptToolsReadOnlySkipConfirm(), runner, h.loop.workspace(), manager.tmpDirOf(h.id)));
+                            manager.config.pluginsScriptToolsReadOnlySkipConfirm(), runner, h.loop.workspace(), manager.workspaceRegistry.tmpDirOf(h.id)));
                     if (trust == null) unchecked.add(d.toolName);
                 } else pending.add(d.toolName + "（/plugin approve " + d.ownerKey() + "）");
             }
@@ -486,7 +486,7 @@ final class ToolAssembler {
                     if (skill.name.equalsIgnoreCase(skillName))
                         for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, new ArrayList<String>()))
                             if (trust.isTrusted(d.spec())) approved.add(d);
-                registerScriptTools(h.loop.registry(), approved, h.loop.workspace(), manager.tmpDirOf(h.id));
+                registerScriptTools(h.loop.registry(), approved, h.loop.workspace(), manager.workspaceRegistry.tmpDirOf(h.id));
             }
     }
 
@@ -567,7 +567,7 @@ final class ToolAssembler {
         }
         if (pending.isEmpty()) return "技能 " + skillName + " 的脚本工具都已批准：\n" + SessionManager.approvalLines(all)
                 + "\n要撤销用 /plugin revoke " + key + problems;
-        manager.askApprovalInBackground(key, pending, store, "技能 " + skillName, new SessionManager.ApprovalAction() {
+        manager.pluginCenter.askApprovalInBackground(key, pending, store, "技能 " + skillName, new SessionManager.ApprovalAction() {
             @Override public String run() {
                 registerSkillToolsToAllSessions(skillName);
                 return "，已注册进各会话";
@@ -578,13 +578,13 @@ final class ToolAssembler {
 
     /** §10.7 后台账本只读访问（任务面板/停止；null=无该会话注册表） */
     public com.minion.core.agent.RuntimeJobRegistry backgroundRegistryOf(String sessionId) {
-        SessionHandle h=manager.sessionById(sessionId);
+        SessionHandle h=manager.sessionLoader.sessionById(sessionId);
         return h==null||h.loop==null?null:h.loop.peekRuntimeJobs();
     }
 
     /** §10.7 停止后台任务（按账本 job.kind 分发；不触发 ProcessTool 惰性自建） */
     public String stopBackgroundTask(String sessionId, String jobId) {
-        SessionHandle h=manager.sessionById(sessionId);
+        SessionHandle h=manager.sessionLoader.sessionById(sessionId);
         return h==null||h.loop==null?"无该会话的运行账本":h.loop.stopRuntimeJob(jobId);
     }
 
@@ -606,7 +606,7 @@ final class ToolAssembler {
         SkillSet.Result hit = manager.skillCache.get(workspaceName);
         if (hit != null) return hit;
         SkillSet.Result r = SkillSet.withExtra(
-                manager.skillSet.resolve(manager.projectSkillsDirOf(workspaceName)), manager.pluginSkills);
+                manager.skillSet.resolve(manager.workspaceRegistry.projectSkillsDirOf(workspaceName)), manager.pluginSkills);
         manager.skillCache.put(workspaceName, r);
         return r;
     }
@@ -632,7 +632,7 @@ final class ToolAssembler {
         // 没有条件技能也要建激活器：嵌套 .minion/skills 的发现挂在它上面（以前 conditional 为空就置 null，
         // 子目录里的技能永远发现不了）。上界是工作区根，被 .gitignore 忽略的目录不进
         loop.skillPathActivation = skillActivation(conditional, ctx.workspace.workDir());
-        final com.minion.core.security.TrustGate gate = manager.trustGateOf(ctx);
+        final com.minion.core.security.TrustGate gate = manager.workspaceRegistry.trustGateOf(ctx);
         final com.minion.core.tools.Workspace ws = ctx.workspace;
         final BashTool skillBash = new BashTool(ws, null, manager.config);
         loop.skillShellRunner = new com.minion.core.skills.SkillExpansion.ShellRunner() {

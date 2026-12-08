@@ -111,25 +111,25 @@ final class SessionLoader {
         s.modelDisplayName = mc.displayName;
         s.runtimeModelConfig = mc.copy();
         s.title = title;
-        LlmClient llm = manager.newSessionLlm(mc);
-        SkillSet.Result sk = manager.skillsOf(manager.currentWorkspaceName);
+        LlmClient llm = manager.runtimeConfigurer.newSessionLlm(mc);
+        SkillSet.Result sk = manager.toolAssembler.skillsOf(manager.currentWorkspaceName);
         if (sk.warning != null) manager.notifyError(sk.warning);
-        String mdAbs = manager.projectMdOf(manager.currentWorkspaceName);
-        String projSkills = manager.projectSkillsDirOf(manager.currentWorkspaceName);
+        String mdAbs = manager.workspaceRegistry.projectMdOf(manager.currentWorkspaceName);
+        String projSkills = manager.workspaceRegistry.projectSkillsDirOf(manager.currentWorkspaceName);
         ContextManager cm = new ContextManager(mc.maxContextTokens, mc.compressThreshold,
                 mc.keepRecentMessages, llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.COMPACTION),
                 TokenCounter.estimate(new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
-                        manager.tmpDirOf(s.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
+                        manager.workspaceRegistry.tmpDirOf(s.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
                         .build(sk.skills)));
-        manager.configureSafeContext(cm, mc, s);
+        manager.runtimeConfigurer.configureSafeContext(cm, mc, s);
         SessionController controller = new SessionController();
         // W14：新对话从项目默认的对话权限起步，之后各记各的
         s.conversationPermission = ctx.defaultConversationPermission;
         ConfirmGate gate = ctx.gateFor(s.id);
         SessionManager.applyConversationPermission(gate, s.conversationPermission);
-        AgentLoop loop = new AgentLoop(llm, manager.newRegistry(ctx, s),
+        AgentLoop loop = new AgentLoop(llm, manager.toolAssembler.newRegistry(ctx, s),
                 new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
-                        manager.tmpDirOf(s.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
+                        manager.workspaceRegistry.tmpDirOf(s.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
                         .setReplicaLayout(manager.config.instructionsEnabled())
                         .setOutputStyleBody(manager.outputStyleBody())           // §10.5 输出样式风格段
                         .setClarifyPolicy(manager.config.intentClarifyPolicy())  // 三批 D1 澄清策略（默认 conservative）
@@ -139,13 +139,13 @@ final class SessionLoader {
         loop.configureQaLedger(manager.config.intentLedgerDedupe()); // 三批 D4 问题台账（默认去重）
         loop.configureIntentGuard(manager.config.intentGuardMode(), manager.config.intentGuardTimeoutMs()); // 路线图 T16 意图守卫（默认 OFF）
         loop.setAllSkills(sk.skills);   // 会话级快照：本会话独享、不可变
-        manager.applySkillEnhancements(loop, ctx); // §7.1：paths 条件激活拆分 + 内联 shell 三道检查通道 + fork/扩展开关
+        manager.toolAssembler.applySkillEnhancements(loop, ctx); // §7.1：paths 条件激活拆分 + 内联 shell 三道检查通道 + fork/扩展开关
         loop.configureTaskBudget(manager.config.taskContinuationWindows(), 0 /* no cumulative token cap, including restored tasks */);
         loop.setSessionStore(ctx.store); // 落盘接线：每轮/退出兜底落盘生效
         loop.setMessageCheckpointTracking(manager.config.checkpointMessageLevel());
         loop.setGlobalMemoryRoot(manager.jarDir);
-        manager.configureAgentRuntime(loop,ctx,s);
-        manager.followPluginSnapshot(() -> manager.currentWorkspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
+        manager.runtimeConfigurer.configureAgentRuntime(loop,ctx,s);
+        manager.runtimeConfigurer.followPluginSnapshot(() -> manager.currentWorkspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         SessionHandle h = new SessionHandle(s.id, manager.currentWorkspaceName, s, loop, controller,
                 title, title == null, llm);
         controller.setExternalWaitListener(job->{h.externalJob=job;for(SessionManager.Listener listener:manager.listenersForCollaborator())listener.onExternalWaitChanged(h,job);});
@@ -188,7 +188,7 @@ final class SessionLoader {
             ctx.order.add(0, h.id);
             saveSessionOrder(ctx);
         }}
-        manager.registerConnectedMcpTools(h); // 兜底：连接已完成场景（listener 遍历不到新建会话时）
+        manager.toolAssembler.registerConnectedMcpTools(h); // 兜底：连接已完成场景（listener 遍历不到新建会话时）
         // 启动时插件就有没批准的 Hook / MCP：那时还没有会话，错误通知发不出去。在这里提示一次怎么批准
         if (manager.approvalNoticePending && !manager.pluginsAwaitingApproval.isEmpty()) {
             manager.approvalNoticePending = false;
@@ -197,7 +197,7 @@ final class SessionLoader {
                     + "要启用：/plugin approve <插件名>（先列出它要执行什么再确认）；/plugin list 查看明细");
         }
         // 技能目录里带的脚本工具（W7）：没批准的不注册，在这里说明怎么批准
-        String pendingSkillTools = manager.registerSkillScriptTools(h);
+        String pendingSkillTools = manager.toolAssembler.registerSkillScriptTools(h);
         if (pendingSkillTools != null) h.controller.onSystem(pendingSkillTools);
         try {
             ctx.store.save(s); // 立即落盘（含空会话）
@@ -208,9 +208,9 @@ final class SessionLoader {
     }
 
     void loadSession(SessionManager.WorkspaceCtx ctx, final SessionHandle h) throws IOException {
-        SkillSet.Result sk = manager.skillsOf(ctx.name);
-        String mdAbs = manager.projectMdOf(ctx.name);
-        String projSkills = manager.projectSkillsDirOf(ctx.name);
+        SkillSet.Result sk = manager.toolAssembler.skillsOf(ctx.name);
+        String mdAbs = manager.workspaceRegistry.projectMdOf(ctx.name);
+        String projSkills = manager.workspaceRegistry.projectSkillsDirOf(ctx.name);
         Session s = ctx.store.load(h.id);
         ModelConfig mc = manager.modelForSession(s);
         boolean missingModel = s.modelDisplayName != null && manager.modelsForCollaborator().get(s.modelDisplayName) == null;
@@ -220,13 +220,13 @@ final class SessionLoader {
         s.modelName = mc.modelName;
         s.runtimeModelConfig = mc.copy();
         s.subAgentModelName = null; // Migrate old per-child overrides to the parent-only rule.
-        LlmClient llm = manager.newSessionLlm(mc);
+        LlmClient llm = manager.runtimeConfigurer.newSessionLlm(mc);
         ContextManager cm = new ContextManager(mc.maxContextTokens, mc.compressThreshold,
                 mc.keepRecentMessages, llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.COMPACTION),
                 TokenCounter.estimate(new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
-                        manager.tmpDirOf(h.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
+                        manager.workspaceRegistry.tmpDirOf(h.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
                         .build(sk.skills)));
-        manager.configureSafeContext(cm, mc, s);
+        manager.runtimeConfigurer.configureSafeContext(cm, mc, s);
         SessionController controller = h.controller;
         s.recoverSteeringReceipts(); // Reconcile journal orphans before rendering, not after a duplicate input row exists.
         controller.replayHistory(s.messages,s.steeringSnapshot()); // 历史及本地送达状态一起恢复
@@ -243,9 +243,9 @@ final class SessionLoader {
         ConfirmGate gate = ctx.gateFor(s.id);
         SessionManager.applyConversationPermission(gate, SessionManager.isConversationPermission(s.conversationPermission)
                 ? s.conversationPermission : ctx.defaultConversationPermission);
-        AgentLoop loop = new AgentLoop(llm, manager.newRegistry(ctx, s),
+        AgentLoop loop = new AgentLoop(llm, manager.toolAssembler.newRegistry(ctx, s),
                 new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
-                        manager.tmpDirOf(h.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
+                        manager.workspaceRegistry.tmpDirOf(h.id).toString(), manager.config.emptyOutputPlaceholder(), projSkills)
                         .setReplicaLayout(manager.config.instructionsEnabled())   // D.2 四段（replica-offline）
                         .setOutputStyleBody(manager.outputStyleBody())           // §10.5 输出样式风格段
                         .setClarifyPolicy(manager.config.intentClarifyPolicy())  // 三批 D1 澄清策略（默认 conservative）
@@ -256,12 +256,12 @@ final class SessionLoader {
         loop.configureIntentGuard(manager.config.intentGuardMode(), manager.config.intentGuardTimeoutMs()); // 路线图 T16 意图守卫（默认 OFF）
         loop.configureTaskBudget(manager.config.taskContinuationWindows(), 0 /* no cumulative token cap, including restored tasks */);
         loop.setAllSkills(sk.skills); // 会话级快照：本会话独享、不可变
-        manager.applySkillEnhancements(loop, ctx); // §7.1：paths 条件激活拆分 + 内联 shell 三道检查通道 + fork/扩展开关
+        manager.toolAssembler.applySkillEnhancements(loop, ctx); // §7.1：paths 条件激活拆分 + 内联 shell 三道检查通道 + fork/扩展开关
         loop.setSessionStore(ctx.store); // 落盘接线：恢复后随每轮/退出兜底落盘
         loop.setMessageCheckpointTracking(manager.config.checkpointMessageLevel());
         loop.setGlobalMemoryRoot(manager.jarDir); // 只读显式核验的跨项目个人偏好，不检索其他工作区对话
-        manager.configureAgentRuntime(loop,ctx,s);
-        manager.followPluginSnapshot(() -> h.workspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
+        manager.runtimeConfigurer.configureAgentRuntime(loop,ctx,s);
+        manager.runtimeConfigurer.followPluginSnapshot(() -> h.workspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         loop.restoreSession(s); // 原地装载 + 半轮残留清洗 + cwd 恢复
         if (SessionManager.anyRunning(ctx)) SessionManager.putBackWorkingDirectory(shared, cwdBeforeLoad, worktreeBeforeLoad);
         h.session = s; h.llm = llm; h.loop = loop;
@@ -301,8 +301,8 @@ final class SessionLoader {
         controller.setPhaseListener(phase->manager.notifyPhase(h,phase));
         controller.setOutputDeltaListener(delta->manager.notifyOutputDelta(h,delta));
 
-        manager.registerConnectedMcpTools(h); // 兜底：恢复会话也带 MCP 工具（连接已完成场景）
-        manager.registerSkillScriptTools(h); // 技能目录里已批准的脚本工具（W7）
+        manager.toolAssembler.registerConnectedMcpTools(h); // 兜底：恢复会话也带 MCP 工具（连接已完成场景）
+        manager.toolAssembler.registerSkillScriptTools(h); // 技能目录里已批准的脚本工具（W7）
         if (restored150k) persistSnapshot(h);
     }
 

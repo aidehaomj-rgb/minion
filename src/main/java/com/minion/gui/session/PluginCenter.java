@@ -164,8 +164,8 @@ final class PluginCenter {
             manager.pluginsAwaitingApproval = new ArrayList<String>(waiting);
             manager.skillCache.clear();   // 快照失效：下一会话并入插件技能
             attachPluginHooksToAllSessions();
-            manager.syncManagedMcp(runtime.mcpServers);
-            manager.syncScriptTools();
+            manager.toolAssembler.syncManagedMcp(runtime.mcpServers);
+            manager.toolAssembler.syncScriptTools();
             if (!runtime.trustNotices.isEmpty())
                 manager.notifyError("插件的可执行能力没有经过信任复核就启用了（trust.store.v2=false）: "
                         + runtime.trustNotices);
@@ -220,7 +220,7 @@ final class PluginCenter {
             java.util.Map<String, Object> arguments = new java.util.LinkedHashMap<String, Object>();
             if (!args.isEmpty()) arguments.put("input", args);
             String expanded = manager.mcp.getPrompt(server, prompt, arguments);
-            manager.send(h, expanded);
+            manager.sessionDispatcher.send(h, expanded);
             return "已发送 MCP 提示 " + server + ":" + prompt + "（展开 " + expanded.length() + " 字符）";
         } catch (Exception e) {
             return "MCP 提示获取失败(" + server + ":" + prompt + "): " + e.getMessage()
@@ -253,7 +253,7 @@ final class PluginCenter {
                 return "用法: /plugin " + action + " <插件名|skill:技能名>"
                         + (approve ? "（查看它声明的 Hook / MCP / 脚本工具要执行什么，确认后批准）" : "（撤销对它可执行能力的批准）");
             if (parts[2].startsWith(com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX))
-                return manager.skillToolsCommand(parts[2].substring(
+                return manager.toolAssembler.skillToolsCommand(parts[2].substring(
                         com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX.length()), approve);
             return approve ? approvePlugin(parts[2], installer) : revokePlugin(parts[2], installer);
         }
@@ -276,7 +276,7 @@ final class PluginCenter {
                 if (runtime != null && i.enabled) out.append(contributionsOf(runtime, i.name, i.cacheDir));
             }
             out.append(String.format("%n本地市场："));
-            out.append(manager.skillToolsListing());
+            out.append(manager.toolAssembler.skillToolsListing());
             java.util.List<com.minion.core.plugins.PluginMarketplace.Source> markets = marketplace.known();
             if (markets.isEmpty()) out.append("（无；/plugin market add <名> directory <路径> 或 add <名> git <内网git地址>）");
             for (com.minion.core.plugins.PluginMarketplace.Source s : markets) {
@@ -492,7 +492,7 @@ final class PluginCenter {
             return "当前会话的模型没有配置接口地址，不能评测：先在模型设置里把地址填好";
         final Path workDir = Paths.get(h.loop.workspace().workDir());
         // 金样例放在哪：工作区自己指定的技能目录优先，没指定就是工作目录下的 skills/
-        final String configured = manager.projectSkillsDirOf(h.workspaceName);
+        final String configured = manager.workspaceRegistry.projectSkillsDirOf(h.workspaceName);
         final String skillsRoot = configured != null ? configured : workDir.resolve("skills").toString();
         final Path out = workDir.resolve("eval-report").resolve("skill-" + target).toAbsolutePath().normalize();
         final List<String> args = new ArrayList<String>();
