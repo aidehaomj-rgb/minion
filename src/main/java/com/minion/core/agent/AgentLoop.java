@@ -37,6 +37,9 @@ import java.util.concurrent.TimeUnit;
 
 /** 主 agent 循环：请求 → 工具执行 → 回传，拟结束回复经统一门禁确认。 */
 public class AgentLoop {
+    /** W17 拆分：实现搬到了 TurnRecoveryHandler，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
+    final TurnRecoveryHandler turnRecoveryHandler = new TurnRecoveryHandler(this);
+
     /** W17 拆分：实现搬到了 ChildOrchestrationFacade，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final ChildOrchestrationFacade childOrchestrationFacade = new ChildOrchestrationFacade(this);
 
@@ -101,8 +104,8 @@ public class AgentLoop {
     private final java.util.concurrent.atomic.AtomicLong executionGeneration=new java.util.concurrent.atomic.AtomicLong();
     /** Linearizes receipt adoption with generation invalidation, never held during disk I/O. */
     private final Object artifactFence=new Object();
-    private final Object steeringFence=new Object(), sessionSaveLock=new Object();
-    private long steeringEpoch;
+    final Object steeringFence=new Object(), sessionSaveLock=new Object();
+    long steeringEpoch;
     private void advanceExecutionGeneration() {
         synchronized(artifactFence) { executionGeneration.incrementAndGet(); }
     }
@@ -164,8 +167,8 @@ public class AgentLoop {
     public void setChildExploreDefaultTier(String tier){childExploreDefaultTier=tier;}
     public void setChildExploreDefaultTierSupplier(java.util.function.Supplier<String> supplier) { childOrchestrationFacade.setChildExploreDefaultTierSupplier(supplier); }
     final java.util.concurrent.ConcurrentMap<String,SubAgentLoop> activeChildren = new java.util.concurrent.ConcurrentHashMap<String,SubAgentLoop>();
-    private volatile String budgetText="尚未发出请求";
-    private int lastRequestSchemaTokens;
+    volatile String budgetText="尚未发出请求";
+    int lastRequestSchemaTokens;
     public String contextBudget() { return budgetText; }
     public Workspace workspace() { return workspace; }
     public boolean evidencePathAllowed(java.nio.file.Path p) {
@@ -197,7 +200,7 @@ public class AgentLoop {
     String recallUserText;
     Message fixedRecall;
     String fixedRecallTaskId,fixedRecallText;
-    private void clearFixedRecall(){fixedRecall=null;fixedRecallTaskId=null;fixedRecallText=null;}
+    void clearFixedRecall(){fixedRecall=null;fixedRecallTaskId=null;fixedRecallText=null;}
     private boolean compactionHandoffPending;
     /** User-requested mode for the next turn; null keeps the current task mode. */
     private volatile ExecutionMode pendingExecutionMode;
@@ -458,18 +461,18 @@ public class AgentLoop {
         session.taskState.continuationBudget.usage(Math.max(0, (long)session.usage.sessionInput() - input)
                 + Math.max(0, (long)session.usage.sessionOutput() - output));
     }
-    private final ToolSchemaRouter schemaRouter=new ToolSchemaRouter();
+    final ToolSchemaRouter schemaRouter=new ToolSchemaRouter();
     private final java.util.Set<String> externalOpenedThisTurn=
             java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
     final com.minion.core.llm.PhaseTimings phaseTimings=new com.minion.core.llm.PhaseTimings();
-    private long compressionStartedNanos;
+    long compressionStartedNanos;
     public JsonObject phaseTimings(){JsonObject out=phaseTimings.snapshot();out.add("schemaRouting",schemaRouter.stats());out.addProperty("scope","current_process_current_task; tool=parallel_batch_wall; final_verification=review_call_wall");return out;}
     public void recordQueueWait(long millis){phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.QUEUE,Math.max(0,millis));session.taskState.observedPhaseTimings=phaseTimings();}
     /** 瞬时错误长重试策略（429/500/502；默认固定 5s/次，总时长 20 分钟；测试可覆写小参数） */
     public RetryPolicy retryPolicy = RetryPolicy.transientErrors();
     /** §1.3 模型降级链（默认空=不降级，行为与 legacy 完全一致）；switcher 返回实际切换到的模型名或 null */
-    private volatile String[] fallbackChain = new String[0];
-    private volatile java.util.function.UnaryOperator<String> fallbackSwitch;
+    volatile String[] fallbackChain = new String[0];
+    volatile java.util.function.UnaryOperator<String> fallbackSwitch;
     /** §1.2 连续过载计数（529/overloaded_error）：≥3 触发降级或报"服务反复过载" */
     private int consecutiveOverloads;
 
@@ -511,7 +514,7 @@ public class AgentLoop {
     public boolean costTrackingEnabled = true;
     public boolean cacheBreakDetectEnabled = true;
     private final com.minion.core.llm.CostTracker costTracker = new com.minion.core.llm.CostTracker();
-    private final com.minion.core.llm.PromptCacheBreakDetector cacheBreakDetector =
+    final com.minion.core.llm.PromptCacheBreakDetector cacheBreakDetector =
             new com.minion.core.llm.PromptCacheBreakDetector();
 
     public com.minion.core.llm.CostTracker costTracker() { return costTracker; }
@@ -775,7 +778,7 @@ public class AgentLoop {
         @Override public void discardCompactionTicket() { compaction.discardTicket(); }
     };
     /** T14-A1：流恢复策略；AgentLoop 内同名方法为一行委托 */
-    private final StreamRecoveryPolicy streamRecovery = new StreamRecoveryPolicy(recoveryHost);
+    final StreamRecoveryPolicy streamRecovery = new StreamRecoveryPolicy(recoveryHost);
     /** T14-A2：压缩服务的宿主适配（包内匿名类，私有成员不出类） */
     private final CompactionHost compactionHost = new CompactionHost() {
         @Override public Session session() { return AgentLoop.this.session(); }
@@ -815,30 +818,14 @@ public class AgentLoop {
         }
     };
     /** T14-A2：压缩服务；AgentLoop 内 compactNow、压缩快照与采纳压缩为一行委托 */
-    private final CompactionService compaction = new CompactionService(compactionHost);
+    final CompactionService compaction = new CompactionService(compactionHost);
     private Long turnTokenBudget;
     private long turnUsedTokens, lastRoundTokens = -1, prevRoundTokens = -1;
     private int budgetContinuations;
 
-    /** §1.3 配置降级链（逗号分隔模型名）与切换器；switcher 负责替换本会话客户端（不得用 ModelManager.setCurrent 污染新会话默认） */
-    public void setModelFallback(String chainCsv, java.util.function.UnaryOperator<String> switcher) {
-        this.fallbackChain = chainCsv == null || chainCsv.trim().isEmpty()
-                ? new String[0] : chainCsv.trim().split("[,，\\s]+");
-        this.fallbackSwitch = switcher;
-    }
+    public void setModelFallback(String chainCsv, java.util.function.UnaryOperator<String> switcher) { turnRecoveryHandler.setModelFallback(chainCsv, switcher); }
 
-    /** 链中当前 override 之后的下一个模型；无可用项返回 null */
-    private String nextFallbackModel() {
-        String current = session.modelOverride;
-        String[] chain = fallbackChain;
-        int start = 0;
-        if (current != null)
-            for (int i = 0; i < chain.length; i++)
-                if (current.equals(chain[i])) { start = i + 1; break; }
-        for (int i = start; i < chain.length; i++)
-            if (chain[i] != null && !chain[i].isEmpty()) return chain[i];
-        return null;
-    }
+    String nextFallbackModel() { return turnRecoveryHandler.nextFallbackModel(); }
 
     private static boolean isOverload(LlmException e) { return StreamRecoveryPolicy.isOverload(e); }
 
@@ -1264,11 +1251,7 @@ public class AgentLoop {
     }
 
     private List<Message> compressSnapshot(List<Message> history,boolean recovery) { return compaction.compressSnapshot(history,recovery); }
-    private boolean adoptCompaction(List<Message> before, List<Message> compacted) {
-        boolean adopted=compaction.adoptCompaction(before,compacted);
-        if(adopted){clearFixedRecall();if(contextManager!=null)contextManager.clearObservedRequestTokens();}
-        return adopted;
-    }
+    boolean adoptCompaction(List<Message> before, List<Message> compacted) { return turnRecoveryHandler.adoptCompaction(before, compacted); }
 
     Message recallForRequest() { return promptAssembler.recallForRequest(); }
 
@@ -2031,17 +2014,8 @@ public class AgentLoop {
         } catch (RuntimeException ignored) { }
     }
 
-    /** 请求观测只做记录：无界面模式写 stream-json，界面不实现；观测自身出错不能影响请求结果。 */
-    private void reportModelRequest(String finish, Usage usage, LlmException error, long durationMs,
-                                    long firstDeltaMs, List<ToolCall> toolCalls) {
-        try {
-            ModelRequestObservation observation=ModelRequestObservation.of(finish,usage,error,durationMs,firstDeltaMs,
-                    toolCalls==null?0:toolCalls.size());
-            observation.taskId(session.taskState==null?null:session.taskState.id);
-            com.minion.core.diagnostics.LocalMetrics.recordModel(observation);
-            ui.onModelRequest(observation);
-        } catch (RuntimeException ignored) { }
-    }
+    void reportModelRequest(String finish, Usage usage, LlmException error, long durationMs,
+                                    long firstDeltaMs, List<ToolCall> toolCalls) { turnRecoveryHandler.reportModelRequest(finish, usage, error, durationMs, firstDeltaMs, toolCalls); }
 
     /** 相位方法的出口（路线图 T14-A3a）：PROCEED=接着走下一相位；RESTART_ROUND=主循环直接进入下一轮（原 continue）；
      *  EXIT_TURN=结束本轮（原 break）。 */
@@ -3458,67 +3432,12 @@ public class AgentLoop {
 
     /** tools.schemaRouter.enabled：true（旧行为）按任务关键词裁剪重型工具的 schema，任务一变 tools 数组就变、前缀缓存被打掉；
      *  false = 每次请求都带全量已启用工具，tools 数组稳定。DiscoverTools 两种设置下都能用。 */
-    private volatile boolean schemaRouterEnabled = true;
+    volatile boolean schemaRouterEnabled = true;
     public void setSchemaRouterEnabled(boolean enabled) { schemaRouterEnabled = enabled; }
     public boolean schemaRouterEnabled() { return schemaRouterEnabled; }
 
-    private void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
-                            boolean withoutThinking, boolean forAction) throws LlmException {
-        List<JsonObject> schemas=schemaRouterEnabled
-                ? schemaRouter.select(registry.schemas(),
-                        session.taskState.objective+"\n"+session.taskState.latestRequirement())
-                : registry.schemas();
-        if(cacheBreakDetectEnabled)cacheBreakDetector.beforeRequest(session.modelName,
-                (request.isEmpty()||request.get(0).content==null?"":request.get(0).content)
-                        +"\n|tools|"+schemas);
-        lastRequestSchemaTokens=com.minion.core.context.ContextBudget.estimate(java.util.Collections.<Message>emptyList(),schemas).schema;
-        if(contextManager!=null)contextManager.requestOverhead(request,contextManager.prepareForRequest(session.messages),lastRequestSchemaTokens);
-        budgetText=com.minion.core.context.ContextBudget.describe(request,schemas,
-                contextManager==null?0:contextManager.configuredMaxTokens(),contextManager==null?0:contextManager.maxTokens(),
-                contextManager==null?0:contextManager.autoCompressAtTokens(),session.contextProfile);
-        SteeringTracker.Request delivery;
-        List<SteeringReceipt> sending;
-        synchronized(steeringFence) {
-            delivery=SteeringTracker.snapshot(session,request,steeringEpoch);
-            sending=SteeringTracker.sending(session,delivery);
-        }
-        publishSteering(sending,delivery.sessionId,delivery.epoch);
-        final com.minion.core.llm.StreamHandler downstream=handler;
-        handler=new com.minion.core.llm.StreamHandler() {
-            public boolean shouldStopResponse(){return downstream.shouldStopResponse();}
-            public void onThinking(String delta){if(delta!=null&&!delta.isEmpty())steeringFeedback(delivery,true);downstream.onThinking(delta);}
-            public void onContent(String delta){if(delta!=null&&!delta.isEmpty())steeringFeedback(delivery,true);downstream.onContent(delta);}
-            public void onToolCallDelta(){steeringFeedback(delivery,true);downstream.onToolCallDelta();}
-            public void onUsage(Usage usage){downstream.onUsage(usage);}
-            public void onFinish(String reason,Usage usage,List<ToolCall> calls){
-                steeringFeedback(delivery,java.util.Arrays.asList("stop","tool_calls","length","content_filter","function_call").contains(reason));
-                downstream.onFinish(reason,usage,calls);
-            }
-            public void onError(LlmException error){steeringFeedback(delivery,false);downstream.onError(error);}
-        };
-        try {
-        ModelRequestAdmission gate = admissionEnabled ? admission() : null;
-        if (gate != null && !gate.awaitPermit(ModelRequestAdmission.MAX_CLOSE_MS))
-            throw new com.minion.core.llm.LlmRecovery.Failure(
-                    com.minion.core.llm.LlmRecovery.Category.RATE_LIMIT,
-                    LlmException.Type.RATE_LIMIT,
-                    "等待端点限流准入超时；本轮不发送请求", true, 429, null);
-        runBudget.beginRequest();
-        try {
-        if (forAction && !schemas.isEmpty()) {
-            ui.onWarning("模型连续只返回执行计划，正在切换工具动作恢复；工具仍按原权限确认执行");
-            DiagnosticLog.info("agent-continue", "reason=action_protocol_recovery");
-            llm.streamChatForAction(request, schemas, handler);
-        } else if (withoutThinking) llm.streamChatWithoutThinking(request, schemas, handler);
-        else llm.streamChat(request, schemas, handler);
-        } catch (LlmException rateLimited) {
-            // 限流/过载：把端点关一会儿，并行的子 Agent 与其它会话请求排队等，不再各自撞端点
-            if (gate != null && ModelRequestAdmission.isRateLimit(rateLimited))
-                gate.noteRateLimited(rateLimited.retryAfterMs, retryPolicy.delayMs(1), rateLimited.httpCode > 0 ? String.valueOf(rateLimited.httpCode) : "overloaded");
-            throw rateLimited;
-        }
-        } finally {steeringFeedback(delivery,false);}
-    }
+    void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
+                            boolean withoutThinking, boolean forAction) throws LlmException { turnRecoveryHandler.streamChat(request, handler, withoutThinking, forAction); }
 
     /** 按模型 URL 共用的限流准入（同端点的会话与子 Agent 共用一个） */
     private volatile ModelRequestAdmission admission;
@@ -3533,7 +3452,7 @@ public class AgentLoop {
         return gate;
     }
 
-    private void steeringFeedback(SteeringTracker.Request request,boolean feedback) {
+    void steeringFeedback(SteeringTracker.Request request,boolean feedback) {
         List<SteeringReceipt> changed;
         synchronized(steeringFence) {
             if(request.epoch!=steeringEpoch||!java.util.Objects.equals(request.sessionId,session.id)
@@ -3545,7 +3464,7 @@ public class AgentLoop {
         publishSteering(changed,request.sessionId,request.epoch);
     }
 
-    private void publishSteering(List<SteeringReceipt> changed,String sessionId,long epoch) {
+    void publishSteering(List<SteeringReceipt> changed,String sessionId,long epoch) {
         if(changed.isEmpty())return;
         persistSession();
         synchronized(steeringFence) {
@@ -3596,12 +3515,7 @@ public class AgentLoop {
         return b.toString();
     }
 
-    private static boolean isNormalStopFinish(String finish) {
-        if (finish == null) return false;
-        String lower = finish.trim().toLowerCase(java.util.Locale.ROOT);
-        return "stop".equals(lower) || "end_turn".equals(lower)
-                || "eos".equals(lower) || "stop_sequence".equals(lower);
-    }
+    static boolean isNormalStopFinish(String finish) { return TurnRecoveryHandler.isNormalStopFinish(finish); }
 
     private static boolean isChecklistOrControlTool(String tool, String args) {
         if (ProgressEvidencePolicy.controlOnly(tool, args)) return true;
@@ -3639,33 +3553,9 @@ public class AgentLoop {
         return false;
     }
 
-    static boolean looksLikeInterruptedReply(String text) {
-        if (text == null) return false;
-        String s = text.trim();
-        if (s.isEmpty() || hasTaskCompleteMarker(s)) return false;
-        if (s.split("```", -1).length % 2 == 0) return true;
-        String withoutCode = s.replaceAll("(?s)```.*?```", "").trim();
-        if (withoutCode.matches("(?s).*(?:但|但是|因为|由于|并且|以及|不过|然而|而|所以|因此|:|：|,|，|;|；|、)$")
-                || withoutCode.matches("(?is).*\\b(?:then|but|because|and|however)$")) return true;
-        if (countChar(withoutCode, '（') > countChar(withoutCode, '）')
-                || countChar(withoutCode, '(') > countChar(withoutCode, ')')) return true;
-        if (withoutCode.length() > 600 && !withoutCode.matches("(?s).*[。！？.!?\\]}>）)”\"'’』》*`|%]$")) {
-            int nl = withoutCode.lastIndexOf('\n');
-            String lastLine = (nl >= 0 ? withoutCode.substring(nl + 1) : withoutCode).trim();
-            boolean structuredLastLine = lastLine.matches(
-                    "^(?:[-*+•·]|\\d+[.、)）]|[一二三四五六七八九十]+[、.）)]|（[一二三四五六七八九十0-9]+）|\\([0-9a-zA-Z]+\\)|#+|\\|>?).*");
-            if (!structuredLastLine && lastLine.length() > 160) {
-                return true;
-            }
-        }
-        return false;
-    }
+    static boolean looksLikeInterruptedReply(String text) { return TurnRecoveryHandler.looksLikeInterruptedReply(text); }
 
-    private static int countChar(String s, char target) {
-        int count = 0;
-        for (int i = 0; i < s.length(); i++) if (s.charAt(i) == target) count++;
-        return count;
-    }
+    static int countChar(String s, char target) { return TurnRecoveryHandler.countChar(s, target); }
 
     private boolean isContextOverflow(LlmException e) { return streamRecovery.isContextOverflow(e); }
 
@@ -3744,28 +3634,11 @@ public class AgentLoop {
 
     static String buildMalformedToolRecoveryHint(int attempt) { return StreamRecoveryPolicy.buildMalformedToolRecoveryHint(attempt); }
 
-    /** 可中断等待：100ms 小片轮询 interrupted 标志（interrupt() 只设标志不中断线程，
-     *  直接 sleep 无法及时响应停止；返回 false 表示用户已中断） */
-    private boolean sleepWithInterruptCheck(long ms) throws InterruptedException {
-        long end = System.currentTimeMillis() + ms;
-        while (System.currentTimeMillis() < end) {
-            if (interrupted) return false;
-            Thread.sleep(Math.min(100, end - System.currentTimeMillis()));
-        }
-        return !interrupted;
-    }
+    boolean sleepWithInterruptCheck(long ms) throws InterruptedException { return turnRecoveryHandler.sleepWithInterruptCheck(ms); }
 
     private String imageRequestError(LlmException error) { return streamRecovery.imageRequestError(error); }
 
-    /** 中断时把已收到的流式内容补进历史；不含 toolCalls（切断的 tool_calls 流不可信）。
-     *  正文未到达时（仅思考）不入历史：仅 reasoning_content 无 content/tool_calls 的
-     *  assistant 消息回传会 400（DeepSeek 思考模式硬性要求）。 */
-    private void appendPartialAssistant(StringBuilder content, StringBuilder thinking) {
-        if (!hasVisibleText(content)) return;
-        Message assistantMsg = Message.assistant(content.toString());
-        assistantMsg.reasoningContent = thinking.length() == 0 ? null : thinking.toString();
-        appendLive(assistantMsg);
-    }
+    void appendPartialAssistant(StringBuilder content, StringBuilder thinking) { turnRecoveryHandler.appendPartialAssistant(content, thinking); }
 
     /** Compatibility seam for existing isolated host tests; live batches capture ownership at dispatch. */
     private ToolResult runOneTool(ToolCall call) throws Exception { return runOneTool(call,new ToolOwner(this)); }
@@ -4121,10 +3994,7 @@ public class AgentLoop {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
     }
 
-    private void reportRetryProgress(RetryProgress progress) {
-        session.taskState.runtimePhase=progress.attempt>0?"retrying":null;
-        ui.onRetryProgress(progress);
-    }
+    void reportRetryProgress(RetryProgress progress) { turnRecoveryHandler.reportRetryProgress(progress); }
 
     private StopGate.Decision evaluateStop(StopGate.Snapshot snapshot) {
         ui.onPhase(PHASE_VERIFYING);   // 仅界面遥测：完成度门禁核验中
@@ -4133,11 +4003,7 @@ public class AgentLoop {
                     snapshot,session.usage::record,()->interrupted||Thread.currentThread().isInterrupted());
         } finally { ui.onPhase(null); }
     }
-    private synchronized void notifyCompressing(boolean active) {
-        if(active)compressionStartedNanos=System.nanoTime();
-        else if(compressionStartedNanos!=0){phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.COMPRESSION,elapsedMs(compressionStartedNanos));compressionStartedNanos=0;}
-        ui.onCompressingChanged(active);
-    }
+    synchronized void notifyCompressing(boolean active) { turnRecoveryHandler.notifyCompressing(active); }
 
     public String runSubAgent(JsonObject args) { return childOrchestrationFacade.runSubAgent(args); }
 
