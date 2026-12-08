@@ -95,6 +95,9 @@ import java.util.stream.Stream;
  * 切换不打断后台运行，EventList 事件缓冲由 UI 重放。
  */
 public class SessionManager {
+    /** W17 拆分：实现搬到了 SessionQueries，这里只剩转调；状态仍在本类，协作者经 manager 读写 */
+    final SessionQueries sessionQueries = new SessionQueries(this);
+
     /** W17 拆分：实现搬到了 SessionDispatcher，这里只剩转调；状态仍在本类，协作者经 manager 读写 */
     final SessionDispatcher sessionDispatcher = new SessionDispatcher(this);
 
@@ -483,7 +486,7 @@ public class SessionManager {
         }
         return n;
     }
-    private void notifyActivated(SessionHandle h) {
+    void notifyActivated(SessionHandle h) {
         for (Listener l : listeners) l.onSessionActivated(h);
     }
     void notifyWorkspaceChanged() {
@@ -1028,193 +1031,43 @@ public class SessionManager {
 
     public void applyModelChanged() { runtimeConfigurer.applyModelChanged(); }
 
-    public List<SessionHandle> sessions() { return sessions(currentWorkspaceName,false); }
+    public List<SessionHandle> sessions() { return sessionQueries.sessions(); }
 
-    /** Read-only cross-session search; callers should run it on a background executor. */
     public List<com.minion.core.storage.GlobalSessionSearch.Result> searchSessions(
-            String query, boolean allProjects, int limit) throws IOException {
-        return searchSessions(query, allProjects, limit, () -> false);
-    }
+            String query, boolean allProjects, int limit) throws IOException { return sessionQueries.searchSessions(query, allProjects, limit); }
 
     public List<com.minion.core.storage.GlobalSessionSearch.Result> searchSessions(
             String query, boolean allProjects, int limit,
-            java.util.function.BooleanSupplier cancelled) throws IOException {
-        java.util.List<com.minion.core.storage.GlobalSessionSearch.Project> projects =
-                new ArrayList<com.minion.core.storage.GlobalSessionSearch.Project>();
-        for (WorkspaceCtx ctx : ctxByName.values()) {
-            if (!allProjects && !java.util.Objects.equals(ctx.name, currentWorkspaceName)) continue;
-            projects.add(new com.minion.core.storage.GlobalSessionSearch.Project(
-                    ctx.name, WorkspaceManager.sessionDirFor(jarDir, ctx.name)));
-        }
-        return new com.minion.core.storage.GlobalSessionSearch().search(
-                projects, query, Math.max(1, Math.min(200, limit)), cancelled);
-    }
+            java.util.function.BooleanSupplier cancelled) throws IOException { return sessionQueries.searchSessions(query, allProjects, limit, cancelled); }
 
-    /** Metadata-only project projection: never switch workspace or hydrate a conversation. */
-    public List<SessionHandle> sessions(String workspaceName,boolean includeArchived) {
-        WorkspaceCtx ctx = ctxByName.get(workspaceName);
-        if (ctx == null) return new ArrayList<SessionHandle>();
-        List<SessionHandle> visible = new ArrayList<SessionHandle>();
-        for (SessionHandle h : ctx.sessions) if (!h.deleted&&(includeArchived||!h.session.archived)) visible.add(h);
-        final Map<String,Integer> ranks = new HashMap<String,Integer>();
-        synchronized(ctx.order){for (int i=0;i<ctx.order.size();i++) ranks.put(ctx.order.get(i),i);}
-        visible.sort(new Comparator<SessionHandle>() {
-            @Override public int compare(SessionHandle a, SessionHandle b) {
-                if (a.session.pinned != b.session.pinned) return a.session.pinned ? -1 : 1;
-                if (!ranks.isEmpty()) {
-                    int ai = ranks.containsKey(a.id) ? ranks.get(a.id) : -1;
-                    int bi = ranks.containsKey(b.id) ? ranks.get(b.id) : -1;
-                    if (ai >= 0 && bi >= 0) return Integer.compare(ai, bi);
-                    if (ai >= 0) return -1;
-                    if (bi >= 0) return 1;
-                }
-                return b.id.compareTo(a.id);
-            }
-        });
-        return visible;
-    }
+    public List<SessionHandle> sessions(String workspaceName,boolean includeArchived) { return sessionQueries.sessions(workspaceName, includeArchived); }
 
-    /** 同项目中把会话拖到目标的上方或下方；排序即时落盘，重启后保持。 */
-    public boolean reorderSession(SessionHandle source, SessionHandle target, boolean before) {
-        WorkspaceCtx ctx = source==null?null:ctxByName.get(source.workspaceName);
-        if (ctx == null || source == null || target == null || source == target
-                || source.deleted || target.deleted || source.session.archived || target.session.archived
-                || !source.workspaceName.equals(target.workspaceName)
-                || !ctx.sessions.contains(source) || !ctx.sessions.contains(target)
-                || source.session.pinned != target.session.pinned) return false;
-        synchronized(ctx.order){
-        List<SessionHandle> visible = sessions(source.workspaceName,false);
-        visible.remove(source);
-        int index = visible.indexOf(target);
-        if (index < 0) return false;
-        visible.add(before ? index : index + 1, source);
-        List<String> nextOrder=new ArrayList<String>();
-        for (SessionHandle h : visible) nextOrder.add(h.id);
-        for (SessionHandle h : ctx.sessions) if (h.session.archived) nextOrder.add(h.id);
-        try{ctx.store.saveOrder(nextOrder);}
-        catch(IOException e){notifyError("保存会话顺序失败: "+e.getMessage());return false;}
-        ctx.order.clear();ctx.order.addAll(nextOrder);
-        return true;
-        }
-    }
+    public boolean reorderSession(SessionHandle source, SessionHandle target, boolean before) { return sessionQueries.reorderSession(source, target, before); }
 
     void saveSessionOrder(WorkspaceCtx ctx) { sessionLoader.saveSessionOrder(ctx); }
 
     void promoteSession(SessionHandle h) { sessionLoader.promoteSession(h); }
 
-    public void setPinned(SessionHandle h, boolean pinned) {
-        if (h == null || h.deleted || h.session.pinned == pinned) return;
-        if (!ensureLoaded(h)) return;
-        h.session.pinned = pinned;
-        persist(h);
-        promoteSession(h);
-    }
+    public void setPinned(SessionHandle h, boolean pinned) { sessionQueries.setPinned(h, pinned); }
 
-    /** 按 id 查找会话（跨所有工作空间）：页签点击路径——页签与工作空间无关 */
-    public SessionHandle findSession(String id) {
-        for (WorkspaceCtx ctx : ctxByName.values()) {
-            for (SessionHandle h : ctx.sessions) {
-                if (h.id.equals(id)) return h;
-            }
-        }
-        return null;
-    }
-    public SessionHandle findSession(String workspaceName,String id){
-        WorkspaceCtx ctx=ctxByName.get(workspaceName);if(ctx==null)return null;
-        for(SessionHandle h:ctx.sessions)if(!h.deleted&&h.id.equals(id))return h;
-        return null;
-    }
+    public SessionHandle findSession(String id) { return sessionQueries.findSession(id); }
+    public SessionHandle findSession(String workspaceName,String id) { return sessionQueries.findSession(workspaceName, id); }
 
-    public SessionHandle currentSession() { return currentSession; }
+    public SessionHandle currentSession() { return sessionQueries.currentSession(); }
 
-    public void renameSession(SessionHandle h, String newTitle) {
-        if (!ensureLoaded(h)) return;
-        h.title = newTitle;
-        h.session.title = newTitle;
-        persist(h);
-        notifyTitleChanged(h);
-    }
+    public void renameSession(SessionHandle h, String newTitle) { sessionQueries.renameSession(h, newTitle); }
 
-    public void deleteSession(SessionHandle h) {
-        h.deleted = true; // 先置位：send 中据此中止，防已删除会话的文件/事件复活
-        notifySessionDeleted(h);
-        WorkspaceCtx ctx = ctxByName.get(h.workspaceName);
-        if (ctx == null) return;
-        if (h.running) stop(h);
-        shutdownSessionTools(h);
-        if (h.isLoaded()) h.loop.shutdown();
-        h.pool.shutdownNow();
-        h.closeAll(); // 会话删除即释放其 LLM 客户端（当前 + 待回收，okhttp 资源）
-        ctx.sessions.remove(h);
-        ctx.forgetGate(h.id);   // W14：这个对话的确认门随对话一起走
-        synchronized(ctx.order){if (ctx.order.remove(h.id)) saveSessionOrder(ctx);}
-        try {
-            ctx.store.delete(h.id);
-        } catch (Exception e) {
-            notifyError("删除会话文件失败: " + e.getMessage());
-        }
-        // 会话临时目录一并清理；运行中删除时落盘文件可能被占用（Windows 句柄），
-        // 删除失败静默容错（deleteRecursively 内部吞错），由启动清理（Main 3 天过期清理）兜底
-        deleteRecursively(tmpDirOf(h.id));
-        deleteRecursively(ctx.workspace.cwd().resolve(".minion/artifact-history").resolve(h.id));
-        h.controller.eventList().setActive(false, null); // 移除被删会话的 active 残留
-        if (currentSession == h) currentSession = null;
-    }
+    public void deleteSession(SessionHandle h) { sessionQueries.deleteSession(h); }
 
-    public void activateSession(SessionHandle h) {
-        activateSession(h, false);
-    }
+    public void activateSession(SessionHandle h) { sessionQueries.activateSession(h); }
 
-    /**
-     * 激活会话。显式导航（侧栏/页签点击）允许强制通知 UI 重新绑定，
-     * 修复 currentSession 已指向会话但聊天区因时序或视图清理而为空的情况。
-     */
-    public void activateSession(SessionHandle h, boolean forceNotify) {
-        navigationSerial.incrementAndGet();
-        if (h.deleted) return; // 已删句柄不可再激活（防已删会话残留激活态/后续 send 落空）
-        if (!currentWorkspaceName.equals(h.workspaceName)) return; // 非当前工作空间的句柄不激活
-        if (!ensureLoaded(h)) return;
-        boolean wasUnread = h.completionUnread || h.pauseUnread;
-        h.completionUnread = false; // 用户点击查看后清除绿色完成提示；重复激活同样生效
-        h.pauseUnread = false;
-        if (currentSession == h) {
-            if (wasUnread) for (Listener l : listeners) l.onSessionViewed(h);
-            if (forceNotify) notifyActivated(h);
-            return; // 普通重复激活不重绑视图，避免重放闪烁
-        }
-        if (currentSession != null) currentSession.controller.eventList().setActive(false, null);
-        currentSession = h;
-        // 同一项目的会话共用一个工作区：没有会话在跑时，当前查看的会话决定“当前目录”是不是它切入的 worktree，
-        // 别的会话切入的 worktree 不会带到这里；有会话在跑时它还在用共用的工作区，不动
-        if (!anyRunning(ctxByName.get(currentWorkspaceName))) h.loop.restoreWorktreeScope();
-        h.controller.eventList().setActive(true, null);
-        notifyActivated(h);
-    }
+    public void activateSession(SessionHandle h, boolean forceNotify) { sessionQueries.activateSession(h, forceNotify); }
 
-    /** 这个工作空间里有没有会话正在跑（主循环在执行一轮） */
-    static boolean anyRunning(WorkspaceCtx ctx) {
-        if (ctx == null) return false;
-        for (SessionHandle s : ctx.sessions) if (s.running) return true;
-        return false;
-    }
+    static boolean anyRunning(WorkspaceCtx ctx) { return SessionQueries.anyRunning(ctx); }
 
-    /** 把共用的工作区放回装载前的样子：当前目录与切入的 worktree（都没有就什么都不做） */
-    static void putBackWorkingDirectory(com.minion.core.tools.Workspace shared, Path cwd, Path worktree) {
-        shared.exitWorktree();
-        if (worktree != null && shared.enterWorktree(worktree) == null) return;   // worktree 已经不在了：留在项目根
-        shared.restore(cwd == null ? null : cwd.toString());
-    }
+    static void putBackWorkingDirectory(com.minion.core.tools.Workspace shared, Path cwd, Path worktree) { SessionQueries.putBackWorkingDirectory(shared, cwd, worktree); }
 
-    /** 取消激活态（关闭激活中会话的页签时调用）：
-     *  UI 已卸载该会话视图但 currentSession 仍指向它——activateSession 的幂等守卫
-     *  （currentSession == h 直接 return）会挡住用户从左侧再次打开，故须置空。 */
-    public void deactivateSession(SessionHandle h) {
-        navigationSerial.incrementAndGet();
-        if (currentSession == h) {
-            currentSession.controller.eventList().setActive(false, null);
-            currentSession = null;
-        }
-    }
+    public void deactivateSession(SessionHandle h) { sessionQueries.deactivateSession(h); }
 
     public boolean switchWorkspace(String name) { return workspaceRegistry.switchWorkspace(name); }
 
@@ -1439,6 +1292,9 @@ public class SessionManager {
     /** W17 拆分：pluginCommandsSnapshot 字段保持 private（测试子类里有同名变量），协作者经此读取 / 写入 */
     List<com.minion.core.plugins.PluginLoader.PluginCommand> pluginCommandsSnapshotForCollaborator() { return pluginCommandsSnapshot; }
     void pluginCommandsSnapshotForCollaborator(List<com.minion.core.plugins.PluginLoader.PluginCommand> value) { pluginCommandsSnapshot = value; }
+
+    // ==================== W17 拆分：给协作者用的入口 ====================
+    /** 下面每个方法 / 字段的声明被测试钉住（按源码核对，或测试子类里有同名变量），不能放宽可见性；协作者经这些包内可见的入口进入，行为与原来相同 */
 
     // ==================== W17 拆分：给协作者用的入口 ====================
     /** 下面每个方法 / 字段的声明被测试钉住（按源码核对，或测试子类里有同名变量），不能放宽可见性；协作者经这些包内可见的入口进入，行为与原来相同 */
