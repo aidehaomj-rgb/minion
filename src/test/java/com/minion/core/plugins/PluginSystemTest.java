@@ -2,6 +2,7 @@ package com.minion.core.plugins;
 
 import com.minion.core.security.ProjectTrustStore;
 import com.minion.core.skills.Skill;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -170,6 +171,70 @@ public class PluginSystemTest {
         assertEquals("只剩 statusLine 没有执行接线", 1, runtime.unsupportedCapabilities.size());
         assertTrue(runtime.unsupportedCapabilities.get(0).contains("statusLine"));
         assertTrue(runtime.unsupportedCapabilities.get(0).contains("不会执行"));
+    }
+
+    /**
+     * 审计 P1 #15：锁文件写不进去 → 整个安装回滚，旧版本目录必须还在。
+     * 以前先删备份再写锁：同一个版本重装时，回滚把新目录删掉之后备份已经没了，旧版本无处可恢复。
+     */
+    @Test public void aFailedLockWriteKeepsThePreviousVersion() throws Exception {
+        Path jarDir = dir("jar-lockfail");
+        Path pluginDir = marketWithPlugin("m-lock", "demo", "1.0.0", null);
+        PluginInstaller installer = new PluginInstaller(jarDir, marketplace(jarDir, pluginDir.getParent().toString()));
+        installer.install("demo");
+        Path cache = installer.installed().get(0).cacheDir;
+        assertEquals("1.0.0", installer.installed().get(0).version);
+
+        // 锁文件写不进去：它的位置被换成一个同名目录。同一个版本再装一次
+        blockTheLockFile(installer);
+        String failed = installer.install("demo");
+        assertTrue(failed, failed.startsWith("安装失败"));
+        assertTrue("旧版本目录还在: " + cache, Files.isDirectory(cache));
+        assertEquals("安装记录还是 1.0.0", "1.0.0", installer.installed().get(0).version);
+    }
+
+    /**
+     * 审计 P1 #15：安装记录读不出来时不开工，更不能在回滚时把它删掉。
+     * 以前读不出来也当成“不存在”，事务失败时直接把读不出来的那份文件删了。
+     */
+    @Test public void anUnreadableInstallRecordIsLeftAloneWhenTheInstallFails() throws Exception {
+        Path jarDir = dir("jar-unreadable");
+        Path pluginDir = marketWithPlugin("m-unreadable", "demo", "1.0.0", null);
+        PluginInstaller installer = new PluginInstaller(jarDir, marketplace(jarDir, pluginDir.getParent().toString()));
+        installer.install("demo");
+        Path cache = installer.installed().get(0).cacheDir;
+        Path record = installer.lockFile().resolveSibling("installed_plugins.json");
+        java.nio.file.attribute.AclFileAttributeView acl =
+                Files.getFileAttributeView(record, java.nio.file.attribute.AclFileAttributeView.class);
+        Assume.assumeTrue("这台机器的文件系统不支持 ACL，跳过", acl != null);
+        java.nio.file.attribute.UserPrincipal owner = acl.getOwner();
+        java.util.List<java.nio.file.attribute.AclEntry> original = acl.getAcl();
+        String failed;
+        try {
+            acl.setAcl(java.util.Collections.singletonList(java.nio.file.attribute.AclEntry.newBuilder()
+                    .setType(java.nio.file.attribute.AclEntryType.DENY).setPrincipal(owner)
+                    .setPermissions(java.nio.file.attribute.AclEntryPermission.READ_DATA).build()));
+            assertTrue("准备：安装记录已经读不出来", unreadable(record));
+            blockTheLockFile(installer);   // 让事务走到最后一步失败
+            failed = installer.install("demo");
+        } finally {
+            acl.setAcl(original);   // 恢复权限，临时目录才清得掉，断言也才读得了
+        }
+        assertTrue(failed, failed.startsWith("安装失败"));
+        assertTrue("安装记录不能被回滚删掉", Files.exists(record));
+        assertEquals("1.0.0", installer.installed().get(0).version);
+        assertTrue(Files.isDirectory(cache));
+    }
+
+    /** 让锁文件写不进去：把它换成一个同名目录（PluginLock.write 的临时文件挪不过去） */
+    private static void blockTheLockFile(PluginInstaller installer) throws Exception {
+        Files.delete(installer.lockFile());
+        Files.createDirectories(installer.lockFile());
+    }
+
+    private static boolean unreadable(Path file) {
+        try { Files.readAllBytes(file); return false; }
+        catch (java.io.IOException denied) { return true; }
     }
 
     /** 审计 P1 #11：装载时把所属插件的权限声明挂到每条已批准的 hook 上（执行前逐次复核用） */

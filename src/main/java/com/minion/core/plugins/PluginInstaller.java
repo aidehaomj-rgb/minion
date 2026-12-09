@@ -307,7 +307,14 @@ public final class PluginInstaller {
         final Path backup;
         Step(Path target, Path backup) { this.target = target; this.backup = backup; }
 
-        void commit() throws IOException { if (backup != null) deleteRecursively(backup); }
+        /**
+         * 删备份只是收尾：删不掉（被占用之类）就把备份目录留着，不算安装失败。
+         * 抛出去的话回滚面对的是一个已经写新了的锁文件和一份删了一半的备份（2026-12-09 审计 P1 #15）
+         */
+        void commit() {
+            if (backup == null) return;
+            try { deleteRecursively(backup); } catch (Exception ignored) { }
+        }
 
         void undo() {
             try { deleteRecursively(target); } catch (Exception ignored) { }
@@ -328,6 +335,11 @@ public final class PluginInstaller {
      */
     private String installPlan(List<Source> sources, String note, PluginDependencies.Plan plan) {
         byte[] metadataBefore = snapshot(installedFile), enabledBefore = snapshot(enabledFile());
+        // 安装记录 / 启用状态读不出来就不开工：失败时没法把它们原样写回（2026-12-09 审计 P1 #15）。
+        // 以前读不出来也当成“不存在”，回滚时直接把读不出来的那份文件删了
+        if (metadataBefore == UNREADABLE || enabledBefore == UNREADABLE)
+            return "安装失败：读不了当前的安装记录 / 启用状态（" + installedFile.getFileName() + " 被占用或没有权限），"
+                    + "这次没有改动任何东西；处理后重试";
         List<Step> steps = new ArrayList<Step>();
         List<Path> cleanups = new ArrayList<Path>();
         Source root = sources.get(sources.size() - 1);
@@ -361,8 +373,10 @@ public final class PluginInstaller {
                         setEnabled(name, true);
                         notes.add("已启用原先停用的依赖 " + name);
                     }
-            for (Step step : steps) step.commit();
+            // 先写锁文件，再删备份（2026-12-09 审计 P1 #15）：以前反过来——锁文件写不进去时备份已经删了，
+            // 回滚把新版本目录删掉之后旧版本无处可恢复，回的那句“已保留原版本”是假的
             writeLock();
+            for (Step step : steps) step.commit();
             lastInstalled = root.manifest.name;
             Health health = health(root.manifest.name);
             StringBuilder out = new StringBuilder("已安装 ").append(root.manifest.name).append('@')
@@ -404,12 +418,18 @@ public final class PluginInstaller {
         return new Step(target, backup);
     }
 
-    /** 文件的当前内容（不存在 = null），事务失败时原样写回 */
+    /** 文件读不出来时的占位：与“不存在”区分开（按引用比较）——事务开始前读不出来的，回滚时不碰它 */
+    private static final byte[] UNREADABLE = new byte[0];
+
+    /** 文件的当前内容（不存在 = null；读不出来 = {@link #UNREADABLE}），事务失败时原样写回 */
     private static byte[] snapshot(Path file) {
-        try { return Files.isRegularFile(file) ? Files.readAllBytes(file) : null; } catch (IOException unreadable) { return null; }
+        if (!Files.isRegularFile(file)) return null;
+        try { return Files.readAllBytes(file); }
+        catch (IOException unreadable) { return UNREADABLE; }
     }
 
     private static void restore(Path file, byte[] content) {
+        if (content == UNREADABLE) return;   // 事务开始前就读不出来：别碰它，更不能删
         try {
             if (content == null) Files.deleteIfExists(file);
             else writeAtomically(file, content);
