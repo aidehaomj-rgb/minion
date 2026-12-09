@@ -46,10 +46,19 @@ public class BrowserActionTool implements Tool {
     }
     private ToolResult run(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
+        // 这三个动作不看暂停状态（暂停了正是要用它们），但和别的动作一样落在本会话绑定的页签上：
+        // 暂停是按页签记的，页面探测更不能探到别的页签上（2026-12-09 审计 P1 #23）
+        if("status".equals(action)||"manual_takeover".equals(action)||"resume".equals(action)){
+            return onBoundTab(s,a,new BrowserSession.TabCall<ToolResult>(){
+                @Override public ToolResult run()throws IOException{
+                    BrowserReliability r=s.reliability();
+                    if("status".equals(action)){JsonObject state=r.state();state.add("page",r.probe(selector,frame,false));return ok(state);}
+                    if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));
+                    return ok(r.resume(a));
+                }
+            });
+        }
         BrowserReliability r=s.reliability();
-        if("status".equals(action)){JsonObject state=r.state();state.add("page",r.probe(selector,frame,false));return ok(state);}
-        if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));
-        if("resume".equals(action))return ok(r.resume(a));
         if("download_status".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));return result(s.downloadStatus(text(a,"guid"),p,integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));}
         r.assertAutomaticAllowed();
         if("tabs".equals(action))return ToolResult.success(s.tabs());
@@ -63,11 +72,20 @@ public class BrowserActionTool implements Tool {
         if("switch_tab".equals(action)){String out=s.switchTab(text(a,"targetId"));if(handle!=null)handle.bind(text(a,"targetId"));return ToolResult.success(out);}
         if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId")));
         final JsonObject args=a;
-        if(handle!=null&&!text(a,"targetId").isEmpty())handle.bind(text(a,"targetId"));
-        // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走
-        return s.withHandle(handle,new BrowserSession.TabCall<ToolResult>(){
-            @Override public ToolResult run()throws IOException{try{return onPage(s,args);}catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}}
+        // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走。
+        // 带了 targetId 时先确认那个页签还在，才把绑定改过去；不存在就报错，原来的绑定不动
+        return onBoundTab(s,args,new BrowserSession.TabCall<ToolResult>(){
+            @Override public ToolResult run()throws IOException{try{
+                // 到这里页签已经切成本会话绑定的那个：按它的状态把关（上面那次查的是会话当时的当前页签，可能是别的会话的）
+                s.reliability().assertAutomaticAllowed();
+                return onPage(s,args);
+            }catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}}
         });
+    }
+    /** 在本会话绑定的页签上跑一次调用（带了 targetId 就落在那个页签上）；异常转成错误结果 */
+    private ToolResult onBoundTab(BrowserSession s,JsonObject a,BrowserSession.TabCall<ToolResult> call){
+        try{return s.withHandle(handle,text(a,"targetId"),call);}
+        catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}
     }
     private ToolResult onPage(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
@@ -154,7 +172,13 @@ public class BrowserActionTool implements Tool {
             catch(Exception e){s.reliability().failedUncertain("上传结果不确定，人工核对后恢复");throw e;}
         }
         if(receipt.isEmpty()){s.reliability().finishUncertain();return ToolResult.success(selected);}
-        JsonObject observed=s.receiptWait(a,receipt,integer(a,"timeoutMs",10000));
+        JsonObject observed;
+        try{observed=s.receiptWait(a,receipt,integer(a,"timeoutMs",10000));}
+        catch(IOException|RuntimeException e){
+            // 回执没等到：不能让模型当成「没传」再来一遍。挂上暂停，给人工一个 resumeToken
+            // （ref 路径的不确定闩锁在 accessibilityAction 里选完文件就解开了，这里不补就一直没有）
+            s.reliability().failedUncertain("上传后没有等到页面回执，人工核对后恢复: "+e.getMessage());throw e;
+        }
         if(!BrowserReliability.matches(observed,text(a,"receiptText"))){s.reliability().failedUncertain("上传页面回执不匹配，人工核对后恢复");throw new IOException("上传页面回执不匹配");}
         s.reliability().finishUncertain();JsonObject out=new JsonObject();out.addProperty("status","passed");out.addProperty("scope","page_upload_receipt_not_server_content_hash");out.add("receipt",observed);return ok(out);
     }

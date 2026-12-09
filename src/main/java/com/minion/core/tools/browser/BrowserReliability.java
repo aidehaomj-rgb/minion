@@ -139,6 +139,8 @@ final class BrowserReliability {
     void beginUncertain(String action) throws IOException { assertAutomaticAllowed(); uncertain = action + ":" + UUID.randomUUID(); }
     void finishUncertain() { uncertain = ""; }
     void failedUncertain(String reason) { pause(reason); }
+    /** 没暂停、也没有结果不确定的动作 */
+    boolean idle() { return pauseReason.isEmpty() && uncertain.isEmpty(); }
     void addReceipt(JsonObject r) { if (receipts.size() >= 50) receipts.remove(0); receipts.add(r); }
 
     static boolean matches(JsonObject probe, String expectedText) {

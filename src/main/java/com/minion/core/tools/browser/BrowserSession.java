@@ -83,21 +83,36 @@ public class BrowserSession {
     private Tab current;
     /** 附着模式下 minion 自己开的页签：不动用户手工打开的页签 */
     private volatile String ownedTargetId = "";
-    private final BrowserReliability reliability = new BrowserReliability(this);
+    /**
+     * 暂停 / 不确定这些状态按页签记（2026-12-09 审计 P1 #23）：一个页签里等登录，不该把别的页签、别的会话一起锁住。
+     * 键是页签的 targetId；页签关了再开、断线后重新附着，状态还在。空闲（没暂停、没不确定）的条目在页签关掉时删掉。
+     */
+    private final ConcurrentMap<String, BrowserReliability> reliabilityByTab = new ConcurrentHashMap<String, BrowserReliability>();
+    /** 还没连上浏览器（没有当前页签）时用的那一个：不代表任何页签 */
+    private final BrowserReliability noTab = new BrowserReliability(this);
     private Path downloadDirectory;
     private long downloadCursor;
     private final java.util.Map<Path,String> existingDownloads = new java.util.HashMap<Path,String>();
     private static final String SET_VALUE_HELPER = "window.__minion_set_value=function(el,v){var d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value');if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new el.ownerDocument.defaultView.Event('input',{bubbles:true}));el.dispatchEvent(new el.ownerDocument.defaultView.Event('change',{bubbles:true}));};";
 
-    BrowserReliability reliability() { return reliability; }
-    public synchronized void assertAutomaticAllowed() throws IOException { reliability.assertAutomaticAllowed(); }
-    public synchronized JsonObject automationState() { return reliability.state(); }
+    /** 当前页签的状态；还没连上浏览器（没有当前页签）时是那一个不代表任何页签的 */
+    BrowserReliability reliability() { return current == null ? noTab : reliabilityFor(current.targetId); }
+    private BrowserReliability reliabilityFor(String targetId) {
+        return reliabilityByTab.computeIfAbsent(targetId, id -> new BrowserReliability(this));
+    }
+    public synchronized void assertAutomaticAllowed() throws IOException { reliability().assertAutomaticAllowed(); }
+    /** 当前页签的暂停 / 不确定状态（带页签 id） */
+    public synchronized JsonObject automationState() {
+        JsonObject state = reliability().state();
+        state.addProperty("tab", current == null ? "" : current.targetId);
+        return state;
+    }
 
     /** 是否连在浏览器级端点上（一条连接多个页签） */
     public synchronized boolean isFlatten() { return flatten; }
 
     /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
-    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); }
+    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); }
 
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
@@ -298,7 +313,7 @@ public class BrowserSession {
     public synchronized JsonObject receiptProbe(JsonObject args, String selector, boolean interactive) throws IOException {
         String label = text(args, "receiptFrame").trim().toLowerCase(Locale.ROOT);
         String frameSelector = text(args, "frameSelector");
-        if (label.isEmpty()) return reliability.probe(selector, frameSelector, interactive);
+        if (label.isEmpty()) return reliability().probe(selector, frameSelector, interactive);
         if (!frameSelector.isEmpty()) throw new IOException("frameSelector 与 receiptFrame 只能指定一个");
         AccessibilitySnapshot snapshot = current == null ? null : current.accessibilitySnapshot;
         if (snapshot == null) throw new IOException("ref 动作需要先执行 ax_snapshot；未执行");
@@ -307,19 +322,19 @@ public class BrowserSession {
         try { index = Integer.parseInt(label); } catch (RuntimeException invalid) { index = -1; }
         List<AccessibilitySnapshot.Frame> frames = snapshot.frames();
         if (index < 1 || index >= frames.size()) throw new IOException("receiptFrame 不是本次快照里的 frame: " + label);
-        return reliability.probeIn(frames.get(index), selector, interactive);
+        return reliability().probeIn(frames.get(index), selector, interactive);
     }
 
     /** 同 {@link #receiptProbe} 的探测范围，等到元素真正可见为止 */
     public synchronized JsonObject receiptWait(JsonObject args, String selector, int timeout) throws IOException {
-        if (text(args, "receiptFrame").trim().isEmpty()) return reliability.waitFor(selector, text(args, "frameSelector"), false, timeout);
+        if (text(args, "receiptFrame").trim().isEmpty()) return reliability().waitFor(selector, text(args, "frameSelector"), false, timeout);
         long end = BrowserReliability.deadline(timeout);
         JsonObject last;
         do {
             last = receiptProbe(args, selector, false);
             if (BrowserReliability.bool(last, "authRequired")) {
-                reliability.pause("检测到可见登录/验证码控件，需要人工接管");
-                throw new IOException(reliability.state().toString());
+                reliability().pause("检测到可见登录/验证码控件，需要人工接管");
+                throw new IOException(reliability().state().toString());
             }
             if (BrowserReliability.bool(last, "visible")) return last;
             ArtifactVerifier.pause(100);
@@ -363,6 +378,18 @@ public class BrowserSession {
             if (e.getMessage() != null && e.getMessage().startsWith("标签页不存在")) handle.reset();
             throw e;
         }
+    }
+
+    /**
+     * 同 {@link #withHandle}，只是这一次调用指定了页签（动作参数里的 targetId）：先确认那个页签还在，才把绑定改过去。
+     * 页签不存在时直接报「标签页不存在」，原来的绑定原样留着（以前是先改绑再报错，一次手误就把有效的绑定冲掉了）。
+     */
+    public synchronized <T> T withHandle(BrowserTabHandle handle, String targetId, TabCall<T> call) throws IOException {
+        if (targetId == null || targetId.isEmpty()) return withHandle(handle, call);
+        ensureConnected();
+        Tab tab = targetId.equals(current.targetId) ? current : lookupTab(targetId);   // 不存在就在这里抛「标签页不存在」
+        if (handle != null) handle.bind(tab.targetId);
+        return withHandle(handle, call);
     }
 
     private Tab lookupTab(String targetId) throws IOException {
@@ -747,6 +774,9 @@ public class BrowserSession {
         if (closed != null) tabBySession.remove(closed.sessionId);
         if (ownedTargetId.equals(targetId)) ownedTargetId = "";
         if (closed != null && closed == current) current = null;
+        // 这个页签的暂停 / 不确定还挂着就留着（同一个页签再打开，仍然要人工确认过才能继续）；空闲的删掉
+        BrowserReliability state = reliabilityByTab.get(targetId);
+        if (state != null && state.idle()) reliabilityByTab.remove(targetId);
         return "已关闭标签页: "+targetId;
     }
 
@@ -921,7 +951,7 @@ public class BrowserSession {
                 height = integer(viewport, "clientHeight", 0);
             }
         } catch (IOException ignored) { }
-        JsonObject page = reliability.probe("", "", false);
+        JsonObject page = reliability().probe("", "", false);
         List<AccessibilitySnapshot.Frame> parts = new ArrayList<AccessibilitySnapshot.Frame>();
         List<FrameInfo> ordered = orderFrames(frames);
         FrameInfo main = ordered.isEmpty() ? null : ordered.get(0);
@@ -1066,10 +1096,10 @@ public class BrowserSession {
         if (!expected.isEmpty() && !expected.equals("ax-" + snapshot.version())
                 && !expected.equals(String.valueOf(snapshot.version())))
             throw new IOException("stale_ax_snapshot: 页面快照已改变，请重新执行 ax_snapshot；未执行");
-        JsonObject beforePage = reliability.probe("", "", false);
+        JsonObject beforePage = reliability().probe("", "", false);
         if (BrowserReliability.bool(beforePage, "authRequired")) {
-            reliability.pause("检测到可见登录/验证码控件，需要人工接管");
-            throw new IOException(reliability.state().toString());
+            reliability().pause("检测到可见登录/验证码控件，需要人工接管");
+            throw new IOException(reliability().state().toString());
         }
         if (!snapshot.pageVersion().isEmpty()
                 && !snapshot.pageVersion().equals(text(beforePage, "pageVersion")))
@@ -1119,13 +1149,13 @@ public class BrowserSession {
                 throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
             Plan plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value);
             if (sideEffect) {
-                reliability.beginUncertain("ax_" + action + ":" + target.ref);
+                reliability().beginUncertain("ax_" + action + ":" + target.ref);
                 uncertainStarted = true;
             }
             JsonObject observed = executeRef(tab, target, objectGroup, plan, action, value, files(args));
             if (!"true".equals(value(observed, "executed"))) {
                 if (uncertainStarted) {
-                    reliability.finishUncertain();
+                    reliability().finishUncertain();
                     uncertainStarted = false;
                 }
                 definiteNoExecution = true;
@@ -1145,10 +1175,10 @@ public class BrowserSession {
                 if (!BrowserReliability.matches(after, text(args, "receiptText")))
                     throw new IOException("动作后回执等待超时");
             } else {
-                after = reliability.probe("", "", false);
+                after = reliability().probe("", "", false);
             }
             if (uncertainStarted) {
-                reliability.finishUncertain();
+                reliability().finishUncertain();
                 uncertainStarted = false;
             }
             JsonObject receipt = new JsonObject();
@@ -1164,15 +1194,15 @@ public class BrowserSession {
             receipt.add("afterPage", after);
             if ("click".equals(action)) receipt.add("receipt", after);   // 动作后核对到的那份回执
             receipt.add("executedNode", observed);
-            reliability.addReceipt(receipt);
+            reliability().addReceipt(receipt);
             return receipt;
         } catch (NotExecuted e) {
             definiteNoExecution = true;
             throw e;
         } catch (IOException e) {
             if (uncertainStarted) {
-                reliability.failedUncertain("AX ref 动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
-                throw new IOException(reliability.state().toString(), e);
+                reliability().failedUncertain("AX ref 动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
+                throw new IOException(reliability().state().toString(), e);
             }
             if (definiteNoExecution) throw e;
             throw new IOException(e.getMessage(), e);
@@ -1490,16 +1520,16 @@ public class BrowserSession {
     }
 
     public synchronized JsonObject visibleElement(String selector, String frame, int timeoutMs) throws IOException {
-        return reliability.waitFor(selector, frame == null ? "" : frame, false, timeoutMs);
+        return reliability().waitFor(selector, frame == null ? "" : frame, false, timeoutMs);
     }
 
     /** 固定语义交互入口；供验证工具复用，仍执行版本/登录/回执闩锁。 */
     public synchronized JsonObject verifiedClick(JsonObject args) throws IOException {
-        return reliability.act("click",args);
+        return reliability().act("click",args);
     }
 
     public synchronized JsonObject pageSnapshot(String selector, String frame) throws IOException {
-        return reliability.probe(selector,frame==null?"":frame,false);
+        return reliability().probe(selector,frame==null?"":frame,false);
     }
 
     public synchronized JsonObject downloadStatus(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed) throws Exception {
