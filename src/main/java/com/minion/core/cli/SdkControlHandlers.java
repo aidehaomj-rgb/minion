@@ -131,8 +131,8 @@ public final class SdkControlHandlers {
                     TrustedExecutable exe = TrustedExecutable.of(
                             TrustedExecutable.TYPE_MCP, s.name, "user", s.command, s.args, s.env,
                             jarDir == null ? "" : jarDir.toString(),
-                            TrustedExecutable.referencedScripts(
-                                    s.command + " " + String.join(" ", s.args), jarDir));
+                            // 与 McpManager.trustCheck 同口径：命令和每个参数各算一个词
+                            TrustedExecutable.referencedScripts(s.command, s.args, jarDir));
                     row.addProperty("trusted", gate.ensureTrusted(exe));
                     row.addProperty("connected", false);   // 未过 §10.9 不自动连接
                 } else {

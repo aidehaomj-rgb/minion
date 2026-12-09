@@ -49,6 +49,28 @@ public final class ShellWords {
         return out;
     }
 
+    /** cmd.exe 的分词规则（Windows 上的 hook、statusLine 是经 cmd /c 跑的）：只有双引号算引号，反斜杠是字面量
+     *  （C:\dir\hook.py 不会像在 bash 里那样被吃掉），^ 转义下一个字符。只用来找命令行里的文件路径 */
+    public static List<String> splitCmd(String command) {
+        List<String> out = new ArrayList<String>();
+        if (command == null) return out;
+        StringBuilder current = new StringBuilder();
+        boolean quoted = false, started = false;
+        for (int i = 0; i < command.length(); i++) {
+            char c = command.charAt(i);
+            if (c == '"') { quoted = !quoted; started = true; continue; }
+            if (c == '^' && !quoted && i + 1 < command.length()) { current.append(command.charAt(++i)); started = true; continue; }
+            if (!quoted && (c == ' ' || c == '\t')) {
+                if (started) { out.add(current.toString()); current.setLength(0); started = false; }
+                continue;
+            }
+            current.append(c);
+            started = true;
+        }
+        if (started) out.add(current.toString());
+        return out;
+    }
+
     /** NAME=VALUE，NAME 是合法的环境变量名（env 只把这种当成赋值，别的都当要执行的命令） */
     public static boolean isAssignment(String word) {
         int eq = word.indexOf('=');

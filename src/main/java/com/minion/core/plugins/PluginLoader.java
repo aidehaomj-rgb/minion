@@ -545,11 +545,10 @@ public final class PluginLoader {
                     server.env.put(e.getKey(), expandRoot(e.getValue().getAsString(), dir));
                 }
             }
-            StringBuilder cmdLike = new StringBuilder(server.command);
-            for (String a : server.args) cmdLike.append(' ').append(a);
+            // 命令和每个参数各算一个词（2026-12-09 审计 P0-3）：以前拼成一串再按空白切，带空格的脚本路径不进指纹
             trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
                     "user", server.command, server.args, server.env, "",
-                    TrustedExecutable.referencedScripts(cmdLike.toString(), dir));
+                    TrustedExecutable.referencedScripts(server.command, server.args, dir));
         } else {
             server.url = text(spec, "url", "");
             if (server.url.trim().isEmpty()) return null;

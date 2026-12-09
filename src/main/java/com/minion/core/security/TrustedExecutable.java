@@ -18,7 +18,7 @@ import java.util.TreeMap;
  *
  * <p>指纹 = SHA-256(scope、type、id、command、args、env、cwd、引用脚本 realpath+内容哈希)，
  * 任一变化即指纹变化——git pull/外部编辑/插件升级后的新内容必须重新批准。
- * 引用脚本从命令串中按空白分词提取（仅取 root 下真实存在的文件，上限 16 个、单文件 4MiB）。
+ * 引用脚本从命令串中按 shell 规则分词提取（仅取真实存在的文件，上限 16 个）。
  */
 public final class TrustedExecutable {
 
@@ -32,8 +32,6 @@ public final class TrustedExecutable {
 
     /** 引用脚本提取上限（分词数）；超出部分不纳入指纹（命令串本身已整体入指纹） */
     private static final int MAX_SCRIPT_TOKENS = 16;
-    /** 单个引用脚本参与哈希的大小上限 */
-    private static final long MAX_SCRIPT_BYTES = 4L * 1024 * 1024;
 
     public final String type;
     public final String id;
@@ -110,18 +108,44 @@ public final class TrustedExecutable {
     }
 
     /**
-     * 从命令串（含参数）提取引用脚本：按空白分词、剥引号，取 root 下真实存在的普通文件
+     * 从命令串（含参数）提取引用脚本：按 shell 的规则分词（引号里的空白不算分隔、引号去掉），取真实存在的普通文件
      * （≤16 个）。脚本路径变化或内容变化都会改变指纹。
+     *
+     * <p>2026-12-09 审计 P0-3：以前按空白切词再剥引号，带空格的路径被切碎——{@code python "C:\My Scripts\hook.py"}
+     * 取出来是 C:\My 和 Scripts\hook.py，哪个都不是文件，脚本内容不进指纹：批准之后把它改掉不用重新批准。
+     * 以前还把超过 4MiB 的文件直接丢掉，现在多大的都进指纹——哈希本来就是流式的，结果按 mtime + size 缓存。
+     *
+     * <p>命令串可能经 sh / Git Bash 跑（反斜杠是转义、单引号也是引号），在 Windows 上也可能经 cmd /c 跑
+     * （反斜杠是字面量、只有双引号算引号）。这里不知道调用方用哪个，所以两套规则都分一遍、取并集：
+     * Windows 插件钩子的 {@code C:\dir\hook.py} 按 cmd 规则才取得出来，{@code python "My Scripts\hook.py"} 两套结果相同。
      */
     public static List<Path> referencedScripts(String commandLike, Path root) {
         List<Path> out = new ArrayList<Path>();
         if (commandLike == null || root == null) return out;
-        String[] tokens = commandLike.trim().split("\\s+");
-        for (int i = 0; i < tokens.length && i < MAX_SCRIPT_TOKENS; i++) {
-            String t = tokens[i].replaceAll("^[\"']|[\"']$", "");
+        List<String> tokens = new ArrayList<String>(com.minion.core.security.bash.ShellWords.split(commandLike));
+        if (System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win"))
+            tokens.addAll(com.minion.core.security.bash.ShellWords.splitCmd(commandLike));
+        for (int i = 0; i < tokens.size() && i < MAX_SCRIPT_TOKENS; i++) {
+            String t = tokens.get(i);
             if (t.isEmpty()) continue;
             Path p = resolve(root, t);
-            if (p != null) out.add(p);
+            if (p != null && !out.contains(p)) out.add(p);
+        }
+        return out;
+    }
+
+    /** 命令和参数本来就分开的调用方（MCP stdio 的配置）走这一份：命令是一个词、每个参数是一个词，不在里面再分词。
+     *  args 为 null 时按命令串算 */
+    public static List<Path> referencedScripts(String command, List<String> args, Path root) {
+        if (args == null) return referencedScripts(command, root);
+        List<Path> out = new ArrayList<Path>();
+        if (root == null) return out;
+        List<String> tokens = new ArrayList<String>();
+        if (command != null && !command.isEmpty()) tokens.add(command);
+        for (String a : args) if (a != null && !a.isEmpty()) tokens.add(a);
+        for (int i = 0; i < tokens.size() && i < MAX_SCRIPT_TOKENS; i++) {
+            Path p = resolve(root, tokens.get(i));
+            if (p != null && !out.contains(p)) out.add(p);
         }
         return out;
     }
@@ -131,7 +155,7 @@ public final class TrustedExecutable {
             Path p = Paths.get(token);
             if (!p.isAbsolute()) p = root.resolve(p);
             p = p.toAbsolutePath().normalize();
-            return Files.isRegularFile(p) && Files.size(p) <= MAX_SCRIPT_BYTES ? p : null;
+            return Files.isRegularFile(p) ? p : null;
         } catch (Exception e) { return null; }
     }
 

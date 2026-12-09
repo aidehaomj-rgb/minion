@@ -325,13 +325,12 @@ public class McpManager {
     private void trustCheck(McpServer s) throws McpException {
         com.minion.core.security.TrustGate gate = trustGate;
         if (gate == null || !McpServer.STDIO.equals(McpServer.normalizedTransport(s.transport))) return;
-        StringBuilder cmdLike = new StringBuilder(s.command == null ? "" : s.command);
-        for (String a : s.args) cmdLike.append(' ').append(a);
         java.nio.file.Path confRoot = store.file() == null ? null : store.file().getParent();
+        // 命令和每个参数各算一个词（2026-12-09 审计 P0-3）：以前拼成一串再按空白切，带空格的脚本路径被切碎、不进指纹
         com.minion.core.security.TrustedExecutable spec = com.minion.core.security.TrustedExecutable.of(
                 com.minion.core.security.TrustedExecutable.TYPE_MCP, s.name, "user",
                 s.command, s.args, s.env, "",
-                com.minion.core.security.TrustedExecutable.referencedScripts(cmdLike.toString(), confRoot));
+                com.minion.core.security.TrustedExecutable.referencedScripts(s.command, s.args, confRoot));
         if (!gate.ensureTrusted(spec))
             throw new McpException("MCP 服务器 " + s.name + " 启动命令未通过持续信任复核（命令/参数/env 已变化或未批准，§10.9），已拒绝启动子进程");
     }

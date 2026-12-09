@@ -128,10 +128,9 @@ public class McpManagerManagedTest {
         Path pidFile = tmp.getRoot().toPath().resolve("mcp.pid");
         McpServer managed = pidServer("plugin:demo:fake", pidFile);
         ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar-trust").toPath());
-        String cmdLike = managed.command + " " + String.join(" ", managed.args);
         TrustedExecutable spec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:demo:mcp:fake", "user",
                 managed.command, managed.args, managed.env, "",
-                TrustedExecutable.referencedScripts(cmdLike, jar));
+                TrustedExecutable.referencedScripts(managed.command, managed.args, jar));   // 与被测代码同口径：命令、每个参数各一个词
         assertNull(m.registerManaged(managed, spec, store));
 
         m.ensureConnectedAsync(managed.name);
@@ -173,10 +172,9 @@ public class McpManagerManagedTest {
         Path pidFile = tmp.getRoot().toPath().resolve("mcp.pid");
         McpServer managed = pidServer("plugin:demo:fake", pidFile);
         ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar-trust").toPath());
-        String cmdLike = managed.command + " " + String.join(" ", managed.args);
         TrustedExecutable spec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:demo:mcp:fake", "user",
                 managed.command, managed.args, managed.env, "",
-                TrustedExecutable.referencedScripts(cmdLike, jar));
+                TrustedExecutable.referencedScripts(managed.command, managed.args, jar));   // 与被测代码同口径：命令、每个参数各一个词
         TrustedExecutable permission = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:demo:permissions",
                 "user", "permissions {}", Collections.singletonList("declare"), Collections.<String, String>emptyMap(),
                 jar.toString(), Collections.<java.nio.file.Path>emptyList());
