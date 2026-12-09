@@ -6,6 +6,7 @@ import com.minion.gui.dialog.ConfirmSheet;
 import javafx.application.Platform;
 
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.function.Consumer;
 
 /**
  * GUI 确认交互：工具线程 ask → Platform.runLater 投递 ConfirmSheet 底部卡片 →
@@ -25,19 +26,15 @@ public class GuiConfirmUi implements ConfirmUi {
     public Decision ask(String message) {
         if (Platform.isFxApplicationThread()) return Decision.REJECT;   // 见 askDetailed 的说明
         final LinkedBlockingQueue<Decision> q = new LinkedBlockingQueue<Decision>(1);
+        final Consumer<Decision> callback = q::offer;
         try {
             Platform.runLater(new Runnable() {
-                @Override public void run() { ConfirmSheet.show(message, q::offer); }
+                @Override public void run() { ConfirmSheet.show(message, callback); }
             });
         } catch (IllegalStateException e) {
             return Decision.REJECT; // FX toolkit 未启动（无 GUI 环境），防御性拒绝
         }
-        try {
-            return q.take();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return Decision.REJECT;
-        }
+        return await(q, callback);
     }
 
     /** §10.3 结构化富卡片；「允许并写规则」先记录用户编辑的规则文本再回决策 */
@@ -48,21 +45,17 @@ public class GuiConfirmUi implements ConfirmUi {
         if (Platform.isFxApplicationThread()) return Decision.REJECT;
         lastEditedRule = null;
         final LinkedBlockingQueue<Decision> q = new LinkedBlockingQueue<Decision>(1);
+        final Consumer<Decision> callback = q::offer;
         try {
             Platform.runLater(new Runnable() {
                 @Override public void run() {
-                    ConfirmSheet.show(ex, message, q::offer, text -> lastEditedRule = text);
+                    ConfirmSheet.show(ex, message, callback, text -> lastEditedRule = text);
                 }
             });
         } catch (IllegalStateException e) {
             return Decision.REJECT;
         }
-        try {
-            return q.take();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return Decision.REJECT;
-        }
+        return await(q, callback);
     }
 
     /** W13：界面工具包已启动、且主窗口已注册确认卡宿主，才支持冒泡
@@ -78,15 +71,13 @@ public class GuiConfirmUi implements ConfirmUi {
 
     /**
      * W13：后台的确认请求带着来源标记投到主界面的确认卡队列；调用线程阻塞到用户决定。
-     * 等待期间线程被中断（子 Agent 被取消 / 会话停止）时卡片随即撤掉——不留下一张点了也没人接收的卡。
-     * 撤卡与投卡都排在界面线程上，先后有保证：卡还没显示就从队列里出队，已显示就按拒绝收尾。
      */
     @Override
     public Decision askBubbled(final String source, final PermissionExplainer.Explanation ex, String message) {
         if (Platform.isFxApplicationThread()) return Decision.REJECT;
         lastEditedRule = null;
         final LinkedBlockingQueue<Decision> q = new LinkedBlockingQueue<Decision>(1);
-        final java.util.function.Consumer<Decision> callback = q::offer;
+        final Consumer<Decision> callback = q::offer;
         try {
             Platform.runLater(new Runnable() {
                 @Override public void run() {
@@ -97,6 +88,16 @@ public class GuiConfirmUi implements ConfirmUi {
         } catch (IllegalStateException e) {
             return Decision.REJECT;
         }
+        return await(q, callback);
+    }
+
+    /**
+     * 等用户点确认卡。等待期间线程被中断（回合被停止 / 子 Agent 被取消 / 会话关闭）时按拒绝返回，并且把卡片撤掉——
+     * 不留下一张点了也没人接收的卡：确认卡是一次只显示一张的队列，它留着，后面的确认（主 Agent 下一轮的、
+     * 后台子 Agent 冒泡的）就全排在它后面，用户不来点就一直不动（2026-12-10 审计 P1 #26：以前只有冒泡的卡撤，
+     * 主 Agent 自己的卡不撤）。撤卡与投卡都排在界面线程上，先后有保证：卡还没显示就从队列里出队，已显示就按拒绝收尾。
+     */
+    private Decision await(final LinkedBlockingQueue<Decision> q, final Consumer<Decision> callback) {
         try {
             return q.take();
         } catch (InterruptedException e) {

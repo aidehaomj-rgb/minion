@@ -330,6 +330,7 @@ public class SubAgentLoop {
         final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）；方法级：外层 InterruptedException 需访问
         deadlineAtMillis=System.currentTimeMillis()+executionTimeoutMillis;
         Thread timeoutWatchdog=startExecutionWatchdog();
+        runBudget.childTurn(true);   // 这次运行期间根任务的墙钟照常走（等用户的口径见 AgentRunBudget.childWait）
         try {
             while (true) {
                 // 中断路径：主循环 interrupt() 取消 in-flight 工具 future → 本线程中断 → 立即中止
@@ -811,6 +812,7 @@ public class SubAgentLoop {
             ui.onError("子 agent 异常: " + e.getMessage());
             return fail("子 agent 异常: " + e.getMessage());
         } finally {
+            runBudget.childTurn(false);
             finished = true;
             if (timeoutWatchdog != null) timeoutWatchdog.interrupt();
             List<Steer> leftover = new ArrayList<Steer>();
@@ -955,6 +957,10 @@ public class SubAgentLoop {
     /** 本次运行等用户决定的累计时长（毫秒） */
     public long userWaitMillis() { return userWaitMillis; }
     public int userWaits() { return userWaits; }
+    /** 看门狗读的那两个值：给测试按同样的读法抽查（都是 volatile 读） */
+    long userWaitStartedAt() { return userWaitStartedAt; }
+    long deadlineAtMillis() { return deadlineAtMillis; }
+    void deadlineAtMillis(long at) { deadlineAtMillis = at; }
 
     private boolean compactChild(boolean force) {
         reportProgress();   // 压缩是多次串行摘要请求，可达数分钟：不刷心跳的话主 Agent 看到的 idleSeconds 一路虚高，像卡住
@@ -1169,10 +1175,11 @@ public class SubAgentLoop {
     }
 
     /** 开始 / 结束等用户决定。开始时先登记“正在等待”再改时限，看门狗看到标记就不再按时限中断；
-     *  结束时把剩余时限原样接上——等了多久都不扣这个子任务的执行时限，idleSeconds 也不把等待算成卡住 */
-    private void userWaiting(boolean started) {
+     *  结束时把剩余时限原样接上——等了多久都不扣这个子任务的执行时限，idleSeconds 也不把等待算成卡住。
+     *  包内可见：测试按看门狗的读法抽查这两个值（{@link #userWaitStartedAt()}、{@link #deadlineAtMillis()}） */
+    void userWaiting(boolean started) {
         long now = System.currentTimeMillis();
-        runBudget.userWait(started);   // 根任务墙钟预算同样不含等用户的时间
+        runBudget.childWait(started);  // 根任务墙钟预算同样不含等用户的时间（主 Agent 自己还在干活时除外，见 AgentRunBudget.childWait）
         if (started) {
             remainingBeforeUserWait = Math.max(0, deadlineAtMillis - now);
             userWaitStartedAt = now;
@@ -1181,8 +1188,10 @@ public class SubAgentLoop {
         }
         if (userWaitStartedAt <= 0) return;
         long waited = now - userWaitStartedAt;
-        userWaitStartedAt = 0;
+        // 先把时限接回去，再清等待标记。看门狗是「先看标记、再看时限」：反过来写，它可能读到
+        // 「不在等了 + 等待前的旧时限」——用户想得比剩余时限久时，刚批准的子 Agent 会被判执行超时（2026-12-10 审计 P1 #26）
         deadlineAtMillis = now + remainingBeforeUserWait;
+        userWaitStartedAt = 0;
         userWaitMillis += waited;
         lastProgressAt = now;
         reportProgress();

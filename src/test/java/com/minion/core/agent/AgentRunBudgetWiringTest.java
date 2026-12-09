@@ -199,6 +199,45 @@ public class AgentRunBudgetWiringTest {
         }finally{answerer.interrupt();loop.shutdown();}
     }
 
+    /** 2026-12-10 审计 P1 #26：根回合在跑的时候，子 Agent 等用户不暂停根任务的墙钟；回合之外（整个任务停在等用户上）照旧暂停。
+     *  根回合的前后由 TurnDriver 打标记——这里从根回合里面的一个工具调用处看预算的状态 */
+    @Test public void whileARootTurnIsRunningAChildsWaitDoesNotPauseTheWallClock()throws Exception{
+        FakeLlmClient llm=new FakeLlmClient();
+        com.minion.core.llm.ToolCall probe=new com.minion.core.llm.ToolCall();
+        probe.id="p1";probe.name="probe";probe.arguments="{}";
+        llm.stopKind="task";
+        llm.addTurnWithTools(java.util.Collections.singletonList(probe),null);
+        llm.addTurn("看完了。"+AgentLoop.TASK_COMPLETE_MARKER);
+        Workspace ws=new Workspace(tmp.getRoot().getPath());
+        final AgentRunBudget budget=AgentRunBudget.of(0,WALL_LIMIT_MILLIS*20,0,0,0);
+        final java.util.List<String> seen=new java.util.ArrayList<String>();
+        ToolRegistry registry=new ToolRegistry();
+        registry.register(new com.minion.core.tools.Tool(){
+            @Override public String name(){return "probe";}
+            @Override public String description(){return "看一眼预算的状态";}
+            @Override public JsonObject schema(){return new JsonObject();}
+            @Override public com.minion.core.tools.ToolResult execute(JsonObject args){
+                budget.childWait(true);
+                try{seen.add("根回合里，子 Agent 在等用户：墙钟暂停="+budget.wallClockPaused());}
+                finally{budget.childWait(false);}
+                return com.minion.core.tools.ToolResult.success("ok");
+            }
+        });
+        Session session=Session.create(ws.workDir(),"test");
+        AgentLoop loop=new AgentLoop(llm,registry,new SystemPromptBuilder(null),
+                new ConfirmGate(Config.load(tmp.getRoot().toPath()),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),
+                new AgentUi(){},null,ws,session);
+        loop.runBudget=budget;
+        try{
+            loop.runUserTurn("看一下");
+            assertEquals(java.util.Collections.singletonList("根回合里，子 Agent 在等用户：墙钟暂停=false"),seen);
+            budget.childWait(true);
+            assertTrue("回合已经结束：整个任务停在等用户上，墙钟暂停",budget.wallClockPaused());
+            budget.childWait(false);
+            assertFalse(budget.wallClockPaused());
+        }finally{loop.shutdown();}
+    }
+
     private static String toolResultText(Session session,String toolName){
         for(com.minion.core.llm.Message message:session.messages)
             if(message.role==com.minion.core.llm.Message.Role.TOOL&&toolName.equals(message.name))

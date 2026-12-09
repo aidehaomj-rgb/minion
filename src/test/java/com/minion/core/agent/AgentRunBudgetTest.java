@@ -131,6 +131,72 @@ public class AgentRunBudgetTest {
         assertNotNull(budget.exhaustedReason());
     }
 
+    private static final long HOUR=3_600_000_000_000L;   // 纳秒
+
+    /** 2026-12-10 审计 P1 #26：子 Agent 等用户，只有整个任务都停在它身上时才暂停墙钟。
+     *  以前任何一段等待都暂停——后台一张没人点的确认卡，就能让还在干活的根任务不受运行时间上限约束 */
+    @Test public void aChildWaitingDoesNotPauseTheWallClockWhileAnyoneKeepsWorking(){
+        long[] now={0};
+        AgentRunBudget budget=AgentRunBudget.ofWithClock(3_600_000,()->now[0]);   // 根任务墙钟上限 1 小时
+        budget.beginRootRun();
+        budget.rootTurn(true);                 // 主 Agent 的回合在跑
+        budget.childTurn(true);                // 后台子 Agent 在跑
+        budget.childWait(true);                // 它冒泡了一张确认卡，用户没点
+        assertFalse(budget.wallClockPaused());
+        now[0]=2*HOUR;
+        assertEquals("主 Agent 还在干活：这两个小时照常计时",7_200_000,budget.elapsedMillis());
+        assertTrue(budget.exhaustedReason().contains("根任务运行时间达到上限"));
+
+        budget.rootTurn(false);                // 主 Agent 的回合结束了，只剩这个子 Agent 在等用户
+        assertTrue("整个任务停在等用户上：墙钟暂停",budget.wallClockPaused());
+        now[0]+=2*HOUR;
+        assertEquals(7_200_000,budget.elapsedMillis());
+
+        budget.childTurn(true);                // 另一个子 Agent 还在干活
+        assertFalse(budget.wallClockPaused());
+        now[0]+=HOUR/2;
+        assertEquals(7_200_000+1_800_000,budget.elapsedMillis());
+
+        budget.rootTurn(true);budget.rootBlockedOnChild(true);   // 主 Agent 回来了，在 child_wait 里等它们
+        assertTrue("主 Agent 阻塞着等子 Agent：子 Agent 在等用户就等于它在等用户",budget.wallClockPaused());
+        now[0]+=HOUR;
+        assertEquals(7_200_000+1_800_000,budget.elapsedMillis());
+        budget.rootBlockedOnChild(false);
+        assertFalse(budget.wallClockPaused());
+
+        budget.childWait(false);               // 用户点了
+        now[0]+=HOUR;
+        assertEquals("2 小时 + 半小时 + 1 小时照常计时",7_200_000+1_800_000+3_600_000,budget.elapsedMillis());
+        assertEquals("不计时的时间都记着：2 小时 + 1 小时",10_800_000,budget.userWaitMillis());
+    }
+
+    @Test public void theWallClockStillStopsWhenTheRootItselfIsWaitingOrTheTaskIsIdle(){
+        long[] now={0};
+        AgentRunBudget budget=AgentRunBudget.ofWithClock(3_600_000,()->now[0]);
+        budget.beginRootRun();
+        budget.rootTurn(true);
+        budget.childTurn(true);budget.childWait(true);budget.childWait(true);   // 两个子 Agent 都在等用户
+        assertFalse("主 Agent 还在跑：不暂停",budget.wallClockPaused());
+        budget.rootTurn(false);
+        assertTrue(budget.wallClockPaused());
+        now[0]=5*HOUR;
+        assertEquals(0,budget.elapsedMillis());
+        assertNull(budget.exhaustedReason());
+        budget.childWait(false);               // 一个不等了：另一个还在等，仍然暂停
+        assertTrue(budget.wallClockPaused());
+        now[0]+=HOUR;
+        budget.childWait(false);
+        now[0]+=HOUR;
+        assertEquals("没人等用户了：从停下的地方接着计时",3_600_000,budget.elapsedMillis());
+        budget.rootTurn(true);
+        budget.userWait(true);                 // 主 Agent 自己要问用户：不管谁在干活都暂停
+        assertTrue(budget.wallClockPaused());
+        now[0]+=HOUR;
+        budget.userWait(false);
+        assertEquals(3_600_000,budget.elapsedMillis());
+        budget.rootTurn(false);budget.childTurn(false);
+    }
+
     private static Usage usage(int total){
         Usage u=new Usage();u.inputTokens=total;u.totalTokens=total;return u;
     }

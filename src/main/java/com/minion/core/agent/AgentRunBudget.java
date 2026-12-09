@@ -22,7 +22,10 @@ public final class AgentRunBudget {
     private final AtomicLong children=new AtomicLong();
     private final AtomicLong manualRetries=new AtomicLong();
     private final Object userWaitLock=new Object();
-    private long userWaitNanos,userWaitDepth,userWaitStarted;
+    /** 已经结算的「等用户」时间；waiting 表示眼下正在等的一段（从 waitingSince 起） */
+    private long userWaitNanos,waitingSince;
+    private boolean waiting;
+    private int rootWaitDepth,childWaitDepth,rootTurnDepth,childTurnDepth,rootBlockedDepth;
 
     private AgentRunBudget(long maxTokens,long maxWallMillis,long maxRequests,long maxChildren,long maxManualRetries){
         this(maxTokens,maxWallMillis,maxRequests,maxChildren,maxManualRetries,System::nanoTime);
@@ -49,7 +52,8 @@ public final class AgentRunBudget {
         long now=nanoClock.getAsLong();
         synchronized(userWaitLock){
             startedNanos.set(now);
-            userWaitNanos=0;userWaitDepth=0;userWaitStarted=0;
+            userWaitNanos=0;waitingSince=0;waiting=false;
+            rootWaitDepth=0;childWaitDepth=0;rootTurnDepth=0;childTurnDepth=0;rootBlockedDepth=0;
         }
         tokens.set(0);requests.set(0);children.set(0);manualRetries.set(0);
     }
@@ -57,19 +61,76 @@ public final class AgentRunBudget {
     /** 主 Agent 开始 / 结束等用户。嵌套或并发询问只算一段，新任务复位后的迟到结束直接丢弃。 */
     public void userWait(boolean started){
         synchronized(userWaitLock){
-            long now=nanoClock.getAsLong();
-            if(started){
-                if(userWaitDepth++==0)userWaitStarted=now;
-                return;
-            }
-            if(userWaitDepth==0)return;
-            if(--userWaitDepth==0){
-                userWaitNanos+=Math.max(0,now-userWaitStarted);
-                userWaitStarted=0;
-            }
+            if(started)rootWaitDepth++;
+            else if(rootWaitDepth>0)rootWaitDepth--;
+            settle();
         }
     }
-    private long waitingNanos(long now){return userWaitDepth>0?Math.max(0,now-userWaitStarted):0;}
+
+    /**
+     * 子 Agent（后台子任务、团队成员）开始 / 结束等用户。只有整个任务都停在等用户上时才暂停墙钟：
+     * 主 Agent 或别的子 Agent 还在跑的这段时间是实实在在在消耗，照常计时（2026-12-10 审计 P1 #26）。
+     * 以前任何一段等待都暂停整个根任务的墙钟：后台一张没人点的确认卡，就能让还在干活的根任务不受运行时间上限约束。
+     * 主 Agent 自己在等（{@link #userWait}）、或者它正阻塞着等子 Agent（{@link #rootBlockedOnChild}）时不受此限。
+     */
+    public void childWait(boolean started){
+        synchronized(userWaitLock){
+            if(started)childWaitDepth++;
+            else if(childWaitDepth>0)childWaitDepth--;
+            settle();
+        }
+    }
+
+    /** 子 Agent 开始 / 结束运行（SubAgentLoop 在一次运行的前后调用）：用来分辨「都停在等用户」和「还有别的子 Agent 在干活」。 */
+    public void childTurn(boolean running){
+        synchronized(userWaitLock){
+            if(running)childTurnDepth++;
+            else if(childTurnDepth>0)childTurnDepth--;
+            settle();
+        }
+    }
+
+    /** 根回合开始 / 结束（TurnDriver 在每个根回合前后调用）。根回合没在跑的期间，子 Agent 等用户照样不计时。 */
+    public void rootTurn(boolean running){
+        synchronized(userWaitLock){
+            if(running)rootTurnDepth++;
+            else if(rootTurnDepth>0)rootTurnDepth--;
+            settle();
+        }
+    }
+
+    /** 主 Agent 阻塞着等子 Agent（child_wait）：这段时间它什么也没干，子 Agent 在等用户就等于它在等用户。 */
+    public void rootBlockedOnChild(boolean blocked){
+        synchronized(userWaitLock){
+            if(blocked)rootBlockedDepth++;
+            else if(rootBlockedDepth>0)rootBlockedDepth--;
+            settle();
+        }
+    }
+
+    /** 此刻该不该暂停墙钟：主 Agent 自己在等；或者有子 Agent 在等，而整个任务已经停在它身上
+     *  （主 Agent 没在跑、也没有别的子 Agent 在干活），或者主 Agent 正阻塞着等它。调用方持 userWaitLock */
+    private boolean pauses(){
+        if(rootWaitDepth>0)return true;
+        if(childWaitDepth==0)return false;
+        return rootBlockedDepth>0||(rootTurnDepth==0&&childTurnDepth<=childWaitDepth);
+    }
+
+    /** 状态变了之后结一次账：进入等待记下起点，离开等待把这一段累加进不计时的时间。调用方持 userWaitLock */
+    private void settle(){
+        long now=nanoClock.getAsLong();
+        if(pauses()){
+            if(!waiting){waiting=true;waitingSince=now;}
+        }else if(waiting){
+            userWaitNanos+=Math.max(0,now-waitingSince);
+            waiting=false;
+        }
+    }
+
+    private long notRunningNanos(long now){return userWaitNanos+(waiting?Math.max(0,now-waitingSince):0);}
+
+    /** 此刻墙钟是不是停着（等用户）。测试与诊断用 */
+    boolean wallClockPaused(){synchronized(userWaitLock){return waiting;}}
 
     public void beginRequest(){requests.incrementAndGet();}
     /** 原子准入：最多恰好放行 N 个子 Agent；超额时计数不增加。 */
@@ -121,14 +182,11 @@ public final class AgentRunBudget {
     public long elapsedMillis(){
         synchronized(userWaitLock){
             long now=nanoClock.getAsLong();
-            return Math.max(0,now-startedNanos.get()-userWaitNanos-waitingNanos(now))/1_000_000L;
+            return Math.max(0,now-startedNanos.get()-notRunningNanos(now))/1_000_000L;
         }
     }
     public long userWaitMillis(){
-        synchronized(userWaitLock){
-            long now=nanoClock.getAsLong();
-            return (userWaitNanos+waitingNanos(now))/1_000_000L;
-        }
+        synchronized(userWaitLock){return notRunningNanos(nanoClock.getAsLong())/1_000_000L;}
     }
     public long tokens(){return tokens.get();}
     public long requests(){return requests.get();}

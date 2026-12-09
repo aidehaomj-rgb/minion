@@ -1049,19 +1049,13 @@ final class ChildOrchestrationFacade {
                 ChildTaskHost current=agentLoop.childHost;
                 nothingToWait=!backgroundChildrenBusy()&&(current==null||!current.matches()||!current.onlyExecuting());
             }
-            if("child_wait".equals(action)){
-                // §8.1 后台子Agent纳入等待：先等后台子任务，再把剩余预算交给协调队列（同一超时预算）
-                long budget=10000;
-                budget=ToolArguments.longVal(args,"timeoutMillis",budget);
-                budget=Math.max(0,Math.min(30000,budget));
-                long end=System.currentTimeMillis()+budget;
-                waitBackgroundChildren(budget);
-                args=args.deepCopy();args.addProperty("timeoutMillis",Math.max(0,end-System.currentTimeMillis()));
-            }
-            ChildTaskHost host=agentLoop.coordination();
-            com.minion.core.checkpoint.CheckpointStore checkpoints=new com.minion.core.checkpoint.CheckpointStore(java.nio.file.Paths.get(agentLoop.workspace.workDir()),java.nio.file.Paths.get(agentLoop.workspace.workDir(),".minion","checkpoints",agentLoop.session.id));
-            host.refreshMerges(agentLoop.workspace,checkpoints);
-            ToolResult result=host.control(args);
+            // child_wait 期间主 Agent 阻塞着等子 Agent，什么也没干：这时子 Agent 在等用户，就等于主 Agent 在等用户，
+            // 根任务的墙钟不扣（AgentRunBudget.rootBlockedOnChild，2026-12-10 审计 P1 #26）
+            boolean waitingOnChildren="child_wait".equals(action);
+            ToolResult result;
+            if(waitingOnChildren)agentLoop.runBudget.rootBlockedOnChild(true);
+            try{ result=waitThenControl(action,args); }
+            finally{ if(waitingOnChildren)agentLoop.runBudget.rootBlockedOnChild(false); }
             if(("child_status".equals(action)||"child_wait".equals(action))&&result.ok){
                 // 实际阻塞时长留给控制循环检测：child_wait 立即返回=当时已没有可等的子任务
                 if("child_wait".equals(action))agentLoop.lastChildWaitIdle = nothingToWait;
@@ -1070,6 +1064,23 @@ final class ChildOrchestrationFacade {
             return result;
         }catch(InterruptedException e){Thread.currentThread().interrupt();return ToolResult.errorWithoutSideEffects("等待子任务已取消");}
         catch(Exception e){return ToolResult.errorWithoutSideEffects("子任务控制未通过: "+e.getMessage());}
+    }
+
+    /** child_wait 的阻塞部分：先等后台子任务，再把剩下的超时交给协调队列 */
+    private ToolResult waitThenControl(String action,JsonObject args)throws Exception{
+        if("child_wait".equals(action)){
+            // §8.1 后台子Agent纳入等待：先等后台子任务，再把剩余预算交给协调队列（同一超时预算）
+            long budget=10000;
+            budget=ToolArguments.longVal(args,"timeoutMillis",budget);
+            budget=Math.max(0,Math.min(30000,budget));
+            long end=System.currentTimeMillis()+budget;
+            waitBackgroundChildren(budget);
+            args=args.deepCopy();args.addProperty("timeoutMillis",Math.max(0,end-System.currentTimeMillis()));
+        }
+        ChildTaskHost host=agentLoop.coordination();
+        com.minion.core.checkpoint.CheckpointStore checkpoints=new com.minion.core.checkpoint.CheckpointStore(java.nio.file.Paths.get(agentLoop.workspace.workDir()),java.nio.file.Paths.get(agentLoop.workspace.workDir(),".minion","checkpoints",agentLoop.session.id));
+        host.refreshMerges(agentLoop.workspace,checkpoints);
+        return host.control(args);
     }
 
     /** 重试的子 Agent 要知道上一轮为什么失败、做到哪：以前它拿到的分工文本和第一次一模一样，只能靠主 Agent 的 sideEffectsChecked 兜底 */

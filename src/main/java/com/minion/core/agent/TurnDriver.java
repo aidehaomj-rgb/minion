@@ -118,7 +118,18 @@ final class TurnDriver {
         }
         // 路线图 T16：异步发起意图检查（默认 OFF 时只推进回合序号）；结论只在 prepareTurn 里、确认是交互式新任务时才采纳
         agentLoop.intentGate.beginTurn(input, images, agentLoop.llm, agentLoop.scheduledTurn, agentLoop.session.taskState.keepsTask(input, forceNewTask));
-        agentLoop.runTurnForCollaborator(input,images,forceNewTask,false);
+        inRootTurn(() -> agentLoop.runTurnForCollaborator(input,images,forceNewTask,false));
+    }
+
+    /**
+     * 根回合的前后给根任务预算打个标记（AgentRunBudget.rootTurn）：根回合在跑的这段时间里，子 Agent / 团队成员等用户
+     * 不再暂停根任务的墙钟——主 Agent 还在干活，时间是实实在在在消耗的。只有重置根预算的循环（主 Agent 自己）才算根回合
+     * （2026-12-10 审计 P1 #26）。
+     */
+    private void inRootTurn(Runnable body){
+        if(!agentLoop.resetRunBudgetOnRootTurn){body.run();return;}
+        agentLoop.runBudget.rootTurn(true);
+        try{body.run();}finally{agentLoop.runBudget.rootTurn(false);}
     }
 
     /** A timer/file-triggered turn cannot silently acquire write, shell or child-agent permissions. */
@@ -177,7 +188,7 @@ final class TurnDriver {
         agentLoop.refreshTaskBudgetUsage();
         if(agentLoop.interrupted || Thread.currentThread().isInterrupted()
                 || !agentLoop.session.taskState.beginAutomaticContinuation()) return false;
-        agentLoop.runTurnForCollaborator(null,null,false,true);
+        inRootTurn(() -> agentLoop.runTurnForCollaborator(null,null,false,true));
         return true;
     }
 

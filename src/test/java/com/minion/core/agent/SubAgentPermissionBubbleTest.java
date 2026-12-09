@@ -302,6 +302,63 @@ public class SubAgentPermissionBubbleTest {
         assertTrue("预算口径里记下了等用户的时间", budget.userWaitMillis() >= 1500);
     }
 
+    /** 2026-12-10 审计 P1 #26：主 Agent 还在干活的时候，后台子 Agent 等用户不暂停根任务的墙钟——这段时间是实实在在在消耗的 */
+    @Test public void aChildWaitingWhileTheRootKeepsWorkingStillBurnsTheRootWallClock() throws Exception {
+        FakeLlmClient llm = new FakeLlmClient();
+        ToolRegistry tools = new ToolRegistry(); tools.register(tool("risky"));
+        llm.addTurnWithTools(Collections.singletonList(call("k1", "risky", "{\"target\":\"report.docx\"}")), null);
+        llm.addTurn("已完成");
+        BubbleUi ui = new BubbleUi();
+        SubAgentLoop sub = child(llm, tools, ui);
+        AgentRunBudget budget = AgentRunBudget.of(0, 1200, 0, 0, 0);   // 根任务墙钟预算 1.2 秒
+        sub.runBudget = budget;
+        budget.beginRootRun();
+        budget.rootTurn(true);                     // 主 Agent 的回合在跑，并没有停下来等这个子 Agent
+        Run run = new Run(sub, tmp.getRoot().toPath());
+        assertTrue(ui.asked.await(10, TimeUnit.SECONDS));
+        Thread.sleep(1800);                        // 用户想了 1.8 秒，比墙钟预算还长
+        assertTrue("子 Agent 自己的执行时限不扣：它还在等", run.thread.isAlive());
+        ui.decisions.offer(ConfirmUi.Decision.APPROVE);
+        String result = run.done();
+        assertTrue("主 Agent 一直在干活：等用户的这段时间照常计入根任务墙钟：" + result,
+                result.contains("【budget】") && result.contains("根任务运行时间达到上限"));
+        assertEquals("批准的那次操作执行了", 1, executed.get());
+    }
+
+    /**
+     * 2026-12-10 审计 P1 #26：等用户结束时先把时限接回去、再清等待标记。反过来写，看门狗（先看标记、再看时限）
+     * 可能读到「不在等了 + 等待前的旧时限」——用户想得比剩余时限久时，刚批准的子 Agent 会被判执行超时。
+     * 这里按看门狗的读法反复抽查这两个值；用例跑在改动关掉的状态下会读到错配的一对。
+     */
+    @Test public void afterAWaitEndsTheWatchdogNeverSeesTheOldDeadline() throws Exception {
+        final SubAgentLoop sub = child(new FakeLlmClient(), new ToolRegistry(), new BubbleUi());
+        sub.deadlineAtMillis(System.currentTimeMillis() + 3_600_000);   // 执行时限还剩一小时
+        final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        final AtomicInteger stale = new AtomicInteger();
+        Thread watchdog = new Thread(() -> {
+            // 和 startExecutionWatchdog 同样的读法：先看标记，再看时限。两个值不是原子读的：时限前后各读一次、
+            // 两次是同一个值才算同一轮写进去的——期间子 Agent 又开始等了的那一组不算
+            while (!stop.get()) {
+                long before = sub.deadlineAtMillis();
+                long startedAt = sub.userWaitStartedAt();
+                long after = sub.deadlineAtMillis();
+                if (startedAt <= 0 && before == after && after < System.currentTimeMillis() - 60_000) stale.incrementAndGet();   // 不在等了，时限却早就过了
+            }
+        }, "test-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        try {
+            sub.userWaiting(true);
+            long expired=System.currentTimeMillis()-120_000;
+            for (int i = 0; i < 20000; i++) {
+                sub.deadlineAtMillis(expired-i);           // 用户想得比剩余时限久：旧时限早就过了（每轮的旧时限各不相同）
+                sub.userWaiting(false);
+                sub.userWaiting(true);
+            }
+        } finally { stop.set(true); watchdog.join(10000); }
+        assertEquals("看门狗读到了「不在等 + 等待前的旧时限」", 0, stale.get());
+    }
+
     @Test public void uiWithoutBubbleSupport_keepsFailClosedBehaviour() throws Exception {
         FakeLlmClient llm = new FakeLlmClient();
         ToolRegistry tools = new ToolRegistry(); tools.register(tool("risky"));

@@ -212,7 +212,10 @@ final class ToolExecutor {
 
     ToolResult runOneTool(ToolCall call,AgentLoop.ToolOwner owner) throws Exception {
         AgentRunBudget budget=agentLoop.runBudget;
-        return ConfirmGate.withUserWaitListener(started->budget.userWait(started),
+        // 主 Agent 自己的工具在等用户 = 它在等。团队成员的循环不重置根预算：它的工具在等用户按子 Agent 算——
+        // 主 Agent 还在干活的那段时间墙钟照常走（AgentRunBudget.childWait，2026-12-10 审计 P1 #26）
+        boolean rootLoop=agentLoop.resetRunBudgetOnRootTurn;
+        return ConfirmGate.withUserWaitListener(started->{if(rootLoop)budget.userWait(started);else budget.childWait(started);},
                 ()->runOneToolInScope(call,owner));
     }
 
