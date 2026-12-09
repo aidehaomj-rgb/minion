@@ -143,21 +143,8 @@ public final class ProjectMemoryStore {
         String source = "会话 " + (sessionId == null ? "未知" : sessionId)
                 + "；触发=" + safeToken(candidate.trigger)
                 + "；确定性自动候选，未调用模型，待人工核验";
-        Entry entry = remember(candidate.type, text, source);
-        synchronized (mutationLock()) {
-            Entry stored = rawRead(entry.id);
-            if (stored.verified) return stored;
-            if (stored.candidate) return stored;
-            stored.candidate = true;
-            stored.candidateTrigger = safeToken(candidate.trigger);
-            stored.evidenceQuote = candidate.evidenceQuote == null ? ""
-                    : candidate.evidenceQuote.length() > 1200
-                    ? candidate.evidenceQuote.substring(0, 1200) : candidate.evidenceQuote;
-            stored.confidence = Math.max(0, Math.min(1, candidate.confidence));
-            stored.updatedAt = System.currentTimeMillis();
-            write(stored);
-            return stored;
-        }
+        return proposeAsCandidate(candidate.type, text, source, null, safeToken(candidate.trigger),
+                candidate.evidenceQuote, candidate.confidence);
     }
 
     /** W16：空闲整理从近期会话里提炼出的候选。只进待核验区（要不要自动核验由调用方按 memory.autoApproveVerified
@@ -169,19 +156,30 @@ public final class ProjectMemoryStore {
         if (content.length() < 6 || content.length() > 4000)
             throw new IllegalArgumentException("候选记忆内容须为 6–4000 字符");
         if (confidence < AutoDreamExtractor.MIN_CONFIDENCE) return null;
-        Entry entry = remember(type, content, source, details);
+        return proposeAsCandidate(type, content, source, details, "dream", evidenceQuote, confidence);
+    }
+
+    /** 候选落库（回合末的确定性候选和空闲整理的候选都走这里）：一次加锁、一次落盘——新建的条目直接以“待核验候选”的身份
+     *  写下去。以前先写成普通条目、再加锁读出来改一遍：中间那一瞬它算一条普通记忆，还多留一份内容相同的修订副本
+     *  （2026-12-10 审计 P1 #33）。同文的旧条目已经核验过、或者已经是候选的，原样返回。 */
+    private Entry proposeAsCandidate(String type, String text, String source, Details details,
+                                     String trigger, String evidenceQuote, double confidence) throws IOException {
         synchronized (mutationLock()) {
-            Entry stored = rawRead(entry.id);
-            if (stored.verified || stored.candidate) return stored;
-            stored.candidate = true;
-            stored.candidateTrigger = "dream";
-            stored.evidenceQuote = evidenceQuote == null ? ""
-                    : evidenceQuote.length() > 1200 ? evidenceQuote.substring(0, 1200) : evidenceQuote;
-            stored.confidence = Math.max(0, Math.min(1, confidence));
+            Entry stored = remember(type, text, source, details, fresh -> markCandidate(fresh, trigger, evidenceQuote, confidence));
+            if (stored.verified || stored.candidate) return rawRead(stored.id);
+            markCandidate(stored, trigger, evidenceQuote, confidence);   // remember 找到了同文、还没核验的普通旧条目
             stored.updatedAt = System.currentTimeMillis();
             write(stored);
             return stored;
         }
+    }
+
+    private static void markCandidate(Entry entry, String trigger, String evidenceQuote, double confidence) {
+        entry.candidate = true;
+        entry.candidateTrigger = trigger;
+        entry.evidenceQuote = evidenceQuote == null ? ""
+                : evidenceQuote.length() > 1200 ? evidenceQuote.substring(0, 1200) : evidenceQuote;
+        entry.confidence = Math.max(0, Math.min(1, confidence));
     }
 
     /** 另一个会话提炼出同一条待核验候选：置信度取高者，来源里补上那个会话，方便人工核对 */
@@ -227,6 +225,14 @@ public final class ProjectMemoryStore {
     }
 
     public Entry remember(String type, String text, String source, Details details) throws IOException {
+        return remember(type, text, source, details, null);
+    }
+
+    /** 只对这次新建的条目、在第一次落盘之前调用（比如直接以“待核验候选”的身份落盘，不用写第二遍） */
+    private interface FirstWrite { void apply(Entry fresh) throws IOException; }
+
+    private Entry remember(String type, String text, String source, Details details, FirstWrite beforeFirstWrite)
+            throws IOException {
         synchronized (mutationLock()) {
             String kind = type == null ? "" : type.toLowerCase(Locale.ROOT).trim();
             if (!("user".equals(kind) || "feedback".equals(kind) || "identity".equals(kind) || "project".equals(kind)
@@ -254,6 +260,7 @@ public final class ProjectMemoryStore {
             entry.updatedAt = entry.createdAt;
             entry.verified = false; // Tool approval authorizes writing; it does not prove a claim is true.
             applyDetails(entry, details);
+            if (beforeFirstWrite != null) beforeFirstWrite.apply(entry);
             Files.createDirectories(entries);
             write(entry);
             return entry;

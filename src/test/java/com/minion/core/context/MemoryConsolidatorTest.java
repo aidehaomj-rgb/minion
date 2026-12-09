@@ -85,6 +85,20 @@ public class MemoryConsolidatorTest {
                 .sessionGate(sessions, System.currentTimeMillis()));
     }
 
+    /** 排队文件不是会话：以前 <id>.queue.json 也算一个“新会话”，几个排队文件就能把会话门凑开（2026-12-10 审计 P1 #31） */
+    @Test public void queueFilesDoNotCountAsFreshSessions() throws Exception {
+        Path project = root();
+        Path sessions = project.resolve("sessions");
+        Files.createDirectories(sessions);
+        for (int i = 0; i < 4; i++)
+            Files.write(sessions.resolve("s" + i + ".json"), "{}".getBytes(StandardCharsets.UTF_8));
+        for (int i = 0; i < 6; i++)
+            Files.write(sessions.resolve("s" + i + ".queue.json"), "[]".getBytes(StandardCharsets.UTF_8));
+        String blocked = new MemoryConsolidator(project, "current", 24).sessionGate(sessions, System.currentTimeMillis());
+        assertNotNull("只有 4 个会话：不够 5 个", blocked);
+        assertTrue(blocked, blocked.contains("新会话 4 < 5"));
+    }
+
     /** 进程锁：死 PID（不存在的进程）可抢占；锁内容为本机 PID */
     @Test public void lockGateSeizesDeadHolderPid() throws Exception {
         Path project = root();

@@ -113,6 +113,30 @@ public class SessionManagerDreamWiringTest {
         } finally { m.shutdown(); }
     }
 
+    /** 有对话正在跑的时候不发起带模型的整理（侧路请求会抢它正用的带宽）；跑完了再排就照常（2026-12-10 审计 P1 #33） */
+    @Test public void aRunningConversationPostponesTheModelDream() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        WorkspaceManager ws = WorkspaceManager.load(jar);
+        Path project = prepare(ws, "project");
+        Manager m = new Manager(Config.load(jar), jar, ws, ModelManager.load(jar));
+        try {
+            m.switchWorkspace("projA");
+            SessionHandle h = m.createSession("还在跑");
+            finishedConversations(jar);
+            ((FakeLlmClient) h.llm).compressResult = BUILD_ANSWER;
+            h.running = true;
+            m.dreamNow(h);
+            assertFalse("有对话在跑：没起后台整理", MemoryConsolidator.dreaming(project));
+            assertTrue("什么都没写", new ProjectMemoryStore(project).list().isEmpty());
+            assertFalse("连锁文件都没动", Files.exists(project.resolve(".minion/.consolidate-lock")));
+
+            h.running = false;
+            m.dreamNow(h);
+            awaitDream(project);
+            assertEquals("空闲下来再排：照常提炼", 1, new ProjectMemoryStore(project).list().size());
+        } finally { m.shutdown(); }
+    }
+
     /** 没有可用模型（或开关关着）时的行为 */
     @Test public void withoutAModelOnlyTheIndexIsRebuiltAndTheSwitchTurnsItOff() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();

@@ -370,9 +370,12 @@ public class SessionManager {
         if (ctx != null) attemptDream(ctx, h.id, reviewClient(ctx));
     }
 
-    /** 真正发起整理（到点后调用）。有模型：后台线程读会话提炼候选；没有：只重建索引 */
+    /** 真正发起整理（到点后调用）。有模型：后台线程读会话提炼候选；没有：只重建索引。
+     *  有对话正在跑的时候不发起带模型的那一种：侧路请求会抢它正用的带宽。排下去的 5 分钟里、或者两次整点之间，
+     *  用户完全可能接着问（2026-12-10 审计 P1 #33）；等下次空闲窗口 / 下个整点再试 */
     private void attemptDream(WorkspaceCtx ctx, String sessionId, com.minion.core.llm.LlmClient review) {
         if (!config.memoryDreamEnabled() || ctx == null) return;
+        if (!shouldDreamWithModel(ctx, review)) return;
         Path root = Paths.get(ctx.workspace.workDir());
         Path sessions = WorkspaceManager.sessionDirFor(jarDir, ctx.name);
         if (review == null)
@@ -380,6 +383,16 @@ public class SessionManager {
         else
             com.minion.core.context.MemoryConsolidator.dreamAsync(review, config.memoryAutoApproveVerified(),
                     root, sessionId, sessions, config.memoryDreamMinHours());
+    }
+
+    /** 这次要不要往下走：带模型的整理要求这个空间里没有对话在跑；只重建索引的那一种不受影响 */
+    static boolean shouldDreamWithModel(WorkspaceCtx ctx, com.minion.core.llm.LlmClient review) {
+        if (review == null) return true;
+        if (anyRunning(ctx)) {
+            DiagnosticLog.info("memory-dream", "跳过整理：这个空间里有对话正在运行");
+            return false;
+        }
+        return true;
     }
     public com.minion.core.agent.LocalJobs jobs(SessionHandle h)throws java.io.IOException { return runtimeConfigurer.jobs(h); }
 

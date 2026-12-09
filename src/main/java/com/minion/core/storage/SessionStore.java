@@ -172,7 +172,20 @@ public class SessionStore {
         return session;
     }
 
-    /** Small independent journal: GUI can persist queued work without touching live message arrays. */
+    /** 这个会话最近一次有新内容的时间：快照文件与事件日志里最新的那个。快照要攒够 20 次状态保存才重写一份，
+     *  只看它会把刚聊了几轮的会话当成很久没动（2026-12-10 审计 P1 #31） */
+    public long lastActivityMillis(String id) throws IOException {
+        if (id == null || !id.matches("[A-Za-z0-9_-]{1,100}")) throw new IOException("Invalid session ID");
+        long latest = 0;
+        Path snapshot = dir.resolve(id + ".json");
+        if (Files.isRegularFile(snapshot)) latest = Files.getLastModifiedTime(snapshot).toMillis();
+        Path events = dir.resolve(".events").resolve(id);
+        if (Files.isDirectory(events))
+            try (java.nio.file.DirectoryStream<Path> files = Files.newDirectoryStream(events, "*.json")) {
+                for (Path file : files) latest = Math.max(latest, Files.getLastModifiedTime(file).toMillis());
+            }
+        return latest;
+    }
     public void saveQueue(Session session) throws IOException {
         synchronized(session.queuedTasks) {
             Files.createDirectories(dir);

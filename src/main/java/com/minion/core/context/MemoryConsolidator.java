@@ -96,6 +96,7 @@ public final class MemoryConsolidator {
         try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(sessionsDir, "*.{json,jsonl}")) {
             for (Path p : ds) {
                 String name = p.getFileName().toString();
+                if (name.endsWith(".queue.json")) continue;   // 排队文件不是会话：以前也算一个“新会话”，凑数把门凑开了
                 if (currentSessionId != null && name.startsWith(currentSessionId)) continue;
                 try {
                     if (Files.getLastModifiedTime(p).toMillis() > last) fresh++;
