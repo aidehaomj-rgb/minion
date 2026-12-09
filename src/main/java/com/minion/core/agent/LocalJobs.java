@@ -1,6 +1,7 @@
 package com.minion.core.agent;
 
 import com.google.gson.*;
+import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.tools.*;
 import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,8 @@ public final class LocalJobs {
         /** W14：用户在工作台明确授予的扩展能力（{@link AutomationGrants}）；写交付目录时指定的项目内目录 */
         public List<String> grants=new ArrayList<String>();
         public String deliverDir="";
+        /** 扩展授权的封条（{@link GrantSeal}），盖在整条任务定义上；没有扩展授权的记录不带 */
+        public String grantsProof;
         public long lastRun;
         public List<String> allowedTools=new ArrayList<String>(Arrays.asList("Read","ViewImage","Glob","Grep","Knowledge"));
     }
@@ -34,11 +37,19 @@ public final class LocalJobs {
     private static final Gson G=new GsonBuilder().setPrettyPrinting().create();
     private final Workspace workspace;
     private final Path path;
+    /** 这份账本属于哪个对话（封条里带着会话号：别的对话的账本里照抄一条带授权的记录也对不上） */
+    private final String sessionId;
+    /** 扩展授权的封条；null = 没有密钥的账本，认不了扩展授权（带授权的记录加载时收回，也存不了带授权的任务） */
+    private final GrantSeal seal;
     private List<Job> jobs;
     private final Map<String,Long> next=new HashMap<String,Long>(),stableAt=new HashMap<String,Long>();
     private final Map<String,String> seen=new HashMap<String,String>();
     private String active;
-    public LocalJobs(Workspace w,Path root)throws IOException {workspace=w;path=root.resolve("jobs.json");guard();
+    /** 不带封条的账本：只用于不涉及扩展授权的场合 */
+    public LocalJobs(Workspace w,Path root)throws IOException {this(w,root,null);}
+    /** 生产代码要传 seal：账本文件在工作区里，没有封条就分不出授权是用户点的还是模型自己写进去的（2026-12-10 审计 P1 #28） */
+    public LocalJobs(Workspace w,Path root,GrantSeal seal)throws IOException {workspace=w;this.seal=seal;path=root.resolve("jobs.json");
+        sessionId=root.getFileName()==null?"":root.getFileName().toString();guard();
         if(!Files.exists(path))jobs=new ArrayList<Job>();
         else try {
             Job[] parsed=G.fromJson(new String(Files.readAllBytes(path),StandardCharsets.UTF_8),Job[].class);
@@ -48,7 +59,33 @@ public final class LocalJobs {
             for(Job j:jobs)if(j==null||j.id==null||!j.id.matches("[A-Za-z0-9-]+")||!ids.add(j.id)||fieldProblem(j)!=null)
                 throw new IllegalArgumentException("任务字段缺失或非法");
         } catch(RuntimeException e) {throw new IOException("计划任务记录损坏；原文件未改动，请在工作台检查 jobs.json",e);}
-        boolean changed=false;for(Job j:jobs)if("dispatched".equals(j.status)){j.enabled=false;j.status="paused: 上次执行状态未知，请人工检查";changed=true;}if(changed)save();}
+        boolean changed=false;
+        for(Job j:jobs){
+            if("dispatched".equals(j.status)){j.enabled=false;j.status="paused: 上次执行状态未知，请人工检查";changed=true;}
+            if(j.grants!=null&&!j.grants.isEmpty()&&revokeIfUnsealed(j))changed=true;
+        }
+        if(changed)save();
+    }
+    /** 带扩展授权的记录必须有对得上的封条。对不上（文件被改过，或者根本不是用户在确认卡上授的）就把授权收回、暂停等人重新授予；返回有没有收回 */
+    private boolean revokeIfUnsealed(Job j)throws IOException {
+        GrantSeal.Verdict verdict=seal==null?GrantSeal.Verdict.INVALID:seal.verify(sealedText(j),j.grantsProof);
+        if(verdict==GrantSeal.Verdict.VALID)return false;
+        if(verdict==GrantSeal.Verdict.KEY_UNAVAILABLE)
+            throw new IOException("扩展授权的密钥一时读不出来（"+seal.keyFile()+"），计划任务这次没有加载，原文件未改动；请检查后重启");
+        DiagnosticLog.info("permission","REVOKE automation-grant job "+j.id+"：封条对不上（账本被改动，或不是用户在确认卡上授的）");
+        j.grants=new ArrayList<String>();j.deliverDir="";j.grantsProof=null;j.enabled=false;
+        j.status="paused: 扩展授权校验不过，已收回；请在自动化窗口重新授予";
+        return true;
+    }
+    /** 封条盖住的内容：会话号 + 整条任务定义（名称、提示词、工具、触发条件、授权、交付目录）。长度前缀，字段之间不串；
+     *  启用状态、上次运行时间这些运行期会变的不盖 */
+    private String sealedText(Job j){
+        StringBuilder text=new StringBuilder("minion-automation-grant-v1;");
+        for(String value:new String[]{sessionId,j.id,j.title,j.prompt,j.kind,j.cron,String.valueOf(j.intervalMinutes),
+                j.watchDir,String.valueOf(j.watchDepth),String.join(",",j.grants),j.deliverDir,String.join(",",j.allowedTools)})
+            text.append(value.length()).append(':').append(value);
+        return text.toString();
+    }
     private void guard()throws IOException {if(!PathsGuard.inside(workspace.workDir(),path))throw new IOException("计划任务记录越界");}
     private void save()throws IOException {guard();AtomicFiles.writeText(path,G.toJson(jobs),StandardCharsets.UTF_8);}
     /** 字段是否自洽（加载、保存、启用都查这一处）：有问题返回原因，没有问题返回 null */
@@ -78,6 +115,11 @@ public final class LocalJobs {
         if(!grantsConfirmed&&form.grants!=null&&!form.grants.isEmpty())throw new IllegalArgumentException(GRANTS_NEED_USER);
         Job job=normalized(id,index,form);
         job.modelFingerprint=fingerprint;
+        // 授权是用户点的才走到这里（grantsConfirmed）：给这条定义盖上封条。运行期用它对照，账本文件被改过就对不上
+        if(!job.grants.isEmpty()){
+            if(seal==null)throw new IllegalArgumentException("这个账本没有扩展授权的密钥，保存不了扩展授权");
+            job.grantsProof=seal.sign(sealedText(job));
+        }
         List<Job> candidate=new ArrayList<Job>(jobs);
         if(index<0)candidate.add(job);else candidate.set(index,job);
         commit(candidate);reset(job.id);
@@ -134,8 +176,10 @@ public final class LocalJobs {
     public synchronized void finish(String id,boolean succeeded)throws IOException {
         if(id==null||!id.equals(active))return;
         int index=indexOf(id);Job job=copy(jobs.get(index));
-        job.status=succeeded?(job.enabled?"completed":"disabled"):"paused: 上次运行未完成，需人工处理";
-        if(!succeeded)job.enabled=false;
+        boolean lastShot=succeeded&&next.containsKey(id)&&next.get(id)<0;   // 这一次跑完就再没有下一次了（Cron 等不到后面的日期）
+        job.status=lastShot?"paused: Cron 时间表等不到下一次触发日期"
+                :succeeded?(job.enabled?"completed":"disabled"):"paused: 上次运行未完成，需人工处理";
+        if(!succeeded||lastShot)job.enabled=false;
         List<Job> candidate=new ArrayList<Job>(jobs);candidate.set(index,job);
         commit(candidate);active=null;
     }
@@ -155,7 +199,7 @@ public final class LocalJobs {
             // 整表导入没有用户逐项确认这一步：扩展授权只能在工作台里给
             if(j.grants!=null&&!j.grants.isEmpty())throw new IllegalArgumentException(GRANTS_NEED_USER);
             String problem=fieldProblem(j);if(problem!=null)throw new IllegalArgumentException("需要timer/file/cron、正整数分钟、非空提示词及只读工具列表："+problem);
-            if("file".equals(j.kind))watchFingerprint(j.watchDir,j.watchDepth);j.modelFingerprint=fingerprint;j.enabled=false;j.status="disabled";j.lastRun=0;j.deliverDir="";candidate.add(j);}
+            if("file".equals(j.kind))watchFingerprint(j.watchDir,j.watchDepth);j.modelFingerprint=fingerprint;j.enabled=false;j.status="disabled";j.lastRun=0;j.deliverDir="";j.grantsProof=null;candidate.add(j);}
         if(active!=null)throw new IllegalArgumentException("计划任务运行中，先暂停该任务");List<Job> old=jobs;jobs=candidate;try{save();}catch(IOException e){jobs=old;throw e;}next.clear();seen.clear();stableAt.clear();
     }
     public synchronized void enable(boolean enabled)throws IOException {
@@ -172,15 +216,19 @@ public final class LocalJobs {
             if("timer".equals(j.kind)){if(!next.containsKey(j.id)){next.put(j.id,now+j.intervalMinutes*60000L);continue;}due=now>=next.get(j.id);}
             else if("cron".equals(j.kind)){
                 // 标准 Cron（W14）：第一次见到它时只记下“下一次触发时刻”，不在启动那一刻补跑；时间表等不到日期就暂停
-                if(!next.containsKey(j.id)){long fire=firstFire(j.cron,now);if(fire<0){j.enabled=false;j.status="paused: Cron 时间表等不到触发日期";save();continue;}next.put(j.id,fire);continue;}
-                due=now>=next.get(j.id);
+                if(!next.containsKey(j.id)){long fire=firstFire(j.cron,now);
+                    // 这一刻那一次已经跑过了（任务跑完的同一分钟里重启程序、或者停用再启用）：不再跑一遍，等下一次
+                    if(fire>=0&&fire<=j.lastRun)fire=CronExpr.nextAfter(j.cron,now);
+                    if(fire<0){j.enabled=false;j.status="paused: Cron 时间表等不到触发日期";save();continue;}next.put(j.id,fire);continue;}
+                // 派发之后等不到下一次时记的是 -1：不能当成“已经到点”，否则每 10 秒派发一回（跑完那一次由 finish 暂停它）
+                due=next.get(j.id)>=0&&now>=next.get(j.id);
             }
             else {String current;try{current=watchFingerprint(j.watchDir,j.watchDepth);}catch(IOException e){j.enabled=false;j.status="paused: 监听目录不可访问";save();continue;}if(!seen.containsKey(j.id)){seen.put(j.id,current);j.lastFingerprint=current;save();continue;}
                 if(!current.equals(seen.get(j.id))){seen.put(j.id,current);stableAt.put(j.id,now);continue;}
                 due=!current.equals(j.lastFingerprint)&&stableAt.containsKey(j.id)&&now-stableAt.get(j.id)>=30000;}
             if(due){
                 // 写交付目录的任务：目录没了就别跑（模型写不进去，只会得到一串失败）
-                if(AutomationGrants.has(j.grants,AutomationGrants.DELIVER)){try{deliverDirectory(j.deliverDir);}catch(IOException gone){j.enabled=false;j.status="paused: 交付目录不可访问";save();continue;}}
+                if(AutomationGrants.has(j.grants,AutomationGrants.DELIVER)){try{deliverDirectory(j.deliverDir);}catch(IOException gone){j.enabled=false;j.status="paused: 交付目录不可访问："+gone.getMessage();save();continue;}}
                 Job dispatched=copy(j);dispatched.lastRun=now;dispatched.status="dispatched";
                 if("file".equals(j.kind))dispatched.lastFingerprint=seen.get(j.id);
                 List<Job> candidate=new ArrayList<Job>(jobs);candidate.set(indexOf(j.id),dispatched);
@@ -197,9 +245,11 @@ public final class LocalJobs {
         return inside>=0&&inside<=now?inside:CronExpr.nextAfter(cron,now);
     }
     private String watchFingerprint(String raw)throws IOException {return watchFingerprint(raw,1);}
-    /** 监听目录的内容指纹。W14：按深度往里看（1 = 只看第一层，和以前一样）；条目带相对路径，防抖（稳定 30 秒）由 tick 负责 */
+    /** 监听目录的内容指纹。W14：按深度往里看（1 = 只看第一层，和以前一样）；条目带相对路径，防抖（稳定 30 秒）由 tick 负责。
+     *  相对路径从项目根算起（工作台上写的就是“项目内相对路径”）：账本的 workspace 是几个对话共用的，当前目录是谁最后装载
+     *  就是谁的、还可能切在 worktree 里——按它算的话，同一个监听目录会在对话切来切去的时候指向不同的地方 */
     String watchFingerprint(String raw,int depth)throws IOException {
-        Path dir=PathsGuard.resolve(workspace.cwd().toString(),raw).toAbsolutePath().normalize();if(!(PathsGuard.inside(workspace.workDir(),dir)||PathsGuard.insideExtra(workspace,dir))||!Files.isDirectory(dir))throw new IOException("监听目录必须存在且已获项目授权");
+        Path dir=PathsGuard.resolve(workspace.workDir(),raw).toAbsolutePath().normalize();if(!(PathsGuard.inside(workspace.workDir(),dir)||PathsGuard.insideExtra(workspace,dir))||!Files.isDirectory(dir))throw new IOException("监听目录必须存在且已获项目授权");
         List<String> files=new ArrayList<String>();collect(dir,dir,Math.max(1,Math.min(depth,MAX_WATCH_DEPTH)),files);
         Collections.sort(files);return StopGate.digest(String.join("\n",files));
     }
@@ -216,11 +266,16 @@ public final class LocalJobs {
             }
         }
     }
-    /** 交付目录：必须已经存在、在项目之内（文档工具本来也写不到项目外面） */
+    /** 交付目录：必须已经存在、在项目之内（文档工具本来也写不到项目外面）；相对路径从项目根算起，和监听目录一个口径。
+     *  项目根本身、.minion / .git 里面都不给：这是无人值守的写入范围，不该盖住整个源码目录，更不该碰到程序自己的状态和
+     *  仓库内部目录（2026-12-10 审计 P1 #28） */
     Path deliverDirectory(String raw)throws IOException {
         if(raw==null||raw.trim().isEmpty())throw new IOException("请填交付目录");
-        Path dir=PathsGuard.resolve(workspace.cwd().toString(),raw).toAbsolutePath().normalize();
-        if(!(PathsGuard.inside(workspace.workDir(),dir)||PathsGuard.insideExtra(workspace,dir))||!Files.isDirectory(dir))throw new IOException("交付目录必须存在且在项目之内");
+        Path root=Paths.get(workspace.workDir());
+        Path dir=PathsGuard.resolve(root.toString(),raw).toAbsolutePath().normalize();
+        if(!(PathsGuard.inside(root.toString(),dir)||PathsGuard.insideExtra(workspace,dir))||!Files.isDirectory(dir))throw new IOException("交付目录必须存在且在项目之内");
+        if(Files.isSameFile(dir,root))throw new IOException("交付目录不能是项目根目录，请指定项目里的一个子目录（如 reports）");
+        if(AutomationGrants.crossesSensitiveDir(root,dir))throw new IOException("交付目录不能在 .minion / .git 里面，请指定别的项目内目录");
         return dir;
     }
 }

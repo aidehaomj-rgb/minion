@@ -278,13 +278,19 @@ public final class AutomationCenter {
                 .equals(new ArrayList<String>(form.grants==null?java.util.Collections.<String>emptyList():form.grants))
                 &&(stored.deliverDir==null?"":stored.deliverDir.trim()).equals(form.deliverDir==null?"":form.deliverDir.trim());
     }
+    /** 授予扩展授权走哪个对话的确认门：装载过的对话用它循环里那扇；没装载过的历史对话（loop 还是 null）用它自己的会话门。
+     *  以前这种情况直接传 null，等于永远确认不了——确认卡根本不出，窗口上只有一句“扩展授权没有确认，任务未保存”
+     *  （2026-12-10 审计 P1 #28） */
+    static com.minion.core.tools.confirm.ConfirmGate gateFor(SessionManager manager,SessionHandle owner) {
+        return owner != null && owner.loop != null ? owner.loop.confirmGate() : manager.gateFor(owner);
+    }
     /** 确认卡在主窗口里，本窗口永远盖在主窗口上面：先把本窗口收起来，用户点了再回来 */
     private void requestGrants(final SessionHandle owner,final LocalJobs jobs,final String id,final LocalJobs.Job form,final String fingerprint){
         grantPending=true;add.setDisable(true);
         stage.hide();
         Thread worker=new Thread(()->{
             boolean allowed=false;String failure=null;
-            try{allowed=AutomationGrants.confirmWith(owner.loop==null?null:owner.loop.confirmGate(),form.title,form.grants,form.deliverDir);}
+            try{allowed=AutomationGrants.confirmWith(gateFor(manager,owner),form.title,form.grants,form.deliverDir);}
             catch(RuntimeException failed){failure=failed.getMessage()==null?failed.getClass().getSimpleName():failed.getMessage();}
             final boolean ok=allowed;final String why=failure;
             try{javafx.application.Platform.runLater(()->grantDecided(owner,jobs,id,form,fingerprint,ok,why));}

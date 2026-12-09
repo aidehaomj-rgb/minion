@@ -72,7 +72,9 @@ public final class AutomationGrants {
 
     /**
      * 运行期：这次调用落在授予的扩展范围之内吗。只管“比只读多出来的”这部分——本来就算只读的动作不经过这里。
-     * workspaceRoot 是相对路径的解析基准（工具自己也按它解析）。
+     * workspaceRoot 是相对路径的解析基准：模型给的 outputPath 按文档工具自己的算法解析，也就是相对这个对话的当前目录
+     * （不是项目根——对话 cd 过、或者切进了 worktree 的时候两者不是一回事）。交付目录本身由调用方从项目根算好了传进来，
+     * 和账本里的检查（{@link LocalJobs#deliverDirectory}）用同一个基准，不然“验的是这个目录、写的是那个目录”。
      */
     public static boolean covers(List<String> grants, Path deliverDir, Path workspaceRoot, String tool, JsonObject args) {
         if (grants == null || grants.isEmpty() || tool == null || args == null) return false;
@@ -159,7 +161,19 @@ public final class AutomationGrants {
         try {
             Path raw = Paths.get(output);
             Path target = raw.isAbsolute() ? raw.normalize() : (workspaceRoot == null ? raw : workspaceRoot.resolve(raw)).normalize();
-            return PathsGuard.inside(deliverDir.toString(), target);
+            // 交付目录里面也不许经过 .minion / .git：账本里的检查管的是目录本身，这里管模型给的这一条路径
+            return !crossesSensitiveDir(deliverDir, target) && PathsGuard.inside(deliverDir.toString(), target);
         } catch (RuntimeException invalid) { return false; }
+    }
+
+    /** 从 base 走到 path 的路上有没有经过 .minion / .git（程序自己的状态目录、仓库内部目录）；path 不在 base 里面时看整条路径 */
+    public static boolean crossesSensitiveDir(Path base, Path path) {
+        if (base == null || path == null) return true;
+        Path walk = path.startsWith(base) ? base.relativize(path) : path;
+        for (Path part : walk) {
+            String name = part.toString();
+            if (".minion".equalsIgnoreCase(name) || ".git".equalsIgnoreCase(name)) return true;
+        }
+        return false;
     }
 }

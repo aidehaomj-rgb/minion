@@ -64,7 +64,7 @@ public class AutomationGrantsTest {
 
     @Test public void deliverGrantCoversDocumentsWrittenIntoTheDeliveryDirectoryOnly() {
         List<String> grants = Collections.singletonList(DELIVER);
-        assertTrue("相对路径按项目根解析", covers(grants, deliver, root, "Document",
+        assertTrue("相对路径按调用方给的基准解析（对话的当前目录；这里就是项目根）", covers(grants, deliver, root, "Document",
                 args("{\"action\":\"docx_report\",\"outputPath\":\"deliver/日报.docx\"}")));
         assertTrue("绝对路径也认", covers(grants, deliver, root, "Document",
                 args("{\"outputPath\":\"" + deliver.resolve("日报.docx").toString().replace('\\', '/') + "\"}")));
@@ -77,6 +77,21 @@ public class AutomationGrantsTest {
         assertFalse("别的工具往交付目录里写也不行", covers(grants, deliver, root, "Write", args("{\"path\":\"deliver/说明.md\"}")));
         assertFalse("交付目录没了就不再放行", covers(grants, root.resolve("missing"), root, "Document", args("{\"outputPath\":\"deliver/日报.docx\"}")));
         assertFalse("没给交付目录的路径就不放行", covers(grants, null, root, "Document", args("{\"outputPath\":\"deliver/日报.docx\"}")));
+    }
+
+    /** 2026-12-10 审计 P1 #28：交付目录给得再大（比如以前存下来的项目根），.minion / .git 里面的产出也不放行 */
+    @Test public void nothingInsideMinionOrGitIsEverCoveredByTheDeliveryGrant() {
+        List<String> grants = Collections.singletonList(DELIVER);
+        assertTrue(covers(grants, root, root, "Document", args("{\"outputPath\":\"deliver/日报.docx\"}")));
+        assertFalse("程序自己的状态目录", covers(grants, root, root, "Document", args("{\"outputPath\":\".minion/settings.json\"}")));
+        assertFalse("大小写不同的写法也一样", covers(grants, root, root, "Document", args("{\"outputPath\":\".MINION/settings.json\"}")));
+        assertFalse("仓库内部目录", covers(grants, root, root, "Document", args("{\"outputPath\":\".GIT/config\"}")));
+        assertFalse("交付目录里面再套一层也不行", covers(grants, deliver, root, "Document", args("{\"outputPath\":\"deliver/.minion/reliability/s1/jobs.json\"}")));
+        assertTrue("正常产出照旧放行", covers(grants, deliver, root, "Document", args("{\"outputPath\":\"deliver/日报.docx\"}")));
+        assertTrue("Sensitive 判断只看 base 到 path 之间的一段", !crossesSensitiveDir(deliver, deliver.resolve("日报.docx")));
+        assertTrue(crossesSensitiveDir(root, root.resolve(".minion/git-worktrees/wt")));
+        assertTrue("path 不在 base 里面时看整条路径", crossesSensitiveDir(root, root.resolve("..").resolve(".git").resolve("x")));
+        assertTrue("没有基准就当越界", crossesSensitiveDir(null, root));
     }
 
     @Test public void recordProblemsAreReportedBeforeAnythingRuns() {

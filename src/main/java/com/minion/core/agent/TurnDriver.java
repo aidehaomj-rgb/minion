@@ -148,11 +148,14 @@ final class TurnDriver {
                                  com.minion.core.agent.LocalJobs.Job job){
         agentLoop.scheduledTurn=true;
         agentLoop.executionGuard.scheduledReadOnly(allowedTools);
-        final java.nio.file.Path workspaceRoot=java.nio.file.Paths.get(agentLoop.workspace.workDir()).toAbsolutePath().normalize();
+        // 相对路径的基准（2026-12-10 审计 P1 #28）：交付目录从项目根算起，和账本里的检查（LocalJobs.deliverDirectory）一个口径——
+        // 用户授予的就是那一个目录，不随这个对话当前切到哪个目录、有没有切进 worktree 而挪地方；模型给的 outputPath 按文档
+        // 工具自己的算法解析，也就是相对当前目录。以前交付目录按当前目录算、产出路径按项目根算，对话 cd 过之后验的和写的不是一个目录
+        final java.nio.file.Path workspaceRoot=agentLoop.workspace.cwd().toAbsolutePath().normalize();
         java.nio.file.Path deliverDir=null;
         if(job!=null&&job.grants!=null&&!job.grants.isEmpty()){
             if(AutomationGrants.has(job.grants,AutomationGrants.DELIVER)&&job.deliverDir!=null&&!job.deliverDir.trim().isEmpty())
-                deliverDir=com.minion.core.tools.PathsGuard.resolve(agentLoop.workspace.cwd().toString(),job.deliverDir).toAbsolutePath().normalize();
+                deliverDir=com.minion.core.tools.PathsGuard.resolve(agentLoop.workspace.workDir(),job.deliverDir).toAbsolutePath().normalize();
             final java.nio.file.Path delivery=deliverDir;
             agentLoop.executionGuard.scheduledGrant(job.grants,deliverDir,workspaceRoot);
             if(agentLoop.confirmGate!=null)agentLoop.confirmGate.setScheduledGrant((name,args)->AutomationGrants.covers(job.grants,delivery,workspaceRoot,name,args));

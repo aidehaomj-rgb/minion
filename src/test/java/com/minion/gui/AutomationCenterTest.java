@@ -89,4 +89,51 @@ public class AutomationCenterTest {
         LocalJobs.Job plainToo = new LocalJobs.Job();
         assertTrue(AutomationCenter.sameGrants(plain, plainToo));
     }
+
+    @org.junit.Rule public org.junit.rules.TemporaryFolder tmp = new org.junit.rules.TemporaryFolder();
+
+    private static final class Manager extends com.minion.gui.session.SessionManager {
+        Manager(com.minion.core.config.Config config, java.nio.file.Path jar,
+                com.minion.core.config.WorkspaceManager ws, com.minion.core.config.ModelManager models) {
+            super(new com.minion.core.tools.confirm.ConfirmUi() {
+                @Override public Decision ask(String message) { return Decision.REJECT; }
+            }, config, jar, ws, models, new ArrayList<com.minion.core.skills.Skill>(), null, null);
+        }
+        @Override public com.minion.core.llm.LlmClient newLlm(com.minion.core.config.ModelConfig mc) {
+            return new com.minion.core.llm.FakeLlmClient();
+        }
+    }
+
+    private com.minion.core.config.WorkspaceManager workspaces(java.nio.file.Path jar, java.nio.file.Path project) {
+        com.minion.core.config.WorkspaceManager ws = com.minion.core.config.WorkspaceManager.load(jar);
+        assertTrue(ws.update("default", project.toString(), null, null));      // 项目放临时目录，不落在仓库里
+        return ws;
+    }
+
+    /** 2026-12-10 审计 P1 #28：「自动化」窗口里选的是重启后还没打开过的历史对话时，以前没有门可问（传的是 null），
+     *  确认卡根本不出，窗口上只有一句“扩展授权没有确认，任务未保存”。 */
+    @Test public void grantsForAConversationThatWasNeverLoadedGoThroughItsOwnSessionGate() throws Exception {
+        java.nio.file.Path jar = tmp.newFolder("grant-gate").toPath();
+        java.nio.file.Path project = tmp.newFolder("project").toPath();
+        com.minion.core.config.ModelManager models = com.minion.core.config.ModelManager.load(jar);
+        String id;
+        Manager first = new Manager(com.minion.core.config.Config.load(jar), jar, workspaces(jar, project), models);
+        try { id = first.createSession("历史对话").id; } finally { first.shutdown(); }
+
+        Manager second = new Manager(com.minion.core.config.Config.load(jar), jar, workspaces(jar, project), models);
+        try {
+            com.minion.gui.session.SessionHandle unloaded = second.findSession(id);
+            assertNotNull(unloaded);
+            assertNull("还没装载过的对话：没有 AgentLoop", unloaded.loop);
+            com.minion.core.tools.confirm.ConfirmGate gate = AutomationCenter.gateFor(second, unloaded);
+            assertNotNull("没装载过的对话用它自己的会话门", gate);
+            assertSame("就是装载时会用到的那一扇", second.gateFor(unloaded), gate);
+            assertNull("没有对话就没有门", AutomationCenter.gateFor(second, null));
+
+            com.minion.gui.session.SessionHandle loaded = second.createSession("新对话");
+            second.activateSession(loaded);
+            assertNotNull(loaded.loop);
+            assertSame("装载过的对话：用它循环里那扇", loaded.loop.confirmGate(), AutomationCenter.gateFor(second, loaded));
+        } finally { second.shutdown(); }
+    }
 }

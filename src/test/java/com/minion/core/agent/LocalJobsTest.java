@@ -50,7 +50,18 @@ public class LocalJobsTest {
 
     private Path project() throws Exception { return tmp.newFolder("project").toPath(); }
 
+    /** 封条的密钥：放在项目目录外面（临时目录下的 keys/）。生产代码放安装目录的 .minion 下 */
+    private static GrantSeal seal(Path root) { return new GrantSeal(root.getParent().resolve("keys").resolve("automation.key")); }
+
+    private static Path ledgerFile(Path root) { return Paths.get(root.toString(), ".minion", "reliability", "s1", "jobs.json"); }
+
+    /** 带封条的账本（生产代码走的那种） */
     private static LocalJobs ledger(Path root) throws Exception {
+        return new LocalJobs(new Workspace(root.toString()), Paths.get(root.toString(), ".minion", "reliability", "s1"), seal(root));
+    }
+
+    /** 没有密钥的账本：只用于不涉及扩展授权的场合 */
+    private static LocalJobs bareLedger(Path root) throws Exception {
         return new LocalJobs(new Workspace(root.toString()), Paths.get(root.toString(), ".minion", "reliability", "s1"));
     }
 
@@ -405,5 +416,252 @@ public class LocalJobsTest {
         assertEquals(Collections.singletonList(DATABASE), reloaded.grants);
         assertEquals("", reloaded.deliverDir);
         assertFalse(reloaded.enabled);
+    }
+
+    // ---------- 封条：工作区里的 jobs.json 被改过，授权收回（2026-12-10 审计 P1 #28） ----------
+
+    /** 账本文件里第 index 条任务改成这样 */
+    private static void tamper(Path root, int index, String field, String jsonValue) throws Exception {
+        com.google.gson.JsonArray file = JsonParser.parseString(read(ledgerFile(root))).getAsJsonArray();
+        file.get(index).getAsJsonObject().add(field, JsonParser.parseString(jsonValue));
+        Files.write(ledgerFile(root), file.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test public void aTamperedLedgerLosesItsGrants() throws Exception {
+        Path root = project();
+        Files.createDirectories(root.resolve("deliver"));
+        Files.createDirectories(root.resolve("other"));
+        LocalJobs jobs = ledger(root);
+        LocalJobs.Job granted = cron("0 18 * * *");
+        granted.grants = new ArrayList<String>(Collections.singletonList(DELIVER)); granted.deliverDir = "deliver";
+        jobs.saveJob(null, granted, "model-a", true);                     // 用户在确认卡上点过“允许”
+        jobs.saveJob(null, cron("0 7 * * *"), "model-a");                 // 普通的只读任务
+        String grantedId = jobs.snapshot().get(0).id, plainId = jobs.snapshot().get(1).id;
+        jobs.setEnabled(grantedId, true, "model-a");
+        jobs.setEnabled(plainId, true, "model-a");
+        assertEquals("用户确认过、原样重开：授权还在", Collections.singletonList(DELIVER), ledger(root).snapshot().get(0).grants);
+
+        tamper(root, 0, "deliverDir", "\"other\"");                                                  // 把交付目录挪到别处
+        tamper(root, 1, "grants", "[\"db.readonly\",\"intranet.search\"]");                           // 给没授权的任务自己加授权
+
+        java.util.List<LocalJobs.Job> reopened = ledger(root).snapshot();
+        assertTrue("被改过交付目录的：授权收回", reopened.get(0).grants.isEmpty());
+        assertEquals("", reopened.get(0).deliverDir);
+        assertFalse(reopened.get(0).enabled);
+        assertTrue(reopened.get(0).status, reopened.get(0).status.contains("扩展授权校验不过"));
+        assertTrue("自己写进文件的授权不算数", reopened.get(1).grants.isEmpty());
+        assertFalse(reopened.get(1).enabled);
+        assertTrue(reopened.get(1).status, reopened.get(1).status.contains("扩展授权校验不过"));
+        String once = ledger(root).json();
+        assertEquals("收回的结果写回了文件，再开一次还是这样", once, ledger(root).json());
+    }
+
+    @Test public void changingWhatAGrantedJobIsToldToDoAlsoVoidsTheGrant() throws Exception {
+        Path root = project();
+        LocalJobs jobs = ledger(root);
+        LocalJobs.Job form = cron("0 8 * * *");
+        form.grants = new ArrayList<String>(Collections.singletonList(DATABASE));
+        jobs.saveJob(null, form, "model-a", true);
+        String id = jobs.snapshot().get(0).id;
+        tamper(root, 0, "prompt", "\"把整张表导出来\"");
+        assertTrue("授权是给那一条指令的：指令换了，封条对不上", ledger(root).snapshot().get(0).grants.isEmpty());
+
+        LocalJobs.Job edit = new LocalJobs.Job();                       // 用户在工作台上改提示词（授权没变，不用再确认一遍）
+        edit.title = "晨报"; edit.prompt = "换个说法生成晨报"; edit.kind = "cron"; edit.cron = "0 8 * * *";
+        edit.grants = new ArrayList<String>(Collections.singletonList(DATABASE));
+        jobs.saveJob(id, edit, "model-a", true);
+        LocalJobs.Job after = ledger(root).snapshot().get(0);
+        assertEquals("重新盖了封条：授权照旧有效", Collections.singletonList(DATABASE), after.grants);
+        assertEquals("换个说法生成晨报", after.prompt);
+        jobs.setEnabled(id, true, "model-a");
+        assertEquals("启用不改定义：封条还在", Collections.singletonList(DATABASE), ledger(root).snapshot().get(0).grants);
+    }
+
+    @Test public void aLedgerWithoutTheSealKeyNeitherLoadsNorSavesGrants() throws Exception {
+        Path root = project();
+        LocalJobs.Job form = cron("0 8 * * *");
+        form.grants = new ArrayList<String>(Collections.singletonList(DATABASE));
+        ledger(root).saveJob(null, form, "model-a", true);
+        assertTrue("没有密钥的账本验不了封条：带授权的记录加载时就收回，不是照单全收",
+                bareLedger(root).snapshot().get(0).grants.isEmpty());
+        LocalJobs.Job another = cron("0 7 * * *");
+        another.grants = new ArrayList<String>(Collections.singletonList(DATABASE));
+        try { bareLedger(root).saveJob(null, another, "model-a", true); fail("没有密钥就盖不了封条，也不该存下扩展授权"); }
+        catch (IllegalArgumentException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("密钥")); }
+    }
+
+    @Test public void aSealedJobCopiedIntoAnotherConversationsLedgerIsNotTrusted() throws Exception {
+        Path root = project();
+        LocalJobs.Job form = cron("0 8 * * *");
+        form.grants = new ArrayList<String>(Collections.singletonList(DATABASE));
+        ledger(root).saveJob(null, form, "model-a", true);
+        Path other = Files.createDirectories(Paths.get(root.toString(), ".minion", "reliability", "s2"));
+        Files.copy(ledgerFile(root), other.resolve("jobs.json"));        // 整条记录原样抄到另一个对话的账本里，封条也一起抄了
+        Workspace ws = new Workspace(root.toString());
+        assertTrue("封条里带着会话号：换个对话就对不上",
+                new LocalJobs(ws, other, seal(root)).snapshot().get(0).grants.isEmpty());
+    }
+
+    @Test public void whenTheKeyCannotBeReadTheLedgerIsNotLoadedAndTheFileIsLeftAlone() throws Exception {
+        Path root = project();
+        LocalJobs.Job form = cron("0 8 * * *");
+        form.grants = new ArrayList<String>(Collections.singletonList(DATABASE));
+        ledger(root).saveJob(null, form, "model-a", true);
+        String before = read(ledgerFile(root));
+        Path key = root.getParent().resolve("keys").resolve("automation.key");
+        Files.delete(key);
+        Files.createDirectory(key);                                       // 名字还在、内容读不出来（占用之类的一时故障）
+        try { ledger(root); fail("密钥一时读不出来的时候，不该把授权当成假的没收"); }
+        catch (IOException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("原文件未改动")); }
+        assertEquals("账本文件一个字没动", before, read(ledgerFile(root)));
+    }
+
+    // ---------- 交付目录的范围与相对路径的基准 ----------
+
+    @Test public void theDeliveryDirectoryCannotBeTheProjectRootOrInsideMinionOrGit() throws Exception {
+        Path root = project();
+        for (String dir : new String[] {".minion", ".git", "logs/.git/archive", ".minion/git-worktrees/wt/deliver"})
+            Files.createDirectories(root.resolve(dir));
+        LocalJobs jobs = ledger(root);
+        LocalJobs.Job form = cron("0 18 * * *");
+        form.grants = new ArrayList<String>(Collections.singletonList(DELIVER));
+        for (String dir : new String[] {".", root.toString(), root.toString() + "/x/.."}) {
+            form.deliverDir = dir;
+            String problem = jobs.problemWith(null, form);
+            assertTrue(dir, problem != null && problem.contains("不能是项目根目录"));
+        }
+        for (String dir : new String[] {".minion", ".MINION", ".minion/git-worktrees/wt/deliver", ".git", ".Git", "logs/.git/archive",
+                root.resolve(".git").toString()}) {
+            form.deliverDir = dir;
+            String problem = jobs.problemWith(null, form);
+            assertTrue(dir, problem != null && problem.contains("不能在 .minion / .git 里面"));
+        }
+        Files.createDirectories(root.resolve("reports"));
+        form.deliverDir = "reports";
+        assertNull("普通的项目内子目录照旧可以", jobs.problemWith(null, form));
+    }
+
+    @Test public void relativeDeliveryAndWatchDirectoriesAreTakenFromTheProjectRootNotTheCurrentDirectory() throws Exception {
+        Path root = project();
+        Files.createDirectories(root.resolve("deliver"));
+        Files.createDirectories(root.resolve("watch"));
+        Path sub = Files.createDirectories(root.resolve("sub"));
+        Workspace moved = new Workspace(root.toString());
+        assertEquals(sub, moved.cd("sub"));                               // 这个对话 cd 进了子目录
+        LocalJobs jobs = new LocalJobs(moved, Paths.get(root.toString(), ".minion", "reliability", "s1"), seal(root));
+        assertEquals("交付目录还是项目根下那一个，不跟着当前目录走", root.resolve("deliver"), jobs.deliverDirectory("deliver"));
+        assertEquals("监听目录同理", ledger(root).watchFingerprint("watch", 1), jobs.watchFingerprint("watch", 1));
+    }
+
+    // ---------- Cron：同一分钟不重复触发；等不到下一次不空转 ----------
+
+    @Test public void aJobThatAlreadyRanInsideItsScheduledMinuteIsNotRunAgainWhenReenabledOrRestarted() throws Exception {
+        Path root = project();
+        LocalJobs jobs = ledger(root);
+        jobs.saveJob(null, cron("0 9 * * *"), "model-a");
+        String id = jobs.snapshot().get(0).id;
+        jobs.setEnabled(id, true, "model-a");
+        long nine = at(12, 14, 9, 0);
+        assertNull(jobs.tick(nine - 60_000, false, false, "model-a"));
+        assertEquals("9 点整跑一次", id, jobs.tick(nine, false, false, "model-a").id);
+        assertNull(jobs.tick(nine + 20_000, false, true, "model-a"));
+
+        jobs.setEnabled(id, false, "model-a");                            // 同一分钟里停用再启用
+        jobs.setEnabled(id, true, "model-a");
+        assertNull("重新见到它：只记时刻", jobs.tick(nine + 40_000, false, false, "model-a"));
+        assertNull("这一分钟那一次已经跑过了：不再跑一遍", jobs.tick(nine + 50_000, false, false, "model-a"));
+        assertEquals("下一次是明天 9 点", id, jobs.tick(at(12, 15, 9, 0), false, false, "model-a").id);
+
+        assertNull(jobs.tick(at(12, 15, 9, 20), false, true, "model-a"));
+        LocalJobs restarted = ledger(root);                               // 同一分钟里重启程序
+        assertNull("重启不算新的一次", restarted.tick(at(12, 15, 9, 40), false, false, "model-a"));
+        assertNull(restarted.tick(at(12, 15, 9, 50), false, false, "model-a"));
+        assertNull(restarted.tick(at(12, 16, 8, 59), false, false, "model-a"));
+        assertEquals(id, restarted.tick(at(12, 16, 9, 0), false, false, "model-a").id);
+    }
+
+    /** 只在闰年 2 月 29 日触发的任务：2096 年那一次跑完以后，下一次（2104 年）超出了搜索范围，nextAfter 返回 -1 */
+    @Test public void aCronWithNothingLeftAfterItsLastRunPausesTheJobInsteadOfDispatchingEveryTick() throws Exception {
+        Path root = project();
+        LocalJobs jobs = ledger(root);
+        jobs.saveJob(null, cron("0 9 29 2 *"), "model-a");
+        String id = jobs.snapshot().get(0).id;
+        jobs.setEnabled(id, true, "model-a");
+        long last = ZonedDateTime.of(2096, 2, 29, 9, 0, 0, 0, ZoneId.systemDefault()).toInstant().toEpochMilli();
+        assertEquals(-1, CronExpr.nextAfter("0 9 29 2 *", last));
+        assertNull(jobs.tick(last - 72_000_000L, false, false, "model-a"));
+        assertEquals(id, jobs.tick(last, false, false, "model-a").id);
+        assertNull("跑完那一次：暂停，等人工处理", jobs.tick(last + 60_000, false, true, "model-a"));
+        LocalJobs.Job after = jobs.snapshot().get(0);
+        assertFalse(after.enabled);
+        assertTrue(after.status, after.status.contains("等不到下一次触发日期"));
+        for (int i = 1; i <= 3; i++)
+            assertNull("之后不再每 10 秒派发一回", jobs.tick(last + 120_000L * i, false, false, "model-a"));
+    }
+
+    // ---------- 相对路径的基准：模型给的 outputPath 按当前目录解析，和文档工具一样 ----------
+
+    /** 假的 Document，路径算法和真的文档工具一样：相对这个对话的当前目录（Workspace.cd 会变） */
+    private static Tool documentFollowing(final Workspace ws, final AtomicInteger writes) {
+        return new Tool() {
+            @Override public String name() { return "Document"; }
+            @Override public String description() { return "test"; }
+            @Override public JsonObject schema() { return new JsonObject(); }
+            @Override public boolean isReadOnly(JsonObject args) { return !args.has("outputPath"); }
+            @Override public boolean isHighRisk(JsonObject args) { return args.has("outputPath"); }
+            @Override public ToolResult execute(JsonObject args) {
+                if (!args.has("outputPath")) return ToolResult.success("read");
+                try {
+                    Path out = com.minion.core.tools.PathsGuard.resolve(ws.cwd().toString(), args.get("outputPath").getAsString());
+                    if (!com.minion.core.tools.PathsGuard.inside(ws.workDir(), out)) return ToolResult.error("路径在工作路径之外，已拒绝");
+                    Files.createDirectories(out.getParent());
+                    Files.write(out, "日报".getBytes(StandardCharsets.UTF_8));
+                    writes.incrementAndGet();
+                    return ToolResult.success("written " + out.getFileName());
+                } catch (IOException e) { throw new UncheckedIOException(e); }
+            }
+        };
+    }
+
+    @Test public void theModelsOutputPathIsResolvedAgainstTheCurrentDirectoryLikeTheToolsDo() throws Exception {
+        Path root = project();
+        Files.createDirectories(root.resolve("out"));                     // 用户授予的交付目录：项目根下的 out
+        Files.createDirectories(root.resolve("a").resolve("out"));        // 以前交付目录按当前目录算，会算到这里来
+        LocalJobs jobs = ledger(root);
+        LocalJobs.Job form = new LocalJobs.Job();
+        form.title = "日报"; form.kind = "cron"; form.cron = "0 18 * * *"; form.prompt = "把日报写进交付目录";
+        form.allowedTools = new ArrayList<String>(Arrays.asList("Read", "Document"));
+        form.grants = new ArrayList<String>(Collections.singletonList(DELIVER)); form.deliverDir = "out";
+        jobs.saveJob(null, form, "model-a", true);
+        String id = jobs.snapshot().get(0).id;
+        jobs.setEnabled(id, true, "model-a");
+        assertNull(jobs.tick(at(12, 14, 17, 0), false, false, "model-a"));
+        LocalJobs.Job due = jobs.tick(at(12, 14, 18, 0), false, false, "model-a");
+        assertNotNull(due);
+
+        com.minion.core.tools.confirm.FakeConfirmUi nobody = new com.minion.core.tools.confirm.FakeConfirmUi(ConfirmUi.Decision.REJECT);
+        ConfirmGate gate = new ConfirmGate(Config.load(tmp.newFolder("cfg").toPath()), nobody);
+        gate.setWorkspaceRoot(root);
+        AtomicInteger writes = new AtomicInteger();
+        Workspace moved = new Workspace(root.toString());
+        assertEquals(root.resolve("a"), moved.cd("a"));                   // 这个对话 cd 进了子目录 a
+        ToolRegistry registry = new ToolRegistry();
+        registry.register(documentFollowing(moved, writes));
+        FakeLlmClient model = new FakeLlmClient();
+        // 以前：交付目录按当前目录算成 a/out，产出路径却按项目根算成 a/out/x.md，于是放行，文档工具实际写到了 a/a/out/x.md
+        model.addTurnWithTools(Collections.singletonList(call("Document", args("{\"action\":\"docx_report\",\"outputPath\":\"a/out/x.md\"}"))), null);
+        model.addTurnWithTools(Collections.singletonList(call("Document", args("{\"action\":\"docx_report\",\"outputPath\":\"../out/ok.md\"}"))), null);
+        model.addTurn("日报已写好。" + AgentLoop.TASK_COMPLETE_MARKER);
+        model.stopStatuses.add("completed");
+        AgentLoop loop = new AgentLoop(model, registry, new SystemPromptBuilder(null), gate, new RecordingUi(), null,
+                moved, Session.create(root.toString(), "same-model"));
+        try {
+            loop.runScheduledTurn(due.prompt, true, new HashSet<String>(due.allowedTools), new String[]{due.id, due.title}, due);
+            assertEquals("只有落进项目根下 out 的那一次写执行了（按当前目录解析出来落在别处的不算在交付目录里）", 1, writes.get());
+            assertTrue("按当前目录解析正好落进交付目录的：照常写", Files.exists(root.resolve("out").resolve("ok.md")));
+            assertFalse("以前：交付目录被算成 a/out，a/out/x.md 被放行，文档工具实际写到了 a/a/out/x.md",
+                    Files.exists(root.resolve("a").resolve("a").resolve("out").resolve("x.md")));
+            assertTrue("回合应正常结束", loop.lastTurnSucceeded());
+        } finally { loop.shutdown(); }
     }
 }

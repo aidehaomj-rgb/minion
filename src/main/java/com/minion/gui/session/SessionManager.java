@@ -388,10 +388,18 @@ public class SessionManager {
      *  调度器下一次保存还会用旧的内存列表把它覆盖掉（2026-12-02 审查） */
     com.minion.core.agent.LocalJobs ledgerFor(String sessionId,Workspace ws)throws java.io.IOException{
         com.minion.core.agent.LocalJobs existing=ledgersBySession.get(sessionId);if(existing!=null)return existing;
+        // 扩展授权带封条，密钥在安装目录下（工作区之外）：jobs.json 本身在项目里，模型改得动（2026-12-10 审计 P1 #28）
         com.minion.core.agent.LocalJobs fresh=new com.minion.core.agent.LocalJobs(ws,
-                Paths.get(ws.workDir()).resolve(".minion").resolve("reliability").resolve(sessionId));
+                Paths.get(ws.workDir()).resolve(".minion").resolve("reliability").resolve(sessionId),
+                com.minion.core.agent.GrantSeal.forHome(jarDir));
         com.minion.core.agent.LocalJobs prior=ledgersBySession.putIfAbsent(sessionId,fresh);
         return prior==null?fresh:prior;
+    }
+    /** 这个对话的确认门（项目门的会话视图）。对话还没装载过（没有 AgentLoop）也拿得到：自动化窗口给没打开过的历史对话
+     *  授予扩展授权时要用它——以前那种情况直接没有门可问，授权永远确认不了（2026-12-10 审计 P1 #28） */
+    public com.minion.core.tools.confirm.ConfirmGate gateFor(SessionHandle h) {
+        WorkspaceCtx ctx = h == null ? null : ctxByName.get(h.workspaceName);
+        return ctx == null || !ctx.sessions.contains(h) ? null : ctx.gateFor(h.id);
     }
     public void armJobs(SessionHandle h) { runtimeConfigurer.armJobs(h); }
     void tickJobs() { runtimeConfigurer.tickJobs(); }
