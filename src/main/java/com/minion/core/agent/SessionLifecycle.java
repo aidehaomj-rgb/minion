@@ -298,6 +298,10 @@ final class SessionLifecycle {
         ExecutorService background=agentLoop.backgroundPool;if(background!=null)background.shutdownNow();
         agentLoop.intentGate.close();
         agentLoop.pool.shutdownNow();
+        // §3.1 LSP：会话关了，它的语言服务器也收掉（工具池先停，免得还有查询在途）。以前全库没有人调 shutdown——
+        // 每装载一个会话就多留一个 server 进程，一直到 JVM 退出（2026-12-10 审计 P1 #30）
+        com.minion.core.tools.Tool lsp=agentLoop.registry.get("LSP");
+        if(lsp instanceof com.minion.core.tools.dev.LspTool)((com.minion.core.tools.dev.LspTool)lsp).shutdown();
     }
 
     /**

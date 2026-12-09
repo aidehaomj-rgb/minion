@@ -312,6 +312,121 @@ public class LspToolProtocolTest {
         assertEquals(file.toUri().toString(), document(sent(frames(), "textDocument/didOpen")).get("uri").getAsString());
     }
 
+    // ==================== 2026-12-10 审计 P1 #30 ====================
+
+    /** 话多的 server：stderr 没人读的话，写满管道就卡死在 write 上，再也不读 stdin——握手 / 请求全部超时 */
+    @Test public void aChattyStderrDoesNotStrangleTheServer() throws Exception {
+        int init = LspTool.initTimeoutMs;
+        LspTool.initTimeoutMs = 1500;
+        try {
+            LspTool lsp = server("noisy-stderr");
+            ToolResult hover = lsp.execute(args("hover", file.toString(), 1, 1));
+            assertTrue(hover.output, hover.ok);
+            assertTrue("stderr 的最后一段留了下来（排障用）", sessionOf(lsp).stderrTail().contains("启动日志写完了"));
+        } finally { LspTool.initTimeoutMs = init; }
+    }
+
+    /** 服务端卡住不吭声（不回话、不退出、也不再读 stdin）：收尾不能被它拖死。以前先关输出流、后杀进程——读线程正卡在 read 上时，
+     *  JDK 8 关管道会一直等到 read 返回，进程不死就永远回不来 */
+    @Test public void aHungServerIsClosedWithoutBlocking() throws Exception {
+        int request = LspTool.requestTimeoutMs;
+        LspTool.requestTimeoutMs = 700;
+        try {
+            LspTool lsp = server("mute");
+            ToolResult hover = lsp.execute(args("hover", file.toString(), 1, 1));
+            assertFalse(hover.ok);
+            assertTrue(hover.output, hover.output.contains("响应超时"));
+            final LspTool.LanguageSession session = sessionOf(lsp);
+            final long start = System.currentTimeMillis();
+            Thread closer = new Thread(() -> lsp.close(session), "lsp-closer");
+            closer.setDaemon(true);
+            closer.start();
+            closer.join(15000);
+            assertFalse("收尾被卡住的 server 拖死了", closer.isAlive());
+            assertTrue("等它回 shutdown、等它退出都有限时", System.currentTimeMillis() - start < 8000);
+            assertFalse(session.process.isAlive());
+        } finally { LspTool.requestTimeoutMs = request; }
+    }
+
+    /** LSP 是只读工具、不设确认：读取范围不能比 Read 工具宽。工作区之外的文件不打开——内容不会全文发给 server，
+     *  查询结果也不会带回来。以前给个绝对路径就能打开磁盘上任何文件 */
+    @Test public void aFileOutsideTheWorkspaceIsNeverOpened() throws Exception {
+        LspTool lsp = server("normal");
+        Path outside = tmp.newFolder("elsewhere").toPath().resolve("b.py");
+        Files.write(outside, PY.getBytes(StandardCharsets.UTF_8));
+        ToolResult refused = lsp.execute(args("hover", outside.toString(), 1, 1));
+        assertFalse(refused.ok);
+        assertTrue(refused.output, refused.output.contains("不在工作区内"));
+        assertTrue("没有为它拉起 server", frames().isEmpty());
+        assertTrue("工作区里的文件照常", lsp.execute(args("hover", file.toString(), 1, 1)).ok);
+    }
+
+    @Test public void anOversizedFileIsNotSentToTheServer() throws Exception {
+        LspTool lsp = server("normal");
+        char[] big = new char[LspTool.MAX_DOCUMENT_BYTES + 1];
+        Arrays.fill(big, '#');
+        Path huge = work.resolve("big.py");
+        Files.write(huge, new String(big).getBytes(StandardCharsets.UTF_8));
+        ToolResult refused = lsp.execute(args("documentSymbol", huge.toString(), 1, 1));
+        assertFalse(refused.ok);
+        assertTrue(refused.output, refused.output.contains("太大"));
+        assertTrue("没有为它拉起 server", frames().isEmpty());
+        assertTrue("别的文件照常", lsp.execute(args("hover", file.toString(), 1, 1)).ok);
+    }
+
+    /** 文件一时读不出来（被别的程序锁着）：只是这一次查询不成。以前读文件的异常也算“连接故障”，一次就把这门语言禁用了。
+     *  用文件锁模拟；系统不认同进程文件锁的机器上跳过 */
+    @Test public void anUnreadableFileFailsOnlyThatRequestAndKeepsTheLanguageUsable() throws Exception {
+        LspTool lsp = server("normal");
+        assertTrue(lsp.execute(args("hover", file.toString(), 1, 1)).ok);
+        java.nio.channels.FileChannel channel = java.nio.channels.FileChannel.open(file,
+                java.nio.file.StandardOpenOption.READ, java.nio.file.StandardOpenOption.WRITE);
+        java.nio.channels.FileLock lock = channel.lock();
+        ToolResult refused;
+        try { refused = lsp.execute(args("hover", file.toString(), 1, 1)); }
+        finally { lock.release(); channel.close(); }
+        org.junit.Assume.assumeFalse("这台机器上文件锁挡不住读取，这条用例验证不了", refused.ok);
+        assertFalse(refused.output, refused.output.contains("本会话禁用"));
+        assertTrue(refused.output, refused.output.contains("读取文件失败"));
+        assertTrue("server 还是好的，同一个接着用", lsp.execute(args("hover", file.toString(), 1, 1)).ok);
+        assertEquals("没有重新握手", 1, count(frames(), "initialize"));
+    }
+
+    /** 调用层级分两段：哪一段没等到答复都是超时。以前第一段超时被说成“这个位置没有符号”，第二段超时被说成“没有调用” */
+    @Test public void aTimeoutInTheCallHierarchyIsReportedAsATimeout() throws Exception {
+        int timeout = LspTool.requestTimeoutMs;
+        LspTool.requestTimeoutMs = 700;
+        try {
+            LspTool silent = server("silent-prepare");
+            ToolResult first = silent.execute(args("incomingCalls", file.toString(), 2, 5));
+            assertFalse(first.ok);
+            assertTrue(first.output, first.output.contains("响应超时"));
+            assertFalse("超时不是“这个位置上没有符号”", first.output.contains("没有可以查调用层级的符号"));
+            assertEquals("请求确实发出去了", 1, count(frames(), "textDocument/prepareCallHierarchy"));
+
+            LspTool quiet = server("silent-calls");
+            ToolResult second = quiet.execute(args("outgoingCalls", file.toString(), 2, 5));
+            assertFalse(second.ok);
+            assertTrue(second.output, second.output.contains("响应超时"));
+            assertEquals("两段都发出去了", 1, count(frames(), "callHierarchy/outgoingCalls"));
+            assertTrue("超时不算 server 坏了：同一个接着用", quiet.execute(args("hover", file.toString(), 1, 1)).ok);
+            assertEquals(1, count(frames(), "initialize"));
+        } finally { LspTool.requestTimeoutMs = timeout; }
+    }
+
+    /** server 进程挂进 Job Object：Minion 被杀掉时整棵树跟着收，不留孤儿；收尾后 release */
+    @Test public void aServerIsTrackedWhileItRunsAndReleasedWhenItIsClosed() throws Exception {
+        org.junit.Assume.assumeTrue("Job Object 只在 Windows 上有",
+                System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win"));
+        LspTool lsp = server("normal");
+        assertTrue(lsp.execute(args("hover", file.toString(), 1, 1)).ok);
+        LspTool.LanguageSession session = sessionOf(lsp);
+        assertTrue("进程挂进了 Job Object", com.minion.core.tools.ProcessCleanup.isTracked(session.process));
+        lsp.close(session);
+        assertFalse(session.process.isAlive());
+        assertFalse("收尾后 release", com.minion.core.tools.ProcessCleanup.isTracked(session.process));
+    }
+
     @Test public void serverCommandsWithQuotedPathsAreSplitCorrectly() {
         assertEquals(Arrays.asList("pyright-langserver", "--stdio"), LspTool.splitCommand("  pyright-langserver --stdio  "));
         assertEquals(Arrays.asList("C:\\Program Files\\jdtls\\bin\\jdtls.bat", "-data", "D:\\ws data", "--stdio"),

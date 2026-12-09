@@ -28,7 +28,10 @@ import java.util.Locale;
  * <p>模式：normal（默认）· slow-noise（干扰帧与真答复之间隔 400 毫秒）· null（definition 答 result:null）·
  * error-hover（hover 答错误对象）· die（initialize 之后的第一条请求不答，直接退出）· request（答 definition 之前反过来发
  * workspace/configuration 请求，等客户端答了再答）· empty-prepare（prepareCallHierarchy 答 null）·
- * no-calls（capabilities 里不声明 callHierarchyProvider）· ignore-shutdown（不答 shutdown，也不自己退出）
+ * no-calls（capabilities 里不声明 callHierarchyProvider）· ignore-shutdown（不答 shutdown，也不自己退出）·
+ * noisy-stderr（一启动就往 stderr 写 2 MB 日志：客户端不排空 stderr 的话它会卡死在写上，再也读不到 initialize）·
+ * silent-prepare（prepareCallHierarchy 不答）· silent-calls（callHierarchy/incomingCalls、outgoingCalls 不答）·
+ * mute（initialize 照答，之后的第一条请求起卡住：不回话、不退出、也不再读 stdin）
  */
 public class MockLspServer {
 
@@ -39,6 +42,12 @@ public class MockLspServer {
         Files.write(trace, new byte[0], StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE);
         PrintWriter log = new PrintWriter(Files.newBufferedWriter(trace, StandardCharsets.UTF_8,
                 StandardOpenOption.APPEND), true);
+        if ("noisy-stderr".equals(mode)) {
+            byte[] block = new byte[64 * 1024];
+            java.util.Arrays.fill(block, (byte) 'x');
+            for (int i = 0; i < 32; i++) { System.err.write(block); System.err.flush(); }
+            System.err.println("mock stderr：启动日志写完了");
+        }
         OutputStream out = new BufferedOutputStream(System.out, 64 * 1024);
         InputStream in = System.in;
         java.util.Set<String> opened = new java.util.HashSet<String>();
@@ -89,6 +98,10 @@ public class MockLspServer {
                     out.flush();
                     System.exit(3);
                 }
+                if ("mute".equals(mode)) Thread.sleep(Long.MAX_VALUE);      // 卡住：不回话、不退出、也不再读 stdin
+                boolean silent = ("silent-prepare".equals(mode) && "textDocument/prepareCallHierarchy".equals(method))
+                        || ("silent-calls".equals(mode) && method.startsWith("callHierarchy/"));
+                if (silent) continue;                                     // 记进 trace 了，但不答：客户端只能等到超时
                 if ("request".equals(mode) && "textDocument/definition".equals(method)) {
                     JsonArray items = new JsonArray();
                     for (String section : new String[] {"python", "pyright"}) {

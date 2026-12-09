@@ -6,6 +6,8 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.diagnostics.DiagnosticLog;
+import com.minion.core.tools.PathsGuard;
+import com.minion.core.tools.ProcessCleanup;
 import com.minion.core.tools.SchemaGenerator;
 import com.minion.core.tools.TextFiles;
 import com.minion.core.tools.Tool;
@@ -13,6 +15,7 @@ import com.minion.core.tools.ToolResult;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +51,10 @@ public final class LspTool implements Tool {
         final BufferedWriter stdin;
         /** 服务端输出由专门的读帧线程读取，请求线程只带超时地取结果（见 {@link FrameReader}） */
         final FrameReader reader;
+        /** 进程已挂进 Job Object（宿主禁止嵌套 Job 时为否）：Minion 被杀掉时整棵进程树跟着收；收尾后要 release */
+        final boolean tracked;
+        /** 服务端 stderr 的最后一段：起不来 / 中途死掉时写进诊断日志（有上限，不进模型上下文） */
+        private final StringBuilder stderrTail = new StringBuilder();
         volatile boolean healthy = true;
         int nextId = 1;
         /** initialize 应答里的 capabilities：没声明的能力不发对应的请求 */
@@ -56,11 +63,38 @@ public final class LspTool implements Tool {
         final java.util.Map<String, OpenDocument> openDocuments =
                 new java.util.concurrent.ConcurrentHashMap<String, OpenDocument>();
 
-        LanguageSession(Process process) {
+        LanguageSession(Process process, boolean tracked) {
             this.process = process;
+            this.tracked = tracked;
             this.stdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));
             this.reader = new FrameReader(new java.io.BufferedInputStream(process.getInputStream(), 64 * 1024));
             this.reader.start();
+            drainStderr(process);
+        }
+
+        /** stderr 专门起线程排空（2026-12-10 审计 P1 #30）：没人读的话，话多的 server 写满管道就卡死在 write 上，
+         *  再也不读 stdin，表现成握手 / 请求超时。按块读、只留最后一段，一行再长也占不了多少内存 */
+        private void drainStderr(Process process) {
+            Thread drain = new Thread(() -> {
+                byte[] block = new byte[4096];
+                try (java.io.InputStream err = process.getErrorStream()) {
+                    int read;
+                    while ((read = err.read(block)) > 0) {
+                        synchronized (stderrTail) {
+                            stderrTail.append(new String(block, 0, read, java.nio.charset.Charset.defaultCharset()));
+                            int overflow = stderrTail.length() - STDERR_TAIL_CHARS;
+                            if (overflow > 0) stderrTail.delete(0, overflow);
+                        }
+                    }
+                } catch (java.io.IOException closed) { }
+            }, "minion-lsp-stderr");
+            drain.setDaemon(true);
+            drain.start();
+        }
+
+        /** stderr 的最后一段（没有就返回空串） */
+        String stderrTail() {
+            synchronized (stderrTail) { return stderrTail.toString().trim(); }
         }
     }
 
@@ -74,6 +108,11 @@ public final class LspTool implements Tool {
     /** 服务端对某一次请求回了错误对象（JSON-RPC error）：这一次请求没成，连接还是好的 */
     static final class LspErrorException extends IllegalStateException {
         LspErrorException(String message) { super(message); }
+    }
+
+    /** 某一段请求等不到答复。多段协议（调用层级）里超时要说成超时，不能落到“这里没有符号 / 没有调用”上 */
+    static final class LspTimeoutException extends IllegalStateException {
+        LspTimeoutException(String method) { super(method); }
     }
 
     /** 读帧线程的结束标记（EOF 或流已关闭） */
@@ -128,10 +167,16 @@ public final class LspTool implements Tool {
     private final java.util.Map<String, JsonArray> cachedDiagnostics =
             new java.util.concurrent.ConcurrentHashMap<String, JsonArray>();
 
-    private static final int INIT_TIMEOUT_MS = 15000;
-    private static final int REQUEST_TIMEOUT_MS = 10000;
+    /** initialize 握手的时限；非 final 只为让测试把它调短 */
+    static int initTimeoutMs = 15000;
+    /** 单次请求等答复的时限；非 final 只为让测试把它调短 */
+    static int requestTimeoutMs = 10000;
     /** 收尾时等服务端回 shutdown、等它自己退出的时限，各算一次 */
     private static final int SHUTDOWN_TIMEOUT_MS = 1000;
+    /** 交给服务端的文档上限：整个文件要全文发过去（didOpen / didChange），太大了不发，直接说明原因 */
+    static final int MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
+    /** 留下来的 stderr 最后一段的字符数上限 */
+    static final int STDERR_TAIL_CHARS = 2000;
 
     public LspTool(String workDir, java.util.Map<String, String> serverCommands) {
         this(workDir, serverCommands, null);
@@ -186,12 +231,23 @@ public final class LspTool implements Tool {
         Path file = Paths.get(filePath);
         // 相对路径按工作区算。以前按进程的当前目录解析——界面里那不是工作区，相对路径一律“文件不存在”
         if (!file.isAbsolute()) file = Paths.get(workDir).resolve(filePath);
-        if (!Files.isRegularFile(file)) return ToolResult.errorWithoutSideEffects("文件不存在: " + filePath);
+        // 这份文件能不能交给 server（越界、太大、不存在）：都是文件自己的问题，不动 server
+        String problem = fileProblem(file, filePath);
+        if (problem != null) return ToolResult.errorWithoutSideEffects(problem);
         String language = languageOf(file);
         String serverCommand = serverCommands.get(language);
         if (serverCommand == null)
             return ToolResult.errorWithoutSideEffects("语言 " + language
                     + " 未配置 LSP server（lsp.servers." + language + "=<command>）");
+        // 文件在拉起 server 之前读：读不了只是这一次查询不成（文件被占用、刚被删……）。以前读文件也在“连接故障”那个
+        // try 里，一次读不出来就把这门语言整个禁用掉（2026-12-10 审计 P1 #30）
+        String text = null;
+        if (needsDocument(operation)) {
+            try { text = TextFiles.decode(Files.readAllBytes(file)).text; }
+            catch (IOException | RuntimeException unreadable) {
+                return ToolResult.errorWithoutSideEffects("读取文件失败（没有发给 LSP server）: " + unreadable.getMessage());
+            }
+        }
         LanguageSession session = sessionOf(language, serverCommand);
         if (session == null || !session.healthy)
             return ToolResult.errorWithoutSideEffects("LSP server（" + language + "）不可用；本语言查询已禁用");
@@ -201,20 +257,35 @@ public final class LspTool implements Tool {
                     + "（initialize 应答的 capabilities 里没有 " + providerOf(operation) + "）");
         try {
             String uri = file.toUri().toString();
-            if (needsDocument(operation))
-                syncDocument(session, uri, language, TextFiles.decode(Files.readAllBytes(file)).text);
+            if (needsDocument(operation)) syncDocument(session, uri, language, text);
             JsonElement reply = "incomingCalls".equals(operation) || "outgoingCalls".equals(operation)
                     ? callHierarchy(session, operation, uri, args)
-                    : request(session, lspRequest(operation, uri, args), REQUEST_TIMEOUT_MS);
-            if (reply == null) return ToolResult.error("LSP 响应超时（" + REQUEST_TIMEOUT_MS + "ms）: " + operation);
+                    : request(session, lspRequest(operation, uri, args), requestTimeoutMs);
+            if (reply == null) return ToolResult.error("LSP 响应超时（" + requestTimeoutMs + "ms）: " + operation);
             return reply(operation, reply);
         } catch (LspErrorException failed) {   // 服务端明确回了错误：只是这一次请求没成，server 还是好的
             return ToolResult.error("LSP 查询失败: " + failed.getMessage());
+        } catch (LspTimeoutException timedOut) {   // 调用层级分两段：哪一段没等到都说成超时
+            return ToolResult.error("LSP 响应超时（" + requestTimeoutMs + "ms）: " + operation
+                    + "（等 " + timedOut.getMessage() + " 的答复）");
         } catch (Exception failed) {           // 连接层面的故障：本会话不再用它
             session.healthy = false;
             close(session);
+            DiagnosticLog.warn("lsp", "server 连接故障（" + operation + "）: " + failed.getMessage() + stderrOf(session));
             return ToolResult.error("LSP 查询失败（该 server 本会话禁用）: " + failed.getMessage());
         }
+    }
+
+    /** 这份文件能不能交给 LSP server：不能就返回原因。LSP 是只读工具、不设确认——所以读取范围要在这里挡住，
+     *  不能比 Read 工具宽（以前给个绝对路径就能打开工作区之外的任何文件，内容全文发给 server，查询结果再带回来） */
+    private String fileProblem(Path file, String shown) {
+        if (!PathsGuard.inside(workDir, file)) return "文件不在工作区内，LSP 不打开它: " + shown;
+        if (!Files.isRegularFile(file)) return "文件不存在: " + shown;
+        try {
+            if (Files.size(file) > MAX_DOCUMENT_BYTES)
+                return "文件太大（超过 " + (MAX_DOCUMENT_BYTES / 1024 / 1024) + " MB），LSP 不打开它: " + shown;
+        } catch (IOException missing) { return "文件不存在: " + shown; }
+        return null;
     }
 
     /** 给模型看的结果：统一包一层 {"result": …}。result:null 是合法答复（这个位置上没有可查的内容），不是超时 */
@@ -266,7 +337,8 @@ public final class LspTool implements Tool {
         params.add("textDocument", textDocument(uri));
         int line = intOf(args, "line", 1), character = intOf(args, "character", 1);
         params.add("position", position(line - 1, character - 1));
-        JsonElement prepared = request(session, method("textDocument/prepareCallHierarchy", params), REQUEST_TIMEOUT_MS);
+        JsonElement prepared = request(session, method("textDocument/prepareCallHierarchy", params), requestTimeoutMs);
+        if (prepared == null) throw new LspTimeoutException("textDocument/prepareCallHierarchy");   // 超时不是“这里没有符号”
         List<JsonObject> items = objects(prepared);
         if (items.isEmpty())
             throw new LspErrorException("这个位置（line " + line + ", character " + character + "）上没有可以查调用层级的符号；"
@@ -279,8 +351,9 @@ public final class LspTool implements Tool {
                     throw new LspErrorException("prepareCallHierarchy 返回的条目缺 " + field + "，没法继续查");
             JsonObject ask = new JsonObject();
             ask.add("item", item);
-            JsonElement reply = request(session, method("incomingCalls".equals(operation)
-                    ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls", ask), REQUEST_TIMEOUT_MS);
+            String direction = "incomingCalls".equals(operation) ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls";
+            JsonElement reply = request(session, method(direction, ask), requestTimeoutMs);
+            if (reply == null) throw new LspTimeoutException(direction);   // 超时不是“没有调用”
             symbols.add(item.get("name"));
             for (JsonObject call : objects(reply)) calls.add(call);
         }
@@ -453,7 +526,9 @@ public final class LspTool implements Tool {
                         .directory(new java.io.File(workDir))
                         .redirectErrorStream(false)
                         .start();
-                fresh = new LanguageSession(p);
+                // 和别的子进程一样尽早挂进 Job Object：Minion 被杀掉（或崩溃）时整棵 server 进程树跟着收，不留孤儿
+                boolean tracked = ProcessCleanup.track(p);
+                fresh = new LanguageSession(p, tracked);
                 // initialize 握手
                 String rootUri = Paths.get(workDir).toAbsolutePath().normalize().toUri().toString();
                 JsonObject initParams = new JsonObject();
@@ -470,7 +545,7 @@ public final class LspTool implements Tool {
                 folders.add(folder);
                 initParams.add("workspaceFolders", folders);
                 initParams.add("capabilities", new JsonObject());
-                JsonElement reply = request(fresh, method("initialize", initParams), INIT_TIMEOUT_MS);   // 握手也是带编号的请求：答复按编号认
+                JsonElement reply = request(fresh, method("initialize", initParams), initTimeoutMs);   // 握手也是带编号的请求：答复按编号认
                 if (reply == null) throw new IllegalStateException("initialize 超时");
                 if (reply.isJsonObject() && reply.getAsJsonObject().has("capabilities")
                         && reply.getAsJsonObject().get("capabilities").isJsonObject())
@@ -479,10 +554,18 @@ public final class LspTool implements Tool {
                 return fresh;
             } catch (Exception failed) {
                 if (fresh != null) close(fresh);   // 握手没成：别把已经起来的进程留在那儿
-                DiagnosticLog.warn("lsp", "server 启动失败（语言 " + lang + " 禁用）: " + failed.getMessage());
+                DiagnosticLog.warn("lsp", "server 启动失败（语言 " + lang + " 禁用）: " + failed.getMessage()
+                        + stderrOf(fresh));
                 return null;
             }
         });
+    }
+
+    /** 服务端 stderr 的最后一段（接在诊断日志后面；没有就什么都不加） */
+    private static String stderrOf(LanguageSession session) {
+        if (session == null) return "";
+        String tail = session.stderrTail();
+        return tail.isEmpty() ? "" : "；server stderr 最后一段: " + tail;
     }
 
     /** 发送请求并等对应 id 的响应（后台线程同时收割 notification/diagnostics） */
@@ -618,7 +701,7 @@ public final class LspTool implements Tool {
         return new String(bytes, 0, length, StandardCharsets.ISO_8859_1);
     }
 
-    /** 会话关闭（随会话生命周期）：先按协议收尾，再确保进程树终止 */
+    /** 会话关闭（随会话生命周期：{@code SessionLifecycle.shutdown} 会调）：先按协议收尾，再确保进程树终止 */
     public void shutdown() {
         for (LanguageSession s : sessions.values()) close(s);
         sessions.clear();
@@ -635,8 +718,11 @@ public final class LspTool implements Tool {
             }
         } finally {
             try { session.stdin.close(); } catch (Exception ignored) { }
-            session.reader.close();
+            // 先结束进程、再关输出流：读线程可能正卡在 read 上，这时候去关管道会一直等到 read 返回（JDK 8 的管道流）——
+            // 服务端卡住不吭声时就再也回不来。进程一死管道就到 EOF，读线程自己退出
             session.process.destroyForcibly();
+            session.reader.close();
+            if (session.tracked) ProcessCleanup.release(session.process);   // Job 的句柄收掉；KILL_ON_JOB_CLOSE 顺手清掉剩下的子孙
         }
     }
 
