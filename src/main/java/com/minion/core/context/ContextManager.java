@@ -98,9 +98,28 @@ public class ContextManager {
     // Fixed request overhead must be additive: tools must not be learnt as tokens per history character.
     private volatile int requestSchemaTokens, requestFixedOffset;
     private volatile String calibration = "usage校准=unknown";
+    /** 用户设置的稳定档位：compact / balanced */
+    private volatile String stableProfile="balanced";
+    /** 本轮生效的档位（稳定档位 + 恢复轮的一次性收紧）；投影缓存按它作废 */
     private volatile String requestProfile="balanced";
+    private volatile boolean recoveryCompact;
     public void setRequestProfile(String profile) {
-        String next="compact".equals(profile)?"compact":"balanced";
+        recoveryCompact=false;
+        applyRequestProfile("compact".equals(profile)?"compact":"balanced");
+    }
+    /**
+     * 恢复轮的一次性收紧（结束核验失败 / 连续被拒后的下一个请求）。前缀稳定模式下不生效：
+     * 改截断上限等于把整段历史按新上限重新投影，收紧的那个请求和它后面回到正常档位的请求都吃不到前缀缓存，
+     * 上下文越长亏得越多（2026-12-09 审计 P1 #9）。那个模式下上下文只靠正式压缩收敛。
+     */
+    public void setRequestProfile(boolean transientCompact, String profile) {
+        recoveryCompact=transientCompact;
+        applyRequestProfile("compact".equals(profile)?"compact":"balanced");
+    }
+    private void applyRequestProfile(String stable) {
+        stableProfile=stable;
+        boolean compact="compact".equals(stable)||(recoveryCompact&&!preservePrefixCache);
+        String next=compact?"compact":"balanced";
         if (!next.equals(requestProfile)) projectionEpoch.incrementAndGet();
         requestProfile=next;
     }
@@ -609,7 +628,11 @@ public class ContextManager {
     private final java.util.concurrent.atomic.AtomicLong projectionEpoch = new java.util.concurrent.atomic.AtomicLong();
     private volatile int projectionComputations;
 
-    public void setPreservePrefixCache(boolean enabled) { preservePrefixCache = enabled; projectionEpoch.incrementAndGet(); }
+    public void setPreservePrefixCache(boolean enabled) {
+        preservePrefixCache = enabled;
+        projectionEpoch.incrementAndGet();
+        applyRequestProfile(stableProfile);   // 恢复轮的收紧是否生效随之变化
+    }
     public boolean preservePrefixCache() { return preservePrefixCache; }
 
     /**

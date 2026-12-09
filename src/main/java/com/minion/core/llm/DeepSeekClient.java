@@ -127,8 +127,13 @@ public class DeepSeekClient implements LlmClient {
         String mode = qwenParallelToolCalls;
         if ("false".equals(mode)) return true;
         if (requireAction) return true;
-        return "auto".equals(mode) && (disableThinking || maxOutputTokens < QWEN_PARALLEL_MIN_OUTPUT_TOKENS);
+        // 按本请求实际生效的额度判（§1.4 长度升档会覆盖 max_tokens）：只看配置值的话，升到充足额度仍被按成单调用，
+        // 被压到很小额度时反而放开了并行（2026-12-09 审计 P1 #9）
+        return "auto".equals(mode) && (disableThinking || effectiveMaxTokens() < QWEN_PARALLEL_MIN_OUTPUT_TOKENS);
     }
+
+    /** 本请求实际生效的输出额度：长度升档的覆盖值优先 */
+    private int effectiveMaxTokens() { return maxTokensOverride > 0 ? maxTokensOverride : maxOutputTokens; }
 
     /** 把接口地址补全成 chat/completions 端点。OpenAI 兼容的服务在文档里大多按“基础地址”写
      *  （https://api.deepseek.com、…/v1、…/compatible-mode/v1，以及 …/api/v3、…/api/paas/v4、…/v1/openai 这类
@@ -241,7 +246,8 @@ public class DeepSeekClient implements LlmClient {
         JsonObject body = new JsonObject();
         body.addProperty("model", model);
         body.addProperty("stream", true);
-        body.addProperty("max_tokens", maxTokensOverride > 0 ? maxTokensOverride : maxOutputTokens);
+        body.addProperty("max_tokens", effectiveMaxTokens());
+        final boolean hasTools = tools != null && !tools.isEmpty();
         if (structuredProbe) {
             JsonObject format = new JsonObject(); format.addProperty("type", "json_object");
             body.add("response_format", format);
@@ -267,8 +273,10 @@ public class DeepSeekClient implements LlmClient {
             templateArgs.addProperty("enable_thinking", thinking && !disableThinking);
             body.add("chat_template_kwargs", templateArgs);
             // 工具参数输出额度有限时，并行调用会把多个 JSON 一起截断。llm.qwen.parallelToolCalls：
-            // false 保持每轮只允许一个；true 只在动作恢复轮收回；auto（默认）在输出预算充足且不是恢复轮时放开
-            if (qwenSingleToolCall(disableThinking, requireAction))
+            // false 保持每轮只允许一个；true 只在动作恢复轮收回；auto（默认）在输出预算充足且不是恢复轮时放开。
+            // 没带 tools 的请求不发这个字段：它只管并行工具调用，与工具无关的请求带上纯属多余，个别网关会直接拒
+            //（2026-12-09 审计 P1 #9；恢复轮恰恰是最不能 400 的请求）
+            if (hasTools && qwenSingleToolCall(disableThinking, requireAction))
                 body.addProperty("parallel_tool_calls", false);
             JsonObject so = new JsonObject();
             so.addProperty("include_usage", true);
@@ -277,7 +285,7 @@ public class DeepSeekClient implements LlmClient {
         JsonArray msgs = new JsonArray();
         for (Message m : clampImages(messages, suppressImages)) msgs.add(m.toApiJson());
         body.add("messages", msgs);
-        if (tools != null && !tools.isEmpty()) {
+        if (hasTools) {
             JsonArray arr = new JsonArray();
             for (JsonObject t : tools) arr.add(t);
             body.add("tools", arr);

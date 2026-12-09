@@ -2238,7 +2238,8 @@ public class AgentLoop {
                     if(interrupted)break;
                     if(hasPendingSupplements())drainSupplements();
                 }
-                if(contextManager!=null) contextManager.setRequestProfile(nextRequestCompact?"compact":session.contextProfile);
+                // 恢复轮的一次性收紧单独传：前缀稳定模式下 ContextManager 不让它改写已发历史（审计 P1 #9）
+                if(contextManager!=null) contextManager.setRequestProfile(nextRequestCompact, session.contextProfile);
                 nextRequestCompact=false;
                 if (contextManager != null) contextManager.setTaskAnchorTokens(TokenCounter.estimate(session.taskState.render(session.todos)));
                 if (rounds >= roundLimit) {

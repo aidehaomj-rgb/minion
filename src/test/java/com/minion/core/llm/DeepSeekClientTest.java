@@ -179,7 +179,7 @@ public class DeepSeekClientTest {
         JsonObject body = JsonParser.parseString(server.takeRequest().getBody().readUtf8()).getAsJsonObject();
         assertFalse(body.get("enable_thinking").getAsBoolean());
         assertFalse(body.getAsJsonObject("chat_template_kwargs").get("enable_thinking").getAsBoolean());
-        assertFalse(body.get("parallel_tool_calls").getAsBoolean());
+        assertFalse("没带 tools 的请求不发 parallel_tool_calls（审计 P1 #9）", body.has("parallel_tool_calls"));
         client.close();
     }
 
@@ -196,9 +196,9 @@ public class DeepSeekClientTest {
         JsonObject body = JsonParser.parseString(server.takeRequest().getBody().readUtf8()).getAsJsonObject();
         assertFalse(body.get("enable_thinking").getAsBoolean());
         assertFalse(body.getAsJsonObject("chat_template_kwargs").get("enable_thinking").getAsBoolean());
-        assertFalse(body.get("parallel_tool_calls").getAsBoolean());
         assertFalse(body.has("thinking"));
         assertTrue(body.getAsJsonObject("stream_options").get("include_usage").getAsBoolean());
+        assertFalse("没带 tools 的请求不发 parallel_tool_calls", body.has("parallel_tool_calls"));
         client.close();
     }
 
@@ -240,9 +240,35 @@ public class DeepSeekClientTest {
 
     @Test
     public void qwen_auto_recoveryTurnsStaySingleToolCall() throws Exception {
-        assertFalse("auto：关思考的恢复请求只允许一个", qwenRequest("auto", 16384, true, false).get("parallel_tool_calls").getAsBoolean());
+        assertFalse("auto：关思考的恢复请求只允许一个",
+                qwenRecovery("auto", 16384, oneTool(), null).get("parallel_tool_calls").getAsBoolean());
         JsonObject action = qwenRequest("auto", 16384, true, true);
         assertFalse("auto：动作恢复轮只允许一个", action.get("parallel_tool_calls").getAsBoolean());
+    }
+
+    /** 审计 P1 #9：parallel_tool_calls 只管并行工具调用——没带 tools 的请求不发（个别网关会直接拒），带了照旧 */
+    @Test
+    public void qwenSendsParallelToolCallsOnlyWhenToolsArePresent() throws Exception {
+        assertFalse("关思考的恢复请求没带 tools", qwenRecovery("auto", 16384, null, null).has("parallel_tool_calls"));
+        assertFalse("普通请求没带 tools", qwenNormal("false", 2048, null, null).has("parallel_tool_calls"));
+        assertFalse("关思考的恢复请求带了 tools：照旧只允许一个",
+                qwenRecovery("false", 16384, oneTool(), null).get("parallel_tool_calls").getAsBoolean());
+        assertFalse("普通请求带了 tools、额度不足：照旧只允许一个",
+                qwenNormal("auto", 2048, oneTool(), null).get("parallel_tool_calls").getAsBoolean());
+    }
+
+    /** 审计 P1 #9：auto 按本请求实际生效的输出额度判——§1.4 长度升档改了 max_tokens，判断要跟着走 */
+    @Test
+    public void qwenAutoLooksAtTheEscalatedOutputBudget() throws Exception {
+        assertFalse("配置额度不足", qwenNormal("auto", 2048, oneTool(), null).get("parallel_tool_calls").getAsBoolean());
+        JsonObject escalated = qwenNormal("auto", 2048, oneTool(), 8192);
+        assertEquals("max_tokens 用升档值", 8192, escalated.get("max_tokens").getAsInt());
+        assertFalse("升档到充足额度后放开并行", escalated.has("parallel_tool_calls"));
+        JsonObject squeezed = qwenNormal("auto", 8192, oneTool(), 1024);
+        assertEquals(1024, squeezed.get("max_tokens").getAsInt());
+        assertFalse("配置额度充足但被压到很小：收回并行", squeezed.get("parallel_tool_calls").getAsBoolean());
+        assertFalse("恢复轮不管额度多少都只允许一个",
+                qwenRecovery("auto", 16384, oneTool(), 16384).get("parallel_tool_calls").getAsBoolean());
     }
 
     @Test
@@ -284,6 +310,35 @@ public class DeepSeekClientTest {
         List<JsonObject> tools = forAction ? oneTool() : withoutThinking ? null : oneTool();
         if (forAction) client.streamChatForAction(Collections.singletonList(Message.user("执行")), tools, handler);
         else if (withoutThinking) client.streamChatWithoutThinking(Collections.singletonList(Message.user("继续")), tools, handler);
+        else client.streamChat(Collections.singletonList(Message.user("列出文件")), tools, handler);
+        JsonObject body = JsonParser.parseString(server.takeRequest().getBody().readUtf8()).getAsJsonObject();
+        client.close();
+        return body;
+    }
+
+    /** 普通请求（带思考）；override 非 null 时先做 §1.4 长度升档 */
+    private JsonObject qwenNormal(String mode, int maxOutputTokens, List<JsonObject> tools, Integer override)
+            throws Exception {
+        return qwenCall(mode, maxOutputTokens, tools, override, false);
+    }
+
+    /** 关思考的恢复请求 */
+    private JsonObject qwenRecovery(String mode, int maxOutputTokens, List<JsonObject> tools, Integer override)
+            throws Exception {
+        return qwenCall(mode, maxOutputTokens, tools, override, true);
+    }
+
+    private JsonObject qwenCall(String mode, int maxOutputTokens, List<JsonObject> tools, Integer override,
+                                boolean withoutThinking) throws Exception {
+        server.enqueue(new MockResponse().setBody("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+        DeepSeekClient client = new DeepSeekClient(server.url("/").toString(),
+                "sk-test", "qwen", true, "xhigh", "qwen", maxOutputTokens);
+        if (mode != null) client.setQwenParallelToolCalls(mode);
+        if (override != null) client.setMaxTokensOverride(override);
+        StreamHandler handler = new StreamHandler() {
+            @Override public void onFinish(String reason, Usage usage, List<ToolCall> calls) { }
+        };
+        if (withoutThinking) client.streamChatWithoutThinking(Collections.singletonList(Message.user("继续")), tools, handler);
         else client.streamChat(Collections.singletonList(Message.user("列出文件")), tools, handler);
         JsonObject body = JsonParser.parseString(server.takeRequest().getBody().readUtf8()).getAsJsonObject();
         client.close();
@@ -789,6 +844,10 @@ public class DeepSeekClientTest {
         assertNull(clamped.get(0).images);                               // 最早的第1页已降级
         assertNotNull(clamped.get(5).images);                            // 最近一页保留
         assertEquals("最新问题", clamped.get(6).content);                 // 无图消息原样
+        // 审计 P1 #9 说“clampImages 原地改写第 5 张图以前的消息”：不成立——降级的是请求副本，会话里的消息不动。
+        // （窗口滑动时请求里较早的带图消息确实会变，那是 1210 自愈的既有设计，前缀缓存在这里断一次）
+        assertNotNull("会话里的消息不动", msgs.get(0).images);
+        assertNotSame(clamped.get(0), msgs.get(0));
     }
 
     /** 自愈模式：suppressImages=true 时全部历史图片降级（1210 后的剥图重试路径） */

@@ -99,6 +99,36 @@ public class ContextManagerPrefixCacheTest {
         assertEquals("同一个保留集合再次命中缓存", 2, cm.projectionComputations());
     }
 
+    /** 2026-12-09 审计 P1 #9：恢复轮的一次性收紧（结束核验失败 / 连续被拒后的下一个请求）在前缀稳定模式下不生效——
+     *  改截断上限等于把整段历史按新上限重新投影，收紧的那个请求和它后面回到正常档位的请求都吃不到前缀缓存。
+     *  用户自己设的档位照常生效；旧模式下收紧照旧生效。 */
+    @Test public void aTransientCompactRecoveryDoesNotRewriteTheSentPrefix() {
+        List<Message> history = new ArrayList<Message>();
+        history.add(Message.realUser("读取文件"));
+        history.add(assistant(null, null, null, call("read-1", "Read", "{\"path\":\"a.txt\"}")));
+        history.add(Message.toolResult("read-1", "Read", repeat('z', 9000)));   // 介于收紧上限 6000 与当前上限 12000 之间
+
+        ContextManager cm = preserving();
+        cm.setRequestProfile("balanced");
+        assertEquals(9000, cm.prepareForRequest(history).get(2).content.length());
+        cm.setRequestProfile(true, "balanced");
+        assertEquals("前缀稳定模式下，已发历史的投影不变", repeat('z', 9000),
+                cm.prepareForRequest(history).get(2).content);
+        cm.setRequestProfile(false, "balanced");
+        assertEquals(repeat('z', 9000), cm.prepareForRequest(history).get(2).content);
+        cm.setRequestProfile("compact");
+        assertTrue("用户自己设的 compact 档位照常生效",
+                cm.prepareForRequest(history).get(2).content.length() < 9000);
+
+        ContextManager legacy = legacy();
+        legacy.setRequestProfile("balanced");
+        assertEquals(9000, legacy.prepareForRequest(history).get(2).content.length());
+        legacy.setRequestProfile(true, "balanced");
+        assertTrue("旧模式：恢复轮的收紧照旧生效", legacy.prepareForRequest(history).get(2).content.length() < 9000);
+        legacy.setRequestProfile(false, "balanced");
+        assertEquals(9000, legacy.prepareForRequest(history).get(2).content.length());
+    }
+
     // ==================== 场景 ====================
 
     private static ContextManager legacy() {
