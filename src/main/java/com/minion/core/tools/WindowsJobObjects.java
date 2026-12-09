@@ -15,7 +15,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -37,6 +37,10 @@ final class WindowsJobObjects {
     private static final int MAX_ADOPT_ROUNDS = 5;
     private static final Pointer INVALID_HANDLE_VALUE = new Pointer(-1L);
     private static final Map<Process, Pointer> JOBS = new IdentityHashMap<Process, Pointer>();
+    /** 正在收养子孙的根进程（收养期间不占着 JOBS）：terminate / release 要等它收养完才能关这个 Job 句柄 */
+    private static final Set<Process> ADOPTING = Collections.newSetFromMap(new IdentityHashMap<Process, Boolean>());
+    /** track() 整段串行（见 track） */
+    private static final Object TRACK_LOCK = new Object();
     /** java.lang.ProcessImpl.handle, resolved once; the lookup used to sit inside the assign race window. */
     private static final Field PROCESS_HANDLE = processHandleField();
 
@@ -70,42 +74,70 @@ final class WindowsJobObjects {
 
     static boolean track(Process process) {
         if (!isWindows() || process == null) return false;
-        synchronized (JOBS) { if (JOBS.containsKey(process)) return true; }
-        Pointer job = null;
-        try {
-            Pointer handle = processHandle(process);
-            if (handle == null) return false;
-            job = Api.INSTANCE.CreateJobObjectW(null, null);
-            if (job == null) return false;
-            ExtendedLimitInformation info = new ExtendedLimitInformation();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            info.write();
-            if (!Api.INSTANCE.SetInformationJobObject(job, JobObjectExtendedLimitInformation,
-                    info.getPointer(), info.size())) {
-                Api.INSTANCE.CloseHandle(job);
+        // 整段串行：同一个进程不会被两个线程各建一个 Job（Win7 一个进程只能属于一个 Job，后到的会白白失败；
+        // Win8+ 则走到 register 的“后到”分支）。不同的进程只是收养那一段先后排一下，其余查询不占这把锁
+        synchronized (TRACK_LOCK) {
+            synchronized (JOBS) { if (JOBS.containsKey(process)) return true; }
+            try {
+                // 先只把根进程挂进 Job，“关闭即杀”等确认登记时才挂（见 register）
+                Pointer job = attach(process);
+                if (job == null) return false;
+                try { return register(process, job); }
+                catch (Exception | LinkageError unavailable) { close(job); return false; }
+            } catch (Exception | LinkageError unavailable) {
                 return false;
             }
-            // A parent CI/terminal Job may explicitly forbid nested Jobs. In that case retain the
-            // existing process-group/taskkill fallback instead of pretending that tracking succeeded.
-            if (!Api.INSTANCE.AssignProcessToJobObject(job, handle)) {
-                Api.INSTANCE.CloseHandle(job);
-                return false;
-            }
-            boolean duplicate;
-            synchronized (JOBS) {
-                duplicate = JOBS.containsKey(process);
-                if (!duplicate) {
-                    JOBS.put(process, job);
-                    // Under the JOBS lock, so terminate/release cannot close this handle meanwhile.
-                    adoptDescendants(job, handle);
-                }
-            }
-            if (duplicate) close(job);
-            return true;
-        } catch (Exception | LinkageError unavailable) {
-            if (job != null) try { Api.INSTANCE.CloseHandle(job); } catch (Exception | LinkageError ignored) { }
-            return false;
         }
+    }
+
+    /** 新建一个 Job 并把根进程挂进去。这个 Job 还没挂 KILL_ON_JOB_CLOSE：关掉它不影响进程。失败返回 null */
+    static Pointer attach(Process process) {
+        Pointer handle = processHandle(process);
+        if (handle == null) return null;
+        Pointer job = Api.INSTANCE.CreateJobObjectW(null, null);
+        if (job == null) return null;
+        // A parent CI/terminal Job may explicitly forbid nested Jobs. In that case retain the
+        // existing process-group/taskkill fallback instead of pretending that tracking succeeded.
+        if (!Api.INSTANCE.AssignProcessToJobObject(job, handle)) {
+            Api.INSTANCE.CloseHandle(job);
+            return null;
+        }
+        return job;
+    }
+
+    /**
+     * 把根进程已经挂进去的 Job 登记进 JOBS，并收养挂入之前生成的子孙。2026-12-09 审计 P1 #10：
+     * <ul>
+     * <li>“关闭即杀”在确认登记之后才挂。Win8+ 允许一个进程同时属于多个 Job，两个线程同时 track 同一个进程时，
+     *     后到的那个以前会带着 KILL_ON_JOB_CLOSE 直接 close(job)，把活着的根进程杀掉；现在它关掉的 Job 没挂这个标志</li>
+     * <li>收养在 JOBS 锁外跑（最多 5 轮全进程快照，每轮都要遍历系统进程表），期间根进程记在 ADOPTING：
+     *     terminate / release 等它收养完再关句柄，isTracked / activeProcessCount 这些查询不用陪着等</li>
+     * </ul>
+     * @return true = 这个进程已被跟踪（不管是本次登记的还是别的线程先登记的）
+     */
+    static boolean register(Process process, Pointer job) {
+        boolean loser;
+        synchronized (JOBS) {
+            loser = JOBS.containsKey(process);
+            if (!loser) {
+                if (!killOnJobClose(job)) { close(job); return false; }
+                JOBS.put(process, job);
+                ADOPTING.add(process);
+            }
+        }
+        if (loser) { close(job); return true; }
+        Pointer handle = processHandle(process);
+        try { if (handle != null) adoptDescendants(job, handle); }
+        finally { synchronized (JOBS) { ADOPTING.remove(process); JOBS.notifyAll(); } }
+        return true;
+    }
+
+    private static boolean killOnJobClose(Pointer job) {
+        ExtendedLimitInformation info = new ExtendedLimitInformation();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.write();
+        return Api.INSTANCE.SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                info.getPointer(), info.size());
     }
 
     /** Terminate the whole Job, including native grandchildren that MSYS ps cannot enumerate. */
@@ -188,8 +220,22 @@ final class WindowsJobObjects {
             Long created = creationTime(handle);
             int pid = Api.INSTANCE.GetProcessId(handle);
             if (created == null || pid <= 0) return Collections.<Integer>emptySet();
-            return descendants(pid, created);
+            return descendants(pid, created).keySet();
         } catch (Exception | LinkageError unavailable) { return Collections.<Integer>emptySet(); }
+    }
+
+    /** Diagnostic/test view: the Job handle tracking this root; null = not tracked */
+    static Pointer jobOf(Process root) {
+        synchronized (JOBS) { return JOBS.get(root); }
+    }
+
+    /** Diagnostic/test view: the process id; -1 when it cannot be read */
+    static int pidOf(Process process) {
+        if (process == null) return -1;
+        try {
+            Pointer handle = processHandle(process);
+            return handle == null ? -1 : Api.INSTANCE.GetProcessId(handle);
+        } catch (Exception | LinkageError unavailable) { return -1; }
     }
 
     /** Diagnostic/test view: whether the pid is currently a member of this root's Job. */
@@ -228,28 +274,40 @@ final class WindowsJobObjects {
             if (rootCreated == null || rootPid <= 0) return;
             for (int round = 0; round < MAX_ADOPT_ROUNDS; round++) {
                 int assigned = 0;
-                for (Integer pid : descendants(rootPid, rootCreated)) {
-                    Pointer member = Api.INSTANCE.OpenProcess(
-                            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-                    if (member == null) continue;   // already gone, or not ours to open
-                    try {
-                        IntByReference memberAlready = new IntByReference();
-                        if (Api.INSTANCE.IsProcessInJob(member, job, memberAlready) && memberAlready.getValue() != 0)
-                            continue;
-                        if (Api.INSTANCE.AssignProcessToJobObject(job, member)) assigned++;
-                    } finally { close(member); }
-                }
+                for (Map.Entry<Integer, Long> listed : descendants(rootPid, rootCreated).entrySet())
+                    if (assignIfUnchanged(job, listed.getKey(), listed.getValue())) assigned++;
                 if (assigned == 0) break;
             }
         } catch (Exception | LinkageError bestEffort) { /* adoption is best effort; the root itself is tracked */ }
     }
 
     /**
-     * Processes whose parent chain leads to rootPid. Every link requires the child to be no older than its
-     * parent: a parent pid that Windows handed out again would otherwise pull in an unrelated older process.
+     * 把 pid 对应的进程挂进 Job，前提是它还是快照列出来的时的那个进程。快照到这里之间 pid 可能已被回收、
+     * 又分给了别的进程（2026-12-09 审计 P1 #10）：二次 OpenProcess 之后复核创建时间，对不上就不挂——
+     * 挂错了，停止 / 超时的时候会把无关进程一起杀掉。
      */
-    private static Set<Integer> descendants(int rootPid, long rootCreated) {
-        Set<Integer> out = new LinkedHashSet<Integer>();
+    static boolean assignIfUnchanged(Pointer job, int pid, long createdWhenListed) {
+        Pointer member = Api.INSTANCE.OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (member == null) return false;   // already gone, or not ours to open
+        try {
+            Long createdNow = creationTime(member);
+            if (createdNow == null || createdNow != createdWhenListed) return false;   // 不是同一个进程
+            IntByReference memberAlready = new IntByReference();
+            if (Api.INSTANCE.IsProcessInJob(member, job, memberAlready) && memberAlready.getValue() != 0)
+                return false;
+            return Api.INSTANCE.AssignProcessToJobObject(job, member);
+        } catch (Exception | LinkageError unavailable) { return false; }
+        finally { close(member); }
+    }
+
+    /**
+     * Processes whose parent chain leads to rootPid, with each one's creation time as seen while listing.
+     * Every link requires the child to be no older than its parent: a parent pid that Windows handed out again
+     * would otherwise pull in an unrelated older process.
+     */
+    private static Map<Integer, Long> descendants(int rootPid, long rootCreated) {
+        Map<Integer, Long> out = new LinkedHashMap<Integer, Long>();
         Map<Integer, List<Integer>> children = childIndex();
         if (children == null) return out;
         Deque<long[]> frontier = new ArrayDeque<long[]>();   // {pid, creationTime}
@@ -262,14 +320,14 @@ final class WindowsJobObjects {
     }
 
     private static void enqueue(Deque<long[]> frontier, Map<Integer, List<Integer>> children,
-                                int parentPid, long parentCreated, Set<Integer> out) {
+                                int parentPid, long parentCreated, Map<Integer, Long> out) {
         List<Integer> kids = children.get(parentPid);
         if (kids == null) return;
         for (Integer pid : kids) {
-            if (pid == null || pid == parentPid || out.contains(pid)) continue;
+            if (pid == null || pid == parentPid || out.containsKey(pid)) continue;
             Long created = creationTime(pid);
             if (created == null || created < parentCreated) continue;
-            out.add(pid);
+            out.put(pid, created);
             frontier.add(new long[]{pid, created});
         }
     }
@@ -296,7 +354,8 @@ final class WindowsJobObjects {
         finally { close(snapshot); }
     }
 
-    private static Long creationTime(int pid) {
+    /** Diagnostic/test view: the process's creation time; null when it cannot be read */
+    static Long creationTime(int pid) {
         Pointer handle = Api.INSTANCE.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (handle == null) return null;
         try { return creationTime(handle); }
@@ -311,7 +370,14 @@ final class WindowsJobObjects {
     }
 
     private static Pointer detach(Process process) {
-        synchronized (JOBS) { return JOBS.remove(process); }
+        synchronized (JOBS) {
+            // 正在收养：收养还在用这个 Job 句柄，等它收完再关（收养自己有轮数上限；这里再兜一个超时重查）
+            while (ADOPTING.contains(process)) {
+                try { JOBS.wait(1000); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+            }
+            return JOBS.remove(process);
+        }
     }
 
     private static void close(Pointer job) {

@@ -397,12 +397,14 @@ public final class HookSystem {
                 DiagnosticLog.warn("hooks", "hook 超时被杀（" + h.event + "）: " + h.command);
                 return new Outcome(false, true, "hook 超时（" + timeout + "ms），按 ask 处理", null, null, 1);
             }
+            // 先取退出码再关 Job：进程刚退出时关 Job 句柄，内核可能把退出码改写成 0（见 0678628），
+            // hook 的“exit 2 = 阻断”就成了放行。release() 里有等待兜底，但这里不该依赖它（2026-12-09 审计 P1 #10）
+            final int exit = process.exitValue();
             // 正常退出：关掉 Job 句柄，hook 留下的后台子孙进程随之结束
             ProcessCleanup.release(process);
             if (epoch.get() != myEpoch) return new Outcome(false, true, "hook 已取消", null, null, 1);
             joinQuietly(drain);
             joinQuietly(drainErr);
-            int exit = process.exitValue();
             String outText, errText;
             synchronized (stdout) { outText = new String(stdout.toByteArray(), StandardCharsets.UTF_8); }
             synchronized (stderr) { errText = new String(stderr.toByteArray(), StandardCharsets.UTF_8); }

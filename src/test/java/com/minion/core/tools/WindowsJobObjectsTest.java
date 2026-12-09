@@ -1,5 +1,6 @@
 package com.minion.core.tools;
 
+import com.sun.jna.Pointer;
 import org.junit.Assume;
 import org.junit.Test;
 
@@ -112,6 +113,90 @@ public class WindowsJobObjectsTest {
             assertTrue("release() 应至少等 " + WindowsJobObjects.EXIT_SETTLE_NANOS / 1000000 + "ms，实际 "
                     + elapsed / 1000000 + "ms", elapsed >= floor);
             assertFalse(ProcessCleanup.isTracked(process));
+        }
+    }
+
+    /**
+     * 审计 P1 #10：同一个进程被两个线程同时 track。Win8+ 允许一个进程同时属于多个 Job，后到的那个以前会带着
+     * KILL_ON_JOB_CLOSE 直接 close(job)——把活着的根进程杀掉。现在 track() 整段串行，“后到”分支只剩防御：
+     * 直接复现这个交错，确认它关掉的 Job 不影响进程。
+     */
+    @Test public void theLoserOfAConcurrentTrackDoesNotKillTheRoot() throws Exception {
+        Assume.assumeTrue(isWindows());
+        warmUpJobTracking();
+        Process process = new ProcessBuilder("cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul").start();
+        try {
+            Pointer first = WindowsJobObjects.attach(process);   // 线程 A：Job 建好、根进程已挂入，还没登记
+            Assume.assumeTrue("宿主 Job 禁止嵌套时走既有降级清理", first != null);
+            boolean second = ProcessCleanup.track(process);      // 线程 B 抢先完整登记
+            Assume.assumeTrue("Win7 一个进程只能属于一个 Job：第二个 Job 挂不进去，走不到“后到”分支", second);
+            assertTrue("A 后到：也算跟踪成功", WindowsJobObjects.register(process, first));
+            assertTrue(ProcessCleanup.isTracked(process));
+            assertTrue("登记的是先到线程 B 的那个 Job", first != WindowsJobObjects.jobOf(process));
+            Thread.sleep(300);
+            assertTrue("后到的分支把活着的根进程杀掉了", process.isAlive());
+        } finally {
+            ProcessCleanup.terminate(process);
+            process.destroyForcibly();
+        }
+    }
+
+    /** 四个线程同时 track 同一个进程：每个都成功，进程还在，只登记一个 Job */
+    @Test public void concurrentTrackCallsOnOneProcessAllSucceedAndKeepItAlive() throws Exception {
+        Assume.assumeTrue(isWindows());
+        warmUpJobTracking();
+        Process process = new ProcessBuilder("cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul").start();
+        try {
+            final java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(4);
+            final java.util.concurrent.atomic.AtomicInteger failures = new java.util.concurrent.atomic.AtomicInteger();
+            Thread[] threads = new Thread[4];
+            for (int i = 0; i < threads.length; i++) {
+                threads[i] = new Thread(() -> {
+                    try { start.await(5, TimeUnit.SECONDS); }
+                    catch (Exception broken) { failures.incrementAndGet(); return; }
+                    if (!ProcessCleanup.track(process)) failures.incrementAndGet();
+                }, "minion-job-test-track-" + i);
+                threads[i].start();
+            }
+            for (Thread thread : threads) thread.join(15000);
+            assertEquals("每个线程都应跟踪成功", 0, failures.get());
+            assertTrue(ProcessCleanup.isTracked(process));
+            Thread.sleep(300);
+            assertTrue("并发 track 把活着的根进程杀掉了", process.isAlive());
+        } finally {
+            ProcessCleanup.terminate(process);
+            process.destroyForcibly();
+        }
+    }
+
+    /**
+     * 审计 P1 #10：收养时二次 OpenProcess 之后要复核创建时间——快照到这里之间 pid 可能已被回收、分给了别的进程，
+     * 挂错了，停止 / 超时的时候会把无关进程一起杀掉。
+     */
+    @Test public void adoptionAssignsOnlyTheProcessThatWasListed() throws Exception {
+        Assume.assumeTrue(isWindows());
+        warmUpJobTracking();
+        Process root = new ProcessBuilder("cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul").start();
+        Process unrelated = null;
+        try {
+            unrelated = new ProcessBuilder("cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul").start();
+            Assume.assumeTrue("宿主 Job 禁止嵌套时走既有降级清理", ProcessCleanup.track(root));
+            Pointer job = WindowsJobObjects.jobOf(root);
+            int pid = WindowsJobObjects.pidOf(unrelated);
+            assertTrue(pid > 0);
+            Long created = WindowsJobObjects.creationTime(pid);
+            assertNotNull(created);
+            // 创建时间对不上（= 列出来的那个进程已经退出，pid 被别的进程复用）：不挂
+            assertFalse(WindowsJobObjects.assignIfUnchanged(job, pid, created - 1));
+            assertFalse("无关进程不能被挂进别人的 Job", WindowsJobObjects.jobContains(root, pid));
+            assertTrue(unrelated.isAlive());
+            // 对得上：挂进去
+            assertTrue(WindowsJobObjects.assignIfUnchanged(job, pid, created));
+            assertTrue(WindowsJobObjects.jobContains(root, pid));
+        } finally {
+            ProcessCleanup.terminate(root);
+            root.destroyForcibly();
+            if (unrelated != null) unrelated.destroyForcibly();
         }
     }
 
