@@ -43,17 +43,38 @@ final class PluginMarketDialog {
 
     /** @return 关窗时有没有改动要外面的页重载（登记 / 移除了市场源，或装了插件） */
     static boolean show(Window owner, PluginBridge bridge) {
+        Dialog<ButtonType> d = dialog(owner, bridge, () -> browseDirectory(owner));
+        d.showAndWait();
+        return viewOf(d).changed;
+    }
+
+    /**
+     * 把内容装进一个对话框（还没有显示）。browseDir：选目录的入口（正式版开 DirectoryChooser，单测直接给路径）。
+     * 动作在做的时候关不掉（2026-12-09 审计 P1 #18）：关窗那一刻外面的页只问一次“要不要重载”，
+     * 登记市场源（git 源要克隆）、移除、安装做到一半就把窗关了，做完的改动外面的页就看不到、不会重载。等做完再关
+     */
+    static Dialog<ButtonType> dialog(Window owner, PluginBridge bridge, Supplier<String> browseDir) {
         Dialog<ButtonType> d = new Dialog<ButtonType>();
         if (owner != null) d.initOwner(owner);
         d.setTitle(TITLE);
         d.getDialogPane().getButtonTypes().addAll(ButtonType.CLOSE);
         Theme.style(d);
-        View view = new View(bridge, () -> browseDirectory(owner));
+        View view = new View(bridge, browseDir);
         d.getDialogPane().setContent(view.root);
+        d.getDialogPane().setUserData(view);   // dialog(…) 的调用方（show、单测）从这里拿内容
         d.getDialogPane().setPrefWidth(760);
         d.getDialogPane().setPrefHeight(620);
-        d.showAndWait();
-        return view.changed;
+        javafx.scene.Node closeButton = d.getDialogPane().lookupButton(ButtonType.CLOSE);
+        if (closeButton != null) closeButton.disableProperty().bind(view.busy);
+        d.setOnCloseRequest(e -> {
+            if (!view.allowClose()) e.consume();
+        });
+        return d;
+    }
+
+    /** dialog(…) 建出来的对话框里的内容 */
+    static View viewOf(Dialog<ButtonType> d) {
+        return (View) d.getDialogPane().getUserData();
     }
 
     private static String browseDirectory(Window owner) {
@@ -86,7 +107,8 @@ final class PluginMarketDialog {
         /** 当前列表里的市场源与插件（与两个 ListView 的项一一对应） */
         private List<PluginMarketplace.Source> known = new ArrayList<PluginMarketplace.Source>();
         private List<PluginManifest> shown = new ArrayList<PluginManifest>();
-        private boolean busy;
+        /** 有动作在做（对话框的“关闭”按钮跟着它置灰） */
+        final javafx.beans.property.BooleanProperty busy = new javafx.beans.property.SimpleBooleanProperty(false);
         /** 在飞的后台任务数：归零 = 这一轮动作做完了。测试在别的线程上轮询它 */
         private final AtomicInteger pending = new AtomicInteger();
         /** 关窗时要不要让外面的页重载 */
@@ -205,22 +227,29 @@ final class PluginMarketDialog {
          * @param mark    结果以它开头才算改了东西（关窗时让外面的页重载）；null = 这个动作不涉及重载
          */
         private void act(final String busyText, final String missing, final Callable<String> work, final String mark) {
-            if (busy) return;
+            if (busy.get()) return;
             if (missing != null) {
                 note(missing);
                 return;
             }
-            busy = true;
+            busy.set(true);
             setEnabled(false);
             note(busyText);
             launchMessage(work, text -> {
-                busy = false;
+                busy.set(false);
                 setEnabled(true);
                 note(text);
                 if (mark == null) return;
                 if (text.startsWith(mark)) changed = true;
                 if (!"已安装".equals(mark)) refreshSources();   // 装插件不改市场源清单
             });
+        }
+
+        /** 关窗请求：还有动作在做就拦下并提示一句（返回 false）；可以关返回 true */
+        boolean allowClose() {
+            if (!busy.get()) return true;
+            note("还有操作在进行，做完再关");
+            return false;
         }
 
         private void refreshSources() {

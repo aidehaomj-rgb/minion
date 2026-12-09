@@ -80,6 +80,8 @@ final class PluginPackagesPane {
     private final AtomicInteger pending = new AtomicInteger();
     /** 列表刷新之后要弹审批的插件（刚启用 / 刚装上，可能带着没批准的可执行能力） */
     private String approvalWanted;
+    /** 详情正在取、或详情窗正开着（详情窗是模态的，关掉才返回） */
+    private boolean detailShowing;
 
     /** 设置窗调用入口（建好并开始在后台线程上取首次列表） */
     static PluginPackagesPane build(PluginBridge bridge, Window owner) {
@@ -165,7 +167,11 @@ final class PluginPackagesPane {
             }
             final String outcome = result == null ? "" : result;
             try {
-                final String target = focusInstalled ? bridge.lastInstalled() : focus;
+                // 只有这次真装上了才去问“刚装上的是谁”。导入失败（包校验不过、超过大小上限…）时 lastInstalled()
+                // 还是上一次装成功的那个，以前照样拿它去弹审批——导入一个坏包，弹出来的却是先前装好的那个插件的审批框
+                // （2026-12-09 审计 P1 #18）
+                final String target = focusInstalled
+                        ? (outcome.startsWith("已安装") ? bridge.lastInstalled() : null) : focus;
                 bridge.reload(() -> {
                     show(outcome);
                     approvalWanted = target;   // 等列表刷新完再弹审批（那时按钮都已恢复，批准之后的重载接得上）
@@ -224,12 +230,25 @@ final class PluginPackagesPane {
         });
     }
 
-    /** 一个后台步骤回来了。一轮动作的后台部分全部回来时，先弹该弹的审批（它可能再起一轮，那就还不算完） */
+    /**
+     * 一个后台步骤回来了。一轮动作的后台部分全部回来时才解除置灰、再弹该弹的审批。
+     * 置灰只在这里解除（2026-12-09 审计 P1 #18）：以前列表一画完就无条件解除，首屏列表比正在做的动作先回来时，
+     * 动作还在跑按钮就全亮了，能接着点出第二个动作
+     */
     private void done() {
         if (pending.decrementAndGet() > 0) return;
-        String target = approvalWanted;
+        final String target = approvalWanted;
         approvalWanted = null;
-        if (target != null) offerApproval(target);
+        // 紧接着的审批可能再起一轮：先把它记成在飞，步骤数才不会在两轮之间归零（归零 = 这一轮全部回来）
+        if (target != null) pending.incrementAndGet();
+        busy = false;
+        setEnabled(true);
+        if (target == null) return;
+        try {
+            offerApproval(target);
+        } finally {
+            pending.decrementAndGet();   // 起了新一轮的话，那一轮自己的步骤还记着，这里减不到零
+        }
     }
 
     private void render(List<PluginBridge.Row> rows) {
@@ -245,8 +264,7 @@ final class PluginPackagesPane {
             rowsBox.getChildren().add(none);
         }
         for (PluginBridge.Row r : rows) rowsBox.getChildren().add(row(r));
-        busy = false;
-        setEnabled(true);
+        setEnabled(!busy);   // 新画出来的行跟着当前状态走：有动作在做就还是灰的
     }
 
     private VBox row(final PluginBridge.Row r) {
@@ -296,8 +314,13 @@ final class PluginPackagesPane {
         }
         Button detail = button("查看权限与详情");
         detail.setOnAction(e -> {
-            if (busy) return;
-            PluginTasks.message(() -> bridge.detail(r.name), text -> dialogs.detail(owner, r.name, text));
+            // 防重入（2026-12-09 审计 P1 #18）：详情还在取、或详情窗开着的时候再点不接——以前连点几下就排出几个详情窗
+            if (busy || detailShowing) return;
+            detailShowing = true;
+            PluginTasks.message(() -> bridge.detail(r.name), text -> {
+                try { dialogs.detail(owner, r.name, text); }
+                finally { detailShowing = false; }
+            });
         });
         Button rollback = button("回退上一版本");
         if (!r.canRollback) {

@@ -90,21 +90,33 @@ public class PluginManagerPaneFxTest {
     private static final class Recorder implements PluginPackagesPane.Dialogs {
         volatile boolean approve = true;
         volatile boolean confirm = true;
+        /** 「安装离线包」选到的文件；null = 取消 */
+        volatile String archive;
         volatile String detailText;
         volatile CountDownLatch detailLatch;
         final List<String> approvals = Collections.synchronizedList(new ArrayList<String>());
-        @Override public String chooseArchive(Window owner) { return null; }
+        /** 详情窗弹了几次（每次一行） */
+        final List<String> details = Collections.synchronizedList(new ArrayList<String>());
+        @Override public String chooseArchive(Window owner) { return archive; }
         @Override public boolean approve(Window owner, String plugin, String text) {
             approvals.add(plugin + "\n" + text);
             return approve;
         }
         @Override public void detail(Window owner, String plugin, String text) {
             detailText = plugin + "\n" + text;
+            details.add(detailText);
             if (detailLatch != null) detailLatch.countDown();
         }
         @Override public boolean confirm(Window owner, String title, String message) { return confirm; }
         @Override public boolean markets(Window owner, PluginBridge bridge) { return false; }
     }
+
+    /** 测试里临时卡住某些后台方法的闸门（同一个方法按调用先后各卡一道）：用来把后台步骤的先后顺序排确定 */
+    private final java.util.Map<String, java.util.concurrent.BlockingQueue<CountDownLatch>> gates =
+            Collections.synchronizedMap(new java.util.HashMap<String, java.util.concurrent.BlockingQueue<CountDownLatch>>());
+    /** 桥的每个方法被调过几次（后台线程进入方法之前先计数） */
+    private final java.util.Map<String, java.util.concurrent.atomic.AtomicInteger> calls =
+            Collections.synchronizedMap(new java.util.HashMap<String, java.util.concurrent.atomic.AtomicInteger>());
 
     private SessionManager manager;
     private ToolPluginManager plugins;
@@ -168,18 +180,57 @@ public class PluginManagerPaneFxTest {
         fx(() -> Thread.currentThread().setUncaughtExceptionHandler((t, e) -> fxErrors.add(e)));
     }
 
-    /** 线程哨兵：包着真桥。除只读内存的方法与 reload 外，哪个读盘的方法在界面线程上调了就记下来 */
+    /**
+     * 线程哨兵：包着真桥。除只读内存的方法与 reload 外，哪个读盘的方法在界面线程上调了就记下来；
+     * 进方法之前先计数，测试用 {@link #arm} 给它设的闸门也在这里等
+     */
     private PluginBridge guarded(final PluginBridge real) {
         return (PluginBridge) Proxy.newProxyInstance(PluginBridge.class.getClassLoader(),
                 new Class<?>[]{PluginBridge.class}, (proxy, method, args) -> {
                     if (!OFF_FX_EXEMPT.contains(method.getName()) && Platform.isFxApplicationThread())
                         violations.add(method.getName());
+                    synchronized (calls) {
+                        java.util.concurrent.atomic.AtomicInteger counter = calls.get(method.getName());
+                        if (counter == null) { counter = new java.util.concurrent.atomic.AtomicInteger(); calls.put(method.getName(), counter); }
+                        counter.incrementAndGet();
+                    }
+                    java.util.concurrent.BlockingQueue<CountDownLatch> queue = gates.get(method.getName());
+                    CountDownLatch gate = queue == null ? null : queue.poll();
+                    if (gate != null) try { gate.await(30, TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                     try {
                         return method.invoke(real, args);
                     } catch (InvocationTargetException e) {
                         throw e.getCause();
                     }
                 });
+    }
+
+    /** 给桥的某个方法设闸：之后它的第 1、2、… 次调用分别卡在这几道闸上（都只在后台线程上调，界面线程上调会卡死） */
+    private void arm(String method, CountDownLatch... latches) {
+        gates.put(method, new java.util.concurrent.LinkedBlockingQueue<CountDownLatch>(Arrays.asList(latches)));
+    }
+
+    private int callsOf(String method) {
+        java.util.concurrent.atomic.AtomicInteger counter = calls.get(method);
+        return counter == null ? 0 : counter.get();
+    }
+
+    private void awaitCalls(String method, int expected) throws Exception {
+        long deadline = System.currentTimeMillis() + 30000;
+        while (callsOf(method) < expected) {
+            if (System.currentTimeMillis() > deadline) fail(method + " 没有在 30 秒内被调到 " + expected + " 次（实际 " + callsOf(method) + "）");
+            Thread.sleep(20);
+        }
+    }
+
+    /** 等到某个条件成立（最多 timeoutMs；不成立就带着说明失败） */
+    private static void until(java.util.function.BooleanSupplier satisfied, long timeoutMs, String message) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (!satisfied.getAsBoolean()) {
+            if (System.currentTimeMillis() > deadline) fail(message);
+            Thread.sleep(20);
+        }
     }
 
     /** 在界面线程上建好这一页（装配方与安装器都是真的） */
@@ -385,6 +436,151 @@ public class PluginManagerPaneFxTest {
         fx(() -> {
             assertTrue(view.note.getText(), view.note.getText().startsWith("已移除市场 second"));
             assertEquals(1, view.sources.getItems().size());
+        });
+    }
+
+    // ==================== 2026-12-09 审计 P1 #18 ====================
+
+    /** 把一个插件目录打成离线包（插件根就是压缩包的根） */
+    private static Path zipOf(Path pluginDir, Path zip) throws Exception {
+        List<Path> files = new ArrayList<Path>();
+        Files.walk(pluginDir).filter(Files::isRegularFile).sorted().forEach(files::add);
+        try (java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(Files.newOutputStream(zip))) {
+            for (Path file : files) {
+                out.putNextEntry(new java.util.zip.ZipEntry(pluginDir.relativize(file).toString().replace('\\', '/')));
+                Files.copy(file, out);
+                out.closeEntry();
+            }
+        }
+        return zip;
+    }
+
+    /**
+     * 导入一个坏包失败之后，不该去问“刚装上的是谁”——那问出来的是上一次装成功的那个插件，
+     * 弹出来的是它的审批框。装得好的那一次，审批框弹的才是刚装上的插件
+     */
+    @Test public void aBrokenArchiveDoesNotOfferApprovalForThePluginInstalledEarlier() throws Exception {
+        PluginManagerPane.Page page = open("1.0.0");
+        final PluginPackagesPane pane = page.packages;
+        recorder.approve = false;   // 两次都不批：刚装上的插件一直带着没批准的可执行能力
+        Path good = zipOf(tmp.getRoot().toPath().resolve("market").resolve("extra"),
+                tmp.newFolder("zips").toPath().resolve("extra.zip"));
+        Path broken = tmp.getRoot().toPath().resolve("zips").resolve("broken.zip");
+        Files.write(broken, "这不是 zip".getBytes(StandardCharsets.UTF_8));
+
+        // 装得好的那一次：弹的是刚装上的 extra 的审批框
+        recorder.archive = good.toString();
+        fx(() -> buttonWith(pane.node(), "安装离线包").fire());
+        settled(pane);
+        fx(() -> assertTrue(pane.statusText(), pane.statusText().startsWith("没有批准 extra")));
+        assertEquals(1, recorder.approvals.size());
+        assertTrue(recorder.approvals.get(0), recorder.approvals.get(0).startsWith("extra\n"));
+        assertEquals("1.0.0", installedVersion("extra"));
+
+        // 坏包：导入失败，什么都没变，不该再弹 extra 的审批框
+        recorder.archive = broken.toString();
+        fx(() -> buttonWith(pane.node(), "安装离线包").fire());
+        settled(pane);
+        fx(() -> assertTrue(pane.statusText(), pane.statusText().startsWith("安装失败")));
+        assertEquals("导入失败不该弹先前装好的那个插件的审批框", 1, recorder.approvals.size());
+
+        // 之后再装好一次：审批框照旧弹给刚装上的插件
+        recorder.archive = good.toString();
+        fx(() -> buttonWith(pane.node(), "安装离线包").fire());
+        settled(pane);
+        assertEquals(2, recorder.approvals.size());
+        assertTrue(recorder.approvals.get(1), recorder.approvals.get(1).startsWith("extra\n"));
+    }
+
+    /**
+     * 首屏列表比正在做的动作先回来：列表画完不能把按钮放开——动作还在做，放开就能接着点出第二个动作。
+     * 用两道闸把顺序排死：首屏列表卡在第一道，重载自己的那次取列表卡在第二道
+     */
+    @Test public void theFirstListDoesNotUnGreyButtonsWhileAnActionIsStillRunning() throws Exception {
+        jarWith("1.0.0");
+        final PluginBridge bridge = guarded(manager.pluginBridge());
+        final CountDownLatch firstList = new CountDownLatch(1), secondList = new CountDownLatch(1);
+        arm("rows", firstList, secondList);
+        final PluginManagerPane.Page page = fx(() -> PluginManagerPane.build(plugins, bridge, null, recorder));
+        final PluginPackagesPane pane = page.packages;
+        awaitCalls("rows", 1);   // 首屏列表已经发出去了（卡着）
+
+        fx(() -> buttonWith(pane.node(), "重载全部").fire());
+        // 重载已生效，它自己的那次取列表也发出去了（卡在第二道闸上）：在飞的只剩这两次取列表
+        until(() -> callsOf("rows") >= 2 && pane.inFlight() == 2, 30000,
+                "重载没有在 30 秒内走到取列表那一步（rows 调用 " + callsOf("rows") + " 次，在飞 " + pane.inFlight() + "）");
+
+        firstList.countDown();   // 首屏列表这时才回来
+        until(() -> pane.inFlight() == 1, 30000, "首屏列表没有回来");
+        fx(() -> {
+            assertEquals("重载自己的那次取列表还没回来", 1, pane.inFlight());
+            assertTrue("动作还在做：首屏列表画完不能把按钮放开", buttonWith(pane.node(), "重载全部").isDisable());
+            assertTrue(switchOf(pane, "demo").isDisable());
+        });
+
+        secondList.countDown();
+        settled(pane);
+        fx(() -> {
+            assertFalse("动作做完了：按钮恢复", buttonWith(pane.node(), "重载全部").isDisable());
+            assertFalse(switchOf(pane, "demo").isDisable());
+        });
+    }
+
+    /** 详情还在取的时候连点几下，只取一次、只弹一个详情窗 */
+    @Test public void theDetailButtonIgnoresRepeatedClicksWhileADetailIsPending() throws Exception {
+        PluginManagerPane.Page page = open("1.0.0");
+        final PluginPackagesPane pane = page.packages;
+        final CountDownLatch fetching = new CountDownLatch(1);
+        arm("detail", fetching);
+        fx(() -> {
+            Button detail = buttonWith(row(pane, "demo"), "查看权限与详情");
+            detail.fire();
+            detail.fire();
+            detail.fire();
+        });
+        awaitCalls("detail", 1);
+        // 连点是在界面线程上同步处理的：要是每次都接了，这时候早就有三个线程在取详情了
+        long settle = System.currentTimeMillis() + 1500;
+        while (System.currentTimeMillis() < settle && callsOf("detail") < 3) Thread.sleep(20);
+        assertEquals("详情在取的时候再点不接", 1, callsOf("detail"));
+
+        recorder.detailLatch = new CountDownLatch(1);
+        fetching.countDown();
+        assertTrue("详情没有弹出来", recorder.detailLatch.await(30, TimeUnit.SECONDS));
+        assertEquals("只弹一个详情窗", 1, recorder.details.size());
+        assertTrue(recorder.detailText, recorder.detailText.startsWith("demo\n"));
+    }
+
+    /** 市场弹窗里有动作在做（登记 git 源要克隆、移除、安装）时关不掉：做完的改动外面的页才看得到 */
+    @Test public void aMarketDialogStaysOpenWhileAnActionIsRunning() throws Exception {
+        jarWith("1.0.0");
+        final PluginBridge bridge = guarded(manager.pluginBridge());
+        final CountDownLatch removing = new CountDownLatch(1);
+        arm("removeMarket", removing);
+        final javafx.scene.control.Dialog<javafx.scene.control.ButtonType> dialog =
+                fx(() -> PluginMarketDialog.dialog(null, bridge, () -> null));
+        final PluginMarketDialog.View view = PluginMarketDialog.viewOf(dialog);
+        settled(view);
+        fx(() -> view.sources.getSelectionModel().select(0));
+        settled(view);
+
+        fx(() -> view.remove.fire());
+        awaitCalls("removeMarket", 1);   // 后台线程已经进了移除、卡在闸上
+        fx(() -> {
+            javafx.scene.Node close = dialog.getDialogPane().lookupButton(javafx.scene.control.ButtonType.CLOSE);
+            assertNotNull(close);
+            assertTrue("动作在做：关闭按钮要置灰", close.isDisabled());
+            assertFalse("动作在做：关窗请求要拦下", view.allowClose());
+            assertTrue(view.note.getText(), view.note.getText().contains("做完再关"));
+        });
+
+        removing.countDown();
+        settled(view);
+        fx(() -> {
+            assertFalse("动作做完：关闭按钮恢复", dialog.getDialogPane().lookupButton(
+                    javafx.scene.control.ButtonType.CLOSE).isDisabled());
+            assertTrue(view.allowClose());
+            assertTrue("做完才关窗：外面的页这次能看到改动", view.changed);
         });
     }
 
