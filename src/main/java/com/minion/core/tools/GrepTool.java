@@ -180,9 +180,13 @@ public class GrepTool implements Tool {
         final GrepSink sink = new GrepSink(outputMode, rootInWork ? rootAbs : null, offset, displayLimit, dumpPath);
         boolean rgDone = false;
         String rg = RipgrepSidecar.resolve();
-        if (rg != null && rgSafePattern(pattern) && Files.isDirectory(root)) {
-            rgDone = tryRipgrep(rg, pattern, ignoreCase, root, rootNormalized, dumpPath, dumpDirPath,
-                    globs, typeExts, contextLines, multiline, outputMode, sink);
+        // path 指向单个文件时同样走 rg（2026-12-09 审计 P1 #3）：以前只有目录才走 rg，单文件落到 Java 逐行搜索，
+        // multiline=true 就直接报错。单文件时 cwd 换成它的上级目录、目标就是这个文件
+        final boolean singleFile = Files.isRegularFile(root);
+        if (rg != null && rgSafePattern(pattern) && (Files.isDirectory(root) || singleFile)) {
+            rgDone = tryRipgrep(rg, pattern, ignoreCase, singleFile ? root.getParent() : root, root, rootNormalized,
+                    dumpPath, dumpDirPath, globs, includeGlobs, excludeGlobs, typeExts, contextLines, multiline,
+                    outputMode, sink, singleFile);
         }
         if (rgDone) return sink.finish(pattern);
         if (multiline) {
@@ -262,7 +266,8 @@ public class GrepTool implements Tool {
                             ? e.getKey() + ":" + e.getValue() + "\n" : e.getKey() + "\n";
                     all.append(entry);
                     if (index++ < offset) continue;
-                    if (disp.length() >= DISPLAY_CHARS) displayFull = true;
+                    // head_limit / maxResults 对这两种模式同样生效（2026-12-09 审计 P1 #1：以前漏了这一条，全量都进显示层）
+                    if (shown >= displayLimit || disp.length() >= DISPLAY_CHARS) displayFull = true;
                     else { disp.append(entry); shown++; }
                 }
                 if (dumpWriter != null && shown < total) {
@@ -482,10 +487,17 @@ public class GrepTool implements Tool {
      * ripgrep 旁路：全部参数原生映射给随包 rg.exe。成功（退出码 0/1）返回 true；
      * 任何失败（退出码 >1、启动失败）丢弃已有结果后返回 false，调用方回退 Java 遍历。
      * 进程由 RipgrepSidecar.Guard 托管：超时 / 取消时终止，close 时释放 Job。
+     *
+     * @param rgDir        rg 的 cwd（输出相对路径）；搜索单个文件时是它的上级目录
+     * @param root         搜索根（目录，或单个文件）
+     * @param rootNormalized 搜索根的绝对路径
+     * @param singleFile   搜索根是一个文件：目标就是它，rg 对显式给出的文件不套 -g / --type，过滤放到读结果时做
      */
-    private boolean tryRipgrep(String rg, String pattern, boolean ignoreCase, Path root, Path rootNormalized,
-            Path dumpPath, Path dumpDirPath, List<String> globs, Set<String> typeExts, int contextLines,
-            boolean multiline, String outputMode, GrepSink sink) throws IOException, InterruptedException {
+    private boolean tryRipgrep(String rg, String pattern, boolean ignoreCase, Path rgDir, Path root, Path rootNormalized,
+            Path dumpPath, Path dumpDirPath, List<String> globs, List<PathMatcher> includeGlobs,
+            List<PathMatcher> excludeGlobs, Set<String> typeExts, int contextLines,
+            boolean multiline, String outputMode, GrepSink sink, boolean singleFile)
+            throws IOException, InterruptedException {
         RipgrepSidecar.Guard guard = null;
         try {
             List<String> cmd = new ArrayList<String>();
@@ -500,33 +512,56 @@ public class GrepTool implements Tool {
             // 路径后接 NUL：路径 / 行号 / 正文的边界不靠正则猜（正文里出现 "12:30:45" 也不会认错）
             if (content || count) cmd.add("-0");
             if (ignoreCase) cmd.add("-i");
-            // .git 恒不进入：--no-require-git 下 rg 不再特判 .git，需显式排除
-            cmd.add("-g"); cmd.add("!.git");
-            // 落盘目录防自噬：与 Java 遍历同语义（root==dumpDir 时只排除落盘文件本身）
-            if (dumpPath != null && dumpDirPath != null) {
-                if (dumpDirPath.equals(rootNormalized)) {
-                    cmd.add("-g"); cmd.add("!" + dumpPath.getFileName().toString());
-                } else if (dumpDirPath.startsWith(rootNormalized)) {
-                    cmd.add("-g");
-                    cmd.add("!" + rootNormalized.relativize(dumpDirPath).toString().replace('\\', '/') + "/");
+            if (!singleFile) {
+                // rg 的 -g 是“后写的优先”，不是交集（2026-12-09 审计 P1 #2，随包 rg 13 实测）：
+                // 包含类在前（用户 glob、type），排除类一律写在最后（.git、落盘目录、! 开头的用户 glob）。
+                // 以前 .git / 落盘目录的排除写在最前面，后面的 type 会把 ! 排除盖掉。
+                // glob 与 type 之间要的是交集，-g 写不出来：这里只让 rg 把范围收窄，
+                // 最终收不收由下面读结果时按文件再判一次（与 Java 回退是同一个 accepted）
+                for (String g : globs) if (!g.startsWith("!")) { cmd.add("-g"); cmd.add(g); }
+                // type 一律映射成 -g *.<扩展名>：不依赖 rg 的 --type 定义随版本变化
+                for (String ext : typeExts) { cmd.add("-g"); cmd.add("*." + ext); }
+                // .git 恒不进入：--no-require-git 下 rg 不再特判 .git，需显式排除
+                cmd.add("-g"); cmd.add("!.git");
+                // 落盘目录防自噬：与 Java 遍历同语义（root==dumpDir 时只排除落盘文件本身）
+                if (dumpPath != null && dumpDirPath != null) {
+                    if (dumpDirPath.equals(rootNormalized)) {
+                        cmd.add("-g"); cmd.add("!" + dumpPath.getFileName().toString());
+                    } else if (dumpDirPath.startsWith(rootNormalized)) {
+                        cmd.add("-g");
+                        cmd.add("!" + rootNormalized.relativize(dumpDirPath).toString().replace('\\', '/') + "/");
+                    }
                 }
+                for (String g : globs) if (g.startsWith("!")) { cmd.add("-g"); cmd.add(g); }
             }
-            for (String g : globs) { cmd.add("-g"); cmd.add(g); }
-            // type 一律映射成 -g *.<扩展名>：不依赖 rg 的 --type 定义随版本变化
-            for (String ext : typeExts) { cmd.add("-g"); cmd.add("*." + ext); }
             if ("files_with_matches".equals(outputMode)) cmd.add("-l");
-            else if (count) cmd.add("-c");
+            // 计数也要带文件名：显式只给一个文件时 rg 默认只输出数字、不带路径，解析就对不上了
+            else if (count) { cmd.add("-c"); cmd.add("--with-filename"); }
             else {
                 cmd.add("--no-heading"); cmd.add("--with-filename"); cmd.add("--line-number");
                 if (contextLines > 0) { cmd.add("-C"); cmd.add(String.valueOf(contextLines)); }
             }
             if (multiline) { cmd.add("-U"); cmd.add("--multiline-dotall"); }
             cmd.add("-e"); cmd.add(pattern);
-            cmd.add(".");
-            // cwd=root：输出相对路径，避免 Windows 盘符冒号与 文件:行号 格式歧义
+            // 单文件：目标就是这个文件（随包 rg 13 实测：显式给出的文件不套 -g / --type）
+            cmd.add(singleFile ? root.getFileName().toString() : ".");
+            // cwd=rgDir：输出相对路径，避免 Windows 盘符冒号与 文件:行号 格式歧义
             guard = RipgrepSidecar.startGuarded(
-                    new ProcessBuilder(cmd).directory(root.toFile()), "Grep");
+                    new ProcessBuilder(cmd).directory(rgDir.toFile()), "Grep");
             final Process proc = guard.process();
+            // 收不收最终由这里按文件判（与 Java 回退同一个 accepted）：rg 的 -g 只是把范围收窄。
+            // 输出按路径排过序，同一个文件连续出现，判一次记一次
+            final java.util.function.Predicate<Path> keeps = new java.util.function.Predicate<Path>() {
+                private Path judged;
+                private boolean kept;
+                @Override public boolean test(Path file) {
+                    if (file.equals(judged)) return kept;
+                    kept = !inGitDir(rootNormalized, file)
+                            && accepted(file, rootNormalized, includeGlobs, excludeGlobs, typeExts);
+                    judged = file;
+                    return kept;
+                }
+            };
             final StringBuilder err = new StringBuilder();
             Thread drain = new Thread(new Runnable() {
                 @Override public void run() {
@@ -552,8 +587,8 @@ public class GrepTool implements Tool {
                     if (nul <= 0) continue;   // 上下文分组之间的 "--"
                     Matcher m = RG_TAIL.matcher(line.substring(nul + 1));
                     if (!m.matches()) continue;
-                    file = root.resolve(line.substring(0, nul)).normalize();
-                    if (inGitDir(rootNormalized, file)) continue;
+                    file = rgDir.resolve(line.substring(0, nul)).normalize();
+                    if (!keeps.test(file)) continue;
                     sink.line(file, Integer.parseInt(m.group(1)), m.group(3), ":".equals(m.group(2)));
                     continue;
                 }
@@ -564,11 +599,11 @@ public class GrepTool implements Tool {
                     Matcher m = RG_COUNT.matcher(line.substring(nul + 1));
                     if (!m.matches()) continue;
                     hits = Integer.parseInt(m.group(1));
-                    file = root.resolve(line.substring(0, nul)).normalize();
+                    file = rgDir.resolve(line.substring(0, nul)).normalize();
                 } else {
-                    file = root.resolve(line).normalize();   // files_with_matches：整行就是路径
+                    file = rgDir.resolve(line).normalize();   // files_with_matches：整行就是路径
                 }
-                if (inGitDir(rootNormalized, file)) continue;
+                if (!keeps.test(file)) continue;
                 sink.match(file, hits);
             }
             int exit = proc.waitFor();
