@@ -199,6 +199,43 @@ public class WorkspaceChangesPaneTest {
                 WorkspaceChangesPane.revertHunk(change,repo,hunk,null,null).contains("没有可回滚的对照"));
     }
 
+    // ==================== 2026-12-10 审计 P1 #29：写入之前再核一次路径 ====================
+
+    /** 列表是刚才列的，这中间文件可能被换掉；也可能这条记录根本不是从当前项目的列表里来的——项目外的文件不能被回滚碰到 */
+    @Test public void aHunkRevertRefusesAFileOutsideTheCurrentProject()throws Exception{
+        Path repo=com.minion.core.agent.FGitFixture.create();                         // 提交里 a.txt = "base\n"
+        Path elsewhere=tmp.newFolder("elsewhere").toPath();                          // 另一个目录里的同名文件：不在项目里
+        java.nio.file.Files.write(elsewhere.resolve("a.txt"),"first\nbase\nlast\n".getBytes(StandardCharsets.UTF_8));
+        WorkspaceChangesPane.Change outside=new WorkspaceChangesPane.Change(" M",elsewhere.resolve("a.txt"),"a.txt");
+        WorkspaceChangesPane.DiffContent content=WorkspaceChangesPane.readDiff(outside,repo);
+        assertNull("对照本身读得出来（提交里有 a.txt）",content.note);
+        String message=WorkspaceChangesPane.revertHunk(outside,repo,hunks(content).get(1),content.working,content.head);
+        assertFalse(message,message.startsWith("已回滚 "));
+        assertTrue(message,message.contains("没有回滚"));
+        assertEquals("项目外的文件一个字没动","first\nbase\nlast\n",read(elsewhere.resolve("a.txt")));
+        assertTrue("没动文件就不留底",backups(repo).isEmpty());
+    }
+
+    /** 文件在列表里，动手前被换成了链接（哪怕链到项目里的文件）：不跟着链接读写，链接本身也不动。
+     *  需要创建符号链接的权限；没有权限的机器上跳过 */
+    @Test public void aHunkRevertRefusesAFileThatIsNowASymbolicLink()throws Exception{
+        Path repo=com.minion.core.agent.FGitFixture.create();
+        Path real=repo.resolve("real.txt"),link=repo.resolve("a.txt");
+        com.minion.core.agent.FGitFixture.write(real,"first\nbase\nlast\n");
+        java.nio.file.Files.delete(link);
+        try{java.nio.file.Files.createSymbolicLink(link,real);}
+        catch(java.io.IOException|UnsupportedOperationException noPrivilege){org.junit.Assume.assumeNoException(noPrivilege);}
+        WorkspaceChangesPane.Change change=new WorkspaceChangesPane.Change(" M",link,"a.txt");
+        WorkspaceChangesPane.DiffContent content=WorkspaceChangesPane.readDiff(change,repo);
+        assertNull(content.note,content.note);
+        String message=WorkspaceChangesPane.revertHunk(change,repo,hunks(content).get(1),content.working,content.head);
+        assertFalse(message,message.startsWith("已回滚 "));
+        assertTrue(message,message.contains("没有回滚"));
+        assertEquals("链接指向的文件一个字没动","first\nbase\nlast\n",read(real));
+        assertTrue("链接本身也还在",java.nio.file.Files.isSymbolicLink(link));
+        assertTrue("没动文件就不留底",backups(repo).isEmpty());
+    }
+
     /** 工作区文件是 CRLF、提交里是 LF：换回的行跟着文件走，不会混出一半 LF */
     @Test public void revertedLinesFollowTheLineEndingOfTheWorkingFile()throws Exception{
         Path repo=com.minion.core.agent.FGitFixture.create();

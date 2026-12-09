@@ -330,6 +330,10 @@ final class WorkspaceChangesPane extends BorderPane {
     private void revertHunk(Change change,LineDiff.Hunk hunk){
         SessionHandle current=handle;
         if(current==null||current.loop==null)return;
+        // 和 restoreSelected 一样：进确认框之前先取票、先把对照时看到的那两个字节串攥在手里。框是模态的，但会话仍可能
+        // 被别处切走（切走时会换代次）——以前是关了框才取票、也不核会话，回滚就落到了新切过来的那个会话头上（2026-12-10 审计 P1 #29）
+        long ticket=++restoreGeneration;
+        final byte[] working=workingSeen,head=headSeen;
         Alert confirm=new Alert(Alert.AlertType.CONFIRMATION,
                 "回滚 "+change.repoRelative+" 的一处改动？\n"
                 + "只撤销选中的这一块："+hunk.newCount+" 行新内容换回原来的 "+hunk.oldCount+" 行，文件里其它改动保留。\n"
@@ -338,10 +342,9 @@ final class WorkspaceChangesPane extends BorderPane {
         confirm.setHeaderText("回滚这一块");Theme.style(confirm);
         try{if(getScene()!=null&&getScene().getWindow()!=null)confirm.initOwner(getScene().getWindow());}catch(Exception ignored){ }
         if(confirm.showAndWait().orElse(ButtonType.CANCEL)!=ButtonType.OK)return;
-        long ticket=++restoreGeneration;
+        if(handle!=current||ticket!=restoreGeneration)return;
         status.setText("正在回滚 "+change.relative+" 的一处改动…");
         Path workDir=Paths.get(current.loop.workspace().workDir());
-        final byte[] working=workingSeen,head=headSeen;
         Thread worker=new Thread(()->{
             final String ready=revertHunk(change,workDir,hunk,working,head);
             Platform.runLater(()->{
@@ -354,11 +357,16 @@ final class WorkspaceChangesPane extends BorderPane {
     }
 
     /** 把一个变更块反过来套用（块级回滚，W14）。对照时看到的两个字节串要原样传进来：动手前再读一遍，对不上就不动
-     *  （文件在对照之后变过）。不碰界面，可脱离窗口用真实 Git 仓库测试。返回给状态栏的文案，以“已回滚 ”开头表示成功。 */
+     *  （文件在对照之后变过）。写入之前再核一次路径：列表是刚才列的，这中间文件可能被换成链接、或者这条记录根本不是
+     *  从当前项目的列表里来的（2026-12-10 审计 P1 #29）。不碰界面，可脱离窗口用真实 Git 仓库测试。
+     *  返回给状态栏的文案，以“已回滚 ”开头表示成功。 */
     static String revertHunk(Change change,Path workDir,LineDiff.Hunk hunk,byte[] workingSeen,byte[] headSeen){
         try{
             if(workingSeen==null||headSeen==null||hunk==null)return "没有可回滚的对照（文件在对照之后变过？请刷新后重试）";
             Path root=workDir.toAbsolutePath().normalize();
+            if(change.path==null||Files.isSymbolicLink(change.path)
+                    ||!com.minion.core.tools.PathsGuard.inside(root.toString(),change.path))
+                return "文件不在当前项目里，或者是链接：没有回滚 "+change.repoRelative;
             byte[] workingNow=Files.readAllBytes(change.path);
             byte[] headNow=headBlob(repoRoot(root),change.repoRelative);
             if(!Arrays.equals(workingNow,workingSeen)||!Arrays.equals(headNow,headSeen))
