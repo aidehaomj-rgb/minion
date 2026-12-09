@@ -469,6 +469,11 @@ public class AjMcpClient implements McpHandle {
             Thread.currentThread().interrupt();
             throw new McpConnectionException("MCP 调用被中断: " + req.getMethod());
         } catch (Exception e) {
+            // 只是这一个请求等过了头（传输按请求的上限掐的）：普通的调用失败，不算连接层出错，
+            // 管理器不会因此拆掉整条连接去重连（2026-12-09 审计 P0-12）
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof McpRequestTimeout)
+                throw new McpException("MCP 调用超时: " + req.getMethod() + "（" + cause.getMessage() + "）");
             throw new McpConnectionException("MCP 调用失败: " + rootMessage(e), e);
         }
         if (resp == null) return new JsonObject();
@@ -563,6 +568,9 @@ public class AjMcpClient implements McpHandle {
     // ==================== 2026-12-07 W10 ====================
 
     @Override public String protocolVersion() { return negotiated; }
+
+    /** 当前传输（同包的测试看关闭有没有把事件流收干净） */
+    McpTransport transport() { return transport; }
 
     @Override
     public void setRoots(List<String> uris) {

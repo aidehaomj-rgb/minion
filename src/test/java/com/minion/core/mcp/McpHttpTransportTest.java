@@ -348,7 +348,135 @@ public class McpHttpTransportTest {
         assertEquals("明文的那台不该受影响", McpServer.State.CONNECTED, find("plain").state);
     }
 
+    // ==================== 关闭时收干净事件流（2026-12-09 审计 P0-11） ====================
+
+    /** 断开 / 停用：已经建好的事件流要连同读线程一起收掉。以前 close() 找不到这条流，TCP 连接和读线程一直留着 */
+    @Test public void disconnectingStopsTheEventStreamAndItsReader() throws Exception {
+        Set<Thread> before = threadsNamed("minion-mcp-stream");
+        store.list().add(remote("shut", "streamable", "/mcp", null));
+        connect("shut");
+        server.awaitStream(10_000);
+        assertEquals("echo", call("shut", "echo"));
+        McpHttpTransport transport = transportOf("shut");
+        Set<Thread> readers = new HashSet<Thread>(threadsNamed("minion-mcp-stream"));
+        readers.removeAll(before);
+        assertEquals("事件流开着一条、读线程在跑", 1, readers.size());
+        assertEquals(1, transport.liveStreams());
+
+        manager.disconnect("shut");
+
+        assertTrue("断开之后事件流的读线程要退出", await(() -> !alive(readers), 10_000));
+        await(() -> transport.liveStreams() == 0, 5_000);
+        assertEquals("事件流登记要清掉", 0, transport.liveStreams());
+        assertEquals(McpServer.State.DISCONNECTED, find("shut").state);
+        assertNull("断开之后客户端句柄已回收", clients().get("shut"));
+        Thread.sleep(300);
+        assertEquals("用户断开的不自动重连", McpServer.State.DISCONNECTED, find("shut").state);
+    }
+
+    /** 老版 SSE 同理：它那唯一的一条事件流在 close() 时要收掉 */
+    @Test public void disconnectingALegacySseServerStopsItsStreamReader() throws Exception {
+        Set<Thread> before = threadsNamed("minion-mcp-sse");
+        store.list().add(remote("oldshut", "sse", "/sse", null));
+        connect("oldshut");
+        assertEquals("echo", call("oldshut", "echo"));
+        Set<Thread> readers = new HashSet<Thread>(threadsNamed("minion-mcp-sse"));
+        readers.removeAll(before);
+        assertEquals(1, readers.size());
+        long streams = server.streamCount();
+
+        manager.disconnect("oldshut");
+
+        assertTrue("断开之后事件流的读线程要退出", await(() -> !alive(readers), 10_000));
+        assertNull(clients().get("oldshut"));
+        Thread.sleep(300);
+        assertEquals("读线程被解除阻塞不算「连接意外断开」，不会再去开新的事件流", streams, server.streamCount());
+        assertEquals(McpServer.State.DISCONNECTED, find("oldshut").state);
+    }
+
+    /** HTTPS（企业根证书）下的事件流同样要收掉：SSL 套接字上堵着的读也能被取消解除 */
+    @Test public void disconnectingAnHttpsServerStopsItsStreamReader() throws Exception {
+        Path root = startTlsServer();
+        if (root == null) return;   // 只有 JRE 的环境跳过
+        manager.configure(trustStoreConfig(root.toAbsolutePath().toString()));
+        Set<Thread> before = threadsNamed("minion-mcp-stream");
+        store.list().add(remote("tls", "streamable", "/mcp", null));
+        connect("tls");
+        server.awaitStream(10_000);
+        assertEquals("echo", call("tls", "echo"));
+        Set<Thread> readers = new HashSet<Thread>(threadsNamed("minion-mcp-stream"));
+        readers.removeAll(before);
+        assertEquals(1, readers.size());
+
+        manager.disconnect("tls");
+
+        assertTrue("断开之后 HTTPS 事件流的读线程要退出", await(() -> !alive(readers), 10_000));
+        assertNull(clients().get("tls"));
+    }
+
+    // ==================== 带结果的 POST 不套 30 秒（2026-12-09 审计 P0-12） ====================
+
+    /** 工具调用超过 30 秒：以前被 POST 的整次调用超时掐断，还连带判整条连接断开。现在按调用方的超时等 */
+    @Test public void aSlowToolCallIsNotCutOffByThePostTimeout() throws Exception {
+        store.list().add(remote("slow", "streamable", "/mcp", null));
+        connect("slow");
+        McpHttpTransport transport = transportOf("slow");
+        transport.postTimeoutMs = 300;             // 把“30 秒”缩短：剧本服务器的 sleep 工具要 1.5 秒才回
+        transport.requestPostTimeoutMs = 10_000;
+        long started = System.currentTimeMillis();
+        assertEquals("woke", call("slow", "sleep"));
+        assertTrue("确实跑过了那个 POST 超时", System.currentTimeMillis() - started >= 300);
+        assertEquals(McpServer.State.CONNECTED, find("slow").state);
+        assertFalse(events.contains("slow:DISCONNECTED"));
+    }
+
+    /** 事件流的 Call 现在留到读线程收尾才拿掉：读完的流必须真的拿掉，不能一次调用留一个 */
+    @Test public void aFinishedPostEventStreamIsNotLeftBehindInTheBookkeeping() throws Exception {
+        server.callReply = "sse";
+        store.list().add(remote("ssebody2", "streamable", "/mcp", null));
+        connect("ssebody2");
+        McpHttpTransport transport = transportOf("ssebody2");
+        assertEquals("echo", call("ssebody2", "echo"));
+        assertEquals("echo", call("ssebody2", "echo"));
+        final McpHttpTransport watched = transport;
+        assertTrue("两次 POST 的 SSE 都读完了：只剩事件流那一个调用在途，实际 " + transport.inFlightCalls(),
+                await(() -> watched.inFlightCalls() == 1 && watched.liveStreams() == 1, 10_000));
+    }
+
+    /** 只是一个请求等过了头：判它失败就好，连接没断，别的请求照常 */
+    @Test public void oneRequestThatTimesOutFailsAloneWithoutTearingTheConnectionDown() throws Exception {
+        store.list().add(remote("one", "streamable", "/mcp", null));
+        connect("one");
+        McpHttpTransport transport = transportOf("one");
+        transport.requestPostTimeoutMs = 300;      // sleep 工具 1.5 秒才回：这一个 POST 在 300 毫秒时被掐
+        try {
+            call("one", "sleep");
+            fail("等过了头的请求应该失败");
+        } catch (Exception expected) {
+            assertTrue(String.valueOf(expected), String.valueOf(expected).contains("等响应超过"));
+        }
+        assertEquals("连接还在", McpServer.State.CONNECTED, find("one").state);
+        assertFalse("单个请求超时不算连接断开", events.contains("one:DISCONNECTED"));
+        assertEquals("别的请求照常", "echo", call("one", "echo"));
+    }
+
     // ==================== 辅助 ====================
+
+    private McpHttpTransport transportOf(String name) throws Exception {
+        return (McpHttpTransport) ((AjMcpClient) clients().get(name)).transport();
+    }
+
+    private static Set<Thread> threadsNamed(String prefix) {
+        Set<Thread> out = new HashSet<Thread>();
+        for (Thread t : Thread.getAllStackTraces().keySet())
+            if (t.isAlive() && t.getName().startsWith(prefix)) out.add(t);
+        return out;
+    }
+
+    private static boolean alive(Set<Thread> threads) {
+        for (Thread t : threads) if (t.isAlive()) return true;
+        return false;
+    }
 
     private McpServer remote(String name, String transport, String path, Map<String, String> headers) {
         McpServer s = new McpServer();

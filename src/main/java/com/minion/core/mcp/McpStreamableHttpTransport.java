@@ -39,7 +39,7 @@ public final class McpStreamableHttpTransport extends McpHttpTransport {
 
     @Override public synchronized void start(Map<Long, CompletableFuture<JsonNode>> pending) {
         if (closed.get()) throw new IllegalStateException("MCP HTTP 传输已关闭");
-        setPendingRequests(pending);
+        track(pending);
     }
 
     @Override public CompletableFuture<JsonNode> initialize(InitializeRequest request) {
@@ -85,7 +85,8 @@ public final class McpStreamableHttpTransport extends McpHttpTransport {
         CompletableFuture<JsonNode> future = new CompletableFuture<JsonNode>();
         Long id = idOf(body);
         if (id != null) saveRequest(id, future);
-        post(post, new PostResponse());
+        // 结果就在这个 POST 的响应里：不套 30 秒，按调用方的超时加余量等；只是它等过头时只判它失败
+        postRequest(post, id, new PostResponse());
         return future;
     }
 
