@@ -471,6 +471,8 @@ public class ConfirmGate {
     private static final class PendingAsk {
         final PermissionExplainer.Explanation explanation;
         final String detail, content;
+        /** 用户在确认卡上编辑的规则文本（「允许并写规则」）：还在询问锁里就读出来，见 askInTurn */
+        String editedRule;
         PendingAsk(PermissionExplainer.Explanation explanation, String detail, String content) {
             this.explanation = explanation; this.detail = detail; this.content = content;
         }
@@ -479,6 +481,9 @@ public class ConfirmGate {
     /** 等用户回答期间串行化询问：同一时刻只有一个询问在等回答；不与裁决阶段共用 ConfirmGate 自己的监视器。
      *  全项目一把（会话视图用的是项目门的）：不同对话的确认卡照样排队，不会叠在一起 */
     private final java.util.concurrent.locks.ReentrantLock askLock = new java.util.concurrent.locks.ReentrantLock(true);
+
+    /** 此刻调用线程是不是正拿着询问锁。测试用：断言某一步发生在锁里 */
+    boolean askLockHeldByCurrentThread() { return owner().askLock.isHeldByCurrentThread(); }
 
     /** v2：裁决阶段持锁（读会话模式与规则库），询问阶段不持锁。确认卡可能开很久（用户离开了），
      *  持锁等用户会让后台子 Agent 的每一次工具调用都卡在这把锁上——它们与主循环共用同一个确认门，
@@ -501,7 +506,11 @@ public class ConfirmGate {
         try {
             String prompt = "! 高危操作 " + pending.detail;
             ConfirmUi.Decision d = askUserOrBubble(pending.explanation, prompt);
-            return d != null ? d : ui.askDetailed(pending.explanation, prompt);
+            if (d == null) d = ui.askDetailed(pending.explanation, prompt);
+            // 「允许并写规则」要带用户编辑的规则文本。还在询问锁里就把它读出来：界面上的那份文本是所有对话共用的，
+            // 放了锁再读，中间可能已经排进别的对话的询问，读到的就是别人卡上的文字（2026-12-10 审计 P1 #27）
+            pending.editedRule = ui.editedRule();
+            return d;
         } finally { owner().askLock.unlock(); }
     }
 
@@ -557,7 +566,7 @@ public class ConfirmGate {
             return false;
         }
         if (d == ConfirmUi.Decision.APPROVE_WHITELIST) {
-            rememberAllow(tool, args, pending.content, pending.explanation, ui.editedRule());
+            rememberAllow(tool, args, pending.content, pending.explanation, pending.editedRule);
             return true;
         }
         if (d == ConfirmUi.Decision.APPROVE_SESSION) {

@@ -275,6 +275,29 @@ public class ConfirmGateTest {
         assertTrue("问的文案带上命令，而不是只有一个工具名: " + ui.asked.get(0), ui.asked.get(0).contains("git status"));
     }
 
+    /** 2026-12-10 审计 P1 #27：「允许并写规则」带的是用户编辑的规则文本。界面上的那份文本是所有对话共用的，
+     *  必须还在询问锁里就读出来——放了锁再读，中间可能已经排进别的对话的询问，读到的是别人卡上的文字 */
+    @Test
+    public void theEditedRuleIsReadWhileTheAskLockIsStillHeld() throws Exception {
+        final ConfirmGate[] holder = new ConfirmGate[1];
+        final StringBuilder log = new StringBuilder();
+        ConfirmUi ui = new ConfirmUi() {
+            @Override public Decision ask(String message) { return Decision.APPROVE_WHITELIST; }
+            @Override public Decision askDetailed(PermissionExplainer.Explanation ex, String message) {
+                log.append(holder[0].askLockHeldByCurrentThread() ? "ask[locked];" : "ask[unlocked];");
+                return Decision.APPROVE_WHITELIST;
+            }
+            @Override public String editedRule() {
+                log.append(holder[0].askLockHeldByCurrentThread() ? "edited[locked];" : "edited[unlocked];");
+                return "Bash(git:*)";
+            }
+        };
+        holder[0] = gate(ui);
+        holder[0].setWorkspaceRoot(tmp.getRoot().toPath());
+        assertTrue(holder[0].check(bashTool(), args("{\"command\":\"rm -rf build\"}")));
+        assertTrue("询问和读编辑文本都发生在询问锁里: " + log, log.toString().equals("ask[locked];edited[locked];"));
+    }
+
     // ---- 前缀规则（多词条目）：窄化危险命令，链式命令重新确认 ----
 
     private com.minion.core.tools.Tool bashTool() {

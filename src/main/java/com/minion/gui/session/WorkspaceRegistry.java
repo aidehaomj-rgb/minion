@@ -413,6 +413,9 @@ final class WorkspaceRegistry {
         // W14：只改当前这个对话的门；别的对话各自保持自己的级别
         ConfirmGate gate = ctx.gateFor(h.id);
         applyConversationPermission(gate, normalized);
+        // 反馈里说的「本项目之后新建的对话也默认用它」：内存里的项目默认值也要跟着改。以前只写了 workspace.json，
+        // 同一次运行里新建的对话还是从旧值起步，重启之后才对（2026-12-10 审计 P1 #27）
+        ctx.defaultConversationPermission = normalized;
         if (h.session != null) {
             h.session.conversationPermission = normalized;
             manager.sessionLoader.persistSnapshot(h);

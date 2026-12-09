@@ -129,6 +129,24 @@ public class SessionManagerCommandControlsTest {
         } finally { m.shutdown(); }
     }
 
+    /** 2026-12-10 审计 P1 #27：反馈说「本项目之后新建的对话也默认用它」，但内存里的项目默认值以前没跟着改——
+     *  同一次运行里新建的对话还是从旧值起步，重启之后才对 */
+    @Test public void aNewConversationStartsFromTheNewProjectDefaultWithoutARestart() throws Exception {
+        SessionHandle first = open("permission-same-run", "权限即时生效");
+        try {
+            assertEquals("default", m.conversationPermission());
+            assertTrue(m.setConversationPermission("auto").contains("之后新建的对话也默认用它"));
+            SessionHandle next = m.createSession("同一轮里新建");
+            m.activateSession(next);
+            assertEquals("不重启：之后新建的对话从新的项目默认值起步", "auto", next.session.conversationPermission);
+            assertEquals("auto", m.conversationPermission());
+            assertTrue(m.setConversationPermission("full").contains("之后新建的对话也默认用它"));
+            assertEquals("在这个对话里选的只改这个对话", "auto", first.session.conversationPermission);
+            SessionHandle last = m.createSession("再新建一个");
+            assertEquals("full", last.session.conversationPermission);
+        } finally { m.shutdown(); }
+    }
+
     @Test public void conversationPermissionIsRestoredAfterManagerRestart() throws Exception {
         SessionHandle first = open("permission-restart", "权限持久化");
         assertEquals("default", m.conversationPermission());
