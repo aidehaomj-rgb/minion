@@ -143,15 +143,28 @@ public final class ProjectTrustStore {
     /** 批准并持久化（原子写）；损坏库上批准=整体重建修复 */
     public synchronized void approve(TrustedExecutable spec) {
         ensureWritable();
-        put(spec);
+        put(spec, spec.fingerprint());
         persist();
+    }
+
+    /**
+     * 按用户核对过的那一份指纹批准（2026-12-09 审计 P1 #12）：listed 是列清单 / 弹确认时的指纹。
+     * 现在的内容与它对不上（列出来之后被改过）就不批准，返回 false——落盘的永远只是用户看过的那一份内容，
+     * 改过之后要重新列清单、重新核对。spec 为 null（核对不了）同样不批准
+     */
+    public synchronized boolean approveIfUnchanged(TrustedExecutable spec, String listed) {
+        if (spec == null || listed == null || !listed.equals(spec.fingerprint())) return false;
+        ensureWritable();
+        put(spec, listed);
+        persist();
+        return true;
     }
 
     /** 整体替换某类型全部条目（单次原子写）：Hook 配置重批准时清除已删除条目的旧信任 */
     public synchronized void replaceType(String type, Iterable<TrustedExecutable> specs) {
         ensureWritable();
         entries.remove(type);
-        for (TrustedExecutable spec : specs) put(spec);
+        for (TrustedExecutable spec : specs) put(spec, spec.fingerprint());
         persist();
     }
 
@@ -180,11 +193,11 @@ public final class ProjectTrustStore {
         return m == null ? null : m.get(spec.id);
     }
 
-    private void put(TrustedExecutable spec) {
+    private void put(TrustedExecutable spec, String fingerprint) {
         Map<String, TrustRecord> m = entries.get(spec.type);
         if (m == null) { m = new LinkedHashMap<String, TrustRecord>(); entries.put(spec.type, m); }
         TrustRecord r = new TrustRecord();
-        r.fingerprint = spec.fingerprint();
+        r.fingerprint = fingerprint;
         r.approvedAt = ZonedDateTime.now().toString();
         r.preview = spec.preview();
         m.put(spec.id, r);

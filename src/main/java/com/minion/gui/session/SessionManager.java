@@ -703,9 +703,16 @@ public class SessionManager {
                             : runtime.pendingApprovalsOf(plugin);
             if (pending.isEmpty()) return "插件 " + plugin + " 没有待批准的权限声明或可执行能力";
             com.minion.core.security.ProjectTrustStore store = com.minion.core.security.ProjectTrustStore.shared(jarDir);
-            for (com.minion.core.plugins.PluginLoader.Approval a : pending) store.approve(a.spec);
-            return "已批准插件 " + plugin + " 的 " + pending.size() + " 项权限声明 / 可执行能力（指纹已落盘；命令、参数、"
-                    + "环境变量、脚本内容任何一项再变化都要重新批准）";
+            // 只认列清单时的那一份指纹（审计 P1 #12）：这份 pluginRuntime 可能是早先装载的，期间插件在磁盘上变了就不批准
+            int approved = 0, refused = 0;
+            for (com.minion.core.plugins.PluginLoader.Approval a : pending)
+                if (store.approveIfUnchanged(a.spec, a.listedFingerprint)) approved++;
+                else refused++;
+            if (approved == 0)
+                return "没有批准插件 " + plugin + "：列出来之后内容变了（或已无法核对），请重新打开插件页核对后再批准";
+            return "已批准插件 " + plugin + " 的 " + approved + " 项权限声明 / 可执行能力（指纹已落盘；命令、参数、"
+                    + "环境变量、脚本内容任何一项再变化都要重新批准）" + (refused == 0 ? "" : "；另有 " + refused
+                    + " 项因为列出来之后内容变了没有批准，请重新核对");
         }
 
         @Override public String detail(String plugin) {

@@ -43,6 +43,24 @@ public class ProjectTrustStoreTest {
         assertFalse(ProjectTrustStore.load(root).isTrusted(spec("cmd /c echo hi")));
     }
 
+    /** 审计 P1 #12：approveIfUnchanged 只认列清单时的那一份指纹——之后内容变了就不批准、不落盘 */
+    @Test public void approveIfUnchangedOnlyCoversTheListedContent() throws Exception {
+        Path root = tmp.newFolder().toPath();
+        Path script = Files.write(root.resolve("hook.cmd"), "@echo off\r\necho v1\r\n".getBytes(StandardCharsets.UTF_8));
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar").toPath());
+        TrustedExecutable s = TrustedExecutable.of(TrustedExecutable.TYPE_HOOK, "id", "project", "cmd /c " + script,
+                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), root.toString(),
+                Collections.singletonList(script));
+        String listed = s.fingerprint();
+        Files.write(script, "@echo off\r\necho changed\r\n".getBytes(StandardCharsets.UTF_8));
+        assertFalse("列出来之后内容变了：不批准", store.approveIfUnchanged(s, listed));
+        assertFalse(store.isTrusted(s));
+        assertTrue("也没有落盘", store.entries().isEmpty());
+        assertFalse("核对不了的（spec 为 null）不批准", store.approveIfUnchanged(null, listed));
+        assertTrue(store.approveIfUnchanged(s, s.fingerprint()));
+        assertTrue(store.isTrusted(s));
+    }
+
     /** git pull 后单项变化：命令/参数/env/cwd/作用域任一变化 → 指纹变化 → 旧批准失效 */
     @Test public void anyFieldChangeInvalidates() throws Exception {
         Path root = tmp.newFolder().toPath();

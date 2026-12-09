@@ -190,6 +190,8 @@ public final class PluginLoader {
         public final TrustedExecutable spec;
         /** 这次装载时是否已获批准 */
         public final boolean approved;
+        /** 列清单时按当时的内容算的指纹：批准时只认这一份，列出来之后内容变了就不批准（2026-12-09 审计 P1 #12） */
+        public final String listedFingerprint;
 
         Approval(String plugin, String kind, String label, String detail, TrustedExecutable spec, boolean approved) {
             this.plugin = plugin;
@@ -198,6 +200,7 @@ public final class PluginLoader {
             this.detail = detail;
             this.spec = spec;
             this.approved = approved;
+            this.listedFingerprint = spec == null ? null : spec.fingerprint();
         }
 
         /** 装配方给不在插件包里的可执行能力（技能目录的脚本工具）建批准项：plugin 写批准命令里的键，如 skill:&lt;技能名&gt; */
@@ -378,7 +381,11 @@ public final class PluginLoader {
             String label = "Hook " + h.event() + (matcher.isEmpty() ? "" : "（" + matcher + "）");
             Approval approval = review(out, plugin, Approval.KIND_HOOK, label,
                     "命令: " + h.command() + scriptsOf(h.spec()), h.spec(), allowed);
-            if (approval.approved) out.hooks.add(h);
+            if (approval.approved) {
+                // 挂上所属插件的权限声明：执行前逐次复核，权限批准被撤销后已附着的 hook 立刻停（2026-12-09 审计 P1 #11）
+                h.bindPermission(permissionSpec);
+                out.hooks.add(h);
+            }
         }
         for (Map.Entry<String, JsonObject> e : new TreeMap<String, JsonObject>(m.mcpServers).entrySet()) {
             String id = e.getKey();

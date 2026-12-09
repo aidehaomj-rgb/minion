@@ -124,6 +124,8 @@ public final class HookSystem {
         Path dir;
         String trustType, trustId, scope;
         com.minion.core.security.ProjectTrustStore pluginTrust;
+        /** 所属插件的权限声明（W8）：执行前连同它一起复核。项目 hook、没声明权限的插件为 null */
+        com.minion.core.security.TrustedExecutable permissionSpec;
     }
 
     /**
@@ -139,6 +141,11 @@ public final class HookSystem {
         public String command() { return hook.command; }
         /** 信任规格：命令 / 引用脚本内容都在指纹里，批准落盘后任一变化即失效 */
         public com.minion.core.security.TrustedExecutable spec() { return HookSystem.specOf(hook, hook.dir); }
+
+        /** 挂上所属插件的权限声明（装配方在复核通过后调）：以后每次执行前连同它一起复核，与脚本工具 / MCP 同一口径 */
+        public void bindPermission(com.minion.core.security.TrustedExecutable permission) { hook.permissionSpec = permission; }
+
+        public com.minion.core.security.TrustedExecutable permissionSpec() { return hook.permissionSpec; }
     }
     private final Path root, config;
     private volatile List<Hook> approvedHooks;
@@ -349,6 +356,13 @@ public final class HookSystem {
             DiagnosticLog.warn("hooks", "hook 指纹变化未重新批准，跳过执行: " + clip(h.command, 120));
             return new Outcome(false, false, null,
                     "Hook 配置已变化，未重新批准前不执行（" + clip(h.command, 80) + "）", null, 0);
+        }
+        // 所属插件的权限声明也要还批准着（与脚本工具 / MCP 同口径）。以前只在装载时看一次：权限批准被撤销之后，
+        // 已经附着的插件 hook 凭自己那条批准照常执行，直到下次重载（2026-12-09 审计 P1 #11）
+        if (h.permissionSpec != null && ts != null && !ts.isTrusted(h.permissionSpec)) {
+            DiagnosticLog.warn("hooks", "所属插件的权限声明已撤销或变化，hook 不再执行: " + clip(h.command, 120));
+            return new Outcome(false, false, null,
+                    "所属插件的权限声明已撤销或变化，这个 Hook 不再执行（" + clip(h.command, 80) + "）", null, 0);
         }
         // SessionEnd 未显式配 timeout 时默认 1.5s（会话收尾不得被慢 hook 拖住）
         long timeout = SESSION_END.equals(h.event) && !h.explicitTimeout

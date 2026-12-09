@@ -53,11 +53,20 @@ public class ScriptToolSessionIntegrationTest {
     /** 确认桩：工具调用的确认一律放行并记下正文；可执行能力的审批按各自的开关走 */
     private static final class ScriptedConfirmUi implements ConfirmUi {
         volatile Decision pluginDecision = Decision.REJECT, skillDecision = Decision.REJECT;
+        /** 可执行能力批准弹窗弹出来之后、给出决定之前跑的一段（模拟“弹窗期间磁盘上的内容被改了”） */
+        volatile Runnable beforeApprovalDecision;
         final List<String> asked = Collections.synchronizedList(new ArrayList<String>());
         @Override public Decision ask(String message) {
             asked.add(message);
-            if (message.startsWith("插件可执行能力批准")) return pluginDecision;
-            if (message.startsWith("技能可执行能力批准")) return skillDecision;
+            Runnable hook = beforeApprovalDecision;
+            if (message.startsWith("插件可执行能力批准")) {
+                if (hook != null) hook.run();
+                return pluginDecision;
+            }
+            if (message.startsWith("技能可执行能力批准")) {
+                if (hook != null) hook.run();
+                return skillDecision;
+            }
             return Decision.APPROVE;
         }
         boolean anyAsking(String needle) {
@@ -383,6 +392,42 @@ public class ScriptToolSessionIntegrationTest {
             h.loop.registry().register(standIn);
             manager.toolAssembler.registerSkillScriptTools(h);   // 建会话时走的就是它
             assertSame("同名的非脚本工具不能被盖掉", standIn, h.loop.registry().get(SKILL_TOOL));
+        } finally {
+            manager.shutdown();
+            mcp.shutdown();
+        }
+    }
+
+    /** 审计 P1 #12：弹确认期间脚本被改过——落盘的只认列清单时的那一份指纹，改过的内容不会被批准；改回去后照常 */
+    @Test public void approvalDoesNotCoverChangesMadeWhileThePromptIsOpen() throws Exception {
+        Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑",
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        Path jar = tmpFolder("jar-changed");
+        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        Path skill = skillWorkspace(workspaces, "work-changed", "doc-tools");
+        write(skill.resolve("SKILL.md"), "---\nname: doc-tools\ndescription: 文档工具\n---\n登记文档。\n");
+        write(skill.resolve("tools/echo.json"), declaration("echo", "scripts/echo.cmd").toString());
+        write(skill.resolve("scripts/echo.cmd"), ECHO);
+        McpManager mcp = new McpManager(McpStore.load(jar));
+        ScriptedConfirmUi confirmUi = new ScriptedConfirmUi();
+        confirmUi.skillDecision = Decision.APPROVE;
+        confirmUi.beforeApprovalDecision = () -> {
+            try { write(skill.resolve("scripts/echo.cmd"), ECHO.replace("skill tool done", "swapped")); }
+            catch (Exception e) { throw new RuntimeException(e); }
+        };
+        Manager manager = new Manager(confirmUi, Config.load(jar), jar, workspaces, mcp);
+        try {
+            SessionHandle h = manager.createSession("弹窗期间被改");
+            manager.activateSession(h);
+            manager.pluginCommand(new String[]{"/plugin", "approve", "skill:doc-tools"});
+            assertTrue(await(15_000, () -> lastSystem(h).contains("列出来之后内容变了")));
+            assertNull("改过的内容没有被批准", h.loop.registry().get(SKILL_TOOL));
+
+            // 改回原样后重新批准：照常
+            confirmUi.beforeApprovalDecision = null;
+            write(skill.resolve("scripts/echo.cmd"), ECHO);
+            manager.pluginCommand(new String[]{"/plugin", "approve", "skill:doc-tools"});
+            assertTrue(await(30_000, () -> h.loop.registry().get(SKILL_TOOL) != null));
         } finally {
             manager.shutdown();
             mcp.shutdown();

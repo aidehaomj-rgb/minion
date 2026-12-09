@@ -106,6 +106,36 @@ public class HookSystemPluginTest {
         assertFalse("变了内容的脚本不执行", Files.exists(plugin.resolve("ran.txt")));
     }
 
+    /**
+     * 审计 P1 #11：插件 hook 挂着所属插件的权限声明——权限批准被撤销之后，已经附着的 hook 不再执行。
+     * 以前只在装载时看一次，之后凭自己那条批准一直跑到下次重载（脚本工具 / MCP 早就按这个口径逐次复核）
+     */
+    @Test public void aPluginHookStopsOnceThePluginsPermissionApprovalIsRevoked() throws Exception {
+        if (!windows()) return;
+        Path plugin = plugin("echo ok> \"%CD%\\ran.txt\"");
+        HookSystem system = new HookSystem(tmp.newFolder("workspace").toPath());
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar").toPath());
+        List<HookSystem.PluginHook> hooks = HookSystem.parsePluginHooks(plugin, "demo", store);
+        TrustedExecutable permission = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN,
+                com.minion.core.plugins.PluginPermissions.id("demo"), "user", "permissions declare",
+                java.util.Collections.singletonList("declare"), java.util.Collections.<String, String>emptyMap(),
+                plugin.toAbsolutePath().normalize().toString(), java.util.Collections.<Path>emptyList());
+        hooks.get(0).bindPermission(permission);
+        system.attachPluginHooks(hooks);
+        store.approve(hooks.get(0).spec());
+        store.approve(permission);
+        assertEquals("权限声明与 hook 都批准着：执行", 1, system.run(HookSystem.STOP, "", null).executed);
+
+        // 只撤销插件权限声明的批准（hook 自己的批准没动）：不再执行
+        assertTrue(store.remove(permission.type, permission.id));
+        Files.delete(plugin.resolve("ran.txt"));
+        HookSystem.Outcome revoked = system.run(HookSystem.STOP, "", null);
+        assertEquals("权限批准撤销后 hook 不再执行", 0, revoked.executed);
+        assertTrue(revoked.systemMessage, revoked.systemMessage.contains("权限声明已撤销"));
+        assertFalse(Files.exists(plugin.resolve("ran.txt")));
+        assertTrue("hook 自己的批准还在", store.isTrusted(hooks.get(0).spec()));
+    }
+
     /** 装配方关掉信任复核时（trust.store.v2=false）不带信任库：执行前那道复核一并跳过，不用批准就执行 */
     @Test public void pluginHookWithoutTrustStoreRunsUnchecked() throws Exception {
         if (!windows()) return;

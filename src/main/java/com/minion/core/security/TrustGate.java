@@ -47,8 +47,9 @@ public final class TrustGate {
         if (store.isTrusted(spec)) return true;
         ProjectTrustStore.CheckResult c = store.check(spec);
         if (prompt.askApproval(spec, c.reason, spec.preview())) {
-            store.approve(spec);
-            return true;
+            // 只认弹窗之前算出的那一份指纹（2026-12-09 审计 P1 #12）：弹窗期间脚本被改过就不批准、也不放行，
+            // 下一次调用按“内容已变化”重新问
+            return store.approveIfUnchanged(spec, c.actual);
         }
         return false;
     }

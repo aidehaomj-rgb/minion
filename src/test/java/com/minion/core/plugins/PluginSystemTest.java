@@ -172,6 +172,26 @@ public class PluginSystemTest {
         assertTrue(runtime.unsupportedCapabilities.get(0).contains("不会执行"));
     }
 
+    /** 审计 P1 #11：装载时把所属插件的权限声明挂到每条已批准的 hook 上（执行前逐次复核用） */
+    @Test public void approvedHooksCarryThePluginsPermissionSpec() throws Exception {
+        Path jarDir = dir("jar-hooks");
+        Path pluginDir = marketWithPlugin("m-hooks", "demo", "1.0.0", "cmd /c echo hook");
+        write(pluginDir.resolve(".minion-plugin/plugin.json"),
+                "{\"name\":\"demo\",\"version\":\"1.0.0\",\"description\":\"带权限声明\","
+                        + "\"permissions\":{\"fsRead\":[\"workspace\"],\"fsWrite\":[],\"network\":[]}}");
+        PluginInstaller installer = new PluginInstaller(jarDir, marketplace(jarDir, pluginDir.getParent().toString()));
+        installer.install("demo");
+        ProjectTrustStore store = ProjectTrustStore.load(jarDir);
+        PluginLoader loader = new PluginLoader(installer, store);
+        PluginLoader.Runtime first = loader.loadEnabled();
+        assertTrue("权限声明没批准时 hook 不附着", first.hooks.isEmpty());
+        for (PluginLoader.Approval a : first.approvals) store.approve(a.spec);
+        PluginLoader.Runtime runtime = loader.loadEnabled();
+        assertEquals(1, runtime.hooks.size());
+        assertNotNull("hook 挂着所属插件的权限声明", runtime.hooks.get(0).permissionSpec());
+        assertEquals(PluginPermissions.id("demo"), runtime.hooks.get(0).permissionSpec().id);
+    }
+
     /** manifest 缺失：目录约定推断（name=目录名，version=0.0.0） */
     @Test public void manifestOptionalByConvention() throws Exception {
         Path pluginDir = dir("market-m6", "conventional");

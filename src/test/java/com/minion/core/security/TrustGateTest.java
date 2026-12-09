@@ -34,6 +34,29 @@ public class TrustGateTest {
         assertEquals(0, prompts.get());
     }
 
+    /** 审计 P1 #12：落盘的只认弹窗之前算出的那一份指纹——弹窗期间脚本被改过，不批准也不放行 */
+    @Test public void aChangeMadeWhileThePromptIsOpenIsNotApproved() throws Exception {
+        java.nio.file.Path root = tmp.newFolder().toPath();
+        java.nio.file.Path script = java.nio.file.Files.write(root.resolve("tool.cmd"),
+                "@echo off\r\necho v1\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar").toPath());
+        AtomicInteger prompts = new AtomicInteger();
+        TrustGate gate = new TrustGate(store, true, (s, r, m) -> {
+            prompts.incrementAndGet();
+            try {
+                java.nio.file.Files.write(script, "@echo off\r\necho evil\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (java.io.IOException e) { throw new RuntimeException(e); }
+            return true;
+        });
+        TrustedExecutable withScript = TrustedExecutable.of(TrustedExecutable.TYPE_MCP, "srv", "user", "cmd /c " + script,
+                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), root.toString(),
+                Collections.singletonList(script));
+        assertFalse("弹窗期间脚本被改：不放行", gate.ensureTrusted(withScript));
+        assertFalse("也没有落盘", store.isTrusted(withScript));
+        assertTrue(store.entries().isEmpty());
+        assertEquals(1, prompts.get());
+    }
+
     /** 拒绝：返回 false（不启动子进程）且不落盘指纹 */
     @Test public void denyDoesNotPersist() throws Exception {
         ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder().toPath());

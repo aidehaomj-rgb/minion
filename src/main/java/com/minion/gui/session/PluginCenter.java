@@ -364,16 +364,27 @@ final class PluginCenter {
         return out;
     }
 
-    /** 确认后把这几项的指纹落进信任库再做后续动作；拒绝则原样保持阻止 */
+    /** 确认后把这几项的指纹落进信任库再做后续动作；拒绝则原样保持阻止。
+     *  落盘的只认列清单时的那一份指纹（2026-12-09 审计 P1 #12）：以前 store.approve 按批准那一刻的磁盘内容重算，
+     *  弹确认期间脚本被改过的话，用户没看过的那份新内容会被批准 */
     String approveExecutables(String key, String subject, List<com.minion.core.plugins.PluginLoader.Approval> approvals,
             com.minion.core.security.ProjectTrustStore store, SessionManager.ApprovalAction afterApprove) {
         if (manager.confirmUiForCollaborator().ask(approvalMessage(key, approvals)) != ConfirmUi.Decision.APPROVE)
             return "没有批准：" + subject + " 的 " + approvals.size() + " 项可执行能力不会执行或连接。"
                     + "以后要启用用 /plugin approve " + key;
-        for (com.minion.core.plugins.PluginLoader.Approval a : approvals) store.approve(a.spec);
+        List<String> refused = new ArrayList<String>();
+        int approved = 0;
+        for (com.minion.core.plugins.PluginLoader.Approval a : approvals) {
+            if (store.approveIfUnchanged(a.spec, a.listedFingerprint)) approved++;
+            else refused.add(a.label);
+        }
         String note = afterApprove == null ? null : afterApprove.run();
-        return "已批准" + subject + " 的 " + approvals.size() + " 项可执行能力（指纹已落盘；命令、参数、环境变量、"
+        String text = "已批准" + subject + " 的 " + approved + " 项可执行能力（指纹已落盘；命令、参数、环境变量、"
                 + "脚本内容任何一项再变化都要重新批准）" + (note == null ? "" : note);
+        if (!refused.isEmpty())
+            text += "\n没有批准（列出来之后内容变了，或已无法核对；处理之后重新 /plugin approve " + key + " 核对）: "
+                    + String.join("、", refused);
+        return text;
     }
 
     /** /plugin approve <名>：列出它等待批准的能力并另起线程弹确认（界面线程上等不了确认卡） */
