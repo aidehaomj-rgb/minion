@@ -121,6 +121,82 @@ public class SkillEvalCommandTest {
         }
     }
 
+    /**
+     * 评测在界面自己的进程里跑：全程不换全局的 System.out / System.err（2026-12-09 审计 P1 #20）。
+     * 以前靠换掉全局流来截评测输出——评测跑的这段时间里别的线程写到标准输出上的东西都被截走，两次评测并发还会把
+     * 全局流还原成对方的缓冲区。这里在全局流上接一个探针，另起一个线程在评测期间往标准输出上写字。
+     * 顺带核对密钥：会话的密钥经环境变量交给评测子进程，它发请求时带着
+     */
+    @Test
+    public void bystanderOutputIsNotSwallowedWhileTheEvalRuns() throws Exception {
+        ScriptedSkillModel model = new ScriptedSkillModel();
+        MockWebServer server = new MockWebServer();
+        server.setDispatcher(model);
+        server.start();
+        Path jar = tmp.newFolder("jar").toPath();
+        Path project = tmp.newFolder("project").toPath();
+        SessionManager manager = new SessionManager(UI, Config.load(jar), jar, WorkspaceManager.load(jar),
+                ModelManager.load(jar), new ArrayList<Skill>(), null, null);
+        java.io.PrintStream originalOut = System.out, originalErr = System.err;
+        java.io.ByteArrayOutputStream seen = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream probe = new java.io.PrintStream(seen, true, "UTF-8");
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        /** 旁观线程一共往标准输出上写了几行、其中有几行没落进探针（被别人换掉的全局流截走了） */
+        java.util.concurrent.atomic.AtomicInteger written = new java.util.concurrent.atomic.AtomicInteger(),
+                elsewhere = new java.util.concurrent.atomic.AtomicInteger();
+        Thread bystander = new Thread(() -> {
+            while (!stop.get()) {
+                java.io.PrintStream target = System.out;   // 逐行看当时的标准输出是谁：被换掉的话这一行就落不进探针
+                target.println("[bystander] " + System.nanoTime());
+                written.incrementAndGet();
+                if (target != probe) elsewhere.incrementAndGet();
+                try { Thread.sleep(50); } catch (InterruptedException done) { return; }
+            }
+        }, "skill-eval-bystander");
+        try {
+            ModelConfig mock = new ModelConfig();
+            mock.displayName = "评测用的脚本化模型";
+            mock.url = server.url("/chat/completions").toString();
+            mock.apiKey = "test-key";
+            mock.modelName = "test-model";
+            assertTrue(manager.models().add(mock));
+            assertTrue(manager.addWorkspace("评测工作区", project.toString(), "", null));
+            assertTrue(manager.switchWorkspace("评测工作区"));
+            SessionHandle h = manager.createSession(null);
+            assertTrue(manager.selectModelForSession(h, mock.displayName));
+            Path skill = Files.createDirectories(Paths.get(h.loop.workspace().workDir()).resolve("skills")
+                    .resolve(ScriptedSkillModel.SKILL));
+            Files.write(skill.resolve("SKILL.md"), ("---\nname: " + ScriptedSkillModel.SKILL
+                    + "\ndescription: 登记发票的示例技能（评测用）\n---\n登记发票先核对发票号，再写进 out.txt。\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            Files.write(skill.resolve("golden.json"), ("{\"cases\":[{\"name\":\"登记发票\",\"input\":\"帮我把这张发票登记了：发票号 2026-77\","
+                    + "\"expectedContains\":[\"发票号 2026-77\"],\"requiredTools\":[\"Write\"]}]}").getBytes(StandardCharsets.UTF_8));
+            int before = h.controller.eventList().size();
+
+            System.setOut(probe);
+            System.setErr(probe);
+            bystander.start();
+            manager.dispatchCommand(h, "/skill-eval " + ScriptedSkillModel.SKILL);
+            String reported = awaitSystemLine(h, before, "技能评测 " + ScriptedSkillModel.SKILL, 120_000);
+            assertTrue(reported, reported.contains("：全部通过。"));
+            assertSame("评测跑完，全局的标准输出还是评测开始前接上的那一个", probe, System.out);
+            assertSame(probe, System.err);
+        } finally {
+            stop.set(true);
+            bystander.join(5000);
+            System.setOut(originalOut);
+            System.setErr(originalErr);
+            manager.shutdown();
+            server.shutdown();
+        }
+        assertTrue("旁观线程一行都没写", written.get() > 0);
+        assertEquals("评测跑的这段时间里，别的线程写到标准输出上的东西被截走了 " + elsewhere.get() + " 行", 0,
+                elsewhere.get());
+        assertFalse("子进程一个请求都没发", model.authorizations.isEmpty());
+        for (String authorization : model.authorizations)
+            assertEquals("会话的密钥要交给评测子进程：它发请求时带着", "Bearer test-key", authorization);
+    }
+
     @Test
     public void badTargetsAndAModelWithoutAnAddressAreRefusedWithoutStartingAnything() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();

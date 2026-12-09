@@ -40,4 +40,34 @@ public final class ConfigOverrides {
         for (Map.Entry<String, String> entry : values.entrySet()) out.add(entry.getKey() + "=" + entry.getValue());
         return out;
     }
+
+    /**
+     * 覆盖项经环境变量交给子进程时用的变量名（{@code minion eval --run} 起的无界面子进程，2026-12-09 审计 P1 #20）：
+     * 一行一条 {@code key=value}。以前走子进程的命令行 {@code --config model.key=…}——命令行谁都能看到
+     * （任务管理器、进程列表、崩溃报告），密钥等于明文贴在外面；环境变量只有本用户的进程读得到
+     */
+    public static final String ENV_NAME = "MINION_CONFIG";
+
+    /** 环境变量里的覆盖项：一行一条 key=value，空行跳过；写法不对直接报错，与命令行同一个口径。没设 = 空表 */
+    public static List<String> fromEnv(Map<String, String> env) {
+        ArrayList<String> out = new ArrayList<String>();
+        if (env == null) return out;
+        String raw = env.get(ENV_NAME);
+        if (raw == null || raw.trim().isEmpty()) return out;
+        for (String line : raw.split("\\r?\\n"))
+            if (!line.trim().isEmpty()) out.add(line);
+        check(out);
+        return out;
+    }
+
+    /** 覆盖项写进环境变量的形态（一行一条）。值里带换行的写不进去：直接报错，不悄悄截断 */
+    public static String toEnv(List<String> overrides) {
+        check(overrides);
+        if (overrides == null || overrides.isEmpty()) return "";
+        for (String override : overrides)
+            if (override.indexOf('\n') >= 0 || override.indexOf('\r') >= 0)
+                throw new IllegalArgumentException("配置值里不能有换行（它要经环境变量 " + ENV_NAME + " 交给子进程）: "
+                        + override.substring(0, override.indexOf('=')));
+        return String.join("\n", overrides);
+    }
 }

@@ -8,6 +8,8 @@ import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.RecordedRequest;
 
+import java.util.List;
+
 /**
  * 评测测试用的脚本化模型（挂在 MockWebServer 上）：不看提示词，只看对话进行到哪一步。
  * 输入里带「不调技能」的直接作答（技能没命中）；带「用错工具」的加载技能后调 Read 而不是 Write；
@@ -18,6 +20,9 @@ public final class ScriptedSkillModel extends Dispatcher {
     public static final String SKILL = "invoice-demo";
     public static final String ANSWER = "这件事不用查技能，发票号 2026-77 已登记。";
     private static final String COMPLETE = com.minion.core.agent.AgentLoop.TASK_COMPLETE_MARKER;
+
+    /** 每个请求带来的 Authorization 头（没带 = "null"）：评测子进程拿没拿到密钥，从这里看 */
+    public final List<String> authorizations = new java.util.concurrent.CopyOnWriteArrayList<String>();
 
     private final String skill;
 
@@ -30,6 +35,7 @@ public final class ScriptedSkillModel extends Dispatcher {
     }
 
     @Override public MockResponse dispatch(RecordedRequest request) {
+        authorizations.add(String.valueOf(request.getHeader("Authorization")));
         JsonObject body = new JsonParser().parseString(request.getBody().readUtf8()).getAsJsonObject();
         // 进度看对话里已经有什么，不看轮数：技能加载那一轮（Skill 调用 + 结果）随后会从请求历史里摘掉
         //（加载技能不算业务动作），按 assistant 消息数数的话永远是 0

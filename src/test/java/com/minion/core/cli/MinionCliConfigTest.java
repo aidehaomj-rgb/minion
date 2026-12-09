@@ -33,4 +33,33 @@ public class MinionCliConfigTest {
         }
         assertTrue("不给 --config 时是空列表", MinionCli.parse(new String[]{"-p", "hi"}).configOverrides.isEmpty());
     }
+
+    /**
+     * 覆盖项也可以经环境变量 MINION_CONFIG 交给进程（一行一条 key=value）：评测父进程这样把密钥交给子进程，
+     * 不写进命令行（2026-12-09 审计 P1 #20）。两边都写了的，命令行的赢
+     */
+    @Test public void overridesCanBeHandedOverThroughTheEnvironmentInsteadOfTheCommandLine() {
+        java.util.Map<String, String> env = new java.util.HashMap<String, String>();
+        env.put(com.minion.core.config.ConfigOverrides.ENV_NAME,
+                "model.key=secret-one\n\nmodel.url=http://127.0.0.1:1/x\r\nmodel.name=from-env");
+        MinionCli.Args args = MinionCli.parse(new String[]{"-p", "hi", "--config", "model.name=from-cli"}, env);
+        assertEquals(java.util.Arrays.asList("model.key=secret-one", "model.url=http://127.0.0.1:1/x",
+                "model.name=from-env", "model.name=from-cli"), args.configOverrides);
+        assertEquals("位置参数不受影响", "hi", args.prompt);
+        assertTrue("没设这个变量时是空列表",
+                MinionCli.parse(new String[]{"-p", "hi"}, new java.util.HashMap<String, String>()).configOverrides.isEmpty());
+        assertTrue("设了但只有空白也等于没设", MinionCli.parse(new String[]{"-p"},
+                java.util.Collections.singletonMap(com.minion.core.config.ConfigOverrides.ENV_NAME, "  \n \n"))
+                .configOverrides.isEmpty());
+        try {
+            MinionCli.parse(new String[]{"-p"},
+                    java.util.Collections.singletonMap(com.minion.core.config.ConfigOverrides.ENV_NAME, "model.key"));
+            fail("环境变量里不是 key=value 的写法要报错，不能悄悄忽略");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("model.key"));
+        }
+        assertEquals("MINION_CONFIG 是登记在册的通道，不算拼错的 MINION_* 变量", java.util.Collections.emptyList(),
+                com.minion.core.config.EnvMapping.unknownMinionEnv(
+                        java.util.Collections.singletonMap(com.minion.core.config.ConfigOverrides.ENV_NAME, "a=1")));
+    }
 }

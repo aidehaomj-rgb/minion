@@ -98,16 +98,16 @@ public final class EvalCli {
                 summary(rows, options, model, probe).getBytes(StandardCharsets.UTF_8));
         Files.write(options.out.resolve("results.json"),
                 json(rows, options, model, probe).getBytes(StandardCharsets.UTF_8));
-        System.out.println("Eval report: " + options.out.resolve("summary.md"));
+        options.console.println("Eval report: " + options.out.resolve("summary.md"));
         int failed = 0;
         for (Row row : rows) {
             EvalEngine.Result current = row.b == null ? row.a : row.b;
-            if (current.passed()) System.out.println("PASS  " + digest(row));
-            else { failed++; System.out.println("FAIL  " + digest(row)); }
+            if (current.passed()) options.console.println("PASS  " + digest(row));
+            else { failed++; options.console.println("FAIL  " + digest(row)); }
         }
-        System.out.println("通过 " + (rows.size() - failed) + "/" + rows.size());
+        options.console.println("通过 " + (rows.size() - failed) + "/" + rows.size());
         for (Map.Entry<String, int[]> skill : skillStats(rows).entrySet())
-            System.out.println("技能 " + skill.getKey() + " 命中 " + skill.getValue()[1] + "/" + skill.getValue()[0]
+            options.console.println("技能 " + skill.getKey() + " 命中 " + skill.getValue()[1] + "/" + skill.getValue()[0]
                     + hitRateLabel(skill.getValue()[0], skill.getValue()[1]));
         return failed == 0 ? 0 : 1;
     }
@@ -224,10 +224,10 @@ public final class EvalCli {
      */
     private static JsonObject probeCapabilities(Path jarDir, Options options) throws Exception {
         ModelConfig model = resolvedModel(jarDir, options.configOverrides).model;
-        System.out.println("模型能力探测中（" + model.modelName + "）…");
+        options.console.println("模型能力探测中（" + model.modelName + "）…");
         JsonObject report = ModelProbe.run(model, probed -> HeadlessRunner.newLlmClient(probed, probed.modelName), false);
         for (JsonElement item : report.getAsJsonArray("cases"))
-            System.out.println("  " + item.getAsJsonObject().get("name").getAsString() + ": "
+            options.console.println("  " + item.getAsJsonObject().get("name").getAsString() + ": "
                     + item.getAsJsonObject().get("status").getAsString());
         return report;
     }
@@ -276,7 +276,10 @@ public final class EvalCli {
             Path stderr=traces.resolve(evalCase.id+".err.log");
             List<String> overrides=new ArrayList<String>(options.configOverrides);
             overrides.addAll(ConfigOverrides.of(evalCase.config));
-            ProcessBuilder pb=new ProcessBuilder(command(evalCase.prompt,overrides));
+            ProcessBuilder pb=new ProcessBuilder(command(evalCase.prompt));
+            // 覆盖项经环境变量交给子进程，不进命令行（2026-12-09 审计 P1 #20）：--config model.key=… 以前就明晃晃写在
+            // 子进程的命令行上，任务管理器、进程列表、崩溃报告都看得到
+            pb.environment().put(ConfigOverrides.ENV_NAME,ConfigOverrides.toEnv(overrides));
             pb.directory(fixture.toFile());
             pb.redirectOutput(trace.toFile());
             pb.redirectError(stderr.toFile());
@@ -320,7 +323,8 @@ public final class EvalCli {
         }catch(Exception ignored){}
     }
 
-    private static List<String> command(String prompt,List<String> overrides)throws Exception{
+    /** 子进程的命令行：不带任何 --config 覆盖项（它们经环境变量 MINION_CONFIG 交给子进程，见 runSuite） */
+    static List<String> command(String prompt)throws Exception{
         Path javaExe=Paths.get(System.getProperty("java.home"),"bin",
                 System.getProperty("os.name","").toLowerCase(java.util.Locale.ROOT).contains("win")
                         ?"java.exe":"java");
@@ -338,7 +342,6 @@ public final class EvalCli {
         // 要确认，无界面模式下“问 = 拒”，所以这里显式用 bypassPermissions（与主流 eval 口径一致）
         cmd.add("--permission-mode");cmd.add("bypassPermissions");
         cmd.add("--max-turns");cmd.add("80");
-        for(String override:overrides){cmd.add("--config");cmd.add(override);}   // 只作用于这个子进程
         return cmd;
     }
 
@@ -684,9 +687,17 @@ public final class EvalCli {
         boolean probe;
         int timeoutMinutes = 30;
         final List<String> configOverrides = new ArrayList<String>();
+        /**
+         * PASS / FAIL、报告位置、技能命中率打在哪（2026-12-09 审计 P1 #20）。命令行 = 标准输出；
+         * 界面的 /skill-eval 在自己的进程里跑，传一个自己的流进来——以前靠换掉全局的 System.out / System.err 来截，
+         * 评测跑几分钟，这期间整个界面进程别的线程的输出都被截走，两次评测并发还会把全局流还原成对方的缓冲区
+         */
+        java.io.PrintStream console = System.out;
 
         static Options parse(String[] args) {
             Options options = new Options();
+            // 环境变量里的覆盖项排在命令行前面：两边都写了的，命令行的赢（与 minion -p 同一个口径）
+            options.configOverrides.addAll(ConfigOverrides.fromEnv(System.getenv()));
             for (int i = 0; i < args.length; i++) {
                 String arg = args[i];
                 if ("--help".equals(arg) || "-h".equals(arg)) options.help = true;

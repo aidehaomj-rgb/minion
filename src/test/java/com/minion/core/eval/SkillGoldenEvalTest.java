@@ -93,7 +93,8 @@ public class SkillGoldenEvalTest {
     @Test
     public void goldenCasesRunAgainstTheModelAndProduceAReport() throws Exception {
         MockWebServer server = new MockWebServer();
-        server.setDispatcher(new ScriptedSkillModel());
+        ScriptedSkillModel model = new ScriptedSkillModel();
+        server.setDispatcher(model);
         server.start();
         try {
             Path skills = skillWithGolden(GOLDEN);
@@ -103,6 +104,10 @@ public class SkillGoldenEvalTest {
                     "--out", out.toString(), "--config", "model.url=" + server.url("/chat/completions"),
                     "--config", "model.key=test-key", "--config", "model.thinking=false",
                     "--config", "model.name=test-model"}, console, errors);
+            // 子进程拿密钥走的是环境变量（MINION_CONFIG），不是命令行：拿没拿到，看它发请求时带的 Authorization
+            assertFalse("子进程一个请求都没发", model.authorizations.isEmpty());
+            for (String authorization : model.authorizations)
+                assertEquals("子进程要带着 --config model.key 给的密钥发请求", "Bearer test-key", authorization);
             String report = read(out.resolve("summary.md"));
             String printed = new String(console.toByteArray(), StandardCharsets.UTF_8);
             String stderr = new String(errors.toByteArray(), StandardCharsets.UTF_8);
@@ -332,6 +337,70 @@ public class SkillGoldenEvalTest {
         model.maxOutputTokens = 0;
         assertEquals(5, SkillGoldenEval.modelOverrides(model).size());
         assertTrue(SkillGoldenEval.modelOverrides(null).isEmpty());
+    }
+
+    // ==================== 2026-12-09 审计 P1 #20 ====================
+
+    /**
+     * 输出打在调用方给的流上，评测全程不碰全局的标准输出 / 错误输出（界面的 /skill-eval 就在自己进程里这么用）。
+     * 全局流上另接一个探针：评测要是往那儿写了一个字都算漏
+     */
+    @Test public void outputGoesToTheGivenStreamsAndNeverToTheGlobalOnes() throws Exception {
+        Path skills = skillWithGolden("{\"cases\":[{\"name\":\"登记\",\"input\":\"发票号 2026-77\",\"expectedContains\":[\"发票号\"]}]}");
+        Path traces = tmp.newFolder("traces").toPath();
+        write(traces.resolve("invoice-demo.jsonl"), java.util.Arrays.asList(
+                "{\"type\":\"stream_event\",\"event\":\"text_delta\",\"delta\":\"发票号 2026-77\"}",
+                "{\"type\":\"result\",\"subtype\":\"success\",\"duration_ms\":100,\"num_turns\":1,\"is_error\":false}"));
+        Path out = tmp.newFolder("out").toPath();
+        ByteArrayOutputStream mine = new ByteArrayOutputStream(), global = new ByteArrayOutputStream();
+        PrintStream sink = new PrintStream(mine, true, "UTF-8");
+        PrintStream originalOut = System.out, originalErr = System.err;
+        System.setOut(new PrintStream(global, true, "UTF-8"));
+        System.setErr(new PrintStream(global, true, "UTF-8"));
+        try {
+            // 只评估轨迹、没加载技能：skill_hit 不过
+            assertEquals(1, SkillGoldenEval.run(new String[]{"skill", SKILL, "--skills-root", skills.toString(),
+                    "--trace-a", traces.toString(), "--out", out.toString()}, sink, sink));
+            // 起不来的时候，原因也打在给定的流上
+            assertEquals(1, SkillGoldenEval.run(new String[]{"skill", "no-such-skill", "--skills-root", skills.toString(),
+                    "--trace-a", "x"}, sink, sink));
+            assertEquals(0, SkillGoldenEval.run(new String[]{"skill", "--help"}, sink, sink));
+        } finally {
+            System.setOut(originalOut);
+            System.setErr(originalErr);
+        }
+        String printed = mine.toString("UTF-8");
+        assertTrue(printed, printed.contains("Eval report: "));
+        assertTrue(printed, printed.contains("FAIL  invoice-demo"));
+        assertTrue(printed, printed.contains("通过 0/1"));
+        assertTrue(printed, printed.contains("技能 " + SKILL + " 命中 0/1"));
+        assertTrue(printed, printed.contains("eval skill failed: 找不到技能目录"));
+        assertTrue(printed, printed.contains("minion eval skill <技能名|all>"));
+        String leaked = global.toString("UTF-8");
+        for (String marker : new String[]{"Eval report", "PASS", "FAIL", "通过", "eval skill failed", "用法"})
+            assertFalse("评测的输出漏到全局的标准输出 / 错误输出上了: " + leaked, leaked.contains(marker));
+    }
+
+    /** 评测子进程的命令行上不带任何 --config 覆盖项（密钥在里头）：它们经环境变量 MINION_CONFIG 交给子进程 */
+    @Test public void theChildCommandLineCarriesNoConfigOverrides() throws Exception {
+        List<String> command = EvalCli.command("帮我把这张发票登记了");
+        for (String argument : command)
+            assertFalse("命令行上不该有 --config: " + command, argument.equals("--config") || argument.startsWith("model."));
+        assertTrue(String.valueOf(command), command.contains("-p") && command.contains("bypassPermissions"));
+
+        List<String> overrides = java.util.Arrays.asList("model.url=http://127.0.0.1:1/x", "model.key=secret",
+                "note=a=b");
+        String env = com.minion.core.config.ConfigOverrides.toEnv(overrides);
+        assertEquals("一行一条，值里的等号原样保留", "model.url=http://127.0.0.1:1/x\nmodel.key=secret\nnote=a=b", env);
+        assertEquals(overrides, com.minion.core.config.ConfigOverrides.fromEnv(
+                java.util.Collections.singletonMap(com.minion.core.config.ConfigOverrides.ENV_NAME, env)));
+        assertEquals("", com.minion.core.config.ConfigOverrides.toEnv(java.util.Collections.<String>emptyList()));
+        try {
+            com.minion.core.config.ConfigOverrides.toEnv(java.util.Collections.singletonList("note=a\nb"));
+            fail("值里带换行的写不进环境变量，要报错不能悄悄截断");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("note"));
+        }
     }
 
     // ==================== 辅助 ====================

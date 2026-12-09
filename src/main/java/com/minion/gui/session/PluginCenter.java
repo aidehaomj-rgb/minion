@@ -498,7 +498,8 @@ final class PluginCenter {
 
     /**
      * /skill-eval（2026-12-07 W10）：后台跑技能的金样例评测（等价于 {@code minion eval skill <名> --run}），
-     * 每个金样例起一个无界面子进程，跑的是这个会话当前的模型（地址、密钥、名称以 {@code --config} 交给子进程），
+     * 每个金样例起一个无界面子进程，跑的是这个会话当前的模型（地址、密钥、名称以 {@code --config} 交给评测，
+     * 评测再经环境变量 MINION_CONFIG 交给子进程，密钥不上命令行），
      * 结果回系统行。要几十秒到几分钟，所以另起线程——不占会话的工作线程（那会挡住这个会话自己的对话）。
      */
     String skillEvalCommand(final SessionHandle h, final String target) {
@@ -521,22 +522,18 @@ final class PluginCenter {
         }
         Thread worker = new Thread(new Runnable() {
             @Override public void run() {
-                // 评测的 PASS / FAIL 行打在标准输出上；界面没有控制台，截下来放进系统行
+                // 评测的 PASS / FAIL 行打在标准输出上；界面没有控制台，截下来放进系统行。给评测一个自己的流——
+                // 不去换全局的 System.out / System.err（2026-12-09 审计 P1 #20：换了的话，评测跑的这几分钟里
+                // 整个界面进程别的线程的输出都被截走，两次评测并发还会把全局流还原成对方的缓冲区）
                 java.io.ByteArrayOutputStream console = new java.io.ByteArrayOutputStream();
-                java.io.PrintStream originalOut = System.out;
-                java.io.PrintStream originalErr = System.err;
                 int exit;
                 try {
-                    System.setOut(new java.io.PrintStream(console, true, "UTF-8"));
-                    System.setErr(new java.io.PrintStream(console, true, "UTF-8"));
-                    exit = com.minion.core.eval.SkillGoldenEval.run(args.toArray(new String[0]));
+                    java.io.PrintStream sink = new java.io.PrintStream(console, true, "UTF-8");
+                    exit = com.minion.core.eval.SkillGoldenEval.run(args.toArray(new String[0]), sink, sink);
                 } catch (Exception failed) {
                     exit = -1;
                     byte[] message = ("评测没有跑起来: " + failed).getBytes(java.nio.charset.StandardCharsets.UTF_8);
                     console.write(message, 0, message.length);
-                } finally {
-                    System.setOut(originalOut);
-                    System.setErr(originalErr);
                 }
                 StringBuilder text = new StringBuilder("技能评测 ").append(target)
                         .append(exit == 0 ? "：全部通过。" : exit == -1 ? "：没有跑起来。" : "：有没通过的用例。")

@@ -60,7 +60,8 @@ public final class EnvMapping {
         List<String> unknown = new ArrayList<String>();
         for (String name : env.keySet())
             if (name.startsWith("MINION_") && configKeyOf(name) == null
-                    && !name.startsWith("MINION_PYTHON"))   // MINION_PYTHON：解释器探测保留
+                    && !name.startsWith("MINION_PYTHON")   // MINION_PYTHON：解释器探测保留
+                    && !ConfigOverrides.ENV_NAME.equals(name))   // MINION_CONFIG：评测父进程经环境变量交给子进程的 --config 覆盖项
                 unknown.add(name);
         Collections.sort(unknown);
         return unknown;

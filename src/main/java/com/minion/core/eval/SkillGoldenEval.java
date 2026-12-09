@@ -82,6 +82,14 @@ public final class SkillGoldenEval {
     }
 
     public static int run(String[] args) {
+        return run(args, System.out, System.err);
+    }
+
+    /**
+     * 同上，输出打在给定的流上。界面的 /skill-eval 在界面自己的进程里跑，传它自己的流进来——
+     * 不去动全局的标准输出 / 错误输出（2026-12-09 审计 P1 #20：以前靠换掉全局流来截，并发、旁路的输出都会被截走）
+     */
+    public static int run(String[] args, java.io.PrintStream out, java.io.PrintStream err) {
         Path suite = null;
         try {
             String target = args.length > 1 && !args[1].startsWith("-") ? args[1].trim() : "";
@@ -89,7 +97,7 @@ public final class SkillGoldenEval {
                     : Arrays.copyOfRange(args, 2, args.length);
             EvalCli.Options options = EvalCli.Options.parse(rest);
             if (options.help) {
-                System.out.println(usage());
+                out.println(usage());
                 return 0;
             }
             if (target.isEmpty()) throw new IllegalArgumentException("用法: minion eval skill <技能名|all> …（缺技能名）");
@@ -97,9 +105,10 @@ public final class SkillGoldenEval {
             suite = buildSuite(goldens);
             options.suiteLabel = "skill:" + target;
             options.suite = suite;
+            options.console = out;
             return EvalCli.evaluate(options);
         } catch (Exception e) {
-            System.err.println("eval skill failed: " + e.getMessage());
+            err.println("eval skill failed: " + e.getMessage());
             return 1;
         } finally {
             // 搭出来的套件用完即删；用例的产物在 --out/fixtures 里另有拷贝

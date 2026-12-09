@@ -74,7 +74,14 @@ public final class MinionCli {
      *  （Boot 打印到 stderr、退出码 1）。以前两者都悄悄丢掉：{@code --model=x} 不生效，调用方以为换了模型；
      *  {@code --output-format=stream-json} 被丢掉后进程按普通文本跑，调用方拿着散文当 NDJSON 解析（2026-12-01 审查） */
     public static Args parse(String[] argv) {
+        return parse(argv, System.getenv());
+    }
+
+    /** 同上；env 给非 null 时从中读 {@link com.minion.core.config.ConfigOverrides#ENV_NAME} 里的覆盖项（单测注入） */
+    public static Args parse(String[] argv, java.util.Map<String, String> env) {
         Args args = new Args();
+        // 环境变量里的覆盖项排在命令行前面：两边都写了的，命令行的赢
+        if (env != null) args.configOverrides.addAll(com.minion.core.config.ConfigOverrides.fromEnv(env));
         List<String> tokens = new ArrayList<String>();
         for (String a : argv) {
             int eq = a.startsWith("--") ? a.indexOf('=') : -1;
