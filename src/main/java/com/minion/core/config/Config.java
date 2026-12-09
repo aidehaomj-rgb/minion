@@ -370,6 +370,10 @@ public class Config {
     /** W16 召回精排：词法召回之后再让审查角色的模型选一遍（多一次侧路请求）；默认关，内网低延迟模型可开 */
     public boolean memoryLlmRecallEnabled() { return Boolean.parseBoolean(get("memory.llmRecall.enabled", "false")); }
 
+    /** W18 任务时间轴：每次任务把轮次耗时 / TTFT / KV 前缀 / 工具 / StopGate 判定 / 子 Agent 写进
+     *  <工作区>/.minion/traces/<会话>.jsonl，界面「诊断」页只读回放。默认开；关掉后不写文件、「诊断」页为空 */
+    public boolean traceEnabled() { return Boolean.parseBoolean(get("trace.enabled", "true")); }
+
     /** v2.4 §5.6 工具结果预算（toolResults.budget.enabled 默认 false；超预算旧结果请求侧折叠） */
     public boolean toolResultsBudgetEnabled() { return Boolean.parseBoolean(get("toolResults.budget.enabled", "false")); }
 

@@ -131,7 +131,9 @@ public final class HeadlessRunner {
         ContextManager context=new ContextManager(contextWindow,compressThreshold,50,llm,0);
         // 2026-12-07 内网模型提速：与界面同一口径——历史不被原地改写、tools 数组稳定（子 Agent 沿用根任务的设置）
         context.setPreservePrefixCache(config.preservePrefixCache());
-        AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate, ui, context, workspace, session);
+        // W18：单次任务同样落结构化时间轴（<工作目录>/.minion/traces/<会话>.jsonl），与界面同一份格式；trace.enabled 可关
+        AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate,
+                com.minion.core.agent.TraceRecorder.attach(ui, workspace, session, config), context, workspace, session);
         loop.setSchemaRouterEnabled(config.toolsSchemaRouterEnabled());
         com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());
         loop.setSessionStore(sessionStore);

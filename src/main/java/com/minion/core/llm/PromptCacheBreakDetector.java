@@ -35,6 +35,9 @@ public final class PromptCacheBreakDetector {
     /** microcompact / 压缩前预约的「预期打破」标记：只对紧接着的下一次带缓存字段的响应生效 */
     private boolean breakExpected;
 
+    /** 稳定前缀相对上一轮请求变了时的归因文案（界面时间轴直接复用） */
+    public static final String PREFIX_CHANGED_CAUSE = "客户端变更（稳定前缀变化）";
+
     /** 调用前记录稳定前缀（system 串 + schema 串；调用方剔除易变段） */
     public synchronized void beforeRequest(String model, String stablePrefix) {
         String hash = sha256(stablePrefix == null ? "" : stablePrefix);
@@ -78,7 +81,7 @@ public final class PromptCacheBreakDetector {
         long gap = now - lastRequestAt;
         // hash 变化判定由调用方对比（beforeRequest 已更新）——此处用「上次前缀 hash 与
         // 本次是否相同」需要双份保存；简化：保留双 hash（prevPrefixHash）
-        if (prefixChanged) return "客户端变更（稳定前缀变化）";
+        if (prefixChanged) return PREFIX_CHANGED_CAUSE;
         if (gap > 3600_000L) return "缓存 TTL 过期（>1h 未请求）";
         if (gap > 300_000L) return "短 TTL 过期（>5min 未请求）";
         return "服务端原因";
@@ -86,14 +89,24 @@ public final class PromptCacheBreakDetector {
 
     private boolean prefixChanged;
     private String prevPrefixHash;
+    /** 自上次取走以来稳定前缀是否变过（见 consumePrefixChange，取走即清零） */
+    private boolean changedSinceLastTake;
 
     /** beforeRequest 内部调用的双 hash 记录（attribute 用） */
     synchronized void notePrefix(String hash) {
         prefixChanged = prevPrefixHash != null && !prevPrefixHash.equals(hash);
+        changedSinceLastTake |= prefixChanged;
         prevPrefixHash = hash;
     }
 
     public synchronized List<Break> breaks() { return new ArrayList<Break>(breaks); }
+
+    /** 自上一次取走以来，稳定前缀是否变过（W18 时间轴逐轮标注用；只读判定状态）。重试的后续尝试没再变也不丢；取走即清零 */
+    public synchronized boolean consumePrefixChange() {
+        boolean changed = changedSinceLastTake;
+        changedSinceLastTake = false;
+        return changed;
+    }
 
     private static String sha256(String text) {
         try {

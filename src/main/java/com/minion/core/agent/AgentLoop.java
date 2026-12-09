@@ -1290,6 +1290,14 @@ public class AgentLoop {
                 if (br != null)
                     DiagnosticLog.info("cache-break", "hit " + br.prevHit + "→" + br.hit
                             + " cause=" + br.cause);
+                // W18 时间轴逐轮标注 KV 前缀：骤降按归因发，没骤降但稳定前缀变了也发，都没变发一条 null（没发 = 没跟踪）
+                if (br != null)
+                    ui.onCachePrefix(br.cause, br.prevHit, br.hit, response.usage.cacheReported ? response.usage.cacheHitTokens : -1L);
+                else if (cacheBreakDetector.consumePrefixChange())
+                    ui.onCachePrefix(com.minion.core.llm.PromptCacheBreakDetector.PREFIX_CHANGED_CAUSE, -1L, -1L,
+                            response.usage.cacheReported ? response.usage.cacheHitTokens : -1L);
+                else
+                    ui.onCachePrefix(null, -1L, -1L, response.usage.cacheReported ? response.usage.cacheHitTokens : -1L);
             }
             // §1.5 每轮增量记账（diminishing returns 判据：最近两轮增量）
             long inc = response.usage.totalTokens > 0 ? response.usage.totalTokens
@@ -1923,6 +1931,7 @@ public class AgentLoop {
                 stopMemo.remember(snapshot,decision);
                 if(!"completed".equals(decision.status))session.taskState.recordStop(decision);
                 DiagnosticLog.info("stop-gate","scope=root status="+decision.status+" source="+decision.source+" reason="+decision.reason);
+                ui.onStopDecision(decision);   // W18 时间轴：判定理由进 trace，只做记录
                 if(decision.valid) out.reviewFormatRecoveries=0;
                 if("unknown".equals(decision.status)&&decision.recoverableReviewFailure
                         && out.reviewFormatRecoveries<REVIEW_FORMAT_RECOVERIES) {

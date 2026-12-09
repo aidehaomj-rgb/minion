@@ -116,6 +116,8 @@ public final class FeatureFlags {
             {"agent.run.maxManualRetries", "6", "长任务可靠性-E", "新任务", false},
             // ===== 2026-12-05（Win7 内网适配）=====
             {"agent.childConcurrency", "2", "Win7内网适配-T2", "新会话", false},
+            // ===== 2026-12-06（内网效能升级与统一插件平台）=====
+            {"trace.enabled", "true", "W18 任务时间轴", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

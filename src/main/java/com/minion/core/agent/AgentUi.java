@@ -62,4 +62,13 @@ public interface AgentUi {
     default void onChildModelRequest(String childId, ModelRequestObservation observation) { }
     /** 主 Agent 一轮里的多个工具调用执行完（单调用的批次不发）。只做记录；界面不实现。 */
     default void onToolBatch(ToolBatchObservation batch) { }
+    /** StopGate 对本轮候选回复的判定（每次门禁评估后发一次，completed 之外的 status 也发）。只做记录，不影响判定；界面不实现。 */
+    default void onStopDecision(StopGate.Decision decision) { }
+    /**
+     * 一次主模型请求的 KV 前缀情况（W18 时间轴；只做记录，界面不实现）。每次请求结束都发：change 为 null = 稳定前缀
+     * 没变、也没检测到命中骤降；{@link com.minion.core.llm.PromptCacheBreakDetector#PREFIX_CHANGED_CAUSE} = 稳定前缀
+     * 相对上一轮变了；其余是检测到一次命中骤降时的归因文案（previousHit / hit 为骤降前后的 token）。cacheHit 是接口
+     * 报的本轮缓存命中 token，没报为 -1。关着缓存打破检测（cost.cachebreak.detect）时不发。
+     */
+    default void onCachePrefix(String change, long previousHit, long hit, long cacheHit) { }
 }

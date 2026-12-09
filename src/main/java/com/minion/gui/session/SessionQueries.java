@@ -224,6 +224,7 @@ final class SessionQueries {
         // 删除失败静默容错（deleteRecursively 内部吞错），由启动清理（Main 3 天过期清理）兜底
         manager.workspaceRegistry.deleteRecursively(manager.workspaceRegistry.tmpDirOf(h.id));
         manager.workspaceRegistry.deleteRecursively(ctx.workspace.cwd().resolve(".minion/artifact-history").resolve(h.id));
+        com.minion.core.agent.SessionTrace.delete(java.nio.file.Paths.get(ctx.workspace.workDir()), h.id);   // W18：时间轴随会话一起删
         h.controller.eventList().setActive(false, null); // 移除被删会话的 active 残留
         if (manager.currentSession == h) manager.currentSession = null;
     }

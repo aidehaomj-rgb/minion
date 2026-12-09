@@ -3,11 +3,13 @@ package com.minion.gui.session;
 import com.google.gson.Gson;
 import com.minion.core.agent.AgentLoop;
 import com.minion.core.agent.AgentRuntime;
+import com.minion.core.agent.AgentUi;
 import com.minion.core.agent.TaskState;
 import com.minion.core.agent.RetryProgress;
 import com.minion.core.agent.Session;
 import com.minion.core.agent.SystemPromptBuilder;
 import com.minion.core.agent.TitleGenerator;
+import com.minion.core.agent.TraceRecorder;
 import com.minion.core.checkpoint.CheckpointStore;
 import com.minion.core.config.Config;
 import com.minion.core.config.ModelConfig;
@@ -101,6 +103,11 @@ final class SessionLoader {
 
     SessionLoader(SessionManager manager) { this.manager = manager; }
 
+    /** W18：trace.enabled（默认开）时把结构化时间轴挂在界面回调旁边（<工作区>/.minion/traces/<会话>.jsonl）；关着或打不开就只剩界面回调 */
+    private AgentUi traced(AgentUi controller, Workspace workspace, Session session) {
+        return TraceRecorder.attach(controller, workspace, session, manager.config);
+    }
+
     /** 创建会话（恢复会话传 title；新建传 null → titlePending） */
     public SessionHandle createSession(String title) {
         manager.navigationSerial.incrementAndGet();
@@ -134,7 +141,7 @@ final class SessionLoader {
                         .setOutputStyleBody(manager.outputStyleBody())           // §10.5 输出样式风格段
                         .setClarifyPolicy(manager.config.intentClarifyPolicy())  // 三批 D1 澄清策略（默认 conservative）
                         .setToolUsageSection(manager.config.instructionsEnabled()),  // D.4 工具总则（replica）
-                gate, controller, cm, ctx.workspace, s);
+                gate, traced(controller, ctx.workspace, s), cm, ctx.workspace, s);
         loop.emptyOutputPlaceholder = manager.config.emptyOutputPlaceholder(); // 工具空输出占位开关注入
         loop.configureQaLedger(manager.config.intentLedgerDedupe()); // 三批 D4 问题台账（默认去重）
         loop.configureIntentGuard(manager.config.intentGuardMode(), manager.config.intentGuardTimeoutMs()); // 路线图 T16 意图守卫（默认 OFF）
@@ -250,7 +257,7 @@ final class SessionLoader {
                         .setOutputStyleBody(manager.outputStyleBody())           // §10.5 输出样式风格段
                         .setClarifyPolicy(manager.config.intentClarifyPolicy())  // 三批 D1 澄清策略（默认 conservative）
                         .setToolUsageSection(manager.config.instructionsEnabled()),  // D.4 工具总则（replica）
-                gate, controller, cm, ctx.workspace, s);
+                gate, traced(controller, ctx.workspace, s), cm, ctx.workspace, s);
         loop.emptyOutputPlaceholder = manager.config.emptyOutputPlaceholder(); // 工具空输出占位开关注入
         loop.configureQaLedger(manager.config.intentLedgerDedupe()); // 三批 D4 问题台账（默认去重）
         loop.configureIntentGuard(manager.config.intentGuardMode(), manager.config.intentGuardTimeoutMs()); // 路线图 T16 意图守卫（默认 OFF）
