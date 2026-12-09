@@ -598,7 +598,7 @@ public class ConfirmGate {
             }
         }
         // 落盘不可用（无 workspace 注入）或失败：回落 V68 旧白名单双写
-        if (tool instanceof BashTool && args.has("command")) {
+        if (isBash(tool) && args.has("command")) {
             config.appendWhitelist("confirm.whitelist.commands",
                     DangerousCommands.firstToken(args.get("command").getAsString()));
         } else {
@@ -656,7 +656,7 @@ public class ConfirmGate {
      *  （MCP 用 server 键前缀待 §4.1 命名统一后接入） */
     private static String contentOf(Tool tool, JsonObject args) {
         if (args == null) return null;
-        if ((tool instanceof BashTool || tool instanceof com.minion.core.tools.dev.ProcessTool
+        if ((isBash(tool) || tool instanceof com.minion.core.tools.dev.ProcessTool
                 || tool instanceof com.minion.core.tools.ssh.SshExecTool)
                 && args.has("command") && args.get("command").isJsonPrimitive())
             return args.get("command").getAsString();
@@ -777,6 +777,13 @@ public class ConfirmGate {
 
     // ==================== 共用辅助 ====================
 
+    /** 是不是 Bash 工具：按类型认，也按名字认。团队成员的工具外面包了一层角色口径（TeamRoleTools.Gated），对外仍叫 Bash——
+     *  只按类型认的话，成员的命令没有“内容”：按命令写的规则（如 Bash(git push*)）匹配不上，确认卡上也只写着“Bash”
+     *  看不到要批准的是哪条命令（2026-12-10 审计 P1 #25） */
+    private static boolean isBash(Tool tool) {
+        return tool instanceof BashTool || "Bash".equalsIgnoreCase(tool.name());
+    }
+
     private boolean isWhitelisted(Tool tool, JsonObject args) {
         String toolName = tool.name().toLowerCase();
         if (config.whitelistTools().contains(toolName)) return true;
@@ -784,14 +791,14 @@ public class ConfirmGate {
         if (tool instanceof com.minion.core.tools.mcp.McpProxyTool
                 && config.whitelistTools().contains(((com.minion.core.tools.mcp.McpProxyTool) tool).serverWhitelistKey()))
             return true;
-        if (tool instanceof BashTool && args.has("command")) {
+        if (isBash(tool) && args.has("command")) {
             return CommandWhitelist.matches(args.get("command").getAsString(), config.whitelistCommands());
         }
         return false;
     }
 
     private void addToWhitelist(Tool tool, JsonObject args) {
-        if (tool instanceof BashTool && args.has("command")) {
+        if (isBash(tool) && args.has("command")) {
             config.appendWhitelist("confirm.whitelist.commands",
                     DangerousCommands.firstToken(args.get("command").getAsString()));
         } else {
@@ -802,7 +809,7 @@ public class ConfirmGate {
     private String highRiskDetail(Tool tool, JsonObject args) {
         String own = tool.riskDetail(args);   // 工具自己说得清的（脚本工具等没有命令参数的动态工具）优先
         if (own != null && !own.trim().isEmpty()) return own;
-        if (tool instanceof BashTool && args.has("command")) {
+        if (isBash(tool) && args.has("command")) {
             return "Bash → " + args.get("command").getAsString();
         }
         if (args.has("path")) {

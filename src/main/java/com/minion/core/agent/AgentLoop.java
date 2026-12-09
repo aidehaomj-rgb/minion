@@ -102,6 +102,13 @@ public class AgentLoop {
     final AgentUi ui;
     ContextManager contextManager; // null = 不启用压缩；final 移除
     final Workspace workspace;
+    /**
+     * 最终回复里的相对路径按哪个工作区解析（登记回复里引用的文件时用）；没设就是 workspace。
+     * 团队成员的 coder 设成它的 worktree：循环的项目级状态（钩子、执行记录、记忆、作业账本）仍在主目录，
+     * 但它引用的是自己 worktree 里的文件（2026-12-10 审计 P1 #25）。
+     */
+    volatile Workspace fileScope;
+    public void setFileScope(Workspace scope){fileScope=scope;}
     final Session session;
     final ToolExecutionGuard executionGuard;
     final SessionHooks sessionHooks;
@@ -1086,7 +1093,7 @@ public class AgentLoop {
         final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）
         final long requestStartNs = System.nanoTime();
         final ToolOwner responseOwner=new ToolOwner(this);
-        final java.nio.file.Path responseCwd=workspace.cwd();
+        final java.nio.file.Path responseCwd=fileScope==null?workspace.cwd():fileScope.cwd();
         final long[] firstDeltaMs = {-1};
         final com.minion.core.llm.StreamHandler handler = new com.minion.core.llm.RepetitionGuard(new com.minion.core.llm.StreamHandler() {
             @Override

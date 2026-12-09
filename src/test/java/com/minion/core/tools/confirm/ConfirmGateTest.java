@@ -252,6 +252,29 @@ public class ConfirmGateTest {
         assertTrue(ui.asked.isEmpty());
     }
 
+    /** 2026-12-10 审计 P1 #25：团队成员的 Bash 外面包了一层角色口径，不是 BashTool 的实例。门按名字也认它是 Bash——
+     *  按命令写的规则才匹配得上，确认卡上也才看得到要批准的是哪条命令 */
+    @Test
+    public void aWrappedToolStillCalledBashIsTreatedAsBashByCommandRules() throws Exception {
+        Path settings = tmp.getRoot().toPath().resolve("settings.json");
+        Files.write(settings, "{\"permissions\":{\"deny\":[\"Bash(git push:*)\"]}}".getBytes(StandardCharsets.UTF_8));
+        FakeConfirmUi ui = new FakeConfirmUi();
+        ConfirmGate g = gate(ui);
+        g.setProjectSettings(settings, tmp.getRoot().toPath().resolve("settings.local.json"));
+        com.minion.core.tools.Tool wrapped = new com.minion.core.tools.Tool() {
+            @Override public String name() { return "Bash"; }
+            @Override public String description() { return "团队成员的 Bash"; }
+            @Override public JsonObject schema() { return new JsonObject(); }
+            @Override public boolean isHighRisk(JsonObject args) { return true; }
+            @Override public com.minion.core.tools.ToolResult execute(JsonObject args) { return com.minion.core.tools.ToolResult.success("ran"); }
+        };
+        assertFalse("项目里按命令写的 deny 管得到它", g.check(wrapped, args("{\"command\":\"git push origin main\"}")));
+        assertTrue("规则拒绝的不问用户", ui.asked.isEmpty());
+        assertTrue(g.check(wrapped, args("{\"command\":\"git status\"}")));
+        assertEquals("规则没拦的照常问一次", 1, ui.asked.size());
+        assertTrue("问的文案带上命令，而不是只有一个工具名: " + ui.asked.get(0), ui.asked.get(0).contains("git status"));
+    }
+
     // ---- 前缀规则（多词条目）：窄化危险命令，链式命令重新确认 ----
 
     private com.minion.core.tools.Tool bashTool() {

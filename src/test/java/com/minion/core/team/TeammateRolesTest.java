@@ -101,6 +101,13 @@ public class TeammateRolesTest {
             return "";
         }
         String firstPrompt(){List<Message> messages=llm.requests.get(0).messages;return messages.get(messages.size()-1).content;}
+        /** 最后一次模型请求里的全部工具结果（此前每一轮的结果都在里面，各一次） */
+        List<String> finalToolResults(){
+            List<String> out=new ArrayList<String>();
+            for(Message m:llm.requests.get(llm.requests.size()-1).messages)
+                if(m.role==Message.Role.TOOL)out.add(m.name+": "+m.content);
+            return out;
+        }
         /** 最后一次模型请求里最靠后的那条用户提示（即最新一轮成员收到的任务） */
         String lastUserPrompt(){
             List<Message> messages=llm.requests.get(llm.requests.size()-1).messages;
@@ -333,4 +340,143 @@ public class TeammateRolesTest {
             assertEquals("没有多出一份 worktree",2,worktrees);
         }
     }
+
+    // ---------- 2026-12-10 审计 P1 #25 ----------
+
+    /** 项目里的权限规则对团队成员同样生效——以前成员的门没有装项目 / 本地两层的规则文件，项目里写的 deny 管不到成员 */
+    @Test public void projectDenyRulesBindTeamMembersToo()throws Exception{
+        Path work=repo("deny");MainUi ui=new MainUi(ConfirmUi.Decision.APPROVE);Probe probe=new Probe(work.resolve("marker.txt"));
+        Files.createDirectories(work.resolve(".minion"));
+        Files.write(work.resolve(".minion").resolve("settings.json"),
+                "{\"permissions\":{\"deny\":[\"probe\"]}}".getBytes(StandardCharsets.UTF_8));
+        try(Session s=new Session(work,"dev",ui,"lead","coder")){
+            s.runner.extraTools((role,registry)->registry.register(probe));
+            probeScript(s);reply(s,"项目规则拒绝了探针，没有执行。");
+            s.ask("coder","跑一下探针");
+            s.awaitReply();
+            assertEquals("项目里的 deny 规则拦住了，没有执行",0,probe.runs.get());assertFalse(Files.exists(probe.target));
+            assertEquals("规则已经拒绝的不再去问用户: "+ui.asked,0,ui.asked.size());
+            assertTrue("模型被告知没有执行: "+s.toolResults(),s.toolResults().contains("probe: "));
+        }
+    }
+
+    /** 按命令写的规则同样管得到成员：成员的 Bash 外面包着角色口径，以前门里认不出它是 Bash（没有命令内容），规则匹配不上 */
+    @Test public void commandLevelDenyRulesBindTeamMembersToo()throws Exception{
+        Path work=repo("deny-cmd");MainUi ui=new MainUi(ConfirmUi.Decision.APPROVE);
+        Files.createDirectories(work.resolve(".minion"));
+        Files.write(work.resolve(".minion").resolve("settings.json"),
+                "{\"permissions\":{\"deny\":[\"Bash(git log:*)\"]}}".getBytes(StandardCharsets.UTF_8));
+        try(Session s=new Session(work,"dev",ui,"lead","coder")){
+            // git log 过了 worktree 口径、本来零确认；项目规则不让跑
+            s.llm.addTurnWithTools(Collections.singletonList(call("Bash",bash("git log --oneline -n 1"))),null);
+            s.llm.addTurnWithTools(Collections.singletonList(call("Bash",bash("git status --porcelain"))),null);
+            reply(s,"git log 被项目规则拒绝了，git status 正常。");
+            s.ask("coder","看一下提交历史和工作区状态");
+            s.awaitReply();
+            List<String> results=s.finalToolResults();
+            assertEquals(results.toString(),2,results.size());
+            assertTrue("按命令写的 deny 规则生效: "+results,
+                    results.get(0).contains("用户拒绝了该操作")&&results.get(0).contains("git log --oneline -n 1"));
+            assertFalse("规则没拦的命令照常执行: "+results.get(1),results.get(1).contains("用户拒绝了该操作"));
+            assertEquals("规则已经拒绝的不再去问用户: "+ui.asked,0,ui.asked.size());
+        }
+    }
+
+    /** 回复里的相对路径以前按主目录解析：coder 引用自己那份文件，指到的是主目录里没改的那一份 */
+    @Test public void relativeLinksInTheCodersReplyPointIntoItsWorktree()throws Exception{
+        Path work=repo("links");
+        Files.createDirectories(work.resolve("docs"));Files.write(work.resolve("docs/manual.html"),"<html></html>\n".getBytes(StandardCharsets.UTF_8));
+        git(work,"add",".");git(work,"-c","user.name=t","-c","user.email=t@invalid","commit","-m","docs");
+        try(Session s=new Session(work,"dev",null,"lead","coder")){
+            Path worktree=s.worktree("coder");
+            reply(s,"说明文档是 [manual.html](docs/manual.html)。");
+            TeammateRunner.Teammate coder=s.ask("coder","说明文档在哪");
+            s.awaitReply();
+            List<String> registered=new ArrayList<String>();
+            long deadline=System.currentTimeMillis()+10000;
+            while(System.currentTimeMillis()<deadline){
+                registered.clear();
+                for(com.minion.core.agent.GeneratedArtifact a:coder.lastLoop.get().session().artifactsSnapshot())
+                    registered.add(slash(java.nio.file.Paths.get(a.path).toRealPath()));
+                if(registered.contains(slash(worktree.resolve("docs/manual.html").toRealPath())))break;
+                Thread.sleep(100);
+            }
+            assertTrue("回复里引用的文件应登记成 worktree 里的那一份: "+registered,
+                    registered.contains(slash(worktree.resolve("docs/manual.html").toRealPath())));
+            assertFalse("不是主目录那一份: "+registered,registered.contains(slash(work.resolve("docs/manual.html").toRealPath())));
+        }
+    }
+
+    /** 爬回主目录的命令：开头不是 .. 的那几种写法以前不弹确认就执行，改动落在主目录 */
+    @Test public void commandsThatReachBackIntoTheMainDirectoryAreRefusedBeforeTheyRun()throws Exception{
+        Path work=repo("reach");
+        // coder 的 worktree 在 <主目录>/.minion/teams/dev/worktrees/coder：往上五层是主目录
+        String main=gitBash(work);
+        List<String> commands=Arrays.asList(
+                "sed -i s/base/changed/ ../../../../../src/App.java",              // 开头就是 ..（一直拦着）
+                "cd src && sed -i s/base/changed/ ../../../../../../src/App.java", // 先进子目录再往上爬
+                "sed -i s/base/changed/ "+main+"/src/App.java",                    // Git Bash 写法的绝对路径
+                "cat src/App.java >../../../../../src/App.java",                  // 粘着重定向符
+                "tar -C../../../../../. -xf missing.tar");                         // 粘在选项上的值
+        try(Session s=new Session(work,"dev",null,"lead","coder")){
+            for(String command:commands)
+                s.llm.addTurnWithTools(Collections.singletonList(call("Bash",bash(command))),null);
+            reply(s,"这些命令都会改到主目录，都被拒了，没有执行。");
+            s.ask("coder","把 src/App.java 改成 changed");
+            s.awaitReply();
+            assertEquals("主目录的文件原样不动","base\n",read(work.resolve("src/App.java")));
+            // 每次模型请求都带着此前全部的工具结果：只看最后一次请求，里面的结果各出现一次
+            List<String> results=s.finalToolResults();
+            for(String command:commands)
+                assertTrue("应当被拒: "+command+"\n"+results,results.toString().contains("未执行：Bash "+command));
+            // 每条被拒的调用各有一条结果；多出来的就是被执行了的
+            assertEquals("除了这几条被拒的，没有别的 Bash 结果: "+results,commands.size(),results.size());
+        }
+    }
+
+    /** 现场喂给解释器的代码要用户点头才跑；脚本文件照旧不问（和别的自测命令一样）。用的是 Git 自带的 perl */
+    @Test public void codeFedToAnInterpreterOnTheCommandLineIsConfirmedBeforeItRuns()throws Exception{
+        Path work=repo("inline");
+        String inline="perl -e 'open(F,\">\",\"ran.txt\");print F \"ran\"'";
+        com.minion.core.tools.ToolResult probe=new com.minion.core.tools.BashTool(
+                new com.minion.core.tools.Workspace(tmp.getRoot().toString()))
+                .execute(bash("perl -e 'print qq(minion-perl-ok)'"));
+        Assume.assumeTrue("Git Bash 里没有可用的 perl: "+probe.output,probe.ok&&probe.output.contains("minion-perl-ok"));
+        MainUi ui=new MainUi(ConfirmUi.Decision.APPROVE);
+        try(Session s=new Session(work,"dev",ui,"lead","coder")){
+            Path worktree=s.worktree("coder");
+            s.llm.addTurnWithTools(Collections.singletonList(call("Bash",bash(inline))),null);
+            s.llm.addTurnWithTools(Arrays.asList(
+                    call("Write",write(worktree.resolve("script.pl"),"open(F,\">\",\"file.txt\");print F \"file\";\n")),
+                    call("Bash",bash("perl script.pl"))),null);
+            reply(s,"内联的那条等用户批准后才跑；脚本文件直接跑了。");
+            s.ask("coder","用 perl 写 ran.txt 和 file.txt");
+            s.awaitReply();
+            assertEquals("内联代码只问了这一次: "+ui.asked,1,ui.asked.size());
+            assertTrue(ui.asked.get(0),ui.asked.get(0).startsWith("团队成员:dev/coder/coder | ")&&ui.asked.get(0).contains("perl -e"));
+            assertEquals("批准后执行了","ran",read(worktree.resolve("ran.txt")));
+            assertEquals("脚本文件不需要确认","file",read(worktree.resolve("file.txt")));
+        }
+    }
+
+    /** 没有界面可问（无人值守）：内联代码和别的高危操作一样，问 = 拒 */
+    @Test public void inlineCodeIsNotRunWhenThereIsNobodyToAsk()throws Exception{
+        Path work=repo("inline-no-ui");
+        try(Session s=new Session(work,"dev",null,"lead","coder")){
+            Path worktree=s.worktree("coder");
+            s.llm.addTurnWithTools(Collections.singletonList(
+                    call("Bash",bash("perl -e 'open(F,\">\",\"ran.txt\");print F \"ran\"'"))),null);
+            reply(s,"没有界面可问，命令没有执行。");
+            s.ask("coder","写 ran.txt");
+            s.awaitReply();
+            assertFalse("内联代码没有执行",Files.exists(worktree.resolve("ran.txt")));
+            assertTrue("模型拿到了这次调用的结果: "+s.toolResults(),s.toolResults().contains("Bash: "));
+        }
+    }
+
+    private static String gitBash(Path dir){
+        String p=dir.toAbsolutePath().toString();
+        return "/"+Character.toLowerCase(p.charAt(0))+p.substring(2).replace('\\','/');
+    }
+    private static String slash(Path path){return path.toString().replace('\\','/').toLowerCase(Locale.ROOT);}
 }

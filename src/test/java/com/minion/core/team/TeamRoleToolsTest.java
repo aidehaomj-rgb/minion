@@ -77,6 +77,21 @@ public class TeamRoleToolsTest {
         assertEquals("名称原样透出给模型","Bash",bash.name());assertEquals("Build",build.name());
     }
 
+    /**
+     * 2026-12-10 审计 P1 #25：过了 worktree 口径的命令不再逐条确认，但现场喂给解释器的代码要除外——
+     * 命令分析器只看命令行，看不到 python -c "…" 里面做了什么（联网、装包、提交都在口径之外）。
+     */
+    @Test public void inlineCodePassingTheWorktreePolicyStillNeedsConfirmation(){
+        AgentToolPolicy policy=new AgentToolPolicy(false,"Bash,Build",tmp.getRoot().toString(),true);
+        TeamRoleTools.Gated bash=new TeamRoleTools.Gated(new com.minion.core.tools.BashTool(new Workspace(tmp.getRoot().toString())),policy,TeamRole.CODER);
+        for(String inline:new String[]{"python -c \"print(1)\"","cat build.py | python","node -e \"console.log(1)\"","perl -ne 'print' pom.xml","mvn test && python -c \"x\""})
+            assertTrue(inline,bash.isHighRisk(args("{\"command\":\""+inline.replace("\\","\\\\").replace("\"","\\\"")+"\"}")));
+        for(String ordinary:new String[]{"mvn -v","git status","python scripts/build.py","python -m pytest tests -q"})
+            assertFalse(ordinary,bash.isHighRisk(args("{\"command\":\""+ordinary+"\"}")));
+        // 不是 worktree 口径的角色不涉及
+        assertFalse("没有 command 参数时不抛异常",bash.isHighRisk(args("{}")));
+    }
+
     @Test public void officeToolsStayHighRiskWheneverTheUnderlyingToolSaysSo(){
         AgentToolPolicy office=new AgentToolPolicy(false,"Write",tmp.getRoot().toString());
         Tool risky=new Tool(){

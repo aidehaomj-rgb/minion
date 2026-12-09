@@ -582,6 +582,9 @@ public final class TeammateRunner {
             ConfirmGate gate=new ConfirmGate(config,mainUi==null?new ConfirmUi(){
                 @Override public Decision ask(String message){return Decision.REJECT;}
             }:mainUi);
+            // 项目 / 本地层权限规则（.minion/settings.json、settings.local.json）和主会话同源（WorkspaceRegistry.buildCtx）。
+            // 以前没有注入：成员的规则库只有企业 / 用户两层，项目里写的 deny 对成员不生效（2026-12-10 审计 P1 #25）
+            gate.setProjectSettings(Paths.get(workDir, ".minion", "settings.json"), Paths.get(workDir, ".minion", "settings.local.json"));
             // 可信根：coder 是它的 worktree，其余成员是项目目录（只读成员和 office 要读项目里的输入文件；
             // office 能写哪儿由角色口径管）。这条循环整条无人值守：门上记下冒泡来源，工具线程里也按“问即拒 / 冒泡”处理
             java.nio.file.Path trustedRoot=executionRoot==null?Paths.get(workDir):executionRoot;
@@ -590,6 +593,11 @@ public final class TeammateRunner {
             loop=new com.minion.core.agent.AgentLoop(
                     llm,registry,new SystemPromptBuilder(workDir+"/project.md"),
                     gate,new com.minion.core.cli.HeadlessUi(null,session.id),null,workspace,session);
+            // coder 回复里引用的是它 worktree 里的文件：相对路径按 worktree 解析。循环的项目级状态（钩子、执行记录、记忆）
+            // 仍在主目录——换掉整个工作区会把这些写进待合并的 worktree。改完文件的语法诊断不用管：worktree 在主目录下面，
+            // 按主目录工作区算也覆盖得到
+            if(executionRoot!=null&&TeamRole.CODER.equals(role))
+                loop.setFileScope(new Workspace(executionRoot.toString()));
             loop.setSessionStore(store);
             loop.disableInteractiveQuestions(
                     "团队后台成员无人值守，必须使用现有资料继续；缺少信息时在回复中明确列出并交回 lead");

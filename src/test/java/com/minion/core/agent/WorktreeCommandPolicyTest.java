@@ -122,6 +122,13 @@ public class WorktreeCommandPolicyTest {
         assertTrue("在自己的 worktree 里换目录看状态", worktree.permits("Bash", json("{\"command\":\"git -C . status\"}")));
         assertFalse("git -C .. 爬回主目录", worktree.permits("Bash", json("{\"command\":\"git -C .. status\"}")));
         assertFalse(WorktreeCommandPolicy.commandAllowed("git -C .. push"));
+        // 2026-12-10 审计 P1 #25：回到主目录的别的写法同样不放行
+        for (String back : new String[]{"git -C.. status", "tar -C../.. -xf x.tar", "cat a >../out.txt",
+                "cd sub && sed -i s/a/b/ ../../outside.txt"})
+            assertFalse(back, worktree.permits("Bash", json("{\"command\":\"" + back + "\"}")));
+        // 现场喂给解释器的代码口径本身不拒（后台子 Agent 没法问）；要不要确认由团队成员的口径包装决定，见 TeamRoleToolsTest
+        assertTrue(worktree.permits("Bash", json("{\"command\":\"python scripts/build.py\"}")));
+        assertTrue(worktree.permits("Bash", json("{\"command\":\"python -c \\\"print(1)\\\"\"}")));
 
         // 只读探索：即使带了开关也看不到 Bash
         AgentToolPolicy explore = new AgentToolPolicy(true, "", worktreeDir.toString(), true);
@@ -140,6 +147,73 @@ public class WorktreeCommandPolicyTest {
         // 显式白名单仍然优先
         AgentToolPolicy narrowed = new AgentToolPolicy(false, "Read,Write", worktreeDir.toString(), true);
         assertFalse(narrowed.visible("Bash"));
+    }
+
+    /** 团队成员 coder 的 worktree 在主目录下面五层；子任务的在 .minion/git-worktrees 下面。两种位置都按同一个规则算 */
+    private static final String MAIN = "d:/proj";
+    private static final String TEAM_WORKTREE = "d:/proj/.minion/teams/dev/worktrees/coder";
+    private static final String CHILD_WORKTREE = "d:/proj/.minion/git-worktrees/child-1";
+
+    /** 2026-12-10 审计 P1 #25：回到主目录的路径以前只认 X:/… 和开头是 .. 的词，别的写法都不弹确认就执行 */
+    @Test public void pathsBackToTheMainDirectoryAreRecognisedInEveryCommonSpelling() {
+        for (String touches : new String[]{
+                "mvn -f../pom.xml clean",                              // 短选项粘着相对路径
+                "tar -C../../../../../. -xf x.tar", "git -C.. status",
+                "git diff --output=D:/proj/out.txt",                   // 长选项粘着绝对路径
+                "mvn -Dbuild.directory=../../target",                  // -D 属性
+                "cat pom.xml >../pom.copy", "cat pom.xml 2>>D:/proj/err.log",   // 粘着重定向符
+                "ls /d/proj/src", "cp /d/proj/pom.xml .",              // Git Bash 写法的绝对路径
+                "sed -i s/a/b/ ./.././../../pom.xml",                  // .. 不在开头
+                "cd /d/proj && mvn clean", "cd ../.. && ls"})
+            assertTrue(touches, WorktreeCommandPolicy.touchesMainDirectory(touches, TEAM_WORKTREE, MAIN));
+        // 先进子目录再往上爬：按 cd 之后的目录算才是它真正改到的地方（按 worktree 根算会算到主目录上面去）
+        assertTrue(WorktreeCommandPolicy.touchesMainDirectory(
+                "cd src && sed -i s/a/b/ ../../../../src/App.java", CHILD_WORKTREE, MAIN));
+        assertTrue(WorktreeCommandPolicy.touchesMainDirectory(
+                "cd src/main && sed -i s/a/b/ ../../../../../../pom.xml", TEAM_WORKTREE, MAIN));
+        // 落在 worktree 里面的不算
+        assertFalse(WorktreeCommandPolicy.touchesMainDirectory("cd src/main && cat ../../x", TEAM_WORKTREE, MAIN));
+        assertFalse(WorktreeCommandPolicy.touchesMainDirectory("cat ../coder/x", TEAM_WORKTREE, MAIN));
+        // 从子目录往上爬过了头：爬出 worktree、落在主目录里，同样算
+        assertTrue(WorktreeCommandPolicy.touchesMainDirectory("cd src/main && cat ../../../x", TEAM_WORKTREE, MAIN));
+    }
+
+    /** 自测命令的常见写法不能被误伤：误伤就是把成员 / 子任务正当的验证命令拒掉 */
+    @Test public void ordinarySelfCheckCommandsAreNotMistakenForTouchingTheMainDirectory() {
+        for (String fine : new String[]{
+                "mvn -o test", "cd sub && mvn -o -q package", "cd sub && ls ..", "cd sub && cd .. && ls",
+                "npm test 2>&1 | tail -20", "mvn test > build.log", "mvn test >build.log", "mvn test >sub/build.log",
+                "mvn test > /dev/null", "cat pom.xml > /dev/null",
+                "git status && git diff --stat", "git -c core.quotepath=false status", "git log --oneline -n 5",
+                "git diff main...feature", "git log HEAD~3..HEAD", "echo a..b", "grep -rn foo --include=*.java .",
+                "mvn -Dfile.encoding=UTF-8 test", "ls /usr/bin", "cut -d/ -f1 pom.xml", "tr '/' '_'",
+                "python -c \"import os; os.remove('../../x')\"",              // 代码里的 ../../x 不是命令行上的路径
+                "cd \"$HOME\" && ls src", "cd $HOME && ls", "cd"})
+            assertFalse(fine, WorktreeCommandPolicy.touchesMainDirectory(fine, TEAM_WORKTREE, MAIN));
+        // 当前目录不知道之后，往上爬的路径同样不知道会爬到哪：按会碰主目录处理
+        assertTrue(WorktreeCommandPolicy.touchesMainDirectory("cd && cat ../x", TEAM_WORKTREE, MAIN));
+        assertTrue(WorktreeCommandPolicy.touchesMainDirectory("cd - && cat ../../x", TEAM_WORKTREE, MAIN));
+    }
+
+    /** 现场喂给解释器的代码：命令分析器看不到里面做了什么 */
+    @Test public void codeFedToAnInterpreterOnTheCommandLineIsRecognised() {
+        for (String inline : new String[]{
+                "python -c \"print(1)\"", "python3 -c 'import os'", "py -3 -c \"x=1\"", "python -cprint(1)", "python -B -c \"x\"",
+                "python", "python -", "cat build.py | python", "python <<'EOF'\nimport os\nEOF",
+                "nohup python -c \"x\"", "timeout 60 python -c \"x\"", "env PYTHONPATH=. python -c \"x\"", "FOO=1 python -c \"x\"",
+                "node -e \"console.log(1)\"", "node -e\"1\"", "node --eval=1+1", "node -p \"1+1\"",
+                "perl -e 'print 1'", "perl -ne 'print if /x/' file.txt", "perl -Ilib -e 'print 1'",
+                "ruby -e 'puts 1'", "php -r 'echo 1;'", "mvn test && python -c \"x\""})
+            assertTrue(inline, WorktreeCommandPolicy.inlineCode(inline));
+        for (String file : new String[]{
+                "python build.py", "python -u x.py", "python -m pytest tests -q", "python3 scripts/build.py --out target",
+                "node server.js", "perl script.pl", "perl -c script.pl", "ruby spec.rb", "php index.php",
+                "python --version", "python -V", "node --version", "perl -v",
+                "mvn -o test", "git status", "echo \"python -c x\"", "python x.py --opt-c"})
+            assertFalse(file, WorktreeCommandPolicy.inlineCode(file));
+        assertTrue("解析不了的按有内联代码处理", WorktreeCommandPolicy.inlineCode("python -c \"unbalanced"));
+        assertFalse(WorktreeCommandPolicy.inlineCode(null));
+        assertFalse(WorktreeCommandPolicy.inlineCode(""));
     }
 
     private static String slash(Path path) { return path.toString().replace('\\', '/'); }

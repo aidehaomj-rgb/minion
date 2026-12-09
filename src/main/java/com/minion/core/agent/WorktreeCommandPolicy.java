@@ -89,36 +89,219 @@ public final class WorktreeCommandPolicy {
     }
 
     /**
-     * 字面检查：命令里每个像路径的词（绝对路径、以 .. 开头的相对路径）解析后落在主目录内、又在 worktree 之外，就判为会碰主目录。
+     * 字面检查：命令里每个像路径的词解析后落在主目录内、又在 worktree 之外，就判为会碰主目录。
      * 本机没有 OS 沙箱，做不到“防”；至少把最常见的误操作挡在执行前——cd ../../.. && mvn clean package、
      * sed -i … D:/proj/src/Main.java、> D:/proj/out.txt：它们以前不弹确认就执行，改动落在主目录（别的子任务的范围、用户未提交的文件）。
+     *
+     * <p>认的写法（2026-12-10 审计 P1 #25 补齐）：绝对路径 X:/… 和 Git Bash 的 /x/…；~ 和 ~/…；带 .. 段的相对路径
+     * （..、../..、./..、sub/../../..）；粘在选项上的值（-C..、-f../pom.xml、--file=C:/…、-Ddir=../x）；粘着重定向符的
+     * 目标（&gt;../x、2&gt;&gt;C:/x）。相对路径按命令里到此为止的 cd 之后的当前目录算：cd sub &amp;&amp; sed -i … ../../../pom.xml
+     * 改到的是主目录的文件，按 worktree 根算看不出来。
      */
     static boolean touchesMainDirectory(String command, String worktreeRoot, String mainRoot) {
         if (command == null || command.trim().isEmpty()) return false;
         try {
-            String worktree = java.nio.file.Paths.get(worktreeRoot).toAbsolutePath().normalize().toString().replace('\\', '/').toLowerCase(Locale.ROOT);
-            String main = java.nio.file.Paths.get(mainRoot).toAbsolutePath().normalize().toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+            String worktree = slash(java.nio.file.Paths.get(worktreeRoot).toAbsolutePath().normalize());
+            String main = slash(java.nio.file.Paths.get(mainRoot).toAbsolutePath().normalize());
             if (worktree.equals(main)) return false;
+            String cwd = worktree;                                   // 命令里的 cd 依次生效；null = 不知道当前目录在哪
             for (String sub : BashCommandSplitter.split(command).subCommands) {
                 List<String> tokens = tokenize(sub);
-                if (tokens == null) return true;                        // 引号不配对等解析不了的情况：按会碰主目录处理
-                for (String token : tokens) {
-                    if (token.isEmpty() || token.startsWith("-")) continue;
-                    String candidate = token.replace('\\', '/');
-                    java.nio.file.Path resolved;
-                    if (candidate.length() > 2 && candidate.charAt(1) == ':' && candidate.charAt(2) == '/') {
-                        resolved = java.nio.file.Paths.get(candidate).toAbsolutePath().normalize();   // 绝对路径
-                    } else if (candidate.equals("..") || candidate.startsWith("../")) {
-                        resolved = java.nio.file.Paths.get(worktree).resolve(candidate).normalize();  // 相对 worktree 的 .. ：看它爬到哪里
-                    } else continue;
-                    String resolvedText = resolved.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
-                    if (resolvedText.equals(main) || resolvedText.startsWith(main + "/")) {
-                        if (!(resolvedText.equals(worktree) || resolvedText.startsWith(worktree + "/"))) return true;
-                    }
+                if (tokens == null) return true;                      // 引号不配对等解析不了的情况：按会碰主目录处理
+                for (String token : tokens)
+                    for (String candidate : pathCandidates(token))
+                        if (touchesMain(candidate, cwd, worktree, main)) return true;
+                int word = skipPrefix(tokens);
+                if (word >= 0 && word < tokens.size() && baseName(tokens.get(word)).equals("cd")) {
+                    String dir = cdTarget(tokens, word + 1);
+                    java.nio.file.Path next = dir == null ? null : directoryOf(dir, cwd);
+                    cwd = next == null ? null : slash(next);
                 }
             }
             return false;
         } catch (Exception unparsable) { return true; }
+    }
+
+    /** 一个词里可能藏着路径的部分：重定向的目标、粘在选项上的值、环境变量赋值的值 */
+    private static List<String> pathCandidates(String token) {
+        List<String> out = new ArrayList<String>();
+        String t = token.replace('\\', '/');
+        String body = t.replaceFirst("^\\d*[&<>]+", "");               // >../x、2>>C:/x、<<EOF
+        if (body.isEmpty() || body.startsWith("&")) return out;
+        if (body.startsWith("-")) {
+            int equals = body.indexOf('=');
+            if (equals >= 0) addValue(out, body.substring(equals + 1));            // --file=C:/x、-Ddir=../x
+            else if (body.length() > 2 && Character.isLetter(body.charAt(1)) && startsPath(body.substring(2)))
+                addValue(out, body.substring(2));                                 // -C..、-f../pom.xml、-C/c/proj
+            return out;
+        }
+        out.add(body);
+        int equals = body.indexOf('=');                                          // FOO=../x cmd：值那一半
+        if (equals > 0) addValue(out, body.substring(equals + 1));
+        return out;
+    }
+
+    private static void addValue(List<String> out, String value) {
+        if (!value.isEmpty() && !value.startsWith("&")) out.add(value);
+    }
+
+    private static boolean startsPath(String value) {
+        return value.startsWith(".") || value.startsWith("/") || value.startsWith("~")
+                || (value.length() > 2 && value.charAt(1) == ':' && value.charAt(2) == '/');
+    }
+
+    /** 解析后落在主目录内、又在 worktree 之外 */
+    private static boolean touchesMain(String candidate, String cwd, String worktree, String main) {
+        if (candidate.isEmpty() || candidate.startsWith("&") || candidate.contains("://")) return false;
+        java.nio.file.Path resolved = absolute(candidate);
+        if (resolved == null) {
+            if (!climbs(candidate)) return false;                      // 不带 .. 的相对词：留在当前目录下面
+            if (cwd == null) return true;                              // 当前目录不知道（裸 cd / cd -）：按会碰主目录处理
+            resolved = java.nio.file.Paths.get(cwd).resolve(candidate).normalize();
+        }
+        String text = slash(resolved);
+        if (!text.equals(main) && !text.startsWith(main + "/")) return false;
+        return !text.equals(worktree) && !text.startsWith(worktree + "/");
+    }
+
+    /** 绝对写法的路径：X:/…；Git Bash 的 /x/…（就是 X:/…）；~ 和 ~/…（按 user.home）。不是绝对写法返回 null */
+    private static java.nio.file.Path absolute(String candidate) {
+        if (candidate.length() > 2 && candidate.charAt(1) == ':' && candidate.charAt(2) == '/')
+            return java.nio.file.Paths.get(candidate).toAbsolutePath().normalize();
+        if (candidate.length() > 2 && candidate.charAt(0) == '/' && Character.isLetter(candidate.charAt(1)) && candidate.charAt(2) == '/')
+            return java.nio.file.Paths.get(candidate.substring(1, 2).toUpperCase(Locale.ROOT) + ":" + candidate.substring(2))
+                    .toAbsolutePath().normalize();
+        String home = System.getProperty("user.home");
+        if ((candidate.equals("~") || candidate.startsWith("~/")) && home != null && !home.trim().isEmpty())
+            return java.nio.file.Paths.get(home).resolve(candidate.length() > 2 ? candidate.substring(2) : "")
+                    .toAbsolutePath().normalize();
+        return null;
+    }
+
+    private static boolean climbs(String candidate) {
+        for (String part : candidate.split("/")) if (part.equals("..")) return true;
+        return false;
+    }
+
+    private static String slash(java.nio.file.Path path) {
+        return path.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+    }
+
+    /** cd 的目标：跳过 -L / -P 这类选项。裸 cd（回 home）、cd -（回上一个目录）没有可算的目标，返回 null */
+    private static String cdTarget(List<String> tokens, int from) {
+        for (int i = from; i < tokens.size(); i++) {
+            String t = tokens.get(i);
+            if (t.equals("--")) continue;
+            if (t.equals("-") || (t.startsWith("-") && t.length() > 1)) return null;
+            return t;
+        }
+        return null;
+    }
+
+    /** cd 之后的当前目录：绝对写法按它自己，相对写法接在原当前目录后面。变量 / 通配 / 原目录未知时返回 null */
+    private static java.nio.file.Path directoryOf(String dir, String cwd) {
+        if (dir.indexOf('$') >= 0 || dir.indexOf('*') >= 0 || dir.indexOf('?') >= 0 || dir.indexOf('`') >= 0) return null;
+        java.nio.file.Path absolute = absolute(dir);
+        if (absolute != null) return absolute;
+        return cwd == null ? null : java.nio.file.Paths.get(cwd).resolve(dir).normalize();
+    }
+
+    /**
+     * 命令里有没有现场喂给解释器的代码：python -c "…"、node -e、perl -e、heredoc / 管道进 python。命令分析器只看命令行，
+     * 看不到这些代码里面做了什么——联网、装包、提交、改主目录的口径对它都不生效。只认脚本文件 / 模块名（python x.py、
+     * python -m pytest）不算：那和别的自测命令一样。
+     */
+    public static boolean inlineCode(String command) {
+        if (command == null || command.trim().isEmpty()) return false;
+        try {
+            for (String sub : BashCommandSplitter.split(command).subCommands) {
+                List<String> tokens = tokenize(sub);
+                if (tokens == null) return true;                       // 引号不配对等解析不了的情况：按有内联代码处理
+                int word = skipWrappers(tokens);
+                if (word < 0 || word >= tokens.size()) continue;
+                String program = baseName(tokens.get(word));
+                if (!INLINE.containsKey(program)) continue;
+                boolean code = false;                                  // 看到了内联代码的开关
+                boolean script = false;                                // 看到了脚本文件 / 模块名
+                boolean info = false;                                  // 只问版本 / 帮助
+                for (int i = word + 1; i < tokens.size() && !code; i++) {
+                    String lower = tokens.get(i).toLowerCase(Locale.ROOT);
+                    if (lower.equals("--") || lower.equals("-") || lower.startsWith("<")) continue;   // 选项结束 / 读标准输入 / heredoc 起始符
+                    if (lower.startsWith("-") && lower.length() > 1) {
+                        if (INFO.contains(lower)) info = true;
+                        else if (CLUSTER.contains(program)) code = letters(lower.substring(1)).contains("e");   // perl -ne '…'
+                        else code = inlineFlag(program, lower);
+                        continue;
+                    }
+                    script = true;                                    // 第一个非选项参数：脚本文件 / 模块名
+                    break;
+                }
+                // 没有脚本文件：代码从标准输入来（heredoc、here-string、管道）。heredoc 起始符留在这一段里，直接看得到
+                if (code || ((!script && !info) || sub.contains("<<"))) return true;
+            }
+            return false;
+        } catch (Exception unparsable) { return true; }
+    }
+
+    /** 解释器和它们“后面的参数是代码”的开关（不带横线，小写；短开关粘着代码也算，如 -cprint(1)） */
+    private static final java.util.Map<String, String[]> INLINE = new java.util.HashMap<String, String[]>();
+    private static final Set<String> CLUSTER = new HashSet<String>(Arrays.asList("perl", "ruby"));
+    private static final Set<String> INFO = new HashSet<String>(Arrays.asList(
+            "-v", "-vv", "-vvv", "-V", "-h", "-?", "--help", "--version", "--usage"));
+    static {
+        String[] python = {"c"};
+        INLINE.put("python", python); INLINE.put("python2", python); INLINE.put("python3", python); INLINE.put("py", python);
+        INLINE.put("node", new String[]{"e", "p", "--eval", "--print"}); INLINE.put("nodejs", INLINE.get("node"));
+        INLINE.put("php", new String[]{"r"});
+        INLINE.put("perl", new String[0]); INLINE.put("ruby", new String[0]);   // 它们的开关按字母组认，见 CLUSTER
+    }
+
+    private static boolean inlineFlag(String program, String flag) {
+        for (String known : INLINE.get(program))
+            if (flag.startsWith("-" + known)) return true;
+        return false;
+    }
+
+    /** 开关里的字母部分：-ne '…' 是 n 和 e */
+    private static String letters(String body) {
+        int end = 0;
+        while (end < body.length() && Character.isLetter(body.charAt(end))) end++;
+        return body.substring(0, end);
+    }
+
+    /** skipPrefix 之后再跳过 nohup / nice / timeout / env 这几层包装，落到真正要执行的程序上 */
+    private static int skipWrappers(List<String> tokens) {
+        int i = skipPrefix(tokens);
+        if (i < 0) return -1;
+        while (i < tokens.size()) {
+            String word = baseName(tokens.get(i));
+            if (word.equals("nohup")) { i++; continue; }
+            if (word.equals("nice")) {                                // nice [-n 优先级] cmd
+                i++;
+                while (i < tokens.size() && tokens.get(i).startsWith("-")) {
+                    if (tokens.get(i).equals("-n") && i + 1 < tokens.size()) i++;
+                    i++;
+                }
+                continue;
+            }
+            if (word.equals("timeout")) {                             // timeout [选项] 时长 cmd
+                i++;
+                while (i < tokens.size() && tokens.get(i).startsWith("-")) i++;
+                if (i < tokens.size()) i++;
+                continue;
+            }
+            if (word.equals("env")) {                                 // env [-i] [VAR=x] cmd
+                i++;
+                while (i < tokens.size()) {
+                    String t = tokens.get(i);
+                    if (t.startsWith("-") || t.matches("[A-Za-z_][A-Za-z0-9_]*=.*")) { i++; continue; }
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        return i;
     }
 
     /** worktree 内可以执行的命令：不能被分析器判为告警类，且每一段里的 git 都只能是只读子命令 */

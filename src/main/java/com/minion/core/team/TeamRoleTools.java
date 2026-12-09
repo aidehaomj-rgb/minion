@@ -43,8 +43,18 @@ final class TeamRoleTools {
         @Override public boolean isHighRisk(JsonObject args) {
             // 与子 Agent 同口径：过了 worktree 自测口径的 Bash 不再按“非只读”逐条确认
             //（子 Agent 的线程上带着非交互作用域，BashTool 自己会放宽；团队成员的工具跑在线程池里，这里替它放宽）
-            if ("Bash".equalsIgnoreCase(name()) && policy.worktreeCommands() && policy.permits(name(), args)) return false;
+            // 例外：现场喂给解释器的代码（python -c "…"、node -e、heredoc 进 python）。命令分析器只看命令行，看不到里面
+            // 做了什么——联网 / 装包 / 提交 / 不碰主目录这些口径对它都不生效，不能跟着零确认；按原工具的判定走确认
+            //（2026-12-10 审计 P1 #25）。
+            if ("Bash".equalsIgnoreCase(name()) && policy.worktreeCommands() && policy.permits(name(), args)
+                    && !com.minion.core.agent.WorktreeCommandPolicy.inlineCode(command(args))) return false;
             return tool.isHighRisk(args);
+        }
+
+        private static String command(JsonObject args) {
+            try {
+                return args != null && args.has("command") && !args.get("command").isJsonNull() ? args.get("command").getAsString() : "";
+            } catch (RuntimeException notText) { return ""; }
         }
 
         /** 拒绝时说清楚拒绝的是哪一次调用，以及这个角色可以做什么 */
