@@ -184,6 +184,9 @@ public final class SkillPathActivation {
     private static boolean hiddenUnder(Path dir, Path root, IgnoreCheck ignore) {
         Path current = root;
         for (Path part : root.relativize(dir)) {
+            // JDK 8 的 Windows 路径：relativize 自己得到“空路径”却仍会迭代出一个空名，resolve 后 current 就是根——
+            // 固定名单不能套到工作区根头上（根就叫 build / dist / target 时，根上的技能整棵失踪；2026-12-09 审计 P1 #8）
+            if (part.toString().isEmpty()) continue;
             current = current.resolve(part);
             if (isAlwaysSkipped(current)) return true;
         }

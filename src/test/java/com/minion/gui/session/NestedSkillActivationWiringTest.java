@@ -28,7 +28,10 @@ import org.junit.rules.TemporaryFolder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.junit.Assert.*;
 
@@ -69,6 +72,89 @@ public class NestedSkillActivationWiringTest {
         SkillPathActivation withConditional = SessionManager.skillActivation(
                 Collections.singletonList(conditional), work.toString());
         assertEquals(1, withConditional.onFileTouched(work.resolve("db").resolve("migrations").toString()).size());
+    }
+
+    /**
+     * 2026-12-09 审计 P1 #8：切入 worktree 后，worktree 里的目录按 worktree 自己的 .gitignore 判。
+     * worktree 建在主目录的 .minion/git-worktrees 下，项目又常把 .minion/ 写进 .gitignore——以前一律按主目录判，
+     * worktree 里的嵌套技能永远发现不了。
+     */
+    @Test public void nestedSkillsInsideAWorktreeFollowTheWorktreesOwnGitignore() throws Exception {
+        Path work = tmp.newFolder("work").toPath();
+        Files.write(work.resolve(".gitignore"), ".minion/\n".getBytes(StandardCharsets.UTF_8));
+        nestedSkill(work, "app/.minion/skills", "main-rules");
+        Path wt = Files.createDirectories(work.resolve(".minion").resolve("git-worktrees").resolve("feature"));
+        nestedSkill(wt, ".minion/skills", "wt-rules");
+        nestedSkill(wt, "app/.minion/skills", "wt-app-rules");
+        nestedSkill(wt, "gen/.minion/skills", "generated-rules");
+        Files.write(wt.resolve(".gitignore"), "gen/\n".getBytes(StandardCharsets.UTF_8));
+        Path source = Files.write(Files.createDirectories(wt.resolve("app")).resolve("Main.java"),
+                "class Main {}\n".getBytes(StandardCharsets.UTF_8));
+
+        Workspace ws = new Workspace(work.toString());
+        // 没切入：按主目录判，被忽略的 .minion 下什么也不发现；主目录自己的嵌套技能照常
+        SkillPathActivation outside = ToolAssembler.skillActivation(
+                Collections.<Skill>emptyList(), work.toString(), ToolAssembler.ignoreScope(ws));
+        assertTrue(outside.discoverNestedWithin(source, work).isEmpty());
+        assertEquals("main-rules", outside
+                .discoverNestedWithin(work.resolve("app").resolve("Main.java"), work).get(0).name);
+
+        // 切入后：worktree 里按它自己的 .gitignore 判
+        ws.enterWorktree(wt);
+        SkillPathActivation inside = ToolAssembler.skillActivation(
+                Collections.<Skill>emptyList(), work.toString(), ToolAssembler.ignoreScope(ws));
+        List<String> found = new ArrayList<String>();
+        for (Skill s : inside.discoverNestedWithin(source, work)) found.add(s.name);
+        assertEquals(Arrays.asList("wt-app-rules", "wt-rules"), found);
+        assertTrue("worktree 自己的 .gitignore 照样生效",
+                inside.discoverNestedWithin(wt.resolve("gen").resolve("X.java"), work).isEmpty());
+
+        // 退出后回到主目录口径
+        ws.exitWorktree();
+        assertTrue(inside.discoverNestedWithin(source, work).isEmpty());
+    }
+
+    /** 真实接线 + 读文件：会话切入 worktree 后，Read worktree 里的文件，那里的嵌套技能被发现并提示 */
+    @Test public void readingInsideAWorktreeActivatesItsNestedSkills() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        Path work = tmp.newFolder("managed").toPath();
+        Files.write(work.resolve(".gitignore"), ".minion/\n".getBytes(StandardCharsets.UTF_8));
+        Path wt = Files.createDirectories(work.resolve(".minion").resolve("git-worktrees").resolve("feature"));
+        nestedSkill(wt, ".minion/skills", "wt-rules");
+        Files.write(Files.createDirectories(wt.resolve("app")).resolve("Main.java"),
+                "class Main {}\n".getBytes(StandardCharsets.UTF_8));
+
+        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        assertTrue(workspaces.add("wt-ws", work.toString(), null, null));
+        assertTrue(workspaces.setCurrent("wt-ws"));
+        final FakeLlmClient llm = new FakeLlmClient();
+        final class Manager extends SessionManager {
+            Manager() {
+                super(new ConfirmUi() {
+                    @Override public Decision ask(String message) { return Decision.APPROVE; }
+                }, Config.load(jar), jar, workspaces, ModelManager.load(jar),
+                        Collections.<Skill>emptyList(), null, null);
+            }
+            @Override public LlmClient newLlm(ModelConfig mc) { return llm; }
+        }
+        Manager manager = new Manager();
+        try {
+            SessionHandle handle = manager.createSession("worktree 技能");
+            AgentLoop loop = handle.loop;
+            assertNotNull(loop.workspace().enterWorktree(wt));
+
+            ToolCall read = new ToolCall();
+            read.id = "read-1"; read.name = "Read";
+            read.arguments = "{\"path\":\"app/Main.java\"}";
+            llm.addTurnWithTools(Collections.singletonList(read), null);
+            llm.addTurn("读完了。" + AgentLoop.TASK_COMPLETE_MARKER);
+            loop.runUserTurn("看一下 Main.java");
+            assertTrue(loop.lastTurnSucceeded());
+            assertTrue("worktree 里的嵌套技能进入会话清单",
+                    loop.allSkills().stream().anyMatch(s -> s.name.equals("wt-rules")));
+            assertTrue("下一轮请求带技能激活提示", loop.messages().stream().anyMatch(m ->
+                    m.content != null && m.content.contains("[技能激活]") && m.content.contains("wt-rules")));
+        } finally { manager.shutdown(); }
     }
 
     /** 端到端：没有条件技能的工作区，Read 子目录文件 → 子目录 .minion/skills/<name>/SKILL.md 被发现并激活 */

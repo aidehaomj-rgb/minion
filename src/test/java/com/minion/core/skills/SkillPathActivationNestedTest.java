@@ -107,6 +107,17 @@ public class SkillPathActivationNestedTest {
         assertTrue(bounded(work).discoverNestedWithin(work.resolve("target").resolve("gen").resolve("X.java")).isEmpty());
     }
 
+    /** 固定名单（node_modules / target / build / dist）只作用于上界之下的目录：工作区根自己叫 build 也要能发现技能 */
+    @Test public void aWorkspaceRootNamedLikeABuildDirectoryIsNotSkipped() throws Exception {
+        Path work = Files.createDirectories(tmp.newFolder("parent").toPath().resolve("build"));
+        skill(work.resolve(".minion").resolve("skills"), "root-rules");
+        skill(work.resolve("app").resolve(".minion").resolve("skills"), "app-rules");
+        assertEquals(Arrays.asList("app-rules", "root-rules"),
+                names(bounded(work).discoverNestedWithin(work.resolve("app").resolve("x.java"))));
+        assertEquals(Arrays.asList("root-rules"),
+                names(bounded(work).discoverNestedWithin(work.resolve("x.java"))));
+    }
+
     /** 每次 Read 都会走到这里：目录树没变就不重新解析 SKILL.md；改了内容立刻重扫 */
     @Test public void unchangedSkillsDirectoryIsNotRescanned() throws Exception {
         Path work = work();

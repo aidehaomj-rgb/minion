@@ -631,7 +631,8 @@ final class ToolAssembler {
         loop.setAllSkills(regular);
         // 没有条件技能也要建激活器：嵌套 .minion/skills 的发现挂在它上面（以前 conditional 为空就置 null，
         // 子目录里的技能永远发现不了）。上界是工作区根，被 .gitignore 忽略的目录不进
-        loop.skillPathActivation = skillActivation(conditional, ctx.workspace.workDir());
+        loop.skillPathActivation = skillActivation(conditional, ctx.workspace.workDir(),
+                ignoreScope(ctx.workspace));
         final com.minion.core.security.TrustGate gate = manager.workspaceRegistry.trustGateOf(ctx);
         final com.minion.core.tools.Workspace ws = ctx.workspace;
         final BashTool skillBash = new BashTool(ws, null, manager.config);
@@ -671,9 +672,34 @@ final class ToolAssembler {
      */
     static com.minion.core.skills.SkillPathActivation skillActivation(
             java.util.List<com.minion.core.skills.Skill> conditional, String workDir) {
-        final java.nio.file.Path root = java.nio.file.Paths.get(workDir);
-        return new com.minion.core.skills.SkillPathActivation(conditional, root,
-                dir -> com.minion.core.tools.search.GitignoreFilter.isIgnoredDirectory(root, dir));
+        return skillActivation(conditional, workDir, null);
+    }
+
+    /**
+     * 判断“目录是否被 .gitignore 忽略”时的基准目录，按调用时的会话状态取：切入 worktree 后是 worktree 根，
+     * 否则是工作空间根（根目录可热更新，不能在装配时定死）。
+     */
+    static java.util.function.Supplier<Path> ignoreScope(final com.minion.core.tools.Workspace ws) {
+        return () -> ws.inWorktree()
+                ? ws.worktreeRoot()
+                : java.nio.file.Paths.get(ws.workDir()).toAbsolutePath().normalize();
+    }
+
+    /**
+     * ignoreScope：.gitignore 校验的基准目录（null = 固定用 workDir）。
+     * 2026-12-09 审计 P1 #8：worktree 建在主目录的 .minion/git-worktrees 下，项目又常把 .minion/ 写进 .gitignore；
+     * 以前一律按主目录判，切入 worktree 后里面的嵌套技能永远发现不了。现在 worktree 里的目录按 worktree 自己的
+     * .gitignore 判（主目录的规则管不到另一份检出），worktree 之外的目录仍按主目录判。
+     */
+    static com.minion.core.skills.SkillPathActivation skillActivation(
+            java.util.List<com.minion.core.skills.Skill> conditional, String workDir,
+            java.util.function.Supplier<Path> ignoreScope) {
+        final Path root = java.nio.file.Paths.get(workDir).toAbsolutePath().normalize();
+        return new com.minion.core.skills.SkillPathActivation(conditional, root, dir -> {
+            Path scope = ignoreScope == null ? root : ignoreScope.get();
+            Path base = dir.startsWith(scope) ? scope : root;
+            return com.minion.core.tools.search.GitignoreFilter.isIgnoredDirectory(base, dir);
+        });
     }
 
     /** 当前应展示的技能清单：激活会话用其快照；无会话则按当前空间实算 */
