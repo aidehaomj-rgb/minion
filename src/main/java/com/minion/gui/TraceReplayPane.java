@@ -151,6 +151,8 @@ final class TraceReplayPane extends BorderPane implements AutoCloseable {
         for (TableView<?> table : new TableView<?>[]{roundTable, toolTable, stopTable, eventTable}) {
             readableColumns(table);
             table.setEditable(false);
+            // 列都是格式化好的文字，按表头排序只会按字符串排（10 排在 2 前面、1.2s 排在 950ms 前面），回放的顺序就乱了
+            for (TableColumn<?, ?> column : table.getColumns()) column.setSortable(false);
             table.setPlaceholder(new Label("没有记录"));
         }
 
@@ -499,6 +501,12 @@ final class TraceReplayPane extends BorderPane implements AutoCloseable {
     String headline() { return now.getText(); }
     String statusText() { return status.getText(); }
     int lanesDrawn() { return chart.lanes; }
+    boolean columnsAreNotSortable() {
+        for (TableView<?> table : new TableView<?>[]{roundTable, toolTable, stopTable, eventTable})
+            for (TableColumn<?, ?> column : table.getColumns())
+                if (column.isSortable()) return false;
+        return true;
+    }
 
     void playFromStart() {
         if (run != null) setCursor(0);

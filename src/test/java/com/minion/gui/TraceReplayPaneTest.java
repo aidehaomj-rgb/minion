@@ -118,6 +118,8 @@ public class TraceReplayPaneTest {
         assertEquals(18, pane.shownEvents());
         assertTrue(pane.statusText(), pane.statusText().startsWith("任务 1 · 3 轮") && pane.statusText().contains("已结束"));
         assertEquals("刚打开时游标停在末端", "任务已结束", pane.headline());
+        assertTrue("列是格式化好的文字：按表头排序只会按字符串排（10 排在 2 前面），不能让点表头打乱回放顺序",
+                pane.columnsAreNotSortable());
         assertTrue("只读：回放器不改时间轴文件",
                 before.equals(new String(Files.readAllBytes(file), StandardCharsets.UTF_8)));
     }
@@ -185,6 +187,6 @@ public class TraceReplayPaneTest {
         assertTrue("换会话要跟着换", dock.contains("runtime.setSession(handle);trace.setSession(handle)"));
         assertTrue("清空要跟着清", dock.contains("trace.setSession(null)"));
         assertTrue("关右侧栏要一起关（停定时器、停读取线程）", dock.contains("runtime.close();trace.close()"));
-        assertTrue("精简模式不建这一页", dock.contains("changes=null;runtime=null;files=null;trace=null"));
+        assertTrue("经典界面（ui.chat.mode=classic）的右侧栏只有预览页，不建这一页", dock.contains("changes=null;runtime=null;files=null;trace=null"));
     }
 }
