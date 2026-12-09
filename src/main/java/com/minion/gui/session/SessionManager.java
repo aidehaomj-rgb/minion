@@ -868,6 +868,11 @@ public class SessionManager {
 
     public String rewindExecuteFor(Session s, String eventId, String mode) { return sessionLoader.rewindExecuteFor(s, eventId, mode); }
 
+    /** 回退选择器用：调用方已经拿着这个会话的派发权（beginDispatch），不再按“会话正在运行”拒绝 */
+    public String rewindExecuteDispatched(Session s, String eventId, String mode) {
+        return sessionLoader.rewindExecute(s, eventId, mode, true);
+    }
+
     String rewindList(Session s) { return sessionLoader.rewindList(s); }
 
     String rewindExecute(Session s, String eventId, String mode) { return sessionLoader.rewindExecute(s, eventId, mode); }

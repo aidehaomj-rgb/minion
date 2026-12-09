@@ -381,11 +381,14 @@ final class SessionLoader {
     }
 
     /** /rewind：统一预检、代码恢复、持久对话替换；任何代码冲突都不会截断对话。 */
-    String rewindExecute(Session s, String eventId, String mode) {
+    String rewindExecute(Session s, String eventId, String mode) { return rewindExecute(s, eventId, mode, false); }
+
+    /** @param dispatched 调用方已经拿着这个会话的派发权（回退选择器）：此时 running 是它自己置上的，不据此拒绝 */
+    String rewindExecute(Session s, String eventId, String mode, boolean dispatched) {
         if (!java.util.Arrays.asList("conversation", "summarize", "code", "both").contains(mode))
             return "mode 只支持 conversation/summarize/code/both";
         SessionHandle h = handleOf(s);
-        if (h != null && h.running) return "会话正在运行，暂停后再回退；未做任何改动";
+        if (!dispatched && h != null && h.running) return "会话正在运行，暂停后再回退；未做任何改动";
         try {
             SessionManager.WorkspaceCtx ctx = h == null ? null : manager.ctxByName.get(h.workspaceName);
             com.minion.core.checkpoint.MessageRewindService svc =
@@ -394,6 +397,7 @@ final class SessionLoader {
                     svc.rewind(s, eventId, mode, ctx == null ? null : ctx.store);
             if (r.ok && h != null) {
                 h.controller.replayHistory(s.messages);
+                if (h.loop != null) h.loop.historyRewound();   // 本地历史被整体改写：固定召回与旧的 token 观测值作废
                 persist(h);
             }
             StringBuilder sb = new StringBuilder("回退" + (r.ok ? "完成" : "未完成") + "（mode=" + mode + "）\n");

@@ -125,8 +125,13 @@ public final class RewindSelector {
     }
 
     /**
-     * 执行一次回退：磁盘恢复放后台线程，期间「回退」「关闭」禁用；结果文本与刷新后的列表回 FX 线程写。
+     * 执行一次回退：磁盘恢复放会话自己的工作线程，期间「回退」「关闭」禁用；结果文本与刷新后的列表回 FX 线程写。
      * 列表刷新与初始化用同一个解析，回退点的事件 ID 不以 e 开头也不会从界面消失。
+     *
+     * <p>2026-12-09 审计 P0-8：先在 FX 线程上占住派发权（{@link SessionHandle#beginDispatch}），再把回退提交到
+     * {@code handle.pool}。以前另起一个野线程、也不占派发权——回退改写这份历史的同时，定时任务 / IDE 桥 / 队列任务
+     * 看会话是空闲的，照样进来改同一份 messages；而且后台线程没有 try/finally，一抛异常「回退 / 关闭」按钮和
+     * 关窗拦截就永久禁用，对主窗口模态的选择器再也关不掉。
      *
      * @param selectionCleared 列表刷新、选中项清掉之后在 FX 线程回调（调用方据此复位自己记的 eventId）
      */
@@ -136,24 +141,45 @@ public final class RewindSelector {
         execute.setDisable(true);
         close.setDisable(true);
         result.setText("正在回退…");
-        Thread worker = new Thread(new Runnable() {
+        final long generation = handle.beginDispatch();
+        Runnable work = new Runnable() {
             @Override public void run() {
-                final String output = manager.rewindExecuteFor(handle.session, eventId, mode);
-                final List<String> refreshed = parseRewindEntries(manager.rewindListFor(handle.session));
-                Platform.runLater(new Runnable() {
-                    @Override public void run() {
-                        list.getItems().setAll(refreshed);
-                        list.getSelectionModel().clearSelection();
-                        if (selectionCleared != null) selectionCleared.run();
-                        execute.setDisable(false);
-                        close.setDisable(false);
-                        result.setText(output);
-                    }
-                });
+                String output = null;
+                try {
+                    output = manager.rewindExecuteDispatched(handle.session, eventId, mode);
+                    final List<String> refreshed = parseRewindEntries(manager.rewindListFor(handle.session));
+                    Platform.runLater(new Runnable() {
+                        @Override public void run() {
+                            list.getItems().setAll(refreshed);
+                            list.getSelectionModel().clearSelection();
+                            if (selectionCleared != null) selectionCleared.run();
+                        }
+                    });
+                } catch (Exception e) {
+                    output = "回退失败，代码与对话可能未改动: " + e.getMessage();
+                } finally {
+                    // 不管成败都归还派发权、放开窗口：不能把一个关不掉的模态窗留给用户
+                    handle.finishDispatch(generation);
+                    final String text = output == null
+                            ? "回退失败（后台异常），请查看诊断日志后重试" : output;
+                    Platform.runLater(new Runnable() {
+                        @Override public void run() {
+                            execute.setDisable(false);
+                            close.setDisable(false);
+                            result.setText(text);
+                        }
+                    });
+                }
             }
-        }, "minion-rewind");
-        worker.setDaemon(true);
-        worker.start();
+        };
+        try {
+            handle.pool.submit(work);
+        } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
+            handle.finishDispatch(generation);
+            execute.setDisable(false);
+            close.setDisable(false);
+            result.setText("会话正在关闭，回退未执行");
+        }
     }
 
     /** 点“回退”前复核：选择器开着期间会话可能被删、切走或开始运行。返回不能执行的原因，可执行返回 null */

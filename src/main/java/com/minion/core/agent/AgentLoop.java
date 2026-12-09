@@ -198,6 +198,15 @@ public class AgentLoop {
     Message fixedRecall;
     String fixedRecallTaskId,fixedRecallText;
     void clearFixedRecall(){fixedRecall=null;fixedRecallTaskId=null;fixedRecallText=null;}
+    /**
+     * 本地历史被整体改写（回退选择器 / /rewind）：固定召回与“同请求 usage 校准”都作废，
+     * 与恢复会话、采纳压缩同一个口径。以前回退不清——对话重新长到观测时的条数以后，
+     * 还会拿回退前那份更大历史的 token 观测值去判压缩（2026-12-09 审计 P0-8）
+     */
+    public void historyRewound() {
+        clearFixedRecall();
+        if (contextManager != null) contextManager.clearObservedRequestTokens();
+    }
     boolean compactionHandoffPending;
     /** User-requested mode for the next turn; null keeps the current task mode. */
     private volatile ExecutionMode pendingExecutionMode;
