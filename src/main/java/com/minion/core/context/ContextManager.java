@@ -101,7 +101,7 @@ public class ContextManager {
     private volatile String requestProfile="balanced";
     public void setRequestProfile(String profile) {
         String next="compact".equals(profile)?"compact":"balanced";
-        if (!next.equals(requestProfile)) projectionEpoch++;
+        if (!next.equals(requestProfile)) projectionEpoch.incrementAndGet();
         requestProfile=next;
     }
 
@@ -230,12 +230,12 @@ public class ContextManager {
                 || !java.util.Objects.equals(activeObjective, objective)
                 || !java.util.Objects.equals(latestRequirement, latest);
         activeTaskId=taskId; activeRevision=revision; activeObjective=objective; latestRequirement=latest;
-        if (changed) projectionEpoch++;   // 旧模式的投影带任务标签：任务范围变了就重新投影
+        if (changed) projectionEpoch.incrementAndGet();   // 旧模式的投影带任务标签：任务范围变了就重新投影
     }
     /** Optional explicit current-step selection: null = recent bounded set; empty = unload all. */
     public void setActiveSkills(List<String> names) {
         java.util.Set<String> next = SkillResidency.activeNames(names);
-        if (!java.util.Objects.equals(next, activeSkillNames)) projectionEpoch++;
+        if (!java.util.Objects.equals(next, activeSkillNames)) projectionEpoch.incrementAndGet();
         activeSkillNames = next;
     }
 
@@ -247,7 +247,7 @@ public class ContextManager {
         String key = validated.iterator().next(); names.remove(key); names.add(key);
         while (names.size() > SkillResidency.MAX_RESIDENT_SKILLS) names.remove(names.iterator().next());
         activeSkillNames = Collections.unmodifiableSet(names);
-        projectionEpoch++;
+        projectionEpoch.incrementAndGet();
     }
 
     /** Shared by SkillTool and AgentLoop.drainPendingSkillLoads; history presence != residency. */
@@ -316,7 +316,7 @@ public class ContextManager {
     public void clearObservedRequestTokens(){
         lastObservedRequestTokens=0;
         lastObservedMessageCount=0;
-        projectionEpoch++;   // 调用方刚改写过本地历史
+        projectionEpoch.incrementAndGet();   // 调用方刚改写过本地历史
     }
     public int lastCompressedPrefixCount(){Integer value=lastCompressedPrefixCount.get();return value==null?0:value;}
 
@@ -433,17 +433,45 @@ public class ContextManager {
         if (preservedControlTools != null) for (String name : preservedControlTools)
             if (name != null) preserved.add(name.toLowerCase(java.util.Locale.ROOT));
         Projection cached = memo;
-        if (cached != null && cached.epoch == projectionEpoch && cached.preserved.equals(preserved)
+        if (cached != null && cached.epoch == projectionEpoch.get() && cached.preserved.equals(preserved)
                 && cached.covers(messages)) return copyProjection(cached.result);
         projectionComputations++;
+        // 投影只读源列表此刻的拷贝，时间戳也按这份拷贝打（2026-12-09 审计 P0-9）。以前直接遍历源列表、
+        // 算完再按当时的源列表打时间戳：界面线程（/status、/context）算到一半，工作线程追加了第 N+1 条——
+        // 投影是 N 条的，时间戳却是 N+1 条的，下一轮工作线程命中这份缓存，发出去的请求就少了刚追加的那条
+        //（工具结果缺位，网关 400）；遍历途中列表变了还会抛 ConcurrentModificationException / 数组越界。
+        final long epoch = projectionEpoch.get();
+        List<Message> snap = snapshotOf(messages);
+        Projection fresh = new Projection(messages, preserved, epoch, snap);
         List<Message> projected = preservePrefixCache
-                ? preserveProjection(messages, preserved) : legacyProjection(messages, preserved);
-        memo = new Projection(messages, preserved, projectionEpoch, projected);
+                ? preserveProjection(snap, preserved) : legacyProjection(snap, preserved);
+        fresh.result = projected;
+        // 算完时源列表（或 epoch）已经变了：这份已经过期，不拿它挤掉缓存里可能还有效的那份
+        if (projectionEpoch.get() == epoch && fresh.covers(messages)) memo = fresh;
         return copyProjection(projected);
+    }
+
+    /** 源列表此刻的拷贝。别的线程正在往后面追加时拿到的可能是少一两条的前缀——够用来投影；
+     *  读到半截（末尾有空位）就再取一次，取不到就只用读到的那部分（这种对不上源列表，不会进缓存） */
+    private static List<Message> snapshotOf(List<Message> messages) {
+        List<Message> snap = new ArrayList<Message>();
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Object[] copy;
+            try { copy = messages.toArray(); }
+            catch (RuntimeException changed) { continue; }
+            if (copy == null) break;
+            snap = new ArrayList<Message>(copy.length);
+            for (Object item : copy) if (item instanceof Message) snap.add((Message) item);
+            if (snap.size() == copy.length) return snap;
+        }
+        return snap;
     }
 
     /** 真正重算投影的次数（测试用：一轮请求内应为 1） */
     public int projectionComputations() { return projectionComputations; }
+
+    /** 缓存作废的次数（测试用） */
+    long projectionEpochForTest() { return projectionEpoch.get(); }
 
     private List<Message> legacyProjection(List<Message> messages, final Set<String> preserved) {
         SkillResidency.Selection skills = SkillResidency.select(messages, activeTaskId, activeRevision, activeSkillNames);
@@ -574,12 +602,14 @@ public class ContextManager {
 
     /** context.preservePrefixCache；不设置时为关 = 旧行为。SessionManager / HeadlessRunner 按配置显式设置，子 Agent 沿用根任务的值 */
     private volatile boolean preservePrefixCache;
-    /** 投影缓存：会话工作线程写，别的线程只读取完整快照 */
+    /** 投影缓存。会话工作线程和界面线程（/status、/context 的估算）都会写：写进去的必须和源列表对得上 */
     private volatile Projection memo;
-    private volatile long projectionEpoch;
+    /** 历史被改写 / 任务范围或配置变了：加一，缓存整体作废。会话工作线程和界面线程会同时加，必须是原子的
+     *  （2026-12-09 审计 P0-9：以前是 volatile long 上的 ++，两个线程同时加会丢一次） */
+    private final java.util.concurrent.atomic.AtomicLong projectionEpoch = new java.util.concurrent.atomic.AtomicLong();
     private volatile int projectionComputations;
 
-    public void setPreservePrefixCache(boolean enabled) { preservePrefixCache = enabled; projectionEpoch++; }
+    public void setPreservePrefixCache(boolean enabled) { preservePrefixCache = enabled; projectionEpoch.incrementAndGet(); }
     public boolean preservePrefixCache() { return preservePrefixCache; }
 
     /**
@@ -662,22 +692,24 @@ public class ContextManager {
         final List<Message> source;
         final Set<String> preserved;
         final long epoch;
-        final List<Message> result;
         final Object[] stamps;
+        List<Message> result;
 
-        Projection(List<Message> source, Set<String> preserved, long epoch, List<Message> result) {
+        /** @param snap 源列表此刻的拷贝：时间戳按它打。算完投影后用 {@link #covers} 对着源列表复核，对得上才进缓存 */
+        Projection(List<Message> source, Set<String> preserved, long epoch, List<Message> snap) {
             this.source = source;
             this.preserved = preserved;
             this.epoch = epoch;
-            this.result = result;
-            stamps = new Object[source.size() * STAMP_SLOTS];
-            for (int i = 0; i < source.size(); i++) stamp(source.get(i), stamps, i * STAMP_SLOTS);
+            stamps = new Object[snap.size() * STAMP_SLOTS];
+            for (int i = 0; i < snap.size(); i++) stamp(snap.get(i), stamps, i * STAMP_SLOTS);
         }
 
         boolean covers(List<Message> messages) {
-            if (messages != source || stamps.length != source.size() * STAMP_SLOTS) return false;
+            if (messages != source) return false;
+            final int size = messages.size();
+            if (stamps.length != size * STAMP_SLOTS) return false;
             try {
-                for (int i = 0; i < source.size(); i++)
+                for (int i = 0; i < size; i++)
                     if (!unchanged(messages.get(i), stamps, i * STAMP_SLOTS)) return false;
             } catch (RuntimeException concurrentChange) { return false; }
             return true;
@@ -726,7 +758,7 @@ public class ContextManager {
     public void setToolResultBudget(boolean enabled, int chars) {
         this.toolResultBudgetEnabled = enabled;
         this.toolResultBudgetChars = Math.max(500, chars);
-        projectionEpoch++;
+        projectionEpoch.incrementAndGet();
     }
 
     private List<Message> applyToolResultBudget(List<Message> projected) {
