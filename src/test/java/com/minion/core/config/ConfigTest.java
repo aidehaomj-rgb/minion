@@ -273,6 +273,29 @@ public class ConfigTest {
         }
     }
 
+    /** Phase 3 收口：开发说明 §7「新增配置键总表」里的开关都要在 /config 的开关目录里（W1～W16 的当时漏了），
+     *  目录里的默认值要和出厂配置一致——否则 /config 里查不到来源，也说不清默认是开还是关 */
+    @Test
+    public void intranetUpgradeSwitchesAreListedInTheConfigCatalogWithShippedDefaults() throws IOException {
+        String[][] expected = {
+                {"llm.qwen.parallelToolCalls", "auto"}, {"context.preservePrefixCache", "true"}, {"tools.schemaRouter.enabled", "false"},
+                {"plugins.requireSignature", "false"}, {"mcp.ssl.trustStore", ""}, {"agent.child.permissionBubble", "true"},
+                {"memory.autoApproveVerified", "false"}, {"memory.llmRecall.enabled", "false"}, {"trace.enabled", "true"}};
+        java.util.Properties shipped = new java.util.Properties();
+        try (java.io.Reader in = new java.io.InputStreamReader(
+                Files.newInputStream(java.nio.file.Paths.get("src/resource/config.properties")), StandardCharsets.UTF_8)) {
+            shipped.load(in);
+        }
+        for (String[] row : expected) {
+            FeatureFlags.Flag flag = null;
+            for (FeatureFlags.Flag candidate : FeatureFlags.catalog()) if (candidate.key.equals(row[0])) flag = candidate;
+            assertNotNull("开关目录里要有 " + row[0], flag);
+            assertEquals(row[0], row[1], flag.legacyDefault);
+            assertTrue("出厂配置里要有这个键: " + row[0], shipped.containsKey(row[0]));
+            assertEquals("目录默认值要与出厂配置一致: " + row[0], row[1], shipped.getProperty(row[0], "").trim());
+        }
+    }
+
     /** 空间外写：默认 false，外部配置可覆盖为 true */
     @Test
     public void writeAllowOutside_defaultFalse_andExternalOverride() throws IOException {

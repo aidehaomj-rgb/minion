@@ -117,6 +117,15 @@ public final class FeatureFlags {
             // ===== 2026-12-05（Win7 内网适配）=====
             {"agent.childConcurrency", "2", "Win7内网适配-T2", "新会话", false},
             // ===== 2026-12-06（内网效能升级与统一插件平台）=====
+            // 开发说明 §7「新增配置键总表」：W1～W16 的键当时没有收进来，Phase 3 收口时补上；生效范围按各自的读取点标
+            {"llm.qwen.parallelToolCalls", "auto", "W1 模型提速", "新会话", false},
+            {"context.preservePrefixCache", "true", "W1 模型提速", "新会话", false},
+            {"tools.schemaRouter.enabled", "false", "W1 模型提速", "新会话", false},
+            {"plugins.requireSignature", "false", "W8 离线分发与验签", "立即", false},
+            {"mcp.ssl.trustStore", "", "W10 MCP 协议加固", "重启", false},
+            {"agent.child.permissionBubble", "true", "W13 子 Agent 权限冒泡", "新会话", false},
+            {"memory.autoApproveVerified", "false", "W16 AutoDream 长期记忆", "立即", false},
+            {"memory.llmRecall.enabled", "false", "W16 AutoDream 长期记忆", "新会话", false},
             {"trace.enabled", "true", "W18 任务时间轴", "新会话", false},
         };
         for (Object[] r : rows)
