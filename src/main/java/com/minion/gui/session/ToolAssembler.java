@@ -431,11 +431,28 @@ final class ToolAssembler {
         return out;
     }
 
-    /** 技能目录 tools/ 下的脚本工具声明；坏声明只跳过自己，问题记进 issues */
+    /** 技能目录 tools/ 下的脚本工具声明；坏声明只跳过自己，问题记进 issues。
+     *  与插件同口径（2026-12-09 审计 P1 #14）：一个技能最多 16 个脚本工具，重名只留第一个 */
     static List<com.minion.core.plugins.ScriptToolDeclaration> skillTools(Skill skill, List<String> issues) {
         Path dir = Paths.get(skill.file).toAbsolutePath().normalize().getParent();
-        return com.minion.core.plugins.ScriptToolDeclaration.loadTools(dir,
+        List<com.minion.core.plugins.ScriptToolDeclaration> all = com.minion.core.plugins.ScriptToolDeclaration.loadTools(dir,
                 com.minion.core.plugins.ScriptToolDeclaration.KIND_SKILL, skill.name, "user", issues);
+        List<com.minion.core.plugins.ScriptToolDeclaration> out = new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>();
+        java.util.Set<String> toolNames = new java.util.HashSet<String>();
+        for (int i = 0; i < all.size(); i++) {
+            com.minion.core.plugins.ScriptToolDeclaration d = all.get(i);
+            if (i >= com.minion.core.plugins.ScriptToolDeclaration.MAX_PER_PACKAGE) {
+                issues.add("技能 " + skill.name + " 的脚本工具 " + d.toolName + " 已跳过：一个技能最多声明 "
+                        + com.minion.core.plugins.ScriptToolDeclaration.MAX_PER_PACKAGE + " 个脚本工具");
+                continue;
+            }
+            if (!toolNames.add(d.toolName)) {
+                issues.add("技能 " + skill.name + " 的脚本工具 " + d.toolName + " 重复声明，只保留第一个");
+                continue;
+            }
+            out.add(d);
+        }
+        return out;
     }
 
     /**
@@ -455,6 +472,12 @@ final class ToolAssembler {
             List<String> issues = new ArrayList<String>();
             for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, issues)) {
                 com.minion.core.security.TrustedExecutable spec = d.spec();
+                // 与已有工具重名时不注册（2026-12-09 审计 P1 #14）：以前直接 register，会把同名的非脚本工具盖掉
+                Tool existing = h.loop.registry().get(d.toolName);
+                if (existing != null && !(existing instanceof com.minion.core.plugins.ScriptPluginTool)) {
+                    DiagnosticLog.warn("plugins", "技能的脚本工具 " + d.toolName + " 与已有工具重名，没有注册");
+                    continue;
+                }
                 if (trust == null || (spec != null && trust.isTrusted(spec))) {
                     if (runner == null) runner = scriptRunner();
                     h.loop.registry().register(new com.minion.core.plugins.ScriptPluginTool(d, trust,
@@ -484,8 +507,12 @@ final class ToolAssembler {
                         new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>();
                 for (Skill skill : skillsWithTools(h.loop.allSkills()))
                     if (skill.name.equalsIgnoreCase(skillName))
-                        for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, new ArrayList<String>()))
-                            if (trust.isTrusted(d.spec())) approved.add(d);
+                        for (com.minion.core.plugins.ScriptToolDeclaration d : skillTools(skill, new ArrayList<String>())) {
+                            // 批准之后脚本目录变得核对不了（多出字节码缓存 / 符号链接）时 spec() 是 null：不注册。
+                            // 以前直接拿去 isTrusted，空指针把后面所有会话的补注册一起带崩（2026-12-09 审计 P1 #14）
+                            com.minion.core.security.TrustedExecutable spec = d.spec();
+                            if (spec != null && trust.isTrusted(spec)) approved.add(d);
+                        }
                 registerScriptTools(h.loop.registry(), approved, h.loop.workspace(), manager.workspaceRegistry.tmpDirOf(h.id));
             }
     }
@@ -553,18 +580,28 @@ final class ToolAssembler {
         }
         if (!manager.config.trustStoreEnabled())
             return "信任复核已关闭（trust.store.v2=false），脚本工具不需要批准" + problems;
-        List<com.minion.core.plugins.PluginLoader.Approval> all = new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
+        List<com.minion.core.plugins.PluginLoader.Approval> all =
+                new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
         final List<com.minion.core.plugins.PluginLoader.Approval> pending =
                 new ArrayList<com.minion.core.plugins.PluginLoader.Approval>();
+        List<String> unverifiable = new ArrayList<String>();
         for (final com.minion.core.plugins.ScriptToolDeclaration d : declarations) {
             com.minion.core.security.TrustedExecutable spec = d.spec();
-            boolean approved = spec != null && store.isTrusted(spec);
+            if (spec == null) {
+                // 核对不了的不进批准清单：它的指纹落不了盘，以前会被列进待批准项，批准时拿 null 去落盘直接空指针
+                //（2026-12-09 审计 P1 #14）。处理掉原因之后再次 /plugin approve 即可
+                unverifiable.add("脚本工具 " + d.toolName + " 无法核对（" + d.unverifiableReason() + "），批准不了");
+                continue;
+            }
+            boolean approved = store.isTrusted(spec);
             com.minion.core.plugins.PluginLoader.Approval a = com.minion.core.plugins.PluginLoader.Approval.of(key,
                     com.minion.core.plugins.PluginLoader.Approval.KIND_TOOL, "脚本工具 " + d.toolName,
-                    com.minion.core.plugins.PluginLoader.scriptToolDetail(d, spec == null ? 1 : spec.referencedScripts.size()),
+                    com.minion.core.plugins.PluginLoader.scriptToolDetail(d, spec.referencedScripts.size()),
                     spec, approved);
             (approved ? all : pending).add(a);
         }
+        if (!unverifiable.isEmpty())
+            problems += (problems.isEmpty() ? "\n" : "；") + "无法核对: " + String.join("；", unverifiable);
         if (pending.isEmpty()) return "技能 " + skillName + " 的脚本工具都已批准：\n" + SessionManager.approvalLines(all)
                 + "\n要撤销用 /plugin revoke " + key + problems;
         manager.pluginCenter.askApprovalInBackground(key, pending, store, "技能 " + skillName, new SessionManager.ApprovalAction() {

@@ -263,6 +263,132 @@ public class ScriptToolSessionIntegrationTest {
         }
     }
 
+    /** 建工作区并登记（登记时技能目录要已经存在），返回 <工作区>/.minion/skills/<skillDir> */
+    private Path skillWorkspace(WorkspaceManager workspaces, String work, String skillDir) throws Exception {
+        Path workDir = tmpFolder(work);
+        Path skill = Files.createDirectories(workDir.resolve(".minion").resolve("skills").resolve(skillDir));
+        assertTrue(workspaces.add("ws", workDir.toString(), null, ".minion/skills"));
+        assertTrue(workspaces.setCurrent("ws"));
+        return skill;
+    }
+
+    /**
+     * 审计 P1 #14：脚本目录变得核对不了（多出字节码缓存）的声明拿不到指纹，不能再进批准清单。
+     * 以前 registerSkillToolsToAllSessions 直接 trust.isTrusted(d.spec())、批准时直接 store.approve(a.spec)，
+     * 遇到 null 都是空指针。声明每次都从磁盘重新解析，解析阶段就核对不了的进不了清单并说明原因；
+     * 解析之后才变成核对不了的那几毫秒窗口由判空兜住。
+     */
+    @Test public void aSkillToolWhoseDirectoryTurnedUnverifiableIsSkippedWithAReason() throws Exception {
+        Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑",
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        Path jar = tmpFolder("jar-unverifiable");
+        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        Path skill = skillWorkspace(workspaces, "work-unverifiable", "doc-tools");
+        write(skill.resolve("SKILL.md"), "---\nname: doc-tools\ndescription: 文档工具\n---\n登记文档。\n");
+        write(skill.resolve("tools/a.json"), declaration("a", "scripts/a/a.cmd").toString());
+        write(skill.resolve("tools/b.json"), declaration("b", "scripts/b/b.cmd").toString());
+        write(skill.resolve("scripts/a/a.cmd"), ECHO);
+        write(skill.resolve("scripts/b/b.cmd"), ECHO);
+        McpManager mcp = new McpManager(McpStore.load(jar));
+        ScriptedConfirmUi confirmUi = new ScriptedConfirmUi();
+        confirmUi.skillDecision = Decision.APPROVE;
+        Manager manager = new Manager(confirmUi, Config.load(jar), jar, workspaces, mcp);
+        try {
+            SessionHandle h = manager.createSession("核对不了");
+            manager.activateSession(h);
+            // b 的脚本目录里多出字节码缓存：核对不了了
+            Files.createDirectories(skill.resolve("scripts").resolve("b").resolve("__pycache__"));
+            String asking = manager.pluginCommand(new String[]{"/plugin", "approve", "skill:doc-tools"});
+            assertTrue(asking, asking.contains("技能 doc-tools 有 1 项脚本工具等待批准"));
+            assertTrue(asking, asking.contains("tools/b.json 已跳过") && asking.contains("字节码缓存"));
+            assertTrue("能核对的那一个批准后进会话", await(30_000, () -> h.loop.registry().get("skill_doc_tools_a") != null));
+            assertNull("核对不了的那个不注册", h.loop.registry().get("skill_doc_tools_b"));
+            assertTrue(await(15_000, () -> lastSystem(h).startsWith("已批准技能 doc-tools 的 1 项")));
+
+            // a 也核对不了了：补注册照常走完，不抛异常，新会话照常可用
+            Files.createDirectories(skill.resolve("scripts").resolve("a").resolve("__pycache__"));
+            manager.toolAssembler.registerSkillToolsToAllSessions("doc-tools");
+            SessionHandle late = manager.createSession("之后新建的会话");
+            assertTrue("新建的会话照常可用", late.isLoaded());
+            assertNull(late.loop.registry().get("skill_doc_tools_a"));
+        } finally {
+            manager.shutdown();
+            mcp.shutdown();
+        }
+    }
+
+    /** 审计 P1 #14：一个技能最多声明 16 个脚本工具（与插件同口径），第 17 个起不注册并说明 */
+    @Test public void aSkillMayDeclareAtMostSixteenScriptTools() throws Exception {
+        Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑",
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        Path jar = tmpFolder("jar-cap");
+        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        Path skill = skillWorkspace(workspaces, "work-cap", "many-tools");
+        write(skill.resolve("SKILL.md"), "---\nname: many-tools\ndescription: 很多工具\n---\n登记文档。\n");
+        write(skill.resolve("scripts/echo.cmd"), ECHO);
+        for (int i = 0; i <= 16; i++)
+            write(skill.resolve("tools/t" + i + ".json"), declaration("t" + i, "scripts/echo.cmd").toString());
+        McpManager mcp = new McpManager(McpStore.load(jar));
+        ScriptedConfirmUi confirmUi = new ScriptedConfirmUi();
+        confirmUi.skillDecision = Decision.APPROVE;
+        Manager manager = new Manager(confirmUi, Config.load(jar), jar, workspaces, mcp);
+        try {
+            SessionHandle h = manager.createSession("上限");
+            manager.activateSession(h);
+            String asking = manager.pluginCommand(new String[]{"/plugin", "approve", "skill:many-tools"});
+            assertTrue(asking, asking.contains("技能 many-tools 有 16 项脚本工具等待批准"));
+            assertTrue(await(30_000, () -> h.loop.registry().get("skill_many_tools_t15") != null));
+            int registered = 0;
+            for (com.minion.core.tools.Tool tool : h.loop.registry().all())
+                if (tool.name().startsWith("skill_many_tools_t")) registered++;
+            assertEquals("前 16 个注册", 16, registered);
+            assertNull("排在第 17 个的（按文件名序是 t9）不注册", h.loop.registry().get("skill_many_tools_t9"));
+            assertNotNull(h.loop.registry().get("skill_many_tools_t16"));
+            String listed = manager.pluginCommand(new String[]{"/plugin", "list"});
+            assertTrue(listed, listed.contains("一个技能最多声明 16 个脚本工具"));
+        } finally {
+            manager.shutdown();
+            mcp.shutdown();
+        }
+    }
+
+    /** 审计 P1 #14：技能的脚本工具与已有工具重名时不注册，不能把同名的非脚本工具盖掉 */
+    @Test public void aSkillToolNeverReplacesAnExistingNonScriptTool() throws Exception {
+        Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑",
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        Path jar = tmpFolder("jar-clash");
+        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        Path skill = skillWorkspace(workspaces, "work-clash", "doc-tools");
+        write(skill.resolve("SKILL.md"), "---\nname: doc-tools\ndescription: 文档工具\n---\n登记文档。\n");
+        write(skill.resolve("tools/echo.json"), declaration("echo", "scripts/echo.cmd").toString());
+        write(skill.resolve("scripts/echo.cmd"), ECHO);
+        McpManager mcp = new McpManager(McpStore.load(jar));
+        ScriptedConfirmUi confirmUi = new ScriptedConfirmUi();
+        confirmUi.skillDecision = Decision.APPROVE;
+        Manager manager = new Manager(confirmUi, Config.load(jar), jar, workspaces, mcp);
+        try {
+            SessionHandle h = manager.createSession("重名");
+            manager.activateSession(h);
+            manager.pluginCommand(new String[]{"/plugin", "approve", "skill:doc-tools"});
+            assertTrue(await(30_000, () -> h.loop.registry().get(SKILL_TOOL) != null));
+            com.minion.core.tools.Tool standIn = new com.minion.core.tools.Tool() {
+                @Override public String name() { return SKILL_TOOL; }
+                @Override public String description() { return "同名的外部工具"; }
+                @Override public JsonObject schema() { return new JsonObject(); }
+                @Override public com.minion.core.tools.ToolResult execute(JsonObject args) {
+                    return com.minion.core.tools.ToolResult.success("原工具");
+                }
+            };
+            h.loop.registry().remove(SKILL_TOOL);
+            h.loop.registry().register(standIn);
+            manager.toolAssembler.registerSkillScriptTools(h);   // 建会话时走的就是它
+            assertSame("同名的非脚本工具不能被盖掉", standIn, h.loop.registry().get(SKILL_TOOL));
+        } finally {
+            manager.shutdown();
+            mcp.shutdown();
+        }
+    }
+
     private static boolean hasSkill(SessionHandle h, String name) {
         for (Skill s : h.loop.allSkills()) if (s.name.equalsIgnoreCase(name)) return true;
         return false;
