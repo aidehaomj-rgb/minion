@@ -109,6 +109,35 @@ public class McpManagerManagedTest {
         assertFalse(new String(Files.readAllBytes(jar.resolve("mcp.json")), StandardCharsets.UTF_8).contains("plugin:demo"));
     }
 
+    /** 2026-12-09 审计 P0-2：MCP 子进程带 PYTHONDONTWRITEBYTECODE=1——插件的 MCP 服务端在插件目录里跑 Python，
+     *  而插件目录里出现字节码缓存整个插件就不装载了。服务端自己的 env 里显式写了就以配置为准 */
+    @Test public void stdioChildrenGetTheNoBytecodeEnvironmentUnlessTheServerSetsIt() throws Exception {
+        McpManager m = fresh();
+        Path seen = tmp.getRoot().toPath().resolve("env.txt");
+        McpServer managed = envServer("plugin:demo:env", seen, null);
+        assertNull(m.registerManaged(managed, null, null));
+        m.ensureConnectedAsync(managed.name);
+        assertTrue(await(30_000, () -> Files.exists(seen)));
+        assertEquals("1", new String(Files.readAllBytes(seen), StandardCharsets.UTF_8).trim());
+        assertTrue(m.unregisterManaged(managed.name));
+
+        Path overridden = tmp.getRoot().toPath().resolve("env-override.txt");
+        McpServer explicit = envServer("plugin:demo:env2", overridden, "0");
+        assertNull(m.registerManaged(explicit, null, null));
+        m.ensureConnectedAsync(explicit.name);
+        assertTrue(await(30_000, () -> Files.exists(overridden)));
+        assertEquals("0", new String(Files.readAllBytes(overridden), StandardCharsets.UTF_8).trim());
+        assertTrue(m.unregisterManaged(explicit.name));
+    }
+
+    /** 启动时把环境里 PYTHONDONTWRITEBYTECODE 的值写到 file 的伪服务器；override 非 null 时写进它自己的 env */
+    private static McpServer envServer(String name, Path file, String override) {
+        McpServer s = pidServer(name, file);
+        s.args.set(2, EnvFakeMcpServer.class.getName());
+        if (override != null) s.env.put("PYTHONDONTWRITEBYTECODE", override);
+        return s;
+    }
+
     @Test public void managedServerNamesMustBeNamespacedAndUnique() throws Exception {
         McpManager m = fresh();
         Path pidFile = tmp.getRoot().toPath().resolve("mcp.pid");

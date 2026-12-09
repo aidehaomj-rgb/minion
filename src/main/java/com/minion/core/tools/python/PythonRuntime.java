@@ -136,12 +136,24 @@ public final class PythonRuntime {
         return p;
     }
 
-    /** 给外面自己起的 Python 子进程补上与 {@link #run} 相同的环境（UTF-8 输出、Conda 的 DLL 路径）；
+    /** 让 Python 不往源码目录写字节码缓存（__pycache__ / .pyc）。minion 起的进程一律带上（2026-12-09 审计 P0-2）：
+     *  字节码缓存不进签名、清单和指纹，Python 却拿它代替同名的 .py 执行，所以插件包、技能脚本目录里不允许有它
+     *  （PluginPackageVerifier / ScriptToolDeclaration 见到就按不可信处理）——那就先得保证不是自己写进去的。
+     *  脚本工具、Python 工具、hook、MCP 子进程、Bash / Process 工具起的命令都带：它们都可能跑插件里的 Python 脚本。
+     *  代价是这些进程不缓存字节码，启动时多编译一遍；要生成 .pyc 的（compileall、安装包）是自己显式写的，不受影响 */
+    public static final String NO_BYTECODE_ENV = "PYTHONDONTWRITEBYTECODE";
+
+    public static void noBytecode(ProcessBuilder pb) {
+        pb.environment().put(NO_BYTECODE_ENV, "1");
+    }
+
+    /** 给外面自己起的 Python 子进程补上与 {@link #run} 相同的环境（UTF-8 输出、Conda 的 DLL 路径、不写字节码）；
      *  2026-12-07 W7 的脚本工具用它。 */
     public static void prepareEnvironment(ProcessBuilder pb, Path executable) {
         Map<String, String> env = pb.environment();
         env.put("PYTHONIOENCODING", "utf-8");
         env.put("PYTHONUTF8", "1");
+        noBytecode(pb);
         configurePythonEnvironment(env, executable);
     }
 
@@ -158,6 +170,7 @@ public final class PythonRuntime {
         pb.redirectErrorStream(true);
         pb.environment().put("PYTHONIOENCODING", "utf-8");
         pb.environment().put("PYTHONUTF8", "1");
+        noBytecode(pb);
         configurePythonEnvironment(pb.environment(), command.isEmpty() ? null : Paths.get(command.get(0)));
         Process process = pb.start();
         final StringBuilder out = new StringBuilder();

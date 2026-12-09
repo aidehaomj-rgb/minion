@@ -90,6 +90,9 @@ public final class McpStdioTransport extends McpTransport implements McpOwnTrans
         if (process != null) throw new IllegalStateException("MCP stdio 传输已经启动过");
         setPendingRequests(pending);
         ProcessBuilder builder = new ProcessBuilder(command);
+        // 插件的 MCP 服务端在插件目录里跑 Python：默认不写字节码缓存（2026-12-09 审计 P0-2）；
+        // 放在服务端自己的 env 之前，用户在配置里显式写了就以配置为准
+        com.minion.core.tools.python.PythonRuntime.noBytecode(builder);
         if (environment != null && !environment.isEmpty()) builder.environment().putAll(environment);
         Process started;
         try {

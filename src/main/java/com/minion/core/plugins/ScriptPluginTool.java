@@ -88,7 +88,9 @@ public final class ScriptPluginTool implements Tool {
         TrustedExecutable spec = declaration.spec();
         if (trust != null && (spec == null || !trust.isTrusted(spec)))
             return ToolResult.errorWithoutSideEffects(declaration.toolName + " 的脚本（或脚本目录）在批准之后发生了变化"
-                    + "（或批准已被撤销），重新批准前不执行：/plugin approve " + declaration.ownerKey());
+                    + "（或批准已被撤销），重新批准前不执行：/plugin approve " + declaration.ownerKey()
+                    // 核对不了（脚本目录里有字节码缓存、符号链接或文件过多）时批准不了，得把原因说出来
+                    + (spec == null ? "\n无法核对的原因：" + declaration.unverifiableReason() + "\n处理之后再次调用即可；批准记录不用动" : ""));
         if (!permitted())
             return ToolResult.errorWithoutSideEffects(declaration.toolName + " 所属插件的权限声明在批准之后发生了变化"
                     + "（或批准已被撤销），重新批准前不执行：/plugin approve " + declaration.ownerKey());

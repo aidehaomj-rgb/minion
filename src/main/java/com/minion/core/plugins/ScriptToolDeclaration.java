@@ -127,6 +127,16 @@ public final class ScriptToolDeclaration {
                 Collections.singletonList(toolName), Collections.<String, String>emptyMap(), dir.toString(), files);
     }
 
+    /** {@link #spec()} 为 null 的原因（脚本目录里有符号链接、Python 字节码缓存，或文件过多）；能核对时返回 null */
+    public String unverifiableReason() {
+        try {
+            fingerprintFiles(dir, entry);
+            return null;
+        } catch (IOException reason) {
+            return reason.getMessage();
+        }
+    }
+
     /**
      * 解析并校验一条声明。任何不合规矩的地方都抛 IOException（消息里带「已跳过」），由装载方记为问题后跳过这一条。
      *
@@ -251,7 +261,7 @@ public final class ScriptToolDeclaration {
     /**
      * 内容进指纹的文件：入口脚本，加上脚本所在目录（含子目录）下的其余文件——入口 import 的公共模块改了内容，
      * 等于换了要执行的代码。入口就在包目录根上时只算它自己（包目录下还有技能、Hook 等别的东西）。
-     * 目录里出现符号链接、或文件多到数不过来，都不认这份声明。
+     * 目录里出现符号链接、Python 字节码缓存、或文件多到数不过来，都不认这份声明。
      */
     private static List<Path> fingerprintFiles(Path dir, Path entry) throws IOException {
         final List<Path> files = new ArrayList<Path>();
@@ -261,14 +271,19 @@ public final class ScriptToolDeclaration {
         Files.walkFileTree(parent, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) throws IOException {
                 if (Files.isSymbolicLink(d)) throw new IOException("脚本目录里有符号链接: " + d.getFileName());
+                // 字节码缓存不进指纹，Python 却拿它代替同名的 .py 执行（2026-12-09 审计 P0-2）。
+                // minion 起的 Python 不写字节码，它出现在这里就来源不明：每次调用都会重新枚举，出现即不可信
                 if ("__pycache__".equals(d.getFileName() == null ? "" : d.getFileName().toString()))
-                    return FileVisitResult.SKIP_SUBTREE;   // Python 首次 import 时会在这里生成 .pyc，不算脚本内容
+                    throw new IOException("脚本目录里有 Python 字节码缓存（" + dir.relativize(d).toString().replace('\\', '/')
+                            + "）：字节码不进指纹，却能盖过同名的 .py 被加载；删掉后再用");
                 return FileVisitResult.CONTINUE;
             }
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 if (Files.isSymbolicLink(file)) throw new IOException("脚本目录里有符号链接: " + file.getFileName());
                 String name = file.getFileName() == null ? "" : file.getFileName().toString();
-                if (name.endsWith(".pyc") || name.endsWith(".pyo")) return FileVisitResult.CONTINUE;
+                if (PluginPackageVerifier.isBytecodeCache(name, null) && !file.equals(entry))
+                    throw new IOException("脚本目录里有 Python 字节码缓存（" + name
+                            + "）：字节码不进指纹，却能盖过同名的 .py 被加载；删掉后再用");
                 if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && !file.equals(entry)) files.add(file);
                 return FileVisitResult.CONTINUE;
             }

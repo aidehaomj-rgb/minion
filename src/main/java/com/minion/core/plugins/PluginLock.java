@@ -126,20 +126,16 @@ final class PluginLock {
     }
 
     /**
-     * 包级摘要：包里每个文件（按相对路径排序；不含 Python 运行时生成的 __pycache__ 与 .pyc / .pyo）
-     * 的「相对路径 + 内容 SHA-256」逐条喂给 SHA-256。
+     * 包级摘要：包里每个文件（按相对路径排序）的「相对路径 + 内容 SHA-256」逐条喂给 SHA-256。
+     * Python 的字节码缓存也算包内容（2026-12-09 审计 P0-2）：以前跳过它，安装之后往包里放一个 .pyc 摘要不变——
+     * 而 Python 会拿它代替同名的 .py 执行。干净的包里本来就没有它，摘要口径对老锁文件没有影响
      */
     static String packageSha256(Path dir) throws IOException {
         final Path root = dir.toAbsolutePath().normalize();
         final List<String[]> files = new ArrayList<String[]>();
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
-            @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) {
-                return "__pycache__".equals(String.valueOf(d.getFileName()))
-                        ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
-            }
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                String name = file.getFileName().toString();
-                if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && !name.endsWith(".pyc") && !name.endsWith(".pyo"))
+                if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
                     files.add(new String[]{root.relativize(file).toString().replace('\\', '/'), fileSha256(file)});
                 return FileVisitResult.CONTINUE;
             }

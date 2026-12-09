@@ -199,6 +199,9 @@ public class BashTool implements Tool {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(workspace.cwd().toFile());
         pb.redirectErrorStream(true);
+        // 命令可能跑插件里的 Python 脚本（技能让模型执行自己的脚本）：Python 不写字节码缓存
+        // （2026-12-09 审计 P0-2，见 PythonRuntime.NO_BYTECODE_ENV——插件目录里出现 __pycache__ 整个插件就不装载了）
+        com.minion.core.tools.python.PythonRuntime.noBytecode(pb);
         long start = System.currentTimeMillis();
         final Process process = pb.start();
         ProcessCleanup.track(process); // 原生孙进程也纳入取消/超时清理；宿主禁止嵌套 Job 时沿用既有组杀。

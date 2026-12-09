@@ -163,12 +163,74 @@ public class ScriptPluginToolTest {
         assertTrue(tampered.output, tampered.output.contains("/plugin approve demo"));
         assertFalse("改过的脚本一个字节都不执行", Files.exists(marker));
 
-        // Python 首次 import 生成的 __pycache__ 不算脚本内容变化
-        write(pkg.resolve("scripts/__pycache__/common.cpython-37.pyc"), "x");
+        // 脚本目录里出现 Python 字节码缓存（2026-12-09 审计 P0-2）：它不进指纹，Python 却拿它代替同名的 .py 执行。
+        // 每次调用都重新枚举脚本目录，出现即不可信；原因要说出来，删掉之后旧批准继续有效
+        Path pycache = pkg.resolve("scripts/__pycache__");
+        write(pycache.resolve("common.cpython-37.pyc"), "x");
         write(pkg.resolve("scripts/echo.cmd"), v1);
+        ToolResult cached = tool.execute(args("x"));
+        assertFalse(cached.output, cached.ok);
+        assertTrue(cached.output, cached.output.contains("Python 字节码缓存"));
+        assertTrue(cached.noSideEffect);
+        deleteTree(pycache);
         ToolResult restored = tool.execute(args("x"));
         assertTrue(restored.output, restored.ok);
         assertTrue(Files.isRegularFile(marker));
+    }
+
+    private static void deleteTree(Path path) throws IOException {
+        if (!Files.exists(path)) return;
+        List<Path> paths = new ArrayList<Path>();
+        try (java.util.stream.Stream<Path> walk = Files.walk(path)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(paths::add);
+        }
+        for (Path p : paths) Files.delete(p);
+    }
+
+    /** 脚本目录里带着字节码缓存的声明，解析时就不认（消息里说明原因）；去掉之后认 */
+    @Test public void aDeclarationNextToBytecodeCacheIsSkipped() throws Exception {
+        Path pkg = pkg();
+        write(pkg.resolve("scripts/echo.cmd"), "@echo off\r\n");
+        write(pkg.resolve("tools/stamp.json"), "{\"name\":\"stamp\",\"description\":\"测试用的脚本工具\",\"runtime\":\"cmd\","
+                + "\"entry\":\"scripts/echo.cmd\",\"parameters\":" + PARAMETERS + "}");
+        write(pkg.resolve("scripts/__pycache__/common.cpython-37.pyc"), "x");
+        List<String> issues = new ArrayList<String>();
+        assertTrue(ScriptToolDeclaration.loadTools(pkg, ScriptToolDeclaration.KIND_PLUGIN, "demo", "user", issues).isEmpty());
+        assertEquals(1, issues.size());
+        assertTrue(issues.get(0), issues.get(0).contains("已跳过") && issues.get(0).contains("Python 字节码缓存（scripts/__pycache__）"));
+        deleteTree(pkg.resolve("scripts/__pycache__"));
+        write(pkg.resolve("scripts/common.pyc"), "x");                         // 散着的 .pyc 也一样
+        issues.clear();
+        assertTrue(ScriptToolDeclaration.loadTools(pkg, ScriptToolDeclaration.KIND_PLUGIN, "demo", "user", issues).isEmpty());
+        assertTrue(issues.get(0), issues.get(0).contains("Python 字节码缓存（common.pyc）"));
+        Files.delete(pkg.resolve("scripts/common.pyc"));
+        assertEquals(1, ScriptToolDeclaration.loadTools(pkg, ScriptToolDeclaration.KIND_PLUGIN, "demo", "user", issues).size());
+    }
+
+    /** 审计 P0-2：minion 起的 Python 不往脚本目录写字节码缓存。入口 import 了同目录的公共模块，
+     *  以前第一次运行就在 scripts/__pycache__ 下生成 .pyc；现在脚本目录里出现字节码缓存这份声明就不可信，
+     *  所以必须自己先不写 */
+    @Test public void pythonScriptDoesNotLeaveBytecodeCacheBehind() throws Exception {
+        Path exe = python();
+        Assume.assumeTrue("本机没有 Python，跳过", exe != null);
+        Path pkg = pkg();
+        write(pkg.resolve("scripts/common.py"), "# -*- coding: utf-8 -*-\nVALUE = u'common'\n");
+        write(pkg.resolve("scripts/echo_args.py"), PYTHON_SCRIPT
+                + "import common\nassert common.VALUE == 'common', 'sibling module'\n"
+                + "assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1', 'PYTHONDONTWRITEBYTECODE not passed'\n");
+        ScriptToolDeclaration d = declare(pkg, "doc_check", "python", "scripts/echo_args.py", ",\"readOnly\":true");
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar").toPath());
+        store.approve(d.spec());
+        String approved = d.spec().fingerprint();
+        ScriptPluginTool tool = tool(d, store, true);
+
+        ToolResult r = tool.execute(args("测试 文件"));
+        assertTrue(r.output, r.ok);
+        assertFalse("没有留下 __pycache__", Files.exists(pkg.resolve("scripts/__pycache__")));
+        assertNotNull("脚本目录还核对得了", d.spec());
+        assertEquals("旧批准继续有效", approved, d.spec().fingerprint());
+        assertTrue(store.isTrusted(d.spec()));
+        assertTrue("第二次调用照旧", tool.execute(args("再来 一次")).ok);
     }
 
     /** 没批准过：有信任库就绝不执行 */

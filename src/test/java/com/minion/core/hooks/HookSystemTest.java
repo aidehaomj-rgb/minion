@@ -64,6 +64,17 @@ public class HookSystemTest {
 
     // ==================== 批准与配置校验 ====================
 
+    /** 2026-12-09 审计 P0-2：hook 进程带 PYTHONDONTWRITEBYTECODE=1——插件 hook 在插件目录里跑 Python，
+     *  而插件目录里出现字节码缓存整个插件就不装载了，所以 minion 自己起的进程不能往里写 */
+    @Test public void hookProcessesTellPythonNotToWriteBytecode() throws Exception {
+        if (!System.getProperty("os.name", "").toLowerCase().contains("win")) return;
+        HookSystem hs = systemWith(config(HookSystem.PRE_TOOL_USE, "Bash",
+                "echo [%PYTHONDONTWRITEBYTECODE%]> \"%CD%\\env.txt\""));
+        approve(hs);
+        assertEquals(1, hs.run(HookSystem.PRE_TOOL_USE, "Bash", null).executed);
+        assertTrue(new String(Files.readAllBytes(root.resolve("env.txt")), StandardCharsets.UTF_8).contains("[1]"));
+    }
+
     @Test public void approvalEnablesAndChangeInvalidates() throws Exception {
         HookSystem hs = systemWith(config(HookSystem.PRE_TOOL_USE, "Bash", "exit /b 0"));
         assertFalse(hs.enabled());

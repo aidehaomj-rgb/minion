@@ -47,11 +47,16 @@ final class PluginPackageVerifier {
         }
         final Path normalizedRoot = root.toAbsolutePath().normalize();
         final Set<String> present = new TreeSet<String>();
+        final List<String> caches = new ArrayList<String>();
         try {
             Files.walkFileTree(normalizedRoot, new SimpleFileVisitor<Path>() {
                 @Override public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                     if (Files.isSymbolicLink(dir)) {
                         issues.add("不允许目录符号链接: " + normalizedRoot.relativize(dir));
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    if ("__pycache__".equals(String.valueOf(dir.getFileName()))) {
+                        caches.add(normalizedRoot.relativize(dir).toString().replace('\\', '/'));
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                     return FileVisitResult.CONTINUE;
@@ -62,6 +67,10 @@ final class PluginPackageVerifier {
                         return FileVisitResult.CONTINUE;
                     }
                     String relative = normalizedRoot.relativize(file).toString().replace('\\', '/');
+                    if (isBytecodeCache(file.getFileName().toString(), relative)) {
+                        caches.add(relative);
+                        return FileVisitResult.CONTINUE;
+                    }
                     if (!excludedFromCoverage(relative)) present.add(relative);
                     return FileVisitResult.CONTINUE;
                 }
@@ -72,6 +81,12 @@ final class PluginPackageVerifier {
             });
         } catch (Exception e) {
             issues.add("遍历插件包失败: " + e.getMessage());
+        }
+        if (!caches.isEmpty()) {
+            java.util.Collections.sort(caches);
+            issues.add("包里有 Python 字节码缓存（" + String.join("、", caches.subList(0, Math.min(caches.size(), 5)))
+                    + (caches.size() > 5 ? " 等 " + caches.size() + " 处" : "")
+                    + "）：字节码不进签名和清单校验，却能盖过同名的 .py 被加载；删掉后重新打包");
         }
         PluginSignature.Status signature = PluginSignature.verify(normalizedRoot, trustedKeysDir);
         if (signature.state == PluginSignature.Status.INVALID)
@@ -118,13 +133,25 @@ final class PluginPackageVerifier {
         return issues;
     }
 
-    /** 不进覆盖检查的文件：清单与签名自己（盖不住自己），以及 Python 首次 import 时生成的缓存 */
+    /** 不进覆盖检查的文件：清单与签名自己（盖不住自己） */
     private static boolean excludedFromCoverage(String relative) {
-        if (".minion-plugin/plugin.json".equals(relative) || ".minion-plugin/signature.sig".equals(relative)
-                || "signature.sig".equals(relative)) return true;
-        for (String segment : relative.split("/"))
-            if ("__pycache__".equals(segment)) return true;
-        return relative.endsWith(".pyc") || relative.endsWith(".pyo");
+        return ".minion-plugin/plugin.json".equals(relative) || ".minion-plugin/signature.sig".equals(relative)
+                || "signature.sig".equals(relative);
+    }
+
+    /**
+     * Python 的字节码缓存：__pycache__ 目录里的文件，或者散在目录里的 .pyc / .pyo（含没有同名源码的「无源码字节码」）。
+     * 2026-12-09 审计 P0-2：W8 时把它当「Python 首次 import 时生成的缓存」豁免掉——可不签名、不进清单、
+     * 不进指纹的文件，Python 照样拿它代替同名的 .py 执行，往包里塞一个 .pyc 就绕过了全部校验。
+     * 现在插件包、锁文件摘要、脚本工具的指纹里都不许有它；minion 自己起的 Python 也不写字节码
+     * （{@link com.minion.core.tools.python.PythonRuntime#NO_BYTECODE_ENV}），所以它不该出现。
+     *
+     * @param relativeWithSlashes 相对包目录的路径（正斜杠）；只按文件名判断时传 null
+     */
+    static boolean isBytecodeCache(String fileName, String relativeWithSlashes) {
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".pyc") || lower.endsWith(".pyo")) return true;
+        return relativeWithSlashes != null && relativeWithSlashes.indexOf("__pycache__/") >= 0;
     }
 
     static void requireValid(PluginManifest manifest, Path trustedKeysDir, boolean requireSignature) throws IOException {

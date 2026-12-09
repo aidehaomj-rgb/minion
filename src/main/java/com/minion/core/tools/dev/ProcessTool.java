@@ -198,6 +198,8 @@ public final class ProcessTool implements Tool {
             try {
                 ProcessBuilder pb=new ProcessBuilder(invocation).directory(cwd.toFile()).redirectErrorStream(true);
                 pb.environment().put("PYTHONIOENCODING","utf-8");
+                // 命令可能跑插件里的 Python 脚本：不写字节码缓存（2026-12-09 审计 P0-2，见 PythonRuntime.NO_BYTECODE_ENV）
+                pb.environment().put(com.minion.core.tools.python.PythonRuntime.NO_BYTECODE_ENV,"1");
                 // Final pre-submit check after the durable reservation; no implicit resubmission.
                 if(Thread.currentThread().isInterrupted()){jobs.cancel(handle.jobId,"interrupted before process launch");throw new InterruptedException("process start cancelled");}
                 if(!jobs.isCurrent(jobs.get(handle.jobId)))return ToolResult.errorWithoutSideEffects("任务版本已变化，登记已归档，进程未启动: "+handle.jobId);

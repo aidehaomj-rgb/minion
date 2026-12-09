@@ -280,10 +280,54 @@ public class PluginPlatformLifecycleTest {
         assertFalse(installer.health("demo").healthy());
         assertTrue(installer.health("demo").text(), installer.health("demo").text().contains("没有覆盖包里的这些文件: skills/snuck-in.md"));
         assertTrue(new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().skills.isEmpty());
-        // Python 首次 import 生成的缓存不算包内容
-        write(tampered.getParent().resolve("__pycache__/x.cpython-37.pyc"), new byte[]{1, 2, 3});
+        // Python 字节码缓存也算包内容（2026-12-09 审计 P0-2）：以前把它当「首次 import 生成的缓存」豁免，
+        // 可它不进签名和清单，Python 却拿它代替同名的 .py 执行
+        Path pycache = tampered.getParent().resolve("__pycache__");
+        write(pycache.resolve("x.cpython-37.pyc"), new byte[]{1, 2, 3});
         Files.delete(tampered.getParent().getParent().resolve("snuck-in.md"));
+        assertFalse(installer.health("demo").healthy());
+        assertTrue(installer.health("demo").text(),
+                installer.health("demo").text().contains("包里有 Python 字节码缓存（skills/x/__pycache__）"));
+        assertTrue("带字节码缓存的包不装载", new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().skills.isEmpty());
+        deleteTree(pycache);
         assertTrue(installer.health("demo").text(), installer.health("demo").healthy());
+    }
+
+    /** 审计 P0-2：包里带 Python 字节码缓存的，带不带 integrity 清单一律拒收——清单和签名盖不住的字节码却能盖过 .py 执行。
+     *  散在目录里的 .pyc / .pyo（没有同名源码的「无源码字节码」）同样拒收 */
+    @Test public void aPackageShippedWithPythonBytecodeIsRejected() throws Exception {
+        Path jar = dir("jar-bytecode");
+        PluginInstaller installer = installer(jar);
+        String[][] variants = {
+                {"scripts/tool.py", "scripts/__pycache__/tool.cpython-37.pyc"},
+                {"scripts/tool.py", "scripts/tool.pyc"},
+                {"scripts/tool.py", "scripts/tool.pyo"},
+                {"skills/__pycache__/x.cpython-37.pyc"}};
+        String[] reported = {"scripts/__pycache__", "scripts/tool.pyc", "scripts/tool.pyo", "skills/__pycache__"};
+        for (int i = 0; i < variants.length; i++) {
+            String name = "demo" + i;
+            Path plain = plugin(name, "1.0.0");
+            for (String file : variants[i]) write(plain.resolve(file), "x");
+            String refused = installer.installArchive(archiveOf(plain, name + "/").build(dir("packs").resolve("p" + i + ".zip")));
+            assertTrue(refused, refused.contains("包里有 Python 字节码缓存（" + reported[i] + "）"));
+            assertTrue(installer.installed().isEmpty());
+
+            // 带完整性清单的包（缓存也列进了清单）：同样拒收——以前缓存不进覆盖检查，清单对它视而不见
+            String declaredName = name + "d";
+            Path declared = plugin(declaredName, "1.0.0");
+            for (String file : variants[i]) write(declared.resolve(file), "x");
+            plugin(declaredName, "1.0.0", variants[i]);   // 重写 manifest：把这些文件列进 integrity
+            String refusedToo = installer.installArchive(archiveOf(declared, declaredName + "/").build(dir("packs").resolve("d" + i + ".zip")));
+            assertTrue(refusedToo, refusedToo.contains("包里有 Python 字节码缓存"));
+            assertTrue(installer.installed().isEmpty());
+
+            // 去掉缓存就能装
+            Path cache = plain.resolve(reported[i]);
+            if (Files.isDirectory(cache)) deleteTree(cache); else Files.delete(cache);
+            String ok = installer.installArchive(archiveOf(plain, name + "/").build(dir("packs").resolve("ok" + i + ".zip")));
+            assertTrue(ok, ok.startsWith("已安装 " + name + "@1.0.0"));
+            installer.uninstall(name);
+        }
     }
 
     @Test public void rsaSignatureVerifiesAndTamperingIsRejected() throws Exception {
@@ -616,10 +660,19 @@ public class PluginPlatformLifecycleTest {
                 installer.health("plain").text().contains("包内容与 plugins-lock.json 记录的摘要不一致"));
         assertTrue("改过的包不装载", new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().commands.isEmpty());
 
-        // Python 首次 import 生成的缓存不算包内容
+        // Python 字节码缓存也算包内容（2026-12-09 审计 P0-2）：以前跳过它，安装之后往包里放一个 .pyc 摘要不变，
+        // 而 Python 会拿它代替同名的 .py 执行
         write(cache.resolve("commands/run.md"), original);
+        assertTrue(installer.health("plain").text(), installer.health("plain").healthy());
         write(cache.resolve("skills/__pycache__/x.cpython-37.pyc"), new byte[]{1});
         write(cache.resolve("skills/x.pyc"), new byte[]{1});
+        assertFalse(installer.health("plain").healthy());
+        assertTrue(installer.health("plain").text(),
+                installer.health("plain").text().contains("包内容与 plugins-lock.json 记录的摘要不一致"));
+        assertTrue(installer.health("plain").text(), installer.health("plain").text().contains("包里有 Python 字节码缓存"));
+        assertTrue("带字节码缓存的包不装载", new PluginLoader(installer, ProjectTrustStore.load(jar)).loadEnabled().commands.isEmpty());
+        deleteTree(cache.resolve("skills/__pycache__"));
+        Files.delete(cache.resolve("skills/x.pyc"));
         assertTrue(installer.health("plain").text(), installer.health("plain").healthy());
     }
 

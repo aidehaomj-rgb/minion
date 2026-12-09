@@ -66,6 +66,29 @@ public class BashBackgroundToolsTest {
         process.shutdown();
     }
 
+    /** 2026-12-09 审计 P0-2：Bash / 后台进程（ProcessTool）起的命令带 PYTHONDONTWRITEBYTECODE=1——
+     *  命令可能跑插件里的 Python 脚本，而插件目录里出现字节码缓存整个插件就不装载了。前台、后台两条路都查 */
+    @Test public void processesStartedByTheAgentTellPythonNotToWriteBytecode() throws Exception {
+        Workspace workspace = ws();
+        BashTool bash = new BashTool(workspace, null, null);
+        ToolResult foreground = bash.execute(args("{\"command\":\"echo fg-[$PYTHONDONTWRITEBYTECODE]\"}"));
+        assertTrue(foreground.output, foreground.ok);
+        assertTrue(foreground.output, foreground.output.contains("fg-[1]"));
+
+        com.minion.core.tools.dev.ProcessTool process = new com.minion.core.tools.dev.ProcessTool(workspace);
+        bash.setBackgroundRunner(process);
+        // ProcessTool 在 Windows 上经 cmd /c 起命令：变量写法按 cmd 的来
+        boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
+        String variable = windows ? "%PYTHONDONTWRITEBYTECODE%" : "$PYTHONDONTWRITEBYTECODE";
+        ToolResult started = bash.execute(args(
+                "{\"command\":\"echo bg-[" + variable + "]\",\"run_in_background\":true,\"description\":\"测试后台\"}"));
+        assertTrue(started.output, started.ok);
+        String jobId = extractJobId(started.output);
+        ToolResult drained = new TaskOutputTool(process).execute(args("{\"task_id\":\"" + jobId + "\",\"block\":true,\"timeout\":15000}"));
+        assertTrue(drained.output, drained.output.contains("bg-[1]"));
+        process.shutdown();
+    }
+
     private static String extractJobId(String text) {
         int at = text.indexOf("已启动后台进程 ") + "已启动后台进程 ".length();
         int end = text.indexOf('\n', at);

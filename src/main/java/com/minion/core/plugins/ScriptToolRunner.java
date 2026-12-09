@@ -126,7 +126,9 @@ public final class ScriptToolRunner {
         if ("python".equals(d.runtime)) {
             Path exe = python == null ? null : python.resolve();
             if (exe == null) throw new IOException(PythonRuntime.notFoundMessage());
-            pb = new ProcessBuilder(exe.toString(), "-X", "utf8", "-u", entry, input);
+            // -B：不写字节码缓存。脚本目录里出现 __pycache__ / .pyc 这份声明就不可信了（PluginPackageVerifier 那一套口径），
+            // 自己起进程时就不能往里写（2026-12-09 审计 P0-2）
+            pb = new ProcessBuilder(exe.toString(), "-B", "-X", "utf8", "-u", entry, input);
             PythonRuntime.prepareEnvironment(pb, exe);
         } else if ("bash".equals(d.runtime)) {
             String bashExe = bash == null ? null : bash.get();
