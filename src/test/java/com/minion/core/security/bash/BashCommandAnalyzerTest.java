@@ -151,18 +151,19 @@ public class BashCommandAnalyzerTest {
         assertRefused("awk '{print $1 | \"sort\"}' file", "管道");
         assertRefused("awk '{print $1 |& \"cat\"}' file", "管道");
         assertRefused("awk '\"cmd\" | getline' file", "getline");
-        assertRefused("awk 'BEGIN{while((getline line < \"/etc/passwd\")>0)print}' file", "getline");
+        assertRefused("awk 'BEGIN{while((getline line < \"hosts\")>0)print}' file", "getline");
+        assertRefused("awk 'BEGIN{while((getline line < \"/etc/passwd\")>0)print}' file", "斜杠");   // 字符串里的斜杠同样按不认识处理
         assertRefused("awk 'BEGIN{system(\"ls\")}' file", "system");
         assertRefused("awk \"BEGIN{system(\\\"ls\\\")}\" file", "system");           // 双引号包着、里面转义了引号
         assertRefused("awk 'BEGIN{ @include \"lib.awk\" }' file", "@");
         assertRefused("awk 'BEGIN{f=\"system\"; @f(\"ls\")}' file", "@");            // gawk 间接调用
-        // 换行不结束 print 语句：下面两条在 awk 里都是往文件里写
+        // 换行不结束 print 语句：下面三条在 awk 里都是往文件里写
         assertRefused("awk '{print \"a\" ||\n \"b\" > \"out\"}' file", "重定向");
         assertRefused("awk '{printf \"%s\",\n $1 > \"out\"}' file", "重定向");
         assertRefused("awk '{print (\n a ) > \"out\"}' file", "重定向");
-        // 正则字面量能藏住分号：分不清就拦
-        assertRefused("awk '{print $1 == /a;b/ > \"out\"}' file", "静态判断不了");
-        assertRefused("awk '{print /a>b/}' file", "静态判断不了");
+        // 正则字面量能藏住分号、# 和引号：带斜杠的程序只有「全是正则字面量」那一种认，其余都拦（BashGitAwkBypassTest）
+        assertRefused("awk '{print $1 == /a;b/ > \"out\"}' file", "斜杠");
+        assertRefused("awk '{print /a>b/}' file", "斜杠");
     }
 
     @Test public void aHarmlessProgramInBracesIsStillNotReadOnlyBecauseBracesAreOutOfScope() {

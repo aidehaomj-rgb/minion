@@ -289,8 +289,8 @@ public final class BashCommandAnalyzer {
                 int at = GitDiffValidator.subcommandStart(tokens);
                 if (at >= tokens.size()) return null;
                 verb = tokens.get(at).toLowerCase(Locale.ROOT);
-                // git remote / git remote -v 只是查看
-                if (verb.equals("remote") && (tokens.size() == at + 1 || tokens.get(at + 1).equals("-v"))) return null;
+                // git remote / git remote -v 只是查看（-v 后面还跟了别的词就不是，与 GitDiffValidator 同口径）
+                if (verb.equals("remote") && GitDiffValidator.listsRemotes(tokens.subList(at + 1, tokens.size()))) return null;
                 return verbs.contains(verb) ? new Finding("git 联网子命令: " + verb) : null;
             }
             if (word.startsWith("python") && verb.equals("-m")) {
@@ -330,6 +330,7 @@ public final class BashCommandAnalyzer {
                 "--numstat", "--raw", "--cached", "--staged", "HEAD", "--summary", "--check",
                 "--color", "--no-color", "-U0", "-U1", "-U3", "--word-diff", "--ignore-all-space",
                 "-w", "--ignore-space-change", "-b", "--exit-code", "--quiet", "--merge-base",
+                "--no-ext-diff", "--no-textconv",   // 反向开关：明确关掉外部 diff / 文本转换
                 "--"));   // -- 之后是路径（git diff -- a.txt）：只是路径分隔符，以前被当成未知 flag 拦下来
 
         /** 定位子命令时跳过的全局选项：不带值，也不改程序查找路径 */
@@ -364,22 +365,94 @@ public final class BashCommandAnalyzer {
             if (at >= tokens.size()) return true;                                       // 只有全局选项
             String subCmd = tokens.get(at);
             if (!SAFE_SUB.contains(subCmd)) return false;                               // push/reset/commit... 非只读
-            if (subCmd.equals("remote") && tokens.size() >= at + 2 && !tokens.get(at + 1).equals("-v")) return false;
-            // branch / tag：带任何非开关参数就是新建、改名或删除（git branch foo、git tag v1），只有纯列出才算只读
-            if ((subCmd.equals("branch") || subCmd.equals("tag")) && tokens.size() >= at + 2)
-                for (int i = at + 1; i < tokens.size(); i++) if (!tokens.get(i).startsWith("-")) return false;
-            if (subCmd.equals("stash") && tokens.size() >= at + 2 && !tokens.get(at + 1).equals("list")) return false;
-            // diff 段 safeFlags 校验
-            boolean isDiff = false;
-            for (String t : tokens) {
+            List<String> rest = tokens.subList(at + 1, tokens.size());
+            if (subCmd.equals("remote")) return listsRemotes(rest);
+            if (subCmd.equals("branch") || subCmd.equals("tag")) return listsRefs(rest, subCmd.equals("branch"));
+            if (subCmd.equals("stash")) return rest.size() == 1 && rest.get(0).equals("list");
+            // diff 段 safeFlags 校验；log / show / diff / blame 另外不许起外部程序、不许写输出文件
+            boolean isDiff = subCmd.equals("diff");
+            for (String t : rest) {
                 if (t.equals("diff")) { isDiff = true; continue; }
+                if (DIFF_LIKE.contains(subCmd) && externalOrWriting(t)) return false;
                 if (!isDiff) continue;
-                if (t.startsWith("--output=") || t.equals("-o") || t.equals("--output")) return false;
                 if (t.startsWith("-") && !SAFE_DIFF_FLAGS.contains(t) && !t.matches("[0-9a-fA-F]{7,40}")
                         && !t.startsWith("--diff-filter=") && !t.startsWith("--src-prefix")
                         && !t.startsWith("--dst-prefix")) return false;
             }
             return true;
+        }
+
+        /** 会起外部程序、会写输出文件的 diff 族开关 */
+        private static final String[] EXTERNAL_OR_WRITING = {"--ext-diff", "--textconv", "--output", "--show-signature"};
+        /** 与上面几个同前缀、但是独立的开关：--text 是「二进制文件当文本」，不是 --textconv 的缩写 */
+        private static final Set<String> SAFE_EXACT = new HashSet<String>(Arrays.asList(
+                "--text", "--show-notes", "--show-pulls", "--show-linear-break",
+                "--output-indicator-new", "--output-indicator-old", "--output-indicator-context"));
+
+        /** git remote / git remote -v 只是查看。后面跟了别的任何词都不是：
+         *  {@code git remote -v set-url origin <url>}（2026-12-09 审计实测：真会改写 .git/config）、-v add / remove / update，
+         *  git remote show 还会去联网问远端。以前只看 -v 后面那一个词 */
+        static boolean listsRemotes(List<String> rest) {
+            for (String t : rest) if (!t.equals("-v") && !t.equals("--verbose")) return false;
+            return true;
+        }
+
+        /** branch 的只读开关：列出、过滤、排版。--column / --color / --abbrev 的值是可选的、只能用 = 连接：
+         *  不带 = 时 git 不拿下一个词当值，那个词是分支名（实测 git branch --color always 建出了分支 always） */
+        private static final Set<String> BRANCH_FLAGS = new HashSet<String>(Arrays.asList(
+                "-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "-q", "--quiet",
+                "--show-current", "--omit-empty", "-i", "--ignore-case", "--no-color", "--no-column",
+                "--abbrev", "--no-abbrev", "--column", "--color"));
+        /** 值放在下一个参数里的 branch 开关：提交号、排序键、格式。
+         *  --contains / --merged 这几个本身就强制进入列出模式，下一个词算不算它们的值都只是列出 */
+        private static final Set<String> BRANCH_VALUED = new HashSet<String>(Arrays.asList(
+                "--format", "--sort", "--points-at", "--contains", "--no-contains", "--merged", "--no-merged"));
+        /** tag 的只读开关。-n / -n&lt;num&gt;（--num）是列出时顺带显示注解；--column / --color 同 branch */
+        private static final Set<String> TAG_FLAGS = new HashSet<String>(Arrays.asList(
+                "-l", "--list", "--no-color", "--no-column", "--omit-empty", "-i", "--ignore-case", "--column", "--color"));
+        private static final Set<String> TAG_VALUED = new HashSet<String>(Arrays.asList(
+                "--points-at", "--contains", "--no-contains", "--merged", "--no-merged", "--sort", "--format"));
+
+        /** branch / tag 只有「列出」才算只读，按明确的白名单判。以前是「非开关参数才算写」：
+         *  git branch --set-upstream-to=… / --unset-upstream / --edit-description、git tag -v（验签会起 gpg）、
+         *  -d / -D / -m / -f 全是开关，以前一路放行（审计实测 --set-upstream-to 真会写 .git/config）。
+         *  非开关的词只在 --list 之后才是匹配模式（git branch --list 'feat/*'）；不带 --list 时是分支名——
+         *  git branch foo 是新建（实测 git branch 'feat/nope' 不报错，建了个分支） */
+        static boolean listsRefs(List<String> rest, boolean branch) {
+            Set<String> flags = branch ? BRANCH_FLAGS : TAG_FLAGS;
+            Set<String> valued = branch ? BRANCH_VALUED : TAG_VALUED;
+            boolean listing = false, expectingValue = false, endOfOptions = false;
+            for (String t : rest) {
+                if (expectingValue) { expectingValue = false; continue; }     // 上一个开关的值：提交号、排序键、格式
+                if (endOfOptions) { if (!listing) return false; continue; }   // -- 之后：--list 时是匹配模式，否则是分支名 / 标签名
+                if (t.equals("--")) { endOfOptions = true; continue; }
+                if (t.startsWith("-")) {
+                    boolean attached = t.indexOf('=') >= 0;
+                    String name = optionName(t);
+                    if (valued.contains(name)) { if (!attached) expectingValue = true; continue; }
+                    if (!branch && (t.matches("-n[0-9]*") || t.matches("--num(=[0-9]+)?"))) continue;
+                    if (!flags.contains(name)) return false;
+                    if (t.equals("-l") || t.equals("--list")) listing = true;
+                    continue;
+                }
+                if (!listing) return false;
+            }
+            return true;
+        }
+
+        /** log / show / diff / blame：按 diff 机制走、可能带外部程序开关的几条 */
+        private static final Set<String> DIFF_LIKE = new HashSet<String>(Arrays.asList("log", "show", "diff", "blame"));
+
+        /** 让 git 去跑仓库配置里的程序（外部 diff、文本转换、验签的 gpg），或者把输出写进文件的开关。
+         *  长选项可以缩写，所以按前缀比：--ext、--textc、--out 都算。--no-ext-diff 这类反向开关不受影响 */
+        static boolean externalOrWriting(String token) {
+            if (token.startsWith("--")) {
+                String name = optionName(token);
+                if (name.length() <= 2 || SAFE_EXACT.contains(name)) return false;   // "--" 是选项结束符，不是任何选项的缩写
+                for (String bad : EXTERNAL_OR_WRITING) if (bad.startsWith(name)) return true;
+                return false;
+            }
+            return token.startsWith("-o");     // -o file
         }
     }
 
@@ -421,27 +494,44 @@ public final class BashCommandAnalyzer {
                     if (!programSeen) { program.append(arg).append('\n'); programSeen = true; }   // 第一个操作数是程序，其余是数据文件
                     continue;
                 }
-                int equals = arg.indexOf('=');
-                // 短选项的值只能紧贴（-F:、-vx=1）；长选项可以用 = 连接（--field-separator=:），也可以放在下一个参数里
-                boolean attached = arg.startsWith("--") ? equals >= 0 : arg.length() > 2;
-                String name = arg.startsWith("--") ? (equals >= 0 ? arg.substring(0, equals) : arg)
-                        : arg.substring(0, Math.min(2, arg.length()));
-                if (FILE_OPTIONS.contains(name)) return "awk 程序来自文件（" + name + "）：程序内容没经过检查，不能当只读命令";
-                if (VALUE_OPTIONS.contains(name)) { if (!attached) i++; continue; }
-                if (!FLAG_OPTIONS.contains(name)) return "awk 带了不在只读白名单里的选项: " + name;
-                if (name.equals("--")) endOfOptions = true;
+                if (arg.startsWith("--")) {
+                    // 长选项可以用 = 连接（--field-separator=:），也可以放在下一个参数里（--field-separator :）
+                    String name = optionName(arg);
+                    if (FILE_OPTIONS.contains(name)) return "awk 程序来自文件（" + name + "）：程序内容没经过检查，不能当只读命令";
+                    if (VALUE_OPTIONS.contains(name)) { if (name.length() == arg.length()) i++; continue; }
+                    if (!FLAG_OPTIONS.contains(name)) return "awk 带了不在只读白名单里的选项: " + name;
+                    if (name.equals("--")) endOfOptions = true;
+                    continue;
+                }
+                if (arg.equals("-")) return "awk 带了不在只读白名单里的选项: -";
+                // 短选项一个字母一个字母地拆：-bf 是 -b 加 -f。以前只看前两个字符，-bf evil.awk 被当成 -b 放行，
+                // 程序其实来自文件（2026-12-09 审计实测）。带值的短选项（-F、-v）后面紧贴的是它的值，或是下一个参数
+                for (int k = 1; k < arg.length(); k++) {
+                    String name = "-" + arg.charAt(k);
+                    if (FILE_OPTIONS.contains(name)) return "awk 程序来自文件（" + name + "）：程序内容没经过检查，不能当只读命令";
+                    if (VALUE_OPTIONS.contains(name)) { if (k == arg.length() - 1) i++; break; }
+                    if (!FLAG_OPTIONS.contains(name)) return "awk 带了不在只读白名单里的选项: " + name;
+                }
             }
             return failureInProgram(program.toString());
         }
 
         /** 程序正文里的问题。先去掉注释和字符串字面量（字符串里的 > 不算，注释里的 system 也不算），再按语句看。
          *  往文件里写、接管道只可能出现在 print / printf 语句里，所以只盯它：从 print / printf 起到 ; 或 } 为止，
-         *  里面出现 >、| 或 / 就拦（/ 可能是正则字面量，里面能藏 ; 把语句截断——静态分不清就按不行处理）。
+         *  里面出现 > 或 | 就拦。
          *  换行不结束 print 语句：`print "a" ||` 换行 `"b" > "out"` 在 awk 里是同一条语句。
-         *  print 语句之外的 > 是比较运算（`NR > 1`、`$3 > 100`），|| 是逻辑或，照常放行。 */
+         *  print 语句之外的 > 是比较运算（`NR > 1`、`$3 > 100`），|| 是逻辑或，照常放行。
+         *
+         *  <p>带斜杠的程序只认一种：整段只由正则字面量、!、()、&&、|| 组成（见 {@link #isRegexOnly}）。
+         *  其余一律不认——正则字面量里的 # 和引号会让上面的注释 / 字符串状态机读错位：
+         *  {@code awk '/#/ || system("calc")' f} 里 # 后面全被当成注释，{@code /a"b/ && system("calc") || /"x/} 里
+         *  引号配错了对，system 都没被看到（2026-12-09 审计实测，零确认执行）。斜杠到底是正则还是除法，静态分不清就不猜。 */
         private static String failureInProgram(String program) {
+            if (program.indexOf('/') >= 0)
+                return isRegexOnly(program) ? null
+                        : "awk 程序里有斜杠：分不清是正则字面量还是除法，正则里的 # 和引号会骗过静态检查";
             StringBuilder code = new StringBuilder();
-            boolean inString = false;
+            boolean inString = false, escapedInCode = false;
             for (int i = 0; i < program.length(); i++) {
                 char c = program.charAt(i);
                 if (inString) {
@@ -451,13 +541,15 @@ public final class BashCommandAnalyzer {
                 }
                 if (c == '"') { inString = true; code.append(' '); continue; }
                 if (c == '#') { while (i + 1 < program.length() && program.charAt(i + 1) != '\n') i++; continue; }
-                if (c == '\\' && i + 1 < program.length()) { i++; continue; }
+                if (c == '\\' && i + 1 < program.length()) { escapedInCode = true; i++; continue; }
                 code.append(c);
             }
             if (inString) return "awk 程序里的引号没有配对";
+            // 代码里（字符串、注释之外）的反斜杠：awk 源码里它只能是续行或者非法转义，不在只读范围
+            if (escapedInCode) return "awk 程序代码里有反斜杠：分不清是续行还是别的，不在只读范围";
             String text = code.toString();
             if (EXECUTION.matcher(text).find()) return "awk 程序里执行命令或读管道（system / getline）";
-            // gawk 的 @ 只用于 @include / @load / @/正则/ 和间接调用函数（@f(…) 能绕着弯调 system）
+            // gawk 的 @ 只用于 @include / @load 和间接调用函数（@f(…) 能绕着弯调 system）
             if (text.indexOf('@') >= 0) return "awk 程序里用了 @：引用别的程序文件或间接调用函数";
             boolean inPrint = false;
             for (int i = 0; i < text.length(); i++) {
@@ -468,10 +560,39 @@ public final class BashCommandAnalyzer {
                 }
                 if (c == ';' || c == '}') { inPrint = false; continue; }
                 if (c == '>') { if (inPrint) return "awk 程序往文件里写（print / printf 的 > 重定向）"; continue; }
-                if (c == '/') { if (inPrint) return "awk 的 print 语句里有除法或正则字面量，静态判断不了"; continue; }
                 if (c == '|') { if (charAt(text, i + 1) == '|') { i++; continue; } return "awk 程序用了管道（|）"; }
             }
             return null;
+        }
+
+        /** 整段程序只由正则字面量、!、()、&&、|| 组成（awk '/a/'、awk '/a/ && !/b/'）时它只能是在做匹配。
+         *  里面没有名字、数字、字符串、注释，斜杠不可能是除号（除号两边得有操作数）；每个正则到下一个斜杠为止，
+         *  和 awk 自己的读法一致，所以 / 和 / 之间的 # 和引号骗不了谁。正则里不认转义（\/）、不认换行；
+         *  操作数后面的斜杠是除号，不算正则。 */
+        private static boolean isRegexOnly(String program) {
+            boolean expectOperand = true;   // 该来操作数了：开头、!、(、&&、|| 之后
+            int i = 0, n = program.length();
+            while (i < n) {
+                char c = program.charAt(i);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { i++; continue; }
+                if (c == '/') {
+                    if (!expectOperand) return false;
+                    int end = program.indexOf('/', i + 1);
+                    if (end < 0) return false;
+                    for (int k = i + 1; k < end; k++)
+                        if (program.charAt(k) == '\\' || program.charAt(k) == '\n' || program.charAt(k) == '\r') return false;
+                    i = end + 1; expectOperand = false; continue;
+                }
+                if (c == '!') { if (!expectOperand) return false; i++; continue; }
+                if (c == '(') { if (!expectOperand) return false; i++; continue; }
+                if (c == ')') { if (expectOperand) return false; i++; continue; }
+                if ((c == '&' || c == '|') && i + 1 < n && program.charAt(i + 1) == c) {
+                    if (expectOperand) return false;
+                    i += 2; expectOperand = true; continue;
+                }
+                return false;   // 名字、数字、引号、注释符、其它任何符号
+            }
+            return !expectOperand;
         }
 
         private static char charAt(String text, int index) { return index >= 0 && index < text.length() ? text.charAt(index) : ' '; }
