@@ -835,6 +835,15 @@ public class AgentLoop {
 
     public void shutdown() { sessionLifecycle.shutdown(); }
 
+    /** 会话删除时停用时间轴记录器（2026-12-10 审计 P1 #37）：循环停下以后还会有晚到的回调，不停用的话刚删掉的文件会被写回来。
+     *  没挂记录器（开关关着 / 打不开文件）时什么都不做。 */
+    public void retireTrace() {
+        if (ui instanceof AgentUiTee) {
+            AgentUi second = ((AgentUiTee) ui).second();
+            if (second instanceof TraceRecorder) ((TraceRecorder) second).retire();
+        }
+    }
+
     public void awaitToolsTerminated(long timeoutMs) { sessionLifecycle.awaitToolsTerminated(timeoutMs); }
 
     public void compactNow() { compaction.compactNow(); }

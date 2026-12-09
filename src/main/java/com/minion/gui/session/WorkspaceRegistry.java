@@ -280,7 +280,7 @@ final class WorkspaceRegistry {
             manager.notifySessionDeleted(h);
             if (h.running) { h.loop.interrupt(); hasRunning = true; } // 终止运行中循环（stop 语义）
             SessionManager.shutdownSessionTools(h);
-            if (h.isLoaded()) h.loop.shutdown();
+            if (h.isLoaded()) { SessionManager.retireTrace(h); h.loop.shutdown(); }   // 先停时间轴再停循环：晚到的回调不能把文件写回来（P1 #37）
             h.pool.shutdownNow();
             h.closeAll(); // 工作空间删除即释放其全部会话的 LLM 客户端（当前 + 待回收）
             h.controller.eventList().setActive(false, null); // 移除被删会话的 active 残留
@@ -318,6 +318,10 @@ final class WorkspaceRegistry {
             manager.notifyError("工作空间删除失败：workspace.json 无法写入，会话目录未删除；请检查安装目录权限");
             return;
         }
+        // 这个空间里会话的时间轴跟着会话一起删：文件在项目的 .minion/traces 里，不在会话目录里，remove 删不到它
+        // （2026-12-10 审计 P1 #37）。记录器在上面已经停用，不会再有晚到的回调把文件写回来
+        Path workDir = Paths.get(ctx.workspace.workDir());
+        for (SessionHandle h : ctx.sessions) com.minion.core.agent.SessionTrace.delete(workDir, h.id);
         if (manager.currentWorkspaceName.equals(name)) {
             manager.currentWorkspaceName = manager.workspacesForCollaborator().currentName(); // remove 已回落 currentName
             manager.currentSession = null;

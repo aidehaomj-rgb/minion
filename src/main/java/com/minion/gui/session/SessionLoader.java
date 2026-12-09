@@ -331,7 +331,7 @@ final class SessionLoader {
             long started = System.nanoTime();
             try {
                 loadSession(ctx, h);
-                if(h.deleted){SessionManager.shutdownSessionTools(h);if(h.loop!=null)h.loop.shutdown();h.closeAll();return false;}
+                if(h.deleted){SessionManager.shutdownSessionTools(h);SessionManager.retireTrace(h);if(h.loop!=null)h.loop.shutdown();h.closeAll();return false;}
                 DiagnosticLog.info("session-load", "id=" + h.id + " ms=" + (System.nanoTime() - started) / 1000000);
                 return true;
             } catch (Exception e) { if(reportError)manager.notifyError("加载会话失败: " + e.getMessage()); return false; }

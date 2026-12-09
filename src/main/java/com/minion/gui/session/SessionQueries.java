@@ -209,7 +209,7 @@ final class SessionQueries {
         if (ctx == null) return;
         if (h.running) manager.stop(h);
         SessionManager.shutdownSessionTools(h);
-        if (h.isLoaded()) h.loop.shutdown();
+        if (h.isLoaded()) { SessionManager.retireTrace(h); h.loop.shutdown(); }   // 先停时间轴再停循环：晚到的回调不能把刚删的文件写回来（P1 #37）
         h.pool.shutdownNow();
         h.closeAll(); // 会话删除即释放其 LLM 客户端（当前 + 待回收，okhttp 资源）
         ctx.sessions.remove(h);

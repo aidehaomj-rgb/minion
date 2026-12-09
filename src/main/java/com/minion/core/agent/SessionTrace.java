@@ -1,8 +1,10 @@
 package com.minion.core.agent;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.minion.core.diagnostics.SecretRedactor;
 
 import java.io.IOException;
@@ -100,8 +102,11 @@ public final class SessionTrace {
 
         Path file() { return file; }
 
-        /** 记录器是不是已经停写（目录只读 / 超限）。界面据此说明「这个会话没有时间轴」 */
+        /** 记录器是不是已经停写（目录只读 / 超限 / 会话已删除）。界面据此说明「这个会话没有时间轴」 */
         public synchronized boolean disabled() { return disabled; }
+
+        /** 会话删除时停用：之后再来什么回调都不写，也不另起任务——否则刚删掉的文件会被晚到的回调写回来一份没人认领的 */
+        public synchronized void retire() { disabled = true; runOpen = false; }
 
         /** 新任务开始；已有任务在进行就并进当前任务（运行中再次出现的用户输入属于同一次执行） */
         public synchronized void startRun(String origin) {
@@ -211,6 +216,7 @@ public final class SessionTrace {
         if (json == null || json.trim().isEmpty()) return "";
         try {
             JsonElement parsed = new JsonParser().parse(json);
+            if (parsed.isJsonPrimitive() && parsed.getAsJsonPrimitive().isString()) return text(json);   // 整个参数就是一个字符串：没有键名可看，当普通文本脱敏
             scrub(tool, parsed);
             return clip(parsed.toString(), MAX_TEXT_CHARS);
         } catch (RuntimeException notJson) {
@@ -236,7 +242,15 @@ public final class SessionTrace {
                 }
             }
         } else if (node.isJsonArray()) {
-            for (JsonElement item : node.getAsJsonArray()) scrub(tool, item);
+            // 数组里直接放的字符串也要脱敏（{"commands":["curl -H 'Authorization: Bearer …'"]}）——
+            // 以前只往里递归，这种元素原样落盘（2026-12-10 审计 P1 #35）
+            JsonArray array = node.getAsJsonArray();
+            for (int i = 0; i < array.size(); i++) {
+                JsonElement item = array.get(i);
+                if (item.isJsonPrimitive() && item.getAsJsonPrimitive().isString())
+                    array.set(i, new JsonPrimitive(SecretRedactor.redact(item.getAsString())));
+                else scrub(tool, item);
+            }
         }
     }
 

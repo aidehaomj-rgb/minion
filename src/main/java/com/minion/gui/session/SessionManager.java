@@ -1154,6 +1154,10 @@ public class SessionManager {
         if (tool instanceof ProcessTool) ((ProcessTool) tool).shutdown();
     }
 
+    /** 会话要删了：时间轴记录器先停用（2026-12-10 审计 P1 #37）。循环停下以后还会有晚到的回调（收尾的统计行、
+     *  请求失败的通知），不停用的话刚删掉的 .jsonl 会被写回来一份没人认领的。没装载的会话没有记录器，什么都不做 */
+    static void retireTrace(SessionHandle h) { if (h.isLoaded()) h.loop.retireTrace(); }
+
     // ==================== W17 拆分：给协作者用的入口 ====================
     /** 下面每个方法 / 字段的声明被测试钉住（按源码核对，或测试子类里有同名变量），不能放宽可见性；协作者经这些包内可见的入口进入，行为与原来相同 */
     /** W17 拆分：workspaces 字段保持 private（测试子类里有同名变量），协作者经此读取 */

@@ -39,8 +39,12 @@ public final class TraceRecorder implements AgentUi {
         return new TraceRecorder(SessionTrace.Writer.open(java.nio.file.Paths.get(workspace.workDir()), sessionId, model));
     }
 
-    /** 已经停写（只读目录 / 超过上限） */
+    /** 已经停写（只读目录 / 超过上限 / 会话已删除） */
     public boolean disabled() { return trace.disabled(); }
+
+    /** 会话删除时停用（2026-12-10 审计 P1 #37）：循环停下以后还会有晚到的回调（收尾的统计行、请求失败的通知），
+     *  不停用的话刚删掉的时间轴文件会被写回来 */
+    public void retire() { trace.retire(); }
 
     private static void safely(Runnable effect) {
         try { effect.run(); } catch (RuntimeException ignored) { }

@@ -284,6 +284,24 @@ public class SessionTraceTest {
         assertEquals("⏱ 3.0s", timeline.last().stats);
     }
 
+    /** 2026-12-10 审计 P1 #37：停用以后的写入器什么都不写，连「另起一段任务」也不写 */
+    @Test public void aRetiredWriterWritesNothingAndNeverStartsAnotherTask() throws Exception {
+        SessionTrace.Writer writer = SessionTrace.Writer.open(work, "s-retire", null);
+        writer.emit("user", SessionTrace.obj("text", "开始"));
+        Path file = SessionTrace.file(work, "s-retire");
+        int before = read(file).size();
+        writer.retire();
+        writer.duringRun("notice", SessionTrace.obj("text", "晚到的通知"));
+        writer.emit("notice", SessionTrace.obj("text", "晚到的通知"));
+        writer.startRun("user");
+        writer.endRun("⏱ 1.0s");
+        assertTrue(writer.disabled());
+        assertEquals("停用以后一条也不写", before, read(file).size());
+        SessionTrace.delete(work, "s-retire");
+        writer.emit("notice", SessionTrace.obj("text", "删了以后才到"));
+        assertFalse("删掉的文件不会回来", Files.exists(file));
+    }
+
     @Test public void theSwitchShipsOnInBothPropertyFilesAndIsListedInTheFlagCatalog() throws Exception {
         for (String file : new String[]{"src/resource/config.properties", "src/resource/replica-offline.properties"}) {
             java.util.Properties props = new java.util.Properties();
@@ -369,6 +387,30 @@ public class SessionTraceTest {
         TraceTimeline.Run run = TraceTimeline.load(work, "s-clip").last();
         assertEquals(SessionTrace.MAX_TEXT_CHARS + 1, run.prompt.length());
         assertEquals(SessionTrace.MAX_PREVIEW_CHARS + 1, run.rounds.get(0).tools.get(0).output.length());
+    }
+
+    /** 2026-12-10 审计 P1 #35：数组里直接放的字符串以前原样落盘（只递归了对象，没看数组里的字符串元素） */
+    @Test public void stringsInsideArraysAreRedactedToo() throws Exception {
+        JsonObject args = new JsonParser().parse("{\"commands\":[\"curl -H 'Authorization: Bearer abcdef123456' http://x\","
+                + "\"export PASSWORD=hunter2\",\"--verbose\"],\"nested\":[[\"token=abc123\",42,true,null],{\"api_key\":\"k1-2-3\"}],"
+                + "\"count\":7,\"tags\":[\"部署\",\"回滚\"]}").getAsJsonObject();
+        String out = SessionTrace.args("Bash", args.toString());
+        for (String secret : new String[]{"abcdef123456", "hunter2", "abc123", "k1-2-3"})
+            assertFalse("数组里的口令 " + secret + " 不能落盘: " + out, out.contains(secret));
+        assertTrue(out, out.contains("\"commands\":[\"curl -H 'Authorization: <redacted> <redacted>' http://x\",")
+                && out.contains("\"export PASSWORD=<redacted>\""));
+        assertTrue(out, out.contains("[\"token=<redacted>\",42,true,null]") && out.contains("\"api_key\":\"<redacted>\""));
+        assertTrue(out, out.contains("\"--verbose\"") && out.contains("\"count\":7"));
+        assertTrue("不带口令的字符串原样留着", out.contains("\"tags\":[\"部署\",\"回滚\"]"));
+
+        TraceRecorder recorder = recorder("s-array");
+        recorder.onToolCall("c", "Bash", args);
+        String raw = new String(Files.readAllBytes(SessionTrace.file(work, "s-array")), StandardCharsets.UTF_8);
+        assertFalse(raw, raw.contains("abcdef123456") || raw.contains("hunter2"));
+
+        assertEquals("非字符串元素不是口令，原样", "{\"a\":[1,true,null,{}],\"b\":[[]]}", SessionTrace.args("Read", "{\"a\":[1,true,null,{}],\"b\":[[]]}"));
+        assertTrue("整个参数就是一个字符串：当普通文本脱敏", SessionTrace.args("Bash", "\"password=hunter2\"").contains("<redacted>"));
+        assertFalse(SessionTrace.args("Bash", "\"password=hunter2\"").contains("hunter2"));
     }
 
     @Test public void theReaderSkipsGarbageAndAHalfWrittenLastLine() throws Exception {
