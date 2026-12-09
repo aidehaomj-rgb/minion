@@ -22,12 +22,19 @@ public final class TruncatedOutput {
     /** 总预算。内存保留上限为 TOTAL_MAX（与删除落盘的阈值一致）——若只保留 HEAD_MAX，
      *  输出落在 (18k, 30k] 区间时删盘后无尾部可补，该段数据永久丢失（P0 回归点） */
     public static final int TOTAL_MAX = HEAD_MAX + TAIL_MAX;
+    /** 落盘文件最多写这么多字符。以前不设上限：死循环往 stdout 写的脚本 / 命令在超时之前就能把临时目录所在的盘写满
+     *  （2026-12-09 审计 P1 #13）。写满就停笔——总数照记，真正的尾部改记在内存里，返回里的提示照样能对上 */
+    public static final long DUMP_MAX_CHARS = 16L * 1024 * 1024;
 
     private final StringBuilder buffer = new StringBuilder();
     private final AtomicLong totalChars = new AtomicLong();
     private final Path dump;                 // null = 纯内存降级
     private final BufferedWriter dumpWriter; // 与 dump 同 null
     private boolean closed;
+    /** 已写进文件的字符数、文件是否已写满、写满之后真正的尾部（调用方保证单 reader 线程 append） */
+    private long dumpedChars;
+    private boolean dumpFull;
+    private final StringBuilder liveTail = new StringBuilder();
 
     private TruncatedOutput(Path dump, BufferedWriter writer) {
         this.dump = dump;
@@ -47,7 +54,7 @@ public final class TruncatedOutput {
         }
     }
 
-    /** 追加一段输出：内存截断到 TOTAL_MAX，落盘写全量；线程安全由调用方保证（单 reader 线程） */
+    /** 追加一段输出：内存截断到 TOTAL_MAX，落盘最多写到 DUMP_MAX_CHARS；线程安全由调用方保证（单 reader 线程） */
     public void append(String s) {
         if (s == null || s.length() == 0) return;
         if (buffer.length() < TOTAL_MAX) {
@@ -55,10 +62,22 @@ public final class TruncatedOutput {
             buffer.append(s, 0, Math.min(room, s.length()));
         }
         totalChars.addAndGet(s.length());
-        if (dumpWriter != null) {
-            try {
-                dumpWriter.write(s);
-            } catch (IOException ignored) { }
+        if (dumpWriter != null && !dumpFull) {
+            int write = (int) Math.min(Math.max(0L, DUMP_MAX_CHARS - dumpedChars), s.length());
+            if (write > 0) {
+                try {
+                    dumpWriter.write(s, 0, write);
+                } catch (IOException ignored) { }
+                dumpedChars += write;
+            }
+            if (dumpedChars >= DUMP_MAX_CHARS) {
+                dumpFull = true;
+                close();
+            }
+        }
+        if (dumpFull) {
+            liveTail.append(s);
+            if (liveTail.length() > TAIL_MAX) liveTail.delete(0, liveTail.length() - TAIL_MAX);
         }
     }
 
@@ -71,6 +90,18 @@ public final class TruncatedOutput {
                 dumpWriter.close();
             } catch (IOException ignored) { }
         }
+    }
+
+    /** 这次调用的结果不会再交出去（被中断 / 出错）：关掉 writer 并删掉落盘文件，不在临时目录里留半截输出 */
+    public void discard() {
+        close();
+        buffer.setLength(0);
+        liveTail.setLength(0);
+        if (dump == null) return;
+        dump.toFile().delete();
+        try {
+            Files.deleteIfExists(dump.getParent());
+        } catch (IOException ignored) { }
     }
 
     /** 已累积字符数（超限判定用） */
@@ -98,12 +129,22 @@ public final class TruncatedOutput {
         if (head.length() > 0 && Character.isHighSurrogate(head.charAt(head.length() - 1))) {
             head = head.substring(0, head.length() - 1);
         }
-        String tailStr = dump == null ? "" : OutputDump.tail(dump, TAIL_MAX);
-        String note = dump == null
-                ? "\n... 输出已截断（共 " + totalChars.get() + " 字符，落盘失败未保存完整输出，以上为仅存内容）...\n"
-                : "\n... 输出已截断（共 " + totalChars.get() + " 字符，完整输出已保存到 "
-                        + dump.toAbsolutePath()
-                        + "，可用 Read 查看）...\n";
+        String tailStr;
+        String note;
+        if (dump == null) {
+            tailStr = "";
+            note = "\n... 输出已截断（共 " + totalChars.get() + " 字符，落盘失败未保存完整输出，以上为仅存内容）...\n";
+        } else if (dumpFull) {
+            // 文件写满就停笔了：文件末尾不是输出的真正末尾，尾部取内存里记的那一段
+            tailStr = liveTail.toString();
+            if (tailStr.length() > 0 && Character.isLowSurrogate(tailStr.charAt(0))) tailStr = tailStr.substring(1);
+            note = "\n... 输出已截断（共 " + totalChars.get() + " 字符，超过落盘上限，完整输出未保存；前 "
+                    + DUMP_MAX_CHARS + " 字符已保存到 " + dump.toAbsolutePath() + "，可用 Read 查看）...\n";
+        } else {
+            tailStr = OutputDump.tail(dump, TAIL_MAX);
+            note = "\n... 输出已截断（共 " + totalChars.get() + " 字符，完整输出已保存到 "
+                    + dump.toAbsolutePath() + "，可用 Read 查看）...\n";
+        }
         return head + note + tailStr;
     }
 }

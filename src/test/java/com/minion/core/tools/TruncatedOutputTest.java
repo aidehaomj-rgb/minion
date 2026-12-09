@@ -75,6 +75,40 @@ public class TruncatedOutputTest {
         assertTrue(s.contains("落盘失败未保存完整输出"));
     }
 
+    /** 审计 P1 #13：落盘文件有上限——写满就停笔，总数照记，尾部取内存里记的那一段（文件末尾不是输出的真正末尾） */
+    @Test
+    public void dumpStopsAtTheCapAndTheReturnedTailIsTheRealOne() throws Exception {
+        Path d = dir();
+        TruncatedOutput out = TruncatedOutput.open(d, "t");
+        char[] mega = new char[1024 * 1024];
+        java.util.Arrays.fill(mega, 'x');
+        String chunk = new String(mega);
+        long written = 0;
+        while (written < TruncatedOutput.DUMP_MAX_CHARS + 2L * 1024 * 1024) {
+            out.append(chunk);
+            written += chunk.length();
+        }
+        out.append("THE-REAL-END");
+        out.close();
+        String s = out.finish();
+        assertEquals(written + "THE-REAL-END".length(), out.totalChars());
+        assertTrue(s.contains("超过落盘上限"));
+        assertTrue("尾部是输出的真正末尾，不是文件末尾: " + s.substring(s.length() - 40), s.endsWith("THE-REAL-END"));
+        Path dump = Files.list(d).filter(p -> p.getFileName().toString().endsWith(".txt")).findFirst().get();
+        assertEquals("文件写满上限就停笔", TruncatedOutput.DUMP_MAX_CHARS, Files.size(dump));
+    }
+
+    /** 审计 P1 #13：结果交不回去的调用（被中断）要 discard——关掉 writer 并删掉落盘文件 */
+    @Test
+    public void discardClosesAndRemovesTheDump() throws Exception {
+        Path d = dir();
+        TruncatedOutput out = TruncatedOutput.open(d, "t");
+        out.append(new String(new char[40000]).replace('\0', 'x'));
+        assertEquals(1, listFiles(d));
+        out.discard();
+        assertEquals("落盘文件已删除", 0, listFiles(d));
+    }
+
     private static long listFiles(Path d) throws Exception {
         if (!Files.exists(d)) return 0;
         return Files.list(d).count();

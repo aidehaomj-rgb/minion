@@ -418,6 +418,43 @@ public class ScriptPluginToolTest {
         }
     }
 
+    /** 审计 P1 #13：等待期间线程被中断——进程树清掉之外，输出落盘文件也要关掉并删除，不在会话临时目录里留半截文件
+     *  （以前这条路径不关输出：writer 一直开着，文件留在目录里） */
+    @Test public void anInterruptedRunLeavesNoDumpFileBehind() throws Exception {
+        if (!windows()) return;
+        Path pkg = pkg();
+        write(pkg.resolve("scripts/slow.cmd"), "@echo off\r\necho started\r\nping -n 60 127.0.0.1 >nul\r\n");
+        ScriptToolDeclaration d = declare(pkg, "slow", "cmd", "scripts/slow.cmd", "");
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar").toPath());
+        store.approve(d.spec());
+        ScriptPluginTool tool = tool(d, store, false);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+                new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        Thread run = new Thread(() -> {
+            try {
+                tool.execute(args("x"));
+                failure.set(new AssertionError("被中断的调用不该正常返回"));
+            } catch (InterruptedException cancelled) { /* 预期 */
+            } catch (Throwable t) { failure.set(t); }
+        }, "minion-script-test-run");
+        run.start();
+        assertTrue("落盘文件应及时建出来", await(15_000, () -> dumpExists(scratch)));
+        run.interrupt();
+        run.join(30_000);
+        assertFalse("被中断的调用应及时结束", run.isAlive());
+        if (failure.get() != null) throw new AssertionError(failure.get());
+        assertTrue("被中断的调用不留落盘文件: " + java.util.Arrays.toString(scratch.toFile().list()),
+                noLeftover(scratch, "script-tool-"));
+        assertTrue("临时输入文件用完即删", noLeftover(scratch, "script-input-"));
+    }
+
+    private static boolean dumpExists(Path dir) {
+        String[] names = dir.toFile().list();
+        if (names == null) return false;
+        for (String name : names) if (name.startsWith("script-tool-") && name.endsWith(".txt")) return true;
+        return false;
+    }
+
     /** 脚本正常退出时留在后台的孙进程也一并结束（Job 随进程关闭），输出管道不被拖住 */
     @Test public void backgroundChildrenDieWhenTheScriptReturns() throws Exception {
         if (!windows()) return;

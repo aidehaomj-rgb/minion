@@ -154,43 +154,53 @@ public final class ScriptToolRunner {
             throws IOException, InterruptedException {
         ProcessCleanup.track(process);
         final TruncatedOutput out = TruncatedOutput.open(tmpDir, "script-tool");
-        final StringBuilder err = new StringBuilder();
-        Thread stdout = reader(process.getInputStream(), false, out, err, "minion-script-out");
-        Thread stderr = reader(process.getErrorStream(), true, out, err, "minion-script-err");
-        stdout.start();
-        stderr.start();
-        Outcome o = new Outcome();
-        boolean finished;
+        // 结果交不回去的路径（被中断、等待期间出错）以前不关输出：落盘文件的 writer 一直开着、文件也留在会话临时目录里
+        //（2026-12-09 审计 P1 #13）。现在一律在 finally 里收尾：交得回去就留着文件给 Read，交不回去就关掉并删掉
+        boolean returned = false;
         try {
-            finished = process.waitFor(d.timeoutSeconds, TimeUnit.SECONDS);
-        } catch (InterruptedException cancelled) {
-            ProcessCleanup.terminate(process);
+            final StringBuilder err = new StringBuilder();
+            Thread stdout = reader(process.getInputStream(), false, out, err, "minion-script-out");
+            Thread stderr = reader(process.getErrorStream(), true, out, err, "minion-script-err");
+            stdout.start();
+            stderr.start();
+            Outcome o = new Outcome();
+            boolean finished;
+            try {
+                finished = process.waitFor(d.timeoutSeconds, TimeUnit.SECONDS);
+            } catch (InterruptedException cancelled) {
+                ProcessCleanup.terminate(process);
+                ProcessCleanup.release(process);
+                joinQuietly(stdout, 2000);
+                joinQuietly(stderr, 2000);
+                Thread.currentThread().interrupt();   // waitFor 抛出时已清掉中断标志：清理完再置回去，调用方照取消处理
+                throw cancelled;
+            }
+            if (finished) o.exitCode = process.exitValue();
+            else {
+                o.timedOut = true;
+                ProcessCleanup.terminate(process);   // 整棵进程树
+                process.waitFor(5, TimeUnit.SECONDS);
+            }
+            // 进程已经结束：关掉它的 Job，脚本留在后台的子孙进程一并结束，输出管道随之关闭
             ProcessCleanup.release(process);
-            joinQuietly(stdout, 2000);
-            joinQuietly(stderr, 2000);
-            Thread.currentThread().interrupt();   // waitFor 抛出时已清掉中断标志：清理完再置回去，调用方照取消处理
-            throw cancelled;
+            joinQuietly(stdout, 5000);
+            joinQuietly(stderr, 5000);
+            if (stdout.isAlive() || stderr.isAlive()) {   // 宿主不允许嵌套 Job 时子孙进程可能还占着管道：再收一次
+                ProcessCleanup.terminate(process);
+                joinQuietly(stdout, 2000);
+                joinQuietly(stderr, 2000);
+            }
+            out.close();
+            o.stdout = out.finish();
+            o.stderr = err.toString().trim();
+            readReceipt(o);
+            returned = true;
+            return o;
+        } finally {
+            ProcessCleanup.release(process);   // 超时分支的 waitFor 再被中断时，上面那行 release 走不到
+            out.close();
+            if (!returned) out.discard();
         }
-        if (finished) o.exitCode = process.exitValue();
-        else {
-            o.timedOut = true;
-            ProcessCleanup.terminate(process);   // 整棵进程树
-            process.waitFor(5, TimeUnit.SECONDS);
-        }
-        // 进程已经结束：关掉它的 Job，脚本留在后台的子孙进程一并结束，输出管道随之关闭
-        ProcessCleanup.release(process);
-        joinQuietly(stdout, 5000);
-        joinQuietly(stderr, 5000);
-        if (stdout.isAlive() || stderr.isAlive()) {   // 宿主不允许嵌套 Job 时子孙进程可能还占着管道：再收一次
-            ProcessCleanup.terminate(process);
-            joinQuietly(stdout, 2000);
-            joinQuietly(stderr, 2000);
-        }
-        out.close();
-        o.stdout = out.finish();
-        o.stderr = err.toString().trim();
-        readReceipt(o);
-        return o;
     }
 
     private static Thread reader(InputStream in, boolean isError, TruncatedOutput out, StringBuilder err, String name) {
