@@ -557,7 +557,7 @@ com.minion
 
 ## 内网效能升级 Phase 3（2026-12-08）
 
-开发文档同上；逐项记录：`superpowers/specs/2026-12-08-内网效能升级与统一插件平台-Phase3-record.md`。这一阶段的三项都只在本机做过：真实模型提炼出来的候选记忆质量、回放器在内网机器上的观感，待内网实机验收。
+开发文档同上；逐项记录：`superpowers/specs/2026-12-08-内网效能升级与统一插件平台-Phase3-record.md`。这一阶段的三项都只在本机做过：真实模型提炼出来的候选记忆质量、回放器在内网机器上的观感，待内网实机验收。收口时另补了两处：`/config` 的开关总表收进这一轮开发说明第 7 节的 9 个开关（`dbd003c`，只影响展示与来源追溯）；「诊断」页的四张表不再响应表头排序（`7261714`）。
 
 ### W16 AutoDream 长期记忆与 `MemoryRecall` 精排
 
@@ -599,8 +599,140 @@ com.minion
 **回归**
 
 - 新增 `AutoDreamExtractorTest` 13 项（只读够门槛的会话且不读触发整理的那个、摘要脱敏且有界、候选要原文摘录和合规类型、答不上来时什么都不产出、默认只进待核验区并标来源会话、去重与并入待核验候选、细化 / 矛盾指向原条目且矛盾永不自动核验、自动核验只认 ≥ 0.9 且不矛盾的、像凭据的不写、落库与解析各有上限、近似判断、精排头行），`SessionManagerDreamWiringTest` 5 项（空闲后用对话自己的模型整理、自动核验接线、没有模型只重建索引、开关关着不做、空闲点排期与节流），`HeadlessLlmRecallWiringTest` 1 项（本地 MockWebServer：`minion -p` 下默认不发精排请求，开了只发一次且命中顺序按模型给的来），`ProjectMemoryPaneLabelTest` 1 项；`MemoryConsolidatorTest` 新增 4 项（三重门过了才读会话、只读上次整理之后的、没给模型只重建索引、整理在单独线程上且同名项目不并发），`MemoryIndexAndRecallTest` 新增 2 项（精排按编号顺序取且最多 3 条、各种挑不出来的情况保留词法结果），`AgentMemoryRecallTest` 新增 1 项，`ConfigTest` 新增 2 项。
-- A/B：48 个开关全部转红（56 项），逐个开关见 Phase 3 记录。
+- A/B：48 个开关全部转红（58 项），逐个开关见 Phase 3 记录。
 - 代码与离线单测通过；真实模型提炼出的候选质量、内网低延迟模型下精排值不值得多一次请求，待内网实机验收。
+
+### W17 核心巨石类渐进拆解（`AgentLoop` / `SessionManager`）
+
+严格纯重构，不改行为；现有单元测试零改动（W17 的提交对 `src/test` 没有任何改动）。做法是机械搬移：方法体原样搬到同包的协作者类，原类上每个方法留一行转调；状态仍归原类，协作者经一个回指字段（`agentLoop` / `manager`）读写。哪个引用要补回指前缀、哪个成员要放宽成包内可见，全由 javac 符号表判定（工具只在开发机上用，不进仓库）。
+
+**`AgentLoop`：5448 → 2507 行，8 个协作者**
+
+| 协作者 | 行数 | 管什么 |
+| --- | --- | --- |
+| `PromptAssembler` | 392 | 每轮请求前的项目记忆召回与精排、全局档案提示、请求侧控制说明、技能装载与激活提示、给子 Agent 的系统提示分叉 |
+| `ChildOrchestrationFacade` | 1179 | 子 Agent 的定义与模型层级解析、派发（前台 / 后台）、后台子任务队列、续跑与取消、协同分工、独立代码复核、回合失败收尾 |
+| `TurnRecoveryHandler` | 215 | 模型降级链与切换器、流式请求与断线续写、被打断回复的识别、重试退避与进度提示、请求观测上报、压缩结果采纳 |
+| `TurnDriver` | 377 | 回合开始前的任务上下文配置、执行代次推进、用户 / 定时 / 自动化 / 预算续写入口、轮末记忆候选、完成判定依据 |
+| `ToolExecutor` | 564 | 工具可用性回调与画像、hook 元数据与通知、权限拒绝提示、控制面通告、参数清洗与校验、批次并发与上报、单个工具执行、产物采纳 |
+| `SessionLifecycle` | 536 | 模型与检查点设置、会话与队列落盘、问答账本、打断与补充输入、关停、会话恢复、新会话、侧问 |
+| `RuntimeLedger` | 202 | 运行任务账本、后台工作登记、从运行面板停止作业 |
+| `ContextInspector` | 242 | 上下文统计视图与推送、固定文件、工具输出折叠、成本报告、任务预算 |
+
+最后去掉 44 个已经没人引用的 private 转调（协作者直接找实现）。
+
+**`SessionManager`：4425 → 1156 行，7 个协作者**（开发说明点名的 `ToolAssembler`、`WorkspaceRegistry` 在内）
+
+| 协作者 | 行数 | 管什么 |
+| --- | --- | --- |
+| `ToolAssembler` | 736 | 每个会话的工具注册表、MCP 工具的注册与同步、脚本工具、技能工具、技能增强与激活提示、能力声明 |
+| `WorkspaceRegistry` | 561 | 工作空间上下文的加载与恢复、会话恢复、切换 / 增改删移、新会话入口、会话权限模式、配置变更通知 |
+| `SessionLoader` | 486 | 会话的建立与加载、旧格式迁移、队列与快照持久化、回溯、分叉、导入导出 |
+| `RuntimeConfigurer` | 697 | Agent 运行时装配、上下文安全上限、模型选择 / 角色路由 / 切换回退、成本价格、团队预设、定时作业 |
+| `PluginCenter` | 773 | 插件读取 / 应用 / 重载、插件 hook 附着、MCP 提示派发、审批、插件贡献、诊断与统计文本 |
+| `SessionDispatcher` | 789 | 用户输入的发送与排队、引导的暂存 / 提升 / 丢弃、补充与回答、模式切换、上下文固定与折叠、斜杠与直通命令、IDE 桥、侧问 |
+| `SessionQueries` | 288 | 会话列表 / 搜索 / 排序 / 置顶 / 查找 / 改名 / 删除 / 激活 |
+
+最后去掉 67 个无人引用的 private 转调。留在 `SessionManager` 的是构造器、监听分发（`notifyXxx`）、关停、`newLlm`（测试子类要覆写它）和几个嵌套类。
+
+**几处必须知道的约束（都是现有测试定的，没有改测试）**
+
+- `AgentLoop` 没压到 2000 行。`AgentLoopPhaseContractTest` 直接读 `AgentLoop.java` 源码，核对 `runTurn` 和相位方法（`prepareTurn` / `admitUserInput` / `callModelWithRetry` / `classifyStreamOutcome` / `evaluateCompletionGate` / `dispatchToolBatch` / `finishTurn`）的声明是 `private`、出口数和写回——这 8 个方法约 1450 行只能留在原地。搬走的代码要调 `runTurn` 的，经新增的包内可见转调 `runTurnForCollaborator` 进入。要让 `AgentLoop` 再小，得先把这个测试改成读新位置。
+- `StreamRecoveryPolicyTest` 按名字、静态性和可见性钉住 `AgentLoop` 上 16 个转给 `StreamRecoveryPolicy` 的转调。搬走的代码不再经它们绕一圈，改成直接调 `agentLoop.streamRecovery.xxx`（工具逐个核对过转调体就是原样转调），这 16 个转调的可见性不变。
+- 测试用反射按名字取的方法（`AgentLoop` 的 `runOneTool` / `launchChild` / `streamChat` / `compressSnapshot` / `adoptCompaction` / `childRuntime` / `childSkillLoader`，`SessionManager` 的 `registerMcpTools` / `notifyRunningChanged`），转调都留着。
+- `SessionManager` 被约 20 个测试类继承，子类构造器里常有 `workspaces` / `confirmUi` 这样的同名局部变量：字段一旦放宽成包内可见就会遮住它们，测试编译不过。所以这几个字段保持 `private`，协作者经 `workspacesForCollaborator()` 这类入口读取。
+- `synchronized` 方法的转调留着：搬走的代码经它进入，锁还在原对象上。
+
+**回归时顺带查出的一个缺陷（已修，`0678628`）**
+
+`c120265` 的全量回归里 `HookSystemTest` 偶发失败。查下去是 W6 的 `WindowsJobObjects.release()` 有竞态：退出码一可读，JDK 的 `waitFor()` 就会返回，这时内核还在给进程收尾；紧接着关掉带 `KILL_ON_JOB_CLOSE` 的 Job 句柄，内核把刚退出的根进程又终止一次，退出码被改写成 0——hook 的「exit 2 = 阻断」就成了放行。按 `HookSystem` 的流程约 1% 概率；自旋等退出码一可读就 `release()` 时 600 次里 594 次。修法：`release()` 在根进程已退出时先等内核收尾（退出时间记上了，并且至少 2ms）再关句柄，10 个调用点共用这一处；进程还活着时行为不变。其余 9 个调用点都是先读退出码再 `release()`，或只拿它做清理，不受影响。新增 2 项单测（`WindowsJobObjectsTest`）；把等待关掉后 40 次里 39 次退出码被改写。
+
+**回归**
+
+- 每抽出一个协作者单独提交。`AgentLoop` 的每个提交都跑全量；`SessionManager` 的 7 个提交各跑 `gui.session` 包 33 类 226 项，收口提交跑 gui 下除 IDE 桥外的全部 157 类 971 项，全量在收口提交上再跑一遍。数字见 Phase 3 记录。
+- 纯重构没有可切换的行为，不适用 A/B；验证口径是「测试零改动 + 全量通过」。
+- 重做过一次：`TurnRecoveryHandler` 第一次把 `callModelWithRetry` / `classifyStreamOutcome` 也搬走了，撞上相位契约测试。提交还没推送，重做并把后面的修复提交换了底，哈希变了（`cf7ecad` → `426ee4c`，`0067566` → `0678628`）。
+
+### W18 任务时间轴与只读回放器
+
+一次任务里每一轮花了多久、首 token 等了多久、KV 前缀有没有变、哪个工具最慢、StopGate 为什么判完成、子 Agent 各做了什么，以前只能翻 `.minion/logs/minion.log` 里的零散行。W18 把这些在任务执行时写成一份结构化时间轴，右侧栏多一个「诊断」页按时间回放。整条链路只做记录：记录器里的异常自己吞掉，文件写不进去就停写，任务照常跑。
+
+**文件**：`<工作目录>/.minion/traces/<会话 id>.jsonl`，一行一个 JSON：`{"v":1,"t":距任务开始的毫秒,"e":事件类型,…}`。事件名和字段名沿用无界面模式 stream-json 的叫法，两边同一套口径。
+
+- 一次任务（run）从 `start` 到 `end`。用户发消息开一段（`origin=user`）；没有打开着的任务时来了活动事件（请求、工具……），按 `origin=auto` 补一段——无人值守的任务没有用户输入那一行。
+- `end` 就是每轮结束发给界面的统计行（`onStatsLine`，正常、出错、被打断都会发）。任务之间的空闲回调（回合结束后补推的上下文统计、后台任务收尾）直接丢，不然回放里会多出一段永远「未结束」的空任务。
+- 每条事件都是「打开—追加—关闭」，不长期占着文件句柄；会话没跑过任务就不建 `traces` 目录。
+- 单文件上限 8MB：本次超过就补一条 `cut` 停写；下次打开会话时旧文件让位给 `<id>.1.jsonl`（只留一份）。删会话时连同 `.1` 一起删。
+- 脱敏：自由文本一律先过 `SecretRedactor.redact`（和日志同一套规则）再截断（正文 400 字、工具返回只留 160 字预览）；工具参数解析成 JSON 后按键名整项抹掉口令类字段（`token` / `key` 只认结尾，`max_tokens` 这种计数不抹），`Secrets` 工具的 `value` 也抹，解析不了的按自由文本处理。
+
+| 事件 | 记什么 |
+| --- | --- |
+| `start` / `end` | 任务序号、墙钟时间、来源、模型；结束时的统计行 |
+| `user` / `supplement` | 用户消息、运行中的补充输入 |
+| `request` | 一次模型请求，主 Agent 和子 Agent 的都记（子 Agent 的带 `child_id`）：耗时、首 token、`finish_reason`、是否成功、token 用量（是否估算）、工具调用数 |
+| `kv` | 这一轮请求之后 KV 前缀的情况：`change`（骤降的归因 / 「客户端变更（稳定前缀变化）」/ 空 = 没变）、前后命中、缓存命中 token（-1 = 模型没报） |
+| `tool_call` / `tool_result` | 工具调用（`tool_use_id`、`tool_name`、清洗后的 `args`）与返回（成败、字数、预览） |
+| `tool_batch` | 并发批的汇总：调用数、最宽一波、是否全成功、并行读的上限 |
+| `child` | 子 Agent 的文本和工具事件（`child_id`、`kind`、工具名、参数、成败） |
+| `compaction` / `context` / `phase` | 上下文压缩开始 / 结束、上下文占用、阶段切换 |
+| `retry` / `retry_end` | 重试（第几次、HTTP 码、标签、返回体预览）与结束 |
+| `notice` / `ask` / `artifact` | 告警与错误、向用户提问的开始 / 结束、产物登记 |
+| `stop` | StopGate 的一次判定：状态、类型、依据来源、理由、下一步、是否有效、是否无进展、复核失败是否可恢复、证据条数、任务 id |
+| `completion` / `cut` | 任务完成耗时；超过上限，后面没有记录 |
+
+不记的：逐 token 的思考与正文增量、工具的流式输出、子 Agent 的正文增量、旧的 `onSubAgentStart/Delta/Done`、引导消息的接收、意图守卫。
+
+**代码**
+
+| 类 | 管什么 |
+| --- | --- |
+| `SessionTrace` | 文件位置（会话 id 里的非法字符替换成 `_`）、删除、轮转、脱敏与截断；`Writer`（追加、上限、任务边界，全部方法同步——任务线程 / 工具线程 / 子 Agent 线程都会调） |
+| `TraceRecorder` | 实现 `AgentUi`，把回调翻译成事件。`attach(delegate, workspace, session, config)` 在开关关着、参数缺失或文件打不开时原样返回 `delegate` |
+| `AgentUiTee` | 把 `AgentUi` 的 33 个回调原样转给两个接收方（界面控制器 + 记录器），谁为空就跳过谁 |
+| `TraceTimeline` | 读回并建模：任务 → 轮次 / 工具调用 / 子 Agent / 判定 / 事件；坏行跳过，最后一行没写完标 `truncatedTail` |
+| `TraceReplayPane` | 「诊断」页（JavaFX，只读） |
+
+**`AgentLoop` 上只有两处埋点**（各一行）：
+
+- `evaluateCompletionGate` 里门禁给出判定之后：`ui.onStopDecision(decision)`。
+- 请求观测上报之后：`ui.onCachePrefix(change, prevHit, hit, cacheHit)`。有骤降按归因发；没有骤降但稳定前缀变过，按 `PromptCacheBreakDetector.PREFIX_CHANGED_CAUSE` 发（`consumePrefixChange()` 取走粘性标记）；都没变也发一条 `change` 为空的——「没变」和「没跟踪」是两回事。
+
+`AgentUi` 相应多了两个 default 方法（`onStopDecision` / `onCachePrefix`），现有实现不用改。
+
+**接线**：`SessionLoader` 两处 `new AgentLoop` 的 `ui` 参数都从 `controller` 换成 `traced(controller, …)`；无界面模式 `HeadlessRunner` 同样挂（`minion -p` 跑单次任务也落时间轴，格式相同）；`SessionQueries.deleteSession` 删会话时一并删时间轴文件。
+
+**开关**：`trace.enabled`，默认 `true`（`config.properties` / `replica-offline.properties` / `FeatureFlags` 目录三处都有；新会话生效）。关掉后不写文件，「诊断」页显示「这个会话还没有时间轴」。回退就是把它设成 `false`。
+
+**「诊断」页**（右侧栏第五个页签，顺序：预览 / 文件 / 变更 / 运行 / 诊断；经典界面 `ui.chat.mode=classic` 下右侧栏只有预览页，没有这一页）：
+
+- 顶部选任务（一个会话多次任务各一段）、刷新；下面是条形图，一轮一行、子 Agent 各一行，条内依次是首 token 等待 / 模型生成 / 工具 / 其余，行首一道紫 = 这一轮 KV 前缀变过，竖线 = 上下文压缩开始。点图或拖滑块移动游标，1× / 4× / 16× / 60× 播放；游标处正在发生什么用一句话说明（「第 2 轮：工具 [Bash]」「子 Agent 运行中：[c-1]」「StopGate completed：文件已核对」……）。
+- 五张子页：轮次（开始、耗时、模型、TTFT、工具跨度 / 合计、调用数、输入 / 输出、finish、KV 前缀）、工具耗时（按总耗时降序：次数 / 失败 / 总 / 平均 / 最长 / 占比）、StopGate 判定（时间、status、来源、类型、理由、下一步、有效、备注）、子 Agent（树：主 Agent → 各子 Agent，点开看明细）、事件（时间 / 类型 / 主体 / 摘要，可按关键字筛选，游标处的事件自动选中）。
+- 只读：自始至终不改时间轴文件。文件在后台线程读，回 FX 线程渲染；任务运行中每 3 秒看一眼文件大小和修改时间，变了才重读，并跟着走到末端（手动拖过游标就不跟）。关右侧栏时停定时器和读取线程。
+- 表格列宽按首选宽度等比放大、不缩小（JavaFX 8 自带的 constrained-resize 会把宽的 KV 列压扁）；四张表不响应表头排序——列是格式化好的文字，按字符串排会打乱回放的顺序。
+
+**读回来的模型里要知道的**
+
+- 一轮 = 主 Agent 的一次请求到下一次请求开始之前。`kv` 事件在它所属的 `request` 之后写入，读回时挂到最近一轮。
+- 工具调用与返回按 `tool_use_id` 配对；不带 id 的旧回调和子 Agent 的工具事件按工具名先后配对。
+- StopGate 判定只在门禁真正评估时才有：轮末的过渡叙述走的是「过早收尾恢复」，到不了门禁，时间轴里就没有对应的 `stop`。
+- 子 Agent 树只有一层：事件里没有父子关系，嵌套的子 Agent 事件并入它上面那一层。
+- `cost.cachebreak.detect` 关着或请求失败时，KV 列显示「未跟踪」。
+- 脱敏是启发式的（和日志同一套规则），结构化的键名清洗只对能解析成 JSON 的工具参数做。
+
+**离线评测集跟着补的三条**（`evals/offline-bench/`，13 → 16 条；`Smoke-Intranet.cmd bench` 跑的是整套套件，按目录自动发现，脚本不用改）
+
+- `EvalEngine` 新增断言 `office_contains`（`path` + `contains`）：用 `Document` 工具自己的文本抽取读 docx / pptx 的正文再判断。只看「文件生成了」的话，空文档也能过。
+- `office-docx-pptx-pipeline`（office）：只许用 `Document` 工具（禁 Bash），读 `data/quarter.csv` 出 Word 报告和带柱状图的 PPT，核对正文里的产品名和一个具体数字。
+- `browser-iframe-form`（browser）：登记表单在 iframe 里，外层有一组同名干扰输入框；回执码由部门代码和工号末四位拼成，填错位置或填错一项都对不上。打开的是工作目录里的 `site/form.html`（file://，不联网）。
+- `long-context-100k-compaction`（context）：5 份制度文件合计约 10.3 万 token，每份都超过 Read 单次返回的上限，必须分页读完（禁 Grep / Bash）；通过条件既有「压缩确实发生过」，也有「压缩之后每份文件的文号（开头）和电子指纹（文末）都还在」。
+
+**测试**（新增 32 项）
+
+- `SessionTraceTest` 15 项：每个回调一行且读回是一个任务、并行工具按 id 配对（乱序返回）、按请求切轮且每轮带自己的前缀结论、没开缓存打破检测时显示「未跟踪」、空闲回调不开幽灵任务、多次任务追加到同一文件且被打断的任务保持未结束、开关在两份属性文件里都是 true 且进了 `/config` 目录、开关关着或目录只读不影响宿主、到上限停写并带 `cut` 且超限文件被轮转、自由文本截断且工具返回只留开头、读的时候跳过坏行和没写完的最后一行、不带 id 的旧回调按工具名配对、每个 `AgentUi` 回调要么记要么在不记清单上、`AgentUiTee` 把每个回调恰好转一次且覆盖整个接口、宿主抛异常照抛而记录器自己从不抛。
+- `AgentLoopTraceHooksTest` 3 项（门禁判定带状态和理由到达界面、每次请求上报稳定前缀是否变过、检测器的粘性标记跨重试保留到被取走）；`HeadlessTraceWiringTest` 1 项（本地 MockWebServer：无界面任务留下完整时间轴，开关关着不留目录）；`SessionManagerTraceWiringTest` 2 项（会话任务留下时间轴且删会话时删掉；开关关着只剩界面控制器）；`TraceReplayPaneTest` 5 项（版面、游标处的说明、播放、事件筛选与没有时间轴时的提示、右侧栏的接线）；`OfflineBenchCasesTest` 6 项（三条用例能加载且通过条件可机器判定、office 用例要的是文档正文而不只是文件、`office_contains` 读 docx / pptx 且别的格式不算、浏览器素材只有从 iframe 表单提交才对得上回执码、长上下文素材约 10 万 token 且每个「针」只出现一次、评测用的 trace 夹具和真实运行同口径）；`EvalCliReportTest` 的已知断言类型加上 `office_contains`。
+- A/B：30 个开关全部转红（47 项），逐个开关见 Phase 3 记录。
+- 办公文档那条用例（`docx_report` / `pptx_report` 要 python 和 python-docx / python-pptx）在本机没有真的生成过文档：开发时没有从命令行运行 Python，只验证了断言逻辑和素材。
+- 代码与离线单测通过；待内网实机验收的见 Phase 3 记录。
 
 ## 附：v2.4 复刻新增包（切片 26-40）
 
