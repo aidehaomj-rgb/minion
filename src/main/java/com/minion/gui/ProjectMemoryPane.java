@@ -26,6 +26,33 @@ public final class ProjectMemoryPane extends VBox {
     static String label(ProjectMemoryStore.Entry e){return (e.candidate&&!e.verified?"[候选"+(e.candidateTrigger==null||e.candidateTrigger.isEmpty()?"":"·"+e.candidateTrigger)+"] ":"")+e.id+" ["+e.state+"] "+e.text;}
     private void showState(String message){state.setText("自动候选最后确认状态："+(lastAuto==null?"未知":lastAuto?"开启":"关闭")+"；"+message);}
 
+    /**
+     * 窗口重新拿到焦点时刷新（W16）。任务面板的页签是选中时才把内容放进场景的：这时场景早就在窗口里了，
+     * windowProperty 不会再报变化——以前只听它，焦点监听永远挂不上去（自动刷新失效）；而且每切一次页签场景就换一次，
+     * 旧监听不摘，越积越多（2026-12-10 审计 P1 #34）。
+     *
+     * @return 挂在 sceneProperty() 上的监听
+     */
+    static javafx.beans.value.ChangeListener<javafx.scene.Scene> focusRefresher(Runnable refresh) {
+        final javafx.beans.value.ChangeListener<Boolean> onFocus = (f, wasFocused, focused) -> { if (focused) refresh.run(); };
+        final javafx.stage.Window[] wired = new javafx.stage.Window[1];
+        final javafx.beans.value.ChangeListener<javafx.stage.Window> onWindow =
+                (w, oldWindow, window) -> { rewire(wired, onFocus, window); };
+        return (o, wasScene, scene) -> {
+            if (wasScene != null) wasScene.windowProperty().removeListener(onWindow);
+            if (scene == null) { rewire(wired, onFocus, null); return; }        // 切到别的页签：窗口上的也摘掉
+            scene.windowProperty().addListener(onWindow);                       // 场景以后才进窗口（或者换窗口）：跟着换
+            if (scene.getWindow() != null) rewire(wired, onFocus, scene.getWindow());   // 场景已经在窗口里：直接挂
+        };
+    }
+
+    private static void rewire(javafx.stage.Window[] wired,
+                               javafx.beans.value.ChangeListener<Boolean> onFocus, javafx.stage.Window window) {
+        if (wired[0] != null) wired[0].focusedProperty().removeListener(onFocus);
+        wired[0] = window;
+        if (window != null) window.focusedProperty().addListener(onFocus);
+    }
+
     public ProjectMemoryPane(Window owner, SessionManager manager, SessionHandle handle) {
         super(8); this.manager=manager; this.handle=handle;
         store=new ProjectMemoryStore(Paths.get(handle.loop.workspace().workDir()));
@@ -37,12 +64,7 @@ public final class ProjectMemoryPane extends VBox {
         });
         list.getSelectionModel().selectedItemProperty().addListener((o,a,e)->{if(e!=null) explain(e.id);});
         // 空闲整理（W16）可能在这个面板开着的时候写入新候选：窗口重新拿到焦点时读一遍，不用手点「刷新」
-        sceneProperty().addListener((o, wasScene, scene) -> {
-            if (scene == null) return;
-            scene.windowProperty().addListener((w, oldWindow, window) -> {
-                if (window != null) window.focusedProperty().addListener((f, wasFocused, focused) -> { if (focused) reload(); });
-            });
-        });
+        sceneProperty().addListener(focusRefresher(this::reload));
         Button reload=new Button("刷新本项目"), approve=new Button("人工确认并启用召回"), edit=new Button("编辑（降为待核验）"), remove=new Button("删除到回收区"), toggle=new Button("切换所选启用/关闭"), auto=autoToggle;
         reload.setOnAction(e->reload());
         approve.setOnAction(ev->{ProjectMemoryStore.Entry e=selected();if(e==null)return;

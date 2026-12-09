@@ -329,7 +329,10 @@ public final class TraceTimeline {
         void finish() {
             for (int i = 0; i < rounds.size(); i++) {
                 Round round = rounds.get(i);
-                if (ended) round.endMs = Math.max(round.responseMs, i + 1 < rounds.size() ? rounds.get(i + 1).startMs : endMs);
+                // 没结束的任务（进程被杀、还在跑）：最后一轮留 -1 表示进行中，前面的轮次照常有结束时刻。
+                // 以前一并不填：回放里整段任务每一轮都显示「进行中」、条形图拉满、游标永远落在第 1 轮（2026-12-10 审计 P1 #36）
+                if (ended || i + 1 < rounds.size())
+                    round.endMs = Math.max(round.responseMs, i + 1 < rounds.size() ? rounds.get(i + 1).startMs : endMs);
             }
             for (Round round : rounds) collect(round.tools);
             for (Child child : children) collect(child.tools);
