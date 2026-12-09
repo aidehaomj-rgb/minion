@@ -99,6 +99,54 @@ public class SkillAdminFrontmatterTest {
         assertEquals("---\nname: fresh\ndescription: 说明\n---\n\n正文\n", read(fresh));
     }
 
+    /** 说明超过 80 列：写成一个键一行（不折行），扫描回来说明原样、别的高级字段都在。
+     *  SnakeYAML 默认到 80 列折行（续行带缩进，其实还能解析）；这里明确关掉折行，每个键一行、不依赖它的折行实现 */
+    @Test public void longDescriptionsStayOnOneLineAndKeepEveryOtherField() throws Exception {
+        Path file = existingSkill();
+        SkillAdminTool tool = tool(file.getParent().getParent(), tmp.newFolder("work").toPath());
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < 30; i++) text.append("发布前先核对环境与版本再执行第").append(i).append("步 ");
+        String description = text.toString().trim();
+        assertTrue(description.length() > 300);
+        ToolResult updated = run(tool, "{\"action\":\"update\",\"name\":\"deploy\",\"content\":\"新正文\",\"description\":"
+                + new com.google.gson.Gson().toJson(description) + "}");
+        assertTrue(updated.output, updated.ok);
+
+        String saved = read(file);
+        assertTrue("说明要写在一行里", saved.contains("description: " + description + "\n"));
+
+        Skill deployed = null;
+        for (Skill s : new SkillManager(file.getParent().getParent().toString()).scan())
+            if (s.name.equals("deploy")) deployed = s;
+        assertNotNull(deployed);
+        assertEquals(description, deployed.description);
+        assertEquals("说明变长不能带丢别的高级字段", "fork", deployed.context);
+        assertEquals(java.util.Arrays.asList("deploy/**"), deployed.paths);
+        assertTrue(deployed.disableModelInvocation);
+        assertEquals("发布前", deployed.whenToUse);
+    }
+
+    /** 带 UTF-8 BOM、CRLF 换行的技能文件：update 也要认出它的 frontmatter，其余的键照旧保留 */
+    @Test public void aByteOrderMarkAndCrlfDoNotMakeTheFrontmatterDisappear() throws Exception {
+        Path file = existingSkill();
+        Files.write(file, ("\uFEFF" + ADVANCED.replace("\n", "\r\n")).getBytes(StandardCharsets.UTF_8));
+        SkillAdminTool tool = tool(file.getParent().getParent(), tmp.newFolder("work").toPath());
+        assertTrue(run(tool, "{\"action\":\"update\",\"name\":\"deploy\",\"content\":\"新正文\"}").ok);
+        String saved = read(file);
+        assertTrue("存回去的文件不再带 BOM", saved.startsWith("---\nname: deploy\n"));
+        for (String kept : new String[]{"when_to_use: 发布前", "paths:\n  - deploy/**", "context: fork", "version: 3",
+                "disable-model-invocation: true"})
+            assertTrue("应保留: " + kept + "\n----\n" + saved, saved.contains(kept));
+        assertFalse("CRLF 要统一成 LF: " + saved.replace("\r", "<CR>").replace("\n", "<LF>"), saved.contains("\r"));
+
+        Skill deployed = null;
+        for (Skill s : new SkillManager(file.getParent().getParent().toString()).scan())
+            if (s.name.equals("deploy")) deployed = s;
+        assertNotNull(deployed);
+        assertEquals("fork", deployed.context);
+        assertEquals(java.util.Arrays.asList("deploy/**"), deployed.paths);
+    }
+
     /** 技能集变化后通知装配方一次（会话据此让技能快照缓存失效）；失败的操作不通知 */
     @Test public void skillSetChangesNotifyTheAssembler() throws Exception {
         Path skills = tmp.newFolder("skills").toPath(), work = tmp.newFolder("work").toPath();

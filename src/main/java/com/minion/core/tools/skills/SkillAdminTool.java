@@ -128,11 +128,15 @@ public final class SkillAdminTool implements Tool {
         return ToolResult.success("已保存技能: "+file+(copied>0?"；已收录 "+copied+" 个资源文件":"")
                 +(version.isEmpty()?"":"；修改前版本: "+version)+"。请用validate/audit校验，新建会话后生效");
     }
-    /** 文件开头两个 --- 之间的 frontmatter 文本（不含定界符）；没有闭合的 frontmatter 返回 null */
+    /** 文件开头两个 --- 之间的 frontmatter 文本（不含定界符，统一成 \n）；没有闭合的 frontmatter 返回 null。
+     *  带 UTF-8 BOM 的文件先去掉 BOM：否则会被当成「没有 frontmatter」，update 把其余的键全冲掉。
+     *  CRLF 文件最后一个键后面会剩一个裸 \r（它夹在 \n 和 --- 之间），不去掉的话值里带着回车 */
     static String frontmatterOf(String text){
-        if(text==null||!text.startsWith("---"))return null;
-        int end=text.indexOf("\n---",3);
-        return end<0?null:text.substring(3,end);
+        if(text==null)return null;
+        String body=text.startsWith("\uFEFF")?text.substring(1):text;
+        if(!body.startsWith("---"))return null;
+        int end=body.indexOf("\n---",3);
+        return end<0?null:body.substring(3,end).replace("\r\n","\n").replace("\r","\n");
     }
     private static String render(java.util.Map<String,String> entries){
         StringBuilder out=new StringBuilder();
@@ -177,9 +181,13 @@ public final class SkillAdminTool implements Tool {
         return key.isEmpty()||key.contains(" ")||key.contains("\t")?null:key;
     }
     private static boolean indented(String line){return line.startsWith(" ")||line.startsWith("\t");}
-    /** 单个字符串的 YAML 写法（SnakeYAML 负责引号与转义：含冒号、#、前后空格的一律加引号） */
+    /** 单个字符串的 YAML 写法（SnakeYAML 负责引号与转义：含冒号、#、前后空格的一律加引号）。
+     *  不折行：默认到 80 列就折，而单独 dump 一个字符串时续行是顶格的，放进 frontmatter 就成了不合法的 YAML，
+     *  下次扫描整份技能的高级字段全丢 */
     private static String yamlScalar(String value){
-        String dumped=new org.yaml.snakeyaml.Yaml().dump(value==null?"":value);
+        org.yaml.snakeyaml.DumperOptions options=new org.yaml.snakeyaml.DumperOptions();
+        options.setSplitLines(false);
+        String dumped=new org.yaml.snakeyaml.Yaml(options).dump(value==null?"":value);
         int end=dumped.indexOf("\n...\n");
         return end>=0?dumped.substring(0,end):dumped.trim();
     }
