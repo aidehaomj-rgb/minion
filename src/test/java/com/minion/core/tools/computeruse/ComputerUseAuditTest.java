@@ -7,6 +7,7 @@ import com.minion.core.tools.PermissionCheck;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.ValidationResult;
+import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -48,6 +49,7 @@ public class ComputerUseAuditTest {
         @Override public PermissionCheck checkPermissions(JsonObject args,
                 com.minion.core.security.permission.PermissionContext ctx) { return PermissionCheck.deny("fake-deny"); }
         @Override public int maxResultSizeChars() { return 123; }
+        @Override public String riskDetail(JsonObject args) { return "fake-risk"; }
     }
 
     private static JsonObject args(String json) { return JsonParser.parseString(json).getAsJsonObject(); }
@@ -115,6 +117,59 @@ public class ComputerUseAuditTest {
         assertFalse(auditor.validateInput(a).ok);
         assertEquals(PermissionCheck.Outcome.DENY, auditor.checkPermissions(a, null).outcome);
         assertEquals(123, auditor.maxResultSizeChars());
+        assertEquals("高危确认卡上的具体理由也要原样带过去", "fake-risk", auditor.riskDetail(a));
+    }
+
+    /** 假的 Screen / Mouse：只走会话的观察账本，不截屏、不点鼠标 */
+    private static Tool fake(final String name, final ComputerUseSession session, final String[] latest) {
+        return new Tool() {
+            @Override public String name() { return name; }
+            @Override public String description() { return "fake"; }
+            @Override public JsonObject schema() { return new JsonObject(); }
+            @Override public ToolResult execute(JsonObject args) {
+                if ("Screen".equals(name)) {
+                    latest[0] = session.observe(new java.awt.Rectangle(0, 0, 10, 10), 1.0).id;
+                    return ToolResult.success("observationId=" + latest[0]);
+                }
+                return session.observation(latest[0]) != null ? ToolResult.success("clicked")
+                        : ToolResult.error("缺少有效的 observationId，或该截图已被后续操作作废");
+            }
+        };
+    }
+
+    /** Screen 自己产出新的观察：经审计包装后这份观察必须还在，下一次 Mouse 才能用它。
+     *  W12 改写 keepsObservation 时把 Screen 漏了，Screen → Mouse 整条链路都报「截图已被作废」 */
+    @Test
+    public void screenObservationSurvivesTheAuditorSoTheNextClickIsAccepted() throws Exception {
+        ComputerUseSession session = new ComputerUseSession();
+        String[] latest = {null};
+        ComputerUseConfig config = new ComputerUseConfig();
+        Tool screen = new ComputerUseAuditor(fake("Screen", session, latest), config, session);
+        Tool mouse = new ComputerUseAuditor(fake("Mouse", session, latest), config, session);
+
+        assertTrue(screen.execute(args("{\"action\":\"screenshot\"}")).ok);
+        assertTrue("Screen 刚产出的观察不能被审计包装器作废", mouse.execute(args("{\"action\":\"click\"}")).ok);
+        assertFalse("会改界面的动作之后，旧观察照旧作废", mouse.execute(args("{\"action\":\"click\"}")).ok);
+    }
+
+    /** 经 ComputerUsePlugin.createTools() 包装的真实 Screen：截图成功后会话里那份观察必须还在。
+     *  需要能截屏的桌面（无头环境跳过）；只截图，不点鼠标、不按键 */
+    @Test
+    public void pluginWrappedScreenKeepsItsObservation() throws Exception {
+        Assume.assumeFalse(java.awt.GraphicsEnvironment.isHeadless());
+        Tool screen = null;
+        for (Tool tool : new com.minion.core.tools.plugin.ComputerUsePlugin(new ComputerUseConfig(), () -> { })
+                .createTools(new com.minion.core.tools.plugin.ToolContext(null, null, null, null)))
+            if ("Screen".equals(tool.name())) screen = tool;
+        ToolResult shot = screen.execute(args("{\"action\":\"screenshot\"}"));
+        Assume.assumeTrue("这台机器截不了屏，跳过: " + shot.output, shot.ok);
+
+        java.lang.reflect.Field field = ComputerUseAuditor.class.getDeclaredField("session");
+        field.setAccessible(true);
+        ComputerUseSession session = (ComputerUseSession) field.get(screen);
+        int at = shot.output.indexOf("observationId=");
+        String id = shot.output.substring(at + "observationId=".length(), shot.output.indexOf('；', at));
+        assertNotNull("Screen 刚产出的观察不能被审计包装器作废", session.observation(id));
     }
 
     /** 审计条目捕获：tool/action/参数摘要/前台标题 */

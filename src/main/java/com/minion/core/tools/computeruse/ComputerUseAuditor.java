@@ -49,6 +49,8 @@ public final class ComputerUseAuditor implements Tool {
     @Override public PermissionCheck checkPermissions(JsonObject args,
             com.minion.core.security.permission.PermissionContext ctx) { return delegate.checkPermissions(args, ctx); }
     @Override public int maxResultSizeChars() { return delegate.maxResultSizeChars(); }
+    /** 高危确认卡上的具体理由（比如哪一步动了什么）也要原样带过去，否则界面只剩笼统的「高危操作」 */
+    @Override public String riskDetail(JsonObject args) { return delegate.riskDetail(args); }
 
     @Override public ToolResult execute(JsonObject args) throws Exception {
         String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
@@ -81,7 +83,12 @@ public final class ComputerUseAuditor implements Tool {
     }
 
     private static boolean keepsObservation(String tool, String action, ToolResult result) {
-        return "Window".equals(tool) && "ui_tree".equals(action) && result != null && result.ok;
+        if (result == null || !result.ok) return false;   // 没产出新观察的调用照旧作废旧观察
+        // Screen 自己产出一份新的观察（之后的 Mouse 点击 / 拖拽靠它核对前台窗口），成功时不能作废。
+        // W12 改写这里时把 Screen 漏了，Screen → Mouse 整条链路都报「截图已被作废」
+        if ("Screen".equals(tool)) return true;
+        // ui_tree 例外：它只读，而且自己产出一份新的观察（之后的 click_control 靠它核对前台窗口）
+        return "Window".equals(tool) && "ui_tree".equals(action);
     }
 
     /** 审计保留安全的动作和数值参数；任意其他字符串（尤其 text）只记长度，绝不记正文。 */
