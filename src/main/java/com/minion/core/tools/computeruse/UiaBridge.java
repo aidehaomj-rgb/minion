@@ -462,11 +462,12 @@ public final class UiaBridge implements UiaClient {
         "    if ($found -eq $null) { Fail 'control not found: the window changed since ui_tree' }",
         "    $f = $found.GetUpdatedCache($cr)",
         // 环境变量为空时 PowerShell 里读到的是 $null，控件自己的 AutomationId / ClassName 也可能是 $null 或空串：
-        // 两边都转成字符串再比，免得 $null 与 '' 被判成“变了”
+        // 两边都转成字符串再比，免得 $null 与 '' 被判成“变了”。右边以前漏了转换：没有 AutomationId / ClassName 的控件
+        // 一律被判成“变了”，动作根本做不了（2026-12-09 审计 P1 #24）
         "    $typ = [string]$env:MINION_UIA_TYPE; $aid = [string]$env:MINION_UIA_AUTOMATIONID; $cls = [string]$env:MINION_UIA_CLASS",
         "    if ($typ -ne [string]$f.Cached.ControlType.Id) { Fail 'control changed: type' }",
-        "    if ($aid -ne $f.Cached.AutomationId) { Fail 'control changed: automation id' }",
-        "    if ($cls -ne $f.Cached.ClassName) { Fail 'control changed: class' }",
+        "    if ($aid -ne [string]$f.Cached.AutomationId) { Fail 'control changed: automation id' }",
+        "    if ($cls -ne [string]$f.Cached.ClassName) { Fail 'control changed: class' }",
         "    $fr = Line 'T' 0 $d (Rid $found) $f",
         "    if ($op -eq 'locate') {",
         "      $inside = 0; $cx = 0; $cy = 0; $hit = $null",
@@ -501,7 +502,10 @@ public final class UiaBridge implements UiaClient {
         "      $p = $null",
         "      if (-not $f.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { Fail 'no ValuePattern: use click_control then Keyboard' }",
         "      if ($p.Current.IsReadOnly) { Fail 'the control is read-only' }",
-        "      $p.SetValue($env:MINION_UIA_VALUE)",
+        // 环境变量为空时读到的是空串还是 $null 跟 PowerShell / .NET 的版本有关（本机 PS 5.1 上是空串）。
+        // 转成字符串，保证交给 SetValue 的一定是个字符串（[string]$null 是空串）；清空输入框就是靠它
+        "      $val = [string]$env:MINION_UIA_VALUE",
+        "      $p.SetValue($val)",
         "      $w.WriteLine('R' + $TAB + 'setValue')",
         "    }",
         "  }",
