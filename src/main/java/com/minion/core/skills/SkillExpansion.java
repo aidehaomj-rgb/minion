@@ -42,6 +42,32 @@ public final class SkillExpansion {
         return out.toString();
     }
 
+    /**
+     * 变量替换与输出回填一次走完（2026-12-09 审计 P1 #6）：正文段做变量替换，标记处放第 i 条命令的输出。
+     * 变量值和命令输出都是数据，放进去之后不再扫描——参数里夹带的 `` !`…` `` 保持字面文本，
+     * 命令输出里的 $ARGUMENTS 之类也不会被再替换一遍。调用方只能传 SKILL.md 原文里提取到的命令的输出。
+     */
+    public static String expandWithOutputs(String body, List<String> outputs, String argumentsText,
+            Map<String, String> named, Path skillDir, String sessionId) {
+        if (body == null) return "";
+        StringBuilder out = new StringBuilder(body.length());
+        Matcher inject = SHELL_INJECTION.matcher(body);
+        int copied = 0, index = 0;
+        while (inject.find()) {
+            out.append(substituteVariables(body.substring(copied, inject.start()),
+                    argumentsText, named, skillDir, sessionId));
+            String output = outputs != null && index < outputs.size() ? outputs.get(index) : "";
+            if (output == null) output = "";
+            if (output.length() > 4000) output = output.substring(0, 4000) + "…(截断)";
+            out.append(output);
+            index++;
+            copied = inject.end();
+        }
+        out.append(substituteVariables(body.substring(copied),
+                argumentsText, named, skillDir, sessionId));
+        return out.toString();
+    }
+
     private static String substituteVariables(String text, String argumentsText,
             Map<String, String> named, Path skillDir, String sessionId) {
         String s = text.replace("$ARGUMENTS", argumentsText == null ? "" : argumentsText);

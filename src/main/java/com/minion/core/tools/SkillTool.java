@@ -138,7 +138,10 @@ public class SkillTool implements Tool {
         // synchronized：与主循环检查点 add 并发（ArrayList 非线程安全）
         boolean already = false;
         synchronized (loop.messages()) {
-            String version = SkillResidency.contentVersion(expanded);
+            // 版本按“入历史的那份正文”算（基目录提示 + 展开后的正文，与 drainPendingSkillLoads 记的是同一份）。
+            // 以前只算展开后的正文，磁盘上的技能带着基目录提示，两边永远对不上，判重恒失败
+            //（2026-12-09 审计 P1 #5）：每次都回报“已加载”，fork / 内联 shell 也每次重跑
+            String version = SkillResidency.contentVersion(baseDirHeader(skill) + expanded);
             already = loop.contextManager() == null
                     ? SkillResidency.isResident(loop.messages(), skill.name, version)
                     : loop.contextManager().isSkillResident(loop.messages(), skill.name, version);
@@ -186,6 +189,10 @@ public class SkillTool implements Tool {
         if (skill.isFork())
             return ToolResult.errorWithoutSideEffects("技能 " + skill.name + " 声明为 context: fork（要另起子代理执行）；子 Agent 不能再嵌套派发，未加载。"
                     + "需要执行时交回主 Agent 加载");
+        // 内联 shell 只看 SKILL.md 原文：参数里夹带的标记是字面文本，不因此拒绝（与主 Agent 的 expandBody 同口径）
+        if (!SkillExpansion.extractShellInjections(skill.instructions == null ? "" : skill.instructions).isEmpty())
+            return ToolResult.errorWithoutSideEffects("技能 " + skill.name + " 含内联 shell 注入；子 Agent 只读加载不执行 shell，未加载。"
+                    + "需要执行时交回主 Agent 加载");
         String expanded;
         try {
             Path skillDir = skill.file == null || skill.file.isEmpty() ? null : Paths.get(skill.file).getParent();
@@ -194,9 +201,6 @@ public class SkillTool implements Tool {
         } catch (Exception failed) {
             return ToolResult.error("技能正文展开失败: " + failed.getMessage());
         }
-        if (!SkillExpansion.extractShellInjections(expanded).isEmpty())
-            return ToolResult.errorWithoutSideEffects("技能 " + skill.name + " 含内联 shell 注入；子 Agent 只读加载不执行 shell，未加载。"
-                    + "需要执行时交回主 Agent 加载");
         String body = "<skill name=\"" + skill.name + "\">\n" + baseDirHeader(skill) + expanded + "\n</skill>"
                 + (argsText == null ? "" : "\n\n用户参数: " + argsText);
         if (body.length() > SUB_AGENT_MAX_CHARS)
@@ -205,8 +209,8 @@ public class SkillTool implements Tool {
         return ToolResult.success(body);
     }
 
-    /** §7.1 二级加载：正文前置技能基目录提示（模型据此自行 Read 资源文件） */
-    private static String baseDirHeader(Skill skill) {
+    /** §7.1 二级加载：正文前置技能基目录提示（模型据此自行 Read 资源文件）。包内可见：判重测试要按入历史的同一份正文建模 */
+    static String baseDirHeader(Skill skill) {
         if (skill.file == null || skill.file.isEmpty()) return "";
         Path dir = Paths.get(skill.file).getParent();
         return dir == null ? "" : ("技能基目录: " + dir + "\n\n");
@@ -216,11 +220,12 @@ public class SkillTool implements Tool {
     private String expandBody(Skill skill, String argsText, Map<String, String> named) throws Exception {
         Path skillDir = skill.file == null || skill.file.isEmpty()
                 ? null : Paths.get(skill.file).getParent();
-        String expanded = SkillExpansion.expand(
-                skill.instructions == null ? "" : skill.instructions,
-                argsText, named, skillDir, loop.session().id);
-        List<String> injections = SkillExpansion.extractShellInjections(expanded);
-        if (injections.isEmpty()) return expanded;
+        String raw = skill.instructions == null ? "" : skill.instructions;
+        // 内联 shell 只认 SKILL.md 里写死的（2026-12-09 审计 P1 #6）：以前从替换后的正文里提取，
+        // 用户参数 / 命名参数里夹带的 !`…` 会被当成技能自己的注入执行——没有内联 shell 的技能也能因此跑命令，
+        // 而且 /skill 分发按“正文里有没有注入”决定是否挪出界面线程，这条路上命令是在界面线程上同步跑的
+        List<String> injections = SkillExpansion.extractShellInjections(raw);
+        if (injections.isEmpty()) return SkillExpansion.expand(raw, argsText, named, skillDir, loop.session().id);
         SkillExpansion.ShellRunner runner = loop.skillShellRunner;
         if (!skill.shellInjectionAllowed())
             throw new IllegalStateException("技能 " + skill.name + " 来自插件/MCP，默认禁止内联 shell 注入（§7.1）");
@@ -229,7 +234,8 @@ public class SkillTool implements Tool {
                     + "（Shell 分析器→权限→信任），已拒绝展开");
         java.util.List<String> outputs = new java.util.ArrayList<String>();
         for (String command : injections) outputs.add(runner.run(command));   // 任一拒绝即抛
-        return SkillExpansion.substituteShellOutputs(expanded, outputs);
+        // 变量替换与输出回填一次走完：参数里夹带的标记保持字面文本（不再被按位置抹掉），命令输出也不再被替换一遍
+        return SkillExpansion.expandWithOutputs(raw, outputs, argsText, named, skillDir, loop.session().id);
     }
 
     /** §7.1 fork：复用主会话已经装配好的工具及权限链，再按 allowed-tools 收窄。

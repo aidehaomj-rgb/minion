@@ -375,6 +375,11 @@ final class PromptAssembler {
         java.nio.file.Path bound = agentLoop.workspace == null ? null
                 : java.nio.file.Paths.get(agentLoop.workspace.workDir());
         for (Skill nested : activation.discoverNestedWithin(touched, bound)) {
+            // 带 paths 的技能按路径门控（2026-12-09 审计 P1 #4）：向上发现会一路扫到工作区根的 .minion/skills，
+            // 那里的条件技能不在会话快照里，以前读任意文件都会被“发现”并提示模型，paths 门控形同虚设。
+            // 现在被触碰的文件不匹配它的 paths 就不收纳（匹配的顶层条件技能已由上面的 onFileTouched 激活）
+            if (nested.isConditional()
+                    && !com.minion.core.skills.SkillPathActivation.matchesAny(nested, touched.toString())) continue;
             boolean alreadyVisible = false;   // 会话快照里已有的（顶层项目技能）不用再提示
             for (Skill s : agentLoop.allSkills) if (s.name.equalsIgnoreCase(nested.name)) { alreadyVisible = true; break; }
             if (!alreadyVisible && activation.adopt(nested)) newly.add(nested);

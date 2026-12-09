@@ -41,9 +41,12 @@ public class SkillToolResidencyP0CTest {
         current = new Skill("review", "当前技能", "当前版本技能规则", "skills/review/SKILL.md");
         loop.setAllSkills(Collections.singletonList(current));
     }
+    /** 历史里的技能消息按生产口径建模（SkillTool.load 入队、drainPendingSkillLoads 入历史的是同一份）：
+     *  正文 = 技能基目录提示 + 展开后的正文，版本也按这一份算 */
     private Message loaded(Skill skill, String task, long revision) {
-        Message m = Message.skill("<skill name=\"" + skill.name + "\">\n" + skill.instructions + "\n</skill>",
-                skill.name, skill.file, SkillResidency.contentVersion(skill.instructions));
+        String body = SkillTool.baseDirHeader(skill) + skill.instructions;
+        Message m = Message.skill("<skill name=\"" + skill.name + "\">\n" + body + "\n</skill>",
+                skill.name, skill.file, SkillResidency.contentVersion(body));
         m.taskId = task; m.taskRevision = revision; return m;
     }
     private ToolResult load() {
@@ -64,7 +67,8 @@ public class SkillToolResidencyP0CTest {
         Skill previous = new Skill("review", "旧技能", "旧正文不能冒充新正文", current.file);
         Message old = loaded(previous, "current", 2); loop.messages().add(old);
         assertTrue(load().output.contains("已加载技能"));
-        assertEquals(previous.instructions, old.content.substring(old.content.indexOf('\n') + 1, old.content.indexOf("\n</skill>")));
+        assertEquals(SkillTool.baseDirHeader(previous) + previous.instructions,
+                old.content.substring(old.content.indexOf('\n') + 1, old.content.indexOf("\n</skill>")));
         loop.messages().clear(); loop.messages().add(loaded(current, "current", 2));
         cm.setActiveSkills(Collections.<String>emptyList());
         assertTrue(load().output.contains("已加载技能"));
