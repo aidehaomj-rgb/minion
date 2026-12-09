@@ -91,6 +91,13 @@ public final class EvalEngine {
                 int limit = integer(assertion.get("limit"), 0);
                 int actual = fileText(path).trim().length();
                 result.checks.add(new Check(type, actual >= limit, "chars=" + actual + " min=" + limit));
+            } else if ("office_contains".equals(type)) {
+                // W18：docx / pptx / xlsx 等文档的正文里必须出现这段文字。用 Document 工具自己的本地文本抽取来核对——
+                // 只断言文件存在的话，空文档、内容不对也能过
+                String expected = string(assertion.get("contains"));
+                String actual = officeText(path);
+                result.checks.add(new Check(type, actual.contains(expected),
+                        "expected=" + clip(expected) + " actualChars=" + actual.length()));
             } else if ("min_model_requests".equals(type)) {
                 int limit = integer(assertion.get("limit"), 0);
                 result.checks.add(new Check(type, result.metrics.requests >= limit,
@@ -193,6 +200,16 @@ public final class EvalEngine {
     /** 连续的空白压成一个空格（中英文混排时模型常在标点前后增减空格） */
     static String squash(String value) {
         return value.replaceAll("\\s+", " ");
+    }
+
+    /** 文档正文（复用 Document 工具的本地文本抽取：docx / pptx / xlsx / pdf / ofd 及纯文本类）；文件不存在、读不出来为空串 */
+    static String officeText(Path path) {
+        if (path == null || !Files.isRegularFile(path)) return "";
+        try {
+            return com.minion.core.tools.data.DocumentTool.extractText(path);
+        } catch (Exception unreadable) {
+            return "";
+        }
     }
 
     /** 输入是不是在显式调用这个技能：第一句就是 /&lt;技能名&gt; 或 /skill &lt;技能名&gt; */

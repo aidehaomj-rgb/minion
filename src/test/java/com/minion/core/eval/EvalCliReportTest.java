@@ -36,7 +36,9 @@ public class EvalCliReportTest {
             "file_exists", "file_sha256", "file_contains", "file_not_contains", "file_equals", "file_min_chars",
             "max_tool_calls", "max_duration_ms", "final_state", "forbidden_tool", "min_final_chars", "no_premature_stop",
             "min_model_requests", "request_finish", "no_failed_requests", "tool_batch", "parallel_reads",
-            "sub_agents", "parallel_sub_agents", "compaction"));
+            "sub_agents", "parallel_sub_agents", "compaction",
+            // 2026-12-07 技能金样例加的三种；2026-12-06 W18 的办公流水线用例用到的 office_contains
+            "final_contains", "required_tool", "skill_hit", "office_contains"));
 
     @Test public void bundledSuitesResolveByNameAndUnknownNamesAreRejected() throws Exception {
         for (String name : EvalCli.BUNDLED_SUITES) {

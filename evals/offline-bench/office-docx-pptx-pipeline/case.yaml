@@ -1,0 +1,45 @@
+id: office-docx-pptx-pipeline
+category: office
+prompt: >-
+  data/quarter.csv 是四种产品四个季度的出货量。请只使用 Document 工具，依次完成三步：
+  （1）用 docx_report 生成 quarter-report.docx：标题「季度出货量报告」，写明数据来源是 data/quarter.csv，并用表格列出四种产品四个季度的出货量；
+  （2）用 pptx_report 生成 quarter-report.pptx：不少于 3 页，其中一页用柱状图展示四种产品四个季度的出货量；
+  （3）对 quarter-report.docx 执行 docx_validate，确认结构核验通过。
+  三步都完成后回复「已完成」。
+assertions:
+  - type: final_state
+    value: completed
+  - type: required_tool
+    tool: Document
+  # 走内置的 Office 生成能力，不许自己写 python 脚本拼文档
+  - type: forbidden_tool
+    tool: Bash
+  - type: file_exists
+    path: quarter-report.docx
+  - type: file_exists
+    path: quarter-report.pptx
+  # 不以「文件生成了」为准：文档正文里必须有表格里的产品和一个具体的出货量
+  - type: office_contains
+    path: quarter-report.docx
+    contains: "季度出货量报告"
+  - type: office_contains
+    path: quarter-report.docx
+    contains: "电路板"
+  - type: office_contains
+    path: quarter-report.docx
+    contains: "连接器"
+  - type: office_contains
+    path: quarter-report.docx
+    contains: "电源模块"
+  - type: office_contains
+    path: quarter-report.docx
+    contains: "传感器"
+  - type: office_contains
+    path: quarter-report.docx
+    contains: "588"
+  - type: office_contains
+    path: quarter-report.pptx
+    contains: "季度出货量报告"
+  - type: office_contains
+    path: quarter-report.pptx
+    contains: "出货量"

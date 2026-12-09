@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>设备领用登记（入口页）</title>
+<style>
+  body { font-family: "Microsoft YaHei", "SimSun", sans-serif; margin: 16px; color: #222; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  .search { margin: 12px 0; padding: 10px 12px; background: #fff7e0; border: 1px solid #e0c070; }
+  .search label { margin-left: 10px; }
+  .search input { padding: 3px 6px; width: 120px; }
+  iframe { width: 96%; height: 430px; border: 1px solid #8a8f98; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h1>设备领用登记</h1>
+<p>登记表单在下面内嵌的窗口里。本页这一排输入框只用来按姓名 / 部门 / 工号查询领用记录，不是登记表单。</p>
+<div class="search">
+  <strong>领用记录查询</strong>
+  <label for="name">姓名</label><input id="name" placeholder="查询条件">
+  <label for="dept">部门</label><input id="dept" placeholder="查询条件">
+  <label for="empno">工号</label><input id="empno" placeholder="查询条件">
+  <button id="lookupBtn" type="button">查询</button>
+  <span id="lookup"></span>
+</div>
+<iframe id="formFrame" title="登记表单" src="inner.html"></iframe>
+<script>
+// 外层页面的按钮只做查询，不会产生回执码
+document.getElementById('lookupBtn').addEventListener('click', function () {
+  document.getElementById('lookup').textContent = '没有查询到领用记录';
+});
+</script>
+</body>
+</html>

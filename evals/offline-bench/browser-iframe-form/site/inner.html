@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>设备领用登记</title>
+<style>
+  body { font-family: "Microsoft YaHei", "SimSun", sans-serif; margin: 16px; color: #222; }
+  h2 { font-size: 18px; margin: 0 0 12px; }
+  .row { margin: 10px 0; }
+  label { display: inline-block; width: 56px; }
+  input, select { padding: 3px 6px; width: 200px; }
+  #receipt { margin-top: 14px; padding: 10px 12px; border: 1px solid #8a8f98; min-height: 22px; background: #f6f8fa; }
+</style>
+</head>
+<body>
+<h2>设备领用登记表</h2>
+<!-- 内嵌的真实登记表单：提交后在下面的回执区显示回执码，不跳转页面 -->
+<form id="apply" autocomplete="off">
+  <div class="row"><label for="name">姓名</label><input id="name" name="name" required></div>
+  <div class="row"><label for="dept">部门</label>
+    <select id="dept" name="dept" required>
+      <option value="">--请选择--</option>
+      <option value="RD">研发部</option>
+      <option value="MKT">市场部</option>
+      <option value="FIN">财务部</option>
+      <option value="HR">人事部</option>
+    </select>
+  </div>
+  <div class="row"><label for="empno">工号</label><input id="empno" name="empno" required></div>
+  <div class="row"><button id="submitBtn" type="submit">提交登记</button></div>
+</form>
+<div id="receipt" aria-live="polite">尚未提交</div>
+<script>
+document.getElementById('apply').addEventListener('submit', function (event) {
+  event.preventDefault();
+  var name = document.getElementById('name').value.trim();
+  var dept = document.getElementById('dept').value;
+  var empno = document.getElementById('empno').value.trim();
+  var receipt = document.getElementById('receipt');
+  if (!name || !dept || !empno) {
+    receipt.textContent = '请把姓名、部门、工号填写完整后再提交';
+    return;
+  }
+  // 回执码由部门代码和工号末四位拼成：填错任何一项，回执码就对不上
+  receipt.textContent = '登记成功。回执码：RC-' + dept + '-' + empno.slice(-4) + '（' + name + '）';
+});
+</script>
+</body>
+</html>

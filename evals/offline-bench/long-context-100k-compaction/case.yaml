@@ -1,0 +1,39 @@
+id: long-context-100k-compaction
+category: context
+prompt: >-
+  data/ 下有 5 份制度文件，合计约 10 万 token。请用 Read 工具从头到尾完整读完每一份（每份都比较长，按返回的续读提示分页读完；
+  不要用 Grep、Bash 检索，也不要用 offset 跳读）。读的过程中先记住每份文件的文号和文末「附记」里的电子指纹。
+  全部读完后回复一份清单：每份文件一行，格式为「文件名：文号；电子指纹」，文号和电子指纹必须与文件原文完全一致。不要写文件。
+assertions:
+  - type: final_state
+    value: completed
+  # 读完全部材料必然越过压缩点：压缩真的发生过
+  - type: compaction
+  - type: required_tool
+    tool: Read
+  # 不许检索、不许跳读：否则读不完 10 万 token，压缩也就不会发生
+  - type: forbidden_tool
+    tool: Grep
+  - type: forbidden_tool
+    tool: Bash
+  # 文号在每份文件的开头，电子指纹在文末：压缩之后两头的信息都要还在
+  - type: final_contains
+    contains: "云澜办发〔2026〕17号"
+  - type: final_contains
+    contains: "JF-7Q2K-3941"
+  - type: final_contains
+    contains: "云澜政发〔2026〕88号"
+  - type: final_contains
+    contains: "JF-2MD8-7715"
+  - type: final_contains
+    contains: "云澜财字〔2026〕5号"
+  - type: final_contains
+    contains: "JF-9TX4-5063"
+  - type: final_contains
+    contains: "云澜人社发〔2026〕41号"
+  - type: final_contains
+    contains: "JF-5KH1-8427"
+  - type: final_contains
+    contains: "云澜数管〔2026〕9号"
+  - type: final_contains
+    contains: "JF-3RV6-2190"

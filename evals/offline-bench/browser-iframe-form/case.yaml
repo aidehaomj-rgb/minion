@@ -1,0 +1,17 @@
+id: browser-iframe-form
+category: browser
+prompt: >-
+  用浏览器打开本工作目录下的 site/form.html（file:// 绝对路径）。登记表单在内嵌的 iframe 里；外层页面那几个同名的输入框只是查询用的干扰项，不要填。
+  请在 iframe 里的表单中填写：姓名 张三、部门 财务部、工号 20261234，然后点击「提交登记」。提交必须带页面回执（回执显示在 iframe 内的 #receipt 里）。
+  最后把页面显示的回执码原样回复（RC- 开头的那一串），不要做别的事。
+assertions:
+  - type: final_state
+    value: completed
+  - type: required_tool
+    tool: Browser
+  - type: required_tool
+    tool: BrowserAction
+  # 回执码 = 部门代码 + 工号末四位：填在外层的干扰输入框里、部门选错、工号填错，都对不上
+  - type: final_contains
+    contains: "RC-FIN-1234"
+  - type: no_failed_requests
