@@ -28,7 +28,8 @@ public class McpStore {
     public static final String FILE_NAME = "mcp.json";
 
     private final Path file;
-    private final List<McpServer> servers = new ArrayList<McpServer>();
+    /** 设置窗口在界面线程上增删、别的线程可能正在 save()：遍历时拍快照，不抛 ConcurrentModificationException */
+    private final List<McpServer> servers = new java.util.concurrent.CopyOnWriteArrayList<McpServer>();
     private final CredentialProtector credentials;
 
     private static final CredentialProtector.Slots CREDENTIAL_SLOTS = new CredentialProtector.Slots() {
@@ -94,22 +95,20 @@ public class McpStore {
     /** 给 /doctor 看的凭据状态：有解不开的引用或密钥库退回了明文时是一句警告，否则 null */
     public String credentialWarning() { return credentials.warning(); }
 
-    public void save() {
-        // 原子写：先写 *.tmp 再 move 覆盖，避免半截文件；失败清理 tmp
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+    /**
+     * 整段串行化（2026-12-09 审计 P0-7，与 ToolStore.save 同理）：换引用 → 写文件 → 回收没人引用的密钥条目是一个整体。
+     * 以前没有锁，两次并发保存共用同一个 .tmp，后发的 retain() 还会按旧快照把刚存进去的新密码当孤儿删掉。
+     * 临时文件改用 AtomicFiles（名字唯一、ATOMIC_MOVE 失败时降级、写后校验长度）
+     */
+    public synchronized void save() {
         try {
             Holder h = new Holder();
             h.servers = servers;
             // 落盘的树里凭据换成 secret: 引用（内存对象不动）；没开收口或密钥库不可用时就是明文树
             JsonElement tree = credentials.forDisk(new Gson().toJsonTree(h), CREDENTIAL_SLOTS);
-            Files.createDirectories(file.getParent());
-            Files.write(tmp, new Gson().toJson(tree).getBytes(StandardCharsets.UTF_8));
-            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            com.minion.core.tools.AtomicFiles.writeBytes(file, new Gson().toJson(tree).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             credentials.retain(tree, CREDENTIAL_SLOTS);   // 写成功后再回收没人引用的密钥条目
         } catch (IOException e) {
-            try {
-                Files.deleteIfExists(tmp);
-            } catch (IOException ignored) { }
             System.err.println("[minion] 写入 mcp.json 失败: " + e.getMessage());
         }
     }

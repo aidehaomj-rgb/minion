@@ -147,11 +147,15 @@ public final class CredentialProtector {
     }
 
     /**
-     * 落盘前调用：返回可以写进文件的树（明文已换成引用）。没开收口、或密钥库不可用时原样返回，也就是明文。
+     * 落盘前调用：返回可以写进文件的树（明文已换成引用）。没开收口、或密钥库不可用时返回明文树。
      * 内存里的值一律当明文处理——里面从来不会是引用（没解开的占位在内存里是空串）。
+     *
+     * <p>没解开的占位要原样带回文件（2026-12-09 审计 P0-5）：以前这两条分支直接把内存树交出去，
+     * 占位在内存里是空串，保存一次文件里的 secret: 引用就没了——密钥库恢复之后也接不回来。
+     * 返回的永远是副本，内存树不动（内存里不能出现 secret: 字样，连接会拿它当密码用）
      */
     public JsonElement forDisk(JsonElement plain, Slots slots) {
-        if (!active()) return plain;
+        if (!active()) return restoreUnresolved(plain.deepCopy(), slots);
         fallback = null;
         JsonElement copy = plain.deepCopy();
         try {
@@ -171,8 +175,18 @@ public final class CredentialProtector {
             // 中途失败也不写半截：整棵树退回明文。已经转存进密钥库的那几条是无害的多余副本
             fallback = "密钥库不可用，凭据按明文保存在配置文件里: " + unavailable.getMessage();
             DiagnosticLog.warn("credentials", "密钥库不可用，凭据按明文落盘: " + unavailable.getMessage());
-            return plain;
+            return restoreUnresolved(plain.deepCopy(), slots);
         }
+    }
+
+    /** 明文树里空着的敏感格，如果是没解开的占位就把它写回去；用户重新填过的不动，占位记录随之清掉 */
+    private JsonElement restoreUnresolved(JsonElement tree, Slots slots) {
+        for (Slot slot : slots.of(tree)) {
+            String kept = slot.text().isEmpty() ? unresolved.get(slot.ref) : null;
+            if (kept != null) slot.set(kept);
+            else unresolved.remove(slot.ref);
+        }
+        return tree;
     }
 
     /**

@@ -257,11 +257,22 @@ public final class SecretStore {
         atomicWrite(file, gson.toJson(map).getBytes(StandardCharsets.UTF_8));
     }
 
+    /** 先写 *.tmp 再 move 覆盖（调用方都是 synchronized，固定名字的 tmp 不会被并发踩）。
+     *  2026-12-09 审计 P0-7：ATOMIC_MOVE 在不支持的文件系统上会直接抛 AtomicMoveNotSupportedException，
+     *  以前整次保存就失败了；现在退回普通替换 move，任何失败都把 tmp 清掉 */
     private static void atomicWrite(Path target, byte[] data) throws Exception {
         Files.createDirectories(target.getParent());
         Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
-        Files.write(tmp, data);
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        try {
+            Files.write(tmp, data);
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException noAtomic) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            try { Files.deleteIfExists(tmp); } catch (Exception ignored) { }
+        }
     }
 
     private static String valid(String name) {

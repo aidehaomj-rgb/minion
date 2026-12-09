@@ -292,6 +292,99 @@ public class CredentialMigrationTest {
         assertTrue(after.credentialWarning().contains("2 项凭据无法解密"));
     }
 
+    /** 审计 P0-5：密钥库够不着（没接 / 收口关着 / 保存到一半才失败）的时候保存，解不开的占位照样留在文件里 */
+    @Test public void unresolvedReferencesSurviveSavesWhileTheVaultIsUnreachable() throws Exception {
+        String prodRef = ref(SecretRef.MANAGED_PREFIX + "tools", "mysql", SecretRef.slug("prod"), "password");
+        String reportRef = ref(SecretRef.MANAGED_PREFIX + "tools", "mysql", SecretRef.slug("报表 库"), "password");
+        String authRef = ref(SecretRef.MANAGED_PREFIX + "mcp", SecretRef.slug("wiki"), "h", SecretRef.slug("Authorization"));
+
+        // 1) 没接密钥库（load(jar)）：引用解不开，内存里是空串
+        Path bare = jar("no-vault");
+        write(bare.resolve("tools.json"), TOOLS_PLAIN);
+        write(bare.resolve("mcp.json"), MCP_PLAIN);
+        ToolStore.load(bare, vault(bare, new MockDpapi()), true);     // 先正常迁移成引用
+        McpStore.load(bare, vault(bare, new MockDpapi()), true);
+        ToolStore bareTools = ToolStore.load(bare);
+        McpStore bareMcp = McpStore.load(bare);
+        assertEquals("", source(bareTools, "mysql", "prod").password);
+        assertEquals("", bareMcp.list().get(0).headers.get("Authorization"));
+        bareTools.save();
+        bareMcp.save();
+        assertTrue("没接密钥库时保存，引用要原样留在 tools.json 里",
+                read(bare.resolve("tools.json")).contains("\"password\": \"secret:" + prodRef + "\""));
+        assertTrue(read(bare.resolve("mcp.json")).contains("\"Authorization\":\"secret:" + authRef + "\""));
+        // 用户重新填过的那一格按明文落盘，其余占位不动
+        source(bareTools, "mysql", "prod").password = "typed-without-vault";
+        bareTools.save();
+        String onDisk = read(bare.resolve("tools.json"));
+        assertTrue(onDisk, onDisk.contains("\"password\": \"typed-without-vault\""));
+        assertTrue(onDisk, onDisk.contains("\"password\": \"secret:" + reportRef + "\""));
+
+        // 2) 收口关着（credentials.protect=false），而密钥库里的条目又丢了
+        Path off = jar("protect-off-locked");
+        write(off.resolve("tools.json"), TOOLS_PLAIN);
+        SecretStore offSecrets = vault(off, new MockDpapi());
+        ToolStore.load(off, offSecrets, true);
+        Files.delete(off.resolve(".minion/secrets.json"));
+        ToolStore offTools = ToolStore.load(off, offSecrets, false);
+        assertEquals("", source(offTools, "mysql", "prod").password);
+        assertTrue(offTools.credentialWarning().contains("4 项凭据无法解密"));
+        offTools.save();
+        assertTrue(read(off.resolve("tools.json")).contains("\"password\": \"secret:" + prodRef + "\""));
+
+        // 3) 保存到一半密钥库才失败：整棵树退回明文，解不开的那个占位也要带回去，密钥库恢复后还接得上
+        Path halfway = jar("halfway");
+        Path file = halfway.resolve("tools.json");
+        write(file, TOOLS_PLAIN.replace("\"p@ss-prod\"", "\"secret:cred.tools.old.password\""));
+        ToolStore failing = ToolStore.load(halfway, vault(halfway, new BrokenDpapi()), true);
+        assertEquals("", source(failing, "mysql", "prod").password);
+        failing.save();
+        String inPlaintext = read(file);
+        assertTrue(inPlaintext, inPlaintext.contains("\"secret:cred.tools.old.password\""));
+        assertTrue(inPlaintext, inPlaintext.contains("\"ssh-pass\""));
+        assertTrue(failing.credentialWarning().contains("1 项凭据无法解密"));
+        SecretStore healed = vault(halfway, new MockDpapi());
+        healed.set("cred.tools.old.password", "recovered");
+        assertEquals("recovered", source(ToolStore.load(halfway, healed, true), "mysql", "prod").password);
+    }
+
+    /** 审计 P0-6：真密码恰好以 secret: 开头的，就是个密码——不去密钥库查、不置空，照样加密收进密钥库 */
+    @Test public void aPasswordThatHappensToStartWithSecretIsJustAPassword() throws Exception {
+        Path jar = jar("secret-looking");
+        write(jar.resolve("tools.json"), TOOLS_PLAIN.replace("\"p@ss-prod\"", "\"secret:my-password\""));
+        write(jar.resolve("mcp.json"), MCP_PLAIN.replace("\"k-1-key\"", "\"secret:k-1-key\""));
+        SecretStore secrets = vault(jar, new MockDpapi());
+        ToolStore tools = ToolStore.load(jar, secrets, true);
+        McpStore mcp = McpStore.load(jar, secrets, true);
+        assertEquals("secret:my-password", source(tools, "mysql", "prod").password);
+        assertEquals("secret:k-1-key", mcp.list().get(0).headers.get("X-Api-Key"));
+        assertNull(tools.credentialWarning());
+        assertNull(mcp.credentialWarning());
+        String prodRef = ref(SecretRef.MANAGED_PREFIX + "tools", "mysql", SecretRef.slug("prod"), "password");
+        assertEquals("secret:my-password", secrets.get(prodRef));
+        assertFalse("文件里不留明文", read(jar.resolve("tools.json")).contains("secret:my-password"));
+        assertFalse(read(jar.resolve("mcp.json")).contains("secret:k-1-key"));
+        // 改了再存、重启再读，都还是这个密码
+        source(tools, "mysql", "prod").password = "secret:another-one";
+        tools.save();
+        assertEquals("secret:another-one", source(ToolStore.load(jar, secrets, true), "mysql", "prod").password);
+        assertEquals("secret:k-1-key", McpStore.load(jar, secrets, true).list().get(0).headers.get("X-Api-Key"));
+    }
+
+    @Test public void onlyManagedLookingValuesCountAsReferences() {
+        assertEquals("cred.x", SecretRef.parse("secret:cred.x"));
+        for (String notAReference : new String[]{"secret:my-password", "secret:db.main", "secret:", "secret:cred",
+                "secret:cred.tools.a b", "secret:cred.tools.a!", " secret:cred.x", "secret:cred.x "})
+            assertNull(notAReference, SecretRef.parse(notAReference));
+        // 存储写出来的密钥名最长 80 个字符：刚好 80 的认，81 的不认
+        char[] filler = new char[75];
+        java.util.Arrays.fill(filler, 'x');
+        String longest = "secret:cred." + new String(filler);
+        assertEquals(80, longest.length() - "secret:".length());
+        assertEquals(longest.substring("secret:".length()), SecretRef.parse(longest));
+        assertNull(SecretRef.parse(longest + "x"));
+    }
+
     @Test public void turningProtectionOffKeepsPlaintextAndWritesReferencesBackOut() throws Exception {
         Path jar = jar("protect-off");
         Path file = jar.resolve("tools.json");
@@ -379,6 +472,13 @@ public class CredentialMigrationTest {
         assertFalse(tool.execute(args("delete", prodRef, null)).ok);
         assertEquals("p@ss-prod", secrets.get(prodRef));
         assertEquals("已配置", tool.execute(args("exists", prodRef, null)).output);
+        // 名字前后带空白：密钥库校验时会去掉空白，落到的还是同一条（审计 P1 #7）
+        ToolResult padded = tool.execute(args("set", " " + prodRef, "overridden"));
+        assertFalse(padded.output, padded.ok);
+        assertEquals("p@ss-prod", secrets.get(prodRef));
+        assertFalse(tool.execute(args("delete", prodRef + "\t", null)).ok);
+        assertEquals("p@ss-prod", secrets.get(prodRef));
+        assertTrue(SecretRef.isManaged(" cred.tools.a"));
 
         // 用户自己的条目照常增删
         assertEquals("已加密保存: mine", tool.execute(args("set", "mine", "v")).output);

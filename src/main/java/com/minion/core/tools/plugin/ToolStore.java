@@ -150,19 +150,19 @@ public class ToolStore {
     /** 给 /doctor 看的凭据状态：有解不开的引用或密钥库退回了明文时是一句警告，否则 null */
     public String credentialWarning() { return credentials.warning(); }
 
-    public void save() {
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+    /**
+     * 整段串行化（2026-12-09 审计 P0-7）：换引用 → 写文件 → 回收没人引用的密钥条目是一个整体。
+     * 以前没有锁：两次并发保存共用同一个 .tmp（互相覆盖、一方 move 走了另一方还在写的半截文件）；
+     * 后发先至的那次 retain() 按旧快照回收，把另一次刚存进去的新密码当孤儿删掉。
+     * 临时文件改用 AtomicFiles（名字唯一、ATOMIC_MOVE 失败时降级、写后校验长度）
+     */
+    public synchronized void save() {
         try {
-            if (file.getParent() != null) Files.createDirectories(file.getParent());
             // 落盘的树里凭据换成 secret: 引用（内存对象不动）；没开收口或密钥库不可用时就是明文树
             com.google.gson.JsonElement tree = credentials.forDisk(gson.toJsonTree(root), CREDENTIAL_SLOTS);
-            Files.write(tmp, gson.toJson(tree).getBytes(StandardCharsets.UTF_8));
-            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            com.minion.core.tools.AtomicFiles.writeBytes(file, gson.toJson(tree).getBytes(StandardCharsets.UTF_8));
             credentials.retain(tree, CREDENTIAL_SLOTS);   // 写成功后再回收没人引用的密钥条目
         } catch (IOException e) {
-            try {
-                Files.deleteIfExists(tmp);
-            } catch (IOException ignored) { }
             System.err.println("[minion] 写入 tools.json 失败: " + e.getMessage());
         }
     }
