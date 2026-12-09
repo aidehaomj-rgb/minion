@@ -11,6 +11,10 @@ public class DangerousCommands {
             "rm", "del", "rd", "rmdir", "format", "mkfs", "dd",
             "shutdown", "taskkill", "pkill", "killall", "fdisk", "mkfs.ext4"));
 
+    /** 包装认不出来（env / command 带了这里不认识的选项）时 {@link #effectiveToken} 返回它：
+     *  看不到要执行什么，按危险处理 */
+    public static final String UNREADABLE = "?";
+
     /** 取命令第一个 token（空白分割；剥离引号包装、路径前缀、.exe 扩展名后返回） */
     public static String firstToken(String command) {
         if (command == null) return "";
@@ -36,12 +40,31 @@ public class DangerousCommands {
     }
 
     public static boolean isDangerous(String command) {
-        String token = firstToken(command);
+        String token = effectiveToken(command);
         if (token.isEmpty()) return false;
+        if (token.equals(UNREADABLE)) return true;
         for (String d : DANGEROUS) {
             if (token.equals(d) || token.startsWith(d + "/")) return true;
         }
         return false;
+    }
+
+    /** 真正要执行的命令的首词：env X=1 rm …、command rm … 按里面的 rm 算（2026-12-09 审计核实时发现，
+     *  以前只看第一个词，前面加个 env X=1 就绕过整张黑名单）。包装后面没有要执行的命令（env、command -v git）
+     *  返回空串；包装带了认不出的选项返回 {@link #UNREADABLE}。
+     *
+     *  <p>按空白切词、不按 shell 规则去反斜杠转义：C:\Windows\System32\rm.exe 这种写法在 cmd 里是路径，
+     *  黑名单两个都要认（原样保留 firstToken 的口径）。 */
+    public static String effectiveToken(String command) {
+        if (command == null) return "";
+        String trimmed = command.trim();
+        if (trimmed.isEmpty()) return "";
+        java.util.List<String> words = new java.util.ArrayList<String>();
+        for (String w : trimmed.split("\\s+")) words.add(firstToken(w));
+        com.minion.core.security.bash.ShellWords.Unwrapped unwrapped =
+                com.minion.core.security.bash.ShellWords.unwrap(words);
+        if (unwrapped.opaque) return UNREADABLE;
+        return unwrapped.target.isEmpty() ? "" : unwrapped.target.get(0);
     }
 
     /** 远端 exec 扩展集：服务/电源/用户/包管理/提权类。与本地集合区别：本地 BashTool 在开发者
@@ -55,8 +78,9 @@ public class DangerousCommands {
     /** 远端危险判定 = 本地集合 ∪ 远端扩展集；规则同 isDangerous（首 token 前缀匹配）。
      *  只用于 SshExecTool.isHighRisk（命中 → 确认窗），非硬拦截。 */
     public static boolean isDangerousRemote(String command) {
-        String token = firstToken(command);
+        String token = effectiveToken(command);
         if (token.isEmpty()) return false;
+        if (token.equals(UNREADABLE)) return true;
         for (String d : DANGEROUS) {
             if (token.equals(d) || token.startsWith(d + "/")) return true;
         }

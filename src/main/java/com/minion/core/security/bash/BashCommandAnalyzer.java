@@ -81,18 +81,32 @@ public final class BashCommandAnalyzer {
         boolean anySubstitution = false;
         for (String sub : split.subCommands) {
             List<BashChecks.Finding> findings = BashChecks.runAll(sub);
+            // env X=1 cmd / command cmd：包装后面真正要执行的那条照常过下面所有检查；包装形式本身不算只读（isReadOnlyArgs）。
+            // 按引号规则拆出来的参数，这里只用来还原包装；黑名单判断仍交给 DangerousCommands 的口径
+            ShellWords.Unwrapped unwrapped = ShellWords.unwrap(shellWords(sub));
+            List<String> target = unwrapped.target;
+            String effective = unwrapped.wrapped ? String.join(" ", target) : sub;
             // DangerousCommands 黑名单逐段检查（BashTool 层保留整条首词检查；此处覆盖复合命令第二段）
-            if (com.minion.core.tools.DangerousCommands.isDangerous(sub))
-                findings.add(new BashChecks.Finding("dangerous-command", "黑名单命令段: " + BashChecks.firstWord(sub)));
-            String word = BashChecks.firstWord(sub).toLowerCase(Locale.ROOT);
-            if (word.equals("find") && !FindValidator.passes(sub))
+            String effectiveToken = com.minion.core.tools.DangerousCommands.effectiveToken(effective);
+            if (com.minion.core.tools.DangerousCommands.isDangerous(effective) || unwrapped.opaque)
+                findings.add(new BashChecks.Finding("dangerous-command", com.minion.core.tools.DangerousCommands.UNREADABLE.equals(effectiveToken)
+                        ? "env / command 带了认不出的选项，看不到里面要执行的命令" : "黑名单命令段: " + effectiveToken));
+            // 被包住的命令按首词查的几类告警（子解释器、xargs、eval/exec/source）原来只看命令的第一个词
+            if (unwrapped.wrapped && !target.isEmpty()) {
+                String inner = String.join(" ", target);
+                BashChecks.checkInterpreter(inner, findings);
+                BashChecks.checkXargs(inner, findings);
+                BashChecks.checkDangerousBuiltins(inner, findings);
+            }
+            String word = commandWord(target);
+            if (word.equals("find") && !FindValidator.passes(target))
                 findings.add(new BashChecks.Finding("find-mutating", "find 含改变文件系统的动作 flag"));
-            if (word.equals("git") && !GitDiffValidator.passes(sub))
+            if (word.equals("git") && !GitDiffValidator.passes(target))
                 findings.add(new BashChecks.Finding("git-mutating", "git 子命令含输出/写参数"));
-            String awkProblem = word.equals("awk") ? AwkValidator.failure(sub) : null;
+            String awkProblem = word.equals("awk") ? AwkValidator.failure(target) : null;
             if (awkProblem != null)
                 findings.add(new BashChecks.Finding("awk-mutating", awkProblem));
-            ExternalEffect.Finding external = ExternalEffect.finding(sub);
+            ExternalEffect.Finding external = ExternalEffect.finding(target);
             if (external != null)
                 findings.add(new BashChecks.Finding("external-effect", external.reason));
             all.addAll(findings);
@@ -115,6 +129,19 @@ public final class BashCommandAnalyzer {
         return true;
     }
 
+    /** 首词归一：小写、去 .exe（awk.exe / git.exe 和 awk / git 是同一个程序）；gawk / nawk / mawk 按 awk 算。
+     *  带路径的词（./git、/usr/bin/awk）原样保留——白名单里没有它，照样不算只读：同名的可执行文件放在哪儿都行，
+     *  白名单只能认 PATH 里按名字找出来的那一个 */
+    static String commandWord(List<String> args) {
+        if (args.isEmpty()) return "";
+        String word = ShellWords.stripExe(args.get(0).toLowerCase(Locale.ROOT));
+        return AWK_ALIASES.contains(word) ? "awk" : word;
+    }
+
+    private static final Set<String> AWK_ALIASES = new HashSet<String>(Arrays.asList("gawk", "nawk", "mawk"));
+
+    static List<String> shellWords(String sub) { return ShellWords.split(sub); }
+
     /** 单条子命令只读判定：白名单首词 + 验证器 + 无重定向/替换/展开 token */
     boolean isReadOnlySub(String sub) {
         // 剥离 heredoc 起始符 <<[-]TAG（输入流，不写文件）后再查输出/输入重定向
@@ -123,23 +150,39 @@ public final class BashCommandAnalyzer {
         if (noHeredoc.matches("(?s).*[^<]<[^<].*")) return false;
         if (sub.contains("$") || sub.contains("`")) return false;
         if (sub.contains("{") && sub.contains("}")) return false;
-        String word = BashChecks.firstWord(sub).toLowerCase(Locale.ROOT);
+        return isReadOnlyArgs(shellWords(sub));
+    }
+
+    /** 拆成参数之后的只读判定。验证器看的都是去掉引号的参数——以前按空白切、引号留着，
+     *  {@code git diff '--output=x'} 里的词是 {@code '--output=x'}，不是任何选项的样子（2026-12-09 审计 P0-1） */
+    private boolean isReadOnlyArgs(List<String> args) {
+        if (args.isEmpty()) return false;
+        ShellWords.Unwrapped unwrapped = ShellWords.unwrap(args);
+        if (unwrapped.wrapped) {
+            // env、env X=1、env -i、command -v git 只打印信息；包装后面跟着要执行的命令就不算只读——
+            // 那条命令自己是什么危险程度，由 analyze() 里对 target 的检查说话。以前没有这一段，
+            // env X=1 rm -rf x、command git push 都是只读命令
+            return !unwrapped.opaque && unwrapped.target.isEmpty();
+        }
+        String word = commandWord(args);
         if (!isReadOnlyCommand(word)) return false;
         // 逐命令验证器
-        if (word.equals("find") && !FindValidator.passes(sub)) return false;
-        if (word.equals("git") && !GitDiffValidator.passes(sub)) return false;
+        if (word.equals("find") && !FindValidator.passes(args)) return false;
+        if (word.equals("git") && !GitDiffValidator.passes(args)) return false;
+        if (word.equals("awk") && AwkValidator.failure(args) != null) return false;
         // ipconfig 只有“不带参数”和“/all”是查看；/release /renew /flushdns /dnsclientregisterdns 改网络状态
-        if (word.equals("ipconfig") && !IpconfigValidator.passes(sub)) return false;
-        if (!GenericValidator.passes(sub)) return false;
+        if (word.equals("ipconfig") && !IpconfigValidator.passes(args)) return false;
+        if (!OutputOptionValidator.passes(word, args)) return false;
+        if (!GenericValidator.passes(args)) return false;
         return true;
     }
 
     /** ipconfig：无参数或 /all 才算只读 */
     static final class IpconfigValidator {
-        static boolean passes(String sub) {
-            String[] tokens = sub.trim().split("\\s+");
-            if (tokens.length <= 1) return true;
-            return tokens.length == 2 && tokens[1].equalsIgnoreCase("/all");
+        static boolean passes(String sub) { return passes(shellWords(sub)); }
+        static boolean passes(List<String> args) {
+            if (args.size() <= 1) return true;
+            return args.size() == 2 && args.get(1).equalsIgnoreCase("/all");
         }
     }
 
@@ -232,27 +275,27 @@ public final class BashCommandAnalyzer {
             return new HashSet<String>(Arrays.asList(values));
         }
 
-        static Finding finding(String sub) {
-            String[] tokens = sub.trim().split("\\s+");
-            if (tokens.length == 0) return null;
-            String word = com.minion.core.tools.DangerousCommands.firstToken(tokens[0]);
+        /** tokens 是去掉引号、去掉了 env / command 包装之后的参数（首词在 0 号位） */
+        static Finding finding(List<String> tokens) {
+            if (tokens.isEmpty()) return null;
+            String word = com.minion.core.tools.DangerousCommands.firstToken(tokens.get(0));
             if (word.isEmpty()) return null;
             if (ALWAYS.contains(word)) return new Finding("联网 / 改系统状态类命令: " + word);
             Set<String> verbs = CONDITIONAL.get(word);
-            if (verbs == null || tokens.length < 2) return null;
-            String verb = tokens[1].toLowerCase(Locale.ROOT);
+            if (verbs == null || tokens.size() < 2) return null;
+            String verb = tokens.get(1).toLowerCase(Locale.ROOT);
             if (word.equals("git")) {
                 // W14：先跳过全局选项再找子命令，git -C sub push 才不会被当成“-C 这个动词”漏过去
                 int at = GitDiffValidator.subcommandStart(tokens);
-                if (at >= tokens.length) return null;
-                verb = tokens[at].toLowerCase(Locale.ROOT);
+                if (at >= tokens.size()) return null;
+                verb = tokens.get(at).toLowerCase(Locale.ROOT);
                 // git remote / git remote -v 只是查看
-                if (verb.equals("remote") && (tokens.length == at + 1 || tokens[at + 1].equals("-v"))) return null;
+                if (verb.equals("remote") && (tokens.size() == at + 1 || tokens.get(at + 1).equals("-v"))) return null;
                 return verbs.contains(verb) ? new Finding("git 联网子命令: " + verb) : null;
             }
             if (word.startsWith("python") && verb.equals("-m")) {
                 // python -m pip install / python -m http.server 之类：模块名在下一个词
-                String module = tokens.length >= 3 ? tokens[2].toLowerCase(Locale.ROOT) : "";
+                String module = tokens.size() >= 3 ? tokens.get(2).toLowerCase(Locale.ROOT) : "";
                 if (module.equals("pip") || module.equals("http") || module.equals("ensurepip"))
                     return new Finding("python -m " + module + ": 装包或起服务");
                 return null;
@@ -265,9 +308,12 @@ public final class BashCommandAnalyzer {
     static final class FindValidator {
         private static final String[] BANNED = {"-delete", "-exec", "-execdir", "-ok", "-okdir",
                 "-fprint", "-fprint0", "-fls", "-fprintf"};
-        static boolean passes(String sub) {
-            String lower = sub.toLowerCase(Locale.ROOT);
-            for (String flag : BANNED) if (lower.contains(flag)) return false;
+        static boolean passes(String sub) { return passes(shellWords(sub)); }
+        static boolean passes(List<String> args) {
+            for (String arg : args) {
+                String lower = arg.toLowerCase(Locale.ROOT);
+                for (String flag : BANNED) if (lower.contains(flag)) return false;
+            }
             return true;
         }
     }
@@ -297,10 +343,10 @@ public final class BashCommandAnalyzer {
          * 以及 {@link #GLOBAL_FLAGS}。其余全局选项一律不跳——`-c` 能注入配置（`git -c alias.status='!…' status`
          * 会执行任意命令）、`--exec-path` 能改写程序查找路径、`-p` 会起分页器，后面跟着 status 也不能放行。
          */
-        static int subcommandStart(String[] tokens) {
+        static int subcommandStart(List<String> tokens) {
             int i = 1;
-            while (i < tokens.length) {
-                String t = tokens[i];
+            while (i < tokens.size()) {
+                String t = tokens.get(i);
                 if (t.equals("-C") || t.equals("--git-dir") || t.equals("--work-tree")) { i += 2; continue; }
                 if (t.startsWith("-C") || t.startsWith("--git-dir=") || t.startsWith("--work-tree=")) { i++; continue; }
                 if (GLOBAL_FLAGS.contains(t)) { i++; continue; }
@@ -309,19 +355,20 @@ public final class BashCommandAnalyzer {
             return i;
         }
 
-        static boolean passes(String sub) {
-            String[] tokens = sub.trim().split("\\s+");
-            if (tokens.length == 0 || !tokens[0].equalsIgnoreCase("git")) return true;   // 非 git 命令不适用
-            if (tokens.length == 1) return true;                                        // 裸 git
+        static boolean passes(String sub) { return passes(shellWords(sub)); }
+
+        static boolean passes(List<String> tokens) {
+            if (tokens.isEmpty() || !commandWord(tokens).equals("git")) return true;   // 非 git 命令不适用（git.exe 也归这里）
+            if (tokens.size() == 1) return true;                                        // 裸 git
             int at = subcommandStart(tokens);
-            if (at >= tokens.length) return true;                                       // 只有全局选项
-            String subCmd = tokens[at];
+            if (at >= tokens.size()) return true;                                       // 只有全局选项
+            String subCmd = tokens.get(at);
             if (!SAFE_SUB.contains(subCmd)) return false;                               // push/reset/commit... 非只读
-            if (subCmd.equals("remote") && tokens.length >= at + 2 && !tokens[at + 1].equals("-v")) return false;
+            if (subCmd.equals("remote") && tokens.size() >= at + 2 && !tokens.get(at + 1).equals("-v")) return false;
             // branch / tag：带任何非开关参数就是新建、改名或删除（git branch foo、git tag v1），只有纯列出才算只读
-            if ((subCmd.equals("branch") || subCmd.equals("tag")) && tokens.length >= at + 2)
-                for (int i = at + 1; i < tokens.length; i++) if (!tokens[i].startsWith("-")) return false;
-            if (subCmd.equals("stash") && tokens.length >= at + 2 && !tokens[at + 1].equals("list")) return false;
+            if ((subCmd.equals("branch") || subCmd.equals("tag")) && tokens.size() >= at + 2)
+                for (int i = at + 1; i < tokens.size(); i++) if (!tokens.get(i).startsWith("-")) return false;
+            if (subCmd.equals("stash") && tokens.size() >= at + 2 && !tokens.get(at + 1).equals("list")) return false;
             // diff 段 safeFlags 校验
             boolean isDiff = false;
             for (String t : tokens) {
@@ -358,10 +405,12 @@ public final class BashCommandAnalyzer {
                 "-O", "--optimize", "--"));
         private static final java.util.regex.Pattern EXECUTION = java.util.regex.Pattern.compile("\\b(?:system|getline)\\b");
 
-        /** 这条 awk 命令不能当只读命令的原因；可以就返回 null（非 awk 命令也返回 null） */
-        static String failure(String sub) {
-            List<String> args = splitArgs(sub);
-            if (args.isEmpty() || !args.get(0).equalsIgnoreCase("awk")) return null;
+        /** 这条 awk 命令不能当只读命令的原因；可以就返回 null（非 awk 命令也返回 null）。
+         *  args 是去掉引号的参数；gawk / nawk / mawk / awk.exe 也归这里管（首词归一见 commandWord） */
+        static String failure(String sub) { return failure(shellWords(sub)); }
+
+        static String failure(List<String> args) {
+            if (args.isEmpty() || !commandWord(args).equals("awk")) return null;
             StringBuilder program = new StringBuilder();
             boolean programSeen = false, endOfOptions = false;
             for (int i = 1; i < args.size(); i++) {
@@ -432,43 +481,62 @@ public final class BashCommandAnalyzer {
         }
 
         /** 按shell 的规则把一条子命令拆成参数：引号去掉、引号外的反斜杠转义去掉；参数里的空格保留 */
-        static List<String> splitArgs(String sub) {
-            List<String> out = new ArrayList<String>();
-            StringBuilder current = new StringBuilder();
-            char quote = 0;
-            boolean started = false;
-            for (int i = 0; i < sub.length(); i++) {
-                char c = sub.charAt(i);
-                if (quote != 0) {
-                    if (c == '\\' && quote == '"' && i + 1 < sub.length()) current.append(sub.charAt(++i));
-                    else if (c == quote) quote = 0;
-                    else current.append(c);
-                    continue;
-                }
-                if (c == '\'' || c == '"') { quote = c; started = true; continue; }
-                if (c == '\\' && i + 1 < sub.length()) { current.append(sub.charAt(++i)); started = true; continue; }
-                if (c == ' ' || c == '\t') {
-                    if (started) { out.add(current.toString()); current.setLength(0); started = false; }
-                    continue;
-                }
-                current.append(c);
-                started = true;
-            }
-            if (started) out.add(current.toString());
-            return out;
-        }
+        static List<String> splitArgs(String sub) { return ShellWords.split(sub); }
     }
 
     /** 通用规则：任何未知 flag（--xxx/-x）与输出文件类参数 → 非只读（fail-closed） */
     static final class GenericValidator {
-        static boolean passes(String sub) {
-            String[] tokens = sub.trim().split("\\s+");
+        static boolean passes(String sub) { return passes(shellWords(sub)); }
+        static boolean passes(List<String> tokens) {
             for (String t : tokens) {
-                if (t.startsWith("--output") || t.equals("-o") || t.equals("-O")
+                if (t.startsWith("--output") || t.startsWith("-o") || t.equals("-O")
                         || t.startsWith("--result") || t.startsWith("--out"))
                     return false;
             }
             return true;
         }
+    }
+
+    /** 个别命令自己的输出文件 / 起外部程序的选项。以前只认 {@code -o} 和 {@code --output} 整词，
+     *  短选项的值紧贴着写（sort -oout.txt）、和别的短选项串在一起（sort -no out.txt）就漏过去。 */
+    static final class OutputOptionValidator {
+        static boolean passes(String word, List<String> args) {
+            if (word.equals("sort")) {
+                // -o FILE / -oFILE / -ro FILE：结果写进 FILE；--compress-program=PROG：排序时真的会起 PROG
+                for (int i = 1; i < args.size(); i++) {
+                    String t = args.get(i);
+                    if (t.startsWith("--")) {
+                        String name = optionName(t);
+                        if (name.length() > 2 && ("--output".startsWith(name) || "--compress-program".startsWith(name)))
+                            return false;   // 含缩写：sort --o=x
+                    } else if (t.length() > 1 && t.charAt(0) == '-' && t.indexOf('o', 1) >= 0) {
+                        return false;
+                    }
+                }
+            } else if (word.equals("file")) {
+                // -C / --compile：把 magic 规则编译成 .mgc 写回磁盘。短选项串里 C 排在带值的 m / P 前面才算
+                for (int i = 1; i < args.size(); i++) {
+                    String t = args.get(i);
+                    if (t.startsWith("--")) {
+                        String name = optionName(t);
+                        if (name.length() > 2 && "--compile".startsWith(name)) return false;
+                    } else if (t.length() > 1 && t.charAt(0) == '-') {
+                        for (int k = 1; k < t.length(); k++) {
+                            char c = t.charAt(k);
+                            if (c == 'C') return false;
+                            if (c == 'm' || c == 'P') break;   // 这两个带值，后面是它们的值
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
+    /** 长选项的名字（--output=x → --output；没有 = 就是它自己）。长选项在 git / GNU 工具里都能缩写，
+     *  所以判断某个选项是不是危险选项要看前缀：{@code "--output".startsWith(name)} */
+    static String optionName(String token) {
+        int equals = token.indexOf('=');
+        return equals >= 0 ? token.substring(0, equals) : token;
     }
 }

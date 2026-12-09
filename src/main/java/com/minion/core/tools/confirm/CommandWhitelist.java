@@ -19,7 +19,10 @@ public final class CommandWhitelist {
 
     public static boolean matches(String command, Set<String> rules) {
         if (command == null || command.trim().isEmpty() || rules == null || rules.isEmpty()) return false;
-        String first = DangerousCommands.firstToken(command);
+        // 按真正要执行的命令匹配（与 isDangerous 同口径）：规则 rm 同样覆盖 command rm …、env X=1 rm …，
+        // 规则 env 则不再把 env X=1 rm -rf / 放过去
+        String first = DangerousCommands.effectiveToken(command);
+        if (DangerousCommands.UNREADABLE.equals(first)) return false;
         List<String> tokens = null;
         boolean metaChecked = false, hasMeta = false;
         for (String rule : rules) {
