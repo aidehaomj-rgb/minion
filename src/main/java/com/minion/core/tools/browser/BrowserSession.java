@@ -1253,12 +1253,14 @@ public class BrowserSession {
             String own = frame.sessionId == null ? tab.sessionId : frame.sessionId;
             AccessibilitySnapshot.Frame parent = frame.parentId.equals(mainId) ? null : snapshot.frame(frame.parentId);
             String parentSession = parent == null || parent.sessionId == null ? tab.sessionId : parent.sessionId;
+            // 直连时页签和进程内 frame 都没有会话 id（都是 null）：按「同一个会话」算，不能拿它去调方法
+            boolean sameSession = java.util.Objects.equals(own, parentSession);
             if (topLevel) geometry.outermostFrameId = frameId;
-            if (own.equals(parentSession) && !topLevel) { frameId = frame.parentId; continue; }
+            if (sameSession && !topLevel) { frameId = frame.parentId; continue; }
             JsonObject p = new JsonObject(); p.addProperty("frameId", frameId);
             JsonObject owner = cmdInFrame(parentSession, "DOM.getFrameOwner", p);
             double[] box = owner.has("backendNodeId") ? contentBox(parentSession, owner.get("backendNodeId").getAsInt()) : null;
-            if (box != null && !own.equals(parentSession)) { geometry.offsetX += box[0]; geometry.offsetY += box[1]; }
+            if (box != null && !sameSession) { geometry.offsetX += box[0]; geometry.offsetY += box[1]; }
             frameId = frame.parentId;
         }
         return geometry;
