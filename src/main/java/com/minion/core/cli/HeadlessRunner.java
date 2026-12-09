@@ -228,10 +228,11 @@ public final class HeadlessRunner {
                                     : "behavior 非法: " + behavior);
                 }
             });
+            // SDK 模式的 MCP 管理器是这个进程自己建的（mcp.json + 插件托管）：退出时要关停，所以声明在 try 外面
+            com.minion.core.mcp.McpManager sdkMcp = null;
             try {
                 // §12.2 二期控制请求装配（mcp 非 bare 装配；rewind/read_state/context/settings/
                 // plugins/stop_task 按可用子系统；不可用项返回明确 unavailable）
-                com.minion.core.mcp.McpManager sdkMcp = null;
                 com.minion.core.security.ProjectTrustStore sdkTrust = null;
                 if (!args.bare) {
                     sdkTrust = com.minion.core.security.ProjectTrustStore.load(jarDir);
@@ -312,6 +313,9 @@ public final class HeadlessRunner {
             } finally {
                 loop.persistSession();
                 try { if (loop.llmClient() != null) loop.llmClient().close(); } catch (Exception ignored) { }
+                // 退出时关停 MCP（2026-12-09 审计 P1 #17）：以前漏了这一步，连着的 stdio 子进程、事件流、
+                // 心跳线程在这次运行返回之后都没人收（界面退出时是关的，这里与它对齐）
+                try { if (sdkMcp != null) sdkMcp.shutdown(); } catch (RuntimeException ignored) { }
             }
         }
 

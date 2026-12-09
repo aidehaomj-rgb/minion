@@ -267,4 +267,51 @@ public class HeadlessPluginsTest {
         assertTrue(runtime.loadIssues.toString(), runtime.loadIssues.get(0).contains("broken"));
         assertTrue(hasSkill(loop, "alpha-skill"));
     }
+
+    /** 插件 demo 的脚本工具 stamp 的信任规格（按安装目录里的声明现算） */
+    private static com.minion.core.security.TrustedExecutable stampSpec(Path home) {
+        Path cache = new PluginInstaller(home, new PluginMarketplace(home)).installed().get(0).cacheDir;
+        for (ScriptToolDeclaration d : ScriptToolDeclaration.loadTools(cache, ScriptToolDeclaration.KIND_PLUGIN, "demo",
+                "user", new ArrayList<String>()))
+            if (d.name.equals("stamp")) return d.spec();
+        throw new AssertionError("插件 demo 没有脚本工具 stamp");
+    }
+
+    /**
+     * reload_plugins 要看到这个进程启动之后界面上批准 / 撤销的东西（2026-12-09 审计 P1 #17）：
+     * 以前信任库只在装配时读进内存一次，界面上撤销了脚本工具，无界面这边重载之后照旧能跑。
+     * “界面”用另一个信任库实例来扮演（它写的是同一份 trust.json）。
+     */
+    @Test public void reloadRereadsTheTrustStore() throws Exception {
+        Path home = tmp.newFolder("home-t").toPath(), work = tmp.newFolder("work-t").toPath();
+        prepareHome(home, "http://127.0.0.1:1/none");
+        Config config = Config.load(home);
+        AgentLoop loop = loop(config, work);
+        ToolRegistry registry = loop.registry();
+        Workspace workspace = new Workspace(work.toString());
+        HeadlessPlugins plugins = HeadlessPlugins.attach(config, home, java.util.Collections.<String>emptyList(),
+                registry, workspace, new ConfirmGate(config, new HeadlessConfirmUi(true)), null);
+        com.minion.core.security.TrustedExecutable stamp = stampSpec(home);
+
+        // 长驻的 SDK 进程：启动时装配一次
+        plugins.apply(loop, workspace, work, null, null);
+        assertTrue(hasTool(registry, TOOL));
+
+        // 界面上撤销了对 stamp 的批准 → reload_plugins 之后脚本工具要摘掉
+        assertTrue(ProjectTrustStore.load(home).remove(stamp.type, stamp.id));
+        plugins.apply(loop, workspace, work, null, null);
+        assertFalse("撤销之后重载：脚本工具要摘掉", hasTool(registry, TOOL));
+
+        // 界面上又批准了 → 重载之后回来
+        ProjectTrustStore.load(home).approve(stamp);
+        plugins.apply(loop, workspace, work, null, null);
+        assertTrue("批准之后重载：脚本工具回来", hasTool(registry, TOOL));
+
+        // 没接重载器的调用方只回报数字：数字也要按现在的批准状态算（传进去的实例是撤销之前读的）
+        com.minion.core.security.ProjectTrustStore startup = ProjectTrustStore.load(home);
+        assertTrue(ProjectTrustStore.load(home).remove(stamp.type, stamp.id));
+        JsonObject reported = SdkControlHandlers.build(config, home, work, null, startup, loop, null,
+                new ReadStateStore(), loop.session(), registry, null).get("reload_plugins").handle(new JsonObject());
+        assertFalse("撤销之后不该再报脚本工具: " + reported, reported.has("scriptTools"));
+    }
 }

@@ -101,7 +101,7 @@ public final class SdkControlHandlers {
             if (!body.has("servers") || !body.get("servers").isJsonArray())
                 throw new SdkRequestHandler.SdkRequestError("invalid_request", "缺少 servers 数组");
             TrustGate gate = trust == null ? null
-                    : new TrustGate(trust, true, TrustGate.DENY);   // headless 无 UI：未批准即不连
+                    : new TrustGate(freshTrust(trust), true, TrustGate.DENY);   // headless 无 UI：未批准即不连
             JsonArray status = new JsonArray();
             // 换清单之前先把旧连接断掉（回收 stdio 子进程）：以前直接 clear，旧的子进程没人管（2026-12-07 W10）
             for (McpServer old : new java.util.ArrayList<McpServer>(mcp.servers())) mcp.disconnect(old.name);
@@ -313,7 +313,7 @@ public final class SdkControlHandlers {
                 runtime = pluginReloader.get();
             } else {
                 com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
-                        installer, trust, config.trustStoreEnabled());
+                        installer, freshTrust(trust), config.trustStoreEnabled());
                 runtime = loader.loadEnabled();
             }
             JsonObject result = new JsonObject();
@@ -361,5 +361,13 @@ public final class SdkControlHandlers {
     private static String str(JsonObject o, String key) {
         return o != null && o.has(key) && o.get(key).isJsonPrimitive()
                 ? o.get(key).getAsString() : null;
+    }
+
+    /**
+     * 用的时候再读一遍信任库（2026-12-09 审计 P1 #17）：传进来的实例是进程启动时读的，长驻的 SDK 进程里
+     * 界面上后来批准 / 撤销的东西它看不到。这里只读不写，直接 load（不取 shared 实例）
+     */
+    private static ProjectTrustStore freshTrust(ProjectTrustStore trust) {
+        return trust == null ? null : ProjectTrustStore.load(trust.root());
     }
 }
