@@ -195,13 +195,16 @@ public class SkillManager {
                 disableModel, userInvocable, context, agent, paths);
     }
 
-    /** YAML 标量或列表 → 字符串列表（allowed-tools/paths 容忍两种写法） */
+    /** YAML 标量或列表 → 字符串列表（allowed-tools/paths 容忍两种写法）。
+     *  两个分支必须带花括号：不带时末尾的 else 会绑到循环里那个 if 上（悬垂 else），标量写法被解析成空列表。 */
     private static List<String> stringList(Object value) {
         if (value == null) return null;
         java.util.List<String> out = new java.util.ArrayList<String>();
-        if (value instanceof List)
+        if (value instanceof List) {
             for (Object o : (List<?>) value) if (o != null) out.add(String.valueOf(o));
-        else out.add(String.valueOf(value));
+        } else {
+            out.add(String.valueOf(value));
+        }
         return out;
     }
 }

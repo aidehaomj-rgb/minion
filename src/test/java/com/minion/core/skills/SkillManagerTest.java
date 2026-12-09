@@ -8,7 +8,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.Assert.*;
 
@@ -160,6 +163,34 @@ public class SkillManagerTest {
         Skill g = new Skill("think", "思考", "正文", "/y/SKILL.md", Skill.SOURCE_GLOBAL);
         assertEquals("[项目] deploy — 部署", p.hint());
         assertEquals("[内置] think — 思考", g.hint());
+    }
+
+    /** 回归：标量写法的 paths / allowed-tools 与列表写法等价。此前悬垂 else 让标量解析成空列表，
+     *  写了 `paths: db/**` 的技能不是条件技能，会直接进一级清单。 */
+    @Test
+    public void scalarPathsAndAllowedToolsAreReadLikeLists() throws Exception {
+        Path root = tmp.newFolder("proj5").toPath();
+        Path file = root.resolve("db-rules").resolve("SKILL.md");
+        writeSkill(root.resolve("db-rules"), "db-rules", "数据库规范");
+        Files.write(file, ("---\nname: db-rules\ndescription: 数据库规范\n"
+                + "paths: db/**\nallowed-tools: Read\n---\n正文").getBytes(StandardCharsets.UTF_8));
+        Skill scalar = SkillManager.scanTree(root, 6, 200).skills.get(0);
+        assertEquals(Collections.singletonList("db/**"), scalar.paths);
+        assertEquals(Collections.singletonList("Read"), scalar.allowedTools);
+        assertTrue(scalar.isConditional());
+
+        // 列表写法照旧；没写 / 写成 null 仍是空
+        Map<String, Object> yaml = new LinkedHashMap<String, Object>();
+        yaml.put("allowed-tools", Arrays.asList("Read", "Grep"));
+        yaml.put("paths", Arrays.asList("db/**", "migrations/**"));
+        yaml.put("arguments", null);
+        Skill listed = SkillManager.fromYaml(yaml, "x", "正文", file, Skill.SOURCE_PROJECT);
+        assertEquals(Arrays.asList("Read", "Grep"), listed.allowedTools);
+        assertEquals(Arrays.asList("db/**", "migrations/**"), listed.paths);
+        Skill bare = SkillManager.fromYaml(new LinkedHashMap<String, Object>(), "x", "正文", file, Skill.SOURCE_PROJECT);
+        assertTrue(bare.paths.isEmpty());
+        assertTrue(bare.allowedTools.isEmpty());
+        assertFalse(bare.isConditional());
     }
 
     /** 回归：噪声目录名单只作用于子目录，遍历根目录自身命名为 target 也要能扫到技能 */
