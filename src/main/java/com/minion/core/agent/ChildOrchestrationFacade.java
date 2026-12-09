@@ -54,9 +54,14 @@ final class ChildOrchestrationFacade {
     }
 
     public void setPluginSnapshotSource(AgentLoop.PluginSnapshotSource source) {
-        agentLoop.pluginSnapshotSource = source;
         PluginRuntimeSnapshot now = source == null ? null : source.current();
-        agentLoop.pluginSnapshotVersion = now == null ? Long.MIN_VALUE : now.version;   // 会话是按这个快照装出来的
+        setPluginSnapshotSource(source, now == null ? Long.MIN_VALUE : now.version);   // 会话是按这个快照装出来的
+    }
+
+    /** 调用方说明本会话是按哪一版装出来的（装配开始时记下的版本号，见 AgentLoop#setPluginSnapshotSource(PluginSnapshotSource, long)） */
+    public void setPluginSnapshotSource(AgentLoop.PluginSnapshotSource source, long assembledFrom) {
+        agentLoop.pluginSnapshotSource = source;
+        agentLoop.pluginSnapshotVersion = assembledFrom;
     }
 
     /** 插件快照版本变了（启用 / 停用 / 重载）就让装配方刷新本会话；每轮开始前调用 */

@@ -144,6 +144,8 @@ public class AgentLoop {
     volatile List<AgentDefinitions.Definition> pluginAgentDefinitions =
             java.util.Collections.emptyList();
     public void setPluginAgentDefinitions(List<AgentDefinitions.Definition> definitions) { childOrchestrationFacade.setPluginAgentDefinitions(definitions); }
+    /** 本会话当前装着的插件子代理定义（只读视图） */
+    public List<AgentDefinitions.Definition> pluginAgentDefinitions() { return pluginAgentDefinitions; }
 
     /**
      * 插件快照提供方（装配方装配，2026-12-07 内网效能升级 W8）。AgentLoop 每轮开始前比对版本号：变了就调
@@ -161,6 +163,14 @@ public class AgentLoop {
     volatile long pluginSnapshotVersion = Long.MIN_VALUE;
 
     public void setPluginSnapshotSource(PluginSnapshotSource source) { childOrchestrationFacade.setPluginSnapshotSource(source); }
+
+    /**
+     * 同上，但本会话是按 {@code assembledFrom} 那一版装出来的：装会话（新建 / 恢复）期间正好有插件重载生效的话，
+     * 版本号对不上，第一轮开始前就刷新一次——不这样的话这次重载对这个会话不生效，要等下一次重载
+     */
+    public void setPluginSnapshotSource(PluginSnapshotSource source, long assembledFrom) {
+        childOrchestrationFacade.setPluginSnapshotSource(source, assembledFrom);
+    }
 
     public List<AgentDefinitions.Definition> agentDefinitions() { return childOrchestrationFacade.agentDefinitions(); }
     volatile ChildTaskHost childHost;

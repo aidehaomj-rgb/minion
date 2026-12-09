@@ -132,8 +132,13 @@ final class PluginCenter {
         }
     }
 
-    /** 把一次装载的结果对各会话生效（刷新各份快照、失效技能缓存、补给 Hook / 托管 MCP / 脚本工具、提示没批准的项） */
-    com.minion.core.plugins.PluginLoader.Runtime applyPlugins(SessionManager.PluginLoad load) {
+    /**
+     * 把一次装载的结果对各会话生效（刷新各份快照、失效技能缓存、补给 Hook / 托管 MCP / 脚本工具、提示没批准的项）。
+     * 命令线程、后台批准线程、界面线程都会调它（2026-12-09 审计 P1 #16）：整段串行，两次生效不交叉；
+     * 快照版本号用 AtomicReference.updateAndGet 加一，两个线程同时生效也不会都写成同一个版本号——
+     * 版本号没变的那次生效，会话是察觉不到的
+     */
+    synchronized com.minion.core.plugins.PluginLoader.Runtime applyPlugins(SessionManager.PluginLoad load) {
         if (load.error != null) {
             manager.notifyError(load.error);
             return null;
@@ -141,9 +146,11 @@ final class PluginCenter {
         com.minion.core.plugins.PluginLoader loader = load.loader;
         com.minion.core.plugins.PluginLoader.Runtime runtime = load.runtime;
         try {
-            manager.pluginSkills = runtime.skills.isEmpty()
-                    ? null : new ArrayList<Skill>(runtime.skills);
-            manager.pluginAgents = new ArrayList<com.minion.core.agent.AgentDefinitions.Definition>(runtime.agents);
+            final List<Skill> skills = runtime.skills.isEmpty() ? null : new ArrayList<Skill>(runtime.skills);
+            final List<com.minion.core.agent.AgentDefinitions.Definition> agents =
+                    new ArrayList<com.minion.core.agent.AgentDefinitions.Definition>(runtime.agents);
+            manager.pluginSkills = skills;
+            manager.pluginAgents = agents;
             manager.pluginCommandsSnapshotForCollaborator(Collections.unmodifiableList(
                     new ArrayList<com.minion.core.plugins.PluginLoader.PluginCommand>(runtime.commands)));
             manager.pluginHooks = Collections.unmodifiableList(
@@ -152,9 +159,10 @@ final class PluginCenter {
                     new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>(runtime.tools));
             manager.pluginLoader = loader;
             manager.pluginRuntime = runtime;
+            manager.skillCache.clear();   // 快照失效：下一会话并入新的插件技能（先清缓存再换版本号：换了版本号才建的会话不会再补刷）
             // 技能与子代理定义换了一版：已打开的会话下一轮开始前各自刷新（AgentLoop 比对版本号）
-            manager.pluginSnapshot.set(new com.minion.core.agent.PluginRuntimeSnapshot(manager.pluginSnapshot.get().version + 1,
-                    manager.pluginSkills == null ? Collections.<Skill>emptyList() : manager.pluginSkills, manager.pluginAgents));
+            manager.pluginSnapshot.updateAndGet(previous -> new com.minion.core.agent.PluginRuntimeSnapshot(
+                    previous.version + 1, skills == null ? Collections.<Skill>emptyList() : skills, agents));
             java.util.Set<String> waiting = new java.util.LinkedHashSet<String>();
             for (com.minion.core.plugins.PluginLoader.Approval a : runtime.approvals)
                 if (!a.approved && !com.minion.core.plugins.PluginLoader.Approval.KIND_PERMISSIONS.equals(a.kind))
@@ -162,7 +170,6 @@ final class PluginCenter {
             if (!waiting.isEmpty() && !waiting.equals(new java.util.LinkedHashSet<String>(manager.pluginsAwaitingApproval)))
                 manager.approvalNoticePending = true;   // 有新的待批准项：下一个新建的会话里提示一次
             manager.pluginsAwaitingApproval = new ArrayList<String>(waiting);
-            manager.skillCache.clear();   // 快照失效：下一会话并入插件技能
             attachPluginHooksToAllSessions();
             manager.toolAssembler.syncManagedMcp(runtime.mcpServers);
             manager.toolAssembler.syncScriptTools();

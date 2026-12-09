@@ -114,15 +114,17 @@ final class SessionLoader {
         SessionManager.WorkspaceCtx ctx = manager.ctxByName.get(manager.currentWorkspaceName);
         if (ctx == null) return null; // 终审修复：deleteWorkspace 有运行中会话时 ctx 先移除、currentWorkspaceName 后台回退（≤5s 窗口），防 FX 线程 NPE
         ModelConfig mc = manager.modelsForCollaborator().defaultModel();
+        // 装配之前记下插件快照版本：装配期间别的线程上有插件生效的话，这个会话第一轮开始前补刷（审计 P1 #16）
+        final long pluginVersionAtStart = manager.pluginSnapshot.get().version;
         Session s = Session.create(ctx.workspace.workDir(), mc.modelName);
         s.modelDisplayName = mc.displayName;
         s.runtimeModelConfig = mc.copy();
         s.title = title;
         LlmClient llm = manager.runtimeConfigurer.newSessionLlm(mc);
-        SkillSet.Result sk = manager.toolAssembler.skillsOf(manager.currentWorkspaceName);
+        SkillSet.Result sk = manager.toolAssembler.skillsOf(ctx.name);
         if (sk.warning != null) manager.notifyError(sk.warning);
-        String mdAbs = manager.workspaceRegistry.projectMdOf(manager.currentWorkspaceName);
-        String projSkills = manager.workspaceRegistry.projectSkillsDirOf(manager.currentWorkspaceName);
+        String mdAbs = manager.workspaceRegistry.projectMdOf(ctx.name);
+        String projSkills = manager.workspaceRegistry.projectSkillsDirOf(ctx.name);
         ContextManager cm = new ContextManager(mc.maxContextTokens, mc.compressThreshold,
                 mc.keepRecentMessages, llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.COMPACTION),
                 TokenCounter.estimate(new SystemPromptBuilder(mdAbs, ctx.workspace.workDir(),
@@ -152,8 +154,10 @@ final class SessionLoader {
         loop.setMessageCheckpointTracking(manager.config.checkpointMessageLevel());
         loop.setGlobalMemoryRoot(manager.jarDir);
         manager.runtimeConfigurer.configureAgentRuntime(loop,ctx,s);
-        manager.runtimeConfigurer.followPluginSnapshot(() -> manager.currentWorkspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
-        SessionHandle h = new SessionHandle(s.id, manager.currentWorkspaceName, s, loop, controller,
+        // 跟的是这个会话自己所在的空间（与 loadSession 一致）。以前写成 () -> manager.currentWorkspaceName：那是“此刻的当前空间”，
+        // 用户切到别的空间后再重载插件，这个会话的下一轮会被换成那个空间的项目技能（2026-12-09 审计 P1 #16）
+        manager.runtimeConfigurer.followPluginSnapshot(() -> ctx.name, loop, pluginVersionAtStart); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
+        SessionHandle h = new SessionHandle(s.id, ctx.name, s, loop, controller,
                 title, title == null, llm);
         controller.setExternalWaitListener(job->{h.externalJob=job;for(SessionManager.Listener listener:manager.listenersForCollaborator())listener.onExternalWaitChanged(h,job);});
         controller.setAskStateListener(new java.util.function.Consumer<String>() {
@@ -215,6 +219,8 @@ final class SessionLoader {
     }
 
     void loadSession(SessionManager.WorkspaceCtx ctx, final SessionHandle h) throws IOException {
+        // 与 createSession 一样：装配之前记下插件快照版本，装配期间有插件生效的话第一轮开始前补刷
+        final long pluginVersionAtStart = manager.pluginSnapshot.get().version;
         SkillSet.Result sk = manager.toolAssembler.skillsOf(ctx.name);
         String mdAbs = manager.workspaceRegistry.projectMdOf(ctx.name);
         String projSkills = manager.workspaceRegistry.projectSkillsDirOf(ctx.name);
@@ -268,7 +274,7 @@ final class SessionLoader {
         loop.setMessageCheckpointTracking(manager.config.checkpointMessageLevel());
         loop.setGlobalMemoryRoot(manager.jarDir); // 只读显式核验的跨项目个人偏好，不检索其他工作区对话
         manager.runtimeConfigurer.configureAgentRuntime(loop,ctx,s);
-        manager.runtimeConfigurer.followPluginSnapshot(() -> h.workspaceName, loop); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
+        manager.runtimeConfigurer.followPluginSnapshot(() -> h.workspaceName, loop, pluginVersionAtStart); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         loop.restoreSession(s); // 原地装载 + 半轮残留清洗 + cwd 恢复
         if (SessionManager.anyRunning(ctx)) SessionManager.putBackWorkingDirectory(shared, cwdBeforeLoad, worktreeBeforeLoad);
         h.session = s; h.llm = llm; h.loop = loop;

@@ -327,6 +327,16 @@ final class RuntimeConfigurer {
      * 在该会话的线程上、本轮开始前调用。
      */
     void followPluginSnapshot(final java.util.function.Supplier<String> workspaceName, final AgentLoop loop) {
+        followPluginSnapshot(workspaceName, loop, manager.pluginSnapshot.get().version);
+    }
+
+    /**
+     * 同上。{@code assembledFrom} 是装这个会话之前记下的快照版本号（2026-12-09 审计 P1 #16）：装会话期间
+     * （新建 / 恢复都在界面线程上）正好有插件重载在别的线程上生效的话，按当前版本号记基准等于告诉会话“你已经是最新的”，
+     * 这次重载就漏掉它了；按装配前的版本号记，第一轮开始前会补刷一次
+     */
+    void followPluginSnapshot(final java.util.function.Supplier<String> workspaceName, final AgentLoop loop,
+            long assembledFrom) {
         loop.setPluginSnapshotSource(new AgentLoop.PluginSnapshotSource() {
             @Override public com.minion.core.agent.PluginRuntimeSnapshot current() { return manager.pluginSnapshot.get(); }
 
@@ -334,13 +344,17 @@ final class RuntimeConfigurer {
                 String name = workspaceName.get();
                 SessionManager.WorkspaceCtx ctx = manager.ctxByName.get(name);
                 if (ctx == null) return;
-                // 不走空间级缓存（那是给界面线程用的）：这里在会话线程上直接按当前插件技能重装一遍
-                SkillSet.Result sk = SkillSet.withExtra(manager.skillSet.resolve(manager.workspaceRegistry.projectSkillsDirOf(name)), manager.pluginSkills);
+                // 不走空间级缓存（那是给界面线程用的）：这里在会话线程上直接按当前插件技能重装一遍。
+                // 技能与子代理定义取自同一份快照（2026-12-09 审计 P1 #16）：以前分头读 manager.pluginSkills / pluginAgents，
+                // 两次读之间正好换了一版的话，装进会话的两边就不是一个版本的
+                com.minion.core.agent.PluginRuntimeSnapshot snapshot = manager.pluginSnapshot.get();
+                SkillSet.Result sk = SkillSet.withExtra(
+                        manager.skillSet.resolve(manager.workspaceRegistry.projectSkillsDirOf(name)), snapshot.skills);
                 loop.setAllSkills(sk.skills);
                 manager.toolAssembler.applySkillEnhancements(loop, ctx);
-                loop.setPluginAgentDefinitions(manager.pluginAgents);
+                loop.setPluginAgentDefinitions(snapshot.agents);
             }
-        });
+        }, assembledFrom);
     }
 
     /** §1.1 单价表注册：cost.price.<model>.{input,output,cacheRead,cacheWrite}（元/百万 token）；
