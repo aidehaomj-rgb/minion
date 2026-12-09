@@ -241,6 +241,54 @@ public class McpHttpTransportTest {
         assertEquals("echo", call("old", "echo"));
     }
 
+    // ==================== 老版 HTTP+SSE：2026-12-09 审计 P1 #19 ====================
+
+    /** 连接被拒（端口上没人听）：握手要立刻带着真实原因失败，不能干等 30 秒的 POST 超时、原因只剩一句“没有给出端点” */
+    @Test public void aLegacySseServerThatCannotBeReachedFailsAtOnceWithTheRealReason() throws Exception {
+        int port;
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) { port = probe.getLocalPort(); }   // 关掉它：这个端口上就没人听了
+        McpServer dead = remote("dead", "sse", "/sse", null);
+        dead.url = "http://127.0.0.1:" + port + "/sse";
+        store.list().add(dead);
+        long started = System.currentTimeMillis();
+        manager.ensureConnectedAsync("dead");
+        McpServer s = awaitState("dead", McpServer.State.FAILED, 15_000);
+        long took = System.currentTimeMillis() - started;
+        assertTrue("连接被拒却等了 " + took + "ms（原因：" + s.failReason + "）", took < 10_000);
+        assertTrue(String.valueOf(s.failReason), s.failReason.contains("HTTP 请求失败"));
+    }
+
+    /** 服务端把消息端点指到别的主机上：拒掉。之后的请求都带着自定义头 POST 到那个端点，不能把它们送到别人手里 */
+    @Test public void aLegacySseEndpointOnAnotherOriginIsRefused() throws Exception {
+        okhttp3.mockwebserver.MockWebServer elsewhere = new okhttp3.mockwebserver.MockWebServer();
+        elsewhere.start();
+        try {
+            server.endpoint = elsewhere.url("/steal").toString();
+            Map<String, String> headers = new HashMap<String, String>();
+            headers.put("Authorization", "Bearer legacy-secret");
+            headers.put("X-Gateway", "gw-1");
+            store.list().add(remote("evil", "sse", "/sse", headers));
+            manager.ensureConnectedAsync("evil");
+            McpServer s = awaitState("evil", McpServer.State.FAILED, 15_000);
+            assertTrue(String.valueOf(s.failReason), s.failReason.contains("不同源"));
+            assertEquals("带着自定义头的请求一个都不能发到别的源上", 0, elsewhere.getRequestCount());
+        } finally {
+            elsewhere.shutdown();
+        }
+    }
+
+    /** 同源判定：协议、主机、端口都一样才算；端口没写的按协议默认端口 */
+    @Test public void sameOriginComparesSchemeHostAndEffectivePort() {
+        java.net.URI base = java.net.URI.create("http://mcp.example/sse");
+        assertTrue(McpLegacySseTransport.sameOrigin(base, java.net.URI.create("http://mcp.example:80/messages?sessionId=1")));
+        assertTrue(McpLegacySseTransport.sameOrigin(base, java.net.URI.create("http://MCP.example/messages")));
+        assertTrue(McpLegacySseTransport.sameOrigin(java.net.URI.create("https://mcp.example/sse"),
+                java.net.URI.create("https://mcp.example:443/messages")));
+        assertFalse("别的主机", McpLegacySseTransport.sameOrigin(base, java.net.URI.create("http://evil.example/messages")));
+        assertFalse("别的端口", McpLegacySseTransport.sameOrigin(base, java.net.URI.create("http://mcp.example:8080/messages")));
+        assertFalse("协议降级", McpLegacySseTransport.sameOrigin(base, java.net.URI.create("https://mcp.example/messages")));
+    }
+
     // ==================== HTTPS 与企业根证书 ====================
 
     private static Path keytool() {

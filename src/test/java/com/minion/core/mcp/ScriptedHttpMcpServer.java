@@ -68,6 +68,8 @@ class ScriptedHttpMcpServer {
     volatile Set<String> rejectVersions = Collections.emptySet();
     /** tools/call 的响应形态：json（整段 JSON）或 sse（一段 SSE，夹在 POST 的响应里） */
     volatile String callReply = "json";
+    /** endpoint 事件给出的消息端点（老版 SSE）：缺省是同源的相对地址；用例可以换成别处的地址 */
+    volatile String endpoint = "/messages?sessionId=s1";
     private volatile boolean pushed;
     private HttpServer server;
     private volatile OutputStream stream;
@@ -103,7 +105,7 @@ class ScriptedHttpMcpServer {
             ex.sendResponseHeaders(200, 0);
             OutputStream os = ex.getResponseBody();
             opened(os);
-            os.write("event: endpoint\r\ndata: /messages?sessionId=s1\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            os.write(("event: endpoint\r\ndata: " + endpoint + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
             os.flush();   // 流一直开着，不关
         });
         server.createContext("/messages", ex -> {

@@ -230,17 +230,24 @@ public class McpManager {
             try {
                 client.connect();
                 List<McpToolInfo> tools = client.listTools();
+                boolean dropped;
                 synchronized (this) {
                     // 握手要几秒，这期间管理器可能已经关闭、服务器被停用/删除，或用户点了“断开”。以前照样放进来：
                     // 关停后多出一个没人管的子进程，用户的“断开”也被盖成“已连接”（2026-12-01 审查）
-                    if (closed || !s.enabled || s.state != McpServer.State.CONNECTING || !allServers().contains(s)) {
+                    dropped = closed || s.state != McpServer.State.CONNECTING || !allServers().contains(s)
+                            || !s.enabled;
+                    if (dropped) {
                         discard(client);
-                        return;
+                    } else {
+                        clients.put(s.name, client);
+                        s.tools = new ArrayList<McpToolInfo>(tools);
+                        s.state = McpServer.State.CONNECTED;
+                        connectedAt.put(s.name, System.currentTimeMillis());
                     }
-                    clients.put(s.name, client);
-                    s.tools = new ArrayList<McpToolInfo>(tools);
-                    s.state = McpServer.State.CONNECTED;
-                    connectedAt.put(s.name, System.currentTimeMillis());
+                }
+                if (dropped) {
+                    abandoned(s);   // 做到一半被停用：出了锁再把 CONNECTING 放下来（其它原因被丢弃的它不动）
+                    return;
                 }
                 heartbeatFailures.remove(s.name);
             } catch (Exception e) {
@@ -248,15 +255,22 @@ public class McpManager {
                 throw e;
             }
         } catch (Exception e) {
-            int count;
+            int count = 0;
+            boolean stale;
             synchronized (this) {
-                // 连接的这会儿用户点了「断开」/ 关停：保留用户看到的状态，不计失败、不重试
-                if (closed || !s.enabled || s.state != McpServer.State.CONNECTING) return;
-                count = failures.merge(s.name, 1, Integer::sum);
-                // 先写原因再写状态：别的线程看到 FAILED 时原因一定已经在（两个字段分开读，中间不能让人读到空）
-                s.failReason = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage())
-                        + sslNote(s) + retryNote(count);
-                s.state = McpServer.State.FAILED;
+                // 连接的这会儿用户点了「断开」/ 关停 / 停用：保留用户看到的状态，不计失败、不重试
+                stale = closed || !s.enabled || s.state != McpServer.State.CONNECTING;
+                if (!stale) {
+                    count = failures.merge(s.name, 1, Integer::sum);
+                    // 先写原因再写状态：别的线程看到 FAILED 时原因一定已经在（两个字段分开读，中间不能让人读到空）
+                    s.failReason = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage())
+                            + sslNote(s) + retryNote(count);
+                    s.state = McpServer.State.FAILED;
+                }
+            }
+            if (stale) {
+                abandoned(s);
+                return;
             }
             afterFailure(s.name, count);
         }
@@ -270,6 +284,23 @@ public class McpManager {
             return;
         }
         scheduleRetry(name, backoffMs(count));
+    }
+
+    /**
+     * 连接做到一半服务器被停用：状态不能留在 CONNECTING 上（2026-12-09 审计 P1 #19）——
+     * 以后再启用时 ensureConnectedAsync 看到 CONNECTING 就不连了，这台服务器从此一直显示“连接中”。
+     * 仍然启用、或状态已被别人改过的，不碰
+     */
+    private void abandoned(McpServer s) {
+        boolean reset;
+        synchronized (this) {
+            reset = !closed && !s.enabled && s.state == McpServer.State.CONNECTING;
+            if (reset) {
+                s.state = McpServer.State.DISCONNECTED;
+                s.failReason = null;
+            }
+        }
+        if (reset) notifyListeners(s);
     }
 
     /** 企业根证书没读进来（{@link #sslWarning}）的时候，HTTPS 连接失败的原因后面补一句：多半就是它的事 */
@@ -398,10 +429,14 @@ public class McpManager {
         awaitSettled(s);
     }
 
-    /** 调用路由前的自动重连（同步等结果）：不动熔断与「手动断开」 */
+    /**
+     * 调用路由前的自动重连（同步等结果）。停用的、用户手动断开的、已经熔断的都不连（2026-12-09 审计 P1 #19）：
+     * 以前只看「手动断开」——停用的服务器照样起连接，连接流程发现它已停用就把客户端丢掉直接返回，
+     * 状态却留在 CONNECTING 上再也下不来；熔断的服务器每来一次工具调用就再连一次，熔断等于没有
+     */
     private void reconnectForCall(String name) {
         McpServer s = find(name);
-        if (s == null || held.contains(name)) return;
+        if (s == null || !s.enabled || held.contains(name) || paused.contains(name)) return;
         ensureConnectedAsyncInternal(name, s);
         awaitSettled(s);
     }
@@ -435,19 +470,23 @@ public class McpManager {
 
     /** 同上，带上这次撞到的错误（调用超时 / 心跳探测失败）；没给就从传输那里取它报上来的原因 */
     private void connectionLost(McpServer s, McpHandle expected, String cause) {
-        McpHandle client = clients.get(s.name);
+        McpHandle client;
         long lived;
         boolean stable;
         int count;
         String why = cause;
-        // 传输报上来的原因更具体（子进程退出码 + stderr 末尾）：有它就用它
-        if (client instanceof AjMcpClient) {
-            String reported = ((AjMcpClient) client).disconnectReason();
-            if (reported != null && !reported.trim().isEmpty()) why = reported;
-        }
         synchronized (this) {
+            // 当前句柄在锁里取（2026-12-09 审计 P1 #19）。以前在锁外读、拿到锁里再用：读到旧连接 c1 之后、进锁之前，
+            // 新连接 c2 已经换上，下面两句判断照样通过（拿 c1 比 expected、状态是 c2 的 CONNECTED），
+            // 摘掉的却是 c2——刚连上的新连接成了没人管的孤儿，子进程也随之留着
+            client = clients.get(s.name);
             if (closed || client == null || s.state != McpServer.State.CONNECTED) return;
             if (expected != null && client != expected) return;
+            // 传输报上来的原因更具体（子进程退出码 + stderr 末尾）：有它就用它
+            if (client instanceof AjMcpClient) {
+                String reported = ((AjMcpClient) client).disconnectReason();
+                if (reported != null && !reported.trim().isEmpty()) why = reported;
+            }
             clients.remove(s.name);
             s.tools = new ArrayList<McpToolInfo>();
             Long since = connectedAt.remove(s.name);
@@ -512,10 +551,10 @@ public class McpManager {
         ensureConnectedAsyncInternal(name, s);
     }
 
-    /** ensureConnectedAsync 的主体：不动「手动断开」标记（自动重连用） */
+    /** ensureConnectedAsync 的主体：不动「手动断开」标记（自动重连用）。停用的服务器不连 */
     private void ensureConnectedAsyncInternal(String name, McpServer s) {
         synchronized (this) {
-            if (s.state == McpServer.State.CONNECTING || s.state == McpServer.State.CONNECTED) return;
+            if (!s.enabled || s.state == McpServer.State.CONNECTING || s.state == McpServer.State.CONNECTED) return;
             s.state = McpServer.State.CONNECTING;
             s.failReason = null;
         }

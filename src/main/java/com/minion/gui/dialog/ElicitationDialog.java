@@ -26,13 +26,22 @@ public final class ElicitationDialog {
 
     private ElicitationDialog() { }
 
+    /** 建窗口的入口：正式版就是 new Stage()；单测换成不显示的替身（不往桌面上弹真窗口） */
+    static java.util.function.Supplier<Stage> WINDOW = Stage::new;
+
     /**
      * 显示表单并等待用户提交；返回 accept（含 content）或 decline。
      * fields 已由 McpElicitation.parseRequestedSchema 验证（≤8、标签≤60）。
      */
     public static McpElicitation.Response show(Stage owner, String serverName,
             String message, McpElicitation.Field[] fields) {
-        Stage stage = new Stage();
+        return show(owner, serverName, message, fields, null);
+    }
+
+    /** 同上；windowOpen：窗口显示出来的时候告诉调用方（后台入口超时时要把它关掉，见 {@link #await}） */
+    static McpElicitation.Response show(Stage owner, String serverName,
+            String message, McpElicitation.Field[] fields, java.util.function.Consumer<Stage> windowOpen) {
+        Stage stage = WINDOW.get();
         if (owner != null) stage.initOwner(owner);
         stage.setTitle("MCP 输入请求 — " + serverName);
         stage.initModality(javafx.stage.Modality.APPLICATION_MODAL);
@@ -137,6 +146,7 @@ public final class ElicitationDialog {
         scene.getStylesheets().addAll(Theme.STYLESHEET, Theme.WORKBENCH);
         stage.setScene(scene);
         if (fields.length > 0) inputs[0].requestFocus();
+        if (windowOpen != null) windowOpen.accept(stage);
         stage.showAndWait();
         return result[0] == null ? McpElicitation.Response.decline() : result[0];
     }
@@ -144,6 +154,8 @@ public final class ElicitationDialog {
     /**
      * 给后台线程用的入口（2026-12-07 W10）：回到界面线程弹表单并等用户。
      * 超时 / 被中断 / 界面线程没起来（单测、无界面）= cancel，不阻塞——MCP 的传输读线程调它。
+     * 超时的时候把窗口关掉（2026-12-09 审计 P1 #19）：以前只是这边不等了，模态窗还留在界面上挡着输入，
+     * 而服务器那头早已按 cancel 收场
      *
      * @param timeoutMs 最长等多久；服务器在等这个答案，不能一直挂着
      */
@@ -151,10 +163,14 @@ public final class ElicitationDialog {
         if (request == null) return McpElicitation.Response.cancel();
         final java.util.concurrent.CompletableFuture<McpElicitation.Response> answer =
                 new java.util.concurrent.CompletableFuture<McpElicitation.Response>();
+        final Stage[] window = new Stage[1];
+        final java.util.concurrent.atomic.AtomicBoolean givenUp = new java.util.concurrent.atomic.AtomicBoolean();
         try {
             javafx.application.Platform.runLater(() -> {
                 try {
-                    answer.complete(show(null, request.server, request.message, request.fields));
+                    if (givenUp.get()) return;   // 排到界面线程的时候等待方已经超时走了：不弹
+                    answer.complete(show(null, request.server, request.message, request.fields,
+                            opened -> window[0] = opened));
                 } catch (RuntimeException broken) {
                     answer.complete(McpElicitation.Response.cancel());
                 }
@@ -167,7 +183,18 @@ public final class ElicitationDialog {
         } catch (java.util.concurrent.TimeoutException | InterruptedException
                 | java.util.concurrent.ExecutionException noAnswer) {
             if (noAnswer instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (noAnswer instanceof java.util.concurrent.TimeoutException) closeWhenItOpens(givenUp, window);
             return McpElicitation.Response.cancel();
         }
+    }
+
+    /** 等不到答复了：窗口已经弹出来的就关掉；还没弹出来的（排在界面线程上）就不弹了 */
+    private static void closeWhenItOpens(java.util.concurrent.atomic.AtomicBoolean givenUp, Stage[] window) {
+        givenUp.set(true);
+        try {
+            javafx.application.Platform.runLater(() -> {
+                if (window[0] != null) window[0].close();
+            });
+        } catch (IllegalStateException toolkitGone) { /* 界面已经关了：没有窗口可关 */ }
     }
 }

@@ -58,8 +58,15 @@ public final class McpLegacySseTransport extends McpHttpTransport {
     private void onEvent(String type, String data) {
         if ("endpoint".equals(type)) {
             try {
-                String resolved = java.net.URI.create(sseUrl).resolve(data.trim()).toString();
-                if (!resolved.isEmpty()) endpoint.complete(resolved);
+                java.net.URI base = java.net.URI.create(sseUrl);
+                java.net.URI target = base.resolve(data.trim());
+                // 消息端点必须与 SSE 地址同源（2026-12-09 审计 P1 #19）：之后的请求都带着自定义头
+                // （Authorization / 网关头）POST 到它——服务端把它指到别的主机上去，这些头就被原样送到别人手里了
+                if (!sameOrigin(base, target)) {
+                    endpoint.completeExceptionally(new IOException("服务端给出的消息端点与 SSE 地址不同源，已拒绝: " + target));
+                    return;
+                }
+                endpoint.complete(target.toString());
             } catch (RuntimeException badUrl) {
                 endpoint.completeExceptionally(new IOException("服务端给出的消息端点不是合法地址: " + data));
             }
@@ -68,9 +75,31 @@ public final class McpLegacySseTransport extends McpHttpTransport {
         }
     }
 
+    /** 协议、主机、端口都一样才算同源（端口没写的按协议的默认端口算，主机不分大小写） */
+    static boolean sameOrigin(java.net.URI a, java.net.URI b) {
+        if (a.getScheme() == null || b.getScheme() == null || !a.getScheme().equalsIgnoreCase(b.getScheme())) return false;
+        if (a.getHost() == null || b.getHost() == null || !a.getHost().equalsIgnoreCase(b.getHost())) return false;
+        return effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(java.net.URI uri) {
+        if (uri.getPort() != -1) return uri.getPort();
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : "http".equalsIgnoreCase(uri.getScheme()) ? 80 : -1;
+    }
+
     @Override protected void streamEnded(boolean establishedThenBroken) {
         // 流关了还没拿到端点 = 握手没完成；拿到了的话断连已经由 readStream 报过了
         endpoint.completeExceptionally(new IOException("SSE 事件流在给出消息端点之前就关了"));
+    }
+
+    /**
+     * 事件流没建立起来就断了（连接被拒、域名解析失败、TLS 握手失败……）：把“等服务端给端点”的那一头也放开。
+     * 以前这条路径只报断连，等端点的请求不知道，干等 30 秒（POST 超时）才失败，原因也只剩一句“没有给出消息端点”
+     * （2026-12-09 审计 P1 #19）
+     */
+    @Override protected void disconnected(String why) {
+        endpoint.completeExceptionally(new IOException("SSE 事件流没有建立或已断开: " + why));
+        super.disconnected(why);
     }
 
     @Override public CompletableFuture<JsonNode> initialize(InitializeRequest request) {
