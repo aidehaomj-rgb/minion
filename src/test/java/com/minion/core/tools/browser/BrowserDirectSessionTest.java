@@ -15,6 +15,7 @@ import org.junit.Test;
 import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -107,7 +108,9 @@ public class BrowserDirectSessionTest {
                     value.addProperty("executed", true);
                     JsonObject rect = new JsonObject(); rect.addProperty("x", 100); rect.addProperty("y", 50); rect.addProperty("width", 80); rect.addProperty("height", 20);
                     value.add("rect", rect);
-                } else if (fn.contains("elementFromPoint(Number(x)")) value.addProperty("hit", true);   // frame 内的命中
+                } else if (fn.contains("__minionMouseArmed")) value.addProperty("armed", true);         // 鼠标探测：装得上
+                else if (fn.contains("__minionMouseHit")) value.addProperty("hit", true);                 // 鼠标探测：事件进得了 frame
+                else if (fn.contains("elementFromPoint(Number(x)")) value.addProperty("hit", true);   // frame 内的命中
                 else if (fn.contains("return {hit:h===this}")) value.addProperty("hit", ownerHit);       // 主文档里的命中
                 else { value.addProperty("executed", true); value.addProperty("text", "保存"); clicked = true; scriptClicked = true; }
                 JsonObject result = new JsonObject(); result.add("value", value);
@@ -199,9 +202,13 @@ public class BrowserDirectSessionTest {
         assertEquals("直连没有会话 id，不能因此退回脚本点击", "native", out.get("input").getAsString());
         // 进程内 frame 的盒模型本来就是主视口坐标：(140,60)
         List<Cmd> mouse = commandsSince(mark, "Input.dispatchMouseEvent");
-        assertEquals(3, mouse.size());
+        // 第一条鼠标移动是「事件进得了这个 frame」的确认，确认之后才是正式的移动、按下、抬起
+        assertEquals(4, mouse.size());
         assertEquals(140.0, mouse.get(0).params.get("x").getAsDouble(), 0.001);
         assertEquals(60.0, mouse.get(0).params.get("y").getAsDouble(), 0.001);
+        String[] types = new String[4];
+        for (int i = 0; i < 4; i++) types[i] = mouse.get(i).params.get("type").getAsString();
+        assertEquals(Arrays.asList("mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"), Arrays.asList(types));
         for (Cmd c : mouse) assertEquals("直连的命令不带会话 id", "", c.sessionId);
         // 主文档那一层的遮挡核对照做：坐标换算取一次 iframe 元素、遮挡核对再取一次，然后解析、在页签连接上命中
         assertEquals(2, commandsSince(mark, "DOM.getFrameOwner").size());

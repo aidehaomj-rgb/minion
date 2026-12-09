@@ -120,6 +120,11 @@ public final class AccessibilitySnapshot {
         public final JsonObject domSnapshot;
         /** 布局边界不可用（跨进程 iframe 的会话不支持 DOMSnapshot）时为 true，不算截断 */
         public final boolean noLayout;
+        /**
+         * 是不是它所在会话的根文档（页签的主框架、跨进程 iframe 自己的根）。跨进程 iframe 里面再嵌的进程内 iframe
+         * 跟它共用会话但不是根：取 AX 树、进文档探测都要指明 frame，否则落到那个会话根文档上。
+         */
+        public final boolean sessionRoot;
 
         public Frame(String frameId, String sessionId, String parentId, String url,
                      JsonObject tree, JsonObject domSnapshot) {
@@ -128,6 +133,11 @@ public final class AccessibilitySnapshot {
 
         public Frame(String frameId, String sessionId, String parentId, String url,
                      JsonObject tree, JsonObject domSnapshot, boolean noLayout) {
+            this(frameId, sessionId, parentId, url, tree, domSnapshot, noLayout, sessionId != null);
+        }
+
+        public Frame(String frameId, String sessionId, String parentId, String url,
+                     JsonObject tree, JsonObject domSnapshot, boolean noLayout, boolean sessionRoot) {
             this.frameId = frameId == null ? "" : frameId;
             this.sessionId = sessionId;
             this.parentId = parentId == null ? "" : parentId;
@@ -135,6 +145,7 @@ public final class AccessibilitySnapshot {
             this.tree = tree == null ? new JsonObject() : tree;
             this.domSnapshot = domSnapshot;
             this.noLayout = noLayout;
+            this.sessionRoot = sessionRoot;
         }
     }
 
@@ -206,7 +217,7 @@ public final class AccessibilitySnapshot {
 
         String text = render(version, pageVersion, title, url, refs);
         List<Frame> copy = new ArrayList<Frame>(frames.size());
-        for (Frame frame : frames) copy.add(new Frame(frame.frameId, frame.sessionId, frame.parentId, frame.url, null, null, frame.noLayout));
+        for (Frame frame : frames) copy.add(new Frame(frame.frameId, frame.sessionId, frame.parentId, frame.url, null, null, frame.noLayout, frame.sessionRoot));
         AccessibilitySnapshot snapshot = new AccessibilitySnapshot(version, pageVersion, title, url, refs, text, truncated, frames.size() - 1, noLayout);
         snapshot.frames.addAll(copy);
         return snapshot;

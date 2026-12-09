@@ -106,15 +106,33 @@ public class BrowserIframeAndCdpInputTest {
                     + "<iframe id='f_oop' src='http://localhost:" + site.getPort() + "/frame.html?who=oop' style='width:420px;height:260px;border:4px solid blue'></iframe>"
                     + "</body></html>";
             else if (path.startsWith("/plain.html")) body = "<!doctype html><html><head><title>plain</title></head><body><button id='b'>plain button</button><div id='log'>init</div></body></html>";
-            else if (path.startsWith("/frame.html")) body = frame(path.contains("who=child"));
+            // 跨进程 iframe（localhost）里面再嵌：nest 是同源的进程内 iframe，deep 是再嵌一层的跨进程 iframe（回到 127.0.0.1）
+            else if (path.startsWith("/nest.html")) body = "<!doctype html><html><head><title>nest</title></head><body style='margin:0'>"
+                    + "<iframe id='f_oop' src='http://localhost:" + site.getPort() + "/frame.html?nested=same&who=oop' style='width:420px;height:260px'></iframe></body></html>";
+            else if (path.startsWith("/deep.html")) body = "<!doctype html><html><head><title>deep</title></head><body style='margin:0'>"
+                    + "<iframe id='f_oop' src='http://localhost:" + site.getPort() + "/frame.html?nested=cross&who=oop' style='width:420px;height:260px'></iframe></body></html>";
+            // 很长的页面，跨进程 iframe 在下半截：主页面滚动时它会被滚出视口
+            else if (path.startsWith("/scroll.html")) body = "<!doctype html><html><head><title>scroll</title></head><body style='margin:0'>"
+                    + "<div style='height:1600px'>spacer-top</div>"
+                    + "<iframe id='f_oop' src='http://localhost:" + site.getPort() + "/frame.html?who=oop' style='width:420px;height:260px'></iframe>"
+                    + "<div style='height:1600px'>spacer-bottom</div></body></html>";
+            else if (path.startsWith("/inner.html")) body = "<!doctype html><html><head><title>inner</title></head><body style='margin:0'>"
+                    + "<button id='btn'>里层保存</button><div id='log'>init</div>"
+                    + "<script>(function(){document.getElementById('btn').addEventListener('click',function(e){"
+                    + "document.getElementById('log').textContent='click|'+e.isTrusted+'|'+e.target.id+'|';});})();</script></body></html>";
+            else if (path.startsWith("/frame.html")) body = frame(path);
             else return new MockResponse().setResponseCode(404);
             return new MockResponse().setHeader("Content-Type", "text/html; charset=utf-8").setBody(body);
         }
-        private String frame(boolean nested) {
+        private String frame(String path) {
+            boolean nested = path.contains("who=child");
+            String child = "";
+            if (nested) child = "<iframe id='f_grand' src='/frame.html?who=grand' style='width:320px;height:130px'></iframe>";
+            else if (path.contains("nested=same")) child = "<iframe id='f_inner' src='/inner.html?who=inner' style='width:300px;height:120px'></iframe>";
+            else if (path.contains("nested=cross")) child = "<iframe id='f_deep' src='" + url("/inner.html?who=deep") + "' style='width:300px;height:120px'></iframe>";
             return "<!doctype html><html><head><title>frame</title></head><body style='margin:0'>"
                     + "<label for='name'>姓名</label><input id='name' value='OLD'><button id='btn'>保存</button>"
-                    + "<input type='file' id='file'><div id='log'>init</div>"
-                    + (nested ? "<iframe id='f_grand' src='/frame.html?who=grand' style='width:320px;height:130px'></iframe>" : "")
+                    + "<input type='file' id='file'><div id='log'>init</div>" + child
                     + "<script>(function(){var log=document.getElementById('log');"
                     + "function rec(kind,e){log.textContent=kind+'|'+e.isTrusted+'|'+(e.target&&e.target.id)+'|'+document.getElementById('name').value;}"
                     + "document.getElementById('btn').addEventListener('click',rec.bind(null,'click'));"
@@ -147,17 +165,21 @@ public class BrowserIframeAndCdpInputTest {
 
     /** 打开顶层页面并取一份含三层 frame 的快照（跨进程 iframe 挂上来要一点时间，最多重试几次） */
     private JsonObject openAndSnapshot(BrowserManager m) throws Exception {
-        ToolResult opened = new BrowserTool(m).execute(json("action", "open", "url", url("/top.html")));
+        return openAndSnapshot(m, "/top.html", 3);
+    }
+
+    private JsonObject openAndSnapshot(BrowserManager m, String page, int framesWanted) throws Exception {
+        ToolResult opened = new BrowserTool(m).execute(json("action", "open", "url", url(page)));
         assertTrue(opened.output, opened.ok);
         JsonObject snapshot = null;
         for (int attempt = 0; attempt < 12; attempt++) {
             ToolResult r = tool(m).execute(json("action", "ax_snapshot"));
             assertTrue(r.output, r.ok);
             snapshot = parse(r);
-            if (snapshot.get("frames").getAsInt() >= 3) return snapshot;
+            if (snapshot.get("frames").getAsInt() >= framesWanted) return snapshot;
             Thread.sleep(250);
         }
-        fail("快照里没有凑齐三层 iframe: " + snapshot.get("tree").getAsString());
+        fail("快照里没有凑齐 " + framesWanted + " 层 iframe: " + snapshot.get("tree").getAsString());
         return snapshot;
     }
 
@@ -291,6 +313,74 @@ public class BrowserIframeAndCdpInputTest {
         // 换一份快照后日志仍然是点击那条：没有发生输入
         JsonObject fresh = parse(tool.execute(json("action", "snapshot", "selector", "#log", "frameSelector", "#f_same")));
         assertTrue(fresh.toString(), fresh.get("text").getAsString().startsWith("click|true|btn|OLD"));
+    }
+
+    /** 某个 frame 自己文档里的 #log 文字 */
+    private static String logOf(BrowserManager m, String frame) throws IOException {
+        synchronized (m.session()) { return m.session().receiptProbe(json("receiptFrame", frame), "#log", false).get("text").getAsString(); }
+    }
+
+    /** 引用表里指定的那一项（键是「who|role|name」） */
+    private static String refOf(Map<String, String> refs, String key) {
+        assertTrue("没有找到 " + key + ": " + refs.keySet(), refs.containsKey(key));
+        return refs.get(key);
+    }
+
+    /**
+     * 审计 P1 #22：跨进程 iframe 里再嵌的同源 iframe 是一个自己的文档。取 AX 树要带 frameId（以前抓到的是外层根文档的整棵树），
+     * 回执也要到它自己的文档里核对（以前跑进了外层根文档，点击其实成功了却报回执超时）。
+     */
+    @Test public void aSameOriginIframeNestedInsideAnOutOfProcessIframeHasItsOwnTreeAndClicksNatively() throws Exception {
+        BrowserManager m = manager(false);
+        JsonObject snapshot = openAndSnapshot(m, "/nest.html", 2);
+        Map<String, String> refs = refs(snapshot);
+        String tree = snapshot.get("tree").getAsString();
+        assertTrue(refs.toString() + "\n" + tree, refs.containsKey("oop|button|保存"));
+        assertTrue("里层 frame 的树必须是它自己的: " + refs + "\n" + tree, refs.containsKey("inner|button|里层保存"));
+        String inner = frameLabel(snapshot, "inner"), oop = frameLabel(snapshot, "oop");
+        assertTrue(tree, tree.contains("[frame " + inner + " http://localhost:" + site.getPort() + "/inner.html?who=inner]"));
+        ToolResult r = tool(m).execute(json("action", "click", "ref", "@" + refOf(refs, "inner|button|里层保存"), "expectedVersion", snapshot.get("snapshotVersion").getAsString(),
+                "receiptSelector", "#log", "receiptText", "click|true|btn|", "receiptFrame", inner, "timeoutMs", "8000"));
+        assertTrue(r.output, r.ok);
+        assertEquals("native", parse(r).get("input").getAsString());
+        assertEquals(inner, parse(r).get("frame").getAsString());
+        assertEquals("回执是在里层自己的文档里核对的", "http://localhost:" + site.getPort() + "/inner.html?who=inner",
+                parse(r).getAsJsonObject("receipt").get("url").getAsString());
+        assertEquals("外层根文档里的「保存」没被点到", "init", logOf(m, oop));
+    }
+
+    /** 审计 P1 #22：三层都是跨进程 iframe。页签那次的自动挂接不会传到里面，最里层整层不在快照里（实测）。 */
+    @Test public void anOutOfProcessIframeNestedInsideAnotherOneIsInTheSnapshotAndClicksNatively() throws Exception {
+        BrowserManager m = manager(false);
+        JsonObject snapshot = openAndSnapshot(m, "/deep.html", 2);
+        Map<String, String> refs = refs(snapshot);
+        assertTrue(refs.toString() + "\n" + snapshot.get("tree").getAsString(), refs.containsKey("deep|button|里层保存"));
+        String deep = frameLabel(snapshot, "deep");
+        ToolResult r = tool(m).execute(json("action", "click", "ref", "@" + refOf(refs, "deep|button|里层保存"), "expectedVersion", snapshot.get("snapshotVersion").getAsString(),
+                "receiptSelector", "#log", "receiptText", "click|true|btn|", "receiptFrame", deep, "timeoutMs", "8000"));
+        assertTrue(r.output, r.ok);
+        assertEquals("native", parse(r).get("input").getAsString());
+        assertEquals(url("/inner.html?who=deep"), parse(r).getAsJsonObject("receipt").get("url").getAsString());
+    }
+
+    /**
+     * 审计 P1 #22：跨进程 iframe 被主页面滚到视口上方之后，点它里面的按钮。动作里的 scrollIntoView 会把主页面滚回来，
+     * 但浏览器要再过一会儿才把鼠标事件路由进这个 iframe；紧跟着发的点击落不到按钮上，回执超时后整个会话被锁成「结果不确定」。
+     * 本机实测修之前 8 次里失败 7 次，所以连点几次。
+     */
+    @Test public void aClickOnAnOutOfProcessIframeScrolledAboveTheViewportLandsOnTheButton() throws Exception {
+        for (int trial = 0; trial < 6; trial++) {
+            BrowserManager m = manager(false);
+            JsonObject snapshot = openAndSnapshot(m, "/scroll.html", 1);
+            String oop = frameLabel(snapshot, "oop");
+            ToolResult scrolled = new BrowserEvalTool(m).execute(json("expression",
+                    "(function(){window.scrollTo(0,document.body.scrollHeight);return document.getElementById('f_oop').getBoundingClientRect().bottom<0;})()"));
+            assertTrue("跨进程 iframe 应当已经滚到视口上方: " + scrolled.output, scrolled.output.contains("true"));
+            ToolResult r = tool(m).execute(json("action", "click", "ref", "@" + buttonRef(refs(snapshot), "oop"), "expectedVersion", snapshot.get("snapshotVersion").getAsString(),
+                    "receiptSelector", "#log", "receiptText", "click|true|btn|", "receiptFrame", oop, "timeoutMs", "6000"));
+            assertTrue("第 " + (trial + 1) + " 次点击: " + r.output, r.ok);
+            assertEquals("native", parse(r).get("input").getAsString());
+        }
     }
 
     @Test public void handlesKeepTheirOwnTabWhenAnotherSessionSwitches() throws Exception {

@@ -57,9 +57,11 @@ final class BrowserReliability {
      * 到指定的 frame 文档里探测（ref 动作的回执可能在它所在的 iframe 里）。
      * 跨进程 iframe 有自己的会话，直接在它里面求值；进程内 frame 借它的 iframe 元素对象
      * （this.contentDocument 就是 frame 当前的文档，frame 导航后也跟得上），跨域进不去就报错。
+     * 跨进程 iframe 里再嵌的进程内 iframe 跟外层共用会话，但文档是自己的：直接在那个会话上求值会跑进外层的根文档，
+     * 所以它也走 iframe 元素对象，只是查元素要用它所在的那个会话。
      */
     JsonObject probeIn(AccessibilitySnapshot.Frame frame, String selector, boolean interactive) throws IOException {
-        if (frame.sessionId != null) {
+        if (frame.sessionId != null && frame.sessionRoot) {
             JsonObject params = new JsonObject();
             params.addProperty("expression", script("", selector, interactive, "return info;"));
             params.addProperty("returnByValue", true);
@@ -67,8 +69,8 @@ final class BrowserReliability {
             if (r.has("exceptionDetails")) throw new IOException("JS 异常: " + text(r.getAsJsonObject("exceptionDetails"), "text"));
             return object(r.has("result") ? r.getAsJsonObject("result").get("value") : null);
         }
-        String owner = session.frameOwnerObject(frame.frameId);
-        JsonObject wrapped = session.callOn("minion-probe", session.mainSession(), owner,
+        String owner = session.frameOwnerObject(frame.sessionId, frame.frameId);
+        JsonObject wrapped = session.callOn("minion-probe", frame.sessionId, owner,
                 "function(sel){" + ownerDocumentScript() + core(null, interactive, "") + "return {info:info};}", selector.isEmpty() ? "" : selector);
         return wrapped.has("info") && wrapped.get("info").isJsonObject() ? wrapped.getAsJsonObject("info") : new JsonObject();
     }

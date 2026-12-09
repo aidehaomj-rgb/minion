@@ -147,7 +147,9 @@ public class BrowserFlattenSessionTest {
                     value.addProperty("executed", true);
                     JsonObject rect = new JsonObject(); rect.addProperty("x", 100); rect.addProperty("y", 50); rect.addProperty("width", 80); rect.addProperty("height", 20);
                     value.add("rect", rect);
-                } else if (fn.contains("elementFromPoint(Number(x)") || fn.contains("return {hit:h===this}")) value.addProperty("hit", true);
+                } else if (fn.contains("__minionMouseArmed")) value.addProperty("armed", true);         // 鼠标探测：装得上
+                else if (fn.contains("__minionMouseHit")) value.addProperty("hit", true);                 // 鼠标探测：事件进得了 frame
+                else if (fn.contains("elementFromPoint(Number(x)") || fn.contains("return {hit:h===this}")) value.addProperty("hit", true);
                 else { value.addProperty("executed", true); value.addProperty("text", "保存"); clicked = true; }
                 JsonObject result = new JsonObject(); result.add("value", value);
                 r.add("result", result);
@@ -257,15 +259,16 @@ public class BrowserFlattenSessionTest {
         assertEquals("f2", out.get("frame").getAsString());
         // iframe 自己坐标里的 [100,50]-[180,70] 加上 iframe 元素的偏移 (500,200)：中心 (640,260)
         List<Cmd> mouse = commandsSince(mark, "Input.dispatchMouseEvent");
-        assertEquals(3, mouse.size());
-        String[] types = new String[3];
-        for (int i = 0; i < 3; i++) {
+        // 第一条鼠标移动是「事件进得了这个 frame」的确认，确认之后才是正式的移动、按下、抬起
+        assertEquals(4, mouse.size());
+        String[] types = new String[4];
+        for (int i = 0; i < 4; i++) {
             assertEquals("鼠标事件一律发在页签会话上", "S-P1", mouse.get(i).sessionId);
             assertEquals(640.0, mouse.get(i).params.get("x").getAsDouble(), 0.001);
             assertEquals(260.0, mouse.get(i).params.get("y").getAsDouble(), 0.001);
             types[i] = mouse.get(i).params.get("type").getAsString();
         }
-        assertEquals(Arrays.asList("mouseMoved", "mousePressed", "mouseReleased"), Arrays.asList(types));
+        assertEquals(Arrays.asList("mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"), Arrays.asList(types));
         // 节点解析与节点盒模型在 iframe 自己的会话上；iframe 元素（frame owner）在页签会话上
         assertEquals("S-IF1", commandsSince(mark, "DOM.resolveNode").get(0).sessionId);
         assertEquals("S-IF1", commandsSince(mark, "DOM.getBoxModel").get(0).sessionId);

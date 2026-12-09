@@ -54,6 +54,8 @@ public class BrowserSession {
     /** 快照时的一个 frame：frameId 是 CDP 标识，sessionId 为 null 表示与页签同会话（进程内 iframe） */
     static final class FrameInfo {
         String frameId = "", parentId = "", url = "", sessionId;
+        /** 是它所在会话的根文档（页签的主框架、跨进程 iframe 自己的根）；跨进程 iframe 里再嵌的进程内 iframe 不是 */
+        boolean sessionRoot;
         int order;
     }
 
@@ -75,6 +77,9 @@ public class BrowserSession {
     private final ConcurrentMap<String, Tab> tabBySession = new ConcurrentHashMap<String, Tab>();
     /** 跨进程 iframe 的会话 id → frameId(即 targetId)，由 setAutoAttach 的事件维护 */
     private final ConcurrentMap<String, String> frameBySession = new ConcurrentHashMap<String, String>();
+    /** 已经在它自己的会话上请求过自动挂接的跨进程 iframe：一个会话只请求一次 */
+    private final java.util.Set<String> autoAttachRequested =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private Tab current;
     /** 附着模式下 minion 自己开的页签：不动用户手工打开的页签 */
     private volatile String ownedTargetId = "";
@@ -92,7 +97,7 @@ public class BrowserSession {
     public synchronized boolean isFlatten() { return flatten; }
 
     /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
-    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); }
+    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); }
 
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
@@ -139,6 +144,7 @@ public class BrowserSession {
         tabs.clear();
         tabBySession.clear();
         frameBySession.clear();
+        autoAttachRequested.clear();
         current = null;
         if (flatten) ensureCurrentTab();
         else current = new Tab("", null);
@@ -264,15 +270,22 @@ public class BrowserSession {
 
     /** 取某个 frame 的 iframe 元素对象（在它父文档的执行环境里）；frame 已不在页面上时抛 IOException */
     String frameOwnerObject(String frameId) throws IOException {
+        return frameOwnerObject(mainSession(), frameId);
+    }
+
+    /**
+     * 在指定的会话上取：进程内 iframe（与页签同会话，或者嵌在某个跨进程 iframe 里面、跟它共用会话），
+     * 它的 iframe 元素在它父 frame 的文档里，要用它所在会话去查。
+     */
+    String frameOwnerObject(String sessionId, String frameId) throws IOException {
         ensureConnected();
-        Tab tab = current;
         JsonObject p = new JsonObject(); p.addProperty("frameId", frameId);
-        JsonObject owner = cmdInFrame(tab.sessionId, "DOM.getFrameOwner", p);
+        JsonObject owner = cmdInFrame(sessionId, "DOM.getFrameOwner", p);
         if (!owner.has("backendNodeId")) throw new IOException("frame 已不在页面上: " + frameId);
         JsonObject resolve = new JsonObject();
         resolve.addProperty("backendNodeId", owner.get("backendNodeId").getAsInt());
         resolve.addProperty("objectGroup", "minion-probe");
-        JsonObject resolved = cmdInFrame(tab.sessionId, "DOM.resolveNode", resolve);
+        JsonObject resolved = cmdInFrame(sessionId, "DOM.resolveNode", resolve);
         String objectId = resolved.has("object") ? value(resolved.getAsJsonObject("object"), "objectId") : "";
         if (objectId.isEmpty()) throw new IOException("取不到 frame 的 iframe 元素: " + frameId);
         return objectId;
@@ -776,6 +789,8 @@ public class BrowserSession {
         int[] remoteOrder = {1000};
         for (int pass = 0; pass < 4; pass++) {
             int before = out.byId.size();
+            boolean requested = requestAutoAttach(sessions);
+            if (requested) sessions = awaitNestedSessions(tab, sessions);
             for (String[] fs : sessions) {
                 if (out.byId.containsKey(fs[0])) continue;
                 try {
@@ -787,20 +802,61 @@ public class BrowserSession {
                     walkLocal(t.getAsJsonObject("frameTree"), value(root, "parentId"), fs[1], out, remoteOrder);
                 } catch (IOException gone) { /* 这个跨进程 iframe 已经随导航离开了 */ }
             }
-            if (out.byId.size() == before) break;
+            if (out.byId.size() == before && !requested) break;
         }
         return out;
     }
 
+    /**
+     * 在每个跨进程 iframe 自己的会话上请求自动挂接（一个会话只请求一次）。页签那次的 setAutoAttach 不会传到
+     * 跨进程 iframe 里面：它里面再嵌的跨进程 iframe 要在它自己的会话上再请求一次才挂得上来（实测，三层时最里层整层不在快照里）。
+     * 返回这次有没有发出新的请求。
+     */
+    private boolean requestAutoAttach(List<String[]> sessions) {
+        boolean requested = false;
+        for (String[] fs : sessions) {
+            if (!autoAttachRequested.add(fs[1])) continue;
+            JsonObject p = new JsonObject();
+            p.addProperty("autoAttach", true);
+            p.addProperty("waitForDebuggerOnStart", false);
+            p.addProperty("flatten", true);
+            try {
+                client.command(fs[1], "Target.setAutoAttach", p);
+                requested = true;
+            } catch (IOException | RuntimeException gone) {
+                autoAttachRequested.remove(fs[1]);   // 这个 iframe 已经走了；会话还在的话下次再请求
+            }
+        }
+        return requested;
+    }
+
+    /** 刚请求过自动挂接：给刚挂上来的嵌套 iframe 一点时间（最多 400ms），数目一变就回来 */
+    private List<String[]> awaitNestedSessions(Tab tab, List<String[]> sessions) throws IOException {
+        long end = System.currentTimeMillis() + 400;
+        while (System.currentTimeMillis() < end) {
+            List<String[]> now = frameSessions(tab);
+            if (now.size() != sessions.size()) return now;
+            ArtifactVerifier.pause(25);
+        }
+        return sessions;
+    }
+
     private static void walkLocal(JsonObject node, String parentId, String sessionId, FrameList out, int[] counter) {
+        walkLocal(node, parentId, sessionId, true, out, counter);
+    }
+
+    /** sessionRoot：这一层是不是这棵 frame 树的根（Page.getFrameTree 返回的最外面那个 frame） */
+    private static void walkLocal(JsonObject node, String parentId, String sessionId, boolean sessionRoot, FrameList out, int[] counter) {
         if (!node.has("frame") || !node.get("frame").isJsonObject()) return;
         JsonObject frame = node.getAsJsonObject("frame");
         FrameInfo info = new FrameInfo();
         info.frameId = value(frame, "id"); info.parentId = parentId; info.sessionId = sessionId; info.url = value(frame, "url");
+        info.sessionRoot = sessionRoot;
         info.order = counter[0]++;
         if (!info.frameId.isEmpty() && !out.byId.containsKey(info.frameId)) out.byId.put(info.frameId, info);
         if (node.has("childFrames") && node.get("childFrames").isJsonArray())
-            for (JsonElement child : node.getAsJsonArray("childFrames")) if (child.isJsonObject()) walkLocal(child.getAsJsonObject(), info.frameId, sessionId, out, counter);
+            for (JsonElement child : node.getAsJsonArray("childFrames")) if (child.isJsonObject())
+                walkLocal(child.getAsJsonObject(), info.frameId, sessionId, false, out, counter);
     }
 
     /** 父子在前的深度优先顺序（同一父 frame 下先进程内的、后跨进程的），最多 MAX_FRAMES 个 */
@@ -875,19 +931,18 @@ public class BrowserSession {
             JsonObject params = new JsonObject();
             params.addProperty("depth", -1);
             params.addProperty("fetchRelatives", false);
+            // 不是所在会话的根文档（进程内 iframe）必须带 frameId：不带取到的是那个会话根文档的整棵树
+            // （跨进程 iframe 里再嵌的进程内 iframe 跟它共用会话，以前就是这样把外层的树重复抓了一遍）
+            if (!f.sessionRoot) params.addProperty("frameId", f.frameId);
             JsonObject ax;
             try {
-                if (f.sessionId == null) {
-                    params.addProperty("frameId", f.frameId);
-                    ax = cmd(tab, "Accessibility.getFullAXTree", params);
-                } else {
-                    ax = client.command(f.sessionId, "Accessibility.getFullAXTree", params);
-                }
+                ax = cmdInFrame(f.sessionId, "Accessibility.getFullAXTree", params);
             } catch (IOException gone) {
                 continue; // 这个 frame 在取树的过程中随导航消失了，本次快照不含它
             }
+            JsonObject layout = f.sessionId == null ? domSnapshot : null;
             parts.add(new AccessibilitySnapshot.Frame(f.frameId, f.sessionId, f.parentId, f.url, ax,
-                    f.sessionId == null ? domSnapshot : null));
+                    layout, layout == null, f.sessionRoot));
         }
         long version = ++tab.accessibilitySnapshotVersion;
         AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(parts, width, height, version,
@@ -1152,6 +1207,14 @@ public class BrowserSession {
         // select / scroll_into_view 走脚本（scroll_into_view 的滚动已经在 prepare 里做完）
         if (!"click".equals(action) && !"hover".equals(action)) return plan;
         try {
+            // 目标在子 frame 里：它的位置要靠外面的文档一起算，鼠标事件也要靠浏览器把它路由进去
+            boolean inChildFrame = !target.frameId.isEmpty() && snapshot.frame(target.frameId) != null;
+            if (inChildFrame) {
+                // 上面刚把目标滚进视野：先等浏览器把它画到新位置，坐标才是现在的
+                awaitPaint(frameSession);
+                prepared = callOn(objectGroup, frameSession, objectId, prepareFunction(), action, value);
+                if (!"true".equals(value(prepared, "executed"))) throw new NotExecuted(value(prepared, "reason"));
+            }
             double[] box = contentBox(frameSession, target.backendNodeId);
             // 没有可见盒模型（display:contents、零尺寸的自绘控件、取不到位置）：退回脚本
             if (box == null || box[2] <= 0 || box[3] <= 0) return plan;
@@ -1178,6 +1241,7 @@ public class BrowserSession {
                         hitOwnerFunction(), String.valueOf(plan.x), String.valueOf(plan.y)), "hit")))
                     throw new NotExecuted("covered");
             }
+            if (inChildFrame) awaitInputRouting(tab, objectGroup, frameSession, objectId, plan.x, plan.y);
             plan.nativeInput = true;
         } catch (NotExecuted covered) {
             throw covered;
@@ -1186,6 +1250,49 @@ public class BrowserSession {
             plan.nativeInput = false;
         }
         return plan;
+    }
+
+    /** 等页面把下一帧画出来：目标 frame 和主文档各走出两帧动画帧（页面在后台时动画帧不走，最多等 400ms） */
+    private void awaitPaint(String frameSession) throws IOException {
+        JsonObject params = new JsonObject();
+        params.addProperty("expression", PAINT_WAIT);
+        params.addProperty("awaitPromise", true);
+        params.addProperty("returnByValue", true);
+        cmdInFrame(frameSession, "Runtime.evaluate", params);
+        cmdInFrame(null, "Runtime.evaluate", params);
+    }
+
+    private static final String PAINT_WAIT = "new Promise(function(done){var left=2,timer=setTimeout(function(){done('timeout');},400);"
+            + "function step(){if(--left<=0){clearTimeout(timer);done('painted');}else requestAnimationFrame(step);}requestAnimationFrame(step);})";
+    /** 鼠标事件进不了目标 frame 时，最多这么久就明确不执行 */
+    private static final long ROUTING_TIMEOUT_MS = 2_000;
+    /** 在目标所在 frame 的窗口上记一笔「收到过 mousemove」（每个窗口只挂一次监听，每次探测前把记录清掉） */
+    private static final String ARM_MOUSE_PROBE = "function(){var w=this.ownerDocument.defaultView;if(!w)return {armed:false};"
+            + "w.__minionMouseHit=false;if(!w.__minionMouseArmed){w.__minionMouseArmed=true;"
+            + "w.addEventListener('mousemove',function(){w.__minionMouseHit=true;},true);}return {armed:true};}";
+    private static final String MOUSE_PROBE = "function(){var w=this.ownerDocument.defaultView;return {hit:!!(w&&w.__minionMouseHit)};}";
+
+    /**
+     * 发点击之前确认一下：鼠标事件能进到目标所在的 frame。
+     * 跨进程 iframe 刚被滚回视口时浏览器还没把它算进鼠标的落点，紧跟着发的鼠标事件会落到主文档的同一个坐标上——
+     * 那一点上是什么就点什么（实测：滚过视口上方的跨进程 iframe，十次里七次左右）。
+     * 先发鼠标移动，目标 frame 的文档收到 mousemove 才算通；一直收不到就明确不执行。
+     * 这个 frame 不让跑脚本（探测装不上）时按原来的办法直接发。
+     */
+    private void awaitInputRouting(Tab tab, String objectGroup, String frameSession, String objectId, double x, double y) throws IOException {
+        try {
+            if (!"true".equals(value(callOn(objectGroup, frameSession, objectId, ARM_MOUSE_PROBE), "armed"))) return;
+        } catch (IOException | RuntimeException cannotRunScripts) {
+            return;
+        }
+        long deadline = System.currentTimeMillis() + ROUTING_TIMEOUT_MS;
+        while (true) {
+            mouseMove(tab.sessionId, x, y);
+            if ("true".equals(value(callOn(objectGroup, frameSession, objectId, MOUSE_PROBE), "hit"))) return;
+            if (System.currentTimeMillis() >= deadline)
+                throw new NotExecuted("frame_not_ready: 鼠标事件进不了目标所在的 frame（多半是刚滚动、浏览器还没画完）；请重新 ax_snapshot 后再试");
+            ArtifactVerifier.pause(50);
+        }
     }
 
     private JsonObject executeRef(Tab tab, AccessibilitySnapshot.Ref target, String objectGroup, Plan plan,
@@ -1221,9 +1328,7 @@ public class BrowserSession {
 
     /** CDP 鼠标事件一律发在页签会话上：浏览器按坐标把事件路由到进程内或跨进程的 frame */
     private void dispatchMouse(String sessionId, double x, double y, boolean click) throws IOException {
-        JsonObject move = new JsonObject();
-        move.addProperty("type", "mouseMoved"); move.addProperty("x", x); move.addProperty("y", y);
-        cmdInFrame(sessionId, "Input.dispatchMouseEvent", move);
+        mouseMove(sessionId, x, y);
         if (!click) return;
         JsonObject press = new JsonObject();
         press.addProperty("type", "mousePressed"); press.addProperty("x", x); press.addProperty("y", y);
@@ -1233,6 +1338,12 @@ public class BrowserSession {
         release.addProperty("type", "mouseReleased"); release.addProperty("x", x); release.addProperty("y", y);
         release.addProperty("button", "left"); release.addProperty("clickCount", 1);
         cmdInFrame(sessionId, "Input.dispatchMouseEvent", release);
+    }
+
+    private void mouseMove(String sessionId, double x, double y) throws IOException {
+        JsonObject move = new JsonObject();
+        move.addProperty("type", "mouseMoved"); move.addProperty("x", x); move.addProperty("y", y);
+        cmdInFrame(sessionId, "Input.dispatchMouseEvent", move);
     }
 
     /**
