@@ -18,7 +18,7 @@ import java.util.TreeMap;
  *
  * <p>指纹 = SHA-256(scope、type、id、command、args、env、cwd、引用脚本 realpath+内容哈希)，
  * 任一变化即指纹变化——git pull/外部编辑/插件升级后的新内容必须重新批准。
- * 引用脚本从命令串中按 shell 规则分词提取（仅取真实存在的文件，上限 16 个）。
+ * 引用脚本从命令串中按 shell 规则分词提取（仅取真实存在的文件；sh 与 cmd 两套规则各看前 16 个词）。
  */
 public final class TrustedExecutable {
 
@@ -30,7 +30,7 @@ public final class TrustedExecutable {
     public static final String TYPE_SKILL_SHELL = "skillshell";
     public static final String TYPE_APIKEYHELPER = "apikeyhelper";
 
-    /** 引用脚本提取上限（分词数）；超出部分不纳入指纹（命令串本身已整体入指纹） */
+    /** 引用脚本提取上限（每一套分词规则各看这么多词）；超出部分不纳入指纹（命令串本身已整体入指纹） */
     private static final int MAX_SCRIPT_TOKENS = 16;
 
     public final String type;
@@ -122,15 +122,11 @@ public final class TrustedExecutable {
     public static List<Path> referencedScripts(String commandLike, Path root) {
         List<Path> out = new ArrayList<Path>();
         if (commandLike == null || root == null) return out;
-        List<String> tokens = new ArrayList<String>(com.minion.core.security.bash.ShellWords.split(commandLike));
+        // 上限按每套规则各算（2026-12-10 复核）：以前两套分词接在一起数 16 个词，cmd 那套排在后面——
+        // 命令一长，只有按 cmd 规则才取得出来的 Windows 反斜杠路径就轮不到看，脚本内容不进指纹
+        collect(root, com.minion.core.security.bash.ShellWords.split(commandLike), out);
         if (System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win"))
-            tokens.addAll(com.minion.core.security.bash.ShellWords.splitCmd(commandLike));
-        for (int i = 0; i < tokens.size() && i < MAX_SCRIPT_TOKENS; i++) {
-            String t = tokens.get(i);
-            if (t.isEmpty()) continue;
-            Path p = resolve(root, t);
-            if (p != null && !out.contains(p)) out.add(p);
-        }
+            collect(root, com.minion.core.security.bash.ShellWords.splitCmd(commandLike), out);
         return out;
     }
 
@@ -143,11 +139,18 @@ public final class TrustedExecutable {
         List<String> tokens = new ArrayList<String>();
         if (command != null && !command.isEmpty()) tokens.add(command);
         for (String a : args) if (a != null && !a.isEmpty()) tokens.add(a);
+        collect(root, tokens, out);
+        return out;
+    }
+
+    /** 一套分词的前 {@link #MAX_SCRIPT_TOKENS} 个词里，真实存在的普通文件收进来（去重） */
+    private static void collect(Path root, List<String> tokens, List<Path> out) {
         for (int i = 0; i < tokens.size() && i < MAX_SCRIPT_TOKENS; i++) {
-            Path p = resolve(root, tokens.get(i));
+            String t = tokens.get(i);
+            if (t.isEmpty()) continue;
+            Path p = resolve(root, t);
             if (p != null && !out.contains(p)) out.add(p);
         }
-        return out;
     }
 
     private static Path resolve(Path root, String token) {

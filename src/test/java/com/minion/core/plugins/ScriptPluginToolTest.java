@@ -207,6 +207,58 @@ public class ScriptPluginToolTest {
         assertEquals(1, ScriptToolDeclaration.loadTools(pkg, ScriptToolDeclaration.KIND_PLUGIN, "demo", "user", issues).size());
     }
 
+    /**
+     * 2026-12-10 复核：入口就在包目录根上时，以前同目录的字节码缓存没人看——Python 跑 tool.py 之前会先找
+     * {@code __pycache__/tool.<版本>.pyc}，对得上源码的时间和大小就拿它代替源码。能盖过入口的那一个出现即不可信；
+     * 包根里别的缓存盖不过入口（Hook 的脚本 import 同目录模块就会写出来），不算
+     */
+    @Test public void aCacheThatCouldShadowARootEntryIsSkipped() throws Exception {
+        Path pkg = pkg();
+        write(pkg.resolve("echo.cmd"), "@echo off\r\n");
+        write(pkg.resolve("tools/stamp.json"), "{\"name\":\"stamp\",\"description\":\"测试用的脚本工具\",\"runtime\":\"cmd\","
+                + "\"entry\":\"echo.cmd\",\"parameters\":" + PARAMETERS + "}");
+        List<String> issues = new ArrayList<String>();
+        write(pkg.resolve("__pycache__/helper.cpython-37.pyc"), "x");
+        assertEquals("别的名字的缓存盖不过入口", 1,
+                ScriptToolDeclaration.loadTools(pkg, ScriptToolDeclaration.KIND_PLUGIN, "demo", "user", issues).size());
+        assertTrue(issues.toString(), issues.isEmpty());
+
+        write(pkg.resolve("__pycache__/echo.cpython-37.pyc"), "x");
+        issues.clear();
+        assertTrue(ScriptToolDeclaration.loadTools(pkg, ScriptToolDeclaration.KIND_PLUGIN, "demo", "user", issues).isEmpty());
+        assertEquals(1, issues.size());
+        assertTrue(issues.get(0), issues.get(0).contains("已跳过")
+                && issues.get(0).contains("Python 字节码缓存（__pycache__/echo.cpython-37.pyc）"));
+
+        Files.delete(pkg.resolve("__pycache__/echo.cpython-37.pyc"));
+        assertEquals("删掉之后认", 1,
+                ScriptToolDeclaration.loadTools(pkg, ScriptToolDeclaration.KIND_PLUGIN, "demo", "user", issues).size());
+    }
+
+    /** 同上，运行时的那一半：批准之后包根里出现能盖过入口的缓存，每次调用前重新枚举时发现，不起进程；删掉后旧批准继续有效 */
+    @Test public void aCacheThatAppearsBesideTheRootEntryVoidsTheApprovalUntilRemoved() throws Exception {
+        if (!windows()) return;
+        Path pkg = pkg();
+        String body = "@echo off\r\necho v1> \"%MINION_PLUGIN_DIR%\\ran.txt\"\r\n";
+        write(pkg.resolve("echo.cmd"), body);
+        ScriptToolDeclaration d = declare(pkg, "stamp", "cmd", "echo.cmd", "");
+        ProjectTrustStore store = ProjectTrustStore.load(tmp.newFolder("jar").toPath());
+        store.approve(d.spec());
+        ScriptPluginTool tool = tool(d, store, true);
+        assertTrue(tool.execute(args("x")).output, tool.execute(args("x")).ok);
+
+        write(pkg.resolve("__pycache__/helper.cpython-37.pyc"), "x");       // 别的名字：盖不过入口
+        assertTrue("与入口无关的缓存不影响", tool.execute(args("x")).ok);
+        write(pkg.resolve("__pycache__/echo.cpython-37.pyc"), "x");
+        ToolResult cached = tool.execute(args("x"));
+        assertFalse(cached.output, cached.ok);
+        assertTrue(cached.output, cached.output.contains("Python 字节码缓存（__pycache__/echo.cpython-37.pyc）"));
+        assertTrue(cached.noSideEffect);
+
+        deleteTree(pkg.resolve("__pycache__"));
+        assertTrue("删掉之后旧批准继续有效", tool.execute(args("x")).ok);
+    }
+
     /** 审计 P0-2：minion 起的 Python 不往脚本目录写字节码缓存。入口 import 了同目录的公共模块，
      *  以前第一次运行就在 scripts/__pycache__ 下生成 .pyc；现在脚本目录里出现字节码缓存这份声明就不可信，
      *  所以必须自己先不写 */

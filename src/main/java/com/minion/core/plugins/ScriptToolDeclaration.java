@@ -260,14 +260,18 @@ public final class ScriptToolDeclaration {
 
     /**
      * 内容进指纹的文件：入口脚本，加上脚本所在目录（含子目录）下的其余文件——入口 import 的公共模块改了内容，
-     * 等于换了要执行的代码。入口就在包目录根上时只算它自己（包目录下还有技能、Hook 等别的东西）。
+     * 等于换了要执行的代码。入口就在包目录根上时只算它自己（包目录下还有技能、Hook 等别的东西），
+     * 但能盖过它的那份字节码缓存照样不能有（见 {@link #rejectCacheShadowingEntry}）。
      * 目录里出现符号链接、Python 字节码缓存、或文件多到数不过来，都不认这份声明。
      */
     private static List<Path> fingerprintFiles(Path dir, Path entry) throws IOException {
         final List<Path> files = new ArrayList<Path>();
         files.add(entry);
         Path parent = entry.getParent();
-        if (parent == null || parent.equals(dir)) return files;
+        if (parent == null || parent.equals(dir)) {
+            rejectCacheShadowingEntry(dir, entry);
+            return files;
+        }
         Files.walkFileTree(parent, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) throws IOException {
                 if (Files.isSymbolicLink(d)) throw new IOException("脚本目录里有符号链接: " + d.getFileName());
@@ -292,6 +296,37 @@ public final class ScriptToolDeclaration {
             throw new IOException("脚本目录 " + dir.relativize(parent) + " 下的文件超过 " + MAX_FINGERPRINT_FILES
                     + " 个，无法把内容全部记入指纹（把工具脚本单独放一个子目录）");
         return files;
+    }
+
+    /**
+     * 入口就在包目录根上：Python 跑 {@code tool.py} 之前会先找同目录的 {@code __pycache__/tool.<版本>.pyc}，
+     * 里面记的源码时间和大小对得上就拿它代替源码——缓存不进指纹，批准之后放一个进去就不用再批准
+     * （2026-12-10 复核：以前这个摆法下同目录的缓存没人看）。出现即不可信。
+     *
+     * <p>只看能盖过入口的那一个。包根里别的 {@code __pycache__} 不见得来路不明：包里的 Hook 脚本 import 了同目录的模块，
+     * 系统的 Python 就会写出来；按「出现即不可信」会把好好的工具拦掉。入口在子目录时没有这个问题——那个目录里
+     * 只有工具自己的文件，所以那里是整个目录都不许有缓存
+     */
+    private static void rejectCacheShadowingEntry(Path dir, Path entry) throws IOException {
+        Path cache = dir.resolve("__pycache__");
+        if (!Files.isDirectory(cache)) return;     // 跟着链接看：经联接点指到别处的缓存一样会被加载
+        String name = entry.getFileName() == null ? "" : entry.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String prefix = (dot > 0 ? name.substring(0, dot) : name).toLowerCase(Locale.ROOT) + ".";
+        List<String> cachedNames = new ArrayList<String>();
+        try (DirectoryStream<Path> cached = Files.newDirectoryStream(cache)) {
+            for (Path file : cached) cachedNames.add(file.getFileName() == null ? "" : file.getFileName().toString());
+        } catch (IOException unreadable) {
+            throw new IOException("脚本目录里的 Python 字节码缓存目录读不了（"
+                    + dir.relativize(cache).toString().replace('\\', '/') + "）：" + unreadable.getMessage());
+        }
+        for (String cachedName : cachedNames) {
+            String candidate = cachedName.toLowerCase(Locale.ROOT);
+            if (candidate.startsWith(prefix) && (candidate.endsWith(".pyc") || candidate.endsWith(".pyo")))
+                throw new IOException("脚本目录里有 Python 字节码缓存（"
+                        + dir.relativize(cache.resolve(cachedName)).toString().replace('\\', '/')
+                        + "）：字节码不进指纹，却能盖过入口脚本被加载；删掉后再用");
+        }
     }
 
     /** 工具名里只留 ASCII 字母、数字、下划线；其它的字符换成下划线（插件名里可以有点、横线，中文也能用） */

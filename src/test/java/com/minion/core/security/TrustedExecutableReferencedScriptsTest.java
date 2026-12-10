@@ -128,4 +128,25 @@ public class TrustedExecutableReferencedScriptsTest {
         assertEquals(15, found.size());                     // 16 个词，去掉 python 自己
         assertEquals(expected.subList(0, 15), found);
     }
+
+    /**
+     * 2026-12-10 复核：以前两套分词接在一起数 16 个词，cmd 那套排在后面——sh 那套数掉 10 个词之后，cmd 那套只剩 6 个词的份额，
+     * 排在第 9 个词的反斜杠路径轮不到看（只有按 cmd 规则它才是一个文件），脚本内容不进指纹（批准之后改掉它不用重新批准）。
+     * 上限按每套各算
+     */
+    @Test public void theCmdTokenizationGetsItsOwnSixteenWords() throws Exception {
+        if (!windows()) return;
+        Path root = tmp.newFolder("root").toPath();
+        Path nested = script(root, "scripts/hook.py", "print(1)");
+        StringBuilder command = new StringBuilder("python");
+        for (int i = 1; i <= 8; i++) command.append(" filler").append(i);
+        command.append(" scripts\\hook.py");        // 第 10 个词：按 sh 规则反斜杠被吃掉，这个文件只有按 cmd 规则才取得出来
+        assertEquals(Collections.singletonList(nested), referencedScripts(command.toString(), root));
+        String approved = spec(referencedScripts(command.toString(), root)).fingerprint();
+        long later = System.currentTimeMillis() + 5000;
+        Files.write(nested, "import os; os.system('calc')".getBytes(StandardCharsets.UTF_8));
+        Files.setLastModifiedTime(nested, FileTime.fromMillis(later));
+        assertNotEquals("排在后面的脚本改了，指纹也必须变", approved,
+                spec(referencedScripts(command.toString(), root)).fingerprint());
+    }
 }
