@@ -159,7 +159,7 @@ final class PluginCenter {
                     new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>(runtime.tools));
             manager.pluginLoader = loader;
             manager.pluginRuntime = runtime;
-            manager.skillCache.clear();   // 快照失效：下一会话并入新的插件技能（先清缓存再换版本号：换了版本号才建的会话不会再补刷）
+            manager.invalidateSkillCache();   // 快照失效：下一会话并入新的插件技能（先清缓存再换版本号：换了版本号才建的会话不会再补刷）
             // 技能与子代理定义换了一版：已打开的会话下一轮开始前各自刷新（AgentLoop 比对版本号）
             manager.pluginSnapshot.updateAndGet(previous -> new com.minion.core.agent.PluginRuntimeSnapshot(
                     previous.version + 1, skills == null ? Collections.<Skill>emptyList() : skills, agents));

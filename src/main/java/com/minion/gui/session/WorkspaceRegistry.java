@@ -223,7 +223,7 @@ final class WorkspaceRegistry {
      */
     public boolean renameWorkspace(String oldName, String newName) {
         if (!manager.workspacesForCollaborator().rename(oldName, newName)) return false;
-        manager.skillCache.remove(oldName); // 快照键跟随空间名迁移，防旧键残留（重新添加同名空间时误命中）
+        manager.invalidateSkillCache(oldName); // 快照键跟随空间名迁移，防旧键残留（重新添加同名空间时误命中）
         SessionManager.WorkspaceCtx ctx = manager.ctxByName.remove(oldName);
         ctx.name = newName;
         manager.ctxByName.put(newName, ctx);
@@ -244,7 +244,7 @@ final class WorkspaceRegistry {
      */
     public boolean updateWorkspace(String name, String workDir, String projectMd, String projectSkillsDir) {
         if (!manager.workspacesForCollaborator().update(name, workDir, projectMd, projectSkillsDir)) return false;
-        manager.skillCache.remove(name); // 技能目录配置可能已变：空间快照缓存失效，下次解析重扫
+        manager.invalidateSkillCache(name); // 技能目录配置可能已变：空间快照缓存失效，下次解析重扫
         SessionManager.WorkspaceCtx ctx = manager.ctxByName.get(name);
         if (ctx == null) return true;
         ctx.workspace.setWorkDir(workDir);
@@ -287,7 +287,7 @@ final class WorkspaceRegistry {
             deleteRecursively(tmpDirOf(h.id)); // 工作空间删除：会话临时目录一并清理
         }
         manager.ctxByName.remove(name);
-        manager.skillCache.remove(name); // 空间已删：快照一并清，防同名重建后误用旧扫描结果
+        manager.invalidateSkillCache(name); // 空间已删：快照一并清，防同名重建后误用旧扫描结果
         if (hasRunning) {
             // 运行中会话的 awaitTermination 可能阻塞（最长超时）：后台 daemon 线程执行，不阻塞 FX 线程
             Thread t = new Thread(new Runnable() {

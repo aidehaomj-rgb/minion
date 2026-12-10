@@ -195,10 +195,22 @@ public class SessionManager {
     /** One local Team mailbox runner per workspace. */
     final Map<String, com.minion.core.team.TeammateRunner> teamRunners =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.team.TeammateRunner>();
-    /** 技能快照按空间缓存。仅 FX 线程访问：读于 createSession / currentSkills（及构造期
-     *  restoreSessions），失效于 updateWorkspace / renameWorkspace / deleteWorkspace 的同步段
-     *  （finishDeleteWorkspace 的后台 daemon 段不触碰）——与 ctxByName 同一线程模型 */
+    /** 技能快照按空间缓存。会话装配线程（FX）、会话加载线程读；插件重载（命令线程）、改空间配置、技能增删时作废 */
     final Map<String, SkillSet.Result> skillCache = new java.util.concurrent.ConcurrentHashMap<String, SkillSet.Result>();
+    /** 技能快照缓存的代数：每作废一次加一。扫描之前记下、扫完再对一遍——对不上说明扫描期间作废过，那份结果是旧的 */
+    final java.util.concurrent.atomic.AtomicLong skillCacheGeneration = new java.util.concurrent.atomic.AtomicLong();
+
+    /** 技能快照缓存整个作废（插件重载、技能增删）。作废之前开始的那次扫描不许把结果放回去（2026-12-10 复核） */
+    void invalidateSkillCache() {
+        skillCacheGeneration.incrementAndGet();
+        skillCache.clear();
+    }
+
+    /** 某个空间的技能快照作废（改空间配置、改名、删除）；同上 */
+    void invalidateSkillCache(String workspaceName) {
+        skillCacheGeneration.incrementAndGet();
+        skillCache.remove(workspaceName);
+    }
     String currentWorkspaceName;
     SessionHandle currentSession;
 

@@ -99,7 +99,11 @@ final class ToolAssembler {
     /** 回指原对象：这里的方法读写它的状态（纯拆分第一步，状态归属不动） */
     private final SessionManager manager;
 
-    ToolAssembler(SessionManager manager) { this.manager = manager; }
+    ToolAssembler(SessionManager manager) {
+        this.manager = manager;
+        skillScanner = workspaceName -> SkillSet.withExtra(
+                manager.skillSet.resolve(manager.workspaceRegistry.projectSkillsDirOf(workspaceName)), manager.pluginSkills);
+    }
 
     /**
      * 每会话独立 ToolRegistry：AgentLoop 构造时按名注册 TaskTool(this)，若同空间共享
@@ -238,7 +242,7 @@ final class ToolAssembler {
         registry.register(new PermissionTool(manager.config));
         registry.register(new SecretsTool(manager.secretStore));
         // 改了技能集就清掉空间级技能快照缓存：此前新建会话还会拿到改动前的缓存，要等插件重载或改空间配置才刷新
-        registry.register(new SkillAdminTool(skillsDir, workspace, () -> manager.skillCache.clear()));
+        registry.register(new SkillAdminTool(skillsDir, workspace, manager::invalidateSkillCache));
         registry.register(new CheckpointTool(checkpoints));
         registry.register(new DiagnosticsTool(manager.config, workspace, python, manager.jarDir,
                 manager.plugins == null ? null : manager.plugins.store().browserConfig()));
@@ -637,16 +641,24 @@ final class ToolAssembler {
     /**
      * 该空间当次配置解析出的技能快照（项目级覆盖同名内置）；扫描告警由调用方提示。
      * 空间级缓存：同一空间内创建/恢复多个会话、无会话时补全展示都只扫一次盘；
-     * 配置变更（updateWorkspace/renameWorkspace/deleteWorkspace）时失效。
+     * 配置变更（updateWorkspace/renameWorkspace/deleteWorkspace）与插件重载时失效。
+     *
+     * <p>缓存是「查 → 扫盘 → 放回去」，扫盘在会话加载线程上，作废在别的线程上。扫描期间作废过的话，扫完不能把结果放回去：
+     * 那是作废之前的结果，放回去之后新建的会话一直用旧技能，要等下一次作废才刷新（2026-12-10 复核）。
+     * 先放、再对代数：代数变了就把自己放进去的那一份拿掉（别人已经放好新的也不动它）
      */
     SkillSet.Result skillsOf(String workspaceName) {
         SkillSet.Result hit = manager.skillCache.get(workspaceName);
         if (hit != null) return hit;
-        SkillSet.Result r = SkillSet.withExtra(
-                manager.skillSet.resolve(manager.workspaceRegistry.projectSkillsDirOf(workspaceName)), manager.pluginSkills);
+        long generation = manager.skillCacheGeneration.get();
+        SkillSet.Result r = skillScanner.apply(workspaceName);
         manager.skillCache.put(workspaceName, r);
+        if (manager.skillCacheGeneration.get() != generation) manager.skillCache.remove(workspaceName, r);
         return r;
     }
+
+    /** 扫一个空间的技能快照（正式版就是构造器里那一行；单测换成可控时机的，复现「扫描到一半被作废」） */
+    java.util.function.Function<String, SkillSet.Result> skillScanner;
 
     /**
      * §7.1 Skills 增强装配（setAllSkills 之后）：
