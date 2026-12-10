@@ -170,6 +170,50 @@ public class WindowsJobObjectsTest {
     }
 
     /**
+     * 2026-12-10 复核（813ac7d 引入）：收养还在用 Job 句柄时，带着中断标志来收尾的线程（回合被停止时的收尾）
+     * 以前从等待里直接 break，把句柄取走关掉——收养线程随后拿着已关闭的句柄调 Win32（Use-After-Close）。
+     * 现在这段等待不响应中断：收养没完就不关，中断标志留着还给调用方。
+     */
+    @Test public void anInterruptedCallerStillWaitsForAdoptionBeforeTheJobIsClosed() throws Exception {
+        Assume.assumeTrue(isWindows());
+        warmUpJobTracking();
+        Process process = new ProcessBuilder("cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >nul").start();
+        java.util.concurrent.CountDownLatch adopting = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean stillInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        try {
+            WindowsJobObjects.adoptionPause = root -> {
+                adopting.countDown();
+                try { release.await(); } catch (InterruptedException stop) { Thread.currentThread().interrupt(); }
+            };
+            Thread tracker = new Thread(() -> ProcessCleanup.track(process), "minion-job-test-track");
+            tracker.start();
+            assertTrue("没收养就开始了", adopting.await(15, TimeUnit.SECONDS));
+            Assume.assumeTrue("宿主 Job 禁止嵌套时走既有降级清理", ProcessCleanup.isTracked(process));
+            Thread stopper = new Thread(() -> {
+                Thread.currentThread().interrupt();                   // 回合被停止：收尾线程带着中断标志进来
+                WindowsJobObjects.terminate(process);
+                stillInterrupted.set(Thread.currentThread().isInterrupted());
+            }, "minion-job-test-stop");
+            stopper.start();
+            stopper.join(300);
+            assertTrue("收养还没结束，不该先把句柄取走关掉", stopper.isAlive());
+            release.countDown();
+            tracker.join(15000);
+            stopper.join(15000);
+            assertFalse("收养完了就该收尾", stopper.isAlive());
+            assertTrue("中断标志要留给调用方", stillInterrupted.get());
+            process.waitFor(5, TimeUnit.SECONDS);
+            assertFalse("根进程最后被杀掉", process.isAlive());
+        } finally {
+            WindowsJobObjects.adoptionPause = null;
+            release.countDown();
+            ProcessCleanup.terminate(process);
+            process.destroyForcibly();
+        }
+    }
+
+    /**
      * 审计 P1 #10：收养时二次 OpenProcess 之后要复核创建时间——快照到这里之间 pid 可能已被回收、分给了别的进程，
      * 挂错了，停止 / 超时的时候会把无关进程一起杀掉。
      */

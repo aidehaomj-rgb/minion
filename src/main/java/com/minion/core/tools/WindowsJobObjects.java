@@ -267,8 +267,13 @@ final class WindowsJobObjects {
      * outside the Job (the first track() in a JVM spends ~300ms loading JNA, longer than cmd needs to run
      * {@code start}). Assign those now; children born afterwards are inside the Job by inheritance.
      */
+    /** 测试用：收养开始时在这里卡一下（模拟全进程快照很慢），默认不做任何事 */
+    static volatile java.util.function.Consumer<Process> adoptionPause;
+
     private static void adoptDescendants(Pointer job, Pointer rootHandle) {
         try {
+            java.util.function.Consumer<Process> pause = adoptionPause;
+            if (pause != null) pause.accept(null);
             Long rootCreated = creationTime(rootHandle);
             int rootPid = Api.INSTANCE.GetProcessId(rootHandle);
             if (rootCreated == null || rootPid <= 0) return;
@@ -370,13 +375,21 @@ final class WindowsJobObjects {
     }
 
     private static Pointer detach(Process process) {
-        synchronized (JOBS) {
-            // 正在收养：收养还在用这个 Job 句柄，等它收完再关（收养自己有轮数上限；这里再兜一个超时重查）
-            while (ADOPTING.contains(process)) {
-                try { JOBS.wait(1000); }
-                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
+        boolean interrupted = false;
+        try {
+            synchronized (JOBS) {
+                // 正在收养：收养还在用这个 Job 句柄，等它收完再关。这段等待不响应中断——
+                // 线程带着中断标志进来（回合被停止时的收尾）以前直接 break，把句柄从收养线程脚下拿走关掉（813ac7d 引入）：
+                // 轻则收养失败，重则句柄值被系统另作他用，把不相干的进程挂进别的 Job（2026-12-10 复核）。
+                // 收养自己有轮数上限（最多 5 轮全进程快照），等得到头
+                while (ADOPTING.contains(process)) {
+                    try { JOBS.wait(1000); }
+                    catch (InterruptedException waiting) { interrupted = true; }
+                }
+                return JOBS.remove(process);
             }
-            return JOBS.remove(process);
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
