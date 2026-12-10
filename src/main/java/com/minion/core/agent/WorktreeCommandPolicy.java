@@ -155,9 +155,15 @@ public final class WorktreeCommandPolicy {
         if (candidate.isEmpty() || candidate.startsWith("&") || candidate.contains("://")) return false;
         java.nio.file.Path resolved = absolute(candidate);
         if (resolved == null) {
-            if (!climbs(candidate)) return false;                      // 不带 .. 的相对词：留在当前目录下面
-            if (cwd == null) return true;                              // 当前目录不知道（裸 cd / cd -）：按会碰主目录处理
-            resolved = java.nio.file.Paths.get(cwd).resolve(candidate).normalize();
+            if (cwd == null) return climbs(candidate);                 // 当前目录不知道（裸 cd / cd -）：只有往上爬的才算
+            // 命令里 cd 出了 worktree（cd ../../..）：不带 .. 的相对路径也可能落在主目录里，按 cd 之后的目录算。
+            // 以前一律当成「留在当前目录下面」放过（2026-12-10 复核）
+            try { resolved = java.nio.file.Paths.get(cwd).resolve(candidate).normalize(); }
+            catch (RuntimeException notAPath) {                         // 带通配符的词（--include=*.java）解析不成路径
+                // 当前目录在主目录里、又在 worktree 之外时，通配展开出来多半就是主目录的文件：按会碰主目录处理
+                return (cwd.equals(main) || cwd.startsWith(main + "/"))
+                        && !cwd.equals(worktree) && !cwd.startsWith(worktree + "/");
+            }
         }
         String text = slash(resolved);
         if (!text.equals(main) && !text.startsWith(main + "/")) return false;
@@ -230,6 +236,13 @@ public final class WorktreeCommandPolicy {
                     if (lower.startsWith("-") && lower.length() > 1) {
                         if (INFO.contains(lower)) info = true;
                         else if (CLUSTER.contains(program)) code = letters(lower.substring(1)).contains("e");   // perl -ne '…'
+                        else if (PYTHON.contains(program)) {
+                            // python -W ignore -c "…"、python -uc "…"：-c 可以跟在带值的 -W / -X / -Q 后面，
+                            // 也可以和别的短选项串在一起（2026-12-10 复核：以前这两种写法都当成「后面是脚本文件」放过去）
+                            if (lower.equals("-w") || lower.equals("-x") || lower.equals("-q")
+                                    || lower.equals("--check-hash-based-pycs")) i++;    // 值在下一个词
+                            else code = pythonCode(lower);
+                        }
                         else code = inlineFlag(program, lower);
                         continue;
                     }
@@ -246,6 +259,8 @@ public final class WorktreeCommandPolicy {
     /** 解释器和它们“后面的参数是代码”的开关（不带横线，小写；短开关粘着代码也算，如 -cprint(1)） */
     private static final java.util.Map<String, String[]> INLINE = new java.util.HashMap<String, String[]>();
     private static final Set<String> CLUSTER = new HashSet<String>(Arrays.asList("perl", "ruby"));
+    /** python 一族：开关按字母组认（见 {@link #pythonCode}），-c 的后面是代码 */
+    private static final Set<String> PYTHON = new HashSet<String>(Arrays.asList("python", "python2", "python3", "py"));
     private static final Set<String> INFO = new HashSet<String>(Arrays.asList(
             "-v", "-vv", "-vvv", "-V", "-h", "-?", "--help", "--version", "--usage"));
     static {
@@ -256,9 +271,25 @@ public final class WorktreeCommandPolicy {
         INLINE.put("perl", new String[0]); INLINE.put("ruby", new String[0]);   // 它们的开关按字母组认，见 CLUSTER
     }
 
+    /** python 的短选项串里有没有 -c；先碰到带值的 -W / -X / -Q 就停（后面紧贴的是它的值）。没有长选项形态的 -c */
+    private static boolean pythonCode(String flag) {
+        if (flag.startsWith("--")) return false;
+        for (int k = 1; k < flag.length(); k++) {
+            char c = flag.charAt(k);
+            if (c == 'c') return true;
+            if (c == 'w' || c == 'x' || c == 'q') return false;
+        }
+        return false;
+    }
+
+    /** 短开关按字母组认（-e、-pe、-e"1"），长开关要么整词相等、要么带 = 的值（--eval=1+1）。
+     *  以前一律 {@code flag.startsWith("-" + known)}，known 本身是 {@code --eval} 时拼出三个横线，node --eval 永远认不出来（2026-12-10 复核） */
     private static boolean inlineFlag(String program, String flag) {
-        for (String known : INLINE.get(program))
-            if (flag.startsWith("-" + known)) return true;
+        for (String known : INLINE.get(program)) {
+            if (known.startsWith("--")) {
+                if (flag.equals(known) || flag.startsWith(known + "=")) return true;
+            } else if (!flag.startsWith("--") && letters(flag.substring(1)).contains(known)) return true;
+        }
         return false;
     }
 
@@ -276,6 +307,12 @@ public final class WorktreeCommandPolicy {
         while (i < tokens.size()) {
             String word = baseName(tokens.get(i));
             if (word.equals("nohup")) { i++; continue; }
+            // 包装再套一层包装（env A=1 command python -c …）：command / builtin / time 自己不带代码，接着往里找
+            if (word.equals("command") || word.equals("builtin") || word.equals("time")) {
+                i++;
+                while (i < tokens.size() && tokens.get(i).startsWith("-")) i++;
+                continue;
+            }
             if (word.equals("nice")) {                                // nice [-n 优先级] cmd
                 i++;
                 while (i < tokens.size() && tokens.get(i).startsWith("-")) {
@@ -290,11 +327,11 @@ public final class WorktreeCommandPolicy {
                 if (i < tokens.size()) i++;
                 continue;
             }
-            if (word.equals("env")) {                                 // env [-i] [VAR=x] cmd
+            if (word.equals("env")) {                                 // env [-i] [VAR=x] cmd：带 = 的词它一律当赋值，名字合不合法不管
                 i++;
                 while (i < tokens.size()) {
                     String t = tokens.get(i);
-                    if (t.startsWith("-") || t.matches("[A-Za-z_][A-Za-z0-9_]*=.*")) { i++; continue; }
+                    if (t.startsWith("-") || t.indexOf('=') > 0) { i++; continue; }
                     break;
                 }
                 continue;

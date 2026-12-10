@@ -113,6 +113,10 @@ public final class BashCommandAnalyzer {
             String rgProgram = word.equals("rg") ? OutputOptionValidator.rgSpawnsProgram(target) : null;
             if (rgProgram != null)
                 findings.add(new BashChecks.Finding("external-effect", rgProgram));
+            // sed 脚本里执行命令、读写文件的几个命令同样带告警（sed 本来就不只读，这条是给后台子 Agent 那条路用的）
+            String sedProblem = word.equals("sed") ? SedValidator.failure(target) : null;
+            if (sedProblem != null)
+                findings.add(new BashChecks.Finding("sed-mutating", sedProblem));
             ExternalEffect.Finding external = ExternalEffect.finding(target);
             if (external != null)
                 findings.add(new BashChecks.Finding("external-effect", external.reason));
@@ -673,6 +677,189 @@ public final class BashCommandAnalyzer {
 
         /** 按shell 的规则把一条子命令拆成参数：引号去掉、引号外的反斜杠转义去掉；参数里的空格保留 */
         static List<String> splitArgs(String sub) { return ShellWords.split(sub); }
+    }
+
+    /**
+     * sed（2026-12-10 复核，待定 #20 按复核建议定向拦）：sed 不在只读白名单里，交互路径每次都要确认，这一条补的是「带告警」——
+     * 后台子 Agent 只拦带告警的，{@code sed -n 'w .bashrc' f}、{@code sed 'e cmd' f} 以前在那里直接执行。
+     * 只认脚本里的 e（GNU 扩展：把模式空间当 shell 命令执行）、r / R（读文件）、w / W（写文件），以及 s 命令的 e / w 标志；
+     * 常规的 {@code sed -n '1,5p'}、{@code sed -i 's/a/b/g'} 不带告警。程序来自文件（-f / --file）看不到内容，也带告警。
+     *
+     * <p>按 sed 的语法把脚本拆成一条条命令来看：跳过地址（/正则/、\\c正则c、行号、$、first,second）、!、注释，
+     * s / y 命令跳过它的三段分隔内容、a / i / c 命令跳到行尾（后面是文本）、b / t 的标签跳到分号。
+     * 认不出的写法（跨行的 s 命令、没闭合的正则）不猜，接着从下一行看。
+     */
+    static final class SedValidator {
+        static final String FROM_FILE = "sed 程序来自文件（-f）：内容没经过检查，不能放行";
+        static final String EXECUTE = "sed 脚本里的 e 命令（或 s 命令的 e 标志）会执行 shell 命令";
+        static final String READ_FILE = "sed 脚本里的 r / R 命令会读文件";
+        static final String WRITE_FILE = "sed 脚本里的 w / W 命令（或 s 命令的 w 标志）会写文件";
+
+        static String failure(String sub) { return failure(shellWords(sub)); }
+
+        /** 这条 sed 命令的问题；没有就返回 null（非 sed 命令也返回 null）。args 是去掉引号的参数 */
+        static String failure(List<String> args) {
+            if (args.isEmpty() || !commandWord(args).equals("sed")) return null;
+            boolean scriptSeen = false;
+            for (int i = 1; i < args.size(); i++) {
+                String t = args.get(i);
+                if (t.equals("--")) {
+                    if (!scriptSeen && i + 1 < args.size()) { scriptSeen = true; String why = scriptFlagged(args.get(++i)); if (why != null) return why; }
+                    continue;
+                }
+                if (t.length() > 1 && t.charAt(0) == '-') {
+                    if (t.startsWith("--")) {
+                        if (t.equals("--file") || t.startsWith("--file=")) return FROM_FILE;
+                        // --expression 的值在下一个词，或者用 = 连接；别的长选项（-i / --in-place、-n、-E …）不带脚本
+                        if (t.equals("--expression")) { if (i + 1 < args.size()) { String why = scriptFlagged(args.get(++i)); if (why != null) return why; } }
+                        else if (t.startsWith("--expression=")) { String why = scriptFlagged(t.substring(13)); if (why != null) return why; }
+                        else if (t.equals("--line-length") && i + 1 < args.size()) i++;               // 值在下一个词
+                        continue;
+                    }
+                    // 短选项串：-ne '…' 是 -n 加 -e；代码也可以紧贴着（-e'p'）
+                    for (int k = 1; k < t.length(); k++) {
+                        char c = t.charAt(k);
+                        if (c == 'e') {
+                            String why = scriptFlagged(k == t.length() - 1 ? (i + 1 < args.size() ? args.get(++i) : null) : t.substring(k + 1));
+                            if (why != null) return why;
+                            break;
+                        }
+                        if (c == 'f') return FROM_FILE;
+                        // -i.bak：后面是备份后缀（-if 这种 -i 加 -f 的写法照常往下认）
+                        if (c == 'i' && (k == t.length() - 1 || !Character.isLetter(t.charAt(k + 1)))) break;
+                        // -l 行长：值紧贴着（-l72），或者在下一个词（-l 72）——那个词不是脚本
+                        if (c == 'l') { if (k == t.length() - 1 && i + 1 < args.size()) i++; break; }
+                    }
+                    continue;
+                }
+                // 第一个非选项参数是脚本。前面已经有 -e 时它其实是数据文件：也当脚本看一遍——多半什么都不是，
+                // 多看一个文件名总比漏掉一处表达式强
+                if (!scriptSeen) { scriptSeen = true; String why = scriptFlagged(t); if (why != null) return why; }
+            }
+            return null;
+        }
+
+        static String scriptFlagged(String script) {
+            if (script == null) return null;
+            int i = 0, n = script.length();
+            while (i < n) {
+                char c = script.charAt(i);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '{' || c == '}') { i++; continue; }
+                if (c == '\\' && i + 1 < n && script.charAt(i + 1) == 'n') { i += 2; continue; }   // 脚本里的 \n 也是换行（分隔命令）
+                if (c == '#') { i = endOfLine(script, i); continue; }
+                i = afterAddress(script, i);
+                while (i < n && (script.charAt(i) == ' ' || script.charAt(i) == '\t')) i++;
+                if (i < n && script.charAt(i) == '!') { i++; while (i < n && (script.charAt(i) == ' ' || script.charAt(i) == '\t')) i++; }
+                if (i >= n) break;
+                char command = script.charAt(i);
+                if (command == '{' || command == '}') { i++; continue; }     // 带地址的块：1,3{ r file }
+                char after = i + 1 < n ? script.charAt(i + 1) : ' ';
+                boolean standalone = " \t\n\r;}".indexOf(after) >= 0;
+                if (command == 'e' && standalone) return EXECUTE;
+                if ((command == 'r' || command == 'R' || command == 'w' || command == 'W') && (standalone || after == '\\'))
+                    return command == 'r' || command == 'R' ? READ_FILE : WRITE_FILE;
+                if (command == 's' || command == 'y') {
+                    int flagsAt = afterThreeDelimiters(script, i);
+                    if (flagsAt < 0) { i = endOfLine(script, i); continue; }
+                    if (command == 's') {
+                        int end = flagsAt;
+                        while (end < n && " \t\n\r;}".indexOf(script.charAt(end)) < 0) end++;
+                        String flags = script.substring(flagsAt, end);
+                        if (flags.indexOf('e') >= 0) return EXECUTE;
+                        if (flags.indexOf('w') >= 0 || flags.indexOf('W') >= 0) return WRITE_FILE;
+                    }
+                    i = endOfCommand(script, flagsAt);
+                    continue;
+                }
+                if (command == 'a' || command == 'i' || command == 'c') { i = endOfLine(script, i); continue; }
+                i = endOfCommand(script, i);
+            }
+            return null;
+        }
+
+        /** 跳过地址（最多两个，逗号分开）之后的下标；当前位置不是地址就原样返回 */
+        private static int afterAddress(String s, int i) {
+            for (int which = 0; which < 2; which++) {
+                int at = skipBlanks(s, i);
+                int next = afterOneAddress(s, at);
+                if (next == at) return i;
+                i = next;
+                int comma = skipBlanks(s, i);
+                if (comma < s.length() && s.charAt(comma) == ',') { i = comma + 1; continue; }
+                break;
+            }
+            return i;
+        }
+
+        private static int afterOneAddress(String s, int i) {
+            int n = s.length();
+            if (i >= n) return i;
+            char c = s.charAt(i);
+            if (c == '/') return afterDelimiter(s, i + 1, '/');
+            if (c == '\\') {
+                char delimiter = i + 1 < n ? s.charAt(i + 1) : ' ';
+                return " \t\n\r".indexOf(delimiter) >= 0 ? i : afterDelimiter(s, i + 2, delimiter);
+            }
+            if (c == '$') return i + 1;
+            if (Character.isDigit(c) || c == '+' || c == '~') {            // 行号；第二个地址还可以是 +N、~N
+                while (i < n && (Character.isDigit(s.charAt(i)) || s.charAt(i) == '+' || s.charAt(i) == '~')) i++;
+            }
+            return i;
+        }
+
+        /** 从 from 起找没被反斜杠转义的 delimiter，返回它后面一位；没闭合就回到 from - 1（等于没有这个地址） */
+        private static int afterDelimiter(String s, int from, char delimiter) {
+            for (int j = from; j < s.length(); j++) {
+                if (s.charAt(j) == '\\' && j + 1 < s.length()) { j++; continue; }
+                if (s.charAt(j) == delimiter) return j + 1;
+                if (s.charAt(j) == '\n') break;
+            }
+            return from - 1;
+        }
+
+        /** s / y 命令第三个分隔符后面一位（标志段开始的地方）；跨行或者没闭合返回 -1 */
+        private static int afterThreeDelimiters(String s, int i) {
+            int n = s.length();
+            int at = i + 1;
+            if (at >= n) return -1;
+            if (s.charAt(at) == '\\') { if (at + 1 >= n) return -1; at++; }
+            char delimiter = s.charAt(at);
+            int found = 1;
+            for (int j = at + 1; j < n; j++) {
+                char c = s.charAt(j);
+                if (c == '\\' && j + 1 < n) { j++; continue; }
+                if (c == '\n') return -1;
+                if (c == delimiter && ++found == 3) return j + 1;
+            }
+            return -1;
+        }
+
+        private static int skipBlanks(String s, int i) {
+            while (i < s.length() && (s.charAt(i) == ' ' || s.charAt(i) == '\t')) i++;
+            return i;
+        }
+
+        /** 到行尾（含换行）；转义的换行是续行，不算 */
+        private static int endOfLine(String s, int i) {
+            for (; i < s.length(); i++) {
+                if (s.charAt(i) == '\\' && i + 1 < s.length()) { i++; continue; }
+                if (s.charAt(i) == '\n') return i + 1;
+            }
+            return s.length();
+        }
+
+        /** 到下一条命令：分号、换行，或者脚本里写的 \n */
+        private static int endOfCommand(String s, int i) {
+            for (; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == ';' || c == '\n') return i;
+                if (c == '\\' && i + 1 < s.length()) {
+                    if (s.charAt(i + 1) == 'n') return i + 2;
+                    i++;
+                }
+            }
+            return s.length();
+        }
     }
 
     /** 通用规则：任何未知 flag（--xxx/-x）与输出文件类参数 → 非只读（fail-closed） */

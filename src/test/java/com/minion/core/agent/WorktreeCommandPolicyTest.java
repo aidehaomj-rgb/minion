@@ -216,5 +216,36 @@ public class WorktreeCommandPolicyTest {
         assertFalse(WorktreeCommandPolicy.inlineCode(""));
     }
 
+    /** 2026-12-10 复核：node --eval 永远认不出来（拼出了三个横线）；-c 跟在带值的 -W / -X 后面、或和别的短选项串在一起
+     *  被当成「后面是脚本文件」；包装再套 command / time、env 的赋值名字不合法时都看不到里面的解释器 */
+    @Test public void inlineCodeIsRecognisedBehindOptionValuesAttachedFlagsAndMoreWrappers() {
+        for (String inline : new String[]{
+                "python -W ignore -c \"x\"", "python -Wignore -c \"x\"", "python -uc \"x\"", "python -uc\"x\"", "python -Bc \"x\"",
+                "python -X faulthandler -c \"x\"", "python -W error -X dev -c \"x\"",
+                "node --eval \"1+1\"", "node --eval=1+1", "node --print \"1\"", "node -pe \"1\"", "node -e\"1\"",
+                "env a-b=1 python -c \"x\"", "command python -c \"x\"", "env A=1 command python -c \"x\"",
+                "time python -c \"x\"", "builtin python -c \"x\""})
+            assertTrue(inline, WorktreeCommandPolicy.inlineCode(inline));
+        for (String file : new String[]{
+                "python -W ignore x.py", "python -u x.py", "python -Wignore -m pytest", "python --check-hash-based-pycs always x.py",
+                "node server.js", "node --check server.js", "node --use-strict server.js", "node -v", "php -S localhost:8000",
+                "command python x.py", "env a-b=1 python x.py"})
+            assertFalse(file, WorktreeCommandPolicy.inlineCode(file));
+    }
+
+    /** 2026-12-10 复核：cd 出了 worktree（cd ../../..）之后，不带 .. 的相对路径也落在主目录里；
+     *  以前一律当成「留在当前目录下面」放过 */
+    @Test public void relativePathsAfterLeavingTheWorktreeAreResolvedFromWhereCdWent() {
+        for (String touches : new String[]{
+                "cd ../../.. && sed -i s/a/b/ src/App.java",       // 子任务的 worktree 往上三层就是主目录
+                "cd ../../.. && mvn -o clean",
+                "cd .. && rm -rf x",                               // 往上一层还在主目录里（.minion 下）
+                "cd ../.. && sed -i s/a/b/ other-job/pom.xml"})
+            assertTrue(touches, WorktreeCommandPolicy.touchesMainDirectory(touches, CHILD_WORKTREE, MAIN));
+        // 出去之后落的地方不在主目录里：不算
+        assertFalse(WorktreeCommandPolicy.touchesMainDirectory("cd /c/other && sed -i s/a/b/ src/App.java", CHILD_WORKTREE, MAIN));
+        assertFalse(WorktreeCommandPolicy.touchesMainDirectory("cd /c/other && mvn -o test", CHILD_WORKTREE, MAIN));
+    }
+
     private static String slash(Path path) { return path.toString().replace('\\', '/'); }
 }
