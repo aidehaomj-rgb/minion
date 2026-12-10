@@ -157,16 +157,23 @@ public class AgentRunBudgetTest {
         now[0]+=HOUR/2;
         assertEquals(7_200_000+1_800_000,budget.elapsedMillis());
 
-        budget.rootTurn(true);budget.rootBlockedOnChild(true);   // 主 Agent 回来了，在 child_wait 里等它们
-        assertTrue("主 Agent 阻塞着等子 Agent：子 Agent 在等用户就等于它在等用户",budget.wallClockPaused());
+        budget.rootTurn(true);budget.rootBlockedOnChild(true);   // 主 Agent 回来了，在 child_wait 里等那个在等用户的
+        // 2026-12-10 复核：另一个子 Agent 还在干活。以前这时就把墙钟停了——它照样在消耗 token 和模型请求，
+        // 根任务的运行时间上限却管不到它
+        assertFalse("还有别的子 Agent 在干活：主 Agent 阻塞着也照常计时",budget.wallClockPaused());
         now[0]+=HOUR;
-        assertEquals(7_200_000+1_800_000,budget.elapsedMillis());
+        assertEquals(7_200_000+1_800_000+3_600_000,budget.elapsedMillis());
+
+        budget.childTurn(false);               // 另一个也干完了：整个任务停在等用户上，主 Agent 正阻塞着等它
+        assertTrue("没有别的子 Agent 在干活了：墙钟暂停",budget.wallClockPaused());
+        now[0]+=HOUR;
+        assertEquals(7_200_000+1_800_000+3_600_000,budget.elapsedMillis());
         budget.rootBlockedOnChild(false);
         assertFalse(budget.wallClockPaused());
 
         budget.childWait(false);               // 用户点了
         now[0]+=HOUR;
-        assertEquals("2 小时 + 半小时 + 1 小时照常计时",7_200_000+1_800_000+3_600_000,budget.elapsedMillis());
+        assertEquals("2 小时 + 半小时 + 1 小时 + 1 小时照常计时",7_200_000+1_800_000+3_600_000+3_600_000,budget.elapsedMillis());
         assertEquals("不计时的时间都记着：2 小时 + 1 小时",10_800_000,budget.userWaitMillis());
     }
 

@@ -59,6 +59,25 @@ public class WorkspaceChangesPaneTest {
                 new String(java.nio.file.Files.readAllBytes(backups.get(0)),StandardCharsets.UTF_8));
     }
 
+    /** 2026-12-10 复核：工作区里是符号链接的，留底留的是链接本身（指向哪儿）。
+     *  以前顺着链接把它指向的文件内容拷进项目的 .minion/restore-backup 里——链接着项目外面的文件时等于把外面的内容带进了项目 */
+    @Test public void aSymlinkIsBackedUpAsALinkNotAsTheFileItPointsTo()throws Exception{
+        Path outside=tmp.newFolder("outside").toPath();
+        java.nio.file.Files.write(outside.resolve("secret.txt"),"outside the project\n".getBytes(StandardCharsets.UTF_8));
+        Path repo=com.minion.core.agent.FGitFixture.create();   // 一个提交，a.txt = "base\n"
+        Path link=repo.resolve("a.txt");
+        java.nio.file.Files.delete(link);
+        try{java.nio.file.Files.createSymbolicLink(link,outside.resolve("secret.txt"));}
+        catch(java.io.IOException|UnsupportedOperationException noPrivilege){
+            org.junit.Assume.assumeNoException("这台机器上建不了符号链接",noPrivilege);}
+        WorkspaceChangesPane.Change change=new WorkspaceChangesPane.Change(" T",link,"a.txt");
+        Path backup=WorkspaceChangesPane.backupBeforeRestore(change,repo);
+        assertNotNull("链接也要留底",backup);
+        String saved=read(backup);
+        assertFalse("不能把链接指向的文件内容拷进来: "+saved,saved.contains("outside the project"));
+        assertTrue("留的是链接指向哪儿: "+saved,saved.contains("secret.txt"));
+    }
+
     /** 文件名里的 [ ] 是 Git 的通配符语法：`a[1].txt` 会匹配到 a1.txt。路径必须按字面量匹配，只还原用户选的那个文件 */
     @Test public void restoreTreatsBracketNamesLiterally()throws Exception{
         Path repo=com.minion.core.agent.FGitFixture.create();

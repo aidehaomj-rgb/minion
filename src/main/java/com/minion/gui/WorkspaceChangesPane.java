@@ -405,12 +405,20 @@ final class WorkspaceChangesPane extends BorderPane {
     }
 
     /** 还原前把工作区里的这份文件留一份底：撤销（含已暂存）改动不可逆，留底后至少能手动找回。
-     *  文件已不存在（工作区里被删除）时没有东西可留；留不了底不阻止还原。 */
+     *  文件已不存在（工作区里被删除）时没有东西可留；留不了底不阻止还原。
+     *  工作区里是符号链接的，留底留的是链接本身（指向哪儿）：以前顺着链接把它指向的文件内容拷进项目里，
+     *  链接着项目外面的文件时等于把外面的内容带进了 .minion（2026-12-10 复核） */
     static Path backupBeforeRestore(Change change,Path workDir){
         try{
             if(change.path==null||!Files.isRegularFile(change.path))return null;
             Path dir=workDir.resolve(".minion").resolve("restore-backup");
             Files.createDirectories(dir);
+            if(Files.isSymbolicLink(change.path)){
+                Path note=dir.resolve(System.currentTimeMillis()+"-"+change.relative+".link.txt");
+                Files.write(note,("还原前这里是符号链接，指向："+Files.readSymbolicLink(change.path)
+                        +System.lineSeparator()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                return note;
+            }
             return Files.copy(change.path,dir.resolve(System.currentTimeMillis()+"-"+change.relative));
         }catch(Exception failed){return null;}
     }

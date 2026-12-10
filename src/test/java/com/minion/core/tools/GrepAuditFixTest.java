@@ -107,4 +107,14 @@ public class GrepAuditFixTest {
                 "{\"pattern\":\"foo\",\"path\":\"one/multi.txt\",\"output_mode\":\"count\"}"));
         assertTrue(counted.output, counted.ok && counted.output.contains("one/multi.txt:1"));
     }
+
+    /** 2026-12-10 复核：搜单个文件时文件名直接交给 rg，名字恰好是 rg 的选项时被当成了选项——`-l` 让它在整个上级目录里
+     *  列出有匹配的文件、`--help` 让它打印帮助，退出码都是 0，结果悄无声息地不对（不是选项的名字，如 --files，rg 报错退出码 2、
+     *  回退 Java 遍历，结果反而对）。文件名和选项之间补上 -- */
+    @Test public void aSingleFileWhoseNameLooksLikeAFlagIsStillSearched() throws Exception {
+        file("-l", "needle in a dash-prefixed file\n");
+        if (RipgrepSidecar.resolve() == null) return;   // 没有 rg 走 Java 遍历，本来就没有这个问题
+        ToolResult r = tool().execute(args("{\"pattern\":\"dash-prefixed\",\"path\":\"-l\"}"));
+        assertTrue(r.output, r.ok && r.output.contains("-l:1: needle in a dash-prefixed file"));
+    }
 }

@@ -551,7 +551,10 @@ public class GrepTool implements Tool {
             }
             if (multiline) { cmd.add("-U"); cmd.add("--multiline-dotall"); }
             cmd.add("-e"); cmd.add(pattern);
-            // 单文件：目标就是这个文件（随包 rg 13 实测：显式给出的文件不套 -g / --type）
+            // 单文件：目标就是这个文件（随包 rg 13 实测：显式给出的文件不套 -g / --type）。
+            // 文件名和选项之间隔上 --：名字恰好是 rg 选项的文件（如 -l、--help）以前被 rg 当成了选项，退出码 0、搜的却不是这个文件
+            //（2026-12-10 复核；随包 rg 13 实测，不是选项的名字 rg 报错退出码 2，回退 Java 遍历，结果反而对）
+            if (singleFile) cmd.add("--");
             cmd.add(singleFile ? root.getFileName().toString() : ".");
             // cwd=rgDir：输出相对路径，避免 Windows 盘符冒号与 文件:行号 格式歧义
             guard = RipgrepSidecar.startGuarded(

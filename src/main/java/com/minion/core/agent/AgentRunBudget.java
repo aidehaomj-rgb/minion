@@ -71,7 +71,8 @@ public final class AgentRunBudget {
      * 子 Agent（后台子任务、团队成员）开始 / 结束等用户。只有整个任务都停在等用户上时才暂停墙钟：
      * 主 Agent 或别的子 Agent 还在跑的这段时间是实实在在在消耗，照常计时（2026-12-10 审计 P1 #26）。
      * 以前任何一段等待都暂停整个根任务的墙钟：后台一张没人点的确认卡，就能让还在干活的根任务不受运行时间上限约束。
-     * 主 Agent 自己在等（{@link #userWait}）、或者它正阻塞着等子 Agent（{@link #rootBlockedOnChild}）时不受此限。
+     * 主 Agent 自己在等（{@link #userWait}）时不受此限；它阻塞着等子 Agent（{@link #rootBlockedOnChild}）时，
+     * 没有别的子 Agent 还在干活才停表。
      */
     public void childWait(boolean started){
         synchronized(userWaitLock){
@@ -99,7 +100,8 @@ public final class AgentRunBudget {
         }
     }
 
-    /** 主 Agent 阻塞着等子 Agent（child_wait）：这段时间它什么也没干，子 Agent 在等用户就等于它在等用户。 */
+    /** 主 Agent 阻塞着等子 Agent（child_wait）：这段时间它什么也没干，子 Agent 在等用户就等于它在等用户——
+     *  前提是没有别的子 Agent 还在干活（见 {@link #pauses}）。 */
     public void rootBlockedOnChild(boolean blocked){
         synchronized(userWaitLock){
             if(blocked)rootBlockedDepth++;
@@ -108,12 +110,15 @@ public final class AgentRunBudget {
         }
     }
 
-    /** 此刻该不该暂停墙钟：主 Agent 自己在等；或者有子 Agent 在等，而整个任务已经停在它身上
-     *  （主 Agent 没在跑、也没有别的子 Agent 在干活），或者主 Agent 正阻塞着等它。调用方持 userWaitLock */
+    /** 此刻该不该暂停墙钟：主 Agent 自己在等；或者有子 Agent 在等，而整个任务已经停在它身上——没有别的子 Agent 还在干活，
+     *  并且主 Agent 正阻塞着等它，或者主 Agent 的回合根本没在跑。调用方持 userWaitLock。
+     *  2026-12-10 复核：主 Agent 阻塞着等子 Agent 时以前不看还有没有别的子 Agent 在干活，有一个还在跑也停表——
+     *  它照样在消耗 token 和模型请求，根任务的运行时间上限却管不到它 */
     private boolean pauses(){
         if(rootWaitDepth>0)return true;
         if(childWaitDepth==0)return false;
-        return rootBlockedDepth>0||(rootTurnDepth==0&&childTurnDepth<=childWaitDepth);
+        if(childTurnDepth>childWaitDepth)return false;   // 还有子 Agent 在干活
+        return rootBlockedDepth>0||rootTurnDepth==0;
     }
 
     /** 状态变了之后结一次账：进入等待记下起点，离开等待把这一段累加进不计时的时间。调用方持 userWaitLock */

@@ -99,6 +99,36 @@ public class MemoryConsolidatorTest {
         assertTrue(blocked, blocked.contains("新会话 4 < 5"));
     }
 
+    /** 2026-12-10 复核：会话快照要攒够 20 次状态保存才重写一份，聊了几轮的会话快照还是旧的、事件日志是新的。
+     *  以前会话门只看快照文件的修改时间，这样的会话被当成没动过，门比设计的紧 */
+    @Test public void sessionsWhoseSnapshotIsStaleButWhoseEventLogIsFreshCountAsFresh() throws Exception {
+        Path project = root();
+        Path sessions = project.resolve("sessions");
+        Path lock = project.resolve(".minion").resolve(".consolidate-lock");
+        Files.createDirectories(lock.getParent());
+        long previous = System.currentTimeMillis() - 48 * 3600_000L;
+        Files.write(lock, "999999999".getBytes(StandardCharsets.UTF_8));
+        Files.setLastModifiedTime(lock, java.nio.file.attribute.FileTime.fromMillis(previous));
+        Files.createDirectories(sessions);
+        for (int i = 0; i < MemoryConsolidator.MIN_SESSIONS; i++) {
+            Path snapshot = sessions.resolve("s" + i + ".json");
+            Files.write(snapshot, "{}".getBytes(StandardCharsets.UTF_8));
+            Files.setLastModifiedTime(snapshot, java.nio.file.attribute.FileTime.fromMillis(previous - 3600_000L));   // 快照还是整理之前的
+            Path events = Files.createDirectories(sessions.resolve(".events").resolve("s" + i));
+            Files.write(events.resolve("0001.json"), "{}".getBytes(StandardCharsets.UTF_8));                        // 事件日志是新的
+        }
+        assertNull("事件日志有新内容的会话要算数",
+                new MemoryConsolidator(project, null, 24).sessionGate(sessions, System.currentTimeMillis()));
+
+        // 事件日志也在整理之前：真的没有新会话
+        for (int i = 0; i < MemoryConsolidator.MIN_SESSIONS; i++)
+            Files.setLastModifiedTime(sessions.resolve(".events").resolve("s" + i).resolve("0001.json"),
+                    java.nio.file.attribute.FileTime.fromMillis(previous - 3600_000L));
+        String blocked = new MemoryConsolidator(project, null, 24).sessionGate(sessions, System.currentTimeMillis());
+        assertNotNull(blocked);
+        assertTrue(blocked, blocked.contains("新会话 0 < 5"));
+    }
+
     /** 进程锁：死 PID（不存在的进程）可抢占；锁内容为本机 PID */
     @Test public void lockGateSeizesDeadHolderPid() throws Exception {
         Path project = root();

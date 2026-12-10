@@ -82,7 +82,10 @@ public final class MemoryConsolidator {
         return null;
     }
 
-    /** 会话门：晚于上次整理的会话转录 ≥5 个（排除当前会话；扫描 10min 节流） */
+    /** 会话门：上次整理之后有新内容的会话 ≥5 个（排除当前会话；扫描 10min 节流）。
+     *  “有新内容”按会话最近一次活动的时间算（快照与事件日志里最新的那个，{@link com.minion.core.storage.SessionStore#lastActivityMillis}）：
+     *  快照要攒够 20 次状态保存才重写一份，以前只看快照文件的修改时间，聊了几轮的会话被当成没动过，门比设计的紧
+     *  （2026-12-10 复核） */
     String sessionGate(Path sessionsDir, long now) {
         if (sessionsDir == null || !Files.isDirectory(sessionsDir)) return "会话门：无会话目录";
         if (now - lastScanAttempt < 600_000L) return "会话门：扫描节流（10min 一次）";
@@ -92,6 +95,7 @@ public final class MemoryConsolidator {
             if (Files.isRegularFile(lockFile))
                 last = Files.getLastModifiedTime(lockFile).toMillis();
         } catch (IOException ignored) { }
+        com.minion.core.storage.SessionStore store = new com.minion.core.storage.SessionStore(sessionsDir);
         int fresh = 0;
         try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(sessionsDir, "*.{json,jsonl}")) {
             for (Path p : ds) {
@@ -99,7 +103,7 @@ public final class MemoryConsolidator {
                 if (name.endsWith(".queue.json")) continue;   // 排队文件不是会话：以前也算一个“新会话”，凑数把门凑开了
                 if (currentSessionId != null && name.startsWith(currentSessionId)) continue;
                 try {
-                    if (Files.getLastModifiedTime(p).toMillis() > last) fresh++;
+                    if (lastActivity(store, p) > last) fresh++;
                 } catch (IOException ignored) { }
             }
         } catch (IOException unreadable) {
@@ -107,6 +111,17 @@ public final class MemoryConsolidator {
         }
         return fresh >= MIN_SESSIONS ? null
                 : "会话门：新会话 " + fresh + " < " + MIN_SESSIONS;
+    }
+
+    /** 这个会话文件最近一次有新内容的时间：会话快照（&lt;id&gt;.json）连同它的事件日志一起看；别的文件只看它自己 */
+    private static long lastActivity(com.minion.core.storage.SessionStore store, Path p) throws IOException {
+        String name = p.getFileName().toString();
+        if (!name.endsWith(".json")) return Files.getLastModifiedTime(p).toMillis();
+        try {
+            return store.lastActivityMillis(name.substring(0, name.length() - ".json".length()));
+        } catch (IOException notASessionId) {
+            return Files.getLastModifiedTime(p).toMillis();
+        }
     }
 
     /** 进程锁：活 PID（1h 内）持锁跳过；死 PID 可抢占；写后回读验 PID */
