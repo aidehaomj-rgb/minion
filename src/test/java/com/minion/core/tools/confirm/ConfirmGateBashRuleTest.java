@@ -239,7 +239,12 @@ public class ConfirmGateBashRuleTest {
                 "env a-b=1 rm -rf x", "X=1 rm -rf x", "\"bash\" -c \"calc\"", "bash.exe -c \"calc\"",
                 "nice -n 10 rm -rf x", "timeout 5 rm -rf x", "/usr/bin/env X=1 rm -rf x",
                 "env A=1 env B=2 env C=3 env D=4 env E=5 rm -rf x",
-                "rg --pre calc x", "git --git-dir=/tmp/fake status", "git -c core.fsmonitor=calc status"};
+                "rg --pre calc x", "git --git-dir=/tmp/fake status", "git -c core.fsmonitor=calc status",
+                // 终审：带路径的 sed / rg / find / awk，和 sed 脚本的几种边角写法
+                "/usr/bin/sed 'e calc' f", "/usr/bin/rg --pre calc x", "/usr/bin/find . -exec calc ;",
+                "/usr/bin/awk 'BEGIN{system(\"calc\")}'",
+                "sed -n 'ecalc' f", "sed -n 'w.bashrc' f", "sed -n '/HI/I e echo YES' f", "sed --ex='e calc' f",
+                "sed -n '/a[/]b/,/c/ e echo X' f", "sed 's,a[/]b,X,e' f"};
         for (String bad : blocked) {
             FakeConfirmUi ui = new FakeConfirmUi(ConfirmUi.Decision.APPROVE);
             ConfirmGate g = new ConfirmGate(config, ui);
@@ -249,7 +254,9 @@ public class ConfirmGateBashRuleTest {
         }
         // 不带告警的命令照旧能跑（不然后台连 mvn test 都跑不了）
         for (String fine : new String[]{"env A=1 mvn test", "nice -n 10 mvn test", "timeout 5 mvn test",
-                "mvn test", "git status", "rg pattern src", "env X=1 git status"}) {
+                "mvn test", "git status", "rg pattern src", "env X=1 git status",
+                "/usr/bin/sed -n '1,5p' f", "sed -n '/foo/Ip' f", "sed -n '/foo/i e echo is just text' f",
+                "sed -e 's/a/b/' errors.log", "sed -n -e 'p' readme.txt", "sed -n '/x/=;p' f"}) {
             FakeConfirmUi ui = new RejectingUi();
             ConfirmGate g = new ConfirmGate(config, ui);
             assertTrue(fine, ConfirmGate.nonInteractive(() -> g.check(bash, command(fine))));

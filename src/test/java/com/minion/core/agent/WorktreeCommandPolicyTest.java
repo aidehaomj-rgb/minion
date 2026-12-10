@@ -36,7 +36,7 @@ public class WorktreeCommandPolicyTest {
                 "git rev-parse HEAD", "git ls-files", "git blame a.txt",
                 "\"C:\\Program Files\\Git\\bin\\git.exe\" status", "git branch", "git branch --show-current", "git branch -a -v",
                 "git tag", "git tag -l", "git remote -v",
-                "cd sub && git diff --stat", "time git status", "/usr/bin/git version", "mvn test && git status"})
+                "cd sub && git diff --stat", "time git status", "/usr/bin/git status", "mvn test && git status"})
             assertTrue(ok, WorktreeCommandPolicy.commandAllowed(ok));
         for (String no : new String[]{"git commit -am x", "git commit", "git push", "git push origin main", "git add .", "git checkout -b x",
                 "git checkout main", "git switch other", "git reset --hard", "git merge feature", "git stash", "git stash list",
@@ -50,6 +50,28 @@ public class WorktreeCommandPolicyTest {
                 "git --git-dir=x status", "git --bare status", "git --exec-path=x status", "git checkout", "git help", "git help -w log",
                 "GIT_URL=x git fetch", "GIT_DIR=../.git git status", "GIT_CONFIG_COUNT=1 git status", "PAGER=x git log",
                 "git log --ext-diff", "git show --textconv", "git blame --textconv", "git log --output=out.txt", "git diff -o out.txt"})
+            assertFalse(no, WorktreeCommandPolicy.commandAllowed(no));
+    }
+
+    /** 带路径的程序名和带不带路径是同一个口径（2026-12-10 终审）。以前分析器认不出 /usr/bin/xxx，这一层先放过去，
+     *  轮到本策略自己的 git 解析时只拦得住 git——/usr/bin/awk 'BEGIN{system(…)}'、/usr/bin/find . -delete、
+     *  /usr/bin/sed 'e calc' f 在 worktree 子任务里都是放行的。
+     *  /usr/bin/git version 也跟着变了：分析器的 git 只读子命令表里没有 version，不带路径的 git version 一直被拦，
+     *  以前只有带路径的写法能绕过分析器落到本策略自己的表上 */
+    @Test public void pathPrefixedProgramsFollowTheSameRule() {
+        for (String ok : new String[]{"/usr/bin/git status", "/usr/bin/mvn -o test", "/usr/bin/awk '{print $1}'",
+                "/usr/bin/find . -name x", "/usr/bin/sed -n '1,5p' f", "/usr/bin/rg pattern src",
+                // -e 之后的数据文件不是脚本：文件名以 e / r / w 开头不算命令
+                "sed -e 's/a/b/' errors.log", "sed -n -e 'p' readme.txt", "sed --ex 's/a/b/' words.txt",
+                "sed -n '/x/=;p' f", "sed -n '/a[/]b/p' f"})
+            assertTrue(ok, WorktreeCommandPolicy.commandAllowed(ok));
+        for (String no : new String[]{"/usr/bin/git push", "/usr/bin/git version", "/usr/bin/git grep foo",
+                "/usr/bin/git --git-dir=x status", "/usr/bin/git -c core.fsmonitor=calc status",
+                "/usr/bin/awk -f evil.awk file", "/usr/bin/awk 'BEGIN{system(\"calc\")}'",
+                "/usr/bin/find . -delete", "/usr/bin/find . -exec calc ;",
+                "/usr/bin/sed 'e calc' f", "/usr/bin/sed -n 'w.bashrc' f", "/usr/bin/sed -n 'ecalc' f",
+                "/usr/bin/sed -n '/HI/I e echo YES' f", "/usr/bin/sed --ex='e calc' f", "/usr/bin/sed --fi=prog.sed f",
+                "/usr/bin/sed -n '/a[/]b/,/c/ e calc' f", "/usr/bin/rg --pre calc x"})
             assertFalse(no, WorktreeCommandPolicy.commandAllowed(no));
     }
 

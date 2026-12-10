@@ -100,21 +100,22 @@ public final class BashCommandAnalyzer {
                 BashChecks.checkXargs(inner, findings);
                 BashChecks.checkDangerousBuiltins(inner, findings);
             }
-            String word = commandWord(target);
-            if (word.equals("find") && !FindValidator.passes(target))
+            // 告警按命令名认：去掉包装之后真正要执行的那条，首词再归一（去路径、去 .exe）
+            String name = commandName(target);
+            if (name.equals("find") && !FindValidator.passes(target))
                 findings.add(new BashChecks.Finding("find-mutating", "find 含改变文件系统的动作 flag"));
-            if (word.equals("git") && !GitDiffValidator.passes(target))
+            if (name.equals("git") && !GitDiffValidator.passes(target))
                 findings.add(new BashChecks.Finding("git-mutating", "git 子命令含输出/写参数"));
-            String awkProblem = word.equals("awk") ? AwkValidator.failure(target) : null;
+            String awkProblem = name.equals("awk") ? AwkValidator.failure(target) : null;
             if (awkProblem != null)
                 findings.add(new BashChecks.Finding("awk-mutating", awkProblem));
             // rg --pre calc x：和 find -exec 一样是让别的程序替它干活，带告警（交互路径要确认；后台子 Agent 只拦带告警的）。
             // rg 的只读判定没有单独的验证器，就是靠这条告警让它不算只读（见 OutputOptionValidator.rgSpawnsProgram）
-            String rgProgram = word.equals("rg") ? OutputOptionValidator.rgSpawnsProgram(target) : null;
+            String rgProgram = name.equals("rg") ? OutputOptionValidator.rgSpawnsProgram(target) : null;
             if (rgProgram != null)
                 findings.add(new BashChecks.Finding("external-effect", rgProgram));
             // sed 脚本里执行命令、读写文件的几个命令同样带告警（sed 本来就不只读，这条是给后台子 Agent 那条路用的）
-            String sedProblem = word.equals("sed") ? SedValidator.failure(target) : null;
+            String sedProblem = name.equals("sed") ? SedValidator.failure(target) : null;
             if (sedProblem != null)
                 findings.add(new BashChecks.Finding("sed-mutating", sedProblem));
             ExternalEffect.Finding external = ExternalEffect.finding(target);
@@ -147,6 +148,15 @@ public final class BashCommandAnalyzer {
         if (args.isEmpty()) return "";
         String word = ShellWords.stripExe(args.get(0).toLowerCase(Locale.ROOT));
         return AWK_ALIASES.contains(word) ? "awk" : word;
+    }
+
+    /** 告警用的命令名：和 {@link #commandWord} 一样归一，再去掉路径前缀——/usr/bin/sed、./rg、C:\\…\\find.exe 和
+     *  sed、rg、find 是同一个程序。只给告警用（后台子 Agent 只拦带告警的，路径前缀以前让这几类告警整段看不到，
+     *  2026-12-10 终审）；只读判定不能去路径，还是走 commandWord */
+    static String commandName(List<String> args) {
+        if (args.isEmpty()) return "";
+        String name = ShellWords.commandName(args.get(0));
+        return AWK_ALIASES.contains(name) ? "awk" : name;
     }
 
     private static final Set<String> AWK_ALIASES = new HashSet<String>(Arrays.asList("gawk", "nawk", "mawk"));
@@ -419,7 +429,7 @@ public final class BashCommandAnalyzer {
         static boolean passes(String sub) { return passes(shellWords(sub)); }
 
         static boolean passes(List<String> tokens) {
-            if (tokens.isEmpty() || !commandWord(tokens).equals("git")) return true;   // 非 git 命令不适用（git.exe 也归这里）
+            if (tokens.isEmpty() || !commandName(tokens).equals("git")) return true;   // 非 git 命令不适用（git.exe、/usr/bin/git 也归这里）
             if (tokens.size() == 1) return true;                                        // 裸 git
             // git status --help / git log --help：不开 man 就开浏览器（Windows 版 Git Bash 默认开系统浏览器）。
             // 长选项可以只写前缀，--hel 也算
@@ -553,11 +563,11 @@ public final class BashCommandAnalyzer {
         private static final java.util.regex.Pattern EXECUTION = java.util.regex.Pattern.compile("\\b(?:system|getline)\\b");
 
         /** 这条 awk 命令不能当只读命令的原因；可以就返回 null（非 awk 命令也返回 null）。
-         *  args 是去掉引号的参数；gawk / nawk / mawk / awk.exe 也归这里管（首词归一见 commandWord） */
+         *  args 是去掉引号的参数；gawk / nawk / mawk / awk.exe / 带路径的 /usr/bin/awk 也归这里管（首词归一见 commandName） */
         static String failure(String sub) { return failure(shellWords(sub)); }
 
         static String failure(List<String> args) {
-            if (args.isEmpty() || !commandWord(args).equals("awk")) return null;
+            if (args.isEmpty() || !commandName(args).equals("awk")) return null;
             StringBuilder program = new StringBuilder();
             boolean programSeen = false, endOfOptions = false;
             for (int i = 1; i < args.size(); i++) {
@@ -685,21 +695,25 @@ public final class BashCommandAnalyzer {
      * 只认脚本里的 e（GNU 扩展：把模式空间当 shell 命令执行）、r / R（读文件）、w / W（写文件），以及 s 命令的 e / w 标志；
      * 常规的 {@code sed -n '1,5p'}、{@code sed -i 's/a/b/g'} 不带告警。程序来自文件（-f / --file）看不到内容，也带告警。
      *
-     * <p>按 sed 的语法把脚本拆成一条条命令来看：跳过地址（/正则/、\\c正则c、行号、$、first,second）、!、注释，
-     * s / y 命令跳过它的三段分隔内容、a / i / c 命令跳到行尾（后面是文本）、b / t 的标签跳到分号。
-     * 认不出的写法（跨行的 s 命令、没闭合的正则）不猜，接着从下一行看。
+     * <p>按 sed 的语法把脚本拆成一条条命令来看：跳过地址（/正则/、\\c正则c、连同它们后面的 I / M 标志、行号、$、first,second）、!、注释，
+     * s / y 命令跳过它的三段分隔内容（正则段认方括号）、a / i / c 命令跳过它的文本、b / t 的标签跳到分号。
+     * 认不出的写法（跨行的 s 命令、没闭合的正则、不是 sed 命令的字母）不猜着往下跳，直接带告警：跳过去的那段里可能正藏着 e / w。
+     * 终审补的（2026-12-10）：e / r / R / w / W 后面不用空格（'ecalc'、'w.bashrc'）；长选项认 GNU 的缩写（--ex、--fi）；
+     * 终审后自查又补的：地址后面的 I / M 标志、正则段里的方括号、认不出就带告警（规则都是随包 Git Bash 的 sed 4.9 实测）。
      */
     static final class SedValidator {
         static final String FROM_FILE = "sed 程序来自文件（-f）：内容没经过检查，不能放行";
         static final String EXECUTE = "sed 脚本里的 e 命令（或 s 命令的 e 标志）会执行 shell 命令";
         static final String READ_FILE = "sed 脚本里的 r / R 命令会读文件";
         static final String WRITE_FILE = "sed 脚本里的 w / W 命令（或 s 命令的 w 标志）会写文件";
+        static final String UNREADABLE = "sed 脚本里有认不出的写法（跨行、没闭合，或者不是 sed 的命令），看不出后面还有没有 e / w";
 
         static String failure(String sub) { return failure(shellWords(sub)); }
 
-        /** 这条 sed 命令的问题；没有就返回 null（非 sed 命令也返回 null）。args 是去掉引号的参数 */
+        /** 这条 sed 命令的问题；没有就返回 null（非 sed 命令也返回 null）。args 是去掉引号的参数。
+         *  程序名去路径认：/usr/bin/sed、./sed.exe 和 sed 是同一个程序（2026-12-10 终审） */
         static String failure(List<String> args) {
-            if (args.isEmpty() || !commandWord(args).equals("sed")) return null;
+            if (args.isEmpty() || !commandName(args).equals("sed")) return null;
             boolean scriptSeen = false;
             for (int i = 1; i < args.size(); i++) {
                 String t = args.get(i);
@@ -709,11 +723,18 @@ public final class BashCommandAnalyzer {
                 }
                 if (t.length() > 1 && t.charAt(0) == '-') {
                     if (t.startsWith("--")) {
-                        if (t.equals("--file") || t.startsWith("--file=")) return FROM_FILE;
-                        // --expression 的值在下一个词，或者用 = 连接；别的长选项（-i / --in-place、-n、-E …）不带脚本
-                        if (t.equals("--expression")) { if (i + 1 < args.size()) { String why = scriptFlagged(args.get(++i)); if (why != null) return why; } }
-                        else if (t.startsWith("--expression=")) { String why = scriptFlagged(t.substring(13)); if (why != null) return why; }
-                        else if (t.equals("--line-length") && i + 1 < args.size()) i++;               // 值在下一个词
+                        String name = optionName(t);                    // --expression=… → --expression
+                        // GNU 的长选项可以只写到不引起歧义为止：--ex '…'、--e=…、--fi=… 都认（随包 Git Bash 的 sed 4.9 实测）。
+                        // 以前只比全名，缩写形式的长选项被当成「不带脚本」跳过去
+                        if (abbreviated(name, "--file")) return FROM_FILE;
+                        if (abbreviated(name, "--expression")) {
+                            // 值用 = 连接，或者在下一个词
+                            String why = scriptFlagged(name.length() == t.length()
+                                    ? (i + 1 < args.size() ? args.get(++i) : null) : t.substring(name.length() + 1));
+                            if (why != null) return why;
+                            scriptSeen = true;
+                        } else if (abbreviated(name, "--line-length") && name.length() == t.length() && i + 1 < args.size()) i++;   // 值在下一个词
+                        // 别的长选项（-i / --in-place、-n、-E …）不带脚本
                         continue;
                     }
                     // 短选项串：-ne '…' 是 -n 加 -e；代码也可以紧贴着（-e'p'）
@@ -722,6 +743,7 @@ public final class BashCommandAnalyzer {
                         if (c == 'e') {
                             String why = scriptFlagged(k == t.length() - 1 ? (i + 1 < args.size() ? args.get(++i) : null) : t.substring(k + 1));
                             if (why != null) return why;
+                            scriptSeen = true;
                             break;
                         }
                         if (c == 'f') return FROM_FILE;
@@ -732,8 +754,8 @@ public final class BashCommandAnalyzer {
                     }
                     continue;
                 }
-                // 第一个非选项参数是脚本。前面已经有 -e 时它其实是数据文件：也当脚本看一遍——多半什么都不是，
-                // 多看一个文件名总比漏掉一处表达式强
+                // 没给 -e / --expression / -f / --file 时，第一个非选项参数才是脚本；给了之后非选项参数都是数据文件，不当脚本看。
+                // 以前一律多看一遍：文件名以 e / r / w 开头（errors.log、readme.txt、words.txt）就被当成命令了（2026-12-10 终审）
                 if (!scriptSeen) { scriptSeen = true; String why = scriptFlagged(t); if (why != null) return why; }
             }
             return null;
@@ -753,14 +775,15 @@ public final class BashCommandAnalyzer {
                 if (i >= n) break;
                 char command = script.charAt(i);
                 if (command == '{' || command == '}') { i++; continue; }     // 带地址的块：1,3{ r file }
-                char after = i + 1 < n ? script.charAt(i + 1) : ' ';
-                boolean standalone = " \t\n\r;}".indexOf(after) >= 0;
-                if (command == 'e' && standalone) return EXECUTE;
-                if ((command == 'r' || command == 'R' || command == 'w' || command == 'W') && (standalone || after == '\\'))
+                // GNU sed 里这几个命令的名字后面不用空格：'ecalc' 就是 e 执行 calc，'w.bashrc' 就是往 .bashrc 里写。
+                // 以前要求后面紧跟空白才算，sed -n 'ecalc' f、sed -n 'w.bashrc' f 零告警（2026-12-10 终审）
+                if (command == 'e') return EXECUTE;
+                if (command == 'r' || command == 'R' || command == 'w' || command == 'W')
                     return command == 'r' || command == 'R' ? READ_FILE : WRITE_FILE;
                 if (command == 's' || command == 'y') {
                     int flagsAt = afterThreeDelimiters(script, i);
-                    if (flagsAt < 0) { i = endOfLine(script, i); continue; }
+                    // 跨行、没闭合：读不下去了。以前接着从下一行看，跨行的 s 命令的 e 标志就落在看不到的地方
+                    if (flagsAt < 0) return UNREADABLE;
                     if (command == 's') {
                         int end = flagsAt;
                         while (end < n && " \t\n\r;}".indexOf(script.charAt(end)) < 0) end++;
@@ -771,11 +794,19 @@ public final class BashCommandAnalyzer {
                     i = endOfCommand(script, flagsAt);
                     continue;
                 }
+                // a / i / c 的文本：单行写法到行尾；a\ 换行 的写法里文本在下一行起、行尾一个反斜杠接着下一行——
+                // endOfLine 把「反斜杠 + 换行」当续行一路跳到不带反斜杠的行尾，正好是这条规则（sed 4.9 实测，见 SedValidatorTest）
                 if (command == 'a' || command == 'i' || command == 'c') { i = endOfLine(script, i); continue; }
+                // 剩下的都是不带外部效果的命令。不是其中任何一个 = 认不出的写法，多半是前面读错了位（正则、文本没按 sed 的规则跳）。
+                // 不猜着往下跳：跳过去的那一段里可能正藏着 e / w
+                if (KNOWN_COMMANDS.indexOf(command) < 0) return UNREADABLE;
                 i = endOfCommand(script, i);
             }
             return null;
         }
+
+        /** 不执行命令、不读写文件的命令（b / t 的标签、q 的退出码、l 的行长、v 的版本号都到命令尾为止） */
+        private static final String KNOWN_COMMANDS = "dDgGhHlLnNPpQqbtT:=xFLzv";
 
         /** 跳过地址（最多两个，逗号分开）之后的下标；当前位置不是地址就原样返回 */
         private static int afterAddress(String s, int i) {
@@ -795,10 +826,10 @@ public final class BashCommandAnalyzer {
             int n = s.length();
             if (i >= n) return i;
             char c = s.charAt(i);
-            if (c == '/') return afterDelimiter(s, i + 1, '/');
+            if (c == '/') return afterRegex(s, i + 1, '/');
             if (c == '\\') {
                 char delimiter = i + 1 < n ? s.charAt(i + 1) : ' ';
-                return " \t\n\r".indexOf(delimiter) >= 0 ? i : afterDelimiter(s, i + 2, delimiter);
+                return " \t\n\r".indexOf(delimiter) >= 0 ? i : afterRegex(s, i + 2, delimiter);
             }
             if (c == '$') return i + 1;
             if (Character.isDigit(c) || c == '+' || c == '~') {            // 行号；第二个地址还可以是 +N、~N
@@ -807,31 +838,58 @@ public final class BashCommandAnalyzer {
             return i;
         }
 
-        /** 从 from 起找没被反斜杠转义的 delimiter，返回它后面一位；没闭合就回到 from - 1（等于没有这个地址） */
-        private static int afterDelimiter(String s, int from, char delimiter) {
+        /** 正则地址闭合的地方往后的下标。闭合后可以跟 GNU 的匹配标志，可以连写：/HI/I e cmd、/HI/MIe cmd、\%HI%I e cmd。
+         *  以前不认，/HI/I 被当成一条叫 I 的命令、后面的 e 跟着跳过去，零告警（2026-12-10 终审）。
+         *  标志只有大写的 I（不分大小写）和 M（多行）：小写 i 是插入命令，/x/i 后面是文本；小写 m sed 直接报错（sed 4.9 实测） */
+        private static int afterRegex(String s, int from, char delimiter) {
+            int end = afterPart(s, from, delimiter, true);
+            if (end == from - 1) return end;                 // 没闭合
+            while (end < s.length() && (s.charAt(end) == 'I' || s.charAt(end) == 'M')) end++;
+            return end;
+        }
+
+        /** GNU 长选项的缩写：--ex 是 --expression，--fi 是 --file（写到了不引起歧义为止） */
+        private static boolean abbreviated(String name, String full) {
+            return name.length() >= 3 && full.startsWith(name);
+        }
+
+        /** 从 from 起找这一段的结束分隔符，返回它后面一位；到行尾还没找到就回到 from - 1（等于没有这一段）。
+         *  regex = 正则段（地址、s 的第一段、y 的第一段）：方括号里的分隔符不算结束。随包 Git Bash 的 sed 4.9 实测：
+         *  /a[/]b/、s,x[/]y,z,、y,z[/]z,abc, 都是一条完整命令；方括号里的规则同 sed——紧跟在 [ 或 [^ 后面的 ] 是普通字符，
+         *  [: … :]、[. … .]、[= … =] 是字符类，中间那个 ] 不闭合；反斜杠在方括号里不转义。
+         *  替换段（s 的第二段、y 的第二段）不是正则，方括号不认（s,a[,]b, 在 sed 里是报错的）。
+         *  以前两边都不认方括号，正则读到方括号里的分隔符就断了，后面的 e / w 跟着被当成别的东西跳过去（2026-12-10 终审后自查） */
+        private static int afterPart(String s, int from, char delimiter, boolean regex) {
+            boolean bracket = false, inClass = false;
             for (int j = from; j < s.length(); j++) {
-                if (s.charAt(j) == '\\' && j + 1 < s.length()) { j++; continue; }
-                if (s.charAt(j) == delimiter) return j + 1;
-                if (s.charAt(j) == '\n') break;
+                char c = s.charAt(j);
+                if (c == '\n') return from - 1;
+                if (bracket) {
+                    if (c == '[' && j + 1 < s.length() && ":.=".indexOf(s.charAt(j + 1)) >= 0) { inClass = true; j++; }
+                    else if (c == ']') { if (inClass) inClass = false; else bracket = false; }
+                    continue;
+                }
+                if (c == '\\' && j + 1 < s.length()) { j++; continue; }
+                if (c == delimiter) return j + 1;
+                if (regex && c == '[') {
+                    bracket = true;
+                    if (j + 1 < s.length() && s.charAt(j + 1) == ']') j++;                                     // []…]：紧跟的 ] 是普通字符
+                    else if (j + 2 < s.length() && s.charAt(j + 1) == '^' && s.charAt(j + 2) == ']') j += 2;   // [^]…]
+                }
             }
             return from - 1;
         }
 
-        /** s / y 命令第三个分隔符后面一位（标志段开始的地方）；跨行或者没闭合返回 -1 */
+        /** s / y 命令第三个分隔符后面一位（标志段开始的地方）；跨行或者没闭合返回 -1。s\|…|…| 这种写法分隔符前面带反斜杠 */
         private static int afterThreeDelimiters(String s, int i) {
-            int n = s.length();
             int at = i + 1;
-            if (at >= n) return -1;
-            if (s.charAt(at) == '\\') { if (at + 1 >= n) return -1; at++; }
+            if (at >= s.length()) return -1;
+            if (s.charAt(at) == '\\') { if (at + 1 >= s.length()) return -1; at++; }
             char delimiter = s.charAt(at);
-            int found = 1;
-            for (int j = at + 1; j < n; j++) {
-                char c = s.charAt(j);
-                if (c == '\\' && j + 1 < n) { j++; continue; }
-                if (c == '\n') return -1;
-                if (c == delimiter && ++found == 3) return j + 1;
-            }
-            return -1;
+            int second = afterPart(s, at + 1, delimiter, true);       // 正则 / 源串
+            if (second == at) return -1;
+            int third = afterPart(s, second, delimiter, false);       // 替换 / 目标串
+            return third == second - 1 ? -1 : third;
         }
 
         private static int skipBlanks(String s, int i) {
