@@ -118,10 +118,14 @@ public final class FeatureFlags {
             {"agent.childConcurrency", "2", "Win7内网适配-T2", "新会话", false},
             // ===== 2026-12-06（内网效能升级与统一插件平台）=====
             // 开发说明 §7「新增配置键总表」：W1～W16 的键当时没有收进来，Phase 3 收口时补上；生效范围按各自的读取点标
-            {"llm.qwen.parallelToolCalls", "auto", "W1 模型提速", "新会话", false},
+            // 2026-12-10 审计 P2：Qwen 并行工具调用的出厂值是启动时在 SessionManager 构造里设一次的，改了要重启才生效
+            //（另两个是建会话 / 装载会话时读的，才是「新会话」）；凭据保护和脚本工具免确认两个开关当时也漏了
+            {"llm.qwen.parallelToolCalls", "auto", "W1 模型提速", "重启", false},
             {"context.preservePrefixCache", "true", "W1 模型提速", "新会话", false},
             {"tools.schemaRouter.enabled", "false", "W1 模型提速", "新会话", false},
+            {"credentials.protect", "true", "W4 凭据收口", "重启", true},
             {"plugins.requireSignature", "false", "W8 离线分发与验签", "立即", false},
+            {"plugins.scriptTools.readOnlySkipConfirm", "false", "W7 声明式脚本工具", "重启", false},
             {"mcp.ssl.trustStore", "", "W10 MCP 协议加固", "重启", false},
             {"agent.child.permissionBubble", "true", "W13 子 Agent 权限冒泡", "新会话", false},
             {"memory.autoApproveVerified", "false", "W16 AutoDream 长期记忆", "立即", false},

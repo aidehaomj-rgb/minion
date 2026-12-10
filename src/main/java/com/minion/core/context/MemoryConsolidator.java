@@ -13,7 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 自动记忆空闲整理（开发说明 v2.4 §6.2，memory.dream.enabled 默认 false）。
+ * 自动记忆空闲整理（开发说明 v2.4 §6.2，memory.dream.enabled；2026-12-02 起默认开）。
  *
  * <p>三重门按成本排序（任一不通过即跳过）：
  * <ol>

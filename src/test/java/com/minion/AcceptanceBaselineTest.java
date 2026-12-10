@@ -68,6 +68,20 @@ public class AcceptanceBaselineTest {
             assertTrue("replica-offline 预设缺键: " + key, replicaKeys.contains(key));
     }
 
+    /** 2026-12-10 审计 P2：离线预设把内网模型提速的三个开关显式写出来（值与默认一致）——它原来还写着
+     *  toolResults.budget.enabled=true，而默认的前缀稳定模式会让这一条失效，不说清楚容易被当成回归 */
+    @Test public void replicaOfflinePresetSpellsOutTheIntranetModelSwitches() throws Exception {
+        java.util.Properties preset = new java.util.Properties();
+        preset.load(new java.io.StringReader(new String(java.nio.file.Files.readAllBytes(
+                Paths.get("src/resource/replica-offline.properties")), "UTF-8")));
+        java.util.Properties defaults = new java.util.Properties();
+        defaults.load(new java.io.StringReader(new String(java.nio.file.Files.readAllBytes(
+                Paths.get("src/resource/config.properties")), "UTF-8")));
+        for (String key : new String[]{"llm.qwen.parallelToolCalls", "context.preservePrefixCache", "tools.schemaRouter.enabled"})
+            assertEquals("离线预设要显式写出 " + key + "，值与默认一致", defaults.getProperty(key), preset.getProperty(key));
+        assertEquals("true", preset.getProperty("context.preservePrefixCache"));
+    }
+
     /** FeatureFlags 目录完备性：全部 §14.3 总表键都在目录里（含新增 7 例外） */
     @Test public void featureFlagsCatalogComplete() {
         FeatureFlags flags = new FeatureFlags(Config.load(Paths.get("target/test-tmp-abs")));

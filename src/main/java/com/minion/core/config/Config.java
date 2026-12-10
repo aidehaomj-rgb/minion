@@ -358,7 +358,7 @@ public class Config {
     /** v2.4 §3.2 Monitor（tools.monitor.enabled 默认 false=legacy；replica-offline 开启） */
     public boolean toolsMonitorEnabled() { return Boolean.parseBoolean(get("tools.monitor.enabled", "false")); }
 
-    /** v2.4 §6.2 autoDream 空闲整理（memory.dream.enabled 默认 false 保守起步） */
+    /** v2.4 §6.2 autoDream 空闲整理（memory.dream.enabled；2026-12-02 起默认开，写 false 关） */
     public boolean memoryDreamEnabled() { return Boolean.parseBoolean(get("memory.dream.enabled", "true")); }
 
     public int memoryDreamMinHours() { return (int) longOf("memory.dream.minHours", 24); }

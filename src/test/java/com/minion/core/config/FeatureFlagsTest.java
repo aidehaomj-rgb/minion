@@ -54,6 +54,26 @@ public class FeatureFlagsTest {
             assertEquals(graduated, "true", find(graduated).legacyDefault);
     }
 
+    /** 2026-12-10 审计 P2：生效范围按实际读取点标；凭据保护、脚本工具免确认两个开关以前漏收进目录 */
+    @Test public void scopesFollowWhereTheSwitchIsActuallyReadAndNoDocumentedSwitchIsMissing() throws Exception {
+        assertEquals("Qwen 并行工具调用的出厂值在 SessionManager 构造时设一次：改了要重启", "重启",
+                find("llm.qwen.parallelToolCalls").scope);
+        assertEquals("另两个是建会话 / 装载会话时读的", "新会话", find("context.preservePrefixCache").scope);
+        assertEquals("新会话", find("tools.schemaRouter.enabled").scope);
+
+        FeatureFlags.Flag protect = find("credentials.protect");
+        assertNotNull("credentials.protect 要进目录，否则 /config 查不到它的来源", protect);
+        assertEquals("true", protect.legacyDefault);
+        assertTrue("默认开，关掉就退回明文落盘：按安全例外标注", protect.securityException);
+        assertEquals("重启", protect.scope);
+        assertEquals("false", find("plugins.scriptTools.readOnlySkipConfirm").legacyDefault);
+        assertEquals("重启", find("plugins.scriptTools.readOnlySkipConfirm").scope);
+
+        FeatureFlags flags = new FeatureFlags(configWith("credentials.protect=false\n"));
+        assertEquals("false", flags.value("credentials.protect"));
+        assertEquals("config.properties（显式）", flags.source("credentials.protect"));
+    }
+
     private static FeatureFlags.Flag find(String key) {
         for (FeatureFlags.Flag f : FeatureFlags.catalog()) if (f.key.equals(key)) return f;
         return null;
