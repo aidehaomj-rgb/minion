@@ -222,10 +222,45 @@ public class BrowserActionToolTabScopeTest {
         assertFalse(blocked.output, blocked.ok);
         assertTrue(blocked.output, blocked.output.contains("waiting_user"));
         assertFalse(tool(b).execute(json("action", "ax_snapshot")).ok);
+        // 也挡住 B 的页签管理动作：暂停着的时候不能靠新建 / 切换 / 关闭页签绕开（按它自己绑定的那个页签判）
+        int before = fake.commands.size();
+        for (String management : new String[]{"new_tab", "switch_tab", "close_tab"}) {
+            JsonObject args = json("action", management, "targetId", "P1", "value", "about:blank");
+            ToolResult stillBlocked = tool(b).execute(args);
+            assertFalse(management, stillBlocked.ok);
+            assertTrue(management, stillBlocked.output.contains("waiting_user"));
+        }
+        for (int i = before; i < fake.commands.size(); i++)
+            assertFalse("被挡住的页签管理动作不该发到浏览器上: " + fake.commands.get(i).method,
+                    fake.commands.get(i).method.startsWith("Target.createTarget")
+                            || fake.commands.get(i).method.startsWith("Target.closeTarget"));
+        assertEquals(Arrays.asList("P1", "P2"), fake.pages);
         // 人工确认之后只解开 B 的页签
         assertTrue(resume(b, token).ok);
         assertTrue(tool(b).execute(json("action", "ax_snapshot")).ok);
         assertTrue("A 的页签一直可用", tool(a).execute(json("action", "ax_snapshot")).ok);
+    }
+
+    /** 2026-12-10 复核：上面的用例只覆盖了「B 暂停自己的页签」。反过来——A 暂停的是会话当前页签 P1——
+     *  以前 B 在自己没暂停的 P2 上做什么都被挡：切到 B 的页签之前，工具先查了一次会话当前页签的闩锁 */
+    @Test public void aPauseOnTheSharedCurrentTabDoesNotLockAnotherSessionsOwnTab() throws Exception {
+        BrowserTabHandle[] sessions = twoSessions();
+        BrowserTabHandle a = sessions[0], b = sessions[1];
+        JsonObject paused = parse(tool(a).execute(json("action", "manual_takeover", "value", "请登录")));
+        assertEquals("A 接管的是会话当前页签", "P1", session.automationState().get("tab").getAsString());
+        assertEquals("waiting_user", session.automationState().get("status").getAsString());
+        // B 的页签没暂停：读页面、动作、页签管理都照常
+        assertTrue(tool(b).execute(json("action", "ax_snapshot")).ok);
+        assertTrue(tool(b).execute(json("action", "snapshot", "selector", "#log")).ok);
+        assertTrue(tool(b).execute(json("action", "click", "selector", "#log", "receiptSelector", "#done")).output.contains("expectedVersion"));
+        assertTrue(tool(b).execute(json("action", "new_tab", "value", "about:blank")).ok);
+        assertTrue(tool(b).execute(json("action", "switch_tab", "targetId", "P2")).ok);
+        // A 的页签照旧被挡，要人工确认过才解得开
+        ToolResult blocked = tool(a).execute(json("action", "ax_snapshot"));
+        assertFalse(blocked.output, blocked.ok);
+        assertTrue(blocked.output, blocked.output.contains("waiting_user"));
+        assertTrue(resume(a, paused.get("resumeToken").getAsString()).ok);
+        assertTrue(tool(a).execute(json("action", "ax_snapshot")).ok);
     }
 
     @Test public void anUnknownTargetIdLeavesTheValidBindingAlone() throws Exception {

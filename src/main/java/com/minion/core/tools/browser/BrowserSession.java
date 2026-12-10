@@ -733,16 +733,31 @@ public class BrowserSession {
         return "已创建标签页: "+(id.isEmpty()?"完成":id);
     }
 
+    /**
+     * 按某个页签的暂停 / 不确定状态把关（{@code latchTab} 为空 = 会话当前页签）。暂停是按页签记的，
+     * 会话当前页签却是所有会话共用的：按它判的话，别的会话一暂停当前页签，这里就什么都做不了（2026-12-10 复核）
+     */
+    public synchronized void assertAutomaticAllowedOn(String latchTab) throws IOException {
+        if (latchTab == null || latchTab.trim().isEmpty()) { assertAutomaticAllowed(); return; }
+        reliabilityFor(latchTab).assertAutomaticAllowed();
+    }
+
     /** 新建页签并返回 targetId（直连的老路径拿不到 id 时为空串）；新页签不会自动成为当前页签 */
-    public synchronized String createTab(String url) throws IOException {
-        assertAutomaticAllowed();
+    public synchronized String createTab(String url) throws IOException { return createTab(url, null); }
+
+    /** 同上；{@code latchTab} = 按哪个页签的暂停状态把关（null = 会话当前页签，见 {@link #assertAutomaticAllowedOn}） */
+    public synchronized String createTab(String url, String latchTab) throws IOException {
+        assertAutomaticAllowedOn(latchTab);
         ensureConnected();
         JsonObject p=new JsonObject();p.addProperty("url",url==null||url.trim().isEmpty()?"about:blank":url);
         return value(browserCommand("Target.createTarget",p),"targetId");
     }
 
-    public synchronized String switchTab(String targetId) throws IOException {
-        assertAutomaticAllowed();
+    public synchronized String switchTab(String targetId) throws IOException { return switchTab(targetId, null); }
+
+    /** 同上；{@code latchTab} 的意思见 {@link #createTab(String, String)} */
+    public synchronized String switchTab(String targetId, String latchTab) throws IOException {
+        assertAutomaticAllowedOn(latchTab);
         ensureConnected();
         Tab tab = lookupTab(targetId);
         current = tab;
@@ -767,8 +782,11 @@ public class BrowserSession {
         } catch (RuntimeException | IOException ignored) { return currentUrl; }
     }
 
-    public synchronized String closeTab(String targetId) throws IOException {
-        assertAutomaticAllowed();
+    public synchronized String closeTab(String targetId) throws IOException { return closeTab(targetId, null); }
+
+    /** 同上；{@code latchTab} 的意思见 {@link #createTab(String, String)} */
+    public synchronized String closeTab(String targetId, String latchTab) throws IOException {
+        assertAutomaticAllowedOn(latchTab);
         ensureConnected();JsonObject p=new JsonObject();p.addProperty("targetId",targetId);browserCommand("Target.closeTarget",p);
         Tab closed = tabs.remove(targetId);
         if (closed != null) tabBySession.remove(closed.sessionId);
@@ -1237,8 +1255,11 @@ public class BrowserSession {
         // select / scroll_into_view 走脚本（scroll_into_view 的滚动已经在 prepare 里做完）
         if (!"click".equals(action) && !"hover".equals(action)) return plan;
         try {
-            // 目标在子 frame 里：它的位置要靠外面的文档一起算，鼠标事件也要靠浏览器把它路由进去
-            boolean inChildFrame = !target.frameId.isEmpty() && snapshot.frame(target.frameId) != null;
+            // 目标在子 frame 里：它的位置要靠外面的文档一起算，鼠标事件也要靠浏览器把它路由进去。
+            // 看引用的 frame 前缀（f1:e12），不看 frameId 在不在这份快照的 frame 表里——主框架自己就在表里（第 0 个）、
+            // frameId 也不为空，那样判的话主文档上每一次点击都当成子 frame：多等两轮绘制（后台页签各等满 400ms）、
+            // 再发鼠标移动去探，探不到就误报 frame_not_ready（2026-12-10 复核，50a99dd 引入）
+            boolean inChildFrame = !target.frameRef.isEmpty();
             if (inChildFrame) {
                 // 上面刚把目标滚进视野：先等浏览器把它画到新位置，坐标才是现在的
                 awaitPaint(frameSession);

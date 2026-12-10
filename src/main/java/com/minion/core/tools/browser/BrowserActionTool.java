@@ -58,19 +58,21 @@ public class BrowserActionTool implements Tool {
                 }
             });
         }
-        BrowserReliability r=s.reliability();
         if("download_status".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));return result(s.downloadStatus(text(a,"guid"),p,integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));}
-        r.assertAutomaticAllowed();
+        // 页签管理动作按「本会话绑定的那个页签」的暂停状态把关，页面动作在 onBoundTab 里面（切到绑定的页签之后）把关。
+        // 这里以前先查一次会话当前页签的闩锁：当前页签是所有会话共用的，会话 A 暂停了它，
+        // 会话 B 在自己没暂停的页签上做什么都被挡（2026-12-10 复核：审计 P1 #23 只修了 onBoundTab 里面那一次）
+        String latch=handle==null?null:handle.targetId();
         if("tabs".equals(action))return ToolResult.success(s.tabs());
         if("new_tab".equals(action)){
-            String id=s.createTab(text(a,"value"));
+            String id=s.createTab(text(a,"value"),latch);
             String out=id.isEmpty()?"已创建标签页: 完成":"已创建标签页: "+id;
             // switch=true：新页签直接归本会话用，后面的动作都落在它上面（多 Agent 并行时各用各的页签）
-            if(!id.isEmpty()&&a.has("switch")&&a.get("switch").getAsBoolean()){out+="；"+s.switchTab(id);if(handle!=null)handle.bind(id);}
+            if(!id.isEmpty()&&a.has("switch")&&a.get("switch").getAsBoolean()){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}
             return ToolResult.success(out);
         }
-        if("switch_tab".equals(action)){String out=s.switchTab(text(a,"targetId"));if(handle!=null)handle.bind(text(a,"targetId"));return ToolResult.success(out);}
-        if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId")));
+        if("switch_tab".equals(action)){String out=s.switchTab(text(a,"targetId"),latch);if(handle!=null)handle.bind(text(a,"targetId"));return ToolResult.success(out);}
+        if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId"),latch));
         final JsonObject args=a;
         // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走。
         // 带了 targetId 时先确认那个页签还在，才把绑定改过去；不存在就报错，原来的绑定不动

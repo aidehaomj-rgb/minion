@@ -368,6 +368,30 @@ public class BrowserNestedFramesTest {
         assertEquals("按下只发一次", 1, presses);
     }
 
+    /** 2026-12-10 复核（50a99dd 引入的回归）：主框架自己就在快照的 frame 表里（第 0 个）、frameId 也不为空。
+     *  以前按「目标的 frameId 在 frame 表里」判是不是子 frame，主文档上每一次点击都当成子 frame：
+     *  多等两轮绘制（后台页签各等满 400ms）、再发鼠标移动去探，探不到就误报 frame_not_ready */
+    @Test public void aClickOnTheMainDocumentIsNotTreatedAsBeingInsideAChildFrame() throws Exception {
+        JsonObject snap = snapshot();
+        fake.routed = false;                     // 鼠标事件「进不了子 frame」——主文档的点击不该受它影响
+        String mainRef = "";
+        for (String line : snap.get("tree").getAsString().split("\n"))
+            if (line.startsWith("[e") && line.contains("button \"提交\"")) { mainRef = line.substring(1, line.indexOf(']')); break; }
+        assertFalse("主框架的引用不带 frame 前缀", mainRef.isEmpty());
+        int mark = mark();
+        JsonObject out = session.accessibilityAction("click", json("action", "click", "ref", "@" + mainRef,
+                "expectedVersion", snap.get("snapshotVersion").getAsString(), "receiptSelector", "#done", "receiptText", "saved"));
+        assertEquals("passed", out.get("status").getAsString());
+        assertEquals("native", out.get("input").getAsString());
+        assertEquals(Collections.singleton(11), fake.clicked);
+        for (Cmd c : commandsSince(mark, "Runtime.evaluate"))
+            assertFalse("主文档的点击不该等子 frame 绘制: " + c.params.get("expression").getAsString(),
+                    c.params.get("expression").getAsString().contains("requestAnimationFrame"));
+        for (Cmd c : commandsSince(mark, "Runtime.callFunctionOn"))
+            assertFalse("主文档的点击不该探测鼠标事件进没进子 frame",
+                    c.params.get("functionDeclaration").getAsString().contains("__minionMouse"));
+    }
+
     @Test public void aClickIsNotDispatchedWhileMouseEventsCannotReachTheFrame() throws Exception {
         JsonObject snap = snapshot();
         fake.routed = false;
