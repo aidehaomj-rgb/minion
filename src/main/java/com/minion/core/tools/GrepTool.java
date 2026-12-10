@@ -178,25 +178,33 @@ public class GrepTool implements Tool {
         final Path rootNormalized = root.toAbsolutePath().normalize();
 
         final GrepSink sink = new GrepSink(outputMode, rootInWork ? rootAbs : null, offset, displayLimit, dumpPath);
-        boolean rgDone = false;
-        String rg = RipgrepSidecar.resolve();
-        // path 指向单个文件时同样走 rg（2026-12-09 审计 P1 #3）：以前只有目录才走 rg，单文件落到 Java 逐行搜索，
-        // multiline=true 就直接报错。单文件时 cwd 换成它的上级目录、目标就是这个文件
-        final boolean singleFile = Files.isRegularFile(root);
-        if (rg != null && rgSafePattern(pattern) && (Files.isDirectory(root) || singleFile)) {
-            rgDone = tryRipgrep(rg, pattern, ignoreCase, singleFile ? root.getParent() : root, root, rootNormalized,
-                    dumpPath, dumpDirPath, globs, includeGlobs, excludeGlobs, typeExts, contextLines, multiline,
-                    outputMode, sink, singleFile);
-        }
-        if (rgDone) return sink.finish(pattern);
-        if (multiline) {
+        try {
+            boolean rgDone = false;
+            String rg = RipgrepSidecar.resolve();
+            // path 指向单个文件时同样走 rg（2026-12-09 审计 P1 #3）：以前只有目录才走 rg，单文件落到 Java 逐行搜索，
+            // multiline=true 就直接报错。单文件时 cwd 换成它的上级目录、目标就是这个文件
+            final boolean singleFile = Files.isRegularFile(root);
+            if (rg != null && rgSafePattern(pattern) && (Files.isDirectory(root) || singleFile)) {
+                rgDone = tryRipgrep(rg, pattern, ignoreCase, singleFile ? root.getParent() : root, root, rootNormalized,
+                        dumpPath, dumpDirPath, globs, includeGlobs, excludeGlobs, typeExts, contextLines, multiline,
+                        outputMode, sink, singleFile);
+            }
+            if (rgDone) return sink.finish(pattern);
+            if (multiline) {
+                sink.discard();
+                return ToolResult.error("multiline 模式只有随包 rg.exe 支持；当前 rg 不可用，或正则含非 ASCII 字符、"
+                        + "\\b\\w\\d\\s 这类转义而回退了 Java 逐行搜索，不支持 multiline。请改写为逐行模式或分多次搜索");
+            }
+            javaSearch(root, rootNormalized, dumpPath, dumpDirPath, p, includeGlobs, excludeGlobs,
+                    typeExts, contextLines, sink);
+            return sink.finish(pattern);
+        } catch (IOException | InterruptedException | RuntimeException failed) {
+            // 中途出错（Java 遍历抛了 IOException、被中断……）：落盘文件开着的话关掉、半截结果删掉，再把异常照旧往上抛。
+            // 以前这里不管：文件句柄要等 GC 才放，Windows 上会话删不掉它（2026-12-10 审计 P2）。
+            // rg 那条路的超时 / 取消 / 中断在 tryRipgrep 里已经自己 discard 过，这里再 discard 一次没有副作用
             sink.discard();
-            return ToolResult.error("multiline 模式只有随包 rg.exe 支持；当前 rg 不可用，或正则含非 ASCII 字符、"
-                    + "\\b\\w\\d\\s 这类转义而回退了 Java 逐行搜索，不支持 multiline。请改写为逐行模式或分多次搜索");
+            throw failed;
         }
-        javaSearch(root, rootNormalized, dumpPath, dumpDirPath, p, includeGlobs, excludeGlobs,
-                typeExts, contextLines, sink);
-        return sink.finish(pattern);
     }
 
     // ==================== 结果整形（rg 路径与 Java 回退路径共用） ====================

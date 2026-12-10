@@ -462,6 +462,32 @@ public class AutoDreamExtractorTest {
         assertEquals("feedback", out.get(1).type);
     }
 
+    /** 置信度写成字符串 "NaN"（轻量模型会这么写）：Gson 照样读成 double，而 NaN 和谁比都是 false——
+     *  以前能穿过「小于下限就丢」那道门；并进已有候选时还会把那条的置信度写成 NaN，落盘后再读这条记录直接抛异常
+     *  （2026-12-10 审计 P2） */
+    @Test public void aConfidenceOfNaNCannotSneakPastTheBarOrPoisonAnExistingCandidate() throws Exception {
+        Path dir = tmp.newFolder("sessions").toPath();
+        snapshot(dir, "s1", "排障", repeat("构建为什么失败", 4), "把离线仓库路径配好就能过");
+        List<AutoDreamExtractor.Candidate> out = AutoDreamExtractor.parse("{\"memories\":["
+                + "{\"type\":\"decision\",\"text\":\"离线仓库路径配好就能构建\",\"confidence\":\"NaN\","
+                + "\"evidence\":\"把离线仓库路径配好就能过\",\"relation\":\"new\",\"related\":\"\"},"
+                + "{\"type\":\"feedback\",\"text\":\"构建失败要先看日志\",\"confidence\":\"0.9\","
+                + "\"evidence\":\"构建为什么失败 第 2 次\",\"relation\":\"new\",\"related\":\"\"}]}",
+                AutoDreamExtractor.digests(dir, 0, null));
+        assertEquals("NaN 的那一条丢掉，正常的留下", 1, out.size());
+        assertEquals("feedback", out.get(0).type);
+
+        Path project = tmp.newFolder("project").toPath();
+        ProjectMemoryStore store = new ProjectMemoryStore(project);
+        ProjectMemoryStore.Entry pending = store.proposeDreamCandidate("project", BUILD, "会话 s2；空闲整理（模型提炼）",
+                null, "依据一", 0.8);
+        assertNotNull(pending);
+        assertNull("存储这一边的门 NaN 也过不去", store.proposeDreamCandidate("decision", "离线仓库路径配好就能构建",
+                "会话 s1", null, "依据二", Double.NaN));
+        store.noteDreamCandidate(pending.id, "s9", Double.NaN);
+        assertEquals("并入时带 NaN 的置信度不能把原来那条改成 NaN", 0.8, store.read(pending.id).confidence, 0.0001);
+    }
+
     /** 摘录也跟着落库（evidenceQuote）：内容里没有、摘录里带着口令的照样不能写进去（#32） */
     @Test public void anEvidenceThatCarriesASecretIsNeverWritten() throws Exception {
         Path project = tmp.newFolder("project").toPath();

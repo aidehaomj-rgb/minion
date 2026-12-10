@@ -139,7 +139,7 @@ public final class ProjectMemoryStore {
         String text = candidate.text == null ? "" : candidate.text.trim();
         if (text.length() < 6 || text.length() > 4000)
             throw new IllegalArgumentException("候选记忆内容须为 6–4000 字符");
-        if (candidate.confidence < 0.75) return null;
+        if (!(candidate.confidence >= 0.75)) return null;   // 写成 ! (… >= …)：NaN 过不去
         String source = "会话 " + (sessionId == null ? "未知" : sessionId)
                 + "；触发=" + safeToken(candidate.trigger)
                 + "；确定性自动候选，未调用模型，待人工核验";
@@ -155,9 +155,12 @@ public final class ProjectMemoryStore {
         String content = text == null ? "" : text.trim();
         if (content.length() < 6 || content.length() > 4000)
             throw new IllegalArgumentException("候选记忆内容须为 6–4000 字符");
-        if (confidence < AutoDreamExtractor.MIN_CONFIDENCE) return null;
+        if (!(confidence >= AutoDreamExtractor.MIN_CONFIDENCE)) return null;   // 写成 ! (… >= …)：NaN 过不去
         return proposeAsCandidate(type, content, source, details, "dream", evidenceQuote, confidence);
     }
+
+    /** 置信度夹到 0..1；不是有限数的按 0 算（NaN 进了 Math.max 会把整条候选的置信度变成 NaN） */
+    private static double clamp(double value) { return value == value ? Math.max(0, Math.min(1, value)) : 0; }
 
     /** 候选落库（回合末的确定性候选和空闲整理的候选都走这里）：一次加锁、一次落盘——新建的条目直接以“待核验候选”的身份
      *  写下去。以前先写成普通条目、再加锁读出来改一遍：中间那一瞬它算一条普通记忆，还多留一份内容相同的修订副本
@@ -179,7 +182,7 @@ public final class ProjectMemoryStore {
         entry.candidateTrigger = trigger;
         entry.evidenceQuote = evidenceQuote == null ? ""
                 : evidenceQuote.length() > 1200 ? evidenceQuote.substring(0, 1200) : evidenceQuote;
-        entry.confidence = Math.max(0, Math.min(1, confidence));
+        entry.confidence = clamp(confidence);
     }
 
     /** 另一个会话提炼出同一条待核验候选：置信度取高者，来源里补上那个会话，方便人工核对 */
@@ -187,7 +190,7 @@ public final class ProjectMemoryStore {
         synchronized (mutationLock()) {
             Entry stored = rawRead(id);
             if (!stored.candidate || stored.verified) return stored;
-            stored.confidence = Math.max(stored.confidence, Math.max(0, Math.min(1, confidence)));
+            stored.confidence = Math.max(stored.confidence, clamp(confidence));
             String note = "另见会话 " + (sessionId == null ? "未知" : sessionId);
             if (!stored.source.contains(note)) {
                 String merged = stored.source + "；" + note;

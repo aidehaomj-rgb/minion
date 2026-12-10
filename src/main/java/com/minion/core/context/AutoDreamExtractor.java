@@ -254,7 +254,7 @@ public final class AutoDreamExtractor {
             String evidence = clip(string(o, "evidence").trim(), MAX_EVIDENCE_CHARS);
             if (!TYPES.contains(type) || text.length() < 6 || text.length() > MAX_TEXT_CHARS || evidence.length() < 6) continue;
             double confidence = number(o, "confidence");
-            if (confidence < MIN_CONFIDENCE) continue;
+            if (!(confidence >= MIN_CONFIDENCE)) continue;   // 写成 ! (… >= …)：不是数（模型写出 "NaN"）的也在这里挡掉
             String relation = string(o, "relation").toLowerCase(Locale.ROOT);
             if (!"refines".equals(relation) && !"conflicts".equals(relation)) relation = "new";
             String related = string(o, "related").trim();
@@ -280,7 +280,7 @@ public final class AutoDreamExtractor {
         List<ProjectMemoryStore.Entry> existing = store.list();
         for (Candidate c : candidates) {
             if (report.proposed.size() + report.merged.size() >= MAX_CANDIDATES) break;
-            if (c.confidence < MIN_CONFIDENCE) continue;
+            if (!(c.confidence >= MIN_CONFIDENCE)) continue;
             // 摘录也跟着落库（evidenceQuote）：内容里没有、摘录里带着口令的照样不能写进去
             if (sensitive(c.text) || sensitive(c.evidence == null ? "" : c.evidence)) { report.sensitive++; continue; }
             ProjectMemoryStore.Details details = null;
@@ -385,8 +385,9 @@ public final class AutoDreamExtractor {
         return lower.matches("(?s).*(?:密码|口令|密钥|私钥|api[_ -]?key|secret|sk-[a-z0-9]{8,}|token\\s*[:=]|jdbc:|bearer\\s|连接串).*");
     }
 
+    /** 夹到 0..1；不是有限数的（模型把置信度写成字符串 "NaN"，Gson 照样读成 double）按 0 算——NaN 和谁比都是 false，能穿过「小于下限」那种写法的门 */
     private static double number(JsonObject o, String name) {
-        try { return Math.max(0, Math.min(1, o.get(name).getAsDouble())); }
+        try { double value = o.get(name).getAsDouble(); return value == value ? Math.max(0, Math.min(1, value)) : 0; }
         catch (RuntimeException missing) { return 0; }
     }
 

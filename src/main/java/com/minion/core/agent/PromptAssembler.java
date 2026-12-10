@@ -320,12 +320,16 @@ final class PromptAssembler {
     public void offerSkillLoad(Skill skill) { agentLoop.offerSkillLoad(skill, null); }
 
     /** 技能加载入队（带参数）：参数以「用户参数: <文本>」附加在技能正文后注入；
-     *  去重按技能名——同名不同参数连调，第二次跳过（参数以第一次为准） */
-    public synchronized void offerSkillLoad(Skill skill, String args) {
-        for (AgentLoop.SkillLoad q : agentLoop.pendingSkillLoads) {
-            if (q.skill.name.equals(skill.name)) return;
+     *  去重按技能名——同名不同参数连调，第二次跳过（参数以第一次为准）。
+     *  队列是 AgentLoop 上的普通 ArrayList，取走的那一边（drainPendingSkillLoads）锁的是 agentLoop，这边必须锁同一把——
+     *  以前锁的是本对象，只因为唯一的调用方 AgentLoop.offerSkillLoad 自己先锁了 agentLoop 才没撞上（2026-12-10 审计 P2） */
+    public void offerSkillLoad(Skill skill, String args) {
+        synchronized (agentLoop) {
+            for (AgentLoop.SkillLoad q : agentLoop.pendingSkillLoads) {
+                if (q.skill.name.equals(skill.name)) return;
+            }
+            agentLoop.pendingSkillLoads.add(new AgentLoop.SkillLoad(skill, args));
         }
-        agentLoop.pendingSkillLoads.add(new AgentLoop.SkillLoad(skill, args));
     }
 
     /** 检查点注入：待加载技能以 <skill> 用户消息（pinned）入历史——同轮下一请求生效；

@@ -15,12 +15,16 @@ final class McpSse {
 
     private McpSse() { }
 
+    /** 单行上限（字节）：一条事件的 data 再大也到不了这个数。超过说明对端发坏了、或者在灌——readUtf8Line 会一直攒到
+     *  内存吃光（内网机只有 8GB），所以到了上限就按断流处理（2026-12-10 审计 P2）。测试可以调小 */
+    static volatile long maxLineBytes = 16L * 1024 * 1024;
+
     /** 逐事件读到底（流结束才返回）。读出错把 IOException 抛给调用方 */
     static void read(BufferedSource source, Sink sink) throws IOException {
         StringBuilder data = new StringBuilder();
         String type = "";
         String line;
-        while ((line = source.readUtf8Line()) != null) {
+        while ((line = readBoundedLine(source)) != null) {
             if (line.isEmpty()) {                       // 空行：事件结束
                 if (data.length() > 0) sink.event(type, data.toString());
                 data.setLength(0);
@@ -40,6 +44,14 @@ final class McpSse {
             }
         }
         if (data.length() > 0) sink.event(type, data.toString());   // 流在事件中途断了：手上这条还是要交出去
+    }
+
+    /** 读一行；一行攒到上限还没见换行就抛 IOException。先在上限之内找换行，找的时候最多多读一段（8KB），不会先把整行读进来 */
+    private static String readBoundedLine(BufferedSource source) throws IOException {
+        long newline = source.indexOf((byte) '\n', 0, maxLineBytes);
+        if (newline < 0 && source.getBuffer().size() >= maxLineBytes)
+            throw new IOException("SSE 单行超过 " + maxLineBytes + " 字节，按断流处理");
+        return source.readUtf8Line();
     }
 
     /** 响应体是不是事件流 */
