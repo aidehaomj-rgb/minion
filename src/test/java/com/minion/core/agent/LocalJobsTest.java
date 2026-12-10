@@ -541,6 +541,54 @@ public class LocalJobsTest {
         assertNull("普通的项目内子目录照旧可以", jobs.problemWith(null, form));
     }
 
+    /**
+     * 2026-12-10 复核：项目里建一个联接点 reports → .minion，交付目录写的是 reports、文件实际落进 .minion。
+     * 以前只看写出来的那段路径，看不出来；现在按它实际通到哪儿查。联接点用 mklink /J 建，不要管理员权限
+     */
+    @Test public void aDeliveryDirectoryThatIsAJunctionIntoMinionOrGitIsRefused() throws Exception {
+        Assume.assumeTrue("目录联接点是 Windows 的东西", System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("win"));
+        Path root = project();
+        Files.createDirectories(root.resolve(".git/hooks"));
+        Path link = root.resolve("reports");
+        Process mklink = new ProcessBuilder("cmd", "/c", "mklink", "/J", link.toString(),
+                root.resolve(".git").toString()).redirectErrorStream(true).start();
+        try (java.io.InputStream out = mklink.getInputStream()) { while (out.read() != -1) { } }   // 读干净它的输出
+        mklink.waitFor();
+        try {
+            Assume.assumeTrue("这台机器上建不了目录联接点", Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+            LocalJobs jobs = ledger(root);
+            LocalJobs.Job form = cron("0 18 * * *");
+            form.grants = new ArrayList<String>(Collections.singletonList(DELIVER));
+            form.deliverDir = "reports";
+            String problem = jobs.problemWith(null, form);
+            assertTrue("经联接点通到 .git 的交付目录要拒绝，实际: " + problem, problem != null && problem.contains("不能在 .minion / .git 里面"));
+            Files.createDirectories(root.resolve("out"));
+            form.deliverDir = "out";
+            assertNull("普通的项目内子目录照旧可以", jobs.problemWith(null, form));
+        } finally {
+            Files.deleteIfExists(link);   // 只删联接点本身
+        }
+    }
+
+    /** 2026-12-10 复核：带授权的记录里有个字段被写成了 null（手改 / 损坏）——以前校验封条那段直接空指针，整个账本打不开，
+     *  报的还不是“记录损坏”。现在按记录损坏处理，文件不动 */
+    @Test public void aGrantedJobWithANullFieldIsReportedAsACorruptLedgerInsteadOfCrashing() throws Exception {
+        Path root = project();
+        LocalJobs.Job form = cron("0 8 * * *");
+        form.grants = new ArrayList<String>(Collections.singletonList(DATABASE));
+        ledger(root).saveJob(null, form, "model-a", true);
+        byte[] original = Files.readAllBytes(ledgerFile(root));
+        for (String field : new String[] {"title", "cron", "watchDir", "deliverDir"}) {
+            tamper(root, 0, field, "null");
+            String before = read(ledgerFile(root));
+            try { ledger(root); fail(field + " 被写成 null 的带授权记录不该加载得起来"); }
+            catch (IOException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("计划任务记录损坏")); }
+            assertEquals("账本文件一个字没动", before, read(ledgerFile(root)));
+            Files.write(ledgerFile(root), original);                      // 改回原样
+        }
+        assertEquals("改回去之后照常加载，授权还在", Collections.singletonList(DATABASE), ledger(root).snapshot().get(0).grants);
+    }
+
     @Test public void relativeDeliveryAndWatchDirectoriesAreTakenFromTheProjectRootNotTheCurrentDirectory() throws Exception {
         Path root = project();
         Files.createDirectories(root.resolve("deliver"));

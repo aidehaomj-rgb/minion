@@ -60,9 +60,13 @@ public final class LocalJobs {
                 throw new IllegalArgumentException("任务字段缺失或非法");
         } catch(RuntimeException e) {throw new IOException("计划任务记录损坏；原文件未改动，请在工作台检查 jobs.json",e);}
         boolean changed=false;
-        for(Job j:jobs){
-            if("dispatched".equals(j.status)){j.enabled=false;j.status="paused: 上次执行状态未知，请人工检查";changed=true;}
-            if(j.grants!=null&&!j.grants.isEmpty()&&revokeIfUnsealed(j))changed=true;
+        try {
+            for(Job j:jobs){
+                if("dispatched".equals(j.status)){j.enabled=false;j.status="paused: 上次执行状态未知，请人工检查";changed=true;}
+                if(j.grants!=null&&!j.grants.isEmpty()&&revokeIfUnsealed(j))changed=true;
+            }
+        } catch(RuntimeException broken) {   // 这一段在“解析”的 try 之外：别的毛病也按记录损坏报，不让它变成一句空指针往外冒
+            throw new IOException("计划任务记录损坏；原文件未改动，请在工作台检查 jobs.json",broken);
         }
         if(changed)save();
     }
@@ -83,7 +87,7 @@ public final class LocalJobs {
         StringBuilder text=new StringBuilder("minion-automation-grant-v1;");
         for(String value:new String[]{sessionId,j.id,j.title,j.prompt,j.kind,j.cron,String.valueOf(j.intervalMinutes),
                 j.watchDir,String.valueOf(j.watchDepth),String.join(",",j.grants),j.deliverDir,String.join(",",j.allowedTools)})
-            text.append(value.length()).append(':').append(value);
+            text.append(String.valueOf(value).length()).append(':').append(value);   // 字段都验过非 null；这里再兜一层，出不来空指针
         return text.toString();
     }
     private void guard()throws IOException {if(!PathsGuard.inside(workspace.workDir(),path))throw new IOException("计划任务记录越界");}
@@ -92,6 +96,10 @@ public final class LocalJobs {
     static String fieldProblem(Job j){
         if(!Arrays.asList("timer","file","cron").contains(j.kind)||j.intervalMinutes<1||!validTools(j.allowedTools)
                 ||j.prompt==null||j.prompt.trim().isEmpty()||j.prompt.length()>12000)return "检查任务名称、提示词、触发条件和只读工具";
+        // 带授权的记录：进封条的其余字段也不能是 null（文件被手改过时 Gson 把显式的 null 原样放进来，校验封条要数它们的长度）。
+        // 没有授权的记录照旧不苛求（2026-12-10 复核：以前这种记录加载时空指针，整个账本打不开）
+        if(j.grants!=null&&!j.grants.isEmpty()&&(j.title==null||j.cron==null||j.watchDir==null||j.deliverDir==null))
+            return "检查任务名称、提示词、触发条件和只读工具";
         if("file".equals(j.kind)&&(j.watchDir==null||j.watchDir.trim().isEmpty()))return "请输入监听目录";
         if("file".equals(j.kind)&&(j.watchDepth<1||j.watchDepth>MAX_WATCH_DEPTH))return "监听深度要在 1-"+MAX_WATCH_DEPTH+" 之间";
         if("cron".equals(j.kind)){
@@ -275,7 +283,9 @@ public final class LocalJobs {
         Path dir=PathsGuard.resolve(root.toString(),raw).toAbsolutePath().normalize();
         if(!(PathsGuard.inside(root.toString(),dir)||PathsGuard.insideExtra(workspace,dir))||!Files.isDirectory(dir))throw new IOException("交付目录必须存在且在项目之内");
         if(Files.isSameFile(dir,root))throw new IOException("交付目录不能是项目根目录，请指定项目里的一个子目录（如 reports）");
-        if(AutomationGrants.crossesSensitiveDir(root,dir))throw new IOException("交付目录不能在 .minion / .git 里面，请指定别的项目内目录");
+        // 按它实际通到哪儿查，不按写出来的路径查（2026-12-10 复核）：以前只看路径段，项目里建一个联接点
+        // reports → .minion，交付目录写的是 reports、文件实际落进 .minion / .git
+        if(AutomationGrants.crossesSensitiveDir(root.toRealPath(),dir.toRealPath()))throw new IOException("交付目录不能在 .minion / .git 里面，请指定别的项目内目录");
         return dir;
     }
 }
