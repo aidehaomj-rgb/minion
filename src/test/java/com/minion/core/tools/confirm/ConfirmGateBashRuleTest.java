@@ -55,15 +55,14 @@ public class ConfirmGateBashRuleTest {
 
     /** 规则写在项目 settings.json 里 */
     private ConfirmGate gate(ConfirmUi ui, String[] allow, String[] deny) throws Exception {
+        return gate(ui, allow, deny, new String[0]);
+    }
+
+    private ConfirmGate gate(ConfirmUi ui, String[] allow, String[] deny, String[] ask) throws Exception {
         JsonObject permissions = new JsonObject();
-        JsonArray allowed = new JsonArray();
-        for (String rule : allow) allowed.add(rule);
-        permissions.add("allow", allowed);
-        if (deny.length > 0) {
-            JsonArray denied = new JsonArray();
-            for (String rule : deny) denied.add(rule);
-            permissions.add("deny", denied);
-        }
+        permissions.add("allow", rules(allow));
+        if (deny.length > 0) permissions.add("deny", rules(deny));
+        if (ask.length > 0) permissions.add("ask", rules(ask));
         JsonObject settings = new JsonObject();
         settings.add("permissions", permissions);
         Path file = tmp.getRoot().toPath().resolve("settings.json");
@@ -75,6 +74,12 @@ public class ConfirmGateBashRuleTest {
 
     private ConfirmGate gate(ConfirmUi ui, String... allow) throws Exception {
         return gate(ui, allow, new String[0]);
+    }
+
+    private static JsonArray rules(String[] list) {
+        JsonArray array = new JsonArray();
+        for (String rule : list) array.add(rule);
+        return array;
     }
 
     // ==================== 默认引擎（v2）：放行规则按真正要执行的命令认 ====================
@@ -188,6 +193,41 @@ public class ConfirmGateBashRuleTest {
         assertTrue("白名单里的 mvn 照常放行 mvn", g.check(bash, command("mvn clean package")));
         assertTrue("规则 mvn 也放行被 env 包住的 mvn", g.check(bash, command("env X=1 mvn clean")));
         assertEquals(1, ui.asked.size());
+    }
+
+    // ==================== dontAsk（headless --permission-mode dontAsk：问 = 拒）====================
+
+    /** dontAsk 把第 13 步的默认询问收紧成 DENY@13。那不是哪条规则要拒，以前却在解包放行之前就返回了：
+     *  配了 Bash(mvn:*)，env X=1 mvn test 在 dontAsk 下照样被拒，同一条命令在交互模式下是放行的 */
+    @Test
+    public void dontAskStillLetsAllowRulesCoverWrappedCommands() throws Exception {
+        FakeConfirmUi ui = new RejectingUi();
+        ConfirmGate g = gate(ui, "Bash(mvn:*)");
+        assertTrue(g.setSessionPermissionMode("dontAsk"));
+        for (String covered : new String[]{"env X=1 mvn test", "timeout 60 mvn test", "nice -n 10 mvn test",
+                "FOO=1 mvn test", "mvn test"})
+            assertTrue(covered, g.check(bash, command(covered)));
+        // 没有规则说了算的照旧拒（默认询问在 dontAsk 下就是拒）
+        for (String refused : new String[]{"env X=1 git push", "git push", "env X=1 mvn test > out.txt",
+                "env -S \"mvn test\"", "mvn test $(calc)"})
+            assertFalse(refused, g.check(bash, command(refused)));
+        assertTrue("dontAsk 下不问用户", ui.asked.isEmpty());
+    }
+
+    /** dontAsk 下拒绝规则、询问规则照样先于解包放行：原命令全文的、去掉包装之后的那条都算 */
+    @Test
+    public void dontAskStillHonoursDenyAndAskRulesOnBothForms() throws Exception {
+        FakeConfirmUi ui = new RejectingUi();
+        ConfirmGate g = gate(ui, new String[]{"Bash(mvn:*)", "Bash(git:*)"},
+                new String[]{"Bash(rm:*)", "Bash(env X=1 git:*)"}, new String[]{"Bash(mvn deploy:*)"});
+        assertTrue(g.setSessionPermissionMode("dontAsk"));
+        assertTrue("放行规则没被拒绝规则碰到的照常", g.check(bash, command("env X=1 mvn test")));
+        assertTrue(g.check(bash, command("env Y=2 git status")));
+        assertFalse("被 env 包住的 rm 按真正要执行的命令判", g.check(bash, command("env X=1 rm -rf x")));
+        assertFalse("按原命令全文写的拒绝规则连放行规则都盖住", g.check(bash, command("env X=1 git status")));
+        assertFalse("询问规则在 dontAsk 下就是拒", g.check(bash, command("mvn deploy")));
+        assertFalse("去掉包装之后的那条撞上询问规则也是拒", g.check(bash, command("env X=1 mvn deploy")));
+        assertTrue(ui.asked.isEmpty());
     }
 
     // ==================== 后台子 Agent（非交互：问 = 拒）====================

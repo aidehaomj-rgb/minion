@@ -415,6 +415,9 @@ public class ConfirmGate {
      *
      * <p>两种写法哪一种「明确要问」（第 4～8 步：ask 规则、敏感路径、工具自检）就问；第 13 步的默认询问不算——
      * 原命令全文没有命中放行规则、去掉包装之后的那条命中了，正是 {@code env X=1 mvn clean} 配规则 {@code Bash(mvn:*)} 的正常情形。
+     * dontAsk 模式下默认询问被收紧成 DENY@13，同样不算拒绝（2026-12-10 终审）：否则带包装的命令在 dontAsk 下
+     * 进不到解包放行那一步，配了 {@code Bash(mvn:*)}，{@code env X=1 mvn test} 照样被拒。第 13 步只可能是默认询问，
+     * 真正的拒绝规则都带自己的步骤号。
      */
     private PermissionEngine.Verdict evaluateBash(PermissionEngine engine, String toolName, String command,
                                                   RuleStore rules, PermissionContext ctx) {
@@ -426,7 +429,7 @@ public class ConfirmGate {
         }
         if (target.equals(command.trim())) return raw;
         PermissionEngine.Verdict unwrapped = engine.evaluate(toolName, target, rules, ctx);
-        if (raw.denied()) return raw;
+        if (raw.denied() && raw.step != 13) return raw;
         if (unwrapped.denied()) return unwrapped;
         if (explicitAsk(raw)) return raw;
         if (explicitAsk(unwrapped)) return unwrapped;
