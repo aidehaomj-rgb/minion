@@ -35,6 +35,8 @@ public final class StatusLineRunner {
                     System.getProperty("os.name", "").toLowerCase().contains("win")
                             ? new String[]{"cmd.exe", "/c", command}
                             : new String[]{"sh", "-c", command});
+            // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给状态栏命令（2026-12-10 复核）
+            com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
             p = pb.start();
             p.getOutputStream().write(payload.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             p.getOutputStream().close();

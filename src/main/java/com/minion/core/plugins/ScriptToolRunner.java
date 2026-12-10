@@ -147,6 +147,8 @@ public final class ScriptToolRunner {
                 pb = new ProcessBuilder(comspec(), "/d", "/c", wrapper.toString());
             }
         }
+        // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给脚本工具起的进程（2026-12-10 复核）
+        com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
         return new Launch(pb, wrapper);
     }
 

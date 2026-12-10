@@ -109,7 +109,10 @@ public final class SessionHooks {
     }
     private void execute(Hook h,JsonObject input,JsonObject receipt,Approved expected,long epoch) throws IOException,InterruptedException {
         if(cancellationEpoch.get()!=epoch)throw new IOException("Hook运行已取消");
-        Process process=new ProcessBuilder(h.command).directory(root.toFile()).redirectErrorStream(true).start();
+        ProcessBuilder builder=new ProcessBuilder(h.command).directory(root.toFile()).redirectErrorStream(true);
+        // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给 Hook 起的进程（2026-12-10 复核）
+        com.minion.core.config.ConfigOverrides.hideFromChildren(builder);
+        Process process=builder.start();
         active.add(process);
         final ByteArrayOutputStream output=new ByteArrayOutputStream();
         ExecutorService io=Executors.newFixedThreadPool(2,r->{Thread t=new Thread(r,"minion-hook-io");t.setDaemon(true);return t;});

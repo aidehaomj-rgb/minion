@@ -79,6 +79,8 @@ public final class ValidationRunner {
                     builder.environment().put("npm_config_audit", "false");
                     builder.environment().put("npm_config_fund", "false");
                     configurePythonPath(builder, plan.command.get(0));
+                    // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给构建 / 测试起的进程（测试代码读得到环境）（2026-12-10 复核）
+                    com.minion.core.config.ConfigOverrides.hideFromChildren(builder);
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedException("验证启动前已取消");
                     process = builder.start();
                     report.addProperty("processStarted", true);

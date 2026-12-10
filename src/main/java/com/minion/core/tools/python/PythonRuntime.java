@@ -171,6 +171,8 @@ public final class PythonRuntime {
         pb.environment().put("PYTHONIOENCODING", "utf-8");
         pb.environment().put("PYTHONUTF8", "1");
         noBytecode(pb);
+        // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给它起的进程（2026-12-10 复核）
+        com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
         configurePythonEnvironment(pb.environment(), command.isEmpty() ? null : Paths.get(command.get(0)));
         Process process = pb.start();
         final StringBuilder out = new StringBuilder();

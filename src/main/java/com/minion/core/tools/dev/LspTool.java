@@ -522,10 +522,12 @@ public final class LspTool implements Tool {
             if (existing != null) return existing;
             LanguageSession fresh = null;
             try {
-                Process p = new ProcessBuilder(cmd)
+                ProcessBuilder builder = new ProcessBuilder(cmd)
                         .directory(new java.io.File(workDir))
-                        .redirectErrorStream(false)
-                        .start();
+                        .redirectErrorStream(false);
+                // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给语言服务端（它跑的是项目里配的命令）（2026-12-10 复核）
+                com.minion.core.config.ConfigOverrides.hideFromChildren(builder);
+                Process p = builder.start();
                 // 和别的子进程一样尽早挂进 Job Object：Minion 被杀掉（或崩溃）时整棵 server 进程树跟着收，不留孤儿
                 boolean tracked = ProcessCleanup.track(p);
                 fresh = new LanguageSession(p, tracked);

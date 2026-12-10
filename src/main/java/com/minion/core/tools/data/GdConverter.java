@@ -51,7 +51,10 @@ final class GdConverter implements AutoCloseable {
             copyBounded(source,conversion.input);
             List<String> command=new ArrayList<>();command.add(executable.toRealPath().toString());
             for(String arg:template)command.add("{input}".equals(arg)?conversion.input.toString():"{output}".equals(arg)?conversion.output.toString():arg);
-            Process child=new ProcessBuilder(command).directory(conversion.stage.toFile()).redirectErrorStream(true).start();
+            // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给转换程序（2026-12-10 复核）
+            ProcessBuilder builder=new ProcessBuilder(command).directory(conversion.stage.toFile()).redirectErrorStream(true);
+            com.minion.core.config.ConfigOverrides.hideFromChildren(builder);
+            Process child=builder.start();
             Thread drain=new Thread(()->{
                 try(InputStream stream=child.getInputStream()){byte[] b=new byte[8192];while(stream.read(b)!=-1){}}
                 catch(IOException ignored){ }

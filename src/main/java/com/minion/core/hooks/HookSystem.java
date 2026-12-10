@@ -376,6 +376,8 @@ public final class HookSystem {
             pb.directory(workingDir.toFile());
             // 插件 hook 在插件目录里跑 Python：不写字节码缓存（2026-12-09 审计 P0-2，见 PythonRuntime.NO_BYTECODE_ENV）
             com.minion.core.tools.python.PythonRuntime.noBytecode(pb);
+            // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给 Hook 起的进程（2026-12-10 复核）
+            com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
             p = pb.start();
             final Process process = p;
             // W6：hook 进程挂进 Job——它带出来的子孙进程一并收入，超时 / 中断时整棵树回收，正常退出后也不留后台进程

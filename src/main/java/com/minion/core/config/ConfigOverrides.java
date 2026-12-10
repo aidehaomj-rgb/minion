@@ -48,6 +48,19 @@ public final class ConfigOverrides {
      */
     public static final String ENV_NAME = "MINION_CONFIG";
 
+    /**
+     * 给会跑模型 / 项目能影响的程序的子进程用的环境里去掉 {@link #ENV_NAME}（2026-12-10 复核）。
+     * 评测子进程启动时读了它之后，这个变量还在自己的环境里：它拉起的 Bash / Python / 脚本工具 / Hook / MCP / 构建
+     * 这些孙进程一律继承，用例里一句 {@code echo %MINION_CONFIG%}（评测跑在 bypassPermissions 下，没人确认）
+     * 就把明文的 model.key 读走了。JVM 没法改自己的环境，所以每起一个这样的子进程都摘一次；
+     * 平时（不是评测子进程）环境里没有这个变量，这一下什么也不变
+     */
+    public static void hideFromChildren(ProcessBuilder builder) {
+        if (builder == null) return;
+        // Windows 的变量名不分大小写，而这里的环境表按大小写查（本机 Zulu 8 实测）：换个写法留下的也要摘掉
+        builder.environment().keySet().removeIf(name -> name.equalsIgnoreCase(ENV_NAME));
+    }
+
     /** 环境变量里的覆盖项：一行一条 key=value，空行跳过；写法不对直接报错，与命令行同一个口径。没设 = 空表 */
     public static List<String> fromEnv(Map<String, String> env) {
         ArrayList<String> out = new ArrayList<String>();

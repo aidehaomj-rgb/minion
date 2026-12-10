@@ -40,7 +40,9 @@ final class LocalOcr {
         final int limit=cap;
         Process process=null;
         try {
-            process=new ProcessBuilder(command).start();final Process p=process;
+            // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给 OCR 程序（2026-12-10 复核）
+            ProcessBuilder builder=new ProcessBuilder(command);com.minion.core.config.ConfigOverrides.hideFromChildren(builder);
+            process=builder.start();final Process p=process;
             final StringBuilder out=new StringBuilder(),err=new StringBuilder();
             final boolean[] truncated={false};
             Thread a=drain(p.getInputStream(),out,truncated,limit),b=drain(p.getErrorStream(),err,truncated,limit);

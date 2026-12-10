@@ -26,6 +26,8 @@ public final class GitCommand {
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.environment().put("GIT_OPTIONAL_LOCKS", "0");
         pb.environment().put("GIT_PAGER", "cat");
+        // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给 git——仓库配置里的钩子 / 过滤程序读得到环境（2026-12-10 复核）
+        com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
         final Process process = pb.start();
         final ByteArrayOutputStream output = new ByteArrayOutputStream();
         final ByteArrayOutputStream errors = new ByteArrayOutputStream();
