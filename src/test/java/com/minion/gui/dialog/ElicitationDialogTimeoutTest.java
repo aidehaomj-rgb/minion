@@ -119,6 +119,51 @@ public class ElicitationDialogTimeoutTest {
         }
     }
 
+    /** 等待方被中断（断连 / 关停）：窗口同样跟着关，中断标记留给调用方。以前只有超时才关窗，这条路模态窗一直挡着输入 */
+    @Test public void anInterruptedCallerTakesItsWindowWithIt() throws Exception {
+        final AtomicReference<FakeStage> shown = new AtomicReference<FakeStage>();
+        ElicitationDialog.WINDOW = () -> {
+            FakeStage stage = new FakeStage();
+            shown.set(stage);
+            return stage;
+        };
+        final AtomicReference<McpElicitation.Response> answer = new AtomicReference<McpElicitation.Response>();
+        final AtomicReference<Boolean> interruptLeft = new AtomicReference<Boolean>();
+        Thread caller = new Thread(() -> {
+            try {
+                answer.set(ElicitationDialog.await(request(), 60_000));
+            } catch (Exception unexpected) {
+                throw new RuntimeException(unexpected);
+            } finally {
+                interruptLeft.set(Thread.currentThread().isInterrupted());
+            }
+        }, "elicitation-test-caller-interrupted");
+        caller.start();
+        try {
+            long deadline = System.currentTimeMillis() + 15_000;
+            while (shown.get() == null || !shown.get().waiting) {
+                if (System.currentTimeMillis() > deadline) fail("表单没有在 15 秒内弹出来");
+                Thread.sleep(20);
+            }
+            caller.interrupt();
+            caller.join(15_000);
+            assertFalse("等待方被中断后必须回来", caller.isAlive());
+            assertEquals("中断 = cancel", "cancel", answer.get().action);
+            assertTrue("中断标记要还给调用方", interruptLeft.get());
+            fx(() -> {
+                FakeStage stage = shown.get();
+                assertFalse("等待方都走了，窗口还开着（showAndWait 没有返回）", stage.waiting);
+                assertTrue("被中断的时候要把窗口关掉", stage.closed);
+                return null;
+            });
+        } finally {
+            fx(() -> {
+                if (shown.get() != null) shown.get().close();   // 旧实现留着的窗口在这里收掉，不然界面线程一直卡在嵌套循环里
+                return null;
+            });
+        }
+    }
+
     /** 等待方超时的时候“弹表单”还没排到界面线程上：那就不再弹了 */
     @Test public void aWindowThatHasNotOpenedYetIsNeverOpened() throws Exception {
         final AtomicReference<FakeStage> created = new AtomicReference<FakeStage>();

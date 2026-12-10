@@ -86,12 +86,14 @@ public final class McpStreamableHttpTransport extends McpHttpTransport {
         Long id = idOf(body);
         if (id != null) saveRequest(id, future);
         // 结果就在这个 POST 的响应里：不套 30 秒，按调用方的超时加余量等；只是它等过头时只判它失败
-        postRequest(post, id, new PostResponse());
+        postRequest(post, id, new PostResponse(id));
         return future;
     }
 
     /** 一个 POST 的响应：不成功抛出去（在途请求随之判失败）；事件流放到后台线程读到底 */
     private final class PostResponse implements ResponseHandler {
+        private final Long requestId;   // 这条事件流是给哪个请求送结果的：流断了要当场判它失败，不能挂着白等
+        PostResponse(Long requestId) { this.requestId = requestId; }
         @Override public boolean handle(Response response) throws IOException {
             rejectUnlessSuccessful(response);
             String session = response.header(SESSION_HEADER);
@@ -103,7 +105,7 @@ public final class McpStreamableHttpTransport extends McpHttpTransport {
             }
             readStream(response, "minion-mcp-stream", new McpSse.Sink() {
                 @Override public void event(String type, String data) { dispatch(data); }
-            }, false);
+            }, false, requestId);
             return true;
         }
     }

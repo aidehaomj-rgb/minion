@@ -56,6 +56,8 @@ public abstract class McpHttpTransport extends McpTransport implements McpOwnTra
     private final Set<Thread> readers = ConcurrentHashMap.newKeySet();
     /** 正在处理响应的那条线程手上那个 Call：处理器在回调里开事件流时据此登记 */
     private final ThreadLocal<Call> handling = new ThreadLocal<Call>();
+    /** 测试用：查过「关了没」之后、登记进在途集合之前插一段（复现 close() 正好插在中间的竞态） */
+    static volatile Runnable beforeRegistering;
     /** 在途请求（start 时传进来的那张表）：单个请求等过头时只判它失败 */
     private volatile Map<Long, CompletableFuture<JsonNode>> pending;
     private volatile Consumer<String> onDisconnect;
@@ -148,6 +150,8 @@ public abstract class McpHttpTransport extends McpTransport implements McpOwnTra
     /** @param requestId 这个请求的 id（通知、答复为 null）：等过头时只判它失败 */
     private void send(OkHttpClient withTimeout, Request request, final Long requestId, final ResponseHandler handler) {
         if (closed.get()) return;
+        Runnable paused = beforeRegistering;
+        if (paused != null) paused.run();
         Call call = withTimeout.newCall(request);
         calls.add(call);
         call.enqueue(new Callback() {
@@ -183,6 +187,9 @@ public abstract class McpHttpTransport extends McpTransport implements McpOwnTra
                 else disconnected("HTTP 请求失败: " + describe(e));
             }
         });
+        // close() 正好插在「查过 closed」和「登记」之间时，这里登记的调用躲过了它的取消（GET 事件流没有整次调用的超时）：
+        // 补一次。响应到了之后本来也会关，这一下是为了连接建立慢、响应头迟迟不来的那种不留到天亮（2026-12-10 复核）
+        if (closed.get()) call.cancel();
     }
 
     private McpRequestTimeout requestTooSlow() {
@@ -198,6 +205,12 @@ public abstract class McpHttpTransport extends McpTransport implements McpOwnTra
         Map<Long, CompletableFuture<JsonNode>> map = pending;
         CompletableFuture<JsonNode> waiting = map == null ? null : map.remove(requestId);
         if (waiting != null) waiting.completeExceptionally(reason);
+    }
+
+    /** 这个请求还在等结果（结果到了就从在途表里拿掉了） */
+    private boolean stillWaiting(Long requestId) {
+        Map<Long, CompletableFuture<JsonNode>> map = pending;
+        return map != null && map.containsKey(requestId);
     }
 
     /**
@@ -252,20 +265,41 @@ public abstract class McpHttpTransport extends McpTransport implements McpOwnTra
      */
     protected void readStream(final Response response, final String name, final McpSse.Sink sink,
                               final boolean disconnectWhenEnded) {
+        readStream(response, name, sink, disconnectWhenEnded, null);
+    }
+
+    /**
+     * 同上；requestId = 这条流是给哪个请求送结果的（Streamable 的 POST 返回事件流时）。
+     * 流结束了结果还没到——服务端中途断开、或者这个 POST 等过了头——现在就判这个请求失败，不用等调用方自己的超时
+     * （以前不带 requestId：断流之后请求一直挂着，白等到 120 秒才由调用方拆连接；2026-12-10 复核）
+     */
+    protected void readStream(final Response response, final String name, final McpSse.Sink sink,
+                              final boolean disconnectWhenEnded, final Long requestId) {
         final Call owner = handling.get();   // 处理器是在 onResponse 里调进来的：登记这条流对应的 Call，close() 才找得到它
         if (owner != null) streams.put(response, owner);
         Thread reader = new Thread(new Runnable() {
             @Override public void run() {
                 readers.add(Thread.currentThread());
+                boolean ended = false;
+                String problem = null;
                 try (Response owned = response) {
                     McpSse.read(owned.body().source(), sink);
+                    ended = true;
                     if (disconnectWhenEnded) disconnected("SSE 事件流被服务端关闭");
                 } catch (IOException broken) {
-                    if (disconnectWhenEnded) disconnected("SSE 事件流断开: " + broken.getMessage());
+                    problem = broken.getMessage();
+                    if (disconnectWhenEnded) disconnected("SSE 事件流断开: " + problem);
                 } finally {
                     readers.remove(Thread.currentThread());
                     streams.remove(response);
                     if (owner != null) calls.remove(owner);
+                    // 这条流是给某个请求送结果的，流没了结果还没到：这个请求当场判失败。
+                    // 等过了头 = 只判它一个（连接没断）；服务端把流关了 / 流断了 = 这条 POST 没得到正常响应，按断连处理
+                    if (requestId != null && !closed.get() && stillWaiting(requestId)) {
+                        if (owner != null && timedOut(owner, requestId)) failRequest(requestId, requestTooSlow());
+                        else disconnected(ended ? "POST 的事件流在结果到达之前就结束了"
+                                : "POST 的事件流在结果到达之前就断开了" + (problem == null ? "" : ": " + problem));
+                    }
                     streamEnded(disconnectWhenEnded);
                 }
             }

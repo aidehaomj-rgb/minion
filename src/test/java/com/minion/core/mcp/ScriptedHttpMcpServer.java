@@ -66,8 +66,15 @@ class ScriptedHttpMcpServer {
     final List<Recorded> requests = new CopyOnWriteArrayList<Recorded>();
     volatile String version = "2025-06-18";
     volatile Set<String> rejectVersions = Collections.emptySet();
-    /** tools/call 的响应形态：json（整段 JSON）或 sse（一段 SSE，夹在 POST 的响应里） */
+    /**
+     * tools/call 的响应形态：json（整段 JSON）、sse（一段 SSE，夹在 POST 的响应里）、
+     * sse-no-result（一段 SSE，只有一行心跳，流就结束了：结果没来）、
+     * sse-hang（先发一行心跳就把流挂住 5 秒：结果永远不来，等客户端自己的超时来掐）
+     */
     volatile String callReply = "json";
+    /** GET 推送流收下连接之后一直不回头（网关把连接挂住了）：用例收尾时放掉 */
+    volatile boolean hangStream;
+    private final CompletableFuture<Void> hangGate = new CompletableFuture<Void>();
     /** endpoint 事件给出的消息端点（老版 SSE）：缺省是同源的相对地址；用例可以换成别处的地址 */
     volatile String endpoint = "/messages?sessionId=s1";
     private volatile boolean pushed;
@@ -151,9 +158,15 @@ class ScriptedHttpMcpServer {
             }
             // 会话标识只在握手响应里给（标准做法：之后的请求自己带上）
             boolean initialize = r.body.contains("\"initialize\"");
-            if ("sse".equals(callReply) && r.body.contains("\"tools/call\""))
+            boolean call = r.body.contains("\"tools/call\"");
+            if (call && "sse".equals(callReply))
                 send(ex, 200, "text/event-stream", "event: message\r\ndata: " + reply + "\r\n\r\n", false);
-            else
+            else if (call && "sse-no-result".equals(callReply))
+                send(ex, 200, "text/event-stream", ": working\n\n", false);
+            else if (call && "sse-hang".equals(callReply)) {
+                holdStreamOpen(ex);
+                return;
+            } else
                 send(ex, 200, "application/json", reply, initialize);
         } finally {
             if (!"GET".equals(r.method)) ex.close();
@@ -161,6 +174,11 @@ class ScriptedHttpMcpServer {
     }
 
     private void openStream(HttpExchange ex) throws IOException {
+        if (hangStream) {
+            try { hangGate.get(30, TimeUnit.SECONDS); }   // 连接收下了，一个字都不回
+            catch (Exception leaving) { /* 用例收尾 / 超时 */ }
+            return;
+        }
         boolean eventStream = rAcceptsStream(ex);
         if (!eventStream) {
             ex.sendResponseHeaders(405, -1);
@@ -174,6 +192,16 @@ class ScriptedHttpMcpServer {
         opened(os);
         os.write(": connected\n\n".getBytes(StandardCharsets.UTF_8));
         os.flush();   // 流一直开着，不关
+    }
+
+    /** 回一段事件流，只发一行心跳就挂住：结果不来 */
+    private static void holdStreamOpen(HttpExchange ex) throws IOException {
+        ex.getResponseHeaders().set("Content-Type", "text/event-stream");
+        ex.sendResponseHeaders(200, 0);
+        OutputStream os = ex.getResponseBody();
+        os.write(": working\n\n".getBytes(StandardCharsets.UTF_8));
+        os.flush();
+        try { Thread.sleep(5_000); } catch (InterruptedException leaving) { Thread.currentThread().interrupt(); }
     }
 
     private static boolean rAcceptsStream(HttpExchange ex) {
@@ -304,6 +332,7 @@ class ScriptedHttpMcpServer {
     }
 
     void stop() {
+        hangGate.complete(null);
         try {
             breakStream();
         } catch (IOException ignored) { }

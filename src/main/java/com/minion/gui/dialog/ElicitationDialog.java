@@ -155,7 +155,7 @@ public final class ElicitationDialog {
      * 给后台线程用的入口（2026-12-07 W10）：回到界面线程弹表单并等用户。
      * 超时 / 被中断 / 界面线程没起来（单测、无界面）= cancel，不阻塞——MCP 的传输读线程调它。
      * 超时的时候把窗口关掉（2026-12-09 审计 P1 #19）：以前只是这边不等了，模态窗还留在界面上挡着输入，
-     * 而服务器那头早已按 cancel 收场
+     * 而服务器那头早已按 cancel 收场。被中断的时候同样关（2026-12-10 复核）
      *
      * @param timeoutMs 最长等多久；服务器在等这个答案，不能一直挂着
      */
@@ -183,7 +183,9 @@ public final class ElicitationDialog {
         } catch (java.util.concurrent.TimeoutException | InterruptedException
                 | java.util.concurrent.ExecutionException noAnswer) {
             if (noAnswer instanceof InterruptedException) Thread.currentThread().interrupt();
-            if (noAnswer instanceof java.util.concurrent.TimeoutException) closeWhenItOpens(givenUp, window);
+            // 等待方不等了——超时、被中断（断连 / 关停）、界面线程没把表单建出来——窗口都不能留在界面上。
+            // 以前只有超时才关：被中断的那条路模态窗一直挡着输入，服务器那头却早已按 cancel 收场（2026-12-10 复核）
+            closeWhenItOpens(givenUp, window);
             return McpElicitation.Response.cancel();
         }
     }
