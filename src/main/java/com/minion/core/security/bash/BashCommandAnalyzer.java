@@ -699,7 +699,7 @@ public final class BashCommandAnalyzer {
      * s / y 命令跳过它的三段分隔内容（正则段认方括号）、a / i / c 命令跳过它的文本、b / t 的标签跳到分号。
      * 认不出的写法（跨行的 s 命令、没闭合的正则、不是 sed 命令的字母）不猜着往下跳，直接带告警：跳过去的那段里可能正藏着 e / w。
      * 终审补的（2026-12-10）：e / r / R / w / W 后面不用空格（'ecalc'、'w.bashrc'）；长选项认 GNU 的缩写（--ex、--fi）；
-     * 终审后自查又补的：地址后面的 I / M 标志、正则段里的方括号、认不出就带告警（规则都是随包 Git Bash 的 sed 4.9 实测）。
+     * 终审后自查又补的：地址后面的 I / M 标志、正则段里的方括号、认不出就带告警（规则都是开发机 Git Bash 的 sed 4.9 实测）。
      */
     static final class SedValidator {
         static final String FROM_FILE = "sed 程序来自文件（-f）：内容没经过检查，不能放行";
@@ -724,7 +724,7 @@ public final class BashCommandAnalyzer {
                 if (t.length() > 1 && t.charAt(0) == '-') {
                     if (t.startsWith("--")) {
                         String name = optionName(t);                    // --expression=… → --expression
-                        // GNU 的长选项可以只写到不引起歧义为止：--ex '…'、--e=…、--fi=… 都认（随包 Git Bash 的 sed 4.9 实测）。
+                        // GNU 的长选项可以只写到不引起歧义为止：--ex '…'、--e=…、--fi=… 都认（开发机 Git Bash 的 sed 4.9 实测）。
                         // 以前只比全名，缩写形式的长选项被当成「不带脚本」跳过去
                         if (abbreviated(name, "--file")) return FROM_FILE;
                         if (abbreviated(name, "--expression")) {
@@ -854,7 +854,7 @@ public final class BashCommandAnalyzer {
         }
 
         /** 从 from 起找这一段的结束分隔符，返回它后面一位；到行尾还没找到就回到 from - 1（等于没有这一段）。
-         *  regex = 正则段（地址、s 的第一段、y 的第一段）：方括号里的分隔符不算结束。随包 Git Bash 的 sed 4.9 实测：
+         *  regex = 正则段（地址、s 的第一段、y 的第一段）：方括号里的分隔符不算结束。开发机 Git Bash 的 sed 4.9 实测：
          *  /a[/]b/、s,x[/]y,z,、y,z[/]z,abc, 都是一条完整命令；方括号里的规则同 sed——紧跟在 [ 或 [^ 后面的 ] 是普通字符，
          *  [: … :]、[. … .]、[= … =] 是字符类，中间那个 ] 不闭合；反斜杠在方括号里不转义。
          *  替换段（s 的第二段、y 的第二段）不是正则，方括号不认（s,a[,]b, 在 sed 里是报错的）。

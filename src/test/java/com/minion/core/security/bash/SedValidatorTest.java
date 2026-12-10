@@ -113,7 +113,7 @@ public class SedValidatorTest {
             assertClean(fine);
     }
 
-    /** 标志只有大写的 I 和 M（随包 Git Bash 的 sed 4.9 实测）：小写 i 是插入命令，/x/i 后面是文本，不当命令看 */
+    /** 标志只有大写的 I 和 M（开发机 Git Bash 的 sed 4.9 实测）：小写 i 是插入命令，/x/i 后面是文本，不当命令看 */
     @Test public void lowercaseIAfterARegexAddressIsTheInsertCommand() {
         for (String fine : new String[]{"sed -n '/foo/i e echo is just text' f", "sed -n '/foo/i some text' f",
                 "sed '/foo/ir out' f"})
@@ -135,7 +135,7 @@ public class SedValidatorTest {
             assertClean(fine);
     }
 
-    // ==================== 终审后自查又补的（规则是随包 Git Bash 的 sed 4.9 实测）====================
+    // ==================== 终审后自查又补的（规则是开发机 Git Bash 的 sed 4.9 实测）====================
 
     /** 正则段里的方括号：方括号里的分隔符不算结束。以前读到方括号里的分隔符正则就断了，
      *  /a[/]b/,/c/ e calc、s,a[/]b,X,e 后面的 e 被当成别的东西跳过去，零告警 */
@@ -158,7 +158,7 @@ public class SedValidatorTest {
 
     /** a / i / c 的文本：a\ 换行 的写法里文本在下一行起，行尾一个反斜杠接着是下一行，文本之后的行才是命令。
      *  endOfLine 把「反斜杠 + 换行」当续行一路跳到不带反斜杠的行尾，跳过的正好是 sed 的文本——核对时确认这段不用改，
-     *  这里的用例是它的回归测试（规则是随包 Git Bash 的 sed 4.9 实测） */
+     *  这里的用例是它的回归测试（规则是开发机 Git Bash 的 sed 4.9 实测） */
     @Test public void textOfAppendInsertChangeIsSkippedTheWaySedReadsIt() {
         for (String fine : new String[]{
                 "sed 'a\\\nL1\\\ne echo just text\n' f", "sed 'i\\\ne echo more text\n' f",
