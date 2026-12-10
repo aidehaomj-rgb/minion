@@ -82,8 +82,10 @@ public final class BashCommandAnalyzer {
         for (String sub : split.subCommands) {
             List<BashChecks.Finding> findings = BashChecks.runAll(sub);
             // env X=1 cmd / command cmd：包装后面真正要执行的那条照常过下面所有检查；包装形式本身不算只读（isReadOnlyArgs）。
-            // 按引号规则拆出来的参数，这里只用来还原包装；黑名单判断仍交给 DangerousCommands 的口径
-            ShellWords.Unwrapped unwrapped = ShellWords.unwrap(shellWords(sub));
+            // 按引号规则拆出来的参数，这里只用来还原包装；黑名单判断仍交给 DangerousCommands 的口径。
+            // 这里用宽松的还原（认带路径的包装 /usr/bin/env、C:\…\env.exe，也认裸赋值 FOO=1 cmd、nice / timeout / nohup / time）：
+            // 后台子 Agent 只拦「带告警的」命令，包装后面的子解释器、xargs、eval 以前被路径或赋值前缀挡住就看不到
+            ShellWords.Unwrapped unwrapped = ShellWords.unwrapLoose(shellWords(sub));
             List<String> target = unwrapped.target;
             String effective = unwrapped.wrapped ? String.join(" ", target) : sub;
             // DangerousCommands 黑名单逐段检查（BashTool 层保留整条首词检查；此处覆盖复合命令第二段）
@@ -106,6 +108,11 @@ public final class BashCommandAnalyzer {
             String awkProblem = word.equals("awk") ? AwkValidator.failure(target) : null;
             if (awkProblem != null)
                 findings.add(new BashChecks.Finding("awk-mutating", awkProblem));
+            // rg --pre calc x：和 find -exec 一样是让别的程序替它干活，带告警（交互路径要确认；后台子 Agent 只拦带告警的）。
+            // rg 的只读判定没有单独的验证器，就是靠这条告警让它不算只读（见 OutputOptionValidator.rgSpawnsProgram）
+            String rgProgram = word.equals("rg") ? OutputOptionValidator.rgSpawnsProgram(target) : null;
+            if (rgProgram != null)
+                findings.add(new BashChecks.Finding("external-effect", rgProgram));
             ExternalEffect.Finding external = ExternalEffect.finding(target);
             if (external != null)
                 findings.add(new BashChecks.Finding("external-effect", external.reason));
@@ -161,8 +168,10 @@ public final class BashCommandAnalyzer {
         if (unwrapped.wrapped) {
             // env、env X=1、env -i、command -v git 只打印信息；包装后面跟着要执行的命令就不算只读——
             // 那条命令自己是什么危险程度，由 analyze() 里对 target 的检查说话。以前没有这一段，
-            // env X=1 rm -rf x、command git push 都是只读命令
-            return !unwrapped.opaque && unwrapped.target.isEmpty();
+            // env X=1 rm -rf x、command git push 都是只读命令。
+            // 只读判定用的还原（unwrap）里包装是 env / command 两个；没有命令时也还得在只读白名单里才算
+            if (unwrapped.opaque || !unwrapped.target.isEmpty()) return false;
+            return isReadOnlyCommand(commandWord(args));
         }
         String word = commandWord(args);
         if (!isReadOnlyCommand(word)) return false;
@@ -285,13 +294,16 @@ public final class BashCommandAnalyzer {
             if (verbs == null || tokens.size() < 2) return null;
             String verb = tokens.get(1).toLowerCase(Locale.ROOT);
             if (word.equals("git")) {
-                // W14：先跳过全局选项再找子命令，git -C sub push 才不会被当成“-C 这个动词”漏过去
-                int at = GitDiffValidator.subcommandStart(tokens);
-                if (at >= tokens.size()) return null;
+                // W14：先跳过全局选项再找子命令，git -C sub push 才不会被当成“-C 这个动词”漏过去。
+                // 子命令前面还有能让 git 去读别处配置的全局选项时另带一条告警；联网类的子命令照旧按子命令报
+                String untrusted = GitDiffValidator.untrustedGlobal(tokens);
+                Finding global = untrusted == null ? null : new Finding("git " + untrusted);
+                int at = GitDiffValidator.verbStart(tokens);
+                if (at >= tokens.size()) return global;
                 verb = tokens.get(at).toLowerCase(Locale.ROOT);
                 // git remote / git remote -v 只是查看（-v 后面还跟了别的词就不是，与 GitDiffValidator 同口径）
-                if (verb.equals("remote") && GitDiffValidator.listsRemotes(tokens.subList(at + 1, tokens.size()))) return null;
-                return verbs.contains(verb) ? new Finding("git 联网子命令: " + verb) : null;
+                if (verb.equals("remote") && GitDiffValidator.listsRemotes(tokens.subList(at + 1, tokens.size()))) return global;
+                return verbs.contains(verb) ? new Finding("git 联网子命令: " + verb) : global;
             }
             if (word.startsWith("python") && verb.equals("-m")) {
                 // python -m pip install / python -m http.server 之类：模块名在下一个词
@@ -340,20 +352,64 @@ public final class BashCommandAnalyzer {
         /**
          * W14：子命令在第几个 token。以前直接取第 2 个 token，`git -C sub status`、`git --no-pager diff`、
          * `git --literal-pathspecs diff -- a.txt` 都因为“-C 不是只读子命令”被判成写操作，白白弹确认。
-         * 只跳过这几类：`-C <dir>`（可紧贴写成 -Cdir）、`--git-dir` / `--work-tree`（带值，可用 = 或空格）、
-         * 以及 {@link #GLOBAL_FLAGS}。其余全局选项一律不跳——`-c` 能注入配置（`git -c alias.status='!…' status`
-         * 会执行任意命令）、`--exec-path` 能改写程序查找路径、`-p` 会起分页器，后面跟着 status 也不能放行。
+         * 只跳过 `-C <dir>`（可紧贴写成 -Cdir）和 {@link #GLOBAL_FLAGS}。其余全局选项一律不跳：`-c` 能注入配置
+         * （`git -c alias.status='!…' status` 会执行任意命令）、`--exec-path` 能改写程序查找路径、`-p` 会起分页器；
+         * `--git-dir` / `--work-tree` 2026-12-10 起也不跳了——它们让 git 去读别的目录里的仓库配置，
+         * 那份配置里的 core.fsmonitor / diff.external 会让只读子命令去跑程序（见 {@link #untrustedGlobal}）。
          */
         static int subcommandStart(List<String> tokens) {
             int i = 1;
             while (i < tokens.size()) {
                 String t = tokens.get(i);
-                if (t.equals("-C") || t.equals("--git-dir") || t.equals("--work-tree")) { i += 2; continue; }
-                if (t.startsWith("-C") || t.startsWith("--git-dir=") || t.startsWith("--work-tree=")) { i++; continue; }
+                if (t.equals("-C")) { i += 2; continue; }
+                if (t.startsWith("-C")) { i++; continue; }
                 if (GLOBAL_FLAGS.contains(t)) { i++; continue; }
                 return i;
             }
             return i;
+        }
+
+        /** 值放在下一个词里的全局选项（也可以用 = 连接、或紧贴着写） */
+        private static boolean globalWithValue(String t) {
+            return t.equals("-C") || t.equals("-c") || t.equals("--git-dir") || t.equals("--work-tree")
+                    || t.equals("--namespace") || t.equals("--super-prefix") || t.equals("--config-env")
+                    || t.equals("--exec-path") || t.equals("--list-cmds");
+        }
+
+        /** 找真正要执行的子命令（给告警用）：全局选项都跳过，带值的连值一起跳。只读判定不用这一份（见 {@link #subcommandStart}） */
+        static int verbStart(List<String> tokens) {
+            int i = 1;
+            while (i < tokens.size()) {
+                String t = tokens.get(i);
+                if (globalWithValue(t)) i += 2;
+                else if (t.startsWith("-")) i++;
+                else break;
+            }
+            return Math.min(i, tokens.size());
+        }
+
+        /** 子命令前面的全局选项里，会让 git 读别处的配置、或者去跑别的程序的。没有就返回 null。
+         *
+         * <p>仓库自己的配置能让 git 跑程序：core.fsmonitor（status / diff / commit 都会调）、diff.external 与
+         * textconv / clean / smudge 过滤器、alias 的 ! 命令、core.pager。所以“用哪个仓库、带哪些配置”不能由命令行随手指定：
+         * 本作 WriteTool 新建非 .git 目录里的文件是零确认的，模型可以先写一个带 core.fsmonitor 的假仓库，
+         * 再 `git --git-dir=<假仓库> --work-tree=. status`——以前在后台子 Agent 里连告警都没有（2026-12-10 复核，待定 #19） */
+        static String untrustedGlobal(List<String> tokens) {
+            for (int i = 1; i < tokens.size(); i++) {
+                String t = tokens.get(i);
+                String name = optionName(t);
+                if (name.equals("--git-dir"))
+                    return "--git-dir：仓库（连同它的配置里的 fsmonitor / diff.external）来自别的目录";
+                if (name.equals("--work-tree"))
+                    return "--work-tree：工作区来自别的目录";
+                if (t.startsWith("-c") || name.equals("--config-env"))
+                    return "-c / --config-env：命令行注入配置（alias 的 ! 命令、core.fsmonitor、diff.external 能让 git 去跑别的程序）";
+                if (name.equals("--exec-path"))
+                    return "--exec-path：改写 git 自己的子程序查找路径";
+                if (globalWithValue(t)) i++;
+                else if (!t.startsWith("-")) return null;     // 到子命令了
+            }
+            return null;
         }
 
         static boolean passes(String sub) { return passes(shellWords(sub)); }
@@ -361,11 +417,15 @@ public final class BashCommandAnalyzer {
         static boolean passes(List<String> tokens) {
             if (tokens.isEmpty() || !commandWord(tokens).equals("git")) return true;   // 非 git 命令不适用（git.exe 也归这里）
             if (tokens.size() == 1) return true;                                        // 裸 git
+            // git status --help / git log --help：不开 man 就开浏览器（Windows 版 Git Bash 默认开系统浏览器）。
+            // 长选项可以只写前缀，--hel 也算
+            for (String t : tokens) if (t.length() >= 4 && "--help".startsWith(t)) return false;
             int at = subcommandStart(tokens);
             if (at >= tokens.size()) return true;                                       // 只有全局选项
             String subCmd = tokens.get(at);
             if (!SAFE_SUB.contains(subCmd)) return false;                               // push/reset/commit... 非只读
             List<String> rest = tokens.subList(at + 1, tokens.size());
+            if (subCmd.equals("help")) return listsHelp(rest);                          // 带主题的 git help <topic> 会开 man / 浏览器
             if (subCmd.equals("remote")) return listsRemotes(rest);
             if (subCmd.equals("branch") || subCmd.equals("tag")) return listsRefs(rest, subCmd.equals("branch"));
             if (subCmd.equals("stash")) return rest.size() == 1 && rest.get(0).equals("list");
@@ -394,6 +454,16 @@ public final class BashCommandAnalyzer {
          *  git remote show 还会去联网问远端。以前只看 -v 后面那一个词 */
         static boolean listsRemotes(List<String> rest) {
             for (String t : rest) if (!t.equals("-v") && !t.equals("--verbose")) return false;
+            return true;
+        }
+
+        /** git help / git help -a / git help -c / git help -g 只是往终端里列东西。带上主题（git help git、git help commit）
+         *  或者 -m / -w / -i 就去开 man / 浏览器——以前 git help <topic> 是只读命令，零确认拉起系统浏览器（2026-12-10 复核） */
+        private static final Set<String> HELP_LISTING = new HashSet<String>(Arrays.asList(
+                "-a", "--all", "-c", "--config", "-g", "--guides"));
+
+        static boolean listsHelp(List<String> rest) {
+            for (String t : rest) if (!HELP_LISTING.contains(t)) return false;
             return true;
         }
 
@@ -649,8 +719,62 @@ public final class BashCommandAnalyzer {
                         }
                     }
                 }
+            } else if (word.equals("uniq")) {
+                // uniq [选项] [输入 [输出]]：第二个操作数是输出文件，uniq in out 会把结果写进 out。
+                // 以前是只读命令、零确认（2026-12-10 复核）
+                int operands = 0;
+                boolean endOfOptions = false;
+                for (int i = 1; i < args.size(); i++) {
+                    String t = args.get(i);
+                    if (endOfOptions || t.equals("-") || t.isEmpty() || t.charAt(0) != '-') { operands++; continue; }
+                    if (t.equals("--")) { endOfOptions = true; continue; }
+                    String name = optionName(t);
+                    if (t.startsWith("--")) {
+                        if (UNIQ_VALUED.contains(name)) { if (name.length() == t.length()) i++; continue; }   // 值在下一个词
+                        if (!UNIQ_FLAGS.contains(name)) return false;
+                        continue;
+                    }
+                    // 短选项串：-ci 是 -c 加 -i；-f2 是带值的 -f，-f 2 的值在下一个词；-D 后面紧贴的是可选的分组方式
+                    for (int k = 1; k < t.length(); k++) {
+                        char c = t.charAt(k);
+                        if (c == 'f' || c == 's' || c == 'w') { if (k == t.length() - 1) i++; break; }
+                        if (c == 'D') break;
+                        if ("cdiuz".indexOf(c) < 0) return false;
+                    }
+                }
+                if (operands > 1) return false;
             }
             return true;
+        }
+
+        private static final Set<String> UNIQ_VALUED = new HashSet<String>(Arrays.asList(
+                "--skip-fields", "--skip-chars", "--check-chars"));
+        private static final Set<String> UNIQ_FLAGS = new HashSet<String>(Arrays.asList(
+                "--count", "--repeated", "--unique", "--ignore-case", "--zero-terminated", "--all-repeated", "--group"));
+
+        /** rg 里会让它去 PATH 里起别的程序的选项；没有就返回 null。
+         *  --pre COMMAND：每个要搜的文件先交给 COMMAND 处理，等于执行任意程序；--hostname-bin 同理；
+         *  --search-zip / -z：搜压缩包时去起 gzip / xz 之类的解压程序。以前 rg 没有验证器，rg --pre calc x 是只读命令、
+         *  零确认（2026-12-10 复核）。ripgrep 的长选项不接受缩写，按全名比 */
+        static String rgSpawnsProgram(List<String> args) {
+            String zip = "--search-zip / -z：搜压缩包时去 PATH 里起 gzip / xz 之类的解压程序";
+            for (int i = 1; i < args.size(); i++) {
+                String t = args.get(i);
+                if (t.equals("--")) break;
+                String name = optionName(t);
+                if (name.equals("--pre")) return "--pre：每个要搜的文件先交给指定的程序处理，等于执行任意程序";
+                if (name.equals("--hostname-bin")) return "--hostname-bin：去 PATH 里起取主机名的程序";
+                if (name.equals("--search-zip")) return zip;
+                if (t.length() > 1 && t.charAt(0) == '-' && t.charAt(1) != '-') {
+                    // 短选项串里出现 z（-nz 是 -n 加 -z）；先碰到带值的字母就停，后面是它的值（-ez、-tz、-gz）
+                    for (int k = 1; k < t.length(); k++) {
+                        char c = t.charAt(k);
+                        if (c == 'z') return zip;
+                        if ("efrtgmABCjMT".indexOf(c) >= 0) break;
+                    }
+                }
+            }
+            return null;
         }
     }
 

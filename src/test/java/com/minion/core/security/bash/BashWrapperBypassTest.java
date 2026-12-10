@@ -145,4 +145,52 @@ public class BashWrapperBypassTest {
         for (String bad : new String[]{"./awk 'NR==2' f", "/usr/bin/awk 'NR==2' f", "C:/Git/usr/bin/git.exe status", ".\\sort.exe f.txt"})
             assertNotReadOnly(bad);
     }
+
+    // ==================== 2026-12-10 复核 ====================
+
+    /** 后台子 Agent 只拦「带告警的」命令。包装再换几种形式，被包住的黑名单命令 / 子解释器照样要带告警——
+     *  以前还原包装只认不带路径的 env / command、只认合法变量名的赋值；子解释器那几项检查按原样比首词 */
+    @Test public void moreWrapperFormsStillCarryTheFindingsOfTheWrappedCommand() {
+        // 裸赋值前缀；env 把任何带 = 的词都当赋值（名字合不合法不管）
+        for (String bad : new String[]{"X=1 rm -rf x", "FOO=1 BAR=2 del /q x", "env a-b=1 rm -rf x", "env 1=2 shutdown /s"})
+            assertHas(bad, "dangerous-command");
+        // nice / timeout / nohup / time
+        for (String bad : new String[]{"nice -n 10 rm -rf x", "timeout 5 rm -rf x", "nohup rm -rf x", "time rm -rf x"})
+            assertHas(bad, "dangerous-command");
+        // 带路径的包装
+        for (String bad : new String[]{"/usr/bin/env X=1 rm -rf x", "/bin/command rm -rf x", "/usr/bin/nice -n 5 rm -rf x"})
+            assertHas(bad, "dangerous-command");
+        // 剥到层数上限还是包装：看不清就按看不清处理
+        assertHas("env A=1 env B=2 env C=3 env D=4 env E=5 rm -rf x", "dangerous-command");
+        // 选项里带 = 的不能当赋值跳过
+        assertHas("env --split-string=\"rm -rf x\" calc", "dangerous-command");
+        // 带路径的包装后面的其它告警照旧
+        assertHas("/usr/bin/env A=1 git push", "external-effect");
+        assertHas("/usr/bin/env A=1 find . -name x -delete", "find-mutating");
+        assertHas("X=1 git push", "git-mutating");
+        // 子解释器 / xargs / eval 的首词带引号、带 .exe、带路径
+        for (String bad : new String[]{"\"bash\" -c \"calc\"", "bash.exe -c \"calc\"", "/bin/bash -c \"calc\"", "'sh' -c \"calc\"",
+                ".\\powershell.exe -c calc", "/usr/bin/sudo rm -rf x"})
+            assertHas(bad, bad.contains("sudo") ? "privilege" : "interpreter");
+        for (String bad : new String[]{"\"xargs\" rm", "/usr/bin/xargs rm", "xargs.exe rm"})
+            assertHas(bad, "xargs");
+        assertHas("\"eval\" \"x=1\"", "dangerous-builtin");
+        // 包装后面再套一层
+        for (String bad : new String[]{"X=1 \"bash\" -c \"calc\"", "nice -n 10 bash -c \"calc\"", "/usr/bin/env X=1 'bash' -c \"calc\"",
+                "timeout 5 \"xargs\" rm", "time \"eval\" \"x=1\""})
+            assertHas(bad, bad.contains("xargs") ? "xargs" : bad.contains("eval") ? "dangerous-builtin" : "interpreter");
+    }
+
+    @Test public void moreWrapperFormsAreNotReadOnlyEither() {
+        for (String bad : new String[]{"X=1 ls -la", "nice -n 10 ls -la", "timeout 5 git status", "nohup ls -la", "time ls -la",
+                "/usr/bin/env X=1 ls -la", "time", "nice -n 10", "timeout 5", "nohup", "FOO=1 ls"})
+            assertNotReadOnly(bad);
+    }
+
+    /** 这些只是打印信息 / 查命令在不在，不带告警（后台子 Agent 照样能跑） */
+    @Test public void lookupsAndPrintsCarryNoWarning() {
+        for (String ok : new String[]{"env", "env X=1", "command -v git", "git status", "mvn clean package", "env A=1 mvn test",
+                "nice -n 10 mvn test", "timeout 5 mvn test", "time mvn test", "ls -la"})
+            assertTrue(ok + " 不该带告警: " + describe(analyze(ok)), analyze(ok).findings.isEmpty());
+    }
 }

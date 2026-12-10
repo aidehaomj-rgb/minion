@@ -69,7 +69,8 @@ public final class PermissionExplainer {
                 riskLevel = "中";
                 riskDetail = a.readOnly ? "只读命令（分析器通过）" : "写命令（分析器无高危命中）";
             }
-            String prefix = com.minion.core.tools.DangerousCommands.firstToken(command);
+            // 按真正要执行的命令建议：env X=1 mvn clean 建议 Bash(mvn:*)，不是 Bash(env:*)（后者存下来对被 env 包住的命令不生效）
+            String prefix = BashRuleTarget.prefixWord(command);
             suggestedRule = prefix.isEmpty() ? "Bash" : "Bash(" + prefix + ":*)";
         } else if ("Edit".equals(name)) {
             riskDetail = "文件内容修改";

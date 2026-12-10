@@ -192,17 +192,19 @@ final class BashChecks {
         }
     }
 
+    /** 首词按命令名认（去引号、去路径、去 .exe、小写）："bash" -c、bash.exe -c、/bin/bash -c、.\cmd.exe /c
+     *  和 bash -c 是一回事。以前按原样比，带引号、带 .exe 的写法认不出来——后台子 Agent 这类非交互路径
+     *  只拦「带告警的」命令，"bash" -c "…" 就这么过去（2026-12-10 复核） */
     static void checkInterpreter(String cmd, List<Finding> out) {
-        String word = firstWord(cmd).toLowerCase(Locale.ROOT);
+        String word = com.minion.core.tools.DangerousCommands.firstToken(cmd);
         if (word.equals("sh") || word.equals("bash") || word.equals("dash") || word.equals("zsh")
-                || word.equals("ash") || word.equals("cmd") || word.equals("cmd.exe") || word.equals("powershell")
-                || word.equals("powershell.exe") || word.endsWith("/sh") || word.endsWith("/bash"))
+                || word.equals("ash") || word.equals("cmd") || word.equals("powershell") || word.equals("pwsh"))
             out.add(new Finding("interpreter", "子解释器执行: " + word));
         if (word.equals("sudo") || word.equals("su") || word.equals("doas"))
             out.add(new Finding("privilege", "提权执行: " + word));
         if (word.equals("sudo")) {   // sudo tee/cp/mv 目标文件类：去 sudo 后再判
-            String rest = cmd.trim().substring(word.length()).trim();
-            String second = firstWord(rest).toLowerCase(Locale.ROOT);
+            String rest = cmd.trim().substring(firstWord(cmd).length()).trim();
+            String second = com.minion.core.tools.DangerousCommands.firstToken(rest);
             if (second.equals("tee") || second.equals("cp") || second.equals("mv") || second.equals("dd") || second.equals("truncate"))
                 out.add(new Finding("file-write", "sudo 下文件写入: " + second));
         }
@@ -227,13 +229,12 @@ final class BashChecks {
     }
 
     static void checkXargs(String cmd, List<Finding> out) {
-        String word = firstWord(cmd).toLowerCase(Locale.ROOT);
-        if (word.equals("xargs"))
+        if (com.minion.core.tools.DangerousCommands.firstToken(cmd).equals("xargs"))
             out.add(new Finding("xargs", "xargs 构造执行（参数即命令面）"));
     }
 
     static void checkDangerousBuiltins(String cmd, List<Finding> out) {
-        String lower = firstWord(cmd).toLowerCase(Locale.ROOT);
+        String lower = com.minion.core.tools.DangerousCommands.firstToken(cmd);
         if (lower.equals("eval") || lower.equals("exec") || lower.equals("source") || lower.equals(".")
                 || lower.equals("history"))
             out.add(new Finding("dangerous-builtin", "eval/exec/source/history"));

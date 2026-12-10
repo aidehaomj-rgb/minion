@@ -8,7 +8,6 @@ import com.minion.core.security.permission.PermissionEngine;
 import com.minion.core.security.permission.PermissionRule;
 import com.minion.core.security.permission.RuleStore;
 import com.minion.core.tools.BashTool;
-import com.minion.core.tools.DangerousCommands;
 import com.minion.core.tools.PathIdentity;
 import com.minion.core.tools.Tool;
 
@@ -373,7 +372,7 @@ public class ConfirmGate {
                 && !rules().has(tool.name().toLowerCase(java.util.Locale.ROOT), null, PermissionRule.Behavior.DENY)) {
             return PermissionEngine.Verdict.allow(6, "mcp-server allow 规则");
         }
-        return evaluateTargets(tool.name(), content, targets, tc);
+        return evaluateTargets(tool.name(), content, targets, tc, isBash(tool) && content != null);
     }
 
     /**
@@ -381,9 +380,11 @@ public class ConfirmGate {
      * 2026-12-01 审查：以前只对第一个目标求值——ApplyPatch 把无害文件排在首位，就能绕过针对另一个目录的
      * deny 规则；反过来，放行规则只覆盖第一个目标所在的目录时，整份补丁也会被放行。敏感路径本来就遍历全部目标。
      * 调用方持有锁（读会话模式与规则库）。
+     *
+     * <p>shell = 这是 Bash 的一条命令：内容级规则按 {@link #evaluateBash} 的口径判。
      */
     private PermissionEngine.Verdict evaluateTargets(String toolName, String content, java.util.List<Path> targets,
-                                                     PermissionContext.ToolCheck tc) {
+                                                     PermissionContext.ToolCheck tc, boolean shell) {
         if (targets.isEmpty()) targets = java.util.Collections.<Path>singletonList(null);
         boolean sensitive = false;
         for (Path candidate : targets) sensitive |= sensitiveTarget(candidate, toReal(candidate));
@@ -396,12 +397,45 @@ public class ConfirmGate {
                 for (Path candidate : targets)
                     if (candidate != null && !canonicalOrNormalized(candidate).startsWith(contextRoot)) { contextRoot = null; break; }
             PermissionContext ctx = new PermissionContext(effectiveMode(), tc, false, sensitive, target, toReal(target), contextRoot);
-            PermissionEngine.Verdict v = engine.evaluate(toolName, content, rules(), ctx);
+            PermissionEngine.Verdict v = shell ? evaluateBash(engine, toolName, content, rules(), ctx)
+                    : engine.evaluate(toolName, content, rules(), ctx);
             if (v.denied()) return v;
             if (v.allowed()) { if (allowed == null) allowed = v; }
             else if (ask == null) ask = v;
         }
         return ask != null ? ask : allowed;
+    }
+
+    /**
+     * Bash 的内容级规则按「真正要执行的命令」判（2026-12-10 复核；旧引擎的 {@link CommandWhitelist} 是同一个口径）。
+     * 拒绝 / 询问规则两种写法都查：原命令全文、去掉包装之后的那条。放行规则只认去掉包装之后的那条——
+     * 规则 {@code Bash(mvn:*)} 照样放行 {@code env X=1 mvn clean}，规则 {@code Bash(env:*)} 不再放行 {@code env X=1 rm -rf /}。
+     * 包装认不出、或者命令里带替换 / 文件重定向时（{@link BashRuleTarget#forAllow} 返回 null），内容级放行规则
+     * 一律不生效——对一条「没有内容」的命令求值即可：内容级规则都不命中，只剩 bypass 和整工具放行，否则询问。
+     *
+     * <p>两种写法哪一种「明确要问」（第 4～8 步：ask 规则、敏感路径、工具自检）就问；第 13 步的默认询问不算——
+     * 原命令全文没有命中放行规则、去掉包装之后的那条命中了，正是 {@code env X=1 mvn clean} 配规则 {@code Bash(mvn:*)} 的正常情形。
+     */
+    private PermissionEngine.Verdict evaluateBash(PermissionEngine engine, String toolName, String command,
+                                                  RuleStore rules, PermissionContext ctx) {
+        PermissionEngine.Verdict raw = engine.evaluate(toolName, command, rules, ctx);
+        String target = BashRuleTarget.forAllow(command);
+        if (target == null) {
+            if (raw.denied() || explicitAsk(raw)) return raw;
+            return engine.evaluate(toolName, null, rules, ctx);
+        }
+        if (target.equals(command.trim())) return raw;
+        PermissionEngine.Verdict unwrapped = engine.evaluate(toolName, target, rules, ctx);
+        if (raw.denied()) return raw;
+        if (unwrapped.denied()) return unwrapped;
+        if (explicitAsk(raw)) return raw;
+        if (explicitAsk(unwrapped)) return unwrapped;
+        return unwrapped;
+    }
+
+    /** 第 13 步是「没有规则说了算」的默认询问，不是哪条规则要求问 */
+    private static boolean explicitAsk(PermissionEngine.Verdict v) {
+        return v.needsAsk() && v.step != 13;
     }
 
     /** §4.8 SSH TOFU 首次主机指纹确认：不走规则，直接问用户；APPROVE 系（一次/白名单/会话）均算信任 */
@@ -530,7 +564,7 @@ public class ConfirmGate {
             DiagnosticLog.info("permission", "ALLOW v2 mcp-server " + tool.name());
             return Boolean.TRUE;
         }
-        PermissionEngine.Verdict v = evaluateTargets(tool.name(), content, targets, tc);
+        PermissionEngine.Verdict v = evaluateTargets(tool.name(), content, targets, tc, isBash(tool) && content != null);
         if (v.allowed()) {
             DiagnosticLog.info("permission", "ALLOW v2 step" + v.step + " " + tool.name() + " " + v.reason);
             return Boolean.TRUE;
@@ -609,7 +643,7 @@ public class ConfirmGate {
         // 落盘不可用（无 workspace 注入）或失败：回落 V68 旧白名单双写
         if (isBash(tool) && args.has("command")) {
             config.appendWhitelist("confirm.whitelist.commands",
-                    DangerousCommands.firstToken(args.get("command").getAsString()));
+                    BashRuleTarget.prefixWord(args.get("command").getAsString()));
         } else {
             config.appendWhitelist("confirm.whitelist.tools", tool.name());
         }
@@ -809,7 +843,7 @@ public class ConfirmGate {
     private void addToWhitelist(Tool tool, JsonObject args) {
         if (isBash(tool) && args.has("command")) {
             config.appendWhitelist("confirm.whitelist.commands",
-                    DangerousCommands.firstToken(args.get("command").getAsString()));
+                    BashRuleTarget.prefixWord(args.get("command").getAsString()));
         } else {
             config.appendWhitelist("confirm.whitelist.tools", tool.name());
         }

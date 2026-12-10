@@ -41,7 +41,6 @@ public class BashCommandAnalyzerTest {
         for (String ok : new String[] {
                 "git -C sub status", "git -C sub log --oneline -n 5", "git -Csub diff --stat", "git -C sub -C deeper status",
                 "git --no-pager diff", "git -P diff --stat", "git --literal-pathspecs diff -- a.txt",
-                "git --git-dir=.git --work-tree=. status", "git --git-dir .git status", "git --work-tree=. rev-parse HEAD",
                 "git --no-optional-locks status --porcelain", "git --no-replace-objects log -n 1", "git -C sub remote -v",
                 "git -C sub branch", "git -C sub --literal-pathspecs blame a.txt"})
             assertReadOnly(ok);
@@ -88,6 +87,73 @@ public class BashCommandAnalyzerTest {
         assertIntercepted("git -C sub diff --output=out.txt", "git-mutating");
         assertIntercepted("git --no-pager diff -o out.txt", "git-mutating");
         assertReadOnly("git -C sub diff --cached --stat");
+    }
+
+    /** 2026-12-10 复核（待定 #19）：--git-dir / --work-tree 让 git 去读别的目录里的仓库，那份配置里的
+     *  core.fsmonitor / diff.external / 过滤器会让「只读」子命令去跑程序。本作新建非 .git 目录里的文件是零确认的，
+     *  模型可以先写一个假仓库再这样用。只读放行里不再跳过它们（以前这三条是只读命令） */
+    @Test public void gitDirAndWorkTreeAreNoLongerSkippedWhenLookingForTheSubcommand() {
+        for (String bad : new String[] {
+                "git --git-dir=.git --work-tree=. status", "git --git-dir .git status", "git --work-tree=. rev-parse HEAD",
+                "git -C sub --git-dir=/tmp/fake status", "env A=1 git --git-dir=/tmp/fake status", "git --work-tree . diff --stat"})
+            assertIntercepted(bad, "git-mutating");
+    }
+
+    /** 同上，后台子 Agent 那条路（只拦带告警的）：能带来别处配置、改程序查找路径的全局选项一律带告警。
+     *  -c 更直接——不用写任何文件就能让 git 跑程序：git -c core.fsmonitor=calc status */
+    @Test public void globalOptionsThatBringInOutsideConfigCarryAWarning() {
+        for (String bad : new String[] {
+                "git --git-dir=/tmp/fake status", "git --git-dir /tmp/fake --work-tree=. status", "git --work-tree=. status",
+                "git -c core.fsmonitor=calc status", "git -calias.status=x status", "git --config-env=core.x=ENV status",
+                "git --exec-path=/tmp/evil log", "git --exec-path log"})
+            assertIntercepted(bad, "external-effect");
+        // 告警里说的是真正的子命令，不是那个全局选项
+        assertTrue(reasonOf("git --git-dir=/tmp/fake push").contains("push"));
+        assertTrue(reasonOf("git -c x=y push").contains("push"));
+        // 带值的选项连值一起跳过：-C 的值长得像选项也不算
+        assertReadOnly("git -C sub status");
+        assertReadOnly("git -C -- status");
+    }
+
+    private static String reasonOf(String command) {
+        for (BashChecks.Finding f : new BashCommandAnalyzer().analyze(command).findings)
+            if (f.check.equals("external-effect")) return f.reason;
+        return "";
+    }
+
+    /** 2026-12-10 复核 P0：这三条都在只读白名单里、没有验证器管，零确认执行 */
+    @Test public void optionsThatRunOtherProgramsAreNotReadOnly() {
+        for (String bad : new String[] {
+                "rg --pre calc x", "rg --pre=calc x", "rg --pre calc -- path", "rg pattern --pre calc",
+                "rg --hostname-bin calc --json x", "rg --hostname-bin=calc x", "rg -z pattern x", "rg -nz pattern x",
+                "env RG=1 rg --pre calc x", "command rg --pre calc x"})
+            assertIntercepted(bad, "external-effect");
+        for (String ok : new String[] {
+                "rg pattern src", "rg -n pattern src", "rg -i -l pattern", "rg --count pattern",
+                "rg -e x -e y f", "rg -tz f", "rg -gz f", "rg --pre-glob='*.x' pattern", "rg -- --pre"})
+            assertReadOnly(ok);
+    }
+
+    /** 同上：uniq in out 的第二个操作数是输出文件；git help <topic>、git <子命令> --help 会去开 man / 浏览器 */
+    @Test public void outputOperandAndHelpViewerAreNotReadOnly() {
+        for (String bad : new String[] {
+                "uniq in.txt out.txt", "uniq -c in.txt out.txt", "uniq -f 2 in.txt out.txt", "uniq -- a b",
+                "uniq a.txt b.txt c.txt", "uniq --unknown x", "uniq -x", "uniq --output=x",
+                "git help git", "git help commit", "git help -m git", "git help --web git", "git help -a git",
+                "git status --help", "git log --help", "git -C sub diff --help", "git --no-pager status --help",
+                "git diff --hel", "env A=1 git help git", "command git status --help"})
+            assertNotReadOnly(bad);
+        for (String ok : new String[] {
+                "uniq", "uniq in.txt", "uniq -c in.txt", "uniq -c -d -i -u -z in.txt", "uniq -f 2 in.txt",
+                "uniq -s 3 -w 5 in.txt", "uniq --skip-fields=2 --skip-chars=3 --check-chars=5 in.txt",
+                "uniq -Dall-repeated in.txt", "uniq --all-repeated=separate in.txt", "uniq --group=word in.txt", "uniq -",
+                "git help", "git help -a", "git help --all", "git help -c", "git help -g --guides",
+                "git status -h", "git status", "git -C sub log --oneline -n 5"})
+            assertReadOnly(ok);
+    }
+
+    private static void assertNotReadOnly(String command) {
+        assertFalse(command + " 被当成了只读命令", new BashCommandAnalyzer().analyze(command).readOnly);
     }
 
     // ==================== awk ====================
