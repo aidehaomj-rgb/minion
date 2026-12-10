@@ -109,6 +109,9 @@ public class AgentLoop {
      */
     volatile Workspace fileScope;
     public void setFileScope(Workspace scope){fileScope=scope;}
+    /** 工具收发的文件（相对路径）按哪个工作区算：coder 成员是它的 worktree，其余就是 workspace。
+     *  回复里引用的文件、改完的语法诊断、工具产出的证据都按它解析（2026-12-10 复核：以前后两处按主目录算） */
+    Workspace fileWorkspace(){return fileScope==null?workspace:fileScope;}
     final Session session;
     final ToolExecutionGuard executionGuard;
     final SessionHooks sessionHooks;
@@ -944,9 +947,11 @@ public class AgentLoop {
                     List<String> targets=com.minion.core.tools.TextEditTools.targetPaths(executed.name,receiptArgs);
                     for(String target:targets){
                         try{
+                            // 相对路径按文件所在的工作区算（coder 成员 = 它的 worktree）：以前按主目录解析，查的是主目录里没改的那一份
+                            //（2026-12-10 复核）
                             java.nio.file.Path path=com.minion.core.tools.PathsGuard.resolve(
-                                    workspace.cwd().toString(),target);
-                            String syntax=com.minion.core.tools.dev.SyntaxDiagnostics.check(workspace,path);
+                                    fileWorkspace().cwd().toString(),target);
+                            String syntax=com.minion.core.tools.dev.SyntaxDiagnostics.check(fileWorkspace(),path);
                             if(!syntax.isEmpty())editDiagnostics.add(syntax);
                             Tool lsp=registry.get("LSP");
                             if(lsp instanceof com.minion.core.tools.dev.LspTool){
@@ -1102,7 +1107,7 @@ public class AgentLoop {
         final boolean[] inRetry = new boolean[1]; // 瞬时错误重试循环进行中（首个流式增量到达即复位指示器）
         final long requestStartNs = System.nanoTime();
         final ToolOwner responseOwner=new ToolOwner(this);
-        final java.nio.file.Path responseCwd=fileScope==null?workspace.cwd():fileScope.cwd();
+        final java.nio.file.Path responseCwd=fileWorkspace().cwd();
         final long[] firstDeltaMs = {-1};
         final com.minion.core.llm.StreamHandler handler = new com.minion.core.llm.RepetitionGuard(new com.minion.core.llm.StreamHandler() {
             @Override

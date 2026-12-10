@@ -407,6 +407,30 @@ public class TeammateRolesTest {
         }
     }
 
+    /**
+     * 2026-12-10 复核：coder 用相对路径读文件（工具以 worktree 为根），工具产出的证据以前按主目录解析相对路径——
+     * 记下的是主目录里那一份的哈希，不是它实际读到的文件。现在按 coder 的 worktree 解析，和工具自己的口径一致。
+     * （改文件的 Write / Edit 在 coder 这儿必须写绝对路径，编辑后的语法诊断见 AgentLoopFileScopeTest）
+     */
+    @Test public void evidenceForARelativePathPointsAtTheCodersOwnFile()throws Exception{
+        Path work=repo("evidence");
+        try(Session s=new Session(work,"dev",null,"lead","coder")){
+            Path worktree=s.worktree("coder");
+            s.llm.addTurnWithTools(Collections.singletonList(call("Write",write(worktree.resolve("src/App.java"),"changed\n"))),null);
+            JsonObject relative=new JsonObject();relative.addProperty("path","src/App.java");
+            s.llm.addTurnWithTools(Collections.singletonList(call("Read",relative)),null);
+            reply(s,"改完了。");
+            TeammateRunner.Teammate coder=s.ask("coder","把 src/App.java 改成 changed 再读一遍");
+            s.awaitReply();
+            List<String> evidenced=new ArrayList<>();
+            for(com.minion.core.agent.TaskState.Evidence e:coder.lastLoop.get().session().taskState.evidence)
+                if(e.file!=null)evidenced.add(slash(java.nio.file.Paths.get(e.file.path).toRealPath()));
+            assertTrue("读相对路径记下的证据是 worktree 里的那一份: "+evidenced,
+                    evidenced.contains(slash(worktree.resolve("src/App.java").toRealPath())));
+            assertFalse("不是主目录那一份: "+evidenced,evidenced.contains(slash(work.resolve("src/App.java").toRealPath())));
+        }
+    }
+
     /** 爬回主目录的命令：开头不是 .. 的那几种写法以前不弹确认就执行，改动落在主目录 */
     @Test public void commandsThatReachBackIntoTheMainDirectoryAreRefusedBeforeTheyRun()throws Exception{
         Path work=repo("reach");

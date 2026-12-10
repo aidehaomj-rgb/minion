@@ -447,7 +447,8 @@ final class ToolExecutor {
                     rawTargets.add(args.get("outputPath").getAsString());
                 java.util.LinkedHashSet<java.nio.file.Path> uniqueTargets=new java.util.LinkedHashSet<java.nio.file.Path>();
                 for(String raw:rawTargets)if(raw!=null&&!raw.trim().isEmpty())try {
-                    uniqueTargets.add(com.minion.core.tools.PathsGuard.resolve(agentLoop.workspace.cwd().toString(),raw));
+                    // 相对路径按文件所在的工作区算（coder 成员 = 它的 worktree），和工具自己的口径一致（2026-12-10 复核）
+                    uniqueTargets.add(com.minion.core.tools.PathsGuard.resolve(agentLoop.fileWorkspace().cwd().toString(),raw));
                 }catch(Exception ignored){ }
                 for(java.nio.file.Path target:uniqueTargets)try {
                     if(agentLoop.evidencePathAllowed(target)&&java.nio.file.Files.exists(target)) {
