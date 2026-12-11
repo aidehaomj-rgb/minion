@@ -13,35 +13,52 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 ## 包结构（详见 docs/ARCHITECTURE.md）
 
     com.minion
-    ├── Boot        自举入口（shade mainClass）：PRISM/控制台/JDK8 探测与自动切换 → Main
-    ├── Main         入口：装配配置/技能/可插拔工具/确认 UI → SessionManager → MinionApp；退出钩子统一收口（manager.shutdown + plugins.shutdown）
+    ├── Boot        自举入口（shade mainClass）：PRISM/控制台/JDK8 探测与自动切换；带 CLI 参数（-p/stream-json/eval/doctor）时零 JavaFX 直达 core/cli；自举重启转发启动脚本的 JVM 选项并补资源兜底默认值
+    ├── Main         入口：装配配置/密钥存储/技能/可插拔工具/统一插件平台/MCP → SessionManager → MinionApp；退出钩子统一收口（manager/plugins/mcp shutdown）
     ├── gui/         JavaFX 界面
     │   ├── MainWindow        主窗口（无边框自绘标题栏 TitleBar、GridPane 25%/75% 不可拖拽、ResizeHelper 缩放、状态点呼吸动画 StatusDot）
     │   ├── MinionApp         Application 启动（静态注入 Config/WorkspaceManager/ModelManager/SessionManager）
-    │   ├── sidebar/          SessionListView（会话列表）、WorkspaceListView（工作空间列表）
-    │   ├── chat/             ChatView（消息区）、MarkdownRenderer + BlockNodeFactory（flexmark 渲染）
+    │   ├── sidebar/          SessionListView、WorkspaceListView、ProjectSidebarView（项目树/新建对话清单）
+    │   ├── chat/             ChatView（classic 消息区）、FlowChatView + TranscriptModel（工作台虚拟化列表）、ReplyCard、MarkdownRenderer + BlockNodeFactory（flexmark 渲染）
     │   ├── input/            InputView（0.618 黄金比例居中大框+竖分割线+@//补全弹层）、SuggestionPopup、CompletionParser
-    │   ├── command/          CommandDispatcher（斜杠命令本地分发，结果入事件流不发 LLM）
-    │   ├── dialog/           SettingsDialog（设置窗四页签）、ConfirmSheet（高危确认底部卡片）
+    │   ├── command/          CommandDispatcher（斜杠命令本地分发，结果入事件流不发 LLM）、CommandPalette（Ctrl+K）
+    │   ├── dialog/           SettingsDialog（基础设置 / 文档·OCR / 模型 / MCP / 插件与工具 / 关于 六页）、ConfirmSheet（高危确认底部卡片）、RewindSelector（回退选择器）
+    │   ├── artifact/         右侧阅读列：ArtifactPreviewPane、ArtifactDocumentNodes、预览/缩略图/图表查看器
     │   ├── theme/            Theme（弹窗深色挂载）
+    │   ├── icon/             IconFactory / AppIcons（SVG 图标）
+    │   ├── layout/           ReadingWidth（阅读列宽度记忆）
+    │   ├── search/           GlobalSearchOverlay（Ctrl+Shift+F 跨项目会话搜索）
     │   ├── confirm/          GuiConfirmUi（Platform.runLater 投递 ConfirmSheet，poll 等待）
-    │   ├── plugin/           ToolsPane（设置窗「工具」页）、DataSourceDialog、BrowserConfigDialog、PluginUi
-    │   └── session/          SessionManager（多会话并行/工作空间 CRUD）、SessionHandle、EventList
+    │   ├── plugin/           PluginManagerPane + ToolsPane + PluginPackagesPane（设置页「插件与工具」）、SshConnectionsDialog、DataSourceDialog、BrowserConfigDialog
+    │   └── session/          SessionManager（多会话并行/工作空间 CRUD；W17 起拆到 SessionLoader/SessionDispatcher/SessionQueries/ToolAssembler/PluginCenter/WorkspaceRegistry/RuntimeConfigurer 等协作者）、SessionHandle、EventList
     └── core/
-        ├── agent/   AgentLoop（主循环，构造器自动注册 TaskTool/TodoWriteTool）、SubAgentLoop、Session、TodoList
-        ├── llm/     DeepSeekClient（SSE 流式，close() 释放 okhttp）、LlmClient 接口（cancel/close 默认空实现）、Message（reasoningContent 原样回传）
-        ├── tools/   Tool 接口 + 13 个内置工具 + ToolRegistry（带插件 gate）+ db/（只读数据库）+ plugin/（可插拔工具）+ browser/（CDP 浏览器）、mcp/（McpProxyTool）、SchemaGenerator、ConfirmGate、PathsGuard
+        ├── agent/   AgentLoop（主循环；W17 起拆到 TurnDriver/TurnRecoveryHandler/ChildOrchestrationFacade/PromptAssembler/ToolExecutor/SessionLifecycle/RuntimeLedger/ContextInspector 等协作者）、SubAgentLoop、Session、TodoList、StopGate、ModelProbe（能力探测/指纹）
+        ├── llm/     DeepSeekClient（SSE 流式，close() 释放 okhttp）、LlmClient 接口、Message（reasoningContent 原样回传）
+        ├── tools/   Tool 接口 + 80+ 个内置工具类 + ToolRegistry（带插件 gate）+ SchemaGenerator、ConfirmGate、PathsGuard；子目录：artwork/ chart/ bash/ browser/（CDP）computeruse/（UIA）data/（Office/PDF/OCR）dev/（Git/进程/校验）knowledge/（站点检索）mcp/（McpProxyTool）plugin/（可插拔工具）python/ search/ security/ ssh/ system/ db/（只读数据库）checkpoint/ context/ confirm/ skills/ example/
         ├── mcp/     MCP 客户端：McpManager（状态机/惰性连接/路由）、AjMcpClient（aj-mcp-client 包装，三传输）、McpCommands、McpJson、McpStore（mcp.json）、McpServer
-        ├── skills/  SkillManager（scanTree 递归扫描）、SkillSet（内置+项目合并快照）、Skill（YAML frontmatter 解析）
-        ├── context/ 上下文压缩、token 统计
-        ├── storage/ 会话落盘（原子写）
-        └── config/  Config（config.properties）、WorkspaceManager（workspace.json 原子写）、ModelManager（model.json）、WorkspacePaths（相对路径按项目路径解析）
+        ├── skills/  SkillManager（scanTree 递归扫描 + 嵌套 .minion/skills）、SkillSet（内置+项目合并快照）、Skill（YAML frontmatter 解析）、SkillPathActivation（路径激活）、BuiltinSkills
+        ├── plugins/ 统一插件平台：PluginLoader/Installer/Manifest/Signature/PackageVerifier/Permissions/Dependencies/Lock/Marketplace/Control、ScriptToolDeclaration/ScriptToolRunner（声明式脚本工具）
+        ├── context/ 上下文压缩、token 统计、StructuredCheckpoint
+        ├── storage/ 会话落盘（原子写）、RewindService
+        ├── config/  Config（config.properties）、WorkspaceManager（workspace.json 原子写）、ModelManager（model.json）、WorkspacePaths（相对路径按项目路径解析）、FeatureFlags、SettingsChain
+        ├── bridge/  IDE 桥接（IdeBridge、IdeConfirmUi）：VS Code 插件连接与 can_use_tool 往返
+        ├── checkpoint/ 消息级检查点与回退：CheckpointStore、MessageCheckpointIndex、MessageRewindService、TurnChanges
+        ├── cli/     无界面 CLI 与 SDK 双向协议：MinionCli、HeadlessRunner、StreamJsonProtocol、SdkFrameIo/SdkDuplex/SdkHostBridge/SdkControlHandlers
+        ├── diagnostics/ DiagnosticLog、LocalMetrics、SecretRedactor
+        ├── diff/    LineDiff、HunkRevert（行级差异与块级回滚）
+        ├── eval/    EvalCli、EvalEngine、EvalCase、EvalTrace、EvalRepeat、SkillGoldenEval（离线评测/技能金样例）
+        ├── hooks/   HookSystem（Claude 风格 Hook 事件与执行）
+        ├── notify/  Notifier（系统通知）
+        ├── security/ SecretStore、ProjectTrustStore、TrustGate、TrustedExecutable、ReadStateStore、凭据保护（DPAPI/GCM）、敏感路径
+        ├── team/    团队成员：TeammateRunner、TeamDeliveryLedger、TeamMailbox、TeamRole/TeamRoleTools、TeamPresets、TeamTools
+        └── ui/      与 JavaFX 无关的界面逻辑模型：vim/、keybindings/、statusline/、outputstyles/
 
 ## 扩展点
 
-- 新增工具：实现 `Tool`（name/description/schema/execute/isHighRisk）→ SessionManager.newRegistry 注册；高危加 isHighRisk
-- 新增可插拔工具：实现 `ToolPlugin` → ToolPluginManager 装配（tools.json 段名=pluginId 标签）→ ToolsPane 加一行 → 附单测
-- 新增技能：`skills/<名>/SKILL.md` + YAML frontmatter（name/description/metadata），无需代码
+- 新增工具：实现 `Tool`（name/description/schema/execute/isHighRisk）→ `ToolAssembler`（GUI 路径）与 `HeadlessRunner.newRegistry`（无界面）注册；高危加 isHighRisk
+- 新增可插拔工具：实现 `ToolPlugin` → ToolPluginManager 装配（tools.json 段名=pluginId 标签）→ 设置页「插件与工具」加一行 → 附单测
+- 新增技能：`skills/<名>/SKILL.md` + YAML frontmatter（name/description/metadata），无需代码；技能目录可再放 `tools/<名>.json` + 脚本声明脚本工具（W7，需批准）
+- 新增外部插件包：`<包>/.minion-plugin/plugin.json` + `skills/ commands/ agents/ tools/ hooks/`；单包 zip 走 `/plugin install <包.zip>`，也可登记本地目录 / 内网 git 市场
 - 新增 GUI 界面：gui/ 内新组件；跨线程回调一律 Platform.runLater 包装
 
 ## 核心规约（详见 docs/CONVENTIONS.md）
@@ -50,10 +67,10 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 2. 新代码落位：工具→core/tools、界面→gui、模型→core/llm；core 内经接口+构造注入，不新增循环依赖
 3. 错误处理：LLM 错误抛 LlmException；工具错误返回失败 ToolResult 给模型自调
 4. API 契约（防回归）：reasoning_content 原样回传；tool_call↔tool 消息完整配对，否则 400
-5. 新增配置项同步 src/resource/config.properties 默认值与外部生成逻辑；可插拔工具启停/数据源配置属 tools.json（ToolStore/ToolPluginManager 管理），不进 config.properties
+5. 新增配置项同步 src/resource/config.properties 默认值与外部生成逻辑；经 Config 读取的键同时登记 FeatureFlags；Boot 阶段直接读的 `boot.*` 例外；可插拔工具启停/数据源配置属 tools.json（ToolStore/ToolPluginManager 管理），不进 config.properties
 6. 设计先行：功能先写 docs/superpowers/specs/<日期>-<主题>-design.md，用户确认后再实施
 7. 完成前自查：mvn compile + 相关测试通过；改动同步更新 README 与设计文档
-8. 新增可插拔工具必须四件套齐备（接口实现 / ToolPluginManager 装配 / ToolsPane 一行 / 单测）；设置页工具开关=描述注入开关，不启用绝不注入
+8. 新增可插拔工具必须四件套齐备（接口实现 / ToolPluginManager 装配 / 「插件与工具」页一行 / 单测）；设置页工具开关=描述注入开关，不启用绝不注入
 
 ## 文档与约定
 
