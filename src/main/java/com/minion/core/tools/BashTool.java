@@ -93,7 +93,11 @@ public class BashTool implements Tool {
                 + "打开网页不得用 start、Start-Process、chrome.exe 等重复拉起；"
                 + "有 Browser 工具时用 Browser(open)，否则用 OpenUrl 且每个 URL 只执行一次。"
                 + "读网页内容用 WebFetch（已转成带链接的纯文本）；解析 HTML/JSON/超长行文件用 Python 工具"
-                + "——把文件压成一行再用 grep 的 .{0,N} 抠上下文，UTF-8 环境下几百 KB 就要跑几十秒。";
+                + "——把文件压成一行再用 grep 的 .{0,N} 抠上下文，UTF-8 环境下几百 KB 就要跑几十秒。"
+                // 2026-12-11 实测：36MB 中文文件 随包 rg 0.058s vs bash grep 0.368s（快 6.3 倍且中文不乱码）；
+                // bash grep 在 UTF-8 下走慢路径是已知问题，Grep 工具走随包 rg.exe 时不受影响。
+                + "在文件里搜索内容/正则优先用 Grep 工具（随包 rg，比 bash grep 快数倍且中文正确），"
+                + "不要用 Bash 跑 grep/rg/find 搜文件——那条命令还要额外吃一次 shell 启动开销。";
     }
 
     @Override
@@ -430,26 +434,41 @@ public class BashTool implements Tool {
     }
 
     /** 轮询读探针文件里的 shell pid（bash 启动后毫秒级写入）；3 秒内读不到返回 -1。
-     *  bash 写的 pid 是执行脚本的最终 bash（MSYS 下即 Windows pid），组杀靠它 */
+     *  bash 写的 pid 是执行脚本的最终 bash（MSYS 下即 Windows pid），组杀靠它。
+     *  2026-12-11：轮询间隔由固定 50ms 改为 2ms 起、指数退避到 50ms 封顶。实测 bash 从启动到写出 pid
+     *  约 100ms，固定 50ms 步长会让这条命令多等 0～50ms（平均 25ms）才发现 pid 已就绪。短命令（ls/pwd/
+     *  git status 等总耗时 100ms 出头）这段空等是净损失；长命令的等待被 waitFor 吸收，收益为零。
+     *  指数退避保证 pid 迟迟不出现时（极少见）总读取次数与原实现同量级，不放大磁盘压力。 */
     private static int awaitPid(File pidFile) {
         long end = System.currentTimeMillis() + 3000;
+        long interval = 2;
         while (System.currentTimeMillis() < end) {
             int pid = readPid(pidFile);
             if (pid > 0) return pid;
             try {
-                Thread.sleep(50);
+                Thread.sleep(interval);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt(); // 保留中断位：上层依赖它感知退出
                 return readPid(pidFile);
             }
+            if (interval < 50) interval = Math.min(50, interval * 2);
         }
         return -1;
     }
 
-    /** 读探针文件里的 shell pid；文件缺失/内容非法返回 -1 */
+    /** 读探针文件里的 shell pid；文件缺失/内容非法/写入未完成返回 -1。
+     *  2026-12-11：要求内容以换行结尾。探针用 echo "$$" 写出，内容必为 "<pid>\n"；轮询间隔调密后
+     *  （见 awaitPid），读到"已 truncate 但只写了半截"的 pid（如把 12345 读成 123）会被 parseInt
+     *  正常解析并拿去组杀，所以没有结尾换行一律按未就绪处理。仍只取首行，与原实现一致。 */
     private static int readPid(File pidFile) {
         try {
-            return Integer.parseInt(Files.readAllLines(pidFile.toPath()).get(0).trim());
+            byte[] raw = Files.readAllBytes(pidFile.toPath());
+            if (raw.length == 0) return -1;
+            char last = (char) (raw[raw.length - 1] & 0xFF);
+            if (last != '\n' && last != '\r') return -1; // 写入未完成
+            String text = new String(raw, StandardCharsets.UTF_8);
+            int lineEnd = text.indexOf('\n');
+            return Integer.parseInt((lineEnd >= 0 ? text.substring(0, lineEnd) : text).trim());
         } catch (Exception e) {
             return -1;
         }
