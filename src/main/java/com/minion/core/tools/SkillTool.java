@@ -195,7 +195,7 @@ public class SkillTool implements Tool {
                     + "需要执行时交回主 Agent 加载");
         String expanded;
         try {
-            Path skillDir = skill.file == null || skill.file.isEmpty() ? null : Paths.get(skill.file).getParent();
+            Path skillDir = skill.sourceDir();
             expanded = SkillExpansion.expand(skill.instructions == null ? "" : skill.instructions,
                     argsText, named, skillDir, sessionId);
         } catch (Exception failed) {
@@ -211,15 +211,13 @@ public class SkillTool implements Tool {
 
     /** §7.1 二级加载：正文前置技能基目录提示（模型据此自行 Read 资源文件）。包内可见：判重测试要按入历史的同一份正文建模 */
     static String baseDirHeader(Skill skill) {
-        if (skill.file == null || skill.file.isEmpty()) return "";
-        Path dir = Paths.get(skill.file).getParent();
+        Path dir = skill.sourceDir();
         return dir == null ? "" : ("技能基目录: " + dir + "\n\n");
     }
 
     /** 变量替换 + 内联 shell（三道检查经装配的 ShellRunner；插件来源/未装配/拒绝 → 拒绝） */
     private String expandBody(Skill skill, String argsText, Map<String, String> named) throws Exception {
-        Path skillDir = skill.file == null || skill.file.isEmpty()
-                ? null : Paths.get(skill.file).getParent();
+        Path skillDir = skill.sourceDir();
         String raw = skill.instructions == null ? "" : skill.instructions;
         // 内联 shell 只认 SKILL.md 里写死的（2026-12-09 审计 P1 #6）：以前从替换后的正文里提取，
         // 用户参数 / 命名参数里夹带的 !`…` 会被当成技能自己的注入执行——没有内联 shell 的技能也能因此跑命令，

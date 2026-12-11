@@ -1,5 +1,7 @@
 package com.minion.core.skills;
 
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +21,24 @@ public class Skill {
     public final String instructions; // SKILL.md 正文
     public final String file;         // 源文件完整路径（供模型用 Read 读取）
     public final String source;       // SOURCE_GLOBAL / SOURCE_PROJECT / SOURCE_PLUGIN
+
+    /** 有没有真正的磁盘源文件。内置技能只有名字（file = builtin:&lt;名&gt;），不是路径：
+     *  Windows 上把它交给 Paths.get 会抛 InvalidPathException（Illegal char &lt;:&gt;），
+     *  而 Linux 上冒号合法、测试发现不了。所有要把 file 当路径的地方先问这里。 */
+    public boolean hasSourceFile() {
+        return file != null && !file.isEmpty() && !file.startsWith("builtin:");
+    }
+
+    /** 技能来源目录（SKILL.md 所在目录，绝对化并规范化）；内置技能或路径非法返回 null */
+    public Path sourceDir() {
+        if (!hasSourceFile()) return null;
+        try {
+            Path parent = Paths.get(file).toAbsolutePath().normalize().getParent();
+            return parent;
+        } catch (java.nio.file.InvalidPathException invalid) {
+            return null;
+        }
+    }
 
     // ===== §7.1 frontmatter 全字段（缺省=V68 兼容：无扩展语义） =====
     /** when_to_use：何时用本技能（一级清单注入的 token 估算含此字段） */

@@ -428,8 +428,9 @@ final class ToolAssembler {
         List<Skill> out = new ArrayList<Skill>();
         java.util.Set<Path> seen = new java.util.HashSet<Path>();
         for (Skill skill : skills) {
-            if (skill.file == null || Skill.SOURCE_PLUGIN.equals(skill.source)) continue;
-            Path dir = Paths.get(skill.file).toAbsolutePath().normalize().getParent();
+            // 内置技能只有名字（file = builtin:<名>），不是路径；Windows 上 Paths.get 会抛 InvalidPathException
+            if (!skill.hasSourceFile() || Skill.SOURCE_PLUGIN.equals(skill.source)) continue;
+            Path dir = skill.sourceDir();
             if (dir != null && Files.isDirectory(dir.resolve("tools")) && seen.add(dir)) out.add(skill);
         }
         return out;
@@ -438,7 +439,8 @@ final class ToolAssembler {
     /** 技能目录 tools/ 下的脚本工具声明；坏声明只跳过自己，问题记进 issues。
      *  与插件同口径（2026-12-09 审计 P1 #14）：一个技能最多 16 个脚本工具，重名只留第一个 */
     static List<com.minion.core.plugins.ScriptToolDeclaration> skillTools(Skill skill, List<String> issues) {
-        Path dir = Paths.get(skill.file).toAbsolutePath().normalize().getParent();
+        Path dir = skill.sourceDir();
+        if (dir == null) return new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>();
         List<com.minion.core.plugins.ScriptToolDeclaration> all = com.minion.core.plugins.ScriptToolDeclaration.loadTools(dir,
                 com.minion.core.plugins.ScriptToolDeclaration.KIND_SKILL, skill.name, "user", issues);
         List<com.minion.core.plugins.ScriptToolDeclaration> out = new ArrayList<com.minion.core.plugins.ScriptToolDeclaration>();
@@ -563,7 +565,8 @@ final class ToolAssembler {
         if (skill == null) return "当前空间没有名为 " + skillName + " 的技能；/skills 查看技能";
         if (Skill.SOURCE_PLUGIN.equals(skill.source))
             return "技能 " + skillName + " 来自插件，它的脚本工具随插件一起批准：/plugin approve <插件名>";
-        if (!Files.isDirectory(Paths.get(skill.file).toAbsolutePath().normalize().getParent().resolve("tools")))
+        Path skillSourceDir = skill.sourceDir();
+        if (skillSourceDir == null || !Files.isDirectory(skillSourceDir.resolve("tools")))
             return "技能 " + skillName + " 没有声明脚本工具（技能目录下没有 tools 目录）";
         List<String> issues = new ArrayList<String>();
         List<com.minion.core.plugins.ScriptToolDeclaration> declarations = skillTools(skill, issues);
