@@ -399,6 +399,22 @@ final class TranscriptModel {
         collapseTimelines(at);
     }
 
+    /** 定稿回填：用会话里保存的最终消息覆盖显示正文。流式增量可能重复 / 丢失 / 错位（重试、续接、工具轮），
+     *  而会话里存的是完整消息；不覆盖的话表格会被解析成畸形结构（2026-12-11 用户实测）。
+     *  只在实时事件上调用：重放本来就是整条消息，不需要。 */
+    void reconcileLatestReply(String finalBody) {
+        if (finalBody == null || finalBody.isEmpty()) return;
+        for (int i = blocks.size() - 1; i >= 0; i--) {
+            if (!(blocks.get(i) instanceof ReplyBlock)) continue;
+            ReplyBlock reply = (ReplyBlock) blocks.get(i);
+            if (!finalBody.equals(reply.text)) {
+                reply.text = finalBody;
+                touch(reply);
+            }
+            return;
+        }
+    }
+
     private void artifact(String path) {
         if (path == null || path.trim().isEmpty()) return;
         DeliverableBlock block;

@@ -282,6 +282,7 @@ public class MarkdownRenderer {
                     b.rows.add(row);
                 }
             }
+            normalizeTable(b);
             out.add(b);
         } else if (!(n instanceof Reference)) {
             Block b = new Block(Block.Type.PARAGRAPH);
@@ -293,6 +294,35 @@ public class MarkdownRenderer {
 
     private static List<Span> collectSpans(Node node) {
         return collectSpans(node, new int[]{BarePaths.MAX_MATCHES});
+    }
+
+    /** 表格列数以表头为准。流式增量拼接偶尔会把两行并成一行（或夹进多余的分隔符），
+     *  某一行因此多出单元格；以前照单全收，GridPane 会被撑成两倍宽、表头后面一片空白。
+     *  多出来的单元格并进最后一格（保留文字，不丢信息），不够的补空格子。 */
+    static void normalizeTable(Block b) {
+        if (b.rows.isEmpty()) return;
+        int columns = 0;
+        for (TableRowData row : b.rows) if (row.header) { columns = row.cells.size(); break; }
+        if (columns <= 0) columns = b.rows.get(0).cells.size();
+        if (columns <= 1) return;
+        for (TableRowData row : b.rows) {
+            if (row.cells.size() > columns) {
+                StringBuilder merged = new StringBuilder();
+                for (int i = columns - 1; i < row.cells.size(); i++) {
+                    String cell = row.cells.get(i);
+                    if (cell == null || cell.trim().isEmpty()) continue;
+                    if (merged.length() > 0) merged.append(" | ");
+                    merged.append(cell.trim());
+                }
+                row.cells.set(columns - 1, merged.toString());
+                while (row.cells.size() > columns) row.cells.remove(row.cells.size() - 1);
+                while (row.cellSpans.size() > columns) row.cellSpans.remove(row.cellSpans.size() - 1);
+                // 合并过的格子按纯文本渲染，不再复用原来的行内片段
+                if (row.cellSpans.size() == columns) row.cellSpans.set(columns - 1, new ArrayList<Span>());
+            }
+            while (row.cells.size() < columns) row.cells.add("");
+            while (row.cellSpans.size() < columns) row.cellSpans.add(new ArrayList<Span>());
+        }
     }
 
     private static List<Span> collectSpans(Node node, int[] bareLinks) {

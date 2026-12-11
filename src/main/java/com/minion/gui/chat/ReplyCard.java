@@ -46,6 +46,8 @@ final class ReplyCard extends VBox implements BlockView {
     /** 用户点了“原文”：即使正文可以富渲染也保持文本区 */
     private boolean userWantsPlain;
     private boolean richShown;
+    /** 排版视图最近一次渲染用的正文：正文变了要重建（以前只在“排版/原文”切换时建，定稿回填后界面还是旧的坏排版） */
+    private String renderedRichText;
 
     ReplyCard(TranscriptModel.ReplyBlock block) {
         this.block = block;
@@ -143,12 +145,14 @@ final class ReplyCard extends VBox implements BlockView {
         boolean richNow = canRich && !userWantsPlain;
         if (richNow != richShown) {
             richShown = richNow;
-            if (richShown) rebuildRich(); else rich.getChildren().clear();
+            if (richShown) rebuildRich(); else { rich.getChildren().clear(); renderedRichText = null; }
             rich.setVisible(richShown);
             rich.setManaged(richShown);
             plain.setVisible(!richShown);
             plain.setManaged(!richShown);
         }
+        // 正文在定稿后仍可能被回填（流式增量拼坏 → 用会话里的最终消息纠正）：已显示排版视图时也要重建
+        if (richShown && !shown.equals(renderedRichText)) rebuildRich();
         if (!richShown) plain.setText(shown, streaming);
         toggle.setText(richShown ? "原文" : "排版");
         toggle.setVisible(canRich);
@@ -178,6 +182,7 @@ final class ReplyCard extends VBox implements BlockView {
         headingNodes.clear();
         String family = bodyFamily();
         List<Block> blocks = MarkdownRenderer.parse(ChatView.stripTaskMarker(block.text));
+        renderedRichText = ChatView.stripTaskMarker(block.text);
         outlineEntries = ReplyOutline.of(blocks);
         for (Block markdown : blocks) {
             Node node = BlockNodeFactory.create(markdown, onLink, linkMenu, READING_SIZE, family);

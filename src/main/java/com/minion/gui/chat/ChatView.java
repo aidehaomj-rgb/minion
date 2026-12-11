@@ -436,6 +436,12 @@ public class ChatView extends VBox implements TranscriptView {
                         statusSummary(IconFactory.timer(), stats), null, StreamKind.NONE);
                 break;
             case SYSTEM: // 斜杠命令结果等 GUI 本地事件（不入 LLM 历史）
+                // 完成时间行到达时消息已落盘：用会话里的最终正文回填一次，修掉流式增量拼坏导致的错位表格
+                if (!replaying && e.text != null && e.text.startsWith("完成时间：") && pendingReply != null) {
+                    String finalBody = ReplyTexts.lastAssistantBody(handle);
+                    if (finalBody != null) pendingReply.textPane.setText(stripTaskMarker(finalBody), false);
+                    finalizeReply(pendingReply);
+                }
                 append("【系统】", "log-sys", e.text, StreamKind.NONE);
                 break;
             case SUB_AGENT_START:

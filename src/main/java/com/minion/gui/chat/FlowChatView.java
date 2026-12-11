@@ -342,6 +342,9 @@ public final class FlowChatView extends VBox implements TranscriptView {
             archivedFiles = parseCount(e.text);
             return;
         }
+        // 完成时间行到达时消息已落盘：用会话里的最终正文回填一次，修掉流式增量拼坏导致的错位表格
+        if (!replaying && e.kind == Kind.SYSTEM && e.text != null && e.text.startsWith("完成时间："))
+            model.reconcileLatestReply(ReplyTexts.lastAssistantBody(handle));
         model.accept(e);
         applyChanges(model.drain());
         if (!replaying && e.kind == Kind.USER_MESSAGE && scrollBottomRequest != null) scrollBottomRequest.run();
