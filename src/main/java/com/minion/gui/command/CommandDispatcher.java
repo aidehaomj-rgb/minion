@@ -147,6 +147,14 @@ public class CommandDispatcher {
 
     public CommandDispatcher rewind(RewindApi api) { this.rewind = api; return this; }
 
+    /** /rewind 无参时打开回退选择器（对话框）。未接线（无界面 / 测试）时命令退回文本清单 */
+    private volatile java.util.function.Consumer<SessionHandle> rewindOpener;
+
+    public CommandDispatcher rewindOpener(java.util.function.Consumer<SessionHandle> opener) {
+        this.rewindOpener = opener;
+        return this;
+    }
+
     /** 会话级开关（输入舱的两个下拉与斜杠命令是同一套开关的两个入口）：/model、/auto、/full、/default 与 /new
      *  由会话管理器执行真正的切换并返回反馈文案；分发器不认识 SessionManager，没接线时命令回「未接线」。 */
     public interface SessionControls {
@@ -361,12 +369,20 @@ public class CommandDispatcher {
         return text == null ? "统计不可用（数据源未接线）" : text;
     }
 
-    /** /rewind [eventId] [conversation|summarize|code|both]：无参列出可回退消息（§9.3） */
+    /** /rewind [list | eventId [conversation|summarize|code|both]]：无参打开回退选择器（§9.3） */
     private String rewindText(SessionHandle h, String[] parts) {
         RewindApi api = rewind;
         if (api == null) return "/rewind 不可用（回退执行器未接线）";
         if (h.session == null) return "/rewind 不可用（会话未装载）";
-        if (parts.length == 1) return api.list(h.session);
+        if (parts.length == 2 && "list".equalsIgnoreCase(parts[1])) return api.list(h.session);
+        if (parts.length == 1) {
+            java.util.function.Consumer<SessionHandle> opener = rewindOpener;
+            if (opener == null) return api.list(h.session);   // 没有界面选择器：退回文本清单
+            if (h.deleted) return "/rewind 不可用（会话已删除）";
+            if (h.running) return "/rewind 不可用：任务运行中不能回退，等它结束或先终止";
+            opener.accept(h);
+            return "已打开回退选择器（也可双击 Esc）。文本方式：/rewind list 查看可回退点";
+        }
         String mode = parts.length >= 3 ? parts[2].toLowerCase(Locale.ROOT) : "conversation";
         return api.execute(h.session, parts[1], mode);
     }
@@ -552,7 +568,7 @@ public class CommandDispatcher {
             {"/stats", "本地使用统计"},
             {"/cost", "会话成本与缓存打破视图"},
             {"/diff", "查看工作区变更"},
-            {"/rewind", "列出可回退的消息"}};
+            {"/rewind", "打开回退选择器（/rewind list 列出可回退消息）"}};
 
     private String armMode(SessionHandle h,ExecutionMode mode) {
         h.loop.requestExecutionMode(mode);

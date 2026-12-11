@@ -117,7 +117,6 @@ public class MainWindow {
     private MenuButton modelButton;
     /** H2 对话级权限选择器（默认/自动审批/完全授权；会话内存态，不落盘） */
     private MenuButton permissionButton;
-    private Button rewindButton;
     /** 欢迎页副标题：写明当前项目（无会话时直接输入 = 在这个项目里新建对话） */
     private Label welcomeDescription;
     /** Ctrl+K 命令面板（路线图 T10）：主窗口内的浮层，两种对话界面都可用 */
@@ -417,15 +416,15 @@ public class MainWindow {
         modelButton.setTooltip(new Tooltip("仅切换当前会话的模型（等同 /model <模型名>）；任务或子 Agent 运行中不切换"));
         refreshModelMenu();
         inputView.setModelSelector(modelButton);
-        rewindButton = new Button("回退");
-        rewindButton.getStyleClass().add("btn-ghost");
-        rewindButton.setTooltip(new Tooltip("选择一条用户消息，回退代码、对话或两者（也可双击 Esc）"));
-        rewindButton.setOnAction(e -> {
-            SessionHandle h = manager.currentSession();
-            if (h != null) com.minion.gui.dialog.RewindSelector.show(stage, manager, h);
+        // 「回退」不再占输入框（2026-12-11 用户要求）：改为 /rewind 命令，无参打开回退选择器；双击 Esc 仍可用
+        manager.setRewindOpener(h -> {
+            if (javafx.application.Platform.isFxApplicationThread()) {
+                com.minion.gui.dialog.RewindSelector.show(stage, manager, h);
+            } else {
+                javafx.application.Platform.runLater(() ->
+                        com.minion.gui.dialog.RewindSelector.show(stage, manager, h));
+            }
         });
-        inputView.setSessionAction(rewindButton);
-        refreshRewindButton();
         inputView.setAfterCommand(afterCommand);
         Button taskButton=new Button("任务");
         taskButton.getStyleClass().add("workspace-top-action");
@@ -496,7 +495,6 @@ public class MainWindow {
                 Platform.runLater(() -> {
                     updateTab(h);
                     refreshSidebar();
-                    refreshRewindButton();
                 });
                 if (inputView != null) inputView.onRunningChanged(h, running); // 含只读状态的刷新：规划只管下一条任务
                 // 仅当前激活会话反映到指示器（chatView 字段 FX 线程读写，统一 runLater 访问）
@@ -1411,14 +1409,7 @@ public class MainWindow {
         return com.minion.gui.input.DockModes.statusText(current.running, current.loop.armedExecutionMode());
     }
 
-    private void refreshRewindButton() {
-        if (rewindButton == null) return;
-        SessionHandle current = manager.currentSession();
-        rewindButton.setDisable(current == null || current.deleted || !current.isLoaded() || current.running);
-    }
-
     private void refreshModelMenu() {
-        refreshRewindButton();
         if (modelButton == null) return;
         SessionHandle current = manager.currentSession();
         ModelConfig selected = manager.modelForSession(current);

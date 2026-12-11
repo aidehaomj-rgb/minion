@@ -158,6 +158,9 @@ public class SessionManager {
 
     public void focusFromNotification(final SessionHandle h) { workspaceRegistry.focusFromNotification(h); }
 
+    /** 界面装配：/rewind 无参时由主窗口打开回退选择器（对话框）；任务运行中等检查在命令里做 */
+    public void setRewindOpener(java.util.function.Consumer<SessionHandle> opener) { this.rewindOpener = opener; }
+
     /** 删除工作空间时等待会话退出的总超时（秒）：AgentLoop 中断后走退出落盘路径，正常远快于此 */
     static final long DELETE_TERMINATE_TIMEOUT_SECONDS = 5;
 
@@ -170,6 +173,8 @@ public class SessionManager {
     final ToolPluginManager plugins; // 可为 null（测试）；可插拔工具的启用判定与配置来源
     final McpManager mcp; // 可为 null（测试）；MCP 服务器管理：惰性连接 + 工具补注册
     final CommandDispatcher dispatcher; // 斜杠命令本地分发（GUI 输入路径）
+    /** /rewind 无参时打开界面选择器（MainWindow 装配）；测试 / 无界面时为空，命令退回文本清单 */
+    private volatile java.util.function.Consumer<SessionHandle> rewindOpener;
     final SecretStore secretStore;
     /** §13.1 FeatureFlags：全部行为开关统一读取（/config 视图 + 会话内存覆盖） */
     final com.minion.core.config.FeatureFlags featureFlags;
@@ -309,6 +314,10 @@ public class SessionManager {
                     public String execute(com.minion.core.agent.Session s, String eventId, String mode) {
                         return rewindExecute(s, eventId, mode);
                     }
+                })
+                .rewindOpener(h -> {
+                    java.util.function.Consumer<SessionHandle> opener = rewindOpener;
+                    if (opener != null) opener.accept(h);
                 });
         if (mcp != null) {
             // 企业根证书（mcp.ssl.trustStore）与 elicitation 的界面入口（2026-12-07 W10）：服务器向用户要输入时弹表单
