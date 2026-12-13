@@ -138,14 +138,17 @@ public final class CredentialProtector {
 
     /** 最近一次密钥库操作失败、退回明文的原因；没有就是 null */
     private volatile String fallback;
+    /** 上次读入时 {@link #load} 自己出了错（2026-12-13 审查意见）；没有就是 null */
+    private volatile String stranded;
 
     /** 给 /doctor 看的一句话：有解不开的引用先说它，否则说有没有退回明文；都没有返回 null */
     public String warning() {
         List<String> locked = locked();
-        if (!locked.isEmpty())
-            return locked.size() + " 项凭据无法解密（密钥库不可用或条目缺失），对应密码已置空，请重新填写: "
-                    + String.join(", ", locked);
-        return fallback;
+        String cannotDecrypt = locked.isEmpty() ? null
+                : locked.size() + " 项凭据无法解密（密钥库不可用或条目缺失），对应密码已置空，请重新填写: "
+                + String.join(", ", locked);
+        if (cannotDecrypt != null && stranded != null) return stranded + "；" + cannotDecrypt;
+        return cannotDecrypt != null ? cannotDecrypt : fallback;
     }
 
     /**
@@ -154,6 +157,7 @@ public final class CredentialProtector {
      */
     public boolean load(JsonElement disk, JsonElement memory, Slots slots) {
         fallback = null;
+        stranded = null;
         List<Slot> onDisk = slots.of(disk);
         List<Slot> inMemory = slots.of(memory);
         boolean rewrite = false;
@@ -201,6 +205,26 @@ public final class CredentialProtector {
             }
         }
         return rewrite;
+    }
+
+    /**
+     * {@link #load} 自己出错时的兜底（2026-12-13 审查意见）：文件里的 secret: 引用不能原样进内存——连接会拿它当密钥用。
+     * 返回 disk 的副本：密钥栏是引用的格一律按「解不开」处理（内存里置空、记进没解开的清单，落盘时占位原样带回），
+     * 旧明文原样保留。这一步再出错就让异常抛出去：调用方按文件不可用处理，也好过把引用当密钥用
+     */
+    public JsonElement stranded(JsonElement disk, Slots slots, Exception cause) {
+        JsonElement copy = disk.deepCopy();
+        for (Slot slot : slots.of(copy)) {
+            String raw = slot.text();
+            if (SecretRef.parse(raw) == null) continue;
+            unresolved.put(slot.ref, raw);
+            if (slot.alias != null) aliases.put(slot.alias, slot.ref);
+            slot.set("");
+        }
+        stranded = "凭据收口这一步出错（" + cause.getClass().getSimpleName() + ": " + cause.getMessage()
+                + "），文件里的 secret: 引用一律按空值处理";
+        DiagnosticLog.warn("credentials", stranded);
+        return copy;
     }
 
     /**

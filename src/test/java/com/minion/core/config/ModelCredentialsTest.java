@@ -168,6 +168,37 @@ public class ModelCredentialsTest {
         assertNull(healed.credentialWarning());
     }
 
+    /**
+     * 凭据层自己出错时的兜底（2026-12-13 审查意见）：文件里的 secret: 引用不能原样进内存——连接会拿它当密钥用。
+     * 以前这里「按原样读入」，内存里的密钥栏就是引用字符串；现在按解不开处理（内存里置空、命令行据此报配置错误）
+     */
+    @Test public void whenTheCredentialLayerItselfFailsReferencesNeverReachMemoryAsKeys() throws Exception {
+        Path jar = jar("stranded");
+        SecretStore secrets = vault(jar, new MockDpapi());
+        ModelManager m = ModelManager.loadReadOnly(jar, secrets);
+        String onDisk = "{\"models\":[" + model(NAME_A, SecretRef.format(REF_A)) + "," + model(NAME_C, KEY_C) + "],"
+                + "\"currentModelName\":\"" + NAME_A + "\",\"defaultModelName\":\"" + NAME_A + "\"}";
+        // 第一次 of(disk) 正常、第二次 of(memory) 抛异常：模拟凭据层在换算途中出错
+        com.minion.core.security.CredentialProtector.Slots failing = new com.minion.core.security.CredentialProtector.Slots() {
+            int calls;
+            @Override public java.util.List<com.minion.core.security.CredentialProtector.Slot> of(
+                    com.google.gson.JsonElement tree) {
+                if (++calls == 2) throw new IllegalStateException("模拟凭据层出错");
+                return ModelManager.credentialSlots(tree);
+            }
+        };
+        assertTrue(m.readProtected(new com.google.gson.JsonParser().parse(onDisk), failing));
+
+        ModelConfig a = m.get(NAME_A), c = m.get(NAME_C);
+        assertEquals("引用字符串不能当密钥进内存", "", a.apiKey);
+        assertEquals("旧明文不受连累", KEY_C, c.apiKey);
+        assertTrue("按解不开处理：命令行据此报配置错误、一个请求都不发", m.credentialUnresolved(a));
+        assertFalse(m.credentialUnresolved(c));
+        String warning = m.credentialWarning();
+        assertTrue(warning, warning.contains("凭据收口这一步出错") && warning.contains(REF_A));
+        assertFalse("警告里只出现密钥名，不出现整条引用", warning.contains(SecretRef.format(REF_A)));
+    }
+
     /** master.key 是按用户包裹的：目录被别的用户拿走后一把也解不开；这时不改写文件，原用户回来还接得上 */
     @Test public void anotherUsersProfileCannotDecryptAndTheFileIsLeftAlone() throws Exception {
         Path jar = jar("other-user");

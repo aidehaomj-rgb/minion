@@ -60,6 +60,8 @@ public final class FeatureFlags {
             {"secret.store.v2", "true", "4.6", "重启", true},
             {"hooks.enabled", "false", "4.7", "下一轮", false},
             {"hooks.timeoutBehavior", "ask", "4.7", "下一轮", false},
+            // 应急总闸：2026-12-13 审查整改接线（以前取值器没有调用点）。每次用到 hook 时现读，所以是「立即」
+            {"hooks.disableAll", "false", "4.7", "立即", false},
             {"ssh.strictHostKey", "true", "4.8", "下一轮", true},
             {"trust.store.v2", "true", "10.9", "重启", true},
             {"microcompact.enabled", "false", "5.1", "下一轮", false},

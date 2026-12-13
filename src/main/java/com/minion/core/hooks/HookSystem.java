@@ -155,11 +155,24 @@ public final class HookSystem {
     private final AtomicLong epoch = new AtomicLong();
     /** §10.9 持续信任：附加后 approve 落盘指纹、tryResumeFromTrust 跨会话续用、执行前逐条复核 */
     private volatile com.minion.core.security.ProjectTrustStore trustStore;
+    /** 应急总闸 hooks.disableAll 的读取点；由 AgentLoop 构造时绑定。没绑定（单独构造的测试）视为没拉闸 */
+    private volatile java.util.function.BooleanSupplier disabledByPolicy = () -> false;
 
     public HookSystem(Path projectRoot) {
         this.root = projectRoot.toAbsolutePath().normalize();
         this.config = root.resolve(".minion").resolve("cc-hooks.json");
     }
+
+    /**
+     * 绑定应急总闸（{@code hooks.disableAll}，2026-12-13 审查整改接线）：每次用到 hook 时现问一次，返回 true 就一个 hook
+     * 都不执行——项目 hook、插件 hook 一律，也不问「有没有匹配的」。批准记录原样保留，松闸后恢复。传 null 等于没绑
+     */
+    public void bindMasterSwitch(java.util.function.BooleanSupplier disabled) {
+        this.disabledByPolicy = disabled == null ? () -> false : disabled;
+    }
+
+    /** 应急总闸现在是否拉下 */
+    public boolean disabledBySwitch() { return disabledByPolicy.getAsBoolean(); }
 
     /** §10.9 附加持久信任存储（SessionManager/Headless/Teammate 装配；null=旧会话内快照模型） */
     public void attachTrustStore(com.minion.core.security.ProjectTrustStore store) { this.trustStore = store; }
@@ -288,11 +301,12 @@ public final class HookSystem {
         approvedHash = null;
     }
 
-    /** 有没有任何 hook 可跑（项目 hook 已批准，或附着了插件 hook） */
-    public boolean enabled() { return approvedHooks != null || !pluginHooks.isEmpty(); }
+    /** 有没有任何 hook 可跑（项目 hook 已批准，或附着了插件 hook）；应急总闸拉下时恒为 false */
+    public boolean enabled() { return !disabledBySwitch() && (approvedHooks != null || !pluginHooks.isEmpty()); }
 
-    /** 是否存在匹配该事件+目标（工具名等）的已批准 hook（先查后跑，便宜路径） */
+    /** 是否存在匹配该事件+目标（工具名等）的已批准 hook（先查后跑，便宜路径）；应急总闸拉下时恒为 false */
     public boolean matches(String event, String target) {
+        if (disabledBySwitch()) return false;
         for (Hook h : activeHooks())
             if (h.event.equals(event) && matcherMatches(h.matcher, target)) return true;
         return false;
@@ -302,8 +316,10 @@ public final class HookSystem {
      * 执行事件全部匹配 hook（并行），最严格合并。target 为工具名（工具事件）或空串。
      * payload 附加进 stdin JSON（tool_input/tool_response 由调用方放入）。
      * blocked=true 时调用方必须拒绝后续动作；ask=true 时 headless 场景按 deny 处理。
+     * 应急总闸拉下时一个都不执行，直接放行。
      */
     public Outcome run(String event, String target, JsonObject payload) throws InterruptedException {
+        if (disabledBySwitch()) return Outcome.PASS;
         List<Hook> hooks = activeHooks();
         if (hooks.isEmpty()) return Outcome.PASS;
         List<Hook> matched = new ArrayList<Hook>();

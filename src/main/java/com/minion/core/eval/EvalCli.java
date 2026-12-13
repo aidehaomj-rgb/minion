@@ -223,7 +223,12 @@ public final class EvalCli {
      * 支不支持并行调用。探测结果由 runSuite 写进各 fixture 的 .minion/model-capabilities。
      */
     private static JsonObject probeCapabilities(Path jarDir, Options options) throws Exception {
-        ModelConfig model = resolvedModel(jarDir, options.configOverrides).model;
+        // 2026-12-13 审查整改：模型配置有误时与 -p 子进程同一口径——不发探测请求
+        // （照这个配置发请求只会打到出厂的公网地址、带着空密钥）
+        HeadlessModelConfig.Resolved resolved = resolvedModel(jarDir, options.configOverrides);
+        if (resolved.configurationError != null)
+            throw new IllegalStateException("模型配置有误，未发起任何模型请求：" + resolved.configurationError);
+        ModelConfig model = resolved.model;
         options.console.println("模型能力探测中（" + model.modelName + "）…");
         JsonObject report = ModelProbe.run(model, probed -> HeadlessRunner.newLlmClient(probed, probed.modelName), false);
         for (JsonElement item : report.getAsJsonArray("cases"))

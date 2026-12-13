@@ -129,9 +129,12 @@ public class ModelManager {
         if (Files.exists(m.file)) {
             try {
                 JsonElement onDisk = JsonParser.parseString(new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8));
-                if (onDisk.isJsonObject()) m.readProtected(onDisk);
+                if (onDisk.isJsonObject()) {
+                    if (!m.readProtected(onDisk)) m.loadProblem = "里面没有可用的模型条目";
+                } else m.loadProblem = "内容不是 JSON 对象";
             } catch (Exception unusable) {
                 m.models.clear();
+                m.loadProblem = unusable.getClass().getSimpleName() + ": " + unusable.getMessage();
             }
         }
         if (m.models.isEmpty()) return m;
@@ -141,17 +144,29 @@ public class ModelManager {
     }
 
     /**
-     * 读入磁盘树：引用换成明文；旧明文已经转存密钥库的格要写回成引用（先备份原文件）。
-     * 没有可用条目返回 false。凭据这一层自己出错不连累读取：记告警，按明文树读进来
+     * 只读读取时 model.json 为什么没被用上（读不了、不是 JSON 对象、没有可用条目）；用上了、或者文件本来就不存在就是 null。
+     * 2026-12-13 审查整改：以前读不了也一声不响地当作「没有 model.json」，无界面模式接着退回 config.properties
      */
-    private boolean readProtected(JsonElement onDisk) {
+    private String loadProblem;
+
+    public String loadProblem() { return loadProblem; }
+
+    /**
+     * 读入磁盘树：引用换成明文；旧明文已经转存密钥库的格要写回成引用（先备份原文件）。
+     * 没有可用条目返回 false。凭据这一层自己出错不连累读取：文件里的 secret: 引用按解不开处理（内存里置空），旧明文照旧读入
+     */
+    private boolean readProtected(JsonElement onDisk) { return readProtected(onDisk, CREDENTIAL_SLOTS); }
+
+    /** slots 参数只为测试能替换：让凭据层出错，验证兜底不会把文件里的 secret: 引用原样带进内存 */
+    boolean readProtected(JsonElement onDisk, CredentialProtector.Slots slots) {
         JsonElement inMemory = onDisk.deepCopy();
         boolean rewrite = false;
         try {
-            rewrite = credentials.load(onDisk, inMemory, CREDENTIAL_SLOTS);
+            rewrite = credentials.load(onDisk, inMemory, slots);
         } catch (Exception failed) {
-            inMemory = onDisk.deepCopy();
-            DiagnosticLog.warn("credentials", "model.json 的凭据收口这一步出错，按明文读入: " + failed.getMessage());
+            // 凭据这一层自己出错不连累读取；但文件里的 secret: 引用不能原样进内存（连接会拿它当密钥用）——
+            // 按「解不开」处理（2026-12-13 审查意见）。以前这里按原样读入
+            inMemory = credentials.stranded(onDisk, slots, failed);
         }
         boolean loaded = parseInto(this, new Gson().toJson(inMemory));
         if (loaded && rewrite && !readOnly && backupBeforeMigration()) save();
@@ -198,6 +213,15 @@ public class ModelManager {
 
     /** 给 /doctor、命令行提示用的凭据状态：有解不开的引用或密钥库退回了明文时是一句警告，否则 null */
     public String credentialWarning() { return credentials.warning(); }
+
+    /**
+     * 这个模型的密钥是不是「解不开的引用」（密钥库不可用或条目缺失，内存里是空的）。和「本来就没填密钥」不同：
+     * 命令行据此直接报配置错误，不拿空密钥去发请求（2026-12-13 审查整改）
+     */
+    public boolean credentialUnresolved(ModelConfig model) {
+        return model != null && model.displayName != null
+                && credentials.locked().contains(SecretRef.name(CREDENTIAL_PREFIX, SecretRef.slug(model.displayName)));
+    }
 
     /** 解析 model.json 文本；没有可用条目返回 false（调用方决定是重建默认还是当作没有配置） */
     private static boolean parseInto(ModelManager m, String json) {

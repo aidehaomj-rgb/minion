@@ -25,8 +25,10 @@ import static org.junit.Assert.*;
 
 /**
  * 真实入口（HeadlessRunner）下的模型密钥收口（2026-12-13 WP3）：界面启动把 model.json 的密钥存进密钥库之后，
- * 无界面运行拿到的仍是真密钥；密钥库条目没了的时候不会把 secret: 引用字符串当密钥发出去，报错里说明是哪一条解不开。
- * 模型是本机假服务（只听回路地址），记下每次请求的 Authorization；用的是真实密钥库（同一套件里 SecretStoreV2Test 同样依赖本机 DPAPI）
+ * 无界面运行拿到的仍是真密钥；密钥库条目没了的时候直接报配置错误退出——一个模型请求都不发，
+ * 也不把 secret: 引用字符串当密钥发出去（2026-12-13 审查整改：以前只警告一句就继续）。
+ * 模型是本机假服务（只听回路地址），记下每次请求的 Authorization；用的是真实密钥库（同一套件里 SecretStoreV2Test 同样依赖本机 DPAPI）。
+ * 真实子进程下的同一组断言见 {@link HeadlessCredentialProcessTest}
  */
 public class HeadlessModelCredentialsTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
@@ -54,15 +56,16 @@ public class HeadlessModelCredentialsTest {
         return server;
     }
 
-    /** home 当 jar 目录：配置 + 指向假模型、密钥是明文的 model.json（旧版本落盘的样子） */
+    /**
+     * home 当 jar 目录：配置 + 指向假模型、密钥是明文的 model.json（旧版本落盘的样子）。
+     * config.properties 里写了同一个假模型地址但不写密钥：万一运行退回 config.properties，请求会打到这同一个假模型上被记下来
+     * （没写地址时那条路的出厂地址是公网网关——进程级的回归见 HeadlessCredentialProcessTest）
+     */
     private Path home(MockWebServer server) throws IOException {
         Path home = tmp.newFolder("home").toPath();
-        Files.write(home.resolve("config.properties"), "model.thinking=false\n".getBytes(StandardCharsets.UTF_8));
-        Files.write(home.resolve(ModelManager.FILE_NAME), ("{\"models\":[{\"displayName\":\"密钥库\",\"url\":\""
-                + server.url("/chat/completions") + "\",\"apiKey\":\"" + KEY + "\",\"modelName\":\"m\",\"provider\":\"\","
-                + "\"thinking\":false,\"reasoningEffort\":\"max\",\"maxOutputTokens\":4096,\"maxContextTokens\":65536,"
-                + "\"compressThreshold\":0.8,\"stableContextTokens\":0,\"keepRecentMessages\":50}],"
-                + "\"currentModelName\":\"密钥库\",\"defaultModelName\":\"密钥库\"}").getBytes(StandardCharsets.UTF_8));
+        Files.write(home.resolve("config.properties"), ("model.thinking=false\nmodel.url=" + server.url("/chat/completions") + "\n")
+                .getBytes(StandardCharsets.UTF_8));
+        CliProcessFixture.writeModelJson(home, "密钥库", server.url("/chat/completions").toString(), KEY);
         return home;
     }
 
@@ -108,19 +111,22 @@ public class HeadlessModelCredentialsTest {
         }
     }
 
-    @Test public void anUnresolvableKeyIsReportedInsteadOfTheReferenceBeingSentAsTheKey() throws Exception {
+    @Test public void anUnresolvableKeyStopsTheRunBeforeAnyModelRequest() throws Exception {
+        // 假模型能正常回答：所以「零请求」只可能是运行在之前就停了，不是模型拒了
         List<String> authorization = new ArrayList<String>();
-        MockWebServer server = model(authorization, false);
+        MockWebServer server = model(authorization, true);
         try {
             Path home = home(server);
             ModelManager.load(home, SecretStore.shared(home, true), true);
             Files.delete(home.resolve(".minion").resolve("secrets.json"));   // 密钥库条目丢了
 
             String[] result = run(home);
-            assertNotEquals(result[1], 0, Integer.parseInt(result[0]));
-            assertTrue(result[1], result[1].contains("model.json") && result[1].contains("凭据无法解密"));
-            assertTrue(result[1], result[1].contains("cred.model."));
-            for (String header : authorization) assertFalse(header, header.contains("secret:"));
+            // 2026-12-13 审查整改：以前只警告一句就继续，默认模型密钥为空时退回 config.properties（出厂地址是公网网关）
+            assertEquals(result[1], "2", result[0]);
+            assertTrue(result[1], result[1].contains("模型配置有误，按配置错误退出") && result[1].contains("未发起任何模型请求"));
+            assertTrue(result[1], result[1].contains("现在解不开"));
+            assertTrue(result[1], result[1].contains("凭据无法解密") && result[1].contains("cred.model."));
+            assertTrue("一个模型请求都不该发", authorization.isEmpty());
             assertFalse(result[1], result[1].contains(KEY));
         } finally {
             server.shutdown();

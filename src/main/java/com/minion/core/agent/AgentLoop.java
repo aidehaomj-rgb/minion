@@ -561,6 +561,10 @@ public class AgentLoop {
         this.executionGuard = new ToolExecutionGuard(workspace,false);
         // §4.7 CC 语义 Hook（默认 disabled；SessionManager 装配快照批准后经 ccHooks 装入）
         this.ccHookSystem = new com.minion.core.hooks.HookSystem(java.nio.file.Paths.get(workspace.workDir()));
+        // 应急总闸 hooks.disableAll（2026-12-13 审查整改接线）：以前取值器没有任何调用点，设 true 也关不掉 hook。
+        // 每次用到 hook 时现读配置——--config、settings 各层、企业锁定、运行期覆盖都算，拉闸立刻生效
+        this.ccHookSystem.bindMasterSwitch(() -> this.confirmGate != null && this.confirmGate.config() != null
+                && this.confirmGate.config().hooksDisableAll());
         this.executionGuard.ccHooks(ccHookSystem);
         this.executionGuard.lifecycle(sessionHooks,this::hookMetadata,()->{
             ToolOwner owner=toolOwners.get();return !interrupted&&(owner==null||owner.current(this));

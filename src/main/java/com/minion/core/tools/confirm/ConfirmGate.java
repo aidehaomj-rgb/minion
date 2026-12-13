@@ -81,6 +81,9 @@ public class ConfirmGate {
         this.ui = project.ui;
     }
 
+    /** 这扇门读的配置（AgentLoop 给 hook 应急总闸 hooks.disableAll 绑定读取点用） */
+    public Config config() { return config; }
+
     /**
      * W14：这扇门的会话视图。与项目门共享规则库（落盘的规则全项目一致）、工作区根、设置文件、
      * 确认界面和询问队列（同一时刻仍然只有一张确认卡）；会话模式、自动审批、临时允许规则、

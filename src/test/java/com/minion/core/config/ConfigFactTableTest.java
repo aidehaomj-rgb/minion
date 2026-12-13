@@ -37,12 +37,12 @@ public class ConfigFactTableTest {
     static final Map<String, String> NOT_READ_VIA_CONFIG = new LinkedHashMap<String, String>();
     /** 开关目录里有、不经 config.get 但确实有人消费的键：键 → 谁在读 */
     static final Map<String, String> CATALOG_CONSUMED_ELSEWHERE = new LinkedHashMap<String, String>();
-    /** 必须在开关目录里的键：/config 要能回答它们现在的值和来源（hooks.disableAll 不在其中：它没有读取点，
-     *  接线之前不该进目录——进了就等于向用户承诺一个不存在的总闸） */
+    /** 必须在开关目录里的键：/config 要能回答它们现在的值和来源。hooks.disableAll 2026-12-13 审查整改接线后才进这里
+     *  （接线之前进目录等于向用户承诺一个不存在的总闸）；ConfigFactScanner 能找到它的消费方，所以不在 CODE_ONLY 里 */
     static final String[] MUST_BE_IN_CATALOG = {
             "credentials.protect", "trace.enabled", "plugins.requireSignature", "team.enabled", "lsp.enabled",
             "memory.autoApproveVerified", "memory.llmRecall.enabled", "permission.engine.v2", "secret.store.v2",
-            "trust.store.v2", "mcp.ssl.trustStorePassword"};
+            "trust.store.v2", "mcp.ssl.trustStorePassword", "hooks.disableAll"};
     /** 离线预设里写了、但对应开关没有读取点的键（设了不生效；清理预设另行决定） */
     static final Set<String> PRESET_NO_OP = new LinkedHashSet<String>(Arrays.asList(
             "bash.autoBackground", "bash.sessionEnv.enabled", "glob.ccSemantics", "hooks.enabled",
@@ -61,7 +61,6 @@ public class ConfigFactTableTest {
         CODE_ONLY.put("gd.converter.args", "国产 Office 转换器的参数（设置页）");
         CODE_ONLY.put("gd.converter.format", "国产 Office 转换器的格式（设置页）");
         CODE_ONLY.put("gd.converter.path", "国产 Office 转换器的路径（设置页）");
-        CODE_ONLY.put("hooks.disableAll", "取值器没有任何调用点：应急总闸未接线，设 true 不会关掉 Hook");
         for (String key : new String[]{"model.compressThreshold", "model.maxContextTokens", "model.maxOutputTokens",
                 "model.name", "model.provider", "model.reasoningEffort", "model.thinking", "model.url"})
             CODE_ONLY.put(key, "无界面进程（-p / eval）的模型兜底配置与 --config 覆盖项：model.json 没有带密钥的模型时才读");

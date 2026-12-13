@@ -85,6 +85,20 @@ public final class HeadlessRunner {
         // 2026-12-13 WP3：model.json 里只有密钥引用、又解不开时，模型拿到的是空密钥——先说清楚原因，别让人对着 401 猜
         if (resolvedModel.credentialWarning != null)
             System.err.println("[minion] model.json：" + resolvedModel.credentialWarning);
+        // model.json 在、但读不了：说清楚。以前一声不响地当作没有这个文件，接着退回 config.properties
+        if (resolvedModel.storedProblem != null)
+            System.err.println("[minion] model.json 没有用上（" + resolvedModel.storedProblem + "）");
+        // 2026-12-13 审查整改：照这个配置发请求只会打到出厂的公网地址、带着空密钥——这是配置错误，不是「模型失败」。
+        // 以前只警告一句就继续：密钥解不开、密钥为空、model.json 读不了、没配置过模型，都会悄悄退回 config.properties。
+        // 现在在创建模型客户端之前就退出，一个模型请求都不发；退出码 2 与「跑了但失败」的 1 区分开
+        if (resolvedModel.configurationError != null) {
+            System.err.println("[minion] 模型配置有误，按配置错误退出（未发起任何模型请求，退出码 2）："
+                    + resolvedModel.configurationError);
+            // 别只教人给密钥：显式给了 model.key 就按 config.properties 取地址，config.properties 没写地址时是出厂公网地址
+            System.err.println("[minion] 处理：在界面里配置或重新保存一次模型（会重写 model.json）；或本次运行把地址和密钥一并给出"
+                    + "（--config model.url=… --config model.key=…）");
+            return 2;
+        }
         boolean modelNameOverridden = false;
         if (args.configOverrides != null) for (String override : args.configOverrides)
             if (override != null && override.startsWith("model.name=")) modelNameOverridden = true;
