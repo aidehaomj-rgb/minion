@@ -441,6 +441,37 @@ public class SessionTraceTest {
         assertTrue(run.rounds.get(0).tools.get(0).finished);
     }
 
+    /** WP20 §9.4：清单提交、引导对账都进时间轴（回放时能核对「每一步完成时立刻可见」），但只记摘要，不记整份清单 */
+    @Test public void aTodoUpdateIsRecordedAsOneSummaryLine() throws Exception {
+        TraceRecorder recorder = recorder("s-todo");
+        recorder.onUserMessage("登记清单");
+        recorder.onTaskBoardChanged(TaskBoardEvent.published("s-todo", "task-1", 1, 3, 7, TaskBoardEvent.TODO_UPDATED,
+                TodoList.CURRENT, "重排", "1/2 完成 · 1 待办", Arrays.asList("add a1 甲", "status b2 pending → completed"),
+                Arrays.asList(new TodoList.TodoItem("不该进时间轴的整份清单项", false)), new JsonObject()));
+        recorder.onTaskBoardChanged(TaskBoardEvent.published("s-todo", "task-1", 1, 3, 8, TaskBoardEvent.RECONCILIATION,
+                TodoList.PENDING_GUIDANCE, null, "1/2 完成", Arrays.asList("reconciliation pending_guidance"),
+                java.util.Collections.<TodoList.TodoItem>emptyList(), new JsonObject()));
+        recorder.onStatsLine(" 0.1s");
+
+        List<JsonObject> todoLines = new ArrayList<JsonObject>();
+        for (JsonObject line : read(SessionTrace.file(work, "s-todo"))) if ("todo".equals(line.get("e").getAsString())) todoLines.add(line);
+        assertEquals("两次各记一条", 2, todoLines.size());
+        JsonObject updated = todoLines.get(0);
+        assertEquals(3, updated.get("list_version").getAsLong());
+        assertEquals(1, updated.get("revision").getAsLong());
+        assertEquals("todo_updated", updated.get("kind").getAsString());
+        assertEquals("add a1 甲；status b2 pending → completed", updated.get("changes").getAsString());
+        String raw = updated.toString();
+        assertFalse("只记摘要：整份清单不进时间轴 " + raw, raw.contains("不该进时间轴"));
+        assertFalse(raw, raw.contains("snapshot") || raw.contains("items"));
+        assertEquals("pending_guidance", todoLines.get(1).get("reconciliation").getAsString());
+
+        java.lang.reflect.Method describe = TraceTimeline.class.getDeclaredMethod("describe", String.class, JsonObject.class);
+        describe.setAccessible(true);
+        assertEquals("清单更新 current（清单版本 3） 1/2 完成 · 1 待办  add a1 甲；status b2 pending → completed",
+                describe.invoke(null, "todo", updated));
+    }
+
     /** AgentUi 上「故意不直接落盘」的回调。AgentUi 新增回调时 everyCallbackIsEitherRecordedOrOnTheIgnoreList 会要求先做这个决定 */
     private static final Set<String> NOT_RECORDED = new HashSet<String>(Arrays.asList(
             "onThinking", "onContent", "onResponseEnd", "onToolOutput", "onSubAgentStart", "onSubAgentDelta", "onSubAgentDone",

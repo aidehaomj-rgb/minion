@@ -60,7 +60,7 @@ public class TaskBoardModelTest {
         assertTrue("描述应携带命令", bg.title.contains("board-ok"));
 
         String text = TaskBoardModel.render(rows);
-        assertTrue(text.contains("[待办 TodoWrite]"));
+        assertTrue(text.contains("[任务清单 TodoWrite"));
         assertTrue(text.contains("☐ 汇总整表"));
         assertTrue(text.contains("☑ 核对缺失"));
         assertTrue(text.contains("[子任务 TaskV2]"));

@@ -452,6 +452,10 @@ public final class TraceTimeline {
         if ("ask".equals(type)) return "done".equals(str(o, "status")) ? "用户已回答：" + str(o, "text") : "等待用户回答：" + str(o, "text");
         if ("notice".equals(type)) return ("error".equals(str(o, "level")) ? "错误：" : "警告：") + str(o, "text");
         if ("artifact".equals(type)) return "生成文件 " + str(o, "path");
+        // WP20：任务清单事件（只记了摘要：种类、版本、对账状态、变更条目）
+        if ("todo".equals(type)) return ("reconciliation".equals(str(o, "kind")) ? "清单对账 " : "清单更新 ")
+                + str(o, "reconciliation") + "（清单版本 " + lng(o, "list_version") + "） " + str(o, "summary")
+                + (str(o, "changes").isEmpty() ? "" : "  " + str(o, "changes"));
         if ("tool_batch".equals(type)) return "工具批次 " + lng(o, "calls") + " 个调用，最宽一波 " + lng(o, "widest_wave")
                 + (bool(o, "all_ok") ? "，全部成功" : "，有失败");
         if ("completion".equals(type)) return "完成信息 " + str(o, "text");

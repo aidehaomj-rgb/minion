@@ -32,6 +32,8 @@ public interface AgentUi {
         else if ("CONTENT".equals(kind)) onSubAgentDelta(text);
         else if ("DONE".equals(kind)) onSubAgentDone(text);
     }
+    /** WP20 §9.4：任务清单或对账状态变了。提交成功之后才发，不触发模型轮；界面据此立即刷新任务面板，SDK 据此发 todo 事件。 */
+    default void onTaskBoardChanged(TaskBoardEvent event) { }
     default void onStatsLine(String line) { }
     default void onError(String message) { }
     default void onWarning(String message) { }

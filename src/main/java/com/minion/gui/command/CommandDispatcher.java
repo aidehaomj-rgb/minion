@@ -235,8 +235,12 @@ public class CommandDispatcher {
             if (h == null || h.loop == null) return "无活动会话";
             com.minion.core.agent.RuntimeJobRegistry jobs = null;
             try { jobs = taskRegistry.apply(h); } catch (Exception ignored) { }
+            // WP20 §9.4.8：/tasks 与 TodoRead、界面、SDK 事件读同一份清单（带清单版本，方便对照）
+            com.minion.core.agent.Session board = h.loop.session();
             return com.minion.core.agent.TaskBoardModel.render(
-                    com.minion.core.agent.TaskBoardModel.snapshot(h.loop.session(), jobs));
+                    com.minion.core.agent.TaskBoardModel.snapshot(board, jobs),
+                    com.minion.core.agent.TaskBoardModel.reconciliation(board),
+                    com.minion.core.agent.TaskBoardModel.listVersion(board));
         }
         if ("/plugin".equals(cmd) || "/插件".equals(cmd) || "/plugins".equals(cmd) || "/reload-plugins".equals(cmd)) {
             // §7.2 /plugin 系（/plugins 等价 /plugin list，/reload-plugins 等价 /plugin reload）

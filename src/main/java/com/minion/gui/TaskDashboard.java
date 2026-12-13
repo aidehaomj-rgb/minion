@@ -1,5 +1,6 @@
 package com.minion.gui;
 
+import com.minion.core.agent.TaskBoardEvent;
 import com.minion.core.agent.TaskState;
 import com.minion.core.config.ModelConfig;
 import com.minion.core.context.ContextBudget;
@@ -33,6 +34,9 @@ public final class TaskDashboard {
     private final TableView<TaskState.Child> agents=new TableView<TaskState.Child>();
     private final ListView<String> queue=new ListView<String>();
     private final Timeline timer;
+    /** WP20：清单事件 → FX 线程合并刷新 */
+    private final TaskBoardRefresh pump;
+    private final SessionManager.Listener boardListener;
     private TeamBoardView teamBoard;
     private List<SessionHandle.QueuedMessage> queued=Collections.emptyList();
     /** 外壳（路线图 T13）：无边框窗口 + 左侧四项导航 + 内层页签 */
@@ -62,12 +66,27 @@ public final class TaskDashboard {
         Theme.apply(shell.frame(), Theme.activeId());
         Scene scene=new Scene(shell.frame(),1040,720); scene.getStylesheets().addAll(Theme.STYLESHEET,Theme.WORKBENCH); stage.setScene(scene);
         timer=new Timeline(new KeyFrame(Duration.seconds(1),e -> refresh())); timer.setCycleCount(Timeline.INDEFINITE);
+        // WP20 §9.4.4：清单事件一到就在 FX 线程合并刷新，不等下一次 1 秒 tick（轮询保留，兜底子任务状态与后台输出）；
+        // 监听跟着窗口的生命周期走：窗口关掉就摘掉，旧会话的事件不再送到已销毁的面板
+        pump=new TaskBoardRefresh(TaskStrip::onFx, source -> source == handle, this::refreshBoard);
+        boardListener=new SessionManager.Listener() {
+            @Override public void onSessionTitleChanged(SessionHandle h) { }
+            @Override public void onSessionRunningChanged(SessionHandle h, boolean running) { }
+            @Override public void onSessionActivated(SessionHandle h) { }
+            @Override public void onWorkspaceChanged() { }
+            @Override public void onError(String message) { }
+            @Override public void onSessionDeleted(SessionHandle h) { if(h == handle) pump.invalidate(); }
+            @Override public void onTaskBoardChanged(SessionHandle h, TaskBoardEvent event) { pump.offer(h, event); }
+        };
+        manager.addListener(boardListener);
         stage.setOnHidden(e -> {
             timer.stop();
+            manager.removeListener(boardListener);
+            pump.stop();
             if(teamBoard!=null)teamBoard.dispose();
         }); refresh();
     }
-    public void show() { stage.show(); timer.play(); }
+    public void show() { stage.show(); timer.play(); pump.invalidate(); }
     /** 供布局测试：外壳（导航列与各面板）。不显示窗口 */
     DashboardShell shell() { return shell; }
 
@@ -233,8 +252,12 @@ public final class TaskDashboard {
 
     private void refreshBoard() {
         com.minion.core.agent.RuntimeJobRegistry jobs=manager.backgroundRegistryOf(handle.id);
+        com.minion.core.agent.Session session=handle.session;
+        // WP20 §9.4.8：面板与 TodoRead、/tasks、SDK 事件读同一份清单（带清单版本）
         setIfChanged(board, com.minion.core.agent.TaskBoardModel.render(
-                com.minion.core.agent.TaskBoardModel.snapshot(handle.session,jobs)));
+                com.minion.core.agent.TaskBoardModel.snapshot(session,jobs),
+                com.minion.core.agent.TaskBoardModel.reconciliation(session),
+                com.minion.core.agent.TaskBoardModel.listVersion(session)));
     }
     private static TextArea area() { TextArea a=new TextArea(); a.setEditable(false); a.setWrapText(true); return a; }
     private static Tab tab(String title,javafx.scene.Node body) { Tab t=new Tab(title,body); t.setClosable(false); return t; }

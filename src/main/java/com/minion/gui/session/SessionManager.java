@@ -151,6 +151,9 @@ public class SessionManager {
         default void onIdeSelectionChanged(com.minion.core.bridge.IdeBridge.Selection selection) { }
         /** 会话被删除（deleteSession / deleteWorkspace 均通知，含非当前空间）：UI 清理页签与缓存 */
         default void onSessionDeleted(SessionHandle h) { }
+        /** WP20 §9.4：这个会话的任务清单或对账状态变了（模型线程 / 会话线程上回调，可能很密）。只带已经落盘的事实；
+         *  界面据此在 FX 线程合并刷新，不等下一次 1 秒轮询；后台会话只更新缓存，不重绘。 */
+        default void onTaskBoardChanged(SessionHandle h, com.minion.core.agent.TaskBoardEvent event) { }
         default void onSessionQueueChanged(SessionHandle h) { }
         /** W14：用户点了「任务结束」的气泡通知——对话已经打开（focusFromNotification 里），界面把主窗口提到前面 */
         default void onNotificationClicked(SessionHandle h) { }
@@ -465,6 +468,13 @@ public class SessionManager {
     public ToolPluginManager plugins() { return plugins; }
 
     public void addListener(Listener l) { listeners.add(l); }
+    /** 监听按组件生命周期解绑（WP20 §9.4.5：任务条 / 任务面板关掉时摘掉，旧会话的事件不再送到已销毁的界面） */
+    public void removeListener(Listener l) { listeners.remove(l); }
+
+    /** WP20 §9.4：清单事件转发给界面监听（事件对象不可变，各监听器共用一份） */
+    void notifyTaskBoardChanged(SessionHandle h, com.minion.core.agent.TaskBoardEvent event) {
+        for (Listener l : listeners) l.onTaskBoardChanged(h, event);
+    }
 
     void notifyTitleChanged(SessionHandle h) {
         for (Listener l : listeners) l.onSessionTitleChanged(h);

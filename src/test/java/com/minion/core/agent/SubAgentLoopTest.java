@@ -158,6 +158,34 @@ public class SubAgentLoopTest {
         assertTrue(saved.contains("子任务"));
     }
 
+    /** WP20 §9.6.8：子 Agent 仍不能修改根清单——它的 TodoRead 也只读得到自己的本地清单。
+     *  这里故意往子 Agent 的工具表里登记「主清单」的 TodoWrite / TodoRead，验证执行时被换成本地那一份。 */
+    @Test public void childTodoToolsOnlyEverSeeTheLocalListNotTheRootOne() throws Exception {
+        Config config=Config.load(tmp.getRoot().toPath());
+        TodoList parent=new TodoList(); parent.items.add(new TodoList.TodoItem("主任务",false));
+        ToolRegistry registry=new ToolRegistry();
+        registry.register(new com.minion.core.tools.TodoWriteTool(parent));
+        registry.register(new com.minion.core.tools.TodoReadTool(parent));
+        FakeLlmClient llm=new FakeLlmClient();
+        ToolCall write=new ToolCall(); write.id="w"; write.name="TodoWrite";
+        write.arguments="{\"items\":[{\"content\":\"子任务甲\",\"status\":\"in_progress\"}]}";
+        ToolCall read=new ToolCall(); read.id="r"; read.name="TodoRead"; read.arguments="{}";
+        llm.addTurnWithTools(Arrays.asList(write,read),null);
+        ToolCall mark=new ToolCall();mark.id="child-mark";mark.name="TodoWrite";mark.arguments="{\"action\":\"mark\",\"index\":0}";
+        llm.addTurnWithTools(Collections.singletonList(mark),null);llm.addTurn("子任务已完成");
+        SubAgentLoop sub=new SubAgentLoop("系统","仅子任务",tmp.getRoot().toString(),llm,registry,
+                new ConfirmGate(config,new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi());
+        sub.run();
+        assertTrue(sub.succeeded());
+        assertEquals("根清单没被子 Agent 改动",1,parent.items.size());
+        assertEquals("主任务",parent.items.get(0).text);
+        assertFalse(parent.items.get(0).done);
+        StringBuilder toolResults=new StringBuilder();
+        for(Message m:llm.requests.get(1).messages) if(m.role==Message.Role.TOOL&&m.content!=null) toolResults.append(m.content).append('\n');
+        assertTrue("子 Agent 读到的是自己的本地清单："+toolResults,toolResults.toString().contains("子任务甲"));
+        assertFalse("读不到主清单："+toolResults,toolResults.toString().contains("主任务"));
+    }
+
     @Test public void childHasIndependentCompactionAndAssignmentAnchor() throws Exception {
         Config config=Config.load(tmp.getRoot().toPath());
         FakeLlmClient llm=new FakeLlmClient(); ToolRegistry registry=new ToolRegistry();

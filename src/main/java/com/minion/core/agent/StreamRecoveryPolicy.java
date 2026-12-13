@@ -188,7 +188,7 @@ final class StreamRecoveryPolicy {
     static String repeatedControlAction(ToolCall call) {
         if (call == null || call.name == null) return null;
         String name = call.name.toLowerCase(java.util.Locale.ROOT);
-        if (!java.util.Arrays.asList("agentcontrol", "todowrite", "discovertools", "context", "skill")
+        if (!java.util.Arrays.asList("agentcontrol", "todowrite", "todoread", "discovertools", "context", "skill")
                 .contains(name)) return null;
         String rawArgs = call.arguments == null ? "{}" : call.arguments.trim();
         if ("agentcontrol".equals(name)) {

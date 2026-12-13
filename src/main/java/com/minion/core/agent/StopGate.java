@@ -282,7 +282,7 @@ public final class StopGate {
         for(Map.Entry<String,Receipt> entry:snapshot.receiptRefs.entrySet()) {
             Receipt receipt=entry.getValue();
             if(receipt==null||!receipt.ok||receipt.tool==null)continue;
-            if(Arrays.asList("AgentControl","TodoWrite","AskUserQuestion","Context","Skill","DiscoverTools").contains(receipt.tool))continue;
+            if(Arrays.asList("AgentControl","TodoWrite","TodoRead","AskUserQuestion","Context","Skill","DiscoverTools").contains(receipt.tool))continue;
             if("task".equals(receipt.tool)) {
                 if(!mutation && snapshot.reviewedChildren>0)latest=entry.getKey();
                 continue;

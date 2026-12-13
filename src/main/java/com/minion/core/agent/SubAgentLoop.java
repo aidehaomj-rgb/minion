@@ -55,6 +55,8 @@ public class SubAgentLoop {
     private List<Message> messages = new ArrayList<Message>();
     private final TodoList localTodos = new TodoList();
     private final Tool localTodoTool = new com.minion.core.tools.TodoWriteTool(localTodos);
+    /** WP20：子 Agent 的 TodoRead 只读它自己的本地清单——读不到、也改不了主清单（主清单没有登记在子 Agent 的工具表里） */
+    private final Tool localTodoReadTool = new com.minion.core.tools.TodoReadTool(localTodos);
 
     /** W13：子 Agent 的技能加载器（AgentLoop 注入；null = 这个入口不可用 Skill，保持原来的禁用）。只读加载：正文作为工具结果返回。 */
     public interface SkillLoader { ToolResult load(String name, String argsText, java.util.Map<String, String> named); }
@@ -901,9 +903,9 @@ public class SubAgentLoop {
 
     private void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
                             boolean withoutThinking, boolean forAction) throws LlmException {
-        // todowrite 在子 Agent 里是真实的本地工具；skill（W13 只读版本）的正文就是工具结果本身——
-        // 根控制面过滤会藏掉内部控制工具的调用与结果，这两个必须留在请求里
-        java.util.Set<String> childControls=new java.util.HashSet<String>(java.util.Arrays.asList("todowrite"));
+        // todowrite / todoread 在子 Agent 里是真实的本地清单工具；skill（W13 只读版本）的正文就是工具结果本身——
+        // 根控制面过滤会藏掉内部控制工具的调用与结果，这几个必须留在请求里
+        java.util.Set<String> childControls=new java.util.HashSet<String>(java.util.Arrays.asList("todowrite","todoread"));
         if (skillLoader != null) childControls.add("skill");
         List<Message> bounded = context.prepareForRequest(request,childControls);
         List<JsonObject> schemas=subAgentTools();
@@ -1238,6 +1240,7 @@ public class SubAgentLoop {
             }
             if ("Context".equals(call.name)) return ToolResult.error("子Agent不可访问或修改主会话上下文策略");
             Tool tool = "TodoWrite".equals(call.name) ? localTodoTool
+                    : "TodoRead".equals(call.name) ? localTodoReadTool
                     : "Skill".equals(call.name) ? localSkillTool : registry.get(call.name);
             if (tool == null) return ToolResult.error("工具不存在或已停用: " + call.name);
             JsonObject args;

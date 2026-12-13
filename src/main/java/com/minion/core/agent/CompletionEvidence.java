@@ -41,7 +41,7 @@ final class CompletionEvidence {
             for(String ref:step.receipts) {
                 TaskState.Evidence e=evidence.get(ref);
                 // These must be execution receipts, not plan/status control messages.
-                if(e==null||Arrays.asList("AgentControl","TodoWrite","Context","Skill","AskUserQuestion","DiscoverTools","task")
+                if(e==null||Arrays.asList("AgentControl","TodoWrite","TodoRead","Context","Skill","AskUserQuestion","DiscoverTools","task")
                         .contains(e.tool))return Collections.emptySet();
                 refs.add(ref);
             }

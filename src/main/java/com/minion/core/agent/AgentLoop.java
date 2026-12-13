@@ -603,6 +603,11 @@ public class AgentLoop {
         // restoreSession/startNewSession 原地装载保证引用持续有效——与旧 Main 接线语义一致；
         // 每会话独立 registry 下模型可见 todo 工具，此前仅 TaskTool 自动注册导致 TodoWrite 静默丢失）
         registry.register(new com.minion.core.tools.TodoWriteTool(session.todos));
+        // WP20 §9.4：只读的 TodoRead 与 TodoWrite 读同一份清单；根清单挂上宿主（修订 fence、落盘、事件），
+        // 清单事件经 ui 送到界面 / SDK——不触发模型轮
+        registry.register(new com.minion.core.tools.TodoReadTool(session.todos));
+        session.todos.bind(todoHost);
+        taskBoardEvents.subscribe(event -> ui.onTaskBoardChanged(event));
         // 后台工具（Monitor）的控制消息经 Session 转进本循环的轮边界通道，不再直写 session.messages
         session.controlNoticeSink = controlNoticeSink;
         this.askUserTool = new com.minion.core.tools.AskUserQuestionTool(new AgentUi() {
@@ -723,6 +728,33 @@ public class AgentLoop {
     ParentNotificationStore childNotifications;
     /** 绑给 Session.controlNoticeSink 的那一个实例：关闭时按引用比对解绑，不误摘别的循环绑上的 */
     final java.util.function.Consumer<Message> controlNoticeSink = this::queueControlNotice;
+
+    // ==================== WP20：任务清单的宿主与事件 ====================
+    /** 任务面板事件总线（每会话一条）。清单提交成功之后才发布；会话关闭时摘掉全部监听。 */
+    final TaskBoardEventBus taskBoardEvents = new TaskBoardEventBus(this::boardSessionId);
+    private String boardSessionId() { return session.id; }
+    public TaskBoardEventBus taskBoardEvents() { return taskBoardEvents; }
+    /** 根清单的宿主：当前任务与修订、落盘、证据回执、事件。子 Agent 的本地清单不挂宿主，碰不到这里。 */
+    final TodoListHost todoHost = new TodoListHost() {
+        @Override public String taskId() { return session.taskState == null ? null : session.taskState.id; }
+        @Override public long revision() { return session.taskState == null ? 1L : session.taskState.revision(); }
+        @Override public boolean inModelTurn() { return rootTurnActive; }
+        @Override public void persist() throws java.io.IOException { sessionLifecycle.persistSessionOrThrow(); }
+        @Override public java.util.Set<String> successfulReceiptIds() {
+            // 本任务、本修订下实际成功的根回执（Evidence.id）：清单项的证据引用只能从这里出
+            java.util.Set<String> ids = new java.util.HashSet<String>();
+            TaskState state = session.taskState;
+            synchronized (state) {
+                if (state.id == null) return ids;
+                long current = state.revision();
+                for (TaskState.Evidence e : state.evidence)
+                    if (e != null && e.success && e.id != null && state.id.equals(e.taskId)
+                            && (e.revision == null || e.revision == current) && (e.scope == null || "root".equals(e.scope))) ids.add(e.id);
+            }
+            return ids;
+        }
+        @Override public void publish(TaskBoardEvent event) { taskBoardEvents.publish(event); }
+    };
 
     // ==================== WP13：子 Agent 返回后、主 Agent 空闲时的续接 ====================
     /** 根回合是否在跑（任一线程可读）。空闲时入账的子 Agent 通知没人取，才需要请提交方续接。 */

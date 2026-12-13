@@ -287,7 +287,7 @@ public final class ChildTaskHost implements AutoCloseable {
     private void validateReview(ChildTaskCoordinator.Record r,List<String> ids)throws Exception {
         if(ids.isEmpty())throw new IOException("需主Agent实际读取/验证子结果后的receiptIds，不能以状态查询冒充复核");
         boolean fileRead=false;synchronized(state){for(String id:ids){TaskState.Evidence found=null;
-            for(TaskState.Evidence e:state.evidence)if(id.equals(e.id)&&"root".equals(e.scope)&&e.success&&Objects.equals(taskId,e.taskId)&&e.time>=r.finishedAt&&!Arrays.asList("AgentControl","task","TodoWrite","Context","DiscoverTools").contains(e.tool))found=e;
+            for(TaskState.Evidence e:state.evidence)if(id.equals(e.id)&&"root".equals(e.scope)&&e.success&&Objects.equals(taskId,e.taskId)&&e.time>=r.finishedAt&&!Arrays.asList("AgentControl","task","TodoWrite","TodoRead","Context","DiscoverTools").contains(e.tool))found=e;
             if(found==null)throw new IOException("回执不是子结果返回后的当前主任务实际成功动作: "+id);
             if(found.file!=null&&"unchanged".equals(found.file.verify()))for(FileEvidence expected:r.evidence)
                 if(Objects.equals(expected.path,found.file.path)&&Objects.equals(expected.sha256,found.file.sha256))fileRead=true;

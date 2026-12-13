@@ -43,7 +43,7 @@ public final class AgentToolPolicy {
         if(isolatedOutput!=null&&!ISOLATED_FILE_TOOLS.contains(n)
                 &&!(worktreeCommands&&WorktreeCommandPolicy.isSelfCheckTool(n)))return false;
         if(!allowed.isEmpty()&&!allowed.contains(n)) return false;
-        return !readOnly || Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","knowledge","todowrite","document","excel","artwork","git","artifactverification","skill").contains(n);
+        return !readOnly || Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","knowledge","todowrite","todoread","document","excel","artwork","git","artifactverification","skill").contains(n);
     }
     public boolean permits(String name, JsonObject args) {
         if(!visible(name)) return false;

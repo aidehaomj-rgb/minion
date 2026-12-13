@@ -7,7 +7,7 @@ import java.util.*;
 final class ProgressEvidencePolicy {
     private ProgressEvidencePolicy() {}
     static boolean controlOnly(String tool,String args) {
-        if(tool==null||Arrays.asList("TodoWrite","AgentControl","Context","Skill","AskUserQuestion","task","DiscoverTools","RuntimeJobs").contains(tool))return true;
+        if(tool==null||Arrays.asList("TodoWrite","TodoRead","AgentControl","Context","Skill","AskUserQuestion","task","DiscoverTools","RuntimeJobs").contains(tool))return true;
         if(!Arrays.asList("Process","DbMysql","DbPostgres","DbOracle","Logs","Permission","BrowserAction").contains(tool))return false;
         try {
             String action=JsonParser.parseString(args).getAsJsonObject().get("action").getAsString().trim().toLowerCase(Locale.ROOT);

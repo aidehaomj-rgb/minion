@@ -156,6 +156,21 @@ public final class TraceRecorder implements AgentUi {
         safely(() -> trace.emit("kv", SessionTrace.obj("change", change == null ? "" : change,
                 "prev_hit", previousHit, "hit", hit, "cache_hit", cacheHit)));
     }
+    /** WP20 §9.4：任务清单变了。只记摘要——种类、清单版本、对账状态、进度一句话和变更条目；不记整份清单 */
+    @Override public void onTaskBoardChanged(TaskBoardEvent event) {
+        safely(() -> {
+            if (event == null) return;
+            StringBuilder changes = new StringBuilder();
+            for (String change : event.changeSet) {
+                if (changes.length() > 0) changes.append("；");
+                changes.append(change);
+            }
+            trace.duringRun("todo", SessionTrace.obj("kind", event.kind == null ? "" : event.kind,
+                    "list_version", event.listVersion, "revision", event.revision,
+                    "reconciliation", event.reconciliationState == null ? "" : event.reconciliationState,
+                    "summary", SessionTrace.text(event.summary), "changes", SessionTrace.text(changes.toString())));
+        });
+    }
     @Override public void onTaskCompletionTime(String line) {
         safely(() -> trace.duringRun("completion", SessionTrace.obj("text", SessionTrace.text(line))));
     }

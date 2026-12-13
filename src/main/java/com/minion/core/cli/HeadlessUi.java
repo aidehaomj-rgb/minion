@@ -2,6 +2,7 @@ package com.minion.core.cli;
 
 import com.minion.core.agent.ModelRequestObservation;
 import com.minion.core.agent.RetryProgress;
+import com.minion.core.agent.TaskBoardEvent;
 import com.minion.core.agent.ToolBatchObservation;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.tools.ToolResult;
@@ -87,6 +88,10 @@ public final class HeadlessUi implements com.minion.core.agent.AgentUi {
     }
     @Override public void onCompressingChanged(boolean compressing){
         if(protocol!=null)protocol.compaction(sessionId,compressing);
+    }
+    /** WP20 §9.4：清单提交成功之后才到这里（内核保证「校验 → 改内存 → 落盘 → 发事件」的顺序，失败不发） */
+    @Override public void onTaskBoardChanged(TaskBoardEvent event){
+        if(protocol!=null&&event!=null)protocol.todoUpdated(event);
     }
     private static String clip(String value,int max){
         if(value==null)return "";

@@ -191,6 +191,8 @@ final class SessionLoader {
         });
         controller.setSteeringReceiptListener(receipt->manager.notifySteeringReceiptChanged(h,receipt));
         controller.setIntentGuardListener(notice->manager.notifyIntentGuardSuggested(h,notice));
+        // WP20 §9.4：任务清单事件 → 界面监听（任务条 / 任务面板据此立即刷新，不等 1 秒轮询）
+        controller.setTaskBoardListener(event->manager.notifyTaskBoardChanged(h,event));
         // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
         controller.setActivityListener(activity->manager.notifyActivity(h,activity));
         controller.setPhaseListener(phase->manager.notifyPhase(h,phase));
@@ -318,6 +320,8 @@ final class SessionLoader {
         });
         controller.setSteeringReceiptListener(receipt->manager.notifySteeringReceiptChanged(h,receipt));
         controller.setIntentGuardListener(notice->manager.notifyIntentGuardSuggested(h,notice));
+        // WP20 §9.4：任务清单事件 → 界面监听（任务条 / 任务面板据此立即刷新，不等 1 秒轮询）
+        controller.setTaskBoardListener(event->manager.notifyTaskBoardChanged(h,event));
         // 界面遥测转发（回合活动/内核相位 → 输入框上方状态条；纯展示，不参与任何判定）
         controller.setActivityListener(activity->manager.notifyActivity(h,activity));
         controller.setPhaseListener(phase->manager.notifyPhase(h,phase));

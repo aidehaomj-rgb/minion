@@ -56,7 +56,7 @@ public final class ReliabilityService {
     }
     public synchronized boolean permits(String name,JsonObject args) {
         if(!settings.strictCompatibility)return true;
-        if(Arrays.asList("Read","ViewImage","Glob","Grep","TodoWrite","AskUserQuestion","AgentControl","Context","task","DiscoverTools").contains(name))return true;
+        if(Arrays.asList("Read","ViewImage","Glob","Grep","TodoWrite","TodoRead","AskUserQuestion","AgentControl","Context","task","DiscoverTools").contains(name))return true;
         if("ArtifactVerification".equals(name))return ToolExecutionGuard.readOnly(name,args);
         if("Build".equals(name))return ToolExecutionGuard.readOnly(name,args);
         // Fixed document/spreadsheet workflows still pass their own path/operation gates.

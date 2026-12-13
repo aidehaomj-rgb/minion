@@ -110,7 +110,7 @@ public final class TaskWorkflow {
             if(receipts.isEmpty())throw new IllegalArgumentException("步骤验收需本任务实际成功工具证据ID");
             for(String ref:receipts) {
                 boolean found=false;for(int i=Math.max(0,s.receiptOffset);i<state.evidence.size();i++){TaskState.Evidence e=state.evidence.get(i);if(ref.equals(e.id)&&Objects.equals(taskId,e.taskId)&&e.success&&"root".equals(e.scope)
-                        && !Arrays.asList("AgentControl","TodoWrite","Context","Skill","AskUserQuestion","DiscoverTools").contains(e.tool))found=true;
+                        && !Arrays.asList("AgentControl","TodoWrite","TodoRead","Context","Skill","AskUserQuestion","DiscoverTools").contains(e.tool))found=true;
                 }
                 if(!found)throw new IllegalArgumentException("证据不属于当前任务或不是有效成功回执: "+ref);
             }

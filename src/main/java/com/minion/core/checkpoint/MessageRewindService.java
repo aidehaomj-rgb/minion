@@ -125,14 +125,20 @@ public final class MessageRewindService {
             com.minion.core.agent.TaskState previousTaskState = session.taskState;
             com.minion.core.agent.TaskState rewoundTaskState = new com.minion.core.agent.TaskState();
             if (previousTaskState != null) rewoundTaskState.qaLedger = previousTaskState.qaLedger;
+            // WP20 §9.3：清单同样是执行状态——被移除那段对话里登记的清单项不能留成当前计划（原地清空，工具手里的引用不变）
+            com.minion.core.agent.TodoList previousTodos = session.todos == null ? null : session.todos.detachedCopy();
             session.taskState = rewoundTaskState;
+            // 先只改内存、不发事件：写前日志成功之后才通知界面（失败就原样恢复，界面不会看到「已清空」的中间状态）
+            if (session.todos != null) session.todos.clear(false);
             if (sessions != null) {
                 try {
                     // Journal first: save() alone would replay the removed tail on the next load.
-                    // compact also snapshots taskState, so the reset above must precede this write.
+                    // compact also snapshots taskState and the todo list, so the resets above must precede this write.
+                    // 对话和清单在同一条 compact 事件里回退（WP20 §9.3），不分两次写
                     sessions.recordCompactionTransition(session, after);
                 } catch (IOException persistenceFailure) {
                     session.taskState = previousTaskState;
+                    if (session.todos != null && previousTodos != null) session.todos.adopt(previousTodos);
                     if (restored != null && !restored.backupIds.isEmpty()) {
                         try {
                             checkpoints.restoreAnchors(restored.backupIds);
@@ -148,10 +154,12 @@ public final class MessageRewindService {
             session.messages = after;
             result.messagesAfter = after.size();
             if (session.readState != null) session.readState.contextLedger().invalidateAll();
+            if (session.todos != null && previousTodos != null && !previousTodos.items.isEmpty()) session.todos.publishCurrent("clear");
             result.notes.add("summarize".equals(mode)
                     ? "对话已截断到目标消息（当前版本未调用模型生成摘要，不把它冒称为语义压缩）"
                     : "对话已回退到目标消息（保留目标消息；原事件仍保留在审计日志中）");
             result.notes.add("任务执行状态已重置，不沿用被移除消息之后的完成状态、证据、子Agent或暂停码；会话级已答问题台账保留");
+            result.notes.add("任务清单已清空：被移除那段对话里登记的清单项不再当作当前计划；此前的清单仍留在会话写前日志里可供核对");
         }
         result.ok = true;
         return result;

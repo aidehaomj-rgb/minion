@@ -71,6 +71,11 @@ final class SessionEventJournal {
         Event e = base(session, "compact");
         e.messages = gson.fromJson(gson.toJson(after), Message[].class);
         if (session.taskState != null) e.taskState = gson.fromJson(gson.toJson(session.taskState), TaskState.class);
+        // WP20 §9.3：对话被整体替换（回退 / 压缩交接）时，会话的其余状态随同一条事件落下——回退对话会把任务清单一起重置，
+        // 必须和「对话已截断」在同一条事件里，否则分两次写、后一次失败，重启后会把被移除那段对话的清单读回来。
+        // 旧日志的 compact 事件没有 state，重放时照旧只换消息。
+        e.state = gson.fromJson(stateGson.toJson(session), Session.class);
+        e.state.messages = null;
         write(e);
     }
 
@@ -102,6 +107,8 @@ final class SessionEventJournal {
             if ("compact".equals(e.kind)) {
                 session.messages = new ArrayList<Message>();
                 if (e.messages != null) for (Message m : e.messages) session.messages.add(m);
+                // 新日志才带：对话被整体替换那一刻的会话状态（任务清单等），和消息在同一条事件里
+                if (e.state != null) applyState(session, e.state);
             } else if ("message".equals(e.kind)) {
                 boolean replaced = false;
                 for (int i = 0; i < session.messages.size(); i++) {

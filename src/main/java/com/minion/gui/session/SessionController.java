@@ -5,6 +5,7 @@ import com.minion.core.agent.AgentUi;
 import com.minion.core.agent.IntentGuardNotice;
 import com.minion.core.agent.RetryProgress;
 import com.minion.core.agent.SteeringReceipt;
+import com.minion.core.agent.TaskBoardEvent;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.llm.Message;
 import com.minion.core.llm.ToolCall;
@@ -55,6 +56,14 @@ public class SessionController implements AgentUi {
     public void setArtifactListener(java.util.function.Consumer<String> l) { this.artifactListener = l; }
 
     private volatile Consumer<SteeringReceipt> steeringReceiptListener;
+
+    /** WP20 §9.4：任务清单事件（清单提交成功之后才发，可能来自工具线程）；会话所属 Manager 注入 */
+    private volatile Consumer<TaskBoardEvent> taskBoardListener;
+    public void setTaskBoardListener(Consumer<TaskBoardEvent> l) { this.taskBoardListener = l; }
+    @Override public void onTaskBoardChanged(TaskBoardEvent event) {
+        Consumer<TaskBoardEvent> listener = taskBoardListener;
+        if (listener != null && event != null) listener.accept(event);
+    }
 
     /** 会话所属 Manager 注入；回调携带独立副本，不与事件流共享可变回执。 */
     public void setSteeringReceiptListener(Consumer<SteeringReceipt> listener) {
@@ -325,7 +334,7 @@ public class SessionController implements AgentUi {
     static boolean hiddenControlTool(String name) {
         if (name == null) return false;
         String normalized=name.toLowerCase(java.util.Locale.ROOT);
-        return normalized.equals("agentcontrol") || normalized.equals("todowrite")
+        return normalized.equals("agentcontrol") || normalized.equals("todowrite") || normalized.equals("todoread")
                 || normalized.equals("discovertools") || normalized.equals("context")
                 || normalized.equals("skill");
     }

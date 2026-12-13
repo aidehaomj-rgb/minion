@@ -89,8 +89,10 @@ public class SessionControllerTest {
         controller.onToolResult("AgentControl",ToolResult.success("registered"));
         controller.onToolCall("TodoWrite",args);
         controller.onToolResult("TodoWrite",ToolResult.success("ok"));
+        controller.onToolCall("TodoRead",new com.google.gson.JsonObject());controller.onToolResult("TodoRead",ToolResult.success("{}"));
         assertTrue(controller.eventList().snapshot().isEmpty());
         assertTrue(SessionController.hiddenControlTool("DiscoverTools"));
+        assertTrue("TodoRead 是控制工具，不进对话",SessionController.hiddenControlTool("TodoRead"));
         assertFalse(SessionController.hiddenControlTool("Read"));
     }
 

@@ -808,6 +808,7 @@ public class ContextManager {
         if (name == null) return false;
         String normalized=name.toLowerCase(java.util.Locale.ROOT);
         return normalized.equals("agentcontrol") || normalized.equals("todowrite")
+                || normalized.equals("todoread")
                 || normalized.equals("discovertools") || normalized.equals("context")
                 || normalized.equals("skill");
     }

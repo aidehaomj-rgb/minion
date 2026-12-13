@@ -127,6 +127,8 @@ final class StopAdjudicator {
         com.google.gson.JsonArray outputs=probe.facts(outputFiles,64);
         facts.add("outputFiles",outputs);
         facts.addProperty("todos",session.todos.render());facts.addProperty("toolsUsed",!receipts.isEmpty()||!current.isEmpty());
+        facts.addProperty("todoTaskRevision",session.todos.revision());facts.addProperty("todoListVersion",session.todos.listVersion());
+        facts.addProperty("todoReconciliation",session.todos.reconciliationState());
         facts.addProperty("structured",hasStructuredWork());
         TaskValidation.Probe validation=new TaskValidation.Probe(evidencePathAllowed);
         com.google.gson.JsonArray validationSnapshot=validation.summaries(session.taskState);
@@ -177,15 +179,14 @@ final class StopAdjudicator {
                 if(!workflowReason.isEmpty())reasons.add(workflowReason);
             }
         }
+        // WP20 §9.4.8：门禁、界面、/tasks、TodoRead 读同一份清单。只数当前清单里的项；被新修订取代的旧项是历史，不算欠账
         if (ctx.hasPendingTodos.getAsBoolean()) {
-            String todo = session.todos.render();
-            int done = 0, total = 0;
-            for (String line : todo.split("\\r?\\n")) {
-                String value = line.trim();
-                if (value.contains("[x]") || value.contains("[X]")) { done++; total++; }
-                else if (value.contains("[ ]")) total++;
-            }
-            reasons.add("主任务待办尚未完成（" + done + "/" + total + "）");
+            int[] progress = session.todos.progress();
+            reasons.add("主任务待办尚未完成（" + progress[0] + "/" + progress[1] + "）");
+        } else if (session.todos.takeReplanNotice()) {
+            // §9.3：用户补充把任务推进到新修订、清单还没重规划——明确提醒一次「先更新清单」，不无限重复旧项
+            reasons.add("用户补充之后任务已是新修订，上一版清单已作废、不再是欠账，但新修订还没有清单：请先用 TodoWrite 提交新修订的全量清单"
+                    + "（仍然适用的项带原 id，写明 updateReason），再继续执行");
         }
         RuntimeJobRegistry jobs=ctx.runtimeJobs;
         if(ctx.runtimeJobProblem!=null)reasons.add(ctx.runtimeJobProblem);

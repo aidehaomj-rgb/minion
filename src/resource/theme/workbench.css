@@ -752,6 +752,15 @@
     -fx-background-color: -wb-elevated; -fx-background-radius: 4; -fx-padding: 1 6 1 6;
 }
 .minion-workbench .task-strip-chip-active { -fx-background-color: -wb-highlight; -fx-text-fill: -wb-accent-strong; }
+/* WP20 §9.5：待复核 / 失败 / 已关闭（取消、未知、已过期）与「完成」分开配色，不再一律显示成 ✓ */
+.minion-workbench .task-strip-icon-review { -fx-text-fill: -wb-warn; }
+.minion-workbench .task-strip-icon-failed { -fx-text-fill: -wb-danger; }
+.minion-workbench .task-strip-icon-closed { -fx-text-fill: -wb-muted; }
+.minion-workbench .task-strip-row-title-review { -fx-text-fill: -wb-warn; }
+.minion-workbench .task-strip-row-title-failed { -fx-text-fill: -wb-danger; }
+.minion-workbench .task-strip-row-title-closed { -fx-text-fill: -wb-muted; -fx-strike-through: true; }
+.minion-workbench .task-strip-chip-review { -fx-background-color: -wb-warn-bg; -fx-text-fill: -wb-warn; }
+.minion-workbench .task-strip-chip-failed { -fx-background-color: -wb-danger-bg; -fx-text-fill: -wb-danger; }
 .minion-workbench .task-strip-more { -fx-text-fill: -wb-link; -fx-font-size: 11px; -fx-cursor: hand; -fx-padding: 2 8 0 8; }
 
 /* I3 任务面板美化：子Agent表格卡片化、状态中文徽标、台账等宽字、底部反馈弱化 */

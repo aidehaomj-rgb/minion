@@ -184,6 +184,7 @@ final class RuntimeConfigurer {
                 ToolRegistry tools=manager.toolAssembler.newRegistry(ctx,child,isolated,
                         com.minion.core.team.TeamTools.RegistrationRole.NONE);
                 tools.register(new com.minion.core.tools.TodoWriteTool(child.todos));
+                tools.register(new com.minion.core.tools.TodoReadTool(child.todos));   // WP20：子 Agent 读自己的本地清单（执行时由 SubAgentLoop 换成本地那一份）
                 AgentRuntime runtime=new AgentRuntime(client,mc.displayName,safe,mc.compressThreshold,mc.maxOutputTokens,mc.stableContextTokens,tools,isolated,true);
                 runtime.onClose(() -> releaseChildRuntime(child.id));
                 return runtime;

@@ -385,10 +385,7 @@ final class TurnDriver {
     }
 
     boolean hasPendingTodos() {
-        synchronized(agentLoop.session.todos) {
-            for (TodoList.TodoItem item : agentLoop.session.todos.items) if (!item.done) return true;
-        }
-        return false;
+        return agentLoop.session.todos.hasOpenItems();   // WP20：以 status 为准；待重规划时当前清单为空，被取代的旧项不算欠账
     }
 
     StopGate.Decision evaluateStop(StopGate.Snapshot snapshot) {

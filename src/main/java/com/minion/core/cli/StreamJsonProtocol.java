@@ -3,6 +3,8 @@ package com.minion.core.cli;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.minion.core.agent.ModelRequestObservation;
+import com.minion.core.agent.TaskBoardEvent;
+import com.minion.core.agent.TodoList;
 import com.minion.core.agent.ToolBatchObservation;
 
 import java.io.PrintStream;
@@ -22,6 +24,7 @@ import java.io.PrintStream;
  * <li>{@code request} / {@code tool_batch} / {@code child} / {@code compaction} / {@code retry}：请求级观测
  *     （2026-12-06，Win7 内网适配 T3），只做记录、不影响任何判定，带发出时间 {@code ts}，
  *     供冒烟与评测核对 finish_reason、耗时、token、重试与并行情况
+ * <li>{@code todo_updated}：任务清单事件（WP20 §9.4），带版本化的权威快照、清单版本与变更集
  * </ul>
  * 每条消息均附 {@code protocolVersion}（当前 1）。
  */
@@ -241,6 +244,32 @@ public final class StreamJsonProtocol {
         if (detail != null) o.addProperty("detail", detail.length() > 500 ? detail.substring(0, 500) : detail);
         o.addProperty("ts", System.currentTimeMillis());
         emit("retry", o);
+    }
+
+    /**
+     * WP20 §9.4.6：任务清单事件（版本化）。清单内容或对账状态真的变了才发；{@code snapshot} 与 TodoRead、界面、/tasks 读到的是同一份，
+     * 带 {@code list_version}——宿主和 SDK 据此对版本，不用解析 [x] 文本。{@code kind=todo_updated} 是清单内容变了，
+     * {@code reconciliation} 只是「用户引导到达 / 修订推进 / 清单待重规划」这类对账状态变了。
+     */
+    public void todoUpdated(TaskBoardEvent event) {
+        if (event == null) return;
+        JsonObject o = new JsonObject();
+        o.addProperty("schema_version", TodoList.SCHEMA_VERSION);
+        o.addProperty("session_id", event.sessionId);
+        if (event.taskId != null) o.addProperty("task_id", event.taskId);
+        o.addProperty("revision", event.revision);
+        o.addProperty("list_version", event.listVersion);
+        o.addProperty("board_version", event.boardVersion);
+        o.addProperty("kind", event.kind);
+        o.addProperty("reconciliation_state", event.reconciliationState);
+        if (event.updateReason != null) o.addProperty("update_reason", event.updateReason);
+        o.addProperty("summary", event.summary);
+        com.google.gson.JsonArray changeSet = new com.google.gson.JsonArray();
+        for (String change : event.changeSet) changeSet.add(change);
+        o.add("change_set", changeSet);
+        o.add("snapshot", event.snapshot);
+        o.addProperty("ts", System.currentTimeMillis());
+        emit("todo_updated", o);
     }
 
     /** result 终结消息 */

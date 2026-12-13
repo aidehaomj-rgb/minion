@@ -349,7 +349,7 @@ public final class TaskState {
         if(active>0)handoff.append("\n仍有 ").append(active).append(" 个运行/排队子Agent（不是完成证据）:")
                 .append(live).append(active>8?"\n更多用 AgentControl child_status 分页核对。":"");
         if(workflow!=null && java.util.Objects.equals(workflow.taskId,id) && workflow.revision==revision()) handoff.append("\n当前修订的版本化步骤:\n").append(clip(workflow.render(),5000));
-        if(todos!=null) handoff.append("\n当前主任务清单（[x]不重做；[ ]仅在不违背最新要求时继续）:\n").append(clip(todos.render(),3500));
+        if(todos!=null) { todos.align(id, revision()); handoff.append("\n当前主任务清单（[x]不重做；[ ]仅在不违背最新要求时继续）:\n").append(clip(todos.render(),3500)); }
         int count=0;
         for(int i=evidence.size()-1;i>=0&&count<3;i--) {
             Evidence e=evidence.get(i);if(id==null||!id.equals(e.taskId)||e.revision==null||e.revision!=revision())continue;count++;
@@ -667,7 +667,10 @@ public final class TaskState {
                 b.append("- 问: ").append(clip(e.question,200)).append(" → 答: ").append(clip(e.answer,300)).append('\n');
             }
         }
-        if (todos != null) b.append("\n主任务清单（子Agent不可修改）:\n").append(clip(todos.render(),6000));
+        if (todos != null) {
+            todos.align(id, revision());   // WP20 §9.4.7：模型读到的是当前任务、当前修订的清单（只动内存，锁序 taskState → todos 不变）
+            b.append("\n主任务清单（子Agent不可修改）:\n").append(clip(todos.render(),6000));
+        }
         if (latestProgress != null) b.append("\n最近进度/断点（模型陈述，需工具验证）:\n").append(latestProgress);
         if(stopDecision!=null)b.append("\n最近结束核验 [").append(stopDecision.status).append("] ")
                 .append(clip(stopDecision.reason,1000)).append("；无进展次数: ").append(stopDecision.noProgress);

@@ -149,7 +149,7 @@ public class ContextManagerTest {
     @Test public void requestProjectionKeepsOnlyTheLatestTwoCoordinationResultsAndHidesOtherControls() {
         ContextManager cm=new ContextManager(1000000,0.9,12,new FakeLlmClient(),0);
         List<Message> history=new ArrayList<Message>();history.add(Message.user("检查文件"));
-        String[] names={"AgentControl","TodoWrite","AgentControl","AgentControl","Context"};
+        String[] names={"AgentControl","TodoWrite","TodoRead","AgentControl","AgentControl","Context"};
         for(int i=0;i<names.length;i++){
             ToolCall call=new ToolCall();call.id="c"+i;call.name=names[i];call.type="function";call.arguments="{}";
             Message assistant=Message.assistant(null);assistant.toolCalls=new ArrayList<ToolCall>();assistant.toolCalls.add(call);
@@ -157,7 +157,7 @@ public class ContextManagerTest {
         }
         List<Message> prepared=cm.prepareForRequest(history);
         StringBuilder seen=new StringBuilder();for(Message m:prepared)if(m.role==Message.Role.TOOL)seen.append(m.content).append(',');
-        assertEquals("r2,r3,",seen.toString());   // 第 0 次 AgentControl 与 TodoWrite / Context 都不进请求
+        assertEquals("r3,r4,",seen.toString());   // 第 0 次 AgentControl 与 TodoWrite / Context 都不进请求
     }
 
     @Test public void requestProjectionBoundsLargeCurrentToolOutput() {

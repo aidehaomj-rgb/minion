@@ -75,6 +75,70 @@ public class MessageRewindServiceTest {
         assertEquals(1, result.backupIds.size());
     }
 
+    // ---- WP20 §9.3 / §9.6 第 6 条：回退对话时清单随任务状态一起重置，不把被移除那段对话的清单留在当前 ----
+
+    @Test public void conversationRewindClearsTheTodoListRegisteredAfterTheTargetMessage() throws Exception {
+        setup();
+        Message target = user("target");
+        session.todos.replace(Arrays.asList(new com.minion.core.agent.TodoList.TodoItem("目标之后才登记的项", false)));
+        session.messages.add(Message.assistant("later"));
+        long listVersion = session.todos.listVersion();
+
+        MessageRewindService.Result result = service.rewind(session, target.eventId, "conversation", null);
+
+        assertTrue(result.ok);
+        assertEquals(1, session.messages.size());
+        assertEquals("清单随任务状态一起重置", 0, session.todos.items.size());
+        assertTrue(result.notes.toString(), result.notes.toString().contains("任务清单已清空"));
+        assertEquals("内容变了（清空），清单版本照常递增：宿主不会把清空后的清单当成之前那一份", listVersion + 1,
+                session.todos.listVersion());
+    }
+
+    @Test public void codeOnlyRewindLeavesTheTodoListAlone() throws Exception {
+        setup();
+        Message target = user("target");
+        session.todos.replace(Arrays.asList(new com.minion.core.agent.TodoList.TodoItem("仍在进行的项", false)));
+        service.rewind(session, target.eventId, "code", null);
+        assertEquals("只回退代码：对话和清单都不动", 1, session.todos.items.size());
+    }
+
+    @Test public void rewindSurvivesRestartWithoutBringingTheRemovedTodoListBack() throws Exception {
+        setup();
+        SessionStore store = new SessionStore(tmp.newFolder("sessions").toPath());
+        Message target = user("target");
+        session.todos.replace(Arrays.asList(new com.minion.core.agent.TodoList.TodoItem("目标之后才登记的项", true)));
+        session.messages.add(Message.assistant("later"));
+        store.save(session);                       // 带这份清单的会话快照
+
+        assertTrue(service.rewind(session, target.eventId, "conversation", store).ok);
+
+        Session reloaded = store.load(session.id);
+        assertEquals(1, reloaded.messages.size());
+        assertEquals("重启后不会把被移除那段对话的清单读回来", 0, reloaded.todos.items.size());
+    }
+
+    @Test public void aFailedJournalWriteLeavesTheTodoListUntouched() throws Exception {
+        setup();
+        Message target = user("target");
+        session.todos.replace(Arrays.asList(new com.minion.core.agent.TodoList.TodoItem("登记过的项", true)));
+        session.messages.add(Message.assistant("later"));
+        long listVersion = session.todos.listVersion();
+        SessionStore failing = new SessionStore(tmp.newFolder("sessions").toPath()) {
+            @Override public void recordCompactionTransition(Session s, java.util.List<Message> after) throws IOException {
+                throw new IOException("日志写不进去");
+            }
+        };
+        try {
+            service.rewind(session, target.eventId, "conversation", failing);
+            fail("日志写不进去应该抛出来");
+        } catch (IOException expected) {
+            assertEquals("对话没被截断", 2, session.messages.size());
+            assertEquals("清单原样恢复（还是原地那一份）", 1, session.todos.items.size());
+            assertTrue(session.todos.items.get(0).done);
+            assertEquals("清单版本也回到修改前（这次清空没人看见过）", listVersion, session.todos.listVersion());
+        }
+    }
+
     @Test public void oneExternalConflictPreventsEveryFileAndConversationFromChanging() throws Exception {
         setup();
         Path a = work.resolve("a.txt"), b = work.resolve("b.txt");

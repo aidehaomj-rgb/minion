@@ -1514,11 +1514,9 @@ public class MainWindow {
                         sb.append(" compact余").append((compactAt - used) * 100 / compactAt).append("%");
                     }
                 }
-                int pendingTodos = 0;
-                synchronized (h.session.todos) {
-                    for (com.minion.core.agent.TodoList.TodoItem t : h.session.todos.items)
-                        if (!t.done) pendingTodos++;
-                }
+                // WP20：按 status 数当前清单里没完成的项（进行中 + 待办）；被新修订取代的旧项不算欠账
+                int[] todoProgress = h.session.todos.progress();
+                int pendingTodos = todoProgress[1] - todoProgress[0];
                 if (pendingTodos > 0) sb.append(" 待办").append(pendingTodos);
             }
             // 自定义 statusLine（异步：不阻塞 FX 线程——后台线程执行命令，结果 runLater 更新）

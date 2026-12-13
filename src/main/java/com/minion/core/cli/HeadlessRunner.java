@@ -430,7 +430,7 @@ public final class HeadlessRunner {
     }
 
     /** 无界面的固定安全子集（Read / Glob / Grep / 写入类 / Bash / Files / Git / NotebookEdit / StructuredOutput），受 --allowedTools 过滤。
-     *  Task / Skill / TodoWrite 三个控制工具由 AgentLoop 构造时自己注册；团队、LSP、WebFetch、Office 这些只在界面的 ToolAssembler 里 */
+     *  Task / Skill / TodoWrite / TodoRead 几个控制工具由 AgentLoop 构造时自己注册；团队、LSP、WebFetch、Office 这些只在界面的 ToolAssembler 里 */
     static ToolRegistry newRegistry(Workspace workspace,Config config,
             com.minion.core.security.ReadStateStore readState,java.util.List<String> allowedTools,
             String checkpointSessionId){

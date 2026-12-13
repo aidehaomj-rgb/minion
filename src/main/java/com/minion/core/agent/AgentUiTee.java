@@ -89,6 +89,10 @@ public final class AgentUiTee implements AgentUi {
         if (first != null) first.onChildEvent(id, kind, text, data);
         if (second != null) second.onChildEvent(id, kind, text, data);
     }
+    @Override public void onTaskBoardChanged(TaskBoardEvent event) {
+        if (first != null) first.onTaskBoardChanged(event);
+        if (second != null) second.onTaskBoardChanged(event);
+    }
     @Override public void onStatsLine(String line) {
         if (first != null) first.onStatsLine(line);
         if (second != null) second.onStatsLine(line);

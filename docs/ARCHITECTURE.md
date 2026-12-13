@@ -65,7 +65,7 @@ com.minion
 | AgentLoop | 主循环：追加消息 → 估算/压缩 → 流式请求 → 工具执行 → 落盘；轮数上限 DEFAULT_ROUND_LIMIT=1000；TaskTool 在此注册；每轮结束经 ui.onStatsLine 发射统计行（StatsLine 格式化，正常/错误/中断路径均发射） |
 | SubAgentLoop | 子 agent：独立 system prompt + 消息数组 + 完整工具集，但不注册 task 工具（防无限递归）；独立刹车：轮数上限（`agent.child.roundLimit` 默认 100）、执行时限（默认 10 分钟）、连续空转上限（`agent.child.maxEmptyRounds` 默认 2 → output_limit）、单次运行 token 上限（`agent.child.maxTokensPerRun` 默认 0 = 不限）、连续工具失败 / 权限拒绝熔断；撞单次输出上限时按 §1.4 升档续写 |
 | Session | 会话状态：消息列表、统计（pendingSupplements 运行中补充队列 + pendingSupplementImages 补充图片队列，随会话落盘） |
-| TodoList | 任务清单（TodoWrite 工具的后端） |
+| TodoList | 任务清单（TodoWrite / TodoRead 工具的后端）。WP20 起是版本化清单：稳定 id、`pending / in_progress / completed` 三态、优先级、`activeForm`、绑定的任务与修订、清单版本 `listVersion`、对账状态（`current / pending_guidance / required`）。写入一律经 `TodoList.write`：校验（不合法整条拒绝）→ 改内存 → 记写前日志（失败恢复到修改前）→ 发事件。用户引导把任务修订推进后，旧清单转「待重规划」：旧项进历史、未结的标 `superseded`，不再算欠账 |
 | SystemPromptBuilder | system prompt 组装：内置提示词 → 项目主说明文件（未配置则整段不注入）→ 技能列表 → 已加载技能 |
 | StatsLine | 统计行格式化：耗时 · in/out/thinking（UsageTracker 会话累计）· ctx 上下文占比（"⏱ " 前缀由 GUI 渲染层剥离为计时器图标）；formatTokens 缩写（<1000 原样/整千 "900k"/≥10 万整 k/其余 "7.8k"） |
 
@@ -229,6 +229,7 @@ com.minion
 - **文件链接菜单**：`gui/artifact/LocalFileLinks`——目录能打开文件夹、能定位；文件多了“用其他程序打开…”（选一个程序，以该文件为参数启动）；可执行 / 脚本文件的菜单把能做的放到最前面，末尾保留禁用的说明项，不从聊天链接自动运行。
 - **回复大纲**：`gui/chat/ReplyOutline` + `ReplyCard` 头部的“大纲”按钮。只对已定稿并切成排版视图的回复生成，标题少于 3 个不出。
 - **无界面模式（`core/cli`）的请求级观测**：`AgentUi.onModelRequest / onChildModelRequest / onToolBatch` 是默认空实现的记录回调，`HeadlessUi` 把它们写成 stream-json 的 `request` / `tool_batch` / `child` / `compaction` / `retry` 事件（带 `ts`）。`request` 以 `session_id + task_id + agent=root/child:<id>` 关联同一根任务的主/子模型调用；`task_id` 是可选观测字段，不参与权限或完成判定。子 Agent 的请求观测**不能**走 `onChildEvent`：`SessionController` 用 `EventList.Kind.valueOf` 解析事件类型，新类型会抛异常。观测只含关联 ID、计数与耗时，不含正文、参数、地址或凭据。
+- **任务清单事件（WP20）**：`AgentUi.onTaskBoardChanged(TaskBoardEvent)` 是默认空实现的记录回调，清单提交成功之后由 `TaskBoardEventBus` 发出（`TaskBoardEventBus` 只做通知，不触发模型轮；板面版本 `boardVersion` 在整个进程内递增不回退，迟到的旧事件据此丢弃）。界面：`SessionController` → `SessionManager.Listener.onTaskBoardChanged` → 任务条 / 任务面板在 FX 线程合并重绘（`gui/TaskBoardRefresh`；重绘读会话里的权威快照，事件只是「该重画了」的提示；1 秒轮询保留作兜底）。无界面：`HeadlessUi` 写成 stream-json 的 **`todo_updated`** 事件，字段：`session_id`、`task_id`、`revision`、`list_version`、`board_version`、`kind`（`todo_updated` = 清单内容变了；`reconciliation` = 只是对账状态变了）、`reconciliation_state`、`update_reason`、`summary`、`change_set`（一行一条的变更描述）、`snapshot`（与 TodoRead 同一份结构的快照：`schemaVersion` 2、`items[]`、`previousRevisionItems[]`、`completed` / `total` 等）、`ts`；`protocolVersion` 仍是 1（新增事件类型，向后兼容）。TodoWrite 的结果文本末尾另有一行 `{"todo_update":{"ok","changed","listVersion","reconciliationState","changeSet"}}`，宿主读它，不用解析 `[x]`。时间轴里记成 `todo`（只记摘要，见 W18）。
 - **压缩交接与项目指令回退**：`TaskState.compactionHandoff` 在压缩后首请求显式携带运行/排队子 Agent、转录路径、`taskId/latestUserEventId` 和 `Memory.read_task/read_history` 检索提示，已结束任务不冒充 running。`InstructionLoader` 的项目层按 `MINION.md → AGENTS.md → CLAUDE.md` 选择，父目录/子目录发现、realpath 去重、rules、本地覆盖和导入规则不变。
 - **无界面模式取哪个模型**：`core/config/HeadlessModelConfig`——`--model` 命中 `model.json` → `config.properties` 有非空 `model.key` → `model.json` 的默认模型 → `config.properties`；`--config model.*` 叠加其上。`ModelManager.loadReadOnly` 只读（不生成、不备份、不迁移、不写盘）。`HeadlessRunner` 与界面读同一份模型能力档案（工作区 `.minion/model-capabilities`），这是只读工具批量试用的前提。
 - **`--config key=value`**：`core/config/ConfigOverrides` → `Config.setTransient`（只驻留内存）。不能走 `Config.set`，它会写回 jar 同目录的 `config.properties`。覆盖项也可以经环境变量 `MINION_CONFIG` 交给进程（一行一条 `key=value`；两边都写了的，命令行的赢）：`minion eval --run` 起的每个子进程走的就是这条通道，密钥不进命令行（2026-12-09 审计 P1 #20）。
@@ -677,6 +678,7 @@ com.minion
 | `compaction` / `context` / `phase` | 上下文压缩开始 / 结束、上下文占用、阶段切换 |
 | `retry` / `retry_end` | 重试（第几次、HTTP 码、标签、返回体预览）与结束 |
 | `notice` / `ask` / `artifact` | 告警与错误、向用户提问的开始 / 结束、产物登记 |
+| `todo` | 任务清单提交或对账状态变化（WP20）：`kind`、`list_version`、`revision`、`reconciliation`、进度一句话 `summary`、变更条目 `changes`。只记摘要，不记整份清单 |
 | `stop` | StopGate 的一次判定：状态、类型、依据来源、理由、下一步、是否有效、是否无进展、复核失败是否可恢复、证据条数、任务 id |
 | `completion` / `cut` | 任务完成耗时；超过上限，后面没有记录 |
 

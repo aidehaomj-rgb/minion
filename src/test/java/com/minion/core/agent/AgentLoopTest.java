@@ -958,7 +958,9 @@ public class AgentLoopTest {
         item.addProperty("text", "新任务");
         items.add(item);
         args.add("items", items);
-        tool.execute(args);
+        // WP20 §9.2：不带 expected* 的写入只在模型回合的串行工具上下文里允许——这里模拟回合内的工具执行
+        loop.rootTurnActive = true;
+        try { tool.execute(args); } finally { loop.rootTurnActive = false; }
         assertEquals(1, loop.session().todos.items.size());
         assertEquals("新任务", loop.session().todos.items.get(0).text);
     }
@@ -990,7 +992,9 @@ public class AgentLoopTest {
         item.addProperty("text", "恢复后的新任务");
         items.add(item);
         args.add("items", items);
-        tool.execute(args);
+        // WP20 §9.2：同上，模拟回合内的工具执行（回合之外必须带 expected*）
+        loop.rootTurnActive = true;
+        try { tool.execute(args); } finally { loop.rootTurnActive = false; }
         assertEquals(1, loop.session().todos.items.size());
         assertEquals("恢复后的新任务", loop.session().todos.items.get(0).text);
         // usage 统计同样原地复制：恢复前捕获的引用能看到恢复后的统计（换实例则为 0）

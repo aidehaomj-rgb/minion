@@ -227,6 +227,7 @@ final class SessionLifecycle {
             }
         } }
         agentLoop.advanceExecutionGeneration(); // Queued newer instructions fence not-yet-started stages immediately.
+        agentLoop.session.todos.guidancePending();   // WP20 §9.3：引导一被接受就标「待确认」并发事件；业务状态一项不改
         agentLoop.runtimeJobWait.cancel(); // Publish input before wakeup; the waiter cannot miss the queued correction.
         agentLoop.wakeChildWaiters();
         publishSteering(java.util.Collections.singletonList(receipt),sessionId,epoch);
@@ -235,6 +236,18 @@ final class SessionLifecycle {
 
     /** 挂起补充全部入历史并清空队列（UI 事件在点击时已发，此处不再发） */
     void drainSupplements() {
+        try {
+            drainSupplementsIntoHistory();
+        } finally {
+            // WP20 §9.3：排空之后修订已成事实，清单立即跟上——修订变了旧项转「待重规划」，没变就解除「待确认」。
+            // 排空中途执行代际变了（用户又发了新指令 / 停止）这次就没排成，补充还在队列里：引导还挂着，不能解「待确认」
+            boolean stillQueued;
+            synchronized (agentLoop.session.pendingSupplements) { stillQueued = !agentLoop.session.pendingSupplements.isEmpty(); }
+            agentLoop.session.todos.sync(stillQueued);
+        }
+    }
+
+    private void drainSupplementsIntoHistory() {
         List<String> texts;
         List<List<ImagePart>> imgs;
         List<String> ids;String sessionId=agentLoop.session.id;long epoch;
@@ -305,6 +318,7 @@ final class SessionLifecycle {
         ExecutorService background=agentLoop.backgroundPool;if(background!=null)background.shutdownNow();
         agentLoop.intentGate.close();
         agentLoop.pool.shutdownNow();
+        agentLoop.taskBoardEvents.clear();   // WP20 §9.4.5：会话关了就摘掉清单事件的全部监听
         // §3.1 LSP：会话关了，它的语言服务器也收掉（工具池先停，免得还有查询在途）。以前全库没有人调 shutdown——
         // 每装载一个会话就多留一个 server 进程，一直到 JVM 退出（2026-12-10 审计 P1 #30）
         com.minion.core.tools.Tool lsp=agentLoop.registry.get("LSP");
@@ -373,7 +387,12 @@ final class SessionLifecycle {
         synchronized(agentLoop.session) { agentLoop.session.artifacts = s.artifacts == null ? null : s.artifactsSnapshot(); }
         scrubHalfTurn(); // 恢复历史同样清洗半轮残留（外部/旧格式文件可能含残缺 toolCalls）
         agentLoop.scrubInvalidToolArguments();
-        if (s.todos != null) agentLoop.session.todos.replace(s.todos.items); // 原地装载（replace 内部 clear+addAll）
+        // 原地装载：连任务、修订、清单版本和历史一起认过来（WP20 §9.3），不把当前内存里的清单串到别的会话上。
+        // 历史重建换了任务 ID：清单改认恢复出来的任务与修订——同一个任务，修订没变就还是同一份清单
+        if (s.todos != null) {
+            agentLoop.session.todos.adopt(s.todos);
+            agentLoop.session.todos.rebind(agentLoop.session.taskState.id, agentLoop.session.taskState.revision());
+        }
         if (s.usage != null) agentLoop.session.usage.restore(s.usage);
         restoreWorktreeScope(s);   // cwd 恢复（原有契约）+ 本会话切入的 worktree 作用域；装载期间若抽走了正在跑的会话的目录，SessionManager 会放回去
         if(agentLoop.contextManager!=null)agentLoop.contextManager.clearObservedRequestTokens();
