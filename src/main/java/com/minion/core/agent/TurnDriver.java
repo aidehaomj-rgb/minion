@@ -94,7 +94,15 @@ final class TurnDriver {
     /** Queued inputs explicitly start a new task, even when their text says "continue". */
     public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) {
         agentLoop.childOrchestrationFacade.refreshPluginSnapshot();   // 插件启用 / 停用 / 重载：本轮起生效（W8）
-        if (agentLoop.resetRunBudgetOnRootTurn) agentLoop.runBudget.beginRootRun();
+        // WP21 §10.5：根任务额度只由「新根任务」或用户发消息续跑重置。自动化回合接着同一个任务跑时不重置——否则一个永远
+        // 做不完的计划任务每次触发都重新拿到 2 小时 / 400 请求；但它开的是新任务时照常重置：那是另一个根任务，不该背着
+        // 上一个任务的用量（同一个会话里的日报、周报会一直累计，直到有人来发一条消息）。自动续接 / 通知续接 / SDK 控制消息
+        // 不走这里，本来就不重置。
+        if (agentLoop.resetRunBudgetOnRootTurn
+                && (!agentLoop.scheduledTurn || !agentLoop.session.taskState.keepsTask(input, forceNewTask))) {
+            agentLoop.runBudget.beginRootRun();
+            agentLoop.session.taskState.budgetNotice = null;
+        }
         // §1.2/§1.4/§1.5 每轮状态重置：过载计数、升档标记、token 预算
         agentLoop.consecutiveOverloads = 0;
         agentLoop.lengthEscalationUsed = false;
@@ -112,7 +120,8 @@ final class TurnDriver {
         promptPayload.addProperty("prompt", input);
         String promptBlocked = agentLoop.runCcHook(com.minion.core.hooks.HookSystem.USER_PROMPT_SUBMIT, promptPayload);
         if (promptBlocked != null) {
-            agentLoop.lastTurnSucceeded = false;
+            // WP21：这一轮没有真正开始——也记一份出口记录，lastTurnSucceeded 由它推导（任务状态不动）
+            agentLoop.recordAbortedTurn("prompt_blocked", "UserPromptSubmit Hook 阻断，本轮输入未执行: " + promptBlocked);
             agentLoop.ui.onError("UserPromptSubmit Hook 阻断，本轮输入未执行: " + promptBlocked);
             return;
         }
@@ -129,7 +138,15 @@ final class TurnDriver {
     private void inRootTurn(Runnable body){
         if(!agentLoop.resetRunBudgetOnRootTurn){body.run();return;}
         agentLoop.runBudget.rootTurn(true);
-        try{body.run();}finally{agentLoop.runBudget.rootTurn(false);}
+        try{body.run();}
+        catch(RuntimeException|Error escaped){
+            // WP21：这一轮没走到收尾就抛出去了（准备阶段的意外错误、宿主回调抛异常等）——同样留一份出口记录。不然任务状态里
+            // 留着的是上一轮的记录（可能写着「已完成」），SDK 的 result 帧、面板会把它当成这一轮的结果。记完照原样抛出
+            try{agentLoop.recordAbortedTurn("exception","回合异常终止: "+escaped);}
+            catch(RuntimeException|Error notRecorded){com.minion.core.diagnostics.DiagnosticLog.warn("agent-exit","exit-record-failed problem="+notRecorded);}
+            throw escaped;
+        }
+        finally{agentLoop.runBudget.rootTurn(false);}
     }
 
     /** A timer/file-triggered turn cannot silently acquire write, shell or child-agent permissions. */
@@ -182,7 +199,18 @@ final class TurnDriver {
                 :agentLoop.interrupted?com.minion.core.tools.BackgroundWorkLedger.CANCELLED:com.minion.core.tools.BackgroundWorkLedger.FAILED,null,
                 ok?"自动化回合结束；是否达成以会话记录为准，这里不替计划任务下结论"
                         :agentLoop.interrupted?"用户停止了自动化回合；计划任务转为暂停，等待人工处理"
-                        :"自动化回合没有完成（失败 / 被阻断）；计划任务转为暂停，等待人工处理");
+                        :unfinishedAutomationDetail());
+    }
+
+    /** WP21 §10.2：自动化回合没完成的，账本说明里写清是怎么停的、怎么继续。账本状态仍是完成 / 取消 / 失败三值
+     *  （调度器按「已收束」处理，这里不改口径，WP14 再细化）——以前等用户、额度用尽、模型故障在账本里是同一句
+     *  「失败 / 被阻断」。 */
+    private String unfinishedAutomationDetail(){
+        TerminalDecision terminal=agentLoop.terminalDecision();
+        if(terminal==null||terminal.completed())
+            return "自动化回合没有完成（失败 / 被阻断）；计划任务转为暂停，等待人工处理";
+        return "自动化回合没有完成："+TerminalDecision.label(terminal.terminalState)+"（"+terminal.reasonCode+"）；"
+                +terminal.nextAction+"；计划任务转为暂停，等待人工处理";
     }
 
     /** Internal safe-boundary continuation; no fabricated user message or new task. */

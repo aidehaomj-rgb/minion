@@ -68,6 +68,54 @@ public class StopGateTest {
         StopGate.Snapshot s=new StopGate.Snapshot("q","解释CSV",Collections.emptyList(),new JsonObject(),Collections.emptyList(),"CSV是逗号分隔格式","");
         assertEquals("completed",StopGate.parse(s,result(s,"completed","answer","reply").toString()).status);
     }
+
+    private static StopGate.Snapshot review(String goal,List<StopGate.Receipt> receipts,String candidate,String blocking) {
+        return new StopGate.Snapshot("task-1",goal,Collections.emptyList(),new JsonObject(),receipts,candidate,blocking);
+    }
+    private JsonObject continueReview(StopGate.Snapshot s,String nextStep) {
+        JsonObject o=result(s,"continue","answer","reply");o.addProperty("nextStep",nextStep);return o;
+    }
+
+    /** WP21 §10.4：核验器只说「再检查一下」——没有说清缺什么、要改变什么。按格式故障做有界恢复，不当成一条有效的「继续」 */
+    @Test public void aVagueContinueIsAMalformedReviewNotAValidInstruction() {
+        StopGate.Snapshot s=review("整理项目说明",Collections.emptyList(),"说明已经整理完成。","");
+        for(String vague:new String[]{"再检查一下","再核对一遍","检查一下","再确认","继续","继续处理","进一步完善","review again","请再看看。"})
+            {StopGate.Decision d=StopGate.parse(s,continueReview(s,vague).toString());
+             assertEquals("「"+vague+"」", "unknown",d.status);assertFalse(d.valid);assertTrue("「"+vague+"」",d.recoverableReviewFailure);
+             assertTrue(d.reason,d.reason.contains("没有说清"));}
+        for(String concrete:new String[]{"核对文件","补上缺失的单元测试","核对配置文件里的端口","核对并交付","立即调用工具核对并交付",
+                "补足当前回答","重新读取输出文件并核对行数","修复控制面缺项并实际核验交付"})
+            assertEquals("「"+concrete+"」说清了做什么：照常是有效的继续", "continue",
+                    StopGate.parse(s,continueReview(s,concrete).toString()).status);
+        assertEquals("没有下一步仍然直接拒绝（原有口径）","unknown",
+                StopGate.parse(s,continueReview(s,"  ").toString()).status);
+    }
+
+    /** WP21 §10.4：核验器故障时只有纯回答能按本地回答完成——没有操作 / 产物要求、控制面无欠账、只跑过成功的只读工具、
+     *  回复不像阶段汇报。有操作、有产物、动过文件、有失败步骤的，一律不算 */
+    @Test public void onlyAPureAnswerMayCompleteLocallyWhenTheReviewerFails() {
+        String answer="CSV 是逗号分隔的文本格式，每行一条记录。";
+        List<StopGate.Receipt> none=Collections.emptyList();
+        StopGate.Receipt read=new StopGate.Receipt("tool:read","Read","{\"path\":\"a.csv\"}",ToolResult.success("1,2"),Boolean.FALSE);
+        StopGate.Receipt write=new StopGate.Receipt("tool:write","Write","{\"path\":\"a.csv\"}",ToolResult.success("ok"),Boolean.TRUE);
+        StopGate.Receipt failed=new StopGate.Receipt("tool:fail","Bash","{\"command\":\"make\"}",ToolResult.error("exit 1"),Boolean.FALSE);
+        StopGate.Receipt legacy=new StopGate.Receipt("tool:x","Read","{}",ToolResult.success("ok"));
+        String question="解释 CSV 是什么格式";
+        assertTrue(StopGate.pureAnswerMayCompleteLocally(review(question,none,answer,""),answer,none,false,true));
+        assertTrue("跑过只读工具也算纯回答",StopGate.pureAnswerMayCompleteLocally(
+                review(question,Collections.singletonList(read),answer,""),answer,Collections.singletonList(read),false,true));
+        assertFalse("目标要求执行操作",StopGate.pureAnswerMayCompleteLocally(review("生成并保存报告.xlsx",none,answer,""),answer,none,false,true));
+        assertFalse("本轮写过文件",StopGate.pureAnswerMayCompleteLocally(
+                review(question,Collections.singletonList(write),answer,""),answer,Collections.singletonList(write),false,true));
+        assertFalse("本轮有失败的步骤",StopGate.pureAnswerMayCompleteLocally(
+                review(question,Collections.singletonList(failed),answer,""),answer,Collections.singletonList(failed),false,true));
+        assertFalse("分不清工具类别的旧回执：保守起见不算",StopGate.pureAnswerMayCompleteLocally(
+                review(question,Collections.singletonList(legacy),answer,""),answer,Collections.singletonList(legacy),false,true));
+        assertFalse("控制面有欠账（待办没勾）",StopGate.pureAnswerMayCompleteLocally(review(question,none,answer,"待办尚未完成"),answer,none,false,true));
+        assertFalse("回复是阶段汇报",StopGate.pureAnswerMayCompleteLocally(review(question,none,answer,""),"我先检查，再给出说明。",none,false,true));
+        assertFalse("回复说还有下一步",StopGate.pureAnswerMayCompleteLocally(review(question,none,answer,""),answer,none,true,true));
+        assertFalse("子结果还没确认",StopGate.pureAnswerMayCompleteLocally(review(question,none,answer,""),answer,none,false,false));
+    }
     @Test public void operationalGoalCannotBeDowngradedToReplyOnlyAnswer() {
         StopGate.Snapshot s=new StopGate.Snapshot("task","生成并保存报告.xlsx",Collections.emptyList(),new JsonObject(),Collections.emptyList(),"报告已完成。","");
         StopGate.Decision decision=StopGate.parse(s,result(s,"completed","answer","reply").toString());

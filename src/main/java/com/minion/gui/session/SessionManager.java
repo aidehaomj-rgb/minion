@@ -500,13 +500,21 @@ public class SessionManager {
             try { scheduleDream(h); } catch (RuntimeException t) { DiagnosticLog.warn("memory-dream", "排空闲整理失败: " + t); }
             // §10.8 通知：任务结束（Notification hook 先行；失败不影响主任务）。点一下通知就回到这个对话（W14）
             notifier().notify(h.loop == null ? null : h.loop.ccHookSystem(), "Minion 任务结束",
-                    (h.title == null ? h.id : h.title) + " — "
-                            + ("completed".equals(h.session.taskState.status) ? "已完成"
-                                    : "paused".equals(h.session.taskState.status)
-                                            ? "已暂停（" + h.session.taskState.pauseCode + "）" : "已停止"),
+                    (h.title == null ? h.id : h.title) + " — " + finishedAs(h),
                     () -> focusFromNotification(h));
         }
         for (Listener l : listeners) l.onSessionRunningChanged(h, running);
+    }
+
+    /** §10.8 通知里这一轮怎么结束的（WP21）：从统一出口记录投影——「已暂停 · 等待用户：请上传…」。
+     *  以前暂停一律是「已暂停（退出码）」，等用户、额度用尽、模型故障分不出来。旧会话没有记录时按原样现推。 */
+    static String finishedAs(SessionHandle h) {
+        com.minion.core.agent.TaskState state = h.session.taskState;
+        if ("completed".equals(state.status)) return "已完成";
+        if (!"paused".equals(state.status)) return "已停止";
+        com.minion.core.agent.TerminalDecision terminal = state.terminalDecision();   // 旧会话没有记录：按 pauseCode / pauseReason 现推
+        if (terminal == null) return "已暂停（" + state.pauseCode + "）";
+        return terminal.paused() ? "已暂停 · " + terminal.noticeLine() : terminal.noticeLine();
     }
 
     /** §10.5 输出样式目录（内置+user(jarDir)+project(workspace) 合并；按 output.style 解析） */

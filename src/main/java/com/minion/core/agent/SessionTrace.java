@@ -102,6 +102,9 @@ public final class SessionTrace {
 
         Path file() { return file; }
 
+        /** 现在有没有任务在进行（已经 start、还没 end） */
+        public synchronized boolean runOpen() { return runOpen; }
+
         /** 记录器是不是已经停写（目录只读 / 超限 / 会话已删除）。界面据此说明「这个会话没有时间轴」 */
         public synchronized boolean disabled() { return disabled; }
 

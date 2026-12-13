@@ -45,9 +45,19 @@ public final class AgentRunBudget {
     static AgentRunBudget ofWithClock(long maxWallMillis,LongSupplier nanoClock){
         return new AgentRunBudget(0,maxWallMillis,0,0,0,nanoClock);
     }
+    /** 测试用：三项可消耗额度 + 可控时钟（WP21 §10.5 的 80% 提示要按可控时间验证） */
+    static AgentRunBudget ofWithClock(long maxTokens,long maxWallMillis,long maxRequests,LongSupplier nanoClock){
+        return new AgentRunBudget(maxTokens,maxWallMillis,maxRequests,0,0,nanoClock);
+    }
     public static AgentRunBudget ofTokens(long maxTokens){return of(maxTokens,0,0,0,0);}
 
-    /** 根用户任务真正开始时重置本次墙钟与计数；子 Agent 必须共享该对象，不能调用此方法。 */
+    /** WP21 §10.5：额度用到这个比例就提前提示（80% 左右），不要等停下来才给一句失败 */
+    public static final double NEARING_LIMIT=0.8;
+    /** 这次根任务运行有没有提示过「额度快用完」：只提示一次，额度重开（beginRootRun）后重新提示 */
+    private final java.util.concurrent.atomic.AtomicBoolean nearingNotified=new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** 根用户任务真正开始时重置本次墙钟与计数；子 Agent 必须共享该对象，不能调用此方法。
+     *  什么时候算「真正开始」由 TurnDriver 决定（WP21 §10.5：自动化回合接着同一个任务跑不算）。 */
     public void beginRootRun(){
         long now=nanoClock.getAsLong();
         synchronized(userWaitLock){
@@ -56,6 +66,7 @@ public final class AgentRunBudget {
             rootWaitDepth=0;childWaitDepth=0;rootTurnDepth=0;childTurnDepth=0;rootBlockedDepth=0;
         }
         tokens.set(0);requests.set(0);children.set(0);manualRetries.set(0);
+        nearingNotified.set(false);
     }
 
     /** 主 Agent 开始 / 结束等用户。嵌套或并发询问只算一段，新任务复位后的迟到结束直接丢弃。 */
@@ -224,5 +235,41 @@ public final class AgentRunBudget {
                 +" children="+(maxChildren>0?children.get()+"/"+maxChildren:String.valueOf(children.get()))
                 +" wall="+(maxWallMillis>0?elapsed+"/"+maxWallMillis:String.valueOf(elapsed))+"ms"
                 +" userWait="+userWaitMillis()+"ms";
+    }
+
+    // ==================== WP21：额度看得见 ====================
+
+    /** 有没有任何一项会被继续消耗的额度（墙钟 / token / 请求数）；都没有 = 不限 */
+    public boolean limited(){return maxTokens>0||maxWallMillis>0||maxRequests>0;}
+
+    /** 额度用到哪儿了（给人看的）：只列设了上限的那几项，格式「运行时间 …/…、请求 …/…、token …/…」 */
+    public String remaining(){
+        StringBuilder sb=new StringBuilder();
+        long elapsed=elapsedMillis();
+        if(maxWallMillis>0)unit(sb,"运行时间",humanMillis(elapsed)+"/"+humanMillis(maxWallMillis));
+        if(maxRequests>0)unit(sb,"请求",requests.get()+"/"+maxRequests);
+        if(maxTokens>0)unit(sb,"token",String.format("%,d",tokens.get())+"/"+String.format("%,d",maxTokens));
+        return sb.toString();
+    }
+
+    /**
+     * 有没有哪一项额度已经用到 fraction 以上（WP21 §10.5：80% 左右提前提示，不要等停下来才说）。
+     * 有就返回越过线的那些项（「请求 330/400、运行时间 1 小时 40 分钟/2 小时」），没有返回 null。不计时的等待不算在运行时间里。
+     */
+    public String nearingLimit(double fraction){
+        StringBuilder sb=new StringBuilder();
+        long elapsed=elapsedMillis();
+        if(maxRequests>0&&(double)requests.get()/maxRequests>=fraction)unit(sb,"请求",requests.get()+"/"+maxRequests);
+        if(maxTokens>0&&(double)tokens.get()/maxTokens>=fraction)unit(sb,"token",String.format("%,d",tokens.get())+"/"+String.format("%,d",maxTokens));
+        if(maxWallMillis>0&&(double)elapsed/maxWallMillis>=fraction)unit(sb,"运行时间",humanMillis(elapsed)+"/"+humanMillis(maxWallMillis));
+        return sb.length()==0?null:sb.toString();
+    }
+
+    /** 这次根任务运行还没提示过「额度快用完」：登记并返回 true；已经提示过返回 false */
+    public boolean markNearingNotified(){return nearingNotified.compareAndSet(false,true);}
+
+    private static void unit(StringBuilder sb,String name,String value){
+        if(sb.length()>0)sb.append("、");
+        sb.append(name).append(" ").append(value);
     }
 }

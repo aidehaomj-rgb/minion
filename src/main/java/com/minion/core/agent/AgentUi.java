@@ -66,6 +66,8 @@ public interface AgentUi {
     default void onToolBatch(ToolBatchObservation batch) { }
     /** StopGate 对本轮候选回复的判定（每次门禁评估后发一次，completed 之外的 status 也发）。只做记录，不影响判定；界面不实现。 */
     default void onStopDecision(StopGate.Decision decision) { }
+    /** 这一轮怎么结束的统一出口记录（WP21 §10.2；每轮结束时发一次，被 Hook 拦下、没发请求就结束的也发）。只做记录，界面不实现。 */
+    default void onTerminalDecision(TerminalDecision decision) { }
     /**
      * 一次主模型请求的 KV 前缀情况（W18 时间轴；只做记录，界面不实现）。每次请求结束都发：change 为 null = 稳定前缀
      * 没变、也没检测到命中骤降；{@link com.minion.core.llm.PromptCacheBreakDetector#PREFIX_CHANGED_CAUSE} = 稳定前缀

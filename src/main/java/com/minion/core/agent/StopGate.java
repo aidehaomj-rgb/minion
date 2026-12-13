@@ -61,6 +61,13 @@ public final class StopGate {
         public boolean recoverableReviewFailure;
         /** 核验器没有给出结论（超时/网络/5xx 用尽重试）：不是对交付的否定。子 Agent 据此按“已返回待复核”登记，而不是判失败。 */
         public boolean reviewUnavailable;
+        /** waiting_user 在等什么（WP21）：input / permission / choice / side_effect。本地判定按回复原文给出；
+         *  核验协议没有这个字段，为空时出口记录按理由文本粗分。 */
+        public String waitKind;
+        /** 这次判「继续」靠的是什么新事实（WP21 §10.6，见 ProgressFact）；不是续接时为空 */
+        public String continueReason;
+        /** 判定时的真实证据版本（StopGate.Progress.revision） */
+        public long evidenceVersion;
         public List<String> evidence=new ArrayList<String>();
         public static Decision unknown(Snapshot s,String reason) {
             Decision d=new Decision();d.taskId=s.id;d.version=s.version;d.status="unknown";
@@ -238,6 +245,10 @@ public final class StopGate {
             if(!Arrays.asList("completed","continue","waiting_user","unknown").contains(d.status)
                     ||!Arrays.asList("answer","task").contains(d.kind)||d.reason.trim().isEmpty()
                     ||("continue".equals(d.status)&&d.nextStep.trim().isEmpty())) return Decision.unknown(s,"结束核验字段不合法");
+            // WP21 §10.4「Reviewer 过严」：协议要求 continue 必须指出明确缺项、给出能改变结果的下一步。「再检查一下」这种
+            // 光杆动作没有说清缺什么，照着它续跑只会原地打转——按格式故障做有界恢复，而不是当成一条有效的「继续」
+            if("continue".equals(d.status)&&isVagueNextStep(d.nextStep))
+                return Decision.malformed(s,"核验要求继续，但没有说清具体缺什么、要改变什么（nextStep：「"+clip(d.nextStep,40)+"」）");
             JsonArray evidence=o.getAsJsonArray("evidence");if(evidence==null) return Decision.unknown(s,"缺少证据引用");
             boolean successReceipt=false;
             for(JsonElement ref:evidence) {
@@ -276,6 +287,42 @@ public final class StopGate {
             }
             d.valid=true;d.source="reviewer";return d;
         } catch(Exception invalid) {return Decision.malformed(s,"结束核验不是完整合法的结构化结果");}
+    }
+
+    /**
+     * 「再检查一下」式的下一步（WP21 §10.4）：整句只是一个光杆动作，没有对象、没有要改变的结果。
+     * 只认这种写法——带了对象或结果的（「核对配置文件里的端口」「补上缺失的单元测试」「核对并交付」）都不算。
+     */
+    static boolean isVagueNextStep(String nextStep) {
+        if(nextStep==null) return false;
+        String s=nextStep.trim();
+        if(s.isEmpty()||s.length()>24) return false;
+        String end="[。.!！?？~～\\s]*";
+        return s.matches("(?:请|需要|应该|应当|建议|务必|必须)?(?:再|重新|继续|进一步|额外|仔细|认真|逐项|全面)*"
+                +"(?:检查|核对|核验|确认|验证|审查|复核|复查|看看|查看|审视|评估|测试|review|check|verify)"
+                +"\\s*(?:一下|一遍|一轮|一次|again)?\\s*(?:看|看看|吧|呢)?"+end)
+                ||s.matches("(?:请|需要)?(?:继续|接着)(?:做|干|搞|处理|执行|推进|跟进|完善|改进|优化|努力)?(?:吧|下|下去)?"+end)
+                ||s.matches("(?:进一步|继续|再)?(?:完善|改进|优化|补充|落实|修补)(?:工作|内容|结果|交付|一下)?"+end);
+    }
+
+    /**
+     * 核验器故障（格式不合法 / 请求失败）时，纯回答能不能按本地回答完成（WP21 §10.4「Reviewer 故障」）。
+     * 要同时满足：目标里没有要执行的操作、没有产物要求；控制面没有欠账；本轮没有结果不明的步骤；
+     * 本轮只跑过成功的只读工具（或没跑工具）；回复不像阶段汇报、截断、未确认结果或在等用户；没有「接下来将…」；
+     * 子结果都已确认。任何一条不满足都不算纯回答——有操作、有产物、动过文件的目标一律保持 review_unknown，
+     * 不凭核验器故障放行。
+     */
+    static boolean pureAnswerMayCompleteLocally(Snapshot snapshot,String visibleCandidate,List<Receipt> turnReceipts,
+            boolean prematureMidRunNarration,boolean childDeliveryConfirmed) {
+        if(snapshot.contract.action||snapshot.contract.mutation||!snapshot.blocking.isEmpty()
+                ||!snapshot.outputArtifactProblem.isEmpty()||snapshot.uncertainSteps.size()>0||snapshot.explicitNextAction
+                ||!childDeliveryConfirmed||prematureMidRunNarration) return false;
+        String visible=visibleCandidate==null?"":visibleCandidate;
+        if(TurnDriver.looksLikeInterimAnswer(visible)||TurnRecoveryHandler.looksLikeInterruptedReply(visible)
+                ||ReplyHeuristics.looksLikeUnconfirmedOutcome(visible)||TurnDriver.looksLikeUserBlock(visible)) return false;
+        for(Receipt r:turnReceipts)
+            if(!r.ok||r.mutation==null||r.mutation) return false;   // 失败的、会改东西的、分不清类别的，都不算「没执行任何操作」
+        return true;
     }
     private static String qualifyingReceipt(Snapshot snapshot,boolean mutation) {
         String latest=null;
@@ -462,5 +509,13 @@ public final class StopGate {
             if(!normalized.isEmpty()&&seenBlockingStates.add(normalized)&&seenBlockingStates.size()>1)revision++;
         }
         public int deny() {if(lastReview!=revision)denied=0;lastReview=revision;return ++denied;}
+        /** 真实证据版本（业务工具成功且内容 / 文件版本有变化才前进；只读） */
+        public long revision() {return revision;}
+        /** before_complete 与 Stop Hook 共用的续接预算（WP21 §10.4）：和本计数器看同一个证据版本 */
+        private final HookContinuationBudget hooks=new HookContinuationBudget();
+        public HookContinuationBudget hooks() {return hooks;}
+        /** 本回合每一次续接的事实依据（WP21 §10.6）：和本计数器看同一个证据版本 */
+        private final ProgressFact.Ledger facts=new ProgressFact.Ledger();
+        public ProgressFact.Ledger facts() {return facts;}
     }
 }

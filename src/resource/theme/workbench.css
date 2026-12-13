@@ -2189,6 +2189,8 @@
 .minion-workbench .dashboard-share-text-1 { -fx-text-fill: -wb-success; }
 .minion-workbench .dashboard-share-text-2 { -fx-text-fill: -wb-tool; }
 .minion-workbench .dashboard-share-text-3 { -fx-text-fill: -wb-warn; }
+/* WP21：任务面板的出口一行（已暂停：原因 · 怎么继续；正在继续；额度提示） */
+.minion-workbench .dashboard-exit-note { -fx-font-size: 12px; -fx-text-fill: -wb-secondary; -fx-wrap-text: true; -fx-padding: 4 0 0 0; }
 
 /* ===== 左侧栏与一体顶栏的字号 =====
    导航和工具入口使用 15px，与 19px 正文形成清晰层级；高 DPI 下保持可读，同时避免侧栏信息密度过低。

@@ -122,6 +122,9 @@ public final class TraceTimeline {
         public final String status, kind, source, reason, nextStep;
         public final boolean valid, noProgress, recoverableReviewFailure, reviewUnavailable;
         public final int evidence;
+        /** WP21 §10.6：判「继续」时的续接依据（原因分类）和当时的证据版本 */
+        public final String continueReason;
+        public final long evidenceVersion;
         Stop(long t, JsonObject o) {
             this.t = t;
             status = str(o, "status");
@@ -134,6 +137,8 @@ public final class TraceTimeline {
             recoverableReviewFailure = bool(o, "recoverable");
             reviewUnavailable = bool(o, "review_unavailable");
             evidence = (int) lng(o, "evidence");
+            continueReason = str(o, "continue_reason");
+            evidenceVersion = lng(o, "evidence_version");
         }
     }
 
@@ -445,8 +450,14 @@ public final class TraceTimeline {
         if ("compaction".equals(type)) return "start".equals(str(o, "status")) ? "上下文压缩开始" : "上下文压缩结束";
         if ("retry".equals(type)) return "第 " + lng(o, "attempt") + " 次重试  "
                 + (str(o, "label").isEmpty() ? "HTTP " + lng(o, "http_code") : str(o, "label")) + "  " + str(o, "detail");
+        if ("stop_decision".equals(type)) return "本轮结束 " + TerminalDecision.label(str(o, "terminal_state")) + "（" + str(o, "reason_code") + "）  "
+                + TerminalDecision.resumeLabel(str(o, "resume_policy")) + (str(o, "progress_version").isEmpty() ? "" : "  进展 " + str(o, "progress_version"))
+                + (str(o, "continue_reasons").isEmpty() ? "" : "  续接 " + str(o, "continue_reasons"))
+                + (str(o, "budget_remaining").isEmpty() ? "" : "  额度 " + str(o, "budget_remaining"));
         if ("stop".equals(type)) return "StopGate " + str(o, "status") + "  来源 " + str(o, "source") + "  " + str(o, "reason")
-                + (str(o, "next_step").isEmpty() ? "" : "  下一步 " + str(o, "next_step"));
+                + (str(o, "next_step").isEmpty() ? "" : "  下一步 " + str(o, "next_step"))
+                + (str(o, "continue_reason").isEmpty() ? "" : "  续接依据 " + ProgressFact.label(str(o, "continue_reason"))
+                        + "（证据版本 " + lng(o, "evidence_version") + "）");
         if ("context".equals(type)) return "上下文 " + StatsLine.formatTokens((int) lng(o, "used")) + "/" + StatsLine.formatTokens((int) lng(o, "max"));
         if ("phase".equals(type)) return str(o, "phase").isEmpty() ? "相位：恢复" : "相位：" + str(o, "phase");
         if ("ask".equals(type)) return "done".equals(str(o, "status")) ? "用户已回答：" + str(o, "text") : "等待用户回答：" + str(o, "text");

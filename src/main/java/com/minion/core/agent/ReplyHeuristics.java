@@ -141,6 +141,15 @@ final class ReplyHeuristics {
                 || s.matches("(?i).*(?:waiting for (?:your|user)|need your) (?:input|confirmation|approval|permission).*" );
     }
 
+    /** 回复在向用户要什么（WP21 出口记录的细分）：permission / choice / input。只看回复原文的关键词，分不清的记 input。 */
+    static String humanDependencyKind(String text) {
+        if (text == null) return "input";
+        String s = text.toLowerCase(java.util.Locale.ROOT);
+        if (s.matches("(?s).*(?:权限|授权|未授权|审批|批准|permission|approval|approve).*")) return "permission";
+        if (s.matches("(?s).*(?:选择|决定|抉择|choose|choice|decide).*")) return "choice";
+        return "input";
+    }
+
     static boolean hasConcreteHumanDependency(String text,String blocking) {
         if(text==null||hasTaskCompleteMarker(text))return false;
         String s=text.trim().replace('\r',' ').replace('\n',' ');

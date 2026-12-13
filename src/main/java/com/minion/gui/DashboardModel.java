@@ -1,5 +1,6 @@
 package com.minion.gui;
 
+import com.minion.core.agent.TerminalDecision;
 import com.minion.core.agent.TaskState;
 import com.minion.core.agent.TaskState.Evidence;
 import com.minion.core.context.ContextBudget;
@@ -33,7 +34,7 @@ final class DashboardModel {
     /** “任务与验收”的指标卡：执行状态、已用时长、自动续接、断点文件、证据 */
     static Metric[] taskMetrics(TaskState state, boolean running, long now) {
         String status = running ? "运行中"
-                : state.pauseReason != null || "paused".equals(state.status) ? "已暂停" : "空闲";
+                : state.pauseReason != null || "paused".equals(state.status) ? pausedStatus(state) : "空闲";
         long active = state.activeMillis;
         if (running && state.turnStartedAt > 0 && now > state.turnStartedAt) active += now - state.turnStartedAt;
         int passed = 0;
@@ -46,6 +47,45 @@ final class DashboardModel {
                 new Metric("断点文件", state.checkpointFiles == null ? "0" : String.valueOf(state.checkpointFiles.size())),
                 new Metric("证据", passed + " / " + evidence.size()),
         };
+    }
+
+    /** 停下来之后的状态卡（WP21）：有出口记录就说得出是哪一种——「已暂停：等待用户」「失败」「已取消」；
+     *  旧会话没有记录时还是「已暂停」 */
+    static String pausedStatus(TaskState state) {
+        TerminalDecision terminal = recorded(state);
+        if (terminal == null || terminal.terminalState == null) return "已暂停";
+        if (terminal.paused()) return "已暂停：" + TerminalDecision.label(terminal.terminalState);
+        return TerminalDecision.label(terminal.terminalState);
+    }
+
+    /**
+     * 任务面板顶部那一行（WP21 §10.6，纯函数）。已暂停 →「已暂停：原因 · 怎么继续：下一步（· 额度 …）」；
+     * 正在自动续接 →「正在继续：原因（第 n 次）」；运行中额度越线 →「额度提示：…」。其余为空——运行中 / 已完成 / 空闲
+     * 由状态卡表达。只读已经落在任务状态里的那一份记录（和轨迹、SDK、Hook 是同一份），不在这里另算一套。
+     */
+    static String exitLine(TaskState state, boolean running) {
+        TerminalDecision terminal = recorded(state);
+        StringBuilder line = new StringBuilder();
+        if (running) {
+            if (state.automaticContinuations > 0 && terminal != null
+                    && TerminalDecision.PAUSED_BUDGET.equals(terminal.terminalState))
+                line.append("正在继续：").append(clip(terminal.reason, 80))
+                        .append("（第 ").append(state.automaticContinuations).append(" 次）");
+            if (state.budgetNotice != null) {
+                if (line.length() > 0) line.append(" · ");
+                line.append("额度提示：").append(state.budgetNotice);
+            }
+            return line.toString();
+        }
+        if (!"paused".equals(state.status) || terminal == null || terminal.completed()) return "";
+        line.append("已暂停：").append(clip(terminal.reason, 160))
+                .append(" · 怎么继续：").append(clip(terminal.nextAction, 120));
+        if (terminal.budgetRemaining != null) line.append(" · 额度 ").append(terminal.budgetRemaining);
+        return line.toString();
+    }
+
+    private static TerminalDecision recorded(TaskState state) {
+        synchronized (state) { return state.terminalDecision; }
     }
 
     /** 证据徽章：每条证据一枚（工具名 + 成功/失败），最新的在前 */

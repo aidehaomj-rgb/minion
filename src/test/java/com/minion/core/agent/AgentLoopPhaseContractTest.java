@@ -168,9 +168,10 @@ public class AgentLoopPhaseContractTest {
                         + "lengthContinuationAttempts,prematureStopRecoveries,noActionCompressionAttempted,suppressedControlLoops,"
                         + "exitCode,exitReason,lengthContinuationHint,nextRequestWithoutThinking,nextRequestForAction"},
             {"evaluateCompletionGate\\(", "out", "gate",
+                // WP21：approved（放行的判定）/ lastDecision（最后一次判定）供收尾时归成 TerminalDecision
                 "reviewFormatRecoveries,stallCompressionAttempted,hookCompletionDenials,taskCompleted,finalReferenceOwner,"
                         + "finalReferenceText,finalReferenceCwd,exitCode,exitReason,lengthContinuationHint,"
-                        + "nextRequestWithoutThinking,nextRequestForAction,nextRequestCompact"},
+                        + "nextRequestWithoutThinking,nextRequestForAction,nextRequestCompact,approved,lastDecision"},
         };
         for (String[] row : plan) {
             String name = row[0].replace("\\", "");

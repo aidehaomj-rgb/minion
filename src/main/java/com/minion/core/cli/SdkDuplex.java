@@ -34,6 +34,8 @@ public final class SdkDuplex {
         default boolean notificationContinuationAvailable() { return false; }
         /** WP13：在轮次线程上开一轮通知续接；返回 false = 这一轮没开（原因在核心的日志里） */
         default boolean runNotificationContinuationTurn(long generation) { return false; }
+        /** WP21：这一轮怎么结束的统一出口记录（result 帧附上）；null = 不带 */
+        default com.minion.core.agent.TerminalDecision terminalDecision() { return null; }
     }
 
     private final StreamJsonProtocol protocol;
@@ -187,7 +189,7 @@ public final class SdkDuplex {
             boolean ok = pause == null && engine.lastTurnSucceeded();
             protocol.assistantMessage(engine.sessionId(), lastAssistantText());
             protocol.result(engine.sessionId(), ok, pause != null ? pause : ok ? "success" : "error_max_turns",
-                    System.currentTimeMillis() - start, engine.lastTurnToolRounds());
+                    System.currentTimeMillis() - start, engine.lastTurnToolRounds(), engine.terminalDecision());
         } catch (Exception e) {
             protocol.result(engine.sessionId(), false, "error_exception",
                     System.currentTimeMillis() - start, 0);
@@ -207,7 +209,7 @@ public final class SdkDuplex {
             String subtype = pause != null ? pause : ok ? "success" : "error_max_turns";
             protocol.assistantMessage(engine.sessionId(), lastAssistantText());
             protocol.result(engine.sessionId(), ok, subtype,
-                    System.currentTimeMillis() - start, engine.lastTurnToolRounds());
+                    System.currentTimeMillis() - start, engine.lastTurnToolRounds(), engine.terminalDecision());
         } catch (Exception e) {
             protocol.result(engine.sessionId(), false, "error_exception",
                     System.currentTimeMillis() - start, 0);

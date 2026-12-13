@@ -210,6 +210,22 @@ public class UnifiedJobLedgerTest {
         assertFalse(job.cancelRequested);assertTrue(job.detail,job.detail.contains("计划任务转为暂停"));
     }
 
+    /** WP21 §10.2：等用户而停下的自动化回合，账本里说得出是「等待用户」、为什么、怎么继续，不再只是一句「失败 / 被阻断」 */
+    @Test public void anAutomationTurnThatStopsForTheUserSaysSoInTheLedger()throws Exception{
+        FakeLlmClient main=new FakeLlmClient();main.addTurn("请上传需要核对的证据材料文件。");
+        AgentLoop target=automationLoop(main);
+        target.runScheduledTurn("核对资料",true,Collections.<String>emptySet(),new String[]{"job-4","资料核对"});
+        assertFalse(target.lastTurnSucceeded());
+        RuntimeJobRegistry.JobRecord job=job(target,AgentLoop.AUTOMATION_JOB_KIND);
+        assertNotNull(job);
+        assertEquals("账本状态口径不变：没完成仍记失败",RuntimeJobRegistry.Status.FAILED,job.status);
+        assertFalse(job.cancelRequested);
+        assertTrue(job.detail,job.detail.contains("自动化回合没有完成：等待用户（missing_input）"));
+        assertTrue(job.detail,job.detail.contains("等用户补齐所缺的资料 / 权限 / 选择后再继续"));
+        assertTrue(job.detail,job.detail.contains("计划任务转为暂停"));
+        assertFalse("等用户不是故障，不写成失败 / 被阻断",job.detail.contains("失败 / 被阻断"));
+    }
+
     @Test public void browserAndUnknownKindsStopThroughTheLedgerWithoutABoundTool()throws Exception{
         FakeLlmClient main=new FakeLlmClient();main.addTurn("好的。");AgentLoop target=automationLoop(main);
         target.runUserTurn("开始",null,false);

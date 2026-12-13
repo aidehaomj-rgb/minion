@@ -1964,7 +1964,7 @@ public class AgentLoop {
         if(!automatic) synchronized(externalOpenedThisTurn){externalOpenedThisTurn.clear();}
         // 队列里的补充早于本次输入。先记入原任务，不能在 begin 之后反过来覆盖较新的用户要求。
         try { if(!waitingFirstTask) drainSupplements(); }
-        catch (IllegalStateException e) { lastTurnSucceeded=false; ui.onError("用户补充尚未安全保存，已停止本轮请求"); return null; }
+        catch (IllegalStateException e) { recordAbortedTurn("journal_failed","用户补充尚未安全保存，已停止本轮请求: "+e.getMessage()); ui.onError("用户补充尚未安全保存，已停止本轮请求"); return null; }
         historyRetrievalPending = true;
         recallUserText = automatic ? session.taskState.latestRequirement() : input;
         lastTurnSucceeded = false;
@@ -1973,6 +1973,7 @@ public class AgentLoop {
         if (!automatic) pendingExecutionMode = null;
         boolean newTask = automatic ? false : session.taskState.begin(input, forceNewTask);
         if (!automatic) startAutomationIfPending();   // W13：自动化回合现在有了归属的任务，登记进账本
+        if (!automatic && !newTask) noteUnconfirmedCompletion();   // WP21 §10.4：上一轮「完成无法确认」——这一轮只重新核验，不重放
         if (newTask) {   // §4.7 二期：TaskCreated 通知（目标开启，fire-and-forget）
             com.google.gson.JsonObject p = new com.google.gson.JsonObject();
             p.addProperty("task_id", session.taskState.id);
@@ -2037,6 +2038,7 @@ public class AgentLoop {
         catch (IllegalStateException e) {
             ui.onError("用户输入尚未安全保存，已停止本轮请求");
             session.taskState.finish(false,"会话事件写入失败，任务未执行，请先检查磁盘/权限后重试","journal_error");
+            recordUnstartedTurnEnd();   // WP21：任务状态已记成 journal_error，出口记录按它现推
             return false;
         }
         if(!automatic) {
@@ -2073,6 +2075,8 @@ public class AgentLoop {
         ToolOwner finalReferenceOwner;
         String finalReferenceText;
         java.nio.file.Path finalReferenceCwd;
+        /** WP21：这一轮最后一次门禁判定，和被放行（完成）的那一个——回合收尾时归成 TerminalDecision */
+        StopGate.Decision lastDecision, approved;
         GateOutcome restartRound() { exit = RoundExit.RESTART_ROUND; return this; }
         GateOutcome exitTurn() { exit = RoundExit.EXIT_TURN; return this; }
     }
@@ -2088,7 +2092,8 @@ public class AgentLoop {
             String exitCode, String exitReason, String lengthContinuationHint, boolean nextRequestWithoutThinking,
             boolean nextRequestForAction, boolean nextRequestCompact) throws InterruptedException {
         out.reviewFormatRecoveries = reviewFormatRecoveries; out.stallCompressionAttempted = stallCompressionAttempted;
-        out.hookCompletionDenials = hookCompletionDenials; out.taskCompleted = taskCompleted;
+        // Hook 续跑次数以共用预算里的计数为准（WP21 §10.4：before_complete 与 Stop Hook 合计），不再各层各数各的
+        out.hookCompletionDenials = stopProgress.hooks().continuations(); out.taskCompleted = taskCompleted;
         out.finalReferenceOwner = finalReferenceOwner; out.finalReferenceText = finalReferenceText;
         out.finalReferenceCwd = finalReferenceCwd;
         out.exitCode = exitCode; out.exitReason = exitReason; out.lengthContinuationHint = lengthContinuationHint;
@@ -2100,6 +2105,7 @@ public class AgentLoop {
                 if (hasPendingSupplements()) {
                     drainSupplements();
                     out.lengthContinuationHint="[系统结束检查] 有新用户补充，旧交付未通过验收。先处理最新补充，不得执行旧目标。";
+                    continuationFact(stopProgress,StopGate.visibleCandidate(response.content.toString()),null,null);
                     return out.restartRound();
                 }
                 // §8.1 后台子Agent仍在排队/运行：“已派发”不是完成——等它们全部返回再裁决。
@@ -2126,6 +2132,7 @@ public class AgentLoop {
                             : "[系统等待] 后台子Agent已全部返回，结果已附在对话里。"
                                 + "请核对后用 AgentControl review(childId,note) 复核，再继续当前目标；"
                                 + "未复核的子结果不能当作已完成。";
+                    continuationFact(stopProgress,StopGate.visibleCandidate(response.content.toString()),ProgressFact.CHILD_PROGRESS,null);
                     return out.restartRound();
                 }
                 // §2.6：token 预算后移至门禁与 Stop Hook 之后（第 8 步）——门禁要求继续时
@@ -2189,6 +2196,7 @@ public class AgentLoop {
                     decision.status="waiting_user";
                     decision.kind=snapshot.contract.action?"task":"answer";
                     decision.source="local_user_dependency";
+                    decision.waitKind=ReplyHeuristics.humanDependencyKind(visibleCandidate);   // WP21：出口记录据此细分（缺资料 / 缺权限 / 要选择）
                     decision.nextStep="等待用户补齐所缺资料、权限或选择";
                     decision.valid=true;
                 }
@@ -2200,6 +2208,7 @@ public class AgentLoop {
                     decision=StopGate.Decision.unknown(snapshot,"工具步骤执行结果不可读取，需要核对文件或外部副作用："+detail
                             +"。核对后用 AgentControl verify_step(stepId,note) 登记结论即可解除，不要重跑原操作");
                     decision.status="waiting_user";decision.source="local_block";decision.valid=true;
+                    decision.waitKind="side_effect";   // WP21：等的是「核对副作用」，不是缺资料
                 }
                 else if(decision==null) {
                     String visible=StopGate.visibleCandidate(candidate);
@@ -2308,13 +2317,16 @@ public class AgentLoop {
                         || remoteReview&&!snapshot.sameFacts(stopSnapshot(candidate,stopReceipts,stopHistoricalEvidenceCount,reportFromIndex))) {
                     drainSupplements();
                     out.lengthContinuationHint="[系统结束检查] 核验期间目标/补充/证据发生变化，旧审批已作废。重新核对最新要求。";
+                    continuationFact(stopProgress,StopGate.visibleCandidate(candidate),null,null);
                     return out.restartRound();
                 }
                 if(interrupted || Thread.currentThread().isInterrupted()) return out.exitTurn();
                 stopMemo.remember(snapshot,decision);
+                out.lastDecision=decision;   // WP21：这一轮的出口记录从这里取来源、快照版本和证据引用
                 if(!"completed".equals(decision.status))session.taskState.recordStop(decision);
                 DiagnosticLog.info("stop-gate","scope=root status="+decision.status+" source="+decision.source+" reason="+decision.reason);
-                ui.onStopDecision(decision);   // W18 时间轴：判定理由进 trace，只做记录
+                // W18 时间轴：判定理由进 trace，只做记录。判「继续」的那一个等记下续接依据之后再记（WP21 §10.6，见下）
+                if(!"continue".equals(decision.status)) ui.onStopDecision(decision);
                 if(decision.valid) out.reviewFormatRecoveries=0;
                 if("unknown".equals(decision.status)&&decision.recoverableReviewFailure
                         && out.reviewFormatRecoveries<REVIEW_FORMAT_RECOVERIES) {
@@ -2333,14 +2345,30 @@ public class AgentLoop {
                             +"如必须等待用户资料或授权，明确说明缺项，不得擅自重跑可能已执行的操作。";
                     ui.onWarning("结束核验格式故障，正在保持当前任务并恢复执行（第 "
                             +out.reviewFormatRecoveries+" 次）；不会误标记完成");
+                    continuationFact(stopProgress,StopGate.visibleCandidate(response.content.toString()),ProgressFact.REVIEWER_RECOVERY,null);
                     persistSession();
                     return out.restartRound();
                 }
+                // WP21 §10.4「Reviewer 故障」：核验器格式 / 网络故障，有界恢复之后仍然没有结论。纯回答——没有要执行的操作、
+                // 没有产物要求、本轮只跑过只读工具——可以直接按本地回答完成：没有任何副作用需要兜底，卡在这里只会让用户
+                // 对一个已经答完的问题反复点「继续」。有操作 / 产物 / 动过文件的目标不走这里，保持 review_unknown，绝不凭故障放行
+                if("unknown".equals(decision.status)&&(decision.recoverableReviewFailure||decision.reviewUnavailable)
+                        &&StopGate.pureAnswerMayCompleteLocally(snapshot,visibleCandidate,stopReceipts,prematureMidRunNarration,childDeliveryConfirmed)) {
+                    decision.status="completed";decision.kind="answer";decision.valid=true;decision.source="local_answer_fallback";
+                    decision.reason="核验器没能给出结论（"+(decision.recoverableReviewFailure?"返回格式不合法":"请求超时或网络故障")
+                            +"）；这是纯回答、本轮没有执行任何操作，按本地回答完成";
+                    decision.nextStep="";decision.evidence.clear();decision.evidence.add("reply");
+                    ui.onStopDecision(decision);
+                    ui.onWarning("结束核验没能给出结论；本轮是纯回答、没有执行任何操作，按已回答处理。需要确认时重新核验即可，不会重放操作");
+                }
                 if("waiting_user".equals(decision.status)||"unknown".equals(decision.status)) {
-                    lastTurnSucceeded=false;out.taskCompleted=false;
-                    out.exitReason=("waiting_user".equals(decision.status)?"等待用户资料/授权/选择：":"结束核验无法确认：")+decision.reason;
+                    out.taskCompleted=false;
+                    out.exitReason=("waiting_user".equals(decision.status)?"等待用户资料/授权/选择："
+                            :"结束核验无法确认：工作可能已经做完，但完成无法确认（")+decision.reason
+                            +("waiting_user".equals(decision.status)?"":"）；只重新核验已有交付，不重放已成功的操作");
                     out.exitCode="waiting_user".equals(decision.status)?"waiting_user":"review_unknown";
-                    ui.onWarning("任务尚未完成/交付未确认，"+("waiting_user".equals(decision.status)?"等待用户补充或授权":"结束核验无法确认")
+                    ui.onWarning("任务尚未完成/交付未确认，"+("waiting_user".equals(decision.status)?"等待用户补充或授权"
+                                    :"结束核验无法确认：工作可能已经做完，但完成无法确认；重新核验交付即可，不会重放已成功的操作")
                             +"："+decision.reason+"；已保留断点，不自动发送后续队列。");
                     return out.exitTurn();
                 }
@@ -2350,9 +2378,11 @@ public class AgentLoop {
                     int limit=hasTaskCompleteMarker(candidate)||"unchanged_review".equals(decision.source)
                             ?StopGate.COMPLETION_CONFLICT_LIMIT:StopGate.NO_PROGRESS_LIMIT;
                     if(denied>limit) {
-                        lastTurnSucceeded=false;out.taskCompleted=false;
+                        out.taskCompleted=false;
                         out.exitReason="无实质进展的收尾预算已用尽："+decision.reason;
                         out.exitCode="no_progress";
+                        decision.evidenceVersion=stopProgress.revision();
+                        ui.onStopDecision(decision);
                         ui.onError("任务尚未完成/交付尚未确认："+decision.reason+"。无实质进展的收尾预算已用尽，停止自动续接；断点已保留，未标记为完成。");
                         return out.exitTurn();
                     }
@@ -2374,6 +2404,10 @@ public class AgentLoop {
                     out.nextRequestWithoutThinking=denied>=ACTION_RECOVERY_AFTER&&"answer".equals(decision.kind);
                     if(!"unchanged_review".equals(decision.source))
                         ui.onWarning("阶段性回复/最终交付尚未确认（无进展 "+denied+" 次）："+decision.reason);
+                    // WP21 §10.6：这次「继续」靠的是什么新事实，记在判定上（轨迹的 stop 事件看得到）和本回合的进展账里
+                    decision.continueReason=continuationFact(stopProgress,visibleCandidate,null,null);
+                    decision.evidenceVersion=stopProgress.revision();
+                    ui.onStopDecision(decision);
                     persistSession();
                     return out.restartRound();
                 }
@@ -2383,9 +2417,19 @@ public class AgentLoop {
                     if(!ToolInvocationPipeline.passed(hookReport)||!unchanged) {
                         StopGate.Decision rejected=StopGate.Decision.unknown(snapshot,"结束Hook失败或修改了验收证据，未标记完成");
                         rejected.source="completion_hook";session.taskState.recordStop(rejected);
-                        if(++out.hookCompletionDenials>2){out.exitCode="hook_failed";out.exitReason=rejected.reason;return out.exitTurn();}
+                        // WP21 §10.4：和 Stop Hook 共用续接预算——同一份证据上两层合计最多 3 次、自己这一层最多 2 次（原有口径）；
+                        // 只有真实新证据出现才重新评估，同一个理由重复出现不刷新
+                        if(!stopProgress.hooks().allow(HookContinuationBudget.BEFORE_COMPLETE,hookReport.toString(),stopProgress.revision())) {
+                            out.exitCode="hook_failed";
+                            out.exitReason=rejected.reason+"（同一份证据上完成 Hook 已阻断 "+stopProgress.hooks().continuations()
+                                    +" 次，停止自动续跑）";
+                            return out.exitTurn();
+                        }
                         out.lengthContinuationHint="[系统结束Hook] 真实校验未通过或证据改变，只修复当前目标，不重放已成功操作："+hookReport;
-                        ui.onWarning("结束Hook未通过，继续处理缺项；未标记完成");return out.restartRound();
+                        ui.onWarning("结束Hook未通过，继续处理缺项；未标记完成（Hook 续跑 "+stopProgress.hooks().continuations()
+                                +"/"+HookContinuationBudget.MAX_CONTINUATIONS+"）");
+                        continuationFact(stopProgress,visibleCandidate,null,hookReport.toString());
+                        return out.restartRound();
                     }
                 }
                 // §2.6 第 7 步：Stop Hook（CC 语义）——仅 StopGate 允许结束后执行；阻断=续跑补缺
@@ -2401,8 +2445,10 @@ public class AgentLoop {
                     catch(InterruptedException stopInterrupted) { Thread.currentThread().interrupt(); return out.exitTurn(); }
                     if(stopHook.blocked||stopHook.ask) {
                         int denied=stopProgress.deny();
-                        if(denied>StopGate.NO_PROGRESS_LIMIT) {
-                            lastTurnSucceeded=false;out.taskCompleted=false;
+                        // 无进展上限照旧（和门禁的「继续」共用）；WP21 §10.4 之外再过一道和 before_complete 共用的 Hook 续跑预算
+                        if(denied>StopGate.NO_PROGRESS_LIMIT
+                                ||!stopProgress.hooks().allow(HookContinuationBudget.STOP,stopHook.reason,stopProgress.revision())) {
+                            out.taskCompleted=false;
                             out.exitCode="stop_hook";
                             out.exitReason="Stop Hook 连续阻断（"+denied+" 次）："+stopHook.reason;
                             ui.onWarning("Stop Hook 持续阻断，任务保持未完成；请检查 Hook 或继续对话推进");
@@ -2411,6 +2457,7 @@ public class AgentLoop {
                         out.lengthContinuationHint="[Stop Hook] "+(stopHook.reason==null?"阻断":stopHook.reason)
                                 +"。只补当前目标缺项，不重放已成功操作；完成后自然结束。";
                         if(stopHook.systemMessage!=null) ui.onWarning(stopHook.systemMessage);
+                        continuationFact(stopProgress,visibleCandidate,null,stopHook.reason);
                         DiagnosticLog.info("stop-gate","stop-hook blocked, continue #"+denied);
                         persistSession();
                         return out.restartRound();
@@ -2420,6 +2467,7 @@ public class AgentLoop {
                 // 给出预算时生效（无预算=V68 零影响）。未达 90% 注入 meta 提醒续写；达 90%/
                 // 收益递减（连续两轮增量 <500 且已续写 ≥3）放行完成；不得借预算绕过未完成任务
                 if (turnTokenBudget != null && budgetNudgeWanted()) {
+                    continuationFact(stopProgress,StopGate.visibleCandidate(response.content.toString()),null,null);
                     persistSession();
                     return out.restartRound();
                 }
@@ -2429,30 +2477,35 @@ public class AgentLoop {
                         out.lengthContinuationHint="[系统结束检查] 用户新增补充使完成审批失效，先处理补充。";
                     } else {
                         out.taskCompleted="task".equals(decision.kind)||hasTaskCompleteMarker(response.content.toString());
-                        lastTurnSucceeded=true;
+                        out.approved=decision;   // WP21：放行记在出口上；lastTurnSucceeded 由收尾时的 TerminalDecision 推导
                         session.taskState.recordStop(decision);
                         session.taskState.progress(response.content.toString());
                     }
                 }
-                if(!lastTurnSucceeded) {if(interrupted||Thread.currentThread().isInterrupted())return out.exitTurn();drainSupplements();return out.restartRound();}
+                if(out.approved==null) {if(interrupted||Thread.currentThread().isInterrupted())return out.exitTurn();drainSupplements();continuationFact(stopProgress,visibleCandidate,null,null);return out.restartRound();}
                 DiagnosticLog.info("agent-exit","reason=stop_gate_approved finish="+response.finish+" toolRounds="+rounds);
                 return out.exitTurn();
     }
 
     /** 回合收尾（路线图 T14，原 runTurn 主循环之后的直线代码）：中断清洗、完成时间、任务状态落账、
-     *  TaskCompleted / StopFailure 通知、最终回复引用的产物采纳、执行记录与统计行。 */
+     *  TaskCompleted / StopFailure 通知、最终回复引用的产物采纳、执行记录与统计行。
+     *  WP21：所有出口路径在这里归成一份 {@link TerminalDecision}，通知在出口记录落盘之后才发。 */
     private void finishTurn(boolean taskCompleted, String exitCode, String exitReason, int rounds, long start,
             int reportFromIndex, List<String> reportTools, String reportSessionId, String reportTaskId,
             ToolOwner finalReferenceOwner, String finalReferenceText, java.nio.file.Path finalReferenceCwd,
-            boolean automatic) {
+            boolean automatic, StopGate.Decision lastDecision, StopGate.Decision approved, int hookContinuations,
+            ProgressFact.Ledger facts) {
         if (interrupted) {
-            lastTurnSucceeded = false;
-            exitReason="用户主动中断；恢复前请核对可能已执行的工具副作用";
+            exitReason="用户主动中断；恢复前请核对可能执行的工具副作用";
             exitCode="interrupted";
             DiagnosticLog.info("agent-exit", "reason=explicit_interrupt task=" + session.taskState.id);
             ui.onWarning("本轮已被中断");
             scrubHalfTurn(); // 兜底：任何中断退出路径（含工具阶段）的 toolCalls 半轮残留清洗
         }
+        // WP21 §10.2：所有出口路径（门禁放行、等用户、核验不出结论、无进展、Hook、额度、轮数上限、中断、异常……）
+        // 在这里归成一份 TerminalDecision。lastTurnSucceeded 由它推导——只有 completed 算成功，不再各路径独立赋值
+        TerminalDecision.End end = turnEnd(exitCode, exitReason, lastDecision, approved, hookContinuations, facts);
+        lastTurnSucceeded = TerminalDecision.resolve(end).completed();
         // 所有退出路径的兜底落盘：正常结束 / 轮数上限 / 错误 / 中断 / 异常
         if (taskCompleted && lastTurnSucceeded && !interrupted) {
             appendCompletionTime(java.time.Clock.systemUTC());
@@ -2462,21 +2515,17 @@ public class AgentLoop {
         // 不再在退出路径事后执行（旧事后块只标记失败、无法续跑，已废止）
         lastTurnToolRounds=rounds;
         session.taskState.finish(lastTurnSucceeded,exitReason,exitCode);
-        // §4.7 二期通知：TaskCompleted（成功完成）/ StopFailure（失败/暂停结束）——
-        // 在 finish 之后判定（status 由 finish 写入 completed/paused）
-        {
-            com.google.gson.JsonObject p = new com.google.gson.JsonObject();
-            p.addProperty("task_id", session.taskState.id);
-            p.addProperty("exit_code", exitCode == null ? "" : exitCode);
-            p.addProperty("reason", exitReason == null ? "" : exitReason);
-            if (lastTurnSucceeded && "completed".equals(session.taskState.status))
-                notifyHook(com.minion.core.hooks.HookSystem.TASK_COMPLETED, p);
-            else if (!lastTurnSucceeded)
-                notifyHook(com.minion.core.hooks.HookSystem.STOP_FAILURE, p);
-        }
+        // round_limit 出口记下「会不会自动续接」：以 finish 之后的状态为准（自动续接还要界面侧的队列、补充等条件都成立）
+        end.exitCode=exitCode;
+        if("round_limit".equals(exitCode)) end.autoResumeAllowed=session.taskState.canAutomaticallyContinue();
+        TerminalDecision terminal=TerminalDecision.resolve(end);
+        synchronized (session.taskState) { session.taskState.terminalDecision=terminal; }
         DiagnosticLog.info("agent-exit","task="+session.taskState.id+" state="+session.taskState.status
                 +" pauseCode="+(session.taskState.pauseCode==null?"none":session.taskState.pauseCode)
+                +" terminal="+terminal.terminalState+"/"+terminal.reasonCode+" resume="+terminal.resumePolicy
+                +" source="+terminal.decisionSource
                 +" toolRounds="+rounds+" autoContinuations="+session.taskState.automaticContinuations);
+        ui.onTerminalDecision(terminal);   // WP21 §10.6：出口记录进轨迹（只记摘要，不记正文）
         if(finalReferenceOwner!=null && !finalReferenceOwner.sessionChanged(this)) {
             adoptArtifacts(finalReferenceOwner, new GeneratedArtifactCollector(this::evidencePathAllowed).references(
                     finalReferenceText,finalReferenceCwd,finalReferenceOwner.taskId,finalReferenceOwner.revision));
@@ -2517,6 +2566,11 @@ public class AgentLoop {
                 ui.onWarning("生成任务执行记录失败: "+e.getMessage());
             }
         }
+        // WP21 §10.3 第 9 步：出口记录先落盘，再发 TaskCompleted / StopFailure。以前通知发在落盘之前——
+        // 通知发出后、落盘前进程退出，重启后任务并不是 completed，下一次完成会再通知一遍。
+        // 执行记录仍在通知之前写完（和以前的顺序一样：有的完成 Hook 会去找执行记录文件）
+        boolean persisted=persistBeforeNotifying(terminal);
+        notifyEndHooks(terminal,exitReason,persisted);
         // 每轮结束统计行（置于 scrubHalfTurn/persistSession 之后：中断路径的 ctx 估算是清洗半轮后的准确值）
         long elapsed = System.currentTimeMillis() - start;
         int currentCtx = contextManager != null
@@ -2529,6 +2583,74 @@ public class AgentLoop {
 
     void extractTurnMemoryCandidates(boolean taskCompleted, int rounds, boolean automatic,
                                              long turnStartedAt, String taskId) { turnDriver.extractTurnMemoryCandidates(taskCompleted, rounds, automatic, turnStartedAt, taskId); }
+
+    /** 这一轮怎么结束的原始事实（WP21）：只收集，不裁决 */
+    private TerminalDecision.End turnEnd(String exitCode, String exitReason, StopGate.Decision lastDecision,
+            StopGate.Decision approved, int hookContinuations, ProgressFact.Ledger facts) {
+        TerminalDecision.End end=new TerminalDecision.End();
+        end.taskId=session.taskState.id;
+        end.revision=session.taskState.revision();
+        end.turnId=Long.toString(session.taskState.turnStartedAt);
+        end.exitCode=exitCode;
+        end.exitReason=exitReason;
+        end.lastDecision=lastDecision;
+        end.approved=approved;
+        end.interrupted=interrupted;
+        end.hookContinuationCount=hookContinuations;
+        // WP21 §10.6：这一回合每一次续接靠的是什么（进展版本 + 各类原因的次数）
+        if(facts!=null){end.progressVersion=facts.version();end.continueReasons=facts.summary();}
+        if(runBudget.limited()){refreshTaskBudgetUsage();end.budgetRemaining=runBudget.remaining();}
+        return end;
+    }
+
+    /** 收尾落盘，并说明这次有没有真的写进去（没有配置会话库时无盘可写，算写进去了）。
+     *  落盘之前先给出口记录盖上时刻，盘上那一行自己就带着；没写进去就撤掉——内存里的记录不能说自己落过盘 */
+    private boolean persistBeforeNotifying(TerminalDecision terminal) {
+        terminal.persistedAt = store == null ? null : System.currentTimeMillis();
+        try { sessionLifecycle.persistSessionOrThrow(); return true; }
+        catch (java.io.IOException | RuntimeException failed) {
+            terminal.persistedAt = null;
+            DiagnosticLog.warn("agent-exit","persist-failed problem="+failed.getMessage());
+            ui.onWarning("会话落盘失败: "+failed.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * TaskCompleted（completed 落盘之后才发）/ StopFailure（其余所有出口）。负载除原有的 task_id / exit_code / reason 外，
+     * 带统一出口记录（terminal_state / reason_code / resume_policy / next_action…）：等用户、额度用尽、无进展
+     * 仍然走 StopFailure 这个事件，但负载里说得出差别，不再和失败混在一起。
+     */
+    private void notifyEndHooks(TerminalDecision terminal, String exitReason, boolean persisted) {
+        com.google.gson.JsonObject p=terminal.payload();
+        if(!p.has("exit_code")) p.addProperty("exit_code","");
+        p.addProperty("reason",exitReason==null?"":exitReason);
+        if(terminal.completed()) {
+            if(persisted) notifyHook(com.minion.core.hooks.HookSystem.TASK_COMPLETED,p);
+            else ui.onWarning("任务已完成，但会话没能写盘：没有发出 TaskCompleted 通知；请检查磁盘后核对这次任务的状态");
+        } else notifyHook(com.minion.core.hooks.HookSystem.STOP_FAILURE,p);
+    }
+
+    /** 这一轮的统一出口记录（WP21 §10.2）；这一轮还没结束时是上一轮的 */
+    public TerminalDecision terminalDecision() { return session.taskState.terminalDecision(); }
+
+    /**
+     * WP21 §10.5：根任务额度用到 80% 就提前说——哪几项越线、当前根任务是什么、用完之后会怎样，不要等停下来才给一句失败。
+     * 每次根任务运行只提示一次（用户发消息续跑后额度重开，会再提示）；越线的项随时更新到任务状态里给任务面板显示。
+     * 模型和工具都改不了额度，这里只是把宿主的数字说出来。
+     */
+    void warnWhenBudgetNearsLimit() {
+        String crossed = runBudget.nearingLimit(AgentRunBudget.NEARING_LIMIT);
+        session.taskState.budgetNotice = crossed;
+        if (crossed == null || !runBudget.markNearingNotified()) return;
+        ui.onWarning("根任务额度已用到 80%：" + crossed + "。当前根任务：" + firstLine(session.taskState.objective)
+                + "。用完后会保存断点并暂停（额度用尽），发一条消息确认后即可从断点继续；不会自动扩大额度。");
+    }
+
+    /** WP21 §10.6：这一次「继续」靠的是什么新事实——记进本回合的进展账并返回原因类别（判定、轨迹、出口记录都看得到） */
+    private String continuationFact(StopGate.Progress progress, String candidate, String trigger, String hookReason) {
+        return progress.facts().record(candidate, progress.revision(), session.taskState.revision(), trigger, hookReason);
+    }
 
     String worktreeScopeNote() { return promptAssembler.worktreeScopeNote(); }
 
@@ -2576,6 +2698,7 @@ public class AgentLoop {
         StopGate.Progress stopProgress=new StopGate.Progress();
         StopGate.ReviewMemo stopMemo=new StopGate.ReviewMemo();
         final int stopHistoricalEvidenceCount=session.taskState.evidence.size();
+        StopGate.Decision lastDecision=null, approved=null;   // WP21：最后一次门禁判定 / 被放行的判定，收尾时归成 TerminalDecision
         executionGuard.setReadOnlyTurn(executionMode.readOnlyTurn());
         try {
             while (!interrupted) {
@@ -2585,7 +2708,7 @@ public class AgentLoop {
                 if(interrupted)break;
                 if(runtimeJobWait.isCancelled())continue;
                 if(jobProblem!=null){exitReason=jobProblem;exitCode="job_unknown";ui.onWarning(jobProblem);break;}
-                refreshTaskBudgetUsage();
+                refreshTaskBudgetUsage();warnWhenBudgetNearsLimit();
                 String rootBudgetProblem=runBudget.exhaustedReason();
                 if(rootBudgetProblem!=null){
                     exitReason=rootBudgetProblem+"；已暂停并保留当前证据，未标记完成，发一条新消息即可继续";
@@ -2753,7 +2876,7 @@ public class AgentLoop {
                         finalReferenceCwd = gate.finalReferenceCwd;
                         exitCode = gate.exitCode; exitReason = gate.exitReason; lengthContinuationHint = gate.lengthContinuationHint;
                         nextRequestWithoutThinking = gate.nextRequestWithoutThinking; nextRequestForAction = gate.nextRequestForAction;
-                        nextRequestCompact = gate.nextRequestCompact;
+                        nextRequestCompact = gate.nextRequestCompact; lastDecision = gate.lastDecision; approved = gate.approved;
                     }
                     if (gate.exit == RoundExit.RESTART_ROUND) continue;
                     break;
@@ -2779,8 +2902,43 @@ public class AgentLoop {
             executionGuard.setReadOnlyTurn(false);
             settleChildrenAfterFailedTurn(taskCompleted,exitCode);
         }
-        finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId,
-                reportTaskId, finalReferenceOwner, finalReferenceText, finalReferenceCwd, automatic);
+        finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId, reportTaskId,
+                finalReferenceOwner, finalReferenceText, finalReferenceCwd, automatic, lastDecision, approved, hookCompletionDenials, stopProgress.facts());
+    }
+
+    /** 这一轮没有真正开始（输入被 UserPromptSubmit Hook 拦下、或没能安全记入日志）：同样记一份出口记录，
+     *  {@link #lastTurnSucceeded} 由它推导。任务状态不动——被拦下的是这一条输入，不是任务本身。 */
+    void recordAbortedTurn(String exitCode, String reason) {
+        TerminalDecision.End end = new TerminalDecision.End();
+        end.taskId = session.taskState.id; end.revision = session.taskState.revision();
+        end.turnId = Long.toString(System.currentTimeMillis());
+        end.exitCode = exitCode; end.exitReason = reason;
+        recordTurnEnd(TerminalDecision.resolve(end), exitCode);
+    }
+
+    /** 用户输入没能记入日志：任务状态已经由调用方记成 journal_error，出口记录按当前任务状态现推（和重启后读出来的一致） */
+    void recordUnstartedTurnEnd() {
+        TerminalDecision terminal = TerminalDecision.legacy(session.taskState);
+        recordTurnEnd(terminal != null ? terminal : TerminalDecision.resolve(null), session.taskState.pauseCode);
+    }
+
+    private void recordTurnEnd(TerminalDecision terminal, String code) {
+        synchronized (session.taskState) { session.taskState.terminalDecision = terminal; }
+        lastTurnSucceeded = terminal.completed();
+        DiagnosticLog.info("agent-exit", "reason=" + code + " task=" + session.taskState.id
+                + " terminal=" + terminal.terminalState + "/" + terminal.reasonCode);
+        ui.onTerminalDecision(terminal);
+    }
+
+    /** 上一轮以「完成无法确认」停下、用户又发消息接着这个任务：告诉模型这一轮只重新核验已有交付，不重放已成功的操作
+     *  （WP21 §10.4：给用户的是「重试核验」的出口，不是重放）。作为控制通知进对话，不算新的用户指令。 */
+    private void noteUnconfirmedCompletion() {
+        TerminalDecision previous;
+        synchronized (session.taskState) { previous = session.taskState.terminalDecision; }
+        if (previous == null || !TerminalDecision.REVIEW_UNKNOWN.equals(previous.terminalState)
+                || !java.util.Objects.equals(previous.taskId, session.taskState.id)) return;
+        pendingControlNotices.add(Message.taskControl("[系统结束核验，非新用户指令] 上一轮的完成核验没有得出结论：工作可能已经做完，但完成无法确认。"
+                + "这一轮只重新核验已有的产物和证据，不重放已经成功的操作；核对通过就给出最终交付，确有缺项再补。"));
     }
 
     private boolean isTransientError(LlmException e) { return streamRecovery.isTransientError(e); }

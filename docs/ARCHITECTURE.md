@@ -66,6 +66,9 @@ com.minion
 | SubAgentLoop | 子 agent：独立 system prompt + 消息数组 + 完整工具集，但不注册 task 工具（防无限递归）；独立刹车：轮数上限（`agent.child.roundLimit` 默认 100）、执行时限（默认 10 分钟）、连续空转上限（`agent.child.maxEmptyRounds` 默认 2 → output_limit）、单次运行 token 上限（`agent.child.maxTokensPerRun` 默认 0 = 不限）、连续工具失败 / 权限拒绝熔断；撞单次输出上限时按 §1.4 升档续写 |
 | Session | 会话状态：消息列表、统计（pendingSupplements 运行中补充队列 + pendingSupplementImages 补充图片队列，随会话落盘） |
 | TodoList | 任务清单（TodoWrite / TodoRead 工具的后端）。WP20 起是版本化清单：稳定 id、`pending / in_progress / completed` 三态、优先级、`activeForm`、绑定的任务与修订、清单版本 `listVersion`、对账状态（`current / pending_guidance / required`）。写入一律经 `TodoList.write`：校验（不合法整条拒绝）→ 改内存 → 记写前日志（失败恢复到修改前）→ 发事件。用户引导把任务修订推进后，旧清单转「待重规划」：旧项进历史、未结的标 `superseded`，不再算欠账 |
+| TerminalDecision | 根回合每一次退出的统一出口记录（WP21）。`terminalState`（`completed / waiting_user / paused_budget / paused_no_progress / blocked / review_unknown / failed / cancelled / unknown`，只有 completed 算成功）、`reasonCode`（退出码再细分一层，比如等用户是缺资料、缺权限还是要用户选择）、`resumePolicy`（`none / automatic / manual / user_required`）、`nextAction`、`decisionSource`、证据与阻断引用、续接原因摘要与进展版本、Hook 续跑次数、剩余额度、落盘时刻。`resolve(End)` 只看一轮结束时的原始事实做分类，不改任何状态；`lastTurnSucceeded` 由它的 `completed()` 推导。记录挂在 `TaskState.terminalDecision` 上随任务状态落盘；旧会话没有时 `legacy(state)` 按旧的 `status / pauseCode / pauseReason` 现推一份。任务面板、会话结束语、SDK `result` 帧、Hook 负载、自动化账本的说明都从这一份投影；子 Agent（`SubAgentLoop`）不出这份记录 |
+| HookContinuationBudget | before_complete 与 Stop Hook 共用的续接预算（WP21）：同一份证据上两层合计最多 3 次，before_complete 自己那层仍最多 2 次；证据版本前进（真实新证据）才重新起算，同一个输出、同一个理由重复出现不刷新。挂在 `StopGate.Progress` 上，和无进展计数看同一个证据版本 |
+| ProgressFact | 每一次「继续」的事实依据（WP21）：`Ledger.record` 把门禁的一次续接归到最具体的一个原因（`user_context` > `new_evidence` > `reviewer_recovery` > `hook_context` > `child_progress` > `candidate_changed` > `none`），回合结束归进出口记录的 `continueReasons`（「新证据 1、无新事实 3」）和 `progressVersion`。只登记和分类，不改裁决 |
 | SystemPromptBuilder | system prompt 组装：内置提示词 → 项目主说明文件（未配置则整段不注入）→ 技能列表 → 已加载技能 |
 | StatsLine | 统计行格式化：耗时 · in/out/thinking（UsageTracker 会话累计）· ctx 上下文占比（"⏱ " 前缀由 GUI 渲染层剥离为计时器图标）；formatTokens 缩写（<1000 原样/整千 "900k"/≥10 万整 k/其余 "7.8k"） |
 
@@ -211,7 +214,7 @@ com.minion
 - 子 Agent 转录使用 `<id>.jsonl + <id>.json` 快照；大正文外置 blob，恢复流式读快照和事件尾部，半行、seq 缺口、未知版本或哈希不符会隔离备份并停止自动恢复。已持久化的消息被原地修改、或事件日志归档之后，下一次保存会重写整份快照；外置 blob 按内容 SHA-256 命名，事件和快照引用同一个文件。恢复时按恢复出来的内容登记指纹，之后的原地修改才比得出来；没有事件日志的记录，事件序号接着快照走。写租约 `<id>.transcript.owner.json`：过期后可被接管，同一台机器上原写入进程已退出的立即接管（查不清的一律不接管）。
 - 工具参数校验（2026-12-05）：纯参数校验失败一律 `ToolResult.errorWithoutSideEffects`，不能从工具里抛异常——task 这类“有副作用的工具”抛异常或返回 `ToolResult.error`，步骤会被记成“结果不确定”，要人工 `verify_step` 才能解除。历史参数压缩占位（`_minion_compacted` / `_do_not_copy` 标记键，按“键是否存在”识别）由执行闸门统一拒绝，任何工具都不执行；数值 / 布尔 / 文本取值用 `ToolArguments`。
 - 同一 `team + worker` 持有持久 Session、AgentLoop、LlmClient 和 ToolRegistry；每条消息继续同一上下文，模型变化只重建目标成员。
-- `AgentRunBudget` 由根任务持有并传给 DAG/team 子 Agent，累计 token、模型请求、子 Agent、墙钟和手工重试；0 表示不限制。墙钟 / token / 模型请求数达到上限时整轮进入 `paused_budget`；子 Agent 数和手工重试数是准入上限，只拒绝新的派发或重试，已拿到名额的执行照常跑完。随包默认值（2026-12-05，8GB 内网机器的兜底）：`agent.childConcurrency=2`（同时运行的子 Agent 数，也是运行期 `AgentControl child_capacity` 的上限）、`agent.child.maxTokensPerRun=3000000`、`agent.run.maxChildren=24`、`maxTokens=30000000`、`maxWallMillis=7200000`、`maxRequests=400`、`maxManualRetries=6`。token 是累计口径（每次请求的输入也算，主 Agent 与全部子 Agent 共用）；墙钟从收到用户消息起算，不含等用户确认 / 回答的时间；等待来源是 `ConfirmGate` 的实际弹卡与 `AskUserQuestion` 的执行。`ConfirmGate` 在整个工作区共享，因此监听按工具执行线程隔离，不能暂停其它会话的预算；根任务预算由主 Agent 与全部子 Agent 共享，等待期间它们的墙钟同样不走；各项每来一条新用户消息重新计数。`ResourceGuardDefaultsTest` 钉住这些值与它们之间的数量关系。
+- `AgentRunBudget` 由根任务持有并传给 DAG/team 子 Agent，累计 token、模型请求、子 Agent、墙钟和手工重试；0 表示不限制。墙钟 / token / 模型请求数达到上限时整轮进入 `paused_budget`；子 Agent 数和手工重试数是准入上限，只拒绝新的派发或重试，已拿到名额的执行照常跑完。随包默认值（2026-12-05，8GB 内网机器的兜底）：`agent.childConcurrency=2`（同时运行的子 Agent 数，也是运行期 `AgentControl child_capacity` 的上限）、`agent.child.maxTokensPerRun=3000000`、`agent.run.maxChildren=24`、`maxTokens=30000000`、`maxWallMillis=7200000`、`maxRequests=400`、`maxManualRetries=6`。token 是累计口径（每次请求的输入也算，主 Agent 与全部子 Agent 共用）；墙钟从收到用户消息起算，不含等用户确认 / 回答的时间；等待来源是 `ConfirmGate` 的实际弹卡与 `AskUserQuestion` 的执行。`ConfirmGate` 在整个工作区共享，因此监听按工具执行线程隔离，不能暂停其它会话的预算；根任务预算由主 Agent 与全部子 Agent 共享，等待期间它们的墙钟同样不走；**每来一条用户消息重新计数**（新任务或「继续」都算；WP21 起计划任务回合接着同一个没做完的任务跑时**不**重新计数，它开的是新任务才重新计数；自动续接、通知合批、SDK 控制消息本来就不走这条路径）。任一项（墙钟 / 请求 / token）用到 80% 时每个根任务提示一次（`AgentRunBudget.nearingLimit`，面板上显示越线的项），额度用尽的出口记录带 `budgetRemaining`。`ResourceGuardDefaultsTest` 钉住这些值与它们之间的数量关系。
 - **后台 Python 执行口径**：`PythonTool` 的交互 `run_code` 始终确认；非交互子 Agent 默认也按高危拒绝，不再只靠 8 类危险子串放行任意代码。`agent.child.pythonRunCode=true` 是用户显式恢复旧分析通道的开关，危险子串检查仍保留；`run_file` 始终高危。
 - **子 Agent 控制面（2026-12-06）**：`AgentControl child_continue(childId,note)` 只续跑普通/后台的已返回或已复核记录，复用 childId、模型、工具策略和转录，仍消耗子 Agent 准入但不消耗手工重试；协调记录继续由 scope/attempt 与 `child_retry` 管理。用户修订时，后台 queued 与 worker 停止，已运行的 explore 可完成并走原回执；显式停止、切模型和关闭会话仍取消全部。协调器 `queueTimeoutMillis` 与 `timeoutMillis` 分别从 submittedAt/startedAt 计时，缺省相同；`child_status` 暴露剩余时间和 20% 预警，不改变物理退出前保留名额/写租约的规则。
 - `ModelRequestAdmission` 只保证进程内同端点公平准入；等待超时返回可重试限流失败，不再超时后直接发请求。
@@ -230,6 +233,7 @@ com.minion
 - **回复大纲**：`gui/chat/ReplyOutline` + `ReplyCard` 头部的“大纲”按钮。只对已定稿并切成排版视图的回复生成，标题少于 3 个不出。
 - **无界面模式（`core/cli`）的请求级观测**：`AgentUi.onModelRequest / onChildModelRequest / onToolBatch` 是默认空实现的记录回调，`HeadlessUi` 把它们写成 stream-json 的 `request` / `tool_batch` / `child` / `compaction` / `retry` 事件（带 `ts`）。`request` 以 `session_id + task_id + agent=root/child:<id>` 关联同一根任务的主/子模型调用；`task_id` 是可选观测字段，不参与权限或完成判定。子 Agent 的请求观测**不能**走 `onChildEvent`：`SessionController` 用 `EventList.Kind.valueOf` 解析事件类型，新类型会抛异常。观测只含关联 ID、计数与耗时，不含正文、参数、地址或凭据。
 - **任务清单事件（WP20）**：`AgentUi.onTaskBoardChanged(TaskBoardEvent)` 是默认空实现的记录回调，清单提交成功之后由 `TaskBoardEventBus` 发出（`TaskBoardEventBus` 只做通知，不触发模型轮；板面版本 `boardVersion` 在整个进程内递增不回退，迟到的旧事件据此丢弃）。界面：`SessionController` → `SessionManager.Listener.onTaskBoardChanged` → 任务条 / 任务面板在 FX 线程合并重绘（`gui/TaskBoardRefresh`；重绘读会话里的权威快照，事件只是「该重画了」的提示；1 秒轮询保留作兜底）。无界面：`HeadlessUi` 写成 stream-json 的 **`todo_updated`** 事件，字段：`session_id`、`task_id`、`revision`、`list_version`、`board_version`、`kind`（`todo_updated` = 清单内容变了；`reconciliation` = 只是对账状态变了）、`reconciliation_state`、`update_reason`、`summary`、`change_set`（一行一条的变更描述）、`snapshot`（与 TodoRead 同一份结构的快照：`schemaVersion` 2、`items[]`、`previousRevisionItems[]`、`completed` / `total` 等）、`ts`；`protocolVersion` 仍是 1（新增事件类型，向后兼容）。TodoWrite 的结果文本末尾另有一行 `{"todo_update":{"ok","changed","listVersion","reconciliationState","changeSet"}}`，宿主读它，不用解析 `[x]`。时间轴里记成 `todo`（只记摘要，见 W18）。
+- **统一出口记录（WP21）**：`AgentUi.onTerminalDecision(TerminalDecision)` 是默认空实现的记录回调，每个回合收尾发一次（包括输入被 UserPromptSubmit Hook 拦下、没能记入日志而没发请求的回合）。顺序是：定出退出码 → 任务状态写 `completed / paused` 与 `pauseCode` → 归出记录并推导 `lastTurnSucceeded` → 写执行记录 → **落盘** → 通知：completed 且已落盘才发 `TaskCompleted`，其余所有出口发 `StopFailure`；收尾落盘失败不发 `TaskCompleted` 并告警（重启后任务并不是 completed，发了就是假通知）。各处的投影：界面是任务面板状态卡（「已暂停：等待用户」这类，`DashboardModel.pausedStatus`）、出口说明行（`DashboardModel.exitLine`：「已暂停：原因 · 怎么继续：…」「正在继续：…（第 n 次）」「额度提示：…」）和会话结束语（`SessionManager.finishedAs`）；stream-json 的 `result` 帧在原有字段之外多 `terminal_state`、`reason_code`、`resume_policy`、`decision_source`、`reason`、`next_action`、`revision`、`no_progress`、`task_id`（没有出口记录的运行——空 prompt、轮次抛异常——只有原有字段；`SdkDuplex` 经 `TurnEngine.terminalDecision()` 取记录，默认 null；退出码仍是 0 / 1）；`TaskCompleted` / `StopFailure` 的负载在 `task_id / exit_code / reason` 之外多 `terminal_state / reason_code / resume_policy / decision_source / snapshot_version / continue_reasons / no_progress / hook_continuation_count / budget_remaining / next_action`；时间轴每轮一行 `stop_decision`（见 W18）；自动化账本的说明文字（`TurnDriver.unfinishedAutomationDetail`，账本状态不变）。核验器故障时只有纯回答（没跑工具或只跑过成功的只读工具）才按本地回答完成（`local_answer_fallback`），动过工具的保持 `review_unknown`。没有新增配置键。
 - **压缩交接与项目指令回退**：`TaskState.compactionHandoff` 在压缩后首请求显式携带运行/排队子 Agent、转录路径、`taskId/latestUserEventId` 和 `Memory.read_task/read_history` 检索提示，已结束任务不冒充 running。`InstructionLoader` 的项目层按 `MINION.md → AGENTS.md → CLAUDE.md` 选择，父目录/子目录发现、realpath 去重、rules、本地覆盖和导入规则不变。
 - **无界面模式取哪个模型**：`core/config/HeadlessModelConfig`——`--model` 命中 `model.json` → `config.properties` 有非空 `model.key` → `model.json` 的默认模型 → `config.properties`；`--config model.*` 叠加其上。`ModelManager.loadReadOnly` 只读（不生成、不备份、不迁移、不写盘）。`HeadlessRunner` 与界面读同一份模型能力档案（工作区 `.minion/model-capabilities`），这是只读工具批量试用的前提。
 - **`--config key=value`**：`core/config/ConfigOverrides` → `Config.setTransient`（只驻留内存）。不能走 `Config.set`，它会写回 jar 同目录的 `config.properties`。覆盖项也可以经环境变量 `MINION_CONFIG` 交给进程（一行一条 `key=value`；两边都写了的，命令行的赢）：`minion eval --run` 起的每个子进程走的就是这条通道，密钥不进命令行（2026-12-09 审计 P1 #20）。
@@ -679,7 +683,8 @@ com.minion
 | `retry` / `retry_end` | 重试（第几次、HTTP 码、标签、返回体预览）与结束 |
 | `notice` / `ask` / `artifact` | 告警与错误、向用户提问的开始 / 结束、产物登记 |
 | `todo` | 任务清单提交或对账状态变化（WP20）：`kind`、`list_version`、`revision`、`reconciliation`、进度一句话 `summary`、变更条目 `changes`。只记摘要，不记整份清单 |
-| `stop` | StopGate 的一次判定：状态、类型、依据来源、理由、下一步、是否有效、是否无进展、复核失败是否可恢复、证据条数、任务 id |
+| `stop` | StopGate 的一次判定：状态、类型、依据来源、理由、下一步、是否有效、是否无进展、复核失败是否可恢复、证据条数、任务 id；WP21 起另有 `continue_reason`（这次判「继续」靠的是什么新事实，不是续接时为空）、`evidence_version`、`snapshot_version`（前 16 位，和出口行同一个截法） |
+| `stop_decision` | 每轮出口一行（WP21）：`terminal_state`、`reason_code`、`resume_policy`、`decision_source`、`revision`、`exit_code`（即任务状态里最终的 `pauseCode`，正常完成时没有）、`snapshot_version`、`progress_version`、`continue_reasons`、`no_progress`、`hook_continuation_count`、`budget_remaining`、`evidence_refs` / `blocking_refs`（条数）。只有摘要和计数，不带正文。输入被拦下、没能开始的回合在轨迹里单独成一段，不留一段永远「进行中」的空任务 |
 | `completion` / `cut` | 任务完成耗时；超过上限，后面没有记录 |
 
 不记的：逐 token 的思考与正文增量、工具的流式输出、子 Agent 的正文增量、旧的 `onSubAgentStart/Delta/Done`、引导消息的接收、意图守卫。
@@ -690,16 +695,17 @@ com.minion
 | --- | --- |
 | `SessionTrace` | 文件位置（会话 id 里的非法字符替换成 `_`）、删除、轮转、脱敏与截断；`Writer`（追加、上限、任务边界，全部方法同步——任务线程 / 工具线程 / 子 Agent 线程都会调） |
 | `TraceRecorder` | 实现 `AgentUi`，把回调翻译成事件。`attach(delegate, workspace, session, config)` 在开关关着、参数缺失或文件打不开时原样返回 `delegate` |
-| `AgentUiTee` | 把 `AgentUi` 的 33 个回调原样转给两个接收方（界面控制器 + 记录器），谁为空就跳过谁 |
+| `AgentUiTee` | 把 `AgentUi` 的 35 个回调原样转给两个接收方（界面控制器 + 记录器），谁为空就跳过谁 |
 | `TraceTimeline` | 读回并建模：任务 → 轮次 / 工具调用 / 子 Agent / 判定 / 事件；坏行跳过，最后一行没写完标 `truncatedTail` |
 | `TraceReplayPane` | 「诊断」页（JavaFX，只读） |
 
-**`AgentLoop` 上只有两处埋点**（各一行）：
+**`AgentLoop` 上的埋点**：
 
-- `evaluateCompletionGate` 里门禁给出判定之后：`ui.onStopDecision(decision)`。
+- `evaluateCompletionGate` 里门禁给出判定之后：`ui.onStopDecision(decision)`。WP21 起判「继续」的那一条要等记下续接依据（`continueReason` / `evidenceVersion`）之后再记，所以是「不判继续的立刻记，判继续的补完再记」，共 4 处调用。
+- 回合收尾：`ui.onTerminalDecision(terminal)`（WP21，每个回合一次，没能开始的回合也有）。
 - 请求观测上报之后：`ui.onCachePrefix(change, prevHit, hit, cacheHit)`。有骤降按归因发；没有骤降但稳定前缀变过，按 `PromptCacheBreakDetector.PREFIX_CHANGED_CAUSE` 发（`consumePrefixChange()` 取走粘性标记）；都没变也发一条 `change` 为空的——「没变」和「没跟踪」是两回事。
 
-`AgentUi` 相应多了两个 default 方法（`onStopDecision` / `onCachePrefix`），现有实现不用改。
+`AgentUi` 相应多了三个 default 方法（`onStopDecision` / `onCachePrefix` / `onTerminalDecision`），现有实现不用改。
 
 **接线**：`SessionLoader` 两处 `new AgentLoop` 的 `ui` 参数都从 `controller` 换成 `traced(controller, …)`；无界面模式 `HeadlessRunner` 同样挂（`minion -p` 跑单次任务也落时间轴，格式相同）；`SessionQueries.deleteSession` 删会话时一并删时间轴文件。
 

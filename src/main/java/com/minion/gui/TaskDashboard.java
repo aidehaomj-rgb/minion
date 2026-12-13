@@ -43,6 +43,8 @@ public final class TaskDashboard {
     private DashboardShell shell;
     private final HBox taskMetrics=new HBox(8),agentMetrics=new HBox(8),contextMetrics=new HBox(8);
     private final FlowPane evidenceBadges=new FlowPane(6,4),agentBadges=new FlowPane(6,4);
+    /** WP21：这一轮怎么停的 / 正在为什么续接（已暂停：原因 · 怎么继续；正在继续：原因（第 n 次）；额度提示）。没有内容时不占位 */
+    private final Label exitNote=new Label();
     /** 上下文构成条：四类各一列，宽度按占比 */
     private final GridPane shareBar=new GridPane();
     private final HBox shareLegend=new HBox(12);
@@ -53,6 +55,7 @@ public final class TaskDashboard {
         agents.getStyleClass().add("agents-table");
         board.getStyleClass().add("board-ledger");
         feedback.getStyleClass().add("dashboard-feedback");
+        exitNote.setWrapText(true);exitNote.getStyleClass().add("dashboard-exit-note");
         stage.initOwner(owner); stage.initStyle(StageStyle.UNDECORATED);
         stage.setMinWidth(900);stage.setMinHeight(600);
         // 四个面板收敛原来的 10 个页签（结构见 PANEL_TABS）：每个 pane 的构造方法原样搬入，功能一项不少
@@ -118,7 +121,7 @@ public final class TaskDashboard {
 
     /** 各面板顶部状态区：任务与验收 / 多 Agent 协同 / 上下文与记忆有，门禁审计与自动化没有（内容本身就是表格） */
     private Pane statusOf(int panel) {
-        if(panel==0) return statusArea("dashboard-status",taskMetrics,evidenceBadges);
+        if(panel==0) return statusArea("dashboard-status",taskMetrics,evidenceBadges,exitNote);
         if(panel==1) return statusArea("dashboard-status",agentMetrics,agentBadges);
         if(panel==2) return statusArea("dashboard-status",contextMetrics,shareBar,shareLegend);
         return null;
@@ -196,12 +199,19 @@ public final class TaskDashboard {
         if(shell.selected()==0) {
             List<DashboardModel.Metric> metrics=Arrays.asList(DashboardModel.taskMetrics(state,handle.running,System.currentTimeMillis()));
             List<DashboardModel.Badge> badges=DashboardModel.evidenceBadges(state,12);
+            // WP21 §10.6：已暂停：原因 / 怎么继续；正在继续：原因（第 n 次）；额度提示（取数是 DashboardModel 里的纯函数）
+            String exit=DashboardModel.exitLine(state,handle.running);
             StringBuilder signature=new StringBuilder();
             for(DashboardModel.Metric metric:metrics)signature.append(metric.value).append('|');
             for(DashboardModel.Badge badge:badges)signature.append(badge.text).append('|');
+            signature.append(exit);
             taskSignature=signature.toString();
             fillMetrics(taskMetrics,metrics,taskSignature);
             fillBadges(evidenceBadges,badges,taskSignature);
+            if(!exit.equals(exitNote.getUserData())) {
+                exitNote.setUserData(exit);exitNote.setText(exit);
+                exitNote.setManaged(!exit.isEmpty());exitNote.setVisible(!exit.isEmpty());
+            }
             if(evidenceBadges.getChildren().isEmpty()) {
                 Label none=new Label("还没有证据：工具回执与断点登记后会出现在这里");
                 none.getStyleClass().add("dashboard-empty");

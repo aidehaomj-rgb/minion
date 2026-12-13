@@ -281,6 +281,8 @@ public final class HeadlessRunner {
                     @Override public boolean lastTurnSucceeded() { return sdkLoop.lastTurnSucceeded(); }
                     @Override public int lastTurnToolRounds() { return sdkLoop.lastTurnToolRounds(); }
                     @Override public String pauseCode() { return sdkLoop.session().taskState.pauseCode; }
+                    // WP21：这一轮怎么结束的统一出口记录，result 帧带上
+                    @Override public com.minion.core.agent.TerminalDecision terminalDecision() { return sdkLoop.terminalDecision(); }
                     // WP13：子 Agent 返回时主 Agent 空闲——由 SdkDuplex 排进跑用户回合的同一个串行队列
                     @Override public boolean notificationContinuationAvailable() { return sdkLoop.notificationContinuationAvailable(); }
                     @Override public boolean runNotificationContinuationTurn(long generation) { return sdkLoop.runNotificationContinuationTurn(generation); }
@@ -360,7 +362,7 @@ public final class HeadlessRunner {
                     : ok ? "success" : "error_max_turns";
             reportUndeliveredChildResults(protocol, loop, session);   // WP13 §6.6-14：单次运行做不到的事，在 result 之前说
             protocol.result(session.id, ok, exitCode,
-                    System.currentTimeMillis() - start, loop.lastTurnToolRounds());
+                    System.currentTimeMillis() - start, loop.lastTurnToolRounds(), loop.terminalDecision());
             // text 模式输出最终回复
             if (!"stream-json".equals(args.outputFormat)) {
                 for (int i = session.messages.size() - 1; i >= 0; i--) {

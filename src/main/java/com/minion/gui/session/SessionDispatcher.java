@@ -193,7 +193,8 @@ final class SessionDispatcher {
                                         && "paused".equals(h.session.taskState.status)
                                         && "round_limit".equals(h.session.taskState.pauseCode)
                                         && h.session.taskState.canAutomaticallyContinue()) {
-                                    h.controller.onSystem("工具轮次边界已保存，正在自动续接未完成任务（有界且不重放用户指令）");
+                                    h.controller.onSystem("工具轮次边界已保存，正在自动续接未完成任务（第 "
+                                            + (h.session.taskState.automaticContinuations + 1) + " 次；有界且不重放用户指令）");
                                     automaticContinuation=true;
                                     continue;
                                 }

@@ -25,6 +25,13 @@ public final class TaskState {
     public String pauseReason;
     /** Machine-readable pause cause; a budget boundary is not a completed task. */
     public String pauseCode;
+    /** WP21 §10.2：最近一次退出的统一出口记录（terminalState / reasonCode / resumePolicy / nextAction…）。
+     *  每一轮结束时由 AgentLoop.finishTurn 写入并随会话落盘；旧会话文件里没有，读的时候按 status / pauseCode 现推
+     *  （{@link #terminalDecision()}）。回合进行中它是上一轮的记录。 */
+    public TerminalDecision terminalDecision;
+    /** WP21 §10.5：根任务额度用到 80% 之后「越线的那些项」（AgentRunBudget.nearingLimit 的说法），任务面板显示用。
+     *  只在内存里：每次根任务运行开始时清空，没到线为空。 */
+    public transient volatile String budgetNotice;
     /** Bounded, per-task automatic continuation at a safe tool-round boundary. */
     public int automaticContinuations;
     public static final int MAX_AUTOMATIC_CONTINUATIONS = 3;
@@ -204,7 +211,8 @@ public final class TaskState {
         continuationBudget.observe(tool,args,ok,output,file);
     }
 
-    /** 保持旧GUI状态兼容，另外提供精确执行阶段，不把等待/重试当作完成。 */
+    /** 保持旧GUI状态兼容，另外提供精确执行阶段，不把等待/重试当作完成。
+     *  WP21：退出后的阶段从统一出口记录投影——「完成无法确认」和「没有进展，已暂停」以前都显示成笼统的 blocked。 */
     public synchronized String executionPhase() {
         if ("completed".equals(status)) return "completed";
         if ("running".equals(status) && ("waiting_user".equals(runtimePhase)||"waiting_external".equals(runtimePhase)||"verifying".equals(runtimePhase)||"retrying".equals(runtimePhase))) return runtimePhase;
@@ -212,7 +220,18 @@ public final class TaskState {
         if ("interrupted".equals(pauseCode)) return "interrupted";
         if ("round_limit".equals(pauseCode) || "task_budget".equals(pauseCode)) return "paused_budget";
         if (stopDecision != null && "waiting_user".equals(stopDecision.status)) return "waiting_user";
+        TerminalDecision terminal = terminalDecision();
+        if (terminal != null) {
+            if (TerminalDecision.REVIEW_UNKNOWN.equals(terminal.terminalState)) return "review_unknown";
+            if (TerminalDecision.PAUSED_NO_PROGRESS.equals(terminal.terminalState)) return "paused_no_progress";
+        }
         return "paused".equals(status) ? "blocked" : status;
+    }
+
+    /** 最近一次退出的统一出口记录（WP21 §10.2）。有落盘记录就用它；旧会话没有，按 status / pauseCode / pauseReason 现推一份。
+     *  任务还在跑、又没有历史记录时为空。只读，不改状态。 */
+    public synchronized TerminalDecision terminalDecision() {
+        return terminalDecision != null ? terminalDecision : TerminalDecision.legacy(this);
     }
 
     public static boolean isContinuation(String text) {
@@ -497,7 +516,11 @@ public final class TaskState {
 
     public synchronized void recoverAfterRestart() {
         if (workflow != null) workflow.recoverAfterRestart();
-        if("running".equals(status)) { status="paused"; pauseCode="restart"; pauseReason="程序在任务进行中退出；请核对最后工具副作用后从断点继续"; }
+        if("running".equals(status)) {
+            status="paused"; pauseCode="restart"; pauseReason="程序在任务进行中退出；请核对最后工具副作用后从断点继续";
+            // 这一轮没有出口：落盘的记录是上一轮的（可能写着已完成 / 等用户），清掉后按 restart 现推（WP21 §10.3）
+            terminalDecision=null;
+        }
         turnStartedAt=0; // An interrupted interval has no reliable end time.
         List<Child> next=new ArrayList<Child>();
         for(Child old:children) {

@@ -145,11 +145,29 @@ public final class TraceRecorder implements AgentUi {
     @Override public void onStopDecision(StopGate.Decision decision) {
         safely(() -> {
             if (decision == null) return;
+            // WP21 §10.6：判「继续」的带上续接依据（原因分类 + 证据版本）；每条判定都带它看的快照版本，和出口记录对得上号
             trace.emit("stop", SessionTrace.obj("status", decision.status, "kind", decision.kind, "source", decision.source,
                     "reason", SessionTrace.text(decision.reason), "next_step", SessionTrace.text(decision.nextStep),
                     "valid", decision.valid, "no_progress", decision.noProgress > 0,
                     "recoverable", decision.recoverableReviewFailure, "review_unavailable", decision.reviewUnavailable,
-                    "evidence", decision.evidence == null ? 0 : decision.evidence.size(), "task_id", decision.taskId));
+                    "evidence", decision.evidence == null ? 0 : decision.evidence.size(), "task_id", decision.taskId,
+                    "snapshot_version", TerminalDecision.shortVersion(decision.version),
+                    "continue_reason", decision.continueReason == null ? "" : decision.continueReason,
+                    "evidence_version", decision.evidenceVersion));
+        });
+    }
+    /** WP21 §10.6：这一轮怎么结束的——只记状态、原因码、续接策略、来源和计数，不记正文。
+     *  输入被拦下 / 没能记入日志的回合没有开头（没有用户输入那一行）也没有统计行收尾：单独成一段 start … end，
+     *  不并进下一段任务，也不留一段永远「进行中」的空任务 */
+    @Override public void onTerminalDecision(TerminalDecision terminal) {
+        safely(() -> {
+            if (terminal == null) return;
+            if (trace.runOpen()) trace.emit("stop_decision", terminal.summary());
+            else {
+                trace.startRun("user");
+                trace.emit("stop_decision", terminal.summary());
+                trace.endRun(null);
+            }
         });
     }
     @Override public void onCachePrefix(String change, long previousHit, long hit, long cacheHit) {

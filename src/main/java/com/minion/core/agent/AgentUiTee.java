@@ -157,6 +157,10 @@ public final class AgentUiTee implements AgentUi {
         if (first != null) first.onStopDecision(decision);
         if (second != null) second.onStopDecision(decision);
     }
+    @Override public void onTerminalDecision(TerminalDecision decision) {
+        if (first != null) first.onTerminalDecision(decision);
+        if (second != null) second.onTerminalDecision(decision);
+    }
     @Override public void onCachePrefix(String change, long previousHit, long hit, long cacheHit) {
         if (first != null) first.onCachePrefix(change, previousHit, hit, cacheHit);
         if (second != null) second.onCachePrefix(change, previousHit, hit, cacheHit);

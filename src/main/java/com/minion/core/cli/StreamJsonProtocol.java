@@ -272,15 +272,36 @@ public final class StreamJsonProtocol {
         emit("todo_updated", o);
     }
 
-    /** result 终结消息 */
+    /** result 终结消息（没有出口记录的运行：空 prompt、轮次抛异常） */
     public void result(String sessionId, boolean success, String subtype,
                        long durationMs, int numTurns) {
+        result(sessionId, success, subtype, durationMs, numTurns, null);
+    }
+
+    /**
+     * WP21 §10.2：result 帧附上统一出口记录。只加字段，原有字段（subtype / session_id / duration_ms / num_turns /
+     * is_error）和取值不变。宿主据此区分「等用户」「额度用尽」「无进展」「核验不出结论」「失败」——以前这些在
+     * subtype 里只是退出码，和失败混在一起，只能从正文里猜。terminal 为空时只有原有字段。
+     */
+    public void result(String sessionId, boolean success, String subtype,
+                       long durationMs, int numTurns, com.minion.core.agent.TerminalDecision terminal) {
         JsonObject o = new JsonObject();
         o.addProperty("subtype", subtype);
         o.addProperty("session_id", sessionId);
         o.addProperty("duration_ms", durationMs);
         o.addProperty("num_turns", numTurns);
         o.addProperty("is_error", !success);
+        if (terminal != null) {
+            o.addProperty("terminal_state", terminal.terminalState);
+            o.addProperty("reason_code", terminal.reasonCode);
+            o.addProperty("resume_policy", terminal.resumePolicy);
+            o.addProperty("decision_source", terminal.decisionSource == null ? "" : terminal.decisionSource);
+            o.addProperty("reason", terminal.reason == null ? "" : terminal.reason);
+            o.addProperty("next_action", terminal.nextAction == null ? "" : terminal.nextAction);
+            o.addProperty("revision", terminal.revision);
+            o.addProperty("no_progress", terminal.noProgress);
+            if (terminal.taskId != null) o.addProperty("task_id", terminal.taskId);
+        }
         emit("result", o);
     }
 }

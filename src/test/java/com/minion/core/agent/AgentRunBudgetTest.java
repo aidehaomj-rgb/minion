@@ -204,6 +204,55 @@ public class AgentRunBudgetTest {
         budget.rootTurn(false);budget.childTurn(false);
     }
 
+    /** WP21 §10.5：额度用到 80% 就把越线的项说出来（每项各自判）；没设上限的项不提；每次根任务运行只提示一次，额度重开后重新提示 */
+    @Test public void nearingLimitNamesWhatCrossedTheLineAndNotifiesOncePerRun(){
+        assertNull("不限额度：没有可提示的",AgentRunBudget.unlimited().nearingLimit(AgentRunBudget.NEARING_LIMIT));
+        assertEquals(0.8,AgentRunBudget.NEARING_LIMIT,0.0001);
+
+        AgentRunBudget requests=AgentRunBudget.of(0,0,5,0,0);
+        for(int i=0;i<3;i++)requests.beginRequest();                 // 60%
+        assertNull(requests.nearingLimit(0.8));
+        requests.beginRequest();                                     // 80%
+        assertEquals("请求 4/5",requests.nearingLimit(0.8));
+        assertTrue("第一次：要提示",requests.markNearingNotified());
+        assertFalse("同一次运行不提示第二遍",requests.markNearingNotified());
+        assertEquals("面板要随时看得到越线的项", "请求 4/5",requests.nearingLimit(0.8));
+        assertNull("比例是参数：按 81% 算 4/5 还没越线",requests.nearingLimit(0.81));
+        requests.beginRequest();                                     // 100%
+        assertEquals("请求 5/5",requests.nearingLimit(0.8));
+        assertFalse(requests.markNearingNotified());
+        requests.beginRootRun();                                     // 额度重开：重新提示
+        assertNull(requests.nearingLimit(0.8));
+        for(int i=0;i<4;i++)requests.beginRequest();
+        assertTrue(requests.markNearingNotified());
+
+        AgentRunBudget tokens=AgentRunBudget.of(1000,0,0,0,0);
+        tokens.record(usage(799));
+        assertNull(tokens.nearingLimit(0.8));
+        tokens.record(usage(1));
+        assertEquals("token 800/1,000",tokens.nearingLimit(0.8));
+
+        final long[] now={0};
+        AgentRunBudget wall=AgentRunBudget.ofWithClock(3_600_000,()->now[0]);   // 上限 1 小时
+        assertNull(wall.nearingLimit(0.8));
+        now[0]=47*60*1_000_000_000L+999_999_999L;                          // 47 分钟不到
+        assertNull(wall.nearingLimit(0.8));
+        now[0]=48*60*1_000_000_000L;                                        // 48 分钟 = 80%
+        assertEquals("运行时间 48 分钟/1 小时",wall.nearingLimit(0.8));
+    }
+
+    /** 几项同时越线：一起说；用户等待的时间不算在运行时间里 */
+    @Test public void nearingLimitJoinsEveryDimensionThatCrossedAndSkipsTheTimeTheUserTook(){
+        final long[] now={0};
+        AgentRunBudget budget=AgentRunBudget.ofWithClock(1000,3_600_000,10,()->now[0]);
+        budget.record(usage(850));budget.beginRequest();budget.beginRequest();budget.beginRequest();budget.beginRequest();
+        budget.beginRequest();budget.beginRequest();budget.beginRequest();budget.beginRequest();     // 8/10
+        budget.userWait(true);now[0]=3_600_000_000_000L;budget.userWait(false);                       // 等了 1 小时：不计
+        assertEquals("运行时间还没越线，只说另外两项", "请求 8/10、token 850/1,000",budget.nearingLimit(0.8));
+        now[0]+=48*60*1_000_000_000L;
+        assertEquals("请求 8/10、token 850/1,000、运行时间 48 分钟/1 小时",budget.nearingLimit(0.8));
+    }
+
     private static Usage usage(int total){
         Usage u=new Usage();u.inputTokens=total;u.totalTokens=total;return u;
     }

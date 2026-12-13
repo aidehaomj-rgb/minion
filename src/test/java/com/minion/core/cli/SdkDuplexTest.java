@@ -145,6 +145,61 @@ public class SdkDuplexTest {
                 "system".equals(type(f)) && "idle".equals(str(f, "state"))));
     }
 
+    /** WP21 §10.2：双向模式的 result 帧同样附上出口记录；引擎没有记录时 result 帧和原来一样 */
+    @Test public void resultFrameCarriesTheExitRecordWhenTheEngineHasOne() throws Exception {
+        com.minion.core.agent.TerminalDecision.End end = new com.minion.core.agent.TerminalDecision.End();
+        end.taskId = "task-7"; end.revision = 3; end.exitCode = "waiting_user"; end.exitReason = "等待用户资料/授权/选择：请提供数据文件";
+        final com.minion.core.agent.TerminalDecision waiting = com.minion.core.agent.TerminalDecision.resolve(end);
+        String[][] cases = {
+                {"exit-record", "waiting_user", "waiting_user", "user_required", "task-7"},
+                {"plain", "success", null, null, null}};
+        for (String[] one : cases) {
+            final boolean recorded = one[3] != null;
+            SdkDuplex.TurnEngine engine = new SdkDuplex.TurnEngine() {
+                @Override public String sessionId() { return "sess-test"; }
+                @Override public void runUserTurn(String prompt) { }
+                @Override public boolean lastTurnSucceeded() { return !recorded; }
+                @Override public int lastTurnToolRounds() { return 1; }
+                @Override public String pauseCode() { return recorded ? "waiting_user" : null; }
+                @Override public void interrupt() { }
+                @Override public String setPermissionMode(String mode) { return null; }
+                @Override public String setModel(String model) { return null; }
+                @Override public com.minion.core.agent.TerminalDecision terminalDecision() { return recorded ? waiting : null; }
+            };
+            ScriptedStdin in = new ScriptedStdin();
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            StreamJsonProtocol protocol = new StreamJsonProtocol(new PrintStream(captured, true, "UTF-8"), true);
+            SdkHostBridge bridge = new SdkHostBridge(protocol, 1000);
+            Thread driver = new Thread(() -> {
+                try {
+                    in.send("{\"type\":\"initialize\",\"protocolVersion\":1,\"request_id\":\"r1\"}");
+                    Thread.sleep(200);
+                    in.send("{\"type\":\"user\",\"content\":\"核对资料\"}");
+                    Thread.sleep(400);
+                    in.finish();
+                } catch (Exception e) { throw new RuntimeException(e); }
+            });
+            driver.start();
+            assertEquals(0, new SdkDuplex(protocol, engine, bridge).run(
+                    new BufferedReader(new java.io.InputStreamReader(in, StandardCharsets.UTF_8))));
+            driver.join(5000);
+
+            JsonObject result = frames(captured).stream().filter(f -> "result".equals(type(f))).findFirst()
+                    .orElseThrow(() -> new AssertionError(captured.toString()));
+            assertEquals(one[0] + " subtype", one[1], str(result, "subtype"));
+            assertEquals(one[0] + " is_error", recorded, result.get("is_error").getAsBoolean());
+            for (String field : new String[]{"terminal_state", "reason_code", "resume_policy", "task_id", "next_action", "reason"})
+                assertEquals(one[0] + " 带不带 " + field, recorded, result.has(field));
+            if (recorded) {
+                assertEquals(one[2], str(result, "terminal_state"));
+                assertEquals(one[3], str(result, "resume_policy"));
+                assertEquals(one[4], str(result, "task_id"));
+                assertEquals(3, result.get("revision").getAsLong());
+                assertEquals("missing_input", str(result, "reason_code"));
+            }
+        }
+    }
+
     /** 主版本不兼容 → protocol_error + 拒执退出 */
     @Test public void versionMismatchRejects() throws Exception {
         ScriptedStdin in = new ScriptedStdin();
