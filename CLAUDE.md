@@ -67,10 +67,13 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 2. 新代码落位：工具→core/tools、界面→gui、模型→core/llm；core 内经接口+构造注入，不新增循环依赖
 3. 错误处理：LLM 错误抛 LlmException；工具错误返回失败 ToolResult 给模型自调
 4. API 契约（防回归）：reasoning_content 原样回传；tool_call↔tool 消息完整配对，否则 400
-5. 新增配置项同步 src/resource/config.properties 默认值与外部生成逻辑；经 Config 读取的键同时登记 FeatureFlags；Boot 阶段直接读的 `boot.*` 例外；可插拔工具启停/数据源配置属 tools.json（ToolStore/ToolPluginManager 管理），不进 config.properties
+5. 新增配置项同步 src/resource/config.properties 默认值与外部生成逻辑；经 Config 读取的键同时登记 FeatureFlags；Boot 阶段直接读的 `boot.*` 例外；可插拔工具启停/数据源配置属 tools.json（ToolStore/ToolPluginManager 管理），不进 config.properties。同一口径的默认值有三处（Java 回退、模板、离线预设），必须一致（`ConfigFactTableTest` 会查）；没有读取点的开关登记在 `FeatureFlags.UNWIRED`，不要只加取值器
 6. 设计先行：功能先写 docs/superpowers/specs/<日期>-<主题>-design.md，用户确认后再实施
 7. 完成前自查：mvn compile + 相关测试通过；改动同步更新 README 与设计文档
 8. 新增可插拔工具必须四件套齐备（接口实现 / ToolPluginManager 装配 / 「插件与工具」页一行 / 单测）；设置页工具开关=描述注入开关，不启用绝不注入
+9. 运行时设置（写到会话 / 上下文管理器的开关）只经 `RuntimeFeatureSettings` 写入，GUI 与无界面共用一份；不要在装配方里直接给会话字段赋值（`RuntimeSurfaceParityTest` 会查）。两个运行面有意的差异登记在它的测试和能力矩阵里
+10. 凭据只以 `secret:` 引用落盘：带凭据的配置文件读写都过 `CredentialProtector`，内存对象里始终是明文；本地子进程的信任指纹按落盘声明算（`McpStore.declared`），密钥值不入指纹，批准弹窗和信任记录里也只能有引用
+11. 企业策略能锁定的键登记在 `LockedKeys.LOCKABLE`，同时写明「列了却没给值」的安全默认（收紧的那一头）；没有读取点的开关不能列进去
 
 ## 文档与约定
 
