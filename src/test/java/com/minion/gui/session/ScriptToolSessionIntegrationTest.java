@@ -326,6 +326,69 @@ public class ScriptToolSessionIntegrationTest {
         }
     }
 
+    /** WP15：声明的必填环境变量在宿主里没有值的技能脚本工具——批准清单里不出现、不注册，并点名缺的是哪个变量（只有名字） */
+    @Test public void aSkillToolWhoseRequiredVariableIsMissingIsSkippedAndNamed() throws Exception {
+        Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑",
+                System.getProperty("os.name", "").toLowerCase().contains("win"));
+        Path jar = tmpFolder("jar-missing-env");
+        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        Path skill = skillWorkspace(workspaces, "work-missing-env", "doc-tools");
+        write(skill.resolve("SKILL.md"), "---\nname: doc-tools\ndescription: 文档工具\n---\n登记文档。\n");
+        JsonObject fine = declaration("a", "scripts/a/a.cmd");
+        fine.add("env", com.google.gson.JsonParser.parseString("{\"PATH\":\"required\"}"));
+        JsonObject broken = declaration("b", "scripts/b/b.cmd");
+        broken.add("env", com.google.gson.JsonParser.parseString("{\"PATH\":\"required\",\"WP15_TEST_MISSING_VARIABLE\":\"required\"}"));
+        write(skill.resolve("tools/a.json"), fine.toString());
+        write(skill.resolve("tools/b.json"), broken.toString());
+        write(skill.resolve("scripts/a/a.cmd"), ECHO);
+        write(skill.resolve("scripts/b/b.cmd"), ECHO);
+        McpManager mcp = new McpManager(McpStore.load(jar));
+        ScriptedConfirmUi confirmUi = new ScriptedConfirmUi();
+        confirmUi.skillDecision = Decision.APPROVE;
+        Manager manager = new Manager(confirmUi, Config.load(jar), jar, workspaces, mcp);
+        try {
+            SessionHandle h = manager.createSession("缺环境变量");
+            manager.activateSession(h);
+            String asking = manager.pluginCommand(new String[]{"/plugin", "approve", "skill:doc-tools"});
+            assertTrue(asking, asking.contains("技能 doc-tools 有 1 项脚本工具等待批准"));
+            assertTrue(asking, asking.contains("skill_doc_tools_b 已跳过：声明的必填环境变量 WP15_TEST_MISSING_VARIABLE 在宿主环境里没有值"));
+            assertTrue("批准材料里写着要读哪个变量（只有名字）", asking.contains("从宿主环境读取（值不显示）: PATH（必填）"));
+            assertTrue("能跑的那一个批准后进会话", await(30_000, () -> h.loop.registry().get("skill_doc_tools_a") != null));
+            assertNull("缺必填变量的那个不注册", h.loop.registry().get("skill_doc_tools_b"));
+            String listing = manager.toolAssembler.skillToolsListing();
+            assertTrue(listing, listing.contains("skill_doc_tools_b 已跳过") && listing.contains("WP15_TEST_MISSING_VARIABLE"));
+            assertFalse("跳过的那个不出现在工具清单里", listing.contains("skill_doc_tools_b —"));
+        } finally {
+            manager.shutdown();
+            mcp.shutdown();
+        }
+    }
+
+    /** WP15：退出键 plugins.scriptTools.fullHostEnv 在界面这条装配路径上生效（出厂 false；无界面那边见 HeadlessPluginsTest） */
+    @Test public void theEnvironmentEscapeHatchReachesTheSessionRunner() throws Exception {
+        Path on = tmpFolder("jar-full-env");
+        write(on.resolve("config.properties"), "plugins.scriptTools.fullHostEnv=true\n");
+        WorkspaceManager workspaces = WorkspaceManager.load(on);
+        McpManager mcp = new McpManager(McpStore.load(on));
+        Manager manager = new Manager(new ScriptedConfirmUi(), Config.load(on), on, workspaces, mcp);
+        try {
+            assertTrue("写了 true 才退回 WP15 之前的做法", manager.toolAssembler.scriptRunner().inheritsFullHostEnv());
+        } finally {
+            manager.shutdown();
+            mcp.shutdown();
+        }
+        Path plain = tmpFolder("jar-default-env");
+        WorkspaceManager plainSpaces = WorkspaceManager.load(plain);
+        McpManager plainMcp = new McpManager(McpStore.load(plain));
+        Manager fresh = new Manager(new ScriptedConfirmUi(), Config.load(plain), plain, plainSpaces, plainMcp);
+        try {
+            assertFalse("出厂不继承宿主的全部环境", fresh.toolAssembler.scriptRunner().inheritsFullHostEnv());
+        } finally {
+            fresh.shutdown();
+            plainMcp.shutdown();
+        }
+    }
+
     /** 审计 P1 #14：一个技能最多声明 16 个脚本工具（与插件同口径），第 17 个起不注册并说明 */
     @Test public void aSkillMayDeclareAtMostSixteenScriptTools() throws Exception {
         Assume.assumeTrue("脚本用 cmd 运行时，只在 Windows 上跑",

@@ -462,6 +462,13 @@ final class ToolAssembler {
                 issues.add("技能 " + skill.name + " 的脚本工具 " + d.toolName + " 重复声明，只保留第一个");
                 continue;
             }
+            // WP15：声明的必填环境变量在宿主里没有值——和插件同口径：跳过并说明缺哪些（只报名字，不报值）
+            List<String> missing = d.missingEnv();
+            if (!missing.isEmpty()) {
+                issues.add("技能 " + skill.name + " 的脚本工具 " + d.toolName + " 已跳过：声明的必填环境变量 "
+                        + String.join("、", missing) + " 在宿主环境里没有值");
+                continue;
+            }
             out.add(d);
         }
         return out;
@@ -644,7 +651,9 @@ final class ToolAssembler {
     }
 
     com.minion.core.plugins.ScriptToolRunner scriptRunner() {
-        return new com.minion.core.plugins.ScriptToolRunner(new PythonRuntime(manager.config.pythonPath()), BashTool::findGitBashPublic);
+        // WP15：脚本子进程默认只带系统基础项和声明里写明的环境变量；plugins.scriptTools.fullHostEnv=true 退回继承宿主的全部环境
+        return new com.minion.core.plugins.ScriptToolRunner(new PythonRuntime(manager.config.pythonPath()), BashTool::findGitBashPublic,
+                manager.config.pluginsScriptToolsFullHostEnv());
     }
 
     /**

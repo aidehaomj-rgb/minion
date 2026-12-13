@@ -97,6 +97,23 @@ public class HeadlessPluginsTest {
             if (d.name.equals("stamp")) ProjectTrustStore.load(home).approve(d.spec());
     }
 
+    /** WP15：退出键 plugins.scriptTools.fullHostEnv 在无界面这条装配路径上同样生效（出厂 false；界面那边见 ScriptToolSessionIntegrationTest） */
+    @Test public void theEnvironmentEscapeHatchReachesTheHeadlessRunner() throws Exception {
+        Path homeOff = tmp.newFolder("home-env-off").toPath(), homeOn = tmp.newFolder("home-env-on").toPath();
+        Path work = tmp.newFolder("work-env").toPath();
+        Files.write(homeOff.resolve("config.properties"), new byte[0]);
+        Files.write(homeOn.resolve("config.properties"), "plugins.scriptTools.fullHostEnv=true\n".getBytes(StandardCharsets.UTF_8));
+        List<String> none = java.util.Collections.<String>emptyList();
+        Workspace workspace = new Workspace(work.toString());
+        Config off = Config.load(homeOff), on = Config.load(homeOn);
+        assertFalse("出厂不继承宿主的全部环境",
+                HeadlessPlugins.attach(off, homeOff, none, new ToolRegistry(), workspace, new ConfirmGate(off, new HeadlessConfirmUi(true)), none)
+                        .scriptToolsInheritFullHostEnv());
+        assertTrue("写了 true 才退回 WP15 之前的做法",
+                HeadlessPlugins.attach(on, homeOn, none, new ToolRegistry(), workspace, new ConfirmGate(on, new HeadlessConfirmUi(true)), none)
+                        .scriptToolsInheritFullHostEnv());
+    }
+
     private static MockResponse sse(JsonObject delta, String finish) {
         String body = "data: {\"choices\":[{\"delta\":" + delta + ",\"finish_reason\":\"" + finish + "\"}]}\n\n"
                 + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";

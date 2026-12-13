@@ -366,6 +366,53 @@ public class PluginLoaderTest {
                 + "\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
     }
 
+    /** WP15：声明的必填环境变量在宿主里没有值——健康检查不通过、整个插件不装载（和别的健康问题同一个口径），报告里点名缺哪个（只有名字）；
+     *  不经过安装器的目录（--plugin-dir）没有健康检查这一步：只跳过那一个工具，批准清单里不出现它 */
+    @Test public void aToolWhoseRequiredVariableIsMissingFailsTheHealthCheckOrIsSkipped() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        Path plugin = tmp.newFolder("market").toPath().resolve("demo");
+        JsonObject manifest = new JsonObject();
+        manifest.addProperty("name", "demo");
+        manifest.addProperty("version", "1.0.0");
+        manifest.addProperty("description", "loader");
+        write(plugin.resolve(".minion-plugin/plugin.json"), manifest.toString());
+        write(plugin.resolve("scripts/stamp.cmd"), "@echo off\r\n");
+        JsonObject fine = JsonParser.parseString(tool("stamp", "scripts/stamp.cmd")).getAsJsonObject();
+        fine.add("env", JsonParser.parseString("{\"PATH\":\"required\",\"WP15_TEST_MISSING_VARIABLE\":\"optional\"}"));
+        write(plugin.resolve("tools/stamp.json"), fine.toString());
+        JsonObject broken = JsonParser.parseString(tool("broken", "scripts/stamp.cmd")).getAsJsonObject();
+        broken.add("env", JsonParser.parseString("{\"WP15_TEST_MISSING_VARIABLE\":\"required\"}"));
+        write(plugin.resolve("tools/broken.json"), broken.toString());
+        PluginInstaller installer = installed(plugin, jar);
+        ProjectTrustStore store = ProjectTrustStore.load(jar);
+
+        PluginInstaller.Health health = installer.health("demo");
+        assertFalse(health.text(), health.healthy());
+        assertTrue(health.text(), health.text().contains(
+                "plugin_demo_broken 的必填环境变量 WP15_TEST_MISSING_VARIABLE 在宿主环境里没有值"));
+        PluginLoader.Runtime held = new PluginLoader(installer, store).loadEnabled();
+        assertEquals("健康检查不过的插件整个不装载", 1, held.loadIssues.size());
+        assertTrue(held.loadIssues.get(0), held.loadIssues.get(0).contains("WP15_TEST_MISSING_VARIABLE 在宿主环境里没有值"));
+        assertTrue(held.tools.isEmpty() && held.pendingApprovalsOf("demo").isEmpty());
+
+        PluginLoader.Runtime extra = new PluginLoader.Runtime();
+        assertTrue(new PluginLoader(installer, store).loadDir(plugin, extra));
+        assertEquals(extra.loadIssues.toString(), 1, extra.loadIssues.size());
+        assertTrue(extra.loadIssues.get(0), extra.loadIssues.get(0).contains(
+                "plugin_demo_broken 已跳过：声明的必填环境变量 WP15_TEST_MISSING_VARIABLE 在宿主环境里没有值"));
+        List<PluginLoader.Approval> pendingTools = new ArrayList<PluginLoader.Approval>();
+        for (PluginLoader.Approval a : extra.pendingApprovalsOf("demo"))
+            if (PluginLoader.Approval.KIND_TOOL.equals(a.kind)) pendingTools.add(a);
+        assertEquals("缺必填变量的不进批准清单", 1, pendingTools.size());
+        assertTrue(pendingTools.get(0).detail, pendingTools.get(0).detail.contains(
+                "从宿主环境读取（值不显示）: PATH（必填）、WP15_TEST_MISSING_VARIABLE（可选）"));
+        for (PluginLoader.Approval a : pendingTools) store.approve(a.spec);
+        PluginLoader.Runtime approved = new PluginLoader.Runtime();
+        assertTrue(new PluginLoader(installer, store).loadDir(plugin, approved));
+        assertEquals("批准了也只有能跑的那一个", 1, approved.tools.size());
+        assertEquals("plugin_demo_stamp", approved.tools.get(0).toolName);
+    }
+
     /** W7：包根 tools/ 与技能目录 tools/ 里的脚本工具声明同样走信任复核；坏声明只跳过自己；一个插件最多 16 个 */
     @Test public void scriptToolsAreReviewedLikeOtherExecutables() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();

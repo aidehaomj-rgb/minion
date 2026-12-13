@@ -22,15 +22,20 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * 声明式脚本工具的一条声明（2026-12-07 内网效能升级 W7）：包目录里的 {@code tools/<名>.json}。
  * 包是插件（包根的 tools 目录与它每个技能目录下的 tools 目录都算）或技能目录。内网团队不改 Java、不重打 fat jar 就能加工具：
  * 写一个脚本、配一份 JSON Schema，模型按 schema 传参，参数写进临时 UTF-8 文件交给脚本。
  *
- * <p>声明里只有「可执行」的部分进信任指纹：运行时、脚本路径、脚本内容（连同脚本所在目录下的其余文件）。
- * 改说明、改参数 schema 不用重新批准；换脚本、改脚本内容、插件升级换了缓存目录都要。
+ * <p>声明里只有「可执行」的部分进信任指纹：运行时、脚本路径、脚本内容（连同脚本所在目录下的其余文件）、
+ * 要从宿主环境读取的变量名（WP15；只有名字进指纹，值永远不进）。
+ * 改说明、改参数 schema 不用重新批准；换脚本、改脚本内容、插件升级换了缓存目录、增减环境变量都要。
  * 指纹里的路径是绝对路径，所以同一个包换地方放也算变化。
+ *
+ * <p>环境变量（WP15）：脚本默认只拿到系统基础项（见 {@link ScriptToolEnvironment}）；要读宿主环境里的别的变量，
+ * 在声明里写 {@code "env": {"JAVA_HOME": "required", "MAVEN_OPTS": "optional"}}。必填的在宿主环境里没有值时这项工具被跳过、健康检查不通过。
  */
 public final class ScriptToolDeclaration {
     /** 一个包里最多声明几个脚本工具 */
@@ -43,6 +48,8 @@ public final class ScriptToolDeclaration {
     public static final String SKILL_KEY_PREFIX = "skill:";
     /** 进指纹的文件数上限（入口脚本 + 脚本目录下的其余文件） */
     static final int MAX_FINGERPRINT_FILES = 64;
+    /** WP15：一份声明里最多写几个要从宿主环境读取的变量 */
+    public static final int MAX_ENV = 32;
 
     private static final int MAX_NAME = 40, MAX_TOOL_NAME = 64, MAX_DESCRIPTION = 1024, MAX_DECLARATION_BYTES = 65536;
     /** 运行时白名单 → 入口脚本允许的扩展名 */
@@ -75,6 +82,8 @@ public final class ScriptToolDeclaration {
     public final String entryRelative;
     /** JSON Schema（type: object，带 properties），原样给模型 */
     public final JsonObject parameters;
+    /** WP15：从宿主环境原样带给脚本的变量（名字按声明里的写法 → 是不是必填；按名字排序）。没有声明就是空表 */
+    public final Map<String, Boolean> env;
     private final List<String> required;
     private final String scope;
     private final String trustId;
@@ -84,7 +93,8 @@ public final class ScriptToolDeclaration {
 
     private ScriptToolDeclaration(String kind, String owner, String name, String toolName, String description,
             boolean readOnly, boolean alwaysConfirm, int timeoutSeconds, String runtime, Path entry, Path dir,
-            String entryRelative, JsonObject parameters, List<String> required, String scope, String trustId) {
+            String entryRelative, JsonObject parameters, List<String> required, String scope, String trustId,
+            Map<String, Boolean> env) {
         this.kind = kind;
         this.owner = owner;
         this.name = name;
@@ -101,6 +111,35 @@ public final class ScriptToolDeclaration {
         this.required = Collections.unmodifiableList(new ArrayList<String>(required));
         this.scope = scope;
         this.trustId = trustId;
+        this.env = Collections.unmodifiableMap(new TreeMap<String, Boolean>(env));
+    }
+
+    /** WP15：声明的必填环境变量里，宿主环境里没有值的那些（按声明里的写法；变量名不分大小写地查）。没有缺的返回空表 */
+    public List<String> missingEnv(Map<String, String> hostEnv) {
+        List<String> missing = new ArrayList<String>();
+        for (Map.Entry<String, Boolean> variable : env.entrySet())
+            if (variable.getValue() && !ScriptToolEnvironment.present(hostEnv, variable.getKey())) missing.add(variable.getKey());
+        return missing;
+    }
+
+    /** 同上，查的是宿主当前的环境 */
+    public List<String> missingEnv() { return missingEnv(ScriptToolEnvironment.hostEnvironment()); }
+
+    /** 给批准材料和确认卡用的一句话：从宿主环境读取哪些变量（只有名字，值不显示）；没有声明就空 */
+    public String envNote() {
+        if (env.isEmpty()) return "";
+        List<String> names = new ArrayList<String>();
+        for (Map.Entry<String, Boolean> variable : env.entrySet())
+            names.add(variable.getKey() + (variable.getValue() ? "（必填）" : "（可选）"));
+        return "；从宿主环境读取（值不显示）: " + String.join("、", names);
+    }
+
+    /** 进指纹的环境声明：只有变量名，值一律留空。增减变量算换了要执行的东西，要重新批准；
+     *  必填改成可选不改变脚本能读到什么，不用重新批准。变量的值永远不进指纹 */
+    private Map<String, String> envSpec() {
+        Map<String, String> spec = new TreeMap<String, String>();
+        for (String name : env.keySet()) spec.put(name, "");
+        return spec;
     }
 
     /** 批准命令里怎么写它：插件就是插件名；技能的脚本工具写作 skill:&lt;技能名&gt; */
@@ -124,7 +163,7 @@ public final class ScriptToolDeclaration {
             return null;
         }
         return TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, trustId, scope, runtime + " " + entryRelative,
-                Collections.singletonList(toolName), Collections.<String, String>emptyMap(), dir.toString(), files);
+                Collections.singletonList(toolName), envSpec(), dir.toString(), files);
     }
 
     /** {@link #spec()} 为 null 的原因（脚本目录里有符号链接、Python 字节码缓存，或文件过多）；能核对时返回 null */
@@ -220,11 +259,35 @@ public final class ScriptToolDeclaration {
                     throw new IOException(where + "parameters.required 里的 " + r + " 须是 properties 里声明过的参数名");
                 else required.add(r.getAsString());
         }
+        // WP15：从宿主环境读取的变量。只有名字进声明和指纹；值在运行时从宿主环境取，任何地方都不记
+        Map<String, Boolean> env = new TreeMap<String, Boolean>();
+        java.util.Set<String> envUpper = new java.util.HashSet<String>();
+        if (o.has("env") && !o.get("env").isJsonNull()) {
+            JsonElement declared = o.get("env");
+            if (!declared.isJsonObject()) throw new IOException(where + "env 须是 JSON 对象（变量名 → \"required\" 或 \"optional\"）");
+            for (Map.Entry<String, JsonElement> variable : declared.getAsJsonObject().entrySet()) {
+                String variableName = variable.getKey();
+                if (!variableName.matches("[A-Za-z_][A-Za-z0-9_]{0,63}"))
+                    throw new IOException(where + "env 里的变量名 " + variableName + " 不合法（字母、数字、下划线，不超过 64 个字符）");
+                if (variableName.toUpperCase(Locale.ROOT).startsWith("MINION_"))
+                    throw new IOException(where + "env 里的 " + variableName + " 不能声明：MINION_ 开头的变量由 Minion 自己交给脚本");
+                if (!envUpper.add(variableName.toUpperCase(Locale.ROOT)))
+                    throw new IOException(where + "env 里的 " + variableName + " 重复声明（变量名不分大小写）");
+                boolean needed;
+                if (variable.getValue() != null && variable.getValue().isJsonPrimitive() && "required".equals(variable.getValue().getAsString()))
+                    needed = true;
+                else if (variable.getValue() != null && variable.getValue().isJsonPrimitive() && "optional".equals(variable.getValue().getAsString()))
+                    needed = false;
+                else throw new IOException(where + "env 里的 " + variableName + " 要写 \"required\" 或 \"optional\"");
+                env.put(variableName, needed);
+            }
+            if (env.size() > MAX_ENV) throw new IOException(where + "env 最多声明 " + MAX_ENV + " 个变量");
+        }
         String relative = dir.relativize(candidate).toString().replace('\\', '/');
         String id = (KIND_SKILL.equals(kind) ? SKILL_KEY_PREFIX : KIND_PLUGIN + ":") + owner + ":tool:" + name;
         ScriptToolDeclaration declaration = new ScriptToolDeclaration(kind, owner, name, toolName, description.trim(),
                 readOnly, alwaysConfirm, timeoutSeconds, runtime, candidate, dir, relative, parameters, required,
-                scope, id);
+                scope, id, env);
         try {
             // 解析时先走一遍：脚本目录里有符号链接、文件过多，这份声明现在就不认
             fingerprintFiles(dir, candidate);

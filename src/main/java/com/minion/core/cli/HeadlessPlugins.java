@@ -71,8 +71,11 @@ final class HeadlessPlugins {
         this.trust = review ? ProjectTrustStore.load(jarDir) : null;
         this.installer = new PluginInstaller(jarDir, new PluginMarketplace(jarDir), config.pluginsRequireSignature());
         this.runner = new ScriptToolRunner(new PythonRuntime(config.pythonPath()),
-                com.minion.core.tools.BashTool::findGitBashPublic);
+                com.minion.core.tools.BashTool::findGitBashPublic, config.pluginsScriptToolsFullHostEnv());
     }
+
+    /** WP15：无界面这边脚本工具的子进程是不是继承宿主的全部环境（和界面读的是同一个配置键 plugins.scriptTools.fullHostEnv） */
+    boolean scriptToolsInheritFullHostEnv() { return runner.inheritsFullHostEnv(); }
 
     /**
      * 装配：内置工具插件当场注册进注册表（受 --allowedTools 约束，可见性由启用状态判定），

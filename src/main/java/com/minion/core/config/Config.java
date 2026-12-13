@@ -284,6 +284,15 @@ public class Config {
     }
 
     /**
+     * 脚本工具的子进程是不是继承宿主的全部环境变量（2026-12-14 能力补齐 WP15）。默认 false = 只带系统基础项和声明里写明的变量
+     * （模型密钥 MINION_MODEL_KEY、代理凭据、各种 token 默认到不了脚本）。true 退回 WP15 之前的做法——只在迁移老插件、
+     * 并且清楚脚本会读到哪些变量时才打开；界面和无界面两条装配路径读的是同一个值。
+     */
+    public boolean pluginsScriptToolsFullHostEnv() {
+        return Boolean.parseBoolean(get("plugins.scriptTools.fullHostEnv", "false"));
+    }
+
+    /**
      * 2026-12-07 内网效能升级 W8：外部插件包（市场安装与 .zip 离线导入）是否必须有受信公钥的数字签名。
      * 默认 false = 不强制；内网推广后管理员切 true。无论取值如何，带了签名却验不过的包一律拒。
      */

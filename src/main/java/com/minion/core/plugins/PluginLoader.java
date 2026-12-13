@@ -433,6 +433,13 @@ public final class PluginLoader {
                         + "工具却没有声明 readOnly:true");
                 continue;
             }
+            // WP15：声明的必填环境变量在宿主里没有值——脚本起来了也跑不对，不放行；只报变量名，不报值
+            List<String> missing = d.missingEnv();
+            if (!missing.isEmpty()) {
+                out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：声明的必填环境变量 "
+                        + String.join("、", missing) + " 在宿主环境里没有值");
+                continue;
+            }
             TrustedExecutable spec = d.spec();
             if (spec == null) {
                 out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：脚本目录里有符号链接，或文件多到无法全部记入指纹");
@@ -484,14 +491,22 @@ public final class PluginLoader {
             out.addAll(ScriptToolDeclaration.loadTools(child, ScriptToolDeclaration.KIND_PLUGIN, plugin, "user", issues));
     }
 
-    /** 批准清单里一个脚本工具要执行什么（fingerprintFiles = 内容进指纹的文件数，含入口脚本）；技能目录的脚本工具也用它 */
+    /** 一个插件包里声明的全部脚本工具（包根 tools/ 和每个技能目录下的 tools/）；单条不合规矩的记进 issues。健康检查用 */
+    public static List<ScriptToolDeclaration> scriptToolsOf(Path dir, String plugin, List<String> issues) {
+        List<ScriptToolDeclaration> out = new ArrayList<ScriptToolDeclaration>();
+        collectScriptTools(dir, plugin, out, issues);
+        return out;
+    }
+
+    /** 批准清单里一个脚本工具要执行什么（fingerprintFiles = 内容进指纹的文件数，含入口脚本）；技能目录的脚本工具也用它。
+     *  WP15：声明了要从宿主环境读取的变量时列出名字——批准的人看得见脚本能读到什么；值不显示 */
     public static String scriptToolDetail(ScriptToolDeclaration d, int fingerprintFiles) {
         StringBuilder sb = new StringBuilder("运行时: ").append(d.runtime).append("；脚本: ").append(d.entryRelative)
                 .append("（内容已记入指纹");
         if (fingerprintFiles > 1)
             sb.append("，连同脚本目录下其余 ").append(fingerprintFiles - 1).append(" 个文件");
         sb.append("）；声明只读: ").append(d.readOnly ? "是" : "否")
-                .append("；超时 ").append(d.timeoutSeconds).append(" 秒");
+                .append("；超时 ").append(d.timeoutSeconds).append(" 秒").append(d.envNote());
         return sb.toString();
     }
 

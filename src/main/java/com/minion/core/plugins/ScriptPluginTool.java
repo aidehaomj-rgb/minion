@@ -25,6 +25,9 @@ import java.nio.file.Path;
  * </ol>
  *
  * <p>进程治理（Job、超时强杀、输出截断落盘）在 {@link ScriptToolRunner} 里。这不是 OS 沙箱。
+ *
+ * <p>环境变量（WP15）：脚本只拿到系统基础项和声明里写明的变量，确认卡上列出这些变量的名字；
+ * 声明的必填变量在宿主环境里没有值时，装载和健康检查那一层就不放行，这里不会再遇到。
  */
 public final class ScriptPluginTool implements Tool {
     private final ScriptToolDeclaration declaration;
@@ -68,9 +71,9 @@ public final class ScriptPluginTool implements Tool {
 
     @Override public ValidationResult validateInput(JsonObject args) { return declaration.validate(args); }
 
-    /** 确认卡上的说明：哪个包的哪个脚本 */
+    /** 确认卡上的说明：哪个包的哪个脚本；WP15：声明了要从宿主环境读取变量时一并列出名字（值不显示） */
     @Override public String riskDetail(JsonObject args) {
-        return declaration.toolName + "（" + origin + " 的脚本工具：" + declaration.summary() + "）";
+        return declaration.toolName + "（" + origin + " 的脚本工具：" + declaration.summary() + "）" + declaration.envNote();
     }
 
     private boolean approved() {
@@ -106,6 +109,10 @@ public final class ScriptPluginTool implements Tool {
         String body = o.stdout == null ? "" : o.stdout.trim();
         text.append(body.isEmpty() ? "(脚本没有输出)" : body);
         if (!o.stderr.isEmpty()) text.append("\n[stderr]\n").append(o.stderr);
+        // WP15：脚本没继承宿主的全部环境，又没有声明任何变量，还失败了——多半是它悄悄依赖了某个环境变量。把原因指出来
+        if (!o.ok() && !o.timedOut && !runner.inheritsFullHostEnv() && declaration.env.isEmpty())
+            text.append("\n（这个脚本没有继承宿主的全部环境变量，只拿到系统基础项；它如果依赖别的环境变量，"
+                    + "要在这个工具的声明里用 env 写明并重新批准）");
         if (!o.ok()) return ToolResult.error(text.toString());
         if (!o.artifacts.isEmpty()) {
             text.append("\n[成果文件]\n");

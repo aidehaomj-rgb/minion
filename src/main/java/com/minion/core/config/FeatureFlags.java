@@ -128,6 +128,7 @@ public final class FeatureFlags {
             {"credentials.protect", "true", "W4 凭据收口", "重启", true},
             {"plugins.requireSignature", "false", "W8 离线分发与验签", "立即", false},
             {"plugins.scriptTools.readOnlySkipConfirm", "false", "W7 声明式脚本工具", "重启", false},
+            {"plugins.scriptTools.fullHostEnv", "false", "能力补齐-WP15 脚本环境", "新会话", false},
             {"mcp.ssl.trustStore", "", "W10 MCP 协议加固", "重启", false},
             // 密钥库口令：/config 里只显示有没有设置（display），值不进展示
             {"mcp.ssl.trustStorePassword", "changeit", "W10 MCP 协议加固", "重启", false},

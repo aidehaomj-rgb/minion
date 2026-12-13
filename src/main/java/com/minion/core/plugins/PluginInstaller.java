@@ -184,6 +184,14 @@ public final class PluginInstaller {
                     else if (!dep.enabled)
                         issues.add("依赖 " + dependency.getKey() + " 已停用（/plugin enable " + dependency.getKey() + "）");
                 }
+                // WP15：脚本工具声明的必填环境变量在宿主里没有值——健康检查不通过（只报变量名，不报值）。
+                // 声明本身不合规矩的在装载时已经报过，这里不重复
+                for (ScriptToolDeclaration tool : PluginLoader.scriptToolsOf(root, installed.name, new ArrayList<String>())) {
+                    List<String> missing = tool.missingEnv();
+                    if (!missing.isEmpty())
+                        issues.add("脚本工具 " + tool.toolName + " 的必填环境变量 " + String.join("、", missing)
+                                + " 在宿主环境里没有值（装载时这项工具被跳过）");
+                }
                 PluginLock.Entry entry = locked.get(installed.name);
                 if (entry != null && installed.version.equals(entry.version) && !entry.sha256.isEmpty()
                         && !entry.sha256.equals(PluginLock.packageSha256(root)))

@@ -42,6 +42,9 @@ import java.util.function.Supplier;
  * <p>进程治理：子进程 {@code ProcessCleanup.track} 挂进 Windows Job，超时或被中断时整棵树强杀；脚本正常退出后
  * 关掉 Job，它留在后台的子孙进程一并结束（要长跑请走后台任务，不要在脚本工具里起）。输出走 {@link TruncatedOutput}
  * （内存头尾 + 超限落盘）。这不是 OS 沙箱：脚本以当前用户的全部权限运行，靠的是批准前的信任复核与每次调用的确认。
+ *
+ * <p>环境变量（WP15）：子进程的环境从零搭——只带系统基础项和声明里写明的变量（{@link ScriptToolEnvironment}），
+ * 宿主里的密钥、代理凭据、各种 token 默认都到不了脚本。{@code plugins.scriptTools.fullHostEnv=true} 退回 WP15 之前的做法（继承宿主的全部环境）。
  */
 public final class ScriptToolRunner {
     /** stderr 进内存的上限（stdout 走 TruncatedOutput，超限落盘） */
@@ -74,11 +77,29 @@ public final class ScriptToolRunner {
     private final PythonRuntime python;
     /** Git Bash 路径（null = 找不到） */
     private final Supplier<String> bash;
+    /** WP15：true = 子进程继承宿主的全部环境（WP15 之前的做法）；false = 只带系统基础项和声明里写明的变量 */
+    private final boolean fullHostEnv;
+    /** 宿主的环境从哪里读（生产环境就是当前进程的环境；测试里换成带假密钥的） */
+    private final Supplier<Map<String, String>> hostEnv;
 
     public ScriptToolRunner(PythonRuntime python, Supplier<String> bash) {
+        this(python, bash, false);
+    }
+
+    /** @param fullHostEnv 见 {@link #fullHostEnv}：配置键 plugins.scriptTools.fullHostEnv */
+    public ScriptToolRunner(PythonRuntime python, Supplier<String> bash, boolean fullHostEnv) {
+        this(python, bash, fullHostEnv, ScriptToolEnvironment::hostEnvironment);
+    }
+
+    ScriptToolRunner(PythonRuntime python, Supplier<String> bash, boolean fullHostEnv, Supplier<Map<String, String>> hostEnv) {
         this.python = python;
         this.bash = bash;
+        this.fullHostEnv = fullHostEnv;
+        this.hostEnv = hostEnv;
     }
+
+    /** 这个执行器起的子进程是不是继承宿主的全部环境 */
+    public boolean inheritsFullHostEnv() { return fullHostEnv; }
 
     /**
      * 执行一次。参数须已通过 {@link ScriptToolDeclaration#validate}；调用方负责信任复核与确认。
@@ -123,13 +144,14 @@ public final class ScriptToolRunner {
         String entry = d.entry.toString();
         ProcessBuilder pb;
         Path wrapper = null;
+        Path pythonExe = null;
         if ("python".equals(d.runtime)) {
             Path exe = python == null ? null : python.resolve();
             if (exe == null) throw new IOException(PythonRuntime.notFoundMessage());
             // -B：不写字节码缓存。脚本目录里出现 __pycache__ / .pyc 这份声明就不可信了（PluginPackageVerifier 那一套口径），
             // 自己起进程时就不能往里写（2026-12-09 审计 P0-2）
             pb = new ProcessBuilder(exe.toString(), "-B", "-X", "utf8", "-u", entry, input);
-            PythonRuntime.prepareEnvironment(pb, exe);
+            pythonExe = exe;
         } else if ("bash".equals(d.runtime)) {
             String bashExe = bash == null ? null : bash.get();
             if (bashExe == null)
@@ -147,9 +169,20 @@ public final class ScriptToolRunner {
                 pb = new ProcessBuilder(comspec(), "/d", "/c", wrapper.toString());
             }
         }
+        prepareEnvironment(pb, d);   // WP15：先定好子进程的环境，再补 Python 自己的那几项（Conda 的 DLL 目录要接在定好的 PATH 前面）
+        if (pythonExe != null) PythonRuntime.prepareEnvironment(pb, pythonExe);
         // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给脚本工具起的进程（2026-12-10 复核）
         com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
         return new Launch(pb, wrapper);
+    }
+
+    /** WP15：子进程的环境从这里定。默认从零搭——只带系统基础项和声明里写明的变量；
+     *  fullHostEnv=true 是 WP15 之前的做法：宿主有什么就带什么（宿主环境取自 {@link #hostEnv}，测试里换成带假密钥的） */
+    private void prepareEnvironment(ProcessBuilder pb, ScriptToolDeclaration d) {
+        Map<String, String> host = hostEnv.get();
+        Map<String, String> base = fullHostEnv ? host : ScriptToolEnvironment.visible(host, d);
+        pb.environment().clear();
+        pb.environment().putAll(base);
     }
 
     private static Outcome await(ScriptToolDeclaration d, Process process, Path tmpDir)
