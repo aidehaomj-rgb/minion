@@ -53,9 +53,14 @@ public final class HeadlessRunner {
         Workspace workspace = new Workspace(workDir.toString());
         // §13.1 settings.json 分层链（含 --settings CLI 层与 env 显式映射；--bare 跳过项目层自动发现仅指
         // hooks/MINION.md，settings 分层仍装配——env/CLI 层是显式输入，不属于「自动发现」）
-        if (!args.settingsFiles.isEmpty() || !com.minion.core.config.EnvMapping.resolved().isEmpty())
+        // 2026-12-13 WP4：本机有企业策略文件时也装配。以前只有带 --settings 或环境变量映射才装配，企业策略
+        // （含 management.lockedKeys 锁定的键）在 -p / SDK 里根本不生效
+        if (!args.settingsFiles.isEmpty() || !com.minion.core.config.EnvMapping.resolved().isEmpty()
+                || com.minion.core.config.SettingsChain.enterprisePolicyPresent())
             config.attachSettingsChain(com.minion.core.config.SettingsChain.load(jarDir,
                     args.bare ? null : workDir, toPaths(args.settingsFiles)));
+        // 企业锁定键与策略里的问题说在标准错误上（无界面没有 doctor 可看）
+        for (String note : config.lockedKeys().notes()) System.err.println("[minion] 企业策略：" + note);
 
         final com.minion.core.storage.SessionStore sessionStore = HeadlessSessions.store(workDir);
         Session resumed = null;

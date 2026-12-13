@@ -95,6 +95,9 @@ public class Main {
         // 2026-12-13 WP3：model.json 的 apiKey 同样收口，所以模型配置也挪到密钥库建好之后读
         // 诊断日志先于配置读入初始化：迁移、密钥库不可用这些告警发生在 SessionManager 构造之前，晚初始化会丢
         com.minion.core.diagnostics.DiagnosticLog.initialize(jarDir);
+        // 2026-12-13 WP4：企业策略锁定的键（management.lockedKeys）在读下面三个配置文件之前就要认——
+        // credentials.protect 就在这一步起作用；整条分层链要到有工作空间时才装配
+        config.applyEnterpriseLock();
         final com.minion.core.security.SecretStore secretStore =
                 com.minion.core.security.SecretStore.shared(jarDir, config.secretStoreV2());
         ModelManager models = ModelManager.load(jarDir, secretStore, config.credentialsProtect());

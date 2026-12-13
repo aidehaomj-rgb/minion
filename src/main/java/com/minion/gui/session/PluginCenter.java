@@ -609,6 +609,21 @@ final class PluginCenter {
             }
             return problems.isEmpty() ? "无解不开的凭据" : "[警告] " + String.join("；", problems);
         });
+        check(out, "企业锁定键", () -> {
+            // 2026-12-13 WP4：企业策略 management.lockedKeys 锁定的键只认企业策略给的值。
+            // 这一行列出锁了哪些（值照 /config 的口径脱敏）、哪些来源被忽略、策略里的毛病
+            com.minion.core.config.LockedKeys locked = manager.config.lockedKeys();
+            if (locked.isEmpty() && !locked.hasProblems()) return "无（企业策略没有声明 management.lockedKeys）";
+            StringBuilder text = new StringBuilder(locked.hasProblems() ? "[警告] " : "").append(String.join("；", locked.notes()));
+            java.util.List<String> ignored = new java.util.ArrayList<String>();
+            com.minion.core.config.FeatureFlags flags = new com.minion.core.config.FeatureFlags(manager.config);
+            for (String key : locked.keys()) {
+                String sources = flags.ignoredFor(key);
+                if (sources != null) ignored.add(key + "←" + sources);
+            }
+            if (!ignored.isEmpty()) text.append("；被忽略的来源：").append(String.join("，", ignored));
+            return text.toString();
+        });
         check(out, "MCP 启动参数里的密钥", () -> {
             // 2026-12-13 WP3：写在启动参数里的密钥是随命令行交给子进程的，本机任何用户在进程列表里都看得到（env 不会）
             if (manager.mcp == null) return "未装配 MCP";

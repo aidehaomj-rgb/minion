@@ -28,12 +28,37 @@ public class Config {
     private final Map<String, String> transientOverrides = new java.util.concurrent.ConcurrentHashMap<String, String>();
     /** §13.1 settings.json 分层链（可空=未装配，V68 原行为）；值优先于 config.properties */
     private volatile SettingsChain settingsChain;
+    /** 企业安全键锁定（management.lockedKeys，2026-12-13 WP4）：随分层链一起算出来；没有锁定时对 get() 完全透明 */
+    private volatile LockedKeys lockedKeys = LockedKeys.none();
 
     private Config(Path externalFile) { this.externalFile = externalFile; }
 
-    /** §13.1 附加分层链（SessionManager/HeadlessRunner 按 workspace 装配；null=卸下） */
-    public void attachSettingsChain(SettingsChain chain) { this.settingsChain = chain; }
+    /** §13.1 附加分层链（SessionManager/HeadlessRunner 按 workspace 装配；null=卸下）。企业锁定键跟着这一条链重新算 */
+    public void attachSettingsChain(SettingsChain chain) {
+        this.settingsChain = chain;
+        this.lockedKeys = LockedKeys.of(chain);
+    }
+
     public SettingsChain settingsChain() { return settingsChain; }
+
+    /**
+     * 只应用企业策略里的锁定键，不装配分层链（界面启动最前面用，2026-12-13 WP4）：{@code credentials.protect} 在读
+     * model.json / tools.json / mcp.json 的时候就要认，那时还没有工作空间、装不了整条链。之后按工作空间装配链时会重算
+     */
+    public void applyEnterpriseLock() {
+        if (SettingsChain.enterprisePolicyPresent()) lockTo(SettingsChain.load(jarDir(), null, null));
+    }
+
+    /** 只把这一条链上的企业锁定记下来，不装配链本身（链上的其它键不生效） */
+    void lockTo(SettingsChain chain) { lockedKeys = LockedKeys.of(chain); }
+
+    public LockedKeys lockedKeys() { return lockedKeys; }
+
+    /** 这个键是不是被企业策略锁定了（只认企业策略给的值） */
+    public boolean isLocked(String key) { return lockedKeys.isLocked(key); }
+
+    /** 企业锁定键的生效值；没锁定返回 null */
+    public String lockedValue(String key) { return lockedKeys.effective(key); }
 
     public static Config load() { return load(jarDir()); }
 
@@ -101,6 +126,9 @@ public class Config {
     }
 
     public String get(String key, String def) {
+        // 企业锁定的键（2026-12-13 WP4）排最前面：只认企业策略给的值，运行期覆盖、环境变量、各层 settings 都不让改
+        String locked = lockedKeys.effective(key);
+        if (locked != null) return locked;
         String overridden = transientOverrides.get(key);
         if (overridden != null && !overridden.isEmpty()) return overridden;   // 空值的覆盖视同没给
         // §13.1 分层链（企业→用户→项目→本地→CLI→env）优先于 config.properties；
@@ -117,10 +145,16 @@ public class Config {
     /** classpath 默认值（无外部覆盖时）；FeatureFlags 判断「显式配置 vs 默认」用（§13.1） */
     public String defaultOf(String key) { return resourceDefaults.get(key); }
 
-    /** 这个键本次运行有没有被 --config 覆盖（不写文件；/config 报来源用）。空值的覆盖视同没给，与 get() 一致 */
+    /** 这个键本次运行有没有被 --config 覆盖（不写文件；/config 报来源用）。空值的覆盖视同没给，与 get() 一致；
+     *  企业锁定的键上 --config 不生效，也就不报 */
     public boolean isTransient(String key) {
+        return !lockedKeys.isLocked(key) && transientSetting(key) != null;
+    }
+
+    /** --config 给了这个键什么值（不管它最终有没有生效）；没给返回 null。锁定键上这个值被忽略，/config 要把它列出来 */
+    public String transientSetting(String key) {
         String value = transientOverrides.get(key);
-        return value != null && !value.isEmpty();
+        return value == null || value.isEmpty() ? null : value;
     }
 
     /** 以前缀枚举配置键（§1.1 单价表 cost.price.* 注册用）；含 classpath 默认与外部覆盖 */

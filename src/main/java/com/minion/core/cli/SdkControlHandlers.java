@@ -301,6 +301,10 @@ public final class SdkControlHandlers {
             result.add("settings", props);
             if (config.settingsChain() != null)
                 result.addProperty("chain", config.settingsChain().describe());
+            // 2026-12-13 WP4：企业锁定的键、以及策略里的毛病，给 SDK 宿主看（无界面没有 doctor 可查）
+            JsonArray locked = new JsonArray();
+            for (String note : config.lockedKeys().notes()) locked.add(note);
+            result.add("lockedKeys", locked);
             return result;
         });
         out.put("reload_plugins", body -> {

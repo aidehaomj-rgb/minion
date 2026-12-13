@@ -171,8 +171,10 @@ public final class FeatureFlags {
 
     public FeatureFlags(Config config) { this.config = config; }
 
-    /** 生效值：会话覆盖 → 显式 config.properties → 目录默认值；未知键返回 null 并告警 */
+    /** 生效值：企业锁定 → 会话覆盖 → 显式 config.properties → 目录默认值；未知键返回 null 并告警 */
     public String value(String key) {
+        String locked = config.lockedValue(key);
+        if (locked != null) return locked;   // 企业锁定的键（WP4）：会话内存覆盖也压不过企业策略
         String o = overrides.get(key);
         if (o != null) return o;
         Flag f = CATALOG.get(key);
@@ -185,8 +187,10 @@ public final class FeatureFlags {
 
     public boolean enabled(String key) { return Boolean.parseBoolean(value(key)); }
 
-    /** 来源追溯：会话内存覆盖 / settings 分层链（§13.1）/ config.properties（显式覆盖默认）/ 默认值（legacy） */
+    /** 来源追溯：企业策略（已锁定）/ 会话内存覆盖 / 运行期覆盖 / settings 分层链（§13.1）/ config.properties（显式覆盖默认）/ 默认值（legacy） */
     public String source(String key) {
+        // 企业锁定的键（2026-12-13 WP4）：值只可能来自企业策略，别的来源都被忽略（ignoredFor 列出来）
+        if (config.isLocked(key)) return "企业策略（已锁定）";
         if (overrides.containsKey(key)) return "会话内存覆盖";
         // 命令行 --config 只在本次运行期生效、不写文件；以前被报成「config.properties（显式）」，
         // 用户照着提示去改文件，找不到那一行（2026-12-13 配置事实表）
@@ -207,10 +211,35 @@ public final class FeatureFlags {
         return "默认值（legacy）";
     }
 
-    /** 会话内存覆盖（最高层，不落盘）；null 值 = 清除该键覆盖 */
+    /** 会话内存覆盖（最高层，不落盘）；null 值 = 清除该键覆盖。企业锁定的键不接受会话覆盖 */
     public void override(String key, String value) {
+        if (config.isLocked(key)) {
+            com.minion.core.diagnostics.DiagnosticLog.warn("config", "会话覆盖被忽略：这个键由企业策略锁定（management.lockedKeys）: " + key);
+            return;
+        }
         if (value == null) overrides.remove(key);
         else overrides.put(key, value);
+    }
+
+    /**
+     * 企业锁定键上被忽略的来源（2026-12-13 WP4）：写了这个键的其它层，加上命令行 --config 和会话内存覆盖。
+     * 键没被锁定返回 null
+     */
+    public String ignoredFor(String key) {
+        if (!config.isLocked(key)) return null;
+        List<String> ignored = new ArrayList<String>();
+        com.minion.core.config.SettingsChain chain = config.settingsChain();
+        if (chain != null) {
+            String canonical = com.minion.core.config.SettingsChain.canonicalKey(key);
+            for (com.minion.core.config.SettingsChain.Layer layer : chain.layers()) {
+                String value = layer.flat.get(canonical);
+                if (layer.present && !com.minion.core.config.SettingsChain.ENTERPRISE.equals(layer.name)
+                        && value != null && !value.isEmpty()) ignored.add(layer.name);
+            }
+        }
+        if (config.transientSetting(key) != null) ignored.add("--config");
+        if (overrides.containsKey(key)) ignored.add("会话覆盖");
+        return ignored.isEmpty() ? null : String.join("、", ignored);
     }
 
     /** 清除全部会话覆盖（config 重载/新会话时失效相关缓存） */
@@ -230,14 +259,17 @@ public final class FeatureFlags {
         return value == null || value.trim().isEmpty() ? "(空)" : "(已设置)";
     }
 
-    /** /config 展示：值 + 来源 + 生效范围（+ 安全例外标注；没有读取点的开关标「未接线」）；keyFilter 为空展示全部 */
+    /** /config 展示：值 + 来源 + 生效范围（+ 安全例外标注；没有读取点的开关标「未接线」；企业锁定的键标上被忽略的来源）；
+     *  keyFilter 为空展示全部 */
     public String render(String keyFilter) {
         StringBuilder sb = new StringBuilder("FeatureFlags（值 ← 来源 | 生效范围）\n");
         for (Flag f : CATALOG.values()) {
             if (keyFilter != null && !keyFilter.isEmpty() && !f.key.contains(keyFilter)) continue;
+            String ignored = ignoredFor(f.key);
             sb.append(String.format("%-34s %-8s ← %-24s | %s%s%s%n", f.key, display(f.key, value(f.key)), source(f.key),
                     f.scope, f.securityException ? "  [安全修复例外]" : "",
                     wired(f.key) ? "" : "  [未接线：设了不生效]"));
+            if (ignored != null) sb.append(String.format("%-34s   [企业锁定；已忽略：%s]%n", "", ignored));
         }
         return sb.toString();
     }

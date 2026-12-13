@@ -48,11 +48,29 @@ public final class SettingsChain {
         }
     }
 
+    /** 企业策略层的名字（锁定键只认这一层的声明，见 {@link LockedKeys}） */
+    public static final String ENTERPRISE = "企业策略";
+
     private static final long MAX_FILE_BYTES = 512 * 1024;
 
     private final List<Layer> layers;       // 低 → 高
 
     private SettingsChain(List<Layer> layers) { this.layers = layers; }
+
+    /** 企业策略文件 {@code %ProgramData%\minion\settings.json}；环境里没有 ProgramData 时返回 null */
+    public static Path enterprisePolicyFile() { return enterprisePolicyFile(System.getenv()); }
+
+    static Path enterprisePolicyFile(Map<String, String> env) {
+        String programData = env.get("ProgramData");
+        return programData == null || programData.trim().isEmpty() ? null
+                : Paths.get(programData.trim(), "minion", "settings.json");
+    }
+
+    /** 本机有没有企业策略文件。有就不管有没有 --settings、有没有环境变量映射，都得把链装配上（2026-12-13 WP4） */
+    public static boolean enterprisePolicyPresent() {
+        Path file = enterprisePolicyFile();
+        return file != null && Files.isRegularFile(file);
+    }
 
     /**
      * 装配全链。workspace 可为 null（仅全局层）；cliSettings 为 --settings 文件（可多个，后者覆盖前者）。
@@ -65,9 +83,8 @@ public final class SettingsChain {
     static SettingsChain load(Path jarDir, Path workspace, List<Path> cliSettings,
             Map<String, String> env) {
         List<Layer> layers = new ArrayList<Layer>();
-        String programData = env.get("ProgramData");
-        if (programData != null && !programData.trim().isEmpty())
-            layers.add(fileLayer("企业策略", Paths.get(programData, "minion", "settings.json")));
+        Path policy = enterprisePolicyFile(env);
+        if (policy != null) layers.add(fileLayer(ENTERPRISE, policy));
         layers.add(fileLayer("用户", jarDir.resolve(".minion").resolve("settings.json")));
         if (workspace != null) {
             layers.add(fileLayer("项目", workspace.resolve(".minion").resolve("settings.json")));
