@@ -131,7 +131,8 @@ public class SessionManagerCredentialsWiringTest {
         Manager switchedOff = new Manager(off, jar,
                 new ToolPluginManager(ToolStore.load(jar, new SecretStore(jar, true, new MockDpapi()), false)), null);
         try {
-            assertEquals("已关闭（credentials.protect=false）：凭据明文保存在 tools.json / mcp.json",
+            // 2026-12-13 WP3：model.json 的 apiKey 也在收口范围内，关掉开关时这一行把三个文件都点出来
+            assertEquals("已关闭（credentials.protect=false）：凭据明文保存在 tools.json / mcp.json / model.json",
                     credentialLine(switchedOff.doctorText()));
         } finally { switchedOff.shutdown(); }
     }

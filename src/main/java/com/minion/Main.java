@@ -83,7 +83,6 @@ public class Main {
         cleanup.setDaemon(true);
         cleanup.setPriority(Thread.MIN_PRIORITY);
         cleanup.start();
-        ModelManager models = ModelManager.load(jarDir);
 
         // 全局技能目录（所有工作空间/模型共用）
         String skillsDir = Paths.get(config.skillsDir()).toAbsolutePath().normalize().toString();
@@ -93,10 +92,12 @@ public class Main {
         // MCP 服务器管理（mcp.json；惰性连接，退出钩子关停子进程）
         // §10.9：stdio 启动命令经持续信任闸门（jarDir 根——用户作用域配置随配置本身保存信任）
         // 2026-12-07 W4：mcp.json / tools.json 里的凭据收口进 SecretStore（与下面 SessionManager 里的密钥库是同一个实例）。
+        // 2026-12-13 WP3：model.json 的 apiKey 同样收口，所以模型配置也挪到密钥库建好之后读
         // 诊断日志先于配置读入初始化：迁移、密钥库不可用这些告警发生在 SessionManager 构造之前，晚初始化会丢
         com.minion.core.diagnostics.DiagnosticLog.initialize(jarDir);
         final com.minion.core.security.SecretStore secretStore =
                 com.minion.core.security.SecretStore.shared(jarDir, config.secretStoreV2());
+        ModelManager models = ModelManager.load(jarDir, secretStore, config.credentialsProtect());
         McpManager mcpManager = new McpManager(
                 McpStore.load(jarDir, secretStore, config.credentialsProtect()));
         final ConfirmUi mcpConfirmUi = new GuiConfirmUi();

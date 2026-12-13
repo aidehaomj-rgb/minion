@@ -1,7 +1,9 @@
 package com.minion.core.security;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.minion.core.diagnostics.DiagnosticLog;
 
 import java.util.ArrayList;
@@ -29,31 +31,83 @@ public final class CredentialProtector {
         List<Slot> of(JsonElement tree);
     }
 
-    /** 配置树上的一个敏感格：owner 的 key 这一格，对应的密钥名是 ref */
+    /**
+     * 配置树上的一个敏感格：对象的 key 这一格，或者数组里的一个元素（元素 = prefix + 值 + suffix）；对应的密钥名是 ref。
+     * 数组元素这一种是 2026-12-13 WP3 给 MCP 启动参数加的：{@code --api-key=值} 只收等号后面的值，选项名留在文件里
+     */
     public static final class Slot {
         private final JsonObject owner;
         private final String key;
+        private final JsonArray array;
+        private final int index;
+        private final String prefix;
+        private final String suffix;
+        /** 结构位置上的备用名：密钥名取自值本身的格（比如打码后的地址），值解不开、内存里是空串时推不出原来的名字，占位按它记、按它找 */
+        private final String alias;
         public final String ref;
 
-        private Slot(JsonObject owner, String key, String ref) {
+        private Slot(JsonObject owner, String key, JsonArray array, int index, String prefix, String suffix, String alias,
+                String ref) {
             this.owner = owner;
             this.key = key;
+            this.array = array;
+            this.index = index;
+            this.prefix = prefix;
+            this.suffix = suffix;
+            this.alias = alias;
             this.ref = ref;
         }
 
+        /** 对象的一格 */
         public static Slot of(JsonObject owner, String key, String ref) {
-            return new Slot(owner, key, ref);
+            return new Slot(owner, key, null, -1, "", "", null, ref);
+        }
+
+        /** 对象的一格，密钥名取自值；带上结构位置上的备用名 */
+        public static Slot of(JsonObject owner, String key, String ref, String alias) {
+            if (alias == null) throw new IllegalArgumentException("敏感格的备用名不能为空");
+            return new Slot(owner, key, null, -1, "", "", alias, ref);
+        }
+        /** 数组的一个元素；前后缀都空 = 整个元素就是值 */
+        public static Slot of(JsonArray array, int index, String prefix, String suffix, String ref) {
+            return of(array, index, prefix, suffix, ref, null);
+        }
+
+        /** 数组的一个元素，密钥名取自值；带上结构位置上的备用名（alias 为 null 表示这一格的名字总能从结构推出来） */
+        public static Slot of(JsonArray array, int index, String prefix, String suffix, String ref, String alias) {
+            if (array == null || index < 0 || index >= array.size())
+                throw new IllegalArgumentException("敏感格的数组下标越界: " + index);
+            return new Slot(null, null, array, index, prefix == null ? "" : prefix, suffix == null ? "" : suffix, alias, ref);
         }
 
         /** 这一格的文本；缺失、null 或不是字符串都按空串 */
         public String text() {
+            String whole = whole();
+            if (array == null || !spans(whole)) return whole;
+            return whole.substring(prefix.length(), whole.length() - suffix.length());
+        }
+
+        void set(String value) {
+            if (array != null) {
+                // 元素对不上前后缀（不该发生）就整个换掉，不把前缀重复拼一遍
+                array.set(index, new JsonPrimitive(spans(whole()) ? prefix + value + suffix : value));
+            } else if (owner != null) owner.addProperty(key, value);
+        }
+
+        private String whole() {
+            if (array != null) {
+                JsonElement value = array.get(index);
+                return value != null && value.isJsonPrimitive() ? value.getAsString() : "";
+            }
             if (owner == null || !owner.has(key)) return "";
             JsonElement value = owner.get(key);
             return value.isJsonPrimitive() ? value.getAsString() : "";
         }
 
-        void set(String value) {
-            if (owner != null) owner.addProperty(key, value);
+        private boolean spans(String whole) {
+            if (prefix.isEmpty() && suffix.isEmpty()) return true;
+            return whole.length() >= prefix.length() + suffix.length()
+                    && whole.startsWith(prefix) && whole.endsWith(suffix);
         }
     }
 
@@ -63,6 +117,8 @@ public final class CredentialProtector {
     private final String prefix;
     /** 上次读入时没解开的占位：密钥名 -> 文件里的原值。内存里这一格是空串，落盘时把占位原样写回去 */
     private final ConcurrentMap<String, String> unresolved = new ConcurrentHashMap<String, String>();
+    /** 结构位置上的备用名 -> 它真正的密钥名（2026-12-13 WP3）：值解不开、内存里是空串时，密钥名取自值的格推不出自己的名字，靠这张表找回占位 */
+    private final ConcurrentMap<String, String> aliases = new ConcurrentHashMap<String, String>();
 
     /** secrets 为 null 或 protect 为 false 都表示不收口：读写一律明文 */
     public CredentialProtector(SecretStore secrets, boolean protect, String managedPrefix) {
@@ -121,6 +177,7 @@ public final class CredentialProtector {
                 }
                 if (plain == null) {
                     unresolved.put(file.ref, raw);
+                    if (file.alias != null) aliases.put(file.alias, file.ref);
                     DiagnosticLog.warn("credentials", "凭据解不开，内存里按空值处理，重新填写即可: "
                             + referenced + "（" + reason + "）");
                 } else if (!active()) {
@@ -162,12 +219,13 @@ public final class CredentialProtector {
             for (Slot slot : slots.of(copy)) {
                 String raw = slot.text();
                 if (raw.isEmpty()) {
-                    String kept = unresolved.get(slot.ref);   // 占位留着：哪天密钥库恢复了还能解开
+                    String kept = placeholder(slot);   // 占位留着：哪天密钥库恢复了还能解开
                     if (kept != null) slot.set(kept);
                     continue;
                 }
+                if (SecretRef.parse(raw) != null) continue;   // 内存里已经是引用：引用不是密钥，不往密钥库里存
                 secrets.set(slot.ref, raw);
-                unresolved.remove(slot.ref);
+                forget(slot);
                 slot.set(SecretRef.format(slot.ref));
             }
             return copy;
@@ -179,12 +237,45 @@ public final class CredentialProtector {
         }
     }
 
+    /**
+     * 这棵树落盘时的样子，但不碰密钥库（2026-12-13 WP3）：开了收口，敏感格一律写成它的引用——值换成什么都不算声明变了；
+     * 没解开的占位原样带出；没开收口就是内存里的明文。给信任指纹用：{@link #forDisk} 会往密钥库里存值，
+     * 启动前每次复核都调它不合适。返回的永远是副本
+     */
+    public JsonElement declared(JsonElement plain, Slots slots) {
+        JsonElement copy = plain.deepCopy();
+        if (!active()) return copy;
+        for (Slot slot : slots.of(copy)) {
+            String kept = slot.text().isEmpty() ? placeholder(slot) : null;
+            if (kept != null) slot.set(kept);
+            else if (SecretRef.parse(slot.text()) == null) slot.set(SecretRef.format(slot.ref));
+        }
+        return copy;
+    }
+
+    /** 这一格没解开的占位：按密钥名找；密钥名取自值、推不出来的，按结构位置上的备用名找到它真正的密钥名再找 */
+    private String placeholder(Slot slot) {
+        String kept = unresolved.get(slot.ref);
+        if (kept != null || slot.alias == null) return kept;
+        String name = aliases.get(slot.alias);
+        return name == null ? null : unresolved.get(name);
+    }
+
+    /** 这一格重新填过了：占位记录清掉（密钥名和它的备用名） */
+    private void forget(Slot slot) {
+        if (slot.alias != null) {
+            String name = aliases.remove(slot.alias);
+            if (name != null) unresolved.remove(name);
+        }
+        unresolved.remove(slot.ref);
+    }
+
     /** 明文树里空着的敏感格，如果是没解开的占位就把它写回去；用户重新填过的不动，占位记录随之清掉 */
     private JsonElement restoreUnresolved(JsonElement tree, Slots slots) {
         for (Slot slot : slots.of(tree)) {
-            String kept = slot.text().isEmpty() ? unresolved.get(slot.ref) : null;
+            String kept = slot.text().isEmpty() ? placeholder(slot) : null;
             if (kept != null) slot.set(kept);
-            else unresolved.remove(slot.ref);
+            else forget(slot);
         }
         return tree;
     }

@@ -592,7 +592,7 @@ final class PluginCenter {
         check(out, "凭据引用", () -> {
             // 2026-12-07 W4：tools.json / mcp.json 里的 secret: 引用解不开时，对应密码在内存里是空的，连接会失败
             if (!manager.config.credentialsProtect())
-                return "已关闭（credentials.protect=false）：凭据明文保存在 tools.json / mcp.json";
+                return "已关闭（credentials.protect=false）：凭据明文保存在 tools.json / mcp.json / model.json";
             java.util.List<String> problems = new java.util.ArrayList<String>();
             if (manager.plugins != null) {
                 String warning = manager.plugins.store().credentialWarning();
@@ -602,7 +602,22 @@ final class PluginCenter {
                 String warning = manager.mcp.credentialWarning();
                 if (warning != null) problems.add("mcp.json：" + warning);
             }
+            // 2026-12-13 WP3：model.json 的 apiKey 也在密钥库里；解不开的模型发请求必然 401
+            if (manager.models() != null) {
+                String warning = manager.models().credentialWarning();
+                if (warning != null) problems.add("model.json：" + warning);
+            }
             return problems.isEmpty() ? "无解不开的凭据" : "[警告] " + String.join("；", problems);
+        });
+        check(out, "MCP 启动参数里的密钥", () -> {
+            // 2026-12-13 WP3：写在启动参数里的密钥是随命令行交给子进程的，本机任何用户在进程列表里都看得到（env 不会）
+            if (manager.mcp == null) return "未装配 MCP";
+            int count = 0;
+            for (com.minion.core.mcp.McpServer server : manager.mcp.servers())
+                if (server.enabled && com.minion.core.mcp.McpStore.hasSecretArgument(server.args)) count++;
+            return count == 0 ? "没有密钥写在启动参数里"
+                    : "[提示] " + count + " 台已启用的服务器把密钥写在启动参数里：密钥会出现在子进程命令行中（本机进程列表可见）。"
+                    + "服务端支持的话改用 env";
         });
         check(out, "未知配置键", () -> {
             java.util.Set<String> unknown = new java.util.LinkedHashSet<String>();

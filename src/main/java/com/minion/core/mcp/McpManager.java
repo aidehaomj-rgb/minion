@@ -208,6 +208,9 @@ public class McpManager {
     /** mcp.json 的凭据状态，供 /doctor 提示（有解不开的引用或密钥库退回明文时是一句警告，否则 null） */
     public String credentialWarning() { return store.credentialWarning(); }
 
+    /** 服务器的落盘声明（凭据格是 secret: 引用，不是密钥值）：信任指纹按它算，见 {@link McpStore#declared} */
+    public McpServer declared(McpServer server) { return store.declared(server); }
+
     public void addListener(Listener l) { if (l != null) listeners.add(l); }
 
     /** 注销监听（设置窗关闭时自注销，防反复开关累积面板引用） */
@@ -352,16 +355,20 @@ public class McpManager {
     /**
      * §10.9 stdio 启动前持续信任复核：命令/参数/env（及引用脚本内容）指纹须与持久批准一致；
      * 变化或未批准 → 抛异常（连接 FAILED，原因可见），不启动子进程。sse/streamable 无本地子进程，不适用。
+     *
+     * <p>2026-12-13 WP3：指纹按落盘声明算（{@link McpStore#declared}）——凭据格以它的 secret: 引用入指纹，密钥值不入。
+     * 所以轮换密钥不用重新批准；改命令、改别的参数、改 env 变量名才要。批准弹窗和信任记录里看到的也是引用，不是密钥
      */
     private void trustCheck(McpServer s) throws McpException {
         com.minion.core.security.TrustGate gate = trustGate;
         if (gate == null || !McpServer.STDIO.equals(McpServer.normalizedTransport(s.transport))) return;
         java.nio.file.Path confRoot = store.file() == null ? null : store.file().getParent();
+        McpServer declared = store.declared(s);
         // 命令和每个参数各算一个词（2026-12-09 审计 P0-3）：以前拼成一串再按空白切，带空格的脚本路径被切碎、不进指纹
         com.minion.core.security.TrustedExecutable spec = com.minion.core.security.TrustedExecutable.of(
                 com.minion.core.security.TrustedExecutable.TYPE_MCP, s.name, "user",
-                s.command, s.args, s.env, "",
-                com.minion.core.security.TrustedExecutable.referencedScripts(s.command, s.args, confRoot));
+                s.command, declared.args, declared.env, "",
+                com.minion.core.security.TrustedExecutable.referencedScripts(s.command, declared.args, confRoot));
         if (!gate.ensureTrusted(spec))
             throw new McpException("MCP 服务器 " + s.name + " 启动命令未通过持续信任复核（命令/参数/env 已变化或未批准，§10.9），已拒绝启动子进程");
     }

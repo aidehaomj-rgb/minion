@@ -128,11 +128,12 @@ public final class SdkControlHandlers {
                 JsonObject row = new JsonObject();
                 row.addProperty("name", s.name);
                 if (gate != null && "stdio".equals(McpServer.normalizedTransport(s.transport))) {
+                    // 与 McpManager.trustCheck 同口径：按落盘声明算（凭据格是 secret: 引用），命令和每个参数各算一个词
+                    McpServer declared = mcp.declared(s);
                     TrustedExecutable exe = TrustedExecutable.of(
-                            TrustedExecutable.TYPE_MCP, s.name, "user", s.command, s.args, s.env,
+                            TrustedExecutable.TYPE_MCP, s.name, "user", s.command, declared.args, declared.env,
                             jarDir == null ? "" : jarDir.toString(),
-                            // 与 McpManager.trustCheck 同口径：命令和每个参数各算一个词
-                            TrustedExecutable.referencedScripts(s.command, s.args, jarDir));
+                            TrustedExecutable.referencedScripts(s.command, declared.args, jarDir));
                     row.addProperty("trusted", gate.ensureTrusted(exe));
                     row.addProperty("connected", false);   // 未过 §10.9 不自动连接
                 } else {

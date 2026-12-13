@@ -1,18 +1,42 @@
 package com.minion.core.config;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.minion.core.diagnostics.DiagnosticLog;
+import com.minion.core.security.CredentialProtector;
+import com.minion.core.security.CredentialProtector.Slot;
+import com.minion.core.security.SecretRef;
+import com.minion.core.security.SecretStore;
+import com.minion.core.tools.AtomicFiles;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
-/** 模型配置：jarDir/model.json 单文件多模型；至少保留一个模型 */
+/**
+ * 模型配置：jarDir/model.json 单文件多模型；至少保留一个模型。
+ *
+ * <p>2026-12-13 WP3：apiKey 接入凭据密钥库（与 tools.json / mcp.json 同一套 {@link CredentialProtector}）。
+ * 界面启动走 {@link #load(Path, SecretStore, boolean)}，开了 {@code credentials.protect} 时文件里的 apiKey 只存
+ * {@code secret:cred.model.<显示名>} 引用，值在密钥库里；内存对象里始终是明文，读 apiKey 的地方都不用改。
+ * 旧版本的明文文件读入时先把原文件备份成 {@value #PRE_SECRETS_BACKUP}，再原子迁移写回。
+ * 命令行走 {@link #loadReadOnly(Path, SecretStore)}：引用解回明文，但不迁移、不备份、不写盘。
+ */
 public class ModelManager {
 
     public static final String FILE_NAME = "model.json";
+    /** 迁移成引用之前那份明文文件的备份：只留最早的一份，不自动删。回滚到不认识 secret: 引用的旧版本前，把它复制回 model.json */
+    public static final String PRE_SECRETS_BACKUP = FILE_NAME + ".pre-secrets.bak";
+
+    /** 模型密钥在密钥库里的名字前缀：cred.model.<显示名> */
+    static final String CREDENTIAL_PREFIX = SecretRef.MANAGED_PREFIX + "model";
 
     private final Path file;
     private final List<ModelConfig> models = new ArrayList<ModelConfig>();
@@ -23,17 +47,39 @@ public class ModelManager {
     private int contextTriggerMigrationVersion;
     private static final int CONTEXT_TRIGGER_MIGRATION = 2;
 
-    private ModelManager(Path file) { this.file = file; }
+    private final CredentialProtector credentials;
+    /** 只读读取（命令行）：不迁移、不备份、不写盘 */
+    private final boolean readOnly;
 
-    /** jar 同目录 model.json；缺失生成默认模型，损坏备份 .bak 后重建 */
+    private static final CredentialProtector.Slots CREDENTIAL_SLOTS = new CredentialProtector.Slots() {
+        @Override public List<Slot> of(JsonElement tree) { return credentialSlots(tree); }
+    };
+
+    private ModelManager(Path file, CredentialProtector credentials, boolean readOnly) {
+        this.file = file;
+        this.credentials = credentials;
+        this.readOnly = readOnly;
+    }
+
+    /** jar 同目录 model.json；缺失生成默认模型，损坏备份 .bak 后重建。不接密钥库：apiKey 按明文读写 */
     public static ModelManager load(Path jarDir) {
-        ModelManager m = new ModelManager(jarDir.resolve(FILE_NAME));
+        return load(jarDir, null, false);
+    }
+
+    /**
+     * 同上，并接入凭据密钥库（2026-12-13 WP3）：secrets 为 null 或 protect 为 false（回退开关 credentials.protect）时
+     * apiKey 保持明文；否则文件里只存 secret: 引用，旧明文读入时先备份原文件再迁移写回。密钥库不可用时同样保持明文。
+     */
+    public static ModelManager load(Path jarDir, SecretStore secrets, boolean protect) {
+        ModelManager m = new ModelManager(jarDir.resolve(FILE_NAME),
+                new CredentialProtector(secrets, protect, CREDENTIAL_PREFIX), false);
         boolean loaded = false;
         if (Files.exists(m.file)) {
             try {
-                loaded = parseInto(m, new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8));
+                JsonElement onDisk = JsonParser.parseString(new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8));
+                if (onDisk.isJsonObject()) loaded = m.readProtected(onDisk);
             } catch (Exception e) {
-                backupCorrupt(m.file);
+                loaded = false;   // 读不了或结构对不上：下面按损坏处理
             }
         }
         if (!loaded) {
@@ -65,16 +111,25 @@ public class ModelManager {
         return m;
     }
 
+    /** 只读读取 jar 同目录 model.json，不接密钥库（文件里有 secret: 引用时解不开，apiKey 按空值处理） */
+    public static ModelManager loadReadOnly(Path jarDir) {
+        return loadReadOnly(jarDir, null);
+    }
+
     /**
      * 只读读取 jar 同目录 model.json（无界面模式 -p / eval --run 用，2026-12-06）：文件缺失或不可用时列表为空；
      * 不生成默认模型、不备份、不迁移、不写盘——命令行不该改动用户配置。条目过滤与字段兜底同 {@link #load}。
+     * 2026-12-13 WP3：接入密钥库后，文件里的 secret: 引用解回明文（界面上填好的密钥命令行也用得上）；
+     * 解不开的按空值处理，原因见 {@link #credentialWarning()}。明文文件照样明文读，不迁移。
      * 返回的实例只供 {@link #list()} / {@link #get(String)} / {@link #defaultModel()} 读取；调用方不要调用会保存的方法。
      */
-    public static ModelManager loadReadOnly(Path jarDir) {
-        ModelManager m = new ModelManager(jarDir.resolve(FILE_NAME));
+    public static ModelManager loadReadOnly(Path jarDir, SecretStore secrets) {
+        ModelManager m = new ModelManager(jarDir.resolve(FILE_NAME),
+                new CredentialProtector(secrets, false, CREDENTIAL_PREFIX), true);
         if (Files.exists(m.file)) {
             try {
-                parseInto(m, new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8));
+                JsonElement onDisk = JsonParser.parseString(new String(Files.readAllBytes(m.file), StandardCharsets.UTF_8));
+                if (onDisk.isJsonObject()) m.readProtected(onDisk);
             } catch (Exception unusable) {
                 m.models.clear();
             }
@@ -84,6 +139,65 @@ public class ModelManager {
         if (m.get(m.defaultName) == null) m.defaultName = m.currentName;
         return m;
     }
+
+    /**
+     * 读入磁盘树：引用换成明文；旧明文已经转存密钥库的格要写回成引用（先备份原文件）。
+     * 没有可用条目返回 false。凭据这一层自己出错不连累读取：记告警，按明文树读进来
+     */
+    private boolean readProtected(JsonElement onDisk) {
+        JsonElement inMemory = onDisk.deepCopy();
+        boolean rewrite = false;
+        try {
+            rewrite = credentials.load(onDisk, inMemory, CREDENTIAL_SLOTS);
+        } catch (Exception failed) {
+            inMemory = onDisk.deepCopy();
+            DiagnosticLog.warn("credentials", "model.json 的凭据收口这一步出错，按明文读入: " + failed.getMessage());
+        }
+        boolean loaded = parseInto(this, new Gson().toJson(inMemory));
+        if (loaded && rewrite && !readOnly && backupBeforeMigration()) save();
+        return loaded;
+    }
+
+    /**
+     * 配置树里的全部敏感格：每个模型的 apiKey，密钥名 cred.model.<显示名>（更新表单里显示名改不了，名字是稳定的；
+     * 手改文件出现重名时给后面的加 .dup序号，两把密钥不并成一把）
+     */
+    static List<Slot> credentialSlots(JsonElement tree) {
+        List<Slot> slots = new ArrayList<Slot>();
+        if (tree == null || !tree.isJsonObject() || !tree.getAsJsonObject().has("models")
+                || !tree.getAsJsonObject().get("models").isJsonArray())
+            return slots;
+        Set<String> seen = new HashSet<String>();
+        int index = 0;
+        for (JsonElement e : tree.getAsJsonObject().getAsJsonArray("models")) {
+            String name = SecretRef.slug(string(e, "displayName"));
+            if (!seen.add(name)) name = SecretRef.name(name, "dup" + index);
+            slots.add(Slot.of(e.isJsonObject() ? e.getAsJsonObject() : new JsonObject(), "apiKey",
+                    SecretRef.name(CREDENTIAL_PREFIX, name)));
+            index++;
+        }
+        return slots;
+    }
+
+    /** 迁移前把明文原文件备份一份（已有备份不覆盖：留的是最早那份）。备份不成这次就不迁移，下次启动再试 */
+    private boolean backupBeforeMigration() {
+        Path backup = file.resolveSibling(PRE_SECRETS_BACKUP);
+        try {
+            if (!Files.exists(backup)) Files.copy(file, backup);
+            return true;
+        } catch (IOException e) {
+            DiagnosticLog.warn("credentials", "迁移前备份 model.json 失败，本次保持明文，下次启动再试: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static String string(JsonElement element, String key) {
+        return element != null && element.isJsonObject() && element.getAsJsonObject().has(key)
+                && element.getAsJsonObject().get(key).isJsonPrimitive() ? element.getAsJsonObject().get(key).getAsString() : "";
+    }
+
+    /** 给 /doctor、命令行提示用的凭据状态：有解不开的引用或密钥库退回了明文时是一句警告，否则 null */
+    public String credentialWarning() { return credentials.warning(); }
 
     /** 解析 model.json 文本；没有可用条目返回 false（调用方决定是重建默认还是当作没有配置） */
     private static boolean parseInto(ModelManager m, String json) {
@@ -251,23 +365,23 @@ public class ModelManager {
         return true;
     }
 
-    private boolean save() {
-        // 原子写：先写 *.tmp 再 move 覆盖，避免半截文件；失败清理 tmp 并告警
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+    /**
+     * 整段串行化（与 McpStore.save 同理）：换引用 → 写文件 → 回收没人引用的密钥条目是一个整体。
+     * 落盘的树里 apiKey 换成 secret: 引用（内存对象不动）；没开收口或密钥库不可用时就是明文树。
+     * 临时文件用 AtomicFiles（名字唯一、ATOMIC_MOVE 失败时降级、写后校验长度）
+     */
+    private synchronized boolean save() {
         try {
             Holder h = new Holder();
             h.models = models;
             h.currentModelName = currentName;
             h.defaultModelName = defaultName();
             h.contextTriggerMigrationVersion = contextTriggerMigrationVersion;
-            Files.createDirectories(file.getParent());
-            Files.write(tmp, new Gson().toJson(h).getBytes(StandardCharsets.UTF_8));
-            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            JsonElement tree = credentials.forDisk(new Gson().toJsonTree(h), CREDENTIAL_SLOTS);
+            AtomicFiles.writeBytes(file, new Gson().toJson(tree).getBytes(StandardCharsets.UTF_8));
+            credentials.retain(tree, CREDENTIAL_SLOTS);   // 写成功后再回收没人引用的密钥条目
             return true;
         } catch (IOException e) {
-            try {
-                Files.deleteIfExists(tmp);
-            } catch (IOException ignored) { }
             System.err.println("[minion] 写入 model.json 失败: " + e.getMessage());
             return false;
         }

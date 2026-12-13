@@ -74,8 +74,12 @@ public final class HeadlessRunner {
         if (!modelFlag && restored != null)
             modelSelector = restored.modelDisplayName == null || restored.modelDisplayName.trim().isEmpty()
                     ? restored.modelName : restored.modelDisplayName;
-        final ModelConfig modelConfig = com.minion.core.config.HeadlessModelConfig
-                .resolve(jarDir, config, modelSelector, args.configOverrides).model;
+        final com.minion.core.config.HeadlessModelConfig.Resolved resolvedModel = com.minion.core.config.HeadlessModelConfig
+                .resolve(jarDir, config, modelSelector, args.configOverrides);
+        final ModelConfig modelConfig = resolvedModel.model;
+        // 2026-12-13 WP3：model.json 里只有密钥引用、又解不开时，模型拿到的是空密钥——先说清楚原因，别让人对着 401 猜
+        if (resolvedModel.credentialWarning != null)
+            System.err.println("[minion] model.json：" + resolvedModel.credentialWarning);
         boolean modelNameOverridden = false;
         if (args.configOverrides != null) for (String override : args.configOverrides)
             if (override != null && override.startsWith("model.name=")) modelNameOverridden = true;

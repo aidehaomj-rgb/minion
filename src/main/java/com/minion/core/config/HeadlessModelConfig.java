@@ -24,7 +24,14 @@ public final class HeadlessModelConfig {
         public final ModelConfig model;
         /** model.json（界面里配置的模型）或 config.properties */
         public final String source;
-        Resolved(ModelConfig model, String source) { this.model = model; this.source = source; }
+        /** model.json 里的密钥引用解不开的原因（密钥库不可用或条目缺失；2026-12-13 WP3）；没有就是 null */
+        public final String credentialWarning;
+        Resolved(ModelConfig model, String source) { this(model, source, null); }
+        Resolved(ModelConfig model, String source, String credentialWarning) {
+            this.model = model;
+            this.source = source;
+            this.credentialWarning = credentialWarning;
+        }
     }
 
     public static Resolved resolve(Path jarDir, Config config, String modelOverride, List<String> configOverrides) {
@@ -32,21 +39,23 @@ public final class HeadlessModelConfig {
         ModelConfig model = base.model.copy();
         if (configOverrides != null)
             for (String override : configOverrides) applyToModel(model, override);
-        return new Resolved(model, base.source);
+        return new Resolved(model, base.source, base.credentialWarning);
     }
 
     private static Resolved base(Path jarDir, Config config, String modelOverride) {
+        // 2026-12-13 WP3：界面把密钥存进密钥库之后，model.json 里只有 secret: 引用，命令行要接同一个密钥库才解得开
+        ModelManager stored = ModelManager.loadReadOnly(jarDir,
+                com.minion.core.security.SecretStore.shared(jarDir, config.secretStoreV2()));
         if (modelOverride != null && !modelOverride.trim().isEmpty()) {
-            ModelManager stored = ModelManager.loadReadOnly(jarDir);
             ModelConfig named = stored.get(modelOverride.trim());
             if (named == null) named = byModelName(stored, modelOverride.trim());
-            if (named != null) return new Resolved(named.copy(), "model.json");
+            if (named != null) return new Resolved(named.copy(), "model.json", stored.credentialWarning());
         }
         if (hasKey(config.get("model.key", "")))
             return new Resolved(fromProperties(config, modelOverride), "config.properties");
-        ModelConfig stored = ModelManager.loadReadOnly(jarDir).defaultModel();
-        if (stored != null && hasKey(stored.apiKey)) return new Resolved(stored.copy(), "model.json");
-        return new Resolved(fromProperties(config, modelOverride), "config.properties");
+        ModelConfig model = stored.defaultModel();
+        if (model != null && hasKey(model.apiKey)) return new Resolved(model.copy(), "model.json");
+        return new Resolved(fromProperties(config, modelOverride), "config.properties", stored.credentialWarning());
     }
 
     private static ModelConfig byModelName(ModelManager stored, String modelName) {
