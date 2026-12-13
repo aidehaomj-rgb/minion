@@ -1,0 +1,174 @@
+package com.minion.core.agent;
+
+import com.minion.core.checkpoint.CheckpointStore;
+import com.minion.core.config.Config;
+import com.minion.core.context.ContextManager;
+import com.minion.core.llm.SideQuery;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
+
+/**
+ * 运行时要写到会话上的配置（2026-12-13 WP2）：GUI（RuntimeConfigurer）与无界面（HeadlessRunner，-p 与 stream-json SDK）
+ * 共用这一份。以前只有界面应用它们，无界面只应用了前缀缓存、schema 路由、根任务额度、子 Agent 轮次等几项，
+ * 其余停在 {@link AgentLoop} / {@link ContextManager} 的硬编码默认上——同一份 config.properties 在两个运行面效果不同。
+ *
+ * <p>这里只放「读配置 → 写到会话」的纯赋值，不带任何界面依赖。需要会话管理器状态的接线（模型降级链、成本单价、
+ * 能力档案、子 Agent 运行时工厂、内联 shell 执行器）不在这里，仍由各自的装配方做。
+ * 新增「读配置 → 写会话」的开关请加进构造器与 {@link #apply}，两个运行面就都带上它；
+ * {@code RuntimeSurfaceParityTest} 不允许两个装配方再各自给这些字段直接赋值。
+ *
+ * <p>无界面这一轮暂不应用的键见 {@link #HEADLESS_HELD_BACK}。
+ */
+public final class RuntimeFeatureSettings {
+    /** {@link AgentLoop} 里 toolsParallelMetadataDriven 的硬编码默认（按工具名判定并行） */
+    static final boolean LEGACY_TOOLS_PARALLEL_METADATA_DRIVEN = false;
+
+    /**
+     * 无界面暂不应用的键（有意保留的运行面差异，等真实模型基线门禁（WP0）过了再放开）：
+     * <ul>
+     *   <li>{@code tools.parallel.metadataDriven}：出厂值 true。无界面一直是按工具名判定的旧调度；
+     *       改成按工具自述的元数据判定后，只读 Bash 这类工具会与读工具并行执行。冒烟与评测都跑在无界面上，
+     *       在真实模型上量过时延与通过率之前，不在 CLI / SDK 换调度。</li>
+     * </ul>
+     */
+    public static final Set<String> HEADLESS_HELD_BACK = Collections.unmodifiableSet(
+            new LinkedHashSet<String>(Arrays.asList("tools.parallel.metadataDriven")));
+
+    public final int childRoundLimit, childMaxEmptyRounds;
+    public final boolean episodeMemoryEnabled, llmRecallEnabled;
+    public final RetryPolicy retryPolicy;
+    public final boolean llmAutoContinue;
+    public final int llmEscalatedMaxTokens;
+    public final int llmMaxContinueRecovery;
+    public final boolean budgetEnabled, toolsParallelMetadataDriven, coordinatorMode, childWorktreeSelfTest;
+    public final int childConcurrency;
+    public final long sidequeryRateLimitBudgetMs, childMaxTokensPerRun, childReadLockWaitMs;
+    public final boolean admissionEnabled, childPermissionBubble;
+    public final int childTranscriptSnapshotEvery;
+    public final long runMaxTokens, runMaxWallMillis, runMaxRequests, runMaxChildren, runMaxManualRetries;
+    public final long worktreeTimeoutMs;
+    public final int checkpointMaxEntries;
+    public final boolean sessionMemoryCompactEnabled, toolSummaryEnabled, microcompactEnabled, compactRestoreEnabled;
+    public final int microcompactIdleMinutes;
+    public final boolean autocompactFormula, toolResultsBudgetEnabled, preservePrefixCache, schemaRouterEnabled;
+    public final long autocompactResetAfterTurns;
+    public final int toolResultsBudgetChars;
+    public final boolean costTrackingEnabled, cacheBreakDetectEnabled;
+    /** 这一份设置里被 {@link #HEADLESS_HELD_BACK} 扣下、沿用旧默认的键（界面的一份恒为空） */
+    public final Set<String> heldBack;
+
+    private RuntimeFeatureSettings(Config c, Set<String> heldBack) {
+        this.heldBack = heldBack;
+        childRoundLimit = c.childRoundLimit();
+        childMaxEmptyRounds = c.childMaxEmptyRounds();
+        episodeMemoryEnabled = c.episodeMemoryEnabled();
+        llmRecallEnabled = c.memoryLlmRecallEnabled();
+        retryPolicy = RetryPolicy.fromProfile(c);
+        llmAutoContinue = c.llmAutoContinueEnabled();
+        llmEscalatedMaxTokens = c.llmEscalatedMaxTokens();
+        llmMaxContinueRecovery = c.llmMaxContinueRecovery();
+        budgetEnabled = c.budgetEnabled();
+        toolsParallelMetadataDriven = heldBack.contains("tools.parallel.metadataDriven")
+                ? LEGACY_TOOLS_PARALLEL_METADATA_DRIVEN : c.toolsParallelMetadataDriven();
+        coordinatorMode = c.agentCoordinatorMode();
+        childConcurrency = c.childConcurrency();
+        childWorktreeSelfTest = c.childWorktreeSelfTest();
+        sidequeryRateLimitBudgetMs = c.sidequeryRateLimitBudgetMs();
+        childMaxTokensPerRun = c.childMaxTokensPerRun();
+        admissionEnabled = c.agentAdmissionEnabled();
+        childReadLockWaitMs = c.childReadLockWaitMs();
+        childPermissionBubble = c.childPermissionBubble();
+        childTranscriptSnapshotEvery = c.childTranscriptSnapshotEvery();
+        runMaxTokens = c.runBudgetMaxTokens();
+        runMaxWallMillis = c.runBudgetMaxWallMillis();
+        runMaxRequests = c.runBudgetMaxRequests();
+        runMaxChildren = c.runBudgetMaxChildren();
+        runMaxManualRetries = c.runBudgetMaxManualRetries();
+        worktreeTimeoutMs = c.worktreeTimeoutMs();
+        checkpointMaxEntries = c.checkpointMaxEntries();
+        sessionMemoryCompactEnabled = c.compactSessionMemoryEnabled();
+        toolSummaryEnabled = c.toolSummaryEnabled();
+        microcompactEnabled = c.microcompactEnabled();
+        microcompactIdleMinutes = c.microcompactIdleMinutes();
+        compactRestoreEnabled = c.compactRestoreEnabled();
+        autocompactFormula = c.autocompactFormula();
+        toolResultsBudgetEnabled = c.toolResultsBudgetEnabled();
+        toolResultsBudgetChars = c.toolResultsBudgetChars();
+        preservePrefixCache = c.preservePrefixCache();
+        autocompactResetAfterTurns = c.autocompactResetAfterTurns();
+        schemaRouterEnabled = c.toolsSchemaRouterEnabled();
+        costTrackingEnabled = c.costTrackingEnabled();
+        cacheBreakDetectEnabled = c.cacheBreakDetectEnabled();
+    }
+
+    /** 界面用的一份：配置是什么就是什么 */
+    public static RuntimeFeatureSettings from(Config config) {
+        return new RuntimeFeatureSettings(config, Collections.<String>emptySet());
+    }
+
+    /** 无界面用的一份：与界面相同，只扣下 {@link #HEADLESS_HELD_BACK} 里的键（沿用 AgentLoop 的旧默认） */
+    public static RuntimeFeatureSettings forHeadless(Config config) {
+        return new RuntimeFeatureSettings(config, HEADLESS_HELD_BACK);
+    }
+
+    /**
+     * 写到会话上。其中 CheckpointStore 的保留条数与 worktree 超时是进程级静态值（与界面原来的做法相同）。
+     * 调用方先用当前空间的 settings 分层链装配好 Config，再构造这一份设置。
+     */
+    public void apply(AgentLoop loop) {
+        loop.setChildRoundLimit(childRoundLimit);
+        loop.setChildMaxEmptyRounds(childMaxEmptyRounds);
+        loop.setEpisodeMemoryEnabled(episodeMemoryEnabled);
+        loop.setLlmRecallEnabled(llmRecallEnabled);
+        loop.retryPolicy = retryPolicy;
+        loop.llmAutoContinue = llmAutoContinue;
+        loop.llmEscalatedMaxTokens = llmEscalatedMaxTokens;
+        loop.llmMaxContinueRecovery = llmMaxContinueRecovery;
+        loop.budgetEnabled = budgetEnabled;
+        loop.toolsParallelMetadataDriven = toolsParallelMetadataDriven;
+        loop.coordinatorMode = coordinatorMode;
+        loop.childConcurrency = childConcurrency;
+        loop.childWorktreeSelfTest = childWorktreeSelfTest;
+        // 侧路（压缩摘要 / 标题 / 召回）遇限流：与主请求同一套退避，在预算内等；预算用尽才放弃且不计入熔断
+        SideQuery.configureRateLimitRetry(loop.retryPolicy, sidequeryRateLimitBudgetMs);
+        loop.childMaxTokensPerRun = childMaxTokensPerRun;
+        loop.admissionEnabled = admissionEnabled;
+        loop.childReadLockWaitMs = childReadLockWaitMs;
+        loop.childPermissionBubble = childPermissionBubble;
+        loop.childTranscriptSnapshotEvery = childTranscriptSnapshotEvery;
+        loop.runBudget = AgentRunBudget.of(runMaxTokens, runMaxWallMillis, runMaxRequests, runMaxChildren, runMaxManualRetries);
+        ChildTaskIsolation.setWorktreeTimeoutMs(worktreeTimeoutMs);
+        CheckpointStore.retain(checkpointMaxEntries);
+        loop.sessionMemoryCompactEnabled = sessionMemoryCompactEnabled;
+        loop.toolSummaryEnabled = toolSummaryEnabled;
+        // §5.1/5.2/5.3 上下文体系（默认值=V68 现状；microcompact 默认关、公式制默认关、恢复默认开）
+        loop.microcompactEnabled = microcompactEnabled;
+        loop.microcompactIdleMinutes = microcompactIdleMinutes;
+        loop.compactRestoreEnabled = compactRestoreEnabled;
+        // §1.1 成本统计/缓存检测开关
+        loop.costTrackingEnabled = costTrackingEnabled;
+        loop.cacheBreakDetectEnabled = cacheBreakDetectEnabled;
+        // tools 数组稳定：关掉按任务关键词裁剪重型工具 schema（tools.schemaRouter.enabled，默认关）
+        loop.setSchemaRouterEnabled(schemaRouterEnabled);
+    }
+
+    /** 上下文管理器上的几项（会话没有上下文管理器时什么都不做） */
+    public void applyContext(ContextManager cm) {
+        if (cm == null) return;
+        cm.setAutoCompressResetAfterTurns((int) autocompactResetAfterTurns);   // 熔断后连续 N 次成功自动复位
+        cm.setAutocompactFormula(autocompactFormula);
+        // §5.6 工具结果预算（默认 false；请求副本折叠旧超限结果，会话原文不动）
+        cm.setToolResultBudget(toolResultsBudgetEnabled, toolResultsBudgetChars);
+        // 2026-12-07 内网模型提速：发出去的历史不再被原地改写（context.preservePrefixCache，默认开）
+        cm.setPreservePrefixCache(preservePrefixCache);
+    }
+
+    /** 根任务额度；{@code tokenOverride >= 0} 时只换 token 一项（无界面的 --max-budget） */
+    public AgentRunBudget runBudget(long tokenOverride) {
+        return AgentRunBudget.of(tokenOverride >= 0 ? tokenOverride : runMaxTokens, runMaxWallMillis, runMaxRequests,
+                runMaxChildren, runMaxManualRetries);
+    }
+}

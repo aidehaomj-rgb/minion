@@ -672,19 +672,11 @@ final class ToolAssembler {
      */
     void applySkillEnhancements(AgentLoop loop, SessionManager.WorkspaceCtx ctx) {
         loop.skillsExtended = manager.config.skillsExtendedEnabled();
-        java.util.List<com.minion.core.skills.Skill> snapshot = loop.allSkills();
         if (!loop.skillsExtended) { loop.skillPathActivation = null; loop.skillShellRunner = null; return; }
-        java.util.List<com.minion.core.skills.Skill> regular =
-                new java.util.ArrayList<com.minion.core.skills.Skill>();
-        java.util.List<com.minion.core.skills.Skill> conditional =
-                new java.util.ArrayList<com.minion.core.skills.Skill>();
-        for (com.minion.core.skills.Skill s : snapshot)
-            (s.isConditional() ? conditional : regular).add(s);
-        loop.setAllSkills(regular);
-        // 没有条件技能也要建激活器：嵌套 .minion/skills 的发现挂在它上面（以前 conditional 为空就置 null，
-        // 子目录里的技能永远发现不了）。上界是工作区根，被 .gitignore 忽略的目录不进
-        loop.skillPathActivation = skillActivation(conditional, ctx.workspace.workDir(),
-                ignoreScope(ctx.workspace));
+        // 条件技能拆分 + 路径激活器在 core（SkillActivation），无界面用的是同一份（2026-12-13 WP2）。
+        // 上界是工作区根，被 .gitignore 忽略的目录不进；没有条件技能也要建激活器（嵌套 .minion/skills 的发现挂在它上面）
+        com.minion.core.skills.SkillActivation.install(loop, loop.allSkills(), ctx.workspace.workDir(),
+                com.minion.core.skills.SkillActivation.workspaceIgnoreScope(ctx.workspace));
         final com.minion.core.security.TrustGate gate = manager.workspaceRegistry.trustGateOf(ctx);
         final com.minion.core.tools.Workspace ws = ctx.workspace;
         final BashTool skillBash = new BashTool(ws, null, manager.config);
@@ -721,20 +713,16 @@ final class ToolAssembler {
     /**
      * 条件技能拆分出的路径激活器。嵌套 .minion/skills 的向上发现以工作区根为上界（越不出工作区），
      * 被 .gitignore 忽略的目录（含 .git、node_modules 这类固定名单）里的技能不生效。
+     * 实现在 core 的 SkillActivation（界面与无界面共用，2026-12-13 WP2）；这里留转调。
      */
     static com.minion.core.skills.SkillPathActivation skillActivation(
             java.util.List<com.minion.core.skills.Skill> conditional, String workDir) {
         return skillActivation(conditional, workDir, null);
     }
 
-    /**
-     * 判断“目录是否被 .gitignore 忽略”时的基准目录，按调用时的会话状态取：切入 worktree 后是 worktree 根，
-     * 否则是工作空间根（根目录可热更新，不能在装配时定死）。
-     */
+    /** 判断“目录是否被 .gitignore 忽略”时的基准目录（切入 worktree 后是 worktree 根，否则是工作空间根）；见 SkillActivation */
     static java.util.function.Supplier<Path> ignoreScope(final com.minion.core.tools.Workspace ws) {
-        return () -> ws.inWorktree()
-                ? ws.worktreeRoot()
-                : java.nio.file.Paths.get(ws.workDir()).toAbsolutePath().normalize();
+        return com.minion.core.skills.SkillActivation.workspaceIgnoreScope(ws);
     }
 
     /**
@@ -746,12 +734,7 @@ final class ToolAssembler {
     static com.minion.core.skills.SkillPathActivation skillActivation(
             java.util.List<com.minion.core.skills.Skill> conditional, String workDir,
             java.util.function.Supplier<Path> ignoreScope) {
-        final Path root = java.nio.file.Paths.get(workDir).toAbsolutePath().normalize();
-        return new com.minion.core.skills.SkillPathActivation(conditional, root, dir -> {
-            Path scope = ignoreScope == null ? root : ignoreScope.get();
-            Path base = dir.startsWith(scope) ? scope : root;
-            return com.minion.core.tools.search.GitignoreFilter.isIgnoredDirectory(base, dir);
-        });
+        return com.minion.core.skills.SkillActivation.activation(conditional, workDir, ignoreScope);
     }
 
     /** 当前应展示的技能清单：激活会话用其快照；无会话则按当前空间实算 */

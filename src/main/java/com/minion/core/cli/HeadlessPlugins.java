@@ -39,7 +39,8 @@ import java.util.Set;
  *       或者它的每个子目录是；包结构 / integrity / 签名的口径与安装的一样。</li>
  * </ul>
  * 没有审批界面：Hook / MCP / 脚本工具只续用界面上批准过的指纹，没批准的不执行、不连接（记在 pendingTrust 里）。
- * 插件命令在无界面模式下没有分发入口，不装载。
+ * 插件命令在无界面模式下没有分发入口：装载结果里带着它们（/plugin list 之类可以列出来），但没人分发，用不了。技能的 paths 条件激活与界面同一份（SkillActivation）；
+ * 技能里的内联 shell 要审批界面，无界面不装执行器、不执行。
  */
 final class HeadlessPlugins {
     private final Config config;
@@ -139,7 +140,18 @@ final class HeadlessPlugins {
         // 先重读信任库再装载：界面上批准 / 撤销过的，这次重载要按现在的批准状态算
         if (review) trust = ProjectTrustStore.load(jarDir);
         PluginLoader.Runtime runtime = load();
-        loop.setAllSkills(mergedSkills(workspace, runtime));
+        // 条件技能（paths）与嵌套 .minion/skills 的发现：与界面同一份 SkillActivation（2026-12-13 WP2）。
+        // 以前这里把全部技能（含带 paths 的条件技能）无条件放进清单，也不建激活器，子目录里的技能发现不了。
+        // 每次 apply 都给完整快照（重载时重新合并）：没激活的条件技能不在 loop.allSkills() 里，拿它当输入会弄丢
+        java.util.List<com.minion.core.skills.Skill> skills = mergedSkills(workspace, runtime);
+        loop.skillsExtended = config.skillsExtendedEnabled();
+        if (loop.skillsExtended)
+            com.minion.core.skills.SkillActivation.install(loop, skills, workspace.workDir(),
+                    com.minion.core.skills.SkillActivation.workspaceIgnoreScope(workspace));
+        else {
+            loop.setAllSkills(skills);
+            com.minion.core.skills.SkillActivation.disable(loop);
+        }
         loop.setPluginAgentDefinitions(runtime.agents);
         loop.ccHookSystem().attachPluginHooks(runtime.hooks);
         ToolRegistry registry = loop.registry();

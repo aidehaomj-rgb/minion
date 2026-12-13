@@ -103,12 +103,14 @@ final class RuntimeConfigurer {
 
     void configureAgentRuntime(AgentLoop loop,SessionManager.WorkspaceCtx ctx,Session parent) {
         loop.setPluginAgentDefinitions(manager.pluginAgents);
-        loop.setChildRoundLimit(manager.config.childRoundLimit());
-        loop.setChildMaxEmptyRounds(manager.config.childMaxEmptyRounds());
-        loop.setEpisodeMemoryEnabled(manager.config.episodeMemoryEnabled());
-        loop.setLlmRecallEnabled(manager.config.memoryLlmRecallEnabled());   // W16：召回精排（默认关）
         // §13.1 分层链随活动空间装配（configureAgentRuntime 在会话创建/恢复时执行）
         manager.config.attachSettingsChain(ctx.settingsChain);
+        // 读配置 → 写到会话：与无界面（HeadlessRunner）同一份 RuntimeFeatureSettings（2026-12-13 WP2），不再在这里逐项赋值。
+        // 放在装分层链之后：子 Agent 轮次、空转轮数、情节记忆、召回精排这几项以前在装链之前读，项目层 / 用户层给的值不生效
+        com.minion.core.agent.RuntimeFeatureSettings featureSettings =
+                com.minion.core.agent.RuntimeFeatureSettings.from(manager.config);
+        featureSettings.apply(loop);
+        featureSettings.applyContext(loop.contextManager());
         // §10.9 持续信任：Hook 附加 workspace 持久信任库并尝试跨会话恢复（全部指纹匹配才免提示启用）
         com.minion.core.security.TrustGate gate = manager.workspaceRegistry.trustGateOf(ctx);
         loop.ccHookSystem().attachTrustStore(gate == null ? null : gate.store());
@@ -118,58 +120,15 @@ final class RuntimeConfigurer {
                     "Hook 信任恢复失败（保持禁用）: " + e.getMessage()); }
         }
         loop.ccHookSystem().attachPluginHooks(manager.pluginHooks);   // §7.2/W6：已批准的插件 hook（信任复核在装载时做过）
-        // §1.2 retry.profile（legacy 默认；cc 复刻参数）+ §1.3 模型降级链（默认空=完全保持现状）
-        loop.retryPolicy = com.minion.core.agent.RetryPolicy.fromProfile(manager.config);
+        // §1.3 模型降级链（默认空=完全保持现状）；§1.2 retry.profile 已随 RuntimeFeatureSettings 写到会话
         loop.setModelFallback(manager.config.get("model.fallbackChain", ""),
                 next -> switchFallbackModel(loop, ctx, parent, next));
-        // §1.4 长度升档/续写上限 + §1.5 token 预算（默认值=V68 现状）
-        loop.llmAutoContinue = manager.config.llmAutoContinueEnabled();
-        loop.llmEscalatedMaxTokens = manager.config.llmEscalatedMaxTokens();
-        loop.llmMaxContinueRecovery = manager.config.llmMaxContinueRecovery();
-        loop.budgetEnabled = manager.config.budgetEnabled();
-        loop.toolsParallelMetadataDriven = manager.config.toolsParallelMetadataDriven();
-        loop.coordinatorMode = manager.config.agentCoordinatorMode();   // §8.2 协调器分工段（默认 false）
-        loop.childConcurrency = manager.config.childConcurrency();   // J 批协调队列并行度（agent.childConcurrency，出厂 2）
-        loop.childWorktreeSelfTest = manager.config.childWorktreeSelfTest();   // 代码子任务在自己的 worktree 里可编译 / 测试自测（默认开）
-        // ===== 2026-12-03（2.4.20）=====
-        // 侧路（压缩摘要 / 标题 / 召回）遇限流：与主请求同一套退避，在预算内等；预算用尽才放弃且不计入熔断
-        com.minion.core.llm.SideQuery.configureRateLimitRetry(loop.retryPolicy, manager.config.sidequeryRateLimitBudgetMs());
-        ContextManager cmReset = loop.contextManager();
-        if (cmReset != null) cmReset.setAutoCompressResetAfterTurns(manager.config.autocompactResetAfterTurns());   // 熔断后连续 N 次成功自动复位
-        loop.childMaxTokensPerRun = manager.config.childMaxTokensPerRun();   // 单个子任务的 token 上限（0 = 不限制）
-        loop.admissionEnabled = manager.config.agentAdmissionEnabled();       // 按端点共用限流准入
-        loop.childReadLockWaitMs = manager.config.childReadLockWaitMs();     // 子 Agent 只读工具等读锁的上限
-        loop.childPermissionBubble = manager.config.childPermissionBubble(); // 子 Agent 的高危确认冒泡到主界面确认卡
-        loop.childTranscriptSnapshotEvery = manager.config.childTranscriptSnapshotEvery();   // 子 Agent 转录快照节奏
-        loop.runBudget = com.minion.core.agent.AgentRunBudget.of(
-                manager.config.runBudgetMaxTokens(), manager.config.runBudgetMaxWallMillis(), manager.config.runBudgetMaxRequests(),
-                manager.config.runBudgetMaxChildren(), manager.config.runBudgetMaxManualRetries());
-        com.minion.core.agent.ChildTaskIsolation.setWorktreeTimeoutMs(manager.config.worktreeTimeoutMs());   // worktree add 超时
-        com.minion.core.checkpoint.CheckpointStore.retain(manager.config.checkpointMaxEntries());             // 检查点条数上限
-        loop.sessionMemoryCompactEnabled = manager.config.compactSessionMemoryEnabled();   // §5.7
-        loop.toolSummaryEnabled = manager.config.toolSummaryEnabled();   // §5.8
-        // §5.1/5.2/5.3 上下文体系（默认值=V68 现状；microcompact 默认关、公式制默认关、恢复默认开）
-        loop.microcompactEnabled = manager.config.microcompactEnabled();
-        loop.microcompactIdleMinutes = manager.config.microcompactIdleMinutes();
-        loop.compactRestoreEnabled = manager.config.compactRestoreEnabled();
-        ContextManager cmFormula = loop.contextManager();
-        if (cmFormula != null) {
-            cmFormula.setAutocompactFormula(manager.config.autocompactFormula());
-            // §5.6 工具结果预算（默认 false；请求副本折叠旧超限结果，会话原文不动）
-            cmFormula.setToolResultBudget(manager.config.toolResultsBudgetEnabled(), manager.config.toolResultsBudgetChars());
-            // 2026-12-07 内网模型提速：发出去的历史不再被原地改写（context.preservePrefixCache，默认开）
-            cmFormula.setPreservePrefixCache(manager.config.preservePrefixCache());
-        }
-        // tools 数组稳定：关掉按任务关键词裁剪重型工具 schema（tools.schemaRouter.enabled，默认关）
-        loop.setSchemaRouterEnabled(manager.config.toolsSchemaRouterEnabled());
         // §6.1 MINION.md 自动发现（默认关；projectMd 原行为不变）+ 附录 D.2 replica 布局
         // （setReplicaLayout 在 SystemPromptBuilder 构造处接线，见 AgentLoop 构造调用）
         if (manager.config.instructionsEnabled())
             loop.setInstructionLoader(new com.minion.core.context.InstructionLoader(
                     Paths.get(loop.workspace().workDir()), manager.jarDir, true));
-        // §1.1 成本统计/缓存检测开关 + 单价表注册（cost.price.<model>.{input,output,cacheRead,cacheWrite}）
-        loop.costTrackingEnabled = manager.config.costTrackingEnabled();
-        loop.cacheBreakDetectEnabled = manager.config.cacheBreakDetectEnabled();
+        // §1.1 成本统计/缓存检测开关已随 RuntimeFeatureSettings 写到会话；这里登记单价表（cost.price.<model>.{input,output,cacheRead,cacheWrite}）
         registerCostPrices(loop, parent);
         loop.setToolProfileSupplier(()->{
             try {

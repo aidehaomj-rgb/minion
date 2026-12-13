@@ -114,7 +114,8 @@ public final class HeadlessRunner {
         session.modelDisplayName = modelConfig.displayName;
         session.runtimeModelConfig = modelConfig.copy();
         session.readState=readState;
-        ToolRegistry registry = newRegistry(workspace, config, readState, args.allowedTools, session.id);
+        ToolRegistry registry = withConfigTool(
+                newRegistry(workspace, config, readState, args.allowedTools, session.id), config, args.allowedTools);
         // 插件（2026-12-07 W8）：内置工具插件按 tools.json 的启用状态进注册表（受 --allowedTools 约束）；
         // 包插件（默认已启用的 + --plugin-dir 指定的目录）在会话建好后应用。--bare 极简模式不装插件。
         // 没有审批界面：可执行能力只续用界面上批准过的
@@ -129,13 +130,17 @@ public final class HeadlessRunner {
         int contextWindow=Math.max(8192,modelConfig.maxContextTokens);
         double compressThreshold=modelConfig.compressThreshold;
         ContextManager context=new ContextManager(contextWindow,compressThreshold,50,llm,0);
-        // 2026-12-07 内网模型提速：与界面同一口径——历史不被原地改写、tools 数组稳定（子 Agent 沿用根任务的设置）
-        context.setPreservePrefixCache(config.preservePrefixCache());
+        // 2026-12-13 WP2：读配置 → 写到会话，与界面（RuntimeConfigurer）同一份 RuntimeFeatureSettings。
+        // 以前这里只应用了前缀缓存、schema 路由、根任务额度、子 Agent 轮次、情节记忆与召回，其余停在硬编码默认上。
+        // 无界面扣下不用的键（tools.parallel.metadataDriven）见 RuntimeFeatureSettings.HEADLESS_HELD_BACK
+        final com.minion.core.agent.RuntimeFeatureSettings runtime =
+                com.minion.core.agent.RuntimeFeatureSettings.forHeadless(config);
+        runtime.applyContext(context);
         // W18：单次任务同样落结构化时间轴（<工作目录>/.minion/traces/<会话>.jsonl），与界面同一份格式；trace.enabled 可关
         AgentLoop loop = new AgentLoop(llm, registry, promptBuilder, gate,
                 com.minion.core.agent.TraceRecorder.attach(ui, workspace, session, config), context, workspace, session);
-        loop.setSchemaRouterEnabled(config.toolsSchemaRouterEnabled());
-        com.minion.core.checkpoint.CheckpointStore.retain(config.checkpointMaxEntries());
+        runtime.apply(loop);
+        if (args.maxBudget >= 0) loop.runBudget = runtime.runBudget(args.maxBudget);   // --max-budget 只换根任务的 token 额度
         loop.setSessionStore(sessionStore);
         loop.setMessageCheckpointTracking(config.checkpointMessageLevel());
         if (restored != null) loop.restoreSession(session);
@@ -156,13 +161,6 @@ public final class HeadlessRunner {
             loop.ccHookSystem().tryResumeFromTrust();
         }
         if (args.maxTurns > 0) loop.roundLimit = args.maxTurns;
-        loop.runBudget = com.minion.core.agent.AgentRunBudget.of(
-                args.maxBudget >= 0 ? args.maxBudget : config.runBudgetMaxTokens(),
-                config.runBudgetMaxWallMillis(), config.runBudgetMaxRequests(),
-                config.runBudgetMaxChildren(), config.runBudgetMaxManualRetries());
-        loop.setChildRoundLimit(config.childRoundLimit());
-        loop.setEpisodeMemoryEnabled(config.episodeMemoryEnabled());
-        loop.setLlmRecallEnabled(config.memoryLlmRecallEnabled());   // W16：召回精排（默认关）
         if (args.bare) {
             // --bare：跳过 hooks/MINION.md/插件（指令发现不启用）
             loop.setInstructionLoader(null);
@@ -375,7 +373,9 @@ public final class HeadlessRunner {
         } catch (Exception unavailable) { return null; }
     }
 
-    private static ToolRegistry newRegistry(Workspace workspace,Config config,
+    /** 无界面的固定安全子集（Read / Glob / Grep / 写入类 / Bash / Files / Git / NotebookEdit / StructuredOutput），受 --allowedTools 过滤。
+     *  Task / Skill / TodoWrite 三个控制工具由 AgentLoop 构造时自己注册；团队、LSP、WebFetch、Office 这些只在界面的 ToolAssembler 里 */
+    static ToolRegistry newRegistry(Workspace workspace,Config config,
             com.minion.core.security.ReadStateStore readState,java.util.List<String> allowedTools,
             String checkpointSessionId){
         ToolRegistry registry=new ToolRegistry();
@@ -400,6 +400,21 @@ public final class HeadlessRunner {
         registry.register(new com.minion.core.tools.NotebookEditTool(workspace));
         registry.register(new com.minion.core.tools.StructuredOutputTool());
         return allowedTools==null||allowedTools.isEmpty()?registry:filterRegistry(registry,allowedTools);
+    }
+
+    /** 根会话的注册表加上 Config 只读视图（与界面同一个工具，2026-12-13 WP2）：受 --allowedTools 约束；
+     *  子 Agent 的注册表不带它（与界面一致）。装配契约测试从这里看根会话真实拿到的工具 */
+    static ToolRegistry withConfigTool(ToolRegistry registry, Config config, java.util.List<String> allowedTools) {
+        if (toolAllowed("Config", allowedTools))
+            registry.register(new com.minion.core.tools.ConfigViewTool(new com.minion.core.config.FeatureFlags(config)));
+        return registry;
+    }
+
+    /** --allowedTools 为空 = 不限制；否则逐项按去掉首尾空白后的名字比（与插件工具同一个口径） */
+    static boolean toolAllowed(String tool, java.util.List<String> allowedTools) {
+        if (allowedTools == null || allowedTools.isEmpty()) return true;
+        for (String candidate : allowedTools) if (candidate != null && candidate.trim().equals(tool)) return true;
+        return false;
     }
 
     /** 工具白名单过滤：只保留 allowedTools 列出的工具 */

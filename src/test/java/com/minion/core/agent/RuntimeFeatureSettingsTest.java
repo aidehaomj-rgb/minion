@@ -1,0 +1,220 @@
+package com.minion.core.agent;
+
+import com.minion.core.checkpoint.CheckpointStore;
+import com.minion.core.config.Config;
+import com.minion.core.context.ContextManager;
+import com.minion.core.llm.FakeLlmClient;
+import com.minion.core.llm.SideQuery;
+import com.minion.core.tools.ToolRegistry;
+import com.minion.core.tools.Workspace;
+import com.minion.core.tools.confirm.ConfirmGate;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import static org.junit.Assert.*;
+
+/**
+ * 运行时设置（2026-12-13 WP2）：界面与无界面共用同一份「读配置 → 写到会话」。
+ * 这里核对每一项都真的写到了会话上，以及两个运行面之间的差异只有登记过的那一处。
+ */
+public class RuntimeFeatureSettingsTest {
+    @Rule public TemporaryFolder tmp = new TemporaryFolder();
+
+    /** 每个键都给一个与出厂值不同的值 */
+    private static final String OVERRIDES = "agent.child.roundLimit=7\n"
+            + "agent.child.maxEmptyRounds=4\n"
+            + "memory.episodes.enabled=false\n"
+            + "memory.llmRecall.enabled=true\n"
+            + "retry.profile=cc\n"
+            + "llm.autoContinue.enabled=false\n"
+            + "llm.escalatedMaxTokens=12345\n"
+            + "llm.maxContinueRecovery=3\n"
+            + "budget.enabled=false\n"
+            + "tools.parallel.metadataDriven=true\n"
+            + "agent.coordinatorMode=true\n"
+            + "agent.childConcurrency=3\n"
+            + "agent.child.worktreeSelfTest=false\n"
+            + "sidequery.rateLimitBudgetMs=9999\n"
+            + "agent.child.maxTokensPerRun=123456\n"
+            + "agent.admission.enabled=false\n"
+            + "agent.child.readLockWaitMs=3000\n"
+            + "agent.child.permissionBubble=false\n"
+            + "agent.child.transcript.snapshotEvery=5\n"
+            + "agent.run.maxTokens=111\n"
+            + "agent.run.maxWallMillis=1000\n"
+            + "agent.run.maxRequests=50\n"
+            + "agent.run.maxChildren=5\n"
+            + "agent.run.maxManualRetries=2\n"
+            + "agent.worktree.timeoutMs=90000\n"
+            + "checkpoint.maxEntries=55\n"
+            + "compact.sessionMemory.enabled=true\n"
+            + "toolSummary.enabled=true\n"
+            + "microcompact.enabled=true\n"
+            + "microcompact.idleMinutes=9\n"
+            + "compact.restore.enabled=false\n"
+            + "autocompact.formula=true\n"
+            + "toolResults.budget.enabled=true\n"
+            + "toolResults.budget.chars=1500\n"
+            + "autocompact.resetAfterTurns=2\n"
+            + "context.preservePrefixCache=false\n"
+            + "tools.schemaRouter.enabled=true\n"
+            + "cost.tracking.enabled=false\n"
+            + "cost.cachebreak.detect=false\n";
+
+    private Config config(String external) throws IOException {
+        Path dir = tmp.newFolder().toPath();
+        if (external != null) Files.write(dir.resolve("config.properties"), external.getBytes(StandardCharsets.UTF_8));
+        return Config.load(dir);
+    }
+
+    private AgentLoop loop() throws IOException {
+        Path work = tmp.newFolder().toPath();
+        Session session = Session.create(work.toString(), "m");
+        return new AgentLoop(new FakeLlmClient(), new ToolRegistry(), new SystemPromptBuilder(""),
+                new ConfirmGate(config(null), new com.minion.core.cli.HeadlessConfirmUi(true)), new AgentUi() { },
+                new ContextManager(8192, 0.8, 50, new FakeLlmClient(), 0), new Workspace(work.toString()), session);
+    }
+
+    private static Object field(Object target, String name) throws Exception {
+        Field f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(target);
+    }
+
+    private static void assertSettingsWritten(AgentLoop loop, RuntimeFeatureSettings s) throws Exception {
+        assertEquals(s.childRoundLimit, loop.childRoundLimit);
+        assertEquals(s.childMaxEmptyRounds, loop.childMaxEmptyRounds);
+        assertEquals(s.episodeMemoryEnabled, loop.episodeMemoryEnabled);
+        assertEquals(s.llmRecallEnabled, loop.llmRecallEnabled);
+        assertSame(s.retryPolicy, loop.retryPolicy);
+        assertEquals(s.llmAutoContinue, loop.llmAutoContinue);
+        assertEquals(s.llmEscalatedMaxTokens, loop.llmEscalatedMaxTokens);
+        assertEquals(s.llmMaxContinueRecovery, loop.llmMaxContinueRecovery);
+        assertEquals(s.budgetEnabled, loop.budgetEnabled);
+        assertEquals(s.toolsParallelMetadataDriven, loop.toolsParallelMetadataDriven);
+        assertEquals(s.coordinatorMode, loop.coordinatorMode);
+        assertEquals(s.childConcurrency, loop.childConcurrency);
+        assertEquals(s.childWorktreeSelfTest, loop.childWorktreeSelfTest);
+        assertEquals(s.childMaxTokensPerRun, loop.childMaxTokensPerRun);
+        assertEquals(s.admissionEnabled, loop.admissionEnabled);
+        assertEquals(s.childReadLockWaitMs, loop.childReadLockWaitMs);
+        assertEquals(s.childPermissionBubble, loop.childPermissionBubble);
+        assertEquals(s.childTranscriptSnapshotEvery, loop.childTranscriptSnapshotEvery);
+        assertEquals(s.runMaxChildren, loop.runBudget.maxChildren());
+        assertEquals(s.runMaxManualRetries, loop.runBudget.maxManualRetries());
+        assertEquals(s.sessionMemoryCompactEnabled, loop.sessionMemoryCompactEnabled);
+        assertEquals(s.toolSummaryEnabled, loop.toolSummaryEnabled);
+        assertEquals(s.microcompactEnabled, loop.microcompactEnabled);
+        assertEquals(s.microcompactIdleMinutes, loop.microcompactIdleMinutes);
+        assertEquals(s.compactRestoreEnabled, loop.compactRestoreEnabled);
+        assertEquals(s.costTrackingEnabled, loop.costTrackingEnabled);
+        assertEquals(s.cacheBreakDetectEnabled, loop.cacheBreakDetectEnabled);
+        assertEquals(s.schemaRouterEnabled, loop.schemaRouterEnabled());
+    }
+
+    private static void assertContextWritten(ContextManager cm, RuntimeFeatureSettings s) throws Exception {
+        assertEquals(s.autocompactResetAfterTurns, cm.autoCompressResetAfterTurns());
+        assertEquals(s.autocompactFormula, field(cm, "autocompactFormula"));
+        assertEquals(s.toolResultsBudgetEnabled, field(cm, "toolResultBudgetEnabled"));
+        assertEquals(Math.max(500, s.toolResultsBudgetChars), field(cm, "toolResultBudgetChars"));
+        assertEquals(s.preservePrefixCache, cm.preservePrefixCache());
+    }
+
+    /** 每一项都从配置读到、并写到了会话与上下文管理器上（包括进程级的三项：检查点保留条数、worktree 超时、侧路限流预算） */
+    @Test public void everyConfiguredValueReachesTheSession() throws Exception {
+        int retain = CheckpointStore.retain();
+        long sideBudget = SideQuery.rateLimitBudgetMs();
+        try {
+            Config config = config(OVERRIDES);
+            RuntimeFeatureSettings gui = RuntimeFeatureSettings.from(config);
+            assertTrue("界面不扣任何键", gui.heldBack.isEmpty());
+            assertEquals("cc 复刻策略", 10, gui.retryPolicy.maxAttempts);
+            AgentLoop loop = loop();
+            gui.apply(loop);
+            gui.applyContext(loop.contextManager());
+            assertSettingsWritten(loop, gui);
+            assertContextWritten(loop.contextManager(), gui);
+            assertEquals(55, CheckpointStore.retain());
+            assertEquals(9999L, SideQuery.rateLimitBudgetMs());
+        } finally {
+            CheckpointStore.retain(retain);
+            SideQuery.configureRateLimitRetry(RetryPolicy.transientErrors(), sideBudget);
+            ChildTaskIsolation.setWorktreeTimeoutMs(120000L);
+        }
+    }
+
+    /** 两个运行面之间只有登记过的差异：无界面扣下 tools.parallel.metadataDriven（沿用按工具名判定的旧调度），其余逐项相同 */
+    @Test public void headlessAndGuiDifferOnlyByTheRegisteredHoldBack() throws Exception {
+        Config config = config(OVERRIDES);
+        RuntimeFeatureSettings gui = RuntimeFeatureSettings.from(config), headless = RuntimeFeatureSettings.forHeadless(config);
+        assertEquals(com.minion.core.agent.RuntimeFeatureSettings.HEADLESS_HELD_BACK, headless.heldBack);
+        assertTrue(RuntimeFeatureSettings.HEADLESS_HELD_BACK.contains("tools.parallel.metadataDriven"));
+        assertTrue("界面按配置：元数据驱动并行", gui.toolsParallelMetadataDriven);
+        assertFalse("无界面沿用旧调度", headless.toolsParallelMetadataDriven);
+
+        int retain = CheckpointStore.retain();
+        long sideBudget = SideQuery.rateLimitBudgetMs();
+        try {
+            AgentLoop guiLoop = loop(), headlessLoop = loop();
+            gui.apply(guiLoop);
+            headless.apply(headlessLoop);
+            assertSettingsWritten(headlessLoop, headless);
+            assertEquals(gui.childConcurrency, headlessLoop.childConcurrency);
+            assertEquals(gui.childMaxTokensPerRun, headlessLoop.childMaxTokensPerRun);
+            assertEquals("出厂的子 Agent 并行度与 token 兜底在无界面同样生效", 3, headlessLoop.childConcurrency);
+            assertEquals(123456L, headlessLoop.childMaxTokensPerRun);
+            assertTrue(guiLoop.toolsParallelMetadataDriven);
+            assertFalse(headlessLoop.toolsParallelMetadataDriven);
+        } finally {
+            CheckpointStore.retain(retain);
+            SideQuery.configureRateLimitRetry(RetryPolicy.transientErrors(), sideBudget);
+            ChildTaskIsolation.setWorktreeTimeoutMs(120000L);
+        }
+    }
+
+    /** 出厂配置下，无界面相对以前多出来的三项（都是收紧）：子 Agent 并行度 4 → 2、单次 token 上限 不限 → 300 万；
+     *  其余各项的硬编码默认本来就等于出厂值，应用前后不变 */
+    @Test public void factoryConfigOnlyTightensTwoHeadlessDefaults() throws Exception {
+        RuntimeFeatureSettings factory = RuntimeFeatureSettings.forHeadless(config(null));
+        AgentLoop fresh = loop();                       // 硬编码默认
+        AgentLoop applied = loop();
+        factory.apply(applied);
+        assertEquals("AgentLoop 的硬编码默认", 4, fresh.childConcurrency);
+        assertEquals(2, applied.childConcurrency);
+        assertEquals(0L, fresh.childMaxTokensPerRun);
+        assertEquals(3_000_000L, applied.childMaxTokensPerRun);
+        assertEquals(fresh.llmMaxContinueRecovery, applied.llmMaxContinueRecovery);
+        assertEquals(fresh.budgetEnabled, applied.budgetEnabled);
+        assertEquals(fresh.childWorktreeSelfTest, applied.childWorktreeSelfTest);
+        assertEquals(fresh.admissionEnabled, applied.admissionEnabled);
+        assertEquals(fresh.childReadLockWaitMs, applied.childReadLockWaitMs);
+        assertEquals(fresh.childPermissionBubble, applied.childPermissionBubble);
+        assertEquals(fresh.childTranscriptSnapshotEvery, applied.childTranscriptSnapshotEvery);
+        assertEquals(fresh.sessionMemoryCompactEnabled, applied.sessionMemoryCompactEnabled);
+        assertEquals(fresh.toolSummaryEnabled, applied.toolSummaryEnabled);
+        assertEquals(fresh.microcompactEnabled, applied.microcompactEnabled);
+        assertEquals(fresh.microcompactIdleMinutes, applied.microcompactIdleMinutes);
+        assertEquals(fresh.compactRestoreEnabled, applied.compactRestoreEnabled);
+        assertEquals(fresh.llmAutoContinue, applied.llmAutoContinue);
+        assertEquals(fresh.llmEscalatedMaxTokens, applied.llmEscalatedMaxTokens);
+        assertEquals(fresh.costTrackingEnabled, applied.costTrackingEnabled);
+        assertEquals(fresh.cacheBreakDetectEnabled, applied.cacheBreakDetectEnabled);
+        assertEquals(fresh.toolsParallelMetadataDriven, applied.toolsParallelMetadataDriven);
+        ChildTaskIsolation.setWorktreeTimeoutMs(120000L);
+    }
+
+    /** --max-budget 只换根任务的 token 额度，其余四项仍是配置值；不给（<0）时用配置的 token 额度 */
+    @Test public void tokenOverrideOnlyReplacesTheTokenBudget() throws Exception {
+        RuntimeFeatureSettings s = RuntimeFeatureSettings.from(config(OVERRIDES));
+        assertEquals(5L, s.runBudget(999999L).maxChildren());
+        assertEquals(2L, s.runBudget(999999L).maxManualRetries());
+        assertEquals(s.runBudget(-1L).maxChildren(), s.runBudget(1L).maxChildren());
+    }
+}
