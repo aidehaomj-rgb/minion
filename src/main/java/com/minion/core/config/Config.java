@@ -509,6 +509,18 @@ public class Config {
     /** 无进展提醒的最大间隔（分钟，夹 1..10080）；比首次阈值还小时按首次阈值算 */
     public long noProgressReminderMaxMinutes() { return clampLong(get("agent.noProgressReminder.maxMinutes", "240"), 240L, 1L, 10080L); }
 
+    /** WP14：自动化调度参数（都是数值，不是开关；装配调度器时经 {@code LocalJobs#tune} 生效）。
+     *  到点之后这么久还没能派给对话（对话一直忙、机器休眠）就记一次「已跳过」，等下一次，不补跑（秒，夹 10..86400） */
+    public long automationMisfireGraceSeconds() { return clampLong(get("automation.misfireGraceSeconds", "300"), 300L, 10L, 86400L); }
+    /** 瞬时派发故障的退避起点（秒，夹 1..3600）：每次失败后翻倍，封顶 automation.retry.maxSeconds */
+    public long automationRetryBaseSeconds() { return clampLong(get("automation.retry.baseSeconds", "30"), 30L, 1L, 3600L); }
+    /** 瞬时派发故障的退避封顶（秒，夹 1..86400）；比起点的秒数还小时按起点算 */
+    public long automationRetryMaxSeconds() { return clampLong(get("automation.retry.maxSeconds", "900"), 900L, 1L, 86400L); }
+    /** 瞬时派发故障最多尝试这么多次就停用等人工（夹 1..10）。只重试确认还没交给模型执行的派发故障 */
+    public long automationRetryMaxAttempts() { return clampLong(get("automation.retry.maxAttempts", "5"), 5L, 1L, 10L); }
+    /** 每项计划任务保留多少条运行记录（旧的先出；夹 1..500）。记录里只有状态、时间、原因分类和一句摘要 */
+    public long automationHistoryPerJob() { return clampLong(get("automation.historyPerJob", "20"), 20L, 1L, 500L); }
+
     /** 团队回执投递失败多少次后进 dead_letter（team.outbox.maxAttempts，默认 300；之后仍可人工重投） */
     public int teamOutboxMaxAttempts() { return clampInt(get("team.outbox.maxAttempts", "300"), 300, 1, 100000); }
 

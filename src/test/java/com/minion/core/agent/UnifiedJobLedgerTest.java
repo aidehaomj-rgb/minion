@@ -186,7 +186,8 @@ public class UnifiedJobLedgerTest {
             RuntimeJobRegistry.JobRecord running=awaitJob(target,AgentLoop.AUTOMATION_JOB_KIND);
             assertEquals(RuntimeJobRegistry.Status.RUNNING,running.status);
             String reply=target.stopRuntimeJob(running.jobId);
-            assertTrue(reply,reply.contains("已请求停止自动化回合"));assertTrue(reply,reply.contains("转为暂停"));
+            assertTrue(reply,reply.contains("已请求停止自动化回合"));assertTrue(reply,reply.contains("已取消"));
+            assertFalse(reply,reply.contains("转为暂停"));   // WP14：停当前运行 ≠ 停用计划任务
             RuntimeJobRegistry.JobRecord after=refreshed(target,running);
             assertEquals(RuntimeJobRegistry.Status.CANCELLED,after.status);assertTrue(after.cancelRequested);
         }finally{release.countDown();}

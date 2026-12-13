@@ -171,7 +171,13 @@ final class ToolAssembler {
         }
         // §Cron 定时任务登记面：同一 LocalJobs 账本（唯一真源；新任务默认不启用，用户工作台门控）
         try {
-            registry.register(new com.minion.core.tools.CronTool(manager.ledgerFor(sessionId,workspace)));
+            // WP14：cancel 只走已经装配好的调度器——一次性的运行面没有调度器，不在这里替它装配，让它明确回 scheduler_unavailable
+            registry.register(new com.minion.core.tools.CronTool(manager.ledgerFor(sessionId,workspace),(jobId,reason)->{
+                com.minion.core.agent.AutomationScheduler scheduler=manager.assembledAutomationScheduler(sessionId);
+                if(scheduler==null)throw new IllegalStateException(com.minion.core.tools.CronTool.SCHEDULER_UNAVAILABLE
+                        +": 这个对话还没有装配自动化调度器（没有登记过任务，或者是一次性的运行面）");
+                return scheduler.cancel(jobId,reason);
+            }));
         } catch (Exception jobsLedgerUnavailable) {
             com.minion.core.diagnostics.DiagnosticLog.warn("jobs",
                     "Cron 工具未注册（账本不可用）: " + jobsLedgerUnavailable.getMessage());

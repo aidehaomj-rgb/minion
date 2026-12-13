@@ -113,18 +113,25 @@ final class SessionDispatcher {
         send(h,text,images,queuedTask,null);
     }
 
-    void send(final SessionHandle h, final String text, final List<ImagePart> images, final boolean queuedTask,
-                      final com.minion.core.agent.LocalJobs.Job scheduledJob) {
-        if (h == null) return;
+    /** WP14：调度器把一次自动化运行交给会话的串行队列。true = 已经排进去（宿主接受了，回执随后由会话线程补上）；false = 会话已经不在了 */
+    boolean sendScheduled(final SessionHandle h, final String text, final com.minion.core.agent.LocalJobs.Job scheduledJob) {
+        return send(h,text,null,true,scheduledJob);
+    }
+
+    /** 所有发送的公共入口。返回 false = 会话 / 工作空间已经不在了，或者加载不出来：什么都没排进队列 */
+    private boolean send(final SessionHandle h, final String text, final List<ImagePart> images, final boolean queuedTask,
+                         final com.minion.core.agent.LocalJobs.Job scheduledJob) {
+        if (h == null) return false;
         final SessionManager.WorkspaceCtx ctx = manager.ctxByName.get(h.workspaceName);
-        if (ctx == null) return;
-        if (!manager.ensureLoaded(h)) return;
+        if (ctx == null) return false;
+        if (!manager.ensureLoaded(h)) return false;
         // 开始一轮之前先让共用的工作区回到本会话自己的 worktree 作用域（没有会话在跑时）：
         // 用户切看过别的会话之后，“当前目录”可能已经不是本会话切入的 worktree 了
         if (!SessionManager.anyRunning(ctx)) h.loop.restoreWorktreeScope();
         final long dispatchGeneration = h.beginDispatch();
         final long submittedAtNanos=System.nanoTime();
         manager.sessionLoader.promoteSession(h);
+        try {                                   // WP14：线程池已经关了（会话正在关）就别把 running 留在「真」，也要让调用方知道没排进去
         h.pool.submit(new Runnable() {
             @Override public void run() {
                 final long dispatchQueueMillis=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-submittedAtNanos);
@@ -167,8 +174,14 @@ final class SessionDispatcher {
                                 if(!h.loop.runContinuationTurn()) break;
                             }
                             // W13：带上计划任务 id / 名称，这一回合登记进运行任务账本（右侧「运行」面板看得到、停得下）
-                            else if(scheduledTurn)h.loop.runScheduledTurn(currentText,forceNew,new java.util.HashSet<String>(scheduledJob.allowedTools),
-                                    new String[]{scheduledJob.id,scheduledJob.title},scheduledJob);   // W14：任务自带的扩展授权只在本回合有效
+                            // W14：任务自带的扩展授权只在本回合有效
+                            else if(scheduledTurn){
+                                // WP14：真正开始之前先向调度器回报——排队期间被用户取消的，这里就不跑了
+                                if(!manager.runtimeConfigurer.scheduledTurnStarting(h,scheduledJob))break;
+                                try{h.loop.runScheduledTurn(currentText,forceNew,new java.util.HashSet<String>(scheduledJob.allowedTools),
+                                        new String[]{scheduledJob.id,scheduledJob.title},scheduledJob);}
+                                finally{manager.runtimeConfigurer.scheduledTurnOver(h);}
+                            }
                             else h.loop.runUserTurn(currentText, currentImages, forceNew);
                             if(!dispatchTimingRecorded){h.loop.recordQueueWait(dispatchQueueMillis);dispatchTimingRecorded=true;}
                             synchronized(h) {
@@ -180,7 +193,7 @@ final class SessionDispatcher {
                                     }
                                 }
                             }
-                            if(scheduledTurn)manager.runtimeConfigurer.finishScheduled(h,scheduledJob,h.loop.lastTurnSucceeded());
+                            if(scheduledTurn)manager.runtimeConfigurer.settleScheduled(h,scheduledJob,h.loop.lastTurnSucceeded(),interrupted(h));
                             if (!h.loop.lastTurnSucceeded()) {
                                 // Resume only an ordinary task stopped by the tool-round boundary.
                                 // A queued user instruction, interruption, scheduled read-only job,
@@ -218,7 +231,8 @@ final class SessionDispatcher {
                             scheduledTurn = false;
                         }
                     } finally {
-                        manager.runtimeConfigurer.finishScheduled(h,scheduledJob,false); // no-op when the scheduled turn recorded its result
+                        // 回执幂等：这一轮已经结算过（包括排队时就被取消）的不会再写
+                        if(scheduledJob!=null)manager.runtimeConfigurer.settleScheduled(h,scheduledJob,false,interrupted(h));
                         if (h.deleted) {
                             // 运行中被删除：runUserTurn 退出路径已把文件写回（deleted 对 AgentLoop 不可见），
                             // 此处补删，防重启后 restore 复活
@@ -235,7 +249,7 @@ final class SessionDispatcher {
                         }
                     }
                 } catch (Exception e) {
-                    manager.runtimeConfigurer.finishScheduled(h,scheduledJob,false);
+                    if(scheduledJob!=null)manager.runtimeConfigurer.settleScheduled(h,scheduledJob,false,interrupted(h));
                     if (h.finishDispatch(dispatchGeneration)) {
                         if (h.askPending) { // 中断路径 onAskUserDone 不回调，此处兜底复位
                             h.askPending = false;
@@ -248,7 +262,14 @@ final class SessionDispatcher {
                 }
             }
         });
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            h.finishDispatch(dispatchGeneration);
+            return false;
+        }
+        return true;
     }
+
+    private static boolean interrupted(SessionHandle h){return h.loop!=null&&h.loop.wasInterrupted();}
 
     public void stop(SessionHandle h) {
         if (h != null && h.running) {

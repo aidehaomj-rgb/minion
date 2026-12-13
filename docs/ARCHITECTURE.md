@@ -69,6 +69,10 @@ com.minion
 | TerminalDecision | 根回合每一次退出的统一出口记录（WP21）。`terminalState`（`completed / waiting_user / paused_budget / paused_no_progress / blocked / review_unknown / failed / cancelled / unknown`，只有 completed 算成功）、`reasonCode`（退出码再细分一层，比如等用户是缺资料、缺权限还是要用户选择）、`resumePolicy`（`none / automatic / manual / user_required`）、`nextAction`、`decisionSource`、证据与阻断引用、续接原因摘要与进展版本、Hook 续跑次数、剩余额度、落盘时刻。`resolve(End)` 只看一轮结束时的原始事实做分类，不改任何状态；`lastTurnSucceeded` 由它的 `completed()` 推导。记录挂在 `TaskState.terminalDecision` 上随任务状态落盘；旧会话没有时 `legacy(state)` 按旧的 `status / pauseCode / pauseReason` 现推一份。任务面板、会话结束语、SDK `result` 帧、Hook 负载、自动化账本的说明都从这一份投影；子 Agent（`SubAgentLoop`）不出这份记录 |
 | HookContinuationBudget | before_complete 与 Stop Hook 共用的续接预算（WP21）：同一份证据上两层合计最多 3 次，before_complete 自己那层仍最多 2 次；证据版本前进（真实新证据）才重新起算，同一个输出、同一个理由重复出现不刷新。挂在 `StopGate.Progress` 上，和无进展计数看同一个证据版本 |
 | ProgressFact | 每一次「继续」的事实依据（WP21）：`Ledger.record` 把门禁的一次续接归到最具体的一个原因（`user_context` > `new_evidence` > `reviewer_recovery` > `hook_context` > `child_progress` > `candidate_changed` > `none`），回合结束归进出口记录的 `continueReasons`（「新证据 1、无新事实 3」）和 `progressVersion`。只登记和分类，不改裁决 |
+| AutomationRun | 一次自动化运行的记录（WP14），和任务定义存在同一份 `jobs.json` 的同一次原子写里：`runId`（任务 + 计划时刻 + 触发方式，重试沿用、只把 `attempt` 加一）、`definitionVersion`、`trigger`（`schedule / manual`）、`ownerEpoch`、`claimedAt / heartbeatAt / startedAt / finishedAt`、`dispatchState`（`claimed / admitted / retry_wait / completed / failed / cancelled / skipped / unknown`）、`executionState`（`not_started / running / succeeded / failed / cancelled / unknown`）、`failureKind`（`transient_dispatch / permanent_definition / execution_failed / cancelled / abandoned / unconfirmed / misfire`）、一句摘要（≤300 字）和结果引用（出口记录的 `terminalState/reasonCode`）。不记提示词正文、模型输出、秘密和堆栈 |
+| AutomationRetry | 瞬时派发故障的退避（WP14）：30 秒起每次翻倍、15 分钟封顶、最多 5 次（`automation.retry.*`）；只有 `transient_dispatch` 重试，别的一律不自动重放 |
+| AutomationScheduler | 每个会话一个（WP14）。到点先让 `LocalJobs` 认领落盘，再把运行交给宿主（`Dispatcher`：界面上是会话自己的串行队列）；宿主回执（接受 / 开始 / 结束）显式结算回账本。同一会话同时只有一条运行，宿主（用户正在用这个对话）忙时不认领；到点 5 分钟没派出去记「已跳过」不补跑；等重试、下一次触发由闹钟唤醒，`requestTick()` 不阻塞、同一时刻只有一拍；单一所有者靠账本目录里的文件锁 `scheduler.lock`（别的进程只能旁观，锁的持有者退出后接手并重新读盘）；退出时释放没交给执行的认领，跑着的不伪报 |
+| AutomationText | 自动化任务和运行记录给人看的几句话（WP14）：状态、下一次触发、当前运行、最近运行。「自动化」窗口和 `Cron` 工具的 `status / history` 共用，所有运行面同一套说法。只读 |
 | SystemPromptBuilder | system prompt 组装：内置提示词 → 项目主说明文件（未配置则整段不注入）→ 技能列表 → 已加载技能 |
 | StatsLine | 统计行格式化：耗时 · in/out/thinking（UsageTracker 会话累计）· ctx 上下文占比（"⏱ " 前缀由 GUI 渲染层剥离为计时器图标）；formatTokens 缩写（<1000 原样/整千 "900k"/≥10 万整 k/其余 "7.8k"） |
 
@@ -456,7 +460,7 @@ com.minion
   - `child`：协调子任务（`executeCoordinatedChild`，登记在 `bindChild` 之后，归属协调器的任务 / 修订；返回 = `completed`，没能返回 / 起不来 = `failed`，被取消 = `cancelled`）和后台子任务（`task` 的 `run_in_background`，接手执行时登记，归属它自己的任务 / 修订——它可能比所属任务活得久）。`completed` 只表示子 Agent 返回了，详情里写明仍需主 Agent 复核。
   - `automation`：`SessionManager.send` 把计划任务 id / 名称交给 `AgentLoop.runScheduledTurn(…, String[]{id, title})`，在该回合真正开始的任务之下登记；回合成功 = `completed`，被用户停 = `cancelled`，其它 = `failed`。不带计划任务引用的调用（3 参数重载）不登记。
   - `browser:download`：`BrowserAction.download_status` 把账本传给 `BrowserSession.downloadStatus`，每次轮询把看到的每个下载登记 / 更新。浏览器报 `inProgress` → `waiting_external`（带已接收 / 总字节），报 `completed` 但还没核验 → `verifying`（**不记完成**；模型不核验就一直停着，重启后转 `unknown`），`canceled` → `cancelled`；核验通过才记 `completed` 并带上文件路径，核验不过记 `failed`。重新配置下载目录时，上一轮没记终态的记成 `unknown`。
-- 一键停止（`AgentLoop.stopRuntimeJob` 按种类分发）：`child` → `stopSubAgent`（同时把它的账本记录标成已取消，与面板上 TaskState 行的停止入口口径一致）；`automation` → 账本记取消 + `interrupt()`，回合结束后 `LocalJobs` 照旧把该计划任务转为暂停；`browser:*` → 经 `BrowserActionTool.requestDownloadCancel` 发 `Browser.cancelDownload`（不占会话锁，面板线程可直接调）+ 账本记取消，回复里写明浏览器回报 `canceled` 之前不视为已停止；浏览器没连上时如实说明请求没送达。其它种类走原来的通用取消。
+- 一键停止（`AgentLoop.stopRuntimeJob` 按种类分发）：`child` → `stopSubAgent`（同时把它的账本记录标成已取消，与面板上 TaskState 行的停止入口口径一致）；`automation` → 账本记取消 + `interrupt()`；WP14 起会话线程在回合结束时把这次运行记成「已取消」（出口记录是被用户停止的），计划任务本身**不**暂停——停当前运行和停用计划任务是两件事（WP14 之前是转为暂停）；`browser:*` → 经 `BrowserActionTool.requestDownloadCancel` 发 `Browser.cancelDownload`（不占会话锁，面板线程可直接调）+ 账本记取消，回复里写明浏览器回报 `canceled` 之前不视为已停止；浏览器没连上时如实说明请求没送达。其它种类走原来的通用取消。
 - 写账本的线程可能带着中断标志（协调器取消子任务时会中断子 Agent 线程，而账本落盘走可中断通道）：`finishBackgroundWork` 先 `Thread.interrupted()` 摘掉标志、写完原样恢复。
 - 面板（`WorkspaceRuntimePane`）：账本行按种类标成「子任务 / 自动化 / 浏览器下载」；同一个子 Agent 已有 TaskState 行（信息更全、能 resume）时不再重复列账本行。
 - 核对开发说明时的出入：子任务本来就能在该面板看到和停止（来自 TaskState），这次补的是账本登记（可审计的历史 / 取消记录）、与其它作业一致的停止入口，以及后台子任务这类原先不在账本里的工作。`WorkspaceRuntimePane.refresh` 里那行去重没有离线单测（需要 JavaFX 和 `SessionManager`），其余都有。
@@ -510,6 +514,18 @@ com.minion
 - 与开发说明的出入：① 开发说明写“输出到指定交付目录”，没有限定位置；这里限定为项目之内（理由见上）。② “只读数据库查询”不含 `export`。③ 监听深度上限 10、文件数上限 2000 是开发说明没写的保护值。
 - 没有新的配置键，也没有回退键（开发说明 §7 的两个新键都不在这里）。
 - 回归：`CronExprTest` 7 项，`LocalJobsTest` 13 项（标准 Cron 到点触发 / 不补跑 / 不重复 / 不重叠、启用落在触发分钟里、等不到的时间表暂停、坏时间表拒存、授权必须经用户确认、授权随账本落盘、递归监听与防抖、深度上下限、文件数上限、交付目录消失后暂停、**授权交付目录写日报的端到端**：走真实计划回合，交付目录里的写成了、目录外的那次没执行且不弹卡、回合结束后授权失效；符号链接那条在本机没有建链接的权限时跳过），`AutomationGrantsTest` 9 项，`ScheduledGrantTest` 3 项，`AutomationCenterTest` 6 项，`CronToolTest` 新增 3 项。A/B 见 Phase 2 记录。「自动化」窗口编辑框与确认卡收起 / 回来的过程、真实托盘上的点击、真实模型按授权写日报的效果，待内网实机验收。
+
+**自动化调度状态机与运行台账（WP14：`AutomationRun` / `AutomationRetry` / `AutomationScheduler` / `AutomationText`）**
+
+- `LocalJobs` 同时是运行台账：`Job` 多了 `definitionVersion / nextFireAt / retryAt / activeRunId / timeZone / runs`，和定义存在同一份 `jobs.json` 的同一次原子写里（没有两个文件的事务问题）。文件仍是顶层数组、新字段都是加出来的，旧版本照样读得进来；旧格式的文件在第一次被改写之前原样留一份 `jobs.json.pre-automation.bak`，留不下来就不改写。校验不过的文件照旧抛错、不覆盖。
+- 状态机：`claimDue`（原子比对「已启用 + 没有进行中的运行 + 到点」→ 写 claimed 和运行记录 → 才把任务交给宿主）→ `dispatchAccepted`（宿主接下了）→ `runStarted`（真正开始执行）→ `onRunFinished`（显式结算：completed / failed / cancelled / unknown）；`dispatchRejected` 按分类处理：`transient_dispatch` 进 `retry_wait`（`retryDue` 到点重新认领、`attempt` 加一，重试期间时间表绕不过去），`permanent_definition` 立刻失败并停用；`cancel(runId, ownerEpoch)` 只取消那一条运行；`claimManual` 是用户的「立即运行」，有自己的 runId、不动 `lastRun` 和下一次触发。回执幂等：重复的、别的实例（`ownerEpoch` 对不上）的、任务已删除的回执不认也不写盘；已经取消的不会被迟到的完成盖掉。
+- 单一所有者：账本上有 `ownership(BooleanSupplier)`，调度器用账本目录里的文件锁驱动它；锁不在自己手里时账本只读（不认领、不改，回执和心跳也不写），旁观者每 10 秒把磁盘上的变化读进来（`refresh`，不改盘、不对账）给界面看；刚拿到锁的进程先 `reload()` 再调度。
+- 时间：间隔任务以第一次排程那一刻为锚点按整数倍往后数（不随运行耗时漂移；和以前一样不跨重启）；Cron 可以带 `timeZone`（空 = 系统时区，不进授权封条）；到点之后 `automation.misfireGraceSeconds`（默认 300 秒）内没派出去照常派，超过记一次 `skipped`（原因 `misfire`）并推进到下一个整数倍，不补跑、不连发。内存里的排程（`next`）和盘上的 `nextFireAt` 在同一次落盘里一起改，写不成盘就一起退回原处——下一次照常到点，不因为一次写盘失败漏掉。
+- 崩溃对账（打开账本时）：没交给执行的运行记 `skipped`、定义不动；跑着的记 `unknown`、定义暂停等人工检查（不自动重放，只读任务也一样）；属于旧定义版本的只进历史。心跳由每 10 秒的兜底轮询写，最多 30 秒落一次盘；没有「认领超时回收」，长任务不会被误收回。
+- 结算口径：完成的回到等待触发；执行失败暂停（「上次运行未完成，需人工处理」）；用户停止（自动化窗口的「停止当前运行」、对话自己的停止按钮、运行面板的停止入口）都记 `cancelled`，定义不停用；停用定义时还没派出去的重试一并取消。
+- 界面：「自动化」窗口的详情多了下一次触发 / 当前运行 / 最近运行，多三个按钮（立即运行 / 停止当前运行 / 查看结果）；新建、编辑、启用、暂停、删除之后唤醒调度器，不等下一拍。`Cron` 工具多了 `status` / `history` / `cancel`（高风险），`runNow` 一律回 `run_now_user_only`，没装配调度器的运行面回 `scheduler_unavailable`。无界面两个运行面没有 `Cron`、不装配调度器（工具面没变）。
+- 配置：`automation.misfireGraceSeconds`（300）、`automation.retry.baseSeconds`（30）、`automation.retry.maxSeconds`（900）、`automation.retry.maxAttempts`（5）、`automation.historyPerJob`（20），都是数值、不是开关。
+- 没有做的（见实施记录第十七节「不一致」）：带 `schemaVersion` 的独立状态文件、`anchorAt` 落盘、`maxRuns / recurring`、SDK keep_alive 和 CLI `-p` 的调度、两个进程同时改同一份账本的乐观并发校验。
 
 **通知点击聚焦（`Notifier.Sender.send(…, onClick)` / `SessionManager.focusFromNotification`）**
 

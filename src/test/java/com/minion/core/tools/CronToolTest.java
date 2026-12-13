@@ -99,4 +99,74 @@ public class CronToolTest {
         assertTrue(empty.output, empty.ok);                         // 空清单等于没要
         assertTrue(cron.jobs().snapshot().get(0).grants.isEmpty());
     }
+
+    // ==================== WP14：status / history / cancel；runNow 不给模型 ====================
+
+    /** 没装配调度器的运行面：cancel 明确回 scheduler_unavailable，不假成功；runNow 一律不给模型 */
+    @Test public void withoutASchedulerCancelSaysUnavailableAndRunNowIsRefused() throws Exception {
+        CronTool cron = tool();
+        cron.execute(args("{\"action\":\"add\",\"title\":\"日报\",\"prompt\":\"汇总今日进展\",\"intervalMinutes\":30}"));
+        String id = cron.jobs().snapshot().get(0).id;
+        ToolResult run = cron.execute(args("{\"action\":\"runNow\",\"id\":\"" + id + "\"}"));
+        assertFalse(run.ok);
+        assertTrue(run.output, run.output.contains("run_now_user_only"));
+        ToolResult cancel = cron.execute(args("{\"action\":\"cancel\",\"id\":\"" + id + "\"}"));
+        assertFalse(cancel.ok);
+        assertTrue(cancel.output, cancel.output.contains("scheduler_unavailable"));
+        assertEquals(1, cron.jobs().snapshot().size());               // 什么都没动
+        assertTrue(cron.isHighRisk(args("{\"action\":\"cancel\",\"id\":\"x\"}")));   // 停运行要先过用户确认
+        assertFalse(cron.isHighRisk(args("{\"action\":\"status\",\"id\":\"x\"}")));
+        assertFalse(cron.isHighRisk(args("{\"action\":\"history\",\"id\":\"x\"}")));
+        assertFalse(cron.execute(args("{\"action\":\"status\",\"id\":\"nope\"}")).ok);
+        assertFalse(cron.execute(args("{\"action\":\"history\",\"id\":\"\"}")).ok);
+    }
+
+    /** status / history：状态、下一次触发、最近几次的结局和原因分类——和「自动化」窗口同一套说法；不带正文 */
+    @Test public void statusAndHistoryUseTheSameWordsTheAutomationWindowUses() throws Exception {
+        CronTool cron = tool();
+        cron.execute(args("{\"action\":\"add\",\"title\":\"日报\",\"prompt\":\"汇总今日进展正文\",\"intervalMinutes\":30}"));
+        String id = cron.jobs().snapshot().get(0).id;
+        ToolResult status = cron.execute(args("{\"action\":\"status\",\"id\":\"" + id + "\"}"));
+        assertTrue(status.output, status.ok);
+        assertTrue(status.output, status.output.contains("状态：停用"));
+        assertTrue(status.output, status.output.contains("下一次触发：—（已停用）"));
+        assertTrue(status.output, status.output.contains("当前运行：没有在跑的运行"));
+        assertTrue(status.output, status.output.contains("「日报」"));
+        assertTrue(cron.execute(args("{\"action\":\"history\",\"id\":\"" + id + "\"}")).output.contains("还没有运行记录"));
+        // 账本里有了一次手动运行，没跑完
+        cron.jobs().setEnabled(id, true, "model");
+        String manual = cron.jobs().claimManual(id, 1_700_000_000_000L, "model").activeRunId;
+        assertTrue(cron.jobs().onRunFinished(manual, cron.jobs().ownerEpoch(), "failed", "execution_failed",
+                "这一轮没有完成（round_limit）", null, 1_700_000_100_000L));
+        ToolResult history = cron.execute(args("{\"action\":\"history\",\"id\":\"" + id + "\"}"));
+        assertTrue(history.output, history.ok);
+        assertTrue(history.output, history.output.contains("手动 · 失败（执行失败）：这一轮没有完成（round_limit）"));
+        assertFalse(history.output, history.output.contains("汇总今日进展正文"));     // 运行记录不带提示词正文
+        ToolResult after = cron.execute(args("{\"action\":\"status\",\"id\":\"" + id + "\"}"));
+        assertTrue(after.output, after.output.contains("状态：已暂停 · 上次运行未完成，需人工处理"));
+        assertTrue(after.output, after.output.contains("最近运行记录 1 条"));
+    }
+
+    /** cancel 经宿主给的调度器入口：带着任务 id 和原因过去；停的是当前这一次运行，计划任务本身不动 */
+    @Test public void cancelGoesThroughTheSchedulerControlAndLeavesTheDefinitionAlone() throws Exception {
+        CronTool cron = tool();
+        cron.execute(args("{\"action\":\"add\",\"title\":\"日报\",\"prompt\":\"汇总今日进展\",\"intervalMinutes\":30}"));
+        String id = cron.jobs().snapshot().get(0).id;
+        java.util.List<String> asked = new ArrayList<String>();
+        CronTool controlled = new CronTool(cron.jobs(), (jobId, reason) -> {
+            asked.add(jobId + "|" + reason);
+            return null;                                              // 这项任务当前没有在跑的运行
+        });
+        ToolResult none = controlled.execute(args("{\"action\":\"cancel\",\"id\":\"" + id + "\"}"));
+        assertTrue(none.output, none.ok);
+        assertTrue(none.output, none.output.contains("没有在跑的运行"));
+        assertEquals(java.util.Arrays.asList(id + "|模型经 Cron 工具请求停止（用户已确认）"), asked);
+        assertEquals(1, cron.jobs().snapshot().size());
+        CronTool failing = new CronTool(cron.jobs(), (jobId, reason) -> { throw new IllegalStateException("scheduler_unavailable: 还没装配"); });
+        ToolResult refused = failing.execute(args("{\"action\":\"cancel\",\"id\":\"" + id + "\"}"));
+        assertFalse(refused.ok);
+        assertTrue(refused.output, refused.output.contains("scheduler_unavailable"));
+        assertFalse(controlled.execute(args("{\"action\":\"cancel\",\"id\":\"nope\"}")).ok);
+        assertEquals(1, asked.size());                               // 没这项任务：没去问调度器
+    }
 }

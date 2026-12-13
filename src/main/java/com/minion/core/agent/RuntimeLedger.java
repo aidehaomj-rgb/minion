@@ -127,7 +127,8 @@ final class RuntimeLedger {
             }
             if(AgentLoop.AUTOMATION_JOB_KIND.equals(kind)){
                 jobs.cancel(jobId,"用户在右侧运行工作区请求停止");agentLoop.interrupt();
-                return "已请求停止自动化回合 "+firstLine(job.description)+"；本轮结束后该计划任务转为暂停，等待人工处理";
+                // WP14：停的是这一次运行（记成已取消），不是停用计划任务——两件事分开。会话线程在回合结束时按出口记录结算
+                return "已请求停止自动化回合 "+firstLine(job.description)+"；这次运行记为「已取消」，计划任务本身保持原样（要停用它请到「自动化」里暂停）";
             }
             if(kind.startsWith(AgentLoop.BROWSER_JOB_KIND_PREFIX)){
                 java.util.function.Predicate<String> cancel=agentLoop.browserDownloadCanceller;

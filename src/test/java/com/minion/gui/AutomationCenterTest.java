@@ -136,4 +136,55 @@ public class AutomationCenterTest {
             assertSame("装载过的对话：用它循环里那扇", loaded.loop.confirmGate(), AutomationCenter.gateFor(second, loaded));
         } finally { second.shutdown(); }
     }
+
+    // ---------- WP14：详情里的下一次触发 / 当前运行 / 最近运行 ----------
+
+    @Test public void theNextFireLineReadsTheScheduledMomentAndSaysWhenThereIsNone() {
+        LocalJobs.Job job = new LocalJobs.Job();job.enabled = true;
+        assertTrue(AutomationCenter.nextFire(job), AutomationCenter.nextFire(job).contains("尚未排定"));
+        long at = java.time.ZonedDateTime.of(2026, 12, 15, 9, 0, 0, 0, java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+        job.nextFireAt = at;
+        assertEquals("2026-12-15 09:00:00", AutomationCenter.nextFire(job));
+        job.nextFireAt = -1;
+        assertTrue(AutomationCenter.nextFire(job), AutomationCenter.nextFire(job).contains("等不到下一次"));
+        job.enabled = false;
+        assertTrue(AutomationCenter.nextFire(job), AutomationCenter.nextFire(job).contains("已停用"));
+        job.kind = "file";
+        assertTrue(AutomationCenter.nextFire(job), AutomationCenter.nextFire(job).contains("目录文件变化"));
+    }
+
+    @Test public void theCurrentRunLineNamesTheAttemptAndWhyItIsWaiting() {
+        LocalJobs.Job job = new LocalJobs.Job();
+        assertEquals("没有在跑的运行", AutomationCenter.currentRun(job));
+        com.minion.core.agent.AutomationRun waiting = new com.minion.core.agent.AutomationRun();
+        waiting.runId = "r1";waiting.trigger = com.minion.core.agent.AutomationRun.SCHEDULE;waiting.attempt = 2;
+        waiting.dispatchState = com.minion.core.agent.AutomationRun.RETRY_WAIT;
+        waiting.failureKind = com.minion.core.agent.AutomationRun.TRANSIENT_DISPATCH;waiting.errorSummary = "没有可加载的宿主";
+        job.runs = new ArrayList<>(Collections.singletonList(waiting));job.activeRunId = "r1";job.status = "retry_wait";job.enabled = true;
+        assertEquals("定时 · 第 2 次 · 等待重试（没能派发）：没有可加载的宿主", AutomationCenter.currentRun(job));
+        assertEquals("等待重试", AutomationCenter.status(job));
+        job.enabled = false;
+        assertEquals("等待重试（后续已暂停）", AutomationCenter.status(job));
+        job.activeRunId = "already-finished";                   // 标记指着的那条运行已经不在记录里：照实说没有在跑的
+        assertEquals("没有在跑的运行", AutomationCenter.currentRun(job));
+    }
+
+    @Test public void recentRunsAreListedNewestFirstWithOutcomeCategorySummaryAndReferenceOnly() {
+        long first = java.time.ZonedDateTime.of(2026, 12, 14, 9, 0, 0, 0, java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+        LocalJobs.Job job = new LocalJobs.Job();job.runs = new ArrayList<>();
+        com.minion.core.agent.AutomationRun done = new com.minion.core.agent.AutomationRun();
+        done.runId = "done";done.trigger = com.minion.core.agent.AutomationRun.SCHEDULE;done.attempt = 1;
+        done.dispatchState = com.minion.core.agent.AutomationRun.COMPLETED;done.finishedAt = first;done.resultRef = "completed/reviewer_completed";
+        com.minion.core.agent.AutomationRun failed = new com.minion.core.agent.AutomationRun();
+        failed.runId = "failed";failed.trigger = com.minion.core.agent.AutomationRun.MANUAL;failed.attempt = 5;
+        failed.dispatchState = com.minion.core.agent.AutomationRun.FAILED;failed.failureKind = com.minion.core.agent.AutomationRun.TRANSIENT_DISPATCH;
+        failed.finishedAt = first + 60_000L;failed.errorSummary = "连续 5 次没能派发：会话一时加载不出来";
+        job.runs.add(done);job.runs.add(failed);                                    // 账本里新的在后
+        String[] lines = AutomationCenter.historyText(job, 5).split("\n");
+        assertEquals(2, lines.length);
+        assertEquals("  2026-12-14 09:01:00  手动 · 第 5 次 · 失败（没能派发）：连续 5 次没能派发：会话一时加载不出来", lines[0]);
+        assertEquals("  2026-12-14 09:00:00  定时 · 完成  [completed/reviewer_completed]", lines[1]);   // 第一次尝试不特别标
+        assertEquals("只列这么多条", 1, AutomationCenter.historyText(job, 1).split("\n").length);
+        assertEquals("还没有记录", "", AutomationCenter.historyText(new LocalJobs.Job(), 5));
+    }
 }

@@ -2,6 +2,7 @@ package com.minion.core.tools;
 
 import com.google.gson.JsonObject;
 import com.minion.core.agent.AutomationGrants;
+import com.minion.core.agent.AutomationText;
 import com.minion.core.agent.CronExpr;
 import com.minion.core.agent.LocalJobs;
 
@@ -15,12 +16,29 @@ import java.util.List;
  * 定时器由宿主 jobClock 驱动（V68 既有 tick 通道），本工具只做登记面。
  * W14：add 可以给标准 5 字段 Cron 时间表（{@code cron}，分 时 日 月 周）；只读数据库查询、内网站点检索、
  * 写交付目录这类扩展授权模型给不了——只能由用户在「自动化」窗口里逐项授予、在确认卡上点过“允许”。
+ * WP14：多了 status / history（看状态、下一次触发、最近几次的结局和原因分类）和 cancel（高风险：停当前这一次运行，
+ * 要用户确认；只停这一次运行，不停用计划任务）。runNow 不给模型：立即运行只能由用户在「自动化」窗口里点——
+ * 要不要允许模型触发已启用的任务得单独评审。cancel 要动调度器：这个运行面没装配调度器时明确回 scheduler_unavailable，不假成功。
  */
 public final class CronTool implements Tool {
 
-    private final LocalJobs jobs;
+    /** WP14：停掉一项任务当前的那一次运行（要经调度器：它会去停正在跑的那一轮）。宿主装配了调度器才接得上 */
+    public interface Control {
+        /** @return 被取消的那条运行；这项任务没有在跑的运行时为 null */
+        com.minion.core.agent.AutomationRun cancel(String jobId, String reason) throws Exception;
+    }
 
-    public CronTool(LocalJobs jobs) { this.jobs = jobs; }
+    /** 未装配调度器的运行面上，要动调度器的动作一律带这个码回来（不假成功） */
+    public static final String SCHEDULER_UNAVAILABLE = "scheduler_unavailable";
+    static final String RUN_NOW_USER_ONLY = "run_now_user_only";
+
+    private final LocalJobs jobs;
+    private final Control control;
+
+    public CronTool(LocalJobs jobs) { this(jobs, null); }
+
+    /** @param control 这个运行面的调度器入口；null = 没装配调度器（一次性的运行面）——cancel 会明确回 scheduler_unavailable */
+    public CronTool(LocalJobs jobs, Control control) { this.jobs = jobs;this.control = control; }
 
     /** 同包测试/宿主访问底层账本（唯一真源） */
     LocalJobs jobs() { return jobs; }
@@ -28,9 +46,10 @@ public final class CronTool implements Tool {
     @Override public String name() { return "Cron"; }
 
     @Override public String description() {
-        return "定时任务登记：add（prompt + intervalMinutes 每隔 N 分钟，或 cron 标准 5 字段时间表「分 时 日 月 周」，如 0 9 * * 1-5）/list/remove。"
-                + "由本地调度器触发，回合内只能用只读工具；登记后默认停用，要用户在「自动化」窗口启用。"
-                + "只读数据库查询、内网站点检索、写交付目录等扩展能力模型不能自行登记，只能由用户在该窗口里授予";
+        return "定时任务登记：add（prompt + intervalMinutes 每隔 N 分钟，或 cron 标准 5 字段时间表「分 时 日 月 周」，如 0 9 * * 1-5）"
+                + "/list/status/history/remove/cancel。由本地调度器触发，回合内只能用只读工具；登记后默认停用，要用户在「自动化」窗口启用。"
+                + "status / history 看一项任务的状态、下一次触发和最近几次的结局；cancel 停当前这一次运行（要用户确认，不停用任务本身）。"
+                + "没有 runNow：立即运行只能由用户操作。只读数据库查询、内网站点检索、写交付目录等扩展能力模型不能自行登记，只能由用户在该窗口里授予";
     }
 
     @Override public JsonObject schema() {
@@ -40,7 +59,7 @@ public final class CronTool implements Tool {
 
     @Override public boolean isHighRisk(JsonObject args) {
         String action = text(args, "action").toLowerCase(java.util.Locale.ROOT);
-        return "add".equals(action) || "remove".equals(action);
+        return "add".equals(action) || "remove".equals(action) || "cancel".equals(action);
     }
 
     @Override public ToolResult execute(JsonObject args) throws Exception {
@@ -48,7 +67,12 @@ public final class CronTool implements Tool {
         if ("add".equals(action)) return add(args);
         if ("list".equals(action)) return list();
         if ("remove".equals(action)) return remove(text(args, "id"));
-        return ToolResult.errorWithoutSideEffects("action 只支持 add/list/remove: " + action);
+        if ("status".equals(action)) return status(text(args, "id"));
+        if ("history".equals(action)) return history(text(args, "id"));
+        if ("cancel".equals(action)) return cancel(text(args, "id"));
+        if ("runnow".equals(action))
+            return ToolResult.errorWithoutSideEffects(RUN_NOW_USER_ONLY + ": 立即运行只能由用户在「自动化」窗口里操作，模型不能自己触发已启用的任务");
+        return ToolResult.errorWithoutSideEffects("action 只支持 add/list/status/history/remove/cancel: " + action);
     }
 
     private ToolResult add(JsonObject args) throws Exception {
@@ -135,6 +159,47 @@ public final class CronTool implements Tool {
             return ToolResult.errorWithoutSideEffects("删除失败: " + denied.getMessage());
         }
         return ToolResult.success("已删除定时任务 " + id);
+    }
+
+    /** WP14：一项任务的现状——状态、下一次触发、当前运行；说法和「自动化」窗口是同一份（{@link AutomationText}） */
+    private ToolResult status(String id) {
+        LocalJobs.Job job = find(id);
+        if (job == null) return ToolResult.errorWithoutSideEffects("未找到定时任务: " + id);
+        StringBuilder out = new StringBuilder(job.id).append(" 「").append(job.title).append("」 ").append(schedule(job))
+                .append("\n状态：").append(AutomationText.status(job))
+                .append("\n下一次触发：").append(AutomationText.nextFire(job))
+                .append("\n当前运行：").append(AutomationText.currentRun(job));
+        if (AutomationText.runCount(job) > 0) out.append("\n最近运行记录 ").append(AutomationText.runCount(job)).append(" 条（action=history 查看）");
+        return ToolResult.success(out.toString());
+    }
+
+    /** WP14：最近若干次运行，新的在前——状态、原因分类、一句摘要和结果引用；没有正文 */
+    private ToolResult history(String id) {
+        LocalJobs.Job job = find(id);
+        if (job == null) return ToolResult.errorWithoutSideEffects("未找到定时任务: " + id);
+        String text = AutomationText.history(job, 20);
+        return ToolResult.success(text.isEmpty() ? "「" + job.title + "」还没有运行记录" : text);
+    }
+
+    /** WP14：停当前这一次运行（高风险，用户确认过才到得了这里）。没装配调度器的运行面明确说做不到 */
+    private ToolResult cancel(String id) {
+        LocalJobs.Job job = find(id);
+        if (job == null) return ToolResult.errorWithoutSideEffects("缺少 id 或未找到定时任务: " + id);
+        if (control == null)
+            return ToolResult.errorWithoutSideEffects(SCHEDULER_UNAVAILABLE + ": 这个运行面没有装配自动化调度器，停不了正在跑的运行；请到「自动化」窗口里操作");
+        try {
+            com.minion.core.agent.AutomationRun cancelled = control.cancel(job.id, "模型经 Cron 工具请求停止（用户已确认）");
+            if (cancelled == null) return ToolResult.success("这项任务当前没有在跑的运行");
+            return ToolResult.success("已停止「" + job.title + "」当前这一次运行（" + cancelled.label() + "）；计划任务本身没有停用，下一次到点照常");
+        } catch (Exception unavailable) {
+            return ToolResult.errorWithoutSideEffects("没能停止: " + unavailable.getMessage());
+        }
+    }
+
+    private LocalJobs.Job find(String id) {
+        if (id == null || id.trim().isEmpty()) return null;
+        for (LocalJobs.Job job : jobs.snapshot()) if (job.id.equals(id.trim())) return job;
+        return null;
     }
 
     /** 文本参数：不是字符串 / 数字这类标量的一律当没填（数组、对象不在这里抛异常） */

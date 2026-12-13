@@ -580,13 +580,73 @@ final class RuntimeConfigurer {
         com.minion.core.agent.LocalJobs prior=manager.localJobs.putIfAbsent(h,fresh);manager.localJobErrors.remove(h.id);return prior==null?fresh:prior;
     }
 
+    /** 每 10 秒一次的兜底（WP14）：每个有账本的会话让它的调度器看一眼——Cron、文件监听、宿主是不是空下来了，顺带给进行中的运行记心跳。
+     *  到点、立即运行、一次运行结束都走条件唤醒（{@code requestTick}），不靠这里 */
     void tickJobs(){
         for(SessionManager.WorkspaceCtx ctx:manager.ctxByName.values())for(SessionHandle h:new ArrayList<SessionHandle>(ctx.sessions)){
             if(h.deleted)continue;
-            if(!manager.localJobs.containsKey(h)&&!Files.isRegularFile(Paths.get(ctx.workspace.workDir(),".minion","reliability",h.id,"jobs.json")))continue;
-            try{com.minion.core.agent.LocalJobs.Job due=jobs(h).tick(System.currentTimeMillis(),h.running,false,com.minion.core.agent.ModelProbe.fingerprint(manager.modelForSession(h)));
-                if(due!=null)sendScheduled(h,due);
-            }catch(Exception e){reportJobError(h,e);}
+            if(!manager.automationSchedulers.containsKey(h)&&!Files.isRegularFile(Paths.get(ctx.workspace.workDir(),".minion","reliability",h.id,"jobs.json")))continue;
+            try{scheduler(h).poll();}catch(Exception e){reportJobError(h,e);}
+        }
+    }
+
+    /** WP14：这个会话的自动化调度器。第一次用到时装配：账本 + 账本目录里的调度锁 + 到点唤醒，宿主适配是 {@link ScheduledTurnHost} */
+    com.minion.core.agent.AutomationScheduler scheduler(SessionHandle h)throws java.io.IOException {
+        synchronized(manager.automationSchedulers){                     // 两处同时装配会让账本挂上后一个的锁，只留一个
+            com.minion.core.agent.AutomationScheduler existing=manager.automationSchedulers.get(h);if(existing!=null)return existing;
+            com.minion.core.agent.LocalJobs ledger=jobs(h);
+            Config config=manager.config;                                 // WP14：退避、宽限、历史上限都从配置来（数值，出厂值见 config.properties）
+            ledger.tune(java.util.concurrent.TimeUnit.SECONDS.toMillis(config.automationMisfireGraceSeconds()),
+                    java.util.concurrent.TimeUnit.SECONDS.toMillis(config.automationRetryBaseSeconds()),
+                    java.util.concurrent.TimeUnit.SECONDS.toMillis(config.automationRetryMaxSeconds()),
+                    (int)config.automationRetryMaxAttempts(),(int)config.automationHistoryPerJob());
+            com.minion.core.agent.AutomationScheduler fresh=new com.minion.core.agent.AutomationScheduler(
+                    ledger,System::currentTimeMillis,manager.jobWorker(),com.minion.core.agent.AutomationScheduler.timerAlarm());
+            fresh.start(automationHost(h));
+            manager.automationSchedulers.put(h,fresh);
+            return fresh;
+        }
+    }
+
+    /** WP14：这个会话的宿主适配（把运行交给会话队列、认出正在跑的那一轮）。装配调度器时用；测试里配假钟也是它 */
+    com.minion.core.agent.AutomationScheduler.Dispatcher automationHost(SessionHandle h){return new ScheduledTurnHost(h);}
+
+    /** WP14：这个会话上正在执行的那条自动化运行（runId）；「停止当前运行」靠它认出正在跑的就是不是这一条 */
+    final java.util.Map<SessionHandle,String> runningAutomationRuns=new java.util.concurrent.ConcurrentHashMap<SessionHandle,String>();
+
+    /** WP14：会话线程轮到这条自动化运行了，先向调度器回报「开始」。返回 false = 它已经不再是等着执行的那一条（排队时被用户取消了）：不许执行 */
+    boolean scheduledTurnStarting(SessionHandle h,com.minion.core.agent.LocalJobs.Job job){
+        com.minion.core.agent.AutomationScheduler scheduler=manager.automationSchedulers.get(h);
+        if(scheduler==null||job==null||job.activeRunId==null)return true;      // 没有调度器的旧入口：照旧直接跑
+        boolean allowed=false;
+        try{allowed=scheduler.hostStarted(job.activeRunId);}catch(IOException e){reportJobError(h,e);}
+        if(allowed)runningAutomationRuns.put(h,job.activeRunId);              // 没能记下「开始」就不跑：账本上不能有一条其实没在跑的 running
+        return allowed;
+    }
+
+    void scheduledTurnOver(SessionHandle h){runningAutomationRuns.remove(h);}
+
+    /** WP14：调度器的宿主适配——把认领到的运行交给这个会话自己的串行队列（和用户的消息同一个队列，不抢占用户正在跑的任务） */
+    final class ScheduledTurnHost implements com.minion.core.agent.AutomationScheduler.Dispatcher {
+        private final SessionHandle h;
+        ScheduledTurnHost(SessionHandle h){this.h=h;}
+        @Override public boolean hostIdle(){return !h.running&&!h.deleted;}
+        @Override public String fingerprint(){return com.minion.core.agent.ModelProbe.fingerprint(manager.modelForSession(h));}
+        @Override public com.minion.core.agent.AutomationScheduler.Rejection dispatch(com.minion.core.agent.LocalJobs.Job job,com.minion.core.agent.AutomationRun run){
+            if(h.deleted)return com.minion.core.agent.AutomationScheduler.Rejection.permanently("绑定对话已删除");
+            try{
+                if(!manager.ensureLoaded(h))return com.minion.core.agent.AutomationScheduler.Rejection.transiently("会话一时加载不出来，没有可用的宿主");
+                if(!manager.sessionDispatcher.sendScheduled(h,scheduledPrompt(job),job))
+                    return com.minion.core.agent.AutomationScheduler.Rejection.transiently("会话的串行队列暂时接不了");
+                return null;       // 已经排进会话队列；接受 / 开始 / 结束由会话线程逐个回报
+            }catch(RuntimeException trouble){
+                return com.minion.core.agent.AutomationScheduler.Rejection.transiently("排进会话队列之前出错："
+                        +com.minion.core.agent.AutomationScheduler.brief(trouble));
+            }
+        }
+        @Override public void stop(String runId){
+            // 还排在队列里的不用撤：轮到它时发现已经被取消，自己就不跑。正在跑的就是这一轮：走会话原有的停止入口
+            if(runId.equals(runningAutomationRuns.get(h)))manager.sessionDispatcher.stop(h);
         }
     }
 
@@ -600,17 +660,31 @@ final class RuntimeConfigurer {
         return note.append("。授权只对本回合有效。").toString();
     }
 
+    /** 兼容入口：没有调度器的旧路径按这一轮成没成功结算 */
     void finishScheduled(SessionHandle h,com.minion.core.agent.LocalJobs.Job job,boolean success){
         if(job==null||h.deleted)return;
         com.minion.core.agent.LocalJobs ledger=manager.localJobs.get(h);
         if(ledger!=null)try{ledger.finish(job.id,success);}catch(IOException e){reportJobError(h,e);}
     }
 
-    void sendScheduled(final SessionHandle h,final com.minion.core.agent.LocalJobs.Job job){
-        try {
-            if(!manager.ensureLoaded(h)){finishScheduled(h,job,false);return;}
-            manager.sessionDispatcher.send(h,scheduledPrompt(job),null,true,job);
-        } catch(RuntimeException e){finishScheduled(h,job,false);reportJobError(h,e);}
+    /**
+     * WP14：一条自动化回合在会话线程上结束了，按这一轮的出口记录显式结算（不再等下一拍去猜「成没成功」）。
+     * 用户停掉的记取消——不算成功、不自动重试，定义本身不暂停；没完成的记执行失败，定义暂停等人工核对。
+     * 回执是幂等的：已经结算过（包括排队时就被取消）的不会再写。
+     */
+    void settleScheduled(SessionHandle h,com.minion.core.agent.LocalJobs.Job job,boolean turnSucceeded,boolean interrupted){
+        if(job==null||h.deleted)return;
+        com.minion.core.agent.AutomationScheduler scheduler=manager.automationSchedulers.get(h);
+        if(scheduler==null||job.activeRunId==null){finishScheduled(h,job,turnSucceeded);return;}
+        com.minion.core.agent.TerminalDecision decision=h.loop==null?null:h.loop.terminalDecision();
+        String ref=decision==null||decision.terminalState==null?null:decision.terminalState+"/"+decision.reasonCode;
+        try{
+            if(interrupted)scheduler.hostFinished(job.activeRunId,com.minion.core.agent.AutomationRun.CANCELLED,
+                    com.minion.core.agent.AutomationRun.USER_CANCELLED,"用户停止了这一轮",null);
+            else if(turnSucceeded)scheduler.hostCompleted(job.activeRunId,ref);
+            else scheduler.hostFailed(job.activeRunId,"这一轮没有完成"
+                    +(decision==null||decision.reasonCode==null?"":"（"+decision.reasonCode+"）"),ref);
+        }catch(IOException e){reportJobError(h,e);}
     }
 
     void reportJobError(SessionHandle h,Exception e){

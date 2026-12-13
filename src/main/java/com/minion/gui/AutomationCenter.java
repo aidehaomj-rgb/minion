@@ -1,6 +1,7 @@
 package com.minion.gui;
 
 import com.minion.core.agent.AutomationGrants;
+import com.minion.core.agent.AutomationRun;
 import com.minion.core.agent.CronExpr;
 import com.minion.core.agent.LocalJobs;
 import com.minion.core.agent.ModelProbe;
@@ -37,7 +38,8 @@ public final class AutomationCenter {
     private final TextArea details=new TextArea();
     private final Label notice=new Label();
     private final Button add=new Button("新建自动化"),edit=new Button("编辑"),
-            toggle=new Button("启用"),remove=new Button("删除");
+            toggle=new Button("启用"),remove=new Button("删除"),
+            runNow=new Button("立即运行"),stopRun=new Button("停止当前运行"),results=new Button("查看结果");
     private final Timeline clock;
     private LocalJobs ledger;
     private String rendered;
@@ -79,7 +81,7 @@ public final class AutomationCenter {
         SplitPane content=new SplitPane(list,details);content.setDividerPositions(.38);
         VBox.setVgrow(content,Priority.ALWAYS);
         notice.getStyleClass().add("automation-muted");notice.setWrapText(true);
-        HBox actions=new HBox(8,add,edit,toggle,remove);
+        HBox actions=new HBox(8,add,edit,toggle,remove,new Separator(javafx.geometry.Orientation.VERTICAL),runNow,stopRun,results);
         add.getStyleClass().add("automation-primary");
         VBox pane=new VBox(12,heading,intro,scope,content,actions,notice);pane.getStyleClass().addAll("automation-center","minion-workbench");
         Theme.apply(pane, Theme.activeId());
@@ -91,6 +93,7 @@ public final class AutomationCenter {
         refresh.setOnAction(e->loadProjects(sessions.getValue()));
         add.setOnAction(e->editor(null));edit.setOnAction(e->editor(selected()));
         toggle.setOnAction(e->toggle());remove.setOnAction(e->remove());
+        runNow.setOnAction(e->runNow());stopRun.setOnAction(e->stopRun());results.setOnAction(e->showResults());
         clock=new Timeline(new KeyFrame(Duration.seconds(4),e->refreshRows()));
         clock.setCycleCount(Timeline.INDEFINITE);
         stage.setOnHidden(e->clock.stop());
@@ -143,15 +146,60 @@ public final class AutomationCenter {
     private LocalJobs.Job selected(){return list.getSelectionModel().getSelectedItem();}
     private void showDetails(){
         LocalJobs.Job j=selected();
-        boolean active=j!=null&&"dispatched".equals(j.status);
+        // WP14：「在跑」包括等重试——那也是一条还没结束的运行，这时不能编辑、删除或再点立即运行
+        boolean active=j!=null&&("dispatched".equals(j.status)||"retry_wait".equals(j.status));
         add.setDisable(ledger==null||grantPending);edit.setDisable(j==null||active);   // 确认卡没点之前不再开第二张编辑框
         remove.setDisable(j==null||active);toggle.setDisable(j==null||active&&!j.enabled);
         toggle.setText(j!=null&&j.enabled?"暂停":"启用");
+        runNow.setDisable(j==null||active||!j.enabled||grantPending);
+        stopRun.setDisable(j==null||!active);
+        results.setDisable(j==null||runCount(j)==0);
         details.setText(j==null?"":title(j)+"\n"+schedule(j)+"\n状态："+status(j)
-                +"\n最近触发："+(j.lastRun<=0?"尚未触发":new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date(j.lastRun)))
+                +"\n最近触发："+(j.lastRun<=0?"尚未触发":stamp(j.lastRun))
+                +"\n下一次触发："+nextFire(j)
+                +"\n当前运行："+currentRun(j)
+                +"\n最近运行："+(runCount(j)==0?"还没有":historyText(j,5))
                 +"\n工具："+String.join("、",j.allowedTools)+"\n扩展授权："+AutomationGrants.describe(j.grants)
-                +(AutomationGrants.has(j.grants,AutomationGrants.DELIVER)?"（交付目录："+j.deliverDir+"）":"")
+                +(AutomationGrants.has(j.grants,AutomationGrants.DELIVER)?("（交付目录："+j.deliverDir+"）"):"")
                 +"\n\n"+j.prompt);
+    }
+    // WP14：状态 / 下一次触发 / 当前运行 / 最近运行的说法和 Cron 工具共用一份（AutomationText）——所有运行面同一套口径
+    static String nextFire(LocalJobs.Job j){return com.minion.core.agent.AutomationText.nextFire(j);}
+    static String currentRun(LocalJobs.Job j){return com.minion.core.agent.AutomationText.currentRun(j);}
+    static String historyText(LocalJobs.Job j,int limit){return com.minion.core.agent.AutomationText.history(j,limit);}
+    private static int runCount(LocalJobs.Job j){return com.minion.core.agent.AutomationText.runCount(j);}
+    private static String stamp(long at){return com.minion.core.agent.AutomationText.stamp(at);}
+    /** WP14：用户点「立即运行」。认领一次手动运行并马上唤醒调度器——排在对话当前任务之后，不改定时的那一次；不假成功 */
+    private void runNow(){
+        SessionHandle h=sessions.getValue();LocalJobs.Job j=selected();
+        if(h==null||j==null)return;
+        try{
+            com.minion.core.agent.AutomationRun run=manager.automationScheduler(h).runNow(j.id);
+            notice.setText("已把「"+title(j)+"」交给对话队列（"+AutomationRun.triggerLabel(run.trigger)+"运行），排在当前任务之后；结局见「查看结果」。");
+        }catch(Exception e){notice.setText("没能立即运行："+(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage()));}
+        refreshRows();
+    }
+    /** WP14：用户点「停止当前运行」。只停这一次运行；计划任务本身不动（要停用它点「暂停」） */
+    private void stopRun(){
+        SessionHandle h=sessions.getValue();LocalJobs.Job j=selected();
+        if(h==null||j==null)return;
+        try{
+            com.minion.core.agent.AutomationRun cancelled=manager.automationScheduler(h).cancel(j.id,"用户在自动化窗口停止");
+            notice.setText(cancelled==null?"这项任务当前没有在跑的运行。"
+                    :"已停止这一次运行；计划任务本身没有变，下一次到点照常。要停用它请点「暂停」。");
+        }catch(Exception e){notice.setText("没能停止："+(e.getMessage()==null?e.getClass().getSimpleName():e.getMessage()));}
+        refreshRows();
+    }
+    /** WP14：「查看结果」——这项任务的运行记录（有界，新的在前）。只有状态、时间、分类和摘要，不展示正文 */
+    private void showResults(){
+        LocalJobs.Job j=selected();if(j==null)return;
+        Alert d=new Alert(Alert.AlertType.INFORMATION,"「"+title(j)+"」的运行记录（新的在前；最多保留最近若干条）：\n\n"+historyText(j,Integer.MAX_VALUE),ButtonType.CLOSE);
+        d.setTitle("自动化");d.setHeaderText("运行结果");d.initOwner(stage);d.getDialogPane().setPrefWidth(680);Theme.style(d);
+        d.showAndWait();
+    }
+    /** 定义变了（新建 / 编辑 / 启用 / 暂停 / 删除）：让调度器马上看一眼，不等下一拍兜底轮询 */
+    private void wake(SessionHandle h){
+        try{if(h!=null)manager.automationScheduler(h).requestTick();}catch(Exception notAssembled){ /* 没有调度器的运行面：下一拍兜底轮询会看 */ }
     }
     private void toggle(){
         SessionHandle h=sessions.getValue();LocalJobs.Job j=selected();
@@ -160,14 +208,15 @@ public final class AutomationCenter {
         if(enable&&!confirm("启用「"+title(j)+"」？",enableMessage(j)))return;
         try{
             manager.jobs(h).setEnabled(j.id,enable,ModelProbe.fingerprint(manager.modelForSession(h)));
-            notice.setText(enable?"已启用，等待下一次触发。":"已暂停后续触发；正在执行的轮次不会被强制终止。");
+            notice.setText(enable?"已启用，等待下一次触发。":"已暂停后续触发；正在执行的轮次不会被强制终止（还没派出去的重试一并取消）。");
+            wake(h);
             refreshRows();
         }catch(Exception e){notice.setText("操作失败："+e.getMessage());}
     }
     private void remove(){
         SessionHandle h=sessions.getValue();LocalJobs.Job j=selected();
         if(h==null||j==null||!confirm("删除「"+title(j)+"」？","仅删除这条自动化规则，保留项目及对话历史。"))return;
-        try{manager.jobs(h).deleteJob(j.id);notice.setText("已删除规则。");refreshRows();}
+        try{manager.jobs(h).deleteJob(j.id);notice.setText("已删除规则。");wake(h);refreshRows();}
         catch(Exception e){notice.setText("删除失败："+e.getMessage());}
     }
     private boolean confirm(String title,String message){
@@ -268,7 +317,7 @@ public final class AutomationCenter {
         if(form.grants.isEmpty()||sameGrants){
             try{jobs.saveJob(id,form,fingerprint,sameGrants);notice.setText("已保存为停用。检查无误后可单独启用。");}
             catch(Exception ex){notice.setText("保存失败："+ex.getMessage());}
-            refreshRows();return;
+            wake(owner);refreshRows();return;
         }
         requestGrants(owner,jobs,id,form,fingerprint);
     }
@@ -307,7 +356,7 @@ public final class AutomationCenter {
             catch(Exception ex){notice.setText("保存失败："+ex.getMessage());}
         }else notice.setText(why==null?"扩展授权没有确认，任务未保存。可以去掉扩展授权后再保存。"
                 :"扩展授权没有确认（"+why+"），任务未保存。可以去掉扩展授权后再保存。");
-        refreshRows();
+        wake(owner);refreshRows();
     }
     private static String title(LocalJobs.Job j){
         if(j.title!=null&&!j.title.trim().isEmpty())return j.title;
@@ -338,10 +387,5 @@ public final class AutomationCenter {
         return text+"\n\n扩展授权（无人值守运行时这几类调用不再逐次确认）："+AutomationGrants.describe(j.grants)
                 +(AutomationGrants.has(j.grants,AutomationGrants.DELIVER)?"；交付目录："+j.deliverDir:"");
     }
-    private static String status(LocalJobs.Job j){
-        if("dispatched".equals(j.status))return j.enabled?"运行中":"运行中（后续已暂停）";
-        if(j.status!=null&&j.status.startsWith("paused:"))return "已暂停 · "+j.status.substring(7).trim();
-        if(!j.enabled)return "停用";
-        return "completed".equals(j.status)?"上次完成":"等待触发";
-    }
+    static String status(LocalJobs.Job j){return com.minion.core.agent.AutomationText.status(j);}
 }

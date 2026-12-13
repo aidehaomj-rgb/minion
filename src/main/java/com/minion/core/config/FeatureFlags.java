@@ -143,6 +143,12 @@ public final class FeatureFlags {
             {"agent.noProgressReminder", "off", "能力补齐-WP13", "新会话", false},
             {"agent.noProgressReminder.firstMinutes", "15", "能力补齐-WP13", "新会话", false},
             {"agent.noProgressReminder.maxMinutes", "240", "能力补齐-WP13", "新会话", false},
+            // ===== 2026-12-14 能力补齐 WP14：自动化调度参数（都是数值，不是开关；不打开任何新默认行为） =====
+            {"automation.misfireGraceSeconds", "300", "能力补齐-WP14", "新会话", false},
+            {"automation.retry.baseSeconds", "30", "能力补齐-WP14", "新会话", false},
+            {"automation.retry.maxSeconds", "900", "能力补齐-WP14", "新会话", false},
+            {"automation.retry.maxAttempts", "5", "能力补齐-WP14", "新会话", false},
+            {"automation.historyPerJob", "20", "能力补齐-WP14", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

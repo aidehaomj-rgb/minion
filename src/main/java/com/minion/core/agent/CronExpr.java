@@ -56,6 +56,11 @@ public final class CronExpr {
         return parse(text).nextAfter(after, ZoneId.systemDefault());
     }
 
+    /** after 之后（不含）的第一次触发时刻，按给定时区（WP14：任务上写的时区）；永远等不到返回 -1 */
+    public static long nextAfter(String text, long after, ZoneId zone) {
+        return parse(text).nextAfter(after, zone);
+    }
+
     /** after 之后（不含）的第一次触发时刻，按给定时区；永远等不到返回 -1 */
     public long nextAfter(long after, ZoneId zone) {
         ZonedDateTime t = Instant.ofEpochMilli(after).atZone(zone).truncatedTo(ChronoUnit.MINUTES).plusMinutes(1);

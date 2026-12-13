@@ -191,6 +191,8 @@ public class SessionManager {
     final java.util.Map<String, com.minion.core.tools.dev.ProcessTool> processBySession =
             new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.tools.dev.ProcessTool>();
     final java.util.Map<SessionHandle,com.minion.core.agent.LocalJobs> localJobs=new java.util.concurrent.ConcurrentHashMap<SessionHandle,com.minion.core.agent.LocalJobs>();
+    /** WP14：每个会话的自动化调度器（账本 + 账本目录里的调度锁 + 唤醒），和 {@link #localJobs} 一样按会话句柄缓存 */
+    final java.util.Map<SessionHandle,com.minion.core.agent.AutomationScheduler> automationSchedulers=new java.util.concurrent.ConcurrentHashMap<SessionHandle,com.minion.core.agent.AutomationScheduler>();
     final java.util.Map<String,com.minion.core.agent.LocalJobs> ledgersBySession=new java.util.concurrent.ConcurrentHashMap<String,com.minion.core.agent.LocalJobs>();
     final java.util.Map<String,String> localJobErrors=new java.util.concurrent.ConcurrentHashMap<String,String>();
     private final java.util.concurrent.ScheduledExecutorService jobClock=java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"minion-local-jobs");t.setDaemon(true);return t;});
@@ -419,6 +421,16 @@ public class SessionManager {
         return true;
     }
     public com.minion.core.agent.LocalJobs jobs(SessionHandle h)throws java.io.IOException { return runtimeConfigurer.jobs(h); }
+    /** WP14：这个会话的自动化调度器（装配见 {@code RuntimeConfigurer#scheduler}）。没装配过的运行面拿到的是异常，不假成功 */
+    public com.minion.core.agent.AutomationScheduler automationScheduler(SessionHandle h)throws java.io.IOException { return runtimeConfigurer.scheduler(h); }
+    /** WP14：这个会话已经装配好的自动化调度器；还没装配（没有可调度的任务、或者是一次性的运行面）时为 null。
+     *  调用方据此明确回 scheduler_unavailable，不假成功——要调度就显式调上面那个 {@link #automationScheduler} */
+    com.minion.core.agent.AutomationScheduler assembledAutomationScheduler(String sessionId){
+        for(SessionHandle h:automationSchedulers.keySet())if(h.id.equals(sessionId))return automationSchedulers.get(h);
+        return null;
+    }
+    /** WP14：自动化调度器的每一拍跑在这个单线程定时器上（和每 10 秒的兜底轮询是同一个线程，不会并发改账本） */
+    java.util.concurrent.Executor jobWorker(){return jobClock;}
 
     /** 按会话 ID 共享的同一份计划任务账本。CronTool（Agent 建任务）和上面的调度器（按时触发）必须拿同一个实例：
      *  账本只在构造时读一次文件、之后全在内存里，以前各 new 一个，Agent 建的任务调度器看不见，重启前不会触发，
@@ -1163,6 +1175,9 @@ public class SessionManager {
         navigationClosed=true;
         navigationSerial.incrementAndGet();
         navigationLoader.shutdownNow();
+        // WP14：先关自动化调度器——释放还没交给执行的认领（下次启动不会被当成崩溃残留）、放开账本目录里的调度锁
+        for(com.minion.core.agent.AutomationScheduler scheduler:automationSchedulers.values())try{scheduler.close();}catch(Exception ignored){ }
+        automationSchedulers.clear();
         jobClock.shutdownNow();
         branches.shutdownNow();
         for (com.minion.core.team.TeammateRunner runner : teamRunners.values()) {
