@@ -12,6 +12,7 @@ import com.minion.core.llm.StopReviewResponse;
 import com.minion.core.llm.ToolCall;
 import com.minion.core.llm.Usage;
 import com.minion.core.tools.ToolRegistry;
+import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.confirm.ConfirmUi;
@@ -25,6 +26,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -52,6 +54,11 @@ public class BackgroundChildAgentTest {
         final java.util.ArrayDeque<Object> turns = new java.util.ArrayDeque<Object>();
         final AtomicInteger requests = new AtomicInteger();
         volatile AgentLoop loop;
+        /** 注入模型故障（走失败回调，与真实客户端报错同一条路）：请求序号（本任务内从 1 起）等于 failAtRequest 的那一次报错。0 = 不注入 */
+        volatile int failAtRequest;
+        /** 接下来这么多次请求「响应流在收到完成信号前断开」（连满 4 次回合以 stream_incomplete 停下；子 Agent 不受影响，继续跑）。
+         *  只从请求序号 incompleteFromRequest 起算（2 = 跳过派发那一次）。0 = 不注入 */
+        volatile int incompleteFromRequest = 1, incompleteRequests;
 
         void text(String text) { turns.addLast(text); }
 
@@ -61,7 +68,17 @@ public class BackgroundChildAgentTest {
 
         @Override public void streamChat(List<Message> messages, List<JsonObject> tools,
                                          StreamHandler handler) throws LlmException {
-            requests.incrementAndGet();
+            int request = requests.incrementAndGet();
+            if (failAtRequest > 0 && request == failAtRequest) {
+                handler.onError(new LlmException(LlmException.Type.AUTH, "注入的模型故障", false));
+                return;
+            }
+            if (incompleteRequests > 0 && request >= incompleteFromRequest) {
+                incompleteRequests--;
+                handler.onContent("只收到半截");
+                handler.onFinish("incomplete", new Usage(), null);
+                return;
+            }
             // 最后一幕一直重复（不轮转：轮转会把开头的派发再演一遍）
             Object turn = turns.peekFirst();
             if (turn == null) throw new LlmException(LlmException.Type.OTHER, "主模型脚本为空", false);
@@ -99,6 +116,8 @@ public class BackgroundChildAgentTest {
         /** 非 null：请求先在此会合（验证并发）；超时放行，串行执行时不会卡死 */
         volatile CyclicBarrier rendezvous;
         volatile CountDownLatch blockUntil;
+        /** 按子 Agent 记的闸门（派发时由脚本回调登记）：几个子 Agent 各堵在各的闸门上，才能定出「一个先返回、另一个还在跑」 */
+        final java.util.concurrent.ConcurrentMap<String, CountDownLatch> gates = new java.util.concurrent.ConcurrentHashMap<String, CountDownLatch>();
         volatile boolean aborted;
     }
 
@@ -106,8 +125,12 @@ public class BackgroundChildAgentTest {
     private static final class ChildClient implements LlmClient {
         final ChildProbe probe;
         final FakeLlmClient script;
+        /** 只堵这一个子 Agent 的闸门（可空） */
+        final CountDownLatch ownGate;
 
-        ChildClient(ChildProbe probe, FakeLlmClient script) { this.probe = probe; this.script = script; }
+        ChildClient(ChildProbe probe, FakeLlmClient script, CountDownLatch ownGate) {
+            this.probe = probe; this.script = script; this.ownGate = ownGate;
+        }
 
         @Override public void streamChat(List<Message> messages, List<JsonObject> tools,
                                          StreamHandler handler) throws LlmException {
@@ -120,6 +143,7 @@ public class BackgroundChildAgentTest {
                     handler.onError(new LlmException(LlmException.Type.OTHER, "子任务已被取消", false));
                     return;
                 }
+                if (ownGate != null) ownGate.await();
                 CountDownLatch gate = probe.blockUntil;
                 if (gate != null) gate.await();
                 CyclicBarrier barrier = probe.rendezvous;
@@ -186,13 +210,28 @@ public class BackgroundChildAgentTest {
             loop.setAgentRuntimeFactory((model, id) -> {
                 FakeLlmClient script = new FakeLlmClient();
                 childScript.accept(id, script);
-                return new AgentRuntime(new ChildClient(child, script), "test-model", 60000, 0.8, registry, ws, false);
+                return new AgentRuntime(new ChildClient(child, script, child.gates.get(id)), "test-model", 60000, 0.8, registry, ws, false);
             });
             loop.roundLimit = 16;
         }
 
         /** 给之后派发的每个子 agent 追加回复脚本 */
         void childReplies(BiConsumer<String, FakeLlmClient> replies) { childScript = childScript.andThen(replies); }
+
+        /** 之后派发的子 agent 按派发先后各堵在各人的闸门上 */
+        void childBlocksInDispatchOrder(final CountDownLatch... gates) {
+            final AtomicInteger dispatched = new AtomicInteger();
+            childScript = childScript.andThen((id, script) -> child.gates.put(id, gates[dispatched.getAndIncrement()]));
+        }
+
+        /** 注入模型故障：主 Agent 这一次任务的第 2 个请求（派发之后那一个）直接失败 → 回合以 model_error 停下、子 Agent 被一并取消 */
+        void failSecondRequest() { main.failAtRequest = 2; }
+
+        /** 让主 Agent 派发之后的响应流连着断：回合以 stream_incomplete 停下，已派发的后台子 Agent 不受影响继续跑 */
+        void breakStreamsAfterDispatch(int requests) { main.incompleteFromRequest = 2; main.incompleteRequests = requests; }
+
+        /** 让主 Agent 的每一个请求都断流（包括之后的回合）：每个回合 4 次后停在 stream_incomplete */
+        void breakEveryStream() { main.incompleteFromRequest = 1; main.incompleteRequests = 1000; }
 
         ToolCall call(String name, String arguments) {
             ToolCall call = new ToolCall();
@@ -265,6 +304,12 @@ public class BackgroundChildAgentTest {
             }
         }
 
+        /** 等后台任务全部出表（有界轮询）：子任务状态先结算，任务线程收尾（通知入账、还名额）之后才出表，两件事之间有一小段窗口 */
+        void awaitBackgroundJobsDrained(long timeoutMs) throws InterruptedException {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (loop.runningBackgroundChildren() > 0 && System.currentTimeMillis() < deadline) Thread.sleep(20);
+        }
+
         /** 失败时的现场：子任务状态 + 主对话里的工具结果 */
         String diagnose() {
             StringBuilder out = new StringBuilder("\n子任务:");
@@ -285,6 +330,32 @@ public class BackgroundChildAgentTest {
 
     private Rig newRig() { rig = new Rig(tmp); return rig; }
 
+    private static void awaitingBackgroundChange(Thread thread) throws Exception {
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+        while(System.nanoTime()<deadline){
+            if(thread.getState()==Thread.State.WAITING||thread.getState()==Thread.State.TIMED_WAITING)
+                for(StackTraceElement frame:thread.getStackTrace())
+                    if("awaitBackgroundChange".equals(frame.getMethodName()))return;
+            Thread.sleep(5);
+        }
+        fail("等待线程没有进入后台条件等待: "+thread.getState());
+    }
+
+    /** 挂起的用户补充是否已经被主循环取走（按产品代码同一个监视器读） */
+    private static boolean supplementsDrained(Rig r) {
+        synchronized (r.loop.session.pendingSupplements) { return r.loop.session.pendingSupplements.isEmpty(); }
+    }
+
+    private static java.util.concurrent.FutureTask<Void> backgroundWaiter(Rig r) throws Exception {
+        java.util.concurrent.FutureTask<Void> waiting=new java.util.concurrent.FutureTask<>(()->{
+            r.loop.childOrchestrationFacade.awaitBackgroundChange(20000);return null;
+        });
+        Thread thread=new Thread(waiting,"background-wait-event");
+        thread.start();
+        awaitingBackgroundChange(thread);
+        return waiting;
+    }
+
     /** 后台子 agent 真正执行：子 agent 发出模型请求、结果注入主对话、复核后回合正常完成 */
     @Test public void runInBackgroundActuallyExecutesAndInjectsResult() throws Exception {
         Rig r = newRig();
@@ -304,6 +375,130 @@ public class BackgroundChildAgentTest {
         assertTrue("返回结果应注入主对话", r.hasNotice("子任务结论：共 3 个要点"));
         assertEquals("主 agent 复核后子任务应记为 reviewed", "reviewed", child.status);
         assertTrue("复核后回合应正常完成", r.loop.lastTurnSucceeded());
+    }
+
+    @Test public void backgroundWaitWakesDirectlyWhenTheChildReturns() throws Exception {
+        Rig r=newRig();
+        CountDownLatch release=new CountDownLatch(1);
+        r.child.blockUntil=release;
+        r.childReplies((id,script)->script.addTurn("已返回。"+AgentLoop.TASK_COMPLETE_MARKER));
+        try{
+            r.loop.session().taskState.begin("等待事件",true);
+            String launched=r.loop.runSubAgent(JsonParser.parseString("{\"description\":\"等待事件\",\"mode\":\"explore\",\"run_in_background\":true}").getAsJsonObject());
+            assertTrue(launched,launched.contains("childId="));
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(r.child.requests.get()==0&&System.nanoTime()<deadline)Thread.sleep(10);
+            assertEquals(1,r.child.requests.get());
+            java.util.concurrent.FutureTask<Void> waiting=backgroundWaiter(r);
+            release.countDown();
+            waiting.get(10,TimeUnit.SECONDS);
+            r.awaitChildrenSettled(5000);
+            assertEquals("returned_needs_review",r.children().get(0).status);
+        }finally{release.countDown();}
+    }
+
+    @Test public void userGuidanceWakesTheBackgroundWaitWithoutCancellingTheChild() throws Exception {
+        Rig r=newRig();
+        CountDownLatch release=new CountDownLatch(1);
+        r.child.blockUntil=release;
+        r.childReplies((id,script)->script.addTurn("已返回。"+AgentLoop.TASK_COMPLETE_MARKER));
+        try{
+            r.loop.session().taskState.begin("等待引导",true);
+            r.loop.runSubAgent(JsonParser.parseString("{\"description\":\"等待引导\",\"mode\":\"explore\",\"run_in_background\":true}").getAsJsonObject());
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(r.child.requests.get()==0&&System.nanoTime()<deadline)Thread.sleep(10);
+            assertEquals(1,r.child.requests.get());
+            java.util.concurrent.FutureTask<Void> waiting=backgroundWaiter(r);
+            r.loop.offerSupplement("补充范围说明");
+            waiting.get(10,TimeUnit.SECONDS);
+            assertEquals("running",r.children().get(0).status);
+            assertFalse("引导不应取消子任务",r.child.aborted);
+        }finally{release.countDown();}
+    }
+
+    /** 两个后台子 Agent 同时在跑：一个返回就立即醒，不等另一个（开发说明 §6.6 的门禁场景「一个完成立即继续」），剩下的预算留给调用方 */
+    @Test public void theBackgroundWaitReturnsAsSoonAsOneOfTwoChildrenReturns() throws Exception {
+        Rig r=newRig();
+        CountDownLatch first=new CountDownLatch(1), second=new CountDownLatch(1);
+        r.childBlocksInDispatchOrder(first, second);
+        r.childReplies((id, script)->script.addTurn("已返回。"+AgentLoop.TASK_COMPLETE_MARKER));
+        try {
+            r.loop.session().taskState.begin("等第一个返回", true);
+            for (String description : new String[]{"先返回的子任务", "还在跑的子任务"})
+                assertTrue(r.loop.runSubAgent(JsonParser.parseString("{\"description\":\"" + description
+                        + "\",\"mode\":\"explore\",\"run_in_background\":true}").getAsJsonObject()).contains("childId="));
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(r.child.requests.get()<2&&System.nanoTime()<deadline)Thread.sleep(10);
+            assertEquals("两个子 Agent 都已经开始执行", 2, r.child.requests.get());
+
+            java.util.concurrent.FutureTask<Void> waiting=new java.util.concurrent.FutureTask<>(()->{
+                r.loop.childOrchestrationFacade.waitBackgroundChildren(20000);return null;
+            });
+            Thread thread=new Thread(waiting,"background-wait-first-of-two");
+            thread.start();
+            awaitingBackgroundChange(thread);
+            first.countDown();
+            waiting.get(5,TimeUnit.SECONDS);                      // 第二个还堵着：要等它的话这里会超时
+            assertEquals("另一个还在跑，这次返回没有取消它", 1, r.loop.runningBackgroundChildren());
+            second.countDown();
+            r.awaitChildrenSettled(5000);
+            r.awaitBackgroundJobsDrained(5000);
+        } finally { first.countDown(); second.countDown(); }
+    }
+
+    /** 等待期间用户补充了要求：等待立即返回，剩下的交给主循环在安全点处理——不在剩余预算里干等到超时，也不取消子 Agent */
+    @Test public void aUserSupplementEndsTheBackgroundWaitWithoutWaitingOutTheBudget() throws Exception {
+        Rig r=newRig();
+        CountDownLatch release=new CountDownLatch(1);
+        r.child.blockUntil=release;
+        r.childReplies((id, script)->script.addTurn("已返回。"+AgentLoop.TASK_COMPLETE_MARKER));
+        try {
+            r.loop.session().taskState.begin("等待时来了补充", true);
+            r.loop.runSubAgent(JsonParser.parseString("{\"description\":\"等待时来了补充\",\"mode\":\"explore\",\"run_in_background\":true}").getAsJsonObject());
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(r.child.requests.get()==0&&System.nanoTime()<deadline)Thread.sleep(10);
+            java.util.concurrent.FutureTask<Void> waiting=new java.util.concurrent.FutureTask<>(()->{
+                r.loop.childOrchestrationFacade.waitBackgroundChildren(20000);return null;
+            });
+            Thread thread=new Thread(waiting,"background-wait-supplement");
+            thread.start();
+            awaitingBackgroundChange(thread);
+
+            r.loop.offerSupplement("补充：范围再扩大一点");
+            waiting.get(5,TimeUnit.SECONDS);                      // 预算是 20 秒：等满预算才是这里超时
+            assertEquals("子 Agent 没有被取消，照常在跑", 1, r.loop.runningBackgroundChildren());
+            assertEquals("running", r.children().get(0).status);
+            assertFalse(r.child.aborted);
+        } finally { release.countDown(); }
+    }
+
+    @Test public void childCannotReenterWhileItsPreviousBackgroundRunIsStillFinalizing() throws Exception {
+        Rig r=newRig();
+        CountDownLatch childRelease=new CountDownLatch(1),persistEntered=new CountDownLatch(1),persistRelease=new CountDownLatch(1);
+        r.child.blockUntil=childRelease;
+        r.childReplies((id,script)->script.addTurn("已返回。"+AgentLoop.TASK_COMPLETE_MARKER));
+        try{
+            r.loop.session().taskState.begin("重入保护",true);
+            String launched=r.loop.runSubAgent(JsonParser.parseString("{\"description\":\"收尾竞态\",\"mode\":\"explore\",\"run_in_background\":true}").getAsJsonObject());
+            String childId=r.children().get(0).id;
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(r.child.requests.get()==0&&System.nanoTime()<deadline)Thread.sleep(10);
+            assertEquals(1,r.child.requests.get());
+            r.loop.setSessionStore(new com.minion.core.storage.SessionStore(tmp.getRoot().toPath().resolve("store")){
+                @Override public java.nio.file.Path saveState(Session session)throws java.io.IOException{
+                    persistEntered.countDown();
+                    try{persistRelease.await();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+                    return tmp.getRoot().toPath().resolve("store").resolve(session.id+".json");
+                }
+            });
+            childRelease.countDown();
+            assertTrue("执行已进入最终落盘",persistEntered.await(5,TimeUnit.SECONDS));
+            assertTrue(r.loop.resumeSubAgent(childId,true),r.loop.resumeSubAgent(childId,true).contains("尚未完全退出"));
+            ToolResult continued=r.loop.childOrchestrationFacade.continueChild(JsonParser.parseString(
+                    "{\"action\":\"child_continue\",\"childId\":\""+childId+"\",\"note\":\"新续跑\"}").getAsJsonObject());
+            assertFalse(continued.ok);assertTrue(continued.output,continued.output.contains("尚未完全退出"));
+            assertEquals("旧收尾未退出时不能发起新执行",1,r.child.requests.get());
+        }finally{childRelease.countDown();persistRelease.countDown();}
     }
 
     /** 并行：两个只读后台子 agent 同时在跑（在途并发峰值 =2），都返回并注入主对话 */
@@ -369,9 +564,17 @@ public class BackgroundChildAgentTest {
             while (r.child.requests.get() == 0 && System.currentTimeMillis() < deadline) Thread.sleep(20);
             assertEquals("子任务应已进入模型调用", 1, r.child.requests.get());
             r.loop.offerSupplement("补充：完成后同时给出风险提示");
-            Thread.sleep(300);
-            assertTrue("主循环应继续等待正在运行的子任务", worker.isAlive());
+            // 2026-12-13（WP13 收尾）：这里原来是 Thread.sleep(300) 再断言线程还活着——靠墙钟，机器慢的时候白等、
+            // 快的时候测不到。改成等事件：补充被主循环取走之后，它应当回到「等后台子 Agent」的条件等待上，子任务照常在跑
+            long drainedBy = System.currentTimeMillis() + 5000;
+            while (!supplementsDrained(r) && System.currentTimeMillis() < drainedBy) Thread.sleep(10);
+            assertTrue("补充应被当前回合取走" + r.diagnose(), supplementsDrained(r));
+            awaitingBackgroundChange(worker);
+            assertTrue("主循环应继续等待正在运行的子任务"+r.diagnose()
+                    +" 状态="+r.loop.session.taskState.status+" 暂停="+r.loop.session.taskState.pauseCode
+                    +" 相位="+r.phases, worker.isAlive());
             assertEquals("补充输入不得取消在途子任务", "running", r.children().get(0).status);
+            assertFalse("子任务线程没有被打断", r.child.aborted);
             release.countDown();
             worker.join(10000);
             assertFalse("等待子任务返回后应继续当前回合", worker.isAlive());
@@ -402,11 +605,12 @@ public class BackgroundChildAgentTest {
             java.lang.reflect.Method retire = AgentLoop.class.getDeclaredMethod("retireOutdatedCoordination");
             retire.setAccessible(true);
             retire.invoke(r.loop);
-            Thread.sleep(300);
-            assertFalse("旧修订explore不应被中断", r.child.aborted);
             assertEquals("running", r.children().get(0).status);
             release.countDown();
             r.awaitChildrenSettled(5000);
+            // 2026-12-13（WP13 收尾）：这里原来是「等 300 毫秒再看有没有被中断」。子 Agent 整段时间都卡在闸上，
+            // 期间只要收到中断就会以出错结束、结论到不了「已返回待复核」——放行之后看最终状态，比墙钟更严
+            assertFalse("旧修订explore不应被中断", r.child.aborted);
             assertEquals("只读旧结果必须保留待复核", "returned_needs_review", r.children().get(0).status);
         } finally {
             release.countDown();
@@ -789,5 +993,289 @@ public class BackgroundChildAgentTest {
         assertNotNull("账本记录应已收尾", after);
         assertEquals("主任务停下带走的后台子任务：记“已取消”，不当成失败", RuntimeJobRegistry.Status.CANCELLED, after.status);
         assertTrue(after.detail, after.detail.contains("停止了后台子任务"));
+    }
+
+    // ==================== WP13：子 Agent 返回后、主 Agent 空闲时的续接（agent.resumeOnChildReturn，出厂关） ====================
+
+    /** 充当调度器的提交方：记下每次请求带的执行代际。测试随后在同一个线程上开轮（对应会话的串行队列）。 */
+    private static final class ResumeProbe implements AgentLoop.ParentResumeRequester {
+        final List<Long> generations = Collections.synchronizedList(new ArrayList<Long>());
+        final CountDownLatch requested = new CountDownLatch(1);
+        @Override public void requestParentResume(String sessionId, long generation) {
+            generations.add(generation);
+            requested.countDown();
+        }
+    }
+
+    /** 主回合因断流停下时一共发了几个请求：派发 1 次 + 断流 4 次 */
+    private static final int BROKEN_TURN_REQUESTS = 5;
+
+    /** 派一个后台子 Agent（阻塞着不返回），主回合紧接着因响应流连着断开停在 stream_incomplete——
+     *  既有口径里子 Agent 唯一会留下来继续跑的异常停点（其余异常结束由 settleChildrenAfterFailedTurn 把子 Agent 一并取消）：
+     *  主 Agent 空闲、任务没做完。 */
+    private static ResumeProbe idleAfterBrokenStream(Rig r, String description) {
+        r.loop.resumeOnChildReturn = true;                         // opt-in：出厂是关的
+        ResumeProbe probe = new ResumeProbe();
+        r.loop.setParentResumeRequester(probe);
+        r.child.blockUntil = new CountDownLatch(1);
+        r.childReplies((id, script) -> script.addTurn("已返回。子任务结论。" + AgentLoop.TASK_COMPLETE_MARKER));
+        r.dispatch(description, ",\"mode\":\"explore\"");
+        r.breakStreamsAfterDispatch(4);                            // 派发之后连着 4 次断流 → stream_incomplete，子 Agent 不受影响
+        return probe;
+    }
+
+    private static int noticeBatches(Rig r) {
+        int batches = 0;
+        for (Message m : r.loop.messages()) if (m.noticeIds != null && !m.noticeIds.isEmpty()) batches++;
+        return batches;
+    }
+
+    /** 在任务状态里登记一个子 Agent（通知入账要带上它的状态） */
+    private static void registerChild(Rig r, String childId, String status) {
+        TaskState state = r.loop.session().taskState;
+        TaskState.Child child = new TaskState.Child();
+        child.id = childId; child.taskId = state.id; child.revision = state.revision(); child.status = status; child.mode = "explore";
+        List<TaskState.Child> next = new ArrayList<TaskState.Child>(state.children);
+        next.add(child);
+        state.children = next;
+    }
+
+    /** 失败时的现场：任务状态、子任务、台账 */
+    private static String resumeState(Rig r) {
+        StringBuilder out = new StringBuilder("\n任务: status=" + r.loop.session().taskState.status
+                + " pauseCode=" + r.loop.session().taskState.pauseCode + " revision=" + r.loop.session().taskState.revision()
+                + " available=" + r.loop.notificationContinuationAvailable() + " undelivered=" + r.loop.undeliveredChildNotices()
+                + " runningBackground=" + r.loop.runningBackgroundChildren() + " memoryQueue=" + r.loop.pendingControlNoticeCount()
+                + " mainRequests=" + r.main.requests.get() + r.diagnose());
+        for (ParentNotificationStore.Notice notice : r.loop.childNotifications.snapshot())
+            out.append("\n  台账: state=").append(notice.state).append(" reason=").append(notice.reason)
+                    .append(" child=").append(notice.childId).append(" revision=").append(notice.revision).append(" status=").append(notice.status);
+        return out.toString();
+    }
+
+    /** §6.6-6/7：主 Agent 空闲时子 Agent 返回 → 恰好请求一次续接（重复唤醒不重复请求）；开轮后通知只进对话一次、只开一轮。 */
+    @Test public void anIdleSessionIsResumedExactlyOnceWhenABackgroundChildReturns() throws Exception {
+        Rig r = newRig();
+        ResumeProbe probe = idleAfterBrokenStream(r, "空闲时返回");
+        r.reviewAllPending();
+        r.main.text("续接后已复核，全部完成。" + AgentLoop.TASK_COMPLETE_MARKER);
+        try {
+            r.loop.runUserTurn("调研");
+            assertEquals("stream_incomplete", r.loop.session().taskState.pauseCode);
+            assertEquals(BROKEN_TURN_REQUESTS, r.main.requests.get());
+            assertEquals("回合在跑、通知还没入账：没有续接请求", 0, probe.generations.size());
+            assertEquals("断流停下的回合不取消子 Agent", 1, r.loop.runningBackgroundChildren());
+
+            r.child.blockUntil.countDown();                        // 子 Agent 这才返回
+            assertTrue("入账后要请求续接" + resumeState(r), probe.requested.await(10, TimeUnit.SECONDS));
+            r.awaitChildrenSettled(10000);
+            for (int wake = 0; wake < 3; wake++) r.loop.requestParentResume();   // 重复唤醒
+            assertEquals("同一执行代际只请求一次", 1, probe.generations.size());
+            assertEquals(1, r.loop.undeliveredChildNotices());
+            assertEquals("请求不等于开轮：还没发新的模型请求", BROKEN_TURN_REQUESTS, r.main.requests.get());
+
+            assertTrue(r.loop.runNotificationContinuationTurn(probe.generations.get(0)));
+            assertEquals("续接的一轮：复核一次 + 一次收尾", BROKEN_TURN_REQUESTS + 2, r.main.requests.get());
+            assertTrue("续接的一轮正常完成", r.loop.lastTurnSucceeded());
+            assertEquals("completed", r.loop.session().taskState.status);
+            assertEquals(1, r.loop.session().taskState.notificationContinuations);
+            assertTrue("通知进入了对话", r.hasNotice("子任务结论"));
+            assertEquals("只注入一次", 1, noticeBatches(r));
+            assertEquals(0, r.loop.undeliveredChildNotices());
+        } finally { r.child.blockUntil.countDown(); }
+    }
+
+    /** §6.6-9：用户先动了（补充 → 执行代际变了）：旧代际的续接请求不开轮、不发模型请求；通知留给用户下一轮。 */
+    @Test public void aStaleResumeRequestDoesNotStartATurnAfterTheUserActs() throws Exception {
+        Rig r = newRig();
+        ResumeProbe probe = idleAfterBrokenStream(r, "用户先动");
+        try {
+            r.loop.runUserTurn("调研");
+            r.child.blockUntil.countDown();
+            assertTrue(probe.requested.await(10, TimeUnit.SECONDS));
+            long stale = probe.generations.get(0);
+            r.loop.offerSupplement("先别处理子任务结果，先改一下范围");
+            assertFalse(r.loop.runNotificationContinuationTurn(stale));
+            assertEquals("旧代际的请求不发模型请求", BROKEN_TURN_REQUESTS, r.main.requests.get());
+            assertEquals(1, r.loop.undeliveredChildNotices());
+        } finally { r.child.blockUntil.countDown(); }
+    }
+
+    /** 同一任务里子 Agent 返回触发的续接有上限（3 次）：每次都又停在 stream_incomplete，第 4 次不再开轮；用户发来新输入才复位。 */
+    @Test public void notificationContinuationsAreBoundedPerTask() throws Exception {
+        Rig r = newRig();
+        ResumeProbe probe = new ResumeProbe();
+        r.loop.resumeOnChildReturn = true;
+        r.loop.setParentResumeRequester(probe);
+        r.breakEveryStream();                                       // 每个请求都断流：每个回合 4 次后停在 stream_incomplete
+        r.loop.runUserTurn("一直断流");
+        assertEquals("stream_incomplete", r.loop.session().taskState.pauseCode);
+        assertEquals(4, r.main.requests.get());
+        String task = r.loop.session().taskState.id;
+        long revision = r.loop.session().taskState.revision();
+        int started = 0;
+        for (int attempt = 1; attempt <= 4; attempt++) {
+            r.loop.childNotifications.publish(task, revision, "execution-" + attempt, "child-" + attempt,
+                    "returned_needs_review", "[后台子Agent返回] childId=child-" + attempt, null, task, revision);
+            r.loop.requestParentResume();
+            boolean ran = r.loop.runNotificationContinuationTurn(r.loop.executionGeneration.get());
+            if (ran) started++;
+            assertEquals("第 " + attempt + " 次之后的续接次数", Math.min(attempt, 3), r.loop.session().taskState.notificationContinuations);
+        }
+        assertEquals("第 4 次不再开轮", 3, started);
+        assertEquals("用户回合 4 次 + 三轮续接各 4 次", 4 * 4, r.main.requests.get());
+
+        r.main.incompleteRequests = 0;                             // 模型恢复
+        r.main.text("接着做完了。" + AgentLoop.TASK_COMPLETE_MARKER);
+        r.loop.runUserTurn("继续");
+        assertTrue(r.loop.lastTurnSucceeded());
+        assertEquals("用户的新输入开了新的窗口", 0, r.loop.session().taskState.notificationContinuations);
+    }
+
+    /** §6.6-6：同一个安全点有 10 个终态——每个终态各唤醒一次，只请求一次、只开一轮续接；
+     *  10 条通知合进一条控制消息，各自标 promoted。 */
+    @Test public void tenReturnedChildrenProduceOneContinuationAndTenPromotedNotices() throws Exception {
+        Rig r = newRig();
+        ResumeProbe probe = new ResumeProbe();
+        r.loop.resumeOnChildReturn = true;
+        r.loop.setParentResumeRequester(probe);
+        r.breakEveryStream();
+        r.loop.runUserTurn("一直断流");
+        assertEquals("stream_incomplete", r.loop.session().taskState.pauseCode);
+        String task = r.loop.session().taskState.id;
+        long revision = r.loop.session().taskState.revision();
+        for (int i = 1; i <= 10; i++) {
+            r.loop.childNotifications.publish(task, revision, "execution-" + i, "child-" + i, "returned_needs_review",
+                    "[后台子Agent返回] childId=child-" + i + " 结论" + i, null, task, revision);
+            r.loop.requestParentResume();                           // 每个终态各唤醒一次
+        }
+        assertEquals("同一个执行代际只请求一次续接", 1, probe.generations.size());
+        assertEquals(10, r.loop.undeliveredChildNotices());
+        assertEquals("请求不等于开轮：还没发新的模型请求", 4, r.main.requests.get());
+
+        r.main.incompleteRequests = 0;                             // 模型恢复
+        r.main.text("十条结果已合并核对。" + AgentLoop.TASK_COMPLETE_MARKER);
+        assertTrue(r.loop.runNotificationContinuationTurn(probe.generations.get(0)));
+        assertEquals("只开了一轮、只发了一次模型请求", 5, r.main.requests.get());
+        assertEquals(1, r.loop.session().taskState.notificationContinuations);
+        assertEquals(1, noticeBatches(r));
+        Message batch = null;
+        for (Message m : r.loop.messages()) if (m.noticeIds != null && !m.noticeIds.isEmpty()) batch = m;
+        assertNotNull(batch);
+        assertEquals("10 条通知合进同一条控制消息", 10, batch.noticeIds.size());
+        for (int i = 1; i <= 10; i++) assertTrue("第 " + i + " 条进了对话", r.hasNotice("childId=child-" + i + " "));
+        assertEquals(0, r.loop.undeliveredChildNotices());
+        for (ParentNotificationStore.Notice notice : r.loop.childNotifications.snapshot())
+            assertEquals(ParentNotificationStore.PROMOTED, notice.state);
+    }
+
+    /** §6.6-8/9/11：只有响应流中断这一种停点由子 Agent 返回续接（子 Agent 在这个停点下会继续跑）——
+     *  模型请求失败等其余异常结束、用户停止、预算边界、无进展、Hook 拦截、等待用户、重启恢复、已完成都不续；
+     *  被取消的子 Agent 只入账、不据此请求；出厂开关是关的；会话关闭后不再请求。 */
+    @Test public void onlyABrokenStreamIsResumedByAChildReturn() throws Exception {
+        Rig r = newRig();
+        r.loop.resumeOnChildReturn = true;
+        r.loop.session().taskState.begin("暂停原因", true);
+        String task = r.loop.session().taskState.id;
+        long revision = r.loop.session().taskState.revision();
+        r.loop.childNotifications.publish(task, revision, "execution-matrix", "child-matrix",
+                "returned_needs_review", "[后台子Agent返回] childId=child-matrix", null, task, revision);
+        r.loop.session().taskState.finish(false, "停一下", "stream_incomplete");
+        assertTrue("stream_incomplete", r.loop.notificationContinuationAvailable());
+        for (String stop : new String[]{"interrupted", "round_limit", "task_budget", "no_progress", "stop_hook", "hook_failed",
+                "waiting_user", "review_unknown", "restart", "exception", "unclassified", "repetition", "model_error",
+                "model_silent", "content_filter", "malformed_tool", "output_length"}) {
+            r.loop.session().taskState.finish(false, "停一下", stop);
+            assertFalse(stop, r.loop.notificationContinuationAvailable());
+        }
+        r.loop.session().taskState.finish(true);
+        assertFalse("已完成的任务不因为迟到的子结果重开", r.loop.notificationContinuationAvailable());
+
+        // 被取消的子 Agent（用户停止 / 换模型 / 关会话时的收尾）：结果照常入账，但不请求续接
+        ResumeProbe probe = new ResumeProbe();
+        r.loop.setParentResumeRequester(probe);
+        r.loop.session().taskState.finish(false, "停一下", "stream_incomplete");
+        registerChild(r, "child-cancelled", "failed");
+        registerChild(r, "child-returned", "returned_needs_review");
+        AgentLoop.BackgroundChild cancelled = new AgentLoop.BackgroundChild("child-cancelled", task, revision, "explore", 1000);
+        cancelled.cancelled.set(true);
+        assertTrue(r.loop.publishChildCompletion(cancelled, "已取消"));
+        assertEquals(2, r.loop.undeliveredChildNotices());
+        assertEquals("取消不是新进展", 0, probe.generations.size());
+        AgentLoop.BackgroundChild returned = new AgentLoop.BackgroundChild("child-returned", task, revision, "explore", 1000);
+        assertTrue(r.loop.publishChildCompletion(returned, "结果"));
+        assertEquals(1, probe.generations.size());
+
+        // 出厂开关是关的：有未处理通知、任务可续接，也不请求
+        Rig off = newRig();
+        ResumeProbe offProbe = new ResumeProbe();
+        off.loop.setParentResumeRequester(offProbe);
+        off.loop.session().taskState.begin("开关关", true);
+        String offTask = off.loop.session().taskState.id;
+        off.loop.childNotifications.publish(offTask, 1, "execution-off", "child-off", "returned_needs_review", "结果", null, offTask, 1);
+        off.loop.session().taskState.finish(false, "停一下", "stream_incomplete");
+        off.loop.requestParentResume();
+        assertEquals("没开开关就不续接", 0, offProbe.generations.size());
+        assertFalse(off.loop.notificationContinuationAvailable());
+
+        // 会话关闭后：不再请求，排上的续接也开不了轮
+        Rig closed = newRig();
+        ResumeProbe closedProbe = new ResumeProbe();
+        closed.loop.resumeOnChildReturn = true;
+        closed.loop.setParentResumeRequester(closedProbe);
+        closed.loop.session().taskState.begin("关闭", true);
+        String closedTask = closed.loop.session().taskState.id;
+        closed.loop.childNotifications.publish(closedTask, 1, "execution-closed", "child-closed", "returned_needs_review", "结果", null, closedTask, 1);
+        closed.loop.session().taskState.finish(false, "停一下", "stream_incomplete");
+        long generation = closed.loop.executionGeneration.get();
+        closed.loop.shutdown();
+        closed.loop.requestParentResume();
+        assertEquals(0, closedProbe.generations.size());
+        assertFalse(closed.loop.runNotificationContinuationTurn(generation));
+
+        // 请求发出之后开关被关掉：排上的那一轮开轮前再核一遍，不开、不发模型请求
+        Rig flipped = newRig();
+        flipped.loop.resumeOnChildReturn = true;
+        flipped.loop.setParentResumeRequester((sessionId, generationAfter) -> { });
+        flipped.loop.session().taskState.begin("开关中途关", true);
+        String flippedTask = flipped.loop.session().taskState.id;
+        flipped.loop.childNotifications.publish(flippedTask, 1, "execution-flipped", "child-flipped", "returned_needs_review",
+                "结果", null, flippedTask, 1);
+        flipped.loop.session().taskState.finish(false, "停一下", "stream_incomplete");
+        assertTrue("开关开着的时候可以续接", flipped.loop.notificationContinuationAvailable());
+        long queued = flipped.loop.executionGeneration.get();
+        flipped.loop.resumeOnChildReturn = false;
+        flipped.main.text("不应该发出去的一次模型请求。" + AgentLoop.TASK_COMPLETE_MARKER);
+        assertFalse("开关关了：排上的续接开不了轮", flipped.loop.runNotificationContinuationTurn(queued));
+        assertEquals(0, flipped.main.requests.get());
+        assertEquals(0, flipped.loop.session().taskState.notificationContinuations);
+        flipped.loop.shutdown();
+        r.loop.shutdown();
+        off.loop.shutdown();
+    }
+
+    /** 模型请求失败（model_error）这种异常结束：既有口径把子 Agent 一并取消，不会留下「主 Agent 空闲、子 Agent 还在跑」；
+     *  被取消的子结果入账后也不触发续接。 */
+    @Test public void aFailedModelRequestCancelsTheChildrenAndIsNotResumedByTheirReturn() throws Exception {
+        Rig r = newRig();
+        r.loop.resumeOnChildReturn = true;
+        ResumeProbe probe = new ResumeProbe();
+        r.loop.setParentResumeRequester(probe);
+        CountDownLatch release = new CountDownLatch(1);
+        r.child.blockUntil = release;
+        r.childReplies((id, script) -> script.addTurn("不会作为新进展。" + AgentLoop.TASK_COMPLETE_MARKER));
+        r.dispatch("失败时取消", ",\"mode\":\"explore\"");
+        r.failSecondRequest();
+        try {
+            r.loop.runUserTurn("调研");
+            assertEquals("model_error", r.loop.session().taskState.pauseCode);
+            release.countDown();
+            r.awaitChildrenSettled(10000);
+            r.awaitBackgroundJobsDrained(10000);
+            assertEquals("子 Agent 被一并取消", 0, r.loop.runningBackgroundChildren());
+            r.loop.requestParentResume();
+            assertEquals("模型请求失败不因被取消的子结果而自动重试", 0, probe.generations.size());
+            assertFalse(r.loop.notificationContinuationAvailable());
+        } finally { release.countDown(); }
     }
 }

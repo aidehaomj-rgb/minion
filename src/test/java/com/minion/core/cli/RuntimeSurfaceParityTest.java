@@ -251,7 +251,8 @@ public class RuntimeSurfaceParityTest {
                 "toolsParallelMetadataDriven", "coordinatorMode", "childConcurrency", "childWorktreeSelfTest",
                 "childMaxTokensPerRun", "admissionEnabled", "childReadLockWaitMs", "childPermissionBubble",
                 "childTranscriptSnapshotEvery", "sessionMemoryCompactEnabled", "toolSummaryEnabled", "microcompactEnabled",
-                "microcompactIdleMinutes", "compactRestoreEnabled", "costTrackingEnabled", "cacheBreakDetectEnabled"};
+                "microcompactIdleMinutes", "compactRestoreEnabled", "costTrackingEnabled", "cacheBreakDetectEnabled",
+                "resumeOnChildReturn"};
         String[][] files = {
                 {"gui", "src/main/java/com/minion/gui/session/RuntimeConfigurer.java", "RuntimeFeatureSettings.from(",
                         "\\w+\\.apply\\(loop\\);", "\\w+\\.applyContext\\(loop\\.contextManager\\(\\)\\);"},
@@ -266,7 +267,8 @@ public class RuntimeSurfaceParityTest {
                 assertFalse(file[0] + " 不该再直接给 loop." + field + " 赋值",
                         source.matches("(?s).*loop\\." + field + "\\s*=[^=].*"));
             for (String call : new String[]{"setSchemaRouterEnabled(", "setChildRoundLimit(", "setEpisodeMemoryEnabled(",
-                    "setLlmRecallEnabled(", "CheckpointStore.retain(", "setPreservePrefixCache(", "configureRateLimitRetry("})
+                    "setLlmRecallEnabled(", "CheckpointStore.retain(", "setPreservePrefixCache(", "configureRateLimitRetry(",
+                    "configureNoProgressReminder(", "setParentResumeRequester("})
                 assertFalse(file[0] + " 不该再直接调 " + call, source.contains(call));
         }
     }

@@ -30,6 +30,10 @@ public final class SdkDuplex {
         /** 会话级设置；返回错误文案或 null=成功 */
         String setPermissionMode(String mode);
         String setModel(String model);
+        /** WP13：主 Agent 空闲时，子 Agent 的返回能不能续接没做完的任务（提交前先看一眼，决定要不要报 running） */
+        default boolean notificationContinuationAvailable() { return false; }
+        /** WP13：在轮次线程上开一轮通知续接；返回 false = 这一轮没开（原因在核心的日志里） */
+        default boolean runNotificationContinuationTurn(long generation) { return false; }
     }
 
     private final StreamJsonProtocol protocol;
@@ -38,6 +42,14 @@ public final class SdkDuplex {
     /** §12.2 二期扩展请求（subtype → 处理器；可空=无扩展）；统一异步+30s 超时 */
     private final java.util.Map<String, SdkRequestHandler> handlers;
     private final ExecutorService controlExecutor;
+    // ==================== WP13：子 Agent 返回后的空闲续接 ====================
+    /** 跑用户回合的那一个单线程队列；续接轮排在同一个队列上，所以同一会话不会有两个根回合并行 */
+    private volatile ExecutorService turns;
+    /** 最近一次排进轮次队列的任务：还没结束就说明有回合在跑 */
+    private volatile Future<?> inFlight;
+    private final Object submitLock = new Object();
+    /** 续接轮排上之后宿主又发了 user 帧：用户新输入优先，还没开始的续接轮让开 */
+    private final java.util.concurrent.atomic.AtomicBoolean resumeSuperseded = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public SdkDuplex(StreamJsonProtocol protocol, TurnEngine engine, SdkHostBridge bridge) {
         this(protocol, engine, bridge, null);
@@ -58,11 +70,12 @@ public final class SdkDuplex {
 
     /** 双向循环；返回进程退出码（0=正常 result 收束/EOF，2=协议拒执） */
     public int run(BufferedReader in) throws IOException {
-        ExecutorService turns = Executors.newSingleThreadExecutor(r -> {
+        turns = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "minion-sdk-turns");
             t.setDaemon(true);
             return t;
         });
+        inFlight = null;
         try {
             // 首帧必须 initialize；版本不兼容明确报错拒执
             SdkFrameIo.Read first = SdkFrameIo.readFrame(in);
@@ -88,7 +101,6 @@ public final class SdkDuplex {
             protocol.controlResponseSuccess(requestIdOf(init), initBody);
             protocol.sessionStateChanged(engine.sessionId(), "idle");
 
-            Future<?> inFlight = null;
             boolean running = true;
             while (running) {
                 SdkFrameIo.Read read = SdkFrameIo.readFrame(in);
@@ -118,7 +130,10 @@ public final class SdkDuplex {
                         continue;
                     }
                     protocol.sessionStateChanged(engine.sessionId(), "running");
-                    inFlight = turns.submit(() -> runOneTurn(prompt));
+                    synchronized (submitLock) {   // 用户新输入优先：还没开始的续接轮让开
+                        resumeSuperseded.set(true);
+                        inFlight = turns.submit(() -> runOneTurn(prompt));
+                    }
                 } else {
                     protocol.protocolError(requestIdOf(frame), "unknown_type", "未知帧类型: " + type);
                 }
@@ -134,6 +149,51 @@ public final class SdkDuplex {
         } finally {
             turns.shutdownNow();
             controlExecutor.shutdownNow();
+        }
+    }
+
+    /** WP13：把循环的空闲续接请求接到本协议的轮次队列上（HeadlessRunner 装配 SDK 模式时调用）。 */
+    public void bindParentResume(com.minion.core.agent.AgentLoop loop) {
+        loop.setParentResumeRequester((sessionId, generation) -> resumeOnChildReturn(sessionId, generation));
+    }
+
+    /** 测试用：跑回合的那一个队列。测试先占住它，才能确定地排出「续接已经排上、还没开始」的时序。 */
+    ExecutorService turnQueueForTest() { return turns; }
+
+    /** 子 Agent 返回时主 Agent 空闲：把续接轮排进跑用户回合的同一个单线程队列。有回合在跑、或宿主已经断连时不动——
+     *  活动回合自己在安全点取通知。队列里已经有用户回合（还没开始）时同样让给用户。 */
+    void resumeOnChildReturn(String sessionId, long generation) {
+        if (!engine.sessionId().equals(sessionId)) return;
+        ExecutorService queue = turns;
+        if (queue == null) return;
+        synchronized (submitLock) {
+            Future<?> running = inFlight;
+            if (running != null && !running.isDone()) return;
+            if (!engine.notificationContinuationAvailable()) return;
+            resumeSuperseded.set(false);
+            try { inFlight = queue.submit(() -> runResumeTurn(generation)); }
+            catch (java.util.concurrent.RejectedExecutionException closing) { /* 宿主已断连：通知留在台账里 */ }
+        }
+    }
+
+    /** 续接轮（轮次线程）：收尾和用户回合一样——assistant + result，回到 idle。 */
+    private void runResumeTurn(long generation) {
+        if (resumeSuperseded.get()) return;
+        long start = System.currentTimeMillis();
+        protocol.sessionStateChanged(engine.sessionId(), "running");
+        try {
+            if (!engine.runNotificationContinuationTurn(generation)) return;
+            String pause = engine.pauseCode();
+            boolean ok = pause == null && engine.lastTurnSucceeded();
+            protocol.assistantMessage(engine.sessionId(), lastAssistantText());
+            protocol.result(engine.sessionId(), ok, pause != null ? pause : ok ? "success" : "error_max_turns",
+                    System.currentTimeMillis() - start, engine.lastTurnToolRounds());
+        } catch (Exception e) {
+            protocol.result(engine.sessionId(), false, "error_exception",
+                    System.currentTimeMillis() - start, 0);
+            System.err.println("[sdk] 续接轮执行异常: " + e.getMessage());
+        } finally {
+            protocol.sessionStateChanged(engine.sessionId(), "idle");
         }
     }
 

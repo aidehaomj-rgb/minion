@@ -135,6 +135,14 @@ public final class FeatureFlags {
             {"memory.autoApproveVerified", "false", "W16 AutoDream 长期记忆", "立即", false},
             {"memory.llmRecall.enabled", "false", "W16 AutoDream 长期记忆", "新会话", false},
             {"trace.enabled", "true", "W18 任务时间轴", "新会话", false},
+            // ===== 2026-12-13 能力补齐 WP13：子 Agent 通知与安全恢复 =====
+            // 两个都默认关：真实模型 / Win7 基线门禁（WP0）未过，新行为只做 opt-in（开发说明 WP0 节）。
+            // 空闲续接 = 子 Agent 返回时主 Agent 空闲，自动续接没做完的任务（有界、不重放用户指令）；单次 -p 不支持
+            {"agent.resumeOnChildReturn", "false", "能力补齐-WP13", "新会话", false},
+            // 无进展提醒 off / ui / model：ui 只在界面提醒；model 另把提醒送进对话，没做过真实模型 token / 时延实测
+            {"agent.noProgressReminder", "off", "能力补齐-WP13", "新会话", false},
+            {"agent.noProgressReminder.firstMinutes", "15", "能力补齐-WP13", "新会话", false},
+            {"agent.noProgressReminder.maxMinutes", "240", "能力补齐-WP13", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

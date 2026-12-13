@@ -79,6 +79,9 @@ public class Message {
     public String sourceVersion;
     /** false = unresolved failure; null = legacy/unknown, not an invented success. */
     public Boolean toolSucceeded;
+    /** 这条控制消息合批带进对话的子 Agent 通知 ID（WP13）；null = 不是通知批次。只随会话持久化，不输出到 API。
+     *  通知台账的 promoted 标记没写上时，重启后按它对账：对话里已有的通知不再注入第二遍。 */
+    public List<String> noticeIds;
     public long revision() { return taskRevision == null ? 0 : taskRevision; }
 
     /** Shallow request-local copy: content/control may change without mutating durable history. */
@@ -90,6 +93,7 @@ public class Message {
         copy.replyToToolCallId=replyToToolCallId;copy.steeringId=steeringId;copy.ts=ts;copy.eventId=eventId;
         copy.taskId=taskId;copy.taskRevision=taskRevision;copy.origin=origin;copy.sourceEventId=sourceEventId;
         copy.skillName=skillName;copy.sourcePath=sourcePath;copy.sourceVersion=sourceVersion;copy.toolSucceeded=toolSucceeded;
+        copy.noticeIds=noticeIds;
         return copy;
     }
 

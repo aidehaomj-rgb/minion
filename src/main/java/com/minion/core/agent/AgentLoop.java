@@ -555,6 +555,7 @@ public class AgentLoop {
         this.contextManager = contextManager;
         this.workspace = workspace;
         this.session = session;
+        reloadChildNotifications();
         this.sessionHooks = new SessionHooks(workspace);
         // §1.1 恢复会话成本快照（同会话实例往返；非法快照按空处理）
         if (session.costJson != null) costTracker.restoreJson(session.costJson);
@@ -664,6 +665,8 @@ public class AgentLoop {
         final long revision, timeoutMillis, enqueuedAt = System.currentTimeMillis();
         final java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
         final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
+        final String executionId=java.util.UUID.randomUUID().toString();
+        final java.util.concurrent.atomic.AtomicBoolean completionNotified = new java.util.concurrent.atomic.AtomicBoolean();
         /** 是否已被后台池接走（决定收尾时是否归还并发名额） */
         boolean started;
         /** W13：运行任务账本里的登记票据（接手执行时登记；账本不可用时为 null） */
@@ -681,6 +684,8 @@ public class AgentLoop {
     final java.util.ArrayDeque<BackgroundChild> backgroundQueue = new java.util.ArrayDeque<BackgroundChild>();
     final java.util.Set<String> preStartedChildUi = java.util.Collections.newSetFromMap(
             new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    final java.util.Set<String> backgroundFinalizing = java.util.Collections.newSetFromMap(
+            new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
     int backgroundRunning, backgroundWorkersRunning;
     volatile boolean backgroundClosed;
     volatile ExecutorService backgroundPool;
@@ -697,6 +702,12 @@ public class AgentLoop {
 
     boolean backgroundChildrenBusy() { return childOrchestrationFacade.backgroundChildrenBusy(); }
 
+    void wakeChildWaiters() {
+        childOrchestrationFacade.wakeBackgroundWaiters();
+        ChildTaskHost host=childHost;
+        if(host!=null)host.wakeWaiters();
+    }
+
     boolean backgroundWorkerBusy() { return childOrchestrationFacade.backgroundWorkerBusy(); }
 
     static String toolAction(ToolCall call) { return ToolExecutor.toolAction(call); }
@@ -707,13 +718,307 @@ public class AgentLoop {
      */
     final java.util.concurrent.ConcurrentLinkedQueue<Message> pendingControlNotices =
             new java.util.concurrent.ConcurrentLinkedQueue<Message>();
+    /** 排空的互斥：内存通道按「先写入会话、再出队」提交，同一时刻只能有一个排空者 */
+    final java.util.concurrent.atomic.AtomicBoolean noticeDraining = new java.util.concurrent.atomic.AtomicBoolean();
+    ParentNotificationStore childNotifications;
     /** 绑给 Session.controlNoticeSink 的那一个实例：关闭时按引用比对解绑，不误摘别的循环绑上的 */
     final java.util.function.Consumer<Message> controlNoticeSink = this::queueControlNotice;
+
+    // ==================== WP13：子 Agent 返回后、主 Agent 空闲时的续接 ====================
+    /** 根回合是否在跑（任一线程可读）。空闲时入账的子 Agent 通知没人取，才需要请提交方续接。 */
+    volatile boolean rootTurnActive;
+    /** 开关（agent.resumeOnChildReturn，默认关：基线门禁未过，只做 opt-in）；由 RuntimeFeatureSettings 写入，两个运行面同一份 */
+    volatile boolean resumeOnChildReturn;
+    /** 开关当前的值（测试 / 诊断视图） */
+    public boolean resumesOnChildReturn() { return resumeOnChildReturn; }
+    /** 空闲续接的提交方：界面的 SessionDispatcher、SDK 的串行轮次队列。没绑 = 这个运行面不支持（单次 -p）。 */
+    volatile ParentResumeRequester parentResumeRequester;
+    private final Object parentResumeFence = new Object();
+    /** 已经为哪个执行代际请求过续接：同一代际只请求一次（用户一有动作代际就变，新的请求才进得来） */
+    private long parentResumeRequestedGeneration = -1;
+    /** 通知续接用的续接说明：只进下一次请求，不写入会话（不伪造用户消息） */
+    private volatile String notificationContinuationHint;
+
+    /** 空闲续接的提交方（GUI / SDK 适配器实现；核心异步逻辑不在这里） */
+    public interface ParentResumeRequester {
+        /** 子 Agent 的结果已经入账、而主 Agent 此刻空闲：请在本会话的串行队列上调用
+         *  {@link AgentLoop#runNotificationContinuationTurn(long)}。同一个执行代际只会请求一次；
+         *  提交方自己再核一遍「正在跑 / 正在关闭 / 队列里有更新的用户指令」，这些情况下只留痕、不抢跑。 */
+        void requestParentResume(String sessionId, long executionGeneration);
+    }
+
+    public void setParentResumeRequester(ParentResumeRequester requester) { this.parentResumeRequester = requester; }
+
+    /** 现在能不能开一轮通知续接：提交方据此决定要不要先把界面切到「运行中」。只读；真正的准入在
+     *  {@link #runNotificationContinuationTurn(long)} 里再核一遍。 */
+    public boolean notificationContinuationAvailable() {
+        if (!resumeOnChildReturn || rootTurnActive || backgroundClosed || interrupted) return false;
+        if (!session.taskState.notificationContinuationAllowed()) return false;
+        return hasUndeliveredChildNotices();
+    }
+
+    /** 已入账、还没进对话的子 Agent 通知数（当前任务 / 修订）。只看台账：内存通道里是旧修订的兼容回执和技能激活，
+     *  不算「这个任务有结果没处理」。给不支持空闲续接的运行面在结束时如实报告用。 */
+    public int undeliveredChildNotices() {
+        ParentNotificationStore store = childNotifications;
+        return store == null ? 0 : store.pending(session.taskState.id, session.taskState.revision()).size();
+    }
+
+    /** 当前任务还在排队或执行的后台子 Agent 数 */
+    public int runningBackgroundChildren() {
+        String task = session.taskState.id;
+        synchronized (backgroundLock) {
+            int running = 0;
+            for (BackgroundChild job : backgroundChildren.values()) if (task != null && task.equals(job.taskId)) running++;
+            return running;
+        }
+    }
+
+    private boolean hasUndeliveredChildNotices() { return undeliveredChildNotices() > 0; }
+
+    /** 子 Agent 结果入账后（后台线程）、根回合结束后（会话线程）各调用一次，两头合起来不漏：
+     *  主 Agent 空闲、任务没做完、有没处理的通知 → 请提交方在本会话的串行队列上续接。 */
+    void requestParentResume() {
+        if (!resumeOnChildReturn || parentResumeRequester == null || rootTurnActive) return;
+        long generation = executionGeneration.get();
+        synchronized (parentResumeFence) {
+            if (parentResumeRequestedGeneration == generation || !notificationContinuationAvailable()) return;
+            parentResumeRequestedGeneration = generation;
+        }
+        DiagnosticLog.info("parent-resume", "event=requested generation=" + generation
+                + " task=" + shortId(session.taskState.id) + " revision=" + session.taskState.revision());
+        try { parentResumeRequester.requestParentResume(session.id, generation); }
+        catch (RuntimeException failed) {
+            DiagnosticLog.warn("parent-resume", "event=request-failed problem=" + failed.getMessage());
+        }
+    }
+
+    /** 提交方在本会话的串行队列上调用：为已经入账的子 Agent 通知开一轮续接。不伪造用户消息、不重放用户指令，
+     *  和工具轮次边界的自动续接一样有界。返回 false = 这一轮没开（原因进诊断日志），提交方据此把界面恢复成空闲。 */
+    public boolean runNotificationContinuationTurn(long expectedGeneration) {
+        String skipped = parentResumeSkipReason(expectedGeneration);
+        if (skipped != null) {
+            DiagnosticLog.info("parent-resume", "event=skipped reason=" + skipped + " generation=" + executionGeneration.get());
+            return false;
+        }
+        notificationContinuationHint = "[系统续接] 后台子 Agent 已返回，结果见对话里的「后台子Agent返回」通知。"
+                + "先核对通知和子 Agent 记录，用 AgentControl review(childId,note) 复核后再继续当前目标；"
+                + "不要重跑已经返回的子任务，不要重跑已经成功或结果不明的写入，只有实际验收通过才能结束。";
+        if (!turnDriver.runNotificationContinuation()) {
+            // fence 核过之后、真开轮之前被打断或任务状态变了：这一轮没开，续接说明不能留给别的续接用
+            notificationContinuationHint = null;
+            DiagnosticLog.info("parent-resume", "event=skipped reason=interrupted_or_not_admitted generation=" + expectedGeneration);
+            return false;
+        }
+        DiagnosticLog.info("parent-resume", "event=turn generation=" + expectedGeneration
+                + " task=" + shortId(session.taskState.id) + " revision=" + session.taskState.revision()
+                + " used=" + session.taskState.notificationContinuations);
+        return true;
+    }
+
+    /** 开轮前把每道 fence 再核一遍：任何一条不满足都不开（返回原因）。 */
+    private String parentResumeSkipReason(long expectedGeneration) {
+        if (expectedGeneration != executionGeneration.get()) return "execution_changed";
+        if (rootTurnActive) return "root_turn_active";
+        if (backgroundClosed) return "closing";
+        if (interrupted || Thread.currentThread().isInterrupted()) return "interrupted";
+        if (!resumeOnChildReturn) return "switch_off";
+        if (!hasUndeliveredChildNotices()) return "no_pending_notice";
+        if (!session.taskState.notificationContinuationAllowed())
+            return "task_not_resumable status=" + session.taskState.status + " pauseCode=" + session.taskState.pauseCode
+                    + " used=" + session.taskState.notificationContinuations;
+        return null;
+    }
+
+    /** 自动续接的说明：通知续接用它自己的，工具轮次边界的续接沿用原文 */
+    private String takeContinuationHint() {
+        String hint = notificationContinuationHint;
+        notificationContinuationHint = null;
+        return hint != null ? hint
+                : "[系统续接] 当前任务因工具轮次边界暂停，目标、最新补充和已有工具证据均在控制面。先核对上轮工具结果，继续尚未完成的步骤；不要重跑已经成功或结果不明的写入，只有实际验收通过才能结束。";
+    }
+
+    static String shortId(String value) { return value == null ? "-" : value.length() <= 8 ? value : value.substring(0, 8); }
+
+    // ==================== WP13：子 Agent 无进展提醒 ====================
+    /** 全进程共用的一个守护线程：只给开了提醒的会话用，30 秒一拍（开关默认关，不开就没有这个线程） */
+    private static volatile java.util.concurrent.ScheduledExecutorService noProgressScheduler;
+    /** 提醒逻辑（agent.noProgressReminder=ui|model 时非 null）；关着为 null，检查点直接返回 */
+    private volatile NoProgressReminder noProgressReminder;
+    /** model 档：提醒另走控制消息进下一轮对话（没有做过真实模型 token / 时延实测，默认不开） */
+    private volatile boolean noProgressReminderToModel;
+    /** model 档里已经排队、还没进对话的提醒：子 Agent 有了新进展或已结束时撤回 */
+    private final java.util.concurrent.ConcurrentMap<String, QueuedReminder> queuedNoProgressReminders =
+            new java.util.concurrent.ConcurrentHashMap<String, QueuedReminder>();
+    private volatile java.util.concurrent.ScheduledFuture<?> noProgressTask;
+
+    private static final class QueuedReminder {
+        final Message message; final String execution; final long progressAt;
+        QueuedReminder(Message message, String execution, long progressAt) { this.message = message; this.execution = execution; this.progressAt = progressAt; }
+    }
+
+    private static synchronized java.util.concurrent.ScheduledExecutorService noProgressScheduler() {
+        if (noProgressScheduler == null) noProgressScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread thread = new Thread(r, "minion-child-no-progress");
+            thread.setDaemon(true);
+            return thread;
+        });
+        return noProgressScheduler;
+    }
+
+    /** 配置（RuntimeFeatureSettings 写入；GUI 与无界面同一份）：off 关；ui 只在界面提醒；model 另把提醒送进下一轮对话。
+     *  非法取值一律按 off。 */
+    public void configureNoProgressReminder(String mode, long firstMinutes, long maxMinutes) {
+        cancelNoProgressCheck();
+        noProgressReminder = null; noProgressReminderToModel = false; queuedNoProgressReminders.clear();
+        if (!"ui".equals(mode) && !"model".equals(mode)) return;
+        long first = Math.max(1L, firstMinutes) * 60_000L;
+        noProgressReminder = new NoProgressReminder(first, Math.max(first, Math.max(1L, maxMinutes) * 60_000L));
+        noProgressReminderToModel = "model".equals(mode);
+        noProgressTask = noProgressScheduler().scheduleWithFixedDelay(this::checkNoProgress, 30, 30, TimeUnit.SECONDS);
+    }
+
+    /** 会话关闭时停掉本会话的提醒节拍（线程是共用的，不停） */
+    void cancelNoProgressCheck() {
+        java.util.concurrent.ScheduledFuture<?> task = noProgressTask;
+        noProgressTask = null;
+        if (task != null) task.cancel(false);
+    }
+
+    /** 测试 / 诊断视图：本会话的提醒节拍是否挂着（开关关着、会话关闭后为 false） */
+    boolean noProgressCheckScheduled() {
+        java.util.concurrent.ScheduledFuture<?> task = noProgressTask;
+        return task != null && !task.isCancelled();
+    }
+
+    /** 测试 / 诊断视图：当前生效的提醒逻辑及其阈值（开关关着为 null） */
+    NoProgressReminder activeNoProgressReminder() { return noProgressReminder; }
+
+    /** 测试 / 诊断视图：提醒是否另走控制消息进对话（model 档） */
+    boolean noProgressReminderToModel() { return noProgressReminderToModel; }
+
+    /** 会话关闭：停掉本会话的节拍并放下提醒逻辑（线程是共用的，不停）；排着还没进对话的提醒一并撤回。
+     *  节拍刚被取消、还在跑的那一次看到提醒逻辑已经放下，也不会再发。 */
+    void stopNoProgressReminder() {
+        cancelNoProgressCheck();
+        noProgressReminder = null;
+        noProgressReminderToModel = false;
+        for (QueuedReminder queued : queuedNoProgressReminders.values()) pendingControlNotices.remove(queued.message);
+        queuedNoProgressReminders.clear();
+    }
+
+    /** 节拍入口：拿当前时间评估一遍全部子 Agent。周期任务抛出异常后就不会再执行，所以这里不能让异常出去——
+     *  一次评估出错记日志，下一拍照常（不然提醒会悄悄没了）。 */
+    void checkNoProgress() {
+        try { checkNoProgress(System.currentTimeMillis()); }
+        catch (RuntimeException failed) {
+            DiagnosticLog.warn("child-no-progress", "tick-failed problem=" + failed.getMessage());
+        }
+    }
+
+    /** 评估一遍（时间由调用方给，测试用手动时钟）：到了点的子 Agent 各提醒一次。开关关着时什么都不做。 */
+    void checkNoProgress(long nowMillis) {
+        NoProgressReminder reminder = noProgressReminder;
+        if (reminder == null) return;
+        List<TaskState.Child> children;
+        String task; long revision;
+        synchronized (session.taskState) {
+            children = new ArrayList<TaskState.Child>(session.taskState.children);
+            task = session.taskState.id; revision = session.taskState.revision();
+        }
+        java.util.Set<String> seen = new java.util.HashSet<String>();
+        for (TaskState.Child child : children) {
+            if (child == null || child.id == null) continue;
+            seen.add(child.id);
+            boolean current = task != null && task.equals(child.taskId)
+                    && (child.revision == null || child.revision == revision);
+            // 在执行 = 状态是 running 且它的 SubAgentLoop 已经登记。派发后还在排队等槽位 / 等依赖 / 等写租约的没有在执行，
+            // 不然排队 15 分钟就会被当成卡住（所有子 Agent 的执行都从 ChildOrchestrationFacade.executeChild 的登记处开始）
+            SubAgentLoop active = activeChildren.get(child.id);
+            boolean running = active != null && "running".equals(child.status);
+            String waiting = active == null ? null : active.waitingReason();
+            String execution = executionKey(child);
+            retractSettledNoProgressReminder(child, execution, current, running, waiting);
+            NoProgressReminder.Reminder due = reminder.evaluate(new NoProgressReminder.Observation(child.id,
+                    execution, running, current, waiting, child.lastProgressAt), nowMillis);
+            if (due != null) emitNoProgress(due, child, execution);
+        }
+        reminder.retainOnly(seen);
+        // 记录已经不在任务状态里的子 Agent（恢复、整理之后）：它排着的提醒一并作废，不带进后面的对话
+        for (String id : new ArrayList<String>(queuedNoProgressReminders.keySet())) {
+            if (seen.contains(id)) continue;
+            QueuedReminder left = queuedNoProgressReminders.remove(id);
+            if (left != null) pendingControlNotices.remove(left.message);
+        }
+    }
+
+    /** 同一个子 Agent 的再一次执行（续跑 / 重试 / 新 attempt）从头计时 */
+    private static String executionKey(TaskState.Child child) {
+        return child.coordinatedStep != null ? "step:" + child.coordinatedStep + ":" + child.coordinatedAttempt
+                : "run:" + child.continuations;
+    }
+
+    /** model 档：提醒排了队、还没进对话，这期间子 Agent 有了新进展、开始等待、已经结束，或者已经是另一次执行 → 这条提醒作废
+     *  （提醒后已有新进展时不发；旧执行的提醒不混进新执行） */
+    private void retractSettledNoProgressReminder(TaskState.Child child, String execution, boolean current,
+                                                   boolean running, String waiting) {
+        QueuedReminder queued = queuedNoProgressReminders.remove(child.id);
+        if (queued == null) return;
+        if (running && current && waiting == null && child.lastProgressAt == queued.progressAt
+                && execution.equals(queued.execution))
+            queuedNoProgressReminders.put(child.id, queued);
+        else pendingControlNotices.remove(queued.message);
+    }
+
+    /** 无进展不是失败：只提醒，不改子 Agent 的状态，也不自动停止。界面提醒不进对话；model 档另排一条控制消息。 */
+    private void emitNoProgress(NoProgressReminder.Reminder due, TaskState.Child child, String execution) {
+        String label = child.assignment == null ? "" : firstLine(child.assignment);
+        if (label.length() > 60) label = label.substring(0, 60) + "…";
+        String text = "子 Agent " + shortId(due.childId) + " 已经 " + AgentRunBudget.humanMillis(due.idleMillis) + " 没有新进展（第 "
+                + due.ordinal + " 次提醒；不是失败，不会自动停止）。" + (label.isEmpty() ? "" : "分工：" + label + " ")
+                + "可用 AgentControl child_status 查看进度；长时间没有起色可以 child_cancel 后缩小分工重派，或由你接手。"
+                + "此后 " + AgentRunBudget.humanMillis(due.nextDelayMillis) + " 内仍无新进展会再提醒。";
+        DiagnosticLog.info("child-no-progress", "child=" + shortId(due.childId) + " ordinal=" + due.ordinal
+                + " idleMs=" + due.idleMillis + " nextMs=" + due.nextDelayMillis + " mode=" + (noProgressReminderToModel ? "model" : "ui"));
+        ui.onWarning(text);
+        if (!noProgressReminderToModel) return;
+        Message message = Message.taskControl("[子 Agent 无进展提醒] " + text);
+        queuedNoProgressReminders.put(due.childId, new QueuedReminder(message, execution, child.lastProgressAt));
+        queueControlNotice(message);
+    }
 
     public void queueControlNotice(Message notice) { toolExecutor.queueControlNotice(notice); }
 
     /** 测试 / 诊断视图：等待在轮边界注入的控制消息条数 */
     public int pendingControlNoticeCount() { return pendingControlNotices.size(); }
+
+    void reloadChildNotifications(){
+        try{
+            childNotifications=new ParentNotificationStore(java.nio.file.Paths.get(workspace.workDir()),session.id);
+            // 上次 promoted 没写上盘就退出了：对话里已经有带着通知 ID 的控制消息，补记后不再注入第二遍。这里不开模型轮。
+            childNotifications.reconcile(session.messages);
+        }catch(Exception failed){childNotifications=null;ui.onWarning("子Agent通知台账不可用，本次使用内存通知: "+failed.getMessage());}
+    }
+
+    boolean publishChildCompletion(BackgroundChild job,String result){
+        if(!job.completionNotified.compareAndSet(false,true))return true;
+        TaskState.Child child=session.taskState.child(job.childId);
+        String text="[后台子Agent返回] childId="+job.childId+" mode="+job.mode+" 状态="
+                +(child==null||child.status==null?"":child.status)+"\n"+clipNotice(result)
+                +"\n请实际核对后用 AgentControl review(childId,note) 复核；子Agent自报不是核验事实。";
+        try{
+            if(childNotifications!=null){
+                ParentNotificationStore.Notice notice=childNotifications.publish(job.taskId,job.revision,job.executionId,job.childId,
+                        child==null?null:child.status,text,child==null?null:child.transcript,session.taskState.id,session.taskState.revision());
+                if(notice!=null&&!ParentNotificationStore.DISCARDED.equals(notice.state)){
+                    // 被取消的子任务不算新进展：用户停止 / 换模型 / 关会话时的收尾只入账，不据此续接
+                    if(!job.cancelled.get())requestParentResume();
+                    return true;
+                }
+            }
+        }catch(Exception failed){ui.onWarning("子Agent通知持久化失败，已保留内存通知: "+failed.getMessage());}
+        return false;
+    }
 
     void drainControlNotices() { toolExecutor.drainControlNotices(); }
 
@@ -1772,12 +2077,14 @@ public class AgentLoop {
                     ui.onWarning("后台子Agent仍在执行，等待其返回…");
                     ui.onPhase(PHASE_CHILDREN);   // 仅界面遥测：等待后台子Agent返回
                     // 最多等 60 秒：以前这里无上限，某个子 Agent 线程退出不了主循环就永久卡在这里
-                    long waitUntil=System.currentTimeMillis()+60000;
-                    while (!interrupted && backgroundChildrenBusy() && System.currentTimeMillis()<waitUntil) {
-                        try { Thread.sleep(200); }
+                    long waitUntil=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(60000);
+                    while (!interrupted && backgroundChildrenBusy() && System.nanoTime()<waitUntil) {
+                        try { childOrchestrationFacade.awaitBackgroundChange(
+                                TimeUnit.NANOSECONDS.toMillis(waitUntil-System.nanoTime())); }
                         catch (InterruptedException stopped) { Thread.currentThread().interrupt(); break; }
+                        if(hasPendingSupplements())drainSupplements();
                     }
-                    ui.onPhase(null);
+                    if(hasPendingSupplements())drainSupplements();ui.onPhase(null);
                     if (interrupted || Thread.currentThread().isInterrupted()) return out.exitTurn();
                     boolean stillBusy = backgroundChildrenBusy();
                     drainControlNotices();
@@ -2220,9 +2527,7 @@ public class AgentLoop {
         int malformedToolRecoveries = 0;
         int prematureStopRecoveries = 0;
         boolean noActionCompressionAttempted = false;
-        String lengthContinuationHint = automatic
-                ? "[系统续接] 当前任务因工具轮次边界暂停，目标、最新补充和已有工具证据均在控制面。先核对上轮工具结果，继续尚未完成的步骤；不要重跑已经成功或结果不明的写入，只有实际验收通过才能结束。"
-                : null;
+        String lengthContinuationHint = automatic ? takeContinuationHint() : null;
         boolean nextRequestWithoutThinking = false;
         boolean nextRequestForAction = false;
         int repetitionRecoveries = 0; // 本轮总预算；真实工具动作不重置，防止间歇循环无限续接。
@@ -2263,11 +2568,12 @@ public class AgentLoop {
                 retireOutdatedCoordination();   // 用户补充让修订号变了：旧分工立刻停止，不等模型下一次调协调动作（此前旧子任务会白跑到那时）
                 ChildTaskHost pendingHost=childHost;
                 if(pendingHost!=null){
-                    // 不计模型调用地睡等：用户此时发来补充要立刻醒来；也封顶 10 分钟——到点回到模型看一次 child_status
-                    long sleepCap=System.currentTimeMillis()+CHILD_SLEEP_SLICE_MS;
+                    // 不计模型调用的事件等待：用户此时发来补充要立刻醒来；也封顶 10 分钟——到点回到模型看一次 child_status
+                    long sleepCap=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(CHILD_SLEEP_SLICE_MS);
                     try{while(!interrupted&&pendingHost.matches()&&pendingHost.onlyExecuting()
-                            &&!hasPendingSupplements()&&System.currentTimeMillis()<sleepCap){
-                        Thread.sleep(100);
+                            &&!hasPendingSupplements()&&System.nanoTime()<sleepCap){
+                        long left=TimeUnit.NANOSECONDS.toMillis(sleepCap-System.nanoTime());pendingHost.coordinator().awaitCondition(()->!interrupted&&pendingHost.matches()
+                                &&pendingHost.onlyExecuting()&&!hasPendingSupplements(),Math.max(0,Math.min(30000,left)));
                     }}
                     finally{pendingHost.sync();}
                     if(interrupted)break;
@@ -2557,5 +2863,11 @@ public class AgentLoop {
     // ==================== W17 拆分：给协作者用的入口 ====================
     /** 下面每个方法的声明被测试按源码核对（名字、可见性、出口数），不能放宽；协作者经这些包内可见的转调进入，行为与直接调用相同 */
     /** W17 拆分：runTurn 的声明保持 private（测试按源码核对），协作者经此转调 */
-    void runTurnForCollaborator(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) { runTurn(input, images, forceNewTask, automatic); }
+    /** 根回合的前后记下「主 Agent 在跑」：空闲时入账的子 Agent 通知靠这个判断要不要请提交方续接。
+     *  回合刚结束的那一刻再看一眼台账——通知恰好落在最后一次安全点之后时，由这里补上请求。 */
+    void runTurnForCollaborator(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
+        rootTurnActive=true;
+        try{runTurn(input, images, forceNewTask, automatic);}
+        finally{rootTurnActive=false;requestParentResume();}
+    }
 }

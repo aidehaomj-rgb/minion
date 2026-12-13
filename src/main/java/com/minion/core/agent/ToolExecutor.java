@@ -118,11 +118,59 @@ final class ToolExecutor {
         if (notice != null) agentLoop.pendingControlNotices.add(notice);
     }
 
+    /** 只在轮次安全点、由会话线程调用。内存队列改成「先写入会话、再出队」，所以同一时刻只允许一个排空者；
+     *  另一个线程正在排空时直接返回，剩下的由下一个安全点处理。 */
     void drainControlNotices() {
-        List<Message> batch = new ArrayList<Message>();
-        Message notice;
-        while ((notice = agentLoop.pendingControlNotices.poll()) != null) batch.add(notice);
-        for (Message message : batch) agentLoop.appendLive(message);
+        if(!agentLoop.noticeDraining.compareAndSet(false,true))return;
+        try{drainControlNoticesNow();}
+        finally{agentLoop.noticeDraining.set(false);}
+    }
+
+    private void drainControlNoticesNow() {
+        ParentNotificationStore store=agentLoop.childNotifications;
+        if(store!=null)try{
+            String taskId=agentLoop.session.taskState.id;long revision=agentLoop.session.taskState.revision();
+            store.flush();   // 上一次 promoted / discarded 没写上盘：先补写，别让台账一直落后于对话
+            store.discardStale(taskId,revision,"superseded_or_session_changed");
+            List<ParentNotificationStore.Notice> pending=store.pending(taskId,revision);
+            if(!pending.isEmpty()){
+                List<ParentNotificationStore.Notice> batch=new ArrayList<ParentNotificationStore.Notice>();
+                StringBuilder text=new StringBuilder();
+                for(ParentNotificationStore.Notice notice:pending){
+                    if(batch.size()>=16)break;
+                    if(text.length()>0)text.append("\n\n");
+                    text.append(notice.text);batch.add(notice);
+                }
+                Message message=Message.taskControl(text.toString());
+                // 逐条身份随消息写前日志：promoted 标记写不上盘时，重启后按它对账，不重复注入
+                List<String> notificationIds=new ArrayList<String>(batch.size());
+                for(ParentNotificationStore.Notice notice:batch)notificationIds.add(notice.id);
+                message.noticeIds=java.util.Collections.unmodifiableList(notificationIds);
+                try{
+                    if(agentLoop.store!=null)agentLoop.store.appendMessage(agentLoop.session,message);
+                    agentLoop.appendLive(message);
+                }catch(Exception failed){
+                    // 写前日志没成功：通知不在对话里，台账里仍是 admitted，下一个安全点重试
+                    agentLoop.ui.onWarning("子Agent通知暂未注入，待处理记录仍保留: "+failed.getMessage());
+                    return;
+                }
+                // 通知已经在对话里。台账写不上也不回退成 admitted（那会在下一个安全点再注入一遍）：内存里已是 promoted，待重写
+                try{store.promoted(batch,message.eventId);}
+                catch(Exception failed){agentLoop.ui.onWarning("子Agent通知已进入对话，但通知台账没能标记（"+failed.getMessage()+"）；不会重复注入");}
+                com.minion.core.diagnostics.DiagnosticLog.info("child-notice","event=batch count="+batch.size()
+                        +" message="+(message.eventId==null?"-":message.eventId.substring(0,8))
+                        +" task="+(taskId==null||taskId.length()<8?String.valueOf(taskId):taskId.substring(0,8))+" revision="+revision);
+            }
+            String problem=store.unreportedWriteProblem();
+            if(problem!=null)agentLoop.ui.onWarning("子Agent通知台账写不上（"+problem+"）：已进入对话的通知不会重复注入，"
+                    +"状态暂存在内存里，能写盘后补记");
+        }catch(Exception failed){agentLoop.ui.onWarning("子Agent通知暂未注入，待处理记录仍保留: "+failed.getMessage());}
+        // 内存通道（技能路径激活、台账不可用时的兜底）：逐条提交。写盘失败会从 appendLive 抛出——
+        // 这一条和排在它后面的都还在队列里，下一个安全点重试；不能先全部取走再逐条写（中途失败就丢了）
+        for(Message notice:agentLoop.pendingControlNotices){
+            agentLoop.appendLive(notice);
+            agentLoop.pendingControlNotices.remove(notice);
+        }
     }
 
     /** SDK tools/call entry point: exactly the same hooks, permission policy and execution guard as model calls. */

@@ -180,6 +180,7 @@ final class SessionLifecycle {
         agentLoop.interrupted = true;
         agentLoop.advanceExecutionGeneration();
         agentLoop.runtimeJobWait.cancel();
+        agentLoop.wakeChildWaiters();
         com.minion.core.tools.dev.ProcessTool process=agentLoop.boundProcessTool;
         if(process!=null)process.cancelForeground(agentLoop.session.taskState.id,agentLoop.session.taskState.revision(),"用户明确停止主任务");
         for(com.minion.core.tools.db.DbTool db:agentLoop.boundDatabaseTools){
@@ -227,6 +228,7 @@ final class SessionLifecycle {
         } }
         agentLoop.advanceExecutionGeneration(); // Queued newer instructions fence not-yet-started stages immediately.
         agentLoop.runtimeJobWait.cancel(); // Publish input before wakeup; the waiter cannot miss the queued correction.
+        agentLoop.wakeChildWaiters();
         publishSteering(java.util.Collections.singletonList(receipt),sessionId,epoch);
         return id;
     }
@@ -285,6 +287,10 @@ final class SessionLifecycle {
 
     /** 关闭工具执行池（会话删除/应用退出时调用；daemon 线程，shutdownNow 不等任务完成） */
     public void shutdown() {
+        // WP13：关闭一开始就落下 fence——之后不再请求空闲续接、不再发无进展提醒；排在会话队列上的续接开轮前会看到 backgroundClosed
+        agentLoop.parentResumeRequester = null;
+        agentLoop.stopNoProgressReminder();
+        agentLoop.backgroundClosed = true;
         agentLoop.sessionHooks.disable();
         if (agentLoop.session.controlNoticeSink == agentLoop.controlNoticeSink) agentLoop.session.controlNoticeSink = null;   // 之后后台投递直接丢弃
         agentLoop.runtimeJobWait.cancel();
@@ -294,6 +300,7 @@ final class SessionLifecycle {
         // §8.1 后台子Agent：停止接收、取消排队/运行中的子任务并关闭后台池（守护线程，不等长任务）
         agentLoop.backgroundClosed=true;
         agentLoop.childOrchestrationFacade.cancelBackgroundChildren(job -> true, "会话关闭");
+        agentLoop.wakeChildWaiters();
         for(SubAgentLoop child:agentLoop.activeChildren.values()) child.interrupt();
         ExecutorService background=agentLoop.backgroundPool;if(background!=null)background.shutdownNow();
         agentLoop.intentGate.close();
@@ -337,6 +344,7 @@ final class SessionLifecycle {
         agentLoop.clearFixedRecall();
         agentLoop.session.messages = s.messages;
         agentLoop.session.id = s.id;
+        agentLoop.reloadChildNotifications();
         agentLoop.session.createdAt = s.createdAt;
         agentLoop.session.workDir = s.workDir;
         agentLoop.session.modelName = s.modelName;
@@ -441,6 +449,7 @@ final class SessionLifecycle {
         agentLoop.session.queuedTasks.clear();
         agentLoop.session.usage.reset();
         agentLoop.session.regenerateId();
+        agentLoop.reloadChildNotifications();
         agentLoop.workspace.resetCwd();   // 同时退出切入的 worktree
         agentLoop.session.worktree = null;
         if (agentLoop.confirmGate != null) agentLoop.confirmGate.setSessionWorktreeRoot(null);

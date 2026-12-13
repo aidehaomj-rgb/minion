@@ -66,7 +66,11 @@ public class RuntimeFeatureSettingsTest {
             + "context.preservePrefixCache=false\n"
             + "tools.schemaRouter.enabled=true\n"
             + "cost.tracking.enabled=false\n"
-            + "cost.cachebreak.detect=false\n";
+            + "cost.cachebreak.detect=false\n"
+            + "agent.resumeOnChildReturn=true\n"
+            + "agent.noProgressReminder=model\n"
+            + "agent.noProgressReminder.firstMinutes=7\n"
+            + "agent.noProgressReminder.maxMinutes=90\n";
 
     private Config config(String external) throws IOException {
         Path dir = tmp.newFolder().toPath();
@@ -117,6 +121,16 @@ public class RuntimeFeatureSettingsTest {
         assertEquals(s.costTrackingEnabled, loop.costTrackingEnabled);
         assertEquals(s.cacheBreakDetectEnabled, loop.cacheBreakDetectEnabled);
         assertEquals(s.schemaRouterEnabled, loop.schemaRouterEnabled());
+        // WP13：空闲续接与无进展提醒（配置里的阈值换算成毫秒写到提醒逻辑上；off = 没有提醒逻辑、也没有节拍）
+        assertEquals(s.resumeOnChildReturn, loop.resumeOnChildReturn);
+        assertEquals(s.noProgressReminder, loop.activeNoProgressReminder() == null ? "off"
+                : loop.noProgressReminderToModel() ? "model" : "ui");
+        if (loop.activeNoProgressReminder() != null) {
+            assertEquals(s.noProgressReminderFirstMinutes * 60_000L, loop.activeNoProgressReminder().firstMillis());
+            assertEquals(Math.max(s.noProgressReminderFirstMinutes, s.noProgressReminderMaxMinutes) * 60_000L,
+                    loop.activeNoProgressReminder().maxMillis());
+        }
+        assertEquals(loop.activeNoProgressReminder() != null, loop.noProgressCheckScheduled());
     }
 
     private static void assertContextWritten(ContextManager cm, RuntimeFeatureSettings s) throws Exception {
@@ -131,12 +145,12 @@ public class RuntimeFeatureSettingsTest {
     @Test public void everyConfiguredValueReachesTheSession() throws Exception {
         int retain = CheckpointStore.retain();
         long sideBudget = SideQuery.rateLimitBudgetMs();
+        AgentLoop loop = loop();
         try {
             Config config = config(OVERRIDES);
             RuntimeFeatureSettings gui = RuntimeFeatureSettings.from(config);
             assertTrue("界面不扣任何键", gui.heldBack.isEmpty());
             assertEquals("cc 复刻策略", 10, gui.retryPolicy.maxAttempts);
-            AgentLoop loop = loop();
             gui.apply(loop);
             gui.applyContext(loop.contextManager());
             assertSettingsWritten(loop, gui);
@@ -144,6 +158,7 @@ public class RuntimeFeatureSettingsTest {
             assertEquals(55, CheckpointStore.retain());
             assertEquals(9999L, SideQuery.rateLimitBudgetMs());
         } finally {
+            loop.shutdown();
             CheckpointStore.retain(retain);
             SideQuery.configureRateLimitRetry(RetryPolicy.transientErrors(), sideBudget);
             ChildTaskIsolation.setWorktreeTimeoutMs(120000L);
@@ -161,8 +176,8 @@ public class RuntimeFeatureSettingsTest {
 
         int retain = CheckpointStore.retain();
         long sideBudget = SideQuery.rateLimitBudgetMs();
+        AgentLoop guiLoop = loop(), headlessLoop = loop();
         try {
-            AgentLoop guiLoop = loop(), headlessLoop = loop();
             gui.apply(guiLoop);
             headless.apply(headlessLoop);
             assertSettingsWritten(headlessLoop, headless);
@@ -172,10 +187,36 @@ public class RuntimeFeatureSettingsTest {
             assertEquals(123456L, headlessLoop.childMaxTokensPerRun);
             assertTrue(guiLoop.toolsParallelMetadataDriven);
             assertFalse(headlessLoop.toolsParallelMetadataDriven);
+            // WP13 的两项不在扣下清单里：无界面按同一份配置生效
+            assertTrue(headlessLoop.resumeOnChildReturn);
+            assertEquals("model", headlessLoop.activeNoProgressReminder() == null ? "off"
+                    : headlessLoop.noProgressReminderToModel() ? "model" : "ui");
+            assertEquals(7 * 60_000L, headlessLoop.activeNoProgressReminder().firstMillis());
         } finally {
+            guiLoop.shutdown();
+            headlessLoop.shutdown();
             CheckpointStore.retain(retain);
             SideQuery.configureRateLimitRetry(RetryPolicy.transientErrors(), sideBudget);
             ChildTaskIsolation.setWorktreeTimeoutMs(120000L);
+        }
+    }
+
+    /** WP13 两项默认关：出厂配置应用上去，空闲不自动续接、没有无进展提醒（也没有节拍线程） */
+    @Test public void factoryConfigLeavesChildReturnResumeAndNoProgressReminderOff() throws Exception {
+        RuntimeFeatureSettings factory = RuntimeFeatureSettings.from(config(null));
+        assertEquals("off", factory.noProgressReminder);
+        assertEquals(15L, factory.noProgressReminderFirstMinutes);
+        assertEquals(240L, factory.noProgressReminderMaxMinutes);
+        assertFalse(factory.resumeOnChildReturn);
+        AgentLoop applied = loop();
+        try {
+            factory.apply(applied);
+            assertSettingsWritten(applied, factory);
+            assertFalse(applied.resumeOnChildReturn);
+            assertNull(applied.activeNoProgressReminder());
+            assertFalse(applied.noProgressCheckScheduled());
+        } finally {
+            applied.shutdown();
         }
     }
 

@@ -159,6 +159,7 @@ final class SessionLoader {
         manager.runtimeConfigurer.followPluginSnapshot(() -> ctx.name, loop, pluginVersionAtStart); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         SessionHandle h = new SessionHandle(s.id, ctx.name, s, loop, controller,
                 title, title == null, llm);
+        bindParentResume(h);
         controller.setExternalWaitListener(job->{h.externalJob=job;for(SessionManager.Listener listener:manager.listenersForCollaborator())listener.onExternalWaitChanged(h,job);});
         controller.setAskStateListener(new java.util.function.Consumer<String>() {
             @Override public void accept(String question) {
@@ -216,6 +217,13 @@ final class SessionLoader {
             manager.notifyError("会话落盘失败: " + e.getMessage());
         }
         return h;
+    }
+
+    /** WP13：子 Agent 返回时主 Agent 空闲 → 经 SessionDispatcher 在本会话的串行队列上续接没做完的任务
+     *  （agent.resumeOnChildReturn，默认关；新建和装载会话都绑，核对与串行提交都在 SessionDispatcher 那边） */
+    void bindParentResume(final SessionHandle h) {
+        h.loop.setParentResumeRequester((sessionId, generation) ->
+                manager.sessionDispatcher.requestParentResume(h, sessionId, generation));
     }
 
     void loadSession(SessionManager.WorkspaceCtx ctx, final SessionHandle h) throws IOException {
@@ -278,6 +286,7 @@ final class SessionLoader {
         loop.restoreSession(s); // 原地装载 + 半轮残留清洗 + cwd 恢复
         if (SessionManager.anyRunning(ctx)) SessionManager.putBackWorkingDirectory(shared, cwdBeforeLoad, worktreeBeforeLoad);
         h.session = s; h.llm = llm; h.loop = loop;
+        bindParentResume(h);
         controller.setExternalWaitListener(job->{h.externalJob=job;for(SessionManager.Listener listener:manager.listenersForCollaborator())listener.onExternalWaitChanged(h,job);});
         controller.setAskStateListener(new java.util.function.Consumer<String>() {
             @Override public void accept(String question) {

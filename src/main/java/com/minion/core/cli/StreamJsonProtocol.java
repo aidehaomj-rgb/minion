@@ -91,6 +91,16 @@ public final class StreamJsonProtocol {
         emit("system", o);
     }
 
+    /** system 说明帧（WP13 §6.6-14）：短生命周期的单次运行做不到的事（例如子 Agent 结果没处理完就退出），
+     *  用 subtype 标明类别，宿主据此决定怎么接着办——不静默丢，也不混进 result。 */
+    public void systemNotice(String sessionId, String subtype, String message) {
+        JsonObject o = new JsonObject();
+        o.addProperty("subtype", subtype);
+        o.addProperty("session_id", sessionId);
+        o.addProperty("message", message);
+        emit("system", o);
+    }
+
     /** assistant 正文增量 */
     public void textDelta(String sessionId, String delta) {
         JsonObject o = new JsonObject();

@@ -275,12 +275,15 @@ public final class HeadlessRunner {
                         readState, session, registry, sessionStore,
                         headlessPlugins == null ? null : () -> headlessPlugins.apply(loop, workspace,
                                 Paths.get(System.getProperty("java.io.tmpdir")), args.allowedTools, activeMcp));
-                return new SdkDuplex(protocol, new SdkDuplex.TurnEngine() {
+                SdkDuplex duplex = new SdkDuplex(protocol, new SdkDuplex.TurnEngine() {
                     @Override public String sessionId() { return sdkLoop.session().id; }
                     @Override public void runUserTurn(String prompt) throws Exception { sdkLoop.runUserTurn(prompt); }
                     @Override public boolean lastTurnSucceeded() { return sdkLoop.lastTurnSucceeded(); }
                     @Override public int lastTurnToolRounds() { return sdkLoop.lastTurnToolRounds(); }
                     @Override public String pauseCode() { return sdkLoop.session().taskState.pauseCode; }
+                    // WP13：子 Agent 返回时主 Agent 空闲——由 SdkDuplex 排进跑用户回合的同一个串行队列
+                    @Override public boolean notificationContinuationAvailable() { return sdkLoop.notificationContinuationAvailable(); }
+                    @Override public boolean runNotificationContinuationTurn(long generation) { return sdkLoop.runNotificationContinuationTurn(generation); }
                     @Override public void interrupt() { sdkLoop.interrupt(); }
                     @Override public String setPermissionMode(String mode) {
                         return gate.setSessionPermissionMode(mode) ? null
@@ -326,7 +329,9 @@ public final class HeadlessRunner {
                             return "模型切换失败: " + e.getMessage();
                         }
                     }
-                }, bridge, handlers).run(new java.io.BufferedReader(new java.io.InputStreamReader(
+                }, bridge, handlers);
+                duplex.bindParentResume(sdkLoop);
+                return duplex.run(new java.io.BufferedReader(new java.io.InputStreamReader(
                         System.in, java.nio.charset.StandardCharsets.UTF_8)));
             } catch (java.io.IOException e) {
                 System.err.println("[sdk] stdin 读取失败: " + e.getMessage());
@@ -353,6 +358,7 @@ public final class HeadlessRunner {
             boolean ok = loop.lastTurnSucceeded();
             String exitCode = session.taskState.pauseCode != null ? session.taskState.pauseCode
                     : ok ? "success" : "error_max_turns";
+            reportUndeliveredChildResults(protocol, loop, session);   // WP13 §6.6-14：单次运行做不到的事，在 result 之前说
             protocol.result(session.id, ok, exitCode,
                     System.currentTimeMillis() - start, loop.lastTurnToolRounds());
             // text 模式输出最终回复
@@ -368,6 +374,7 @@ public final class HeadlessRunner {
             }
             return ok ? 0 : 1;
         } catch (Exception e) {
+            reportUndeliveredChildResults(protocol, loop, session);
             protocol.result(session.id, false, "error_exception",
                     System.currentTimeMillis() - start, 0);
             System.err.println("[minion] 执行失败: " + e.getMessage());
@@ -375,6 +382,32 @@ public final class HeadlessRunner {
         } finally {
             loop.persistSession();
             try { llm.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * WP13 §6.6-14：单次运行（-p）跑完进程就退出，没有可以续接的串行队列。结束时还有后台子 Agent 没返回、
+     * 或有子 Agent 结果没进对话：明确说出来、给出接着办的办法——不静默，也不算作已完成。
+     * SDK 双向模式有串行轮次队列，不走这里。返回没处理完的条数（0 = 没有可报的）。
+     * 在 result 帧之前发：宿主常常读到 result 就不再读了。
+     * public：核心包里的测试直接核对它对各条口径的说法（ParentNotificationDeliveryTest）。
+     */
+    public static int reportUndeliveredChildResults(StreamJsonProtocol protocol, AgentLoop loop, Session session) {
+        try {
+            int running = loop.runningBackgroundChildren(), undelivered = loop.undeliveredChildNotices();
+            if (running == 0 && undelivered == 0) return 0;
+            String message = "能力限制：单次运行（-p）到此结束，"
+                    + (running > 0 ? "还有 " + running + " 个后台子 Agent 没返回（进程退出时中断，不算完成）" : "")
+                    + (running > 0 && undelivered > 0 ? "；" : "")
+                    + (undelivered > 0 ? "还有 " + undelivered + " 条子 Agent 结果没处理" : "")
+                    + "。单次运行不会自己续开模型轮：用 -c 或 -r " + session.id + " 再跑一次，或改用 SDK 双向模式"
+                    + "（--input-format stream-json；子 Agent 返回后主 Agent 空闲时自动续接，开关 agent.resumeOnChildReturn）。";
+            System.err.println("[minion] " + message);
+            protocol.systemNotice(session.id, "capability_limit", message);
+            return running + undelivered;
+        } catch (RuntimeException failed) {   // 这只是一段说明：它出问题不能改变这一次运行的结果
+            com.minion.core.diagnostics.DiagnosticLog.warn("child-notice", "capability-limit-report-failed problem=" + failed.getMessage());
+            return 0;
         }
     }
 

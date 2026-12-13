@@ -195,6 +195,17 @@ final class TurnDriver {
         return true;
     }
 
+    /** 子 Agent 返回后的续接（WP13）：各道 fence 由 {@link AgentLoop#runNotificationContinuationTurn} 核过，
+     *  这里做有副作用的准入并开轮。同样不带用户输入；通知在开轮的安全点合批进入对话。 */
+    boolean runNotificationContinuation() {
+        if(agentLoop.interrupted || Thread.currentThread().isInterrupted()
+                || !agentLoop.session.taskState.beginNotificationContinuation()) return false;
+        agentLoop.childOrchestrationFacade.refreshPluginSnapshot();
+        agentLoop.refreshTaskBudgetUsage();
+        inRootTurn(() -> agentLoop.runTurnForCollaborator(null,null,false,true));
+        return true;
+    }
+
     /**
      * Turn-end memory extraction is deterministic and opt-in. It never consumes a model call and
      * never verifies a candidate; the memory pane remains the only approval surface.

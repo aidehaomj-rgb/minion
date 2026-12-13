@@ -261,6 +261,16 @@ public class ChildWaitEventTest {
         }
     }
 
+    @Test public void coordinatorStateChangesAlsoNotifyTheCompositeBackgroundWaiter()throws Exception{
+        Path root=tmp.newFolder("external-wake").toPath();
+        CountDownLatch notified=new CountDownLatch(1);
+        try(ChildTaskCoordinator coordinator=new ChildTaskCoordinator(root,"external-wake",1,2,(assignment,cancel)->null,
+                notified::countDown)){
+            coordinator.setCapacity(coordinator.capacity());
+            assertTrue("协调状态变化要唤醒后台/协调组合等待",notified.await(5,TimeUnit.SECONDS));
+        }
+    }
+
     /** 装配契约：child_wait 不再自己 sleep 轮询，等待统一走协调器的条件等待 */
     @Test public void childWaitGoesThroughTheCoordinatorConditionWait()throws Exception{
         String source=new String(Files.readAllBytes(java.nio.file.Paths.get("src/main/java/com/minion/core/agent/ChildTaskHost.java")),

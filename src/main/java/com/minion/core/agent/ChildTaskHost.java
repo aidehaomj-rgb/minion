@@ -25,8 +25,12 @@ public final class ChildTaskHost implements AutoCloseable {
 
     public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
                          ChildTaskCoordinator.Runner runner,Runnable save)throws Exception {
+        this(root,sessionId,state,capacity,runner,save,null);
+    }
+    public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
+                         ChildTaskCoordinator.Runner runner,Runnable save,Runnable externalWake)throws Exception {
         this.state=state;this.taskId=state.id;this.revision=state.revision();this.save=save;this.root=root;this.sessionId=sessionId;
-        coordinator=new ChildTaskCoordinator(root,taskId,revision,capacity,runner);
+        coordinator=new ChildTaskCoordinator(root,taskId,revision,capacity,runner,externalWake);
         Path journal=root.resolve(".minion/child-coordination").resolve(component(sessionId))
                 .resolve(component(taskId)+"-r"+revision+".json");
         try{if(Files.exists(journal)){coordinator.restoreFromFile(journal);recovered=true;}else coordinator.journal(journal);}
@@ -36,6 +40,7 @@ public final class ChildTaskHost implements AutoCloseable {
         if(s==null||!s.matches("[A-Za-z0-9_-]{1,128}"))throw new IOException("协调记录ID非法");return s;
     }
     public ChildTaskCoordinator coordinator(){return coordinator;}
+    public void wakeWaiters(){coordinator.wakeWaiters();}
     public boolean matches(){synchronized(state){return Objects.equals(taskId,state.id)&&revision==state.revision();}}
     /** 当前修订是否登记过协调子任务 */
     public boolean hasRecords(){return !coordinator.snapshot().records.isEmpty();}

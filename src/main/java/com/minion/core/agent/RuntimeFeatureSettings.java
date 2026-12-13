@@ -57,6 +57,11 @@ public final class RuntimeFeatureSettings {
     public final long autocompactResetAfterTurns;
     public final int toolResultsBudgetChars;
     public final boolean costTrackingEnabled, cacheBreakDetectEnabled;
+    /** WP13：子 Agent 返回时主 Agent 空闲，自动续接没做完的任务（agent.resumeOnChildReturn，默认关：只做 opt-in） */
+    public final boolean resumeOnChildReturn;
+    /** WP13：子 Agent 无进展提醒 off / ui / model，首次阈值与最大间隔（分钟）；默认关 */
+    public final String noProgressReminder;
+    public final long noProgressReminderFirstMinutes, noProgressReminderMaxMinutes;
     /** 这一份设置里被 {@link #HEADLESS_HELD_BACK} 扣下、沿用旧默认的键（界面的一份恒为空） */
     public final Set<String> heldBack;
 
@@ -102,6 +107,10 @@ public final class RuntimeFeatureSettings {
         schemaRouterEnabled = c.toolsSchemaRouterEnabled();
         costTrackingEnabled = c.costTrackingEnabled();
         cacheBreakDetectEnabled = c.cacheBreakDetectEnabled();
+        resumeOnChildReturn = c.resumeOnChildReturn();
+        noProgressReminder = c.noProgressReminder();
+        noProgressReminderFirstMinutes = c.noProgressReminderFirstMinutes();
+        noProgressReminderMaxMinutes = c.noProgressReminderMaxMinutes();
     }
 
     /** 界面用的一份：配置是什么就是什么 */
@@ -153,6 +162,9 @@ public final class RuntimeFeatureSettings {
         loop.cacheBreakDetectEnabled = cacheBreakDetectEnabled;
         // tools 数组稳定：关掉按任务关键词裁剪重型工具 schema（tools.schemaRouter.enabled，默认关）
         loop.setSchemaRouterEnabled(schemaRouterEnabled);
+        // WP13 子 Agent 通知与安全恢复（两项默认关）：返回后自动续接空闲会话、无进展提醒
+        loop.resumeOnChildReturn = resumeOnChildReturn;
+        loop.configureNoProgressReminder(noProgressReminder, noProgressReminderFirstMinutes, noProgressReminderMaxMinutes);
     }
 
     /** 上下文管理器上的几项（会话没有上下文管理器时什么都不做） */

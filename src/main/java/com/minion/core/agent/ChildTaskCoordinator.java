@@ -91,6 +91,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private final long revision;
     private final int maximum;
     private final Runner runner;
+    private final Runnable externalWake;
     private final Gson gson=new Gson();
     private final Map<String,Record> records=new LinkedHashMap<String,Record>();
     private final Map<String,Running> running=new HashMap<String,Running>();
@@ -105,9 +106,13 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private long dirtyDueAt;
 
     public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner)throws IOException{
+        this(root,taskId,revision,maxConcurrency,runner,null);
+    }
+    public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner,Runnable externalWake)throws IOException{
         this.root=root.toRealPath();this.taskId=required(taskId,"taskId");this.revision=revision;
         if(revision<1||maxConcurrency<1||maxConcurrency>16)throw new IllegalArgumentException("revision/concurrency非法（1..16）");
         this.maximum=maxConcurrency;this.capacity=maxConcurrency;this.runner=Objects.requireNonNull(runner);
+        this.externalWake=externalWake==null?new Runnable(){@Override public void run(){}}:externalWake;
         timer.scheduleWithFixedDelay(()->{synchronized(this){try{tick();}catch(Throwable e){failControl(e);}}},10,25,TimeUnit.MILLISECONDS);
     }
     /** 可选独立 journal；须在提交前绑定，禁止覆盖已有记录。已有记录用 restore。 */
@@ -349,7 +354,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     }
     /** 配置给出的并行度上限（agent.childConcurrency）：运行期 child_capacity 只能在 0..maximum 内调整 */
     public synchronized int maximum()throws Exception{ensureOpen();return maximum;}
-    public synchronized void setCapacity(int available)throws Exception{ensureOpen();if(available<0||available>maximum)throw new IllegalArgumentException("容量越界");capacity=available;notifyAll();}
+    public synchronized void setCapacity(int available)throws Exception{ensureOpen();if(available<0||available>maximum)throw new IllegalArgumentException("容量越界");capacity=available;signalWaiters();}
     public synchronized void cancel(String stepId,String reason)throws Exception{ensureOpen();Record r=records.get(stepId);if(r==null)throw new IOException("step不存在");
         if(!("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status)))
             throw new IOException("子任务 "+stepId+" 已是终态 ["+r.status+"]，child_cancel 没有改变任何东西；要放弃它请用 child_dismiss，要重跑请用 child_retry");
@@ -420,6 +425,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         while(condition.getAsBoolean()){long left=TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());if(left<=0)return false;wait(Math.max(1,left));}
         return true;
     }
+    public synchronized void wakeWaiters(){signalWaiters();}
+    private void signalWaiters(){notifyAll();externalWake.run();}
     @Override public synchronized void close(){if(closed)return;for(Record r:records.values())if("queued".equals(r.status)||"running".equals(r.status))stop(r,"cancelled","协调器关闭");closed=true;timer.shutdownNow();try{persist();}catch(Exception e){controlError=e.toString();}}
     private void persist()throws Exception{
         dirty=false;dirtyDueAt=0;
@@ -434,7 +441,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
             catch(Exception e){last=e;if(attempt>=2)break;try{Thread.sleep(100);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();break;}}
         }
         failControl(last);throw last;
-        }finally{notifyAll();}
+        }finally{signalWaiters();}
     }
     private void markDirty(){
         dirty=true;dirtyDueAt=System.currentTimeMillis()+PERSIST_COALESCE_MS;

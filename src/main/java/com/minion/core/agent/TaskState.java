@@ -28,6 +28,15 @@ public final class TaskState {
     /** Bounded, per-task automatic continuation at a safe tool-round boundary. */
     public int automaticContinuations;
     public static final int MAX_AUTOMATIC_CONTINUATIONS = 3;
+    /** 子 Agent 返回触发的自动续接次数（WP13）：同样有界；用户发来新输入即复位。 */
+    public int notificationContinuations;
+    public static final int NOTIFICATION_CONTINUATION_LIMIT = 3;
+    /** 主 Agent 空闲时，哪些暂停原因可以由子 Agent 的返回续接：只有响应流中断（stream_incomplete）。
+     *  这是既有口径里子 Agent 唯一会留下来继续跑的异常停点——模型请求失败等其余异常结束由
+     *  settleChildrenAfterFailedTurn 把子 Agent 一并取消，不存在「主 Agent 空闲、子 Agent 还在跑」；
+     *  用户停止、预算边界、无进展、Hook 拦截、等待用户、重启恢复都是明确的停点，子 Agent 返回不越过它们。 */
+    private static final java.util.Set<String> RESUMABLE_ON_CHILD_RETURN = java.util.Collections.unmodifiableSet(
+            new java.util.HashSet<String>(java.util.Arrays.asList("stream_incomplete")));
     /** null兼容旧控制记录；原始事件和旧会话不因缺字段而重写。 */
     public ContinuationBudget continuationBudget;
     public TaskWorkflow workflow;
@@ -151,6 +160,7 @@ public final class TaskState {
             automaticContinuations = 0;
             if (continuationBudget != null) continuationBudget.manualResume();
         }
+        notificationContinuations = 0;   // 用户的新输入开了新的窗口；只有自动续接才消耗自动续接的额度
         status = "running";
         pauseReason = null;
         pauseCode = null;
@@ -172,6 +182,21 @@ public final class TaskState {
         return "paused".equals(status) && "round_limit".equals(pauseCode) && id != null && objective != null
                 && (continuationBudget == null ? automaticContinuations < MAX_AUTOMATIC_CONTINUATIONS
                 : continuationBudget.permits(automaticContinuations));
+    }
+
+    /** 主 Agent 空闲时，子 Agent 的返回能不能把任务续接起来（WP13）：任务没做完、停在可续接的原因上、额度还没用完。只判定，不改状态。 */
+    public synchronized boolean notificationContinuationAllowed() {
+        return "paused".equals(status) && id != null && objective != null && RESUMABLE_ON_CHILD_RETURN.contains(pauseCode)
+                && notificationContinuations < NOTIFICATION_CONTINUATION_LIMIT;
+    }
+
+    /** 子 Agent 返回后的续接：不往对话里伪造用户消息；沿用当前任务、修订和证据。和工具轮次边界的自动续接一样有界。 */
+    public synchronized boolean beginNotificationContinuation() {
+        if (!notificationContinuationAllowed()) return false;
+        notificationContinuations++;
+        if (continuationBudget != null) continuationBudget.continued();
+        status = "running"; pauseCode = null; pauseReason = null; turnStartedAt = System.currentTimeMillis();
+        return true;
     }
 
     public synchronized void observeToolProgress(String tool, String args, boolean ok, String output, FileEvidence file) {
@@ -649,6 +674,7 @@ public final class TaskState {
         if("paused".equals(status)&&pauseReason!=null)b.append("\n暂停原因: ").append(clip(pauseReason,1000));
         if(pauseCode!=null)b.append("\n暂停代码: ").append(pauseCode);
         if(automaticContinuations>0)b.append("\n本任务安全自动续接: ").append(continuationBudget==null?automaticContinuations+"/"+MAX_AUTOMATIC_CONTINUATIONS:continuationBudget.describe(automaticContinuations));
+        if(notificationContinuations>0)b.append("\n子 Agent 返回触发的自动续接: ").append(notificationContinuations).append("/").append(NOTIFICATION_CONTINUATION_LIMIT);
         if(workflow!=null)b.append("\n版本化任务步骤:\n").append(clip(workflow.render(),6000));
         if(nextStep!=null||!checkpointFiles.isEmpty()) {
             b.append("\n已登记断点（文件存在/哈希不是语义正确性证明）:\n").append("范围: ").append(processedRange).append("\n下一步: ").append(currentNextStep()==null?"旧计划已失效或未登记；按最新要求重新判断，不重做已有证据证明完成的步骤":currentNextStep());

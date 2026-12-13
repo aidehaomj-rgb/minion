@@ -961,6 +961,9 @@ public class SubAgentLoop {
     long userWaitStartedAt() { return userWaitStartedAt; }
     long deadlineAtMillis() { return deadlineAtMillis; }
     void deadlineAtMillis(long at) { deadlineAtMillis = at; }
+    /** WP13：此刻在等什么——无进展提醒据此把「等待」排除在「卡住」之外。
+     *  permission = 高危确认冒泡到主界面、等用户决定（等完会把这一刻记成新进展）；null = 没在等。 */
+    String waitingReason() { return userWaitStartedAt > 0 ? "permission" : null; }
 
     private boolean compactChild(boolean force) {
         reportProgress();   // 压缩是多次串行摘要请求，可达数分钟：不刷心跳的话主 Agent 看到的 idleSeconds 一路虚高，像卡住

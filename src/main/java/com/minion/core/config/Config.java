@@ -292,13 +292,13 @@ public class Config {
     }
 
     /**
-     * v2.4 §4.7 CC 语义 Hook 系统。注意这三项目前<b>没有读取点</b>（2026-12-13 配置事实表核实）：
-     * Hook 执行与否取决于会话对 cc-hooks.json 的批准与插件 hook 的附着（HookSystem.enabled()），
-     * 超时与执行失败一律按 ask 处理；下面三项与离线预设里的同名键设了都不生效。开关目录里标为「未接线」。
+     * v2.4 §4.7 CC 语义 Hook 系统。hooks.enabled 与 hooks.timeoutBehavior 没有读取点：
+     * Hook 执行与否取决于会话对 cc-hooks.json 的批准、插件 hook 附着与 hooks.disableAll 总闸，
+     * 超时与执行失败一律按 ask 处理；前两个键在开关目录里标为「未接线」。
      */
     public boolean hooksEnabled() { return Boolean.parseBoolean(get("hooks.enabled", "false")); }
 
-    /** §4.7 应急总闸（未接线：取值器没有任何调用点，设 true 不会关掉 Hook；接线前不要指望它） */
+    /** §4.7 应急总闸：true 时不再启动任何 Hook；由 AgentLoop 绑定到 HookSystem，每次用到时现读 */
     public boolean hooksDisableAll() { return Boolean.parseBoolean(get("hooks.disableAll", "false")); }
 
     /** §4.7 超时/失败行为（未接线：只有 ask|deny 两种合法值，但 HookSystem 不读它，实际一律按 ask） */
@@ -489,6 +489,25 @@ public class Config {
 
     /** 子 Agent 转录每多少条事件写一次快照（agent.child.transcript.snapshotEvery，默认 20，夹 1..1000；状态变化 / 压缩 / 结束时总会写） */
     public int childTranscriptSnapshotEvery() { return clampInt(get("agent.child.transcript.snapshotEvery", "20"), 20, 1, 1000); }
+
+    /** WP13：子 Agent 返回时主 Agent 空闲，是否自动续接没做完的任务（agent.resumeOnChildReturn，默认关：基线门禁未过，只做 opt-in）。
+     *  只续接停在响应流中断上的任务（唯一一种子 Agent 会继续跑的异常停点），同一任务最多 3 次，不重放用户指令；
+     *  模型请求失败等其余异常结束、用户停止、预算边界、等待用户都不续。
+     *  单次运行的无界面模式（-p）进程跑完就退出，不支持，结束时会明说还有结果没处理。建会话 / 装载会话时读。 */
+    public boolean resumeOnChildReturn() { return Boolean.parseBoolean(get("agent.resumeOnChildReturn", "false")); }
+
+    /** WP13：子 Agent 无进展提醒（agent.noProgressReminder）：off 关（默认）/ ui 只在界面提醒 / model 另把提醒送进下一轮对话。
+     *  默认关：基线门禁未过只做 opt-in；model 档没有做过真实模型的 token / 时延实测，实测之前不要开。
+     *  等权限、等用户、已取消、已结束、旧执行的子 Agent 不提醒；无进展不是失败，不会自动停止。 */
+    public String noProgressReminder() {
+        String value = get("agent.noProgressReminder", "off");
+        value = value == null ? "off" : value.trim().toLowerCase(java.util.Locale.ROOT);
+        return "ui".equals(value) || "model".equals(value) ? value : "off";
+    }
+    /** 无进展多久后第一次提醒（分钟，夹 1..1440）；之后每次间隔翻倍，封顶 agent.noProgressReminder.maxMinutes */
+    public long noProgressReminderFirstMinutes() { return clampLong(get("agent.noProgressReminder.firstMinutes", "15"), 15L, 1L, 1440L); }
+    /** 无进展提醒的最大间隔（分钟，夹 1..10080）；比首次阈值还小时按首次阈值算 */
+    public long noProgressReminderMaxMinutes() { return clampLong(get("agent.noProgressReminder.maxMinutes", "240"), 240L, 1L, 10080L); }
 
     /** 团队回执投递失败多少次后进 dead_letter（team.outbox.maxAttempts，默认 300；之后仍可人工重投） */
     public int teamOutboxMaxAttempts() { return clampInt(get("team.outbox.maxAttempts", "300"), 300, 1, 100000); }

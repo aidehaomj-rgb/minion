@@ -177,6 +177,7 @@ final class ChildOrchestrationFacade {
         synchronized (agentLoop.backgroundLock) {
             if (agentLoop.backgroundClosed || agentLoop.backgroundChildren.size() >= AgentLoop.BACKGROUND_CHILD_MAX_PENDING) return false;
             agentLoop.backgroundChildren.put(job.childId, job);
+            agentLoop.backgroundFinalizing.add(job.childId);
             agentLoop.backgroundQueue.addLast(job);
         }
         pumpBackgroundChildren();
@@ -267,24 +268,33 @@ final class ChildOrchestrationFacade {
                     }
                     agentLoop.backgroundReturned++;
                 }
-                // 返回内容在下一轮安全检查点注入主对话（截断保护上下文）；子 agent 看不到主对话，
-                // 主 agent 也无需再去读完整记录文件才能拿到结论
+                // 先写通知台账，再在轮边界进入主对话；持久化失败时保留原有内存通道
                 child = agentLoop.session.taskState.child(job.childId);
-                agentLoop.pendingControlNotices.add(Message.taskControl("[后台子Agent返回] childId=" + job.childId
-                        + " mode=" + job.mode + " 状态=" + (child == null || child.status == null ? "" : child.status)
-                        + "\n" + clipNotice(result) + "\n请实际核对后用 AgentControl review(childId,note) 复核；"
-                        + "子Agent自报不是核验事实。"));
+                notifyChildCompletion(job,result);
             }
         } finally {
+            if(!job.completionNotified.get()){
+                TaskState.Child child=agentLoop.session.taskState.child(job.childId);
+                notifyChildCompletion(job,child==null?null:child.result);
+            }
             watchdog.interrupt();
             backgroundFinished(job);
             agentLoop.persistSession();
+            agentLoop.backgroundFinalizing.remove(job.childId);
         }
     }
 
     static String clipNotice(String text) {
         if (text == null) return "";
         return text.length() <= 4000 ? text : text.substring(0, 4000) + "…[已截断，完整内容见子Agent记录]";
+    }
+
+    private void notifyChildCompletion(AgentLoop.BackgroundChild job,String result){
+        TaskState.Child child=agentLoop.session.taskState.child(job.childId);
+        if(!agentLoop.publishChildCompletion(job,result))
+            agentLoop.pendingControlNotices.add(Message.taskControl("[后台子Agent返回] childId="+job.childId
+                    +" mode="+job.mode+" 状态="+(child==null||child.status==null?"":child.status)
+                    +"\n"+clipNotice(result)+"\n请实际核对后用 AgentControl review(childId,note) 复核；子Agent自报不是核验事实。"));
     }
 
     /** 收尾（幂等）：出表、归还名额、继续启动排队任务 */
@@ -307,6 +317,8 @@ final class ChildOrchestrationFacade {
                 agentLoop.backgroundRunning--;
                 if ("worker".equals(job.mode)) agentLoop.backgroundWorkersRunning--;
             }
+            agentLoop.backgroundLock.notifyAll();
+            if(!job.started)agentLoop.backgroundFinalizing.remove(job.childId);
         }
         pumpBackgroundChildren();
     }
@@ -346,12 +358,12 @@ final class ChildOrchestrationFacade {
         }
     }
 
-    /** 当前任务/修订下是否还有后台子任务在排队或运行 */
+    /** 当前根任务是否还有后台子任务；同一任务的在途旧修订也不能因用户补充而从等待视图消失。 */
     boolean backgroundChildrenBusy() {
         String task = agentLoop.session.taskState.id;
-        long revision = agentLoop.session.taskState.revision();
         synchronized (agentLoop.backgroundLock) {
-            for (AgentLoop.BackgroundChild job : agentLoop.backgroundChildren.values()) if (job.matches(task, revision)) return true;
+            for (AgentLoop.BackgroundChild job : agentLoop.backgroundChildren.values())
+                if (task != null && task.equals(job.taskId)) return true;
             return false;
         }
     }
@@ -370,18 +382,58 @@ final class ChildOrchestrationFacade {
         return child != null && child.isolatedOutput;
     }
 
-    /** 有界等待后台子任务结束（当前任务/修订）；可被中断。任一后台子任务出表、或协调队列里有需要处理的记录就提前醒，把剩余预算留给协调队列 */
+    void wakeBackgroundWaiters(){
+        synchronized(agentLoop.backgroundLock){agentLoop.backgroundLock.notifyAll();}
+    }
+
+    /** 在后台子任务出表或外部输入到达时立即返回；超时只作兜底。 */
+    void awaitBackgroundChange(long timeoutMillis) throws InterruptedException {
+        long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.max(0,timeoutMillis));
+        java.util.Set<String> before=new java.util.HashSet<String>();
+        synchronized(agentLoop.backgroundLock){
+            before.addAll(agentLoop.backgroundChildren.keySet());
+            while(!agentLoop.backgroundClosed&&!agentLoop.interrupted&&!agentLoop.hasPendingSupplements()&&backgroundChildrenBusy()){
+                long left=TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());
+                if(left<=0)return;
+                if(!before.isEmpty()&&!agentLoop.backgroundChildren.keySet().containsAll(before))return;
+                agentLoop.backgroundLock.wait(Math.max(1,left));
+            }
+        }
+    }
+
+    /** 有界等待后台子任务结束（当前任务）；可被中断。任一后台子任务出表、或协调队列里有需要处理的记录就提前醒，把剩余预算留给协调队列。
+     *  用户补充、用户停止、会话关闭同样立即返回（剩下的交给调用方在安全点处理），不在剩余预算里空转。 */
     void waitBackgroundChildren(long timeoutMillis) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + timeoutMillis;
-        java.util.Set<String> before = new java.util.HashSet<String>();
-        synchronized (agentLoop.backgroundLock) { before.addAll(agentLoop.backgroundChildren.keySet()); }
-        while (backgroundChildrenBusy()) {
-            long remain = deadline - System.currentTimeMillis();
-            if (remain <= 0) return;
-            synchronized (agentLoop.backgroundLock) { if (!before.isEmpty() && !agentLoop.backgroundChildren.keySet().containsAll(before)) return; }
-            ChildTaskHost host=agentLoop.childHost;
-            if(host!=null&&host.matches()&&host.hasRecords()&&!host.onlyExecuting()) return;
-            Thread.sleep(Math.min(200, remain));
+        long started = System.nanoTime();
+        String outcome = "settled";
+        try {
+            long deadline = started + TimeUnit.MILLISECONDS.toNanos(Math.max(0,timeoutMillis));
+            String task = agentLoop.session.taskState.id;
+            java.util.Set<String> before=new java.util.HashSet<String>();
+            synchronized (agentLoop.backgroundLock) {
+                for (AgentLoop.BackgroundChild job : agentLoop.backgroundChildren.values())
+                    if (task != null && task.equals(job.taskId)) before.add(job.childId);
+            }
+            while (backgroundChildrenBusy()) {
+                long remain = TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());
+                if (remain <= 0) { outcome = "timeout"; return; }
+                ChildTaskHost host=agentLoop.childHost;
+                if(host!=null&&host.matches()&&host.hasRecords()&&!host.onlyExecuting()) { outcome = "coordinator"; return; }
+                awaitBackgroundChange(remain);
+                if (agentLoop.backgroundClosed) { outcome = "closing"; return; }
+                if (agentLoop.interrupted || Thread.currentThread().isInterrupted()) { outcome = "interrupted"; return; }
+                if (agentLoop.hasPendingSupplements()) { outcome = "input"; return; }
+                synchronized (agentLoop.backgroundLock) {
+                    // 进来之后有后台子任务出表：立即返回，不等还在跑的其余几个（开发说明 §6.6 的门禁场景「一个完成立即继续」）。
+                    // awaitBackgroundChange 自己也是这样醒的；这里不接住的话，外层循环会拿剩下的任务再等一遍，直到全部返回或超时
+                    if (!before.isEmpty() && !agentLoop.backgroundChildren.keySet().containsAll(before)) { outcome = "child_returned"; return; }
+                }
+            }
+        } finally {
+            // WP13 §6.5-7：等了多久、为什么醒，记一行（只记时长和原因，不记正文）；被中断那一趟也记
+            DiagnosticLog.info("child-wait", "scope=background budgetMs=" + Math.max(0,timeoutMillis)
+                    + " waitedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                    + " reason=" + outcome);
         }
     }
 
@@ -723,7 +775,8 @@ final class ChildOrchestrationFacade {
         TaskState.Child child=agentLoop.session.taskState.child(id);
         if(child==null||!agentLoop.session.taskState.id.equals(child.taskId)) return "只能恢复当前任务的子Agent";
         if(child.coordinatedStep!=null)return "受协调器管理的子任务需AgentControl child_status/child_retry，禁止绕过scope/attempt重复执行";
-        if(agentLoop.activeChildren.containsKey(id)) return "子Agent仍在运行";
+        if(agentLoop.activeChildren.containsKey(id)||agentLoop.backgroundFinalizing.contains(id))
+            return "子Agent上一次运行尚未完全退出，不能重入";
         // 只因核验器不可用而登记为“已返回待复核”的子 Agent 其实没有被核验过：仍允许恢复续跑
         //（它以前算失败，本来就能恢复；否则主 Agent 只能复核或从头重试）
         boolean unverifiedReturn="returned_needs_review".equals(child.status)
@@ -746,7 +799,8 @@ final class ChildOrchestrationFacade {
             return ToolResult.errorWithoutSideEffects("只能续跑当前任务的子Agent");
         if(child.coordinatedStep!=null)
             return ToolResult.errorWithoutSideEffects("协调记录必须保留scope/attempt契约，不能绕过协调器续跑；失败后核对副作用并child_retry");
-        if(agentLoop.activeChildren.containsKey(id))return ToolResult.errorWithoutSideEffects("子Agent仍在运行，运行中补充请用child_steer");
+        if(agentLoop.activeChildren.containsKey(id)||agentLoop.backgroundFinalizing.contains(id))
+            return ToolResult.errorWithoutSideEffects("子Agent上一次运行尚未完全退出，不能续跑；运行中补充请用child_steer");
         if(!"returned_needs_review".equals(child.status)&&!"reviewed".equals(child.status))
             return ToolResult.errorWithoutSideEffects("child_continue 仅用于已返回/已复核的子Agent；失败、取消或超时请核对副作用后child_retry");
         if(agentLoop.childContinuationNotes.putIfAbsent(id,note)!=null)
@@ -905,7 +959,8 @@ final class ChildOrchestrationFacade {
             final ChildTaskHost[] owner=new ChildTaskHost[1];
             owner[0]=new ChildTaskHost(java.nio.file.Paths.get(agentLoop.workspace.workDir()),agentLoop.session.id,agentLoop.session.taskState,
                     Math.max(1,Math.min(16,agentLoop.childConcurrency)),
-                    (assignment,cancellation)->executeCoordinatedChild(owner[0],assignment,cancellation),agentLoop::persistSession);
+                    (assignment,cancellation)->executeCoordinatedChild(owner[0],assignment,cancellation),agentLoop::persistSession,
+                    this::wakeBackgroundWaiters);
             agentLoop.childHost=owner[0];
         }return agentLoop.childHost;
     }
