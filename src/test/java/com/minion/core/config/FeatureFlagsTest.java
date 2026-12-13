@@ -134,4 +134,51 @@ public class FeatureFlagsTest {
         assertTrue(filtered.contains("secret.store.v2"));
         assertFalse(filtered.contains("read.ccSemantics"));
     }
+
+    /** 命令行 --config 的覆盖不写文件：来源要照实说。以前报成「config.properties（显式）」，用户照着去找，文件里没有那一行
+     *  （2026-12-13 配置事实表） */
+    @Test public void transientOverrideIsReportedAsSuch() throws Exception {
+        Path dir = tmp.newFolder().toPath();
+        Config config = Config.load(dir, "/featureflags-test.properties");
+        FeatureFlags flags = new FeatureFlags(config);
+        assertFalse(flags.enabled("team.enabled"));
+        assertEquals("默认值（legacy）", flags.source("team.enabled"));
+        ConfigOverrides.apply(config, java.util.Arrays.asList("team.enabled=true"));
+        assertTrue(flags.enabled("team.enabled"));
+        assertEquals("运行期覆盖（--config）", flags.source("team.enabled"));
+        assertTrue(flags.render("team.enabled").contains("运行期覆盖（--config）"));
+        assertFalse("覆盖不写文件", new String(Files.readAllBytes(dir.resolve("config.properties")), StandardCharsets.UTF_8)
+                .contains("team.enabled=true"));
+        // 空值的覆盖视同没给（与 get() 一致）
+        ConfigOverrides.apply(config, java.util.Arrays.asList("team.enabled="));
+        assertFalse(flags.enabled("team.enabled"));
+        assertEquals("默认值（legacy）", flags.source("team.enabled"));
+    }
+
+    /** 秘密一类的键只显示有没有设置；额度键（maxTokens 等）是数量不是凭据，照常显示 */
+    @Test public void secretsAreMaskedInTheView() throws Exception {
+        FeatureFlags flags = new FeatureFlags(configWith("mcp.ssl.trustStorePassword=s3cret-pw\n"));
+        String view = flags.render("trustStorePassword");
+        assertFalse("口令不能出现在视图里: " + view, view.contains("s3cret-pw"));
+        assertTrue(view.contains("(已设置)"));
+        assertTrue(view.contains("config.properties（显式）"));
+        assertFalse(FeatureFlags.secretKey("agent.run.maxTokens"));
+        assertFalse(FeatureFlags.secretKey("agent.child.maxTokensPerRun"));
+        assertFalse(FeatureFlags.secretKey("agent.task.tokenBudget"));
+        assertTrue(FeatureFlags.secretKey("model.key"));
+        assertEquals("30000000", FeatureFlags.display("agent.run.maxTokens", "30000000"));
+        assertEquals("(空)", FeatureFlags.display("model.key", " "));
+        assertEquals("changeit", FeatureFlags.display("x", "changeit"));
+    }
+
+    /** 目录里没有读取点的开关：视图标「未接线」，不让人以为设了就生效（2026-12-13 配置事实表） */
+    @Test public void unwiredSwitchesAreMarkedInTheView() throws Exception {
+        FeatureFlags flags = new FeatureFlags(configWith("hooks.timeoutBehavior=deny\n"));
+        String view = flags.render("hooks.timeoutBehavior");
+        assertTrue(view, view.contains("deny"));
+        assertTrue(view, view.contains("[未接线：设了不生效]"));
+        assertFalse(flags.render("team.enabled").contains("未接线"));
+        assertFalse(FeatureFlags.wired("hooks.enabled"));
+        assertTrue(FeatureFlags.wired("credentials.protect"));
+    }
 }

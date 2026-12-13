@@ -117,6 +117,12 @@ public class Config {
     /** classpath 默认值（无外部覆盖时）；FeatureFlags 判断「显式配置 vs 默认」用（§13.1） */
     public String defaultOf(String key) { return resourceDefaults.get(key); }
 
+    /** 这个键本次运行有没有被 --config 覆盖（不写文件；/config 报来源用）。空值的覆盖视同没给，与 get() 一致 */
+    public boolean isTransient(String key) {
+        String value = transientOverrides.get(key);
+        return value != null && !value.isEmpty();
+    }
+
     /** 以前缀枚举配置键（§1.1 单价表 cost.price.* 注册用）；含 classpath 默认与外部覆盖 */
     public java.util.Set<String> keysWithPrefix(String prefix) {
         java.util.Set<String> out = new java.util.HashSet<String>();
@@ -252,15 +258,16 @@ public class Config {
     }
 
     /**
-     * v2.4 §4.7 CC 语义 Hook 系统（hooks.enabled 默认 false=legacy 不启用；replica-offline 开启）。
-     * 启用后仍需会话内批准 cc-hooks.json 快照；hooks.disableAll 为应急总闸（true 时强制关）。
+     * v2.4 §4.7 CC 语义 Hook 系统。注意这三项目前<b>没有读取点</b>（2026-12-13 配置事实表核实）：
+     * Hook 执行与否取决于会话对 cc-hooks.json 的批准与插件 hook 的附着（HookSystem.enabled()），
+     * 超时与执行失败一律按 ask 处理；下面三项与离线预设里的同名键设了都不生效。开关目录里标为「未接线」。
      */
     public boolean hooksEnabled() { return Boolean.parseBoolean(get("hooks.enabled", "false")); }
 
-    /** §4.7 应急总闸：true 时 Hook 系统整体关闭（优先于 hooks.enabled） */
+    /** §4.7 应急总闸（未接线：取值器没有任何调用点，设 true 不会关掉 Hook；接线前不要指望它） */
     public boolean hooksDisableAll() { return Boolean.parseBoolean(get("hooks.disableAll", "false")); }
 
-    /** §4.7 超时/失败行为：仅 ask|deny（无 continue 放行分支）；非法值回落 ask */
+    /** §4.7 超时/失败行为（未接线：只有 ask|deny 两种合法值，但 HookSystem 不读它，实际一律按 ask） */
     public String hooksTimeoutBehavior() {
         String v = get("hooks.timeoutBehavior", "ask").toLowerCase(java.util.Locale.ROOT);
         return "deny".equals(v) ? "deny" : "ask";

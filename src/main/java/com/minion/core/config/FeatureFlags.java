@@ -127,6 +127,8 @@ public final class FeatureFlags {
             {"plugins.requireSignature", "false", "W8 离线分发与验签", "立即", false},
             {"plugins.scriptTools.readOnlySkipConfirm", "false", "W7 声明式脚本工具", "重启", false},
             {"mcp.ssl.trustStore", "", "W10 MCP 协议加固", "重启", false},
+            // 密钥库口令：/config 里只显示有没有设置（display），值不进展示
+            {"mcp.ssl.trustStorePassword", "changeit", "W10 MCP 协议加固", "重启", false},
             {"agent.child.permissionBubble", "true", "W13 子 Agent 权限冒泡", "新会话", false},
             {"memory.autoApproveVerified", "false", "W16 AutoDream 长期记忆", "立即", false},
             {"memory.llmRecall.enabled", "false", "W16 AutoDream 长期记忆", "新会话", false},
@@ -140,6 +142,28 @@ public final class FeatureFlags {
     public static List<Flag> catalog() { return new ArrayList<Flag>(CATALOG.values()); }
 
     public static boolean known(String key) { return CATALOG.containsKey(key); }
+
+    /**
+     * 目录里登记了、实现里却没有读取点的开关（2026-12-13 配置事实表逐个核实）：写进 config.properties、
+     * settings.json 或离线预设都不会改变行为。留在目录里是为了让 /config 把它们标出来，不再让人以为设了就生效；
+     * 接了线就从这里删掉——ConfigFactTableTest 核对这张表与代码一致。清理目录还是接线，另行决定。
+     *
+     * <ul>
+     *   <li>hooks.enabled / hooks.timeoutBehavior：Hook 执行与否取决于会话批准与插件附着（HookSystem.enabled()），
+     *       超时与执行失败一律按 ask 处理，都不看这两项；</li>
+     *   <li>tools.maxConcurrency / bash.autoBackground / bash.sessionEnv.enabled /
+     *       mcp.trustedConcurrencyServers / session.cleanupPeriodDays：没有任何代码读；</li>
+     *   <li>skills.shellInjection：技能能不能内联 shell 由技能来源决定（Skill.shellInjectionAllowed），不看这一项；</li>
+     *   <li>glob.ccSemantics：没有任何代码读。</li>
+     * </ul>
+     */
+    static final java.util.Set<String> UNWIRED = Collections.unmodifiableSet(new java.util.HashSet<String>(
+            java.util.Arrays.asList("hooks.enabled", "hooks.timeoutBehavior", "tools.maxConcurrency", "bash.autoBackground",
+                    "bash.sessionEnv.enabled", "mcp.trustedConcurrencyServers", "skills.shellInjection",
+                    "session.cleanupPeriodDays", "glob.ccSemantics")));
+
+    /** 这个开关有没有读取点（{@link #UNWIRED} 里的没有：设了不生效） */
+    public static boolean wired(String key) { return !UNWIRED.contains(key); }
 
     private final Config config;
     /** 会话内存覆盖（最高层）：/config override 与测试注入用 */
@@ -164,6 +188,9 @@ public final class FeatureFlags {
     /** 来源追溯：会话内存覆盖 / settings 分层链（§13.1）/ config.properties（显式覆盖默认）/ 默认值（legacy） */
     public String source(String key) {
         if (overrides.containsKey(key)) return "会话内存覆盖";
+        // 命令行 --config 只在本次运行期生效、不写文件；以前被报成「config.properties（显式）」，
+        // 用户照着提示去改文件，找不到那一行（2026-12-13 配置事实表）
+        if (config.isTransient(key)) return "运行期覆盖（--config）";
         // §13.1 分层链命中 → 报告层名（企业策略/用户/项目/本地/CLI/环境变量）
         com.minion.core.config.SettingsChain chain = config.settingsChain();
         if (chain != null) {
@@ -189,13 +216,28 @@ public final class FeatureFlags {
     /** 清除全部会话覆盖（config 重载/新会话时失效相关缓存） */
     public void clearOverrides() { overrides.clear(); }
 
-    /** /config 展示：值 + 来源 + 生效范围（+ 安全例外标注）；keyFilter 为空展示全部 */
+    /** 值是秘密的键：最后一段是 key / token / apikey，或以 password / passwd / secret 结尾，或带 credential。
+     *  maxTokens、tokenBudget 这类额度键不算（它们是数量，不是凭据） */
+    static boolean secretKey(String key) {
+        String last = key.substring(key.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
+        return last.equals("key") || last.equals("token") || last.equals("apikey") || last.contains("credential")
+                || last.endsWith("password") || last.endsWith("passwd") || last.endsWith("secret");
+    }
+
+    /** /config 与 Config 工具显示的值：秘密一类的键只显示有没有设置 */
+    static String display(String key, String value) {
+        if (!secretKey(key)) return value;
+        return value == null || value.trim().isEmpty() ? "(空)" : "(已设置)";
+    }
+
+    /** /config 展示：值 + 来源 + 生效范围（+ 安全例外标注；没有读取点的开关标「未接线」）；keyFilter 为空展示全部 */
     public String render(String keyFilter) {
         StringBuilder sb = new StringBuilder("FeatureFlags（值 ← 来源 | 生效范围）\n");
         for (Flag f : CATALOG.values()) {
             if (keyFilter != null && !keyFilter.isEmpty() && !f.key.contains(keyFilter)) continue;
-            sb.append(String.format("%-34s %-8s ← %-24s | %s%s%n", f.key, value(f.key), source(f.key), f.scope,
-                    f.securityException ? "  [安全修复例外]" : ""));
+            sb.append(String.format("%-34s %-8s ← %-24s | %s%s%s%n", f.key, display(f.key, value(f.key)), source(f.key),
+                    f.scope, f.securityException ? "  [安全修复例外]" : "",
+                    wired(f.key) ? "" : "  [未接线：设了不生效]"));
         }
         return sb.toString();
     }

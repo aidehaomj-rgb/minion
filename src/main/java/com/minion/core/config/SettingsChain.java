@@ -91,12 +91,14 @@ public final class SettingsChain {
         return null;
     }
 
-    /** 命中层名（来源追溯）；未命中 null */
+    /** 命中层名（来源追溯）；未命中 null。只认 resolve() 真会用上的那一层：值为空的层会被 resolve 跳过，不算命中 */
     public String sourceOf(String key) {
         String canonical = canonicalKey(key);
         for (int i = layers.size() - 1; i >= 0; i--) {
             Layer l = layers.get(i);
-            if (l.flat.containsKey(canonical) || l.flat.containsKey(key)) return l.name;
+            String v = l.flat.get(canonical);
+            if (v == null) v = l.flat.get(key);
+            if (v != null && !v.isEmpty()) return l.name;
         }
         return null;
     }
