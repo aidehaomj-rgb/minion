@@ -349,7 +349,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     }
     /** 配置给出的并行度上限（agent.childConcurrency）：运行期 child_capacity 只能在 0..maximum 内调整 */
     public synchronized int maximum()throws Exception{ensureOpen();return maximum;}
-    public synchronized void setCapacity(int available)throws Exception{ensureOpen();if(available<0||available>maximum)throw new IllegalArgumentException("容量越界");capacity=available;}
+    public synchronized void setCapacity(int available)throws Exception{ensureOpen();if(available<0||available>maximum)throw new IllegalArgumentException("容量越界");capacity=available;notifyAll();}
     public synchronized void cancel(String stepId,String reason)throws Exception{ensureOpen();Record r=records.get(stepId);if(r==null)throw new IOException("step不存在");
         if(!("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status)))
             throw new IOException("子任务 "+stepId+" 已是终态 ["+r.status+"]，child_cancel 没有改变任何东西；要放弃它请用 child_dismiss，要重跑请用 child_retry");
@@ -406,10 +406,27 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         if(timeoutMillis<0||timeoutMillis>30000)throw new IllegalArgumentException("等待须为0..30000ms");long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         while(!running.isEmpty()){long left=TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());if(left<=0)return false;wait(Math.max(1,left));}return true;
     }
+    /**
+     * 条件等待（2026-12-13 WP13）：在协调器的监视器上等条件变假，取代 child_wait 的 50ms 轮询。
+     * 协调器里任何状态变更（执行结束、物理线程退出、超时、取消、容量调整、复核 / 驳回 / 重试）都会 notifyAll，
+     * 醒来后重新问条件，抵御虚假唤醒；25ms tick 只留作超时兜底。相对截止用 System.nanoTime() 算。
+     * 条件由调用方给，读协调器状态的方法都是可重入的同步方法，可以在持有监视器时问。
+     * 返回 false = 到期时条件仍为真；0ms 只问一次、不阻塞。被中断时照旧抛 InterruptedException
+     */
+    public synchronized boolean awaitCondition(java.util.function.BooleanSupplier condition,long timeoutMillis)throws InterruptedException{
+        if(condition==null)throw new IllegalArgumentException("等待条件不能为空");
+        if(timeoutMillis<0||timeoutMillis>30000)throw new IllegalArgumentException("等待须为0..30000ms");
+        long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while(condition.getAsBoolean()){long left=TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());if(left<=0)return false;wait(Math.max(1,left));}
+        return true;
+    }
     @Override public synchronized void close(){if(closed)return;for(Record r:records.values())if("queued".equals(r.status)||"running".equals(r.status))stop(r,"cancelled","协调器关闭");closed=true;timer.shutdownNow();try{persist();}catch(Exception e){controlError=e.toString();}}
     private void persist()throws Exception{
         dirty=false;dirtyDueAt=0;
         version++;   // 任何状态变更都会走到这里：快照缓存随之失效
+        // 2026-12-13 WP13：所有状态变更都会走到这里——状态先固化、落盘（或记下落盘失败），然后才叫醒等条件的人（finally 里）。
+        // 以前只有执行线程结束时 notifyAll，取消、容量调整、复核这些都靠 25ms tick 兜底
+        try{
         if(journal==null)return;
         Exception last=null;
         for(int attempt=0;;attempt++){   // Windows 上杀毒/索引器短暂占用目标文件就会让一次 move 失败：有界重试后再放弃
@@ -417,6 +434,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
             catch(Exception e){last=e;if(attempt>=2)break;try{Thread.sleep(100);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();break;}}
         }
         failControl(last);throw last;
+        }finally{notifyAll();}
     }
     private void markDirty(){
         dirty=true;dirtyDueAt=System.currentTimeMillis()+PERSIST_COALESCE_MS;

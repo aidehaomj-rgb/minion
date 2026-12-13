@@ -248,8 +248,10 @@ public final class ChildTaskHost implements AutoCloseable {
             mode=mode.trim().toLowerCase(Locale.ROOT);
             if(!Arrays.asList("any","all").contains(mode))
                 return ToolResult.errorWithoutSideEffects("child_wait mode只支持any（任一返回/失败即醒）或all（所有执行静止后醒）");
-            long end=System.nanoTime()+java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeout);
-            do{if(!shouldWait(mode))break;Thread.sleep(50);}while(System.nanoTime()<end);
+            // 2026-12-13 WP13：条件等待，不再 50ms 轮询。子任务结束、线程退出、取消、容量变化时协调器会叫醒这里；
+            // 参数和返回的 JSON 与以前相同（0ms 只查一次，上限 30 秒）
+            final String waitMode=mode;
+            coordinator.awaitCondition(()->shouldWait(waitMode),timeout);
             return ToolResult.success(status(number(args,"offset",0),number(args,"limit",8)).toString());
         }
         if(note.trim().isEmpty())return ToolResult.errorWithoutSideEffects("协调控制必须有note实际依据");
