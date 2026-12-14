@@ -451,7 +451,7 @@ public final class AutoDreamExtractor {
         Decision(boolean eligible, String reason) { this.eligible = eligible; this.reason = reason; }
     }
 
-    /** 精排用的头行：type | path | 首行内容（与 MemoryRecall 的清单行同一格式） */
+    /** 精排（MemoryRecallReranker）用的头行：type | path | 首行内容（与 MemoryRecall 的清单行同一格式） */
     public static String header(ProjectMemoryStore.Entry entry) {
         String path = entry.location == null || entry.location.isEmpty()
                 ? ".minion/memory/entries/" + entry.id + ".md" : entry.location;

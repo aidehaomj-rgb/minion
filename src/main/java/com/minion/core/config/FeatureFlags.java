@@ -135,6 +135,9 @@ public final class FeatureFlags {
             {"agent.child.permissionBubble", "true", "W13 子 Agent 权限冒泡", "新会话", false},
             {"memory.autoApproveVerified", "false", "W16 AutoDream 长期记忆", "立即", false},
             {"memory.llmRecall.enabled", "false", "W16 AutoDream 长期记忆", "新会话", false},
+            // ===== 2026-12-14 能力补齐 WP6：记忆精排的预算（数值，不是开关；只在 memory.llmRecall.enabled 打开时起作用） =====
+            {"memory.llmRecall.timeoutMs", "5000", "能力补齐-WP6", "新会话", false},
+            {"memory.llmRecall.maxTokens", "256", "能力补齐-WP6", "新会话", false},
             {"trace.enabled", "true", "W18 任务时间轴", "新会话", false},
             // ===== 2026-12-13 能力补齐 WP13：子 Agent 通知与安全恢复 =====
             // 两个都默认关：真实模型 / Win7 基线门禁（WP0）未过，新行为只做 opt-in（开发说明 WP0 节）。

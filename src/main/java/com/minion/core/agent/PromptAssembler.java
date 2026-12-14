@@ -108,8 +108,9 @@ final class PromptAssembler {
                             ?root.relativize(normalized).toString():null;
                 }catch(RuntimeException outside){memoryScope.path=null;}
             }
-            // W16 精排开着：词法多召回几条交给模型挑（挑不出来就还是词法结果）；关着（默认）是原来的 3 条
-            List<ProjectMemoryStore.Entry> memoryHits = agentLoop.llmRecallEnabled ? com.minion.core.context.MemoryRecall.rerank(agentLoop.llm == null ? null : agentLoop.llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW), memory.recall(recallQueries, com.minion.core.context.MemoryRecall.RERANK_POOL, memoryScope), userText) : memory.recall(recallQueries, 3,memoryScope);
+            // W16 / WP6 精排开着：词法 top 8 加上补齐的已核验候选（总共不超过 20 条，词法零命中也能形成候选）交给审查角色的模型挑，
+            // 整次墙钟超时、不等限流；没拿到结论（超时 / 限流 / 退避中）就保留词法结果。关着（默认）是原来的 3 条
+            List<ProjectMemoryStore.Entry> memoryHits = agentLoop.llmRecallEnabled ? agentLoop.memoryReranker.rerank(agentLoop.llm == null ? null : agentLoop.llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW), memory, recallQueries, memoryScope, userText, shownMemory).hits : memory.recall(recallQueries, 3,memoryScope);
             if (memoryHits.isEmpty() && !agentLoop.recallSameTaskOnly && generalDecisionRecall(userText)) {
                 for (ProjectMemoryStore.Entry entry : memory.list()) {
                     if (entry.verified && "decision".equals(entry.type)) memoryHits.add(entry);

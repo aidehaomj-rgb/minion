@@ -146,6 +146,104 @@ public class AgentMemoryRecallTest {
         assertNotEquals("和词法顺序不一样才算排过", offOrder.subList(0, 2), onOrder);
     }
 
+    /** WP6：记忆是英文、问题是中文——词法一条都找不到；候选池里补齐的候选交给模型，挑对了照样注入（旧实现在这里什么都不会注入） */
+    @Test public void crossLanguageMemoryIsInjectedThroughTheRerankWithoutLexicalOverlap() throws Exception {
+        Path app = tmp.newFolder("xlang-app").toPath();
+        Path project = tmp.newFolder("xlang-project").toPath();
+        ProjectMemoryStore memory = new ProjectMemoryStore(project);
+        for (String text : new String[]{"周报约定：周报固定周五下午提交", "数据库约定：备份在凌晨两点执行"}) {
+            ProjectMemoryStore.Entry e = memory.remember("project", text, "用户明确要求");
+            memory.setVerified(e.id, true);
+        }
+        final ProjectMemoryStore.Entry english = memory.remember("project",
+                "Deploy convention: stop the service before replacing the jar, then check the startup log", "用户明确要求");
+        memory.setVerified(english.id, true);
+        String question = "部署替换包之前要先做什么";
+        assertTrue("前提：词法找不到任何一条", memory.search(question, 8).isEmpty());
+        final int[] reranks = {0};
+        FakeLlmClient on = new FakeLlmClient() {
+            @Override public String quickComplete(List<Message> messages, String systemPrompt, int maxTokens, long timeoutMillis) {
+                reranks[0]++;
+                for (String line : messages.get(messages.size() - 1).content.split("\n"))
+                    if (line.matches("\\d+\\. .*" + english.id + "\\.md.*")) return "[" + line.substring(0, line.indexOf('.')) + "]";
+                return "[]";
+            }
+        };
+        on.addTurn("收到"); on.addTurn("收到");
+        AgentLoop loop = loop(project, app, on);
+        loop.setLlmRecallEnabled(true);
+        try {
+            loop.runUserTurn("你好");
+            assertEquals("新对话的开头已经把这几条列为已核验索引：没有别的可排，不请求", 0, reranks[0]);
+            loop.runUserTurn(question);
+        } finally { loop.shutdown(); }
+        assertEquals("词法零命中也形成候选、问了一次模型", 1, reranks[0]);
+        assertTrue(lastRequest(on), lastRequest(on).contains("[项目记忆 " + english.id));
+    }
+
+    /** WP6：精排请求超时时保留词法结果，顺序和开关关着时一样，回合照常完成 */
+    @Test public void aRerankTimeoutKeepsTheLexicalMemoriesInTheDefaultOrder() throws Exception {
+        Path app = tmp.newFolder("timeout-app").toPath();
+        Path project = tmp.newFolder("timeout-project").toPath();
+        ProjectMemoryStore memory = new ProjectMemoryStore(project);
+        List<String> ids = new ArrayList<String>();
+        for (String text : new String[]{"部署约定：先停服务再替换 jar，最后看启动日志", "周报约定：周报固定周五下午提交",
+                "数据库约定：备份在凌晨两点执行"}) {
+            ProjectMemoryStore.Entry e = memory.remember("project", text, "用户明确要求");
+            memory.setVerified(e.id, true);
+            ids.add(e.id);
+        }
+        String question = "部署和周报的约定是什么";
+        FakeLlmClient off = new FakeLlmClient(); off.addTurn("收到"); off.addTurn("收到");
+        AgentLoop loopOff = loop(project, app, off);
+        try { loopOff.runUserTurn("你好"); loopOff.runUserTurn(question); } finally { loopOff.shutdown(); }
+        List<String> offOrder = recallOrder(lastRequest(off), ids);
+
+        final int[] reranks = {0};
+        FakeLlmClient slow = new FakeLlmClient() {
+            @Override public String quickComplete(List<Message> messages, String systemPrompt, int maxTokens, long timeoutMillis)
+                    throws com.minion.core.llm.LlmException {
+                reranks[0]++;
+                throw new com.minion.core.llm.LlmException(com.minion.core.llm.LlmException.Type.TIMEOUT, "预算化短问答超时", false);
+            }
+        };
+        slow.addTurn("收到"); slow.addTurn("收到");
+        AgentLoop loopOn = loop(project, app, slow);
+        loopOn.setLlmRecallEnabled(true);
+        try { loopOn.runUserTurn("你好"); loopOn.runUserTurn(question); } finally { loopOn.shutdown(); }
+        assertEquals(1, reranks[0]);
+        assertEquals("超时之后给的就是默认路径的词法结果", offOrder, recallOrder(lastRequest(slow), ids));
+        assertEquals("两个回合的主请求都照常发出", off.requests.size(), slow.requests.size());
+    }
+
+    /** WP6：写到会话上的精排预算（整次墙钟超时、输出上限）就是那次请求实际用的 */
+    @Test public void theRerankBudgetOnTheLoopIsWhatTheRequestUses() throws Exception {
+        Path app = tmp.newFolder("budget-app").toPath();
+        Path project = tmp.newFolder("budget-project").toPath();
+        ProjectMemoryStore memory = new ProjectMemoryStore(project);
+        for (String text : new String[]{"部署约定：先停服务再替换 jar", "周报约定：周报固定周五下午提交",
+                "数据库约定：备份在凌晨两点执行"}) {
+            ProjectMemoryStore.Entry e = memory.remember("project", text, "用户明确要求");
+            memory.setVerified(e.id, true);
+        }
+        final List<Long> deadlines = new ArrayList<Long>();
+        final List<Integer> caps = new ArrayList<Integer>();
+        FakeLlmClient on = new FakeLlmClient() {
+            @Override public String quickComplete(List<Message> messages, String systemPrompt, int maxTokens, long timeoutMillis) {
+                deadlines.add(timeoutMillis);
+                caps.add(maxTokens);
+                return "[1]";
+            }
+        };
+        on.addTurn("收到"); on.addTurn("收到");
+        AgentLoop loop = loop(project, app, on);
+        loop.setLlmRecallEnabled(true);
+        loop.configureLlmRecall(2500L, 128);
+        try { loop.runUserTurn("你好"); loop.runUserTurn("部署和周报的约定是什么"); } finally { loop.shutdown(); }
+        assertEquals(java.util.Collections.singletonList(2500L), deadlines);
+        assertEquals(java.util.Collections.singletonList(128), caps);
+    }
+
     /** 请求里「[项目记忆 id …」出现的先后 */
     private static List<String> recallOrder(String request, List<String> ids) {
         List<String[]> found = new ArrayList<String[]>();

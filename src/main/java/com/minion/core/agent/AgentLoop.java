@@ -88,6 +88,14 @@ public class AgentLoop {
     volatile boolean llmRecallEnabled=false;
     public void setLlmRecallEnabled(boolean enabled){llmRecallEnabled=enabled;}
     public boolean llmRecallEnabled(){return llmRecallEnabled;}
+    /** WP6：记忆精排器，按会话一个（任务级缓存 + 会话失败退避）；候选池、硬超时和降级都在里面 */
+    final com.minion.core.context.MemoryRecallReranker memoryReranker=new com.minion.core.context.MemoryRecallReranker();
+    volatile long llmRecallTimeoutMs=com.minion.core.context.MemoryRecallReranker.DEFAULT_TIMEOUT_MS;
+    volatile int llmRecallMaxTokens=com.minion.core.context.MemoryRecallReranker.DEFAULT_MAX_TOKENS;
+    /** 精排那一次侧路请求的整次墙钟超时（毫秒）与输出上限（token）：memory.llmRecall.timeoutMs / maxTokens */
+    public void configureLlmRecall(long timeoutMs,int maxTokens){llmRecallTimeoutMs=timeoutMs;llmRecallMaxTokens=maxTokens;memoryReranker.configure(timeoutMs,maxTokens);}
+    public long llmRecallTimeoutMs(){return llmRecallTimeoutMs;}
+    public int llmRecallMaxTokens(){return llmRecallMaxTokens;}
     /** 两次有明确执行计划但无动作后升级协议，不能靠反复“继续”耗尽上下文。 */
     private static final int ACTION_RECOVERY_AFTER = 2;
     /** 核验器格式故障不能批准完成，但也不应在首次故障时丢下仍可执行的任务。 */

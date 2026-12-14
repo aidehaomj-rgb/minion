@@ -32,6 +32,8 @@ public class RuntimeFeatureSettingsTest {
             + "agent.child.maxEmptyRounds=4\n"
             + "memory.episodes.enabled=false\n"
             + "memory.llmRecall.enabled=true\n"
+            + "memory.llmRecall.timeoutMs=2500\n"
+            + "memory.llmRecall.maxTokens=128\n"
             + "retry.profile=cc\n"
             + "llm.autoContinue.enabled=false\n"
             + "llm.escalatedMaxTokens=12345\n"
@@ -97,6 +99,9 @@ public class RuntimeFeatureSettingsTest {
         assertEquals(s.childMaxEmptyRounds, loop.childMaxEmptyRounds);
         assertEquals(s.episodeMemoryEnabled, loop.episodeMemoryEnabled);
         assertEquals(s.llmRecallEnabled, loop.llmRecallEnabled);
+        // WP6：精排请求的整次墙钟超时与输出上限
+        assertEquals(s.llmRecallTimeoutMs, loop.llmRecallTimeoutMs());
+        assertEquals(s.llmRecallMaxTokens, loop.llmRecallMaxTokens());
         assertSame(s.retryPolicy, loop.retryPolicy);
         assertEquals(s.llmAutoContinue, loop.llmAutoContinue);
         assertEquals(s.llmEscalatedMaxTokens, loop.llmEscalatedMaxTokens);
@@ -248,7 +253,25 @@ public class RuntimeFeatureSettingsTest {
         assertEquals(fresh.costTrackingEnabled, applied.costTrackingEnabled);
         assertEquals(fresh.cacheBreakDetectEnabled, applied.cacheBreakDetectEnabled);
         assertEquals(fresh.toolsParallelMetadataDriven, applied.toolsParallelMetadataDriven);
+        assertEquals(fresh.llmRecallTimeoutMs(), applied.llmRecallTimeoutMs());
+        assertEquals(fresh.llmRecallMaxTokens(), applied.llmRecallMaxTokens());
         ChildTaskIsolation.setWorktreeTimeoutMs(120000L);
+    }
+
+    /** WP6：精排超时夹 500..30000 毫秒、输出上限夹 64..1024 token；写坏了用出厂值（5000 / 256） */
+    @Test public void theRerankBudgetIsClampedAndFallsBackToTheFactoryValues() throws Exception {
+        RuntimeFeatureSettings low = RuntimeFeatureSettings.from(config("memory.llmRecall.timeoutMs=10\nmemory.llmRecall.maxTokens=1\n"));
+        assertEquals(500L, low.llmRecallTimeoutMs);
+        assertEquals(64, low.llmRecallMaxTokens);
+        RuntimeFeatureSettings high = RuntimeFeatureSettings.from(config("memory.llmRecall.timeoutMs=999999999\nmemory.llmRecall.maxTokens=999999\n"));
+        assertEquals(30000L, high.llmRecallTimeoutMs);
+        assertEquals(1024, high.llmRecallMaxTokens);
+        RuntimeFeatureSettings factory = RuntimeFeatureSettings.from(config(null));
+        assertEquals(5000L, factory.llmRecallTimeoutMs);
+        assertEquals(256, factory.llmRecallMaxTokens);
+        RuntimeFeatureSettings broken = RuntimeFeatureSettings.from(config("memory.llmRecall.timeoutMs=abc\nmemory.llmRecall.maxTokens=\n"));
+        assertEquals("写坏了按出厂值", factory.llmRecallTimeoutMs, broken.llmRecallTimeoutMs);
+        assertEquals(factory.llmRecallMaxTokens, broken.llmRecallMaxTokens);
     }
 
     /** --max-budget 只换根任务的 token 额度，其余四项仍是配置值；不给（<0）时用配置的 token 额度 */

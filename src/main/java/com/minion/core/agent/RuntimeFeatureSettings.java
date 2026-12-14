@@ -39,6 +39,9 @@ public final class RuntimeFeatureSettings {
 
     public final int childRoundLimit, childMaxEmptyRounds;
     public final boolean episodeMemoryEnabled, llmRecallEnabled;
+    /** WP6：记忆精排那一次侧路请求的整次墙钟超时与输出上限（数值，不是开关；只在 llmRecallEnabled 时起作用） */
+    public final long llmRecallTimeoutMs;
+    public final int llmRecallMaxTokens;
     public final RetryPolicy retryPolicy;
     public final boolean llmAutoContinue;
     public final int llmEscalatedMaxTokens;
@@ -71,6 +74,8 @@ public final class RuntimeFeatureSettings {
         childMaxEmptyRounds = c.childMaxEmptyRounds();
         episodeMemoryEnabled = c.episodeMemoryEnabled();
         llmRecallEnabled = c.memoryLlmRecallEnabled();
+        llmRecallTimeoutMs = c.memoryLlmRecallTimeoutMs();
+        llmRecallMaxTokens = c.memoryLlmRecallMaxTokens();
         retryPolicy = RetryPolicy.fromProfile(c);
         llmAutoContinue = c.llmAutoContinueEnabled();
         llmEscalatedMaxTokens = c.llmEscalatedMaxTokens();
@@ -132,6 +137,8 @@ public final class RuntimeFeatureSettings {
         loop.setChildMaxEmptyRounds(childMaxEmptyRounds);
         loop.setEpisodeMemoryEnabled(episodeMemoryEnabled);
         loop.setLlmRecallEnabled(llmRecallEnabled);
+        // WP6：精排请求整次墙钟超时 + 输出上限，到点保留词法结果（不进 SideQuery 的限流等待）
+        loop.configureLlmRecall(llmRecallTimeoutMs, llmRecallMaxTokens);
         loop.retryPolicy = retryPolicy;
         loop.llmAutoContinue = llmAutoContinue;
         loop.llmEscalatedMaxTokens = llmEscalatedMaxTokens;
@@ -141,7 +148,8 @@ public final class RuntimeFeatureSettings {
         loop.coordinatorMode = coordinatorMode;
         loop.childConcurrency = childConcurrency;
         loop.childWorktreeSelfTest = childWorktreeSelfTest;
-        // 侧路（压缩摘要 / 标题 / 召回）遇限流：与主请求同一套退避，在预算内等；预算用尽才放弃且不计入熔断
+        // 侧路（压缩摘要 / 标题 / 空闲整理）遇限流：与主请求同一套退避，在预算内等；预算用尽才放弃且不计入熔断
+        // （记忆精排的那次请求不走侧路通道，见下面 configureLlmRecall）
         SideQuery.configureRateLimitRetry(loop.retryPolicy, sidequeryRateLimitBudgetMs);
         loop.childMaxTokensPerRun = childMaxTokensPerRun;
         loop.admissionEnabled = admissionEnabled;

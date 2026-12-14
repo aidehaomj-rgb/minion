@@ -244,17 +244,20 @@ public class SessionManagerDreamWiringTest {
         } finally { m.shutdown(); }
     }
 
-    /** memory.llmRecall.enabled 从配置接到每个对话的 AgentLoop（默认关） */
+    /** memory.llmRecall.enabled 从配置接到每个对话的 AgentLoop（默认关）；WP6 的超时与输出上限（数值键）同样从配置读到，出厂 5000 / 256 */
     @Test public void theRerankSwitchIsReadFromTheConfigForEveryConversation() throws Exception {
         Path onJar = tmp.newFolder("on-jar").toPath();
-        Files.write(Config.load(onJar).externalFile(), "memory.llmRecall.enabled=true\n"
+        Files.write(Config.load(onJar).externalFile(), "memory.llmRecall.enabled=true\nmemory.llmRecall.timeoutMs=2500\nmemory.llmRecall.maxTokens=128\n"
                 .getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
         WorkspaceManager onWs = WorkspaceManager.load(onJar);
         prepare(onWs, "on-project");
         Manager on = new Manager(Config.load(onJar), onJar, onWs, ModelManager.load(onJar));
         try {
             on.switchWorkspace("projA");
-            assertTrue(on.createSession("精排开着").loop.llmRecallEnabled());
+            SessionHandle conversation = on.createSession("精排开着");
+            assertTrue(conversation.loop.llmRecallEnabled());
+            assertEquals(2500L, conversation.loop.llmRecallTimeoutMs());
+            assertEquals(128, conversation.loop.llmRecallMaxTokens());
         } finally { on.shutdown(); }
 
         Path offJar = tmp.newFolder("off-jar").toPath();
@@ -263,7 +266,10 @@ public class SessionManagerDreamWiringTest {
         Manager off = new Manager(Config.load(offJar), offJar, offWs, ModelManager.load(offJar));
         try {
             off.switchWorkspace("projA");
-            assertFalse("默认关", off.createSession("默认").loop.llmRecallEnabled());
+            SessionHandle plain = off.createSession("默认");
+            assertFalse("默认关", plain.loop.llmRecallEnabled());
+            assertEquals("预算的出厂值", 5000L, plain.loop.llmRecallTimeoutMs());
+            assertEquals(256, plain.loop.llmRecallMaxTokens());
         } finally { off.shutdown(); }
     }
 

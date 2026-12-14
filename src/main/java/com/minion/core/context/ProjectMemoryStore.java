@@ -248,6 +248,23 @@ public final class ProjectMemoryStore {
         return out;
     }
 
+    /**
+     * WP6：和召回过同一套 Scope / 核验 / 冲突 / 退休 / 来源过滤之后，现在真正能注入的已核验条目，新的在前；
+     * 跳过 exclude 里的编号和正文重复的条目，最多 limit 条（夹 1..200）。给语义精排补候选用：不按相关度排序，
+     * 不请求模型，也不看任务关键词——相关与否交给调用方的模型去判断。
+     */
+    public List<Entry> verifiedPool(int limit, Scope scope, Set<String> exclude) throws IOException {
+        List<Entry> out = new ArrayList<Entry>();
+        Set<String> seen = new HashSet<String>();
+        for (Entry entry : evaluated(scope)) {
+            if (!entry.verified || !pathMatches(entry, scope)) continue;
+            if (exclude != null && exclude.contains(entry.id)) continue;
+            if (seen.add(LocalMemoryIndex.normalize(entry.text).trim())) out.add(entry);
+            if (out.size() >= Math.max(1, Math.min(limit, 200))) break;
+        }
+        return out;
+    }
+
     public Entry remember(String type, String text, String source) throws IOException {
         return remember(type, text, source, null);
     }

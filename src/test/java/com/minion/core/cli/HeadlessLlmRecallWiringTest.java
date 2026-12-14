@@ -1,7 +1,9 @@
 package com.minion.core.cli;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.minion.core.agent.AgentLoop;
+import com.minion.core.context.MemoryRecallReranker;
 import com.minion.core.context.ProjectMemoryStore;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -21,12 +23,19 @@ import java.util.List;
 
 import static org.junit.Assert.*;
 
-/** W16：memory.llmRecall.enabled 在无界面执行（minion -p）里同样生效——开了才发精排的侧路请求，命中按模型给的顺序注入 */
+/** W16：memory.llmRecall.enabled 在无界面执行（minion -p）里同样生效——开了才发精排的侧路请求，命中按模型给的顺序注入；
+ *  WP6：那次请求是非流式短调用（quickComplete，带整次墙钟超时），不是普通侧路请求 */
 public class HeadlessLlmRecallWiringTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
 
     /** 精排请求的用户消息开头（正文原样是 UTF-8，可以直接找） */
-    private static final String RERANK_PROMPT = "按关键词找到的项目记忆";
+    private static final String RERANK_PROMPT = MemoryRecallReranker.PROMPT_HEAD;
+
+    /** 非流式短调用的回答（quickComplete 读的是完整的一次性 JSON，不是 SSE） */
+    private static MockResponse completion(String content) {
+        return new MockResponse().setBody("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\""
+                + content + "\"}}]}");
+    }
 
     private static MockResponse sse(String content) {
         JsonObject delta = new JsonObject();
@@ -36,14 +45,14 @@ public class HeadlessLlmRecallWiringTest {
         return new MockResponse().setHeader("Content-Type", "text/event-stream").setBody(body);
     }
 
-    /** 本地假模型：精排请求回编号 [2,1]，其余请求直接收尾 */
+    /** 本地假模型：精排请求回编号 [2,1]（非流式），其余请求直接收尾 */
     private static MockWebServer model(List<String> bodies) throws Exception {
         MockWebServer server = new MockWebServer();
         server.setDispatcher(new Dispatcher() {
             @Override public MockResponse dispatch(RecordedRequest request) {
                 String body = request.getBody().readUtf8();
                 bodies.add(body);
-                return body.contains(RERANK_PROMPT) ? sse("[2,1]") : sse("完成。" + AgentLoop.TASK_COMPLETE_MARKER);
+                return body.contains(RERANK_PROMPT) ? completion("[2,1]") : sse("完成。" + AgentLoop.TASK_COMPLETE_MARKER);
             }
         });
         server.start();
@@ -119,6 +128,10 @@ public class HeadlessLlmRecallWiringTest {
             try {
                 assertEquals(0, run(tmp.getRoot().toPath().resolve("home-on")));
                 assertEquals("开了才发精排请求，且只发一次", 1, on.stream().filter(body -> body.contains(RERANK_PROMPT)).count());
+                JsonObject rerank = JsonParser.parseString(on.stream().filter(body -> body.contains(RERANK_PROMPT))
+                        .findFirst().get()).getAsJsonObject();
+                assertFalse("精排是非流式短调用（整次墙钟超时按次设置）", rerank.get("stream").getAsBoolean());
+                assertEquals("输出上限是 memory.llmRecall.maxTokens 的出厂值", 256, rerank.get("max_tokens").getAsInt());
                 List<String> onOrder = recallOrder(on, ids);
                 assertEquals(2, onOrder.size());
                 assertNotEquals("按模型回的 [2,1] 重排过", recallOrder(off, ids), onOrder);

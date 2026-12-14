@@ -267,8 +267,8 @@ public class RuntimeSurfaceParityTest {
                 assertFalse(file[0] + " 不该再直接给 loop." + field + " 赋值",
                         source.matches("(?s).*loop\\." + field + "\\s*=[^=].*"));
             for (String call : new String[]{"setSchemaRouterEnabled(", "setChildRoundLimit(", "setEpisodeMemoryEnabled(",
-                    "setLlmRecallEnabled(", "CheckpointStore.retain(", "setPreservePrefixCache(", "configureRateLimitRetry(",
-                    "configureNoProgressReminder(", "setParentResumeRequester("})
+                    "setLlmRecallEnabled(", "configureLlmRecall(", "CheckpointStore.retain(", "setPreservePrefixCache(",
+                    "configureRateLimitRetry(", "configureNoProgressReminder(", "setParentResumeRequester("})
                 assertFalse(file[0] + " 不该再直接调 " + call, source.contains(call));
         }
     }

@@ -421,6 +421,13 @@ public class Config {
     /** W16 召回精排：词法召回之后再让审查角色的模型选一遍（多一次侧路请求）；默认关，内网低延迟模型可开 */
     public boolean memoryLlmRecallEnabled() { return Boolean.parseBoolean(get("memory.llmRecall.enabled", "false")); }
 
+    /** WP6 记忆精排那一次侧路请求的整次墙钟超时，毫秒（memory.llmRecall.timeoutMs，默认 5000，夹 500..30000）：
+     *  到点就放弃、保留词法结果，不进侧路通道的限流等待 */
+    public long memoryLlmRecallTimeoutMs() { return clampLong(get("memory.llmRecall.timeoutMs", "5000"), 5000L, 500L, 30000L); }
+
+    /** WP6 记忆精排那一次侧路请求的输出上限，token（memory.llmRecall.maxTokens，默认 256，夹 64..1024） */
+    public int memoryLlmRecallMaxTokens() { return clampInt(get("memory.llmRecall.maxTokens", "256"), 256, 64, 1024); }
+
     /** W18 任务时间轴：每次任务把轮次耗时 / TTFT / KV 前缀 / 工具 / StopGate 判定 / 子 Agent 写进
      *  <工作区>/.minion/traces/<会话>.jsonl，界面「诊断」页只读回放。默认开；关掉后不写文件、「诊断」页为空 */
     public boolean traceEnabled() { return Boolean.parseBoolean(get("trace.enabled", "true")); }
@@ -466,7 +473,8 @@ public class Config {
     /** 自动压缩熔断后连续多少次主请求成功就自动复位（autocompact.resetAfterTurns，默认 5；≤0 = 不自动复位） */
     public int autocompactResetAfterTurns() { return clampInt(get("autocompact.resetAfterTurns", "5"), 5, 0, 100); }
 
-    /** 侧路请求（压缩摘要 / 标题 / 记忆召回）遇限流/过载时的等待预算，毫秒（sidequery.rateLimitBudgetMs，默认 180000；0 = 立即放弃） */
+    /** 侧路请求（压缩摘要 / 标题 / 空闲整理等；记忆精排的那次请求不走侧路通道，它自带整次墙钟超时，见 memory.llmRecall.timeoutMs）
+     *  遇限流/过载时的等待预算，毫秒（sidequery.rateLimitBudgetMs，默认 180000；0 = 立即放弃） */
     public long sidequeryRateLimitBudgetMs() { return clampLong(get("sidequery.rateLimitBudgetMs", "180000"), 180000L, 0L, 30 * 60 * 1000L); }
 
     /** 单个子任务本次运行的累计 token 上限（agent.child.maxTokensPerRun，每次模型请求的输入 token 也算；出厂 3000000，0 = 不限制；热修设计 §3.6） */
