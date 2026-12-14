@@ -46,4 +46,24 @@ public class McpServer {
     public transient volatile int skippedTools;
     /** 因重名改用 mcp__&lt;server&gt;__&lt;tool&gt; 注册的工具数（2026-12-07 W10；以前这类直接跳过） */
     public transient volatile int renamedTools;
+
+    /**
+     * 这一刻的启动配置副本（2026-12-14）：整次连接按它建传输——复核用过的和真正启动的必须是同一份。
+     * 握手对几个协议版本逐个重试、每次重试各建一条新传输，以前每次都现读服务器对象上的命令 / 参数 / env / url / headers；
+     * 信任复核只在整次连接的最前面做一次，复核之后设置窗口改了这个服务器（原地改的就是同一个对象），
+     * 后面的重试就按改过的命令启动子进程。只复制配置，运行时状态（state 等）不带。
+     */
+    public static McpServer launchSnapshot(McpServer s) {
+        McpServer out = new McpServer();
+        if (s == null) return out;
+        out.name = s.name;
+        out.transport = s.transport;
+        out.command = s.command;
+        out.args = s.args == null ? new ArrayList<String>() : new ArrayList<String>(s.args);
+        out.env = s.env == null ? new HashMap<String, String>() : new HashMap<String, String>(s.env);
+        out.url = s.url;
+        out.headers = s.headers == null ? new HashMap<String, String>() : new HashMap<String, String>(s.headers);
+        out.enabled = s.enabled;
+        return out;
+    }
 }

@@ -228,8 +228,12 @@ public class McpManager {
     private void doConnect(McpServer s) {
         try {
             Managed owner = managed.get(s.name);
-            if (owner != null) managedTrustCheck(owner); else trustCheck(s);
-            McpHandle client = newClient(s);
+            // 整次连接按这一刻的启动配置（2026-12-14）：握手换版本重试时每建一条新传输都用它，不读服务器对象上此刻的值。
+            // 以前每次重试都现读 s 上的命令 / 参数 / env，而信任复核只在最前面做一次——复核之后设置窗口改了这个服务器
+            // （原地改的就是同一个对象），后面的重试就按改过的命令启动子进程，没有再复核（McpManagerLaunchSnapshotTest）
+            final McpServer launch = McpServer.launchSnapshot(s);
+            if (owner != null) managedTrustCheck(owner); else trustCheck(launch);
+            McpHandle client = newClient(s, launch);
             try {
                 client.connect();
                 List<McpToolInfo> tools = client.listTools();
@@ -313,11 +317,12 @@ public class McpManager {
                 ? "；" + warning : "";
     }
 
-    /** 一个建好的连接：协商协议、报根目录、接 tools/list_changed、断连回调、elicitation */
-    private McpHandle newClient(final McpServer s) throws McpException {
+    /** 一个建好的连接：协商协议、报根目录、接 tools/list_changed、断连回调、elicitation。
+     *  launch 是这次连接冻结下来的启动配置——每次握手各建一条新传输，都按它建；s 只用于回调（刷新工具清单、断连） */
+    private McpHandle newClient(final McpServer s, final McpServer launch) throws McpException {
         AjMcpClient client = new AjMcpClient(version -> {
             try {
-                return transportOf(s);
+                return transportOf(launch);
             } catch (McpException broken) {   // 传输造不出来（缺 URL / HTTPS 初始化失败）：按握手失败报
                 throw new IllegalStateException(broken.getMessage(), broken);
             }
