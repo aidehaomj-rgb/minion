@@ -179,8 +179,16 @@ public final class MemoryTool implements Tool {
         }
         if("rebuild_index".equals(a)){typed.rebuildIndex();return ToolResult.success("已清除派生索引；下次检索按需构建，不重写历史");}
         if("verify".equals(a)||"unverify".equals(a)){
+            // WP5：这次 unverify 撤销的是一条自动核验的记忆时说明一声（记录留在条目上，盖着撤销时间）。
+            // 要在改之前看：已经撤销过的再取消一次，不多说这一句
+            boolean revokingAuto=false;
+            if("unverify".equals(a)){
+                ProjectMemoryStore.Entry before=typed.read(text(args,"id"));
+                revokingAuto=before.autoVerification!=null&&before.autoVerification.revokedAt==0;
+            }
             ProjectMemoryStore.Entry entry=typed.setVerified(text(args,"id"),"verify".equals(a));
-            return ToolResult.success("项目记忆 "+entry.id+" 状态: "+state(entry));
+            return ToolResult.success("项目记忆 "+entry.id+" 状态: "+state(entry)
+                    +(revokingAuto&&entry.autoVerification!=null?"；自动核验 "+entry.autoVerification.id+" 已撤销":""));
         }
         if("forget".equals(a)){
             ProjectMemoryStore.Entry entry=typed.forget(text(args,"id"));
@@ -199,6 +207,8 @@ public final class MemoryTool implements Tool {
                         .append(entry.text).append(" | 来源: ").append(entry.source)
                         .append(" | 项目: ").append(entry.project)
                         .append(" | 更新: ").append(entry.updatedAt).append(" | 原文: ").append(entry.location).append(':').append(entry.line)
+                        .append(entry.autoVerification==null?"":" | 自动核验="+entry.autoVerification.id
+                                +(entry.autoVerification.revokedAt==0?"":"（已撤销）"))
                         .append(" | supersedes=").append(entry.supersedes).append(" conflicts=").append(entry.conflicts)
                         .append(" conditions=").append(new com.google.gson.Gson().toJson(entry.conditions));
             }

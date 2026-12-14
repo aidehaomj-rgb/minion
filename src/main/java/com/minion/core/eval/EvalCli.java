@@ -50,6 +50,7 @@ public final class EvalCli {
         try {
             if (EvalRepeat.requested(args)) return EvalRepeat.run(args);
             if (args.length > 0 && "skill".equals(args[0])) return SkillGoldenEval.run(args);   // 技能金样例（W10）
+            if (args.length > 0 && "memory-shadow".equals(args[0])) return MemoryCandidateShadowEval.run(args);   // 记忆候选影子评估（能力补齐 WP5）
             Options options = Options.parse(args);
             if (options.help) {
                 System.out.println(usage());
@@ -409,6 +410,8 @@ public final class EvalCli {
                 + "技能金样例（2026-12-07 W10）：minion eval skill <技能名|all> [--skills-root <目录>] 与上面同一组参数——\n"
                 + "              读 skills/<技能名>/golden.json，每个金样例转成一个用例（校验最终回复含 expectedContains、\n"
                 + "              用过 requiredTools、技能被加载），报告同格式，另给技能命中率\n"
+                + "记忆候选影子评估（能力补齐 WP5）：minion eval memory-shadow [--project <项目目录>]——\n"
+                + "              不带参数离线跑内置的 8 类标注用例（不调模型）；--project 把一个项目里真实候选的影子结论和人工决定对照\n"
                 + "  包内置套件: " + String.join(", ", BUNDLED_SUITES) + "（内网冒烟: --suite intranet-smoke --run --probe）";
     }
 

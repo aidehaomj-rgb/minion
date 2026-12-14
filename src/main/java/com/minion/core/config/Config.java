@@ -414,7 +414,8 @@ public class Config {
     public int memoryDreamMinHours() { return (int) longOf("memory.dream.minHours", 24); }
 
     /** W16 空闲整理提炼的候选记忆：默认 false 一律进待核验区（记忆面板里人工确认）；
-     *  true 时置信度 ≥0.9 且与已有条目不矛盾的才自动核验 */
+     *  true 时也只有够得上有限资格的才自动核验（WP5，AutoDreamExtractor.eligibility：用户偏好 / 纠正类、不针对旧条目、不敏感、
+     *  置信度 ≥0.9、证据一字不改出自真实用户说的话、不是一次性说法也没有超出原文的概括）；其余照旧等人工 */
     public boolean memoryAutoApproveVerified() { return Boolean.parseBoolean(get("memory.autoApproveVerified", "false")); }
 
     /** W16 召回精排：词法召回之后再让审查角色的模型选一遍（多一次侧路请求）；默认关，内网低延迟模型可开 */

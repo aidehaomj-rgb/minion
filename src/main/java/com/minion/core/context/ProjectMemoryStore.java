@@ -151,12 +151,27 @@ public final class ProjectMemoryStore {
      *  决定）；不看项目的 auto-extract 开关——空闲整理有自己的开关 memory.dream.enabled。details 用来带上与已有条目的替代/冲突关系。 */
     public Entry proposeDreamCandidate(String type, String text, String source, Details details,
                                        String evidenceQuote, double confidence) throws IOException {
+        return proposeDreamCandidate(type, text, source, details, evidenceQuote, confidence, null, null, null);
+    }
+
+    /** WP5：同上，另记下证据来自谁（real_user / assistant）和影子评估的结论（按自动核验的规则够不够格、不够格的原因）。
+     *  结论是落库那一刻按当时的规则算的，开关开没开都记，连同规则版本（{@link Entry#shadowRule}，取当前的
+     *  {@link AutoDreamExtractor#AUTO_APPROVE_RULE}）——以后在真实候选上对照人工核验的结果，才知道这条规则准不准；
+     *  规则改了以后，旧版本落的结论不能和新版本的混在一起算。合并进已有同文条目时不动原条目上的结论。 */
+    public Entry proposeDreamCandidate(String type, String text, String source, Details details,
+                                       String evidenceQuote, double confidence, final String evidenceOrigin,
+                                       final Boolean shadowEligible, final String shadowReason) throws IOException {
         if (global) throw new IllegalStateException("空闲整理只写项目记忆");
         String content = text == null ? "" : text.trim();
         if (content.length() < 6 || content.length() > 4000)
             throw new IllegalArgumentException("候选记忆内容须为 6–4000 字符");
         if (!(confidence >= AutoDreamExtractor.MIN_CONFIDENCE)) return null;   // 写成 ! (… >= …)：NaN 过不去
-        return proposeAsCandidate(type, content, source, details, "dream", evidenceQuote, confidence);
+        return proposeAsCandidate(type, content, source, details, "dream", evidenceQuote, confidence, fresh -> {
+            fresh.evidenceOrigin = evidenceOrigin;
+            fresh.shadowEligible = shadowEligible;
+            fresh.shadowReason = shadowReason;
+            fresh.shadowRule = shadowEligible == null ? null : AutoDreamExtractor.AUTO_APPROVE_RULE;
+        });
     }
 
     /** 置信度夹到 0..1；不是有限数的按 0 算（NaN 进了 Math.max 会把整条候选的置信度变成 NaN） */
@@ -167,8 +182,18 @@ public final class ProjectMemoryStore {
      *  （2026-12-10 审计 P1 #33）。同文的旧条目已经核验过、或者已经是候选的，原样返回。 */
     private Entry proposeAsCandidate(String type, String text, String source, Details details,
                                      String trigger, String evidenceQuote, double confidence) throws IOException {
+        return proposeAsCandidate(type, text, source, details, trigger, evidenceQuote, confidence, null);
+    }
+
+    /** beforeFirstWrite：只对这次新建的条目、在第一次落盘之前再补几个字段（已有同文条目时不调用） */
+    private Entry proposeAsCandidate(String type, String text, String source, Details details,
+                                     String trigger, String evidenceQuote, double confidence,
+                                     java.util.function.Consumer<Entry> beforeFirstWrite) throws IOException {
         synchronized (mutationLock()) {
-            Entry stored = remember(type, text, source, details, fresh -> markCandidate(fresh, trigger, evidenceQuote, confidence));
+            Entry stored = remember(type, text, source, details, fresh -> {
+                markCandidate(fresh, trigger, evidenceQuote, confidence);
+                if (beforeFirstWrite != null) beforeFirstWrite.accept(fresh);
+            });
             if (stored.verified || stored.candidate) return rawRead(stored.id);
             markCandidate(stored, trigger, evidenceQuote, confidence);   // remember 找到了同文、还没核验的普通旧条目
             stored.updatedAt = System.currentTimeMillis();
@@ -301,6 +326,7 @@ public final class ProjectMemoryStore {
             entry.source = source.trim();
             entry.updatedAt = System.currentTimeMillis();
             entry.verified = false; // Revised content needs fresh verification.
+            stampRevoked(entry);
             if (details != null) applyDetails(entry, details);
             entry.fingerprints = null;
             write(entry);
@@ -310,33 +336,62 @@ public final class ProjectMemoryStore {
 
     public Entry setVerified(String id, boolean verified) throws IOException {
         synchronized (mutationLock()) {
-            SourceFingerprintBatch sources = sourceBatch();
-            Entry entry = rawRead(id);
-            if (global && verified && unsafeGlobalText(entry.text))
-                throw new IllegalArgumentException("跨项目记忆疑似包含隐私、项目资料或凭据");
-            if (verified) {
-                if (entry.disabled) throw new IllegalArgumentException("记忆已关闭，请先 enable 再人工核验");
-                applyDetails(entry, detailsOf(entry));
-                entry.fingerprints = captureSources(entry, sources);
-                // 将已确认替代保存在被替代条目；删除/改坏新条目不会使旧结论复活。
-                if (entry.supersedes != null) for (String oldId : entry.supersedes) {
-                    Entry old = rawRead(oldId);
-                    if (old.retiredBy == null) old.retiredBy = new ArrayList<Retirement>();
-                    Retirement r = new Retirement(); r.id = id; r.at = System.currentTimeMillis();
-                    r.conditions = entry.conditions == null ? null : gson.fromJson(gson.toJson(entry.conditions), Conditions.class);
-                    boolean exists = false;
-                    for (Retirement prior : old.retiredBy)
-                        if (id.equals(prior.id) && gson.toJson(prior.conditions).equals(gson.toJson(r.conditions))) exists = true;
-                    if (!exists) { old.retiredBy.add(r); write(old); }
-                }
-            }
-            entry.verified = verified;
-            if (verified) entry.candidate = false;
-            entry.verificationHash = verified ? verificationHash(entry) : null;
-            entry.updatedAt = System.currentTimeMillis();
-            write(entry);
-            return read(id, sources);
+            return verify(id, verified, null);
         }
+    }
+
+    /** WP5：空闲整理的自动核验。只有待核验候选能走这里；这次核验的记录（自己的编号、时间、规则版本、置信度、证据来源、
+     *  被它替代的旧条目）跟着条目一起落盘，和人工核验分得清。撤销就是把它降回待核验：{@link #setVerified(String, boolean) setVerified(id, false)}
+     *  （记忆工具的 unverify、界面上的按钮走的是同一个入口），记录上会盖上撤销时间，不会悄悄再核验一次。 */
+    public Entry autoVerify(String id, AutoVerification record) throws IOException {
+        synchronized (mutationLock()) {
+            if (record == null) throw new IllegalArgumentException("自动核验必须带记录");
+            if (!rawRead(id).candidate) throw new IllegalArgumentException("只有待核验候选能自动核验");
+            return verify(id, true, record);
+        }
+    }
+
+    /** 核验 / 取消核验的共同实现。调用方持锁。record 非 null = 这次是自动核验（WP5）；把一条自动核验过的记忆降回待核验
+     *  （人工撤销、改了内容、改了条件）时在记录上盖撤销时间。 */
+    private Entry verify(String id, boolean verified, AutoVerification record) throws IOException {
+        SourceFingerprintBatch sources = sourceBatch();
+        Entry entry = rawRead(id);
+        if (global && verified && unsafeGlobalText(entry.text))
+            throw new IllegalArgumentException("跨项目记忆疑似包含隐私、项目资料或凭据");
+        if (verified) {
+            if (entry.disabled) throw new IllegalArgumentException("记忆已关闭，请先 enable 再人工核验");
+            applyDetails(entry, detailsOf(entry));
+            entry.fingerprints = captureSources(entry, sources);
+            // 将已确认替代保存在被替代条目；删除/改坏新条目不会使旧结论复活。
+            if (entry.supersedes != null) for (String oldId : entry.supersedes) {
+                Entry old = rawRead(oldId);
+                if (old.retiredBy == null) old.retiredBy = new ArrayList<Retirement>();
+                Retirement r = new Retirement(); r.id = id; r.at = System.currentTimeMillis();
+                r.conditions = entry.conditions == null ? null : gson.fromJson(gson.toJson(entry.conditions), Conditions.class);
+                boolean exists = false;
+                for (Retirement prior : old.retiredBy)
+                    if (id.equals(prior.id) && gson.toJson(prior.conditions).equals(gson.toJson(r.conditions))) exists = true;
+                if (!exists) { old.retiredBy.add(r); write(old); }
+            }
+            if (record != null) {
+                record.replacedIds = entry.supersedes == null ? new ArrayList<String>() : new ArrayList<String>(entry.supersedes);
+                entry.autoVerification = record;
+            }
+        } else {
+            stampRevoked(entry);
+        }
+        entry.verified = verified;
+        if (verified) entry.candidate = false;
+        entry.verificationHash = verified ? verificationHash(entry) : null;
+        entry.updatedAt = System.currentTimeMillis();
+        write(entry);
+        return read(id, sources);
+    }
+
+    /** 自动核验的记录只在它还有效时是“未撤销”的；降回待核验的那一刻记下时间（只记一次） */
+    private static void stampRevoked(Entry entry) {
+        if (entry.autoVerification != null && entry.autoVerification.revokedAt == 0)
+            entry.autoVerification.revokedAt = System.currentTimeMillis();
     }
 
     public Entry read(String id) throws IOException {
@@ -359,6 +414,15 @@ public final class ProjectMemoryStore {
                 + (e.candidate ? "\n自动候选: 触发=" + e.candidateTrigger + " / 置信度="
                     + String.format(Locale.ROOT, "%.2f", e.confidence)
                     + "\n候选证据: " + (e.evidenceQuote == null ? "" : e.evidenceQuote) : "")
+                + (e.evidenceOrigin == null ? "" : "\n证据来源: " + e.evidenceOrigin)
+                + (e.shadowEligible == null ? "" : "\n影子评估: " + (e.shadowEligible
+                    ? "按落库时的规则够自动核验资格（没有核验，或后来人工核验）"
+                    : "按落库时的规则需人工核验" + (e.shadowReason == null || e.shadowReason.isEmpty() ? "" : "（" + e.shadowReason + "）"))
+                    + (e.shadowRule == null || e.shadowRule.isEmpty() ? "" : "；规则 " + e.shadowRule))
+                + (e.autoVerification == null ? "" : "\n自动核验: " + e.autoVerification.id
+                    + " / 规则=" + e.autoVerification.rule
+                    + " / 被替代=" + gson.toJson(e.autoVerification.replacedIds)
+                    + (e.autoVerification.revokedAt == 0 ? "" : " / 已撤销=" + e.autoVerification.revokedAt))
                 + "\n适用条件: " + gson.toJson(e.conditions) + "\n本次范围: " + gson.toJson(scope)
                 + "\n替代: " + gson.toJson(e.supersedes) + "\n冲突: " + gson.toJson(e.conflicts)
                 + "\n失效登记: " + gson.toJson(e.retiredBy) + "\n来源指纹: " + gson.toJson(e.fingerprints)
@@ -490,6 +554,7 @@ public final class ProjectMemoryStore {
     public Entry setDisabled(String id, boolean disabled) throws IOException {
         synchronized (mutationLock()) {
             Entry entry = rawRead(id); entry.disabled = disabled; entry.verified = false;
+            stampRevoked(entry);
             entry.updatedAt = System.currentTimeMillis(); write(entry); return read(id);
         }
     }
@@ -498,6 +563,7 @@ public final class ProjectMemoryStore {
         synchronized (mutationLock()) {
             Entry entry = rawRead(id); applyDetails(entry, details);
             entry.verified = false; entry.fingerprints = null;
+            stampRevoked(entry);
             entry.updatedAt = System.currentTimeMillis(); write(entry); return read(id);
         }
     }
@@ -774,8 +840,33 @@ public final class ProjectMemoryStore {
         public boolean candidate;
         public String candidateTrigger, evidenceQuote;
         public double confidence;
+        /** WP5：证据摘录出自谁（real_user / assistant）；回合末的确定性候选和 WP5 之前落库的候选没有这一项 */
+        public String evidenceOrigin;
+        /** WP5 影子评估：落库那一刻按自动核验的规则够不够格、不够格的原因代码（开关开没开都记；旧记录没有） */
+        public Boolean shadowEligible;
+        public String shadowReason;
+        /** 影子结论是按哪一版规则算的（AutoDreamExtractor.AUTO_APPROVE_RULE）。规则改了以后，旧版本的结论不能和新版本的混在一起统计 */
+        public String shadowRule;
+        /** WP5：这条是空闲整理自动核验的（不是人工核验的）；没有就是 null。不在 verificationHash 里，人工核验过的条目也可以带着它（已撤销） */
+        public AutoVerification autoVerification;
         public transient String state, sourceState, location;
         public transient int line;
+    }
+
+    /** WP5：一次自动核验的记录。条目上的 verified 只说明“现在算不算核验过”，这里说明它是怎么来的 */
+    public static final class AutoVerification {
+        /** 这次自动核验自己的编号（和条目 ID 分开） */
+        public String id;
+        public long at;
+        /** 判定用的规则版本（AutoDreamExtractor.AUTO_APPROVE_RULE） */
+        public String rule;
+        public double confidence;
+        /** real_user / assistant */
+        public String evidenceOrigin;
+        /** 因为这次核验被替代、不再召回的旧条目（即条目的 supersedes） */
+        public List<String> replacedIds;
+        /** 撤销时间：0 = 没撤销 */
+        public long revokedAt;
     }
 
     public static final class Conditions {

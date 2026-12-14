@@ -185,7 +185,8 @@ public final class MemoryConsolidator {
     }
 
     /** W16：读上次整理之后有新内容的会话，提炼候选记忆并落库（默认进待核验区）。
-     *  没给模型、没有够门槛的会话：什么都不写。模型调用在条目写锁之外，只有落库那一下才持锁。 */
+     *  没给模型、没有够门槛的会话：什么都不写。模型调用在条目写锁之外，只有落库那一下才持锁。
+     *  WP5：日志里带上留给人工的条数和原因分布、影子评估的结果（开关关着时够得上自动核验资格的条数），只有条数，没有内容。 */
     AutoDreamExtractor.Report dream(Path sessionsDir, long sinceMillis) throws IOException {
         if (dreamer == null) return null;
         List<AutoDreamExtractor.Digest> digests = AutoDreamExtractor.digests(sessionsDir, sinceMillis, currentSessionId);
@@ -194,8 +195,8 @@ public final class MemoryConsolidator {
         AutoDreamExtractor.Report report = AutoDreamExtractor.apply(store,
                 AutoDreamExtractor.extract(dreamer, digests, store.list()), autoApprove);
         DiagnosticLog.info("memory-dream", "读会话 " + digests.size() + " 个：新增候选 " + report.proposed.size()
-                + " 条（其中自动核验 " + report.verified + "），并入已有候选 " + report.merged.size()
-                + " 条，与已有条目重复 " + report.duplicates + "，疑似敏感未写入 " + report.sensitive);
+                + " 条，并入已有候选 " + report.merged.size() + " 条，与已有条目重复 " + report.duplicates
+                + "；" + report.summary());
         return report;
     }
 

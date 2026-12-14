@@ -4,6 +4,7 @@ import com.minion.core.config.Config;
 import com.minion.core.config.ModelConfig;
 import com.minion.core.config.ModelManager;
 import com.minion.core.config.WorkspaceManager;
+import com.minion.core.context.AutoDreamExtractor;
 import com.minion.core.context.MemoryConsolidator;
 import com.minion.core.context.MemorySnapshots;
 import com.minion.core.context.ProjectMemoryStore;
@@ -89,8 +90,41 @@ public class SessionManagerDreamWiringTest {
         } finally { m.shutdown(); }
     }
 
-    /** memory.autoApproveVerified=true：置信度 ≥0.9 且不矛盾的自动核验，并进索引 */
-    @Test public void autoApproveVerifiesHighConfidenceCandidatesWhenTurnedOn() throws Exception {
+    /** memory.autoApproveVerified=true（能力补齐 WP5）：用户自己说的长期偏好——用户原话为据、置信度够、不敏感、
+     *  不是一次性说法——才自动核验，并进索引。以前项目约定 + 助手回复为据的也核验，现在留给人工 */
+    @Test public void autoApproveVerifiesUserSourcedPreferencesOnlyWhenTurnedOn() throws Exception {
+        Path jar = tmp.newFolder("jar").toPath();
+        Config first = Config.load(jar);
+        Files.write(first.externalFile(), "memory.autoApproveVerified=true\n".getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+        WorkspaceManager ws = WorkspaceManager.load(jar);
+        Path project = prepare(ws, "project");
+        Manager m = new Manager(Config.load(jar), jar, ws, ModelManager.load(jar));
+        try {
+            m.switchWorkspace("projA");
+            SessionHandle h = m.createSession("自动核验");
+            Path sessions = WorkspaceManager.sessionDirFor(jar, "projA");
+            for (int i = 0; i < 5; i++)
+                MemorySnapshots.write(sessions, "done-" + i, "已结束的对话 " + i, java.util.Arrays.asList(
+                        "以后回答先用一句话给结论，再给依据", "上次那个排障过程太长了", "结论埋在最后不好找", "先结论后依据", "就这么办"),
+                        "好的，之后先给结论再给依据。");
+            ((FakeLlmClient) h.llm).compressResult = "{\"memories\":[{\"type\":\"feedback\",\"text\":\"回答先给结论，再给依据\","
+                    + "\"confidence\":0.95,\"evidence\":\"以后回答先用一句话给结论，再给依据\",\"relation\":\"new\",\"related\":\"\"}]}";
+            m.dreamNow(h);
+            awaitDream(project);
+            List<ProjectMemoryStore.Entry> all = new ProjectMemoryStore(project).list();
+            assertEquals(1, all.size());
+            assertTrue(all.get(0).verified);
+            assertNotNull("自动核验的记录跟着条目走", all.get(0).autoVerification);
+            assertEquals(AutoDreamExtractor.AUTO_APPROVE_RULE, all.get(0).autoVerification.rule);
+            assertEquals(1, new ProjectMemoryStore(project).verifiedIndex(10).size());
+            assertTrue("核验过的进索引", new String(Files.readAllBytes(project.resolve(".minion/memory/MEMORY.md")), StandardCharsets.UTF_8)
+                    .contains("回答先给结论"));
+        } finally { m.shutdown(); }
+    }
+
+    /** 同一个开关开着：项目约定 + 助手回复为据的候选不核验（类型和证据来源都够不上），照旧进待核验区，
+     *  条目上记着影子评估的结论 */
+    @Test public void assistantSourcedProjectConventionsStayPendingEvenWhenAutoApproveIsOn() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config first = Config.load(jar);
         Files.write(first.externalFile(), "memory.autoApproveVerified=true\n".getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
@@ -106,10 +140,11 @@ public class SessionManagerDreamWiringTest {
             awaitDream(project);
             List<ProjectMemoryStore.Entry> all = new ProjectMemoryStore(project).list();
             assertEquals(1, all.size());
-            assertTrue(all.get(0).verified);
-            assertEquals(1, new ProjectMemoryStore(project).verifiedIndex(10).size());
-            assertTrue("核验过的进索引", new String(Files.readAllBytes(project.resolve(".minion/memory/MEMORY.md")), StandardCharsets.UTF_8)
-                    .contains("构建一律走离线"));
+            assertFalse("类型是 project、证据出自助手：开关开着也不核验", all.get(0).verified);
+            assertEquals("assistant", all.get(0).evidenceOrigin);
+            assertEquals(Boolean.FALSE, all.get(0).shadowEligible);
+            assertEquals("type", all.get(0).shadowReason);
+            assertTrue(new ProjectMemoryStore(project).verifiedIndex(10).isEmpty());
         } finally { m.shutdown(); }
     }
 

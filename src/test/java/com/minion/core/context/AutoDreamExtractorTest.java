@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -258,6 +259,8 @@ public class AutoDreamExtractorTest {
 
         assertEquals(2, report.duplicates);
         assertEquals(1, report.merged.size());
+        assertEquals("并入已有候选的那条也留给人工：计入", 1, report.approvalSkipped);
+        assertEquals(Integer.valueOf(1), report.skippedByReason.get("type"));
         assertTrue(report.proposed.isEmpty());
         assertEquals(2, store.list().size());
         ProjectMemoryStore.Entry merged = store.read(pending.id);
@@ -291,38 +294,68 @@ public class AutoDreamExtractorTest {
         String explained = store.explain(conflict.id, new ProjectMemoryStore.Scope());
         assertTrue(explained, explained.contains("冲突: [\"" + old.id + "\"]"));
 
-        // 自动核验只认「细化」：核验后旧条目被替代，不再召回
+        // WP5：开了自动核验，针对旧条目的细化也不自动核验（新旧谁对要人来裁决，决定类更是在类型上就拦下了）——旧条目照常可召回
         Path other = tmp.newFolder("other").toPath();
         ProjectMemoryStore store2 = new ProjectMemoryStore(other);
         ProjectMemoryStore.Entry base = store2.remember("decision", "接口统一返回 code=200 表示成功", "用户明确要求");
         store2.setVerified(base.id, true);
         AutoDreamExtractor.Report approved = AutoDreamExtractor.apply(store2,
                 Arrays.asList(candidate("decision", "接口返回里 errCode=0 才表示成功，code 只表示 HTTP 层通了", "s4", "refines", base.id, 0.96)), true);
-        assertEquals(1, approved.verified);
-        assertTrue(approved.proposed.get(0).verified);
-        assertEquals("superseded", store2.read(base.id).state);
+        assertEquals("细化旧条目的即使开了自动核验、置信度很高也不核验", 0, approved.verified);
+        assertFalse(approved.proposed.get(0).verified);
+        assertEquals("type", approved.proposed.get(0).shadowReason);
+        assertEquals("旧条目没被替代，照常可召回", "verified", store2.read(base.id).state);
+        assertEquals(base.id, store2.verifiedIndex(10).get(0).id);
     }
 
-    /** 自动核验（memory.autoApproveVerified=true）只认置信度 ≥0.9 且不矛盾的；默认关 */
-    @Test public void autoApproveOnlyVerifiesHighConfidenceNonConflictingCandidates() throws Exception {
-        List<AutoDreamExtractor.Candidate> batch = Arrays.asList(
-                candidate("project", "构建一律走离线 mvn -o，不联网下依赖", "s2", "new", null, 0.95),
-                candidate("feedback", "回答先给结论再给依据", "s1", "new", null, 0.8),
-                candidate("project", "日志统一打到 logs 子目录", "s1", "new", null, 0.9));
+    /** 一个会话里 5 条候选：只有第一条（用户偏好、用户原话为据、置信度够、不是一次性说法、没有过度概括）够得上自动核验 */
+    private static final String[] PREFERENCE_SESSION = {"以后回答先用一句话给结论，再给依据", "上次那个排障过程太长了",
+            "我今天在改登录页", "明白", "收到"};
+
+    private List<AutoDreamExtractor.Candidate> mixedBatch(String name) throws IOException {
+        Path sessions = tmp.newFolder(name).toPath();
+        snapshot(sessions, "s1", "偏好", Arrays.asList(PREFERENCE_SESSION),
+                "好的，之后先给结论再给依据；项目约定是构建一律走离线 mvn -o。");
+        return AutoDreamExtractor.parse(answer(
+                item("feedback", "回答先给结论，再给依据", "0.95", "以后回答先用一句话给结论，再给依据", "new", ""),
+                item("user", "代码示例只给必要的几行", "0.8", "上次那个排障过程太长了", "new", ""),
+                item("project", "项目约定是构建一律走离线 mvn -o", "0.95", "项目约定是构建一律走离线 mvn -o", "new", ""),
+                item("user", "用户习惯先给结论", "0.97", "好的，之后先给结论再给依据", "new", ""),
+                item("user", "用户今天在改登录页", "0.95", "我今天在改登录页", "new", "")),
+                AutoDreamExtractor.digests(sessions, 0, null));
+    }
+
+    /** 自动核验（memory.autoApproveVerified=true，WP5 收口）：只有用户偏好 / 纠正类、不针对旧条目、证据一字不改出自用户说的话、
+     *  置信度 ≥0.9、不是一次性说法也没有超出原文的概括才核验；其余照旧等人工。默认关 */
+    @Test public void autoApproveOnlyVerifiesUserSourcedPreferenceCandidatesWithEnoughConfidence() throws Exception {
         Path off = tmp.newFolder("off").toPath();
-        AutoDreamExtractor.Report defaultOff = AutoDreamExtractor.apply(new ProjectMemoryStore(off), batch, false);
-        assertEquals(3, defaultOff.proposed.size());
+        AutoDreamExtractor.Report defaultOff = AutoDreamExtractor.apply(new ProjectMemoryStore(off), mixedBatch("a"), false);
+        assertEquals(5, defaultOff.proposed.size());
         assertEquals(0, defaultOff.verified);
         for (ProjectMemoryStore.Entry e : defaultOff.proposed) assertFalse(e.verified);
 
         Path on = tmp.newFolder("on").toPath();
         ProjectMemoryStore store = new ProjectMemoryStore(on);
-        AutoDreamExtractor.Report report = AutoDreamExtractor.apply(store, batch, true);
-        assertEquals(2, report.verified);                        // 0.95 与刚好 0.9 的两条
-        assertFalse("0.8 的仍然待人工确认", report.proposed.get(1).verified);
-        assertEquals("pending", store.read(report.proposed.get(1).id).state);
-        assertEquals("verified", store.read(report.proposed.get(2).id).state);
-        assertEquals(2, store.verifiedIndex(10).size());
+        AutoDreamExtractor.Report report = AutoDreamExtractor.apply(store, mixedBatch("b"), true);
+        assertEquals(1, report.verified);
+        assertEquals("回答先给结论，再给依据", report.proposed.get(0).text);
+        assertTrue(report.proposed.get(0).verified);
+        for (int i = 1; i < 5; i++) {
+            assertFalse("其余四条仍待人工确认: " + report.proposed.get(i).text, report.proposed.get(i).verified);
+            assertEquals("pending", store.read(report.proposed.get(i).id).state);
+        }
+        assertEquals("只够格的那一条进了召回", 1, store.verifiedIndex(10).size());
+    }
+
+    /** 不是从会话摘要里解析出来的候选（没有证据来源记录）不具备自动核验资格：以前这种只看置信度和关系就核验了 */
+    @Test public void candidatesWithoutARecordedEvidenceOriginAreNeverAutoVerified() throws Exception {
+        Path project = tmp.newFolder("project").toPath();
+        AutoDreamExtractor.Report report = AutoDreamExtractor.apply(new ProjectMemoryStore(project), Arrays.asList(
+                candidate("project", "构建一律走离线 mvn -o，不联网下依赖", "s2", "new", null, 0.95),
+                candidate("feedback", "回答先给结论再给依据", "s1", "new", null, 0.99)), true);
+        assertEquals(2, report.proposed.size());
+        assertEquals("置信度再高也不核验", 0, report.verified);
+        assertEquals(Integer.valueOf(2), report.skippedBySource.get("unknown"));
     }
 
     /** 像凭据的内容一律不写，开了自动核验也不写 */
@@ -551,5 +584,286 @@ public class AutoDreamExtractorTest {
     private static String sourceSession(String source) {
         assertTrue(source, source.startsWith("会话 "));
         return source.substring(3, source.indexOf("；"));
+    }
+
+    // ==================== 能力补齐 WP5：证据来源、有限自动核验、影子评估、撤销 ====================
+
+    private static AutoDreamExtractor.Candidate sourced(String type, String text, String evidence, double confidence,
+                                                        String relation, String related, String origin) {
+        AutoDreamExtractor.Candidate c = candidate(type, text, "s1", relation, related, confidence);
+        c.evidence = evidence;
+        c.evidenceOrigin = origin;
+        return c;
+    }
+
+    private static String held(String type, String text, String evidence, double confidence,
+                               String relation, String related, String origin, ProjectMemoryStore.Details details) {
+        return AutoDreamExtractor.eligibility(sourced(type, text, evidence, confidence, relation, related, origin), details).reason;
+    }
+
+    /** 证据出自谁要留着：用户说的话和最后的回复分开记。以前拼成一个字符串再去找，找得到出自哪个会话，分不清出自谁 */
+    @Test public void evidenceKeepsWhoSaidIt() throws Exception {
+        List<AutoDreamExtractor.Digest> digests = twoSessions();
+        AutoDreamExtractor.Digest weekly = null;
+        for (AutoDreamExtractor.Digest d : digests) if ("s1".equals(d.sessionId)) weekly = d;
+        assertEquals(5, weekly.quotes.size());
+        for (int i = 0; i < 4; i++) {
+            assertEquals("real_user", weekly.quotes.get(i).origin);
+            assertTrue(weekly.quotes.get(i).text, weekly.quotes.get(i).text.contains("下周的周报怎么排 第 " + (i + 1) + " 次"));
+        }
+        assertEquals("assistant", weekly.quotes.get(4).origin);
+        assertEquals("周报固定周五下午提交", weekly.quotes.get(4).text);
+
+        List<AutoDreamExtractor.Candidate> out = AutoDreamExtractor.parse(answer(
+                item("decision", "周报固定周五下午提交", "0.9", "周报固定周五下午提交", "new", ""),            // 出自最后的回复
+                item("decision", "周报的安排要问用户", "0.9", "下周的周报怎么排 第 2 次", "new", "")), digests);  // 出自用户
+        assertEquals("assistant", out.get(0).evidenceOrigin);
+        assertEquals("real_user", out.get(1).evidenceOrigin);
+        assertEquals("s1", out.get(1).sessionId);
+    }
+
+    /** 不够格的每一种原因都点得出来；判定的先后顺序就是原因代码的先后 */
+    @Test public void everyReasonForHoldingACandidateBackIsNamed() {
+        String user = "real_user";
+        assertNull(held("user", "回答先给结论再给依据", "以后回答先给结论再给依据", 0.9, "new", null, user, null));
+        assertNull(held("feedback", "别在回答里贴整段日志", "以后不要贴整段日志", 0.99, "new", null, user, null));
+
+        assertEquals("sensitive", held("user", "测试库密码是 admin123", "测试库密码是 admin123", 0.99, "new", null, user, null));
+        assertEquals("证据里带着口令的也一样", "sensitive",
+                held("user", "库的连接信息见附件", "密码是 admin123", 0.99, "new", null, user, null));
+        for (String type : new String[]{"project", "decision", "reference"})
+            assertEquals(type, "type", held(type, "日志按天滚动保留两周", "日志按天滚动保留两周", 0.99, "new", null, user, null));
+        assertEquals("relation", held("feedback", "以后回答用英文", "回答改成用英文吧", 0.99, "conflicts", "old", user, null));
+        assertEquals("relation", held("user", "周报改为周一上午提交", "周报改成周一上午提交了", 0.99, "refines", "old", user, null));
+        assertEquals("relation 写 new 却点名了旧条目的也不算 new", "relation",
+                held("user", "周报改为周一上午提交", "周报改成周一上午提交了", 0.99, "new", "old", user, null));
+
+        ProjectMemoryStore.Details bySource = new ProjectMemoryStore.Details();
+        bySource.sourcePaths = Collections.singletonList("docs/规范.md");
+        assertEquals("scope", held("user", "回答先给结论再给依据", "以后回答先给结论再给依据", 0.99, "new", null, user, bySource));
+        ProjectMemoryStore.Details byPrefix = new ProjectMemoryStore.Details();
+        byPrefix.conditions = new ProjectMemoryStore.Conditions();
+        byPrefix.conditions.pathPrefix = "src/main";
+        assertEquals("scope", held("user", "回答先给结论再给依据", "以后回答先给结论再给依据", 0.99, "new", null, user, byPrefix));
+        ProjectMemoryStore.Details unrelated = new ProjectMemoryStore.Details();
+        unrelated.sourcePaths = new ArrayList<String>();
+        unrelated.conditions = new ProjectMemoryStore.Conditions();
+        assertNull("空的范围字段不算带范围", held("user", "回答先给结论再给依据", "以后回答先给结论再给依据", 0.99, "new", null, user, unrelated));
+
+        assertEquals("evidence_origin", held("user", "用户习惯先给结论", "好的，之后先给结论再给依据", 0.99, "new", null, "assistant", null));
+        assertEquals("没有来源记录的", "evidence_origin", held("user", "用户习惯先给结论", "好的，之后先给结论再给依据", 0.99, "new", null, null, null));
+        assertEquals("confidence", held("user", "回答先给结论再给依据", "以后回答先给结论再给依据", 0.89, "new", null, user, null));
+
+        assertEquals("transient", held("user", "用户今天在改登录页", "我今天在改登录页", 0.99, "new", null, user, null));
+        assertEquals("原文里的时间词在候选里也写了：说的是同一件带时间的事", "transient",
+                held("user", "今天先改登录页", "我今天在改登录页", 0.99, "new", null, user, null));
+        assertEquals("overgeneral", held("feedback", "用户不要求给接口写单元测试", "这个接口这次先不写单测了，赶时间", 0.99, "new", null, user, null));
+        assertEquals("overgeneral", held("user", "脚本不用写文档", "如果是临时脚本就不用写文档", 0.99, "new", null, user, null));
+        assertEquals("overgeneral", held("user", "用户任何时候都要用表格对比方案", "我很喜欢用表格对比方案，这次也用表格吧", 0.99, "new", null, user, null));
+        assertEquals("候选自己加了绝对化的说法", "overgeneral", held("user", "所有接口都要经过评审", "接口要经过评审", 0.99, "new", null, user, null));
+        assertEquals("原文带条件、候选里把条件去了", "overgeneral", held("user", "上线前跑全量回归", "只有上线前才跑全量回归", 0.99, "new", null, user, null));
+        assertEquals("overgeneral", held("user", "不用写变更记录", "赶时间的话就不用写变更记录", 0.99, "new", null, user, null));
+        assertEquals("原文说的是当天的事、候选写成了长期做法", "overgeneral", held("user", "把登录页改完", "今天先把登录页改完", 0.99, "new", null, user, null));
+        assertNull("绝对化的说法是用户自己说的：不算超出原文",
+                held("user", "任何时候都不要自动推送", "任何时候都不要自动推送", 0.99, "new", null, user, null));
+    }
+
+    /** WP5：开关关着（默认）也照样判一遍，结论记在条目上；留给人工的按原因 / 类型 / 关系 / 证据来源 / 置信度各数一遍 */
+    @Test public void theShadowVerdictIsRecordedOnEveryCandidateEvenWithTheSwitchOff() throws Exception {
+        Path project = tmp.newFolder("project").toPath();
+        ProjectMemoryStore store = new ProjectMemoryStore(project);
+        AutoDreamExtractor.Report report = AutoDreamExtractor.apply(store, mixedBatch("shadow"), false);
+        assertEquals(5, report.proposed.size());
+        assertEquals(0, report.verified);
+        assertTrue(report.autoVerifications.isEmpty());
+        assertEquals("落库的候选全部留给人工", 5, report.approvalSkipped);
+        assertEquals("其中按规则够格的 1 条", 1, report.shadowEligible);
+        assertEquals(Integer.valueOf(1), report.skippedByReason.get("confidence"));
+        assertEquals(Integer.valueOf(1), report.skippedByReason.get("type"));
+        assertEquals(Integer.valueOf(1), report.skippedByReason.get("evidence_origin"));
+        assertEquals(Integer.valueOf(1), report.skippedByReason.get("transient"));
+        assertEquals(Integer.valueOf(1), report.skippedByReason.get("eligible"));
+        assertEquals(5, report.skippedByReason.size());
+        assertEquals(Integer.valueOf(1), report.skippedByType.get("feedback"));
+        assertEquals(Integer.valueOf(1), report.skippedByType.get("project"));
+        assertEquals(Integer.valueOf(3), report.skippedByType.get("user"));
+        assertEquals(Integer.valueOf(5), report.skippedByRelation.get("new"));
+        assertEquals("项目约定和「用户习惯先给结论」两条的证据都出自最后的回复", Integer.valueOf(2), report.skippedBySource.get("assistant"));
+        assertEquals(Integer.valueOf(3), report.skippedBySource.get("real_user"));
+        assertEquals(Integer.valueOf(1), report.skippedByConfidence.get("0.75-0.9"));
+        assertEquals(Integer.valueOf(4), report.skippedByConfidence.get(">=0.9"));
+
+        for (ProjectMemoryStore.Entry e : report.proposed) {
+            assertNotNull(e.shadowEligible);
+            assertEquals("结论记着是按哪一版规则算的", AutoDreamExtractor.AUTO_APPROVE_RULE, e.shadowRule);
+            assertFalse(e.verified);
+            assertNotNull(e.evidenceOrigin);
+            if (e.text.equals("回答先给结论，再给依据")) {
+                assertTrue(e.shadowEligible);
+                assertNull(e.shadowReason);
+                assertEquals("real_user", e.evidenceOrigin);
+            } else {
+                assertFalse(e.shadowEligible);
+                assertNotNull(e.shadowReason);
+            }
+        }
+        String explained = store.explain(report.proposed.get(0).id, new ProjectMemoryStore.Scope());
+        assertTrue(explained, explained.contains("影子评估: 按落库时的规则够自动核验资格（没有核验，或后来人工核验）"));
+        assertTrue(explained, explained.contains("证据来源: real_user"));
+        assertTrue("没有自动核验就不该有这一行", !explained.contains("自动核验:"));
+        assertTrue(store.explain(report.proposed.get(2).id, new ProjectMemoryStore.Scope()).contains("需人工核验（type）；规则 " + AutoDreamExtractor.AUTO_APPROVE_RULE));
+    }
+
+    /** WP5：自动核验留下自己的记录（编号、时间、规则、置信度、证据来源、被替代的条目）；撤销就是 unverify：盖撤销时间、
+     *  不再召回；之后同一条再被提炼出来也不会再核验一次 */
+    @Test public void anAutoVerificationIsRecordedAndCanBeRevoked() throws Exception {
+        Path project = tmp.newFolder("project").toPath();
+        ProjectMemoryStore store = new ProjectMemoryStore(project);
+        AutoDreamExtractor.Report report = AutoDreamExtractor.apply(store, mixedBatch("auto"), true);
+        assertEquals(1, report.verified);
+        assertEquals(4, report.approvalSkipped);
+        ProjectMemoryStore.Entry auto = report.proposed.get(0);
+        ProjectMemoryStore.AutoVerification record = auto.autoVerification;
+        assertTrue(record != null && record.id != null && record.id.matches("[0-9a-f-]{36}"));
+        assertNotEquals("自动核验的编号和条目 ID 分开", auto.id, record.id);
+        assertEquals(AutoDreamExtractor.AUTO_APPROVE_RULE, record.rule);
+        assertEquals(0.95, record.confidence, 0.0001);
+        assertEquals("real_user", record.evidenceOrigin);
+        assertTrue(record.at > 0);
+        assertEquals("这条不替代任何旧条目", Collections.<String>emptyList(), record.replacedIds);
+        assertEquals(0, record.revokedAt);
+        assertEquals(1, report.autoVerifications.size());
+        assertEquals(record.id, report.autoVerifications.get(0).id);
+
+        ProjectMemoryStore reread = new ProjectMemoryStore(project);            // 记录落了盘，换一个实例读得出来
+        assertEquals(record.id, reread.read(auto.id).autoVerification.id);
+        String explained = reread.explain(auto.id, new ProjectMemoryStore.Scope());
+        assertTrue(explained, explained.contains("自动核验: " + record.id));
+        assertTrue(explained, explained.contains("被替代=[]"));
+        assertTrue("没撤销就不写这一段", !explained.contains("已撤销"));
+
+        reread.setVerified(auto.id, false);                                     // 撤销
+        ProjectMemoryStore.Entry revoked = reread.read(auto.id);
+        assertFalse(revoked.verified);
+        assertEquals("pending", revoked.state);
+        assertEquals("记录留着", record.id, revoked.autoVerification.id);
+        assertTrue(revoked.autoVerification.revokedAt > 0);
+        assertTrue("撤销后不再召回", reread.verifiedIndex(10).isEmpty());
+        assertTrue(reread.explain(auto.id, new ProjectMemoryStore.Scope()).contains("已撤销="));
+
+        AutoDreamExtractor.Report later = AutoDreamExtractor.apply(reread, mixedBatch("later"), true);
+        assertEquals("撤销过的那一条算重复，不再核验", 0, later.verified);
+        assertTrue(later.proposed.isEmpty());
+        assertEquals(1, later.duplicates);
+        assertEquals("其余四条本来就是待核验候选：并入", 4, later.merged.size());
+    }
+
+    /** 被替代的条目记在自动核验的记录里。WP5 的规则下空闲整理不会自动核验带替代关系的候选，这里是存储层自己的能力 */
+    @Test public void replacedEntriesAreRecordedOnTheAutoVerification() throws Exception {
+        Path project = tmp.newFolder("project").toPath();
+        ProjectMemoryStore store = new ProjectMemoryStore(project);
+        ProjectMemoryStore.Entry old = store.remember("decision", "接口统一返回 code=200 表示成功", "用户明确要求");
+        store.setVerified(old.id, true);
+        ProjectMemoryStore.Details details = new ProjectMemoryStore.Details();
+        details.supersedes = Collections.singletonList(old.id);
+        details.conflicts = new ArrayList<String>();
+        ProjectMemoryStore.Entry next = store.proposeDreamCandidate("decision", "接口返回里 errCode=0 才表示成功",
+                "会话 s4；空闲整理（模型提炼）", details, "依据", 0.8);
+        try { store.autoVerify(next.id, null); fail("自动核验必须带记录"); }
+        catch (IllegalArgumentException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("必须带记录")); }
+
+        ProjectMemoryStore.AutoVerification record = new ProjectMemoryStore.AutoVerification();
+        record.id = java.util.UUID.randomUUID().toString();
+        record.rule = AutoDreamExtractor.AUTO_APPROVE_RULE;
+        store.autoVerify(next.id, record);
+        assertEquals(Arrays.asList(old.id), store.read(next.id).autoVerification.replacedIds);
+        assertEquals("superseded", store.read(old.id).state);
+
+        try { store.autoVerify(next.id, record); fail("核验过的已经不是候选"); }
+        catch (IllegalArgumentException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("只有待核验候选")); }
+        ProjectMemoryStore.Entry plain = store.remember("project", "人工写的条目不是候选", "用户明确要求");
+        try { store.autoVerify(plain.id, record); fail("人工写的条目不能自动核验"); }
+        catch (IllegalArgumentException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("只有待核验候选")); }
+    }
+
+    /** 把一条自动核验过的记忆改内容、改条件、关闭：都算撤销，记录上盖撤销时间（只盖第一次的）；之后人工核验，记录还在 */
+    @Test public void editingOrDisablingAnAutoVerifiedEntryStampsTheRevocation() throws Exception {
+        for (String action : new String[]{"edit", "details", "disable"}) {
+            Path project = tmp.newFolder("stamp-project-" + action).toPath();
+            ProjectMemoryStore store = new ProjectMemoryStore(project);
+            AutoDreamExtractor.Report report = AutoDreamExtractor.apply(store, mixedBatch("stamp-sessions-" + action), true);
+            String id = report.proposed.get(0).id;
+            long before = System.currentTimeMillis();
+            if ("edit".equals(action)) store.edit(id, "回答先给结论，再给依据（改过）", "用户更正");
+            else if ("details".equals(action)) store.setDetails(id, new ProjectMemoryStore.Details());
+            else store.setDisabled(id, true);
+            ProjectMemoryStore.Entry after = store.read(id);
+            assertFalse(action, after.verified);
+            assertTrue(action, after.autoVerification.revokedAt >= before);
+            long stamped = after.autoVerification.revokedAt;
+            // 把落盘的撤销时间改成一个认得出来的旧值：之后再触发一次「取消」，时间不该被盖掉
+            Path file = project.resolve(".minion/memory/entries").resolve(id + ".md");
+            String content = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            assertTrue(action, content.contains("\"revokedAt\":" + stamped));
+            Files.write(file, content.replace("\"revokedAt\":" + stamped, "\"revokedAt\":12345")
+                    .getBytes(StandardCharsets.UTF_8));
+
+            if ("disable".equals(action)) store.setDisabled(id, false);
+            store.setVerified(id, false);                                       // 再取消一次：不覆盖第一次的时间
+            assertEquals(12345L, store.read(id).autoVerification.revokedAt);
+            store.setVerified(id, true);                                        // 撤销之后人工核验：记录还在
+            assertTrue(action, store.read(id).verified);
+            assertEquals(12345L, store.read(id).autoVerification.revokedAt);
+        }
+    }
+
+    /** 敏感未写入的按原因数；判定本身和以前一样（各条合起来就是原先那一个正则） */
+    @Test public void sensitiveCandidatesAreCountedByReason() throws Exception {
+        Path project = tmp.newFolder("project").toPath();
+        AutoDreamExtractor.Report report = AutoDreamExtractor.apply(new ProjectMemoryStore(project), Arrays.asList(
+                candidate("project", "测试库密码是 admin123", "s1", "new", null, 0.99),
+                candidate("reference", "接口令牌放在 token=XYZ 的请求头里", "s1", "new", null, 0.99),   // 「接口令牌」里带着「口令」两个字：按口令算（原有规则的写法，宁可多拦）
+                candidate("reference", "访问令牌写在 token=abc 的头里", "s1", "new", null, 0.99),
+                candidate("project", "数据库连接串放在配置中心", "s1", "new", null, 0.99)), true);
+        assertEquals(4, report.sensitive);
+        assertTrue(report.proposed.isEmpty());
+        assertEquals(Integer.valueOf(2), report.sensitiveByReason.get("密码口令"));
+        assertEquals(Integer.valueOf(1), report.sensitiveByReason.get("token"));
+        assertEquals(Integer.valueOf(1), report.sensitiveByReason.get("连接串"));
+        assertEquals("空内容", AutoDreamExtractor.sensitiveReason(null));
+        assertEquals("密码口令", AutoDreamExtractor.sensitiveReason("口令"));
+        assertEquals("密钥私钥", AutoDreamExtractor.sensitiveReason("部署用的私钥"));
+        assertEquals("api_key", AutoDreamExtractor.sensitiveReason("api key 放在环境变量里"));
+        assertEquals("secret", AutoDreamExtractor.sensitiveReason("client secret"));
+        assertEquals("sk-开头的密钥", AutoDreamExtractor.sensitiveReason("sk-abcdefghijklmnop"));
+        assertEquals("bearer", AutoDreamExtractor.sensitiveReason("Authorization: Bearer abc"));
+        assertEquals("jdbc", AutoDreamExtractor.sensitiveReason("jdbc:mysql://host/db"));
+        assertNull(AutoDreamExtractor.sensitiveReason("测试库在 10.0.0.8 的 3306 端口"));
+        assertNull(AutoDreamExtractor.sensitiveReason(""));
+        assertTrue(AutoDreamExtractor.sensitive(null));
+        assertFalse(AutoDreamExtractor.sensitive("日志按天滚动保留两周"));
+    }
+
+    /** 日志那一行只有条数和原因代码，没有候选内容 */
+    @Test public void theSummaryLineCarriesCountsAndReasonCodesButNoContent() throws Exception {
+        AutoDreamExtractor.Report report = AutoDreamExtractor.apply(
+                new ProjectMemoryStore(tmp.newFolder("project").toPath()), mixedBatch("summary"), false);
+        String line = report.summary();
+        assertTrue(line, line.startsWith("自动核验 0 条，留给人工 5 条（原因 {confidence=1, eligible=1, evidence_origin=1, transient=1, type=1}"));
+        assertTrue(line, line.contains("；类型 {feedback=1, project=1, user=3}"));
+        assertTrue(line, line.contains("；关系 {new=5}"));
+        assertTrue(line, line.contains("；证据来源 {assistant=2, real_user=3}"));
+        assertTrue(line, line.contains("；置信度 {0.75-0.9=1, >=0.9=4}"));
+        assertTrue(line, line.endsWith("，其中按规则够自动核验资格的 1 条，规则 " + AutoDreamExtractor.AUTO_APPROVE_RULE));
+        for (String text : new String[]{"回答先给结论", "排障", "登录页", "mvn -o", "依据"})
+            assertFalse(line, line.contains(text));
+
+        AutoDreamExtractor.Report mixed = AutoDreamExtractor.apply(new ProjectMemoryStore(tmp.newFolder("mixed").toPath()), Arrays.asList(
+                candidate("project", "测试库密码是 admin123", "s1", "new", null, 0.99),
+                candidate("project", "日志按天滚动保留两周", "s1", "new", null, 0.8)), true);
+        String withSensitive = mixed.summary();
+        assertTrue(withSensitive, withSensitive.contains("敏感未写入 1 条（{密码口令=1}）"));
+        assertTrue(withSensitive, withSensitive.contains("留给人工 1 条（原因 {type=1}；类型 {project=1}；关系 {new=1}；证据来源 {unknown=1}；置信度 {0.75-0.9=1}）"));
+        assertFalse(withSensitive, withSensitive.contains("admin123"));
     }
 }

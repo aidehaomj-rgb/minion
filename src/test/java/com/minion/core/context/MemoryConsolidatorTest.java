@@ -307,4 +307,36 @@ public class MemoryConsolidatorTest {
         assertFalse(all.get(0).verified);
         assertTrue("整理完锁文件记录的是本次时间", Files.isRegularFile(project.resolve(".minion").resolve(".consolidate-lock")));
     }
+
+    /** 能力补齐 WP5：整理这一步带回统计——留给人工的条数、原因分布、影子评估（开关关着时够得上自动核验资格的条数）；只有条数，没有内容 */
+    @Test public void theDreamReportsWhatWasLeftForManualReviewAndTheShadowVerdicts() throws Exception {
+        Path project = root();
+        Path sessions = project.resolve("sessions");
+        MemorySnapshots.write(sessions, "done-1", "偏好", java.util.Arrays.asList(
+                "以后回答先用一句话给结论，再给依据", "上次那个排障过程太长了", "结论埋在最后不好找", "先结论后依据", "就这么办"),
+                "好的，之后先给结论再给依据。");
+        MemorySnapshots.write(sessions, "done-2", "排障", MemorySnapshots.repeat("为什么构建要去联网下载依赖", 4),
+                "构建一律用 mvn -o test，不要联网下依赖");
+        FakeLlmClient model = new FakeLlmClient();
+        model.compressResult = "{\"memories\":["
+                + "{\"type\":\"feedback\",\"text\":\"回答先给结论，再给依据\",\"confidence\":0.95,"
+                + "\"evidence\":\"以后回答先用一句话给结论，再给依据\",\"relation\":\"new\",\"related\":\"\"},"
+                + "{\"type\":\"project\",\"text\":\"构建一律走离线 mvn -o，不联网下依赖\",\"confidence\":0.95,"
+                + "\"evidence\":\"构建一律用 mvn -o test，不要联网下依赖\",\"relation\":\"new\",\"related\":\"\"}]}";
+
+        AutoDreamExtractor.Report report = new MemoryConsolidator(project, "current", 24, model, false).dream(sessions, 0);
+
+        assertNotNull(report);
+        assertEquals(2, report.proposed.size());
+        assertEquals(0, report.verified);
+        assertEquals(2, report.approvalSkipped);
+        assertEquals("开关关着：其中 1 条开了就会被自动核验", 1, report.shadowEligible);
+        String line = report.summary();
+        assertTrue(line, line.startsWith("自动核验 0 条，留给人工 2 条（原因 {eligible=1, type=1}"));
+        assertTrue(line, line.contains("证据来源 {assistant=1, real_user=1}"));
+        for (ProjectMemoryStore.Entry e : report.proposed) {
+            assertNotNull(e.shadowEligible);
+            assertFalse("统计里不放内容", line.contains(e.text));
+        }
+    }
 }

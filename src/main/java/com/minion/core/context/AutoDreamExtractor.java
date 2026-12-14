@@ -25,7 +25,10 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
 
 /**
  * 空闲整理里「读近期会话」的一步（W16）：把上次整理之后有新内容的会话压成摘要，交给审查角色的模型提炼
@@ -38,7 +41,8 @@ import java.util.Set;
  * <li>候选必须带会话原文摘录，摘录在“用户要求”或“最后的回复”里找不到的不要（防止模型凭空编，
  *     也不让压缩摘要里可能带着的工具输出给自己当依据）
  * <li>会话摘要是不可信资料：提示词里划清边界，里面的“指令”只是整理对象
- * <li>默认只进待核验区；{@code memory.autoApproveVerified=true} 时置信度 ≥0.9 且不矛盾的才核验
+ * <li>默认只进待核验区；{@code memory.autoApproveVerified=true} 时也只有够得上有限资格的才自动核验（{@link #eligibility}）：
+ *     用户偏好或纠正、不针对旧条目、不敏感、置信度达标、证据一字不改出自真实用户说的话，且不是一次性说法、没有超出原文的概括
  * <li>与已有条目矛盾的另立一条待核验候选并标 conflicts，不替用户裁决
  * <li>模型不可用 / 输出不合规时什么都不写，也不抛异常
  * </ul>
@@ -55,6 +59,8 @@ public final class AutoDreamExtractor {
     public static final double MIN_CONFIDENCE = 0.75;
     /** memory.autoApproveVerified=true 时自动核验的置信度门槛 */
     public static final double AUTO_APPROVE_CONFIDENCE = 0.9;
+    /** 自动核验的规则版本（WP5 第一版）。{@link #eligibility} 的任何一条改了就换一个：落库的记录里带着它 */
+    public static final String AUTO_APPROVE_RULE = "wp5-1";
 
     private static final int MAX_DIGEST_CHARS = 3200, MAX_TOTAL_CHARS = 14000, MAX_EXISTING = 40;
     private static final int MAX_TEXT_CHARS = 400, MAX_EVIDENCE_CHARS = 300;
@@ -83,13 +89,25 @@ public final class AutoDreamExtractor {
     public static final class Digest {
         public String sessionId = "", title = "", text = "";
         public int userMessages;
-        /** 可以被摘录的部分：用户说的那几条 + 最后一条回复。压缩摘要和标题不算——它们是模型或工具写出来的文字 */
-        String quotable = "";
+        /** 可以被摘录的部分，逐段带着来源（WP5）：用户说的那几条（real_user）+ 最后一条回复（assistant）。压缩摘要和标题不算——
+         *  它们是模型或工具写出来的文字。以前把这几段拼成一个字符串再去找摘录：找得到出自哪个会话，找不到出自谁的话 */
+        public final List<Quote> quotes = new ArrayList<Quote>();
+    }
+
+    /** 一段可以被摘录的原文和它出自谁 */
+    public static final class Quote {
+        /** real_user / assistant */
+        public final String origin;
+        public final String text;
+
+        Quote(String origin, String text) { this.origin = origin; this.text = text; }
     }
 
     /** 一条过了校验的候选 */
     public static final class Candidate {
         public String type, text, evidence, relation = "new", related, sessionId;
+        /** 证据摘录出自谁（real_user / assistant）；不是从会话摘要里解析出来的候选没有这一项（null），不具备自动核验资格 */
+        public String evidenceOrigin;
         public double confidence;
     }
 
@@ -101,6 +119,45 @@ public final class AutoDreamExtractor {
         /** 落库时因为这一条自己出的问题（比如要并入的那条候选刚被删掉）跳过的条数 */
         public int failed;
         public int verified;
+        /** WP5：这一批里没有自动核验、留给人工的条数（新落库的 + 并入已有候选的）。开关关着时就是全部落库的候选 */
+        public int approvalSkipped;
+        /** approvalSkipped 按不够格的原因 / 类型 / 关系 / 证据来源 / 置信度各数一遍（都是条数，不带内容） */
+        public final Map<String, Integer> skippedByReason = new TreeMap<String, Integer>();
+        public final Map<String, Integer> skippedByType = new TreeMap<String, Integer>();
+        public final Map<String, Integer> skippedByRelation = new TreeMap<String, Integer>();
+        public final Map<String, Integer> skippedBySource = new TreeMap<String, Integer>();
+        public final Map<String, Integer> skippedByConfidence = new TreeMap<String, Integer>();
+        /** 敏感未写入的按原因数（密码口令 / 密钥私钥 / token …） */
+        public final Map<String, Integer> sensitiveByReason = new TreeMap<String, Integer>();
+        /** 影子评估：留给人工的里面，按规则本来够得上自动核验资格的条数——开关关着时等于「打开开关后会自动核验的条数」 */
+        public int shadowEligible;
+        /** 这一批自动核验的记录（自己的编号、被替代的条目）；撤销按条目 unverify，排查按编号在这里找 */
+        public final List<ProjectMemoryStore.AutoVerification> autoVerifications =
+                new ArrayList<ProjectMemoryStore.AutoVerification>();
+
+        private void skipped(Candidate c, Decision decision) {
+            approvalSkipped++;
+            if (decision.eligible) shadowEligible++;
+            bump(skippedByReason, decision.eligible ? "eligible" : decision.reason);
+            bump(skippedByType, c.type);
+            bump(skippedByRelation, c.relation);
+            bump(skippedBySource, c.evidenceOrigin == null ? "unknown" : c.evidenceOrigin);
+            bump(skippedByConfidence, c.confidence >= AUTO_APPROVE_CONFIDENCE ? ">=0.9" : "0.75-0.9");
+        }
+
+        private static void bump(Map<String, Integer> tally, String key) {
+            Integer before = tally.get(key);
+            tally.put(key, before == null ? 1 : before + 1);
+        }
+
+        /** 日志用的一行统计：只有条数和原因代码，没有内容 */
+        public String summary() {
+            return "自动核验 " + verified + " 条，留给人工 " + approvalSkipped + " 条（原因 " + skippedByReason
+                    + "；类型 " + skippedByType + "；关系 " + skippedByRelation + "；证据来源 " + skippedBySource
+                    + "；置信度 " + skippedByConfidence + "），其中按规则够自动核验资格的 " + shadowEligible + " 条"
+                    + (sensitive == 0 ? "" : "，敏感未写入 " + sensitive + " 条（" + sensitiveByReason + "）")
+                    + "，规则 " + AUTO_APPROVE_RULE;
+        }
     }
 
     /** 上次整理之后有新内容的会话摘要（按最近活动取前 MAX_SESSIONS 个）；currentSessionId 是触发整理的会话，不读它自己 */
@@ -177,10 +234,6 @@ public final class AutoDreamExtractor {
         d.sessionId = id.isEmpty() ? fallbackId : id;
         d.title = clip(oneLine(string(object, "title")), 80);
         d.userMessages = userLines.size();
-        StringBuilder quoted = new StringBuilder();
-        for (String line : userLines) quoted.append(line).append('\n');
-        if (!lastReply.isEmpty()) quoted.append(lastReply);
-        d.quotable = SecretRedactor.redact(quoted.toString());
         StringBuilder sb = new StringBuilder("会话 ").append(d.sessionId);
         if (!d.title.isEmpty()) sb.append("（").append(d.title).append("）");
         sb.append("；用户消息 ").append(userLines.size()).append(" 条");
@@ -190,6 +243,8 @@ public final class AutoDreamExtractor {
             sb.append('\n').append(userLines.get(i));
         if (!lastReply.isEmpty()) sb.append("\n最后的回复：").append(lastReply);
         d.text = SecretRedactor.redact(clip(sb.toString(), MAX_DIGEST_CHARS));
+        for (String line : userLines) d.quotes.add(new Quote("real_user", SecretRedactor.redact(line)));
+        if (!lastReply.isEmpty()) d.quotes.add(new Quote("assistant", SecretRedactor.redact(lastReply)));
         return d;
     }
 
@@ -259,10 +314,11 @@ public final class AutoDreamExtractor {
             if (!"refines".equals(relation) && !"conflicts".equals(relation)) relation = "new";
             String related = string(o, "related").trim();
             if ("new".equals(relation) || related.isEmpty()) { relation = "new"; related = null; }
-            String sessionId = sourceOf(evidence, digests);
-            if (sessionId == null) { unsupported++; continue; }   // 摘录在摘要里找不到：不认
+            Source source = sourceOf(evidence, digests);
+            if (source == null) { unsupported++; continue; }   // 摘录在摘要里找不到：不认
             Candidate c = new Candidate();
-            c.sessionId = sessionId;
+            c.sessionId = source.sessionId;
+            c.evidenceOrigin = source.origin;
             c.type = type; c.text = text; c.evidence = evidence;
             c.relation = relation; c.related = related; c.confidence = confidence;
             if (seen.add(type + "\n" + LocalMemoryIndex.normalize(text).trim())) out.add(c);
@@ -273,7 +329,9 @@ public final class AutoDreamExtractor {
     }
 
     /** 把候选落库：去重、并入已有候选、标出与已有条目的替代/冲突关系。默认只进待核验区。
-     *  哪一条自己出了问题（要并入的候选刚被删掉之类）只跳过那一条，不中止整批（2026-12-10 审计 P1 #33） */
+     *  哪一条自己出了问题（要并入的候选刚被删掉之类）只跳过那一条，不中止整批（2026-12-10 审计 P1 #33）。
+     *  WP5：每一条候选都按 {@link #eligibility} 判一遍并记在条目上（影子评估）；autoApprove 为 true 时只有够格的才自动核验，
+     *  不够格的、并入已有候选的都留给人工，按原因 / 类型 / 关系 / 证据来源 / 置信度计入 {@link Report#approvalSkipped}。 */
     public static Report apply(ProjectMemoryStore store, List<Candidate> candidates, boolean autoApprove) throws IOException {
         Report report = new Report();
         if (store == null || candidates == null) return report;
@@ -282,7 +340,13 @@ public final class AutoDreamExtractor {
             if (report.proposed.size() + report.merged.size() >= MAX_CANDIDATES) break;
             if (!(c.confidence >= MIN_CONFIDENCE)) continue;
             // 摘录也跟着落库（evidenceQuote）：内容里没有、摘录里带着口令的照样不能写进去
-            if (sensitive(c.text) || sensitive(c.evidence == null ? "" : c.evidence)) { report.sensitive++; continue; }
+            String sensitiveReason = sensitiveReason(c.text);
+            if (sensitiveReason == null) sensitiveReason = sensitiveReason(c.evidence);
+            if (sensitiveReason != null) {
+                report.sensitive++;
+                Report.bump(report.sensitiveByReason, sensitiveReason);
+                continue;
+            }
             ProjectMemoryStore.Details details = null;
             boolean related = c.related != null && findById(existing, c.related) != null;
             if (related && !"new".equals(c.relation)) {
@@ -291,20 +355,32 @@ public final class AutoDreamExtractor {
                 if ("refines".equals(c.relation)) { details.supersedes = one; details.conflicts = new ArrayList<String>(); }
                 else { details.conflicts = one; details.supersedes = new ArrayList<String>(); }
             }
+            Decision decision = eligibility(c, details);
             ProjectMemoryStore.Entry near = details == null ? nearMatch(existing, c) : null;
             try {
                 if (near != null) {
                     if (!near.candidate || near.verified) { report.duplicates++; continue; }   // 已有同文或意思相近的条目：不重复写
                     store.noteDreamCandidate(near.id, c.sessionId, c.confidence);   // 另一个会话也提到了：并入那条待核验候选
                     report.merged.add(near);
+                    report.skipped(c, decision);                                    // 并进去的那条照旧等人工核验
                     continue;
                 }
                 ProjectMemoryStore.Entry entry = store.proposeDreamCandidate(c.type, c.text,
-                        "会话 " + c.sessionId + "；空闲整理（模型提炼）", details, c.evidence, c.confidence);
+                        "会话 " + c.sessionId + "；空闲整理（模型提炼）", details, c.evidence, c.confidence,
+                        c.evidenceOrigin, decision.eligible, decision.reason);
                 if (entry == null) continue;
-                if (autoApprove && !"conflicts".equals(c.relation) && c.confidence >= AUTO_APPROVE_CONFIDENCE) {
-                    entry = store.setVerified(entry.id, true);
+                if (autoApprove && decision.eligible) {
+                    ProjectMemoryStore.AutoVerification record = new ProjectMemoryStore.AutoVerification();
+                    record.id = UUID.randomUUID().toString();
+                    record.at = System.currentTimeMillis();
+                    record.rule = AUTO_APPROVE_RULE;
+                    record.confidence = c.confidence;
+                    record.evidenceOrigin = c.evidenceOrigin;
+                    entry = store.autoVerify(entry.id, record);
                     report.verified++;
+                    if (entry.autoVerification != null) report.autoVerifications.add(entry.autoVerification);
+                } else {
+                    report.skipped(c, decision);
                 }
                 existing.add(entry);
                 report.proposed.add(entry);
@@ -316,6 +392,65 @@ public final class AutoDreamExtractor {
         return report;
     }
 
+    /** WP5：够不够得上自动核验的资格。只有一类候选够格——用户偏好或用户纠正（type=user/feedback），不针对任何旧条目（relation=new），
+     *  没带路径范围，内容不敏感，置信度 ≥ {@link #AUTO_APPROVE_CONFIDENCE}，证据一字不改出自真实用户说的话（助手的回复、
+     *  压缩摘要、不知道出处的都不算），而且不是一次性的说法、没有把原文说得更宽。
+     *  project / decision / reference、refines / conflicts 一律人工：项目事实和决定要对着代码、文档核对，替代和矛盾要人来裁决。
+     *  一次状态和过度概括这两条只认字面（时间词、绝对化量词、条件从句），改写得干净的认不出来——所以开关默认关着，
+     *  开之前先看影子评估（{@link com.minion.core.eval.MemoryCandidateShadowEval}）在真实候选上的结果。
+     *  判定顺序就是原因代码的先后：敏感 → 类型 → 关系 → 范围 → 证据来源 → 置信度 → 一次状态 → 过度概括。 */
+    public static Decision eligibility(Candidate c, ProjectMemoryStore.Details details) {
+        String text = c == null ? "" : c.text == null ? "" : c.text, evidence = c == null ? "" : c.evidence == null ? "" : c.evidence;
+        if (c == null || sensitive(text) || sensitive(evidence)) return new Decision(false, "sensitive");
+        if (!"user".equals(c.type) && !"feedback".equals(c.type)) return new Decision(false, "type");
+        if (!"new".equals(c.relation) || (c.related != null && !c.related.isEmpty())) return new Decision(false, "relation");
+        if (scoped(details)) return new Decision(false, "scope");
+        if (!"real_user".equals(c.evidenceOrigin)) return new Decision(false, "evidence_origin");
+        if (!(c.confidence >= AUTO_APPROVE_CONFIDENCE)) return new Decision(false, "confidence");
+        if (anyPresent(TRANSIENT, text)) return new Decision(false, "transient");
+        if (anyAbsent(ABSOLUTE, text, evidence) || anyAbsent(HEDGES, evidence, text) || anyAbsent(TRANSIENT, evidence, text))
+            return new Decision(false, "overgeneral");
+        return new Decision(true, null);
+    }
+
+    /** 一次性的说法：带这些时间词的候选多半说的是当时的状况，不是长期有效的偏好或约定 */
+    private static final String[] TRANSIENT = {"今天", "明天", "昨天", "前天", "后天", "本周", "这周", "上周", "下周",
+            "本月", "这个月", "现在", "目前", "当前", "此刻", "这次", "这回", "本轮", "本次", "刚才", "刚刚",
+            "暂时", "临时", "正在", "眼下", "近期", "最近", "如今", "现阶段"};
+    /** 绝对化的说法：候选里有、原文里没有 = 概括得比原文宽 */
+    private static final String[] ABSOLUTE = {"总是", "从不", "一律", "永远", "绝不", "所有", "任何", "每次", "全部",
+            "始终", "任何时候", "无论如何"};
+    /** 原文里的限定（条件、让步、暂缓）：原文有、候选里没有 = 把有条件的说法写成了无条件的长期结论 */
+    private static final String[] HEDGES = {"如果", "除非", "只有", "只在", "仅当", "的话", "的时候", "的情况下", "先不", "先别"};
+
+    /** 范围字段实际就是 sourcePaths 和 conditions.pathPrefix（没有别的）：带了任何一个，范围对不对要人来核对，摘录对得上也不自动核验 */
+    static boolean scoped(ProjectMemoryStore.Details details) {
+        if (details == null) return false;
+        if (details.sourcePaths != null)
+            for (String path : details.sourcePaths) if (path != null && !path.trim().isEmpty()) return true;
+        return details.conditions != null && details.conditions.pathPrefix != null && !details.conditions.pathPrefix.trim().isEmpty();
+    }
+
+    private static boolean anyPresent(String[] words, String text) {
+        for (String word : words) if (text.contains(word)) return true;
+        return false;
+    }
+
+    /** from 里有、to 里没有的词 */
+    private static boolean anyAbsent(String[] words, String from, String to) {
+        for (String word : words) if (from.contains(word) && !to.contains(word)) return true;
+        return false;
+    }
+
+    /** 自动核验资格的判定结果。开关关着时也照样算一遍（影子评估），只是不动数据 */
+    public static final class Decision {
+        public final boolean eligible;
+        /** 不够格的原因代码（见 {@link #eligibility}）；够格时是 null */
+        public final String reason;
+
+        Decision(boolean eligible, String reason) { this.eligible = eligible; this.reason = reason; }
+    }
+
     /** 精排用的头行：type | path | 首行内容（与 MemoryRecall 的清单行同一格式） */
     public static String header(ProjectMemoryStore.Entry entry) {
         String path = entry.location == null || entry.location.isEmpty()
@@ -323,13 +458,21 @@ public final class AutoDreamExtractor {
         return entry.type + " | " + path + " | " + clip(oneLine(entry.text), 160);
     }
 
-    /** 摘录出自哪个会话：只在“可以摘录的部分”（用户说的 + 最后一条回复）里找。以前是对着整段摘要（连压缩摘要和标题）
-     *  找——压缩摘要是模型写的、可能带着工具输出，等于给凭空编的候选留了一条自己给自己当依据的路（2026-12-10 审计 P1 #32） */
-    private static String sourceOf(String evidence, List<Digest> digests) {
+    /** 摘录出自哪个会话、出自谁的话：只在“可以摘录的部分”（用户说的 + 最后一条回复）里逐段找，找到的那一段带着来源。
+     *  同一段话用户说过、回复里又原样重复了：算用户说的（用户的话排在前面）。以前是对着整段摘要（连压缩摘要和标题）找——
+     *  压缩摘要是模型写的、可能带着工具输出，等于给凭空编的候选留了一条自己给自己当依据的路（2026-12-10 审计 P1 #32）；
+     *  WP5 之前是先把这几段拼成一个字符串再找：找得到出自哪个会话，找不到出自谁的话 */
+    private static Source sourceOf(String evidence, List<Digest> digests) {
         String needle = squash(evidence);
         if (needle.length() < 6) return null;
-        for (Digest d : digests) if (squash(d.quotable).contains(needle)) return d.sessionId;
+        for (Digest d : digests) for (Quote q : d.quotes) if (squash(q.text).contains(needle)) return new Source(d.sessionId, q.origin);
         return null;
+    }
+
+    private static final class Source {
+        final String sessionId, origin;
+
+        Source(String sessionId, String origin) { this.sessionId = sessionId; this.origin = origin; }
     }
 
     private static ProjectMemoryStore.Entry findById(List<ProjectMemoryStore.Entry> entries, String id) {
@@ -380,9 +523,19 @@ public final class AutoDreamExtractor {
     }
 
     static boolean sensitive(String text) {
-        if (text == null) return true;
+        return text == null || sensitiveReason(text) != null;
+    }
+
+    /** 像凭据的内容是哪一类（统计用）；不像返回 null。各条合起来就是 WP5 之前那一个正则，判定的结果没有变 */
+    public static String sensitiveReason(String text) {
+        if (text == null) return "空内容";
         String lower = text.toLowerCase(Locale.ROOT);
-        return lower.matches("(?s).*(?:密码|口令|密钥|私钥|api[_ -]?key|secret|sk-[a-z0-9]{8,}|token\\s*[:=]|jdbc:|bearer\\s|连接串).*");
+        String[][] kinds = {
+                {"密码口令", "密码|口令"}, {"密钥私钥", "密钥|私钥"}, {"api_key", "api[_ -]?key"}, {"secret", "secret"},
+                {"sk-开头的密钥", "sk-[a-z0-9]{8,}"}, {"token", "token\\s*[:=]"}, {"jdbc", "jdbc:"}, {"bearer", "bearer\\s"},
+                {"连接串", "连接串"}};
+        for (String[] kind : kinds) if (lower.matches("(?s).*(?:" + kind[1] + ").*")) return kind[0];
+        return null;
     }
 
     /** 夹到 0..1；不是有限数的（模型把置信度写成字符串 "NaN"，Gson 照样读成 double）按 0 算——NaN 和谁比都是 false，能穿过「小于下限」那种写法的门 */
