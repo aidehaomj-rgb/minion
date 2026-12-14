@@ -209,20 +209,32 @@ public final class HeadlessRunner {
                     context.outputReserveTokens(),context.configuredStableContextTokens(),childTools,childWorkspace,true);
         });
         // 插件的技能、子代理定义、已批准的 Hook 与脚本工具装到这个会话上（W8）；装载问题写到 stderr（SDK 双向模式保持安静）
+        java.util.List<String> pluginConfigMissing = java.util.Collections.<String>emptyList();
         if (headlessPlugins != null) {
             com.minion.core.plugins.PluginLoader.Runtime plugins = headlessPlugins.apply(loop, workspace,
                     Paths.get(System.getProperty("java.io.tmpdir")), args.allowedTools, null);
+            pluginConfigMissing = plugins.unconfiguredPlugins;
             if (!sdkDuplex) {
                 for (String issue : plugins.loadIssues) System.err.println("[minion] 插件装载: " + issue);
                 for (String pending : plugins.pendingTrust) System.err.println("[minion] 插件: " + pending);
                 if (!plugins.trustNotices.isEmpty()) System.err.println("[minion] 插件: " + plugins.trustNotices);
             }
         }
+        // WP16：已启用的插件因为用户配置不齐整包没装载。无界面没有地方当场补填——单次运行明确失败，不带着缺了的插件去问模型；
+        // SDK 双向是长驻会话，不掐断：init 之后发一帧 system 说明（subtype plugin_config_missing），补填后 reload_plugins 就恢复
+        if (!pluginConfigMissing.isEmpty() && !sdkDuplex) {
+            for (String reason : pluginConfigMissing)
+                System.err.println("[minion] 已启用的插件没有装载，本次运行没有发起模型请求: " + reason);
+            try { llm.close(); } catch (Exception ignored) { }
+            return 1;
+        }
         // init 里带上实际装到这个会话上的上下文策略（能力补齐 WP7）：报的是 applyContext / apply 用过的那一份设置，
         // 不是配置文件里写的——前缀稳定压着工具结果预算时，这里是 budget_effective=false
         protocol.systemInit(session.id, model, registry.schemas().size(), args.permissionMode,
                 com.minion.core.config.ContextStrategy.of(runtime.preservePrefixCache, runtime.toolResultsBudgetEnabled,
                         runtime.toolResultsBudgetChars, runtime.microcompactEnabled, runtime.microcompactIdleMinutes).toJson());
+        if (sdkDuplex)
+            for (String reason : pluginConfigMissing) protocol.systemNotice(session.id, "plugin_config_missing", reason);
 
         // §12.2 SDK 双向模式：stdin/stdout NDJSON 循环（initialize/interrupt/can_use_tool/
         // set_permission_mode/set_model/keep_alive + user 帧串行跑轮）

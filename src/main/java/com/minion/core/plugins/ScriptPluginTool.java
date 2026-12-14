@@ -28,6 +28,9 @@ import java.nio.file.Path;
  *
  * <p>环境变量（WP15）：脚本只拿到系统基础项和声明里写明的变量，确认卡上列出这些变量的名字；
  * 声明的必填变量在宿主环境里没有值时，装载和健康检查那一层就不放行，这里不会再遇到。
+ *
+ * <p>插件的用户配置（WP16）：声明里写了 {@code userConfig} 的工具，运行时才把那几项的值放进子进程的环境
+ * （确认卡与批准材料上只列「哪个变量读哪个配置项」）。配置不齐的插件整包不装载，走不到这里。
  */
 public final class ScriptPluginTool implements Tool {
     private final ScriptToolDeclaration declaration;
@@ -110,7 +113,9 @@ public final class ScriptPluginTool implements Tool {
         text.append(body.isEmpty() ? "(脚本没有输出)" : body);
         if (!o.stderr.isEmpty()) text.append("\n[stderr]\n").append(o.stderr);
         // WP15：脚本没继承宿主的全部环境，又没有声明任何变量，还失败了——多半是它悄悄依赖了某个环境变量。把原因指出来
-        if (!o.ok() && !o.timedOut && !runner.inheritsFullHostEnv() && declaration.env.isEmpty())
+        // （WP16：读了插件用户配置的工具不算——它拿到的已经不只是系统基础项）
+        if (!o.ok() && !o.timedOut && !runner.inheritsFullHostEnv() && declaration.env.isEmpty()
+                && declaration.userConfig.isEmpty())
             text.append("\n（这个脚本没有继承宿主的全部环境变量，只拿到系统基础项；它如果依赖别的环境变量，"
                     + "要在这个工具的声明里用 env 写明并重新批准）");
         if (!o.ok()) return ToolResult.error(text.toString());

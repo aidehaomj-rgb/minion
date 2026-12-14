@@ -19,7 +19,8 @@ import java.util.Map;
  * CLI 参数解析与分流（开发说明 v2.4 §11.1）。
  *
  * <p>Boot 入口检测到 CLI 参数时路由本类；默认无参走 GUI。
- * {@code -p/--print} 非交互单次执行；{@code --input-format stream-json} 进入 NDJSON 双向协议。
+ * {@code -p/--print} 非交互单次执行；{@code --input-format stream-json} 进入 NDJSON 双向协议；
+ * {@code plugin config …} 是独立的子命令（{@link PluginCli}，管插件的用户配置）。
  * 参数集：prompt/model/permission-mode/allowedTools/max-turns/output-format/session/resume/
  * system-prompt/append-system-prompt/bare/verbose/config。
  *
@@ -64,7 +65,8 @@ public final class MinionCli {
         for (String a : argv) {
             if (a.equals("-p") || a.equals("--print") || a.startsWith("--output-format")
                     || a.startsWith("--input-format")
-                    || a.equals("eval") || a.equals("doctor") || a.equals("--version") || a.equals("-v"))
+                    || a.equals("eval") || a.equals("doctor") || a.equals("plugin")
+                    || a.equals("--version") || a.equals("-v"))
                 return true;
         }
         return false;

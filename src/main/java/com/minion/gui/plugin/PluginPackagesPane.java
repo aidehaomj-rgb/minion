@@ -17,8 +17,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 设置页「插件与工具」的「扩展插件包」区块（2026-12-07 W9）：已安装的包插件每个一行 = 启用开关 + 名字与版本 +
- * 来源 + 贡献能力 + 健康检查 + 这一行自己的操作（查看权限与详情 / 回退上一版本 / 卸载）；上面一条操作栏
+ * 来源 + 贡献能力 + 健康检查 + 这一行自己的操作（配置 / 查看权限与详情 / 回退上一版本 / 卸载）；上面一条操作栏
  * （安装离线包 / 管理市场源 / 重载全部）。以前外部包插件在界面上没有任何入口，只能在聊天区敲 /plugin。
+ * 「配置…」（能力补齐 WP16）只出现在声明了用户配置的插件上：敏感项在那里填（密码框），聊天命令不收敏感项。
  *
  * <p>线程：扫盘、解压、健康检查、克隆一律经 {@link PluginBridge} 在后台线程上做，结果回到界面线程再刷新
  * （健康检查要算整包的 SHA-256，在界面线程上做会卡）。一次只跑一个动作：跑的时候按钮与开关全部置灰。
@@ -42,6 +43,9 @@ final class PluginPackagesPane {
 
         /** 离线市场源管理（登记 / 更新 / 移除 / 从市场安装）；返回关窗时有没有改动要重载 */
         boolean markets(Window owner, PluginBridge bridge);
+
+        /** WP16：用户配置的表单。关掉之后在界面线程上把「有没有保存改动」交给 onDone */
+        void config(Window owner, String plugin, PluginBridge bridge, java.util.function.Consumer<Boolean> onDone);
     }
 
     static final Dialogs REAL_DIALOGS = new Dialogs() {
@@ -57,6 +61,10 @@ final class PluginPackagesPane {
         }
         @Override public boolean markets(Window owner, PluginBridge bridge) {
             return PluginMarketDialog.show(owner, bridge);
+        }
+        @Override public void config(Window owner, String plugin, PluginBridge bridge,
+                java.util.function.Consumer<Boolean> onDone) {
+            PluginDialogs.config(owner, plugin, bridge, onDone);
         }
     };
 
@@ -82,6 +90,8 @@ final class PluginPackagesPane {
     private String approvalWanted;
     /** 详情正在取、或详情窗正开着（详情窗是模态的，关掉才返回） */
     private boolean detailShowing;
+    /** WP16：配置表单正在取数据、或正开着（模态的，关掉才回调） */
+    private boolean configShowing;
 
     /** 设置窗调用入口（建好并开始在后台线程上取首次列表） */
     static PluginPackagesPane build(PluginBridge bridge, Window owner) {
@@ -312,6 +322,19 @@ final class PluginPackagesPane {
             });
             tail.getChildren().add(approve);
         }
+        // WP16：声明了用户配置的插件才有「配置…」。保存了改动就重载（配置不齐的插件这才会装载上）
+        if (r.userConfig) {
+            Button config = button("配置…");
+            config.setOnAction(e -> {
+                if (busy || configShowing) return;
+                configShowing = true;
+                dialogs.config(owner, r.name, bridge, changed -> {
+                    configShowing = false;
+                    if (changed) reload("已保存 " + r.name + " 的用户配置，已按新配置重载：" + RELOAD_NOTE);
+                });
+            });
+            tail.getChildren().add(config);
+        }
         Button detail = button("查看权限与详情");
         detail.setOnAction(e -> {
             // 防重入（2026-12-09 审计 P1 #18）：详情还在取、或详情窗开着的时候再点不接——以前连点几下就排出几个详情窗
@@ -335,7 +358,8 @@ final class PluginPackagesPane {
             if (busy) return;
             if (dialogs.confirm(owner, "卸载插件",
                     "卸载 " + r.name + " " + r.version + "？\n它的技能、命令、Hook、MCP、脚本工具随即从所有会话消失；"
-                            + "缓存目录保留，重装可以恢复。别的已安装插件要是依赖它，会因依赖缺失不再装载。"))
+                            + "缓存目录和用户配置（含已保存的密钥）都保留，重装可以恢复。别的已安装插件要是依赖它，会因依赖缺失不再装载。"
+                            + "\n要把这个插件的配置和密钥一并清掉，卸载后执行 /plugin config purge " + r.name + "。"))
                 change("正在卸载 " + r.name + "…", () -> bridge.uninstall(r.name), null, false);
         });
         tail.getChildren().addAll(detail, rollback, uninstall);

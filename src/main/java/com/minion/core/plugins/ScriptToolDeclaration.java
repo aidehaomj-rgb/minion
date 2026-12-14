@@ -36,6 +36,12 @@ import java.util.TreeMap;
  *
  * <p>环境变量（WP15）：脚本默认只拿到系统基础项（见 {@link ScriptToolEnvironment}）；要读宿主环境里的别的变量，
  * 在声明里写 {@code "env": {"JAVA_HOME": "required", "MAVEN_OPTS": "optional"}}。必填的在宿主环境里没有值时这项工具被跳过、健康检查不通过。
+ *
+ * <p>插件的用户配置（WP16）：插件的脚本工具可以读 {@code plugin.json} 里声明的 {@code userConfig} 项——在声明里写
+ * {@code "userConfig": {"AUDIT_API_KEY": "apiKey"}}（环境变量名 → 配置项），装载时把配置装上（{@link #config}），
+ * 每次运行才取出值放进子进程的环境（{@link ScriptToolEnvironment#visible} 之外另加的）。只有插件的脚本工具能写；
+ * 配置项必须是这个插件 manifest 里声明过的，否则这项工具被跳过。进信任指纹的是「读哪个配置项」，不是值：
+ * 轮换密钥不用重新批准，换成读另一个配置项要。
  */
 public final class ScriptToolDeclaration {
     /** 一个包里最多声明几个脚本工具 */
@@ -50,6 +56,11 @@ public final class ScriptToolDeclaration {
     static final int MAX_FINGERPRINT_FILES = 64;
     /** WP15：一份声明里最多写几个要从宿主环境读取的变量 */
     public static final int MAX_ENV = 32;
+    /** WP16：一份声明里最多读几个插件用户配置项 */
+    public static final int MAX_USER_CONFIG = 32;
+    /** WP16：脚本工具读取插件用户配置的键（plugin.json 的 userConfig 里声明的配置项名） */
+    static final java.util.regex.Pattern CONFIG_KEY =
+            java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9_]{0,39}");
 
     private static final int MAX_NAME = 40, MAX_TOOL_NAME = 64, MAX_DESCRIPTION = 1024, MAX_DECLARATION_BYTES = 65536;
     /** 运行时白名单 → 入口脚本允许的扩展名 */
@@ -84,17 +95,21 @@ public final class ScriptToolDeclaration {
     public final JsonObject parameters;
     /** WP15：从宿主环境原样带给脚本的变量（名字按声明里的写法 → 是不是必填；按名字排序）。没有声明就是空表 */
     public final Map<String, Boolean> env;
+    /** WP16：从所属插件的用户配置读取、交给脚本的变量（环境变量名 → 配置项；按变量名排序）。只有插件的脚本工具能声明；没有就是空表 */
+    public final Map<String, String> userConfig;
     private final List<String> required;
     private final String scope;
     private final String trustId;
     /** 所属插件的权限声明记录（W8）：每次执行前与脚本指纹一起复核，声明变了 / 批准撤销了就不执行。
      *  技能目录的脚本工具、插件没声明 permissions 时为 null */
     public TrustedExecutable permissionSpec;
+    /** WP16：装载时装上的有效配置（{@link PluginLoader}）；每次运行时才从里面取值。这项工具不读配置 = null */
+    volatile PluginConfigStore.Resolved config;
 
     private ScriptToolDeclaration(String kind, String owner, String name, String toolName, String description,
             boolean readOnly, boolean alwaysConfirm, int timeoutSeconds, String runtime, Path entry, Path dir,
             String entryRelative, JsonObject parameters, List<String> required, String scope, String trustId,
-            Map<String, Boolean> env) {
+            Map<String, Boolean> env, Map<String, String> userConfig) {
         this.kind = kind;
         this.owner = owner;
         this.name = name;
@@ -112,6 +127,29 @@ public final class ScriptToolDeclaration {
         this.scope = scope;
         this.trustId = trustId;
         this.env = Collections.unmodifiableMap(new TreeMap<String, Boolean>(env));
+        this.userConfig = Collections.unmodifiableMap(new TreeMap<String, String>(userConfig));
+    }
+
+    /** WP16：这项工具要读、但所属插件的 manifest 里没有声明的配置项（没有用户配置的插件 = 全部）；都声明过返回空表 */
+    public List<String> unknownConfigKeys(PluginUserConfig schema) {
+        List<String> out = new ArrayList<String>();
+        for (String key : userConfig.values()) if (schema == null || !schema.fields.containsKey(key)) out.add(key);
+        return out;
+    }
+
+    /**
+     * WP16：要交给脚本的插件用户配置（环境变量名 → 值）。只在子进程的环境里出现：不进命令行、日志和信任材料。
+     * 装载时配置没装上（不该发生：装不上的插件整包不装载）时抛 IOException
+     */
+    Map<String, String> configEnv() throws IOException {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        for (Map.Entry<String, String> bind : userConfig.entrySet()) {
+            String value = config == null ? null : config.text(bind.getValue());
+            if (value == null)
+                throw new IOException("所属插件 " + owner + " 的用户配置项 " + bind.getValue() + " 现在没有值，重新加载插件后再试");
+            out.put(bind.getKey(), value);
+        }
+        return out;
     }
 
     /** WP15：声明的必填环境变量里，宿主环境里没有值的那些（按声明里的写法；变量名不分大小写地查）。没有缺的返回空表 */
@@ -125,20 +163,31 @@ public final class ScriptToolDeclaration {
     /** 同上，查的是宿主当前的环境 */
     public List<String> missingEnv() { return missingEnv(ScriptToolEnvironment.hostEnvironment()); }
 
-    /** 给批准材料和确认卡用的一句话：从宿主环境读取哪些变量（只有名字，值不显示）；没有声明就空 */
+    /** 给批准材料和确认卡用的一句话：从宿主环境、从插件用户配置各读哪些变量（只有名字，值不显示）；都没有声明就空 */
     public String envNote() {
-        if (env.isEmpty()) return "";
-        List<String> names = new ArrayList<String>();
-        for (Map.Entry<String, Boolean> variable : env.entrySet())
-            names.add(variable.getKey() + (variable.getValue() ? "（必填）" : "（可选）"));
-        return "；从宿主环境读取（值不显示）: " + String.join("、", names);
+        StringBuilder sb = new StringBuilder();
+        if (!env.isEmpty()) {
+            List<String> names = new ArrayList<String>();
+            for (Map.Entry<String, Boolean> variable : env.entrySet())
+                names.add(variable.getKey() + (variable.getValue() ? "（必填）" : "（可选）"));
+            sb.append("；从宿主环境读取（值不显示）: ").append(String.join("、", names));
+        }
+        if (!userConfig.isEmpty()) {
+            List<String> binds = new ArrayList<String>();
+            for (Map.Entry<String, String> bind : userConfig.entrySet()) binds.add(bind.getKey() + "←" + bind.getValue());
+            sb.append("；从插件用户配置读取（值不显示）: ").append(String.join("、", binds));
+        }
+        return sb.toString();
     }
 
-    /** 进指纹的环境声明：只有变量名，值一律留空。增减变量算换了要执行的东西，要重新批准；
-     *  必填改成可选不改变脚本能读到什么，不用重新批准。变量的值永远不进指纹 */
+    /** 进指纹的环境声明：宿主变量只有名字，值一律留空。增减变量算换了要执行的东西，要重新批准；
+     *  必填改成可选不改变脚本能读到什么，不用重新批准。变量的值永远不进指纹。
+     *  WP16：读哪个用户配置项也在这里（写法与 MCP 声明里的 {@code ${userConfig.键}} 相同）——换成读别的配置项要重新批准，轮换密钥不用 */
     private Map<String, String> envSpec() {
         Map<String, String> spec = new TreeMap<String, String>();
         for (String name : env.keySet()) spec.put(name, "");
+        for (Map.Entry<String, String> bind : userConfig.entrySet())
+            spec.put(bind.getKey(), "${userConfig." + bind.getValue() + "}");
         return spec;
     }
 
@@ -283,11 +332,35 @@ public final class ScriptToolDeclaration {
             }
             if (env.size() > MAX_ENV) throw new IOException(where + "env 最多声明 " + MAX_ENV + " 个变量");
         }
+        // WP16：读所属插件的用户配置（环境变量名 → 配置项）。配置项在不在 manifest 里声明过，装载时由 PluginLoader 核对
+        Map<String, String> userConfig = new TreeMap<String, String>();
+        if (o.has("userConfig") && !o.get("userConfig").isJsonNull()) {
+            if (!KIND_PLUGIN.equals(kind))
+                throw new IOException(where + "技能的脚本工具不能写 userConfig（用户配置只属于插件）");
+            JsonElement declared = o.get("userConfig");
+            if (!declared.isJsonObject())
+                throw new IOException(where + "userConfig 须是 JSON 对象（环境变量名 → 插件 userConfig 里的配置项名）");
+            for (Map.Entry<String, JsonElement> variable : declared.getAsJsonObject().entrySet()) {
+                String variableName = variable.getKey();
+                if (!variableName.matches("[A-Za-z_][A-Za-z0-9_]{0,63}"))
+                    throw new IOException(where + "userConfig 里的变量名 " + variableName
+                            + " 不合法（字母、数字、下划线，不超过 64 个字符）");
+                if (variableName.toUpperCase(Locale.ROOT).startsWith("MINION_"))
+                    throw new IOException(where + "userConfig 里的 " + variableName + " 不能声明：MINION_ 开头的变量由 Minion 自己交给脚本");
+                if (!envUpper.add(variableName.toUpperCase(Locale.ROOT)))
+                    throw new IOException(where + "userConfig 里的 " + variableName + " 与别的变量重复声明（变量名不分大小写）");
+                if (!isConfigKey(variable.getValue()))
+                    throw new IOException(where + "userConfig 里的 " + variableName
+                            + " 要写插件 userConfig 里的一个配置项名（字母开头，只含字母、数字、下划线，不超过 40 个字符）");
+                userConfig.put(variableName, variable.getValue().getAsString());
+            }
+            if (userConfig.size() > MAX_USER_CONFIG) throw new IOException(where + "userConfig 最多读 " + MAX_USER_CONFIG + " 个配置项");
+        }
         String relative = dir.relativize(candidate).toString().replace('\\', '/');
         String id = (KIND_SKILL.equals(kind) ? SKILL_KEY_PREFIX : KIND_PLUGIN + ":") + owner + ":tool:" + name;
         ScriptToolDeclaration declaration = new ScriptToolDeclaration(kind, owner, name, toolName, description.trim(),
                 readOnly, alwaysConfirm, timeoutSeconds, runtime, candidate, dir, relative, parameters, required,
-                scope, id, env);
+                scope, id, env, userConfig);
         try {
             // 解析时先走一遍：脚本目录里有符号链接、文件过多，这份声明现在就不认
             fingerprintFiles(dir, candidate);
@@ -465,6 +538,11 @@ public final class ScriptToolDeclaration {
     private static String string(JsonObject o, String key) {
         JsonElement e = o.get(key);
         return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() ? e.getAsString() : null;
+    }
+
+    /** WP16：userConfig 映射的值须是字符串，且是合法的配置项名 */
+    private static boolean isConfigKey(JsonElement e) {
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() && CONFIG_KEY.matcher(e.getAsString()).matches();
     }
 
     private static boolean bool(JsonObject o, String key, boolean fallback) {

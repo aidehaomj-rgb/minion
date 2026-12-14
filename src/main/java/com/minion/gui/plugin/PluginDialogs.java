@@ -45,6 +45,24 @@ final class PluginDialogs {
         d.showAndWait();
     }
 
+    /**
+     * WP16：用户配置的表单。数据在后台线程上取（读盘不上界面线程），回到界面线程再开窗口；
+     * 这个插件没有声明用户配置、或声明读不出来时不开窗口，回报「没有改动」
+     */
+    static void config(Window owner, String plugin, PluginBridge bridge, java.util.function.Consumer<Boolean> onDone) {
+        PluginTasks.run(() -> bridge.configForm(plugin), model -> {
+            if (model == null) {
+                Dialog<ButtonType> d = base(owner, "插件配置 - " + plugin,
+                        "插件 " + plugin + " 没有声明用户配置，或它的声明读不出来（看这一行的健康检查）。");
+                d.getDialogPane().getButtonTypes().addAll(ButtonType.OK);
+                d.showAndWait();
+                onDone.accept(false);
+                return;
+            }
+            onDone.accept(PluginConfigDialog.show(owner, model, bridge));
+        });
+    }
+
     /** 两选一：yes 不是默认按钮（ButtonData.APPLY），回车落在 no 上 */
     private static boolean ask(Window owner, String title, String text, String yes, String no) {
         Dialog<ButtonType> d = base(owner, title, text);

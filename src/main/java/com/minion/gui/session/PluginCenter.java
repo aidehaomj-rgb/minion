@@ -121,7 +121,8 @@ final class PluginCenter {
             com.minion.core.plugins.PluginMarketplace marketplace =
                     new com.minion.core.plugins.PluginMarketplace(manager.jarDir);
             com.minion.core.plugins.PluginInstaller installer =
-                    new com.minion.core.plugins.PluginInstaller(manager.jarDir, marketplace, manager.config.pluginsRequireSignature());
+                    new com.minion.core.plugins.PluginInstaller(manager.jarDir, marketplace, manager.config.pluginsRequireSignature(),
+                            manager.config.secretStoreV2());
             boolean review = manager.config.trustStoreEnabled();
             // 与 MCP 闸门、IDE 桥接共用同一个信任库实例：各持一份内存副本时，后批准的会把别人批准的条目覆盖掉
             com.minion.core.plugins.PluginLoader loader = new com.minion.core.plugins.PluginLoader(
@@ -181,8 +182,15 @@ final class PluginCenter {
                         + "；用 /plugin approve <插件名> 查看并批准");
             if (!runtime.unsupportedCapabilities.isEmpty())
                 manager.notifyError("插件包含当前不支持的声明（不会执行）: " + runtime.unsupportedCapabilities);
-            if (!runtime.loadIssues.isEmpty())
-                manager.notifyError("插件装载时有条目被跳过: " + runtime.loadIssues);
+            // WP16：用户配置不齐的插件是整包没装载，不是「有条目被跳过」——那几句单独说一遍，下面不再重复
+            List<String> others = new ArrayList<String>();
+            for (String issue : runtime.loadIssues)
+                if (!runtime.unconfiguredPlugins.contains(issue)) others.add(issue);
+            if (!others.isEmpty())
+                manager.notifyError("插件装载时有条目被跳过: " + others);
+            if (!runtime.unconfiguredPlugins.isEmpty())
+                manager.notifyError("插件因为用户配置不齐整包没有装载（补齐或停用它之前，它的技能、命令、Hook、MCP、脚本工具都不生效）: "
+                        + runtime.unconfiguredPlugins + "；/plugin config <插件名> 查看缺什么，在设置页「插件与工具」里填写");
             return runtime;
         } catch (Exception e) {
             manager.notifyError("插件装载结果生效失败: " + e.getMessage());
@@ -244,7 +252,8 @@ final class PluginCenter {
         com.minion.core.plugins.PluginMarketplace marketplace =
                 new com.minion.core.plugins.PluginMarketplace(manager.jarDir);
         com.minion.core.plugins.PluginInstaller installer =
-                new com.minion.core.plugins.PluginInstaller(manager.jarDir, marketplace, manager.config.pluginsRequireSignature());
+                new com.minion.core.plugins.PluginInstaller(manager.jarDir, marketplace, manager.config.pluginsRequireSignature(),
+                        manager.config.secretStoreV2());
         // 统一门面（W8）：内置工具插件与包插件的启停 / 装卸 / 回退 / 健康检查都从这里走，状态一变就重载。
         // 刚启用的插件要是带着没批准的 Hook / MCP，另起线程弹确认（界面线程上等不了确认卡）
         com.minion.core.plugins.PluginControl control = new com.minion.core.plugins.PluginControl(installer, manager.plugins)
@@ -264,6 +273,7 @@ final class PluginCenter {
                         com.minion.core.plugins.ScriptToolDeclaration.SKILL_KEY_PREFIX.length()), approve);
             return approve ? approvePlugin(parts[2], installer) : revokePlugin(parts[2], installer);
         }
+        if ("config".equals(action)) return pluginConfigCommand(parts, installer);
         if ("health".equals(action)) {
             if (parts.length > 2) return control.health(parts[2]);
             StringBuilder report = new StringBuilder("插件健康检查：");
@@ -315,8 +325,77 @@ final class PluginCenter {
                 return marketplace.update(parts[3]) + "（已安装的插件要跟到新版本用 /plugin install <名>）";
             return "用法: /plugin market add <名> <directory|git> <路径或内网URL>｜/plugin market update <名>｜/plugin market remove <名>";
         }
-        return "用法: /plugin [list|health [名]|install <名|包.zip>|uninstall|enable|disable|rollback|approve|revoke|market ...]；"
-                + "install 的参数是一个 .zip 文件时按离线包导入（离线市场没有登记也能装）；另见 /reload-plugins";
+        return "用法: /plugin [list|health [名]|install <名|包.zip>|uninstall|enable|disable|rollback|approve|revoke|config|market ...]；"
+                + "install 的参数是一个 .zip 文件时按离线包导入（离线市场没有登记也能装）；"
+                + "config 管插件的用户配置（/plugin config <名> 查看它声明了哪些项、现在缺什么）；另见 /reload-plugins";
+    }
+
+    /**
+     * /plugin config（能力补齐 WP16）：看一个插件声明了哪些用户配置、现在缺什么；非敏感项可以在这里存 / 清除；
+     * purge 抹掉它的全部配置与密钥。敏感项的值不收——密钥不该进对话记录，只能在设置页「插件与工具」的「配置…」里填。
+     * 存 / 清除之后当场重载，补齐了的插件这时装载上
+     */
+    String pluginConfigCommand(String[] parts, com.minion.core.plugins.PluginInstaller installer) {
+        String action = parts.length > 2 ? parts[2] : "";
+        boolean set = "set".equals(action), unset = "unset".equals(action);
+        String usage = "用法: /plugin config <插件名>（它声明了哪些配置项、现在缺什么）"
+                + "｜/plugin config set <插件名> <配置项> <值>（只收非敏感项）"
+                + "｜/plugin config unset <插件名> <配置项>｜/plugin config purge <插件名>（抹掉它的全部配置与密钥）"
+                + "；敏感项在设置页「插件与工具」里这个插件的「配置…」填，不要写进对话";
+        if (action.isEmpty() || "set".equals(action) && parts.length < 6 || unset && parts.length < 5
+                || "purge".equals(action) && parts.length < 4)
+            return usage;
+        String plugin = set || unset || "purge".equals(action) ? parts[3] : parts[2];
+        com.minion.core.plugins.PluginInstaller.Installed installed = null;
+        for (com.minion.core.plugins.PluginInstaller.Installed i : installer.installed())
+            if (i.name.equals(plugin)) installed = i;
+        if (installed == null) return "未安装: " + plugin + "（/plugin list 查看已安装的插件）";
+        com.minion.core.plugins.PluginUserConfig schema;
+        try {
+            schema = com.minion.core.plugins.PluginManifest.load(installed.cacheDir).userConfigSchema();
+        } catch (Exception unreadable) {
+            return "插件 " + plugin + " 的 manifest 读不出来: " + unreadable.getMessage();
+        }
+        if (schema == null || schema.fields.isEmpty()) return "插件 " + plugin + " 没有声明用户配置（userConfig）";
+        com.minion.core.plugins.PluginConfigStore store = installer.configStore();
+        if (store == null) return "这里没有接入插件配置存储，管不了 " + plugin + " 的用户配置";
+        try {
+            if (set) {
+                com.minion.core.plugins.PluginUserConfig.Field field = schema.fields.get(parts[4]);
+                if (field == null) return "插件 " + plugin + " 没有声明配置项 " + parts[4] + "（/plugin config " + plugin + " 查看）";
+                if (field.sensitive)
+                    return "「" + field.key + "」是敏感配置项，不能写在对话里（密钥会留在对话记录里）。"
+                            + "到设置页「插件与工具」里这个插件的「配置…」填写——值只进本机的密钥库";
+                StringBuilder value = new StringBuilder(parts[5]);
+                for (int i = 6; i < parts.length; i++) value.append(' ').append(parts[i]);
+                store.set(plugin, schema, field.key, value.toString());
+                return "已保存 " + plugin + " 的 " + field.key + reloadAfterChange(null);
+            }
+            if (unset) {
+                boolean removed = store.unset(plugin, schema, parts[4]);
+                return removed ? "已清除 " + plugin + " 的 " + parts[4] + reloadAfterChange(null)
+                        : plugin + " 的 " + parts[4] + " 本来就没有存过值";
+            }
+            if ("purge".equals(action)) return store.purge(plugin, schema) + reloadAfterChange(null);
+            return configListing(plugin, schema, store);
+        } catch (Exception failed) {
+            return failed.getMessage() == null ? failed.toString() : failed.getMessage();
+        }
+    }
+
+    /** /plugin config &lt;插件名&gt; 的清单：每个配置项的元数据与现在的状态。敏感项只说有没有设置，任何值都不显示 */
+    static String configListing(String plugin, com.minion.core.plugins.PluginUserConfig schema,
+            com.minion.core.plugins.PluginConfigStore store) throws IOException {
+        StringBuilder out = new StringBuilder("插件 ").append(plugin).append(" 的用户配置（敏感项只显示有没有设置）：");
+        Map<String, String> status = store.status(plugin, schema);
+        for (com.minion.core.plugins.PluginUserConfig.Field f : schema.fields.values())
+            out.append(String.format("%n  %s  %s：%s；%s", f.key, f.title, f.summary(),
+                    f.description.isEmpty() ? "" : f.description + "；")).append("现在 ").append(status.get(f.key));
+        String problem = store.problem(plugin, schema);
+        out.append(String.format("%n现在的状态：%s", problem == null ? "配置可用，这个插件按这份配置装载" : problem));
+        out.append(String.format("%n填写：设置页「插件与工具」里这个插件的「配置…」；非敏感项也可以用 /plugin config set "))
+                .append(plugin).append(" <配置项> <值>");
+        return out.toString();
     }
 
     /** 重载结果的数字说明（/plugin reload 与各变更命令共用） */
@@ -325,6 +404,8 @@ final class PluginCenter {
                 + "、命令 " + runtime.commands.size() + "、已批准的 Hook " + runtime.hooks.size()
                 + "、已批准的 MCP 服务 " + runtime.mcpServers.size());
         if (!runtime.tools.isEmpty()) sb.append("、已批准的脚本工具 ").append(runtime.tools.size());
+        if (!runtime.unconfiguredPlugins.isEmpty()) sb.append("；另有 ").append(runtime.unconfiguredPlugins.size())
+                .append(" 个插件因为用户配置不齐整包没有装载（/plugin config <插件名> 查看缺什么）");
         if (!runtime.pendingTrust.isEmpty()) sb.append("；另有 ").append(runtime.pendingTrust.size())
                 .append(" 项权限声明 / Hook / MCP / 脚本工具未获批准，不会执行（/plugin list 查看，/plugin approve <名> 批准）");
         sb.append("。命令、Hook、MCP、脚本工具对已打开的会话立即生效；技能与子代理定义从各会话的下一轮起生效");

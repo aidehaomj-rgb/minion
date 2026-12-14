@@ -109,6 +109,14 @@ public class PluginManagerPaneFxTest {
         }
         @Override public boolean confirm(Window owner, String title, String message) { return confirm; }
         @Override public boolean markets(Window owner, PluginBridge bridge) { return false; }
+        /** WP16：「配置…」弹过几次（每次记插件名）；不开真窗口，按 configResult 回报 */
+        volatile boolean configResult;
+        final List<String> configs = Collections.synchronizedList(new ArrayList<String>());
+        @Override public void config(Window owner, String plugin, PluginBridge bridge,
+                java.util.function.Consumer<Boolean> onDone) {
+            configs.add(plugin);
+            onDone.accept(configResult);
+        }
     }
 
     /** 测试里临时卡住某些后台方法的闸门（同一个方法按调用先后各卡一道）：用来把后台步骤的先后顺序排确定 */
@@ -121,6 +129,8 @@ public class PluginManagerPaneFxTest {
     private SessionManager manager;
     private ToolPluginManager plugins;
     private Path jar;
+    /** 当前用例里 demo 的用户配置声明（null = 不声明） */
+    private String demoUserConfig;
     private final List<String> violations = Collections.synchronizedList(new ArrayList<String>());
     private final List<Throwable> fxErrors = Collections.synchronizedList(new ArrayList<Throwable>());
     private final Recorder recorder = new Recorder();
@@ -141,10 +151,16 @@ public class PluginManagerPaneFxTest {
 
     /** 一个带全套声明的测试插件目录：技能 / 子代理 / 命令 / 脚本工具 / Hook / MCP */
     private static void writePlugin(Path dir, String name, String version) throws Exception {
+        writePlugin(dir, name, version, null);
+    }
+
+    /** 同上；userConfig 非 null 时 manifest 里带上这份用户配置声明（能力补齐 WP16） */
+    private static void writePlugin(Path dir, String name, String version, String userConfig) throws Exception {
         JsonObject manifest = new JsonObject();
         manifest.addProperty("name", name);
         manifest.addProperty("version", version);
         manifest.addProperty("description", "测试插件");
+        if (userConfig != null) manifest.add("userConfig", JsonParser.parseString(userConfig));
         manifest.add("mcpServers", JsonParser.parseString(
                 "{\"echo\":{\"command\":\"cmd\",\"args\":[\"/c\",\"echo\",\"hi\"]}}"));
         write(dir.resolve(".minion-plugin/plugin.json"), manifest.toString());
@@ -167,7 +183,7 @@ public class PluginManagerPaneFxTest {
         new PluginMarketplace(jar).add("local", "directory", market.toString());
         PluginInstaller installer = new PluginInstaller(jar, new PluginMarketplace(jar));
         for (String version : versions) {
-            writePlugin(market.resolve("demo"), "demo", version);
+            writePlugin(market.resolve("demo"), "demo", version, demoUserConfig);
             String installed = installer.install("demo");
             assertTrue(installed, installed.startsWith("已安装 demo@" + version));
         }
@@ -260,6 +276,39 @@ public class PluginManagerPaneFxTest {
     }
 
     // ==================== 用例 ====================
+
+    /** WP16：声明了用户配置的插件，行上才有「配置…」；缺必填项时健康检查一栏说明缺什么；表单关下来时报「保存了」才重载 */
+    @Test public void theConfigButtonBelongsToPluginsWithUserConfigAndSavingReloads() throws Exception {
+        demoUserConfig = "{\"apiKey\":{\"type\":\"string\",\"required\":true,\"sensitive\":true}}";
+        PluginManagerPane.Page page = open("1.0.0");
+        final PluginPackagesPane pane = page.packages;
+        // 对照组：再装一个不带用户配置的插件 extra，重载列表
+        assertTrue(new PluginInstaller(jar, new PluginMarketplace(jar)).install("extra").startsWith("已安装 extra@1.0.0"));
+        fx(() -> buttonWith(pane.node(), "重载全部").fire());
+        settled(pane);
+        fx(() -> {
+            VBox demo = row(pane, "demo"), extra = row(pane, "extra");
+            assertNotNull("声明了用户配置：行上有「配置…」", buttonWith(demo, "配置…"));
+            assertNull("没声明的插件没有这个按钮", buttonWith(extra, "配置…"));
+            assertTrue("健康检查一栏说明缺什么", allText(demo).contains("健康检查：异常："));
+            assertTrue(allText(demo).contains("缺少必填配置: apiKey"));
+        });
+
+        // 表单关下来、没有保存改动：不重载
+        recorder.configResult = false;
+        fx(() -> buttonWith(row(pane, "demo"), "配置…").fire());
+        until(() -> recorder.configs.size() == 1, 30_000, "配置表单没有弹出来");
+        settled(pane);
+        fx(() -> assertEquals(java.util.Collections.singletonList("demo"), recorder.configs));
+        fx(() -> assertFalse(pane.statusText(), pane.statusText().startsWith("已保存")));
+
+        // 保存了改动：重载，结果一句话里带着重载说明
+        recorder.configResult = true;
+        fx(() -> buttonWith(row(pane, "demo"), "配置…").fire());
+        until(() -> recorder.configs.size() == 2, 30_000, "配置表单没有第二次弹出来");
+        settled(pane);
+        fx(() -> assertTrue(pane.statusText(), pane.statusText().startsWith("已保存 demo 的用户配置，已按新配置重载：")));
+    }
 
     @Test public void builtinAndPackagePluginsShareOnePage() throws Exception {
         PluginManagerPane.Page page = open("1.0.0");

@@ -38,6 +38,31 @@ public class McpManager {
     /** 连接活了这么久才算稳：它再断的时候失败计数清零，重新给满重试次数 */
     static final long STABLE_MS = 60_000;
 
+    /**
+     * 托管服务器连接时要叠到启动配置上的运行时值（能力补齐 WP16：插件的 userConfig）——stdio 的环境变量、
+     * 远程传输的请求头。声明里写的是 {@code ${userConfig.键}}，留在 {@link McpServer#env} / {@link McpServer#headers} 里进信任指纹；
+     * 真正的值只在这个对象里、只在内存里，信任复核过了才叠到这一次连接的启动配置上。
+     * 叠层按值比较：密钥轮换过再登记就算配置变了，断开旧的重新连接
+     */
+    public static final class LaunchOverlay {
+        public final Map<String, String> env;
+        public final Map<String, String> headers;
+
+        public LaunchOverlay(Map<String, String> env, Map<String, String> headers) {
+            this.env = java.util.Collections.unmodifiableMap(new java.util.TreeMap<String, String>(env));
+            this.headers = java.util.Collections.unmodifiableMap(new java.util.TreeMap<String, String>(headers));
+        }
+
+        void applyTo(McpServer launch) {
+            launch.env.putAll(env);
+            launch.headers.putAll(headers);
+        }
+
+        boolean sameAs(LaunchOverlay other) {
+            return other != null && env.equals(other.env) && headers.equals(other.headers);
+        }
+    }
+
     /** 托管服务器登记项：配置 + 登记时的信任规格（stdio 才有本地子进程）与它所在的信任库 */
     public static final class Managed {
         final McpServer server;
@@ -46,19 +71,28 @@ public class McpManager {
         final com.minion.core.security.ProjectTrustStore trustStore;
         /** 所属插件的权限声明记录（2026-12-07 W8）：连接前一并复核；没有 = null */
         final com.minion.core.security.TrustedExecutable permissionSpec;
+        /** WP16：连接时叠上去的用户配置的值；这个服务器不读用户配置 = null */
+        final LaunchOverlay overlay;
 
         Managed(McpServer server, com.minion.core.security.TrustedExecutable spec,
                 com.minion.core.security.ProjectTrustStore trustStore) {
-            this(server, spec, trustStore, null);
+            this(server, spec, trustStore, null, null);
         }
 
         Managed(McpServer server, com.minion.core.security.TrustedExecutable spec,
                 com.minion.core.security.ProjectTrustStore trustStore,
                 com.minion.core.security.TrustedExecutable permissionSpec) {
+            this(server, spec, trustStore, permissionSpec, null);
+        }
+
+        Managed(McpServer server, com.minion.core.security.TrustedExecutable spec,
+                com.minion.core.security.ProjectTrustStore trustStore,
+                com.minion.core.security.TrustedExecutable permissionSpec, LaunchOverlay overlay) {
             this.server = server;
             this.spec = spec;
             this.trustStore = trustStore;
             this.permissionSpec = permissionSpec;
+            this.overlay = overlay;
         }
     }
 
@@ -163,17 +197,26 @@ public class McpManager {
             com.minion.core.security.TrustedExecutable spec,
             com.minion.core.security.ProjectTrustStore trustStore,
             com.minion.core.security.TrustedExecutable permissionSpec) {
+        return registerManaged(server, spec, trustStore, permissionSpec, null);
+    }
+
+    /** 同上，并带上连接时要叠上去的用户配置的值（WP16，{@link LaunchOverlay}）：叠层变了（密钥轮换过）也按配置变了处理 */
+    public synchronized String registerManaged(McpServer server,
+            com.minion.core.security.TrustedExecutable spec,
+            com.minion.core.security.ProjectTrustStore trustStore,
+            com.minion.core.security.TrustedExecutable permissionSpec, LaunchOverlay overlay) {
         if (server == null || server.name == null || server.name.trim().isEmpty()) return "托管服务器缺少名字";
         if (!server.name.startsWith(MANAGED_PREFIX))
             return "托管服务器名必须以 " + MANAGED_PREFIX + " 开头: " + server.name;
         Managed old = managed.get(server.name);
-        if (old != null && sameConfig(old.server, server) && sameSpec(old.permissionSpec, permissionSpec))
+        boolean sameOverlay = old == null || (old.overlay == null ? overlay == null : old.overlay.sameAs(overlay));
+        if (old != null && sameConfig(old.server, server) && sameSpec(old.permissionSpec, permissionSpec) && sameOverlay)
             return null;
         if (old != null) drop(old.server);
         managed.remove(server.name);
         if (find(server.name) != null) return "与已有 MCP 服务器重名: " + server.name;
         server.enabled = true;
-        managed.put(server.name, new Managed(server, spec, trustStore, permissionSpec));
+        managed.put(server.name, new Managed(server, spec, trustStore, permissionSpec, overlay));
         resume(server.name);   // （重新）登记 = 配置变了：退避与熔断从头来
         return null;
     }
@@ -232,7 +275,11 @@ public class McpManager {
             // 以前每次重试都现读 s 上的命令 / 参数 / env，而信任复核只在最前面做一次——复核之后设置窗口改了这个服务器
             // （原地改的就是同一个对象），后面的重试就按改过的命令启动子进程，没有再复核（McpManagerLaunchSnapshotTest）
             final McpServer launch = McpServer.launchSnapshot(s);
-            if (owner != null) managedTrustCheck(owner); else trustCheck(launch);
+            if (owner != null) {
+                managedTrustCheck(owner);
+                // WP16：信任复核过了，才把用户配置的值叠到这一次连接的启动配置上（信任记录里只有 ${userConfig.键}，没有值）
+                if (owner.overlay != null) owner.overlay.applyTo(launch);
+            } else trustCheck(launch);
             McpHandle client = newClient(s, launch);
             try {
                 client.connect();

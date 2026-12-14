@@ -50,12 +50,19 @@ public final class PluginInstaller {
         public final String version;
         public final boolean enabled;
         public final List<String> issues;
+        /** WP16：因为用户配置不齐 / 不对而不健康时，说明缺什么、怎么补的那一句（同时在 issues 里）；没有 = null */
+        public final String configProblem;
 
         Health(String name, String version, boolean enabled, List<String> issues) {
+            this(name, version, enabled, issues, null);
+        }
+
+        Health(String name, String version, boolean enabled, List<String> issues, String configProblem) {
             this.name = name;
             this.version = version;
             this.enabled = enabled;
             this.issues = java.util.Collections.unmodifiableList(new ArrayList<String>(issues));
+            this.configProblem = configProblem;
         }
 
         public boolean healthy() { return issues.isEmpty(); }
@@ -79,6 +86,8 @@ public final class PluginInstaller {
     private String lastInstalled;
     /** 已解析插件树的锁文件：<jarDir>/.minion/plugins/plugins-lock.json */
     private final PluginLock lock;
+    /** WP16：插件用户配置的存储（界面、无界面、SDK 同一份）；null = 这里没有接（声明了 userConfig 的插件不装载） */
+    private final PluginConfigStore configStore;
 
     /** 离线包导入进缓存时登记的来源名（设置页据此把来源显示成 ZIP，2026-12-07 W9） */
     public static final String ARCHIVE_MARKET = "zip";
@@ -87,11 +96,24 @@ public final class PluginInstaller {
     static final long MAX_ARCHIVE_ENTRY_BYTES = 64L * 1024 * 1024;
     static final int MAX_ARCHIVE_FILES = 4096;
 
+    /** 不接用户配置的存储：声明了 {@code userConfig} 的插件按「这里没有接入配置存储」不装载（{@link #configStore()} 是 null）。
+     *  要用用户配置的装配方必须显式给出密钥库的模式或存储——不在这里替它猜（{@code secret.store.v2=false} 是应急回退，
+     *  按 v2 打开密钥库会把旧条目迁走，DPAPI 不可用的机器上还会直接失败） */
     public PluginInstaller(Path jarDir, PluginMarketplace market) {
-        this(jarDir, market, false);
+        this(jarDir, market, false, (PluginConfigStore) null);
     }
 
     public PluginInstaller(Path jarDir, PluginMarketplace market, boolean requireSignature) {
+        this(jarDir, market, requireSignature, (PluginConfigStore) null);
+    }
+
+    /** 接上用户配置的存储：密钥库的模式按配置给（正式装配传 {@code Config.secretStoreV2}；用户配置的敏感项和别的凭据共用那一个密钥库） */
+    public PluginInstaller(Path jarDir, PluginMarketplace market, boolean requireSignature, boolean secretStoreV2) {
+        this(jarDir, market, requireSignature, PluginConfigStore.create(jarDir, secretStoreV2));
+    }
+
+    /** 同上，直接给用户配置的存储（测试注入；null = 不接，声明了 userConfig 的插件不装载） */
+    public PluginInstaller(Path jarDir, PluginMarketplace market, boolean requireSignature, PluginConfigStore configStore) {
         Path plugins = jarDir.resolve(".minion").resolve("plugins");
         this.cacheRoot = plugins.resolve("cache");
         this.installedFile = plugins.resolve("installed_plugins.json");
@@ -99,9 +121,12 @@ public final class PluginInstaller {
         this.trustedKeysDir = jarDir.resolve(".minion").resolve("trusted-keys");
         this.requireSignature = requireSignature;
         this.lock = new PluginLock(plugins);
+        this.configStore = configStore;
     }
 
     public Path cacheRoot() { return cacheRoot; }
+    /** WP16：用户配置的存储；null = 没接 */
+    public PluginConfigStore configStore() { return configStore; }
     public Path trustedKeysDir() { return trustedKeysDir; }
     public boolean requireSignature() { return requireSignature; }
     /** 锁文件路径（plugins-lock.json） */
@@ -159,6 +184,7 @@ public final class PluginInstaller {
 
     private Health inspect(Installed installed) {
         List<String> issues = new ArrayList<String>();
+        String configProblem = null;
         List<Installed> installedNow = installed();
         Map<String, PluginLock.Entry> locked = lock.read();
         try {
@@ -196,11 +222,30 @@ public final class PluginInstaller {
                 if (entry != null && installed.version.equals(entry.version) && !entry.sha256.isEmpty()
                         && !entry.sha256.equals(PluginLock.packageSha256(root)))
                     issues.add("包内容与 plugins-lock.json 记录的摘要不一致（安装之后被改过；要用改过的内容请重新安装）");
+                // WP16：声明了用户配置的插件，配置不齐 / 不对就不装载（整包，不部分加载）。只说缺什么、哪里不对，不说值
+                String problem = userConfigProblem(installed.name, manifest);
+                if (problem != null) {
+                    issues.add(problem);
+                    configProblem = problem;
+                }
             }
         } catch (Exception e) {
             issues.add("manifest 或缓存不可读: " + e.getMessage());
         }
-        return new Health(installed.name, installed.version, installed.enabled, issues);
+        return new Health(installed.name, installed.version, installed.enabled, issues, configProblem);
+    }
+
+    /** 用户配置现在能不能用：能用或没声明 = null；不能用 = 一句说明（缺什么 / 哪里不对 / 怎么补） */
+    private String userConfigProblem(String plugin, PluginManifest manifest) {
+        PluginUserConfig schema;
+        try {
+            schema = manifest.userConfigSchema();
+        } catch (IOException invalid) {
+            return null;   // 声明本身不合规：包校验（PluginPackageVerifier）已经报过
+        }
+        if (schema == null || schema.fields.isEmpty()) return null;
+        if (configStore == null) return "插件 " + plugin + " 声明了用户配置，但这里没有接入配置存储，不装载";
+        return configStore.problem(plugin, schema);
     }
 
     private static Installed named(List<Installed> installed, String name) {
@@ -662,8 +707,9 @@ public final class PluginInstaller {
         }
         // 成功的提示在 try 之外拼：以前它拼在 try 里，Windows 上路径里的 * 让它抛异常，
         // 结果元数据明明更新了却回报「卸载失败（元数据未更新）」（2026-12-07 W8 修）
-        String outcome = "已卸载 " + pluginName + "（缓存目录保留可重装；彻底清理请手动删除 "
-                + cacheRoot + java.io.File.separator + "<市场名>" + java.io.File.separator + pluginName + "）";
+        String outcome = "已卸载 " + pluginName + "（缓存目录与用户配置都保留，重装可以恢复；彻底清理请手动删除 "
+                + cacheRoot + java.io.File.separator + "<市场名>" + java.io.File.separator + pluginName
+                + "，配置与密钥用 /plugin config purge " + pluginName + " 清除）";
         return outcome + (dependents.isEmpty() ? "" : "；注意：已安装的 " + String.join("、", dependents)
                 + " 依赖它，它们会因「依赖未安装」不再装载（重装它们会自动把 " + pluginName + " 装回来）")
                 + refreshLock();

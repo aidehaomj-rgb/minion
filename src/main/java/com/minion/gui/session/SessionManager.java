@@ -673,7 +673,8 @@ public class SessionManager {
         private final com.minion.core.plugins.PluginMarketplace marketplace =
                 new com.minion.core.plugins.PluginMarketplace(jarDir);
         private final com.minion.core.plugins.PluginInstaller installer =
-                new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
+                new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature(),
+                        config.secretStoreV2());
         /**
          * 启停 / 装卸 / 回退与 /plugin 命令走同一个门面。这里不接重载：界面在动作之后自己调 {@link #reload}，
          * 把「后台线程扫盘 + 界面线程生效」排好。命令那条路径的重载会另起线程弹聊天区的确认卡，不适合设置页
@@ -696,6 +697,7 @@ public class SessionManager {
                 row.healthy = health.healthy();
                 row.health = health.healthy() ? "健康" : "异常：" + String.join("；", health.issues);
                 row.canRollback = installer.hasEarlierVersion(i.name);
+                row.userConfig = userConfig(i.name) != null;
                 row.contributions = declaredCapabilities(i.cacheDir);
                 row.permissions = permissionSummaryOf(i.name, i.cacheDir);
                 row.pending = pending(i.name);
@@ -803,6 +805,17 @@ public class SessionManager {
                     : row.contributions).append('\n');
             sb.append("权限声明: ").append(row.permissions.isEmpty() ? "（没有声明 permissions）" : row.permissions)
                     .append('\n');
+            // WP16：用户配置的概况——几项、必填哪几项、现在齐不齐；敏感项不显示有没有设置以外的任何东西
+            com.minion.gui.plugin.PluginConfigForm.Model config = configForm(plugin);
+            if (config == null) sb.append("用户配置: （没有声明 userConfig）\n");
+            else {
+                StringBuilder required = new StringBuilder();
+                for (com.minion.core.plugins.PluginUserConfig.Field f : config.schema.fields.values())
+                    if (f.required) required.append(f.key).append('、');
+                sb.append("用户配置: ").append(config.schema.fields.size()).append(" 项");
+                if (required.length() > 0) sb.append("，必填 ").append(required.substring(0, required.length() - 1));
+                sb.append("；").append(config.problem == null ? "现在配置可用" : config.problem).append('\n');
+            }
             com.minion.core.plugins.PluginLoader.Runtime runtime = pluginRuntime;
             List<com.minion.core.plugins.PluginLoader.Approval> approvals = runtime == null
                     ? Collections.<com.minion.core.plugins.PluginLoader.Approval>emptyList() : approvalsOf(runtime, plugin);
@@ -840,6 +853,36 @@ public class SessionManager {
             }
             sb.append("缓存目录: ").append(cacheDir);
             return sb.toString().replaceAll("、\n", "\n");
+        }
+
+        // ==================== 用户配置（能力补齐 WP16） ====================
+
+        @Override public com.minion.core.plugins.PluginUserConfig userConfig(String plugin) {
+            com.minion.core.plugins.PluginInstaller.Installed installed = installedOf(plugin);
+            if (installed == null) return null;
+            try {
+                return com.minion.core.plugins.PluginManifest.load(installed.cacheDir).userConfigSchema();
+            } catch (Exception unreadable) {
+                return null;   // 声明读不出来：健康检查那一栏会说明，这里当作没有
+            }
+        }
+
+        @Override public com.minion.gui.plugin.PluginConfigForm.Model configForm(String plugin) {
+            com.minion.core.plugins.PluginUserConfig schema = userConfig(plugin);
+            if (schema == null || installer.configStore() == null) return null;
+            return com.minion.gui.plugin.PluginConfigForm.describe(plugin, schema, installer.configStore());
+        }
+
+        @Override public String saveConfig(String plugin, com.minion.gui.plugin.PluginConfigForm.Change change) {
+            com.minion.gui.plugin.PluginConfigForm.Model model = configForm(plugin);
+            if (model == null) return "失败：插件 " + plugin + " 没有声明用户配置，或它的声明读不出来";
+            return com.minion.gui.plugin.PluginConfigForm.apply(installer.configStore(), model, change);
+        }
+
+        private com.minion.core.plugins.PluginInstaller.Installed installedOf(String plugin) {
+            for (com.minion.core.plugins.PluginInstaller.Installed i : installer.installed())
+                if (i.name.equals(plugin)) return i;
+            return null;
         }
 
         /** 一个依赖现在装没装、启没启用（版本合不合要求由健康检查一栏说明） */

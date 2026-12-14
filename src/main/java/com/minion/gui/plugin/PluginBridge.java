@@ -36,6 +36,8 @@ public interface PluginBridge {
         public boolean canRollback;
         /** 还有几项权限声明 / 可执行能力没批准（没启用的插件没有待批准项） */
         public int pending;
+        /** WP16：声明了用户配置（这样的插件在行上才有「配置…」） */
+        public boolean userConfig;
     }
 
     /** 已安装的包插件（安装记录里的顺序） */
@@ -83,4 +85,13 @@ public interface PluginBridge {
 
     /** 详情：健康、来源、贡献、权限声明、每项可执行能力要执行什么与批准状态、依赖 */
     String detail(String plugin);
+
+    /** WP16：这个插件的用户配置声明；没声明（或读不出来）= null。后台线程 */
+    com.minion.core.plugins.PluginUserConfig userConfig(String plugin);
+
+    /** WP16：设置页配置表单要的数据（元数据、非敏感项现在的值、敏感项有没有设置、现在哪里不齐）。没声明用户配置 = null。后台线程 */
+    PluginConfigForm.Model configForm(String plugin);
+
+    /** WP16：保存配置表单上的改动（敏感项的值进密钥库，配置文件里只留引用）。返回一句结果，失败以「失败」开头。后台线程 */
+    String saveConfig(String plugin, PluginConfigForm.Change change);
 }

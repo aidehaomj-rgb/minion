@@ -379,7 +379,8 @@ final class ToolAssembler {
         java.util.Set<String> keep = new java.util.HashSet<String>();
         for (com.minion.core.plugins.PluginLoader.ManagedMcp m : approved) {
             keep.add(m.server.name);
-            String problem = manager.mcp.registerManaged(m.server, m.spec, m.trustStore, m.permissionSpec);
+            // WP16：读用户配置的服务器带上连接时要叠上去的值；值变了（密钥轮换过）登记时按配置变了处理，重新连接
+            String problem = manager.mcp.registerManaged(m.server, m.spec, m.trustStore, m.permissionSpec, m.overlay);
             if (problem != null) {
                 manager.notifyError("插件的 MCP 服务没有登记: " + problem);
                 continue;

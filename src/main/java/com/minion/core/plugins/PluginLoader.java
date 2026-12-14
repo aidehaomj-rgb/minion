@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.minion.core.agent.AgentDefinitions;
 import com.minion.core.hooks.HookSystem;
+import com.minion.core.mcp.McpManager;
 import com.minion.core.mcp.McpServer;
 import com.minion.core.security.ProjectTrustStore;
 import com.minion.core.security.TrustedExecutable;
@@ -31,6 +32,11 @@ import java.util.TreeMap;
  * 信任复核被 {@code trust.store.v2=false} 关掉时照其余可执行配置的口径放行，但在 {@link Runtime#trustNotices} 里明示。
  *
  * <p>lsp / statusLine 仍然没有执行接线，无论信任状态都明确列为不支持、不会执行。
+ *
+ * <p>用户配置（能力补齐 WP16）：manifest 声明了 {@code userConfig} 的插件，装载前先解析配置（{@link PluginConfigStore}）。
+ * 缺必填项、密钥引用坏了、解不开——整包不装载，技能 / 命令 / 子代理 / Hook / MCP / 脚本工具一样都不给（不部分加载），
+ * 原因记进 {@link Runtime#loadIssues} 与 {@link Runtime#unconfiguredPlugins}。配置齐的，脚本工具与 MCP 各自按声明读取
+ * （{@link ScriptToolDeclaration#userConfig}、{@code ${userConfig.键}}）：值只在运行时注入，信任指纹里只有「读哪个配置项」。
  */
 public final class PluginLoader {
 
@@ -53,6 +59,8 @@ public final class PluginLoader {
         public final List<String> pendingTrust = new ArrayList<String>();
         /** 信任复核关闭时可执行能力未经复核就启用的明示 */
         public final List<String> trustNotices = new ArrayList<String>();
+        /** WP16：因为用户配置不齐 / 不对而整包没装载的插件，每个一句（缺什么、怎么补）。无界面入口据此明确报错 */
+        public final List<String> unconfiguredPlugins = new ArrayList<String>();
 
         /** 某个插件还没批准的可执行能力 */
         public List<Approval> pendingApprovalsOf(String plugin) {
@@ -163,14 +171,30 @@ public final class PluginLoader {
         public final ProjectTrustStore trustStore;
         /** 所属插件的权限声明记录（W8）：连接前与 spec 一起复核；插件没声明权限或复核关闭 = null */
         public TrustedExecutable permissionSpec;
+        /** WP16：启动时要换成用户配置值的 env / headers（名字 → 配置项）。声明里的 {@code ${userConfig.键}} 原样留在
+         *  server.env / headers 里进指纹；值在 {@link #overlay} 里 */
+        public final Map<String, String> configEnv;
+        public final Map<String, String> configHeaders;
+        /** WP16：连接时叠到启动配置上的值（只在内存里）；这个服务器不读用户配置 = null */
+        public final McpManager.LaunchOverlay overlay;
 
         ManagedMcp(String plugin, String serverId, McpServer server, TrustedExecutable spec,
                 ProjectTrustStore trustStore) {
+            this(plugin, serverId, server, spec, trustStore,
+                    Collections.<String, String>emptyMap(), Collections.<String, String>emptyMap(), null);
+        }
+
+        ManagedMcp(String plugin, String serverId, McpServer server, TrustedExecutable spec,
+                ProjectTrustStore trustStore, Map<String, String> configEnv, Map<String, String> configHeaders,
+                McpManager.LaunchOverlay overlay) {
             this.plugin = plugin;
             this.serverId = serverId;
             this.server = server;
             this.spec = spec;
             this.trustStore = trustStore;
+            this.configEnv = Collections.unmodifiableMap(new TreeMap<String, String>(configEnv));
+            this.configHeaders = Collections.unmodifiableMap(new TreeMap<String, String>(configHeaders));
+            this.overlay = overlay;
         }
     }
 
@@ -239,6 +263,7 @@ public final class PluginLoader {
             PluginInstaller.Health health = installer.health(installed.name);
             if (!health.healthy()) {
                 out.loadIssues.add(health.text());
+                if (health.configProblem != null) out.unconfiguredPlugins.add(health.configProblem);
                 continue;
             }
             load(installed.name, installed.cacheDir, out);
@@ -250,7 +275,7 @@ public final class PluginLoader {
      * 装载一个不经过安装器的插件目录（Headless 的 --plugin-dir，2026-12-07 W8）：不查安装记录与锁文件，
      * 但包结构、integrity 清单、数字签名的口径与安装的一样；可执行能力照常过信任复核。
      *
-     * @return 装上了没有（没装上时原因记在 out.loadIssues 里）
+     * @return 装上了没有（没装上时原因记在 out.loadIssues 里；用户配置不齐的另见 {@link Runtime#unconfiguredPlugins}）
      */
     public boolean loadDir(Path pluginDir, Runtime out) {
         Path dir = pluginDir == null ? null : pluginDir.toAbsolutePath().normalize();
@@ -266,19 +291,47 @@ public final class PluginLoader {
                 out.loadIssues.add(manifest.name + "（" + dir + "）不予装载：" + String.join("；", issues));
                 return false;
             }
-            load(manifest.name, dir, out);
-            return true;
+            return load(manifest.name, dir, out);
         } catch (Exception e) {
             out.loadIssues.add(dir + " 装载失败: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
             return false;
         }
     }
 
-    private void load(String plugin, Path dir, Runtime out) {
+    /** @return 这个插件装载上了没有（false = 用户配置不齐，整包没装载） */
+    private boolean load(String plugin, Path dir, Runtime out) {
+        PluginManifest manifest;
+        try {
+            manifest = PluginManifest.load(dir);
+        } catch (Exception e) {
+            // 与以前一样：manifest 读不出来只影响可执行能力那一层（那时在 loadExecutables 里报），资料级能力照常
+            loadSkills(plugin, dir, out);
+            loadCommands(plugin, dir, out);
+            loadAgents(plugin, dir, out);
+            out.loadIssues.add(plugin + " manifest 读取失败: " + e.getMessage());
+            return true;
+        }
+        // WP16：声明了用户配置的插件，配置不齐 / 不对就整包不装载（缺什么、怎么补各一句）
+        PluginUserConfig schema = null;
+        PluginConfigStore.Resolved config = null;
+        try {
+            schema = manifest.userConfigSchema();
+            if (schema != null && !schema.fields.isEmpty()) {
+                PluginConfigStore store = installer.configStore();
+                if (store == null) throw new java.io.IOException("插件 " + plugin + " 声明了用户配置，但这里没有接入配置存储，不装载");
+                config = store.resolve(plugin, schema);
+            }
+        } catch (Exception unavailable) {
+            String reason = unavailable.getMessage() == null ? unavailable.toString() : unavailable.getMessage();
+            out.loadIssues.add(reason);
+            out.unconfiguredPlugins.add(reason);
+            return false;
+        }
         loadSkills(plugin, dir, out);
         loadCommands(plugin, dir, out);
         loadAgents(plugin, dir, out);
-        loadExecutables(plugin, dir, out);   // 里面顺带把 lsp / statusLine 列为不支持
+        loadExecutables(plugin, dir, manifest, out, schema, config);   // 里面顺带把 lsp / statusLine 列为不支持
+        return true;
     }
 
     private void loadSkills(String plugin, Path dir, Runtime out) {
@@ -335,15 +388,14 @@ public final class PluginLoader {
         }
     }
 
-    /** hooks 与 mcpServers：逐条建信任规格、复核；过了才进 Runtime，没过的记入 pendingTrust */
-    private void loadExecutables(String plugin, Path dir, Runtime out) {
-        PluginManifest m;
-        try {
-            m = PluginManifest.load(dir);
-        } catch (Exception e) {
-            out.loadIssues.add(plugin + " manifest 读取失败: " + e.getMessage());
-            return;
-        }
+    /**
+     * hooks、mcpServers 与脚本工具：逐条建信任规格、复核；过了才进 Runtime，没过的记入 pendingTrust。
+     *
+     * @param schema  这个插件的用户配置声明（WP16；没声明 = null）
+     * @param config  它的有效配置（没声明 = null）；脚本工具与 MCP 按各自的声明从这里读
+     */
+    private void loadExecutables(String plugin, Path dir, PluginManifest m, Runtime out,
+            PluginUserConfig schema, PluginConfigStore.Resolved config) {
         collectUnsupportedCapabilities(m, plugin, out);
         // 权限声明（W8）：先复核它。声明无效或没获批准时，这个插件的可执行能力一律搁置
         PluginPermissions permissions = null;
@@ -393,10 +445,11 @@ public final class PluginLoader {
                 out.loadIssues.add(plugin + " 的 MCP 服务 " + id + " 已跳过：名字只能用字母、数字、_ . -");
                 continue;
             }
-            ManagedMcp managed = managedMcp(plugin, id, e.getValue(), dir);
+            StringBuilder problem = new StringBuilder();
+            ManagedMcp managed = buildManagedMcp(plugin, id, e.getValue(), dir, schema, config, problem);
             if (managed == null) {
-                out.loadIssues.add(plugin + " 的 MCP 服务 " + id + " 已跳过：stdio 要有 command，远程传输要有 url；"
-                        + "args 须是字符串数组，env / headers 须是字符串对");
+                out.loadIssues.add(plugin + " 的 MCP 服务 " + id + " 已跳过：" + (problem.length() == 0
+                        ? "stdio 要有 command，远程传输要有 url；args 须是字符串数组，env / headers 须是字符串对" : problem));
                 continue;
             }
             String contradiction = permissionContradiction(declared.permissions, managed);
@@ -440,6 +493,14 @@ public final class PluginLoader {
                         + String.join("、", missing) + " 在宿主环境里没有值");
                 continue;
             }
+            // WP16：工具读取的用户配置项必须是这个插件 manifest 里声明过的；配置在装载时装上，运行时才取值
+            List<String> unknown = d.unknownConfigKeys(schema);
+            if (!unknown.isEmpty()) {
+                out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：它读取的用户配置项 "
+                        + String.join("、", unknown) + " 没有在 manifest 的 userConfig 里声明");
+                continue;
+            }
+            d.config = schema == null ? null : config;
             TrustedExecutable spec = d.spec();
             if (spec == null) {
                 out.loadIssues.add(plugin + " 的脚本工具 " + d.toolName + " 已跳过：脚本目录里有符号链接，或文件多到无法全部记入指纹");
@@ -539,55 +600,118 @@ public final class PluginLoader {
         return approval;
     }
 
-    /** 清单里的一条 mcpServers 声明 → 托管服务器；结构不对（缺 command / url、字段类型不对、JSON 畸形）返回 null */
-    ManagedMcp managedMcp(String plugin, String id, JsonObject spec, Path dir) {
+    private static final String CONFIG_MARK = "${userConfig.";
+    private static final java.util.regex.Pattern CONFIG_PLACEHOLDER =
+            java.util.regex.Pattern.compile("\\$\\{userConfig\\.([A-Za-z][A-Za-z0-9_]{0,39})\\}");
+    private static final String NO_CONFIG_IN_COMMAND = "启动命令 / 参数 / 地址里不能写 ${userConfig.键}（它们会出现在进程列表和日志里）；"
+            + "用户配置的值只能放进 env / headers";
+
+    /**
+     * 清单里的一条 mcpServers 声明 → 托管服务器；结构不对（缺 command / url、字段类型不对、JSON 畸形）返回 null。
+     * 单条声明畸形只跳过它自己，不让整个插件的装载失败。
+     *
+     * <p>WP16：env / headers 的值可以写 {@code ${userConfig.键}}。留在声明里（进指纹）的是这个写法本身，值放进连接时叠上去的
+     * 那一份（{@link ManagedMcp#overlay}）。写进 command / args / url 的、和别的文字拼在一起的、指向没声明的配置项的——
+     * 不认这一条，原因写进 problem
+     */
+    private ManagedMcp buildManagedMcp(String plugin, String id, JsonObject spec, Path dir,
+            PluginUserConfig schema, PluginConfigStore.Resolved config, StringBuilder problem) {
         try {
-            return buildManagedMcp(plugin, id, spec, dir);
-        } catch (RuntimeException malformed) {   // 单条声明畸形只跳过它自己，不让整个插件的装载失败
+            if (spec == null) return null;
+            McpServer server = new McpServer();
+            server.name = managedName(plugin, id);
+            String transport = text(spec, "transport", text(spec, "type", McpServer.STDIO));
+            if ("http".equalsIgnoreCase(transport)) transport = McpServer.STREAMABLE;
+            server.transport = McpServer.normalizedTransport(transport);
+            TrustedExecutable trustSpec;
+            Map<String, String> envBinds = new TreeMap<String, String>(), headerBinds = new TreeMap<String, String>();
+            Map<String, String> envValues = new TreeMap<String, String>(), headerValues = new TreeMap<String, String>();
+            if (McpServer.STDIO.equals(server.transport)) {
+                server.command = expandRoot(text(spec, "command", ""), dir);
+                if (server.command.trim().isEmpty()) return null;
+                if (mentionsConfig(server.command)) {
+                    problem.append(NO_CONFIG_IN_COMMAND);
+                    return null;
+                }
+                server.args = stringList(spec.get("args"), dir);
+                if (server.args == null) return null;
+                for (String arg : server.args)
+                    if (mentionsConfig(arg)) {
+                        problem.append(NO_CONFIG_IN_COMMAND);
+                        return null;
+                    }
+                if (spec.has("env") && spec.get("env").isJsonObject()) {
+                    for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("env").entrySet()) {
+                        if (!isString(e.getValue())) return null;
+                        String bound = bind(e.getKey(), e.getValue().getAsString(), dir, schema, config,
+                                envBinds, envValues, problem);
+                        if (bound == null) return null;
+                        server.env.put(e.getKey(), bound);
+                    }
+                }
+                // 命令和每个参数各算一个词（2026-12-09 审计 P0-3）：以前拼成一串再按空白切，带空格的脚本路径不进指纹
+                trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
+                        "user", server.command, server.args, server.env, "",
+                        TrustedExecutable.referencedScripts(server.command, server.args, dir));
+            } else {
+                server.url = text(spec, "url", "");
+                if (server.url.trim().isEmpty()) return null;
+                if (mentionsConfig(server.url)) {
+                    problem.append(NO_CONFIG_IN_COMMAND);
+                    return null;
+                }
+                if (spec.has("headers") && spec.get("headers").isJsonObject()) {
+                    for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("headers").entrySet()) {
+                        if (!isString(e.getValue())) return null;
+                        String bound = bind(e.getKey(), e.getValue().getAsString(), dir, schema, config,
+                                headerBinds, headerValues, problem);
+                        if (bound == null) return null;
+                        server.headers.put(e.getKey(), bound);
+                    }
+                }
+                // 远程服务器没有本地子进程，但它带来的工具照样能做事：地址与请求头同样纳入批准
+                trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
+                        "user", server.url.trim(), new ArrayList<String>(), server.headers, "",
+                        new ArrayList<Path>());
+            }
+            server.enabled = true;
+            // 复核关闭时不带信任库：连接前那次复核一并跳过
+            return new ManagedMcp(plugin, id, server, trustSpec, trustReview ? trustStore : null, envBinds, headerBinds,
+                    envBinds.isEmpty() && headerBinds.isEmpty() ? null : new McpManager.LaunchOverlay(envValues, headerValues));
+        } catch (RuntimeException malformed) {
             return null;
         }
     }
 
-    private ManagedMcp buildManagedMcp(String plugin, String id, JsonObject spec, Path dir) {
-        if (spec == null) return null;
-        McpServer server = new McpServer();
-        server.name = managedName(plugin, id);
-        String transport = text(spec, "transport", text(spec, "type", McpServer.STDIO));
-        if ("http".equalsIgnoreCase(transport)) transport = McpServer.STREAMABLE;
-        server.transport = McpServer.normalizedTransport(transport);
-        TrustedExecutable trustSpec;
-        if (McpServer.STDIO.equals(server.transport)) {
-            server.command = expandRoot(text(spec, "command", ""), dir);
-            if (server.command.trim().isEmpty()) return null;
-            server.args = stringList(spec.get("args"), dir);
-            if (server.args == null) return null;
-            if (spec.has("env") && spec.get("env").isJsonObject()) {
-                for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("env").entrySet()) {
-                    if (!isString(e.getValue())) return null;
-                    server.env.put(e.getKey(), expandRoot(e.getValue().getAsString(), dir));
-                }
-            }
-            // 命令和每个参数各算一个词（2026-12-09 审计 P0-3）：以前拼成一串再按空白切，带空格的脚本路径不进指纹
-            trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
-                    "user", server.command, server.args, server.env, "",
-                    TrustedExecutable.referencedScripts(server.command, server.args, dir));
-        } else {
-            server.url = text(spec, "url", "");
-            if (server.url.trim().isEmpty()) return null;
-            if (spec.has("headers") && spec.get("headers").isJsonObject()) {
-                for (Map.Entry<String, JsonElement> e : spec.getAsJsonObject("headers").entrySet()) {
-                    if (!isString(e.getValue())) return null;
-                    server.headers.put(e.getKey(), e.getValue().getAsString());
-                }
-            }
-            // 远程服务器没有本地子进程，但它带来的工具照样能做事：地址与请求头同样纳入批准
-            trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
-                    "user", server.url.trim(), new ArrayList<String>(), server.headers, "",
-                    new ArrayList<Path>());
+    /** env / headers 的一项：写了 ${userConfig.键} 就登记这次读取，返回要留在声明里的写法；没写就原样（展开插件目录）。
+     *  写得不合规时把原因写进 problem 并返回 null */
+    private static String bind(String name, String value, Path dir, PluginUserConfig schema,
+            PluginConfigStore.Resolved config, Map<String, String> binds, Map<String, String> values, StringBuilder problem) {
+        if (!mentionsConfig(value)) return expandRoot(value, dir);
+        String key = placeholderKey(value);
+        if (key == null) {
+            problem.append(name + " 里的 ${userConfig.键} 必须单独占一个值，不能和别的文字拼在一起");
+            return null;
         }
-        server.enabled = true;
-        // 复核关闭时不带信任库：连接前那次复核一并跳过
-        return new ManagedMcp(plugin, id, server, trustSpec, trustReview ? trustStore : null);
+        if (schema == null || !schema.fields.containsKey(key) || config == null || !config.has(key)) {
+            problem.append("它读取的用户配置项 " + key + " 没有在 manifest 的 userConfig 里声明");
+            return null;
+        }
+        binds.put(name, key);
+        values.put(name, config.text(key));
+        return "${userConfig." + key + "}";
+    }
+
+    /** 这段声明文字里有没有 ${userConfig.…} */
+    static boolean mentionsConfig(String value) {
+        return value != null && value.contains(CONFIG_MARK);
+    }
+
+    /** 整个值就是一个 ${userConfig.键} 时返回键；嵌在别的文字里的、没写的 = null */
+    static String placeholderKey(String value) {
+        if (value == null) return null;
+        java.util.regex.Matcher matcher = CONFIG_PLACEHOLDER.matcher(value);
+        return matcher.matches() ? matcher.group(1) : null;
     }
 
     private static String expandRoot(String value, Path dir) {
@@ -615,15 +739,17 @@ public final class PluginLoader {
         return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString();
     }
 
-    /** stdio：命令与参数、环境变量的名字、引用脚本；远程：地址与请求头的名字（值一律不显示） */
+    /** stdio：命令与参数、环境变量的名字、引用脚本；远程：地址与请求头的名字（值一律不显示）。
+     *  WP16：取自用户配置的那几项标出读的是哪个配置项 */
     private static String detailOf(ManagedMcp managed) {
         StringBuilder sb = new StringBuilder();
         if (McpServer.STDIO.equals(managed.server.transport)) {
             sb.append("命令: ").append(managed.spec.command);
             for (String arg : managed.spec.args) sb.append(' ').append(arg);
-            sb.append(envNames("；环境变量", managed.spec.env)).append(scriptsOf(managed.spec));
+            sb.append(envNames("；环境变量", managed.spec.env, managed.configEnv)).append(scriptsOf(managed.spec));
         } else {
-            sb.append("地址: ").append(managed.server.url).append(envNames("；请求头", managed.spec.env));
+            sb.append("地址: ").append(managed.server.url)
+                    .append(envNames("；请求头", managed.spec.env, managed.configHeaders));
         }
         return sb.toString();
     }
@@ -639,10 +765,15 @@ public final class PluginLoader {
         return sb.toString();
     }
 
-    /** 环境变量的名字（值不显示）；没有就空 */
-    private static String envNames(String prefix, Map<String, String> env) {
+    /** 环境变量 / 请求头的名字（值不显示）；没有就空。WP16：取自用户配置的那几项写明读的是哪个配置项 */
+    private static String envNames(String prefix, Map<String, String> env, Map<String, String> binds) {
         if (env == null || env.isEmpty()) return "";
-        return prefix + "（值不显示）: " + String.join("、", env.keySet());   // TreeMap：键序稳定
+        List<String> names = new ArrayList<String>();
+        for (String name : env.keySet()) {   // TreeMap：键序稳定
+            String key = binds == null ? null : binds.get(name);
+            names.add(key == null ? name : name + "（取自用户配置 " + key + "）");
+        }
+        return prefix + "（值不显示）: " + String.join("、", names);
     }
 
     /** lsp / statusLine：确实没有执行接线的声明，明确列为不支持 */

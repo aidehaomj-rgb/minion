@@ -29,7 +29,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
     │   ├── layout/           ReadingWidth（阅读列宽度记忆）
     │   ├── search/           GlobalSearchOverlay（Ctrl+Shift+F 跨项目会话搜索）
     │   ├── confirm/          GuiConfirmUi（Platform.runLater 投递 ConfirmSheet，poll 等待）
-    │   ├── plugin/           PluginManagerPane + ToolsPane + PluginPackagesPane（设置页「插件与工具」）、SshConnectionsDialog、DataSourceDialog、BrowserConfigDialog
+    │   ├── plugin/           PluginManagerPane + ToolsPane + PluginPackagesPane（设置页「插件与工具」）、PluginConfigDialog/PluginConfigForm（插件的用户配置）、SshConnectionsDialog、DataSourceDialog、BrowserConfigDialog
     │   └── session/          SessionManager（多会话并行/工作空间 CRUD；W17 起拆到 SessionLoader/SessionDispatcher/SessionQueries/ToolAssembler/PluginCenter/WorkspaceRegistry/RuntimeConfigurer 等协作者）、SessionHandle、EventList
     └── core/
         ├── agent/   AgentLoop（主循环；W17 起拆到 TurnDriver/TurnRecoveryHandler/ChildOrchestrationFacade/PromptAssembler/ToolExecutor/SessionLifecycle/RuntimeLedger/ContextInspector 等协作者）、SubAgentLoop、Session、TodoList、StopGate、ModelProbe（能力探测/指纹）
@@ -37,7 +37,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
         ├── tools/   Tool 接口 + 80+ 个内置工具类 + ToolRegistry（带插件 gate）+ SchemaGenerator、ConfirmGate、PathsGuard；子目录：artwork/ chart/ bash/ browser/（CDP）computeruse/（UIA）data/（Office/PDF/OCR）dev/（Git/进程/校验）knowledge/（站点检索）mcp/（McpProxyTool）plugin/（可插拔工具）python/ search/ security/ ssh/ system/ db/（只读数据库）checkpoint/ context/ confirm/ skills/ example/
         ├── mcp/     MCP 客户端：McpManager（状态机/惰性连接/路由）、AjMcpClient（aj-mcp-client 包装，三传输）、McpCommands、McpJson、McpStore（mcp.json）、McpServer
         ├── skills/  SkillManager（scanTree 递归扫描 + 嵌套 .minion/skills）、SkillSet（内置+项目合并快照）、Skill（YAML frontmatter 解析）、SkillPathActivation（路径激活）、BuiltinSkills
-        ├── plugins/ 统一插件平台：PluginLoader/Installer/Manifest/Signature/PackageVerifier/Permissions/Dependencies/Lock/Marketplace/Control、ScriptToolDeclaration/ScriptToolRunner（声明式脚本工具）
+        ├── plugins/ 统一插件平台：PluginLoader/Installer/Manifest/Signature/PackageVerifier/Permissions/Dependencies/Lock/Marketplace/Control、ScriptToolDeclaration/ScriptToolRunner（声明式脚本工具）、PluginUserConfig/PluginConfigStore（用户配置声明与存储：非敏感值进配置文件，敏感值只进 SecretStore、文件里留引用）
         ├── context/ 上下文压缩、token 统计、StructuredCheckpoint
         ├── storage/ 会话落盘（原子写）、RewindService
         ├── config/  Config（config.properties）、WorkspaceManager（workspace.json 原子写）、ModelManager（model.json）、WorkspacePaths（相对路径按项目路径解析）、FeatureFlags、SettingsChain
@@ -59,6 +59,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 - 新增可插拔工具：实现 `ToolPlugin` → ToolPluginManager 装配（tools.json 段名=pluginId 标签）→ 设置页「插件与工具」加一行 → 附单测
 - 新增技能：`skills/<名>/SKILL.md` + YAML frontmatter（name/description/metadata），无需代码；技能目录可再放 `tools/<名>.json` + 脚本声明脚本工具（W7，需批准）
 - 新增外部插件包：`<包>/.minion-plugin/plugin.json` + `skills/ commands/ agents/ tools/ hooks/`；单包 zip 走 `/plugin install <包.zip>`，也可登记本地目录 / 内网 git 市场
+- 插件要用户填的值（令牌、内网地址……）：`plugin.json` 写 `userConfig` 声明（`PluginUserConfig`），不要写进包里。敏感项的值只能经设置页「插件与工具」的「配置…」或 `minion plugin config set <插件> <配置项> < 文件` 进 SecretStore；`/plugin config set`、对话、日志、指纹、trace 里都不许出现它。脚本工具用 `tools/<名>.json` 的 `userConfig`、MCP 用 `env` / `headers` 里的 `${userConfig.<键>}` 按声明读取（见 `docs/ARCHITECTURE.md`「插件的用户配置」）
 - 新增 GUI 界面：gui/ 内新组件；跨线程回调一律 Platform.runLater 包装
 
 ## 核心规约（详见 docs/CONVENTIONS.md）

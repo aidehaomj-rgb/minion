@@ -41,6 +41,9 @@ import java.util.Set;
  * 没有审批界面：Hook / MCP / 脚本工具只续用界面上批准过的指纹，没批准的不执行、不连接（记在 pendingTrust 里）。
  * 插件命令在无界面模式下没有分发入口：装载结果里带着它们（/plugin list 之类可以列出来），但没人分发，用不了。技能的 paths 条件激活与界面同一份（SkillActivation）；
  * 技能里的内联 shell 要审批界面，无界面不装执行器、不执行。
+ *
+ * <p>用户配置（能力补齐 WP16）：和界面读同一份（{@link com.minion.core.plugins.PluginConfigStore}）。配置不齐的插件整包不装载，
+ * 原因记在 {@link PluginLoader.Runtime#unconfiguredPlugins}——HeadlessRunner 据此明确报错。
  */
 final class HeadlessPlugins {
     private final Config config;
@@ -69,7 +72,9 @@ final class HeadlessPlugins {
             if (dir != null && !dir.trim().isEmpty()) extraDirs.add(Paths.get(dir.trim()));
         this.review = config.trustStoreEnabled();
         this.trust = review ? ProjectTrustStore.load(jarDir) : null;
-        this.installer = new PluginInstaller(jarDir, new PluginMarketplace(jarDir), config.pluginsRequireSignature());
+        // WP16：用户配置的存储和界面是同一份（<程序目录>/.minion/plugins/config + 密钥库）；密钥库模式按配置来
+        this.installer = new PluginInstaller(jarDir, new PluginMarketplace(jarDir), config.pluginsRequireSignature(),
+                config.secretStoreV2());
         this.runner = new ScriptToolRunner(new PythonRuntime(config.pythonPath()),
                 com.minion.core.tools.BashTool::findGitBashPublic, config.pluginsScriptToolsFullHostEnv());
     }
@@ -172,7 +177,7 @@ final class HeadlessPlugins {
             Set<String> keep = new HashSet<String>();
             for (PluginLoader.ManagedMcp managed : runtime.mcpServers) {
                 keep.add(managed.server.name);
-                mcp.registerManaged(managed.server, managed.spec, managed.trustStore, managed.permissionSpec);
+                mcp.registerManaged(managed.server, managed.spec, managed.trustStore, managed.permissionSpec, managed.overlay);
                 mcp.ensureConnectedAsync(managed.server.name);
             }
             for (com.minion.core.mcp.McpServer s : mcp.allServers())
@@ -260,6 +265,11 @@ final class HeadlessPlugins {
     static String describe(PluginLoader.Runtime runtime) {
         StringBuilder sb = new StringBuilder();
         if (!runtime.loadIssues.isEmpty()) sb.append("装载时跳过: ").append(String.join("；", runtime.loadIssues));
+        if (!runtime.unconfiguredPlugins.isEmpty()) {
+            // WP16：用户配置不齐的插件整包没装载——单独说一遍，宿主不用从一堆跳过项里找
+            if (sb.length() > 0) sb.append("；");
+            sb.append("这些已启用的插件因为用户配置不齐没有装载: ").append(String.join("；", runtime.unconfiguredPlugins));
+        }
         if (!runtime.pendingTrust.isEmpty()) {
             if (sb.length() > 0) sb.append("；");
             sb.append("headless 没有审批界面，这些可执行能力未获批准、不会执行: ").append(String.join("；", runtime.pendingTrust));

@@ -63,6 +63,11 @@ public class Boot {
                 return com.minion.core.eval.EvalCli.run(
                         java.util.Arrays.copyOfRange(args, 1, args.length));
             }
+            // 子命令：plugin config …（能力补齐 WP16）——无界面时管插件的用户配置，敏感项从标准输入读
+            if (args.length > 0 && "plugin".equals(args[0])) {
+                return com.minion.core.cli.PluginCli.run(
+                        java.util.Arrays.copyOfRange(args, 1, args.length));
+            }
             com.minion.core.cli.MinionCli.Args parsed = com.minion.core.cli.MinionCli.parse(args);
             // 子命令：doctor
             if ("doctor".equals(parsed.prompt)) {

@@ -130,6 +130,12 @@ final class PluginPackageVerifier {
             if (!undeclared.isEmpty())
                 issues.add("integrity 清单没有覆盖包里的这些文件: " + String.join("、", undeclared));
         }
+        // WP16：userConfig 声明本身要合规（不认识的键、无效的默认值、敏感项带默认值……）——不合规的包装不上，装了的也不装载
+        try {
+            PluginUserConfig.parse(manifest.userConfig);
+        } catch (IOException invalid) {
+            issues.add(invalid.getMessage());
+        }
         return issues;
     }
 

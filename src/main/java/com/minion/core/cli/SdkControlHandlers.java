@@ -311,7 +311,9 @@ public final class SdkControlHandlers {
             com.minion.core.plugins.PluginMarketplace marketplace =
                     new com.minion.core.plugins.PluginMarketplace(jarDir);
             com.minion.core.plugins.PluginInstaller installer =
-                    new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature());
+                    // WP16：健康检查要看插件的用户配置齐不齐，密钥库的模式跟着配置走（和 HeadlessPlugins 同一个口径）
+                    new com.minion.core.plugins.PluginInstaller(jarDir, marketplace, config.pluginsRequireSignature(),
+                            config.secretStoreV2());
             com.minion.core.plugins.PluginLoader.Runtime runtime;
             if (pluginReloader != null) {
                 // W8：经 HeadlessPlugins 装载并写回活跃的 AgentLoop（技能 / 子代理定义 / 脚本工具 / Hook / 托管 MCP）
