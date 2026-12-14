@@ -34,9 +34,11 @@ public class BrowserPlugin implements ToolPlugin {
     @Override
     public String statusText() {
         String path = config.path == null ? "" : config.path.trim();
-        // 工具页只露端口号即可（文件名/有头无头这些细节进「配置」弹窗看）
+        // 工具页只露端口号即可（文件名/有头无头这些细节进「配置」弹窗看）；连上之后带上 Chrome 自己报的版本
         if (path.isEmpty() && !config.attach) return "未配置";
-        return "端口 " + config.port + (config.attach ? "（附着已有 Chrome）" : "");
+        String reported = manager == null ? null : manager.reportedVersion();
+        return "端口 " + config.port + (reported == null ? "" : "（Chrome " + reported + "）")
+                + (config.attach ? "（附着已有 Chrome）" : "");
     }
 
     @Override public boolean enabled() { return config.enabled; }

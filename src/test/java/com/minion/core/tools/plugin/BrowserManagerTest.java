@@ -5,14 +5,19 @@ import com.minion.core.tools.Workspace;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
+import okhttp3.mockwebserver.Dispatcher;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.List;
 
 import static org.junit.Assert.*;
 
-/** BrowserManager：path 空返回 null、懒建复用、ofSession 固定注入、reconfigure 换配置 */
+/** BrowserManager：path 空返回 null、懒建复用、ofSession 固定注入、reconfigure 换配置、状态里的 Chrome 版本 */
 public class BrowserManagerTest {
 
     @Test
@@ -105,6 +110,37 @@ public class BrowserManagerTest {
         assertSame(injected, m.session());
         m.shutdown();                           // 不应抛异常
         assertSame(injected, m.session());
+    }
+
+    /** 连上之后状态文案带上 Chrome 自己报的版本（/json/version 的 Browser 字段）。MockWebServer 在这里扮演附着模式下的 Chrome：
+     *  它报了版本，但它给的调试地址不是 WebSocket（第一次浏览器调用连不上、如实报错）——版本在连之前就已经记下了 */
+    @Test
+    public void theStatusCarriesTheVersionChromeReportsAfterTheFirstCall() throws Exception {
+        final MockWebServer chrome = new MockWebServer();
+        chrome.setDispatcher(new Dispatcher() {
+            @Override public MockResponse dispatch(RecordedRequest request) {
+                return new MockResponse().setBody("{\"Browser\":\"Chrome/109.0.5414.120\","
+                        + "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:" + chrome.getPort() + "/devtools/browser/abc\"}");
+            }
+        });
+        chrome.start();
+        try {
+            BrowserConfig c = new BrowserConfig();
+            c.attach = true;
+            c.port = chrome.getPort();
+            BrowserManager m = new BrowserManager(c);
+            BrowserPlugin plugin = new BrowserPlugin(c, m, null);
+            assertEquals("端口 " + c.port + "（附着已有 Chrome）", plugin.statusText());
+            assertNull("没连过 Chrome 时不乱报版本", m.reportedVersion());
+            try {
+                m.session().diagnosticCursor();
+                fail("调试地址上没有 Chrome，这一次调用应当失败");
+            } catch (IOException expected) { }
+            assertEquals("109.0.5414.120", m.reportedVersion());
+            assertEquals("端口 " + c.port + "（Chrome 109.0.5414.120）（附着已有 Chrome）", plugin.statusText());
+        } finally {
+            chrome.shutdown();
+        }
     }
 
     @Test

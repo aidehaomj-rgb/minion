@@ -1,10 +1,14 @@
 package com.minion.gui.plugin;
 
+import com.minion.core.tools.browser.ChromeLauncher;
 import org.junit.Test;
+
+import java.util.Collections;
+import java.util.List;
 
 import static org.junit.Assert.*;
 
-/** 浏览器配置弹窗里不依赖 JavaFX 的部分：校验规则、两种模式的提示、给用户看的启动命令 */
+/** 浏览器配置弹窗里不依赖 JavaFX 的部分：校验规则、两种模式的提示、给用户看的启动命令、Chrome 探测结果那一行 */
 public class BrowserConfigDialogTest {
 
     @Test
@@ -24,6 +28,34 @@ public class BrowserConfigDialogTest {
         String fallback = BrowserConfigDialog.attachCommandFor("", "9222", "");
         assertTrue(fallback, fallback.contains("--remote-debugging-port=9222"));
         assertTrue(fallback, fallback.contains("--user-data-dir=\"") && !fallback.contains("--user-data-dir=\"./.minion"));
+    }
+
+    /** 弹窗顶上那行探测结果（BR1）：版本、路径、比内网基线（109）老时带警告；没找到就说没找到并指路；不承诺下载/升级 */
+    @Test
+    public void detectionLineTellsVersionPathAndOutdatedChromeApart() {
+        assertTrue(BrowserConfigDialog.detectionText(null).startsWith("没有探测到 Chrome"));
+        assertTrue(BrowserConfigDialog.detectionText(ChromeLauncher.Detection.known(null, null)).contains("点「浏览…」选择 chrome.exe"));
+        String fresh = BrowserConfigDialog.detectionText(ChromeLauncher.Detection.known("C:\\Chrome\\chrome.exe", "109.0.5414.120"));
+        assertFalse(fresh, fresh.contains("低于内网基线"));
+        String old = BrowserConfigDialog.detectionText(ChromeLauncher.Detection.known("C:\\Chrome\\chrome.exe", "108.0.5359.99"));
+        assertTrue(old, old.contains("Chrome 108.0.5359.99，低于内网基线 109"));
+        assertTrue(old, old.contains("C:\\Chrome\\chrome.exe"));
+        assertTrue(old, old.contains("不会自动下载或升级浏览器"));
+    }
+
+    /** 没找到 Chrome、但本机有 Edge：只提一句它在哪，不替用户选（探测走真代码，「外面」换成只会回答「有 msedge.exe」的替身） */
+    @Test
+    public void detectionLineMentionsEdgeWithoutChoosingIt() {
+        ChromeLauncher.Detection d = ChromeLauncher.detect(new ChromeLauncher.Probes() {
+            @Override public boolean isFile(String path) { return path.endsWith("msedge.exe"); }
+            @Override public String env(String name) { return null; }
+            @Override public String property(String name) { return null; }
+            @Override public String registry(String key, String value) { return null; }
+            @Override public List<String> directories(String dir) { return Collections.<String>emptyList(); }
+        });
+        String shown = BrowserConfigDialog.detectionText(d);
+        assertTrue(shown, shown.startsWith("没有探测到 Chrome"));
+        assertTrue(shown, shown.contains("本机有 Edge") && shown.contains("msedge.exe"));
     }
 
     @Test

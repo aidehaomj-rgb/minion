@@ -76,6 +76,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 10. 凭据只以 `secret:` 引用落盘：带凭据的配置文件读写都过 `CredentialProtector`，内存对象里始终是明文（`secret:` 引用字符串任何时候都不能进内存当密钥用）；本地子进程的信任指纹按落盘声明算（`McpStore.declared`），密钥值不入指纹，批准弹窗和信任记录里也只能有引用。无界面模式取模型只经 `HeadlessModelConfig.resolve`：发不了请求的配置（密钥解不开、`model.json` 读不了、没配置模型）必须在创建模型客户端之前报配置错误（退出码 2），不得退回 `config.properties` 的出厂公网地址
 11. 企业策略能锁定的键登记在 `LockedKeys.LOCKABLE`，同时写明「列了却没给值」的安全默认（收紧的那一头）；猜不出安全默认的键值写 null（不锁、点名要企业写明）；没有读取点的开关不能列进去。企业策略文件在却读不了时进入受限模式，不当成「没有锁定」放开
 12. 另起真实 CLI 进程的测试一律经 `CliProcessFixture`：子进程的 HTTP / HTTPS 代理和 SOCKS 指到本机绊线，出不了本机；夹具里的 JSON 用 Gson 拼并当场自检。测试不连真实模型、不用真实密钥、不连公网（无界面在配置不全时会去连出厂公网地址，必须靠绊线挡住并断言连过 0 次）
+13. 要拉起本机 Chrome 的真实浏览器用例：一律无头（`--headless=new`）、空闲端口、临时 `user-data-dir`、关闭后台联网的参数，用完销毁进程并删临时目录；不附着用户正在运行的 Chrome、不用用户的 profile；页面只来自本机回环上的测试服务器，不引用外网资源；没装 Chrome 的机器上整类跳过。要指向别的 Chrome（比如 109 便携版）用系统属性 `-Dminion.browser.chrome=<chrome.exe 的完整路径>`（`ChromeLauncher.detect()` 的第一顺位）。探测 Chrome 路径 / 版本用 `ChromeLauncher.detect()`，要问注册表（`reg.exe`），不要在界面线程上调
 
 ## 文档与约定
 

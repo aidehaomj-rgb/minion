@@ -41,6 +41,10 @@ public class BrowserManager {
     /** 当前配置（GUI 弹窗预填、SessionManager 判断是否装配用） */
     public BrowserConfig config() { return config; }
 
+    /** Chrome 在 /json/version 里自己报的版本（如 109.0.5414.120）；这次运行还没有连过 Chrome、或这里是固定注入时为 null。
+     *  只读内存里的一个字段，界面线程上调也不卡（探测—— {@code ChromeLauncher.detect()}——要问注册表，别在界面线程上调） */
+    public synchronized String reportedVersion() { return launcher == null ? null : launcher.reportedVersion(); }
+
     /** 当前会话；没配置（既不是附着模式、path 又为空）返回 null，工具据此回 NOT_READY */
     public synchronized BrowserSession session() {
         if (fixed) return session;

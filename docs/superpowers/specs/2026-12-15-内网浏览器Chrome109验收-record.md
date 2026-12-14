@@ -17,7 +17,7 @@
 | 改动集 | 内容 | 开发机上 | 内网 Chrome 109 |
 |---|---|---|---|
 | BR0 | 方案并入、这份记录的空表 | 完成 | — |
-| BR1 | Chrome 路径与版本探测 | 未开始 | 未开始 |
+| BR1 | Chrome 路径与版本探测 | 完成（单测 + 本机 Chrome 159 实测；弹窗那一行没有人工点开看过） | 未开始 |
 | BR2 | 离线夹具服务器与夹具页 | 未开始 | — |
 | BR3–BR7 | 弹窗、新窗口、富控件、等待、下载与导出 | 未开始 | 未开始 |
 | BR8–BR10 | 站点策略 / 审计、登录态与接管、站点锁 | 未开始 | 未开始 |
@@ -29,9 +29,9 @@
 
 | 项目 | 结果 | 证据 |
 |---|---|---|
-| 浏览器相关既有测试（14 个类 114 项 + `BrowserConfigDialogTest` 3 项） | 待跑 | |
-| 各改动集新增的测试与 A/B | 待填 | 实施记录各节 |
-| 本机 Chrome 159 无头实例上的真实 CDP 链路（弹窗、新窗口、富控件……） | 待填 | |
+| 浏览器相关既有测试（BR1 之前：14 个类 114 项 + `BrowserConfigDialogTest` 3 项） | BR1 的定向一遍是 7 个类 57 项全过（`ChromeLauncherTest` 18、`BrowserConfigDialogTest` 5、`BrowserManagerTest` 9、`BrowserPluginTest` 9、`ToolsPaneTest` / `PluginUiTest` 共 6、`BrowserIframeAndCdpInputTest` 10）；其余 9 个类没有单独重跑，留到阶段 0 结束时的全量回归 | 实施记录第二十七节 |
+| BR1：Chrome 路径与版本探测 | 本机真探测：路径 `C:\Program Files\Google\Chrome\Application\chrome.exe`（来自 HKLM `App Paths`）、版本 `159.0.8154.58`（来自 `BLBeacon`）、不算老；系统属性指向不存在的文件时退回自动探测。A/B 27 个开关全部转红 | 同上 |
+| 本机 Chrome 159 无头实例上的真实 CDP 链路（弹窗、新窗口、富控件……） | 既有 10 项（iframe、原生输入、上传、页签隔离、附着）通过；弹窗、新窗口、富控件等 BR3 起才有 | BR2 起 |
 
 ## 三、内网验收表（Win7 SP1 x64 + Chrome 109 + 真实 OA / 一个业务页）
 

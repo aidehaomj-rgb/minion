@@ -49,6 +49,12 @@ public class BrowserConfigDialog {
         note.getStyleClass().add("msg-thinking");
         final Label error = PluginUi.errorLabel();
 
+        // 探测本机的 Chrome 与版本（内网浏览器方案 BR1，2026-12-15）：要问注册表（reg.exe），放后台线程，结果回 JavaFX 线程显示；
+        // 路径栏还空着就直接填上探测到的（内网机器上不用手填）
+        final Label detected = new Label("正在探测本机的 Chrome…");
+        detected.setWrapText(true);
+        detected.getStyleClass().add("msg-thinking");
+
         final TextField path = new TextField(cfg.path);
         Button browse = new Button("浏览…");
         browse.getStyleClass().add("btn-ghost");
@@ -68,6 +74,17 @@ public class BrowserConfigDialog {
         });
         HBox pathBox = new HBox(6, path, browse);
         HBox.setHgrow(path, Priority.ALWAYS);
+        Thread prober = new Thread(() -> {
+            final ChromeLauncher.Detection detection = ChromeLauncher.detect();
+            final String shown = detectionText(detection);
+            final String found = detection.path;
+            Platform.runLater(() -> {
+                detected.setText(shown);
+                if (found != null && path.getText().trim().isEmpty()) path.setText(found);
+            });
+        }, "minion-browser-detect");
+        prober.setDaemon(true);
+        prober.start();
 
         final TextField port = new TextField(String.valueOf(cfg.port));
         final TextField userDataDir = new TextField(cfg.userDataDir);
@@ -114,7 +131,7 @@ public class BrowserConfigDialog {
 
         VBox rows = new VBox(10);
         rows.setPadding(PluginUi.padding());
-        rows.getChildren().addAll(note, error,
+        rows.getChildren().addAll(note, error, detected,
                 PluginUi.row("运行方式:", attach),
                 PluginUi.row("浏览器路径:", pathBox),
                 PluginUi.row("调试端口:", port),
@@ -154,6 +171,17 @@ public class BrowserConfigDialog {
         return attach
                 ? "保存立即生效。附着模式只连接你自己启动的 Chrome（见下方启动指引），不启动也不关闭它；minion 第一次使用时会自己开一个页签，不动你已打开的页签"
                 : "保存立即生效；已打开的浏览器页面会被关闭";
+    }
+
+    /** 弹窗顶上那行探测结果：版本、路径、比内网基线（109）老时给警告；没找到就说没找到并指路（本机有 Edge 时只提一句它在哪，不替用户选） */
+    static String detectionText(ChromeLauncher.Detection detection) {
+        if (detection == null || !detection.found()) {
+            String edge = detection == null || detection.alternative == null ? ""
+                    : "；本机有 Edge（也是 Chromium 内核，可以点「浏览…」选它）：" + detection.alternative;
+            return "没有探测到 Chrome：点「浏览…」选择 chrome.exe（一般装在 C:\\Program Files\\Google\\Chrome\\Application\\ 下）" + edge;
+        }
+        String origin = detection.versionSource == null || detection.versionSource.isEmpty() ? "" : "，版本读自" + detection.versionSource;
+        return "探测到：" + detection.summary() + origin + "。不会自动下载或升级浏览器";
     }
 
     /** 保存前的校验；没问题返回空串（非附着模式下路径留空等于「未配置」，与以前一致） */
