@@ -301,9 +301,12 @@ public class FlowChatViewFxTest {
         assertEquals(600, FlowChatView.columnWidth(600, 880), 0.001);
         assertEquals(2000, FlowChatView.columnWidth(2000, 0), 0.001);
         assertEquals("过窄时保留最小可读宽度", 240, FlowChatView.columnWidth(100, 880), 0.001);
-        assertEquals("自适应宽窗口使用舒适阅读列", 1100,
+        assertEquals("自适应宽窗口使用对话区宽度", 1344,
                 FlowChatView.columnWidth(1400, 880, true), 0.001);
-        assertEquals("自适应超宽屏封顶 1100px", 1100,
+        assertEquals("自适应超宽屏不再封顶", 2112,
                 FlowChatView.columnWidth(2200, 880, true), 0.001);
+        // 2026-12-14（用户：内网 1920 宽屏幕左右留空太多）：1920 宽窗口的阅读列不再停在 1100
+        assertEquals("1920 宽窗口的阅读列铺到对话区", 1466.88,
+                FlowChatView.columnWidth(1528, 880, true), 0.001);
     }
 }

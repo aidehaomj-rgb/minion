@@ -28,10 +28,13 @@ public class DockModesTest {
         assertEquals("窄窗口：铺满可用宽度", 600, DockModes.composerWidth(600, true, 880, 500, 960), 0.001);
         assertEquals("上限为 0 表示不设上限", 1400, DockModes.composerWidth(1400, true, 0, 500, 960), 0.001);
         assertEquals("过窄时保留最小宽度", 240, DockModes.composerWidth(100, true, 880, 500, 960), 0.001);
-        assertEquals("自适应时与阅读列一起展开", 1100,
+        assertEquals("自适应时与阅读列一起展开", 1344,
                 DockModes.composerWidth(1400, true, 880, true, 500, 960), 0.001);
-        assertEquals("自适应超宽屏封顶 1100px", 1100,
+        assertEquals("自适应时跟随对话区宽度，不再封顶", 2112,
                 DockModes.composerWidth(2200, true, 880, true, 500, 960), 0.001);
+        // 2026-12-14（用户：内网 1920 宽屏幕左右留空太多）：输入舱与阅读列同宽，不再停在 1100
+        assertEquals("1920 宽窗口的输入舱铺到对话区", 1466.88,
+                DockModes.composerWidth(1528, true, 880, true, 500, 960), 0.001);
     }
 
     @Test public void classicModeKeepsTheGoldenRatioRuleUnchanged() {

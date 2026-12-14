@@ -30,7 +30,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
     │   ├── artifact/         右侧阅读列：ArtifactPreviewPane、ArtifactDocumentNodes、预览/缩略图/图表查看器
     │   ├── theme/            Theme（弹窗深色挂载）
     │   ├── icon/             IconFactory / AppIcons（SVG 图标）
-    │   ├── layout/           ReadingWidth（阅读列宽度记忆）
+    │   ├── layout/           ReadingWidth（新界面阅读列与输入舱共用的宽度规则）
     │   ├── search/           GlobalSearchOverlay（Ctrl+Shift+F 跨项目会话搜索）
     │   ├── confirm/          GuiConfirmUi（Platform.runLater 投递 ConfirmSheet，poll 等待）
     │   ├── plugin/           PluginManagerPane + ToolsPane + PluginPackagesPane（设置页「插件与工具」）、PluginConfigDialog/PluginConfigForm（插件的用户配置）、SshConnectionsDialog、DataSourceDialog、BrowserConfigDialog（浏览器配置：路径 / 版本探测、附着模式与「启动浏览器」、高级配置折叠块；校验和文案是不依赖 JavaFX 的静态方法）
