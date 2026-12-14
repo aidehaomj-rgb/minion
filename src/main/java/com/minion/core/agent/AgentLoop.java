@@ -1075,11 +1075,28 @@ public class AgentLoop {
 
     public boolean hasAgentDefinition(String name) { return childOrchestrationFacade.hasAgentDefinition(name); }
 
-    /** §8.2 协调器分工段（自撰文案；调度器强制并发安全，不只靠提示词） */
+    /** §8.2 协调器分工段（自撰文案；调度器强制并发安全，不只靠提示词）。最后一句按实际注册的工具面选，见 {@link #coordinatorFollowup()} */
     private static final String COORDINATOR_PROMPT = "\n\n[协调器模式] 你负责研究、综合与写规格；实现与验证交给子代理并行完成。"
             + "只读任务可任意并行；写任务按文件集由调度器强制串行（不要试图绕过）。"
             + "worker 看不到主对话：派发 prompt 必须自包含（目标、路径、验收口径）。"
-            + "worker 失败时用 SendMessage 带错误上下文续用同一 worker；方向性错误先 TaskStop 再重定向。";
+            + "worker 失败时";
+    /** 有团队邮箱工具时（team.enabled=true）：成员是常驻线程，带错误上下文发一条消息就是续用同一个 worker */
+    static final String COORDINATOR_TEAM_FOLLOWUP = "用 SendMessage 带错误上下文续用同一 worker；方向性错误先 TaskStop 再重定向。";
+    /**
+     * 没有团队邮箱工具时（出厂、无界面）：worker 是 Task 派出去的子 Agent，走 AgentControl 的子任务动作（能力补齐 WP8）。
+     * 参数照 AgentControlTool 的实际要求写：child_retry 认协调队列的 stepId + 当前 attempt（child_status 里有），不认 childId；
+     * 已返回的普通子 Agent 续跑是 child_continue；取消两种标识都行（普通子 Agent 给 childId，协调队列里的给 stepId + attempt）
+     */
+    static final String COORDINATOR_CHILD_FOLLOWUP = "走 AgentControl：协调队列里的子任务（stepId）失败后，先核对副作用再 child_retry(stepId, attempt, sideEffectsChecked=true, note 写明错误上下文)；"
+            + "已返回的普通子 Agent 用 child_continue(childId, note) 续跑。方向性错误先 child_cancel(childId 或 stepId+attempt, note) 取消，再重新派发。";
+
+    /**
+     * 协调器分工段的最后一句：这个会话的工具面里真有 SendMessage 才让模型去找它。
+     * 以前不分场合一律写「用 SendMessage 续用同一 worker」——团队开关关着（出厂）或无界面上根本没有这个工具，模型照着做只会得到「工具不存在」
+     */
+    String coordinatorFollowup() {
+        return registry != null && registry.get("SendMessage") != null ? COORDINATOR_TEAM_FOLLOWUP : COORDINATOR_CHILD_FOLLOWUP;
+    }
     AgentRuntime childRuntime(String model,String id) { return childOrchestrationFacade.childRuntime(model, id); }
     AgentRuntime childRuntime(String model,String id,String root) { return childOrchestrationFacade.childRuntime(model, id, root); }
     SubAgentLoop.SkillLoader childSkillLoader() { return childOrchestrationFacade.childSkillLoader(); }
@@ -2810,7 +2827,7 @@ public class AgentLoop {
             if(executionMode.promptRules()!=null&&!executionMode.promptRules().trim().isEmpty())
                 dynamicControl.append("\n\n[执行模式]\n").append(executionMode.promptRules());
             if(instructionContext.length()>0)dynamicControl.append("\n\n").append(instructionContext);
-            if(coordinatorMode)dynamicControl.append(COORDINATOR_PROMPT);
+            if(coordinatorMode)dynamicControl.append(COORDINATOR_PROMPT).append(coordinatorFollowup());
             if(executionMode==ExecutionMode.PLAN)dynamicControl.append(planFileHint());
             Message recalled = recallForRequest();
             if (recalled != null && recalled.content != null)

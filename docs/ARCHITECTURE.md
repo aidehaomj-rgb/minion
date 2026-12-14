@@ -484,6 +484,14 @@ com.minion
 - 没有新的配置键，也没有回退键（开发说明未定义）。worktree 检出超时沿用 `agent.worktree.timeoutMs`。
 - 回归：`TeammateRolesTest` 11 项（角色推断、coder 在隔离 worktree 里改文件并以相对路径读回、`git diff` 验证且主目录不动、reviewer 只读、coder 写主目录 / 提交 / 推送 / 联网 / 装包全被拒、office 只写输出目录、非 git 仓库时只读并说明、高危操作冒泡到主界面并带来源 / 被拒 / 无界面时照旧拒绝、worktree 跨消息复用、换模型重建运行时时沿用已有 worktree），`TeamRoleToolsTest` 4 项，`ConfirmGateBubbleTest` 新增 5 项（门上的无人值守标记）。A/B 见 Phase 2 记录。`SessionManager` 里那行界面接线没有离线单测；确认卡在主界面上的观感、真实模型按提示使用 worktree 的情况待内网实机验收。
 
+**团队与协调器的边界（能力补齐 WP8，2026-12-14；出厂两个开关都是关的，这一包没有改任何默认值、没有新增配置键）**
+
+- 注册面：`team.enabled`（出厂 `false`，离线预设里是 `true`）在主代码里只读一处——界面的 `ToolAssembler`，开着才给根会话注册 `TeamCreate` / `TeamDelete` / `SendMessage`（lead 身份）。无界面（`-p` / SDK）不注册团队工具。`agent.coordinatorMode`（出厂 `false`，离线预设里也是 `false`）只往尾部动态控制里加一段协调器分工提示；只认 `true`，没有「auto」——按文件数或子目标数自动协调的规则没有做，也不该被别的写法悄悄打开（`ConfigTest.coordinatorModeAcceptsOnlyTrue_ThereIsNoAuto`）。
+- 结构化子 Agent 没有团队身份：给它装配工具表时角色是 `NONE`，只留一个 `SendMessage`，描述里就写明「当前执行上下文没有团队身份，这个工具在这里不能用」（以前和 lead 的描述一字不差，调用才报错），调用照样被拒；发件人来自运行时身份，不来自模型参数（`TeamBoundaryWiringTest`，真实的 `SessionManager.createSession` 装配）。
+- 协调器分工段的最后一句跟着实际注册的工具面走：有 `SendMessage` 才写「用 SendMessage 带错误上下文续用同一 worker」，没有（出厂、无界面）就写「走 AgentControl：协调队列里的子任务（stepId）失败后，先核对副作用再 child_retry(stepId, attempt, sideEffectsChecked=true, note …)；已返回的普通子 Agent 用 child_continue(childId, note) 续跑；方向性错误先 child_cancel 取消，再重新派发」。以前不分场合一律写前一句（`CoordinatorPromptSurfaceTest`，真实的 `AgentLoop`；其中一项盯着提示词里点名的子任务动作必须真的在 `AgentControl` 的动作清单里）。
+- 技能 fork 不拿团队邮箱工具（和 `skill` / `task` / `agentcontrol` 同一类）：fork 里拿到的是主 Agent 的 lead 身份，白名单里写了它就能以主 Agent 的名义发团队邮件（`SkillForkBoundaryTest`）。
+- 评测报告多一列「子Agent token占比」（没有子 Agent 请求的用例写短横），「并行证据」一行末尾多一段子 Agent 的 token 合计与占比；`results.json` 的 `metrics` 多 `childRequests` / `childInputTokens` / `childOutputTokens` / `childTokenPercent`。用来观察小任务有没有被拆得过细；真实模型上的数要在内网跑（`EvalChildTokenReportTest`、`EvalObservabilityTest`）。
+
 ### W14 代码变更评审、会话级权限隔离、Bash 分析器、自动化任务
 
 **会话级权限隔离（`ConfirmGate.forSession` / `RuleStore.sessionView` / `SessionManager.WorkspaceCtx.gateFor`）**

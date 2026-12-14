@@ -215,4 +215,20 @@ public class EvalObservabilityTest {
         assertEquals("", plain.contextStrategy());
         assertEquals("峰值输入 token 旧轨迹也读得出来（input_tokens 一直有）", 100, plain.metrics().peakInputTokens);
     }
+
+    /** 能力补齐 WP8：子 Agent 的请求和 token 单独计——观察小任务有没有被拆得过细 */
+    @Test public void subAgentTokensAreCountedSeparatelyFromTheRoot() throws Exception {
+        EvalTrace.Metrics m = trace(
+                request("root", "stop", true, 1000, 100, 120),
+                request("worker-a", "stop", true, 600, 60, -1),
+                request("worker-b", "stop", true, 300, 30, -1),
+                request("", "stop", true, 100, 10, -1),
+                RESULT).metrics();
+        assertEquals(2, m.childRequests);
+        assertEquals(900, m.childInputTokens);
+        assertEquals(90, m.childOutputTokens);
+        assertEquals("子 Agent 的 token 占全部 token 的 45%（990 / 2200）；没标 agent 的请求算根会话的", 45, m.childTokenPercent());
+        assertEquals("峰值输入 token 仍只看根会话", 1000, m.peakInputTokens);
+        assertEquals("一个 token 都没有：占比是 0，不是除零", 0, trace(RESULT).metrics().childTokenPercent());
+    }
 }

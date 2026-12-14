@@ -275,7 +275,9 @@ public class SkillTool implements Tool {
         for (Tool tool : assembled.all()) {
             String name = tool.name().toLowerCase(java.util.Locale.ROOT);
             // No nested orchestration: it would bypass the skill's declared tool surface.
-            if ("skill".equals(name) || "task".equals(name) || "agentcontrol".equals(name)) continue;
+            // 团队邮箱工具同理（能力补齐 WP8）：fork 里拿到的是主 Agent 的 lead 身份，用它发团队邮件（含 shutdown_request）等于绕过技能声明的工具面
+            if ("skill".equals(name) || "task".equals(name) || "agentcontrol".equals(name)
+                    || "sendmessage".equals(name) || "teamcreate".equals(name) || "teamdelete".equals(name)) continue;
             if (allowed.contains(name)) sub.register(tool);
         }
         return sub;

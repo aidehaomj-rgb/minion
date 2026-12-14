@@ -264,6 +264,16 @@ public final class EvalTrace {
         public final java.util.Set<String> children = new java.util.LinkedHashSet<String>();
         /** 同时在跑的子 Agent 峰值 */
         public int peakChildren;
+        // ---- 能力补齐 WP8：观察小任务有没有被过度拆分——子 Agent 花了多少请求和 token ----
+        /** 子 Agent 发出的请求数、输入 / 输出 token 合计（request 事件的 agent 既不是空也不是 root） */
+        public int childRequests;
+        public long childInputTokens, childOutputTokens;
+
+        /** 子 Agent 的 token 占全部 token 的百分比（四舍五入到整数）；一个 token 都没有时是 0 */
+        public int childTokenPercent() {
+            long total = inputTokens + outputTokens, child = childInputTokens + childOutputTokens;
+            return total <= 0 ? 0 : (int) Math.round(100.0 * child / total);
+        }
         public int compactions;
         /** 瞬时错误重试次数（retry 事件，主 Agent）；最近一次重试的原因写在 lastRetry */
         public int retries;
@@ -317,6 +327,10 @@ public final class EvalTrace {
                 if (agent.isEmpty() || "root".equals(agent)) {
                     // 峰值只看成功的请求：失败 / 被中断的那一次 input_tokens 是 0 或半截
                     if ("true".equals(string(event, "ok"))) m.peakInputTokens = Math.max(m.peakInputTokens, longValue(event, "input_tokens"));
+                } else {
+                    m.childRequests++;
+                    m.childInputTokens += Math.max(0L, longValue(event, "input_tokens"));
+                    m.childOutputTokens += Math.max(0L, longValue(event, "output_tokens"));
                 }
                 String finish = string(event, "finish_reason");
                 if (!finish.isEmpty()) {

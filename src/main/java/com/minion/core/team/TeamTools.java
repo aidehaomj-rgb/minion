@@ -115,10 +115,18 @@ public final class TeamTools {
             this.workDir = workDir; this.wake = wake; this.identity = identity == null ? null : identity.trim();
         }
 
+        /** 没有团队身份的注册面（NONE）用的说明：工具面留着，但在这里不能用——写在描述里，模型不用试了才知道（能力补齐 WP8） */
+        public static final String NO_IDENTITY_DESCRIPTION = "团队邮箱发消息——当前执行上下文没有团队身份（结构化子 Agent 不是团队成员），"
+                + "这个工具在这里不能用；要转告主 Agent 的内容写进你自己的回复。";
+
         @Override public String name() { return "SendMessage"; }
         @Override public String description() {
-            return "团队邮箱发消息（to=成员名或 * 广播；type: text/shutdown_request/plan_approval_request/plan_approval_response）";
+            return hasIdentity() ? "团队邮箱发消息（to=成员名或 * 广播；type: text/shutdown_request/plan_approval_request/plan_approval_response）"
+                    : NO_IDENTITY_DESCRIPTION;
         }
+
+        /** 有没有团队身份（和 execute 的判法同一个：null 或空白都算没有） */
+        private boolean hasIdentity() { return identity != null && !identity.isEmpty(); }
         @Override public JsonObject schema() {
             // from 不必填：发件人由运行时身份决定，模型传了也不作数
             return SchemaGenerator.objectSchema("发送团队消息",

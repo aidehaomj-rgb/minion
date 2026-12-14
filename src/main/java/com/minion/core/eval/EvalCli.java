@@ -503,12 +503,15 @@ public final class EvalCli {
         long duration = 0, baseDuration = 0, tokens = 0, baseTokens = 0;
         List<String> regressions = new ArrayList<String>(), fixes = new ArrayList<String>();
         int verifiedBatches = 0, widestWave = 0, peakChildren = 0, lengthFinishes = 0;
+        long childTokens = 0, allTokens = 0;
         for (Row row : rows) {
             EvalEngine.Result current = row.b == null ? row.a : row.b;
             EvalTrace.Metrics m = current.metrics;
             if (current.passed()) passed++;
             duration += current.durationMillis;
             tokens += m.totalTokens();
+            childTokens += m.childInputTokens + m.childOutputTokens;
+            allTokens += m.inputTokens + m.outputTokens;
             verifiedBatches += m.verifiedBatches;
             widestWave = Math.max(widestWave, m.widestWave);
             peakChildren = Math.max(peakChildren, m.peakChildren);
@@ -550,7 +553,9 @@ public final class EvalCli {
             out.append("\n");
         }
         out.append("- 并行证据：多调用且全部成功的工具批 ").append(verifiedBatches).append(" 个；真正并行执行过的最宽一波只读调用 ")
-                .append(widestWave).append("；同时在跑的子 Agent 峰值 ").append(peakChildren).append("\n");
+                .append(widestWave).append("；同时在跑的子 Agent 峰值 ").append(peakChildren)
+                .append("；子 Agent 的 token 合计 ").append(childTokens).append("，占全部 token 的 ")
+                .append(allTokens <= 0 ? 0 : Math.round(100.0 * childTokens / allTokens)).append("%（小任务里占比很高就是拆得过细）\n");
         out.append("- 输出上限：finish_reason=length 共 ").append(lengthFinishes).append(" 次\n");
         // 技能金样例（W10）：每个技能一行命中率
         for (Map.Entry<String, int[]> skill : skillStats(rows).entrySet())
@@ -559,8 +564,8 @@ public final class EvalCli {
                     .append(hitRateLabel(skill.getValue()[0], skill.getValue()[1])).append("\n");
         out.append("\n## 用例\n\n");
         out.append("| Case | Category | A | B | 基线 | 请求 | finish_reason | 输入/输出 token | 首字(ms) | 耗时 A/B (s) "
-                + "| 验证通过的批 | 最宽并行波 | 子Agent(峰值) | 压缩 | 工具调用 A/B | Δ耗时(s) | Δtoken |\n");
-        out.append("| --- | --- | :---: | :---: | :---: | ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: |\n");
+                + "| 验证通过的批 | 最宽并行波 | 子Agent(峰值) | 子Agent token占比 | 压缩 | 工具调用 A/B | Δ耗时(s) | Δtoken |\n");
+        out.append("| --- | --- | :---: | :---: | :---: | ---: | --- | --- | ---: | ---: | ---: | --- | --- | :---: | --- | ---: | ---: | ---: |\n");
         for (Row row : rows) {
             EvalEngine.Result current = row.b == null ? row.a : row.b;
             EvalTrace.Metrics m = current.metrics;
@@ -577,6 +582,7 @@ public final class EvalCli {
                     .append(row.b == null ? "" : " / " + row.b.durationMillis / 1000.0)
                     .append(" | ").append(m.verifiedBatches).append(" | ").append(m.widestWave)
                     .append(" | ").append(m.children.size()).append("(").append(m.peakChildren).append(")")
+                    .append(" | ").append(m.childRequests == 0 ? "-" : m.childTokenPercent() + "%")
                     .append(" | ").append(m.compactions).append(" | ").append(row.a.toolCalls)
                     .append(row.b == null ? "" : " / " + row.b.toolCalls);
             if (row.baseline != null)
@@ -845,6 +851,11 @@ public final class EvalCli {
         o.addProperty("cacheMissTokens", m.cacheMissTokens);
         o.addProperty("cacheReportedRequests", m.cacheReportedRequests);
         o.addProperty("microcompactCleaned", m.microcompactCleaned);
+        // 能力补齐 WP8：子 Agent 的请求和 token（观察小任务有没有被过度拆分）
+        o.addProperty("childRequests", m.childRequests);
+        o.addProperty("childInputTokens", m.childInputTokens);
+        o.addProperty("childOutputTokens", m.childOutputTokens);
+        o.addProperty("childTokenPercent", m.childTokenPercent());
         return o;
     }
 

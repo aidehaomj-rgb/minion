@@ -306,4 +306,21 @@ public class ConfigTest {
                 java.nio.file.StandardOpenOption.APPEND);
         assertTrue(Config.load(tmp.getRoot().toPath(), TEST_DEFAULTS).writeAllowOutside());
     }
+
+    /** 能力补齐 WP8：协调器模式只认 true。没有「auto」——按文件数或子目标数自动协调的规则没有做，也不该被别的写法悄悄打开 */
+    @Test
+    public void coordinatorModeAcceptsOnlyTrue_ThereIsNoAuto() throws IOException {
+        Path root = tmp.newFolder("coordinator").toPath();
+        Config factory = Config.load(root, TEST_DEFAULTS);
+        assertFalse("出厂关", factory.agentCoordinatorMode());
+        assertFalse("团队工具出厂不注册", factory.teamEnabled());
+        for (String value : new String[]{"auto", "Auto", "1", "yes", "on", "always", ""}) {
+            Files.write(root.resolve("config.properties"),
+                    ("agent.coordinatorMode=" + value + "\n").getBytes(StandardCharsets.UTF_8));
+            Config config = Config.load(root, TEST_DEFAULTS);
+            assertFalse("不认「" + value + "」", config.agentCoordinatorMode());
+        }
+        Files.write(root.resolve("config.properties"), "agent.coordinatorMode=true\n".getBytes(StandardCharsets.UTF_8));
+        assertTrue(Config.load(root, TEST_DEFAULTS).agentCoordinatorMode());
+    }
 }

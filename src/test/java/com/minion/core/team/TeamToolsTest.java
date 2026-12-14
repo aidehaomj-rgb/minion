@@ -94,4 +94,18 @@ public class TeamToolsTest {
         assertTrue(denied.output, denied.output.contains("没有团队身份"));
         assertEquals(1, new TeamMailbox(TeamTools.teamsRoot(workDir), "roles").inboxSnapshot("dev1").size());
     }
+
+    /** 能力补齐 WP8：工具描述按注册面选——没有团队身份的那一份在描述里就说清楚不能用，不再拿 lead 的说法招揽模型去调 */
+    @Test public void theDescriptionFollowsTheRegisteredRole() {
+        String workDir = tmp.getRoot().toString();
+        String lead = new TeamTools.SendMessageTool(workDir, null, "lead").description();
+        String member = new TeamTools.SendMessageTool(workDir, null, "dev1").description();
+        assertEquals(lead, member);
+        assertTrue(lead, lead.contains("to=成员名"));
+        String none = new TeamTools.SendMessageTool(workDir, null, null).description();
+        assertEquals(TeamTools.SendMessageTool.NO_IDENTITY_DESCRIPTION, none);
+        assertTrue(none, none.contains("没有团队身份") && none.contains("不能用"));
+        assertFalse(none, none.contains("to=成员名"));
+        assertEquals("省略身份 = 没有身份", none, new TeamTools.SendMessageTool(workDir, null, "  ").description());
+    }
 }
