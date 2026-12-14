@@ -58,6 +58,19 @@ public class BrowserConfigDialogTest {
         assertTrue(shown, shown.contains("本机有 Edge") && shown.contains("msedge.exe"));
     }
 
+    /** 弹窗策略下拉框（BR3）：三个选项和 tools.json 里的值来回对得上；不认识的一律回到 ask */
+    @Test
+    public void dialogPolicyChoicesMapBothWays() {
+        assertEquals("ask", BrowserConfigDialog.dialogPolicyOf(BrowserConfigDialog.DIALOG_CHOICES[0]));
+        assertEquals("accept", BrowserConfigDialog.dialogPolicyOf(BrowserConfigDialog.DIALOG_CHOICES[1]));
+        assertEquals("dismiss", BrowserConfigDialog.dialogPolicyOf(BrowserConfigDialog.DIALOG_CHOICES[2]));
+        for (String policy : new String[]{"ask", "accept", "dismiss"})
+            assertEquals(policy, BrowserConfigDialog.dialogPolicyOf(BrowserConfigDialog.dialogChoiceOf(policy)));
+        assertEquals("ask", BrowserConfigDialog.dialogPolicyOf(BrowserConfigDialog.dialogChoiceOf("nonsense")));
+        assertEquals("ask", BrowserConfigDialog.dialogPolicyOf(BrowserConfigDialog.dialogChoiceOf(null)));
+        assertEquals("ask", BrowserConfigDialog.dialogPolicyOf(null));
+    }
+
     @Test
     public void notesTellTheTwoModesApart() {
         assertTrue(BrowserConfigDialog.noteText(false).contains("会被关闭"));

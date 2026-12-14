@@ -54,6 +54,7 @@ public class BrowserManager {
             launcher = new ChromeLauncher(path, config.port, Paths.get(config.userDataDir),
                     config.headless, config.timeoutMs, config.attach);
             session = new BrowserSession(launcher, new CdpClient(10000, config.timeoutMs));
+            session.setDialogPolicy(config.dialogPolicy);   // 页面弹窗：停下来问，还是替用户点确定 / 取消
         }
         return session;
     }

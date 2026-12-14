@@ -143,6 +143,25 @@ public class BrowserManagerTest {
         }
     }
 
+    /** tools.json 里的弹窗策略跟到会话上（BR3）；不认识的值按 ask */
+    @Test
+    public void theDialogPolicyFromTheConfigReachesTheSession() {
+        BrowserConfig c = new BrowserConfig();
+        c.path = "C:\\chrome.exe";
+        c.dialogPolicy = "dismiss";
+        BrowserManager m = new BrowserManager(c);
+        assertEquals("dismiss", m.session().dialogPolicy());
+        assertEquals("dismiss", c.copy().dialogPolicy);
+        c.dialogPolicy = "whatever";
+        m.reconfigure(c);
+        assertEquals("ask", m.session().dialogPolicy());
+        BrowserConfig other = new BrowserConfig();
+        other.dialogPolicy = "accept";
+        BrowserConfig target = new BrowserConfig();
+        target.copyFrom(other);
+        assertEquals("accept", target.dialogPolicy);
+    }
+
     @Test
     public void notReadyMessagePointsToSettingsPage() {
         assertEquals("浏览器未就绪：请在 设置 → 插件与工具 → 浏览器操作 → 配置 中填写浏览器路径",

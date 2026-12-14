@@ -110,6 +110,7 @@ final class BrowserReliability {
         else throw new IOException("未知语义动作");
         // 在发送前上锁，即使 CDP 响应丢失，也绝不自动再次提交。
         uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
+        int dialogMark = session.dialogMark();
         try {
             JsonObject result = object(session.inspect(script(frame, selector, true,
                     "if(!info.interactive||info.authRequired)throw Error('元素不可交互或登录失效');"
@@ -117,23 +118,40 @@ final class BrowserReliability {
                     + operation + "return {executed:true,before:info};")));
             if (!bool(result, "executed")) throw new IOException("动作未收到明确执行回执");
             JsonObject after;
-            if ("click".equals(action)) {
-                long end = deadline(timeout); after = null;
-                do {
-                    after = probe(receiptSelector, frame, false);
-                    if (bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
-                    if (matches(after, text(args, "receiptText"))) break;
-                    ArtifactVerifier.pause(100);
-                } while (System.nanoTime() < end);
-                if (!matches(after, text(args, "receiptText"))) throw new IOException("动作后回执等待超时");
-            } else after = probe(selector, frame, false);
+            if ("click".equals(action)) after = waitReceipt(receiptSelector, frame, text(args, "receiptText"), timeout);
+            else after = probe(selector, frame, false);
             JsonObject receipt = new JsonObject(); receipt.addProperty("status", "passed"); receipt.addProperty("action", action);
             receipt.addProperty("selector", selector); receipt.add("before", before); receipt.add("after", after);
-            receipt.addProperty("observedAt", System.currentTimeMillis()); addReceipt(receipt); uncertain = ""; return receipt;
+            receipt.addProperty("observedAt", System.currentTimeMillis());
+            JsonArray dialogs = session.dialogsSince(dialogMark);
+            if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
+            addReceipt(receipt); uncertain = ""; return receipt;
+        } catch (CdpClient.DialogInterrupted opened) {
+            // 动作已经发出去了（上面那句 evaluate 里的 e.click()）：页面停在它自己弹出的对话框上。不算「结果不确定」，
+            // 记下来，不确定闩锁先留着，等 dialog_accept / dialog_dismiss 之后接着核对回执（BrowserSession.resumeInterrupted）
+            session.noteInterrupted(action, args, receiptSelector, frame, timeout, opened);
+            return BrowserSession.waitingForDialog(opened.dialog, "selector_" + action);
+        } catch (BrowserSession.DialogPending stuck) {
+            // 动作发出去了、核对回执时又弹出别的对话框：同上
+            session.noteInterrupted(action, args, receiptSelector, frame, timeout,
+                    new CdpClient.DialogInterrupted("", stuck.dialog, -1, ""));
+            return BrowserSession.waitingForDialog(stuck.dialog, "selector_" + action);
         } catch (IOException e) {
             pause("动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
             throw new IOException(state().toString(), e);
         }
+    }
+
+    /** click 之后的回执：等到真正可见、文字对得上为止；对不上就明确报超时，不当成成功 */
+    private JsonObject waitReceipt(String receiptSelector, String frame, String receiptText, int timeout) throws IOException {
+        long end = deadline(timeout); JsonObject after = null;
+        do {
+            after = probe(receiptSelector, frame, false);
+            if (bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
+            if (matches(after, receiptText)) return after;
+            ArtifactVerifier.pause(100);
+        } while (System.nanoTime() < end);
+        throw new IOException("动作后回执等待超时: " + after);
     }
 
     void beginUncertain(String action) throws IOException { assertAutomaticAllowed(); uncertain = action + ":" + UUID.randomUUID(); }

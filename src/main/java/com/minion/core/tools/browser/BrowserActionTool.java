@@ -32,9 +32,9 @@ public class BrowserActionTool implements Tool {
     public BrowserActionTool(BrowserManager manager,Workspace workspace) { this(manager,workspace,null); }
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。"; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。"; }
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         for(String k:Arrays.asList("interactive","userConfirmed","switch")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
@@ -52,7 +52,14 @@ public class BrowserActionTool implements Tool {
             return onBoundTab(s,a,new BrowserSession.TabCall<ToolResult>(){
                 @Override public ToolResult run()throws IOException{
                     BrowserReliability r=s.reliability();
-                    if("status".equals(action)){JsonObject state=r.state();state.add("page",r.probe(selector,frame,false));return ok(state);}
+                    if("status".equals(action)){
+                        s.forgetSettledInterrupted();   // 弹窗被用户自己关了：被打断的动作转成带 resumeToken 的暂停，这里才看得到
+                        JsonObject state=r.state();
+                        JsonObject dialog=s.pendingDialog();
+                        // 页面停在弹窗上时不探页面（探测本身会被弹窗挡住），把弹窗带回去
+                        if(dialog==null)state.add("page",r.probe(selector,frame,false));else state.add("dialog",dialog);
+                        return ok(state);
+                    }
                     if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));
                     return ok(r.resume(a));
                 }
@@ -74,12 +81,28 @@ public class BrowserActionTool implements Tool {
         if("switch_tab".equals(action)){String out=s.switchTab(text(a,"targetId"),latch);if(handle!=null)handle.bind(text(a,"targetId"));return ToolResult.success(out);}
         if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId"),latch));
         final JsonObject args=a;
+        // 页面弹出的 alert / confirm / prompt：处理它（prompt 可带 promptText；被它打断的动作在这里接着做完）。
+        // 不看暂停 / 不确定状态——被弹窗打断的点击正留着不确定闩锁，要的就是先处理弹窗
+        final String pageAction=text(a,"action").toLowerCase(Locale.ROOT);
+        if("dialog_accept".equals(pageAction)||"dialog_dismiss".equals(pageAction)){
+            return onBoundTab(s,args,new BrowserSession.TabCall<ToolResult>(){
+                @Override public ToolResult run()throws IOException{
+                    JsonObject out=s.handleDialog("dialog_accept".equals(pageAction),text(a,"promptText"));
+                    JsonObject resumed=out.getAsJsonObject("action");
+                    return resumed!=null&&"uncertain".equals(text(resumed,"status"))?ToolResult.error(out.toString()):ok(out);
+                }
+            });
+        }
         // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走。
         // 带了 targetId 时先确认那个页签还在，才把绑定改过去；不存在就报错，原来的绑定不动
         return onBoundTab(s,args,new BrowserSession.TabCall<ToolResult>(){
             @Override public ToolResult run()throws IOException{try{
-                // 到这里页签已经切成本会话绑定的那个：按它的状态把关（上面那次查的是会话当时的当前页签，可能是别的会话的）
-                s.reliability().assertAutomaticAllowed();
+                // 页面停在弹窗上：什么页面动作都做不了，直接把弹窗带回去（不去等命令超时，也不重试）
+                JsonObject dialog=s.pendingDialog();
+                if(dialog!=null)return ToolResult.error(BrowserSession.waitingForDialog(dialog,null).toString());
+                // 到这里页签已经切成本会话绑定的那个：按它的状态把关（上面那次查的是会话当时的当前页签，可能是别的会话的）。
+                // 走会话的那一个：弹窗被用户自己关了的时候，被打断的动作要先收尾成带 resumeToken 的暂停，模型才有路可走
+                s.assertAutomaticAllowed();
                 return onPage(s,args);
             }catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}}
         });
@@ -103,12 +126,12 @@ public class BrowserActionTool implements Tool {
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(d.querySelectorAll('a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
         if(!text(a,"ref").isEmpty()) {
             if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action))
-                return ok(s.accessibilityAction(action,a));
+                return outcome(s.accessibilityAction(action,a));
             return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view/upload");
         }
         if(selector.isEmpty())return ToolResult.error(action+" 需要 selector 参数");
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(r.waitFor(selector,frame,!a.has("interactive")||a.get("interactive").getAsBoolean(),integer(a,"timeoutMs",10000)));
-        if(Arrays.asList("click","type","select").contains(action))return ok(r.act(action,a));
+        if(Arrays.asList("click","type","select").contains(action))return outcome(r.act(action,a));
         if("text".equals(action))return ok(r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000)));
         if("table".equals(action)||"table_export".equals(action)){
             r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000));
@@ -224,6 +247,8 @@ public class BrowserActionTool implements Tool {
     }
     private Path path(String raw)throws IOException {if(workspace==null)throw new IOException("功能未配置工作区");Path p=PathsGuard.resolve(workspace.cwd().toString(),raw).toAbsolutePath().normalize();ArtifactVerifier.checkPath(p,this::allowed);return p;}
     private boolean allowed(Path p){return workspace!=null&&PathsGuard.inside(workspace.workDir(),p);}
+    /** 动作的结果：被页面弹窗打断（waiting_user）不算成功——模型得先去处理弹窗，不能当成「点过了」 */
+    private static ToolResult outcome(JsonObject o){return "waiting_user".equals(text(o,"status"))?ToolResult.error(o.toString()):ok(o);}
     private static ToolResult result(JsonObject o){return "passed".equals(text(o,"status"))?ok(o):ToolResult.error(o.toString());}
     private static ToolResult ok(JsonObject o){return ToolResult.success(o.toString());}
     private static String js(String s){return BrowserReliability.js(s);}

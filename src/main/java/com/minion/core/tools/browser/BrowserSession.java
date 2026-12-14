@@ -48,8 +48,56 @@ public class BrowserSession {
         volatile boolean detached;
         long accessibilitySnapshotVersion;
         AccessibilitySnapshot accessibilitySnapshot;
+        /** 被页面弹窗打断、还没做完的那个动作（一个页签最多记一个）；弹窗处理之后接着做 */
+        Interrupted interrupted;
         Tab(String targetId, String sessionId) { this.targetId = targetId; this.sessionId = sessionId; }
     }
+
+    /**
+     * 被页面弹窗打断的动作（内网浏览器方案 BR3，2026-12-15）：点击已经发到页面上了，页面停在自己弹出的 alert / confirm / prompt 上。
+     * 弹窗处理完，那条被打断的命令会自己回来（{@link CdpClient#awaitInterrupted}），然后接着核对回执——不让模型当成「没点」再来一遍。
+     */
+    private static final class Interrupted {
+        final CdpClient.DialogInterrupted command;
+        /** 原动作的名字：ax_click / selector_click / … */
+        final String kind;
+        /** 原动作的参数 */
+        final JsonObject args;
+        /** 回执在哪核对：null = 这个动作没有回执要核对 */
+        final String receiptSelector;
+        /** selector 路径的回执到哪个 frame 里找 */
+        final String frame;
+        final int timeoutMs;
+        /** ref 路径回执要用的几样 */
+        final AccessibilitySnapshot.Ref target;
+        final long snapshotVersion;
+        final JsonObject beforePage;
+        final String objectGroup, frameSession;
+        /** 这一下走的是原生输入还是脚本 */
+        String input = "js";
+
+        Interrupted(CdpClient.DialogInterrupted command, String kind, JsonObject args, String receiptSelector, String frame, int timeoutMs,
+                    AccessibilitySnapshot.Ref target, long snapshotVersion, JsonObject beforePage, String objectGroup, String frameSession) {
+            this.command = command; this.kind = kind; this.args = args; this.receiptSelector = receiptSelector; this.frame = frame;
+            this.timeoutMs = timeoutMs; this.target = target; this.snapshotVersion = snapshotVersion; this.beforePage = beforePage;
+            this.objectGroup = objectGroup == null ? "" : objectGroup; this.frameSession = frameSession == null ? "" : frameSession;
+        }
+    }
+
+    /** 页面上挂着弹窗，命令发不出去（发出去也只会等到超时）；{@link #dialog} 是弹窗信息 */
+    public static final class DialogPending extends IOException {
+        public final JsonObject dialog;
+        DialogPending(JsonObject dialog) {
+            super(new CdpClient.DialogInterrupted("", dialog, 0, "").getMessage());
+            this.dialog = dialog;
+        }
+    }
+
+    /** 页面弹出 alert / confirm / prompt 时的策略（tools.json 的 browser.dialogPolicy）：ask = 停下来让模型 / 用户决定；accept / dismiss = 替用户点确定 / 取消 */
+    public static final String DIALOG_ASK = "ask", DIALOG_ACCEPT = "accept", DIALOG_DISMISS = "dismiss";
+    private volatile String dialogPolicy = DIALOG_ASK;
+    /** 这次运行里替用户处理过的弹窗（最多留 20 条，给动作结果带上） */
+    private final JsonArray handledDialogs = new JsonArray();
 
     /** 快照时的一个 frame：frameId 是 CDP 标识，sessionId 为 null 表示与页签同会话（进程内 iframe） */
     static final class FrameInfo {
@@ -100,7 +148,7 @@ public class BrowserSession {
     private BrowserReliability reliabilityFor(String targetId) {
         return reliabilityByTab.computeIfAbsent(targetId, id -> new BrowserReliability(this));
     }
-    public synchronized void assertAutomaticAllowed() throws IOException { reliability().assertAutomaticAllowed(); }
+    public synchronized void assertAutomaticAllowed() throws IOException { forgetSettledInterrupted(); reliability().assertAutomaticAllowed(); }
     /** 当前页签的暂停 / 不确定状态（带页签 id） */
     public synchronized JsonObject automationState() {
         JsonObject state = reliability().state();
@@ -124,6 +172,7 @@ public class BrowserSession {
                 if (owner == null) return;
                 tabBySession.put(sessionId, owner);
                 frameBySession.put(sessionId, targetId);
+                watchDialogs(sessionId);   // 跨进程 iframe 里弹出的对话框在它自己的会话上报事件
             }
             @Override public void detachedFromTarget(String sessionId, String targetId) {
                 if (sessionId == null || sessionId.isEmpty()) return;
@@ -222,7 +271,217 @@ public class BrowserSession {
         Tab tab = new Tab(targetId, sessionId);
         tabs.put(targetId, tab);
         tabBySession.put(sessionId, tab);
+        watchDialogs(sessionId);
         return tab;
+    }
+
+    // ==================== 页面上的 JS 弹窗（内网浏览器方案 BR3，2026-12-15） ====================
+
+    /** 不认识的值一律当 ask：宁可停下来问，也不替用户点确定 */
+    public static String normalizeDialogPolicy(String policy) {
+        return DIALOG_ACCEPT.equals(policy) ? DIALOG_ACCEPT : DIALOG_DISMISS.equals(policy) ? DIALOG_DISMISS : DIALOG_ASK;
+    }
+
+    /** 弹窗策略（BrowserManager 建会话时按 tools.json 设） */
+    public void setDialogPolicy(String policy) { dialogPolicy = normalizeDialogPolicy(policy); }
+
+    /** 现在生效的弹窗策略（ask / accept / dismiss） */
+    public synchronized String dialogPolicy() { return dialogPolicy; }
+
+    private void watchDialogs(String sessionId) {
+        client.setDialogWatch(sessionId, new CdpClient.DialogWatch() {
+            @Override public Decision onDialog(JsonObject dialog) {
+                // 要用户输入内容的 prompt 不在「自动点确定 / 取消」的范围里：无论策略是什么都停下来问，不替用户往页面里填东西
+                if (DIALOG_ASK.equals(dialogPolicy) || "prompt".equals(value(dialog, "type"))) return Decision.RETURN;
+                String policy = dialogPolicy;   // 策略是会话级的：reconfigure 会换一个会话
+                if (DIALOG_ACCEPT.equals(policy)) { noteHandled(sessionId, dialog, "accept"); return Decision.ACCEPT; }
+                noteHandled(sessionId, dialog, "dismiss");
+                return Decision.DISMISS;
+            }
+        });
+    }
+
+    private synchronized void noteHandled(String sessionId, JsonObject dialog, String how) {
+        JsonObject entry = dialog.deepCopy();
+        entry.addProperty("handled", how);
+        handledDialogs.add(entry);
+        if (handledDialogs.size() > 20) handledDialogs.remove(0);
+    }
+
+    /** 当前页签（含它下面跨进程 iframe 的会话）上挂着的弹窗；没有 = null */
+    public synchronized JsonObject pendingDialog() {
+        return current == null ? null : pendingDialogOf(current);
+    }
+
+    private JsonObject pendingDialogOf(Tab tab) {
+        if (tab == null) return null;
+        JsonObject own = client.pendingDialog(tab.sessionId);
+        if (own != null) return own;
+        for (java.util.Map.Entry<String, Tab> e : tabBySession.entrySet())
+            if (e.getValue() == tab) { JsonObject inside = client.pendingDialog(e.getKey()); if (inside != null) return inside; }
+        return null;
+    }
+
+    /** 挂着的弹窗在哪个会话上（页签自己的，或者它下面某个跨进程 iframe 的） */
+    private String dialogSession(Tab tab) {
+        if (tab == null) return null;
+        if (client.pendingDialog(tab.sessionId) != null) return tab.sessionId;
+        for (java.util.Map.Entry<String, Tab> e : tabBySession.entrySet())
+            if (e.getValue() == tab && client.pendingDialog(e.getKey()) != null) return e.getKey();
+        return null;
+    }
+
+    private static final String ACTION_HINT = "页面停在这个弹窗上，别的操作都做不了。看清 type / message 之后用 BrowserAction dialog_accept（prompt 可带 promptText）"
+            + "或 dialog_dismiss 处理；不要重复点击。interruptedAction 是被它打断的动作，处理之后会接着核对它的回执";
+    private static final String NAVIGATION_HINT = "页面停在这个弹窗上，别的操作都做不了。看清 type / message 之后用 BrowserAction dialog_accept（prompt 可带 promptText）"
+            + "或 dialog_dismiss 处理。interruptedAction 是被它打断的导航（离开确认这类弹窗在导航途中弹出）：处理之后导航自己继续（确定）或留在原页面（取消），"
+            + "没有回执可核对；用 Browser status 看当前地址，不要重复导航";
+
+    /** 页面卡在弹窗上时给模型的结构化结果 */
+    public static JsonObject waitingForDialog(JsonObject dialog, String interruptedAction) {
+        return waitingForDialog(dialog, interruptedAction, false);
+    }
+
+    /** 同上；navigation = 被打断的是导航（open / back / refresh）：处理之后没有回执可核对，下一步是看 status */
+    public static JsonObject waitingForDialog(JsonObject dialog, String interruptedAction, boolean navigation) {
+        JsonObject out = new JsonObject();
+        out.addProperty("status", "waiting_user");
+        out.add("dialog", CdpClient.publicDialog(dialog));   // 带的可能是登记着的对象本身：内部字段不外传
+        if (interruptedAction != null && !interruptedAction.isEmpty()) out.addProperty("interruptedAction", interruptedAction);
+        out.addProperty("hint", navigation ? NAVIGATION_HINT : ACTION_HINT);
+        return out;
+    }
+
+    /**
+     * 处理当前页签上挂着的弹窗；之前有动作被它打断的话，接着把那个动作做完（等那条命令回来、核对回执）。
+     * 输入到 prompt 里的文字只回长度，不进结果。
+     */
+    public synchronized JsonObject handleDialog(boolean accept, String promptText) throws IOException {
+        Tab tab = current;
+        if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
+        String session = dialogSession(tab);
+        JsonObject dialog = session == null ? null : client.pendingDialog(session);
+        if (dialog == null) throw new IOException("当前页签没有待处理的弹窗");
+        boolean withText = promptText != null && !promptText.isEmpty();
+        if (!accept && withText)
+            throw new IOException("dialog_dismiss 不接受 promptText：取消就是取消，不会往页面里输入任何内容");
+        if (accept && withText && !"prompt".equals(value(dialog, "type")))
+            throw new IOException("只有 prompt 弹窗可以带 promptText；这个弹窗是 " + value(dialog, "type"));
+        // 先看被打断的记录：它等的要是别的、已经关了的弹窗，就收尾掉（要在关闭事件把它从登记里拿掉之前判断）
+        forgetSettledInterrupted(tab);
+        client.handleJavaScriptDialog(session, accept, withText ? promptText : null);
+        long end = System.currentTimeMillis() + 3000;
+        while (client.pendingDialog(session) != null && System.currentTimeMillis() < end) ArtifactVerifier.pause(20);
+        if (client.pendingDialog(session) != null)
+            throw new IOException("处理弹窗的命令已经发出，但没有等到弹窗关闭的事件；用 status 再看一眼");
+        JsonObject out = new JsonObject();
+        out.addProperty("status", "handled");
+        out.addProperty("handled", accept ? "accept" : "dismiss");
+        out.add("dialog", dialog);
+        if (accept && promptText != null && !promptText.isEmpty()) out.addProperty("promptLength", promptText.length());
+        Interrupted was = tab.interrupted;
+        tab.interrupted = null;
+        if (was != null) {
+            try { out.add("action", resumeInterrupted(tab, was)); }
+            catch (IOException | RuntimeException e) { out.add("action", failedResume(tab, was, e)); }
+        }
+        return out;
+    }
+
+    private JsonObject failedResume(Tab tab, Interrupted was, Exception e) throws IOException {
+        reliabilityFor(tab.targetId).failedUncertain("弹窗处理之后被打断的动作没能接着做完，人工核对后恢复: " + e.getMessage());
+        JsonObject out = new JsonObject();
+        out.addProperty("status", "uncertain");
+        out.addProperty("interruptedAction", was.kind);
+        out.addProperty("reason", e.getMessage() == null ? e.toString() : e.getMessage());
+        return out;
+    }
+
+    /**
+     * 被弹窗打断的记录：当时那个弹窗已经不在了、又不是 minion 处理的（用户自己在浏览器窗口里点了确定 / 取消，或者处理命令发出去之前它就关了）。
+     * 没人会来续做它——留着的话，下一次处理别的弹窗时会把它当成刚被打断的动作去续做、去核对一份早就过去的回执。
+     * 所以：记录作废、留着没放的引用放掉；那次动作到底做没做成没有核对，转成带 resumeToken 的暂停，人工核对之后 resume。
+     */
+    private void forgetSettledInterrupted(Tab tab) {
+        Interrupted was = tab.interrupted;
+        if (was == null || client.isPendingDialog(was.command.dialog)) return;
+        tab.interrupted = null;
+        try {
+            if (!was.objectGroup.isEmpty()) { release(was.objectGroup, was.frameSession); release(was.objectGroup, tab.sessionId); }
+        } catch (RuntimeException gone) { /* 引用随页面走了 */ }
+        reliabilityFor(tab.targetId).pause("页面弹窗已经关了（不是 minion 处理的），被打断的「" + was.kind + "」没有核对回执；人工核对后 resume");
+    }
+
+    /** 当前页签上有没有「弹窗已经关了、却没人续做」的被打断动作（有就按上面的办法收尾）：处理别的弹窗之前、看状态之前、允许自动操作之前都要过一遍 */
+    synchronized void forgetSettledInterrupted() {
+        if (current != null) forgetSettledInterrupted(current);
+    }
+
+    /** 弹窗处理之后，把被打断的动作做完：等那条命令回来，核对回执，解开不确定闩锁 */
+    private JsonObject resumeInterrupted(Tab tab, Interrupted was) throws IOException {
+        BrowserReliability r = reliabilityFor(tab.targetId);
+        JsonObject original = null;
+        try { original = client.awaitInterrupted(was.command, 5000); }
+        catch (IOException | RuntimeException notBack) { original = null; }   // 那条命令的结果拿不到了：下面只按回执判断
+        if (!was.objectGroup.isEmpty()) { release(was.objectGroup, was.frameSession); release(was.objectGroup, tab.sessionId); }
+        JsonObject receipt = new JsonObject();
+        receipt.addProperty("action", was.kind);
+        if (original != null) receipt.add("originalResult", original);
+        if (was.receiptSelector == null || was.receiptSelector.isEmpty()) { r.finishUncertain(); receipt.addProperty("status", "passed"); return receipt; }
+        JsonObject after;
+        try { after = awaitReceipt(was, r); }
+        catch (IOException | RuntimeException e) {
+            r.failedUncertain("弹窗处理之后动作的回执没等到，人工核对后恢复: " + e.getMessage());
+            JsonObject out = r.state();
+            out.addProperty("status", "uncertain");
+            out.addProperty("interruptedAction", was.kind);
+            return out;
+        }
+        r.finishUncertain();
+        receipt.addProperty("status", "passed");
+        receipt.addProperty("interruptedAction", was.kind);
+        if (was.target != null) {
+            receipt.addProperty("ref", was.target.ref);
+            receipt.addProperty("frame", was.target.frameRef);
+            receipt.addProperty("input", was.input);
+            receipt.addProperty("role", was.target.role);
+            receipt.addProperty("name", was.target.name);
+            receipt.addProperty("snapshotVersion", "ax-" + was.snapshotVersion);
+            receipt.add("beforePage", was.beforePage);
+            receipt.add("afterPage", after);
+            receipt.add("receipt", after);
+        } else {
+            receipt.add("receipt", after);
+        }
+        r.addReceipt(receipt);
+        return receipt;
+    }
+
+    private JsonObject awaitReceipt(Interrupted was, BrowserReliability r) throws IOException {
+        long end = BrowserReliability.deadline(was.timeoutMs);
+        JsonObject after = null;
+        do {
+            after = was.target != null ? receiptProbe(was.args, was.receiptSelector, false) : r.probe(was.receiptSelector, was.frame, false);
+            if (BrowserReliability.bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
+            if (BrowserReliability.matches(after, text(was.args, "receiptText"))) return after;
+            ArtifactVerifier.pause(100);
+        } while (System.nanoTime() < end);
+        throw new IOException("动作后回执等待超时: " + after);
+    }
+
+    /** 从这里起替用户处理过哪些弹窗（给动作结果带上） */
+    synchronized int dialogMark() { return handledDialogs.size(); }
+
+    synchronized JsonArray dialogsSince(int mark) {
+        JsonArray out = new JsonArray();
+        for (int i = mark; i < handledDialogs.size(); i++) out.add(handledDialogs.get(i));
+        return out;
+    }
+
+    /** selector 路径的动作被弹窗打断（BrowserReliability.act 里那句 evaluate 中的 e.click() 触发的）：记到当前页签上，弹窗处理之后接着核对回执 */
+    synchronized void noteInterrupted(String action, JsonObject args, String receiptSelector, String frame, int timeoutMs, CdpClient.DialogInterrupted opened) {
+        if (current == null) return;
+        current.interrupted = new Interrupted(opened, "selector_" + action, args.deepCopy(), receiptSelector, frame, timeoutMs, null, 0, null, "", "");
     }
 
     /** 浏览器级命令（Target.* / Browser.*）：扁平化走浏览器会话，直连走页面连接 */
@@ -267,9 +526,10 @@ public class BrowserSession {
         return cmd(current, method, params);
     }
 
-    /** 在页签会话上发命令；直连（sessionId 为 null）等同不带 sessionId */
+    /** 在页签会话上发命令；直连（sessionId 为 null）等同不带 sessionId。页面上挂着弹窗时直接拒绝，不发出去等超时 */
     private JsonObject cmd(Tab tab, String method, JsonObject params) throws IOException {
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
+        noDialogOn(tab.sessionId);
         return client.command(tab.sessionId, method, params);
     }
 
@@ -277,7 +537,15 @@ public class BrowserSession {
     JsonObject cmdInFrame(String frameSessionId, String method, JsonObject params) throws IOException {
         Tab tab = current;
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
-        return client.command(frameSessionId == null ? tab.sessionId : frameSessionId, method, params);
+        String session = frameSessionId == null ? tab.sessionId : frameSessionId;
+        noDialogOn(session);
+        return client.command(session, method, params);
+    }
+
+    /** 页面停在这个会话的弹窗上：命令发出去只会等到超时，不如直接说清楚（处理弹窗的那一条不走这里）。带的是登记着的那个弹窗对象本身 */
+    private void noDialogOn(String sessionId) throws IOException {
+        JsonObject dialog = client.rawPendingDialog(sessionId);
+        if (dialog != null) throw new DialogPending(dialog);
     }
 
     /** 当前页签的 CDP 会话（直连时为 null） */
@@ -612,22 +880,26 @@ public class BrowserSession {
         return sb.length() == 0 ? "" : "\n最近 console 错误:" + sb;
     }
 
-    /** 当前页面信息:标题 + URL(已连接时实时查询;未连接提示先 open) */
+    /** 当前页面信息:标题 + URL(已连接时实时查询;未连接提示先 open)。页面停在弹窗上时末尾多一行弹窗的 type / message（内网浏览器方案 BR3） */
     public String pageInfo() {
         Tab tab = current;
         if (!client.isConnected() || tab == null) {
             return "当前页面: (未打开,可用 action=open 打开)";
         }
+        String info = null;
         try {
             JsonObject params = new JsonObject();
             params.addProperty("expression", "document.title + ' | ' + location.href");
             params.addProperty("returnByValue", true);
             JsonObject r = client.command(tab.sessionId, "Runtime.evaluate", params);
             if (r.has("result") && r.getAsJsonObject("result").has("value")) {
-                return "当前页面: " + r.getAsJsonObject("result").get("value").getAsString();
+                info = "当前页面: " + r.getAsJsonObject("result").get("value").getAsString();
             }
         } catch (IOException ignored) { }
-        return "当前页面: " + (currentUrl.isEmpty() ? "(未知)" : currentUrl);
+        if (info == null) info = "当前页面: " + (currentUrl.isEmpty() ? "(未知)" : currentUrl);
+        JsonObject dialog = pendingDialogOf(tab);
+        if (dialog != null) info += "\n页面停在弹窗上（别的操作都做不了）: " + value(dialog, "type") + " " + value(dialog, "message") + "；用 BrowserAction dialog_accept / dialog_dismiss 处理";
+        return info;
     }
 
     /** 等到 performance 资源数稳定一段时间，适配 SPA/Ajax 页面。 */
@@ -939,6 +1211,9 @@ public class BrowserSession {
      * 在页签会话上取，跨进程 iframe 在它自己的会话上取。引用全页连续编号，子 frame 带 f 前缀（f1:e12）。</p>
      */
     public synchronized JsonObject accessibilitySnapshot() throws IOException {
+        // 页面停在弹窗上：先说弹窗（它正是不确定闩锁留着的原因），别只报一句「结果不确定」
+        JsonObject stuck = pendingDialog();
+        if (stuck != null) throw new DialogPending(stuck);
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
@@ -1098,6 +1373,8 @@ public class BrowserSession {
      * 拿不到可见盒模型时才退回脚本 click()。目标在哪个 frame 就在哪条会话上解析。
      */
     public synchronized JsonObject accessibilityAction(String action, JsonObject args) throws IOException {
+        JsonObject stuck = pendingDialog();
+        if (stuck != null) throw new DialogPending(stuck);   // 先于闩锁检查：被弹窗打断的动作留着闩锁，要说的是弹窗
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
@@ -1145,6 +1422,10 @@ public class BrowserSession {
         String frameSession = target.sessionFor(tab.sessionId);
         boolean uncertainStarted = false;
         boolean definiteNoExecution = false;
+        // 被页面弹窗打断：远程对象组先不释放（释放本身也是一条会被弹窗挡住的命令），等弹窗处理完在 resumeInterrupted 里释放
+        boolean deferredRelease = false;
+        int dialogMark = dialogMark();
+        Plan plan = null;
         try {
             JsonObject resolve = new JsonObject();
             resolve.addProperty("backendNodeId", target.backendNodeId);
@@ -1165,7 +1446,7 @@ public class BrowserSession {
             String currentVersion = value(state, "docVersion");
             if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
                 throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
-            Plan plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value);
+            plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value);
             if (sideEffect) {
                 reliability().beginUncertain("ax_" + action + ":" + target.ref);
                 uncertainStarted = true;
@@ -1180,21 +1461,9 @@ public class BrowserSession {
                 throw new IOException("AX 动作明确未执行: " + value(observed, "reason"));
             }
 
-            JsonObject after = null;
-            if ("click".equals(action)) {
-                long end = BrowserReliability.deadline(integer(args, "timeoutMs", 10000));
-                do {
-                    after = receiptProbe(args, receiptSelector, false);
-                    if (BrowserReliability.bool(after, "authRequired"))
-                        throw new IOException("动作后登录失效/验证码");
-                    if (BrowserReliability.matches(after, text(args, "receiptText"))) break;
-                    ArtifactVerifier.pause(100);
-                } while (System.nanoTime() < end);
-                if (!BrowserReliability.matches(after, text(args, "receiptText")))
-                    throw new IOException("动作后回执等待超时");
-            } else {
-                after = reliability().probe("", "", false);
-            }
+            JsonObject after;
+            if ("click".equals(action)) after = awaitClickReceipt(args, receiptSelector, integer(args, "timeoutMs", 10000));
+            else after = reliability().probe("", "", false);
             if (uncertainStarted) {
                 reliability().finishUncertain();
                 uncertainStarted = false;
@@ -1212,8 +1481,28 @@ public class BrowserSession {
             receipt.add("afterPage", after);
             if ("click".equals(action)) receipt.add("receipt", after);   // 动作后核对到的那份回执
             receipt.add("executedNode", observed);
+            JsonArray dialogs = dialogsSince(dialogMark);
+            if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             reliability().addReceipt(receipt);
             return receipt;
+        } catch (CdpClient.DialogInterrupted opened) {
+            if (!uncertainStarted) {
+                // 动作还没发出去（预检、定位阶段）就被弹窗挡住：明确未执行
+                definiteNoExecution = true;
+                throw new DialogPending(opened.dialog);
+            }
+            // 动作已经发到页面上了：页面停在自己弹出的对话框上。不算「结果不确定」，记下被打断的动作，
+            // 不确定闩锁先留着（动作确实还没做完），等 dialog_accept / dialog_dismiss 之后接着核对回执
+            tab.interrupted = interruptedByDialog(opened, "ax_" + action, args, receiptSelector, target, snapshot, beforePage, objectGroup, frameSession, plan);
+            deferredRelease = true;
+            return waitingForDialog(opened.dialog, "ax_" + action);
+        } catch (DialogPending pendingDialog) {
+            // 动作已经发出去了、核对回执的时候页面又弹出别的对话框：和上面一样记下来，弹窗处理完接着核对
+            if (!uncertainStarted) { definiteNoExecution = true; throw pendingDialog; }
+            tab.interrupted = interruptedByDialog(new CdpClient.DialogInterrupted(tab.sessionId, pendingDialog.dialog, -1, ""), "ax_" + action, args,
+                    receiptSelector, target, snapshot, beforePage, objectGroup, frameSession, plan);
+            deferredRelease = true;
+            return waitingForDialog(pendingDialog.dialog, "ax_" + action);
         } catch (NotExecuted e) {
             definiteNoExecution = true;
             throw e;
@@ -1225,9 +1514,35 @@ public class BrowserSession {
             if (definiteNoExecution) throw e;
             throw new IOException(e.getMessage(), e);
         } finally {
-            release(objectGroup, frameSession);
-            release(objectGroup, tab.sessionId);
+            if (!deferredRelease) {
+                release(objectGroup, frameSession);
+                release(objectGroup, tab.sessionId);
+            }
         }
+    }
+
+    /** ref 路径的动作被弹窗打断时记下的那一份（两个 catch 共用） */
+    private Interrupted interruptedByDialog(CdpClient.DialogInterrupted opened, String kind, JsonObject args, String receiptSelector,
+                                            AccessibilitySnapshot.Ref target, AccessibilitySnapshot snapshot, JsonObject beforePage,
+                                            String objectGroup, String frameSession, Plan plan) {
+        Interrupted was = new Interrupted(opened, kind, args.deepCopy(), receiptSelector, "", integer(args, "timeoutMs", 10000),
+                target, snapshot.version(), beforePage, objectGroup, frameSession);
+        was.input = plan != null && plan.nativeInput ? "native" : "js";
+        return was;
+    }
+
+    /** click 之后的回执：等到真正可见、文字对得上为止；对不上就明确报超时，不当成成功 */
+    private JsonObject awaitClickReceipt(JsonObject args, String receiptSelector, int timeoutMs) throws IOException {
+        long end = BrowserReliability.deadline(timeoutMs);
+        JsonObject after = null;
+        do {
+            after = receiptProbe(args, receiptSelector, false);
+            if (BrowserReliability.bool(after, "authRequired"))
+                throw new IOException("动作后登录失效/验证码");
+            if (BrowserReliability.matches(after, text(args, "receiptText"))) return after;
+            ArtifactVerifier.pause(100);
+        } while (System.nanoTime() < end);
+        throw new IOException("动作后回执等待超时: " + after);
     }
 
     /** 发送动作前的定位：聚焦/滚动、取盒模型、frame 坐标换算、命中测试 */

@@ -81,6 +81,8 @@ public class CdpClient extends WebSocketListener {
         }
         pending.clear();
         events.clear(); // 不能把上一个标签页的诊断当成本页证据
+        openDialogs.clear();   // 会话都没了，记着的弹窗和弹窗策略一并作废
+        dialogWatches.clear();
     }
 
     /** 连接(阻塞至握手完成或超时);失败抛 IOException */
@@ -116,7 +118,7 @@ public class CdpClient extends WebSocketListener {
      * 直连页面端点时消息不带 sessionId。
      */
     public JsonObject command(String method, JsonObject params) throws IOException {
-        return send(null, method, params);
+        return send(null, method, params, true);
     }
 
     /**
@@ -127,10 +129,14 @@ public class CdpClient extends WebSocketListener {
     public JsonObject command(String sessionId, String method, JsonObject params) throws IOException {
         String sid = sessionId == null ? defaultSessionId : sessionId;
         if (sid == null) return command(method, params);
-        return send(sid, method, params);
+        return send(sid, method, params, true);
     }
 
-    private JsonObject send(String sessionId, String method, JsonObject params) throws IOException {
+    /**
+     * 发命令并等结果。{@code watchDialogs}：这个会话登记了弹窗策略时，等的过程中出现页面弹窗就按策略处理
+     * （{@link DialogWatch}）；登记了「不替用户处理」的策略时抛 {@link DialogInterrupted}，命令留在 {@link #pending} 里。
+     */
+    private JsonObject send(String sessionId, String method, JsonObject params, boolean watchDialogs) throws IOException {
         if (!connected) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         int id = nextId.getAndIncrement();
         JsonObject msg = new JsonObject();
@@ -146,15 +152,33 @@ public class CdpClient extends WebSocketListener {
             String reason = error != null ? error : "连接已断开";
             throw new IOException(reason + ",命令发送失败: " + method);
         }
+        DialogWatch watch = watchDialogs && sessionId != null && !sessionId.isEmpty() ? dialogWatches.get(sessionId) : null;
         synchronized (p) {
             long deadline = System.currentTimeMillis() + commandTimeoutMs;
             while (p.result == null && p.err == null) {
                 long remain = deadline - System.currentTimeMillis();
                 if (remain <= 0) {
+                    // 超时了也先看一眼是不是弹窗挡着：是就按「被弹窗打断」报，别报成一句干巴巴的超时
+                    JsonObject late = watch == null ? null : openDialogs.get(sessionId);
+                    if (late != null && late.get("__minionHandled") == null) throw new DialogInterrupted(sessionId, late, id, method);
                     pending.remove(id);
                     throw new IOException("CDP 命令超时(" + commandTimeoutMs + "ms): " + method);
                 }
-                try { p.wait(remain); }
+                if (watch != null) {
+                    JsonObject dialog = openDialogs.get(sessionId);
+                    if (dialog != null && dialog.get("__minionHandled") == null) {
+                        CdpClient.DialogWatch.Decision decision = watch.onDialog(publicDialog(dialog));
+                        if (decision == null || decision == CdpClient.DialogWatch.Decision.RETURN)
+                            throw new DialogInterrupted(sessionId, dialog, id, method);   // 不从 pending 里拿掉：弹窗处理完它自己会回来
+                        // 替用户处理：先记上，同一个弹窗不让并发的另一条命令再处理一遍
+                        dialog.addProperty("__minionHandled", decision == CdpClient.DialogWatch.Decision.ACCEPT ? "accept" : "dismiss");
+                        try {
+                            // 自动处理只点「确定」或「取消」，不往 prompt 里填任何东西（prompt 由 BrowserSession 一律交回来问）
+                            handleJavaScriptDialog(sessionId, decision == CdpClient.DialogWatch.Decision.ACCEPT, null);
+                        } catch (IOException | RuntimeException alreadyGone) { /* 弹窗已经不在了（比如用户自己点了）：接着等命令的结果 */ }
+                    }
+                }
+                try { p.wait(watch == null ? remain : Math.min(remain, DIALOG_POLL_MS)); }
                 catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     pending.remove(id);
@@ -247,6 +271,7 @@ public class CdpClient extends WebSocketListener {
                 events.add(msg);
                 if (events.size() > MAX_EVENTS) events.remove(0);
                 notifySessionListener(msg);
+                noteDialog(msg);
             }
         } catch (Exception ignored) { } // 非 JSON 消息忽略
     }
@@ -287,6 +312,8 @@ public class CdpClient extends WebSocketListener {
             synchronized (p) { p.err = error; p.notifyAll(); }
         }
         pending.clear();
+        openDialogs.clear();
+        dialogWatches.clear();
     }
 
     @Override
@@ -299,6 +326,131 @@ public class CdpClient extends WebSocketListener {
             synchronized (p) { p.err = error; p.notifyAll(); }
         }
         pending.clear();
+        openDialogs.clear();
+        dialogWatches.clear();
+    }
+
+    // ==================== 页面上的 JS 弹窗（内网浏览器方案 BR3，2026-12-15） ====================
+
+    /**
+     * 弹窗出现了怎么办（BrowserSession 按配置登记在每个页签会话上；没有登记 = 不看弹窗，和以前一样）。
+     * ACCEPT / DISMISS：替用户处理掉，接着等命令的结果；RETURN：不处理，带着弹窗信息返回（{@link DialogInterrupted}），命令还挂在连接上。
+     * 页面卡在弹窗上时，发到这个页面的命令（鼠标、键盘、求值、取节点……）都要等到弹窗关掉才回来；只有处理弹窗的那一条不用等。
+     */
+    public interface DialogWatch {
+        enum Decision { ACCEPT, DISMISS, RETURN }
+        Decision onDialog(JsonObject dialog);
+    }
+
+    /** 一条命令被页面弹窗打断了：弹窗还开着，这条命令还挂在连接上（弹窗处理完它的结果才会回来，见 {@link #awaitInterrupted}） */
+    public static final class DialogInterrupted extends IOException {
+        public final String sessionId;
+        public final JsonObject dialog;
+        public final int commandId;
+        public final String method;
+
+        DialogInterrupted(String sessionId, JsonObject dialog, int commandId, String method) {
+            super("页面弹出了 " + value(dialog, "type") + " 弹窗，操作被挡住：" + value(dialog, "message")
+                    + "；用 BrowserAction dialog_accept / dialog_dismiss 处理之后才能继续");
+            this.sessionId = sessionId; this.dialog = dialog; this.commandId = commandId; this.method = method;
+        }
+    }
+
+    /** 弹窗来去（BrowserSession 登记：给「等待用户」的提示、台账用）；在 OkHttp 的读线程上调，只碰并发表 */
+    public interface DialogListener {
+        void dialogOpened(String sessionId, JsonObject dialog);
+        void dialogClosed(String sessionId, String result);
+    }
+
+    /** 挂着的弹窗，键是它所在会话的 id；弹窗在哪个 frame 弹出，事件就带哪个会话（跨进程 iframe 有自己的会话） */
+    private final ConcurrentHashMap<String, JsonObject> openDialogs = new ConcurrentHashMap<String, JsonObject>();
+    private final ConcurrentHashMap<String, DialogWatch> dialogWatches = new ConcurrentHashMap<String, DialogWatch>();
+    private volatile DialogListener dialogListener;
+    /** 登记了弹窗策略的会话上，等命令结果时多久看一眼弹窗事件 */
+    private static final long DIALOG_POLL_MS = 50;
+
+    public void setDialogListener(DialogListener listener) { this.dialogListener = listener; }
+
+    /** 这个页签会话的弹窗策略；null = 不看弹窗 */
+    public void setDialogWatch(String sessionId, DialogWatch watch) {
+        if (sessionId == null || sessionId.isEmpty()) return;
+        if (watch == null) dialogWatches.remove(sessionId); else dialogWatches.put(sessionId, watch);
+    }
+
+    /** 这个会话的页面上挂着的弹窗（type / message / defaultPrompt / url …）；没有 = null */
+    public JsonObject pendingDialog(String sessionId) {
+        JsonObject dialog = rawPendingDialog(sessionId);
+        return dialog == null ? null : publicDialog(dialog);
+    }
+
+    /** 同上，但是登记着的那个对象本身（给「这个弹窗还挂着吗」按对象认，见 {@link #isPendingDialog}）；外面要拿去给模型看的用 {@link #pendingDialog} */
+    JsonObject rawPendingDialog(String sessionId) {
+        return sessionId == null ? null : openDialogs.get(sessionId);
+    }
+
+    /** 这个弹窗现在还挂着吗：按对象认，哪个会话上都行（有的被打断记录里没带会话 id）。同一个会话上后来又弹了别的不算——哪怕类型和文字一模一样 */
+    boolean isPendingDialog(JsonObject dialog) {
+        if (dialog == null) return false;
+        for (JsonObject open : openDialogs.values()) if (open == dialog) return true;
+        return false;
+    }
+
+    /** 处理挂着的弹窗；不看弹窗策略（它正是要在弹窗开着的时候发出去的那一条） */
+    public void handleJavaScriptDialog(String sessionId, boolean accept, String promptText) throws IOException {
+        JsonObject p = new JsonObject();
+        p.addProperty("accept", accept);
+        if (promptText != null) p.addProperty("promptText", promptText);
+        send(sessionId, "Page.handleJavaScriptDialog", p, false);
+    }
+
+    /** 等一条被打断的命令回来（弹窗处理之后）；超时抛 IOException */
+    public JsonObject awaitInterrupted(DialogInterrupted interrupted, long timeoutMs) throws IOException {
+        Pending p = pending.get(interrupted.commandId);
+        if (p == null) throw new IOException("被打断的命令已经不在了（连接断开或页签关闭）: " + interrupted.method);
+        synchronized (p) {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            while (p.result == null && p.err == null) {
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 0) throw new IOException("弹窗处理之后命令没有回来(" + timeoutMs + "ms): " + interrupted.method);
+                try { p.wait(remain); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("命令等待被中断: " + interrupted.method); }
+            }
+        }
+        pending.remove(interrupted.commandId);
+        if (p.err != null) throw new IOException(p.err);
+        return p.result.has("result") ? p.result.getAsJsonObject("result") : new JsonObject();
+    }
+
+    /** 给外面看的弹窗信息：去掉内部字段 */
+    static JsonObject publicDialog(JsonObject dialog) {
+        JsonObject out = dialog.deepCopy();
+        out.remove("__minionHandled");
+        return out;
+    }
+
+    /** 弹窗事件与页签会话的detach：都在读线程上，只碰并发表 */
+    private void noteDialog(JsonObject msg) {
+        String method = value(msg, "method");
+        if ("Target.detachedFromTarget".equals(method)) {
+            JsonObject params = msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
+            String gone = value(params, "sessionId");
+            openDialogs.remove(gone);
+            dialogWatches.remove(gone);
+            return;
+        }
+        if (!method.startsWith("Page.javascriptDialog")) return;
+        String sessionId = value(msg, "sessionId");
+        JsonObject params = msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
+        DialogListener listener = dialogListener;
+        if ("Page.javascriptDialogOpening".equals(method)) {
+            JsonObject dialog = params.deepCopy();
+            dialog.addProperty("sessionId", sessionId);
+            openDialogs.put(sessionId, dialog);
+            if (listener != null) listener.dialogOpened(sessionId, publicDialog(dialog));
+        } else if ("Page.javascriptDialogClosed".equals(method)) {
+            JsonObject gone = openDialogs.remove(sessionId);
+            if (listener != null && gone != null) listener.dialogClosed(sessionId, value(params, "result"));
+        }
     }
 
     private static class Pending {

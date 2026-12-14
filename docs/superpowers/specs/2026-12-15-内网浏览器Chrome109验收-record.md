@@ -19,7 +19,8 @@
 | BR0 | 方案并入、这份记录的空表 | 完成 | — |
 | BR1 | Chrome 路径与版本探测 | 完成（单测 + 本机 Chrome 159 实测；弹窗那一行没有人工点开看过） | 未开始 |
 | BR2 | 离线夹具服务器与夹具页 | 完成（只有测试代码；本机 Chrome 159 无头实例上冒烟 7 项） | — |
-| BR3–BR7 | 弹窗、新窗口、富控件、等待、下载与导出 | 未开始 | 未开始 |
+| BR3 | JS 弹窗 | 完成（本机 Chrome 159：alert / confirm / prompt 不再卡住，`dialog_accept` / `dialog_dismiss` 之后接着核对回执；离开确认挡住导航时同样立刻回来，处理后导航继续 / 留在原页） | 未开始 |
+| BR4–BR7 | 新窗口、富控件、等待、下载与导出 | 未开始 | 未开始 |
 | BR8–BR10 | 站点策略 / 审计、登录态与接管、站点锁 | 未开始 | 未开始 |
 | BR11–BR14 | 零配置、browser 子 Agent、浏览器面板、运行面板 | 未开始 | 未开始 |
 | BR15–BR19 | 站点档案、流程、批量、定时、夹具集 | 未开始 | 未开始 |
@@ -32,6 +33,7 @@
 | 浏览器相关既有测试（BR1 之前：14 个类 114 项 + `BrowserConfigDialogTest` 3 项） | 阶段 0 结束（BR1 + BR2）全量回归两遍都是 731 类 / 5451 项、1 失败 / 40 跳过（`SkillToolTest`，基线上就红）；浏览器包 16 个类都在里面 | 实施记录第二十七、二十八节 |
 | BR1：Chrome 路径与版本探测 | 本机真探测：路径 `C:\Program Files\Google\Chrome\Application\chrome.exe`（来自 HKLM `App Paths`）、版本 `159.0.8154.58`（来自 `BLBeacon`）、不算老；系统属性指向不存在的文件时退回自动探测。A/B 27 个开关全部转红 | 同上 |
 | BR2：夹具服务器与夹具页 | `BrowserFixtureServerTest` 6 项（不要 Chrome）、`BrowserFixtureSmokeTest` 7 项（本机 Chrome 159 无头实例：页面打得开、原生点击 `isTrusted=true` 并回传、`plain` / `dialog` / `form-controls` / `popup` 四页在 AX 快照里的样子、BR1 的状态文案带真实版本）全过。本机探明：新版无头模式在 `/json/version` 里报 `Chrome/…`；`contenteditable` 的 div 不进 AX 快照 | 实施记录第二十八节 |
+| BR3：JS 弹窗 | 动手前的探针：没有这一包时点下会弹 alert 的按钮，`Input.dispatchMouseEvent` 卡到 20 秒超时，清理命令再各卡 20 秒（60 秒后进入「结果不确定」暂停）。`BrowserDialogTest` 10 项在本机 Chrome 159 上全过：点击约 1 秒内带回弹窗内容、弹窗开着时别的动作被挡、`dialog_accept` 之后页面拿到 `confirm|true` 且回执核对通过、`dialog_dismiss` 之后是 `confirm|false`、prompt 的文字到了页面、`accept` / `dismiss` 两种策略各走各的、挂了离开确认的页面导航时 `open` 立刻带回 `beforeunload` 弹窗——`dialog_accept` 之后到了新页面、`dialog_dismiss` 之后留在原页且页面照常可用。**没有验**：Chrome 109；真实 OA 的确认弹窗；跨进程 iframe 里的弹窗 | 实施记录第二十九节 |
 | 本机 Chrome 159 无头实例上的真实 CDP 链路（弹窗、新窗口、富控件……） | 既有 10 项（iframe、原生输入、上传、页签隔离、附着）通过；弹窗、新窗口、富控件等 BR3 起才有 | BR2 起 |
 
 ## 三、内网验收表（Win7 SP1 x64 + Chrome 109 + 真实 OA / 一个业务页）

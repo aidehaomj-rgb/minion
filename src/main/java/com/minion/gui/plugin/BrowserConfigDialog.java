@@ -1,15 +1,18 @@
 package com.minion.gui.plugin;
 
+import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.ChromeLauncher;
 import com.minion.core.tools.plugin.BrowserConfig;
 import com.minion.core.tools.plugin.BrowserPlugin;
 import com.minion.core.tools.plugin.ToolPluginManager;
 import com.minion.gui.theme.Theme;
 import javafx.application.Platform;
+import javafx.collections.FXCollections;
 import javafx.event.ActionEvent;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.ChoiceBox;
 import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextField;
@@ -94,6 +97,9 @@ public class BrowserConfigDialog {
         headless.setSelected(cfg.headless);
         headless.setDisable(cfg.attach);
         final TextField timeoutMs = new TextField(String.valueOf(cfg.timeoutMs));
+        // 页面弹窗怎么办（tools.json 的 browser.dialogPolicy）：默认停下来问；自动点「确定」等于授权 minion 自动确认页面上的每一次询问
+        final ChoiceBox<String> dialogPolicy = new ChoiceBox<String>(FXCollections.observableArrayList(DIALOG_CHOICES));
+        dialogPolicy.setValue(dialogChoiceOf(cfg.dialogPolicy));
 
         // 自己启动一个「可附着」的 Chrome 的命令：路径/端口/用户数据目录改了就跟着变
         final Label command = new Label();
@@ -137,6 +143,7 @@ public class BrowserConfigDialog {
                 PluginUi.row("调试端口:", port),
                 PluginUi.row("用户数据目录:", userDataDir),
                 PluginUi.row("无头模式:", headless),
+                PluginUi.row("页面弹窗:", dialogPolicy),
                 PluginUi.row("超时(ms):", timeoutMs),
                 attachHelp);
         d.getDialogPane().setContent(rows);
@@ -157,6 +164,7 @@ public class BrowserConfigDialog {
             cfg.attach = attach.isSelected();
             cfg.headless = headless.isSelected();
             cfg.timeoutMs = PluginUi.parsePositiveInt(timeoutMs.getText());
+            cfg.dialogPolicy = dialogPolicyOf(dialogPolicy.getValue());
             plugins.save();
             plugin.onConfigChanged();   // 关旧 Chrome + 按新配置懒建
         });
@@ -165,6 +173,25 @@ public class BrowserConfigDialog {
         timeoutMs.textProperty().addListener((obs, o, n) -> hideError(error));
 
         d.showAndWait();
+    }
+
+    /** 弹窗策略下拉框里的三个选项：存进 tools.json 的值是括号前面那一段（ask / accept / dismiss） */
+    static final String[] DIALOG_CHOICES = {
+            "ask（停下来问我：动作带回弹窗内容，由模型 / 用户决定）",
+            "accept（自动点「确定」）",
+            "dismiss（自动点「取消」）"};
+
+    /** 下拉框里选的那一项 → tools.json 里的值；不认识的按 ask */
+    static String dialogPolicyOf(String choice) {
+        for (String c : DIALOG_CHOICES) if (c.equals(choice)) return c.substring(0, c.indexOf('（'));
+        return "ask";
+    }
+
+    /** tools.json 里的值 → 下拉框里对应的那一项；不认识的按 ask */
+    static String dialogChoiceOf(String policy) {
+        String normalized = BrowserSession.normalizeDialogPolicy(policy);
+        for (String c : DIALOG_CHOICES) if (c.startsWith(normalized + "（")) return c;
+        return DIALOG_CHOICES[0];
     }
 
     static String noteText(boolean attach) {

@@ -18,6 +18,13 @@ public class BrowserConfig {
      * 绝不启动新进程；这时 path 可以为空。默认 false = minion 自己启动 Chrome。
      */
     public boolean attach = false;
+    /**
+     * 页面弹出 alert / confirm / prompt 时怎么办（内网浏览器方案 BR3，2026-12-15）：
+     * ask（默认）= 停下来，把弹窗交给模型 / 用户决定（dialog_accept / dialog_dismiss）；
+     * accept = 替用户点「确定」（等于授权 minion 自动确认页面上的每一次询问，慎重）；dismiss = 替用户点「取消」。
+     * 不认识的值按 ask。
+     */
+    public String dialogPolicy = "ask";
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -29,6 +36,7 @@ public class BrowserConfig {
         c.headless = headless;
         c.timeoutMs = timeoutMs;
         c.attach = attach;
+        c.dialogPolicy = dialogPolicy;
         return c;
     }
 
@@ -42,5 +50,6 @@ public class BrowserConfig {
         this.headless = other.headless;
         this.timeoutMs = other.timeoutMs;
         this.attach = other.attach;
+        this.dialogPolicy = other.dialogPolicy;
     }
 }
