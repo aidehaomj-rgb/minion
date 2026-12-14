@@ -586,9 +586,21 @@ com.minion
 - 能力：记下 `initialize` 应答里的 `capabilities`，没声明的能力不发对应请求（LSP：缺省就是不支持），直接说明缺哪一项，server 不受影响。`initialize` 多带 `clientInfo`、`workspaceFolders` 和真实的父进程号（以前写 0；服务端拿它盯着父进程，父进程没了自己退出）。握手本身也是带编号的请求。
 - 失败的分级（**行为变化**）：服务端对某一次请求回错误对象，只是这一次请求失败，server 接着用——以前任何异常都把 server 在本会话里禁用。输出断了（进程没了）报“关闭了输出”，不再报成“超时”，并且本会话里不再重新拉起（以前下一次调用又拉起一个，起来就死的话每次白等一轮超时）；握手失败时把已经起来的进程收掉（以前留在那儿）。
 - 启动命令：按空白拆，双引号里的算一个（`"C:\Program Files\…\jdtls.bat" -data "D:\ws data" --stdio`）；引号里只有 `\"` 是一个双引号，反斜线是路径的一部分。不带引号的命令拆法与以前一样，已批准的信任指纹不变；带引号的配置以前根本起不来，现在能用了（指纹按拆开后的程序和参数算）。
-- 收尾：`shutdown()` 按 LSP 的顺序——`shutdown` 请求 → `exit` 通知，服务端自己退出；两段等待各限 1 秒，不配合就强杀。**`shutdown()` 目前没有接线到会话关闭或程序退出**（原有状况）：LSP 开启时服务端进程要等程序退出、stdin 关闭后才结束。已记入待完善清单。
-- 默认关：`Config.lspEnabled()` 缺省 `false`，离线预设 `replica-offline.properties` 里写明 `lsp.enabled=false`，`SessionManager` 只在开关打开且配了 server 时才登记这个工具。没有新的配置键，也没有回退键。
+- 收尾：`shutdown()` 按 LSP 的顺序——`shutdown` 请求 → `exit` 通知，服务端自己退出；两段等待各限 1 秒，不配合就强杀。`shutdown()` 已接线到会话关闭（`SessionLifecycle`，2026-12-10 审计 P1 #30：以前全库没人调它，每装载一个会话就多留一个 server 进程）；进程另挂在 Job Object 里，Minion 被杀掉时整棵树跟着收。
+- 默认关：`Config.lspEnabled()` 缺省 `false`，离线预设 `replica-offline.properties` 里写明 `lsp.enabled=false`，`ToolAssembler` 只在开关打开且配了 server 时才登记这个工具。没有新的配置键，也没有回退键。
 - 回归：`CodeIndexToolTest` 新增 7 项（GBK 的 Java / Python 文件、带 BOM 的 UTF-16、两种编码都解不了的文件不打断扫描、没变的文件复用而变了的重新分析、缓存的文件数与字符数上限、淘汰的是最久没用的、目录只校验一次而文件继承），`RepoMapTest` 新增 2 项；新增 `LspToolProtocolTest` 14 项，配一个只用 JDK 的本地 Mock stdio server（`MockLspServer`，子进程）：它把收到的每一帧记进 trace 文件，答复每个请求之前先插乱序通知、一条编号对不上的响应、别的文件的诊断；用例对着 trace 核对 `initialize → initialized → didOpen → definition / references / callHierarchy` 的报文，以及空结果、错误答复、服务端反向请求、`didChange`、服务端中途死掉、收尾顺序、相对路径、带引号的命令、默认关。A/B 见 Phase 2 记录。`jdtls` / `pyright` 在内网 Win7 上的真实往返待实机验收。
+
+**`LspTool` 在真实语言服务器上的核对（能力补齐 WP9，2026-12-14；`lsp.enabled` 仍默认 `false`，没有新增配置键）**
+
+- 实跑的是哪一种：开发机（Win11 + Zulu 8u514）上 VS Code 1.148.0 自带的 CSS / HTML 语言服务器（`vscode-languageserver-node` 一系，node v24.9.0 启动，本机、不联网），中间夹一个只记帧的 stdio 代理。**`jdtls` / Pyright 没有跑过，内网 Win7 没有测**；怎么做见《2026-12-14-LSP真实服务器验收.md》。
+- 走通的：握手 → `didOpen` → hover / 定义 / 引用 / 文档符号；磁盘改过之后的 `didChange` 全文同步（新加的符号出现在下一次结果里）；收尾（`exit` 之后 40 毫秒左右进程自己结束，没有残留）。路径和内容都带中文。首次调用含启动进程（CSS 约 0.4 秒、HTML 约 0.8–1 秒），之后 2–9 毫秒。这两个服务器不反过来发请求、通知很少；不支持的能力（工作区符号、实现、调用层级）按 capabilities 直接报「没有提供」。
+- 对着真实服务器改掉的四样（都只在 `lsp.enabled=true` 时生效）：
+  1. 文档 URI 按 RFC 3986 编码。JDK 8 在 Windows 上 `Path.toUri()` 不转义非 ASCII 字符，中文路径原样留在 URI 里发出去（这两个服务器能容忍，严格的实现不保证）；现在自己编一遍，ASCII 路径编出来和 `toUri()` 一样。`rootUri`、`workspaceFolders` 同。
+  2. 给模型看的结果里，位置换成和入参一致的 1-based。以前入参是 1-based、结果里却是服务端原样的 0-based，模型拿着行号去读文件会差一行。文件 URI 旁边加一份解码后的 `path`（非文件的 URI，如 `jdt://`，不加）；结构其余原样。
+  3. 请求超时放弃之后发 `$/cancelRequest`（`shutdown` 例外，LSP 规定它不受取消影响）。守规矩的服务端对被取消的请求回的错误答复，按编号当迟到的旧答复丢掉。
+  4. 启动失败（命令起不来、握手超时）记下原因，本会话里不再重试，以后每次调用都说「启动失败，本会话里不再重试: 原因」。以前只对「中途断掉」是这样，握手失败的每一次调用都重新拉起一个、白等一轮握手超时。stderr 的那一段仍然只进诊断日志，不进模型上下文。
+- 没有做的：自动诊断（LSP 的 `publishDiagnostics` 仍只进被动缓存、没有消费方；编辑后自动给模型的是离线的 `SyntaxDiagnostics`，不是 LSP）、`typeDefinition` / `rename` / 格式化、插件声明的 LSP server（登记为不支持）、读帧队列的上限（无界；真实服务器上通知很少，内网实测如果发现两次查询之间狂发通知再加）。
+- 测试：新增 `LspToolRealServerFindingsTest` 8 项（Mock 子进程加一个不起进程的纯函数用例；`MockLspServer` 多了 `silent-init` / `late-answer` / `echo-uri` 三种模式、「收到 `$/cancelRequest` 后回 RequestCancelled」的应答和「每起一个进程记一行」的启动计数），既有 4 个测试类没有改。
 
 ## 内网效能升级 Phase 3（2026-12-08）
 

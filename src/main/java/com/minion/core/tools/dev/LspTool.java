@@ -39,6 +39,10 @@ import java.util.concurrent.TimeUnit;
  * <p>W15（按 LSP 3.17 修协议）：textDocument 传 {"uri": …}；文档先 didOpen 才能查，磁盘上的内容变了发 didChange；
  * 响应按 id 精确匹配（迟到的、编号对不上的答复丢掉；result:null 是合法答复，不是超时）；调用层级先
  * textDocument/prepareCallHierarchy 再 callHierarchy/incomingCalls 或 outgoingCalls；服务端反过来发的请求要答。
+ *
+ * <p>能力补齐 WP9（拿真实语言服务器实跑之后补的）：文档 URI 按 RFC 3986 编码（JDK 8 在 Windows 上 toUri() 不转义中文）；
+ * 给模型看的结果里位置换成和入参一致的 1-based，文件 URI 旁边带解码后的 path；请求超时放弃后发 $/cancelRequest；
+ * 启动失败的 server 在本会话里不再重试，原因直达调用方。
  */
 public final class LspTool implements Tool {
 
@@ -166,6 +170,10 @@ public final class LspTool implements Tool {
     /** 最近的 publishDiagnostics（per filePath）——被动通道 */
     private final java.util.Map<String, JsonArray> cachedDiagnostics =
             new java.util.concurrent.ConcurrentHashMap<String, JsonArray>();
+    /** 本会话里启动失败的 server（语言 → 原因）。失败的不再重试：以前握手失败不记，下一次调用又拉起一个、又白等一轮握手超时
+     *  （能力补齐 WP9；开发说明的验收项「不会每次调用都重新拉起失败服务器并长时间空等」）。原因直达调用方，stderr 的那一段只进诊断日志 */
+    private final java.util.Map<String, String> startupFailures =
+            new java.util.concurrent.ConcurrentHashMap<String, String>();
 
     /** initialize 握手的时限；非 final 只为让测试把它调短 */
     static int initTimeoutMs = 15000;
@@ -194,7 +202,8 @@ public final class LspTool implements Tool {
 
     @Override public String description() {
         return "语言服务器查询（goToDefinition/findReferences/hover/documentSymbol/workspaceSymbol/"
-                + "goToImplementation/incomingCalls/outgoingCalls）；line/character 1-based；"
+                + "goToImplementation/incomingCalls/outgoingCalls）；line/character 1-based（入参和结果里的 line/character 都是 1-based，"
+                + "character 按 UTF-16 码元计）；结果里的文件 URI 旁边带一份解码后的 path；"
                 + "incomingCalls/outgoingCalls 的 line/character 要落在函数或方法名上";
     }
 
@@ -250,13 +259,13 @@ public final class LspTool implements Tool {
         }
         LanguageSession session = sessionOf(language, serverCommand);
         if (session == null || !session.healthy)
-            return ToolResult.errorWithoutSideEffects("LSP server（" + language + "）不可用；本语言查询已禁用");
+            return ToolResult.errorWithoutSideEffects(unavailable(language));
         // 服务端在 initialize 里没声明的能力不发请求（LSP：缺省就是不支持），省一个来回，也免得换来一个错误答复
         if (!supports(session.capabilities, operation))
             return ToolResult.errorWithoutSideEffects("LSP server（" + language + "）没有提供 " + operation
                     + "（initialize 应答的 capabilities 里没有 " + providerOf(operation) + "）");
         try {
-            String uri = file.toUri().toString();
+            String uri = fileUri(file);
             if (needsDocument(operation)) syncDocument(session, uri, language, text);
             JsonElement reply = "incomingCalls".equals(operation) || "outgoingCalls".equals(operation)
                     ? callHierarchy(session, operation, uri, args)
@@ -291,10 +300,57 @@ public final class LspTool implements Tool {
     /** 给模型看的结果：统一包一层 {"result": …}。result:null 是合法答复（这个位置上没有可查的内容），不是超时 */
     private static ToolResult reply(String operation, JsonElement reply) {
         JsonObject out = new JsonObject();
-        out.add("result", reply);
+        out.add("result", present(reply));
         if (reply.isJsonNull())
             out.addProperty("notice", "LSP server 对 " + operation + " 返回了空结果：这个位置上没有可查的内容");
         return ToolResult.success(pretty(out));
+    }
+
+    /** 服务端的 JSON 给模型看之前换两处口径（能力补齐 WP9，真实服务器上实跑看到的）：位置从 LSP 的 0-based 换成和入参一致的 1-based——
+     *  以前入参是 1-based、结果里却是服务端原样的 0-based，模型拿着这个行号去读文件会差一行；文件 URI 旁边带一份解码后的 path——
+     *  中文路径在 URI 里是百分号编码，模型没法直接拿去用。结构原样保留（uri 不动，path 是加出来的） */
+    static JsonElement present(JsonElement reply) {
+        if (reply == null || reply.isJsonNull() || reply.isJsonPrimitive()) return reply;
+        if (reply.isJsonArray()) {
+            JsonArray out = new JsonArray();
+            for (JsonElement element : reply.getAsJsonArray()) out.add(present(element));
+            return out;
+        }
+        JsonObject in = reply.getAsJsonObject(), out = new JsonObject();
+        for (java.util.Map.Entry<String, JsonElement> member : in.entrySet()) out.add(member.getKey(), present(member.getValue()));
+        if (in.has("line") && in.has("character") && in.get("line").getAsJsonPrimitive().isNumber()
+                && in.get("character").getAsJsonPrimitive().isNumber()) {
+            out.addProperty("line", in.get("line").getAsInt() + 1);
+            out.addProperty("character", in.get("character").getAsInt() + 1);
+        } else if (in.has("uri") && in.get("uri").isJsonPrimitive() && in.get("uri").getAsJsonPrimitive().isString()) {
+            String path = localPath(in.get("uri").getAsString());
+            if (path != null) out.addProperty("path", path);
+        }
+        return out;
+    }
+
+    /** 文件 URI 解成本机路径；不是文件 URI（jdt:// 之类）、解不出来就返回 null */
+    static String localPath(String uri) {
+        try {
+            java.net.URI parsed = new java.net.URI(uri);
+            return "file".equalsIgnoreCase(parsed.getScheme()) ? Paths.get(parsed).toString() : null;
+        } catch (Exception notAFileUri) { return null; }
+    }
+
+    /** 文件 → LSP 的文档 URI。JDK 8 在 Windows 上 {@link Path#toUri} 不转义非 ASCII 字符（中文路径原样留在 URI 里），
+     *  LSP 的 URI 按 RFC 3986——这里自己编一遍：只留 RFC 3986 的 unreserved、sub-delims、":"、"@" 和分隔用的 "/"，其余按 UTF-8 百分号编码。
+     *  ASCII 路径编出来和 {@link Path#toUri} 一样 */
+    static String fileUri(Path file) {
+        java.net.URI raw = file.toAbsolutePath().normalize().toUri();
+        StringBuilder out = new StringBuilder(raw.getScheme()).append("://");
+        if (raw.getRawAuthority() != null) out.append(raw.getRawAuthority());
+        for (byte b : raw.getPath().getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xff;
+            if (c < 0x80 && "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/".indexOf(c) >= 0)
+                out.append((char) c);
+            else out.append('%').append(String.format("%02X", c));
+        }
+        return out.toString();
     }
 
     // ==================== LSP 协议 ====================
@@ -516,6 +572,7 @@ public final class LspTool implements Tool {
     private LanguageSession sessionOf(String language, String serverCommand) {
         List<String> cmd = splitCommand(serverCommand);
         trustCheck(language, serverCommand, cmd);
+        if (startupFailures.containsKey(language)) return null;   // 本会话里起不来的不再试（原因在 unavailable 里说）
         LanguageSession known = sessions.get(language);
         if (known != null) return known;
         return sessions.compute(language, (lang, existing) -> {
@@ -532,7 +589,7 @@ public final class LspTool implements Tool {
                 boolean tracked = ProcessCleanup.track(p);
                 fresh = new LanguageSession(p, tracked);
                 // initialize 握手
-                String rootUri = Paths.get(workDir).toAbsolutePath().normalize().toUri().toString();
+                String rootUri = fileUri(Paths.get(workDir));
                 JsonObject initParams = new JsonObject();
                 Integer pid = processId();
                 if (pid == null) initParams.add("processId", JsonNull.INSTANCE); else initParams.addProperty("processId", pid);
@@ -548,7 +605,7 @@ public final class LspTool implements Tool {
                 initParams.add("workspaceFolders", folders);
                 initParams.add("capabilities", new JsonObject());
                 JsonElement reply = request(fresh, method("initialize", initParams), initTimeoutMs);   // 握手也是带编号的请求：答复按编号认
-                if (reply == null) throw new IllegalStateException("initialize 超时");
+                if (reply == null) throw new IllegalStateException("initialize 超时（等了 " + initTimeoutMs + " 毫秒，服务端没有回握手应答）");
                 if (reply.isJsonObject() && reply.getAsJsonObject().has("capabilities")
                         && reply.getAsJsonObject().get("capabilities").isJsonObject())
                     fresh.capabilities = reply.getAsJsonObject().getAsJsonObject("capabilities");
@@ -556,11 +613,21 @@ public final class LspTool implements Tool {
                 return fresh;
             } catch (Exception failed) {
                 if (fresh != null) close(fresh);   // 握手没成：别把已经起来的进程留在那儿
+                String reason = failed.getMessage() == null ? failed.getClass().getSimpleName() : failed.getMessage();
+                startupFailures.put(lang, reason.length() > 300 ? reason.substring(0, 300) + "…" : reason);
                 DiagnosticLog.warn("lsp", "server 启动失败（语言 " + lang + " 禁用）: " + failed.getMessage()
                         + stderrOf(fresh));
                 return null;
             }
         });
+    }
+
+    /** 服务端为什么起不来 / 不可用，给调用方看的那一句（stderr 不在这里：只进诊断日志） */
+    String unavailable(String language) {
+        String reason = startupFailures.get(language);
+        return reason == null
+                ? "LSP server（" + language + "）不可用；本语言查询已禁用"
+                : "LSP server（" + language + "）启动失败，本会话里不再重试: " + reason;
     }
 
     /** 服务端 stderr 的最后一段（接在诊断日志后面；没有就什么都不加） */
@@ -570,12 +637,23 @@ public final class LspTool implements Tool {
         return tail.isEmpty() ? "" : "；server stderr 最后一段: " + tail;
     }
 
-    /** 发送请求并等对应 id 的响应（后台线程同时收割 notification/diagnostics） */
+    /** 发送请求并等对应 id 的响应（后台线程同时收割 notification/diagnostics）。
+     *  等不到答复（超时放弃）就发 $/cancelRequest（能力补齐 WP9）：不通知的话服务端还在白算这一条，后面排队的查询跟着慢。
+     *  shutdown 例外——LSP 规定它不受取消影响 */
     private JsonElement request(LanguageSession session, JsonObject request, int timeoutMs) throws Exception {
         synchronized (session) {
             request.addProperty("id", session.nextId++);
         }
-        return roundTrip(session, request, timeoutMs);
+        JsonElement reply = roundTrip(session, request, timeoutMs);
+        if (reply == null && !"shutdown".equals(request.get("method").getAsString())) cancel(session, request.get("id"));
+        return reply;
+    }
+
+    /** $/cancelRequest 是通知（不带编号）；发不出去也无所谓（连接已经坏了的话这一条请求本来就没了） */
+    private static void cancel(LanguageSession session, JsonElement id) {
+        JsonObject params = new JsonObject();
+        params.add("id", id);
+        try { notify(session, "$/cancelRequest", params); } catch (Exception ignored) { }
     }
 
     /** 单请求往返：写帧，等到编号相同的响应为止。中间到的别的帧各有去处：通知进诊断缓存；服务端反过来发的请求要答；

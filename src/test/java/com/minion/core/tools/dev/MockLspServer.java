@@ -30,8 +30,14 @@ import java.util.Locale;
  * workspace/configuration 请求，等客户端答了再答）· empty-prepare（prepareCallHierarchy 答 null）·
  * no-calls（capabilities 里不声明 callHierarchyProvider）· ignore-shutdown（不答 shutdown，也不自己退出）·
  * noisy-stderr（一启动就往 stderr 写 2 MB 日志：客户端不排空 stderr 的话它会卡死在写上，再也读不到 initialize）·
- * silent-prepare（prepareCallHierarchy 不答）· silent-calls（callHierarchy/incomingCalls、outgoingCalls 不答）·
- * mute（initialize 照答，之后的第一条请求起卡住：不回话、不退出、也不再读 stdin）
+ * silent-prepare（prepareCallHierarchy 不答；收到客户端的 $/cancelRequest 后，对被取消的那条请求回 RequestCancelled 错误）·
+ * silent-calls（callHierarchy/incomingCalls、outgoingCalls 不答）·
+ * mute（initialize 照答，之后的第一条请求起卡住：不回话、不退出、也不再读 stdin）·
+ * silent-init（initialize 不答，之后照读 stdin：客户端只能等到握手超时）·
+ * late-answer（第一条 hover 的答复晚 900 毫秒才发：客户端已经超时放弃了）·
+ * echo-uri（定义 / 引用回的 uri 就是请求里那份文档的 uri，真实服务器都是这样；实现回一个非文件的 jdt:// URI）
+ *
+ * <p>每起一个进程往 &lt;trace 文件&gt;.launches 追加一行 start：用例靠它数「到底拉起过几个 server」。
  */
 public class MockLspServer {
 
@@ -42,6 +48,8 @@ public class MockLspServer {
         Files.write(trace, new byte[0], StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE);
         PrintWriter log = new PrintWriter(Files.newBufferedWriter(trace, StandardCharsets.UTF_8,
                 StandardOpenOption.APPEND), true);
+        Files.write(Paths.get(trace + ".launches"), "start\n".getBytes(StandardCharsets.UTF_8),
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         if ("noisy-stderr".equals(mode)) {
             byte[] block = new byte[64 * 1024];
             java.util.Arrays.fill(block, (byte) 'x');
@@ -56,7 +64,18 @@ public class MockLspServer {
             log.println(frame.toString());
             String method = frame.has("method") ? frame.get("method").getAsString() : "";
             boolean request = frame.has("id");
-            if ("initialize".equals(method)) {
+            if ("$/cancelRequest".equals(method) && "silent-prepare".equals(mode)) {
+                // 守规矩的服务端：被取消的请求回一个 RequestCancelled 错误（客户端早就不等它了，这一帧是迟到的旧答复）
+                JsonObject cancelled = new JsonObject();
+                cancelled.addProperty("jsonrpc", "2.0");
+                cancelled.add("id", frame.getAsJsonObject("params").get("id"));
+                JsonObject error = new JsonObject();
+                error.addProperty("code", -32800);
+                error.addProperty("message", "请求已取消");
+                cancelled.add("error", error);
+                send(out, cancelled);
+            } else if ("initialize".equals(method)) {
+                if ("silent-init".equals(mode)) continue;                 // 记进 trace 了，但不答
                 JsonObject capabilities = new JsonObject();
                 capabilities.addProperty("textDocumentSync", 1);
                 capabilities.addProperty("definitionProvider", true);
@@ -135,6 +154,7 @@ public class MockLspServer {
                 elsewhere.add("diagnostics", new JsonArray());
                 notify(out, "textDocument/publishDiagnostics", elsewhere);
                 if ("slow-noise".equals(mode) && "textDocument/definition".equals(method)) Thread.sleep(400);
+                if ("late-answer".equals(mode) && "textDocument/hover".equals(method)) Thread.sleep(900);   // 客户端早已超时放弃
                 send(out, answer(frame, method, mode, opened));   // answer 给的已经是完整的响应帧
             }
         }
@@ -152,12 +172,18 @@ public class MockLspServer {
             if (!opened.contains(document.getAsJsonObject().get("uri").getAsString()))
                 return fail(frame, -32002, "这份文档没有 didOpen 过就发来 " + method);
         }
+        // echo-uri：定义 / 引用 / hover 回的 uri 就是请求里这份文档的 uri（真实服务器都是这样回的）；实现回一个非文件的 jdt:// URI
+        boolean echo = "echo-uri".equals(mode) && params.has("textDocument") && params.get("textDocument").isJsonObject();
+        String own = echo ? params.getAsJsonObject("textDocument").get("uri").getAsString() : null;
         if ("textDocument/definition".equals(method)) {
             if ("null".equals(mode)) return response(frame, JsonNull.INSTANCE);
-            return response(frame, locations("file:///mock/definition-target.py"));
+            return response(frame, locations(own == null ? "file:///mock/definition-target.py" : own));
         }
-        if ("textDocument/implementation".equals(method)) return response(frame, locations("file:///mock/implementation-target.py"));
-        if ("textDocument/references".equals(method)) return response(frame, locations("file:///mock/reference-target.py"));
+        if ("textDocument/implementation".equals(method)) {
+            if (echo) return response(frame, locations("jdt://contents/某库.jar/com/x/Y.class"));   // Java 里类文件的位置就是这种 URI
+            return response(frame, locations("file:///mock/implementation-target.py"));
+        }
+        if ("textDocument/references".equals(method)) return response(frame, locations(own == null ? "file:///mock/reference-target.py" : own));
         if ("textDocument/hover".equals(method)) {
             if ("error-hover".equals(mode)) return fail(frame, -32603, "boom-内部错误");
             JsonObject contents = new JsonObject();
