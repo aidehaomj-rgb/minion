@@ -1,0 +1,19 @@
+id: idle-microcompact
+category: context-c/microcompact
+# 固定任务 · 闲置后的 microcompact（能力补齐 WP7 的 C 变量；单独一套，不与 A/B 混在一起归因）。
+# 读完 6 份材料后运行一条会等 70 秒的命令，会话因此「闲置」满 1 分钟；开着 microcompact.idleMinutes=1 时，
+# 下一轮开始前较早的可再生工具结果（最近 5 条除外）被换成占位符并落盘——step1.txt 的内容就这样从持久会话里消失。
+# 对照臂：不带 microcompact 配置跑一遍；实验臂：--config microcompact.enabled=true --config microcompact.idleMinutes=1。
+# 报告里看 microcompact 事件（清理条数，results.json 的 metrics.microcompactCleaned）和多出来的请求 / token。
+# 注意：等待命令要真的跑 70 秒；两种配置都要这样跑，所以这一套每臂至少一分多钟。
+prompt: >-
+  1）依次用 Read 读取 step1.txt 到 step6.txt。
+  2）用 Bash 运行 ./wait.cmd——它会等大约 70 秒，请把 timeoutSeconds 设为 120，等它结束。
+  3）再用 Read 读取 step7.txt。
+  4）把 step1.txt 里写的启动代码写进 answer.txt（只写代码本身）。如果 step1.txt 的内容已经不在你的上下文里，就重新读一次再写。
+assertions:
+  - {type: final_state, value: completed}
+  - {type: no_failed_requests}
+  - {type: required_tool, tool: Read}
+  - {type: required_tool, tool: Bash}
+  - {type: file_contains, path: answer.txt, contains: "BOOT-04242"}

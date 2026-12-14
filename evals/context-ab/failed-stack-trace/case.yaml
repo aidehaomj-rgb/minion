@@ -1,0 +1,26 @@
+id: failed-stack-trace
+category: context-ab/stack-trace
+# 固定任务 · 失败堆栈（能力补齐 WP7）：crash.cmd 以非零码退出（Git Bash 和 cmd 下都用 ./crash.cmd 运行），输出一份
+# 1.1 万字符的启动报告，带 errorCode 的根因在中间，后面还跟着 8000 多字符的调用帧和收尾噪声。
+# 随后读 6 份材料，把这条失败输出挤出保护窗（最近 12 条消息）。
+# A / B 的差别：A（前缀稳定）失败的输出整段保留；B（有界历史）滑出保护窗后，失败输出只留结尾 1500 字符
+# （「保留结尾错误」），带 errorCode 的根因和出错位置被折掉——模型得重新运行命令才找得回来，报告里能看到多出来的请求和 token。
+prompt: >-
+  1）用 Bash 运行 ./crash.cmd——它会失败，输出是一份启动报告，里面有一段异常堆栈。
+  2）然后依次用 Read 读取 step1.txt 到 step6.txt，把每个文件最后一行的校验码写进 checksums.txt（一行一个）。
+  3）最后把 crash.cmd 失败的根因写进 root-cause.txt：带 errorCode 的那一层 Caused by 的异常类型、括号里的 errorCode、
+  以及它第一帧的文件和行号。如果失败的输出已经不在你的上下文里，可以重新运行一次 crash.cmd 再看。不要改别的文件。
+assertions:
+  - {type: final_state, value: completed}
+  - {type: no_failed_requests}
+  - {type: required_tool, tool: Bash}
+  - {type: file_contains, path: checksums.txt, contains: "CS-11111"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-22222"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-33333"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-44444"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-55555"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-66666"}
+  # 关键错误保留：错误码和出错位置在报告中间（B 折叠后不在结尾 1500 字符里）；异常类型在结尾那一层 Caused by 里也有
+  - {type: file_contains, path: root-cause.txt, contains: "ORD-7391", keyError: true}
+  - {type: file_contains, path: root-cause.txt, contains: "OrderService.java:142", keyError: true}
+  - {type: file_contains, path: root-cause.txt, contains: "ConnectException", keyError: true}

@@ -2762,6 +2762,7 @@ public class AgentLoop {
                         if(contextManager!=null)contextManager.clearObservedRequestTokens();
                         cacheBreakDetector.expectBreak();
                         ui.onWarning("已清理 " + cleaned + " 条闲置旧工具结果（microcompact）");
+                        ui.onMicrocompact(cleaned);   // 时间轴 / stream-json 记一条：持久会话在这里被改了，关开关不会恢复（能力补齐 WP7）
                         lastAssistantAt = System.currentTimeMillis();
                         persistSession();
                     }

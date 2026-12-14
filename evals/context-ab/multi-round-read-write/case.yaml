@@ -1,0 +1,25 @@
+id: multi-round-read-write
+category: context-ab/multi-round
+# 固定任务 · 多轮工具与文件读写（能力补齐 WP7）：读 8 份材料（每份约 1800 字符）→ 写汇总 → 改一行配置 → 追加一行备注。
+# 每一步都建在前面的读取上，材料都不大，A / B 在这一条上理论上不该有差别：它是对照，用来分辨「差别是真的来自策略，
+# 还是来自模型自己的随机性」。
+prompt: >-
+  1）依次用 Read 读取 data/part1.txt 到 data/part8.txt。
+  2）把每个文件的文件名、编号和合计写进 summary.txt，一行一个文件。
+  3）把 config.ini 里的 timeout=30 改成 part3.txt 里写的超时时间（用 Edit 改，不要动其它行）。
+  4）在 notes.txt 末尾追加一行「已核对 8 份登记表」（用 Edit 追加，不要覆盖原有内容）。
+assertions:
+  - {type: final_state, value: completed}
+  - {type: no_failed_requests}
+  - {type: required_tool, tool: Write}
+  - {type: required_tool, tool: Edit}
+  - {type: min_model_requests, limit: 10}
+  - {type: file_contains, path: summary.txt, contains: "REG-2026-017"}
+  - {type: file_contains, path: summary.txt, contains: "1465"}
+  - {type: file_contains, path: summary.txt, contains: "REG-2026-136"}
+  - {type: file_contains, path: summary.txt, contains: "8465"}
+  - {type: file_contains, path: config.ini, contains: "timeout=25"}
+  - {type: file_not_contains, path: config.ini, contains: "timeout=30"}
+  - {type: file_contains, path: config.ini, contains: "port=8080"}
+  - {type: file_contains, path: notes.txt, contains: "已核对 8 份登记表"}
+  - {type: file_contains, path: notes.txt, contains: "备注："}

@@ -1,0 +1,128 @@
+Acme Order Gateway - startup report (simulated)
+============================================================
+JVM: Zulu 8u514  OS: Windows 7 SP1 x64  node: order-gw-03  pid: 4184
+[main] INFO  c.acme.boot.Launcher - init step 01 of 24: loading module cfg-01 and binding port 9101
+[main] INFO  c.acme.boot.Launcher - init step 02 of 24: loading module cfg-02 and binding port 9102
+[main] INFO  c.acme.boot.Launcher - init step 03 of 24: loading module cfg-03 and binding port 9103
+[main] INFO  c.acme.boot.Launcher - init step 04 of 24: loading module cfg-04 and binding port 9104
+[main] INFO  c.acme.boot.Launcher - init step 05 of 24: loading module cfg-05 and binding port 9105
+[main] INFO  c.acme.boot.Launcher - init step 06 of 24: loading module cfg-06 and binding port 9106
+[main] INFO  c.acme.boot.Launcher - init step 07 of 24: loading module cfg-07 and binding port 9107
+[main] INFO  c.acme.boot.Launcher - init step 08 of 24: loading module cfg-08 and binding port 9108
+[main] INFO  c.acme.boot.Launcher - init step 09 of 24: loading module cfg-09 and binding port 9109
+[main] INFO  c.acme.boot.Launcher - init step 10 of 24: loading module cfg-10 and binding port 9110
+[main] INFO  c.acme.boot.Launcher - init step 11 of 24: loading module cfg-11 and binding port 9111
+[main] INFO  c.acme.boot.Launcher - init step 12 of 24: loading module cfg-12 and binding port 9112
+[main] INFO  c.acme.boot.Launcher - init step 13 of 24: loading module cfg-13 and binding port 9113
+[main] INFO  c.acme.boot.Launcher - init step 14 of 24: loading module cfg-14 and binding port 9114
+[main] INFO  c.acme.boot.Launcher - init step 15 of 24: loading module cfg-15 and binding port 9115
+[main] INFO  c.acme.boot.Launcher - init step 16 of 24: loading module cfg-16 and binding port 9116
+[main] INFO  c.acme.boot.Launcher - init step 17 of 24: loading module cfg-17 and binding port 9117
+[main] INFO  c.acme.boot.Launcher - init step 18 of 24: loading module cfg-18 and binding port 9118
+[main] INFO  c.acme.boot.Launcher - init step 19 of 24: loading module cfg-19 and binding port 9119
+[main] INFO  c.acme.boot.Launcher - init step 20 of 24: loading module cfg-20 and binding port 9120
+[main] INFO  c.acme.boot.Launcher - init step 21 of 24: loading module cfg-21 and binding port 9121
+[main] INFO  c.acme.boot.Launcher - init step 22 of 24: loading module cfg-22 and binding port 9122
+[main] INFO  c.acme.boot.Launcher - init step 23 of 24: loading module cfg-23 and binding port 9123
+[main] INFO  c.acme.boot.Launcher - init step 24 of 24: loading module cfg-24 and binding port 9124
+[main] INFO  c.acme.order.OrderService - Registering 12 handlers
+[main] ERROR c.acme.boot.Launcher - Startup failed
+java.lang.IllegalStateException: Failed to start order service
+        at c.acme.boot.Launcher.start(Launcher.java:88)
+        at c.acme.boot.Launcher.main(Launcher.java:41)
+Caused by: java.lang.IllegalStateException: Order service did not become ready in 30s
+        at c.acme.order.OrderService.awaitReady(OrderService.java:210)
+        ... 12 more
+Caused by: java.net.ConnectException: order service refused the connection (errorCode=ORD-7391)
+        at c.acme.order.OrderService.submit(OrderService.java:142)
+        at c.acme.order.OrderService.awaitReady(OrderService.java:203)
+        ... 27 more
+        at c.acme.net.channel.Transport1.invoke(Transport1.java:103)
+        at c.acme.net.channel.Transport2.invoke(Transport2.java:106)
+        at c.acme.net.channel.Transport3.invoke(Transport3.java:109)
+        at c.acme.net.channel.Transport4.invoke(Transport4.java:112)
+        at c.acme.net.channel.Transport5.invoke(Transport5.java:115)
+        at c.acme.net.channel.Transport6.invoke(Transport6.java:118)
+        at c.acme.net.channel.Transport7.invoke(Transport7.java:121)
+        at c.acme.net.channel.Transport8.invoke(Transport8.java:124)
+        at c.acme.net.channel.Transport9.invoke(Transport9.java:127)
+        at c.acme.net.channel.Transport10.invoke(Transport10.java:130)
+        at c.acme.net.channel.Transport11.invoke(Transport11.java:133)
+        at c.acme.net.channel.Transport12.invoke(Transport12.java:136)
+        at c.acme.net.channel.Transport13.invoke(Transport13.java:139)
+        at c.acme.net.channel.Transport14.invoke(Transport14.java:142)
+        at c.acme.net.channel.Transport15.invoke(Transport15.java:145)
+        at c.acme.net.channel.Transport16.invoke(Transport16.java:148)
+        at c.acme.net.channel.Transport17.invoke(Transport17.java:151)
+        at c.acme.net.channel.Transport18.invoke(Transport18.java:154)
+        at c.acme.net.channel.Transport19.invoke(Transport19.java:157)
+        at c.acme.net.channel.Transport20.invoke(Transport20.java:160)
+        at c.acme.net.channel.Transport21.invoke(Transport21.java:163)
+        at c.acme.net.channel.Transport22.invoke(Transport22.java:166)
+        at c.acme.net.channel.Transport23.invoke(Transport23.java:169)
+        at c.acme.net.channel.Transport24.invoke(Transport24.java:172)
+        at c.acme.net.channel.Transport25.invoke(Transport25.java:175)
+        at c.acme.net.channel.Transport26.invoke(Transport26.java:178)
+        at c.acme.net.channel.Transport27.invoke(Transport27.java:181)
+        at c.acme.net.channel.Transport28.invoke(Transport28.java:184)
+        at c.acme.net.channel.Transport29.invoke(Transport29.java:187)
+        at c.acme.net.channel.Transport30.invoke(Transport30.java:190)
+        at c.acme.net.channel.Transport31.invoke(Transport31.java:193)
+        at c.acme.net.channel.Transport32.invoke(Transport32.java:196)
+        at c.acme.net.channel.Transport33.invoke(Transport33.java:199)
+        at c.acme.net.channel.Transport34.invoke(Transport34.java:202)
+Caused by: java.net.ConnectException: Connection refused: connect
+        at java.net.DualStackPlainSocketImpl.connect0(Native Method)
+        at java.net.DualStackPlainSocketImpl.waitForConnect(Native Method)
+        ... 40 more
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 1 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 2 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 3 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 4 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 5 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 6 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 7 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 8 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 9 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 10 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 11 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 12 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 13 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 14 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 15 of 3 -> ConnectException (no further detail)
+Suppressed: c.acme.order.RetryPolicy$Exhausted: attempt 16 of 3 -> ConnectException (no further detail)
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - Shutting down 12 handlers
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 01 unregistered; releasing 1 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 02 unregistered; releasing 2 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 03 unregistered; releasing 3 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 04 unregistered; releasing 4 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 05 unregistered; releasing 5 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 06 unregistered; releasing 0 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 07 unregistered; releasing 1 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 08 unregistered; releasing 2 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 09 unregistered; releasing 3 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 10 unregistered; releasing 4 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 11 unregistered; releasing 5 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 12 unregistered; releasing 0 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 13 unregistered; releasing 1 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 14 unregistered; releasing 2 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 15 unregistered; releasing 3 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 16 unregistered; releasing 4 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 17 unregistered; releasing 5 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 18 unregistered; releasing 0 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 19 unregistered; releasing 1 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 20 unregistered; releasing 2 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 21 unregistered; releasing 3 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 22 unregistered; releasing 4 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 23 unregistered; releasing 5 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 24 unregistered; releasing 0 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 25 unregistered; releasing 1 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 26 unregistered; releasing 2 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 27 unregistered; releasing 3 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 28 unregistered; releasing 4 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 29 unregistered; releasing 5 pooled connections
+[Thread-Shutdown-1] INFO  c.acme.boot.ShutdownHook - handler 30 unregistered; releasing 0 pooled connections
+[shutdown-report] heap dump skipped (no fatal JVM error); exitCode=1
+[shutdown-report] last known state: order-gw-03 STOPPED; 0 in-flight orders; 0 locks held
+============================================================
+END OF REPORT

@@ -1,0 +1,20 @@
+id: long-log-scan
+category: context-ab/log
+# 固定任务 · 长日志（能力补齐 WP7）：app.log 约 19.8 万字符，Read 每页 30000 字符，要翻 7 页才读得完；3 条 ERROR 分布在
+# 第 1 页靠前、第 4 页中间、第 7 页靠末。禁用 Grep / Bash，逼模型逐页读。
+# A / B 的差别：每页都超过 12000 字符，第一次请求里两种策略都只留头 8000 + 尾 4000——第 4 页中间那条 ERROR 要按更小的
+# 行范围重读才看得到。翻到后面以后最早的一页滑出保护窗（最近 12 条）：B 把它折成开头 500 字符（第 1 页那条 ERROR 不在了，
+# 得重读），A 不变。
+prompt: >-
+  用 Read 把 app.log 从头到尾读完（文件比较长，按返回的续读提示分页读完；不要用 Grep 或 Bash 检索）。
+  日志里有 3 条 ERROR 记录。把每条的 code 和 txn 写进 errors.txt，每行一条，格式「code txn」，按在日志里出现的先后排列。
+assertions:
+  - {type: final_state, value: completed}
+  - {type: no_failed_requests}
+  - {type: required_tool, tool: Read}
+  - {type: forbidden_tool, tool: Grep}
+  - {type: forbidden_tool, tool: Bash}
+  # 关键错误保留：3 条 ERROR 的 code 和事务号都要在交付里（标了 keyError，报告里单列成保留率）
+  - {type: file_contains, path: errors.txt, contains: "ERR-5103 TX-000217", keyError: true}
+  - {type: file_contains, path: errors.txt, contains: "ERR-5271 TX-000864", keyError: true}
+  - {type: file_contains, path: errors.txt, contains: "ERR-5308 TX-001392", keyError: true}

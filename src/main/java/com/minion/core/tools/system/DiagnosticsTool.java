@@ -104,9 +104,22 @@ public final class DiagnosticsTool implements Tool {
                 .append(" attach=").append(browser != null && browser.attach).append('\n');
         sb.append("读越界: ").append(config.readAllowOutside()).append(" | 跳过高危确认: ")
                 .append(config.confirmSkip()).append('\n');
+        // 能力补齐 WP7：上下文策略按配置实际生效的样子报出来（不是配置里写着的样子）。结论与界面 /doctor、/config
+        // 出自同一处（ContextStrategy）；这里只报不改
+        sb.append(contextStrategyLines(config));
         sb.append("日志: ").append(DiagnosticLog.file() == null ? "未初始化" : DiagnosticLog.file()).append('\n');
         sb.append("模型连通性: 请发送一条测试消息；API错误会进入诊断日志（密钥已脱敏）\n");
         return SecretRedactor.redact(sb.toString()).trim();
+    }
+
+    /** 命令行 doctor 里上下文策略的几行（能力补齐 WP7）：说明 + 假开启告警 + microcompact 提示。
+     *  前缀稳定（出厂开）压着工具结果预算，两个都开着是假开启，要明说。单独成方法：核对这几行不必真的去探测环境 */
+    static String contextStrategyLines(Config config) {
+        com.minion.core.config.ContextStrategy.Effective strategy = com.minion.core.config.ContextStrategy.of(config);
+        StringBuilder sb = new StringBuilder("上下文策略: ").append(strategy.describe()).append('\n');
+        if (strategy.warning() != null) sb.append(strategy.warning()).append('\n');
+        if (strategy.microcompactNote() != null) sb.append(strategy.microcompactNote()).append('\n');
+        return sb.toString();
     }
 
     private String resolvedBrowser() {

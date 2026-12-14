@@ -1,7 +1,9 @@
 package com.minion.core.cli;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.minion.core.agent.AgentLoop;
 import com.minion.core.config.Config;
 import com.minion.core.llm.SideQuery;
@@ -23,9 +25,12 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.Assert.*;
 
@@ -40,6 +45,8 @@ import static org.junit.Assert.*;
  */
 public class RuntimeSurfaceParityTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
+
+    private int workspaces;
 
     private static final String REGULAR = "常规技能说明，始终在清单里", DOCS = "只在改文档时才该出现的技能说明",
             NESTED = "嵌在子目录里的技能说明";
@@ -101,6 +108,40 @@ public class RuntimeSurfaceParityTest {
         return new HeadlessRunner(MinionCli.parse(argv), home,
                 new StreamJsonProtocol(new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), true)).run();
     }
+
+    /** 与 run() 相同，但把 stream-json 的输出留下来（init 事件、request 事件都在这里） */
+    private static List<JsonObject> runCapturing(String[] argv, Path home) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int exit = new HeadlessRunner(MinionCli.parse(argv), home,
+                new StreamJsonProtocol(new PrintStream(out, true, "UTF-8"), true)).run();
+        String output = out.toString("UTF-8");
+        assertEquals("回合应以 0 退出；输出：\n" + output, 0, exit);
+        List<JsonObject> events = new ArrayList<JsonObject>();
+        for (String line : out.toString("UTF-8").split("\\r?\\n"))
+            if (!line.trim().isEmpty()) events.add(JsonParser.parseString(line).getAsJsonObject());
+        return events;
+    }
+
+    private static String text(JsonObject message) {
+        return message != null && message.has("content") && message.get("content").isJsonPrimitive()
+                ? message.get("content").getAsString() : "";
+    }
+
+    /** 七个各不相同的大文件（每个 3000 多字符）：Read 的 CC 语义会把同一文件的重复读取换成存根，所以每个读一次 */
+    private Path bigFilesWorkspace(String[] reads) throws IOException {
+        Path work = tmp.newFolder("ws-big-" + (workspaces++)).toPath();
+        for (int f = 0; f < reads.length; f++) {
+            StringBuilder big = new StringBuilder("文件 " + f + "\n");
+            for (int i = 0; i < 40; i++)
+                big.append(f).append(" 第 ").append(i).append(" 行：").append("内容内容内容内容内容内容内容内容内容内容内容内容内容").append('\n');
+            big.append("END-OF-BIG-FILE\n");
+            write(work.resolve(reads[f]), big.toString());
+        }
+        write(work.resolve("project.md"), "# 项目\n");
+        return work;
+    }
+
+    private static final String[] SEVEN_READS = {"big0.txt", "big1.txt", "big2.txt", "big3.txt", "big4.txt", "big5.txt", "big6.txt"};
 
     /** home 当 jar 目录：配置 + 指向假模型的 model.json */
     private Path home(String modelUrl) throws IOException {
@@ -188,18 +229,105 @@ public class RuntimeSurfaceParityTest {
             Path home = home(server.url("/chat/completions").toString());
             System.setProperty("user.dir", work.toString());
             // context.preservePrefixCache 出厂为 true，开着时工具结果预算不生效（两者的目的相反，见 config.properties 的说明），
-            // 所以这里显式关掉它——这也是 WP7 要让 doctor 说清楚的那个「假开启」
-            assertEquals(0, run(new String[]{"-p", "读七次", "--output-format", "json", "--permission-mode", "bypassPermissions",
+            // 所以这里显式关掉它——这也是 WP7 让 doctor、/config 和 init 事件说清楚的那个「假开启」
+            List<JsonObject> events = runCapturing(new String[]{"-p", "读七次", "--output-format", "json", "--permission-mode", "bypassPermissions",
                     "--config", "context.preservePrefixCache=false",
-                    "--config", "toolResults.budget.enabled=true", "--config", "toolResults.budget.chars=700"}, home));
+                    "--config", "toolResults.budget.enabled=true", "--config", "toolResults.budget.chars=700"}, home);
             assertEquals(8, bodies.size());
             assertFalse("保护窗（最近 12 条）内的结果不折叠", bodies.get(6).contains("旧工具结果超预算已折叠"));
             assertTrue("第 8 次请求：最早的工具结果应按预算折叠" + snippets(bodies.get(7), "超预算已折叠"),
                     bodies.get(7).contains("旧工具结果超预算已折叠"));
+            // 能力补齐 WP7：init 事件报的是这个会话实际装上的策略——B，预算生效
+            JsonObject strategy = events.get(0).getAsJsonObject("context_strategy");
+            assertEquals(com.minion.core.config.ContextStrategy.BOUNDED, strategy.get("name").getAsString());
+            assertTrue(strategy.get("budget_effective").getAsBoolean());
+            assertFalse(strategy.get("preserve_prefix_cache").getAsBoolean());
+            assertEquals(700, strategy.get("budget_chars").getAsInt());
         } finally {
             System.setProperty("user.dir", previousDir);
             server.shutdown();
         }
+    }
+
+    /**
+     * 能力补齐 WP7 的 A 臂（前缀稳定）走真实入口。配置里把预算也打开了——这正是「假开启」：init 事件如实报
+     * budget_effective=false，哪个请求里都没有折叠；已经发出去的工具结果，下一个请求里一字不差（前缀缓存靠这个复用）。
+     * SDK 双向模式与 -p 同在 HeadlessRunner 里装配，init 事件在分流之前发出，见 theSdkDuplexModeReportsTheSameAppliedStrategy
+     */
+    @Test public void thePrefixStableArmReportsTheBudgetAsIneffectiveAndNeverFolds() throws Exception {
+        List<String> bodies = new ArrayList<String>();
+        MockWebServer server = scriptedModel(bodies, SEVEN_READS);
+        String previousDir = System.getProperty("user.dir");
+        try {
+            Path work = bigFilesWorkspace(SEVEN_READS);
+            Path home = home(server.url("/chat/completions").toString());
+            System.setProperty("user.dir", work.toString());
+            List<JsonObject> events = runCapturing(new String[]{"-p", "读七次", "--output-format", "json", "--permission-mode", "bypassPermissions",
+                    "--config", "context.preservePrefixCache=true",
+                    "--config", "toolResults.budget.enabled=true", "--config", "toolResults.budget.chars=700"}, home);
+            JsonObject init = events.get(0);
+            assertEquals("system", init.get("type").getAsString());
+            JsonObject strategy = init.getAsJsonObject("context_strategy");
+            assertEquals(com.minion.core.config.ContextStrategy.PREFIX_STABLE, strategy.get("name").getAsString());
+            assertTrue("配置里写着开着", strategy.get("budget_enabled").getAsBoolean());
+            assertFalse("实际不生效", strategy.get("budget_effective").getAsBoolean());
+            assertTrue(strategy.get("preserve_prefix_cache").getAsBoolean());
+            assertFalse("microcompact 出厂关", strategy.get("microcompact").getAsBoolean());
+            assertEquals(8, bodies.size());
+            for (String body : bodies) assertFalse("A 臂不折叠", body.contains("超预算已折叠"));
+            // 已经发出去的工具结果逐字节不变：第 7 个请求里的每条 tool 消息，在第 8 个请求里原样还在。
+            // 唯一的例外是请求里最后那一条：它带着尾部动态控制块（<minion_context>，任务边界与最新要求），下一个请求里
+            // 控制块挪到新的最后一条上，它回到自己的正文——前缀缓存在这里只损失这一条
+            JsonObject seventh = new JsonParser().parseString(bodies.get(6)).getAsJsonObject(),
+                    eighth = new JsonParser().parseString(bodies.get(7)).getAsJsonObject();
+            Map<String, JsonElement> earlier = new HashMap<String, JsonElement>();
+            int carriers = 0;
+            for (JsonElement element : seventh.getAsJsonArray("messages")) {
+                JsonObject message = element.getAsJsonObject();
+                if (!"tool".equals(text(message, "role"))) continue;
+                if (text(message).contains("<minion_context>")) { carriers++; continue; }
+                earlier.put(text(message, "tool_call_id"), message);
+            }
+            assertEquals("第 7 个请求发出时第七次读取还没回来：六条结果，其中最后一条带着控制块", 1, carriers);
+            assertEquals(5, earlier.size());
+            for (Map.Entry<String, JsonElement> sent : earlier.entrySet()) {
+                JsonElement again = null;
+                for (JsonElement element : eighth.getAsJsonArray("messages")) {
+                    JsonObject message = element.getAsJsonObject();
+                    if ("tool".equals(text(message, "role")) && sent.getKey().equals(text(message, "tool_call_id"))) again = message;
+                }
+                String before = String.valueOf(sent.getValue()), after = String.valueOf(again);
+                if (!before.equals(after)) {
+                    int at = 0;
+                    while (at < before.length() && at < after.length() && before.charAt(at) == after.charAt(at)) at++;
+                    fail("工具结果 " + sent.getKey() + " 在下一个请求里变了，第 " + at + " 个字符起不同。之前："
+                            + before.substring(Math.max(0, at - 120), Math.min(before.length(), at + 200)) + " 之后："
+                            + after.substring(Math.max(0, at - 120), Math.min(after.length(), at + 200)));
+                }
+            }
+        } finally {
+            System.setProperty("user.dir", previousDir);
+            server.shutdown();
+        }
+    }
+
+    private static String text(JsonObject message, String key) {
+        return message != null && message.has(key) && message.get(key).isJsonPrimitive() ? message.get(key).getAsString() : "";
+    }
+
+    /** SDK 双向模式不是另一条装配路径：init 事件只发一处，带着 applyContext / apply 用过的那一份设置，且在 SDK 分流之前 */
+    @Test public void theSdkDuplexModeReportsTheSameAppliedStrategy() throws Exception {
+        String source = new String(Files.readAllBytes(Paths.get(
+                "src/main/java/com/minion/core/cli/HeadlessRunner.java")), StandardCharsets.UTF_8);
+        int applied = source.indexOf("runtime.applyContext(context);");
+        int settings = source.indexOf("runtime.apply(loop);");
+        int init = source.indexOf("protocol.systemInit(session.id, model, registry.schemas().size(), args.permissionMode,");
+        assertTrue(applied > 0 && settings > 0 && init > 0);
+        assertTrue("上下文管理器与会的设置都写完之后才发 init", applied < init && settings < init);
+        assertTrue(source.substring(init, Math.min(source.length(), init + 500))
+                .contains("ContextStrategy.of(runtime.preservePrefixCache, runtime.toolResultsBudgetEnabled,"));
+        assertEquals("init 事件只发一处（-p 与 SDK 双向共用）", -1, source.indexOf("protocol.systemInit(", init + 10));
+        assertTrue("init 在 SDK 双向分流之前发出", source.indexOf("if (sdkDuplex) {", init) > init);
     }
 
     /** --bare 零扩展：不装技能、不做条件激活、不加载项目指令 */

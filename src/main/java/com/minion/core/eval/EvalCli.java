@@ -10,6 +10,7 @@ import com.minion.core.agent.ModelProbe;
 import com.minion.core.cli.HeadlessRunner;
 import com.minion.core.config.Config;
 import com.minion.core.config.ConfigOverrides;
+import com.minion.core.config.ContextStrategy;
 import com.minion.core.config.HeadlessModelConfig;
 import com.minion.core.config.ModelConfig;
 import com.minion.core.llm.ModelCapabilityProfile;
@@ -38,11 +39,18 @@ import java.util.stream.Stream;
  * 每条记录请求数、finish_reason、token、耗时、工具批的执行方式、子 Agent 并行峰值、压缩次数
  * （来自无界面模式的请求级观测），再按可机器判定的断言给结论；{@code --baseline} 拿上一次的 results.json
  * 算成功率 / 耗时 / token 的差值，列出回归与修复（2026-12-06，Win7 内网适配 T3 / T6）。
+ *
+ * <p>上下文策略 A/B 对比（能力补齐 WP7）：{@code --suite context-ab --run --out 目录} 分别按两种配置各跑一遍，再
+ * {@code --trace-a 目录A/traces --trace-b 目录B/traces} 出对比报告。每一臂的策略名取自子进程 init 事件报的<b>实际</b>值
+ * （不是命令行里写的），报告把压缩收益、缓存损失、任务质量（通过率、关键错误保留率）分开列。microcompact 单独一套
+ * {@code context-c}，不与 B 混在一起归因。
  */
 public final class EvalCli {
 
-    /** 随包的套件（jar 内 evals/&lt;名字&gt;）：--suite 直接写名字即可，内网机上不必另找用例目录 */
-    static final String[] BUNDLED_SUITES = {"intranet-smoke", "offline-bench"};
+    /** 随包的套件（jar 内 evals/&lt;名字&gt;）：--suite 直接写名字即可，内网机上不必另找用例目录。
+     *  context-ab / context-c 是上下文策略对比的固定任务（能力补齐 WP7）：前者 A、B 两种配置各跑一遍再对比，
+     *  后者只给 microcompact（C）单独用 */
+    static final String[] BUNDLED_SUITES = {"intranet-smoke", "offline-bench", "context-ab", "context-c"};
 
     private EvalCli() { }
 
@@ -86,17 +94,23 @@ public final class EvalCli {
             EvalCase evalCase = EvalCase.load(file);
             Path traceA = findTrace(options.traceA, evalCase.id, cases.size());
             Path traceB = options.traceB == null ? null : findTrace(options.traceB, evalCase.id, cases.size());
-            Path runFixture=runOutput!=null&&runOutput.fixtures.containsKey(evalCase.id)
-                    ?runOutput.fixtures.get(evalCase.id):evalCase.fixtureRoot();
-            EvalEngine.Result a = EvalEngine.evaluate(evalCase, EvalTrace.load(traceA),runFixture);
-            EvalEngine.Result b = traceB == null ? null
-                    : EvalEngine.evaluate(evalCase, EvalTrace.load(traceB),evalCase.fixtureRoot());
-            rows.add(new Row(evalCase, a, b, traceA, traceB, baseline.get(evalCase.id)));
+            // 两臂的文件断言都对着它们自己那次运行改过的 fixture 判（轨迹目录旁边的 fixtures/<id>，--run 都会留）；
+            // 没有这个目录（拿录好的轨迹对比）才退回套件里没动过的素材
+            Path runFixture = runOutput != null && runOutput.fixtures.containsKey(evalCase.id)
+                    ? runOutput.fixtures.get(evalCase.id) : runFixtureOf(options.traceA, evalCase);
+            EvalTrace loadedA=EvalTrace.load(traceA),loadedB=traceB==null?null:EvalTrace.load(traceB);
+            EvalEngine.Result a = EvalEngine.evaluate(evalCase, loadedA, runFixture);
+            // B 臂同理
+            EvalEngine.Result b = loadedB == null ? null
+                    : EvalEngine.evaluate(evalCase, loadedB, runFixtureOf(options.traceB, evalCase));
+            rows.add(new Row(evalCase, a, b, traceA, traceB, baseline.get(evalCase.id), loadedA.contextStrategy(),
+                    loadedB == null ? "" : loadedB.contextStrategy()));
         }
         String model = options.run ? describeModel(jarDir, options) : "未运行（只评估轨迹）";
         Files.createDirectories(options.out);
         Files.write(options.out.resolve("summary.md"),
-                summary(rows, options, model, probe).getBytes(StandardCharsets.UTF_8));
+                summary(rows, options, model, probe, options.run ? strategyChecks(rows, jarDir, options) : null)
+                        .getBytes(StandardCharsets.UTF_8));
         Files.write(options.out.resolve("results.json"),
                 json(rows, options, model, probe).getBytes(StandardCharsets.UTF_8));
         options.console.println("Eval report: " + options.out.resolve("summary.md"));
@@ -200,6 +214,60 @@ public final class EvalCli {
         Path single = root.resolve("trace.jsonl");
         if (caseCount == 1 && Files.isRegularFile(single)) return single;
         throw new IOException("找不到轨迹: " + named);
+    }
+
+    /** 一次运行留下的 fixture 拷贝（轨迹目录旁边的 fixtures/&lt;id&gt;；--run 的输出目录就是这个布局）；没有就退回套件里没动过的素材 */
+    static Path runFixtureOf(Path traceRoot, EvalCase evalCase) {
+        Path root = traceRoot;
+        if (Files.isRegularFile(root)) root = root.getParent();
+        Path run = root == null ? null
+                : root.toAbsolutePath().normalize().resolve("..").resolve("fixtures").resolve(evalCase.id).normalize();
+        return run != null && Files.isDirectory(run) ? run : evalCase.fixtureRoot();
+    }
+
+    /**
+     * --run 时对每一臂做两项核对（能力补齐 WP7），结果写进报告（见 {@link #strategyCheck}）。返回 null = 没法核对
+     */
+    static List<String> strategyChecks(List<Row> rows, Path jarDir, Options options) {
+        List<String> out = new ArrayList<String>();
+        for (Row row : rows) {
+            Config config;
+            try {
+                config = Config.load(jarDir);
+                List<String> overrides = new ArrayList<String>(options.configOverrides);
+                overrides.addAll(ConfigOverrides.of(row.evalCase.config));
+                ConfigOverrides.apply(config, overrides);
+            } catch (Exception unresolved) {
+                return null;
+            }
+            String note = strategyCheck(row.evalCase.id, row.strategyA, config);
+            if (note != null) out.add(note);
+        }
+        return out;
+    }
+
+    /**
+     * 对一个用例的核对：reported 是子进程 init 事件报的策略名（旧版本的子进程没报，是空串），config 是
+     * 「命令行配置 + 用例配置」叠加之后的。没问题返回 null。
+     * <ul>
+     *   <li>子进程没报策略：这一臂按什么策略跑的无从核对；</li>
+     *   <li>子进程报的与命令行配置算出来的不一致：两边的配置不是一份；</li>
+     *   <li>这一臂的配置本身是假开启：toolResults.budget.enabled=true 而 context.preservePrefixCache 没设成 false
+     *       （键名写错、或者忘了写，--config 不认识写错的键也不报错），预算不生效，实际跑的是 A。想跑 B 的人在这一步被点醒。</li>
+     * </ul>
+     */
+    static String strategyCheck(String caseId, String reported, Config config) {
+        ContextStrategy.Effective expected = ContextStrategy.of(config);
+        if (reported.isEmpty())
+            return caseId + "：子进程的 init 事件没有报上下文策略（旧版本的子进程），这一臂按什么策略跑的无从核对";
+        if (!expected.name().equals(reported))
+            return caseId + "：子进程实际装的是「" + reported + "」，按命令行配置算应该是「" + expected.name()
+                    + "」——两边的配置不是一份，这一臂不能当作「" + expected.name() + "」来读";
+        if (expected.budgetMasked)
+            return caseId + "：这一臂的配置是假开启——toolResults.budget.enabled=true，但 context.preservePrefixCache "
+                    + "没有设成 false（没写，或者键名写错了；--config 不认识写错的键，也不报错），工具结果预算不生效，实际跑的是「"
+                    + ContextStrategy.PREFIX_STABLE + "」。要跑策略 B 请加 --config context.preservePrefixCache=false";
+        return null;
     }
 
     // ---------- 模型与能力档案 ----------
@@ -396,7 +464,7 @@ public final class EvalCli {
         return options.suiteLabel != null ? options.suiteLabel : options.suiteName.toString();
     }
 
-    private static String usage() {
+    static String usage() {
         return "用法: minion eval --suite <case目录或包内套件名> [--trace-a <轨迹目录或文件>] "
                 + "[--trace-b <轨迹目录或文件>] [--out <输出目录>] [--run] [--probe] "
                 + "[--config key=value] [--baseline <上一次的 results.json>] [--timeout-minutes N] [--repeat N]\n"
@@ -412,6 +480,14 @@ public final class EvalCli {
                 + "              用过 requiredTools、技能被加载），报告同格式，另给技能命中率\n"
                 + "记忆候选影子评估（能力补齐 WP5）：minion eval memory-shadow [--project <项目目录>]——\n"
                 + "              不带参数离线跑内置的 8 类标注用例（不调模型）；--project 把一个项目里真实候选的影子结论和人工决定对照\n"
+                + "上下文策略 A/B 对比（能力补齐 WP7）：同一套固定任务按两种配置各跑一遍，再拿两份轨迹出对比报告。A = 前缀稳定（出厂默认），\n"
+                + "              B = context.preservePrefixCache=false 且 toolResults.budget.enabled=true；报告里每臂的策略名取自子进程报的实际值：\n"
+                + "              minion eval --suite context-ab --run --out ctx-A\n"
+                + "              minion eval --suite context-ab --run --out ctx-B --config context.preservePrefixCache=false --config toolResults.budget.enabled=true\n"
+                + "              minion eval --suite context-ab --trace-a ctx-A/traces --trace-b ctx-B/traces --out ctx-AB\n"
+                + "              microcompact 是单独的 C 变量，用自己的套件，不混进 A/B：\n"
+                + "              minion eval --suite context-c --run --out ctx-C --config microcompact.enabled=true --config microcompact.idleMinutes=1\n"
+                + "              （它会改评测工作目录里的持久会话；拿真实会话做实验前先备份会话目录）\n"
                 + "  包内置套件: " + String.join(", ", BUNDLED_SUITES) + "（内网冒烟: --suite intranet-smoke --run --probe）";
     }
 
@@ -421,7 +497,7 @@ public final class EvalCli {
         return baseline != null && baseline.has("passed") && baseline.get("passed").getAsBoolean();
     }
 
-    private static String summary(List<Row> rows, Options options, String model, JsonObject probe) {
+    private static String summary(List<Row> rows, Options options, String model, JsonObject probe, List<String> strategyNotes) {
         StringBuilder out = new StringBuilder("# Minion Eval 报告\n\n");
         int passed = 0, basePassed = 0, based = 0;
         long duration = 0, baseDuration = 0, tokens = 0, baseTokens = 0;
@@ -449,6 +525,11 @@ public final class EvalCli {
         }
         out.append("- 套件：`").append(suiteLabel(options)).append("`\n");
         out.append("- 模型：").append(model).append("\n");
+        // 能力补齐 WP7：每一臂实际装上的上下文策略（子进程 init 事件报的，不是命令行里写的），以及与命令行配置的核对结果
+        String armA = arms(rows, false), armB = arms(rows, true);
+        if (!armA.isEmpty()) out.append("- 上下文策略（子进程 init 事件报的实际值）：本臂 ").append(armA)
+                .append(armB.isEmpty() ? "" : "；B 臂 " + armB).append("\n");
+        if (strategyNotes != null) for (String note : strategyNotes) out.append("- [警告] ").append(note).append("\n");
         out.append("- 用例 ").append(rows.size()).append("，通过 ").append(passed).append("，成功率 ")
                 .append(rows.isEmpty() ? "-" : Math.round(100.0 * passed / rows.size()) + "%").append("\n");
         if (options.baseline != null) {
@@ -503,6 +584,7 @@ public final class EvalCli {
                         .append(" | ").append(m.totalTokens() - row.baseline.get("tokens").getAsLong()).append(" |\n");
             else out.append(" | - | - |\n");
         }
+        out.append(strategyComparison(rows));
         out.append("\n## Checks\n");
         for (Row row : rows) {
             out.append("\n### ").append(row.evalCase.id).append("\n");
@@ -534,8 +616,113 @@ public final class EvalCli {
         return n;
     }
 
+    /** 一臂里各用例实际装上的上下文策略名 → “名字（例数）”；轨迹都没报时为空串 */
+    static String arms(List<Row> rows, boolean armB) {
+        Map<String, Integer> counts = new LinkedHashMap<String, Integer>();
+        for (Row row : rows) {
+            String name = armB ? row.strategyB : row.strategyA;
+            if (name.isEmpty()) continue;
+            Integer seen = counts.get(name);
+            counts.put(name, seen == null ? 1 : seen + 1);
+        }
+        StringBuilder out = new StringBuilder();
+        for (Map.Entry<String, Integer> count : counts.entrySet()) {
+            if (out.length() > 0) out.append("、");
+            out.append(count.getKey()).append("（").append(count.getValue()).append(" 例）");
+        }
+        return out.toString();
+    }
+
+    /** 没有 B 臂（只跑了一臂 / 只评估一份轨迹）时为空串 */
+    static String strategyComparison(List<Row> rows) {
+        boolean compared = false;
+        for (Row row : rows) if (row.b != null) compared = true;
+        if (!compared) return "";
+        StringBuilder out = new StringBuilder("\n## 上下文策略对比（A/B）\n\n");
+        out.append("策略名取自各用例子进程 init 事件报的实际值：A 臂 `").append(arms(rows, false)).append("`，B 臂 `")
+                .append(arms(rows, true)).append("`。每格是 A / B。\n\n");
+        out.append("| Case | 压缩 A/B | 峰值输入token A/B | 输入token A/B | 缓存命中token A/B | 缓存命中率 A/B | 首字(ms) A/B "
+                + "| 模型耗时(s) A/B | 总耗时(s) A/B | 通过 A/B | 关键错误保留 A:B |\n");
+        out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        long compactionsA = 0, compactionsB = 0, peakA = 0, peakB = 0, inputA = 0, inputB = 0;
+        long hitA = 0, hitB = 0, missA = 0, missB = 0;
+        int reportedA = 0, reportedB = 0, passedA = 0, passedB = 0, keptA = 0, keptB = 0, keyTotalA = 0, keyTotalB = 0, cases = 0;
+        int trimmedA = 0, trimmedB = 0;
+        List<String> regressions = new ArrayList<String>(), fixes = new ArrayList<String>();
+        for (Row row : rows) {
+            if (row.b == null) continue;
+            EvalEngine.Result a = row.a, b = row.b;
+            EvalTrace.Metrics ma = a.metrics, mb = b.metrics;
+            cases++;
+            compactionsA += ma.compactions; compactionsB += mb.compactions;
+            peakA += ma.peakInputTokens; peakB += mb.peakInputTokens;
+            inputA += ma.inputTokens; inputB += mb.inputTokens;
+            hitA += ma.cacheHitTokens; hitB += mb.cacheHitTokens;
+            missA += ma.cacheMissTokens; missB += mb.cacheMissTokens;
+            reportedA += ma.cacheReportedRequests; reportedB += mb.cacheReportedRequests;
+            trimmedA += ma.microcompactCleaned; trimmedB += mb.microcompactCleaned;
+            if (a.passed()) passedA++;
+            if (b.passed()) passedB++;
+            keptA += a.keyErrorsKept(); keptB += b.keyErrorsKept();
+            keyTotalA += a.keyErrorsTotal(); keyTotalB += b.keyErrorsTotal();
+            if (a.passed() && !b.passed()) regressions.add(row.evalCase.id);
+            if (!a.passed() && b.passed()) fixes.add(row.evalCase.id);
+            out.append("| ").append(row.evalCase.id)
+                    .append(" | ").append(ma.compactions).append('/').append(mb.compactions)
+                    .append(" | ").append(ma.peakInputTokens).append('/').append(mb.peakInputTokens)
+                    .append(" | ").append(ma.inputTokens).append('/').append(mb.inputTokens)
+                    .append(" | ").append(cacheTokens(ma)).append('/').append(cacheTokens(mb))
+                    .append(" | ").append(cacheRatio(ma)).append('/').append(cacheRatio(mb))
+                    .append(" | ").append(ma.firstDeltaMs < 0 ? "-" : ma.firstDeltaMs).append('/')
+                    .append(mb.firstDeltaMs < 0 ? "-" : mb.firstDeltaMs)
+                    .append(" | ").append(seconds(ma.modelMillis)).append('/').append(seconds(mb.modelMillis))
+                    .append(" | ").append(a.durationMillis / 1000.0).append('/').append(b.durationMillis / 1000.0)
+                    .append(" | ").append(a.passed() ? "PASS" : "FAIL").append('/').append(b.passed() ? "PASS" : "FAIL")
+                    .append(" | ").append(a.keyErrorsKept()).append('/').append(a.keyErrorsTotal())
+                    .append(" : ").append(b.keyErrorsKept()).append('/').append(b.keyErrorsTotal()).append(" |\n");
+        }
+        out.append("\n三组分开看，不合成一个“谁更好”：\n\n");
+        out.append("- 压缩收益：压缩 A ").append(compactionsA).append(" 次 / B ").append(compactionsB).append(" 次（B−A ")
+                .append(compactionsB - compactionsA).append("）；峰值输入 token 合计 A ").append(peakA).append(" / B ").append(peakB)
+                .append("；输入 token 合计 A ").append(inputA).append(" / B ").append(inputB).append("（B−A ").append(inputB - inputA)
+                .append("）\n");
+        out.append("- 缓存损失：");
+        if (reportedA == 0 && reportedB == 0)
+            out.append("接口没有报缓存字段（prompt_cache_hit_tokens / cached_tokens），缓存无法比较——前缀稳定的收益在这里看不出来\n");
+        else out.append("缓存命中 token A ").append(hitA).append(" / B ").append(hitB).append("（B−A ").append(hitB - hitA)
+                .append("），命中率 A ").append(percent(hitA, missA)).append(" / B ").append(percent(hitB, missB))
+                .append("（只算报了缓存字段的请求：A ").append(reportedA).append(" 次 / B ").append(reportedB).append(" 次）\n");
+        out.append("- 任务质量：通过 A ").append(passedA).append('/').append(cases).append(" / B ").append(passedB).append('/')
+                .append(cases).append("；关键错误保留 A ").append(keptA).append('/').append(keyTotalA).append(" / B ").append(keptB)
+                .append('/').append(keyTotalB).append("；A 过 B 不过：").append(regressions.isEmpty() ? "无" : String.join("、", regressions))
+                .append("；A 不过 B 过：").append(fixes.isEmpty() ? "无" : String.join("、", fixes)).append("\n");
+        if (trimmedA > 0 || trimmedB > 0)
+            out.append("- [提示] microcompact 在这一组里清理过旧工具结果（A ").append(trimmedA).append(" 条 / B ").append(trimmedB)
+                    .append(" 条）：它改的是持久会话，关掉开关不会恢复；microcompact 是单独的 C 变量，不该混进 A/B 对比里归因\n");
+        out.append("- 读法：真实模型每次回答都有随机性，单次差异不能当成策略差异，每种配置用 `--repeat` 重复运行后再下结论；")
+                .append("token 与缓存是机械量度，取舍的依据是任务质量（通过率、关键错误保留）。\n");
+        return out.toString();
+    }
+
+    private static String cacheTokens(EvalTrace.Metrics m) {
+        return m.cacheReportedRequests == 0 ? "未报" : String.valueOf(m.cacheHitTokens);
+    }
+
+    private static String cacheRatio(EvalTrace.Metrics m) {
+        return m.cacheReportedRequests == 0 ? "-" : percent(m.cacheHitTokens, m.cacheMissTokens);
+    }
+
+    /** 命中率 = 命中 /（命中 + 未命中）；接口只报了命中数时按 100% 算不了，写“?” */
+    private static String percent(long hit, long miss) {
+        return hit + miss == 0 ? "?" : Math.round(1000.0 * hit / (hit + miss)) / 10.0 + "%";
+    }
+
     private static String seconds(long millis, int count) {
         return count == 0 ? "-" : String.valueOf(Math.round(millis / 1000.0 / count * 10) / 10.0);
+    }
+
+    private static String seconds(long millis) {
+        return String.valueOf(Math.round(millis / 100.0) / 10.0);
     }
 
     private static void appendChecks(StringBuilder out, String label, EvalEngine.Result result) {
@@ -558,12 +745,24 @@ public final class EvalCli {
         root.addProperty("passed", passed);
         root.addProperty("successRate", rows.isEmpty() ? 0.0 : Math.round(10000.0 * passed / rows.size()) / 10000.0);
         root.addProperty("baseline", options.baseline == null ? null : options.baseline.toString());
+        // 能力补齐 WP7：每一臂实际装上的上下文策略（子进程 init 事件报的；旧轨迹为空串）
+        root.addProperty("contextStrategy", arms(rows, false));
+        root.addProperty("contextStrategyB", arms(rows, true));
         JsonArray cases = new JsonArray();
         for (Row row : rows) {
             EvalEngine.Result current = row.b == null ? row.a : row.b;
             JsonObject item = new JsonObject();
             item.addProperty("id", row.evalCase.id);
             item.addProperty("category", row.evalCase.category);
+            item.addProperty("contextStrategy", row.strategyA);
+            if (row.b != null) item.addProperty("contextStrategyB", row.strategyB);
+            // 关键错误保留：标了 keyError 的断言过了几条 / 共几条（B 臂另记一份）
+            item.addProperty("keyErrorsKept", row.a.keyErrorsKept());
+            item.addProperty("keyErrorsTotal", row.a.keyErrorsTotal());
+            if (row.b != null) {
+                item.addProperty("keyErrorsKeptB", row.b.keyErrorsKept());
+                item.addProperty("keyErrorsTotalB", row.b.keyErrorsTotal());
+            }
             item.addProperty("aPassed", row.a.passed());
             if (row.b == null) {
                 item.add("bPassed", null);
@@ -639,6 +838,13 @@ public final class EvalCli {
         o.addProperty("retries", m.retries);
         o.addProperty("lastRetry", m.lastRetry);
         o.addProperty("compactions", m.compactions);
+        // 能力补齐 WP7：上下文策略对比要看的几样
+        o.addProperty("peakInputTokens", m.peakInputTokens);
+        o.addProperty("modelMillis", m.modelMillis);
+        o.addProperty("cacheHitTokens", m.cacheHitTokens);
+        o.addProperty("cacheMissTokens", m.cacheMissTokens);
+        o.addProperty("cacheReportedRequests", m.cacheReportedRequests);
+        o.addProperty("microcompactCleaned", m.microcompactCleaned);
         return o;
     }
 
@@ -668,13 +874,18 @@ public final class EvalCli {
         final Path traceA, traceB;
         /** 上一次 results.json 里同 id 的结论（没有基线时为 null） */
         final JsonObject baseline;
-        Row(EvalCase evalCase, EvalEngine.Result a, EvalEngine.Result b, Path traceA, Path traceB, JsonObject baseline) {
+        /** A / B 臂子进程 init 事件报的实际上下文策略名（旧轨迹为空串） */
+        final String strategyA, strategyB;
+        Row(EvalCase evalCase, EvalEngine.Result a, EvalEngine.Result b, Path traceA, Path traceB, JsonObject baseline,
+            String strategyA, String strategyB) {
             this.evalCase = evalCase;
             this.a = a;
             this.b = b;
             this.traceA = traceA;
             this.traceB = traceB;
             this.baseline = baseline;
+            this.strategyA = strategyA;
+            this.strategyB = strategyB;
         }
     }
 

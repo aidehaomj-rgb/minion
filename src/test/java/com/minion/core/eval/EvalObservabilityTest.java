@@ -175,4 +175,44 @@ public class EvalObservabilityTest {
         List<String> overrides = com.minion.core.config.ConfigOverrides.of(evalCase.config);
         assertEquals("model.maxOutputTokens=300", overrides.get(0));
     }
+
+    /** 带接口缓存字段（DeepSeek 口径）的一次主 Agent 请求 */
+    private static String cached(int input, int hit, long duration) {
+        return "{\"type\":\"request\",\"agent\":\"root\",\"finish_reason\":\"tool_calls\",\"ok\":true,\"input_tokens\":" + input
+                + ",\"output_tokens\":10,\"cache_reported\":true,\"cache_hit_tokens\":" + hit + ",\"cache_miss_tokens\":"
+                + (input - hit) + ",\"duration_ms\":" + duration + ",\"first_delta_ms\":100,\"ts\":1000}";
+    }
+
+    /**
+     * 能力补齐 WP7：上下文策略对比要看的几样都从 request / microcompact / init 事件里来——缓存命中与未命中 token 只累计
+     * 接口报了的请求，峰值输入 token 只看主 Agent 成功的请求，microcompact 记条数，策略名取自 init 事件
+     */
+    @Test public void cacheTokensPeakInputAndMicrocompactAreSummedWithoutGuessing() throws Exception {
+        EvalTrace trace = trace(
+                "{\"type\":\"system\",\"subtype\":\"init\",\"context_strategy\":{\"name\":\"B 有界历史\",\"budget_effective\":true}}",
+                cached(10000, 6000, 900),
+                "{\"type\":\"request\",\"agent\":\"child:c1\",\"finish_reason\":\"stop\",\"ok\":true,\"input_tokens\":70000,\"cache_reported\":true,"
+                        + "\"cache_hit_tokens\":1,\"cache_miss_tokens\":1,\"duration_ms\":100}",
+                "{\"type\":\"microcompact\",\"cleaned\":2}", "{\"type\":\"microcompact\",\"cleaned\":3}",
+                request("root", "stop", true, 200, 40, 150),        // 接口这次没报缓存字段
+                "{\"type\":\"request\",\"agent\":\"root\",\"finish_reason\":\"error\",\"ok\":false,\"input_tokens\":99000,\"duration_ms\":10}",
+                RESULT);
+        EvalTrace.Metrics m = trace.metrics();
+        assertEquals("只累计报了缓存字段的请求", 6001, m.cacheHitTokens);
+        assertEquals(4001, m.cacheMissTokens);
+        assertEquals(2, m.cacheReportedRequests);
+        assertEquals("峰值只看主 Agent 成功的请求：子 Agent 的 70000 和失败那次的 99000 都不算", 10000, m.peakInputTokens);
+        assertEquals("模型请求耗时合计（四条请求：900 + 100 + 900 + 10）", 1910, m.modelMillis);
+        assertEquals(5, m.microcompactCleaned);
+        assertEquals("策略名取自 init 事件", "B 有界历史", trace.contextStrategy());
+    }
+
+    @Test public void tracesWithoutTheNewFieldsReportNothingRatherThanZerosThatLookLikeMeasurements() throws Exception {
+        EvalTrace plain = trace(request("root", "stop", true, 100, 5, 120), RESULT);
+        assertEquals(0, plain.metrics().cacheReportedRequests);
+        assertEquals(0, plain.metrics().cacheHitTokens);
+        assertEquals(0, plain.metrics().microcompactCleaned);
+        assertEquals("", plain.contextStrategy());
+        assertEquals("峰值输入 token 旧轨迹也读得出来（input_tokens 一直有）", 100, plain.metrics().peakInputTokens);
+    }
 }

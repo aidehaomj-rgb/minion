@@ -268,8 +268,29 @@ public final class EvalTrace {
         /** 瞬时错误重试次数（retry 事件，主 Agent）；最近一次重试的原因写在 lastRetry */
         public int retries;
         public String lastRetry = "";
+        // ---- 能力补齐 WP7：上下文策略 A/B 对比要看的几样（旧轨迹没有这些字段：各项为 0，不臆测） ----
+        /** 接口报的前缀缓存命中 / 未命中 token 合计（只累计 cache_reported=true 的请求） */
+        public long cacheHitTokens, cacheMissTokens;
+        /** 报了缓存字段的请求数。它为 0 时上面两个数不代表“命中为 0”，只代表接口没报 */
+        public int cacheReportedRequests;
+        /** 主 Agent 单次请求输入 token 的最大值：上下文最长涨到了哪里 */
+        public long peakInputTokens;
+        /** 模型请求耗时合计（duration_ms），与整例耗时相减大致是工具与等待的时间 */
+        public long modelMillis;
+        /** microcompact 清理掉旧工具结果的条数合计；大于 0 说明这一臂改过持久会话 */
+        public int microcompactCleaned;
 
         public int totalTokens() { return (int) Math.min(Integer.MAX_VALUE, inputTokens + outputTokens); }
+    }
+
+    /** 子进程 init 事件里报的实际上下文策略名（A 前缀稳定 / B 有界历史 / …）；旧轨迹没有这个字段，返回空串 */
+    public String contextStrategy() {
+        for (JsonObject event : events) {
+            if (!"system".equals(type(event))) continue;
+            JsonObject strategy = object(event, "context_strategy");
+            if (strategy != null && !string(strategy, "name").isEmpty()) return string(strategy, "name");
+        }
+        return "";
     }
 
     public Metrics metrics() {
@@ -286,6 +307,17 @@ public final class EvalTrace {
                 m.inputTokens += Math.max(0L, longValue(event, "input_tokens"));
                 m.outputTokens += Math.max(0L, longValue(event, "output_tokens"));
                 if ("true".equals(string(event, "usage_estimated"))) m.usageEstimated = true;
+                m.modelMillis += Math.max(0L, longValue(event, "duration_ms"));
+                if ("true".equals(string(event, "cache_reported"))) {
+                    m.cacheReportedRequests++;
+                    m.cacheHitTokens += Math.max(0L, longValue(event, "cache_hit_tokens"));
+                    m.cacheMissTokens += Math.max(0L, longValue(event, "cache_miss_tokens"));
+                }
+                String agent = string(event, "agent");
+                if (agent.isEmpty() || "root".equals(agent)) {
+                    // 峰值只看成功的请求：失败 / 被中断的那一次 input_tokens 是 0 或半截
+                    if ("true".equals(string(event, "ok"))) m.peakInputTokens = Math.max(m.peakInputTokens, longValue(event, "input_tokens"));
+                }
                 String finish = string(event, "finish_reason");
                 if (!finish.isEmpty()) {
                     Integer seen = m.finishReasons.get(finish);
@@ -299,6 +331,8 @@ public final class EvalTrace {
                 if (longValue(event, "calls") >= 2 && "true".equals(string(event, "all_ok"))) m.verifiedBatches++;
             } else if ("compaction".equals(type) && "start".equals(string(event, "status"))) {
                 m.compactions++;
+            } else if ("microcompact".equals(type)) {
+                m.microcompactCleaned += (int) Math.max(0L, longValue(event, "cleaned"));
             }
         }
         // 按发出时间排序后数在跑的子 Agent：START 让计数加一，DONE 让它减一

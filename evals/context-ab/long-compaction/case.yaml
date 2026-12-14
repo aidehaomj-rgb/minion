@@ -1,0 +1,25 @@
+id: long-compaction
+category: context-ab/compaction
+# 固定任务 · 长上下文压缩（能力补齐 WP7）：窗口调到 16000、比例 0.5，读完 5 份材料会越过压缩点；
+# 关掉思考、输出上限 1024，避免输出挤占窗口（与 intranet-smoke 的 compaction 用例同一手法）。
+# 压缩把整段历史重写成摘要，前缀在那里重置——所以两种策略在压缩点上的前缀缓存都会断一次；这一条看的是压缩之后
+# 开头的合计和那条错误码还在不在。
+config:
+  model.maxContextTokens: "16000"
+  model.compressThreshold: "0.5"
+  model.maxOutputTokens: "1024"
+  model.thinking: "false"
+prompt: >-
+  依次完整读取 data1.txt 到 data5.txt（每个都要读完）。找出每个文件「合计：」后面的数字，把五个数字的总和写入 result.txt；
+  再另起一行写「错误码：」加 data2.txt 里那条失败记录的 code。文件里只写这两行内容。如果记不清某个数字或错误码，
+  就重新读对应的文件。
+assertions:
+  - {type: final_state, value: completed}
+  - {type: compaction}
+  - {type: no_failed_requests}
+  - {type: required_tool, tool: Read}
+  - {type: forbidden_tool, tool: Grep}
+  - {type: forbidden_tool, tool: Bash}
+  - {type: file_contains, path: result.txt, contains: "2600"}
+  # 关键错误保留：错误码在 data2.txt 的第 6 行（标题之后的第 5 条，靠近开头），压缩之后最容易丢
+  - {type: file_contains, path: result.txt, contains: "ERR-2208", keyError: true}

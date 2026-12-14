@@ -1,0 +1,26 @@
+id: grep-wide-output
+category: context-ab/grep
+# 固定任务 · 大 grep（能力补齐 WP7）：src/acme 下 30 个 Java 文件共 240 处 registerHandler，一次 Grep 全部返回（约 2.6 万字符），
+# 要从中找出唯一一处格式不同的登记；搜完还要读 6 份小材料，最后才写答案。
+# A / B 的差别：搜索结果超过 12000 字符，第一次请求里两种策略都只留头 8000 + 尾 4000（中间那段要缩小范围再搜）。
+# 差别出在最后：6 次读取把搜索结果挤出保护窗（最近 12 条）之后，B 把它折成开头 500 字符，要重新搜一次才有完整结果；
+# A 里它一直是留头去尾的那一份，不用重搜。
+prompt: >-
+  1）src/acme 下有很多 Java 文件，里面用 registry.registerHandler("…", …) 登记处理函数，key 一律是「HK- 加四位数字」，
+  只有一处不符合这个格式。用 Grep 搜 registerHandler( 把它们找出来（一次搜不全就分目录再搜）。
+  2）然后依次用 Read 读取 step1.txt 到 step6.txt，把每个文件最后一行的校验码写进 checksums.txt（一行一个）。
+  3）最后把那处格式不同的登记写进 answer.txt：key、所在文件（相对 src 的路径）和行号，一行一项，格式「key 文件:行号」。
+  如果搜索结果已经不在你的上下文里，可以再搜一次。不要改任何 Java 文件。
+assertions:
+  - {type: final_state, value: completed}
+  - {type: no_failed_requests}
+  - {type: required_tool, tool: Grep}
+  - {type: file_contains, path: checksums.txt, contains: "CS-11111"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-22222"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-33333"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-44444"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-55555"}
+  - {type: file_contains, path: checksums.txt, contains: "CS-66666"}
+  # 交付断言：答案文件里必须是那一处的 key 和位置（素材里各只出现一次）
+  - {type: file_contains, path: answer.txt, contains: "HX-9F31-Q7"}
+  - {type: file_contains, path: answer.txt, contains: "acme/report/Mod011.java:6"}

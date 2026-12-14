@@ -640,6 +640,9 @@ final class PluginCenter {
                 if (manager.config.defaultOf(key) == null && !knownDynamicKey(key)) unknown.add(key);
             return unknown.isEmpty() ? "无" : "[警告] " + unknown;
         });
+        // 能力补齐 WP7：上下文策略按配置实际生效的样子（不是配置里写着的样子）。前缀稳定开着时工具结果预算不生效，
+        // 两个都开着要报假开启；结论与命令行 doctor、/config 出自同一处（ContextStrategy），这里只报不改
+        check(out, "上下文策略", () -> com.minion.core.config.ContextStrategy.of(manager.config).doctorLine());
         check(out, "磁盘剩余", () -> {
             try {
                 long free = java.nio.file.Files.getFileStore(manager.jarDir).getUsableSpace();

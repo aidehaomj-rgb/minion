@@ -89,6 +89,10 @@ public final class HeadlessUi implements com.minion.core.agent.AgentUi {
     @Override public void onCompressingChanged(boolean compressing){
         if(protocol!=null)protocol.compaction(sessionId,compressing);
     }
+    /** 能力补齐 WP7：microcompact 清理了多少条旧工具结果（它改的是持久会话）。只记条数 */
+    @Override public void onMicrocompact(int cleaned){
+        if(protocol!=null&&cleaned>0)protocol.microcompact(sessionId,cleaned);
+    }
     /** WP20 §9.4：清单提交成功之后才到这里（内核保证「校验 → 改内存 → 落盘 → 发事件」的顺序，失败不发） */
     @Override public void onTaskBoardChanged(TaskBoardEvent event){
         if(protocol!=null&&event!=null)protocol.todoUpdated(event);

@@ -218,7 +218,11 @@ public final class HeadlessRunner {
                 if (!plugins.trustNotices.isEmpty()) System.err.println("[minion] 插件: " + plugins.trustNotices);
             }
         }
-        protocol.systemInit(session.id, model, registry.schemas().size(), args.permissionMode);
+        // init 里带上实际装到这个会话上的上下文策略（能力补齐 WP7）：报的是 applyContext / apply 用过的那一份设置，
+        // 不是配置文件里写的——前缀稳定压着工具结果预算时，这里是 budget_effective=false
+        protocol.systemInit(session.id, model, registry.schemas().size(), args.permissionMode,
+                com.minion.core.config.ContextStrategy.of(runtime.preservePrefixCache, runtime.toolResultsBudgetEnabled,
+                        runtime.toolResultsBudgetChars, runtime.microcompactEnabled, runtime.microcompactIdleMinutes).toJson());
 
         // §12.2 SDK 双向模式：stdin/stdout NDJSON 循环（initialize/interrupt/can_use_tool/
         // set_permission_mode/set_model/keep_alive + user 帧串行跑轮）

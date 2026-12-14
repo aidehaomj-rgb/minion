@@ -49,6 +49,10 @@ public interface AgentUi {
     default void onAskUserDone(String answer) { }
     /** 上下文压缩进行中（true=开始，false=结束；同步阻塞压缩前后成对发出） */
     default void onCompressingChanged(boolean compressing) { }
+    /** microcompact 真的清理了会话历史（cleaned ≥ 1）：较早的可再生工具结果已被换成占位符并落盘，关掉开关不会恢复。
+     *  只做记录，不影响任何判定；界面不实现（只有时间轴与无界面 stream-json 各记一条），评测据此看出哪一臂动过持久会话
+     *  （能力补齐 WP7） */
+    default void onMicrocompact(int cleaned) { }
     /** 上下文统计推送（used/max = 估算 token；关键节点：消息入历史/回复完成/工具结果/压缩完成/轮次结束） */
     default void onContextStats(int used, int max) { }
     /** 生成了可在工作区预览的文件（当前用于任务 Markdown 报告） */

@@ -110,6 +110,10 @@ public final class TraceRecorder implements AgentUi {
     @Override public void onCompressingChanged(boolean compressing) {
         safely(() -> trace.emit("compaction", SessionTrace.obj("status", compressing ? "start" : "end")));
     }
+    /** microcompact 改的是持久会话：时间轴里记一条条数，回放时看得出正文从哪一步起已经没了 */
+    @Override public void onMicrocompact(int cleaned) {
+        safely(() -> trace.emit("microcompact", SessionTrace.obj("cleaned", cleaned)));
+    }
     @Override public void onContextStats(int used, int max) {
         safely(() -> trace.duringRun("context", SessionTrace.obj("used", used, "max", max)));
     }

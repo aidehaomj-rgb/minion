@@ -279,16 +279,29 @@ public final class FeatureFlags {
         return value == null || value.trim().isEmpty() ? "(空)" : "(已设置)";
     }
 
-    /** /config 展示：值 + 来源 + 生效范围（+ 安全例外标注；没有读取点的开关标「未接线」；企业锁定的键标上被忽略的来源）；
-     *  keyFilter 为空展示全部 */
+    /** 上下文策略的两个键（能力补齐 WP7）：过滤词命中它们时，/config 先给一行实际生效的策略 */
+    private static final String BUDGET_KEY = "toolResults.budget.enabled", PRESERVE_KEY = "context.preservePrefixCache";
+
+    /** /config 展示：值 + 来源 + 生效范围（+ 安全例外标注；没有读取点的开关标「未接线」；企业锁定的键标上被忽略的来源；
+     *  被别的键压住的键标「不生效」；过滤词命中上下文策略的两个键时，最前面给一行实际生效的策略）；keyFilter 为空展示全部 */
     public String render(String keyFilter) {
+        boolean unfiltered = keyFilter == null || keyFilter.isEmpty();
         StringBuilder sb = new StringBuilder("FeatureFlags（值 ← 来源 | 生效范围）\n");
+        // 能力补齐 WP7：前缀稳定开着时工具结果预算不生效。以前只有 config.properties 的注释里写了这一句，
+        // /config 里 toolResults.budget.enabled 照样显示 true，看着像开着——现在把实际生效的策略写出来
+        ContextStrategy.Effective strategy = ContextStrategy.of(config);
+        if (unfiltered || BUDGET_KEY.contains(keyFilter) || PRESERVE_KEY.contains(keyFilter))
+            sb.append("实际上下文策略（按当前配置新建会话；已开的会话按它创建时的配置）：")
+                    .append(strategy.describe()).append('\n');
         for (Flag f : CATALOG.values()) {
-            if (keyFilter != null && !keyFilter.isEmpty() && !f.key.contains(keyFilter)) continue;
+            if (!unfiltered && !f.key.contains(keyFilter)) continue;
             String ignored = ignoredFor(f.key);
-            sb.append(String.format("%-34s %-8s ← %-24s | %s%s%s%n", f.key, display(f.key, value(f.key)), source(f.key),
+            sb.append(String.format("%-34s %-8s ← %-24s | %s%s%s", f.key, display(f.key, value(f.key)), source(f.key),
                     f.scope, f.securityException ? "  [安全修复例外]" : "",
                     wired(f.key) ? "" : "  [未接线：设了不生效]"));
+            if (BUDGET_KEY.equals(f.key) && strategy.budgetMasked)
+                sb.append("  [不生效：被 context.preservePrefixCache=true 压住，见上面「实际上下文策略」]");
+            sb.append(String.format("%n"));
             if (ignored != null) sb.append(String.format("%-34s   [企业锁定；已忽略：%s]%n", "", ignored));
         }
         return sb.toString();

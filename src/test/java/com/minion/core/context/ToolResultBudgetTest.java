@@ -72,4 +72,33 @@ public class ToolResultBudgetTest {
             if (m.role == Message.Role.TOOL && m.content.startsWith("BIG:"))
                 assertEquals(big.length(), m.content.length());
     }
+
+    /**
+     * 能力补齐 WP7：预算只改请求副本，所以关掉开关之后，后面发出去的请求又带着全文——会话原文从头到尾没被碰过。
+     * （microcompact 正相反：它改的是持久会话，关掉开关不会恢复，见 MicrocompactPersistenceTest）
+     */
+    @Test public void turningTheBudgetOffStopsFoldingBecauseTheSessionWasNeverTouched() {
+        ContextManager cm = cm();
+        List<Message> source = history();
+        StringBuilder big = new StringBuilder("BIG:");
+        for (int i = 0; i < 3000; i++) big.append('x');
+        source.get(4).content = big.toString();
+        String original = source.get(4).content;
+        cm.setToolResultBudget(true, 2000);
+        assertTrue("开着：折叠", anyFolded(cm.prepareForRequest(new ArrayList<>(source))));
+        assertEquals("折叠不落到会话上", original, source.get(4).content);
+        cm.setToolResultBudget(false, 2000);
+        List<Message> after = cm.prepareForRequest(new ArrayList<>(source));
+        assertFalse("关掉：不再折叠", anyFolded(after));
+        for (Message m : after)
+            if (m.role == Message.Role.TOOL && m.content.startsWith("BIG:"))
+                assertEquals("会话原文完好，所以全文又回来了", big.length(), m.content.length());
+        assertEquals(original, source.get(4).content);
+    }
+
+    private static boolean anyFolded(List<Message> projected) {
+        for (Message m : projected)
+            if (m.role == Message.Role.TOOL && m.content.contains("超预算已折叠")) return true;
+        return false;
+    }
 }

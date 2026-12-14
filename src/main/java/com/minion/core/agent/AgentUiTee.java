@@ -129,6 +129,10 @@ public final class AgentUiTee implements AgentUi {
         if (first != null) first.onCompressingChanged(compressing);
         if (second != null) second.onCompressingChanged(compressing);
     }
+    @Override public void onMicrocompact(int cleaned) {
+        if (first != null) first.onMicrocompact(cleaned);
+        if (second != null) second.onMicrocompact(cleaned);
+    }
     @Override public void onContextStats(int used, int max) {
         if (first != null) first.onContextStats(used, max);
         if (second != null) second.onContextStats(used, max);

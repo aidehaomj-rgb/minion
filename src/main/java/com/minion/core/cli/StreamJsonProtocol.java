@@ -14,7 +14,9 @@ import java.io.PrintStream;
  *
  * <p>输出消息类型（规格 §12.1 + §12.2）：
  * <ul>
- * <li>{@code system}：subtype=init / session_state_changed / protocol_error
+ * <li>{@code system}：subtype=init / session_state_changed / protocol_error。init 带本次会话实际装上的上下文策略
+ *     {@code context_strategy}（能力补齐 WP7）：策略名、前缀稳定 / 工具结果预算 / microcompact 是否生效、预算字符数，
+ *     没有路径和密钥——评测据此给每一臂贴标签，写错 --config 不会被当成跑了另一种策略
  * <li>{@code assistant}：模型正文（含 tool_use）
  * <li>{@code stream_event}：text_delta / reasoning_delta / usage
  * <li>{@code tool_progress}：工具执行进度
@@ -23,7 +25,10 @@ import java.io.PrintStream;
  * <li>{@code result}：success 或 error_*（§2.4 终止原因枚举）
  * <li>{@code request} / {@code tool_batch} / {@code child} / {@code compaction} / {@code retry}：请求级观测
  *     （2026-12-06，Win7 内网适配 T3），只做记录、不影响任何判定，带发出时间 {@code ts}，
- *     供冒烟与评测核对 finish_reason、耗时、token、重试与并行情况
+ *     供冒烟与评测核对 finish_reason、耗时、token、重试与并行情况。request 另带接口报的缓存命中 / 未命中 token
+ *     （{@code cache_hit_tokens} / {@code cache_miss_tokens}；{@code cache_reported}=false 表示接口这次没报）
+ * <li>{@code microcompact}：闲置清理真的发生了（能力补齐 WP7），{@code cleaned} 是被换成占位符的旧工具结果条数。
+ *     它改的是持久会话，评测要能看出哪一臂动过会话
  * <li>{@code todo_updated}：任务清单事件（WP20 §9.4），带版本化的权威快照、清单版本与变更集
  * </ul>
  * 每条消息均附 {@code protocolVersion}（当前 1）。
@@ -75,12 +80,18 @@ public final class StreamJsonProtocol {
 
     /** system init 消息 */
     public void systemInit(String sessionId, String model, int toolCount, String permissionMode) {
+        systemInit(sessionId, model, toolCount, permissionMode, null);
+    }
+
+    /** system init 消息，带上本次会话实际装上的上下文策略（能力补齐 WP7；strategy 为 null 时不带这个字段） */
+    public void systemInit(String sessionId, String model, int toolCount, String permissionMode, JsonObject strategy) {
         JsonObject o = new JsonObject();
         o.addProperty("subtype", "init");
         o.addProperty("session_id", sessionId);
         o.addProperty("model", model);
         o.addProperty("tools", toolCount);
         o.addProperty("permission_mode", permissionMode);
+        if (strategy != null) o.add("context_strategy", strategy);
         o.addProperty("protocolVersion", PROTOCOL_VERSION);
         emit("system", o);
     }
@@ -231,6 +242,15 @@ public final class StreamJsonProtocol {
         o.addProperty("status", started ? "start" : "end");
         o.addProperty("ts", System.currentTimeMillis());
         emit("compaction", o);
+    }
+
+    /** microcompact 真的清理了（cleaned ≥ 1 才发）：只记条数，不记被替换的正文 */
+    public void microcompact(String sessionId, int cleaned) {
+        JsonObject o = new JsonObject();
+        o.addProperty("session_id", sessionId);
+        o.addProperty("cleaned", cleaned);
+        o.addProperty("ts", System.currentTimeMillis());
+        emit("microcompact", o);
     }
 
     /** 瞬时错误重试（attempt ≥ 1：第 N 次重试，带最近一次失败的 HTTP 码或网络标签）。

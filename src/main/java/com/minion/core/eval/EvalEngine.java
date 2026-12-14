@@ -17,10 +17,17 @@ public final class EvalEngine {
         public final String rule;
         public final boolean pass;
         public final String detail;
+        /** case.yaml 里这条断言标了 {@code keyError: true}：查的是“关键错误还在不在”（根因、错误码这类丢不得的信息）。
+         *  报告把它们单列成关键错误保留率（能力补齐 WP7）；整例通过与否照旧看全部断言 */
+        public final boolean keyError;
         Check(String rule, boolean pass, String detail) {
+            this(rule, pass, detail, false);
+        }
+        Check(String rule, boolean pass, String detail, boolean keyError) {
             this.rule = rule;
             this.pass = pass;
             this.detail = detail;
+            this.keyError = keyError;
         }
     }
 
@@ -40,6 +47,17 @@ public final class EvalEngine {
         public boolean passed() {
             for (Check check : checks) if (!check.pass) return false;
             return true;
+        }
+        /** 标了 keyError 的断言共几条 / 过了几条（关键错误保留率 = 过了的 / 共） */
+        public int keyErrorsTotal() {
+            int n = 0;
+            for (Check check : checks) if (check.keyError) n++;
+            return n;
+        }
+        public int keyErrorsKept() {
+            int n = 0;
+            for (Check check : checks) if (check.keyError && check.pass) n++;
+            return n;
         }
     }
 
@@ -178,8 +196,20 @@ public final class EvalEngine {
             } else {
                 result.checks.add(new Check(type, false, "未知断言类型"));
             }
+            // 标了 keyError: true 的那条断言（能力补齐 WP7）：结论照旧，只是报告里单独计“关键错误保留率”
+            if (flagged(assertion.get("keyError")) && !result.checks.isEmpty()) {
+                Check last = result.checks.get(result.checks.size() - 1);
+                result.checks.set(result.checks.size() - 1, new Check(last.rule, last.pass, last.detail, true));
+            }
         }
         return result;
+    }
+
+    /** case.yaml 里的 keyError: true（YAML 解析成 Boolean；写成字符串 "true" 也认） */
+    static boolean flagged(Object value) {
+        if (value instanceof Boolean) return (Boolean) value;
+        String text = value == null ? "" : String.valueOf(value).trim();
+        return "true".equalsIgnoreCase(text) || "yes".equalsIgnoreCase(text) || "1".equals(text);
     }
 
     private static Path safePath(Path root, String value) {

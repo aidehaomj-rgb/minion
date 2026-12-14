@@ -181,4 +181,37 @@ public class FeatureFlagsTest {
         assertFalse(FeatureFlags.wired("hooks.enabled"));
         assertTrue(FeatureFlags.wired("credentials.protect"));
     }
+
+    /**
+     * 能力补齐 WP7：前缀稳定开着时工具结果预算不生效。以前 /config 里 toolResults.budget.enabled 照样显示 true，
+     * 只有 config.properties 的注释里提了一句——现在那一行标「不生效」，最前面给一行实际生效的策略
+     */
+    @Test public void aBudgetMaskedByPrefixStabilityIsMarkedAsNotEffectiveInTheView() throws Exception {
+        FeatureFlags masked = new FeatureFlags(configWith("toolResults.budget.enabled=true\n"));
+        String view = masked.render("budget");
+        assertTrue(view, view.contains("toolResults.budget.enabled"));
+        assertTrue("配置里写着的值照实显示", view.contains("true"));
+        assertTrue(view, view.contains("实际上下文策略"));
+        assertTrue(view, view.contains(ContextStrategy.PREFIX_STABLE));
+        assertTrue(view, view.contains("[不生效：被 context.preservePrefixCache=true 压住"));
+        // 策略 B：两个键配合得当，不标
+        FeatureFlags bounded = new FeatureFlags(configWith(
+                "toolResults.budget.enabled=true\ncontext.preservePrefixCache=false\n"));
+        String boundedView = bounded.render("toolResults.budget.enabled");
+        assertTrue(boundedView, boundedView.contains(ContextStrategy.BOUNDED));
+        assertFalse(boundedView, boundedView.contains("不生效"));
+        // 预算没开：没有可压住的东西
+        assertFalse(new FeatureFlags(configWith(null)).render("budget").contains("不生效"));
+    }
+
+    @Test public void theStrategyLineAppearsWhenTheFilterMatchesEitherContextKeyOrNothing() throws Exception {
+        FeatureFlags flags = new FeatureFlags(configWith(null));
+        assertTrue(flags.render(null).contains("实际上下文策略"));
+        assertTrue("/config context", flags.render("context").contains("实际上下文策略"));
+        assertTrue("/config preservePrefixCache", flags.render("preservePrefixCache").contains("实际上下文策略"));
+        assertTrue("/config toolResults", flags.render("toolResults").contains("实际上下文策略"));
+        assertFalse("与上下文策略无关的过滤词不带这一行: " + flags.render("team.enabled"),
+                flags.render("team.enabled").contains("实际上下文策略"));
+        assertFalse(flags.render("secret").contains("实际上下文策略"));
+    }
 }

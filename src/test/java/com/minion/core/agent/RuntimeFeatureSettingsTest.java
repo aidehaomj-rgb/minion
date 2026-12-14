@@ -281,4 +281,50 @@ public class RuntimeFeatureSettingsTest {
         assertEquals(2L, s.runBudget(999999L).maxManualRetries());
         assertEquals(s.runBudget(-1L).maxChildren(), s.runBudget(1L).maxChildren());
     }
+
+    /**
+     * 能力补齐 WP7：两种上下文策略（A 前缀稳定 / B 有界历史）经界面与无界面两个装配方落到上下文管理器上之后，
+     * 表现必须一样——A 不折叠（哪怕配置里开了预算），B 折叠保护窗外的超预算结果；这两个键都不在无界面扣下的名单里。
+     * SDK 双向模式与 -p 同在 HeadlessRunner 里走 forHeadless + applyContext，不是另一条装配路径
+     */
+    @Test public void bothContextStrategiesReachTheContextManagerTheSameWayOnBothSurfaces() throws Exception {
+        String bounded = "context.preservePrefixCache=false\ntoolResults.budget.enabled=true\ntoolResults.budget.chars=1500\n";
+        String masked = "toolResults.budget.enabled=true\n";   // 出厂的前缀稳定没动：预算开着也不生效
+        for (RuntimeFeatureSettings settings : new RuntimeFeatureSettings[]{
+                RuntimeFeatureSettings.from(config(bounded)), RuntimeFeatureSettings.forHeadless(config(bounded))}) {
+            assertFalse(settings.heldBack.contains("context.preservePrefixCache"));
+            assertFalse(settings.heldBack.contains("toolResults.budget.enabled"));
+            ContextManager cm = new ContextManager(131072, 0.8, 10, new FakeLlmClient(), 0);
+            settings.applyContext(cm);
+            assertFalse(cm.preservePrefixCache());
+            assertTrue("B：保护窗外的超预算结果折叠", folded(cm));
+        }
+        for (RuntimeFeatureSettings settings : new RuntimeFeatureSettings[]{
+                RuntimeFeatureSettings.from(config(masked)), RuntimeFeatureSettings.forHeadless(config(masked))}) {
+            ContextManager cm = new ContextManager(131072, 0.8, 10, new FakeLlmClient(), 0);
+            settings.applyContext(cm);
+            assertTrue("配置里预算开着", settings.toolResultsBudgetEnabled);
+            assertTrue(cm.preservePrefixCache());
+            assertFalse("A：预算被前缀稳定压住，不折叠", folded(cm));
+        }
+    }
+
+    /** 一段有一处旧的超预算工具结果（3000 字符）的历史：第 2 个工具结果在保护窗（最近 12 条）之外 */
+    private static boolean folded(ContextManager cm) {
+        java.util.List<com.minion.core.llm.Message> source = new java.util.ArrayList<com.minion.core.llm.Message>();
+        source.add(com.minion.core.llm.Message.user("开始"));
+        for (int i = 0; i < 15; i++) {
+            com.minion.core.llm.Message assistant = com.minion.core.llm.Message.assistant("步骤 " + i);
+            assistant.toolCalls = new java.util.ArrayList<>();
+            source.add(assistant);
+            source.add(com.minion.core.llm.Message.toolResult("id" + i, "Read", "内容" + i));
+        }
+        source.add(com.minion.core.llm.Message.user("继续"));
+        StringBuilder big = new StringBuilder("BIG:");
+        for (int i = 0; i < 3000; i++) big.append('x');
+        source.get(4).content = big.toString();
+        for (com.minion.core.llm.Message m : cm.prepareForRequest(new java.util.ArrayList<>(source)))
+            if (m.role == com.minion.core.llm.Message.Role.TOOL && m.content.contains("超预算已折叠")) return true;
+        return false;
+    }
 }
