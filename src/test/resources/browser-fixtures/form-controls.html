@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>表单控件夹具</title>
+<style>
+.dropdown { position: relative; width: 220px; display: inline-block; }
+.dropdown .face { border: 1px solid #999; padding: 4px 8px; background: #fff; }
+.dropdown .menu { display: none; position: absolute; left: 0; top: 100%; border: 1px solid #999; background: #fff; list-style: none; margin: 0; padding: 0; }
+.dropdown.open .menu { display: block; }
+.dropdown li { padding: 4px 8px; }
+.dropdown li[aria-selected="true"] { background: #def; }
+#ce { border: 1px solid #999; min-height: 24px; width: 240px; }
+label { display: block; margin: 6px 0; }
+</style>
+</head>
+<body>
+<h1>表单控件夹具</h1>
+<label>原生下拉 <select id="native"><option value="">请选择</option><option value="bj">北京</option><option value="sh">上海</option></select></label>
+<div class="dropdown" id="dd">
+  <div class="face" id="ddBtn" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false">请选择部门</div>
+  <ul class="menu" id="ddMenu" role="listbox">
+    <li role="option" data-value="fin">财务部</li>
+    <li role="option" data-value="hr">人力资源部</li>
+    <li role="option" data-value="it">信息中心</li>
+  </ul>
+</div>
+<label><input type="checkbox" id="cb1"> 复选框A</label>
+<label><input type="checkbox" id="cb2" checked> 复选框B（初始勾选）</label>
+<label><input type="radio" name="r" id="r1" value="a"> 单选A</label>
+<label><input type="radio" name="r" id="r2" value="b" checked> 单选B（初始选中）</label>
+<label>日期 <input type="date" id="date"></label>
+<div id="ce" contenteditable="true">可编辑文本</div>
+<label>文本 <input id="text" value="旧值"></label>
+<label>搜索 <input id="search" autocomplete="off"></label>
+<div id="log">init</div>
+<script>
+(function () {
+  var log = document.getElementById('log');
+  function report(s) {
+    log.textContent = s;
+    try { fetch('/__report/form', { method: 'POST', body: s }); } catch (e) { }
+  }
+  var dd = document.getElementById('dd'), ddBtn = document.getElementById('ddBtn');
+  function toggle(open) { dd.classList.toggle('open', open); ddBtn.setAttribute('aria-expanded', open ? 'true' : 'false'); }
+  ddBtn.addEventListener('click', function () { toggle(!dd.classList.contains('open')); });
+  ddBtn.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(true); } });
+  Array.prototype.forEach.call(document.querySelectorAll('#ddMenu li'), function (li) {
+    li.addEventListener('click', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('#ddMenu li'), function (x) { x.setAttribute('aria-selected', 'false'); });
+      li.setAttribute('aria-selected', 'true');
+      ddBtn.textContent = li.textContent;
+      toggle(false);
+      report('dd|' + li.getAttribute('data-value'));
+    });
+  });
+  document.addEventListener('click', function (e) { if (!dd.contains(e.target)) toggle(false); });
+  ['native', 'cb1', 'cb2', 'r1', 'r2', 'date', 'text'].forEach(function (id) {
+    document.getElementById(id).addEventListener('change', function () {
+      var el = this;
+      report('change|' + id + '|' + (el.type === 'checkbox' || el.type === 'radio' ? el.checked : el.value));
+    });
+  });
+  document.getElementById('ce').addEventListener('input', function () { report('input|ce|' + this.textContent); });
+  document.getElementById('search').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); report('search|' + this.value); } });
+})();
+</script>
+</body>
+</html>

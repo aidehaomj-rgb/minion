@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>弹窗夹具</title></head>
+<body>
+<h1>弹窗夹具</h1>
+<p>三个按钮分别弹出 alert / confirm / prompt；最后一个给页面挂上「离开确认」。对话框关闭之后结果写进 #out，并回传给测试。</p>
+<button id="alertBtn">alert</button>
+<button id="confirmBtn">confirm</button>
+<button id="promptBtn">prompt</button>
+<button id="beforeBtn">挂上离开确认</button>
+<div id="out">init</div>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  function report(s) {
+    out.textContent = s;
+    try { fetch('/__report/dialog', { method: 'POST', body: s }); } catch (e) { }
+  }
+  document.getElementById('alertBtn').addEventListener('click', function () { alert('保存成功'); report('alert|closed'); });
+  document.getElementById('confirmBtn').addEventListener('click', function () { var r = confirm('确认提交吗？'); report('confirm|' + r); });
+  document.getElementById('promptBtn').addEventListener('click', function () { var r = prompt('请输入原因', '默认原因'); report('prompt|' + (r === null ? 'null' : r)); });
+  var armed = false;
+  document.getElementById('beforeBtn').addEventListener('click', function () { armed = true; report('beforeunload|armed'); });
+  window.addEventListener('beforeunload', function (e) { if (armed) { e.preventDefault(); e.returnValue = ''; } });
+})();
+</script>
+</body>
+</html>

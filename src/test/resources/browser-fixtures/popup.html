@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>新窗口夹具</title></head>
+<body>
+<h1>新窗口夹具</h1>
+<p>链接是 target=_blank；两个按钮分别用 window.open 在用户手势里、和延迟 1 秒之后（没有用户手势）打开 /plain.html。</p>
+<p><a id="blank" href="/plain.html" target="_blank">新窗口链接</a></p>
+<button id="open">window.open</button>
+<button id="delayed">延迟打开（会被拦截）</button>
+<div id="log">init</div>
+<script>
+(function () {
+  var log = document.getElementById('log');
+  function report(s) {
+    log.textContent = s;
+    try { fetch('/__report/popup', { method: 'POST', body: s }); } catch (e) { }
+  }
+  document.getElementById('open').addEventListener('click', function () {
+    var w = window.open('/plain.html', '_blank');
+    report('open|' + (w ? 'opened' : 'blocked'));
+  });
+  document.getElementById('delayed').addEventListener('click', function () {
+    report('delayed|scheduled');
+    setTimeout(function () {
+      var w = window.open('/plain.html', '_blank');
+      report('delayed|' + (w ? 'opened' : 'blocked'));
+    }, 1000);
+  });
+})();
+</script>
+</body>
+</html>

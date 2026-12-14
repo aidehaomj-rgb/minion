@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>plain</title></head>
+<body>
+<h1 id="title">PLAIN</h1>
+<p>一个按钮：点它之后 #log 写入 clicked|isTrusted，并回传给测试。给冒烟和别的夹具页当「被打开的那一页」。</p>
+<button id="b">plain button</button>
+<div id="log">init</div>
+<script>
+document.getElementById('b').addEventListener('click', function (e) {
+  document.getElementById('log').textContent = 'clicked|' + e.isTrusted;
+  try { fetch('/__report/plain', { method: 'POST', body: 'clicked|' + e.isTrusted }); } catch (err) { }
+});
+</script>
+</body>
+</html>

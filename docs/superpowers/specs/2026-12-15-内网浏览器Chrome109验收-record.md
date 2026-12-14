@@ -18,7 +18,7 @@
 |---|---|---|---|
 | BR0 | 方案并入、这份记录的空表 | 完成 | — |
 | BR1 | Chrome 路径与版本探测 | 完成（单测 + 本机 Chrome 159 实测；弹窗那一行没有人工点开看过） | 未开始 |
-| BR2 | 离线夹具服务器与夹具页 | 未开始 | — |
+| BR2 | 离线夹具服务器与夹具页 | 完成（只有测试代码；本机 Chrome 159 无头实例上冒烟 7 项） | — |
 | BR3–BR7 | 弹窗、新窗口、富控件、等待、下载与导出 | 未开始 | 未开始 |
 | BR8–BR10 | 站点策略 / 审计、登录态与接管、站点锁 | 未开始 | 未开始 |
 | BR11–BR14 | 零配置、browser 子 Agent、浏览器面板、运行面板 | 未开始 | 未开始 |
@@ -29,8 +29,9 @@
 
 | 项目 | 结果 | 证据 |
 |---|---|---|
-| 浏览器相关既有测试（BR1 之前：14 个类 114 项 + `BrowserConfigDialogTest` 3 项） | BR1 的定向一遍是 7 个类 57 项全过（`ChromeLauncherTest` 18、`BrowserConfigDialogTest` 5、`BrowserManagerTest` 9、`BrowserPluginTest` 9、`ToolsPaneTest` / `PluginUiTest` 共 6、`BrowserIframeAndCdpInputTest` 10）；其余 9 个类没有单独重跑，留到阶段 0 结束时的全量回归 | 实施记录第二十七节 |
+| 浏览器相关既有测试（BR1 之前：14 个类 114 项 + `BrowserConfigDialogTest` 3 项） | 阶段 0 结束（BR1 + BR2）全量回归两遍都是 731 类 / 5451 项、1 失败 / 40 跳过（`SkillToolTest`，基线上就红）；浏览器包 16 个类都在里面 | 实施记录第二十七、二十八节 |
 | BR1：Chrome 路径与版本探测 | 本机真探测：路径 `C:\Program Files\Google\Chrome\Application\chrome.exe`（来自 HKLM `App Paths`）、版本 `159.0.8154.58`（来自 `BLBeacon`）、不算老；系统属性指向不存在的文件时退回自动探测。A/B 27 个开关全部转红 | 同上 |
+| BR2：夹具服务器与夹具页 | `BrowserFixtureServerTest` 6 项（不要 Chrome）、`BrowserFixtureSmokeTest` 7 项（本机 Chrome 159 无头实例：页面打得开、原生点击 `isTrusted=true` 并回传、`plain` / `dialog` / `form-controls` / `popup` 四页在 AX 快照里的样子、BR1 的状态文案带真实版本）全过。本机探明：新版无头模式在 `/json/version` 里报 `Chrome/…`；`contenteditable` 的 div 不进 AX 快照 | 实施记录第二十八节 |
 | 本机 Chrome 159 无头实例上的真实 CDP 链路（弹窗、新窗口、富控件……） | 既有 10 项（iframe、原生输入、上传、页签隔离、附着）通过；弹窗、新窗口、富控件等 BR3 起才有 | BR2 起 |
 
 ## 三、内网验收表（Win7 SP1 x64 + Chrome 109 + 真实 OA / 一个业务页）

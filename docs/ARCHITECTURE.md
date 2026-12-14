@@ -421,6 +421,7 @@ com.minion
 - **已知限制**：`in-viewport` 标记只对主框架的节点有意义（子 frame 的边界是它自己视口里的，一律不标；而真实 Chrome 上原本就拿不到布局边界，原代码的 `DOMSnapshot` 调用一直在被 best-effort 吞掉，这次没有改）；广告 iframe 也会进快照、占引用名额；minion 自己启动的 Chrome 没有挂进 Job Object（Win7 不支持嵌套 Job，可能影响它自己给子进程建 Job），`stop()` 仍只结束主进程；`setAutoAttach` 顺带挂上来的 worker 一律忽略、不断开。
 - **没有回退键**：开发说明没有为 W11 定义 `config.properties` 键，原生输入与扁平化附着也就没有开关；需要旧行为时只能改代码（`planRef` 末尾的 `plan.nativeInput`、`ensureConnected` 里优先取浏览器级端点的那两行）。新增的只有 tools.json 里的 `browser.attach`，默认 `false`。
 - 回归：见 Phase 2 记录里的 W11 一节（`BrowserIframeAndCdpInputTest` 本机真实 Chrome 7 项、`BrowserFlattenSessionTest` 模拟调试端点 5 项，另有 `CdpClientTest` / `AccessibilitySnapshotTest` / `ChromeLauncherTest` / `BrowserManagerTest` / `BrowserConfigDialogTest` 的新增用例）。
+- **测试夹具（内网浏览器方案 BR2，2026-12-15）**：`src/test/resources/browser-fixtures/` 下的离线静态页（`plain` / `dialog` / `form-controls` / `popup`，不引用外网），由测试辅助类 `BrowserFixtureServer`（JDK 自带 `HttpServer`，本机回环随机端口）发出去：只发夹具目录下一层、名字合规的文件，页面把发生的事 POST 回 `/__report/<名字>` 给测试断言；换主机名（`localhost`）再起一个就是另一个源，跨进程 iframe 的夹具用。要真实浏览器的用例用测试辅助类 `RealChrome`：每个用例类一个无头实例（空闲端口、临时用户目录、关闭后台联网），用完结束进程并删目录，不碰用户正在用的 Chrome 和 profile；没装 Chrome 的机器整类跳过。`-Dminion.browser.chrome` 可以让它指向别的 Chrome（比如 109 便携版）。在本机 Chrome 159 上探明：新版无头模式在 `/json/version` 里报的是 `Chrome/…`；`contenteditable` 的 div 没有角色、不进 AX 快照。
 
 ### W12 Computer Use：原生 UIA 控件树、DPI 坐标换算、Screen 只读
 
