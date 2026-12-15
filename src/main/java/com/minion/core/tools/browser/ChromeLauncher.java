@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -30,6 +31,7 @@ import java.util.regex.Pattern;
  * Chrome 进程管理:优先复用已在调试端口监听的实例,否则拉起新进程(有头/无头)。
  * 就绪判定:轮询 http://127.0.0.1:port/json 直至返回页面端点。
  * 附着模式(attachOnly)只复用、绝不启动:用户用自己的 Chrome 登完 UKey/SSO 后由 minion 接管。
+ * 「启动浏览器」按钮是个例外,而且是用户亲手点的:{@link #launchAttach()} 起一个有界面、可附着的实例给用户登录用(内网浏览器方案 BR9,2026-12-15)。
  *
  * <p>探测与版本（内网浏览器方案 BR1，2026-12-15）：{@link #detect()} 找 Chrome 并读出版本——路径依次看系统属性
  * {@code minion.browser.chrome}（测试时指向别的版本）、注册表 App Paths（HKCU、HKLM 与它的 32 位视图）、常见安装位置；
@@ -147,6 +149,83 @@ public class ChromeLauncher {
     public static String attachCommand(String chrome, int port, String userDataDir) {
         String dir = userDataDir == null || userDataDir.trim().isEmpty() ? "./.minion/browser-profile" : userDataDir.trim();
         return "\"" + chrome + "\" --remote-debugging-port=" + port + " --user-data-dir=\"" + dir + "\"";
+    }
+
+    /** 真正去起进程的那一下（测试换成不真起进程的替身）；默认就是 ProcessBuilder */
+    interface Spawner { Process start(List<String> command) throws IOException; }
+    private Spawner spawner = command -> new ProcessBuilder(command).redirectErrorStream(true).start();
+    /** 换掉起进程的那一下（测试用） */
+    ChromeLauncher withSpawner(Spawner replacement) { spawner = replacement; return this; }
+    /** 路径栏空着时自己找 Chrome（测试可以换成固定答案） */
+    String detectChrome() { return findChrome(); }
+
+    /**
+     * 启动一个给人用的、可附着的 Chrome（内网浏览器方案 BR9）：有界面（要在里面手工登录 UKey / SSO）、带调试端口和独立用户数据目录
+     * （和 {@link #attachCommand} 给的那一行一样），等到 /json/version 就绪。端口上已经有实例就不启动，回 false。
+     * 只由用户在配置弹窗里点「启动浏览器」才调——附着模式下 minion 自己永不启动浏览器（{@link #browserEndpoint()} 遇到空端口只报错）。
+     * 启动出来的就是用户自己的浏览器：配置弹窗用完不要调 {@link #stop()}（它会结束这个进程）。
+     *
+     * @return true = 这次启动了新进程；false = 端口上本来就有，没启动
+     */
+    public boolean launchAttach() throws Exception { return launchAttach(false); }
+
+    /** 同上；{@code headless} 只给测试用（不弹真窗口） */
+    boolean launchAttach(boolean headless) throws Exception {
+        String json = fetchJson("json/version");
+        noteReportedVersion(json);
+        if (browserEndpoint(json) != null) return false;
+        String chrome = chromePath != null && !chromePath.isEmpty() ? chromePath : detectChrome();
+        if (chrome == null) {
+            throw new IOException("未找到 Chrome,请在 设置 → 插件与工具 → 浏览器操作 → 配置 中填写浏览器路径");
+        }
+        final Process started = spawner.start(attachCommand(chrome, headless));
+        process = started;
+        drainOutput(started);
+        long deadline = System.currentTimeMillis() + readyTimeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(200);
+            if (!started.isAlive()) {
+                process = null;
+                throw new IOException("Chrome 启动后马上退出了（退出码 " + exitCode(started) + "）；请检查浏览器路径，"
+                        + "以及用户数据目录是不是正被另一个 Chrome 用着（关掉它，或者换一个目录）");
+            }
+            json = fetchJson("json/version");
+            noteReportedVersion(json);
+            if (browserEndpoint(json) != null) return true;
+        }
+        throw new IOException("Chrome 已启动，但 " + readyTimeoutMs + " ms 内调试端口 " + port + " 没有就绪；稍后点「测试连接」再看");
+    }
+
+    /** 给人用的那个实例的命令行：有界面、调试端口、独立用户数据目录（配置弹窗显示、测试核对都用它） */
+    public List<String> attachCommand(String chrome) { return attachCommand(chrome, false); }
+
+    /** 同上；{@code headless} 只给测试用（不弹真窗口），包内可见 */
+    List<String> attachCommand(String chrome, boolean headless) {
+        List<String> cmd = new ArrayList<String>();
+        cmd.add(chrome);
+        cmd.add("--remote-debugging-port=" + port);
+        cmd.add("--user-data-dir=" + (userDataDir == null ? Paths.get("./.minion/browser-profile") : userDataDir).toAbsolutePath());
+        cmd.add("--no-first-run");
+        cmd.add("--no-default-browser-check");
+        if (headless) cmd.add("--headless=new");
+        return cmd;
+    }
+
+    /** 没人读的管道写满了会把 Chrome 卡住：起一个守护线程把它的输出读掉丢掉（不落盘） */
+    private static void drainOutput(final Process started) {
+        Thread drain = new Thread(() -> {
+            try (InputStream in = started.getInputStream()) {
+                byte[] buffer = new byte[4096];
+                while (in.read(buffer) >= 0) { }
+            } catch (IOException closed) { }
+        }, "minion-browser-chrome-output");
+        drain.setDaemon(true);
+        drain.start();
+    }
+
+    private static String exitCode(Process finished) {
+        try { return String.valueOf(finished.exitValue()); }
+        catch (IllegalThreadStateException stillRunning) { return "未知"; }
     }
 
     private String noAttachableInstance() {

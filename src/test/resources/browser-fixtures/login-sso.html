@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>内网首页</title></head>
+<body>
+<!-- 内网浏览器方案 BR9：首页 → 登录页 → 登录后跳回。「登没登录」看 localStorage 里的 minion-login-user（同一个 Chrome 实例里一直留着） -->
+<h1>内网首页</h1>
+<p id="state"></p>
+<span id="whoami" hidden></span>
+<button id="go-login">去登录</button>
+<button id="go-sso">去单点登录</button>
+<button id="open-app">打开应用</button>
+<div id="status">未操作</div>
+<script>
+  var user = null;
+  try { user = localStorage.getItem('minion-login-user'); } catch (e) { }
+  if (user) {
+    document.getElementById('state').textContent = '已登录';
+    var who = document.getElementById('whoami');
+    who.hidden = false; who.textContent = user;
+    document.getElementById('go-login').hidden = true;
+  } else {
+    document.getElementById('state').textContent = '未登录';
+  }
+  document.getElementById('go-login').onclick = function () { location.href = '/login.html?back=/login-sso.html'; };
+  // 点了之后被带到 SSO 页（会话过期、服务器 302 的样子；这一页没有密码框，只能凭地址认）
+  document.getElementById('go-sso').onclick = function () { location.href = '/sso.html'; };
+  document.getElementById('open-app').onclick = function () { document.getElementById('status').textContent = '点了打开应用'; };
+</script>
+</body>
+</html>

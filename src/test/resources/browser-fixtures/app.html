@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>业务应用</title></head>
+<body>
+<!-- 内网浏览器方案 BR9：登录过期 → 下一次打开被跳到登录页（这里用页面脚本跳，等价于服务器 302 到 SSO） -->
+<h1>业务应用</h1>
+<span id="whoami" hidden></span>
+<button id="save">保存</button>
+<div id="status">未操作</div>
+<script>
+  var user = null;
+  try { user = localStorage.getItem('minion-login-user'); } catch (e) { }
+  if (!user) {
+    document.getElementById('status').textContent = '未登录';
+    location.replace('/login.html?back=/app.html');
+  } else {
+    var who = document.getElementById('whoami');
+    who.hidden = false; who.textContent = user;
+    document.getElementById('save').onclick = function () { document.getElementById('status').textContent = '点了保存'; };
+  }
+</script>
+</body>
+</html>

@@ -37,7 +37,7 @@ public class BrowserActionTool implements Tool {
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -58,6 +58,12 @@ public class BrowserActionTool implements Tool {
             + "重定向到清单之外的页面之后所有动作都不执行（status 里带 policy 和原因；用 open 回到允许的站点）。"
             + "点击的按钮 / 链接文字命中 browser.dangerousPatterns（或 css= 选择器命中）时是危险动作：要先向用户说明并取得同意，带 userConfirmed=true 重新调用，"
             + "由用户在确认卡上决定；没有 userConfirmed、用户不确认、或者当前环境没有确认通道（后台子 Agent）都不执行。每次调用都在审计里留一行摘要。";
+    /** 登录态与人工接管（内网浏览器方案 BR9）：同上 */
+    static final String LOGIN_HELP = "登录：在需要登录的站点上，动手之前先 ensure_login（selector=登录成功后才有的唯一可见元素，比如顶栏的用户名）。已登录直接回 loggedIn=true；"
+            + "没登录就暂停会话，带回原因、resumeToken 和 manualTakeover 提示——告诉用户需要登录，由用户在这个 Chrome 里手工登录（UKey / 验证码 / 账号密码都由人来），"
+            + "登录后带 userConfirmed=true、resumeToken（selector 可以不带，用 ensure_login 给过的锚点）调 resume 继续。"
+            + "地址看着像登录页时（路径里有 login / sso / cas 这类一段，或主机名以 sso / cas / passport / idp 开头），所有页面动作都会这样停下来；"
+            + "status 里的 loginRequired / loginProblem 说明原因。不要替用户填账号密码、不要处理验证码、不要在登录页上想办法绕。";
     @Override public JsonObject schema() {
         JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
@@ -80,9 +86,9 @@ public class BrowserActionTool implements Tool {
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
     private ToolResult run(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
-        // 这三个动作不看暂停状态（暂停了正是要用它们），但和别的动作一样落在本会话绑定的页签上：
+        // 这几个动作不看暂停状态（暂停了正是要用它们），但和别的动作一样落在本会话绑定的页签上：
         // 暂停是按页签记的，页面探测更不能探到别的页签上（2026-12-09 审计 P1 #23）
-        if("status".equals(action)||"manual_takeover".equals(action)||"resume".equals(action)){
+        if("status".equals(action)||"manual_takeover".equals(action)||"resume".equals(action)||"ensure_login".equals(action)){
             return onBoundTab(s,a,new BrowserSession.TabCall<ToolResult>(){
                 @Override public ToolResult run()throws IOException{
                     BrowserReliability r=s.reliability();
@@ -95,12 +101,23 @@ public class BrowserActionTool implements Tool {
                         if(newTabs.size()>0){state.add("newTabs",newTabs);state.addProperty("newTabHint","这个页签在上一次动作之后又开了新窗口；要操作用 switch_tab（传它的 targetId）");}
                         JsonObject dialog=s.pendingDialog();
                         // 页面停在弹窗上时不探页面（探测本身会被弹窗挡住），把弹窗带回去
-                        if(dialog==null)state.add("page",r.probe(selector,frame,false));else state.add("dialog",dialog);
+                        if(dialog==null){
+                            JsonObject page=r.probe(selector,frame,false);state.add("page",page);
+                            // 是不是没登录（内网浏览器方案 BR9）：地址像登录页、或者页面有可见的登录 / 验证码控件；是的话带原因，模型知道该请用户登录
+                            String login=BrowserLogin.problem(text(page,"url"),page);
+                            state.addProperty("loginRequired",login!=null);
+                            if(login!=null)state.addProperty("loginProblem",login);
+                        }else state.add("dialog",dialog);
                         // 配了站点策略时带上放不放行（内网浏览器方案 BR8）：被拒的页面上动作都执行不了，模型在这里看到原因；清单写错了也在这里说
                         if(s.policy().restricted()){JsonObject p=new JsonObject();String refusal=s.policyRefusal();p.addProperty("allowed",refusal==null);p.addProperty("reason",refusal==null?"":refusal);if(!s.policy().problem().isEmpty())p.addProperty("problem",s.policy().problem());state.add("policy",p);}
                         return ok(state);
                     }
                     if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));
+                    // 登录态检查（内网浏览器方案 BR9）：已登录直接回 loggedIn=true；没登录暂停会话并带回原因、resumeToken 和人工接管的提示
+                    if("ensure_login".equals(action)){
+                        JsonObject out=s.ensureLogin(text(a,"selector"),text(a,"frameSelector"));
+                        return BrowserReliability.bool(out,"loggedIn")?ok(out):ToolResult.error(out.toString());
+                    }
                     return ok(r.resume(a));
                 }
             });

@@ -3,12 +3,14 @@ package com.minion.gui.plugin;
 import com.minion.core.tools.browser.ChromeLauncher;
 import org.junit.Test;
 
+import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
 import static org.junit.Assert.*;
 
-/** 浏览器配置弹窗里不依赖 JavaFX 的部分：校验规则、两种模式的提示、给用户看的启动命令、Chrome 探测结果那一行 */
+/** 浏览器配置弹窗里不依赖 JavaFX 的部分：校验规则、两种模式的提示、给用户看的启动命令、Chrome 探测结果那一行、「启动浏览器」的参数和结果提示 */
 public class BrowserConfigDialogTest {
 
     @Test
@@ -89,5 +91,43 @@ public class BrowserConfigDialogTest {
     public void notesTellTheTwoModesApart() {
         assertTrue(BrowserConfigDialog.noteText(false).contains("会被关闭"));
         assertTrue(BrowserConfigDialog.noteText(true).contains("不启动也不关闭"));
+    }
+
+    /** 内网浏览器方案 BR9：「启动浏览器」之后的两句话——启动了就告诉用户去登录（minion 不替他登录）；端口上本来就有就没再启动 */
+    @Test
+    public void launchResultSaysWhetherItStartedAndWhatTheUserShouldDoNext() {
+        String started = BrowserConfigDialog.launchResultText(true, 9333, "109.0.5414.120");
+        assertTrue(started, started.contains("已启动") && started.contains("9333") && started.contains("109.0.5414.120"));
+        assertTrue(started, started.contains("登录一次") && started.contains("用户数据目录") && started.contains("不会替你登录"));
+        String already = BrowserConfigDialog.launchResultText(false, 9333, null);
+        assertTrue(already, already.contains("已经有 Chrome 在运行") && already.contains("没有再启动"));
+        assertFalse(already, already.contains("版本"));
+    }
+
+    /** 「启动浏览器」用的启动器：有界面（给人登录用）、按弹窗里填的端口和用户数据目录，目录空着用默认的 */
+    @Test
+    public void theLaunchButtonStartsAHeadedInstanceWithTheDialogsPortAndProfile() {
+        ChromeLauncher launcher = BrowserConfigDialog.launcherFor("  C:\\chrome\\chrome.exe  ", 9333, " C:\\profiles\\oa ");
+        List<String> command = launcher.attachCommand("C:\\chrome\\chrome.exe");
+        assertEquals(Arrays.asList("C:\\chrome\\chrome.exe", "--remote-debugging-port=9333",
+                "--user-data-dir=" + Paths.get("C:\\profiles\\oa").toAbsolutePath(), "--no-first-run", "--no-default-browser-check"), command);
+        assertEquals("目录空着用默认的", "--user-data-dir=" + Paths.get("./.minion/browser-profile").toAbsolutePath(),
+                BrowserConfigDialog.launcherFor("", 1, "").attachCommand("x").get(2));
+    }
+
+    /** 连点两下「启动浏览器」：上一次还没回来时第二次不起（否则第二个实例会因为用户数据目录被占着马上退出，报出来还像是启动失败）；回来了再点才起 */
+    @Test
+    public void aSecondClickWhileTheFirstLaunchIsStillRunningDoesNotStartAnother() {
+        try {
+            String first = BrowserConfigDialog.launchStartText(9333);
+            assertTrue(first, first.contains("正在启动") && first.contains("9333"));
+            assertNull("上一次还在跑：这次不起", BrowserConfigDialog.launchStartText(9333));
+            assertTrue(BrowserConfigDialog.launchBusyText(9333).contains("正在启动") && BrowserConfigDialog.launchBusyText(9333).contains("请稍等"));
+        } finally {
+            BrowserConfigDialog.launchFinished();   // 启动线程结束时做的也是这一句
+        }
+        String again = BrowserConfigDialog.launchStartText(9333);
+        assertTrue("上一次回来了之后再点：起", again != null && again.contains("正在启动"));
+        BrowserConfigDialog.launchFinished();
     }
 }

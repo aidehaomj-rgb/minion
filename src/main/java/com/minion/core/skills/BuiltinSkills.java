@@ -59,6 +59,7 @@ public final class BuiltinSkills {
               + "等待：用 wait_text / wait_url / wait_gone、wait_selector 的 state=visible|enabled|gone 等明确的条件，不要靠 sleep 蒙时间；network_idle 只说明观察窗口内没有在途请求，不证明业务数据加载完。超时按没等到处理，先看报错里的当前地址再决定下一步。\n"
               + "下载：download_setup（不带 path 是工作区下的 browser-downloads/）→ 点下载 → download_wait 等到完成并核验（路径 / 大小 / SHA-256；unknown / failed 都不算下载成功）。多页表格要一份文件：paginate 带 format=csv 和 outputPath，按主键去重、列按表头对齐。\n"
               + "安全：配置了 browser.allowedOrigins / deniedOrigins 时只操作清单里的站点，open 被拒就停下告诉用户，不要想办法绕。点到文字命中 browser.dangerousPatterns 的按钮（删除、作废、审批通过这类）是危险动作：先向用户说明并取得同意，再带 userConfirmed=true 重新调用，由用户在确认卡上决定；被拒绝就停下如实报告，不换路径再点。\n"
+              + "登录：需要登录的站点先 BrowserAction ensure_login（selector 给一个登录成功后才有的元素，比如顶栏的用户名）。没登录会暂停并带回 resumeToken 和 manualTakeover 提示：告诉用户需要登录，由用户在这个 Chrome 里手工登录（UKey、验证码、账号密码都由人来）；登录后带 userConfirmed=true、resumeToken 调 resume 继续。不要替用户填账号密码、不要处理验证码、登录页上不要操作。\n"
               + "级联、树选择、多选标签这类复合控件不硬编码：click展开 → ax_snapshot取选项 → click目标，一步一步做，每步看回读。"));
         out.add(skill("web-development","在内网构建可离线运行的网页、后台服务和桌面可访问页面",
                 "开发网页时先检查现有项目技术栈。Win7/Python3.7 优先使用兼容版本的 Flask/FastAPI(旧版)或纯 HTML/CSS/JS；不要默认安装最新依赖。\n"

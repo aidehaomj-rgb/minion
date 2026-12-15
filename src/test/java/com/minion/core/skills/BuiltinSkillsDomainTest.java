@@ -108,4 +108,11 @@ public class BuiltinSkillsDomainTest {
         assertTrue(body, body.contains("browser.allowedOrigins / deniedOrigins") && body.contains("不要想办法绕"));
         assertTrue(body, body.contains("browser.dangerousPatterns") && body.contains("userConfirmed=true") && body.contains("确认卡"));
     }
+
+    /** 内网浏览器方案 BR9：登录由人来；ensure_login 暂停后带 userConfirmed + resumeToken 调 resume；不替用户登录 */
+    @Test public void browserAutomationSkillLetsTheUserLogInAndResumesAfterwards() {
+        String body = find("browser-automation").instructions;
+        assertTrue(body, body.contains("ensure_login") && body.contains("resumeToken") && body.contains("manualTakeover"));
+        assertTrue(body, body.contains("不要替用户填账号密码") && body.contains("不要处理验证码"));
+    }
 }

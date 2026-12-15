@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>登录日志</title></head>
+<body>
+<!-- 内网浏览器方案 BR9：地址里带着「login」两个字母的业务页面（登录日志），不能被当成登录页 -->
+<h1>登录日志</h1>
+<table id="logs"><tr><th>时间</th><th>用户</th></tr><tr><td>2026-12-15 08:00</td><td>张三</td></tr></table>
+<button id="export">导出</button>
+<div id="status">未操作</div>
+<script>
+  document.getElementById('export').onclick = function () { document.getElementById('status').textContent = '点了导出'; };
+</script>
+</body>
+</html>

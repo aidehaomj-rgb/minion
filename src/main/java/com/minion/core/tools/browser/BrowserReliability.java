@@ -10,6 +10,8 @@ import java.util.regex.Pattern;
 final class BrowserReliability {
     private final BrowserSession session;
     private String pauseReason = "", token = "", uncertain = "";
+    /** 这一次暂停是为了登录时记下的锚点（登录成功后才有的元素，ensure_login 给的）：resume 不带 selector 就用它（内网浏览器方案 BR9） */
+    private String loginAnchor = "";
     private final JsonArray receipts = new JsonArray();
     BrowserReliability(BrowserSession session) { this.session = session; }
 
@@ -19,11 +21,18 @@ final class BrowserReliability {
                     + "；禁止自动重放，请执行 BrowserAction status / resume 核对");
     }
 
-    JsonObject pause(String reason) {
+    JsonObject pause(String reason) { return pause(reason, null); }
+
+    /** 同上；{@code anchor} 不为 null 时记下这次的登录锚点（null = 保留原来记着的） */
+    JsonObject pause(String reason, String anchor) {
         pauseReason = reason == null || reason.isEmpty() ? "需要人工完成登录/验证码/结果核对" : reason;
         if (token.isEmpty()) token = UUID.randomUUID().toString();
+        if (anchor != null) loginAnchor = anchor;
         JsonObject out = state(); out.addProperty("resumeToken", token); return out;
     }
+
+    /** 这一次暂停记下的登录锚点；没有是空串 */
+    String loginAnchor() { return loginAnchor; }
 
     JsonObject state() {
         JsonObject out = new JsonObject(); out.addProperty("status", pauseReason.isEmpty() && uncertain.isEmpty() ? "ready" : "waiting_user");
@@ -38,15 +47,18 @@ final class BrowserReliability {
                 || token.isEmpty() || !token.equals(text(args, "resumeToken")))
             throw new IOException("需要用户确认及当前 resumeToken，禁止模型自行推断已登录");
         String anchor = text(args, "selector");
+        if (anchor.isEmpty()) anchor = loginAnchor;   // 登录暂停：ensure_login 给过的锚点（内网浏览器方案 BR9）
         if (anchor.isEmpty()) throw new IOException("resume 需要登录后/结果核对后的唯一可见 selector");
         JsonObject scene = probe(anchor, text(args, "frameSelector"), false);
         if (bool(scene, "authRequired") || !bool(scene, "visible")) throw new IOException("人工核对未完成：锚点不可见或仍有登录/验证码");
+        String onLoginPage = BrowserLogin.loginPageReason(text(scene, "url"));   // 锚点可见但人还停在登录页上：不算登录完成
+        if (onLoginPage != null) throw new IOException("人工核对未完成：当前仍在登录页（" + onLoginPage + "）");
         if (!uncertain.isEmpty() && !Arrays.asList("applied", "not_applied").contains(text(args, "resolution")))
             throw new IOException("不确定动作需人工明确 resolution=applied/not_applied；不会自动重放");
         JsonObject receipt = new JsonObject(); receipt.addProperty("kind", "human_reconciliation");
         receipt.addProperty("uncertainAction", uncertain); receipt.addProperty("resolution", text(args, "resolution"));
         receipt.add("page", scene); addReceipt(receipt);
-        pauseReason = ""; uncertain = ""; token = "";
+        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = "";
         JsonObject out = state(); out.add("page", scene); return out;
     }
 
@@ -447,6 +459,8 @@ final class BrowserReliability {
             after = probeAcrossNavigation(receiptSelector, frame, false);
             if (after != null) {
                 if (bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
+                String landed = BrowserLogin.landedOnLoginPage(after);   // 没有密码框的登录页只凭地址认：不用等到回执超时（内网浏览器方案 BR9）
+                if (landed != null) throw new IOException(landed);
                 if (matches(after, receiptText)) return after;
             }
             ArtifactVerifier.pause(100);

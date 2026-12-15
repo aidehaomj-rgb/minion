@@ -26,6 +26,7 @@ import javafx.stage.Window;
 
 import java.io.File;
 import java.nio.file.Paths;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 浏览器工具配置弹窗：path / port / userDataDir / headless / timeoutMs / attach / dialogPolicy，以及站点策略（allowedOrigins / deniedOrigins）、
@@ -33,8 +34,8 @@ import java.nio.file.Paths;
  * 保存即生效——BrowserPlugin.onConfigChanged() 会关掉 minion 自启的 Chrome 并按新配置重建
  * （已打开的页面会丢失，弹窗顶部有明确标注）；附着模式只断开自己的调试连接，不动用户自己的 Chrome。
  *
- * <p>「附着到已有 Chrome」：用户按弹窗给的命令自己启动带调试端口的 Chrome，在里面手工完成一次
- * UKey/SSO 登录，之后 minion 直接连这个端口（登录态留在那个用户数据目录里），不再启动新进程。</p>
+ * <p>「附着到已有 Chrome」：用户点弹窗里的「启动浏览器」（内网浏览器方案 BR9；或者按弹窗给的命令自己启动）得到一个带调试端口的 Chrome，
+ * 在里面手工完成一次 UKey/SSO 登录，之后 minion 直接连这个端口（登录态留在那个用户数据目录里），不再启动新进程。</p>
  */
 public class BrowserConfigDialog {
 
@@ -126,11 +127,15 @@ public class BrowserConfigDialog {
             content.putString(text);
             Clipboard.getSystemClipboard().setContent(content);
         });
+        Button launch = new Button("启动浏览器");
+        launch.getStyleClass().add("btn-ghost");
+        // 只在用户亲手点的时候才启动（内网浏览器方案 BR9）：起一个有界面、可附着的 Chrome 给用户登录用；minion 自己永不替用户启动
+        launch.setOnAction(e -> launchBrowser(path.getText(), port.getText(), userDataDir.getText(), probe));
         Button test = new Button("测试连接");
         test.getStyleClass().add("btn-ghost");
         test.setOnAction(e -> testConnection(port.getText(), probe));
-        HBox actions = new HBox(6, copy, test);
-        VBox attachHelp = new VBox(6, new Label("手工启动指引：在命令行里运行下面这行，在那个 Chrome 里登录一次内网 SSO/UKey，再点「测试连接」"), command, actions, probe);
+        HBox actions = new HBox(6, copy, launch, test);
+        VBox attachHelp = new VBox(6, new Label("点「启动浏览器」（或者在命令行里运行下面这行），在那个 Chrome 里登录一次内网 SSO/UKey，再点「测试连接」"), command, actions, probe);
         attachHelp.setVisible(attach.isSelected());
         attachHelp.setManaged(attach.isSelected());
         attach.selectedProperty().addListener((obs, was, on) -> {
@@ -288,6 +293,66 @@ public class BrowserConfigDialog {
         }, "minion-browser-probe");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    /**
+     * 「启动浏览器」（内网浏览器方案 BR9）：按弹窗里现在填的路径 / 端口 / 用户数据目录起一个有界面、可附着的 Chrome。
+     * 起进程放后台线程，结果回 JavaFX 线程显示。这个实例是用户自己的浏览器，启动之后不记在任何地方、minion 退出时也不关它。
+     */
+    static void launchBrowser(String path, String port, String userDataDir, Label result) {
+        final int p = PluginUi.parsePositiveInt(port);
+        if (p < 0) {
+            result.setText("端口不是正整数");
+            return;
+        }
+        String starting = launchStartText(p);
+        if (starting == null) {   // 上一次还在跑：连点两下不起第二个实例
+            result.setText(launchBusyText(p));
+            return;
+        }
+        result.setText(starting);
+        final ChromeLauncher launcher = launcherFor(path, p, userDataDir);
+        Thread worker = new Thread(() -> {
+            String text;
+            try {
+                text = launchResultText(launcher.launchAttach(), p, launcher.reportedVersion());
+            } catch (Exception e) {
+                text = e.getMessage() == null ? "启动失败" : e.getMessage();
+            } finally {
+                launchFinished();
+            }
+            final String shown = text;
+            Platform.runLater(() -> result.setText(shown));
+        }, "minion-browser-launch");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    /** 「启动浏览器」进行中的标记：启动线程没回来之前，再点也不起（第二个实例会因为用户数据目录被占着马上退出，报出来还像是启动失败） */
+    private static final AtomicBoolean LAUNCHING = new AtomicBoolean(false);
+
+    /** 点「启动浏览器」时先问这一句：返回「正在启动…」那一行 = 这次起；null = 上一次还在跑，这次不起 */
+    static String launchStartText(int port) {
+        return LAUNCHING.compareAndSet(false, true) ? "正在启动 Chrome（端口 " + port + "）…" : null;
+    }
+
+    /** 启动线程结束（成没成都算）之后放开 */
+    static void launchFinished() { LAUNCHING.set(false); }
+
+    /** 上一次还在跑、这次没起时显示的那一句 */
+    static String launchBusyText(int port) { return "Chrome 正在启动（端口 " + port + "），请稍等；启动完这里会换成结果"; }
+
+    /** 「启动浏览器」用的那个启动器：有界面、按弹窗里填的端口和用户数据目录（目录空着用默认的），最多等 30 秒 */
+    static ChromeLauncher launcherFor(String path, int port, String userDataDir) {
+        return new ChromeLauncher(path == null ? "" : path.trim(), port,
+                Paths.get(userDataDir == null || userDataDir.trim().isEmpty() ? "./.minion/browser-profile" : userDataDir.trim()), false, 30000);
+    }
+
+    /** 点了「启动浏览器」之后显示的那一句：启动了 / 端口上本来就有 */
+    static String launchResultText(boolean started, int port, String version) {
+        if (!started) return "端口 " + port + " 上已经有 Chrome 在运行，没有再启动；要登录就在那个窗口里登录";
+        return "已启动带调试端口的 Chrome（端口 " + port + (version == null ? "" : "，版本 " + version) + "）。请在那个 Chrome 里登录一次内网 SSO/UKey，"
+                + "登录态会留在上面的用户数据目录里，之后点「测试连接」或直接保存；minion 不会替你登录";
     }
 
     private static void showError(Label error, String message) {

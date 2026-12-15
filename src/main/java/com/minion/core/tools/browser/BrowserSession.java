@@ -188,6 +188,8 @@ public class BrowserSession {
     /**
      * 自动动作的闸口：暂停 / 不确定闩锁，加上站点策略（内网浏览器方案 BR8）——当前页签在策略拒绝的站点上，什么页面动作都不做。
      * 只读的 status / pageInfo、页签管理（tabs / open / switch_tab）和处理弹窗不走这里，否则被拒之后连「怎么知道怎么回事」「怎么离开」都没了。
+     * 当前页签在登录页上（按地址认，内网浏览器方案 BR9）也在这里停下来：暂停会话、带回 resumeToken，等用户手工登录之后 resume。
+     * 已经暂停 / 不确定的先按原来的话说，不再压一条新的暂停原因。
      */
     public synchronized void assertAutomaticAllowed() throws IOException {
         forgetSettledInterrupted();
@@ -195,10 +197,77 @@ public class BrowserSession {
         // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判
         if (!where.isEmpty()) checkSitePolicy(where);
         reliability().assertAutomaticAllowed();
+        if (!where.isEmpty()) checkLoginPage(where);
     }
 
     /** 只查暂停 / 不确定闩锁（要看别的地址、或者本来就不碰页面的动作用） */
     private void checkLatch() throws IOException { forgetSettledInterrupted(); reliability().assertAutomaticAllowed(); }
+
+    // ==================== 登录态（内网浏览器方案 BR9，2026-12-15） ====================
+
+    /** 需要登录时写在暂停原因后面的那一句：由人登录，模型只负责在登录之后 resume */
+    static final String LOGIN_HINT = "请用户在这个 Chrome 里手工登录（账号、UKey、验证码都由人来），登录完成后用 resume"
+            + "（userConfirmed=true + resumeToken + 登录成功后才有的可见锚点 selector）继续；不要替用户填账号密码、不要处理验证码";
+
+    /** 当前页签在登录页上（只看跟着导航事件记下来的地址，不再问浏览器）：暂停会话，带回状态（含 resumeToken） */
+    private void checkLoginPage(String where) throws IOException {
+        String reason = BrowserLogin.loginPageReason(where);
+        if (reason == null) return;
+        reliability().pause("需要登录：当前在登录页（" + reason + "）：" + where + "。" + LOGIN_HINT);
+        throw new IOException(reliability().state().toString());
+    }
+
+    /**
+     * 登录态检查（{@code ensure_login}）。带了锚点（登录成功后才有的唯一可见元素）就按锚点算：可见 = 已登录；没带按通用规则
+     * （{@link BrowserLogin}：地址像登录页，或者页面有可见的登录 / 验证码控件）。看着是登录了返回 {@code loggedIn=true}；
+     * 否则暂停会话（记下锚点，resume 不带 selector 就用它）并返回 {@code loggedIn=false} + 原因 + resumeToken。不看暂停状态——暂停了正是要用它。
+     * 还没打开任何页面时不暂停，只报「先 open」。
+     */
+    public synchronized JsonObject ensureLogin(String anchor, String frame) throws IOException {
+        forgetSettledInterrupted();
+        JsonObject out = new JsonObject();
+        if (!client.isConnected() || current == null) {
+            out.addProperty("loggedIn", false);
+            out.addProperty("loginProblem", "还没有打开任何页面；先 Browser open，再 ensure_login");
+            return out;
+        }
+        String url = currentPageUrl(), live = "";
+        JsonObject page = null;
+        try {
+            // 页面停在弹窗上时不探（探测本身会被弹窗挡住，内网浏览器方案 BR3）：只按地址判
+            if (client.rawPendingDialog(current.sessionId) == null) {
+                page = reliability().probe("", "", false);
+                live = text(page, "url");
+            }
+        } catch (IOException | RuntimeException probing) { page = null; live = ""; }   // 探不出来（导航途中之类）：只按记下的地址判，不因为探不出来就说没登录
+        if (!live.isEmpty()) url = live;
+        out.addProperty("url", url);
+        String problem;
+        if (anchor != null && !anchor.trim().isEmpty()) {
+            JsonObject scene = reliability().probe(anchor, frame, false);
+            if (BrowserReliability.bool(scene, "visible")) {
+                // 锚点可见：人还停在登录页上的话不算登录完成（有的登录页上也有同名的元素）
+                String onLoginPage = BrowserLogin.loginPageReason(text(scene, "url").isEmpty() ? url : text(scene, "url"));
+                problem = onLoginPage == null ? null : "锚点可见，但当前仍在登录页（" + onLoginPage + "）";
+            } else {
+                String generic = BrowserLogin.problem(url, page);
+                problem = "登录成功后才有的锚点「" + anchor.trim() + "」不可见" + (generic == null ? "" : "；" + generic);
+            }
+        } else problem = BrowserLogin.problem(url, page);
+        if (problem == null) {
+            out.addProperty("loggedIn", true);
+            out.addProperty("basis", anchor != null && !anchor.trim().isEmpty() ? "登录锚点可见"
+                    : "不在登录页、没有可见的登录 / 验证码控件（通用规则，不证明业务上一定已登录；要确定就带 selector 给一个登录成功后才有的锚点）");
+            return out;
+        }
+        JsonObject paused = reliability().pause("需要登录：" + problem + "。" + LOGIN_HINT, anchor);
+        paused.addProperty("loggedIn", false);
+        paused.addProperty("loginProblem", problem);
+        paused.addProperty("url", url);
+        paused.addProperty("manualTakeover", "告诉用户需要登录；用户在这个 Chrome 里手工登录之后，带 userConfirmed=true、resumeToken"
+                + (anchor != null && !anchor.trim().isEmpty() ? "（selector 可以不带，用 ensure_login 给过的锚点）" : " 和登录成功后才有的可见锚点 selector") + " 调 resume");
+        return paused;
+    }
 
     // ==================== 站点策略（内网浏览器方案 BR8，2026-12-15） ====================
 
@@ -908,7 +977,12 @@ public class BrowserSession {
         checkLatch();
         checkSitePolicy(url);
         leaving = true;
-        try { return navigate(url); } finally { leaving = false; }
+        try {
+            String opened = navigate(url);
+            // 打开来就是登录页（登录过期被跳到 SSO 之类）：这一次 open 就带回暂停状态和 resumeToken，不等下一个动作才发现（内网浏览器方案 BR9）
+            checkLoginPage(tabUrl(current));
+            return opened;
+        } finally { leaving = false; }
     }
 
     private String navigate(String url) throws IOException {
@@ -949,6 +1023,8 @@ public class BrowserSession {
     }
 
     public synchronized String refresh() throws IOException {
+        // 开头那一次闸口已经包含「当前在登录页上就停」；刷新 / 后退之后落到登录页的，下一个动作会停下来（不在落地这里再判一次：
+        // 那一刻页面脚本可能还在往登录页跳，地址还没换过来）
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
@@ -1105,7 +1181,8 @@ public class BrowserSession {
     }
 
     /** 当前页面信息:标题 + URL(已连接时实时查询;未连接提示先 open)。页面停在弹窗上时末尾多一行弹窗的 type / message（内网浏览器方案 BR3）；
-     *  站点策略拒绝了这个页面、或者清单写错了的时候末尾多一行原因（BR8——status 不受策略限制，模型 / 用户靠它知道为什么动作都不执行） */
+     *  站点策略拒绝了这个页面、或者清单写错了的时候末尾多一行原因（BR8——status 不受策略限制，模型 / 用户靠它知道为什么动作都不执行）；
+     *  当前页签按地址看着是登录页时也多一行（BR9） */
     public String pageInfo() {
         Tab tab = current;
         if (!client.isConnected() || tab == null) {
@@ -1127,6 +1204,9 @@ public class BrowserSession {
         String refused = policyRefusal();
         if (refused != null) info += "\n站点策略拒绝：" + refused;
         if (!policy.problem().isEmpty()) info += "\n站点策略配置有误（按全部拒绝处理）：" + policy.problem();
+        // 当前页签按地址看着是登录页（内网浏览器方案 BR9）：说一句，模型 / 用户知道接下来该由人登录
+        String loginPage = BrowserLogin.loginPageReason(!tab.url.isEmpty() ? tab.url : currentUrl);
+        if (loginPage != null) info += "\n需要登录：当前在登录页（" + loginPage + "）；由用户在这个 Chrome 里手工登录，之后 BrowserAction resume（resumeToken + 登录成功后才有的锚点 selector）";
         return info;
     }
 
@@ -2341,6 +2421,8 @@ public class BrowserSession {
             after = receiptProbe(args, receiptSelector, false);
             if (BrowserReliability.bool(after, "authRequired"))
                 throw new IOException("动作后登录失效/验证码");
+            String landed = BrowserLogin.landedOnLoginPage(after);   // 没有密码框的登录页只凭地址认：不用等到回执超时（内网浏览器方案 BR9）
+            if (landed != null) throw new IOException(landed);
             if (BrowserReliability.matches(after, text(args, "receiptText"))) return after;
             ArtifactVerifier.pause(100);
         } while (System.nanoTime() < end);

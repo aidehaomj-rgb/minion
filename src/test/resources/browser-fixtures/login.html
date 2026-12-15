@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>登录</title></head>
+<body>
+<!-- 内网浏览器方案 BR9：账号密码登录页（路径的最后一段是 login.html；页面上有可见的密码框）。点「登录」= 登录成功，回到 ?back= 指定的页面 -->
+<h1>登录</h1>
+<input id="user" type="text" placeholder="账号">
+<input id="pass" type="password" placeholder="密码">
+<button id="do-login">登录</button>
+<script>
+  function back() {
+    var b = new URLSearchParams(location.search).get('back');
+    return b && /^\/[A-Za-z0-9_.\/-]*$/.test(b) ? b : '/login-sso.html';
+  }
+  function doLogin() {
+    try { localStorage.setItem('minion-login-user', document.getElementById('user').value || '张三'); } catch (e) { }
+    location.replace(back());
+  }
+  document.getElementById('do-login').onclick = doLogin;
+</script>
+</body>
+</html>

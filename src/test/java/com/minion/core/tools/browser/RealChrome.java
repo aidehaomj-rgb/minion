@@ -111,8 +111,9 @@ final class RealChrome implements AutoCloseable {
         if (closed) return;
         closed = true;
         try { process.destroy(); process.waitFor(); } catch (RuntimeException | InterruptedException ignored) { }
-        // Chrome 的子进程（GPU、渲染器）退出得比主进程慢一点，文件还占着时删不掉：有上限地重试
-        for (int attempt = 0; attempt < 10; attempt++) {
+        // Chrome 的子进程（GPU、渲染器、crashpad）退出得比主进程慢，它们都拿着输出日志的句柄、文件还占着时删不掉：有上限地重试
+        // （最多约 10 秒，删掉了就停），不在系统临时目录里留用户目录
+        for (int attempt = 0; attempt < 50; attempt++) {
             deleteQuietly(profile);
             if (!Files.exists(profile)) return;
             try { Thread.sleep(200); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }

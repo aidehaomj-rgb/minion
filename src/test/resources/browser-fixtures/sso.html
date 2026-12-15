@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>统一身份认证</title></head>
+<body>
+<!-- 内网浏览器方案 BR9：UKey / 扫码这一类登录页——没有密码框，只能靠地址认出来（文件名是 sso.html：有一段是 sso） -->
+<h1>统一身份认证</h1>
+<p>请插入 UKey 后点击登录</p>
+<button id="do-login">UKey 登录</button>
+<script>
+  function back() {
+    var b = new URLSearchParams(location.search).get('back');
+    return b && /^\/[A-Za-z0-9_.\/-]*$/.test(b) ? b : '/login-sso.html';
+  }
+  document.getElementById('do-login').onclick = function () {
+    try { localStorage.setItem('minion-login-user', 'UKey 用户'); } catch (e) { }
+    location.replace(back());
+  };
+</script>
+</body>
+</html>
