@@ -2696,6 +2696,18 @@ public class AgentLoop {
 
     static void appendRequestControl(List<Message> request,String control) { PromptAssembler.appendRequestControl(request, control); }
 
+    /**
+     * 这一轮开头那份稳定的系统提示词。内网浏览器方案 BR12：开关开着、工具表里有浏览器工具和 task 工具时，主 Agent 的后面多一段「派 browser 子 Agent」的规则
+     * （条件不变时这一段字节稳定，不打提示缓存；子 Agent 的提示词走 buildSystemPrompt()，没有这一段）。
+     * 拼在这里而不是写回 runTurn：那个方法有「不超过 250 行、只做编排」的约定（AgentLoopPhaseContractTest）——BR12 把那几行写进了 runTurn，撑到了 253 行，
+     * 阶段 2 收尾的全量回归才查出来。
+     */
+    private String stableSystemPrompt() {
+        String system = promptBuilder.buildStable();
+        if (dispatchesBrowserSubagents()) system += PromptTemplates.browserDispatchSection();
+        return system;
+    }
+
     private void runTurn(String input,List<ImagePart> images,boolean forceNewTask,boolean automatic) {
         boolean waitingFirstTask=session.taskState.objective==null;
         ExecutionMode executionMode = prepareTurn(waitingFirstTask, input, forceNewTask, automatic);
@@ -2810,10 +2822,7 @@ public class AgentLoop {
                     toolSchedulingPolicy=ToolSchedulingPolicy.trialReadBatch(requestToolProfile,requestToolProfile.fingerprint,System.currentTimeMillis());
                     toolPolicyFingerprint=requestToolProfile.fingerprint;
                 }
-                String system = promptBuilder.buildStable();
-                // 内网浏览器方案 BR12：开关开着且工具表里有浏览器工具和 task 工具时，主 Agent 的系统提示词多一段「派 browser 子 Agent」的规则
-                // （条件不变时这一段字节稳定，不打提示缓存；子 Agent 的提示词走 buildSystemPrompt()，没有这一段）
-                if (dispatchesBrowserSubagents()) system += PromptTemplates.browserDispatchSection();
+                String system = stableSystemPrompt();
                 // 前缀稳定模式（context.preservePrefixCache）下记忆索引不拼进 system（保持字节级稳定），改随尾部动态控制块
                 boolean preservePrefix=contextManager!=null&&contextManager.preservePrefixCache();
                 String memoryIndex=com.minion.core.context.MemoryIndex.loadBounded(java.nio.file.Paths.get(workspace.workDir()));
