@@ -96,6 +96,10 @@ final class BrowserReliability {
         if (!expected.isEmpty() && !expected.equals(text(before, "pageVersion"))) throw new IOException("stale_page: 页面版本改变，请重新观察；未执行");
         String receiptSelector = text(args, "receiptSelector");
         if ("click".equals(action)) {
+            // 在新窗口打开的链接 / 表单：这里的点击是脚本点击（e.click()），点了也不会有反应。动作还没发出去，明确说清楚（内网浏览器方案 BR4）
+            String newWindow = session.newWindowTarget(selector, frame);
+            if (!newWindow.isEmpty()) throw new IOException("这个链接会在新窗口打开（target=_blank）：" + newWindow
+                    + "。选择器 click 是脚本点击，带不动新窗口；未执行。请改用 ax_snapshot + ax_click（原生点击）");
             if (receiptSelector.isEmpty()) throw new IOException("click 必须指定动作后 receiptSelector，禁止无回执提交");
             JsonObject prior = probe(receiptSelector, frame, false);
             if (matches(prior, text(args, "receiptText"))) {
@@ -111,6 +115,7 @@ final class BrowserReliability {
         // 在发送前上锁，即使 CDP 响应丢失，也绝不自动再次提交。
         uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
         int dialogMark = session.dialogMark();
+        BrowserSession.PopupWatch popupWatch = "click".equals(action) ? session.beforeClick() : null;   // 之后据此认出新窗口 / 被拦的 window.open
         try {
             JsonObject result = object(session.inspect(script(frame, selector, true,
                     "if(!info.interactive||info.authRequired)throw Error('元素不可交互或登录失效');"
@@ -123,6 +128,7 @@ final class BrowserReliability {
             JsonObject receipt = new JsonObject(); receipt.addProperty("status", "passed"); receipt.addProperty("action", action);
             receipt.addProperty("selector", selector); receipt.add("before", before); receipt.add("after", after);
             receipt.addProperty("observedAt", System.currentTimeMillis());
+            session.notePopups(popupWatch, receipt, false);   // 开没开新窗口、有没有 window.open 被拦
             JsonArray dialogs = session.dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             addReceipt(receipt); uncertain = ""; return receipt;

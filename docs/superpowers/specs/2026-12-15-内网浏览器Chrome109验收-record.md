@@ -20,7 +20,8 @@
 | BR1 | Chrome 路径与版本探测 | 完成（单测 + 本机 Chrome 159 实测；弹窗那一行没有人工点开看过） | 未开始 |
 | BR2 | 离线夹具服务器与夹具页 | 完成（只有测试代码；本机 Chrome 159 无头实例上冒烟 7 项） | — |
 | BR3 | JS 弹窗 | 完成（本机 Chrome 159：alert / confirm / prompt 不再卡住，`dialog_accept` / `dialog_dismiss` 之后接着核对回执；离开确认挡住导航时同样立刻回来，处理后导航继续 / 留在原页） | 未开始 |
-| BR4–BR7 | 新窗口、富控件、等待、下载与导出 | 未开始 | 未开始 |
+| BR4 | 新窗口 / popup 跟踪 | 完成（本机 Chrome 159：新页签在点击结果里带出来、`follow` / `switch_tab` 能跟过去、被拦的 `window.open` 报出来、自己关掉的页签会解绑） | 未开始 |
+| BR5–BR7 | 富控件、等待、下载与导出 | 未开始 | 未开始 |
 | BR8–BR10 | 站点策略 / 审计、登录态与接管、站点锁 | 未开始 | 未开始 |
 | BR11–BR14 | 零配置、browser 子 Agent、浏览器面板、运行面板 | 未开始 | 未开始 |
 | BR15–BR19 | 站点档案、流程、批量、定时、夹具集 | 未开始 | 未开始 |
@@ -34,6 +35,7 @@
 | BR1：Chrome 路径与版本探测 | 本机真探测：路径 `C:\Program Files\Google\Chrome\Application\chrome.exe`（来自 HKLM `App Paths`）、版本 `159.0.8154.58`（来自 `BLBeacon`）、不算老；系统属性指向不存在的文件时退回自动探测。A/B 27 个开关全部转红 | 同上 |
 | BR2：夹具服务器与夹具页 | `BrowserFixtureServerTest` 6 项（不要 Chrome）、`BrowserFixtureSmokeTest` 7 项（本机 Chrome 159 无头实例：页面打得开、原生点击 `isTrusted=true` 并回传、`plain` / `dialog` / `form-controls` / `popup` 四页在 AX 快照里的样子、BR1 的状态文案带真实版本）全过。本机探明：新版无头模式在 `/json/version` 里报 `Chrome/…`；`contenteditable` 的 div 不进 AX 快照 | 实施记录第二十八节 |
 | BR3：JS 弹窗 | 动手前的探针：没有这一包时点下会弹 alert 的按钮，`Input.dispatchMouseEvent` 卡到 20 秒超时，清理命令再各卡 20 秒（60 秒后进入「结果不确定」暂停）。`BrowserDialogTest` 10 项在本机 Chrome 159 上全过：点击约 1 秒内带回弹窗内容、弹窗开着时别的动作被挡、`dialog_accept` 之后页面拿到 `confirm|true` 且回执核对通过、`dialog_dismiss` 之后是 `confirm|false`、prompt 的文字到了页面、`accept` / `dismiss` 两种策略各走各的、挂了离开确认的页面导航时 `open` 立刻带回 `beforeunload` 弹窗——`dialog_accept` 之后到了新页面、`dialog_dismiss` 之后留在原页且页面照常可用。**没有验**：Chrome 109；真实 OA 的确认弹窗；跨进程 iframe 里的弹窗 | 实施记录第二十九节 |
+| BR4：新窗口 / popup 跟踪 | 动手前的探针（独立小程序 + 自己起的无头实例）：原生点击里开的 target=_blank 链接和 `window.open` 都报 `Target.targetCreated` 且带 `openerId`（新页签的地址一开始是空的）；同一次点击里第二个 `window.open` 被拦，被拦时 CDP 没有任何事件或日志；点击后延迟 1 秒的 `window.open` **不**被拦（无头模式下定时器还会被延后）；脚本点击带不动 target=_blank 链接、`window.open` 一律被拦；`Target.setDiscoverTargets` 会把所有类型的 target 都报出来。`BrowserPopupTest` 7 项在本机 Chrome 159 上全过：链接和 `window.open` 开的新页签在点击结果里带出来、`follow` 跟过去、第二个被拦的报 `popupBlocked`、定时器里更晚开的挂到 `status`、选择器路径的拒绝和被拦提示、`switch_tab` 的 `index` / `opener`、绑定的页签自己关掉后解绑回落。**没有验**：Chrome 109；真实 OA 的「详情 / 打印」新窗口；跨进程 iframe 里调用的 `window.open`（只装得到顶层文档的观察器） | 实施记录第三十节 |
 | 本机 Chrome 159 无头实例上的真实 CDP 链路（弹窗、新窗口、富控件……） | 既有 10 项（iframe、原生输入、上传、页签隔离、附着）通过；弹窗、新窗口、富控件等 BR3 起才有 | BR2 起 |
 
 ## 三、内网验收表（Win7 SP1 x64 + Chrome 109 + 真实 OA / 一个业务页）

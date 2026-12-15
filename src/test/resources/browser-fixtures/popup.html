@@ -3,10 +3,12 @@
 <head><meta charset="utf-8"><title>新窗口夹具</title></head>
 <body>
 <h1>新窗口夹具</h1>
-<p>链接是 target=_blank；两个按钮分别用 window.open 在用户手势里、和延迟 1 秒之后（没有用户手势）打开 /plain.html。</p>
+<p>链接是 target=_blank。三个按钮都用 window.open 打开 /plain.html：第一个在点击里开；第二个等 1 秒再开（定时器里开，可能比点击晚一阵）；第三个连开两个——同一次点击里第二个会被浏览器拦下。</p>
 <p><a id="blank" href="/plain.html" target="_blank">新窗口链接</a></p>
 <button id="open">window.open</button>
-<button id="delayed">延迟打开（会被拦截）</button>
+<button id="delayed">延迟打开（定时器）</button>
+<button id="nested">连开两个（第二个被拦）</button>
+<button id="selfClosing">开完就关</button>
 <div id="log">init</div>
 <script>
 (function () {
@@ -15,6 +17,7 @@
     log.textContent = s;
     try { fetch('/__report/popup', { method: 'POST', body: s }); } catch (e) { }
   }
+  document.getElementById('blank').addEventListener('click', function () { report('blank|clicked'); });
   document.getElementById('open').addEventListener('click', function () {
     var w = window.open('/plain.html', '_blank');
     report('open|' + (w ? 'opened' : 'blocked'));
@@ -25,6 +28,16 @@
       var w = window.open('/plain.html', '_blank');
       report('delayed|' + (w ? 'opened' : 'blocked'));
     }, 1000);
+  });
+  document.getElementById('nested').addEventListener('click', function () {
+    var a = window.open('/plain.html', '_blank');
+    var b = window.open('/plain.html', '_blank');
+    report('nested|' + (a ? 'opened' : 'blocked') + '|' + (b ? 'opened' : 'blocked'));
+  });
+  document.getElementById('selfClosing').addEventListener('click', function () {
+    var w = window.open('/plain.html', '_blank');
+    report('selfClosing|' + (w ? 'opened' : 'blocked'));
+    if (w) setTimeout(function () { w.close(); }, 1500);   // 新页签开出来 1.5 秒后自己关掉
   });
 })();
 </script>

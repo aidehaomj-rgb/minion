@@ -66,6 +66,21 @@ public class CdpClient extends WebSocketListener {
 
     public void setSessionListener(SessionListener listener) { this.sessionListener = listener; }
 
+    /**
+     * 浏览器级的 target 发现事件（Target.setDiscoverTargets 之后才来）：Target.targetCreated / targetInfoChanged / targetDestroyed（内网浏览器方案 BR4）。
+     * 在 OkHttp 的读线程上调，实现里只碰并发表。这三种事件只交给监听者，不进 {@link #events} 环形缓冲、也不占事件序号——
+     * 否则它们会把网络 / 下载事件挤出缓冲，让「事件缓冲已截断」的判断误报。
+     */
+    public interface TargetListener {
+        void targetCreated(JsonObject targetInfo);
+        void targetInfoChanged(JsonObject targetInfo);
+        void targetDestroyed(String targetId);
+    }
+
+    private volatile TargetListener targetListener;
+
+    public void setTargetListener(TargetListener listener) { this.targetListener = listener; }
+
     /** 切换默认会话（附着到别的页签时调用）；事件查询 events/eventsSince 只看默认会话的事件。 */
     public void setDefaultSession(String sessionId) { defaultSessionId = sessionId == null || sessionId.isEmpty() ? null : sessionId; }
 
@@ -266,6 +281,7 @@ public class CdpClient extends WebSocketListener {
                     synchronized (p) { p.result = msg; p.notifyAll(); }
                 }
             } else if (msg.has("method")) {
+                if (notifyTargetListener(msg)) return;
                 msg.addProperty("__minionSequence", eventSequence.incrementAndGet());
                 msg.addProperty("__minionReceivedAt", System.currentTimeMillis());
                 events.add(msg);
@@ -274,6 +290,28 @@ public class CdpClient extends WebSocketListener {
                 noteDialog(msg);
             }
         } catch (Exception ignored) { } // 非 JSON 消息忽略
+    }
+
+    /** target 发现事件交给监听者；是发现事件且有人监听 = true（调用方就不把它当普通事件记了） */
+    private boolean notifyTargetListener(JsonObject msg) {
+        TargetListener listener = targetListener;
+        if (listener == null) return false;
+        String method = value(msg, "method");
+        boolean created = "Target.targetCreated".equals(method), changed = "Target.targetInfoChanged".equals(method);
+        if (!created && !changed && !"Target.targetDestroyed".equals(method)) return false;
+        JsonObject p = msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
+        try {
+            if (created || changed) {
+                JsonObject info = p.has("targetInfo") && p.get("targetInfo").isJsonObject() ? p.getAsJsonObject("targetInfo") : null;
+                if (info != null) {
+                    if (created) listener.targetCreated(info); else listener.targetInfoChanged(info);
+                }
+            } else {
+                String targetId = value(p, "targetId");
+                if (!targetId.isEmpty()) listener.targetDestroyed(targetId);
+            }
+        } catch (RuntimeException listenerBug) { return true; }   // 监听者出错不能连累读线程
+        return true;
     }
 
     private void notifySessionListener(JsonObject msg) {

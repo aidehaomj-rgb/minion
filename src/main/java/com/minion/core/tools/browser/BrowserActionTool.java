@@ -32,12 +32,12 @@ public class BrowserActionTool implements Tool {
     public BrowserActionTool(BrowserManager manager,Workspace workspace) { this(manager,workspace,null); }
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。"; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"; }
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
-        for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
-        for(String k:Arrays.asList("interactive","userConfirmed","switch")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
+        for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
+        for(String k:Arrays.asList("interactive","userConfirmed","switch","follow")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
     }
     @Override public ToolResult execute(JsonObject args) {
         BrowserSession session=manager==null?fixed:manager.session();
@@ -55,6 +55,10 @@ public class BrowserActionTool implements Tool {
                     if("status".equals(action)){
                         s.forgetSettledInterrupted();   // 弹窗被用户自己关了：被打断的动作转成带 resumeToken 的暂停，这里才看得到
                         JsonObject state=r.state();
+                        state.addProperty("tab",s.currentTabId());   // 现在落在哪个页签上（新窗口跟过去之后靠它确认）
+                        // 上一次动作之后这个页签又开了新窗口（比如定时器里的 window.open）：在这里补报，报过一次就不再报
+                        JsonArray newTabs=s.pendingPopups();
+                        if(newTabs.size()>0){state.add("newTabs",newTabs);state.addProperty("newTabHint","这个页签在上一次动作之后又开了新窗口；要操作用 switch_tab（传它的 targetId）");}
                         JsonObject dialog=s.pendingDialog();
                         // 页面停在弹窗上时不探页面（探测本身会被弹窗挡住），把弹窗带回去
                         if(dialog==null)state.add("page",r.probe(selector,frame,false));else state.add("dialog",dialog);
@@ -78,7 +82,8 @@ public class BrowserActionTool implements Tool {
             if(!id.isEmpty()&&a.has("switch")&&a.get("switch").getAsBoolean()){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}
             return ToolResult.success(out);
         }
-        if("switch_tab".equals(action)){String out=s.switchTab(text(a,"targetId"),latch);if(handle!=null)handle.bind(text(a,"targetId"));return ToolResult.success(out);}
+        // switch_tab：targetId 原样；或者 opener = 打开它的页签；或者 index = 页签清单里第几个（内网浏览器方案 BR4）
+        if("switch_tab".equals(action)){String target=s.resolveTabRef(text(a,"targetId"),integer(a,"index",0),text(a,"opener"));String out=s.switchTab(target,latch);if(handle!=null)handle.bind(target);return ToolResult.success(out);}
         if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId"),latch));
         final JsonObject args=a;
         // 页面弹出的 alert / confirm / prompt：处理它（prompt 可带 promptText；被它打断的动作在这里接着做完）。
@@ -126,12 +131,12 @@ public class BrowserActionTool implements Tool {
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(d.querySelectorAll('a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
         if(!text(a,"ref").isEmpty()) {
             if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action))
-                return outcome(s.accessibilityAction(action,a));
+                return outcome(follow(s,a,s.accessibilityAction(action,a)));
             return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view/upload");
         }
         if(selector.isEmpty())return ToolResult.error(action+" 需要 selector 参数");
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(r.waitFor(selector,frame,!a.has("interactive")||a.get("interactive").getAsBoolean(),integer(a,"timeoutMs",10000)));
-        if(Arrays.asList("click","type","select").contains(action))return outcome(r.act(action,a));
+        if(Arrays.asList("click","type","select").contains(action))return outcome(follow(s,a,r.act(action,a)));
         if("text".equals(action))return ok(r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000)));
         if("table".equals(action)||"table_export".equals(action)){
             r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000));
@@ -249,6 +254,22 @@ public class BrowserActionTool implements Tool {
     private boolean allowed(Path p){return workspace!=null&&PathsGuard.inside(workspace.workDir(),p);}
     /** 动作的结果：被页面弹窗打断（waiting_user）不算成功——模型得先去处理弹窗，不能当成「点过了」 */
     private static ToolResult outcome(JsonObject o){return "waiting_user".equals(text(o,"status"))?ToolResult.error(o.toString()):ok(o);}
+    /** click 带 follow=true 且真的开了新页签：切过去，本会话的页签绑定也改过去（内网浏览器方案 BR4）。没开新页签时 follow 不起作用 */
+    private JsonObject follow(BrowserSession s,JsonObject a,JsonObject out)throws IOException{
+        if(out==null||!a.has("follow")||!a.get("follow").getAsBoolean()||!out.has("newTab"))return out;
+        String target=text(out.getAsJsonObject("newTab"),"targetId");
+        if(target.isEmpty())return out;
+        // 点击本身已经成功了：新页签刚开就自己关掉之类的情况，跟不过去就如实说跟不过去，不能把这次点击报成失败
+        try{s.switchTab(target,handle==null?null:handle.targetId());}
+        catch(IOException|RuntimeException gone){
+            out.addProperty("followed",false);
+            out.addProperty("followError",gone.getMessage()==null?gone.toString():gone.getMessage());
+            return out;
+        }
+        if(handle!=null)handle.bind(target);
+        out.addProperty("followed",true);
+        return out;
+    }
     private static ToolResult result(JsonObject o){return "passed".equals(text(o,"status"))?ok(o):ToolResult.error(o.toString());}
     private static ToolResult ok(JsonObject o){return ToolResult.success(o.toString());}
     private static String js(String s){return BrowserReliability.js(s);}

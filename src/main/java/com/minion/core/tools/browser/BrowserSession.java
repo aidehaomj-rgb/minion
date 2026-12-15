@@ -99,6 +99,32 @@ public class BrowserSession {
     /** 这次运行里替用户处理过的弹窗（最多留 20 条，给动作结果带上） */
     private final JsonArray handledDialogs = new JsonArray();
 
+    // ==================== 新窗口 / popup 跟踪（内网浏览器方案 BR4，2026-12-15） ====================
+    /** 发现到的一个页面 target（只记 type=page）：最新的 targetInfo、第一次看到的时间、是不是已经关了 */
+    private static final class SeenPage {
+        final JsonObject info;
+        final long born;
+        /** 收到过它的 targetDestroyed。关了的还留一小会儿：刚开就自己关掉的新窗口，点击结果里也要说一声 */
+        volatile boolean closed;
+        SeenPage(JsonObject info, long born) { this.info = info; this.born = born; }
+    }
+    /** 发现到的页面 target：targetId → 记录。读线程写、别的线程读，所以用并发表 */
+    private final ConcurrentMap<String, SeenPage> pages = new ConcurrentHashMap<String, SeenPage>();
+    private volatile boolean discoveryOn;
+    /** 每个页签「已经报告过的新窗口」报到什么时候（born 时间），免得同一个新窗口在每次结果里都出现 */
+    private final Map<String, Long> popupsReportedUpTo = new LinkedHashMap<String, Long>();
+    /**
+     * 点击之后最多再等这么久看有没有新页签冒出来。新页签是在点击的处理里同步开的，等回执的那几个来回早就够它报到了，
+     * 这里只是兜住调度上的零头；不给长是为了不让每一次普通点击都白等。更晚才开的（定时器里的 window.open）挂到这个页签的下一次 status 上
+     */
+    private static final long POPUP_WAIT_MS = 80;
+    /** 页面上的 window.open 观察器：幂等，不改返回值，只记「调过、开没开成」。只看得到顶层文档里的调用 */
+    private static final String POPUP_OBSERVER = "(function(){try{"
+            + "if(!window.__minionOpenLog){var log=[];var nativeOpen=window.open;"
+            + "window.open=function(){var w;try{w=nativeOpen.apply(this,arguments);}catch(e){log.push({url:String(arguments[0]),opened:false});throw e;}"
+            + "log.push({url:String(arguments[0]),opened:!!w});return w;};window.__minionOpenLog=log;}"
+            + "return window.__minionOpenLog.length;}catch(e){return -1;}})()";
+
     /** 快照时的一个 frame：frameId 是 CDP 标识，sessionId 为 null 表示与页签同会话（进程内 iframe） */
     static final class FrameInfo {
         String frameId = "", parentId = "", url = "", sessionId;
@@ -160,7 +186,7 @@ public class BrowserSession {
     public synchronized boolean isFlatten() { return flatten; }
 
     /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
-    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); }
+    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
 
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
@@ -181,6 +207,47 @@ public class BrowserSession {
                 if (tab != null && sessionId.equals(tab.sessionId)) tab.detached = true;
             }
         });
+        // 页面 target 的开、变、关（Target.setDiscoverTargets 之后才有）：只碰并发表，读线程上不能去拿会话的锁
+        client.setTargetListener(new CdpClient.TargetListener() {
+            @Override public void targetCreated(JsonObject info) { notePage(info); }
+            @Override public void targetInfoChanged(JsonObject info) { notePage(info); }
+            @Override public void targetDestroyed(String targetId) { SeenPage gone = pages.get(targetId); if (gone != null) gone.closed = true; }
+        });
+    }
+
+    private void notePage(JsonObject info) {
+        if (!"page".equals(value(info, "type"))) return;   // 发现事件里还有 service worker、地址栏下拉之类的 target，一律不记
+        String id = value(info, "targetId");
+        if (id.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        SeenPage old = pages.get(id);
+        pages.put(id, new SeenPage(info, old == null ? now : old.born));
+        pruneClosed(now);
+    }
+
+    /** 关掉的页面记录：留一分钟、最多 20 个，表不会一直长 */
+    private void pruneClosed(long now) {
+        if (pages.size() <= 20) return;
+        for (Map.Entry<String, SeenPage> e : pages.entrySet())
+            if (e.getValue().closed && now - e.getValue().born > 60000) pages.remove(e.getKey());
+        if (pages.size() <= 20) return;
+        for (Map.Entry<String, SeenPage> e : pages.entrySet())
+            if (e.getValue().closed) pages.remove(e.getKey());
+    }
+
+    /** 打开 target 发现（只在连着浏览器级端点时）。拿不到也不影响别的功能，只是点击结果里不再带新窗口 */
+    private void enableTargetDiscovery() {
+        try {
+            JsonObject p = new JsonObject(); p.addProperty("discover", true);
+            browserCommand("Target.setDiscoverTargets", p);
+            JsonArray infos = browserCommand("Target.getTargets", new JsonObject()).getAsJsonArray("targetInfos");
+            if (infos != null) for (JsonElement e : infos) if (e.isJsonObject()) notePage(e.getAsJsonObject());
+            discoveryOn = true;
+        } catch (IOException | RuntimeException unavailable) { discoveryOn = false; }
+    }
+
+    private void forgetPages() {
+        pages.clear(); popupsReportedUpTo.clear(); discoveryOn = false;
     }
 
     // 注意:AgentLoop 同回合并行执行工具,公开方法用 synchronized 串行化,
@@ -210,7 +277,8 @@ public class BrowserSession {
         frameBySession.clear();
         autoAttachRequested.clear();
         current = null;
-        if (flatten) ensureCurrentTab();
+        forgetPages();
+        if (flatten) { enableTargetDiscovery(); ensureCurrentTab(); }
         else current = new Tab("", null);
     }
 
@@ -994,10 +1062,205 @@ public class BrowserSession {
         return "下载目录已配置（不表示已下载）: "+path+"；完成需download_status校验CDP completed、真实稳定文件与SHA-256；旧Chrome无下载事件时为unknown";
     }
 
+    /** 页签清单：一行一个页签「id  标题  地址」；由某个页签打开的新窗口在行尾多一段「opener=<打开它的页签>」（内网浏览器方案 BR4） */
     public synchronized String tabs() throws IOException {
-        JsonArray pages=JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();StringBuilder out=new StringBuilder();
-        for(JsonElement e:pages){JsonObject p=e.getAsJsonObject();if(!"page".equals(value(p,"type")))continue;out.append(value(p,"id")).append("  ").append(value(p,"title")).append("  ").append(value(p,"url")).append('\n');}
+        JsonArray listed=JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();StringBuilder out=new StringBuilder();
+        for(JsonElement e:listed){JsonObject p=e.getAsJsonObject();if(!"page".equals(value(p,"type")))continue;
+            out.append(value(p,"id")).append("  ").append(value(p,"title")).append("  ").append(value(p,"url"));
+            SeenPage seen=pages.get(value(p,"id"));
+            String opener=seen==null?"":value(seen.info,"openerId");
+            if(!opener.isEmpty())out.append("  opener=").append(opener);
+            out.append('\n');}
         return out.length()==0?"没有标签页":out.toString().trim();
+    }
+
+    // ==================== 新窗口 / popup 跟踪（内网浏览器方案 BR4，2026-12-15） ====================
+
+    /** 一次点击开始之前记下的几样，点击之后据此判断「开没开新窗口、有没有 window.open 被拦」 */
+    static final class PopupWatch {
+        final long since = System.currentTimeMillis();
+        /** 页面上的 window.open 观察器里已经有几条；-1 = 观察器装不上（这个页面就没法知道有没有被拦） */
+        int observed = -1;
+    }
+
+    /** 点击之前调（只对 click）：记下时间，并在页面的顶层文档里装 window.open 观察器 */
+    PopupWatch beforeClick(Tab tab) {
+        PopupWatch w = new PopupWatch();
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("expression", POPUP_OBSERVER);
+            params.addProperty("returnByValue", true);
+            w.observed = integer(cmd(tab, "Runtime.evaluate", params).getAsJsonObject("result"), "value", -1);
+        } catch (IOException | RuntimeException notInstallable) { w.observed = -1; }
+        return w;
+    }
+
+    /**
+     * 点击之后调：结果里挂上这次点击打开的新页签（newTab）和被浏览器拦下的 window.open（popupBlocked）。
+     * 新页签一般在点击的当下就开，这里只再有上限地等一小会儿；定时器里更晚才开的，挂到这个页签之后的 status 上。
+     *
+     * @param nativeInput 这一下是不是原生输入（false = 脚本点击，本身就带不动新窗口，提示语不一样）
+     */
+    JsonObject notePopups(Tab tab, PopupWatch w, JsonObject out, boolean nativeInput) {
+        JsonArray opened = new JsonArray();
+        long end = System.currentTimeMillis() + POPUP_WAIT_MS;
+        do {
+            opened = popupsOpenedBy(tab, w.since);
+            // 新页签刚建出来时地址还是空的，随后才有：有上限地等它把地址补上
+            boolean settled = opened.size() > 0 && !value(opened.get(0).getAsJsonObject(), "url").isEmpty();
+            if (settled || System.currentTimeMillis() >= end) break;
+            try { ArtifactVerifier.pause(20); } catch (IOException interrupted) { break; }   // 等待被打断就不等了：动作本身已经做完
+        } while (true);
+        if (opened.size() > 0) {
+            out.add("newTab", opened.get(0));
+            if (opened.size() > 1) out.addProperty("moreNewTabs", opened.size() - 1);
+            boolean closed = opened.get(0).getAsJsonObject().get("closed") != null && opened.get(0).getAsJsonObject().get("closed").getAsBoolean();
+            out.addProperty("hint", closed
+                    ? "这次点击打开的新页签已经自己关掉了（newTab.closed=true）。内容没留下就不用跟；要用 click 的 follow=true 才能在它开着的时候跟过去"
+                    : "这次点击打开了新页签（newTab）。要操作它：switch_tab 传 targetId 或 opener=" + tab.targetId
+                      + "；click 带 follow=true 可以直接跟过去。不跟就还留在这个页签");
+            markPopupsReported(tab);
+        }
+        JsonArray blocked = blockedOpens(tab, w);
+        if (blocked.size() > 0) {
+            out.add("popupBlocked", blocked);
+            out.addProperty("popupHint", nativeInput
+                    ? "页面调用 window.open 被浏览器拦下了（一次用户手势只放行一个弹窗）。需要那个页面就用 new_tab 直接打开它的地址"
+                    : "页面调用 window.open 被浏览器拦下了：选择器 click 是脚本点击，没有用户手势。改用 ax_snapshot + ax_click（原生点击），或用 new_tab 直接打开它的地址");
+        }
+        return out;
+    }
+
+    /**
+     * 这个页签打开的、born 不早于 since、还没报告过的新页签（刚开就关了的也算，带 closed=true）。
+     * 带 openerId 的是确定的；没带 openerId（noopener）但窗口里只新开了这一个，也算它，标 inferred
+     */
+    private JsonArray popupsOpenedBy(Tab tab, long since) {
+        Long upTo = popupsReportedUpTo.get(tab.targetId);
+        long reportedUpTo = upTo == null ? Long.MIN_VALUE : upTo;
+        String bestId = "", onlyId = "";
+        SeenPage best = null, onlyFresh = null;
+        int fresh = 0;
+        for (Map.Entry<String, SeenPage> e : pages.entrySet()) {
+            SeenPage p = e.getValue();
+            if (p.born < since || p.born <= reportedUpTo || e.getKey().equals(tab.targetId)) continue;
+            fresh++;
+            if (tab.targetId.equals(value(p.info, "openerId"))) {
+                if (best == null || p.born < best.born) { best = p; bestId = e.getKey(); }
+            } else if (onlyFresh == null) { onlyFresh = p; onlyId = e.getKey(); }
+        }
+        JsonArray out = new JsonArray();
+        if (best != null) out.add(popupSummary(bestId, best));
+        else if (fresh == 1 && onlyFresh != null) { JsonObject inferred = popupSummary(onlyId, onlyFresh); inferred.addProperty("inferred", true); out.add(inferred); }
+        return out;
+    }
+
+    private JsonObject popupSummary(String targetId, SeenPage p) {
+        JsonObject out = new JsonObject();
+        out.addProperty("targetId", targetId);
+        out.addProperty("url", value(p.info, "url"));
+        out.addProperty("title", value(p.info, "title"));
+        String opener = value(p.info, "openerId");
+        if (!opener.isEmpty()) out.addProperty("openerId", opener);
+        if (p.closed) out.addProperty("closed", true);
+        return out;
+    }
+
+    private void markPopupsReported(Tab tab) {
+        long now = System.currentTimeMillis();
+        Long upTo = popupsReportedUpTo.get(tab.targetId);
+        if (upTo == null || now > upTo) popupsReportedUpTo.put(tab.targetId, now);
+    }
+
+    /** 当前页签打开的、还开着、还没报告过的新窗口（上一次动作之后更晚才开的，比如定时器里的 window.open）；给 status 用 */
+    public synchronized JsonArray pendingPopups() {
+        JsonArray out = new JsonArray();
+        if (current == null || current.targetId.isEmpty()) return out;
+        Long upTo = popupsReportedUpTo.get(current.targetId);
+        long reportedUpTo = upTo == null ? Long.MIN_VALUE : upTo;
+        for (Map.Entry<String, SeenPage> e : pages.entrySet()) {
+            SeenPage p = e.getValue();
+            if (p.closed || p.born <= reportedUpTo || !current.targetId.equals(value(p.info, "openerId"))) continue;
+            out.add(popupSummary(e.getKey(), p));
+        }
+        if (out.size() > 0) markPopupsReported(current);
+        return out;
+    }
+
+    /** 观察器里这次点击之后新增的「没开成」的 window.open */
+    private JsonArray blockedOpens(Tab tab, PopupWatch w) {
+        JsonArray out = new JsonArray();
+        if (w.observed < 0) return out;
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("expression", "(function(){try{return window.__minionOpenLog?window.__minionOpenLog.slice(" + w.observed + "):[];}catch(e){return [];}})()");
+            params.addProperty("returnByValue", true);
+            JsonElement seen = cmd(tab, "Runtime.evaluate", params).getAsJsonObject("result").get("value");
+            if (seen != null && seen.isJsonArray())
+                for (JsonElement e : seen.getAsJsonArray()) {
+                    if (!e.isJsonObject() || !e.getAsJsonObject().has("opened") || e.getAsJsonObject().get("opened").getAsBoolean()) continue;
+                    JsonObject call = new JsonObject();
+                    call.addProperty("url", value(e.getAsJsonObject(), "url"));
+                    out.add(call);
+                }
+        } catch (IOException | RuntimeException unreadable) { /* 读不到就不报拦截，不影响动作结果 */ }
+        return out;
+    }
+
+    /** 给选择器路径（BrowserReliability.act）用的两个入口：都作用在会话当前页签上 */
+    PopupWatch beforeClick() { return current == null ? null : beforeClick(current); }
+
+    /** 当前页签的 targetId（直连的老路径上是空串） */
+    public synchronized String currentTabId() { return current == null ? "" : current.targetId; }
+
+    void notePopups(PopupWatch w, JsonObject out, boolean nativeInput) {
+        if (w != null && current != null) notePopups(current, w, out, nativeInput);
+    }
+
+    /**
+     * 选择器点中的东西会不会在新窗口打开（链接 / 表单的 target=_blank）：会的话返回它的地址，不会返回空串。
+     * 选择器 click 是脚本点击，这类链接点了也不会有反应（本机 Chrome 159 实测），所以要提前拦下来
+     */
+    String newWindowTarget(String selector, String frame) throws IOException {
+        String found = inspect(BrowserReliability.script(frame, selector, true,
+                "var t=String((e&&e.target)||'').toLowerCase();if((e.tagName==='A'||e.tagName==='AREA')&&(t==='_blank'||t==='blank'))return {minionNewWindow:String(e.href||'')};"
+                        + "if(e.tagName==='FORM'&&(t==='_blank'||t==='blank'))return {minionNewWindow:String(e.action||'')};return {minionNewWindow:''};"));
+        // inspect() 回的是求值结果的 JSON 文本：只认带 minionNewWindow 这个键的对象（那个链接的地址），别的返回值一律当「不是新窗口链接」
+        try {
+            JsonElement v = found == null ? null : new JsonParser().parseString(found);
+            if (v != null && v.isJsonObject() && v.getAsJsonObject().has("minionNewWindow") && v.getAsJsonObject().get("minionNewWindow").isJsonPrimitive())
+                return v.getAsJsonObject().get("minionNewWindow").getAsString().trim();
+        } catch (RuntimeException notJson) { }
+        return "";
+    }
+
+    /**
+     * switch_tab 的参数解析：targetId 原样；否则 opener = 打开它的页签（取最新的那个）；否则 index = 页签清单里的第几个（从 1 起）。
+     * 返回要切到的 targetId；指不出来就报错
+     */
+    public synchronized String resolveTabRef(String targetId, int index, String opener) throws IOException {
+        if (targetId != null && !targetId.trim().isEmpty()) return targetId.trim();
+        if (opener != null && !opener.trim().isEmpty()) {
+            String newestId = "";
+            long newestBorn = Long.MIN_VALUE;
+            for (Map.Entry<String, SeenPage> e : pages.entrySet()) {
+                SeenPage p = e.getValue();
+                if (p.closed || !opener.trim().equals(value(p.info, "openerId")) || p.born <= newestBorn) continue;
+                newestBorn = p.born; newestId = e.getKey();
+            }
+            if (newestId.isEmpty()) throw new IOException("没有由 " + opener.trim() + " 打开的新页签（可能已经关了）；用 tabs 看看现有页签");
+            return newestId;
+        }
+        if (index >= 1) {
+            int n = 0;
+            for (JsonElement e : JsonParser.parseString(launcher.pagesJson()).getAsJsonArray()) {
+                JsonObject p = e.getAsJsonObject();
+                if (!"page".equals(value(p, "type"))) continue;
+                if (++n == index) return value(p, "id");
+            }
+            throw new IOException("页签清单里没有第 " + index + " 个页签（一共 " + n + " 个）");
+        }
+        throw new IOException("switch_tab 需要 targetId、index（页签清单里第几个，从 1 起）或 opener（打开它的页签的 targetId）");
     }
 
     public synchronized String newTab(String url) throws IOException {
@@ -1426,6 +1689,7 @@ public class BrowserSession {
         boolean deferredRelease = false;
         int dialogMark = dialogMark();
         Plan plan = null;
+        PopupWatch popupWatch = null;   // 只有点击才有：动作发出去之前记下「已知的页签」，之后据此认出新窗口（内网浏览器方案 BR4）
         try {
             JsonObject resolve = new JsonObject();
             resolve.addProperty("backendNodeId", target.backendNodeId);
@@ -1451,6 +1715,7 @@ public class BrowserSession {
                 reliability().beginUncertain("ax_" + action + ":" + target.ref);
                 uncertainStarted = true;
             }
+            if ("click".equals(action)) popupWatch = beforeClick(tab);
             JsonObject observed = executeRef(tab, target, objectGroup, plan, action, value, files(args));
             if (!"true".equals(value(observed, "executed"))) {
                 if (uncertainStarted) {
@@ -1483,6 +1748,7 @@ public class BrowserSession {
             receipt.add("executedNode", observed);
             JsonArray dialogs = dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
+            if (popupWatch != null) notePopups(tab, popupWatch, receipt, plan != null && plan.nativeInput);   // 开没开新窗口、有没有 window.open 被拦
             reliability().addReceipt(receipt);
             return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
