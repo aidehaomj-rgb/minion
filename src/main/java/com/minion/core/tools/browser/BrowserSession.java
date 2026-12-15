@@ -2529,6 +2529,58 @@ public class BrowserSession {
         return downloadStatus(guid,file,timeoutMs,allowed,null);
     }
 
+    /**
+     * 等一个下载到终态（内网浏览器方案 BR7）：guid 为空 = 配置下载目录之后最近开始的那个下载。
+     * 到 completed 就走 {@link #downloadStatus} 的那套核验（文件稳定、大小和浏览器报的对得上、不是配置前就有的旧文件、SHA-256）；
+     * canceled 回 failed；等到超时还没有终态（或者根本没看到下载开始）回 unknown——不猜它成没成。
+     */
+    public synchronized JsonObject downloadWait(String guid, Path dir, int timeoutMs, java.util.function.Predicate<Path> allowed,
+                                                 com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception {
+        if (downloadDirectory == null) throw new IOException("请先配置受控下载目录（download_setup）");
+        if (!downloadDirectory.equals(dir.toAbsolutePath().normalize()))
+            throw new IOException("下载目录和 download_setup 配置的不一样（配置的是 " + downloadDirectory + "）");
+        long end = BrowserReliability.deadline(timeoutMs), started = System.nanoTime();
+        JsonObject seen;
+        String state = "";
+        do {
+            seen = latestDownload(guid);
+            state = seen.has("progress") ? value(seen.getAsJsonObject("progress"), "state") : "";
+            if ("completed".equals(state) || "canceled".equals(state)) {
+                JsonObject begin = seen.getAsJsonObject("download"), progress = seen.getAsJsonObject("progress");
+                String reported = value(progress, "filePath");
+                Path file = reported.isEmpty() ? dir.toAbsolutePath().normalize().resolve(value(begin, "suggestedFilename"))
+                        : Paths.get(reported).toAbsolutePath().normalize();
+                long left = Math.max(0, (end - System.nanoTime()) / 1000000L);
+                JsonObject out = downloadStatus(value(seen, "guid"), file, (int) Math.max(200, Math.min(left, timeoutMs)), allowed, ledger);
+                out.addProperty("waitedMs", (System.nanoTime() - started) / 1000000L);
+                return out;
+            }
+            ArtifactVerifier.pause(100);
+        } while (System.nanoTime() < end);
+        seen.addProperty("status", "unknown");
+        seen.addProperty("reason", "等待超时（" + timeoutMs + " ms）：" + (seen.has("download")
+                ? "浏览器报的状态还是 " + (state.isEmpty() ? "（报了开始，还没有进度）" : state)
+                : "还没有看到下载开始（配置下载目录之后浏览器没有报 downloadWillBegin）"));
+        return seen;
+    }
+
+    /** 某个下载（guid 为空：最近开始的那个）到现在的开始事件和最新进度；一个都没开始过就是空对象 */
+    private JsonObject latestDownload(String guid) {
+        JsonObject out = new JsonObject();
+        JsonObject begin = null, progress = null;
+        for (JsonObject e : client.allEventsSince(downloadCursor)) {
+            JsonObject p = e.has("params") ? e.getAsJsonObject("params") : new JsonObject();
+            if (!guid.isEmpty() && !guid.equals(value(p, "guid"))) continue;
+            if (value(e, "method").endsWith("downloadWillBegin")) { begin = p; progress = null; }   // 同一个 guid 又报了一次开始：以最新的一次为准
+            else if (value(e, "method").endsWith("downloadProgress") && begin != null && value(p, "guid").equals(value(begin, "guid"))) progress = p;
+        }
+        if (begin == null) return out;
+        out.addProperty("guid", value(begin, "guid"));
+        out.add("download", begin.deepCopy());
+        if (progress != null) out.add("progress", progress.deepCopy());
+        return out;
+    }
+
     /** 账本里的作业种类（停止时按前缀 browser: 分发到 {@link #requestDownloadCancel}） */
     public static final String DOWNLOAD_JOB_KIND = "browser:download";
 

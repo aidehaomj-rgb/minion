@@ -94,4 +94,11 @@ public class BuiltinSkillsDomainTest {
         assertTrue(body, body.contains("wait_text / wait_url / wait_gone、wait_selector 的 state=visible|enabled|gone 等明确的条件，不要靠 sleep 蒙时间"));
         assertTrue("network_idle 不证明业务完成", body.contains("不证明业务数据加载完"));
     }
+
+    /** 内网浏览器方案 BR7：下载要等到核验通过，多页表格可以合并成一份 CSV */
+    @Test public void browserAutomationSkillKnowsAboutWaitingForDownloadsAndMergingPagesIntoACsv() {
+        String body = find("browser-automation").instructions;
+        assertTrue(body, body.contains("download_wait 等到完成并核验") && body.contains("unknown / failed 都不算下载成功"));
+        assertTrue(body, body.contains("paginate 带 format=csv") && body.contains("browser-downloads"));
+    }
 }

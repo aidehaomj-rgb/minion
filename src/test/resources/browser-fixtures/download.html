@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>下载夹具</title>
+</head>
+<body>
+<h1>下载夹具</h1>
+<!-- download 属性：同源的静态文件也按下载处理。点完 #status 变成一句话（点击的回执） -->
+<p><a id="csv" download="report.csv" href="report.csv">下载报表</a></p>
+<p><a id="txt" download="notes.txt" href="notes.txt">下载说明</a></p>
+<div id="status">未开始</div>
+<script>
+(function () {
+  var status = document.getElementById('status');
+  function report(s) {
+    status.textContent = s;
+    try { fetch('/__report/download', { method: 'POST', body: s }); } catch (e) { }
+  }
+  document.getElementById('csv').addEventListener('click', function () { report('开始下载报表'); });
+  document.getElementById('txt').addEventListener('click', function () { report('开始下载说明'); });
+})();
+</script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 package com.minion.core.tools.browser;
 
 import com.google.gson.*;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
@@ -26,7 +27,9 @@ final class PaginationEvidence {
             JsonObject row = item.getAsJsonObject(); String key = BrowserReliability.text(row,"key");
             if (key.trim().isEmpty()) { failure="missing_unique_key"; continue; }
             if (!keys.add(key)) { duplicates.add(key); failure="duplicate_record"; continue; }
-            records.add(row.deepCopy());
+            JsonObject record = row.deepCopy();   // 带上这一页的表头：合并成 CSV 时按它对齐列（内网浏览器方案 BR7）
+            record.add("header", page.has("header") && page.get("header").isJsonArray() ? page.get("header") : new JsonArray());
+            records.add(record);
         }
         return failure.isEmpty();
     }
@@ -44,5 +47,37 @@ final class PaginationEvidence {
         out.addProperty("observedPages",pages.size()); out.addProperty("uniqueRecords",records.size()); out.addProperty("numericCoverage",numericCoverage);
         out.addProperty("coverage", "passed".equals(status)?"asserted_range_observed":"not_proven_complete");
         out.add("pages",pages); out.add("records",records); out.add("duplicateKeys",duplicates); return out;
+    }
+
+    /**
+     * 各页收下来的记录合并成一张二维表（第一行是表头），给 CSV 用：列按表头的名字对齐——前面几页没有的列留空、后面新出现的列接在最后。
+     * 重复的主键在 add 的时候就没收进来，所以这里每一行都是不重复的。
+     */
+    static JsonArray csvTable(JsonArray records) throws IOException {
+        List<String> columns = new ArrayList<String>();
+        for (JsonElement item : records) for (String name : strings(item.getAsJsonObject(), "header")) if (!columns.contains(name)) columns.add(name);
+        if (columns.isEmpty()) throw new IOException("format=csv 要求是真正的表格（表头是一行 th）；容器里没有表头，没法按列合并");
+        JsonArray table = new JsonArray();
+        table.add(line(columns));
+        for (JsonElement item : records) {
+            JsonObject record = item.getAsJsonObject();
+            List<String> header = strings(record, "header"), cells = strings(record, "cells");
+            if (header.isEmpty() || header.size() != cells.size())
+                throw new IOException("这一页的表头和格子的个数对不上，没法按列合并（主键 " + BrowserReliability.text(record, "key") + "）");
+            List<String> aligned = new ArrayList<String>();
+            for (String column : columns) { int at = header.indexOf(column); aligned.add(at < 0 ? "" : cells.get(at)); }
+            table.add(line(aligned));
+        }
+        return table;
+    }
+    private static List<String> strings(JsonObject record, String key) {
+        List<String> out = new ArrayList<String>();
+        if (record.has(key) && record.get(key).isJsonArray()) for (JsonElement e : record.getAsJsonArray(key)) out.add(e.isJsonNull() ? "" : e.getAsString());
+        return out;
+    }
+    private static JsonArray line(List<String> cells) {
+        JsonArray line = new JsonArray();
+        for (String cell : cells) line.add(new JsonPrimitive(cell));
+        return line;
     }
 }

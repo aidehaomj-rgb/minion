@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分页表格夹具</title>
+<style>table { border-collapse: collapse; } td, th { border: 1px solid #999; padding: 2px 8px; }</style>
+</head>
+<body>
+<h1>分页表格夹具</h1>
+<div>第 <span id="page">1</span> 页 <button id="next">下一页</button></div>
+<table id="tbl"><thead id="head"></thead><tbody id="body"></tbody></table>
+<script>
+(function () {
+  // 三页，点「下一页」在页面里重新渲染（不发请求）。第 3 页多一列「备注」（列按表头对齐）；有一格以 = 开头（表格公式注入的转义）。
+  // ?dup=1：第 2 页的第一行和第 1 页的工号重复（重复的记录不能算两份）
+  var dup = /[?&]dup=1/.test(location.search);
+  var pages = [
+    { head: ['工号', '姓名', '部门'], rows: [['1001', '张三', '财务部'], ['1002', '李四', '信息中心']] },
+    { head: ['工号', '姓名', '部门'], rows: (dup ? [['1001', '张三', '财务部']] : []).concat([['1003', '王五', '=SUM(1+1)']]) },
+    { head: ['工号', '姓名', '部门', '备注'], rows: [['1004', '赵六', '人力资源部', '新入职'], ['1005', '钱七', '办公室', '']] }
+  ];
+  var page = 0;
+  function render() {
+    var p = pages[page];
+    document.getElementById('head').innerHTML = '<tr>' + p.head.map(function (h) { return '<th>' + h + '</th>'; }).join('') + '</tr>';
+    document.getElementById('body').innerHTML = p.rows.map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + c + '</td>'; }).join('') + '</tr>'; }).join('');
+    document.getElementById('page').textContent = String(page + 1);
+    document.getElementById('next').disabled = page === pages.length - 1;
+  }
+  document.getElementById('next').addEventListener('click', function () { if (page < pages.length - 1) { page++; render(); } });
+  render();
+})();
+</script>
+</body>
+</html>

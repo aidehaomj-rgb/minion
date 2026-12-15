@@ -32,7 +32,7 @@ public class BrowserActionTool implements Tool {
     public BrowserActionTool(BrowserManager manager,Workspace workspace) { this(manager,workspace,null); }
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -44,8 +44,12 @@ public class BrowserActionTool implements Tool {
             + "结果带 elapsedMs / url / pageVersion（pageVersion 可以直接当下一个 click 的 expectedVersion）；等不到就明确报超时，报错里带等的是什么、现在是什么样、当前地址。"
             + "等出现的动作（wait_text、state=visible|enabled）碰到可见的登录/验证码控件会立刻暂停会话，和 wait 一样；等消失的动作和 wait_url 只管等到超时。"
             + "整页跳转途中接着等，不当失败。network_idle 只说明观察窗口内没有在途请求，不证明业务数据加载完。";
+    /** 下载与导出（内网浏览器方案 BR7）：同上 */
+    static final String EXPORT_HELP = "下载与导出：download_setup 不带 path 时目录是工作区下的 browser-downloads/；download_wait（不带 guid = 最近开始的那个下载；timeoutMs 默认 10000）等到它完成并核验，"
+            + "回路径 / 大小 / SHA-256；被取消回 failed，等到超时还没有终态回 unknown（不猜成没成）。paginate 带 format=csv 和 outputPath=*.csv 时，各页按表头合并成一份 CSV"
+            + "（列按表头名字对齐、按主键去重、= + - @ 开头的格子前置单引号），原来的 JSON 证据放在同名的 .json 里。";
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
@@ -80,7 +84,9 @@ public class BrowserActionTool implements Tool {
                 }
             });
         }
-        if("download_status".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));return result(s.downloadStatus(text(a,"guid"),p,integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));}
+        if("download_status".equals(action))return result(s.downloadStatus(text(a,"guid"),downloadPath(a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
+        // 等一个下载到终态（内网浏览器方案 BR7）：和 download_status 一样不看暂停状态——等它、核对它都不再碰页面
+        if("download_wait".equals(action))return result(s.downloadWait(text(a,"guid"),downloadPath(a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
         // 页签管理动作按「本会话绑定的那个页签」的暂停状态把关，页面动作在 onBoundTab 里面（切到绑定的页签之后）把关。
         // 这里以前先查一次会话当前页签的闩锁：当前页签是所有会话共用的，会话 A 暂停了它，
         // 会话 B 在自己没暂停的页签上做什么都被挡（2026-12-10 复核：审计 P1 #23 只修了 onBoundTab 里面那一次）
@@ -132,7 +138,7 @@ public class BrowserActionTool implements Tool {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         BrowserReliability r=s.reliability();
         if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(integer(a,"timeoutMs",15000),800));
-        if("download_setup".equals(action)){Path p=path(text(a,"path").isEmpty()?"downloads":text(a,"path"));Files.createDirectories(p);return ToolResult.success(s.configureDownloads(p.toString()));}
+        if("download_setup".equals(action)){Path p=downloadPath(a);Files.createDirectories(p);return ToolResult.success(s.configureDownloads(p.toString()));}
         if("upload".equals(action))return upload(s,a);
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
@@ -233,10 +239,16 @@ public class BrowserActionTool implements Tool {
     private ToolResult paginate(BrowserSession s,JsonObject a)throws Exception {
         String container=text(a,"selector"),row=text(a,"rowSelector"),key=text(a,"keySelector"),attribute=text(a,"keyAttribute"),marker=text(a,"pageSelector"),frame=text(a,"frameSelector"),next=text(a,"nextSelector");
         if(container.isEmpty()||row.isEmpty()||(key.isEmpty()&&attribute.isEmpty())||next.isEmpty())return ToolResult.error("paginate需要selector/rowSelector、keySelector或keyAttribute、nextSelector；禁止无唯一键盲抓取");
-        Path output=text(a,"outputPath").isEmpty()?null:path(text(a,"outputPath"));
+        String rawOutput=text(a,"outputPath");
+        Path output=rawOutput.isEmpty()?null:path(rawOutput);
+        // format=csv：各页按表头合并成一份 CSV，原来的 JSON 证据放在旁边（内网浏览器方案 BR7）
+        boolean csv="csv".equalsIgnoreCase(text(a,"format"))||(output!=null&&output.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"));
+        if(csv&&output==null)return ToolResult.error("format=csv 需要新的 outputPath（.csv）");
+        if(csv&&!output.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))return ToolResult.error("format=csv 的 outputPath 须为 .csv");
         if(output!=null&&Files.exists(output))return ToolResult.error("分页证据输出已存在，不覆盖: "+output);
+        if(csv&&Files.exists(evidenceOf(output)))return ToolResult.error("分页证据输出已存在，不覆盖: "+evidenceOf(output));
         String capture="(function(){"+BrowserReliability.documentScript(frame)
-            +"var cs=d.querySelectorAll("+js(container)+");if(cs.length!==1)throw Error('容器必须唯一');var rr=cs[0].querySelectorAll("+js(row)+");if(rr.length>10000)throw Error('单页超过10000行');var rows=Array.prototype.map.call(rr,function(r){var kk="+(key.isEmpty()?"[r]":"r.querySelectorAll("+js(key)+")")+";if(kk.length!==1)throw Error('行主键必须唯一匹配');return {key:String("+(attribute.isEmpty()?"kk[0].innerText||kk[0].textContent||''":"kk[0].getAttribute("+js(attribute)+")||''")+").trim(),text:String(r.innerText||r.textContent||'').trim()}});var mm="+(marker.isEmpty()?"[]":"d.querySelectorAll("+js(marker)+")")+";if(mm.length>1)throw Error('页标识必须唯一');return {url:d.location.href,marker:mm.length?String(mm[0].innerText||mm[0].textContent||'').trim():'',rows:rows};})()";
+            +"var cs=d.querySelectorAll("+js(container)+");if(cs.length!==1)throw Error('容器必须唯一');var rr=cs[0].querySelectorAll("+js(row)+");if(rr.length>10000)throw Error('单页超过10000行');var rows=Array.prototype.map.call(rr,function(r){var kk="+(key.isEmpty()?"[r]":"r.querySelectorAll("+js(key)+")")+";if(kk.length!==1)throw Error('行主键必须唯一匹配');return {key:String("+(attribute.isEmpty()?"kk[0].innerText||kk[0].textContent||''":"kk[0].getAttribute("+js(attribute)+")||''")+").trim(),text:String(r.innerText||r.textContent||'').trim(),cells:Array.prototype.map.call(r.querySelectorAll('th,td'),function(c){return (c.innerText||'').trim()})}});var hh=Array.prototype.map.call(cs[0].querySelectorAll('tr th'),function(c){return (c.innerText||'').trim()});var mm="+(marker.isEmpty()?"[]":"d.querySelectorAll("+js(marker)+")")+";if(mm.length>1)throw Error('页标识必须唯一');return {url:d.location.href,marker:mm.length?String(mm[0].innerText||mm[0].textContent||'').trim():'',header:hh,rows:rows};})()";
         PaginationEvidence evidence=new PaginationEvidence();int max=Math.max(1,Math.min(integer(a,"pages",5),100)),timeout=integer(a,"timeoutMs",10000),bytes=0;boolean exhausted=false;
         for(int i=0;i<max;i++){
             s.reliability().waitFor(container,frame,false,timeout);
@@ -257,16 +269,52 @@ public class BrowserActionTool implements Tool {
                     if(current.getAsJsonArray("rows").size()>0&&!old.equals(fingerprint)){consistent=fingerprint.equals(candidate)?consistent+1:1;candidate=fingerprint;if(consistent>=2){changed=true;break;}}else{consistent=0;candidate="";}
                     ArtifactVerifier.pause(100);
                 }while(System.nanoTime()<end);
-                if(!changed){s.reliability().failedUncertain("下一页数据未变化；不计新页、不再次点击");JsonObject report=evidence.report(false,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1));report.addProperty("status","failed");report.addProperty("reason","duplicate_or_unchanged_page");return save(report,output);}
+                if(!changed){s.reliability().failedUncertain("下一页数据未变化；不计新页、不再次点击");JsonObject report=evidence.report(false,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1));report.addProperty("status","failed");report.addProperty("reason","duplicate_or_unchanged_page");return save(report,output,csv);}
                 s.reliability().finishUncertain();
-            }catch(Exception e){s.reliability().failedUncertain("翻页回执不确定，禁止再次点击");JsonObject report=evidence.report(false,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1));report.addProperty("status","unknown");report.addProperty("reason",e.getMessage());report.add("automation",s.automationState());return save(report,output);}
+            }catch(Exception e){s.reliability().failedUncertain("翻页回执不确定，禁止再次点击");JsonObject report=evidence.report(false,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1));report.addProperty("status","unknown");report.addProperty("reason",e.getMessage());report.add("automation",s.automationState());return save(report,output,csv);}
         }
-        return save(evidence.report(exhausted,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1)),output);
+        return save(evidence.report(exhausted,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1)),output,csv);
     }
-    private ToolResult save(JsonObject report,Path output)throws Exception {
+    private ToolResult save(JsonObject report,Path output,boolean csv)throws Exception {
+        if(csv)return saveCsv(report,output);
         String json=report.toString();
         if(output!=null){ArtifactVerifier.checkPath(output,this::allowed);if(output.getParent()!=null)Files.createDirectories(output.getParent());Files.write(output,json.getBytes(StandardCharsets.UTF_8),StandardOpenOption.CREATE_NEW);JsonObject summary=report.deepCopy();summary.remove("records");summary.addProperty("evidencePath",output.toString());summary.addProperty("sha256",ArtifactVerifier.sha256(output));return result(summary);}
         if(json.length()>60000){JsonObject summary=report.deepCopy();summary.remove("records");summary.addProperty("recordsOmitted",true);summary.addProperty("reason","输出过大，需指定新outputPath保存完整记录；不可按省略结果认定已交付");summary.addProperty("status","partial");return result(summary);}return result(report);
+    }
+    /** download_setup / download_status / download_wait 不带 path 时用的目录（工作区下；内网浏览器方案 BR7 说默认限 browser-downloads/）。换目录用 path，仍须在工作区内 */
+    static final String DEFAULT_DOWNLOAD_DIR="browser-downloads";
+    private Path downloadPath(JsonObject a)throws IOException{return path(text(a,"path").isEmpty()?DEFAULT_DOWNLOAD_DIR:text(a,"path"));}
+    /** format=csv 时原来的 JSON 证据放哪：同名，扩展名换成 .json */
+    private static Path evidenceOf(Path csv){return csv.resolveSibling(csv.getFileName().toString().replaceAll("\\.[Cc][Ss][Vv]$",".json"));}
+    /** format=csv 的收尾：有记录就写 CSV（不覆盖已有的），JSON 证据写在旁边；回的是证据的结论 + CSV 的路径 / 行数 / 列 / SHA-256 */
+    private ToolResult saveCsv(JsonObject report,Path csv)throws Exception {
+        Path evidencePath=evidenceOf(csv);
+        if(Files.exists(evidencePath))return ToolResult.error("分页证据输出已存在，不覆盖: "+evidencePath);
+        JsonArray records=report.getAsJsonArray("records");
+        JsonObject merged=new JsonObject();merged.addProperty("path",csv.toString());merged.addProperty("written",false);
+        if(records.size()>0){
+            if(Files.exists(csv))return ToolResult.error("CSV已存在，不覆盖: "+csv);
+            JsonArray table=PaginationEvidence.csvTable(records);
+            writeNew(csv,tableCsv(table).getBytes(StandardCharsets.UTF_8));
+            merged.addProperty("written",true);merged.addProperty("rows",records.size());
+            JsonArray columns=new JsonArray();for(JsonElement c:table.get(0).getAsJsonArray())columns.add(c);
+            merged.add("columns",columns);merged.addProperty("sha256",ArtifactVerifier.sha256(csv));
+        }
+        report.add("csv",merged);
+        writeNew(evidencePath,report.toString().getBytes(StandardCharsets.UTF_8));
+        JsonObject summary=report.deepCopy();summary.remove("records");summary.addProperty("evidencePath",evidencePath.toString());
+        summary.addProperty("sha256",ArtifactVerifier.sha256(evidencePath));return result(summary);
+    }
+    /** 只新建、不覆盖：先写同目录的临时文件，再原子地挪到目标名 */
+    private static void writeNew(Path target,byte[] bytes)throws IOException {
+        if(Files.exists(target))throw new IOException("文件已存在，不覆盖: "+target);
+        if(target.getParent()!=null)Files.createDirectories(target.getParent());
+        Path stage=Files.createTempFile(target.getParent(),".minion-write-",".tmp");
+        try{
+            Files.write(stage,bytes);
+            try{Files.move(stage,target,StandardCopyOption.ATOMIC_MOVE);}
+            catch(AtomicMoveNotSupportedException unsupported){Files.move(stage,target);}
+        }finally{Files.deleteIfExists(stage);}
     }
     private Path path(String raw)throws IOException {if(workspace==null)throw new IOException("功能未配置工作区");Path p=PathsGuard.resolve(workspace.cwd().toString(),raw).toAbsolutePath().normalize();ArtifactVerifier.checkPath(p,this::allowed);return p;}
     private boolean allowed(Path p){return workspace!=null&&PathsGuard.inside(workspace.workDir(),p);}
