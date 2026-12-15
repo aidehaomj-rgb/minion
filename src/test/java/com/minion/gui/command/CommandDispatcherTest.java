@@ -398,4 +398,70 @@ public class CommandDispatcherTest {
         assertTrue(both, both.contains("[插件 demo] office-worker — 文档处理（模型层级: fast）（角色提示词 6 字符）"));
         assertEquals("项目", CommandDispatcher.sourceLabel(AgentDefinitions.SOURCE_PROJECT));
     }
+
+    /** 内网浏览器方案 BR12：/agents 里的内置 browser 子代理只在浏览器插件启用（工具表里有 BrowserAction）时列出 */
+    @Test public void agentsListTheBuiltInBrowserSubagentOnlyWhileTheBrowserPluginIsOn() {
+        String off = dispatcher.dispatch(h, "/agents");
+        assertTrue(off, off.contains("[内置] general-purpose — 通用子代理") && off.contains("[内置] Plan"));
+        assertFalse("插件没启用就不列 browser", off.contains("[内置] browser"));
+        h.loop.registry().register(stub("BrowserAction"));
+        String on = dispatcher.dispatch(h, "/agents");
+        assertTrue(on, on.contains("[内置] browser — 浏览器专用子代理")
+                && on.contains("tools: Browser,BrowserAction,BrowserEval,BrowserScreenshot,BrowserDebug,Read")
+                && on.contains("/browser <任务>"));
+    }
+
+    /** /browser 不带任务：只给用法，什么都不发 */
+    @Test public void browserWithoutATaskGivesTheUsageAndSendsNothing() {
+        List<String> sent = new ArrayList<String>();
+        dispatcher.pluginPromptSender((handle, text) -> sent.add(text));
+        String r = dispatcher.dispatch(h, "/browser");
+        assertTrue(r, r.startsWith("用法: /browser <任务>") && r.contains("主对话只收它的结论"));
+        assertTrue(sent.isEmpty());
+    }
+
+    /** 浏览器插件没启用：不发送，告诉用户去哪里启用 */
+    @Test public void browserIsRefusedWhileTheBrowserPluginIsOff() {
+        List<String> sent = new ArrayList<String>();
+        dispatcher.pluginPromptSender((handle, text) -> sent.add(text));
+        String r = dispatcher.dispatch(h, "/browser 打开 http://oa.corp.local/ 查我本周的待办");
+        assertTrue(r, r.contains("浏览器插件没有启用") && r.contains("插件与工具") && r.contains("本次未发送"));
+        assertTrue(sent.isEmpty());
+    }
+
+    /** /browser <任务>：展开成一条「用 browser 子 Agent 完成」的指令，走正常发送路径交给主 Agent；中文别名一样 */
+    @Test public void browserHandsTheTaskToTheMainAgentAsABrowserSubagentJob() {
+        List<String> sent = new ArrayList<String>();
+        dispatcher.pluginPromptSender((handle, text) -> sent.add(text));
+        h.loop.registry().register(stub("BrowserAction"));
+        String r = dispatcher.dispatch(h, "/browser   打开 http://oa.corp.local/ 查我本周的待办 ");
+        assertTrue(r, r.startsWith("已交给 browser 子 Agent"));
+        assertEquals(1, sent.size());
+        String instruction = sent.get(0);
+        assertTrue(instruction, instruction.contains("subagent_type=\"browser\"") && instruction.contains("不要自己直接调用浏览器工具")
+                && instruction.contains("主对话只收它的结论") && instruction.endsWith("任务：打开 http://oa.corp.local/ 查我本周的待办"));
+        assertTrue("中文别名", dispatcher.dispatch(h, "/浏览器 查待办").startsWith("已交给 browser 子 Agent"));
+        assertEquals(2, sent.size());
+        assertTrue(sent.get(1).endsWith("任务：查待办"));
+    }
+
+    /** /help 和命令面板（Ctrl+K）都带上 /browser；运行中输入时按命令立即处理，不排给下一个任务 */
+    @Test public void browserIsInTheHelpAndTheCommandPalette() {
+        assertTrue(dispatcher.dispatch(h, "/help").contains("/browser <任务>"));
+        boolean listed = false;
+        for (String[] entry : CommandDispatcher.helpCatalog()) if ("/browser".equals(entry[0])) listed = true;
+        assertTrue("命令面板里有 /browser", listed);
+        assertTrue(CommandDispatcher.isDocumented("/browser 查待办"));
+    }
+
+    private static com.minion.core.tools.Tool stub(final String name) {
+        return new com.minion.core.tools.Tool() {
+            @Override public String name() { return name; }
+            @Override public String description() { return name; }
+            @Override public com.google.gson.JsonObject schema() { return new com.google.gson.JsonObject(); }
+            @Override public com.minion.core.tools.ToolResult execute(com.google.gson.JsonObject args) {
+                return com.minion.core.tools.ToolResult.error("不该被调用");
+            }
+        };
+    }
 }

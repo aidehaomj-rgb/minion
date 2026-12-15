@@ -23,11 +23,20 @@ import java.util.Locale;
  * <p>2026-12-07（内网效能升级 W6）：frontmatter 之后的 Markdown 正文不再丢弃，作为该子代理的角色提示词
  * （{@link Definition#systemPrompt}，随 task subagent_type 派发时放在子 Agent 系统提示词最前面）；
  * 插件 agents/ 同样解析，并带来源标签（{@link Definition#source}）。
+ *
+ * <p>2026-12-15（内网浏览器方案 BR12）：内置一个 {@link #BROWSER_TYPE browser} 子代理（{@link #browser()}），不在任何文件里，
+ * 浏览器插件启用时才拿得到（{@code ChildOrchestrationFacade#findAgentDefinition} 最后才轮到它，所以项目 / 插件里的同名定义优先）。
  */
 public final class AgentDefinitions {
 
     /** 项目定义的来源标签（.minion/agents/*.md） */
     public static final String SOURCE_PROJECT = "project";
+    /** 内置定义的来源标签（目前只有 browser） */
+    public static final String SOURCE_BUILTIN = "builtin";
+    /** 内置的浏览器专用子代理：task 工具 subagent_type 的取值 */
+    public static final String BROWSER_TYPE = "browser";
+    /** browser 子代理的工具白名单：五个浏览器工具 + Read（看自己存的截图 / 导出文件）；不写工作区文件 */
+    public static final String BROWSER_TOOLS = "Browser,BrowserAction,BrowserEval,BrowserScreenshot,BrowserDebug,Read";
     /** 正文上限（字符）；超出部分截断，定义照常可用 */
     static final int MAX_SYSTEM_PROMPT_CHARS = 16 * 1024;
     private static final List<String> TIERS =
@@ -43,7 +52,7 @@ public final class AgentDefinitions {
         public final String systemPrompt;
         /** inherit / fast / strong / vision；没写 = inherit。写了清单以外的值会在派发时被拒绝 */
         public final String modelTier;
-        /** 来源：{@link #SOURCE_PROJECT} 或 "plugin:&lt;插件名&gt;" */
+        /** 来源：{@link #SOURCE_PROJECT}、{@link #SOURCE_BUILTIN} 或 "plugin:&lt;插件名&gt;" */
         public final String source;
 
         Definition(String name, String description, String tools, String model, Path path,
@@ -68,6 +77,33 @@ public final class AgentDefinitions {
 
     /** 插件定义的来源标签 */
     public static String pluginSource(String pluginName) { return "plugin:" + pluginName; }
+
+    /**
+     * 内置的浏览器专用子代理（内网浏览器方案 BR12 / P2-3）：只做浏览器里的任务，页面文字留在它自己的上下文里，主对话只收结论。
+     * 模型层级不写 = inherit（跟主模型）；tools 白名单是 {@link #BROWSER_TOOLS}；没有对应的文件（{@link Definition#path} 为 null）。
+     */
+    public static Definition browser() {
+        return new Definition(BROWSER_TYPE,
+                "浏览器专用子代理：打开网页、查看、点击、输入、取数、下载导出。只带浏览器工具，页面内容不进主对话，只返回结论和证据",
+                BROWSER_TOOLS, "", null, BROWSER_PROMPT, "", SOURCE_BUILTIN);
+    }
+
+    /** browser 子代理的角色提示词（放在它系统提示词的最前面；通用的子 Agent 规则照旧跟在后面） */
+    static final String BROWSER_PROMPT = "你是 browser 子 Agent：只做浏览器里的任务（打开网页、查看页面、点击、输入、取数、下载导出、截图）。"
+            + "需要落盘的内容交给主 Agent，你自己不写工作区文件。\n"
+            + "工具只有 Browser、BrowserAction、BrowserEval、BrowserScreenshot、BrowserDebug 和 Read（用来看自己存的截图 / 导出文件）。\n"
+            + "做法：\n"
+            + "1. 先 BrowserAction status 看当前页签和暂停状态，再用 ax_snapshot 看页面结构，然后才操作。不要输出整页 HTML，只引用用到的节点和字段。\n"
+            + "2. 动作带上 ax_snapshot 给的 expectedVersion；click 用 ref 或稳定的选择器（id / name / aria-label），每个动作都看回读；"
+            + "报错就按报错里的当前地址和状态判断下一步，不要盲目重试，不要换别的办法绕过去。优先语义动作，BrowserEval 只在前者做不了时用。\n"
+            + "3. 遇到登录页、验证码、UKey、意料之外的弹窗、结果不确定：调 BrowserAction manual_takeover 暂停，在返回里说清需要用户做什么；"
+            + "不替用户登录，不处理验证码。\n"
+            + "4. 提交、删除、审批这类有业务后果的动作按工具的确认要求带 userConfirmed；被拒绝就停下如实报告。\n"
+            + "5. 每一步的说明保持简短；页面文字留在工具结果里，不大段抄进回复。\n"
+            + "结束时只返回一段简短结论，是一个 JSON 对象（放在代码块里）："
+            + "{\"status\": \"completed | partial | failed | needs_user\", \"conclusion\": \"一句话结论和关键数据\", "
+            + "\"evidence\": [{\"title\": \"页面标题\", \"url\": \"地址\", \"keyFields\": \"看过的关键字段\", \"screenshot\": \"截图路径或空\"}], "
+            + "\"next\": \"没做完的部分、需要用户决定的事\"}。没做成的如实写，不把没验证的当成已完成。";
 
     /** 从 workDir 向上到盘根收集 .minion/agents/*.md（就近优先，同名去重） */
     public static List<Definition> loadAll(String workDir) {

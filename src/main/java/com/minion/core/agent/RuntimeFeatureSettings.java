@@ -65,6 +65,8 @@ public final class RuntimeFeatureSettings {
     /** WP13：子 Agent 无进展提醒 off / ui / model，首次阈值与最大间隔（分钟）；默认关 */
     public final String noProgressReminder;
     public final long noProgressReminderFirstMinutes, noProgressReminderMaxMinutes;
+    /** 内网浏览器方案 BR12：主 Agent 是否被提示把网页上的多步操作派给 browser 子 Agent（browser.subagent.auto，默认开；只在浏览器插件启用后起作用） */
+    public final boolean browserSubagentAuto;
     /** 这一份设置里被 {@link #HEADLESS_HELD_BACK} 扣下、沿用旧默认的键（界面的一份恒为空） */
     public final Set<String> heldBack;
 
@@ -116,6 +118,7 @@ public final class RuntimeFeatureSettings {
         noProgressReminder = c.noProgressReminder();
         noProgressReminderFirstMinutes = c.noProgressReminderFirstMinutes();
         noProgressReminderMaxMinutes = c.noProgressReminderMaxMinutes();
+        browserSubagentAuto = c.browserSubagentAuto();
     }
 
     /** 界面用的一份：配置是什么就是什么 */
@@ -173,6 +176,8 @@ public final class RuntimeFeatureSettings {
         // WP13 子 Agent 通知与安全恢复（两项默认关）：返回后自动续接空闲会话、无进展提醒
         loop.resumeOnChildReturn = resumeOnChildReturn;
         loop.configureNoProgressReminder(noProgressReminder, noProgressReminderFirstMinutes, noProgressReminderMaxMinutes);
+        // 内网浏览器方案 BR12：主 Agent 的「派 browser 子 Agent」规则（只在浏览器插件启用后起作用）
+        loop.browserSubagentAuto = browserSubagentAuto;
     }
 
     /** 上下文管理器上的几项（会话没有上下文管理器时什么都不做） */

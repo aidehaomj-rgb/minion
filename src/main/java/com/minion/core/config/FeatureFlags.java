@@ -153,6 +153,10 @@ public final class FeatureFlags {
             {"automation.retry.maxSeconds", "900", "能力补齐-WP14", "新会话", false},
             {"automation.retry.maxAttempts", "5", "能力补齐-WP14", "新会话", false},
             {"automation.historyPerJob", "20", "能力补齐-WP14", "新会话", false},
+            // ===== 2026-12-15 内网浏览器方案 BR12：浏览器专用子 Agent =====
+            // 方案 §5.2 里唯一一个默认打开的新键：只在浏览器插件（默认关）启用之后才起作用——主 Agent 被提示把网页上的多步操作派给 browser 子 Agent。
+            // 实施记录第十节第 34 条单列等用户确认；写 false 后只剩显式 /browser 和直接调浏览器工具
+            {"browser.subagent.auto", "true", "内网浏览器方案-BR12", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

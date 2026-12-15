@@ -771,6 +771,19 @@ public class AgentLoop {
     volatile boolean resumeOnChildReturn;
     /** 开关当前的值（测试 / 诊断视图） */
     public boolean resumesOnChildReturn() { return resumeOnChildReturn; }
+
+    // ==================== 内网浏览器方案 BR12：把网页上的多步操作派给 browser 子 Agent ====================
+    /** 开关（browser.subagent.auto，默认开——只在浏览器插件启用时才起作用，见 {@link #dispatchesBrowserSubagents()}）；由 RuntimeFeatureSettings 写入，两个运行面同一份 */
+    volatile boolean browserSubagentAuto = true;
+    /** 开关当前的值（测试 / 诊断视图） */
+    public boolean browserSubagentAuto() { return browserSubagentAuto; }
+    /**
+     * 主 Agent 这一会儿要不要带「派 browser 子 Agent」的规则：开关开着，且这个会话的工具表里同时拿得到浏览器工具和 task 工具
+     * （插件停用后规则自动消失，不用重建会话）。只对主 Agent 的系统提示词生效，browser 子 Agent 自己的提示词里没有这一段。
+     */
+    public boolean dispatchesBrowserSubagents() {
+        return browserSubagentAuto && registry.get("BrowserAction") != null && registry.get("Task") != null;
+    }
     /** 空闲续接的提交方：界面的 SessionDispatcher、SDK 的串行轮次队列。没绑 = 这个运行面不支持（单次 -p）。 */
     volatile ParentResumeRequester parentResumeRequester;
     private final Object parentResumeFence = new Object();
@@ -1074,6 +1087,8 @@ public class AgentLoop {
     public String forkSystemPrompt(String agent) { return promptAssembler.forkSystemPrompt(agent); }
 
     public boolean hasAgentDefinition(String name) { return childOrchestrationFacade.hasAgentDefinition(name); }
+    /** 内置的 browser 子代理此刻拿不拿得到（浏览器插件启用着）；/agents 清单用（内网浏览器方案 BR12） */
+    public boolean browserSubagentAvailable() { return childOrchestrationFacade.browserSubagentAvailable(); }
 
     /** §8.2 协调器分工段（自撰文案；调度器强制并发安全，不只靠提示词）。最后一句按实际注册的工具面选，见 {@link #coordinatorFollowup()} */
     private static final String COORDINATOR_PROMPT = "\n\n[协调器模式] 你负责研究、综合与写规格；实现与验证交给子代理并行完成。"
@@ -2796,6 +2811,9 @@ public class AgentLoop {
                     toolPolicyFingerprint=requestToolProfile.fingerprint;
                 }
                 String system = promptBuilder.buildStable();
+                // 内网浏览器方案 BR12：开关开着且工具表里有浏览器工具和 task 工具时，主 Agent 的系统提示词多一段「派 browser 子 Agent」的规则
+                // （条件不变时这一段字节稳定，不打提示缓存；子 Agent 的提示词走 buildSystemPrompt()，没有这一段）
+                if (dispatchesBrowserSubagents()) system += PromptTemplates.browserDispatchSection();
                 // 前缀稳定模式（context.preservePrefixCache）下记忆索引不拼进 system（保持字节级稳定），改随尾部动态控制块
                 boolean preservePrefix=contextManager!=null&&contextManager.preservePrefixCache();
                 String memoryIndex=com.minion.core.context.MemoryIndex.loadBounded(java.nio.file.Paths.get(workspace.workDir()));

@@ -28,7 +28,8 @@
 | BR9 | 登录态与人工接管 | 完成（单测 + 本机 Chrome 159：登录页上动作自动暂停、302 到 SSO 页也接得住、`ensure_login`、用户手工登录之后 `resume` 接着做、登录态留给同一浏览器上的新会话、按弹窗那条路径真启动一个无头实例并附着；「启动浏览器」那一次有界面的启动、真实 OA 的 SSO / UKey 登录没有验过） | 未开始 |
 | BR10 | 站点锁 | 完成（单测 + 本机 Chrome 159：别的线程拿着当前站点的锁时写动作等到上限报错、读动作不走这把锁、放锁后照常、没开时什么都不等；键默认 0 = 不加锁；**今天的工具层里所有浏览器调用本来就共用一把会话锁，站点锁不会真的产生排队**；真实 OA 上两个会话同时操作没有验过） | 未开始 |
 | BR11 | 零配置启用与配置面板重做 | 完成（单测 + 本机 Chrome 159：「启用」时自动探测（注入的探测函数）、探不到提示、高级配置折叠的判定、端口监听状态行的文字、`downloadDir` 往返和实际下载目录；**设置页和配置弹窗的改动没有人工点开看过**，真实探测在内网机上探到的是哪个 Chrome 没有验） | 未开始 |
-| BR12–BR14 | browser 子 Agent、浏览器面板、运行面板 | 未开始 | 未开始 |
+| BR12 | browser 子 Agent + 自动派发 + `/browser` | 完成（离线、模型是桩：`subagent_type=browser` 派出的子 Agent 只拿到 6 个工具、带 browser 的角色要求、结论回到主对话；插件没启用时明确拒绝；固定按 worker 跑；`run_in_background` 可用；`/browser <任务>` 展开成一条交给主 Agent 的指令；**真实模型上「主 Agent 会不会照着规则派发」「子 Agent 的结论质量」没有验过**） | 未开始 |
+| BR13–BR14 | 浏览器面板、运行面板 | 未开始 | 未开始 |
 | BR15–BR19 | 站点档案、流程、批量、定时、夹具集 | 未开始 | 未开始 |
 | BR20 | 文档 | 未开始 | — |
 
@@ -49,6 +50,7 @@
 | BR9：登录态与人工接管 | 本机 Chrome 159 无头实例上量的：打开登录页（`/login.html`，带密码框）、被 302 到 SSO 页（`/sso.html`，没有密码框）时 `open` 的结果就是暂停状态；页面脚本在加载时就跳到登录页（`app.html` → `login.html`，登录过期的样子）时 `open` 的结果也是暂停状态；不是 `open` 来到登录页的（「用户」在窗口里点了页面上的按钮跳到 SSO 页，不经过 minion 的动作层）下一个动作在动手之前停下；模型点了业务页上的按钮被带到 SSO 页（选择器路径、引用路径各试一次）不等回执超时、直接报「动作后页面跳到了登录页」，那一下按结果不确定处理；地址里带着 login 的业务页（`/login-log.html`）不误伤；用户登录之后带锚点 `resume`，会话恢复、接着点击；同一个 Chrome 实例上新建的会话直接看得到登录态。`BrowserLoginFlowTest` 11 项在本机 Chrome 159 上全过（「用户」由测试直接在页面上点，不经过 minion 的动作层）；`ChromeLauncherLaunchRealTest` 1 项：按 `launchAttach()` 起一个无头实例、等到端口就绪、连得上、第二次不重复启动。**没有验**：Chrome 109（有界面的那个实例在这台机器上一次也没启动过——`launchAttach()` 的无头分支有用例，有界面分支只有参数和提示有用例）；真实 OA 的 SSO 门户地址是不是落在规则里（路径段 login / logon / signin / sign-in / sso / cas，或主机名第一段 sso / cas / passport / idp / login）；UKey 登录页、验证码、登录页在 iframe 里的系统；登录页上点了「登录」之后真实的跳转链；用户正在用的 Chrome 版本对 `--remote-debugging-port` + 独立 `--user-data-dir` 的行为 | 实施记录第三十五节 |
 | BR10：站点并发锁 | 本机 Chrome 159 无头实例上量的：会话的 `siteLockTimeoutMs` 设成 400、别的线程拿着当前站点（`http://127.0.0.1:<端口>`）的锁时——`status` 照常并带 `siteLock{timeoutMs: 400, site, heldByAnother: true, queued: 0}`，`ax_snapshot` / `wait_selector` 照常；选择器路径和引用路径的点击都等到 400 ms 报「站点 … 上另一个会话正在操作 … 等了 400 ms 没等到；未执行」，页面没被动、会话没有被暂停；放锁之后两条路径都照常。没开（0）时即使有人拿着锁也不等。按 tools.json 建出来的两个管理器用的是同一份锁、时长就是配置里的。「另一个会话」是别的线程直接拿着同一份锁扮演的，不是两个真实会话同时点。`BrowserSiteLockFlowTest` 3 项全过。**没有验**：Chrome 109；真实 OA 上两个会话 / 子 Agent 同时操作；109 上的排队和超时——今天的工具层里所有浏览器调用本来就共用一把会话锁，站点锁不会真的产生排队，要等 BR17 / P4-3 | 实施记录第三十六节 |
 | BR11：零配置启用与配置面板重做 | 本机量的：工具页浏览器行路径空着时「启用」不置灰、悬停说明讲了会自动探测；点下去之后探测函数（注入的）回答探到 `C:\Chrome\chrome.exe` 就启用并落盘、状态变成「端口 …」，回答没探到就保持没启用并提示；探测出错按没探到处理。配置弹窗：高级配置全是默认值时判定为收起、任何一项改过判定为展开；下载目录的校验（留空放行、含 `..` 拒、NUL 拒）；「端口上有没有 Chrome 在监听」两种文字。`browser.downloadDir` 默认空、往返、手改成 null 按空；会话上设成 `downloads/oa` 之后不带 `path` 的下载动作真的落在工作区的 `downloads/oa` 里（本机 Chrome 159）。**没有验**：Chrome 109；内网 Win7；设置页和配置弹窗没有人工点开看过（折叠块开合、监听状态行在真窗口里的样子、保存时自动展开）；真实探测在内网机上探到的是哪个 Chrome（`App Paths` / `BLBeacon` / 候选目录） | 实施记录第三十八节 |
+| BR12：browser 子 Agent + 自动派发 + `/browser` | 本机量的（模型是桩 `FakeLlmClient`，不连 Chrome）：浏览器插件启用着（工具表里有浏览器工具）时，`subagent_type=browser` 派出的子 Agent 第一次请求里工具表恰好是 `Browser` / `BrowserAction` / `BrowserEval` / `BrowserScreenshot` / `BrowserDebug` / `Read`（登记了的 `Write`、`Bash` 和 task 都不在），系统提示词最前面是 browser 的角色要求（先 `status` / `ax_snapshot` 再操作、动作带 `expectedVersion`、登录 / 验证码 / 弹窗转 `manual_takeover`、返回 status / conclusion / evidence / next），它的结论回到主对话；记录里 `subagentType=browser`、`mode=worker`、白名单落盘。插件没启用时报「要先启用浏览器插件」、不起子 Agent；会话默认子 Agent 模式是 explore 也按 worker 跑，显式给 explore 被拒；`run_in_background=true` 返回 childId、后台子 Agent 同样只有那 6 个工具；项目里自己写的 `.minion/agents/browser.md` 优先于内置的；`stepId/scope` 结构化分工和协调器入口带上 `subagent_type=browser` 被拒、什么都不派。主 Agent 的系统提示词在「开关开着 + 浏览器工具 + task 工具」时多出「浏览器任务」一段，同一会话每轮字节一样，插件停用或开关关掉就没有；browser 子 Agent 自己的提示词里没有这一段。`/browser <任务>`（别名 `/浏览器`）：不带任务给用法、插件没启用不发送、启用后展开成一条「用 browser 子 Agent 完成」的指令走正常发送路径；`/help`、命令面板、`/agents` 都带上它。`browser.subagent.auto` 出厂 `true`，`Config` / 开关目录 / 模板三处一致，经 `RuntimeFeatureSettings` 写到会话。**没有验**：真实模型——主 Agent 看到那一段之后会不会真的派发、会不会滥用（一页的小事也派），browser 子 Agent 按 role 提示词能不能完成 OA 查询、结论格式合不合要求、token 和时延；Chrome 109、内网 Win7；`/browser` 在真窗口里的回显 | 实施记录第三十九节 |
 
 ## 三、内网验收表（Win7 SP1 x64 + Chrome 109 + 真实 OA / 一个业务页）
 
@@ -83,6 +85,7 @@
 4. **证据**：截图放在验收目录下、文件名写行号（如 `04-confirm.png`）；日志用 `[browser]` 开头的行；审计在 `<程序目录>/.minion/browser/audit.jsonl`。
 5. **性能**：任务管理器看 Chrome 与 Minion 的内存；`ax_snapshot` 的耗时从工具结果里的时间或时间轴（`trace.enabled=true`）取；面板开着和关着各量一次。
 6. **测试夹具（可选，给开发用）**：`-Dminion.browser.chrome=<chrome.exe 路径>` 可以让仓库里的真实浏览器用例指向 Chrome 109 便携版，在内网机上跑 `mvn -o -Dtest='Browser*Test' test`。
+7. **浏览器子 Agent（BR12，第三节第 13 行）**：浏览器插件启用后，在输入框输入 `/browser 打开 <OA 地址> 查我本周的待办`——任务会交给主 Agent，由它派 browser 子 Agent；`/agents` 里能看到 `[内置] browser`，`/task` 里能看到子 Agent 的记录。再在普通对话里说一句多步的网页任务，看主 Agent 会不会自己派发（受 `browser.subagent.auto` 控制，出厂开）。主对话里应该只有结论和证据，没有整页内容。
 
 ## 五、资源与性能怎么量
 
@@ -108,6 +111,7 @@
 - 登录态与人工接管（BR9）只在本机 Chrome 159 上验过，而且夹具里的「登录」只是往 localStorage 写一个用户名。登录页只按地址认（路径段 login / logon / signin / sign-in / sso / cas，或主机名第一段 sso / cas / passport / idp / login；`login-log` 这类不算），内网 SSO 的地址不落在规则里就认不出来——那种页面只有「可见的密码框 / 验证码控件」那一条老规矩管，`ensure_login` 得带锚点才判得出没登录。**登录过期暂停之后 `open` 到别的页面也不行**（和别的暂停一样），要么用户在浏览器里自己走，要么先 `resume`。`resume` 要用户确认（`userConfirmed=true`）+ `resumeToken` + 一个登录成功后才可见的锚点；锚点选得不对（登录页上也有同名元素、或者登录后异步才渲染）会 `resume` 不了。「启动浏览器」起的是有界面的实例，109 上独立 `--user-data-dir` 加调试端口的表现要在内网确认；Chrome 136+ 不允许默认 profile 带调试端口，这里用的是独立目录，不受影响。「动作后落到登录页就直接报」只做在两条点击路径上：弹窗打断之后续做的那条回执等待、富表单动作、上传、`paginate` 落到登录页时还是原来的报错（下一个动作照样在闸口停下）。「启动浏览器」连点两下时不起第二个实例——标记本身有用例，接进按钮的那几行和按钮的其余部分一样没有自动化用例。
 - 站点并发锁（BR10）只在本机 Chrome 159 上验过，而且「另一个会话」是别的线程直接拿着锁扮演的。键默认 0 = 不加锁。今天的工具层里所有会话的浏览器调用共用一个会话对象、本来就排成一队，所以站点锁不会真的产生排队或超时，不同站点之间也照样互相等；它现在是给 BR17（批量作业）和 P4-3（不同站点并行）备着的一层。`BrowserEval`、`open` / `refresh` / `back`、页签管理不拿锁。真实 OA 上两个会话同时操作、109 上的表现都没有验过。
 - 零配置启用与配置面板重做（BR11）只在本机验过逻辑：探测函数是注入的，没有在内网机上真的点一次「启用」看它探到的是哪个 Chrome；配置弹窗的折叠块、监听状态行、保存时自动展开都没有人工点开看过。点「启用」会替用户把探测到的路径写进 tools.json（第 33 条第 ① 点）。
+- 浏览器专用子 Agent（BR12）只在模型桩上验过派发、工具白名单、角色提示词和 `/browser` 的展开。真实模型上主 Agent 会不会照着提示派发、browser 子 Agent 能不能把 OA 查询做完、结论的 JSON 合不合规，都没有验过；内网弱模型（qwen flash 这类）可能根本不派，或者派了之后在浏览器工具上来回空转。子 Agent 遇到登录 / 验证码只能停下转人工（`manual_takeover`），登录必须由人做。`stepId/scope` 的结构化分工和协调器入口不支持它（会明确拒绝），`assignments` 批量分工里也没有它。自定义子代理定义（`.minion/agents/*.md`）在结构化分工里本来就会被悄悄忽略角色和工具白名单——这是既有行为，这次没有改。
 
 ## 七、回滚
 

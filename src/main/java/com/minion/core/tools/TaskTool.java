@@ -3,6 +3,7 @@ package com.minion.core.tools;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.minion.core.agent.AgentDefinitions;
 import com.minion.core.agent.AgentLoop;
 
 import java.util.Arrays;
@@ -49,7 +50,8 @@ public class TaskTool implements Tool {
                 + "登记后依赖就绪即并行执行，不必逐个派发逐个等；顶层 revision 省略即当前修订。"
                 + "排队和已登记都不算完成，不能把排队当结果。"
                 + "分工按输入体量切分：每个子任务要读取的内容尽量不超过3万字符，超长文档先切块或用脚本预处理；大批量同质的抽取、转换优先写脚本逐条处理。"
-                + "子任务因output_limit失败时缩小该分工的体量后重派，不要原样重试。";
+                + "子任务因output_limit失败时缩小该分工的体量后重派，不要原样重试。"
+                + "网页 / 内网站点上的多步操作用 subagent_type=\"browser\"（浏览器专用子 agent，浏览器插件启用后可用；可加 run_in_background=true）。";
     }
 
     @Override public JsonObject schema() {
@@ -70,7 +72,9 @@ public class TaskTool implements Tool {
         describe(props, "modelTier", "可选，默认 inherit。只支持 inherit/fast/strong/vision；层级必须已在设置/config 中映射到现有模型，未配置则派发前拒绝。");
         describe(props, "allowedTools", "可选。逗号分隔的工具名白名单，限制子 agent 可用的工具。");
         describe(props, "subagent_type", "可选。general-purpose/Explore/Plan，或 .minion/agents/*.md 与已启用插件的 agents/*.md 里定义的名称"
-                + "（定义的正文就是该子 agent 的角色要求；定义写了 modelTier 而这里没给时按定义的层级；/agents 查看清单）。");
+                + "（定义的正文就是该子 agent 的角色要求；定义写了 modelTier 而这里没给时按定义的层级；/agents 查看清单）。"
+                + "browser = 浏览器专用子 agent（浏览器插件启用后可用）：只带浏览器工具，网页 / 内网站点上的多步操作交给它，主对话只收它的结论和证据；"
+                + "固定按 worker 跑，不支持 stepId/scope 的结构化分工，可加 run_in_background=true。");
         typed(props, "run_in_background", "boolean",
                 "可选。true=后台执行：立即返回 childId，可继续派发其他子 agent，之后用 AgentControl child_wait 等待；"
                         + "省略或 false=同步执行，等子 agent 返回才继续。");
@@ -152,6 +156,11 @@ public class TaskTool implements Tool {
             if (!text(call, "mode").isEmpty() && mode == null)
                 return ToolResult.errorWithoutSideEffects("mode只支持worker/explore/plan（收到「" + text(call, "mode")
                         + "」）：只读调查用 explore，可写用 worker，只读规划用 plan");
+            if (isStructured(call) && AgentDefinitions.BROWSER_TYPE.equalsIgnoreCase(text(call, "subagent_type").trim()))
+                // 内网浏览器方案 BR12：协调队列的分工不认识子代理定义（没有角色提示词、也不合并工具白名单），派进去就是一个带全部工具的普通子任务；
+                // 与其悄悄丢掉 browser 的限制，不如在这里说清楚怎么改
+                return ToolResult.errorWithoutSideEffects("结构化分工（stepId/scope）不支持 subagent_type=browser：协调队列不认识子代理定义，派进去就是一个带全部工具的普通子任务。"
+                        + "请去掉 stepId/scope/dependsOn/acceptance/revision/requiresMerge，用 subagent_type=\"browser\" + description 派发（可加 run_in_background=true）；本次未派发");
             if (isStructured(call)) {
                 ToolResult problem = prepareStructured(call);
                 if (problem != null) return problem;
@@ -168,6 +177,9 @@ public class TaskTool implements Tool {
             }
             return ToolResult.success(text);
         }
+        // 协调器入口只有结构化分工，同样不认识子代理定义（内网浏览器方案 BR12）
+        if(AgentDefinitions.BROWSER_TYPE.equalsIgnoreCase(text(args,"subagent_type").trim()))
+            return ToolResult.errorWithoutSideEffects("协调器入口不支持 subagent_type=browser（协调队列不认识子代理定义，派进去就是一个带全部工具的普通子任务）；本次未派发");
         for(String key:new String[]{"description","stepId","scope","dependsOn","acceptance"})if(!args.has(key)||args.get(key).isJsonNull())return ToolResult.errorWithoutSideEffects("缺少 "+key+" 参数");
         if(dispatcher==null)return ToolResult.errorWithoutSideEffects("子任务协调器尚未接线：需宿主注入TaskTool(Dispatcher)，旧字符串runner不能确认真实成功；本次未派发");
         try{ToolResult result=dispatcher.submit(args.deepCopy());return result==null?ToolResult.error("子任务调度器未返回回执"):result;}

@@ -37,6 +37,19 @@ public final class PromptTemplates {
 
     // ==================== D.5 压缩与交接摘要 ====================
 
+    /**
+     * 内网浏览器方案 BR12：主 Agent 的派发规则。只在 browser.subagent.auto 开着、且这个会话的工具表里同时有浏览器工具和 task 工具时，
+     * 接在主 Agent 系统提示词的稳定段后面（{@code AgentLoop#dispatchesBrowserSubagents()}；子 Agent 的提示词里没有这一段）。
+     * 开关关着时主 Agent 不被提示自动派发，仍然可以显式 /browser 或者自己调浏览器工具。
+     */
+    public static String browserDispatchSection() {
+        return "\n\n=== 浏览器任务 ===\n"
+                + "要在网页 / 内网站点上做多步操作（登录后的查询、录入、翻页取数、下载导出），默认用 task 工具派 browser 子 Agent"
+                + "（subagent_type=\"browser\"，可加 run_in_background=true）：它只带浏览器工具，页面内容留在它自己的上下文里，"
+                + "主对话只收它的结论和证据（status / conclusion / evidence / next）。description 里写清目标地址、要做的事、要取的数据和返回格式——它看不到本对话。"
+                + "只看一页或取一个值，可以直接用浏览器工具。用户明确要求交给 browser 子 Agent 时照做，不要自己直接调浏览器工具。\n";
+    }
+
     /** 压缩交接摘要（manual/auto/partial compact 共用；只要求结构化事实） */
     public static String compactionHandoff(String summaryScope, String customCompactInstruction) {
         return "请根据 " + nullSafe(summaryScope) + " 的真实会话记录生成 Minion 工作交接摘要。"

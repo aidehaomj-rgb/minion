@@ -103,6 +103,15 @@ public class BuiltinSkillsDomainTest {
         assertTrue("内网浏览器方案 BR11：下载目录可以在 tools.json 里配", body.contains("browser.downloadDir"));
     }
 
+    /** 内网浏览器方案 BR12：网页上的多步操作默认派 browser 子 Agent，主对话只收结论；只看一页可以直接用浏览器工具 */
+    @Test public void browserAutomationSkillTellsTheModelToHandMultiStepWorkToTheBrowserSubagent() {
+        String body = find("browser-automation").instructions;
+        assertTrue(body, body.contains("subagent_type=\"browser\"") && body.contains("run_in_background=true")
+                && body.contains("主对话只收它的结论和证据"));
+        assertTrue("一页 / 一个值不必派", body.contains("只看一页或取一个值，可以直接用下面的浏览器工具"));
+        assertTrue("派发那句放在最前面（模型先看到派发规则）", body.indexOf("subagent_type=\"browser\"") < body.indexOf("BrowserAction语义动作"));
+    }
+
     /** 内网浏览器方案 BR8：站点策略被拒不绕路；危险动作先取得同意、带 userConfirmed、由用户在确认卡上决定 */
     @Test public void browserAutomationSkillKnowsAboutTheSitePolicyAndDangerousClicks() {
         String body = find("browser-automation").instructions;

@@ -282,6 +282,7 @@ public class CommandDispatcher {
         if ("/init".equals(cmd) || "/初始化".equals(cmd)) return initText(h);
         // ==================== 既有命令 ====================
         if ("/skills".equals(cmd)) return skillsText(h);
+        if ("/browser".equals(cmd) || "/浏览器".equals(cmd)) return dispatchBrowser(h, arguments(input));
         if ("/skill-eval".equals(cmd) || "/技能评测".equals(cmd)) return skillEvalText(h, parts);
         if ("/skill".equals(cmd)) return dispatchSkill(h, parts);
         if ("/tokens".equals(cmd)) return tokensText(h);
@@ -299,7 +300,8 @@ public class CommandDispatcher {
         if ("/task".equals(cmd) || "/agents".equals(cmd)) {
             // §7.3 /agents：任务视图 + 子代理清单（内置 + 项目 + 已启用插件，标明来源）
             StringBuilder taskView = new StringBuilder(h.session.taskState.render(h.session.todos));
-            if ("/agents".equals(cmd) && h.loop != null) taskView.append(agentsText(h.loop.agentDefinitions()));
+            if ("/agents".equals(cmd) && h.loop != null)
+                taskView.append(agentsText(h.loop.agentDefinitions(), h.loop.browserSubagentAvailable()));
             return taskView.toString();
         }
         if ("/context".equals(cmd) || "/上下文".equals(cmd)) {
@@ -521,6 +523,7 @@ public class CommandDispatcher {
                 + "/skills          列出可用技能\n"
                 + "/skill <名> [参数]  加载技能到当前会话（可附参数，下一轮请求生效）\n"
                 + "/skill-eval <名|all>  跑技能的金样例评测（golden.json；真实模型，结果稍后显示在这里）\n"
+                + "/browser <任务>  交给 browser 子 Agent 在浏览器里完成（主对话只收结论；要浏览器插件启用）\n"
                 + "/compact         立即压缩上下文\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
@@ -633,12 +636,18 @@ public class CommandDispatcher {
                 + expanded.length() + " 字符）";
     }
 
-    /** /agents 的子代理清单：内置三个 + 项目定义 + 已启用插件的定义，标明来源、工具面与模型层级 */
-    static String agentsText(List<com.minion.core.agent.AgentDefinitions.Definition> definitions) {
+    /** /agents 的子代理清单：内置三个 + 项目定义 + 已启用插件的定义，标明来源、工具面与模型层级；
+     *  内置的 browser 子代理只在浏览器插件启用时列出（browserAvailable，内网浏览器方案 BR12） */
+    static String agentsText(List<com.minion.core.agent.AgentDefinitions.Definition> definitions, boolean browserAvailable) {
         StringBuilder sb = new StringBuilder("\n\n子代理（task 工具的 subagent_type）：");
         sb.append("\n  [内置] general-purpose — 通用子代理，完整工具集");
         sb.append("\n  [内置] Explore — 只读调查（不改文件）");
         sb.append("\n  [内置] Plan — 只读规划");
+        if (browserAvailable) {
+            com.minion.core.agent.AgentDefinitions.Definition browser = com.minion.core.agent.AgentDefinitions.browser();
+            sb.append("\n  [内置] ").append(browser.name).append(" — ").append(browser.description)
+              .append("（tools: ").append(browser.tools).append("；/browser <任务> 直接交给它）");
+        }
         for (com.minion.core.agent.AgentDefinitions.Definition d : definitions) {
             sb.append("\n  [").append(sourceLabel(d.source)).append("] ").append(d.name).append(" — ")
                     .append(d.description.isEmpty() ? "（无描述）" : d.description);
@@ -652,7 +661,30 @@ public class CommandDispatcher {
 
     static String sourceLabel(String source) {
         if (source != null && source.startsWith("plugin:")) return "插件 " + source.substring("plugin:".length());
+        if (com.minion.core.agent.AgentDefinitions.SOURCE_BUILTIN.equals(source)) return "内置";
         return "项目";
+    }
+
+    /**
+     * /browser <任务>（内网浏览器方案 BR12）：把任务交给主 Agent，并说明用 browser 子 Agent 完成，主对话只收它的结论。
+     * 做法和插件命令 / 技能一样——展开成一条指令，走正常的发送路径（pluginPromptSender），没有另开派发通道。
+     * 浏览器插件没启用时不发送，直接告诉用户去哪里启用；不带任务只给用法。
+     */
+    private String dispatchBrowser(SessionHandle h, String task) {
+        if (task == null || task.trim().isEmpty())
+            return "用法: /browser <任务>（交给 browser 子 Agent 在浏览器里完成，主对话只收它的结论；"
+                    + "例如 /browser 打开 http://oa.corp.local/ 查我本周的待办）";
+        if (h == null || h.loop == null || h.loop.registry() == null || h.loop.registry().get("BrowserAction") == null)
+            return "浏览器插件没有启用：设置 → 插件与工具 → 浏览器操作 → 勾选「启用」后再用 /browser；本次未发送";
+        pluginPromptSender.accept(h, browserTaskInstruction(task));
+        return "已交给 browser 子 Agent（任务 " + task.trim().length() + " 字符）";
+    }
+
+    /** /browser 展开出来的那条指令（静态：测试核对用） */
+    static String browserTaskInstruction(String task) {
+        return "[系统指令] 请用 browser 子 Agent 完成下面的浏览器任务：调用 task 工具，subagent_type=\"browser\"，description 里写清目标地址、"
+                + "要做的事、要取的数据和返回格式（它看不到本对话）。不要自己直接调用浏览器工具，也不要替它复述页面内容；"
+                + "主对话只收它的结论和证据，再据此答复用户。它报告需要登录 / 验证码 / 用户确认时，如实转告用户，由用户处理。\n\n任务：" + task.trim();
     }
 
     /** 技能清单来自会话快照（每会话一份，切换会话/空间自然跟着变） */

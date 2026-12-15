@@ -79,7 +79,18 @@ final class ChildOrchestrationFacade {
         if (project != null) return project; // Project definitions take precedence over plugins.
         for (AgentDefinitions.Definition definition : agentLoop.pluginAgentDefinitions)
             if (definition.name.equalsIgnoreCase(type)) return definition;
+        // 内置的 browser 子代理（内网浏览器方案 BR12）排在最后：项目 / 插件里的同名定义优先；浏览器插件没启用时拿不到
+        if (isBrowserType(type) && browserSubagentAvailable()) return AgentDefinitions.browser();
         return null;
+    }
+
+    static boolean isBrowserType(String type) {
+        return type != null && AgentDefinitions.BROWSER_TYPE.equalsIgnoreCase(type.trim());
+    }
+
+    /** 浏览器插件启用着（这个会话的工具表里拿得到 BrowserAction）才有内置的 browser 子代理；插件停用后派发会明确报错 */
+    boolean browserSubagentAvailable() {
+        return agentLoop.registry != null && agentLoop.registry.get("BrowserAction") != null;
     }
 
     /** 当前可用的子代理定义：项目的（.minion/agents/*.md）在前、已启用插件的在后（/agents 清单用） */
@@ -499,7 +510,8 @@ final class ChildOrchestrationFacade {
             if(timeoutMillis<1000||timeoutMillis>24L*60*60*1000)
                 return "子Agent失败: timeoutMillis须为1000..86400000毫秒";
         }
-        // §7.3 自定义子代理：subagent_type → .minion/agents/*.md 定义（tools 白名单合并进本调用）
+        // §7.3 自定义子代理：subagent_type → .minion/agents/*.md 定义（tools 白名单合并进本调用）；
+        // 内置的 browser 子代理（内网浏览器方案 BR12）也走这里：findAgentDefinition 最后才轮到它，白名单、角色提示词、记录都是同一套
         AgentDefinitions.Definition definition = null;
         {
             String type = text(args, "subagent_type", null);
@@ -507,7 +519,8 @@ final class ChildOrchestrationFacade {
                     && !java.util.Arrays.asList("general-purpose", "Explore", "Plan").contains(type)) {
                 AgentDefinitions.Definition def = findAgentDefinition(type);
                 if (def == null)
-                    return "子Agent失败: 未知 subagent_type: " + type + "（内置 general-purpose/Explore/Plan 或 .minion/agents/*.md 定义）";
+                    return "子Agent失败: 未知 subagent_type: " + type + "（内置 general-purpose/Explore/Plan/browser 或 .minion/agents/*.md 定义）"
+                            + (isBrowserType(type) ? "；browser 子 Agent 要先启用浏览器插件（设置 → 插件与工具 → 浏览器操作）" : "");
                 definition = def;
                 if (!def.tools.isEmpty() && !args.has("allowedTools"))
                     args = mergeToolWhitelist(args, def);
@@ -520,8 +533,12 @@ final class ChildOrchestrationFacade {
         }
         String desc=text(args,"description","无描述");
         if(args.has("prompt")&&!args.get("prompt").isJsonNull()) desc+="\n补充要求/返回格式: "+text(args,"prompt","");
-        String mode=text(args,"mode",agentLoop.session.subAgentMode==null?"worker":agentLoop.session.subAgentMode);
+        // 内置的 browser 子代理固定按 worker 跑（内网浏览器方案 BR12）：浏览器工具不在 explore / plan 的只读白名单里，
+        // 会话默认的子 Agent 模式若是只读，它一个工具都用不了；显式给它只读模式同样拒绝
+        boolean builtinBrowser = definition != null && AgentDefinitions.SOURCE_BUILTIN.equals(definition.source);
+        String mode=text(args,"mode",builtinBrowser?"worker":agentLoop.session.subAgentMode==null?"worker":agentLoop.session.subAgentMode);
         if(!"worker".equals(mode)&&!"explore".equals(mode)&&!"plan".equals(mode)) return "子Agent失败: mode只支持worker/explore/plan";
+        if(builtinBrowser&&!"worker".equals(mode)) return "子Agent失败: browser 子 Agent 只支持 mode=worker（浏览器工具不在 explore / plan 的只读白名单里）；去掉 mode 再派发";
         final AgentLoop.ResolvedTier resolvedTier;
         try{
             String explicitModel=text(args,"model","");

@@ -72,7 +72,8 @@ public class RuntimeFeatureSettingsTest {
             + "agent.resumeOnChildReturn=true\n"
             + "agent.noProgressReminder=model\n"
             + "agent.noProgressReminder.firstMinutes=7\n"
-            + "agent.noProgressReminder.maxMinutes=90\n";
+            + "agent.noProgressReminder.maxMinutes=90\n"
+            + "browser.subagent.auto=false\n";
 
     private Config config(String external) throws IOException {
         Path dir = tmp.newFolder().toPath();
@@ -136,6 +137,8 @@ public class RuntimeFeatureSettingsTest {
                     loop.activeNoProgressReminder().maxMillis());
         }
         assertEquals(loop.activeNoProgressReminder() != null, loop.noProgressCheckScheduled());
+        // 内网浏览器方案 BR12：主 Agent 的「派 browser 子 Agent」规则开关
+        assertEquals(s.browserSubagentAuto, loop.browserSubagentAuto);
     }
 
     private static void assertContextWritten(ContextManager cm, RuntimeFeatureSettings s) throws Exception {
@@ -255,6 +258,8 @@ public class RuntimeFeatureSettingsTest {
         assertEquals(fresh.toolsParallelMetadataDriven, applied.toolsParallelMetadataDriven);
         assertEquals(fresh.llmRecallTimeoutMs(), applied.llmRecallTimeoutMs());
         assertEquals(fresh.llmRecallMaxTokens(), applied.llmRecallMaxTokens());
+        assertEquals("BR12 的开关出厂是开：硬编码默认与出厂值相同", fresh.browserSubagentAuto, applied.browserSubagentAuto);
+        assertTrue(applied.browserSubagentAuto);
         ChildTaskIsolation.setWorktreeTimeoutMs(120000L);
     }
 

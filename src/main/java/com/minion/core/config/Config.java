@@ -527,6 +527,10 @@ public class Config {
     /** 无进展提醒的最大间隔（分钟，夹 1..10080）；比首次阈值还小时按首次阈值算 */
     public long noProgressReminderMaxMinutes() { return clampLong(get("agent.noProgressReminder.maxMinutes", "240"), 240L, 1L, 10080L); }
 
+    /** 内网浏览器方案 BR12：主 Agent 是否被提示把网页 / 内网站点上的多步操作派给 browser 子 Agent（browser.subagent.auto，默认开——方案 §5.2）。
+     *  只在浏览器插件启用后起作用（插件默认关）；关了之后只显式 /browser，或者主 Agent 自己调浏览器工具。建会话 / 装载会话时读。 */
+    public boolean browserSubagentAuto() { return Boolean.parseBoolean(get("browser.subagent.auto", "true")); }
+
     /** WP14：自动化调度参数（都是数值，不是开关；装配调度器时经 {@code LocalJobs#tune} 生效）。
      *  到点之后这么久还没能派给对话（对话一直忙、机器休眠）就记一次「已跳过」，等下一次，不补跑（秒，夹 10..86400） */
     public long automationMisfireGraceSeconds() { return clampLong(get("automation.misfireGraceSeconds", "300"), 300L, 10L, 86400L); }

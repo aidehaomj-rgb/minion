@@ -52,7 +52,8 @@ public final class BuiltinSkills {
               + "3. 回答前先用 Knowledge search 检索，再用 read 查看命中全文；区分资料事实与推断。\n"
               + "4. 本知识库是工作区 .minion/knowledge 下的 Markdown 与本地关键词检索，不依赖网络或向量模型；大量 Office/PDF 可先分批提取和摘要。"));
         out.add(skill("browser-automation","登录网页、点击录入、抓取表格、截图和页面调试",
-                "浏览器任务优先用 Browser 导航、BrowserAction语义动作定位/点击/输入/提取，必要时 BrowserScreenshot 和 BrowserDebug 验证。\n"
+                "派发：在网页 / 内网站点上做多步操作（登录后的查询、录入、翻页取数、下载导出），用 task 工具派 browser 子 Agent（subagent_type=\"browser\"，浏览器插件启用后可用，可加 run_in_background=true），页面内容留在它的上下文里，主对话只收它的结论和证据；只看一页或取一个值，可以直接用下面的浏览器工具。\n"
+              + "浏览器任务优先用 Browser 导航、BrowserAction语义动作定位/点击/输入/提取，必要时 BrowserScreenshot 和 BrowserDebug 验证。\n"
               + "先读取页面状态再操作；元素选择器优先 id/name/aria-label，避免脆弱的深层 nth-child。提交、删除、付款等外部副作用操作前向用户确认。"
               + "当前单页表格用BrowserAction table_export导出CSV并设expectedRecords验收；多页用paginate保留唯一键、页码和覆盖证据。上传/下载以页面回执和文件状态为准，配置成功不等于业务完成；登录态复用专用 browser.userDataDir。\n"
               + "表单：下拉用select_option（按值、文字或index），勾选用check / uncheck（已经是对的就不再点），清空用clear，回车/方向键用press_key，日期框写yyyy-mm-dd；每个动作的结果都带回读（value / checked / 选项文字），对不上按报错处理，不要当成已填。\n"
