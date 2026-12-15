@@ -145,6 +145,109 @@ public class ToolsPaneTest {
         assertTrue(safe, safe.contains("关闭"));
     }
 
+    /** 没装 Chrome 的机器：探测函数回答「什么都没探到」 */
+    private static com.minion.core.tools.browser.ChromeLauncher.Detection nothing() {
+        return com.minion.core.tools.browser.ChromeLauncher.detect(new com.minion.core.tools.browser.ChromeLauncher.Probes() {
+            @Override public boolean isFile(String path) { return false; }
+            @Override public String env(String name) { return null; }
+            @Override public String property(String name) { return null; }
+            @Override public String registry(String key, String value) { return null; }
+            @Override public List<String> directories(String dir) { return new ArrayList<String>(); }
+        });
+    }
+
+    /** 有上限地等条件成立（在测试线程上轮询，不占 FX 线程；到上限让断言失败，不是按时间蒙） */
+    private static void eventually(String what, Callable<Boolean> condition) throws Exception {
+        long end = System.currentTimeMillis() + 15000;
+        while (System.currentTimeMillis() < end) {
+            if (condition.call()) return;
+            Thread.sleep(20);
+        }
+        fail("等不到：" + what);
+    }
+
+    private static Object[] browserRow(ToolPluginManager plugins, ToolsPane.ChromeDetector detector) throws Exception {
+        return fx(() -> {
+            VBox root = (VBox) ToolsPane.build(plugins, null, new Recorder(), detector);
+            HBox row = (HBox) root.getChildren().get(0);
+            return new Object[]{row.getChildren().get(0), row.getChildren().get(2)};
+        });
+    }
+
+    /** 内网浏览器方案 BR11：浏览器行路径空着时「启用」不置灰；点了先在后台探测本机 Chrome，探到就填上路径并启用（落盘） */
+    @Test public void enablingTheBrowserRowWithNoPathDetectsChromeFirstAndFillsItIn() throws Exception {
+        Path dir = tmp.newFolder("autodetect").toPath();
+        ToolPluginManager plugins = new ToolPluginManager(ToolStore.load(dir));
+        com.minion.core.tools.plugin.BrowserPlugin browser = (com.minion.core.tools.plugin.BrowserPlugin) plugins.plugin("browser");
+        Object[] controls = browserRow(plugins, () -> com.minion.core.tools.browser.ChromeLauncher.Detection.known("C:\\Chrome\\chrome.exe", "109.0.5414.120"));
+        final CheckBox box = (CheckBox) controls[0];
+        final Label status = (Label) controls[1];
+        assertEquals("", browser.config().path);
+        fx(() -> { assertFalse("路径空着也不置灰：点了会自动探测", box.isDisabled()); return null; });
+        fx(() -> { assertTrue("悬停说明讲了会自动探测", box.getTooltip() != null && box.getTooltip().getText().contains("自动探测") && box.getTooltip().getText().contains("配置")); return null; });
+        fx(() -> { box.fire(); return null; });
+        eventually("探到之后启用", () -> browser.enabled());
+        fx(() -> {
+            assertTrue("开关显示成已启用", box.isSelected());
+            assertEquals("C:\\Chrome\\chrome.exe", browser.config().path);
+            assertTrue("状态文案是端口，不再是「未配置」: " + browser.statusText(), browser.statusText().startsWith("端口 "));
+            assertEquals(browser.statusText(), status.getText());
+            return null;
+        });
+        String saved = new String(java.nio.file.Files.readAllBytes(dir.resolve("tools.json")), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(saved, saved.contains("\"enabled\": true") && saved.contains("chrome.exe"));
+    }
+
+    /** 探不到：这一行保持没启用、开关回到没勾、状态文案说去「配置」选择，还能再点；之后路径被填上，提示就没了 */
+    @Test public void whenNoChromeIsFoundTheBrowserRowStaysOffAndSaysSo() throws Exception {
+        Path dir = tmp.newFolder("nodetect").toPath();
+        ToolPluginManager plugins = new ToolPluginManager(ToolStore.load(dir));
+        com.minion.core.tools.plugin.BrowserPlugin browser = (com.minion.core.tools.plugin.BrowserPlugin) plugins.plugin("browser");
+        Object[] controls = browserRow(plugins, ToolsPaneTest::nothing);
+        final CheckBox box = (CheckBox) controls[0];
+        final Label status = (Label) controls[1];
+        fx(() -> { box.fire(); return null; });
+        eventually("提示没探到", () -> browser.statusText().contains("没探测到 Chrome"));
+        fx(() -> {
+            assertFalse("没探到就不启用", browser.enabled());
+            assertFalse("开关回到没勾", box.isSelected());
+            assertTrue(status.getText(), status.getText().contains("没探测到 Chrome") && status.getText().contains("配置"));
+            assertFalse("仍然可以再点", box.isDisabled());
+            return null;
+        });
+        browser.config().path = "D:\\chrome.exe";
+        assertEquals("路径填上之后提示消失", "端口 9222", browser.statusText());
+    }
+
+    /** 探测还在跑的这一会儿，这一行不能显示成已启用（探不到的话会先闪成勾上再弹回）；探到之后才勾上 */
+    @Test public void whileTheProbeIsRunningTheRowIsNotShownAsEnabled() throws Exception {
+        Path dir = tmp.newFolder("probing").toPath();
+        ToolPluginManager plugins = new ToolPluginManager(ToolStore.load(dir));
+        com.minion.core.tools.plugin.BrowserPlugin browser = (com.minion.core.tools.plugin.BrowserPlugin) plugins.plugin("browser");
+        // 用闩锁把探测函数卡在半路：测试看完中间态再放行（有上限地等，不按时间蒙）
+        final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        Object[] controls = browserRow(plugins, () -> {
+            entered.countDown();
+            try { release.await(15, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            return com.minion.core.tools.browser.ChromeLauncher.Detection.known("C:\\Chrome\\chrome.exe", "109.0.5414.120");
+        });
+        final CheckBox box = (CheckBox) controls[0];
+        final Label status = (Label) controls[1];
+        fx(() -> { box.fire(); return null; });
+        assertTrue("探测函数被调用", entered.await(15, java.util.concurrent.TimeUnit.SECONDS));
+        try {
+            fx(() -> {
+                assertFalse("探测期间开关不显示成已启用", box.isSelected());
+                assertEquals("正在探测本机的 Chrome…", status.getText());
+                return null;
+            });
+        } finally { release.countDown(); }
+        eventually("探到之后启用", () -> browser.enabled());
+        fx(() -> { assertTrue("探到之后开关才勾上", box.isSelected()); return null; });
+    }
+
     private static String allText(Node node) {
         StringBuilder sb = new StringBuilder();
         collect(node, sb);

@@ -100,6 +100,7 @@ public class BuiltinSkillsDomainTest {
         String body = find("browser-automation").instructions;
         assertTrue(body, body.contains("download_wait 等到完成并核验") && body.contains("unknown / failed 都不算下载成功"));
         assertTrue(body, body.contains("paginate 带 format=csv") && body.contains("browser-downloads"));
+        assertTrue("内网浏览器方案 BR11：下载目录可以在 tools.json 里配", body.contains("browser.downloadDir"));
     }
 
     /** 内网浏览器方案 BR8：站点策略被拒不绕路；危险动作先取得同意、带 userConfirmed、由用户在确认卡上决定 */

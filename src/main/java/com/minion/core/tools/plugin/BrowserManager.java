@@ -72,6 +72,8 @@ public class BrowserManager {
             session.setPolicy(BrowserPolicy.parse(config.allowedOrigins, config.deniedOrigins, config.dangerousPatterns));   // 站点策略 / 危险动作（BR8）
             // 站点并发锁（内网浏览器方案 BR10）：整个 JVM 共用的那一份，各会话都挂在它上面；等多久按 tools.json（0 = 不加锁）
             session.setSiteLock(SiteLockManager.shared(), config.siteLockTimeoutMs);
+            // 下载动作不带 path 时的目录（内网浏览器方案 BR11）：tools.json 的 browser.downloadDir，空 = 工作区下的 browser-downloads
+            session.setDefaultDownloadDir(config.downloadDir);
         }
         return session;
     }

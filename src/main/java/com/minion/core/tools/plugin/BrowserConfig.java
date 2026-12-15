@@ -46,6 +46,11 @@ public class BrowserConfig {
      * 它不会真的产生排队（见 {@link com.minion.core.tools.browser.SiteLockManager}）；给批量作业（BR17）和多站点并行（P4-3）用。
      */
     public int siteLockTimeoutMs = 0;
+    /**
+     * 下载目录（内网浏览器方案 BR11，2026-12-15）：download_setup / download_status / download_wait 不带 path 时用的目录。
+     * 空（默认）= 工作区下的 browser-downloads；可以填工作区里的相对路径（如 downloads/oa）。和 path 参数一样只能在工作区内（越界会被拒）。
+     */
+    public String downloadDir = "";
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -63,6 +68,7 @@ public class BrowserConfig {
         c.dangerousPatterns = dangerousPatterns;
         c.auditEnabled = auditEnabled;
         c.siteLockTimeoutMs = siteLockTimeoutMs;
+        c.downloadDir = downloadDir;
         return c;
     }
 
@@ -82,5 +88,6 @@ public class BrowserConfig {
         this.dangerousPatterns = other.dangerousPatterns;
         this.auditEnabled = other.auditEnabled;
         this.siteLockTimeoutMs = other.siteLockTimeoutMs;
+        this.downloadDir = other.downloadDir;
     }
 }

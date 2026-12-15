@@ -50,7 +50,7 @@ public class BrowserActionTool implements Tool {
             + "等出现的动作（wait_text、state=visible|enabled）碰到可见的登录/验证码控件会立刻暂停会话，和 wait 一样；等消失的动作和 wait_url 只管等到超时。"
             + "整页跳转途中接着等，不当失败。network_idle 只说明观察窗口内没有在途请求，不证明业务数据加载完。";
     /** 下载与导出（内网浏览器方案 BR7）：同上 */
-    static final String EXPORT_HELP = "下载与导出：download_setup 不带 path 时目录是工作区下的 browser-downloads/；download_wait（不带 guid = 最近开始的那个下载；timeoutMs 默认 10000）等到它完成并核验，"
+    static final String EXPORT_HELP = "下载与导出：download_setup 不带 path 时目录是 tools.json 的 browser.downloadDir（没配就是工作区下的 browser-downloads/）；download_wait（不带 guid = 最近开始的那个下载；timeoutMs 默认 10000）等到它完成并核验，"
             + "回路径 / 大小 / SHA-256；被取消回 failed，等到超时还没有终态回 unknown（不猜成没成）。paginate 带 format=csv 和 outputPath=*.csv 时，各页按表头合并成一份 CSV"
             + "（列按表头名字对齐、按主键去重、= + - @ 开头的格子前置单引号），原来的 JSON 证据放在同名的 .json 里。";
     /** 站点策略 / 危险动作 / 审计（内网浏览器方案 BR8）：同上 */
@@ -130,9 +130,9 @@ public class BrowserActionTool implements Tool {
                 }
             });
         }
-        if("download_status".equals(action))return result(s.downloadStatus(text(a,"guid"),downloadPath(a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
+        if("download_status".equals(action))return result(s.downloadStatus(text(a,"guid"),downloadPath(s,a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
         // 等一个下载到终态（内网浏览器方案 BR7）：和 download_status 一样不看暂停状态——等它、核对它都不再碰页面
-        if("download_wait".equals(action))return result(s.downloadWait(text(a,"guid"),downloadPath(a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
+        if("download_wait".equals(action))return result(s.downloadWait(text(a,"guid"),downloadPath(s,a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
         // 页签管理动作按「本会话绑定的那个页签」的暂停状态把关，页面动作在 onBoundTab 里面（切到绑定的页签之后）把关。
         // 这里以前先查一次会话当前页签的闩锁：当前页签是所有会话共用的，会话 A 暂停了它，
         // 会话 B 在自己没暂停的页签上做什么都被挡（2026-12-10 复核：审计 P1 #23 只修了 onBoundTab 里面那一次）
@@ -192,7 +192,7 @@ public class BrowserActionTool implements Tool {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         BrowserReliability r=s.reliability();
         if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(integer(a,"timeoutMs",15000),800));
-        if("download_setup".equals(action)){Path p=downloadPath(a);Files.createDirectories(p);return ToolResult.success(s.configureDownloads(p.toString()));}
+        if("download_setup".equals(action)){Path p=downloadPath(s,a);Files.createDirectories(p);return ToolResult.success(s.configureDownloads(p.toString()));}
         if("upload".equals(action))return upload(s,a);
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
@@ -357,9 +357,11 @@ public class BrowserActionTool implements Tool {
         if(output!=null){ArtifactVerifier.checkPath(output,this::allowed);if(output.getParent()!=null)Files.createDirectories(output.getParent());Files.write(output,json.getBytes(StandardCharsets.UTF_8),StandardOpenOption.CREATE_NEW);JsonObject summary=report.deepCopy();summary.remove("records");summary.addProperty("evidencePath",output.toString());summary.addProperty("sha256",ArtifactVerifier.sha256(output));return result(summary);}
         if(json.length()>60000){JsonObject summary=report.deepCopy();summary.remove("records");summary.addProperty("recordsOmitted",true);summary.addProperty("reason","输出过大，需指定新outputPath保存完整记录；不可按省略结果认定已交付");summary.addProperty("status","partial");return result(summary);}return result(report);
     }
-    /** download_setup / download_status / download_wait 不带 path 时用的目录（工作区下；内网浏览器方案 BR7 说默认限 browser-downloads/）。换目录用 path，仍须在工作区内 */
-    static final String DEFAULT_DOWNLOAD_DIR="browser-downloads";
-    private Path downloadPath(JsonObject a)throws IOException{return path(text(a,"path").isEmpty()?DEFAULT_DOWNLOAD_DIR:text(a,"path"));}
+    /** download_setup / download_status / download_wait 不带 path、也没配 browser.downloadDir 时用的目录（工作区下；内网浏览器方案 BR7 说默认限 browser-downloads/）。
+     *  换目录：tools.json 的 browser.downloadDir（BR11，默认空）或调用时带 path，都仍须在工作区内 */
+    static final String DEFAULT_DOWNLOAD_DIR=BrowserSession.DEFAULT_DOWNLOAD_DIR;
+    /** 不带 path 时用 tools.json 配的下载目录（内网浏览器方案 BR11；没配就是 browser-downloads），和 path 一样只能在工作区内 */
+    private Path downloadPath(BrowserSession s,JsonObject a)throws IOException{return path(text(a,"path").isEmpty()?s.defaultDownloadDir():text(a,"path"));}
     /** format=csv 时原来的 JSON 证据放哪：同名，扩展名换成 .json */
     private static Path evidenceOf(Path csv){return csv.resolveSibling(csv.getFileName().toString().replaceAll("\\.[Cc][Ss][Vv]$",".json"));}
     /** format=csv 的收尾：有记录就写 CSV（不覆盖已有的），JSON 证据写在旁边；回的是证据的结论 + CSV 的路径 / 行数 / 列 / SHA-256 */

@@ -128,6 +128,8 @@ public class ToolStore {
         if (b.dangerousPatterns == null) b.dangerousPatterns = "";
         // 站点并发锁（BR10）：旧版本的 tools.json 里没有这个键（int 读成 0 = 没开）；写成负数按 0
         if (b.siteLockTimeoutMs < 0) b.siteLockTimeoutMs = 0;
+        // 下载目录（BR11）：旧版本的 tools.json 里没有这个键，读到 null 按「没配」（工作区下的 browser-downloads）处理
+        if (b.downloadDir == null) b.downloadDir = "";
         if (root.computerUse == null) root.computerUse = new com.minion.core.tools.computeruse.ComputerUseConfig();
         for (String id : new String[]{"mysql", "postgresql", "oracle"}) {
             DbConfig db = dbConfig(id);

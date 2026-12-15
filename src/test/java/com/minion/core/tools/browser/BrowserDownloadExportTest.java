@@ -177,6 +177,30 @@ public class BrowserDownloadExportTest {
         assertTrue(error("action", "download_wait", "path", "elsewhere/downloads").contains("请先配置受控下载目录"));
     }
 
+    /** 内网浏览器方案 BR11：tools.json 的 browser.downloadDir（会话上设的）配了之后，不带 path 的下载动作都用它；调用时带的 path 仍然优先；空白 = 默认目录 */
+    @Test public void theConfiguredDownloadDirIsUsedWhenACallHasNoPath() throws Exception {
+        open("/download.html");
+        manager.session().setDefaultDownloadDir(" downloads/oa ");
+        assertEquals("downloads/oa", manager.session().defaultDownloadDir());
+        assertTrue(tool.execute(json("action", "download_setup")).ok);          // 不带 path：用配置的目录
+        assertTrue(Files.isDirectory(workspaceDir.resolve("downloads/oa")));
+        assertFalse("默认目录没有被建出来", Files.exists(workspaceDir.resolve("browser-downloads")));
+        ToolResult clicked = clickLink("下载报表", "开始下载报表");
+        assertTrue(clicked.output, clicked.ok);
+        JsonObject out = ok("action", "download_wait", "timeoutMs", "15000");
+        assertEquals("passed", text(out, "status"));
+        assertArrayEquals(fixture("report.csv"), Files.readAllBytes(workspaceDir.resolve("downloads/oa/report.csv")));
+        // 调用时带的 path 仍然优先于配置：配成别的目录之后，不带 path 的等待解析到的是配置里的目录，和这次 setup 的对不上，被拒
+        assertTrue(tool.execute(json("action", "download_setup", "path", "exports")).ok);
+        String other = error("action", "download_wait", "timeoutMs", "300");
+        assertTrue(other, other.contains("和 download_setup 配置的不一样"));
+        // 空白 = 默认
+        manager.session().setDefaultDownloadDir("  ");
+        assertEquals("browser-downloads", manager.session().defaultDownloadDir());
+        manager.session().setDefaultDownloadDir(null);
+        assertEquals("browser-downloads", manager.session().defaultDownloadDir());
+    }
+
     // ===================== 分页导出 CSV =====================
 
     /** 三页表格按主键（第一列）合并成一份 CSV，期望 3 页 5 条 */

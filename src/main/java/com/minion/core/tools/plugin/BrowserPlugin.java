@@ -6,6 +6,7 @@ import com.minion.core.tools.browser.BrowserEvalTool;
 import com.minion.core.tools.browser.BrowserScreenshotTool;
 import com.minion.core.tools.browser.BrowserTabHandle;
 import com.minion.core.tools.browser.BrowserTool;
+import com.minion.core.tools.browser.ChromeLauncher;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -31,11 +32,15 @@ public class BrowserPlugin implements ToolPlugin {
 
     @Override public String displayName() { return "浏览器操作"; }
 
+    /** 刚才点「启用」自动探测没探到 Chrome（内网浏览器方案 BR11）：状态文案里说一声，直到路径被填上 / 又探到 */
+    private volatile boolean detectionFailed;
+
     @Override
     public String statusText() {
         String path = config.path == null ? "" : config.path.trim();
         // 工具页只露端口号即可（文件名/有头无头这些细节进「配置」弹窗看）；连上之后带上 Chrome 自己报的版本
-        if (path.isEmpty() && !config.attach) return "未配置";
+        if (path.isEmpty() && !config.attach) return detectionFailed ? NOT_FOUND : "未配置";
+        detectionFailed = false;
         String reported = manager == null ? null : manager.reportedVersion();
         return "端口 " + config.port + (reported == null ? "" : "（Chrome " + reported + "）")
                 + (config.attach ? "（附着已有 Chrome）" : "");
@@ -48,6 +53,31 @@ public class BrowserPlugin implements ToolPlugin {
     public boolean canEnable() {
         String path = config.path == null ? "" : config.path.trim();
         return !path.isEmpty() || config.attach;
+    }
+
+    /** 路径空着、点「启用」又没探到 Chrome 时，工具页那一行显示的话 */
+    static final String NOT_FOUND = "没探测到 Chrome，请点「配置」选择浏览器";
+
+    /**
+     * 路径空着、也不是附着模式时，点「启用」先自动探测本机的 Chrome（内网浏览器方案 BR11）：探到就把路径填进配置（还没保存、还没启用，
+     * 由界面接着启用——启用会落盘）。{@code detector} 是探测函数（界面放后台线程调；测试换成固定的结果），null 用真的 {@link ChromeLauncher#detect()}。
+     * 返回探测结果。已经有路径、或者是附着模式：什么都不做，返回「什么都没探到」的那个（{@link ChromeLauncher.Detection#NONE}）。
+     */
+    public ChromeLauncher.Detection fillPathByDetection(java.util.function.Supplier<ChromeLauncher.Detection> detector) {
+        if (canEnable()) return ChromeLauncher.Detection.NONE;
+        ChromeLauncher.Detection found;
+        try {
+            found = detector == null ? ChromeLauncher.detect() : detector.get();
+        } catch (RuntimeException detectionBlewUp) {
+            found = null;   // 探测自己出了错（注册表读不了之类）：按没探到处理
+        }
+        if (found == null || !found.found()) {
+            detectionFailed = true;
+            return ChromeLauncher.Detection.NONE;
+        }
+        config.path = found.path;
+        detectionFailed = false;
+        return found;
     }
 
     @Override

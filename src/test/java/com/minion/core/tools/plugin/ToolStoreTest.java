@@ -98,6 +98,21 @@ public class ToolStoreTest {
         assertEquals("负数按 0", 0, ToolStore.load(d).browserConfig().siteLockTimeoutMs);
     }
 
+    /** 下载目录（内网浏览器方案 BR11）：旧 tools.json 里没有这个键 = 空（工作区下的 browser-downloads）；写了原样往返 */
+    @Test
+    public void downloadDirIsBlankByDefaultAndRoundTrips() throws Exception {
+        Path d = dir();
+        ToolStore s = ToolStore.load(d);
+        assertEquals("", s.browserConfig().downloadDir);
+        assertTrue(new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8).contains("\"downloadDir\": \"\""));
+        s.browserConfig().downloadDir = "downloads/oa";
+        s.save();
+        assertEquals("downloads/oa", ToolStore.load(d).browserConfig().downloadDir);
+        String handEdited = new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8).replace("\"downloadDir\": \"downloads/oa\"", "\"downloadDir\": null");
+        Files.write(d.resolve("tools.json"), handEdited.getBytes(StandardCharsets.UTF_8));
+        assertEquals("手改成 null 按没配", "", ToolStore.load(d).browserConfig().downloadDir);
+    }
+
     @Test
     public void loadCorruptFileBacksUpAndRebuilds() throws Exception {
         Path d = dir();

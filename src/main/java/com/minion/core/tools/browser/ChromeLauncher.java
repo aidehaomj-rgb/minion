@@ -343,6 +343,9 @@ public class ChromeLauncher {
         /** 已经知道路径和版本时拼给人看的那一句（配置弹窗、状态栏用；不探测） */
         public static Detection known(String path, String version) { return new Detection(path, version, "", "", null); }
 
+        /** 什么都没探到（或者根本没有去探）：给「调用方没给结果」的场合当返回值，免得传 null */
+        public static final Detection NONE = new Detection(null, null, "", "", null);
+
         public boolean found() { return path != null; }
         /** 比 109 还老。版本不知道的不算老——不乱警告 */
         public boolean outdated() { return version != null && olderThan(version, BASELINE_MAJOR); }

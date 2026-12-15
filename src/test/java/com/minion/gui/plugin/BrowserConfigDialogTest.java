@@ -1,6 +1,7 @@
 package com.minion.gui.plugin;
 
 import com.minion.core.tools.browser.ChromeLauncher;
+import com.minion.core.tools.plugin.BrowserConfig;
 import org.junit.Test;
 
 import java.nio.file.Paths;
@@ -126,6 +127,49 @@ public class BrowserConfigDialogTest {
         assertTrue(BrowserConfigDialog.siteLockProblem("abc").contains("未保存"));
         assertTrue(BrowserConfigDialog.siteLockProblem("1.5").contains("未保存"));
         assertTrue(BrowserConfigDialog.siteLockProblem(null).contains("未保存"));
+    }
+
+    /** 高级配置那一块（内网浏览器方案 BR11）：全是默认值时收着；任何一项不是默认值就默认展开 */
+    @Test
+    public void theAdvancedSectionIsCollapsedOnlyWhileEverythingInItIsDefault() {
+        assertTrue(BrowserConfigDialog.advancedIsDefault(null));
+        BrowserConfig fresh = new BrowserConfig();
+        assertTrue(BrowserConfigDialog.advancedIsDefault(fresh));
+        fresh.dialogPolicy = " ask ";
+        assertTrue("ask 就是默认", BrowserConfigDialog.advancedIsDefault(fresh));
+        String[][] changed = {{"dialogPolicy", "accept"}, {"allowedOrigins", "http://oa.corp"}, {"deniedOrigins", "http://bad.corp"},
+                {"dangerousPatterns", "删除"}, {"auditEnabled", "false"}, {"siteLockTimeoutMs", "30000"}, {"downloadDir", "downloads/oa"}};
+        for (String[] field : changed) {
+            BrowserConfig c = new BrowserConfig();
+            if (field[0].equals("dialogPolicy")) c.dialogPolicy = field[1];
+            else if (field[0].equals("allowedOrigins")) c.allowedOrigins = field[1];
+            else if (field[0].equals("deniedOrigins")) c.deniedOrigins = field[1];
+            else if (field[0].equals("dangerousPatterns")) c.dangerousPatterns = field[1];
+            else if (field[0].equals("auditEnabled")) c.auditEnabled = false;
+            else if (field[0].equals("siteLockTimeoutMs")) c.siteLockTimeoutMs = 30000;
+            else c.downloadDir = field[1];
+            assertFalse(field[0] + " 不是默认值：要默认展开", BrowserConfigDialog.advancedIsDefault(c));
+        }
+    }
+
+    /** 下载目录那一框（留空 = 工作区下的 browser-downloads；不能含 ..）和弹窗顶上「端口上有没有 Chrome」那一行（内网浏览器方案 BR11） */
+    @Test
+    public void theDownloadDirBoxAndTheListeningLine() {
+        assertEquals("", BrowserConfigDialog.downloadDirProblem(""));
+        assertEquals("", BrowserConfigDialog.downloadDirProblem("  "));
+        assertEquals("", BrowserConfigDialog.downloadDirProblem(" downloads/oa "));
+        assertEquals("", BrowserConfigDialog.downloadDirProblem(null));
+        assertEquals("名字里带两个点不算", "", BrowserConfigDialog.downloadDirProblem("downloads/v2..draft"));
+        assertTrue(BrowserConfigDialog.downloadDirProblem("../outside").contains("工作区"));
+        assertTrue(BrowserConfigDialog.downloadDirProblem("a/..").contains("未保存"));
+        assertTrue(BrowserConfigDialog.downloadDirProblem("a\\..\\b").contains("工作区"));
+        assertTrue(BrowserConfigDialog.downloadDirProblem("..\\x").contains("未保存"));
+        assertTrue(BrowserConfigDialog.downloadDirProblem("downloads/" + '\0' + "x").contains("非法字符"));
+        String listening = BrowserConfigDialog.listeningText(9222, "109.0.5414.120");
+        assertTrue(listening, listening.contains("9222") && listening.contains("有 Chrome 在监听") && listening.contains("109.0.5414.120"));
+        assertTrue(BrowserConfigDialog.listeningText(9222, null).contains("有 Chrome 在监听"));
+        String not = BrowserConfigDialog.notListeningText(9333);
+        assertTrue(not, not.contains("9333") && not.contains("没有 Chrome 在监听") && not.contains("启动浏览器"));
     }
 
     /** 连点两下「启动浏览器」：上一次还没回来时第二次不起（否则第二个实例会因为用户数据目录被占着马上退出，报出来还像是启动失败）；回来了再点才起 */

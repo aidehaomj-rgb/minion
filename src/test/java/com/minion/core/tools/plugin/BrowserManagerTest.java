@@ -85,6 +85,25 @@ public class BrowserManagerTest {
         other.shutdown();
     }
 
+    /** 下载目录（内网浏览器方案 BR11）：配置复制跟着走；建会话时按 tools.json 装上；空 / 空白 = 默认的 browser-downloads */
+    @Test
+    public void downloadDirFollowsTheConfigAndBlankMeansTheDefault() {
+        assertEquals("", new BrowserConfig().downloadDir);
+        BrowserConfig c = new BrowserConfig();
+        c.path = "C:\\a\\chrome.exe";
+        c.downloadDir = "downloads/oa";
+        assertEquals("downloads/oa", c.copy().downloadDir);
+        BrowserConfig target = new BrowserConfig();
+        target.copyFrom(c);
+        assertEquals("downloads/oa", target.downloadDir);
+        BrowserManager m = new BrowserManager(c);
+        assertEquals("downloads/oa", m.session().defaultDownloadDir());
+        assertEquals("browser-downloads", BrowserSession.DEFAULT_DOWNLOAD_DIR);
+        c.downloadDir = "  ";
+        m.reconfigure(c);
+        assertEquals("browser-downloads", m.session().defaultDownloadDir());
+    }
+
     /** 审计默认开；没挂审计文件的管理器什么都不记；开关每次都现看，看记录不受开关影响 */
     @Test
     public void auditIsOnByDefaultAndTheSwitchIsReadEveryTime() throws Exception {

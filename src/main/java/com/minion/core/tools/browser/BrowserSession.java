@@ -315,6 +315,19 @@ public class BrowserSession {
         return out;
     }
 
+    /** 下载动作不带 path 时用的目录（tools.json 的 browser.downloadDir；内网浏览器方案 BR11）：相对工作区；空 = browser-downloads */
+    private volatile String defaultDownloadDir = DEFAULT_DOWNLOAD_DIR;
+    /** 不配下载目录时的默认值：工作区下的 browser-downloads */
+    public static final String DEFAULT_DOWNLOAD_DIR = "browser-downloads";
+
+    /** 下载动作不带 path 时用的目录（BrowserManager 建会话时按 tools.json 设）；空白 = 默认值。只能在工作区内，用的时候才判 */
+    public void setDefaultDownloadDir(String dir) {
+        defaultDownloadDir = dir == null || dir.trim().isEmpty() ? DEFAULT_DOWNLOAD_DIR : dir.trim();
+    }
+
+    /** 现在生效的默认下载目录（相对工作区；没有配就是 browser-downloads） */
+    public String defaultDownloadDir() { return defaultDownloadDir; }
+
     /** 这个地址按策略放不放行；不放行就抛，说明是哪个站点、撞了哪个清单、怎么办 */
     void checkSitePolicy(String url) throws IOException {
         BrowserPolicy.Decision decision = policy.check(url);

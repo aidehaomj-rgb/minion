@@ -1,5 +1,7 @@
 package com.minion.gui.plugin;
 
+import com.minion.core.tools.browser.ChromeLauncher;
+import com.minion.core.tools.plugin.BrowserPlugin;
 import com.minion.core.tools.plugin.DbPlugin;
 import com.minion.core.tools.plugin.ToolPlugin;
 import com.minion.core.tools.plugin.ToolPluginManager;
@@ -25,7 +27,9 @@ import java.util.List;
  * 行数固定（浏览器 + 三个数据库 + ssh + 计算机使用）、每行控件不同，故用 VBox 直接拼装而非 ListView。
  * 启用开关与数据源下拉改动即落 tools.json —— 生效由 ToolRegistry 的 gate 在下一轮 schemas() 判定
  * （拉模式），本页不需要通知任何会话。
- * 缺关键配置（浏览器无路径/数据库无数据源）时「启用」置灰（canEnable），先配置后启用。
+ * 缺关键配置（数据库无数据源）时「启用」置灰（canEnable），先配置后启用。
+ * 浏览器行是例外（内网浏览器方案 BR11，2026-12-15）：路径空着也能点「启用」，点了先在后台自动探测本机的 Chrome，探到就填上路径并启用，
+ * 探不到那一行保持没启用并提示去「配置」选择（{@link #enableBrowserAfterDetection}）。
  *
  * <p>2026-12-07 W4：每行的配置入口按插件 id 显式区分（{@link #configEntry}）。以前除数据库和 ssh 外的行
  * 全走 else 打开浏览器配置框，点「计算机使用」的「配置」弹出来的是浏览器设置；不认识的插件也是。
@@ -50,9 +54,15 @@ public class ToolsPane {
         }
     };
 
+    /** 探测本机的 Chrome（内网浏览器方案 BR11：浏览器行路径空着时点「启用」先探测）；单测换成固定的结果，不依赖本机装没装 Chrome */
+    interface ChromeDetector {
+        ChromeLauncher.Detection detect();
+    }
+
     private final ToolPluginManager plugins;
     private final Window owner;
     private final Dialogs dialogs;
+    private final ChromeDetector detector;
     private final VBox root = new VBox(10);
     private final List<Row> rows = new ArrayList<Row>();
     /** refresh 期间抑制 ComboBox/CheckBox 的 onAction 回环 */
@@ -64,6 +74,7 @@ public class ToolsPane {
         final Label status = new Label();
         final CheckBox enabled = new CheckBox("启用");
         final String cannotEnableTip;         // 置灰原因（悬停显示）
+        ConfigEntry entry;                    // 这一行的配置区是什么（浏览器行点「启用」要先探测）
         DbPlugin db;                          // 数据库插件行才有
         SshPlugin ssh;                        // ssh 插件行才有
         ComboBox<String> sources;             // 数据库/ssh 行才有（当前选中下拉）
@@ -76,11 +87,16 @@ public class ToolsPane {
 
     /** 设置窗调用入口；plugins 为 null（未装配的异常路径）返回提示页 */
     public static Node build(ToolPluginManager plugins, Window owner) {
-        return build(plugins, owner, REAL_DIALOGS);
+        return build(plugins, owner, REAL_DIALOGS, ChromeLauncher::detect);
     }
 
     /** dialogs：弹窗入口（单测传记录器）；其余同上 */
     static Node build(ToolPluginManager plugins, Window owner, Dialogs dialogs) {
+        return build(plugins, owner, dialogs, ChromeLauncher::detect);
+    }
+
+    /** detector：探测本机的 Chrome 的函数（单测传固定的结果） */
+    static Node build(ToolPluginManager plugins, Window owner, Dialogs dialogs, ChromeDetector detector) {
         if (plugins == null) {
             VBox empty = new VBox(10);
             empty.setPadding(new Insets(10));
@@ -89,7 +105,7 @@ public class ToolsPane {
             empty.getChildren().add(tip);
             return empty;
         }
-        final ToolsPane pane = new ToolsPane(plugins, owner, dialogs);
+        final ToolsPane pane = new ToolsPane(plugins, owner, dialogs, detector);
         pane.layout();
         // 变更监听：刷新面板的唯一途径（含后台线程落盘如测试连接、数据源管理弹窗改动）。
         // 设置窗关闭后 root 脱离场景 → 自注销，防每次打开设置窗累积一个面板引用；
@@ -112,10 +128,11 @@ public class ToolsPane {
         return pane.root;
     }
 
-    private ToolsPane(ToolPluginManager plugins, Window owner, Dialogs dialogs) {
+    private ToolsPane(ToolPluginManager plugins, Window owner, Dialogs dialogs, ChromeDetector detector) {
         this.plugins = plugins;
         this.owner = owner;
         this.dialogs = dialogs;
+        this.detector = detector;
     }
 
     /** 一行的配置入口（纯决策）：按插件 id 显式区分。不认识的插件不给配置入口，更不能拿浏览器的配置框顶上 */
@@ -133,7 +150,7 @@ public class ToolsPane {
         switch (entry) {
             case DATA_SOURCE_MANAGE: return "需先在「数据源管理」新建数据源才能启用";
             case SSH_MANAGE: return "需先在「连接管理」新建连接才能启用";
-            case BROWSER_CONFIG: return "需先在「配置」中填写浏览器路径才能启用";
+            case BROWSER_CONFIG: return "路径空着：点「启用」会自动探测本机的 Chrome；探测不到就点「配置」选择浏览器";
             default: return null;
         }
     }
@@ -144,6 +161,7 @@ public class ToolsPane {
             DbPlugin db = plugins.dbPlugin(p.id());
             final ConfigEntry entry = configEntry(p, db);
             final Row row = new Row(p, cannotEnableTip(entry));
+            row.entry = entry;
 
             Label name = new Label(p.displayName());
             name.setMinWidth(100);
@@ -153,6 +171,12 @@ public class ToolsPane {
             row.enabled.setSelected(p.enabled());
             row.enabled.setOnAction(e -> {
                 if (updating) return;
+                boolean on = row.enabled.isSelected();
+                if (on && entry == ConfigEntry.BROWSER_CONFIG && !row.plugin.canEnable()) {
+                    // 路径空着：先自动探测本机的 Chrome（内网浏览器方案 BR11）。探测要问注册表，放后台线程；探到才真正启用
+                    enableBrowserAfterDetection(row);
+                    return;
+                }
                 // 只改状态：落盘触发的 listener 会刷新本行（去掉重复的同步 refresh）
                 plugins.setEnabled(row.plugin.id(), row.enabled.isSelected());
             });
@@ -212,9 +236,10 @@ public class ToolsPane {
         try {
             for (Row row : rows) {
                 row.status.setText(row.plugin.statusText());
-                // 缺关键配置（无数据源/无浏览器路径）→ 置灰不可勾选，悬停说明原因
+                // 缺关键配置（无数据源/无浏览器路径）→ 置灰不可勾选，悬停说明原因。
+                // 浏览器行例外（内网浏览器方案 BR11）：路径空着也能点，点了先自动探测本机的 Chrome
                 boolean canEnable = row.plugin.canEnable();
-                row.enabled.setDisable(!canEnable);
+                row.enabled.setDisable(!canEnable && row.entry != ConfigEntry.BROWSER_CONFIG);
                 row.enabled.setTooltip(canEnable || row.cannotEnableTip == null ? null
                         : new javafx.scene.control.Tooltip(row.cannotEnableTip));
                 if (row.plugin.enabled() && !canEnable) {
@@ -235,6 +260,30 @@ public class ToolsPane {
         } finally {
             updating = false;
         }
+    }
+
+    /**
+     * 浏览器行路径空着时点了「启用」（内网浏览器方案 BR11）：后台线程探测本机的 Chrome；探到就填上路径并启用（启用会落盘，监听器刷新这一行）；
+     * 探不到这一行保持没启用，状态文案里说去「配置」选择。探测期间先把勾去掉，免得看着像已经启用。
+     */
+    private void enableBrowserAfterDetection(final Row row) {
+        row.enabled.setSelected(false);
+        if (!(row.plugin instanceof BrowserPlugin)) return;
+        final BrowserPlugin browser = (BrowserPlugin) row.plugin;
+        row.status.setText("正在探测本机的 Chrome…");
+        Thread worker = new Thread(() -> {
+            // 探测自己出了错（注册表读不了之类）在 fillPathByDetection 里按没探到处理，界面不会卡在「正在探测」
+            final boolean ok = browser.fillPathByDetection(detector::detect).found();
+            Platform.runLater(() -> {
+                if (ok) {
+                    plugins.setEnabled(browser.id(), true);
+                }
+                // 落盘的监听器也会排一次刷新（面板不在场景里的时候它会自己注销），这里自己刷这一次，开关和状态文案马上就对
+                refresh();
+            });
+        }, "minion-browser-enable-detect");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private static Button ghost(String text) {

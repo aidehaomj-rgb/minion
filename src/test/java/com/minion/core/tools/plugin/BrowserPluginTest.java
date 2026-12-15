@@ -117,4 +117,40 @@ public class BrowserPluginTest {
         p.setEnabled(true);       // 不抛 NPE
         assertTrue(p.enabled());
     }
+
+    /** 内网浏览器方案 BR11：路径空着时点「启用」先探测——探到就填上路径（没探到只在状态文案里指路）；已有路径 / 附着模式不动 */
+    @Test
+    public void fillPathByDetectionFillsThePathOrSaysChromeWasNotFound() {
+        CountingSaver saver = new CountingSaver();
+        BrowserPlugin p = plugin(new BrowserConfig(), saver);
+        assertEquals("C:\\Chrome\\chrome.exe",
+                p.fillPathByDetection(() -> com.minion.core.tools.browser.ChromeLauncher.Detection.known("C:\\Chrome\\chrome.exe", "109.0.1")).path);
+        assertEquals("C:\\Chrome\\chrome.exe", p.config().path);
+        assertTrue("填上之后就能启用", p.canEnable());
+        assertEquals("探测本身不落盘（启用时才落）", 0, saver.count);
+        assertEquals("端口 9222", p.statusText());
+        // 没探到：路径还空着，状态文案指路，还是不能直接启用
+        BrowserPlugin q = plugin(new BrowserConfig(), new CountingSaver());
+        assertFalse(q.fillPathByDetection(() -> com.minion.core.tools.browser.ChromeLauncher.Detection.NONE).found());
+        assertEquals("", q.config().path);
+        assertFalse(q.canEnable());
+        assertTrue(q.statusText(), q.statusText().contains("没探测到 Chrome") && q.statusText().contains("配置"));
+        // 探测函数自己出错：按没探到处理，不往上抛
+        try {
+            assertFalse(q.fillPathByDetection(() -> { throw new IllegalStateException("reg.exe 读不了"); }).found());
+        } catch (RuntimeException blownUp) {
+            fail("探测自己出错应该按没探到处理，不该往上抛：" + blownUp);
+        }
+        assertTrue(q.statusText().contains("没探测到 Chrome"));
+        // 已经有路径、或者是附着模式：不探测（探测函数被调到就让用例失败）
+        BrowserConfig configured = new BrowserConfig();
+        configured.path = "D:\\chrome.exe";
+        assertFalse(plugin(configured, new CountingSaver()).fillPathByDetection(() -> { fail("有路径就不该探测"); return null; }).found());
+        BrowserConfig attach = new BrowserConfig();
+        attach.attach = true;
+        assertFalse(plugin(attach, new CountingSaver()).fillPathByDetection(() -> { fail("附着模式不该探测"); return null; }).found());
+        // 路径之后被填上：「没探到」的提示消失
+        q.config().path = "D:\\chrome.exe";
+        assertEquals("端口 9222", q.statusText());
+    }
 }

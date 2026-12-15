@@ -30,7 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 浏览器工具配置弹窗：path / port / userDataDir / headless / timeoutMs / attach / dialogPolicy，以及站点策略（allowedOrigins / deniedOrigins）、
- * 危险动作（dangerousPatterns）和审计开关（内网浏览器方案 BR8，2026-12-15），以及站点并发锁（siteLockTimeoutMs，BR10），全部读写 tools.json。
+ * 危险动作（dangerousPatterns）和审计开关（内网浏览器方案 BR8，2026-12-15），以及站点并发锁（siteLockTimeoutMs，BR10）、下载目录（downloadDir，BR11），全部读写 tools.json。
+ * BR11 起后面这几项收在可折叠的「高级配置」里（有一项不是默认值时默认展开）；弹窗顶上多一行「端口上有没有 Chrome 在监听」。
  * 保存即生效——BrowserPlugin.onConfigChanged() 会关掉 minion 自启的 Chrome 并按新配置重建
  * （已打开的页面会丢失，弹窗顶部有明确标注）；附着模式只断开自己的调试连接，不动用户自己的 Chrome。
  *
@@ -114,6 +115,15 @@ public class BrowserConfigDialog {
         // 站点并发锁（tools.json 的 browser.siteLockTimeoutMs；内网浏览器方案 BR10）：0 = 不加锁；开了之后同一个站点上别的会话在操作时，写动作最多等这么久
         final TextField siteLock = new TextField(String.valueOf(cfg.siteLockTimeoutMs));
         siteLock.setPromptText("0 = 不加锁；30000 = 同一个站点上别的会话在操作时，写动作最多排队等 30 秒");
+        // 下载目录（tools.json 的 browser.downloadDir；内网浏览器方案 BR11）：下载动作不带 path 时用的目录，只能在工作区内
+        final TextField downloadDir = new TextField(cfg.downloadDir == null ? "" : cfg.downloadDir);
+        downloadDir.setPromptText("留空 = 工作区下的 browser-downloads；可填工作区里的目录，如 downloads/oa");
+        // 弹窗顶上那行「端口上有没有 Chrome 在监听」（内网浏览器方案 BR11）：开窗时探一次，不卡界面
+        final Label listening = new Label("正在看端口 " + cfg.port + " 上有没有 Chrome…");
+        listening.setWrapText(true);
+        listening.getStyleClass().add("msg-thinking");
+        probeListening(String.valueOf(cfg.port), listening);
+        port.textProperty().addListener((obs, o, n) -> listening.setText("端口改了：点「测试连接」看新端口上有没有 Chrome"));
 
         // 自己启动一个「可附着」的 Chrome 的命令：路径/端口/用户数据目录改了就跟着变
         final Label command = new Label();
@@ -153,21 +163,35 @@ public class BrowserConfigDialog {
         port.textProperty().addListener((obs, o, n) -> { refreshCommand(command, path.getText(), n, userDataDir.getText()); probe.setText(""); });
         userDataDir.textProperty().addListener((obs, o, n) -> refreshCommand(command, path.getText(), port.getText(), n));
 
-        VBox rows = new VBox(10);
-        rows.setPadding(PluginUi.padding());
-        rows.getChildren().addAll(note, error, detected,
-                PluginUi.row("运行方式:", attach),
-                PluginUi.row("浏览器路径:", pathBox),
-                PluginUi.row("调试端口:", port),
-                PluginUi.row("用户数据目录:", userDataDir),
-                PluginUi.row("无头模式:", headless),
+        // 高级配置（内网浏览器方案 BR11）：弹窗策略、站点清单、危险动作、审计、站点并发锁、下载目录收进可折叠的一块，
+        // 免得弹窗一打开就是十几行；有一项不是默认值时就默认展开，免得用户以为自己没配过
+        final VBox advanced = new VBox(10,
                 PluginUi.row("页面弹窗:", dialogPolicy),
-                PluginUi.row("超时(ms):", timeoutMs),
                 PluginUi.row("允许站点:", allowedOrigins),
                 PluginUi.row("拒绝站点:", deniedOrigins),
                 PluginUi.row("危险动作:", dangerousPatterns),
                 PluginUi.row("审计:", auditEnabled),
                 PluginUi.row("站点并发锁(ms):", siteLock),
+                PluginUi.row("下载目录:", downloadDir));
+        final CheckBox advancedToggle = new CheckBox("高级配置（页面弹窗、站点清单、危险动作、审计、站点并发锁、下载目录）");
+        advancedToggle.setSelected(!advancedIsDefault(cfg));
+        advanced.setVisible(advancedToggle.isSelected());
+        advanced.setManaged(advancedToggle.isSelected());
+        advancedToggle.selectedProperty().addListener((obs, was, on) -> {
+            advanced.setVisible(on);
+            advanced.setManaged(on);
+        });
+
+        VBox rows = new VBox(10);
+        rows.setPadding(PluginUi.padding());
+        rows.getChildren().addAll(note, error, detected, listening,
+                PluginUi.row("运行方式:", attach),
+                PluginUi.row("浏览器路径:", pathBox),
+                PluginUi.row("调试端口:", port),
+                PluginUi.row("用户数据目录:", userDataDir),
+                PluginUi.row("无头模式:", headless),
+                PluginUi.row("超时(ms):", timeoutMs),
+                advancedToggle, advanced,
                 attachHelp);
         d.getDialogPane().setContent(rows);
         d.getDialogPane().setPrefWidth(620);
@@ -176,8 +200,12 @@ public class BrowserConfigDialog {
         Button ok = (Button) d.getDialogPane().lookupButton(ButtonType.OK);
         ok.addEventFilter(ActionEvent.ACTION, ev -> {
             String problem = validate(path.getText(), attach.isSelected(), port.getText(), timeoutMs.getText());
-            if (problem.isEmpty()) problem = policyProblem(allowedOrigins.getText(), deniedOrigins.getText(), dangerousPatterns.getText());
-            if (problem.isEmpty()) problem = siteLockProblem(siteLock.getText());
+            if (problem.isEmpty()) {
+                problem = policyProblem(allowedOrigins.getText(), deniedOrigins.getText(), dangerousPatterns.getText());
+                if (problem.isEmpty()) problem = siteLockProblem(siteLock.getText());
+                if (problem.isEmpty()) problem = downloadDirProblem(downloadDir.getText());
+                if (!problem.isEmpty()) advancedToggle.setSelected(true);   // 错在高级配置里：先展开，用户才看得到是哪一框
+            }
             if (!problem.isEmpty()) {
                 showError(error, problem);
                 ev.consume();
@@ -195,6 +223,7 @@ public class BrowserConfigDialog {
             cfg.dangerousPatterns = dangerousPatterns.getText().trim();
             cfg.auditEnabled = auditEnabled.isSelected();
             cfg.siteLockTimeoutMs = Integer.parseInt(siteLock.getText().trim());
+            cfg.downloadDir = downloadDir.getText().trim();
             plugins.save();
             plugin.onConfigChanged();   // 关旧 Chrome + 按新配置懒建
         });
@@ -205,8 +234,63 @@ public class BrowserConfigDialog {
         deniedOrigins.textProperty().addListener((obs, o, n) -> hideError(error));
         dangerousPatterns.textProperty().addListener((obs, o, n) -> hideError(error));
         siteLock.textProperty().addListener((obs, o, n) -> hideError(error));
+        downloadDir.textProperty().addListener((obs, o, n) -> hideError(error));
 
         d.showAndWait();
+    }
+
+    /** 高级配置里是不是全都还是默认值（内网浏览器方案 BR11）：是的话弹窗打开时那一块收着 */
+    static boolean advancedIsDefault(BrowserConfig cfg) {
+        if (cfg == null) return true;
+        String policy = cfg.dialogPolicy == null ? "" : cfg.dialogPolicy.trim();
+        return (policy.isEmpty() || "ask".equals(policy))
+                && empty(cfg.allowedOrigins) && empty(cfg.deniedOrigins) && empty(cfg.dangerousPatterns)
+                && cfg.auditEnabled && cfg.siteLockTimeoutMs == 0 && empty(cfg.downloadDir);
+    }
+
+    private static boolean empty(String s) { return s == null || s.trim().isEmpty(); }
+
+    /** 下载目录那一框（内网浏览器方案 BR11）：留空 = 工作区下的 browser-downloads；不能含 ..（只能在工作区内，越界在用的时候还会被拒）；没问题返回空串 */
+    static String downloadDirProblem(String text) {
+        String value = text == null ? "" : text.trim();
+        if (value.isEmpty()) return "";
+        for (String piece : value.split("[/\\\\]"))
+            if ("..".equals(piece)) return "下载目录不能含 ..（只能在工作区内），未保存";
+        if (value.indexOf('\0') >= 0) return "下载目录里有非法字符，未保存";
+        return "";
+    }
+
+    /** 弹窗顶上那行：端口上有 Chrome 在监听 / 没有（内网浏览器方案 BR11） */
+    static String listeningText(int port, String version) {
+        return "端口 " + port + "：" + (version == null || version.isEmpty() ? "有 Chrome 在监听" : "有 Chrome 在监听（版本 " + version + "）")
+                + "；minion 连的就是它";
+    }
+
+    static String notListeningText(int port) {
+        return "端口 " + port + "：现在没有 Chrome 在监听（保存后第一次用时按运行方式启动 / 附着；也可以点「启动浏览器」）";
+    }
+
+    /** 开窗时看一眼端口上有没有 Chrome：探测放后台线程（HTTP，不卡界面），结果回 JavaFX 线程显示。只探测，绝不会启动 Chrome */
+    static void probeListening(String port, Label result) {
+        final int p = PluginUi.parsePositiveInt(port);
+        if (p < 0) {
+            result.setText("端口不是正整数");
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            String text;
+            try {
+                ChromeLauncher probe = new ChromeLauncher("", p, Paths.get("."), true, 3000, true);
+                probe.browserEndpoint();
+                text = listeningText(p, probe.reportedVersion());
+            } catch (Exception e) {
+                text = notListeningText(p);
+            }
+            final String shown = text;
+            Platform.runLater(() -> result.setText(shown));
+        }, "minion-browser-listening");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     /** 站点并发锁那一框（内网浏览器方案 BR10）：必须是 0 或正整数（0 = 不加锁）；没问题返回空串 */
