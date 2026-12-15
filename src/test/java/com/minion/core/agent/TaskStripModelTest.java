@@ -298,4 +298,15 @@ public class TaskStripModelTest {
         assertEquals("exit=0", TaskStrip.chipText(row(TaskBoardModel.KIND_BACKGROUND, "b", "COMPLETED", "shell", 0)));
         assertEquals("排队中", TaskStrip.chipText(row(TaskBoardModel.KIND_BACKGROUND, "b", "QUEUED", "shell", null)));
     }
+
+    /** 内网浏览器方案 BR14：这个会话的浏览器正在动作时，摘要后面多一句「浏览器操作中：<动作>」；清单是空的照旧什么都没有（任务条整条不显示） */
+    @Test public void theSummarySaysWhenTheBrowserIsBusy() {
+        List<BoardRow> rows = Arrays.asList(todo("做完", true), todo("进行中", false));
+        String plain = TaskStrip.summaryText(rows, null);
+        assertEquals(plain + " · 浏览器操作中：click", TaskStrip.summaryText(rows, null, "click"));
+        assertEquals("清单是空的：不加这一句", "", TaskStrip.summaryText(new ArrayList<BoardRow>(), null, "wait_text"));
+        assertEquals("动作名空 = 不在动作", plain, TaskStrip.summaryText(rows, null, ""));
+        assertEquals(plain, TaskStrip.summaryText(rows, null, null));
+        assertEquals("两个参数的版本不变", plain, TaskStrip.summaryText(rows));
+    }
 }

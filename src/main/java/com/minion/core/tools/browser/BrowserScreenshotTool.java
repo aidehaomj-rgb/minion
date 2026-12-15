@@ -74,14 +74,16 @@ public class BrowserScreenshotTool implements Tool {
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         ToolResult out;
         try {
-            out = session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+            // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
+            out = BrowserTabHandle.around(handle, "screenshot", () -> session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
                 @Override public ToolResult run() throws IOException {
                     return ToolResult.success(session.screenshot(p.toString(), fullPage));
                 }
-            });
+            }));
         } catch (IOException e) {
             out = ToolResult.error(e.getMessage());
-        }
+        } catch (RuntimeException e) { throw e; }
+        catch (Exception e) { out = ToolResult.error(e.toString()); }   // 上面那一段只抛 IOException，到不了这里
         BrowserAudit.note(browser, confirm, session.currentPageUrl(), name(), args, out.ok);   // 审计（内网浏览器方案 BR8）
         return out;
     }

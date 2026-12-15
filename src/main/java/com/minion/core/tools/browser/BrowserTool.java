@@ -45,7 +45,12 @@ public class BrowserTool implements Tool {
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         String action = args.get("action").getAsString();
-        ToolResult out = run(session, action, args);
+        ToolResult out;
+        try {
+            // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去结束它
+            out = BrowserTabHandle.around(handle, BrowserTabHandle.safeLabel(action), () -> run(session, action, args));
+        } catch (RuntimeException e) { throw e; }
+        catch (Exception e) { out = ToolResult.error(e.toString()); }   // run 不抛受检异常，到不了这里
         // 审计（内网浏览器方案 BR8）：一次调用一行摘要；open 记要去的地址，其余记当前页面的
         BrowserAudit.note(browser, confirmGate, "open".equals(action) ? stringArg(args, "url") : session.currentPageUrl(), name(), args, out.ok);
         return out;

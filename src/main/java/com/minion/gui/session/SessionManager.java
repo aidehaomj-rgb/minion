@@ -482,6 +482,15 @@ public class SessionManager {
     /** 右侧「浏览器」面板的画面帧率上限（browser.screencast.fps；内网浏览器方案 BR13）：右侧工作区在别的包里，经这里读 */
     public int browserScreencastFps() { return config == null ? 2 : config.browserScreencastFps(); }
 
+    /**
+     * 这个会话此刻正在跑的浏览器动作（内网浏览器方案 BR14；主 Agent 直接调的或它派出的 browser 子 Agent 调的）；没有、
+     * 浏览器插件没配、这个会话没建过工具，都是 null。只读内存里的一个字段，界面线程上调不卡。
+     */
+    public com.minion.core.tools.browser.BrowserTabHandle.Step browserInFlight(SessionHandle h) {
+        com.minion.core.tools.plugin.BrowserManager browser = plugins == null ? null : plugins.browserManager();
+        return h == null || browser == null ? null : browser.inFlightBrowserAction(h.id);
+    }
+
     public void addListener(Listener l) { listeners.add(l); }
     /** 监听按组件生命周期解绑（WP20 §9.4.5：任务条 / 任务面板关掉时摘掉，旧会话的事件不再送到已销毁的界面） */
     public void removeListener(Listener l) { listeners.remove(l); }

@@ -144,11 +144,13 @@ public final class TaskStrip extends VBox {
         if (!visible) { lastSignature = ""; return; }
         // 对账状态（待确认 / 待重规划）也进签名：行没变、只是状态变了，摘要也要跟着变
         String state = TaskBoardModel.reconciliation(h.session);
-        String sig = state + "|" + signature(rows);
+        // 这个会话的浏览器正在动作时摘要后面多一句（内网浏览器方案 BR14）；动作名也进签名，一步换一步就重画
+        String browser = browserAction(h);
+        String sig = state + "|" + signature(rows) + "|" + browser;
         if (sig.equals(lastSignature)) return;   // 快照未变跳过重绘（防抖动）
         lastSignature = sig;
-        summary.setText(summaryText(rows, state));
-        summary.setTooltip(new Tooltip(summaryText(rows, state) + "　（清单版本 " + TaskBoardModel.listVersion(h.session) + "）"));
+        summary.setText(summaryText(rows, state, browser));
+        summary.setTooltip(new Tooltip(summaryText(rows, state, browser) + "　（清单版本 " + TaskBoardModel.listVersion(h.session) + "）"));
         progress.setProgress(progress(rows));
         chevron.setText(expanded ? "▾" : "▸");
         rowsBox.getChildren().clear();
@@ -334,6 +336,23 @@ public final class TaskStrip extends VBox {
 
     /** 折叠态摘要文案（不含 chevron）；对账状态按 current 处理 */
     public static String summaryText(List<BoardRow> rows) { return summaryText(rows, null); }
+
+    /**
+     * 这个会话的浏览器正在动作时（内网浏览器方案 BR14；主 Agent 直接调的，或它派出的 browser 子 Agent 调的），折叠态摘要后面多一句
+     * 「浏览器操作中：<动作>」。清单是空的就不多这一句——任务条在清单空着时本来整条不显示，不能让每一句浏览器调用把整条叫出来又叫回去。
+     */
+    public static String summaryText(List<BoardRow> rows, String reconciliationState, String browserAction) {
+        String text = summaryText(rows, reconciliationState);
+        if (text.isEmpty() || browserAction == null || browserAction.trim().isEmpty()) return text;
+        return text + " · 浏览器操作中：" + browserAction.trim();
+    }
+
+    /** 这个会话此刻正在跑的浏览器动作名；没有、会话没加载、浏览器插件没配，都是空串。只读内存里的一个字段，界面线程上调不卡 */
+    private String browserAction(SessionHandle h) {
+        if (h == null || h.deleted || !h.isLoaded()) return "";
+        com.minion.core.tools.browser.BrowserTabHandle.Step step = manager.browserInFlight(h);
+        return step == null || step.label() == null ? "" : step.label();
+    }
 
     /**
      * 折叠态摘要文案（不含 chevron，GUI 按展开态前置 ▸/▾）；空态返回空串。

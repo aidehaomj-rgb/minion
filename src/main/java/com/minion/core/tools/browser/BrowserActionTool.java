@@ -79,7 +79,8 @@ public class BrowserActionTool implements Tool {
         if(session==null)return ToolResult.error(BrowserManager.NOT_READY);
         ToolResult out;
         synchronized(session){
-            try{out=run(session,args);}
+            // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
+            try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->run(session,args));}
             catch(Exception e){out=ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}
             // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）
             BrowserAudit.note(manager,confirmGate,auditedUrl(session,args),name(),args,out.ok);

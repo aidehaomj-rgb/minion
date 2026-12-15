@@ -29,6 +29,8 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
     /** 「打开浏览器」按钮和它的回调（内网浏览器方案 BR13）：回调由 WorkspaceDock 装上 */
     private final Button openBrowserButton;
     private volatile Runnable openBrowser;
+    /** 去哪里拿浏览器管理器（内网浏览器方案 BR14：browser 子 Agent 那一行要看它正在做哪一步）；默认走会话管理器的插件管理器 */
+    private final java.util.function.Supplier<com.minion.core.tools.plugin.BrowserManager> browser;
 
     /** 接上「打开浏览器」：点了切到右侧的「浏览器」页 */
     void setOpenBrowser(Runnable action){
@@ -37,7 +39,12 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
     }
 
     WorkspaceRuntimePane(Stage stage,SessionManager manager){
-        this.stage=stage;this.manager=manager;
+        this(stage,manager,()->manager.plugins()==null?null:manager.plugins().browserManager());
+    }
+
+    /** 浏览器管理器可以换成测试自己的 */
+    WorkspaceRuntimePane(Stage stage,SessionManager manager,java.util.function.Supplier<com.minion.core.tools.plugin.BrowserManager> browser){
+        this.stage=stage;this.manager=manager;this.browser=browser;
         getStyleClass().add("workspace-runtime");
         Button refresh=new Button("刷新");
         refresh.setOnAction(e->refresh());
@@ -94,12 +101,16 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
         status.setText("正在刷新…");
         manager.background(()->{
             List<Row> rows=new ArrayList<Row>();
+            // browser 子 Agent 的行要带上它正在做哪一步、最近做过什么（内网浏览器方案 BR14）：只读内存里的字段，不拿会话的锁
+            com.minion.core.tools.plugin.BrowserManager browserManager=browser.get();
+            final com.minion.core.tools.browser.BrowserTabHandle.Step inFlight=browserManager==null?null:browserManager.inFlightBrowserAction(current.id);
+            final List<String> steps=browserManager==null?Collections.<String>emptyList():browserManager.recentBrowserSteps(current.id);
             try{
-                // W13：子任务现在也登记在运行任务账本里；同一个子 Agent 在上面 TaskState 行里信息更全、能 resume，账本里那行就不再重复列
+                // W13：子任务现在也登记在运行任务账本里；同一个子 Agent 在上面 TaskState 行上信息更全、能 resume，账本里那行就不再重复列
                 Set<String> listedChildren=new HashSet<String>();
                 synchronized(current.session.taskState){
                     for(TaskState.Child child:current.session.taskState.childSnapshot()){
-                        rows.add(Row.child(child));listedChildren.add(child.id);
+                        rows.add(Row.child(child,inFlight,steps));listedChildren.add(child.id);
                     }
                 }
                 com.minion.core.agent.RuntimeJobRegistry registry=manager.backgroundRegistryOf(current.session.id);
@@ -166,12 +177,37 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
             this.type=type;this.id=id;this.status=status;this.label=label;this.detail=detail;
         }
         static Row child(TaskState.Child child){
+            return child(child,null,Collections.<String>emptyList());
+        }
+        /**
+         * 经 subagent_type=browser 派出去的子 Agent 另有一段浏览器步骤（内网浏览器方案 BR14）：行尾写它正在做哪一步，
+         * 详情里是「浏览器：正在 … / 空闲（最近一步：…）/ 还没有动过页面」和最近 20 步。步骤是按 minion 会话记的（主 Agent 和它派出的
+         * browser 子 Agent 共用一份）；别的子 Agent 的行和详情和以前逐字一样。
+         */
+        static Row child(TaskState.Child child,com.minion.core.tools.browser.BrowserTabHandle.Step inFlight,List<String> steps){
             String id=safe(child.id);
-            String label=shortId(id)+"  [子Agent "+safe(child.status)+"]  "+(child.assignment==null?"":child.assignment);
-            String detail="类型: 子 Agent\nID: "+id+"\n状态: "+safe(child.status)
-                    +"\n模式: "+safe(child.mode)+"\n模型: "+safe(child.model)
-                    +"\n结果:\n"+safe(child.result)+"\n记录: "+safe(child.transcript);
-            return new Row(Type.CHILD,id,child.status,label,detail);
+            boolean browserChild="browser".equals(child.subagentType),running="running".equals(child.status);
+            List<String> done=steps==null?Collections.<String>emptyList():steps;
+            String label=shortId(id)+"  ["+(browserChild?"浏览器子Agent":"子Agent")+" "+safe(child.status)+"]  "+(child.assignment==null?"":child.assignment)
+                    +(browserChild&&running&&inFlight!=null?"  · 正在 "+inFlight.label():"");
+            StringBuilder detail=new StringBuilder();
+            detail.append("类型: ").append(browserChild?"浏览器子 Agent":"子 Agent").append("\nID: ").append(id).append("\n状态: ").append(safe(child.status))
+                    .append("\n模式: ").append(safe(child.mode)).append("\n模型: ").append(safe(child.model)).append('\n');
+            if(browserChild){
+                if(running&&inFlight!=null)
+                    detail.append("浏览器: 正在 ").append(inFlight.label()).append("（").append(elapsedSeconds(inFlight)).append(" 秒）\n");
+                else if(done.isEmpty())detail.append("浏览器: 还没有动过页面\n");
+                else detail.append("浏览器: 空闲（最近一步：").append(done.get(done.size()-1)).append("）\n");
+                if(!done.isEmpty()){
+                    detail.append("最近步骤:\n");
+                    for(String step:done)detail.append("  ").append(step).append('\n');
+                }
+            }
+            detail.append("结果:\n").append(safe(child.result)).append("\n记录: ").append(safe(child.transcript));
+            return new Row(Type.CHILD,id,child.status,label,detail.toString());
+        }
+        private static long elapsedSeconds(com.minion.core.tools.browser.BrowserTabHandle.Step step){
+            return Math.max(0,(System.currentTimeMillis()-step.startedAt())/1000);
         }
         /** 账本里的子任务行和上面某个 TaskState 行是同一个子 Agent：只列信息更全的那一行 */
         static boolean duplicatesChild(com.minion.core.agent.RuntimeJobRegistry.JobRecord job,Set<String> listedChildren){

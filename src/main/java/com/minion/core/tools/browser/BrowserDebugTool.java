@@ -58,17 +58,19 @@ public class BrowserDebugTool implements Tool {
         if ("audit".equals(action)) return audit(count);
         ToolResult out;
         try {
-            out = session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+            // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
+            out = BrowserTabHandle.around(handle, "debug_" + BrowserTabHandle.safeLabel(action), () -> session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
                 @Override public ToolResult run() throws IOException {
                     if ("network".equals(action)) return ToolResult.success(session.debugNetwork(count));
                     if ("console".equals(action)) return ToolResult.success(session.debugConsole(count));
                     if ("page".equals(action)) return ToolResult.success(session.pageInfo());
                     return ToolResult.error("未知 action: " + action + "(支持 network/console/page/audit)");
                 }
-            });
+            }));
         } catch (IOException e) {
             out = ToolResult.error(e.getMessage());
-        }
+        } catch (RuntimeException e) { throw e; }
+        catch (Exception e) { out = ToolResult.error(e.toString()); }   // 上面那一段只抛 IOException，到不了这里
         BrowserAudit.note(browser, confirmGate, session.currentPageUrl(), name(), args, out.ok);
         return out;
     }

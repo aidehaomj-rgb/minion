@@ -48,18 +48,18 @@ public class BrowserEvalTool implements Tool {
         if (!args.has("expression")) return ToolResult.error("缺少 expression 参数");
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
-        boolean await = !args.has("awaitPage") || args.get("awaitPage").getAsBoolean();
+        final boolean await = !args.has("awaitPage") || args.get("awaitPage").getAsBoolean();
         ToolResult out;
         try {
-            out = session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
-                @Override public ToolResult run() throws IOException {
-                    if (await) session.waitForPage(10000); // 未连接时直接返回,由 evaluate 兜底
-                    return ToolResult.success(session.evaluate(args.get("expression").getAsString()));
-                }
-            });
+            // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
+            out = BrowserTabHandle.around(handle, "eval", () -> session.withHandle(handle, () -> {
+                if (await) session.waitForPage(10000); // 未连接时直接返回,由 evaluate 兜底
+                return ToolResult.success(session.evaluate(args.get("expression").getAsString()));
+            }));
         } catch (IOException e) {
             out = ToolResult.error(e.getMessage());
-        }
+        } catch (RuntimeException e) { throw e; }
+        catch (Exception e) { out = ToolResult.error(e.toString()); }   // 上面那一段只抛 IOException，到不了这里
         BrowserAudit.note(browser, confirmGate, session.currentPageUrl(), name(), args, out.ok);   // 审计（内网浏览器方案 BR8）
         return out;
     }

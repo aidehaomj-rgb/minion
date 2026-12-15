@@ -73,6 +73,21 @@ public class BrowserManager {
     }
 
     /**
+     * 某个会话此刻正在跑的浏览器动作（内网浏览器方案 BR14）——主 Agent 直接调的，或它派出的 browser 子 Agent 调的（两边共用同一个句柄）；
+     * 没有就 null。只读句柄上的一个字段，不拿任何锁：界面线程上调也不卡。
+     */
+    public com.minion.core.tools.browser.BrowserTabHandle.Step inFlightBrowserAction(String sessionId) {
+        com.minion.core.tools.browser.BrowserTabHandle handle = tabHandle(sessionId);
+        return handle == null ? null : handle.inFlight();
+    }
+
+    /** 某个会话最近 20 步浏览器动作的摘要「动作 ✓ 用时」（新的在后，不含参数值）；没登记过句柄的会话是空表 */
+    public java.util.List<String> recentBrowserSteps(String sessionId) {
+        com.minion.core.tools.browser.BrowserTabHandle handle = tabHandle(sessionId);
+        return handle == null ? java.util.Collections.<String>emptyList() : handle.recentSteps();
+    }
+
+    /**
      * 镜像面板要附着的目标页签：这个会话绑过页签就用它；没绑过用会话当前的默认页签；没配置 / 一次都没连过时是空串。
      * 会拿一下会话的锁去问默认页签——只能在后台线程上调（界面上不能等一个正在跑的浏览器工具）。
      */
