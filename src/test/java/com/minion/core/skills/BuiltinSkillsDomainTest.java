@@ -87,4 +87,11 @@ public class BuiltinSkillsDomainTest {
         assertTrue("复合控件不硬编码，按步骤来", body.contains("click展开 → ax_snapshot取选项 → click目标"));
         assertTrue("回读对不上不能当成已填", body.contains("不要当成已填"));
     }
+
+    /** 内网浏览器方案 BR6：等明确的条件，不靠 sleep；network_idle 不证明业务完成 */
+    @Test public void browserAutomationSkillTellsTheModelToWaitForAConditionInsteadOfSleeping() {
+        String body = find("browser-automation").instructions;
+        assertTrue(body, body.contains("wait_text / wait_url / wait_gone、wait_selector 的 state=visible|enabled|gone 等明确的条件，不要靠 sleep 蒙时间"));
+        assertTrue("network_idle 不证明业务完成", body.contains("不证明业务数据加载完"));
+    }
 }

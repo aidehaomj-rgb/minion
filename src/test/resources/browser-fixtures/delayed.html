@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>延迟渲染夹具</title>
+<style>
+#mask { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: #eee; padding: 40px; font-size: 20px; }
+.hidden { display: none; }
+#spacer { height: 2000px; }
+</style>
+</head>
+<body>
+<h1>延迟渲染夹具</h1>
+<!-- 加载遮罩：ms 之后从文档里移除 -->
+<div id="mask">加载中，请稍候</div>
+<!-- 一直看得见但点了没用：ms 之后才可用 -->
+<button id="submit" disabled>提交</button>
+<!-- ms 之后才显示出来的按钮 -->
+<button id="lateBtn" class="hidden">迟到的按钮</button>
+<!-- ms 之后不显示了，但还留在文档里 -->
+<span id="spinner">转圈</span>
+<!-- ms 之后变透明（还在文档里、还占位置）：看不见了也算消失 -->
+<span id="ghost">淡出的提示</span>
+<!-- 文字在文档里，但从来不显示：渲染出来的文字里没有它 -->
+<p id="secret" class="hidden">隐藏的备注</p>
+<div id="spacer"></div>
+<p id="below">视口下面的一行</p>
+<div id="log">init</div>
+<script>
+(function () {
+  // 默认 2 秒后才渲染（方案 P1-4）；?ms=300 这样的可以改延迟，给不想等太久的用例用
+  var ms = 2000, q = /[?&]ms=(\d+)/.exec(location.search);
+  if (q) ms = Math.max(50, Math.min(60000, parseInt(q[1], 10)));
+  var log = document.getElementById('log');
+  function report(s) {
+    log.textContent = s;
+    try { fetch('/__report/delayed', { method: 'POST', body: s }); } catch (e) { }
+  }
+  document.getElementById('lateBtn').addEventListener('click', function () { report('late|clicked'); });
+  setTimeout(function () {
+    document.getElementById('mask').remove();
+    document.getElementById('submit').disabled = false;
+    document.getElementById('lateBtn').classList.remove('hidden');
+    document.getElementById('spinner').classList.add('hidden');
+    document.getElementById('ghost').style.opacity = '0';
+    var done = document.createElement('p');
+    done.id = 'done';
+    done.textContent = '加载完成，共 3 条记录';
+    document.body.insertBefore(done, log);
+    report('rendered|' + ms);
+  }, ms);
+})();
+</script>
+</body>
+</html>

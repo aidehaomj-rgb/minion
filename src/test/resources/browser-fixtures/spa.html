@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SPA 夹具</title>
+</head>
+<body>
+<h1>SPA 夹具</h1>
+<nav>
+  <a id="toList" href="/spa/list">去列表</a>
+  <a id="toDetail" href="/spa/detail/42">去详情</a>
+  <a id="away" href="plain.html">整页跳走</a>
+</nav>
+<div id="view">首页</div>
+<script>
+(function () {
+  // SPA 路由：pushState 换地址，不发请求
+  function route(link, html) {
+    link.addEventListener('click', function (e) {
+      e.preventDefault();
+      history.pushState({ page: link.id }, '', link.getAttribute('href'));
+      if (html) document.getElementById('view').innerHTML = html;
+    });
+  }
+  route(document.getElementById('toList'), '<p id="row">列表页第 1 行</p>');
+  route(document.getElementById('toDetail'), '<p id="title">详情页 #42</p>');
+  // ?delay=毫秒：过了这么久，页面自己换到 /spa/list?page=3（模拟点完之后过一会儿才换路由；只改地址，DOM 一个字不动）
+  var q = /[?&]delay=(\d+)/.exec(location.search);
+  if (q) setTimeout(function () { history.pushState({ auto: 1 }, '', '/spa/list?page=3'); }, Math.max(50, Math.min(10000, parseInt(q[1], 10))));
+})();
+</script>
+</body>
+</html>

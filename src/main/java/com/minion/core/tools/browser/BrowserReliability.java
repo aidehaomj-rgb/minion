@@ -4,6 +4,7 @@ import com.google.gson.*;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import java.io.IOException;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** 会话内闩锁与语义定位；调用方在 BrowserSession monitor 内串行执行整次操作。 */
 final class BrowserReliability {
@@ -78,12 +79,119 @@ final class BrowserReliability {
     JsonObject waitFor(String selector, String frame, boolean interactive, int timeout) throws IOException {
         long end = deadline(timeout); JsonObject last = null;
         do {
-            last = probe(selector, frame, interactive);
-            if (bool(last, "authRequired")) { pause("检测到可见登录/验证码控件，需要人工接管"); throw new IOException(state().toString()); }
-            if (bool(last, interactive ? "interactive" : "visible")) return last;
+            last = probeAcrossNavigation(selector, frame, interactive);
+            if (last != null) {
+                if (bool(last, "authRequired")) { pause("检测到可见登录/验证码控件，需要人工接管"); throw new IOException(state().toString()); }
+                if (bool(last, interactive ? "interactive" : "visible")) return last;
+            }
             ArtifactVerifier.pause(100);
         } while (System.nanoTime() < end);
         throw new IOException("等待真正可见/可交互元素超时: " + last);
+    }
+
+    /**
+     * 一次探测。导航中途的报错（文档换了、执行上下文没了、旧的节点对象找不到了）不当失败，回 null，调用方接着等到超时
+     * （内网浏览器方案 BR6：点了菜单整页跳走之后接着等新页面上的元素；以前这里把浏览器的那句报错原样抛出去）。
+     */
+    private JsonObject probeAcrossNavigation(String selector, String frame, boolean interactive) throws IOException {
+        try { return probe(selector, frame, interactive); }
+        catch (IOException navigating) {
+            if (!BrowserWait.navigating(navigating.getMessage())) throw navigating;
+            return null;
+        }
+    }
+
+    /** 一次等待里「这一轮怎么探」和「算不算等到了」（内网浏览器方案 BR6） */
+    private interface Scene { JsonObject read() throws IOException; }
+    private interface Until {
+        boolean met(JsonObject scene) throws IOException;
+        /** 超时的时候：现在是什么样（写进报错） */
+        String still(JsonObject scene);
+    }
+
+    /**
+     * 等待类动作共用的轮询：每 100 ms 探一次，等到条件成立就回这一轮的探测结果（带 action / status / elapsedMs）。
+     * 等出现的动作（stopOnLogin）在条件还没成立时看到可见的登录/验证码控件，就像 wait 一样立刻暂停会话；导航中途的报错不当失败。
+     * 超时是普通的失败，不暂停。
+     */
+    private JsonObject poll(Scene scene, Until until, boolean stopOnLogin, int timeout, String action, String what) throws IOException {
+        long start = System.nanoTime(), end = deadline(timeout);
+        JsonObject last = null; String failure = "";
+        do {
+            try {
+                last = scene.read(); failure = "";
+                if (until.met(last)) {
+                    last.addProperty("action", action); last.addProperty("status", "passed");
+                    last.addProperty("elapsedMs", (System.nanoTime() - start) / 1000000L);
+                    return last;
+                }
+                // 暂停记在会话当前页签的那一份上：这个 this 可能是连接之前取到的空壳（还没有页签时的那一个）
+                if (stopOnLogin && bool(last, "authRequired")) {
+                    session.reliability().pause("检测到可见登录/验证码控件，需要人工接管");
+                    throw new IOException(session.reliability().state().toString());
+                }
+            } catch (IOException e) {
+                if (!BrowserWait.navigating(e.getMessage())) throw e;
+                failure = e.getMessage();
+            }
+            ArtifactVerifier.pause(100);
+        } while (System.nanoTime() < end);
+        throw new IOException("等待超时（" + timeout + " ms）：" + what + (last == null ? "；页面一直在导航中（" + failure + "）"
+                : "；" + until.still(last) + "；当前页面 " + text(last, "url") + (text(last, "title").isEmpty() ? "" : "（" + text(last, "title") + "）")));
+    }
+
+    /** 等待类动作的探测：脚本主体 + 这一种等待回的那一段（{@link BrowserWait}） */
+    private JsonObject waitScene(String selector, String frame, String body) throws IOException {
+        return object(session.inspect(script(frame, selector, false, body)));
+    }
+
+    /**
+     * 等待类动作（内网浏览器方案 BR6）：wait_text（等文字出现，gone=true 等它消失）、wait_url（等地址包含 / 正则匹配，gone=true 等它不再匹配）、
+     * wait_gone（等 selector 从页面上消失），以及 wait / wait_selector 带了 state（visible / enabled / gone）的时候。
+     * 不带 state 的 wait / wait_selector 还是 {@link #waitFor} 原来的行为。
+     */
+    JsonObject waitAction(String action, JsonObject args) throws IOException {
+        assertAutomaticAllowed();
+        final String selector = text(args, "selector"), frame = text(args, "frameSelector"), value = text(args, "value");
+        final int timeout = Math.max(100, Math.min(integer(args, "timeoutMs", 10000), 60000));
+        final boolean gone = bool(args, "gone");
+        String state = BrowserWait.state(args);
+        JsonObject out;
+        if ("wait_url".equals(action)) {
+            final Pattern regex = BrowserWait.urlPattern(value, bool(args, "regex"));
+            out = poll(() -> waitScene("", frame, BrowserWait.URL_BODY), new Until() {
+                @Override public boolean met(JsonObject scene) { return BrowserWait.urlMatches(text(scene, "url"), value, regex) != gone; }
+                @Override public String still(JsonObject scene) { return (gone ? "地址一直是 " : "地址里没有它，现在是 ") + text(scene, "url"); }
+            }, false, timeout, action, "地址" + (gone ? "不再" : "") + (regex == null ? "包含「" + value + "」" : "匹配正则「" + value + "」"));
+        } else if ("wait_text".equals(action)) {
+            if (value.isEmpty()) throw new IOException("wait_text 需要 value：要等的文字（gone=true 是等它消失）");
+            out = poll(() -> waitScene("", frame, BrowserWait.textBody(value)), new Until() {
+                @Override public boolean met(JsonObject scene) { return bool(scene, "found") != gone; }
+                @Override public String still(JsonObject scene) { return gone ? "页面上的「" + value + "」一直在" : "页面上一直没有出现「" + value + "」"; }
+            }, !gone, timeout, action, "页面文字" + (gone ? "里消失「" : "里出现「") + value + "」");
+        } else if ("wait_gone".equals(action) || "gone".equals(state)) {
+            // selector 为空的在工具层就挡掉了（「需要 selector 参数」），走到这里的一定有
+            out = poll(() -> waitScene(selector, frame, BrowserWait.GONE_BODY), new Until() {
+                @Override public boolean met(JsonObject scene) { return integer(scene, "shown", 0) == 0; }
+                @Override public String still(JsonObject scene) {
+                    return selector + " 还在页面上（匹配 " + integer(scene, "matches", 0) + " 个，看得见 " + integer(scene, "shown", 0) + " 个）"
+                            + (bool(scene, "authRequired") ? "，页面有可见的登录/验证码控件" : "");
+                }
+            }, false, timeout, action, selector + " 从页面上消失");
+        } else if ("visible".equals(state) || "enabled".equals(state)) {
+            if (selector.isEmpty()) throw new IOException(action + " 需要 selector 参数");
+            final boolean enabled = "enabled".equals(state);
+            out = poll(() -> probe(selector, frame, false), new Until() {
+                @Override public boolean met(JsonObject scene) { return bool(scene, "visible") && (!enabled || !bool(scene, "disabled")); }
+                @Override public String still(JsonObject scene) {
+                    return selector + " 现在是 visible=" + bool(scene, "visible") + " disabled=" + bool(scene, "disabled")
+                            + (bool(scene, "authRequired") ? "，页面有可见的登录/验证码控件" : "");
+                }
+            }, true, timeout, action, selector + " 变成 " + state);
+        } else throw new IOException("未知等待动作: " + action);
+        if ("wait_url".equals(action) || "wait_text".equals(action)) { out.addProperty("value", value); out.addProperty("gone", gone); }
+        if (!state.isEmpty()) out.addProperty("state", state);
+        return out;
     }
 
     JsonObject act(String action, JsonObject args) throws IOException {
@@ -332,13 +440,15 @@ final class BrowserReliability {
         }
     }
 
-    /** click 之后的回执：等到真正可见、文字对得上为止；对不上就明确报超时，不当成成功 */
+    /** click 之后的回执：等到真正可见、文字对得上为止；对不上就明确报超时，不当成成功。整页跳走途中接着等（导航中途的报错不当失败） */
     private JsonObject waitReceipt(String receiptSelector, String frame, String receiptText, int timeout) throws IOException {
         long end = deadline(timeout); JsonObject after = null;
         do {
-            after = probe(receiptSelector, frame, false);
-            if (bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
-            if (matches(after, receiptText)) return after;
+            after = probeAcrossNavigation(receiptSelector, frame, false);
+            if (after != null) {
+                if (bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
+                if (matches(after, receiptText)) return after;
+            }
             ArtifactVerifier.pause(100);
         } while (System.nanoTime() < end);
         throw new IOException("动作后回执等待超时: " + after);
