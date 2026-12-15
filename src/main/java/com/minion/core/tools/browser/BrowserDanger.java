@@ -1,0 +1,67 @@
+package com.minion.core.tools.browser;
+
+import com.google.gson.JsonObject;
+import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.confirm.ConfirmGate;
+
+import java.io.IOException;
+
+/**
+ * 危险动作把关（内网浏览器方案 BR8，2026-12-15）：点击之前先探一下目标（{@link BrowserSession#dangerProbeSelector} /
+ * {@link BrowserSession#dangerProbeRef}，只读），命中 browser.dangerousPatterns 的点击要两样都齐才执行：
+ * 模型带 userConfirmed=true，并且用户在确认卡上点了同意（{@link ConfirmGate}，按会话的那一扇门——所以放在工具层，不放在各会话共用的 BrowserSession 里）。
+ * 没有确认通道（后台子 Agent、命令行无界面）时确认门自己会拒绝，这里把话说清楚。
+ */
+final class BrowserDanger {
+    private BrowserDanger() { }
+
+    /** 命中的危险动作：控件上的文字、命中的是哪个字样 / 选择器 */
+    static final class Hit {
+        final String text, pattern;
+        /** true = 命中的是 css= 选择器；false = 命中的是可见文字里的字样 */
+        final boolean selector;
+        Hit(String text, String pattern, boolean selector) { this.text = text; this.pattern = pattern; this.selector = selector; }
+    }
+
+    /** 探测结果里有没有命中；没命中 = null。清单里的选择器不合法抛 IOException（明确未执行，不猜） */
+    static Hit hit(JsonObject probe) throws IOException {
+        if (probe == null) return null;
+        if (!probe.has("executed") || !probe.get("executed").getAsBoolean()) {
+            String error = BrowserReliability.text(probe, "error");
+            if (error.startsWith("selector:"))
+                throw new IOException("browser.dangerousPatterns 里的选择器「" + error.substring("selector:".length())
+                        + "」不合法；未执行。请改成合法的 CSS 选择器（css= 开头的那一项）");
+            return null;   // 没选到元素：后面的动作自己会报它的问题
+        }
+        String word = BrowserReliability.text(probe, "hitText"), selector = BrowserReliability.text(probe, "hitSelector");
+        if (word.isEmpty() && selector.isEmpty()) return null;
+        return new Hit(BrowserReliability.text(probe, "text"), word.isEmpty() ? selector : word, word.isEmpty());
+    }
+
+    /**
+     * 把关。url = 当前页面的地址（卡片上说明在哪里点）；args = 这次调用的参数（看 userConfirmed）；gate = 本会话的确认门（没有就 null）
+     */
+    static void guard(String url, Hit hit, JsonObject args, ConfirmGate gate) throws IOException {
+        String what = "在 " + (url.isEmpty() ? "当前页面" : url) + " 点击「" + hit.text + "」（命中 browser.dangerousPatterns 的"
+                + (hit.selector ? "选择器「" : "字样「") + hit.pattern + "」）";
+        if (args == null || !args.has("userConfirmed") || !args.get("userConfirmed").getAsBoolean())
+            throw new IOException("危险动作未执行：" + what + "。先向用户说明并取得同意，再带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）");
+        if (gate == null)
+            throw new IOException("危险动作未执行：" + what + "。这个会话没有用户确认通道");
+        if (!gate.check(card(what), new JsonObject()))
+            throw new IOException("危险动作被拒绝：" + what + "。用户没有确认，或者当前运行环境没有确认通道（后台子 Agent 的危险点击一律不执行）");
+    }
+
+    /** 确认卡上代表这次点击的那一件「工具」：只用来问用户，不执行（和计划任务扩展授权的清单卡一个做法） */
+    private static Tool card(final String what) {
+        return new Tool() {
+            @Override public String name() { return "BrowserAction"; }
+            @Override public String description() { return "浏览器危险动作确认（只用于确认）"; }
+            @Override public JsonObject schema() { return new JsonObject(); }
+            @Override public boolean isHighRisk(JsonObject args) { return true; }
+            @Override public String riskDetail(JsonObject args) { return what; }
+            @Override public ToolResult execute(JsonObject args) { throw new IllegalStateException("危险动作确认只用于确认，不执行"); }
+        };
+    }
+}

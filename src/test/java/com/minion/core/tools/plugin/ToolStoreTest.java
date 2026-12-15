@@ -110,6 +110,20 @@ public class ToolStoreTest {
         assertTrue(s.browserConfig().enabled);   // 已有值不被默认覆盖
     }
 
+    /** 站点策略 / 危险动作三个键（内网浏览器方案 BR8）：旧版本的 tools.json 里没有、或者手改成 null，都按「没配」处理 */
+    @Test
+    public void browserPolicyKeysWrittenAsNullAreNormalizedToEmpty() throws Exception {
+        Path d = dir();
+        Files.write(d.resolve("tools.json"),
+                "{\"browser\":{\"allowedOrigins\":null,\"deniedOrigins\":null,\"dangerousPatterns\":null}}"
+                        .getBytes(StandardCharsets.UTF_8));
+        BrowserConfig b = ToolStore.load(d).browserConfig();
+        assertEquals("", b.allowedOrigins);
+        assertEquals("", b.deniedOrigins);
+        assertEquals("", b.dangerousPatterns);
+        assertTrue("审计开关不在文件里：默认开", b.auditEnabled);
+    }
+
     @Test
     public void dbConfigUnknownIdReturnsNull() throws Exception {
         ToolStore s = ToolStore.load(dir());

@@ -28,7 +28,8 @@ import java.io.File;
 import java.nio.file.Paths;
 
 /**
- * 浏览器工具配置弹窗：path / port / userDataDir / headless / timeoutMs / attach，全部读写 tools.json。
+ * 浏览器工具配置弹窗：path / port / userDataDir / headless / timeoutMs / attach / dialogPolicy，以及站点策略（allowedOrigins / deniedOrigins）、
+ * 危险动作（dangerousPatterns）和审计开关（内网浏览器方案 BR8，2026-12-15），全部读写 tools.json。
  * 保存即生效——BrowserPlugin.onConfigChanged() 会关掉 minion 自启的 Chrome 并按新配置重建
  * （已打开的页面会丢失，弹窗顶部有明确标注）；附着模式只断开自己的调试连接，不动用户自己的 Chrome。
  *
@@ -100,6 +101,15 @@ public class BrowserConfigDialog {
         // 页面弹窗怎么办（tools.json 的 browser.dialogPolicy）：默认停下来问；自动点「确定」等于授权 minion 自动确认页面上的每一次询问
         final ChoiceBox<String> dialogPolicy = new ChoiceBox<String>(FXCollections.observableArrayList(DIALOG_CHOICES));
         dialogPolicy.setValue(dialogChoiceOf(cfg.dialogPolicy));
+        // 站点策略 / 危险动作 / 审计（tools.json 的 browser.allowedOrigins / deniedOrigins / dangerousPatterns / auditEnabled；内网浏览器方案 BR8）
+        final TextField allowedOrigins = new TextField(cfg.allowedOrigins == null ? "" : cfg.allowedOrigins);
+        allowedOrigins.setPromptText("留空 = 不限制；只操作这些站点，如 http://oa.corp, http://sso.corp:8080");
+        final TextField deniedOrigins = new TextField(cfg.deniedOrigins == null ? "" : cfg.deniedOrigins);
+        deniedOrigins.setPromptText("留空 = 不拒绝；这些站点一律不操作");
+        final TextField dangerousPatterns = new TextField(cfg.dangerousPatterns == null ? "" : cfg.dangerousPatterns);
+        dangerousPatterns.setPromptText("留空 = 不额外确认；点了会出事的文字，如 删除, 作废, 审批通过（css= 开头是选择器）");
+        final CheckBox auditEnabled = new CheckBox("把浏览器动作记进审计（程序目录 .minion/browser/audit.jsonl，只记摘要：输入的文字只记长度）");
+        auditEnabled.setSelected(cfg.auditEnabled);
 
         // 自己启动一个「可附着」的 Chrome 的命令：路径/端口/用户数据目录改了就跟着变
         final Label command = new Label();
@@ -145,6 +155,10 @@ public class BrowserConfigDialog {
                 PluginUi.row("无头模式:", headless),
                 PluginUi.row("页面弹窗:", dialogPolicy),
                 PluginUi.row("超时(ms):", timeoutMs),
+                PluginUi.row("允许站点:", allowedOrigins),
+                PluginUi.row("拒绝站点:", deniedOrigins),
+                PluginUi.row("危险动作:", dangerousPatterns),
+                PluginUi.row("审计:", auditEnabled),
                 attachHelp);
         d.getDialogPane().setContent(rows);
         d.getDialogPane().setPrefWidth(620);
@@ -153,6 +167,7 @@ public class BrowserConfigDialog {
         Button ok = (Button) d.getDialogPane().lookupButton(ButtonType.OK);
         ok.addEventFilter(ActionEvent.ACTION, ev -> {
             String problem = validate(path.getText(), attach.isSelected(), port.getText(), timeoutMs.getText());
+            if (problem.isEmpty()) problem = policyProblem(allowedOrigins.getText(), deniedOrigins.getText(), dangerousPatterns.getText());
             if (!problem.isEmpty()) {
                 showError(error, problem);
                 ev.consume();
@@ -165,14 +180,31 @@ public class BrowserConfigDialog {
             cfg.headless = headless.isSelected();
             cfg.timeoutMs = PluginUi.parsePositiveInt(timeoutMs.getText());
             cfg.dialogPolicy = dialogPolicyOf(dialogPolicy.getValue());
+            cfg.allowedOrigins = allowedOrigins.getText().trim();
+            cfg.deniedOrigins = deniedOrigins.getText().trim();
+            cfg.dangerousPatterns = dangerousPatterns.getText().trim();
+            cfg.auditEnabled = auditEnabled.isSelected();
             plugins.save();
             plugin.onConfigChanged();   // 关旧 Chrome + 按新配置懒建
         });
         // 输入变化即清掉上一次的错误提示
         port.textProperty().addListener((obs, o, n) -> hideError(error));
         timeoutMs.textProperty().addListener((obs, o, n) -> hideError(error));
+        allowedOrigins.textProperty().addListener((obs, o, n) -> hideError(error));
+        deniedOrigins.textProperty().addListener((obs, o, n) -> hideError(error));
+        dangerousPatterns.textProperty().addListener((obs, o, n) -> hideError(error));
 
         d.showAndWait();
+    }
+
+    /** 站点策略 / 危险动作三个框写错了的那句话（没写错是空串）：清单写错了按「全部拒绝」生效，所以保存前就拦下来 */
+    static String policyProblem(String allowedOrigins, String deniedOrigins, String dangerousPatterns) {
+        com.minion.core.tools.browser.BrowserPolicy policy =
+                com.minion.core.tools.browser.BrowserPolicy.parse(allowedOrigins, deniedOrigins, dangerousPatterns);
+        String sites = policy.problem(), danger = policy.dangerProblem();
+        if (!sites.isEmpty()) return "站点清单有误，未保存：" + sites;
+        if (!danger.isEmpty()) return "危险动作清单有误，未保存：" + danger;
+        return "";
     }
 
     /** 弹窗策略下拉框里的三个选项：存进 tools.json 的值是括号前面那一段（ask / accept / dismiss） */

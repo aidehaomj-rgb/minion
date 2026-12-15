@@ -81,6 +81,18 @@ public class CdpClient extends WebSocketListener {
 
     public void setTargetListener(TargetListener listener) { this.targetListener = listener; }
 
+    /**
+     * 主框架导航事件（Page.frameNavigated，只报各会话自己的根文档；内网浏览器方案 BR8）：站点策略靠它知道页签换到了哪个地址。
+     * 在 OkHttp 的读线程上调，实现里只碰 volatile 字段 / 并发表。事件照旧进 {@link #events}，这里只是多告诉监听者一声。
+     */
+    public interface NavigationListener {
+        void mainFrameNavigated(String sessionId, String frameId, String url);
+    }
+
+    private volatile NavigationListener navigationListener;
+
+    public void setNavigationListener(NavigationListener listener) { this.navigationListener = listener; }
+
     /** 切换默认会话（附着到别的页签时调用）；事件查询 events/eventsSince 只看默认会话的事件。 */
     public void setDefaultSession(String sessionId) { defaultSessionId = sessionId == null || sessionId.isEmpty() ? null : sessionId; }
 
@@ -282,6 +294,7 @@ public class CdpClient extends WebSocketListener {
                 }
             } else if (msg.has("method")) {
                 if (notifyTargetListener(msg)) return;
+                notifyNavigationListener(msg);
                 msg.addProperty("__minionSequence", eventSequence.incrementAndGet());
                 msg.addProperty("__minionReceivedAt", System.currentTimeMillis());
                 events.add(msg);
@@ -312,6 +325,19 @@ public class CdpClient extends WebSocketListener {
             }
         } catch (RuntimeException listenerBug) { return true; }   // 监听者出错不能连累读线程
         return true;
+    }
+
+    /** 主框架导航（Page.frameNavigated 且没有 parentId）告诉监听者；子框架的、没有地址的不报。监听者出错不能连累读线程 */
+    private void notifyNavigationListener(JsonObject msg) {
+        NavigationListener listener = navigationListener;
+        if (listener == null || !"Page.frameNavigated".equals(value(msg, "method"))) return;
+        JsonObject p = msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
+        JsonObject frame = p.has("frame") && p.get("frame").isJsonObject() ? p.getAsJsonObject("frame") : null;
+        if (frame == null || frame.has("parentId") && !frame.get("parentId").isJsonNull()) return;
+        String url = value(frame, "url");
+        if (url.isEmpty()) return;
+        try { listener.mainFrameNavigated(value(msg, "sessionId"), value(frame, "id"), url); }
+        catch (RuntimeException listenerBug) { }
     }
 
     private void notifySessionListener(JsonObject msg) {

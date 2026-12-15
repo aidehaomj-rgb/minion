@@ -1,5 +1,7 @@
 package com.minion.core.tools.plugin;
 
+import com.minion.core.tools.browser.BrowserAudit;
+import com.minion.core.tools.browser.BrowserPolicy;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
@@ -21,6 +23,8 @@ public class BrowserManager {
     private BrowserConfig config;
     private ChromeLauncher launcher;
     private BrowserSession session;
+    /** 浏览器动作审计（内网浏览器方案 BR8）：BrowserPlugin 建工具时绑上；没绑就不记 */
+    private volatile BrowserAudit audit;
     /** ofSession 构造的固定注入模式（测试用）：reconfigure/shutdown 无操作 */
     private final boolean fixed;
 
@@ -41,6 +45,15 @@ public class BrowserManager {
     /** 当前配置（GUI 弹窗预填、SessionManager 判断是否装配用） */
     public BrowserConfig config() { return config; }
 
+    /** 绑上审计（BrowserPlugin 建工具时调；测试里指向临时目录）。只记一个引用，不建目录、不建文件 */
+    public void bindAudit(BrowserAudit audit) { this.audit = audit; }
+
+    /** 现在该往哪记：没绑、或者 tools.json 里 browser.auditEnabled=false = null（不记）。开关每次都现看，改了配置不用重建工具 */
+    public BrowserAudit audit() { return config.auditEnabled ? audit : null; }
+
+    /** 绑着的那个审计，不管开关（BrowserDebug audit 看最近记录用：关掉开关之后之前的记录还看得到） */
+    public BrowserAudit boundAudit() { return audit; }
+
     /** Chrome 在 /json/version 里自己报的版本（如 109.0.5414.120）；这次运行还没有连过 Chrome、或这里是固定注入时为 null。
      *  只读内存里的一个字段，界面线程上调也不卡（探测—— {@code ChromeLauncher.detect()}——要问注册表，别在界面线程上调） */
     public synchronized String reportedVersion() { return launcher == null ? null : launcher.reportedVersion(); }
@@ -55,6 +68,7 @@ public class BrowserManager {
                     config.headless, config.timeoutMs, config.attach);
             session = new BrowserSession(launcher, new CdpClient(10000, config.timeoutMs));
             session.setDialogPolicy(config.dialogPolicy);   // 页面弹窗：停下来问，还是替用户点确定 / 取消
+            session.setPolicy(BrowserPolicy.parse(config.allowedOrigins, config.deniedOrigins, config.dangerousPatterns));   // 站点策略 / 危险动作（BR8）
         }
         return session;
     }

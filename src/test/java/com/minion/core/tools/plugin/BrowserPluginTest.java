@@ -53,6 +53,21 @@ public class BrowserPluginTest {
         assertEquals("端口 9333", plugin(c, new CountingSaver()).statusText());
     }
 
+    /** 审计由插件建工具时挂上（内网浏览器方案 BR8）：指向程序目录下的 .minion/browser/audit.jsonl；挂上不碰磁盘 */
+    @Test
+    public void createToolsBindsTheAuditUnderTheProgramDirectoryWithoutTouchingTheDisk() {
+        BrowserConfig c = new BrowserConfig();
+        BrowserManager manager = new BrowserManager(c);
+        new BrowserPlugin(c, manager, null).createTools(new ToolContext(new Workspace("."), "./skills", null, null));
+        com.minion.core.tools.browser.BrowserAudit audit = manager.boundAudit();
+        assertNotNull(audit);
+        assertTrue(audit.file().toString(), audit.file().toString().replace('\\', '/')
+                .endsWith(com.minion.core.config.Config.jarDir().resolve(".minion").resolve("browser").resolve("audit.jsonl").toString().replace('\\', '/')));
+        assertSame("开关默认开：该往这儿记", audit, manager.audit());
+        c.auditEnabled = false;
+        assertNull(manager.audit());
+    }
+
     @Test
     public void createsFiveBrowserToolsIncludingSemanticActions() {
         BrowserConfig c = new BrowserConfig();

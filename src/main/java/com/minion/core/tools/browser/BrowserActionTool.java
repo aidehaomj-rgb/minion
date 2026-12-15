@@ -5,6 +5,7 @@ import com.minion.core.tools.ToolArguments;
 import com.google.gson.*;
 import com.minion.core.tools.*;
 import com.minion.core.tools.plugin.BrowserManager;
+import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +19,8 @@ public class BrowserActionTool implements Tool {
     private final Workspace workspace;
     /** 本会话绑定的页签（注册表里 5 个浏览器工具共用）；固定 session 的旧构造没有它，用会话默认页签 */
     private final BrowserTabHandle handle;
+    /** 本会话的确认门（内网浏览器方案 BR8：危险点击要用户在确认卡上点头）；固定 session 的用法和测试里可以为 null——那就没有确认通道，危险点击一律拒绝 */
+    private final ConfirmGate confirmGate;
     /** W13：运行任务账本入口（下载登记进去，右侧「运行」面板统一查看、一键停止）；没接上时为 null，下载照常核验 */
     private volatile com.minion.core.tools.BackgroundWorkLedger backgroundLedger;
     public void bindBackgroundLedger(com.minion.core.tools.BackgroundWorkLedger ledger){backgroundLedger=ledger;}
@@ -27,12 +30,14 @@ public class BrowserActionTool implements Tool {
         return session!=null&&session.requestDownloadCancel(guid);
     }
     public BrowserActionTool(BrowserSession session) { this(session,null); }
-    public BrowserActionTool(BrowserSession session,Workspace workspace) { this.fixed=session;this.manager=null;this.workspace=workspace;this.handle=null; }
+    public BrowserActionTool(BrowserSession session,Workspace workspace) { this.fixed=session;this.manager=null;this.workspace=workspace;this.handle=null;this.confirmGate=null; }
     /** 注册应使用 manager，保留插件启用 gate；不要捕获旧的 session。 */
-    public BrowserActionTool(BrowserManager manager,Workspace workspace) { this(manager,workspace,null); }
-    public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle; }
+    public BrowserActionTool(BrowserManager manager,Workspace workspace) { this(manager,workspace,null,null); }
+    public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle) { this(manager,workspace,handle,null); }
+    /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
+    public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -48,6 +53,11 @@ public class BrowserActionTool implements Tool {
     static final String EXPORT_HELP = "下载与导出：download_setup 不带 path 时目录是工作区下的 browser-downloads/；download_wait（不带 guid = 最近开始的那个下载；timeoutMs 默认 10000）等到它完成并核验，"
             + "回路径 / 大小 / SHA-256；被取消回 failed，等到超时还没有终态回 unknown（不猜成没成）。paginate 带 format=csv 和 outputPath=*.csv 时，各页按表头合并成一份 CSV"
             + "（列按表头名字对齐、按主键去重、= + - @ 开头的格子前置单引号），原来的 JSON 证据放在同名的 .json 里。";
+    /** 站点策略 / 危险动作 / 审计（内网浏览器方案 BR8）：同上 */
+    static final String POLICY_HELP = "安全：配了 browser.allowedOrigins / deniedOrigins 时只操作清单里的站点——去不了的地址 open 会直接拒绝，"
+            + "重定向到清单之外的页面之后所有动作都不执行（status 里带 policy 和原因；用 open 回到允许的站点）。"
+            + "点击的按钮 / 链接文字命中 browser.dangerousPatterns（或 css= 选择器命中）时是危险动作：要先向用户说明并取得同意，带 userConfirmed=true 重新调用，"
+            + "由用户在确认卡上决定；没有 userConfirmed、用户不确认、或者当前环境没有确认通道（后台子 Agent）都不执行。每次调用都在审计里留一行摘要。";
     @Override public JsonObject schema() {
         JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
@@ -57,8 +67,17 @@ public class BrowserActionTool implements Tool {
     @Override public ToolResult execute(JsonObject args) {
         BrowserSession session=manager==null?fixed:manager.session();
         if(session==null)return ToolResult.error(BrowserManager.NOT_READY);
-        synchronized(session){try{return run(session,args);}catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}}
+        ToolResult out;
+        synchronized(session){
+            try{out=run(session,args);}
+            catch(Exception e){out=ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}
+            // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）
+            BrowserAudit.note(manager,confirmGate,auditedUrl(session,args),name(),args,out.ok);
+        }
+        return out;
     }
+    /** 审计里记哪个地址：new_tab 是要去的那个，其余是当前页面的 */
+    private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
     private ToolResult run(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         // 这三个动作不看暂停状态（暂停了正是要用它们），但和别的动作一样落在本会话绑定的页签上：
@@ -77,6 +96,8 @@ public class BrowserActionTool implements Tool {
                         JsonObject dialog=s.pendingDialog();
                         // 页面停在弹窗上时不探页面（探测本身会被弹窗挡住），把弹窗带回去
                         if(dialog==null)state.add("page",r.probe(selector,frame,false));else state.add("dialog",dialog);
+                        // 配了站点策略时带上放不放行（内网浏览器方案 BR8）：被拒的页面上动作都执行不了，模型在这里看到原因；清单写错了也在这里说
+                        if(s.policy().restricted()){JsonObject p=new JsonObject();String refusal=s.policyRefusal();p.addProperty("allowed",refusal==null);p.addProperty("reason",refusal==null?"":refusal);if(!s.policy().problem().isEmpty())p.addProperty("problem",s.policy().problem());state.add("policy",p);}
                         return ok(state);
                     }
                     if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));
@@ -148,8 +169,10 @@ public class BrowserActionTool implements Tool {
         if("scroll".equals(action)){int amount=integer(a,"value",600);return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+Math.max(-10000,Math.min(amount,10000))+");return '已滚动，尚未证明新数据加载';})()"));}
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(d.querySelectorAll('a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
         if(!text(a,"ref").isEmpty()) {
-            if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action))
+            if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action)) {
+                if("click".equals(action))guardDangerousClick(s,a,true);   // 内网浏览器方案 BR8：命中危险动作的要用户确认
                 return outcome(follow(s,a,s.accessibilityAction(action,a)));
+            }
             if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(s.accessibilityAction(action,a));
             return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view/upload，以及 select_option/check/uncheck/clear/press_key");
         }
@@ -160,7 +183,7 @@ public class BrowserActionTool implements Tool {
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,!a.has("interactive")||a.get("interactive").getAsBoolean(),integer(a,"timeoutMs",10000)):r.waitAction(action,a));   // 带 state 走新的（BR6），不带还是原来的
         if("wait_gone".equals(action))return ok(r.waitAction(action,a));
         if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(r.act(action,a));
-        if(Arrays.asList("click","type","select").contains(action))return outcome(follow(s,a,r.act(action,a)));
+        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);return outcome(follow(s,a,r.act(action,a)));}
         if("text".equals(action))return ok(r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000)));
         if("table".equals(action)||"table_export".equals(action)){
             r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000));
@@ -169,6 +192,25 @@ public class BrowserActionTool implements Tool {
             return exportTable(raw,a);
         }
         return ToolResult.error("未知 action: "+action);
+    }
+    /**
+     * 点击之前的危险动作把关（内网浏览器方案 BR8）：没配、没命中直接过；命中了要 userConfirmed=true + 用户在确认卡上点头（{@link BrowserDanger}）。
+     * refPath = 引用路径（在快照里那个节点上探），否则是选择器路径。探测只读，动作还没发出去
+     */
+    private void guardDangerousClick(BrowserSession s,JsonObject a,boolean refPath)throws IOException {
+        BrowserPolicy policy=s.policy();
+        if(!policy.hasDanger())return;
+        if(!policy.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
+        BrowserDanger.Hit hit=BrowserDanger.hit(refPath?s.dangerProbeRef(text(a,"ref")):s.dangerProbeSelector(text(a,"selector"),text(a,"frameSelector")));
+        if(hit!=null)BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate);
+    }
+    /** paginate 不做危险确认：翻页按钮命中危险动作就在动页面之前拒绝 */
+    private void guardPaginateNext(BrowserSession s,String next,String frame)throws IOException {
+        BrowserPolicy policy=s.policy();
+        if(!policy.hasDanger())return;
+        if(!policy.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，paginate 未执行："+policy.dangerProblem());
+        BrowserDanger.Hit hit=BrowserDanger.hit(s.dangerProbeSelector(next,frame));
+        if(hit!=null)throw new IOException("paginate 未执行：翻页按钮 "+next+" 命中 browser.dangerousPatterns（"+hit.pattern+"）；paginate 不做危险确认，请换一个 nextSelector，或从 dangerousPatterns 里去掉它");
     }
     private ToolResult exportTable(String raw,JsonObject a)throws Exception {
         JsonElement parsed=new JsonParser().parse(raw);
@@ -247,6 +289,7 @@ public class BrowserActionTool implements Tool {
         if(csv&&!output.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))return ToolResult.error("format=csv 的 outputPath 须为 .csv");
         if(output!=null&&Files.exists(output))return ToolResult.error("分页证据输出已存在，不覆盖: "+output);
         if(csv&&Files.exists(evidenceOf(output)))return ToolResult.error("分页证据输出已存在，不覆盖: "+evidenceOf(output));
+        guardPaginateNext(s,next,frame);   // 翻页按钮命中危险动作：动页面之前就拒绝（内网浏览器方案 BR8）
         String capture="(function(){"+BrowserReliability.documentScript(frame)
             +"var cs=d.querySelectorAll("+js(container)+");if(cs.length!==1)throw Error('容器必须唯一');var rr=cs[0].querySelectorAll("+js(row)+");if(rr.length>10000)throw Error('单页超过10000行');var rows=Array.prototype.map.call(rr,function(r){var kk="+(key.isEmpty()?"[r]":"r.querySelectorAll("+js(key)+")")+";if(kk.length!==1)throw Error('行主键必须唯一匹配');return {key:String("+(attribute.isEmpty()?"kk[0].innerText||kk[0].textContent||''":"kk[0].getAttribute("+js(attribute)+")||''")+").trim(),text:String(r.innerText||r.textContent||'').trim(),cells:Array.prototype.map.call(r.querySelectorAll('th,td'),function(c){return (c.innerText||'').trim()})}});var hh=Array.prototype.map.call(cs[0].querySelectorAll('tr th'),function(c){return (c.innerText||'').trim()});var mm="+(marker.isEmpty()?"[]":"d.querySelectorAll("+js(marker)+")")+";if(mm.length>1)throw Error('页标识必须唯一');return {url:d.location.href,marker:mm.length?String(mm[0].innerText||mm[0].textContent||'').trim():'',header:hh,rows:rows};})()";
         PaginationEvidence evidence=new PaginationEvidence();int max=Math.max(1,Math.min(integer(a,"pages",5),100)),timeout=integer(a,"timeoutMs",10000),bytes=0;boolean exhausted=false;

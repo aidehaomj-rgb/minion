@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.minion.core.tools.SchemaGenerator;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.plugin.BrowserManager;
 
 import java.io.IOException;
@@ -18,16 +19,22 @@ public class BrowserEvalTool implements Tool {
     private final BrowserManager browser;
     /** 本会话绑定的页签；没有它（测试里的固定用法）就用会话的默认页签 */
     private final BrowserTabHandle handle;
+    /** 本会话的确认门：审计里记会话 id 用（内网浏览器方案 BR8）；没有也可以 */
+    private final ConfirmGate confirmGate;
 
     public BrowserEvalTool(BrowserManager browser) { this(browser, null); }
 
-    public BrowserEvalTool(BrowserManager browser, BrowserTabHandle handle) { this.browser = browser; this.handle = handle; }
+    public BrowserEvalTool(BrowserManager browser, BrowserTabHandle handle) { this(browser, handle, null); }
+
+    public BrowserEvalTool(BrowserManager browser, BrowserTabHandle handle, ConfirmGate confirmGate) {
+        this.browser = browser; this.handle = handle; this.confirmGate = confirmGate;
+    }
 
     @Override
     public String name() { return "BrowserEval"; }
 
     @Override
-    public String description() { return "在浏览器当前页面执行 JS 并返回结果(输入、点击、提取数据都用它)"; }
+    public String description() { return "在浏览器当前页面执行 JS 并返回结果(输入、点击、提取数据都用它；受站点策略限制：当前页面不在 browser.allowedOrigins / deniedOrigins 放行范围里时不执行；脚本正文只进审计的长度，不记内容)"; }
 
     @Override
     public JsonObject schema() {
@@ -42,15 +49,18 @@ public class BrowserEvalTool implements Tool {
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         boolean await = !args.has("awaitPage") || args.get("awaitPage").getAsBoolean();
+        ToolResult out;
         try {
-            return session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+            out = session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
                 @Override public ToolResult run() throws IOException {
                     if (await) session.waitForPage(10000); // 未连接时直接返回,由 evaluate 兜底
                     return ToolResult.success(session.evaluate(args.get("expression").getAsString()));
                 }
             });
         } catch (IOException e) {
-            return ToolResult.error(e.getMessage());
+            out = ToolResult.error(e.getMessage());
         }
+        BrowserAudit.note(browser, confirmGate, session.currentPageUrl(), name(), args, out.ok);   // 审计（内网浏览器方案 BR8）
+        return out;
     }
 }

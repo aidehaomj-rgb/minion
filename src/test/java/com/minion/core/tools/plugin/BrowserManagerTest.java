@@ -2,6 +2,7 @@ package com.minion.core.tools.plugin;
 
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.Workspace;
+import com.minion.core.tools.browser.BrowserAudit;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
@@ -12,13 +13,70 @@ import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.junit.Assert.*;
 
-/** BrowserManager：path 空返回 null、懒建复用、ofSession 固定注入、reconfigure 换配置、状态里的 Chrome 版本 */
+/** BrowserManager：path 空返回 null、懒建复用、ofSession 固定注入、reconfigure 换配置、状态里的 Chrome 版本、站点策略与审计 */
 public class BrowserManagerTest {
+
+    /** 站点策略 / 危险动作 / 审计开关（内网浏览器方案 BR8）：配置复制跟着走；建会话时按 tools.json 装上策略；改回空的就没有限制 */
+    @Test
+    public void policyFollowsConfigCopyAndIsInstalledOnTheSession() {
+        BrowserConfig c = new BrowserConfig();
+        c.path = "C:\\a\\chrome.exe";
+        c.allowedOrigins = "http://oa.corp"; c.deniedOrigins = "http://bad.corp"; c.dangerousPatterns = "删除, css=button.danger"; c.auditEnabled = false;
+        BrowserConfig copy = c.copy();
+        assertEquals("http://oa.corp", copy.allowedOrigins);
+        assertEquals("http://bad.corp", copy.deniedOrigins);
+        assertEquals("删除, css=button.danger", copy.dangerousPatterns);
+        assertFalse(copy.auditEnabled);
+        BrowserConfig target = new BrowserConfig();
+        target.copyFrom(c);
+        assertEquals("http://oa.corp", target.allowedOrigins);
+        assertEquals("http://bad.corp", target.deniedOrigins);
+        assertEquals("删除, css=button.danger", target.dangerousPatterns);
+        assertFalse(target.auditEnabled);
+        BrowserManager m = new BrowserManager(c);
+        BrowserSession s = m.session();
+        assertEquals(Arrays.asList("http://oa.corp"), s.policy().allowedOrigins());
+        assertEquals(Arrays.asList("http://bad.corp"), s.policy().deniedOrigins());
+        assertEquals(Arrays.asList("删除"), s.policy().dangerousTexts());
+        assertEquals(Arrays.asList("button.danger"), s.policy().dangerousSelectors());
+        assertTrue(s.policy().restricted());
+        BrowserConfig cleared = new BrowserConfig();
+        cleared.path = "C:\\a\\chrome.exe";
+        m.reconfigure(cleared);
+        assertFalse("改回空的：新会话没有任何限制", m.session().policy().restricted());
+        assertEquals("", m.session().policy().problem());
+    }
+
+    /** 审计默认开；没挂审计文件的管理器什么都不记；开关每次都现看，看记录不受开关影响 */
+    @Test
+    public void auditIsOnByDefaultAndTheSwitchIsReadEveryTime() throws Exception {
+        assertTrue(new BrowserConfig().auditEnabled);
+        BrowserConfig c = new BrowserConfig();
+        BrowserManager m = new BrowserManager(c);
+        assertNull("不是插件建出来的（没挂审计）就不记", m.audit());
+        assertNull(m.boundAudit());
+        Path dir = Files.createTempDirectory("minion-audit-test");
+        try {
+            BrowserAudit audit = new BrowserAudit(dir.resolve("audit.jsonl"));
+            m.bindAudit(audit);
+            assertSame(audit, m.audit());
+            assertFalse("挂上不等于建文件", Files.exists(dir.resolve("audit.jsonl")));
+            c.auditEnabled = false;
+            assertNull("关掉就不记", m.audit());
+            assertSame("看之前的记录不受开关影响", audit, m.boundAudit());
+            c.auditEnabled = true;
+            assertSame(audit, m.audit());
+        } finally { try (Stream<Path> walk = Files.walk(dir)) { walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> { try { Files.deleteIfExists(p); } catch (IOException ignored) { } }); } }
+    }
 
     @Test
     public void sessionNullWhenPathBlank() {

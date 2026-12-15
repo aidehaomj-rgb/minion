@@ -84,8 +84,22 @@ final class RealChrome implements AutoCloseable {
         return c;
     }
 
-    /** 一个附着到这个实例的管理器（用完 {@code shutdown()}，只断开自己的调试连接，不结束 Chrome） */
+    /** 一个附着到这个实例的管理器（用完 {@code shutdown()}，只断开自己的调试连接，不结束 Chrome）。不挂审计：什么都不往磁盘上记 */
     BrowserManager manager() { return new BrowserManager(config()); }
+
+    /** 同上，并把审计指到 {@code auditDir/audit.jsonl}（内网浏览器方案 BR8 的用例用；auditDir 是测试自己的临时目录） */
+    BrowserManager manager(Path auditDir) {
+        BrowserManager m = manager();
+        m.bindAudit(new BrowserAudit(auditDir.resolve("audit.jsonl")));
+        return m;
+    }
+
+    /** 带站点策略 / 危险动作的管理器：按 tools.json 三个键的原文字段走一遍 BrowserManager 的装配 */
+    BrowserManager manager(String allowedOrigins, String deniedOrigins, String dangerousPatterns) {
+        BrowserConfig c = config();
+        c.allowedOrigins = allowedOrigins; c.deniedOrigins = deniedOrigins; c.dangerousPatterns = dangerousPatterns;
+        return new BrowserManager(c);
+    }
 
     /** 结束进程、删临时目录；重复调用无效果 */
     @Override public void close() {

@@ -101,4 +101,11 @@ public class BuiltinSkillsDomainTest {
         assertTrue(body, body.contains("download_wait 等到完成并核验") && body.contains("unknown / failed 都不算下载成功"));
         assertTrue(body, body.contains("paginate 带 format=csv") && body.contains("browser-downloads"));
     }
+
+    /** 内网浏览器方案 BR8：站点策略被拒不绕路；危险动作先取得同意、带 userConfirmed、由用户在确认卡上决定 */
+    @Test public void browserAutomationSkillKnowsAboutTheSitePolicyAndDangerousClicks() {
+        String body = find("browser-automation").instructions;
+        assertTrue(body, body.contains("browser.allowedOrigins / deniedOrigins") && body.contains("不要想办法绕"));
+        assertTrue(body, body.contains("browser.dangerousPatterns") && body.contains("userConfirmed=true") && body.contains("确认卡"));
+    }
 }

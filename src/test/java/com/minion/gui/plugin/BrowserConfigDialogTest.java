@@ -71,6 +71,20 @@ public class BrowserConfigDialogTest {
         assertEquals("ask", BrowserConfigDialog.dialogPolicyOf(null));
     }
 
+    /** 站点策略 / 危险动作三个框（BR8）：写错了保存前拦下来并说清哪一项；空的、对的都放行 */
+    @Test
+    public void policyBoxesAreCheckedBeforeSaving() {
+        assertEquals("", BrowserConfigDialog.policyProblem("", "", ""));
+        assertEquals("", BrowserConfigDialog.policyProblem(null, null, null));
+        assertEquals("", BrowserConfigDialog.policyProblem("http://oa.corp, http://sso.corp:8080", "http://bad.corp", "删除, css=button.danger"));
+        String sites = BrowserConfigDialog.policyProblem("oa.corp", "", "css=");
+        assertTrue(sites, sites.startsWith("站点清单有误，未保存：") && sites.contains("oa.corp") && sites.contains("allowedOrigins"));
+        assertTrue(BrowserConfigDialog.policyProblem("", "oa.corp", "").contains("deniedOrigins"));
+        String danger = BrowserConfigDialog.policyProblem("", "", "css=");
+        assertTrue(danger, danger.startsWith("危险动作清单有误，未保存：") && danger.contains("css="));
+        assertTrue("只写错危险动作清单不影响站点清单的判断", BrowserConfigDialog.policyProblem("http://oa.corp", "", "css=").startsWith("危险动作清单有误"));
+    }
+
     @Test
     public void notesTellTheTwoModesApart() {
         assertTrue(BrowserConfigDialog.noteText(false).contains("会被关闭"));

@@ -60,17 +60,23 @@ public class BrowserPlugin implements ToolPlugin {
     public List<Tool> createTools(ToolContext ctx) {
         // 一个 minion 会话的 5 个浏览器工具共用一个页签绑定：多个 Agent 并行时各用各的页签
         BrowserTabHandle handle = new BrowserTabHandle();
+        com.minion.core.tools.confirm.ConfirmGate gate = ctx == null ? null : ctx.confirmGate;
+        // 审计（内网浏览器方案 BR8）：<程序目录>/.minion/browser/audit.jsonl。记不记由 browser.auditEnabled 在每次记的时候现看，这里只挂上
+        if (manager != null)
+            manager.bindAudit(new com.minion.core.tools.browser.BrowserAudit(
+                    com.minion.core.config.Config.jarDir().resolve(".minion").resolve("browser").resolve("audit.jsonl")));
         List<Tool> list = new ArrayList<Tool>();
-        list.add(new BrowserTool(manager, handle));
-        list.add(new BrowserEvalTool(manager, handle));
+        list.add(new BrowserTool(manager, handle, gate));
+        list.add(new BrowserEvalTool(manager, handle, gate));
         list.add(new BrowserScreenshotTool(manager,
                 ctx == null ? null : ctx.workspace,
                 ctx == null ? null : ctx.skillsDir,
                 ctx == null ? null : ctx.tmpDir,
                 ctx == null ? null : ctx.confirmGate,
                 handle));
-        list.add(new BrowserDebugTool(manager, handle));
-        list.add(new com.minion.core.tools.browser.BrowserActionTool(manager,ctx==null?null:ctx.workspace,handle));
+        list.add(new BrowserDebugTool(manager, handle, gate));
+        // 确认门按会话给（危险点击要用户点头；内网浏览器方案 BR8）：不能挂在各会话共用的 BrowserSession / BrowserManager 上
+        list.add(new com.minion.core.tools.browser.BrowserActionTool(manager,ctx==null?null:ctx.workspace,handle,gate));
         return list;
     }
 

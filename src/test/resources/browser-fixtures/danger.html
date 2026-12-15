@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>danger</title></head>
+<body>
+<h1>危险动作夹具</h1>
+<p>几个按钮：点了之后 #status 写下点了什么，并回传给测试。BR8 的危险动作确认用例在这里点。没有密码框、没有登录控件。</p>
+<div id="status">未操作</div>
+<p>
+  <button id="del" onclick="act('删除')">删除</button>
+  <button id="del-order" onclick="act('删除订单')"><span id="del-word">删除</span>订单</button>
+  <button id="save" onclick="act('保存')">保存</button>
+  <button id="void" aria-label="作废" onclick="act('作废')">&#10006;</button>
+  <input type="button" id="approve" value="审批通过" onclick="act('审批通过')">
+  <a id="submit" href="#" onclick="act('提交');return false">提交</a>
+  <button id="hidden" style="display:none" onclick="act('隐藏的删除')">删除</button>
+  <button id="plain" class="danger-zone" onclick="act('普通按钮')">普通按钮</button>
+  <button id="wrap" onclick="act('撤销')"><i id="wrap-icon">X</i> 撤销</button>
+</p>
+<script>
+function act(what) {
+  document.getElementById('status').textContent = '点了' + what;
+  try { fetch('/__report/danger', { method: 'POST', body: what }); } catch (err) { }
+}
+</script>
+</body>
+</html>

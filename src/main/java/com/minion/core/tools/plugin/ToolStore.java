@@ -122,6 +122,10 @@ public class ToolStore {
         if (b.userDataDir == null) b.userDataDir = "./.minion/browser-profile";
         if (b.port <= 0) b.port = 9222;
         if (b.timeoutMs <= 0) b.timeoutMs = 30000;
+        // 站点策略 / 危险动作（BR8）：旧版本的 tools.json 里没有这三个键，读到 null 按「没配」处理
+        if (b.allowedOrigins == null) b.allowedOrigins = "";
+        if (b.deniedOrigins == null) b.deniedOrigins = "";
+        if (b.dangerousPatterns == null) b.dangerousPatterns = "";
         if (root.computerUse == null) root.computerUse = new com.minion.core.tools.computeruse.ComputerUseConfig();
         for (String id : new String[]{"mysql", "postgresql", "oracle"}) {
             DbConfig db = dbConfig(id);

@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <pre>
  * GET  /&lt;名字&gt;.html            夹具目录下的静态页（从测试类路径读，构建时复制过来的那一份）
  * POST /__report/&lt;名字&gt;        页面脚本把「发生了什么」回传给测试（正文最多 64 KiB），测试用 {@link #reports} 取
+ * GET  /__redirect?to=&lt;地址&gt;  302 到另一个夹具地址（内网浏览器方案 BR8）；只认 127.0.0.1 / localhost 上的 http 地址
  * </pre>
  * 只发夹具目录下一层、名字是 {@code 名字.html|css|js|csv|txt|json|png} 的文件，别的一律 404——不会把类路径上的其它东西发出去。
  * 可以用第二个主机名再起一个（{@link #start(String)}，比如 {@code localhost}）：跨进程 iframe 需要两个不同的源。
@@ -81,6 +82,14 @@ final class BrowserFixtureServer {
                 send(exchange, 405, "text/plain; charset=utf-8", new byte[0]);
                 return;
             }
+            // 302 到另一个夹具地址（内网浏览器方案 BR8：重定向到清单之外的站点之后怎么把关）。只认本机回环上的 http 地址，别的地方不去
+            if (path.equals("/__redirect")) {
+                String to = queryValue(exchange, "to");
+                if (!to.matches("^http://(127\\.0\\.0\\.1|localhost):\\d{1,5}/[A-Za-z0-9_./?=&%-]{0,200}$")) { notFound(exchange, "redirect target must be a loopback fixture url"); return; }
+                exchange.getResponseHeaders().set("Location", to);
+                send(exchange, 302, "text/plain; charset=utf-8", new byte[0]);
+                return;
+            }
             String name = path.equals("/") ? "index.html" : path.substring(1);
             // 只认夹具目录下一层的普通文件名：不带斜杠、不带点点，免得把类路径上的别的东西发出去
             if (!name.matches("[A-Za-z0-9_.-]{1,80}\\.(html|css|js|csv|txt|json|png)")) { notFound(exchange, "not a fixture"); return; }
@@ -96,6 +105,19 @@ final class BrowserFixtureServer {
         } finally {
             exchange.close();
         }
+    }
+
+    /** 查询串里某个参数的值（按 UTF-8 解码；没有是空串） */
+    private static String queryValue(HttpExchange exchange, String name) {
+        String query = exchange.getRequestURI().getRawQuery();
+        if (query == null || query.isEmpty()) return "";
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (!name.equals(eq < 0 ? pair : pair.substring(0, eq))) continue;
+            try { return java.net.URLDecoder.decode(eq < 0 ? "" : pair.substring(eq + 1), "UTF-8"); }
+            catch (java.io.UnsupportedEncodingException impossible) { return ""; }
+        }
+        return "";
     }
 
     private static void notFound(HttpExchange exchange, String why) throws IOException {

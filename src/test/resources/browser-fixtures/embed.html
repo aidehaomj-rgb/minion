@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>embed</title></head>
+<body>
+<h1>嵌了另一个源的页面</h1>
+<p>顶层页面在本夹具服务器上；?src= 指定的地址（只认本机回环上的 http 地址）放进 iframe。BR8 用它验「子框架换地址不算页签换站点」。</p>
+<iframe id="other" width="600" height="200" title="other origin"></iframe>
+<script>
+(function () {
+  var src = '';
+  var m = /[?&]src=([^&]+)/.exec(location.search);
+  if (m) { try { src = decodeURIComponent(m[1]); } catch (e) { src = ''; } }
+  if (/^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\//.test(src)) document.getElementById('other').src = src;
+})();
+</script>
+</body>
+</html>

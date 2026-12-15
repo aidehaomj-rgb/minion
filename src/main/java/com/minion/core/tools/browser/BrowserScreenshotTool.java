@@ -72,14 +72,17 @@ public class BrowserScreenshotTool implements Tool {
         }
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
+        ToolResult out;
         try {
-            return session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
+            out = session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
                 @Override public ToolResult run() throws IOException {
                     return ToolResult.success(session.screenshot(p.toString(), fullPage));
                 }
             });
         } catch (IOException e) {
-            return ToolResult.error(e.getMessage());
+            out = ToolResult.error(e.getMessage());
         }
+        BrowserAudit.note(browser, confirm, session.currentPageUrl(), name(), args, out.ok);   // 审计（内网浏览器方案 BR8）
+        return out;
     }
 }

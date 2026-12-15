@@ -25,6 +25,20 @@ public class BrowserConfig {
      * 不认识的值按 ask。
      */
     public String dialogPolicy = "ask";
+    /**
+     * 站点策略（内网浏览器方案 BR8，2026-12-15）：只操作这些站点。逗号分隔或 JSON 数组，每一项是一个源（scheme://host[:port]，
+     * 比如 http://oa.corp）。空 = 不限制。非空时只放行列出来的站点（重定向到清单之外的也停）；空白页 about:blank 不算站点。
+     */
+    public String allowedOrigins = "";
+    /** 站点策略：这些站点一律不操作；写法同上。空 = 不限制 */
+    public String deniedOrigins = "";
+    /**
+     * 危险动作：点到的按钮 / 链接的可见文字里含这些字样（比如「删除」「作废」「审批通过」），或者 css= 开头的选择器命中，
+     * 模型必须带 userConfirmed=true，并且要用户在确认卡上点头才执行；没有确认通道（后台子 Agent）就拒绝。空 = 不额外确认。
+     */
+    public String dangerousPatterns = "";
+    /** 浏览器动作审计：每次工具调用往 <程序目录>/.minion/browser/audit.jsonl 追加一行摘要（输入的文字只记长度）。默认开 */
+    public boolean auditEnabled = true;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -37,6 +51,10 @@ public class BrowserConfig {
         c.timeoutMs = timeoutMs;
         c.attach = attach;
         c.dialogPolicy = dialogPolicy;
+        c.allowedOrigins = allowedOrigins;
+        c.deniedOrigins = deniedOrigins;
+        c.dangerousPatterns = dangerousPatterns;
+        c.auditEnabled = auditEnabled;
         return c;
     }
 
@@ -51,5 +69,9 @@ public class BrowserConfig {
         this.timeoutMs = other.timeoutMs;
         this.attach = other.attach;
         this.dialogPolicy = other.dialogPolicy;
+        this.allowedOrigins = other.allowedOrigins;
+        this.deniedOrigins = other.deniedOrigins;
+        this.dangerousPatterns = other.dangerousPatterns;
+        this.auditEnabled = other.auditEnabled;
     }
 }

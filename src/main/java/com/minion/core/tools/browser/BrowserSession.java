@@ -50,7 +50,12 @@ public class BrowserSession {
         AccessibilitySnapshot accessibilitySnapshot;
         /** 被页面弹窗打断、还没做完的那个动作（一个页签最多记一个）；弹窗处理之后接着做 */
         Interrupted interrupted;
-        Tab(String targetId, String sessionId) { this.targetId = targetId; this.sessionId = sessionId; }
+        /**
+         * 页签主框架现在所在的地址（内网浏览器方案 BR8）：附着时从 /json 取，之后由导航事件（读线程写）、open / switchTab 更新。
+         * 站点策略按它判；从来没取到过就是空串
+         */
+        volatile String url;
+        Tab(String targetId, String sessionId, String url) { this.targetId = targetId; this.sessionId = sessionId; this.url = url == null ? "" : url; }
     }
 
     /**
@@ -98,6 +103,10 @@ public class BrowserSession {
     private volatile String dialogPolicy = DIALOG_ASK;
     /** 这次运行里替用户处理过的弹窗（最多留 20 条，给动作结果带上） */
     private final JsonArray handledDialogs = new JsonArray();
+    /** 站点策略 / 危险动作（tools.json 的 browser.allowedOrigins / deniedOrigins / dangerousPatterns；BR8）。默认 = 没有任何限制 */
+    private volatile BrowserPolicy policy = BrowserPolicy.none();
+    /** 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。公开方法都是 synchronized 的，普通字段就够 */
+    private boolean leaving;
 
     // ==================== 新窗口 / popup 跟踪（内网浏览器方案 BR4，2026-12-15） ====================
     /** 发现到的一个页面 target（只记 type=page）：最新的 targetInfo、第一次看到的时间、是不是已经关了 */
@@ -147,6 +156,8 @@ public class BrowserSession {
     private volatile boolean flatten;
     private volatile String currentUrl = "";
     private final Map<String, Tab> tabs = new LinkedHashMap<String, Tab>();
+    /** 同一张表的并发副本：CDP 读线程（targetInfoChanged）要按 targetId 找页签，不能拿会话的锁 */
+    private final ConcurrentMap<String, Tab> tabsById = new ConcurrentHashMap<String, Tab>();
     /** 会话 id → 所属页签（扁平化）：页签自己的会话和它下面跨进程 iframe 的会话都登记在这里 */
     private final ConcurrentMap<String, Tab> tabBySession = new ConcurrentHashMap<String, Tab>();
     /** 跨进程 iframe 的会话 id → frameId(即 targetId)，由 setAutoAttach 的事件维护 */
@@ -174,7 +185,108 @@ public class BrowserSession {
     private BrowserReliability reliabilityFor(String targetId) {
         return reliabilityByTab.computeIfAbsent(targetId, id -> new BrowserReliability(this));
     }
-    public synchronized void assertAutomaticAllowed() throws IOException { forgetSettledInterrupted(); reliability().assertAutomaticAllowed(); }
+    /**
+     * 自动动作的闸口：暂停 / 不确定闩锁，加上站点策略（内网浏览器方案 BR8）——当前页签在策略拒绝的站点上，什么页面动作都不做。
+     * 只读的 status / pageInfo、页签管理（tabs / open / switch_tab）和处理弹窗不走这里，否则被拒之后连「怎么知道怎么回事」「怎么离开」都没了。
+     */
+    public synchronized void assertAutomaticAllowed() throws IOException {
+        forgetSettledInterrupted();
+        String where = tabUrl(current);
+        // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判
+        if (!where.isEmpty()) checkSitePolicy(where);
+        reliability().assertAutomaticAllowed();
+    }
+
+    /** 只查暂停 / 不确定闩锁（要看别的地址、或者本来就不碰页面的动作用） */
+    private void checkLatch() throws IOException { forgetSettledInterrupted(); reliability().assertAutomaticAllowed(); }
+
+    // ==================== 站点策略（内网浏览器方案 BR8，2026-12-15） ====================
+
+    /** 站点策略（BrowserManager 建会话时按 tools.json 设） */
+    public void setPolicy(BrowserPolicy policy) { this.policy = policy == null ? BrowserPolicy.none() : policy; }
+
+    /** 现在生效的站点策略 */
+    public BrowserPolicy policy() { return policy; }
+
+    /** 这个地址按策略放不放行；不放行就抛，说明是哪个站点、撞了哪个清单、怎么办 */
+    void checkSitePolicy(String url) throws IOException {
+        BrowserPolicy.Decision decision = policy.check(url);
+        if (decision.allowed) return;
+        String how = decision.origin.isEmpty() ? "在 tools.json 的 browser.allowedOrigins / deniedOrigins 里改清单"
+                : "把 " + decision.origin + " 加进 browser.allowedOrigins（或从 deniedOrigins 里去掉）";
+        throw new IOException(decision.reason + "；未执行。要继续：" + how + "，或用 Browser open 打开允许的站点");
+    }
+
+    /**
+     * 一个页签主框架所在的地址：导航事件记下的 → open / 切页签记下的 → 向浏览器问一次（浏览器级命令，不碰页面，不会被弹窗挡住）。
+     * 直连没有页签 id，问不了：回空串 = 不知道
+     */
+    private String tabUrl(Tab tab) throws IOException {
+        if (tab == null) return "";
+        if (!tab.url.isEmpty()) return tab.url;
+        if (tab == current && !currentUrl.isEmpty()) return currentUrl;
+        if (!flatten || tab.targetId.isEmpty() || !client.isConnected()) return "";
+        for (JsonObject t : pageTargets())
+            if (tab.targetId.equals(value(t, "targetId")) && "page".equals(value(t, "type"))) { tab.url = value(t, "url"); break; }
+        return tab.url;
+    }
+
+    /** 当前页签所在的源（给审计记站点用）；不知道是空串 */
+    public synchronized String currentOrigin() {
+        String where;
+        try { where = tabUrl(current); } catch (IOException | RuntimeException unknown) { where = ""; }
+        return policy.origin(where);
+    }
+
+    /**
+     * 导航事件（读线程调，不能拿会话的锁）：记下页签主框架到了哪个地址。扁平化下跨进程 iframe 的会话也登记在 tabBySession 里，
+     * 只认页签自己的会话；子框架的导航 CdpClient 已经不报了。
+     */
+    private void noteNavigation(String sessionId, String url) {
+        if (!flatten) { if (current != null) current.url = url; return; }
+        Tab tab = tabBySession.get(sessionId);
+        if (tab != null && sessionId != null && sessionId.equals(tab.sessionId)) tab.url = url;
+    }
+
+    /** 页面 target 的信息变了（地址、标题）：是已经附着的页签就跟着记地址 */
+    private void noteTabUrl(String targetId, String url) {
+        Tab tab = tabsById.get(targetId);
+        if (tab != null && !url.isEmpty()) tab.url = url;
+    }
+
+    /**
+     * 当前页签真正所在的地址（重定向之后落在哪）：页面停在弹窗上就不问（问也只会等到超时），回已知的那个。
+     * 只在配了站点策略时才用——没配的话多这一趟往返没有意义
+     */
+    private String landedUrl() {
+        Tab tab = current;
+        if (tab == null) return currentUrl;
+        if (client.rawPendingDialog(tab.sessionId) != null) return currentUrl;
+        return pageInfoUrl();
+    }
+
+    /** 导航完成之后按落地地址过一遍策略：重定向到清单之外的，页面是打开了，但从这一句起这个页面上的动作都不执行 */
+    private void checkLanded() throws IOException {
+        if (!policy.restricted()) return;
+        String landed = landedUrl();
+        currentUrl = landed;
+        if (current != null) current.url = landed;
+        checkSitePolicy(landed);
+    }
+
+    /** 当前页签按站点策略不放行的原因；放行、没配策略、不知道在哪个地址 = null */
+    public synchronized String policyRefusal() {
+        if (!policy.restricted()) return null;
+        try {
+            String where = tabUrl(current);
+            if (where.isEmpty()) return null;
+            BrowserPolicy.Decision decision = policy.check(where);
+            return decision.allowed ? null : decision.reason;
+        } catch (IOException | RuntimeException unknown) { return null; }
+    }
+
+    /** 当前页签所在的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器 */
+    public synchronized String currentPageUrl() { return current != null && !current.url.isEmpty() ? current.url : currentUrl; }
     /** 当前页签的暂停 / 不确定状态（带页签 id） */
     public synchronized JsonObject automationState() {
         JsonObject state = reliability().state();
@@ -186,7 +298,7 @@ public class BrowserSession {
     public synchronized boolean isFlatten() { return flatten; }
 
     /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
-    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
+    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
 
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
@@ -213,6 +325,10 @@ public class BrowserSession {
             @Override public void targetInfoChanged(JsonObject info) { notePage(info); }
             @Override public void targetDestroyed(String targetId) { SeenPage gone = pages.get(targetId); if (gone != null) gone.closed = true; }
         });
+        // 主框架导航（内网浏览器方案 BR8）：页签换地址了，站点策略跟着看
+        client.setNavigationListener(new CdpClient.NavigationListener() {
+            @Override public void mainFrameNavigated(String sessionId, String frameId, String url) { noteNavigation(sessionId, url); }
+        });
     }
 
     private void notePage(JsonObject info) {
@@ -222,6 +338,7 @@ public class BrowserSession {
         long now = System.currentTimeMillis();
         SeenPage old = pages.get(id);
         pages.put(id, new SeenPage(info, old == null ? now : old.born));
+        noteTabUrl(id, value(info, "url"));
         pruneClosed(now);
     }
 
@@ -256,30 +373,33 @@ public class BrowserSession {
     private void ensureConnected() throws IOException {
         if (client.isConnected()) {
             if (flatten) ensureCurrentTab();
-            else if (current == null) current = new Tab("", null);
+            else if (current == null) current = new Tab("", null, "");
             return;
         }
         // 断线重连:旧页面的域启用/辅助函数注入均失效,需重新执行
+        String listed = "";
         try {
             String browserWs = launcher.browserEndpoint();
             if (browserWs != null) {
                 client.connect(browserWs);
                 flatten = true;
             } else {
-                client.connect(launcher.pageEndpoint());
+                String endpoint = launcher.pageEndpoint();
+                client.connect(endpoint);
                 flatten = false;
+                listed = listedPageUrl(endpoint);   // 直连只有这一个页签：地址取 /json 里对得上这条端点的那个
             }
         } catch (Exception e) {
             throw new IOException("浏览器启动失败: " + e.getMessage());
         }
-        tabs.clear();
+        tabs.clear(); tabsById.clear();
         tabBySession.clear();
         frameBySession.clear();
         autoAttachRequested.clear();
         current = null;
         forgetPages();
         if (flatten) { enableTargetDiscovery(); ensureCurrentTab(); }
-        else current = new Tab("", null);
+        else { current = new Tab("", null, listed); currentUrl = listed; }
     }
 
     /** 扁平化下选定默认页签：附着模式用 minion 自己开的页签（没有就开一个），启动模式用第一个页面 */
@@ -293,13 +413,14 @@ public class BrowserSession {
                 String id = value(browserCommand("Target.createTarget", p), "targetId");
                 if (id.isEmpty()) throw new IOException("无法在已运行的 Chrome 里打开页签");
                 ownedTargetId = id;
-                owned = attach(id);
+                owned = attach(id, "about:blank");
             }
             current = owned;
         } else {
-            String first = firstPageTarget();
-            if (first.isEmpty()) throw new IOException("Chrome 里没有可用的页面标签");
-            current = attach(first);
+            JsonObject first = firstPageFromList();
+            String firstId = first == null ? firstPageTarget() : value(first, "id");
+            if (firstId.isEmpty()) throw new IOException("Chrome 里没有可用的页面标签");
+            current = attach(firstId, first == null ? "" : value(first, "url"));
         }
         client.setDefaultSession(current.sessionId);
     }
@@ -310,16 +431,33 @@ public class BrowserSession {
      * 只在 /json 取不到时兜底。
      */
     private String firstPageTarget() throws IOException {
+        JsonObject listed = firstPageFromList();
+        if (listed != null) return value(listed, "id");
+        for (JsonObject t : pageTargets())
+            if (value(t, "type").equals("page")) return value(t, "targetId");
+        return "";
+    }
+
+    /** /json 列表里的第一个页面（带 id / url）；取不到是 null */
+    private JsonObject firstPageFromList() {
         try {
             JsonArray pages = JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();
             for (JsonElement e : pages)
-                if (e.isJsonObject() && "page".equals(value(e.getAsJsonObject(), "type"))) {
-                    String id = value(e.getAsJsonObject(), "id");
-                    if (!id.isEmpty()) return id;
-                }
+                if (e.isJsonObject() && "page".equals(value(e.getAsJsonObject(), "type")) && !value(e.getAsJsonObject(), "id").isEmpty())
+                    return e.getAsJsonObject();
         } catch (RuntimeException | IOException unavailable) { }
-        for (JsonObject t : pageTargets())
-            if (value(t, "type").equals("page")) return value(t, "targetId");
+        return null;
+    }
+
+    /** 直连时 /json 里对应这条页面端点的那个页签的地址；对不上是空串（问的是 HTTP 接口，不碰页面） */
+    private String listedPageUrl(String endpoint) {
+        try {
+            JsonArray pages = JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();
+            for (JsonElement e : pages) {
+                JsonObject p = e.getAsJsonObject();
+                if (endpoint != null && endpoint.equals(value(p, "webSocketDebuggerUrl"))) return value(p, "url");
+            }
+        } catch (RuntimeException | IOException unavailable) { }
         return "";
     }
 
@@ -331,13 +469,13 @@ public class BrowserSession {
         return out;
     }
 
-    /** 扁平化附着一个页签并请求自动挂接它的跨进程 iframe */
-    private Tab attach(String targetId) throws IOException {
+    /** 扁平化附着一个页签并请求自动挂接它的跨进程 iframe；url = 附着时已知的地址（站点策略用；不知道传空串） */
+    private Tab attach(String targetId, String url) throws IOException {
         JsonObject p = new JsonObject(); p.addProperty("targetId", targetId); p.addProperty("flatten", true);
         String sessionId = value(client.command(CdpClient.BROWSER, "Target.attachToTarget", p), "sessionId");
         if (sessionId.isEmpty()) throw new IOException("附着页签失败: " + targetId);
-        Tab tab = new Tab(targetId, sessionId);
-        tabs.put(targetId, tab);
+        Tab tab = new Tab(targetId, sessionId, url);
+        tabs.put(targetId, tab); tabsById.put(targetId, tab);
         tabBySession.put(sessionId, tab);
         watchDialogs(sessionId);
         return tab;
@@ -561,6 +699,9 @@ public class BrowserSession {
     private void enableDomains() throws IOException {
         Tab tab = current;
         if (tab == null || tab.domainsEnabled) return;
+        // 刚连上 / 刚切过来的页签：闸口（assertAutomaticAllowed）跑的时候它还不存在，地址是附着时才知道的——在这里补判一次站点策略
+        // （内网浏览器方案 BR8）。要离开当前页面的 open / back 不算
+        if (!leaving) { String where = tabUrl(tab); if (!where.isEmpty()) checkSitePolicy(where); }
         cmd("Network.enable", new JsonObject());
         cmd("Runtime.enable", new JsonObject());
         cmd("Page.enable", new JsonObject());
@@ -739,7 +880,7 @@ public class BrowserSession {
     /** 已知 targetId 的页签不在表里（附着后第一次用、或别的客户端先附着过）：确认还在就附着 */
     private Tab attachExisting(String targetId, boolean required) throws IOException {
         for (JsonObject t : pageTargets()) {
-            if (targetId.equals(value(t, "targetId")) && value(t, "type").equals("page")) return attach(targetId);
+            if (targetId.equals(value(t, "targetId")) && value(t, "type").equals("page")) return attach(targetId, value(t, "url"));
         }
         if (required) throw new IOException("标签页不存在: " + targetId + "（可能已关闭或浏览器已重启；可用 tabs 查看后 switch_tab）");
         return null;
@@ -751,7 +892,7 @@ public class BrowserSession {
         String endpoint = null, url = "";
         for (JsonElement e : pages) { JsonObject p = e.getAsJsonObject(); if (targetId.equals(value(p, "id"))) { endpoint = value(p, "webSocketDebuggerUrl"); url = value(p, "url"); break; } }
         if (endpoint == null || endpoint.isEmpty()) throw new IOException("标签页不存在: " + targetId);
-        client.disconnect(); current = null; client.connect(endpoint); current = new Tab("", null); currentUrl = url; enableDomains();
+        client.disconnect(); current = null; client.connect(endpoint); current = new Tab("", null, url); currentUrl = url; enableDomains();
     }
 
     private void invalidateAccessibilitySnapshot() {
@@ -762,7 +903,15 @@ public class BrowserSession {
     }
 
     public synchronized String open(String url) throws IOException {
-        assertAutomaticAllowed();
+        // 站点策略看的是要去的地方，不是现在所在的页面（不然被拒之后连离开都不行）；闩锁照旧（内网浏览器方案 BR8）。
+        // 放在建连接之前：参数层面的拒绝先于「浏览器启动失败」
+        checkLatch();
+        checkSitePolicy(url);
+        leaving = true;
+        try { return navigate(url); } finally { leaving = false; }
+    }
+
+    private String navigate(String url) throws IOException {
         ensureConnected();
         enableDomains();
         JsonObject params = new JsonObject();
@@ -772,25 +921,31 @@ public class BrowserSession {
         current.helperInjected = false;
         invalidateAccessibilitySnapshot();
         currentUrl = url;
+        if (current != null) current.url = url;
         if (navigation.has("loaderId")) waitForLoader(navigation.get("loaderId").getAsString(),15000);
         waitForPage(15000);
+        checkLanded();   // 重定向到清单之外的：页面是打开了，但从这一句起这个页面上的动作都不执行
         return "已打开: " + url;
     }
 
     public synchronized String back() throws IOException {
-        assertAutomaticAllowed();
-        ensureConnected();
-        enableDomains();
-        JsonObject history = cmd("Page.getNavigationHistory", new JsonObject());
-        int index = history.get("currentIndex").getAsInt();
-        if (index <= 0) throw new IOException("没有可后退的历史页面");
-        JsonObject back = new JsonObject();
-        back.addProperty("entryId", history.getAsJsonArray("entries").get(index - 1).getAsJsonObject().get("id").getAsInt());
-        cmd("Page.navigateToHistoryEntry", back);
-        current.helperInjected = false;
-        invalidateAccessibilitySnapshot();
-        waitForPage(15000);
-        return "已后退";
+        checkLatch();   // 后退去哪由历史决定：落地地址在导航之后判（BR8）
+        leaving = true;
+        try {
+            ensureConnected();
+            enableDomains();
+            JsonObject history = cmd("Page.getNavigationHistory", new JsonObject());
+            int index = history.get("currentIndex").getAsInt();
+            if (index <= 0) throw new IOException("没有可后退的历史页面");
+            JsonObject back = new JsonObject();
+            back.addProperty("entryId", history.getAsJsonArray("entries").get(index - 1).getAsJsonObject().get("id").getAsInt());
+            cmd("Page.navigateToHistoryEntry", back);
+            current.helperInjected = false;
+            invalidateAccessibilitySnapshot();
+            waitForPage(15000);
+            checkLanded();
+            return "已后退";
+        } finally { leaving = false; }
     }
 
     public synchronized String refresh() throws IOException {
@@ -801,6 +956,7 @@ public class BrowserSession {
         current.helperInjected = false;
         invalidateAccessibilitySnapshot();
         waitForPage(15000);
+        checkLanded();
         return "已刷新";
     }
 
@@ -948,7 +1104,8 @@ public class BrowserSession {
         return sb.length() == 0 ? "" : "\n最近 console 错误:" + sb;
     }
 
-    /** 当前页面信息:标题 + URL(已连接时实时查询;未连接提示先 open)。页面停在弹窗上时末尾多一行弹窗的 type / message（内网浏览器方案 BR3） */
+    /** 当前页面信息:标题 + URL(已连接时实时查询;未连接提示先 open)。页面停在弹窗上时末尾多一行弹窗的 type / message（内网浏览器方案 BR3）；
+     *  站点策略拒绝了这个页面、或者清单写错了的时候末尾多一行原因（BR8——status 不受策略限制，模型 / 用户靠它知道为什么动作都不执行） */
     public String pageInfo() {
         Tab tab = current;
         if (!client.isConnected() || tab == null) {
@@ -967,6 +1124,9 @@ public class BrowserSession {
         if (info == null) info = "当前页面: " + (currentUrl.isEmpty() ? "(未知)" : currentUrl);
         JsonObject dialog = pendingDialogOf(tab);
         if (dialog != null) info += "\n页面停在弹窗上（别的操作都做不了）: " + value(dialog, "type") + " " + value(dialog, "message") + "；用 BrowserAction dialog_accept / dialog_dismiss 处理";
+        String refused = policyRefusal();
+        if (refused != null) info += "\n站点策略拒绝：" + refused;
+        if (!policy.problem().isEmpty()) info += "\n站点策略配置有误（按全部拒绝处理）：" + policy.problem();
         return info;
     }
 
@@ -1070,6 +1230,8 @@ public class BrowserSession {
             SeenPage seen=pages.get(value(p,"id"));
             String opener=seen==null?"":value(seen.info,"openerId");
             if(!opener.isEmpty())out.append("  opener=").append(opener);
+            // 配了站点策略时标出不能操作的页签：模型挑页签的时候就知道哪个切不过去（内网浏览器方案 BR8）
+            if(policy.restricted()&&!policy.check(value(p,"url")).allowed)out.append("  站点策略拒绝");
             out.append('\n');}
         return out.length()==0?"没有标签页":out.toString().trim();
     }
@@ -1283,8 +1445,10 @@ public class BrowserSession {
     /** 同上；{@code latchTab} = 按哪个页签的暂停状态把关（null = 会话当前页签，见 {@link #assertAutomaticAllowedOn}） */
     public synchronized String createTab(String url, String latchTab) throws IOException {
         assertAutomaticAllowedOn(latchTab);
+        String target=url==null||url.trim().isEmpty()?"about:blank":url;
+        checkSitePolicy(target);   // 新页签要去的地方（内网浏览器方案 BR8）：去不了的就不开
         ensureConnected();
-        JsonObject p=new JsonObject();p.addProperty("url",url==null||url.trim().isEmpty()?"about:blank":url);
+        JsonObject p=new JsonObject();p.addProperty("url",target);
         return value(browserCommand("Target.createTarget",p),"targetId");
     }
 
@@ -1294,27 +1458,38 @@ public class BrowserSession {
     public synchronized String switchTab(String targetId, String latchTab) throws IOException {
         assertAutomaticAllowedOn(latchTab);
         ensureConnected();
+        // 已经知道那个页签在策略拒绝的站点上：不切过去（切过去之后的动作也都会被拒），先说清楚（BR8）
+        SeenPage known=pages.get(targetId);
+        if(known!=null)checkSitePolicy(value(known.info,"url"));
         Tab tab = lookupTab(targetId);
         current = tab;
         String url = currentUrl;   // 直连路径在 lookupTab 里已经切过去并记下了地址
         if (flatten) {
             client.setDefaultSession(tab.sessionId);
             enableDomains();
-            url = pageInfoUrl();
-            currentUrl = url;
-        }
+            String probed = probePageUrl();   // 问不到是空串：这时别拿别的页签的地址当它的
+            if (!probed.isEmpty()) { url = probed; currentUrl = probed; current.url = probed; }
+            else url = current.url;
+        } else if (!url.isEmpty()) current.url = url;
+        if(policy.restricted()&&!url.isEmpty())checkSitePolicy(url);
         return "已切换标签页: "+targetId+"  "+url;
     }
 
     /** 当前页签的地址（查不到时退回上次 open 的地址） */
     private String pageInfoUrl() {
+        String url = probePageUrl();
+        return url.isEmpty() ? currentUrl : url;
+    }
+
+    /** 问一下当前页签的地址；问不到是空串 */
+    private String probePageUrl() {
         try {
             JsonObject params = new JsonObject();
             params.addProperty("expression", "location.href");
             params.addProperty("returnByValue", true);
             String url = value(client.command(current.sessionId, "Runtime.evaluate", params).getAsJsonObject("result"), "value");
-            return url.isEmpty() ? currentUrl : url;
-        } catch (RuntimeException | IOException ignored) { return currentUrl; }
+            return url;
+        } catch (RuntimeException | IOException ignored) { return ""; }
     }
 
     public synchronized String closeTab(String targetId) throws IOException { return closeTab(targetId, null); }
@@ -1323,7 +1498,7 @@ public class BrowserSession {
     public synchronized String closeTab(String targetId, String latchTab) throws IOException {
         assertAutomaticAllowedOn(latchTab);
         ensureConnected();JsonObject p=new JsonObject();p.addProperty("targetId",targetId);browserCommand("Target.closeTarget",p);
-        Tab closed = tabs.remove(targetId);
+        Tab closed = tabs.remove(targetId); tabsById.remove(targetId);
         if (closed != null) tabBySession.remove(closed.sessionId);
         if (ownedTargetId.equals(targetId)) ownedTargetId = "";
         if (closed != null && closed == current) current = null;
@@ -1832,6 +2007,27 @@ public class BrowserSession {
         if (!resolved.has("object") || !resolved.getAsJsonObject("object").has("objectId"))
             throw new IOException("AX ref 无法解析到 DOM 节点；未执行");
         return resolved.getAsJsonObject("object").get("objectId").getAsString();
+    }
+
+    // ==================== 危险动作探测（内网浏览器方案 BR8，2026-12-15） ====================
+
+    /** 选择器路径点击之前：在选中的那个元素上跑 {@link BrowserPolicy} 的探测函数。只读、不点；选不中唯一元素时回 executed=false */
+    JsonObject dangerProbeSelector(String selector, String frame) throws IOException {
+        return BrowserReliability.object(inspect(BrowserReliability.script(frame, selector, false, policy.dangerBody())));
+    }
+
+    /** 引用路径点击之前：同上，在 ref 对应的节点上跑。ref 不对 / 快照没了回 null（交给后面的动作报它自己的错） */
+    JsonObject dangerProbeRef(String ref) throws IOException {
+        Tab tab = current;
+        AccessibilitySnapshot snapshot = tab == null ? null : tab.accessibilitySnapshot;
+        AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(ref);
+        if (target == null) return null;
+        String objectGroup = "minion-danger-" + UUID.randomUUID();
+        String frameSession = target.sessionFor(tab.sessionId);
+        try {
+            return callOn(objectGroup, frameSession, resolveAxObject(target, objectGroup, frameSession),
+                    BrowserPolicy.dangerFunction(), policy.textsJson(), policy.selectorsJson());
+        } finally { release(objectGroup, frameSession); release(objectGroup, tab.sessionId); }
     }
 
     /** 在节点上跑页面里的那段表单函数（BrowserForm.FN），按值返回 */

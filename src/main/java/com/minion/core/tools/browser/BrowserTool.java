@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.minion.core.tools.SchemaGenerator;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.plugin.BrowserManager;
 
 import java.io.IOException;
@@ -17,13 +18,20 @@ public class BrowserTool implements Tool {
 
     public BrowserTool(BrowserManager browser) { this(browser, null); }
 
-    public BrowserTool(BrowserManager browser, BrowserTabHandle handle) { this.browser = browser; this.handle = handle; }
+    public BrowserTool(BrowserManager browser, BrowserTabHandle handle) { this(browser, handle, null); }
+
+    /** 带上本会话的确认门：审计里记会话 id 用（内网浏览器方案 BR8） */
+    public BrowserTool(BrowserManager browser, BrowserTabHandle handle, ConfirmGate confirmGate) {
+        this.browser = browser; this.handle = handle; this.confirmGate = confirmGate;
+    }
+
+    private final ConfirmGate confirmGate;
 
     @Override
     public String name() { return "Browser"; }
 
     @Override
-    public String description() { return "浏览器导航:open(url) 打开页面 / back 后退 / refresh 刷新 / status 当前页面状态(首次调用自动启动 Chrome；始终作用在本会话绑定的页签上；页面停在 JS 弹窗上时导航不执行，返回 status=waiting_user 和弹窗内容，先用 BrowserAction dialog_accept / dialog_dismiss 处理)"; }
+    public String description() { return "浏览器导航:open(url) 打开页面 / back 后退 / refresh 刷新 / status 当前页面状态(首次调用自动启动 Chrome；始终作用在本会话绑定的页签上；页面停在 JS 弹窗上时导航不执行，返回 status=waiting_user 和弹窗内容，先用 BrowserAction dialog_accept / dialog_dismiss 处理；配了 browser.allowedOrigins / deniedOrigins 时去不了的地址直接拒绝，status 里说明原因)"; }
 
     @Override
     public JsonObject schema() {
@@ -37,7 +45,23 @@ public class BrowserTool implements Tool {
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         String action = args.get("action").getAsString();
+        ToolResult out = run(session, action, args);
+        // 审计（内网浏览器方案 BR8）：一次调用一行摘要；open 记要去的地址，其余记当前页面的
+        BrowserAudit.note(browser, confirmGate, "open".equals(action) ? stringArg(args, "url") : session.currentPageUrl(), name(), args, out.ok);
+        return out;
+    }
+
+    private static String stringArg(JsonObject args, String key) {
+        return args.has(key) && args.get(key).isJsonPrimitive() ? args.get(key).getAsString() : "";
+    }
+
+    private ToolResult run(final BrowserSession session, final String action, final JsonObject args) {
         final boolean navigation = "open".equals(action) || "back".equals(action) || "refresh".equals(action);
+        // 站点策略（内网浏览器方案 BR8）：去不了的地址在连接浏览器之前就拒绝
+        if ("open".equals(action) && args.has("url") && args.get("url").isJsonPrimitive()) {
+            try { session.checkSitePolicy(args.get("url").getAsString()); }
+            catch (IOException denied) { return ToolResult.error(denied.getMessage()); }
+        }
         try {
             return session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
                 @Override public ToolResult run() throws IOException {
