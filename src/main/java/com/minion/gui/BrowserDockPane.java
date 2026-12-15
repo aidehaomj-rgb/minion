@@ -1,0 +1,484 @@
+package com.minion.gui;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.minion.core.tools.Workspace;
+import com.minion.core.tools.browser.BrowserAudit;
+import com.minion.core.tools.browser.BrowserMirror;
+import com.minion.core.tools.browser.BrowserSession;
+import com.minion.core.tools.browser.BrowserTabHandle;
+import com.minion.core.tools.plugin.BrowserManager;
+import javafx.application.Platform;
+import javafx.collections.FXCollections;
+import javafx.geometry.Insets;
+import javafx.geometry.Pos;
+import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
+import javafx.scene.control.Label;
+import javafx.scene.control.TextArea;
+import javafx.scene.control.TextField;
+import javafx.scene.image.ImageView;
+import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.FlowPane;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.StackPane;
+import javafx.scene.layout.VBox;
+import javafx.scene.text.TextAlignment;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+
+/**
+ * 右侧工作区的「浏览器」页（内网浏览器方案 BR13 / P2-1）：当前会话绑定的那个页签的实时画面，加一排按钮，底部是最近的操作记录。
+ *
+ * <p>只在面板看得见的时候才连 Chrome（{@link #panelShown()} / {@link #panelHidden()}），看不见就断；面板自己不启动 Chrome。
+ * 按钮都走会话原来的方法——站点策略、这个页签原来的暂停 / 不确定照旧把关，面板不替用户绕过任何一道闸；这些方法要拿会话的锁，
+ * 所以一律在后台线程上调（界面上不能等一个正在跑的浏览器工具），结果经 {@code Platform.runLater} 回来。
+ * 「接管」/「继续」是用户亲手点的：接管 = 暂停模型的自动操作（整个浏览器范围，直到用户点继续），继续 = 用户确认（不要模型猜 token）。
+ *
+ * <p>线程：帧解码一条线程（不等任何锁，模型跑长动作时画面照样走）；面板发起的会话调用一条线程（按钮、页签清单、状态轮询，串行）。
+ * 跨线程只碰 volatile 字段和并发表；界面的读写一律在界面线程上。
+ */
+final class BrowserDockPane extends BorderPane implements AutoCloseable {
+
+    /** 怎么建镜像（测试替换）；maxFps = 每秒最多交几帧给界面（browser.screencast.fps） */
+    interface Mirrors { BrowserMirror create(BrowserMirror.Source source, BrowserMirror.Listener listener, int maxFps); }
+
+    /** 页签下拉里的一项 */
+    static final class TabItem {
+        final String targetId, title, url;
+        TabItem(String targetId, String title, String url) { this.targetId = targetId; this.title = title; this.url = url; }
+        @Override public String toString() { return (title.isEmpty() ? "(无标题)" : title) + " — " + url; }
+    }
+
+    /** 按钮的结果在状态行上至少停这么久（不被轮询到的「等待用户」顶掉：报错要来得及看） */
+    static final long FEEDBACK_MS = 8000;
+    /** 多久看一眼这个会话是不是在等人（登录 / 接管），顺带刷一遍操作记录 */
+    static final long POLL_SECONDS = 3;
+    /** 底部操作记录显示最后几条（审计里记的本来就是脱敏摘要） */
+    static final int LOG_LINES = 20;
+    static final String NO_LOG = "（还没有操作记录：模型用过浏览器工具之后，这里显示最近的动作摘要）";
+    static final String TAKING_OVER = "你正在接管：模型的浏览器动作已暂停，做完点「继续」";
+
+    private final Supplier<BrowserManager> managers;
+    private final Supplier<Workspace> workspaces;
+    private final Supplier<Integer> maxFps;
+    private final Mirrors mirrors;
+    /** 只做帧解码：不等任何锁 */
+    private final ExecutorService decoder;
+    /** 面板发起的会话调用（按钮、页签清单、状态轮询）：都要拿会话的锁，串行排在这一条上 */
+    private final ScheduledExecutorService calls;
+    private volatile ScheduledFuture<?> poller;
+    private final Label status = new Label("未连接");
+    private final Label placeholder = new Label();
+    private final ImageView view = new ImageView();
+    private final ComboBox<TabItem> tabs = new ComboBox<TabItem>();
+    private final TextField address = new TextField();
+    private final TextArea log = new TextArea();
+    private volatile String sessionId;
+    private volatile boolean shown, closed;
+    /** 下拉框的选中项是程序改的（跟着镜像走），不是用户挑的——界面上不要再当成「切页签」 */
+    private boolean programming;
+    private volatile BrowserMirror mirror;
+    /** 最新的一帧（只留最新一张：解码跟不上就丢旧的，不排队） */
+    private volatile byte[] pendingFrame;
+    private final AtomicBoolean decoding = new AtomicBoolean();
+    /** 状态行的三个来源：镜像的连接状态（镜像线程写）、轮询到的「等待用户」（后台线程写）、按钮的结果（只在界面线程上读写） */
+    private volatile String mirrorStatus = "未连接";
+    private volatile String waitingText;
+    private String feedback;
+    private long feedbackUntil;
+
+    BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps) {
+        this(managers, workspaces, maxFps, BrowserMirror::new);
+    }
+
+    BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps, Mirrors mirrors) {
+        this.managers = managers == null ? () -> null : managers;
+        this.workspaces = workspaces == null ? () -> null : workspaces;
+        this.maxFps = maxFps == null ? () -> 0 : maxFps;
+        this.mirrors = mirrors;
+        this.decoder = Executors.newSingleThreadExecutor(runnable -> daemon(runnable, "minion-browser-decode"));
+        this.calls = Executors.newSingleThreadScheduledExecutor(runnable -> daemon(runnable, "minion-browser-panel"));
+        getStyleClass().add("workspace-browser");
+        status.getStyleClass().add("artifact-meta");
+        status.setMaxWidth(Double.MAX_VALUE);
+        placeholder.setText("还没有画面。\n浏览器插件启用后，模型第一次用浏览器工具时 Chrome 会自动启动；\n也可以在 设置 → 插件与工具 → 浏览器操作 里点「启动浏览器」。");
+        placeholder.setWrapText(true);
+        placeholder.setTextAlignment(TextAlignment.CENTER);
+        view.setPreserveRatio(true);
+        view.setSmooth(true);
+        StackPane stage = new StackPane(placeholder, view);
+        stage.setPadding(new Insets(8));
+        view.fitWidthProperty().bind(stage.widthProperty().subtract(16));
+        view.fitHeightProperty().bind(stage.heightProperty().subtract(16));
+        setCenter(stage);
+
+        tabs.setPrefWidth(260);
+        tabs.setPromptText("页签");
+        tabs.setOnAction(e -> {
+            if (!shown || programming) return;
+            TabItem picked = tabs.getValue();
+            if (picked == null) return;
+            // 用户在下拉框里选了别的页签：把这个会话的句柄绑过去（工具和镜像都跟着句柄走），不动会话的「当前页签」
+            BrowserManager manager = this.managers.get();
+            BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
+            if (handle == null) { say("这个会话的工具还没有页签句柄，切不了页签；让模型用 BrowserAction switch_tab"); return; }
+            handle.bind(picked.targetId);
+            BrowserMirror current = mirror;
+            if (current != null) current.poke();
+        });
+        // 工具条分三行：连接状态 + 页签下拉；地址 + 打开；其余按钮（窄的时候自动换行）
+        HBox.setHgrow(status, Priority.ALWAYS);
+        Button listTabs = new Button("页签");
+        listTabs.setOnAction(e -> reloadTabs());
+        HBox head = new HBox(8, status, listTabs, tabs);
+        address.setPromptText("地址（在工作区里打开）");
+        HBox.setHgrow(address, Priority.ALWAYS);
+        Button open = new Button("打开");
+        open.setOnAction(e -> runInSession("打开", false, s -> s.open(address.getText())));
+        HBox where = new HBox(8, address, open);
+        Button back = new Button("后退");
+        back.setOnAction(e -> runInSession("后退", true, BrowserSession::back));
+        Button forward = new Button("前进");
+        forward.setOnAction(e -> runInSession("前进", true, BrowserSession::forward));
+        Button reload = new Button("刷新");
+        reload.setOnAction(e -> runInSession("刷新", true, BrowserSession::refresh));
+        Button takeOver = new Button("接管");
+        takeOver.setOnAction(e -> takeover(true));
+        Button resume = new Button("继续");
+        resume.setOnAction(e -> takeover(false));
+        Button shot = new Button("截图");
+        shot.setOnAction(e -> screenshot());
+        FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot);
+        VBox bar = new VBox(6, head, where, buttons);
+        bar.setPadding(new Insets(6));
+        setTop(bar);
+
+        // 底部：最近的操作记录（审计文件里最后几条；面板看得见时每 3 秒刷一遍）
+        log.setEditable(false);
+        log.setWrapText(false);
+        log.setPrefHeight(96);
+        log.setPromptText(NO_LOG);
+        log.setStyle("-fx-font-family: monospace; -fx-font-size: 11;");
+        setBottom(log);
+    }
+
+    private static Thread daemon(Runnable runnable, String name) {
+        Thread thread = new Thread(runnable, name);
+        thread.setDaemon(true);
+        return thread;
+    }
+
+    /** 当前会话换了（null = 没有活动会话）：镜像跟着换目标，状态和页签清单重读 */
+    void setSession(String sessionId) {
+        this.sessionId = sessionId == null || sessionId.trim().isEmpty() ? null : sessionId;
+        BrowserMirror current = mirror;
+        if (current != null) current.poke();
+        if (shown) { reloadTabs(); pollNow(); }
+        if (this.sessionId == null) say("没有活动会话");
+    }
+
+    /** 面板这一页被选中、而且右侧工作区是展开的：开始镜像、开始轮询 */
+    void panelShown() {
+        if (closed) return;
+        shown = true;
+        startMirror();
+        reloadTabs();
+        startPolling();
+    }
+
+    /** 面板看不见了（切到别的页 / 右侧工作区收起 / 窗口最小化）：断开，不占着 Chrome */
+    void panelHidden() {
+        shown = false;
+        BrowserMirror current = mirror;
+        if (current != null) current.stop();
+        view.setImage(null);
+        stopPolling();
+    }
+
+    boolean shown() { return shown; }
+
+    /** 面板此刻有没有一条镜像在跑（测试 / 诊断） */
+    boolean mirroring() {
+        BrowserMirror current = mirror;
+        return current != null && current.running();
+    }
+
+    @Override public void close() {
+        closed = true;
+        shown = false;
+        stopPolling();
+        BrowserMirror current = mirror;
+        if (current != null) current.close();
+        decoder.shutdownNow();
+        calls.shutdownNow();
+    }
+
+    // ==================== 镜像 ====================
+
+    private void startMirror() {
+        BrowserMirror current = mirror;
+        if (current != null && current.running()) { current.poke(); return; }
+        BrowserMirror fresh = mirrors.create(source(), listener(), maxFps.get());
+        mirror = fresh;
+        fresh.start();
+    }
+
+    private BrowserMirror.Source source() {
+        return new BrowserMirror.Source() {
+            @Override public String browserEndpoint() { BrowserManager m = managers.get(); return m == null ? null : m.browserEndpointIfRunning(); }
+            @Override public String targetId() { BrowserManager m = managers.get(); return m == null ? "" : m.mirrorTargetId(sessionId); }
+            @Override public boolean screencastEnabled() { BrowserManager m = managers.get(); return m == null || m.config().screencast; }
+        };
+    }
+
+    private BrowserMirror.Listener listener() {
+        return new BrowserMirror.Listener() {
+            @Override public void frame(byte[] jpeg, int offsetX, int offsetY, int viewportWidth, int viewportHeight) {
+                pendingFrame = jpeg;
+                if (decoding.compareAndSet(false, true)) decoder.execute(BrowserDockPane.this::decode);
+            }
+            @Override public void status(String text, boolean connected) {
+                // 连上时带上 Chrome 自己报的版本（「Chrome 109 · 已连接」）。版本号在这里（镜像线程上）取：不在界面线程上碰管理器
+                BrowserManager m = managers.get();
+                String version = m != null ? m.mirrorVersion() : null;
+                mirrorStatus = connected && version != null && !version.trim().isEmpty() ? "Chrome " + version.trim() + " · " + text : text;
+                Platform.runLater(BrowserDockPane.this::render);
+            }
+            @Override public void target(String targetId) { Platform.runLater(() -> selectTab(targetId)); }
+        };
+    }
+
+    /** 后台线程：把最新的一帧解成图片交给界面线程。解不开的那一帧丢掉，不影响后面的 */
+    private void decode() {
+        try {
+            byte[] bytes;
+            while ((bytes = pendingFrame) != null) {
+                pendingFrame = null;
+                try {
+                    final BufferedImage image = ImageIO.read(new ByteArrayInputStream(bytes));
+                    if (image != null) Platform.runLater(() -> { if (shown && !closed) view.setImage(javafx.embed.swing.SwingFXUtils.toFXImage(image, null)); });
+                } catch (IOException | RuntimeException brokenFrame) { /* 丢掉这一帧 */ }
+            }
+        } finally {
+            decoding.set(false);
+            if (pendingFrame != null && decoding.compareAndSet(false, true)) decoder.execute(this::decode);
+        }
+    }
+
+    // ==================== 状态行 ====================
+
+    /** 状态行该显示哪一句：按钮的结果（8 秒内）→ 轮询到的「等待用户」→ 镜像的连接状态。只在界面线程上调 */
+    private void render() {
+        if (closed) return;
+        long now = System.currentTimeMillis();
+        status.setText(feedback != null && now < feedbackUntil ? feedback : waitingText != null ? waitingText : mirrorStatus);
+    }
+
+    private void say(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        final String line = firstLine(text);
+        Platform.runLater(() -> { feedback = line; feedbackUntil = System.currentTimeMillis() + FEEDBACK_MS; render(); });
+    }
+
+    // ==================== 轮询（会话是不是在等人；顺带刷操作记录） ====================
+
+    private void startPolling() {
+        if (poller != null) return;
+        poller = calls.scheduleWithFixedDelay(this::poll, 0, POLL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private void stopPolling() {
+        ScheduledFuture<?> running = poller;
+        poller = null;
+        if (running != null) running.cancel(false);
+    }
+
+    /** 只停轮询、镜像和它的监听都留着：测试用它证明状态行的刷新来自镜像的报告，而不是 3 秒一轮的轮询顺手刷的 */
+    void pausePolling() { stopPolling(); }
+
+    private void pollNow() { if (shown && !closed) calls.execute(this::poll); }
+
+    /** 后台线程：拿会话的锁读一下内存里的闩锁状态和审计文件；会话忙 / 没配置时这一轮什么都不改 */
+    private void poll() {
+        final String waiting;
+        final List<String> tail;
+        try {
+            BrowserManager manager = managers.get();
+            if (manager == null) return;
+            JsonObject state = manager.latchState(sessionId);
+            waiting = state != null && "waiting_user".equals(text(state, "status"))
+                    ? (state.has("userTakeover") ? TAKING_OVER : "等待用户：" + firstLine(text(state, "reason"))) : null;
+            BrowserAudit audit = manager.boundAudit();
+            tail = audit == null ? null : audit.tail(LOG_LINES);
+        } catch (IOException | RuntimeException busy) { return; }
+        Platform.runLater(() -> {
+            if (!shown || closed) return;
+            waitingText = waiting;
+            render();
+            if (tail != null) log.setText(tail.isEmpty() ? NO_LOG : joinLog(tail));
+        });
+    }
+
+    /** 审计里的一条（JSON 行）压成一行：时间  工具  动作  结果  参数（参数本来就是脱敏摘要） */
+    static String logLine(String line) {
+        try {
+            JsonObject o = JsonParser.parseString(line).getAsJsonObject();
+            String time = text(o, "time");
+            if (time.length() >= 19) time = time.substring(11, 19);
+            StringBuilder out = new StringBuilder(time).append("  ").append(text(o, "tool")).append(' ').append(text(o, "action"));
+            if (o.has("ok") && !o.get("ok").getAsBoolean()) out.append("  失败");
+            JsonObject args = o.has("args") && o.get("args").isJsonObject() ? o.getAsJsonObject("args") : new JsonObject();
+            for (Map.Entry<String, JsonElement> arg : args.entrySet()) {
+                JsonElement value = arg.getValue();
+                String shown = value != null && value.isJsonPrimitive() ? value.getAsString() : String.valueOf(value);   // 字符串不带引号
+                out.append("  ").append(arg.getKey()).append('=').append(cut(shown, 60));
+            }
+            return cut(out.toString(), 240);
+        } catch (RuntimeException notJson) { return cut(line, 240); }
+    }
+
+    private static String joinLog(List<String> lines) {
+        StringBuilder out = new StringBuilder();
+        for (String line : lines) { if (out.length() > 0) out.append('\n'); out.append(logLine(line)); }
+        return out.toString();
+    }
+
+    // ==================== 按钮（都在后台线程上调会话） ====================
+
+    /** 在这个会话绑定的页签上做一件事；没有登记句柄的会话就用会话当前的页签 */
+    private interface SessionCall { String run(BrowserSession session) throws IOException; }
+
+    /** 用户亲手点的按钮：{@code needsOpenPage} = 后退 / 前进 / 刷新 / 截图 要先有打开着的页面（没有就说一声，不去启动 Chrome） */
+    private void runInSession(final String what, final boolean needsOpenPage, final SessionCall action) {
+        calls.execute(() -> {
+            try {
+                BrowserManager manager = managers.get();
+                BrowserSession session = manager == null ? null : manager.session();
+                if (session == null) { say(what + "：浏览器插件没有配置"); return; }
+                if (needsOpenPage && session.currentTabId().isEmpty()) { say(what + "：还没有打开任何页面（先在地址栏里打开一个）"); return; }
+                BrowserTabHandle handle = sessionId == null ? null : manager.tabHandle(sessionId);
+                String out = session.asUser(() -> handle == null ? action.run(session)
+                        : session.withHandle(handle, () -> action.run(session)));
+                say(what + "：" + firstLine(out));
+            } catch (IOException | RuntimeException problem) { say(what + "没有做成：" + problem.getMessage()); }
+        });
+    }
+
+    private void takeover(final boolean takeOverNow) {
+        calls.execute(() -> {
+            try {
+                BrowserManager manager = managers.get();
+                if (manager == null) { say("浏览器插件没有配置"); return; }
+                if (takeOverNow) {
+                    manager.pauseForUserTakeover(sessionId);
+                    say(TAKING_OVER);
+                } else {
+                    manager.resumeFromUserTakeover(sessionId);
+                    say("已继续：模型可以接着操作浏览器");
+                }
+            } catch (IOException | RuntimeException problem) {
+                say((takeOverNow ? "接管" : "继续") + "没有做成：" + problem.getMessage());
+            }
+        });
+    }
+
+    /** 截图存到工作区的 browser-downloads 下（和模型截图落的是同一类位置） */
+    private void screenshot() {
+        calls.execute(() -> {
+            try {
+                BrowserManager manager = managers.get();
+                BrowserSession session = manager == null ? null : manager.session();
+                if (session == null) { say("截图：浏览器插件没有配置"); return; }
+                if (session.currentTabId().isEmpty()) { say("截图：还没有打开任何页面"); return; }
+                Workspace workspace = workspaces.get();
+                if (workspace == null) { say("截图：没有活动会话的工作区，不知道存到哪"); return; }
+                Path dir = Paths.get(workspace.workDir()).resolve("browser-downloads").toAbsolutePath().normalize();
+                Files.createDirectories(dir);
+                Path file = dir.resolve("面板截图-" + new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date()) + ".png");
+                BrowserTabHandle handle = sessionId == null ? null : manager.tabHandle(sessionId);
+                String out = session.asUser(() -> handle == null ? session.screenshot(file.toString(), false)
+                        : session.withHandle(handle, () -> session.screenshot(file.toString(), false)));
+                say("截图：" + firstLine(out));
+            } catch (IOException | RuntimeException problem) { say("截图没有做成：" + problem.getMessage()); }
+        });
+    }
+
+    // ==================== 页签下拉 ====================
+
+    private void reloadTabs() {
+        final String session = sessionId;
+        calls.execute(() -> {
+            List<TabItem> listed = new ArrayList<TabItem>();
+            String problem = null;
+            try {
+                BrowserManager manager = managers.get();
+                BrowserSession s = manager == null ? null : manager.session();
+                if (s != null) for (String[] row : s.tabSummaries()) listed.add(new TabItem(row[0], row[1], row[2]));
+            } catch (IOException | RuntimeException listing) { problem = listing.getMessage(); }
+            final List<TabItem> items = listed;
+            final String why = problem;
+            Platform.runLater(() -> {
+                if (!shown || closed) return;
+                tabs.setItems(FXCollections.observableArrayList(items));
+                if (!items.isEmpty()) selectTab(items.get(0).targetId);
+                if (why != null) say("页签清单取不到：" + why);
+            });
+        });
+    }
+
+    /** 下拉框里选中镜像正看着的那个页签；镜像没在看就选列表第一个。只在界面线程上调 */
+    private void selectTab(String targetId) {
+        if (!shown || closed) return;
+        TabItem pick = null;
+        for (TabItem item : tabs.getItems()) {
+            if (pick == null) pick = item;
+            if (item.targetId.equals(targetId)) { pick = item; break; }
+        }
+        programming = true;
+        try { tabs.setValue(pick); }
+        finally { programming = false; }
+    }
+
+    // ==================== 小工具 ====================
+
+    private static String firstLine(String text) {
+        if (text == null) return "";
+        String trimmed = text.trim();
+        int cut = trimmed.indexOf('\n');
+        String line = cut < 0 ? trimmed : trimmed.substring(0, cut);
+        return cut(line, 160);
+    }
+
+    private static String cut(String text, int max) { return text.length() <= max ? text : text.substring(0, max) + "…"; }
+
+    private static String text(JsonObject o, String key) {
+        return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : "";
+    }
+
+    /** 测试看得到的状态行、画面、页签下拉和操作记录 */
+    Label statusLabel() { return status; }
+    ImageView view() { return view; }
+    ComboBox<TabItem> tabBox() { return tabs; }
+    TextArea logBox() { return log; }
+}

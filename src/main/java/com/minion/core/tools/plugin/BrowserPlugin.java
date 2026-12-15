@@ -91,6 +91,9 @@ public class BrowserPlugin implements ToolPlugin {
         // 一个 minion 会话的 5 个浏览器工具共用一个页签绑定：多个 Agent 并行时各用各的页签
         BrowserTabHandle handle = new BrowserTabHandle();
         com.minion.core.tools.confirm.ConfirmGate gate = ctx == null ? null : ctx.confirmGate;
+        // 按会话 id 记下这份句柄（内网浏览器方案 BR13）：右侧「浏览器」面板据此知道「当前会话绑的是哪个页签」；
+        // 每次建工具注册表都换一个新的句柄，所以后建的覆盖先建的（会话重装工具之后面板跟新的走）
+        if (manager != null) manager.bindTabHandle(ctx == null ? null : ctx.sessionId, handle);
         // 审计（内网浏览器方案 BR8）：<程序目录>/.minion/browser/audit.jsonl。记不记由 browser.auditEnabled 在每次记的时候现看，这里只挂上
         if (manager != null)
             manager.bindAudit(new com.minion.core.tools.browser.BrowserAudit(

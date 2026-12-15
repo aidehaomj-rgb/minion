@@ -26,6 +26,15 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
     private volatile long generation;
     private volatile boolean closed;
     private final java.util.concurrent.atomic.AtomicBoolean refreshing=new java.util.concurrent.atomic.AtomicBoolean();
+    /** 「打开浏览器」按钮和它的回调（内网浏览器方案 BR13）：回调由 WorkspaceDock 装上 */
+    private final Button openBrowserButton;
+    private volatile Runnable openBrowser;
+
+    /** 接上「打开浏览器」：点了切到右侧的「浏览器」页 */
+    void setOpenBrowser(Runnable action){
+        this.openBrowser=action;
+        openBrowserButton.setDisable(action==null);
+    }
 
     WorkspaceRuntimePane(Stage stage,SessionManager manager){
         this.stage=stage;this.manager=manager;
@@ -41,7 +50,11 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
         dashboard.setOnAction(e->{if(handle!=null)new TaskDashboard(stage,manager,handle).show();});
         status.getStyleClass().add("artifact-meta");
         Region spacer=new Region();HBox.setHgrow(spacer,Priority.ALWAYS);
-        HBox tools=new HBox(8,new Label("运行与子 Agent"),status,spacer,refresh,stop,copy,dashboard);
+        // 内网浏览器方案 BR13：切到右侧的「浏览器」页看实时画面。接线的回调由 WorkspaceDock 稍后装上，没装上时按钮是灰的
+        openBrowserButton=new Button("打开浏览器");
+        openBrowserButton.setDisable(true);
+        openBrowserButton.setOnAction(e->{if(openBrowser!=null)openBrowser.run();});
+        HBox tools=new HBox(8,new Label("运行与子 Agent"),status,spacer,refresh,stop,copy,dashboard,openBrowserButton);
         tools.setAlignment(Pos.CENTER_LEFT);setTop(tools);
         agents.getSelectionModel().selectedItemProperty().addListener((o,a,b)->show(b));
         agents.setCellFactory(v->new ListCell<Row>(){

@@ -265,7 +265,8 @@ final class ToolAssembler {
         // 可插拔工具：无条件注册并打插件标签，可见性交给 gate 在 schemas()/get() 时判定
         // （拉模式——改开关无需遍历会话，AgentLoop 下一轮 registry.schemas() 自动生效）
         if (manager.plugins != null) {
-            ToolContext tc = new ToolContext(workspace, skillsDir, tmpDir, gate, manager.config);
+            // 带上会话 id：浏览器插件按它登记这个会话绑的页签，右侧「浏览器」面板据此画面（内网浏览器方案 BR13）
+            ToolContext tc = new ToolContext(workspace, skillsDir, tmpDir, gate, manager.config, sessionId);
             for (ToolPlugin p : manager.plugins.plugins()) {
                 for (Tool t : p.createTools(tc)) registry.register(p.id(), t);
             }

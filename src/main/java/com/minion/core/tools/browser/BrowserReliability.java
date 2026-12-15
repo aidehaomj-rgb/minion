@@ -43,6 +43,8 @@ final class BrowserReliability {
     }
 
     JsonObject resume(JsonObject args) throws IOException {
+        // 用户正在面板上接管（内网浏览器方案 BR13）：只能由用户点「继续」解除，模型拿不到这个口子
+        if (session.userTakeover()) throw new IOException(TAKEOVER_REASON + "；只能由用户在右侧面板上点「继续」，不要用 resume");
         if (!args.has("userConfirmed") || !args.get("userConfirmed").getAsBoolean()
                 || token.isEmpty() || !token.equals(text(args, "resumeToken")))
             throw new IOException("需要用户确认及当前 resumeToken，禁止模型自行推断已登录");
@@ -60,6 +62,45 @@ final class BrowserReliability {
         receipt.add("page", scene); addReceipt(receipt);
         pauseReason = ""; uncertain = ""; token = ""; loginAnchor = "";
         JsonObject out = state(); out.add("page", scene); return out;
+    }
+
+    // ==================== 用户在面板上接管 / 继续（内网浏览器方案 BR13） ====================
+
+    /**
+     * 「用户接管」的原因。标记本身按整个浏览器记在 {@link BrowserSession}（{@code userTakeover}）：暂停 / 不确定是按页签记的，
+     * 用户接管却是整个浏览器的事——用户在动手期间，模型的动作落到哪个页签上都要停。这里只放模型那句原因和「继续」时对这个页签的核对。
+     */
+    static final String TAKEOVER_REASON = "用户正在接管浏览器（右侧面板上点了「接管」）；用户点「继续」之前不要操作页面";
+
+    /**
+     * 用户点了「继续」、对这个页签的核对（用户亲自点的就算用户确认，不让模型猜 token）：先看当前页稳不稳——还在跳转、停在登录页、
+     * 页面上还有登录 / 验证码控件时拒绝，说清原因；稳就记一条回执（模型下次 status / 动作结果里看得到「用户已接管完成」），返回当前页的探测。
+     * 这个页签原来的登录暂停 / 「不确定动作」的闩锁不动：照旧要模型按各自的规矩 resume，不会自动重放。「用户接管」标记由调用方清。
+     */
+    JsonObject userTakeoverFinished() throws IOException {
+        JsonObject scene = stableScene();
+        String onLoginPage = BrowserLogin.loginPageReason(text(scene, "url"));
+        if (onLoginPage != null) throw new IOException("还在登录页上（" + onLoginPage + "）：登录完成后再点「继续」");
+        if (bool(scene, "authRequired")) throw new IOException("页面上还有可见的登录 / 验证码控件：处理完再点「继续」");
+        JsonObject receipt = new JsonObject(); receipt.addProperty("kind", "user_takeover");
+        receipt.addProperty("note", "用户已在面板上接管并点了「继续」"); receipt.add("page", scene);
+        addReceipt(receipt);
+        return scene;
+    }
+
+    /** 当前页的一次探测；正在跳转时（文档换了之类）有上限地再探，到上限还探不到就报「页面正在跳转」 */
+    private JsonObject stableScene() throws IOException {
+        JsonObject last = null; String failure = "";
+        long end = System.nanoTime() + 3_000_000_000L;
+        do {
+            try { return probe("", "", false); }
+            catch (IOException navigating) {
+                if (!BrowserWait.navigating(navigating.getMessage())) throw navigating;
+                last = null; failure = navigating.getMessage();
+            }
+            ArtifactVerifier.pause(100);
+        } while (System.nanoTime() < end);
+        throw new IOException("页面正在跳转，还没稳下来：" + failure);
     }
 
     JsonObject probe(String selector, String frame, boolean interactive) throws IOException {

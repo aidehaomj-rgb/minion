@@ -182,7 +182,8 @@ public class TraceReplayPaneTest {
         String dock = new String(Files.readAllBytes(
                 java.nio.file.Paths.get("src/main/java/com/minion/gui/WorkspaceDock.java")), StandardCharsets.UTF_8);
         assertTrue("要有「诊断」页签", dock.contains("new Tab(\"诊断\",trace)"));
-        assertTrue("页签顺序：预览 / 文件 / 变更 / 运行 / 诊断", dock.contains("addAll(previewTab,filesTab,changesTab,runtimeTab,traceTab)"));
+        assertTrue("页签顺序：预览 / 文件 / 变更 / 运行 / 诊断 / 浏览器（内网浏览器方案 BR13 加的第六页，接线见 BrowserDockPaneFxTest）",
+                dock.contains("addAll(previewTab,filesTab,changesTab,runtimeTab,traceTab,browserTab)"));
         assertTrue("切到这一页时按当前会话重读", dock.contains("if(b==traceTab)trace.setSession(owner)"));
         assertTrue("换会话要跟着换", dock.contains("runtime.setSession(handle);trace.setSession(handle)"));
         assertTrue("清空要跟着清", dock.contains("trace.setSession(null)"));

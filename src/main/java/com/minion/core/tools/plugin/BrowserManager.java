@@ -55,6 +55,101 @@ public class BrowserManager {
     /** 绑着的那个审计，不管开关（BrowserDebug audit 看最近记录用：关掉开关之后之前的记录还看得到） */
     public BrowserAudit boundAudit() { return audit; }
 
+    // ==================== 右侧「浏览器」面板要用的几个入口（内网浏览器方案 BR13） ====================
+
+    /** 各 minion 会话绑定的页签句柄：BrowserPlugin 建工具时按会话 id 登记（每次建工具注册表都会换一个新的） */
+    private final java.util.concurrent.ConcurrentMap<String, com.minion.core.tools.browser.BrowserTabHandle> tabHandles =
+            new java.util.concurrent.ConcurrentHashMap<String, com.minion.core.tools.browser.BrowserTabHandle>();
+
+    /** 登记某个会话这一份工具用的页签句柄；会话 id 空白或不带句柄就什么都不做 */
+    public void bindTabHandle(String sessionId, com.minion.core.tools.browser.BrowserTabHandle handle) {
+        if (sessionId == null || sessionId.trim().isEmpty() || handle == null) return;
+        tabHandles.put(sessionId, handle);
+    }
+
+    /** 某个会话登记的页签句柄；没登记过是 null */
+    public com.minion.core.tools.browser.BrowserTabHandle tabHandle(String sessionId) {
+        return sessionId == null ? null : tabHandles.get(sessionId);
+    }
+
+    /**
+     * 镜像面板要附着的目标页签：这个会话绑过页签就用它；没绑过用会话当前的默认页签；没配置 / 一次都没连过时是空串。
+     * 会拿一下会话的锁去问默认页签——只能在后台线程上调（界面上不能等一个正在跑的浏览器工具）。
+     */
+    public String mirrorTargetId(String sessionId) {
+        BrowserSession s = session();
+        if (s == null) return "";
+        com.minion.core.tools.browser.BrowserTabHandle handle = tabHandle(sessionId);
+        if (handle != null && handle.bound()) return handle.targetId();
+        return s.currentTabId();
+    }
+
+    /** 镜像面板上一次查端点时 Chrome 报的版本（只读一个 volatile 字段，哪个线程上调都不卡）；没查到过是 null */
+    private volatile String mirrorVersion;
+
+    public String mirrorVersion() { return mirrorVersion; }
+
+    /**
+     * Chrome 正在调试端口上监听时返回浏览器级调试端点；没在监听、或者浏览器插件没配置时返回 null。
+     * 只查询，绝不启动 Chrome——打开面板不能把浏览器拉起来。不拿管理器的锁：里面有一次最多 2 秒的 HTTP 查询，
+     * 不能让界面线程上只读一个字段的 reportedVersion() 跟着等。
+     */
+    public String browserEndpointIfRunning() {
+        if (fixed) return null;
+        String path = config.path == null ? "" : config.path.trim();
+        if (path.isEmpty() && !config.attach) return null;
+        ChromeLauncher probe = probeLauncher();
+        String endpoint = probe.browserEndpointIfRunning();
+        mirrorVersion = probe.reportedVersion();
+        return endpoint;
+    }
+
+    /** 查端点用的那个一次性的启动器（只查询、不启动）。单独一个方法是为了测试能换成「会记下有没有去起进程」的替身 */
+    protected ChromeLauncher probeLauncher() {
+        String path = config.path == null ? "" : config.path.trim();
+        return new ChromeLauncher(path, config.port, Paths.get(config.userDataDir),
+                config.headless, config.timeoutMs, config.attach);
+    }
+
+    /**
+     * 用户在面板上点了「接管」/「继续」，按某个 minion 会话来：它绑过页签就在那个页签上做（回执记在那个页签上，模型在自己的 status 里看得到），
+     * 没登记句柄、或者句柄还没绑页签的用浏览器会话当前的页签。都不会去连接 / 启动 Chrome（没打开过页面时报错说明）。
+     * 都拿会话的锁：只能在后台线程上调。
+     */
+    public com.google.gson.JsonObject pauseForUserTakeover(String sessionId) throws java.io.IOException {
+        BrowserSession s = session();
+        if (s == null) throw new java.io.IOException("浏览器插件没有配置，没有可以接管的浏览器会话");
+        return onSessionTab(sessionId, s, new BrowserSession.TabCall<com.google.gson.JsonObject>() {
+            @Override public com.google.gson.JsonObject run() throws java.io.IOException { return s.pauseForUserTakeover(); }
+        });
+    }
+
+    public com.google.gson.JsonObject resumeFromUserTakeover(String sessionId) throws java.io.IOException {
+        BrowserSession s = session();
+        if (s == null) throw new java.io.IOException("浏览器插件没有配置，没有可以继续的浏览器会话");
+        return onSessionTab(sessionId, s, new BrowserSession.TabCall<com.google.gson.JsonObject>() {
+            @Override public com.google.gson.JsonObject run() throws java.io.IOException { return s.resumeFromUserTakeover(); }
+        });
+    }
+
+    /** 这个会话那边的闩锁状态（页签自己的暂停 / 不确定 + 整个浏览器的「用户接管」；只读内存，不探页面）——面板的状态行用。同样只能在后台线程上调 */
+    public com.google.gson.JsonObject latchState(String sessionId) throws java.io.IOException {
+        BrowserSession s = session();
+        if (s == null) throw new java.io.IOException("浏览器插件没有配置");
+        return onSessionTab(sessionId, s, new BrowserSession.TabCall<com.google.gson.JsonObject>() {
+            @Override public com.google.gson.JsonObject run() { return s.latchState(); }
+        });
+    }
+
+    /** 在这个会话绑定的页签上调（绑过页签才切过去：没绑过的句柄走 withHandle 会去连浏览器，面板不能因此把 Chrome 拉起来） */
+    private com.google.gson.JsonObject onSessionTab(String sessionId, BrowserSession s, BrowserSession.TabCall<com.google.gson.JsonObject> call) throws java.io.IOException {
+        com.google.gson.JsonObject out;
+        com.minion.core.tools.browser.BrowserTabHandle handle = sessionId == null ? null : tabHandles.get(sessionId);
+        if (handle != null && handle.bound()) out = s.withHandle(handle, call);
+        else out = call.run();
+        return out;
+    }
+
     /** Chrome 在 /json/version 里自己报的版本（如 109.0.5414.120）；这次运行还没有连过 Chrome、或这里是固定注入时为 null。
      *  只读内存里的一个字段，界面线程上调也不卡（探测—— {@code ChromeLauncher.detect()}——要问注册表，别在界面线程上调） */
     public synchronized String reportedVersion() { return launcher == null ? null : launcher.reportedVersion(); }

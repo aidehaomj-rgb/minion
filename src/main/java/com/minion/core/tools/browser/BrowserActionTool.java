@@ -98,7 +98,7 @@ public class BrowserActionTool implements Tool {
                     BrowserReliability r=s.reliability();
                     if("status".equals(action)){
                         s.forgetSettledInterrupted();   // 弹窗被用户自己关了：被打断的动作转成带 resumeToken 的暂停，这里才看得到
-                        JsonObject state=r.state();
+                        JsonObject state=s.latchState();   // 这个页签自己的暂停 / 不确定，加上整个浏览器的「用户接管」（内网浏览器方案 BR13）
                         state.addProperty("tab",s.currentTabId());   // 现在落在哪个页签上（新窗口跟过去之后靠它确认）
                         // 站点并发锁（内网浏览器方案 BR10）：开没开、等多久、这个页签的站点上有没有别的会话正在操作（取不到页签地址时只报开没开）
                         JsonObject siteLock;

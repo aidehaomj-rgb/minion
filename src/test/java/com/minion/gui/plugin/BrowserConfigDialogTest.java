@@ -138,7 +138,8 @@ public class BrowserConfigDialogTest {
         fresh.dialogPolicy = " ask ";
         assertTrue("ask 就是默认", BrowserConfigDialog.advancedIsDefault(fresh));
         String[][] changed = {{"dialogPolicy", "accept"}, {"allowedOrigins", "http://oa.corp"}, {"deniedOrigins", "http://bad.corp"},
-                {"dangerousPatterns", "删除"}, {"auditEnabled", "false"}, {"siteLockTimeoutMs", "30000"}, {"downloadDir", "downloads/oa"}};
+                {"dangerousPatterns", "删除"}, {"auditEnabled", "false"}, {"siteLockTimeoutMs", "30000"}, {"downloadDir", "downloads/oa"},
+                {"screencast", "false"}};
         for (String[] field : changed) {
             BrowserConfig c = new BrowserConfig();
             if (field[0].equals("dialogPolicy")) c.dialogPolicy = field[1];
@@ -147,6 +148,7 @@ public class BrowserConfigDialogTest {
             else if (field[0].equals("dangerousPatterns")) c.dangerousPatterns = field[1];
             else if (field[0].equals("auditEnabled")) c.auditEnabled = false;
             else if (field[0].equals("siteLockTimeoutMs")) c.siteLockTimeoutMs = 30000;
+            else if (field[0].equals("screencast")) c.screencast = false;   // 内网浏览器方案 BR13：实时画面出厂开着，关掉算改过
             else c.downloadDir = field[1];
             assertFalse(field[0] + " 不是默认值：要默认展开", BrowserConfigDialog.advancedIsDefault(c));
         }

@@ -118,6 +118,9 @@ public class BrowserConfigDialog {
         // 下载目录（tools.json 的 browser.downloadDir；内网浏览器方案 BR11）：下载动作不带 path 时用的目录，只能在工作区内
         final TextField downloadDir = new TextField(cfg.downloadDir == null ? "" : cfg.downloadDir);
         downloadDir.setPromptText("留空 = 工作区下的 browser-downloads；可填工作区里的目录，如 downloads/oa");
+        // 实时画面（tools.json 的 browser.screencast；内网浏览器方案 BR13）：右侧「浏览器」面板开着时推不推画面
+        final CheckBox screencast = new CheckBox("右侧「浏览器」面板显示实时画面（关掉只看状态，省 CPU）");
+        screencast.setSelected(cfg.screencast);
         // 弹窗顶上那行「端口上有没有 Chrome 在监听」（内网浏览器方案 BR11）：开窗时探一次，不卡界面
         final Label listening = new Label("正在看端口 " + cfg.port + " 上有没有 Chrome…");
         listening.setWrapText(true);
@@ -172,8 +175,9 @@ public class BrowserConfigDialog {
                 PluginUi.row("危险动作:", dangerousPatterns),
                 PluginUi.row("审计:", auditEnabled),
                 PluginUi.row("站点并发锁(ms):", siteLock),
-                PluginUi.row("下载目录:", downloadDir));
-        final CheckBox advancedToggle = new CheckBox("高级配置（页面弹窗、站点清单、危险动作、审计、站点并发锁、下载目录）");
+                PluginUi.row("下载目录:", downloadDir),
+                PluginUi.row("实时画面:", screencast));
+        final CheckBox advancedToggle = new CheckBox("高级配置（页面弹窗、站点清单、危险动作、审计、站点并发锁、下载目录、实时画面）");
         advancedToggle.setSelected(!advancedIsDefault(cfg));
         advanced.setVisible(advancedToggle.isSelected());
         advanced.setManaged(advancedToggle.isSelected());
@@ -224,6 +228,7 @@ public class BrowserConfigDialog {
             cfg.auditEnabled = auditEnabled.isSelected();
             cfg.siteLockTimeoutMs = Integer.parseInt(siteLock.getText().trim());
             cfg.downloadDir = downloadDir.getText().trim();
+            cfg.screencast = screencast.isSelected();
             plugins.save();
             plugin.onConfigChanged();   // 关旧 Chrome + 按新配置懒建
         });
@@ -239,13 +244,13 @@ public class BrowserConfigDialog {
         d.showAndWait();
     }
 
-    /** 高级配置里是不是全都还是默认值（内网浏览器方案 BR11）：是的话弹窗打开时那一块收着 */
+    /** 高级配置里是不是全都还是默认值（内网浏览器方案 BR11）：是的话弹窗打开时那一块收着。实时画面（BR13）出厂是开着的，也算默认值 */
     static boolean advancedIsDefault(BrowserConfig cfg) {
         if (cfg == null) return true;
         String policy = cfg.dialogPolicy == null ? "" : cfg.dialogPolicy.trim();
         return (policy.isEmpty() || "ask".equals(policy))
                 && empty(cfg.allowedOrigins) && empty(cfg.deniedOrigins) && empty(cfg.dangerousPatterns)
-                && cfg.auditEnabled && cfg.siteLockTimeoutMs == 0 && empty(cfg.downloadDir);
+                && cfg.auditEnabled && cfg.siteLockTimeoutMs == 0 && empty(cfg.downloadDir) && cfg.screencast;
     }
 
     private static boolean empty(String s) { return s == null || s.trim().isEmpty(); }

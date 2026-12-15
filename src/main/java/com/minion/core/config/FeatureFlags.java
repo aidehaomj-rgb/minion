@@ -157,6 +157,9 @@ public final class FeatureFlags {
             // 方案 §5.2 里唯一一个默认打开的新键：只在浏览器插件（默认关）启用之后才起作用——主 Agent 被提示把网页上的多步操作派给 browser 子 Agent。
             // 实施记录第十节第 34 条单列等用户确认；写 false 后只剩显式 /browser 和直接调浏览器工具
             {"browser.subagent.auto", "true", "内网浏览器方案-BR12", "新会话", false},
+            // ===== 2026-12-15 内网浏览器方案 BR13：右侧「浏览器」面板的实时画面 =====
+            // 帧率上限（数值，不是开关）：面板开着时每秒最多交 2 帧给界面；到得更密的帧只回执不显示，省 CPU（Win7 老机器）
+            {"browser.screencast.fps", "2", "内网浏览器方案-BR13", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

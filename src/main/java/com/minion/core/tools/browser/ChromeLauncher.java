@@ -100,6 +100,17 @@ public class ChromeLauncher {
     }
 
     /**
+     * 端口上已经有 Chrome 在监听时返回浏览器级调试端点；没有返回 null。只查询，绝不启动 Chrome
+     * （内网浏览器方案 BR13：镜像面板靠它知道「Chrome 起来了没有」，不能因为打开面板就把浏览器拉起来）。
+     */
+    public String browserEndpointIfRunning() {
+        String json = fetchJson("json/version");
+        if (json == null) return null;
+        noteReportedVersion(json);   // 面板的状态行要显示「Chrome 109 · 已连接」：查到端口上有 Chrome 就顺手记下它报的版本
+        return browserEndpoint(json);
+    }
+
+    /**
      * 浏览器级调试端点 ws://.../devtools/browser/<id>:一条连接上用 Target.attachToTarget 扁平化附着多个页签。
      * 端口上已有实例(用户手工起的或 minion 早先起的)直接复用;附着模式下没有就报错;否则启动后轮询。
      */

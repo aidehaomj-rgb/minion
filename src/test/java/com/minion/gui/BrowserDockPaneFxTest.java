@@ -1,0 +1,519 @@
+package com.minion.gui;
+
+import com.google.gson.JsonObject;
+import com.minion.core.tools.Workspace;
+import com.minion.core.tools.browser.BrowserAudit;
+import com.minion.core.tools.browser.BrowserMirror;
+import com.minion.core.tools.browser.BrowserSession;
+import com.minion.core.tools.browser.BrowserTabHandle;
+import com.minion.core.tools.browser.CdpClient;
+import com.minion.core.tools.browser.ChromeLauncher;
+import com.minion.core.tools.plugin.BrowserConfig;
+import com.minion.core.tools.plugin.BrowserManager;
+import javafx.application.Platform;
+import javafx.embed.swing.JFXPanel;
+import javafx.event.ActionEvent;
+import javafx.scene.Node;
+import javafx.scene.Parent;
+import javafx.scene.control.Button;
+import javafx.scene.control.TextField;
+import javafx.scene.image.Image;
+import org.junit.After;
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+import static org.junit.Assert.*;
+
+/**
+ * 右侧工作区「浏览器」页（内网浏览器方案 BR13）的界面接线：JFXPanel 里搭起来，不开真窗口、不连 Chrome
+ * （管理器是记录型的，镜像工厂把 Source / Listener 交给测试）。盯着的是：面板看不见就不建镜像、看得见才建、看不见就断；
+ * 镜像问「看哪个页签」时按当前会话回答、换会话跟着换；镜像交来的帧进到画面里、状态进到状态行（连上时带 Chrome 版本）；
+ * 会话在等人（登录 / 接管）时状态行说出来，按钮的结果不会被轮询顶掉；「接管」「继续」走管理器而且在后台线程上调；
+ * 打开 / 后退 / 前进 / 刷新 / 截图是用户亲手点的（经 asUser），没有打开着的页面时只说一声；底部显示审计里最后几条操作记录；
+ * 页签下拉里用户挑一个就把这个会话的句柄绑过去，程序自己改选中项不算。
+ */
+public class BrowserDockPaneFxTest {
+    @Rule public TemporaryFolder tmp = new TemporaryFolder();
+
+    @BeforeClass public static void toolkit() throws Exception {
+        javax.swing.SwingUtilities.invokeAndWait(() -> new JFXPanel());
+        Platform.setImplicitExit(false);
+    }
+
+    private static <T> T fx(Callable<T> c) throws Exception {
+        FutureTask<T> f = new FutureTask<T>(c);
+        Platform.runLater(f);
+        try { return f.get(30, TimeUnit.SECONDS); }
+        catch (TimeoutException fxThreadBusy) {
+            // 界面线程 30 秒都没空：把它的栈打出来，看得见它卡在哪
+            for (Thread thread : Thread.getAllStackTraces().keySet())
+                if ("JavaFX Application Thread".equals(thread.getName()))
+                    System.err.println("JavaFX Application Thread: " + Arrays.toString(thread.getStackTrace()));
+            throw fxThreadBusy;
+        }
+    }
+
+    private static void eventually(String what, Callable<Boolean> condition) throws Exception {
+        long end = System.currentTimeMillis() + 15000;
+        while (System.currentTimeMillis() < end) {
+            if (condition.call()) return;
+            Thread.sleep(20);
+        }
+        fail("等不到：" + what);
+    }
+
+    private static byte[] jpeg(int width, int height) throws IOException {
+        BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        for (int x = 0; x < width; x++) for (int y = 0; y < height; y++) image.setRGB(x, y, 0x3366CC);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ImageIO.write(image, "jpeg", out);
+        return out.toByteArray();
+    }
+
+    private static JsonObject json(String... pairs) {
+        JsonObject o = new JsonObject();
+        for (int i = 0; i < pairs.length; i += 2) o.addProperty(pairs[i], pairs[i + 1]);
+        return o;
+    }
+
+    /** 记录型的管理器：接管 / 继续 / 目标页签 / 闩锁状态都记一笔，不碰任何浏览器；session() 给一个只会报页签清单、记住按钮动作的假会话 */
+    private static final class RecordingManager extends BrowserManager {
+        final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
+        final BrowserTabHandle handle = new BrowserTabHandle();
+        final BrowserSession fake;
+        /** 继续「做成」还是报错 */
+        volatile boolean continueFails;
+        /** 镜像面板上一次查到的 Chrome 版本（null = 没查到过） */
+        volatile String version;
+        /** 这个会话的闩锁状态；null = 没在等谁 */
+        volatile JsonObject latch;
+        /** 有没有打开着的页面（后退 / 前进 / 刷新 / 截图要先有） */
+        volatile boolean pageOpen = true;
+
+        RecordingManager(String[][] tabRows) {
+            super(new BrowserConfig());
+            // 一个只会报页签清单、记住按钮动作的假会话。它身上会建连接的入口全部盖掉：真会话的 withHandle 在句柄没绑页签时会去
+            // ensureConnected()，空路径 + 非附着模式 = 用本机真 Chrome 起一个有界面的实例（2026-12-16 出过一次这样的事故）。
+            // 启动器再指到一个不存在的路径上兜底：就算哪条路漏了，也起不来真进程、不会往任何地方写 profile
+            String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
+            fake = new BrowserSession(new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+                @Override public List<String[]> tabSummaries() { return Arrays.asList(tabRows); }
+                @Override public synchronized String currentTabId() { return pageOpen ? "T-1" : ""; }
+                @Override public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException { return call.run(); }
+                @Override public synchronized <T> T withHandle(BrowserTabHandle handle, String targetId, TabCall<T> call) throws IOException { return call.run(); }
+                @Override public synchronized String screenshot(String path, boolean fullPage) { calls.add("截图"); return "已截图: " + path; }
+                @Override public synchronized <T> T asUser(java.util.concurrent.Callable<T> action) throws IOException {
+                    calls.add("用户亲手@");
+                    try { return action.call(); }
+                    catch (Exception problem) { throw new IOException(problem); }
+                }
+                @Override public synchronized String back() { calls.add("后退"); return "已后退"; }
+                @Override public synchronized String forward() { calls.add("前进"); return "已前进"; }
+                @Override public synchronized String refresh() { calls.add("刷新"); return "已刷新"; }
+                @Override public synchronized String open(String url) { calls.add("打开"); return "已打开: " + url; }
+            };
+            bindTabHandle("s1", handle);
+        }
+
+        @Override public BrowserSession session() { return fake; }
+        @Override public String browserEndpointIfRunning() { return null; }   // Chrome 没起来：镜像只报「未启动」
+        @Override public String mirrorVersion() { return version; }
+        @Override public String mirrorTargetId(String sessionId) { calls.add("目标:" + sessionId); return "T-" + sessionId; }
+        @Override public BrowserTabHandle tabHandle(String sessionId) { return "s1".equals(sessionId) ? handle : null; }
+        @Override public JsonObject latchState(String sessionId) {
+            calls.add("闩锁");
+            return latch == null ? json("status", "ready") : latch.deepCopy();
+        }
+        @Override public JsonObject pauseForUserTakeover(String sessionId) {
+            calls.add("接管@" + sessionId + "@" + Thread.currentThread().getName());
+            return json("status", "waiting_user", "userTakeover", "true");
+        }
+        @Override public JsonObject resumeFromUserTakeover(String sessionId) throws IOException {
+            calls.add("继续@" + Thread.currentThread().getName());
+            if (continueFails) throw new IOException("还在登录页上（路径里有一段是 sso）：登录完成后再点「继续」");
+            return json("status", "ready");
+        }
+    }
+
+    private static final class RecordingMirrors implements BrowserDockPane.Mirrors {
+        final List<BrowserMirror.Source> sources = Collections.synchronizedList(new ArrayList<BrowserMirror.Source>());
+        final List<BrowserMirror.Listener> listeners = Collections.synchronizedList(new ArrayList<BrowserMirror.Listener>());
+        final List<BrowserMirror> made = Collections.synchronizedList(new ArrayList<BrowserMirror>());
+        final List<Integer> frameLimits = Collections.synchronizedList(new ArrayList<Integer>());
+        @Override public BrowserMirror create(BrowserMirror.Source source, BrowserMirror.Listener listener, int maxFps) {
+            sources.add(source); listeners.add(listener); frameLimits.add(maxFps);
+            BrowserMirror mirror = new BrowserMirror(source, listener, maxFps);
+            made.add(mirror);
+            return mirror;
+        }
+        BrowserMirror.Source lastSource() { return sources.isEmpty() ? null : sources.get(sources.size() - 1); }
+        BrowserMirror.Listener lastListener() { return listeners.isEmpty() ? null : listeners.get(listeners.size() - 1); }
+    }
+
+    private final List<BrowserDockPane> panes = new ArrayList<BrowserDockPane>();
+
+    @After public void closePanes() { for (BrowserDockPane pane : panes) pane.close(); }
+
+    private BrowserDockPane pane(RecordingManager manager, RecordingMirrors mirrors) throws Exception {
+        return fx(() -> {
+            BrowserDockPane pane = new BrowserDockPane(() -> manager, () -> null, () -> 2, mirrors);
+            pane.setPrefSize(600, 400);
+            panes.add(pane);
+            return pane;
+        });
+    }
+
+    /** 有没有一笔这样的调用，是在面板的后台线程（minion-browser-panel）上调的 */
+    private static boolean calledOnPanelThread(RecordingManager manager, String prefix) {
+        synchronized (manager.calls) {
+            for (String call : manager.calls) if (call.startsWith(prefix) && call.endsWith("@minion-browser-panel")) return true;
+        }
+        return false;
+    }
+
+    /** 在工具条里（可能嵌在几层容器里）找文字对得上的按钮并点掉。找和点都在同一次跳转里，不在界面线程上再等界面线程 */
+    private static boolean fireButton(Parent parent, String text) {
+        for (Node node : parent.getChildrenUnmodifiable()) {
+            if (node instanceof Button && text.equals(((Button) node).getText())) { ((Button) node).fire(); return true; }
+            if (node instanceof Parent && fireButton((Parent) node, text)) return true;
+        }
+        return false;
+    }
+
+    private static void click(BrowserDockPane pane, String text) throws Exception {
+        Boolean found = fx(() -> fireButton((Parent) pane.getTop(), text));
+        assertTrue("工具条上没有按钮「" + text + "」", found);
+    }
+
+    private static String status(BrowserDockPane pane) throws Exception { return fx(() -> pane.statusLabel().getText()); }
+
+    private static String logText(BrowserDockPane pane) throws Exception { return fx(() -> pane.logBox().getText()); }
+
+    /** 面板看不见就不建镜像；看得见才建；再看不见就断 */
+    @Test public void theMirrorOnlyRunsWhileThePaneIsVisible() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        assertTrue("看不见：不建镜像", mirrors.made.isEmpty());
+        assertFalse(pane.mirroring());
+
+        pane.panelShown();
+        assertEquals(1, mirrors.made.size());
+        assertTrue(pane.shown());
+        eventually("镜像跑起来", () -> pane.mirroring());
+
+        pane.panelHidden();
+        assertFalse(pane.shown());
+        eventually("看不见：镜像停下", () -> !pane.mirroring());
+
+        pane.panelShown();
+        eventually("再看得见：重新开始", () -> pane.mirroring());
+    }
+
+    /** 镜像问「看哪个页签」时按当前会话回答；换了会话跟着换；Chrome 没起来时它拿到的是空端点（面板不会去启动 Chrome）；帧率上限照配置传下去 */
+    @Test public void theMirrorIsToldWhichTabOfWhichSession() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        BrowserMirror.Source source = mirrors.lastSource();
+        assertNotNull(source);
+        assertEquals("T-s1", source.targetId());
+        assertNull("Chrome 没起来：空端点", source.browserEndpoint());
+        assertTrue("实时画面出厂开着", source.screencastEnabled());
+        assertEquals("帧率上限（browser.screencast.fps）跟着建镜像传下去", Collections.singletonList(2), mirrors.frameLimits);
+        pane.setSession("s2");
+        assertEquals("T-s2", source.targetId());
+        assertTrue("镜像问过两个会话的目标页签", manager.calls.contains("目标:s1") && manager.calls.contains("目标:s2"));
+    }
+
+    /** 镜像交来的一帧进到画面里（后台解码，界面线程上贴图）；面板看不见了画面就清掉 */
+    @Test public void aFrameFromTheMirrorEndsUpInTheImageView() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        mirrors.lastListener().frame(jpeg(12, 8), 0, 0, 800, 600);
+        eventually("画面贴上去了", () -> fx(() -> pane.view().getImage()) != null);
+        Image image = fx(() -> pane.view().getImage());
+        assertEquals(12, (int) image.getWidth());
+        assertEquals(8, (int) image.getHeight());
+        pane.panelHidden();
+        assertNull(fx(() -> pane.view().getImage()));
+    }
+
+    /** 镜像的状态进到状态行，连上时带上 Chrome 版本；镜像说「换到别的页签」时下拉框跟着选（程序改的，不算用户挑的） */
+    @Test public void statusAndTargetFromTheMirrorReachTheToolbar() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[][]{
+                {"T-A", "A", "http://a/"}, {"T-B", "B", "http://b/"}});
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        eventually("页签清单进了下拉框", () -> fx(() -> pane.tabBox().getItems().size()) == 2);
+        eventually("镜像自己报了未启动", () -> status(pane).contains("未启动"));   // 先让镜像线程那一报落地，再从监听者这一侧灌状态
+        manager.version = "109.0.5414.120";
+        mirrors.lastListener().status("已连接", false);
+        eventually("没连上就不带版本", () -> "已连接".equals(status(pane)));
+        mirrors.lastListener().status("已连接", true);
+        eventually("连上时带版本", () -> "Chrome 109.0.5414.120 · 已连接".equals(status(pane)));
+        mirrors.lastListener().target("T-B");
+        eventually("下拉框选中镜像正在看的页签", () -> fx(() -> pane.tabBox().getValue()) != null
+                && "T-B".equals(fx(() -> pane.tabBox().getValue()).targetId));
+        assertEquals("程序改选中项不绑句柄", "", manager.handle.targetId());
+    }
+
+    /** 镜像报来的连接状态一报就上状态行（不等 3 秒一轮的轮询顺手刷）；没连上时就算查到过版本号也不带版本 */
+    @Test public void aStatusReportFromTheMirrorReachesTheLineAtOnce() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        eventually("镜像自己报了未启动", () -> status(pane).contains("未启动"));
+        fx(() -> { pane.pausePolling(); return null; });   // 轮询停掉：后面状态行再变，只可能是镜像那一报带来的
+        manager.version = "109.0.5414.120";
+        mirrors.lastListener().status("已连接", true);
+        fx(() -> null);   // 镜像那一报排进界面线程的重画排在前头：等界面线程把排着的做完再看
+        assertEquals("连上的那一报立刻上状态行，带版本", "Chrome 109.0.5414.120 · 已连接", status(pane));
+        mirrors.lastListener().status("未启动", false);
+        fx(() -> null);
+        assertEquals("没连上就不带版本", "未启动", status(pane));
+    }
+
+    /** 会话在等人（停在登录页上 / 用户在接管）：状态行轮询出来说清楚；不等了就回到镜像的连接状态 */
+    @Test public void theStatusLineSaysWhenTheSessionIsWaitingForSomeone() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        // 镜像线程自己那一报先让它报完（它报的是「未启动」的长句子），再从监听者这一侧灌状态——不然两边谁后到看时序
+        eventually("镜像自己报了未启动", () -> status(pane).contains("未启动"));
+        manager.version = "109.0.5414.120";
+        mirrors.lastListener().status("已连接", true);
+        eventually("连上时带版本", () -> "Chrome 109.0.5414.120 · 已连接".equals(status(pane)));
+
+        manager.latch = json("status", "waiting_user", "reason", "需要登录（更多说明）\n第二行不进状态行");
+        eventually("等登录", () -> "等待用户：需要登录（更多说明）".equals(status(pane)));
+        JsonObject taking = json("status", "waiting_user", "reason", "需要登录（更多说明）");
+        taking.addProperty("userTakeover", true);
+        manager.latch = taking;
+        eventually("用户在接管", () -> "你正在接管：模型的浏览器动作已暂停，做完点「继续」".equals(status(pane)));
+
+        manager.latch = null;
+        eventually("不等了：回到镜像的连接状态", () -> "Chrome 109.0.5414.120 · 已连接".equals(status(pane)));
+        assertTrue("轮询拿的是这个会话的闩锁状态", manager.calls.contains("闩锁"));
+    }
+
+    /** 按钮的报错不会被轮询顶掉：之后又轮询了一轮（操作记录刷出来了），状态行还是那句报错 */
+    @Test public void aMessageFromAButtonStaysWhileThePollingKeepsRunning() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        manager.continueFails = true;
+        manager.latch = json("status", "waiting_user", "reason", "需要登录");
+        click(pane, "继续");
+        eventually("报错进了状态行", () -> status(pane).contains("继续没有做成") && status(pane).contains("还在登录页上"));
+
+        BrowserAudit audit = new BrowserAudit(tmp.getRoot().toPath().resolve("audit.jsonl"));
+        manager.bindAudit(audit);
+        pane.setSession("s1");   // 审计还没有文件：底部是一句「还没有操作记录」
+        eventually("审计还是空的", () -> BrowserDockPane.NO_LOG.equals(logText(pane)));
+        JsonObject args = new JsonObject(); args.addProperty("action", "click"); args.addProperty("ref", "after-error");
+        assertTrue(audit.record("", "http://127.0.0.1:1/", "Browser", args, true));
+        pane.setSession("s1");   // 同一个会话再设一次：只催一轮轮询
+        eventually("这一轮轮询跑完了", () -> logText(pane).contains("ref=after-error"));
+        String shown = status(pane);
+        assertTrue(shown, shown.contains("继续没有做成") && shown.contains("还在登录页上"));
+    }
+
+    /** 用户在下拉框里挑了一个页签：这个会话的句柄绑过去（镜像和工具都跟着句柄走） */
+    @Test public void choosingATabBindsTheSessionsHandle() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[][]{
+                {"T-A", "A", "http://a/"}, {"T-B", "B", "http://b/"}});
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        eventually("页签清单进了下拉框", () -> fx(() -> pane.tabBox().getItems().size()) == 2);
+        // 用户在下拉框里挑一个：选中项变了、下拉框发出动作事件（只靠程序改选中项不算用户挑的）
+        fx(() -> { pane.tabBox().getSelectionModel().select(1); pane.tabBox().fireEvent(new ActionEvent(pane.tabBox(), pane.tabBox())); return null; });
+        assertEquals("T-B", manager.handle.targetId());
+    }
+
+    /** 「接管」「继续」：按当前会话走管理器的两个入口，在后台线程上调（不占界面线程），结果或报错进状态行 */
+    @Test public void takeOverAndContinueGoThroughTheManagerOffTheFxThread() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        click(pane, "接管");
+        eventually("接管到了管理器（按会话、在面板的后台线程上）", () -> manager.calls.contains("接管@s1@minion-browser-panel"));
+        eventually("状态行说了正在接管", () -> status(pane).contains("你正在接管"));
+
+        click(pane, "继续");
+        eventually("继续到了管理器，而且在面板的后台线程上", () -> calledOnPanelThread(manager, "继续@"));
+        eventually("状态行说了已继续", () -> status(pane).contains("已继续"));
+
+        manager.continueFails = true;
+        click(pane, "继续");
+        eventually("报错进了状态行", () -> status(pane).contains("继续没有做成") && status(pane).contains("还在登录页上"));
+    }
+
+    /** 打开 / 前进 / 后退 / 刷新 是用户亲手点的：经 asUser 调会话（用户接管期间也照做），结果进状态行；地址栏里的地址原样交给 open */
+    @Test public void theNavigationButtonsAreTheUsersOwnActions() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        click(pane, "前进");
+        eventually("前进的结果进状态行", () -> "前进：已前进".equals(status(pane)));
+        assertTrue("经 asUser 调的", manager.calls.contains("前进") && manager.calls.contains("用户亲手@"));
+        click(pane, "后退");
+        eventually("后退的结果进状态行", () -> "后退：已后退".equals(status(pane)));
+        assertTrue(manager.calls.contains("后退"));
+        click(pane, "刷新");
+        eventually("刷新的结果进状态行", () -> "刷新：已刷新".equals(status(pane)));
+        assertTrue(manager.calls.contains("刷新"));
+
+        fx(() -> { ((TextField) pane.lookup(".text-field")).setText("http://127.0.0.1:8080/oa/list"); return null; });
+        click(pane, "打开");
+        eventually("打开的结果进状态行", () -> "打开：已打开: http://127.0.0.1:8080/oa/list".equals(status(pane)));
+        assertTrue(manager.calls.contains("打开"));
+    }
+
+    /** 「截图」：经 asUser、在这个会话绑的页签上截，存到工作区的 browser-downloads 下，结果进状态行 */
+    @Test public void theScreenshotButtonSavesUnderTheWorkspace() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final Workspace workspace = new Workspace(tmp.newFolder("ws").toString());
+        BrowserDockPane pane = fx(() -> {
+            BrowserDockPane p = new BrowserDockPane(() -> manager, () -> workspace, () -> 2, mirrors);
+            panes.add(p);
+            return p;
+        });
+        pane.setSession("s1");
+        click(pane, "截图");
+        eventually("截图的结果进状态行", () -> status(pane).startsWith("截图：已截图: "));
+        assertTrue(status(pane), status(pane).contains("browser-downloads"));
+        assertTrue(manager.calls.contains("截图") && manager.calls.contains("用户亲手@"));
+    }
+
+    /** 没有打开着的页面（Chrome 都还没起来）：前进 / 刷新 / 截图只说一声，不去碰会话——面板不能把浏览器拉起来 */
+    @Test public void withoutAnOpenPageTheHistoryButtonsJustSaySo() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        manager.pageOpen = false;
+        click(pane, "前进");
+        eventually("前进说还没有页面", () -> "前进：还没有打开任何页面（先在地址栏里打开一个）".equals(status(pane)));
+        click(pane, "刷新");
+        eventually("刷新说还没有页面", () -> "刷新：还没有打开任何页面（先在地址栏里打开一个）".equals(status(pane)));
+        click(pane, "截图");
+        eventually("截图说还没有页面", () -> "截图：还没有打开任何页面".equals(status(pane)));
+        assertTrue("一次都没调到会话上", !manager.calls.contains("前进") && !manager.calls.contains("刷新") && !manager.calls.contains("用户亲手@"));
+        // 「打开」不受这一条限制：没有页面正是要打开一个
+        fx(() -> { ((TextField) pane.lookup(".text-field")).setText("http://127.0.0.1:8080/oa/list"); return null; });
+        click(pane, "打开");
+        eventually("打开照做", () -> "打开：已打开: http://127.0.0.1:8080/oa/list".equals(status(pane)));
+        assertTrue(manager.calls.contains("打开") && manager.calls.contains("用户亲手@"));
+    }
+
+    /** 底部的操作记录：审计里最后 20 条（已经是脱敏摘要），压成一行一条 */
+    @Test public void theBottomShowsTheLastFewAuditLines() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        BrowserAudit audit = new BrowserAudit(tmp.getRoot().toPath().resolve("audit.jsonl"));
+        manager.bindAudit(audit);
+        for (int i = 1; i <= 23; i++) {
+            JsonObject args = new JsonObject(); args.addProperty("action", i == 22 ? "click" : "open"); args.addProperty("ref", i < 10 ? "s0" + i : "s" + i);
+            assertTrue(audit.record("sess-1", "http://127.0.0.1:8080/oa/list", "Browser", args, i != 22));
+        }
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        assertEquals("看不见：不读审计", "", logText(pane));
+        pane.panelShown();
+        eventually("最后几条进了底部", () -> logText(pane).contains("ref=s23"));
+        String text = logText(pane);
+        assertEquals("只留最后 20 条", 20, text.split("\n").length);
+        assertTrue(text, text.contains("Browser open") && text.contains("Browser click") && text.contains("失败"));
+        assertTrue("第 4 条起", text.contains("ref=s04"));
+        assertFalse("前 3 条不在", text.contains("ref=s03") || text.contains("ref=s02") || text.contains("ref=s01"));
+        // 一条压成一行：时间 工具 动作 结果 参数
+        assertTrue(text, text.matches("(?s).*\\d\\d:\\d\\d:\\d\\d  Browser open  action=open  ref=s23.*"));
+    }
+
+    /** 浏览器插件没配置（拿不到管理器）：面板照样能用，只是说一声 */
+    @Test public void withoutAPluginThePaneJustSaysSo() throws Exception {
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = fx(() -> {
+            BrowserDockPane p = new BrowserDockPane(() -> null, () -> null, () -> 2, mirrors);
+            panes.add(p);
+            return p;
+        });
+        pane.setSession("s1");
+        pane.panelShown();
+        assertEquals("", mirrors.lastSource().targetId());
+        assertNull(mirrors.lastSource().browserEndpoint());
+        click(pane, "后退");
+        eventually("说插件没配置", () -> status(pane).contains("浏览器插件没有配置"));
+    }
+
+    private static String source(String path) throws IOException {
+        return new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path)), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** 右侧栏把这一页接成第六个页签、看得见 / 看不见 / 收起 / 恢复 / 换会话 / 清空 / 关闭都带着它，运行页的「打开浏览器」通到它
+     *  （WorkspaceDock 没有轻量的测试脚手架，和 TraceReplayPaneTest 一样按源码核对） */
+    @Test public void theDockWiresThePaneInAsASixthTabAndOnlyMirrorsWhileItIsVisible() throws Exception {
+        String dock = source("src/main/java/com/minion/gui/WorkspaceDock.java");
+        assertTrue("要有「浏览器」页签", dock.contains("new Tab(\"浏览器\",browser)"));
+        assertTrue(dock.contains("addAll(previewTab,filesTab,changesTab,runtimeTab,traceTab,browserTab)"));
+        assertTrue("看不见就停镜像", dock.contains("if(a==browserTab)browser.panelHidden();"));
+        assertTrue("看得见才开始镜像", dock.contains("if(b==browserTab)browser.panelShown();"));
+        assertTrue("换会话：镜像跟到新会话绑定的页签", dock.contains("browser.setSession(handle==null?null:handle.id)"));
+        assertTrue("右侧栏收起：镜像停", dock.contains("files.suspend();browser.panelHidden();"));
+        assertTrue("右侧栏重新展开：只有正停在这一页才重新开始", dock.contains("if(tabs.getSelectionModel().getSelectedIndex()==5)browser.panelShown();"));
+        assertTrue("运行页的「打开浏览器」通到这一页", dock.contains("runtime.setOpenBrowser(this::showBrowser);"));
+        assertTrue(dock.contains("browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);"));
+        assertTrue("清空要跟着清", dock.contains("browser.setSession(null);files.setRoot(null);"));
+        assertTrue("关右侧栏要一起关（停镜像线程）", dock.contains("browser.close();files.close();"));
+        assertTrue("经典界面（ui.chat.mode=classic）的右侧栏只有预览页，不建这一页", dock.contains("changes=null;runtime=null;files=null;trace=null;browser=null;"));
+        assertTrue("帧率上限从配置读", dock.contains("()->manager.browserScreencastFps()"));
+        String sessions = source("src/main/java/com/minion/gui/session/SessionManager.java");
+        assertTrue("读的是配置里的 browser.screencast.fps（没有配置对象时按出厂值 2）",
+                sessions.contains("config == null ? 2 : config.browserScreencastFps()"));
+        String runtime = source("src/main/java/com/minion/gui/WorkspaceRuntimePane.java");
+        assertTrue(runtime.contains("openBrowserButton=new Button(\"打开浏览器\")"));
+        assertTrue("没接线时按钮是灰的", runtime.contains("openBrowserButton.setDisable(true)"));
+        assertTrue(runtime.contains("openBrowserButton.setOnAction(e->{if(openBrowser!=null)openBrowser.run();});"));
+        String assembler = source("src/main/java/com/minion/gui/session/ToolAssembler.java");
+        assertTrue("工具上下文带着会话 id（面板按它找当前会话的页签）", assembler.contains("gate, manager.config, sessionId)"));
+        String plugin = source("src/main/java/com/minion/core/tools/plugin/BrowserPlugin.java");
+        assertTrue("插件建工具时把这个会话的页签句柄登记到管理器", plugin.contains("manager.bindTabHandle(ctx == null ? null : ctx.sessionId, handle)"));
+    }
+}

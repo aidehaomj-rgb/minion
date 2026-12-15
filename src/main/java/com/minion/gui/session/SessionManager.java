@@ -479,6 +479,9 @@ public class SessionManager {
     /** 可插拔工具管理器（设置窗「插件与工具」页共用；Main 装配后非 null） */
     public ToolPluginManager plugins() { return plugins; }
 
+    /** 右侧「浏览器」面板的画面帧率上限（browser.screencast.fps；内网浏览器方案 BR13）：右侧工作区在别的包里，经这里读 */
+    public int browserScreencastFps() { return config == null ? 2 : config.browserScreencastFps(); }
+
     public void addListener(Listener l) { listeners.add(l); }
     /** 监听按组件生命周期解绑（WP20 §9.4.5：任务条 / 任务面板关掉时摘掉，旧会话的事件不再送到已销毁的界面） */
     public void removeListener(Listener l) { listeners.remove(l); }

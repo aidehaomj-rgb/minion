@@ -93,6 +93,19 @@ public class CdpClient extends WebSocketListener {
 
     public void setNavigationListener(NavigationListener listener) { this.navigationListener = listener; }
 
+    /**
+     * 页面画面帧（Page.startScreencast 之后 Chrome 推的 Page.screencastFrame；内网浏览器方案 BR13）。
+     * 在 OkHttp 的读线程上调，实现里只碰并发表 / volatile 字段。帧只交给监听者，不进 {@link #events} 环形缓冲、也不占事件序号——
+     * 一帧 base64 JPEG 几十 KB，500 帧就是几十 MB，还会把网络 / 下载事件挤出缓冲。回执用 {@link #notify}（只发不等）。
+     */
+    public interface FrameListener {
+        void frame(String sessionId, JsonObject params);
+    }
+
+    private volatile FrameListener frameListener;
+
+    public void setFrameListener(FrameListener listener) { this.frameListener = listener; }
+
     /** 切换默认会话（附着到别的页签时调用）；事件查询 events/eventsSince 只看默认会话的事件。 */
     public void setDefaultSession(String sessionId) { defaultSessionId = sessionId == null || sessionId.isEmpty() ? null : sessionId; }
 
@@ -157,6 +170,21 @@ public class CdpClient extends WebSocketListener {
         String sid = sessionId == null ? defaultSessionId : sessionId;
         if (sid == null) return command(method, params);
         return send(sid, method, params, true);
+    }
+
+    /**
+     * 只发不等（内网浏览器方案 BR13）：给读线程上的回执用——在 onMessage 里等同一连接的响应会把自己堵死。
+     * 回来的结果没人等，按 id 查不到 pending 就直接丢掉。没连接 / 已断开返回 false。
+     */
+    public boolean notify(String sessionId, String method, JsonObject params) {
+        WebSocket current = socket;
+        if (!connected || current == null) return false;
+        JsonObject msg = new JsonObject();
+        msg.addProperty("id", nextId.getAndIncrement());
+        msg.addProperty("method", method);
+        if (sessionId != null && !sessionId.isEmpty()) msg.addProperty("sessionId", sessionId);
+        if (params != null) msg.add("params", params);
+        return current.send(msg.toString());
     }
 
     /**
@@ -294,6 +322,7 @@ public class CdpClient extends WebSocketListener {
                 }
             } else if (msg.has("method")) {
                 if (notifyTargetListener(msg)) return;
+                if (notifyFrameListener(msg)) return;   // 画面帧：只交给监听者，不进环形缓冲（内网浏览器方案 BR13）
                 notifyNavigationListener(msg);
                 msg.addProperty("__minionSequence", eventSequence.incrementAndGet());
                 msg.addProperty("__minionReceivedAt", System.currentTimeMillis());
@@ -303,6 +332,19 @@ public class CdpClient extends WebSocketListener {
                 noteDialog(msg);
             }
         } catch (Exception ignored) { } // 非 JSON 消息忽略
+    }
+
+    /** 画面帧交给监听者；是画面帧事件且有人监听 = true（调用方就不把它当普通事件记了）。
+     *  监听者抛出来的异常由 onMessage 外层那一句兜住，不拖垮读线程——这里不再包一层 */
+    private boolean notifyFrameListener(JsonObject msg) {
+        FrameListener listener = frameListener;
+        if (listener == null || !"Page.screencastFrame".equals(value(msg, "method"))) return false;
+        listener.frame(msg.has("sessionId") ? value(msg, "sessionId") : null, params(msg));
+        return true;
+    }
+
+    private static JsonObject params(JsonObject msg) {
+        return msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
     }
 
     /** target 发现事件交给监听者；是发现事件且有人监听 = true（调用方就不把它当普通事件记了） */

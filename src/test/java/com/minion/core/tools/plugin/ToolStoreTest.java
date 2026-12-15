@@ -113,6 +113,27 @@ public class ToolStoreTest {
         assertEquals("手改成 null 按没配", "", ToolStore.load(d).browserConfig().downloadDir);
     }
 
+    /** 实时画面（内网浏览器方案 BR13）：出厂开着；写了 false 原样往返、复制带着走；旧版本的 tools.json 里没有这个键仍按出厂值开 */
+    @Test
+    public void screencastIsOnByDefaultAndRoundTrips() throws Exception {
+        Path d = dir();
+        ToolStore s = ToolStore.load(d);
+        assertTrue(s.browserConfig().screencast);
+        assertTrue(new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8).contains("\"screencast\": true"));
+        s.browserConfig().screencast = false;
+        s.save();
+        assertFalse(ToolStore.load(d).browserConfig().screencast);
+        assertFalse("复制带着走", ToolStore.load(d).browserConfig().copy().screencast);
+        BrowserConfig onto = new BrowserConfig();
+        onto.copyFrom(ToolStore.load(d).browserConfig());
+        assertFalse("copyFrom 带着走", onto.screencast);
+        String old = new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8)
+                .replaceAll(",?\\s*\"screencast\":\\s*(true|false)", "");
+        assertFalse(old, old.contains("screencast"));
+        Files.write(d.resolve("tools.json"), old.getBytes(StandardCharsets.UTF_8));
+        assertTrue("旧版本的 tools.json（没有这个键）：按出厂值开", ToolStore.load(d).browserConfig().screencast);
+    }
+
     @Test
     public void loadCorruptFileBacksUpAndRebuilds() throws Exception {
         Path d = dir();

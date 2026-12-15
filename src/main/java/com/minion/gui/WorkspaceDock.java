@@ -9,7 +9,8 @@ import com.minion.gui.session.SessionManager;
 
 import java.nio.file.Path;
 
-/** Five-mode right dock (预览 / 文件 / 变更 / 运行 / 诊断); preview is the default and every file-open entry switches to it. */
+/** Six-mode right dock (预览 / 文件 / 变更 / 运行 / 诊断 / 浏览器); preview is the default and every file-open entry switches to it.
+ *  classic 界面（fullDock=false）只有预览，没有「浏览器」页（内网浏览器方案 §9 第 7 条）。 */
 final class WorkspaceDock extends BorderPane implements AutoCloseable {
     private final boolean fullDock;
     private final ArtifactPreviewPane preview;
@@ -17,6 +18,8 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
     private final WorkspaceRuntimePane runtime;
     private final WorkspaceFileTreePane files;
     private final TraceReplayPane trace;
+    /** 「浏览器」页（内网浏览器方案 BR13）：只在看得见的时候连 Chrome，看不见就断 */
+    private final BrowserDockPane browser;
     private final TabPane tabs=new TabPane();
 
     WorkspaceDock(Stage stage,SessionManager manager,ArtifactPreviewPane preview){
@@ -26,13 +29,18 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         this.fullDock=fullDock;
         this.preview=preview;
         if(!fullDock){
-            changes=null;runtime=null;files=null;trace=null;
+            changes=null;runtime=null;files=null;trace=null;browser=null;
             setCenter(preview);
             return;
         }
         changes=new WorkspaceChangesPane(path->{showPreview();preview.open(path.toString());});
         runtime=new WorkspaceRuntimePane(stage,manager);
         trace=new TraceReplayPane();   // W18：任务时间轴的只读回放，与「运行」页并列
+        browser=new BrowserDockPane(
+                ()->manager.plugins()==null?null:manager.plugins().browserManager(),
+                ()->owner==null||owner.loop==null?null:owner.loop.workspace(),
+                ()->manager.browserScreencastFps());
+        runtime.setOpenBrowser(this::showBrowser);
         try{files=new WorkspaceFileTreePane(path->{showPreview();preview.open(path.toString());});}
         catch(java.io.IOException failed){throw new IllegalStateException("无法监听项目文件: "+failed.getMessage(),failed);}
         Tab filesTab=new Tab("文件",files);
@@ -40,15 +48,19 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         Tab changesTab=new Tab("变更",changes);
         Tab runtimeTab=new Tab("运行",runtime);
         Tab traceTab=new Tab("诊断",trace);
+        Tab browserTab=new Tab("浏览器",browser);
         previewTab.setClosable(false);changesTab.setClosable(false);runtimeTab.setClosable(false);
-        filesTab.setClosable(false);traceTab.setClosable(false);
-        tabs.getTabs().addAll(previewTab,filesTab,changesTab,runtimeTab,traceTab);
+        filesTab.setClosable(false);traceTab.setClosable(false);browserTab.setClosable(false);
+        tabs.getTabs().addAll(previewTab,filesTab,changesTab,runtimeTab,traceTab,browserTab);
         tabs.getSelectionModel().select(previewTab);
         tabs.getSelectionModel().selectedItemProperty().addListener((o,a,b)->{
             if(b==filesTab)files.setRoot(owner==null||owner.loop==null?null:java.nio.file.Paths.get(owner.loop.workspace().workDir()));
             if(b==changesTab)changes.refresh();
             if(b==runtimeTab)runtime.setSession(owner);
             if(b==traceTab)trace.setSession(owner);   // 切到这一页时重读：文件可能刚刚才有
+            // 浏览器页看得见才开始镜像，看不见就断：别为一个没人看的面板占着一条调试连接
+            if(a==browserTab)browser.panelHidden();
+            if(b==browserTab)browser.panelShown();
         });
         setCenter(tabs);
     }
@@ -58,20 +70,26 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         if(owner==handle)return;
         owner=handle;
         if(!fullDock)return;
-        changes.setSession(handle);runtime.setSession(handle);trace.setSession(handle);
+        changes.setSession(handle);runtime.setSession(handle);trace.setSession(handle);browser.setSession(handle==null?null:handle.id);
         files.setRoot(handle==null||handle.loop==null?null:java.nio.file.Paths.get(handle.loop.workspace().workDir()));
     }
     void showPreview(){if(fullDock)tabs.getSelectionModel().select(0);}
-    /** 工作区收起时文件树不再跟着磁盘变化刷新：看门线程照常收事件，重新展开时补刷一次 */
-    void suspend(){if(fullDock)files.suspend();}
-    void resume(){if(fullDock)files.resume();}
+    /** 工作区收起时文件树不再跟着磁盘变化刷新：看门线程照常收事件，重新展开时补刷一次；浏览器页的镜像也停掉 */
+    void suspend(){if(fullDock){files.suspend();browser.panelHidden();}}
+    void resume(){
+        if(!fullDock)return;
+        files.resume();
+        if(tabs.getSelectionModel().getSelectedIndex()==5)browser.panelShown();
+    }
     void showChanges(){if(fullDock){tabs.getSelectionModel().select(2);changes.refresh();}}
     void showRuntime(){if(fullDock){tabs.getSelectionModel().select(3);runtime.setSession(owner);}}
     /** W18：切到「诊断」页看当前会话任务时间轴的只读回放 */
     void showTrace(){if(fullDock){tabs.getSelectionModel().select(4);trace.setSession(owner);}}
+    /** 内网浏览器方案 BR13：切到「浏览器」页看当前会话绑定的页签的实时画面（选中页签那一下监听器会让它开始镜像） */
+    void showBrowser(){if(fullDock){browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);}}
     ArtifactPreviewPane preview(){return preview;}
     void openPreview(String path){showPreview();preview.open(path);}
     // owner 必须一起清掉：setSession 以 owner==handle 短路，A → B → A 切回来后变更页会一直停在“无活动会话”
-    void clear(){owner=null;preview.clear();if(fullDock){changes.setSession(null);runtime.setSession(null);trace.setSession(null);files.setRoot(null);tabs.getSelectionModel().select(0);}}
-    @Override public void close(){preview.close();if(fullDock){runtime.close();trace.close();files.close();}}
+    void clear(){owner=null;preview.clear();if(fullDock){changes.setSession(null);runtime.setSession(null);trace.setSession(null);browser.setSession(null);files.setRoot(null);tabs.getSelectionModel().select(0);}}
+    @Override public void close(){preview.close();if(fullDock){runtime.close();trace.close();browser.close();files.close();}}
 }

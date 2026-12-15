@@ -185,6 +185,70 @@ public class BrowserSession {
 
     /** 当前页签的状态；还没连上浏览器（没有当前页签）时是那一个不代表任何页签的 */
     BrowserReliability reliability() { return current == null ? noTab : reliabilityFor(current.targetId); }
+
+    /**
+     * 用户在右侧面板上点了「接管」（内网浏览器方案 BR13）：按整个浏览器记——暂停 / 不确定是按页签记的，用户接管却是整个浏览器的事。
+     * 用户在动手期间，模型的动作落到哪个页签上都要停（{@link #assertAutomaticAllowed}、{@link #checkLatch}、{@link #assertAutomaticAllowedOn} 三个闸口都查它），
+     * 直到用户点「继续」。不落盘：minion 重启之后就没有了。
+     */
+    private volatile boolean userTakeover;
+    /** 亲手在面板上点的按钮（{@link #asUser}）在这条线程上：用户正在接管时照做——接管拦的是模型的自动动作，不拦用户自己 */
+    private final ThreadLocal<Boolean> userDriving = new ThreadLocal<Boolean>();
+
+    boolean userTakeover() { return userTakeover; }
+
+    /** 闸口：用户正在接管就拒绝模型的动作（面板上用户亲手点的除外） */
+    private void refuseDuringUserTakeover() throws IOException {
+        if (!userTakeover || userDriving.get() != null) return;
+        throw new IOException("waiting_user: " + BrowserReliability.TAKEOVER_REASON
+                + "；只能由用户在右侧面板上点「继续」解除，不要用 resume、也不要换到别的页签操作");
+    }
+
+    /**
+     * 用户亲手在面板上点的按钮（打开 / 后退 / 前进 / 刷新 / 截图）在这一个里面调：用户正在接管时照做。
+     * 站点策略和这个页签原来的暂停 / 不确定闩锁照旧把关（面板不替用户绕过那些）。
+     */
+    public <T> T asUser(java.util.concurrent.Callable<T> action) throws IOException {
+        userDriving.set(Boolean.TRUE);
+        try { return action.call(); }
+        catch (IOException | RuntimeException problem) { throw problem; }
+        catch (Exception problem) { throw new IOException(problem.getMessage(), problem); }
+        finally { userDriving.remove(); }
+    }
+
+    /**
+     * 用户在右侧面板上点了「接管」（内网浏览器方案 BR13）：之后模型的下一个动作会停下并看到原因是「用户正在接管」。
+     * 还没连上浏览器（一次都没打开过页面）时报错说明——不会因为点了面板上的按钮就去连接 / 启动 Chrome。
+     * 要拿会话的锁：只能在后台线程上调（界面上不能等一个正在跑的浏览器工具）。
+     */
+    public synchronized JsonObject pauseForUserTakeover() throws IOException {
+        if (current == null) throw new IOException("还没有打开任何页面，没有可以接管的浏览器会话");
+        userTakeover = true;
+        return latchState();
+    }
+
+    /**
+     * 用户在面板上点了「继续」：核对当前页稳不稳（还在跳转 / 停在登录页 / 还有登录验证码控件就拒绝并说清原因），稳就记一条回执、
+     * 清掉「用户接管」。这个页签原来的登录暂停照旧留着，要模型按规矩 resume。同样只能在后台线程上调。
+     */
+    public synchronized JsonObject resumeFromUserTakeover() throws IOException {
+        if (!userTakeover) throw new IOException("当前没有「用户接管」，不能从面板上继续");
+        if (current == null) throw new IOException("还没有打开任何页面，没有可以继续的浏览器会话");
+        JsonObject scene = reliability().userTakeoverFinished();
+        userTakeover = false;
+        JsonObject out = latchState(); out.addProperty("userTakeoverDone", true); out.add("page", scene); return out;
+    }
+
+    /** 给模型和面板看的闩锁状态：当前页签自己的暂停 / 不确定，加上整个浏览器的「用户接管」（只读内存，不探页面） */
+    public synchronized JsonObject latchState() {
+        JsonObject out = reliability().state();
+        if (userTakeover) {
+            out.addProperty("status", "waiting_user");
+            if (text(out, "reason").isEmpty()) out.addProperty("reason", BrowserReliability.TAKEOVER_REASON);
+            out.addProperty("userTakeover", true);
+        }
+        return out;
+    }
     private BrowserReliability reliabilityFor(String targetId) {
         return reliabilityByTab.computeIfAbsent(targetId, id -> new BrowserReliability(this));
     }
@@ -192,10 +256,11 @@ public class BrowserSession {
      * 自动动作的闸口：暂停 / 不确定闩锁，加上站点策略（内网浏览器方案 BR8）——当前页签在策略拒绝的站点上，什么页面动作都不做。
      * 只读的 status / pageInfo、页签管理（tabs / open / switch_tab）和处理弹窗不走这里，否则被拒之后连「怎么知道怎么回事」「怎么离开」都没了。
      * 当前页签在登录页上（按地址认，内网浏览器方案 BR9）也在这里停下来：暂停会话、带回 resumeToken，等用户手工登录之后 resume。
-     * 已经暂停 / 不确定的先按原来的话说，不再压一条新的暂停原因。
+     * 已经暂停 / 不确定的先按原来的话说，不再压一条新的暂停原因。用户正在面板上接管时也在这里停下（按整个浏览器记）。
      */
     public synchronized void assertAutomaticAllowed() throws IOException {
         forgetSettledInterrupted();
+        refuseDuringUserTakeover();
         String where = tabUrl(current);
         // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判
         if (!where.isEmpty()) checkSitePolicy(where);
@@ -203,8 +268,8 @@ public class BrowserSession {
         if (!where.isEmpty()) checkLoginPage(where);
     }
 
-    /** 只查暂停 / 不确定闩锁（要看别的地址、或者本来就不碰页面的动作用） */
-    private void checkLatch() throws IOException { forgetSettledInterrupted(); reliability().assertAutomaticAllowed(); }
+    /** 只查暂停 / 不确定闩锁（要看别的地址、或者本来就不碰页面的动作用）；用户正在接管时同样停下 */
+    private void checkLatch() throws IOException { forgetSettledInterrupted(); refuseDuringUserTakeover(); reliability().assertAutomaticAllowed(); }
 
     // ==================== 登录态（内网浏览器方案 BR9，2026-12-15） ====================
 
@@ -407,9 +472,9 @@ public class BrowserSession {
 
     /** 当前页签所在的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器 */
     public synchronized String currentPageUrl() { return current != null && !current.url.isEmpty() ? current.url : currentUrl; }
-    /** 当前页签的暂停 / 不确定状态（带页签 id） */
+    /** 当前页签的暂停 / 不确定状态（带页签 id），加上整个浏览器的「用户接管」（内网浏览器方案 BR13） */
     public synchronized JsonObject automationState() {
-        JsonObject state = reliability().state();
+        JsonObject state = latchState();
         state.addProperty("tab", current == null ? "" : current.targetId);
         return state;
     }
@@ -418,7 +483,7 @@ public class BrowserSession {
     public synchronized boolean isFlatten() { return flatten; }
 
     /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
-    public synchronized void close() { client.disconnect(); current = null; tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
+    public synchronized void close() { client.disconnect(); current = null; userTakeover = false; tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
 
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
@@ -1073,6 +1138,28 @@ public class BrowserSession {
         } finally { leaving = false; }
     }
 
+    /** 前进一步（右侧「浏览器」面板的「前进」按钮用，内网浏览器方案 BR13）；没有可前进的历史页面时报错。规矩同 {@link #back()} */
+    public synchronized String forward() throws IOException {
+        checkLatch();
+        leaving = true;
+        try {
+            ensureConnected();
+            enableDomains();
+            JsonObject history = cmd("Page.getNavigationHistory", new JsonObject());
+            int index = history.get("currentIndex").getAsInt();
+            JsonArray entries = history.getAsJsonArray("entries");
+            if (index + 1 >= entries.size()) throw new IOException("没有可前进的历史页面");
+            JsonObject forward = new JsonObject();
+            forward.addProperty("entryId", entries.get(index + 1).getAsJsonObject().get("id").getAsInt());
+            cmd("Page.navigateToHistoryEntry", forward);
+            current.helperInjected = false;
+            invalidateAccessibilitySnapshot();
+            waitForPage(15000);
+            checkLanded();
+            return "已前进";
+        } finally { leaving = false; }
+    }
+
     public synchronized String refresh() throws IOException {
         // 开头那一次闸口已经包含「当前在登录页上就停」；刷新 / 后退之后落到登录页的，下一个动作会停下来（不在落地这里再判一次：
         // 那一刻页面脚本可能还在往登录页跳，地址还没换过来）
@@ -1354,6 +1441,20 @@ public class BrowserSession {
     }
 
     /** 页签清单：一行一个页签「id  标题  地址」；由某个页签打开的新窗口在行尾多一段「opener=<打开它的页签>」（内网浏览器方案 BR4） */
+    /**
+     * 页签清单的结构化版本（右侧「浏览器」面板的下拉框用，内网浏览器方案 BR13）：每项 {targetId, title, url}，顺序同 /json。
+     * 只问调试端点的 HTTP 接口，不碰页面；端口不可用时抛 IOException。
+     */
+    public synchronized List<String[]> tabSummaries() throws IOException {
+        List<String[]> out = new ArrayList<String[]>();
+        for (JsonElement e : JsonParser.parseString(launcher.pagesJson()).getAsJsonArray()) {
+            JsonObject p = e.getAsJsonObject();
+            if (!"page".equals(value(p, "type"))) continue;
+            out.add(new String[]{value(p, "id"), value(p, "title"), value(p, "url")});
+        }
+        return out;
+    }
+
     public synchronized String tabs() throws IOException {
         JsonArray listed=JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();StringBuilder out=new StringBuilder();
         for(JsonElement e:listed){JsonObject p=e.getAsJsonObject();if(!"page".equals(value(p,"type")))continue;
@@ -1566,6 +1667,7 @@ public class BrowserSession {
      * 会话当前页签却是所有会话共用的：按它判的话，别的会话一暂停当前页签，这里就什么都做不了（2026-12-10 复核）
      */
     public synchronized void assertAutomaticAllowedOn(String latchTab) throws IOException {
+        refuseDuringUserTakeover();   // 用户接管是整个浏览器的事：换到哪个页签上都一样停（内网浏览器方案 BR13）
         if (latchTab == null || latchTab.trim().isEmpty()) { assertAutomaticAllowed(); return; }
         reliabilityFor(latchTab).assertAutomaticAllowed();
     }

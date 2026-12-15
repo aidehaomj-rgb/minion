@@ -51,6 +51,11 @@ public class BrowserConfig {
      * 空（默认）= 工作区下的 browser-downloads；可以填工作区里的相对路径（如 downloads/oa）。和 path 参数一样只能在工作区内（越界会被拒）。
      */
     public String downloadDir = "";
+    /**
+     * 右侧「浏览器」面板可见时推不推实时画面（内网浏览器方案 BR13，2026-12-15）。true（默认）= 面板开着时另开一条只读的调试连接收画面帧；
+     * false = 面板只显示状态、页签和操作按钮，不收帧（省 CPU）。只影响面板，不影响浏览器工具。
+     */
+    public boolean screencast = true;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -69,6 +74,7 @@ public class BrowserConfig {
         c.auditEnabled = auditEnabled;
         c.siteLockTimeoutMs = siteLockTimeoutMs;
         c.downloadDir = downloadDir;
+        c.screencast = screencast;
         return c;
     }
 
@@ -89,5 +95,6 @@ public class BrowserConfig {
         this.auditEnabled = other.auditEnabled;
         this.siteLockTimeoutMs = other.siteLockTimeoutMs;
         this.downloadDir = other.downloadDir;
+        this.screencast = other.screencast;
     }
 }
