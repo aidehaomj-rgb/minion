@@ -56,6 +56,35 @@ public class BrowserManagerTest {
         assertEquals("", m.session().policy().problem());
     }
 
+    /** 站点并发锁（内网浏览器方案 BR10）：配置复制跟着走；建出来的每个会话都挂在共用的那一份锁上、等多久按 tools.json；默认 0 = 不加锁 */
+    @Test
+    public void siteLockFollowsTheConfigAndEverySessionUsesTheSharedOne() {
+        assertEquals("默认不加锁", 0, new BrowserConfig().siteLockTimeoutMs);
+        BrowserConfig c = new BrowserConfig();
+        c.path = "C:\\a\\chrome.exe";
+        c.siteLockTimeoutMs = 5000;
+        assertEquals("复制跟着走", 5000, c.copy().siteLockTimeoutMs);
+        BrowserConfig target = new BrowserConfig();
+        target.copyFrom(c);
+        assertEquals(5000, target.siteLockTimeoutMs);
+        BrowserManager m = new BrowserManager(c), other = new BrowserManager(c);
+        assertEquals(5000, m.session().siteLockTimeoutMs());
+        assertSame(com.minion.core.tools.browser.SiteLockManager.shared(), m.session().siteLocks());
+        assertSame("两个会话（两个管理器）用的是同一份锁", m.session().siteLocks(), other.session().siteLocks());
+        BrowserConfig off = new BrowserConfig();
+        off.path = "C:\\a\\chrome.exe";
+        m.reconfigure(off);
+        assertEquals("改回 0：不加锁", 0, m.session().siteLockTimeoutMs());
+        // 会话上直接改（测试 / 以后的批量作业用）：负数按 0；不指定锁就用共用的那一份
+        m.session().setSiteLock(null, -5);
+        assertEquals("负数按 0", 0, m.session().siteLockTimeoutMs());
+        assertSame("不指定锁就用共用的那一份", com.minion.core.tools.browser.SiteLockManager.shared(), m.session().siteLocks());
+        m.session().setSiteLock(com.minion.core.tools.browser.SiteLockManager.create(), 250);
+        assertEquals(250, m.session().siteLockTimeoutMs());
+        assertNotSame(com.minion.core.tools.browser.SiteLockManager.shared(), m.session().siteLocks());
+        other.shutdown();
+    }
+
     /** 审计默认开；没挂审计文件的管理器什么都不记；开关每次都现看，看记录不受开关影响 */
     @Test
     public void auditIsOnByDefaultAndTheSwitchIsReadEveryTime() throws Exception {

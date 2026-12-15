@@ -126,6 +126,8 @@ public class ToolStore {
         if (b.allowedOrigins == null) b.allowedOrigins = "";
         if (b.deniedOrigins == null) b.deniedOrigins = "";
         if (b.dangerousPatterns == null) b.dangerousPatterns = "";
+        // 站点并发锁（BR10）：旧版本的 tools.json 里没有这个键（int 读成 0 = 没开）；写成负数按 0
+        if (b.siteLockTimeoutMs < 0) b.siteLockTimeoutMs = 0;
         if (root.computerUse == null) root.computerUse = new com.minion.core.tools.computeruse.ComputerUseConfig();
         for (String id : new String[]{"mysql", "postgresql", "oracle"}) {
             DbConfig db = dbConfig(id);

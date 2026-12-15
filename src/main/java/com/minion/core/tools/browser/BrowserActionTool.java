@@ -37,7 +37,7 @@ public class BrowserActionTool implements Tool {
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -64,6 +64,10 @@ public class BrowserActionTool implements Tool {
             + "登录后带 userConfirmed=true、resumeToken（selector 可以不带，用 ensure_login 给过的锚点）调 resume 继续。"
             + "地址看着像登录页时（路径里有 login / sso / cas 这类一段，或主机名以 sso / cas / passport / idp 开头），所有页面动作都会这样停下来；"
             + "status 里的 loginRequired / loginProblem 说明原因。不要替用户填账号密码、不要处理验证码、不要在登录页上想办法绕。";
+    /** 站点并发锁（内网浏览器方案 BR10）：同上 */
+    static final String LOCK_HELP = "并发：开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作（click / type / select / upload / paginate / 富表单动作）会排队等它做完；"
+            + "等到上限还没轮到就报错（说清哪个站点、等了多久、没有执行），status 的 siteLock 里看得到。报错就稍后重试或先看 status，不要换别的办法绕过去；"
+            + "读动作（status / ax_snapshot / table / links / 截图 / 等待）不排队。";
     @Override public JsonObject schema() {
         JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
@@ -96,6 +100,10 @@ public class BrowserActionTool implements Tool {
                         s.forgetSettledInterrupted();   // 弹窗被用户自己关了：被打断的动作转成带 resumeToken 的暂停，这里才看得到
                         JsonObject state=r.state();
                         state.addProperty("tab",s.currentTabId());   // 现在落在哪个页签上（新窗口跟过去之后靠它确认）
+                        // 站点并发锁（内网浏览器方案 BR10）：开没开、等多久、这个页签的站点上有没有别的会话正在操作（取不到页签地址时只报开没开）
+                        JsonObject siteLock;
+                        try{siteLock=s.siteLockStatus();}catch(IOException unknownSite){siteLock=new JsonObject();siteLock.addProperty("timeoutMs",s.siteLockTimeoutMs());}
+                        state.add("siteLock",siteLock);
                         // 上一次动作之后这个页签又开了新窗口（比如定时器里的 window.open）：在这里补报，报过一次就不再报
                         JsonArray newTabs=s.pendingPopups();
                         if(newTabs.size()>0){state.add("newTabs",newTabs);state.addProperty("newTabHint","这个页签在上一次动作之后又开了新窗口；要操作用 switch_tab（传它的 targetId）");}
@@ -163,7 +171,15 @@ public class BrowserActionTool implements Tool {
                 // 到这里页签已经切成本会话绑定的那个：按它的状态把关（上面那次查的是会话当时的当前页签，可能是别的会话的）。
                 // 走会话的那一个：弹窗被用户自己关了的时候，被打断的动作要先收尾成带 resumeToken 的暂停，模型才有路可走
                 s.assertAutomaticAllowed();
-                return onPage(s,args);
+                // 写动作在站点并发锁里做（内网浏览器方案 BR10）：同一个站点上别的会话正在操作就排队，等到上限还没轮到就报错（没有执行）；读动作不排队
+                if(!SiteLockManager.isWrite(pageAction))return onPage(s,args);
+                return s.onSiteLock(new BrowserSession.TabCall<ToolResult>(){
+                    @Override public ToolResult run()throws IOException{
+                        try{return onPage(s,args);}
+                        catch(IOException e){throw e;}
+                        catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}
+                    }
+                });
             }catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}}
         });
     }

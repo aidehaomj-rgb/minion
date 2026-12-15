@@ -115,4 +115,11 @@ public class BuiltinSkillsDomainTest {
         assertTrue(body, body.contains("ensure_login") && body.contains("resumeToken") && body.contains("manualTakeover"));
         assertTrue(body, body.contains("不要替用户填账号密码") && body.contains("不要处理验证码"));
     }
+
+    /** 内网浏览器方案 BR10：开了站点锁时同一个站点上写动作排队，等到上限报错就稍后重试、不绕 */
+    @Test public void browserAutomationSkillKnowsAboutTheSiteLock() {
+        String body = find("browser-automation").instructions;
+        assertTrue(body, body.contains("siteLockTimeoutMs") && body.contains("写动作会排队") && body.contains("不要换别的办法绕"));
+        assertTrue(body, body.contains("读动作不排队"));
+    }
 }

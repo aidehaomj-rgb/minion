@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 浏览器工具配置弹窗：path / port / userDataDir / headless / timeoutMs / attach / dialogPolicy，以及站点策略（allowedOrigins / deniedOrigins）、
- * 危险动作（dangerousPatterns）和审计开关（内网浏览器方案 BR8，2026-12-15），全部读写 tools.json。
+ * 危险动作（dangerousPatterns）和审计开关（内网浏览器方案 BR8，2026-12-15），以及站点并发锁（siteLockTimeoutMs，BR10），全部读写 tools.json。
  * 保存即生效——BrowserPlugin.onConfigChanged() 会关掉 minion 自启的 Chrome 并按新配置重建
  * （已打开的页面会丢失，弹窗顶部有明确标注）；附着模式只断开自己的调试连接，不动用户自己的 Chrome。
  *
@@ -111,6 +111,9 @@ public class BrowserConfigDialog {
         dangerousPatterns.setPromptText("留空 = 不额外确认；点了会出事的文字，如 删除, 作废, 审批通过（css= 开头是选择器）");
         final CheckBox auditEnabled = new CheckBox("把浏览器动作记进审计（程序目录 .minion/browser/audit.jsonl，只记摘要：输入的文字只记长度）");
         auditEnabled.setSelected(cfg.auditEnabled);
+        // 站点并发锁（tools.json 的 browser.siteLockTimeoutMs；内网浏览器方案 BR10）：0 = 不加锁；开了之后同一个站点上别的会话在操作时，写动作最多等这么久
+        final TextField siteLock = new TextField(String.valueOf(cfg.siteLockTimeoutMs));
+        siteLock.setPromptText("0 = 不加锁；30000 = 同一个站点上别的会话在操作时，写动作最多排队等 30 秒");
 
         // 自己启动一个「可附着」的 Chrome 的命令：路径/端口/用户数据目录改了就跟着变
         final Label command = new Label();
@@ -164,6 +167,7 @@ public class BrowserConfigDialog {
                 PluginUi.row("拒绝站点:", deniedOrigins),
                 PluginUi.row("危险动作:", dangerousPatterns),
                 PluginUi.row("审计:", auditEnabled),
+                PluginUi.row("站点并发锁(ms):", siteLock),
                 attachHelp);
         d.getDialogPane().setContent(rows);
         d.getDialogPane().setPrefWidth(620);
@@ -173,6 +177,7 @@ public class BrowserConfigDialog {
         ok.addEventFilter(ActionEvent.ACTION, ev -> {
             String problem = validate(path.getText(), attach.isSelected(), port.getText(), timeoutMs.getText());
             if (problem.isEmpty()) problem = policyProblem(allowedOrigins.getText(), deniedOrigins.getText(), dangerousPatterns.getText());
+            if (problem.isEmpty()) problem = siteLockProblem(siteLock.getText());
             if (!problem.isEmpty()) {
                 showError(error, problem);
                 ev.consume();
@@ -189,6 +194,7 @@ public class BrowserConfigDialog {
             cfg.deniedOrigins = deniedOrigins.getText().trim();
             cfg.dangerousPatterns = dangerousPatterns.getText().trim();
             cfg.auditEnabled = auditEnabled.isSelected();
+            cfg.siteLockTimeoutMs = Integer.parseInt(siteLock.getText().trim());
             plugins.save();
             plugin.onConfigChanged();   // 关旧 Chrome + 按新配置懒建
         });
@@ -198,8 +204,16 @@ public class BrowserConfigDialog {
         allowedOrigins.textProperty().addListener((obs, o, n) -> hideError(error));
         deniedOrigins.textProperty().addListener((obs, o, n) -> hideError(error));
         dangerousPatterns.textProperty().addListener((obs, o, n) -> hideError(error));
+        siteLock.textProperty().addListener((obs, o, n) -> hideError(error));
 
         d.showAndWait();
+    }
+
+    /** 站点并发锁那一框（内网浏览器方案 BR10）：必须是 0 或正整数（0 = 不加锁）；没问题返回空串 */
+    static String siteLockProblem(String text) {
+        String value = text == null ? "" : text.trim();
+        if (!value.matches("[0-9]{1,9}")) return "站点并发锁(ms) 必须是 0 或正整数（0 = 不加锁），未保存";
+        return "";
     }
 
     /** 站点策略 / 危险动作三个框写错了的那句话（没写错是空串）：清单写错了按「全部拒绝」生效，所以保存前就拦下来 */

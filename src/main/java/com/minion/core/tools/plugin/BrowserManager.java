@@ -5,6 +5,7 @@ import com.minion.core.tools.browser.BrowserPolicy;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
+import com.minion.core.tools.browser.SiteLockManager;
 
 import java.nio.file.Paths;
 
@@ -69,6 +70,8 @@ public class BrowserManager {
             session = new BrowserSession(launcher, new CdpClient(10000, config.timeoutMs));
             session.setDialogPolicy(config.dialogPolicy);   // 页面弹窗：停下来问，还是替用户点确定 / 取消
             session.setPolicy(BrowserPolicy.parse(config.allowedOrigins, config.deniedOrigins, config.dangerousPatterns));   // 站点策略 / 危险动作（BR8）
+            // 站点并发锁（内网浏览器方案 BR10）：整个 JVM 共用的那一份，各会话都挂在它上面；等多久按 tools.json（0 = 不加锁）
+            session.setSiteLock(SiteLockManager.shared(), config.siteLockTimeoutMs);
         }
         return session;
     }

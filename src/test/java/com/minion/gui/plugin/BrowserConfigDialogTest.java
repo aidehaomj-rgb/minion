@@ -115,6 +115,19 @@ public class BrowserConfigDialogTest {
                 BrowserConfigDialog.launcherFor("", 1, "").attachCommand("x").get(2));
     }
 
+    /** 站点并发锁那一框（内网浏览器方案 BR10）：0 = 不加锁，正整数是写动作最多等多少毫秒；空的、负数、不是数字都在保存前拦下来 */
+    @Test
+    public void theSiteLockBoxTakesZeroOrAWholeNumberOfMilliseconds() {
+        assertEquals("", BrowserConfigDialog.siteLockProblem("0"));
+        assertEquals("", BrowserConfigDialog.siteLockProblem(" 30000 "));
+        assertEquals("", BrowserConfigDialog.siteLockProblem("500"));
+        assertTrue(BrowserConfigDialog.siteLockProblem("").contains("站点并发锁"));
+        assertTrue(BrowserConfigDialog.siteLockProblem("-1").contains("0 = 不加锁"));
+        assertTrue(BrowserConfigDialog.siteLockProblem("abc").contains("未保存"));
+        assertTrue(BrowserConfigDialog.siteLockProblem("1.5").contains("未保存"));
+        assertTrue(BrowserConfigDialog.siteLockProblem(null).contains("未保存"));
+    }
+
     /** 连点两下「启动浏览器」：上一次还没回来时第二次不起（否则第二个实例会因为用户数据目录被占着马上退出，报出来还像是启动失败）；回来了再点才起 */
     @Test
     public void aSecondClickWhileTheFirstLaunchIsStillRunningDoesNotStartAnother() {

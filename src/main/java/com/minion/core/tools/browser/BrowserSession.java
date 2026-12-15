@@ -107,6 +107,9 @@ public class BrowserSession {
     private volatile BrowserPolicy policy = BrowserPolicy.none();
     /** 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。公开方法都是 synchronized 的，普通字段就够 */
     private boolean leaving;
+    /** 站点并发锁（内网浏览器方案 BR10）：tools.json 的 browser.siteLockTimeoutMs，<= 0 = 不加锁。默认 = 整个 JVM 共用的那一份、没开 */
+    private volatile SiteLockManager siteLocks = SiteLockManager.shared();
+    private volatile long siteLockTimeoutMs = 0;
 
     // ==================== 新窗口 / popup 跟踪（内网浏览器方案 BR4，2026-12-15） ====================
     /** 发现到的一个页面 target（只记 type=page）：最新的 targetInfo、第一次看到的时间、是不是已经关了 */
@@ -276,6 +279,41 @@ public class BrowserSession {
 
     /** 现在生效的站点策略 */
     public BrowserPolicy policy() { return policy; }
+
+    // ==================== 站点并发锁（内网浏览器方案 BR10，2026-12-15） ====================
+
+    /** 站点并发锁（BrowserManager 建会话时按 tools.json 设）：{@code timeoutMs} <= 0 = 不加锁；{@code locks} 为 null 用共用的那一份 */
+    public void setSiteLock(SiteLockManager locks, long timeoutMs) {
+        this.siteLocks = locks == null ? SiteLockManager.shared() : locks;
+        this.siteLockTimeoutMs = Math.max(0L, timeoutMs);
+    }
+
+    /** 写动作在同一个站点的锁上最多等多久（毫秒）；0 = 没开站点锁 */
+    public long siteLockTimeoutMs() { return siteLockTimeoutMs; }
+
+    /** 这个会话用的站点锁（诊断 / 测试用；改配置请走 {@link #setSiteLock}） */
+    public SiteLockManager siteLocks() { return siteLocks; }
+
+    /**
+     * 在当前页签所在站点的锁里跑一段写动作（{@link SiteLockManager}）：没开、或者不知道在哪个站点上（空白页、file:）就直接跑；
+     * 别的会话正拿着这个站点的锁就排队，等到上限还没轮到抛 IOException（说清哪个站点、等了多久、没有执行）。
+     * 调用方已经过了暂停 / 策略那一关；这里只管「同一个站点不并着写」
+     */
+    public <T> T onSiteLock(final TabCall<T> call) throws IOException {
+        return siteLocks.run(SiteLockManager.site(tabUrl(current)), siteLockTimeoutMs, call::run);
+    }
+
+    /** 给 status 看的：开没开、等多久、当前页签在哪个站点、那个站点现在有没有人拿着 / 几个在排队 */
+    JsonObject siteLockStatus() throws IOException {
+        JsonObject out = new JsonObject();
+        out.addProperty("timeoutMs", siteLockTimeoutMs);
+        if (siteLockTimeoutMs <= 0) return out;
+        String site = SiteLockManager.site(tabUrl(current));
+        out.addProperty("site", site);
+        out.addProperty("heldByAnother", !site.isEmpty() && siteLocks.held(site));
+        out.addProperty("queued", siteLocks.queued(site));
+        return out;
+    }
 
     /** 这个地址按策略放不放行；不放行就抛，说明是哪个站点、撞了哪个清单、怎么办 */
     void checkSitePolicy(String url) throws IOException {

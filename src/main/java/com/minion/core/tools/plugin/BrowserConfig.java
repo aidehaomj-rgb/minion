@@ -39,6 +39,13 @@ public class BrowserConfig {
     public String dangerousPatterns = "";
     /** 浏览器动作审计：每次工具调用往 <程序目录>/.minion/browser/audit.jsonl 追加一行摘要（输入的文字只记长度）。默认开 */
     public boolean auditEnabled = true;
+    /**
+     * 站点并发锁（内网浏览器方案 BR10，2026-12-15）：同一个站点（scheme://host[:port]）上别的操作正拿着站点的锁时，写动作
+     * （click / type / select / upload / paginate / 富表单动作）最多排队等多少毫秒，等到上限还没轮到就报错（没有执行）；读动作不走这把锁。
+     * 0（默认）= 不加锁；方案建议开了之后用 30000。负数按 0。今天的工具层里所有浏览器调用本来就共用一把会话锁，所以经由工具动作时
+     * 它不会真的产生排队（见 {@link com.minion.core.tools.browser.SiteLockManager}）；给批量作业（BR17）和多站点并行（P4-3）用。
+     */
+    public int siteLockTimeoutMs = 0;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -55,6 +62,7 @@ public class BrowserConfig {
         c.deniedOrigins = deniedOrigins;
         c.dangerousPatterns = dangerousPatterns;
         c.auditEnabled = auditEnabled;
+        c.siteLockTimeoutMs = siteLockTimeoutMs;
         return c;
     }
 
@@ -73,5 +81,6 @@ public class BrowserConfig {
         this.deniedOrigins = other.deniedOrigins;
         this.dangerousPatterns = other.dangerousPatterns;
         this.auditEnabled = other.auditEnabled;
+        this.siteLockTimeoutMs = other.siteLockTimeoutMs;
     }
 }

@@ -83,6 +83,21 @@ public class ToolStoreTest {
         assertTrue(s2.dbConfig("oracle").dataSources.isEmpty());
     }
 
+    /** 站点并发锁（内网浏览器方案 BR10）：旧 tools.json 里没有这个键 = 0（不加锁）；写了正整数原样往返；手改成负数按 0 */
+    @Test
+    public void siteLockTimeoutIsOffByDefaultRoundTripsAndNegativeMeansOff() throws Exception {
+        Path d = dir();
+        ToolStore s = ToolStore.load(d);
+        assertEquals("旧文件里没有这个键：不加锁", 0, s.browserConfig().siteLockTimeoutMs);
+        assertTrue("默认生成的文件里写着 0", new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8).contains("\"siteLockTimeoutMs\": 0"));
+        s.browserConfig().siteLockTimeoutMs = 30000;
+        s.save();
+        assertEquals(30000, ToolStore.load(d).browserConfig().siteLockTimeoutMs);
+        String handEdited = new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8).replace("\"siteLockTimeoutMs\": 30000", "\"siteLockTimeoutMs\": -5");
+        Files.write(d.resolve("tools.json"), handEdited.getBytes(StandardCharsets.UTF_8));
+        assertEquals("负数按 0", 0, ToolStore.load(d).browserConfig().siteLockTimeoutMs);
+    }
+
     @Test
     public void loadCorruptFileBacksUpAndRebuilds() throws Exception {
         Path d = dir();
