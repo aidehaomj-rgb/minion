@@ -21,7 +21,8 @@
 | BR2 | 离线夹具服务器与夹具页 | 完成（只有测试代码；本机 Chrome 159 无头实例上冒烟 7 项） | — |
 | BR3 | JS 弹窗 | 完成（本机 Chrome 159：alert / confirm / prompt 不再卡住，`dialog_accept` / `dialog_dismiss` 之后接着核对回执；离开确认挡住导航时同样立刻回来，处理后导航继续 / 留在原页） | 未开始 |
 | BR4 | 新窗口 / popup 跟踪 | 完成（本机 Chrome 159：新页签在点击结果里带出来、`follow` / `switch_tab` 能跟过去、被拦的 `window.open` 报出来、自己关掉的页签会解绑） | 未开始 |
-| BR5–BR7 | 富控件、等待、下载与导出 | 未开始 | 未开始 |
+| BR5 | 富表单控件 | 完成（本机 Chrome 159：原生 select 按值 / 文字 / 序号选、自定义下拉点开等选项点中回读、复选框 / 单选框幂等勾选、清空、回车 / Tab / 方向键、contenteditable 整段替换、日期框按类型校验格式；每个动作都回读） | 未开始 |
+| BR6–BR7 | 等待、下载与导出 | 未开始 | 未开始 |
 | BR8–BR10 | 站点策略 / 审计、登录态与接管、站点锁 | 未开始 | 未开始 |
 | BR11–BR14 | 零配置、browser 子 Agent、浏览器面板、运行面板 | 未开始 | 未开始 |
 | BR15–BR19 | 站点档案、流程、批量、定时、夹具集 | 未开始 | 未开始 |
@@ -37,6 +38,7 @@
 | BR3：JS 弹窗 | 动手前的探针：没有这一包时点下会弹 alert 的按钮，`Input.dispatchMouseEvent` 卡到 20 秒超时，清理命令再各卡 20 秒（60 秒后进入「结果不确定」暂停）。`BrowserDialogTest` 10 项在本机 Chrome 159 上全过：点击约 1 秒内带回弹窗内容、弹窗开着时别的动作被挡、`dialog_accept` 之后页面拿到 `confirm|true` 且回执核对通过、`dialog_dismiss` 之后是 `confirm|false`、prompt 的文字到了页面、`accept` / `dismiss` 两种策略各走各的、挂了离开确认的页面导航时 `open` 立刻带回 `beforeunload` 弹窗——`dialog_accept` 之后到了新页面、`dialog_dismiss` 之后留在原页且页面照常可用。**没有验**：Chrome 109；真实 OA 的确认弹窗；跨进程 iframe 里的弹窗 | 实施记录第二十九节 |
 | BR4：新窗口 / popup 跟踪 | 动手前的探针（独立小程序 + 自己起的无头实例）：原生点击里开的 target=_blank 链接和 `window.open` 都报 `Target.targetCreated` 且带 `openerId`（新页签的地址一开始是空的）；同一次点击里第二个 `window.open` 被拦，被拦时 CDP 没有任何事件或日志；点击后延迟 1 秒的 `window.open` **不**被拦（无头模式下定时器还会被延后）；脚本点击带不动 target=_blank 链接、`window.open` 一律被拦；`Target.setDiscoverTargets` 会把所有类型的 target 都报出来。`BrowserPopupTest` 7 项在本机 Chrome 159 上全过：链接和 `window.open` 开的新页签在点击结果里带出来、`follow` 跟过去、第二个被拦的报 `popupBlocked`、定时器里更晚开的挂到 `status`、选择器路径的拒绝和被拦提示、`switch_tab` 的 `index` / `opener`、绑定的页签自己关掉后解绑回落。**没有验**：Chrome 109；真实 OA 的「详情 / 打印」新窗口；跨进程 iframe 里调用的 `window.open`（只装得到顶层文档的观察器） | 实施记录第三十节 |
 | 本机 Chrome 159 无头实例上的真实 CDP 链路（弹窗、新窗口、富控件……） | 既有 10 项（iframe、原生输入、上传、页签隔离、附着）通过；弹窗、新窗口、富控件等 BR3 起才有 | BR2 起 |
+| BR5：富表单控件 | 动手前的探针（独立小程序 + 自己起的无头实例）：AX 树里原生 `<select>` 是 combobox 带 option 子节点、`<input type=date>` 是一个角色为 `Date` 的节点加一个按钮和三个数字框、contenteditable 的 div 是 `generic` 且带 `editable=richtext`（不进快照）；选择器路径原来的 `type` 打到 contenteditable 上只挂了一个 `value` 展示属性、页面文字没变、还向页面派发了带旧文字的 input 事件；日期框写 `2026/12/15` 被浏览器静默清空、键盘和 `Input.insertText` 都打不进日期框、数字框所在内部 shadow root 的 host 就是那个 input；`Input.dispatchKeyEvent` 的 Enter / Tab / Escape / 方向键 / 空格页面都收到 isTrusted 的 keydown、Shift+Tab 退到上一个输入框、单个字符能打进去；全选后 `Input.insertText("")` 能清空输入框和 contenteditable；原生点击复选框 / 单选框、`li[role=option]` 都生效；`role=combobox` 的元素在 AX 快照里没有名字（Chrome 不从内容给它算名字），没有 role 的 div 不进快照。`BrowserFormControlsTest` 30 项在本机 Chrome 159 上全过（下拉 13、复选框 / 单选框 3、清空 / 按键 7、type 3、版本 / 失败后状态 / 密码 3，另有日期框引用 1）。**没有验**：Chrome 109（`Date` 这个角色名、`editable` 属性、shadow root 的 host 在 109 上是不是一样）；真实 OA 的自定义下拉（layui / Element / Ant Design 这类只在夹具的两种写法上验过）；跨进程 iframe 里的表单控件；级联、树选择、多选标签 | 实施记录第三十一节 |
 
 ## 三、内网验收表（Win7 SP1 x64 + Chrome 109 + 真实 OA / 一个业务页）
 
@@ -86,6 +88,8 @@
 - `Page.javascriptDialogOpening` 期间 `Runtime.evaluate` 会阻塞到命令超时——实现里先查事件再报错；109 上的事件时序未实测。
 - UKey / 证书 / SSO 插件：CDP 只驱动页面 DOM，不解决证书与驱动安装；由用户先登录好（附着模式）或人工接管。
 - `DOMSnapshot.captureSnapshot` 不返回 layout，不依赖它算可见性（沿用 `noLayout` 降级）。
+- **既有行为、BR5 没改、要你定**：页面上一旦有可见的密码框，登录检测（`BrowserReliability.core` 的 `authRequired`）就把所有页面动作挡下来（`waiting_user`，提示「检测到可见登录/验证码控件」）。带密码字段的业务表单（改密码、用印密码之类）因此填不了；内网验收第 9 行如果碰上这种表单会卡在这里。
+- 富表单动作（BR5）只在本机 Chrome 159 上验过；109 上日期框的角色名、contenteditable 的 `editable` 属性、内部字段的 shadow root 是不是一样，都不知道。角色名对不上只是日期框自己没有引用（里面的数字框照样有，`type` 时 ref 给「年」字段也能写）。
 
 ## 七、回滚
 

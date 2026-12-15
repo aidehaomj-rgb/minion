@@ -54,7 +54,9 @@ public final class BuiltinSkills {
         out.add(skill("browser-automation","登录网页、点击录入、抓取表格、截图和页面调试",
                 "浏览器任务优先用 Browser 导航、BrowserAction语义动作定位/点击/输入/提取，必要时 BrowserScreenshot 和 BrowserDebug 验证。\n"
               + "先读取页面状态再操作；元素选择器优先 id/name/aria-label，避免脆弱的深层 nth-child。提交、删除、付款等外部副作用操作前向用户确认。"
-              + "当前单页表格用BrowserAction table_export导出CSV并设expectedRecords验收；多页用paginate保留唯一键、页码和覆盖证据。上传/下载以页面回执和文件状态为准，配置成功不等于业务完成；登录态复用专用 browser.userDataDir。"));
+              + "当前单页表格用BrowserAction table_export导出CSV并设expectedRecords验收；多页用paginate保留唯一键、页码和覆盖证据。上传/下载以页面回执和文件状态为准，配置成功不等于业务完成；登录态复用专用 browser.userDataDir。\n"
+              + "表单：下拉用select_option（按值、文字或index），勾选用check / uncheck（已经是对的就不再点），清空用clear，回车/方向键用press_key，日期框写yyyy-mm-dd；每个动作的结果都带回读（value / checked / 选项文字），对不上按报错处理，不要当成已填。"
+              + "级联、树选择、多选标签这类复合控件不硬编码：click展开 → ax_snapshot取选项 → click目标，一步一步做，每步看回读。"));
         out.add(skill("web-development","在内网构建可离线运行的网页、后台服务和桌面可访问页面",
                 "开发网页时先检查现有项目技术栈。Win7/Python3.7 优先使用兼容版本的 Flask/FastAPI(旧版)或纯 HTML/CSS/JS；不要默认安装最新依赖。\n"
               + "实现后启动本地服务，用 Browser 打开并实际检查关键交互、控制台和网络错误。交付启动/停止脚本、依赖清单和内网访问说明；不得擅自发布公网。"));

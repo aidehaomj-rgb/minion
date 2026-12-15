@@ -16,6 +16,9 @@ label { display: block; margin: 6px 0; }
 </head>
 <body>
 <h1>表单控件夹具</h1>
+<!-- 页面上一直看得见的普通列表（没有任何 role，排在下面的下拉前面）：自定义下拉展开之后找选项，只认「展开之后才出现的 li / dd」，
+     不能把它也算进去。点它的项只回传一条记录 -->
+<ul id="navlist"><li>导航一</li><li>导航二</li><li>导航三</li></ul>
 <label>原生下拉 <select id="native"><option value="">请选择</option><option value="bj">北京</option><option value="sh">上海</option></select></label>
 <div class="dropdown" id="dd">
   <div class="face" id="ddBtn" role="button" tabindex="0" aria-haspopup="listbox" aria-expanded="false">请选择部门</div>
@@ -23,8 +26,13 @@ label { display: block; margin: 6px 0; }
     <li role="option" data-value="fin">财务部</li>
     <li role="option" data-value="hr">人力资源部</li>
     <li role="option" data-value="it">信息中心</li>
+    <li role="option" data-value="off" aria-disabled="true">停用的选项</li>
   </ul>
 </div>
+<!-- 一直看得见、带 role=option 的东西（菜单里的）：不是哪个下拉的选项，找选项时要排除 -->
+<ul id="menu" role="menu" style="position:fixed;right:8px;top:8px;width:120px;margin:0;padding:0;list-style:none;border:1px solid #ccc;background:#fff">
+  <li role="option" id="fakeOption">菜单里的假选项</li>
+</ul>
 <label><input type="checkbox" id="cb1"> 复选框A</label>
 <label><input type="checkbox" id="cb2" checked> 复选框B（初始勾选）</label>
 <label><input type="radio" name="r" id="r1" value="a"> 单选A</label>
@@ -33,6 +41,22 @@ label { display: block; margin: 6px 0; }
 <div id="ce" contenteditable="true">可编辑文本</div>
 <label>文本 <input id="text" value="旧值"></label>
 <label>搜索 <input id="search" autocomplete="off"></label>
+<!-- BR5（富表单控件）加的：没有 role 的自研下拉、富文本框、多行、会弹确认框的搜索框、日期时间、点了也不出选项的下拉、
+     页面会把值填回去的框、聚焦不了的按钮。密码框在 password.html（页面上有可见的密码框时登录检测会挡下所有页面动作） -->
+<div class="dropdown" id="dd2">
+  <div class="face" id="dd2Btn">请选择城市</div>
+  <ul class="menu" id="dd2Menu">
+    <li data-value="gz">广州</li>
+    <li data-value="sz">深圳</li>
+  </ul>
+</div>
+<div id="rte" role="textbox" aria-label="富文本" contenteditable="true" style="border:1px solid #999;min-height:24px;width:240px">富文本旧内容</div>
+<label>多行 <textarea id="area">旧的多行内容</textarea></label>
+<label>确认搜索 <input id="confirmSearch" autocomplete="off"></label>
+<label>日期时间 <input type="datetime-local" id="dtl"></label>
+<div id="dd3Btn" class="face" role="combobox" aria-haspopup="listbox" aria-expanded="false" style="border:1px solid #999;padding:4px 8px;width:204px">点了也不出选项</div>
+<label>改不掉 <input id="stubborn" value="改不掉"></label>
+<div id="frozen" role="button">冻住的按钮</div>
 <div id="log">init</div>
 <script>
 (function () {
@@ -42,6 +66,7 @@ label { display: block; margin: 6px 0; }
     try { fetch('/__report/form', { method: 'POST', body: s }); } catch (e) { }
   }
   var dd = document.getElementById('dd'), ddBtn = document.getElementById('ddBtn');
+  var dd3Btn = document.getElementById('dd3Btn');
   function toggle(open) { dd.classList.toggle('open', open); ddBtn.setAttribute('aria-expanded', open ? 'true' : 'false'); }
   ddBtn.addEventListener('click', function () { toggle(!dd.classList.contains('open')); });
   ddBtn.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(true); } });
@@ -54,7 +79,10 @@ label { display: block; margin: 6px 0; }
       report('dd|' + li.getAttribute('data-value'));
     });
   });
-  document.addEventListener('click', function (e) { if (!dd.contains(e.target)) toggle(false); });
+  document.addEventListener('click', function (e) {
+    if (!dd.contains(e.target)) toggle(false);
+    if (!dd2.contains(e.target)) toggle2(false);
+  });
   ['native', 'cb1', 'cb2', 'r1', 'r2', 'date', 'text'].forEach(function (id) {
     document.getElementById(id).addEventListener('change', function () {
       var el = this;
@@ -63,6 +91,26 @@ label { display: block; margin: 6px 0; }
   });
   document.getElementById('ce').addEventListener('input', function () { report('input|ce|' + this.textContent); });
   document.getElementById('search').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); report('search|' + this.value); } });
+  // BR5 加的控件的回传
+  var dd2 = document.getElementById('dd2'), dd2Btn = document.getElementById('dd2Btn');
+  function toggle2(open) { dd2.classList.toggle('open', open); }
+  dd2Btn.addEventListener('click', function () { toggle2(!dd2.classList.contains('open')); });
+  Array.prototype.forEach.call(document.querySelectorAll('#dd2Menu li'), function (li) {
+    li.addEventListener('click', function () { dd2Btn.textContent = li.textContent; toggle2(false); report('dd2|' + li.getAttribute('data-value')); });
+  });
+  dd3Btn.addEventListener('click', function () { });   // 看着像下拉，点了什么都不出
+  Array.prototype.forEach.call(document.querySelectorAll('#navlist li'), function (li) {
+    li.addEventListener('click', function () { report('nav|' + li.textContent); });
+  });
+  ['area', 'dtl'].forEach(function (id) {
+    document.getElementById(id).addEventListener('change', function () { report('change|' + id + '|' + this.value); });
+  });
+  document.getElementById('rte').addEventListener('input', function () { report('input|rte|' + this.textContent); });
+  // 页面自己会把值填回去的框：清空之后读回来的还是原值
+  document.getElementById('stubborn').addEventListener('input', function () { this.value = '改不掉'; });
+  document.getElementById('confirmSearch').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); var ok = confirm('确认搜索？'); report('confirm|' + (ok ? 'accepted' : 'dismissed') + '|' + this.value); }
+  });
 })();
 </script>
 </body>

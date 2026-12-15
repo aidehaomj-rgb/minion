@@ -25,6 +25,13 @@ import java.util.Set;
 public final class AccessibilitySnapshot {
 
     public static final int MAX_REFS = 400;
+    /**
+     * 日期 / 时间输入框自己的角色（内网浏览器方案 BR5，2026-12-15）。Chrome 159 报的是 Date；别的版本 / 类型的写法一并收着，
+     * 对不上也只是这个节点没有引用（里面的数字框照样有）。都按小写比对。
+     */
+    private static final Set<String> DATE_ROLES = new HashSet<String>(Arrays.asList(
+            "date", "datetime", "datetimelocal", "time", "month", "week",
+            "inputtime", "inputdate", "inputdatetime", "inputmonth", "inputweek"));
     private static final Set<String> INTERACTIVE = new HashSet<String>(Arrays.asList(
             "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
             "tab", "menuitem", "switch", "slider", "spinbutton", "option", "listbox"));
@@ -32,6 +39,10 @@ public final class AccessibilitySnapshot {
             "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
             "tab", "menuitem", "row", "heading", "table", "grid", "switch", "slider",
             "spinbutton", "option", "listbox"));
+    static {
+        INTERACTIVE.addAll(DATE_ROLES);
+        SEMANTIC.addAll(DATE_ROLES);
+    }
 
     private final long version;
     private final String pageVersion;
@@ -181,11 +192,12 @@ public final class AccessibilitySnapshot {
             for (JsonObject node : byNodeId.values()) {
                 if (bool(node, "ignored", false)) continue;
                 String role = valueObject(node, "role");
-                if (!SEMANTIC.contains(role)) continue;
+                String roleKey = role == null ? "" : role.toLowerCase(Locale.ROOT);
+                if (!SEMANTIC.contains(roleKey)) continue;
                 String name = clip(stringObject(node, "name"), 180);
                 String value = valueOf(node);
                 Integer backendNodeId = integer(node, "backendDOMNodeId");
-                if (INTERACTIVE.contains(role) && (backendNodeId == null || backendNodeId <= 0)) continue;
+                if (INTERACTIVE.contains(roleKey) && (backendNodeId == null || backendNodeId <= 0)) continue;
                 if (!INTERACTIVE.contains(role) && name.isEmpty() && value.isEmpty()) continue;
                 if (propertyBool(node, "hidden") || propertyBool(node, "invisible")) continue;
                 if (refs.size() >= MAX_REFS) {
@@ -203,7 +215,7 @@ public final class AccessibilitySnapshot {
                 ref.name = name;
                 ref.value = clip(value, 160);
                 ref.backendNodeId = backendNodeId == null ? 0 : backendNodeId;
-                ref.interactive = INTERACTIVE.contains(role);
+                ref.interactive = INTERACTIVE.contains(roleKey);
                 ref.disabled = propertyBool(node, "disabled");
                 ref.checked = propertyBooleanObject(node, "checked");
                 ref.rect = ref.backendNodeId > 0 ? rects.get(ref.backendNodeId) : null;

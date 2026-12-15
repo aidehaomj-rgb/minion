@@ -79,4 +79,12 @@ public class BuiltinSkillsDomainTest {
         assertTrue(find("intranet-maintenance").instructions.contains("readOnly=true"));
         assertTrue(find("browser-automation").instructions.contains("table_export"));
     }
+
+    /** 内网浏览器方案 BR5：表单动作和复合控件的标准步骤写进技能正文 */
+    @Test public void browserAutomationSkillKnowsTheFormActionsAndTheStepByStepRule() {
+        String body = find("browser-automation").instructions;
+        assertTrue(body, body.contains("select_option") && body.contains("check / uncheck") && body.contains("press_key") && body.contains("yyyy-mm-dd"));
+        assertTrue("复合控件不硬编码，按步骤来", body.contains("click展开 → ax_snapshot取选项 → click目标"));
+        assertTrue("回读对不上不能当成已填", body.contains("不要当成已填"));
+    }
 }

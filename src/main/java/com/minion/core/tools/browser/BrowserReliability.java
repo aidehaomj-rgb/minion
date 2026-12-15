@@ -94,6 +94,9 @@ final class BrowserReliability {
         String expected = text(args, "expectedVersion");
         if ("click".equals(action) && expected.isEmpty()) throw new IOException("click 需要 status/wait 返回的 expectedVersion 和 receiptSelector；未执行");
         if (!expected.isEmpty() && !expected.equals(text(before, "pageVersion"))) throw new IOException("stale_page: 页面版本改变，请重新观察；未执行");
+        if (BrowserSession.FORM_ACTIONS.contains(action)) return formAction(action, args, before, timeout);
+        if ("type".equals(action) && BrowserForm.isDateType(text(before, "inputType")))
+            BrowserForm.checkDate(text(before, "inputType"), text(args, "value"));   // 格式不对的日期浏览器会静默清空：发出去之前就拦下
         String receiptSelector = text(args, "receiptSelector");
         if ("click".equals(action)) {
             // 在新窗口打开的链接 / 表单：这里的点击是脚本点击（e.click()），点了也不会有反应。动作还没发出去，明确说清楚（内网浏览器方案 BR4）
@@ -109,7 +112,10 @@ final class BrowserReliability {
         }
         String operation;
         if ("click".equals(action)) operation = "e.click();";
-        else if ("type".equals(action)) operation = "e.focus();var pd=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');if(pd&&pd.set)pd.set.call(e,"+js(text(args,"value"))+");else e.value="+js(text(args,"value"))+";e.dispatchEvent(new d.defaultView.Event('input',{bubbles:true}));e.dispatchEvent(new d.defaultView.Event('change',{bubbles:true}));";
+        // contenteditable 先全选内容、由调用方接着用原生 insertText 换掉整段文字（脚本只挂得上属性、写不进文字——BR5 修的 bug）
+        else if ("type".equals(action)) operation = "var ce=!!(e.isContentEditable||e.getAttribute('contenteditable')!==null);e.focus();"
+                + "if(ce){var sw=d.defaultView.getSelection();if(sw&&sw.selectAllChildren)sw.selectAllChildren(e);return {executed:true,contentEditable:true,before:String(e.textContent||'').slice(0,300)};}"
+                + "var pd=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');if(pd&&pd.set)pd.set.call(e,"+js(text(args,"value"))+");else e.value="+js(text(args,"value"))+";e.dispatchEvent(new d.defaultView.Event('input',{bubbles:true}));e.dispatchEvent(new d.defaultView.Event('change',{bubbles:true}));";
         else if ("select".equals(action)) operation = "if(e.tagName!=='SELECT')throw Error('不是select控件');e.value="+js(text(args,"value"))+";if(e.value!=="+js(text(args,"value"))+")throw Error('选项不存在');e.dispatchEvent(new d.defaultView.Event('change',{bubbles:true}));";
         else throw new IOException("未知语义动作");
         // 在发送前上锁，即使 CDP 响应丢失，也绝不自动再次提交。
@@ -122,11 +128,22 @@ final class BrowserReliability {
                     + "if(info.pageVersion!==" + js(text(before,"pageVersion")) + ")throw Error('stale_page');"
                     + operation + "return {executed:true,before:info};")));
             if (!bool(result, "executed")) throw new IOException("动作未收到明确执行回执");
+            JsonObject finished = null;
+            if ("type".equals(action) && bool(result, "contentEditable")) {
+                session.insertText(text(args, "value"));   // 整段内容换成要写的文字（isTrusted 的 input 事件）
+                finished = run(frame, selector, "typeFinish", text(args, "value"), "");
+                if (!bool(finished, "executed") || (text(args, "value").trim().length() > 0 && text(finished, "value").trim().isEmpty()))
+                    throw new BrowserSession.FormFailure("文字没有写进这块可编辑区域（回读是空的）；只试了一次，没有重试");
+            }
             JsonObject after;
             if ("click".equals(action)) after = waitReceipt(receiptSelector, frame, text(args, "receiptText"), timeout);
             else after = probe(selector, frame, false);
             JsonObject receipt = new JsonObject(); receipt.addProperty("status", "passed"); receipt.addProperty("action", action);
             receipt.addProperty("selector", selector); receipt.add("before", before); receipt.add("after", after);
+            // 回读（BR5）：type / select 把值带回去；页面改写过输入的内容时标出来
+            if (finished != null) { receipt.addProperty("value", text(finished, "value")); receipt.addProperty("matchesValue", bool(finished, "matches")); }
+            else if ("type".equals(action) || "select".equals(action)) receipt.addProperty("value", text(after, "value"));
+            if (("type".equals(action) || "select".equals(action)) && !text(after, "inputType").isEmpty()) receipt.addProperty("inputType", text(after, "inputType"));
             receipt.addProperty("observedAt", System.currentTimeMillis());
             session.notePopups(popupWatch, receipt, false);   // 开没开新窗口、有没有 window.open 被拦
             JsonArray dialogs = session.dialogsSince(dialogMark);
@@ -142,6 +159,173 @@ final class BrowserReliability {
             session.noteInterrupted(action, args, receiptSelector, frame, timeout,
                     new CdpClient.DialogInterrupted("", stuck.dialog, -1, ""));
             return BrowserSession.waitingForDialog(stuck.dialog, "selector_" + action);
+        } catch (BrowserSession.FormFailure known) {
+            uncertain = ""; throw known;   // 结果是明确的（文字没写进去）：不暂停、不重试
+        } catch (IOException e) {
+            pause("动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
+            throw new IOException(state().toString(), e);
+        }
+    }
+
+    /** 在选择器选中的元素上跑页面里那段表单函数（BrowserForm.FN）的某一步，按值返回 */
+    private JsonObject run(String frame, String selector, String what, String... args) throws IOException {
+        return object(session.inspect(BrowserForm.script(frame, selector, false, what,
+                args.length > 0 ? args[0] : "", args.length > 1 ? args[1] : "")));
+    }
+
+    private static boolean hasRect(JsonObject o) {
+        return o.has("rect") && o.get("rect").isJsonObject() && o.getAsJsonObject("rect").get("width").getAsDouble() > 0
+                && o.getAsJsonObject("rect").get("height").getAsDouble() > 0;
+    }
+
+    private static void clickCenter(BrowserSession session, JsonObject o) throws IOException {
+        JsonObject rect = o.getAsJsonObject("rect");
+        session.clickAt(rect.get("x").getAsDouble() + rect.get("width").getAsDouble() / 2, rect.get("y").getAsDouble() + rect.get("height").getAsDouble() / 2);
+    }
+
+    private static String describe(JsonObject toggle) {
+        String role = text(toggle, "role"), type = text(toggle, "type");
+        return text(toggle, "tag") + (role.isEmpty() ? "" : " role=" + role) + (type.isEmpty() ? "" : " type=" + type);
+    }
+
+    /**
+     * 选择器路径的富表单动作（内网浏览器方案 BR5）：页面里的操作都走 {@link BrowserForm#FN} 那一段函数。自定义下拉的展开、点选，
+     * 以及复选框的点击，在主文档里拿得到位置、命中测试过得去就用原生鼠标，否则脚本 click（子 frame 的坐标要换算，不发原生鼠标）。
+     * before 为 null = 没有目标（只有 press_key 可以：按键发给当前聚焦的元素）。
+     */
+    JsonObject formAction(String action, JsonObject args, JsonObject before, int timeout) throws IOException {
+        assertAutomaticAllowed();
+        String selector = before == null ? "" : text(args, "selector"), frame = before == null ? "" : text(args, "frameSelector");
+        if (before == null && !"press_key".equals(action)) throw new IOException(action + " 需要 selector 参数");
+        String value = text(args, "value");
+        int index = integer(args, "index", 0);
+        boolean want = "check".equals(action);
+        BrowserKeys.Press press = "press_key".equals(action) ? BrowserKeys.parse(text(args, "key"), text(args, "modifiers")) : null;   // 不认识的按键：还没发出去就报错
+        if (want || "uncheck".equals(action)) {
+            JsonObject toggle = run(frame, selector, "toggle");
+            if (!bool(toggle, "executed")) throw new BrowserSession.FormFailure("这个元素不是复选框 / 单选框（" + describe(toggle) + "）；未执行");
+            if (!want && bool(toggle, "radio")) throw new BrowserSession.FormFailure("单选框取消不了勾选；要换选项请对另一个单选框 check；未执行");
+            if (bool(toggle, "checked") == want) {   // 已经是想要的状态：不点
+                JsonObject out = new JsonObject();
+                out.addProperty("status", "already_satisfied"); out.addProperty("actionExecuted", false);
+                out.addProperty("action", action); out.addProperty("selector", selector); out.addProperty("checked", want);
+                return out;
+            }
+        }
+        List<BrowserForm.Option> nativeOptions = null;
+        BrowserForm.Pick nativePick = null;
+        if ("select_option".equals(action)) {
+            JsonObject element = run(frame, selector, "kind");
+            if (!bool(element, "select") && !bool(element, "marked") && !bool(args, "custom"))
+                throw new BrowserSession.FormFailure("这个元素不是原生 select，也不带下拉语义（没有 aria-haspopup / aria-expanded / role=combobox，"
+                        + "class 里也没有 select / dropdown / picker / combo）；确定它是自定义下拉就带 custom=true；未执行");
+            if (bool(element, "select")) {   // 原生 select 的选项现成就有：找不到就什么都还没发出去
+                nativeOptions = BrowserForm.options(run(frame, selector, "nativeOptions"));
+                nativePick = BrowserForm.pick(nativeOptions, value, index);
+                if (nativeOptions.get(nativePick.at).disabled)
+                    throw new BrowserSession.FormFailure("选项「" + nativeOptions.get(nativePick.at).text + "」是禁用的；没有点它");
+            }
+        }
+        int dialogMark = session.dialogMark();
+        uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
+        try {
+            JsonObject done = new JsonObject();
+            if (press != null) {
+                if (!selector.isEmpty() && !bool(run(frame, selector, "focus"), "focused"))
+                    throw new BrowserSession.FormFailure("聚焦不到这个元素，按键没有发出去；未执行");
+                if (before == null) run(frame, "", "active");   // 没有目标：先看一眼现在聚焦的是谁（顺带把连接建起来）
+                session.dispatchKey(press);
+                done = BrowserSession.keyReceipt(press, run(frame, "", "active"));
+            } else if ("clear".equals(action)) {
+                done = run(frame, selector, "clear");
+                if (!bool(done, "executed")) throw new BrowserSession.FormFailure("清空之后值还是「" + text(done, "value") + "」（页面可能不让清空）；只试了一次，没有重试");
+                done.remove("executed"); done.addProperty("cleared", true); done.addProperty("input", "js");
+            } else if (want || "uncheck".equals(action)) {
+                JsonObject element = run(frame, selector, "kind");
+                if (frame.isEmpty() && bool(element, "hit") && hasRect(element)) { clickCenter(session, element); done.addProperty("input", "native"); }
+                else {
+                    session.inspect(script(frame, selector, true, "e.click();return {executed:true};"));
+                    done.addProperty("input", "js");
+                }
+                JsonObject after = run(frame, selector, "toggle");
+                if (bool(after, "checked") != want)
+                    throw new BrowserSession.FormFailure("点了之后" + (want ? "没有勾上" : "没有取消勾选") + "（页面可能拦下了点击，或是要先展开的自定义控件）；只点了一次，没有重试");
+                done.addProperty("checked", want);
+                done.addProperty("changed", true);
+                done.addProperty("toggle", bool(after, "native") ? "native" : "aria");
+            } else {
+                JsonObject element = run(frame, selector, "kind");
+                if (nativePick != null) {
+                    BrowserForm.Option chosen = nativeOptions.get(nativePick.at);
+                    done = run(frame, selector, "nativeSet", String.valueOf(nativePick.at));
+                    if (!bool(done, "executed")) throw new BrowserSession.FormFailure("原生下拉没有接受第 " + chosen.index + " 个选项；没有改成别的选项");
+                    done.remove("executed");
+                    done.addProperty("kind", "native_select"); done.addProperty("input", "js"); done.addProperty("matchedBy", nativePick.by);
+                } else {
+                    String nonce = UUID.randomUUID().toString(), expandInput = "js";
+                    // aria-expanded=true 是已经开着：不再点（点了反而是收起）；没报 expanded 的一律点一下
+                    boolean open = element.has("expanded") && !element.get("expanded").isJsonNull() && element.get("expanded").getAsBoolean();
+                    if (!open) {
+                        run(frame, selector, "tag", "", nonce);   // 展开之前：把现在看得见的 li / dd 打上记号
+                        if (frame.isEmpty() && bool(element, "hit") && hasRect(element)) { clickCenter(session, element); expandInput = "native"; }
+                        else session.inspect(script(frame, selector, true, "e.click();return {executed:true};"));
+                    }
+                    int wait = Math.max(200, Math.min(timeout, BrowserSession.DROPDOWN_WAIT_MS));
+                    long end = deadline(wait);
+                    List<BrowserForm.Option> options;
+                    do {
+                        options = BrowserForm.options(run(frame, selector, "options", "", nonce));
+                        if (!options.isEmpty()) break;
+                        ArtifactVerifier.pause(50);
+                    } while (System.nanoTime() < end);
+                    if (options.isEmpty())
+                        throw new BrowserSession.FormFailure("点了展开，但没有等到选项出现（最多等了 " + wait + " 毫秒；只认 role=option，或者展开之后才出现的 li / dd）；"
+                                + "没有点任何选项。这类控件请按「click 展开 → ax_snapshot 取选项 → click 目标」一步步操作");
+                    // 找不到要的那一项：结果是明确的（只点了展开），不按「结果不确定」暂停
+                    BrowserForm.Pick pick;
+                    try { pick = BrowserForm.pick(options, value, index); }
+                    catch (IOException notFound) { throw new BrowserSession.FormFailure(notFound.getMessage() + "；只点了展开，没有点任何选项"); }
+                    BrowserForm.Option chosen = options.get(pick.at);
+                    if (chosen.disabled) throw new BrowserSession.FormFailure("选项「" + chosen.text + "」是禁用的；没有点它");
+                    String optionInput = "js";
+                    if (frame.isEmpty() && chosen.hit && chosen.width > 0 && chosen.height > 0) {
+                        session.clickAt(chosen.x + chosen.width / 2, chosen.y + chosen.height / 2);
+                        optionInput = "native";
+                    } else {
+                        JsonObject clicked = run(frame, selector, "clickAt", String.valueOf(chosen.index), nonce);
+                        if (!bool(clicked, "executed"))
+                            throw new BrowserSession.FormFailure("选项「" + chosen.text + "」还没点就不在了（列表变了）；没有点任何选项，请重新 ax_snapshot");
+                    }
+                    JsonObject face = run(frame, selector, "face");
+                    done.addProperty("kind", "custom");
+                    done.addProperty("input", optionInput);
+                    done.addProperty("expandInput", expandInput);
+                    done.addProperty("matchedBy", pick.by);
+                    JsonObject option = new JsonObject();
+                    option.addProperty("text", chosen.text); option.addProperty("value", chosen.value); option.addProperty("index", chosen.index);
+                    done.add("option", option);
+                    done.addProperty("display", text(face, "display"));
+                    if (face.has("expanded") && !face.get("expanded").isJsonNull()) done.addProperty("expanded", face.get("expanded").getAsBoolean());
+                }
+            }
+            JsonObject after = selector.isEmpty() ? null : probe(selector, frame, false);
+            JsonObject receipt = new JsonObject(); receipt.addProperty("status", "passed"); receipt.addProperty("action", action);
+            receipt.addProperty("selector", selector);
+            for (Map.Entry<String, JsonElement> field : done.entrySet()) receipt.add(field.getKey(), field.getValue());
+            if (before != null) receipt.add("before", before);
+            if (after != null) receipt.add("after", after);
+            receipt.addProperty("observedAt", System.currentTimeMillis());
+            JsonArray dialogs = session.dialogsSince(dialogMark);
+            if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
+            addReceipt(receipt); uncertain = ""; return receipt;
+        } catch (CdpClient.DialogInterrupted opened) {
+            session.noteInterrupted(action, args, "", frame, timeout, opened);
+            return BrowserSession.waitingForDialog(opened.dialog, "selector_" + action);
+        } catch (BrowserSession.DialogPending stuck) {
+            session.noteInterrupted(action, args, "", frame, timeout, new CdpClient.DialogInterrupted("", stuck.dialog, -1, ""));
+            return BrowserSession.waitingForDialog(stuck.dialog, "selector_" + action);
+        } catch (BrowserSession.FormFailure known) {
+            uncertain = ""; throw known;   // 结果是明确的：不暂停、不重试
         } catch (IOException e) {
             pause("动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
             throw new IOException(state().toString(), e);
@@ -201,6 +385,13 @@ final class BrowserReliability {
             + "var disabled=!!(e&&(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]')||e.getAttribute('aria-disabled')==='true'));"
             + "var auth=Array.prototype.some.call(d.querySelectorAll('input[type=password],iframe[src*=recaptcha],iframe[src*=hcaptcha],[data-sitekey],input[autocomplete=one-time-code]'),visible);"
             + "var info={pageVersion:version(topDoc)+'::'+version(d),url:d.location.href,title:d.title,matches:nodes.length,visible:v,interactive:v&&!disabled&&!!hit&&(e===hit||e.contains(hit)),disabled:disabled,authRequired:auth,text:e?String(e.innerText||e.textContent||'').slice(0,8000):''};"
+            // 富表单动作要用的几样（内网浏览器方案 BR5）：是什么控件、值是多少（密码框只回 ***，contenteditable 回文字）、勾没勾、位置
+            + "var it=e&&e.tagName==='INPUT'?String(e.type||'').toLowerCase():'';"
+            + "info.tag=e?String(e.tagName||''):'';info.role=e?String(e.getAttribute('role')||''):'';info.inputType=it;"
+            + "info.value=e?(it==='password'?(e.value?'***':''):String(e.isContentEditable?(e.textContent||''):(e.value!==undefined&&e.value!==null?e.value:'')).slice(0,300)):'';"
+            + "info.checked=e&&typeof e.checked==='boolean'?e.checked:null;"
+            + "info.contentEditable=!!(e&&(e.isContentEditable||e.getAttribute('contenteditable')!==null));"
+            + "info.rect={x:r.left,y:r.top,width:r.width,height:r.height};"
             + body;
     }
 
