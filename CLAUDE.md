@@ -18,10 +18,14 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
     ├── gui/         JavaFX 界面
     │   ├── MainWindow        主窗口（无边框自绘标题栏 TitleBar、GridPane 25%/75% 不可拖拽、ResizeHelper 缩放、状态点呼吸动画 StatusDot）
     │   ├── MinionApp         Application 启动（静态注入 Config/WorkspaceManager/ModelManager/SessionManager）
+    │   ├── BrowserDockPane    右侧工作区的「浏览器」页（内网浏览器方案 BR13）：当前会话绑定的那个页签的实时画面（画面来自 BrowserMirror）、页签下拉、「打开 / 后退 / 前进 / 刷新 / 接管 / 继续 / 截图」、最近的操作记录；面板自己不启动 Chrome、看不见就断开；按钮都走会话原来的方法（站点策略、闩锁照旧把关）
+    │   ├── WorkspaceRuntimePane  右侧工作区「运行」页：子 Agent / 后台作业（含批量作业）的行与详情、「停止所选」；browser 子 Agent 那一行写明并带正在做的浏览器动作（内网浏览器方案 BR14 / BR17）
+    │   ├── TaskStrip          对话框上方的任务条：todo / task / background 的单行摘要与进度，点开看明细；浏览器正在动作时摘要后面多一句（内网浏览器方案 BR14）
+    │   ├── AutomationCenter   「自动化」窗口：计划任务的创建、扩展授权（含浏览器只读 / 操作）、运行记录（内网浏览器方案 BR18）
     │   ├── sidebar/          SessionListView、WorkspaceListView、ProjectSidebarView（项目树/新建对话清单）
     │   ├── chat/             ChatView（classic 消息区）、FlowChatView + TranscriptModel（工作台虚拟化列表）、ReplyCard、MarkdownRenderer + BlockNodeFactory（flexmark 渲染）
     │   ├── input/            InputView（0.618 黄金比例居中大框+竖分割线+@//补全弹层）、SuggestionPopup、CompletionParser
-    │   ├── command/          CommandDispatcher（斜杠命令本地分发，结果入事件流不发 LLM）、CommandPalette（Ctrl+K）
+    │   ├── command/          CommandDispatcher（斜杠命令本地分发，结果入事件流不发 LLM；浏览器相关命令 /browser、/sites、/flow、/batch 也在这里——/browser 和 /batch 展开成指令经 pluginPromptSender 走正常发送路径，/sites、/flow 只读目录、结果不发给模型）、CommandPalette（Ctrl+K）
     │   ├── dialog/           SettingsDialog（基础设置 / 文档·OCR / 模型 / MCP / 插件与工具 / 关于 六页）、ConfirmSheet（高危确认底部卡片）、RewindSelector（回退选择器）
     │   ├── artifact/         右侧阅读列：ArtifactPreviewPane、ArtifactDocumentNodes、预览/缩略图/图表查看器
     │   ├── theme/            Theme（弹窗深色挂载）
@@ -29,12 +33,12 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
     │   ├── layout/           ReadingWidth（阅读列宽度记忆）
     │   ├── search/           GlobalSearchOverlay（Ctrl+Shift+F 跨项目会话搜索）
     │   ├── confirm/          GuiConfirmUi（Platform.runLater 投递 ConfirmSheet，poll 等待）
-    │   ├── plugin/           PluginManagerPane + ToolsPane + PluginPackagesPane（设置页「插件与工具」）、PluginConfigDialog/PluginConfigForm（插件的用户配置）、SshConnectionsDialog、DataSourceDialog、BrowserConfigDialog
+    │   ├── plugin/           PluginManagerPane + ToolsPane + PluginPackagesPane（设置页「插件与工具」）、PluginConfigDialog/PluginConfigForm（插件的用户配置）、SshConnectionsDialog、DataSourceDialog、BrowserConfigDialog（浏览器配置：路径 / 版本探测、附着模式与「启动浏览器」、高级配置折叠块；校验和文案是不依赖 JavaFX 的静态方法）
     │   └── session/          SessionManager（多会话并行/工作空间 CRUD；W17 起拆到 SessionLoader/SessionDispatcher/SessionQueries/ToolAssembler/PluginCenter/WorkspaceRegistry/RuntimeConfigurer 等协作者）、SessionHandle、EventList
     └── core/
-        ├── agent/   AgentLoop（主循环；W17 起拆到 TurnDriver/TurnRecoveryHandler/ChildOrchestrationFacade/PromptAssembler/ToolExecutor/SessionLifecycle/RuntimeLedger/ContextInspector 等协作者）、SubAgentLoop、Session、TodoList、StopGate、ModelProbe（能力探测/指纹）
+        ├── agent/   AgentLoop（主循环；W17 起拆到 TurnDriver/TurnRecoveryHandler/ChildOrchestrationFacade/PromptAssembler/ToolExecutor/SessionLifecycle/RuntimeLedger/ContextInspector 等协作者）、SubAgentLoop、Session、TodoList、StopGate、ModelProbe（能力探测/指纹）、AgentDefinitions（子代理定义 .minion/agents/*.md + 内置的 browser）、ToolExecutionGuard（回合级执行守卫：检查点、工作区边界、浏览器锁、只读回合 / 计划任务的工具限制、待澄清闸、PreToolUse 钩子——它的安全边界不随意改）、LocalJobs / AutomationRun（计划任务账本与运行台账）、AutomationGrants（计划任务的扩展授权：db.readonly / intranet.search / deliver.docs / browser.read / browser.write）、CompletionContract（按指令判断这一轮要不要改东西）、RuntimeFeatureSettings（读配置 → 写会话的唯一入口）
         ├── llm/     DeepSeekClient（SSE 流式，close() 释放 okhttp）、LlmClient 接口、Message（reasoningContent 原样回传）
-        ├── tools/   Tool 接口 + 80+ 个内置工具类 + ToolRegistry（带插件 gate）+ SchemaGenerator、ConfirmGate、PathsGuard；子目录：artwork/ chart/ bash/ browser/（CDP）computeruse/（UIA）data/（Office/PDF/OCR）dev/（Git/进程/校验）knowledge/（站点检索）mcp/（McpProxyTool）plugin/（可插拔工具）python/ search/ security/ ssh/ system/ db/（只读数据库）checkpoint/ context/ confirm/ skills/ example/
+        ├── tools/   Tool 接口 + 80+ 个内置工具类 + ToolRegistry（带插件 gate）+ SchemaGenerator、ConfirmGate、PathsGuard；子目录：artwork/ chart/ bash/ browser/（内网浏览器，自研 CDP 客户端：ChromeLauncher 探测 / 启动 / 附着、CdpClient 调试连接与事件、BrowserSession 会话 / 页签 / 回执 / 下载、BrowserTabHandle 每个会话一份的页签绑定与步骤记录、BrowserReliability 暂停与不确定闩锁 / resume、BrowserLogin 登录页判定、AccessibilitySnapshot AX 快照与 ref、BrowserForm / BrowserKeys / BrowserWait 富表单 / 按键 / 等待里不碰浏览器的部分、PaginationEvidence 翻页证据与 CSV 合并、BrowserPolicy / BrowserDanger / BrowserAudit 站点清单 / 危险动作确认 / 审计、SiteLockManager 站点并发锁、BrowserMirror 面板的只读画面连接、BrowserUnattended 计划任务回合标记、BrowserSite / BrowserSiteStore / BrowserJsonStore 站点档案、BrowserFlow / BrowserFlowStore / BrowserFlowActions / BrowserFlowRunner / BrowserFlowTemplates / BrowserFlowStepGate 可复用流程、BrowserBatchInput / BrowserBatchRunner / BrowserBatchState / BrowserBatches / BrowserBatchScope 批量作业；工具是 BrowserTool / BrowserActionTool / BrowserEvalTool / BrowserScreenshotTool / BrowserDebugTool / BrowserBatchTool）computeruse/（UIA）data/（Office/PDF/OCR）dev/（Git/进程/校验）knowledge/（站点检索）mcp/（McpProxyTool）plugin/（可插拔工具：ToolPlugin / ToolPluginManager / ToolStore / ToolContext，以及 BrowserPlugin + BrowserManager + BrowserConfig、DbPlugin + DbConfig、ComputerUsePlugin）python/ search/ security/ ssh/ system/ db/（只读数据库）checkpoint/ context/ confirm/ skills/ example/
         ├── mcp/     MCP 客户端：McpManager（状态机/惰性连接/路由）、AjMcpClient（aj-mcp-client 包装，三传输）、McpCommands、McpJson、McpStore（mcp.json）、McpServer
         ├── skills/  SkillManager（scanTree 递归扫描 + 嵌套 .minion/skills）、SkillSet（内置+项目合并快照）、Skill（YAML frontmatter 解析）、SkillPathActivation（路径激活）、BuiltinSkills
         ├── plugins/ 统一插件平台：PluginLoader/Installer/Manifest/Signature/PackageVerifier/Permissions/Dependencies/Lock/Marketplace/Control、ScriptToolDeclaration/ScriptToolRunner（声明式脚本工具）、PluginUserConfig/PluginConfigStore（用户配置声明与存储：非敏感值进配置文件，敏感值只进 SecretStore、文件里留引用）
@@ -77,6 +81,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 11. 企业策略能锁定的键登记在 `LockedKeys.LOCKABLE`，同时写明「列了却没给值」的安全默认（收紧的那一头）；猜不出安全默认的键值写 null（不锁、点名要企业写明）；没有读取点的开关不能列进去。企业策略文件在却读不了时进入受限模式，不当成「没有锁定」放开
 12. 另起真实 CLI 进程的测试一律经 `CliProcessFixture`：子进程的 HTTP / HTTPS 代理和 SOCKS 指到本机绊线，出不了本机；夹具里的 JSON 用 Gson 拼并当场自检。测试不连真实模型、不用真实密钥、不连公网（无界面在配置不全时会去连出厂公网地址，必须靠绊线挡住并断言连过 0 次）
 13. 要拉起本机 Chrome 的真实浏览器用例：一律无头（`--headless=new`）、空闲端口、临时 `user-data-dir`、关闭后台联网的参数，用完销毁进程并删临时目录；不附着用户正在运行的 Chrome、不用用户的 profile；页面只来自本机回环上的测试服务器（`BrowserFixtureServer` + `src/test/resources/browser-fixtures/`；页面把发生的事 POST 回 `/__report/<名字>` 给测试断言），不引用外网资源；没装 Chrome 的机器上整类跳过。起 Chrome 用测试辅助类 `RealChrome`（每个用例类一个，用完 `close()`）。要指向别的 Chrome（比如 109 便携版）用系统属性 `-Dminion.browser.chrome=<chrome.exe 的完整路径>`（`ChromeLauncher.detect()` 的第一顺位）。探测 Chrome 路径 / 版本用 `ChromeLauncher.detect()`，要问注册表（`reg.exe`），不要在界面线程上调。夹具页的评测回归集是 `BrowserFixtureRegressionTest`（八个夹具页各一条、一个无头实例；内网实机上指到 109 跑它：`-Dtest=BrowserFixtureRegressionTest -Dminion.browser.chrome=<chrome.exe>`）；夹具里的上传回执由 `BrowserFixtureServer` 的 `POST /__upload` 给，多层 iframe 的表单夹具是 `oa-form.html` → `oa-form-frame.html` → `oa-form-deep.html`
+14. 改浏览器相关代码（`core/tools/browser`、`BrowserPlugin`、`BrowserDockPane`）不许绕过三样：`ToolExecutionGuard` 的安全边界、`ConfirmGate` 确认链（危险点击、`site_save`、`flow_save`、批量作业的总确认都走它）、人工接管的闩锁（`BrowserReliability` 的 pause / resumeToken / 不确定闩锁）。流程、批量作业、计划任务里的每一步都调原来的工具并过门禁（`BrowserFlowStepGate`、`ConfirmGate.nonInteractive`），不另开一条直接动页面的路径；页面上的新能力做成 `BrowserAction` 的动作（另开工具名就要动 `ToolExecutionGuard` 里写死的那几个工具名）。不自动下载 / 升级 Chrome，不自动识别验证码、不模拟 UKey、不自动登录 SSO，不上传 / 导出用户的 profile；`BrowserPlugin` 默认不启用
 
 ## 文档与约定
 
