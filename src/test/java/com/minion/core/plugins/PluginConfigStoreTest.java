@@ -51,6 +51,13 @@ public class PluginConfigStoreTest {
         return new PluginConfigStore(root.resolve(".minion/plugins/config"), secretsOf(root, dpapi));
     }
 
+    /** 应当有问题的配置：没问题（返回 null）就直接判失败，而不是等到 .contains 时抛 NullPointerException（能力补齐 WP10） */
+    private static String problemOf(PluginConfigStore store, String plugin, PluginUserConfig schema) {
+        String problem = store.problem(plugin, schema);
+        assertNotNull("插件 " + plugin + " 的配置应当有问题，实际没有问题", problem);
+        return problem;
+    }
+
     private static String read(Path file) throws IOException {
         return new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
     }
@@ -92,7 +99,7 @@ public class PluginConfigStoreTest {
         PluginConfigStore store = store(root, new XorDpapi(0x5A));
         PluginUserConfig schema = schema();
         store.set("demo", schema, "baseUrl", "http://intranet.example/");
-        String problem = store.problem("demo", schema);
+        String problem = problemOf(store, "demo", schema);
         assertTrue(problem, problem.startsWith("插件 demo 缺少必填配置: apiKey（"));
         assertTrue(problem, problem.contains("/plugin config set demo <配置项> <值>"));
         assertTrue(problem, problem.contains("/plugin disable demo"));
@@ -103,7 +110,7 @@ public class PluginConfigStoreTest {
             assertEquals(problem, expected.getMessage());
         }
         // 没有配置文件、必填项也没有默认值：同样是缺，不是“读不出来”
-        assertTrue(store.problem("other", schema).contains("缺少必填配置: apiKey"));
+        assertTrue(problemOf(store, "other", schema).contains("缺少必填配置: apiKey"));
     }
 
     @Test public void aBrokenReferenceIsAnExplicitError() throws Exception {
@@ -118,12 +125,12 @@ public class PluginConfigStoreTest {
         JsonObject edited = configFile(store);
         edited.getAsJsonObject("secrets").addProperty("apiKey", "secret:cred.plugin.other.apikey");
         Files.write(store.file("demo"), edited.toString().getBytes(StandardCharsets.UTF_8));
-        assertTrue(store.problem("demo", schema), store.problem("demo", schema).contains("敏感配置项 apiKey 的密钥引用无效"));
+        assertTrue(problemOf(store, "demo", schema).contains("敏感配置项 apiKey 的密钥引用无效"));
 
         // 有人把值直接写进了配置文件：不当成值用
         edited.getAsJsonObject("secrets").addProperty("apiKey", "s3cr3t-value-XYZ");
         Files.write(store.file("demo"), edited.toString().getBytes(StandardCharsets.UTF_8));
-        String plain = store.problem("demo", schema);
+        String plain = problemOf(store, "demo", schema);
         assertTrue(plain, plain.contains("密钥引用无效"));
         assertFalse("说明里不回显写进去的值", plain.contains("s3cr3t-value-XYZ"));
 
@@ -131,7 +138,7 @@ public class PluginConfigStoreTest {
         edited.getAsJsonObject("secrets").addProperty("apiKey", own);
         Files.write(store.file("demo"), edited.toString().getBytes(StandardCharsets.UTF_8));
         assertTrue(secretsOf(root, dpapi).delete(com.minion.core.security.SecretRef.parse(own)));
-        assertTrue(store.problem("demo", schema).contains("敏感配置项 apiKey 引用的密钥已不存在"));
+        assertTrue(problemOf(store, "demo", schema).contains("敏感配置项 apiKey 引用的密钥已不存在"));
     }
 
     @Test public void secretsSavedByAnotherUserCannotBeResolved() throws Exception {
@@ -178,7 +185,7 @@ public class PluginConfigStoreTest {
         assertTrue(store.unset("demo", schema, "apiKey"));
         assertFalse(store.stored("demo").secrets.containsKey("apiKey"));
         assertTrue("密钥条目跟着删了", secretsOf(root, dpapi).list().isEmpty());
-        assertTrue("必填的敏感项清掉之后：报缺必填", store.problem("demo", schema).contains("缺少必填配置: apiKey"));
+        assertTrue("必填的敏感项清掉之后：报缺必填", problemOf(store, "demo", schema).contains("缺少必填配置: apiKey"));
         assertEquals("别的项不动", "http://intranet.example/", store.stored("demo").values.get("baseUrl").getAsString());
         assertFalse("没存过的：返回 false，不建文件", store.unset("demo", schema, "retries"));
 
@@ -214,7 +221,7 @@ public class PluginConfigStoreTest {
         }
         assertEquals(1, secretsOf(root, dpapi).list().size());
         assertTrue(store.stored("demo").secrets.isEmpty());
-        assertTrue("没有引用就当没设置：报的是缺必填", store.problem("demo", schema()).contains("缺少必填配置: apiKey"));
+        assertTrue("没有引用就当没设置：报的是缺必填", problemOf(store, "demo", schema()).contains("缺少必填配置: apiKey"));
     }
 
     @Test public void clearingASecretDropsTheReferenceBeforeTheSecret() throws Exception {
@@ -283,17 +290,17 @@ public class PluginConfigStoreTest {
         store.file("demo").toFile().setWritable(true);
 
         Files.write(store.file("demo"), "{\"v\":99,\"values\":{},\"secrets\":{}}".getBytes(StandardCharsets.UTF_8));
-        assertTrue(store.problem("demo", schema), store.problem("demo", schema).contains("配置文件版本不认识"));
+        assertTrue(problemOf(store, "demo", schema).contains("配置文件版本不认识"));
         Files.write(store.file("demo"), "{not json".getBytes(StandardCharsets.UTF_8));
-        assertTrue(store.problem("demo", schema).contains("配置文件读不出来"));
+        assertTrue(problemOf(store, "demo", schema).contains("配置文件读不出来"));
         Files.write(store.file("demo"), "[]".getBytes(StandardCharsets.UTF_8));
-        assertTrue(store.problem("demo", schema).contains("配置文件读不出来"));
+        assertTrue(problemOf(store, "demo", schema).contains("配置文件读不出来"));
         Files.write(store.file("demo"), "{\"v\":1,\"values\":[1],\"secrets\":{}}".getBytes(StandardCharsets.UTF_8));
-        assertTrue(store.problem("demo", schema).contains("配置文件读不出来"));
+        assertTrue(problemOf(store, "demo", schema).contains("配置文件读不出来"));
         // 存着的值按现在的声明再核一遍（升级后声明收紧了）
         Files.write(store.file("demo"),
                 "{\"v\":1,\"values\":{\"retries\":\"three\"},\"secrets\":{}}".getBytes(StandardCharsets.UTF_8));
-        String stale = store.problem("demo", schema);
+        String stale = problemOf(store, "demo", schema);
         assertTrue(stale, stale.contains("配置项 retries 的值无效（须是 整数）"));
     }
 

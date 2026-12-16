@@ -39,26 +39,26 @@ public class SessionManagerTest {
     @Test public void backgroundAfterShutdownIsQuietlyRejected() throws Exception {
         Path jar=tmp.newFolder("background-closed").toPath();
         SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,
-                WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+                TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         m.shutdown();
         assertFalse(m.background(() -> fail("shutdown 后不得执行后台任务")));
     }
     @Test public void newDefaultAffectsOnlyNewSessionsAndSurvivesRestart() throws Exception {
-        Path jar=tmp.newFolder("default-select").toPath();Config cfg=Config.load(jar);WorkspaceManager ws=WorkspaceManager.load(jar);ModelManager models=ModelManager.load(jar);
+        Path jar=tmp.newFolder("default-select").toPath();Config cfg=Config.load(jar);WorkspaceManager ws=TempWorkspaces.load(jar);ModelManager models=ModelManager.load(jar);
         SessionManager m=new SessionManager(FAKE_UI,cfg,jar,ws,models,new ArrayList<Skill>(),null,null);
         SessionHandle old=m.createSession("旧会话");LlmClient original=old.llm;String oldModel=old.session.modelDisplayName;
         old.running=true;
         assertTrue(models.setDefault("qwen3-max"));assertSame(original,old.llm);assertTrue(old.running);assertEquals(oldModel,m.modelForSession(old).displayName);
         old.running=false;SessionHandle fresh=m.createSession("新会话");assertEquals("qwen3-max",fresh.session.modelDisplayName);
         assertTrue(m.selectModelForSession(fresh,oldModel));assertEquals("qwen3-max",models.defaultName());m.shutdown();
-        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         try {assertEquals(oldModel,restored.modelForSession(restored.findSession(old.id)).displayName);
             assertEquals(oldModel,restored.modelForSession(restored.findSession(fresh.id)).displayName);
             assertEquals("qwen3-max",restored.createSession("重启后新会话").session.modelDisplayName);
         } finally {restored.shutdown();}
     }
     @Test public void legacySessionWithoutAliasKeepsUniqueOriginalModel() throws Exception {
-        Path jar=tmp.newFolder("legacy-model").toPath();WorkspaceManager ws=WorkspaceManager.load(jar);ModelManager models=ModelManager.load(jar);models.setDefault("deepseek-v4-flash");
+        Path jar=tmp.newFolder("legacy-model").toPath();WorkspaceManager ws=TempWorkspaces.load(jar);ModelManager models=ModelManager.load(jar);models.setDefault("deepseek-v4-flash");
         Session legacy=Session.create(tmp.getRoot().getPath(),"qwen3-max");legacy.title="旧千问会话";
         new SessionStore(WorkspaceManager.sessionDirFor(jar,ws.currentName())).save(legacy);
         SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,ws,models,new ArrayList<Skill>(),null,null);
@@ -66,7 +66,7 @@ public class SessionManagerTest {
     }
     @Test public void v25SwitchToDeepseekClearsOldManualAndLearnedWindowWithoutChangingOtherSessions() throws Exception {
         Path jar=tmp.newFolder("v25-switch").toPath();
-        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         try {
             ModelConfig q=ModelManager.createQwen(); q.displayName="旧千问3.8"; q.modelName="Qwen3.8-27B";
             ModelConfig d=ModelManager.createDeepseek(); d.displayName="千问3.8标识但实际DeepSeek";
@@ -88,7 +88,7 @@ public class SessionManagerTest {
     }
     @Test public void qwen38FlashUsesConfiguredMillionWindowWithoutLegacy60kCap() throws Exception {
         Path jar=tmp.newFolder("qwen38-flash-window").toPath();
-        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         try {
             ModelConfig q=ModelManager.createQwen();q.displayName="内网千问Flash";
             q.modelName="qwen3.8-flash";q.maxContextTokens=1000000;q.compressThreshold=0.9;
@@ -105,7 +105,7 @@ public class SessionManagerTest {
     }
     @Test public void v40MigratesOld150kIntentAndAmbiguous75851LearnedCapOnce() throws Exception {
         Path jar=tmp.newFolder("v40-150k-migration").toPath();
-        WorkspaceManager ws=WorkspaceManager.load(jar); ModelManager models=ModelManager.load(jar);
+        WorkspaceManager ws=TempWorkspaces.load(jar); ModelManager models=ModelManager.load(jar);
         SessionStore store=new SessionStore(WorkspaceManager.sessionDirFor(jar,ws.currentName()));
         Session old=Session.create(tmp.getRoot().getPath(),"deepseek-v4-flash");
         old.modelDisplayName=models.currentName(); old.context150kMigrationVersion=0;
@@ -132,7 +132,7 @@ public class SessionManagerTest {
     }
     @Test public void v40AlsoClearsLegacyFlashObservationWithoutAManualWindow() throws Exception {
         Path jar=tmp.newFolder("v40-flash-150k").toPath();
-        WorkspaceManager ws=WorkspaceManager.load(jar); ModelManager models=ModelManager.load(jar);
+        WorkspaceManager ws=TempWorkspaces.load(jar); ModelManager models=ModelManager.load(jar);
         ModelConfig flash=ModelManager.createQwen(); flash.displayName="内网Qwen3.8-Flash";
         flash.modelName="qwen3.8-flash"; flash.maxContextTokens=1000000; models.add(flash);
         Session old=Session.create(tmp.getRoot().getPath(),flash.modelName);
@@ -152,7 +152,7 @@ public class SessionManagerTest {
         ModelConfig pro=models.current().copy();pro.modelName="deepseek-v4-pro";pro.maxContextTokens=1000000;pro.stableContextTokens=180000;models.update(pro);
         ModelConfig flash=ModelManager.createQwen();flash.displayName="内网Flash";flash.modelName="qwen3.8-flash";
         flash.maxContextTokens=1000000;flash.stableContextTokens=80000;models.add(flash);
-        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),models,new ArrayList<Skill>(),null,null);
+        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),models,new ArrayList<Skill>(),null,null);
         try {
             SessionHandle h=m.createSession("模型切换");
             assertEquals(180000,h.loop.contextManager().autoCompressAtTokens());
@@ -167,7 +167,7 @@ public class SessionManagerTest {
         ModelManager models=ModelManager.load(jar);
         ModelConfig d=models.current().copy(); d.modelName="deepseek-v4-flash-0731"; d.maxContextTokens=1000000; d.compressThreshold=0.9;
         models.update(d);
-        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),models,new ArrayList<Skill>(),null,null);
+        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),models,new ArrayList<Skill>(),null,null);
         try {
             SessionHandle a=m.createSession("A"),b=m.createSession("B");
             m.configureContext(a,"balanced",800000);
@@ -189,7 +189,7 @@ public class SessionManagerTest {
 
     @Test public void toolRoundBoundaryAutoResumesWithoutInventingUserMessage() throws Exception {
         Path jar=tmp.newFolder("auto-resume-jar").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         try {
             SessionHandle h=m.createSession("续接测试");FakeLlmClient llm=m.created.get(0);
             h.loop.roundLimit=1;
@@ -210,7 +210,7 @@ public class SessionManagerTest {
 
     @Test public void queuedUserTaskPreventsAutomaticResumptionOfPausedTask() throws Exception {
         Path jar=tmp.newFolder("auto-resume-queue-jar").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         try {
             SessionHandle h=m.createSession("队列边界");FakeLlmClient llm=m.created.get(0);h.loop.roundLimit=1;
             Files.write(h.loop.workspace().cwd().resolve("sample.txt"),"证据".getBytes(StandardCharsets.UTF_8));
@@ -226,7 +226,7 @@ public class SessionManagerTest {
 
     @Test public void automaticContinuationsStopAtBudgetWithoutClaimingCompletion() throws Exception {
         Path jar=tmp.newFolder("auto-resume-budget-jar").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         try {
             SessionHandle h=m.createSession("预算边界");FakeLlmClient llm=m.created.get(0);h.loop.roundLimit=1;
             Files.write(h.loop.workspace().cwd().resolve("sample.txt"),"证据".getBytes(StandardCharsets.UTF_8));
@@ -245,10 +245,9 @@ public class SessionManagerTest {
 
     @Test public void writingBeforeRoundBoundaryRetainsMutationProofForNextSegment() throws Exception {
         Path jar=tmp.newFolder("auto-resume-write-jar").toPath();
-        // 这个夹具的默认工作区就是进程当前目录：上一次运行留下的 result.txt 会让“新建文件”变成“覆盖已有文件”，
-        // read.ccSemantics 默认开启后覆盖须先 Read，用例就失败了。前后都清掉
-        Path leftover=java.nio.file.Paths.get("result.txt");Files.deleteIfExists(leftover);
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        // 工作空间是临时目录（TempWorkspaces）：result.txt 写在那里。以前默认工作区就是进程当前目录（仓库根），
+        // 上一次运行留下的 result.txt 会让“新建文件”变成“覆盖已有文件”，前后都得去仓库根删它（能力补齐 WP10）
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         try {
             SessionHandle h=m.createSession("写入续接");FakeLlmClient llm=m.created.get(0);h.loop.roundLimit=1;
             ToolCall write=new ToolCall();write.id="write-one";write.name="Write";
@@ -265,12 +264,12 @@ public class SessionManagerTest {
             Session saved=new SessionStore(WorkspaceManager.sessionDirFor(jar,h.workspaceName)).load(h.id);
             assertEquals(Boolean.TRUE,saved.taskState.evidence.get(0).mutation);
             assertTrue(Files.isRegularFile(h.loop.workspace().cwd().resolve("result.txt")));
-        } finally {m.shutdown();Files.deleteIfExists(leftover);}
+        } finally {m.shutdown();}
     }
 
     @Test public void stagedGuidanceRunsAsNextTaskWithImages() throws Exception {
         Path jar=tmp.newFolder("queue-jar").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         SessionHandle h=m.createSession("测试"); FakeLlmClient llm=m.created.get(0);
         llm.addTurn("第一项完成"); llm.addTurn("第二项完成");
         ImagePart image=new ImagePart(); image.mime="image/png"; image.base64="QUJD";
@@ -288,7 +287,7 @@ public class SessionManagerTest {
 
     @Test public void immediateGuideIsNotAlsoRunAsNextTask() throws Exception {
         Path jar=tmp.newFolder("steer-jar").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         SessionHandle h=m.createSession("测试"); FakeLlmClient llm=m.created.get(0); llm.addTurn("完成");
         h.running=true; m.stageGuidance(h,"仅新增列宽要求",null); m.promoteGuidance(h);
         assertTrue(h.queuedSnapshot().isEmpty()); assertEquals(1,h.session.pendingSupplements.size());
@@ -300,7 +299,7 @@ public class SessionManagerTest {
 
     @Test public void failedTaskKeepsQueueAcrossRestart() throws Exception {
         Path jar=tmp.newFolder("failed-jar").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         SessionHandle h=m.createSession("测试"); FakeLlmClient llm=m.created.get(0);
         llm.addTurnThrow(com.minion.core.llm.LlmException.of(400,"错误的请求"));
         h.running=true; m.stageGuidance(h,"下一项",null);
@@ -315,7 +314,7 @@ public class SessionManagerTest {
     }
     @Test public void unconfirmedStopNeverStartsQueuedTask() throws Exception {
         Path jar=tmp.newFolder("stop-review-jar").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         try{SessionHandle h=m.createSession("测试");FakeLlmClient llm=m.created.get(0);llm.stopStatuses.add("unknown");llm.addTurn("交付情况不能确认。");
             h.running=true;m.stageGuidance(h,"后续任务",null);m.send(h,"当前任务");h.pool.submit(()->{}).get(5,TimeUnit.SECONDS);
             assertFalse("status="+h.session.taskState.status+" pause="+h.session.taskState.pauseCode
@@ -331,7 +330,7 @@ public class SessionManagerTest {
     private SessionManager newManager() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar); // 默认值资源生成外部配置
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         return new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -360,7 +359,7 @@ public class SessionManagerTest {
 
         Path jar = tmp.getRoot().toPath().resolve("jar");
         SessionManager restored = new SessionManager(FAKE_UI, Config.load(jar), jar,
-                WorkspaceManager.load(jar), ModelManager.load(jar),
+                TempWorkspaces.load(jar), ModelManager.load(jar),
                 new ArrayList<Skill>(), null, null);
         assertEquals(first.id, restored.sessions().get(0).id);
         assertEquals(third.id, restored.sessions().get(1).id);
@@ -370,7 +369,7 @@ public class SessionManagerTest {
     }
 
     @Test public void latestRunInBackgroundProjectPromotesOnlyThatProjectAndOpeningDoesNotPromote() throws Exception {
-        Path jar=tmp.newFolder("background-order").toPath();WorkspaceManager ws=WorkspaceManager.load(jar);
+        Path jar=tmp.newFolder("background-order").toPath();WorkspaceManager ws=TempWorkspaces.load(jar);
         ws.update("default",tmp.newFolder("order-root-a").getPath(),"",null);ws.add("项目乙",tmp.newFolder("order-root-b").getPath(),"",null);
         SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,ws,ModelManager.load(jar));
         String latestId;
@@ -385,13 +384,13 @@ public class SessionManagerTest {
             assertSame(second,m.sessions("项目乙",false).get(0));assertSame(a,m.currentSession());assertEquals("default",ws.currentName());
             m.switchWorkspace("项目乙");m.activateSession(third);assertSame(second,m.sessions().get(0));latestId=second.id;
         }finally{m.shutdown();}
-        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         try{assertEquals(latestId,restored.sessions("项目乙",false).get(0).id);}finally{restored.shutdown();}
     }
 
     @Test public void runningSessionMovesToTopButPinnedSessionsStayFirst() throws Exception {
         Path jar=tmp.newFolder("running-order").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar));
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar));
         try {
             SessionHandle pinned=m.createSession("固定");
             SessionHandle running=m.createSession("执行");
@@ -407,7 +406,7 @@ public class SessionManagerTest {
             m.setPinned(pinned,false);
             assertEquals(pinned.id,m.sessions().get(0).id);
         } finally {m.shutdown();}
-        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         try { assertEquals("固定",restored.sessions().get(0).title); }
         finally {restored.shutdown();}
     }
@@ -431,7 +430,7 @@ public class SessionManagerTest {
 
         Path jar = tmp.getRoot().toPath().resolve("jar");
         SessionManager restored = new SessionManager(FAKE_UI, Config.load(jar), jar,
-                WorkspaceManager.load(jar), ModelManager.load(jar),
+                TempWorkspaces.load(jar), ModelManager.load(jar),
                 new ArrayList<Skill>(), null, null);
         assertEquals(alternateName, restored.modelForSession(restored.findSession(first.id)).displayName);
         assertEquals(defaultName, restored.modelForSession(restored.findSession(second.id)).displayName);
@@ -475,7 +474,7 @@ public class SessionManagerTest {
     public void switchWorkspace_changesContext() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ws.add("projA", tmp.newFolder("a").getPath(), "", null);
         ws.add("projB", tmp.newFolder("b").getPath(), "", null);
         ModelManager models = ModelManager.load(jar);
@@ -544,7 +543,7 @@ public class SessionManagerTest {
     @Test
     public void loadingOrCreatingAnotherSessionKeepsTheRunningSessionsWorkingDirectory() throws Exception {
         Path jar = tmp.newFolder("worktree-lazy-jar").toPath();
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         SessionManager first = new SessionManager(FAKE_UI, Config.load(jar), jar, ws, ModelManager.load(jar),
                 new ArrayList<Skill>(), null, null);
         SessionHandle a, c;
@@ -565,7 +564,7 @@ public class SessionManagerTest {
         } finally { first.shutdown(); }
         final Path worktreeDir = worktree, projectDir = project;
         // 重启：会话都是懒装载的
-        SessionManager m = new SessionManager(FAKE_UI, Config.load(jar), jar, WorkspaceManager.load(jar), ModelManager.load(jar),
+        SessionManager m = new SessionManager(FAKE_UI, Config.load(jar), jar, TempWorkspaces.load(jar), ModelManager.load(jar),
                 new ArrayList<Skill>(), null, null);
         try {
             SessionHandle again = m.findSession(a.id);
@@ -597,7 +596,7 @@ public class SessionManagerTest {
     @Test
     public void sendingToASessionRestoresItsWorktreeScopeBeforeTheTurn() throws Exception {
         Path jar = tmp.newFolder("worktree-send-jar").toPath();
-        SpyManager m = new SpyManager(FAKE_UI, Config.load(jar), jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        SpyManager m = new SpyManager(FAKE_UI, Config.load(jar), jar, TempWorkspaces.load(jar), ModelManager.load(jar));
         try {
             SessionHandle a = m.createSession("甲"), b = m.createSession("乙");
             FakeLlmClient llmA = m.created.get(0);
@@ -679,7 +678,7 @@ public class SessionManagerTest {
     public void sessionFilesInWorkspaceDir() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -693,7 +692,7 @@ public class SessionManagerTest {
     public void restore_loadsSessionsFromStore() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         // 预写一个会话文件（模拟上次运行落盘）
         Path dir = WorkspaceManager.sessionDirFor(jar, ws.currentName());
@@ -715,7 +714,7 @@ public class SessionManagerTest {
     public void restore_replaysHistoryIntoEventList() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         Session s = Session.create(".", "deepseek");
         s.title = "历史会话";
         s.messages.add(Message.user("你好"));
@@ -745,7 +744,7 @@ public class SessionManagerTest {
     public void deleteSession_removesSessionFile() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -761,7 +760,7 @@ public class SessionManagerTest {
     public void deleteSession_removesTmpDir() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -779,7 +778,7 @@ public class SessionManagerTest {
     public void addWorkspace_buildsContext() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -795,7 +794,7 @@ public class SessionManagerTest {
     public void deleteWorkspace_removesConfigAndDir() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ws.add("projA", tmp.newFolder("a").getPath(), "", null);
         ws.add("projB", tmp.newFolder("b").getPath(), "", null);
         ModelManager models = ModelManager.load(jar);
@@ -822,7 +821,7 @@ public class SessionManagerTest {
     public void renameWorkspace_migratesSessionDir() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -844,7 +843,7 @@ public class SessionManagerTest {
     public void renameWorkspace_syncsSessionWorkspaceName() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -864,7 +863,7 @@ public class SessionManagerTest {
     public void updateWorkspace_hotUpdatesWorkDir() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), null, null);
@@ -883,7 +882,7 @@ public class SessionManagerTest {
     public void deleteWorkspace_runningSession_noDirResurrection() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ws.add("projA", tmp.newFolder("a").getPath(), "", null);
         ws.add("projB", tmp.newFolder("b").getPath(), "", null);
         ModelManager models = ModelManager.load(jar);
@@ -933,7 +932,7 @@ public class SessionManagerTest {
     public void shutdown_closesAllSessionLlms() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SpyManager m = new SpyManager(FAKE_UI, config, jar, ws, models);
         m.createSession(null);
@@ -952,7 +951,7 @@ public class SessionManagerTest {
     public void deleteSession_closesItsLlm() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SpyManager m = new SpyManager(FAKE_UI, config, jar, ws, models);
         SessionHandle h = m.createSession(null);
@@ -969,7 +968,7 @@ public class SessionManagerTest {
     public void deleteWorkspace_closesSessionLlms() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ws.add("projA", tmp.newFolder("a").getPath(), "", null);
         ws.add("projB", tmp.newFolder("b").getPath(), "", null);
         ModelManager models = ModelManager.load(jar);
@@ -991,7 +990,7 @@ public class SessionManagerTest {
     public void send_setsLocalTitleSynchronously() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SpyManager m = new SpyManager(FAKE_UI, config, jar, ws, models);
         SessionHandle h = m.createSession(null);
@@ -1017,7 +1016,7 @@ public class SessionManagerTest {
     public void applyModelChanged_replacesLlmAndRetiresOld() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SpyManager m = new SpyManager(FAKE_UI, config, jar, ws, models);
         SessionHandle h1 = m.createSession(null);
@@ -1043,7 +1042,7 @@ public class SessionManagerTest {
     public void turnCompletion_reclaimsRetiredLlm() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SpyManager m = new SpyManager(FAKE_UI, config, jar, ws, models);
         SessionHandle h = m.createSession(null);
@@ -1109,7 +1108,7 @@ public class SessionManagerTest {
     public void send_withImages_keepsImagesInMessage() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SpyManager m = new SpyManager(FAKE_UI, config, jar, ws, models);
         SessionHandle h = m.createSession(null);
@@ -1161,7 +1160,7 @@ public class SessionManagerTest {
     @Test public void sendImageOnlyAnswerResumesAndRejectsInactiveSessions() throws Exception {
         Path jar = tmp.newFolder("image-answer-manager").toPath();
         SpyManager manager = new SpyManager(FAKE_UI, Config.load(jar), jar,
-                WorkspaceManager.load(jar), ModelManager.load(jar));
+                TempWorkspaces.load(jar), ModelManager.load(jar));
         CountDownLatch waiting = new CountDownLatch(1);
         try {
             SessionHandle h = manager.createSession(null);
@@ -1197,7 +1196,7 @@ public class SessionManagerTest {
     public void sendAnswer_resumesAskUserAndResetsState() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         SpyManager m = new SpyManager(FAKE_UI, config, jar, ws, models);
         final List<Boolean> askStates = new ArrayList<Boolean>();
@@ -1242,7 +1241,7 @@ public class SessionManagerTest {
     public void createSession_registersMcpToolsAfterConnect() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         McpStore store = McpStore.load(jar);
         McpServer server = new McpServer();
@@ -1275,7 +1274,7 @@ public class SessionManagerTest {
     public void reconnectMcp_doesNotPolluteSkippedTools() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         McpStore store = McpStore.load(jar);
         McpServer server = new McpServer();
@@ -1386,7 +1385,7 @@ public class SessionManagerTest {
     public void deleteWorkspace_nonCurrent_notifiesDeletedForAll() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ws.add("projA", tmp.newFolder("a").getPath(), "", null);
         ws.add("projB", tmp.newFolder("b").getPath(), "", null);
         ModelManager models = ModelManager.load(jar);
@@ -1417,7 +1416,7 @@ public class SessionManagerTest {
     public void findSession_acrossWorkspaces() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ws.add("projA", tmp.newFolder("a").getPath(), "", null);
         ModelManager models = ModelManager.load(jar);
         SessionManager m = new SessionManager(FAKE_UI, config, jar, ws, models,
@@ -1479,7 +1478,7 @@ public class SessionManagerTest {
     public void projectSkills_isolatedPerWorkspaceAndSession() throws Exception {
         Path jar = tmp.newFolder("jar-iso").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         String projA = projectWithSkill("projA-iso", "deploy-a", "A 部署");
         String projB = projectWithSkill("projB-iso", "deploy-b", "B 部署");
         assertTrue(ws.add("A", projA, "", projA + java.io.File.separator + "skills"));
@@ -1514,7 +1513,7 @@ public class SessionManagerTest {
     public void relativeSkillsDir_resolvesPerWorkspace() throws Exception {
         Path jar = tmp.newFolder("jar-rel").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         String projA = projectWithSkill("projA-rel", "rel-a", "A");
         String projB = projectWithSkill("projB-rel", "rel-b", "B");
         assertTrue(ws.add("RA", projA, "", "./skills"));
@@ -1534,7 +1533,7 @@ public class SessionManagerTest {
     public void updateSkillsDir_affectsOnlyNewSessions() throws Exception {
         Path jar = tmp.newFolder("jar-upd").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         String sep = java.io.File.separator;
         String projOld = projectWithSkill("projU-old", "skill-old", "旧");
         String projNew = projectWithSkill("projU-new", "skill-new", "新");
@@ -1554,7 +1553,7 @@ public class SessionManagerTest {
     public void currentSkills_noSession_invalidatedByUpdateWorkspace() throws Exception {
         Path jar = tmp.newFolder("jar-cache").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         String sep = java.io.File.separator;
         String projOld = projectWithSkill("projC-old", "cache-old", "旧");
         String projNew = projectWithSkill("projC-new", "cache-new", "新");
@@ -1575,7 +1574,7 @@ public class SessionManagerTest {
     public void restoreSessions_shareSnapshotPerWorkspace() throws Exception {
         Path jar = tmp.newFolder("jar-res").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         String proj = projectWithSkill("projR", "restore-skill", "恢复");
         assertTrue(ws.add("R", proj, "", proj + java.io.File.separator + "skills"));
         ModelManager models = ModelManager.load(jar);
@@ -1618,7 +1617,7 @@ public class SessionManagerTest {
 
     @Test public void v24SettingsArePerSessionAndSurviveRestart() throws Exception {
         Path jar=tmp.newFolder("v24-settings").toPath();
-        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         SessionHandle a=m.createSession("A"),b=m.createSession("B"); String model=m.models().list().get(1).displayName;
         try { m.configureAgentDefaults(a,model,"explore","Read,Glob"); fail("独立子Agent模型应被拒绝"); }
         catch(IllegalArgumentException expected) { assertTrue(expected.getMessage().contains("锁定")); }
@@ -1631,7 +1630,7 @@ public class SessionManagerTest {
     @Test public void modelSwitchIsRejectedWhileTaskRunsAndLegacyChildOverrideIsCleared() throws Exception {
         Path jar=tmp.newFolder("child-model-lock").toPath();
         ModelManager models=ModelManager.load(jar);
-        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),models,new ArrayList<Skill>(),null,null);
+        SessionManager m=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),models,new ArrayList<Skill>(),null,null);
         SessionHandle h=m.createSession("A");String before=h.session.modelDisplayName;
         String other=null;for(ModelConfig candidate:models.list())if(!candidate.displayName.equals(before)){other=candidate.displayName;break;}
         assertNotNull(other);
@@ -1645,14 +1644,14 @@ public class SessionManagerTest {
         h.session.subAgentModelName=before; // Simulate a V37 session file.
         SessionStore store=new SessionStore(WorkspaceManager.sessionDirFor(jar,h.workspaceName));store.save(h.session);
         m.shutdown();
-        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
+        SessionManager restored=new SessionManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar),new ArrayList<Skill>(),null,null);
         try { assertNull(restored.findSession(h.id).session.subAgentModelName); }
         finally { restored.shutdown(); }
     }
     @Test public void editedModelSettingsDoNotChangeChildRuntimeUntilParentRefreshes() throws Exception {
         Path jar=tmp.newFolder("child-model-snapshot").toPath();
         ModelManager models=ModelManager.load(jar);
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),models);
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),models);
         try {
             SessionHandle h=m.createSession("A");
             String original=h.session.runtimeModelConfig.modelName;
@@ -1681,7 +1680,7 @@ public class SessionManagerTest {
     }
     @Test public void v24SideQuestionDoesNotChangeRootTaskAndHasHistory() throws Exception {
         Path jar=tmp.newFolder("v24-side").toPath();
-        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,WorkspaceManager.load(jar),ModelManager.load(jar)); SessionHandle h=m.createSession("A");
+        SpyManager m=new SpyManager(FAKE_UI,Config.load(jar),jar,TempWorkspaces.load(jar),ModelManager.load(jar)); SessionHandle h=m.createSession("A");
         h.session.taskState.begin("原目标",false); h.session.messages.add(Message.user("原目标"));
         String before=new com.google.gson.Gson().toJson(h.session); CountDownLatch done=new CountDownLatch(1);
         m.askSideQuestion(h,"解释术语",null,q -> { assertNotNull(q.answer); done.countDown(); });
@@ -1700,7 +1699,7 @@ public class SessionManagerTest {
     private SessionManager newManager(com.minion.core.tools.plugin.ToolPluginManager plugins) throws Exception {
         Path jar = tmp.newFolder("jar-plugins").toPath();
         Config config = Config.load(jar);
-        WorkspaceManager ws = WorkspaceManager.load(jar);
+        WorkspaceManager ws = TempWorkspaces.load(jar);
         ModelManager models = ModelManager.load(jar);
         return new SessionManager(FAKE_UI, config, jar, ws, models,
                 new ArrayList<Skill>(), plugins, null);

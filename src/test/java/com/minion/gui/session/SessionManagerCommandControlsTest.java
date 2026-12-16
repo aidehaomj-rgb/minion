@@ -43,7 +43,7 @@ public class SessionManagerCommandControlsTest {
         Path jar = tmp.newFolder(folder).toPath();
         currentJar = jar;
         models = ModelManager.load(jar);
-        m = new Manager(Config.load(jar), jar, WorkspaceManager.load(jar), models);
+        m = new Manager(Config.load(jar), jar, TempWorkspaces.load(jar), models);
         SessionHandle h = m.createSession(title);
         m.activateSession(h);
         return h;
@@ -155,7 +155,7 @@ public class SessionManagerCommandControlsTest {
         m.shutdown();
 
         m = new Manager(Config.load(currentJar), currentJar,
-                WorkspaceManager.load(currentJar), ModelManager.load(currentJar));
+                TempWorkspaces.load(currentJar), ModelManager.load(currentJar));
         SessionHandle restored = m.createSession("重启后");
         m.activateSession(restored);
         assertEquals("新建的对话从项目级选择起步（workspace.json）", "auto", m.conversationPermission());
@@ -163,7 +163,7 @@ public class SessionManagerCommandControlsTest {
         m.shutdown();
 
         m = new Manager(Config.load(currentJar), currentJar,
-                WorkspaceManager.load(currentJar), ModelManager.load(currentJar));
+                TempWorkspaces.load(currentJar), ModelManager.load(currentJar));
         SessionHandle reset = m.createSession("恢复默认后");
         m.activateSession(reset);
         assertEquals("default", m.conversationPermission());
@@ -222,7 +222,7 @@ public class SessionManagerCommandControlsTest {
         m.shutdown();
 
         m = new Manager(Config.load(currentJar), currentJar,
-                WorkspaceManager.load(currentJar), ModelManager.load(currentJar));
+                TempWorkspaces.load(currentJar), ModelManager.load(currentJar));
         SessionHandle restoredA = null, restoredB = null;
         for (SessionHandle h : m.sessions()) if (h.id.equals(idA)) restoredA = h; else restoredB = h;
         assertNotNull(restoredA);

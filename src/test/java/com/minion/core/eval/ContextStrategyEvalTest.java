@@ -61,8 +61,13 @@ public class ContextStrategyEvalTest {
         return EvalCase.load(suite(name).resolve(id).resolve("case.yaml"));
     }
 
+    /**
+     * 读文本，换行统一成 \n。素材在 autocrlf 的检出里（Windows 上克隆的缺省样子）是 CRLF，
+     * 这里按 LF 写的事实（长度、“以 \n 结尾”）不能因为检出的换行风格变了就不成立——
+     * 2026-12-17 在一份全新的导出上跑全量才暴露（能力补齐 WP10）
+     */
     private static String read(Path file) throws Exception {
-        return new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+        return new String(Files.readAllBytes(file), StandardCharsets.UTF_8).replace("\r\n", "\n");
     }
 
     private static void write(Path file, String text) throws Exception {

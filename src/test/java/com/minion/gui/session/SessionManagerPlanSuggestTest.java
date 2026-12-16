@@ -79,7 +79,7 @@ public class SessionManagerPlanSuggestTest {
         Config config = Config.load(jar);
         config.set("intent.guard.mode", "HINT");
         final BlockingQueue<IntentGuardNotice> notices = new LinkedBlockingQueue<IntentGuardNotice>();
-        GuardedManager m = new GuardedManager(FAKE_UI, config, jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        GuardedManager m = new GuardedManager(FAKE_UI, config, jar, TempWorkspaces.load(jar), ModelManager.load(jar));
         try {
             m.addListener(new GuardListener() {
                 @Override public void onIntentGuardSuggested(SessionHandle h, IntentGuardNotice notice) { notices.add(notice); }
@@ -118,7 +118,7 @@ public class SessionManagerPlanSuggestTest {
         Path jar = tmp.newFolder("plan-suggest-idle-jar").toPath();
         Config config = Config.load(jar);
         config.set("intent.guard.mode", "HINT");
-        GuardedManager m = new GuardedManager(FAKE_UI, config, jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        GuardedManager m = new GuardedManager(FAKE_UI, config, jar, TempWorkspaces.load(jar), ModelManager.load(jar));
         try {
             SessionHandle h = m.createSession("回合已结束");
             GuardedFake llm = m.created.get(0);
@@ -137,7 +137,7 @@ public class SessionManagerPlanSuggestTest {
     @Test public void offModeNeverNotifiesAndTheListenerMethodIsOptional() throws Exception {
         Path jar = tmp.newFolder("plan-suggest-off-jar").toPath();
         Config config = Config.load(jar);
-        GuardedManager m = new GuardedManager(FAKE_UI, config, jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        GuardedManager m = new GuardedManager(FAKE_UI, config, jar, TempWorkspaces.load(jar), ModelManager.load(jar));
         try {
             final int[] notified = {0};
             m.addListener(new GuardListener() {

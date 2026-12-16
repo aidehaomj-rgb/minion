@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
@@ -121,14 +122,33 @@ public class TaskBoardEventFxTest {
             assertFalse("空清单：任务条隐藏", strip[0].isVisible());
             String before = board.getText();
 
-            ToolResult result = commit(h, "甲", "completed", "乙", "completed", "丙", "pending");
+            // 先把 FX 线程按住（让它在下面这个任务里等我们放行）再提交：排到 FX 队列的重画这时不可能执行，
+            // “提交之后任务条还隐藏”才是确定的。以前提交完直接断言，和空闲的 FX 线程赛跑——
+            // FX 线程手快时重画已经做完，单独跑也时好时坏（能力补齐 WP10）
+            final CountDownLatch fxHeld = new CountDownLatch(1), releaseFx = new CountDownLatch(1);
+            FutureTask<Void> hold = new FutureTask<Void>(() -> {
+                fxHeld.countDown();
+                releaseFx.await();
+                return null;
+            });
+            javafx.application.Platform.runLater(hold);
+            assertTrue("FX 线程没有执行按住它的任务", fxHeld.await(30, TimeUnit.SECONDS));
+            ToolResult result;
+            boolean visibleBeforeTheFxPulse;
+            try {
+                result = commit(h, "甲", "completed", "乙", "completed", "丙", "pending");
+                visibleBeforeTheFxPulse = strip[0].isVisible();
+            } finally {
+                releaseFx.countDown();
+            }
+            hold.get(30, TimeUnit.SECONDS);
 
             assertTrue(result.output, result.ok);
             assertEquals("提交成功只发一个事件，带着会话句柄和会话 ID", 1, seen.size());
             assertEquals(h.id, seen.get(0).sessionId);
             assertEquals(TaskBoardEvent.TODO_UPDATED, seen.get(0).kind);
             assertEquals(1, seen.get(0).listVersion);
-            assertFalse("FX 还没拍：任务条还是隐藏的", strip[0].isVisible());
+            assertFalse("重画不同步改控件：提交之后、FX 线程下一拍之前，任务条还是隐藏的", visibleBeforeTheFxPulse);
 
             pulse();
 

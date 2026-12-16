@@ -150,13 +150,20 @@ public class McpSelfHealGuardTest {
         } catch (McpException expected) {
             assertTrue(expected.getMessage(), expected.getMessage().contains("已暂停自动重连"));
         }
-        Thread.sleep(500);
+        // 调用是同步的：会连的话 CONNECTING 在 call 返回之前就发了；第 5 次失败熔断、不再排重试，
+        // 所以这一刻也没有到点的自动重连会插进来。以前先 sleep(500) 再比，靠的是计时（能力补齐 WP10）
         assertEquals("熔断之后工具调用不该再触发连接", attempts, count("bad:CONNECTING"));
         assertTrue(manager.isPaused("bad"));
 
-        manager.reconnect("bad");   // 手动重连照旧解除熔断
+        manager.reconnect("bad");   // 手动重连：解除熔断，同步连一次并等它落定
         assertFalse(manager.isPaused("bad"));
-        assertEquals(attempts + 1, count("bad:CONNECTING"));
+        // 立刻又连了一次。这一次失败时熔断已经解除，会按退避（这里 50ms）再排一次自动重连，
+        // reconnect 返回之前它可能已经开连——以前断言“恰好多 1 次”，全量里偶发数到 7（能力补齐 WP10）
+        assertTrue("手动重连要立刻再连一次（之前 " + attempts + " 次，现在 " + count("bad:CONNECTING") + " 次）",
+                count("bad:CONNECTING") >= attempts + 1);
+        // 解除熔断之后自动重连照旧
+        assertTrue("手动重连失败后自动重连照旧",
+                await(() -> count("bad:CONNECTING") >= attempts + 2, 10_000));
     }
 
     // ==================== 辅助 ====================

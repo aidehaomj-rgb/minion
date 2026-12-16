@@ -105,6 +105,13 @@ public class PluginUserConfigLifecycleTest {
         new PluginLock(installer.lockFile().getParent()).write(entries);
     }
 
+    /** 健康检查应当报出配置问题：没报（configProblem 为 null）就直接判失败，不是等到 .contains 时抛 NullPointerException（能力补齐 WP10） */
+    private static String configProblemOf(PluginInstaller installer, String name) {
+        String problem = installer.health(name).configProblem;
+        assertNotNull("插件 " + name + " 应当报配置问题，实际健康检查通过", problem);
+        return problem;
+    }
+
     @Test public void aPluginMissingRequiredConfigIsWithheldWholeUntilConfigured() throws Exception {
         Path jar = tmp.newFolder("jar").toPath();
         PluginInstaller installer = installer(jar, market("src"));
@@ -113,8 +120,9 @@ public class PluginUserConfigLifecycleTest {
 
         // 缺必填的 apiKey：健康检查说明缺什么；整包不装载——技能、命令、脚本工具一个都不给
         PluginInstaller.Health health = installer.health("demo");
-        assertFalse(health.healthy());
-        assertTrue(health.configProblem, health.configProblem.startsWith("插件 demo 缺少必填配置: apiKey（"));
+        assertFalse("缺必填配置时健康检查不应当通过", health.healthy());
+        assertTrue("应当报缺什么，实际: " + health.configProblem,
+                health.configProblem != null && health.configProblem.startsWith("插件 demo 缺少必填配置: apiKey（"));
         PluginLoader.Runtime withheld = loader(installer, jar).loadEnabled();
         assertTrue(withheld.skills.isEmpty() && withheld.commands.isEmpty() && withheld.hooks.isEmpty()
                 && withheld.mcpServers.isEmpty() && withheld.tools.isEmpty());
@@ -230,7 +238,7 @@ public class PluginUserConfigLifecycleTest {
         // 升级到新版本：多了一个必填项 tenant——旧值都在，但缺新项，新版本整包不装载
         plugin(market, "1.1.0", SCHEMA_V2, null);
         assertTrue(installer.install("demo"), installer.install("demo").startsWith("已安装 demo@1.1.0"));
-        assertTrue(installer.health("demo").configProblem, installer.health("demo").configProblem.contains("缺少必填配置: tenant"));
+        assertTrue(configProblemOf(installer, "demo").contains("缺少必填配置: tenant"));
         assertTrue(loader(installer, jar).loadEnabled().skills.isEmpty());
         PluginUserConfig v2 = schema(installer);
         assertEquals("旧版本的值还在，新版本接着用", "http://intranet.example/",
@@ -282,6 +290,7 @@ public class PluginUserConfigLifecycleTest {
         PluginLoader.Runtime skipped = loader(installer, jar).loadEnabled();
         assertEquals(1, skipped.skills.size());
         assertTrue(skipped.tools.isEmpty());
+        assertFalse("应当有一条装载问题，实际没有: " + skipped.loadIssues, skipped.loadIssues.isEmpty());
         assertTrue(skipped.loadIssues.toString(), skipped.loadIssues.get(0).contains("它读取的用户配置项 apiKey 没有在 manifest 的 userConfig 里声明"));
     }
 

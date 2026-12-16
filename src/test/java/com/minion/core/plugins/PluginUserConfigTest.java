@@ -24,6 +24,13 @@ public class PluginUserConfigTest {
         }
     }
 
+    /** 应当被拒绝的写法：没被拒绝就直接判失败，而不是等到 .contains 时抛 NullPointerException（能力补齐 WP10） */
+    private static String rejected(String json) {
+        String message = problem(json);
+        assertNotNull("应当被拒绝，实际解析通过: " + json, message);
+        return message;
+    }
+
     private static PluginUserConfig parse(String json) throws IOException {
         PluginUserConfig out = PluginUserConfig.parse(JsonParser.parseString(json));
         assertNotNull(out);
@@ -73,60 +80,60 @@ public class PluginUserConfigTest {
     }
 
     @Test public void unknownKeysAndWrongTypesAreRejected() {
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"lable\":\"x\"}}").contains("userConfig.a 不认识的键 lable"));
-        assertTrue(problem("{\"a\":{\"default\":\"x\"}}").contains("userConfig.a type 须是 string / integer / number / boolean"));
-        assertTrue(problem("{\"a\":{\"type\":\"array\"}}").contains("userConfig.a type 须是"));
-        assertTrue(problem("{\"a\":\"string\"}").contains("userConfig.a 须是 JSON 对象"));
-        assertTrue(problem("[]").contains("userConfig 须是 JSON 对象"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"required\":\"yes\"}}").contains("userConfig.a required 须是 true 或 false"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"sensitive\":1}}").contains("userConfig.a sensitive 须是 true 或 false"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"title\":5}}").contains("userConfig.a title 须是字符串"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"title\":\"  \"}}").contains("userConfig.a title 不能是空的"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"pattern\":\"[\"}}").contains("userConfig.a pattern 不是合法的正则"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"enum\":[1,2]}}").contains("userConfig.a enum 里须都是字符串"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"enum\":[\"x\",\"x\"]}}").contains("userConfig.a enum 里的取值重复: x"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"enum\":[]}}").contains("userConfig.a enum 不能是空数组"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":2}}").contains("userConfig.a minLength 不能大于 maxLength"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"minLength\":-1}}").contains("userConfig.a minLength"));
-        assertTrue(problem("{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":1}}").contains("userConfig.a minimum 不能大于 maximum"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"lable\":\"x\"}}").contains("userConfig.a 不认识的键 lable"));
+        assertTrue(rejected("{\"a\":{\"default\":\"x\"}}").contains("userConfig.a type 须是 string / integer / number / boolean"));
+        assertTrue(rejected("{\"a\":{\"type\":\"array\"}}").contains("userConfig.a type 须是"));
+        assertTrue(rejected("{\"a\":\"string\"}").contains("userConfig.a 须是 JSON 对象"));
+        assertTrue(rejected("[]").contains("userConfig 须是 JSON 对象"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"required\":\"yes\"}}").contains("userConfig.a required 须是 true 或 false"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"sensitive\":1}}").contains("userConfig.a sensitive 须是 true 或 false"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"title\":5}}").contains("userConfig.a title 须是字符串"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"title\":\"  \"}}").contains("userConfig.a title 不能是空的"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"pattern\":\"[\"}}").contains("userConfig.a pattern 不是合法的正则"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"enum\":[1,2]}}").contains("userConfig.a enum 里须都是字符串"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"enum\":[\"x\",\"x\"]}}").contains("userConfig.a enum 里的取值重复: x"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"enum\":[]}}").contains("userConfig.a enum 不能是空数组"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":2}}").contains("userConfig.a minLength 不能大于 maxLength"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"minLength\":-1}}").contains("userConfig.a minLength"));
+        assertTrue(rejected("{\"a\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":1}}").contains("userConfig.a minimum 不能大于 maximum"));
         // 用错了类型的属性
-        assertTrue(problem("{\"a\":{\"type\":\"integer\",\"pattern\":\"x\"}}").contains("userConfig.a 只有字符串能写 pattern"));
-        assertTrue(problem("{\"a\":{\"type\":\"integer\",\"enum\":[\"x\"]}}").contains("userConfig.a 只有字符串能写 enum"));
-        assertTrue(problem("{\"a\":{\"type\":\"integer\",\"maxLength\":3}}").contains("userConfig.a 只有字符串能写 minLength / maxLength"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"minimum\":1}}").contains("userConfig.a 只有 integer / number 能写 minimum / maximum"));
-        assertTrue(problem("{\"a\":{\"type\":\"boolean\",\"sensitive\":true}}").contains("userConfig.a 只有字符串能声明成敏感"));
+        assertTrue(rejected("{\"a\":{\"type\":\"integer\",\"pattern\":\"x\"}}").contains("userConfig.a 只有字符串能写 pattern"));
+        assertTrue(rejected("{\"a\":{\"type\":\"integer\",\"enum\":[\"x\"]}}").contains("userConfig.a 只有字符串能写 enum"));
+        assertTrue(rejected("{\"a\":{\"type\":\"integer\",\"maxLength\":3}}").contains("userConfig.a 只有字符串能写 minLength / maxLength"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"minimum\":1}}").contains("userConfig.a 只有 integer / number 能写 minimum / maximum"));
+        assertTrue(rejected("{\"a\":{\"type\":\"boolean\",\"sensitive\":true}}").contains("userConfig.a 只有字符串能声明成敏感"));
         // 配置项名
-        assertTrue(problem("{\"1abc\":{\"type\":\"string\"}}").contains("配置项名 1abc 不合法"));
-        assertTrue(problem("{\"a-b\":{\"type\":\"string\"}}").contains("配置项名 a-b 不合法"));
+        assertTrue(rejected("{\"1abc\":{\"type\":\"string\"}}").contains("配置项名 1abc 不合法"));
+        assertTrue(rejected("{\"a-b\":{\"type\":\"string\"}}").contains("配置项名 a-b 不合法"));
         // 太多项
         StringBuilder many = new StringBuilder("{");
         for (int i = 0; i < 33; i++) many.append(i > 0 ? "," : "").append("\"k").append(i).append("\":{\"type\":\"string\"}");
-        assertTrue(problem(many.append("}").toString()).contains("userConfig 最多声明 32 个配置项"));
+        assertTrue(rejected(many.append("}").toString()).contains("userConfig 最多声明 32 个配置项"));
     }
 
     @Test public void invalidDefaultsAreRejected() {
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"default\":3}}").contains("userConfig.a default 无效: 须是字符串"));
-        assertTrue(problem("{\"a\":{\"type\":\"integer\",\"default\":1.5}}").contains("userConfig.a default 无效: 须是整数"));
-        assertTrue(problem("{\"a\":{\"type\":\"boolean\",\"default\":\"true\"}}").contains("userConfig.a default 无效"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"enum\":[\"x\",\"y\"],\"default\":\"z\"}}")
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"default\":3}}").contains("userConfig.a default 无效: 须是字符串"));
+        assertTrue(rejected("{\"a\":{\"type\":\"integer\",\"default\":1.5}}").contains("userConfig.a default 无效: 须是整数"));
+        assertTrue(rejected("{\"a\":{\"type\":\"boolean\",\"default\":\"true\"}}").contains("userConfig.a default 无效"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"enum\":[\"x\",\"y\"],\"default\":\"z\"}}")
                 .contains("userConfig.a default 无效: 取值须在 x / y 之内"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"pattern\":\"^a\",\"default\":\"b\"}}")
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"pattern\":\"^a\",\"default\":\"b\"}}")
                 .contains("userConfig.a default 无效: 须符合 ^a"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"maxLength\":2,\"default\":\"abc\"}}")
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"maxLength\":2,\"default\":\"abc\"}}")
                 .contains("userConfig.a default 无效: 超过 2 个字符"));
-        assertTrue(problem("{\"a\":{\"type\":\"integer\",\"maximum\":5,\"default\":6}}")
+        assertTrue(rejected("{\"a\":{\"type\":\"integer\",\"maximum\":5,\"default\":6}}")
                 .contains("userConfig.a default 无效: 不能大于 5"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"required\":true,\"default\":\"x\"}}").contains("必填项不能再写 default"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"sensitive\":true,\"default\":\"x\"}}").contains("敏感项不能带 default"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"default\":[1]}}").contains("userConfig.a default 须是 字符串"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"required\":true,\"default\":\"x\"}}").contains("必填项不能再写 default"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"sensitive\":true,\"default\":\"x\"}}").contains("敏感项不能带 default"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"default\":[1]}}").contains("userConfig.a default 须是 字符串"));
     }
 
     @Test public void onlyUserScopeIsAccepted() {
         assertNull("不写作用域 = user", problem("{\"a\":{\"type\":\"string\"}}"));
         assertNull(problem("{\"a\":{\"type\":\"string\",\"scope\":\"user\"}}"));
         assertNull("写了 null 也按 user", problem("{\"a\":{\"type\":\"string\",\"scope\":null}}"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"scope\":\"project\"}}").contains("userConfig.a scope 只支持 user（项目级配置没做）；写的是 project"));
-        assertTrue(problem("{\"a\":{\"type\":\"string\",\"scope\":1}}").contains("userConfig.a scope 须是字符串"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"scope\":\"project\"}}").contains("userConfig.a scope 只支持 user（项目级配置没做）；写的是 project"));
+        assertTrue(rejected("{\"a\":{\"type\":\"string\",\"scope\":1}}").contains("userConfig.a scope 须是字符串"));
     }
 
     @Test public void valuesAreCheckedAgainstTheDeclaration() throws IOException {

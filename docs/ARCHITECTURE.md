@@ -241,7 +241,7 @@ com.minion
 - **压缩交接与项目指令回退**：`TaskState.compactionHandoff` 在压缩后首请求显式携带运行/排队子 Agent、转录路径、`taskId/latestUserEventId` 和 `Memory.read_task/read_history` 检索提示，已结束任务不冒充 running。`InstructionLoader` 的项目层按 `MINION.md → AGENTS.md → CLAUDE.md` 选择，父目录/子目录发现、realpath 去重、rules、本地覆盖和导入规则不变。
 - **无界面模式取哪个模型**：`core/config/HeadlessModelConfig`——`--model` 命中 `model.json` → `config.properties` 有非空 `model.key` → `model.json` 的默认模型 → `config.properties`；`--config model.*` 叠加其上。`ModelManager.loadReadOnly` 只读（不生成、不备份、不迁移、不写盘）。`HeadlessRunner` 与界面读同一份模型能力档案（工作区 `.minion/model-capabilities`），这是只读工具批量试用的前提。
 - **`--config key=value`**：`core/config/ConfigOverrides` → `Config.setTransient`（只驻留内存）。不能走 `Config.set`，它会写回 jar 同目录的 `config.properties`。覆盖项也可以经环境变量 `MINION_CONFIG` 交给进程（一行一条 `key=value`；两边都写了的，命令行的赢）：`minion eval --run` 起的每个子进程走的就是这条通道，密钥不进命令行（2026-12-09 审计 P1 #20）。
-- **无界面续跑边界**：`-c / --continue / -r / --resume` 在 `-p`、stream-json、SDK 双向模式直接报错并退出 1，不发模型请求；界面模式行为不变。真正的无界面会话续跑没有实现。
+- **无界面续跑**：`-c / --continue`、`-r / --resume <会话 ID>`（`0099422a`，2026-12-06）。`-p`、stream-json、SDK 双向模式从当前工作区自己的会话库 `<工作区>/.minion/headless-sessions/` 恢复（`core/cli/HeadlessSessions`，与界面的会话互不相干）：`-c` 取本工作区最近的一次，`-r` 按精确 ID；新会话和续跑的会话都会落盘，进程重启后还能接着续。选会话发生在解析模型和发请求之前——没有可续的会话、ID 不对、会话属于别的工作区（拷来的）都直接报「会话续跑失败」并退出 1，一个模型请求都不发；续跑没带 `--model` 时沿用原会话的连接配置和实际模型名。界面模式只解析这两个参数，行为不变。（这一条以前写的是「直接报错并退出 1……真正的无界面会话续跑没有实现」——那是 `91c97b51` 当天的边界，实现合入后没有改文档；2026-12-17 能力补齐 WP10 更正。）
 - **诊断行**：`DiagnosticLog.mirrorToStderr(true)` 在 `-p` 模式下把诊断行写到 stderr（原先无界面模式全部丢弃）；`HeadlessUi` 的警告 / 错误也打到 stderr。SDK 双向模式保持安静。
 - **Windows 进程树治理**：`ProcessCleanup` / `WindowsJobObjects` 用 Job Object 的 `KILL_ON_JOB_CLOSE` 管理 Bash、Process 和 Eval 子进程；正常退出、取消与超时都释放 Job，原生孙进程不再只依赖 MSYS 进程表。宿主禁止嵌套 Job 时保留 taskkill／进程组降级路径；这不是 OS 安全沙箱。当前 Windows 开发机原生测试已通过，Win7 实机仍须单独验收。
 - **Job 挂入之前出生的子孙进程（2026-12-07）**：根进程是启动之后才被挂进 Job 的，挂入之前它已经拉起的子孙进程不在 Job 里。JVM 里第一次 `track()` 要加载 JNA（实测约 295ms），cmd 几毫秒就把 `start /b` 的子进程生出来，所以每个 JVM 第一条被跟踪的命令必然漏；之后只是碰巧赢了窗口。现在 `track()` 挂入根进程后，会把当时已存在的子孙进程一并收养进 Job（Toolhelp 快照找后代，逐个 `AssignProcessToJobObject`，多轮直到没有新增）；每一级都要求子进程的创建时间不早于父进程，父 PID 被系统复用时不会误收无关进程。之后出生的子进程按继承自动在 Job 里。`WindowsJobObjectsTest.trackingAdoptsDescendantsSpawnedBeforeAssignment` 是这条的确定性回归。
@@ -276,7 +276,7 @@ com.minion
 ### W3 技能发现、斜杠技能、frontmatter 与 MonitorTool
 
 - **嵌套技能发现**：`SessionManager.applySkillEnhancements` 现在**总是**创建 `SkillPathActivation`（没有条件技能也建）；以前条件技能为空就置 `null`，`AgentLoop.notifySkillActivation` 见 `null` 直接返回，子目录里的 `.minion/skills` 永远发现不了。向上发现以工作区根为上界（`AgentLoop` 每次传 `workspace.workDir()` 的当前值，根目录可热更新、会话可能切进 worktree），越不出工作区。是否“不可见”自顶向下判断：目录自己或任一祖先在固定名单（`.git`、`node_modules`、`target`、`build`、`dist`）里，或被 `.gitignore` 忽略（`GitignoreFilter.isIgnoredDirectory`，祖先被忽略即整棵子树），那里的技能不生效；`.minion/` 自己被忽略不算（项目常把它写进 `.gitignore`，技能照样可用）。会话快照里已有的同名技能不再重复提示。嵌套技能目录有扫描缓存：指纹只取技能文件的（路径, mtime, 大小），目录时间戳不进指纹（NTFS 上目录的修改时间在新建之后还会再变一次，刚建好就比对必然失配）。无界面模式（`HeadlessRunner`）没有接这条装配，行为不变。静态 `SkillPathActivation.discoverNested(Path)` 保留旧行为（不设上界），只为既有调用方。
-- **`disable-model-invocation`**：这类技能不向模型暴露——`SystemPromptBuilder` 与 `DynamicContextBuilder` 的技能清单都滤掉它，路径激活也不提示；仍然收进会话技能清单，用户 `/skill` 可以调用。
+- **`disable-model-invocation`**：这类技能不向模型暴露——`SystemPromptBuilder` 的技能清单滤掉它，路径激活也不提示；仍然收进会话技能清单，用户 `/skill` 可以调用。（2026-12-17 能力补齐 WP10：与此并列的 `DynamicContextBuilder` 已删除——它在主代码里没有调用方，是条带缺陷的重复提示链。）
 - **斜杠技能走同一条链路**：`/skill <名> [参数]` 和 `/<技能名>` 都经 `AgentLoop.loadSkillByUser` → `SkillTool.executeUserInvoked`，正文展开（`$ARGUMENTS`、`${SKILL_DIR}`、命名参数、内联 shell 三道检查）、`context: fork`、24000 字符常驻限额全部生效。以前 `CommandDispatcher` 直接 `offerSkillLoad(原文)`，这些全被绕过。会不会阻塞由 `SkillTool.mayBlock` 判断（fork 子代理 / 内联 shell）：会阻塞的单独起线程跑、结果回到系统行，不占会话工作线程池；其余同步返回。“是不是用户调用”是 `executeUserInvoked` 这个入口自带的内部标志，`SkillTool.execute`（模型调用）**不再读参数 JSON 里的 `userGesture`**——那个字段出自模型，以前模型自己写上就能绕过 `disable-model-invocation`。
 - **`SkillAdminTool`**：`update` 只换 `name` 与 `description`（没传 `description` 沿用原来的），其余 frontmatter 键（`when_to_use`、`paths`、`context`、`allowed-tools`、`argument-hint`、`arguments`、`model`、`version`、`agent`、`disable-model-invocation`，连同注释和未知键）逐字保留；以前整个 frontmatter 被重写成只剩 `name` 和 `description`。`create` / `capture` / `import` / `rollback` / `enable` / `disable` 成功后回调装配方，`SessionManager` 用它清空间级技能快照缓存（`skillCache`，已换成并发容器）——此前新建会话还会拿到改动前的缓存。改动仍然在新建会话时生效，已开着的会话不变。
 - **后台线程不写 `session.messages`**：`Session.controlNoticeSink` 由 `AgentLoop` 构造时绑到它的 `pendingControlNotices`（线程安全队列），循环关闭时解绑；后台工具一律 `session.postControlNotice(...)`，只入队。`AgentLoop` 在轮边界排空（工具结果全部落完、下一轮请求前；循环空闲时入队的等下一轮开始）。`MonitorTool` 以前由监听线程直接 `session.messages.add`：遍历历史的线程会抛 `ConcurrentModificationException`，还可能把消息插进 `assistant(tool_calls)` 与 `tool` 结果之间（OpenAI 兼容网关 400）。`ControlNoticeBoundaryTest` 钉住这两点。
@@ -652,7 +652,7 @@ com.minion
 
 **读近期会话、提炼候选记忆（`AutoDreamExtractor`，接在 `MemoryConsolidator` 的三重门之后）**
 
-- 开发说明的证据核实属实：`MemoryConsolidator.consolidate()` 只重算 `MEMORY.md`，会话快照只在「会话门」里按修改时间数了个数，内容从来没读过；`MemoryRecall.select` 在主代码里零调用（现在也仍然没有调用方，见下面「精排」一段）。
+- 开发说明的证据核实属实：`MemoryConsolidator.consolidate()` 只重算 `MEMORY.md`，会话快照只在「会话门」里按修改时间数了个数，内容从来没读过；`MemoryRecall.select` 在主代码里零调用（一直没有调用方，2026-12-17 能力补齐 WP10 已删除；见下面「精排」一段）。
 - 触发：对话停下来 5 分钟后试一次（`SessionManager.notifyRunningChanged` 的空闲点 → `scheduleDream`，同一个工作空间 5 分钟内只排一次）；每小时那次检查也走同一条路。**原有的三重门原样保留**——距上次整理 ≥ `memory.dream.minHours`（默认 24h）、上次整理之后结束的会话 ≥ 5 个、进程锁——所以默认配置下一天最多整理一次，挑第一个空闲点做，不是每个对话结束都整理。
 - 与开发说明的出入：说明写「会话结束且满足空闲窗口 / 消息门槛时」异步提炼，没提这三道门。它们是 v2.4 就有的成本控制，去掉等于每结束一个对话就发一次侧路请求，所以留着；「消息门槛」落在每个会话上（真实用户消息 ≥ 4 条的才读）。
 - 线程：带模型的整理在单独的守护线程上跑（`MemoryConsolidator.dreamAsync`，同名项目同时只跑一个）。`SessionManager` 的调度器是单线程的，每 10 秒还要在上面跑定时任务，读会话加模型调用可能要几分钟，不能占它。没有可用模型时仍走原来的同步入口，只重建索引。
@@ -683,7 +683,7 @@ com.minion
 - **那次请求是一次预算化短调用**（`LlmClient.quickComplete`：非流式、整次墙钟超时、小 `max_tokens`），不走 `SideQuery`。WP6 之前它走侧路通道：没有整次超时，遇限流会按 `sidequery.rateLimitBudgetMs`（默认 180 秒）等待；现在到点就放弃，429 / 529 直接返回。候选行编上号，模型只回编号数组（`[2,1]`）——轻量模型照抄长行容易走样，回编号稳。重复、越界、不是整数的编号忽略。
 - **降级**：没拿到可用的结论（超时、限流、网络错误、认证错误、回的不是编号数组）时，有词法结果就保留词法结果的前 3 条（和开关关着时一样；WP6 之前是全部 8 条），没有就返回空，不阻断主对话。模型回空数组算「一条都不相关」的结论，同样保留词法结果。
 - **不反复等**：任务级缓存——同一个任务、同一版要求、同一路径条件、同一个问题、同一批候选，沿用上一次挑出的条目，不再问模型（按会话、最多 32 组、只记条目编号；同一个任务里连续的自动回合用的是同一句要求，靠它不重复请求）。会话失败退避——连续没拿到结论时下一次先不问（1 分钟起、逐次翻倍、封顶 10 分钟），期间直接用词法结果；成功一次复位；被用户中断不算失败。
-- 与开发说明的出入：说明写「激活 `MemoryRecall` 作为精排开关」。原来的 `MemoryRecall.select` 是给 `MEMORY.md` 的文件头清单选路径用的（要模型照抄整行原文），和条目召回不是一回事，所以没有接它。W16 先在 `MemoryRecall` 里加了 `rerank`，WP6 把它换成了 `MemoryRecallReranker`，旧的 `rerank` 已删除；`MemoryRecall.select` 在主代码里仍然没有调用方。
+- 与开发说明的出入：说明写「激活 `MemoryRecall` 作为精排开关」。原来的 `MemoryRecall.select` 是给 `MEMORY.md` 的文件头清单选路径用的（要模型照抄整行原文），和条目召回不是一回事，所以没有接它。W16 先在 `MemoryRecall` 里加了 `rerank`，WP6 把它换成了 `MemoryRecallReranker`，旧的 `rerank` 已删除；`MemoryRecall.select` 从头到尾没有调用方，2026-12-17（能力补齐 WP10）一并删除，`MemoryRecall` 里只留 `RERANK_POOL` / `RERANK_KEEP` 两个数。
 - 一个要知道的限制：新对话的第一轮会把最近 6 条已核验记忆列在「已核验记忆索引」里，这些条目不进候选池、也不再重复出现在「项目记忆」提示里。所以精排只在两种情况下看得出来——已核验的超过 6 条、词法命中的不在最近 6 条里，或者第二轮之后的对话。
 - 接线：`SessionManager` 建对话时和 `HeadlessRunner`（`minion -p`）都经 `RuntimeFeatureSettings` 读这个开关和两个预算键（`AgentLoop.configureLlmRecall`）。无界面模式下没有空闲整理（那里没有 `SessionManager`，整理从来没有接过）。
 - 诊断日志每个回合一行（`MemoryRecallReranker.Outcome.summary()`）：词法几条、候选池几条、注入几条、来源（模型 / 缓存 / 词法）和原因代码、耗时；没有记忆正文。
@@ -869,7 +869,6 @@ core/
 │   └── vim/               §10.1 Vim 状态机（默认关）
 ├── agent/
 │   ├── PromptTemplates    附录 D.4-D.11 原创模板
-│   ├── DynamicContextBuilder D.3 首条用户侧动态环境块（缓存+指纹失效）
 │   ├── TaskBoardModel     §10.6/10.7 任务面板共用可视化模型
 │   └── ReplicaPromptTemplate  附录 D.2/D.5 replica 四段
 └── tools/

@@ -9,6 +9,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -117,7 +118,8 @@ public class McpManagerManagedTest {
         McpServer managed = envServer("plugin:demo:env", seen, null);
         assertNull(m.registerManaged(managed, null, null));
         m.ensureConnectedAsync(managed.name);
-        assertTrue(await(30_000, () -> Files.exists(seen)));
+        // 等文件非空再读：子进程先建出文件、再写内容，等到“存在”就读会读到空串（全量里偶发过，能力补齐 WP10）
+        assertTrue(await(30_000, () -> hasContent(seen)));
         assertEquals("1", new String(Files.readAllBytes(seen), StandardCharsets.UTF_8).trim());
         assertTrue(m.unregisterManaged(managed.name));
 
@@ -125,9 +127,18 @@ public class McpManagerManagedTest {
         McpServer explicit = envServer("plugin:demo:env2", overridden, "0");
         assertNull(m.registerManaged(explicit, null, null));
         m.ensureConnectedAsync(explicit.name);
-        assertTrue(await(30_000, () -> Files.exists(overridden)));
+        assertTrue(await(30_000, () -> hasContent(overridden)));
         assertEquals("0", new String(Files.readAllBytes(overridden), StandardCharsets.UTF_8).trim());
         assertTrue(m.unregisterManaged(explicit.name));
+    }
+
+    /** 文件已经写出内容（不是刚建出来的空文件）；读不了当作还没写好 */
+    private static boolean hasContent(Path file) {
+        try {
+            return Files.isRegularFile(file) && Files.size(file) > 0;
+        } catch (IOException unreadable) {
+            return false;
+        }
     }
 
     /** 启动时把环境里 PYTHONDONTWRITEBYTECODE 的值写到 file 的伪服务器；override 非 null 时写进它自己的 env */

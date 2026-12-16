@@ -73,14 +73,19 @@ public class HeadlessModelCredentialsTest {
         return new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
     }
 
-    /** 跑一次无界面运行，返回 {退出码, 标准错误} */
-    private static String[] run(Path home) throws Exception {
+    /**
+     * 跑一次无界面运行，返回 {退出码, 标准错误}。工作目录用临时目录：不给的话无界面运行用的是进程当前目录
+     * （跑测试时是仓库根），会话、trace、检查点会落进仓库根的 .minion/（能力补齐 WP10）
+     */
+    private String[] run(Path home) throws Exception {
         ByteArrayOutputStream err = new ByteArrayOutputStream();
         PrintStream stderr = System.err;
         System.setErr(new PrintStream(err, true, "UTF-8"));
         int exit;
         try {
-            exit = new HeadlessRunner(MinionCli.parse(ARGV), home,
+            MinionCli.Args args = MinionCli.parse(ARGV);
+            args.sessionDir = tmp.newFolder("work").toPath().toString();
+            exit = new HeadlessRunner(args, home,
                     new StreamJsonProtocol(new PrintStream(new ByteArrayOutputStream(), true, "UTF-8"), true)).run();
         } finally {
             System.setErr(stderr);

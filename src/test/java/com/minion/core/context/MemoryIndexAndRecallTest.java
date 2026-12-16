@@ -14,7 +14,7 @@ import java.util.List;
 
 import static org.junit.Assert.*;
 
-/** §6.2 记忆索引双上限 + 召回选择（SideQuery/回退）验收 */
+/** §6.2 记忆索引双上限 + 召回精排验收 */
 public class MemoryIndexAndRecallTest {
     @org.junit.Rule public org.junit.rules.TemporaryFolder tmp = new org.junit.rules.TemporaryFolder();
 
@@ -83,38 +83,9 @@ public class MemoryIndexAndRecallTest {
         assertTrue(clipped.endsWith("…"));
     }
 
-    // ==================== 召回选择 ====================
-
-    /** SideQuery 可用：JSON 数组选择、排除 MEMORY.md 与已展示、上限 5 */
-    @Test public void recallViaSideQuerySelection() {
-        FakeLlmClient llm = new FakeLlmClient();
-        llm.compressResult = "[\"- fact | memory/deploy.md | 部署步骤\", \"- fact | memory/api.md | 接口约定\"]";
-        List<String> headers = Arrays.asList(
-                "- fact | memory/deploy.md | 部署步骤",
-                "- fact | memory/api.md | 接口约定",
-                "- idx | MEMORY.md | 索引",
-                "- fact | memory/old.md | 已展示");
-        List<String> picked = MemoryRecall.select(llm, headers, "部署问题", Arrays.asList("memory/old.md"));
-        assertEquals(2, picked.size());
-        assertTrue(picked.get(0).contains("deploy.md"));
-        // 输出里的 MEMORY.md/old 候选已被过滤，不可能被选中
-    }
-
-    /** SideQuery 失败/畸形 → 回退关键词（现状口径），仍上限 5 */
-    @Test public void recallFallsBackToKeywordOnFailure() {
-        LlmClient broken = new LlmClient() {
-            public String completeChat(List<Message> m, String s) throws LlmException { throw new LlmException(LlmException.Type.OTHER, "挂了", true, 500, "", 0); }
-            public void streamChat(List<Message> m, List<JsonObject> t, StreamHandler h) throws LlmException { throw new UnsupportedOperationException(); }
-        };
-        List<String> headers = new ArrayList<String>();
-        for (int i = 0; i < 8; i++) headers.add("- fact | memory/db" + i + ".md | 数据库连接配置");
-        headers.add("- fact | memory/web.md | 前端构建");
-        List<String> picked = MemoryRecall.select(broken, headers, "数据库 连接 配置 怎么改", null);
-        assertEquals(MemoryRecall.MAX_SELECT, picked.size());
-        assertTrue(picked.get(0).contains("db"));
-        // 无匹配词 → 空
-        assertTrue(MemoryRecall.select(null, headers, "完全无关词", null).isEmpty());
-    }
+    // ==================== 召回精排 ====================
+    // 旧的「文件头清单经 SideQuery 选路径」（MemoryRecall.select）2026-12-17 删掉了（能力补齐 WP10）：
+    // WP6 起主代码里没有调用方，它的两项用例随实现一起删除。
 
     /** W16 精排：模型回的是编号，按它给的顺序取，最多 3 条（候选池、超时、缓存和降级的细节见 MemoryRecallRerankerTest） */
     @Test public void rerankFollowsTheModelsOrderAndCapsAtThree() throws Exception {

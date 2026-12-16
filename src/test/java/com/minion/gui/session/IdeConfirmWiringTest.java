@@ -51,7 +51,7 @@ public class IdeConfirmWiringTest {
         final List<FakeLlmClient> created = new ArrayList<FakeLlmClient>();
 
         SpyManager(ConfirmUi ui, Config config, Path jar) {
-            super(ui, config, jar, WorkspaceManager.load(jar), ModelManager.load(jar),
+            super(ui, config, jar, TempWorkspaces.load(jar), ModelManager.load(jar),
                     new ArrayList<Skill>(), null, null);
         }
 

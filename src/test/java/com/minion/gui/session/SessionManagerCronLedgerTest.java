@@ -36,7 +36,7 @@ public class SessionManagerCronLedgerTest {
 
     @Test public void cronToolAndSchedulerShareOneLedger() throws Exception {
         Path jar = tmp.newFolder("cron").toPath();
-        Manager manager = new Manager(Config.load(jar), jar, WorkspaceManager.load(jar), ModelManager.load(jar));
+        Manager manager = new Manager(Config.load(jar), jar, TempWorkspaces.load(jar), ModelManager.load(jar));
         SessionHandle handle = manager.createSession("定时任务");
         manager.activateSession(handle);
         assertNotNull("会话加载后应有 AgentLoop", handle.loop);
@@ -61,7 +61,7 @@ public class SessionManagerCronLedgerTest {
     @Test public void theSchedulerLedgerSealsExtendedGrantsWithAKeyKeptOutsideTheWorkspace() throws Exception {
         Path jar = tmp.newFolder("cron").toPath();
         Path project = tmp.newFolder("project").toPath();
-        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        WorkspaceManager workspaces = TempWorkspaces.load(jar);
         assertTrue(workspaces.update("default", project.toString(), null, null));      // 项目放临时目录，不落在仓库里
         Manager manager = new Manager(Config.load(jar), jar, workspaces, ModelManager.load(jar));
         try {
@@ -91,7 +91,7 @@ public class SessionManagerCronLedgerTest {
     @Test public void aConversationThatWasNeverLoadedThisRunStillHasAConfirmGate() throws Exception {
         Path jar = tmp.newFolder("cron").toPath();
         Path project = tmp.newFolder("project").toPath();
-        WorkspaceManager workspaces = WorkspaceManager.load(jar);
+        WorkspaceManager workspaces = TempWorkspaces.load(jar);
         assertTrue(workspaces.update("default", project.toString(), null, null));
         ModelManager models = ModelManager.load(jar);
         String id;

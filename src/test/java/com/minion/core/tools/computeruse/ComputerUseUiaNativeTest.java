@@ -49,7 +49,13 @@ public class ComputerUseUiaNativeTest {
         while (System.currentTimeMillis() < until) {
             for (Win32Gui.WindowInfo w : Win32Gui.visibleWindows())
                 if (w.pid == pid && !w.title.isEmpty() && w.w > 100) window = w;
-            if (window != null) return;
+            if (window != null) {
+                // 新起的记事本不一定在最前面：它的窗口被别的窗口压住时（2026-12-17 一遍全量里是「Chrome Legacy Window」），
+                // 编辑区中心点的命中检查就会失败——产品是对的，控件确实被挡住了。这几项用例要的只是“这个窗口没有被挡”，
+                // 所以把它置顶：不抢前台、不动位置大小（能力补齐 WP10；以前登记的“全量里偶发红”就是这个原因）
+                assertTrue("记事本窗口置顶失败", Win32Gui.alwaysOnTop(window, true));
+                return;
+            }
             Thread.sleep(200);
         }
         Assume.assumeTrue("桌面不可交互，记事本窗口没有出现", window != null);

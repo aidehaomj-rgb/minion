@@ -147,7 +147,9 @@ public class TeammateRolesTest {
             assertEquals("coder",coder.role());
             assertEquals("改在隔离 worktree 里","changed\n",read(worktree.resolve("src/App.java")));
             assertEquals("主目录原样不动","base\n",read(work.resolve("src/App.java")));
-            assertEquals(worktree.toRealPath().toString(),coder.executionRoot);
+            // 执行根就是这个 worktree。两边都按真实路径比：产品上报的是按项目目录推出来的写法（不另做 toRealPath），
+            // 临时目录是 8.3 短路径时（C:\Users\NAME~1\…）两种写法不一样（能力补齐 WP10）
+            assertEquals(worktree.toRealPath().toString(),java.nio.file.Paths.get(coder.executionRoot).toRealPath().toString());
             String prompt=s.firstPrompt();
             assertTrue("成员被告知自己的 worktree 和边界: "+prompt,prompt.contains("工具角色（coder）")&&prompt.contains(worktree.toString())
                     &&prompt.contains("不 commit / push"));
@@ -212,7 +214,8 @@ public class TeammateRolesTest {
             reply(s,"report.md 已写到输出目录；写到项目根的那次被拒。");
             TeammateRunner.Teammate drafter=s.ask("drafter","起草 report.md");
             s.awaitReply();
-            assertEquals("office",drafter.role());assertEquals(out.toRealPath().toString(),drafter.executionRoot);
+            assertEquals("office",drafter.role());
+            assertEquals(out.toRealPath().toString(),java.nio.file.Paths.get(drafter.executionRoot).toRealPath().toString());
             assertEquals("# 报告\n",read(out.resolve("report.md")));
             assertFalse("项目根目录不被写",Files.exists(work.resolve("report.md")));
             assertTrue(s.toolResults(),s.toolResults().contains("未执行：Write ")&&s.toolResults().contains("report.md"));

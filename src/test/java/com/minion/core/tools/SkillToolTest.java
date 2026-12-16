@@ -96,12 +96,17 @@ public class SkillToolTest {
     @Test
     public void repeatLoad_reportsAlreadyInContext_noDuplicate() {
         llm.addTurn("好的");
-        loop.offerSkillLoad(SKILL); // 前置入队：runUserTurn 开头 drain 注入 <skill> 消息
-        loop.runUserTurn("开始");
+        // 两次都经 Skill 工具（/skill 与模型调用都是这条路）。以前这里直接把 SKILL 原文排进队列：
+        // 历史里记的版本是按原文算的，而 SkillTool 判重按「技能基目录提示 + 展开后的正文」算（2026-12-09 审计 P1 #5，
+        // 与 drainPendingSkillLoads 入历史的是同一份），两边永远对不上——基线上每次都红（能力补齐 WP10）
         SkillTool tool = newTool();
+        ToolResult first = exec(tool, "{\"name\":\"brainstorming\"}");
+        assertTrue(first.ok);
+        assertTrue(first.output, first.output.contains("已加载技能"));
+        loop.runUserTurn("开始");   // runUserTurn 开头 drain 注入 <skill> 消息
         ToolResult r = exec(tool, "{\"name\":\"brainstorming\"}");
         assertTrue(r.ok);
-        assertTrue(r.output.contains("已在上下文中"));
+        assertTrue(r.output, r.output.contains("已在上下文中"));
         // 不再重复注入
         llm.addTurn("继续");
         loop.runUserTurn("继续");
