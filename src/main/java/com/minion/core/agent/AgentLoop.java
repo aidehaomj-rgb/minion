@@ -124,6 +124,10 @@ public class AgentLoop {
     final ToolExecutionGuard executionGuard;
     final SessionHooks sessionHooks;
     volatile boolean scheduledTurn;
+    /** 这一回合代表带浏览器授权的计划任务（内网浏览器方案 BR18）：浏览器工具的调用按无人值守对待（{@code BrowserUnattended}）。由 TurnDriver 在回合前后设置 */
+    volatile boolean scheduledBrowser;
+    /** 无人值守回合里浏览器「没有人就做不到」的原因（起不来 / 停下来等人 / 危险点击没人点头）：这一轮按失败记。null = 没有被挡 */
+    volatile String scheduledBrowserBlocker;
     public SessionHooks hooks(){return sessionHooks;}
     JsonObject hookMetadata() { return toolExecutor.hookMetadata(); }
     final ReliabilityService reliability;
@@ -1262,6 +1266,10 @@ public class AgentLoop {
     public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation) { turnDriver.runScheduledTurn(input, forceNewTask, allowedTools, automation); }
     public void runScheduledTurn(String input,boolean forceNewTask,java.util.Set<String> allowedTools,String[] automation,
                                  com.minion.core.agent.LocalJobs.Job job) { turnDriver.runScheduledTurn(input, forceNewTask, allowedTools, automation, job); }
+    /** 最近一个计划任务回合有没有被浏览器挡住（内网浏览器方案 BR18）：true = 这一轮要按失败结算、通知用户 */
+    public boolean scheduledTurnBlocked() { return scheduledBrowserBlocker != null; }
+    /** 被挡的原因（没有人就做不到的那几类）；没有被挡 = null */
+    public String scheduledTurnBlocker() { return scheduledBrowserBlocker; }
     /** 等着登记的自动化回合：任务开始后才登记，账本记录归属它实际所在的那个任务 */
     String[] pendingAutomation;
     Object automationTicket;

@@ -193,7 +193,9 @@ final class SessionDispatcher {
                                     }
                                 }
                             }
-                            if(scheduledTurn)manager.runtimeConfigurer.settleScheduled(h,scheduledJob,h.loop.lastTurnSucceeded(),interrupted(h));
+                            // 内网浏览器方案 BR18：浏览器把它挡住了（没有人就做不到的那几类）也算没完成——按失败结算、通知用户
+                            if(scheduledTurn)manager.runtimeConfigurer.settleScheduled(h,scheduledJob,
+                                    h.loop.lastTurnSucceeded()&&!h.loop.scheduledTurnBlocked(),interrupted(h));
                             if (!h.loop.lastTurnSucceeded()) {
                                 // Resume only an ordinary task stopped by the tool-round boundary.
                                 // A queued user instruction, interruption, scheduled read-only job,

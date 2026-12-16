@@ -187,4 +187,12 @@ public class AutomationCenterTest {
         assertEquals("只列这么多条", 1, AutomationCenter.historyText(job, 1).split("\n").length);
         assertEquals("还没有记录", "", AutomationCenter.historyText(new LocalJobs.Job(), 5));
     }
+
+    /** 内网浏览器方案 BR18：编辑框里要说清浏览器授权是放开浏览器工具的开关、无人值守做不到的按失败记（这段文字不出界面也能核） */
+    @Test public void theEditorExplainsWhatABrowserGrantMeans() {
+        String note = AutomationCenter.BROWSER_NOTE;
+        assertTrue(note, note.contains("浏览器只读 / 操作") && note.contains("BrowserAction"));
+        assertTrue("说清做不到的按失败记、会提示", note.contains("按失败记") && note.contains("提示你"));
+        assertTrue("说清不替用户登录、不自己点危险按钮", note.contains("不会替你登录") && note.contains("不会自己点"));
+    }
 }

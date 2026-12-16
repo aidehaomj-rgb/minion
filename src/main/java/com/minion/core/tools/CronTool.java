@@ -79,7 +79,7 @@ public final class CronTool implements Tool {
         String prompt = text(args, "prompt");
         if (prompt.trim().isEmpty()) return ToolResult.errorWithoutSideEffects("缺少 prompt（定时执行的任务提示词）");
         if (wantsGrants(args))
-            return ToolResult.errorWithoutSideEffects("扩展授权（只读数据库查询、内网站点检索、写交付目录）只能由用户在「自动化」窗口里逐项授予"
+            return ToolResult.errorWithoutSideEffects("扩展授权（只读数据库查询、内网站点检索、写交付目录、浏览器只读、浏览器操作）只能由用户在「自动化」窗口里逐项授予"
                     + "并在确认卡上确认，模型不能登记；请去掉 grants / deliverDir 后只登记只读任务");
         String cron = text(args, "cron");
         if (!cron.isEmpty()) {

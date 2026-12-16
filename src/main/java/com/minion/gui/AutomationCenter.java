@@ -30,6 +30,9 @@ import java.util.List;
 public final class AutomationCenter {
     /** 触发方式的下拉项，顺序即 kindIndex：每隔一段时间 / 目录文件变化 / 按 Cron 时间表 */
     private static final String[] KINDS={"每隔一段时间","目录文件变化","按 Cron 时间表"};
+    /** 内网浏览器方案 BR18：编辑框里浏览器那一段说明（浏览器授权是放开浏览器工具的开关；无人值守做不到的按失败记并提示） */
+    static final String BROWSER_NOTE = "浏览器：勾了「浏览器只读 / 操作」，这项任务就能用浏览器工具（Browser / BrowserAction / BrowserScreenshot）。"
+            + "Chrome 没在运行（附着模式）、停在登录页或者要点危险按钮时，这一轮按失败记并提示你，不会替你登录、不会自己点。";
     private final SessionManager manager;
     private final Stage stage=new Stage();
     private final ComboBox<String> projects=new ComboBox<String>();
@@ -273,10 +276,13 @@ public final class AutomationCenter {
         for(CheckBox c:grantChecks)c.selectedProperty().addListener((o,a,b)->deliverVisibility.run());deliverVisibility.run();
         Label grantNote=new Label("扩展授权只对这项任务有效。保存时会在主窗口出一张确认卡，列出授了什么；启用后它无人值守运行，这几类调用不再逐次确认。");
         grantNote.setWrapText(true);grantNote.getStyleClass().add("automation-muted");
+        // 内网浏览器方案 BR18：浏览器授权是放开浏览器工具的那一个开关（它们不在上面的「只读工具」里）；无人值守意味着什么在确认卡上逐条说明
+        Label browserNote=new Label(BROWSER_NOTE);
+        browserNote.setWrapText(true);browserNote.getStyleClass().add("automation-muted");
         Label error=new Label();error.setWrapText(true);error.getStyleClass().add("automation-error");
         VBox fields=new VBox(7,new Label("任务名称"),name,new Label("触发方式"),kind,timer,file,cronBox,
                 new Label("要执行的指令"),prompt,new Label("允许的工具（仅只读动作）"),tools,
-                new Label("扩展授权（可选，需要确认）"),grants,deliverBox,grantNote,error);
+                new Label("扩展授权（可选，需要确认）"),grants,deliverBox,grantNote,browserNote,error);
         ScrollPane scroll=new ScrollPane(fields);scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);scroll.setFitToWidth(true);scroll.setMaxHeight(470);
         dialog.getDialogPane().setContent(scroll);
         final LocalJobs.Job[] drafted=new LocalJobs.Job[1];

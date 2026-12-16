@@ -297,6 +297,19 @@ public class BrowserActionTool implements Tool {
     BrowserDebugTool flowDebug(){return flowDebug;}
     /** 本会话的浏览器会话（插件装配的是管理器那一个，固定注入的就是那一个）；没配置 = null。批量作业每行之前看它要不要人 */
     BrowserSession sessionOf(){return manager==null?fixed:manager.session();}
+    /**
+     * 计划任务回合结束时（内网浏览器方案 BR18）：浏览器此刻是不是停在「等人」上——用户接管、登录 / 验证码暂停、上一次动作的结果不确定
+     * （{@link BrowserSession#latchState}）。是就返回原因；只看内存里的状态，不连浏览器、不探页面。没人看着的回合里它还停着，
+     * 就算模型只调了 status 什么都没做，这一轮也按失败记
+     */
+    public String latchProblem() {
+        BrowserSession session = sessionOf();
+        if (session == null) return null;
+        JsonObject latch = session.latchState();
+        if (!"waiting_user".equals(text(latch, "status"))) return null;
+        String why = text(latch, "reason"), uncertain = text(latch, "uncertainAction");
+        return "浏览器停下来等人处理：" + (why.isEmpty() ? "（没有说明原因）" : why) + (uncertain.isEmpty() ? "" : "；结果不确定的动作：" + uncertain);
+    }
     BrowserManager managerOf(){return manager;}
     Workspace workspaceOf(){return workspace;}
     ConfirmGate gateOf(){return confirmGate;}

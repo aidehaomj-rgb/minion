@@ -678,12 +678,17 @@ final class RuntimeConfigurer {
         if(scheduler==null||job.activeRunId==null){finishScheduled(h,job,turnSucceeded);return;}
         com.minion.core.agent.TerminalDecision decision=h.loop==null?null:h.loop.terminalDecision();
         String ref=decision==null||decision.terminalState==null?null:decision.terminalState+"/"+decision.reasonCode;
+        // 内网浏览器方案 BR18：浏览器把它挡住了（起不来 / 停下来等人 / 危险点击没人点头）——原因写进运行记录，并在主窗口说一声
+        String browserBlocker=h.loop==null?null:h.loop.scheduledTurnBlocker();
         try{
-            if(interrupted)scheduler.hostFinished(job.activeRunId,com.minion.core.agent.AutomationRun.CANCELLED,
+            boolean taken;
+            if(interrupted)taken=scheduler.hostFinished(job.activeRunId,com.minion.core.agent.AutomationRun.CANCELLED,
                     com.minion.core.agent.AutomationRun.USER_CANCELLED,"用户停止了这一轮",null);
-            else if(turnSucceeded)scheduler.hostCompleted(job.activeRunId,ref);
-            else scheduler.hostFailed(job.activeRunId,"这一轮没有完成"
-                    +(decision==null||decision.reasonCode==null?"":"（"+decision.reasonCode+"）"),ref);
+            else if(turnSucceeded)taken=scheduler.hostCompleted(job.activeRunId,ref);
+            else taken=scheduler.hostFailed(job.activeRunId,browserBlocker!=null?"浏览器要人工处理——"+browserBlocker
+                    :"这一轮没有完成"+(decision==null||decision.reasonCode==null?"":"（"+decision.reasonCode+"）"),ref);
+            if(taken&&!turnSucceeded&&!interrupted&&browserBlocker!=null)
+                manager.notifyError("计划任务「"+job.title+"」没有完成，已暂停等人工处理："+browserBlocker);
         }catch(IOException e){reportJobError(h,e);}
     }
 

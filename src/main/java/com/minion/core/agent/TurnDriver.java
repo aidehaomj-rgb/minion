@@ -177,11 +177,21 @@ final class TurnDriver {
             agentLoop.executionGuard.scheduledGrant(job.grants,deliverDir,workspaceRoot);
             if(agentLoop.confirmGate!=null)agentLoop.confirmGate.setScheduledGrant((name,args)->AutomationGrants.covers(job.grants,delivery,workspaceRoot,name,args));
         }
+        // 内网浏览器方案 BR18：带浏览器授权的计划任务没有人看着。浏览器工具的调用按无人值守对待（不弹确认卡）；中途起不来、
+        // 危险点击没人点头，或者回合结束时浏览器还停在「等人」上，这一轮按失败记（见 finishAutomation）。不带浏览器授权的回合一切照旧
+        agentLoop.scheduledBrowserBlocker=null;
+        agentLoop.scheduledBrowser=job!=null&&job.grants!=null
+                &&(AutomationGrants.has(job.grants,AutomationGrants.BROWSER_READ)||AutomationGrants.has(job.grants,AutomationGrants.BROWSER_WRITE));
         agentLoop.pendingAutomation=automation;
         try{runUserTurn(input,null,forceNewTask);}
         finally{
             agentLoop.executionGuard.clearScheduled();agentLoop.scheduledTurn=false;agentLoop.pendingAutomation=null;
             if(agentLoop.confirmGate!=null)agentLoop.confirmGate.setScheduledGrant(null);
+            if(agentLoop.scheduledBrowser&&agentLoop.scheduledBrowserBlocker==null&&agentLoop.boundBrowserTool!=null){
+                String waiting=agentLoop.boundBrowserTool.latchProblem();   // 只看内存里的状态，不连浏览器
+                if(waiting!=null)agentLoop.scheduledBrowserBlocker=waiting;
+            }
+            agentLoop.scheduledBrowser=false;
             finishAutomation();
         }
     }
@@ -194,11 +204,14 @@ final class TurnDriver {
 
     void finishAutomation(){
         Object ticket=agentLoop.automationTicket;agentLoop.automationTicket=null;if(ticket==null)return;
-        boolean ok=agentLoop.lastTurnSucceeded();
+        // 内网浏览器方案 BR18：浏览器把它挡住了（没有人就做不到）——模型也许只是说了句做不了，账本不能记成跑完
+        String blocked=agentLoop.scheduledBrowserBlocker;
+        boolean ok=agentLoop.lastTurnSucceeded()&&blocked==null;
         agentLoop.finishBackgroundWork(ticket,ok?com.minion.core.tools.BackgroundWorkLedger.COMPLETED
                 :agentLoop.interrupted?com.minion.core.tools.BackgroundWorkLedger.CANCELLED:com.minion.core.tools.BackgroundWorkLedger.FAILED,null,
                 ok?"自动化回合结束；是否达成以会话记录为准，这里不替计划任务下结论"
                         :agentLoop.interrupted?"用户停止了自动化回合；计划任务转为暂停，等待人工处理"
+                        :blocked!=null?"自动化回合没有完成：浏览器要人工处理——"+blocked+"；计划任务转为暂停，等待人工处理"
                         :unfinishedAutomationDetail());
     }
 

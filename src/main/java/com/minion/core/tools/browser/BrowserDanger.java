@@ -54,15 +54,27 @@ final class BrowserDanger {
         String what = "在 " + (url.isEmpty() ? "当前页面" : url) + " 点击「" + hit.text + "」（命中 " + source + " 的"
                 + (hit.selector ? "选择器「" : "字样「") + hit.pattern + "」）";
         String batch = BrowserBatchScope.current();   // 批量作业的一行（内网浏览器方案 BR17）：话说清是批量，判定不变
+        boolean unattended = BrowserUnattended.on();  // 计划任务回合里（内网浏览器方案 BR18）：没有人可问，不弹卡
         if (args == null || !args.has("userConfirmed") || !args.get("userConfirmed").getAsBoolean())
-            throw new IOException("危险动作未执行：" + what + "。" + (batch == null
+            throw new IOException("危险动作未执行：" + what + "。" + (unattended ? UNATTENDED_STEP_HINT : batch == null
                     ? "先向用户说明并取得同意，再带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）" : BATCH_STEP_HINT));
         if (gate == null)
             throw new IOException("危险动作未执行：" + what + "。这个会话没有用户确认通道");
-        if (!gate.check(card(what), new JsonObject()))
-            throw new IOException("危险动作被拒绝：" + what + "。" + (batch == null
+        // 无人值守的那一次在「问 = 拒」的作用域里问：规则本来就放行的（会话处在自动批准 / 完全授权）照旧放行，要问用户的不弹卡
+        boolean allowed = unattended
+                ? ConfirmGate.<Boolean>nonInteractive(() -> Boolean.valueOf(gate.check(card(what), new JsonObject())))
+                : gate.check(card(what), new JsonObject());
+        if (!allowed)
+            throw new IOException("危险动作被拒绝：" + what + "。" + (unattended ? UNATTENDED_REFUSED : batch == null
                     ? "用户没有确认，或者当前运行环境没有确认通道（后台子 Agent 的危险点击一律不执行）" : BATCH_REFUSED));
     }
+
+    /** 计划任务回合里、这一步没写 userConfirmed 时的话 */
+    static final String UNATTENDED_STEP_HINT = "计划任务里没有人可问：这个点击不执行（流程里写上 userConfirmed=true、并且会话处在「自动批准 / 完全授权」才会执行；"
+            + "否则这一轮按失败记）";
+    /** 计划任务回合里、确认门没放行时的话 */
+    static final String UNATTENDED_REFUSED = "计划任务无人值守、不弹确认卡：危险点击不执行（这一轮按失败记）。"
+            + "确有需要：把会话切到「自动批准 / 完全授权」，或者到会话里手动做这一步";
 
     /** 批量作业里、流程这一步没写 userConfirmed 时的话 */
     static final String BATCH_STEP_HINT = "批量作业不逐行停下来问：流程里这个点击要先经用户同意写上 userConfirmed=true（flow_save 时用户在确认卡上看过），"

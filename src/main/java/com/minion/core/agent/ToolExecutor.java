@@ -373,12 +373,14 @@ final class ToolExecutor {
             try {
                 owner.toolCwds.put(call,agentLoop.workspace.cwd());
                 // 内网浏览器方案 BR16：是 BrowserAction（流程里的每一步要先过门禁）才把门禁记到这条线程上，跑完就清；别的工具原样执行
+                // 内网浏览器方案 BR18：带浏览器授权的计划任务回合里，浏览器工具这一次调用按无人值守对待（危险点击不弹卡、不执行）
                 final JsonObject runArgs = args;
                 try (com.minion.core.tools.ToolOutput.Scope live =
                              com.minion.core.tools.ToolOutput.bind((chunk, stderr) ->
                                      agentLoop.ui.onToolOutput(call.id, call.name, chunk, stderr))) {
-                    result = com.minion.core.tools.browser.BrowserFlowStepGate.around(tool, this::gateNestedToolCall,
-                            () -> agentLoop.executionGuard.execute(tool,runArgs));
+                    result = com.minion.core.tools.browser.BrowserUnattended.around(agentLoop.scheduledBrowser,
+                            () -> com.minion.core.tools.browser.BrowserFlowStepGate.around(tool, this::gateNestedToolCall,
+                                    () -> agentLoop.executionGuard.execute(tool,runArgs)));
                 }
             } catch (Exception e) {
                 result = ToolResult.error("工具执行异常: " + e.getClass().getSimpleName() + ": " + e.getMessage()
@@ -389,6 +391,12 @@ final class ToolExecutor {
                     agentLoop.phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.EXTERNAL_WAIT,elapsedMs(externalStarted));
                     if(owner.current(agentLoop)){agentLoop.session.taskState.runtimePhase=null;agentLoop.ui.onExternalWaitChanged(false,call.id);}
                 }
+            }
+            // 内网浏览器方案 BR18：没人看着的回合里，浏览器这一次没做成的原因要是「没有人就做不到」的那几类（起不来 / 停下来等人 /
+            // 危险点击没人点头），记下来——回合结束时按失败记、通知用户。先记下的留着（最早的那个原因）；别的失败模型自己会想办法
+            if(agentLoop.scheduledBrowser&&!result.ok&&com.minion.core.tools.browser.BrowserUnattended.browserTool(tool)){
+                String blocked=com.minion.core.tools.browser.BrowserUnattended.blockerOf(result.output);
+                if(blocked!=null&&agentLoop.scheduledBrowserBlocker==null)agentLoop.scheduledBrowserBlocker=blocked;
             }
             if(externalReserved&&!result.ok)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
             agentLoop.intentGate.noteResult(call.name, result.ok);
