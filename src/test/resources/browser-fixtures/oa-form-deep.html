@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>请假申请单</title></head>
+<body>
+<!-- 内网浏览器方案 BR19：表单本身（两层 iframe 之下）。「提交申请」先弹 confirm：取消就什么都不做（回传 confirm|cancelled），确定才记一笔并在 #receipt 里写出回执。 -->
+<h3>请假申请单</h3>
+<label>请假类型
+  <select id="kind">
+    <option value="">请选择</option>
+    <option value="personal">事假</option>
+    <option value="sick">病假</option>
+    <option value="annual">年假</option>
+  </select>
+</label>
+<label>开始日期 <input type="date" id="start"></label>
+<label>天数 <input type="number" id="days" value="1"></label>
+<label>事由 <textarea id="reason"></textarea></label>
+<button id="submit">提交申请</button>
+<button id="reset">重填</button>
+<div id="receipt" hidden></div>
+<script>
+(function () {
+  var seq = 0;
+  function val(id) { return document.getElementById(id).value; }
+  function report(s) {
+    document.getElementById('receipt').hidden = false;
+    document.getElementById('receipt').textContent = s;
+    try { fetch('/__report/oa-form', { method: 'POST', body: s }); } catch (e) { }
+  }
+  document.getElementById('submit').addEventListener('click', function () {
+    var r = confirm('确认提交请假申请？');
+    if (!r) { report('confirm|cancelled'); return; }
+    seq += 1;
+    var no = 'OA-2026-' + ('00' + seq).slice(-3);
+    report('已提交 单号 ' + no + '；类型 ' + val('kind') + '；开始 ' + val('start') + '；天数 ' + val('days') + '；事由 ' + val('reason'));
+  });
+  document.getElementById('reset').addEventListener('click', function () {
+    document.getElementById('kind').value = '';
+    document.getElementById('start').value = '';
+    document.getElementById('days').value = '1';
+    document.getElementById('reason').value = '';
+    document.getElementById('receipt').hidden = true;
+    report('reset');
+  });
+})();
+</script>
+</body>
+</html>

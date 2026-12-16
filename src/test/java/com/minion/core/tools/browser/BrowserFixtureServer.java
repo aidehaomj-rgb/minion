@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * GET  /&lt;名字&gt;.html            夹具目录下的静态页（从测试类路径读，构建时复制过来的那一份）
  * POST /__report/&lt;名字&gt;        页面脚本把「发生了什么」回传给测试（正文最多 64 KiB），测试用 {@link #reports} 取
  * GET  /__redirect?to=&lt;地址&gt;  302 到另一个夹具地址（内网浏览器方案 BR8）；只认 127.0.0.1 / localhost 上的 http 地址
+ * POST /__upload              文件上传的回执（内网浏览器方案 BR19）：回 {name,size,type,sha256}，并在 reports("upload-server") 里记一条
  * </pre>
  * 只发夹具目录下一层、名字是 {@code 名字.html|css|js|csv|txt|json|png} 的文件，别的一律 404——不会把类路径上的其它东西发出去。
  * 可以用第二个主机名再起一个（{@link #start(String)}，比如 {@code localhost}）：跨进程 iframe 需要两个不同的源。
@@ -76,6 +77,10 @@ final class BrowserFixtureServer {
                 if (list == null) { reports.putIfAbsent(name, Collections.synchronizedList(new ArrayList<String>())); list = reports.get(name); }
                 list.add(body);
                 send(exchange, 200, "text/plain; charset=utf-8", "ok".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if ("POST".equalsIgnoreCase(exchange.getRequestMethod()) && path.equals("/__upload")) {
+                handleUpload(exchange);   // 文件上传的回执（内网浏览器方案 BR19）
                 return;
             }
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
@@ -136,6 +141,126 @@ final class BrowserFixtureServer {
         else if (name.endsWith(".json")) type = "application/json; charset=utf-8";
         else if (name.endsWith(".png")) type = "image/png";
         return type;
+    }
+
+    /** 上传正文的上限：夹具里的文件都很小；超了只按上限内的字节算（不让它把内存吃光） */
+    private static final int MAX_UPLOAD = 2 * 1024 * 1024;
+
+    /** multipart 里带 filename 的那一项 */
+    private static final class Upload {
+        final String name, type;
+        final byte[] bytes;
+        Upload(String name, String type, byte[] bytes) { this.name = name; this.type = type; this.bytes = bytes; }
+    }
+
+    /** POST /__upload：只认 multipart/form-data 里带 filename 的那一项；别的回 400 */
+    private void handleUpload(HttpExchange exchange) throws IOException {
+        String type = exchange.getRequestHeaders().getFirst("Content-Type");
+        String boundary = type != null && type.toLowerCase(java.util.Locale.ROOT).startsWith("multipart/form-data") ? boundaryOf(type) : null;
+        byte[] body = readBounded(exchange.getRequestBody(), MAX_UPLOAD);
+        Upload upload = boundary == null ? null : multipartFile(body, boundary);
+        if (upload == null) {
+            send(exchange, 400, "application/json; charset=utf-8", "{\"problem\":\"not a multipart file\"}".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        String sha;
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(upload.bytes);
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest) hex.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
+            sha = hex.toString();
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new IOException("SHA-256 不可用", impossible); }
+        StringBuilder json = new StringBuilder("{\"name\":").append(quote(upload.name)).append(",\"size\":").append(upload.bytes.length)
+                .append(",\"type\":").append(quote(upload.type)).append(",\"sha256\":").append(quote(sha)).append("}");
+        List<String> list = reports.get("upload-server");
+        if (list == null) { reports.putIfAbsent("upload-server", Collections.synchronizedList(new ArrayList<String>())); list = reports.get("upload-server"); }
+        list.add("upload-server|" + upload.name + "|" + upload.bytes.length + "|" + sha);
+        send(exchange, 200, "application/json; charset=utf-8", json.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Content-Type: multipart/form-data; boundary=… 里的 boundary（带引号也认）；没有 = null */
+    static String boundaryOf(String contentType) {
+        for (String piece : contentType.split(";")) {
+            String p = piece.trim();
+            if (p.toLowerCase(java.util.Locale.ROOT).startsWith("boundary=")) {
+                String b = p.substring("boundary=".length()).trim();
+                return b.length() >= 2 && b.startsWith("\"") && b.endsWith("\"") ? b.substring(1, b.length() - 1) : b;
+            }
+        }
+        return null;
+    }
+
+    /** 从 multipart 正文里取带 filename 的那一项（头是 ASCII，内容原样）；取不到 = null */
+    static Upload multipartFile(byte[] body, String boundary) {
+        byte[] marker = ("--" + boundary).getBytes(StandardCharsets.UTF_8);
+        int at = indexOf(body, marker, 0);
+        while (at >= 0) {
+            if (at + marker.length + 2 <= body.length && body[at + marker.length] == '-' && body[at + marker.length + 1] == '-') return null;   // --boundary--：结束了
+            int lineEnd = indexOf(body, CRLF, at);
+            int headEnd = lineEnd < 0 ? -1 : indexOf(body, DOUBLE_CRLF, lineEnd);
+            if (headEnd < 0) return null;
+            String head = new String(body, lineEnd + CRLF.length, headEnd - lineEnd - CRLF.length, StandardCharsets.UTF_8);
+            int contentStart = headEnd + DOUBLE_CRLF.length;
+            int closing = closingAt(body, marker, contentStart);
+            if (closing < 0) return null;
+            String name = headerValue(head, "filename");
+            if (name != null) {
+                String type = headerValue(head, "Content-Type");
+                return new Upload(name, type == null ? "" : type, java.util.Arrays.copyOfRange(body, contentStart, closing));
+            }
+            at = closing + CRLF.length;
+        }
+        return null;
+    }
+
+    /** 从 contentStart 起，第一次出现「CRLF + 分隔行」的位置（那一项内容到此为止）；没有 = -1 */
+    private static int closingAt(byte[] body, byte[] marker, int contentStart) {
+        byte[] closing = new byte[CRLF.length + marker.length];
+        System.arraycopy(CRLF, 0, closing, 0, CRLF.length);
+        System.arraycopy(marker, 0, closing, CRLF.length, marker.length);
+        return indexOf(body, closing, contentStart);
+    }
+
+    /** 头里的某个参数（filename="…" / Content-Type: …）：没有 = null */
+    private static String headerValue(String head, String wanted) {
+        for (String line : head.split("\r\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 0) continue;
+            if (line.substring(0, colon).trim().equalsIgnoreCase(wanted)) return line.substring(colon + 1).trim();
+            if (!line.substring(0, colon).trim().equalsIgnoreCase("Content-Disposition")) continue;
+            for (String piece : line.substring(colon + 1).split(";")) {
+                String p = piece.trim();
+                int eq = p.indexOf('=');
+                if (eq < 0 || !p.substring(0, eq).trim().equalsIgnoreCase(wanted)) continue;
+                String v = p.substring(eq + 1).trim();
+                return v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"") ? v.substring(1, v.length() - 1) : v;
+            }
+        }
+        return null;
+    }
+
+    private static final byte[] CRLF = "\r\n".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] DOUBLE_CRLF = "\r\n\r\n".getBytes(StandardCharsets.UTF_8);
+
+    private static int indexOf(byte[] data, byte[] pattern, int from) {
+        outer:
+        for (int i = Math.max(0, from); i <= data.length - pattern.length; i++) {
+            for (int j = 0; j < pattern.length; j++) if (data[i + j] != pattern[j]) continue outer;
+            return i;
+        }
+        return -1;
+    }
+
+    /** JSON 字符串（转义引号、反斜杠和控制字符） */
+    private static String quote(String text) {
+        StringBuilder out = new StringBuilder("\"");
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '"' || c == '\\') out.append('\\').append(c);
+            else if (c < 0x20) out.append(String.format("\\u%04x", (int) c));
+            else out.append(c);
+        }
+        return out.append('"').toString();
     }
 
     /** 最多留下 limit 字节；多出来的读完丢掉（请求体不读完就关连接，客户端可能收不到响应），但最多再多读 1 MiB */

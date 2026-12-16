@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>上报与导出</title></head>
+<body>
+<!-- 内网浏览器方案 BR19：文件上传的回执 + CSV 下载。选文件、点「开始上传」：页面把文件用 multipart 发给夹具服务器的 /__upload，
+     服务器回 {name,size,sha256}，页面把它写成回执（#receipt）。「导出 CSV」是带 download 属性的链接（静态文件）；「导出动态 CSV」是页面自己生成的 Blob 下载。 -->
+<h1>上报与导出</h1>
+<label>选择文件 <input type="file" id="file"></label>
+<button id="upload">开始上传</button>
+<div id="receipt">还没上传</div>
+<p><a id="export" href="/report.csv" download="report.csv">导出 CSV</a></p>
+<p><button id="export-js">导出动态 CSV</button></p>
+<div id="status">未操作</div>
+<script>
+(function () {
+  var status = document.getElementById('status');
+  function report(s) {
+    status.textContent = s;
+    try { fetch('/__report/upload-page', { method: 'POST', body: s }); } catch (e) { }
+  }
+  document.getElementById('upload').addEventListener('click', function () {
+    var f = document.getElementById('file').files[0];
+    if (!f) { report('没选文件'); return; }
+    var fd = new FormData();
+    fd.append('file', f, f.name);
+    var x = new XMLHttpRequest();
+    x.open('POST', '/__upload');
+    x.onload = function () {
+      try {
+        var r = JSON.parse(x.responseText);
+        document.getElementById('receipt').textContent = '上传成功：' + r.name + '（' + r.size + ' 字节，' + r.sha256.slice(0, 12) + '…）';
+        report('upload|' + r.name + '|' + r.size + '|' + r.sha256);
+      } catch (e) { document.getElementById('receipt').textContent = '服务器回的不是 JSON'; report('upload|bad-reply'); }
+    };
+    x.onerror = function () { document.getElementById('receipt').textContent = '上传失败'; report('upload|error'); };
+    x.send(fd);
+  });
+  document.getElementById('export').addEventListener('click', function () { report('export|static'); });
+  document.getElementById('export-js').addEventListener('click', function () {
+    var blob = new Blob(['月份,记录数\n2026-01,3\n2026-02,5\n'], { type: 'text/csv' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'dynamic-report.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    report('export|dynamic');
+  });
+})();
+</script>
+</body>
+</html>

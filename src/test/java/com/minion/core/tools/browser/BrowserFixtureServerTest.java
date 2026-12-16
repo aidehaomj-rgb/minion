@@ -99,12 +99,57 @@ public class BrowserFixtureServerTest {
         assertTrue(got[2].contains("plain button"));
     }
 
+    private static final String BOUNDARY = "MinionFixtureBoundary";
+
+    /** multipart 正文：先一个普通字段，再一个文件（内容里带换行），最后收尾 */
+    private static byte[] multipart(byte[] content) throws IOException {
+        java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
+        all.write(("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n说明\r\n"
+                + "--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"清单.txt\"\r\nContent-Type: text/plain\r\n\r\n")
+                .getBytes(StandardCharsets.UTF_8));
+        all.write(content);
+        all.write(("\r\n--" + BOUNDARY + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        return all.toByteArray();
+    }
+
+    /** 内网浏览器方案 BR19：上传回执——认的是 multipart 里带 filename 的那一项：名字、字节数、指纹，并记一条 upload-server */
+    @Test
+    public void anUploadedFileIsAnsweredWithItsNameSizeAndHash() throws Exception {
+        server = BrowserFixtureServer.start();
+        byte[] content = "第一行\r\n第二行\r\n".getBytes(StandardCharsets.UTF_8);
+        String[] got = post(server.url("/__upload"), multipart(content), "multipart/form-data; boundary=" + BOUNDARY);
+        assertEquals(got[2], "200", got[0]);
+        assertTrue(String.valueOf(got[1]), got[1].startsWith("application/json"));
+        com.google.gson.JsonObject reply = new com.google.gson.JsonParser().parseString(got[2]).getAsJsonObject();
+        assertEquals("清单.txt", reply.get("name").getAsString());
+        assertEquals("内容里的换行一个字节都不少", content.length, reply.get("size").getAsInt());
+        assertEquals("text/plain", reply.get("type").getAsString());
+        StringBuilder hex = new StringBuilder();
+        for (byte b : java.security.MessageDigest.getInstance("SHA-256").digest(content)) hex.append(String.format("%02x", b & 0xff));
+        assertEquals("指纹是收到的那些字节的", hex.toString(), reply.get("sha256").getAsString());
+        assertEquals(java.util.Arrays.asList("upload-server|清单.txt|" + content.length + "|" + hex.toString()), server.reports("upload-server"));
+    }
+
+    /** 不是 multipart、或者 multipart 里没有文件：400，什么都不记 */
+    @Test
+    public void uploadNeedsAMultipartFilePart() throws Exception {
+        server = BrowserFixtureServer.start();
+        assertEquals("400", post(server.url("/__upload"), "x".getBytes(StandardCharsets.UTF_8), "text/plain")[0]);
+        byte[] noFile = ("--" + BOUNDARY + "\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n说明\r\n--" + BOUNDARY + "--\r\n").getBytes(StandardCharsets.UTF_8);
+        assertEquals("400", post(server.url("/__upload"), noFile, "multipart/form-data; boundary=" + BOUNDARY)[0]);
+        assertTrue(server.reports("upload-server").isEmpty());
+    }
+
     /** [状态码, Content-Type, 正文] */
     private static String[] get(String url) throws IOException { return send(url, null); }
 
     private static String[] post(String url, byte[] body) throws IOException { return send(url, body); }
 
-    private static String[] send(String url, byte[] body) throws IOException {
+    private static String[] post(String url, byte[] body, String contentType) throws IOException { return send(url, body, contentType); }
+
+    private static String[] send(String url, byte[] body) throws IOException { return send(url, body, null); }
+
+    private static String[] send(String url, byte[] body, String contentType) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(5000);
         c.setReadTimeout(5000);
@@ -112,6 +157,7 @@ public class BrowserFixtureServerTest {
             if (body != null) {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
+                if (contentType != null) c.setRequestProperty("Content-Type", contentType);
                 c.setFixedLengthStreamingMode(body.length);
                 try (java.io.OutputStream out = c.getOutputStream()) { out.write(body); }
             }

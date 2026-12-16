@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>办公 OA · 请假管理</title></head>
+<body>
+<!-- 内网浏览器方案 BR19：多层 iframe 里的业务表单。顶层（本页）→ oa-form-frame.html（栏目页）→ oa-form-deep.html（表单本身，两层 iframe 之下）。
+     表单提交时弹 confirm；提交之后表单那一层里出现回执（#receipt），并回传给测试。全离线，不引外网资源。 -->
+<h1>办公 OA</h1>
+<div id="userbar">当前用户：<span id="who">张三</span>　<a id="home" href="/oa-form.html">首页</a></div>
+<iframe id="oa-frame" src="/oa-form-frame.html" title="请假管理" width="820" height="440"></iframe>
+<div id="status">未操作</div>
+</body>
+</html>
