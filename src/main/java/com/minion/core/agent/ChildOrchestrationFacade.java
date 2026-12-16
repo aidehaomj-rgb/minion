@@ -603,8 +603,21 @@ final class ChildOrchestrationFacade {
     String rolePrompt(AgentDefinitions.Definition def) {
         String base = agentLoop.buildSystemPrompt();
         if (def == null || def.systemPrompt == null || def.systemPrompt.trim().isEmpty()) return base;
-        return "[子代理角色定义 " + def.name + "]\n" + def.systemPrompt.trim()
+        return "[子代理角色定义 " + def.name + "]\n" + def.systemPrompt.trim() + browserSiteNotice(def)
                 + "\n\n[以上角色要求优先；以下是通用的工具与行为规则，同样必须遵守]\n" + base;
+    }
+
+    /**
+     * browser 子 Agent 派出去那一刻，所在页面属于某个站点档案时把摘要接在角色要求后面（内网浏览器方案 BR15）：备注、不要点的字样、常用路径 / 选择器。
+     * 别的子 Agent、没有档案、浏览器没配 = 空串。子 Agent 的系统提示词在它开跑时算一次、跑的过程中不变，所以换了页面以它自己 status 里的 site 为准。
+     * 只读内存，不连接、不启动浏览器。
+     */
+    private String browserSiteNotice(AgentDefinitions.Definition def) {
+        if (!AgentDefinitions.BROWSER_TYPE.equals(def.name)) return "";
+        com.minion.core.tools.Tool action = agentLoop.registry().get("BrowserAction");
+        if (!(action instanceof com.minion.core.tools.browser.BrowserActionTool)) return "";
+        try { return ((com.minion.core.tools.browser.BrowserActionTool) action).currentSiteNotice(); }
+        catch (RuntimeException noBrowser) { return ""; }
     }
 
     String childSystemPrompt(TaskState.Child child) {

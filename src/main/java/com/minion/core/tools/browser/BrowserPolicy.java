@@ -131,6 +131,22 @@ public final class BrowserPolicy {
         return "http".equals(scheme) || "https".equals(scheme) ? originOf(uri) : "";
     }
 
+    /** 同上，不依赖某一份策略（站点档案按源匹配时用——内网浏览器方案 BR15） */
+    public static String originOf(String url) { return NONE.origin(url); }
+
+    /**
+     * 在这份策略的危险动作之外再多认几个可见文字里的字样（内网浏览器方案 BR15：当前页面所属站点的 denyClickText）。
+     * 返回一份新的策略，站点清单和原来那几项原样带着；多出来的字样转小写、去重。null / 空表 = 原样的一份拷贝
+     */
+    public BrowserPolicy plusDangerTexts(List<String> extra) {
+        List<String> texts = new ArrayList<String>(this.texts);
+        if (extra != null) for (String word : extra) {
+            String clean = word == null ? "" : word.trim().toLowerCase(Locale.ROOT);
+            if (!clean.isEmpty() && !texts.contains(clean)) texts.add(clean);
+        }
+        return new BrowserPolicy(allowed, denied, Collections.unmodifiableList(texts), selectors, problem, dangerProblem);
+    }
+
     /** 页面上一段可见文字里有没有危险字样（英文不分大小写） */
     public boolean textMatches(String visibleText) {
         if (visibleText == null || visibleText.isEmpty()) return false;

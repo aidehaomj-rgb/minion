@@ -43,7 +43,15 @@ final class BrowserDanger {
      * 把关。url = 当前页面的地址（卡片上说明在哪里点）；args = 这次调用的参数（看 userConfirmed）；gate = 本会话的确认门（没有就 null）
      */
     static void guard(String url, Hit hit, JsonObject args, ConfirmGate gate) throws IOException {
-        String what = "在 " + (url.isEmpty() ? "当前页面" : url) + " 点击「" + hit.text + "」（命中 browser.dangerousPatterns 的"
+        guard(url, hit, args, gate, "browser.dangerousPatterns");
+    }
+
+    /**
+     * 同上，说清命中的是哪一份清单：{@code source} 是「browser.dangerousPatterns」或者「站点档案「办公OA（oa）」的 denyClickText」
+     * （内网浏览器方案 BR15：站点档案里的不要点的字样走同一道确认，卡片上写明是这个站点的规矩）。
+     */
+    static void guard(String url, Hit hit, JsonObject args, ConfirmGate gate, String source) throws IOException {
+        String what = "在 " + (url.isEmpty() ? "当前页面" : url) + " 点击「" + hit.text + "」（命中 " + source + " 的"
                 + (hit.selector ? "选择器「" : "字样「") + hit.pattern + "」）";
         if (args == null || !args.has("userConfirmed") || !args.get("userConfirmed").getAsBoolean())
             throw new IOException("危险动作未执行：" + what + "。先向用户说明并取得同意，再带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）");
@@ -53,15 +61,24 @@ final class BrowserDanger {
             throw new IOException("危险动作被拒绝：" + what + "。用户没有确认，或者当前运行环境没有确认通道（后台子 Agent 的危险点击一律不执行）");
     }
 
-    /** 确认卡上代表这次点击的那一件「工具」：只用来问用户，不执行（和计划任务扩展授权的清单卡一个做法） */
-    private static Tool card(final String what) {
+    /** 这一次命中的字样是哪一份清单上的：字样（不是选择器）在当前站点的 denyClickText 里就算站点档案的，其余算 browser.dangerousPatterns 的 */
+    static String sourceOf(Hit hit, BrowserSite site) {
+        if (hit != null && !hit.selector && site != null)
+            for (String word : site.denyClickText) if (word != null && word.equalsIgnoreCase(hit.pattern))
+                return "站点档案「" + site.title() + "」的 denyClickText";
+        return "browser.dangerousPatterns";
+    }
+
+    /** 确认卡上代表这次操作的那一件「工具」：只用来问用户，不执行（和计划任务扩展授权的清单卡一个做法）。
+     *  站点档案的 site_save 也用它问（内网浏览器方案 BR15）——都是「改了以后哪些点击要确认」的事 */
+    static Tool card(final String what) {
         return new Tool() {
             @Override public String name() { return "BrowserAction"; }
-            @Override public String description() { return "浏览器危险动作确认（只用于确认）"; }
+            @Override public String description() { return "浏览器操作确认（只用于确认）"; }
             @Override public JsonObject schema() { return new JsonObject(); }
             @Override public boolean isHighRisk(JsonObject args) { return true; }
             @Override public String riskDetail(JsonObject args) { return what; }
-            @Override public ToolResult execute(JsonObject args) { throw new IllegalStateException("危险动作确认只用于确认，不执行"); }
+            @Override public ToolResult execute(JsonObject args) { throw new IllegalStateException("这次操作只用于确认，不执行"); }
         };
     }
 }

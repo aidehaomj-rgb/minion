@@ -301,6 +301,8 @@ public class SessionManager {
                 .pluginCommands(this::pluginCommandsSnapshot)
                 .pluginPromptSender((h, text) -> send(h, text))
                 .mcpStatus(this::mcpStatusText)
+                // /sites（内网浏览器方案 BR15）：每次分发时取浏览器插件那一份档案目录；没装配插件 = 没接线
+                .siteStore(() -> plugins == null ? null : plugins.browserManager().sites())
                 .skillEval(this::skillEvalCommand)
                 .queuePriority((h, text, priority) -> sendPrioritized(h, text, priority))
                 // 输入舱按钮 2026-11-28 起改为命令驱动：/model、/auto、/full、/default 在这里落到真正的会话级开关

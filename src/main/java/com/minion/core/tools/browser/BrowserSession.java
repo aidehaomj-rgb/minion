@@ -5,6 +5,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -110,6 +111,8 @@ public class BrowserSession {
     /** 站点并发锁（内网浏览器方案 BR10）：tools.json 的 browser.siteLockTimeoutMs，<= 0 = 不加锁。默认 = 整个 JVM 共用的那一份、没开 */
     private volatile SiteLockManager siteLocks = SiteLockManager.shared();
     private volatile long siteLockTimeoutMs = 0;
+    /** 站点档案（内网浏览器方案 BR15）：当前页面属于哪个站点、那个站点不要点哪些字样。null = 没有档案目录 */
+    private volatile BrowserSiteStore sites;
 
     // ==================== 新窗口 / popup 跟踪（内网浏览器方案 BR4，2026-12-15） ====================
     /** 发现到的一个页面 target（只记 type=page）：最新的 targetInfo、第一次看到的时间、是不是已经关了 */
@@ -344,6 +347,42 @@ public class BrowserSession {
 
     /** 现在生效的站点策略 */
     public BrowserPolicy policy() { return policy; }
+
+    // ==================== 站点档案（内网浏览器方案 BR15，2026-12-16） ====================
+
+    /** 站点档案（BrowserManager 建会话时挂上）：null = 没有档案目录，当作没有档案 */
+    public void setSites(BrowserSiteStore sites) { this.sites = sites; }
+
+    public BrowserSiteStore sites() { return sites; }
+
+    /** 当前页面属于哪个站点（按当前页面的源比档案里的源）；没打开页面、不属于任何站点、没有档案目录 = null */
+    public synchronized BrowserSite currentSite() {
+        BrowserSiteStore store = sites;
+        return store == null ? null : store.match(currentPageUrl());
+    }
+
+    /** 给模型 / 面板的站点摘要：{id, name, notes（截到 600 字）, denyClickText}；当前页面不属于任何站点 = null */
+    public synchronized JsonObject siteSummary() {
+        BrowserSite site = currentSite();
+        if (site == null) return null;
+        JsonObject out = new JsonObject();
+        out.addProperty("id", site.id);
+        out.addProperty("name", site.name);
+        out.addProperty("notes", site.briefNotes(600));
+        JsonArray deny = new JsonArray();
+        for (String word : site.denyClickText) deny.add(new JsonPrimitive(word));
+        out.add("denyClickText", deny);
+        return out;
+    }
+
+    /**
+     * 点击之前用的那份危险动作清单：tools.json 的 browser.dangerousPatterns 加上当前页面所属站点的 denyClickText（内网浏览器方案 BR15）。
+     * 站点清单（允许 / 拒绝）不受影响。每次现算：换了页面就换
+     */
+    public synchronized BrowserPolicy dangerPolicy() {
+        BrowserSite site = currentSite();
+        return site == null ? policy : policy.plusDangerTexts(site.denyClickText);
+    }
 
     // ==================== 站点并发锁（内网浏览器方案 BR10，2026-12-15） ====================
 
@@ -1342,10 +1381,31 @@ public class BrowserSession {
         String refused = policyRefusal();
         if (refused != null) info += "\n站点策略拒绝：" + refused;
         if (!policy.problem().isEmpty()) info += "\n站点策略配置有误（按全部拒绝处理）：" + policy.problem();
+        // 当前页面属于哪个站点档案（内网浏览器方案 BR15）：说一句名字和备注，不要点的字样列出来；完整的档案用 BrowserAction site_get
+        BrowserSite site = currentSite();
+        if (site != null) {
+            info += "\n站点档案: " + site.title() + (site.notes.trim().isEmpty() ? "" : "—— " + site.briefNotes(300));
+            if (!site.denyClickText.isEmpty()) info += "\n  不要点: " + String.join("、", site.denyClickText) + "（这个站点的规矩，点了要用户确认）";
+        }
         // 当前页签按地址看着是登录页（内网浏览器方案 BR9）：说一句，模型 / 用户知道接下来该由人登录
         String loginPage = BrowserLogin.loginPageReason(!tab.url.isEmpty() ? tab.url : currentUrl);
         if (loginPage != null) info += "\n需要登录：当前在登录页（" + loginPage + "）；由用户在这个 Chrome 里手工登录，之后 BrowserAction resume（resumeToken + 登录成功后才有的锚点 selector）";
         return info;
+    }
+
+    /** 当前页面的标题（document.title）；没连接、没页面、取不到 = 空串。新建站点档案时名字的默认值用（内网浏览器方案 BR15） */
+    public synchronized String currentPageTitle() {
+        Tab tab = current;
+        if (!client.isConnected() || tab == null) return "";
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("expression", "document.title");
+            params.addProperty("returnByValue", true);
+            JsonObject r = client.command(tab.sessionId, "Runtime.evaluate", params);
+            if (r.has("result") && r.getAsJsonObject("result").has("value") && r.getAsJsonObject("result").get("value").isJsonPrimitive())
+                return r.getAsJsonObject("result").get("value").getAsString();
+        } catch (IOException | RuntimeException ignored) { }
+        return "";
     }
 
     /** 等到 performance 资源数稳定一段时间，适配 SPA/Ajax 页面。 */
@@ -2246,7 +2306,7 @@ public class BrowserSession {
 
     /** 选择器路径点击之前：在选中的那个元素上跑 {@link BrowserPolicy} 的探测函数。只读、不点；选不中唯一元素时回 executed=false */
     JsonObject dangerProbeSelector(String selector, String frame) throws IOException {
-        return BrowserReliability.object(inspect(BrowserReliability.script(frame, selector, false, policy.dangerBody())));
+        return BrowserReliability.object(inspect(BrowserReliability.script(frame, selector, false, dangerPolicy().dangerBody())));
     }
 
     /** 引用路径点击之前：同上，在 ref 对应的节点上跑。ref 不对 / 快照没了回 null（交给后面的动作报它自己的错） */
@@ -2257,9 +2317,11 @@ public class BrowserSession {
         if (target == null) return null;
         String objectGroup = "minion-danger-" + UUID.randomUUID();
         String frameSession = target.sessionFor(tab.sessionId);
+        // 探测和把关用同一份清单（dangerPolicy：配置的 + 当前站点档案的），所以这里先取一次
+        BrowserPolicy danger = dangerPolicy();
         try {
             return callOn(objectGroup, frameSession, resolveAxObject(target, objectGroup, frameSession),
-                    BrowserPolicy.dangerFunction(), policy.textsJson(), policy.selectorsJson());
+                    BrowserPolicy.dangerFunction(), danger.textsJson(), danger.selectorsJson());
         } finally { release(objectGroup, frameSession); release(objectGroup, tab.sessionId); }
     }
 

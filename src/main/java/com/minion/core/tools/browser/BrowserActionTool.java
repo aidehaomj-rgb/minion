@@ -37,7 +37,7 @@ public class BrowserActionTool implements Tool {
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -68,11 +68,19 @@ public class BrowserActionTool implements Tool {
     static final String LOCK_HELP = "并发：开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作（click / type / select / upload / paginate / 富表单动作）会排队等它做完；"
             + "等到上限还没轮到就报错（说清哪个站点、等了多久、没有执行），status 的 siteLock 里看得到。报错就稍后重试或先看 status，不要换别的办法绕过去；"
             + "读动作（status / ax_snapshot / table / links / 截图 / 等待）不排队。";
+    /** 站点档案（内网浏览器方案 BR15）：同上 */
+    static final String SITE_HELP = "站点档案：每个内网站点可以存一份「怎么走」的说明（源、入口、常用路径 / 选择器、哪些字样不要点、登录方式、备注），"
+            + "全局共用、跨项目，存在 <程序目录>/.minion/browser/sites/<id>.json。当前页面有档案时 status / ax_snapshot 里带 site（id / name / notes / denyClickText），"
+            + "页面信息里也会说一句——动手之前先读它的备注和路径，按档案里记的路走。site_list 列出全部；site_get（siteId）看完整的一份（paths / selectors 都在里面）；"
+            + "site_save（site=一份档案，可以只带要改的字段 + siteId）新建 / 修改：新站点不带 id / name / origins 时按当前页面取（主机名 / 页面标题 / 当前源）。"
+            + "site_save 一律要用户在确认卡上同意（先带 userConfirmed=true）——档案里的 denyClickText 会改变以后在这个站点上哪些点击要确认。"
+            + "没带的字段保持原值，带了的整项替换（denyClickText 给空数组 = 清空）。";
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
-        for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);} return s;
+        for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
+        JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","站点档案（site_save 用）：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段");p.add("site",site); return s;
     }
     @Override public ToolResult execute(JsonObject args) {
         BrowserSession session=manager==null?fixed:manager.session();
@@ -91,6 +99,11 @@ public class BrowserActionTool implements Tool {
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
     private ToolResult run(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
+        // 站点档案（内网浏览器方案 BR15）：列 / 看 / 存。不碰页面、不看暂停状态（人工接管之后正好由用户说「把这个站点记下来」）；
+        // 也不走 withHandle——那个会去连浏览器、甚至把它起来，档案不需要
+        if("site_list".equals(action))return siteList(s);
+        if("site_get".equals(action))return siteGet(s,text(a,"siteId"));
+        if("site_save".equals(action))return siteSave(s,a);
         // 这几个动作不看暂停状态（暂停了正是要用它们），但和别的动作一样落在本会话绑定的页签上：
         // 暂停是按页签记的，页面探测更不能探到别的页签上（2026-12-09 审计 P1 #23）
         if("status".equals(action)||"manual_takeover".equals(action)||"resume".equals(action)||"ensure_login".equals(action)){
@@ -105,6 +118,9 @@ public class BrowserActionTool implements Tool {
                         JsonObject siteLock;
                         try{siteLock=s.siteLockStatus();}catch(IOException unknownSite){siteLock=new JsonObject();siteLock.addProperty("timeoutMs",s.siteLockTimeoutMs());}
                         state.add("siteLock",siteLock);
+                        // 当前页面属于哪个站点档案（内网浏览器方案 BR15）：有就带摘要（备注截到 600 字）；完整的一份用 site_get
+                        JsonObject site=s.siteSummary();
+                        if(site!=null)state.add("site",site);
                         // 上一次动作之后这个页签又开了新窗口（比如定时器里的 window.open）：在这里补报，报过一次就不再报
                         JsonArray newTabs=s.pendingPopups();
                         if(newTabs.size()>0){state.add("newTabs",newTabs);state.addProperty("newTabHint","这个页签在上一次动作之后又开了新窗口；要操作用 switch_tab（传它的 targetId）");}
@@ -198,7 +214,7 @@ public class BrowserActionTool implements Tool {
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
         if("snapshot".equals(action))return ok(r.probe(selector,frame,false));
-        if("ax_snapshot".equals(action))return ok(s.accessibilitySnapshot());
+        if("ax_snapshot".equals(action)){JsonObject snap=s.accessibilitySnapshot();JsonObject site=s.siteSummary();if(site!=null)snap.add("site",site);return ok(snap);}   // 站点摘要跟着快照走（内网浏览器方案 BR15）
         if("wait_text".equals(action)||"wait_url".equals(action))return ok(r.waitAction(action,a));   // 这两个不用 selector（内网浏览器方案 BR6）
         if("scroll".equals(action)){int amount=integer(a,"value",600);return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+Math.max(-10000,Math.min(amount,10000))+");return '已滚动，尚未证明新数据加载';})()"));}
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(d.querySelectorAll('a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
@@ -232,19 +248,215 @@ public class BrowserActionTool implements Tool {
      * refPath = 引用路径（在快照里那个节点上探），否则是选择器路径。探测只读，动作还没发出去
      */
     private void guardDangerousClick(BrowserSession s,JsonObject a,boolean refPath)throws IOException {
-        BrowserPolicy policy=s.policy();
+        BrowserPolicy policy=s.dangerPolicy();   // 配置的字样 + 当前站点的 denyClickText（内网浏览器方案 BR15）
         if(!policy.hasDanger())return;
         if(!policy.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
         BrowserDanger.Hit hit=BrowserDanger.hit(refPath?s.dangerProbeRef(text(a,"ref")):s.dangerProbeSelector(text(a,"selector"),text(a,"frameSelector")));
-        if(hit!=null)BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate);
+        if(hit!=null)BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate,BrowserDanger.sourceOf(hit,s.currentSite()));
     }
-    /** paginate 不做危险确认：翻页按钮命中危险动作就在动页面之前拒绝 */
+    /** paginate 不做危险确认：翻页按钮命中危险动作（配置的字样，或当前站点档案里的 denyClickText）就在动页面之前拒绝 */
     private void guardPaginateNext(BrowserSession s,String next,String frame)throws IOException {
-        BrowserPolicy policy=s.policy();
-        if(!policy.hasDanger())return;
-        if(!policy.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，paginate 未执行："+policy.dangerProblem());
+        BrowserPolicy danger=s.dangerPolicy();
+        if(!danger.hasDanger())return;
+        if(!danger.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，paginate 未执行："+danger.dangerProblem());
         BrowserDanger.Hit hit=BrowserDanger.hit(s.dangerProbeSelector(next,frame));
-        if(hit!=null)throw new IOException("paginate 未执行：翻页按钮 "+next+" 命中 browser.dangerousPatterns（"+hit.pattern+"）；paginate 不做危险确认，请换一个 nextSelector，或从 dangerousPatterns 里去掉它");
+        if(hit!=null)throw new IOException("paginate 未执行：翻页按钮 "+next+" 命中 "+BrowserDanger.sourceOf(hit,s.currentSite())+"（"+hit.pattern+"）；paginate 不做危险确认，请换一个 nextSelector，或从清单里去掉它");
+    }
+    // ==================== 站点档案（内网浏览器方案 BR15） ====================
+
+    private static final String NO_SITE_STORE="没有站点档案目录：这个浏览器会话不是由插件建出来的，或者没挂档案目录";
+
+    /**
+     * 此刻所在页面的站点档案（browser 子 Agent 派出去那一刻写进它系统提示词用）：没绑页签、或固定 session 的用法 = 会话当前的页签（工具第一次用时就落在它上面）；
+     * 绑了就只在会话正落在那个页签上时才算（别的会话切走了不拿来当这个会话的）。只读内存：不连接、不启动浏览器、不探页面。没有档案 / 没有浏览器会话 = null
+     */
+    public BrowserSite currentSite() {
+        BrowserSession session=manager==null?fixed:manager.session();
+        if(session==null)return null;
+        return handle!=null&&handle.bound()&&!handle.targetId().equals(session.currentTabId())?null:session.currentSite();
+    }
+    /** 给 browser 子 Agent 系统提示词的那一段「当前站点档案」；没有档案 = 空串 */
+    public String currentSiteNotice() {
+        BrowserSite site=currentSite();
+        if(site==null)return "";
+        StringBuilder sb=new StringBuilder("\n\n[当前站点档案（派出去那一刻所在页面的；换了页面以 status / ax_snapshot 里的 site 为准）]\n");
+        sb.append("站点：").append(site.title()).append('\n');
+        if(!site.briefNotes(600).isEmpty())sb.append("备注：").append(site.briefNotes(600)).append('\n');
+        if(!site.denyClickText.isEmpty())sb.append("不要点: ").append(String.join("、",site.denyClickText)).append("（这个站点的规矩，点了要用户确认）\n");
+        if(!site.paths.isEmpty())sb.append("常用路径: ").append(entries(site.paths)).append('\n');
+        if(!site.selectors.isEmpty())sb.append("常用选择器: ").append(entries(site.selectors)).append('\n');
+        return sb.toString();
+    }
+    private static String entries(Map<String,String> map){
+        StringBuilder sb=new StringBuilder();
+        for(Map.Entry<String,String> e:map.entrySet()){if(sb.length()>0)sb.append("，");sb.append(e.getKey()).append('=').append(e.getValue());}
+        return sb.toString();
+    }
+    /** site_list：每个档案一行摘要 + 档案目录 + 读不出来的文件 */
+    private ToolResult siteList(BrowserSession s) {
+        BrowserSiteStore store=s.sites();
+        if(store==null)return ToolResult.error(NO_SITE_STORE);
+        JsonArray list=new JsonArray();
+        for(BrowserSite site:store.list()){
+            JsonObject one=new JsonObject();
+            one.addProperty("id",site.id);one.addProperty("name",site.name);
+            one.add("origins",strings(site.origins));
+            one.addProperty("entryUrl",site.entryUrl);one.addProperty("updatedAt",site.updatedAt);
+            one.addProperty("denyClickCount",site.denyClickText.size());
+            list.add(one);
+        }
+        JsonObject out=new JsonObject();
+        out.addProperty("dir",store.dir()==null?"":store.dir().toString());
+        out.add("sites",list);out.add("problems",strings(store.problems()));
+        out.addProperty("hint","完整的用 site_get；当前页面还没有的在它上面用 site_save 新建");
+        return ok(out);
+    }
+    private ToolResult siteGet(BrowserSession s,String id)throws IOException {
+        BrowserSiteStore store=s.sites();
+        if(store==null)return ToolResult.error(NO_SITE_STORE);
+        if(id.trim().isEmpty())return ToolResult.error("site_get 需要 siteId（先 site_list 看有哪些）");
+        BrowserSite site=store.get(id.trim());
+        if(site==null)return ToolResult.error("没有这个站点档案："+id.trim()+"（site_list 看有哪些）");
+        return ok(siteJson(site,store));
+    }
+    /** 一份档案的 JSON（字段原样）+ 文件在哪 */
+    private static JsonObject siteJson(BrowserSite site,BrowserSiteStore store){
+        JsonObject out=new JsonParser().parse(BrowserSiteStore.jsonOf(site)).getAsJsonObject();
+        Path file=store.fileOf(site.id);
+        out.addProperty("file",file==null?"":file.toString());
+        return out;
+    }
+    /**
+     * site_save：新建 / 修改一份档案。一律要 userConfirmed=true + 用户在确认卡上点头——档案里的 denyClickText 会改变以后在这个站点上
+     * 哪些点击要确认（方案里只要求改源和 denyClickText 时确认，这里一律确认，更严）。先校验，有问题的不问用户、直接把问题逐条报出来。
+     * siteId 指向已有的档案 = 修改：site 里带了的字段整项替换，没带的保持原值；新站点缺的 id / name / origins 按当前页面取
+     */
+    private ToolResult siteSave(BrowserSession s,JsonObject a)throws IOException {
+        BrowserSiteStore store=s.sites();
+        if(store==null)return ToolResult.error(NO_SITE_STORE);
+        if(!a.has("site")||!a.get("site").isJsonObject())
+            return ToolResult.error("site_save 需要 site（一份档案的 JSON 对象：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段）");
+        JsonObject patch=a.getAsJsonObject("site");
+        String siteId=text(a,"siteId").trim(),patchId=str(patch,"id").trim();
+        if(!siteId.isEmpty()&&!patchId.isEmpty()&&!siteId.equals(patchId))
+            return ToolResult.error("site_save：site 里的 id（"+patchId+"）和 siteId（"+siteId+"）不一致；档案的 id 就是文件名，不能在这里改（要换显示的名字请带 siteId，只改 name）");
+        String id=siteId.isEmpty()?patchId:siteId;
+        BrowserSite old=id.isEmpty()?null:store.get(id);
+        boolean created=old==null;
+        if(id.isEmpty()){
+            // 新站点没给 id：按当前页面主机名的第一段（点分十进制的地址整个算，点换成连字符）
+            id=hostLabel(pageForDefaults(s,false));
+            if(id.isEmpty())return ToolResult.error("site_save：新站点要带 id（小写字母 / 数字 / 下划线 / 连字符，开头是字母或数字），或者先 open 这个站点再存");
+            if(store.get(id)!=null)return ToolResult.error("site_save：按当前页面推出的 id「"+id+"」已经有档案了；要改它请带 siteId="+id+"，要另存一份请在 site 里给一个新的 id");
+        }
+        List<String> changed=new ArrayList<String>(),ignored=new ArrayList<String>();
+        BrowserSite merged=created?new BrowserSite():old.copy();
+        merged.id=id;
+        if(patch.get("origins")==null&&created){
+            String origin=BrowserPolicy.originOf(pageForDefaults(s,false));
+            if(origin.isEmpty())return ToolResult.error("site_save：新站点要带 origins（至少一个 scheme://host[:port]），或者先 open 这个站点再存");
+            merged.origins=new ArrayList<String>();merged.origins.add(origin);changed.add("origins");
+        }
+        if(patch.get("name")==null&&created){
+            merged.name=pageForDefaults(s,true).trim();
+            if(merged.name.isEmpty())merged.name=hostLabel(merged.origins.get(0));
+            changed.add("name");
+        }
+        if(given(patch,"name")){merged.name=str(patch,"name");changed.add("name");}
+        if(given(patch,"entryUrl")){merged.entryUrl=str(patch,"entryUrl");changed.add("entryUrl");}
+        if(given(patch,"notes")){merged.notes=str(patch,"notes");changed.add("notes");}
+        List<String> origins=stringList(patch,"origins");if(origins!=null){merged.origins=origins;changed.add("origins");}
+        List<String> deny=stringList(patch,"denyClickText");if(deny!=null){merged.denyClickText=deny;changed.add("denyClickText");}
+        Map<String,String> paths=stringMap(patch,"paths");if(paths!=null){merged.paths=paths;changed.add("paths");}
+        Map<String,String> selectors=stringMap(patch,"selectors");if(selectors!=null){merged.selectors=selectors;changed.add("selectors");}
+        if(patch.has("login")){merged.login=patch.get("login").isJsonNull()?null:loginOf(patch.get("login"));changed.add("login");}
+        for(Map.Entry<String,JsonElement> e:patch.entrySet())
+            if(!SITE_FIELDS.contains(e.getKey()))ignored.add(e.getKey());
+        List<String> wrong=BrowserSite.problems(merged);
+        if(!wrong.isEmpty())return ToolResult.error("站点档案不合规，没有保存：\n- "+String.join("\n- ",wrong));
+        BrowserSite clean=BrowserSite.normalized(merged);   // 卡片上写的是存下去之后的样子（去空白、去重之后的源和字样）
+        String what=(created?"新建站点档案「":"修改站点档案「")+clean.title()+"」："+String.join("、",clean.origins)
+                +(clean.denyClickText.isEmpty()?"":"；不要点的字样："+String.join("、",clean.denyClickText))
+                +(created?"":"；改的字段："+String.join("、",changed))+"。存在 "+store.fileOf(merged.id);
+        if(!a.has("userConfirmed")||!a.get("userConfirmed").getAsBoolean())
+            return ToolResult.error("站点档案没有保存："+what+"。先向用户说明——尤其是 denyClickText，它决定以后在这个站点上哪些点击要用户确认——取得同意后带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）");
+        if(confirmGate==null)return ToolResult.error("站点档案没有保存："+what+"。这个会话没有用户确认通道");
+        if(!confirmGate.check(BrowserDanger.card(what),new JsonObject()))
+            return ToolResult.error("站点档案没有保存："+what+"。用户没有确认，或者当前运行环境没有确认通道");
+        store.save(merged);
+        JsonObject out=new JsonObject();
+        out.addProperty("saved",true);out.addProperty("created",created);
+        out.add("changed",strings(changed));out.add("ignored",strings(ignored));
+        out.add("site",siteJson(store.get(merged.id),store));
+        out.addProperty("hint","下一次 status / ax_snapshot 就带它的摘要；要改再带 siteId="+merged.id);
+        return ok(out);
+    }
+    /** site 里认得的字段；别的不报错，回在 ignored 里 */
+    private static final List<String> SITE_FIELDS=Arrays.asList("id","name","origins","entryUrl","notes","denyClickText","paths","selectors","login");
+    /** site_save 按当前页面取默认值时看哪个页面：没绑页签、或固定 session 的用法 = 会话当前的页签（工具第一次用时就落在它上面）；绑了就只在会话正落在那个页签上时才算。不连接、不启动浏览器 */
+    private String pageForDefaults(BrowserSession s,boolean title){
+        if(handle!=null&&handle.bound()&&!handle.targetId().equals(s.currentTabId()))return "";
+        return title?s.currentPageTitle():s.currentPageUrl();
+    }
+    /** 主机名的第一段当档案 id（oa.corp.local → oa）；点分十进制的地址整个算（127.0.0.1 → 127-0-0-1）；拼不出合法 id = 空串
+     *  （IPv6 字面量不推：去掉括号之后会剩下一段像 id 的数字，如 [2001:db8::1] → 2001；空白页没有主机名） */
+    static String hostLabel(String url){
+        String origin=BrowserPolicy.originOf(url);
+        if(origin.isEmpty())return "";
+        String host=origin.substring(origin.indexOf("//")+2);
+        if(host.startsWith("["))return "";
+        int colon=host.indexOf(':');
+        if(colon>=0)host=host.substring(0,colon);
+        if(host.matches("\\d{1,3}(\\.\\d{1,3}){3}"))host=host.replace('.','-');
+        else if(host.indexOf('.')>=0)host=host.substring(0,host.indexOf('.'));
+        host=host.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_-]","");
+        return BrowserSite.ID.matcher(host).matches()?host:"";
+    }
+    private static boolean given(JsonObject o,String k){JsonElement v=o.get(k);return v!=null&&!v.isJsonNull();}
+    private static String str(JsonObject o,String k)throws IOException{
+        JsonElement v=o.get(k);
+        if(v==null||v.isJsonNull())return "";
+        if(!isString(v))throw new IOException("site 里的 "+k+" 要是字符串");
+        return v.getAsString();
+    }
+    /** JSON 字符串（数字、true/false 都不算：档案里没有哪个字段是该写成数字的，写错了要说清） */
+    private static boolean isString(JsonElement v){return v.isJsonPrimitive()&&v.getAsJsonPrimitive().isString();}
+    /** 字符串数组；没带 = null；类型不对抛 IOException 说清是哪个字段 */
+    private static List<String> stringList(JsonObject o,String k)throws IOException{
+        JsonElement v=o.get(k);
+        if(v==null||v.isJsonNull())return null;
+        if(!v.isJsonArray())throw new IOException("site 里的 "+k+" 要是数组");
+        List<String> out=new ArrayList<String>();
+        for(JsonElement e:v.getAsJsonArray()){
+            if(!isString(e))throw new IOException("site 里的 "+k+" 每一项要是字符串");
+            out.add(e.getAsString());
+        }
+        return out;
+    }
+    private static Map<String,String> stringMap(JsonObject o,String k)throws IOException{
+        JsonElement v=o.get(k);
+        if(v==null||v.isJsonNull())return null;
+        if(!v.isJsonObject())throw new IOException("site 里的 "+k+" 要是对象");
+        Map<String,String> out=new LinkedHashMap<String,String>();
+        for(Map.Entry<String,JsonElement> e:v.getAsJsonObject().entrySet()){
+            if(!isString(e.getValue()))throw new IOException("site 里的 "+k+" 的值要是字符串");
+            out.put(e.getKey(),e.getValue().getAsString());
+        }
+        return out;
+    }
+    private static BrowserSite.Login loginOf(JsonElement value)throws IOException{
+        if(!value.isJsonObject())throw new IOException("site 里的 login 要是对象（mode / urlPatterns / successHints）");
+        JsonObject o=value.getAsJsonObject();
+        BrowserSite.Login login=new BrowserSite.Login();
+        login.mode=str(o,"mode");
+        login.urlPatterns=stringList(o,"urlPatterns");if(login.urlPatterns==null)login.urlPatterns=new ArrayList<String>();
+        login.successHints=stringList(o,"successHints");if(login.successHints==null)login.successHints=new ArrayList<String>();
+        return login;
+    }
+    private static JsonArray strings(List<String> items){
+        JsonArray out=new JsonArray();
+        for(String item:items)out.add(item);
+        return out;
     }
     private ToolResult exportTable(String raw,JsonObject a)throws Exception {
         JsonElement parsed=new JsonParser().parse(raw);

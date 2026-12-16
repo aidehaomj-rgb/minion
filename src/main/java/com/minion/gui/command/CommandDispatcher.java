@@ -88,6 +88,14 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /sites：站点档案目录（内网浏览器方案 BR15；装配方接上浏览器插件那一份）。null = 这个界面没有挂档案目录 */
+    private volatile java.util.function.Supplier<com.minion.core.tools.browser.BrowserSiteStore> siteStore = () -> null;
+
+    public CommandDispatcher siteStore(java.util.function.Supplier<com.minion.core.tools.browser.BrowserSiteStore> supplier) {
+        this.siteStore = supplier == null ? () -> null : supplier;
+        return this;
+    }
+
     /** /queue add 的优先发送通道（§2.3 now 含中断在途）；未接线时走普通入队 */
     public interface QueuePriority {
         void apply(SessionHandle h, String text, String priority);
@@ -283,6 +291,7 @@ public class CommandDispatcher {
         // ==================== 既有命令 ====================
         if ("/skills".equals(cmd)) return skillsText(h);
         if ("/browser".equals(cmd) || "/浏览器".equals(cmd)) return dispatchBrowser(h, arguments(input));
+        if ("/sites".equals(cmd) || "/站点".equals(cmd)) return sitesText(arguments(input));
         if ("/skill-eval".equals(cmd) || "/技能评测".equals(cmd)) return skillEvalText(h, parts);
         if ("/skill".equals(cmd)) return dispatchSkill(h, parts);
         if ("/tokens".equals(cmd)) return tokensText(h);
@@ -524,6 +533,7 @@ public class CommandDispatcher {
                 + "/skill <名> [参数]  加载技能到当前会话（可附参数，下一轮请求生效）\n"
                 + "/skill-eval <名|all>  跑技能的金样例评测（golden.json；真实模型，结果稍后显示在这里）\n"
                 + "/browser <任务>  交给 browser 子 Agent 在浏览器里完成（主对话只收结论；要浏览器插件启用）\n"
+                + "/sites [list|show|remove|edit]  站点档案：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（browser 子 Agent 在内网站点上怎么走）\n"
                 + "/compact         立即压缩上下文\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
@@ -685,6 +695,59 @@ public class CommandDispatcher {
         return "[系统指令] 请用 browser 子 Agent 完成下面的浏览器任务：调用 task 工具，subagent_type=\"browser\"，description 里写清目标地址、"
                 + "要做的事、要取的数据和返回格式（它看不到本对话）。不要自己直接调用浏览器工具，也不要替它复述页面内容；"
                 + "主对话只收它的结论和证据，再据此答复用户。它报告需要登录 / 验证码 / 用户确认时，如实转告用户，由用户处理。\n\n任务：" + task.trim();
+    }
+
+    private static final String SITES_NOT_WIRED = "站点档案没有接线：这个界面没有挂上档案目录（浏览器插件未装配时会出现）";
+
+    /**
+     * /sites [list | show <id> | remove <id> | edit <id>]（内网浏览器方案 BR15）：看站点档案——browser 子 Agent 在内网站点上「怎么走」的说明，
+     * 存在 {@code <程序目录>/.minion/browser/sites/<id>.json}，全局共用。结果只回给用户，不发给模型。
+     * 不带参数 = list。编辑直接改文件（edit 给出文件位置），保存后立即生效；新建走 browser 子 Agent 的 BrowserAction site_save（要用户在确认卡上同意）。
+     */
+    private String sitesText(String args) {
+        String[] parts = args == null ? new String[0] : args.trim().split("\\s+");
+        String sub = parts.length == 0 || parts[0].isEmpty() ? "list" : parts[0].toLowerCase(Locale.ROOT);
+        if ("list".equals(sub) || "列表".equals(sub)) return sitesList();
+        boolean show = "show".equals(sub) || "看".equals(sub), remove = "remove".equals(sub) || "删除".equals(sub), edit = "edit".equals(sub) || "编辑".equals(sub);
+        if (!show && !remove && !edit)
+            return "用法: /sites [list | show <id> | remove <id> | edit <id>]（list 列出站点档案；show <id> 看一份完整的；remove <id> 删一份；"
+                    + "edit <id> 给出档案文件的位置，直接改文件，保存后立即生效。新建让 browser 子 Agent 调 BrowserAction site_save）";
+        if (parts.length < 2 || parts[1].isEmpty()) return "用法: /sites " + sub + " <id>（先 /sites list 看有哪些）";
+        com.minion.core.tools.browser.BrowserSiteStore store = siteStore.get();
+        if (store == null) return SITES_NOT_WIRED;
+        String id = parts[1];
+        if (edit) {
+            java.nio.file.Path file = store.fileOf(id);
+            if (file == null || !java.nio.file.Files.isRegularFile(file)) return "没有这个站点档案：" + id + "（/sites list 看有哪些）";
+            return "档案文件：" + file + "\n直接改这个文件，保存后立即生效（不用重启）。格式不对、或者 id 和文件名对不上的文件会被跳过，/sites list 里会说原因。";
+        }
+        com.minion.core.tools.browser.BrowserSite site = store.get(id);
+        if (site == null) return "没有这个站点档案：" + id + "（/sites list 看有哪些）";
+        if (show) return store.jsonOf(site) + "\n文件: " + store.fileOf(site.id);
+        try {
+            return store.remove(id) ? "已删除站点档案：" + id + "（" + store.fileOf(id) + "）" : "没有这个站点档案：" + id + "（/sites list 看有哪些）";
+        } catch (java.io.IOException failed) {
+            return "删除站点档案失败：" + id + "（" + failed.getMessage() + "）";
+        }
+    }
+
+    private String sitesList() {
+        com.minion.core.tools.browser.BrowserSiteStore store = siteStore.get();
+        if (store == null) return SITES_NOT_WIRED;
+        List<com.minion.core.tools.browser.BrowserSite> sites = store.list();
+        StringBuilder sb = new StringBuilder(sites.isEmpty() ? "还没有站点档案" : "站点档案 " + sites.size() + " 个");
+        sb.append("（目录 ").append(store.dir() == null ? "（没有）" : store.dir()).append("）");
+        if (sites.isEmpty()) sb.append("：在站点页面上让 browser 子 Agent 调 BrowserAction site_save 新建");
+        for (com.minion.core.tools.browser.BrowserSite site : sites) {
+            sb.append("\n  ").append(site.id).append("  ").append(site.name).append("  ").append(String.join(" ", site.origins));
+            if (!site.denyClickText.isEmpty()) sb.append("  不要点: ").append(String.join("、", site.denyClickText));
+        }
+        List<String> problems = store.problems();
+        if (!problems.isEmpty()) {
+            sb.append("\n读不出来的档案（已跳过）:");
+            for (String problem : problems) sb.append("\n  ").append(problem);
+        }
+        return sb.toString();
     }
 
     /** 技能清单来自会话快照（每会话一份，切换会话/空间自然跟着变） */

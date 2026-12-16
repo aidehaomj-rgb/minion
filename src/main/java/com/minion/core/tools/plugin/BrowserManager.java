@@ -6,6 +6,7 @@ import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
 import com.minion.core.tools.browser.SiteLockManager;
+import com.minion.core.tools.browser.BrowserSiteStore;
 
 import java.nio.file.Paths;
 
@@ -54,6 +55,20 @@ public class BrowserManager {
 
     /** 绑着的那个审计，不管开关（BrowserDebug audit 看最近记录用：关掉开关之后之前的记录还看得到） */
     public BrowserAudit boundAudit() { return audit; }
+
+    // ==================== 站点档案（内网浏览器方案 BR15） ====================
+
+    /** 站点档案目录：默认整个 minion 共用的那一份（<程序目录>/.minion/browser/sites）；测试换成自己的临时目录 */
+    private BrowserSiteStore sites = BrowserSiteStore.shared();
+
+    /** 现在用的站点档案目录 */
+    public synchronized BrowserSiteStore sites() { return sites; }
+
+    /** 换站点档案目录（测试用）：已经建出来的会话也跟着换，不用重建 */
+    public synchronized void setSites(BrowserSiteStore store) {
+        sites = store;
+        if (session != null) session.setSites(store);
+    }
 
     // ==================== 右侧「浏览器」面板要用的几个入口（内网浏览器方案 BR13） ====================
 
@@ -180,6 +195,8 @@ public class BrowserManager {
             session = new BrowserSession(launcher, new CdpClient(10000, config.timeoutMs));
             session.setDialogPolicy(config.dialogPolicy);   // 页面弹窗：停下来问，还是替用户点确定 / 取消
             session.setPolicy(BrowserPolicy.parse(config.allowedOrigins, config.deniedOrigins, config.dangerousPatterns));   // 站点策略 / 危险动作（BR8）
+            // 站点档案（内网浏览器方案 BR15）：当前页面属于哪个站点、它的 denyClickText 要不要确认，会话按这个目录里的档案现看
+            session.setSites(sites);
             // 站点并发锁（内网浏览器方案 BR10）：整个 JVM 共用的那一份，各会话都挂在它上面；等多久按 tools.json（0 = 不加锁）
             session.setSiteLock(SiteLockManager.shared(), config.siteLockTimeoutMs);
             // 下载动作不带 path 时的目录（内网浏览器方案 BR11）：tools.json 的 browser.downloadDir，空 = 工作区下的 browser-downloads

@@ -89,6 +89,14 @@ public class BrowserSubagentDefinitionTest {
         assertTrue("项目的定义清单里没有它", AgentDefinitions.loadAll(tmp.getRoot().toString()).isEmpty());
     }
 
+    /** 内网浏览器方案 BR15：提示词里要说清站点档案——动手之前先看 status / ax_snapshot 里的 site、按它的备注和路径走、不要点的字样要确认、怎么存 */
+    @Test public void thePromptTellsTheChildAboutSiteProfiles() {
+        String prompt = AgentDefinitions.browser().systemPrompt;
+        for (String point : new String[]{"站点档案", "site_list", "site_get", "site_save", "denyClickText", "paths", "selectors", "userConfirmed"})
+            assertTrue("提示词要点：" + point, prompt.contains(point));
+        assertTrue("提示词有上限意识（和文件定义同一个上限）", prompt.length() <= AgentDefinitions.MAX_SYSTEM_PROMPT_CHARS);
+    }
+
     /** 规则要同时满足三件事：开关开着、工具表里有浏览器工具、工具表里有 task 工具；停用插件后规则自己消失 */
     @Test public void theDispatchRuleNeedsTheSwitchTheBrowserToolsAndTheTaskTool() throws Exception {
         Rig on = rig(true, true);
