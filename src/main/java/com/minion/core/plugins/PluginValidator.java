@@ -170,6 +170,13 @@ public final class PluginValidator {
             if (manifest.integrity.isEmpty())
                 notices.add("没有 integrity 清单：包里的文件不在任何清单的覆盖之下，装上去之后被改了也看不出来；发布前用打包脚本生成");
 
+            // ===== 包级摘要（装机后记进 plugins-lock.json 的那一个）：验收报告、机器之间核对用 =====
+            try {
+                facts.add("包级 SHA-256（装机后记进 plugins-lock.json 的那一个）: " + PluginLock.packageSha256(root));
+            } catch (IOException unreadable) {
+                notices.add("包级摘要算不出来: " + message(unreadable));
+            }
+
             // ===== 契约、声明：只列名字和类型 =====
             JsonObject raw = manifest.raw;
             if (raw != null) {

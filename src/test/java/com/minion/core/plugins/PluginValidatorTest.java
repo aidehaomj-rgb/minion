@@ -78,12 +78,15 @@ public class PluginValidatorTest {
             + "\"readOnly\":true,\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}}";
 
     @Test public void theGoldenPackagePassesAndTheReportSaysWhatItDeclares() throws Exception {
-        PluginValidator.Report report = validate(golden("g"), false);
+        Path golden = golden("g");
+        PluginValidator.Report report = validate(golden, false);
         assertTrue(report.text(), report.valid());
         assertTrue(report.text(), report.loaded);
         assertEquals(GoldenPlugin.NAME, report.name);
         assertEquals(GoldenPlugin.VERSION, report.version);
         assertTrue(report.text(), report.text().startsWith("插件 golden-demo@1.0.0：体检通过"));
+        assertTrue("报告里有包级摘要，就是装机后记进锁文件的那一个（验收报告、机器之间核对用）",
+                has(report.facts(), "包级 SHA-256（装机后记进 plugins-lock.json 的那一个）: " + PluginLock.packageSha256(golden)));
         assertTrue(report.text(), has(report.notices(), "没有数字签名：integrity 清单只证明包里的内容和清单一致，不证明是谁发布的"));
         assertTrue(report.text(), has(report.notices(), "plugins.requireSignature=false，现在不强制验签"));
         assertFalse("封了清单就不再提醒没有清单", has(report.notices(), "没有 integrity 清单"));
@@ -111,6 +114,8 @@ public class PluginValidatorTest {
         assertEquals("离线包和目录的结论一样（差的那一行只是说它是离线包）",
                 joined(fromDir.errors()) + joined(fromDir.notices()), joined(fromZip.errors()) + joined(fromZip.notices()));
         assertTrue(fromZip.text(), has(fromZip.facts(), "空跑装载：装得上——技能 1、命令 1、子代理定义 1"));
+        assertTrue("离线包和目录的包级摘要一样（解压出来的内容和目录里的是同一份）",
+                has(fromZip.facts(), "包级 SHA-256（装机后记进 plugins-lock.json 的那一个）: " + PluginLock.packageSha256(plugin)));
     }
 
     @Test public void aZipWithATravellingEntryIsRefusedByTheSharedExtraction() throws Exception {

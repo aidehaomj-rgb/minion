@@ -61,6 +61,7 @@ public class PluginValidateCliTest {
         assertTrue(run.out, run.out.startsWith("插件 golden-demo@1.0.0：体检通过\n"));
         assertTrue(run.out, run.out.contains("  提醒：没有数字签名：integrity 清单只证明包里的内容和清单一致，不证明是谁发布的"));
         assertTrue(run.out, run.out.contains("  空跑装载：装得上——技能 1、命令 1、子代理定义 1\n"));
+        assertTrue("报告里有包级摘要（64 位十六进制）", run.out.matches("(?s).*  包级 SHA-256（装机后记进 plugins-lock.json 的那一个）: [0-9a-f]{64}\n.*"));
         assertFalse("体检不安装", Files.exists(home.resolve(".minion/plugins")));
     }
 
