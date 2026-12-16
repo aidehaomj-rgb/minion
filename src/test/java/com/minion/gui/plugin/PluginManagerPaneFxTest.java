@@ -107,7 +107,12 @@ public class PluginManagerPaneFxTest {
             details.add(detailText);
             if (detailLatch != null) detailLatch.countDown();
         }
-        @Override public boolean confirm(Window owner, String title, String message) { return confirm; }
+        /** 最近一次确认弹窗的文字（卸载说明里要指明怎么清数据目录，WP16 第 5 条） */
+        volatile String confirmText;
+        @Override public boolean confirm(Window owner, String title, String message) {
+            confirmText = message;
+            return confirm;
+        }
         @Override public boolean markets(Window owner, PluginBridge bridge) { return false; }
         /** WP16：「配置…」弹过几次（每次记插件名）；不开真窗口，按 configResult 回报 */
         volatile boolean configResult;
@@ -418,6 +423,8 @@ public class PluginManagerPaneFxTest {
             assertFalse(buttonWith(pane.node(), "重载全部").isDisable());
         });
         assertTrue(new PluginInstaller(jar, new PluginMarketplace(jar)).installed().isEmpty());
+        assertTrue("卸载的说明里写明数据目录保留、怎么清: " + recorder.confirmText,
+                recorder.confirmText.contains("数据目录都保留") && recorder.confirmText.contains("/plugin data purge demo"));
     }
 
     @Test public void detailListsPermissionsAndEveryExecutable() throws Exception {

@@ -105,6 +105,9 @@ public final class ScriptToolDeclaration {
     public TrustedExecutable permissionSpec;
     /** WP16：装载时装上的有效配置（{@link PluginLoader}）；每次运行时才从里面取值。这项工具不读配置 = null */
     volatile PluginConfigStore.Resolved config;
+    /** WP16 第 5 条：所属插件的数据目录（{@link PluginLoader} 装载时发放）；每次运行时经 {@link PluginDataStore#ENV} 交给脚本。
+     *  插件没声明 pluginData、技能的脚本工具 = null。路径不进声明、不进信任指纹 */
+    public volatile Path pluginData;
 
     private ScriptToolDeclaration(String kind, String owner, String name, String toolName, String description,
             boolean readOnly, boolean alwaysConfirm, int timeoutSeconds, String runtime, Path entry, Path dir,

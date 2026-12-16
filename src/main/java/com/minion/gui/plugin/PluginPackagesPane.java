@@ -358,8 +358,9 @@ final class PluginPackagesPane {
             if (busy) return;
             if (dialogs.confirm(owner, "卸载插件",
                     "卸载 " + r.name + " " + r.version + "？\n它的技能、命令、Hook、MCP、脚本工具随即从所有会话消失；"
-                            + "缓存目录和用户配置（含已保存的密钥）都保留，重装可以恢复。别的已安装插件要是依赖它，会因依赖缺失不再装载。"
-                            + "\n要把这个插件的配置和密钥一并清掉，卸载后执行 /plugin config purge " + r.name + "。"))
+                            + "缓存目录、用户配置（含已保存的密钥）和数据目录都保留，重装可以恢复。别的已安装插件要是依赖它，会因依赖缺失不再装载。"
+                            + "\n要把这个插件的配置和密钥一并清掉，卸载后执行 /plugin config purge " + r.name
+                            + "；数据目录用 /plugin data purge " + r.name + "。"))
                 change("正在卸载 " + r.name + "…", () -> bridge.uninstall(r.name), null, false);
         });
         tail.getChildren().addAll(detail, rollback, uninstall);

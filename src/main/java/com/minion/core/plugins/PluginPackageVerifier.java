@@ -136,6 +136,12 @@ final class PluginPackageVerifier {
         } catch (IOException invalid) {
             issues.add(invalid.getMessage());
         }
+        // WP16 第 5 条：pluginData 只认布尔值（true = 这个插件要用与版本缓存分开的持久数据目录；不用就不写），别的写法不合规
+        if (manifest.pluginData != null && !manifest.persistentData
+                && !(manifest.pluginData.isJsonNull() || manifest.pluginData.isJsonPrimitive()
+                && manifest.pluginData.getAsJsonPrimitive().isBoolean()))
+            issues.add("pluginData 须是布尔值（true = 这个插件要使用与版本缓存分开的持久数据目录；不用就不写），现在是: "
+                    + manifest.pluginData);
         return issues;
     }
 

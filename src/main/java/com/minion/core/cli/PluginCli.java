@@ -2,6 +2,7 @@ package com.minion.core.cli;
 
 import com.minion.core.config.Config;
 import com.minion.core.plugins.PluginConfigStore;
+import com.minion.core.plugins.PluginDataStore;
 import com.minion.core.plugins.PluginInstaller;
 import com.minion.core.plugins.PluginManifest;
 import com.minion.core.plugins.PluginMarketplace;
@@ -40,7 +41,9 @@ public final class PluginCli {
             + "      minion plugin config set <插件名> <配置项> <值>（非敏感项）\n"
             + "      minion plugin config set <插件名> <配置项>（敏感项：从标准输入读第一行，例如 < 文件，或 echo 值 | ）\n"
             + "      minion plugin config unset <插件名> <配置项>\n"
-            + "      minion plugin config purge <插件名>（抹掉它的全部配置与密钥）";
+            + "      minion plugin config purge <插件名>（抹掉它的全部配置与密钥）\n"
+            + "      minion plugin data（有哪些数据目录、用了多少）｜minion plugin data show <插件名>｜"
+            + "minion plugin data purge <插件名>（删掉它的数据目录）";
 
     public static int run(String[] args) {
         return run(args, jarDir(), System.out, System.err, System.in);
@@ -66,9 +69,10 @@ public final class PluginCli {
         }
     }
 
-    /** 参数：{@code config <子命令> <插件名> …}；没有子命令、只给插件名 = 看清单 */
+    /** 参数：{@code config <子命令> <插件名> …} 或 {@code data [list|show|purge] <插件名>}；没有子命令、只给插件名 = 看清单 */
     private static int execute(String[] args, Path jarDir, java.io.PrintStream out, InputStream in) throws Exception {
         String[] rest = args == null ? new String[0] : args;
+        if (rest.length >= 1 && "data".equals(rest[0])) return data(rest, jarDir, out);
         if (rest.length < 2 || !"config".equals(rest[0])) return usage(out);
         String sub = rest[1];
         String plugin = rest.length > 2 ? rest[2] : "";
@@ -93,6 +97,37 @@ public final class PluginCli {
     private static int usage(java.io.PrintStream out) {
         out.println(USAGE);
         return 1;
+    }
+
+    /**
+     * {@code minion plugin data …}（能力补齐 WP16 第 5 条）：插件的数据目录。清单和 show 成功是 0（show 的插件没有数据目录是 1）；
+     * purge 删掉了是 0、本来就没有是 1
+     */
+    private static int data(String[] rest, Path jarDir, java.io.PrintStream out) throws IOException {
+        Config config = Config.load(jarDir);
+        PluginInstaller installer = new PluginInstaller(jarDir, new PluginMarketplace(jarDir),
+                config.pluginsRequireSignature(), config.secretStoreV2());
+        PluginDataStore store = installer.dataStore();
+        if (store == null) throw new IOException("这里没有接入插件数据目录");
+        java.util.Set<String> installed = new java.util.HashSet<String>();
+        for (PluginInstaller.Installed i : installer.installed()) installed.add(i.name);
+        String sub = rest.length > 1 ? rest[1] : "";
+        if (sub.isEmpty() || "list".equals(sub) && rest.length == 2) {
+            out.println(store.listing(installed));
+            return 0;
+        }
+        if ("show".equals(sub) && rest.length == 3) {
+            String plugin = rest[2];
+            out.println(store.detail(plugin, installed.contains(plugin)));
+            return store.marker(plugin) == null && !java.nio.file.Files.isDirectory(store.dir(plugin)) ? 1 : 0;
+        }
+        if ("purge".equals(sub) && rest.length == 3) {
+            String plugin = rest[2];
+            boolean removed = store.purge(plugin);
+            out.println(removed ? store.purgedMessage(plugin) : PluginDataStore.nothingToPurge(plugin));
+            return removed ? 0 : 1;
+        }
+        return usage(out);
     }
 
     /** 一个已安装插件的配置声明与存储；没安装、没声明各是一句错 */

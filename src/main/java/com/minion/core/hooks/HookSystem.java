@@ -126,6 +126,8 @@ public final class HookSystem {
         com.minion.core.security.ProjectTrustStore pluginTrust;
         /** 所属插件的权限声明（W8）：执行前连同它一起复核。项目 hook、没声明权限的插件为 null */
         com.minion.core.security.TrustedExecutable permissionSpec;
+        /** 所属插件的数据目录（WP16 第 5 条）：执行时经 MINION_PLUGIN_DATA 交给 hook 进程。项目 hook、插件没声明 pluginData 时为 null */
+        Path pluginData;
     }
 
     /**
@@ -144,6 +146,12 @@ public final class HookSystem {
 
         /** 挂上所属插件的权限声明（装配方在复核通过后调）：以后每次执行前连同它一起复核，与脚本工具 / MCP 同一口径 */
         public void bindPermission(com.minion.core.security.TrustedExecutable permission) { hook.permissionSpec = permission; }
+
+        /** 挂上所属插件的数据目录（装配方在复核通过后调）：以后每次执行经 MINION_PLUGIN_DATA 交给 hook 进程。不进指纹 */
+        public void bindDataDir(Path dataDir) { hook.pluginData = dataDir; }
+
+        /** 这条 hook 现在挂着的数据目录；没有 = null */
+        public Path dataDir() { return hook.pluginData; }
 
         public com.minion.core.security.TrustedExecutable permissionSpec() { return hook.permissionSpec; }
     }
@@ -394,6 +402,8 @@ public final class HookSystem {
             com.minion.core.tools.python.PythonRuntime.noBytecode(pb);
             // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给 Hook 起的进程（2026-12-10 复核）
             com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
+            // WP16 第 5 条：插件声明了数据目录时，路径经 MINION_PLUGIN_DATA 交给 hook 进程
+            if (h.pluginData != null) pb.environment().put(com.minion.core.plugins.PluginDataStore.ENV, h.pluginData.toString());
             p = pb.start();
             final Process process = p;
             // W6：hook 进程挂进 Job——它带出来的子孙进程一并收入，超时 / 中断时整棵树回收，正常退出后也不留后台进程

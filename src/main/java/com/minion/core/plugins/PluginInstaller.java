@@ -52,24 +52,36 @@ public final class PluginInstaller {
         public final List<String> issues;
         /** WP16：因为用户配置不齐 / 不对而不健康时，说明缺什么、怎么补的那一句（同时在 issues 里）；没有 = null */
         public final String configProblem;
+        /** WP16 第 5 条：不算不健康、但要说一声的（数据目录被新版本用过、超过警戒线）；没有 = 空表 */
+        public final List<String> notes;
 
         Health(String name, String version, boolean enabled, List<String> issues) {
-            this(name, version, enabled, issues, null);
+            this(name, version, enabled, issues, null, java.util.Collections.<String>emptyList());
         }
 
         Health(String name, String version, boolean enabled, List<String> issues, String configProblem) {
+            this(name, version, enabled, issues, configProblem, java.util.Collections.<String>emptyList());
+        }
+
+        Health(String name, String version, boolean enabled, List<String> issues, String configProblem, List<String> notes) {
             this.name = name;
             this.version = version;
             this.enabled = enabled;
             this.issues = java.util.Collections.unmodifiableList(new ArrayList<String>(issues));
             this.configProblem = configProblem;
+            this.notes = java.util.Collections.unmodifiableList(new ArrayList<String>(notes));
         }
 
         public boolean healthy() { return issues.isEmpty(); }
 
         public String text() {
             return name + "@" + version + " [" + (enabled ? "启用" : "停用") + "] "
-                    + (healthy() ? "健康" : "异常：" + String.join("；", issues));
+                    + (healthy() ? "健康" : "异常：" + String.join("；", issues)) + notesText();
+        }
+
+        /** 提醒那一段（带前面的分号）；没有提醒 = 空串 */
+        public String notesText() {
+            return notes.isEmpty() ? "" : "；提醒：" + String.join("；", notes);
         }
     }
 
@@ -88,6 +100,8 @@ public final class PluginInstaller {
     private final PluginLock lock;
     /** WP16：插件用户配置的存储（界面、无界面、SDK 同一份）；null = 这里没有接（声明了 userConfig 的插件不装载） */
     private final PluginConfigStore configStore;
+    /** WP16 第 5 条：插件数据目录的存储（与只读的版本缓存分开）；null = 这里没有接（声明了 pluginData 的插件不装载） */
+    private final PluginDataStore dataStore;
 
     /** 离线包导入进缓存时登记的来源名（设置页据此把来源显示成 ZIP，2026-12-07 W9） */
     public static final String ARCHIVE_MARKET = "zip";
@@ -112,8 +126,14 @@ public final class PluginInstaller {
         this(jarDir, market, requireSignature, PluginConfigStore.create(jarDir, secretStoreV2));
     }
 
-    /** 同上，直接给用户配置的存储（测试注入；null = 不接，声明了 userConfig 的插件不装载） */
+    /** 同上，直接给用户配置的存储（测试注入；null = 不接，声明了 userConfig 的插件不装载）。数据目录的存储按程序目录装配 */
     public PluginInstaller(Path jarDir, PluginMarketplace market, boolean requireSignature, PluginConfigStore configStore) {
+        this(jarDir, market, requireSignature, configStore, PluginDataStore.create(jarDir));
+    }
+
+    /** 用户配置与数据目录的存储都直接给（测试注入；null = 不接，声明了 userConfig / pluginData 的插件不装载） */
+    public PluginInstaller(Path jarDir, PluginMarketplace market, boolean requireSignature, PluginConfigStore configStore,
+            PluginDataStore dataStore) {
         Path plugins = jarDir.resolve(".minion").resolve("plugins");
         this.cacheRoot = plugins.resolve("cache");
         this.installedFile = plugins.resolve("installed_plugins.json");
@@ -122,11 +142,14 @@ public final class PluginInstaller {
         this.requireSignature = requireSignature;
         this.lock = new PluginLock(plugins);
         this.configStore = configStore;
+        this.dataStore = dataStore;
     }
 
     public Path cacheRoot() { return cacheRoot; }
     /** WP16：用户配置的存储；null = 没接 */
     public PluginConfigStore configStore() { return configStore; }
+    /** WP16 第 5 条：插件数据目录的存储；null = 没接 */
+    public PluginDataStore dataStore() { return dataStore; }
     public Path trustedKeysDir() { return trustedKeysDir; }
     public boolean requireSignature() { return requireSignature; }
     /** 锁文件路径（plugins-lock.json） */
@@ -184,6 +207,7 @@ public final class PluginInstaller {
 
     private Health inspect(Installed installed) {
         List<String> issues = new ArrayList<String>();
+        List<String> notes = new ArrayList<String>();
         String configProblem = null;
         List<Installed> installedNow = installed();
         Map<String, PluginLock.Entry> locked = lock.read();
@@ -221,18 +245,29 @@ public final class PluginInstaller {
                 PluginLock.Entry entry = locked.get(installed.name);
                 if (entry != null && installed.version.equals(entry.version) && !entry.sha256.isEmpty()
                         && !entry.sha256.equals(PluginLock.packageSha256(root)))
-                    issues.add("包内容与 plugins-lock.json 记录的摘要不一致（安装之后被改过；要用改过的内容请重新安装）");
+                        issues.add("包内容与 plugins-lock.json 记录的摘要不一致（安装之后被改过；要用改过的内容请重新安装。"
+                                + "插件要保存状态请写进 MINION_PLUGIN_DATA 指的数据目录，不要写进只读的版本缓存）");
                 // WP16：声明了用户配置的插件，配置不齐 / 不对就不装载（整包，不部分加载）。只说缺什么、哪里不对，不说值
                 String problem = userConfigProblem(installed.name, manifest);
                 if (problem != null) {
                     issues.add(problem);
                     configProblem = problem;
                 }
+                // WP16 第 5 条：声明了数据目录的插件，目录不可用就不装载（整包，不部分加载）；回退 / 超过警戒线只是提醒
+                if (manifest.persistentData) {
+                    if (dataStore == null)
+                        issues.add("插件 " + installed.name + " 声明了 pluginData，但这里没有接入数据目录存储，不装载");
+                    else {
+                        PluginDataStore.Check data = dataStore.check(installed.name, installed.version);
+                        if (data.problem != null) issues.add(data.problem);
+                        notes.addAll(data.notes);
+                    }
+                }
             }
         } catch (Exception e) {
             issues.add("manifest 或缓存不可读: " + e.getMessage());
         }
-        return new Health(installed.name, installed.version, installed.enabled, issues, configProblem);
+        return new Health(installed.name, installed.version, installed.enabled, issues, configProblem, notes);
     }
 
     /** 用户配置现在能不能用：能用或没声明 = null；不能用 = 一句说明（缺什么 / 哪里不对 / 怎么补） */
@@ -435,7 +470,7 @@ public final class PluginInstaller {
             StringBuilder out = new StringBuilder("已安装 ").append(root.manifest.name).append('@')
                     .append(root.manifest.version).append("（").append(note).append("缓存隔离目录 ")
                     .append(cacheRoot.resolve(root.market).resolve(root.manifest.name).resolve(root.manifest.version))
-                    .append("；").append(health.healthy() ? "健康检查通过" : health.text());
+                    .append("；").append(health.healthy() ? "健康检查通过" + health.notesText() : health.text());
             if (plan != null && !plan.dependencyLabels().isEmpty())
                 out.append("；自动安装了依赖 ").append(String.join("、", plan.dependencyLabels()));
             for (String extra : notes) out.append("；").append(extra);
@@ -707,9 +742,9 @@ public final class PluginInstaller {
         }
         // 成功的提示在 try 之外拼：以前它拼在 try 里，Windows 上路径里的 * 让它抛异常，
         // 结果元数据明明更新了却回报「卸载失败（元数据未更新）」（2026-12-07 W8 修）
-        String outcome = "已卸载 " + pluginName + "（缓存目录与用户配置都保留，重装可以恢复；彻底清理请手动删除 "
+        String outcome = "已卸载 " + pluginName + "（缓存目录、用户配置与数据目录都保留，重装可以恢复；彻底清理请手动删除 "
                 + cacheRoot + java.io.File.separator + "<市场名>" + java.io.File.separator + pluginName
-                + "，配置与密钥用 /plugin config purge " + pluginName + " 清除）";
+                + "，配置与密钥用 /plugin config purge " + pluginName + " 清除，数据目录用 /plugin data purge " + pluginName + " 清除）";
         return outcome + (dependents.isEmpty() ? "" : "；注意：已安装的 " + String.join("、", dependents)
                 + " 依赖它，它们会因「依赖未安装」不再装载（重装它们会自动把 " + pluginName + " 装回来）")
                 + refreshLock();
@@ -753,7 +788,7 @@ public final class PluginInstaller {
             String lockNote = refreshLock();
             Health health = health(current.name);
             return "已回退 " + pluginName + ": " + current.version + " → " + previous + lockNote
-                    + (health.healthy() ? "" : "；" + health.text());
+                    + (health.healthy() ? health.notesText() : "；" + health.text());
         } catch (Exception e) {
             return "回退失败（已保留当前版本）: " + e.getMessage();
         }

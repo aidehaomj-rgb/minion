@@ -37,6 +37,10 @@ import java.util.TreeMap;
  * 缺必填项、密钥引用坏了、解不开——整包不装载，技能 / 命令 / 子代理 / Hook / MCP / 脚本工具一样都不给（不部分加载），
  * 原因记进 {@link Runtime#loadIssues} 与 {@link Runtime#unconfiguredPlugins}。配置齐的，脚本工具与 MCP 各自按声明读取
  * （{@link ScriptToolDeclaration#userConfig}、{@code ${userConfig.键}}）：值只在运行时注入，信任指纹里只有「读哪个配置项」。
+ *
+ * <p>持久数据目录（WP16 第 5 条）：manifest 写了 {@code "pluginData": true} 的插件装载时得到 {@link PluginDataStore} 发放的目录
+ * （与只读的版本缓存分开，升级 / 回退 / 卸载都保留），经环境变量 {@link PluginDataStore#ENV} 交给它的脚本工具、Hook 与 stdio MCP；
+ * 目录不可用的插件整包不装载。没声明的插件一切照旧。
  */
 public final class PluginLoader {
 
@@ -175,7 +179,8 @@ public final class PluginLoader {
          *  server.env / headers 里进指纹；值在 {@link #overlay} 里 */
         public final Map<String, String> configEnv;
         public final Map<String, String> configHeaders;
-        /** WP16：连接时叠到启动配置上的值（只在内存里）；这个服务器不读用户配置 = null */
+        /** WP16：连接时叠到启动配置上的值（只在内存里）：用户配置的值，加上 WP16 第 5 条的数据目录（stdio 且插件声明了 pluginData）。
+         *  这个服务器两样都没有 = null */
         public final McpManager.LaunchOverlay overlay;
 
         ManagedMcp(String plugin, String serverId, McpServer server, TrustedExecutable spec,
@@ -327,10 +332,27 @@ public final class PluginLoader {
             out.unconfiguredPlugins.add(reason);
             return false;
         }
+        // WP16 第 5 条：声明了 pluginData 的插件——数据目录不可用就整包不装载（不部分加载）；可用就在装载时发放
+        // （建目录、写标记），交给它的脚本工具 / Hook / stdio MCP。没声明的插件这里什么都不做
+        Path dataDir = null;
+        if (manifest.persistentData) {
+            if (installer.dataStore() == null) {
+                out.loadIssues.add("插件 " + plugin + " 声明了 pluginData，但这里没有接入数据目录存储，不装载");
+                return false;
+            }
+            Path provisioned = null;
+            try {
+                provisioned = installer.dataStore().provision(plugin, manifest.version);
+            } catch (java.io.IOException unusable) {
+                out.loadIssues.add(unusable.getMessage());
+            }
+            if (provisioned == null) return false;
+            dataDir = provisioned;
+        }
         loadSkills(plugin, dir, out);
         loadCommands(plugin, dir, out);
         loadAgents(plugin, dir, out);
-        loadExecutables(plugin, dir, manifest, out, schema, config);   // 里面顺带把 lsp / statusLine 列为不支持
+        loadExecutables(plugin, dir, manifest, out, schema, config, dataDir);   // 里面顺带把 lsp / statusLine 列为不支持
         return true;
     }
 
@@ -393,9 +415,10 @@ public final class PluginLoader {
      *
      * @param schema  这个插件的用户配置声明（WP16；没声明 = null）
      * @param config  它的有效配置（没声明 = null）；脚本工具与 MCP 按各自的声明从这里读
+     * @param dataDir 这个插件的数据目录（WP16 第 5 条；没声明 pluginData = null）——脚本工具、Hook、stdio MCP 经 MINION_PLUGIN_DATA 拿到
      */
     private void loadExecutables(String plugin, Path dir, PluginManifest m, Runtime out,
-            PluginUserConfig schema, PluginConfigStore.Resolved config) {
+            PluginUserConfig schema, PluginConfigStore.Resolved config, Path dataDir) {
         collectUnsupportedCapabilities(m, plugin, out);
         // 权限声明（W8）：先复核它。声明无效或没获批准时，这个插件的可执行能力一律搁置
         PluginPermissions permissions = null;
@@ -432,10 +455,11 @@ public final class PluginLoader {
             String matcher = h.matcher();
             String label = "Hook " + h.event() + (matcher.isEmpty() ? "" : "（" + matcher + "）");
             Approval approval = review(out, plugin, Approval.KIND_HOOK, label,
-                    "命令: " + h.command() + scriptsOf(h.spec()), h.spec(), allowed);
+                    "命令: " + h.command() + scriptsOf(h.spec()) + dataNote(dataDir, plugin), h.spec(), allowed);
             if (approval.approved) {
                 // 挂上所属插件的权限声明：执行前逐次复核，权限批准被撤销后已附着的 hook 立刻停（2026-12-09 审计 P1 #11）
                 h.bindPermission(permissionSpec);
+                h.bindDataDir(dataDir);
                 out.hooks.add(h);
             }
         }
@@ -446,7 +470,7 @@ public final class PluginLoader {
                 continue;
             }
             StringBuilder problem = new StringBuilder();
-            ManagedMcp managed = buildManagedMcp(plugin, id, e.getValue(), dir, schema, config, problem);
+            ManagedMcp managed = buildManagedMcp(plugin, id, e.getValue(), dir, schema, config, problem, dataDir);
             if (managed == null) {
                 out.loadIssues.add(plugin + " 的 MCP 服务 " + id + " 已跳过：" + (problem.length() == 0
                         ? "stdio 要有 command，远程传输要有 url；args 须是字符串数组，env / headers 须是字符串对" : problem));
@@ -459,7 +483,8 @@ public final class PluginLoader {
             }
             managed.permissionSpec = declared.spec;
             Approval approval = review(out, plugin, Approval.KIND_MCP, "MCP 服务 " + id,
-                    detailOf(managed), managed.spec, allowed);
+                    detailOf(managed) + (McpServer.STDIO.equals(managed.server.transport) ? dataNote(dataDir, plugin) : ""),
+                    managed.spec, allowed);
             if (approval.approved) out.mcpServers.add(managed);
         }
         // tools/*.json 与技能目录里的 tools/*.json：声明式脚本工具（W7）。单条声明不合规矩只跳过它自己
@@ -507,10 +532,17 @@ public final class PluginLoader {
                 continue;
             }
             d.permissionSpec = declared.spec;
+            d.pluginData = dataDir;
             Approval approval = review(out, plugin, Approval.KIND_TOOL, "脚本工具 " + d.toolName,
-                    scriptToolDetail(d, spec.referencedScripts.size()), spec, allowed);
+                    scriptToolDetail(d, spec.referencedScripts.size()) + dataNote(dataDir, plugin), spec, allowed);
             if (approval.approved) out.tools.add(d);
         }
+    }
+
+    /** WP16 第 5 条：批准材料里的一句——这条可执行能力拿得到插件的数据目录（批准的人看得见它有可写的持久存储）；没声明 = 空串 */
+    private static String dataNote(Path dataDir, String plugin) {
+        return dataDir == null ? "" : "；可写的数据目录经 MINION_PLUGIN_DATA 交给它（.minion/plugins/data/" + plugin
+                + "，升级 / 回退 / 卸载都保留）";
     }
 
     /** 一个插件解析后的权限声明与它的信任记录（都没声明 = 两个 null） */
@@ -613,9 +645,12 @@ public final class PluginLoader {
      * <p>WP16：env / headers 的值可以写 {@code ${userConfig.键}}。留在声明里（进指纹）的是这个写法本身，值放进连接时叠上去的
      * 那一份（{@link ManagedMcp#overlay}）。写进 command / args / url 的、和别的文字拼在一起的、指向没声明的配置项的——
      * 不认这一条，原因写进 problem
+     *
+     * <p>WP16 第 5 条：插件声明了 pluginData 时，stdio 服务（有本地子进程）的叠层里另有 {@link PluginDataStore#ENV} = 数据目录——
+     * 同样不进声明、不进指纹；远程服务没有本地进程，不给
      */
     private ManagedMcp buildManagedMcp(String plugin, String id, JsonObject spec, Path dir,
-            PluginUserConfig schema, PluginConfigStore.Resolved config, StringBuilder problem) {
+            PluginUserConfig schema, PluginConfigStore.Resolved config, StringBuilder problem, Path dataDir) {
         try {
             if (spec == null) return null;
             McpServer server = new McpServer();
@@ -649,6 +684,8 @@ public final class PluginLoader {
                         server.env.put(e.getKey(), bound);
                     }
                 }
+                // WP16 第 5 条：数据目录只放进连接时叠上去的那一份（值不进声明，换目录不用重新批准）
+                if (dataDir != null) envValues.put(PluginDataStore.ENV, dataDir.toString());
                 // 命令和每个参数各算一个词（2026-12-09 审计 P0-3）：以前拼成一串再按空白切，带空格的脚本路径不进指纹
                 trustSpec = TrustedExecutable.of(TrustedExecutable.TYPE_PLUGIN, "plugin:" + plugin + ":mcp:" + id,
                         "user", server.command, server.args, server.env, "",
@@ -677,7 +714,7 @@ public final class PluginLoader {
             server.enabled = true;
             // 复核关闭时不带信任库：连接前那次复核一并跳过
             return new ManagedMcp(plugin, id, server, trustSpec, trustReview ? trustStore : null, envBinds, headerBinds,
-                    envBinds.isEmpty() && headerBinds.isEmpty() ? null : new McpManager.LaunchOverlay(envValues, headerValues));
+                    envValues.isEmpty() && headerValues.isEmpty() ? null : new McpManager.LaunchOverlay(envValues, headerValues));
         } catch (RuntimeException malformed) {
             return null;
         }

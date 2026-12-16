@@ -274,6 +274,7 @@ final class PluginCenter {
             return approve ? approvePlugin(parts[2], installer) : revokePlugin(parts[2], installer);
         }
         if ("config".equals(action)) return pluginConfigCommand(parts, installer);
+        if ("data".equals(action)) return pluginDataCommand(parts, installer);
         if ("health".equals(action)) {
             if (parts.length > 2) return control.health(parts[2]);
             StringBuilder report = new StringBuilder("插件健康检查：");
@@ -325,9 +326,10 @@ final class PluginCenter {
                 return marketplace.update(parts[3]) + "（已安装的插件要跟到新版本用 /plugin install <名>）";
             return "用法: /plugin market add <名> <directory|git> <路径或内网URL>｜/plugin market update <名>｜/plugin market remove <名>";
         }
-        return "用法: /plugin [list|health [名]|install <名|包.zip>|uninstall|enable|disable|rollback|approve|revoke|config|market ...]；"
+        return "用法: /plugin [list|health [名]|install <名|包.zip>|uninstall|enable|disable|rollback|approve|revoke|config|data|market ...]；"
                 + "install 的参数是一个 .zip 文件时按离线包导入（离线市场没有登记也能装）；"
-                + "config 管插件的用户配置（/plugin config <名> 查看它声明了哪些项、现在缺什么）；另见 /reload-plugins";
+                + "config 管插件的用户配置（/plugin config <名> 查看它声明了哪些项、现在缺什么）；"
+                + "data 管插件的数据目录（/plugin data 看有哪些、show <名>、purge <名> 清掉）；另见 /reload-plugins";
     }
 
     /**
@@ -378,6 +380,30 @@ final class PluginCenter {
             }
             if ("purge".equals(action)) return store.purge(plugin, schema) + reloadAfterChange(null);
             return configListing(plugin, schema, store);
+        } catch (Exception failed) {
+            return failed.getMessage() == null ? failed.toString() : failed.getMessage();
+        }
+    }
+
+    /**
+     * /plugin data（能力补齐 WP16 第 5 条）：有哪些插件的数据目录、用了多少、能不能用；show 看一个的；purge 删掉一个的
+     * （卸载了的插件留下的也能删）。删完当场重载——还启用着的插件这时拿到一个全新的目录
+     */
+    String pluginDataCommand(String[] parts, com.minion.core.plugins.PluginInstaller installer) {
+        com.minion.core.plugins.PluginDataStore store = installer.dataStore();
+        if (store == null) return "这里没有接入插件数据目录，管不了";
+        String sub = parts.length > 2 ? parts[2] : "";
+        String usage = "用法: /plugin data（有哪些数据目录）｜/plugin data show <插件名>｜/plugin data purge <插件名>（删掉它的数据目录）";
+        java.util.Set<String> installed = new java.util.HashSet<String>();
+        for (com.minion.core.plugins.PluginInstaller.Installed i : installer.installed()) installed.add(i.name);
+        try {
+            if (sub.isEmpty()) return store.listing(installed);
+            if ("show".equals(sub) && parts.length == 4) return store.detail(parts[3], installed.contains(parts[3]));
+            if ("purge".equals(sub) && parts.length == 4) {
+                String plugin = parts[3];
+                return (store.purge(plugin) ? store.purgedMessage(plugin) : com.minion.core.plugins.PluginDataStore.nothingToPurge(plugin)) + reloadAfterChange(null);
+            }
+            return usage;
         } catch (Exception failed) {
             return failed.getMessage() == null ? failed.toString() : failed.getMessage();
         }

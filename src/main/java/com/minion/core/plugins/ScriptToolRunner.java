@@ -48,6 +48,9 @@ import java.util.function.Supplier;
  *
  * <p>插件的用户配置（WP16）：声明里写了 {@code userConfig} 的工具，每次运行时才从装载好的配置里取出那几项的值放进环境
  * （{@link ScriptToolDeclaration#configEnv()}）。别的配置项、没声明的密钥都到不了脚本。
+ *
+ * <p>持久数据（WP16 第 5 条）：所属插件在 manifest 里写了 {@code "pluginData": true} 时，另给 {@code MINION_PLUGIN_DATA}
+ * （它跨版本的数据目录，与只读的包目录分开）——状态写在那里，不写进 {@code MINION_PLUGIN_DIR}。
  */
 public final class ScriptToolRunner {
     /** stderr 进内存的上限（stdout 走 TruncatedOutput，超限落盘） */
@@ -175,6 +178,8 @@ public final class ScriptToolRunner {
         prepareEnvironment(pb, d);   // WP15：先定好子进程的环境，再补 Python 自己的那几项（Conda 的 DLL 目录要接在定好的 PATH 前面）
         // WP16：声明读取的插件用户配置到这里才变成值——只加进子进程的环境，不进命令行、日志和信任材料
         pb.environment().putAll(d.configEnv());
+        // WP16 第 5 条：插件声明了数据目录时，路径经 MINION_PLUGIN_DATA 交给脚本（和 MINION_PLUGIN_DIR 一样只在子进程的环境里）
+        if (d.pluginData != null) pb.environment().put(PluginDataStore.ENV, d.pluginData.toString());
         if (pythonExe != null) PythonRuntime.prepareEnvironment(pb, pythonExe);
         // 评测子进程里：配置覆盖项（可能有明文 model.key）不交给脚本工具起的进程（2026-12-10 复核）
         com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
