@@ -19,7 +19,8 @@ import java.util.Map;
  * §7.2 插件 manifest（.minion-plugin/plugin.json；缺失时按目录约定推断）。
  * 结构：commands/ agents/ skills/ hooks/hooks.json output-styles/ 目录 +
  * manifest 可声明 mcpServers、lspServers、userConfig、dependencies。
- * 只使用本地/内网依赖；hooks/MCP/LSP/statusLine 命令按 §10.9 做内容与变更信任复核。
+ * 只使用本地/内网依赖；hooks/MCP/脚本工具的命令按 §10.9 做内容与变更信任复核；lspServers / statusLine 没有执行接线——
+ * 声明了它们的包按不支持拒绝（{@link PluginApiContract}，能力补齐 WP17）。
  *
  * <p>userConfig（能力补齐 WP16）：原始 JSON 放在 {@link #userConfig}，解析与口径见 {@link PluginUserConfig}；
  * 值不在这里——存在 {@link PluginConfigStore}，由脚本工具 / MCP 的声明各取所需。
@@ -51,12 +52,15 @@ public final class PluginManifest {
     public final JsonElement pluginData;
     /** pluginData 是不是写了 true */
     public final boolean persistentData;
+    /** plugin.json 解析出来的原始对象（能力补齐 WP17：插件 API 契约要看它认识哪些字段、minionVersion / apiVersion 写了什么）；
+     *  没有 plugin.json = null */
+    final JsonObject raw;
 
     private PluginManifest(String name, String version, String description,
             Map<String, String> dependencies, Map<String, JsonObject> mcpServers,
             Map<String, String> lspServers, List<String> hookCommands,
             Map<String, String> integrity, String statusLine, Path dir, JsonElement permissions, JsonElement userConfig,
-            JsonElement pluginData) {
+            JsonElement pluginData, JsonObject raw) {
         this.name = name;
         this.version = version;
         this.description = description;
@@ -72,6 +76,7 @@ public final class PluginManifest {
         this.pluginData = pluginData;
         this.persistentData = pluginData != null && pluginData.isJsonPrimitive() && pluginData.getAsJsonPrimitive().isBoolean()
                 && pluginData.getAsBoolean();
+        this.raw = raw;
     }
 
     public static PluginManifest load(Path pluginDir) throws Exception {
@@ -115,7 +120,7 @@ public final class PluginManifest {
                 Collections.unmodifiableList(readHookCommands(pluginDir)),
                 Collections.unmodifiableMap(integrity), statusLine, pluginDir,
                 root == null ? null : root.get("permissions"), root == null ? null : root.get("userConfig"),
-                root == null ? null : root.get("pluginData"));
+                root == null ? null : root.get("pluginData"), root);
     }
 
     /** hooks/hooks.json（CC 结构）中的 command 值列表——§10.9 信任复核清单 */
@@ -156,7 +161,7 @@ public final class PluginManifest {
         return new PluginManifest(dir.getFileName() == null ? "plugin" : dir.getFileName().toString(),
                 "?", "(manifest 无效)", Collections.<String, String>emptyMap(),
                 Collections.<String, JsonObject>emptyMap(), Collections.<String, String>emptyMap(),
-                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), null, dir, null, null, null);
+                Collections.<String>emptyList(), Collections.<String, String>emptyMap(), null, dir, null, null, null, null);
     }
 
     /** 用户配置声明（能力补齐 WP16）：没声明返回 null；声明不合规矩抛 IOException（消息说哪里不对） */

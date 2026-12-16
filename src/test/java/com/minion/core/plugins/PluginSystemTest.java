@@ -39,8 +39,7 @@ public class PluginSystemTest {
         Path pluginDir = dir("market-" + marketName, plugin);
         write(pluginDir.resolve(".minion-plugin/plugin.json"),
                 "{\"name\":\"" + plugin + "\",\"version\":\"" + version + "\",\"description\":\"测试插件\""
-                + (extraDeps.length > 0 ? ",\"dependencies\":{\"" + extraDeps[0] + "\":\"*\"}" : "")
-                + (hookCommand != null ? ",\"statusLine\":\"" + hookCommand + "\"" : "") + "}");
+                + (extraDeps.length > 0 ? ",\"dependencies\":{\"" + extraDeps[0] + "\":\"*\"}" : "") + "}");
         write(pluginDir.resolve("skills/inner/SKILL.md"),
                 "---\nname: inner\ndescription: " + plugin + " 内置技能\n---\n内置技能正文");
         write(pluginDir.resolve("commands/deploy.md"), "执行部署：按项目 README 步骤");
@@ -151,16 +150,24 @@ public class PluginSystemTest {
     }
 
     /**
-     * 没有执行接线的声明（statusLine / lsp）继续明确标为不支持、不会执行。
-     * hook 现在有执行接线了（2026-12-07 W6）：没批准就不进 hooks、逐条记入 pendingTrust——信任状态不会让它自己执行。
+     * 没有执行接线的声明（statusLine / lsp）从能力补齐 WP17 起按不支持明确拒绝：装不上（错误码 plugin.unsupported）。
+     * 以前是装上是健康的、装载了、只在清单里列一句「不支持」。
+     * hook 有执行接线（2026-12-07 W6）：没批准就不进 hooks、逐条记入 pendingTrust——信任状态不会让它自己执行。
      */
-    @Test public void unsupportedDeclarationsVisibleAndNeverExecuted() throws Exception {
+    @Test public void unsupportedDeclarationsAreRefusedAndUnapprovedHooksNeverExecute() throws Exception {
         Path jarDir = dir("jar5");
         marketWithPlugin("m5", "demo", "1.0.0", "cmd /c echo status");
+        Path withStatusLine = dir("market-m5", "statusdemo");
+        write(withStatusLine.resolve(".minion-plugin/plugin.json"),
+                "{\"name\":\"statusdemo\",\"version\":\"1.0.0\",\"description\":\"d\",\"statusLine\":\"echo hi\"}");
         PluginInstaller installer = new PluginInstaller(jarDir,
                 marketplace(jarDir, tmp.getRoot().toPath().resolve("market-m5").toString()));
-        installer.install("demo");
 
+        String refused = installer.install("statusdemo");
+        assertFalse(refused, refused.startsWith("已安装"));
+        assertTrue(refused, refused.contains("[plugin.unsupported]") && refused.contains("statusLine") && refused.contains("已保留原版本"));
+
+        assertTrue(installer.install("demo").startsWith("已安装 demo@1.0.0"));
         PluginLoader loader = new PluginLoader(installer, ProjectTrustStore.load(jarDir));
         PluginLoader.Runtime runtime = loader.loadEnabled();
         assertEquals(1, runtime.skills.size());
@@ -168,9 +175,7 @@ public class PluginSystemTest {
         assertEquals("没批准的 hook 逐条记入 pendingTrust", 1, runtime.pendingTrust.size());
         assertTrue(runtime.pendingTrust.get(0), runtime.pendingTrust.get(0).contains("cmd /c echo status"));
         assertTrue(runtime.pendingTrust.get(0), runtime.pendingTrust.get(0).contains("/plugin approve demo"));
-        assertEquals("只剩 statusLine 没有执行接线", 1, runtime.unsupportedCapabilities.size());
-        assertTrue(runtime.unsupportedCapabilities.get(0).contains("statusLine"));
-        assertTrue(runtime.unsupportedCapabilities.get(0).contains("不会执行"));
+        assertEquals("只有 demo 装上了", 1, installer.installed().size());
     }
 
     /**

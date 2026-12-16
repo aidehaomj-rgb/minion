@@ -263,6 +263,8 @@ public final class PluginInstaller {
                         notes.addAll(data.notes);
                     }
                 }
+                // WP17：没声明 apiVersion 的旧包里有不认识的字段——只提醒（声明了 apiVersion 的在包校验里就是错误）
+                notes.addAll(PluginApiContract.notes(manifest));
             }
         } catch (Exception e) {
             issues.add("manifest 或缓存不可读: " + e.getMessage());
@@ -760,7 +762,13 @@ public final class PluginInstaller {
             root.add("enabledPlugins", arr);
             writeAtomically(enabledFile(), root.toString().getBytes(StandardCharsets.UTF_8));
             // 只报落盘结果；重载与「下一轮生效」的说明由 PluginControl 接上重载后补（2026-12-07 W8）
-            return (enabled ? "已启用 " : "已停用 ") + pluginName;
+            String done = (enabled ? "已启用 " : "已停用 ") + pluginName;
+            // WP17：启用一个装着的、但不健康的包（宿主版本 / API 不匹配……）——当场说清它为什么还是不会装载
+            if (enabled && named(installed(), pluginName) != null) {
+                Health health = health(pluginName);
+                if (!health.healthy()) return done + "；" + health.text();
+            }
+            return done;
         } catch (Exception e) {
             return "写入启用状态失败: " + e.getMessage();
         }

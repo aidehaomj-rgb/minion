@@ -142,6 +142,8 @@ final class PluginPackageVerifier {
                 && manifest.pluginData.getAsJsonPrimitive().isBoolean()))
             issues.add("pluginData 须是布尔值（true = 这个插件要使用与版本缓存分开的持久数据目录；不用就不写），现在是: "
                     + manifest.pluginData);
+        // 能力补齐 WP17：插件 API 契约——minionVersion / apiVersion / 不认识的字段 / 没有执行接线的扩展点（错误码在每句最前面）
+        issues.addAll(PluginApiContract.problems(manifest, com.minion.core.BuildInfo.VERSION));
         return issues;
     }
 

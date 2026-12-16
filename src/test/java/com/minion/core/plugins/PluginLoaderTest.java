@@ -317,8 +317,8 @@ public class PluginLoaderTest {
         }
     }
 
-    /** 文件名当不了命令的（带空白 / 冒号）跳过并说明；lsp / statusLine 仍列为不支持；CRLF 文件的正文不带 \r */
-    @Test public void unusableCommandFilesAreSkippedAndUnsupportedDeclarationsListed() throws Exception {
+    /** 文件名当不了命令的（带空白 / 冒号）跳过并说明；CRLF 文件的正文不带 \r。（lsp / statusLine 的声明从能力补齐 WP17 起按不支持拒绝，见下一个用例） */
+    @Test public void unusableCommandFilesAreSkipped() throws Exception {
         // 规则本身（冒号 / 斜杠在 Windows 上造不出这样的文件名，所以规则直接测）
         assertFalse(PluginLoader.validCommandName(null));
         assertFalse(PluginLoader.validCommandName(""));
@@ -331,12 +331,7 @@ public class PluginLoaderTest {
         assertTrue(PluginLoader.validCommandName("code-review.v2_测试"));
 
         Path jar = tmp.newFolder("jar").toPath();
-        Path plugin = plugin(m -> {
-            m.addProperty("statusLine", "echo hi");
-            JsonObject lsp = new JsonObject();
-            lsp.addProperty("java", "jdtls");
-            m.add("lspServers", lsp);
-        });
+        Path plugin = plugin(m -> { });
         write(plugin.resolve("commands/bad name.md"), "x");
         boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
         if (!windows) write(plugin.resolve("commands/a:b.md"), "y");   // Windows 的文件名里没有冒号
@@ -355,10 +350,33 @@ public class PluginLoaderTest {
         assertEquals(runtime.loadIssues.toString(), windows ? 1 : 2, runtime.loadIssues.size());
         assertTrue(runtime.loadIssues.toString(), String.join(" | ", runtime.loadIssues).contains("bad name.md 已跳过"));
         if (!windows) assertTrue(runtime.loadIssues.toString(), String.join(" | ", runtime.loadIssues).contains("a:b.md 已跳过"));
+    }
 
-        assertEquals(runtime.unsupportedCapabilities.toString(), 2, runtime.unsupportedCapabilities.size());
-        assertTrue(runtime.unsupportedCapabilities.get(0), runtime.unsupportedCapabilities.get(0).contains("lsp:java"));
-        assertTrue(runtime.unsupportedCapabilities.get(1), runtime.unsupportedCapabilities.get(1).contains("statusLine"));
+    /**
+     * 能力补齐 WP17：声明了 lspServers / statusLine（这个 minion 没有执行接线的扩展点）的包按不支持明确拒绝——
+     * 装不上、直接装载目录也不装载。以前是装上是健康的、装载了、只在清单里列一句「不支持」。
+     */
+    @Test public void lspAndStatusLineDeclarationsAreRejectedAsUnsupported() throws Exception {
+        Path jar = tmp.newFolder("jar-unsupported").toPath();
+        Path plugin = plugin(m -> {
+            m.addProperty("statusLine", "echo hi");
+            JsonObject lsp = new JsonObject();
+            lsp.addProperty("java", "jdtls");
+            m.add("lspServers", lsp);
+        });
+        PluginInstaller installer = new PluginInstaller(jar, new PluginMarketplace(jar));
+        PluginLoader.Runtime direct = new PluginLoader.Runtime();
+        assertFalse("直接装载目录：不装载", new PluginLoader(installer, ProjectTrustStore.load(jar)).loadDir(plugin, direct));
+        assertTrue("技能、命令都不给", direct.skills.isEmpty() && direct.commands.isEmpty());
+        String issues = String.join(" | ", direct.loadIssues);
+        assertTrue(issues, issues.contains("[plugin.unsupported] 插件 demo 声明了 lspServers（java）"));
+        assertTrue(issues, issues.contains("[plugin.unsupported] 插件 demo 声明了 statusLine"));
+
+        new PluginMarketplace(jar).add("local", "directory", plugin.getParent().toString());
+        String refused = installer.install("demo");
+        assertFalse(refused, refused.startsWith("已安装"));
+        assertTrue(refused, refused.contains("[plugin.unsupported]") && refused.contains("已保留原版本"));
+        assertTrue("没有装上", installer.installed().isEmpty());
     }
 
     private static String tool(String name, String entry) {
