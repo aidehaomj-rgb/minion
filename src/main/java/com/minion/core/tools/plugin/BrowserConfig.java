@@ -56,6 +56,14 @@ public class BrowserConfig {
      * false = 面板只显示状态、页签和操作按钮，不收帧（省 CPU）。只影响面板，不影响浏览器工具。
      */
     public boolean screencast = true;
+    /**
+     * 批量作业（内网浏览器方案 BR17，2026-12-16）的上限与等待。batchMaxRows：一批最多多少行数据（默认 500；超过就整份不收，让用户拆开）。
+     * batchRowTimeoutMs：一行最多跑多久，到点打断、这一行按「超时」记（默认 600000 = 10 分钟；0 = 不限）。
+     * batchRetries：一行失败之后自动再试几次（默认 0——失败的行可能已经提交过一半，重做就是把提交再做一遍；要打开请先确认流程可重入）。
+     */
+    public int batchMaxRows = 500;
+    public long batchRowTimeoutMs = 600000;
+    public int batchRetries = 0;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -75,6 +83,9 @@ public class BrowserConfig {
         c.siteLockTimeoutMs = siteLockTimeoutMs;
         c.downloadDir = downloadDir;
         c.screencast = screencast;
+        c.batchMaxRows = batchMaxRows;
+        c.batchRowTimeoutMs = batchRowTimeoutMs;
+        c.batchRetries = batchRetries;
         return c;
     }
 
@@ -96,5 +107,8 @@ public class BrowserConfig {
         this.siteLockTimeoutMs = other.siteLockTimeoutMs;
         this.downloadDir = other.downloadDir;
         this.screencast = other.screencast;
+        this.batchMaxRows = other.batchMaxRows;
+        this.batchRowTimeoutMs = other.batchRowTimeoutMs;
+        this.batchRetries = other.batchRetries;
     }
 }

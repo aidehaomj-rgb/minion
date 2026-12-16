@@ -296,6 +296,9 @@ final class ToolExecutor {
                 agentLoop.boundBrowserTool.bindBackgroundLedger(agentLoop.backgroundWorkLedger());
                 agentLoop.browserDownloadCanceller=agentLoop.boundBrowserTool::requestDownloadCancel;
             }
+            if(tool instanceof com.minion.core.tools.browser.BrowserBatchTool)
+                // 内网浏览器方案 BR17：批量作业登记进运行任务账本（右侧「运行」面板看进度、一键停止）。绑的是同一个入口，每次绑都一样
+                ((com.minion.core.tools.browser.BrowserBatchTool)tool).bindBackgroundLedger(agentLoop.backgroundWorkLedger());
             if (tool == null) {
                 ToolResult result = ToolResult.error("工具不存在或已停用: " + call.name);
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);

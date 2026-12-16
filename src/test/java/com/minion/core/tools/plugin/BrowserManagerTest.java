@@ -202,7 +202,7 @@ public class BrowserManagerTest {
         BrowserConfig toolsForTwoSessions = c.copy();
         List<Tool> first = plugin.createTools(new ToolContext(new Workspace("."), null, null, null));
         List<Tool> second = plugin.createTools(new ToolContext(new Workspace("."), null, null, null));
-        assertEquals(5, first.size());
+        assertEquals("5 个浏览器工具 + 批量作业的入口 BrowserBatch（内网浏览器方案 BR17）", 6, first.size());
         assertNotSame("两个会话的浏览器工具各是各的实例，页签绑定互不影响", first.get(0), second.get(0));
     }
 

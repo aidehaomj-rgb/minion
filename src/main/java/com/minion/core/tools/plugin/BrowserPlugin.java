@@ -117,6 +117,13 @@ public class BrowserPlugin implements ToolPlugin {
         // 可复用流程（内网浏览器方案 BR16）：流程里的每一步调的就是本会话这几个工具（同一个页签句柄、同一个确认门），不另造一份
         action.bindFlowTools(browser, screenshot, debug);
         list.add(action);
+        // 批量作业（内网浏览器方案 BR17）：入口工具；上限取 browser.batchMaxRows / batchRowTimeoutMs / batchRetries。
+        // 流程里的步骤用的就是本会话上面那一个 BrowserAction（同一个页签句柄、同一个确认门）
+        com.minion.core.tools.browser.BrowserBatchTool.Limits limits = new com.minion.core.tools.browser.BrowserBatchTool.Limits();
+        limits.maxRows = config.batchMaxRows;
+        limits.rowTimeoutMs = config.batchRowTimeoutMs;
+        limits.retries = config.batchRetries;
+        list.add(new com.minion.core.tools.browser.BrowserBatchTool(manager, action, ctx == null ? null : ctx.workspace, gate, limits));
         return list;
     }
 

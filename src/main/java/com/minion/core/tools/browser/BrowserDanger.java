@@ -53,13 +53,23 @@ final class BrowserDanger {
     static void guard(String url, Hit hit, JsonObject args, ConfirmGate gate, String source) throws IOException {
         String what = "在 " + (url.isEmpty() ? "当前页面" : url) + " 点击「" + hit.text + "」（命中 " + source + " 的"
                 + (hit.selector ? "选择器「" : "字样「") + hit.pattern + "」）";
+        String batch = BrowserBatchScope.current();   // 批量作业的一行（内网浏览器方案 BR17）：话说清是批量，判定不变
         if (args == null || !args.has("userConfirmed") || !args.get("userConfirmed").getAsBoolean())
-            throw new IOException("危险动作未执行：" + what + "。先向用户说明并取得同意，再带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）");
+            throw new IOException("危险动作未执行：" + what + "。" + (batch == null
+                    ? "先向用户说明并取得同意，再带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）" : BATCH_STEP_HINT));
         if (gate == null)
             throw new IOException("危险动作未执行：" + what + "。这个会话没有用户确认通道");
         if (!gate.check(card(what), new JsonObject()))
-            throw new IOException("危险动作被拒绝：" + what + "。用户没有确认，或者当前运行环境没有确认通道（后台子 Agent 的危险点击一律不执行）");
+            throw new IOException("危险动作被拒绝：" + what + "。" + (batch == null
+                    ? "用户没有确认，或者当前运行环境没有确认通道（后台子 Agent 的危险点击一律不执行）" : BATCH_REFUSED));
     }
+
+    /** 批量作业里、流程这一步没写 userConfirmed 时的话 */
+    static final String BATCH_STEP_HINT = "批量作业不逐行停下来问：流程里这个点击要先经用户同意写上 userConfirmed=true（flow_save 时用户在确认卡上看过），"
+            + "会话还要处在「自动批准 / 完全授权」，才会执行；否则所在的行按失败记";
+    /** 批量作业里、确认门没放行时的话 */
+    static final String BATCH_REFUSED = "批量作业不逐行弹确认卡：危险点击默认不放行（这一行按失败记）。"
+            + "确有需要：把会话切到「自动批准 / 完全授权」再跑，或者把这一行拿出来单独处理";
 
     /** 这一次命中的字样是哪一份清单上的：字样（不是选择器）在当前站点的 denyClickText 里就算站点档案的，其余算 browser.dangerousPatterns 的 */
     static String sourceOf(Hit hit, BrowserSite site) {

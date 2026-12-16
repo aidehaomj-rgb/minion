@@ -1736,7 +1736,7 @@ public class SessionManagerTest {
         // schemas 同步反映（这就是「描述词是否注入」的判定处）
         int withBrowserAndOracle = reg.schemas().size();
         plugins.setEnabled("browser", false);
-        assertEquals(withBrowserAndOracle - 5, reg.schemas().size());
+        assertEquals("浏览器插件的 6 个工具（5 个 + 批量作业的入口 BrowserBatch，内网浏览器方案 BR17）一起收起", withBrowserAndOracle - 6, reg.schemas().size());
         assertNull(reg.get("Browser"));
         assertNotNull(reg.get("DbOracle"));
         assertSame("SessionManager 应暴露同一个 plugins 实例", plugins, m.plugins());

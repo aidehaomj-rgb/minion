@@ -79,6 +79,8 @@ final class BrowserFixtureServer {
                 return;
             }
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                // 先把请求体读完再回 405（BR17 回归里抓到的偶发）：请求体还没到就关连接，Windows 上会把连接重置，客户端还没读到 405 就报「连接被中止」
+                readBounded(exchange.getRequestBody(), MAX_REPORT);
                 send(exchange, 405, "text/plain; charset=utf-8", new byte[0]);
                 return;
             }

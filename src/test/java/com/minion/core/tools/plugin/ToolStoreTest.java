@@ -134,6 +134,51 @@ public class ToolStoreTest {
         assertTrue("旧版本的 tools.json（没有这个键）：按出厂值开", ToolStore.load(d).browserConfig().screencast);
     }
 
+    /**
+     * 批量作业的上限（内网浏览器方案 BR17）：出厂 500 行 / 一行 10 分钟 / 不重试（方案的默认值）；写了原样往返、复制带着走；
+     * 旧版本的 tools.json 里没有这三个键按出厂值；行数写成 0 或负数、重试写成负数按出厂值，单行时限写成负数按「不限」
+     */
+    @Test
+    public void batchLimitsHaveThePlansDefaultsAndRoundTrip() throws Exception {
+        Path d = dir();
+        ToolStore s = ToolStore.load(d);
+        assertEquals(500, s.browserConfig().batchMaxRows);
+        assertEquals(600000L, s.browserConfig().batchRowTimeoutMs);
+        assertEquals(0, s.browserConfig().batchRetries);
+        String json = new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8);
+        assertTrue(json, json.contains("\"batchMaxRows\": 500") && json.contains("\"batchRowTimeoutMs\": 600000") && json.contains("\"batchRetries\": 0"));
+        s.browserConfig().batchMaxRows = 50;
+        s.browserConfig().batchRowTimeoutMs = 0;
+        s.browserConfig().batchRetries = 1;
+        s.save();
+        BrowserConfig loaded = ToolStore.load(d).browserConfig();
+        assertEquals(50, loaded.batchMaxRows);
+        assertEquals("0 = 不限，原样留着", 0L, loaded.batchRowTimeoutMs);
+        assertEquals(1, loaded.batchRetries);
+        BrowserConfig copy = loaded.copy();
+        assertEquals("复制带着走", 50, copy.batchMaxRows);
+        assertEquals("复制带着走", 0L, copy.batchRowTimeoutMs);
+        assertEquals("复制带着走", 1, copy.batchRetries);
+        BrowserConfig onto = new BrowserConfig();
+        onto.copyFrom(loaded);
+        assertEquals("copyFrom 带着走", 50, onto.batchMaxRows);
+        assertEquals("copyFrom 带着走", 0L, onto.batchRowTimeoutMs);
+        assertEquals("copyFrom 带着走", 1, onto.batchRetries);
+        String old = json.replaceAll(",?\\s*\"batch(MaxRows|RowTimeoutMs|Retries)\":\\s*-?\\d+", "");
+        assertFalse(old, old.contains("batchMaxRows") || old.contains("batchRowTimeoutMs") || old.contains("batchRetries"));
+        Files.write(d.resolve("tools.json"), old.getBytes(StandardCharsets.UTF_8));
+        BrowserConfig fromOld = ToolStore.load(d).browserConfig();
+        assertEquals("旧版本的 tools.json（没有这三个键）：按出厂值", 500, fromOld.batchMaxRows);
+        assertEquals(600000L, fromOld.batchRowTimeoutMs);
+        assertEquals(0, fromOld.batchRetries);
+        String nonsense = old.replace("\"screencast\": true", "\"screencast\": true,\n  \"batchMaxRows\": -3,\n  \"batchRowTimeoutMs\": -1,\n  \"batchRetries\": -2");
+        Files.write(d.resolve("tools.json"), nonsense.getBytes(StandardCharsets.UTF_8));
+        BrowserConfig fixed = ToolStore.load(d).browserConfig();
+        assertEquals("行数 0 / 负数没有意义：按出厂值", 500, fixed.batchMaxRows);
+        assertEquals("单行时限负数按不限", 0L, fixed.batchRowTimeoutMs);
+        assertEquals("重试负数按 0", 0, fixed.batchRetries);
+    }
+
     @Test
     public void loadCorruptFileBacksUpAndRebuilds() throws Exception {
         Path d = dir();

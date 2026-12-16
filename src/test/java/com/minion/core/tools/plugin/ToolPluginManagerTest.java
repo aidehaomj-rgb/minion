@@ -99,21 +99,22 @@ public class ToolPluginManagerTest {
             for (Tool t : p.createTools(ctx)) reg.register(p.id(), t);
         }
         reg.setGate(m);
-        // 默认全不启用：7 个插件工具一个都不该出现
+        // 默认全不启用：8 个插件工具一个都不该出现
         assertEquals(0, reg.schemas().size());
         assertEquals(0, reg.all().size());
         assertNull(reg.get("Browser"));
         assertNull(reg.get("DbMysql"));
 
         m.setEnabled("browser", true);
-        assertEquals(5, reg.schemas().size());
+        assertEquals("5 个浏览器工具 + 批量作业的入口 BrowserBatch（内网浏览器方案 BR17）", 6, reg.schemas().size());
         assertNotNull(reg.get("Browser"));
         assertNotNull(reg.get("BrowserScreenshot"));
         assertNotNull(reg.get("BrowserAction"));
+        assertNotNull(reg.get("BrowserBatch"));
         assertNull("数据库插件仍未启用", reg.get("DbMysql"));
 
         m.setEnabled("mysql", true);
-        assertEquals(6, reg.schemas().size());
+        assertEquals(7, reg.schemas().size());
         assertNotNull(reg.get("DbMysql"));
 
         m.setEnabled("browser", false);

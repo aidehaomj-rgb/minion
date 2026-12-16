@@ -130,6 +130,10 @@ public class ToolStore {
         if (b.siteLockTimeoutMs < 0) b.siteLockTimeoutMs = 0;
         // 下载目录（BR11）：旧版本的 tools.json 里没有这个键，读到 null 按「没配」（工作区下的 browser-downloads）处理
         if (b.downloadDir == null) b.downloadDir = "";
+        // 批量作业的上限（BR17）：旧版本的 tools.json 里没有这三个键（Gson 读成 0），按方案的默认值补上；负数 / 0 行没意义，按默认值
+        if (b.batchMaxRows <= 0) b.batchMaxRows = 500;
+        if (b.batchRowTimeoutMs < 0) b.batchRowTimeoutMs = 0;
+        if (b.batchRetries < 0) b.batchRetries = 0;
         if (root.computerUse == null) root.computerUse = new com.minion.core.tools.computeruse.ComputerUseConfig();
         for (String id : new String[]{"mysql", "postgresql", "oracle"}) {
             DbConfig db = dbConfig(id);

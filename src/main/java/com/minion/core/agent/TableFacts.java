@@ -9,10 +9,10 @@ import javax.xml.parsers.*;
 import org.w3c.dom.*;
 
 /** Bounded CSV/OOXML audit, no formula evaluation or macro execution. */
-final class TableFacts {
-    final List<String> headers=new ArrayList<String>();
-    final List<List<String>> rows=new ArrayList<List<String>>();
-    static TableFacts read(Path p,String sheet)throws Exception {
+public final class TableFacts {
+    public final List<String> headers=new ArrayList<String>();
+    public final List<List<String>> rows=new ArrayList<List<String>>();
+    public static TableFacts read(Path p,String sheet)throws Exception {
         TableFacts t=new TableFacts();String name=p.toString().toLowerCase(Locale.ROOT);
         if(name.endsWith(".csv")){if(Files.size(p)>10*1024*1024)throw new IOException("CSV超过10MB");parseCsv(new String(Files.readAllBytes(p),StandardCharsets.UTF_8),t);return t;}
         if(!name.endsWith(".xlsx"))throw new IOException("表格验收只支持UTF-8 CSV和XLSX");

@@ -35,11 +35,32 @@ final class BrowserFlowRunner {
     private final Workspace workspace;
     /** 这一轮的输出目录；用到时才建 */
     private Path out;
+    /** 输出目录放在哪一层下面（默认 <工作区>/browser-flows）；批量作业换成它自己的那一层（内网浏览器方案 BR17） */
+    private Path outParent;
+    /** 一步怎么执行；默认直接调工具。批量作业换成「先过执行守卫的浏览器锁」（内网浏览器方案 BR17） */
+    private StepCall stepCall;
+
+    /** 一步怎么执行（流程里的每个步骤、失败之后的截图都走这里）；参数是过完门禁的 */
+    interface StepCall {
+        ToolResult call(Tool tool, JsonObject[] args) throws Exception;
+    }
 
     BrowserFlowRunner(BrowserActionTool action, BrowserSiteStore sites, Workspace workspace) {
         this.action = action;
         this.sites = sites;
         this.workspace = workspace;
+    }
+
+    /** 换一种执行方式（批量作业：每一步先过执行守卫的浏览器锁，和别的会话排队） */
+    BrowserFlowRunner steps(StepCall call) {
+        this.stepCall = call;
+        return this;
+    }
+
+    /** 输出目录改放在这个目录下面（批量作业：每一行的输出和失败截图都落在这一批自己的文件夹里） */
+    BrowserFlowRunner outParent(Path parent) {
+        this.outParent = parent;
+        return this;
     }
 
     /** 跑一遍。flow 应当是存放处读出来的（已经规范化过）；rawInputs = 调用里带的 inputs（可以没有）。参数的问题也写进报告，不往外抛 */
@@ -109,13 +130,15 @@ final class BrowserFlowRunner {
     }
 
     /** 一次工具调用 = 先过门禁（执行器给的；没有就直接调）再执行。拦下的话这就是这一次的结果（没有副作用），参数可能被门禁改写过 */
-    private static ToolResult gated(Tool tool, JsonObject[] args) throws IOException {
+    private ToolResult gated(Tool tool, JsonObject[] args) throws IOException {
         BrowserFlowStepGate gate = BrowserFlowStepGate.current();
         if (gate != null) {
             ToolResult refused = gate.review(tool, args);
             if (refused != null) return refused;
         }
-        try { return tool.execute(args[0]); }
+        try {
+            return stepCall == null ? tool.execute(args[0]) : stepCall.call(tool, args);
+        }
         catch (RuntimeException | IOException failure) { throw failure; }   // 原样交给流程（IOException 落进失败报告）
         catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -197,7 +220,7 @@ final class BrowserFlowRunner {
         try {
             Path dir = outDir(flow);
             String file = "失败-第" + (index + 1) + "步-" + stepName(step) + ".png";
-            ToolResult shot = call("BrowserScreenshot", new JsonObject[] { args("path", "browser-flows/" + dir.getFileName() + "/" + file) });
+            ToolResult shot = call("BrowserScreenshot", new JsonObject[] { args("path", relativeToWorkspace(dir) + "/" + file) });
             if (shot.ok) report.addProperty("screenshot", dir.resolve(file).toString());
             else {
                 report.addProperty("screenshotProblem", clip(shot.output));
@@ -218,13 +241,14 @@ final class BrowserFlowRunner {
     }
 
     /**
-     * 这一轮的输出目录：<工作区>/browser-flows/<流程id>-<时间>；第一次要的时候建出来。同一秒里再跑一遍（或者别的会话正好也在跑）名字会撞：
-     * 撞了就往后加序号（-2、-3…），用「建目录」抢位，谁先建成归谁——每跑一遍一定是自己的目录，上一遍的文件不会被这一遍的「已存在、不覆盖」挡住
+     * 这一轮的输出目录：默认 <工作区>/browser-flows/<流程id>-<时间>（批量作业换成它给的那一层，见 {@link #outParent}）；第一次要的时候建出来。
+     * 同一秒里再跑一遍（或者别的会话正好也在跑）名字会撞：撞了就往后加序号（-2、-3…），用「建目录」抢位，谁先建成归谁——
+     * 每跑一遍一定是自己的目录，上一遍的文件不会被这一遍的「已存在、不覆盖」挡住
      */
     private Path outDir(BrowserFlow flow) throws IOException {
         if (out == null) {
             if (workspace == null) throw new IOException("功能未配置工作区");
-            Path parent = Paths.get(workspace.cwd().toString()).resolve("browser-flows");
+            Path parent = outParent != null ? outParent : Paths.get(workspace.cwd().toString()).resolve("browser-flows");
             Files.createDirectories(parent);
             String base = flow.id + "-" + STAMP.format(LocalDateTime.now());
             for (int attempt = 0; out == null; attempt++) {
@@ -237,6 +261,16 @@ final class BrowserFlowRunner {
             }
         }
         return out;
+    }
+
+    /** 目录相对工作区怎么写（截图工具收的是相对工作区的路径）；工作区之外的原样给绝对路径 */
+    private String relativeToWorkspace(Path dir) {
+        try {
+            Path base = Paths.get(workspace.cwd().toString()).toAbsolutePath().normalize();
+            Path target = dir.toAbsolutePath().normalize();
+            if (target.startsWith(base) && !target.equals(base)) return base.relativize(target).toString().replace('\\', '/');
+        } catch (RuntimeException notRelatable) { /* 非同一个盘符之类：给绝对路径 */ }
+        return dir.toString().replace('\\', '/');
     }
 
     private static String stepName(JsonElement step) {

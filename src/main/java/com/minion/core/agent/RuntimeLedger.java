@@ -130,6 +130,13 @@ final class RuntimeLedger {
                 // WP14：停的是这一次运行（记成已取消），不是停用计划任务——两件事分开。会话线程在回合结束时按出口记录结算
                 return "已请求停止自动化回合 "+firstLine(job.description)+"；这次运行记为「已取消」，计划任务本身保持原样（要停用它请到「自动化」里暂停）";
             }
+            // 内网浏览器方案 BR17：批量作业——要它停（手头这一行停下之后就结束；断点保留，没跑过的行可以续跑）。
+            // 必须排在 browser: 前缀那一支的前面，不然会被当成下载去取消。这里不把账本记录标成已取消：批次结束时会自己报终态
+            if(com.minion.core.tools.browser.BrowserBatchTool.JOB_KIND.equals(kind)){
+                boolean asked=com.minion.core.tools.browser.BrowserBatchTool.stop(job.externalInstanceId);
+                return asked?"已请求停止批量作业 "+firstLine(job.description)+"；手头这一行停下之后就结束，断点保留（没跑过的行可以续跑）"
+                        :"这个批次已经不在运行（可能刚结束）；它的结果用 BrowserBatch action=status 看";
+            }
             if(kind.startsWith(AgentLoop.BROWSER_JOB_KIND_PREFIX)){
                 java.util.function.Predicate<String> cancel=agentLoop.browserDownloadCanceller;
                 boolean sent=cancel!=null&&cancel.test(job.externalInstanceId);

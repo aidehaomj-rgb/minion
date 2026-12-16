@@ -295,6 +295,8 @@ public class BrowserActionTool implements Tool {
     BrowserTool flowBrowser(){return flowBrowser;}
     BrowserScreenshotTool flowScreenshot(){return flowScreenshot;}
     BrowserDebugTool flowDebug(){return flowDebug;}
+    /** 本会话的浏览器会话（插件装配的是管理器那一个，固定注入的就是那一个）；没配置 = null。批量作业每行之前看它要不要人 */
+    BrowserSession sessionOf(){return manager==null?fixed:manager.session();}
     BrowserManager managerOf(){return manager;}
     Workspace workspaceOf(){return workspace;}
     ConfirmGate gateOf(){return confirmGate;}

@@ -301,6 +301,7 @@ public class CommandDispatcher {
         if ("/browser".equals(cmd) || "/浏览器".equals(cmd)) return dispatchBrowser(h, arguments(input));
         if ("/sites".equals(cmd) || "/站点".equals(cmd)) return sitesText(arguments(input));
         if ("/flow".equals(cmd) || "/流程".equals(cmd)) return flowText(arguments(input));
+        if ("/batch".equals(cmd) || "/批量".equals(cmd)) return dispatchBatch(h, arguments(input));
         if ("/skill-eval".equals(cmd) || "/技能评测".equals(cmd)) return skillEvalText(h, parts);
         if ("/skill".equals(cmd)) return dispatchSkill(h, parts);
         if ("/tokens".equals(cmd)) return tokensText(h);
@@ -544,6 +545,7 @@ public class CommandDispatcher {
                 + "/browser <任务>  交给 browser 子 Agent 在浏览器里完成（主对话只收结论；要浏览器插件启用）\n"
                 + "/sites [list|show|remove|edit]  站点档案：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（browser 子 Agent 在内网站点上怎么走）\n"
                 + "/flow [list|show|remove|edit]  可复用流程：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（在一个站点上反复做的同一串步骤，存一次、以后 flow_run）\n"
+                + "/batch <流程> <输入表>  批量作业：按行跑同一个可复用流程（status <批次id> 看进度、stop <批次id> 停、resume <批次id> <流程> <输入表> 只跑没跑过的行；开跑前确认一次）\n"
                 + "/compact         立即压缩上下文\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
@@ -705,6 +707,55 @@ public class CommandDispatcher {
         return "[系统指令] 请用 browser 子 Agent 完成下面的浏览器任务：调用 task 工具，subagent_type=\"browser\"，description 里写清目标地址、"
                 + "要做的事、要取的数据和返回格式（它看不到本对话）。不要自己直接调用浏览器工具，也不要替它复述页面内容；"
                 + "主对话只收它的结论和证据，再据此答复用户。它报告需要登录 / 验证码 / 用户确认时，如实转告用户，由用户处理。\n\n任务：" + task.trim();
+    }
+
+    /**
+     * /batch（内网浏览器方案 BR17）：批量作业的入口——按行跑同一个可复用流程，结果写回工作区 browser-batch/ 下的一张表。
+     * 做法和 /browser 一样——展开成一条指令，走正常的发送路径（pluginPromptSender），由主 Agent 调 BrowserBatch 工具；
+     * 开跑之前的那张确认卡仍然由用户在对话里点，这里不替用户点。浏览器插件没启用时不发送；不带参数只给用法（顺带列已有的流程）。
+     */
+    private String dispatchBatch(SessionHandle h, String args) {
+        String a = args == null ? "" : args.trim();
+        if (a.isEmpty()) return batchUsage();
+        if (h == null || h.loop == null || h.loop.registry() == null || h.loop.registry().get("BrowserBatch") == null)
+            return "浏览器插件没有启用（或者这个版本里没有批量作业）：设置 → 插件与工具 → 浏览器操作 → 勾选「启用」后再用 /batch；本次未发送";
+        pluginPromptSender.accept(h, batchInstruction(a));
+        return "已交给主 Agent（批量作业 " + a.length() + " 字符）";
+    }
+
+    /** /batch 展开出来的那条指令（静态：测试核对用） */
+    static String batchInstruction(String args) {
+        return "[系统指令] 用户要用浏览器批量作业（参数：" + args + "），请用 BrowserBatch 工具办理，不要自己一行一行地调浏览器工具：\n"
+                + "- 开跑（<流程id> <输入表>，或者 start <流程id> <输入表> [sheet=工作表]）：action=start。开跑之前先向用户说清这一批要做什么——"
+                + "流程叫什么、在哪个站点、输入表有几行数据、结果表会放在工作区的 browser-batch/ 下、流程里的危险点击会怎样（默认不放行）——"
+                + "取得用户同意后带 userConfirmed=true 调用；用户点完确认卡之后，把批次 id、结果表位置告诉用户，再用 action=status 查进度、如实转告（哪几行失败、为什么）。\n"
+                + "- 续跑（resume <批次id> <流程id> <输入表>）：action=start 带 resume=<批次id>，只跑没跑过的行。失败 / 超时 / 中断的行不会自动重做（它们可能做过一部分）；"
+                + "用户要重做，就请他把那几行单独放进一份新的输入表。\n"
+                + "- 看进度（status <批次id>，action=status）、要它停（stop <批次id>，action=stop）：直接调用并把结果告诉用户。\n"
+                + "- 不要替用户把会话切到「自动批准 / 完全授权」，不要绕开确认卡，不要把一批拆成多次调用来躲开行数上限。";
+    }
+
+    /** /batch 不带参数：用法 + 已有的流程（接了流程目录的话） */
+    private String batchUsage() {
+        StringBuilder sb = new StringBuilder("用法: /batch <流程id> <输入表>（按行跑同一个可复用流程：输入表 CSV / XLSX，第一行列名、每一行一组参数；"
+                + "一行做完再做下一行，结果写回工作区 browser-batch/ 下的一张表——原来的列 + 状态 / 原因 / 失败截图 / 每个输出一列）\n"
+                + "  /batch <流程id> <输入表>（也可以写 start <流程id> <输入表> [sheet=工作表]）   开跑：开跑前在对话里确认一次；一次只跑一个批次\n"
+                + "  /batch resume <批次id> <流程id> <输入表>   续跑：只跑没跑过的行（失败 / 超时 / 中断的行不自动重做）\n"
+                + "  /batch status <批次id>                看进度（哪几行没做完、为什么）\n"
+                + "  /batch stop <批次id>                  要它停（右侧「运行」面板里也能停）\n"
+                + "流程里的危险点击默认不放行（所在的行按失败记）；没存过流程先让 browser 子 Agent 走通一遍再 flow_save。");
+        com.minion.core.tools.browser.BrowserFlowStore store = flowStore.get();
+        if (store == null) {
+            sb.append("\n（这个界面没有接流程目录：流程清单看不到）");
+        } else {
+            List<com.minion.core.tools.browser.BrowserFlow> flows = store.list();
+            sb.append(flows.isEmpty() ? "\n还没有流程（/flow 看怎么存）" : "\n已有的流程：");
+            for (com.minion.core.tools.browser.BrowserFlow flow : flows) {
+                sb.append("\n  ").append(flow.id).append("  ").append(flow.name);
+                if (!flow.inputs.isEmpty()) sb.append("  参数: ").append(flowInputText(flow));
+            }
+        }
+        return sb.toString();
     }
 
     private static final String SITES_NOT_WIRED = "站点档案没有接线：这个界面没有挂上档案目录（浏览器插件未装配时会出现）";
