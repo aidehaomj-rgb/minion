@@ -17,8 +17,8 @@ import java.util.regex.Pattern;
  * <p>这一份是纯数据 + 校验（{@link #problems}）+ 规范化（{@link #normalized}），不碰文件。字段都是公开的，由 Gson 直接读写。</p>
  */
 public final class BrowserSite {
-    /** id：小写字母、数字、下划线、连字符，开头是字母或数字 */
-    static final Pattern ID = Pattern.compile("[a-z0-9][a-z0-9_-]{0,39}");
+    /** id：小写字母、数字、下划线、连字符，开头是字母或数字（和存放处的文件名是同一个规矩） */
+    static final Pattern ID = BrowserJsonStore.ID;
     static final int MAX_NAME = 80, MAX_NOTES = 4000, MAX_ENTRIES = 50, MAX_KEY = 40, MAX_PATH = 300, MAX_SELECTOR = 200,
             MAX_DENY = 40, MAX_LOGIN_ITEM = 120, MAX_LOGIN_ENTRIES = 20, MAX_MODE = 20;
 

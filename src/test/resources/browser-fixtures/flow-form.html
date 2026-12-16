@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>流程夹具</title>
+<style>table { border-collapse: collapse; } td, th { border: 1px solid #999; padding: 2px 8px; }</style>
+</head>
+<body>
+<h1>流程夹具：按月份查请假记录</h1>
+<p>输入月份（yyyy-MM）点「查询」出一张表。内网浏览器方案 BR16（流程）和 BR17（批量作业）的用例在这里走步骤。
+点过的按钮经 /__report/flow 回传给测试（「查询:<月份>」/「删除」），用来数一步到底执行了几次。</p>
+<label>月份 <input id="month" name="month" placeholder="yyyy-MM"></label>
+<button id="query">查询</button>
+<button id="danger">删除全部</button>
+<div id="status">未查询</div>
+<table id="result" hidden><thead id="head"></thead><tbody id="body"></tbody></table>
+<script>
+(function () {
+  function report(what) { try { fetch('/__report/flow', { method: 'POST', body: what }); } catch (e) { } }
+  document.getElementById('query').addEventListener('click', function () {
+    var m = document.getElementById('month').value.trim();
+    report('查询:' + m);
+    if (!/^\d{4}-\d{2}$/.test(m)) { document.getElementById('status').textContent = '月份格式不对：' + m; return; }
+    document.getElementById('status').textContent = '已查询 ' + m;
+    var rows = [['1001', '张三', m + '-03', '1 天'], ['1002', '李四', m + '-05', '2 天']];
+    document.getElementById('head').innerHTML = '<tr><th>工号</th><th>姓名</th><th>日期</th><th>天数</th></tr>';
+    document.getElementById('body').innerHTML = rows.map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + c + '</td>'; }).join('') + '</tr>'; }).join('');
+    document.getElementById('result').hidden = false;
+  });
+  document.getElementById('danger').addEventListener('click', function () { report('删除'); document.getElementById('status').textContent = '点了删除'; });
+})();
+</script>
+</body>
+</html>

@@ -70,6 +70,17 @@ public class BrowserManager {
         if (session != null) session.setSites(store);
     }
 
+    // ==================== 可复用流程（内网浏览器方案 BR16） ====================
+
+    /** 可复用流程目录：默认整个 minion 共用的那一份（<程序目录>/.minion/browser/flows）；测试换成自己的临时目录 */
+    private com.minion.core.tools.browser.BrowserFlowStore flows = com.minion.core.tools.browser.BrowserFlowStore.shared();
+
+    /** 现在用的流程目录 */
+    public synchronized com.minion.core.tools.browser.BrowserFlowStore flows() { return flows; }
+
+    /** 换流程目录（测试用）。流程只有 BrowserAction 的 flow_* 动作在读，会话里不留副本，所以只换这一处 */
+    public synchronized void setFlows(com.minion.core.tools.browser.BrowserFlowStore store) { flows = store; }
+
     // ==================== 右侧「浏览器」面板要用的几个入口（内网浏览器方案 BR13） ====================
 
     /** 各 minion 会话绑定的页签句柄：BrowserPlugin 建工具时按会话 id 登记（每次建工具注册表都会换一个新的） */

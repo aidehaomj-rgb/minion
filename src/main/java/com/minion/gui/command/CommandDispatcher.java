@@ -96,6 +96,14 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /flow：可复用流程目录（内网浏览器方案 BR16；装配方接上浏览器插件那一份）。null = 这个界面没有挂流程目录 */
+    private volatile java.util.function.Supplier<com.minion.core.tools.browser.BrowserFlowStore> flowStore = () -> null;
+
+    public CommandDispatcher flowStore(java.util.function.Supplier<com.minion.core.tools.browser.BrowserFlowStore> supplier) {
+        this.flowStore = supplier == null ? () -> null : supplier;
+        return this;
+    }
+
     /** /queue add 的优先发送通道（§2.3 now 含中断在途）；未接线时走普通入队 */
     public interface QueuePriority {
         void apply(SessionHandle h, String text, String priority);
@@ -292,6 +300,7 @@ public class CommandDispatcher {
         if ("/skills".equals(cmd)) return skillsText(h);
         if ("/browser".equals(cmd) || "/浏览器".equals(cmd)) return dispatchBrowser(h, arguments(input));
         if ("/sites".equals(cmd) || "/站点".equals(cmd)) return sitesText(arguments(input));
+        if ("/flow".equals(cmd) || "/流程".equals(cmd)) return flowText(arguments(input));
         if ("/skill-eval".equals(cmd) || "/技能评测".equals(cmd)) return skillEvalText(h, parts);
         if ("/skill".equals(cmd)) return dispatchSkill(h, parts);
         if ("/tokens".equals(cmd)) return tokensText(h);
@@ -534,6 +543,7 @@ public class CommandDispatcher {
                 + "/skill-eval <名|all>  跑技能的金样例评测（golden.json；真实模型，结果稍后显示在这里）\n"
                 + "/browser <任务>  交给 browser 子 Agent 在浏览器里完成（主对话只收结论；要浏览器插件启用）\n"
                 + "/sites [list|show|remove|edit]  站点档案：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（browser 子 Agent 在内网站点上怎么走）\n"
+                + "/flow [list|show|remove|edit]  可复用流程：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（在一个站点上反复做的同一串步骤，存一次、以后 flow_run）\n"
                 + "/compact         立即压缩上下文\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
@@ -746,6 +756,73 @@ public class CommandDispatcher {
         if (!problems.isEmpty()) {
             sb.append("\n读不出来的档案（已跳过）:");
             for (String problem : problems) sb.append("\n  ").append(problem);
+        }
+        return sb.toString();
+    }
+
+    private static final String FLOW_NOT_WIRED = "流程没有接线：这个界面没有挂上流程目录（浏览器插件未装配时会出现）";
+
+    /**
+     * /flow [list | show &lt;id&gt; | remove &lt;id&gt; | edit &lt;id&gt;]（内网浏览器方案 BR16）：看可复用流程——在一个站点上反复要做的同一串步骤，
+     * 存在 {@code <程序目录>/.minion/browser/flows/<id>.json}，全局共用。结果只回给用户，不发给模型。
+     * 不带参数 = list。编辑直接改文件（edit 给出文件位置），保存后立即生效；新建 / 跑走 browser 子 Agent 的 BrowserAction flow_save / flow_run
+     * （存要用户在确认卡上同意）。这里不跑流程：跑要落在会话自己的页签上，得由模型在那一边调工具。
+     */
+    private String flowText(String args) {
+        String[] parts = args == null ? new String[0] : args.trim().split("\\s+");
+        String sub = parts.length == 0 || parts[0].isEmpty() ? "list" : parts[0].toLowerCase(Locale.ROOT);
+        if ("list".equals(sub) || "列表".equals(sub)) return flowList();
+        boolean show = "show".equals(sub) || "看".equals(sub), remove = "remove".equals(sub) || "删除".equals(sub), edit = "edit".equals(sub) || "编辑".equals(sub);
+        if (!show && !remove && !edit)
+            return "用法: /flow [list | show <id> | remove <id> | edit <id>]（list 列出流程；show <id> 看一份完整的；remove <id> 删一份；"
+                    + "edit <id> 给出流程文件的位置，直接改文件，保存后立即生效。新建让 browser 子 Agent 调 BrowserAction flow_save，跑用 flow_run）";
+        if (parts.length < 2 || parts[1].isEmpty()) return "用法: /flow " + sub + " <id>（先 /flow list 看有哪些）";
+        com.minion.core.tools.browser.BrowserFlowStore store = flowStore.get();
+        if (store == null) return FLOW_NOT_WIRED;
+        String id = parts[1];
+        if (edit) {
+            java.nio.file.Path file = store.fileOf(id);
+            if (file == null || !java.nio.file.Files.isRegularFile(file)) return "没有这个流程：" + id + "（/flow list 看有哪些）";
+            return "流程文件：" + file + "\n直接改这个文件，保存后立即生效（不用重启）。格式不对的文件会被跳过，/flow list 里会说原因；"
+                    + "改完先让 browser 子 Agent 跑一遍看还走不走得通。";
+        }
+        com.minion.core.tools.browser.BrowserFlow flow = store.get(id);
+        if (flow == null) return "没有这个流程：" + id + "（/flow list 看有哪些）";
+        if (show) return store.toJson(flow) + "\n文件: " + store.fileOf(flow.id);
+        try {
+            return store.remove(id) ? "已删除流程：" + id + "（" + store.fileOf(id) + "）" : "没有这个流程：" + id + "（/flow list 看有哪些）";
+        } catch (java.io.IOException failed) {
+            return "删除流程失败：" + id + "（" + failed.getMessage() + "）";
+        }
+    }
+
+    private String flowList() {
+        com.minion.core.tools.browser.BrowserFlowStore store = flowStore.get();
+        if (store == null) return FLOW_NOT_WIRED;
+        List<com.minion.core.tools.browser.BrowserFlow> flows = store.list();
+        StringBuilder sb = new StringBuilder(flows.isEmpty() ? "还没有流程" : "流程 " + flows.size() + " 个");
+        sb.append("（目录 ").append(store.dir() == null ? "（没有）" : store.dir()).append("）");
+        if (flows.isEmpty()) sb.append("：在一个站点上走通一遍之后，让 browser 子 Agent 调 BrowserAction flow_save 存下来");
+        for (com.minion.core.tools.browser.BrowserFlow flow : flows) {
+            sb.append("\n  ").append(flow.id).append("  ").append(flow.name);
+            if (!flow.site.isEmpty()) sb.append("  [站点 ").append(flow.site).append(']');
+            sb.append("  ").append(flow.steps.size()).append(" 步");
+            if (!flow.inputs.isEmpty()) sb.append("  参数: ").append(flowInputText(flow));
+        }
+        List<String> problems = store.problems();
+        if (!problems.isEmpty()) {
+            sb.append("\n读不出来的流程（已跳过）:");
+            for (String problem : problems) sb.append("\n  ").append(problem);
+        }
+        return sb.toString();
+    }
+
+    /** 流程的参数：「month（必填）、note」 */
+    private static String flowInputText(com.minion.core.tools.browser.BrowserFlow flow) {
+        StringBuilder sb = new StringBuilder();
+        for (com.minion.core.tools.browser.BrowserFlow.Input in : flow.inputs) {
+            if (sb.length() > 0) sb.append("、");
+            sb.append(in.name).append(in.required ? "（必填）" : "");
         }
         return sb.toString();
     }

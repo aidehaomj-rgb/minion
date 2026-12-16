@@ -330,25 +330,17 @@ final class ToolExecutor {
                 }
             }
             // §4.7 PreToolUse：先于权限门禁——deny 阻断；updatedInput 替换 args 后由下方
-            // confirmGate 重过完整确认管线；ask 在门禁后显式询问（只收紧不放宽）
-            ToolExecutionGuard.PreToolUseOutcome ccPre = agentLoop.executionGuard.runCcPreToolUse(tool, args);
-            if (ccPre.blocked) {
-                ToolResult result = ToolResult.errorWithoutSideEffects(
-                        "Hook 阻断（PreToolUse）: " + ccPre.reason);
-                DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                return result;
+            // confirmGate 重过完整确认管线；ask 在门禁后显式询问（只收紧不放宽）。
+            // 这一段和下面的确认门抽成了方法：流程里的每一步（gateNestedToolCall）走的是同一段代码，内网浏览器方案 BR16
+            final JsonObject[] admitted = { args };
+            final ToolExecutionGuard.PreToolUseOutcome[] pre = new ToolExecutionGuard.PreToolUseOutcome[1];
+            ToolResult preRefused = preToolUseGate(tool, admitted, pre);
+            if (preRefused != null) {
+                DiagnosticLog.tool(call.name, elapsedMs(started), false, preRefused.output);
+                return preRefused;
             }
-            if (ccPre.updatedInput != null) {
-                args = ccPre.updatedInput;
-                // Hook 改写过的参数同样要先过输入校验
-                ToolResult rewrittenInvalid = invalidInput(tool, args);
-                if (rewrittenInvalid != null) {
-                    ToolResult result = ToolResult.errorWithoutSideEffects("Hook 改写后的参数未通过校验，本次未执行: "
-                            + rewrittenInvalid.output);
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    return result;
-                }
-            }
+            args = admitted[0];
+            ToolExecutionGuard.PreToolUseOutcome ccPre = pre[0];
             // 路线图 T16 GATE：待澄清期间，有副作用的工具在权限门禁之前返回可操作的错误
             if (agentLoop.intentGate.blocks(call.name, args)) {
                 if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
@@ -356,86 +348,12 @@ final class ToolExecutor {
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
                 return result;
             }
-            AgentLoop.CanUseToolCallback hostCallback = agentLoop.canUseToolCallback;
-            if (hostCallback != null) {
-                // §12.2 SDK 双向模式：完整复用 PreToolUse → PermissionEngine → can_use_tool →
-                // updatedInput 重校验（PreToolUse + PermissionEngine）→ ToolExecutionGuard
-                com.minion.core.security.permission.PermissionEngine.Verdict verdict =
-                        agentLoop.confirmGate.evaluatePolicy(tool, args);
-                if (verdict.denied()) {
-                    if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
-                    ToolResult result = ToolResult.errorWithoutSideEffects(
-                            "权限策略拒绝该操作（" + call.name + "）: " + verdict.reason);
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    notifyPermissionDenied(call.name, verdict.reason);   // §4.7 二期通知
-                    return result;
-                }
-                boolean needsHostCheck = verdict.needsAsk() || ccPre.ask || hostCallback.requireForAllTools();
-                if (needsHostCheck) {
-                    AgentLoop.CanUseToolCallback.Decision hostDecision = hostCallback.check(call.id, tool, args);
-                    if (hostDecision == null || !hostDecision.allow) {
-                        if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
-                        String denyReason = (hostDecision != null && hostDecision.reason != null)
-                                ? hostDecision.reason : "宿主拒绝或超时未响应";
-                        ToolResult result = ToolResult.errorWithoutSideEffects(
-                                "宿主拒绝执行工具（can_use_tool: " + call.name + "）: " + denyReason);
-                        DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                        notifyPermissionDenied(call.name, denyReason);   // §4.7 二期通知
-                        return result;
-                    }
-                    if (hostDecision.permissionUpdates != null) {
-                        agentLoop.confirmGate.applySessionPermissionUpdates(hostDecision.permissionUpdates);
-                    }
-                    if (hostDecision.updatedInput != null) {
-                        args = hostDecision.updatedInput;
-                        // updatedInput 必须重过 PreToolUse 与完整权限管线，不能借此绕过策略或提权
-                        ToolExecutionGuard.PreToolUseOutcome rePre = agentLoop.executionGuard.runCcPreToolUse(tool, args);
-                        if (rePre.blocked) {
-                            if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
-                            ToolResult result = ToolResult.errorWithoutSideEffects(
-                                    "Hook 阻断（updatedInput 重校验）: " + rePre.reason);
-                            DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                            return result;
-                        }
-                        if (rePre.updatedInput != null) args = rePre.updatedInput;
-                        com.minion.core.security.permission.PermissionEngine.Verdict reVerdict =
-                                agentLoop.confirmGate.evaluatePolicy(tool, args);
-                        if (reVerdict.denied() || (reVerdict.needsAsk() && !verdict.needsAsk()) || rePre.ask) {
-                            if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
-                            ToolResult result = ToolResult.errorWithoutSideEffects(
-                                    "updatedInput 未通过权限重校验（" + call.name + "）: " + reVerdict.reason);
-                            DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                            return result;
-                        }
-                    }
-                }
-            } else {
-                // W14：计划任务回合里反正会被只读限制拦下的调用，不先去问用户——问也是白问（批了也不执行），
-                // 无人值守时还会把整个回合挂在确认卡上。直接把拦截原因告诉模型，让它换成授权范围内的做法
-                ToolResult scheduledRefusal=agentLoop.scheduledTurn?agentLoop.executionGuard.scheduledRefusal(tool,args):null;
-                if(scheduledRefusal!=null){
-                    if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
-                    DiagnosticLog.tool(call.name,elapsedMs(started),false,scheduledRefusal.output);
-                    return scheduledRefusal;
-                }
-                if (!agentLoop.confirmGate.check(tool, args)) {
-                    if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
-                    String detail = args.has("command") ? args.get("command").getAsString()
-                            : (args.has("path") ? args.get("path").getAsString() : args.toString());
-                    ToolResult result = ToolResult.error("用户拒绝了该操作（" + call.name + " → " + detail + "），请调整方案");
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    notifyPermissionDenied(call.name, detail);   // §4.7 二期通知
-                    return result;
-                }
-                if (ccPre.ask && !agentLoop.confirmGate.hookAsk(tool, args)) {
-                    if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
-                    ToolResult result = ToolResult.errorWithoutSideEffects(
-                            "Hook 要求确认该操作，用户未批准；请调整方案");
-                    DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
-                    notifyPermissionDenied(call.name, "hook-ask 未批准");   // §4.7 二期通知
-                    return result;
-                }
+            ToolResult gateRefused = permissionGate(tool, call.name, call.id, admitted, ccPre, started);
+            if (gateRefused != null) {
+                if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
+                return gateRefused;
             }
+            args = admitted[0];
             agentLoop.ui.onToolCall(call.id, call.name, args);
             if(!owner.current(agentLoop)) {
                 if(externalReserved)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
@@ -451,10 +369,13 @@ final class ToolExecutor {
             if(answerWaitBudget!=null)answerWaitBudget.userWait(true);
             try {
                 owner.toolCwds.put(call,agentLoop.workspace.cwd());
+                // 内网浏览器方案 BR16：是 BrowserAction（流程里的每一步要先过门禁）才把门禁记到这条线程上，跑完就清；别的工具原样执行
+                final JsonObject runArgs = args;
                 try (com.minion.core.tools.ToolOutput.Scope live =
                              com.minion.core.tools.ToolOutput.bind((chunk, stderr) ->
                                      agentLoop.ui.onToolOutput(call.id, call.name, chunk, stderr))) {
-                    result = agentLoop.executionGuard.execute(tool,args);
+                    result = com.minion.core.tools.browser.BrowserFlowStepGate.around(tool, this::gateNestedToolCall,
+                            () -> agentLoop.executionGuard.execute(tool,runArgs));
                 }
             } catch (Exception e) {
                 result = ToolResult.error("工具执行异常: " + e.getClass().getSimpleName() + ": " + e.getMessage()
@@ -593,6 +514,141 @@ final class ToolExecutor {
             }
         }
         // GUI resolves this unchanged path-only event against Session.artifactsSnapshot().
+    }
+
+    /**
+     * §4.7 PreToolUse 钩子（模型直接调用和流程里的每一步共用）：deny 阻断；updatedInput 替换参数后重过输入校验。
+     * 放行 = null（{@code argsInOut[0]} 可能已被钩子改写；{@code ccPreOut[0]} 是钩子的结论，后面问不问用户要看它）；拦下 = 没有副作用的结果
+     */
+    private ToolResult preToolUseGate(Tool tool, JsonObject[] argsInOut, ToolExecutionGuard.PreToolUseOutcome[] ccPreOut) throws InterruptedException {
+        JsonObject args = argsInOut[0];
+        ToolExecutionGuard.PreToolUseOutcome ccPre = agentLoop.executionGuard.runCcPreToolUse(tool, args);
+        if (ccPre.blocked) {
+            return ToolResult.errorWithoutSideEffects("Hook 阻断（PreToolUse）: " + ccPre.reason);
+        }
+        if (ccPre.updatedInput != null) {
+            args = ccPre.updatedInput;
+            // Hook 改写过的参数同样要先过输入校验
+            ToolResult rewrittenInvalid = invalidInput(tool, args);
+            if (rewrittenInvalid != null) {
+                return ToolResult.errorWithoutSideEffects("Hook 改写后的参数未通过校验，本次未执行: " + rewrittenInvalid.output);
+            }
+        }
+        argsInOut[0] = args;
+        ccPreOut[0] = ccPre;
+        return null;
+    }
+
+    /**
+     * 确认门（模型直接调用和流程里的每一步共用；顺序、话、诊断日志都和抽出之前一样）：SDK 宿主在场时是权限策略 + can_use_tool（§12.2），
+     * 否则是计划任务白名单 + 确认门 + 钩子的 ask。放行 = null（{@code argsInOut[0]} 可能已被钩子 / 宿主改写）；拦下 = 没有副作用的结果
+     */
+    private ToolResult permissionGate(Tool tool, String callName, String callId, JsonObject[] argsInOut,
+                                      ToolExecutionGuard.PreToolUseOutcome ccPre, long started) throws InterruptedException {
+        JsonObject args = argsInOut[0];
+        AgentLoop.CanUseToolCallback hostCallback = agentLoop.canUseToolCallback;
+        if (hostCallback != null) {
+            // §12.2 SDK 双向模式：完整复用 PreToolUse → PermissionEngine → can_use_tool →
+            // updatedInput 重校验（PreToolUse + PermissionEngine）→ ToolExecutionGuard
+            com.minion.core.security.permission.PermissionEngine.Verdict verdict =
+                    agentLoop.confirmGate.evaluatePolicy(tool, args);
+            if (verdict.denied()) {
+                ToolResult result = ToolResult.errorWithoutSideEffects(
+                        "权限策略拒绝该操作（" + callName + "）: " + verdict.reason);
+                DiagnosticLog.tool(callName, elapsedMs(started), false, result.output);
+                notifyPermissionDenied(callName, verdict.reason);   // §4.7 二期通知
+                return result;
+            }
+            boolean needsHostCheck = verdict.needsAsk() || ccPre.ask || hostCallback.requireForAllTools();
+            if (needsHostCheck) {
+                AgentLoop.CanUseToolCallback.Decision hostDecision = hostCallback.check(callId, tool, args);
+                if (hostDecision == null || !hostDecision.allow) {
+                    String denyReason = (hostDecision != null && hostDecision.reason != null)
+                            ? hostDecision.reason : "宿主拒绝或超时未响应";
+                    ToolResult result = ToolResult.errorWithoutSideEffects(
+                            "宿主拒绝执行工具（can_use_tool: " + callName + "）: " + denyReason);
+                    DiagnosticLog.tool(callName, elapsedMs(started), false, result.output);
+                    notifyPermissionDenied(callName, denyReason);   // §4.7 二期通知
+                    return result;
+                }
+                if (hostDecision.permissionUpdates != null) {
+                    agentLoop.confirmGate.applySessionPermissionUpdates(hostDecision.permissionUpdates);
+                }
+                if (hostDecision.updatedInput != null) {
+                    args = hostDecision.updatedInput;
+                    // updatedInput 必须重过 PreToolUse 与完整权限管线，不能借此绕过策略或提权
+                    ToolExecutionGuard.PreToolUseOutcome rePre = agentLoop.executionGuard.runCcPreToolUse(tool, args);
+                    if (rePre.blocked) {
+                        ToolResult result = ToolResult.errorWithoutSideEffects(
+                                "Hook 阻断（updatedInput 重校验）: " + rePre.reason);
+                        DiagnosticLog.tool(callName, elapsedMs(started), false, result.output);
+                        return result;
+                    }
+                    if (rePre.updatedInput != null) args = rePre.updatedInput;
+                    com.minion.core.security.permission.PermissionEngine.Verdict reVerdict =
+                            agentLoop.confirmGate.evaluatePolicy(tool, args);
+                    if (reVerdict.denied() || (reVerdict.needsAsk() && !verdict.needsAsk()) || rePre.ask) {
+                        ToolResult result = ToolResult.errorWithoutSideEffects(
+                                "updatedInput 未通过权限重校验（" + callName + "）: " + reVerdict.reason);
+                        DiagnosticLog.tool(callName, elapsedMs(started), false, result.output);
+                        return result;
+                    }
+                }
+            }
+        } else {
+            // W14：计划任务回合里反正会被只读限制拦下的调用，不先去问用户——问也是白问（批了也不执行），
+            // 无人值守时还会把整个回合挂在确认卡上。直接把拦截原因告诉模型，让它换成授权范围内的做法
+            ToolResult scheduledRefusal=agentLoop.scheduledTurn?agentLoop.executionGuard.scheduledRefusal(tool,args):null;
+            if(scheduledRefusal!=null){
+                DiagnosticLog.tool(callName,elapsedMs(started),false,scheduledRefusal.output);
+                return scheduledRefusal;
+            }
+            if (!agentLoop.confirmGate.check(tool, args)) {
+                String detail = args.has("command") ? args.get("command").getAsString()
+                        : (args.has("path") ? args.get("path").getAsString() : args.toString());
+                ToolResult result = ToolResult.error("用户拒绝了该操作（" + callName + " → " + detail + "），请调整方案");
+                DiagnosticLog.tool(callName, elapsedMs(started), false, result.output);
+                notifyPermissionDenied(callName, detail);   // §4.7 二期通知
+                return result;
+            }
+            if (ccPre.ask && !agentLoop.confirmGate.hookAsk(tool, args)) {
+                ToolResult result = ToolResult.errorWithoutSideEffects(
+                        "Hook 要求确认该操作，用户未批准；请调整方案");
+                DiagnosticLog.tool(callName, elapsedMs(started), false, result.output);
+                notifyPermissionDenied(callName, "hook-ask 未批准");   // §4.7 二期通知
+                return result;
+            }
+        }
+        argsInOut[0] = args;
+        return null;
+    }
+
+    /**
+     * 流程里的每一步（内网浏览器方案 BR16，{@code BrowserFlowStepGate}）：流程是在 BrowserAction flow_run 这一次调用里面再调几次工具。
+     * 模型直接调那一步要过的「看这一次参数」的门禁——输入校验、PreToolUse、待澄清闸、确认门——这里一步不少；
+     * 回合一整轮级别的那些（浏览器锁、步骤台账、只读回合）外层那一次调用已经过过，不再重复，也不再进一层 ToolExecutionGuard
+     * （它的检查点分组是单层的）。放行 = null（{@code argsInOut[0]} 可能被改写）；拦下 = 没有副作用的结果
+     */
+    ToolResult gateNestedToolCall(Tool tool, JsonObject[] argsInOut) {
+        try {
+            return admitNested(tool, argsInOut);
+        } catch (InterruptedException interrupted) {
+            // 和 executeSdkTool 一样：这一步是在等宿主 / 等确认的时候被停掉的，没有执行
+            Thread.currentThread().interrupt();
+            return ToolResult.errorWithoutSideEffects("工具调用已中断");
+        }
+    }
+
+    private ToolResult admitNested(Tool tool, JsonObject[] argsInOut) throws InterruptedException {
+        JsonObject args = argsInOut[0];
+        ToolResult invalid = invalidInput(tool, args);
+        if (invalid != null) return invalid;
+        final ToolExecutionGuard.PreToolUseOutcome[] pre = new ToolExecutionGuard.PreToolUseOutcome[1];
+        ToolResult preRefused = preToolUseGate(tool, argsInOut, pre);
+        if (preRefused != null) return preRefused;
+        args = argsInOut[0];
+        if (agentLoop.intentGate.blocks(tool.name(), args)) return ToolResult.errorWithoutSideEffects(agentLoop.intentGate.refusal());
+        return permissionGate(tool, tool.name(), "nested-" + java.util.UUID.randomUUID(), argsInOut, pre[0], System.nanoTime());
     }
 
     static long elapsedMs(long startedNanos) {

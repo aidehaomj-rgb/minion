@@ -97,6 +97,14 @@ public class BrowserSubagentDefinitionTest {
         assertTrue("提示词有上限意识（和文件定义同一个上限）", prompt.length() <= AgentDefinitions.MAX_SYSTEM_PROMPT_CHARS);
     }
 
+    /** 内网浏览器方案 BR16：提示词里要说清流程——先 flow_list 看有没有存过的、flow_run 一步失败就停不要从头盲跑、存要用户在确认卡上同意 */
+    @Test public void thePromptTellsTheChildAboutFlows() {
+        String prompt = AgentDefinitions.browser().systemPrompt;
+        for (String point : new String[]{"流程", "flow_list", "flow_get", "flow_run", "flow_save", "inputs", "${site.", "pageVersion", "不要从头盲跑", "userConfirmed"})
+            assertTrue("提示词要点：" + point, prompt.contains(point));
+        assertTrue("提示词有上限意识（和文件定义同一个上限）", prompt.length() <= AgentDefinitions.MAX_SYSTEM_PROMPT_CHARS);
+    }
+
     /** 规则要同时满足三件事：开关开着、工具表里有浏览器工具、工具表里有 task 工具；停用插件后规则自己消失 */
     @Test public void theDispatchRuleNeedsTheSwitchTheBrowserToolsAndTheTaskTool() throws Exception {
         Rig on = rig(true, true);

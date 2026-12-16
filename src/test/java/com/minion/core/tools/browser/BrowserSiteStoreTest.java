@@ -338,11 +338,53 @@ public class BrowserSiteStoreTest {
         store.save(BrowserSite.of("hr", "人事", "http://hr"));
         assertTrue(store.remove("oa"));
         assertEquals("hr", store.list().get(0).id);
-        assertFalse("再删一次 = 没有这份", store.remove("oa"));
+        assertFalse("再删一次 = 没有这份", removing(store, "oa"));
         assertFalse("拼不出安全文件名的 id 不删任何东西", store.remove("../hr"));
         assertFalse(store.remove(null));
         assertFalse(store.remove(""));
         assertEquals("hr 那份还在", 1, store.list().size());
+    }
+
+    /** remove 时抛了异常 = 没有挡住「删一份不存在的」，按断言失败报出来（不是一句 NoSuchFileException） */
+    private static boolean removing(BrowserSiteStore store, String id) {
+        try { return store.remove(id); }
+        catch (IOException | RuntimeException blown) { fail("remove(" + id + ") 抛了 " + blown); return false; }
+    }
+
+    /**
+     * 删掉目录里最后一份之后，下一次 list() 要重读（BR16 写流程的存放处时发现：空目录的指纹也是空串，BR15 拿空串当「还没读过」，
+     * 于是只有一份档案时 /sites remove 之后列表里它还在）。目录看管挪到了 BrowserJsonStore，这里留住这一条回归
+     */
+    @Test public void removingTheLastProfileIsSeenByTheNextList() throws Exception {
+        store.save(oa());
+        assertEquals("oa", store.list().get(0).id);
+        assertTrue(store.remove("oa"));
+        assertTrue("删掉最后一份之后列表要空", store.list().isEmpty());
+        assertNull(store.get("oa"));
+        assertNull("按源也找不到了", store.match("http://oa.corp.local/todo"));
+        assertTrue(store.problems().isEmpty());
+        // 再存一份：又看得到（上一步的「空」不能被记住）
+        store.save(BrowserSite.of("hr", "人事", "http://hr"));
+        assertEquals("hr", store.list().get(0).id);
+    }
+
+    /** id 最长 40 个字符：校验用的正则和存放处拼文件名用的是同一条（BR16 把它挪到了 BrowserJsonStore，两边必须一致） */
+    @Test public void anIdLongerThanFortyCharactersIsNotAProfile() {
+        BrowserSite s = oa();
+        s.id = repeat('a', 41);
+        assertEquals(store.fileOf(s.id), null);
+        assertFalse("41 个字符不合规：" + BrowserSite.problems(s), BrowserSite.problems(s).isEmpty());
+        assertTrue(BrowserSite.problems(s).toString(), BrowserSite.problems(s).get(0).startsWith("id 只能是小写字母"));
+        s.id = repeat('a', 40);
+        assertTrue("40 个正好：" + BrowserSite.problems(s), BrowserSite.problems(s).isEmpty());
+    }
+
+    /** 文件里是 null：按「是空的」说清（不是一句读不出来） */
+    @Test public void aFileThatHoldsNullIsReportedAsEmpty() throws Exception {
+        write("oa.json", "null");
+        assertTrue(store.list().isEmpty());
+        assertEquals(store.problems().toString(), 1, store.problems().size());
+        assertEquals("oa.json: 是空的", store.problems().get(0));
     }
 
     @Test public void fileOfRefusesIdsThatAreNotSafeFileNames() {
@@ -364,6 +406,7 @@ public class BrowserSiteStoreTest {
         assertFalse(none.remove("oa"));
         try { none.save(oa()); fail("没有目录不该存"); }
         catch (IOException expected) { assertTrue(expected.getMessage(), expected.getMessage().contains("没有站点档案目录")); }
+        catch (RuntimeException blown) { fail("没有目录不该存，更不该存到一半抛异常：" + blown); }
     }
 
     // ==================== 共用的那一份 ====================

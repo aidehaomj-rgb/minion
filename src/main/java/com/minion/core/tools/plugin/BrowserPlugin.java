@@ -99,17 +99,24 @@ public class BrowserPlugin implements ToolPlugin {
             manager.bindAudit(new com.minion.core.tools.browser.BrowserAudit(
                     com.minion.core.config.Config.jarDir().resolve(".minion").resolve("browser").resolve("audit.jsonl")));
         List<Tool> list = new ArrayList<Tool>();
-        list.add(new BrowserTool(manager, handle, gate));
-        list.add(new BrowserEvalTool(manager, handle, gate));
-        list.add(new BrowserScreenshotTool(manager,
+        BrowserTool browser = new BrowserTool(manager, handle, gate);
+        BrowserScreenshotTool screenshot = new BrowserScreenshotTool(manager,
                 ctx == null ? null : ctx.workspace,
                 ctx == null ? null : ctx.skillsDir,
                 ctx == null ? null : ctx.tmpDir,
                 ctx == null ? null : ctx.confirmGate,
-                handle));
-        list.add(new BrowserDebugTool(manager, handle, gate));
+                handle);
+        BrowserDebugTool debug = new BrowserDebugTool(manager, handle, gate);
+        list.add(browser);
+        list.add(new BrowserEvalTool(manager, handle, gate));
+        list.add(screenshot);
+        list.add(debug);
         // 确认门按会话给（危险点击要用户点头；内网浏览器方案 BR8）：不能挂在各会话共用的 BrowserSession / BrowserManager 上
-        list.add(new com.minion.core.tools.browser.BrowserActionTool(manager,ctx==null?null:ctx.workspace,handle,gate));
+        com.minion.core.tools.browser.BrowserActionTool action =
+                new com.minion.core.tools.browser.BrowserActionTool(manager, ctx == null ? null : ctx.workspace, handle, gate);
+        // 可复用流程（内网浏览器方案 BR16）：流程里的每一步调的就是本会话这几个工具（同一个页签句柄、同一个确认门），不另造一份
+        action.bindFlowTools(browser, screenshot, debug);
+        list.add(action);
         return list;
     }
 

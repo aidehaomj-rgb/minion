@@ -16,6 +16,9 @@ import java.util.Locale;
  * <p>运行面板上的步骤标记（内网浏览器方案 BR14）：这个会话的 5 个浏览器工具每次调用都经 {@link #around} 进出——
  * 进来记一步、出去不管成败都结束它。主 Agent 和它派出的 browser 子 Agent 共用同一个句柄，所以两边做过的步骤面板上都看得到。
  * 只记动作名、成败、用时，不记参数值；都在内存里，minion 重启就没有了。</p>
+ *
+ * <p>嵌套（内网浏览器方案 BR16）：{@code flow_run} 里面每一步调的还是这几个工具，所以一步会套在一步里面。里面那一步的名字带上外面的
+ * （「flow_run &gt; click」），它结束之后「正在跑的」回到包着它的那一步——流程还在跑，面板上不能显示成空闲。</p>
  */
 public final class BrowserTabHandle {
     private volatile String targetId = "";
@@ -46,7 +49,9 @@ public final class BrowserTabHandle {
     public static final class Step {
         private final String label;
         private final long startedAt = System.currentTimeMillis();
-        Step(String label) { this.label = label; }
+        /** 这一步开始时正在跑的那一步（流程里的步骤套在 flow_run 里面）；不嵌套 = null */
+        private final Step outer;
+        Step(String label, Step outer) { this.label = label; this.outer = outer; }
         public String label() { return label; }
         public long startedAt() { return startedAt; }
     }
@@ -77,14 +82,16 @@ public final class BrowserTabHandle {
         return sb.length() == 0 ? "other" : sb.toString();
     }
 
+    /** 开始一步。已经有一步在跑（流程里的步骤套在 flow_run 里面）时，这一步的名字写成「外面的 > 里面的」，并记下包着它的那一步 */
     private synchronized Step begin(String label) {
-        Step step = new Step(label);
+        Step step = new Step(inFlight == null ? label : inFlight.label + " > " + label, inFlight);
         inFlight = step;
         return step;
     }
 
     private synchronized void end(Step step, boolean ok) {
-        if (inFlight == step) inFlight = null;
+        // 嵌套的一步结束了，回到包着它的那一步（流程里的一步做完，flow_run 还在跑）；最外面的一步结束才是没有在跑的
+        if (inFlight == step) inFlight = step.outer;
         recent.add(step.label + (ok ? " ✓ " : Thread.currentThread().isInterrupted() ? " ✗ 已中断 " : " ✗ ")
                 + String.format(Locale.ROOT, "%.1f", (System.currentTimeMillis() - step.startedAt) / 1000.0) + "s");
         if (recent.size() > RECENT_STEPS) recent.remove(0);

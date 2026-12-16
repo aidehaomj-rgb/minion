@@ -38,7 +38,18 @@ public class CdpClientFrameTest {
         @Override public void onClosing(WebSocket ws, int code, String reason) { ws.close(code, reason); }
         @Override public void onMessage(WebSocket ws, String text) { received.add(JsonParser.parseString(text).getAsJsonObject()); }
 
-        void send(JsonObject msg) { socket.get().send(msg.toString()); }
+        /** 客户端的 connect() 一返回测试就发；对端这边的 onOpen 在 MockWebServer 的线程上，可能还差一点点——等它连上再发（直接 socket.get() 偶发过空指针） */
+        void send(JsonObject msg) {
+            WebSocket s = socket.get();
+            long end = System.currentTimeMillis() + 5000;
+            while (s == null && System.currentTimeMillis() < end) {
+                try { Thread.sleep(20); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new IllegalStateException("等对端连上时被中断", interrupted); }
+                s = socket.get();
+            }
+            if (s == null) throw new IllegalStateException("对端 5 秒内没有连上");
+            s.send(msg.toString());
+        }
 
         int count(String method) {
             int n = 0;

@@ -37,7 +37,7 @@ public class BrowserActionTool implements Tool {
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP+FLOW_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -75,12 +75,22 @@ public class BrowserActionTool implements Tool {
             + "site_save（site=一份档案，可以只带要改的字段 + siteId）新建 / 修改：新站点不带 id / name / origins 时按当前页面取（主机名 / 页面标题 / 当前源）。"
             + "site_save 一律要用户在确认卡上同意（先带 userConfirmed=true）——档案里的 denyClickText 会改变以后在这个站点上哪些点击要确认。"
             + "没带的字段保持原值，带了的整项替换（denyClickText 给空数组 = 清空）。";
+    /** 可复用流程（内网浏览器方案 BR16）：同上 */
+    static final String FLOW_HELP = "流程：在一个站点上反复要做的同一串步骤，可以存成流程再跑。flow_list 列出；flow_get（flowId）看完整的一份；"
+            + "flow_save（flow=一份流程：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段 + flowId）新建 / 修改，一律要用户在确认卡上同意（先带 userConfirmed=true）。"
+            + "steps 的每一步就是一次工具调用的参数：open / refresh / back 不写 tool，其余是 BrowserAction 的动作，也可以写 tool=BrowserScreenshot / BrowserDebug；"
+            + "字符串里可以写 ${变量}——输入参数、${site.origin}${site.paths.名字}（拼完整地址）、${site.entryUrl} / ${site.selectors.名字}、前面带 name 的步骤的结果"
+            + "（ref 动作的 expectedVersion 用 ${snap.snapshotVersion}，选择器动作用 ${snap.pageVersion}；${snap.ref.button.查询} 按角色和名字取引用）、${out}（这一轮的输出目录）。"
+            + "flow_run（flowId + inputs）跑存进去的流程：一步失败就停在那一步，报告里带失败的那一步、原因和截图，不重试；"
+            + "流程里的危险点击、登录、人工接管照旧每次跑都要用户点头，流程里不写 site_save / flow_* / manual_takeover / resume 这类动作。";
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
-        JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","站点档案（site_save 用）：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段");p.add("site",site); return s;
+        JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","站点档案（site_save 用）：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段");p.add("site",site);
+        JsonObject flow=new JsonObject();flow.addProperty("type","object");flow.addProperty("description","流程（flow_save 用）：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段");p.add("flow",flow);
+        JsonObject flowInputs=new JsonObject();flowInputs.addProperty("type","object");flowInputs.addProperty("description","flow_run 的参数：参数名 → 值（都是字符串）");p.add("inputs",flowInputs); return s;
     }
     @Override public ToolResult execute(JsonObject args) {
         BrowserSession session=manager==null?fixed:manager.session();
@@ -104,6 +114,12 @@ public class BrowserActionTool implements Tool {
         if("site_list".equals(action))return siteList(s);
         if("site_get".equals(action))return siteGet(s,text(a,"siteId"));
         if("site_save".equals(action))return siteSave(s,a);
+        // 可复用流程（内网浏览器方案 BR16）：列 / 看 / 存 / 跑。前三个和站点档案一样不碰页面、不走 withHandle；
+        // flow_run 转给 BrowserFlowActions，里面的每一步调的还是本会话这几个工具（回执、确认、审计都是原来那一套）
+        if("flow_list".equals(action))return BrowserFlowActions.list(this);
+        if("flow_get".equals(action))return BrowserFlowActions.get(this,a);
+        if("flow_save".equals(action))return BrowserFlowActions.save(this,a);
+        if("flow_run".equals(action))return BrowserFlowActions.run(this,s,a);
         // 这几个动作不看暂停状态（暂停了正是要用它们），但和别的动作一样落在本会话绑定的页签上：
         // 暂停是按页签记的，页面探测更不能探到别的页签上（2026-12-09 审计 P1 #23）
         if("status".equals(action)||"manual_takeover".equals(action)||"resume".equals(action)||"ensure_login".equals(action)){
@@ -265,6 +281,23 @@ public class BrowserActionTool implements Tool {
     // ==================== 站点档案（内网浏览器方案 BR15） ====================
 
     private static final String NO_SITE_STORE="没有站点档案目录：这个浏览器会话不是由插件建出来的，或者没挂档案目录";
+
+    // ==================== 可复用流程（内网浏览器方案 BR16） ====================
+
+    /** 本会话的另外几个浏览器工具：流程里的步骤调的就是它们（插件建工具时绑上；同一个页签句柄、同一个确认门）。没绑的，流程里用到那一步时报错 */
+    private volatile BrowserTool flowBrowser;
+    private volatile BrowserScreenshotTool flowScreenshot;
+    private volatile BrowserDebugTool flowDebug;
+    public void bindFlowTools(BrowserTool browser,BrowserScreenshotTool screenshot,BrowserDebugTool debug) {
+        this.flowBrowser=browser;this.flowScreenshot=screenshot;this.flowDebug=debug;
+    }
+    // 给 BrowserFlowActions / BrowserFlowRunner 用的几个入口（同一个包里）
+    BrowserTool flowBrowser(){return flowBrowser;}
+    BrowserScreenshotTool flowScreenshot(){return flowScreenshot;}
+    BrowserDebugTool flowDebug(){return flowDebug;}
+    BrowserManager managerOf(){return manager;}
+    Workspace workspaceOf(){return workspace;}
+    ConfirmGate gateOf(){return confirmGate;}
 
     /**
      * 此刻所在页面的站点档案（browser 子 Agent 派出去那一刻写进它系统提示词用）：没绑页签、或固定 session 的用法 = 会话当前的页签（工具第一次用时就落在它上面）；

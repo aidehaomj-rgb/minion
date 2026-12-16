@@ -1,0 +1,282 @@
+package com.minion.core.tools.browser;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.Workspace;
+
+import java.io.IOException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * 流程的执行（内网浏览器方案 BR16，2026-12-16）：代入参数 → 一步一动，**每一步调的就是原来那几个浏览器工具**——回执、闩锁、站点策略、
+ * 危险动作确认、审计、运行面板上的步骤，全是原有的那一套，这里没有另写一条执行路径；每一步执行之前还先过执行器给的门禁
+ * （{@link BrowserFlowStepGate}：模型直接调这一步时要过的那一串，流程里一步不少）。
+ *
+ * <p>一步失败就停在那一步：报告里写清第几步、做了什么、报了什么，再截一张图；不重试、不跳过、不接着往下做。所有问题都写进报告
+ * （{@code status=failed}），不往外抛。输出目录在工作区的 {@code browser-flows/<流程id>-<时间>/} 下（用到 {@code ${out}} 或失败截图时才建）。</p>
+ */
+final class BrowserFlowRunner {
+    private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+
+    private final BrowserActionTool action;
+    private final BrowserSiteStore sites;
+    private final Workspace workspace;
+    /** 这一轮的输出目录；用到时才建 */
+    private Path out;
+
+    BrowserFlowRunner(BrowserActionTool action, BrowserSiteStore sites, Workspace workspace) {
+        this.action = action;
+        this.sites = sites;
+        this.workspace = workspace;
+    }
+
+    /** 跑一遍。flow 应当是存放处读出来的（已经规范化过）；rawInputs = 调用里带的 inputs（可以没有）。参数的问题也写进报告，不往外抛 */
+    JsonObject run(BrowserFlow flow, JsonElement rawInputs) {
+        JsonObject report = new JsonObject();
+        report.addProperty("flow", flow.id);
+        report.addProperty("name", flow.name);
+        if (!flow.site.isEmpty()) report.addProperty("site", flow.site);
+        JsonArray done = new JsonArray();
+        report.add("steps", done);
+        long started = System.currentTimeMillis();
+        Map<String, JsonElement> roots = new LinkedHashMap<String, JsonElement>();
+        try {
+            inputs(flow, rawInputs, roots);
+            if (!flow.site.isEmpty()) {
+                BrowserSite site = sites == null ? null : sites.get(flow.site);
+                if (site == null) throw new IOException("流程关联的站点档案「" + flow.site + "」不存在（/sites list 看有哪些；把流程的 site 去掉请 /flow edit）");
+                roots.put("site", BrowserFlowTemplates.siteJson(site));
+            }
+            if (workspace == null && BrowserFlowTemplates.usesRoot(flow, "out")) throw new IOException("功能未配置工作区：这个流程用到了 ${out}");
+            if (BrowserFlowTemplates.usesRoot(flow, "out")) {
+                roots.put("out", new JsonPrimitive(outDir(flow).toString()));
+                report.addProperty("out", out.toString());
+            }
+            for (int i = 0; i < flow.steps.size(); i++) {
+                JsonObject step = flow.steps.get(i).getAsJsonObject();
+                String where = "第 " + (i + 1) + " 步";
+                String name = literal(step, "name");
+                JsonObject one = new JsonObject();
+                one.addProperty("index", i + 1);
+                done.add(one);
+                long t0 = System.currentTimeMillis();
+                ToolResult result;
+                try {
+                    JsonObject[] args = { (JsonObject) BrowserFlowTemplates.fill(callArgs(step), roots, where) };
+                    // 调哪个工具看步骤自己写的 tool（存的时候 open / refresh / back 已经写明 Browser）；参数里不带它
+                    String tool = literal(step, "tool").isEmpty() ? "BrowserAction" : literal(step, "tool");
+                    one.addProperty("tool", tool);
+                    String stepAction = literal(args[0], "action");
+                    one.addProperty("action", stepAction.isEmpty() ? ("BrowserScreenshot".equals(tool) ? "screenshot" : "") : stepAction);
+                    if (!name.isEmpty()) one.addProperty("name", name);
+                    try { result = call(tool, args); }
+                    catch (RuntimeException blown) { result = ToolResult.error(blown.toString()); }
+                } catch (IOException substitute) {
+                    one.addProperty("ok", false);
+                    one.addProperty("ms", System.currentTimeMillis() - t0);
+                    return failed(report, flow, i, substitute.getMessage(), started);
+                }
+                one.addProperty("ok", result.ok);
+                one.addProperty("ms", System.currentTimeMillis() - t0);
+                // 回执本来就满足时动作不点（already_satisfied）：这一步算成了，但报告里要说清这一步其实没有执行
+                if (result.ok && alreadySatisfied(result.output)) one.addProperty("alreadySatisfied", true);
+                if (!result.ok) return failed(report, flow, i, result.output, started);
+                if (!name.isEmpty()) roots.put(name, BrowserFlowTemplates.captured(result.output));
+            }
+            JsonObject outputs = new JsonObject();
+            for (Map.Entry<String, String> e : flow.outputs.entrySet())
+                outputs.addProperty(e.getKey(), BrowserFlowTemplates.fill(e.getValue(), roots, "outputs「" + e.getKey() + "」"));
+            report.add("outputs", outputs);
+            report.addProperty("status", "completed");
+            report.addProperty("step", flow.steps.size());
+        } catch (IOException | RuntimeException problem) {
+            return failed(report, flow, -1, problem.getMessage() == null ? problem.toString() : problem.getMessage(), started);
+        }
+        report.addProperty("elapsedMs", System.currentTimeMillis() - started);
+        return report;
+    }
+
+    /** 一次工具调用 = 先过门禁（执行器给的；没有就直接调）再执行。拦下的话这就是这一次的结果（没有副作用），参数可能被门禁改写过 */
+    private static ToolResult gated(Tool tool, JsonObject[] args) throws IOException {
+        BrowserFlowStepGate gate = BrowserFlowStepGate.current();
+        if (gate != null) {
+            ToolResult refused = gate.review(tool, args);
+            if (refused != null) return refused;
+        }
+        try { return tool.execute(args[0]); }
+        catch (RuntimeException | IOException failure) { throw failure; }   // 原样交给流程（IOException 落进失败报告）
+        catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return ToolResult.error("这一步被中断：" + interrupted);
+        }
+        catch (Exception unexpected) { return ToolResult.error(unexpected.toString()); }   // Tool.execute 允许抛，浏览器这几个工具不抛
+    }
+
+    /** 一步 = 一次原来那个工具的调用。工具是插件建工具时绑上的本会话那几个（同一个页签句柄、同一个确认门）；没绑的那一步直接报错 */
+    private ToolResult call(String tool, JsonObject[] args) throws IOException {
+        return gated(bound(tool), args);
+    }
+
+    private Tool bound(String tool) throws IOException {
+        if ("Browser".equals(tool)) {
+            if (action.flowBrowser() == null) throw new IOException("这一步要调 Browser，可这个会话没有把 Browser 工具接给 BrowserAction（流程里的步骤只能调本会话已注册的浏览器工具）");
+            return action.flowBrowser();
+        }
+        if ("BrowserScreenshot".equals(tool)) {
+            if (action.flowScreenshot() == null) throw new IOException("这一步要调 BrowserScreenshot，可这个会话没有把 BrowserScreenshot 工具接给 BrowserAction（流程里的步骤只能调本会话已注册的浏览器工具）");
+            return action.flowScreenshot();
+        }
+        if ("BrowserDebug".equals(tool)) {
+            if (action.flowDebug() == null) throw new IOException("这一步要调 BrowserDebug，可这个会话没有把 BrowserDebug 工具接给 BrowserAction（流程里的步骤只能调本会话已注册的浏览器工具）");
+            return action.flowDebug();
+        }
+        return action;
+    }
+
+    /** 参数：给了的都得是流程里声明过的；必填的要有、不能是空白；只能是字符串（数字按它写的样子当字符串），对象 / 数组是类型错 */
+    private static void inputs(BrowserFlow flow, JsonElement rawValue, Map<String, JsonElement> roots) throws IOException {
+        JsonObject raw = new JsonObject();
+        if (rawValue != null && !rawValue.isJsonNull()) {
+            if (!rawValue.isJsonObject()) throw new IOException("flow_run 的 inputs 要是对象（参数名 → 值）");
+            raw = rawValue.getAsJsonObject();
+        }
+        for (String key : raw.keySet()) {
+            boolean known = false;
+            for (BrowserFlow.Input in : flow.inputs) if (in.name.equals(key)) known = true;
+            if (!known) throw new IOException("流程「" + flow.title() + "」没有叫「" + key + "」的参数（它要的是：" + inputList(flow) + "）");
+        }
+        for (BrowserFlow.Input in : flow.inputs) {
+            JsonElement v = raw.get(in.name);
+            boolean blank = v == null || v.isJsonNull() || (v.isJsonPrimitive() && v.getAsString().trim().isEmpty());
+            if (blank) {
+                if (in.required) throw new IOException("缺少必填参数「" + in.name + "」" + (in.description.isEmpty() ? "" : "（" + in.description + "）"));
+                continue;
+            }
+            if (!v.isJsonPrimitive()) throw new IOException("参数「" + in.name + "」要是字符串，现在给的是" + (v.isJsonArray() ? "一个数组" : "一个对象"));
+            roots.put(in.name, new JsonPrimitive(v.getAsString()));
+        }
+    }
+
+    private static String inputList(BrowserFlow flow) {
+        StringBuilder sb = new StringBuilder();
+        for (BrowserFlow.Input in : flow.inputs) {
+            if (sb.length() > 0) sb.append("、");
+            sb.append(in.name).append(in.required ? "（必填）" : "");
+        }
+        return sb.length() == 0 ? "（没有参数）" : sb.toString();
+    }
+
+    /** 失败的报告：停在第几步（1 起；0 = 还没开始跑就出错）、那一步是什么、报了什么，再截一张图 */
+    private JsonObject failed(JsonObject report, BrowserFlow flow, int index, String error, long started) {
+        report.addProperty("status", "failed");
+        report.addProperty("error", clip(error));
+        report.addProperty("elapsedMs", System.currentTimeMillis() - started);
+        report.addProperty("step", index + 1);
+        boolean interrupted = Thread.currentThread().isInterrupted();
+        if (interrupted) report.addProperty("interrupted", true);
+        if (index < 0) return report;
+        JsonElement step = flow.steps.get(index);
+        if (step.isJsonObject()) report.add("failedStep", step);
+        if (interrupted) return report;   // 被「停止」打断的不再去碰浏览器
+        if (action.flowScreenshot() == null) {
+            report.addProperty("screenshotProblem", "没有接 BrowserScreenshot 工具，失败处没有截图");
+            return report;
+        }
+        try {
+            Path dir = outDir(flow);
+            String file = "失败-第" + (index + 1) + "步-" + stepName(step) + ".png";
+            ToolResult shot = call("BrowserScreenshot", new JsonObject[] { args("path", "browser-flows/" + dir.getFileName() + "/" + file) });
+            if (shot.ok) report.addProperty("screenshot", dir.resolve(file).toString());
+            else {
+                report.addProperty("screenshotProblem", clip(shot.output));
+                removeIfEmpty(dir);   // 截图没成（门禁拦下、或者工具报错）：这一轮刚建的输出目录还空着就收走，不留一个空壳
+            }
+        } catch (IOException | RuntimeException noShot) {
+            report.addProperty("screenshotProblem", noShot.getMessage() == null ? noShot.toString() : noShot.getMessage());
+        }
+        return report;
+    }
+
+    /** 目录里一个东西都没有就删掉（删不成就算了，留着不影响什么） */
+    private static void removeIfEmpty(Path dir) {
+        try (DirectoryStream<Path> kids = Files.newDirectoryStream(dir)) {
+            if (kids.iterator().hasNext()) return;
+        } catch (IOException | RuntimeException notReadable) { return; }
+        try { Files.deleteIfExists(dir); } catch (IOException | RuntimeException left) { /* 留着就留着 */ }
+    }
+
+    /**
+     * 这一轮的输出目录：<工作区>/browser-flows/<流程id>-<时间>；第一次要的时候建出来。同一秒里再跑一遍（或者别的会话正好也在跑）名字会撞：
+     * 撞了就往后加序号（-2、-3…），用「建目录」抢位，谁先建成归谁——每跑一遍一定是自己的目录，上一遍的文件不会被这一遍的「已存在、不覆盖」挡住
+     */
+    private Path outDir(BrowserFlow flow) throws IOException {
+        if (out == null) {
+            if (workspace == null) throw new IOException("功能未配置工作区");
+            Path parent = Paths.get(workspace.cwd().toString()).resolve("browser-flows");
+            Files.createDirectories(parent);
+            String base = flow.id + "-" + STAMP.format(LocalDateTime.now());
+            for (int attempt = 0; out == null; attempt++) {
+                if (attempt > 999) throw new IOException("输出目录一直建不出来：" + parent.resolve(base));
+                Path candidate = parent.resolve(attempt == 0 ? base : base + "-" + (attempt + 1));
+                try {
+                    Files.createDirectory(candidate);
+                    out = candidate;
+                } catch (java.nio.file.FileAlreadyExistsException taken) { /* 换下一个序号 */ }
+            }
+        }
+        return out;
+    }
+
+    private static String stepName(JsonElement step) {
+        if (!step.isJsonObject()) return "step";
+        JsonElement action = step.getAsJsonObject().get("action");
+        String name = action == null || action.isJsonNull() || !action.isJsonPrimitive() ? "screenshot" : action.getAsString();
+        return name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_-]", "");
+    }
+
+    /** 步骤的参数：去掉 name（流程自己的标记）和 tool（调哪个工具是路由信息）——这两个都不是工具的参数，不该拿去过门禁、传给工具 */
+    private static JsonObject callArgs(JsonObject step) {
+        JsonObject out = step.deepCopy();
+        out.remove("name");
+        out.remove("tool");
+        return out;
+    }
+
+    private static String literal(JsonObject o, String key) {
+        JsonElement v = o.get(key);
+        return v == null || v.isJsonNull() || !v.isJsonPrimitive() || !v.getAsJsonPrimitive().isString() ? "" : v.getAsString().trim();
+    }
+
+    private static JsonObject args(String... pairs) {
+        JsonObject o = new JsonObject();
+        for (int i = 0; i < pairs.length; i += 2) o.addProperty(pairs[i], pairs[i + 1]);
+        return o;
+    }
+
+    /** 工具的结果是不是「回执已经满足、没有执行」（click / 勾选这类动作的 already_satisfied）；不是 JSON 的结果不算 */
+    private static boolean alreadySatisfied(String output) {
+        try {
+            JsonElement parsed = new com.google.gson.JsonParser().parse(output);
+            return parsed.isJsonObject() && parsed.getAsJsonObject().has("status") && parsed.getAsJsonObject().get("status").isJsonPrimitive()
+                    && "already_satisfied".equals(parsed.getAsJsonObject().get("status").getAsString());
+        } catch (RuntimeException notJson) { return false; }
+    }
+
+    private static String clip(String text) {
+        if (text == null) return "";
+        String one = text.trim();
+        return one.length() <= 2000 ? one : one.substring(0, 2000) + "…";
+    }
+}

@@ -1146,6 +1146,35 @@ public class SubAgentLoop {
         return list;
     }
 
+    /** 子 Agent 的工具权限不放行时的话（worktree 自测 / 只读模式两种口径）；模型直接调用和流程里的每一步共用 */
+    private ToolResult toolPolicyRefusal(String toolName) {
+        return refused("子Agent工具权限拒绝: "+toolName+"；"+(policy.worktreeCommands()
+                ?"worktree 内只能跑自测类命令：不能联网 / 装包 / 改系统设置，git 只读（不能提交、推送），不起后台进程"
+                :"只读模式禁止写入、Shell、Python及未列入白名单的工具"));
+    }
+
+    /** 子 Agent 这条路的确认门：放行 = null；没放行时按情形给话——用户在卡上拒绝 = 这个子 Agent 就此结束，后台 = 问即拒（连续 3 次被拒也会结束）。
+     *  模型直接调用和流程里的每一步（gateNestedToolCall）共用 */
+    private ToolResult confirmForChildOrRefuse(Tool tool, String callName, JsonObject args) {
+        if (confirmForChild(tool, args)) return null;
+        if (userDenied)
+            return ToolResult.errorWithoutSideEffects("用户在确认卡上拒绝了该操作（"+callName+"），子 Agent 将就此结束");
+        if (ConfirmGate.isNonInteractive())
+            return refused("后台子Agent无法交互确认，高危操作已自动拒绝（"+callName
+                    +"）；请改用只读替代，或把该操作写入报告交主Agent前台执行。同一子任务连续 3 次被拒就会结束");
+        return ToolResult.error("用户拒绝了该操作（" + callName + "）");
+    }
+
+    /**
+     * 流程里的每一步（内网浏览器方案 BR16，{@code BrowserFlowStepGate}）：子 Agent 这条路对每一次工具调用的把关——工具权限、确认门
+     * （后台 = 问即拒 / 冒泡，和直接调用一样）——流程里那一步同样过一遍。放行 = null；拦下 = 没有副作用的结果
+     */
+    private ToolResult gateNestedToolCall(Tool tool, JsonObject[] argsInOut) {
+        JsonObject args = argsInOut[0];
+        if (!policy.permits(tool.name(), args)) return toolPolicyRefusal(tool.name());
+        return confirmForChildOrRefuse(tool, tool.name(), args);
+    }
+
     /** 冒泡关闭或界面不支持：直接走确认门（后台“问 = 拒”），逐字保持原来的行为 */
     private boolean confirmForChild(Tool tool, JsonObject args) {
         if (!permissionBubble || !confirmGate.supportsBubble()) return confirmGate.check(tool, args);
@@ -1249,20 +1278,14 @@ public class SubAgentLoop {
             } catch (Exception e) {
                 return ToolResult.error("工具参数 JSON 解析失败: " + e.getMessage());
             }
-            if(!policy.permits(call.name,args)) return refused("子Agent工具权限拒绝: "+call.name+"；"+(policy.worktreeCommands()
-                    ?"worktree 内只能跑自测类命令：不能联网 / 装包 / 改系统设置，git 只读（不能提交、推送），不起后台进程"
-                    :"只读模式禁止写入、Shell、Python及未列入白名单的工具"));
+            if(!policy.permits(call.name,args)) return toolPolicyRefusal(call.name);
             // worktree 自测的 Build test/build/syntax_check：参数已由 WorktreeCommandPolicy 逐项核对、authorizer 也豁免，
             // 但 BuildTool.isHighRisk 把它们算高危——默认权限模式下非交互“问 = 拒”会把自测整个挡掉，只剩 Bash 一条路
             String action=args.has("action")&&!args.get("action").isJsonNull()?args.get("action").getAsString().toLowerCase(java.util.Locale.ROOT):"";
             boolean selfTestBuild=policy.worktreeCommands()&&"Build".equals(call.name)&&BUILD_SELF_TEST.contains(action);
-            if (!selfTestBuild && !confirmForChild(tool, args)) {
-                if (userDenied)
-                    return ToolResult.errorWithoutSideEffects("用户在确认卡上拒绝了该操作（"+call.name+"），子 Agent 将就此结束");
-                if (ConfirmGate.isNonInteractive())
-                    return refused("后台子Agent无法交互确认，高危操作已自动拒绝（"+call.name
-                            +"）；请改用只读替代，或把该操作写入报告交主Agent前台执行。同一子任务连续 3 次被拒就会结束");
-                return ToolResult.error("用户拒绝了该操作（" + call.name + "）");
+            if (!selfTestBuild) {
+                ToolResult confirmRefused = confirmForChildOrRefuse(tool, call.name, args);
+                if (confirmRefused != null) return confirmRefused;
             }
             ui.onToolCall(call.name, args);
             try {
@@ -1270,7 +1293,8 @@ public class SubAgentLoop {
                 try (com.minion.core.tools.ToolOutput.Scope live =
                              com.minion.core.tools.ToolOutput.bind((chunk, stderr) ->
                                      ui.onToolOutput(call.id, call.name, chunk, stderr))) {
-                    result=executionGuard.execute(tool,args);
+                    // 内网浏览器方案 BR16：是 BrowserAction（流程里的每一步要先过门禁）才把门禁记到这条线程上，跑完就清
+                    result=com.minion.core.tools.browser.BrowserFlowStepGate.around(tool,this::gateNestedToolCall,()->executionGuard.execute(tool,args));
                 }
                 java.util.List<FileEvidence> files=new java.util.ArrayList<FileEvidence>();
                 if(result.ok) {
