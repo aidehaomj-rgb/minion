@@ -1,0 +1,16 @@
+{
+  "name": "stamp",
+  "description": "在插件的数据目录里写一行标记（golden 包里的示例脚本工具）",
+  "runtime": "cmd",
+  "entry": "scripts/stamp.cmd",
+  "readOnly": false,
+  "highRisk": true,
+  "timeoutSeconds": 30,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "name": { "type": "string", "description": "写进标记的名字" }
+    },
+    "required": ["name"]
+  }
+}

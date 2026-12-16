@@ -347,8 +347,8 @@ public final class PluginInstaller {
         return plan;
     }
 
-    /** 依赖解析怎么看「已安装的」与「本地市场里的」 */
-    private PluginDependencies.Sources sources() {
+    /** 依赖解析怎么看「已安装的」与「本地市场里的」（只读：读安装记录和登记的市场；{@link PluginValidator} 也拿它解析依赖，不安装） */
+    PluginDependencies.Sources sources() {
         final List<Installed> installedNow = installed();
         return new PluginDependencies.Sources() {
             @Override public String installedVersion(String name) {
@@ -596,14 +596,16 @@ public final class PluginInstaller {
     }
 
     /** 解压结果：插件根目录（暂存目录本身，或它下面唯一的那个子目录）与文件数 */
-    private static final class Extracted {
+    /** 解压结果：插件根目录（暂存目录本身，或它下面唯一的那个子目录）与文件数。能力补齐 WP18：作者用的包体检（{@link PluginValidator}）也经它读离线包 */
+    static final class Extracted {
         final Path root;
         final int files;
         Extracted(Path root, int files) { this.root = root; this.files = files; }
     }
 
-    /** 先按 UTF-8 解条目名；解不出（没打 UTF-8 标记的系统代码页包）就清掉暂存目录，按备用字符集重来一遍 */
-    private Extracted extract(Path zip, Path staging) throws IOException {
+    /** 先按 UTF-8 解条目名；解不出（没打 UTF-8 标记的系统代码页包）就清掉暂存目录，按备用字符集重来一遍。
+     *  能力补齐 WP18 起包级可见：{@link PluginValidator} 体检离线包时走同一个解压例程（路径穿越、重名、大小上限一个口径） */
+    Extracted extract(Path zip, Path staging) throws IOException {
         try {
             return extract(zip, staging, StandardCharsets.UTF_8);
         } catch (IllegalArgumentException malformedName) {
@@ -878,7 +880,7 @@ public final class PluginInstaller {
         return object.has(key) && object.get(key).isJsonPrimitive() ? object.get(key).getAsString() : null;
     }
 
-    private static boolean safeSegment(String value) {
+    static boolean safeSegment(String value) {
         return value != null && value.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
                 && !".".equals(value) && !"..".equals(value);
     }

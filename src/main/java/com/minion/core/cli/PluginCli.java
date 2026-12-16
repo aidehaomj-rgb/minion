@@ -7,11 +7,13 @@ import com.minion.core.plugins.PluginInstaller;
 import com.minion.core.plugins.PluginManifest;
 import com.minion.core.plugins.PluginMarketplace;
 import com.minion.core.plugins.PluginUserConfig;
+import com.minion.core.plugins.PluginValidator;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -20,6 +22,7 @@ import java.util.Map;
 /**
  * {@code minion plugin config …}（能力补齐 WP16）：没有界面时管插件的用户配置——脚本、批处理、无人值守的机器上用。
  * 界面、无界面、SDK 读写的是同一份（{@link PluginConfigStore}）。
+ * {@code minion plugin validate …}（能力补齐 WP18）：作者 / 管理员用的包体检，见 {@link PluginValidator}。
  *
  * <pre>
  * minion plugin config &lt;插件名&gt;                          看它声明了哪些配置项、现在缺什么
@@ -27,11 +30,12 @@ import java.util.Map;
  * minion plugin config set &lt;插件名&gt; &lt;配置项&gt;              敏感项：从标准输入读第一行
  * minion plugin config unset &lt;插件名&gt; &lt;配置项&gt;
  * minion plugin config purge &lt;插件名&gt;                      抹掉它的全部配置与密钥
+ * minion plugin validate &lt;目录|.zip&gt;                     包体检：装不装得上、合不合打包脚本的规矩、装上去之后会怎样
  * </pre>
  *
  * <p>敏感项的值不接受写在命令行上（会留在 shell 历史和进程列表里）：写了就拒绝，退出码 1。
  * 清单里敏感项只显示有没有设置，保存成功也不回显值。出错是退出码 1 + stderr 上一句说明；成功 0。
- * 看清单时配置不齐（缺必填项）也是退出码 1，方便脚本判断。
+ * 看清单时配置不齐（缺必填项）也是退出码 1，方便脚本判断。体检不通过也是退出码 1。
  */
 public final class PluginCli {
 
@@ -43,7 +47,9 @@ public final class PluginCli {
             + "      minion plugin config unset <插件名> <配置项>\n"
             + "      minion plugin config purge <插件名>（抹掉它的全部配置与密钥）\n"
             + "      minion plugin data（有哪些数据目录、用了多少）｜minion plugin data show <插件名>｜"
-            + "minion plugin data purge <插件名>（删掉它的数据目录）";
+            + "minion plugin data purge <插件名>（删掉它的数据目录）\n"
+            + "      minion plugin validate <目录|.zip>（作者用的包体检：装不装得上、合不合打包脚本的规矩、装上去之后会怎样；"
+            + "合格 0，不合格 1）";
 
     public static int run(String[] args) {
         return run(args, jarDir(), System.out, System.err, System.in);
@@ -73,6 +79,7 @@ public final class PluginCli {
     private static int execute(String[] args, Path jarDir, java.io.PrintStream out, InputStream in) throws Exception {
         String[] rest = args == null ? new String[0] : args;
         if (rest.length >= 1 && "data".equals(rest[0])) return data(rest, jarDir, out);
+        if (rest.length >= 2 && "validate".equals(rest[0])) return validate(rest[1], jarDir, out);
         if (rest.length < 2 || !"config".equals(rest[0])) return usage(out);
         String sub = rest[1];
         String plugin = rest.length > 2 ? rest[2] : "";
@@ -92,6 +99,25 @@ public final class PluginCli {
             return 0;
         }
         return usage(out);
+    }
+
+    /**
+     * {@code minion plugin validate <目录|.zip>}（能力补齐 WP18）：作者 / 管理员用的包体检（{@link PluginValidator}）——
+     * 不安装、不执行任何脚本。体检通过 0；不通过 1；路径找不到 / 不成样子 1。结论打在标准输出上，一句一行
+     */
+    private static int validate(String target, Path jarDir, PrintStream out) throws IOException {
+        Path path;
+        try {
+            path = Paths.get(target);
+        } catch (java.nio.file.InvalidPathException unparsable) {
+            throw new IOException("路径不成样子: " + target);
+        }
+        Config config = Config.load(jarDir);
+        // 只要程序目录的两个口径（受信公钥、要不要强制验签）；不开正式的配置存储和密钥库——空跑用的都在临时目录里
+        PluginInstaller installer = new PluginInstaller(jarDir, new PluginMarketplace(jarDir), config.pluginsRequireSignature());
+        PluginValidator.Report report = PluginValidator.validate(installer, config.secretStoreV2(), path);
+        for (String line : report.lines()) out.println(line);
+        return report.valid() ? 0 : 1;
     }
 
     private static int usage(java.io.PrintStream out) {

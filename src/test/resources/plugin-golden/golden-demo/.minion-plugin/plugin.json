@@ -1,0 +1,18 @@
+{
+  "name": "golden-demo",
+  "version": "1.0.0",
+  "description": "golden：最小的合规插件包，也是作者模板（技能、命令、子代理、脚本工具、Hook、数据目录各一样）",
+  "author": "minion",
+  "license": "MIT",
+  "keywords": ["golden", "template"],
+  "apiVersion": "1",
+  "minionVersion": ">=2.4.0",
+  "pluginData": true,
+  "permissions": {
+    "fsRead": ["workspace"],
+    "fsWrite": ["workspace"],
+    "exec": true,
+    "network": [],
+    "mcp": false
+  }
+}
