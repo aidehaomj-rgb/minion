@@ -16,6 +16,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
@@ -38,6 +39,10 @@ public class SdkDuplexResumeTest {
         volatile Runnable beforeUserTurnEnds;
         /** 2026-12-17 审计 P1-2：这一轮的 Future 结束之后协议层会来补问——这里直接再请求一次续接（真实装配里是核心来问） */
         volatile java.util.function.LongConsumer retry = generation -> { };
+        /** 2026-12-17 复核：这一轮续接收尾、返回之前要办的事（子 Agent 在它最后一个安全点之后返回，就落在这里） */
+        volatile Runnable beforeResumeTurnEnds;
+        /** 核心里每个任务的续接上限（TaskState.NOTIFICATION_CONTINUATION_LIMIT）；默认不设限，已有的用例不受影响 */
+        volatile int continuationLimit = Integer.MAX_VALUE;
 
         private void enter() { widest.getAndUpdate(w -> Math.max(w, inFlight.incrementAndGet())); }
         private void exit() { inFlight.decrementAndGet(); }
@@ -58,7 +63,7 @@ public class SdkDuplexResumeTest {
         @Override public void interrupt() { }
         @Override public String setPermissionMode(String mode) { return null; }
         @Override public String setModel(String model) { return null; }
-        @Override public boolean notificationContinuationAvailable() { return available; }
+        @Override public boolean notificationContinuationAvailable() { return available && resumes.size() < continuationLimit; }
         @Override public boolean runNotificationContinuationTurn(long generation) {
             resumes.add(generation);
             resumeStarted.countDown();
@@ -66,6 +71,7 @@ public class SdkDuplexResumeTest {
             try { if (blockResumeOn != null) blockResumeOn.await(20, TimeUnit.SECONDS); }
             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
             finally { exit(); }
+            if (beforeResumeTurnEnds != null) beforeResumeTurnEnds.run();
             return true;
         }
     }
@@ -195,6 +201,9 @@ public class SdkDuplexResumeTest {
             if (!run.duplex.resumeOnChildReturn("sess-test", 5)) declinedDuringTurn.incrementAndGet();
         };
         run.engine.retry = generation -> run.duplex.resumeOnChildReturn("sess-test", 5);
+        // 2026-12-17 复核：续接轮收尾之后协议层也会补问。真实核心在这一批通知被接下、处理完之后就不再有待处理的（同一个任务最多 3 次）；
+        // 脚本引擎的补问却只会一味再请求，不设上限就会一轮接一轮。这里用「这个任务只续接一次」表示「没有下一批」
+        run.engine.continuationLimit = 1;
         int exit = run.drive(r -> {
             initialize(r);
             r.in.send("{\"type\":\"user\",\"content\":\"第一问\"}");
@@ -207,6 +216,44 @@ public class SdkDuplexResumeTest {
         assertEquals("收尾之后补问的那一次排上了续接轮", java.util.Collections.singletonList(5L), run.engine.resumes);
         assertEquals("用户回合只有最初那一次", java.util.Collections.singletonList("第一问"), run.engine.prompts);
         assertEquals("两轮之间回到过空闲", Arrays.asList("idle", "running", "idle", "running", "idle"), run.transitions());
+        assertEquals("全程串行", 1, run.engine.widest.get());
+    }
+
+    /** 2026-12-17 复核：子 Agent 分批返回，每一批都落在上一轮的最后一个安全点之后（那一轮收尾时才到）。
+     *  续接轮收尾时也要让核心补问一遍（runResumeTurn 的 finally）——以前只有用户回合收尾时补问，第二批之后的通知就留在台账里，
+     *  SDK 不再开下一轮。这里四批：第一批落在用户回合的收尾（第一批的 P1-2 修复管它），后三批各落在上一轮续接的收尾；
+     *  前三批各续接一轮、全程串行；第 4 批到的时候续接次数已经到了核心的上限（3 次），不再开。 */
+    @Test public void eachBatchArrivingAfterAResumesLastSafePointIsResumedInTurnUpToTheLimit() throws Exception {
+        Run run = new Run();
+        run.engine.continuationLimit = com.minion.core.agent.TaskState.NOTIFICATION_CONTINUATION_LIMIT;
+        final AtomicLong arrived = new AtomicLong();
+        final AtomicInteger declinedInUserTurn = new AtomicInteger(), declinedInResume = new AtomicInteger();
+        run.engine.retry = generation -> run.duplex.resumeOnChildReturn("sess-test", arrived.get());
+        run.engine.beforeUserTurnEnds = () -> {                   // 第一批：用户回合的最后一个安全点之后才返回
+            arrived.set(1);
+            if (!run.duplex.resumeOnChildReturn("sess-test", 1)) declinedInUserTurn.incrementAndGet();
+        };
+        run.engine.beforeResumeTurnEnds = () -> {                 // 以后每一批：上一轮续接的最后一个安全点之后才返回
+            long batch = run.engine.resumes.get(run.engine.resumes.size() - 1) + 1;
+            arrived.set(batch);
+            if (!run.duplex.resumeOnChildReturn("sess-test", batch)) declinedInResume.incrementAndGet();
+        };
+        int exit = run.drive(r -> {
+            initialize(r);
+            r.in.send("{\"type\":\"user\",\"content\":\"第一问\"}");
+            r.waitFor("\"type\":\"result\"", 4);                  // 用户回合 + 三轮续接
+            r.awaitTurnQueueDrained();
+        });
+        String output = run.captured.toString("UTF-8");
+        assertEquals(output, 0, exit);
+        assertEquals("四批里前三批各续接一轮", Arrays.asList(1L, 2L, 3L), run.engine.resumes);
+        assertEquals("第一批落在用户回合收尾时：当时接不下，靠用户回合收尾后的补问", 1, declinedInUserTurn.get());
+        assertEquals("后三批（2、3、4）落在续接收尾时：当时都接不下，靠续接收尾之后的补问", 3, declinedInResume.get());
+        assertEquals("用户回合只有最初那一次", java.util.Collections.singletonList("第一问"), run.engine.prompts);
+        assertEquals("用户回合 + 三轮续接各一个结果；第 4 批没有开出第 4 轮", 4, run.results().size());
+        for (JsonObject result : run.results()) assertFalse(result.toString(), result.get("is_error").getAsBoolean());
+        assertEquals("每两轮之间都回到过空闲", Arrays.asList("idle", "running", "idle", "running", "idle", "running", "idle", "running", "idle"),
+                run.transitions());
         assertEquals("全程串行", 1, run.engine.widest.get());
     }
 

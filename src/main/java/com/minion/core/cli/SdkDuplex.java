@@ -202,7 +202,9 @@ public final class SdkDuplex {
         } catch (java.util.concurrent.RejectedExecutionException closing) { /* 宿主已断连：通知留在台账里 */ }
     }
 
-    /** 续接轮（轮次线程）：收尾和用户回合一样——assistant + result，回到 idle。 */
+    /** 续接轮（轮次线程）：收尾和用户回合一样——assistant + result，回到 idle。
+     *  2026-12-17 复核：收尾时同样要补问续接（{@link #recheckAfterTurn}）。子 Agent 在上一轮续接的最后一个安全点之后返回时，
+     *  这一轮还在收尾、接不下；以前只有用户回合收尾才补问，第二批之后的通知就留在台账里，SDK 不再开下一轮。 */
     private void runResumeTurn(long generation) {
         if (resumeSuperseded.get()) return;
         long start = System.currentTimeMillis();
@@ -220,6 +222,7 @@ public final class SdkDuplex {
             System.err.println("[sdk] 续接轮执行异常: " + e.getMessage());
         } finally {
             protocol.sessionStateChanged(engine.sessionId(), "idle");
+            recheckAfterTurn();                                    // 续接轮收尾也补问（2026-12-17 复核）
         }
     }
 
