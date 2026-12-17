@@ -108,8 +108,16 @@ public final class DiagnosticsTool implements Tool {
         // 出自同一处（ContextStrategy）；这里只报不改
         sb.append(contextStrategyLines(config));
         sb.append("日志: ").append(DiagnosticLog.file() == null ? "未初始化" : DiagnosticLog.file()).append('\n');
+        // 2026-12-17 审计：model.json 迁移前的备份里是旧的明文密钥。和界面 /doctor 的「明文备份」一行是同一句话
+        sb.append(plaintextBackupLine(jarDir));
         sb.append("模型连通性: 请发送一条测试消息；API错误会进入诊断日志（密钥已脱敏）\n");
         return SecretRedactor.redact(sb.toString()).trim();
+    }
+
+    /** 命令行 doctor 里迁移前备份的一行：备份在就提醒（不自动删），不在说无。单独成方法：核对这一行不必真的去探测环境 */
+    static String plaintextBackupLine(Path jarDir) {
+        String warning = com.minion.core.config.ModelManager.plaintextBackupWarning(jarDir);
+        return "明文备份: " + (warning == null ? "无" : "[提示] " + warning) + '\n';
     }
 
     /** 命令行 doctor 里上下文策略的几行（能力补齐 WP7）：说明 + 假开启告警 + microcompact 提示。

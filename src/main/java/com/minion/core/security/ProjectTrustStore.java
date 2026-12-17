@@ -29,6 +29,10 @@ import java.util.TreeMap;
  * <p><b>fail-closed</b>：trust.json 损坏/无法解析/自身为符号链接 → {@link #corrupted()}=true，
  * 一律不信任；下次 {@link #approve} 整体重写即修复（旧记录作废，逐项重新批准——宁可多问一次）。
  * 内置组件不进本库，不因自身更新自动获得项目配置权限。
+ *
+ * <p><b>旧记录里的明文（2026-12-17 审计）</b>：2026-12-13 WP3 之前批准的 MCP 服务器把启动参数原样记在 preview 里，
+ * 写在参数里的密钥就一直留在 trust.json 里（mcp.json 里的早收进密钥库了）。读入时从第一个带凭据的词起截掉，
+ * 文件跟着重写（{@link #cutLegacyPreview}）；指纹和批准时间不动
  */
 public final class ProjectTrustStore {
 
@@ -212,6 +216,7 @@ public final class ProjectTrustStore {
         entries.clear();
         corrupted = false;
         if (!Files.isRegularFile(file)) return;                 // 无文件=空库（正常首启）
+        boolean cut = false;
         try {
             if (Files.isSymbolicLink(file) || Files.size(file) > MAX_FILE_BYTES) {
                 corrupted = true;                               // 信任库自身被链接替换 → 拒绝
@@ -228,6 +233,9 @@ public final class ProjectTrustStore {
                     if (r.getKey() == null || r.getValue() == null) continue;
                     if (r.getValue().fingerprint == null
                             || !r.getValue().fingerprint.matches("[0-9a-f]{64}")) continue;   // 畸形记录丢弃
+                    String recorded = r.getValue().preview;
+                    r.getValue().preview = cutLegacyPreview(e.getKey(), recorded);
+                    if (!java.util.Objects.equals(recorded, r.getValue().preview)) cut = true;
                     clean.put(r.getKey(), r.getValue());
                 }
                 entries.put(e.getKey(), clean);
@@ -235,6 +243,27 @@ public final class ProjectTrustStore {
         } catch (Exception malformed) {
             corrupted = true;                                   // 解析失败 fail-closed
         }
+        if (cut && !corrupted) persist();   // 旧记录摘要里的明文只在内存里截掉不够：文件里也得换掉（只在这种情况下写）
+    }
+
+    /**
+     * 旧记录的展示摘要里从第一个带凭据的词起截掉（认法在 {@link ArgSecrets#carriesSecret}），后面的词一并不留——
+     * 摘要里的参数是按空格拼起来的，带空格的参数已经分不开，留一半等于没截。只管 MCP（{@link TrustedExecutable#TYPE_MCP}）：
+     * 别的类型的摘要就是命令本身，不在凭据迁移的范围里。没有凭据时原样返回
+     */
+    static String cutLegacyPreview(String type, String preview) {
+        if (preview == null || !TrustedExecutable.TYPE_MCP.equals(type)) return preview;
+        String[] words = preview.split(" ");
+        for (int i = 0; i < words.length; i++) {
+            if (!ArgSecrets.carriesSecret(words[i])) continue;
+            StringBuilder out = new StringBuilder();
+            for (int k = 0; k < i; k++) {
+                if (out.length() > 0) out.append(' ');
+                out.append(words[k]);
+            }
+            return out.append("…（后面的参数含凭据，已略去）").toString();
+        }
+        return preview;
     }
 
     /** 原子写：tmp + ATOMIC_MOVE（失败退回普通 REPLACE_EXISTING）；写失败仅告警（下次批准重试） */

@@ -292,7 +292,7 @@ com.minion
   - 迁移：启动读入时，文件里还是旧明文的格先转存密钥库，再把文件上那一格改成引用并原子写回（`.tmp` + move）。之后每次保存，内存里的明文转存密钥库后只落引用。解不开的引用（密钥库条目丢了）在内存里是空串，落盘时占位原样保留——密钥库恢复后还能解开，用户重新填写则写回同一个密钥名下。
   - 回退：密钥库不可用（DPAPI 不可用又没设主密码）时读写自动退回明文，不丢配置；配置键 `credentials.protect=false` 关掉整套收口（回旧行为），此时读到的引用会被还原成明文写回文件。没接密钥库的单参 `ToolStore.load / McpStore.load` 仍是明文。
   - 装配：`SecretStore.shared(jarDir, v2)` 按 jar 目录共用一个实例，`Main` / `HeadlessRunner` / `SessionManager` 里的密钥库是同一个。`DiagnosticLog` 在 `Main` 里提前到配置读入之前初始化，迁移与回退的告警不再丢。
-  - 可见性：`/doctor` 多了「凭据引用」一行——解不开的引用（点名 `tools.json` / `mcp.json` 与条数）、密钥库退回明文的原因、或回退开关关着的状态。`Secrets` 工具不列 `cred.` 条目、也拒绝经它改删（改了会被下一次保存覆盖，删了会让对应密码变空）。
+  - 可见性：`/doctor` 多了「凭据引用」一行——解不开的引用（点名 `tools.json` / `mcp.json` 与条数）、密钥库退回明文的原因、或回退开关关着的状态。`Secrets` 工具不列 `cred.` 条目、也拒绝经它改删（改了会被下一次保存覆盖，删了会让对应密码变空）。另有一行「明文备份」（2026-12-17 审计）：`model.json.pre-secrets.bak` 还在就提醒确认后手动删除，不自动删，命令行 `doctor` 有同一句。启动参数里认凭据的名单和写法在 `ArgSecrets` 一处（名单里的选项——等号 / 冒号 / 下一个参数三种写法，凭据类的头，`--auth` 后面的凭据，带凭据的地址和 `键=值` 连接串），`McpStore` 找敏感格、这一行的计数、旧 `trust.json` 里 MCP 记录的 preview 清理都走它。
   - 升级影响：首次启动会把现有明文就地迁移。`.minion/master.key` 与 `secrets.json` 绑定当前 Windows 用户与电脑——把整个安装目录拷到别的机器或别的用户名下，凭据解不开，要重新填写（`Import-Old-Settings.ps1` 为此补上 `master.key` 的拷贝）。要把 `tools.json` 连同密码分发到多台机器时，先设 `credentials.protect=false`。MCP stdio 的启动参数、`model.json` 的 apiKey 不在本次范围内，仍是明文。
 
 ## 内网效能升级 Phase 1（2026-12-07）

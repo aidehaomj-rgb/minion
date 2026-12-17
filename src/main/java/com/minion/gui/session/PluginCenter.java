@@ -716,6 +716,11 @@ final class PluginCenter {
             }
             return problems.isEmpty() ? "无解不开的凭据" : "[警告] " + String.join("；", problems);
         });
+        check(out, "明文备份", () -> {
+            // 2026-12-17 审计：model.json 迁移前的备份里是旧的明文密钥，迁移之后没人管它就一直留在磁盘上。只提醒，不自动删
+            String warning = manager.models() == null ? null : manager.models().plaintextBackupWarning();
+            return warning == null ? "无" : "[提示] " + warning;
+        });
         check(out, "企业锁定键", () -> {
             // 2026-12-13 WP4：企业策略 management.lockedKeys 锁定的键只认企业策略给的值。
             // 这一行列出锁了哪些（值照 /config 的口径脱敏）、哪些来源被忽略、策略里的毛病

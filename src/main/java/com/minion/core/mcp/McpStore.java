@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.minion.core.security.ArgSecrets;
 import com.minion.core.security.CredentialProtector;
 import com.minion.core.security.CredentialProtector.Slot;
 import com.minion.core.security.SecretRef;
@@ -26,7 +27,11 @@ import java.util.Map;
  * 旧版本的明文文件读入时自动迁移并写回；没接密钥库（{@link #load(Path)}）或密钥库不可用时保持明文。
  *
  * <p>2026-12-13 WP3：启动参数里写明白的凭据选项（{@code --api-key=值}、{@code --token 值} 这一类的名单，见
- * {@link #optionName}）和带口令 / 密钥参数的地址、连接串同样收口。信任指纹改按 {@link #declared} 的落盘声明算。
+ * {@link ArgSecrets#secretOption}）和带口令 / 密钥参数的地址、连接串同样收口。信任指纹改按 {@link #declared} 的落盘声明算。
+ *
+ * <p>2026-12-17 审计：认法收到 {@link ArgSecrets} 一处，补上以前不收的几种写法——冒号写法（{@code --api-key:值}）、
+ * {@code --header "Authorization: Bearer …"}、{@code --auth} 后面的凭据（认证方式不动）、{@code Password=…;} 这样的连接串。
+ * 以前这几种写法的密钥留在 mcp.json 里，信任指纹又按「收了口的声明」算，等于明文落盘又不在声明里
  */
 public class McpStore {
 
@@ -40,27 +45,6 @@ public class McpStore {
     private static final CredentialProtector.Slots CREDENTIAL_SLOTS = new CredentialProtector.Slots() {
         @Override public List<Slot> of(JsonElement tree) { return credentialSlots(tree); }
     };
-
-    /** 启动参数里算凭据的选项名，按去掉短横线和下划线的样子比：--api-key、--apikey、--API_KEY、--AccessToken 都算。
-     *  整个名字比：--key、--keyring、--keyboard、--private-key-file、--token-file 这些普通参数里有 key、有 token 也不动 */
-    private static final Map<String, String> SECRET_OPTIONS = named(
-            "api-key", "apikey", "token", "access-token", "auth-token", "bearer-token", "secret", "password", "passwd");
-
-    /** 地址查询串里算凭据的参数名（同一套比法） */
-    private static final Map<String, String> SECRET_QUERY = named(
-            "api-key", "apikey", "access-token", "auth-token", "token", "secret", "client-secret",
-            "password", "passwd", "sig", "signature");
-
-    /** 名单：去掉短横线和下划线后的名字 -> 名单里的写法 */
-    private static Map<String, String> named(String... names) {
-        Map<String, String> out = new HashMap<String, String>();
-        for (String name : names) if (!out.containsKey(squash(name))) out.put(squash(name), name);
-        return out;
-    }
-
-    /** 地址 / 连接串的开头：scheme://，允许 jdbc:mysql:// 这类「前缀:」套在前面 */
-    private static final java.util.regex.Pattern SCHEME = java.util.regex.Pattern.compile(
-            "^[A-Za-z][A-Za-z0-9+.-]*(?::[A-Za-z][A-Za-z0-9+.-]*)*://");
 
     private McpStore(Path file, CredentialProtector credentials) {
         this.file = file;
@@ -197,8 +181,9 @@ public class McpStore {
     }
 
     /**
-     * 地址一格 + 启动参数里的凭据格。密钥名取自值本身的格（引用里的名字、打码后的地址）都带一个结构位置上的备用名：
-     * 值解不开、内存里是空串时推不出原来的名字，占位靠备用名找回（否则一存盘就把那一格写成空串）
+     * 地址一格 + 启动参数里的凭据格。密钥名取自值本身的格（引用里的名字、打码后的地址 / 连接串）都带一个结构位置上的备用名：
+     * 值解不开、内存里是空串时推不出原来的名字，占位靠备用名找回（否则一存盘就把那一格写成空串）。
+     * 认法在 {@link ArgSecrets#find}：名单里的选项带出来的值只收值（选项名、头的名字留在文件里），地址 / 连接串整个一格
      */
     private static List<Slot> argSlots(JsonObject server, String base) {
         List<Slot> slots = new ArrayList<Slot>();
@@ -209,25 +194,25 @@ public class McpStore {
         }
         if (!server.has("args") || !server.get("args").isJsonArray()) return slots;
         JsonArray args = server.getAsJsonArray("args");
+        List<String> texts = new ArrayList<String>();
+        for (JsonElement e : args) texts.add(isString(e) ? e.getAsString() : null);
+        ArgSecrets.Spot spot = ArgSecrets.find(texts, 0);
         for (int i = 0; i < args.size(); i++) {
+            if (spot != null && spot.index < i) spot = ArgSecrets.find(texts, i);
             String alias = SecretRef.name(base, "a", "at" + i);
-            String option = optionName(args.get(i));
-            if (option != null) {
-                String element = text(args.get(i));
-                int eq = element.indexOf('=');
-                if (eq >= 0) {   // --api-key=值：只收等号后面的值，选项名留在文件里
-                    slots.add(Slot.of(args, i, element.substring(0, eq + 1), "",
-                            reference(element.substring(eq + 1), SecretRef.name(base, "a", i + "-" + SecretRef.slug(option))), alias));
-                } else if (i + 1 < args.size() && isString(args.get(i + 1)) && !looksLikeOption(text(args.get(i + 1)))) {
-                    i++;        // --token 值：值在下一个元素里
-                    slots.add(Slot.of(args, i, "", "",
-                            reference(text(args.get(i)), SecretRef.name(base, "a", i + "-" + SecretRef.slug(option))),
-                            SecretRef.name(base, "a", "at" + i)));
+            if (spot != null && spot.index == i) {
+                String element = texts.get(i);
+                if (spot.option != null) {   // --api-key=值、--header Authorization: 值：只收值，前面的留在文件里
+                    slots.add(Slot.of(args, i, element.substring(0, spot.from), "",
+                            reference(element.substring(spot.from), SecretRef.name(base, "a", i + "-" + SecretRef.slug(spot.option))), alias));
+                } else {                     // 带凭据的地址 / 连接串整个一格，或者已经是引用
+                    slots.add(Slot.of(args, i, "", "", standalone(element, base + ".a." + i + "-", alias), alias));
                 }
+                spot = ArgSecrets.find(texts, i + 1);
                 continue;
             }
-            if (isString(args.get(i))) {   // 不在凭据选项后面的：看是不是带凭据的地址 / 连接串，或者是解不开后留下的空位
-                String ref = standalone(text(args.get(i)), base + ".a." + i + "-", alias);
+            if (isString(args.get(i))) {     // 空串按备用名收进来：它可能是解不开后留下的空位（真要是本来就空着，收进来也不做任何事）
+                String ref = standalone(texts.get(i), base + ".a." + i + "-", alias);
                 if (ref != null) slots.add(Slot.of(args, i, "", "", ref, alias));
             }
         }
@@ -242,98 +227,37 @@ public class McpStore {
 
     /**
      * 一格独立的字符串该不该收（地址字段，或数组里的一个元素）：本身已经是引用的照用引用里的名字；
-     * 是带口令 / 密钥参数的地址、连接串的整格收起来，密钥名取自打码后的地址——换密钥名字不变，换主机、换参数名名字就变。
+     * 是带口令 / 密钥参数的地址、{@code Password=…;} 连接串的整格收起来，密钥名取自打码后的样子——换密钥名字不变，换主机、换参数名名字就变。
      * 空串按备用名收进来（它可能是解不开后留下的空位；真要是本来就空着，收进来也不做任何事）。别的返回 null
      */
     private static String standalone(String text, String prefix, String alias) {
         String referenced = SecretRef.parse(text);
         if (referenced != null) return referenced;
         String redacted = redactUrl(text);
+        if (redacted == null) redacted = ArgSecrets.redactPairs(text);
         if (redacted != null) return SecretRef.name(prefix, SecretRef.slug(redacted));
         return text.isEmpty() ? alias : null;
     }
 
-    /** 名单里的凭据选项：--api-key、--api-key=值、--token …；不是名单里的、不是字符串的都返回 null */
+    /** 名单里的凭据选项：--api-key、--api-key=值、--api-key:值、--token …；不是名单里的、不是字符串的都返回 null */
     static String optionName(JsonElement element) {
         return isString(element) ? optionName(element.getAsString()) : null;
     }
 
-    /** 启动参数里有没有写明白的凭据选项：有的话密钥是随命令行交给子进程的，本机进程列表里看得到（env 不会） */
+    /** 启动参数里有没有随命令行交给子进程的凭据：名单里的选项带的值、--header 里凭据类的头、--auth 后面的凭据、带口令的地址 / 连接串
+     *  （env 不会）。和找敏感格是同一份认法 */
     public static boolean hasSecretArgument(List<String> args) {
-        if (args == null) return false;
-        for (String arg : args) if (arg != null && optionName(arg) != null) return true;
-        return false;
+        return ArgSecrets.find(args, 0) != null;
     }
 
-    static String optionName(String text) {
-        if (text == null) return null;
-        text = text.trim();
-        if (!text.startsWith("-")) return null;
-        int eq = text.indexOf('=');
-        String name = squash(eq < 0 ? text : text.substring(0, eq));
-        while (name.startsWith("-")) name = name.substring(1);
-        return SECRET_OPTIONS.get(name);
-    }
+    static String optionName(String text) { return ArgSecrets.secretOption(text); }
 
-    /**
-     * 地址 / 连接串里带着凭据时返回打码后的样子（口令、密钥参数的值换成 ***），没有凭据返回 null。
-     * {@code scheme://user:pass@host/path?api_key=…#frag}
-     */
-    static String redactUrl(String text) {
-        if (text == null) return null;
-        String value = text.trim();
-        java.util.regex.Matcher head = SCHEME.matcher(value);
-        if (!head.find()) return null;   // 不是 scheme://… 的样子（jdbc:mysql:// 这类带前缀的也算）
-        int scheme = head.end() - 3;
-        int authorityStart = scheme + 3;
-        int authorityEnd = value.length();
-        for (int i = authorityStart; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c == '/' || c == '?' || c == '#') { authorityEnd = i; break; }
-        }
-        List<int[]> ranges = new ArrayList<int[]>();   // 要打码的区间 [start, end)，都在原文上
-        String authority = value.substring(authorityStart, authorityEnd);
-        int at = authority.lastIndexOf('@');
-        int colon = authority.indexOf(':');
-        if (at > 0 && colon >= 0 && colon < at && colon + 1 < at)
-            ranges.add(new int[]{authorityStart + colon + 1, authorityStart + at});   // user:pass@
-        int query = value.indexOf('?', authorityEnd);
-        if (query >= 0) {
-            int fragment = value.indexOf('#', query + 1);
-            if (fragment < 0) fragment = value.length();
-            int start = query + 1;
-            while (start < fragment) {
-                int amp = value.indexOf('&', start);
-                if (amp < 0 || amp > fragment) amp = fragment;
-                int eq = value.indexOf('=', start);
-                if (eq >= 0 && eq < amp && eq + 1 < amp && SECRET_QUERY.containsKey(squash(value.substring(start, eq))))
-                    ranges.add(new int[]{eq + 1, amp});
-                start = amp + 1;
-            }
-        }
-        if (ranges.isEmpty()) return null;
-        StringBuilder out = new StringBuilder(value);
-        for (int i = ranges.size() - 1; i >= 0; i--)   // 从右往左替换，前面的区间不会串位
-            out.replace(ranges.get(i)[0], ranges.get(i)[1], "***");
-        return out.toString();
-    }
-
-    /** 下一个参数像不像又一个选项（--verbose、-y）：像选项的说明上一个选项没有给值，不把它当密钥收 */
-    private static boolean looksLikeOption(String value) {
-        String text = value.trim();
-        return text.length() > 1 && text.charAt(0) == '-' && !Character.isDigit(text.charAt(1));
-    }
-
-    /** 名字的比较形态：不分大小写，短横线和下划线都不算（api-key、API_KEY、apiKey 是同一个名字） */
-    private static String squash(String name) {
-        return name.trim().toLowerCase(java.util.Locale.ROOT).replace("_", "").replace("-", "");
-    }
+    /** 地址 / 连接串里带着凭据时返回打码后的样子（口令、密钥参数的值换成 ***），没有凭据返回 null（认法在 {@link ArgSecrets}） */
+    static String redactUrl(String text) { return ArgSecrets.redactUrl(text); }
 
     private static boolean isString(JsonElement element) {
         return element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isString();
     }
-
-    private static String text(JsonElement element) { return element.getAsString(); }
 
     private static String string(JsonObject parent, String key) {
         return parent.has(key) && parent.get(key).isJsonPrimitive() ? parent.get(key).getAsString() : "";

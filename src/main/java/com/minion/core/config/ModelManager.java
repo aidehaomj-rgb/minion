@@ -206,6 +206,18 @@ public class ModelManager {
         }
     }
 
+    /** 这份 model.json 旁边的迁移前备份还在不在：在就有一句提醒（/doctor 用），没有返回 null */
+    public String plaintextBackupWarning() { return plaintextBackupWarning(file.getParent()); }
+
+    /**
+     * 迁移前备份的提醒（2026-12-17 审计）：{@value #PRE_SECRETS_BACKUP} 里是旧的明文密钥，迁移之后没人管它就一直留在磁盘上。
+     * 只提醒、不自动删——它是迁移出了问题时唯一的退路，删不删由用户定。备份不在返回 null
+     */
+    public static String plaintextBackupWarning(Path jarDir) {
+        if (jarDir == null || !Files.isRegularFile(jarDir.resolve(PRE_SECRETS_BACKUP))) return null;
+        return "迁移前备份 " + PRE_SECRETS_BACKUP + " 里是旧的明文密钥：确认各个模型都能用之后请手动删除（不删就一直留在磁盘上）";
+    }
+
     private static String string(JsonElement element, String key) {
         return element != null && element.isJsonObject() && element.getAsJsonObject().has(key)
                 && element.getAsJsonObject().get(key).isJsonPrimitive() ? element.getAsJsonObject().get(key).getAsString() : "";
