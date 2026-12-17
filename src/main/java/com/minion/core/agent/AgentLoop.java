@@ -2226,6 +2226,9 @@ public class AgentLoop {
                         ||!snapshot.localProof.isEmpty()
                         ||snapshot.hasSuccessfulMutation()
                         ||taskHasCurrentRevisionEvidence(stopRevision,false);
+                // 2026-12-17 审计修复第三批（开发说明 §10.3 第 4–6 步）：用户点名要的交付物（文件、测试）还没有证据、或者说好了分几部分的回答还不够数，
+                // 不经核验的直接交付不放行——没过不是「继续」的理由，往下交给核验器按语义核对（它拿得到逐项清单）。判定只有一份：StopGate.Snapshot#deliverablesSatisfied
+                boolean deliverablesMet=snapshot.deliverablesSatisfied(visibleCandidate);
                 boolean completionEvidenceReady=!snapshot.contract.action
                         ||(snapshot.contract.mutation?hasMutationEvidence:actionAlreadyEvidenced);
                 boolean prematureMidRunNarration=ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate)
@@ -2244,7 +2247,7 @@ public class AgentLoop {
                         && childDeliveryConfirmed
                         && !hasConcreteHumanDependency(visibleCandidate,snapshot.blocking);
                 if((executionMode==ExecutionMode.PLAN
-                        || executionMode==ExecutionMode.NORMAL && completionEvidenceReady)
+                        ||executionMode==ExecutionMode.NORMAL && completionEvidenceReady && deliverablesMet)
                         && directModeAnswer) {
                     if(executionMode==ExecutionMode.NORMAL&&snapshot.contract.mutation
                             &&snapshot.localProof.isEmpty()) {

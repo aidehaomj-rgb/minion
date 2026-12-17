@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** 结束审批分为可复用的本地验收和有语义疑问时的模型核验。 */
 public final class StopGate {
@@ -31,6 +32,9 @@ public final class StopGate {
             +"严格只返回JSON，完整复述taskId、ticket、version；字段status、kind、reason、nextStep、evidence为必填。"
             +"status仅completed/continue/waiting_user/unknown；kind仅answer/task；reason必须非空；continue的nextStep必须非空。"
             +"completionContract是程序从用户目标提取的最低证据要求；requiredAction不能只凭reply完成，requiredMutation不能只凭读取/状态查询完成。"
+            +"completionContract.deliverables是用户点名要的交付物，只核对这些、不扩大范围：files里accounted=false的是程序在证据里没看到这个文件名的"
+            +"（目标里的文件名可能是随口说的，要按语义核对是不是已经以别的名字交付；确实没有的不能判completed，nextStep里点名缺的是哪个）；"
+            +"tests=true而testsEvidenced=false是要了测试却没有任何运行或编写测试的收据，同样要核对；fileCount、answerParts是用户说了数量的，不够数的不能判completed。"
             +"evidence是输入receipts的ref或reply组成的字符串数组；completed必须引用证据，kind=task至少引用一个成功工具收据。"
             +"不得捏造引用。参考格式：{\"taskId\":\"原值\",\"ticket\":\"原值\",\"version\":\"原值\","
             +"\"status\":\"continue\",\"kind\":\"task\",\"reason\":\"仍有缺项\",\"nextStep\":\"核对并交付\",\"evidence\":[\"reply\"]}";
@@ -95,6 +99,12 @@ public final class StopGate {
         private final List<Receipt> receiptsAll;
         /** 这次快照核对过的文件此刻的 SHA-256：路径 → 实际哈希（只收 status=present 的） */
         private final Map<String,String> actualHashes=new HashMap<String,String>();
+        /** 文件事实里此刻在磁盘上的路径（status=present）：用户点名的交付物可能在这里 */
+        private final List<String> presentPaths=new ArrayList<String>();
+        /** 用户点名要的交付物（开发说明 §10.3 第 4 步，2026-12-17 审计修复第三批）；什么都没点名就是 {@link DeliverableContract#NONE} */
+        final DeliverableContract deliverables;
+        /** 这一轮之前已经交付的回复有几段（facts.earlierDeliveredReplies，和当前候选相同的 repetition 不算） */
+        private int earlierReplies;
         final CompletionContract contract;
         final List<String> localProof;
         final JsonArray uncertainSteps;
@@ -111,6 +121,7 @@ public final class StopGate {
                     &&facts.has("mode")&&Arrays.asList("explore","plan").contains(facts.get("mode").getAsString()));
             CompletionContract baseContract=CompletionContract.from(goal,guidance);
             this.contract=readOnlyScope?baseContract.withoutMutation():baseContract;
+            this.deliverables=DeliverableContract.from(goal,guidance);
             this.localProof=localProof;
             this.uncertainSteps=facts.has("uncertainSteps")?facts.getAsJsonArray("uncertainSteps"):new JsonArray();
             this.reviewedChildren=facts.has("reviewedChildren")?facts.get("reviewedChildren").getAsInt():0;
@@ -128,8 +139,15 @@ public final class StopGate {
                     if(!item.isJsonObject())continue;JsonObject file=item.getAsJsonObject();
                     if(file.has("path")&&text(file,"actualSha256")!=null&&"present".equals(text(file,"status")))
                         actualHashes.put(text(file,"path"),text(file,"actualSha256"));
+                    if(file.has("path")&&"present".equals(text(file,"status")))presentPaths.add(text(file,"path"));
                 }
             }
+            if(facts.has("earlierDeliveredReplies")&&facts.get("earlierDeliveredReplies").isJsonArray())
+                for(JsonElement item:facts.getAsJsonArray("earlierDeliveredReplies")) {
+                    if(!item.isJsonObject())continue;
+                    if(candidate!=null&&candidate.equals(string(item.getAsJsonObject(),"text")))continue;
+                    earlierReplies++;
+                }
             if(receipts!=null)for(Receipt r:receipts)
                 if(r!=null&&r.ok&&r.revision!=null&&r.revision==instructionRevision
                         &&!ProgressEvidencePolicy.controlOnly(r.tool,r.args))currentRevisionWork++;
@@ -146,6 +164,7 @@ public final class StopGate {
             JsonObject completionContract=new JsonObject();
             completionContract.addProperty("requiredAction",contract.action);
             completionContract.addProperty("requiredMutation",contract.mutation);
+            completionContract.add("deliverables",deliverableFacts());
             o.add("completionContract",completionContract);
             o.addProperty("factsTruncated",!o.get("facts").equals(facts));
             o.addProperty("candidate",preview(candidate,12000));
@@ -242,6 +261,140 @@ public final class StopGate {
             if(currentRevisionWork==0)return "当前修订（"+instructionRevision+"）下还没有任何成功的实际操作；旧修订的回执只证明当时发生过操作，不能证明最新要求已交付";
             return "旧修订的回执对应的产物已变更、缺失或无法核验，不能证明最新要求已交付";
         }
+        // ==================== 完成合同：用户点名要的交付物（开发说明 §10.3 第 4 步，2026-12-17 审计修复第三批）====================
+        /** 派活给子 Agent 的工具：参数里是任务说明（会把用户的目标原样带一遍），不能当「这个文件有人动过」的证据；它们的结果可以 */
+        private static final List<String> DISPATCH=Arrays.asList("task","AgentControl","TodoWrite","TodoRead","AskUserQuestion","SendMessage");
+        /** 测试文件的样子：tests/ 目录、test_x.py、x_test.go、x.spec.ts、x.test.js、XTest.java、Tests.cs */
+        private static final Pattern TEST_FILE=Pattern.compile(
+                "(?i)(?:^|[/\\\\\"])(?:tests?|__tests__|specs?)(?:[/\\\\\"]|$)|test_[^/\\\\\"]*\\.py|_test\\.(?:py|go|rb|js|ts)"
+                +"|\\.spec\\.[a-z]+|\\.test\\.[a-z]+|Test\\.(?:java|kt|cs|scala|groovy|php)|Tests?\\.(?:cs|kt|swift)");
+        /** 跑测试的命令：pytest、jest、mvn test、npm test、go test… */
+        private static final Pattern TEST_RUN=Pattern.compile(
+                "(?i)(?:^|[^a-z])(?:pytest|py\\.test|unittest|jest|vitest|mocha|phpunit|rspec|junit|tox|ctest)(?:[^a-z]|$)"
+                +"|\\b(?:mvn|mvnw|gradle|gradlew|go|cargo|dotnet|bun|deno)\\s+(?:\\S+\\s+)*test\\b"
+                +"|\\b(?:npm|yarn|pnpm)\\s+(?:run\\s+)?test\\b|\\bnpx\\s+(?:jest|vitest|mocha)\\b|\\bnode\\s+--test\\b"
+                +"|\\bpython\\d?\\s+-m\\s+(?:pytest|unittest)\\b");
+        /** 能跑命令的工具才看命令里有没有跑测试；写文件的工具参数里是正文，正文里出现 pytest 不算 */
+        private static final Pattern EXEC=Pattern.compile("(?i).*(bash|shell|build|validat|python|cmd|powershell|terminal|exec|run|script).*");
+        /**
+         * 用户点名要的交付物里，本地一条证据都没看到的。只看写得明白的（{@link DeliverableContract}），不猜：
+         * 点名要的文件，没有任何能算到当前修订头上的成功收据的参数 / 结果提到它，文件事实里也没有；
+         * 明确要了测试，没有任何运行测试或编写测试文件的成功收据。说了几个文件的数量不在这里卡（本地数不准，只给核验器看）
+         */
+        List<String> missingDeliverables() {
+            List<String> gaps=new ArrayList<String>();
+            for(String name:deliverables.files)
+                if(!accounted(name))gaps.add("文件 "+name+"（没有任何成功收据的参数或结果提到它，文件事实里也没有）");
+            if(deliverables.tests&&!testEvidence())gaps.add("测试（用户明确要求有测试，但没有任何运行或编写测试的成功收据）");
+            return gaps;
+        }
+        /** 不经核验的直接交付还要看「回答够不够数」：用户说了分几部分的回答，之前交付的段数加这一段还不够，就不直接交付 */
+        boolean answerPartsMissing(String visible) {
+            if(deliverables.parts<2||contract.action)return false;
+            return partsSeen(visible)<deliverables.parts;
+        }
+        /** 目前一共有得出几段：这一段回复里看得出几段，或者「之前交付的每段算一段 + 这一段」，取多的 */
+        int partsSeen(String visible) {
+            return Math.max(countParts(visible==null?"":visible),earlierReplies+1);
+        }
+        /** 直接交付（不经核验）要过的交付物一道：点名的都看到了、要的测试有证据、回答够数。没过不是「继续」的理由——交给核验器按语义核对 */
+        boolean deliverablesSatisfied(String visible) {
+            return missingDeliverables().isEmpty()&&!answerPartsMissing(visible);
+        }
+        /** 这个文件在能算到当前修订头上的成功证据里出现过：收据的参数 / 结果点到它、登记的文件版本、此刻在磁盘上的文件事实 */
+        private boolean accounted(String name) {
+            for(Receipt r:receiptsAll) {
+                if(r==null||!r.ok||!provesCurrentRevision(r))continue;
+                if(mentions(r,name))return true;
+                if(!ProgressEvidencePolicy.controlOnly(r.tool,r.args)&&r.file!=null&&r.file.path!=null&&pathEnds(r.file.path,name))return true;
+            }
+            for(String path:presentPaths)if(pathEnds(path,name))return true;
+            return false;
+        }
+        /** 这张成功收据有没有点到这个文件：参数里点到（派活 / 控制面工具的参数、写文件工具的正文里提到的不算），
+         *  或者结果里点到（子 Agent 的结果可以；读文件的结果是正文，不算） */
+        private boolean mentions(Receipt r,String name) {
+            if(r.args!=null&&!DISPATCH.contains(r.tool)&&!ProgressEvidencePolicy.controlOnly(r.tool,r.args)) {
+                if(com.minion.core.tools.TextEditTools.isTextEdit(r.tool)) {
+                    for(String value:pathValues(r.args))if(containsName(value,name))return true;
+                } else if(containsName(r.args,name))return true;
+            }
+            String tool=r.tool==null?"":r.tool.toLowerCase(Locale.ROOT);
+            if(tool.equals("read")||tool.endsWith("read"))return false;   // 读出来的正文里提到不算
+            return containsName(r.output,name);
+        }
+        /** 文本里点到这个文件名没有：前面紧挨着字母、数字、下划线、点、横线的是别的名字（a.md 不是 data.md 的一部分） */
+        private static boolean containsName(String text,String name) {
+            if(text==null||name==null)return false;
+            String lower=text.toLowerCase(Locale.ROOT);
+            int at=0;
+            while((at=lower.indexOf(name,at))>=0) {
+                boolean ownNameStart=at>0&&(Character.isLetterOrDigit(lower.charAt(at-1))||"_.-".indexOf(lower.charAt(at-1))>=0);
+                if(!ownNameStart)return true;
+                at++;
+            }
+            return false;
+        }
+        /** 路径指向的就是这个文件（a.md 不是 data.md，也不是 aa.md） */
+        private static boolean pathEnds(String file,String name) {
+            String path=slash(file);
+            return path.equals(name)||path.endsWith("/"+name);
+        }
+        /** 参数里路径类的值（path / file 这类键的字符串值）：写文件的工具，正文里提到的不算路径 */
+        private static List<String> pathValues(String args) {
+            List<String> values=new ArrayList<String>();
+            JsonObject o;
+            try {o=JsonParser.parseString(args).getAsJsonObject();}
+            catch(RuntimeException notAnObject){return values;}
+            for(Map.Entry<String,JsonElement> e:o.entrySet()) {
+                if(e.getValue()==null||!e.getValue().isJsonPrimitive()||!e.getValue().getAsJsonPrimitive().isString())continue;
+                String key=e.getKey().toLowerCase(Locale.ROOT);
+                if(!key.contains("path")&&!key.contains("file"))continue;
+                values.add(e.getValue().getAsString());
+            }
+            return values;
+        }
+        /** 有没有运行测试、或编写测试文件的成功收据（同样要能算到当前修订头上） */
+        boolean testEvidence() {
+            for(Receipt r:receiptsAll) {
+                if(r==null||!r.ok||!provesCurrentRevision(r)||ProgressEvidencePolicy.controlOnly(r.tool,r.args))continue;
+                boolean editor=com.minion.core.tools.TextEditTools.isTextEdit(r.tool);
+                if(editor&&r.args!=null&&writesTestFile(r.args))return true;   // 写了测试文件（只看路径参数，正文里提到 tests/ 不算）
+                if(EXEC.matcher(r.tool==null?"":r.tool).matches()&&r.args!=null&&TEST_RUN.matcher(r.args).find())return true;   // 跑了测试
+            }
+            return false;
+        }
+        private static String slash(String path){return path.replace('\\','/').toLowerCase(Locale.ROOT);}
+        /** 写文件的工具这一笔写的路径是不是测试文件：只看 path / file 这类参数的值 */
+        private static boolean writesTestFile(String args) {
+            for(String value:pathValues(args))if(value.length()<1024&&TEST_FILE.matcher(slash(value)).find())return true;
+            return false;
+        }
+        /** 给核验器看的交付物清单：点名的文件有没有在证据里看到、要的测试有没有证据、说了几个文件 / 分几部分。只列用户要求的 */
+        private JsonObject deliverableFacts() {
+            JsonObject out=new JsonObject();JsonArray files=new JsonArray();
+            for(String name:deliverables.files){JsonObject f=new JsonObject();f.addProperty("name",name);f.addProperty("accounted",accounted(name));files.add(f);}
+            out.add("files",files);
+            if(deliverables.fileCount>0)out.addProperty("fileCount",deliverables.fileCount);
+            if(deliverables.parts>0)out.addProperty("answerParts",deliverables.parts);
+            out.addProperty("tests",deliverables.tests);
+            if(deliverables.tests)out.addProperty("testsEvidenced",testEvidence());
+            return out;
+        }
+        /** 回答看得出几段：标题、编号起头的行、（前两者都没有时）项目符号或空行隔开的段，取最多的那一种 */
+        static int countParts(String text) {
+            int headings=0,numbered=0,bullets=0,blocks=0;boolean inBlock=false;
+            for(String line:text.split("\\r?\\n")) {
+                String t=line.trim();
+                if(t.isEmpty()){inBlock=false;continue;}
+                blocks+=inBlock?0:1;inBlock=true;
+                if(t.matches("(?s)^#{1,6}\\s.*"))headings++;
+                else if(t.matches("(?s)^(?:\\d+[.、)）]|[一二三四五六七八九十]+、|第[一二三四五六七八九十\\d]+[部分项节]).*"))numbered++;
+                else if(t.matches("(?s)^[-*+]\\s.*"))bullets++;
+            }
+            int most=Math.max(headings,numbered);
+            return most>0?most:Math.max(bullets,blocks);
+        }
         static final String STALE_EVIDENCE_NEXT_STEP="按最新要求核对旧回执对应的产物是否仍然适用：仍然适用的，用只读方式（Read / ArtifactVerification / 状态查询）"
                 +"在当前修订下复核一次并引用该回执；已被新要求取代或缺失的，按新要求重新生成。不要重复执行有副作用的旧操作";
     }
@@ -252,7 +405,7 @@ public final class StopGate {
     }
     static Decision locallyCompleted(Snapshot s,List<String> proof) {
         if(!s.contract.action||proof.isEmpty()||!s.blocking.isEmpty()||!s.outputArtifactProblem.isEmpty()
-                ||s.explicitNextAction)return null;
+                ||s.explicitNextAction||!s.missingDeliverables().isEmpty())return null;
         Decision d=Decision.unknown(s,"当前修订的验收证据仍有效，直接复用已完成的验证");
         d.status="completed";d.source="local_evidence";d.valid=true;
         d.evidence.add("reply");d.evidence.addAll(proof);
@@ -384,7 +537,7 @@ public final class StopGate {
      */
     static boolean pureAnswerMayCompleteLocally(Snapshot snapshot,String visibleCandidate,List<Receipt> turnReceipts,
             boolean prematureMidRunNarration,boolean childDeliveryConfirmed) {
-        if(snapshot.contract.action||snapshot.contract.mutation||!snapshot.blocking.isEmpty()
+        if(snapshot.contract.action||snapshot.contract.mutation||!snapshot.deliverablesSatisfied(visibleCandidate)||!snapshot.blocking.isEmpty()
                 ||!snapshot.outputArtifactProblem.isEmpty()||snapshot.uncertainSteps.size()>0||snapshot.explicitNextAction
                 ||!childDeliveryConfirmed||prematureMidRunNarration) return false;
         String visible=visibleCandidate==null?"":visibleCandidate;

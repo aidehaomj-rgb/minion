@@ -62,9 +62,7 @@ final class CompletionContract {
         boolean chainedWork=lower.matches("(?s).*(?:然后|再|并|同时|之后).*(?:开发|修改|修复|完善|生成|创建|实现|撰写|编写|制作|导出|build|fix|implement).*" );
         boolean explicitDeliverable = !QUESTION.matcher(lower).matches()
                 && lower.matches("(?s).*(?:生成|制作|撰写|编写|导出|写入|保存为|输出为)[^。！？!?]{0,24}(?:word|docx|ppt|pptx|excel|xlsx|pdf|markdown|报告|文档|表格|方案|幻灯片).*");
-        if (!chainedWork && !explicitDeliverable && (QUESTION.matcher(lower).matches() || lower.matches("(?s).*(?:需要|有哪些|是什么|是什么样的)(?:什么)?(?:步骤|方法|方式|条件|差距|风险).*")))
-            return new CompletionContract(false, false);
-        if (lower.startsWith("只解释") || lower.startsWith("只回答")) return new CompletionContract(false, false);
+        if (questionOnly(lower,chainedWork,explicitDeliverable)) return new CompletionContract(false, false);
         String operative=withoutProhibitions(lower);
         boolean graphic = operative.matches("(?s).*(?:绘制|绘图|画图|出图|渲染|画.{0,8}(?:流程图|信息图|图表|封面|海报)).*");
         boolean action = graphic || OPERATION.matcher(operative).find();
@@ -73,6 +71,27 @@ final class CompletionContract {
                 &&operative.matches("(?s).*(?:生成|给出|整理|形成|输出)[^。！？!?]{0,16}(?:说明|解释|结论|摘要|建议|意见|答复).*");
         boolean mutation = action && !textualOnly && (graphic || MUTATION.matcher(operative).find());
         return new CompletionContract(action, mutation);
+    }
+
+    /**
+     * 这一句是不是只在问、不是要人去做（2026-12-17 审计修复第三批从 {@link #single} 里原样提出来，判定没变）：
+     * 问做法 / 是什么（「如何生成 report.xlsx？」——后面没再接要做的事、也没明说交付物），或开头就是「只解释 / 只回答」。
+     * {@link DeliverableContract} 据此不把问到的文件名、测试当成点名要的交付物。
+     */
+    static boolean asksQuestion(String goal) {
+        String source = goal == null ? "" : goal.trim();
+        if (source.isEmpty()) return false;
+        String lower = source.toLowerCase(Locale.ROOT);
+        return questionOnly(lower,
+                lower.matches("(?s).*(?:然后|再|并|同时|之后).*(?:开发|修改|修复|完善|生成|创建|实现|撰写|编写|制作|导出|build|fix|implement).*" ),
+                !QUESTION.matcher(lower).matches()
+                        && lower.matches("(?s).*(?:生成|制作|撰写|编写|导出|写入|保存为|输出为)[^。！？!?]{0,24}(?:word|docx|ppt|pptx|excel|xlsx|pdf|markdown|报告|文档|表格|方案|幻灯片).*"));
+    }
+    /** {@link #single} 里原来那两个判断，原样搬过来：问做法 / 是什么（后面没再接要做的事、也没明说交付物），或开头就是「只解释 / 只回答」 */
+    private static boolean questionOnly(String lower,boolean chainedWork,boolean explicitDeliverable) {
+        if (!chainedWork && !explicitDeliverable && (QUESTION.matcher(lower).matches() || lower.matches("(?s).*(?:需要|有哪些|是什么|是什么样的)(?:什么)?(?:步骤|方法|方式|条件|差距|风险).*")))
+            return true;
+        return lower.startsWith("只解释") || lower.startsWith("只回答");
     }
 
     private static String withoutProhibitions(String text) {
