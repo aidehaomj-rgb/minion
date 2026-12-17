@@ -37,6 +37,23 @@ final class CompletionContract {
                 || value.matches("(?s).*(?:只|仅)(?:回答|解释|分析|检查|核对|查看|阅读|给出方案|给出建议|告诉我结论).*"));
     }
 
+    /** 这次补充是否让此前修订下的回执不再能直接当作交付证据（2026-12-17 审计 P1-1）。只用于证据适用性，
+     *  不改变交付合同（{@link #from}）的推导。比 {@link #explicitScopeReplacement} 多认两种写法——
+     *  句中另起「改成 / 换成 / 改为 / 改用…」；先取消再说新做法（「不要 A 了，生成 B」「不用写报告了，直接给结论」）。
+     *  单纯的约束（「不要修改原始数据」）不算。 */
+    static boolean supersedesPriorEvidence(String text) {
+        if(text==null)return false;
+        if(explicitScopeReplacement(text))return true;
+        boolean cancelled=false,operated=false;
+        for(String raw:text.toLowerCase(Locale.ROOT).split("[，,。；;\\r\\n]")) {
+            String clause=raw.trim();
+            if(clause.matches("^(?:那|那么|就|请|还是|而是|现在|这次|接下来|目标|任务|要求)?(?:改为|改成|改做|换成|换做|替换为|替换成|改用).*"))return true;
+            if(clause.matches("^(?:不要|不用|不需要|无需|别|取消|放弃|去掉|删掉|去除|撤销).*"))cancelled=true;
+            if(clause.matches("^(?:请|现在|这次|接下来|那么|那|就|直接|改成|改为|换成)?(?:生成|创建|写|做|开发|实现|修改|修复|执行|运行|输出|导出|保存|交付|给我|告诉我).*"))operated=true;
+        }
+        return cancelled&&operated;
+    }
+
     private static CompletionContract single(String goal) {
         String source = goal == null ? "" : goal.trim();
         if (source.isEmpty()) return new CompletionContract(false, false);

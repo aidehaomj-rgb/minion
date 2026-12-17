@@ -34,6 +34,10 @@ public class SdkDuplexResumeTest {
         final AtomicInteger inFlight = new AtomicInteger(), widest = new AtomicInteger();
         volatile CountDownLatch blockUserTurnOn, blockResumeOn;
         volatile boolean available = true;
+        /** 2026-12-17 审计 P1-2：用户回合收尾、返回之前（这一轮的 Future 还没结束）要办的事 */
+        volatile Runnable beforeUserTurnEnds;
+        /** 2026-12-17 审计 P1-2：这一轮的 Future 结束之后协议层会来补问——这里直接再请求一次续接（真实装配里是核心来问） */
+        volatile java.util.function.LongConsumer retry = generation -> { };
 
         private void enter() { widest.getAndUpdate(w -> Math.max(w, inFlight.incrementAndGet())); }
         private void exit() { inFlight.decrementAndGet(); }
@@ -45,7 +49,9 @@ public class SdkDuplexResumeTest {
             enter();
             try { if (blockUserTurnOn != null) blockUserTurnOn.await(20, TimeUnit.SECONDS); }
             finally { exit(); }
+            if (beforeUserTurnEnds != null) beforeUserTurnEnds.run();
         }
+        @Override public void retryParentResumeAfterIdle() { retry.accept(0); }
         @Override public boolean lastTurnSucceeded() { return true; }
         @Override public int lastTurnToolRounds() { return 1; }
         @Override public String pauseCode() { return null; }
@@ -176,6 +182,30 @@ public class SdkDuplexResumeTest {
         assertEquals("只开了一轮续接，带的是请求里的执行代际", java.util.Collections.singletonList(7L), run.engine.resumes);
         assertEquals(2, run.results().size());
         for (JsonObject result : run.results()) assertFalse(result.toString(), result.get("is_error").getAsBoolean());
+        assertEquals("两轮之间回到过空闲", Arrays.asList("idle", "running", "idle", "running", "idle"), run.transitions());
+        assertEquals("全程串行", 1, run.engine.widest.get());
+    }
+
+    /** 2026-12-17 审计 P1-2：用户回合收尾时核心来补问续接（回合 finally 里）——那一刻这一轮的 Future 还没结束，只能先不接；
+     *  等这一轮真正结束、队列空下来，协议层让核心补问的那一次要能排上续接轮。 */
+    @Test public void aResumeAskedForBeforeTheTurnFutureIsDoneIsTakenAfterItCompletes() throws Exception {
+        Run run = new Run();
+        final AtomicInteger declinedDuringTurn = new AtomicInteger();
+        run.engine.beforeUserTurnEnds = () -> {
+            if (!run.duplex.resumeOnChildReturn("sess-test", 5)) declinedDuringTurn.incrementAndGet();
+        };
+        run.engine.retry = generation -> run.duplex.resumeOnChildReturn("sess-test", 5);
+        int exit = run.drive(r -> {
+            initialize(r);
+            r.in.send("{\"type\":\"user\",\"content\":\"第一问\"}");
+            r.waitFor("\"type\":\"result\"", 2);                    // 用户回合 + 补问排上的续接轮
+            r.awaitTurnQueueDrained();
+        });
+        String output = run.captured.toString("UTF-8");
+        assertEquals(output, 0, exit);
+        assertEquals("Future 没结束时的那一次没接", 1, declinedDuringTurn.get());
+        assertEquals("收尾之后补问的那一次排上了续接轮", java.util.Collections.singletonList(5L), run.engine.resumes);
+        assertEquals("用户回合只有最初那一次", java.util.Collections.singletonList("第一问"), run.engine.prompts);
         assertEquals("两轮之间回到过空闲", Arrays.asList("idle", "running", "idle", "running", "idle"), run.transitions());
         assertEquals("全程串行", 1, run.engine.widest.get());
     }

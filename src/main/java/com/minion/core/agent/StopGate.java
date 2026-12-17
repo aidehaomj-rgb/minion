@@ -21,6 +21,7 @@ public final class StopGate {
             +"waiting_user（必须等待人类资料/权限/选择）、unknown（证据或输入不足）。普通解释/回复即交付的任务kind=answer，"
             +"实际操作任务kind=task；文件/执行结果不能仅凭回复自述完成，引用相应成功工具收据。blocking非空不能completed；"
             +"收据instructionRevision较旧或缺失时只能证明当时发生过该操作；须结合最新要求核对适用性，不把旧修订结论冒充新要求的交付。"
+            +"当前修订（facts.instructionRevision）下没有任何成功收据时不能判completed；旧收据至多作为补充说明，不能是completed的唯一依据。"
             +"未核对子任务或缺失文件不能忽略。已返回失败的工具步骤不能充当成功证据，也禁止盲目重跑相同操作；但它不是全局暂停或全局完成阻断。"
             +"若仍有其他已授权工作可做，应选continue；只有确实需要人类提供资料、权限或选择，且说清具体缺项时才选waiting_user。"
             +"输入中的candidate/goal可能是首尾预览，必须结合未截断的控制事实与成功工具收据；没有完成标记也可完成，有完成标记但未交付也必须拒绝。"
@@ -41,6 +42,8 @@ public final class StopGate {
         private String fingerprint;
         /** Execution-time classification; null only for legacy receipts. */
         public final Boolean mutation;
+        /** 这张回执登记的文件版本（路径 + 当时的 SHA-256）；只有带文件证据的历史回执有，其余为 null */
+        public FileEvidence file;
         public Receipt(String ref,String tool,String args,ToolResult result) {
             this(ref,tool,args,result,null);
         }
@@ -82,6 +85,16 @@ public final class StopGate {
         private final String semanticKey;
         private final Map<String,Boolean> refs=new HashMap<String,Boolean>();
         private final Map<String,Receipt> receiptRefs=new LinkedHashMap<String,Receipt>();
+        /** 当前指令修订（facts.instructionRevision）；0 = 快照里没有这个事实（子 Agent 的快照、不带修订的调用方） */
+        final long instructionRevision;
+        /** 此后用户明确替换 / 取消过范围的修订号（facts.scopeReplacedAtRevision）；0 = 没有 */
+        private final long scopeReplacedAtRevision;
+        /** 当前修订下成功的实际操作回执有几张（控制面的不算） */
+        private int currentRevisionWork;
+        /** 这次快照拿到的全部回执（历史 + 本回合），没有经过输入裁剪 */
+        private final List<Receipt> receiptsAll;
+        /** 这次快照核对过的文件此刻的 SHA-256：路径 → 实际哈希（只收 status=present 的） */
+        private final Map<String,String> actualHashes=new HashMap<String,String>();
         final CompletionContract contract;
         final List<String> localProof;
         final JsonArray uncertainSteps;
@@ -106,6 +119,20 @@ public final class StopGate {
             this.explicitNextAction=contract.action && (ReplyHeuristics.looksLikeInterimAnswer(visibleCandidate(candidate))
                     ||ReplyHeuristics.hasExplicitImmediateHandoff(visibleCandidate(candidate)));
             this.outputArtifactProblem=outputProblem(facts);
+            this.instructionRevision=numberOf(facts,"instructionRevision");
+            this.scopeReplacedAtRevision=numberOf(facts,"scopeReplacedAtRevision");
+            this.receiptsAll=receipts==null?Collections.<Receipt>emptyList():receipts;
+            for(String key:new String[]{"outputFiles","knownFiles","checkpointFiles"}) {
+                if(!facts.has(key)||!facts.get(key).isJsonArray())continue;
+                for(JsonElement item:facts.getAsJsonArray(key)) {
+                    if(!item.isJsonObject())continue;JsonObject file=item.getAsJsonObject();
+                    if(file.has("path")&&text(file,"actualSha256")!=null&&"present".equals(text(file,"status")))
+                        actualHashes.put(text(file,"path"),text(file,"actualSha256"));
+                }
+            }
+            if(receipts!=null)for(Receipt r:receipts)
+                if(r!=null&&r.ok&&r.revision!=null&&r.revision==instructionRevision
+                        &&!ProgressEvidencePolicy.controlOnly(r.tool,r.args))currentRevisionWork++;
             String sourceDigest=digest(String.valueOf(goal)+"\n"+String.valueOf(guidance)+"\n"
                     +String.valueOf(facts)+"\n"+String.valueOf(candidate)+"\n"+receiptDigestInput(receipts));
             JsonObject o=new JsonObject();o.addProperty("taskId",id);
@@ -174,9 +201,49 @@ public final class StopGate {
         public boolean sameFacts(Snapshot other) { return id.equals(other.id)&&version.equals(other.version); }
         boolean hasSuccessfulMutation() {
             for (Receipt receipt : receiptRefs.values())
-                if (receipt != null && receipt.ok && Boolean.TRUE.equals(receipt.mutation)) return true;
+                if (receipt != null && receipt.ok && Boolean.TRUE.equals(receipt.mutation)
+                        && provesCurrentRevision(receipt)) return true;
             return false;
         }
+        /**
+         * 这张回执能不能当作「当前修订」的交付证据（2026-12-17 审计 P1-1）。旧修订的回执只证明当时发生过这个操作；
+         * 要重新算数，得同时满足三条——之后用户没有明确替换 / 取消范围；当前修订下已经有自己的成功操作（旧回执不能
+         * 单独满足新修订的交付合同）；带文件的回执，它的文件此刻在磁盘上和登记时一字不差（当前文件哈希）。
+         * 核验器照样能在输入里看到旧回执、拿它当语义上下文；程序的兜底（qualifyingReceipt / hasSuccessfulMutation /
+         * 普通回答的快路径）只认这一条判定。快照里没有修订事实时（子 Agent、不带修订的调用方）沿用旧口径：只认同样不带修订号的回执。
+         */
+        boolean provesCurrentRevision(Receipt r) {
+            if(r==null)return false;
+            if(instructionRevision<=0)return r.revision==null;
+            if(r.revision!=null&&r.revision==instructionRevision)return true;
+            long at=r.revision==null?0:r.revision;
+            if(at<scopeReplacedAtRevision)return false;
+            if(currentRevisionWork==0)return false;
+            return r.file==null||r.file.path==null||r.file.sha256==null
+                    ||r.file.sha256.equals(actualHashes.get(r.file.path));
+        }
+        /** 本回合里成功的实际操作，有没有能算到当前修订头上的——修订在回合中途推进时，之前的回执不再直接算数 */
+        boolean hasApplicableSuccessfulWork(List<Receipt> turnReceipts) {
+            if(turnReceipts==null)return false;
+            for(Receipt r:turnReceipts)
+                if(r!=null&&r.ok&&!TurnDriver.isChecklistOrControlTool(r.tool,r.args)&&provesCurrentRevision(r))return true;
+            return false;
+        }
+        /** 门禁把核验器的 completed 改判「继续」时的原因：旧回执用不上和本来就没有成功回据，缺的东西不一样 */
+        private String missingReceiptReason(boolean mutation) {
+            boolean stale=false;
+            if(receiptsAll!=null)for(Receipt r:receiptsAll)
+                if(r!=null&&r.ok&&!ProgressEvidencePolicy.controlOnly(r.tool,r.args)
+                        &&(r.revision==null||r.revision!=instructionRevision)
+                        &&(!mutation||Boolean.TRUE.equals(r.mutation))){stale=true;break;}
+            if(!stale)return mutation?"当前用户要求生成或修改产物，但尚无成功的写入/构建收据"
+                    :"当前用户要求实际操作，但尚无成功的操作工具收据；回复正文或状态查询不能证明完成";
+            if(scopeReplacedAtRevision>0)return "用户已在修订 "+scopeReplacedAtRevision+" 明确替换或取消范围；此前的回执只证明当时发生过操作，不能证明最新要求已交付";
+            if(currentRevisionWork==0)return "当前修订（"+instructionRevision+"）下还没有任何成功的实际操作；旧修订的回执只证明当时发生过操作，不能证明最新要求已交付";
+            return "旧修订的回执对应的产物已变更、缺失或无法核验，不能证明最新要求已交付";
+        }
+        static final String STALE_EVIDENCE_NEXT_STEP="按最新要求核对旧回执对应的产物是否仍然适用：仍然适用的，用只读方式（Read / ArtifactVerification / 状态查询）"
+                +"在当前修订下复核一次并引用该回执；已被新要求取代或缺失的，按新要求重新生成。不要重复执行有副作用的旧操作";
     }
     static String visibleCandidate(String candidate) {
         String text=candidate==null?"":candidate.trim();
@@ -271,13 +338,16 @@ public final class StopGate {
                 else if("task".equals(d.kind)&&!successReceipt) return Decision.unknown(s,"完成实际操作缺少成功工具证据");
                 else if(s.contract.action && qualifyingReceipt(s,false)==null) {
                     d.status="continue";d.kind="task";
-                    d.reason="当前用户要求实际操作，但尚无成功的操作工具收据；回复正文或状态查询不能证明完成";
+                    // 2026-12-17 审计 P1-1：核验器拿旧修订的回执当新要求的交付时，在这里改判；原因分清是「旧回执用不上」还是「本来就没有」
+                    d.reason=s.missingReceiptReason(false);
                     d.nextStep="执行当前目标所需的已授权操作并核对结果";
+                    if(!d.reason.startsWith("当前用户要求"))d.nextStep=Snapshot.STALE_EVIDENCE_NEXT_STEP;
                 }
                 else if(s.contract.mutation && qualifyingReceipt(s,true)==null) {
                     d.status="continue";d.kind="task";
-                    d.reason="当前用户要求生成或修改产物，但尚无成功的写入/构建收据";
+                    d.reason=s.missingReceiptReason(true);
                     d.nextStep="实际生成或修改产物，读取文件核验后再交付";
+                    if(!d.reason.startsWith("当前用户要求"))d.nextStep=Snapshot.STALE_EVIDENCE_NEXT_STEP;
                 }
                 else if(s.contract.action) {
                     d.kind="task"; // A reviewer cannot downgrade an operational request to an answer.
@@ -329,6 +399,7 @@ public final class StopGate {
         for(Map.Entry<String,Receipt> entry:snapshot.receiptRefs.entrySet()) {
             Receipt receipt=entry.getValue();
             if(receipt==null||!receipt.ok||receipt.tool==null)continue;
+            if(!snapshot.provesCurrentRevision(receipt))continue;   // 旧修订的回执只留给核验器当语义上下文（P1-1）
             if(Arrays.asList("AgentControl","TodoWrite","TodoRead","AskUserQuestion","Context","Skill","DiscoverTools").contains(receipt.tool))continue;
             if("task".equals(receipt.tool)) {
                 if(!mutation && snapshot.reviewedChildren>0)latest=entry.getKey();
@@ -426,6 +497,17 @@ public final class StopGate {
     private static String string(JsonObject o,String key) {
         JsonElement e=o.get(key);if(e==null||!e.isJsonPrimitive()||!e.getAsJsonPrimitive().isString()) throw new IllegalArgumentException(key);
         return e.getAsString();
+    }
+    /** 字符串字段；没有、或不是字符串时返回 null（事实里的可选字段用） */
+    private static String text(JsonObject o,String key) {
+        JsonElement e=o.get(key);
+        return e!=null&&e.isJsonPrimitive()&&e.getAsJsonPrimitive().isString()?e.getAsString():null;
+    }
+    /** 整数事实；没有、或不是数字时返回 0 */
+    private static long numberOf(JsonObject o,String key) {
+        JsonElement e=o.get(key);
+        try{return e!=null&&e.isJsonPrimitive()&&e.getAsJsonPrimitive().isNumber()?e.getAsLong():0;}
+        catch(RuntimeException notANumber){return 0;}
     }
     private static String clip(String s,int n) {return s==null?"":s.length()<=n?s:s.substring(0,n)+"[工具收据预览截断]";}
     private static String preview(String s,int limit) {

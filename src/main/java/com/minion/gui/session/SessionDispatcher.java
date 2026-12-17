@@ -241,7 +241,8 @@ final class SessionDispatcher {
                             try { ctx.store.delete(h.id); }
                             catch (Exception e) { manager.notifyError("删除会话文件失败: " + e.getMessage()); }
                         }
-                        if (h.finishDispatch(dispatchGeneration)) {
+                        boolean idle = h.finishDispatch(dispatchGeneration);
+                        if (idle) {
                             if (h.askPending) { // 中断路径 onAskUserDone 不回调，此处兜底复位
                                 h.askPending = false;
                                 h.askQuestion = null;
@@ -249,10 +250,12 @@ final class SessionDispatcher {
                             }
                             manager.notifyRunningChanged(h, false);
                         }
+                        retryParentResumeAfterIdle(h, idle);
                     }
                 } catch (Exception e) {
                     if(scheduledJob!=null)manager.runtimeConfigurer.settleScheduled(h,scheduledJob,false,interrupted(h));
-                    if (h.finishDispatch(dispatchGeneration)) {
+                    boolean idle = h.finishDispatch(dispatchGeneration);
+                    if (idle) {
                         if (h.askPending) { // 中断路径 onAskUserDone 不回调，此处兜底复位
                             h.askPending = false;
                             h.askQuestion = null;
@@ -261,6 +264,7 @@ final class SessionDispatcher {
                         manager.notifyRunningChanged(h, false);
                     }
                     manager.notifyError("任务执行异常: " + e.getMessage());
+                    retryParentResumeAfterIdle(h, idle);
                 }
             }
         });
@@ -356,21 +360,24 @@ final class SessionDispatcher {
      * WP13：子 Agent 返回时主 Agent 空闲——在本会话的串行队列上续接没做完的任务，不并发重入（开关默认关）。
      * fence 是 {@link SessionHandle#running} 与派发代际：正在跑的回合由它自己在安全点取通知；队列里有用户更新的指令时只留痕、
      * 不抢跑；会话已删除或已被替换时不动。开轮前先把 running 置上，和 {@link #send} 的队尾交接用同一把锁。
-     */
-    void requestParentResume(final SessionHandle h, final String sessionId, final long generation) {
-        if (h == null || h.deleted || !h.isLoaded() || !h.id.equals(sessionId)) return;
+     * 返回接没接下（2026-12-17 审计 P1-2）：核心据此决定要不要把这一代记成「已请求」。
+     * 没接下的那几种里，「这一轮还在收尾」会由本会话收尾转空闲时补问一次（{@link #retryParentResumeAfterIdle}）；
+     * 用户排队、会话已删除等由下一次子 Agent 返回或用户动作再触发。 */
+    boolean requestParentResume(final SessionHandle h, final String sessionId, final long generation) {
+        if (h == null || h.deleted || !h.isLoaded() || !h.id.equals(sessionId)) return false;
         final SessionManager.WorkspaceCtx ctx = manager.ctxByName.get(h.workspaceName);
-        if (ctx == null) return;
+        if (ctx == null) return false;
         // 与 send 同一个口径：开始一轮之前，没有会话在跑时让共用的工作区回到本会话自己的 worktree 作用域
         if (!h.running && !SessionManager.anyRunning(ctx)) h.loop.restoreWorktreeScope();
         final long dispatch;
         synchronized (h) {
-            if (h.running) return;   // 活动回合：通知由它自己在安全点取，不另开并行根回合
+            if (h.running) return false;   // 活动回合：通知由它自己在安全点取，不另开并行根回合
             if (!h.queuedSnapshot().isEmpty()) {
-                h.controller.onSystem("后台子 Agent 已返回，结果已保留；队列里有你的指令，未自动续接");
-                return;
+                if (h.resumeDeferralNotYetNoted(generation))
+                    h.controller.onSystem("后台子 Agent 已返回，结果已保留；队列里有你的指令，未自动续接");
+                return false;
             }
-            if (!h.loop.notificationContinuationAvailable()) return;
+            if (!h.loop.notificationContinuationAvailable()) return false;
             dispatch = h.beginDispatch();   // 原子占位：running=true、派发代际 +1
         }
         try {
@@ -385,7 +392,8 @@ final class SessionDispatcher {
                     } catch (RuntimeException failed) {
                         manager.notifyError("续接未完成任务时出错: " + failed.getMessage());
                     } finally {
-                        if (h.finishDispatch(dispatch)) {
+                        boolean idle = h.finishDispatch(dispatch);
+                        if (idle) {
                             // 续接成功且期间用户排了队：和用户回合结束时一样接着派发队首（由接手的那个派发负责收尾状态）；
                             // 失败 / 暂停则保留队列，不自动执行
                             boolean handedOver = false;
@@ -395,6 +403,7 @@ final class SessionDispatcher {
                             }
                             if (!handedOver) manager.notifyRunningChanged(h, false);
                         }
+                        retryParentResumeAfterIdle(h, idle);
                     }
                 }
             });
@@ -402,7 +411,18 @@ final class SessionDispatcher {
         } catch (java.util.concurrent.RejectedExecutionException closing) {
             // 会话正在关闭（线程池已停）：这一轮不续接，通知留在台账里，下次打开会话时处理
             h.finishDispatch(dispatch);
+            return false;
         }
+        return true;
+    }
+
+    /** 2026-12-17 审计 P1-2：核心在回合的 finally 里补问续接时，这一轮在界面这边还没收完（running 还没放下），只能先不接；
+     *  这里是它真正转空闲的地方——由这一轮的收尾把会话切回空闲的，补问一次。同一个执行代际核心只接一次，接过的这里等于没问；
+     *  会话已删除、或收尾时已交给别的派发（队列交接）的不问。 */
+    private void retryParentResumeAfterIdle(final SessionHandle h, boolean turnedIdle) {
+        if (!turnedIdle || h.deleted || h.loop == null || h.running) return;
+        try { h.loop.retryParentResumeAfterIdle(); }
+        catch (RuntimeException failed) { manager.notifyError("补问续接时出错: " + failed.getMessage()); }
     }
 
     /** 运行中补充：入 AgentLoop 挂起队列 + 发聊天标识事件（UI 事件仅在点击时发一次，注入不重发） */

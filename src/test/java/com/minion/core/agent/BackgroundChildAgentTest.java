@@ -997,13 +997,15 @@ public class BackgroundChildAgentTest {
 
     // ==================== WP13：子 Agent 返回后、主 Agent 空闲时的续接（agent.resumeOnChildReturn，出厂关） ====================
 
-    /** 充当调度器的提交方：记下每次请求带的执行代际。测试随后在同一个线程上开轮（对应会话的串行队列）。 */
+    /** 充当调度器的提交方：记下每次请求带的执行代际。测试随后在同一个线程上开轮（对应会话的串行队列）。
+     *  一律回「接下了」（2026-12-17 审计 P1-2 之后接口要返回接没接下；不接下的情况见 aRequestTheSubmitterDoesNotTake…）。 */
     private static final class ResumeProbe implements AgentLoop.ParentResumeRequester {
         final List<Long> generations = Collections.synchronizedList(new ArrayList<Long>());
         final CountDownLatch requested = new CountDownLatch(1);
-        @Override public void requestParentResume(String sessionId, long generation) {
+        @Override public boolean requestParentResume(String sessionId, long generation) {
             generations.add(generation);
             requested.countDown();
+            return true;
         }
     }
 
@@ -1132,6 +1134,33 @@ public class BackgroundChildAgentTest {
         assertEquals("用户的新输入开了新的窗口", 0, r.loop.session().taskState.notificationContinuations);
     }
 
+    /** 2026-12-17 审计 P1-2：提交方这一会儿不接（界面还在收尾、running 没放下）——核心不能把这一代记成「已请求」；
+     *  提交方转空闲后的补问（retryParentResumeAfterIdle）要能再送到它。以前是先记后问：被挡回一次，这一代就再也不问了。 */
+    @Test public void aRequestTheSubmitterDoesNotTakeIsAskedAgainOnceTheSubmitterIsIdle() throws Exception {
+        Rig r = newRig();
+        r.loop.resumeOnChildReturn = true;
+        java.util.concurrent.atomic.AtomicInteger asks = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean accepting = new java.util.concurrent.atomic.AtomicBoolean(false);
+        r.loop.setParentResumeRequester((sessionId, generation) -> { asks.incrementAndGet(); return accepting.get(); });
+        r.breakEveryStream();
+        r.loop.runUserTurn("一直断流");
+        String task = r.loop.session().taskState.id;
+        long revision = r.loop.session().taskState.revision();
+        assertEquals("回合在跑、通知还没入账：没问过提交方", 0, asks.get());
+        r.loop.childNotifications.publish(task, revision, "execution-1", "child-1", "returned_needs_review",
+                "[后台子Agent返回] childId=child-1", null, task, revision);
+
+        r.loop.requestParentResume();                              // 回合 finally 里 / 后台线程：提交方不接（还在收尾）
+        assertEquals("不接也要问到提交方", 1, asks.get());
+        accepting.set(true);
+        r.loop.retryParentResumeAfterIdle();                       // 提交方转空闲后的补问
+        assertEquals("被挡回的那一次不算数：补问要再送到提交方", 2, asks.get());
+        r.loop.retryParentResumeAfterIdle();                       // 接下之后同一代际不再问
+        r.loop.requestParentResume();
+        assertEquals(2, asks.get());
+        assertEquals("通知还在，没被请求本身取走", 1, r.loop.undeliveredChildNotices());
+    }
+
     /** §6.6-6：同一个安全点有 10 个终态——每个终态各唤醒一次，只请求一次、只开一轮续接；
      *  10 条通知合进一条控制消息，各自标 promoted。 */
     @Test public void tenReturnedChildrenProduceOneContinuationAndTenPromotedNotices() throws Exception {
@@ -1236,7 +1265,7 @@ public class BackgroundChildAgentTest {
         // 请求发出之后开关被关掉：排上的那一轮开轮前再核一遍，不开、不发模型请求
         Rig flipped = newRig();
         flipped.loop.resumeOnChildReturn = true;
-        flipped.loop.setParentResumeRequester((sessionId, generationAfter) -> { });
+        flipped.loop.setParentResumeRequester((sessionId, generationAfter) -> { return true; });
         flipped.loop.session().taskState.begin("开关中途关", true);
         String flippedTask = flipped.loop.session().taskState.id;
         flipped.loop.childNotifications.publish(flippedTask, 1, "execution-flipped", "child-flipped", "returned_needs_review",

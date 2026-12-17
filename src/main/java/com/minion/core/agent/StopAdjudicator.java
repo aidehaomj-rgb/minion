@@ -63,6 +63,12 @@ final class StopAdjudicator {
             id=session.taskState.id;goal=session.taskState.objective;guidance=new ArrayList<String>(session.taskState.guidance);
             revision=session.taskState.revision();
             facts.addProperty("instructionRevision",revision);
+            // P1-1（2026-12-17 审计）：最近一次「用户明确替换 / 取消范围」发生在哪个修订——按完整的变更记录算，不受下面只给核验器看最近 8 条的限制
+            long scopeReplacedAtRevision=0;
+            if(session.taskState.instructionChanges!=null)
+                for(TaskState.InstructionChange change:session.taskState.instructionChanges)
+                    if(CompletionContract.supersedesPriorEvidence(change.text))scopeReplacedAtRevision=Math.max(scopeReplacedAtRevision,change.revision);
+            facts.addProperty("scopeReplacedAtRevision",scopeReplacedAtRevision);
             range=session.taskState.processedRange;next=session.taskState.currentNextStep();
             hasCheckpoint=session.taskState.checkpointRevision!=null&&session.taskState.checkpointRevision>0;
             finalCheckpoint=java.util.Objects.equals(session.taskState.checkpointRevision,revision)
@@ -92,7 +98,7 @@ final class StopAdjudicator {
                 TaskState.Evidence e=session.taskState.evidence.get(i);if(!id.equals(e.taskId)||!"root".equals(e.scope))continue;
                 if(i<historicalCount&&historicalShown++<24) {
                     StopGate.Receipt prior=new StopGate.Receipt("evidence:"+i,e.tool,"",e.success?ToolResult.success(e.result):ToolResult.error(e.result),e.mutation);
-                    prior.revision=e.revision;receipts.add(0,prior);
+                    prior.revision=e.revision;prior.file=e.file;receipts.add(0,prior);
                 }
                 if(e.file!=null) {
                     files.add(e.file);

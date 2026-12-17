@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -139,16 +140,30 @@ public final class PluginDataStore {
 
     /**
      * 这个目录是不是「会把写到别处去」的东西：符号链接，或者别的重解析点目录（junction、挂载点）。JDK 8 在 Windows 上不把 junction
-     * 当符号链接（isSymbolicLink=false、isDirectory=true），walkFileTree 会跟着它走进去——只有 isOther() 看得出它
+     * 当符号链接（isSymbolicLink=false、isDirectory=true），walkFileTree 会跟着它走进去——只有 isOther() 看得出它。
+     * 属性读不出来也算（2026-12-17 审计：以前读不出来返回 false——安全检测失败之后放行）；路径不存在 = 没有东西可以重定向，返回 false
      */
     static boolean redirects(Path dir) {
+        return redirects(dir, () -> {
+            try { return Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS); }
+            catch (IOException unreadable) { throw new java.io.UncheckedIOException(unreadable); }
+        });
+    }
+
+    /** 同上；属性由调用方给（遍历时用已经读到的），读不出来抛异常就算重定向 */
+    static boolean redirects(Path dir, java.util.function.Supplier<BasicFileAttributes> attributes) {
         if (Files.isSymbolicLink(dir)) return true;
         try {
-            return Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isOther();
-        } catch (IOException | RuntimeException unreadable) {
-            return false;
+            return attributes.get().isOther();
+        } catch (RuntimeException unreadable) {
+            if (unreadable instanceof java.io.UncheckedIOException
+                    && ((java.io.UncheckedIOException) unreadable).getCause() instanceof NoSuchFileException) return false;
+            return true;
         }
     }
+
+    /** 核对和真正动手之间留给测试的钩子：模拟「刚核对完、目录就被换成指向别处的链接」；正式运行时是 null */
+    static volatile Runnable betweenCheckAndAction;
 
     // ==================== 核对 ====================
 
@@ -224,6 +239,8 @@ public final class PluginDataStore {
         String problem = check(plugin, null).problem;
         if (problem != null) throw new IOException("插件 " + plugin + " 的数据目录不可用：" + problem);
         Path dir = dir(plugin);
+        Runnable hook = betweenCheckAndAction;
+        if (hook != null) hook.run();
         Files.createDirectories(dir);
         JsonObject marker = readMarker(dir);
         boolean changed = marker == null;
@@ -244,7 +261,11 @@ public final class PluginDataStore {
             marker.add("versions", kept);
             changed = true;
         }
-        if (changed) AtomicFiles.writeBytes(dir.resolve(MARKER), (marker.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        if (changed) {
+            // 核对之后、真正写之前目录可能已被换成指向别处的链接（2026-12-17 审计）：写标记之前把路径再核一遍，紧挨着写
+            dir(plugin);
+            AtomicFiles.writeBytes(dir.resolve(MARKER), (marker.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+        }
         return dir;
     }
 
@@ -262,8 +283,8 @@ public final class PluginDataStore {
         final boolean[] truncated = {false};
         Files.walkFileTree(dir, Collections.<java.nio.file.FileVisitOption>emptySet(), Integer.MAX_VALUE, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) {
-                // 目录里藏着指向别处的链接（junction 之类）：不进去，它背后的东西不是这个目录的
-                return redirects(d) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                // 目录里藏着指向别处的链接（junction 之类）：不进去，它背后的东西不是这个目录的（属性用遍历刚读到的）
+                return redirects(d, () -> attrs) ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
             }
 
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
@@ -310,10 +331,16 @@ public final class PluginDataStore {
     public synchronized boolean purge(String plugin) throws IOException {
         Path dir = dir(plugin);
         if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return false;
+        Runnable hook = betweenCheckAndAction;
+        if (hook != null) hook.run();
         Files.walkFileTree(dir, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult preVisitDirectory(Path d, BasicFileAttributes attrs) throws IOException {
-                if (!d.equals(dir) && redirects(d)) {
-                    // 目录里藏着指向别处的链接（junction 之类）：只删链接本身，绝不进去删它背后的东西
+                // 刚核对过、开始遍历之前，目录本身可能已被换成指向别处的链接（2026-12-17 审计）：顶层目录刚读到的属性就是链接的 → 不清除。
+                // 里面藏着的链接（junction 之类）重新读一遍属性再定：只删链接本身，绝不进去删它背后的东西
+                boolean elsewhere = d.equals(dir) ? redirects(d, () -> attrs) : redirects(d);
+                if (elsewhere) {
+                    if (d.equals(dir))
+                        throw new IOException("插件 " + plugin + " 的数据目录在清除前变成了符号链接或重解析点，不清除: " + dir);
                     Files.delete(d);
                     return FileVisitResult.SKIP_SUBTREE;
                 }

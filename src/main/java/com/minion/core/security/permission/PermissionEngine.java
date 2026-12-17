@@ -47,6 +47,11 @@ public final class PermissionEngine {
         String tool = toolName == null ? "" : toolName.trim();
         String lower = tool.toLowerCase(java.util.Locale.ROOT);
         Verdict v = pipeline(lower, content, rules, ctx);
+        // 受限模式（企业策略文件在、却读不了，2026-12-17 审计）：要询问的一律拒绝——确认是让人来点的，可策略里的 deny 已经读不到了，
+        // 这时再放人点「允许」等于替企业做了决定。只读工具（第 10 步）照旧。
+        if (v.outcome == Verdict.Outcome.ASK && rules.restricted())
+            return new Verdict(Verdict.Outcome.DENY, v.step, v.reason
+                    + "（企业策略文件读不了，受限模式：只放行只读工具；修好策略文件后恢复）");
         // DONT_ASK：任何 ask 收紧为 deny（headless 用；第 13 步默认 ask 同样转换）
         if (v.outcome == Verdict.Outcome.ASK && ctx.mode == PermissionContext.Mode.DONT_ASK)
             return new Verdict(Verdict.Outcome.DENY, v.step, v.reason + "（dontAsk：ask 收紧为 deny）");
@@ -54,6 +59,8 @@ public final class PermissionEngine {
     }
 
     private Verdict pipeline(String toolLower, String content, RuleStore rules, PermissionContext ctx) {
+        // 受限模式下 bypass / acceptEdits 不起作用（第 9、9b 步）：它们本来就是「用户或会话授权自动放行」，策略读不到时不能替策略放行
+        boolean restricted = rules.restricted();
         // 1. 整工具 deny
         if (rules.has(toolLower, null, PermissionRule.Behavior.DENY))
             return deny(1, "整工具 deny 规则: " + toolLower);
@@ -78,10 +85,10 @@ public final class PermissionEngine {
         if (ctx.safetyCheckHit) return ask(7, "敏感路径强制询问（§4.2）");
         // 8. 工具自检 ask（免疫 bypass）
         if (ctx.toolCheck == PermissionContext.ToolCheck.ASK) return ask(8, "工具自检 ask");
-        // 9. bypassPermissions 模式 → allow（不能越过前 8 步）
-        if (ctx.mode == PermissionContext.Mode.BYPASS) return allow(9, "bypassPermissions 模式");
-        // 9b. acceptEdits：仅已审计的文件编辑工具可自动 allow；命令、网络和进程工具仍走到 ask。
-        if (ctx.mode == PermissionContext.Mode.ACCEPT_EDITS && auditedFileEditor(toolLower)
+        // 9. bypassPermissions 模式 → allow（不能越过前 8 步；受限模式下不起作用）
+        if (ctx.mode == PermissionContext.Mode.BYPASS && !restricted) return allow(9, "bypassPermissions 模式");
+        // 9b. acceptEdits：仅已审计的文件编辑工具可自动 allow；命令、网络和进程工具仍走到 ask。（受限模式下同样不起作用）
+        if (!restricted && ctx.mode == PermissionContext.Mode.ACCEPT_EDITS && auditedFileEditor(toolLower)
                 && ctx.insideWorkspace())
             return allow(9, "acceptEdits：工作区内写入自动放行");
         // 10. 工具自检 allow（仅在所有 deny/ask/safetyCheck 未命中时有效）

@@ -61,6 +61,8 @@ public class ParentResumeDispatchTest {
         volatile AgentLoop loop;
         /** 接下来这么多次请求「响应流在收到完成信号前断开」（从请求序号 incompleteFromRequest 起算） */
         volatile int incompleteFromRequest = 1, incompleteRequests;
+        /** 最后一次断流发出去之前要办的事（在会话线程上、主回合还活着的时候）：P1-2 用它把子 Agent 的返回精确放进收尾前的那个窗口 */
+        volatile Runnable beforeLastIncomplete;
 
         void text(String text) { turns.addLast(text); }
         void fixed(List<ToolCall> calls) { turns.addLast(calls); }
@@ -72,6 +74,7 @@ public class ParentResumeDispatchTest {
             threads.add(Thread.currentThread());
             if (incompleteRequests > 0 && request >= incompleteFromRequest) {
                 incompleteRequests--;
+                if (incompleteRequests == 0 && beforeLastIncomplete != null) beforeLastIncomplete.run();
                 handler.onContent("只收到半截");
                 handler.onFinish("incomplete", new Usage(), null);
                 return;
@@ -153,10 +156,12 @@ public class ParentResumeDispatchTest {
         final CountDownLatch secondIdle = new CountDownLatch(1);
         final List<String> errors = Collections.synchronizedList(new ArrayList<String>());
         private boolean running;
+        /** 运行 → 空闲转过几次（P1-2 的用例按次数等，不靠上面两个闸门：它们在第一次空闲时就都放了） */
+        final AtomicInteger idles = new AtomicInteger();
         @Override public void onSessionRunningChanged(SessionHandle h, boolean value) {
             changes.add(value);
             if (value) running = true;
-            else if (running) { running = false; firstIdle.countDown(); secondIdle.countDown(); }
+            else if (running) { running = false; idles.incrementAndGet(); firstIdle.countDown(); secondIdle.countDown(); }
         }
         @Override public void onSessionTitleChanged(SessionHandle h) { }
         @Override public void onSessionActivated(SessionHandle h) { }
@@ -322,6 +327,33 @@ public class ParentResumeDispatchTest {
                 assertSame("续接排在同一个会话线程上，不并发重入", first, thread);
             assertTrue("界面有系统行说明在续接" + state(h),
                     containsLine(systemLines(h), "后台子 Agent 已返回，正在续接未完成的任务"));
+            assertTrue("没有报错" + log.errors, log.errors.isEmpty());
+        } finally { manager.release.countDown(); }
+    }
+
+    /** 2026-12-17 审计 P1-2：子 Agent 在「主回合最后一个安全点之后、界面还没转空闲之前」返回——核心在回合 finally 里补问续接时
+     *  running 还没放下，提交方只能不接；以前核心已经把这一代记成请求过，就再也不会问了，通知要等用户再发消息才续接。
+     *  现在界面收尾转空闲的同一处会补问一次。子 Agent 的返回用桩上的闸门精确放在最后一次断流之前（在会话线程上等它入账），不靠计时。 */
+    @Test public void aChildReturningBeforeTheSessionTurnsIdleIsStillResumed() throws Exception {
+        SessionHandle h = idleAfterBrokenStream("agent.resumeOnChildReturn=true");
+        scriptResumeTurn();
+        try {
+            manager.main.beforeLastIncomplete = () -> {
+                try {
+                    awaitChildInFlight(manager);
+                    releaseChild(manager);
+                    await(() -> h.loop.undeliveredChildNotices() == 1, "子 Agent 的返回通知入账");
+                } catch (Exception e) { throw new RuntimeException(e); }
+            };
+            manager.send(h, "调研");
+            assertTrue("主回合没有停下" + state(h), log.firstIdle.await(20, TimeUnit.SECONDS));
+            await(() -> log.idles.get() >= 2, "收尾前返回的子 Agent 触发的续接那一轮停下" + state(h));
+            assertTrue("续接的一轮正常完成" + state(h), h.loop.lastTurnSucceeded());
+            assertEquals(1, h.session.taskState.notificationContinuations);
+            assertEquals("续接的一轮：复核一次 + 一次收尾", BROKEN_TURN_REQUESTS + 2, manager.main.requests.get());
+            assertEquals(0, h.loop.undeliveredChildNotices());
+            assertEquals("只起了两轮：用户的一轮 + 续接的一轮", 2, log.started());
+            assertFalse(h.running);
             assertTrue("没有报错" + log.errors, log.errors.isEmpty());
         } finally { manager.release.countDown(); }
     }

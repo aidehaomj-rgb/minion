@@ -36,6 +36,9 @@ public final class SdkDuplex {
         default boolean runNotificationContinuationTurn(long generation) { return false; }
         /** WP21：这一轮怎么结束的统一出口记录（result 帧附上）；null = 不带 */
         default com.minion.core.agent.TerminalDecision terminalDecision() { return null; }
+        /** 2026-12-17 审计 P1-2：用户回合收尾、这一轮的 Future 真正结束之后调一次——让核心把回合 finally 里没被接下的续接请求
+         *  再问一遍。不支持的引擎什么都不做。 */
+        default void retryParentResumeAfterIdle() { }
     }
 
     private final StreamJsonProtocol protocol;
@@ -52,6 +55,8 @@ public final class SdkDuplex {
     private final Object submitLock = new Object();
     /** 续接轮排上之后宿主又发了 user 帧：用户新输入优先，还没开始的续接轮让开 */
     private final java.util.concurrent.atomic.AtomicBoolean resumeSuperseded = new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 宿主已断连（EOF）：之后不再排续接轮，通知留在台账里 */
+    private volatile boolean closed;
 
     public SdkDuplex(StreamJsonProtocol protocol, TurnEngine engine, SdkHostBridge bridge) {
         this(protocol, engine, bridge, null);
@@ -141,6 +146,7 @@ public final class SdkDuplex {
                 }
             }
             // 断连/EOF：中断在途 + 清 pending（deny 语义）+ 有界等待收尾
+            closed = true;
             engine.interrupt();
             bridge.closeAll();
             if (inFlight != null) {
@@ -163,19 +169,37 @@ public final class SdkDuplex {
     ExecutorService turnQueueForTest() { return turns; }
 
     /** 子 Agent 返回时主 Agent 空闲：把续接轮排进跑用户回合的同一个单线程队列。有回合在跑、或宿主已经断连时不动——
-     *  活动回合自己在安全点取通知。队列里已经有用户回合（还没开始）时同样让给用户。 */
-    void resumeOnChildReturn(String sessionId, long generation) {
-        if (!engine.sessionId().equals(sessionId)) return;
+     *  活动回合自己在安全点取通知。队列里已经有用户回合（还没开始）时同样让给用户。
+     *  返回接没接下（2026-12-17 审计 P1-2）：核心据此决定要不要把这一代记成「已请求」。因为「这一轮还在收尾」没接下的，
+     *  等这一轮的 Future 结束后会由 {@link #recheckAfterTurn} 让核心再问一遍。 */
+    boolean resumeOnChildReturn(String sessionId, long generation) {
+        if (closed || !engine.sessionId().equals(sessionId)) return false;
         ExecutorService queue = turns;
-        if (queue == null) return;
+        if (queue == null) return false;
         synchronized (submitLock) {
             Future<?> running = inFlight;
-            if (running != null && !running.isDone()) return;
-            if (!engine.notificationContinuationAvailable()) return;
+            if (running != null && !running.isDone()) return false;
+            if (!engine.notificationContinuationAvailable()) return false;
             resumeSuperseded.set(false);
             try { inFlight = queue.submit(() -> runResumeTurn(generation)); }
-            catch (java.util.concurrent.RejectedExecutionException closing) { /* 宿主已断连：通知留在台账里 */ }
+            catch (java.util.concurrent.RejectedExecutionException closing) { return false; /* 宿主已断连：通知留在台账里 */ }
         }
+        return true;
+    }
+
+    /** 2026-12-17 审计 P1-2：用户回合收尾时核心来补问续接，那一刻这一轮的 Future 还没结束，只能先不接。
+     *  在轮次队列里排一个只做一件事的小任务：等这一轮的 Future 真正结束（队列里下一项才轮到它），
+     *  让核心把没被接下的续接请求再问一遍。宿主断连后不再问；排在后面的用户回合仍然优先（那时 inFlight 是它的 Future）。 */
+    private void recheckAfterTurn() {
+        ExecutorService queue = turns;
+        if (queue == null || closed) return;
+        try {
+            queue.submit(() -> {
+                if (closed) return;
+                try { engine.retryParentResumeAfterIdle(); }
+                catch (RuntimeException failed) { System.err.println("[sdk] 补问续接时出错: " + failed.getMessage()); }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException closing) { /* 宿主已断连：通知留在台账里 */ }
     }
 
     /** 续接轮（轮次线程）：收尾和用户回合一样——assistant + result，回到 idle。 */
@@ -216,6 +240,7 @@ public final class SdkDuplex {
             System.err.println("[sdk] 轮执行异常: " + e.getMessage());
         } finally {
             protocol.sessionStateChanged(engine.sessionId(), "idle");
+            recheckAfterTurn();
         }
     }
 

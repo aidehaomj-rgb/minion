@@ -79,7 +79,7 @@ public class Wp13ObservabilityLogTest {
                 "child-0123456789abcdef","returned_needs_review","[后台子Agent返回] childId=child-0123456789abcdef "+body,
                 null,task,revision);
         loop.resumeOnChildReturn=true;
-        loop.setParentResumeRequester((sessionId,generation) -> { });
+        loop.setParentResumeRequester((sessionId,generation) -> { return true; });
         loop.session().taskState.finish(false,"停一下","stream_incomplete");
         loop.requestParentResume();
 

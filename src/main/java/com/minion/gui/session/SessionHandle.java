@@ -72,6 +72,13 @@ public class SessionHandle {
     }
     /** 当前派发代际（WP13）：排在会话队列上的空闲续接据此发现自己之前用户又发了新指令——那就让给用户 */
     public synchronized long currentDispatchGeneration() { return dispatchGeneration; }
+    /** 2026-12-17 审计 P1-2：「队列里有你的指令，未自动续接」这条系统行每个执行代际只出一次（没被接下的请求同一代际会再来问） */
+    private long resumeDeferredGeneration = -1;
+    /** 这一代际的「队列里有你的指令」还没说过（说过一次之后这一代不再重复） */
+    synchronized boolean resumeDeferralNotYetNoted(long generation) {
+        if (resumeDeferredGeneration == generation) return false;
+        resumeDeferredGeneration = generation; return true;
+    }
     /** 最近一次运行已结束、用户尚未点击查看；仅为本次进程 UI 状态，不落盘。 */
     public volatile boolean completionUnread;
     /** 内部保留暂停语义；V41 后回合结束提示统一为绿色。 */

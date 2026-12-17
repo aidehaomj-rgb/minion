@@ -302,6 +302,8 @@ public final class HeadlessRunner {
                     // WP13：子 Agent 返回时主 Agent 空闲——由 SdkDuplex 排进跑用户回合的同一个串行队列
                     @Override public boolean notificationContinuationAvailable() { return sdkLoop.notificationContinuationAvailable(); }
                     @Override public boolean runNotificationContinuationTurn(long generation) { return sdkLoop.runNotificationContinuationTurn(generation); }
+                    // 2026-12-17 审计 P1-2：回合收尾、Future 结束之后把没被接下的续接请求再问一遍
+                    @Override public void retryParentResumeAfterIdle() { sdkLoop.retryParentResumeAfterIdle(); }
                     @Override public void interrupt() { sdkLoop.interrupt(); }
                     @Override public String setPermissionMode(String mode) {
                         return gate.setSessionPermissionMode(mode) ? null

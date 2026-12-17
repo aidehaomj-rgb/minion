@@ -791,7 +791,7 @@ public class AgentLoop {
     /** 空闲续接的提交方：界面的 SessionDispatcher、SDK 的串行轮次队列。没绑 = 这个运行面不支持（单次 -p）。 */
     volatile ParentResumeRequester parentResumeRequester;
     private final Object parentResumeFence = new Object();
-    /** 已经为哪个执行代际请求过续接：同一代际只请求一次（用户一有动作代际就变，新的请求才进得来） */
+    /** 已经为哪个执行代际接下过续接：同一代际只接一次（用户一有动作代际就变，新的请求才进得来） */
     private long parentResumeRequestedGeneration = -1;
     /** 通知续接用的续接说明：只进下一次请求，不写入会话（不伪造用户消息） */
     private volatile String notificationContinuationHint;
@@ -799,12 +799,19 @@ public class AgentLoop {
     /** 空闲续接的提交方（GUI / SDK 适配器实现；核心异步逻辑不在这里） */
     public interface ParentResumeRequester {
         /** 子 Agent 的结果已经入账、而主 Agent 此刻空闲：请在本会话的串行队列上调用
-         *  {@link AgentLoop#runNotificationContinuationTurn(long)}。同一个执行代际只会请求一次；
-         *  提交方自己再核一遍「正在跑 / 正在关闭 / 队列里有更新的用户指令」，这些情况下只留痕、不抢跑。 */
-        void requestParentResume(String sessionId, long executionGeneration);
+         *  {@link AgentLoop#runNotificationContinuationTurn(long)}。同一个执行代际只会被接下一次；
+         *  提交方自己再核一遍「正在跑 / 正在关闭 / 队列里有更新的用户指令」，这些情况下不接。
+         *  @return 这一下接没接下：true = 会在本会话的串行队列上续接；false = 没接（这一会儿还在收尾、正在关闭、
+         *          队列里有更新的用户指令……）。没接下时核心不把这一代记成「已请求」，之后还会再来问
+         *          （{@link AgentLoop#retryParentResumeAfterIdle()}）。 */
+        boolean requestParentResume(String sessionId, long executionGeneration);
     }
 
     public void setParentResumeRequester(ParentResumeRequester requester) { this.parentResumeRequester = requester; }
+
+    /** 提交方把这一轮收尾、真正转成空闲之后调一次（2026-12-17 审计 P1-2）：核心在回合的 finally 里补问的那一次发生在收尾之前，
+     *  界面的 running / SDK 的 Future 那时还没放下，提交方只能先不接；这里再问一遍，和后台线程那一头合起来不漏。 */
+    public void retryParentResumeAfterIdle() { requestParentResume(); }
 
     /** 现在能不能开一轮通知续接：提交方据此决定要不要先把界面切到「运行中」。只读；真正的准入在
      *  {@link #runNotificationContinuationTurn(long)} 里再核一遍。 */
@@ -834,19 +841,30 @@ public class AgentLoop {
     private boolean hasUndeliveredChildNotices() { return undeliveredChildNotices() > 0; }
 
     /** 子 Agent 结果入账后（后台线程）、根回合结束后（会话线程）各调用一次，两头合起来不漏：
-     *  主 Agent 空闲、任务没做完、有没处理的通知 → 请提交方在本会话的串行队列上续接。 */
+     *  主 Agent 空闲、任务没做完、有没处理的通知 → 请提交方在本会话的串行队列上续接。
+     *  提交方接下了才把这一代记成「已请求」（2026-12-17 审计 P1-2）：以前是先记后问——回合 finally 里的这一次发出时界面还在收尾
+     *  （running / Future 没放下），提交方只能不接，而这一代已经被记成请求过，同一个执行代际就再也不问了，通知要等用户再发消息才续接。
+     *  提交方在收尾转空闲时会调 {@link #retryParentResumeAfterIdle()} 再问一遍。问提交方的过程放在这把锁里：
+     *  同时到的两头（后台线程、会话线程）排着队各问一次，后到的不会被前一次「没接下」的请求挡掉。 */
     void requestParentResume() {
         if (!resumeOnChildReturn || parentResumeRequester == null || rootTurnActive) return;
         long generation = executionGeneration.get();
+        ParentResumeRequester requester = parentResumeRequester;
         synchronized (parentResumeFence) {
             if (parentResumeRequestedGeneration == generation || !notificationContinuationAvailable()) return;
+            DiagnosticLog.info("parent-resume", "event=requested generation=" + generation
+                    + " task=" + shortId(session.taskState.id) + " revision=" + session.taskState.revision());
+            boolean accepted;
+            try { accepted = requester.requestParentResume(session.id, generation); }
+            catch (RuntimeException failed) {
+                DiagnosticLog.warn("parent-resume", "event=request-failed problem=" + failed.getMessage());
+                return;
+            }
+            if (!accepted) {
+                DiagnosticLog.info("parent-resume", "event=not_accepted generation=" + generation);
+                return;
+            }
             parentResumeRequestedGeneration = generation;
-        }
-        DiagnosticLog.info("parent-resume", "event=requested generation=" + generation
-                + " task=" + shortId(session.taskState.id) + " revision=" + session.taskState.revision());
-        try { parentResumeRequester.requestParentResume(session.id, generation); }
-        catch (RuntimeException failed) {
-            DiagnosticLog.warn("parent-resume", "event=request-failed problem=" + failed.getMessage());
         }
     }
 
@@ -2197,10 +2215,14 @@ public class AgentLoop {
                 boolean isStopFinish=isNormalStopFinish(response.finish);
                 boolean turnHasWork=hasRealWorkReceipt(stopReceipts);
                 boolean turnHasSuccessfulWork=hasSuccessfulRealWorkReceipt(stopReceipts);
+                // 2026-12-17 审计 P1-1：能算数的只有「当前修订」的证据（StopGate.provesCurrentRevision）——本回合里修订号较旧的
+                // 成功回执、旧修订留下的变更回执，都不能再让不经核验的直接交付放行；三条路（这里、核验后的 qualifyingReceipt、
+                // hasSuccessfulMutation）用的是同一套判定
+                boolean turnHasApplicableWork=snapshot.hasApplicableSuccessfulWork(stopReceipts);
                 boolean hasMutationEvidence=!snapshot.localProof.isEmpty()
                         ||snapshot.hasSuccessfulMutation()
                         ||taskHasCurrentRevisionEvidence(stopRevision,true);
-                boolean actionAlreadyEvidenced=turnHasSuccessfulWork
+                boolean actionAlreadyEvidenced=turnHasApplicableWork
                         ||!snapshot.localProof.isEmpty()
                         ||snapshot.hasSuccessfulMutation()
                         ||taskHasCurrentRevisionEvidence(stopRevision,false);
