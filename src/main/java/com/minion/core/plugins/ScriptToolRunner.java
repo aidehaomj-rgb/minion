@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.tools.ProcessCleanup;
+import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.ToolOutput;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.TruncatedOutput;
@@ -37,7 +38,8 @@ import java.util.function.Supplier;
  * <p>调用协议：校验后的 JSON 参数写进临时 UTF-8 文件，路径经环境变量 {@code MINION_INPUT_JSON} 和第 1 个命令行参数
  * 传给脚本（Win7 的 GBK 命令行放不下也不该放中文和长参数）；另给只读上下文 {@code MINION_WORKSPACE}（工作区根）、
  * {@code MINION_PLUGIN_DIR}（声明所在的包目录）、{@code MINION_ENTRY}（入口脚本）。脚本的标准输出可以是纯文本，
- * 也可以是一个约定 JSON：{@code {"ok":true,"output":"...","artifacts":["..."]}}。工作目录是工作区当前目录。
+ * 也可以是一个约定 JSON：{@code {"ok":true,"output":"...","artifacts":["..."]}}。工作目录是工作区当前目录，而且一定在批准的工作区里面
+ * （WP15 第 4 条：执行器自己核对，见 {@link #workingDirectory}）。
  *
  * <p>进程治理：子进程 {@code ProcessCleanup.track} 挂进 Windows Job，超时或被中断时整棵树强杀；脚本正常退出后
  * 关掉 Job，它留在后台的子孙进程一并结束（要长跑请走后台任务，不要在脚本工具里起）。输出走 {@link TruncatedOutput}
@@ -125,7 +127,7 @@ public final class ScriptToolRunner {
             Launch launch = launch(d, input.toString(), dir);
             wrapper = launch.wrapper;
             ProcessBuilder pb = launch.builder;
-            pb.directory(workspace.cwd().toFile());
+            pb.directory(workingDirectory(workspace).toFile());
             pb.redirectErrorStream(false);
             Map<String, String> env = pb.environment();
             env.put("MINION_INPUT_JSON", input.toString());
@@ -137,6 +139,17 @@ public final class ScriptToolRunner {
             Files.deleteIfExists(input);
             if (wrapper != null) Files.deleteIfExists(wrapper);
         }
+    }
+
+    /**
+     * WP15 第 4 条（2026-12-17 审计修复第四批）：脚本的工作目录固定在批准的工作区里。会话的当前目录在工作区内就用它（和 Bash 一样跟着 cd）；
+     * 不在里面（工作区根目录刚被改掉、当前目录是通到工作区外面的链接）就退回工作区根目录——不把脚本放到批准范围之外起。
+     * 这是执行器这一层能强制的唯一一条路径约束：脚本以当前用户的全部权限运行，读写别的路径、联网这里拦不住（没有 OS 沙箱），批准材料里照实写明。
+     */
+    static Path workingDirectory(Workspace workspace) {
+        Path cwd = workspace.cwd();
+        return PathsGuard.inside(workspace.workDir(), cwd) ? cwd
+                : Paths.get(workspace.workDir()).toAbsolutePath().normalize();
     }
 
     private static final class Launch {

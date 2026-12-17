@@ -17,7 +17,10 @@ import java.util.function.BooleanSupplier;
  *  认领 / 派发回报 / 显式结算 / 取消 / 崩溃对账都在这里（{@link #claimDue}、{@link #dispatchAccepted}、
  *  {@link #dispatchRejected}、{@link #onRunFinished}、{@link #cancel}）；什么时候去调用它们由 {@link AutomationScheduler} 决定。
  *  文件仍是顶层数组，新字段都是加出来的：旧版本读得到新文件（不认识的字段忽略），回滚不用先转格式；
- *  旧格式的文件在第一次被改写之前留一份 {@code jobs.json.pre-automation.bak}。 */
+ *  旧格式的文件在第一次被改写之前留一份 {@code jobs.json.pre-automation.bak}。
+ * <p>2026-12-17 审计修复第四批：几个进程 / 实例共用同一份文件时靠乐观并发——每个改动入口先看盘上的内容有没有被别人改过（改过就原样采用，
+ *  {@link #syncWithDisk}），写之前再核对一次，核对不过就不写（{@link #CONFLICT}），不后写覆盖。文件不在（还没建过、或者被删了）不算「被改过」：
+ *  内存里的照旧，下一次落盘按内存里的重新写出来。 */
 public final class LocalJobs {
     /** kind=file 最多往深处看这么多层 */
     public static final int MAX_WATCH_DEPTH=10;
@@ -90,19 +93,29 @@ public final class LocalJobs {
     private long heartbeatSavedAt;
     /** 磁盘上的账本最后一次被本实例读到或写下的内容：旁观者用它判断别的进程有没有改过 */
     private String diskText;
+    /** 2026-12-17 审计修复第四批（WP14「两个进程同时改同一份账本」的乐观并发校验）：写之前核对到盘上的被别的进程改过时，报给调用方的这句话
+     *  （界面按这句话分清「被别的进程改过、请重试」和一般的落盘失败） */
+    public static final String CONFLICT="计划任务账本刚被别的进程改过，这次修改没有保存；已按盘上的重新读取，请重试";
+    /** 读盘上的账本这一步。生产代码就是读文件；测试里换成能在读和写之间插一次别的进程的修改的 */
+    interface Disk { String read()throws IOException; }
+    private final Disk disk;
 
     /** 不带封条的账本：只用于不涉及扩展授权的场合 */
     public LocalJobs(Workspace w,Path root)throws IOException {this(w,root,null);}
     /** 生产代码要传 seal：账本文件在工作区里，没有封条就分不出授权是用户点的还是模型自己写进去的（2026-12-10 审计 P1 #28） */
-    public LocalJobs(Workspace w,Path root,GrantSeal seal)throws IOException {
+    public LocalJobs(Workspace w,Path root,GrantSeal seal)throws IOException {this(w,root,seal,null);}
+    /** reader 为 null = 真的读文件 */
+    LocalJobs(Workspace w,Path root,GrantSeal seal,Disk reader)throws IOException {
         workspace=w;this.seal=seal;path=root.resolve("jobs.json");
-        sessionId=root.getFileName()==null?"":root.getFileName().toString();guard();load();
+        sessionId=root.getFileName()==null?"":root.getFileName().toString();
+        disk=reader==null?()->new String(Files.readAllBytes(path),StandardCharsets.UTF_8):reader;
+        guard();load();
     }
     /** WP14：重新读盘（刚拿到调度权的那个进程用：内存里的可能是别的进程改之前的样子），上一个进程留下的运行照常对账 */
     public synchronized void reload()throws IOException {guard();load();}
     private void load()throws IOException {
         next.clear();seen.clear();stableAt.clear();anchor.clear();active=null;backupPending=false;
-        String text=Files.exists(path)?new String(Files.readAllBytes(path),StandardCharsets.UTF_8):null;
+        String text=readDisk();
         jobs=parse(text);diskText=text;
         boolean changed=false;
         try {
@@ -131,18 +144,12 @@ public final class LocalJobs {
             return out;
         } catch(RuntimeException e) {throw new IOException("计划任务记录损坏；原文件未改动，请在工作台检查 jobs.json",e);}
     }
-    /** WP14：只读的旁观者用。磁盘上的账本被别的进程改过（和本实例最后一次读到 / 写下的内容不一样）时重新读一遍：不改盘、不对账。
-     *  本实例自己就是写的那一个时不读（内存里的就是最新的）。读不出来（损坏）时保留内存里的，照常报错
+    /** WP14：磁盘上的账本被别的进程改过（和本实例最后一次读到 / 写下的内容不一样）时重新读一遍：不改盘、不对账。
+     *  2026-12-17 审计修复第四批：调度的那一个也读——「内存里的就是最新的」只在只有一个写的时候成立（界面在跑、另开一个一次性进程
+     *  用 Cron 工具、有人手改文件）。读不出来（损坏）时保留内存里的，照常报错
      *
      * @return 有没有重新读 */
-    public synchronized boolean refresh()throws IOException {
-        if(owned()||!Files.exists(path))return false;
-        String text=new String(Files.readAllBytes(path),StandardCharsets.UTF_8);
-        if(text.equals(diskText))return false;
-        List<Job> fresh=parse(text);
-        jobs=fresh;diskText=text;next.clear();seen.clear();stableAt.clear();anchor.clear();active=null;
-        return true;
-    }
+    public synchronized boolean refresh()throws IOException {return syncWithDisk();}
     /** WP14：上一个进程退出时还没结算的运行。已经交给执行了的记 unknown、定义暂停等人工检查（不自动重放，只读任务也一样）；
      *  还没交给执行的记 skipped——什么都没跑，定义不动。运行属于旧版本的定义时只记历史，不动现在的定义。返回有没有改动 */
     private boolean reconcileLeftover(Job j){
@@ -190,12 +197,68 @@ public final class LocalJobs {
         return text.toString();
     }
     private void guard()throws IOException {if(!PathsGuard.inside(workspace.workDir(),path))throw new IOException("计划任务记录越界");}
-    private void save()throws IOException {
+    /** 盘上的账本此刻的内容；文件不在 = null */
+    private String readDisk()throws IOException {return Files.exists(path)?disk.read():null;}
+    /** 2026-12-17 审计修复第四批（WP14 乐观并发）：盘上的账本和本实例最后一次读到 / 写下的不一样 = 别的进程改过它，原样采用盘上的。
+     *  每个改动入口过了归属检查之后都先走这一步，所以多数时候调用方根本察觉不到；返回有没有采用。
+     *  文件不在（还没建过、被删了、目录被挪走）不算被改过：内存里的照旧，下一次落盘按内存里的重新写出来——
+     *  被杀毒软件隔离、同步工具一时挪走这类意外不至于把任务弄丢 */
+    private boolean syncWithDisk()throws IOException {
+        String onDisk=readDisk();
+        if(onDisk==null||Objects.equals(onDisk,diskText))return false;
+        adopt(onDisk);
+        return true;
+    }
+    /** 原样采用盘上的内容，只有一条例外：本实例自己认领、还没结束的那一次运行所在的 task，以本实例内存里的那一份为准（{@link #ownRunning}）。
+     *  不对账：上面的运行可能正由别的进程跑着（启动、刚拿到调度权时的对账在 {@link #load} 里）。
+     *  内存里的排程按盘上的下一次触发时刻重建；本实例自己认领、还没结束的那一次运行接着认，别的实例的不认 */
+    private void adopt(String text)throws IOException {
+        List<Job> fresh=parse(text);
+        Job mine=ownRunning();
+        String own=null;
+        boolean found=false;
+        next.clear();seen.clear();stableAt.clear();anchor.clear();
+        for(int i=0;i<fresh.size();i++){
+            Job j=fresh.get(i);
+            boolean ownJob=mine!=null&&mine.id.equals(j.id);
+            if(ownJob){j=mine;fresh.set(i,mine);found=true;}
+            if(j.nextFireAt!=0)next.put(j.id,j.nextFireAt);
+            if(ownJob)own=j.id;
+        }
+        if(mine!=null&&!found){                              // 盘上已经没有这一项了（别的实例删的）：正在跑的这一次运行得有地方结算，放回原来的位置
+            int was=jobs.indexOf(mine);fresh.add(Math.min(was<0?fresh.size():was,fresh.size()),mine);
+            own=mine.id;if(mine.nextFireAt!=0)next.put(mine.id,mine.nextFireAt);
+        }
+        jobs=fresh;diskText=text;active=own;
+    }
+    /** 本实例自己认领、还没结束的那一次运行所在的 task（内存里的那一份）；没有时为 null。
+     *  别的实例启动时按「上一个进程已经退出」对账，会把这一次运行记成「状态未知」并写盘——那是在它确实还活着的时候写错的：
+     *  这一条记录以正在跑它的实例为准，它下一次落盘就写回来；别的实例改的别的 task 照常采用 */
+    private Job ownRunning(){
+        if(active==null)return null;
+        for(Job j:jobs)if(active.equals(j.id))return ownsInFlight(j)?j:null;
+        return null;
+    }
+    /** 这项任务进行中的那一次运行是不是本实例认领的（ownerEpoch 对得上）、还没结束 */
+    private boolean ownsInFlight(Job j){
+        AutomationRun r=run(j.runs,j.activeRunId);
+        return r!=null&&!r.terminal()&&ownerEpoch.equals(r.ownerEpoch);
+    }
+    private void save()throws IOException {save(jobs);}
+    /** 把 list 写到盘上，写成了它就是内存里的任务表。写之前核对——改在内存里的这一会儿，别的进程可能写过盘。
+     *  不一样就不盖上去（后写覆盖）：采用盘上的（{@link #adopt}），这次修改丢掉、内存里也不留，报给调用方重试。文件不在不算被改过（见 syncWithDisk） */
+    private void save(List<Job> list)throws IOException {
         guard();
+        String onDisk=readDisk();
+        if(onDisk!=null&&!Objects.equals(onDisk,diskText)) {
+            IOException conflict=new IOException(CONFLICT);
+            try {adopt(onDisk);}catch(IOException broken){conflict.addSuppressed(broken);}
+            throw conflict;
+        }
         if(backupPending){backupLegacy();backupPending=false;}             // 副本留成了才算：留不成这次保存就失败，下次再试
-        String json=G.toJson(jobs);
+        String json=G.toJson(list);
         AtomicFiles.writeText(path,json,StandardCharsets.UTF_8);
-        diskText=json;
+        jobs=list;diskText=json;
     }
     /** WP14：旧格式的 jobs.json 原样留一份副本（只留一次）。留不下来就不往下写——宁可这次保存失败，也不覆盖唯一能回滚的那份 */
     private void backupLegacy()throws IOException {
@@ -237,6 +300,7 @@ public final class LocalJobs {
     public synchronized void saveJob(String id, Job form, String fingerprint, boolean grantsConfirmed)throws IOException {
         if(form==null)throw new IllegalArgumentException("任务不能为空");
         requireOwner();
+        syncWithDisk();
         int index=id==null?-1:indexOf(id);
         if(id==null&&jobs.size()>=10)throw new IllegalArgumentException("每个会话最多 10 项自动化");
         if(id!=null&&id.equals(active))throw new IllegalStateException("任务运行中，完成后再编辑");
@@ -256,6 +320,7 @@ public final class LocalJobs {
     public synchronized String problemWith(String id, Job form) {
         if(form==null)return "任务不能为空";
         try {
+            if(owned())syncWithDisk();
             int index=id==null?-1:indexOf(id);
             if(id==null&&jobs.size()>=10)throw new IllegalArgumentException("每个会话最多 10 项自动化");
             if(id!=null&&id.equals(active))throw new IllegalStateException("任务运行中，完成后再编辑");
@@ -292,6 +357,7 @@ public final class LocalJobs {
     }
     public synchronized void setEnabled(String id,boolean enabled,String fingerprint)throws IOException {
         requireOwner();
+        syncWithDisk();
         int index=indexOf(id);Job job=copy(jobs.get(index));
         if(enabled&&id.equals(active))throw new IllegalStateException("任务正在运行");
         String problem=fieldProblem(job);if(problem!=null)throw new IllegalArgumentException(problem);
@@ -310,6 +376,7 @@ public final class LocalJobs {
     }
     public synchronized void deleteJob(String id)throws IOException {
         requireOwner();
+        syncWithDisk();
         if(id!=null&&id.equals(active))throw new IllegalStateException("任务运行中，完成后再删除");
         List<Job> candidate=new ArrayList<Job>(jobs);candidate.remove(indexOf(id));
         commit(candidate);reset(id);
@@ -381,6 +448,7 @@ public final class LocalJobs {
     /** @param executing 兼容入口用：任务副本一交出去就是在执行了（调用方不会回报「已接受」）。新路径传 false，等宿主回报 */
     private Job claimDue(long now,boolean hostIdle,String fingerprint,boolean executing)throws IOException {
         requireOwner();
+        syncWithDisk();
         if(!hostIdle||active!=null)return null;
         for(Job j:jobs){if(!j.enabled)continue;if(!Objects.equals(j.modelFingerprint,fingerprint)){j.enabled=false;j.status="paused: 模型配置已改变";save();continue;}
             boolean due=false,misfired=false;
@@ -487,6 +555,7 @@ public final class LocalJobs {
      */
     public synchronized Job claimManual(String id,long now,String fingerprint)throws IOException {
         requireOwner();
+        syncWithDisk();
         int index=indexOf(id);Job j=jobs.get(index);
         if(id.equals(active))throw new IllegalStateException("这项任务正在运行，等它结束再试");
         if(active!=null)throw new IllegalStateException("另一项任务正在运行，等它结束再试");
@@ -500,6 +569,7 @@ public final class LocalJobs {
     /** 到了重试时刻：同一次运行再试一遍（attempt 加一），把任务副本交给调用方重新派发。没有待重试的、或者还没到点时返回 null */
     public synchronized Job retryDue(long now)throws IOException {
         requireOwner();
+        syncWithDisk();
         if(active==null)return null;
         int index=indexOf(active);Job j=jobs.get(index);
         if(j.retryAt<=0||now<j.retryAt)return null;
@@ -518,6 +588,7 @@ public final class LocalJobs {
     /** WP14 §7.3 第 2 步：宿主接受了串行执行。运行已经不是进行中的（比如中间被取消了）时返回 false——调用方不许再执行它 */
     public synchronized boolean dispatchAccepted(String runId,String epoch,long now)throws IOException {
         if(!owned())return false;
+        syncWithDisk();
         int at=jobOf(runId);if(at<0)return false;
         Job job=jobs.get(at);AutomationRun found=run(job.runs,runId);
         if(!live(job,found,epoch)||!awaitingDispatch(found))return false;
@@ -529,6 +600,7 @@ public final class LocalJobs {
     /** 派发被拒绝的分类重试（WP14 §7.5）。返回重试安排；不重试（永久性故障、或者重试次数用完——这时运行已经结算成失败、定义已停用）时返回 null */
     public synchronized Retry dispatchRejected(String runId,String epoch,String failureKind,String errorSummary,long now)throws IOException {
         if(!owned())return null;
+        syncWithDisk();
         int at=jobOf(runId);if(at<0)return null;
         Job job=jobs.get(at);AutomationRun found=run(job.runs,runId);
         if(!live(job,found,epoch)||!awaitingDispatch(found))return null;
@@ -553,6 +625,7 @@ public final class LocalJobs {
     /** 这一轮真正开始执行（not_started → running）。运行已经被取消时返回 false：不许执行 */
     public synchronized boolean runStarted(String runId,String epoch,long now)throws IOException {
         if(!owned())return false;
+        syncWithDisk();
         int at=jobOf(runId);if(at<0)return false;
         Job job=jobs.get(at);AutomationRun found=run(job.runs,runId);
         // 等着重试的那一条没有交给执行：它「开始了」说明调用方跳过了认领，不认
@@ -566,6 +639,7 @@ public final class LocalJobs {
     /** 还在跑。长任务靠它证明活着；落盘最多每 30 秒一次，不必每次都写。不是这个实例正在进行的那一条时什么都不做 */
     public synchronized void heartbeat(String runId,String epoch,long now)throws IOException {
         if(!owned())return;
+        syncWithDisk();
         int at=jobOf(runId);if(at<0)return;
         Job job=jobs.get(at);AutomationRun found=run(job.runs,runId);
         if(!live(job,found,epoch))return;
@@ -600,6 +674,7 @@ public final class LocalJobs {
     }
     private boolean settle(String runId,String epoch,String state,String failureKind,String errorSummary,String resultRef,long now)throws IOException {
         if(!owned())return false;
+        syncWithDisk();
         if(!AutomationRun.terminal(state))return false;   // 只收终态回执
         int at=jobOf(runId);if(at<0)return false;          // 任务已经删掉：没有地方可写，不复活它
         Job job=jobs.get(at);AutomationRun found=run(job.runs,runId);
@@ -658,6 +733,7 @@ public final class LocalJobs {
      * @return 被取消的那条运行（带着 executionState：已经交给执行了的，宿主要去停它）；没有这样的运行时为 null */
     public synchronized AutomationRun cancel(String runId,String epoch,String reason,long now)throws IOException {
         requireOwner();
+        syncWithDisk();
         int at=jobOf(runId);if(at<0)return null;
         Job job=jobs.get(at);AutomationRun found=run(job.runs,runId);
         if(found==null||found.terminal()||!runId.equals(job.activeRunId)||epoch==null||!epoch.equals(found.ownerEpoch))return null;
@@ -711,12 +787,11 @@ public final class LocalJobs {
     }
     private Job copy(Job j){return G.fromJson(G.toJson(j),Job.class);}
     private void reset(String id){next.remove(id);seen.remove(id);stableAt.remove(id);anchor.remove(id);}
-    private void commit(List<Job> candidate)throws IOException {
-        List<Job> old=jobs;jobs=candidate;
-        try{save();}catch(IOException e){jobs=old;throw e;}
-    }
+    /** 换上新的任务表并落盘。写不成时内存里还是改之前的样子（核对出冲突时是盘上的内容 + 本实例正在跑的那一条记录），见 {@link #save(List)} */
+    private void commit(List<Job> candidate)throws IOException {save(candidate);}
     public synchronized void configure(String json,String fingerprint)throws IOException {
         requireOwner();
+        syncWithDisk();
         Job[] parsed=G.fromJson(json,Job[].class);if(parsed==null||parsed.length>10)throw new IllegalArgumentException("最多10个计划任务");Set<String> ids=new HashSet<String>();List<Job> candidate=new ArrayList<Job>();
         for(Job j:parsed){if(j.id==null)j.id=UUID.randomUUID().toString();if(!j.id.matches("[A-Za-z0-9-]+")||!ids.add(j.id))throw new IllegalArgumentException("任务ID非法/重复");
             // 整表导入没有用户逐项确认这一步：扩展授权只能在工作台里给
@@ -726,10 +801,11 @@ public final class LocalJobs {
             // WP14：导入的是全新的定义；运行历史和排程状态不带进来
             j.definitionVersion=1;j.runs=new ArrayList<AutomationRun>();j.activeRunId=null;j.retryAt=0;j.nextFireAt=0;
             candidate.add(j);}
-        if(active!=null)throw new IllegalArgumentException("计划任务运行中，先暂停该任务");List<Job> old=jobs;jobs=candidate;try{save();}catch(IOException e){jobs=old;throw e;}next.clear();seen.clear();stableAt.clear();anchor.clear();
+        if(active!=null)throw new IllegalArgumentException("计划任务运行中，先暂停该任务");commit(candidate);next.clear();seen.clear();stableAt.clear();anchor.clear();
     }
     public synchronized void enable(boolean enabled)throws IOException {
         requireOwner();
+        syncWithDisk();
         List<Job> candidate=new ArrayList<Job>();
         for(Job original:jobs){Job j=copy(original);j.enabled=enabled;if(!j.id.equals(active)){j.status=enabled?"armed":"disabled";j.retryAt=0;j.nextFireAt=0;}candidate.add(j);}
         commit(candidate);next.clear();seen.clear();stableAt.clear();anchor.clear();

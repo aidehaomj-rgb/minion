@@ -694,7 +694,12 @@ final class RuntimeConfigurer {
 
     void reportJobError(SessionHandle h,Exception e){
         String message=e.getMessage()==null?e.getClass().getSimpleName():e.getMessage();
-        if(h!=null&&!message.equals(manager.localJobErrors.put(h.id,message)))manager.notifyError("本地计划任务已暂停，请检查配置: "+message);
+        if(h!=null&&!message.equals(manager.localJobErrors.put(h.id,message)))manager.notifyError(jobErrorNotice(message));
+    }
+    /** 账本报上来的错在主窗口里怎么说。2026-12-17 审计修复第四批：核对出冲突（账本刚被别的进程改过，这次修改没存上）不是「暂停」——
+     *  定义没停，按实际发生的事说；别的照旧 */
+    static String jobErrorNotice(String message){
+        return com.minion.core.agent.LocalJobs.CONFLICT.equals(message)?message:"本地计划任务已暂停，请检查配置: "+message;
     }
 
     public List<String> teamPresetNames() { return com.minion.core.team.TeamPresets.names(); }

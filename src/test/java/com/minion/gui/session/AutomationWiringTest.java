@@ -322,4 +322,10 @@ public class AutomationWiringTest {
         try { assertTrue("关程序之后调度锁应该已经放开", again.ownsScheduling()); }
         finally { again.close(); }
     }
+
+    /** 2026-12-17 审计修复第四批：账本核对出冲突（别的进程刚改过、这次修改没存上）时，主窗口里的提示按实际发生的事说，不说「已暂停」 */
+    @Test public void aLedgerConflictIsNotReportedAsPaused() {
+        assertEquals(LocalJobs.CONFLICT, RuntimeConfigurer.jobErrorNotice(LocalJobs.CONFLICT));
+        assertEquals("本地计划任务已暂停，请检查配置: 写不进去", RuntimeConfigurer.jobErrorNotice("写不进去"));
+    }
 }
