@@ -893,7 +893,8 @@ public class InputView extends VBox {
                 final SessionHandle target = h;
                 h.pool.execute(new Runnable() {
                     @Override public void run() {
-                        final int used = target.loop.contextManager().estimate(target.session.messages);
+                        // 读快照：模型线程可能正在往消息表里追加，直接遍历活表会抛 ConcurrentModificationException
+                        final int used = target.loop.contextManager().estimate(target.session.messagesSnapshot());
                         final int max = target.loop.contextManager().maxTokens();
                         Platform.runLater(new Runnable() {
                             @Override public void run() { onContextStats(target, used, max); }

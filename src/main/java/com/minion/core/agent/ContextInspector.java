@@ -171,9 +171,19 @@ final class ContextInspector {
 
     /** 历史里最大的几条工具结果（只列大到值得折叠的）：{工具名, callId, 字符数}，已折叠的不算。 */
     public List<Object[]> largestToolOutputs(int limit) {
+        return largestToolOutputs(agentLoop.session.messages, limit);
+    }
+
+    /** 输入框的上下文浮层在界面线程上读，工作线程同时往会话消息里追加：按迭代器直接遍历活表会抛
+     *  ConcurrentModificationException（内网日志里实测到过）。先在表的监视器上拷一份快照再遍历；追加大多不持锁，
+     *  快照不保证是某一时刻的完整状态，这里只做展示，读到 null 条目跳过 */
+    static List<Object[]> largestToolOutputs(List<Message> messages, int limit) {
         List<Object[]> all = new ArrayList<Object[]>();
-        for (Message m : agentLoop.session.messages)
-            if (m.role == Message.Role.TOOL && m.content != null && !m.content.startsWith(AgentLoop.PRUNED_PREFIX) && m.content.length() >= AgentLoop.MIN_PRUNE_CHARS)
+        if (messages == null) return all;
+        Message[] snapshot;
+        synchronized (messages) { snapshot = messages.toArray(new Message[0]); }
+        for (Message m : snapshot)
+            if (m != null && m.role == Message.Role.TOOL && m.content != null && !m.content.startsWith(AgentLoop.PRUNED_PREFIX) && m.content.length() >= AgentLoop.MIN_PRUNE_CHARS)
                 all.add(new Object[] {m.name == null ? "工具" : m.name, m.toolCallId == null ? "" : m.toolCallId, m.content.length()});
         java.util.Collections.sort(all, new java.util.Comparator<Object[]>() {
             @Override public int compare(Object[] a, Object[] b) { return Integer.compare((Integer) b[2], (Integer) a[2]); }

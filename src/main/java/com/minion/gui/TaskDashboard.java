@@ -229,10 +229,10 @@ public final class TaskDashboard {
                 agentBadges.getChildren().add(none);
             }
         } else if(shell.selected()==2&&handle.loop!=null) {
-            try {   // 模型线程可能正在改历史：这一拍算不出来就等下一拍
+            try {   // 模型线程可能正在改历史（消息读的是快照）：这一拍算不出来就等下一拍
                 long max=handle.loop.contextManager().maxTokens();
                 ContextBudget.Estimate estimate=
-                        ContextBudget.estimate(handle.loop.messages(),handle.loop.registry().schemas());
+                        ContextBudget.estimate(handle.loop.session().messagesSnapshot(),handle.loop.registry().schemas());
                 long used=estimate.total();
                 contextSignature=used+"/"+max;
                 fillMetrics(contextMetrics,Arrays.asList(

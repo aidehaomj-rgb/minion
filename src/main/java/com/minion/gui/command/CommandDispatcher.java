@@ -471,7 +471,7 @@ public class CommandDispatcher {
                 + "\n运行中: " + h.isLoaded()
                 + "\n工具: " + (h.loop != null ? h.loop.registry().schemas().size() : 0)
                 + "\n上下文: " + (h.loop != null && h.loop.contextManager() != null
-                        ? h.loop.contextManager().estimate(h.session.messages) + " token" : "未启用");
+                        ? h.loop.contextManager().estimate(h.session.messagesSnapshot()) + " token" : "未启用");
     }
 
     private String addDirText(String[] parts) {

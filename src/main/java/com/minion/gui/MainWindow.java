@@ -402,8 +402,9 @@ public class MainWindow {
         inputView.setContextBreakdown(h -> {
             com.minion.core.agent.AgentLoop loop = h.loop;
             if (loop == null || loop.contextManager() == null) return null;
+            // 读快照：模型线程可能正在往消息表里追加，直接遍历活表会抛 ConcurrentModificationException
             return com.minion.gui.input.ContextBreakdown.describe(
-                    com.minion.core.context.ContextBudget.estimate(loop.messages(), loop.registry().schemas()));
+                    com.minion.core.context.ContextBudget.estimate(loop.session().messagesSnapshot(), loop.registry().schemas()));
         });
         inputView.setPermissionSelector(permissionButton);
         // 模型下拉：只切换当前会话的模型（等同 /model <模型名>）
@@ -1505,7 +1506,7 @@ public class MainWindow {
                 sb.append("[").append(mode).append("]");
                 com.minion.core.context.ContextManager cm = h.loop.contextManager();
                 if (cm != null) {
-                    int used = com.minion.core.context.TokenCounter.estimateMessages(h.session.messages);
+                    int used = com.minion.core.context.TokenCounter.estimateMessages(h.session.messagesSnapshot());
                     int max = cm.maxTokens();
                     int pct = max > 0 ? used * 100 / max : 0;
                     sb.append(" ctx ").append(pct).append("%");

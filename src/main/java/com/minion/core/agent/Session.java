@@ -65,6 +65,19 @@ public class Session {
         sink.accept(message);
         return true;
     }
+
+    /** 给别的线程读的一份消息快照。工作线程往 {@link #messages} 里追加时大多不持锁：界面线程、会话线程池直接按迭代器遍历活表
+     *  会抛 ConcurrentModificationException（内网日志里实测到过）。这里在表的监视器上拷数组（toArray 不走迭代器，读到 null 条目跳过）；
+     *  不保证是某一时刻的完整状态，只适合估算用量、列“最大的工具输出”、看转录这类读法 */
+    public List<Message> messagesSnapshot() {
+        List<Message> result = new ArrayList<Message>();
+        List<Message> live = messages;
+        if (live == null) return result;
+        Message[] snapshot;
+        synchronized (live) { snapshot = live.toArray(new Message[0]); }
+        for (Message m : snapshot) if (m != null) result.add(m);
+        return result;
+    }
     /** Null on old snapshots; reading must not materialize a new serialized field. */
     public List<GeneratedArtifact> artifacts;
     /** Normalize persisted technical receipts before GUI history replay; never mutates raw messages. */

@@ -550,17 +550,16 @@ final class WorkspaceRegistry {
         h.session.archived=archived;manager.sessionLoader.persist(h);manager.notifyTitleChanged(h);
     }
 
-    /** §10.10 转录：全量消息含完整工具输入输出（与消息/事件层同源——session.messages） */
+    /** §10.10 转录：全量消息含完整工具输入输出（与消息/事件层同源——session.messages）。
+     *  对话还在跑时模型线程照样往表里追加（大多不持锁），所以读快照，不遍历活表 */
     String transcriptOf(SessionHandle h) {
         StringBuilder sb = new StringBuilder("转录（全量消息；q/Esc 关闭窗口退出）");
-        synchronized (h.session.messages) {
-            for (com.minion.core.llm.Message m : h.session.messages) {
-                sb.append("\n[").append(m.role).append(']');
-                if (m.content != null && !m.content.isEmpty()) sb.append(' ').append(m.content);
-                if (m.toolCalls != null && !m.toolCalls.isEmpty())
-                    for (com.minion.core.llm.ToolCall c : m.toolCalls)
-                        sb.append("\n  → ").append(c.name).append('(').append(c.arguments).append(')');
-            }
+        for (com.minion.core.llm.Message m : h.session.messagesSnapshot()) {
+            sb.append("\n[").append(m.role).append(']');
+            if (m.content != null && !m.content.isEmpty()) sb.append(' ').append(m.content);
+            if (m.toolCalls != null && !m.toolCalls.isEmpty())
+                for (com.minion.core.llm.ToolCall c : m.toolCalls)
+                    sb.append("\n  → ").append(c.name).append('(').append(c.arguments).append(')');
         }
         return sb.length() > 60000 ? sb.substring(0, 60000) + "\n…（已截断，完整见会话 JSONL）" : sb.toString();
     }
