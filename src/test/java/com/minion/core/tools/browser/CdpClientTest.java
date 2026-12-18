@@ -124,6 +124,36 @@ public class CdpClientTest {
         }
     }
 
+    /** 单次命令可以自带超时（给「可能卡住、又不值得等满默认超时」的查询用）：这条按自己的时限超时、报的也是这个时限，不等默认的 */
+    @Test
+    public void oneCommandCanCarryItsOwnShorterTimeout() throws Exception {
+        MockWebServer silent = new MockWebServer();
+        silent.enqueue(new MockResponse().withWebSocketUpgrade(new WebSocketListener() {
+            @Override public void onOpen(WebSocket ws, Response response) { }
+        }));
+        silent.start();
+        try {
+            CdpClient client = new CdpClient(5000, 5000);
+            client.connect("ws://" + silent.getHostName() + ":" + silent.getPort() + "/devtools/page/1");
+            long start = System.currentTimeMillis();
+            try {
+                client.command((String) null, "Page.captureScreenshot", new JsonObject(), 300);
+                fail("应抛超时 IOException");
+            } catch (IOException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("CDP 命令超时(300ms): Page.captureScreenshot"));
+            }
+            assertTrue("按自己的时限超时，不等默认的 5 秒", System.currentTimeMillis() - start < 3000);
+            try {
+                client.command(CdpClient.BROWSER, "Browser.getWindowForTarget", new JsonObject(), 300);
+                fail("应抛超时 IOException");
+            } catch (IOException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("CDP 命令超时(300ms): Browser.getWindowForTarget"));
+            }
+        } finally {
+            silent.shutdown();
+        }
+    }
+
     @Test
     public void commandAfterDisconnectFails() throws Exception {
         CdpClient client = new CdpClient(5000, 5000);

@@ -24,7 +24,9 @@ public class BrowserConfigDialogTest {
 
     @Test
     public void attachCommandFollowsTheFieldsAndUsesAbsoluteProfileDir() {
-        assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9333 --user-data-dir=\"D:\\oa-profile\"",
+        String keep = " --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
+                + " --disable-features=CalculateNativeWinOcclusion";
+        assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9333 --user-data-dir=\"D:\\oa-profile\"" + keep,
                 BrowserConfigDialog.attachCommandFor("C:\\Chrome\\chrome.exe", "9333", "D:\\oa-profile"));
         assertEquals("端口不合法时不给命令", "", BrowserConfigDialog.attachCommandFor("C:\\Chrome\\chrome.exe", "abc", ""));
         // 默认目录是相对路径：给用户粘贴到命令行里用的必须是绝对路径
@@ -111,7 +113,9 @@ public class BrowserConfigDialogTest {
         ChromeLauncher launcher = BrowserConfigDialog.launcherFor("  C:\\chrome\\chrome.exe  ", 9333, " C:\\profiles\\oa ");
         List<String> command = launcher.attachCommand("C:\\chrome\\chrome.exe");
         assertEquals(Arrays.asList("C:\\chrome\\chrome.exe", "--remote-debugging-port=9333",
-                "--user-data-dir=" + Paths.get("C:\\profiles\\oa").toAbsolutePath(), "--no-first-run", "--no-default-browser-check"), command);
+                "--user-data-dir=" + Paths.get("C:\\profiles\\oa").toAbsolutePath(), "--no-first-run", "--no-default-browser-check",
+                "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+                "--disable-features=CalculateNativeWinOcclusion"), command);
         assertEquals("目录空着用默认的", "--user-data-dir=" + Paths.get("./.minion/browser-profile").toAbsolutePath(),
                 BrowserConfigDialog.launcherFor("", 1, "").attachCommand("x").get(2));
     }

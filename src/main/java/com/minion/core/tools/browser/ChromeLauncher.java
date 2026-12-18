@@ -51,6 +51,16 @@ public class ChromeLauncher {
     /** 连上之后 Chrome 自己报的版本（/json/version 的 Browser 字段，如 109.0.5414.120）；没连过为 null */
     private volatile String reportedVersion;
 
+    /**
+     * 让页面在窗口被别的窗口完全挡住、或者在后台时照常出画面：Chrome 默认把这种窗口当成「看不见」，停掉画面、定时器降速，
+     * 右侧「浏览器」面板就只剩一句截图超时（2026-12-18）。三条启动路径（minion 自己启动、「启动浏览器」、给用户复制的那一行）都带上；
+     * 和 Puppeteer / Playwright 启动有界面的 Chrome 时的默认参数是同一组，无头模式带上也无妨。
+     * 最小化的窗口不受它影响：Chrome 不给最小化的窗口出画面，只能把窗口还原（面板上的「显示窗口」）。
+     */
+    static final List<String> KEEP_RENDERING_FLAGS = Collections.unmodifiableList(Arrays.asList(
+            "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion"));
+
     public ChromeLauncher(String chromePath, int port, Path userDataDir,
                           boolean headless, int readyTimeoutMs) {
         this(chromePath, port, userDataDir, headless, readyTimeoutMs, false);
@@ -149,6 +159,7 @@ public class ChromeLauncher {
         cmd.add("--user-data-dir=" + userDataDir.toAbsolutePath());
         cmd.add("--no-first-run");
         cmd.add("--no-default-browser-check");
+        cmd.addAll(KEEP_RENDERING_FLAGS);
         if (headless) cmd.add("--headless=new"); // 109 的 new headless 模式(旧模式在 109 已弃用)
         return cmd;
     }
@@ -159,7 +170,7 @@ public class ChromeLauncher {
      */
     public static String attachCommand(String chrome, int port, String userDataDir) {
         String dir = userDataDir == null || userDataDir.trim().isEmpty() ? "./.minion/browser-profile" : userDataDir.trim();
-        return "\"" + chrome + "\" --remote-debugging-port=" + port + " --user-data-dir=\"" + dir + "\"";
+        return "\"" + chrome + "\" --remote-debugging-port=" + port + " --user-data-dir=\"" + dir + "\" " + String.join(" ", KEEP_RENDERING_FLAGS);
     }
 
     /** 真正去起进程的那一下（测试换成不真起进程的替身）；默认就是 ProcessBuilder */
@@ -218,6 +229,7 @@ public class ChromeLauncher {
         cmd.add("--user-data-dir=" + (userDataDir == null ? Paths.get("./.minion/browser-profile") : userDataDir).toAbsolutePath());
         cmd.add("--no-first-run");
         cmd.add("--no-default-browser-check");
+        cmd.addAll(KEEP_RENDERING_FLAGS);
         if (headless) cmd.add("--headless=new");
         return cmd;
     }

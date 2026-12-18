@@ -81,6 +81,11 @@ public class CdpClientDialogTest {
         browser.start();
         client = new CdpClient(3000, 10000);
         client.connect("ws://127.0.0.1:" + browser.getPort() + "/devtools/browser/fake");
+        // connect() 返回只说明客户端这一头握手完成；假端点那一头的 onOpen 在 MockWebServer 的线程上，可能还差一点点才把 socket 记下。
+        // 好几个用例一上来就 emit：等它记下再往下（同 CdpClientTargetTest；2026-12-18 回归时这里偶发过一次空指针）
+        long end = System.currentTimeMillis() + 5000;
+        while (fake.socket == null && System.currentTimeMillis() < end) Thread.sleep(5);
+        assertNotNull("假端点没有记下这条连接", fake.socket);
     }
 
     @After public void disconnect() throws Exception { client.disconnect(); browser.shutdown(); }

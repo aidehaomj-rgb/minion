@@ -94,6 +94,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private final ComboBox<TabItem> tabs = new ComboBox<TabItem>();
     private final TextField address = new TextField();
     private final TextArea log = new TextArea();
+    /** 只在画面收不到、而且要用户处理时才出现（浏览器窗口最小化了 / 被挡住了）：点了把浏览器窗口还原 / 提到前面。平时不占位置 */
+    private final Button showWindow = new Button("显示窗口");
     private volatile String sessionId;
     private volatile boolean shown, closed;
     /** 下拉框的选中项是程序改的（跟着镜像走），不是用户挑的——界面上不要再当成「切页签」 */
@@ -169,7 +171,13 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         resume.setOnAction(e -> takeover(false));
         Button shot = new Button("截图");
         shot.setOnAction(e -> screenshot());
-        FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot);
+        showWindow.setVisible(false);
+        showWindow.setManaged(false);
+        showWindow.setOnAction(e -> {
+            BrowserMirror current = mirror;
+            if (current != null) current.showWindow();   // 结果由镜像报回状态行
+        });
+        FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot, showWindow);
         VBox bar = new VBox(6, head, where, buttons);
         bar.setPadding(new Insets(6));
         setTop(bar);
@@ -266,6 +274,15 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 Platform.runLater(BrowserDockPane.this::render);
             }
             @Override public void target(String targetId) { Platform.runLater(() -> selectTab(targetId)); }
+            @Override public void stalled(BrowserMirror.Stall stall) {
+                // 画面收不到、要用户处理（窗口最小化 / 被挡住）时才出「显示窗口」；画面回来了就收起来
+                Platform.runLater(() -> {
+                    if (closed) return;
+                    boolean needed = stall != BrowserMirror.Stall.NONE;
+                    showWindow.setVisible(needed);
+                    showWindow.setManaged(needed);
+                });
+            }
         };
     }
 
@@ -476,9 +493,10 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : "";
     }
 
-    /** 测试看得到的状态行、画面、页签下拉和操作记录 */
+    /** 测试看得到的状态行、画面、页签下拉、操作记录和「显示窗口」 */
     Label statusLabel() { return status; }
     ImageView view() { return view; }
     ComboBox<TabItem> tabBox() { return tabs; }
     TextArea logBox() { return log; }
+    Button showWindowButton() { return showWindow; }
 }

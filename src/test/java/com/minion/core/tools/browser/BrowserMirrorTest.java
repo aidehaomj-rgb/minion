@@ -43,6 +43,16 @@ public class BrowserMirrorTest {
         volatile int framesToPush = 3;
         /** 好帧之后再推几帧解不开的（base64 是坏的） */
         volatile int badFrames = 0;
+        /** {@code Browser.getWindowForTarget} 报的窗口状态 */
+        volatile String windowState = "normal";
+        /** 页面被 Chrome 当成看不见（{@code document.visibilityState} 是 hidden） */
+        volatile boolean pageHidden = false;
+        /** 兜底截图一直不回（内网 Chrome 109 上页面看不见时的样子） */
+        volatile boolean screenshotHangs = false;
+        /** 这台假 Chrome 不认「查窗口状态」的两个命令（无头实例 / 旧版本） */
+        volatile boolean cannotTell = false;
+        /** 收到的动窗口的命令（方法名 + 参数）：镜像只会在用户点「显示窗口」之后才发 */
+        final List<String> windowCommands = Collections.synchronizedList(new ArrayList<String>());
 
         @Override public void onOpen(WebSocket ws, Response response) { socket = ws; }
         @Override public void onClosing(WebSocket ws, int code, String reason) { closes.incrementAndGet(); ws.close(code, reason); }
@@ -55,12 +65,44 @@ public class BrowserMirrorTest {
             String sessionId = msg.has("sessionId") ? msg.get("sessionId").getAsString() : "";
             if ("Page.screencastFrameAck".equals(method)) { acks.incrementAndGet(); return; }   // 只发不等：没有回复
             JsonObject params = msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
+            if ("Page.captureScreenshot".equals(method) && screenshotHangs) return;   // 一直不回
             JsonObject result = new JsonObject();
             if ("Target.attachToTarget".equals(method)) result.addProperty("sessionId", "S-" + params.get("targetId").getAsString());
             if ("Page.startScreencast".equals(method)) {
                 for (int i = 0; i < framesToPush + badFrames; i++) push(ws, sessionId, i, i < framesToPush);
             }
             if ("Page.captureScreenshot".equals(method)) result.addProperty("data", JPEG_B64);
+            if ("Browser.getWindowForTarget".equals(method) || "Runtime.evaluate".equals(method)) {
+                if (cannotTell) {
+                    JsonObject error = new JsonObject();
+                    error.addProperty("message", "'" + method + "' wasn't found");
+                    JsonObject no = new JsonObject();
+                    no.addProperty("id", msg.get("id").getAsInt());
+                    no.add("error", error);
+                    ws.send(no.toString());
+                    return;
+                }
+                if ("Browser.getWindowForTarget".equals(method)) {
+                    result.addProperty("windowId", 77);
+                    JsonObject bounds = new JsonObject();
+                    bounds.addProperty("left", 40);
+                    bounds.addProperty("top", 40);
+                    bounds.addProperty("width", 900);
+                    bounds.addProperty("height", 600);
+                    bounds.addProperty("windowState", windowState);
+                    result.add("bounds", bounds);
+                } else {
+                    JsonObject value = new JsonObject();
+                    value.addProperty("value", pageHidden ? "hidden" : "visible");
+                    result.add("result", value);
+                }
+            }
+            if ("Browser.setWindowBounds".equals(method) || "Page.bringToFront".equals(method)) {
+                windowCommands.add(method + " " + params);
+                // 真 Chrome 的样子：窗口还原了 / 提到前面了，页面就又看得见了
+                if ("Browser.setWindowBounds".equals(method)) windowState = "normal"; else pageHidden = false;
+                screenshotHangs = false;
+            }
             JsonObject reply = new JsonObject();
             reply.addProperty("id", msg.get("id").getAsInt());
             if (!sessionId.isEmpty()) reply.addProperty("sessionId", sessionId);
@@ -118,8 +160,19 @@ public class BrowserMirrorTest {
             synchronized (widths) { for (int w : widths) if (w == 800) n++; }
             return n;
         }
-        @Override public void status(String text, boolean connected) { statuses.add(text); }
+        @Override public void status(String text, boolean connected) { statuses.add(text); lastConnected = connected; }
         @Override public void target(String targetId) { targets.add(targetId); }
+        @Override public void stalled(BrowserMirror.Stall stall) { stalls.add(stall); }
+
+        /** 最近一次状态是不是「现在收得到画面」 */
+        volatile boolean lastConnected;
+        final List<BrowserMirror.Stall> stalls = Collections.synchronizedList(new ArrayList<BrowserMirror.Stall>());
+        String lastStatus() {
+            synchronized (statuses) { return statuses.isEmpty() ? "" : statuses.get(statuses.size() - 1); }
+        }
+        BrowserMirror.Stall lastStall() {
+            synchronized (stalls) { return stalls.isEmpty() ? BrowserMirror.Stall.NONE : stalls.get(stalls.size() - 1); }
+        }
     }
 
     /** 面板给镜像的「去哪儿找」；测试里直接改字段 */
@@ -242,6 +295,8 @@ public class BrowserMirrorTest {
         where.target = "T2";
         mirror.poke();
         eventually("附着到 T2", 10000, () -> fake.count("Target.attachToTarget") >= 2);
+        // 假 Chrome 收到附着命令 ≠ 镜像已经换过去：镜像要等页面域和推流都开好才报新页签（2026-12-18 之前这里紧跟在上一句后面断言，是个偶发失败）
+        eventually("镜像报了换到 T2", 10000, () -> recorder.targets.size() >= 2);
         assertEquals(Arrays.asList("T1", "T2"), recorder.targets);
         boolean attached = false;
         synchronized (fake.messages) {
@@ -333,5 +388,116 @@ public class BrowserMirrorTest {
         eventually("连接失败的状态", 10000, () -> !recorder.statuses.isEmpty() && recorder.statuses.get(recorder.statuses.size() - 1).contains("连接失败"));
         where.endpoint = "ws://127.0.0.1:" + browser.getPort() + "/devtools/browser/fake";
         eventually("自己恢复", 10000, () -> recorder.frames.get() >= 1);
+    }
+
+    // ==================== 画面停了：窗口最小化 / 被挡住（2026-12-18，内网 Chrome 109 上右侧一片黑） ====================
+
+    /**
+     * 浏览器窗口最小化了、这台 Chrome 上页面看不见时截图也不回（内网 109 的样子）：状态行说清楚是窗口最小化了，面板被告知
+     * （给出「显示窗口」）；那次截图只等一小会儿，卡住了就不再反复试（镜像线程不被一次 10 秒的超时占着）；镜像自己绝不去动窗口。
+     */
+    @Test public void aMinimizedWindowIsReportedAndTheScreenshotThatNeverComesIsNotRetriedOverAndOver() throws Exception {
+        fake.framesToPush = 0;
+        fake.windowState = "minimized";
+        fake.screenshotHangs = true;
+        long start = System.currentTimeMillis();
+        mirror.start();
+        eventually("最小化的状态", 15000, () -> recorder.lastStatus().equals(BrowserMirror.MINIMIZED_TEXT) && !recorder.lastConnected);
+        assertTrue("一次短超时就把原因报出来，不等默认的 10 秒", System.currentTimeMillis() - start < 9000);
+        assertEquals("面板被告知：窗口最小化了", BrowserMirror.Stall.MINIMIZED, recorder.lastStall());
+        assertTrue("问的是窗口状态", fake.count("Browser.getWindowForTarget") >= 1);
+        assertEquals("窗口已经最小化了：不用再问页面", 0, fake.count("Runtime.evaluate"));
+        assertEquals("卡住的截图只试了一次", 1, fake.count("Page.captureScreenshot"));
+        Thread.sleep(3500);
+        assertEquals("之后不反复试", 1, fake.count("Page.captureScreenshot"));
+        assertTrue("镜像自己不动窗口", fake.windowCommands.isEmpty());
+    }
+
+    /** 窗口在、但页面被 Chrome 当成看不见（被完全挡住 / 这个页签不在最前面）：说的是「被挡住了」，同样是截图卡住就不再反复试 */
+    @Test public void aCoveredWindowIsReportedAsSuch() throws Exception {
+        fake.framesToPush = 0;
+        fake.pageHidden = true;
+        fake.screenshotHangs = true;
+        mirror.start();
+        eventually("被挡住的状态", 15000, () -> recorder.lastStatus().equals(BrowserMirror.HIDDEN_TEXT));
+        assertEquals(BrowserMirror.Stall.HIDDEN, recorder.lastStall());
+        assertTrue("窗口没最小化：接着问页面自己看不看得见",
+                fake.first("Runtime.evaluate").getAsJsonObject("params").get("expression").getAsString().contains("visibilityState"));
+        assertTrue("镜像自己不动窗口", fake.windowCommands.isEmpty());
+    }
+
+    /** 新版 Chrome 上窗口最小化了截图照常回来：画面按截图更新、状态行照实说；这不算「卡住」，面板不出「显示窗口」 */
+    @Test public void whenScreenshotsStillWorkOnAMinimizedWindowThePictureKeepsUpdating() throws Exception {
+        fake.framesToPush = 0;
+        fake.windowState = "minimized";
+        mirror.start();
+        eventually("按截图更新的状态", 15000, () -> recorder.lastStatus().equals(BrowserMirror.MINIMIZED_SHOT_TEXT) && recorder.lastConnected);
+        eventually("画面在走（每 POLL_MS 一张）", 10000, () -> recorder.frames.get() >= 2);
+        assertTrue("没报过卡住", recorder.stalls.isEmpty());
+    }
+
+    /**
+     * 用户点「显示窗口」：窗口最小化了就把它还原（Browser.setWindowBounds → normal），被挡住就提到前面（Page.bringToFront）；
+     * 没点之前一律不动窗口；窗口回来之后画面跟着回来、「卡住」撤掉。
+     */
+    @Test public void showWindowIsDoneOnlyWhenTheUserAsksAndThePictureFollows() throws Exception {
+        fake.framesToPush = 0;
+        fake.windowState = "minimized";
+        fake.screenshotHangs = true;
+        mirror.start();
+        eventually("最小化的状态", 15000, () -> recorder.lastStall() == BrowserMirror.Stall.MINIMIZED);
+        assertTrue("没点之前不动窗口", fake.windowCommands.isEmpty());
+
+        mirror.showWindow();
+        eventually("还原窗口", 5000, () -> fake.windowCommands.size() == 1);
+        assertTrue(fake.windowCommands.get(0), fake.windowCommands.get(0).startsWith("Browser.setWindowBounds"));
+        JsonObject set = fake.first("Browser.setWindowBounds").getAsJsonObject("params");
+        assertEquals(77, set.get("windowId").getAsInt());
+        assertEquals("normal", set.getAsJsonObject("bounds").get("windowState").getAsString());
+        eventually("结果上了状态行", 5000, () -> recorder.statuses.contains(BrowserMirror.SHOWN_TEXT));
+        eventually("画面回来、卡住撤掉", 15000, () -> recorder.frames.get() >= 1 && recorder.lastStall() == BrowserMirror.Stall.NONE);
+        assertTrue("不会自己再动窗口", fake.windowCommands.size() == 1);
+
+        fake.pageHidden = true;   // 后来窗口又被挡住了，这台 Chrome 的截图又卡住
+        fake.screenshotHangs = true;
+        eventually("被挡住的状态", 30000, () -> recorder.lastStall() == BrowserMirror.Stall.HIDDEN);
+        assertTrue("面板没点之前照样不动窗口", fake.windowCommands.size() == 1);
+        mirror.showWindow();
+        eventually("提到前面", 5000, () -> fake.windowCommands.size() == 2);
+        assertTrue(fake.windowCommands.get(1), fake.windowCommands.get(1).startsWith("Page.bringToFront"));
+        eventually("画面回来", 15000, () -> recorder.lastStall() == BrowserMirror.Stall.NONE && recorder.lastConnected);
+    }
+
+    /** Chrome 不认「查窗口状态」的两个命令（无头实例 / 旧版本）：和以前一样只抓兜底截图，不说「最小化 / 被挡住」 */
+    @Test public void whenChromeCannotTellTheWindowStateItJustTakesScreenshots() throws Exception {
+        fake.framesToPush = 0;
+        fake.cannotTell = true;
+        mirror.start();
+        eventually("兜底截图", 10000, () -> recorder.frames.get() >= 2);
+        assertTrue("不说卡住", recorder.stalls.isEmpty());
+        assertTrue(recorder.lastConnected);
+    }
+
+    /** 没连上 Chrome 时点了「显示窗口」：请求留着，连上之后才做（做的时候窗口没最小化，所以是提到前面） */
+    @Test public void aShowWindowRequestBeforeTheConnectionIsKeptUntilThereIsOne() throws Exception {
+        where.endpoint = null;
+        mirror.start();
+        mirror.showWindow();
+        assertTrue(mirror.showWindowRequested());
+        eventually("未启动的状态", 5000, () -> !recorder.statuses.isEmpty());
+        assertTrue("还没连上：没做", mirror.showWindowRequested() && fake.messages.isEmpty());
+        where.endpoint = "ws://127.0.0.1:" + browser.getPort() + "/devtools/browser/fake";
+        eventually("连上之后做了", 10000, () -> !mirror.showWindowRequested());
+        eventually("提到前面", 5000, () -> fake.windowCommands.size() == 1);
+        assertTrue(fake.windowCommands.get(0), fake.windowCommands.get(0).startsWith("Page.bringToFront"));
+    }
+
+    /** 页面本来就看得见、只是不动了（没有新帧）：照旧抓兜底截图，不多说什么 */
+    @Test public void aStaticVisiblePageIsJustScreenshotAsBefore() throws Exception {
+        fake.framesToPush = 0;
+        mirror.start();
+        eventually("兜底截图", 10000, () -> recorder.frames.get() >= 2);
+        assertEquals("状态还是已连接", "已连接", recorder.lastStatus());
+        assertTrue(recorder.lastConnected && recorder.stalls.isEmpty());
     }
 }

@@ -483,6 +483,31 @@ public class BrowserDockPaneFxTest {
         eventually("说插件没配置", () -> status(pane).contains("浏览器插件没有配置"));
     }
 
+    /** 「显示窗口」平时不显示也不占地方；镜像说画面收不到、要用户处理（浏览器窗口最小化了 / 被挡住了）时才出来；点了是让镜像去显示；画面回来就收起来 */
+    @Test public void theShowWindowButtonAppearsOnlyWhileThePictureIsStalledAndAsksTheMirror() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        eventually("镜像跑起来", () -> pane.mirroring());
+        BrowserMirror mirror = mirrors.made.get(0);
+        assertFalse("平时不显示", fx(() -> pane.showWindowButton().isVisible()));
+        assertFalse("也不占位置", fx(() -> pane.showWindowButton().isManaged()));
+
+        mirrors.lastListener().stalled(BrowserMirror.Stall.MINIMIZED);
+        eventually("窗口最小化了：按钮出来", () -> fx(() -> pane.showWindowButton().isVisible()) && fx(() -> pane.showWindowButton().isManaged()));
+        mirrors.lastListener().stalled(BrowserMirror.Stall.HIDDEN);
+        fx(() -> null);
+        assertTrue("换了原因：还在", fx(() -> pane.showWindowButton().isVisible()));
+
+        click(pane, "显示窗口");
+        eventually("镜像收到了请求", mirror::showWindowRequested);
+
+        mirrors.lastListener().stalled(BrowserMirror.Stall.NONE);
+        eventually("画面回来了：收起来", () -> !fx(() -> pane.showWindowButton().isVisible()) && !fx(() -> pane.showWindowButton().isManaged()));
+    }
+
     private static String source(String path) throws IOException {
         return new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path)), java.nio.charset.StandardCharsets.UTF_8);
     }

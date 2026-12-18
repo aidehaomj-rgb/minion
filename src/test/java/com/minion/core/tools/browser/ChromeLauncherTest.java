@@ -3,6 +3,7 @@ package com.minion.core.tools.browser;
 import org.junit.Test;
 
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -56,10 +57,35 @@ public class ChromeLauncherTest {
 
     @Test
     public void attachCommandGuidanceCarriesPortAndProfile() {
+        String keep = " --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
+                + " --disable-features=CalculateNativeWinOcclusion";
         String command = ChromeLauncher.attachCommand("C:\\Chrome\\chrome.exe", 9222, null);
-        assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9222 --user-data-dir=\"./.minion/browser-profile\"", command);
-        assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9333 --user-data-dir=\"D:\\oa-profile\"",
+        assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9222 --user-data-dir=\"./.minion/browser-profile\"" + keep, command);
+        assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9333 --user-data-dir=\"D:\\oa-profile\"" + keep,
                 ChromeLauncher.attachCommand("C:\\Chrome\\chrome.exe", 9333, " D:\\oa-profile "));
+    }
+
+    /**
+     * 窗口被别的窗口完全挡住、或者它在后台时，Chrome 默认把页面当成「看不见」并停掉画面（右侧「浏览器」面板黑屏的根因）：
+     * minion 自己启动、「启动浏览器」、给用户复制的那一行，三条启动路径都带上同一组参数——页面在后台照常出画面、定时器不降速。
+     * 和 Puppeteer / Playwright 启动有界面的 Chrome 时的默认参数是同一组。
+     */
+    @Test
+    public void everyLaunchPathKeepsThePageRenderingWhileItsWindowIsCovered() {
+        String[] keep = {"--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion"};
+        ChromeLauncher headed = new ChromeLauncher("C:\\chrome.exe", 9224, Paths.get("C:\\profile"), false, 10000);
+        assertTrue("minion 自己启动 Chrome", hasAll(headed.buildCommand("C:\\chrome.exe"), keep));
+        assertTrue("「启动浏览器」用的那一行", hasAll(headed.attachCommand("C:\\chrome.exe"), keep));
+        assertTrue("给用户复制的那一行",
+                hasAll(Arrays.asList(ChromeLauncher.attachCommand("C:\\Chrome\\chrome.exe", 9222, null).split(" ")), keep));
+        assertTrue("无头模式也带上，不按模式区分",
+                hasAll(new ChromeLauncher("C:\\chrome.exe", 9225, Paths.get("C:\\profile"), true, 10000).buildCommand("C:\\chrome.exe"), keep));
+    }
+
+    private static boolean hasAll(List<String> command, String... flags) {
+        for (String flag : flags) if (!command.contains(flag)) return false;
+        return true;
     }
 
     /** 真去问调试端口的 /json/version：有浏览器级端点就返回它；附着模式下答非所问就按「没有可附着的实例」报错 */

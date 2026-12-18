@@ -9,10 +9,16 @@ import java.util.Base64;
  * 右侧「浏览器」面板的实时画面来源（内网浏览器方案 BR13 / P2-1）：一条独立的只读调试连接，附着到指定的页签上收画面帧。
  *
  * <p>不碰 {@link BrowserSession} 的连接和锁：只读 Chrome 的调试端口，唯一的写操作是帧回执（{@code Page.screencastFrameAck}）。
- * 帧不进 {@link CdpClient} 的事件环形缓冲（{@link CdpClient.FrameListener}）。2 秒没有新帧（窗口最小化 / 被遮挡 / 109 上的差异）时
- * 每 1.5 秒抓一张截图兜底。Chrome 没在监听时只显示「未启动」，<b>绝不启动 Chrome</b>。面板不可见时必须 {@link #stop()}：线程、连接都关掉。
+ * 帧不进 {@link CdpClient} 的事件环形缓冲（{@link CdpClient.FrameListener}）。2 秒没有新帧时先问清楚窗口 / 页面现在是什么状态，
+ * 再定时抓截图兜底（Chrome 没在监听时只显示「未启动」，<b>绝不启动 Chrome</b>）。面板不可见时必须 {@link #stop()}：线程、连接都关掉。
  *
- * <p>线程：一个守护线程负责连接 / 重连 / 兜底截图；帧在 OkHttp 的读线程上到（监听者要轻，自己转线程）。
+ * <p>画面停了的原因（2026-12-18，内网 Chrome 109 上右侧一片黑、只剩一句截图超时）：窗口最小化了，或者被别的窗口完全挡住——
+ * 这两种情况 Chrome 都把页面当成「看不见」，不再出帧；旧版 Chrome 上连兜底截图都不回来。所以画面一停就查这两件事
+ * （{@link #diagnose}）：查出来就把原因写到状态行、告诉面板 {@link Listener#stalled}（面板给出「显示窗口」的入口），
+ * 页面看不见时的截图只等一小会儿、卡住了不反复试。把窗口还原 / 提到前面会抢走前台，<b>只在用户点了「显示窗口」才做</b>
+ * （{@link #showWindow()}）。「被挡住」本身靠启动参数解决（{@link ChromeLauncher#KEEP_RENDERING_FLAGS}）；最小化的窗口没有参数可救。
+ *
+ * <p>线程：一个守护线程负责连接 / 重连 / 查状态 / 兜底截图；帧在 OkHttp 的读线程上到（监听者要轻，自己转线程）。
  * {@link Source} 会在镜像线程上调，里面可能拿会话的锁——所以 {@link #stop()} 直接断连接，不等线程。
  */
 public final class BrowserMirror implements AutoCloseable {
@@ -24,6 +30,21 @@ public final class BrowserMirror implements AutoCloseable {
         void status(String text, boolean connected);
         /** 开始镜像另一个页签 */
         void target(String targetId);
+        /**
+         * 画面收不到、而且只能等用户处理：面板给出「显示窗口」的入口（{@link BrowserMirror#showWindow()}）。画面回来了、换了页签、断开了，再报一次
+         * {@link Stall#NONE}。在镜像线程上调，实现里自己转界面线程。
+         */
+        default void stalled(Stall stall) {}
+    }
+
+    /** 画面为什么收不到 */
+    public enum Stall {
+        /** 收得到（或者 Chrome 没起来、没有页签——那不是「卡住」，状态行另有话说） */
+        NONE,
+        /** 浏览器窗口最小化了：Chrome 不给最小化的窗口出画面，只能把窗口还原 */
+        MINIMIZED,
+        /** 窗口在，但页面被 Chrome 当成看不见：被别的窗口完全挡住，或者这个页签不在它那个窗口的最前面 */
+        HIDDEN
     }
 
     /** 去哪儿找 Chrome、附着哪个页签（面板实现；都在镜像线程上调） */
@@ -42,7 +63,42 @@ public final class BrowserMirror implements AutoCloseable {
     static final long IDLE_MS = 2000;
     /** 兜底截图的间隔 */
     static final long POLL_MS = 1500;
+    /** 画面停着、而且已经看不见了的时候，多久重新问一次「最小化了吗 / 看得见吗」（用户把窗口让开之后最迟这么久画面回来）；看得见时每张截图前都问 */
+    static final long DIAGNOSE_MS = 3000;
+    /** 问状态、以及页面看不见时的兜底截图，每条命令最多等这么久：旧版 Chrome 上这种截图一直不回来，不值得等满默认的 10 秒 */
+    static final int PROBE_TIMEOUT_MS = 2500;
+    /** 页面看不见时的兜底截图卡住过之后，隔这么久再试一次（也许只是那一下没回来） */
+    static final long HIDDEN_RETRY_MS = 15000;
     static final int FRAME_QUALITY = 60, SHOT_QUALITY = 50, MAX_WIDTH = 1100, MAX_HEIGHT = 700, EVERY_NTH = 2;
+
+    static final String MINIMIZED_TEXT = "浏览器窗口最小化了，收不到画面：Chrome 不给最小化的窗口出画面，点「显示窗口」把它还原";
+    static final String HIDDEN_TEXT = "浏览器窗口被挡住了、或者这个页签不在最前面，收不到画面：点「显示窗口」，或者让开挡住它的窗口";
+    static final String MINIMIZED_SHOT_TEXT = "浏览器窗口最小化了：画面按截图更新";
+    static final String HIDDEN_SHOT_TEXT = "浏览器窗口被挡住了、或者这个页签不在最前面：画面按截图更新";
+    static final String SHOWN_TEXT = "已把浏览器窗口显示到前面";
+
+    /**
+     * 这一条连接上问到的窗口 / 页面状态（换连接就整个作废重来）。只在镜像线程上碰。
+     */
+    private static final class State {
+        /** 上一次问到窗口 / 页面状态的时间；0 = 这条连接上还没问过 */
+        long diagnosedAt;
+        /** 问到了（Chrome 认这两个命令）；false = 不知道，按「看得见」处理——和以前一样只抓兜底截图 */
+        boolean known;
+        /** 窗口最小化了 */
+        boolean minimized;
+        /** 页面被 Chrome 当成看不见（最小化也算） */
+        boolean hidden;
+        /** {@code Browser.getWindowForTarget} 给的窗口号（给「显示窗口」还原窗口用）；-1 = 不知道 */
+        long windowId = -1;
+        /** 页面看不见时的兜底截图卡住的时间；0 = 没卡住 */
+        long hungAt;
+        /** 上一次兜底截图的时间 */
+        long lastPollAt;
+        /** 最小化了，或者页面被当成看不见 */
+        boolean offScreen() { return known && (minimized || hidden); }
+        boolean hanging() { return hungAt != 0; }
+    }
 
     private final Source source;
     private final Listener listener;
@@ -59,6 +115,10 @@ public final class BrowserMirror implements AutoCloseable {
     private volatile boolean screencast;
     /** 最近一帧推流帧到的时间（连接刚建好时也记一次，兜底截图从这之后 2 秒才开始） */
     private volatile long lastFrameAt;
+    /** 用户在面板上点了「显示窗口」：下一圈去做（只在镜像线程上做——它用的是镜像自己的连接） */
+    private volatile boolean showRequested;
+    /** 现在报给面板的「画面为什么收不到」（Stall.NONE = 收得到）；只在镜像线程上碰 */
+    private Stall stall = Stall.NONE;
 
     public BrowserMirror(Source source, Listener listener) {
         this(source, listener, 0);
@@ -99,6 +159,15 @@ public final class BrowserMirror implements AutoCloseable {
     /** 面板切了页签 / 换了会话：让它尽快重查目标 */
     public void poke() { poked = true; }
 
+    /**
+     * 用户点了面板上的「显示窗口」：浏览器窗口最小化了就把它还原，被挡住就把它提到前面。<b>会激活浏览器窗口（抢走前台）</b>，
+     * 所以只由用户亲手点，镜像自己绝不调。还没连上时这个请求留着，连上之后做。
+     */
+    public void showWindow() { showRequested = true; }
+
+    /** 「显示窗口」的请求还挂着没做（面板还没连上 Chrome，或者镜像线程还没轮到）；测试 / 诊断用 */
+    public boolean showWindowRequested() { return showRequested; }
+
     public boolean running() { return running; }
 
     /** 镜像线程还在不在（测试用：停了之后等它真的退出） */
@@ -112,7 +181,9 @@ public final class BrowserMirror implements AutoCloseable {
     private void loop() {
         CdpClient mine = null;
         String endpoint = null, targetId = "", sessionId = null;
-        long lastCheckAt = 0, lastPollAt = 0;
+        // 这条连接上问到的窗口 / 页面状态；没连着时 null
+        State state = null;
+        long lastCheckAt = 0;
         lastStatusKey = "";
         while (running) {
             long now = System.currentTimeMillis();
@@ -125,10 +196,10 @@ public final class BrowserMirror implements AutoCloseable {
                     boolean stream = source.screencastEnabled();
                     if (found == null) {
                         drop("未启动：Chrome 还没有起来（模型第一次用浏览器工具时会自动启动）", false);
-                        endpoint = null; targetId = ""; sessionId = null; mine = null;
+                        endpoint = null; targetId = ""; sessionId = null; mine = null; state = null;
                     } else if (target.isEmpty()) {
                         drop("Chrome 已启动，但没有可以显示的页签", false);
-                        endpoint = null; targetId = ""; sessionId = null; mine = null;
+                        endpoint = null; targetId = ""; sessionId = null; mine = null; state = null;
                     } else if (mine == null || !found.equals(endpoint) || !target.equals(targetId) || stream != screencast) {
                         // 新连接 / 换了端点 / 换了页签 / 推流开关变了：旧连接整个不要（旧页签的 startScreencast 随连接一起失效）
                         if (mine != null) mine.disconnect();
@@ -159,33 +230,32 @@ public final class BrowserMirror implements AutoCloseable {
                             sessionId = sid;
                             screencast = stream;
                             lastFrameAt = now;
-                            lastPollAt = 0;
+                            state = new State();
                             listener.target(target);
                             report(stream ? "已连接" : "已连接（实时画面已关：只看状态）", true);
                         } catch (IOException | RuntimeException problem) {
                             fresh.disconnect();
                             if (client == fresh) client = null;
-                            mine = null; endpoint = null; targetId = ""; sessionId = null;
+                            mine = null; endpoint = null; targetId = ""; sessionId = null; state = null;
                             report("连接失败：" + problem.getMessage(), false);
                         }
                     }
                 }
-                if (mine != null && sessionId != null) {
+                if (mine != null && sessionId != null && state != null) {
                     if (!mine.isConnected()) {           // Chrome 关了 / 调试连接断了：下一圈重查端点
                         drop("连接已断开", false);
-                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; client = null;
-                    } else if (screencast && now - lastFrameAt >= IDLE_MS && now - lastPollAt >= POLL_MS) {
-                        // 兜底：画面停了（最小化 / 被遮挡）就定时抓一张
-                        lastPollAt = now;
-                        try {
-                            JsonObject shot = new JsonObject();
-                            shot.addProperty("format", "jpeg");
-                            shot.addProperty("quality", SHOT_QUALITY);
-                            deliver(mine, sessionId, mine.command(sessionId, "Page.captureScreenshot", shot), false);
-                            // 不动 lastFrameAt：截图不算「画面回来了」，下一张只按 POLL_MS 的间隔来；真有推流帧到了它自己会把 lastFrameAt 推上去
-                        } catch (IOException | RuntimeException shotFailed) {
-                            report("截图失败：" + shotFailed.getMessage(), false);
-                        }
+                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; client = null; state = null;
+                    } else if (showRequested) {
+                        showRequested = false;
+                        showWindow(mine, sessionId, targetId, state);
+                    } else if (screencast && now - lastFrameAt >= IDLE_MS) {
+                        // 兜底：画面停了两秒（页面不动 / 窗口最小化 / 被遮挡）——先查清楚为什么，再定时抓一张
+                        idle(mine, sessionId, targetId, state);
+                    } else if (stall != Stall.NONE) {
+                        // 推流帧又来了：画面回来了
+                        state.hungAt = 0;
+                        setStall(Stall.NONE);
+                        report("已连接", true);
                     }
                 }
             } catch (RuntimeException problem) {
@@ -197,6 +267,7 @@ public final class BrowserMirror implements AutoCloseable {
         }
         if (mine != null) mine.disconnect();
         if (client == mine) client = null;
+        setStall(Stall.NONE);
         // 停了之后又被很快 start()：那一次 start() 看到本线程还没退就没有另起线程——由本线程在退出前补起一个
         synchronized (startStop) { if (worker == Thread.currentThread()) worker = null; }
         if (running) start();
@@ -206,7 +277,125 @@ public final class BrowserMirror implements AutoCloseable {
         CdpClient old = client;
         client = null;
         if (old != null) old.disconnect();
+        setStall(Stall.NONE);
         report(text, connected);
+    }
+
+    /** 画面为什么收不到变了才告诉面板（同一句不反复报）。只在镜像线程上调 */
+    private void setStall(Stall now) {
+        if (stall == now) return;
+        stall = now;
+        listener.stalled(now);
+    }
+
+    private static String stallText(State state) {
+        return state.minimized ? MINIMIZED_TEXT : HIDDEN_TEXT;
+    }
+
+    /**
+     * 画面停了（这么久没有新帧）：先弄清楚窗口 / 页面现在是什么状态，再把原因说清楚、决定要不要抓兜底截图。只在镜像线程上调。
+     * 页面看得见（或者不知道）：和以前一样每 {@link #POLL_MS} 抓一张。页面看不见：截图只等 {@link #PROBE_TIMEOUT_MS}——新版 Chrome 上它照常回来
+     * （画面按截图更新），旧版 Chrome 上它一直不回来，那就报原因、隔 {@link #HIDDEN_RETRY_MS} 再试一次，不占着线程也不反复报超时。
+     */
+    private void idle(CdpClient link, String sessionId, String targetId, State state) {
+        long now = System.currentTimeMillis();
+        // 页面看得见：每张截图之前都重新问一遍状态（两条小命令）——窗口刚被挡住 / 最小化的话，这张截图不能按「看得见」去等满默认超时；
+        // 已经看不见了：隔久一点再问，等用户把窗口让开
+        if (state.diagnosedAt == 0 || now - state.diagnosedAt >= (state.offScreen() ? DIAGNOSE_MS : POLL_MS)) {
+            diagnose(link, sessionId, targetId, state);
+            if (!state.offScreen()) state.hungAt = 0;    // 页面又看得见了：之前卡住的截图可以再试
+        }
+        boolean off = state.offScreen();
+        Stall because = off && state.hanging() ? (state.minimized ? Stall.MINIMIZED : Stall.HIDDEN) : Stall.NONE;
+        setStall(because);
+        if (because != Stall.NONE) {
+            report(stallText(state), false);
+            if (now - state.hungAt < HIDDEN_RETRY_MS) return;   // 旧版 Chrome 上这种截图一直不回来：隔一阵再试一次
+        }
+        if (now - state.lastPollAt < POLL_MS) return;
+        state.lastPollAt = now;
+        try {
+            JsonObject shot = new JsonObject();
+            shot.addProperty("format", "jpeg");
+            shot.addProperty("quality", SHOT_QUALITY);
+            deliver(link, sessionId, off ? link.command(sessionId, "Page.captureScreenshot", shot, PROBE_TIMEOUT_MS)
+                    : link.command(sessionId, "Page.captureScreenshot", shot), false);
+            // 不动 lastFrameAt：截图不算「画面回来了」，下一张只按 POLL_MS 的间隔来；真有推流帧到了它自己会把 lastFrameAt 推上去
+            if (off) {
+                state.hungAt = 0;
+                setStall(Stall.NONE);
+                report(state.minimized ? MINIMIZED_SHOT_TEXT : HIDDEN_SHOT_TEXT, true);
+            } else {
+                report("已连接", true);
+            }
+        } catch (IOException | RuntimeException shotFailed) {
+            if (off) {
+                state.hungAt = now;
+                setStall(state.minimized ? Stall.MINIMIZED : Stall.HIDDEN);
+                report(stallText(state), false);
+            } else {
+                report("截图失败：" + shotFailed.getMessage(), false);
+                state.diagnosedAt = 0;   // 没回来：下一圈先重新问一遍状态（多半是窗口刚被挡住 / 最小化）
+            }
+        }
+    }
+
+    /**
+     * 问 Chrome 两件事：这个页签所在的窗口是不是最小化的（{@code Browser.getWindowForTarget}）、页面自己觉得看不看得见
+     * （{@code document.visibilityState}）。两个命令都可能不认（无头 Chrome、旧版本）或者问的时候出错（页面正在换地址、弹窗挡着）：
+     * 那就按「不知道」处理，和以前一样只抓兜底截图。只在镜像线程上调。
+     */
+    private void diagnose(CdpClient link, String sessionId, String targetId, State state) {
+        state.diagnosedAt = System.currentTimeMillis();
+        boolean known = false, minimized = false, hidden = false;
+        try {
+            JsonObject ask = new JsonObject();
+            ask.addProperty("targetId", targetId);
+            JsonObject window = link.command(CdpClient.BROWSER, "Browser.getWindowForTarget", ask, PROBE_TIMEOUT_MS);
+            JsonObject bounds = window.has("bounds") && window.get("bounds").isJsonObject() ? window.getAsJsonObject("bounds") : null;
+            minimized = bounds != null && "minimized".equals(text(bounds, "windowState"));
+            if (window.has("windowId") && window.get("windowId").isJsonPrimitive()) state.windowId = window.get("windowId").getAsLong();
+            known = true;
+        } catch (IOException | RuntimeException noWindowAnswer) { /* 不认这个命令：下面只看页面自己怎么说 */ }
+        if (!minimized) {
+            try {
+                JsonObject ask = new JsonObject();
+                ask.addProperty("expression", "document.visibilityState");
+                JsonObject reply = link.command(sessionId, "Runtime.evaluate", ask, PROBE_TIMEOUT_MS);
+                JsonObject result = reply.has("result") && reply.get("result").isJsonObject() ? reply.getAsJsonObject("result") : null;
+                hidden = result != null && "hidden".equals(text(result, "value"));
+                known = true;
+            } catch (IOException | RuntimeException noPageAnswer) { /* 这一轮不知道 */ }
+        }
+        state.known = known;
+        state.minimized = minimized;
+        state.hidden = minimized || hidden;
+    }
+
+    /**
+     * 用户点了「显示窗口」：窗口最小化了就还原它（{@code Browser.setWindowBounds}），否则把这个页签提到最前面（{@code Page.bringToFront}）。
+     * 两者都会激活浏览器窗口——所以只由 {@link #showWindow()} 触发。只在镜像线程上调。
+     */
+    private void showWindow(CdpClient link, String sessionId, String targetId, State state) {
+        try {
+            if (state.diagnosedAt == 0) diagnose(link, sessionId, targetId, state);
+            if (state.minimized && state.windowId >= 0) {
+                JsonObject set = new JsonObject();
+                set.addProperty("windowId", state.windowId);
+                JsonObject bounds = new JsonObject();
+                bounds.addProperty("windowState", "normal");
+                set.add("bounds", bounds);
+                link.command(CdpClient.BROWSER, "Browser.setWindowBounds", set, PROBE_TIMEOUT_MS);
+            } else {
+                link.command(sessionId, "Page.bringToFront", new JsonObject(), PROBE_TIMEOUT_MS);
+            }
+            report(SHOWN_TEXT, true);
+        } catch (IOException | RuntimeException problem) {
+            report("显示窗口没有做成：" + problem.getMessage(), false);
+        }
+        // 窗口刚被动过：下一圈重新问，别拿旧结论（「最小化」）接着报
+        state.diagnosedAt = 0;
+        state.hungAt = 0;
     }
 
     /** 上一次报出去的状态（只在镜像线程上碰） */

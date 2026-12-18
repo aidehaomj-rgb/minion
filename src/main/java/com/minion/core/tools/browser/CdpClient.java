@@ -169,7 +169,15 @@ public class CdpClient extends WebSocketListener {
     public JsonObject command(String sessionId, String method, JsonObject params) throws IOException {
         String sid = sessionId == null ? defaultSessionId : sessionId;
         if (sid == null) return command(method, params);
-        return send(sid, method, params, true);
+        return send(sid, method, params, true, commandTimeoutMs);
+    }
+
+    /**
+     * 同上，但这一条命令最多等 {@code timeoutMs}：给「可能卡住、又不值得等满默认超时」的查询用——比如页面看不见时的截图
+     * （旧版 Chrome 上它一直不回来）。sessionId 为 null 时用默认会话；{@link #BROWSER} 表示浏览器级命令。
+     */
+    public JsonObject command(String sessionId, String method, JsonObject params, int timeoutMs) throws IOException {
+        return send(sessionId == null ? defaultSessionId : sessionId, method, params, true, timeoutMs);
     }
 
     /**
@@ -192,6 +200,10 @@ public class CdpClient extends WebSocketListener {
      * （{@link DialogWatch}）；登记了「不替用户处理」的策略时抛 {@link DialogInterrupted}，命令留在 {@link #pending} 里。
      */
     private JsonObject send(String sessionId, String method, JsonObject params, boolean watchDialogs) throws IOException {
+        return send(sessionId, method, params, watchDialogs, commandTimeoutMs);
+    }
+
+    private JsonObject send(String sessionId, String method, JsonObject params, boolean watchDialogs, int timeoutMs) throws IOException {
         if (!connected) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         int id = nextId.getAndIncrement();
         JsonObject msg = new JsonObject();
@@ -209,7 +221,7 @@ public class CdpClient extends WebSocketListener {
         }
         DialogWatch watch = watchDialogs && sessionId != null && !sessionId.isEmpty() ? dialogWatches.get(sessionId) : null;
         synchronized (p) {
-            long deadline = System.currentTimeMillis() + commandTimeoutMs;
+            long deadline = System.currentTimeMillis() + timeoutMs;
             while (p.result == null && p.err == null) {
                 long remain = deadline - System.currentTimeMillis();
                 if (remain <= 0) {
@@ -217,7 +229,7 @@ public class CdpClient extends WebSocketListener {
                     JsonObject late = watch == null ? null : openDialogs.get(sessionId);
                     if (late != null && late.get("__minionHandled") == null) throw new DialogInterrupted(sessionId, late, id, method);
                     pending.remove(id);
-                    throw new IOException("CDP 命令超时(" + commandTimeoutMs + "ms): " + method);
+                    throw new IOException("CDP 命令超时(" + timeoutMs + "ms): " + method);
                 }
                 if (watch != null) {
                     JsonObject dialog = openDialogs.get(sessionId);

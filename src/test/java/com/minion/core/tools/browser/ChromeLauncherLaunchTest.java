@@ -73,7 +73,9 @@ public class ChromeLauncherLaunchTest {
         assertEquals(1, f.started.size());
         List<String> command = f.started.get(0);
         assertEquals(Arrays.asList("C:\\chrome\\chrome.exe", "--remote-debugging-port=9333",
-                "--user-data-dir=" + tmp.getRoot().toPath().resolve("profile").toAbsolutePath(), "--no-first-run", "--no-default-browser-check"), command);
+                "--user-data-dir=" + tmp.getRoot().toPath().resolve("profile").toAbsolutePath(), "--no-first-run", "--no-default-browser-check",
+                "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+                "--disable-features=CalculateNativeWinOcclusion"), command);
         assertFalse("给人用的实例是有界面的", command.contains("--headless=new"));
         assertEquals("109.0.5414.120", f.reportedVersion());
         assertEquals(4, f.asked);
