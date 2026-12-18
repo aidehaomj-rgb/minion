@@ -2193,8 +2193,8 @@
 .minion-workbench .dashboard-exit-note { -fx-font-size: 12px; -fx-text-fill: -wb-secondary; -fx-wrap-text: true; -fx-padding: 4 0 0 0; }
 
 /* ===== 左侧栏与一体顶栏的字号 =====
-   导航和工具入口使用 15px，与 19px 正文形成清晰层级；高 DPI 下保持可读，同时避免侧栏信息密度过低。
-   布局、配色和图标不变，经典界面的两行顶栏不在这里。 */
+   2026-12-18 用户定：侧栏、一体顶栏的文字与中间正文一致，统一 19px；层级只靠颜色和粗细区分。
+   为了放得下大字，顶栏高度 44 与页签、搜索入口的高度保持下面的值；布局、配色和图标不变，经典界面的两行顶栏不在这里。 */
 .minion-workbench .project-sidebar .sidebar-nav,
 .minion-workbench .project-sidebar .project-heading,
 .minion-workbench .project-sidebar .sidebar-count,
@@ -2211,7 +2211,7 @@
 .minion-workbench .unified-topbar .conversation-tabs .tab-label,
 .minion-workbench .palette-trigger-hint,
 .minion-workbench .palette-trigger-key {
-    -fx-font-size: 15px;
+    -fx-font-size: 19px;
 }
 .minion-workbench .unified-topbar { -fx-min-height: 44; -fx-pref-height: 44; -fx-max-height: 44; }
 .minion-workbench .unified-topbar .conversation-tabs { -fx-tab-min-height: 28; -fx-tab-max-height: 30; }
