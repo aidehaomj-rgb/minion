@@ -1635,6 +1635,9 @@ public class BrowserSession {
         for (Map.Entry<String, SeenPage> e : pages.entrySet()) {
             SeenPage p = e.getValue();
             if (p.closed || p.born <= reportedUpTo || !current.targetId.equals(value(p.info, "openerId"))) continue;
+            // 新页签刚建出来时地址还是空的（Target.targetCreated），随后 targetInfoChanged 才补上：地址没到先不报——
+            // 这里只补报一次，不能拿一个空地址把这一次用掉（真浏览器上 BrowserPopupTest 曾因此偶发失败，2026-12-18）
+            if (value(p.info, "url").isEmpty()) continue;
             out.add(popupSummary(e.getKey(), p));
         }
         if (out.size() > 0) markPopupsReported(current);
