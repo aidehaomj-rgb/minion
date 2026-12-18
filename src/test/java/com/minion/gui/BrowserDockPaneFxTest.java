@@ -105,6 +105,9 @@ public class BrowserDockPaneFxTest {
         volatile JsonObject latch;
         /** 有没有打开着的页面（后退 / 前进 / 刷新 / 截图要先有） */
         volatile boolean pageOpen = true;
+        /** minion 有没有把这个 Chrome 的窗口放到自己后面；面板说「被挡住就不出画面」时会要管理器把它放回前面 */
+        volatile boolean placedBehindWindow;
+        final java.util.concurrent.atomic.AtomicInteger reveals = new java.util.concurrent.atomic.AtomicInteger();
 
         RecordingManager(String[][] tabRows) {
             super(new BrowserConfig());
@@ -133,6 +136,7 @@ public class BrowserDockPaneFxTest {
 
         @Override public BrowserSession session() { return fake; }
         @Override public String browserEndpointIfRunning() { return null; }   // Chrome 没起来：镜像只报「未启动」
+        @Override public boolean revealPlacedWindow() { reveals.incrementAndGet(); return placedBehindWindow; }
         @Override public String mirrorVersion() { return version; }
         @Override public String mirrorTargetId(String sessionId) { calls.add("目标:" + sessionId); return "T-" + sessionId; }
         @Override public BrowserTabHandle tabHandle(String sessionId) { return "s1".equals(sessionId) ? handle : null; }
@@ -501,11 +505,51 @@ public class BrowserDockPaneFxTest {
         fx(() -> null);
         assertTrue("换了原因：还在", fx(() -> pane.showWindowButton().isVisible()));
 
+        int revealsBefore = manager.reveals.get();   // 前面报「被挡住」那一下已经让管理器试过一次
         click(pane, "显示窗口");
         eventually("镜像收到了请求", mirror::showWindowRequested);
+        eventually("也让管理器把 minion 放到自己后面的窗口放回前面（看守不再压回去）", () -> manager.reveals.get() == revealsBefore + 1);
 
         mirrors.lastListener().stalled(BrowserMirror.Stall.NONE);
         eventually("画面回来了：收起来", () -> !fx(() -> pane.showWindowButton().isVisible()) && !fx(() -> pane.showWindowButton().isManaged()));
+    }
+
+    /** 被挡住就不出画面、而这个 Chrome 是 minion 放到自己后面的：面板先把它放回前面（管理器只放得了一次），状态行说一声；
+     *  按钮照样留着，画面回来了才收。窗口是用户自己最小化的、或者不是 minion 放到后面的：不动窗口，只出按钮 */
+    @Test public void aCoveredWindowThatMinionPutBehindItselfIsBroughtBackOnce() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        manager.placedBehindWindow = true;
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        eventually("镜像跑起来", () -> pane.mirroring());
+
+        mirrors.lastListener().stalled(BrowserMirror.Stall.MINIMIZED);
+        fx(() -> null);
+        assertEquals("最小化是用户自己做的：不动窗口", 0, manager.reveals.get());
+        assertTrue("只出按钮", fx(() -> pane.showWindowButton().isVisible()));
+
+        mirrors.lastListener().stalled(BrowserMirror.Stall.HIDDEN);
+        eventually("放回前面", () -> manager.reveals.get() == 1);
+        eventually("状态行说了一声", () -> status(pane).contains("已把浏览器窗口放回前面"));
+        assertTrue("按钮照样留着（画面回来了才收）", fx(() -> pane.showWindowButton().isVisible()));
+        mirrors.lastListener().stalled(BrowserMirror.Stall.NONE);
+        eventually("画面回来了：收起", () -> !fx(() -> pane.showWindowButton().isVisible()));
+    }
+
+    /** 被挡住就不出画面、但不是 minion 放到后面的（比如用户自己启动的 Chrome）：放不动，只出按钮、不说「放回前面」 */
+    @Test public void aCoveredWindowMinionDidNotPlaceOnlyGetsTheButton() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        mirrors.lastListener().stalled(BrowserMirror.Stall.HIDDEN);
+        eventually("试过放", () -> manager.reveals.get() == 1);
+        fx(() -> null);
+        assertTrue(fx(() -> pane.showWindowButton().isVisible()));
+        assertFalse("没放成就不说放过了", status(pane).contains("已把浏览器窗口放回前面"));
     }
 
     private static String source(String path) throws IOException {
@@ -540,5 +584,32 @@ public class BrowserDockPaneFxTest {
         assertTrue("工具上下文带着会话 id（面板按它找当前会话的页签）", assembler.contains("gate, manager.config, sessionId)"));
         String plugin = source("src/main/java/com/minion/core/tools/plugin/BrowserPlugin.java");
         assertTrue("插件建工具时把这个会话的页签句柄登记到管理器", plugin.contains("manager.bindTabHandle(ctx == null ? null : ctx.sessionId, handle)"));
+    }
+
+    /**
+     * minion 一打开浏览器，工作区右侧就直接显示页面（2026-12-18 用户要求）：主窗口把主窗口句柄和「打开了页面」的监听交给浏览器管理器，
+     * 模型打开页面 → 工作区展开、切到「浏览器」页；不是当前对话里打开的不弹；用户这一轮手动收起过工作区就不再弹、下一轮开始时恢复
+     * （和交付物自动预览一个规矩）。MainWindow 没有轻量的测试脚手架，按源码核对
+     */
+    @Test public void theMainWindowShowsTheBrowserPaneWhenTheModelOpensAPage() throws Exception {
+        String main = source("src/main/java/com/minion/gui/MainWindow.java");
+        assertTrue("登记主窗口句柄（minion 自己启动的 Chrome 放到它后面）",
+                main.contains("browsers.setMainWindow(()->com.minion.gui.icon.AppIcons.nativeHandle(stage));"));
+        assertTrue("监听「打开了页面」，回到界面线程上做",
+                main.contains("browsers.setListener(sessionId->Platform.runLater(()->showBrowserPane(sessionId)));"));
+        assertTrue("拿的是插件那一个浏览器管理器",
+                main.contains("com.minion.core.tools.plugin.BrowserManager browsers=manager.plugins()==null?null:manager.plugins().browserManager();"));
+        assertTrue("不是当前对话里打开的不弹（后台任务 / 别的对话）",
+                main.contains("if(h==null||h.deleted||sessionId==null||!sessionId.equals(h.id))return;"));
+        assertTrue("用户这一轮收起过工作区就不再弹",
+                main.contains("if(h.suppressBrowserAutoShow||workspaceDock==null||workspaceSplit==null)return;"));
+        int opens = main.split("workspaceSplit\\.getItems\\(\\)\\.add\\(workspaceDock\\);", -1).length - 1;
+        assertTrue("工作区收起时先展开（和打开预览同一段）：实际 " + opens, opens >= 2);
+        assertTrue("切到「浏览器」页", main.contains("workspaceDock.showBrowser();"));
+        assertTrue("「工作区」按钮收起时记一笔", main.contains("{h.suppressArtifactAutoOpen=true;h.suppressBrowserAutoShow=true;}"));
+        assertTrue("下一轮开始时恢复", main.contains("if(running){h.suppressArtifactAutoOpen=false;h.suppressBrowserAutoShow=false;}"));
+        String pane = source("src/main/java/com/minion/gui/BrowserDockPane.java");
+        assertTrue("被挡住就不出画面、而且是 minion 放到后面的：先放回前面",
+                pane.contains("stall == BrowserMirror.Stall.HIDDEN && revealPlacedWindow()"));
     }
 }

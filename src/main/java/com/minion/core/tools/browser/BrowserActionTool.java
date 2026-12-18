@@ -173,6 +173,8 @@ public class BrowserActionTool implements Tool {
         if("tabs".equals(action))return ToolResult.success(s.tabs());
         if("new_tab".equals(action)){
             String id=s.createTab(text(a,"value"),latch);
+            // 模型开了一个新页签：告诉界面（工作区切到「浏览器」页）
+            if(!id.isEmpty()&&manager!=null)manager.pageOpened(handle);
             String out=id.isEmpty()?"已创建标签页: 完成":"已创建标签页: "+id;
             // switch=true：新页签直接归本会话用，后面的动作都落在它上面（多 Agent 并行时各用各的页签）
             if(!id.isEmpty()&&a.has("switch")&&a.get("switch").getAsBoolean()){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}

@@ -4,6 +4,8 @@ import com.minion.core.tools.Tool;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.browser.BrowserAudit;
 import com.minion.core.tools.browser.BrowserSession;
+import com.minion.core.tools.browser.BrowserTabHandle;
+import com.minion.core.tools.browser.BrowserWindow;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
 import okhttp3.mockwebserver.Dispatcher;
@@ -12,12 +14,19 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import static org.junit.Assert.*;
@@ -272,5 +281,100 @@ public class BrowserManagerTest {
     public void notReadyMessagePointsToSettingsPage() {
         assertEquals("浏览器未就绪：请在 设置 → 插件与工具 → 浏览器操作 → 配置 中填写浏览器路径",
                 BrowserManager.NOT_READY);
+    }
+
+    // ==================== minion 一打开浏览器，工作区右侧就直接显示页面（2026-12-18） ====================
+
+    /** 一直活着的进程替身（输出流是空的：读输出的线程立刻读到结尾） */
+    private static final class LiveProcess extends Process {
+        @Override public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
+        @Override public InputStream getInputStream() { return new ByteArrayInputStream(new byte[0]); }
+        @Override public InputStream getErrorStream() { return new ByteArrayInputStream(new byte[0]); }
+        @Override public int waitFor() { return 0; }
+        @Override public int exitValue() { throw new IllegalThreadStateException("还在跑"); }
+        @Override public boolean isAlive() { return true; }
+        @Override public void destroy() { }
+    }
+
+    /** 启动器换成替身：记下「minion 自己启动 Chrome 之后」登记了哪些事（不起任何进程） */
+    private static BrowserManager managerWithRecordingLaunchers(BrowserConfig c, final List<Consumer<Process>> hooks) {
+        return new BrowserManager(c) {
+            @Override protected ChromeLauncher newLauncher(String path) {
+                return new ChromeLauncher(path, 9222, Paths.get("."), false, 1000) {
+                    @Override public ChromeLauncher afterLaunch(Consumer<Process> hook) { hooks.add(hook); return this; }
+                };
+            }
+        };
+    }
+
+    /** minion 自己启动的、有界面的 Chrome：启动之后的事交给「窗口」（把它的窗口放到 minion 主窗口后面）；
+     *  附着模式（不是 minion 起的）、无头模式（没有窗口）、没配置（没有会话）都不交 */
+    @Test
+    public void chromeThatMinionLaunchesItselfIsHandedToTheWindowKeeper() {
+        final List<Consumer<Process>> hooks = new ArrayList<Consumer<Process>>();
+        BrowserConfig c = new BrowserConfig();
+        c.path = "C:\\chrome.exe";
+        managerWithRecordingLaunchers(c, hooks).session();
+        assertEquals("minion 自己启动的有界面 Chrome：登记了一件事", 1, hooks.size());
+        BrowserConfig attach = c.copy();
+        attach.attach = true;
+        managerWithRecordingLaunchers(attach, hooks).session();
+        assertEquals("附着模式：不是 minion 起的", 1, hooks.size());
+        BrowserConfig headless = c.copy();
+        headless.headless = true;
+        managerWithRecordingLaunchers(headless, hooks).session();
+        assertEquals("无头模式没有窗口", 1, hooks.size());
+        managerWithRecordingLaunchers(new BrowserConfig(), hooks).session();
+        assertEquals("没配置就没有会话", 1, hooks.size());
+    }
+
+    /** 登记的那件事 = Chrome 的窗口一出来就放到 minion 主窗口后面；面板说「被盖住就不出画面」时再放回前面，只放得了一次 */
+    @Test
+    public void theWindowIsPutBehindTheMainWindowAndCanBeBroughtBackOnlyOnce() throws Exception {
+        final List<Consumer<Process>> hooks = new ArrayList<Consumer<Process>>();
+        BrowserConfig c = new BrowserConfig();
+        c.path = "C:\\chrome.exe";
+        BrowserManager m = managerWithRecordingLaunchers(c, hooks);
+        m.setMainWindow(() -> 77L);
+        final List<Long> windows = Collections.synchronizedList(new ArrayList<Long>());
+        final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
+        m.useWindow(new BrowserWindow(new BrowserWindow.Native() {
+            @Override public boolean available() { return true; }
+            @Override public long pidOf(Process chrome) { return 4321L; }
+            @Override public java.util.Set<Long> childChromePids() { return Collections.<Long>emptySet(); }
+            @Override public List<Long> visibleWindows(long pid) { synchronized (windows) { return new ArrayList<Long>(windows); } }
+            @Override public boolean placeBehind(long hwnd, long front) { calls.add("behind " + hwnd + " " + front); return true; }
+            @Override public boolean bringToTop(long hwnd) { calls.add("front " + hwnd); return true; }
+            @Override public long foreground() { return 0; }
+            @Override public boolean activate(long hwnd) { return true; }
+        }, 5000, 60, 10));
+        m.session();
+        windows.add(500L);
+        hooks.get(0).accept(new LiveProcess());
+        long end = System.currentTimeMillis() + 5000;
+        while (!m.placedBehind() && System.currentTimeMillis() < end) Thread.sleep(10);
+        assertTrue("窗口放到了 minion 主窗口后面：" + calls, calls.contains("behind 500 77"));
+        assertTrue("面板要它放回前面：放了", m.revealPlacedWindow());
+        assertTrue(calls.toString(), calls.contains("front 500"));
+        assertFalse("只放得了一次", m.revealPlacedWindow());
+        m.shutdown();
+        assertFalse("Chrome 关了：忘掉这个窗口", m.placedBehind());
+    }
+
+    /** 模型打开了页面 → 转给界面，带的是这个句柄登记给的那个会话；没登记过的句柄带 null；没人在听就什么都不做 */
+    @Test
+    public void openingAPageIsPassedToTheListenerWithTheSessionsId() {
+        BrowserManager m = new BrowserManager(new BrowserConfig());
+        final List<String> seen = new ArrayList<String>();
+        m.setListener(seen::add);
+        BrowserTabHandle mine = new BrowserTabHandle();
+        m.bindTabHandle("s-7", mine);
+        m.pageOpened(mine);
+        assertEquals(Collections.singletonList("s-7"), seen);
+        m.pageOpened(new BrowserTabHandle());
+        assertEquals("没登记过的句柄：null", Arrays.asList("s-7", (String) null), seen);
+        m.setListener(null);
+        m.pageOpened(mine);
+        assertEquals("没人在听：什么都不做", 2, seen.size());
     }
 }

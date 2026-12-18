@@ -18,6 +18,8 @@ public class SessionHandle {
     /** User's preview selection is distinct from the latest produced artifact. UI-only. */
     public volatile String selectedArtifactPath;
     public volatile boolean suppressArtifactAutoOpen;
+    /** 用户这一轮手动收起过工作区：模型打开浏览器时不再自动展开「浏览器」页（和交付物自动预览一个规矩，下一轮开始时恢复；2026-12-18） */
+    public volatile boolean suppressBrowserAutoShow;
 
     public final String id;
     /** 所属工作空间名：工作空间重命名时同步更新（非 final，否则 activate/send/persist 按旧名查 ctx 全部失效） */

@@ -341,13 +341,22 @@ public class MainWindow {
         fileLinks=new com.minion.gui.artifact.LocalFileLinks(this::fileLinkBase,()->stage,
                 path->openArtifactPreview(path.toString()),this::fileLinkError);
         artifactPreview = new ArtifactPreviewPane(()->{
-            SessionHandle h=manager.currentSession();if(h!=null)h.suppressArtifactAutoOpen=true;
+            SessionHandle h=manager.currentSession();if(h!=null){h.suppressArtifactAutoOpen=true;h.suppressBrowserAutoShow=true;}
             closeArtifactPreview();
         },fileLinks);
         artifactPreview.setSelectionListener(path->{SessionHandle h=previewOwner;if(h!=null&&manager.currentSession()==h&&!h.deleted)h.selectedArtifactPath=path.toString();});
         artifactPreview.setFocusAction(this::focusArtifactWorkspace);
         workspaceDock=new WorkspaceDock(stage,manager,artifactPreview,flow);
         workspaceDock.suspend();   // 工作区默认收起：文件树不跟着磁盘变化刷新（以前看门线程在面板收起后照样每变必刷）
+        // minion 一打开浏览器，工作区右侧就直接显示页面（2026-12-18 用户要求）：模型打开了页面 → 工作区展开、切到「浏览器」页；
+        // minion 自己启动的 Chrome 窗口放到主窗口后面（句柄在放的时候现取）。classic 界面的右侧栏没有「浏览器」页，不接
+        if (flow) {
+            com.minion.core.tools.plugin.BrowserManager browsers=manager.plugins()==null?null:manager.plugins().browserManager();
+            if (browsers!=null) {
+                browsers.setMainWindow(()->com.minion.gui.icon.AppIcons.nativeHandle(stage));
+                browsers.setListener(sessionId->Platform.runLater(()->showBrowserPane(sessionId)));
+            }
+        }
         if (Boolean.parseBoolean(MinionApp.config().get("ui.workspaceScan.enabled", "true"))) {
             artifactPreview.setWorkspaceScanner(new ArtifactPreviewPane.WorkspaceScanner() {
                 @Override public java.util.List<java.nio.file.Path> scan() throws Exception {
@@ -384,7 +393,7 @@ public class MainWindow {
             SessionHandle h = manager.currentSession();
             if (!workspaceSplit.getItems().contains(workspaceDock))
                 openArtifactPreview(h,h==null?null:h.selectedArtifactPath==null?com.minion.gui.artifact.ArtifactSelection.preferred(h.session):h.selectedArtifactPath);
-            else {if(h!=null)h.suppressArtifactAutoOpen=true;closeArtifactPreview();}
+            else {if(h!=null){h.suppressArtifactAutoOpen=true;h.suppressBrowserAutoShow=true;}closeArtifactPreview();}
         });
         // 对话级权限下拉（默认 / 自动审批 / 完全授权；会话内存态，不落盘）。同样的开关也能用 /auto、/full、/default 命令切换。
         // 2026-11-28 用户更正：输入舱只去掉三段式模式胶囊，权限与模型两个下拉保留
@@ -492,7 +501,7 @@ public class MainWindow {
                 });
             }
             @Override public void onSessionRunningChanged(SessionHandle h, boolean running) {
-                if(running)h.suppressArtifactAutoOpen=false;
+                if(running){h.suppressArtifactAutoOpen=false;h.suppressBrowserAutoShow=false;}
                 Platform.runLater(() -> {
                     updateTab(h);
                     refreshSidebar();
@@ -1643,6 +1652,22 @@ public class MainWindow {
         if(path!=null&&!path.trim().isEmpty()){
             if(updated)artifactPreview.openUpdated(path);else artifactPreview.open(path);
         }
+    }
+
+    /** 模型在当前这个对话里打开了页面：工作区展开、切到「浏览器」页（2026-12-18 用户要求：minion 一打开浏览器就直接在工作区里看到页面）。
+     *  和交付物自动预览一个规矩：用户这一轮手动收起过工作区就不再弹，下一轮开始时恢复 */
+    private void showBrowserPane(String sessionId) {
+        SessionHandle h=manager.currentSession();
+        if(h==null||h.deleted||sessionId==null||!sessionId.equals(h.id))return;   // 不是当前对话里打开的（后台任务 / 别的对话）
+        if(h.suppressBrowserAutoShow||workspaceDock==null||workspaceSplit==null)return;
+        workspaceDock.setSession(h);
+        if (!workspaceSplit.getItems().contains(workspaceDock)) {
+            workspaceSplit.getItems().add(workspaceDock);
+            workspaceDock.resume();
+            restoreWorkspaceDivider();
+            if(reportButton!=null)reportButton.getStyleClass().add("workspace-top-active");
+        }
+        workspaceDock.showBrowser();
     }
 
     /** 主窗口的快捷键分发真正处理的动作；其它注册过的组合键（撤销 / 复制 / 滚动 / Esc 中断）留给获得焦点的控件 */

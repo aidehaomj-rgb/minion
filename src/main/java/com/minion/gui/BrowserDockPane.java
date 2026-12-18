@@ -174,8 +174,15 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         showWindow.setVisible(false);
         showWindow.setManaged(false);
         showWindow.setOnAction(e -> {
-            BrowserMirror current = mirror;
-            if (current != null) current.showWindow();   // 结果由镜像报回状态行
+            // 这个窗口如果是 minion 放到自己后面的，先让看守收手（不然看守期里它马上又把窗口压回去），再让镜像去显示——
+            // 两步按先后放在同一条后台线程上：那是要等 Chrome 回话的系统调用，不能放在界面线程上
+            final BrowserMirror current = mirror;
+            Thread reveal = new Thread(() -> {
+                revealPlacedWindow();
+                if (current != null) current.showWindow();   // 结果由镜像报回状态行
+            }, "minion-browser-reveal");
+            reveal.setDaemon(true);
+            reveal.start();
         });
         FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot, showWindow);
         VBox bar = new VBox(6, head, where, buttons);
@@ -275,15 +282,25 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             }
             @Override public void target(String targetId) { Platform.runLater(() -> selectTab(targetId)); }
             @Override public void stalled(BrowserMirror.Stall stall) {
-                // 画面收不到、要用户处理（窗口最小化 / 被挡住）时才出「显示窗口」；画面回来了就收起来
+                // 画面收不到、要用户处理（窗口最小化 / 被挡住）时才出「显示窗口」；画面回来了就收起来。
+                // 被挡住就不出画面、而这个 Chrome 是 minion 放到自己后面的（旧版 Chrome 上防遮挡参数不起作用）：先把它放回前面——
+                // 只放得了一次，放完按钮照样留着，画面回来了它自己收起；放不动就只剩按钮
+                final boolean covered = stall == BrowserMirror.Stall.HIDDEN && revealPlacedWindow();
                 Platform.runLater(() -> {
                     if (closed) return;
+                    if (covered) say("这台 Chrome 被挡住就不出画面，已把浏览器窗口放回前面");
                     boolean needed = stall != BrowserMirror.Stall.NONE;
                     showWindow.setVisible(needed);
                     showWindow.setManaged(needed);
                 });
             }
         };
+    }
+
+    /** 把 minion 放到自己后面的那个 Chrome 窗口放回前面（管理器只做得到一次）。有没有动到窗口 */
+    private boolean revealPlacedWindow() {
+        BrowserManager m = managers.get();
+        return m != null && m.revealPlacedWindow();
     }
 
     /** 后台线程：把最新的一帧解成图片交给界面线程。解不开的那一帧丢掉，不影响后面的 */

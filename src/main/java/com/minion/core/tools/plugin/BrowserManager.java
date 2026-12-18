@@ -5,10 +5,12 @@ import com.minion.core.tools.browser.BrowserPolicy;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.CdpClient;
 import com.minion.core.tools.browser.ChromeLauncher;
+import com.minion.core.tools.browser.BrowserWindow;
 import com.minion.core.tools.browser.SiteLockManager;
 import com.minion.core.tools.browser.BrowserSiteStore;
 
 import java.nio.file.Paths;
+import java.util.function.LongSupplier;
 
 /**
  * 浏览器运行期句柄：持有当前 BrowserSession（懒建，构造对象不拉 Chrome 进程，
@@ -152,6 +154,56 @@ public class BrowserManager {
                 config.headless, config.timeoutMs, config.attach);
     }
 
+    // ==================== 窗口与「打开了页面」（2026-12-18，用户要求：minion 一打开浏览器，工作区右侧就直接显示页面） ====================
+
+    /** 模型打开了页面时要告诉谁（主窗口据此把工作区切到「浏览器」页）。在工具线程上调，实现里要快、不抛 */
+    public interface Listener {
+        /** 这个 minion 会话里打开了页面（{@code Browser open}、{@code new_tab}）；sessionId 是建工具时登记的那个，认不出是 null */
+        void pageOpened(String sessionId);
+    }
+
+    private volatile Listener listener;
+    /** minion 主窗口的原生句柄（界面登记，用的时候现取）；没登记是 null */
+    private volatile LongSupplier mainWindow;
+    /** minion 自己启动的那个 Chrome 的窗口：放到 minion 主窗口后面（第一次真要动窗口时才加载本地库） */
+    private volatile BrowserWindow window = new BrowserWindow();
+
+    public void setListener(Listener who) { this.listener = who; }
+
+    /** 告诉它 minion 主窗口是哪个（原生句柄）：minion 自己启动的 Chrome 会放到这个窗口后面 */
+    public void setMainWindow(LongSupplier nativeHandle) { this.mainWindow = nativeHandle; }
+
+    /** 模型在这个句柄所属的会话里打开了页面（BrowserTool / BrowserActionTool 在打开成功之后调）：转给界面 */
+    public void pageOpened(com.minion.core.tools.browser.BrowserTabHandle handle) {
+        Listener who = listener;
+        if (who == null) return;
+        try { who.pageOpened(sessionOf(handle)); } catch (RuntimeException uiBusy) { /* 界面那边的异常不能连累工具 */ }
+    }
+
+    /** 这个句柄是登记给哪个会话的（BrowserPlugin 建工具时登记的那个）；没登记过是 null */
+    private String sessionOf(com.minion.core.tools.browser.BrowserTabHandle handle) {
+        if (handle == null) return null;
+        for (java.util.Map.Entry<String, com.minion.core.tools.browser.BrowserTabHandle> e : tabHandles.entrySet())
+            if (e.getValue() == handle) return e.getKey();
+        return null;
+    }
+
+    /** 右侧面板发现「被盖住就不出画面」（旧版 Chrome 上防遮挡参数不起作用）：把我们放到 minion 后面的那个窗口放回前面，只做得到一次。
+     *  有没有动到窗口；false = 不是我们放到后面的（窗口本来就在前面 / 是用户自己最小化的），面板照常出「显示窗口」 */
+    public boolean revealPlacedWindow() { return window.bringToFront(); }
+
+    /** 测试用：换掉管窗口的那一个（不碰真窗口） */
+    void useWindow(BrowserWindow replacement) { window = replacement; }
+
+    /** 测试用：这个 Chrome 的窗口是不是已经放到 minion 后面了 */
+    boolean placedBehind() { return window.behind(); }
+
+    /** session() 里建启动器的那一下（测试换成替身，看 minion 自己启动 Chrome 之后的那件事有没有登记上） */
+    protected ChromeLauncher newLauncher(String path) {
+        return new ChromeLauncher(path, config.port, Paths.get(config.userDataDir),
+                config.headless, config.timeoutMs, config.attach);
+    }
+
     /**
      * 用户在面板上点了「接管」/「继续」，按某个 minion 会话来：它绑过页签就在那个页签上做（回执记在那个页签上，模型在自己的 status 里看得到），
      * 没登记句柄、或者句柄还没绑页签的用浏览器会话当前的页签。都不会去连接 / 启动 Chrome（没打开过页面时报错说明）。
@@ -201,8 +253,10 @@ public class BrowserManager {
         String path = config.path == null ? "" : config.path.trim();
         if (path.isEmpty() && !config.attach) return null;
         if (session == null) {
-            launcher = new ChromeLauncher(path, config.port, Paths.get(config.userDataDir),
-                    config.headless, config.timeoutMs, config.attach);
+            launcher = newLauncher(path);
+            // minion 自己启动的、有界面的 Chrome：窗口一出来就放到 minion 主窗口后面，页面在右侧面板里看（2026-12-18 用户要求）。
+            // 附着模式不是 minion 起的、无头模式没有窗口，都不管
+            if (!config.attach && !config.headless) launcher.afterLaunch(process -> window.putBehind(process, mainWindow));
             session = new BrowserSession(launcher, new CdpClient(10000, config.timeoutMs));
             session.setDialogPolicy(config.dialogPolicy);   // 页面弹窗：停下来问，还是替用户点确定 / 取消
             session.setPolicy(BrowserPolicy.parse(config.allowedOrigins, config.deniedOrigins, config.dangerousPatterns));   // 站点策略 / 危险动作（BR8）
@@ -246,5 +300,6 @@ public class BrowserManager {
             launcher.stop();
             launcher = null;
         }
+        window.forget();   // 这个 Chrome 关了：它的窗口不再是「我们放到后面的」
     }
 }

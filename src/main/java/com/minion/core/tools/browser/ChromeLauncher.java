@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -48,6 +49,8 @@ public class ChromeLauncher {
     private final int readyTimeoutMs;
     private final boolean attachOnly;
     private Process process;
+    /** minion 自己启动 Chrome 之后要做的事（主窗口把它的窗口放到自己后面）；null = 没人关心 */
+    private volatile Consumer<Process> afterLaunch;
     /** 连上之后 Chrome 自己报的版本（/json/version 的 Browser 字段，如 109.0.5414.120）；没连过为 null */
     private volatile String reportedVersion;
 
@@ -147,9 +150,17 @@ public class ChromeLauncher {
         if (chrome == null) {
             throw new IOException("未找到 Chrome,请在 设置 → 插件与工具 → 浏览器操作 → 配置 中填写浏览器路径");
         }
-        process = new ProcessBuilder(buildCommand(chrome))
-                .redirectErrorStream(true).start();
+        final Process started = spawner.start(buildCommand(chrome));
+        process = started;
+        drainOutput(started);
+        // 告诉一声「minion 自己起了一个 Chrome」：主窗口把它的窗口放到自己后面，页面在右侧面板里看（2026-12-18 用户要求）。
+        // 「启动浏览器」不走这里——那个窗口本来就是给人登录用的
+        Consumer<Process> hook = afterLaunch;
+        if (hook != null) try { hook.accept(started); } catch (RuntimeException ignored) { /* 窗口管不了不影响用浏览器 */ }
     }
+
+    /** 登记「minion 自己启动 Chrome 之后」要做的事，给了刚起出来的进程（{@link #launchAttach()} 不算）；链式写法 */
+    public ChromeLauncher afterLaunch(Consumer<Process> hook) { this.afterLaunch = hook; return this; }
 
     /** Chrome 命令行(包内可见,测试用) */
     List<String> buildCommand(String chrome) {

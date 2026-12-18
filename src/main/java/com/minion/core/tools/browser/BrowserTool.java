@@ -75,7 +75,10 @@ public class BrowserTool implements Tool {
                     if (dialog != null) return ToolResult.error(BrowserSession.waitingForDialog(dialog, action, true).toString());
                     if ("open".equals(action)) {
                         if (!args.has("url")) return ToolResult.error("open 需要 url 参数");
-                        return ToolResult.success(session.open(args.get("url").getAsString()));
+                        ToolResult opened = ToolResult.success(session.open(args.get("url").getAsString()));
+                        // 模型打开了页面：告诉界面（工作区切到「浏览器」页，2026-12-18 用户要求：minion 一打开浏览器就在工作区里看到页面）
+                        if (browser != null) browser.pageOpened(handle);
+                        return opened;
                     }
                     if ("back".equals(action)) return ToolResult.success(session.back());
                     if ("refresh".equals(action)) return ToolResult.success(session.refresh());

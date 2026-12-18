@@ -88,6 +88,25 @@ public class ChromeLauncherLaunchTest {
         assertTrue(f.started.get(0).contains("--headless=new"));
     }
 
+    /** minion 自己启动 Chrome（端口上没有实例时）要告诉一声，给的是刚起出来的进程——主窗口据此把它的窗口放到自己后面；
+     *  「启动浏览器」起的是给人登录用的窗口，不告诉 */
+    @Test public void chromeThatMinionLaunchedItselfIsReportedButTheStartButtonIsNot() throws Exception {
+        final List<Process> told = new ArrayList<Process>();
+        Fake own = new Fake("C:\\chrome\\chrome.exe", 5000).ready();
+        own.afterLaunch(told::add);
+        own.answers.add(null); own.answers.add(VERSION_JSON);
+        assertNotNull(own.browserEndpoint());
+        assertEquals("启动之后告诉了一声", 1, told.size());
+        assertTrue("给的就是起出来的那个进程", told.get(0) == own.process);
+        own.stop();
+
+        Fake button = new Fake("C:\\chrome\\chrome.exe", 5000).ready();
+        button.afterLaunch(told::add);
+        button.answers.add(null); button.answers.add(VERSION_JSON);
+        assertTrue(button.launchAttach());
+        assertEquals("「启动浏览器」不告诉", 1, told.size());
+    }
+
     @Test public void anEmptyPathMeansDetectAndAMissingProfileFolderMeansTheDefaultOne() throws Exception {
         ChromeLauncher bare = new ChromeLauncher("", 9444, null, false, 1000);
         List<String> command = bare.attachCommand("x:/chrome.exe", false);
