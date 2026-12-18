@@ -94,4 +94,66 @@ public class FlowChatViewStreamCoalesceFxTest {
             return null;
         });
     }
+
+    /** 会话切换 / 重绑之后继续在这个视图上看流式输出：到点刷新照常生效，攒着的增量不能丢。
+     *  到点回调曾写死第一次创建定时器时的绑定代次，重绑之后每次到点都对不上、走 reset()，
+     *  界面上只剩每个间隔直通的那一段（内网日志里的“少字”就是它） */
+    @Test public void streamingAfterRebindStillFlushesBufferedDeltas() throws Exception {
+        final EventList events = new EventList();
+        final FlowChatView view = new FlowChatView(events, null);
+        fx(() -> { view.bind(true); return null; });
+        // 第一次绑定里就看过一次流式输出：到点刷新的定时器是在这里创建的
+        fx(() -> { events.add(new Ev(Kind.USER_MESSAGE, "第一问", null)); return null; });
+        final String firstPiece = "第一次绑定里的增量。";
+        streamReply(events, firstPiece, 20);
+        assertTrue(waitForReply(view, firstPiece, 20).contains(repeat(firstPiece, 20)));
+        // 切走再切回：同一个视图实例第二次绑定
+        fx(() -> { view.bind(false); view.bind(true); return null; });
+        fx(() -> { events.add(new Ev(Kind.USER_MESSAGE, "第二问", null)); return null; });
+        final String piece = "重绑之后的增量。";
+        streamReply(events, piece, 40);
+        String shown = waitForReply(view, piece, 40);
+        assertTrue("重绑后回合结束，正文应完整：" + shown.length() + " / " + repeat(piece, 40).length(),
+                shown.contains(repeat(piece, 40)));
+    }
+
+    /** 非界面线程上每 5 毫秒吐一段、共 pieces 段，最后发结束标记 */
+    private static void streamReply(final EventList events, final String piece, final int pieces) throws Exception {
+        Thread producer = new Thread(() -> {
+            try {
+                for (int i = 0; i < pieces; i++) {
+                    events.add(new Ev(Kind.CONTENT, piece, null));
+                    Thread.sleep(5);
+                }
+            } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+            events.add(new Ev(Kind.RESPONSE_END, null, null));
+        }, "stream-producer");
+        producer.start();
+        producer.join(30000);
+    }
+
+    /** 轮询到最后一条回复包含 piece 重复 pieces 次为止（最多 10 秒），返回最后一条回复的正文 */
+    private static String waitForReply(final FlowChatView view, final String piece, final int pieces) throws Exception {
+        String expected = repeat(piece, pieces);
+        long deadline = System.currentTimeMillis() + 10000;
+        String shown = "";
+        while (System.currentTimeMillis() < deadline) {
+            shown = fx(() -> lastReplyText(view));
+            if (shown.contains(expected)) break;
+            Thread.sleep(50);
+        }
+        return shown;
+    }
+
+    private static String lastReplyText(FlowChatView view) {
+        String text = "";
+        for (Node node : blocks(view)) if (node instanceof ReplyCard) text = ((ReplyCard) node).textPane().fullText();
+        return text;
+    }
+
+    private static String repeat(String piece, int times) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < times; i++) sb.append(piece);
+        return sb.toString();
+    }
 }

@@ -37,7 +37,8 @@ final class StreamCoalescer {
         return kind == Kind.CONTENT || kind == Kind.THINKING || kind == Kind.SUB_AGENT_DELTA;
     }
 
-    /** 第一段到达就立刻上屏（首字延迟不受合并影响），之后的段按间隔合并 */
+    /** 第一段到达就立刻上屏（首字延迟不受合并影响），之后的段按间隔合并。
+     *  只说明“间隔够了”：前面还有攒着的增量时仍不能直通，见 {@link #offer} */
     private boolean due(long now) {
         return neverFlushed || now - lastFlushNanos >= intervalNanos;
     }
@@ -56,7 +57,9 @@ final class StreamCoalescer {
             out.add(e);
             return out;
         }
-        if (due(now)) {
+        // 前面还有攒着没交出去的增量时不直通：定时器是按“第一段进缓冲的时刻 + 一个间隔”到点的，界面线程一忙它就迟到，
+        // 这中间到的段如果直接交出去，就排到了前面那些段的前面（正文里的词组错位）。排到它们后面，等定时器一起交出去
+        if (due(now) && buffered.isEmpty()) {
             out.add(e);
             lastFlushNanos = now;
             neverFlushed = false;

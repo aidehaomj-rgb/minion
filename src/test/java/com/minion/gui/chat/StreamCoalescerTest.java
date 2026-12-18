@@ -84,6 +84,59 @@ public class StreamCoalescerTest {
         assertEquals("payload", out.get(2).data);
     }
 
+    /** 定时器按“第一段进缓冲的时刻 + 一个间隔”到点，直通却按“距上次刷新满一个间隔”算。上次刷新之后进过缓冲、
+     *  界面线程又在忙（给上一批排版）时，落在这两个时刻之间的一段会被直接交出去，跑到前面攒着的增量前面——
+     *  正文里的词组错位（“启动”显示成“动 启”）就是它造成的 */
+    @Test public void aDueDeltaNeverPassesTheDeltasBufferedBeforeIt() {
+        AtomicLong now = new AtomicLong(0);
+        StreamCoalescer c = new StreamCoalescer(80_000_000L, now::get);
+        StringBuilder shown = new StringBuilder(text(c.offer(delta("启"))));
+        now.set(10_000_000L);                 // 进缓冲；调用方此刻安排定时器，90 毫秒才到点
+        shown.append(text(c.offer(delta("动"))));
+        assertTrue("间隔内的第一段要安排一次到点刷新", c.timerNeeded());
+        now.set(30_000_000L); shown.append(text(c.offer(delta("日志"))));
+        now.set(60_000_000L); shown.append(text(c.offer(delta("里"))));
+        now.set(85_000_000L);                 // 距上次刷新满了 80 毫秒，定时器还没到点
+        assertEquals("不能越过前面攒着的增量直接上屏", "", text(c.offer(delta("全"))));
+        now.set(90_000_000L);
+        shown.append(text(c.flush()));
+        assertEquals("启动日志里全", shown.toString());
+        // 定时器到点、缓冲已空之后：距上次刷新又满一个间隔的下一段照常直接过
+        now.set(175_000_000L);
+        assertEquals("！", text(c.offer(delta("！"))));
+    }
+
+    /** 任意到达节奏、定时器任意迟到（界面线程忙）：交出的事件按先后拼起来必须与进入时一模一样 */
+    @Test public void orderSurvivesEveryArrivalPatternAndTimerLateness() {
+        java.util.Random random = new java.util.Random(20261218L);
+        final long interval = 80_000_000L;
+        for (int round = 0; round < 400; round++) {
+            final long[] now = {0};
+            StreamCoalescer c = new StreamCoalescer(interval, () -> now[0]);
+            StringBuilder shown = new StringBuilder(), expected = new StringBuilder();
+            long timerAt = Long.MAX_VALUE;
+            for (int i = 0; i < 40; i++) {
+                now[0] += (long) (random.nextDouble() * 30_000_000L);     // 两段之间 0～30 毫秒
+                if (now[0] >= timerAt) {                                   // 界面线程忙完，定时器到点
+                    now[0] = timerAt; timerAt = Long.MAX_VALUE;
+                    shown.append(text(c.flush()));
+                }
+                String piece = Integer.toString(i, 16) + ",";
+                expected.append(piece);
+                shown.append(text(c.offer(delta(piece))));
+                if (c.timerNeeded()) timerAt = now[0] + interval + (long) (random.nextDouble() * 60_000_000L);
+            }
+            shown.append(text(c.flush()));
+            assertEquals("第 " + round + " 轮", expected.toString(), shown.toString());
+        }
+    }
+
+    private static String text(List<Ev> events) {
+        StringBuilder sb = new StringBuilder();
+        for (Ev e : events) sb.append(e.text);
+        return sb.toString();
+    }
+
     @Test public void resetDropsBufferedDeltasAndRearmsTheFirstPass() {
         AtomicLong now = new AtomicLong(0);
         StreamCoalescer c = new StreamCoalescer(80_000_000L, now::get);
