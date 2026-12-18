@@ -79,6 +79,8 @@ public class ChatView extends VBox implements TranscriptView {
     /** 流式增量合并闸门 + 到点刷新定时器（只在 FX 线程上用） */
     private final StreamCoalescer coalescer = new StreamCoalescer(StreamCoalescer.viewIntervalNanos, System::nanoTime);
     private javafx.animation.PauseTransition streamFlush;
+    /** 最近一次安排到点刷新时的绑定代次：定时器只创建一次，回调里比对的是它（见 armStreamFlush） */
+    private int streamFlushEpoch;
     private final Button older = new Button("更早");
     private final Button newer = new Button("较新");
     private final Button latest = new Button("回到最新");
@@ -243,13 +245,16 @@ public class ChatView extends VBox implements TranscriptView {
         }
     }
 
-    /** 闸门说需要时安排一次到点刷新：同一个窗口内只安排一次 */
+    /** 闸门说需要时安排一次到点刷新：同一个窗口内只安排一次。
+     *  定时器只创建一次，回调里比对的代次取自 {@link #streamFlushEpoch}（每次安排都更新）；不能把创建那一刻的代次写死在回调里：
+     *  会话切换、重绑之后写死的旧代次永远对不上，到点就走 reset()，把攒着的增量丢掉，界面上只剩每个间隔直通的那一段 */
     private void armStreamFlush(final int epoch) {
+        streamFlushEpoch = epoch;
         if (streamFlush == null) {
             streamFlush = new javafx.animation.PauseTransition(javafx.util.Duration.millis(
                     StreamCoalescer.viewIntervalNanos / 1_000_000.0));
             streamFlush.setOnFinished(event -> {
-                if (!bound || bindEpoch != epoch || browsingHistory) { coalescer.reset(); return; }
+                if (!bound || bindEpoch != streamFlushEpoch || browsingHistory) { coalescer.reset(); return; }
                 for (Ev ready : coalescer.flush()) onEventFx(displayEvent(ready));
                 updateHistoryBar();
             });
