@@ -244,6 +244,37 @@ public class AgentMemoryRecallTest {
         assertEquals(java.util.Collections.singletonList(128), caps);
     }
 
+    /** 新对话、新任务不自动带进别的对话的任务摘要、触碰文件和交付物（跨会话情景记忆）：只有用户这句话明确提到之前的工作时
+     *  才取，和「历史原文」同一道门 */
+    @Test public void otherConversationsTaskSummariesComeInOnlyWhenTheUserRefersToEarlierWork() throws Exception {
+        Path app=tmp.newFolder("app-ep").toPath();Path project=tmp.newFolder("project-ep").toPath();
+        // 另一个对话做完的任务：目标、摘要、触碰文件、交付物（EpisodeStore.record 落盘时文件和交付并排在摘要里）
+        java.nio.file.Files.createDirectories(project.resolve(".minion"));
+        String episode="{\"sessionId\":\"other-session\",\"taskId\":\"t-other\",\"objective\":\"整理七家企业报关数据\","
+                +"\"summary\":\"已生成报关分析报告\\n目标: 整理七家企业报关数据\\n触碰文件: 七家企业报关数据.xlsx\\n交付: 报关分析报告.docx\","
+                +"\"at\":1,\"files\":[\"七家企业报关数据.xlsx\"],\"artifacts\":[\"报关分析报告.docx\"]}";
+        java.nio.file.Files.write(project.resolve(".minion").resolve("episodes.jsonl"),
+                (episode+"\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        FakeLlmClient fresh=new FakeLlmClient();fresh.addTurn("收到");
+        AgentLoop loop=loop(project,app,fresh);
+        try {
+            loop.runUserTurn("帮我整理七家企业报关数据并生成报关分析报告");   // 字面和那个任务重合，但没有提到“之前 / 上次”
+            String request=content(fresh);
+            assertFalse("新对话不应带进别的对话的任务摘要",request.contains("[相关历史任务摘要"));
+            assertFalse(request.contains("报关分析报告.docx"));
+        } finally {loop.shutdown();}
+
+        FakeLlmClient referring=new FakeLlmClient();referring.addTurn("收到");
+        AgentLoop referringLoop=loop(project,app,referring);
+        try {
+            referringLoop.runUserTurn("上次整理七家企业报关数据那个任务的内容是什么");
+            String request=content(referring);
+            assertTrue(request,request.contains("[相关历史任务摘要 t-other"));
+            assertTrue(request.contains("报关分析报告.docx"));
+        } finally {referringLoop.shutdown();}
+    }
+
     /** 请求里「[项目记忆 id …」出现的先后 */
     private static List<String> recallOrder(String request, List<String> ids) {
         List<String[]> found = new ArrayList<String[]>();

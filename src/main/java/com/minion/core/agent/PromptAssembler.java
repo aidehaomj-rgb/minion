@@ -140,7 +140,9 @@ final class PromptAssembler {
                 }
             }
             try {
-                if(agentLoop.episodeMemoryEnabled){
+                // 跨会话情景记忆是其他对话的任务摘要、触碰文件和交付物：只在用户这句话明确提到之前的工作时才取
+                //（和下面“历史原文”同一道门），新对话、新任务不再自动带进别的对话的成果
+                if(agentLoop.episodeMemoryEnabled && !agentLoop.recallSameTaskOnly){
                     List<com.minion.core.context.EpisodeStore.Episode> episodes=
                             new com.minion.core.context.EpisodeStore(
                                     java.nio.file.Paths.get(agentLoop.workspace.workDir()))
