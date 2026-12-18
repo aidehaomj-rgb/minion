@@ -24,6 +24,19 @@ public class SystemPromptBuilderTest {
         assertTrue(p.contains("mode=append"));
     }
 
+    /** 用户反馈：让 Minion 打开网页时走了系统默认浏览器（OpenUrl），没有出现在右侧工作区。
+     *  指引要明确：有 Browser 工具就优先 Browser；OpenUrl 只在用户明确要求用系统默认浏览器或没有 Browser 工具时用 */
+    @Test
+    public void openPageGuidancePrefersBrowserAndUsesSystemBrowserOnlyWhenAsked() {
+        String p = new SystemPromptBuilder("nonexistent.md", "C:/work").build(Collections.emptyList());
+        assertTrue(p.contains("只要本次会话有 Browser 工具，就用 Browser(action=open,url)"));
+        assertTrue(p.contains("只有用户明确要求用系统默认浏览器打开、或没有 Browser 工具时才用 OpenUrl(url)"));
+        assertTrue(p.contains("设置 → 插件与工具 → 浏览器操作"));
+        String description = new com.minion.core.tools.system.OpenUrlTool().description();
+        assertTrue(description.contains("不是 Minion 右侧工作区的「浏览器」面板"));
+        assertTrue(description.contains("只在用户明确要求用系统默认浏览器打开、或没有 Browser 工具时使用"));
+    }
+
     @Test
     public void build_withoutTmpDir_noTmpSection() {
         String p = new SystemPromptBuilder("nonexistent.md", "C:/work").build(Collections.emptyList());

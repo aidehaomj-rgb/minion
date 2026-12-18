@@ -23,8 +23,9 @@ public final class OpenUrlTool implements Tool {
 
     @Override public String name(){return "OpenUrl";}
     @Override public String description(){
-        return "使用系统默认浏览器打开一个 HTTP/HTTPS 页面。同一会话十分钟内同一 URL 默认只打开一次；"
-                + "若已配置 Browser 工具，页面读取、点击和登录态检查应使用 Browser，而不是重复启动浏览器。";
+        return "使用系统默认浏览器打开一个 HTTP/HTTPS 页面（不是 Minion 右侧工作区的「浏览器」面板，不提供页面读取或点击控制）。"
+                + "只在用户明确要求用系统默认浏览器打开、或没有 Browser 工具时使用；有 Browser 工具时打开网页、读取、点击和登录态检查都用 Browser / BrowserAction。"
+                + "同一会话十分钟内同一 URL 默认只打开一次。";
     }
     @Override public JsonObject schema(){
         JsonObject schema=SchemaGenerator.objectSchema(description(),new String[]{"url","force"},new String[]{"url"});
