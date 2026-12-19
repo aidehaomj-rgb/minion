@@ -1,0 +1,3 @@
+# 内网插件包：完整性清单（.minion-plugin/plugin.json）里的 SHA-256 是按 LF 内容登记的，脚本也要 LF 才能在 Git Bash 里跑。
+# 检出不转换换行（core.autocrlf=true 的机器上不然会变成 CRLF，文件哈希对不上、脚本跑不起来）。
+plugins/** text eol=lf

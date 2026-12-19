@@ -66,6 +66,8 @@ public class MainWindow {
     private final Stage stage;
     private final SessionManager manager;
     private final com.minion.core.tools.computeruse.PhysicalEscHook physicalEsc;
+    /** 插件配置一变就看「计算机使用」开没开，决定 Esc 钩子是装还是卸 */
+    private final Runnable physicalEscSync;
     /** §9.3 双击 Esc 检测：上次 Esc 时间戳（400ms 内两次=打开 Rewind 选择器） */
     private long lastEscAt;
     private final TabPane tabs = new TabPane();
@@ -147,6 +149,7 @@ public class MainWindow {
         this.manager = manager;
         this.physicalEsc = new com.minion.core.tools.computeruse.PhysicalEscHook(
                 () -> Platform.runLater(() -> manager.emergencyStopAll()));
+        this.physicalEscSync = this::syncPhysicalEsc;
     }
 
     public void show() {
@@ -385,7 +388,7 @@ public class MainWindow {
                 }
             });
         }
-        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{physicalEsc.close();workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
+        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{com.minion.core.tools.plugin.ToolPluginManager escPlugins=manager.plugins();if(escPlugins!=null)escPlugins.removeListener(physicalEscSync);physicalEsc.close();workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
         VBox.setVgrow(workspaceSplit, Priority.ALWAYS);
         // 页签栏（右侧顶部，下带 1px 分隔线；页签为空时整行隐藏）
         reportButton = new Button("工作区");
@@ -817,7 +820,10 @@ public class MainWindow {
         ResizeHelper.attach(stage, frame); // 无边框窗口边缘/四角缩放
 
         stage.show();
-        physicalEsc.start();
+        // 物理 Esc 急停的钩子只在「计算机使用」插件启用时才装（见 syncPhysicalEsc）；设置里一开一关跟着装卸，不用重启
+        com.minion.core.tools.plugin.ToolPluginManager escPlugins = manager.plugins();
+        if (escPlugins != null) escPlugins.addListener(physicalEscSync);
+        syncPhysicalEsc();
         // FX8 lays out an undecorated window at its actual scene width after show().
         // Set the initial pixel width once; resizing and user drags remain independent.
         Platform.runLater(() -> {
@@ -1656,6 +1662,14 @@ public class MainWindow {
         if(path!=null&&!path.trim().isEmpty()){
             if(updated)artifactPreview.openUpdated(path);else artifactPreview.open(path);
         }
+    }
+
+    /** 物理 Esc 急停（停掉全部对话里正在跑的任务）的钩子只在「计算机使用」插件启用时才装：这是全机器范围的键盘钩子，
+     *  别的程序里按一下 Esc 就会触发，不该 minion 一启动就带上；桌面控制关着的机器上不装（2026-12-19，打 2.4.30 包前的检查） */
+    private void syncPhysicalEsc() {
+        com.minion.core.tools.plugin.ToolPluginManager plugins = manager.plugins();
+        if (plugins != null && plugins.computerUsePlugin().enabled()) physicalEsc.start();
+        else physicalEsc.close();
     }
 
     /** 模型在当前这个对话里打开了页面：工作区展开、切到「浏览器」页（2026-12-18 用户要求：minion 一打开浏览器就直接在工作区里看到页面）。

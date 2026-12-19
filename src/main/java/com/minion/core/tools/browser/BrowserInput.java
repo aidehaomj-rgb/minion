@@ -66,6 +66,19 @@ public final class BrowserInput {
         return new double[]{(x - left) * cssWidth / width, (y - top) * cssHeight / height};
     }
 
+    /** 同 map，只是落在画面外面的点夹回画面边缘（留白和四边之外都算）：鼠标在画面里按下、拖到画面外才松开时，
+     *  「松开」必须送得到页面，不然页面一直当它按着。尺寸非法时同样返回 null */
+    public static double[] mapClamped(double viewWidth, double viewHeight, double imageWidth, double imageHeight,
+                                      double cssWidth, double cssHeight, double x, double y) {
+        if (viewWidth <= 0 || viewHeight <= 0 || imageWidth <= 0 || imageHeight <= 0 || cssWidth <= 0 || cssHeight <= 0)
+            return null;
+        double scale = Math.min(viewWidth / imageWidth, viewHeight / imageHeight);
+        double width = imageWidth * scale, height = imageHeight * scale;
+        double left = (viewWidth - width) / 2, top = (viewHeight - height) / 2;
+        double insideX = Math.max(left, Math.min(x, left + width)), insideY = Math.max(top, Math.min(y, top + height));
+        return new double[]{(insideX - left) * cssWidth / width, (insideY - top) * cssHeight / height};
+    }
+
     public static int modifiers(boolean alt, boolean control, boolean meta, boolean shift) {
         return (alt ? 1 : 0) | (control ? 2 : 0) | (meta ? 4 : 0) | (shift ? 8 : 0);
     }

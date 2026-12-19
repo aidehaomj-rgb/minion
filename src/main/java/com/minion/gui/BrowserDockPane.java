@@ -64,6 +64,11 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 怎么建镜像（测试替换）；maxFps = 每秒最多交几帧给界面（browser.screencast.fps） */
     interface Mirrors { BrowserMirror create(BrowserMirror.Source source, BrowserMirror.Listener listener, int maxFps); }
 
+    /** 用户的一次输入怎么交给镜像（测试换成记录型的：镜像是 final 的，替换不了） */
+    interface InputSink { boolean send(BrowserMirror mirror, JsonObject input); }
+    /** 只在界面线程上读写 */
+    InputSink inputSink = BrowserMirror::input;
+
     /** 页签下拉里的一项 */
     static final class TabItem {
         final String targetId, title, url;
@@ -99,6 +104,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private final Button showWindow = new Button("显示窗口");
     private volatile String sessionId;
     private volatile boolean shown, closed;
+    /** 画面里按下过、还没松开（只在界面线程上用）：拖到画面外面才松开时，「松开」照样要送到页面 */
+    private boolean pressSent;
     /** 下拉框的选中项是程序改的（跟着镜像走），不是用户挑的——界面上不要再当成「切页签」 */
     private boolean programming;
     private volatile BrowserMirror mirror;
@@ -345,9 +352,14 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         view.fitWidthProperty().addListener(resized); view.fitHeightProperty().addListener(resized);
         view.addEventHandler(javafx.scene.input.MouseEvent.ANY, event -> {
             if (!shown || closed) return;
+            boolean released = event.getEventType() == javafx.scene.input.MouseEvent.MOUSE_RELEASED;
             JsonObject input = mouse(event);
+            // 在画面里按下、拖到画面外（或留白里）才松开：JavaFX 把「松开」还是交给这块画面，但位置已经在画面外——
+            // 这一下不能丢（丢了页面就一直当它按着），按画面边缘送出去。画面外直接按下又松开的没按下过，不送
+            if (input == null && released && pressSent) input = mouseAtEdge(event);
             if (input != null) {
-                if (event.getEventType() == javafx.scene.input.MouseEvent.MOUSE_PRESSED) view.requestFocus();
+                if (event.getEventType() == javafx.scene.input.MouseEvent.MOUSE_PRESSED) { view.requestFocus(); pressSent = true; }
+                if (released) pressSent = false;
                 sendInput(input); event.consume();
             }
         });
@@ -403,7 +415,19 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 : type == javafx.scene.input.MouseEvent.MOUSE_RELEASED ? "mouseReleased" : "";
         if (action.isEmpty()) return null;
         double[] point = point(event.getX(), event.getY());
-        if (point == null) return null;
+        return point == null ? null : mouseInput(action, point, event);
+    }
+
+    /** 松开的那一下落在画面外面：位置按画面边缘算（{@link BrowserInput#mapClamped}） */
+    private JsonObject mouseAtEdge(javafx.scene.input.MouseEvent event) {
+        javafx.scene.image.Image image = view.getImage();
+        if (image == null) return null;
+        double[] point = BrowserInput.mapClamped(view.getBoundsInLocal().getWidth(), view.getBoundsInLocal().getHeight(), image.getWidth(), image.getHeight(),
+                frameCssWidth, frameCssHeight, event.getX(), event.getY());
+        return point == null ? null : mouseInput("mouseReleased", point, event);
+    }
+
+    private JsonObject mouseInput(String action, double[] point, javafx.scene.input.MouseEvent event) {
         JsonObject input = base(action, event.isAltDown(), event.isControlDown(), event.isMetaDown(), event.isShiftDown());
         input.addProperty("x", point[0]); input.addProperty("y", point[1]);
         String button = event.getButton() == javafx.scene.input.MouseButton.SECONDARY ? "right"
@@ -433,7 +457,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
 
     private void sendInput(JsonObject input) {
         BrowserMirror current = mirror;
-        if (current == null || !current.input(input)) say("画面还没有连接，这次输入未发送");
+        if (current == null || !inputSink.send(current, input)) say("画面还没有连接，这次输入未发送");
     }
 
     // ==================== 状态行 ====================

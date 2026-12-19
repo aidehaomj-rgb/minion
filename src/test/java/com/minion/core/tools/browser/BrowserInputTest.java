@@ -17,6 +17,16 @@ public class BrowserInputTest {
         assertNull(BrowserInput.map(0, 800, 1000, 500, 800, 400, 20, 200));
     }
 
+    /** 拖到画面外面才松开：落在画面外的点夹回画面边缘（留白和四边之外都算）；画面里面的点和 map 一样；尺寸非法还是 null */
+    @Test public void clampedMappingKeepsAnOutsideReleaseOnTheEdgeOfThePicture() {
+        assertArrayEquals(new double[]{800, 200}, BrowserInput.mapClamped(1000, 800, 1000, 500, 800, 400, 1400, 400), .001);
+        assertArrayEquals("上方留白夹到画面上边", new double[]{16, 0}, BrowserInput.mapClamped(1000, 800, 1000, 500, 800, 400, 20, 20), .001);
+        assertArrayEquals("左下角外面夹到左下角", new double[]{0, 400}, BrowserInput.mapClamped(1000, 800, 1000, 500, 800, 400, -50, 900), .001);
+        assertArrayEquals("画面里面和 map 一样", BrowserInput.map(1000, 800, 1000, 500, 800, 400, 500, 400),
+                BrowserInput.mapClamped(1000, 800, 1000, 500, 800, 400, 500, 400), .001);
+        assertNull(BrowserInput.mapClamped(0, 800, 1000, 500, 800, 400, 20, 200));
+    }
+
     @Test public void mouseSequenceKeepsButtonsAndCoordinates() {
         JsonObject event = new JsonObject();
         event.addProperty("action", "mouseMoved"); event.addProperty("x", 12.5); event.addProperty("y", 30);

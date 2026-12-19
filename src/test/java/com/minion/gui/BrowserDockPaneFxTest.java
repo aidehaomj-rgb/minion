@@ -183,6 +183,13 @@ public class BrowserDockPaneFxTest {
         });
     }
 
+    /** 同上，另外把「用户输入交给镜像」换成记下来（镜像自己没连上，真交给它是不会要的） */
+    private BrowserDockPane pane(RecordingManager manager, RecordingMirrors mirrors, final List<JsonObject> sent) throws Exception {
+        BrowserDockPane pane = pane(manager, mirrors);
+        fx(() -> { pane.inputSink = (mirror, input) -> { sent.add(input); return true; }; return null; });
+        return pane;
+    }
+
     /** 有没有一笔这样的调用，是在面板的后台线程（minion-browser-panel）上调的 */
     private static boolean calledOnPanelThread(RecordingManager manager, String prefix) {
         synchronized (manager.calls) {
@@ -611,5 +618,66 @@ public class BrowserDockPaneFxTest {
         String pane = source("src/main/java/com/minion/gui/BrowserDockPane.java");
         assertTrue("被挡住就不出画面、而且是 minion 放到后面的：先放回前面",
                 pane.contains("stall == BrowserMirror.Stall.HIDDEN && revealPlacedWindow()"));
+    }
+
+    /** 物理 Esc 急停（在任何程序里按 Esc 就停掉全部对话里正在跑的任务）的钩子只在「计算机使用」插件启用时才装：
+     *  设置里一开一关跟着装卸，不再 minion 一启动就装（2026-12-19，打 2.4.30 包前的检查）。MainWindow 没有轻量的测试脚手架，按源码核对 */
+    @Test public void thePhysicalEscHookIsOnlyArmedWhileComputerUseIsEnabled() throws Exception {
+        String main = source("src/main/java/com/minion/gui/MainWindow.java");
+        assertTrue("「计算机使用」插件开着才装",
+                main.contains("if (plugins != null && plugins.computerUsePlugin().enabled()) physicalEsc.start();"));
+        assertTrue("设置一变就跟着装卸", main.contains("escPlugins.addListener(physicalEscSync);")
+                && main.contains("escPlugins.removeListener(physicalEscSync);"));
+        int starts = main.split("physicalEsc\\.start\\(\\);", -1).length - 1;
+        assertEquals("只在那一处装钩子（启动那一行不再直接装）：实际 " + starts, 1, starts);
+        String hook = source("src/main/java/com/minion/core/tools/computeruse/PhysicalEscHook.java");
+        assertTrue("回调里的异常到不了系统那边（钩子链照常往下传）", hook.contains("catch (RuntimeException | LinkageError ignored) { queued.set(false); }"));
+        assertTrue("卸的是自己装的那一个", hook.contains("user32.UnhookWindowsHookEx(installed);"));
+    }
+
+    /** 画面里按下鼠标、拖到画面外面才松开：「松开」照样送到页面（位置按画面边缘算），不然页面一直当它按着；
+     *  画面外面直接按下又松开的没按下过，什么都不送 */
+    @Test public void aReleaseOutsideThePictureStillEndsThePressThatStartedInside() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        final List<JsonObject> sent = Collections.synchronizedList(new ArrayList<JsonObject>());
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors, sent);
+        pane.setSession("s1");
+        pane.panelShown();
+        mirrors.lastListener().frame(jpeg(12, 8), 0, 0, 800, 600);
+        eventually("画面贴上去了", () -> fx(() -> pane.view().getImage()) != null);
+
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_PRESSED, 6, 4, true);
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_DRAGGED, 60, 4, true);
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_RELEASED, 60, 4, false);
+        assertEquals(Arrays.asList("mousePressed", "mouseReleased"), actions(sent));
+        JsonObject press = sent.get(0), release = sent.get(1);
+        assertEquals(400, press.get("x").getAsDouble(), .001);
+        assertEquals(300, press.get("y").getAsDouble(), .001);
+        assertEquals("拖出画面后松开：位置夹到画面边缘", 800, release.get("x").getAsDouble(), .001);
+        assertEquals(300, release.get("y").getAsDouble(), .001);
+        assertEquals("left", release.get("button").getAsString());
+        assertEquals("松开时没有按着的键", 0, release.get("buttons").getAsInt());
+
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_PRESSED, 60, 4, true);
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_RELEASED, 60, 4, false);
+        assertEquals("画面外面直接按下又松开：不送", 2, sent.size());
+    }
+
+    /** 往画面的 ImageView 上发一次鼠标事件（主键） */
+    private static void fire(BrowserDockPane pane, javafx.event.EventType<javafx.scene.input.MouseEvent> type, double x, double y,
+                             boolean primaryDown) throws Exception {
+        fx(() -> {
+            javafx.scene.input.MouseEvent event = new javafx.scene.input.MouseEvent(type, x, y, x, y, javafx.scene.input.MouseButton.PRIMARY, 1,
+                    false, false, false, false, primaryDown, false, false, false, false, true, null);
+            javafx.event.Event.fireEvent(pane.view(), event);
+            return null;
+        });
+    }
+
+    private static List<String> actions(List<JsonObject> inputs) {
+        List<String> out = new ArrayList<String>();
+        synchronized (inputs) { for (JsonObject input : inputs) out.add(input.get("action").getAsString()); }
+        return out;
     }
 }
