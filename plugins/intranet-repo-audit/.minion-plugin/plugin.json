@@ -1,0 +1,24 @@
+{
+  "name": "intranet-repo-audit",
+  "version": "1.0.0",
+  "description": "内网仓库只读巡检：Git 变更摘要、发布前大文件/凭据/构建产物检查。不修改文件，不访问网络。",
+  "permissions": {
+    "fsRead": [
+      "workspace"
+    ],
+    "fsWrite": [],
+    "exec": true,
+    "network": [],
+    "mcp": false
+  },
+  "integrity": {
+    "README.md": "449f9add924951344b1d356a8be9b0b657e0ac55cd085d0dfd3dfc333a42ed70",
+    "agents/release-reviewer.md": "e410c2575b0b28ff849443218260e1899ee78aab4f1c322d72d81c6e0d3a70c9",
+    "commands/release-audit.md": "743a810fee7ffda0d4eec1df891c132a5714539b0770fa80c2b98c596b46abb4",
+    "scripts/git_change_summary.sh": "91f71c614b46d80b3ba46f2f90fadc41d8610dfd685d627b5007838a279e700d",
+    "scripts/release_audit.sh": "fc18ef76015bae462be11fe2426e8edb9664f02680093689e7f3b38bfb54b236",
+    "skills/release-audit/SKILL.md": "640aa5016741fbe2d13c99b4b9f9803c449fd5f8c64e29d080a44952fad1f072",
+    "tools/git_change_summary.json": "b46fe5bc99f2da28ec5158ecbf3dbdb3f8a1d1fee9256bd53dab040a58dfa808",
+    "tools/release_audit.json": "a5acdda9ae0cc72c94a2cdc132539500bb652fdc7650f5293e5062ee877713ab"
+  }
+}

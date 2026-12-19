@@ -13,48 +13,78 @@ import java.util.Locale;
 import java.util.Map;
 
 /** 计算机使用·键盘：文本输入与组合键。
- *  关键实现：Robot.keyPress 只能发 USB 键码（英文/数字/控制键），**中文必须走剪贴板+Ctrl+V**
- *  ——type 对纯可打印 ASCII 逐键输入（不占用剪贴板），含非 ASCII 文本先写剪贴板再粘贴（会覆盖剪贴板内容）。
- *  输入类动作一律高危确认。 */
+ *  输入前必须校验当前 inputTargetId；非 ASCII 文本在 Windows 上优先走 SendInput Unicode，原生输入不可用时才走安全剪贴板回退。
+ *  输入类动作默认高危确认；ComputerControl 的同窗口限量授权只覆盖普通输入和导航键。 */
 public final class KeyboardTool implements Tool {
     private final ClipboardAccess clipboard;
     private final int restoreDelayMs;
+    private final ComputerUseSession session;
+    private final UnicodeWriter unicodeWriter;
 
-    public KeyboardTool() { this(new AwtClipboard(), 120); }
-    /** 三批 C2：剪贴板访问可注入（headless 测试 fake）；restoreDelayMs=粘贴后恢复前缓冲 */
+    interface UnicodeWriter {
+        boolean available();
+        void type(String text) throws Exception;
+    }
+
+    public KeyboardTool() { this(new AwtClipboard(), 120, new ComputerUseSession(), new Win32UnicodeWriter()); }
     public KeyboardTool(ClipboardAccess clipboard, int restoreDelayMs) {
+        this(clipboard, restoreDelayMs, new ComputerUseSession(), new Win32UnicodeWriter());
+    }
+    public KeyboardTool(ClipboardAccess clipboard, int restoreDelayMs, ComputerUseSession session) {
+        this(clipboard, restoreDelayMs, session, new Win32UnicodeWriter());
+    }
+    KeyboardTool(ClipboardAccess clipboard, int restoreDelayMs, ComputerUseSession session, UnicodeWriter unicodeWriter) {
         this.clipboard = clipboard;
         this.restoreDelayMs = restoreDelayMs;
+        this.session = session;
+        this.unicodeWriter = unicodeWriter;
     }
 
     @Override public String name() { return "Keyboard"; }
 
     @Override public String description() {
-        return "计算机使用-键盘。action=type：输入文本（纯英文逐键；含中文自动走剪贴板+Ctrl+V，粘贴后延迟缓冲并恢复原剪贴板内容）；"
+        return "计算机使用-键盘。action=type：输入文本（纯英文逐键；非 ASCII 优先 SendInput Unicode，原生不可用时才走安全剪贴板回退）；"
                 + "action=pressKey：组合键，如 enter / esc / tab / ctrl+a / ctrl+shift+s / alt+f4 / win+r / ctrl+v。"
+                + "每个输入动作都必须带 Screen/Mouse/Window 返回的 inputTargetId；确认后还会重新核对前台窗口，变化即拒绝。"
+                + "非 ASCII 文本在 Windows 上优先用 SendInput Unicode，不占用剪贴板；原生输入不可用时才走安全剪贴板回退。"
                 + "输入前建议先点击目标输入框，输入后 Screen 截图验证。";
     }
 
     @Override public JsonObject schema() {
         return com.minion.core.tools.SchemaGenerator.objectSchema(description(),
-                new String[]{"action", "text", "key"}, new String[]{"action"});
+                new String[]{"action", "text", "key", "inputTargetId"}, new String[]{"action"});
     }
 
     @Override public boolean isHighRisk(JsonObject args) { return true; }   // 键盘输入一律确认
 
     @Override public ToolResult execute(JsonObject args) {
         String action = str(args, "action");
+        if (!"type".equals(action) && !"pressKey".equals(action))
+            return ToolResult.errorWithoutSideEffects("action 必须是 type 或 pressKey");
+        String targetProblem = session.validateInputTarget(str(args, "inputTargetId"));
+        if (targetProblem != null) return ToolResult.errorWithoutSideEffects(targetProblem);
+        boolean dispatched = false;
+        final boolean[] pasteSent = {false};
         try {
-            Robot robot = new Robot();
             if ("type".equals(action)) {
                 String text = str(args, "text");
                 if (text.isEmpty()) return ToolResult.error("text 不能为空");
                 if (isDirectTypeable(text)) {
+                    Robot robot = new Robot();
+                    dispatched = true;
                     typeAscii(robot, text);
                     return ToolResult.success("已逐键输入 " + text.length() + " 个 ASCII 字符（未占用剪贴板）");
                 }
+                if (unicodeWriter.available()) {
+                    dispatched = true;
+                    unicodeWriter.type(text);
+                    return ToolResult.success("已通过 Win32 SendInput 输入 " + text.length()
+                            + " 个 UTF-16 单元（未读取或覆盖剪贴板）；请 Screen 截图核对实际文本");
+                }
+                Robot robot = new Robot();
                 ClipboardPaste.pastePreserving(clipboard, text, new Runnable() {
                     @Override public void run() {
+                        pasteSent[0] = true;
                         robot.delay(120);
                         robot.keyPress(KeyEvent.VK_CONTROL);
                         robot.keyPress(KeyEvent.VK_V);
@@ -68,10 +98,12 @@ public final class KeyboardTool implements Tool {
                 return ToolResult.success("文本含非 ASCII 字符，已通过剪贴板+Ctrl+V 粘贴 " + text.length() + " 字（原剪贴板内容已尝试恢复）");
             }
             if ("pressKey".equals(action)) {
+                Robot robot = new Robot();
                 String key = str(args, "key").toLowerCase(Locale.ROOT);
                 if (key.isEmpty()) return ToolResult.error("key 不能为空");
                 int[] combo = parseCombo(key);
                 if (combo == null) return ToolResult.error("无法识别按键: " + key + "（可用 enter/esc/tab/space/backspace/delete/up/down/left/right/home/end/pageup/pagedown/f1-f12/a-z/0-9/ctrl/alt/shift/win 组合）");
+                dispatched = true;
                 for (int kc : combo) robot.keyPress(kc);
                 robot.delay(50);
                 for (int i = combo.length - 1; i >= 0; i--) robot.keyRelease(combo[i]);
@@ -79,7 +111,9 @@ public final class KeyboardTool implements Tool {
             }
             return ToolResult.error("action 必须是 type 或 pressKey");
         } catch (Exception e) {
-            return ToolResult.error("键盘操作失败: " + e.getMessage());
+            if (dispatched || pasteSent[0]) session.markUncertain(action);
+            return ToolResult.error("键盘操作失败: " + e.getMessage()
+                    + (dispatched || pasteSent[0] ? "；" + session.automationProblem() : ""));
         }
     }
 

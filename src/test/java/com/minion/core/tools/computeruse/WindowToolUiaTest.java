@@ -615,17 +615,28 @@ public class WindowToolUiaTest {
         assertNotNull("失败的 ui_tree 什么都没产出：旧观察照旧作废，保守处理", session.validate(session.observation(before)));
     }
 
+    @Test public void pruningIsOptInAndNeverRenumbersTheRemainingRefs() {
+        tool(2);
+        JsonObject args = treeArgs(); args.addProperty("prune", true);
+        ToolResult result = tool.execute(args);
+        assertTrue(result.ok);
+        assertFalse("空名 Pane 被剪掉", result.output.contains("@c2 "));
+        assertTrue("原引用保持不变", result.output.contains("@c3 "));
+        assertNotNull(tool.tree().find("@c3"));
+        assertNull(tool.tree().find("@c2"));
+    }
+
     @Test public void thePluginSharesOneSessionBetweenScreenMouseAndWindow() {
         com.minion.core.tools.plugin.ComputerUsePlugin plugin =
                 new com.minion.core.tools.plugin.ComputerUsePlugin(new ComputerUseConfig(), () -> { });
         List<Tool> tools = plugin.createTools(new com.minion.core.tools.plugin.ToolContext(null, null, null, null));
         List<String> names = new ArrayList<String>();
         for (Tool t : tools) names.add(t.name());
-        assertEquals(Arrays.asList("Screen", "Mouse", "Keyboard", "Clipboard", "Window"), names);
+        assertEquals(Arrays.asList("Screen", "Mouse", "Keyboard", "Clipboard", "Window", "ComputerControl", "ComputerBatch", "LaunchApp"), names);
         Tool window = tools.get(4);
         assertTrue(window.isHighRisk(arg("click_control")));
         assertTrue(window.isReadOnly(arg("ui_tree")));
         assertTrue(tools.get(0).isReadOnly(arg("screenshot")));
-        assertEquals(5, plugin.createTools(new com.minion.core.tools.plugin.ToolContext(null, null, null, null)).size());
+        assertEquals(8, plugin.createTools(new com.minion.core.tools.plugin.ToolContext(null, null, null, null)).size());
     }
 }

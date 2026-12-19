@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
 /**
- * 右侧「浏览器」面板背后的东西（内网浏览器方案 BR13）在本机真实 Chrome 上的那一份：镜像另开一条只读连接真的收得到画面帧
+ * 右侧「浏览器」面板背后的东西（内网浏览器方案 BR13）在本机真实 Chrome 上的那一份：镜像另开一条独立连接真的收得到画面帧
  * （带页面尺寸 = 来自推流，不是兜底截图）、镜像的就是会话当前的页签、停了就没有帧；只查询的 browserEndpointIfRunning 在端口上没有
  * Chrome 时是 null（不启动）；插件按会话 id 登记的页签句柄就是镜像跟着走的那个；用户在面板上「接管」之后模型的动作被挡下、「继续」之后
  * 带着一条回执恢复、停在登录页时「继续」被拒。页面只来自本机回环上的夹具服务器；Chrome 是测试自己起的无头实例。
@@ -342,7 +342,9 @@ public class BrowserMirrorRealTest {
         BrowserSession fresh = chrome.manager().session();
         try { fresh.pauseForUserTakeover(); fail("还没有打开任何页面：没有可以接管的"); }
         catch (IOException none) { assertTrue(none.getMessage(), none.getMessage().contains("还没有打开任何页面")); }
-        BrowserManager bare = new BrowserManager(new BrowserConfig());
+        BrowserManager bare = new BrowserManager(new BrowserConfig()) {
+            @Override protected ChromeLauncher.Detection detectBrowser() { return ChromeLauncher.Detection.NONE; }
+        };
         String[][] calls = {{"pauseForUserTakeover"}, {"resumeFromUserTakeover"}, {"latchState"}};
         for (String[] call : calls) {
             try {

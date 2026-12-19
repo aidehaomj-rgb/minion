@@ -1,6 +1,10 @@
 # minion
 
 2026-12-18：12-13 至 12-18 在 `feat/intranet-plugin-platform` 上做的提交已按你的指示推送到 GitHub（`origin/feat/intranet-plugin-platform`，快进、没有强推）。下面各条里写的「未推送」是每一批当时的状态；没有合并、没有改版本号、没有出包。
+2026-12-19（本地增量开发，未提交、未推送、未打包）：浏览器工作区画面现在可直接点击、拖拽、滚动和输入中文，用户输入按页签串行走独立 CDP 队列；物理 Esc 停止全部活动执行代际并排除合成按键。桌面新增 `ComputerBatch`（逐步静置、失败即停）、多区域观察、UIA 可选剪枝/Diff、`LaunchApp`（仅限 `computerUse.approvedApps`）、应用名单与 `/computer`；Esc/停止会撤销窗口授权、作废旧观察并轮换恢复令牌。浏览器/桌面接管超过 15 分钟必须重新接管核对，危险下载在 `downloadWillBegin` 即请求取消，下载带动作/页签归属和 60 秒墓碑，子 Agent 返回附宿主直接采集的 `hostFacts`。上传解析真实路径并限制在工作区内，登录保护页禁止上传。真实 Win7、Chrome 109、内网模型与 OA 仍需实机验收。
+
+2026-12-19 续（本地增量开发，未提交、未推送、未打包）：修复镜像 resize 清理死循环、显示键名、非等比坐标偏移及 Enter/Ctrl+V；镜像帧增加 JPEG SOF0–2、时间戳和视口比例校验，Chrome 启动补兼容参数（不承诺绕过风控）。桌面授权新增 `scope=application`，按 exe 身份覆盖同应用子弹窗并放行普通回车；`window` 旧行为不变，高危组合键、剪贴板和 Esc/停止不放宽。`ComputerBatch` 内同前台观察可在 10 秒内复用，切窗、超时和批次结束即失效。`Screen` 支持 `hwnd + activate`，`PrintWindow` 黑帧/失败回退屏幕区域，激活动作不再按只读豁免。
+
 2026-12-18 续四（已推送；未打包，改动在下一包 2.4.30）：用户要求「minion 打开浏览器就直接把工作区里对应的浏览器内容展示出来」。做法：① **工作区自动打开「浏览器」页**——模型在当前这个对话里打开页面（`Browser open`、`new_tab`）成功之后，工作区（收起的话先展开）切到「浏览器」页显示页面。和交付物自动预览一个规矩：这一轮里你手动点「工作区」收起过，它就不再自己弹开，下一轮开始时恢复；别的对话、后台任务里打开的不弹；classic 旧界面的右侧栏没有这一页，不接。② **Chrome 窗口放到 minion 后面**——minion 自己启动的、有界面的 Chrome，窗口一出来就放到 minion 主窗口后面（位置大小不动、不激活它，Chrome 刚抢走的前台还给 minion），页面在右侧面板里看；要亲手在页面上操作（登录、输验证码）点面板上的「显示窗口」。「启动浏览器」按钮起的窗口不这样（那本来就是给人登录用的）；附着模式、无头模式不涉及。只认 minion 自己直接起出来的那个 chrome.exe 的窗口；窗口出来后只把守两秒半，之后你自己把 Chrome 点到前面，不会再被压回去；点「显示窗口」时看守也立刻收手，不会把你要看的窗口又压回去。Chrome 抢到的前台要不回来（系统不让，或者 minion 自己最小化着）就不放：把 Chrome 原样放回最前面、从此不管它——不会留下一个看不见的窗口占着键盘。③ **兜底**——这台 Chrome 被盖住就不出画面时（防遮挡参数不起作用），面板发现「被挡住了」会把窗口放回前面（只放一次，状态行说一声），之后照旧出「显示窗口」。实现：新类 `BrowserWindow`（纯 JNA，第一次真要动窗口时才加载本地库；进程号按 `ProcessImpl.handle` 取，取不到就按「minion 直接起出来的 chrome.exe」找；`SetWindowPos` 放到主窗口后面，不改位置大小、不激活），`ChromeLauncher.afterLaunch`（只有 minion 自己启动才触发），`BrowserManager` 多了主窗口句柄登记和「打开了页面」监听，`BrowserTool` / `BrowserActionTool` 打开成功后通知，`MainWindow.showBrowserPane`，`SessionHandle.suppressBrowserAutoShow`。提交前做了一轮只读审查，按意见补了四处：看守线程的状态（代次 / 窗口清单 / 放好标志）收进一把锁，「放回前面」和看守的「压回去」不会夹在中间、被叫停的那一下原样放回；「显示窗口」的两步（让看守收手 → 显示）放同一条线程按先后做；取主窗口句柄抛异常不再让看守线程退出；`EnumWindows` 回调按 stdcall 声明（32 位 JDK 上必须这样写，64 位上两种写法一样）。测试：`BrowserWindowTest` 10 项（系统调用是替身）、`BrowserOpenNotifyTest` 3 项、`BrowserManagerTest` +3、`ChromeLauncherLaunchTest` +1、`BrowserDockPaneFxTest` +3；把新逻辑临时关掉时 10 项按预期失败。**没有在真窗口里验过**：窗口层级、前台归还、被盖住时是否照常出画面——只有替身用例；只读的那部分系统调用在开发机上真跑过（本地库能加载、进程号取得到、进程表认得出 chrome.exe、窗口枚举认得出你本机开着的那个 Chrome 的主窗口），会动窗口的两个调用（`SetWindowPos` / `SetForegroundWindow`）一次都没调过；要在开发机上验就得往你桌面上弹窗口，没经你同意不做。内网实机上的验证步骤补在[验收记录](docs/superpowers/specs/2026-12-15-内网浏览器Chrome109验收-record.md)第四节第 8 步。
 2026-12-18 续三（已推送；未打包，改动在下一包 2.4.30）：用户反馈右侧「浏览器」面板一片黑、状态行只剩「截图超时：CDP 命令超时(10000ms): Page.captureScreenshot」。**根因**（开发机 Chrome 159 上量的；内网 Chrome 109 / Win7 没法在开发机上验）：浏览器窗口**最小化**、或者**被别的窗口完全挡住**时，Chrome 把页面当成「看不见」（`document.visibilityState=hidden`），不再出帧；内网 109 上连兜底截图都不回来，面板就只剩每 10 秒一次的超时。**修了三处**：① **启动参数**——minion 自己启动、「启动浏览器」、配置弹窗里「复制启动命令」得到的那一行，三条路都带上 `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion`（和 Puppeteer / Playwright 启动有界面 Chrome 时的默认参数同一组），窗口被挡住 / 在后台时页面照常出画面；已经在跑的 Chrome 要重新启动才带上。② **画面停了先查原因**——镜像在每张兜底截图之前先问 `Browser.getWindowForTarget` 和 `document.visibilityState`，状态行按原因说话（「浏览器窗口最小化了，收不到画面…」/「浏览器窗口被挡住了、或者这个页签不在最前面…」），不再只报一句截图超时；页面看不见时的截图只等 2.5 秒，卡住了隔 15 秒才再试一次（不占着线程、不刷屏）；新版 Chrome 上这种截图照常回来，画面按截图更新；Chrome 不认这两个命令（无头实例）时和以前一样只抓截图。③ **「显示窗口」按钮**——只在画面收不到、要用户处理时出现，点了才把窗口还原（`Browser.setWindowBounds → normal`）或把页签提到前面（`Page.bringToFront`）。镜像自己绝不动窗口：通过调试协议还原会把 Chrome 顶到最前面抢走前台（开发机上量到的），「不抢前台地还原」没法在不打扰用户桌面的前提下验证，所以没做成自动的。**做不到的**：窗口最小化时仍然没有画面——Chrome 不给最小化的窗口出画面，没有参数可救；要点「显示窗口」还原，之后把 Chrome 放在 minion 后面（被挡住不影响）。测试：`ChromeLauncherTest` +1（旧代码上失败 → 改后通过），`BrowserMirrorTest` +7（把新逻辑临时关掉时 4 项按预期失败），`CdpClientTest` +1（单次命令自带超时），`BrowserDockPaneFxTest` +1。**顺手修了三个既有问题**：(a) `BrowserMirrorTest.switchingTheTargetReattachesToTheNewTab` 偶发失败——用例在假 Chrome 刚收到附着命令时就断言镜像已经换好页签（未改动的代码上单跑 5 次失败 4 次）；(b) 回归时 `BrowserPopupTest.aPopupOpenedLaterByATimerShowsUpOnTheNextStatus` 失败了一次，查到是真缺陷：`status` 补报「更晚才开的新窗口」只报一次，而新页签刚建出来时地址还是空的，赶在这时 `status` 就把这一次用在一个空地址上；现在地址没到先不报（新增不靠真浏览器的 `BrowserSessionLatePopupTest`，旧代码上失败 → 改后通过）；(c) 回归时 `CdpClientDialogTest.disconnectForgetsTheDialog` 报过一次空指针——用例在 `connect()` 一返回就往假端点发事件，而对端的 `onOpen` 在另一个线程上、偶尔还没把 socket 记下（同包的 `CdpClientTargetTest` / `CdpClientFrameTest` 早就在等，这个类漏了）；补上等待，四个 CDP 客户端测试类连跑 3 轮全过。相关套件（`com.minion.core.tools.browser.*Test` + `BrowserDockPaneFxTest` + `gui.plugin.*Test`，全是无头 Chrome）第二轮 731 项里 730 项通过，剩下那 1 项就是 (c)。内网验收步骤补在[验收记录](docs/superpowers/specs/2026-12-15-内网浏览器Chrome109验收-record.md)第四节第 8 步，没验的列在第六节。
 2026-12-18 续二（已推送；未打包，改动在下一包 2.4.30）：用户反馈让 Minion 打开网页时它调了系统默认浏览器（`OpenUrl`，不显示在右侧），右侧「浏览器」面板没有画面。系统提示与 `OpenUrl` 工具说明改成：只要本次会话有 `Browser` 工具，打开网页就用 `Browser(action=open,url)`（右侧「浏览器」面板显示的就是它）；只有用户明确要求用系统默认浏览器、或没有 `Browser` 工具时才用 `OpenUrl`；没有浏览器控制能力时提示到 设置 → 插件与工具 → 浏览器操作 启用内置浏览器。浏览器插件本身仍默认关闭。测试：`SystemPromptBuilderTest` 新增 1 项（旧提示词上失败、改后通过）、`OpenUrlToolTest` 仍过；定向 5 类 29 项，0 失败、0 错误。
@@ -321,9 +325,9 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 
 ## 浏览器工具（内网站点：打开、看、点、填、导出）
 
-对接本机 Chrome（CDP 协议，零额外依赖；**不下载、不升级 Chrome**——本机装的是哪个就用哪个）。**默认不启用**：在 设置 → 插件与工具 勾选「浏览器操作」的启用开关之后，模型才看得到下面这几个工具（改完下一轮对话即生效；配置保存会关闭已由本软件启动的 Chrome 并按新配置重建，已打开的页面随之关闭）。整套功能只在本机 Chrome **159** 的无头实例上验过（页面是夹具、模型是桩）；**内网的 Chrome 109、Win7、真实 OA、真实模型都还没有实测**，已知的限制集中写在本节末尾。数据都在 `<程序目录>/.minion/browser/`（`sites/` 站点档案、`flows/` 流程、`batches/` 批量断点、`audit.jsonl` 审计）和 `<程序目录>/.minion/browser-profile/`（登录态）；跑的过程中工作区里会产生 `browser-flows/`、`browser-batch/`、`browser-downloads/` 三个目录。
+对接本机 Chrome（CDP 协议，零额外依赖；**不下载、不升级 Chrome**——本机装的是哪个就用哪个）。**浏览器控制出厂默认启用**：新配置无需先打开设置；路径为空时第一次浏览器工具调用会在后台自动探测本机 Chrome，模型打开页面后工作区自动切到「浏览器」页。已有 `tools.json` 里用户明确保存的 `enabled=false` 不会被升级覆盖。配置保存会关闭已由本软件启动的 Chrome 并按新配置重建，已打开的页面随之关闭。整套功能只在本机 Chrome **159** 的无头实例上验过（页面是夹具、模型是桩）；**内网的 Chrome 109、Win7、真实 OA、真实模型都还没有实测**，已知的限制集中写在本节末尾。数据都在 `<程序目录>/.minion/browser/`（`sites/` 站点档案、`flows/` 流程、`batches/` 批量断点、`audit.jsonl` 审计）和 `<程序目录>/.minion/browser-profile/`（登录态）；跑的过程中工作区里会产生 `browser-flows/`、`browser-batch/`、`browser-downloads/` 三个目录。
 
-**启用（零配置）**——路径空着直接点「启用」：minion 在后台探测本机的 Chrome（依次看系统属性 `-Dminion.browser.chrome=<chrome.exe 的完整路径>`、注册表 `App Paths`、常见安装位置；版本看注册表 `BLBeacon` 或 chrome.exe 旁边的版本文件夹，连上之后以 Chrome 自己报的为准），探到就把路径写进 tools.json 并启用；探不到那一行保持没启用、提示去「配置」自己选。状态里带版本（「端口 9222（Chrome 109.0.5414.120）」），比内网基线 109 老的给警告（版本未知的不乱警告）；没找到 Chrome 时只提一句本机有没有 Edge，不替你选。
+**启用（零配置）**——出厂已启用，第一次工具调用自动探测；也可以在设置页手动切换。探测依次看系统属性 `-Dminion.browser.chrome=<chrome.exe 的完整路径>`、注册表 `App Paths`、常见安装位置；版本看注册表 `BLBeacon` 或 chrome.exe 旁边的版本文件夹，连上之后以 Chrome 自己报的为准。手动在设置页启用时，探到会把路径随启用落盘；首次工具调用探测只写运行配置，不擅自改持久配置。探不到会提示去「配置」选择，不自动使用 Edge、不联网下载。状态里带版本（「端口 9222（Chrome 109.0.5414.120）」），比内网基线 109 老的给警告（版本未知的不乱警告）；没找到 Chrome 时只提一句本机有没有 Edge，不替你选。
 
 **配置**（「配置」弹窗：运行方式、浏览器路径、调试端口、用户数据目录、无头模式、超时，顶上一行「端口上有没有 Chrome 在监听」；勾了「附着到已运行的 Chrome」之后下面是启动指引和「复制启动命令」「启动浏览器」「测试连接」三个按钮；保存即生效）：
 
@@ -336,7 +340,8 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     dialogPolicy=ask   # 页面弹窗(内网浏览器方案 BR3)：ask = 停下来交给模型 / 用户决定；accept = 替用户一律点「确定」(慎重)；dismiss = 一律点「取消」
     allowedOrigins=    # 站点清单(内网浏览器方案 BR8)：逗号分隔的源 scheme://host[:port]，如 http://oa.corp；空 = 不限制
     deniedOrigins=     # 一律不操作的站点；写法同上；空 = 不拒绝
-    dangerousPatterns= # 危险动作：点了会出事的可见文字(删除, 作废, 审批通过)或 css= 开头的选择器；空 = 不额外确认
+    dangerousPatterns= # 危险动作：点了会出事的可见文字(删除, 作废, 审批通过)或 css= 开头的选择器；空 = 不额外确认；原生表单提交始终确认
+    evalEnabled=false # 任意页面 JavaScript：默认不注入 BrowserEval；开启后每次调用仍走高危确认，不能绕过危险动作策略
     auditEnabled=true  # 每次浏览器工具调用往 <程序目录>/.minion/browser/audit.jsonl 记一行摘要
     siteLockTimeoutMs=0   # 站点并发锁（内网浏览器方案 BR10）：0 = 不加锁；设成正整数（如 30000）后，同一个站点上别的操作正拿着站点锁时，写动作最多排队等这么久
     downloadDir=    # 下载动作不带 path 时用的目录（内网浏览器方案 BR11）：空 = 工作区下的 browser-downloads；可填工作区里的目录，如 downloads/oa
@@ -362,19 +367,20 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 
 - `Browser`  open/back/refresh/status —— 打开页面与导航
 - `BrowserAction`（适合 27B 模型稳定调用）——
-  - 看：`status`、`snapshot`、`ax_snapshot`（语义快照，引用 `e1..eN`）、`text`、`table`、`table_export`（当前表格导出成工作区里的 CSV）、`links`、`scroll` / `scroll_into_view`
+  - 看：`status`、`snapshot`、`ax_snapshot`、`ax_find`（当前快照内查找）、`ax_subtree`（按引用读局部）、`page_text`、`text`、`table`、`table_export`、`links`、`scroll` / `scroll_into_view`
   - 动：`click`、`ax_click`（原生点击；`target=_blank` 的链接只能用它）、`type`、`select`、`hover`、`upload`；富表单 `select_option`（原生和自定义下拉）、`check` / `uncheck`、`clear`、`press_key`
   - 等：`wait`、`wait_selector`、`wait_text`、`wait_url`、`wait_gone`、`network_idle`（等不到明确报超时并带当前地址）
   - 导出：`paginate`（翻页抓表，`format=csv` 时各页按表头合并成一份 CSV）、`download_setup` / `download_status` / `download_wait`（等到下载完成并核验文件；`download_wait` 一次最多等 60 秒，大文件分几次等）
   - 页签和弹窗：`tabs` / `new_tab` / `switch_tab` / `close_tab`，`dialog_accept` / `dialog_dismiss`
   - 登录态：`ensure_login` / `resume` / `manual_takeover`
+  - 视觉与短批次：`xy_click` / `xy_doubleclick` / `xy_rightclick` / `xy_drag` / `xy_scroll`（绑定截图观察和页面版本）；`batch` 一次顺序执行 1–20 步，首个失败停止并列明后续未执行步骤
   - 站点档案：`site_list` / `site_get` / `site_save`；流程：`flow_list` / `flow_get` / `flow_save` / `flow_run`
 - `BrowserBatch`  批量作业的 start/status/stop/list（见下面的「批量作业」）
-- `BrowserEval`  执行 JS：输入、点击、提取表格数据（SPA 受控组件用 `__minion_set_value` 辅助）。不在计划任务的授权范围里，也不能写进流程
-- `BrowserScreenshot`  截图存工作区
+- `BrowserEval`  任意页面 JavaScript（`evalEnabled=true` 才注入；每次仍走高危确认）。不能写进流程，也不在计划任务授权范围里
+- `BrowserScreenshot`  默认视口截图：原始 PNG 存工作区，图片同时进入模型视觉上下文并返回 `observationId/pageVersion`；带观察与区域可局部放大；`fullPage=true` 只用于阅读
 - `BrowserDebug`  network/console/page/audit —— 网络请求、控制台日志、页面状态、浏览器动作审计（最近 100 条）
 
-**快照、引用与回执**——先 `ax_snapshot` 拿到 `e1..eN`，再用 `ref=@e3` 做动作并带上 `expectedVersion`（页面变了就对不上、报「页面快照已改变」，不盲点）；子 iframe 里的节点带 frame 前缀（`@f1:e12`，嵌套几层都摊平）；`click` 走 CDP 原生鼠标事件、`type` 走原生文本输入（`isTrusted=true`），并要求 `expectedVersion` 和 `receiptSelector`（或 `receiptFrame`，回执在哪个 frame 里核对）。`status` 带选择器只看顶层文档，iframe 里的文字要靠回执读。**回执等不到（结果不确定）、登录 / 验证码、上一步被打断——浏览器会落闩锁**：之后的动作都停在 `waiting_user`，不自动重试（避免重复提交），要人工核对之后 `resume`。旧的 `selector` 写法完全兼容。
+**快照、视觉坐标、引用与回执**——语义路径先 `ax_snapshot` 拿到 `e1..eN`，大页面用 `ax_find` / `ax_subtree` 缩小范围，再用 `ref=@e3` 做动作并带上 `expectedVersion`。视觉路径先 `BrowserScreenshot`，图片直接回传；坐标动作带它返回的 `observationId + expectedVersion`，工具把图像像素（含局部放大）还原成 CSS 视口坐标，旧观察、页面变化和越界坐标都拒绝。没有 `receiptSelector` 的坐标动作只报告 `executed_unverified`，不把事件发送冒充业务完成。子 iframe 里的节点带 frame 前缀（`@f1:e12`，嵌套几层都摊平）；`click` 走 CDP 原生鼠标事件、`type` 走原生文本输入（`isTrusted=true`），并要求 `expectedVersion` 和 `receiptSelector`（或 `receiptFrame`，回执在哪个 frame 里核对）。`status` 带选择器只看顶层文档，iframe 里的文字要靠回执读。**回执等不到（结果不确定）、登录 / 验证码、上一步被打断——浏览器会落闩锁**：之后的动作都停在 `waiting_user`，不自动重试（避免重复提交），要人工核对之后 `resume`。旧的 `selector` 写法完全兼容。
 
 浏览器子 Agent（内网浏览器方案 BR12）：浏览器插件启用后，task 工具多一个内置类型 `browser`——只带上面这几个浏览器工具和 `Read`，页面内容留在它自己的上下文里，主对话只收它的结论和证据（`status` / `conclusion` / `evidence` / `next`）。在对话里输入 `/browser <任务>`（或 `/浏览器 <任务>`）就是「用 browser 子 Agent 完成」；普通对话里遇到网页 / 内网站点上的多步操作，主 Agent 默认也会派它，由 `config.properties` 的 `browser.subagent.auto` 控制（默认 `true`；写 `false` 关掉，关掉后只剩下显式 `/browser` 和直接调浏览器工具）。`/agents` 里看得到它；项目里自己写的 `.minion/agents/browser.md` 优先于内置定义。`stepId/scope` 的结构化分工不支持这个类型（会明确拒绝）。
 
@@ -391,7 +397,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 **安全策略：站点清单、危险动作、审计**（内网浏览器方案 BR8）——
 
 - **站点清单**（`allowedOrigins` / `deniedOrigins`，每一项是一个源 `scheme://host[:port]`，不带路径）：都空 = 不限制；允许清单非空 = 只放行列出来的；两边都列的按拒绝；写错不算没配——按全部拒绝生效（配置弹窗保存前就会拦下并说哪一项写错了）。清单之外的站点 `open` 直接拒绝；重定向或页面自己跳到清单之外之后，那个页面上的动作都不执行（**拦不住请求本身**——页面会打开，地址里的参数已经发出去）。按页签主框架的「源」判：SSO 门户是另一个源，要用就写进允许清单；页面里嵌的别的源的 iframe 不单独判。
-- **危险动作**：点击发出去之前先探目标，文字命中 `dangerousPatterns`（`css=` 开头是选择器，其余是可见文字的子串）或站点档案的 `denyClickText` 时，模型要先带 `userConfirmed=true`、再由你在确认卡上决定（卡片上写明在哪个站点、点什么、命中哪一份清单；`paginate` 的翻页按钮命中直接拒绝）。后台子 Agent、批量作业、计划任务里一律不弹卡、不执行（会话处在自动批准 / 完全授权时除外——**不建议为了跑批量把真实 OA 的会话切到自动批准**）。纯图标、没有 `aria-label` / `title` 的按钮认不出，「删除」会命中「恢复删除」，清单要按站点调；**表单提交（按回车）、上传、`BrowserEval` 里的脚本点击不在把关范围里**。
+- **危险动作**：点击发出去之前先探目标，文字命中 `dangerousPatterns`（`css=` 开头是选择器，其余是可见文字的子串）或站点档案的 `denyClickText` 时，模型要先带 `userConfirmed=true`、再由你在确认卡上决定（卡片上写明在哪个站点、点什么、命中哪一份清单；`paginate` 的翻页按钮命中直接拒绝）。后台子 Agent、批量作业、计划任务里一律不弹卡、不执行（会话处在自动批准 / 完全授权时除外——**不建议为了跑批量把真实 OA 的会话切到自动批准**）。纯图标、没有 `aria-label` / `title` 的按钮认不出，「删除」会命中「恢复删除」，清单要按站点调；**原生表单提交、回车隐式提交和上传现在也走确认**；`BrowserEval` 默认不注入，开启后每次调用都是高危操作，不能用来绕开上述策略。
 - **审计**（`auditEnabled`，默认开）：每次浏览器工具调用往 `<程序目录>/.minion/browser/audit.jsonl` 记一行摘要（时间、会话、站点、工具、动作、成没成；输入的文字、脚本、回执只记长度，选择器只记形状，地址里密码类的参数值打码、`#` 后面的不记；地址里的路径和工作区里的文件路径照记，里面的个人信息不打码）；被拒绝的调用也记；超过 2 MB 改名留一份。`BrowserDebug audit` 看最近 100 条。
 - **站点并发锁**（`siteLockTimeoutMs`，默认 0 = 不加锁）：开了之后，同一个站点上别的操作正拿着站点锁时，写动作最多排队等这么久，读动作不排队；`BrowserEval`、`open` / `refresh` / `back`、页签管理不拿锁。今天所有会话的浏览器调用本来就共用一个会话、排成一队，所以经由对话使用时它不会真的产生排队（不同站点之间也照样互相等）——它是给批量作业和将来的多站点并行备着的一层。
 
@@ -402,7 +408,22 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 - 登录页只按地址认（路径段 `login` / `logon` / `signin` / `sign-in` / `sso` / `cas`，或主机名第一段 `sso` / `cas` / `passport` / `idp` / `login`）：内网 SSO 的地址不落在规则里就认不出来，那种页面只有「可见的密码框 / 验证码控件」那一条老规矩管，`ensure_login` 得带锚点才判得出没登录。带密码字段的业务表单在自动化里填不了（见上面的「启动 / 附着」）。`resume` 的锚点选得不对（登录页上也有同名元素、登录后异步才渲染）会 `resume` 不了。
 - 富表单动作、等待类动作、下载与导出、站点策略只在本机 Chrome 159 上验过：109 上日期框的角色名、contenteditable 的 `editable` 属性、内部字段的 shadow root 是不是一样不知道；下载事件在 109 上带不带 `filePath` 不知道（两种都处理了）；`Page.startScreencast` 在 109 上的表现不知道（2 秒没有帧就退成每 1.5 秒一张截图）；**窗口最小化时 109 上这张截图也不回来**（内网 2026-12-18 实测；面板现在会把原因写出来、不再反复等 10 秒），防遮挡的四个启动参数在 109 上管不管用、`Browser.getWindowForTarget` / `Page.bringToFront` 在 109 上的回答都没有验；**minion 自己启动的 Chrome「放到 minion 主窗口后面」「前台还给 minion」「被盖住时照常出画面」**这三件事只有替身用例，真窗口上、内网实机上都没有验（在开发机上验就得往桌面弹窗口）。
 - 流程里 `click` 必须带 `expectedVersion` 和 `receiptSelector`；`BrowserEval` 不能写进流程；`ref` 是那一次快照里的编号，页面稍改就可能对不上（跑的时候会在那一步停下，不会乱点）。
-- 没有做的：不同站点并行（P4-3，所有浏览器调用共用一个会话）、真窗口内嵌 Chrome（P4-1，现在是只读的实时画面）、画面录制（P4-2）、视觉模型核对（P4-4）、批量结果表写 xlsx、批量做完的系统通知、计划任务派 browser 子 Agent、站点档案里站点自己的登录规则。
+- 没有做的：不同站点并行（P4-3，所有浏览器调用共用一个会话）、真窗口内嵌 Chrome（P4-1，现在是只读的实时画面）、画面录制（P4-2）、批量结果表写 xlsx、批量做完的系统通知、计划任务派 browser 子 Agent、站点档案里站点自己的登录规则。视觉坐标与局部观察已有实现和假 CDP 回归，但真实模型上的点击成功率仍未实测。
+
+## Computer Use（Windows 原生桌面）
+
+面向没有 CDP 调试端口的内网原生软件；网页仍优先用上面的浏览器工具，不用桌面坐标绕开浏览器门禁。插件在「设置 → 插件与工具 → 计算机使用」启用，出厂默认关闭。JDK 8 + 现有 JNA/PowerShell 实现，不需要 Python、Node 或联网安装运行时。
+
+- `Screen`：全屏/区域截图、OCR、窗口清单和像素 diff。截图直接进入模型视觉上下文，返回 `observationId` 和键盘目标 `inputTargetId`。`regions` 可一次观察 1–4 个窗口/菜单区域；`hwnd` 优先 `PrintWindow`，黑帧/失败回退屏幕区域，`activate=true` 才先激活。批次外后续动作使观察失效，批次内同前台 10 秒内可复用。
+- `Mouse`：点击、双击、右键、移动、拖拽和滚动。点击类动作必须有最新观察；缺失、非整数或越界坐标直接拒绝，不再按 0 或屏幕边缘猜测；前台窗口改变后旧坐标失效。
+- `Keyboard`：文本和组合键，必须带当前 `inputTargetId`，用户确认后、输入前再次核对前台窗口。纯 ASCII 逐键输入，非 ASCII 在 Windows 上优先用 `SendInput + KEYEVENTF_UNICODE`，不读取或覆盖剪贴板；原生输入不可用时才走安全剪贴板回退，无法保存原内容或含图片/文件等非文本内容时取消粘贴。
+- `Window`：窗口管理与 UIA 控件树。除 `click_control` / `ui_invoke` / `ui_set_value` 外，支持 `ui_toggle` / `ui_select` / `ui_expand` / `ui_collapse`，执行前复核控件身份并回读 Pattern 状态。默认保留完整树；`prune=true` 去掉无意义布局容器，`diff=true` 只显示同窗口树变化且 `ref` 不重排。UIA 桥在同一任务中常驻，空闲两分钟回收；启动失败且尚未发送请求时才回退一次性 PowerShell，已发送请求超时/断线不会自动重发。
+- `ComputerBatch`：1–20 步短批次，复用原工具、确认和审计，逐步检测桌面静置；`$latestObservation` / `$latestInput` 只引用执行器刚生成的目标；首个失败、超时、接管或中断即停，后续标记 `not_executed`。
+- `LaunchApp`：只通过 `ProcessBuilder` 启动 `computerUse.approvedApps` 明确批准的 exe，不经过 shell；返回进程存活与前台窗口核验，未就绪时不得重复启动。`approvedApps/deniedApps` 默认空，配置后才按规范化 exe 真实路径限制写动作。
+- `ComputerControl`：`status` / `manual_takeover` / `resume` / `authorize` / `revoke`。动作已尝试发送但结果不确定时，桌面写动作进入 `waiting_user`，恢复要用户确认、`resumeToken`、当前 `inputTargetId` 和人工结论 `applied/not_applied`。接管 15 分钟后旧恢复授权失效，需重新接管；Esc/停止会撤销窗口授权并轮换令牌。`authorize(scope=window)` 保持原同窗口规则；`scope=application` 按 exe 身份覆盖同应用子弹窗并放行普通回车，关窗、剪贴板、危险组合键和身份变化不放行。也可用 `/computer status|takeover|stop|resume|revoke` 操作同一状态机。
+- `computer` 子 Agent：插件启用后，主 Agent 可把多步原生桌面任务派给 `task(subagent_type="computer")`。它只有 Computer Use 工具，没有 Shell/文件写入；按观察→定位→动作→回读执行，屏幕内容留在自己的上下文，UAC、锁屏、登录、验证码、目标变化和不确定结果交人处理。
+
+**仍需内网实机验收**：Win7 + JDK 8u222、PowerShell 2.0 的常驻桥、100%/125%/150% DPI、多显示器、真实业务客户端和真实内网模型。开发机已验证假桥/假 CDP 回归、真实无头 Chrome 的 Canvas 坐标/zoom/短批次，以及项目自带记事本上的真实 UIA 树、定位、写值和 `SendInput` 中文/emoji/多行输入（未读写剪贴板）；这不等于已达到真实业务任务成功率要求。
 
 ## MCP 工具扩展（stdio / SSE / Streamable HTTP）
 

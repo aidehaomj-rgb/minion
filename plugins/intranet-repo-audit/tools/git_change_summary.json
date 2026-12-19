@@ -1,0 +1,14 @@
+{
+  "name": "git_change_summary",
+  "description": "只读汇总当前 Git 分支、工作区状态、未暂存/已暂存变更统计与文件名单。不会提交、拉取、推送或修改文件。非 Git 目录会明确提示。",
+  "readOnly": true,
+  "highRisk": false,
+  "timeoutSeconds": 30,
+  "runtime": "bash",
+  "entry": "scripts/git_change_summary.sh",
+  "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

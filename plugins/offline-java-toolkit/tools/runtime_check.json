@@ -1,0 +1,14 @@
+{
+  "name": "runtime_check",
+  "description": "只读检查 Java、Maven、Git 和 Bash 的版本及 PATH 可用性，用于离线构建前排障。不会修改环境或安装依赖。",
+  "readOnly": true,
+  "highRisk": false,
+  "timeoutSeconds": 30,
+  "runtime": "bash",
+  "entry": "scripts/runtime_check.sh",
+  "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

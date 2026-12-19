@@ -1,0 +1,15 @@
+{
+  "name": "intranet-office-workflows",
+  "version": "1.0.0",
+  "description": "内网办公工作流：周报、会议纪要、表格数据报告与只读文档复核。复用 Minion 已有文档和图表能力，无脚本、无网络、无额外依赖。",
+  "integrity": {
+    "README.md": "0994664fae3d934199525d364645bf6f8e8fddf4ef05be44cbe1d3d0c12a9038",
+    "agents/document-reviewer.md": "f2c6015d0f76772b77a3f62d26f12c2076c72a43921cda67826898bcaf90cc02",
+    "commands/data-report.md": "75f98f8a5015d7f00c2c6f69f008157df0dd8cc76b7a7fa4c6e5de9bb46a7d67",
+    "commands/meeting-minutes.md": "17d1d664935d9f6478f7e4a49cd2f18ad93f9b8479a733673316825d8eb7ef15",
+    "commands/weekly-report.md": "8feadd78914f61a845cafba6772f95186e953f81d75bf13cb1101e9dca0dbad7",
+    "skills/data-report/SKILL.md": "2350d7a659227904327c19437065302c9ffb85800b60f5b8dba7f17b4193adc5",
+    "skills/meeting-minutes/SKILL.md": "52844265cba1611ab0be3969257cc714aae2a76195c93494daeccf45d39d9514",
+    "skills/weekly-report/SKILL.md": "e39975198abccdcdae51f130eb3cd5370f99a24d675d8884df13622735e5c35e"
+  }
+}

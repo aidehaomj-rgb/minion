@@ -1716,10 +1716,12 @@ public class SessionManagerTest {
         SessionHandle h = m.createSession(null);
         com.minion.core.tools.ToolRegistry reg = h.loop.registry();
 
-        // 默认全不启用：插件工具一个都不可见，内置工具照常
-        assertNull(reg.get("Browser"));
+        // 出厂浏览器可见、其它插件隐藏；手动关闭后同一 registry 立即收起
+        assertNotNull(reg.get("Browser"));
         assertNull(reg.get("DbMysql"));
         assertNull(reg.get("DbPostgres"));
+        plugins.setEnabled("browser", false);
+        assertNull(reg.get("Browser"));
         assertNull(reg.get("DbOracle"));
         assertNotNull("内置工具不受 gate 影响", reg.get("Read"));
         assertNotNull(reg.get("Bash"));
@@ -1735,7 +1737,7 @@ public class SessionManagerTest {
         // schemas 同步反映（这就是「描述词是否注入」的判定处）
         int withBrowserAndOracle = reg.schemas().size();
         plugins.setEnabled("browser", false);
-        assertEquals("浏览器插件的 6 个工具（5 个 + 批量作业的入口 BrowserBatch，内网浏览器方案 BR17）一起收起", withBrowserAndOracle - 6, reg.schemas().size());
+        assertEquals("浏览器默认 4 个工具 + 批量入口一起收起", withBrowserAndOracle - 5, reg.schemas().size());
         assertNull(reg.get("Browser"));
         assertNotNull(reg.get("DbOracle"));
         assertSame("SessionManager 应暴露同一个 plugins 实例", plugins, m.plugins());

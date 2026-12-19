@@ -1,5 +1,7 @@
 package com.minion.core.tools.computeruse;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.tools.Tool;
@@ -53,6 +55,8 @@ public final class ScreenTool implements Tool {
     @Override public String description() {
         return "计算机使用-屏幕（只读）。action=screenshot：全屏或区域截图，图像自动附入你的视觉上下文；"
                 + "返回屏幕实际尺寸、截图尺寸、scale 与 observationId。Mouse 点击/拖拽必须传 observationId，自动换算缩放与区域原点。"
+                + "screenshot 可传 regions=[{x,y,w,h},…]（1–4 个）分别观察主窗口和弹出菜单；同组观察可定位，批次外后续动作后整组作废，批次内同前台 10 秒内可复用。"
+                + "screenshot/ocr 可传 hwnd 指定顶层窗口，优先 PrintWindow，黑帧或失败回退屏幕区域；activate=true 才先激活窗口。"
                 + "action=windows：列出当前可见顶层窗口（标题/PID/位置，按前台到后台排序）。"
                 + "action=ocr：对全屏或区域截图做本地文字识别，每行文字给出可直接点击的屏幕坐标（老客户端按钮没有视觉模型也能定位；psm 3–13）。"
                 + "action=diff：与上次全屏截图逐像素对比，输出变化占比与区域，验证操作是否生效（需先有一次全屏 screenshot）。"
@@ -61,14 +65,16 @@ public final class ScreenTool implements Tool {
 
     @Override public JsonObject schema() {
         JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema(description(),
-                new String[]{"action", "x", "y", "w", "h", "psm"}, new String[]{"action"});
+                new String[]{"action", "x", "y", "w", "h", "psm", "regions", "hwnd", "activate"}, new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");
         for (String k : new String[]{"x", "y", "w", "h", "psm"}) props.getAsJsonObject(k).addProperty("type", "integer");
+        JsonObject region = new JsonObject(); region.addProperty("type", "object"); props.getAsJsonObject("regions").add("items", region);
+        JsonObject activate = new JsonObject(); activate.addProperty("type", "boolean"); props.add("activate", activate);
         return schema;
     }
 
     /** 截图、窗口清单、OCR、diff 都只读：计划回合与意图守卫放行，也不去拿主目录的写锁（W12 以前没声明，被当成写操作拦下）。 */
-    @Override public boolean isReadOnly(JsonObject args) { return true; }
+    @Override public boolean isReadOnly(JsonObject args) { return args == null || !args.has("activate") || !args.get("activate").getAsBoolean(); }
 
     @Override public ToolResult execute(JsonObject args) {
         String action = text(args, "action");
@@ -96,18 +102,56 @@ public final class ScreenTool implements Tool {
         }
         if ("ocr".equals(action)) return ocr(args);
         if (!"screenshot".equals(action)) return ToolResult.error("action 必须是 screenshot 或 windows（亦支持 diff、ocr）");
+        if (args != null && args.has("regions")) {
+            if (!args.get("regions").isJsonArray()) return ToolResult.error("regions 必须是区域对象数组");
+            return screenshots(args.getAsJsonArray("regions"));
+        }
         try {
-            Rectangle region = region(args);
-            BufferedImage full = new Robot().createScreenCapture(region);
+            Capture capture = capture(args);
+            Rectangle region = capture.region;
+            BufferedImage full = capture.image;
             Shot shot = shrink(full);
             if (region.equals(ScreenArea.bounds(config.multiMonitorEnabled))) rememberBaseline(shot.image); // C4：仅全屏截图建立/刷新 diff 基线
-            ComputerUseSession.Observation observation = session.observe(region, shot.scale);
-            String caption = "屏幕截图。屏幕区域=" + region.width + "x" + region.height + "（原点 " + region.x + "," + region.y + "）；"
-                    + shot.caption() + " observationId=" + observation.id + "；Mouse 点击/拖拽必须携带此 ID。";
+            ComputerUseSession.Observation observation = session.observe(region, shot.scale,
+                    shot.image.getWidth(), shot.image.getHeight());
+            String caption = "屏幕截图（" + capture.source + "）。屏幕区域=" + region.width + "x" + region.height + "（原点 " + region.x + "," + region.y + "）；"
+                    + shot.caption() + " observationId=" + observation.id + "；Mouse 点击/拖拽必须携带此 ID。"
+                    + " inputTargetId=" + session.inputTarget().id + "；Keyboard 输入必须携带此目标 ID。";
             return ToolResult.image(caption, png(shot.image));
         } catch (Exception e) {
             return ToolResult.error("截图失败: " + e.getClass().getSimpleName() + ": " + e.getMessage()
                     + "（无头/无桌面会话或远程场景不可用）");
+        }
+    }
+
+    private ToolResult screenshots(JsonArray requested) {
+        if (requested == null || requested.size() < 1 || requested.size() > 4) return ToolResult.error("regions 需要 1–4 个区域");
+        try {
+            Rectangle[] regions = new Rectangle[requested.size()];
+            Shot[] shots = new Shot[requested.size()];
+            for (int i = 0; i < regions.length; i++) {
+                JsonElement element = requested.get(i);
+                if (element == null || !element.isJsonObject()) return ToolResult.error("regions 的每一项都必须是 {x,y,w,h} 对象");
+                regions[i] = region(element.getAsJsonObject());
+                shots[i] = shrink(new Robot().createScreenCapture(regions[i]));
+            }
+            double[] scales = new double[regions.length];
+            int[] widths = new int[regions.length], heights = new int[regions.length];
+            List<ImagePart> images = new java.util.ArrayList<ImagePart>();
+            StringBuilder caption = new StringBuilder("多区域屏幕截图；每个 observationId 只属于对应区域，批次外后续动作后整组作废，批次内同前台 10 秒内可复用。\n");
+            for (int i = 0; i < regions.length; i++) {
+                scales[i] = shots[i].scale; widths[i] = shots[i].image.getWidth(); heights[i] = shots[i].image.getHeight();
+                ImagePart image = png(shots[i].image); image.name = "screen-region-" + (i + 1) + ".png"; images.add(image);
+            }
+            ComputerUseSession.Observation[] observations = session.observeBatch(regions, scales, widths, heights);
+            for (int i = 0; i < regions.length; i++)
+                caption.append("区域 ").append(i + 1).append("：原点=").append(regions[i].x).append(',').append(regions[i].y)
+                        .append(' ').append(regions[i].width).append('x').append(regions[i].height)
+                        .append("；observationId=").append(observations[i].id).append(' ').append(shots[i].caption()).append('\n');
+            caption.append("inputTargetId=").append(session.inputTarget().id).append("；Keyboard 输入必须携带此目标 ID。");
+            ToolResult out = ToolResult.success(caption.toString()); out.images = images; return out;
+        } catch (Exception e) {
+            return ToolResult.error("多区域截图失败: " + e.getClass().getSimpleName() + ": " + e.getMessage());
         }
     }
 
@@ -118,14 +162,17 @@ public final class ScreenTool implements Tool {
         try {
             int psm = ToolArguments.integer(args, "psm", 3);
             if (psm < 3 || psm > 13) return ToolResult.error("psm 须为 3 到 13（整页版面分析用 3，单行文字用 7）");
-            Rectangle region = region(args);
-            BufferedImage full = new Robot().createScreenCapture(region);
+            Capture capture = capture(args);
+            Rectangle region = capture.region;
+            BufferedImage full = capture.image;
             Shot shot = shrink(full);
             ToolResult tsv = withTempPng(full, png -> OcrBridge.tsv(ocrExe, ocrLanguage, png, psm));
-            ComputerUseSession.Observation observation = session.observe(region, shot.scale);
-            StringBuilder caption = new StringBuilder("屏幕 OCR。屏幕区域=").append(region.width).append('x').append(region.height)
+            ComputerUseSession.Observation observation = session.observe(region, shot.scale,
+                    shot.image.getWidth(), shot.image.getHeight());
+            StringBuilder caption = new StringBuilder("屏幕 OCR（").append(capture.source).append("）。屏幕区域=").append(region.width).append('x').append(region.height)
                     .append("（原点 ").append(region.x).append(',').append(region.y).append("）；").append(shot.caption())
-                    .append(" observationId=").append(observation.id).append("；Mouse 点击/拖拽必须携带此 ID。\n");
+                    .append(" observationId=").append(observation.id).append("；Mouse 点击/拖拽必须携带此 ID。")
+                    .append(" inputTargetId=").append(session.inputTarget().id).append("；Keyboard 输入必须携带此目标 ID。\n");
             List<OcrBoxes.Line> lines = tsv.ok ? OcrBoxes.lines(OcrBoxes.parse(tsv.output)) : null;
             if (lines == null) caption.append("OCR 不可用（").append(tsv.output).append("）；下面仍是截图，可改用视觉定位。\n");
             else if (lines.isEmpty()) caption.append("OCR 没有识别到文字（可能是图片界面或语言包不匹配）。\n");
@@ -146,6 +193,34 @@ public final class ScreenTool implements Tool {
         } finally {
             Files.deleteIfExists(png);
         }
+    }
+
+    private static final class Capture {
+        final BufferedImage image;
+        final Rectangle region;
+        final String source;
+        Capture(BufferedImage image, Rectangle region, String source) { this.image = image; this.region = region; this.source = source; }
+    }
+
+    private Capture capture(JsonObject args) throws Exception {
+        String raw = text(args, "hwnd");
+        if (raw.isEmpty()) {
+            Rectangle region = region(args);
+            return new Capture(new Robot().createScreenCapture(region), region, "屏幕区域");
+        }
+        long handle;
+        try { handle = raw.regionMatches(true, 0, "0x", 0, 2) ? Long.parseUnsignedLong(raw.substring(2), 16) : Long.parseLong(raw); }
+        catch (RuntimeException invalid) { throw new IllegalArgumentException("hwnd 必须是十进制或 0x 十六进制窗口句柄"); }
+        Win32Gui.WindowInfo window = Win32Gui.topLevelWindow(handle);
+        if (window == null) throw new IllegalArgumentException("目标 hwnd 不是有效的顶层窗口");
+        if (args.has("activate") && args.get("activate").getAsBoolean()) {
+            if (!Win32Gui.activate(window)) throw new IllegalStateException("目标窗口激活失败，未继续截图");
+            new Robot().delay(200);
+        }
+        Rectangle region = new Rectangle(window.x, window.y, window.w, window.h);
+        BufferedImage image = Win32WindowCapture.capture(window.hwnd);
+        return image != null ? new Capture(image, region, "PrintWindow")
+                : new Capture(new Robot().createScreenCapture(region), region, "屏幕区域兜底");
     }
 
     /** 本次的截图区域：缺省为整个“屏幕”（主屏或虚拟屏幕），给了 x/y/w/h 就取交集。 */

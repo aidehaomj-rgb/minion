@@ -37,7 +37,7 @@ public class BrowserActionTool implements Tool {
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP+FLOW_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP+FLOW_HELP+VISUAL_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -83,14 +83,26 @@ public class BrowserActionTool implements Tool {
             + "（ref 动作的 expectedVersion 用 ${snap.snapshotVersion}，选择器动作用 ${snap.pageVersion}；${snap.ref.button.查询} 按角色和名字取引用）、${out}（这一轮的输出目录）。"
             + "flow_run（flowId + inputs）跑存进去的流程：一步失败就停在那一步，报告里带失败的那一步、原因和截图，不重试；"
             + "流程里的危险点击、登录、人工接管照旧每次跑都要用户点头，流程里不写 site_save / flow_* / manual_takeover / resume 这类动作。";
+    static final String VISUAL_HELP = "视觉坐标：先 BrowserScreenshot 取得 observationId/pageVersion；xy_click / xy_doubleclick / xy_rightclick 传 x,y，"
+            + "xy_drag 传起点 x,y 和终点 x2,y2，xy_scroll 传 x,y 与 deltaX/deltaY。都带 observationId 和 expectedVersion；坐标是返回图片的像素，工具自动还原 CSS 视口。"
+            + "点击可带 receiptSelector/receiptText；没有回执只说明事件已发送，不代表业务完成。页面变化、旧观察、越界坐标均拒绝，危险字样和原生表单提交照常确认。";
+    /** 上传会把本机文件发送给站点；Enter 可能触发表单隐式提交，都先过统一确认门。 */
+    @Override public boolean isHighRisk(JsonObject args) {
+        String action = text(args, "action").toLowerCase(Locale.ROOT);
+        if ("upload".equals(action)) return true;
+        return "press_key".equals(action) && "enter".equalsIgnoreCase(text(args, "key").trim());
+    }
+
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
-        for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
+        for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index","maxResults","maxChars","x","y","x2","y2","deltaX","deltaY")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
         JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","站点档案（site_save 用）：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段");p.add("site",site);
         JsonObject flow=new JsonObject();flow.addProperty("type","object");flow.addProperty("description","流程（flow_save 用）：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段");p.add("flow",flow);
-        JsonObject flowInputs=new JsonObject();flowInputs.addProperty("type","object");flowInputs.addProperty("description","flow_run 的参数：参数名 → 值（都是字符串）");p.add("inputs",flowInputs); return s;
+        JsonObject flowInputs=new JsonObject();flowInputs.addProperty("type","object");flowInputs.addProperty("description","flow_run 的参数：参数名 → 值（都是字符串）");p.add("inputs",flowInputs);
+        JsonObject steps=new JsonObject();steps.addProperty("type","array");steps.addProperty("description","batch 的 1–20 个浏览器步骤；每步与流程步骤相同，按顺序执行，首个失败后停止");
+        JsonObject step=new JsonObject();step.addProperty("type","object");steps.add("items",step);p.add("steps",steps); return s;
     }
     @Override public ToolResult execute(JsonObject args) {
         BrowserSession session=manager==null?fixed:manager.session();
@@ -109,6 +121,10 @@ public class BrowserActionTool implements Tool {
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
     private ToolResult run(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
+        if (action.contains("click") || "press_key".equals(action))
+            s.noteDownloadAction(action, text(a, "targetId").isEmpty() && handle != null && handle.bound() ? handle.targetId() : text(a, "targetId"));
+        // 一次性短批次与持久流程共用同一个逐步执行器；里面每一步仍过原工具与嵌套门禁。
+        if("batch".equals(action))return batch(s,a);
         // 站点档案（内网浏览器方案 BR15）：列 / 看 / 存。不碰页面、不看暂停状态（人工接管之后正好由用户说「把这个站点记下来」）；
         // 也不走 withHandle——那个会去连浏览器、甚至把它起来，档案不需要
         if("site_list".equals(action))return siteList(s);
@@ -227,12 +243,22 @@ public class BrowserActionTool implements Tool {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         BrowserReliability r=s.reliability();
         if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(integer(a,"timeoutMs",15000),800));
+        if(action.startsWith("xy_")){
+            if(!Arrays.asList("xy_click","xy_doubleclick","xy_rightclick","xy_drag","xy_scroll").contains(action))
+                return ToolResult.error("未知视觉动作: "+action);
+            JsonObject target=s.visualTarget(a);
+            if(!"xy_scroll".equals(action))guardDangerousCoordinate(s,a,target);
+            return outcome(s.visualAction(action,a));
+        }
         if("download_setup".equals(action)){Path p=downloadPath(s,a);Files.createDirectories(p);return ToolResult.success(s.configureDownloads(p.toString()));}
         if("upload".equals(action))return upload(s,a);
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
         if("snapshot".equals(action))return ok(r.probe(selector,frame,false));
         if("ax_snapshot".equals(action)){JsonObject snap=s.accessibilitySnapshot();JsonObject site=s.siteSummary();if(site!=null)snap.add("site",site);return ok(snap);}   // 站点摘要跟着快照走（内网浏览器方案 BR15）
+        if("ax_find".equals(action))return ok(s.accessibilityFind(text(a,"value"),integer(a,"maxResults",20)));
+        if("ax_subtree".equals(action))return ok(s.accessibilitySubtree(text(a,"ref")));
+        if("page_text".equals(action))return ok(s.visiblePageText(integer(a,"maxChars",50000)));
         if("wait_text".equals(action)||"wait_url".equals(action))return ok(r.waitAction(action,a));   // 这两个不用 selector（内网浏览器方案 BR6）
         if("scroll".equals(action)){int amount=integer(a,"value",600);return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+Math.max(-10000,Math.min(amount,10000))+");return '已滚动，尚未证明新数据加载';})()"));}
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(d.querySelectorAll('a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
@@ -267,19 +293,42 @@ public class BrowserActionTool implements Tool {
      */
     private void guardDangerousClick(BrowserSession s,JsonObject a,boolean refPath)throws IOException {
         BrowserPolicy policy=s.dangerPolicy();   // 配置的字样 + 当前站点的 denyClickText（内网浏览器方案 BR15）
-        if(!policy.hasDanger())return;
         if(!policy.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
         BrowserDanger.Hit hit=BrowserDanger.hit(refPath?s.dangerProbeRef(text(a,"ref")):s.dangerProbeSelector(text(a,"selector"),text(a,"frameSelector")));
         if(hit!=null)BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate,BrowserDanger.sourceOf(hit,s.currentSite()));
     }
+    private void guardDangerousCoordinate(BrowserSession s, JsonObject a, JsonObject target) throws IOException {
+        BrowserPolicy policy = s.dangerPolicy();
+        if (!policy.dangerProblem().isEmpty())
+            throw new IOException("browser.dangerousPatterns 配置有误，坐标动作未执行：" + policy.dangerProblem());
+        BrowserDanger.Hit hit = BrowserDanger.hit(s.dangerProbeAt(target.get("x").getAsDouble(), target.get("y").getAsDouble()));
+        if (hit != null) BrowserDanger.guard(s.currentOrigin(), hit, a, confirmGate, BrowserDanger.sourceOf(hit, s.currentSite()));
+    }
+
     /** paginate 不做危险确认：翻页按钮命中危险动作（配置的字样，或当前站点档案里的 denyClickText）就在动页面之前拒绝 */
     private void guardPaginateNext(BrowserSession s,String next,String frame)throws IOException {
         BrowserPolicy danger=s.dangerPolicy();
-        if(!danger.hasDanger())return;
         if(!danger.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，paginate 未执行："+danger.dangerProblem());
         BrowserDanger.Hit hit=BrowserDanger.hit(s.dangerProbeSelector(next,frame));
         if(hit!=null)throw new IOException("paginate 未执行：翻页按钮 "+next+" 命中 "+BrowserDanger.sourceOf(hit,s.currentSite())+"（"+hit.pattern+"）；paginate 不做危险确认，请换一个 nextSelector，或从清单里去掉它");
     }
+    private ToolResult batch(BrowserSession session, JsonObject args) {
+        if (!args.has("steps") || !args.get("steps").isJsonArray())
+            return ToolResult.errorWithoutSideEffects("batch 需要 steps 数组（1–20 步）");
+        JsonArray steps = args.getAsJsonArray("steps");
+        if (steps.size() < 1 || steps.size() > 20) return ToolResult.errorWithoutSideEffects("batch 一次执行 1–20 步");
+        BrowserFlow flow = new BrowserFlow(); flow.id = "batch"; flow.name = "一次性浏览器短批次";
+        for (JsonElement step : steps) {
+            if (!step.isJsonObject()) return ToolResult.errorWithoutSideEffects("batch 的每一步都必须是对象");
+            flow.steps.add(step.deepCopy());
+        }
+        flow = BrowserFlow.normalized(flow);
+        List<String> problems = BrowserFlow.problems(flow);
+        if (!problems.isEmpty()) return ToolResult.errorWithoutSideEffects("batch 未执行：\n- " + String.join("\n- ", problems));
+        JsonObject report = new BrowserFlowRunner(this, session.sites(), workspace).run(flow, null);
+        return "completed".equals(text(report, "status")) ? ok(report) : ToolResult.error(report.toString());
+    }
+
     // ==================== 站点档案（内网浏览器方案 BR15） ====================
 
     private static final String NO_SITE_STORE="没有站点档案目录：这个浏览器会话不是由插件建出来的，或者没挂档案目录";
@@ -313,6 +362,10 @@ public class BrowserActionTool implements Tool {
         return "浏览器停下来等人处理：" + (why.isEmpty() ? "（没有说明原因）" : why) + (uncertain.isEmpty() ? "" : "；结果不确定的动作：" + uncertain);
     }
     BrowserManager managerOf(){return manager;}
+    public JsonObject hostFacts() {
+        BrowserSession current = sessionOf();
+        return current == null ? new JsonObject() : current.hostFacts();
+    }
     Workspace workspaceOf(){return workspace;}
     ConfirmGate gateOf(){return confirmGate;}
 
@@ -548,7 +601,8 @@ public class BrowserActionTool implements Tool {
         String selector=text(a,"selector"),ref=text(a,"ref");
         if(selector.isEmpty()&&ref.isEmpty())return ToolResult.error("upload需要selector或ref");
         if(text(a,"path").isEmpty())return ToolResult.error("upload需要path");
-        List<String> files=new ArrayList<String>();for(String raw:text(a,"path").split("[,\\n]")){if(raw.trim().isEmpty())continue;Path p=path(raw.trim());if(!Files.isRegularFile(p))throw new IOException("上传文件不存在");files.add(p.toString());}
+        if(BrowserLogin.loginPageReason(s.currentPageUrl())!=null)return ToolResult.error("登录保护页禁止上传文件");
+        List<String> files=new ArrayList<String>();for(String raw:text(a,"path").split("[,\\n]")){if(raw.trim().isEmpty())continue;Path p=path(raw.trim()).toRealPath();if(!allowed(p))throw new IOException("上传文件的真实路径越出工作区（符号链接也不能绕过）");if(!Files.isRegularFile(p,LinkOption.NOFOLLOW_LINKS))throw new IOException("上传文件不存在或不是普通文件");files.add(p.toString());}
         if(files.isEmpty())return ToolResult.error("没有可上传文件");
         String receipt=text(a,"receiptSelector"),frame=text(a,"frameSelector");
         if(!receipt.isEmpty()&&BrowserReliability.matches(s.receiptProbe(a,receipt,false),text(a,"receiptText")))return ToolResult.error("上传回执在选择文件前已存在，不能将旧回执当本次上传成功；未执行");

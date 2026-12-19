@@ -4,9 +4,10 @@ import com.google.gson.JsonObject;
 
 import java.io.IOException;
 import java.util.Base64;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
- * 右侧「浏览器」面板的实时画面来源（内网浏览器方案 BR13 / P2-1）：一条独立的只读调试连接，附着到指定的页签上收画面帧。
+ * 右侧「浏览器」面板的实时画面与用户输入通道：一条独立调试连接附着到指定页签，模型会话不经过它。
  *
  * <p>不碰 {@link BrowserSession} 的连接和锁：只读 Chrome 的调试端口，唯一的写操作是帧回执（{@code Page.screencastFrameAck}）。
  * 帧不进 {@link CdpClient} 的事件环形缓冲（{@link CdpClient.FrameListener}）。2 秒没有新帧时先问清楚窗口 / 页面现在是什么状态，
@@ -106,6 +107,7 @@ public final class BrowserMirror implements AutoCloseable {
     private final int maxFps;
     /** 上一帧交给监听者的时间 */
     private volatile long lastDeliveredAt;
+    private volatile double lastFrameTimestamp;
     private final Object startStop = new Object();
     private Thread worker;
     private volatile boolean running;
@@ -113,6 +115,13 @@ public final class BrowserMirror implements AutoCloseable {
     private volatile boolean poked;
     private volatile CdpClient client;
     private volatile boolean screencast;
+    private volatile String inputTarget = "";
+    private final ConcurrentLinkedQueue<PendingInput> inputs = new ConcurrentLinkedQueue<PendingInput>();
+    private static final class PendingInput {
+        final String target;
+        final JsonObject event;
+        PendingInput(String target, JsonObject event) { this.target = target; this.event = event; }
+    }
     /** 最近一帧推流帧到的时间（连接刚建好时也记一次，兜底截图从这之后 2 秒才开始） */
     private volatile long lastFrameAt;
     /** 用户在面板上点了「显示窗口」：下一圈去做（只在镜像线程上做——它用的是镜像自己的连接） */
@@ -152,12 +161,33 @@ public final class BrowserMirror implements AutoCloseable {
             current = client;
         }
         if (current != null) current.disconnect();
+        inputTarget = ""; inputs.clear();
         Thread thread = worker;
         if (thread != null && thread != Thread.currentThread()) thread.interrupt();
     }
 
     /** 面板切了页签 / 换了会话：让它尽快重查目标 */
     public void poke() { poked = true; }
+
+    /** 用户在当前画面上的一次输入；只进入当前页签的串行队列，绝不启动 Chrome。 */
+    public boolean input(JsonObject event) {
+        String target = inputTarget;
+        if (!running || target.isEmpty() || event == null || BrowserInput.calls(event).isEmpty() || inputs.size() >= 256) return false;
+        inputs.add(new PendingInput(target, event.deepCopy()));
+        poked = true;
+        return true;
+    }
+
+    int pendingInputs() { return inputs.size(); }
+    public void discardPendingInputs() {
+        java.util.List<PendingInput> releases = new java.util.ArrayList<PendingInput>();
+        PendingInput next;
+        while ((next = inputs.poll()) != null) {
+            String action = next.event.has("action") ? next.event.get("action").getAsString() : "";
+            if ("mouseReleased".equals(action) || "keyUp".equals(action)) releases.add(next);
+        }
+        inputs.addAll(releases);
+    }
 
     /**
      * 用户点了面板上的「显示窗口」：浏览器窗口最小化了就把它还原，被挡住就把它提到前面。<b>会激活浏览器窗口（抢走前台）</b>，
@@ -228,23 +258,27 @@ public final class BrowserMirror implements AutoCloseable {
                             endpoint = found;
                             targetId = target;
                             sessionId = sid;
+                            inputTarget = target;
+                            inputs.clear();
                             screencast = stream;
                             lastFrameAt = now;
+                            lastFrameTimestamp = 0;
                             state = new State();
                             listener.target(target);
                             report(stream ? "已连接" : "已连接（实时画面已关：只看状态）", true);
                         } catch (IOException | RuntimeException problem) {
                             fresh.disconnect();
                             if (client == fresh) client = null;
-                            mine = null; endpoint = null; targetId = ""; sessionId = null; state = null;
+                            mine = null; endpoint = null; targetId = ""; sessionId = null; state = null; inputTarget = ""; inputs.clear();
                             report("连接失败：" + problem.getMessage(), false);
                         }
                     }
                 }
                 if (mine != null && sessionId != null && state != null) {
+                    drainInputs(mine, sessionId, targetId);
                     if (!mine.isConnected()) {           // Chrome 关了 / 调试连接断了：下一圈重查端点
                         drop("连接已断开", false);
-                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; client = null; state = null;
+                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; client = null; state = null; inputTarget = ""; inputs.clear();
                     } else if (showRequested) {
                         showRequested = false;
                         showWindow(mine, sessionId, targetId, state);
@@ -273,9 +307,23 @@ public final class BrowserMirror implements AutoCloseable {
         if (running) start();
     }
 
+    private void drainInputs(CdpClient link, String sessionId, String targetId) {
+        PendingInput next;
+        int count = 0;
+        while (running && count++ < 64 && (next = inputs.poll()) != null) {
+            if (!next.target.equals(targetId)) continue;
+            try {
+                for (BrowserInput.Call call : BrowserInput.calls(next.event)) link.command(sessionId, call.method, call.params);
+            } catch (IOException | RuntimeException problem) {
+                report("输入没有做成：" + problem.getMessage(), false);
+            }
+        }
+    }
+
     private void drop(String text, boolean connected) {
         CdpClient old = client;
         client = null;
+        inputTarget = ""; inputs.clear();
         if (old != null) old.disconnect();
         setStall(Stall.NONE);
         report(text, connected);
@@ -427,6 +475,10 @@ public final class BrowserMirror implements AutoCloseable {
         try { jpeg = Base64.getDecoder().decode(data); }
         catch (IllegalArgumentException broken) { return; }
         JsonObject meta = params.has("metadata") && params.get("metadata").isJsonObject() ? params.getAsJsonObject("metadata") : null;
+        if (!JpegInfo.aspectMatches(jpeg, number(meta, "deviceWidth"), number(meta, "deviceHeight"))) return;
+        double timestamp = decimal(meta, "timestamp");
+        if (pushed && timestamp > 0 && timestamp <= lastFrameTimestamp) return;
+        if (timestamp > 0) lastFrameTimestamp = timestamp;
         // 元数据（ScreencastFrameMetadata）：offsetX / offsetY 是这一帧在页面上的位置，deviceWidth / deviceHeight 是视口大小；兜底截图没有这些
         lastDeliveredAt = System.currentTimeMillis();
         listener.frame(jpeg, number(meta, "offsetX"), number(meta, "offsetY"), number(meta, "deviceWidth"), number(meta, "deviceHeight"));
@@ -438,5 +490,10 @@ public final class BrowserMirror implements AutoCloseable {
 
     private static int number(JsonObject o, String key) {
         return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsInt() : 0;
+    }
+
+    private static double decimal(JsonObject o, String key) {
+        try { return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsDouble() : 0; }
+        catch (RuntimeException invalid) { return 0; }
     }
 }

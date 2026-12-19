@@ -28,9 +28,16 @@ import static org.junit.Assert.*;
  * 这里不冒充 Chrome：真实 Chrome 上的那一份在 BrowserMirrorRealTest。
  */
 public class BrowserMirrorTest {
-    /** 一帧假 JPEG：magic 够了，镜像不解码 */
-    private static final byte[] JPEG = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 1, 2, 3};
+    private static final byte[] JPEG = jpeg();
     private static final String JPEG_B64 = Base64.getEncoder().encodeToString(JPEG);
+    private static byte[] jpeg() {
+        try {
+            java.awt.image.BufferedImage image = new java.awt.image.BufferedImage(800, 600, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(image, "jpeg", out);
+            return out.toByteArray();
+        } catch (java.io.IOException impossible) { throw new AssertionError(impossible); }
+    }
 
     /** 假的浏览器级调试端点：附着回一个 sessionId，startScreencast 之后推几帧，截图回一帧 */
     private static final class FakeChrome extends WebSocketListener {
@@ -41,6 +48,7 @@ public class BrowserMirrorTest {
         volatile WebSocket socket;
         /** startScreencast 之后推几帧（0 = 一帧都不推，模拟窗口被遮挡） */
         volatile int framesToPush = 3;
+        volatile double frameTimestamp;
         /** 好帧之后再推几帧解不开的（base64 是坏的） */
         volatile int badFrames = 0;
         /** {@code Browser.getWindowForTarget} 报的窗口状态 */
@@ -111,7 +119,7 @@ public class BrowserMirrorTest {
         }
 
         /** 第 i 帧：好的带一帧假 JPEG 和位置信息，坏的 base64 是乱码 */
-        private static void push(WebSocket ws, String sessionId, int i, boolean good) {
+        private void push(WebSocket ws, String sessionId, int i, boolean good) {
             JsonObject frame = new JsonObject();
             frame.addProperty("method", "Page.screencastFrame");
             frame.addProperty("sessionId", sessionId);
@@ -120,6 +128,7 @@ public class BrowserMirrorTest {
             p.addProperty("data", good ? JPEG_B64 : "***不是base64***");
             JsonObject meta = new JsonObject();
             meta.addProperty("offsetX", i); meta.addProperty("offsetY", 10); meta.addProperty("deviceWidth", 800); meta.addProperty("deviceHeight", 600);
+            if (frameTimestamp > 0) meta.addProperty("timestamp", frameTimestamp);
             p.add("metadata", meta);
             frame.add("params", p);
             ws.send(frame.toString());
@@ -279,6 +288,13 @@ public class BrowserMirrorTest {
     }
 
     /** 一帧都不来（窗口最小化 / 被遮挡）：2 秒后退成每 1.5 秒一张截图，画面还在走 */
+    @Test public void framesAtTheSameOrOlderTimestampAreDroppedButAcknowledged() throws Exception {
+        fake.frameTimestamp = 100;
+        mirror.start();
+        eventually("重复时间戳的三帧都回执", 10000, () -> fake.acks.get() >= 3);
+        assertEquals("只有第一帧能进入面板", 1, recorder.frames.get());
+    }
+
     @Test public void whenNoFrameArrivesItFallsBackToPeriodicScreenshots() throws Exception {
         fake.framesToPush = 0;
         mirror.start();

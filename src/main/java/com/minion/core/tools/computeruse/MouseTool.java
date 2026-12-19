@@ -47,12 +47,17 @@ public final class MouseTool implements Tool {
         boolean clickLike = "click".equals(action) || "doubleclick".equals(action)
                 || "rightclick".equals(action) || "drag".equals(action);
         ComputerUseSession.Observation observation = null;
+        boolean dispatched = false;
         try {
             String observationId = str(args, "observationId");
             if (clickLike || !observationId.isEmpty()) {
                 observation = session.observation(observationId);
                 String invalid = session.validate(observation);
                 if (invalid != null) return ToolResult.error(invalid);
+            }
+            if (clickLike || observation != null) {
+                String invalid = validateCoordinates(args, action, observation);
+                if (invalid != null) return ToolResult.errorWithoutSideEffects(invalid);
             }
             Robot robot = new Robot();
             double scale = observation == null ? scale(args) : observation.scale;
@@ -70,6 +75,7 @@ public final class MouseTool implements Tool {
                 int buttons = "rightclick".equals(action) ? java.awt.event.InputEvent.BUTTON3_DOWN_MASK
                         : java.awt.event.InputEvent.BUTTON1_DOWN_MASK;
                 int times = "doubleclick".equals(action) ? 2 : 1;
+                dispatched = true;
                 for (int i = 0; i < times; i++) {
                     robot.mousePress(buttons);
                     robot.mouseRelease(buttons);
@@ -77,13 +83,15 @@ public final class MouseTool implements Tool {
                 }
                 session.consume(observation);
                 return ToolResult.success((times > 1 ? "已双击" : "rightclick".equals(action) ? "已右键" : "已点击")
-                        + " " + p[0] + "," + p[1] + "（屏幕坐标）。本次观察已用完，请重新 Screen 截图验证。");
+                        + " " + p[0] + "," + p[1] + "（屏幕坐标）。批次外观察已用完；同批次同前台 10 秒内可复用，批次结束请重新 Screen 截图验证。"
+                        + " inputTargetId=" + session.inputTarget().id + "；同一前台窗口的 Keyboard 输入使用此 ID。");
             }
             if ("drag".equals(action)) {
                 int[] from = toScreen(args, "x1", "y1", scale, bounds);
                 int[] to = toScreen(args, "x2", "y2", scale, bounds);
                 robot.mouseMove(from[0], from[1]);
                 robot.delay(config.clickDelayMsSafe());
+                dispatched = true;
                 robot.mousePress(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
                 int steps = 12;
                 for (int i = 1; i <= steps; i++) {
@@ -93,7 +101,7 @@ public final class MouseTool implements Tool {
                 robot.mouseRelease(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
                 session.consume(observation);
                 return ToolResult.success("已从 " + from[0] + "," + from[1] + " 拖到 " + to[0] + "," + to[1]
-                        + "。本次观察已用完，请重新 Screen 截图验证。");
+                        + "。批次外观察已用完；同批次同前台 10 秒内可复用。 inputTargetId=" + session.inputTarget().id);
             }
             if ("scroll".equals(action)) {
                 int[] p = toScreen(args, "x", "y", scale, bounds);
@@ -101,6 +109,7 @@ public final class MouseTool implements Tool {
                 robot.mouseMove(p[0], p[1]);
                 String dir = str(args, "direction");
                 int wheel = "up".equals(dir) ? -1 : 1;
+                dispatched = true;
                 robot.mouseWheel(wheel * amount);
                 session.consume(observation);
                 return ToolResult.success("已在 " + p[0] + "," + p[1] + " 滚动 " + amount + " 格（" + ("up".equals(dir) ? "向上" : "向下") + "）");
@@ -108,8 +117,31 @@ public final class MouseTool implements Tool {
             return ToolResult.error("action 必须是 click/doubleclick/rightclick/move/drag/scroll");
         } catch (Exception e) {
             if (clickLike || observation != null) session.consume(observation);
-            return ToolResult.error("鼠标操作失败: " + e.getMessage());
+            if (dispatched) session.markUncertain(action);
+            return ToolResult.error("鼠标操作失败: " + e.getMessage()
+                    + (dispatched ? "；" + session.automationProblem() : ""));
         }
+    }
+
+    private static String validateCoordinates(JsonObject args, String action, ComputerUseSession.Observation observation) {
+        String[] keys = "drag".equals(action) ? new String[]{"x1", "y1", "x2", "y2"} : new String[]{"x", "y"};
+        for (String key : keys) {
+            if (args == null || !args.has(key) || !args.get(key).isJsonPrimitive()
+                    || !args.get(key).getAsJsonPrimitive().isNumber())
+                return action + " 缺少合法的整数坐标 " + key + "；未执行，不会按 0 或屏幕边缘猜测";
+            double value;
+            try { value = args.get(key).getAsDouble(); }
+            catch (RuntimeException invalid) { return action + " 的坐标 " + key + " 不是数值；未执行"; }
+            if (!Double.isFinite(value) || value != Math.rint(value) || value < 0 || value > Integer.MAX_VALUE)
+                return action + " 的坐标 " + key + " 必须是非负整数；未执行";
+            if (observation != null) {
+                int limit = (key.startsWith("x") ? observation.imageWidth : observation.imageHeight);
+                if (value >= limit)
+                    return action + " 的坐标 " + key + "=" + (int) value + " 超出观察范围（上限 " + (limit - 1)
+                            + "）；未执行，不会钳制到边缘点击";
+            }
+        }
+        return null;
     }
 
     static double scale(JsonObject args) {

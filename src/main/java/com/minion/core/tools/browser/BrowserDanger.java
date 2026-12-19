@@ -21,7 +21,11 @@ final class BrowserDanger {
         final String text, pattern;
         /** true = 命中的是 css= 选择器；false = 命中的是可见文字里的字样 */
         final boolean selector;
-        Hit(String text, String pattern, boolean selector) { this.text = text; this.pattern = pattern; this.selector = selector; }
+        final boolean submission;
+        Hit(String text, String pattern, boolean selector) { this(text, pattern, selector, false); }
+        Hit(String text, String pattern, boolean selector, boolean submission) {
+            this.text = text; this.pattern = pattern; this.selector = selector; this.submission = submission;
+        }
     }
 
     /** 探测结果里有没有命中；没命中 = null。清单里的选择器不合法抛 IOException（明确未执行，不猜） */
@@ -35,8 +39,12 @@ final class BrowserDanger {
             return null;   // 没选到元素：后面的动作自己会报它的问题
         }
         String word = BrowserReliability.text(probe, "hitText"), selector = BrowserReliability.text(probe, "hitSelector");
-        if (word.isEmpty() && selector.isEmpty()) return null;
-        return new Hit(BrowserReliability.text(probe, "text"), word.isEmpty() ? selector : word, word.isEmpty());
+        boolean submission = probe.has("submission") && probe.get("submission").getAsBoolean();
+        if (word.isEmpty() && selector.isEmpty() && !submission) return null;
+        String text = BrowserReliability.text(probe, "text");
+        if (submission && word.isEmpty() && selector.isEmpty())
+            return new Hit(text.isEmpty() ? "提交表单" : text, "原生表单提交", false, true);
+        return new Hit(text, word.isEmpty() ? selector : word, word.isEmpty(), submission);
     }
 
     /**
@@ -85,6 +93,7 @@ final class BrowserDanger {
 
     /** 这一次命中的字样是哪一份清单上的：字样（不是选择器）在当前站点的 denyClickText 里就算站点档案的，其余算 browser.dangerousPatterns 的 */
     static String sourceOf(Hit hit, BrowserSite site) {
+        if (hit != null && hit.submission && "原生表单提交".equals(hit.pattern)) return "原生表单提交";
         if (hit != null && !hit.selector && site != null)
             for (String word : site.denyClickText) if (word != null && word.equalsIgnoreCase(hit.pattern))
                 return "站点档案「" + site.title() + "」的 denyClickText";

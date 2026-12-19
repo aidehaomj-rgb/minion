@@ -1,0 +1,14 @@
+{
+  "name": "release_audit",
+  "description": "只读执行发布前巡检：检查超过 20MiB 的文件、可能的私钥/凭据、常见缓存与构建产物。只报告路径和规则类别，不输出疑似秘密正文；结果需人工复核，不替代安全审计。",
+  "readOnly": true,
+  "highRisk": false,
+  "timeoutSeconds": 60,
+  "runtime": "bash",
+  "entry": "scripts/release_audit.sh",
+  "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "mvn_compile",
+  "description": "在当前工作区的 pom.xml 上执行 mvn -o -q compile。只允许固定 compile 目标，不接受任意 Maven 参数；会写 target 并执行项目构建插件，调用前必须确认。",
+  "readOnly": false,
+  "highRisk": true,
+  "timeoutSeconds": 600,
+  "runtime": "bash",
+  "entry": "scripts/mvn_compile.sh",
+  "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

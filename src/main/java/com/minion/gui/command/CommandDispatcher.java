@@ -32,6 +32,7 @@ public class CommandDispatcher {
 
     /** §12.3 /ide 本地 IDE 桥接命令处理（status/start/stop/selection/diagnostics/open） */
     private java.util.function.BiFunction<SessionHandle, String[], String> ideHandler = (h, parts) -> null;
+    private java.util.function.BiFunction<SessionHandle, String[], String> computerHandler = (h, parts) -> null;
 
     /** §10.7 会话 → 后台任务注册表（ProcessTool 唯一真源；null=无后台段） */
     private java.util.function.Function<SessionHandle, com.minion.core.agent.RuntimeJobRegistry>
@@ -128,6 +129,11 @@ public class CommandDispatcher {
 
     public CommandDispatcher ide(java.util.function.BiFunction<SessionHandle, String[], String> handler) {
         this.ideHandler = handler;
+        return this;
+    }
+
+    public CommandDispatcher computer(java.util.function.BiFunction<SessionHandle, String[], String> handler) {
+        this.computerHandler = handler;
         return this;
     }
 
@@ -238,6 +244,10 @@ public class CommandDispatcher {
             com.minion.gui.theme.Theme.Variant picked = com.minion.gui.theme.Theme.variant(parts[1]);
             themeSetter.accept(picked.id);
             return "主题 " + picked.label + " 已保存（重启或重开窗口后完全应用）";
+        }
+        if ("/computer".equals(cmd)) {
+            String result = computerHandler.apply(h, parts);
+            return result == null ? "计算机使用插件未启用或未接线；请先在 设置 → 插件与工具 里启用" : result;
         }
         if ("/ide".equals(cmd)) {
             // §12.3 本地 IDE 桥接（路径 A）：状态查看、启停、选区/诊断/打开文件
@@ -543,6 +553,7 @@ public class CommandDispatcher {
                 + "/skill <名> [参数]  加载技能到当前会话（可附参数，下一轮请求生效）\n"
                 + "/skill-eval <名|all>  跑技能的金样例评测（golden.json；真实模型，结果稍后显示在这里）\n"
                 + "/browser <任务>  交给 browser 子 Agent 在浏览器里完成（主对话只收结论；要浏览器插件启用）\n"
+                + "/computer [status|takeover|stop|resume|revoke]  桌面接管、停止与授权状态（resume 仍需确认卡）\n"
                 + "/sites [list|show|remove|edit]  站点档案：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（browser 子 Agent 在内网站点上怎么走）\n"
                 + "/flow [list|show|remove|edit]  可复用流程：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（在一个站点上反复做的同一串步骤，存一次、以后 flow_run）\n"
                 + "/batch <流程> <输入表>  批量作业：按行跑同一个可复用流程（status <批次id> 看进度、stop <批次id> 停、resume <批次id> <流程> <输入表> 只跑没跑过的行；开跑前确认一次）\n"

@@ -51,19 +51,27 @@ public class BrowserScreenshotTool implements Tool {
     public String name() { return "BrowserScreenshot"; }
 
     @Override
-    public String description() { return "对浏览器当前页面截图保存到工作区(相对路径以当前目录为基准)"; }
+    public String description() {
+        return "对当前页签截图，原始 PNG 保存到工作区，图片同时直接进入视觉上下文。默认视口截图返回 observationId/pageVersion，供 BrowserAction 坐标动作使用；"
+                + "带 observationId + expectedVersion + x/y/w/h 可局部放大，放大后的坐标仍由新观察自动映射。fullPage=true 仅用于阅读，不产出可执行坐标观察。";
+    }
 
     @Override
     public JsonObject schema() {
-        return SchemaGenerator.objectSchema("页面截图",
-                new String[]{"path", "fullPage"},
+        JsonObject schema = SchemaGenerator.objectSchema("页面截图与局部放大",
+                new String[]{"path", "fullPage", "observationId", "expectedVersion", "x", "y", "w", "h"},
                 new String[]{"path"});
+        JsonObject properties = schema.getAsJsonObject("properties");
+        for (String key : new String[]{"x", "y", "w", "h"}) {
+            JsonObject number = new JsonObject(); number.addProperty("type", "integer"); properties.add(key, number);
+        }
+        return schema;
     }
 
     @Override
     public ToolResult execute(JsonObject args) {
         if (!args.has("path")) return ToolResult.error("缺少 path 参数");
-        boolean fullPage = !args.has("fullPage") || args.get("fullPage").getAsBoolean();
+        boolean fullPage = args.has("fullPage") && args.get("fullPage").getAsBoolean();
         Path p = PathsGuard.resolve(workspace.cwd().toString(), args.get("path").getAsString());
         ToolResult guard = PathsGuard.errorIfOutside(workspace, skillsDir, tmpDir, p);
         if (guard != null) {
@@ -77,7 +85,8 @@ public class BrowserScreenshotTool implements Tool {
             // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
             out = BrowserTabHandle.around(handle, "screenshot", () -> session.withHandle(handle, new BrowserSession.TabCall<ToolResult>() {
                 @Override public ToolResult run() throws IOException {
-                    return ToolResult.success(session.screenshot(p.toString(), fullPage));
+                    BrowserVisual.Capture capture = session.visualScreenshot(p.toString(), fullPage, args);
+                    return ToolResult.image(capture.caption, capture.image);
                 }
             }));
         } catch (IOException e) {

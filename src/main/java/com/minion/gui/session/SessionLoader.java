@@ -226,6 +226,7 @@ final class SessionLoader {
     void bindParentResume(final SessionHandle h) {
         h.loop.setParentResumeRequester((sessionId, generation) ->
                 manager.sessionDispatcher.requestParentResume(h, sessionId, generation));
+        h.loop.setHostFactsProvider(childId -> manager.hostFacts(h.loop));
     }
 
     void loadSession(SessionManager.WorkspaceCtx ctx, final SessionHandle h) throws IOException {

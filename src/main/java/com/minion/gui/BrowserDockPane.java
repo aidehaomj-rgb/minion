@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.browser.BrowserAudit;
+import com.minion.core.tools.browser.BrowserInput;
 import com.minion.core.tools.browser.BrowserMirror;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.BrowserTabHandle;
@@ -102,7 +103,14 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private boolean programming;
     private volatile BrowserMirror mirror;
     /** 最新的一帧（只留最新一张：解码跟不上就丢旧的，不排队） */
-    private volatile byte[] pendingFrame;
+    private volatile Frame pendingFrame;
+    private double frameCssWidth, frameCssHeight;
+    private final java.util.Set<String> injectedKeys = new java.util.HashSet<String>();
+    private static final class Frame {
+        final byte[] jpeg;
+        final int cssWidth, cssHeight;
+        Frame(byte[] jpeg, int cssWidth, int cssHeight) { this.jpeg = jpeg; this.cssWidth = cssWidth; this.cssHeight = cssHeight; }
+    }
     private final AtomicBoolean decoding = new AtomicBoolean();
     /** 状态行的三个来源：镜像的连接状态（镜像线程写）、轮询到的「等待用户」（后台线程写）、按钮的结果（只在界面线程上读写） */
     private volatile String mirrorStatus = "未连接";
@@ -129,6 +137,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         placeholder.setTextAlignment(TextAlignment.CENTER);
         view.setPreserveRatio(true);
         view.setSmooth(true);
+        view.setFocusTraversable(true);
+        installInput();
         StackPane stage = new StackPane(placeholder, view);
         stage.setPadding(new Insets(8));
         view.fitWidthProperty().bind(stage.widthProperty().subtract(16));
@@ -270,7 +280,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private BrowserMirror.Listener listener() {
         return new BrowserMirror.Listener() {
             @Override public void frame(byte[] jpeg, int offsetX, int offsetY, int viewportWidth, int viewportHeight) {
-                pendingFrame = jpeg;
+                pendingFrame = new Frame(jpeg, viewportWidth, viewportHeight);
                 if (decoding.compareAndSet(false, true)) decoder.execute(BrowserDockPane.this::decode);
             }
             @Override public void status(String text, boolean connected) {
@@ -306,18 +316,124 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 后台线程：把最新的一帧解成图片交给界面线程。解不开的那一帧丢掉，不影响后面的 */
     private void decode() {
         try {
-            byte[] bytes;
-            while ((bytes = pendingFrame) != null) {
+            Frame frame;
+            while ((frame = pendingFrame) != null) {
                 pendingFrame = null;
                 try {
-                    final BufferedImage image = ImageIO.read(new ByteArrayInputStream(bytes));
-                    if (image != null) Platform.runLater(() -> { if (shown && !closed) view.setImage(javafx.embed.swing.SwingFXUtils.toFXImage(image, null)); });
+                    final Frame shownFrame = frame;
+                    final BufferedImage image = ImageIO.read(new ByteArrayInputStream(frame.jpeg));
+                    if (image != null) Platform.runLater(() -> {
+                        if (!shown || closed) return;
+                        frameCssWidth = shownFrame.cssWidth > 0 ? shownFrame.cssWidth : image.getWidth();
+                        frameCssHeight = shownFrame.cssHeight > 0 ? shownFrame.cssHeight : image.getHeight();
+                        view.setImage(javafx.embed.swing.SwingFXUtils.toFXImage(image, null));
+                    });
                 } catch (IOException | RuntimeException brokenFrame) { /* 丢掉这一帧 */ }
             }
         } finally {
             decoding.set(false);
             if (pendingFrame != null && decoding.compareAndSet(false, true)) decoder.execute(this::decode);
         }
+    }
+
+    // ==================== 画面内直接输入（用户动作，不是模型动作） ====================
+
+    private void installInput() {
+        javafx.beans.value.ChangeListener<Number> resized = (observable, old, current) -> {
+            BrowserMirror active = mirror; if (active != null) active.discardPendingInputs();
+        };
+        view.fitWidthProperty().addListener(resized); view.fitHeightProperty().addListener(resized);
+        view.addEventHandler(javafx.scene.input.MouseEvent.ANY, event -> {
+            if (!shown || closed) return;
+            JsonObject input = mouse(event);
+            if (input != null) {
+                if (event.getEventType() == javafx.scene.input.MouseEvent.MOUSE_PRESSED) view.requestFocus();
+                sendInput(input); event.consume();
+            }
+        });
+        view.addEventHandler(javafx.scene.input.ScrollEvent.SCROLL, event -> {
+            double[] point = point(event.getX(), event.getY());
+            if (point == null) return;
+            JsonObject input = base("mouseWheel", event.isAltDown(), event.isControlDown(), event.isMetaDown(), event.isShiftDown());
+            input.addProperty("x", point[0]); input.addProperty("y", point[1]);
+            input.addProperty("deltaX", -event.getDeltaX()); input.addProperty("deltaY", -event.getDeltaY());
+            sendInput(input); event.consume();
+        });
+        view.addEventHandler(javafx.scene.input.KeyEvent.KEY_PRESSED, event -> {
+            String code = event.getCode().name();
+            if ("V".equals(code) && (event.isControlDown() || event.isMetaDown()) && !event.isAltDown()) {
+                String pasted = javafx.scene.input.Clipboard.getSystemClipboard().getString();
+                if (pasted != null && !pasted.isEmpty()) {
+                    JsonObject input = new JsonObject(); input.addProperty("action", "insertText"); input.addProperty("text", pasted);
+                    sendInput(input);
+                }
+                event.consume(); return;
+            }
+            boolean shortcut = event.isControlDown() || event.isAltDown() || event.isMetaDown();
+            if (!BrowserInput.specialKey(code) && !shortcut) return;
+            injectedKeys.add(code);
+            sendInput(key("keyDown", code, event)); event.consume();
+        });
+        view.addEventHandler(javafx.scene.input.KeyEvent.KEY_RELEASED, event -> {
+            String code = event.getCode().name();
+            if (!injectedKeys.remove(code)) return;
+            sendInput(key("keyUp", code, event)); event.consume();
+        });
+        view.addEventHandler(javafx.scene.input.KeyEvent.KEY_TYPED, event -> {
+            String value = event.getCharacter();
+            if (value == null || value.isEmpty() || "\u0000".equals(value) || event.isControlDown() || event.isAltDown() || event.isMetaDown()) return;
+            if (value.length() == 1 && Character.isISOControl(value.charAt(0))) return;
+            JsonObject input = new JsonObject(); input.addProperty("action", "insertText"); input.addProperty("text", value);
+            sendInput(input); event.consume();
+        });
+        view.focusedProperty().addListener((observable, old, focused) -> {
+            if (focused) return;
+            for (String code : new java.util.ArrayList<String>(injectedKeys)) {
+                JsonObject input = new JsonObject(); input.addProperty("action", "keyUp"); input.addProperty("code", code);
+                sendInput(input);
+            }
+            injectedKeys.clear();
+        });
+    }
+
+    private JsonObject mouse(javafx.scene.input.MouseEvent event) {
+        javafx.event.EventType<?> type = event.getEventType();
+        String action = type == javafx.scene.input.MouseEvent.MOUSE_MOVED || type == javafx.scene.input.MouseEvent.MOUSE_DRAGGED ? "mouseMoved"
+                : type == javafx.scene.input.MouseEvent.MOUSE_PRESSED ? "mousePressed"
+                : type == javafx.scene.input.MouseEvent.MOUSE_RELEASED ? "mouseReleased" : "";
+        if (action.isEmpty()) return null;
+        double[] point = point(event.getX(), event.getY());
+        if (point == null) return null;
+        JsonObject input = base(action, event.isAltDown(), event.isControlDown(), event.isMetaDown(), event.isShiftDown());
+        input.addProperty("x", point[0]); input.addProperty("y", point[1]);
+        String button = event.getButton() == javafx.scene.input.MouseButton.SECONDARY ? "right"
+                : event.getButton() == javafx.scene.input.MouseButton.MIDDLE ? "middle" : "left";
+        if ("mouseMoved".equals(action) && !event.isPrimaryButtonDown() && !event.isSecondaryButtonDown() && !event.isMiddleButtonDown()) button = "none";
+        input.addProperty("button", button); input.addProperty("clickCount", Math.max(1, event.getClickCount()));
+        input.addProperty("buttons", (event.isPrimaryButtonDown() ? 1 : 0) | (event.isSecondaryButtonDown() ? 2 : 0)
+                | (event.isMiddleButtonDown() ? 4 : 0));
+        return input;
+    }
+
+    private double[] point(double x, double y) {
+        javafx.scene.image.Image image = view.getImage();
+        return image == null ? null : BrowserInput.map(view.getBoundsInLocal().getWidth(), view.getBoundsInLocal().getHeight(), image.getWidth(), image.getHeight(),
+                frameCssWidth, frameCssHeight, x, y);
+    }
+
+    private static JsonObject key(String action, String code, javafx.scene.input.KeyEvent event) {
+        JsonObject input = base(action, event.isAltDown(), event.isControlDown(), event.isMetaDown(), event.isShiftDown());
+        input.addProperty("code", code); return input;
+    }
+
+    private static JsonObject base(String action, boolean alt, boolean control, boolean meta, boolean shift) {
+        JsonObject input = new JsonObject(); input.addProperty("action", action);
+        input.addProperty("modifiers", BrowserInput.modifiers(alt, control, meta, shift)); return input;
+    }
+
+    private void sendInput(JsonObject input) {
+        BrowserMirror current = mirror;
+        if (current == null || !current.input(input)) say("画面还没有连接，这次输入未发送");
     }
 
     // ==================== 状态行 ====================

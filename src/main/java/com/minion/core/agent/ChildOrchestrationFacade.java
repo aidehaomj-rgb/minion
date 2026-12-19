@@ -81,11 +81,21 @@ final class ChildOrchestrationFacade {
             if (definition.name.equalsIgnoreCase(type)) return definition;
         // 内置的 browser 子代理（内网浏览器方案 BR12）排在最后：项目 / 插件里的同名定义优先；浏览器插件没启用时拿不到
         if (isBrowserType(type) && browserSubagentAvailable()) return AgentDefinitions.browser();
+        if (isComputerType(type) && computerSubagentAvailable()) return AgentDefinitions.computer();
         return null;
     }
 
     static boolean isBrowserType(String type) {
         return type != null && AgentDefinitions.BROWSER_TYPE.equalsIgnoreCase(type.trim());
+    }
+
+    static boolean isComputerType(String type) {
+        return type != null && AgentDefinitions.COMPUTER_TYPE.equalsIgnoreCase(type.trim());
+    }
+
+    /** Computer Use 插件启用且工具已装配时才有内置 computer 子代理。 */
+    boolean computerSubagentAvailable() {
+        return agentLoop.registry != null && agentLoop.registry.get("Screen") != null && agentLoop.registry.get("ComputerControl") != null;
     }
 
     /** 浏览器插件启用着（这个会话的工具表里拿得到 BrowserAction）才有内置的 browser 子代理；插件停用后派发会明确报错 */
@@ -519,8 +529,9 @@ final class ChildOrchestrationFacade {
                     && !java.util.Arrays.asList("general-purpose", "Explore", "Plan").contains(type)) {
                 AgentDefinitions.Definition def = findAgentDefinition(type);
                 if (def == null)
-                    return "子Agent失败: 未知 subagent_type: " + type + "（内置 general-purpose/Explore/Plan/browser 或 .minion/agents/*.md 定义）"
-                            + (isBrowserType(type) ? "；browser 子 Agent 要先启用浏览器插件（设置 → 插件与工具 → 浏览器操作）" : "");
+                    return "子Agent失败: 未知 subagent_type: " + type + "（内置 general-purpose/Explore/Plan/browser/computer 或 .minion/agents/*.md 定义）"
+                            + (isBrowserType(type) ? "；browser 子 Agent 要先启用浏览器插件（设置 → 插件与工具 → 浏览器操作）" : "")
+                            + (isComputerType(type) ? "；computer 子 Agent 要先启用计算机使用插件" : "");
                 definition = def;
                 if (!def.tools.isEmpty() && !args.has("allowedTools"))
                     args = mergeToolWhitelist(args, def);
@@ -535,10 +546,10 @@ final class ChildOrchestrationFacade {
         if(args.has("prompt")&&!args.get("prompt").isJsonNull()) desc+="\n补充要求/返回格式: "+text(args,"prompt","");
         // 内置的 browser 子代理固定按 worker 跑（内网浏览器方案 BR12）：浏览器工具不在 explore / plan 的只读白名单里，
         // 会话默认的子 Agent 模式若是只读，它一个工具都用不了；显式给它只读模式同样拒绝
-        boolean builtinBrowser = definition != null && AgentDefinitions.SOURCE_BUILTIN.equals(definition.source);
-        String mode=text(args,"mode",builtinBrowser?"worker":agentLoop.session.subAgentMode==null?"worker":agentLoop.session.subAgentMode);
+        boolean builtinToolAgent = definition != null && AgentDefinitions.SOURCE_BUILTIN.equals(definition.source);
+        String mode=text(args,"mode",builtinToolAgent?"worker":agentLoop.session.subAgentMode==null?"worker":agentLoop.session.subAgentMode);
         if(!"worker".equals(mode)&&!"explore".equals(mode)&&!"plan".equals(mode)) return "子Agent失败: mode只支持worker/explore/plan";
-        if(builtinBrowser&&!"worker".equals(mode)) return "子Agent失败: browser 子 Agent 只支持 mode=worker（浏览器工具不在 explore / plan 的只读白名单里）；去掉 mode 再派发";
+        if(builtinToolAgent&&!"worker".equals(mode)) return "子Agent失败: browser/computer 子 Agent 只支持 mode=worker（这些工具不在 explore / plan 的只读白名单里）；去掉 mode 再派发";
         final AgentLoop.ResolvedTier resolvedTier;
         try{
             String explicitModel=text(args,"model","");
@@ -772,6 +783,7 @@ final class ChildOrchestrationFacade {
         } catch(Exception e) { result="子Agent失败: "+e.getMessage(); return result; }
         finally {
             if(registered) agentLoop.activeChildren.remove(child.id,sub);
+            if(!duplicate) result = agentLoop.withHostFacts(child.id, result);
             if(!duplicate) childUi.finish(result);
             if(!duplicate) {
                 TaskState.Child latest = agentLoop.session.taskState.child(child.id);

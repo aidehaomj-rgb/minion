@@ -28,7 +28,7 @@ import java.util.List;
  * 启用开关与数据源下拉改动即落 tools.json —— 生效由 ToolRegistry 的 gate 在下一轮 schemas() 判定
  * （拉模式），本页不需要通知任何会话。
  * 缺关键配置（数据库无数据源）时「启用」置灰（canEnable），先配置后启用。
- * 浏览器行是例外（内网浏览器方案 BR11，2026-12-15）：路径空着也能点「启用」，点了先在后台自动探测本机的 Chrome，探到就填上路径并启用，
+ * 浏览器行路径空着也能点「启用」，点了先在后台自动探测本机的 Chrome；新一轮起插件出厂即启用，首次工具调用也会在后台自动探测。
  * 探不到那一行保持没启用并提示去「配置」选择（{@link #enableBrowserAfterDetection}）。
  *
  * <p>2026-12-07 W4：每行的配置入口按插件 id 显式区分（{@link #configEntry}）。以前除数据库和 ssh 外的行
@@ -242,7 +242,7 @@ public class ToolsPane {
                 row.enabled.setDisable(!canEnable && row.entry != ConfigEntry.BROWSER_CONFIG);
                 row.enabled.setTooltip(canEnable || row.cannotEnableTip == null ? null
                         : new javafx.scene.control.Tooltip(row.cannotEnableTip));
-                if (row.plugin.enabled() && !canEnable) {
+                if (row.plugin.enabled() && !canEnable && row.entry != ConfigEntry.BROWSER_CONFIG) {
                     // 已启用却把配置清空（数据源删光/路径清空）→ 自动停用；落盘通知再来一轮即稳定
                     row.plugin.setEnabled(false);
                 }

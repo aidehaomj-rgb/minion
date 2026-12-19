@@ -34,7 +34,7 @@ public final class BrowserFlow {
     static final Pattern TEMPLATE = Pattern.compile("\\$\\{([^{}]*)\\}");
     static final Set<String> TOOLS = new LinkedHashSet<String>(java.util.Arrays.asList("Browser", "BrowserAction", "BrowserScreenshot", "BrowserDebug"));
     /** 这几个留给模型在对话里做，流程里不写 */
-    private static final Set<String> NOT_IN_A_FLOW = new LinkedHashSet<String>(java.util.Arrays.asList("manual_takeover", "resume"));
+    private static final Set<String> NOT_IN_A_FLOW = new LinkedHashSet<String>(java.util.Arrays.asList("manual_takeover", "resume", "batch"));
 
     public String id = "", name = "", site = "", notes = "", updatedAt = "";
     /** 跑之前要给的参数；每个是一段文字 */

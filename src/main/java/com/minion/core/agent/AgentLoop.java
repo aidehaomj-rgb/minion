@@ -197,6 +197,22 @@ public class AgentLoop {
     public List<AgentDefinitions.Definition> agentDefinitions() { return childOrchestrationFacade.agentDefinitions(); }
     volatile ChildTaskHost childHost;
     final Map<String,String> childContinuationNotes=new java.util.concurrent.ConcurrentHashMap<String,String>();
+    private volatile java.util.function.Function<String,JsonObject> hostFactsProvider;
+    public void setHostFactsProvider(java.util.function.Function<String,JsonObject> provider) { hostFactsProvider = provider; }
+    String withHostFacts(String childId, String result) {
+        java.util.function.Function<String,JsonObject> provider = hostFactsProvider;
+        try {
+            JsonObject facts = provider == null ? new JsonObject() : provider.apply(childId);
+            if (provider == null) {
+                Tool browser = registry.get("BrowserAction"), computer = registry.get("ComputerControl");
+                if (browser instanceof com.minion.core.tools.browser.BrowserActionTool)
+                    facts.add("browser", ((com.minion.core.tools.browser.BrowserActionTool) browser).hostFacts());
+                if (computer instanceof com.minion.core.tools.computeruse.ComputerControl)
+                    facts.add("computer", ((com.minion.core.tools.computeruse.ComputerControl) computer).hostFacts());
+            }
+            return HostFacts.append(result, facts);
+        } catch (RuntimeException unavailable) { return (result == null ? "" : result) + "\n【宿主事实】采集失败，不能据此推定子任务结果"; }
+    }
     final List<ChildTaskHost> retiredChildHosts=new java.util.concurrent.CopyOnWriteArrayList<ChildTaskHost>();
     public void setRootedRuntimeFactory(RootedRuntimeFactory factory){rootedRuntimeFactory=factory;}
     public void setChildModelTierResolver(java.util.function.Function<String,String> resolver){childModelTierResolver=resolver;}
@@ -788,6 +804,10 @@ public class AgentLoop {
     public boolean dispatchesBrowserSubagents() {
         return browserSubagentAuto && registry.get("BrowserAction") != null && registry.get("Task") != null;
     }
+    public boolean dispatchesComputerSubagents() {
+        return registry.get("Screen") != null && registry.get("ComputerControl") != null && registry.get("Task") != null;
+    }
+
     /** 空闲续接的提交方：界面的 SessionDispatcher、SDK 的串行轮次队列。没绑 = 这个运行面不支持（单次 -p）。 */
     volatile ParentResumeRequester parentResumeRequester;
     private final Object parentResumeFence = new Object();
@@ -2738,6 +2758,7 @@ public class AgentLoop {
     private String stableSystemPrompt() {
         String system = promptBuilder.buildStable();
         if (dispatchesBrowserSubagents()) system += PromptTemplates.browserDispatchSection();
+        if (dispatchesComputerSubagents()) system += PromptTemplates.computerDispatchSection();
         return system;
     }
 

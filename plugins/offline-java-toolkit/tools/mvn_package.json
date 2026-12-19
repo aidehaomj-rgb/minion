@@ -1,0 +1,14 @@
+{
+  "name": "mvn_package",
+  "description": "在当前工作区的 pom.xml 上执行 mvn -o -q package，运行完整打包流程且不跳过测试。只允许固定 package 目标；会写 target 并执行项目构建插件，调用前必须确认。",
+  "readOnly": false,
+  "highRisk": true,
+  "timeoutSeconds": 600,
+  "runtime": "bash",
+  "entry": "scripts/mvn_package.sh",
+  "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

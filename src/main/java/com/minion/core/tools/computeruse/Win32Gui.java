@@ -55,7 +55,12 @@ public final class Win32Gui {
         Pointer SendMessageTimeoutW(Pointer hwnd, int msg, Pointer wParam, WString text, int flags, int timeoutMs,
                 com.sun.jna.ptr.PointerByReference result);
     }
-    interface Kernel32Lib extends StdCallLibrary { int GetCurrentThreadId(); }
+    interface Kernel32Lib extends StdCallLibrary {
+        int GetCurrentThreadId();
+        Pointer OpenProcess(int access, boolean inherit, int pid);
+        boolean CloseHandle(Pointer handle);
+        boolean QueryFullProcessImageNameW(Pointer process, int flags, char[] path, IntByReference length);
+    }
     interface Gdi32Lib extends StdCallLibrary { int GetDeviceCaps(Pointer hdc, int index); }
 
     public static class RECT extends Structure {
@@ -126,6 +131,27 @@ public final class Win32Gui {
             return Long.toHexString(Pointer.nativeValue(fg)) + ":" + pid.getValue() + ":" + foregroundTitle();
         } catch (Throwable unavailable) {
             return "";
+        }
+    }
+
+    /** 前台进程的可执行文件真实身份；查询失败返回空串，应用级名单据此失败关闭。 */
+    public static String foregroundProcessPath() {
+        if (U == null || K == null) return "";
+        Pointer process = null;
+        try {
+            WindowInfo foreground = foregroundWindow();
+            if (foreground == null) return "";
+            process = K.OpenProcess(0x1000, false, foreground.pid);
+            if (process == null) return "";
+            char[] buffer = new char[32768];
+            IntByReference length = new IntByReference(buffer.length);
+            if (!K.QueryFullProcessImageNameW(process, 0, buffer, length)) return "";
+            String path = new String(buffer, 0, length.getValue());
+            return java.nio.file.Paths.get(path).toRealPath().toString();
+        } catch (Throwable unavailable) {
+            return "";
+        } finally {
+            if (process != null) try { K.CloseHandle(process); } catch (Throwable ignored) { }
         }
     }
 

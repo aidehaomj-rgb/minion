@@ -34,7 +34,8 @@ public final class SiteLockManager {
     private static final SiteLockManager SHARED = new SiteLockManager();
 
     private static final Set<String> WRITES = Collections.unmodifiableSet(
-            new HashSet<String>(Arrays.asList("click", "type", "select", "upload", "paginate", "select_option", "check", "uncheck", "clear", "press_key")));
+            new HashSet<String>(Arrays.asList("click", "type", "select", "upload", "paginate", "select_option", "check", "uncheck", "clear", "press_key",
+                    "xy_click", "xy_doubleclick", "xy_rightclick", "xy_drag", "xy_scroll")));
 
     private final Map<String, ReentrantLock> locks = new HashMap<String, ReentrantLock>();
 

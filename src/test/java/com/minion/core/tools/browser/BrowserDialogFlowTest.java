@@ -168,7 +168,12 @@ public class BrowserDialogFlowTest {
             } else if ("Runtime.evaluate".equals(method)) {
                 String expression = params.has("expression") ? params.get("expression").getAsString() : "";
                 JsonElement value = new JsonPrimitive(true);
-                if (expression.contains("return info;")) {
+                if (expression.contains("hitText") && expression.contains("hitSelector")) {
+                    JsonObject probe = new JsonObject(); probe.addProperty("executed", true);
+                    probe.addProperty("text", "确认提交"); probe.addProperty("hitText", "");
+                    probe.addProperty("hitSelector", ""); probe.addProperty("submission", false);
+                    value = probe;
+                } else if (expression.contains("return info;")) {
                     JsonObject scene = new JsonObject();
                     scene.addProperty("pageVersion", "pv"); scene.addProperty("title", "表单"); scene.addProperty("url", "http://oa/form");
                     boolean present = !expression.contains("\"#missing\"");

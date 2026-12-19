@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canvas visual fixture</title>
+<style>html,body{margin:0;padding:0;background:#fff}canvas{display:block;margin:20px;width:200px;height:100px}#status{position:absolute;left:250px;top:30px}</style>
+<canvas id="target" width="200" height="100" aria-hidden="true"></canvas>
+<div id="status">ready</div>
+<script>
+var canvas=document.getElementById('target'),ctx=canvas.getContext('2d'),count=0;
+function draw(){ctx.fillStyle='#2367c9';ctx.fillRect(0,0,200,100);ctx.fillStyle='#fff';ctx.font='20px sans-serif';ctx.fillText('Canvas '+(count+1),40,55)}
+canvas.addEventListener('click',function(){count++;document.getElementById('status').textContent='clicked-'+count;draw();navigator.sendBeacon('/__report/visual','clicked-'+count)});
+draw();
+</script>

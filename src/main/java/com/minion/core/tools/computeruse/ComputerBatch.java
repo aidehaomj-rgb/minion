@@ -1,0 +1,161 @@
+package com.minion.core.tools.computeruse;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.minion.core.tools.SchemaGenerator;
+import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolArguments;
+import com.minion.core.tools.ToolResult;
+
+import java.util.Map;
+import java.util.function.LongPredicate;
+
+/** 桌面短批次：只编排现有工具，整批确认、逐步审计，失败/不确定/中断即停。 */
+public final class ComputerBatch implements Tool {
+    private final Map<String, Tool> tools;
+    private final ComputerUseSession session;
+    private final LongPredicate settler;
+    private final long settleTimeoutMs;
+
+    public ComputerBatch(Map<String, Tool> tools, ComputerUseSession session) {
+        this(tools, session, ActionSettler.desktop()::settle, 1500);
+    }
+    ComputerBatch(Map<String, Tool> tools, ComputerUseSession session, LongPredicate settler, long settleTimeoutMs) {
+        this.tools = tools; this.session = session; this.settler = settler; this.settleTimeoutMs = settleTimeoutMs;
+    }
+
+    @Override public String name() { return "ComputerBatch"; }
+    @Override public String description() {
+        return "桌面短批次（1–20 步）。steps 每项为 {tool:Mouse/Keyboard/Window/Screen,args:{...}}；"
+                + "整批按步骤风险确认，复用各工具观察校验和审计，逐步等待桌面静置；首个失败、静置超时、人工接管或中断即停，后续 not_executed。"
+                + "坐标用 observationId，$latestObservation/$latestInput 引用执行器当前目标；同前台且 10 秒内的批次观察可复用，切窗、超时或批次结束即失效。";
+    }
+    @Override public JsonObject schema() {
+        JsonObject out = SchemaGenerator.objectSchema(description(), new String[]{"steps"}, new String[]{"steps"});
+        JsonObject step = new JsonObject(); step.addProperty("type", "object");
+        out.getAsJsonObject("properties").getAsJsonObject("steps").add("items", step);
+        return out;
+    }
+    @Override public boolean isReadOnly(JsonObject args) {
+        JsonArray steps = steps(args);
+        if (steps == null) return false;
+        for (JsonElement element : steps) {
+            ToolCall call = call(element);
+            if (call.tool == null || !call.tool.isReadOnly(call.args)) return false;
+        }
+        return true;
+    }
+    @Override public boolean isHighRisk(JsonObject args) {
+        JsonArray steps = steps(args);
+        if (steps == null) return true;
+        for (JsonElement element : steps) {
+            ToolCall call = call(element);
+            if (call.tool == null || call.tool.isHighRisk(call.args)) return true;
+        }
+        return false;
+    }
+    @Override public String riskDetail(JsonObject args) {
+        JsonArray steps = steps(args);
+        if (steps == null) return "桌面批次参数不完整";
+        StringBuilder out = new StringBuilder("按顺序执行桌面批次：");
+        for (JsonElement element : steps) {
+            ToolCall call = call(element);
+            out.append(call.tool == null ? "未知工具" : call.tool.name()).append(' ')
+                    .append(ToolArguments.text(call.args, "action", "")).append("；");
+        }
+        return out.toString();
+    }
+
+    @Override public ToolResult execute(JsonObject args) {
+        JsonArray steps = steps(args);
+        if (steps == null || steps.size() < 1 || steps.size() > 20)
+            return ToolResult.errorWithoutSideEffects("ComputerBatch 需要 1–20 个 steps");
+        ToolCall[] calls = new ToolCall[steps.size()];
+        for (int i = 0; i < calls.length; i++) {
+            calls[i] = call(steps.get(i));
+            if (calls[i].tool == null) return ToolResult.errorWithoutSideEffects("第 " + (i + 1) + " 步无效：" + calls[i].problem);
+        }
+        JsonArray done = new JsonArray();
+        String status = "completed";
+        session.beginBatch();
+        try {
+            for (int i = 0; i < calls.length; i++) {
+                ToolCall call = calls[i];
+                String blocked = session.automationProblem();
+                if (blocked != null || Thread.currentThread().isInterrupted()) {
+                    status = blocked == null ? "cancelled" : "waiting_user";
+                    notExecuted(done, i, calls, blocked == null ? "用户中断" : blocked); break;
+                }
+                JsonObject row = new JsonObject(); row.addProperty("step", i + 1); row.addProperty("tool", call.tool.name());
+                String dynamicProblem = resolveDynamic(call.args);
+                if (dynamicProblem != null) {
+                    row.addProperty("status", "failed"); row.addProperty("ok", false); row.addProperty("output", dynamicProblem); done.add(row);
+                    status = "failed"; notExecuted(done, i + 1, calls, "动态观察不可用"); break;
+                }
+                try {
+                    ToolResult result = call.tool.execute(call.args);
+                    row.addProperty("status", result.ok ? "executed" : "failed");
+                    row.addProperty("ok", result.ok); row.addProperty("output", brief(result.output));
+                    done.add(row);
+                    if (!result.ok) { status = "failed"; notExecuted(done, i + 1, calls, "前一步失败"); break; }
+                    if (!call.tool.isReadOnly(call.args) && !settler.test(settleTimeoutMs)) {
+                        session.markUncertain(call.tool.name() + ":" + ToolArguments.text(call.args, "action", ""));
+                        row.addProperty("status", "uncertain"); row.addProperty("settled", false);
+                        status = "uncertain"; notExecuted(done, i + 1, calls, "上一步静置未确认"); break;
+                    }
+                    row.addProperty("settled", true);
+                } catch (Exception problem) {
+                    row.addProperty("status", "failed"); row.addProperty("ok", false);
+                    row.addProperty("output", brief(problem.getMessage() == null ? problem.toString() : problem.getMessage())); done.add(row);
+                    status = "failed"; notExecuted(done, i + 1, calls, "前一步异常"); break;
+                }
+            }
+        } finally { session.endBatch(); }
+        JsonObject report = new JsonObject(); report.addProperty("status", status); report.add("steps", done);
+        return "completed".equals(status) ? ToolResult.success(report.toString()) : ToolResult.error(report.toString());
+    }
+
+    private ToolCall call(JsonElement element) {
+        if (element == null || !element.isJsonObject()) return ToolCall.invalid("每一步必须是对象");
+        JsonObject step = element.getAsJsonObject();
+        String name = ToolArguments.text(step, "tool", "");
+        if (!step.has("args") || !step.get("args").isJsonObject()) return ToolCall.invalid("缺少 args 对象");
+        Tool tool = tools.get(name);
+        if (tool == null || !("Mouse".equals(name) || "Keyboard".equals(name) || "Window".equals(name) || "Screen".equals(name)))
+            return ToolCall.invalid("只允许已装配的 Mouse/Keyboard/Window/Screen");
+        return new ToolCall(tool, step.getAsJsonObject("args").deepCopy());
+    }
+
+    private String resolveDynamic(JsonObject args) {
+        if (args.has("observationId") && "$latestObservation".equals(ToolArguments.text(args, "observationId", ""))) {
+            String id = session.latestObservationId();
+            if (id.isEmpty()) return "缺少执行器刚生成的观察；本步未执行";
+            args.addProperty("observationId", id);
+        }
+        if (args.has("inputTargetId") && "$latestInput".equals(ToolArguments.text(args, "inputTargetId", ""))) {
+            String id = session.currentInputTargetId();
+            if (id.isEmpty()) return "缺少执行器刚生成的输入目标；本步未执行";
+            args.addProperty("inputTargetId", id);
+        }
+        return null;
+    }
+
+    private static JsonArray steps(JsonObject args) {
+        return args != null && args.has("steps") && args.get("steps").isJsonArray() ? args.getAsJsonArray("steps") : null;
+    }
+    private static void notExecuted(JsonArray done, int from, ToolCall[] calls, String reason) {
+        for (int i = from; i < calls.length; i++) {
+            JsonObject row = new JsonObject(); row.addProperty("step", i + 1); row.addProperty("tool", calls[i].tool.name());
+            row.addProperty("status", "not_executed"); row.addProperty("reason", reason == null ? "" : brief(reason)); done.add(row);
+        }
+    }
+    private static String brief(String text) { return text == null ? "" : text.length() <= 4000 ? text : text.substring(0, 4000) + "…"; }
+
+    private static final class ToolCall {
+        final Tool tool; final JsonObject args; final String problem;
+        ToolCall(Tool tool, JsonObject args) { this.tool = tool; this.args = args; this.problem = ""; }
+        private ToolCall(String problem) { this.tool = null; this.args = new JsonObject(); this.problem = problem; }
+        static ToolCall invalid(String problem) { return new ToolCall(problem); }
+    }
+}

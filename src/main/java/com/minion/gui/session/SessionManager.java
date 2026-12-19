@@ -1,6 +1,7 @@
 package com.minion.gui.session;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import com.minion.core.agent.AgentLoop;
 import com.minion.core.agent.AgentRuntime;
 import com.minion.core.agent.TaskState;
@@ -39,6 +40,7 @@ import com.minion.core.tools.ReadTool;
 import com.minion.core.tools.MultiEditTool;
 import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.WebFetchTool;
 import com.minion.core.tools.Workspace;
@@ -292,6 +294,7 @@ public class SessionManager {
                 .doctor(this::doctorText)
                 .plugin(this::pluginCommand)
                 .ide(this::ideCommand)
+                .computer(this::computerCommand)
                 .taskRegistry(h -> backgroundRegistryOf(h.id))
                 .styleCatalog(h -> outputStyleCatalog())
                 .styleSetter((h, name) -> config.set("output.style", name))
@@ -479,6 +482,15 @@ public class SessionManager {
     CommandDispatcher dispatcher() { return dispatcher; }
 
     String skillEvalCommand(final SessionHandle h, final String target) { return pluginCenter.skillEvalCommand(h, target); }
+
+    com.google.gson.JsonObject hostFacts(AgentLoop loop) {
+        com.google.gson.JsonObject out = new com.google.gson.JsonObject();
+        if (plugins != null && plugins.browserPlugin().enabled()) out.add("browser", plugins.browserManager().hostFacts());
+        Tool control = loop == null ? null : loop.registry().get("ComputerControl");
+        if (control instanceof com.minion.core.tools.computeruse.ComputerControl)
+            out.add("computer", ((com.minion.core.tools.computeruse.ComputerControl) control).hostFacts());
+        return out;
+    }
 
     /** 可插拔工具管理器（设置窗「插件与工具」页共用；Main 装配后非 null） */
     public ToolPluginManager plugins() { return plugins; }
@@ -1136,6 +1148,12 @@ public class SessionManager {
 
     public void stop(SessionHandle h) { sessionDispatcher.stop(h); }
 
+    /** 物理 Esc：停掉所有项目的活动执行代际；旧通知和旧授权不能借续接复活。 */
+    public void emergencyStopAll() {
+        for (WorkspaceCtx ctx : ctxByName.values()) for (SessionHandle h : ctx.sessions)
+            if (h.isLoaded() && h.loop != null) { h.loop.interrupt(); h.closeRetired(); }
+    }
+
     public void restartInPlanMode(SessionHandle h, com.minion.core.agent.IntentGuardNotice notice) { sessionDispatcher.restartInPlanMode(h, notice); }
 
     public void persistQueue(SessionHandle h) { sessionLoader.persistQueue(h); }
@@ -1201,6 +1219,30 @@ public class SessionManager {
     }
 
     public String ideCommand(SessionHandle h, String[] parts) { return sessionDispatcher.ideCommand(h, parts); }
+
+    public String computerCommand(SessionHandle h, String[] parts) {
+        if (h == null || h.loop == null) return "无活动会话";
+        Tool found = h.loop.registry().get("ComputerControl");
+        if (!(found instanceof com.minion.core.tools.computeruse.ComputerControl)) return null;
+        com.minion.core.tools.computeruse.ComputerControl control = (com.minion.core.tools.computeruse.ComputerControl) found;
+        String action = parts.length < 2 ? "status" : parts[1].toLowerCase(java.util.Locale.ROOT);
+        JsonObject args = new JsonObject();
+        if ("status".equals(action)) args.addProperty("action", "status");
+        else if ("takeover".equals(action)) args.addProperty("action", "manual_takeover");
+        else if ("revoke".equals(action)) args.addProperty("action", "revoke");
+        else if ("stop".equals(action)) {
+            args.addProperty("action", "manual_takeover");
+            ToolResult paused = control.execute(args); stop(h);
+            return "已停止当前执行代际并暂停桌面写动作。\n" + paused.output;
+        } else if ("resume".equals(action)) {
+            if (parts.length < 4) return "用法：/computer resume <resumeToken> <inputTargetId> [applied|not_applied]；仍需确认卡";
+            args.addProperty("action", "resume"); args.addProperty("userConfirmed", true);
+            args.addProperty("resumeToken", parts[2]); args.addProperty("inputTargetId", parts[3]);
+            if (parts.length >= 5) args.addProperty("resolution", parts[4]);
+        } else return "用法：/computer [status | takeover | stop | resume <token> <inputTargetId> [resolution] | revoke]";
+        ToolResult result = control.execute(args);
+        return result.output;
+    }
 
     static String ideBridgeKey(Path wsPath) { return SessionDispatcher.ideBridgeKey(wsPath); }
 

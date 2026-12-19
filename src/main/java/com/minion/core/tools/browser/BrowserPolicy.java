@@ -242,7 +242,9 @@ public final class BrowserPolicy {
             + "var al=target.getAttribute('aria-label');if(al&&al.trim())words.push(al.trim());var ti=target.getAttribute('title');if(ti&&ti.trim())words.push(ti.trim());}"
             + "var hitText='';for(var a=0;a<texts.length&&!hitText;a++){for(var b=0;b<words.length;b++){if(words[b].toLowerCase().indexOf(texts[a])>=0){hitText=texts[a];break;}}}"
             + "var hitSelector='';for(var k=0;k<sels.length;k++){var m=false;try{m=!!(el.matches&&el.matches(sels[k])||control&&control.matches(sels[k]));}catch(x){return {executed:false,error:'selector:'+sels[k]};}if(m){hitSelector=sels[k];break;}}"
-            + "return {executed:true,text:words.join(' | ').slice(0,200),hitText:hitText,hitSelector:hitSelector,tag:target.tagName};}";
+            + "var submission=false,tn=target.tagName,ty=String(target.type||'').toLowerCase();"
+            + "if(target.form&&((tn==='INPUT'&&(ty==='submit'||ty==='image'))||(tn==='BUTTON'&&(ty==='submit'||!target.hasAttribute('type')))))submission=true;"
+            + "return {executed:true,text:words.join(' | ').slice(0,200),hitText:hitText,hitSelector:hitSelector,submission:submission,tag:target.tagName};}";
 
     /** 选择器路径用的：拼在 {@link BrowserReliability#script} 的 body 位置（e 是选中的那个元素，可能为 null）。按值返回 {@link #DANGER_ON_NODE} 的结果 */
     String dangerBody() {

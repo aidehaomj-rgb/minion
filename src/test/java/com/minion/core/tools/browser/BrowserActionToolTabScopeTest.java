@@ -89,7 +89,12 @@ public class BrowserActionToolTabScopeTest {
             } else if ("Runtime.evaluate".equals(method)) {
                 String expression = params.has("expression") ? params.get("expression").getAsString() : "";
                 JsonObject result = new JsonObject();
-                if (expression.contains("return info;")) {
+                if (expression.contains("hitText") && expression.contains("hitSelector")) {
+                    JsonObject probe = new JsonObject(); probe.addProperty("executed", true);
+                    probe.addProperty("text", "选择文件"); probe.addProperty("hitText", "");
+                    probe.addProperty("hitSelector", ""); probe.addProperty("submission", false);
+                    result.add("value", probe);
+                } else if (expression.contains("return info;")) {
                     // 探测脚本里也有 location.href（version() 用它拼版本），所以先认探针
                     JsonObject scene = new JsonObject();
                     scene.addProperty("pageVersion", "pv"); scene.addProperty("title", "t"); scene.addProperty("url", "http://oa/" + name(sessionId));

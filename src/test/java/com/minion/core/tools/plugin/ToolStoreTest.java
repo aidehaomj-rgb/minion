@@ -19,14 +19,14 @@ public class ToolStoreTest {
     }
 
     @Test
-    public void loadMissingFileCreatesAllDisabledDefaults() throws Exception {
+    public void loadMissingFileCreatesBrowserEnabledDefaults() throws Exception {
         Path d = dir();
         ToolStore s = ToolStore.load(d);
         Path f = d.resolve("tools.json");
         assertTrue("缺省文件应已生成", Files.exists(f));
 
         BrowserConfig b = s.browserConfig();
-        assertFalse(b.enabled);
+        assertTrue("浏览器控制出厂启用", b.enabled);
         assertEquals("", b.path);
         assertEquals(9222, b.port);
         assertEquals("./.minion/browser-profile", b.userDataDir);
@@ -41,9 +41,9 @@ public class ToolStoreTest {
             assertTrue(db.dataSources.isEmpty());
             assertNull(db.currentDataSource());
         }
-        // 生成文件里四项 enabled 都是 false
+        // 生成文件里只有浏览器默认启用，数据库/SSH/Computer Use 仍全部关闭
         String json = new String(Files.readAllBytes(f), StandardCharsets.UTF_8);
-        assertFalse(json.contains("\"enabled\":true"));
+        assertEquals(1, json.split("\\\"enabled\\\"\\s*:\\s*true", -1).length - 1);
     }
 
     @Test
@@ -187,7 +187,7 @@ public class ToolStoreTest {
 
         ToolStore s = ToolStore.load(d);
         assertTrue("损坏文件应备份为 .bak", Files.exists(d.resolve("tools.json.bak")));
-        assertFalse(s.browserConfig().enabled);
+        assertTrue("损坏文件重建后同样使用新的浏览器默认", s.browserConfig().enabled);
         assertEquals(9222, s.browserConfig().port);
         assertTrue(s.dbConfig("mysql").dataSources.isEmpty());
     }

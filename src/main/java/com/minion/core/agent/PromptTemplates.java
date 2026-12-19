@@ -50,6 +50,13 @@ public final class PromptTemplates {
                 + "只看一页或取一个值，可以直接用浏览器工具。用户明确要求交给 browser 子 Agent 时照做，不要自己直接调浏览器工具。\n";
     }
 
+    public static String computerDispatchSection() {
+        return "\n\n=== 原生桌面任务 ===\n"
+                + "需要在无调试端口的 Windows 原生软件里做多步操作时，默认用 task 派 computer 子 Agent（subagent_type=\"computer\"）："
+                + "它只带 Screen/Window/Mouse/Keyboard/Clipboard/ComputerControl/ComputerBatch/LaunchApp，屏幕内容留在自己的上下文，主对话只收结论和回读证据。"
+                + "description 写清目标软件/窗口、业务目标、允许动作和完成证据。网页优先 browser/CDP，不用桌面坐标绕开浏览器门禁。\n";
+    }
+
     /** 压缩交接摘要（manual/auto/partial compact 共用；只要求结构化事实） */
     public static String compactionHandoff(String summaryScope, String customCompactInstruction) {
         return "请根据 " + nullSafe(summaryScope) + " 的真实会话记录生成 Minion 工作交接摘要。"

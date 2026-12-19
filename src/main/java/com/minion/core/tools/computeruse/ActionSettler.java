@@ -1,0 +1,58 @@
+package com.minion.core.tools.computeruse;
+
+import java.awt.Rectangle;
+import java.awt.Robot;
+import java.awt.image.BufferedImage;
+
+/** 有界静置检测：窗口和屏幕采样连续稳定才通过，超时和采样失败都不冒充完成。 */
+final class ActionSettler {
+    interface Probe { String sample() throws Exception; }
+    private final Probe probe;
+    private final long stableMs, pollMs;
+
+    ActionSettler(Probe probe) { this(probe, 160, 50); }
+    ActionSettler(Probe probe, long stableMs, long pollMs) {
+        this.probe = probe; this.stableMs = Math.max(0, stableMs); this.pollMs = Math.max(1, pollMs);
+    }
+
+    static ActionSettler desktop() { return new ActionSettler(new DesktopProbe()); }
+
+    boolean settle(long timeoutMs) {
+        if (probe == null) return false;
+        long deadline = System.nanoTime() + Math.max(1, Math.min(timeoutMs, 10000)) * 1000000L;
+        String previous = null;
+        long stableSince = 0;
+        try {
+            while (System.nanoTime() < deadline) {
+                String current = probe.sample();
+                long now = System.nanoTime();
+                if (current != null && current.equals(previous)) {
+                    if (stableSince == 0) stableSince = now;
+                    if ((now - stableSince) / 1000000L >= stableMs) return true;
+                } else {
+                    previous = current; stableSince = current == null ? 0 : now;
+                }
+                long leftMs = Math.max(1, (deadline - now) / 1000000L);
+                Thread.sleep(Math.min(pollMs, leftMs));
+            }
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        } catch (Exception unavailable) { }
+        return false;
+    }
+
+    private static final class DesktopProbe implements Probe {
+        private Robot robot;
+        @Override public String sample() throws Exception {
+            if (robot == null) robot = new Robot();
+            Win32Gui.WindowInfo foreground = Win32Gui.foregroundWindow();
+            Rectangle area = foreground == null ? ScreenArea.bounds(false) : new Rectangle(foreground.x, foreground.y, foreground.w, foreground.h);
+            BufferedImage image = robot.createScreenCapture(area);
+            long hash = 1125899906842597L;
+            int stepX = Math.max(1, image.getWidth() / 48), stepY = Math.max(1, image.getHeight() / 32);
+            for (int y = 0; y < image.getHeight(); y += stepY)
+                for (int x = 0; x < image.getWidth(); x += stepX) hash = 31 * hash + image.getRGB(x, y);
+            return Win32Gui.foregroundFingerprint() + '|' + area + '|' + hash;
+        }
+    }
+}

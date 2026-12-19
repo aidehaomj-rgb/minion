@@ -38,7 +38,8 @@ final class ComputerUseInfoDialog {
         note.getStyleClass().add("msg-thinking");
         note.setWrapText(true);
         int actionCap = c.maxActionsPerSessionSafe();
-        Label safety = new Label("截图、点击、输入、关窗每次都要确认。多显示器和显示缩放（DPI）下的坐标一致性"
+        Label safety = new Label("截图默认只读（activate=true 例外）；普通点击和输入默认逐项确认，也可授予同窗口或同应用限时限次的连续操作。"
+                + "物理 Esc 停止全部活动执行并撤销窗口授权；回车、关窗、剪贴板和目标变化不会随窗口授权自动放行。多显示器和显示缩放（DPI）下的坐标一致性"
                 + "还没有在 Win7 实机上验证过：缩放不是 100% 时，先确认截图和点击位置对得上再用。");
         safety.setWrapText(true);
         VBox rows = new VBox(10);
@@ -49,6 +50,8 @@ final class ComputerUseInfoDialog {
                 row("剪贴板恢复延迟:", c.clipboardRestoreDelayMsSafe() + " ms（粘贴完把原剪贴板内容写回去）"),
                 row("单会话动作上限:", actionCap == 0 ? "不限" : actionCap + " 次（屏幕/鼠标/键盘/窗口工具共用）"),
                 row("多显示器:", c.multiMonitorEnabled ? "开启（截图与鼠标按整个虚拟屏幕范围）" : "关闭（只用主屏）"),
+                row("应用名单:", "approvedApps=" + (c.approvedApps == null ? 0 : c.approvedApps.size())
+                        + " 项，deniedApps=" + (c.deniedApps == null ? 0 : c.deniedApps.size()) + " 项；空名单不限制"),
                 safety);
         return rows;
     }

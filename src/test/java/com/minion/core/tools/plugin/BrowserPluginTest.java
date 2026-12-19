@@ -26,12 +26,12 @@ public class BrowserPluginTest {
         BrowserPlugin p = plugin(new BrowserConfig(), new CountingSaver());
         assertEquals("browser", p.id());
         assertEquals("浏览器操作", p.displayName());
-        assertFalse(p.enabled());
+        assertTrue("浏览器控制出厂启用", p.enabled());
     }
 
     @Test
     public void statusTextWithoutPath() {
-        assertEquals("未配置", plugin(new BrowserConfig(), new CountingSaver()).statusText());
+        assertEquals("默认启用；首次使用自动探测 Chrome", plugin(new BrowserConfig(), new CountingSaver()).statusText());
     }
 
     /** 未配置浏览器路径时不能点启用（工具页勾选框禁用）；配置后放行 */
@@ -69,22 +69,28 @@ public class BrowserPluginTest {
     }
 
     @Test
-    public void createsSixBrowserToolsIncludingSemanticActionsAndBatch() {
+    public void createsFiveBrowserToolsByDefaultAndEvalIsAnOptInHighRiskTool() {
         BrowserConfig c = new BrowserConfig();
         c.path = "C:\\chrome.exe";
         ToolContext ctx = new ToolContext(new Workspace("."), "./skills", null, null);
         List<Tool> tools = plugin(c, new CountingSaver()).createTools(ctx);
-        assertEquals(6, tools.size());
+        assertEquals(5, tools.size());
         List<String> names = new ArrayList<String>();
         for (Tool t : tools) names.add(t.name());
-        assertEquals("[Browser, BrowserEval, BrowserScreenshot, BrowserDebug, BrowserAction, BrowserBatch]", names.toString());
+        assertEquals("[Browser, BrowserScreenshot, BrowserDebug, BrowserAction, BrowserBatch]", names.toString());
+        c.evalEnabled = true;
+        tools = plugin(c, new CountingSaver()).createTools(ctx);
+        assertEquals(6, tools.size());
+        Tool eval = tools.get(1);
+        assertEquals("BrowserEval", eval.name());
+        assertTrue(eval.isHighRisk(new com.google.gson.JsonObject()));
     }
 
     @Test
     public void toolsCreatedEvenWhenDisabledOrPathBlank() {
         // 工具无条件创建，启停由 ToolRegistry 的 gate 过滤（拉模式）
         ToolContext ctx = new ToolContext(new Workspace("."), "./skills", null, null);
-        assertEquals(6, plugin(new BrowserConfig(), new CountingSaver()).createTools(ctx).size());
+        assertEquals(5, plugin(new BrowserConfig(), new CountingSaver()).createTools(ctx).size());
     }
 
     @Test

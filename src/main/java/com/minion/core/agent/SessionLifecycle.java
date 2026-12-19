@@ -179,6 +179,9 @@ final class SessionLifecycle {
         DiagnosticLog.info("agent-interrupt", "source=explicit_interrupt task=" + agentLoop.session.taskState.id);
         agentLoop.interrupted = true;
         agentLoop.advanceExecutionGeneration();
+        Tool desktopControl = agentLoop.registry().get("ComputerControl");
+        if (desktopControl instanceof com.minion.core.tools.computeruse.ComputerControl)
+            ((com.minion.core.tools.computeruse.ComputerControl) desktopControl).emergencyStop();
         agentLoop.runtimeJobWait.cancel();
         agentLoop.wakeChildWaiters();
         com.minion.core.tools.dev.ProcessTool process=agentLoop.boundProcessTool;

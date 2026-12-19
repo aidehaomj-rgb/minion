@@ -30,14 +30,16 @@ public class ToolPluginManagerTest {
     }
 
     @Test
-    public void allDisabledByDefault() throws Exception {
+    public void onlyBrowserIsEnabledByDefault() throws Exception {
         ToolPluginManager m = new ToolPluginManager(ToolStore.load(dir()));
-        for (ToolPlugin p : m.plugins()) assertFalse(p.id() + " 默认应不启用", p.enabled());
+        for (ToolPlugin p : m.plugins()) assertEquals(p.id(), "browser".equals(p.id()), p.enabled());
     }
 
     @Test
     public void gateRejectsDisabledAndAcceptsEnabled() throws Exception {
         ToolPluginManager m = new ToolPluginManager(ToolStore.load(dir()));
+        assertTrue("浏览器控制出厂启用", m.enabled("browser"));
+        m.setEnabled("browser", false);
         assertFalse(m.enabled("browser"));
         m.setEnabled("browser", true);
         assertTrue(m.enabled("browser"));
@@ -99,14 +101,17 @@ public class ToolPluginManagerTest {
             for (Tool t : p.createTools(ctx)) reg.register(p.id(), t);
         }
         reg.setGate(m);
-        // 默认全不启用：8 个插件工具一个都不该出现
+        // 出厂只有浏览器：默认 4 个浏览器工具 + BrowserBatch；其它插件仍全部隐藏。
+        assertEquals(5, reg.schemas().size());
+        assertNotNull(reg.get("Browser"));
+        assertNull(reg.get("DbMysql"));
+        m.setEnabled("browser", false);
         assertEquals(0, reg.schemas().size());
         assertEquals(0, reg.all().size());
         assertNull(reg.get("Browser"));
-        assertNull(reg.get("DbMysql"));
 
         m.setEnabled("browser", true);
-        assertEquals("5 个浏览器工具 + 批量作业的入口 BrowserBatch（内网浏览器方案 BR17）", 6, reg.schemas().size());
+        assertEquals("默认 4 个浏览器工具 + 批量入口；任意 JS 默认不注入", 5, reg.schemas().size());
         assertNotNull(reg.get("Browser"));
         assertNotNull(reg.get("BrowserScreenshot"));
         assertNotNull(reg.get("BrowserAction"));
@@ -114,7 +119,7 @@ public class ToolPluginManagerTest {
         assertNull("数据库插件仍未启用", reg.get("DbMysql"));
 
         m.setEnabled("mysql", true);
-        assertEquals(7, reg.schemas().size());
+        assertEquals(6, reg.schemas().size());
         assertNotNull(reg.get("DbMysql"));
 
         m.setEnabled("browser", false);

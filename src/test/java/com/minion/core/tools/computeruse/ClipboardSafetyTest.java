@@ -82,19 +82,24 @@ public class ClipboardSafetyTest {
         assertTrue("粘贴必须已执行", pasted[0]);
     }
 
-    /** 保存失败：跳过恢复（无原文可还），粘贴照常 */
+    /** 保存失败：无法保证恢复，必须在写入和粘贴之前失败关闭。 */
     @Test
-    public void saveFailure_skipsRestoreButPastes() {
+    public void saveFailure_refusesBeforeWritingOrPasting() {
         FakeClipboard cb = new FakeClipboard("原文");
         cb.readFails = true;
-        final List<Integer> delays = new ArrayList<Integer>();
-        ClipboardPaste.pastePreserving(cb, "新文", new Runnable() {
-            @Override public void run() { }
-        }, new ClipboardPaste.Delay() {
-            @Override public void ms(int millis) { delays.add(millis); }
-        }, 120);
-        assertEquals("[read, write:新文]", cb.ops.toString());
-        assertTrue("无原文不得空转缓冲", delays.isEmpty());
+        final boolean[] pasted = {false};
+        try {
+            ClipboardPaste.pastePreserving(cb, "新文", new Runnable() {
+                @Override public void run() { pasted[0] = true; }
+            }, new ClipboardPaste.Delay() {
+                @Override public void ms(int millis) { }
+            }, 120);
+            fail("保存失败不得覆盖剪贴板");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("无法安全保存"));
+        }
+        assertFalse(pasted[0]);
+        assertEquals("原文", cb.current);
     }
 
     /** 剪贴板原本无文本：不恢复不缓冲 */

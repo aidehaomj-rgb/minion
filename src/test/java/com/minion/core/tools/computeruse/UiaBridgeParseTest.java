@@ -151,6 +151,16 @@ public class UiaBridgeParseTest {
         assertEquals("与“1”个参数调用“FromHandle”时发生异常 already loaded", UiaBridge.clean("\r\n#< CLIXML\r\n与“1”个参数调用“FromHandle”时发生异常\nalready loaded\n"));
     }
 
+    @Test public void persistentScriptIsAsciiBoundedAndDoesNotExitBetweenRequests() {
+        String script = UiaBridge.daemonScript();
+        assertTrue("长度=" + script.length(), script.length() <= 11000);
+        assertTrue(script.matches("[\\x00-\\x7F]+"));
+        assertTrue(script.contains("while (($line = [Console]::In.ReadLine())"));
+        assertTrue(script.contains("function Invoke-MinionRequest"));
+        assertFalse(script.contains("exit 1"));
+        assertTrue("失败必须抛出给单请求 catch", script.contains("function Fail([string]$m) { throw $m }"));
+    }
+
     @Test public void requestCarriesTheControlIdentityForReverification() {
         UiaBridge.Control c = UiaBridge.parse(TREE).controls.get(1);
         java.util.Map<String, String> env = new java.util.HashMap<String, String>();

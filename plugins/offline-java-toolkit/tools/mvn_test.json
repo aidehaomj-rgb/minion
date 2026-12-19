@@ -1,0 +1,14 @@
+{
+  "name": "mvn_test",
+  "description": "在当前工作区的 pom.xml 上执行 mvn -o -q test，运行真实测试且不跳过。只允许固定 test 目标；会写 target 并执行项目测试与构建插件，调用前必须确认。",
+  "readOnly": false,
+  "highRisk": true,
+  "timeoutSeconds": 600,
+  "runtime": "bash",
+  "entry": "scripts/mvn_test.sh",
+  "parameters": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

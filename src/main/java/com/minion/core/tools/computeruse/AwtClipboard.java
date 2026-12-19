@@ -20,6 +20,15 @@ public final class AwtClipboard implements ClipboardAccess {
         }
     }
 
+    @Override public boolean hasNonTextContent() {
+        try {
+            Clipboard c = Toolkit.getDefaultToolkit().getSystemClipboard();
+            return !c.isDataFlavorAvailable(DataFlavor.stringFlavor) && c.getAvailableDataFlavors().length > 0;
+        } catch (Exception e) {
+            throw new IllegalStateException("检查剪贴板格式失败: " + e.getMessage(), e);
+        }
+    }
+
     @Override public void writeText(String text) {
         try {
             Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);

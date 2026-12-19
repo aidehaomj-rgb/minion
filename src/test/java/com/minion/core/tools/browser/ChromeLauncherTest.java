@@ -58,7 +58,7 @@ public class ChromeLauncherTest {
     @Test
     public void attachCommandGuidanceCarriesPortAndProfile() {
         String keep = " --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling"
-                + " --disable-features=CalculateNativeWinOcclusion";
+                + " --disable-features=CalculateNativeWinOcclusion " + ChromeLauncher.AUTOMATION_COMPAT_FLAG;
         String command = ChromeLauncher.attachCommand("C:\\Chrome\\chrome.exe", 9222, null);
         assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9222 --user-data-dir=\"./.minion/browser-profile\"" + keep, command);
         assertEquals("\"C:\\Chrome\\chrome.exe\" --remote-debugging-port=9333 --user-data-dir=\"D:\\oa-profile\"" + keep,
@@ -73,7 +73,7 @@ public class ChromeLauncherTest {
     @Test
     public void everyLaunchPathKeepsThePageRenderingWhileItsWindowIsCovered() {
         String[] keep = {"--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
-                "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion"};
+                "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion", ChromeLauncher.AUTOMATION_COMPAT_FLAG};
         ChromeLauncher headed = new ChromeLauncher("C:\\chrome.exe", 9224, Paths.get("C:\\profile"), false, 10000);
         assertTrue("minion 自己启动 Chrome", hasAll(headed.buildCommand("C:\\chrome.exe"), keep));
         assertTrue("「启动浏览器」用的那一行", hasAll(headed.attachCommand("C:\\chrome.exe"), keep));

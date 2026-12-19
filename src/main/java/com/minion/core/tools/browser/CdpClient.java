@@ -93,6 +93,12 @@ public class CdpClient extends WebSocketListener {
 
     public void setNavigationListener(NavigationListener listener) { this.navigationListener = listener; }
 
+    public interface DownloadListener {
+        void event(String method, JsonObject params);
+    }
+    private volatile DownloadListener downloadListener;
+    public void setDownloadListener(DownloadListener listener) { this.downloadListener = listener; }
+
     /**
      * 页面画面帧（Page.startScreencast 之后 Chrome 推的 Page.screencastFrame；内网浏览器方案 BR13）。
      * 在 OkHttp 的读线程上调，实现里只碰并发表 / volatile 字段。帧只交给监听者，不进 {@link #events} 环形缓冲、也不占事件序号——
@@ -336,6 +342,11 @@ public class CdpClient extends WebSocketListener {
                 if (notifyTargetListener(msg)) return;
                 if (notifyFrameListener(msg)) return;   // 画面帧：只交给监听者，不进环形缓冲（内网浏览器方案 BR13）
                 notifyNavigationListener(msg);
+                String eventMethod = value(msg, "method");
+                if (eventMethod.endsWith("downloadWillBegin") || eventMethod.endsWith("downloadProgress")) {
+                    DownloadListener listener = downloadListener;
+                    if (listener != null) listener.event(eventMethod, params(msg));
+                }
                 msg.addProperty("__minionSequence", eventSequence.incrementAndGet());
                 msg.addProperty("__minionReceivedAt", System.currentTimeMillis());
                 events.add(msg);

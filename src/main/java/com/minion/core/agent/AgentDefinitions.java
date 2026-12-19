@@ -31,12 +31,14 @@ public final class AgentDefinitions {
 
     /** 项目定义的来源标签（.minion/agents/*.md） */
     public static final String SOURCE_PROJECT = "project";
-    /** 内置定义的来源标签（目前只有 browser） */
+    /** 内置定义的来源标签（browser / computer） */
     public static final String SOURCE_BUILTIN = "builtin";
     /** 内置的浏览器专用子代理：task 工具 subagent_type 的取值 */
     public static final String BROWSER_TYPE = "browser";
     /** browser 子代理的工具白名单：五个浏览器工具 + Read（看自己存的截图 / 导出文件）；不写工作区文件 */
     public static final String BROWSER_TOOLS = "Browser,BrowserAction,BrowserEval,BrowserScreenshot,BrowserDebug,Read";
+    public static final String COMPUTER_TYPE = "computer";
+    public static final String COMPUTER_TOOLS = "Screen,Window,Mouse,Keyboard,Clipboard,ComputerControl,ComputerBatch,LaunchApp";
     /** 正文上限（字符）；超出部分截断，定义照常可用 */
     static final int MAX_SYSTEM_PROMPT_CHARS = 16 * 1024;
     private static final List<String> TIERS =
@@ -113,6 +115,21 @@ public final class AgentDefinitions {
             + "{\"status\": \"completed | partial | failed | needs_user\", \"conclusion\": \"一句话结论和关键数据\", "
             + "\"evidence\": [{\"title\": \"页面标题\", \"url\": \"地址\", \"keyFields\": \"看过的关键字段\", \"screenshot\": \"截图路径或空\"}], "
             + "\"next\": \"没做完的部分、需要用户决定的事\"}。没做成的如实写，不把没验证的当成已完成。";
+
+    public static Definition computer() {
+        return new Definition(COMPUTER_TYPE,
+                "桌面专用子代理：观察屏幕、操作原生窗口和控件、输入并回读结果。只带 Computer Use 工具，屏幕内容留在自己的上下文",
+                COMPUTER_TOOLS, "", null, COMPUTER_PROMPT, "", SOURCE_BUILTIN);
+    }
+
+    static final String COMPUTER_PROMPT = "你是 computer 子 Agent：只操作当前 Windows 桌面，不读写工作区文件，不调用 Shell。\n"
+            + "严格按观察→定位→动作→回读执行：先 Screen 或 Window ui_tree；坐标动作带最新 observationId，键盘带 inputTargetId；"
+            + "优先 UIA 语义控件，无法用语义控件时才用截图坐标。每次短批次后重新 Screen/ui_tree，不能把事件已发送当成业务完成。\n"
+            + "普通连续操作可用 ComputerControl authorize 请求同一窗口限时限次授权；可核验的短序列用 ComputerBatch，逐步静置且失败即停；提交、关窗、剪贴板、目标变化仍需单独确认或停止。\n"
+            + "遇到登录、验证码、UAC、锁屏、前台变化、意外弹窗或结果不确定：立即 ComputerControl manual_takeover/status 并报告需要人做什么；"
+            + "不得绕过、不得盲目重试。恢复必须有用户确认、resumeToken、当前 inputTargetId，不确定动作还要有 applied/not_applied。\n"
+            + "连续两次没有新证据就停止当前方案；任务完成必须有屏幕/控件回读证据。结束只返回 JSON："
+            + "{\"status\":\"completed|partial|failed|needs_user\",\"conclusion\":\"结论\",\"evidence\":[\"实际观察\"],\"next\":\"后续或空\"}。";
 
     /** 从 workDir 向上到盘根收集 .minion/agents/*.md（就近优先，同名去重） */
     public static List<Definition> loadAll(String workDir) {

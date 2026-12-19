@@ -17,6 +17,7 @@ import static org.junit.Assert.*;
 
 /** 浏览器工具:参数校验与启动失败路径(连接成功路径留给真实 Chrome 集成测试) */
 public class BrowserToolsTest {
+    private static final String PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
     /** 测试注入：把固定 BrowserSession 包成 BrowserManager（工具构造已换成 BrowserManager） */
     private static com.minion.core.tools.plugin.BrowserManager bm(BrowserSession s) {
@@ -154,15 +155,17 @@ public class BrowserToolsTest {
         java.nio.file.Path wsDir = java.nio.file.Files.createTempDirectory("minion-ws");
         try {
             FakeCdpClient fake = new FakeCdpClient();
-            fake.screenshotData = "aGVsbG8="; // base64("hello")
+            fake.screenshotData = PNG_1PX;
             BrowserSession session = new BrowserSession(new FakeLauncher(), fake);
             ToolResult r = new BrowserScreenshotTool(bm(session), new Workspace(wsDir.toString()), null)
                     .execute(json("path", "shot.png"));
             assertTrue(r.output, r.ok);
             java.nio.file.Path saved = wsDir.resolve("shot.png");
             assertTrue(saved.toString(), java.nio.file.Files.exists(saved));
-            assertEquals("hello", new String(java.nio.file.Files.readAllBytes(saved),
-                    java.nio.charset.StandardCharsets.UTF_8));
+            assertArrayEquals(java.util.Base64.getDecoder().decode(PNG_1PX),
+                    java.nio.file.Files.readAllBytes(saved));
+            assertNotNull("截图应直接进入模型视觉上下文", r.images);
+            assertEquals(1, r.images.size());
         } finally {
             java.nio.file.Files.deleteIfExists(wsDir.resolve("shot.png"));
         }
@@ -193,7 +196,7 @@ public class BrowserToolsTest {
         Path outsideDir = Files.createTempDirectory("minion-outside");
         try {
             FakeCdpClient fake = new FakeCdpClient();
-            fake.screenshotData = "aGVsbG8="; // base64("hello")
+            fake.screenshotData = PNG_1PX;
             BrowserSession bs = new BrowserSession(new FakeLauncher(), fake);
             ConfirmGate gate = new ConfirmGate(config(), new FakeConfirmUi(ConfirmUi.Decision.APPROVE));
             ToolResult r = new BrowserScreenshotTool(bm(bs), new Workspace(wsDir.toString()), null, gate)
@@ -317,7 +320,7 @@ public class BrowserToolsTest {
         ToolResult blocked = authTool.execute(click);
         assertFalse(blocked.ok);
         assertTrue(blocked.output, blocked.output.contains("waiting_user"));
-        assertEquals(0, count(auth.commands, "Runtime.callFunctionOn"));
+        assertEquals("只允许只读危险探测，不得发送鼠标事件", 0, count(auth.commands, "Input.dispatchMouseEvent"));
 
         AxCdp broken = new AxCdp();
         broken.jsException = true;
@@ -377,7 +380,10 @@ public class BrowserToolsTest {
                     return response;
                 }
                 JsonObject value = new JsonObject();
-                if (explicitFailure) {
+                if (functionDeclaration.startsWith("function(a,b){return (")) {
+                    value.addProperty("executed", true); value.addProperty("text", "提交");
+                    value.addProperty("hitText", ""); value.addProperty("hitSelector", ""); value.addProperty("submission", false);
+                } else if (explicitFailure) {
                     value.addProperty("executed", "false");
                     value.addProperty("reason", "covered");
                 } else {

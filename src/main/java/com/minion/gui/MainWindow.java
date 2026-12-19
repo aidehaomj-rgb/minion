@@ -65,6 +65,7 @@ public class MainWindow {
 
     private final Stage stage;
     private final SessionManager manager;
+    private final com.minion.core.tools.computeruse.PhysicalEscHook physicalEsc;
     /** §9.3 双击 Esc 检测：上次 Esc 时间戳（400ms 内两次=打开 Rewind 选择器） */
     private long lastEscAt;
     private final TabPane tabs = new TabPane();
@@ -144,6 +145,8 @@ public class MainWindow {
     public MainWindow(Stage stage, SessionManager manager) {
         this.stage = stage;
         this.manager = manager;
+        this.physicalEsc = new com.minion.core.tools.computeruse.PhysicalEscHook(
+                () -> Platform.runLater(() -> manager.emergencyStopAll()));
     }
 
     public void show() {
@@ -382,7 +385,7 @@ public class MainWindow {
                 }
             });
         }
-        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
+        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{physicalEsc.close();workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
         VBox.setVgrow(workspaceSplit, Priority.ALWAYS);
         // 页签栏（右侧顶部，下带 1px 分隔线；页签为空时整行隐藏）
         reportButton = new Button("工作区");
@@ -814,6 +817,7 @@ public class MainWindow {
         ResizeHelper.attach(stage, frame); // 无边框窗口边缘/四角缩放
 
         stage.show();
+        physicalEsc.start();
         // FX8 lays out an undecorated window at its actual scene width after show().
         // Set the initial pixel width once; resizing and user drags remain independent.
         Platform.runLater(() -> {

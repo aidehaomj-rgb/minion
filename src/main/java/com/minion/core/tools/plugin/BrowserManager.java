@@ -115,6 +115,11 @@ public class BrowserManager {
         return handle == null ? java.util.Collections.<String>emptyList() : handle.recentSteps();
     }
 
+    public com.google.gson.JsonObject hostFacts() {
+        BrowserSession current = session();
+        return current == null ? new com.google.gson.JsonObject() : current.hostFacts();
+    }
+
     /**
      * 镜像面板要附着的目标页签：这个会话绑过页签就用它；没绑过用会话当前的默认页签；没配置 / 一次都没连过时是空串。
      * 会拿一下会话的锁去问默认页签——只能在后台线程上调（界面上不能等一个正在跑的浏览器工具）。
@@ -247,10 +252,20 @@ public class BrowserManager {
      *  只读内存里的一个字段，界面线程上调也不卡（探测—— {@code ChromeLauncher.detect()}——要问注册表，别在界面线程上调） */
     public synchronized String reportedVersion() { return launcher == null ? null : launcher.reportedVersion(); }
 
-    /** 当前会话；没配置（既不是附着模式、path 又为空）返回 null，工具据此回 NOT_READY */
+    /** 首次使用且路径为空时探测本机 Chrome；只在工具后台线程调用，不自动使用 Edge 或下载浏览器。 */
+    protected ChromeLauncher.Detection detectBrowser() { return ChromeLauncher.detect(); }
+
+    /** 当前会话；浏览器默认启用，启动模式 path 为空时先自动探测；探测不到才返回 null */
     public synchronized BrowserSession session() {
         if (fixed) return session;
         String path = config.path == null ? "" : config.path.trim();
+        if (path.isEmpty() && !config.attach) {
+            ChromeLauncher.Detection detected = detectBrowser();
+            if (detected != null && detected.found()) {
+                config.path = detected.path;
+                path = detected.path.trim();
+            }
+        }
         if (path.isEmpty() && !config.attach) return null;
         if (session == null) {
             launcher = newLauncher(path);

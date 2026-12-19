@@ -179,6 +179,7 @@ public class ToolsPaneTest {
         Path dir = tmp.newFolder("autodetect").toPath();
         ToolPluginManager plugins = new ToolPluginManager(ToolStore.load(dir));
         com.minion.core.tools.plugin.BrowserPlugin browser = (com.minion.core.tools.plugin.BrowserPlugin) plugins.plugin("browser");
+        browser.setEnabled(false);   // 模拟用户在出厂开启后手动关闭，再验证“点击启用先探测”
         Object[] controls = browserRow(plugins, () -> com.minion.core.tools.browser.ChromeLauncher.Detection.known("C:\\Chrome\\chrome.exe", "109.0.5414.120"));
         final CheckBox box = (CheckBox) controls[0];
         final Label status = (Label) controls[1];
@@ -203,6 +204,7 @@ public class ToolsPaneTest {
         Path dir = tmp.newFolder("nodetect").toPath();
         ToolPluginManager plugins = new ToolPluginManager(ToolStore.load(dir));
         com.minion.core.tools.plugin.BrowserPlugin browser = (com.minion.core.tools.plugin.BrowserPlugin) plugins.plugin("browser");
+        browser.setEnabled(false);
         Object[] controls = browserRow(plugins, ToolsPaneTest::nothing);
         final CheckBox box = (CheckBox) controls[0];
         final Label status = (Label) controls[1];
@@ -224,6 +226,7 @@ public class ToolsPaneTest {
         Path dir = tmp.newFolder("probing").toPath();
         ToolPluginManager plugins = new ToolPluginManager(ToolStore.load(dir));
         com.minion.core.tools.plugin.BrowserPlugin browser = (com.minion.core.tools.plugin.BrowserPlugin) plugins.plugin("browser");
+        browser.setEnabled(false);
         // 用闩锁把探测函数卡在半路：测试看完中间态再放行（有上限地等，不按时间蒙）
         final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);

@@ -8,6 +8,7 @@ import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 
 import java.io.IOException;
+import java.awt.image.BufferedImage;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -49,6 +50,7 @@ public class BrowserSession {
         volatile boolean detached;
         long accessibilitySnapshotVersion;
         AccessibilitySnapshot accessibilitySnapshot;
+        BrowserVisual.Observation visualObservation;
         /** 被页面弹窗打断、还没做完的那个动作（一个页签最多记一个）；弹窗处理之后接着做 */
         Interrupted interrupted;
         /**
@@ -184,6 +186,17 @@ public class BrowserSession {
     private Path downloadDirectory;
     private long downloadCursor;
     private final java.util.Map<Path,String> existingDownloads = new java.util.HashMap<Path,String>();
+    private volatile DownloadAction lastDownloadAction;
+    private final ConcurrentMap<String, JsonObject> downloadAssociations = new ConcurrentHashMap<String, JsonObject>();
+    private final ConcurrentMap<String, String> dangerousDownloads = new ConcurrentHashMap<String, String>();
+    private final ConcurrentMap<String, Long> dangerousDownloadTimes = new ConcurrentHashMap<String, Long>();
+    private static final class DownloadAction {
+        final String id, kind, targetId, origin;
+        final long at;
+        DownloadAction(String id, String kind, String targetId, String origin, long at) {
+            this.id = id; this.kind = kind; this.targetId = targetId; this.origin = origin; this.at = at;
+        }
+    }
     private static final String SET_VALUE_HELPER = "window.__minion_set_value=function(el,v){var d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value');if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new el.ownerDocument.defaultView.Event('input',{bubbles:true}));el.dispatchEvent(new el.ownerDocument.defaultView.Event('change',{bubbles:true}));};";
 
     /** 当前页签的状态；还没连上浏览器（没有当前页签）时是那一个不代表任何页签的 */
@@ -195,6 +208,9 @@ public class BrowserSession {
      * 直到用户点「继续」。不落盘：minion 重启之后就没有了。
      */
     private volatile boolean userTakeover;
+    private volatile long userTakeoverExpiresAt;
+    static final long USER_TAKEOVER_TTL_MS = 15 * 60 * 1000L;
+    static boolean takeoverExpired(long expiresAt, long now) { return expiresAt > 0 && expiresAt < now; }
     /** 亲手在面板上点的按钮（{@link #asUser}）在这条线程上：用户正在接管时照做——接管拦的是模型的自动动作，不拦用户自己 */
     private final ThreadLocal<Boolean> userDriving = new ThreadLocal<Boolean>();
 
@@ -227,6 +243,7 @@ public class BrowserSession {
     public synchronized JsonObject pauseForUserTakeover() throws IOException {
         if (current == null) throw new IOException("还没有打开任何页面，没有可以接管的浏览器会话");
         userTakeover = true;
+        userTakeoverExpiresAt = System.currentTimeMillis() + USER_TAKEOVER_TTL_MS;
         return latchState();
     }
 
@@ -237,8 +254,10 @@ public class BrowserSession {
     public synchronized JsonObject resumeFromUserTakeover() throws IOException {
         if (!userTakeover) throw new IOException("当前没有「用户接管」，不能从面板上继续");
         if (current == null) throw new IOException("还没有打开任何页面，没有可以继续的浏览器会话");
+        if (takeoverExpired(userTakeoverExpiresAt, System.currentTimeMillis()))
+            throw new IOException("这次接管已超过 15 分钟，旧恢复授权已过期；请重新点「接管」核对当前页面，再点「继续」");
         JsonObject scene = reliability().userTakeoverFinished();
-        userTakeover = false;
+        userTakeover = false; userTakeoverExpiresAt = 0;
         JsonObject out = latchState(); out.addProperty("userTakeoverDone", true); out.add("page", scene); return out;
     }
 
@@ -249,6 +268,8 @@ public class BrowserSession {
             out.addProperty("status", "waiting_user");
             if (text(out, "reason").isEmpty()) out.addProperty("reason", BrowserReliability.TAKEOVER_REASON);
             out.addProperty("userTakeover", true);
+            out.addProperty("takeoverExpiresAt", userTakeoverExpiresAt);
+            out.addProperty("takeoverExpired", takeoverExpired(userTakeoverExpiresAt, System.currentTimeMillis()));
         }
         return out;
     }
@@ -432,6 +453,76 @@ public class BrowserSession {
     /** 现在生效的默认下载目录（相对工作区；没有配就是 browser-downloads） */
     public String defaultDownloadDir() { return defaultDownloadDir; }
 
+    /** 可能触发下载的动作票据；后续只读状态查询不会覆盖它。 */
+    public synchronized void noteDownloadAction(String kind, String targetId) {
+        String target = targetId == null || targetId.trim().isEmpty() ? current == null ? "" : current.targetId : targetId.trim();
+        lastDownloadAction = new DownloadAction(UUID.randomUUID().toString(), kind, target, currentOrigin(), System.currentTimeMillis());
+    }
+
+    /** CDP 读线程：只做并发登记和非阻塞取消，不拿会话锁、不等命令结果。 */
+    void downloadEvent(String method, JsonObject params) {
+        if (params == null) return;
+        String guid = value(params, "guid");
+        if (guid.isEmpty()) return;
+        if (method.endsWith("downloadWillBegin")) {
+            String suggested = value(params, "suggestedFilename");
+            if (BrowserDownloadGuard.dangerous(suggested) && dangerousDownloads.putIfAbsent(guid, suggested) == null) {
+                dangerousDownloadTimes.put(guid, System.currentTimeMillis());
+                JsonObject cancel = new JsonObject(); cancel.addProperty("guid", guid);
+                client.notify(CdpClient.BROWSER, "Browser.cancelDownload", cancel);
+            }
+            DownloadAction action = lastDownloadAction;
+            long now = System.currentTimeMillis();
+            String frame = value(params, "frameId");
+            if (action != null && BrowserDownloadGuard.associable(action.at, now)
+                    && (frame.isEmpty() || action.targetId.isEmpty() || action.targetId.equals(frame))) {
+                JsonObject association = new JsonObject();
+                association.addProperty("actionId", action.id); association.addProperty("action", action.kind);
+                association.addProperty("targetId", action.targetId); association.addProperty("origin", action.origin);
+                association.addProperty("actionAt", action.at); association.addProperty("downloadAt", now);
+                downloadAssociations.put(guid, association);
+            }
+        }
+        pruneDownloadAssociations();
+    }
+
+    private void pruneDownloadAssociations() {
+        long cutoff = System.currentTimeMillis() - BrowserDownloadGuard.ASSOCIATION_TTL_MS;
+        for (java.util.Map.Entry<String, JsonObject> entry : downloadAssociations.entrySet())
+            if (entry.getValue().has("downloadAt") && entry.getValue().get("downloadAt").getAsLong() < cutoff)
+                downloadAssociations.remove(entry.getKey(), entry.getValue());
+        for (java.util.Map.Entry<String, Long> entry : dangerousDownloadTimes.entrySet())
+            if (entry.getValue() < cutoff) {
+                dangerousDownloadTimes.remove(entry.getKey(), entry.getValue()); dangerousDownloads.remove(entry.getKey());
+            }
+    }
+
+    JsonObject downloadAssociation(String guid) {
+        JsonObject out = downloadAssociations.get(guid);
+        return out == null ? null : out.deepCopy();
+    }
+
+    /** 宿主直接读取的事实，不经过子 Agent 摘要；不连接、不启动浏览器。 */
+    public synchronized JsonObject hostFacts() {
+        JsonObject out = automationState();
+        out.addProperty("url", currentPageUrl()); out.addProperty("origin", currentOrigin());
+        pruneDownloadAssociations();
+        JsonArray downloads = new JsonArray();
+        java.util.Set<String> ids = new java.util.HashSet<String>();
+        ids.addAll(downloadAssociations.keySet()); ids.addAll(trackedDownloads.keySet()); ids.addAll(dangerousDownloads.keySet());
+        for (String guid : ids) {
+            JsonObject association = downloadAssociations.get(guid);
+            JsonObject row = association == null ? new JsonObject() : association.deepCopy();
+            row.addProperty("guid", guid);
+            TrackedDownload tracked = trackedDownloads.get(guid);
+            if (tracked != null) { row.addProperty("browserState", tracked.state); row.addProperty("settled", tracked.done); }
+            if (dangerousDownloads.containsKey(guid)) row.addProperty("blocked", true);
+            downloads.add(row);
+        }
+        out.add("downloads", downloads);
+        return out;
+    }
+
     /** 这个地址按策略放不放行；不放行就抛，说明是哪个站点、撞了哪个清单、怎么办 */
     void checkSitePolicy(String url) throws IOException {
         BrowserPolicy.Decision decision = policy.check(url);
@@ -522,7 +613,7 @@ public class BrowserSession {
     public synchronized boolean isFlatten() { return flatten; }
 
     /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
-    public synchronized void close() { client.disconnect(); current = null; userTakeover = false; tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
+    public synchronized void close() { client.disconnect(); current = null; userTakeover = false; userTakeoverExpiresAt = 0; lastDownloadAction = null; downloadAssociations.clear(); dangerousDownloads.clear(); dangerousDownloadTimes.clear(); tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
 
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
@@ -553,6 +644,7 @@ public class BrowserSession {
         client.setNavigationListener(new CdpClient.NavigationListener() {
             @Override public void mainFrameNavigated(String sessionId, String frameId, String url) { noteNavigation(sessionId, url); }
         });
+        client.setDownloadListener(this::downloadEvent);
     }
 
     private void notePage(JsonObject info) {
@@ -1124,6 +1216,7 @@ public class BrowserSession {
         if (tab == null) return;
         tab.accessibilitySnapshotVersion++;
         tab.accessibilitySnapshot = null;
+        tab.visualObservation = null;
     }
 
     public synchronized String open(String url) throws IOException {
@@ -1274,16 +1367,220 @@ public class BrowserSession {
 
     /** 截图(路径已由工具层守卫;fullPage=true 时 captureBeyondViewport 截全页) */
     public synchronized String screenshot(String absPath, boolean fullPage) throws IOException {
+        byte[] png = capturePng(fullPage);
+        Path target = Paths.get(absPath);
+        if (target.getParent() != null) Files.createDirectories(target.getParent());
+        Files.write(target, png);
+        return "截图已保存: " + absPath;
+    }
+
+    private byte[] capturePng(boolean fullPage) throws IOException {
         ensureConnected();
         JsonObject params = new JsonObject();
         if (fullPage) params.addProperty("captureBeyondViewport", true);
-        JsonObject r = cmd("Page.captureScreenshot", params);
-        if (!r.has("data")) return "截图失败: 无数据";
-        byte[] png = Base64.getDecoder().decode(r.get("data").getAsString());
+        JsonObject result = cmd("Page.captureScreenshot", params);
+        if (!result.has("data")) throw new IOException("截图失败: 无数据");
+        return Base64.getDecoder().decode(result.get("data").getAsString());
+    }
+
+    /** 保存原始 PNG，同时给模型返回有界图片和可执行的视觉观察。 */
+    public synchronized BrowserVisual.Capture visualScreenshot(String absPath, boolean fullPage, JsonObject args) throws IOException {
+        byte[] bytes = capturePng(fullPage);
         Path target = Paths.get(absPath);
-        if (target.getParent() != null) Files.createDirectories(target.getParent()); // 同 WriteTool：目录不存在时先建
-        Files.write(target, png);
-        return "截图已保存: " + absPath;
+        if (target.getParent() != null) Files.createDirectories(target.getParent());
+        Files.write(target, bytes);
+        BufferedImage original = BrowserVisual.decode(bytes);
+        int[] viewport = cssViewport(original);
+        BufferedImage shown = original;
+        BrowserVisual.Observation observation = null;
+        String caption = "截图已保存: " + absPath;
+        boolean zoom = args != null && (args.has("x") || args.has("y") || args.has("w") || args.has("h"));
+        if (zoom) {
+            BrowserVisual.Observation base = requireVisual(args);
+            int x = visualInt(args, "x", base.imageWidth, false), y = visualInt(args, "y", base.imageHeight, false);
+            int w = visualInt(args, "w", base.imageWidth, true), h = visualInt(args, "h", base.imageHeight, true);
+            if (x + w > base.imageWidth || y + h > base.imageHeight) throw new IOException("局部放大区域超出观察图片；未执行");
+            JsonObject scene = visualScene();
+            assertVisualScene(base, scene);
+            String now = text(scene, "pageVersion");
+            double cssX = base.cssX(x), cssY = base.cssY(y);
+            double cssW = w * base.cssWidth / base.imageWidth, cssH = h * base.cssHeight / base.imageHeight;
+            int rawX = (int) Math.floor(cssX * original.getWidth() / viewport[0]);
+            int rawY = (int) Math.floor(cssY * original.getHeight() / viewport[1]);
+            int rawRight = (int) Math.ceil((cssX + cssW) * original.getWidth() / viewport[0]);
+            int rawBottom = (int) Math.ceil((cssY + cssH) * original.getHeight() / viewport[1]);
+            shown = BrowserVisual.crop(original, rawX, rawY, rawRight - rawX, rawBottom - rawY);
+            caption += "\n局部放大：原观察 " + base.id + "，CSS 区域=" + cssX + "," + cssY + " " + cssW + "x" + cssH;
+            observation = visualObservation(current, shown, cssX, cssY, cssW, cssH, now);
+            applyVisualScene(observation, scene);
+        } else if (!fullPage && current != null) {
+            current.visualObservation = null;
+            JsonObject scene = visualScene();
+            String pageVersion = text(scene, "pageVersion");
+            if (!pageVersion.isEmpty()) {
+                observation = visualObservation(current, shown, 0, 0, viewport[0], viewport[1], pageVersion);
+                applyVisualScene(observation, scene);
+            }
+        } else if (current != null) current.visualObservation = null;
+        shown = BrowserVisual.bounded(shown);
+        if (observation != null) {
+            observation.imageWidth = shown.getWidth(); observation.imageHeight = shown.getHeight();
+            current.visualObservation = observation;
+            caption += "\nobservationId=" + observation.id + "；pageVersion=" + observation.pageVersion
+                    + "；图像=" + shown.getWidth() + "x" + shown.getHeight()
+                    + "；CSS区域=" + observation.cssX + "," + observation.cssY + " " + observation.cssWidth + "x" + observation.cssHeight
+                    + "；滚动=" + observation.scrollX + "," + observation.scrollY + "；视口=" + observation.rootCssWidth + "x" + observation.rootCssHeight
+                    + "。坐标动作必须带此 observationId 和 expectedVersion；局部放大后的坐标仍由本观察自动映射。";
+        } else caption += "\n本次没有可执行视觉观察（全页截图、页面跳转或弹窗中）；不要据旧观察执行坐标动作。";
+        return new BrowserVisual.Capture(caption, BrowserVisual.png(shown));
+    }
+
+    private BrowserVisual.Observation visualObservation(Tab tab, BufferedImage image, double x, double y,
+                                                         double width, double height, String pageVersion) {
+        BrowserVisual.Observation observation = new BrowserVisual.Observation();
+        observation.id = "visual-" + UUID.randomUUID().toString();
+        observation.targetId = tab.targetId;
+        observation.pageVersion = pageVersion;
+        observation.imageWidth = image.getWidth(); observation.imageHeight = image.getHeight();
+        observation.cssX = x; observation.cssY = y; observation.cssWidth = width; observation.cssHeight = height;
+        return observation;
+    }
+
+    private int[] cssViewport(BufferedImage image) {
+        try {
+            JsonObject metrics = cmd("Page.getLayoutMetrics", new JsonObject());
+            JsonObject viewport = metrics.has("cssLayoutViewport") ? metrics.getAsJsonObject("cssLayoutViewport")
+                    : metrics.getAsJsonObject("layoutViewport");
+            int width = viewport == null ? 0 : integer(viewport, "clientWidth", 0);
+            int height = viewport == null ? 0 : integer(viewport, "clientHeight", 0);
+            if (width > 0 && height > 0) return new int[]{width, height};
+        } catch (IOException | RuntimeException unavailable) { }
+        return new int[]{image.getWidth(), image.getHeight()};
+    }
+
+    private JsonObject visualScene() {
+        try { return reliability().probe("", "", false); }
+        catch (IOException | RuntimeException unavailable) { return null; }
+    }
+
+    private static double sceneNumber(JsonObject scene, String key) {
+        if (scene == null || !scene.has(key) || !scene.get(key).isJsonPrimitive()) return 0;
+        try { return scene.get(key).getAsDouble(); } catch (RuntimeException invalid) { return Double.NaN; }
+    }
+
+    private static void applyVisualScene(BrowserVisual.Observation observation, JsonObject scene) {
+        observation.scrollX = sceneNumber(scene, "scrollX"); observation.scrollY = sceneNumber(scene, "scrollY");
+        observation.rootCssWidth = sceneNumber(scene, "viewportWidth");
+        observation.rootCssHeight = sceneNumber(scene, "viewportHeight");
+    }
+
+    private static void assertVisualScene(BrowserVisual.Observation observation, JsonObject scene) throws IOException {
+        if (scene == null || observation.pageVersion.isEmpty() || !observation.pageVersion.equals(text(scene, "pageVersion"))
+                || Math.abs(observation.scrollX - sceneNumber(scene, "scrollX")) > .5
+                || Math.abs(observation.scrollY - sceneNumber(scene, "scrollY")) > .5
+                || Math.abs(observation.rootCssWidth - sceneNumber(scene, "viewportWidth")) > .5
+                || Math.abs(observation.rootCssHeight - sceneNumber(scene, "viewportHeight")) > .5)
+            throw new IOException("stale_page: 截图后的页面、滚动位置或视口已变化；未执行，请重新截图");
+    }
+
+    private BrowserVisual.Observation requireVisual(JsonObject args) throws IOException {
+        if (current == null || current.visualObservation == null) throw new IOException("缺少当前页签的视觉观察；先 BrowserScreenshot");
+        BrowserVisual.Observation observation = current.visualObservation;
+        String id = text(args, "observationId"), expected = text(args, "expectedVersion");
+        if (!observation.id.equals(id)) throw new IOException("stale_visual_observation: 观察已过期；请重新 BrowserScreenshot");
+        if (expected.isEmpty() || !expected.equals(observation.pageVersion))
+            throw new IOException("视觉坐标动作需要截图返回的 expectedVersion；未执行");
+        return observation;
+    }
+
+    private static int visualInt(JsonObject args, String key, int limit, boolean positive) throws IOException {
+        if (args == null || !args.has(key) || !args.get(key).isJsonPrimitive() || !args.get(key).getAsJsonPrimitive().isNumber())
+            throw new IOException("视觉动作需要整数参数 " + key + "；未执行");
+        double value = args.get(key).getAsDouble();
+        if (!Double.isFinite(value) || value != Math.rint(value) || value < (positive ? 1 : 0) || value > limit)
+            throw new IOException("视觉动作参数 " + key + " 超出观察范围；未执行");
+        return (int) value;
+    }
+
+    /** 坐标动作执行前解析并实时复核页面版本；返回的 x/y 是主视口 CSS 坐标。 */
+    public synchronized JsonObject visualTarget(JsonObject args) throws IOException {
+        BrowserVisual.Observation observation = requireVisual(args);
+        JsonObject scene = visualScene();
+        assertVisualScene(observation, scene);
+        JsonObject out = new JsonObject();
+        int x = visualInt(args, "x", observation.imageWidth, false), y = visualInt(args, "y", observation.imageHeight, false);
+        out.addProperty("x", observation.cssX(x)); out.addProperty("y", observation.cssY(y));
+        out.addProperty("observationId", observation.id); out.addProperty("pageVersion", observation.pageVersion);
+        return out;
+    }
+
+    /** 坐标命中元素的危险字样与原生提交检查，和语义点击共用同一段探针。 */
+    public synchronized JsonObject dangerProbeAt(double x, double y) throws IOException {
+        BrowserPolicy policy = dangerPolicy();
+        String expression = "(function(){var e=document.elementFromPoint(" + x + "," + y + ");if(!e)return {executed:false,error:'no element'};"
+                + "return (" + BrowserPolicy.DANGER_ON_NODE + ").call(e," + BrowserReliability.js(policy.textsJson())
+                + "," + BrowserReliability.js(policy.selectorsJson()) + ");})()";
+        return BrowserReliability.object(inspect(expression));
+    }
+
+    public synchronized JsonObject visualAction(String action, JsonObject args) throws IOException {
+        BrowserVisual.Observation observation = requireVisual(args);
+        JsonObject target = visualTarget(args);
+        reliability().beginUncertain(action);
+        boolean verified = false;
+        try {
+            if ("xy_drag".equals(action)) {
+                int x2 = visualInt(args, "x2", observation.imageWidth, false), y2 = visualInt(args, "y2", observation.imageHeight, false);
+                dragVisual(target.get("x").getAsDouble(), target.get("y").getAsDouble(), observation.cssX(x2), observation.cssY(y2));
+            } else if ("xy_scroll".equals(action)) {
+                JsonObject wheel = new JsonObject();
+                wheel.addProperty("type", "mouseWheel"); wheel.add("x", target.get("x")); wheel.add("y", target.get("y"));
+                wheel.addProperty("deltaX", Math.max(-10000, Math.min(10000, integer(args, "deltaX", 0))));
+                wheel.addProperty("deltaY", Math.max(-10000, Math.min(10000, integer(args, "deltaY", 600))));
+                cmd("Input.dispatchMouseEvent", wheel);
+            } else {
+                String button = "xy_rightclick".equals(action) ? "right" : "left";
+                int count = "xy_doubleclick".equals(action) ? 2 : 1;
+                clickVisual(target.get("x").getAsDouble(), target.get("y").getAsDouble(), button, count);
+            }
+            JsonObject out = target.deepCopy(); out.addProperty("action", action); out.addProperty("input", "native");
+            String receipt = text(args, "receiptSelector");
+            if (!receipt.isEmpty() && !"xy_scroll".equals(action) && !"xy_drag".equals(action)) {
+                JsonObject observed = receiptWait(args, receipt, integer(args, "timeoutMs", 10000));
+                if (!BrowserReliability.matches(observed, text(args, "receiptText"))) throw new IOException("视觉动作回执不匹配");
+                out.add("receipt", observed); out.addProperty("status", "passed"); verified = true;
+            } else {
+                out.addProperty("status", "executed_unverified");
+                out.addProperty("hint", "输入事件已发送，但未证明业务结果；重新截图或指定 receiptSelector 核对，不要重复动作");
+            }
+            reliability().finishUncertain(); current.visualObservation = null;
+            if (verified) reliability().addReceipt(out);
+            return out;
+        } catch (IOException | RuntimeException e) {
+            reliability().failedUncertain("视觉动作已尝试发送，结果不确定，禁止自动重放: " + e.getMessage());
+            throw e;
+        }
+    }
+
+    private void clickVisual(double x, double y, String button, int count) throws IOException {
+        mouseMove(current.sessionId, x, y);
+        for (int i = 1; i <= count; i++) {
+            JsonObject press = new JsonObject(); press.addProperty("type", "mousePressed");
+            press.addProperty("x", x); press.addProperty("y", y); press.addProperty("button", button); press.addProperty("clickCount", i);
+            cmd("Input.dispatchMouseEvent", press);
+            JsonObject release = press.deepCopy(); release.addProperty("type", "mouseReleased");
+            cmd("Input.dispatchMouseEvent", release);
+        }
+    }
+
+    private void dragVisual(double x1, double y1, double x2, double y2) throws IOException {
+        mouseMove(current.sessionId, x1, y1);
+        JsonObject press = new JsonObject(); press.addProperty("type", "mousePressed");
+        press.addProperty("x", x1); press.addProperty("y", y1); press.addProperty("button", "left"); press.addProperty("clickCount", 1);
+        cmd("Input.dispatchMouseEvent", press);
+        for (int i = 1; i <= 12; i++) mouseMove(current.sessionId, x1 + (x2 - x1) * i / 12, y1 + (y2 - y1) * i / 12);
+        JsonObject release = press.deepCopy(); release.addProperty("type", "mouseReleased"); release.addProperty("x", x2); release.addProperty("y", y2);
+        cmd("Input.dispatchMouseEvent", release);
     }
 
     /** 网络请求汇总:method url → status,耗时 ms(按 requestId 关联) */
@@ -1944,6 +2241,29 @@ public class BrowserSession {
      * <p>子 frame 的内容不在主框架的 AX 树里（主树里只有一个 Iframe 节点），要逐帧取：进程内 frame 用 frameId
      * 在页签会话上取，跨进程 iframe 在它自己的会话上取。引用全页连续编号，子 frame 带 f 前缀（f1:e12）。</p>
      */
+    public synchronized JsonObject accessibilityFind(String query, int maxResults) throws IOException {
+        if (current == null || current.accessibilitySnapshot == null)
+            throw new IOException("先执行 ax_snapshot，再在当前快照里查找；未执行");
+        if (query == null || query.trim().isEmpty()) throw new IOException("ax_find 需要 value（要找的文字）");
+        return current.accessibilitySnapshot.find(query, maxResults);
+    }
+
+    public synchronized JsonObject accessibilitySubtree(String ref) throws IOException {
+        if (current == null || current.accessibilitySnapshot == null)
+            throw new IOException("先执行 ax_snapshot，再读取局部子树；未执行");
+        JsonObject out = current.accessibilitySnapshot.subtree(ref);
+        if (out == null) throw new IOException("ref 不在当前快照里；请重新 ax_snapshot");
+        return out;
+    }
+
+    public synchronized JsonObject visiblePageText(int maxChars) throws IOException {
+        int limit = Math.max(1000, Math.min(maxChars, 50000));
+        String expression = "(function(){var d=document,root=d.querySelector('main')||d.querySelector('article')||d.querySelector('[role=main]')||d.body;"
+                + "var text=root?String(root.innerText||''):'';return {url:location.href,title:document.title,truncated:text.length>" + limit
+                + ",text:text.slice(0," + limit + ")};})()";
+        return BrowserReliability.object(inspect(expression));
+    }
+
     public synchronized JsonObject accessibilitySnapshot() throws IOException {
         // 页面停在弹窗上：先说弹窗（它正是不确定闩锁留着的原因），别只报一句「结果不确定」
         JsonObject stuck = pendingDialog();
@@ -3044,7 +3364,7 @@ public class BrowserSession {
             if ("completed".equals(state) || "canceled".equals(state)) {
                 JsonObject begin = seen.getAsJsonObject("download"), progress = seen.getAsJsonObject("progress");
                 String reported = value(progress, "filePath");
-                Path file = reported.isEmpty() ? dir.toAbsolutePath().normalize().resolve(value(begin, "suggestedFilename"))
+                Path file = reported.isEmpty() ? dir.toAbsolutePath().normalize().resolve(BrowserDownloadGuard.safeFilename(value(begin, "suggestedFilename")))
                         : Paths.get(reported).toAbsolutePath().normalize();
                 long left = Math.max(0, (end - System.nanoTime()) / 1000000L);
                 JsonObject out = downloadStatus(value(seen, "guid"), file, (int) Math.max(200, Math.min(left, timeoutMs)), allowed, ledger);
@@ -3072,6 +3392,11 @@ public class BrowserSession {
         }
         if (begin == null) return out;
         out.addProperty("guid", value(begin, "guid"));
+        JsonObject association = downloadAssociation(value(begin, "guid"));
+        if (association != null) out.add("association", association);
+        if (dangerousDownloads.containsKey(value(begin, "guid"))) {
+            out.addProperty("blocked", true); out.addProperty("reason", "危险文件类型已请求取消：" + dangerousDownloads.get(value(begin, "guid")));
+        }
         out.add("download", begin.deepCopy());
         if (progress != null) out.add("progress", progress.deepCopy());
         return out;
@@ -3091,7 +3416,14 @@ public class BrowserSession {
         ArtifactVerifier.checkPath(file, allowed);
         if (!PathsGuard.inside(downloadDirectory.toString(), file)) throw new IOException("文件不在本次下载目录内");
         JsonObject out = new JsonObject(); out.addProperty("status","unknown"); out.addProperty("guid",guid);
+        JsonObject association = downloadAssociation(guid);
+        if (association != null) out.add("association", association);
         observeDownloads(ledger, guid);
+        if (dangerousDownloads.containsKey(guid)) {
+            out.addProperty("status", "failed"); out.addProperty("blocked", true);
+            out.addProperty("reason", "危险文件类型已请求取消：" + dangerousDownloads.get(guid));
+            settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.CANCELLED,null,"危险文件类型，已请求取消"); return out;
+        }
         // 下载事件是浏览器级的，不带 sessionId：扁平化附着下也必须跨会话看
         if (guid.isEmpty()) { JsonArray downloads = new JsonArray();
             for (JsonObject e : client.allEventsSince(downloadCursor)) if (value(e,"method").endsWith("downloadWillBegin")) downloads.add(e.getAsJsonObject("params").deepCopy());
@@ -3116,7 +3448,7 @@ public class BrowserSession {
         try {
             String actual = value(progress,"filePath");
             if (!actual.isEmpty() ? !Paths.get(actual).toAbsolutePath().normalize().equals(file.toAbsolutePath().normalize())
-                    : !value(begin,"suggestedFilename").equals(file.getFileName().toString())) throw new IOException("guid与文件名不匹配，不能将其他文件当下载成果");
+                    : !BrowserDownloadGuard.safeFilename(value(begin,"suggestedFilename")).equals(file.getFileName().toString())) throw new IOException("guid与文件名不匹配，不能将其他文件当下载成果");
             receipt = ArtifactVerifier.stableFile(file,500,timeoutMs,allowed);
             long size = receipt.get("size").getAsLong();
             String baseline=existingDownloads.get(file.toAbsolutePath().normalize());

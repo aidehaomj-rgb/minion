@@ -111,6 +111,7 @@ final class BrowserFlowRunner {
                 }
                 one.addProperty("ok", result.ok);
                 one.addProperty("ms", System.currentTimeMillis() - t0);
+                one.addProperty("output", clip(result.output));
                 // 回执本来就满足时动作不点（already_satisfied）：这一步算成了，但报告里要说清这一步其实没有执行
                 if (result.ok && alreadySatisfied(result.output)) one.addProperty("alreadySatisfied", true);
                 if (!result.ok) return failed(report, flow, i, result.output, started);
@@ -207,6 +208,14 @@ final class BrowserFlowRunner {
         report.addProperty("error", clip(error));
         report.addProperty("elapsedMs", System.currentTimeMillis() - started);
         report.addProperty("step", index + 1);
+        JsonArray notExecuted = new JsonArray();
+        for (int i = Math.max(0, index + 1); i < flow.steps.size(); i++) {
+            JsonObject skipped = new JsonObject(); skipped.addProperty("index", i + 1);
+            skipped.addProperty("status", "not_executed");
+            skipped.addProperty("reason", "Not executed: an earlier browser action in this batch failed.");
+            skipped.add("step", flow.steps.get(i)); notExecuted.add(skipped);
+        }
+        report.add("notExecuted", notExecuted);
         boolean interrupted = Thread.currentThread().isInterrupted();
         if (interrupted) report.addProperty("interrupted", true);
         if (index < 0) return report;

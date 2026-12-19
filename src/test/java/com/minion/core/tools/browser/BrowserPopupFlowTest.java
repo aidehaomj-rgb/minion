@@ -186,6 +186,10 @@ public class BrowserPopupFlowTest {
                     JsonObject answerObject = new JsonObject();
                     answerObject.addProperty("minionNewWindow", expression.contains("\"#blank\"") ? "http://oa/detail" : "");
                     value = answerObject;
+                } else if (expression.contains("hitText") && expression.contains("hitSelector")) {
+                    JsonObject probe = new JsonObject(); probe.addProperty("executed", true);
+                    probe.addProperty("text", "打开"); probe.addProperty("hitText", "");
+                    probe.addProperty("hitSelector", ""); probe.addProperty("submission", false); value = probe;
                 } else if (expression.contains("return info;")) {
                     JsonObject scene = new JsonObject();
                     scene.addProperty("pageVersion", "pv"); scene.addProperty("title", "列表"); scene.addProperty("url", "S-POP1".equals(sessionId) ? "http://oa/detail" : "http://oa/list");

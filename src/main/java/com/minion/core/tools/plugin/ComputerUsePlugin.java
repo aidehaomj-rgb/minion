@@ -10,9 +10,9 @@ import com.minion.core.tools.computeruse.WindowTool;
 import java.util.Arrays;
 import java.util.List;
 
-/** 计算机使用插件：Screen（截图/窗口清单）+ Mouse + Keyboard（中文走剪贴板）+ Window（激活/关闭）。
+/** 计算机使用插件：Screen（截图/窗口清单）+ Mouse + Keyboard（Unicode 优先）+ Window（激活/关闭）。
  *  面向无调试端口的原生桌面软件（政务微信/关信等）；Chromium 系（Chrome/奇安信浏览器）优先用内置
- *  浏览器 CDP 工具。截图自动附入模型视觉上下文；点击/键盘输入/关窗走高危确认。 */
+ *  浏览器 CDP 工具。截图自动附入模型视觉上下文；键盘绑定前台目标，非 ASCII 优先走 Win32 Unicode；ComputerControl 提供接管、恢复和同窗口限量授权。 */
 public final class ComputerUsePlugin implements ToolPlugin {
     private final ComputerUseConfig config;
     private final Runnable saver;
@@ -50,14 +50,19 @@ public final class ComputerUsePlugin implements ToolPlugin {
         ScreenTool screen = new ScreenTool(config,
                 configured ? ctx.config.ocrPath() : null, configured ? ctx.config.ocrLanguage() : null,
                 ctx.tmpDir == null ? null : java.nio.file.Paths.get(ctx.tmpDir), session);
-        return Arrays.<Tool>asList(
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(screen, config, session),
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(new MouseTool(config, session), config, session),
-                new com.minion.core.tools.computeruse.ComputerUseAuditor(
-                        new KeyboardTool(new com.minion.core.tools.computeruse.AwtClipboard(), config.clipboardRestoreDelayMsSafe()), config, session),
+        java.util.Map<String, Tool> steps = new java.util.LinkedHashMap<String, Tool>();
+        Tool auditedScreen = new com.minion.core.tools.computeruse.ComputerUseAuditor(screen, config, session);
+        Tool mouse = new com.minion.core.tools.computeruse.ComputerUseAuditor(new MouseTool(config, session), config, session);
+        Tool keyboard = new com.minion.core.tools.computeruse.ComputerUseAuditor(
+                new KeyboardTool(new com.minion.core.tools.computeruse.AwtClipboard(), config.clipboardRestoreDelayMsSafe(), session), config, session);
+        Tool window = new com.minion.core.tools.computeruse.ComputerUseAuditor(
+                new WindowTool(session, new com.minion.core.tools.computeruse.UiaBridge()), config, session);
+        steps.put("Screen", auditedScreen); steps.put("Mouse", mouse); steps.put("Keyboard", keyboard); steps.put("Window", window);
+        return Arrays.<Tool>asList(auditedScreen, mouse, keyboard,
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(new com.minion.core.tools.computeruse.ClipboardTool(), config, session),
-                // W12：Window 的 ui_tree 与共享的 ComputerUseSession 绑在一起——它产出的 observationId 供 click_control 等核对前台窗口
+                window, new com.minion.core.tools.computeruse.ComputerControl(session, ctx.confirmGate),
+                new com.minion.core.tools.computeruse.ComputerBatch(steps, session),
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(
-                        new WindowTool(session, new com.minion.core.tools.computeruse.UiaBridge()), config, session));
+                        new com.minion.core.tools.computeruse.LaunchAppTool(config, session), config, session));
     }
 }

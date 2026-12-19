@@ -86,8 +86,10 @@ public class BrowserChildStopRealTest {
             registry.register(new BrowserScreenshotTool(manager, ws, null, null, null, handle));
             registry.register(new BrowserDebugTool(manager, handle));
             registry.register(new ReadTool(ws));
+            ConfirmGate gate = new ConfirmGate(Config.load(work), new FakeConfirmUi(ConfirmUi.Decision.APPROVE));
+            gate.setSessionAutoApprove(true);   // 本类验取消，不验 Eval 的逐步确认；生产默认拒绝保持不变
             loop = new AgentLoop(new FakeLlmClient(), registry, new SystemPromptBuilder(null),
-                    new ConfirmGate(Config.load(work), new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),
+                    gate,
                     new AgentUi() { }, null, ws, Session.create(ws.workDir(), "model"));
             // 子 Agent 用单独的模型桩、同一份工具表（和派发时一样：白名单过出来的就是主 Agent 这几个工具对象）
             final LlmClient client = childClient;

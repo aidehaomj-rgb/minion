@@ -63,6 +63,13 @@ public class ChromeLauncher {
     static final List<String> KEEP_RENDERING_FLAGS = Collections.unmodifiableList(Arrays.asList(
             "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
             "--disable-background-timer-throttling", "--disable-features=CalculateNativeWinOcclusion"));
+    /** 与常见 CDP 客户端保持同一启动形态；不承诺绕过门户、SSO 或风控。 */
+    public static final String AUTOMATION_COMPAT_FLAG = "--disable-blink-features=AutomationControlled";
+    private static List<String> chromeFlags() {
+        List<String> flags = new ArrayList<String>(KEEP_RENDERING_FLAGS);
+        flags.add(AUTOMATION_COMPAT_FLAG);
+        return flags;
+    }
 
     public ChromeLauncher(String chromePath, int port, Path userDataDir,
                           boolean headless, int readyTimeoutMs) {
@@ -170,7 +177,7 @@ public class ChromeLauncher {
         cmd.add("--user-data-dir=" + userDataDir.toAbsolutePath());
         cmd.add("--no-first-run");
         cmd.add("--no-default-browser-check");
-        cmd.addAll(KEEP_RENDERING_FLAGS);
+        cmd.addAll(chromeFlags());
         if (headless) cmd.add("--headless=new"); // 109 的 new headless 模式(旧模式在 109 已弃用)
         return cmd;
     }
@@ -181,7 +188,7 @@ public class ChromeLauncher {
      */
     public static String attachCommand(String chrome, int port, String userDataDir) {
         String dir = userDataDir == null || userDataDir.trim().isEmpty() ? "./.minion/browser-profile" : userDataDir.trim();
-        return "\"" + chrome + "\" --remote-debugging-port=" + port + " --user-data-dir=\"" + dir + "\" " + String.join(" ", KEEP_RENDERING_FLAGS);
+        return "\"" + chrome + "\" --remote-debugging-port=" + port + " --user-data-dir=\"" + dir + "\" " + String.join(" ", chromeFlags());
     }
 
     /** 真正去起进程的那一下（测试换成不真起进程的替身）；默认就是 ProcessBuilder */
@@ -240,7 +247,7 @@ public class ChromeLauncher {
         cmd.add("--user-data-dir=" + (userDataDir == null ? Paths.get("./.minion/browser-profile") : userDataDir).toAbsolutePath());
         cmd.add("--no-first-run");
         cmd.add("--no-default-browser-check");
-        cmd.addAll(KEEP_RENDERING_FLAGS);
+        cmd.addAll(chromeFlags());
         if (headless) cmd.add("--headless=new");
         return cmd;
     }

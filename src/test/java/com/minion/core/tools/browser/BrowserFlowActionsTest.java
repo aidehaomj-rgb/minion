@@ -439,11 +439,11 @@ public class BrowserFlowActionsTest {
                 new com.minion.core.tools.plugin.BrowserPlugin(new BrowserConfig(), manager, null);
         java.util.List<com.minion.core.tools.Tool> tools = plugin.createTools(
                 new com.minion.core.tools.plugin.ToolContext(new Workspace(ws.toString()), null, null, null));
-        assertEquals("5 个浏览器工具 + 批量作业的入口 BrowserBatch（内网浏览器方案 BR17）", 6, tools.size());
-        BrowserActionTool action = (BrowserActionTool) tools.get(4);
+        assertEquals("默认 4 个浏览器工具 + 批量入口；任意 JS 默认不注入", 5, tools.size());
+        BrowserActionTool action = (BrowserActionTool) tools.get(3);
         assertSame(tools.get(0), action.flowBrowser());
-        assertSame(tools.get(2), action.flowScreenshot());
-        assertSame(tools.get(3), action.flowDebug());
+        assertSame(tools.get(1), action.flowScreenshot());
+        assertSame(tools.get(2), action.flowDebug());
     }
 
     /** 没绑那几个工具的 BrowserAction（直接 new 出来的）：流程里用到它们的那一步报错说清，不是空指针 */

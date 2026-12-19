@@ -15,6 +15,7 @@ public final class ComputerUseAuditor implements Tool {
     private final ComputerUseConfig config;
     private final java.util.concurrent.atomic.AtomicInteger actionCounter;
     private final ComputerUseSession session;
+    private final ComputerAppPolicy appPolicy;
 
     public ComputerUseAuditor(Tool delegate, ComputerUseConfig config) {
         this(delegate, config, config.actionCounter(), null);
@@ -35,24 +36,34 @@ public final class ComputerUseAuditor implements Tool {
         this.config = config;
         this.actionCounter = actionCounter;
         this.session = session;
+        this.appPolicy = new ComputerAppPolicy(config);
     }
 
     @Override public String name() { return delegate.name(); }
     @Override public String description() { return delegate.description(); }
     @Override public JsonObject schema() { return delegate.schema(); }
-    @Override public boolean isHighRisk(JsonObject args) { return delegate.isHighRisk(args); }
+    @Override public boolean isHighRisk(JsonObject args) {
+        return session != null && session.grantCovers(name(), args) ? false : delegate.isHighRisk(args);
+    }
     @Override public boolean isReadOnly(JsonObject args) { return delegate.isReadOnly(args); }
     @Override public boolean isConcurrencySafe(JsonObject args) { return delegate.isConcurrencySafe(args); }
     @Override public boolean isDestructive(JsonObject args) { return delegate.isDestructive(args); }
     @Override public boolean isEnabled() { return delegate.isEnabled(); }
     @Override public ValidationResult validateInput(JsonObject args) { return delegate.validateInput(args); }
     @Override public PermissionCheck checkPermissions(JsonObject args,
-            com.minion.core.security.permission.PermissionContext ctx) { return delegate.checkPermissions(args, ctx); }
+            com.minion.core.security.permission.PermissionContext ctx) {
+        String blocked = blocked(args);
+        if (blocked != null) return PermissionCheck.deny(blocked);
+        return delegate.checkPermissions(args, ctx);
+    }
     @Override public int maxResultSizeChars() { return delegate.maxResultSizeChars(); }
     /** 高危确认卡上的具体理由（比如哪一步动了什么）也要原样带过去，否则界面只剩笼统的「高危操作」 */
     @Override public String riskDetail(JsonObject args) { return delegate.riskDetail(args); }
 
     @Override public ToolResult execute(JsonObject args) throws Exception {
+        String blocked = blocked(args);
+        if (blocked != null) return ToolResult.errorWithoutSideEffects(blocked);
+        boolean covered = session != null && session.grantCovers(name(), args);
         String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
                 ? args.get("action").getAsString() : "";
         int max = config.maxActionsPerSessionSafe();
@@ -75,20 +86,23 @@ public final class ComputerUseAuditor implements Tool {
                             + " | 前台=" + Win32Gui.foregroundTitle());
             throw e;
         } finally {
-            // Any non-screen action may have changed the UI even when its result is an error.
-            // Conservatively invalidate the old observation instead of permitting a stale click.
+            // 默认作废旧观察；只有 ComputerBatch 内同前台且 10 秒内的普通动作可复用。
             // ui_tree 例外：它只读，而且自己产出一份新的观察（之后的 click_control 靠它核对前台窗口）。
-            if (session != null && !keepsObservation(name(), action, result)) session.invalidate();
+            if (session != null && !session.keepObservation(name(), action, result)) session.invalidate();
+            if (covered) session.consumeGrant();
         }
     }
 
-    private static boolean keepsObservation(String tool, String action, ToolResult result) {
-        if (result == null || !result.ok) return false;   // 没产出新观察的调用照旧作废旧观察
-        // Screen 自己产出一份新的观察（之后的 Mouse 点击 / 拖拽靠它核对前台窗口），成功时不能作废。
-        // W12 改写这里时把 Screen 漏了，Screen → Mouse 整条链路都报「截图已被作废」
-        if ("Screen".equals(tool)) return true;
-        // ui_tree 例外：它只读，而且自己产出一份新的观察（之后的 click_control 靠它核对前台窗口）
-        return "Window".equals(tool) && "ui_tree".equals(action);
+    private String blocked(JsonObject args) {
+        if (session == null) return null;
+        String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
+                ? args.get("action").getAsString() : "";
+        if ("Screen".equals(name()) && (args == null || !args.has("activate") || !args.get("activate").getAsBoolean())
+                || "Window".equals(name()) && ("list".equals(action) || "ui_tree".equals(action))) return null;
+        String paused = session.automationProblem();
+        if (paused != null) return paused;
+        if ("LaunchApp".equals(name())) return null;
+        return appPolicy.problem();
     }
 
     /** 审计保留安全的动作和数值参数；任意其他字符串（尤其 text）只记长度，绝不记正文。 */

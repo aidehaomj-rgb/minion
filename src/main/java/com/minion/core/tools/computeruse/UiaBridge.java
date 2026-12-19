@@ -123,6 +123,7 @@ public final class UiaBridge implements UiaClient {
     }
 
     private final String powershell;
+    private UiaDaemon daemon;
     /** 单测用：换成一段故意不结束的脚本来验证超时处理 */
     String scriptOverride;
 
@@ -142,7 +143,27 @@ public final class UiaBridge implements UiaClient {
         return Files.isRegularFile(full) ? full.toString() : "powershell";
     }
 
-    @Override public Result run(Request request, long timeoutMillis) {
+    @Override public synchronized Result run(Request request, long timeoutMillis) {
+        if (scriptOverride == null) {
+            try {
+                if (daemon == null) {
+                    String persistent = daemonScript();
+                    if (persistent.length() > SCRIPT_LIMIT) throw new IllegalStateException("常驻 UIA 脚本超出命令行上限");
+                    UiaDaemon started = new UiaDaemon(powershell, persistent);
+                    started.start();
+                    daemon = started;
+                }
+                return daemon.roundTrip(request, timeoutMillis);
+            } catch (Throwable startupFailure) {
+                if (daemon != null) daemon.close();
+                daemon = null;
+                com.minion.core.diagnostics.DiagnosticLog.warn("computeruse", "常驻 UIA 桥启动失败，未发送请求，回退一次性桥: " + startupFailure);
+            }
+        }
+        return runOneShot(request, timeoutMillis);
+    }
+
+    private Result runOneShot(Request request, long timeoutMillis) {
         if (request.value.length() > VALUE_LIMIT)
             return Result.failure("value 太长（超过 " + VALUE_LIMIT + " 字符），环境变量放不下");
         String script = scriptOverride != null ? scriptOverride : script();
@@ -329,6 +350,33 @@ public final class UiaBridge implements UiaClient {
         }
     }
 
+    static String daemonScript() {
+        String oneShot = script();
+        int operation = oneShot.indexOf("try {");
+        if (operation < 0) throw new IllegalStateException("UIA 脚本缺少操作入口");
+        String prefix = oneShot.substring(0, operation), body = oneShot.substring(operation);
+        String oldFail = "function Fail([string]$m) {\n"
+                + "  $script:w.WriteLine('E' + $script:TAB + (Clean $m))\n"
+                + "  $script:w.WriteLine('Z')\n"
+                + "  $script:w.Flush()\n"
+                + "  exit 1\n"
+                + "}";
+        prefix = prefix.replace(oldFail, "function Fail([string]$m) { throw $m }");
+        body = body.replace("  Fail ($_.Exception.Message)",
+                "  $script:w.WriteLine('E' + $script:TAB + (Clean $_.Exception.Message))");
+        return prefix + "function Invoke-MinionRequest {\n" + body + "\n}\n"
+                + "$names = @('OP','HWND','DEPTH','MAX','RUNTIME','TYPE','AUTOMATIONID','CLASS','VALUE')\n"
+                + "while (($line = [Console]::In.ReadLine()) -ne $null) {\n"
+                + "  if ($line -eq '__MINION_CLOSE__') { break }\n"
+                + "  $parts = $line.Split([char]9)\n"
+                + "  for ($i = 0; $i -lt $names.Length; $i++) {\n"
+                + "    $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($parts[$i]))\n"
+                + "    [System.Environment]::SetEnvironmentVariable(('MINION_UIA_' + $names[$i]), $decoded)\n"
+                + "  }\n"
+                + "  Invoke-MinionRequest\n"
+                + "}\n";
+    }
+
     static String script() {
         StringBuilder sb = new StringBuilder();
         for (String line : SCRIPT) sb.append(line).append('\n');
@@ -497,6 +545,24 @@ public final class UiaBridge implements UiaClient {
         "      if (-not $f.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { Fail 'no InvokePattern: use click_control' }",
         "      $p.Invoke()",
         "      $w.WriteLine('R' + $TAB + 'invoke')",
+        "    }",
+        "    if ($op -eq 'toggle') {",
+        "      $p = $null",
+        "      if (-not $f.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { Fail 'no TogglePattern' }",
+        "      $p.Toggle()",
+        "      $w.WriteLine('R' + $TAB + ('toggle:' + $p.Current.ToggleState))",
+        "    }",
+        "    if ($op -eq 'select') {",
+        "      $p = $null",
+        "      if (-not $f.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { Fail 'no SelectionItemPattern' }",
+        "      $p.Select()",
+        "      $w.WriteLine('R' + $TAB + ('select:' + $p.Current.IsSelected))",
+        "    }",
+        "    if ($op -eq 'expand' -or $op -eq 'collapse') {",
+        "      $p = $null",
+        "      if (-not $f.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { Fail 'no ExpandCollapsePattern' }",
+        "      if ($op -eq 'expand') { $p.Expand() } else { $p.Collapse() }",
+        "      $w.WriteLine('R' + $TAB + ($op + ':' + $p.Current.ExpandCollapseState))",
         "    }",
         "    if ($op -eq 'setValue') {",
         "      $p = $null",

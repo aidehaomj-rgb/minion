@@ -34,6 +34,12 @@ import static org.junit.Assert.*;
 /** BrowserManager：path 空返回 null、懒建复用、ofSession 固定注入、reconfigure 换配置、状态里的 Chrome 版本、站点策略与审计 */
 public class BrowserManagerTest {
 
+    private static BrowserManager managerWithoutDetection(BrowserConfig c) {
+        return new BrowserManager(c) {
+            @Override protected ChromeLauncher.Detection detectBrowser() { return ChromeLauncher.Detection.NONE; }
+        };
+    }
+
     /** 站点策略 / 危险动作 / 审计开关（内网浏览器方案 BR8）：配置复制跟着走；建会话时按 tools.json 装上策略；改回空的就没有限制 */
     @Test
     public void policyFollowsConfigCopyAndIsInstalledOnTheSession() {
@@ -136,9 +142,9 @@ public class BrowserManagerTest {
     }
 
     @Test
-    public void sessionNullWhenPathBlank() {
-        BrowserConfig c = new BrowserConfig();          // path 默认 ""
-        BrowserManager m = new BrowserManager(c);
+    public void sessionNullWhenPathBlankAndDetectionFindsNone() {
+        BrowserConfig c = new BrowserConfig();
+        BrowserManager m = managerWithoutDetection(c);
         assertNull(m.session());
         c.path = "   ";
         assertNull("纯空白 path 同样视为未配置", m.session());
@@ -172,10 +178,10 @@ public class BrowserManagerTest {
     }
 
     @Test
-    public void reconfigureToBlankPathDisables() {
+    public void reconfigureToBlankPathUsesDetectionAndFailsClosedWhenNoneIsFound() {
         BrowserConfig c = new BrowserConfig();
         c.path = "C:\\a\\chrome.exe";
-        BrowserManager m = new BrowserManager(c);
+        BrowserManager m = managerWithoutDetection(c);
         assertNotNull(m.session());
         BrowserConfig next = c.copy();
         next.path = "";
@@ -188,7 +194,7 @@ public class BrowserManagerTest {
     public void attachModeWorksWithoutPathAndFollowsConfigCopy() {
         BrowserConfig c = new BrowserConfig();
         c.attach = true;
-        BrowserManager m = new BrowserManager(c);
+        BrowserManager m = managerWithoutDetection(c);
         assertNotNull("附着模式下 path 为空也有会话", m.session());
         assertTrue(c.copy().attach);
         BrowserConfig next = new BrowserConfig();
@@ -204,15 +210,32 @@ public class BrowserManagerTest {
         BrowserConfig c = new BrowserConfig();
         BrowserPlugin plugin = new BrowserPlugin(c, new BrowserManager(c), null);
         assertFalse(plugin.canEnable());
-        assertEquals("未配置", plugin.statusText());
+        assertEquals("默认启用；首次使用自动探测 Chrome", plugin.statusText());
         c.attach = true;
         assertTrue(plugin.canEnable());
         assertEquals("端口 9222（附着已有 Chrome）", plugin.statusText());
         BrowserConfig toolsForTwoSessions = c.copy();
         List<Tool> first = plugin.createTools(new ToolContext(new Workspace("."), null, null, null));
         List<Tool> second = plugin.createTools(new ToolContext(new Workspace("."), null, null, null));
-        assertEquals("5 个浏览器工具 + 批量作业的入口 BrowserBatch（内网浏览器方案 BR17）", 6, first.size());
+        assertEquals("默认 4 个浏览器工具 + 批量入口；任意 JS 默认不注入", 5, first.size());
         assertNotSame("两个会话的浏览器工具各是各的实例，页签绑定互不影响", first.get(0), second.get(0));
+    }
+
+    @Test
+    public void blankPathIsResolvedByTheFirstBackgroundToolCall() {
+        BrowserConfig c = new BrowserConfig();
+        final int[] probes = {0};
+        BrowserManager m = new BrowserManager(c) {
+            @Override protected ChromeLauncher.Detection detectBrowser() {
+                probes[0]++;
+                return ChromeLauncher.Detection.known("C:\\detected\\chrome.exe", "109.0.5414.120");
+            }
+        };
+        BrowserSession session = m.session();
+        assertNotNull(session);
+        assertEquals("C:\\detected\\chrome.exe", c.path);
+        assertSame(session, m.session());
+        assertEquals("只在首次建会话时探测", 1, probes[0]);
     }
 
     @Test
@@ -299,6 +322,7 @@ public class BrowserManagerTest {
     /** 启动器换成替身：记下「minion 自己启动 Chrome 之后」登记了哪些事（不起任何进程） */
     private static BrowserManager managerWithRecordingLaunchers(BrowserConfig c, final List<Consumer<Process>> hooks) {
         return new BrowserManager(c) {
+            @Override protected ChromeLauncher.Detection detectBrowser() { return ChromeLauncher.Detection.NONE; }
             @Override protected ChromeLauncher newLauncher(String path) {
                 return new ChromeLauncher(path, 9222, Paths.get("."), false, 1000) {
                     @Override public ChromeLauncher afterLaunch(Consumer<Process> hook) { hooks.add(hook); return this; }

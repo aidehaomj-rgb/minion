@@ -189,6 +189,7 @@ public final class AccessibilitySnapshot {
                     }
             }
             Set<String> includedNodeIds = new HashSet<String>();
+            Map<String, String> refsByNode = new HashMap<String, String>();
             for (JsonObject node : byNodeId.values()) {
                 if (bool(node, "ignored", false)) continue;
                 String role = valueObject(node, "role");
@@ -224,6 +225,13 @@ public final class AccessibilitySnapshot {
                 ref.depth = semanticDepth(string(node, "nodeId"), parent, byNodeId, includedNodeIds);
                 refs.add(ref);
                 includedNodeIds.add(string(node, "nodeId"));
+                refsByNode.put(string(node, "nodeId"), ref.ref);
+                String ancestor = parent.get(string(node, "nodeId"));
+                while (ancestor != null) {
+                    String parentRef = refsByNode.get(ancestor);
+                    if (parentRef != null) { ref.parentRef = parentRef; break; }
+                    ancestor = parent.get(ancestor);
+                }
             }
         }
 
@@ -290,6 +298,52 @@ public final class AccessibilitySnapshot {
         if (refs.isEmpty()) out.append("\n(no semantic accessibility nodes; use snapshot/CSS selector fallback)");
         out.append("\npageVersion=").append(clean(pageVersion));
         return out.toString();
+    }
+
+    public JsonObject find(String query, int maxResults) {
+        String needle = clean(query).toLowerCase(Locale.ROOT);
+        JsonObject out = metadata("find");
+        JsonArray matches = new JsonArray();
+        if (!needle.isEmpty()) for (Ref ref : refs) {
+            String haystack = (ref.role + " " + ref.name + " " + ref.value).toLowerCase(Locale.ROOT);
+            if (!haystack.contains(needle)) continue;
+            JsonObject one = new JsonObject();
+            one.addProperty("ref", ref.ref); one.addProperty("role", ref.role);
+            one.addProperty("name", ref.name); one.addProperty("value", ref.value);
+            one.addProperty("frame", ref.frameRef); one.addProperty("disabled", ref.disabled);
+            matches.add(one);
+            if (matches.size() >= Math.max(1, Math.min(maxResults, 20))) break;
+        }
+        out.addProperty("query", query == null ? "" : query);
+        out.add("matches", matches); out.addProperty("count", matches.size());
+        return out;
+    }
+
+    public JsonObject subtree(String rawRef) {
+        Ref root = resolve(rawRef);
+        if (root == null) return null;
+        List<Ref> selected = new ArrayList<Ref>();
+        for (Ref candidate : refs) {
+            Ref current = candidate;
+            boolean inside = false;
+            for (int depth = 0; current != null && depth < 20; depth++) {
+                if (root.ref.equals(current.ref)) { inside = true; break; }
+                current = resolve(current.parentRef);
+            }
+            if (inside) selected.add(candidate);
+        }
+        JsonObject out = metadata("subtree");
+        out.addProperty("root", root.ref); out.addProperty("count", selected.size());
+        out.addProperty("tree", render(version, pageVersion, title, url, selected));
+        return out;
+    }
+
+    private JsonObject metadata(String kind) {
+        JsonObject out = new JsonObject();
+        out.addProperty("status", "ok"); out.addProperty("kind", kind);
+        out.addProperty("snapshotVersion", "ax-" + version); out.addProperty("pageVersion", pageVersion);
+        out.addProperty("title", title); out.addProperty("url", url);
+        return out;
     }
 
     private static Map<Integer, Rect> parseRects(JsonObject snapshot) {
@@ -417,6 +471,7 @@ public final class AccessibilitySnapshot {
 
     public static final class Ref {
         public String ref, role, name, value;
+        public String parentRef = "";
         /** 引用所在 frame：frameRef 形如 f1（主框架为空串），frameId 是 CDP 的 frame 标识 */
         public String frameRef = "", frameId = "", frameUrl = "";
         /** 跨进程 iframe 用它自己的 CDP 会话解析节点；null = 主框架所在会话 */

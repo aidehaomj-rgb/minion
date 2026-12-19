@@ -12,7 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 浏览器插件：4 个 CDP 工具（Browser / BrowserEval / BrowserScreenshot / BrowserDebug）。
+ * 浏览器插件：默认 Browser / BrowserScreenshot / BrowserDebug / BrowserAction + BrowserBatch；evalEnabled 时才加 BrowserEval。
  * 配置对象与 ToolStore 里的是同一实例，GUI 改完调 onConfigChanged() 即重建 Chrome。
  */
 public class BrowserPlugin implements ToolPlugin {
@@ -39,7 +39,7 @@ public class BrowserPlugin implements ToolPlugin {
     public String statusText() {
         String path = config.path == null ? "" : config.path.trim();
         // 工具页只露端口号即可（文件名/有头无头这些细节进「配置」弹窗看）；连上之后带上 Chrome 自己报的版本
-        if (path.isEmpty() && !config.attach) return detectionFailed ? NOT_FOUND : "未配置";
+        if (path.isEmpty() && !config.attach) return detectionFailed ? NOT_FOUND : "默认启用；首次使用自动探测 Chrome";
         detectionFailed = false;
         String reported = manager == null ? null : manager.reportedVersion();
         return "端口 " + config.port + (reported == null ? "" : "（Chrome " + reported + "）")
@@ -108,7 +108,7 @@ public class BrowserPlugin implements ToolPlugin {
                 handle);
         BrowserDebugTool debug = new BrowserDebugTool(manager, handle, gate);
         list.add(browser);
-        list.add(new BrowserEvalTool(manager, handle, gate));
+        if (config.evalEnabled) list.add(new BrowserEvalTool(manager, handle, gate));
         list.add(screenshot);
         list.add(debug);
         // 确认门按会话给（危险点击要用户点头；内网浏览器方案 BR8）：不能挂在各会话共用的 BrowserSession / BrowserManager 上

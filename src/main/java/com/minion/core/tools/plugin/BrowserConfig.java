@@ -6,7 +6,8 @@ package com.minion.core.tools.plugin;
  * 与 config.properties 完全解耦——不读也不写 browser.* 键。
  */
 public class BrowserConfig {
-    public boolean enabled = false;
+    /** 浏览器控制默认启用；path 为空时首次调用在工具线程自动探测本机 Chrome。 */
+    public boolean enabled = true;
     /** Chrome 可执行文件路径；空 = 未配置（工具调用时返回指引文案） */
     public String path = "";
     public int port = 9222;
@@ -37,6 +38,8 @@ public class BrowserConfig {
      * 模型必须带 userConfirmed=true，并且要用户在确认卡上点头才执行；没有确认通道（后台子 Agent）就拒绝。空 = 不额外确认。
      */
     public String dangerousPatterns = "";
+    /** 任意页面 JavaScript：默认不注入；开启后每次调用仍走高危确认。 */
+    public boolean evalEnabled = false;
     /** 浏览器动作审计：每次工具调用往 <程序目录>/.minion/browser/audit.jsonl 追加一行摘要（输入的文字只记长度）。默认开 */
     public boolean auditEnabled = true;
     /**
@@ -79,6 +82,7 @@ public class BrowserConfig {
         c.allowedOrigins = allowedOrigins;
         c.deniedOrigins = deniedOrigins;
         c.dangerousPatterns = dangerousPatterns;
+        c.evalEnabled = evalEnabled;
         c.auditEnabled = auditEnabled;
         c.siteLockTimeoutMs = siteLockTimeoutMs;
         c.downloadDir = downloadDir;
@@ -103,6 +107,7 @@ public class BrowserConfig {
         this.allowedOrigins = other.allowedOrigins;
         this.deniedOrigins = other.deniedOrigins;
         this.dangerousPatterns = other.dangerousPatterns;
+        this.evalEnabled = other.evalEnabled;
         this.auditEnabled = other.auditEnabled;
         this.siteLockTimeoutMs = other.siteLockTimeoutMs;
         this.downloadDir = other.downloadDir;

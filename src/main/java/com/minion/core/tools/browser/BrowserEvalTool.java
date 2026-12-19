@@ -43,6 +43,14 @@ public class BrowserEvalTool implements Tool {
                 new String[]{"expression"});
     }
 
+    /** 任意脚本可能点击、提交或发送数据，不能绕开统一权限门。 */
+    @Override public boolean isHighRisk(JsonObject args) { return true; }
+
+    @Override public String riskDetail(JsonObject args) {
+        String expression = args != null && args.has("expression") ? args.get("expression").getAsString() : "";
+        return "在页面执行任意 JavaScript（" + expression.length() + " 字符；可能点击、提交或发送数据）";
+    }
+
     @Override
     public ToolResult execute(JsonObject args) {
         if (!args.has("expression")) return ToolResult.error("缺少 expression 参数");

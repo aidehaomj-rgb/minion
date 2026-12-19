@@ -15,6 +15,9 @@ public class ComputerUseConfig {
     /** 三批 C3（路线图 T20）：多显示器——开启后截图与鼠标用虚拟屏幕范围（副屏可达）；默认 false，单屏路径逐字不变。
      *  启用前置：Win7 100% / 125% / 150% 缩放下窗口 bounds、点击、截图三方坐标一致的实机矩阵。 */
     public boolean multiMonitorEnabled;
+    /** 可选应用身份清单：规范化 exe 真实路径；空 = 不启用应用级限制。 */
+    public java.util.List<String> approvedApps = new java.util.ArrayList<String>();
+    public java.util.List<String> deniedApps = new java.util.ArrayList<String>();
     /** 共享计数器；transient 不落盘，Gson 反序列化后为 null → actionCounter() 惰性重建 */
     public transient java.util.concurrent.atomic.AtomicInteger actionCount;
 

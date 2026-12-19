@@ -1,6 +1,9 @@
 package com.minion.core.tools.computeruse;
 
 import java.awt.Rectangle;
+import com.google.gson.JsonObject;
+import com.minion.core.tools.ToolResult;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -9,43 +12,124 @@ import java.util.concurrent.atomic.AtomicLong;
  * deliberately not shared by other sessions created from the same global config.
  */
 public final class ComputerUseSession {
+    static final long TAKEOVER_TTL_MS = 15 * 60 * 1000L;
+    static final long OBSERVATION_REUSE_MS = 10000;
+    private final java.util.function.LongSupplier clock;
+    private final java.util.function.Supplier<String> appIdentity;
+    private final ThreadLocal<Integer> batchDepth = new ThreadLocal<Integer>();
+    public ComputerUseSession() { this(System::currentTimeMillis, Win32Gui::foregroundProcessPath); }
+    ComputerUseSession(java.util.function.LongSupplier clock) { this(clock, Win32Gui::foregroundProcessPath); }
+    ComputerUseSession(java.util.function.LongSupplier clock, java.util.function.Supplier<String> appIdentity) {
+        this.clock = clock; this.appIdentity = appIdentity;
+    }
     private final AtomicInteger actions = new AtomicInteger();
     private final AtomicLong revisions = new AtomicLong();
     private volatile Observation latest;
+    private final java.util.Map<String, Observation> observations = new java.util.LinkedHashMap<String, Observation>();
+    private volatile InputTarget inputTarget;
+    private String pauseReason = "", resumeToken = "", uncertainAction = "";
+    private long takeoverExpiresAt;
+    private Grant grant;
+
+    private static final class Grant {
+        final String id, foreground, appPath, scope;
+        final long expiresAt;
+        int remaining;
+        Grant(String id, String foreground, String appPath, String scope, int remaining, long expiresAt) {
+            this.id = id; this.foreground = foreground; this.appPath = appPath; this.scope = scope;
+            this.remaining = remaining; this.expiresAt = expiresAt;
+        }
+        boolean application() { return "application".equals(scope); }
+    }
+
+    /** 键盘输入绑定的是前台窗口，而不是已经消费的截图；同一窗口内可连续输入，前台变化立即失效。 */
+    public static final class InputTarget {
+        public final String id;
+        private final String foreground;
+        private InputTarget(String id, String foreground) { this.id = id; this.foreground = foreground == null ? "" : foreground; }
+    }
 
     public static final class Observation {
         public final String id;
         public final Rectangle region;
         public final double scale;
+        public final int imageWidth, imageHeight;
         private final String foreground;
+        private final long createdAt;
 
-        private Observation(String id, Rectangle region, double scale, String foreground) {
+        private Observation(String id, Rectangle region, double scale, int imageWidth, int imageHeight, String foreground, long createdAt) {
             this.id = id;
             this.region = new Rectangle(region);
             this.scale = scale;
+            this.imageWidth = imageWidth;
+            this.imageHeight = imageHeight;
             this.foreground = foreground == null ? "" : foreground;
+            this.createdAt = createdAt;
         }
     }
 
     public AtomicInteger actionCounter() { return actions; }
 
     Observation observe(Rectangle region, double scale) {
-        Observation observation = new Observation("obs-" + revisions.incrementAndGet(),
-                region, scale, Win32Gui.foregroundFingerprint());
+        int width = Math.max(1, (int) Math.round(region.width / scale));
+        int height = Math.max(1, (int) Math.round(region.height / scale));
+        return observe(region, scale, width, height);
+    }
+
+    synchronized Observation observe(Rectangle region, double scale, int imageWidth, int imageHeight) {
+        Observation observation = new Observation("obs-" + revisions.incrementAndGet(), region, scale,
+                imageWidth, imageHeight, Win32Gui.foregroundFingerprint(), clock.getAsLong());
         latest = observation;
+        observations.clear(); observations.put(observation.id, observation);
+        inputTarget = new InputTarget("input-" + revisions.incrementAndGet(), observation.foreground);
         return observation;
     }
 
-    Observation observation(String id) {
-        Observation current = latest;
-        return current != null && id != null && current.id.equals(id.trim()) ? current : null;
+    synchronized Observation[] observeBatch(Rectangle[] regions, double[] scales, int[] widths, int[] heights) {
+        if (regions == null || scales == null || widths == null || heights == null || regions.length == 0
+                || regions.length != scales.length || regions.length != widths.length || regions.length != heights.length)
+            throw new IllegalArgumentException("多区域观察参数不一致");
+        String foreground = Win32Gui.foregroundFingerprint();
+        Observation[] created = new Observation[regions.length];
+        observations.clear();
+        for (int i = 0; i < regions.length; i++) {
+            created[i] = new Observation("obs-" + revisions.incrementAndGet(), regions[i], scales[i], widths[i], heights[i], foreground, clock.getAsLong());
+            observations.put(created[i].id, created[i]);
+        }
+        latest = created[created.length - 1];
+        inputTarget = new InputTarget("input-" + revisions.incrementAndGet(), foreground);
+        return created;
+    }
+
+    InputTarget inputTarget() { return inputTarget; }
+    synchronized String latestObservationId() { Observation current = latest; return current == null ? "" : current.id; }
+    String currentInputTargetId() { InputTarget current = inputTarget; return current == null ? "" : current.id; }
+
+    InputTarget bindInputTarget() {
+        InputTarget target = new InputTarget("input-" + revisions.incrementAndGet(), Win32Gui.foregroundFingerprint());
+        inputTarget = target;
+        return target;
+    }
+
+    String validateInputTarget(String id) {
+        InputTarget target = inputTarget;
+        if (target == null || id == null || !target.id.equals(id.trim()))
+            return "缺少有效的 inputTargetId，或它已被新的观察取代；请先 Screen 截图、Mouse 点击或 Window activate 取得当前目标";
+        String current = Win32Gui.foregroundFingerprint();
+        if (target.foreground.isEmpty() || !target.foreground.equals(current))
+            return "键盘目标窗口已变化或当前没有可核验的前台窗口；输入未执行，请重新观察并取得 inputTargetId";
+        return null;
+    }
+
+    synchronized Observation observation(String id) {
+        return id == null ? null : observations.get(id.trim());
     }
 
     /** Null means valid; otherwise the returned message explains why no action may be taken. */
-    String validate(Observation observation) {
+    synchronized String validate(Observation observation) {
         if (observation == null)
             return "缺少有效的 observationId，或该截图已被后续操作作废；请先重新调用 Screen(action=screenshot)";
-        if (latest != observation)
+        if (observations.get(observation.id) != observation)
             return "截图观察已过期；请先重新截图，不能复用旧坐标";
         String current = Win32Gui.foregroundFingerprint();
         if (!observation.foreground.equals(current))
@@ -53,15 +137,169 @@ public final class ComputerUseSession {
         return null;
     }
 
-    void consume(Observation observation) {
-        if (observation != null && latest == observation) {
-            latest = null;
+    void beginBatch() { batchDepth.set(batchDepth.get() == null ? 1 : batchDepth.get() + 1); }
+    void endBatch() {
+        Integer depth = batchDepth.get();
+        if (depth == null || depth <= 1) { batchDepth.remove(); invalidate(); }
+        else batchDepth.set(depth - 1);
+    }
+
+    private boolean reusable(Observation observation) {
+        Integer depth = batchDepth.get();
+        return depth != null && depth > 0 && observation != null && latest == observation
+                && clock.getAsLong() - observation.createdAt <= OBSERVATION_REUSE_MS;
+    }
+
+    boolean keepObservation(String tool, String action, ToolResult result) {
+        if (result == null || !result.ok) return false;
+        if ("Screen".equals(tool) || "Window".equals(tool) && "ui_tree".equals(action)) return true;
+        if (!reusable(latest)) return false;
+        if ("Mouse".equals(tool)) return java.util.Arrays.asList("click", "doubleclick", "rightclick", "drag", "scroll").contains(action);
+        return "Keyboard".equals(tool) && ("type".equals(action) || "pressKey".equals(action));
+    }
+
+    synchronized void consume(Observation observation) {
+        if (reusable(observation)) return;
+        if (observation != null && observations.get(observation.id) == observation) {
+            latest = null; observations.clear();
             revisions.incrementAndGet();
         }
     }
 
-    void invalidate() {
-        latest = null;
+    synchronized void invalidate() {
+        latest = null; observations.clear();
         revisions.incrementAndGet();
+    }
+
+    synchronized JsonObject pause(String reason) {
+        if (uncertainAction.isEmpty())
+            pauseReason = reason == null || reason.trim().isEmpty() ? "用户正在接管桌面" : reason.trim();
+        if (resumeToken.isEmpty()) resumeToken = UUID.randomUUID().toString();
+        takeoverExpiresAt = clock.getAsLong() + TAKEOVER_TTL_MS;
+        grant = null;
+        return state();
+    }
+
+    synchronized void markUncertain(String action) {
+        uncertainAction = action == null ? "unknown" : action;
+        takeoverExpiresAt = 0;
+        pauseReason = "桌面动作已经尝试执行，但结果不确定；禁止自动重放，请人工核对后 ComputerControl resume";
+        if (resumeToken.isEmpty()) resumeToken = UUID.randomUUID().toString();
+        grant = null;
+    }
+
+    synchronized String automationProblem() {
+        return pauseReason.isEmpty() ? null : "waiting_user: " + pauseReason
+                + (uncertainAction.isEmpty() ? "" : "；不确定动作=" + uncertainAction)
+                + "；只读 Screen/Window ui_tree 仍可使用，写动作须人工核对后恢复";
+    }
+
+    synchronized JsonObject state() {
+        JsonObject out = new JsonObject();
+        out.addProperty("status", pauseReason.isEmpty() ? "ready" : "waiting_user");
+        out.addProperty("reason", pauseReason); out.addProperty("uncertainAction", uncertainAction);
+        if (!resumeToken.isEmpty()) out.addProperty("resumeToken", resumeToken);
+        if (!pauseReason.isEmpty() && uncertainAction.isEmpty()) {
+            out.addProperty("takeoverExpiresAt", takeoverExpiresAt);
+            out.addProperty("takeoverExpired", takeoverExpiresAt > 0 && takeoverExpiresAt < clock.getAsLong());
+        }
+        Grant current = activeGrant();
+        if (current != null) {
+            JsonObject scoped = new JsonObject(); scoped.addProperty("id", current.id);
+            scoped.addProperty("scope", current.scope); scoped.addProperty("appPath", current.appPath);
+            scoped.addProperty("remainingActions", current.remaining); scoped.addProperty("expiresAt", current.expiresAt);
+            out.add("windowGrant", scoped);
+        }
+        InputTarget target = inputTarget;
+        if (target != null) out.addProperty("inputTargetId", target.id);
+        return out;
+    }
+
+    synchronized JsonObject resume(JsonObject args) {
+        boolean confirmed = args != null && args.has("userConfirmed") && args.get("userConfirmed").getAsBoolean();
+        String token = args == null ? "" : text(args, "resumeToken");
+        if (!confirmed || resumeToken.isEmpty() || !resumeToken.equals(token))
+            throw new IllegalArgumentException("需要 userConfirmed=true 和当前 resumeToken；未恢复");
+        if (uncertainAction.isEmpty() && takeoverExpiresAt > 0 && takeoverExpiresAt < clock.getAsLong())
+            throw new IllegalArgumentException("这次接管已超过 15 分钟，旧恢复授权已过期；请重新 manual_takeover 并观察当前窗口后再恢复");
+        if (!uncertainAction.isEmpty()) {
+            String resolution = text(args, "resolution");
+            if (!"applied".equals(resolution) && !"not_applied".equals(resolution))
+                throw new IllegalArgumentException("不确定动作必须明确 resolution=applied/not_applied；不会自动重放");
+        }
+        String target = validateInputTarget(text(args, "inputTargetId"));
+        if (target != null) throw new IllegalArgumentException(target);
+        pauseReason = ""; resumeToken = ""; uncertainAction = ""; takeoverExpiresAt = 0; grant = null;
+        return state();
+    }
+
+    synchronized JsonObject authorize(JsonObject args, int actions, int seconds) {
+        if (automationProblem() != null) throw new IllegalArgumentException(automationProblem());
+        String problem = validateInputTarget(text(args, "inputTargetId"));
+        if (problem != null) throw new IllegalArgumentException(problem);
+        int count = Math.max(1, Math.min(actions, 200));
+        int duration = Math.max(10, Math.min(seconds, 3600));
+        String scope = text(args, "scope");
+        if ("app".equals(scope)) scope = "application";
+        if (scope.isEmpty()) scope = "window";
+        if (!"window".equals(scope) && !"application".equals(scope))
+            throw new IllegalArgumentException("scope 只支持 window/application");
+        String appPath = "";
+        if ("application".equals(scope)) {
+            appPath = ComputerAppPolicy.normalize(appIdentity.get());
+            if (appPath.isEmpty()) throw new IllegalArgumentException("当前应用 exe 身份无法核验，不能授予应用级连续操作");
+        }
+        InputTarget target = inputTarget;
+        grant = new Grant("grant-" + UUID.randomUUID().toString(), target.foreground, appPath, scope, count,
+                clock.getAsLong() + duration * 1000L);
+        return state();
+    }
+
+    synchronized void revokeGrant() { grant = null; }
+
+    synchronized void stopExecution() {
+        grant = null; invalidate();
+        if (!resumeToken.isEmpty()) resumeToken = UUID.randomUUID().toString();
+        takeoverExpiresAt = 0;
+    }
+
+    /** 只覆盖同一窗口里的普通点击、文本输入和导航键；提交、关窗、剪贴板和危险组合键不在授权内。 */
+    synchronized boolean grantCovers(String tool, JsonObject args) {
+        Grant current = activeGrant();
+        if (current == null) return false;
+        String action = text(args, "action");
+        if ("Mouse".equals(tool))
+            return "click".equals(action) || "doubleclick".equals(action) || "rightclick".equals(action) || "drag".equals(action);
+        if (!"Keyboard".equals(tool)) return false;
+        if ("type".equals(action)) return true;
+        if (!"pressKey".equals(action)) return false;
+        String key = text(args, "key").toLowerCase(java.util.Locale.ROOT).replace(" ", "");
+        if ((key.contains("enter") || key.contains("return")) && !current.application()) return false;
+        if (key.contains("alt+f4") || key.contains("win")
+                || key.contains("meta") || key.contains("ctrl+s") || key.contains("ctrl+p") || key.contains("ctrl+alt+del")) return false;
+        if (current.application() && (key.contains("enter") || key.contains("return"))) return true;
+        return java.util.Arrays.asList("tab", "esc", "escape", "up", "down", "left", "right", "home", "end",
+                "pageup", "pagedown", "backspace", "delete", "del", "ctrl+a", "shift+tab").contains(key);
+    }
+
+    synchronized void consumeGrant() {
+        Grant current = activeGrant();
+        if (current != null && --current.remaining <= 0) grant = null;
+    }
+
+    private Grant activeGrant() {
+        if (grant == null) return null;
+        if (grant.remaining <= 0 || grant.expiresAt < clock.getAsLong()) { grant = null; return null; }
+        if (grant.application()) {
+            String current = ComputerAppPolicy.normalize(appIdentity.get());
+            if (current.isEmpty() || !current.equals(grant.appPath)) { grant = null; return null; }
+        } else if (!grant.foreground.equals(Win32Gui.foregroundFingerprint())) {
+            grant = null; return null;
+        }
+        return grant;
+    }
+
+    private static String text(JsonObject args, String key) {
+        return args != null && args.has(key) && args.get(key).isJsonPrimitive() ? args.get(key).getAsString().trim() : "";
     }
 }

@@ -71,6 +71,11 @@ public class BrowserWaitActionsFlowTest {
             if (expression.contains("kind:'wait_url'")) return wrap(url.next());
             if (expression.contains("kind:'wait_text'")) return wrap(text.next());
             if (expression.contains("kind:'wait_gone'")) return wrap(gone.next());
+            if (expression.contains("hitText") && expression.contains("hitSelector")) {
+                JsonObject probe = new JsonObject(); probe.addProperty("executed", true);
+                probe.addProperty("text", "提交"); probe.addProperty("hitText", "");
+                probe.addProperty("hitSelector", ""); probe.addProperty("submission", false); return value(probe);
+            }
             if (expression.contains("return info;")) {
                 String selector = selectorOf(expression);
                 if ("#submit".equals(selector) && !submit.steps.isEmpty()) return wrap(submit.next());

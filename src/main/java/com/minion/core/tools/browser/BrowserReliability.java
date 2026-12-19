@@ -550,6 +550,8 @@ final class BrowserReliability {
             + "var disabled=!!(e&&(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]')||e.getAttribute('aria-disabled')==='true'));"
             + "var auth=Array.prototype.some.call(d.querySelectorAll('input[type=password],iframe[src*=recaptcha],iframe[src*=hcaptcha],[data-sitekey],input[autocomplete=one-time-code]'),visible);"
             + "var info={pageVersion:version(topDoc)+'::'+version(d),url:d.location.href,title:d.title,matches:nodes.length,visible:v,interactive:v&&!disabled&&!!hit&&(e===hit||e.contains(hit)),disabled:disabled,authRequired:auth,text:e?String(e.innerText||e.textContent||'').slice(0,8000):''};"
+            + "info.scrollX=Number(topDoc.defaultView.scrollX||0);info.scrollY=Number(topDoc.defaultView.scrollY||0);"
+            + "info.viewportWidth=Number(topDoc.defaultView.innerWidth||0);info.viewportHeight=Number(topDoc.defaultView.innerHeight||0);"
             // 富表单动作要用的几样（内网浏览器方案 BR5）：是什么控件、值是多少（密码框只回 ***，contenteditable 回文字）、勾没勾、位置
             + "var it=e&&e.tagName==='INPUT'?String(e.type||'').toLowerCase():'';"
             + "info.tag=e?String(e.tagName||''):'';info.role=e?String(e.getAttribute('role')||''):'';info.inputType=it;"

@@ -5,4 +5,6 @@ package com.minion.core.tools.computeruse;
 public interface ClipboardAccess {
     String readText();
     void writeText(String text);
+    /** 回退粘贴前识别图片/文件/富文本等非文本内容；无法判定时实现应抛异常，调用方失败关闭。 */
+    default boolean hasNonTextContent() { return false; }
 }

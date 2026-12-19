@@ -1,0 +1,30 @@
+{
+  "name": "offline-java-toolkit",
+  "version": "1.0.0",
+  "description": "内网 Java 项目离线构建工具：环境检查、Maven 离线编译/测试/打包、离线交付技能与只读复核 Agent。",
+  "permissions": {
+    "fsRead": [
+      "workspace"
+    ],
+    "fsWrite": [
+      "workspace"
+    ],
+    "exec": true,
+    "network": [],
+    "mcp": false
+  },
+  "integrity": {
+    "README.md": "0915d9089256cb3d7a3ec7f40b82fc5e5d6a7d2cf486fca4083b11c8b4e448f0",
+    "agents/offline-reviewer.md": "b945b612b599eeb8605de5a1c3b1ff3e4357645f280a5a9a2fb77a0138292708",
+    "commands/offline-verify.md": "636ef2f2da844dc23d4d2125f49f90d729b001495cc092364d4073eed5323cd4",
+    "scripts/mvn_compile.sh": "629ccda442683574cd6d33c7e7c4826dc76ab41c7c476e6cfaf63753854b3c8c",
+    "scripts/mvn_package.sh": "f0d3bc8470e5cb5d05c33582f044849823452e36cd260e337143b0586c99cfb5",
+    "scripts/mvn_test.sh": "ddb02c9ee07ff307019d568b4de3732de3b8d61f18ce7dff550cce605bbab245",
+    "scripts/runtime_check.sh": "3ecf9622f3fc9fb82e73da4efe5eb324f3a37232c9c774f3c3212a8ea1038aa3",
+    "skills/offline-java-delivery/SKILL.md": "12edee422fe12f40cff8e0ea59e72183627b961323199717ab774431ce750312",
+    "tools/mvn_compile.json": "b9509aaa9879d10e74f53c228a045d1406b065c92e787065ca5ee0e41506c544",
+    "tools/mvn_package.json": "1bbf5c421e35f3fb995662185823fa6f7368c0694e711ebf51db4b1cf745d1e4",
+    "tools/mvn_test.json": "f4314c6a392855ecf708d9d0da99ede907547065f4e3d6c80562302efb5b84dc",
+    "tools/runtime_check.json": "0f4aed2df1faeb77107ee1466515e24212656a982c849ffb9834863bccd01c1c"
+  }
+}
