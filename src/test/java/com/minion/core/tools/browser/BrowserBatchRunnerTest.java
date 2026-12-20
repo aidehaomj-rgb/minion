@@ -8,6 +8,7 @@ import com.minion.core.tools.Workspace;
 import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.confirm.ConfirmUi;
 import com.minion.core.tools.confirm.FakeConfirmUi;
+import com.minion.core.tools.system.SleepInhibitor;
 import com.minion.core.tools.plugin.BrowserConfig;
 import com.minion.core.tools.plugin.BrowserManager;
 import org.junit.After;
@@ -413,6 +414,20 @@ public class BrowserBatchRunnerTest {
         assertTrue("做成的那一行记着产出：" + state.rows.get(0).outputs, state.rows.get(0).outputs != null && state.rows.get(0).outputs.has("shot"));
         assertEquals("browser-flows/01.png", state.rows.get(0).outputs.get("shot").getAsString());
         assertTrue("失败的那一行没有产出：" + state.rows.get(1).outputs, state.rows.get(1).outputs == null || !state.rows.get(1).outputs.has("shot"));
+    }
+
+    @Test public void batchRunHoldsSleepLeaseDuringRowsAndReleasesAfter() throws Exception {
+        BrowserBatchInput in = input("month\n01\n");
+        BrowserBatchState state = state("sleep-batch", in);
+        final int[] inside = {0};
+        runner(60000).run(state, flow, in, null, new BrowserBatchRunner.Watch() {
+            @Override public boolean cancelled() { return false; }
+            @Override public void progressed(BrowserBatchState progressed) {
+                inside[0] = SleepInhibitor.shared().activeCount();
+            }
+        });
+        assertTrue("批量执行期间应持有防休眠计数，实际=" + inside[0], inside[0] > 0);
+        assertEquals("批量结束后必须归零", 0, SleepInhibitor.shared().activeCount());
     }
 
     /** 等到条件成立（最多 timeoutMs）；返回最后成没成 */

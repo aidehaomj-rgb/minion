@@ -7,6 +7,7 @@ import com.minion.core.tools.SchemaGenerator;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.system.SleepInhibitor;
 
 import java.util.Map;
 import java.util.function.LongPredicate;
@@ -114,6 +115,8 @@ public final class ComputerBatch implements Tool {
             calls[i] = call(steps.get(i));
             if (calls[i].tool == null) return ToolResult.errorWithoutSideEffects("第 " + (i + 1) + " 步无效：" + calls[i].problem);
         }
+        SleepInhibitor.Lease sleepLease = SleepInhibitor.shared().lease();
+        try {
         JsonArray done = new JsonArray();
         String status = "completed";
         session.beginBatch();
@@ -166,6 +169,9 @@ public final class ComputerBatch implements Tool {
         ToolResult out = "completed".equals(status) ? ToolResult.success(report.toString()) : ToolResult.error(report.toString());
         if (state != null && state.images != null) out.images = state.images;
         return out;
+        } finally {
+            sleepLease.close();
+        }
     }
 
     /** returnState 的取值：不带 / none = ""（不取，保留既有兼容默认）；tree / diff / screenshot 原样；别的写法 = null（调用之前就拒绝） */

@@ -6,6 +6,7 @@ import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.AtomicFiles;
+import com.minion.core.tools.system.SleepInhibitor;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -89,6 +90,15 @@ final class BrowserBatchRunner {
 
     /** 在批量线程上调（同步）。返回时 {@code state.status} 是终态（completed / cancelled / failed / waiting）。 */
     void run(BrowserBatchState state, BrowserFlow flow, BrowserBatchInput input, BrowserFlowStepGate gate, Watch watch) {
+        SleepInhibitor.Lease sleepLease = SleepInhibitor.shared().lease();
+        try {
+            runInner(state, flow, input, gate, watch);
+        } finally {
+            sleepLease.close();
+        }
+    }
+
+    private void runInner(BrowserBatchState state, BrowserFlow flow, BrowserBatchInput input, BrowserFlowStepGate gate, Watch watch) {
         if (workspace == null) {
             state.status = BrowserBatchState.FAILED;
             state.note = "功能未配置工作区：批量作业的结果表没地方放";

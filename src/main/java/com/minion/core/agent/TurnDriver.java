@@ -23,6 +23,7 @@ import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.confirm.ConfirmGate;
+import com.minion.core.tools.system.SleepInhibitor;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -183,8 +184,10 @@ final class TurnDriver {
         agentLoop.scheduledBrowser=job!=null&&job.grants!=null
                 &&(AutomationGrants.has(job.grants,AutomationGrants.BROWSER_READ)||AutomationGrants.has(job.grants,AutomationGrants.BROWSER_WRITE));
         agentLoop.pendingAutomation=automation;
+        SleepInhibitor.Lease sleepLease = SleepInhibitor.shared().lease();
         try{runUserTurn(input,null,forceNewTask);}
         finally{
+            sleepLease.close();
             agentLoop.executionGuard.clearScheduled();agentLoop.scheduledTurn=false;agentLoop.pendingAutomation=null;
             if(agentLoop.confirmGate!=null)agentLoop.confirmGate.setScheduledGrant(null);
             if(agentLoop.scheduledBrowser&&agentLoop.scheduledBrowserBlocker==null&&agentLoop.boundBrowserTool!=null){

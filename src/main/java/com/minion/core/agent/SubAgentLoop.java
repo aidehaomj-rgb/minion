@@ -11,6 +11,7 @@ import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.system.SleepInhibitor;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -313,6 +314,15 @@ public class SubAgentLoop {
     }
 
     public String run() {
+        SleepInhibitor.Lease sleepLease = SleepInhibitor.shared().lease();
+        try {
+            return runBody();
+        } finally {
+            sleepLease.close();
+        }
+    }
+
+    private String runBody() {
         runnerThread=Thread.currentThread();
         executionGuard.readLockWaitMillis(readLockWaitMs);   // 只读工具等主目录读锁的上限（主 Agent 跑长命令时不一直排队）
         finished=false;
