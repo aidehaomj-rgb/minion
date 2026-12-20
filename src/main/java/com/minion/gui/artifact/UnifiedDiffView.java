@@ -6,10 +6,13 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.ContentDisplay;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
+import javafx.scene.control.MenuItem;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
@@ -47,6 +50,15 @@ public final class UnifiedDiffView extends VBox {
     private final java.util.Map<LineDiff.Row, LineDiff.Hunk> hunkHeads = new java.util.IdentityHashMap<LineDiff.Row, LineDiff.Hunk>();
     /** 撑满可用高度（右侧栏那种整块区域用）；不设时按 visibleRows 定高 */
     private boolean fillHeight;
+    /** M4-B：行内批注（右键任意变更行打开编辑；已有批注的行尾显示「批注」标记，点击可改） */
+    private java.util.function.Function<LineDiff.Row, String> annotationLookup;
+    private LineAnnotationHandler annotationHandler;
+
+    /** 行内批注交互钩子：before/after 是相邻上下文（已清洗前的原始文本，由调用方清洗） */
+    public interface LineAnnotationHandler {
+        void annotate(LineDiff.Row row, List<String> before, List<String> after, String existing);
+        default void remove(LineDiff.Row row) { }
+    }
 
     public UnifiedDiffView(String oldText, String newText) {
         this(oldText, newText, VISIBLE_ROWS);
@@ -111,6 +123,50 @@ public final class UnifiedDiffView extends VBox {
         VBox.setVgrow(list, Priority.ALWAYS);
         list.setMaxHeight(Double.MAX_VALUE);
         render();
+    }
+
+    /** 设置每行已有批注的查询函数（null = 没有批注标记）；刷新时重新查询 */
+    public void setAnnotationLookup(java.util.function.Function<LineDiff.Row, String> lookup) {
+        this.annotationLookup = lookup;
+        if (list != null) list.refresh();
+    }
+
+    /** 设置行内批注交互（右键菜单 / 点击已有批注标记） */
+    public void setLineAnnotationHandler(LineAnnotationHandler handler) {
+        this.annotationHandler = handler;
+    }
+
+    /** 批注保存 / 删除后重绘行尾标记（不重算 diff） */
+    public void refreshAnnotations() {
+        if (list != null) list.refresh();
+    }
+
+    private String existingAnnotation(LineDiff.Row row) {
+        if (annotationLookup == null || row == null) return null;
+        try { return annotationLookup.apply(row); }
+        catch (RuntimeException ignored) { return null; }
+    }
+
+    private List<String> contextBefore(int index, int max) {
+        List<String> out = new java.util.ArrayList<String>();
+        if (last == null) return out;
+        for (int i = index - 1; i >= 0 && out.size() < max; i--) {
+            LineDiff.Row row = last.rows.get(i);
+            if (row.sign == '.') continue;
+            out.add(0, row.text);
+        }
+        return out;
+    }
+
+    private List<String> contextAfter(int index, int max) {
+        List<String> out = new java.util.ArrayList<String>();
+        if (last == null) return out;
+        for (int i = index + 1; i < last.rows.size() && out.size() < max; i++) {
+            LineDiff.Row row = last.rows.get(i);
+            if (row.sign == '.') continue;
+            out.add(row.text);
+        }
+        return out;
     }
 
     /** 界面上挂着操作的变更块，按出现顺序；没设操作时是空的 */
@@ -186,6 +242,10 @@ public final class UnifiedDiffView extends VBox {
         private final Label oldNo = new Label(), newNo = new Label(), mark = new Label();
         private final TextFlow text = new TextFlow();
         private final Hyperlink undo = new Hyperlink();
+        private final Label annotationMark = new Label();
+        private final ContextMenu rowMenu = new ContextMenu();
+        private final MenuItem annotateItem = new MenuItem("添加批注…");
+        private final MenuItem removeItem = new MenuItem("删除批注");
         private final HBox box = new HBox(oldNo, newNo, mark, text);
         private final Label skip = new Label();
 
@@ -200,6 +260,28 @@ public final class UnifiedDiffView extends VBox {
             undo.setFocusTraversable(false);
             undo.setOnAction(event -> {
                 if (hunkAction != null) hunkAction.accept((LineDiff.Hunk) undo.getUserData());
+            });
+            annotationMark.getStyleClass().add("diff-annotation-mark");
+            annotationMark.setTooltip(new Tooltip("查看或编辑这一行的批注"));
+            annotationMark.setOnMouseClicked(event -> {
+                invokeAnnotate();
+                event.consume();
+            });
+            annotateItem.setOnAction(event -> invokeAnnotate());
+            removeItem.setOnAction(event -> {
+                LineDiff.Row row = getItem();
+                if (row != null && annotationHandler != null) annotationHandler.remove(row);
+            });
+            rowMenu.getItems().addAll(annotateItem, removeItem);
+            setOnContextMenuRequested(event -> {
+                LineDiff.Row row = getItem();
+                if (row == null || row.sign == '.' || annotationHandler == null) return;
+                String existing = existingAnnotation(row);
+                annotateItem.setText(existing == null || existing.isEmpty() ? "添加批注…" : "编辑批注…");
+                removeItem.setVisible(existing != null && !existing.isEmpty());
+                if (getScene() != null && getScene().getWindow() != null) rowMenu.show(this, event.getScreenX(), event.getScreenY());
+                else invokeAnnotate();   // 无窗口的界面测试 / 离屏环境：直接走编辑回调
+                event.consume();
             });
             oldNo.setMinWidth(36);
             oldNo.setAlignment(Pos.CENTER_RIGHT);
@@ -241,6 +323,12 @@ public final class UnifiedDiffView extends VBox {
                 undo.setUserData(hunk);
                 box.getChildren().setAll(oldNo, newNo, mark, text, undo);
             }
+            String existing = existingAnnotation(row);
+            if (existing != null && !existing.trim().isEmpty()) {
+                annotationMark.setText("批注");
+                annotationMark.setTooltip(new Tooltip(existing.length() > 80 ? existing.substring(0, 79) + "…" : existing));
+                box.getChildren().add(annotationMark);
+            }
             setGraphic(box);
             if (row.sign == '-') getStyleClass().add("diff-row-del");
             else if (row.sign == '+') getStyleClass().add("diff-row-ins");
@@ -249,6 +337,13 @@ public final class UnifiedDiffView extends VBox {
         /** 这一行是不是一个挂着操作的变更块的开头；是就返回那个块 */
         private LineDiff.Hunk hunkOf(LineDiff.Row row) {
             return hunkAction == null ? null : hunkHeads.get(row);
+        }
+
+        private void invokeAnnotate() {
+            LineDiff.Row row = getItem();
+            if (row == null || row.sign == '.' || annotationHandler == null) return;
+            int index = getIndex();
+            annotationHandler.annotate(row, contextBefore(index, 2), contextAfter(index, 2), existingAnnotation(row));
         }
 
         /** 行内三段：公共前缀、变化部分、公共后缀；超长行截断 */

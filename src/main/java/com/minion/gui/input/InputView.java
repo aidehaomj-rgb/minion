@@ -915,6 +915,20 @@ public class InputView extends VBox {
         if(input.getCaretPosition()<0)input.positionCaret(input.getLength());
     }
 
+    /** M4-B：把变更 Diff 的批注整理文本送入当前会话输入框（保留已有草稿并追加；不自动发送，由用户确认） */
+    public boolean prefillPrompt(String text) {
+        if(text==null||text.trim().isEmpty())return false;
+        if(!Platform.isFxApplicationThread()){Platform.runLater(()->prefillPrompt(text));return true;}
+        SessionHandle h=current;
+        if(h==null||h.deleted)return false;
+        String existing=input.getText()==null?"":input.getText();
+        String separator=existing.trim().isEmpty()?"":"\n\n";
+        input.setText(existing+separator+text);
+        input.positionCaret(input.getText().length());
+        focusInput();
+        return true;
+    }
+
     private static boolean containsNode(Node parent,Node possibleChild){
         for(Node node=possibleChild;node!=null;node=node.getParent())if(node==parent)return true;
         return false;

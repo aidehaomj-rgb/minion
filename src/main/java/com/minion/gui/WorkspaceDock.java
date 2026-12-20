@@ -66,6 +66,12 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
     }
 
     private SessionHandle owner;
+    private java.util.function.Predicate<String> promptSink;
+    /** M4-B：把「变更」Diff 里的批注整理文本送入当前会话输入框（由 MainWindow 接到 InputView.prefillPrompt） */
+    void setPromptSink(java.util.function.Predicate<String> sink){
+        this.promptSink=sink;
+        if(changes!=null)changes.setPromptSink(sink);
+    }
     void setSession(SessionHandle handle){
         if(owner==handle)return;
         owner=handle;

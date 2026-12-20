@@ -2,6 +2,7 @@ package com.minion.gui;
 
 import com.minion.core.diff.HunkRevert;
 import com.minion.core.diff.LineDiff;
+import com.minion.core.diff.DiffAnnotations;
 import com.minion.core.tools.AtomicFiles;
 import com.minion.core.tools.TextFiles;
 import com.minion.core.tools.dev.GitCommand;
@@ -52,6 +53,10 @@ final class WorkspaceChangesPane extends BorderPane {
     /** 差异读取单独计数：与列表刷新共用一个代次时，用户在刷新途中点另一行会让那次刷新的结果被丢弃，状态栏停在“正在读取…” */
     private volatile long diffGeneration;
     private volatile long restoreGeneration;
+    /** M4-B：变更行内批注（只存在内存；按当前会话的变更面板保留，切换会话清空） */
+    private final DiffAnnotations annotations = new DiffAnnotations();
+    private final Button sendAnnotations = new Button("发给 Agent 修正");
+    private java.util.function.Predicate<String> promptSink;
 
     WorkspaceChangesPane(java.util.function.Consumer<Path> open){
         this.open=open;
@@ -66,9 +71,12 @@ final class WorkspaceChangesPane extends BorderPane {
         Button copyDiff=new Button("复制差异");
         copyDiff.disableProperty().bind(Bindings.isNull(diffView));
         copyDiff.setOnAction(e->copyDiff());
+        sendAnnotations.setTooltip(new Tooltip("把批注按文件 / 行号 / 上下文整理后送入当前会话输入框"));
+        sendAnnotations.setDisable(true);
+        sendAnnotations.setOnAction(e->sendAnnotationsToInput());
         status.getStyleClass().add("artifact-meta");
         Region spacer=new Region();HBox.setHgrow(spacer,Priority.ALWAYS);
-        HBox tools=new HBox(8,new Label("Git 变更"),status,spacer,refresh,openFile,restoreFile,copyDiff);
+        HBox tools=new HBox(8,new Label("Git 变更"),status,spacer,refresh,openFile,restoreFile,copyDiff,sendAnnotations);
         tools.setAlignment(Pos.CENTER_LEFT);setTop(tools);
         filter.setPromptText("筛选文件…");
         filter.textProperty().addListener((o,a,b)->refilter());
@@ -84,16 +92,21 @@ final class WorkspaceChangesPane extends BorderPane {
         diffHost.getChildren().add(placeholder);
         SplitPane split=new SplitPane(files,diffHost);split.setDividerPositions(.32);
         setCenter(split);
-        Label hint=new Label("回滚都要先确认，动手前留底到 .minion/restore-backup：还原所选 = 整个文件回到最近一次提交；块上的「回滚此块」= 只撤销那一处。");
+        Label hint=new Label("回滚都要先确认，动手前留底到 .minion/restore-backup：还原所选 = 整个文件回到最近一次提交；块上的「回滚此块」= 只撤销那一处。右键任意变更行可写批注，再点「发给 Agent 修正」按文件/行号/上下文整理到当前会话输入框。");
         hint.setWrapText(true);hint.getStyleClass().add("artifact-meta");
         setBottom(new VBox(6,filter,group,hint));
     }
 
     void setSession(SessionHandle handle){
+        if(handle==null||this.handle!=handle){annotations.clear();updateAnnotationButton();}
         this.handle=handle;
         restoreGeneration++;
         refresh(null);
     }
+
+    void setPromptSink(java.util.function.Predicate<String> sink){this.promptSink=sink;}
+
+    DiffAnnotations annotations(){return annotations;}
 
     void refresh(){refresh(null);}
 
@@ -266,12 +279,107 @@ final class WorkspaceChangesPane extends BorderPane {
         shown=change;workingSeen=content.working;headSeen=content.head;
         UnifiedDiffView fresh=new UnifiedDiffView(content.before,content.after);
         fresh.fillHeight();
+        final Change target=change;
+        fresh.setAnnotationLookup(row->{
+            DiffAnnotations.Annotation found=annotations.get(target.repoRelative,row.oldNumber,row.newNumber);
+            return found==null?null:found.comment;
+        });
+        fresh.setLineAnnotationHandler(new UnifiedDiffView.LineAnnotationHandler(){
+            @Override public void annotate(LineDiff.Row row,List<String> before,List<String> after,String existing){
+                editAnnotation(target,row,before,after,existing);
+            }
+            @Override public void remove(LineDiff.Row row){
+                if(shown!=target)return;
+                if(annotations.remove(target.repoRelative,row.oldNumber,row.newNumber)){
+                    refreshAnnotationMarks();
+                    status.setText("已删除批注（剩余 "+annotations.size()+" 条）");
+                }
+            }
+        });
         // 块级回滚只给“提交里有、工作区里也有、不是未跟踪”的文件：其余情况整文件还原就够了
         if(content.head!=null&&Files.isRegularFile(change.path)&&!change.code.contains("?"))
             fresh.setHunkAction("回滚此块",hunk->revertHunk(change,hunk));
         diffView.set(fresh);
         setPlaceholder(false);
         diffHost.getChildren().add(fresh);
+    }
+
+    // ==================== M4-B：Diff 行内批注 ====================
+
+    private void editAnnotation(final Change target,final LineDiff.Row row,List<String> before,List<String> after,String existing){
+        if(shown!=target||row==null||row.sign=='.')return;
+        final long ticket=diffGeneration;
+        final TextArea area=new TextArea(existing==null?"":existing);
+        area.setWrapText(true);
+        area.setPrefRowCount(3);
+        area.setPromptText("写一句希望 Agent 怎么改（最多 "+DiffAnnotations.MAX_COMMENT_CHARS+" 字）");
+        Dialog<String> dialog=new Dialog<String>();
+        dialog.setTitle("变更行批注");
+        dialog.setHeaderText(target.repoRelative+" · "+(row.newNumber>0?"新行 "+row.newNumber:row.oldNumber>0?"旧行 "+row.oldNumber:"行 ?"));
+        dialog.getDialogPane().setContent(new VBox(6,new Label("批注（可编辑/保存/取消，最多 "+DiffAnnotations.MAX_COMMENT_CHARS+" 字）："),area));
+        dialog.getDialogPane().getButtonTypes().addAll(ButtonType.CANCEL,ButtonType.OK);
+        dialog.setResultConverter(button->button==ButtonType.OK?area.getText():null);
+        Theme.style(dialog);
+        try{if(getScene()!=null&&getScene().getWindow()!=null)dialog.initOwner(getScene().getWindow());}catch(Exception ignored){ }
+        Optional<String> result=dialog.showAndWait();
+        if(!result.isPresent())return;   // 取消：不改动已有批注
+        if(ticket!=diffGeneration||shown!=target){
+            status.setText("对照已切换，批注未保存；请重新打开该文件后再写");
+            return;
+        }
+        applyAnnotation(target,row,result.get(),before,after);
+    }
+
+    /** 纯逻辑 / 测试入口：清洗并保存一条批注，刷新行尾标记与按钮状态 */
+    boolean applyAnnotation(Change target,LineDiff.Row row,String rawComment,List<String> before,List<String> after){
+        if(target==null||row==null||row.sign=='.'){
+            status.setText("请选择一条变更行后再写批注");
+            return false;
+        }
+        DiffAnnotations.Annotation annotation=DiffAnnotations.of(target.repoRelative,row.oldNumber,row.newNumber,
+                row.text,rawComment,before,after);
+        if(annotation==null){
+            status.setText("批注不能为空（或这一行没有可定位的行号）");
+            return false;
+        }
+        if(annotations.put(annotation)==null){
+            status.setText("批注数量已达上限（"+DiffAnnotations.MAX_ANNOTATIONS+" 条）");
+            return false;
+        }
+        refreshAnnotationMarks();
+        status.setText("已保存批注（共 "+annotations.size()+" 条）；可点「发给 Agent 修正」");
+        return true;
+    }
+
+    private void refreshAnnotationMarks(){
+        UnifiedDiffView view=diffView.get();
+        if(view!=null)view.refreshAnnotations();
+        updateAnnotationButton();
+    }
+
+    private void updateAnnotationButton(){
+        boolean empty=annotations.isEmpty();
+        sendAnnotations.setDisable(empty);
+        sendAnnotations.setTooltip(new Tooltip(empty?"还没有批注：右键变更行写一句批注"
+                :"把 "+annotations.size()+" 条批注按文件 / 行号 / 上下文整理到当前会话输入框"));
+    }
+
+    /** 一键把批注整理成结构化文本送入当前会话输入框（不自动发送，由用户确认后发送） */
+    boolean sendAnnotationsToInput(){
+        if(annotations.isEmpty()){status.setText("还没有批注：右键变更行先写一句");return false;}
+        SessionHandle current=handle;
+        if(current==null||current.deleted||current.session==null){
+            status.setText("当前会话已关闭或未打开，批注只保留在内存中");
+            return false;
+        }
+        String prompt=annotations.formatForAgent();
+        if(prompt.isEmpty()){status.setText("还没有可发送的批注");return false;}
+        if(promptSink==null||!promptSink.test(prompt)){
+            status.setText("批注已整理好，但当前输入框不可用（请先打开一个对话）");
+            return false;
+        }
+        status.setText("已把 "+annotations.size()+" 条批注整理到当前会话输入框，请确认后发送");
+        return true;
     }
 
     private void setPlaceholder(boolean on){
