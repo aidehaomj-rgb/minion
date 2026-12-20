@@ -80,6 +80,7 @@ public class WindowToolUiaTest {
             @Override public String get(Pointer hwnd) { return written.isEmpty() ? "" : written.get(written.size() - 1); }
         };
         tool.hitTest = (x, y, root) -> { belongsCalls.incrementAndGet(); return pointBelongs; };
+        tool.belongsToRoot = (child, root) -> true;
         return tool;
     }
 

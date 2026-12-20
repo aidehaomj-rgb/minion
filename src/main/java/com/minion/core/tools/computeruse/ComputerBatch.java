@@ -13,16 +13,34 @@ import java.util.function.LongPredicate;
 
 /** 桌面短批次：只编排现有工具，整批确认、逐步审计，失败/不确定/中断即停。 */
 public final class ComputerBatch implements Tool {
+    interface BackgroundSettler { boolean settle(long hwnd, long timeoutMs); }
+    static final long DEFAULT_BACKGROUND_SETTLE_MS = 1000;
     private final Map<String, Tool> tools;
     private final ComputerUseSession session;
     private final LongPredicate settler;
+    private final BackgroundSettler backgroundSettler;
     private final long settleTimeoutMs;
+    private final long backgroundSettleMs;
 
     public ComputerBatch(Map<String, Tool> tools, ComputerUseSession session) {
-        this(tools, session, ActionSettler.desktop()::settle, 1500);
+        this(tools, session, ActionSettler.desktop()::settle, ComputerBatch::defaultBackgroundSettle, 1500,
+                DEFAULT_BACKGROUND_SETTLE_MS);
     }
     ComputerBatch(Map<String, Tool> tools, ComputerUseSession session, LongPredicate settler, long settleTimeoutMs) {
-        this.tools = tools; this.session = session; this.settler = settler; this.settleTimeoutMs = settleTimeoutMs;
+        this(tools, session, settler, ComputerBatch::defaultBackgroundSettle, settleTimeoutMs,
+                Math.min(DEFAULT_BACKGROUND_SETTLE_MS, Math.max(1, settleTimeoutMs)));
+    }
+    ComputerBatch(Map<String, Tool> tools, ComputerUseSession session, LongPredicate settler,
+                  BackgroundSettler backgroundSettler, long settleTimeoutMs, long backgroundSettleMs) {
+        this.tools = tools; this.session = session; this.settler = settler;
+        this.backgroundSettler = backgroundSettler == null ? ComputerBatch::defaultBackgroundSettle : backgroundSettler;
+        this.settleTimeoutMs = settleTimeoutMs;
+        this.backgroundSettleMs = Math.max(1, Math.min(backgroundSettleMs, 10000));
+    }
+
+    private static boolean defaultBackgroundSettle(long hwnd, long timeoutMs) {
+        if (hwnd <= 0) return false;
+        return ActionSettler.background(hwnd).settle(timeoutMs);
     }
 
     @Override public String name() { return "ComputerBatch"; }
@@ -30,16 +48,20 @@ public final class ComputerBatch implements Tool {
         return "桌面短批次（1–20 步）。steps 每项为 {tool:Mouse/Keyboard/Window/Screen,args:{...}}；"
                 + "整批按步骤风险确认，复用各工具观察校验和审计，逐步等待桌面静置；首个失败、静置超时、人工接管或中断即停，后续 not_executed。"
                 + "坐标用 observationId，$latestObservation/$latestInput 引用执行器当前目标；同前台且 10 秒内的批次观察可复用，切窗、超时或批次结束即失效。"
+                + "后台静默步骤（Window 动作带 background=true）按目标窗口有效 / 未假死 / 未最小化做有界短等待，不走前台静默采样。"
                 + "returnState=tree：批次停下来之后自动取一次当前前台窗口的 ui_tree，结果放在 state 里带回（returnState=screenshot 取全屏截图，图片一并带回），"
-                + "省掉每批之后单独再观察一轮；不带或 none 不取，用户中断的那一批不取。取回的观察照常带 observationId，可以直接接着用。";
+                + "省掉每批之后单独再观察一轮；可选 returnHwnd 指定 returnState=tree 的目标窗口；不带或 none 不取，用户中断的那一批不取。取回的观察照常带 observationId，可以直接接着用。";
     }
     @Override public JsonObject schema() {
-        JsonObject out = SchemaGenerator.objectSchema(description(), new String[]{"steps", "returnState"}, new String[]{"steps"});
+        JsonObject out = SchemaGenerator.objectSchema(description(), new String[]{"steps", "returnState", "returnHwnd"}, new String[]{"steps"});
         JsonObject step = new JsonObject(); step.addProperty("type", "object");
         out.getAsJsonObject("properties").getAsJsonObject("steps").add("items", step);
         JsonObject state = new JsonObject(); state.addProperty("type", "string");
         state.addProperty("description", "none（默认，不取）| tree（批次结束后取当前前台窗口的 ui_tree）| screenshot（取全屏截图）");
         out.getAsJsonObject("properties").add("returnState", state);
+        JsonObject returnHwnd = new JsonObject(); returnHwnd.addProperty("type", "string");
+        returnHwnd.addProperty("description", "可选：returnState=tree 时指定目标窗口句柄（十进制或 0x 十六进制），不传就是当前前台窗口");
+        out.getAsJsonObject("properties").add("returnHwnd", returnHwnd);
         return out;
     }
     @Override public boolean isReadOnly(JsonObject args) {
@@ -78,6 +100,11 @@ public final class ComputerBatch implements Tool {
             return ToolResult.errorWithoutSideEffects("ComputerBatch 需要 1–20 个 steps");
         String kind = stateKind(args);
         if (kind == null) return ToolResult.errorWithoutSideEffects("returnState 只能是 none / tree / screenshot");
+        if (args != null && args.has("returnHwnd")) {
+            JsonElement rawHandle = args.get("returnHwnd");
+            if (rawHandle != null && !rawHandle.isJsonNull() && !rawHandle.isJsonPrimitive())
+                return ToolResult.errorWithoutSideEffects("returnHwnd 必须是窗口句柄字符串（十进制或 0x 十六进制），不接受数组 / 对象");
+        }
         if (!kind.isEmpty() && tools.get("tree".equals(kind) ? "Window" : "Screen") == null)
             return ToolResult.errorWithoutSideEffects("returnState=" + kind + "：这一组桌面工具里没有 " + ("tree".equals(kind) ? "Window" : "Screen") + "，带不回最新界面");
         ToolCall[] calls = new ToolCall[steps.size()];
@@ -103,12 +130,19 @@ public final class ComputerBatch implements Tool {
                     status = "failed"; notExecuted(done, i + 1, calls, "动态观察不可用"); break;
                 }
                 try {
+                    boolean background = backgroundStep(call);
+                    long backgroundHwnd = background ? targetHandle(call.args) : 0;
                     ToolResult result = call.tool.execute(call.args);
                     row.addProperty("status", result.ok ? "executed" : "failed");
                     row.addProperty("ok", result.ok); row.addProperty("output", brief(result.output));
                     done.add(row);
                     if (!result.ok) { status = "failed"; notExecuted(done, i + 1, calls, "前一步失败"); break; }
-                    if (!call.tool.isReadOnly(call.args) && !settler.test(settleTimeoutMs)) {
+                    boolean settled = true;
+                    if (!call.tool.isReadOnly(call.args)) {
+                        settled = background ? backgroundSettler.settle(backgroundHwnd, backgroundSettleMs)
+                                : settler.test(settleTimeoutMs);
+                    }
+                    if (!settled) {
                         session.markUncertain(call.tool.name() + ":" + ToolArguments.text(call.args, "action", ""));
                         row.addProperty("status", "uncertain"); row.addProperty("settled", false);
                         status = "uncertain"; notExecuted(done, i + 1, calls, "上一步静置未确认"); break;
@@ -122,7 +156,7 @@ public final class ComputerBatch implements Tool {
             }
         } finally { session.endBatch(); }
         JsonObject report = new JsonObject(); report.addProperty("status", status); report.add("steps", done);
-        ToolResult state = trailingState(kind, status);
+        ToolResult state = trailingState(kind, status, args);
         if (state != null) {
             JsonObject carried = new JsonObject(); carried.addProperty("kind", kind); carried.addProperty("ok", state.ok);
             carried.addProperty("output", state.output); report.add("state", carried);
@@ -144,9 +178,13 @@ public final class ComputerBatch implements Tool {
      * 失败、静置超时、等人处理之后也取——这时正需要看一眼界面；用户中断的那一批不取（线程已经被要求停下了）。
      * 只读，走的是装配进来的那一个工具（生产环境带审计包装）。
      */
-    private ToolResult trailingState(String kind, String status) {
+    private ToolResult trailingState(String kind, String status, JsonObject args) {
         if (kind.isEmpty() || "cancelled".equals(status)) return null;
         JsonObject call = new JsonObject(); call.addProperty("action", "tree".equals(kind) ? "ui_tree" : "screenshot");
+        if ("tree".equals(kind)) {
+            String returnHwnd = ToolArguments.text(args, "returnHwnd", "").trim();
+            if (!returnHwnd.isEmpty()) call.addProperty("hwnd", returnHwnd);
+        }
         try {
             return tools.get("tree".equals(kind) ? "Window" : "Screen").execute(call);
         } catch (Exception problem) {
@@ -177,6 +215,19 @@ public final class ComputerBatch implements Tool {
             args.addProperty("inputTargetId", id);
         }
         return null;
+    }
+
+    private static boolean backgroundStep(ToolCall call) {
+        Boolean background = ComputerUseSession.backgroundFlag(call.args);
+        return background != null && background;
+    }
+
+    /** 后台静默步骤的目标窗口句柄：从执行前的观察里取（执行成功后观察会被作废）。 */
+    private long targetHandle(JsonObject args) {
+        String observationId = ToolArguments.text(args, "observationId", "").trim();
+        if (observationId.isEmpty()) return 0;
+        ComputerUseSession.Observation observation = session.observation(observationId);
+        return observation == null ? 0 : observation.targetHandle;
     }
 
     private static JsonArray steps(JsonObject args) {

@@ -53,6 +53,7 @@ public final class UiaBridge implements UiaClient {
         String automationId = "";
         String className = "";
         String value = "";
+        String scroll = "";
 
         private Request(String op, long hwnd) {
             this.op = op;
@@ -75,6 +76,7 @@ public final class UiaBridge implements UiaClient {
             r.automationId = target == null || target.automationId == null ? "" : target.automationId;
             r.className = target == null || target.className == null ? "" : target.className;
             r.value = value == null ? "" : value;
+            if ("scroll".equals(op)) r.scroll = r.value;
             return r;
         }
 
@@ -88,6 +90,7 @@ public final class UiaBridge implements UiaClient {
             env.put("MINION_UIA_AUTOMATIONID", automationId);
             env.put("MINION_UIA_CLASS", className);
             env.put("MINION_UIA_VALUE", value);
+            env.put("MINION_UIA_SCROLL", scroll);
         }
     }
 
@@ -368,16 +371,16 @@ public final class UiaBridge implements UiaClient {
         if (operation < 0) throw new IllegalStateException("UIA 脚本缺少操作入口");
         String prefix = oneShot.substring(0, operation), body = oneShot.substring(operation);
         String oldFail = "function Fail([string]$m) {\n"
-                + "  $script:w.WriteLine('E' + $script:TAB + (Clean $m))\n"
-                + "  $script:w.WriteLine('Z')\n"
-                + "  $script:w.Flush()\n"
-                + "  exit 1\n"
+                + "$script:w.WriteLine('E' + $script:TAB + (Clean $m))\n"
+                + "$script:w.WriteLine('Z')\n"
+                + "$script:w.Flush()\n"
+                + "exit 1\n"
                 + "}";
         prefix = prefix.replace(oldFail, "function Fail([string]$m) { throw $m }");
-        body = body.replace("  Fail ($_.Exception.Message)",
-                "  $script:w.WriteLine('E' + $script:TAB + (Clean $_.Exception.Message))");
+        body = body.replace("Fail ($_.Exception.Message)",
+                "$script:w.WriteLine('E' + $script:TAB + (Clean $_.Exception.Message))");
         return prefix + "function Invoke-MinionRequest {\n" + body + "\n}\n"
-                + "$names = @('OP','HWND','DEPTH','MAX','RUNTIME','TYPE','AUTOMATIONID','CLASS','VALUE')\n"
+                + "$names = @('OP','HWND','DEPTH','MAX','RUNTIME','TYPE','AUTOMATIONID','CLASS','VALUE','SCROLL')\n"
                 + "while (($line = [Console]::In.ReadLine()) -ne $null) {\n"
                 + "  if ($line -eq '__MINION_CLOSE__') { break }\n"
                 + "  $parts = $line.Split([char]9)\n"
@@ -391,7 +394,12 @@ public final class UiaBridge implements UiaClient {
 
     static String script() {
         StringBuilder sb = new StringBuilder();
-        for (String line : SCRIPT) sb.append(line).append('\n');
+        // 行首缩进只为人眼可读：输出时去掉，省下的字符给 SCRIPT_LIMIT 留余量（PowerShell 不靠缩进定语句）。
+        for (String line : SCRIPT) {
+            int start = 0;
+            while (start < line.length() && (line.charAt(start) == ' ' || line.charAt(start) == '\t')) start++;
+            sb.append(line.substring(start)).append('\n');
+        }
         return sb.toString();
     }
 
@@ -432,6 +440,7 @@ public final class UiaBridge implements UiaClient {
         "  if ($c.TryGetCachedPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $s = $s + 'Toggle,' }",
         "  if ($c.TryGetCachedPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $s = $s + 'Select,' }",
         "  if ($c.TryGetCachedPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { $s = $s + 'Expand,' }",
+        "  if ($c.TryGetCachedPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$p)) { $s = $s + 'Scroll,' }",
         "  return ($x, $y, $bw, $bh, $s, $c.Cached.IsEnabled, $c.Cached.IsOffscreen)",
         "}",
         "function Line([string]$tag, [string]$ref, $d, [string]$rid, $c) {",
@@ -471,6 +480,7 @@ public final class UiaBridge implements UiaClient {
         "  [void]$cr.Add([System.Windows.Automation.TogglePattern]::Pattern)",
         "  [void]$cr.Add([System.Windows.Automation.SelectionItemPattern]::Pattern)",
         "  [void]$cr.Add([System.Windows.Automation.ExpandCollapsePattern]::Pattern)",
+        "  [void]$cr.Add([System.Windows.Automation.ScrollPattern]::Pattern)",
         "  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker",
         "  $rootRid = ''",
         "  try { $rootRid = Rid $root } catch { $rootRid = '' }",
@@ -582,6 +592,21 @@ public final class UiaBridge implements UiaClient {
         "      if (-not $f.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { Fail 'no ExpandCollapsePattern' }",
         "      if ($op -eq 'expand') { $p.Expand() } else { $p.Collapse() }",
         "      $w.WriteLine('R' + $TAB + ($op + ':' + $p.Current.ExpandCollapseState))",
+        "    }",
+        "    if ($op -eq 'scroll') {",
+        "      $p = $null",
+        "      if (-not $f.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$p)) { Fail 'no ScrollPattern' }",
+        "      $q = ([string]$env:MINION_UIA_SCROLL).Split(':')",
+        "      $n = 3; if ($q.Length -gt 1) { [void][int]::TryParse($q[1], [ref]$n) }",
+        "      if ($n -lt 1) { $n = 1 }; if ($n -gt 30) { $n = 30 }",
+        "      $h = [System.Windows.Automation.ScrollAmount]::NoAmount; $v = $h",
+        "      if ($q[0] -eq 'down') { $v = [System.Windows.Automation.ScrollAmount]::SmallIncrement }",
+        "      elseif ($q[0] -eq 'up') { $v = [System.Windows.Automation.ScrollAmount]::SmallDecrement }",
+        "      elseif ($q[0] -eq 'right') { $h = [System.Windows.Automation.ScrollAmount]::SmallIncrement }",
+        "      elseif ($q[0] -eq 'left') { $h = [System.Windows.Automation.ScrollAmount]::SmallDecrement }",
+        "      else { Fail 'bad direction' }",
+        "      for ($i = 0; $i -lt $n; $i++) { $p.Scroll($h, $v) }",
+        "      $w.WriteLine('R' + $TAB + ('scroll:' + $p.Current.VerticalScrollPercent + '/' + $p.Current.HorizontalScrollPercent))",
         "    }",
         "    if ($op -eq 'setValue') {",
         "      $p = $null",

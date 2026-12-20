@@ -32,11 +32,20 @@ public final class ComputerUseAuditor implements Tool {
 
     private ComputerUseAuditor(Tool delegate, ComputerUseConfig config,
             java.util.concurrent.atomic.AtomicInteger actionCounter, ComputerUseSession session) {
+        this(delegate, config, actionCounter, session, new ComputerAppPolicy(config));
+    }
+
+    ComputerUseAuditor(Tool delegate, ComputerUseConfig config, ComputerUseSession session, ComputerAppPolicy appPolicy) {
+        this(delegate, config, session == null ? config.actionCounter() : session.actionCounter(), session, appPolicy);
+    }
+
+    private ComputerUseAuditor(Tool delegate, ComputerUseConfig config,
+            java.util.concurrent.atomic.AtomicInteger actionCounter, ComputerUseSession session, ComputerAppPolicy appPolicy) {
         this.delegate = delegate;
         this.config = config;
         this.actionCounter = actionCounter;
         this.session = session;
-        this.appPolicy = new ComputerAppPolicy(config);
+        this.appPolicy = appPolicy == null ? new ComputerAppPolicy(config) : appPolicy;
     }
 
     @Override public String name() { return delegate.name(); }
@@ -68,7 +77,8 @@ public final class ComputerUseAuditor implements Tool {
                 ? args.get("action").getAsString() : "";
         int max = config.maxActionsPerSessionSafe();
         if (max > 0 && actionCounter.incrementAndGet() > max) {
-            DiagnosticLog.tool(name(), 0, false, "action=" + action + " | rejected=action_limit(" + max + ")");
+            DiagnosticLog.tool(name(), 0, false, "action=" + action + " | rejected=action_limit(" + max + ")"
+                    + backgroundAuditSuffix(args));
             return ToolResult.error("computeruse 动作已达上限（maxActionsPerSession=" + max
                     + "）：本会话累计已执行 " + max + " 次计算机使用动作，本次未执行。"
                     + "如需继续，请在 tools.json 调大 computeruse.maxActionsPerSession 或新建会话");
@@ -78,12 +88,13 @@ public final class ComputerUseAuditor implements Tool {
         try {
             result = delegate.execute(args);
             DiagnosticLog.tool(name(), System.currentTimeMillis() - start, result.ok,
-                    "action=" + action + " | args=" + argsSummary(args) + " | 前台=" + Win32Gui.foregroundTitle());
+                    "action=" + action + " | args=" + argsSummary(args) + " | 前台=" + Win32Gui.foregroundTitle()
+                            + backgroundAuditSuffix(args));
             return result;
         } catch (Exception e) {
             DiagnosticLog.tool(name(), System.currentTimeMillis() - start, false,
                     "action=" + action + " | exception=" + e.getClass().getSimpleName() + ": " + e.getMessage()
-                            + " | 前台=" + Win32Gui.foregroundTitle());
+                            + " | 前台=" + Win32Gui.foregroundTitle() + backgroundAuditSuffix(args));
             throw e;
         } finally {
             // 默认作废旧观察；只有 ComputerBatch 内同前台且 10 秒内的普通动作可复用。
@@ -102,8 +113,50 @@ public final class ComputerUseAuditor implements Tool {
         String paused = session.automationProblem();
         if (paused != null) return paused;
         if ("LaunchApp".equals(name())) return null;
+        if (backgroundWindowAction(args)) {
+            long handle = targetHandle(args);
+            if (handle <= 0)
+                return "后台静默观察已失效或缺少目标窗口绑定（可能被急停 / 新观察作废）；写动作未执行，请重新 Window(action=ui_tree)";
+            return appPolicy.problemForWindow(handle);
+        }
         return appPolicy.problem();
     }
+
+    private boolean backgroundWindowAction(JsonObject args) {
+        if (!"Window".equals(name())) return false;
+        Boolean background = ComputerUseSession.backgroundFlag(args);
+        if (background == null || !background) return false;
+        String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
+                ? args.get("action").getAsString() : "";
+        return java.util.Arrays.asList("ui_invoke", "ui_set_value", "ui_toggle", "ui_select",
+                "ui_expand", "ui_collapse", "ui_scroll").contains(action);
+    }
+
+    private long targetHandle(JsonObject args) {
+        String observationId = args != null && args.has("observationId") && args.get("observationId").isJsonPrimitive()
+                ? args.get("observationId").getAsString().trim() : "";
+        if (delegate instanceof WindowTool) {
+            long handle = ((WindowTool) delegate).targetHandleFor(observationId);
+            if (handle > 0) return handle;
+        }
+        if (session != null && !observationId.isEmpty()) {
+            ComputerUseSession.Observation observation = session.observation(observationId);
+            if (observation != null) return observation.targetHandle;
+        }
+        return 0;
+    }
+
+    private String backgroundAuditSuffix(JsonObject args) {
+        Boolean background = ComputerUseSession.backgroundFlag(args);
+        if (background == null || !background) return "";
+        StringBuilder out = new StringBuilder(" | background=true");
+        if ("Window".equals(name())) {
+            long handle = targetHandle(args);
+            if (handle > 0) out.append(" | targetHwnd=0x").append(Long.toHexString(handle));
+        }
+        return out.toString();
+    }
+
 
     /** 审计保留安全的动作和数值参数；任意其他字符串（尤其 text）只记长度，绝不记正文。 */
     private static String argsSummary(JsonObject args) {

@@ -32,6 +32,8 @@ public final class LaunchAppTool implements Tool {
     @Override public String riskDetail(JsonObject args) { return "启动批准的桌面程序 " + ToolArguments.text(args, "path", ""); }
 
     @Override public ToolResult execute(JsonObject args) {
+        String backgroundProblem = ComputerUseSession.backgroundRejection("LaunchApp", args);
+        if (backgroundProblem != null) return ToolResult.errorWithoutSideEffects(backgroundProblem);
         if (!"launch".equals(ToolArguments.text(args, "action", ""))) return ToolResult.errorWithoutSideEffects("action 必须是 launch");
         try {
             Path exe = Paths.get(ToolArguments.text(args, "path", "")).toRealPath();

@@ -58,6 +58,8 @@ public final class KeyboardTool implements Tool {
     @Override public boolean isHighRisk(JsonObject args) { return true; }   // 键盘输入一律确认
 
     @Override public ToolResult execute(JsonObject args) {
+        String backgroundProblem = ComputerUseSession.backgroundRejection("Keyboard", args);
+        if (backgroundProblem != null) return ToolResult.errorWithoutSideEffects(backgroundProblem);
         String action = str(args, "action");
         if (!"type".equals(action) && !"pressKey".equals(action))
             return ToolResult.errorWithoutSideEffects("action 必须是 type 或 pressKey");

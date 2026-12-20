@@ -1,6 +1,7 @@
 package com.minion.core.tools.computeruse;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonElement;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.ToolResult;
@@ -25,8 +26,11 @@ import java.util.Set;
  *  list 与 ui_tree 只读；激活低干扰；移动、缩放、置顶、关闭和三个控件操作是高危（走确认）。 */
 public final class WindowTool implements Tool {
     private static final List<String> CONTROL_ACTIONS = Arrays.asList("click_control", "ui_invoke", "ui_set_value",
-            "ui_toggle", "ui_select", "ui_expand", "ui_collapse");
-    private static final String ACTION_LIST = "list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close/ui_tree/ui_find/click_control/ui_invoke/ui_set_value/ui_toggle/ui_select/ui_expand/ui_collapse";
+            "ui_toggle", "ui_select", "ui_expand", "ui_collapse", "ui_scroll");
+    /** 允许 background=true 静默执行的控件动作（不切前台、不动鼠标、不回退物理点击）。 */
+    private static final List<String> BACKGROUND_ACTIONS = Arrays.asList("ui_invoke", "ui_set_value",
+            "ui_toggle", "ui_select", "ui_expand", "ui_collapse", "ui_scroll");
+    private static final String ACTION_LIST = "list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close/ui_tree/ui_find/click_control/ui_invoke/ui_set_value/ui_toggle/ui_select/ui_expand/ui_collapse/ui_scroll";
     private static final int TREE_OUTPUT_LIMIT = 28000;
     /** 控件引用编号上限（与浏览器侧 e1–e9999 对齐）与单次最多控件数。 */
     static final int MAX_REF_NUMBER = 9999;
@@ -63,6 +67,11 @@ public final class WindowTool implements Tool {
     java.util.function.Supplier<Double> scale = Win32Gui::screenScale;
     java.util.function.BiPredicate<Win32Gui.WindowInfo, Boolean> topMost = Win32Gui::alwaysOnTop;
     java.util.function.Function<Win32Gui.WindowInfo, Win32Gui.ActivateStatus> activator = Win32Gui::activateWithStatus;
+    java.util.function.Predicate<Pointer> isWindow = Win32Gui::isWindow;
+    java.util.function.Predicate<Pointer> isHung = Win32Gui::isHung;
+    java.util.function.Predicate<Pointer> isIconic = Win32Gui::isIconic;
+    java.util.function.BiPredicate<Pointer, Pointer> belongsToRoot = Win32Gui::belongsToRoot;
+    java.util.function.Supplier<String> foregroundFingerprint = Win32Gui::foregroundFingerprint;
     ControlText text = new ControlText() {
         @Override public boolean set(Pointer hwnd, String value) { return Win32Gui.setControlText(hwnd, value); }
         @Override public String get(Pointer hwnd) { return Win32Gui.controlText(hwnd); }
@@ -96,16 +105,27 @@ public final class WindowTool implements Tool {
                 + "不用读整棵树；它是局部展示，下一次 ui_tree(diff=true) 会回退完整树并说明原因；ref 和 observationId 与同一时刻的 ui_tree 一致，命中的控件可以直接 click_control / ui_invoke / ui_set_value；"
                 + "action=click_control / ui_invoke / ui_set_value：按 ref 操作 ui_tree 里的控件（都要带同一个 observationId），"
                 + "click_control 点控件中心，ui_invoke 走 InvokePattern，ui_set_value 填入 value；ui_toggle / ui_select / ui_expand / ui_collapse 走对应 UIA Pattern 并回读状态。"
+                + "ui_scroll 走 UIA ScrollPattern（direction=up/down/left/right，amount=1-30，默认 3）并回读滚动位置。"
+                + "background=true（默认 false）可在不切前台、不动鼠标的情况下后台静默操作支持 Pattern 的控件或编辑框：仅支持 ui_invoke（必须支持 InvokePattern，绝不回退点击）、ui_set_value（优先 ValuePattern，无 Pattern 时只对属于该窗口的编辑框 WM_SETTEXT）、ui_toggle / ui_select / ui_expand / ui_collapse / ui_scroll；"
+                + "click_control、传统菜单项、窗口布局写动作（activate/move/resize/alwaysOnTop/close/maximize/restore/minimize）与最小化窗口不支持后台静默；执行前后前台若被目标程序自行抢占会如实提示。"
                 + "title 为标题子串（忽略大小写），hwnd 为 list 给出的窗口句柄。操作后可 Screen 截图或再 ui_tree 验证。";
     }
 
     @Override public JsonObject schema() {
         JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema(description(),
-                new String[]{"action", "title", "hwnd", "x", "y", "w", "h", "on", "ref", "observationId", "value", "depth", "maxControls", "prune", "diff", "maxResults"},
+                new String[]{"action", "title", "hwnd", "x", "y", "w", "h", "on", "ref", "observationId", "value", "depth", "maxControls", "prune", "diff", "maxResults", "background", "direction", "amount"},
                 new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");
-        for (String k : new String[]{"x", "y", "w", "h", "depth", "maxControls", "maxResults"}) props.getAsJsonObject(k).addProperty("type", "integer");
+        for (String k : new String[]{"x", "y", "w", "h", "depth", "maxControls", "maxResults", "amount"}) props.getAsJsonObject(k).addProperty("type", "integer");
         JsonObject on = new JsonObject(); on.addProperty("type", "boolean"); props.add("on", on);
+        JsonObject background = new JsonObject();
+        background.addProperty("type", "boolean");
+        background.addProperty("description", "是否后台静默执行（默认 false）：不切前台、不动鼠标；仅支持 Pattern / 编辑框类控件动作，click_control / 菜单项 / 窗口布局写动作 / 最小化窗口会被拒绝");
+        props.add("background", background);
+        JsonObject direction = new JsonObject();
+        direction.addProperty("type", "string");
+        direction.addProperty("description", "ui_scroll 的滚动方向：up / down / left / right");
+        props.add("direction", direction);
         JsonObject prune = new JsonObject();
         prune.addProperty("type", "boolean");
         prune.addProperty("description", "是否剪掉无名无交互的布局容器（默认 false 保留完整树；传 true 才剪枝，保留编辑框类控件）");
@@ -133,10 +153,20 @@ public final class WindowTool implements Tool {
     /** 确认卡上说明这次要对哪个控件做什么（ref 只有 ui_tree 之后才有意义）。 */
     @Override public String riskDetail(JsonObject args) {
         String a = str(args, "action"), ref = str(args, "ref");
-        if ("click_control".equals(a)) return "点击窗口里的控件 " + ref;
-        if ("ui_invoke".equals(a)) return "调用窗口里的控件 " + ref;
-        if ("ui_set_value".equals(a)) return "给窗口里的控件 " + ref + " 填入文本";
-        return null;
+        String base = null;
+        if ("click_control".equals(a)) base = "点击窗口里的控件 " + ref;
+        else if ("ui_invoke".equals(a)) base = "调用窗口里的控件 " + ref;
+        else if ("ui_set_value".equals(a)) base = "给窗口里的控件 " + ref + " 填入文本";
+        else if ("ui_toggle".equals(a)) base = "切换窗口里的控件 " + ref;
+        else if ("ui_select".equals(a)) base = "选中窗口里的控件 " + ref;
+        else if ("ui_expand".equals(a)) base = "展开窗口里的控件 " + ref;
+        else if ("ui_collapse".equals(a)) base = "折叠窗口里的控件 " + ref;
+        else if ("ui_scroll".equals(a)) base = "滚动窗口里的控件 " + ref;
+        if (base == null) return null;
+        Boolean background = backgroundValue(args);
+        if (background == null) return "参数类型异常（background 必须是布尔标量），按高危处理：" + base;
+        if (!background) return base;
+        return "【后台静默】" + base + "（目标窗口：「" + targetTitle(args) + "」）";
     }
 
     @Override public ToolResult execute(JsonObject args) {
@@ -154,8 +184,13 @@ public final class WindowTool implements Tool {
             return ToolResult.success(sb.toString());
         }
         if (!Arrays.asList("activate", "maximize", "restore", "minimize", "move", "resize", "alwaysOnTop", "close",
-                "ui_tree", "ui_find", "click_control", "ui_invoke", "ui_set_value", "ui_toggle", "ui_select", "ui_expand", "ui_collapse").contains(action))
+                "ui_tree", "ui_find", "click_control", "ui_invoke", "ui_set_value", "ui_toggle", "ui_select", "ui_expand", "ui_collapse", "ui_scroll").contains(action))
             return ToolResult.error("action 必须是 " + ACTION_LIST);
+        Boolean background = backgroundValue(args);
+        if (background == null)
+            return ToolResult.errorWithoutSideEffects("background 参数必须是布尔标量（true/false），不接受数组 / 对象；未执行");
+        if (background && !"ui_tree".equals(action) && !"ui_find".equals(action) && !CONTROL_ACTIONS.contains(action))
+            return ToolResult.errorWithoutSideEffects("动作 " + action + " 不支持 background=true 后台静默（窗口布局写动作会改变窗口状态）；未执行");
         if ("ui_tree".equals(action) || "ui_find".equals(action)) return uiTree(args);
         if (CONTROL_ACTIONS.contains(action)) return controlAction(action, args);
         Resolved target = resolve(str(args, "title"));
@@ -258,10 +293,19 @@ public final class WindowTool implements Tool {
         final Map<String, Entry> visibleByKey;
         /** 本次是否只是 ui_find 的局部展示（不能作为下一次 ui_tree(diff=true) 的模型已见基线） */
         final boolean partialView;
+        /** 读取控件树时目标窗口是否不在前台（不在前台时提示可用 background=true 静默操作） */
+        final boolean backgroundWindow;
 
         Tree(String observationId, String title, int pid, Pointer hwnd, List<Entry> entries, int uiaCount, boolean truncated,
                 int menuCount, double factor, boolean coordsTrusted, boolean pruned, boolean refsCarried, int maxRef,
                 Map<String, Entry> allByKey, Map<String, Entry> visibleByKey, boolean partialView) {
+            this(observationId, title, pid, hwnd, entries, uiaCount, truncated, menuCount, factor, coordsTrusted, pruned,
+                    refsCarried, maxRef, allByKey, visibleByKey, partialView, false);
+        }
+
+        Tree(String observationId, String title, int pid, Pointer hwnd, List<Entry> entries, int uiaCount, boolean truncated,
+                int menuCount, double factor, boolean coordsTrusted, boolean pruned, boolean refsCarried, int maxRef,
+                Map<String, Entry> allByKey, Map<String, Entry> visibleByKey, boolean partialView, boolean backgroundWindow) {
             this.observationId = observationId;
             this.title = title;
             this.pid = pid;
@@ -279,6 +323,7 @@ public final class WindowTool implements Tool {
             this.allByKey = allByKey;
             this.visibleByKey = visibleByKey;
             this.partialView = partialView;
+            this.backgroundWindow = backgroundWindow;
         }
 
         Entry find(String ref) {
@@ -291,6 +336,15 @@ public final class WindowTool implements Tool {
 
     /** 最近一次 ui_tree 的结果（单测用）；还没有则返回 null。 */
     Tree tree() { return tree; }
+
+    /** 后台静默审计用：这个 observationId 对应的控件树是否属于当前目标窗口（观察仍有效时返回句柄，否则 0 fail-closed）。 */
+    long targetHandleFor(String observationId) {
+        Tree current = tree;
+        String id = observationId == null ? "" : observationId.trim();
+        if (current == null || id.isEmpty() || !current.observationId.equals(id)) return 0;
+        ComputerUseSession.Observation observation = session.observation(id);
+        return observation != null && observation.targetHandle == current.handle ? current.handle : 0;
+    }
 
     private static final class Resolved {
         final Win32Gui.WindowInfo window;
@@ -404,11 +458,15 @@ public final class WindowTool implements Tool {
             visibleByKey.put(assignedKeys.get(i), entry);
         }
 
-        // 观察的范围取整个主屏、比例 1：之后 Mouse 带这个 observationId 时，坐标就是屏幕坐标
-        ComputerUseSession.Observation observation = session.observe(ScreenArea.bounds(false), 1.0);
+        Win32Gui.WindowInfo foregroundNow = null;
+        try { foregroundNow = foreground.get(); } catch (Throwable unavailable) { foregroundNow = null; }
+        boolean backgroundWindow = foregroundNow == null || foregroundNow.hwnd == null || !foregroundNow.hwnd.equals(w.hwnd);
+        // 观察的范围取整个主屏、比例 1：之后 Mouse 带这个 observationId 时，坐标就是屏幕坐标。
+        // 同时绑定目标窗口（句柄/PID/标题）：background=true 的静默动作按目标窗口核验，不要求前台指纹一致。
+        ComputerUseSession.Observation observation = session.observeWindow(ScreenArea.bounds(false), 1.0, handleValue, w.pid, w.title);
         Tree built = new Tree(observation.id, w.title, w.pid, w.hwnd, entries, result.controls.size(), result.truncated,
                 menuItems.size(), factor, calibration == DpiMapper.Calibration.CONSISTENT, prune, carried, maxRef,
-                allByKey, visibleByKey, find);
+                allByKey, visibleByKey, find, backgroundWindow);
         tree = built;
         if (find) return findResult(built, needle, result, menuItems, calibration, maxResults);
         if (!diffRequested) return ToolResult.success(render(built, result, menuItems, calibration));
@@ -513,7 +571,10 @@ public final class WindowTool implements Tool {
         }
         if (!menuItems.isEmpty()) sb.append(" | 菜单栏 ").append(menuItems.size()).append(" 项");
         sb.append(" | observationId=").append(t.observationId)
-                .append(" | inputTargetId=").append(session.inputTarget().id).append('\n');
+                .append(" | inputTargetId=").append(session.inputTarget().id);
+        if (t.backgroundWindow)
+            sb.append(" | 状态=后台窗口（可用 background=true 静默操作支持 Pattern/Edit 的控件）");
+        sb.append('\n');
         sb.append("矩形=屏幕坐标（本机逻辑像素，左上角为原点）。");
         if (calibration == DpiMapper.Calibration.CONSISTENT) {
             sb.append("UIA 给的物理像素已按 dpiScale=").append(String.format(Locale.ROOT, "%.2f", t.factor)).append(" 换算。");
@@ -623,7 +684,9 @@ public final class WindowTool implements Tool {
         else if (calibration != DpiMapper.Calibration.UNKNOWN)
             sb.append("UIA 报告的窗口宽度与本进程看到的对不上，坐标不可信：不要按坐标点击，ui_set_value 不受影响。");
         sb.append("ref 和同一时刻的 ui_tree 一致：命中的控件直接 click_control / ui_invoke / ui_set_value，带上本 observationId 与 ref。")
-                .append(" | observationId=").append(t.observationId).append(" | inputTargetId=").append(session.inputTarget().id).append('\n');
+                .append(" | observationId=").append(t.observationId).append(" | inputTargetId=").append(session.inputTarget().id);
+        if (t.backgroundWindow) sb.append(" | 状态=后台窗口（可用 background=true 静默操作支持 Pattern/Edit 的控件）");
+        sb.append('\n');
         if (hits.isEmpty())
             return ToolResult.success(sb.append("没有命中：换个关键词（控件显示的文字、类名的一部分），或者用 ui_tree 看整棵树。").toString());
         for (Entry e : hits) entryLine(sb, e);
@@ -640,10 +703,12 @@ public final class WindowTool implements Tool {
     }
 
     private ToolResult controlAction(String action, JsonObject args) {
+        Boolean background = backgroundValue(args);
+        if (background == null)
+            return ToolResult.errorWithoutSideEffects("background 参数必须是布尔标量（true/false），不接受数组 / 对象；未执行");
+        boolean bg = background;
         String observationId = str(args, "observationId");
-        String ref = str(args, "ref");
-        if (ref.startsWith("@")) ref = ref.substring(1);
-        if (!ref.isEmpty()) ref = "@" + ref;
+        String ref = normalizeRef(str(args, "ref"));
         if (observationId.isEmpty())
             return ToolResult.error("需要 observationId：先 Window(action=ui_tree) 读控件树，再用它返回的 observationId");
         if (ref.isEmpty()) return ToolResult.error("需要 ref（ui_tree 里的 @c1、@c2…）");
@@ -653,15 +718,86 @@ public final class WindowTool implements Tool {
         Entry entry = t.find(ref);
         if (entry == null) return ToolResult.error("ref " + ref + " 不在这次控件树里（当前树共 " + t.entries.size()
                 + " 个控件；编号跨快照稳定、不保证连续，请从最近一次 ui_tree / ui_find 结果选取 ref）");
+        if (bg) {
+            if ("click_control".equals(action))
+                return ToolResult.errorWithoutSideEffects("click_control 需要移动鼠标并依赖前台焦点，不支持 background=true 后台静默；请改用 ui_invoke / Pattern 动作或在前台执行");
+            if (entry.control == null)
+                return ToolResult.errorWithoutSideEffects(label(entry) + " 是传统菜单项，不支持 background=true 后台静默（菜单展开与点击依赖前台坐标）；请改用前台 click_control");
+            if (!BACKGROUND_ACTIONS.contains(action))
+                return ToolResult.errorWithoutSideEffects("动作 " + action + " 不支持 background=true 后台静默；后台仅允许 " + BACKGROUND_ACTIONS);
+        }
         ComputerUseSession.Observation observation = session.observation(observationId);
-        String invalid = remedy(session.validate(observation));
-        if (invalid != null) return ToolResult.error(invalid);
+        String invalid = remedy(bg ? session.validateBackground(observation, t.handle) : session.validate(observation));
+        if (invalid != null) return bg ? ToolResult.errorWithoutSideEffects(invalid) : ToolResult.error(invalid);
         if (!entry.enabled()) return ToolResult.error(label(entry) + " 当前是禁用的，未操作");
-        if ("ui_set_value".equals(action)) return setValue(t, entry, args);
-        if (Arrays.asList("ui_toggle", "ui_select", "ui_expand", "ui_collapse").contains(action))
-            return patternAction(t, entry, action);
-        if ("ui_invoke".equals(action) && entry.control != null && entry.control.supports("Invoke")) return invoke(t, entry);
-        return clickControl(t, entry, observation, action);
+        if (bg) {
+            String health = healthProblem(t.hwnd);
+            if (health != null) return ToolResult.errorWithoutSideEffects(health);
+        }
+        String before = bg ? fingerprint() : "";
+        ToolResult result;
+        if ("ui_set_value".equals(action)) result = setValue(t, entry, args, bg);
+        else if (Arrays.asList("ui_toggle", "ui_select", "ui_expand", "ui_collapse", "ui_scroll").contains(action))
+            result = patternAction(t, entry, action, args, bg);
+        else if ("ui_invoke".equals(action)) {
+            if (entry.control != null && entry.control.supports("Invoke")) result = invoke(t, entry, bg);
+            else if (bg) result = ToolResult.errorWithoutSideEffects(label(entry)
+                    + " 不支持 InvokePattern，后台静默模式绝不回退物理点击；请在前台用 click_control 或换用支持 Pattern 的控件");
+            else result = clickControl(t, entry, observation, action);
+        } else result = clickControl(t, entry, observation, action);
+        if (bg) result = appendForegroundHint(result, before, fingerprint());
+        return result;
+    }
+
+    private static String normalizeRef(String raw) {
+        String ref = raw == null ? "" : raw.trim();
+        if (ref.startsWith("@")) ref = ref.substring(1);
+        return ref.isEmpty() ? "" : "@" + ref;
+    }
+
+    /** background 参数必须是布尔标量；数组 / 对象一律返回 null 让调用方 fail-closed，JsonNull 按缺省 false。 */
+    private static Boolean backgroundValue(JsonObject args) {
+        if (args == null || !args.has("background")) return Boolean.FALSE;
+        JsonElement value = args.get("background");
+        if (value == null || value.isJsonNull()) return Boolean.FALSE;
+        if (!value.isJsonPrimitive()) return null;
+        return Boolean.valueOf(ToolArguments.bool(args, "background", false));
+    }
+
+    private String healthProblem(Pointer hwnd) {
+        if (hwnd == null || !isWindow.test(hwnd))
+            return "目标窗口已关闭或句柄失效（IsWindow=false），后台静默操作未执行；请刷新窗口列表并重新 ui_tree";
+        if (isHung.test(hwnd))
+            return "目标窗口无响应/假死（IsHungAppWindow=true），已拒绝后台静默操作；请等待程序恢复或交由人工处理";
+        if (isIconic.test(hwnd))
+            return "目标窗口已最小化（IsIconic=true），后台静默操作拒绝自动还原窗口；请先人工恢复窗口再重新 ui_tree";
+        return null;
+    }
+
+    private String fingerprint() {
+        try { return foregroundFingerprint == null ? "" : foregroundFingerprint.get(); }
+        catch (Throwable unavailable) { return ""; }
+    }
+
+    private static ToolResult appendForegroundHint(ToolResult result, String before, String after) {
+        if (result == null || before == null || before.isEmpty() || before.equals(after)) return result;
+        String hint = "提示：后台静默执行前后前台窗口发生了变化（" + before + " → " + after + "），目标程序可能自行激活了窗口；请复核焦点与后续输入目标。";
+        if (result.output != null && result.output.contains(hint)) return result;
+        String output = result.output == null || result.output.isEmpty() ? hint : result.output + "\n" + hint;
+        ToolResult out = result.ok ? ToolResult.success(output)
+                : result.noSideEffect ? ToolResult.errorWithoutSideEffects(output) : ToolResult.error(output);
+        out.images = result.images;
+        out.artifacts = result.artifacts;
+        return out;
+    }
+
+    private String targetTitle(JsonObject args) {
+        Tree current = tree;
+        String obs = str(args, "observationId");
+        if (current != null && current.observationId.equals(obs) && current.title != null && !current.title.isEmpty())
+            return current.title;
+        String title = str(args, "title");
+        return title.isEmpty() ? "未指定" : title;
     }
 
     /** ComputerUseSession 的提示是按截图写的；这里的观察来自 ui_tree，把补救办法换成对应的动作。 */
@@ -697,7 +833,7 @@ public final class WindowTool implements Tool {
         return label(entry) + " 缺少有效的 UIA RuntimeId，无法安全复核控件身份；请改用 Screen 截图坐标或换用其它控件";
     }
 
-    private ToolResult setValue(Tree t, Entry entry, JsonObject args) {
+    private ToolResult setValue(Tree t, Entry entry, JsonObject args, boolean background) {
         String label = label(entry);
         if (entry.control == null) return ToolResult.error(label + " 是菜单项，不能设置值");
         String value = ToolArguments.text(args, "value", null);
@@ -718,9 +854,13 @@ public final class WindowTool implements Tool {
                     + " 个字符。请用 ui_tree 或 Screen 截图验证。");
         }
         if (c.hwnd == 0 || !Win32Gui.isEditLike(c.className))
-            return ToolResult.error(label + " 既不支持 ValuePattern，也不是编辑框：请 click_control 定位后用 Keyboard 输入");
+            return ToolResult.error(label + (background
+                    ? " 既不支持 ValuePattern，也不是编辑框：后台静默模式不接受物理点击 + 键盘回退；请在前台操作"
+                    : " 既不支持 ValuePattern，也不是编辑框：请 click_control 定位后用 Keyboard 输入"));
         Pointer hwnd = new Pointer(c.hwnd);
         if (!c.className.equals(windowClass.apply(hwnd))) return ToolResult.error(label + " 已变化（窗口类名不同）：请重新 ui_tree");
+        if (!belongsToRoot.test(hwnd, t.hwnd))
+            return ToolResult.errorWithoutSideEffects(label + " 不属于目标窗口（GA_ROOT 归属核验失败），拒绝通过 WM_SETTEXT 写入");
         if (!text.set(hwnd, value))
             return ToolResult.error("写入 " + label + " 失败：目标没有响应（可能已关闭、权限更高或不是编辑框）");
         session.invalidate();
@@ -729,22 +869,30 @@ public final class WindowTool implements Tool {
                 + (value.equals(now) ? "。" : "（与要填的内容不完全一致，请复核）。"));
     }
 
-    private ToolResult patternAction(Tree t, Entry entry, String action) {
+    private ToolResult patternAction(Tree t, Entry entry, String action, JsonObject args, boolean background) {
         if (entry.control == null) return ToolResult.errorWithoutSideEffects(label(entry) + " 是传统菜单项，不支持这个 UIA Pattern");
         if (missingRuntimeId(entry)) return ToolResult.errorWithoutSideEffects(missingRuntimeIdMessage(entry));
         String op = action.substring(3);
-        UiaBridge.Result result = uia.run(UiaBridge.Request.act(op, t.handle, entry.control, null), uiaTimeoutMs);
+        String value = null;
+        if ("ui_scroll".equals(action)) {
+            String direction = str(args, "direction").toLowerCase(Locale.ROOT);
+            if (!Arrays.asList("up", "down", "left", "right").contains(direction))
+                return ToolResult.errorWithoutSideEffects("ui_scroll 需要 direction=up/down/left/right；未执行");
+            int amount = ToolArguments.intInRange(args, "amount", 3, 1, 30);
+            value = direction + ":" + amount;
+        }
+        UiaBridge.Result result = uia.run(UiaBridge.Request.act(op, t.handle, entry.control, value), uiaTimeoutMs);
         String failure = failure(result);
         if (failure != null) {
             if (result == null || !result.complete) session.markUncertain(action);
             return ToolResult.error(failure + (session.automationProblem() == null ? "" : "；" + session.automationProblem()));
         }
         session.invalidate();
-        return ToolResult.success("已通过 UIA " + op + " 操作 " + label(entry) + "；回读="
+        return ToolResult.success("已通过 UIA " + op + (background ? "（后台静默）" : "") + " 操作 " + label(entry) + "；回读="
                 + (result.action == null || result.action.isEmpty() ? "已返回" : result.action) + "。请用 ui_tree 或 Screen 复核业务结果。");
     }
 
-    private ToolResult invoke(Tree t, Entry entry) {
+    private ToolResult invoke(Tree t, Entry entry, boolean background) {
         if (missingRuntimeId(entry)) return ToolResult.errorWithoutSideEffects(missingRuntimeIdMessage(entry));
         UiaBridge.Result result = uia.run(UiaBridge.Request.act("invoke", t.handle, entry.control, null), uiaTimeoutMs);
         String failure = failure(result);
@@ -753,6 +901,9 @@ public final class WindowTool implements Tool {
             return ToolResult.error(failure);
         }
         session.invalidate();
+        if (background)
+            return ToolResult.success("已通过 InvokePattern 调用 " + label(entry)
+                    + "（后台静默，未切换前台、未移动鼠标）。请用 ui_tree 复核业务结果。");
         return ToolResult.success("已通过 InvokePattern 调用 " + label(entry) + "。窗口在后台时有些传统控件不响应："
                 + "请用 ui_tree 或 Screen 截图验证，没有反应就改用 click_control。");
     }

@@ -108,6 +108,7 @@ public class WindowToolDiffAndPruneTest {
             @Override public String get(Pointer hwnd) { return written.isEmpty() ? "" : written.get(written.size() - 1); }
         };
         tool.hitTest = (x, y, root) -> true;
+        tool.belongsToRoot = (child, root) -> true;
         return tool;
     }
 

@@ -7,6 +7,7 @@ import java.awt.image.BufferedImage;
 /** 有界静置检测：窗口和屏幕采样连续稳定才通过，超时和采样失败都不冒充完成。 */
 final class ActionSettler {
     interface Probe { String sample() throws Exception; }
+    interface WindowHealth { boolean healthy(long hwnd); }
     private final Probe probe;
     private final long stableMs, pollMs;
 
@@ -16,6 +17,28 @@ final class ActionSettler {
     }
 
     static ActionSettler desktop() { return new ActionSettler(new DesktopProbe()); }
+
+    /** 后台静默步骤的静置：只确认目标窗口有效、未假死、未最小化，连续稳定一小段即通过；不截前台屏。 */
+    static ActionSettler background(final long hwnd, final WindowHealth health) {
+        final WindowHealth check = health == null ? defaultWindowHealth() : health;
+        return new ActionSettler(new Probe() {
+            @Override public String sample() {
+                return hwnd > 0 && check.healthy(hwnd) ? "healthy" : null;
+            }
+        }, 120, 40);
+    }
+
+    static ActionSettler background(long hwnd) { return background(hwnd, defaultWindowHealth()); }
+
+    private static WindowHealth defaultWindowHealth() {
+        return new WindowHealth() {
+            @Override public boolean healthy(long hwnd) {
+                if (hwnd <= 0) return false;
+                com.sun.jna.Pointer handle = new com.sun.jna.Pointer(hwnd);
+                return Win32Gui.isWindow(handle) && !Win32Gui.isHung(handle) && !Win32Gui.isIconic(handle);
+            }
+        };
+    }
 
     boolean settle(long timeoutMs) {
         if (probe == null) return false;

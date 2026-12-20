@@ -188,7 +188,7 @@ public class UiaBridgeScriptSemanticsTest {
             + "'@\n";
 
     private static String ridFunction() {
-        return join(lines("function Rid($el)", "  return ($id -join '.')")) + "}\n";
+        return join(lines("function Rid($el)", "return ($id -join '.')")) + "}\n";
     }
 
     private static String actLookup(String first) {

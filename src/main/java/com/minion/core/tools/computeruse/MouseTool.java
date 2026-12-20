@@ -43,6 +43,8 @@ public final class MouseTool implements Tool {
     }
 
     @Override public ToolResult execute(JsonObject args) {
+        String backgroundProblem = ComputerUseSession.backgroundRejection("Mouse", args);
+        if (backgroundProblem != null) return ToolResult.errorWithoutSideEffects(backgroundProblem);
         String action = str(args, "action");
         boolean clickLike = "click".equals(action) || "doubleclick".equals(action)
                 || "rightclick".equals(action) || "drag".equals(action);
