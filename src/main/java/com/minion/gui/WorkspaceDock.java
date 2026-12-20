@@ -8,6 +8,7 @@ import javafx.stage.Stage;
 import com.minion.gui.session.SessionManager;
 
 import java.nio.file.Path;
+import java.util.function.Consumer;
 
 /** Six-mode right dock (预览 / 文件 / 变更 / 运行 / 诊断 / 浏览器); preview is the default and every file-open entry switches to it.
  *  classic 界面（fullDock=false）只有预览，没有「浏览器」页（内网浏览器方案 §9 第 7 条）。 */
@@ -20,6 +21,8 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
     private final TraceReplayPane trace;
     /** 「浏览器」页（内网浏览器方案 BR13）：只在看得见的时候连 Chrome，看不见就断 */
     private final BrowserDockPane browser;
+    /** 浏览器「引用到对话」的落点（MainWindow 接到输入框）；可为 null（例如 classic 界面 / 单测） */
+    private Consumer<String> browserQuoteSink;
     private final TabPane tabs=new TabPane();
 
     WorkspaceDock(Stage stage,SessionManager manager,ArtifactPreviewPane preview){
@@ -40,6 +43,10 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
                 ()->manager.plugins()==null?null:manager.plugins().browserManager(),
                 ()->owner==null||owner.loop==null?null:owner.loop.workspace(),
                 ()->manager.browserScreencastFps());
+        browser.setQuoteSink(reference -> {
+            Consumer<String> sink = browserQuoteSink;
+            if (sink != null) sink.accept(reference);
+        });
         runtime.setOpenBrowser(this::showBrowser);
         try{files=new WorkspaceFileTreePane(path->{showPreview();preview.open(path.toString());});}
         catch(java.io.IOException failed){throw new IllegalStateException("无法监听项目文件: "+failed.getMessage(),failed);}
@@ -66,6 +73,7 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
     }
 
     private SessionHandle owner;
+    void setBrowserQuoteSink(Consumer<String> sink){ browserQuoteSink = sink; }
     void setSession(SessionHandle handle){
         if(owner==handle)return;
         owner=handle;

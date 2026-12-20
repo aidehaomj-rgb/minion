@@ -2,6 +2,7 @@ package com.minion.core.tools.browser;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonArray;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
@@ -59,6 +60,8 @@ public class BrowserMirrorTest {
         volatile boolean screenshotHangs = false;
         /** 这台假 Chrome 不认「查窗口状态」的两个命令（无头实例 / 旧版本） */
         volatile boolean cannotTell = false;
+        /** 指选时 DOM.getNodeForLocation 能不能找到元素 */
+        volatile boolean pickFound = true;
         /** 收到的动窗口的命令（方法名 + 参数）：镜像只会在用户点「显示窗口」之后才发 */
         final List<String> windowCommands = Collections.synchronizedList(new ArrayList<String>());
 
@@ -111,6 +114,27 @@ public class BrowserMirrorTest {
                 if ("Browser.setWindowBounds".equals(method)) windowState = "normal"; else pageHidden = false;
                 screenshotHangs = false;
             }
+            if ("DOM.getNodeForLocation".equals(method)) {
+                if (pickFound) { result.addProperty("backendNodeId", 42); result.addProperty("frameId", "F-MAIN"); }
+                else result.addProperty("backendNodeId", 0);
+            }
+            if ("DOM.describeNode".equals(method)) {
+                JsonObject node = new JsonObject();
+                node.addProperty("nodeName", "BUTTON");
+                node.addProperty("localName", "button");
+                JsonArray attrs = new JsonArray();
+                attrs.add("id"); attrs.add("btnExport");
+                attrs.add("aria-label"); attrs.add("导出Excel");
+                node.add("attributes", attrs);
+                result.add("node", node);
+            }
+            if ("DOM.getBoxModel".equals(method)) {
+                JsonObject model = new JsonObject();
+                JsonArray border = new JsonArray();
+                for (int value : new int[]{10, 20, 110, 20, 110, 50, 10, 50}) border.add(value);
+                model.add("border", border);
+                result.add("model", model);
+            }
             JsonObject reply = new JsonObject();
             reply.addProperty("id", msg.get("id").getAsInt());
             if (!sessionId.isEmpty()) reply.addProperty("sessionId", sessionId);
@@ -155,6 +179,8 @@ public class BrowserMirrorTest {
         final List<Integer> widths = Collections.synchronizedList(new ArrayList<Integer>());
         volatile byte[] lastJpeg;
         volatile int offsetX = -1, viewportWidth = -1;
+        final List<BrowserPick> picks = Collections.synchronizedList(new ArrayList<BrowserPick>());
+        final List<String> pickErrors = Collections.synchronizedList(new ArrayList<String>());
 
         @Override public void frame(byte[] jpeg, int offsetX, int offsetY, int viewportWidth, int viewportHeight) {
             frames.incrementAndGet();
@@ -172,6 +198,10 @@ public class BrowserMirrorTest {
         @Override public void status(String text, boolean connected) { statuses.add(text); lastConnected = connected; }
         @Override public void target(String targetId) { targets.add(targetId); }
         @Override public void stalled(BrowserMirror.Stall stall) { stalls.add(stall); }
+        @Override public void picked(BrowserPick pick, String error) {
+            if (pick != null) picks.add(pick);
+            if (error != null) pickErrors.add(error);
+        }
 
         /** 最近一次状态是不是「现在收得到画面」 */
         volatile boolean lastConnected;
@@ -515,5 +545,46 @@ public class BrowserMirrorTest {
         eventually("兜底截图", 10000, () -> recorder.frames.get() >= 2);
         assertEquals("状态还是已连接", "已连接", recorder.lastStatus());
         assertTrue(recorder.lastConnected && recorder.stalls.isEmpty());
+    }
+
+    /** M4-A 指选：通过镜像自己的连接只读地调 DOM.getNodeForLocation / describeNode / getBoxModel，不向页面发输入、不改页面 */
+    @Test public void pickingAnElementIsReadOnlyAndUsesTheMirrorConnection() throws Exception {
+        mirror.start();
+        eventually("镜像连上", 10000, () -> recorder.frames.get() >= 1 && !where.target.isEmpty());
+        assertTrue("点击排队", mirror.pick(12.5, 34.5));
+        eventually("指选结果回来", 5000, () -> !recorder.picks.isEmpty());
+        BrowserPick pick = recorder.picks.get(0);
+        assertEquals("button", pick.role);
+        assertEquals("导出Excel", pick.text);
+        assertEquals("#btnExport", pick.selector);
+        assertTrue(pick.hasRect);
+        assertEquals(10, pick.x, 0.001);
+        assertEquals(20, pick.y, 0.001);
+        assertEquals(100, pick.width, 0.001);
+        assertEquals(30, pick.height, 0.001);
+        assertEquals("@page[button:\"导出Excel\" selector=\"#btnExport\"]", pick.reference());
+
+        JsonObject locate = fake.first("DOM.getNodeForLocation");
+        assertNotNull(locate);
+        assertEquals("S-T1", locate.get("sessionId").getAsString());
+        assertEquals(13, locate.getAsJsonObject("params").get("x").getAsInt());
+        assertEquals(35, locate.getAsJsonObject("params").get("y").getAsInt());
+        JsonObject describe = fake.first("DOM.describeNode");
+        assertNotNull(describe);
+        assertEquals(42, describe.getAsJsonObject("params").get("backendNodeId").getAsInt());
+        JsonObject box = fake.first("DOM.getBoxModel");
+        assertNotNull(box);
+        assertEquals(42, box.getAsJsonObject("params").get("backendNodeId").getAsInt());
+        assertEquals("只读，不发任何输入 / 页面动作", 0, fake.count("Input.dispatchMouseEvent"));
+    }
+
+    @Test public void pickingEmptyAreaReportsAnErrorInsteadOfGuessing() throws Exception {
+        fake.pickFound = false;
+        mirror.start();
+        eventually("镜像连上", 10000, () -> recorder.frames.get() >= 1);
+        assertTrue(mirror.pick(3, 4));
+        eventually("错误回来", 5000, () -> !recorder.pickErrors.isEmpty());
+        assertTrue(recorder.pickErrors.get(0).contains("没有页面元素"));
+        assertTrue(recorder.picks.isEmpty());
     }
 }

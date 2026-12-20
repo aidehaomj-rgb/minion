@@ -335,6 +335,7 @@ final class BrowserReliability {
             JsonArray dialogs = session.dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             session.markFocusStale();
+            session.broadcastActivity(BrowserActivity.fromSelectorProbe(action, before, selector, session.currentTabId()));
             addReceipt(receipt); uncertain = ""; return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             // 动作已经发出去了（上面那句 evaluate 里的 e.click()）：页面停在它自己弹出的对话框上。不算「结果不确定」，
@@ -525,6 +526,9 @@ final class BrowserReliability {
             JsonArray dialogs = session.dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             session.markFocusStale();
+            session.broadcastActivity(before != null
+                    ? BrowserActivity.fromSelectorProbe(action, before, selector, session.currentTabId())
+                    : BrowserActivity.page(action, "当前焦点", session.currentTabId()));
             addReceipt(receipt); uncertain = ""; return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             session.noteInterrupted(action, args, "", frame, timeout, opened);

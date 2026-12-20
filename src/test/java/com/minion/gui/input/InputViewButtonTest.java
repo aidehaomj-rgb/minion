@@ -76,4 +76,15 @@ public class InputViewButtonTest {
         assertEquals("btn-send-empty", InputView.buttonStyleClass(InputView.BtnMode.ANSWER_DIM));
         assertEquals("btn-send-empty", InputView.buttonStyleClass(InputView.BtnMode.STOP));
     }
+
+    /** M4-A：指选引用插入输入框——已有内容用空格隔开，空输入直接放引用，不改写引用本身 */
+    @Test public void withBrowserReferenceAppendsWithSingleSpace() {
+        String ref = "@page[button:\"导出Excel\" selector=\"#btnExport\"]";
+        assertEquals(ref, InputView.withBrowserReference("", ref));
+        assertEquals(ref, InputView.withBrowserReference(null, ref));
+        assertEquals("请把表格 " + ref, InputView.withBrowserReference("请把表格", ref));
+        assertEquals("请把表格 " + ref, InputView.withBrowserReference("请把表格 ", ref));
+        assertEquals("第一行\n" + ref, InputView.withBrowserReference("第一行\n", ref));
+        assertEquals("已有内容", InputView.withBrowserReference("已有内容", "  "));
+    }
 }

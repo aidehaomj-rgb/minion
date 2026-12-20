@@ -490,7 +490,12 @@ public class BrowserActionTool implements Tool {
         if("extract_content".equals(action))return ok(BrowserContentExtraction.extract(s,a));
         if("read_all".equals(action))return ok(BrowserReadAll.readAll(s,a));
         if("wait_text".equals(action)||"wait_url".equals(action))return ok(r.waitAction(action,a));   // 这两个不用 selector（内网浏览器方案 BR6）
-        if("scroll".equals(action)){int amount=integer(a,"value",600);return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+Math.max(-10000,Math.min(amount,10000))+");return '已滚动，尚未证明新数据加载';})()"));}
+        if("scroll".equals(action)){
+            int amount=integer(a,"value",600);
+            String scrolled=s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+Math.max(-10000,Math.min(amount,10000))+");return '已滚动，尚未证明新数据加载';})()");
+            s.broadcastActivity(BrowserActivity.page("scroll","页面",s.currentTabId()));
+            return ToolResult.success(scrolled);
+        }
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(deepQueryAll(d,'a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
         if(!text(a,"ref").isEmpty()) {
             if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action)) {
@@ -578,6 +583,9 @@ public class BrowserActionTool implements Tool {
     BrowserDebugTool flowDebug(){return flowDebug;}
     /** 本会话的浏览器会话（插件装配的是管理器那一个，固定注入的就是那一个）；没配置 = null。批量作业每行之前看它要不要人 */
     BrowserSession sessionOf(){return manager==null?fixed:manager.session();}
+    /** 只读、纯内存：给面板 / 回复卡的浏览器回执缩略图用，绝不触发 Chrome 探测或启动 */
+    public BrowserSession existingSessionForUi(){return manager==null?fixed:manager.existingSession();}
+    public String boundTargetId(){return handle==null||!handle.bound()?"":handle.targetId();}
     /**
      * 计划任务回合结束时（内网浏览器方案 BR18）：浏览器此刻是不是停在「等人」上——用户接管、登录 / 验证码暂停、上一次动作的结果不确定
      * （{@link BrowserSession#latchState}）。是就返回原因；只看内存里的状态，不连浏览器、不探页面。没人看着的回合里它还停着，

@@ -2,8 +2,12 @@ package com.minion.gui;
 
 import com.google.gson.JsonObject;
 import com.minion.core.tools.Workspace;
+import com.minion.core.tools.browser.BrowserActivity;
+import com.minion.core.tools.browser.BrowserActivityFeed;
 import com.minion.core.tools.browser.BrowserAudit;
+import com.minion.core.tools.browser.BrowserHudModel;
 import com.minion.core.tools.browser.BrowserMirror;
+import com.minion.core.tools.browser.BrowserPick;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.BrowserTabHandle;
 import com.minion.core.tools.browser.CdpClient;
@@ -16,6 +20,7 @@ import javafx.event.ActionEvent;
 import javafx.scene.Node;
 import javafx.scene.Parent;
 import javafx.scene.control.Button;
+import javafx.scene.control.Tab;
 import javafx.scene.control.TextField;
 import javafx.scene.image.Image;
 import org.junit.After;
@@ -135,6 +140,7 @@ public class BrowserDockPaneFxTest {
         }
 
         @Override public BrowserSession session() { return fake; }
+        @Override public BrowserSession existingSession() { return fake; }
         @Override public String browserEndpointIfRunning() { return null; }   // Chrome 没起来：镜像只报「未启动」
         @Override public boolean revealPlacedWindow() { reveals.incrementAndGet(); return placedBehindWindow; }
         @Override public String mirrorVersion() { return version; }
@@ -662,6 +668,151 @@ public class BrowserDockPaneFxTest {
         fire(pane, javafx.scene.input.MouseEvent.MOUSE_PRESSED, 60, 4, true);
         fire(pane, javafx.scene.input.MouseEvent.MOUSE_RELEASED, 60, 4, false);
         assertEquals("画面外面直接按下又松开：不送", 2, sent.size());
+    }
+
+    /** M4-A：会话广播活动 → 面板顶部穿透 Canvas 的 HUD 状态（画面无操作 1.5s 后淡出由纯模型测试覆盖）；隐藏面板清理 */
+    @Test public void activityBroadcastDrivesHudAndStopsWhenPaneHidden() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        mirrors.lastListener().frame(jpeg(12, 8), 0, 0, 800, 600);
+        eventually("画面贴上去了", () -> fx(() -> pane.view().getImage()) != null);
+
+        manager.fake.broadcastActivity(new BrowserActivity("click", "查询", 100, 100, 80, 30, 140, 115, "T-s1"));
+        eventually("HUD 收到活动事件", () -> fx(() -> pane.hudModel().activity() != null));
+        assertTrue("Canvas 透明穿透鼠标", fx(() -> pane.hudCanvas().isMouseTransparent()));
+        assertEquals("查询", fx(() -> pane.hudModel().activity().targetLabel));
+        assertEquals("Agent: 正在点击「查询」", fx(() -> pane.hudModel().activity().statusCapsuleText()));
+        assertTrue("刚收到时可见", fx(() -> pane.hudModel().opacity(System.nanoTime()) > 0));
+        assertTrue("可见时挂着活动监听", pane.activityAttached());
+
+        pane.panelHidden();
+        eventually("面板隐藏清 HUD / 摘监听", () -> fx(() -> pane.hudModel().activity() == null) && !pane.activityAttached());
+        assertFalse("隐藏后不再挂着监听", pane.activityAttached());
+    }
+
+    /** M4-A：指选模式点画面只调镜像只读接口、不向页面发鼠标；结果可引用到输入框；Esc / 隐藏面板退出指选 */
+    @Test public void pickModeOnlyReadsAndQuotesIntoInputThenEscExits() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        final List<JsonObject> sent = Collections.synchronizedList(new ArrayList<JsonObject>());
+        final List<double[]> picks = Collections.synchronizedList(new ArrayList<double[]>());
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors, sent);
+        fx(() -> {
+            pane.pickSink = (mirror, x, y) -> { picks.add(new double[]{x, y}); return true; };
+            return null;
+        });
+        pane.setSession("s1");
+        pane.panelShown();
+        mirrors.lastListener().frame(jpeg(12, 8), 0, 0, 800, 600);
+        eventually("画面贴上去了", () -> fx(() -> pane.view().getImage()) != null);
+
+        fx(() -> { pane.pickButton().setSelected(true); return null; });
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_PRESSED, 6, 4, true);
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_RELEASED, 6, 4, false);
+        assertEquals("指选是只读的：不向页面发鼠标事件", 0, sent.size());
+        assertEquals("只把画面坐标交给镜像", 1, picks.size());
+        assertTrue(picks.get(0)[0] > 0 && picks.get(0)[1] > 0);
+
+        mirrors.lastListener().picked(new BrowserPick("button", "导出Excel", "#btnExport", 100, 100, 80, 30), null);
+        eventually("框选与引用条出现", () -> fx(() -> pane.pickBarBox().isVisible()));
+        assertTrue(fx(() -> pane.pickLabelBox().getText().contains("导出Excel")));
+        assertTrue("标签带选择器", fx(() -> pane.pickLabelBox().getText().contains("#btnExport")));
+        final List<String> quoted = Collections.synchronizedList(new ArrayList<String>());
+        fx(() -> {
+            pane.setQuoteSink(quoted::add);
+            pane.quoteButtonBox().fire();
+            return null;
+        });
+        assertEquals(1, quoted.size());
+        assertEquals("@page[button:\"导出Excel\" selector=\"#btnExport\"]", quoted.get(0));
+
+        fx(() -> {
+            javafx.scene.input.KeyEvent esc = new javafx.scene.input.KeyEvent(javafx.scene.input.KeyEvent.KEY_PRESSED,
+                    "", "", javafx.scene.input.KeyCode.ESCAPE, false, false, false, false);
+            javafx.event.Event.fireEvent(pane.view(), esc);
+            return null;
+        });
+        assertFalse("Esc 退出指选", fx(() -> pane.pickButton().isSelected()));
+        assertFalse("引用条收起", fx(() -> pane.pickBarBox().isVisible()));
+    }
+
+    /** M4-A：无镜像连接 / 无画面时指选明确提示不崩；隐藏面板也退出指选 */
+    @Test public void pickWithoutPictureSaysSoAndPanelHiddenExitsPickMode() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final List<JsonObject> sent = Collections.synchronizedList(new ArrayList<JsonObject>());
+        final BrowserDockPane pane = pane(manager, mirrors, sent);
+        pane.setSession("s1");
+        pane.panelShown();
+        fx(() -> { pane.pickButton().setSelected(true); return null; });
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_PRESSED, 6, 4, true);
+        fire(pane, javafx.scene.input.MouseEvent.MOUSE_RELEASED, 6, 4, false);
+        eventually("没画面时明确提示", () -> status(pane).contains("画面还没出来"));
+        assertEquals("不发页面输入", 0, sent.size());
+        pane.panelHidden();
+        assertFalse("隐藏面板退出指选", fx(() -> pane.pickButton().isSelected()));
+    }
+
+    /** M4-A：底部双 Tab 展示弹窗 / 文件摘要（去重、脱敏）；打开所在目录只由按钮触发，失败提示不崩 */
+    @Test public void drawerShowsDialogsAndDownloadsAndFolderOpenFailureDoesNotCrash() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+        manager.fake.activityFeed().dialogOpened("S1", "https://oa.example/form?token=secret", "confirm", "继续导入？\n请确认");
+        manager.fake.activityFeed().dialogAnswered("S1", "https://oa.example/form?token=secret", "confirm",
+                "继续导入？\n请确认", "agent", "accept");
+        manager.fake.activityFeed().recordDownload("g1", "https://oa.example/export?code=secret",
+                "导出结果.xlsx", "completed", "C:\\下载 目录\\导出结果.xlsx");
+        eventually("抽屉刷新到 2 条", () -> fx(() -> pane.drawerListBox().getItems().size() == 2));
+        assertEquals(2, (int) fx(() -> pane.bottomTabBox().getTabs().size()));
+        assertTrue(fx(() -> pane.bottomTabBox().getTabs().get(0).getText().contains("操作流水")));
+        Tab filesTab = fx(() -> pane.bottomTabBox().getTabs().get(1));
+        assertTrue(filesTab.getText().contains("弹窗与文件"));
+        final List<String> texts = fx(() -> {
+            List<String> out = new ArrayList<String>();
+            for (BrowserActivityFeed.Entry entry : pane.drawerListBox().getItems()) out.add(entry.displayText());
+            return out;
+        });
+        boolean sawDialog = false, sawDownload = false;
+        for (String text : texts) {
+            assertFalse("不泄露 URL 里的敏感参数", text.contains("secret"));
+            if (text.contains("[弹窗]") && text.contains("继续导入？ 请确认") && text.contains("agent / accept")) sawDialog = true;
+            if (text.contains("[文件]") && text.contains("导出结果.xlsx") && text.contains("C:\\下载 目录\\导出结果.xlsx")) sawDownload = true;
+        }
+        assertTrue("弹窗条目的来源 / 内容 / 应答结果", sawDialog);
+        assertTrue("下载条目带文件路径", sawDownload);
+
+        final List<List<String>> launched = Collections.synchronizedList(new ArrayList<List<String>>());
+        fx(() -> {
+            pane.folderLauncher = command -> launched.add(command);
+            pane.openDownloadFolder("C:\\下载 目录\\导出结果.xlsx");
+            pane.folderLauncher = command -> { throw new IOException("explorer 不可用"); };
+            pane.openDownloadFolder("C:\\下载 目录\\导出结果.xlsx");
+            return null;
+        });
+        assertEquals("只由按钮 / 方法触发一次成功启动", 1, launched.size());
+        assertEquals("explorer.exe", launched.get(0).get(0));
+        assertEquals("/select,\"C:\\下载 目录\\导出结果.xlsx\"", launched.get(0).get(1));
+        eventually("失败只提示不崩", () -> status(pane).contains("打开所在目录没有做成"));
+    }
+
+    /** M4-A：引用到输入框的接线与回执缩略图读取只走纯内存入口（不触发 Chrome 探测 / 启动） */
+    @Test public void m4aWiringUsesMemoryOnlyBrowserAccessors() throws Exception {
+        String main = source("src/main/java/com/minion/gui/MainWindow.java");
+        assertTrue(main.contains("workspaceDock.setBrowserQuoteSink"));
+        assertTrue(main.contains("inputView.appendBrowserReference"));
+        String dock = source("src/main/java/com/minion/gui/WorkspaceDock.java");
+        assertTrue(dock.contains("browser.setQuoteSink"));
+        String action = source("src/main/java/com/minion/core/tools/browser/BrowserActionTool.java");
+        assertTrue(action.contains("existingSessionForUi()"));
+        assertTrue(action.contains("manager.existingSession()"));
+        String flow = source("src/main/java/com/minion/gui/chat/FlowChatView.java");
+        assertTrue(flow.contains("reply.setBrowserReceipts"));
     }
 
     /** 往画面的 ImageView 上发一次鼠标事件（主键） */

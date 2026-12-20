@@ -22,8 +22,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.ToolArguments;
@@ -113,6 +117,22 @@ public class BrowserSession {
     private volatile String dialogPolicy = DIALOG_ASK;
     /** 这次运行里替用户处理过的弹窗（最多留 20 条，给动作结果带上） */
     private final JsonArray handledDialogs = new JsonArray();
+    /** 面板实时 HUD / 指选 / 抽屉 / 回执缩略图（M4-A，2026-12-20）：core 只放纯 Java 模型，不依赖 JavaFX */
+    public interface ActivityListener { void activity(BrowserActivity event); }
+    private final Object activityLock = new Object();
+    private final List<ActivityListener> activityListeners = new ArrayList<ActivityListener>();
+    private ActivityThrottle<BrowserActivity> activityThrottle;
+    private final BrowserActivityFeed activityFeed = new BrowserActivityFeed();
+    private final BrowserReceiptThumbnails.Store receiptThumbnails = new BrowserReceiptThumbnails.Store();
+    private final ExecutorService receiptWorker = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<Runnable>(4), new java.util.concurrent.ThreadFactory() {
+                @Override public Thread newThread(Runnable runnable) {
+                    Thread thread = new Thread(runnable, "minion-browser-receipt");
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            }, new ThreadPoolExecutor.DiscardOldestPolicy());
+    private volatile boolean closed;
     /** 站点策略 / 危险动作（tools.json 的 browser.allowedOrigins / deniedOrigins / dangerousPatterns；BR8）。默认 = 没有任何限制 */
     private volatile BrowserPolicy policy = BrowserPolicy.none();
     /** 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。公开方法都是 synchronized 的，普通字段就够 */
@@ -484,6 +504,7 @@ public class BrowserSession {
         if (guid.isEmpty()) return;
         if (method.endsWith("downloadWillBegin")) {
             String suggested = value(params, "suggestedFilename");
+            activityFeed.recordDownload(guid, value(params, "url"), suggested, "inProgress", "");
             if (BrowserDownloadGuard.dangerous(suggested) && dangerousDownloads.putIfAbsent(guid, suggested) == null) {
                 dangerousDownloadTimes.put(guid, System.currentTimeMillis());
                 JsonObject cancel = new JsonObject(); cancel.addProperty("guid", guid);
@@ -500,6 +521,8 @@ public class BrowserSession {
                 association.addProperty("actionAt", action.at); association.addProperty("downloadAt", now);
                 downloadAssociations.put(guid, association);
             }
+        } else if (method.endsWith("downloadProgress")) {
+            activityFeed.recordDownload(guid, "", "", value(params, "state"), value(params, "filePath"));
         }
         pruneDownloadAssociations();
     }
@@ -647,8 +670,134 @@ public class BrowserSession {
     /** 是否连在浏览器级端点上（一条连接多个页签） */
     public synchronized boolean isFlatten() { return flatten; }
 
-    /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome */
-    public synchronized void close() { client.disconnect(); current = null; userTakeover = false; userTakeoverExpiresAt = 0; lastDownloadAction = null; downloadAssociations.clear(); dangerousDownloads.clear(); dangerousDownloadTimes.clear(); tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear(); reliabilityByTab.clear(); forgetPages(); }
+    /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome；清掉 HUD 监听与回执线程 */
+    public synchronized void close() {
+        closed = true;
+        synchronized (activityLock) {
+            activityListeners.clear();
+            if (activityThrottle != null) { activityThrottle.close(); activityThrottle = null; }
+        }
+        receiptWorker.shutdownNow();
+        client.disconnect();
+        current = null; userTakeover = false; userTakeoverExpiresAt = 0; lastDownloadAction = null;
+        downloadAssociations.clear(); dangerousDownloads.clear(); dangerousDownloadTimes.clear();
+        tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear();
+        reliabilityByTab.clear(); forgetPages();
+    }
+
+    /** 面板 / 运行页 / 回执卡读取的弹窗与文件抽屉（内存、有界、已脱敏） */
+    public BrowserActivityFeed activityFeed() { return activityFeed; }
+
+    /** 写动作后的局部回执缩略图（内存、有界） */
+    public BrowserReceiptThumbnails.Store receiptThumbnails() { return receiptThumbnails; }
+
+    /** 面板可见时挂活动监听（HUD 用）；不可见 / 关闭时摘掉，不能泄漏监听或线程 */
+    public void addActivityListener(ActivityListener listener) {
+        if (listener == null) return;
+        synchronized (activityLock) {
+            if (closed || activityListeners.contains(listener)) return;
+            activityListeners.add(listener);
+            if (activityThrottle == null) {
+                activityThrottle = new ActivityThrottle<BrowserActivity>(new ActivityThrottle.Sink<BrowserActivity>() {
+                    @Override public void accept(BrowserActivity event) { dispatchActivity(event); }
+                });
+            }
+        }
+    }
+
+    public void removeActivityListener(ActivityListener listener) {
+        if (listener == null) return;
+        synchronized (activityLock) {
+            activityListeners.remove(listener);
+            if (activityListeners.isEmpty() && activityThrottle != null) {
+                activityThrottle.close();
+                activityThrottle = null;
+            }
+        }
+    }
+
+    int activityListenerCount() {
+        synchronized (activityLock) { return activityListeners.size(); }
+    }
+
+    /**
+     * 广播一条浏览器活动（HUD 实时层）：事件过 66ms 节流的 {@link ActivityThrottle}，调用线程只入有界队列、
+     * 绝不等待；没有监听者时直接返回。写动作且带目标框时顺带在后台线程裁一张局部回执缩略图（只有挂了活动监听、
+     * 会话已连上时才拍，避免无界面时多打截图命令 / 干扰测试替身）。
+     */
+    public void broadcastActivity(BrowserActivity activity) {
+        if (activity == null || closed) return;
+        ActivityThrottle<BrowserActivity> throttle;
+        synchronized (activityLock) {
+            if (activityListeners.isEmpty() || activityThrottle == null) return;
+            throttle = activityThrottle;
+        }
+        if (throttle.offer(activity)) throttle.start();
+        if (writeAction(activity.action) && activity.hasRect()) scheduleReceipt(activity);
+    }
+
+    private static boolean writeAction(String action) {
+        return "click".equals(action) || "type".equals(action) || "select".equals(action)
+                || "select_option".equals(action) || "check".equals(action) || "uncheck".equals(action)
+                || "clear".equals(action) || "press_key".equals(action) || "upload".equals(action);
+    }
+
+    private void dispatchActivity(BrowserActivity event) {
+        List<ActivityListener> snapshot;
+        synchronized (activityLock) {
+            if (activityListeners.isEmpty()) return;
+            snapshot = new ArrayList<ActivityListener>(activityListeners);
+        }
+        for (ActivityListener listener : snapshot) {
+            try { listener.activity(event); }
+            catch (RuntimeException ignored) { /* 下游界面异常不能拖垮节流线程 */ }
+        }
+    }
+
+    private void scheduleReceipt(final BrowserActivity activity) {
+        if (closed || receiptWorker.isShutdown()) return;
+        synchronized (activityLock) {
+            if (activityListeners.isEmpty()) return;   // 没有界面监听就不多拍：避免无界面会话多打 CDP 截图命令
+        }
+        try {
+            receiptWorker.execute(new Runnable() {
+                @Override public void run() {
+                    try { captureReceipt(activity); }
+                    catch (Throwable quietly) { /* 异常 / 无 rect / 无截图安静跳过，不能影响主流程 */ }
+                }
+            });
+        } catch (RuntimeException rejected) { /* 队列满 / 已关闭：丢弃，不阻塞工具执行 */ }
+    }
+
+    /** 后台线程：按目标 cssRect 扩边 48px 裁局部缩略图；PNG 只留内存。等当前动作释放会话锁后再截，不挡主流程 */
+    private synchronized void captureReceipt(BrowserActivity activity) {
+        if (closed || current == null || !client.isConnected() || activity == null || !activity.hasRect()) return;
+        double cssWidth = 0, cssHeight = 0;
+        try {
+            JsonObject metrics = cmd("Page.getLayoutMetrics", new JsonObject());
+            JsonObject viewport = metrics.has("cssLayoutViewport") && metrics.get("cssLayoutViewport").isJsonObject()
+                    ? metrics.getAsJsonObject("cssLayoutViewport") : null;
+            if (viewport == null && metrics.has("layoutViewport") && metrics.get("layoutViewport").isJsonObject())
+                viewport = metrics.getAsJsonObject("layoutViewport");
+            if (viewport != null) {
+                cssWidth = numeric(viewport, "clientWidth");
+                cssHeight = numeric(viewport, "clientHeight");
+            }
+        } catch (IOException | RuntimeException ignoredMetrics) { /* 取不到视口就按截图尺寸近似 */ }
+        byte[] screenshot;
+        try { screenshot = capturePng(false); }
+        catch (IOException | RuntimeException noShot) { return; }
+        BrowserReceiptThumbnails.Cropped cropped = BrowserReceiptThumbnails.crop(screenshot, activity, cssWidth, cssHeight);
+        if (cropped == null) return;
+        receiptThumbnails.add(activity.action, activity.targetLabel, activity.targetId, cropped.png, cropped.width, cropped.height);
+    }
+
+    private static double numeric(JsonObject o, String key) {
+        try {
+            if (o == null || !o.has(key) || !o.get(key).isJsonPrimitive()) return 0;
+            return o.get(key).getAsDouble();
+        } catch (RuntimeException invalid) { return 0; }
+    }
 
     public BrowserSession(ChromeLauncher launcher, CdpClient client) {
         this.launcher = launcher;
@@ -678,6 +827,15 @@ public class BrowserSession {
         // 主框架导航（内网浏览器方案 BR8）：页签换地址了，站点策略跟着看
         client.setNavigationListener(new CdpClient.NavigationListener() {
             @Override public void mainFrameNavigated(String sessionId, String frameId, String url) { noteNavigation(sessionId, url); }
+        });
+        // 弹窗出现 / 关闭（M4-A 抽屉）：CDP 读线程上只记一条内存摘要，不拿会话锁
+        client.setDialogListener(new CdpClient.DialogListener() {
+            @Override public void dialogOpened(String sessionId, JsonObject dialog) {
+                activityFeed.dialogOpened(sessionId, value(dialog, "url"), value(dialog, "type"), value(dialog, "message"));
+            }
+            @Override public void dialogClosed(String sessionId, String result) {
+                activityFeed.dialogClosed(sessionId, result);
+            }
         });
         client.setDownloadListener(this::downloadEvent);
     }
@@ -863,6 +1021,8 @@ public class BrowserSession {
         entry.addProperty("handled", how);
         handledDialogs.add(entry);
         if (handledDialogs.size() > 20) handledDialogs.remove(0);
+        activityFeed.dialogAnswered(sessionId, value(dialog, "url"), value(dialog, "type"), value(dialog, "message"),
+                "agent", how);
     }
 
     /** 当前页签（含它下面跨进程 iframe 的会话）上挂着的弹窗；没有 = null */
@@ -926,6 +1086,8 @@ public class BrowserSession {
             throw new IOException("只有 prompt 弹窗可以带 promptText；这个弹窗是 " + value(dialog, "type"));
         // 先看被打断的记录：它等的要是别的、已经关了的弹窗，就收尾掉（要在关闭事件把它从登记里拿掉之前判断）
         forgetSettledInterrupted(tab);
+        activityFeed.dialogAnswered(session, value(dialog, "url"), value(dialog, "type"), value(dialog, "message"),
+                "agent", accept ? "accept" : "dismiss");
         client.handleJavaScriptDialog(session, accept, withText ? promptText : null);
         long end = System.currentTimeMillis() + 3000;
         while (client.pendingDialog(session) != null && System.currentTimeMillis() < end) ArtifactVerifier.pause(20);
@@ -1673,6 +1835,8 @@ public class BrowserSession {
             }
             reliability().finishUncertain(); current.visualObservation = null;
             markFocusStale();
+            String hudAction = "xy_scroll".equals(action) ? "scroll" : "xy_drag".equals(action) ? "drag" : "click";
+            broadcastActivity(BrowserActivity.point(hudAction, "坐标", target.get("x").getAsDouble(), target.get("y").getAsDouble(), currentTabId()));
             if (verified) reliability().addReceipt(out);
             return out;
         } catch (IOException | RuntimeException e) {
@@ -2677,6 +2841,8 @@ public class BrowserSession {
         double x, y;
         String before = "";
         String dateType;
+        double rectX, rectY, rectW, rectH;
+        boolean hasRect;
     }
 
     /** 一次 ref 动作的定位信息 */
@@ -2766,6 +2932,7 @@ public class BrowserSession {
                 definiteNoExecution = true;
                 throw new IOException("AX 动作明确未执行: " + value(observed, "reason"));
             }
+            emitRefActivity(action, target, plan);
             tab.focusStale = true;   // click / type / select / upload / hover 等动作都可能改焦点
             // submit=true：输完按一次回车。回车可能提交表单，所以 BrowserActionTool.isHighRisk 对它和 press_key Enter 一样要确认
             if (submitting) pressEnterOn(tab.sessionId);
@@ -3058,6 +3225,7 @@ public class BrowserSession {
             }
             if (uncertainStarted) { reliability().finishUncertain(); uncertainStarted = false; }
             tab.focusStale = true;
+            emitRefActivity(action, c.target, null);
             JsonObject receipt = new JsonObject();
             receipt.addProperty("status", "passed");
             receipt.addProperty("action", action);
@@ -3289,6 +3457,20 @@ public class BrowserSession {
     /** type 带 submit=true：输完按一次回车 */
     static boolean submits(JsonObject args) { return ToolArguments.bool(args, "submit", false); }
 
+    /** ref 动作成功后广播 HUD 活动（目标名 + 视口 CSS 目标框 / 光标点）；无目标框时退回快照里的 rect */
+    private void emitRefActivity(String action, AccessibilitySnapshot.Ref target, Plan plan) {
+        double x = 0, y = 0, w = 0, h = 0, px = -1, py = -1;
+        if (plan != null && plan.hasRect) {
+            x = plan.rectX; y = plan.rectY; w = plan.rectW; h = plan.rectH;
+            if (plan.nativeInput && ("click".equals(action) || "hover".equals(action))) { px = plan.x; py = plan.y; }
+            else { px = x + w / 2.0; py = y + h / 2.0; }
+        } else if (target != null && target.rect != null && target.rect.width > 0 && target.rect.height > 0) {
+            x = target.rect.x; y = target.rect.y; w = target.rect.width; h = target.rect.height;
+            px = x + w / 2.0; py = y + h / 2.0;
+        }
+        broadcastActivity(BrowserActivity.fromRef(action, target, x, y, w, h, px, py, currentTabId()));
+    }
+
     /** 发送动作前的定位：聚焦/滚动、取盒模型、frame 坐标换算、命中测试 */
     private Plan planRef(Tab tab, AccessibilitySnapshot snapshot, AccessibilitySnapshot.Ref target,
                          String objectGroup, String frameSession, String objectId, String action, String value) throws IOException {
@@ -3301,6 +3483,11 @@ public class BrowserSession {
         Plan plan = new Plan();
         plan.objectId = objectId;
         plan.frameSession = frameSession;
+        if (target.rect != null && target.rect.width > 0 && target.rect.height > 0) {
+            plan.rectX = target.rect.x; plan.rectY = target.rect.y;
+            plan.rectW = target.rect.width; plan.rectH = target.rect.height;
+            plan.hasRect = true;
+        }
         if ("type".equals(action)) {
             // 日期 / 时间框：键盘打不进去，按原生 setter 写；格式先按类型校验（不对的话浏览器会静默清空，所以明确不执行）
             JsonObject date = callOn(objectGroup, frameSession, objectId, dateHostFunction());
@@ -3354,6 +3541,11 @@ public class BrowserSession {
             FrameGeometry geometry = frameGeometry(tab, snapshot, target);
             plan.x = geometry.offsetX + box[4];
             plan.y = geometry.offsetY + box[5];
+            plan.rectX = geometry.offsetX + box[0];
+            plan.rectY = geometry.offsetY + box[1];
+            plan.rectW = box[2];
+            plan.rectH = box[3];
+            plan.hasRect = plan.rectW > 0 && plan.rectH > 0;
             if (!geometry.outermostFrameId.isEmpty()) {
                 // 目标在子 frame 里：主文档的这个坐标上必须是那个 iframe 元素本身，不能是盖在上面的别的东西
                 JsonObject p = new JsonObject(); p.addProperty("frameId", geometry.outermostFrameId);
@@ -3778,6 +3970,7 @@ public class BrowserSession {
         if (dangerousDownloads.containsKey(guid)) {
             out.addProperty("status", "failed"); out.addProperty("blocked", true);
             out.addProperty("reason", "危险文件类型已请求取消：" + dangerousDownloads.get(guid));
+            activityFeed.recordDownload(guid, "", "", "失败", "");
             settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.CANCELLED,null,"危险文件类型，已请求取消"); return out;
         }
         // 下载事件是浏览器级的，不带 sessionId：扁平化附着下也必须跨会话看
@@ -3795,6 +3988,7 @@ public class BrowserSession {
         if (begin != null) out.add("download",begin.deepCopy()); if (progress != null) out.add("progress",progress.deepCopy());
         out.addProperty("eventsComplete",!client.hasEventGap(downloadCursor));
         if (progress != null && "canceled".equals(value(progress,"state"))) {
+            activityFeed.recordDownload(guid, "", "", "已取消", "");
             out.addProperty("status","failed"); settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.CANCELLED,null,"浏览器报告下载已取消"); return out;
         }
         if (begin==null || progress==null || !"completed".equals(value(progress,"state")) || client.hasEventGap(downloadCursor)) {
@@ -3812,10 +4006,12 @@ public class BrowserSession {
             if (progress.has("receivedBytes") && progress.get("receivedBytes").getAsLong()!=size) throw new IOException("实际文件大小与下载接收字节不符");
             if (progress.has("totalBytes") && progress.get("totalBytes").getAsLong()>0 && progress.get("totalBytes").getAsLong()!=size) throw new IOException("下载总字节不符");
         } catch (IOException verificationFailed) {   // 核验没过：账本里记失败，不能留着“浏览器说完成了”
+            activityFeed.recordDownload(guid, "", "", "失败", file.toString());
             settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.FAILED,null,"下载没有通过核验："+verificationFailed.getMessage());
             throw verificationFailed;
         }
         out.add("file",receipt); out.addProperty("status","passed"); out.addProperty("scope","cdp_completed_and_stable_file_not_content_validation");
+        activityFeed.recordDownload(guid, "", "", "已完成（已核验）", file.toString());
         settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.COMPLETED,file.toString(),
                 "CDP 报告 completed 且文件稳定（大小 / 修改时间 / SHA-256 见回执）；不含内容校验");
         return out;

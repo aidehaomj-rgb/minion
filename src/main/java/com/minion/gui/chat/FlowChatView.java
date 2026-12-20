@@ -496,12 +496,30 @@ public final class FlowChatView extends VBox implements TranscriptView {
             case REPLY:
                 ReplyCard reply = new ReplyCard((TranscriptModel.ReplyBlock) block);
                 reply.setChangeOpener(turnChangeOpener);
+                reply.setBrowserReceipts(() -> browserReceiptsForReply());
                 return reply;
             case DELIVERABLE: return new DeliverableRow((TranscriptModel.DeliverableBlock) block);
             case AGENTS: return new AgentsCard((TranscriptModel.AgentsBlock) block, handle);
             case ASK: return new AskRow((TranscriptModel.AskBlock) block);
             default: throw new IllegalStateException("未知块类型 " + block.kind);
         }
+    }
+
+    /** 只读内存里的回执缩略图：不连浏览器、不触发 Chrome 探测；按当前会话绑定的页签过滤 */
+    private java.util.List<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt> browserReceiptsForReply() {
+        SessionHandle h = handle;
+        if (h == null || h.loop == null || h.loop.registry() == null) return java.util.Collections.emptyList();
+        com.minion.core.tools.Tool tool = h.loop.registry().get("BrowserAction");
+        if (!(tool instanceof com.minion.core.tools.browser.BrowserActionTool)) return java.util.Collections.emptyList();
+        com.minion.core.tools.browser.BrowserActionTool browser = (com.minion.core.tools.browser.BrowserActionTool) tool;
+        com.minion.core.tools.browser.BrowserSession session = browser.existingSessionForUi();
+        if (session == null) return java.util.Collections.emptyList();
+        String target = browser.boundTargetId();
+        java.util.List<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt> out =
+                new java.util.ArrayList<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt>();
+        for (com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt receipt : session.receiptThumbnails().recent())
+            if (target.isEmpty() || receipt.targetId.isEmpty() || target.equals(receipt.targetId)) out.add(receipt);
+        return out;
     }
 
     private void appendNode(TranscriptModel.Block block) {

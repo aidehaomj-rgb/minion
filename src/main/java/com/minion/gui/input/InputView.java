@@ -915,6 +915,29 @@ public class InputView extends VBox {
         if(input.getCaretPosition()<0)input.positionCaret(input.getLength());
     }
 
+    /**
+     * 「指选」引用插入口径（M4-A）：已有输入非空时用一个空格隔开再追加结构化引用；不改写 / 转义引用本身
+     * （BrowserPick 已做好引号转义与截断）。纯函数，方便单测。
+     */
+    public static String withBrowserReference(String existing, String reference) {
+        if (reference == null || reference.trim().isEmpty()) return existing == null ? "" : existing;
+        String ref = reference.trim();
+        String current = existing == null ? "" : existing;
+        if (current.trim().isEmpty()) return ref;
+        char tail = current.charAt(current.length() - 1);
+        return (tail == ' ' || tail == '\n' || tail == '\t') ? current + ref : current + " " + ref;
+    }
+
+    /** 浏览器面板「引用到对话」：把结构化引用追加进输入框并聚焦（跨线程自动转界面线程） */
+    public void appendBrowserReference(String reference) {
+        if (reference == null || reference.trim().isEmpty()) return;
+        if (!Platform.isFxApplicationThread()) { Platform.runLater(() -> appendBrowserReference(reference)); return; }
+        String next = withBrowserReference(input.getText(), reference);
+        input.setText(next);
+        input.positionCaret(next.length());
+        focusInput();
+    }
+
     private static boolean containsNode(Node parent,Node possibleChild){
         for(Node node=possibleChild;node!=null;node=node.getParent())if(node==parent)return true;
         return false;
