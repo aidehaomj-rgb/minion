@@ -60,6 +60,7 @@ public final class KeyboardTool implements Tool {
     @Override public ToolResult execute(JsonObject args) {
         String backgroundProblem = ComputerUseSession.backgroundRejection("Keyboard", args);
         if (backgroundProblem != null) return ToolResult.errorWithoutSideEffects(backgroundProblem);
+        session.ensureSettled();
         String action = str(args, "action");
         if (!"type".equals(action) && !"pressKey".equals(action))
             return ToolResult.errorWithoutSideEffects("action 必须是 type 或 pressKey");
@@ -75,11 +76,13 @@ public final class KeyboardTool implements Tool {
                     Robot robot = new Robot();
                     dispatched = true;
                     typeAscii(robot, text);
+                    session.markWriteAction();
                     return ToolResult.success("已逐键输入 " + text.length() + " 个 ASCII 字符（未占用剪贴板）");
                 }
                 if (unicodeWriter.available()) {
                     dispatched = true;
                     unicodeWriter.type(text);
+                    session.markWriteAction();
                     return ToolResult.success("已通过 Win32 SendInput 输入 " + text.length()
                             + " 个 UTF-16 单元（未读取或覆盖剪贴板）；请 Screen 截图核对实际文本");
                 }
@@ -97,6 +100,7 @@ public final class KeyboardTool implements Tool {
                 }, new ClipboardPaste.Delay() {
                     @Override public void ms(int millis) { robot.delay(millis); }
                 }, restoreDelayMs);
+                session.markWriteAction();
                 return ToolResult.success("文本含非 ASCII 字符，已通过剪贴板+Ctrl+V 粘贴 " + text.length() + " 字（原剪贴板内容已尝试恢复）");
             }
             if ("pressKey".equals(action)) {
@@ -109,6 +113,7 @@ public final class KeyboardTool implements Tool {
                 for (int kc : combo) robot.keyPress(kc);
                 robot.delay(50);
                 for (int i = combo.length - 1; i >= 0; i--) robot.keyRelease(combo[i]);
+                session.markWriteAction();
                 return ToolResult.success("已按下 " + key);
             }
             return ToolResult.error("action 必须是 type 或 pressKey");

@@ -50,14 +50,15 @@ public final class ComputerBatch implements Tool {
                 + "坐标用 observationId，$latestObservation/$latestInput 引用执行器当前目标；同前台且 10 秒内的批次观察可复用，切窗、超时或批次结束即失效。"
                 + "后台静默步骤（Window 动作带 background=true）按目标窗口有效 / 未假死 / 未最小化做有界短等待，不走前台静默采样。"
                 + "returnState=tree：批次停下来之后自动取一次当前前台窗口的 ui_tree，结果放在 state 里带回（returnState=screenshot 取全屏截图，图片一并带回），"
-                + "省掉每批之后单独再观察一轮；可选 returnHwnd 指定 returnState=tree 的目标窗口；不带或 none 不取，用户中断的那一批不取。取回的观察照常带 observationId，可以直接接着用。";
+                + "returnState=diff 走最新 ui_tree diff 协议只带回增量；"
+                + "省掉每批之后单独再观察一轮；可选 returnHwnd 指定 returnState=tree/diff 的目标窗口；不带或 none 不取（保持既有兼容默认），用户中断的那一批不取。取回的观察照常带 observationId，可以直接接着用。";
     }
     @Override public JsonObject schema() {
         JsonObject out = SchemaGenerator.objectSchema(description(), new String[]{"steps", "returnState", "returnHwnd"}, new String[]{"steps"});
         JsonObject step = new JsonObject(); step.addProperty("type", "object");
         out.getAsJsonObject("properties").getAsJsonObject("steps").add("items", step);
         JsonObject state = new JsonObject(); state.addProperty("type", "string");
-        state.addProperty("description", "none（默认，不取）| tree（批次结束后取当前前台窗口的 ui_tree）| screenshot（取全屏截图）");
+        state.addProperty("description", "none（默认，不取，兼容既有语义）| tree（批次结束后取当前前台窗口的 ui_tree）| diff（批次结束后取最新 ui_tree diff 增量）| screenshot（取全屏截图）");
         out.getAsJsonObject("properties").add("returnState", state);
         JsonObject returnHwnd = new JsonObject(); returnHwnd.addProperty("type", "string");
         returnHwnd.addProperty("description", "可选：returnState=tree 时指定目标窗口句柄（十进制或 0x 十六进制），不传就是当前前台窗口");
@@ -99,14 +100,15 @@ public final class ComputerBatch implements Tool {
         if (steps == null || steps.size() < 1 || steps.size() > 20)
             return ToolResult.errorWithoutSideEffects("ComputerBatch 需要 1–20 个 steps");
         String kind = stateKind(args);
-        if (kind == null) return ToolResult.errorWithoutSideEffects("returnState 只能是 none / tree / screenshot");
+        if (kind == null) return ToolResult.errorWithoutSideEffects("returnState 只能是 none / tree / diff / screenshot");
         if (args != null && args.has("returnHwnd")) {
             JsonElement rawHandle = args.get("returnHwnd");
             if (rawHandle != null && !rawHandle.isJsonNull() && !rawHandle.isJsonPrimitive())
                 return ToolResult.errorWithoutSideEffects("returnHwnd 必须是窗口句柄字符串（十进制或 0x 十六进制），不接受数组 / 对象");
         }
-        if (!kind.isEmpty() && tools.get("tree".equals(kind) ? "Window" : "Screen") == null)
-            return ToolResult.errorWithoutSideEffects("returnState=" + kind + "：这一组桌面工具里没有 " + ("tree".equals(kind) ? "Window" : "Screen") + "，带不回最新界面");
+        boolean usesWindow = "tree".equals(kind) || "diff".equals(kind);
+        if (!kind.isEmpty() && tools.get(usesWindow ? "Window" : "Screen") == null)
+            return ToolResult.errorWithoutSideEffects("returnState=" + kind + "：这一组桌面工具里没有 " + (usesWindow ? "Window" : "Screen") + "，带不回最新界面");
         ToolCall[] calls = new ToolCall[steps.size()];
         for (int i = 0; i < calls.length; i++) {
             calls[i] = call(steps.get(i));
@@ -166,11 +168,11 @@ public final class ComputerBatch implements Tool {
         return out;
     }
 
-    /** returnState 的取值：不带 / none = ""（不取）；tree / screenshot 原样；别的写法 = null（调用之前就拒绝） */
+    /** returnState 的取值：不带 / none = ""（不取，保留既有兼容默认）；tree / diff / screenshot 原样；别的写法 = null（调用之前就拒绝） */
     static String stateKind(JsonObject args) {
         String raw = ToolArguments.text(args, "returnState", "").trim().toLowerCase(java.util.Locale.ROOT);
         if (raw.isEmpty() || "none".equals(raw)) return "";
-        return "tree".equals(raw) || "screenshot".equals(raw) ? raw : null;
+        return "tree".equals(raw) || "diff".equals(raw) || "screenshot".equals(raw) ? raw : null;
     }
 
     /**
@@ -180,13 +182,17 @@ public final class ComputerBatch implements Tool {
      */
     private ToolResult trailingState(String kind, String status, JsonObject args) {
         if (kind.isEmpty() || "cancelled".equals(status)) return null;
-        JsonObject call = new JsonObject(); call.addProperty("action", "tree".equals(kind) ? "ui_tree" : "screenshot");
-        if ("tree".equals(kind)) {
+        boolean usesWindow = "tree".equals(kind) || "diff".equals(kind);
+        JsonObject call = new JsonObject(); call.addProperty("action", usesWindow ? "ui_tree" : "screenshot");
+        if ("diff".equals(kind)) call.addProperty("diff", true);
+        if (usesWindow) {
             String returnHwnd = ToolArguments.text(args, "returnHwnd", "").trim();
             if (!returnHwnd.isEmpty()) call.addProperty("hwnd", returnHwnd);
         }
+        if ("diff".equals(kind) && args != null && args.has("background") && args.get("background").isJsonPrimitive())
+            call.add("background", args.get("background"));
         try {
-            return tools.get("tree".equals(kind) ? "Window" : "Screen").execute(call);
+            return tools.get(usesWindow ? "Window" : "Screen").execute(call);
         } catch (Exception problem) {
             return ToolResult.error("取最新界面失败: " + (problem.getMessage() == null ? problem.toString() : problem.getMessage()));
         }

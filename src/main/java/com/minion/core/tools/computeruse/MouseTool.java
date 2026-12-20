@@ -10,8 +10,29 @@ import java.awt.Robot;
 /** 计算机使用·鼠标：点击/双击/右键/拖拽/移动/滚动。点击和拖拽必须绑定有效截图观察。
  *  点击/拖拽为高危动作（走确认）；move/scroll 低危。 */
 public final class MouseTool implements Tool {
+    interface CursorAccess { int[] position(); boolean restore(int x, int y); }
+    interface PointerDriver {
+        void move(int x, int y) throws Exception;
+        void press(int mask) throws Exception;
+        void release(int mask) throws Exception;
+        void wheel(int amount) throws Exception;
+        void delay(int millis) throws Exception;
+    }
     private final ComputerUseConfig config;
     private final ComputerUseSession session;
+    CursorAccess cursor = new CursorAccess() {
+        @Override public int[] position() { return Win32Gui.cursorPosition(); }
+        @Override public boolean restore(int x, int y) { return Win32Gui.setCursorPosition(x, y); }
+    };
+    PointerDriver pointerDriver = new PointerDriver() {
+        private Robot robot;
+        private Robot ready() throws Exception { if (robot == null) robot = new Robot(); return robot; }
+        @Override public void move(int x, int y) throws Exception { ready().mouseMove(x, y); }
+        @Override public void press(int mask) throws Exception { ready().mousePress(mask); }
+        @Override public void release(int mask) throws Exception { ready().mouseRelease(mask); }
+        @Override public void wheel(int amount) throws Exception { ready().mouseWheel(amount); }
+        @Override public void delay(int millis) throws Exception { ready().delay(millis); }
+    };
     public MouseTool(ComputerUseConfig config) { this(config, new ComputerUseSession()); }
     public MouseTool(ComputerUseConfig config, ComputerUseSession session) {
         this.config = config;
@@ -45,11 +66,13 @@ public final class MouseTool implements Tool {
     @Override public ToolResult execute(JsonObject args) {
         String backgroundProblem = ComputerUseSession.backgroundRejection("Mouse", args);
         if (backgroundProblem != null) return ToolResult.errorWithoutSideEffects(backgroundProblem);
+        session.ensureSettled();
         String action = str(args, "action");
         boolean clickLike = "click".equals(action) || "doubleclick".equals(action)
                 || "rightclick".equals(action) || "drag".equals(action);
         ComputerUseSession.Observation observation = null;
         boolean dispatched = false;
+        final int[][] savedCursor = {null};
         try {
             String observationId = str(args, "observationId");
             if (clickLike || !observationId.isEmpty()) {
@@ -61,29 +84,32 @@ public final class MouseTool implements Tool {
                 String invalid = validateCoordinates(args, action, observation);
                 if (invalid != null) return ToolResult.errorWithoutSideEffects(invalid);
             }
-            Robot robot = new Robot();
+            PointerDriver robot = pointerDriver;
             double scale = observation == null ? scale(args) : observation.scale;
             final java.awt.Rectangle bounds = observation == null
                     ? ScreenArea.bounds(config.multiMonitorEnabled) : observation.region;
             if ("move".equals(action)) {
                 int[] p = toScreen(args, "x", "y", scale, bounds);
-                robot.mouseMove(p[0], p[1]);
+                robot.move(p[0], p[1]);
+                session.markWriteAction();
                 return ToolResult.success("已移动到 " + p[0] + "," + p[1] + "（屏幕坐标）");
             }
             if ("click".equals(action) || "doubleclick".equals(action) || "rightclick".equals(action)) {
                 int[] p = toScreen(args, "x", "y", scale, bounds);
-                robot.mouseMove(p[0], p[1]);
+                savedCursor[0] = cursor == null ? null : cursor.position();
+                robot.move(p[0], p[1]);
                 robot.delay(config.clickDelayMsSafe());
                 int buttons = "rightclick".equals(action) ? java.awt.event.InputEvent.BUTTON3_DOWN_MASK
                         : java.awt.event.InputEvent.BUTTON1_DOWN_MASK;
                 int times = "doubleclick".equals(action) ? 2 : 1;
                 dispatched = true;
                 for (int i = 0; i < times; i++) {
-                    robot.mousePress(buttons);
-                    robot.mouseRelease(buttons);
+                    robot.press(buttons);
+                    robot.release(buttons);
                     if (i + 1 < times) robot.delay(60);
                 }
                 session.consume(observation);
+                session.markWriteAction();
                 return ToolResult.success((times > 1 ? "已双击" : "rightclick".equals(action) ? "已右键" : "已点击")
                         + " " + p[0] + "," + p[1] + "（屏幕坐标）。批次外观察已用完；同批次同前台 10 秒内可复用，批次结束请重新 Screen 截图验证。"
                         + " inputTargetId=" + session.inputTarget().id + "；同一前台窗口的 Keyboard 输入使用此 ID。");
@@ -91,29 +117,33 @@ public final class MouseTool implements Tool {
             if ("drag".equals(action)) {
                 int[] from = toScreen(args, "x1", "y1", scale, bounds);
                 int[] to = toScreen(args, "x2", "y2", scale, bounds);
-                robot.mouseMove(from[0], from[1]);
+                savedCursor[0] = cursor == null ? null : cursor.position();
+                robot.move(from[0], from[1]);
                 robot.delay(config.clickDelayMsSafe());
                 dispatched = true;
-                robot.mousePress(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
+                robot.press(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
                 int steps = 12;
                 for (int i = 1; i <= steps; i++) {
-                    robot.mouseMove(from[0] + (to[0] - from[0]) * i / steps, from[1] + (to[1] - from[1]) * i / steps);
+                    robot.move(from[0] + (to[0] - from[0]) * i / steps, from[1] + (to[1] - from[1]) * i / steps);
                     robot.delay(16);
                 }
-                robot.mouseRelease(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
+                robot.release(java.awt.event.InputEvent.BUTTON1_DOWN_MASK);
                 session.consume(observation);
+                session.markWriteAction();
                 return ToolResult.success("已从 " + from[0] + "," + from[1] + " 拖到 " + to[0] + "," + to[1]
                         + "。批次外观察已用完；同批次同前台 10 秒内可复用。 inputTargetId=" + session.inputTarget().id);
             }
             if ("scroll".equals(action)) {
                 int[] p = toScreen(args, "x", "y", scale, bounds);
                 int amount = ToolArguments.intInRange(args, "amount", 3, 1, 30);
-                robot.mouseMove(p[0], p[1]);
+                savedCursor[0] = cursor == null ? null : cursor.position();
+                robot.move(p[0], p[1]);
                 String dir = str(args, "direction");
                 int wheel = "up".equals(dir) ? -1 : 1;
                 dispatched = true;
-                robot.mouseWheel(wheel * amount);
+                robot.wheel(wheel * amount);
                 session.consume(observation);
+                session.markWriteAction();
                 return ToolResult.success("已在 " + p[0] + "," + p[1] + " 滚动 " + amount + " 格（" + ("up".equals(dir) ? "向上" : "向下") + "）");
             }
             return ToolResult.error("action 必须是 click/doubleclick/rightclick/move/drag/scroll");
@@ -122,6 +152,12 @@ public final class MouseTool implements Tool {
             if (dispatched) session.markUncertain(action);
             return ToolResult.error("鼠标操作失败: " + e.getMessage()
                     + (dispatched ? "；" + session.automationProblem() : ""));
+        } finally {
+            int[] position = savedCursor[0];
+            if (position != null && cursor != null) {
+                try { cursor.restore(position[0], position[1]); }
+                catch (Throwable ignored) { }
+            }
         }
     }
 

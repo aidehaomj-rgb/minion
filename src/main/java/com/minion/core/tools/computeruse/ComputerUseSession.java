@@ -14,6 +14,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class ComputerUseSession {
     static final long TAKEOVER_TTL_MS = 15 * 60 * 1000L;
     static final long OBSERVATION_REUSE_MS = 10000;
+    static final long STEP_SETTLE_MS = 100;
+    interface Sleeper { void sleep(long millis) throws InterruptedException; }
     private final java.util.function.LongSupplier clock;
     private final java.util.function.Supplier<String> appIdentity;
     private volatile java.util.function.Supplier<String> foreground = Win32Gui::foregroundFingerprint;
@@ -31,6 +33,10 @@ public final class ComputerUseSession {
     private String pauseReason = "", resumeToken = "", uncertainAction = "";
     private long takeoverExpiresAt;
     private Grant grant;
+    private volatile long settleAt;
+    private volatile Sleeper settleSleeper = new Sleeper() {
+        @Override public void sleep(long millis) throws InterruptedException { Thread.sleep(millis); }
+    };
     private volatile DesktopOverlay overlay = DesktopOverlay.NOOP;
     private volatile java.util.function.Supplier<Win32Gui.WindowInfo> overlayForeground = Win32Gui::foregroundWindow;
     private volatile java.util.function.LongFunction<Rectangle> overlayBounds = new java.util.function.LongFunction<Rectangle>() {
@@ -86,6 +92,31 @@ public final class ComputerUseSession {
     }
 
     public AtomicInteger actionCounter() { return actions; }
+
+    // ---- M3 单步写操作轻量静置：写后只记下 100ms 截止时刻，下次观察前补足剩余时间 ----
+    void setStepSettleSleeper(Sleeper sleeper) {
+        this.settleSleeper = sleeper == null ? new Sleeper() {
+            @Override public void sleep(long millis) throws InterruptedException { Thread.sleep(millis); }
+        } : sleeper;
+    }
+    void markWriteAction() {
+        long due = clock.getAsLong() + STEP_SETTLE_MS;
+        if (due > settleAt) settleAt = due;
+    }
+
+    void ensureSettled() {
+        for (int guard = 0; guard < 10; guard++) {
+            long remaining = settleAt - clock.getAsLong();
+            if (remaining <= 0) { settleAt = 0; return; }
+            if (Thread.currentThread().isInterrupted()) return;
+            try {
+                settleSleeper.sleep(Math.min(remaining, 250));
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
 
     // ---- P2-2 桌面操控边框提示（生命周期与截屏排除） ----
     public void setOverlay(DesktopOverlay value) { this.overlay = value == null ? DesktopOverlay.NOOP : value; }
@@ -260,7 +291,8 @@ public final class ComputerUseSession {
 
     boolean keepObservation(String tool, String action, ToolResult result) {
         if (result == null || !result.ok) return false;
-        if ("Screen".equals(tool) || "Window".equals(tool) && ("ui_tree".equals(action) || "ui_find".equals(action))) return true;
+        if ("Screen".equals(tool) || "Window".equals(tool) && ("ui_tree".equals(action) || "ui_find".equals(action)
+                || "wait_text".equals(action) || "wait_enabled".equals(action) || "wait_window".equals(action))) return true;
         if (!reusable(latest)) return false;
         if ("Mouse".equals(tool)) return java.util.Arrays.asList("click", "doubleclick", "rightclick", "drag", "scroll").contains(action);
         return "Keyboard".equals(tool) && ("type".equals(action) || "pressKey".equals(action));

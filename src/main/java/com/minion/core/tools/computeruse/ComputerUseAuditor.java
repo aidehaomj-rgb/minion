@@ -110,7 +110,8 @@ public final class ComputerUseAuditor implements Tool {
         String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
                 ? args.get("action").getAsString() : "";
         if ("Screen".equals(name()) && (args == null || !args.has("activate") || !args.get("activate").getAsBoolean())
-                || "Window".equals(name()) && ("list".equals(action) || "ui_tree".equals(action) || "ui_find".equals(action))) return null;
+                || "Window".equals(name()) && ("list".equals(action) || "ui_tree".equals(action) || "ui_find".equals(action)
+                || "wait_text".equals(action) || "wait_enabled".equals(action) || "wait_window".equals(action))) return null;
         String paused = session.automationProblem();
         if (paused != null) return paused;
         if ("LaunchApp".equals(name())) return null;
@@ -130,7 +131,7 @@ public final class ComputerUseAuditor implements Tool {
         String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
                 ? args.get("action").getAsString() : "";
         return java.util.Arrays.asList("ui_invoke", "ui_set_value", "ui_toggle", "ui_select",
-                "ui_expand", "ui_collapse", "ui_scroll").contains(action);
+                "ui_expand", "ui_collapse", "ui_scroll", "ui_set_range").contains(action);
     }
 
     private long targetHandle(JsonObject args) {

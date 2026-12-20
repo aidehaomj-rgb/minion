@@ -25,6 +25,7 @@ public class ComputerBatchReturnStateTest {
         final String name;
         final boolean mutating;
         final List<String> actions = new ArrayList<String>();
+        final List<JsonObject> calls = new ArrayList<JsonObject>();
         String observation = "";
         ToolResult result;
         Fake(String name) { this(name, "Mouse".equals(name)); }
@@ -36,6 +37,7 @@ public class ComputerBatchReturnStateTest {
         @Override public boolean isHighRisk(JsonObject args) { return mutating; }
         @Override public ToolResult execute(JsonObject args) {
             actions.add(args.get("action").getAsString());
+            calls.add(args.deepCopy());
             return result;
         }
     }
@@ -80,8 +82,9 @@ public class ComputerBatchReturnStateTest {
     /** Window 的替身：ui_tree 时像真工具那样在本会话里产出一份观察（之后 click_control 靠它核对前台窗口） */
     private static Fake window(final ComputerUseSession session) {
         Fake window = new Fake("Window") {
-            @Override public ToolResult execute(JsonObject args) {
+        @Override public ToolResult execute(JsonObject args) {
                 actions.add(args.get("action").getAsString());
+                calls.add(args.deepCopy());
                 ComputerUseSession.Observation seen = session.observe(new Rectangle(0, 0, 20, 20), 1);
                 observation = seen.id;
                 return ToolResult.success("控件树：@c1 Button 「确定」 | observationId=" + seen.id);
@@ -151,7 +154,7 @@ public class ComputerBatchReturnStateTest {
         ComputerBatch batch = batch(tools(mouse, window), session);
         ToolResult wrong = batch.execute(request("treee", "Mouse"));
         assertFalse(wrong.ok);
-        assertTrue(wrong.output, wrong.output.contains("returnState 只能是 none / tree / screenshot"));
+        assertTrue(wrong.output, wrong.output.contains("returnState 只能是 none / tree / diff / screenshot"));
         assertTrue(wrong.noSideEffect);
         ToolResult missing = batch(tools(mouse), session).execute(request("tree", "Mouse"));
         assertFalse(missing.output, missing.ok);
@@ -173,5 +176,30 @@ public class ComputerBatchReturnStateTest {
         } finally {
             assertTrue(Thread.interrupted());
         }
+    }
+
+    @Test public void diffStateUsesUiTreeDiffProtocolWithReturnHwndAndBackground() {
+        ComputerUseSession session = new ComputerUseSession();
+        Fake mouse = new Fake("Mouse"), window = window(session);
+        JsonObject req = request("diff", "Mouse");
+        req.addProperty("returnHwnd", "0x7777");
+        req.addProperty("background", true);
+        ToolResult out = batch(tools(mouse, window), session).execute(req);
+        assertTrue(out.output, out.ok);
+        assertEquals("diff", state(out).get("kind").getAsString());
+        assertEquals(Arrays.asList("ui_tree"), window.actions);
+        JsonObject call = window.calls.get(window.calls.size() - 1);
+        assertTrue("diff 走 ui_tree diff 协议", call.has("diff") && call.get("diff").getAsBoolean());
+        assertTrue("returnHwnd 透传", call.has("hwnd"));
+        assertEquals("0x7777", call.get("hwnd").getAsString());
+        assertTrue("透传 background 参数", call.has("background") && call.get("background").getAsBoolean());
+        assertNull("diff 不带截图", out.images);
+
+        ToolResult none = batch(tools(mouse, window), session).execute(request("none", "Mouse"));
+        assertTrue(none.output, none.ok);
+        assertFalse("显式 none 不返回 state", report(none).has("state"));
+        ToolResult missing = batch(tools(mouse), session).execute(request("diff", "Mouse"));
+        assertFalse(missing.output, missing.ok);
+        assertTrue(missing.output, missing.output.contains("没有 Window"));
     }
 }

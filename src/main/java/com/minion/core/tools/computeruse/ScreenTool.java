@@ -89,6 +89,7 @@ public final class ScreenTool implements Tool {
     @Override public boolean isReadOnly(JsonObject args) { return !ToolArguments.bool(args, "activate", false); }
 
     @Override public ToolResult execute(JsonObject args) {
+        session.ensureSettled();
         String action = text(args, "action");
         if ("windows".equals(action)) {
             List<Win32Gui.WindowInfo> windows = Win32Gui.visibleWindows();
