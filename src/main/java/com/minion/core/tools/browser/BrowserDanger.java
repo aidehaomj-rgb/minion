@@ -3,6 +3,7 @@ package com.minion.core.tools.browser;
 import com.google.gson.JsonObject;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.confirm.ConfirmGate;
 
 import java.io.IOException;
@@ -31,7 +32,7 @@ final class BrowserDanger {
     /** 探测结果里有没有命中；没命中 = null。清单里的选择器不合法抛 IOException（明确未执行，不猜） */
     static Hit hit(JsonObject probe) throws IOException {
         if (probe == null) return null;
-        if (!probe.has("executed") || !probe.get("executed").getAsBoolean()) {
+        if (!BrowserReliability.bool(probe, "executed")) {
             String error = BrowserReliability.text(probe, "error");
             if (error.startsWith("selector:"))
                 throw new IOException("browser.dangerousPatterns 里的选择器「" + error.substring("selector:".length())
@@ -39,7 +40,7 @@ final class BrowserDanger {
             return null;   // 没选到元素：后面的动作自己会报它的问题
         }
         String word = BrowserReliability.text(probe, "hitText"), selector = BrowserReliability.text(probe, "hitSelector");
-        boolean submission = probe.has("submission") && probe.get("submission").getAsBoolean();
+        boolean submission = BrowserReliability.bool(probe, "submission");
         if (word.isEmpty() && selector.isEmpty() && !submission) return null;
         String text = BrowserReliability.text(probe, "text");
         if (submission && word.isEmpty() && selector.isEmpty())
@@ -63,7 +64,7 @@ final class BrowserDanger {
                 + (hit.selector ? "选择器「" : "字样「") + hit.pattern + "」）";
         String batch = BrowserBatchScope.current();   // 批量作业的一行（内网浏览器方案 BR17）：话说清是批量，判定不变
         boolean unattended = BrowserUnattended.on();  // 计划任务回合里（内网浏览器方案 BR18）：没有人可问，不弹卡
-        if (args == null || !args.has("userConfirmed") || !args.get("userConfirmed").getAsBoolean())
+        if (!ToolArguments.bool(args, "userConfirmed", false))
             throw new IOException("危险动作未执行：" + what + "。" + (unattended ? UNATTENDED_STEP_HINT : batch == null
                     ? "先向用户说明并取得同意，再带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）" : BATCH_STEP_HINT));
         if (gate == null)

@@ -44,7 +44,7 @@ public class BrowserTool implements Tool {
         if (!args.has("action")) return ToolResult.error("缺少 action 参数");
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
-        String action = args.get("action").getAsString();
+        String action = BrowserReliability.text(args, "action");
         ToolResult out;
         try {
             // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去结束它
@@ -64,7 +64,7 @@ public class BrowserTool implements Tool {
         final boolean navigation = "open".equals(action) || "back".equals(action) || "refresh".equals(action);
         // 站点策略（内网浏览器方案 BR8）：去不了的地址在连接浏览器之前就拒绝
         if ("open".equals(action) && args.has("url") && args.get("url").isJsonPrimitive()) {
-            try { session.checkSitePolicy(args.get("url").getAsString()); }
+            try { session.checkSitePolicy(BrowserReliability.text(args, "url")); }
             catch (IOException denied) { return ToolResult.error(denied.getMessage()); }
         }
         try {
@@ -74,8 +74,9 @@ public class BrowserTool implements Tool {
                     JsonObject dialog = navigation ? session.pendingDialog() : null;
                     if (dialog != null) return ToolResult.error(BrowserSession.waitingForDialog(dialog, action, true).toString());
                     if ("open".equals(action)) {
-                        if (!args.has("url")) return ToolResult.error("open 需要 url 参数");
-                        ToolResult opened = ToolResult.success(session.open(args.get("url").getAsString()));
+                        String url = BrowserReliability.text(args, "url");
+                        if (url.isEmpty()) return ToolResult.error("open 需要 url 参数");
+                        ToolResult opened = ToolResult.success(session.open(url));
                         // 模型打开了页面：告诉界面（工作区切到「浏览器」页，2026-12-18 用户要求：minion 一打开浏览器就在工作区里看到页面）
                         if (browser != null) browser.pageOpened(handle);
                         return opened;

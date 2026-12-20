@@ -2,6 +2,7 @@ package com.minion.core.tools.browser;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.minion.core.tools.ToolArguments;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -71,10 +72,15 @@ final class BrowserForm {
             + "if(what==='focus'){e.scrollIntoView({block:'center',inline:'nearest'});e.focus();return {executed:true,focused:d.activeElement===e};}"
             // 现在聚焦着的元素（密码框的值不回读；按钮这类没有表单名字的，拿它的文字当名字）
             + "function label(x){if(!x)return '';var n=x.getAttribute('aria-label')||x.getAttribute('name')||x.getAttribute('placeholder')||'';"
+            + "if(!n&&x.getAttribute){var lb=String(x.getAttribute('aria-labelledby')||'').split(/\\s+/);"
+            + "for(var i=0;i<lb.length&&!n;i++){var le=lb[i]?d.getElementById(lb[i]):null;if(le)n=String(le.innerText||le.textContent||'').replace(/\\s+/g,' ').trim();}}"
+            + "if(!n&&x.labels&&x.labels.length){for(var j=0;j<x.labels.length&&!n;j++){var lt=x.labels[j];"
+            + "if(lt)n=String(lt.innerText||lt.textContent||'').replace(/\\s+/g,' ').trim();}}"
             + "if(n)return n;var t=String(x.tagName||'');return (t==='INPUT'||t==='TEXTAREA'||t==='SELECT')?'':String(x.innerText||x.textContent||'').replace(/\\s+/g,' ').trim();}"
             + "if(what==='active'){var x=d.activeElement,pw=String(x&&x.type||'').toLowerCase()==='password';"
             + "var atag=String(x&&x.tagName||''),arole=String(x&&x.getAttribute&&x.getAttribute('role')||'').toLowerCase();"
-            + "var ace=!!(x&&(x.isContentEditable||(x.getAttribute&&x.getAttribute('contenteditable')!==null)));"
+            + "var ceAttr=x&&x.getAttribute?x.getAttribute('contenteditable'):null;"
+            + "var ace=!!(x&&(x.isContentEditable||(ceAttr!==null&&String(ceAttr).toLowerCase()!=='false')));"
             + "var amulti=atag==='TEXTAREA'||(ace&&String((x&&x.getAttribute&&x.getAttribute('aria-multiline'))||'true')!=='false');"
             + "var adis=!!(x&&(x.disabled===true||(x.matches&&x.matches(':disabled'))||(x.getAttribute&&x.getAttribute('aria-disabled')==='true')));"
             + "var aro=!!(x&&(x.readOnly===true||(x.getAttribute&&x.getAttribute('readonly')!==null)||(x.getAttribute&&x.getAttribute('aria-readonly')==='true')));"
@@ -224,11 +230,14 @@ final class BrowserForm {
     }
 
     private static String text(JsonObject o, String k) {
-        return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : "";
+        if (o == null || !o.has(k)) return "";
+        JsonElement v = o.get(k);
+        if (v == null || v.isJsonNull() || !v.isJsonPrimitive()) return "";
+        try { return v.getAsString(); } catch (RuntimeException invalid) { return ""; }
     }
 
     private static boolean bool(JsonObject o, String k) {
-        return o.has(k) && !o.get(k).isJsonNull() && o.get(k).getAsBoolean();
+        return ToolArguments.bool(o, k, false);
     }
 
     private static double number(JsonObject o, String k) {

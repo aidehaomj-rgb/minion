@@ -52,8 +52,9 @@ public class BrowserReliabilityGTest {
     @Test public void noExpectedScopeIsPartialEvenWhenNextDisappears()throws Exception{PaginationEvidence e=new PaginationEvidence();e.add(page("1","a"));assertEquals("partial",e.report(true,-1,-1,-1).get("status").getAsString());assertEquals("passed",e.report(true,1,1,1).get("status").getAsString());}
     @Test public void paginationValidatesUniqueKeyAndOutputBeforeClick()throws Exception{SimulatedSession s=new SimulatedSession();assertFalse(new BrowserActionTool(s).execute(args("{action:'paginate',selector:'#table',nextSelector:'#next'}")).ok);assertEquals(0,s.actions);}
     private static class PagedSession extends BrowserSession {
-        int page=1,clicks;boolean unchanged;
+        int page=1,clicks,staleMarks;boolean unchanged;
         PagedSession(){super(null,new CdpClient(100,100));}
+        @Override synchronized void markFocusStale(){staleMarks++;}
         @Override synchronized String inspect(String expression){
             if(expression.contains("var cs=d.querySelectorAll"))return "{url:'http://127.0.0.1/p"+page+"',marker:'"+page+"',rows:[{key:'K"+page+"',text:'record"+page+"'}]}";
             if(expression.contains("e.click();")){clicks++;if(!unchanged)page++;return "{executed:true}";}
@@ -62,6 +63,7 @@ public class BrowserReliabilityGTest {
     }
     private JsonObject paginate(){return args("{action:'paginate',selector:'#table',rowSelector:'tr',keyAttribute:'data-id',pageSelector:'#page',nextSelector:'#next',pages:5,expectedPages:2,expectedRecords:2,firstPage:1,timeoutMs:500}");}
     @Test public void semanticPaginationWaitsForChangedStableDataAndProducesCoverage(){PagedSession s=new PagedSession();ToolResult r=new BrowserActionTool(s).execute(paginate());assertTrue(r.output,r.ok);JsonObject out=JsonParser.parseString(r.output).getAsJsonObject();assertEquals(2,out.get("observedPages").getAsInt());assertEquals(2,out.get("uniqueRecords").getAsInt());assertEquals(1,s.clicks);}
+    @Test public void paginationNextClickMarksFocusStale(){PagedSession s=new PagedSession();ToolResult r=new BrowserActionTool(s).execute(paginate());assertTrue(r.output,r.ok);assertEquals("翻页点击后必须置 focusStale",1,s.staleMarks);}
     @Test public void unchangedNextPageIsNotClickedTwiceOrCountedTwice(){PagedSession s=new PagedSession();s.unchanged=true;ToolResult r=new BrowserActionTool(s).execute(paginate());assertFalse(r.ok);JsonObject out=JsonParser.parseString(r.output).getAsJsonObject();assertEquals(1,out.get("observedPages").getAsInt());assertEquals(1,s.clicks);assertEquals("waiting_user",s.automationState().get("status").getAsString());}
     @Test public void paginationNeverOverwritesExistingEvidence()throws Exception{java.nio.file.Path dir=java.nio.file.Files.createTempDirectory("g-pages"),p=dir.resolve("evidence.json");try{java.nio.file.Files.write(p,new byte[]{42});PagedSession s=new PagedSession();JsonObject a=paginate();a.addProperty("outputPath","evidence.json");assertFalse(new BrowserActionTool(s,new Workspace(dir.toString())).execute(a).ok);assertEquals(0,s.clicks);assertArrayEquals(new byte[]{42},java.nio.file.Files.readAllBytes(p));}finally{java.nio.file.Files.deleteIfExists(p);java.nio.file.Files.deleteIfExists(dir);}}
 }

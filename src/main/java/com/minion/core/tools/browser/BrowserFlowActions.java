@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.plugin.BrowserManager;
 
@@ -102,7 +103,7 @@ final class BrowserFlowActions {
                 + "；参数 " + inputText(clean)
                 + (clean.outputs.isEmpty() ? "" : "；输出 " + String.join("、", clean.outputs.keySet()))
                 + (created ? "" : "；改的字段：" + String.join("、", changed)) + "。存在 " + store.fileOf(merged.id);
-        if (!a.has("userConfirmed") || !a.get("userConfirmed").getAsBoolean())
+        if (!ToolArguments.bool(a, "userConfirmed", false))
             return ToolResult.error("流程没有保存：" + what + "。先向用户说明这个流程每一步做什么（尤其有业务后果的点击——跑的时候照旧每次都要用户在确认卡上点头），取得同意后带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）");
         if (tool.gateOf() == null) return ToolResult.error("流程没有保存：" + what + "。这个会话没有用户确认通道");
         if (!tool.gateOf().check(BrowserDanger.card(what), new JsonObject()))

@@ -44,7 +44,7 @@ public class BrowserDebugTool implements Tool {
         if (!args.has("action")) return ToolResult.error("缺少 action 参数");
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
-        String action = args.get("action").getAsString();
+        String action = BrowserReliability.text(args, "action");
         int limit = 50;
         if (args.has("limit")) {
             try {

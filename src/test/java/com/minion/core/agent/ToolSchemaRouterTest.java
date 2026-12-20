@@ -58,7 +58,7 @@ public class ToolSchemaRouterTest {
 
     @Test public void wordBoundaryPreventsFalsePositiveMatches(){
         List<JsonObject> tools=with(Arrays.asList("BrowserAction","BrowserBatch"));
-        for(String hint:Arrays.asList("download file","float load","webhook callback","请整理这份报告")){
+        for(String hint:Arrays.asList("download file","float load","webhook callback","web_hook 脚本","my_oa_flag 配置","请整理这份报告")){
             ToolSchemaRouter r=new ToolSchemaRouter();
             List<String> selected=names(r.select(tools,hint));
             assertFalse("任务「"+hint+"」不应误触发浏览器路由",selected.contains("BrowserAction")||selected.contains("BrowserBatch"));

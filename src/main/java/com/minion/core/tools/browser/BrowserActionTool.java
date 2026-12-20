@@ -101,9 +101,12 @@ public class BrowserActionTool implements Tool {
      * !focusStale 下唯一的 enabled 焦点）是未禁用/未只读的 role=textbox 且 multiline=true、名称未命中危险/提交词——
      * 才在阶段一免确认，并签发一次性 ThreadLocal 令牌交给阶段二活 DOM 复核（dispatchKey 之前再校验真实焦点）。
      * 其余一律 fail-closed 返回 true。判定纯内存只读（existingSession / 快照状态），绝不触发 ChromeLauncher.detect。
-     */
+    */
     @Override public boolean isHighRisk(JsonObject args) {
         if (args == null) return false;
+        // 与执行层同一口径：关键参数出现数组 / 对象（含单元素数组）一律 fail-closed 按高危处理，
+        // 防止 Gson 对单元素 JsonArray 的 getAsString()/getAsBoolean() 静默解包造成判定层与执行层解析差。
+        if (hasNonScalarArgs(args)) return true;
         String action = riskText(args, "action").toLowerCase(Locale.ROOT);
         if ("upload".equals(action)) return true;
         if ("type".equals(action) && ToolArguments.bool(args, "submit", false)) return true;
@@ -112,9 +115,32 @@ public class BrowserActionTool implements Tool {
         return !enterExemptionAllowed(args);
     }
 
+    /** 判定 / 执行统一要求是标量的关键参数（存在且非 null 时必须是 JsonPrimitive） */
+    private static final List<String> SCALAR_ARGS = Collections.unmodifiableList(Arrays.asList(
+            "action", "key", "submit", "modifiers", "selector", "ref", "expectedVersion", "targetId"));
+
+    private static boolean hasNonScalarArgs(JsonObject args) {
+        if (args == null) return false;
+        for (String key : SCALAR_ARGS) {
+            if (!args.has(key)) continue;
+            JsonElement value = args.get(key);
+            if (value == null || value.isJsonNull()) continue;
+            if (!value.isJsonPrimitive()) return true;
+        }
+        return false;
+    }
+
+    /** 输入校验：关键参数不是标量（数组 / 对象）直接拒绝，任何权限判定之前就拦下。 */
+    @Override public ValidationResult validateInput(JsonObject args) {
+        if (hasNonScalarArgs(args))
+            return ValidationResult.invalid("BrowserAction 参数类型错误：action / key / submit / modifiers / selector / ref / expectedVersion / targetId 必须是标量（字符串 / 数字 / 布尔），不能是数组或对象");
+        return ValidationResult.ok();
+    }
+
     /** 确认卡上说明这次调用要做什么（D5：为上传、type(submit=true)、press_key(Enter) 补可读中文文案） */
     @Override public String riskDetail(JsonObject args) {
         if (args == null) return null;
+        if (hasNonScalarArgs(args)) return "浏览器动作参数类型异常（关键字段不是标量），按高危处理";
         String action = riskText(args, "action").toLowerCase(Locale.ROOT);
         if ("upload".equals(action)) return "上传本机文件到当前网页（可能把本地文件内容发送给站点）";
         if ("type".equals(action) && ToolArguments.bool(args, "submit", false))
@@ -199,7 +225,7 @@ public class BrowserActionTool implements Tool {
         if (!context.available || context.snapshot == null) return false;
         AccessibilitySnapshot snapshot = context.snapshot;
         if (context.navigatedSinceSnapshot) return false;
-        if (!snapshot.url().equals(context.tabUrl)) return false;   // 快照后页签地址已变（跨页导航）：旧快照节点/焦点失效
+        if (snapshot.url().isEmpty() || !snapshot.url().equals(context.tabUrl)) return false;   // 地址未知或快照后页签地址已变：旧快照节点/焦点失效
         AccessibilitySnapshot.Ref target;
         if (!ref.isEmpty()) {
             target = snapshot.resolve(ref);
@@ -215,7 +241,7 @@ public class BrowserActionTool implements Tool {
         }
         if (!"textbox".equalsIgnoreCase(target.role)) return false;
         if (!target.multiline || target.disabled || target.readonly) return false;
-        if (dangerousEnterName(target.name, session.dangerPolicy())) return false;
+        if (dangerousEnterName(target.name, context.dangerPolicy)) return false;
         PENDING_ENTER.set(new EnterExemption(args));
         return true;
     }
@@ -241,6 +267,8 @@ public class BrowserActionTool implements Tool {
         JsonObject step=new JsonObject();step.addProperty("type","object");steps.add("items",step);p.add("steps",steps); return s;
     }
     @Override public ToolResult execute(JsonObject args) {
+        if (hasNonScalarArgs(args))
+            return ToolResult.errorWithoutSideEffects("BrowserAction 参数类型错误：关键字段必须是标量（字符串 / 数字 / 布尔），不能是数组或对象；未执行");
         // 阶段一白名单放行时写入的一次性令牌：只有绑定到本次 args 对象才激活，供阶段二活 DOM 复核识别；
         // 无论成败都在 finally 清理，避免跨调用残留污染。
         EnterExemption pending = PENDING_ENTER.get();
@@ -347,7 +375,7 @@ public class BrowserActionTool implements Tool {
             if(!id.isEmpty()&&manager!=null)manager.pageOpened(handle);
             String out=id.isEmpty()?"已创建标签页: 完成":"已创建标签页: "+id;
             // switch=true：新页签直接归本会话用，后面的动作都落在它上面（多 Agent 并行时各用各的页签）
-            if(!id.isEmpty()&&a.has("switch")&&a.get("switch").getAsBoolean()){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}
+            if(!id.isEmpty()&&ToolArguments.bool(a,"switch",false)){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}
             return ToolResult.success(out);
         }
         // switch_tab：targetId 原样；或者 opener = 打开它的页签；或者 index = 页签清单里第几个（内网浏览器方案 BR4）
@@ -409,7 +437,7 @@ public class BrowserActionTool implements Tool {
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
         if("snapshot".equals(action))return ok(r.probe(selector,frame,false));
-        if("ax_snapshot".equals(action)){JsonObject snap=s.accessibilitySnapshot(a.has("diff")&&!a.get("diff").isJsonNull()&&a.get("diff").getAsBoolean());JsonObject site=s.siteSummary();if(site!=null)snap.add("site",site);return ok(snap);}   // 站点摘要跟着快照走（内网浏览器方案 BR15）；diff=true 只给增量
+        if("ax_snapshot".equals(action)){JsonObject snap=s.accessibilitySnapshot(ToolArguments.bool(a,"diff",false));JsonObject site=s.siteSummary();if(site!=null)snap.add("site",site);return ok(snap);}   // 站点摘要跟着快照走（内网浏览器方案 BR15）；diff=true 只给增量
         if("ax_find".equals(action))return ok(s.accessibilityFind(text(a,"value"),integer(a,"maxResults",20)));
         if("ax_subtree".equals(action))return ok(s.accessibilitySubtree(text(a,"ref")));
         if("page_text".equals(action))return ok(s.visiblePageText(integer(a,"maxChars",50000)));
@@ -428,7 +456,7 @@ public class BrowserActionTool implements Tool {
             if("press_key".equals(action))return outcome(r.formAction(action,a,null,integer(a,"timeoutMs",10000)));   // 按键发给当前聚焦的元素
             return ToolResult.error(action+" 需要 selector 参数");
         }
-        if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,!a.has("interactive")||a.get("interactive").getAsBoolean(),integer(a,"timeoutMs",10000)):r.waitAction(action,a));   // 带 state 走新的（BR6），不带还是原来的
+        if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,ToolArguments.bool(a,"interactive",true),integer(a,"timeoutMs",10000)):r.waitAction(action,a));   // 带 state 走新的（BR6），不带还是原来的
         if("wait_gone".equals(action))return ok(r.waitAction(action,a));
         if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(r.act(action,a));
         if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);return outcome(follow(s,a,r.act(action,a)));}
@@ -635,7 +663,7 @@ public class BrowserActionTool implements Tool {
         String what=(created?"新建站点档案「":"修改站点档案「")+clean.title()+"」："+String.join("、",clean.origins)
                 +(clean.denyClickText.isEmpty()?"":"；不要点的字样："+String.join("、",clean.denyClickText))
                 +(created?"":"；改的字段："+String.join("、",changed))+"。存在 "+store.fileOf(merged.id);
-        if(!a.has("userConfirmed")||!a.get("userConfirmed").getAsBoolean())
+        if(!ToolArguments.bool(a,"userConfirmed",false))
             return ToolResult.error("站点档案没有保存："+what+"。先向用户说明——尤其是 denyClickText，它决定以后在这个站点上哪些点击要用户确认——取得同意后带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）");
         if(confirmGate==null)return ToolResult.error("站点档案没有保存："+what+"。这个会话没有用户确认通道");
         if(!confirmGate.check(BrowserDanger.card(what),new JsonObject()))
@@ -810,6 +838,7 @@ public class BrowserActionTool implements Tool {
             s.reliability().beginUncertain("paginate_next");
             try{
                 JsonObject clicked=BrowserReliability.object(s.inspect(BrowserReliability.script(frame,next,true,"if(!info.interactive||info.authRequired||info.pageVersion!=="+js(text(n,"pageVersion"))+")throw Error('下一页状态改变');e.click();return {executed:true};")));
+                s.markFocusStale();   // 翻页点击可能移焦（AJAX 无刷新翻页 URL 不变）：置 focusStale，无 ref 回车需重新快照
                 if(!BrowserReliability.bool(clicked,"executed"))throw new IOException("翻页没有执行回执");
                 long end=BrowserReliability.deadline(timeout);boolean changed=false;String candidate="";int consistent=0;
                 do{JsonObject current=BrowserReliability.object(s.inspect(capture));String fingerprint=PaginationEvidence.fingerprint(current);
@@ -871,7 +900,7 @@ public class BrowserActionTool implements Tool {
     private static ToolResult outcome(JsonObject o){return "waiting_user".equals(text(o,"status"))?ToolResult.error(o.toString()):ok(o);}
     /** click 带 follow=true 且真的开了新页签：切过去，本会话的页签绑定也改过去（内网浏览器方案 BR4）。没开新页签时 follow 不起作用 */
     private JsonObject follow(BrowserSession s,JsonObject a,JsonObject out)throws IOException{
-        if(out==null||!a.has("follow")||!a.get("follow").getAsBoolean()||!out.has("newTab"))return out;
+        if(out==null||!ToolArguments.bool(a,"follow",false)||!out.has("newTab"))return out;
         String target=text(out.getAsJsonObject("newTab"),"targetId");
         if(target.isEmpty())return out;
         // 点击本身已经成功了：新页签刚开就自己关掉之类的情况，跟不过去就如实说跟不过去，不能把这次点击报成失败

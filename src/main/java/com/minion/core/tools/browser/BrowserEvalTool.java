@@ -3,6 +3,7 @@ package com.minion.core.tools.browser;
 import com.google.gson.JsonObject;
 import com.minion.core.tools.SchemaGenerator;
 import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.plugin.BrowserManager;
@@ -47,7 +48,7 @@ public class BrowserEvalTool implements Tool {
     @Override public boolean isHighRisk(JsonObject args) { return true; }
 
     @Override public String riskDetail(JsonObject args) {
-        String expression = args != null && args.has("expression") ? args.get("expression").getAsString() : "";
+        String expression = BrowserReliability.text(args, "expression");
         return "在页面执行任意 JavaScript（" + expression.length() + " 字符；可能点击、提交或发送数据）";
     }
 
@@ -56,13 +57,14 @@ public class BrowserEvalTool implements Tool {
         if (!args.has("expression")) return ToolResult.error("缺少 expression 参数");
         BrowserSession session = browser.session();
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
-        final boolean await = !args.has("awaitPage") || args.get("awaitPage").getAsBoolean();
+        final boolean await = ToolArguments.bool(args, "awaitPage", true);
+        final String expression = BrowserReliability.text(args, "expression");
         ToolResult out;
         try {
             // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
             out = BrowserTabHandle.around(handle, "eval", () -> session.withHandle(handle, () -> {
                 if (await) session.waitForPage(10000); // 未连接时直接返回,由 evaluate 兜底
-                return ToolResult.success(session.evaluate(args.get("expression").getAsString()));
+                return ToolResult.success(session.evaluate(expression));
             }));
         } catch (IOException e) {
             out = ToolResult.error(e.getMessage());

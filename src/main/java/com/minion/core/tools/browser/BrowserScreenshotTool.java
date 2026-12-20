@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.SchemaGenerator;
 import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.confirm.ConfirmGate;
@@ -71,8 +72,8 @@ public class BrowserScreenshotTool implements Tool {
     @Override
     public ToolResult execute(JsonObject args) {
         if (!args.has("path")) return ToolResult.error("缺少 path 参数");
-        boolean fullPage = args.has("fullPage") && args.get("fullPage").getAsBoolean();
-        Path p = PathsGuard.resolve(workspace.cwd().toString(), args.get("path").getAsString());
+        boolean fullPage = ToolArguments.bool(args, "fullPage", false);
+        Path p = PathsGuard.resolve(workspace.cwd().toString(), BrowserReliability.text(args, "path"));
         ToolResult guard = PathsGuard.errorIfOutside(workspace, skillsDir, tmpDir, p);
         if (guard != null) {
             // 同 Read 工具：越界不静默拒绝，弹确认框让用户选（Y 放行本次 / N 拒绝 / W 会话放行）

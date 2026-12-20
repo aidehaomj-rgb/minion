@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.PathsGuard;
+import com.minion.core.tools.ToolArguments;
 
 /**
  * 浏览器会话:懒启动 Chrome、封装 CDP 命令、网络/console 事件查询。
@@ -403,12 +404,23 @@ public class BrowserSession {
     }
 
     /**
+     * 无锁按给定地址算危险动作清单：tools.json 的 browser.dangerousPatterns 加上该地址所属站点的 denyClickText（内网浏览器方案 BR15）。
+     * 不加 BrowserSession 监视器（isHighRisk 等元信息路径在界面 / 权限线程上调用时不能被浏览器执行锁卡住）；
+     * policy / sites 都是 volatile，多页签时按目标页签的 URL 取对应站点，不读全局 current。
+     */
+    public BrowserPolicy dangerPolicyForUrl(String url) {
+        BrowserSiteStore store = sites;
+        BrowserPolicy base = policy;
+        BrowserSite site = store == null ? null : store.match(url == null ? "" : url);
+        return site == null ? base : base.plusDangerTexts(site.denyClickText);
+    }
+
+    /**
      * 点击之前用的那份危险动作清单：tools.json 的 browser.dangerousPatterns 加上当前页面所属站点的 denyClickText（内网浏览器方案 BR15）。
      * 站点清单（允许 / 拒绝）不受影响。每次现算：换了页面就换
      */
     public synchronized BrowserPolicy dangerPolicy() {
-        BrowserSite site = currentSite();
-        return site == null ? policy : policy.plusDangerTexts(site.denyClickText);
+        return dangerPolicyForUrl(currentPageUrl());
     }
 
     // ==================== 站点并发锁（内网浏览器方案 BR10，2026-12-15） ====================
@@ -2130,7 +2142,12 @@ public class BrowserSession {
         return "已关闭标签页: "+targetId;
     }
 
-    private static String value(JsonObject o,String key){return o!=null&&o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsString():"";}
+    private static String value(JsonObject o,String key){
+        if(o==null||!o.has(key))return "";
+        JsonElement v=o.get(key);
+        if(v==null||v.isJsonNull()||!v.isJsonPrimitive())return "";
+        try{return v.getAsString();}catch(RuntimeException invalid){return "";}
+    }
     private static String text(JsonObject o,String key){return value(o,key);}
     private static int integer(JsonObject o,String key,int fallback){
         try{return o!=null&&o.has(key)&&!o.get(key).isJsonNull()?o.get(key).getAsInt():fallback;}
@@ -2390,14 +2407,18 @@ public class BrowserSession {
         public final long snapshotVersion;
         public final boolean navigatedSinceSnapshot, focusStale, focusOutside;
         public final String tabUrl;
+        /** 按目标页签 URL 算好的危险动作清单（无锁只读；isHighRisk 不再调 synchronized dangerPolicy()） */
+        public final BrowserPolicy dangerPolicy;
         EnterContext(boolean available, AccessibilitySnapshot snapshot, long snapshotVersion,
-                     boolean navigatedSinceSnapshot, boolean focusStale, boolean focusOutside, String tabUrl) {
+                     boolean navigatedSinceSnapshot, boolean focusStale, boolean focusOutside, String tabUrl,
+                     BrowserPolicy dangerPolicy) {
             this.available = available; this.snapshot = snapshot; this.snapshotVersion = snapshotVersion;
             this.navigatedSinceSnapshot = navigatedSinceSnapshot; this.focusStale = focusStale;
             this.focusOutside = focusOutside; this.tabUrl = tabUrl == null ? "" : tabUrl;
+            this.dangerPolicy = dangerPolicy == null ? BrowserPolicy.none() : dangerPolicy;
         }
         static EnterContext missing() {
-            return new EnterContext(false, null, -1, true, true, true, "");
+            return new EnterContext(false, null, -1, true, true, true, "", BrowserPolicy.none());
         }
     }
 
@@ -2410,7 +2431,8 @@ public class BrowserSession {
         if (tab == null || tab.detached) return EnterContext.missing();
         AccessibilitySnapshot snap = tab.accessibilitySnapshot;
         return new EnterContext(true, snap, tab.accessibilitySnapshotVersion, tab.navigatedSinceSnapshot,
-                tab.focusStale, tab.focusOutside || (snap != null && snap.focusOutside()), tab.url);
+                tab.focusStale, tab.focusOutside || (snap != null && snap.focusOutside()), tab.url,
+                dangerPolicyForUrl(tab.url));
     }
 
     /** 可能移动焦点的动作做完后调用：这份快照上的焦点不再可信，无 ref 的回车退化为需要确认。 */
@@ -2950,8 +2972,16 @@ public class BrowserSession {
                     throw new NotExecuted("cannot_focus: 聚焦不到这个元素，按键没有发出去");
                 if (BrowserActionTool.enterExemptionFor(args)) {
                     // 阶段二：免确认放行之后，发键之前再按活 DOM 复核真实落焦元素（防快照后焦点漂移）
-                    JsonObject active = form(objectGroup, frameSession, objectId, "active", "", "");
-                    BrowserActionTool.verifyLiveEnter(active, dangerPolicy());
+                    try {
+                        JsonObject active = form(objectGroup, frameSession, objectId, "active", "", "");
+                        BrowserActionTool.verifyLiveEnter(active, dangerPolicyForUrl(currentPageUrl()));
+                    } catch (EnterReviewFailure review) {
+                        throw review;
+                    } catch (IOException | RuntimeException probeFailure) {
+                        String detail = probeFailure.getMessage() == null || probeFailure.getMessage().isEmpty()
+                                ? probeFailure.getClass().getSimpleName() : probeFailure.getMessage();
+                        throw new EnterReviewFailure("实时焦点复核探针失败，已阻止免确认回车：" + detail);
+                    }
                 }
                 reliability().beginUncertain(latch); uncertainStarted = true;
                 dispatchKey(tab, press);
@@ -3188,7 +3218,7 @@ public class BrowserSession {
     }
 
     /** type 带 submit=true：输完按一次回车 */
-    static boolean submits(JsonObject args) { return BrowserReliability.bool(args, "submit"); }
+    static boolean submits(JsonObject args) { return ToolArguments.bool(args, "submit", false); }
 
     /** 发送动作前的定位：聚焦/滚动、取盒模型、frame 坐标换算、命中测试 */
     private Plan planRef(Tab tab, AccessibilitySnapshot snapshot, AccessibilitySnapshot.Ref target,
@@ -3439,8 +3469,8 @@ public class BrowserSession {
 
     private static List<String> files(JsonObject args) {
         List<String> out = new ArrayList<String>();
-        if (args.has("files") && args.get("files").isJsonArray())
-            for (JsonElement e : args.getAsJsonArray("files")) if (!e.isJsonNull()) out.add(e.getAsString());
+            if (args.has("files") && args.get("files").isJsonArray())
+                for (JsonElement e : args.getAsJsonArray("files")) if (e != null && e.isJsonPrimitive()) out.add(e.getAsString());
         return out;
     }
 

@@ -304,7 +304,8 @@ public final class Win32Gui {
                 targetThread = u.GetWindowThreadProcessId(w.hwnd, unused);
                 if (fgThread != 0 && targetThread != 0) {
                     if (thisThread != fgThread) attachedThis = u.AttachThreadInput(thisThread, fgThread, true);
-                    if (targetThread != fgThread) attachedTarget = u.AttachThreadInput(targetThread, fgThread, true);
+                    if (targetThread != fgThread && targetThread != thisThread)
+                        attachedTarget = u.AttachThreadInput(targetThread, fgThread, true);
                 }
             }
             if (u.IsIconic(w.hwnd)) u.ShowWindow(w.hwnd, SW_RESTORE);

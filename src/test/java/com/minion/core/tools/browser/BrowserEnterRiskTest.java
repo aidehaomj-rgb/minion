@@ -15,12 +15,17 @@ import okhttp3.WebSocketListener;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import javax.script.ScriptEngine;
+import javax.script.ScriptEngineManager;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -94,6 +99,10 @@ public class BrowserEnterRiskTest {
         volatile String url = TARGET_PAGE;
         volatile String docId = "doc-1";
         volatile JsonObject active = activeTarget("TEXTAREA", "", "备注", false, true, false, false);
+        /** 设了就让阶段二 active 探针的 CDP 命令直接报错（模拟超时 / 断线 / JS 异常） */
+        volatile String activeCdpError;
+        /** true = active 探针返回空（模拟页面返回 null / 无返回值） */
+        volatile boolean activeNull;
         volatile WebSocket socket;
 
         @Override public void onOpen(WebSocket ws, Response response) { socket = ws; }
@@ -107,10 +116,33 @@ public class BrowserEnterRiskTest {
             JsonObject resp = new JsonObject();
             resp.addProperty("id", msg.get("id").getAsInt());
             if (!sessionId.isEmpty()) resp.addProperty("sessionId", sessionId);
+            if (isActiveProbe(method, params) && activeCdpError != null) {
+                JsonObject error = new JsonObject();
+                error.addProperty("code", -32000);
+                error.addProperty("message", activeCdpError);
+                resp.add("error", error);
+                ws.send(resp.toString());
+                return;
+            }
             resp.add("result", answer(method, params));
             ws.send(resp.toString());
         }
         void sendEvent(String json) { socket.send(json); }
+
+        private boolean isActiveProbe(String method, JsonObject params) {
+            if ("Runtime.evaluate".equals(method)) {
+                String expression = params.has("expression") ? params.get("expression").getAsString() : "";
+                return expression.contains(")(e,\"active\"");
+            }
+            if ("Runtime.callFunctionOn".equals(method)) {
+                JsonArray args = params.has("arguments") && params.get("arguments").isJsonArray()
+                        ? params.getAsJsonArray("arguments") : new JsonArray();
+                return args.size() > 0 && args.get(0).isJsonObject()
+                        && args.get(0).getAsJsonObject().has("value")
+                        && "active".equals(args.get(0).getAsJsonObject().get("value").getAsString());
+            }
+            return false;
+        }
 
         private JsonObject answer(String method, JsonObject params) {
             JsonObject r = new JsonObject();
@@ -151,7 +183,7 @@ public class BrowserEnterRiskTest {
                 String expression = params.has("expression") ? params.get("expression").getAsString() : "";
                 JsonObject result = new JsonObject();
                 if (expression.contains(")(e,\"active\"")) {
-                    result.add("value", active);
+                    if (!activeNull) result.add("value", active);
                 } else if (expression.contains("return info;")) {
                     result.add("value", scene());
                 } else if (expression.contains("document.readyState")) result.addProperty("value", "complete");
@@ -171,7 +203,7 @@ public class BrowserEnterRiskTest {
                 } else if (fn.startsWith("function(){return {version:")) {
                     value.addProperty("version", "v1");
                 } else if ("active".equals(what)) {
-                    value = active;
+                    if (!activeNull) value = active;
                 } else if ("focus".equals(what)) {
                     value.addProperty("executed", true);
                     value.addProperty("focused", true);
@@ -226,6 +258,60 @@ public class BrowserEnterRiskTest {
         out.addProperty("executed", true);
         out.add("target", target);
         return out;
+    }
+
+    private static JsonArray arr(Object... values) {
+        JsonArray out = new JsonArray();
+        for (Object v : values) {
+            if (v instanceof Boolean) out.add(new com.google.gson.JsonPrimitive((Boolean) v));
+            else if (v instanceof Number) out.add(new com.google.gson.JsonPrimitive((Number) v));
+            else out.add(new com.google.gson.JsonPrimitive(String.valueOf(v)));
+        }
+        return out;
+    }
+
+    private static JsonObject axTree(AxNode... nodes) {
+        JsonArray list = new JsonArray();
+        for (AxNode node : nodes) list.add(node.json());
+        JsonObject tree = new JsonObject();
+        tree.add("nodes", list);
+        return tree;
+    }
+
+    private static AccessibilitySnapshot snapshotAt(String frameId, String pageUrl, long version, AxNode... nodes) {
+        return AccessibilitySnapshot.from(Collections.singletonList(
+                new AccessibilitySnapshot.Frame(frameId, null, "", pageUrl, axTree(nodes), null)),
+                1280, 720, version, "doc-" + version + "|" + pageUrl + "|3", "目标页签", pageUrl);
+    }
+
+    /** 用反射往会话里装一个非当前页签（测多页签 / 空 URL 边界；不改生产接口）。 */
+    private void installTab(String targetId, String pageUrl, AccessibilitySnapshot snap, long version) throws Exception {
+        Class<?> tabClass = Class.forName("com.minion.core.tools.browser.BrowserSession$Tab");
+        Constructor<?> ctor = tabClass.getDeclaredConstructor(String.class, String.class, String.class);
+        ctor.setAccessible(true);
+        Object tab = ctor.newInstance(targetId, "S-" + targetId, pageUrl);
+        Field snapField = tabClass.getDeclaredField("accessibilitySnapshot");
+        snapField.setAccessible(true); snapField.set(tab, snap);
+        Field verField = tabClass.getDeclaredField("accessibilitySnapshotVersion");
+        verField.setAccessible(true); verField.setLong(tab, version);
+        Field urlField = tabClass.getDeclaredField("url");
+        urlField.setAccessible(true); urlField.set(tab, pageUrl);
+        Field tabsField = BrowserSession.class.getDeclaredField("tabsById");
+        tabsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> tabs = (java.util.Map<String, Object>) tabsField.get(session);
+        tabs.put(targetId, tab);
+    }
+
+    /** 用 JDK8 Nashorn 真跑 BrowserForm.FN 的 active 分支（页面 DOM 是模拟对象，不冒充真实浏览器）。 */
+    private static JsonObject formActive(String prelude, String elementExpr) throws Exception {
+        ScriptEngine engine = new ScriptEngineManager().getEngineByName("nashorn");
+        Assume.assumeNotNull(engine);
+        String script = "var d={activeElement:null,getElementById:function(id){return null;}};\n"
+                + (prelude == null ? "" : prelude) + "\n"
+                + "var x=" + elementExpr + "; x.ownerDocument=d; d.activeElement=x;\n"
+                + "JSON.stringify((" + BrowserForm.FN + ")(x,'active','',''))";
+        return JsonParser.parseString(String.valueOf(engine.eval(script))).getAsJsonObject();
     }
 
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
@@ -312,10 +398,199 @@ public class BrowserEnterRiskTest {
         assertTrue(tool.isHighRisk(args("action", "type", "selector", "#kw", "value", "合同", "submit", true)));
         assertTrue(tool.isHighRisk(args("action", "type", "value", "合同", "submit", "true")));
         assertFalse(tool.isHighRisk(args("action", "type", "selector", "#kw", "value", "合同", "submit", false)));
-        // submit 传对象 / 数组 / null 不抛类型异常，按默认 false 处理
-        assertFalse(tool.isHighRisk(args("action", "type", "selector", "#kw", "value", "合同", "submit", new JsonObject())));
-        assertFalse(tool.isHighRisk(args("action", "type", "selector", "#kw", "value", "合同", "submit", new JsonArray())));
+        // submit 传对象 / 数组是非标量：判定层 fail-closed 按高危处理（P0-1），不抛类型异常
+        assertTrue(tool.isHighRisk(args("action", "type", "selector", "#kw", "value", "合同", "submit", new JsonObject())));
+        assertTrue(tool.isHighRisk(args("action", "type", "selector", "#kw", "value", "合同", "submit", new JsonArray())));
         assertFalse(tool.isHighRisk(args("action", "type", "selector", "#kw", "value", "合同", "submit", com.google.gson.JsonNull.INSTANCE)));
+    }
+
+    // ==================== 审查返工：P0-1 单元素 JsonArray 解析差 ====================
+
+    @Test public void singleElementArrayArgumentsCannotBypassHighRiskOrExecution() throws Exception {
+        // 执行层口径统一：text / bool / submits 只认 JsonPrimitive；单元素数组绝不静默解包
+        JsonObject parserArgs = new JsonObject();
+        parserArgs.add("action", arr("upload"));
+        parserArgs.add("submit", arr(true));
+        assertEquals("执行层 text 不能解包单元素数组", "", BrowserReliability.text(parserArgs, "action"));
+        assertFalse("执行层 bool 不能解包单元素数组", BrowserReliability.bool(parserArgs, "submit"));
+        assertFalse("submits 不能解包单元素数组", BrowserSession.submits(parserArgs));
+
+        snapshot(textarea("k", "备注", 102, true));
+        // 1) press_key key=["Enter"] / ["Return"]
+        for (String alias : new String[]{"Enter", "Return"}) {
+            JsonObject a = new JsonObject();
+            a.addProperty("action", "press_key");
+            a.add("key", arr(alias));
+            assertTrue("key=[" + alias + "] 必须 fail-closed 高危", tool.isHighRisk(a));
+            assertFalse("validateInput 应拒绝非标量", tool.validateInput(a).ok);
+            ToolResult r = tool.execute(a);
+            assertFalse(a.toString(), r.ok);
+            assertTrue(a.toString(), r.noSideEffect);
+            assertEquals(0, count("Input.dispatchKeyEvent"));
+        }
+        // 2) action=["upload"]
+        JsonObject upload = new JsonObject();
+        upload.add("action", arr("upload"));
+        upload.addProperty("selector", "#f");
+        upload.addProperty("path", "secret.txt");
+        assertTrue("action=[upload] 必须 fail-closed 高危", tool.isHighRisk(upload));
+        assertFalse(tool.validateInput(upload).ok);
+        ToolResult up = tool.execute(upload);
+        assertFalse(up.output, up.ok);
+        assertTrue(up.noSideEffect);
+        // 3) submit=[true] 与 action=["type"]
+        JsonObject typeSubmit = new JsonObject();
+        typeSubmit.addProperty("action", "type");
+        typeSubmit.addProperty("selector", "#q");
+        typeSubmit.addProperty("value", "x");
+        typeSubmit.add("submit", arr(true));
+        assertTrue("submit=[true] 必须 fail-closed 高危", tool.isHighRisk(typeSubmit));
+        assertFalse(tool.validateInput(typeSubmit).ok);
+        ToolResult ts = tool.execute(typeSubmit);
+        assertFalse(ts.output, ts.ok);
+        assertTrue(ts.noSideEffect);
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+        JsonObject typeAction = new JsonObject();
+        typeAction.add("action", arr("type"));
+        typeAction.addProperty("submit", true);
+        typeAction.addProperty("selector", "#q");
+        typeAction.addProperty("value", "x");
+        assertTrue("action=[type] 必须 fail-closed 高危", tool.isHighRisk(typeAction));
+        assertFalse(tool.validateInput(typeAction).ok);
+        ToolResult ta = tool.execute(typeAction);
+        assertFalse(ta.output, ta.ok);
+        assertTrue(ta.noSideEffect);
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+        // 4) 安全多行快照下 modifiers=["ctrl"] 不能被当成无修饰放行
+        JsonObject mods = new JsonObject();
+        mods.addProperty("action", "press_key");
+        mods.addProperty("key", "Enter");
+        mods.add("modifiers", arr("ctrl"));
+        assertTrue("modifiers=[ctrl] 必须 fail-closed 高危", tool.isHighRisk(mods));
+        assertFalse(tool.validateInput(mods).ok);
+        ToolResult mr = tool.execute(mods);
+        assertFalse(mr.output, mr.ok);
+        assertTrue(mr.noSideEffect);
+        assertEquals("整组绕过尝试都不能发键", 0, count("Input.dispatchKeyEvent"));
+        assertNotNull("非标量参数的 riskDetail 也要有可读说明", tool.riskDetail(mods));
+    }
+
+    // ==================== 审查返工：P2-1 阶段二探针异常 ====================
+
+    @Test public void activeProbeFailureBlocksWithoutSideEffectOrLatch() throws Exception {
+        snapshot(textarea("k", "备注", 102, true));
+        // 1) 无 ref 路径：active 探针 CDP 报错 / 超时
+        JsonObject noRef = args("action", "press_key", "key", "Enter", "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(noRef));
+        fake.activeCdpError = "CDP 命令超时";
+        ToolResult r1 = tool.execute(noRef);
+        assertFalse(r1.output, r1.ok);
+        assertTrue("探针异常必须严格 noSideEffect：" + r1.output, r1.noSideEffect);
+        assertTrue(r1.output, r1.output.contains("实时焦点复核探针失败") && r1.output.contains("阻止免确认回车"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+        assertTrue("探针异常不能挂 uncertain 闩锁", session.reliability().idle());
+        assertEquals("ready", BrowserReliability.text(session.latchState(), "status"));
+        // 2) 无 ref 路径：active 返回空 / null
+        fake.activeCdpError = null;
+        fake.activeNull = true;
+        JsonObject noRef2 = args("action", "press_key", "key", "Enter", "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(noRef2));
+        ToolResult r2 = tool.execute(noRef2);
+        assertFalse(r2.output, r2.ok);
+        assertTrue(r2.output, r2.noSideEffect);
+        assertTrue(r2.output, r2.output.contains("实时焦点复核探针失败"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+        assertTrue(session.reliability().idle());
+        // 3) 带 ref 路径：active 探针 CDP 报错
+        fake.activeNull = false;
+        fake.activeCdpError = "CDP 会话断开";
+        JsonObject byRef = args("action", "press_key", "key", "Enter", "ref", "@e1", "expectedVersion", version(), "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(byRef));
+        ToolResult r3 = tool.execute(byRef);
+        assertFalse(r3.output, r3.ok);
+        assertTrue("ref 路径探针异常同样严格 noSideEffect：" + r3.output, r3.noSideEffect);
+        assertTrue(r3.output, r3.output.contains("实时焦点复核探针失败") && r3.output.contains("阻止免确认回车"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+        assertTrue(session.reliability().idle());
+        assertEquals("ready", BrowserReliability.text(session.latchState(), "status"));
+        // 4) 带 ref 路径：active 返回空对象 -> verifyLiveEnter 拒绝（明确未执行）
+        fake.activeCdpError = null;
+        fake.activeNull = true;
+        JsonObject byRef2 = args("action", "press_key", "key", "Enter", "ref", "@e1", "expectedVersion", version(), "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(byRef2));
+        ToolResult r4 = tool.execute(byRef2);
+        assertFalse(r4.output, r4.ok);
+        assertTrue(r4.output, r4.noSideEffect);
+        assertTrue(r4.output, r4.output.contains("阻止免确认回车"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+        assertTrue(session.reliability().idle());
+    }
+
+    // ==================== 审查返工：P2-2 contenteditable=false / P3-2 label ====================
+
+    @Test public void contentEditableFalseFocusIsRejectedByLiveProbe() throws Exception {
+        JsonObject active = formActive("",
+                "({tagName:'DIV',id:'card',isContentEditable:false,innerText:'操作',"
+                        + "getAttribute:function(n){if(n==='contenteditable')return 'false';if(n==='tabindex')return '0';return '';}})");
+        JsonObject target = active.getAsJsonObject("target");
+        assertFalse("contenteditable=false 不能算可编辑", target.get("contentEditable").getAsBoolean());
+        assertFalse("contenteditable=false 不能算多行", target.get("multiline").getAsBoolean());
+        snapshot(textarea("k", "备注", 102, true));
+        JsonObject a = args("action", "press_key", "key", "Enter", "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(a));
+        fake.active = active;
+        ToolResult r = tool.execute(a);
+        assertFalse("焦点漂移到 contenteditable=false 必须拒绝：" + r.output, r.ok);
+        assertTrue(r.output, r.noSideEffect);
+        assertTrue(r.output, r.output.contains("阻止免确认回车"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+        assertTrue(session.reliability().idle());
+    }
+
+    @Test public void liveProbeUsesLabelsAndAriaLabelledbyForDangerousName() throws Exception {
+        JsonObject aria = formActive(
+                "d.getElementById=function(id){return id==='lbl'?{innerText:'确认删除',textContent:'确认删除'}:null;};",
+                "({tagName:'TEXTAREA',id:'note',isContentEditable:false,value:'',"
+                        + "getAttribute:function(n){if(n==='aria-labelledby')return 'lbl';return '';}})");
+        assertEquals("确认删除", aria.getAsJsonObject("target").get("name").getAsString());
+        JsonObject labels = formActive("",
+                "({tagName:'TEXTAREA',id:'note',isContentEditable:false,value:'',"
+                        + "labels:[{innerText:'确认删除',textContent:'确认删除'}],getAttribute:function(n){return '';}})");
+        assertEquals("确认删除", labels.getAsJsonObject("target").get("name").getAsString());
+        snapshot(textarea("k", "备注", 102, true));
+        JsonObject a = args("action", "press_key", "key", "Enter", "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(a));
+        fake.active = aria;
+        ToolResult r = tool.execute(a);
+        assertFalse("label / aria-labelledby 指向的危险名字必须拦截：" + r.output, r.ok);
+        assertTrue(r.output, r.noSideEffect);
+        assertTrue(r.output, r.output.contains("阻止免确认回车"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+    }
+
+    // ==================== 审查返工：P2-3 多页签 dangerPolicy / P3-1 空 URL ====================
+
+    @Test public void multiTabDangerPolicyUsesTargetTabSiteDenyClickText() throws Exception {
+        BrowserSiteStore store = new BrowserSiteStore(tmp.newFolder("sites-mt").toPath());
+        BrowserSite site = BrowserSite.of("target", "目标OA", "http://target");
+        site.denyClickText = new ArrayList<String>(Collections.singletonList("撤单"));
+        store.save(site);
+        session.setSites(store);
+        AccessibilitySnapshot snap = snapshotAt("F-P2", "http://target/entry", 9L, textarea("k", "撤单备注", 102, true));
+        installTab("P2", "http://target/entry", snap, 9L);
+        assertTrue("目标页签 URL 的站点 denyClickText 必须命中",
+                session.dangerPolicyForUrl("http://target/entry").textMatches("撤单备注"));
+        assertFalse("当前页签 B 的站点策略不含目标站点的词",
+                session.dangerPolicyForUrl(TARGET_PAGE).textMatches("撤单备注"));
+        JsonObject a = args("action", "press_key", "key", "Enter", "targetId", "P2", "ref", "@e1", "expectedVersion", "ax-9");
+        assertTrue("多页签下必须按目标页签 URL 的站点策略判定（当前页签 B 没有 denyClickText）", tool.isHighRisk(a));
+    }
+
+    @Test public void emptySnapshotUrlIsFailClosed() throws Exception {
+        AccessibilitySnapshot snap = snapshotAt("F-P3", "", 11L, textarea("k", "备注", 102, true));
+        installTab("P3", "", snap, 11L);
+        JsonObject a = args("action", "press_key", "key", "Enter", "targetId", "P3", "ref", "@e1", "expectedVersion", "ax-11");
+        assertTrue("快照地址为空时必须 fail-closed 高危", tool.isHighRisk(a));
     }
 
     @Test public void safeMultilineWithRefOrUniqueFocusIsExempt() throws Exception {

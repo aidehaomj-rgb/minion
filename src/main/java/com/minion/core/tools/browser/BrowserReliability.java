@@ -2,6 +2,7 @@ package com.minion.core.tools.browser;
 
 import com.google.gson.*;
 import com.minion.core.tools.dev.ArtifactVerifier;
+import com.minion.core.tools.ToolArguments;
 import java.io.IOException;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -45,7 +46,7 @@ final class BrowserReliability {
     JsonObject resume(JsonObject args) throws IOException {
         // 用户正在面板上接管（内网浏览器方案 BR13）：只能由用户点「继续」解除，模型拿不到这个口子
         if (session.userTakeover()) throw new IOException(TAKEOVER_REASON + "；只能由用户在右侧面板上点「继续」，不要用 resume");
-        if (!args.has("userConfirmed") || !args.get("userConfirmed").getAsBoolean()
+        if (!ToolArguments.bool(args, "userConfirmed", false)
                 || token.isEmpty() || !token.equals(text(args, "resumeToken")))
             throw new IOException("需要用户确认及当前 resumeToken，禁止模型自行推断已登录");
         String anchor = text(args, "selector");
@@ -413,18 +414,33 @@ final class BrowserReliability {
             }
         }
         int dialogMark = session.dialogMark();
-        uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
+        // 发键路径的不确定窗口只在真正 dispatchKey 之前开启（见下面 press != null 分支）；
+        // 其余表单动作保持原来的边界（它们从第一步就会改页面）。
+        if (press == null) uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
+        boolean keyAttempted = false;
         try {
             JsonObject done = new JsonObject();
             if (press != null) {
                 if (!selector.isEmpty() && !bool(run(frame, selector, "focus"), "focused"))
                     throw new BrowserSession.FormFailure("聚焦不到这个元素，按键没有发出去；未执行");
-                JsonObject active = before == null ? run(frame, "", "active") : null;   // 没有目标：先看一眼现在聚焦的是谁（顺带把连接建起来）
                 if (BrowserActionTool.enterExemptionFor(args)) {
                     // 阶段二：免确认放行之后，发键之前再按活 DOM 复核真实落焦元素（防快照后焦点漂移，TOCTOU）
-                    if (active == null) active = run(frame, "", "active");
-                    BrowserActionTool.verifyLiveEnter(active, session.dangerPolicy());
+                    try {
+                        JsonObject active = before == null ? run(frame, "", "active") : null;
+                        if (active == null) active = run(frame, "", "active");
+                        BrowserActionTool.verifyLiveEnter(active, session.dangerPolicyForUrl(session.currentPageUrl()));
+                    } catch (BrowserSession.EnterReviewFailure review) {
+                        throw review;
+                    } catch (IOException | RuntimeException probeFailure) {
+                        String detail = probeFailure.getMessage() == null || probeFailure.getMessage().isEmpty()
+                                ? probeFailure.getClass().getSimpleName() : probeFailure.getMessage();
+                        throw new BrowserSession.EnterReviewFailure("实时焦点复核探针失败，已阻止免确认回车：" + detail);
+                    }
+                } else if (before == null) {
+                    run(frame, "", "active");   // 没有目标：先看一眼现在聚焦的是谁（顺带把连接建起来）
                 }
+                keyAttempted = true;
+                uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
                 session.dispatchKey(press);
                 done = BrowserSession.keyReceipt(press, run(frame, "", "active"));
             } else if ("clear".equals(action)) {
@@ -455,7 +471,7 @@ final class BrowserReliability {
                 } else {
                     String nonce = UUID.randomUUID().toString(), expandInput = "js";
                     // aria-expanded=true 是已经开着：不再点（点了反而是收起）；没报 expanded 的一律点一下
-                    boolean open = element.has("expanded") && !element.get("expanded").isJsonNull() && element.get("expanded").getAsBoolean();
+                    boolean open = bool(element, "expanded");
                     if (!open) {
                         run(frame, selector, "tag", "", nonce);   // 展开之前：把现在看得见的 li / dd 打上记号
                         if (frame.isEmpty() && bool(element, "hit") && hasRect(element)) { clickCenter(session, element); expandInput = "native"; }
@@ -496,7 +512,7 @@ final class BrowserReliability {
                     option.addProperty("text", chosen.text); option.addProperty("value", chosen.value); option.addProperty("index", chosen.index);
                     done.add("option", option);
                     done.addProperty("display", text(face, "display"));
-                    if (face.has("expanded") && !face.get("expanded").isJsonNull()) done.addProperty("expanded", face.get("expanded").getAsBoolean());
+                    if (face.has("expanded") && !face.get("expanded").isJsonNull()) done.addProperty("expanded", bool(face, "expanded"));
                 }
             }
             JsonObject after = selector.isEmpty() ? null : probe(selector, frame, false);
@@ -519,8 +535,14 @@ final class BrowserReliability {
         } catch (BrowserSession.FormFailure known) {
             uncertain = ""; throw known;   // 结果是明确的：不暂停、不重试
         } catch (IOException e) {
+            if (press != null && !keyAttempted) {
+                uncertain = "";   // 还没走到发键：确定未执行，不挂不确定闩锁
+                throw new BrowserSession.FormFailure("按键没有发出去：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
+            }
             pause("动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
             throw new IOException(state().toString(), e);
+        } finally {
+            if (press != null && !keyAttempted) uncertain = "";   // 未走到发键就退出：不留不确定闩锁
         }
     }
 
@@ -607,8 +629,13 @@ final class BrowserReliability {
         } catch (Exception ex) { throw new IOException("浏览器未返回结构化证据: " + value); }
     }
     static String js(String s) { return new Gson().toJson(s == null ? "" : s); }
-    static String text(JsonObject o,String k) { return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():""; }
-    static boolean bool(JsonObject o,String k) { return o.has(k)&&!o.get(k).isJsonNull()&&o.get(k).getAsBoolean(); }
+    static String text(JsonObject o,String k) {
+        if (o == null || !o.has(k)) return "";
+        JsonElement v = o.get(k);
+        if (v == null || v.isJsonNull() || !v.isJsonPrimitive()) return "";
+        try { return v.getAsString(); } catch (RuntimeException invalid) { return ""; }
+    }
+    static boolean bool(JsonObject o,String k) { return ToolArguments.bool(o, k, false); }
     static int integer(JsonObject o,String k,int d) { return o.has(k)?o.get(k).getAsInt():d; }
     static long deadline(int ms) { return System.nanoTime()+Math.max(100,Math.min(ms,60000))*1000000L; }
 }

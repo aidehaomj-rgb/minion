@@ -104,7 +104,8 @@ public class Win32GuiActivateTest {
     /** 可编程替身：假死 / 无效句柄 / 提层失败 / 线程号 / 绑定与解绑抛异常都能控制 */
     private static final class Scripted implements InvocationHandler {
         final List<String> calls = new ArrayList<String>();
-        final Pointer target = new Pointer(TARGET), fg = new Pointer(0x1000);
+        final Pointer target = new Pointer(TARGET);
+        Pointer fg = new Pointer(0x1000);
         boolean valid = true, hungTarget, hungFg, iconic, visible = true, bring = true, foreground = true;
         boolean failSecondAttach, failFirstDetach;
         int thisThread = 7, fgThread = 11, targetThread = 12, trueAttaches, falseAttaches;
@@ -164,9 +165,12 @@ public class Win32GuiActivateTest {
         assertFalse(Win32Gui.activate(window(hung), user32(hung), kernel32(hung)));
         assertFalse("假死窗口即使不在前台也不能做任何副作用调用", hung.sideEffectCalled());
         Scripted already = new Scripted();
-        already.hungTarget = true; already.hungFg = true; already.fgThread = 12; // 目标就在前台也假死
+        already.hungTarget = true; already.hungFg = true; already.fg = already.target; // 目标已在前台也假死
         assertEquals("目标已在前台但假死也必须失败，不能走 ALREADY_FOREGROUND 早退",
                 Win32Gui.ActivateStatus.HUNG, Win32Gui.activateWithStatus(window(already), user32(already), kernel32(already)));
+        assertFalse("假死检查必须在 GetForegroundWindow 之前完成：" + already.calls,
+                already.calls.contains("GetForegroundWindow"));
+        assertFalse(already.sideEffectCalled());
         Scripted iconicHung = new Scripted();
         iconicHung.hungTarget = true; iconicHung.iconic = true;
         assertEquals(Win32Gui.ActivateStatus.HUNG, Win32Gui.activateWithStatus(window(iconicHung), user32(iconicHung), kernel32(iconicHung)));
@@ -228,6 +232,11 @@ public class Win32GuiActivateTest {
         assertEquals(Win32Gui.ActivateStatus.OK, Win32Gui.activateWithStatus(window(targetIsFg), user32(targetIsFg), kernel32(targetIsFg)));
         assertEquals(1, targetIsFg.trueAttaches);
         assertEquals(1, targetIsFg.falseAttaches);
+        Scripted sameThreadTarget = new Scripted();
+        sameThreadTarget.thisThread = 12; sameThreadTarget.targetThread = 12; sameThreadTarget.fgThread = 11;
+        assertEquals(Win32Gui.ActivateStatus.OK, Win32Gui.activateWithStatus(window(sameThreadTarget), user32(sameThreadTarget), kernel32(sameThreadTarget)));
+        assertEquals("targetThread == thisThread 不能把同一对线程绑定两次", 1, sameThreadTarget.trueAttaches);
+        assertEquals(1, sameThreadTarget.falseAttaches);
         Scripted secondFails = new Scripted();
         secondFails.failSecondAttach = true;
         try {

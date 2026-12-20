@@ -16,10 +16,10 @@ public final class ToolSchemaRouter {
     private static final Pattern DATABASE_PATTERN=Pattern.compile("sql|数据库|sqlite|oracle|mysql|postgres");
     private static final Pattern BROWSER_PATTERN=Pattern.compile(
             "浏览器|网页|页面|网站|网址|页签|标签页|前端|门户|内网系统|审批系统|站点档案|表单|抓取|爬取|打开链接|点击链接"
-            + "|https?://|(?<![a-z0-9])(?:chrome|html|url|web|dom|xpath|cdp|cookie|oa|browser|browseraction|browserbatch|browsereval|browserdebug|browserscreenshot)(?![a-z0-9])");
+            + "|https?://|(?<![a-z0-9_])(?:chrome|html|url|web|dom|xpath|cdp|cookie|oa|browser|browseraction|browserbatch|browsereval|browserdebug|browserscreenshot)(?![a-z0-9_])");
     private static final Pattern COMPUTER_USE_PATTERN=Pattern.compile(
             "桌面|屏幕|截屏|截图|窗口|鼠标|键盘|剪贴板|粘贴板|快捷键|控件|政务微信|关信|微信|钉钉|企微|记事本|电脑操作|操作电脑|操控桌面|启动软件|打开软件|打开应用|启动应用|桌面客户端"
-            + "|(?<![a-z0-9])(?:desktop|screenshot|mouse|keyboard|clipboard|hotkey|hwnd|uia|notepad|gui|computeruse|computer_use|computercontrol|computerbatch|launchapp)(?![a-z0-9])");
+            + "|(?<![a-z0-9_])(?:desktop|screenshot|mouse|keyboard|clipboard|hotkey|hwnd|uia|notepad|gui|computeruse|computer_use|computercontrol|computerbatch|launchapp)(?![a-z0-9_])");
     private static final Pattern ARTWORK_PATTERN=Pattern.compile("绘图|画图|图片|海报|图表|柱状图|折线图|饼图|统计图|可视化|封面|svg|png|生图");
     private static final Pattern CODE_PATTERN=Pattern.compile("代码|开发|编程|函数|引用|重构|源码|java|python|typescript|javascript|bug|测试|code|symbol|reference");
 
@@ -27,7 +27,8 @@ public final class ToolSchemaRouter {
     private String signature="";
     private final Map<String,JsonObject> catalogue=new LinkedHashMap<String,JsonObject>();
     private int cacheHits,available=-1,selected=-1,beforeTokens=-1,afterTokens=-1;
-    /** 上一次 refresh 时序列化出来的完整 schema 集合的 token 估算；缓存命中时直接复用，不再重复序列化 / 估算 */
+    /** 上一次 refresh 时序列化出来的完整 schema 集合的 token 估算；缓存命中时直接复用。
+     *  refresh() 仍会序列化一次算 SHA-256 摘要；这里消除的是 select() 中原先第二次重复序列化与 TokenCounter.estimate。 */
     private int cachedBeforeTokens=-1;
     public synchronized void reset(){requested.clear();}
     public synchronized void remember(String name){
