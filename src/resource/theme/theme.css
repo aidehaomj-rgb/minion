@@ -630,6 +630,11 @@
     -fx-padding: 5 9; -fx-font-size: 12px;
 }
 .workspace-top-action:hover, .workspace-top-action.workspace-top-active { -fx-background-color: #2b3c54; -fx-text-fill: #e5f0ff; }
+.needs-you-badge.needs-you-red { -fx-background-color: #dc2626; -fx-text-fill: white; -fx-font-weight: bold; -fx-background-radius: 10; -fx-padding: 2 8; }
+.needs-you-badge.needs-you-red:hover { -fx-background-color: #ef4444; -fx-text-fill: white; }
+.needs-you-badge.needs-you-amber { -fx-background-color: #d97706; -fx-text-fill: #1a1206; -fx-font-weight: bold; -fx-background-radius: 10; -fx-padding: 2 8; }
+.needs-you-badge.needs-you-amber:hover { -fx-background-color: #f59e0b; -fx-text-fill: #1a1206; }
+.diff-annotation-mark { -fx-text-fill: #fbbf24; -fx-font-size: 11px; -fx-padding: 0 4; -fx-cursor: hand; -fx-underline: true; }
 .tabs-bar .conversation-tabs > .tab-header-area { -fx-padding: 2 0 0 4; }
 .tabs-bar .conversation-tabs .tab { -fx-padding: 3 11; -fx-background-radius: 5 5 0 0; }
 .tabs-bar .conversation-tabs .tab-label { -fx-font-size: 12px; }

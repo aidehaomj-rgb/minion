@@ -50,6 +50,10 @@ public final class ComputerControl implements Tool {
         return out;
     }
 
+    /** Needs You 聚合（只读，不含原因正文 / resumeToken）：桌面是否在等人工 */
+    public boolean needsYou() { return session.needsYou(); }
+    public String needsYouLabel() { return session.needsYouLabel(); }
+
     @Override public ToolResult execute(JsonObject args) {
         String action = action(args);
         try {

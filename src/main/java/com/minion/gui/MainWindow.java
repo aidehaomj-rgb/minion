@@ -140,6 +140,19 @@ public class MainWindow {
     /** 任务徽章的刷新节拍：当前会话有主任务或子 Agent 在跑时每秒一次，否则停表 */
     private javafx.animation.Timeline badgeTimer;
     private int badgeRunning = -1;
+    /** M4-B Needs You：跨会话等待确认 / 接管聚合角标与后台采集 */
+    private NeedsYouBadge needsYouBadge;
+    private final NeedsYouModel needsYouModel = new NeedsYouModel();
+    private final java.util.concurrent.atomic.AtomicBoolean needsYouRefreshing = new java.util.concurrent.atomic.AtomicBoolean();
+    private java.util.concurrent.ScheduledExecutorService needsYouExecutor;
+    private volatile boolean needsYouClosed;
+    private SessionManager.Listener needsYouSessionListener;
+    private final com.minion.core.tools.confirm.ConfirmWaitRegistry.Listener confirmWaitListener =
+            new com.minion.core.tools.confirm.ConfirmWaitRegistry.Listener() {
+                @Override public void changed() {
+                    if (!needsYouClosed && needsYouBadge != null) requestNeedsYouRefresh();
+                }
+            };
     private HBox tabsBar; // 右侧顶部页签栏（无会话时整行隐藏）
     /** 已打开会话 id 集合：页签存在性的唯一权威（页签 ⇔ openedIds 含句柄）；切工作空间保留 */
     private final Set<SessionHandle> openedIds = new HashSet<SessionHandle>();
@@ -353,6 +366,7 @@ public class MainWindow {
         artifactPreview.setSelectionListener(path->{SessionHandle h=previewOwner;if(h!=null&&manager.currentSession()==h&&!h.deleted)h.selectedArtifactPath=path.toString();});
         artifactPreview.setFocusAction(this::focusArtifactWorkspace);
         workspaceDock=new WorkspaceDock(stage,manager,artifactPreview,flow);
+        workspaceDock.setPromptSink(text -> inputView != null && inputView.prefillPrompt(text));
         workspaceDock.suspend();   // 工作区默认收起：文件树不跟着磁盘变化刷新（以前看门线程在面板收起后照样每变必刷）
         // minion 一打开浏览器，工作区右侧就直接显示页面（2026-12-18 用户要求）：模型打开了页面 → 工作区展开、切到「浏览器」页；
         // minion 自己启动的 Chrome 窗口放到主窗口后面（句柄在放的时候现取）。classic 界面的右侧栏没有「浏览器」页，不接
@@ -388,7 +402,7 @@ public class MainWindow {
                 }
             });
         }
-        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{com.minion.core.tools.plugin.ToolPluginManager escPlugins=manager.plugins();if(escPlugins!=null)escPlugins.removeListener(physicalEscSync);physicalEsc.close();workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();});
+        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{com.minion.core.tools.plugin.ToolPluginManager escPlugins=manager.plugins();if(escPlugins!=null)escPlugins.removeListener(physicalEscSync);physicalEsc.close();workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();stopNeedsYouMonitoring();});
         VBox.setVgrow(workspaceSplit, Priority.ALWAYS);
         // 页签栏（右侧顶部，下带 1px 分隔线；页签为空时整行隐藏）
         reportButton = new Button("工作区");
@@ -442,6 +456,7 @@ public class MainWindow {
             }
         });
         inputView.setAfterCommand(afterCommand);
+        needsYouBadge = new NeedsYouBadge(this::openNeedsYouItem);
         Button taskButton=new Button("任务");
         taskButton.getStyleClass().add("workspace-top-action");
         taskButton.setGraphic(outlineIcon("M6 3h9v14H5V6z M7 8h6 M7 12h6"));
@@ -453,7 +468,7 @@ public class MainWindow {
             root.setTop(buildUnifiedTopBar(tabs, taskButton, reportButton));
             right.getChildren().setAll(workspaceSplit);
         } else {
-            tabsBar = new HBox(5, tabs, taskButton, reportButton);
+            tabsBar = new HBox(5, tabs, needsYouBadge, taskButton, reportButton);
             tabsBar.setAlignment(Pos.CENTER_LEFT);
             HBox.setHgrow(tabs, Priority.ALWAYS);
             tabsBar.getStyleClass().add("tabs-bar");
@@ -467,6 +482,7 @@ public class MainWindow {
             tabsBar.setManaged(!tabs.getTabs().isEmpty());
             right.getChildren().setAll(tabsBar, workspaceSplit);
         }
+        startNeedsYouMonitoring();
 
         // 右侧面板外包 StackPane：ConfirmSheet 遮罩与卡片挂其顶层（遮罩范围即右侧，不越分隔线）
         StackPane rightStack = new StackPane(right);
@@ -1276,7 +1292,7 @@ public class MainWindow {
         }));
         badgeTimer.setCycleCount(javafx.animation.Timeline.INDEFINITE);
         return TitleBar.unified(stage, this::confirmClose, sidebarToggle, workspaceCrumb, worktreeChip, sessionTabs,
-                paletteTrigger(), ideLight(), taskButton, workspaceButton);
+                paletteTrigger(), ideLight(), needsYouBadge, taskButton, workspaceButton);
     }
     private Label worktreeChip;
     /** 顶栏 worktree 标识：当前会话（已装载、未删除）的共用工作区切在 worktree 里才显示；别的会话切入的不算 */
@@ -1397,6 +1413,110 @@ public class MainWindow {
         showBadge(running);
         if (running > 0 || (h != null && !h.deleted && h.running)) badgeTimer.play();
         else badgeTimer.stop();
+    }
+
+    // ==================== M4-B：统一「等你处理（Needs You）」角标 ====================
+
+    /** 启动后台采集（每秒一次 + 会话/确认等待事件即时触发）；不阻塞 FX 线程、不启动 Chrome */
+    private void startNeedsYouMonitoring() {
+        if (needsYouExecutor != null && !needsYouExecutor.isShutdown()) return;
+        needsYouClosed = false;
+        needsYouExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread thread = new Thread(r, "minion-needs-you");
+            thread.setDaemon(true);
+            return thread;
+        });
+        com.minion.core.tools.confirm.ConfirmWaitRegistry.addListener(confirmWaitListener);
+        if (needsYouSessionListener == null) {
+            needsYouSessionListener = new SessionManager.Listener() {
+                @Override public void onSessionTitleChanged(SessionHandle h) { requestNeedsYouRefresh(); }
+                @Override public void onSessionRunningChanged(SessionHandle h, boolean running) { requestNeedsYouRefresh(); }
+                @Override public void onSessionActivated(SessionHandle h) { requestNeedsYouRefresh(); }
+                @Override public void onWorkspaceChanged() { requestNeedsYouRefresh(); }
+                @Override public void onError(String message) { }
+                @Override public void onSessionAskChanged(SessionHandle h, boolean asking, String question) { requestNeedsYouRefresh(); }
+                @Override public void onSessionDeleted(SessionHandle h) { requestNeedsYouRefresh(); }
+            };
+            manager.addListener(needsYouSessionListener);
+        }
+        needsYouExecutor.scheduleWithFixedDelay(this::collectNeedsYou, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
+        requestNeedsYouRefresh();
+    }
+
+    private void stopNeedsYouMonitoring() {
+        needsYouClosed = true;
+        com.minion.core.tools.confirm.ConfirmWaitRegistry.removeListener(confirmWaitListener);
+        if (needsYouSessionListener != null) {
+            manager.removeListener(needsYouSessionListener);
+            needsYouSessionListener = null;
+        }
+        java.util.concurrent.ScheduledExecutorService executor = needsYouExecutor;
+        needsYouExecutor = null;
+        if (executor != null) executor.shutdownNow();
+    }
+
+    private void requestNeedsYouRefresh() {
+        if (needsYouClosed || needsYouBadge == null) return;
+        java.util.concurrent.ScheduledExecutorService executor = needsYouExecutor;
+        if (executor == null || executor.isShutdown()) return;
+        try { executor.execute(this::collectNeedsYou); }
+        catch (java.util.concurrent.RejectedExecutionException ignored) { }
+    }
+
+    private void collectNeedsYou() {
+        if (needsYouClosed || !needsYouRefreshing.compareAndSet(false, true)) return;
+        try {
+            final java.util.List<NeedsYouModel.Signal> signals = NeedsYouCollector.collect(manager);
+            Platform.runLater(() -> {
+                if (needsYouClosed) return;
+                needsYouModel.update(signals);
+                if (needsYouBadge != null) needsYouBadge.apply(needsYouModel.snapshot());
+            });
+        } catch (Throwable ignored) { }
+        finally { needsYouRefreshing.set(false); }
+    }
+
+    /** 点击 Needs You 项：切到对应会话；浏览器打开「浏览器」页，桌面输出 /computer status 接管入口 */
+    private void openNeedsYouItem(NeedsYouModel.Item item) {
+        if (item == null) return;
+        SessionHandle target = null;
+        for (SessionHandle h : manager.allSessions())
+            if (h != null && item.sessionId.equals(h.id)) { target = h; break; }
+        if (target == null || target.deleted) { requestNeedsYouRefresh(); return; }
+        final SessionHandle chosen = target;
+        manager.openSessionAcrossProjects(chosen, null);
+        Platform.runLater(() -> focusNeedsYouTarget(chosen, item));
+    }
+
+    private void focusNeedsYouTarget(SessionHandle target, NeedsYouModel.Item item) {
+        if (target == null || target.deleted || manager.currentSession() != target) return;
+        if (item.kind == NeedsYouModel.Kind.BROWSER) {
+            revealWorkspaceDock(target, 5);
+        } else if (item.kind == NeedsYouModel.Kind.DESKTOP) {
+            String status = manager.computerCommand(target, new String[]{"/computer", "status"});
+            if (status != null && !status.trim().isEmpty() && target.controller != null)
+                target.controller.onSystem("桌面等待人工处理：\n" + status);
+            else if (inputView != null) inputView.focusInput();
+        } else if (item.kind == NeedsYouModel.Kind.QUESTION) {
+            if (inputView != null) inputView.focusInput();
+        }
+        requestNeedsYouRefresh();
+    }
+
+    private boolean fullDockAvailable() { return flowUi && workspaceDock != null && workspaceSplit != null; }
+
+    private void revealWorkspaceDock(SessionHandle target, int tab) {
+        if (!fullDockAvailable()) return;
+        workspaceDock.setSession(target);
+        if (!workspaceSplit.getItems().contains(workspaceDock)) {
+            workspaceSplit.getItems().add(workspaceDock);
+            workspaceDock.resume();
+            restoreWorkspaceDivider();
+            if (reportButton != null) reportButton.getStyleClass().add("workspace-top-active");
+        }
+        if (tab == 5) workspaceDock.showBrowser();
+        else if (tab == 3) workspaceDock.showRuntime();
+        else if (tab == 2) workspaceDock.showChanges();
     }
 
     private void showBadge(int running) {

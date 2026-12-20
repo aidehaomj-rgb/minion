@@ -336,6 +336,17 @@ public final class ComputerUseSession {
                 + "；只读 Screen/Window ui_tree 仍可使用，写动作须人工核对后恢复";
     }
 
+    /** Needs You 聚合用：是否正在等人工（接管 / 不确定动作）。不暴露 resumeToken 与原因正文。 */
+    public synchronized boolean needsYou() {
+        return !pauseReason.isEmpty();
+    }
+
+    /** Needs You 聚合用的安全标签；null = 不需要人工。不返回用户给的 reason / 不确定动作名。 */
+    public synchronized String needsYouLabel() {
+        if (pauseReason.isEmpty()) return null;
+        return uncertainAction.isEmpty() ? "桌面等待人工接管" : "桌面动作结果不确定，等待人工核对";
+    }
+
     synchronized JsonObject state() {
         JsonObject out = new JsonObject();
         out.addProperty("status", pauseReason.isEmpty() ? "ready" : "waiting_user");

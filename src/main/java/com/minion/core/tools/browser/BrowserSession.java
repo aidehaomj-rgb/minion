@@ -280,6 +280,22 @@ public class BrowserSession {
         }
         return out;
     }
+
+    /**
+     * Needs You 聚合用的无锁只读快照（不探页面、不拿会话锁、不读原因正文）：null = 这个会话不需要人工；
+     * 否则返回不含敏感内容的一类标签。targetId 优先取会话绑定的页签，没有绑定就看当前页签。
+     */
+    public String needsYouLabel(String targetId) {
+        if (userTakeover) return "浏览器由你接管中";
+        BrowserReliability r = null;
+        if (targetId != null && !targetId.isEmpty()) r = reliabilityByTab.get(targetId);
+        if (r == null) {
+            Tab tab = current;
+            r = tab == null ? noTab : reliabilityByTab.get(tab.targetId);
+        }
+        if (r != null && r.waitingForUser()) return "浏览器等待人工处理";
+        return null;
+    }
     private BrowserReliability reliabilityFor(String targetId) {
         return reliabilityByTab.computeIfAbsent(targetId, id -> new BrowserReliability(this));
     }

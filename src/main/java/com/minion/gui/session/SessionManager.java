@@ -1088,6 +1088,17 @@ public class SessionManager {
 
     public List<SessionHandle> sessions() { return sessionQueries.sessions(); }
 
+    /** 所有工作空间里的会话句柄快照（跨项目 Needs You 聚合用；只读，可在后台线程调用） */
+    public List<SessionHandle> allSessions() {
+        List<SessionHandle> out = new ArrayList<SessionHandle>();
+        for (WorkspaceCtx ctx : ctxByName.values()) {
+            for (SessionHandle h : ctx.sessions) {
+                if (h != null && !h.deleted) out.add(h);
+            }
+        }
+        return out;
+    }
+
     public List<com.minion.core.storage.GlobalSessionSearch.Result> searchSessions(
             String query, boolean allProjects, int limit) throws IOException { return sessionQueries.searchSessions(query, allProjects, limit); }
 

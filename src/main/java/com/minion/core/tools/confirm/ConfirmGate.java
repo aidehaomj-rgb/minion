@@ -277,9 +277,10 @@ public class ConfirmGate {
     private ConfirmUi.Decision waitingForUser(java.util.function.Supplier<ConfirmUi.Decision> ask){
         int[] depth=WAIT_DEPTH.get();
         if(depth==null){depth=new int[1];WAIT_DEPTH.set(depth);}
-        if(depth[0]++==0)notifyUserWait(true);
+        String waitSessionId=sessionId();
+        if(depth[0]++==0){ConfirmWaitRegistry.begin(waitSessionId);notifyUserWait(true);}
         try{return ask.get();}
-        finally{if(--depth[0]==0){WAIT_DEPTH.remove();notifyUserWait(false);}}
+        finally{if(--depth[0]==0){WAIT_DEPTH.remove();ConfirmWaitRegistry.end(waitSessionId);notifyUserWait(false);}}
     }
 
     private ConfirmUi.Decision askUser(String prompt) {

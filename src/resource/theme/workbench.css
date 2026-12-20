@@ -2023,6 +2023,10 @@
 /* 任务徽章：有子 Agent 在跑时用强调色 */
 .minion-workbench .workspace-top-action.topbar-live { -fx-text-fill: -wb-accent-strong; }
 .minion-workbench .workspace-top-action.topbar-live .workbench-outline-icon { -fx-stroke: -wb-accent; }
+.minion-workbench .needs-you-badge.needs-you-red { -fx-background-color: #dc2626; -fx-text-fill: white; -fx-font-weight: bold; -fx-background-radius: 10; -fx-padding: 2 8; }
+.minion-workbench .needs-you-badge.needs-you-red:hover { -fx-background-color: #ef4444; -fx-text-fill: white; }
+.minion-workbench .needs-you-badge.needs-you-amber { -fx-background-color: #d97706; -fx-text-fill: #1a1206; -fx-font-weight: bold; -fx-background-radius: 10; -fx-padding: 2 8; }
+.minion-workbench .needs-you-badge.needs-you-amber:hover { -fx-background-color: #f59e0b; -fx-text-fill: #1a1206; }
 /* Ctrl+K 入口：搜索框的样子，右侧挂当前快捷键 */
 .minion-workbench .palette-trigger {
     -fx-background-color: -wb-elevated; -fx-background-radius: 13;
@@ -2066,6 +2070,7 @@
 /* 变更块上的块级操作链接（W14）：小字、靠右，悬停才明显 */
 .minion-workbench .diff-hunk-action { -fx-text-fill: -wb-accent; -fx-font-size: 11px; -fx-padding: 0 4 0 4; -fx-border-color: transparent; -fx-border-width: 0; }
 .minion-workbench .diff-hunk-action:hover { -fx-text-fill: -wb-ink; -fx-underline: true; }
+.minion-workbench .diff-annotation-mark { -fx-text-fill: #fbbf24; -fx-font-size: 11px; -fx-padding: 0 4; -fx-cursor: hand; -fx-underline: true; }
 .minion-workbench .diff-dialog-title { -fx-text-fill: -wb-ink; -fx-font-size: 16px; -fx-font-weight: bold; }
 .minion-workbench .diff-dialog-names { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; }
 .minion-workbench .diff-dialog-note { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }

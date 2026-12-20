@@ -239,6 +239,19 @@ public class BrowserManager {
         });
     }
 
+    /**
+     * Needs You 聚合专用：只读已建好的内存状态，不启动 / 连接 Chrome、不拿会话锁、不读暂停原因正文。
+     * 返回 null = 这个会话没有浏览器等待；否则是一句不含敏感内容的标签。绝不触发 Chrome 路径探测。
+     */
+    public String existingNeedsYou(String sessionId) {
+        BrowserSession s = existingSession();
+        if (s == null) return null;
+        com.minion.core.tools.browser.BrowserTabHandle handle = sessionId == null ? null : tabHandles.get(sessionId);
+        String targetId = handle != null && handle.bound() ? handle.targetId() : "";
+        try { return s.needsYouLabel(targetId); }
+        catch (RuntimeException ignored) { return null; }
+    }
+
     /** 在这个会话绑定的页签上调（绑过页签才切过去：没绑过的句柄走 withHandle 会去连浏览器，面板不能因此把 Chrome 拉起来） */
     private com.google.gson.JsonObject onSessionTab(String sessionId, BrowserSession s, BrowserSession.TabCall<com.google.gson.JsonObject> call) throws java.io.IOException {
         com.google.gson.JsonObject out;

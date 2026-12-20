@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 /** 会话内闩锁与语义定位；调用方在 BrowserSession monitor 内串行执行整次操作。 */
 final class BrowserReliability {
     private final BrowserSession session;
-    private String pauseReason = "", token = "", uncertain = "";
+    private volatile String pauseReason = "", token = "", uncertain = "";
     /** 这一次暂停是为了登录时记下的锚点（登录成功后才有的元素，ensure_login 给的）：resume 不带 selector 就用它（内网浏览器方案 BR9） */
     private String loginAnchor = "";
     private final JsonArray receipts = new JsonArray();
@@ -20,6 +20,11 @@ final class BrowserReliability {
         if (!pauseReason.isEmpty() || !uncertain.isEmpty())
             throw new IOException("waiting_user: " + pauseReason + (uncertain.isEmpty() ? "" : "；动作回执不确定: " + uncertain)
                     + "；禁止自动重放，请执行 BrowserAction status / resume 核对");
+    }
+
+    /** 只读无锁快照：这个页签是否在等人（暂停 / 不确定）；Needs You 聚合用，不读正文 */
+    boolean waitingForUser() {
+        return !pauseReason.isEmpty() || !uncertain.isEmpty();
     }
 
     JsonObject pause(String reason) { return pause(reason, null); }
