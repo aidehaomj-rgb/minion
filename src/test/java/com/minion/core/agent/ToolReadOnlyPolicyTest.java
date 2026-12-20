@@ -22,6 +22,8 @@ public class ToolReadOnlyPolicyTest {
         assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("ax_snapshot")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("snapshot")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("scroll_into_view")));
+        assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("extract_content")));
+        assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("read_all")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserDebug",action("network")));
     }
 

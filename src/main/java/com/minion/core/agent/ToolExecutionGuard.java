@@ -131,7 +131,7 @@ public final class ToolExecutionGuard {
         if("Browser".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
             return "status".equals(args.get("action").getAsString().toLowerCase(Locale.ROOT));
         if("BrowserAction".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
-            return Arrays.asList("status","snapshot","ax_snapshot","text","table","links","scroll",
+            return Arrays.asList("status","snapshot","ax_snapshot","text","table","links","extract_content","read_all","scroll",
                             "scroll_into_view","wait","wait_selector","network_idle","paginate","manual_takeover")
                     .contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
         if("BrowserDebug".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())

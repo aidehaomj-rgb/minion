@@ -29,6 +29,8 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
     /** 「打开浏览器」按钮和它的回调（内网浏览器方案 BR13）：回调由 WorkspaceDock 装上 */
     private final Button openBrowserButton;
     private volatile Runnable openBrowser;
+    /** 浏览器写动作的局部回执缩略图（M4-A）：默认折叠，有回执才出现 */
+    private final BrowserReceiptStrip receipts=new BrowserReceiptStrip();
     /** 去哪里拿浏览器管理器（内网浏览器方案 BR14：browser 子 Agent 那一行要看它正在做哪一步）；默认走会话管理器的插件管理器 */
     private final java.util.function.Supplier<com.minion.core.tools.plugin.BrowserManager> browser;
 
@@ -73,6 +75,7 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
         output.setEditable(false);output.setWrapText(false);
         SplitPane split=new SplitPane(agents,output);split.setDividerPositions(.35);
         setCenter(split);
+        setBottom(receipts);
         timer=new javafx.animation.Timeline(new javafx.animation.KeyFrame(
                 javafx.util.Duration.seconds(3),e->{
                     if(isVisible()&&getScene()!=null&&getScene().getWindow()!=null
@@ -85,6 +88,7 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
         this.handle=handle;
         agents.getItems().clear();
         output.clear();
+        receipts.setReceipts(Collections.<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt>emptyList());
         refresh();
     }
 
@@ -93,6 +97,7 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
         if(closed||current==null||current.loop==null||current.session==null){
             agents.setItems(FXCollections.observableArrayList());
             output.clear();
+            receipts.setReceipts(Collections.<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt>emptyList());
             status.setText("无活动会话");
             return;
         }
@@ -105,6 +110,13 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
             com.minion.core.tools.plugin.BrowserManager browserManager=browser.get();
             final com.minion.core.tools.browser.BrowserTabHandle.Step inFlight=browserManager==null?null:browserManager.inFlightBrowserAction(current.id);
             final List<String> steps=browserManager==null?Collections.<String>emptyList():browserManager.recentBrowserSteps(current.id);
+            final List<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt> receiptList=new ArrayList<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt>();
+            if(browserManager!=null&&browserManager.existingSession()!=null){
+                com.minion.core.tools.browser.BrowserTabHandle bound=browserManager.tabHandle(current.id);
+                String target=bound==null||!bound.bound()?"":bound.targetId();
+                for(com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt receipt:browserManager.existingSession().receiptThumbnails().recent())
+                    if(target.isEmpty()||receipt.targetId.isEmpty()||target.equals(receipt.targetId))receiptList.add(receipt);
+            }
             try{
                 // W13：子任务现在也登记在运行任务账本里；同一个子 Agent 在上面 TaskState 行上信息更全、能 resume，账本里那行就不再重复列
                 Set<String> listedChildren=new HashSet<String>();
@@ -127,6 +139,7 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
                 agents.setItems(FXCollections.observableArrayList(ready));
                 selectById(selected==null?null:selected.id);
                 status.setText(ready.isEmpty()?"当前没有后台任务":ready.size()+" 项");
+                receipts.setReceipts(receiptList);
             });
         });
     }
@@ -167,6 +180,7 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
     }
 
     private static String safe(String value){return value==null?"":value;}
+    BrowserReceiptStrip receiptStrip(){return receipts;}
     private static String shortId(String value){return value==null?"":value.substring(0,Math.min(8,value.length()));}
     @Override public void close(){closed=true;generation++;timer.stop();agents.getItems().clear();}
 

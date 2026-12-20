@@ -61,6 +61,7 @@ final class BrowserWait {
     /** wait_text：在这一份文档渲染出来的文字里找（看不见的文字不算出现）。要等的文字按 JSON 写进脚本，只回「找到没」 */
     static String textBody(String text) {
         return "var bodyText=d.body?String(d.body.innerText):'';"
+                + "if(d.body&&typeof deepShadowText==='function'){var st=deepShadowText(d.body);if(st)bodyText+='\\n'+st;}"
                 + "return {kind:'" + KIND_TEXT + "',found:bodyText.indexOf(" + BrowserReliability.js(text) + ")>=0," + SUMMARY + "};";
     }
 
@@ -69,7 +70,7 @@ final class BrowserWait {
      * （和探针的 visible 同一口径，只是不看它在不在视口里：滚出视口不算消失）。nodes 是探测脚本主体里按 selector 查到的那一组。
      */
     static final String GONE_BODY = "function shown(x){if(!x||!x.isConnected||!x.getClientRects().length)return false;"
-            + "var w=x.ownerDocument.defaultView;for(var n=x;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);"
+            + "var w=x.ownerDocument.defaultView;for(var n=x;n&&n.nodeType===1;n=deepParent(n)){var s=w.getComputedStyle(n);"
             + "if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
             + "var left=0;for(var i=0;i<nodes.length;i++)if(shown(nodes[i]))left++;"
             + "return {kind:'" + KIND_GONE + "',matches:nodes.length,shown:left," + SUMMARY + "};";

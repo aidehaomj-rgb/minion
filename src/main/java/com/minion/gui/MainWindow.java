@@ -367,6 +367,7 @@ public class MainWindow {
         artifactPreview.setFocusAction(this::focusArtifactWorkspace);
         workspaceDock=new WorkspaceDock(stage,manager,artifactPreview,flow);
         workspaceDock.setPromptSink(text -> inputView != null && inputView.prefillPrompt(text));
+        workspaceDock.setBrowserQuoteSink(reference -> { if (inputView != null) inputView.appendBrowserReference(reference); });
         workspaceDock.suspend();   // 工作区默认收起：文件树不跟着磁盘变化刷新（以前看门线程在面板收起后照样每变必刷）
         // minion 一打开浏览器，工作区右侧就直接显示页面（2026-12-18 用户要求）：模型打开了页面 → 工作区展开、切到「浏览器」页；
         // minion 自己启动的 Chrome 窗口放到主窗口后面（句柄在放的时候现取）。classic 界面的右侧栏没有「浏览器」页，不接

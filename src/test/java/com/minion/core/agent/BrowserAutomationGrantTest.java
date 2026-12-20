@@ -81,7 +81,7 @@ public class BrowserAutomationGrantTest {
     // ---------- 范围 ----------
 
     private static final String[] LOOKING = {"open", "back", "refresh", "status", "snapshot", "ax_snapshot", "table", "table_export",
-            "links", "network_idle", "wait", "wait_selector", "wait_text", "wait_url", "wait_gone", "download_setup", "download_status",
+            "links", "extract_content", "read_all", "network_idle", "wait", "wait_selector", "wait_text", "wait_url", "wait_gone", "download_setup", "download_status",
             "download_wait", "tabs", "new_tab", "switch_tab", "scroll", "scroll_into_view", "text",
             "site_list", "site_get", "flow_list", "flow_get", "ensure_login", "manual_takeover"};
     private static final String[] TOUCHING = {"click", "ax_click", "type", "select", "select_option", "check", "uncheck", "clear",

@@ -36,6 +36,11 @@ public final class BrowserMirror implements AutoCloseable {
          * {@link Stall#NONE}。在镜像线程上调，实现里自己转界面线程。
          */
         default void stalled(Stall stall) {}
+        /**
+         * 「指选元素」的结果（M4-A）：成功时 pick 非空、error 空；读不到元素 / 无连接 / 出错时 pick 空、error 一句人话。
+         * 在镜像线程上调，实现里自己转界面线程。
+         */
+        default void picked(BrowserPick pick, String error) {}
     }
 
     /** 画面为什么收不到 */
@@ -117,6 +122,13 @@ public final class BrowserMirror implements AutoCloseable {
     private volatile boolean screencast;
     private volatile String inputTarget = "";
     private final ConcurrentLinkedQueue<PendingInput> inputs = new ConcurrentLinkedQueue<PendingInput>();
+    private final ConcurrentLinkedQueue<PendingPick> picks = new ConcurrentLinkedQueue<PendingPick>();
+    private static final int MAX_PENDING_PICKS = 8;
+    private static final class PendingPick {
+        final String target;
+        final double x, y;
+        PendingPick(String target, double x, double y) { this.target = target; this.x = x; this.y = y; }
+    }
     private static final class PendingInput {
         final String target;
         final JsonObject event;
@@ -162,6 +174,7 @@ public final class BrowserMirror implements AutoCloseable {
         }
         if (current != null) current.disconnect();
         inputTarget = ""; inputs.clear();
+        picks.clear();
         Thread thread = worker;
         if (thread != null && thread != Thread.currentThread()) thread.interrupt();
     }
@@ -177,6 +190,22 @@ public final class BrowserMirror implements AutoCloseable {
         poked = true;
         return true;
     }
+
+    /**
+     * 「指选元素」（M4-A）：用户在当前画面上点了一个 CSS 视口坐标，排队让镜像连接只读地读元素角色 / 文本 / 选择器 / 框
+     * （DOM.getNodeForLocation + DOM.describeNode + DOM.getBoxModel），结果经 {@link Listener#picked} 回报。
+     * 不启动 Chrome、不点页面、不改页面；没有连接 / 页签时返回 false，面板明确提示。
+     */
+    public boolean pick(double cssX, double cssY) {
+        String target = inputTarget;
+        if (!running || target.isEmpty() || Double.isNaN(cssX) || Double.isNaN(cssY) || cssX < 0 || cssY < 0
+                || picks.size() >= MAX_PENDING_PICKS) return false;
+        picks.add(new PendingPick(target, cssX, cssY));
+        poked = true;
+        return true;
+    }
+
+    int pendingPicks() { return picks.size(); }
 
     int pendingInputs() { return inputs.size(); }
     public void discardPendingInputs() {
@@ -260,6 +289,7 @@ public final class BrowserMirror implements AutoCloseable {
                             sessionId = sid;
                             inputTarget = target;
                             inputs.clear();
+                            picks.clear();
                             screencast = stream;
                             lastFrameAt = now;
                             lastFrameTimestamp = 0;
@@ -269,16 +299,17 @@ public final class BrowserMirror implements AutoCloseable {
                         } catch (IOException | RuntimeException problem) {
                             fresh.disconnect();
                             if (client == fresh) client = null;
-                            mine = null; endpoint = null; targetId = ""; sessionId = null; state = null; inputTarget = ""; inputs.clear();
+                            mine = null; endpoint = null; targetId = ""; sessionId = null; state = null; inputTarget = ""; inputs.clear(); picks.clear();
                             report("连接失败：" + problem.getMessage(), false);
                         }
                     }
                 }
                 if (mine != null && sessionId != null && state != null) {
                     drainInputs(mine, sessionId, targetId);
+                    drainPicks(mine, sessionId, targetId);
                     if (!mine.isConnected()) {           // Chrome 关了 / 调试连接断了：下一圈重查端点
                         drop("连接已断开", false);
-                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; client = null; state = null; inputTarget = ""; inputs.clear();
+                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; client = null; state = null; inputTarget = ""; inputs.clear(); picks.clear();
                     } else if (showRequested) {
                         showRequested = false;
                         showWindow(mine, sessionId, targetId, state);
@@ -320,10 +351,34 @@ public final class BrowserMirror implements AutoCloseable {
         }
     }
 
+    /** 只读指选：每圈最多处理 4 个排队的点击；结果 / 错误都经 Listener.picked 回给面板 */
+    private void drainPicks(CdpClient link, String sessionId, String targetId) {
+        PendingPick next;
+        int count = 0;
+        while (running && count++ < 4 && (next = picks.poll()) != null) {
+            if (!next.target.equals(targetId)) continue;
+            try {
+                JsonObject located = link.command(sessionId, "DOM.getNodeForLocation", BrowserPick.nodeForLocationParams(next.x, next.y));
+                int backend = number(located, "backendNodeId");
+                if (backend <= 0) { listener.picked(null, "这个位置没有页面元素"); continue; }
+                JsonObject described = link.command(sessionId, "DOM.describeNode", BrowserPick.describeNodeParams(backend));
+                JsonObject box = null;
+                try { box = link.command(sessionId, "DOM.getBoxModel", BrowserPick.boxModelParams(backend)); }
+                catch (IOException | RuntimeException noBox) { box = null; }
+                BrowserPick picked = BrowserPick.fromResponses(described, box);
+                if (picked == null) listener.picked(null, "这个元素读不出信息（可能被页面移除或不可见）");
+                else listener.picked(picked, null);
+            } catch (IOException | RuntimeException failed) {
+                String detail = failed.getMessage() == null || failed.getMessage().trim().isEmpty() ? failed.toString() : failed.getMessage();
+                listener.picked(null, "指选失败：" + detail);
+            }
+        }
+    }
+
     private void drop(String text, boolean connected) {
         CdpClient old = client;
         client = null;
-        inputTarget = ""; inputs.clear();
+        inputTarget = ""; inputs.clear(); picks.clear();
         if (old != null) old.disconnect();
         setStall(Stall.NONE);
         report(text, connected);

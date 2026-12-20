@@ -340,6 +340,7 @@ final class BrowserReliability {
             JsonArray dialogs = session.dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             session.markFocusStale();
+            session.broadcastActivity(BrowserActivity.fromSelectorProbe(action, before, selector, session.currentTabId()));
             addReceipt(receipt); uncertain = ""; return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             // 动作已经发出去了（上面那句 evaluate 里的 e.click()）：页面停在它自己弹出的对话框上。不算「结果不确定」，
@@ -530,6 +531,9 @@ final class BrowserReliability {
             JsonArray dialogs = session.dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             session.markFocusStale();
+            session.broadcastActivity(before != null
+                    ? BrowserActivity.fromSelectorProbe(action, before, selector, session.currentTabId())
+                    : BrowserActivity.page(action, "当前焦点", session.currentTabId()));
             addReceipt(receipt); uncertain = ""; return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             session.noteInterrupted(action, args, "", frame, timeout, opened);
@@ -580,15 +584,15 @@ final class BrowserReliability {
 
     /** 仅选择一个明确 frame；跨域/OOPIF 不可读时报错，而不是静默操作顶层。 */
     static String documentScript(String frame) {
-        return "var topDoc=document,d=document,frameEl=null;" + (frame.isEmpty() ? "" :
-            "var ff=document.querySelectorAll("+js(frame)+");if(ff.length!==1)throw Error('frame必须唯一');"
+        return BrowserDom.DEEP_JS + "var topDoc=document,d=document,frameEl=null;" + (frame.isEmpty() ? "" :
+            "var ff=deepQueryAll(document,"+js(frame)+");if(ff.length!==1)throw Error('frame必须唯一');"
             + "if(!/^(IFRAME|FRAME)$/.test(ff[0].tagName))throw Error('选择器不是frame');"
             + "frameEl=ff[0];try{d=frameEl.contentDocument;if(!d||!d.documentElement)throw Error('unavailable');}catch(x){throw Error('跨域或未就绪frame，禁止回退顶层');}");
     }
 
     /** 借 iframe 元素对象调用时的开头：this 是那个元素，它的 contentDocument 就是 frame 当前的文档（frame 导航后也跟得上） */
     private static String ownerDocumentScript() {
-        return "var topDoc=document,d=this.contentDocument,frameEl=this;if(!d||!d.documentElement)throw Error('跨域或未就绪frame，禁止回退顶层');";
+        return BrowserDom.DEEP_JS + "var topDoc=document,d=this.contentDocument,frameEl=this;if(!d||!d.documentElement)throw Error('跨域或未就绪frame，禁止回退顶层');";
     }
 
     static String script(String frame, String selector, boolean interactive, String body) {
@@ -600,14 +604,14 @@ final class BrowserReliability {
         return "function version(x){if(!x.__minionVersion){x.__minionVersion={id:Date.now()+'-'+Math.random(),rev:0};"
             + "var ob=new x.defaultView.MutationObserver(function(){x.__minionVersion.rev++});ob.observe(x,{subtree:true,childList:true,attributes:true,characterData:true});x.__minionVersion.ob=ob;}"
             + "return x.__minionVersion.id+'|'+x.location.href+'|'+x.__minionVersion.rev;}"
-            + "function visible(x){if(!x||!x.isConnected||!x.getClientRects().length)return false;var w=x.ownerDocument.defaultView;for(var n=x;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}var r=x.getBoundingClientRect();return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight;}"
-            + "var nodes=" + (selector == null ? "sel?d.querySelectorAll(sel):[d.documentElement]" : selector.isEmpty() ? "[d.documentElement]" : "d.querySelectorAll("+js(selector)+")") + ";var e=nodes.length===1?nodes[0]:null;"
+            + "function visible(x){if(!x||!x.isConnected||!x.getClientRects().length)return false;var w=x.ownerDocument.defaultView;for(var n=x;n&&n.nodeType===1;n=deepParent(n)){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}var r=x.getBoundingClientRect();return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight;}"
+            + "var nodes=" + (selector == null ? "sel?deepQueryAll(d,sel):[d.documentElement]" : selector.isEmpty() ? "[d.documentElement]" : "deepQueryAll(d,"+js(selector)+")") + ";var e=nodes.length===1?nodes[0]:null;"
             + (interactive ? "if(e&&e.isConnected&&e.getClientRects().length)e.scrollIntoView({block:'center',inline:'nearest'});" : "")
-            + "var v=visible(e)&&(!frameEl||visible(frameEl)),r=e?e.getBoundingClientRect():{left:0,top:0,width:0,height:0};var hit=v?d.elementFromPoint(r.left+r.width/2,r.top+r.height/2):null;"
-            + "if(frameEl&&v){var fr=frameEl.getBoundingClientRect(),fh=topDoc.elementFromPoint(fr.left+r.left+r.width/2,fr.top+r.top+r.height/2);if(fh!==frameEl)hit=null;}"
+            + "var v=visible(e)&&(!frameEl||visible(frameEl)),r=e?e.getBoundingClientRect():{left:0,top:0,width:0,height:0};var hit=v?deepHit(d,r.left+r.width/2,r.top+r.height/2):null;"
+            + "if(frameEl&&v){var fr=frameEl.getBoundingClientRect(),fh=deepHit(topDoc,fr.left+r.left+r.width/2,fr.top+r.top+r.height/2);if(fh!==frameEl)hit=null;}"
             + "var disabled=!!(e&&(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]')||e.getAttribute('aria-disabled')==='true'));"
-            + "var auth=Array.prototype.some.call(d.querySelectorAll('input[type=password],iframe[src*=recaptcha],iframe[src*=hcaptcha],[data-sitekey],input[autocomplete=one-time-code]'),visible);"
-            + "var info={pageVersion:version(topDoc)+'::'+version(d),url:d.location.href,title:d.title,matches:nodes.length,visible:v,interactive:v&&!disabled&&!!hit&&(e===hit||e.contains(hit)),disabled:disabled,authRequired:auth,text:e?String(e.innerText||e.textContent||'').slice(0,8000):''};"
+            + "var auth=Array.prototype.some.call(deepQueryAll(d,'input[type=password],iframe[src*=recaptcha],iframe[src*=hcaptcha],[data-sitekey],input[autocomplete=one-time-code]'),visible);"
+            + "var info={pageVersion:version(topDoc)+'::'+version(d),url:d.location.href,title:d.title,matches:nodes.length,visible:v,interactive:v&&!disabled&&!!hit&&(e===hit||deepContains(e,hit)),disabled:disabled,authRequired:auth,text:e?String(e.innerText||e.textContent||'').slice(0,8000):''};"
             + "info.scrollX=Number(topDoc.defaultView.scrollX||0);info.scrollY=Number(topDoc.defaultView.scrollY||0);"
             + "info.viewportWidth=Number(topDoc.defaultView.innerWidth||0);info.viewportHeight=Number(topDoc.defaultView.innerHeight||0);"
             // 富表单动作要用的几样（内网浏览器方案 BR5）：是什么控件、值是多少（密码框只回 ***，contenteditable 回文字）、勾没勾、位置

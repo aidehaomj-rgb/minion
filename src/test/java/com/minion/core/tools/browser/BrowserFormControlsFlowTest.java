@@ -32,7 +32,7 @@ import static org.junit.Assert.*;
  */
 public class BrowserFormControlsFlowTest {
     private static final Pattern FORM_STEP = Pattern.compile("\\)\\(e,\"([a-zA-Z]+)\",\"([^\"]*)\",\"([^\"]*)\"\\);\\}\\)\\(\\)$");
-    private static final Pattern SELECTOR = Pattern.compile("d\\.querySelectorAll\\(\"([^\"]*)\"\\)");
+    private static final Pattern SELECTOR = Pattern.compile("deepQueryAll\\((?:d|document),\"([^\"]*)\"\\)");
     private static final Pattern REF_LINE = Pattern.compile("^\\s*\\[(e\\d+)\\] (\\w+) \"([^\"]*)\"");
 
     /**
@@ -150,7 +150,7 @@ public class BrowserFormControlsFlowTest {
             if (fn.contains("version:(")) return value(obj("version", "dv1"));
             if (fn.contains("action==='type'")) return value(obj("executed", true, "focused", true, "before", valueOf(el), "rect", rect(10)));
             if (fn.contains("elementFromPoint(Number(x)")) return value(obj("hit", true));
-            if (fn.contains("focused:x.activeElement===e};}")) { focused = el; return value(obj("executed", true, "focused", !el.isEmpty())); }
+            if (fn.contains("focused:deepActive(x)===e};}")) { focused = el; return value(obj("executed", true, "focused", !el.isEmpty())); }
             if (fn.contains("executed:now.trim()===''")) return value(obj("executed", true, "value", "#ce".equals(el) ? editable : "#text".equals(el) ? text : ""));
             if (fn.contains("reason:'value_unchanged'")) return value(obj("executed", true, "value", valueOf(el), "text", valueOf(el)));
             return value(obj("executed", true));

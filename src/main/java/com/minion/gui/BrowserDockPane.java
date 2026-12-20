@@ -4,12 +4,19 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.tools.Workspace;
+import com.minion.core.tools.browser.BrowserActivity;
+import com.minion.core.tools.browser.BrowserActivityFeed;
 import com.minion.core.tools.browser.BrowserAudit;
+import com.minion.core.tools.browser.BrowserHudModel;
 import com.minion.core.tools.browser.BrowserInput;
 import com.minion.core.tools.browser.BrowserMirror;
+import com.minion.core.tools.browser.BrowserPick;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.BrowserTabHandle;
 import com.minion.core.tools.plugin.BrowserManager;
+import javafx.animation.Animation;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.geometry.Insets;
@@ -17,8 +24,19 @@ import javafx.geometry.Pos;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.ListCell;
+import javafx.scene.control.ListView;
+import javafx.scene.control.Tab;
+import javafx.scene.control.TabPane;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.ToggleButton;
+import javafx.scene.control.Tooltip;
+import javafx.scene.canvas.Canvas;
+import javafx.scene.canvas.GraphicsContext;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
+import javafx.scene.input.MouseEvent;
 import javafx.scene.image.ImageView;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.FlowPane;
@@ -26,7 +44,11 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import javafx.scene.paint.Color;
+import javafx.scene.text.Font;
+import javafx.scene.text.Text;
 import javafx.scene.text.TextAlignment;
+import javafx.util.Duration;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
@@ -37,6 +59,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +69,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -68,6 +92,9 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     interface InputSink { boolean send(BrowserMirror mirror, JsonObject input); }
     /** 只在界面线程上读写 */
     InputSink inputSink = BrowserMirror::input;
+    /** 「指选」怎么向镜像发只读查询（测试替换；默认走镜像的 DOM 只读接口） */
+    interface PickSink { boolean pick(BrowserMirror mirror, double cssX, double cssY); }
+    PickSink pickSink = BrowserMirror::pick;
 
     /** 页签下拉里的一项 */
     static final class TabItem {
@@ -125,6 +152,48 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private String feedback;
     private long feedbackUntil;
 
+    // ==================== M4-A：实时 HUD / 抽屉 / 指选（只在界面线程上读写） ====================
+    private final Canvas hud = new Canvas();
+    private final BrowserHudModel hudModel = new BrowserHudModel();
+    private Timeline hudTicker;
+    private BrowserSession activitySession;
+    private volatile String currentTargetId = "";
+    private final BrowserSession.ActivityListener activityListener = new BrowserSession.ActivityListener() {
+        @Override public void activity(final BrowserActivity event) {
+            if (!shown || closed || event == null) return;
+            Platform.runLater(new Runnable() {
+                @Override public void run() {
+                    if (!shown || closed) return;
+                    String active = currentTargetId;
+                    if (!active.isEmpty() && !event.targetId.isEmpty() && !active.equals(event.targetId)) return;
+                    hudModel.show(event, System.nanoTime());
+                    startHudTicker();
+                    drawHud();
+                }
+            });
+        }
+    };
+    private final ToggleButton pickToggle = new ToggleButton("指选");
+    private final HBox pickBar = new HBox(8);
+    private final Label pickLabel = new Label();
+    private final Button quoteButton = new Button("引用到对话");
+    private BrowserPick picked;
+    private Consumer<String> quoteSink;
+    private javafx.scene.Scene pickScene;
+    private final javafx.event.EventHandler<KeyEvent> pickEsc = new javafx.event.EventHandler<KeyEvent>() {
+        @Override public void handle(KeyEvent event) {
+            if (pickToggle.isSelected() && event.getCode() == KeyCode.ESCAPE) {
+                exitPickMode();
+                event.consume();
+            }
+        }
+    };
+    private final ListView<BrowserActivityFeed.Entry> drawerList = new ListView<BrowserActivityFeed.Entry>();
+    private final javafx.collections.ObservableList<BrowserActivityFeed.Entry> drawerItems =
+            FXCollections.observableArrayList();
+    private final TabPane bottomTabs = new TabPane();
+    BrowserFolderOpener.Launcher folderLauncher = BrowserFolderOpener.SYSTEM;
+
     BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps) {
         this(managers, workspaces, maxFps, BrowserMirror::new);
     }
@@ -150,6 +219,28 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         stage.setPadding(new Insets(8));
         view.fitWidthProperty().bind(stage.widthProperty().subtract(16));
         view.fitHeightProperty().bind(stage.heightProperty().subtract(16));
+        // 实时 HUD：透明、完全穿透鼠标的 Canvas 叠在画面最上层（M4-A）；尺寸跟 stage 一致，不参与布局
+        hud.setMouseTransparent(true);
+        hud.setManaged(false);
+        hud.setLayoutX(0);
+        hud.setLayoutY(0);
+        stage.getChildren().add(hud);
+        stage.widthProperty().addListener((observable, old, now) -> {
+            hud.setWidth(Math.max(0, now.doubleValue()));
+            drawHud();
+        });
+        stage.heightProperty().addListener((observable, old, now) -> {
+            hud.setHeight(Math.max(0, now.doubleValue()));
+            drawHud();
+        });
+        view.imageProperty().addListener((observable, old, now) -> drawHud());
+        sceneProperty().addListener((observable, oldScene, newScene) -> {
+            if (pickScene != null && pickScene != newScene) {
+                pickScene.removeEventFilter(KeyEvent.KEY_PRESSED, pickEsc);
+                pickScene = null;
+            }
+            if (newScene != null && pickToggle.isSelected()) installPickEscFilter();
+        });
         setCenter(stage);
 
         tabs.setPrefWidth(260);
@@ -188,6 +279,41 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         resume.setOnAction(e -> takeover(false));
         Button shot = new Button("截图");
         shot.setOnAction(e -> screenshot());
+        pickToggle.setTooltip(new Tooltip("开启后点击画面里的网页元素，只读地取角色 / 文本 / 选择器并框选；不触发页面动作，Esc 退出"));
+        pickToggle.selectedProperty().addListener((observable, old, selected) -> {
+            if (selected) {
+                picked = null;
+                pickBar.setVisible(false);
+                pickBar.setManaged(false);
+                installPickEscFilter();
+                say("指选：点画面里的元素（只读，不触发页面动作；Esc 退出）");
+            } else {
+                picked = null;
+                pickBar.setVisible(false);
+                pickBar.setManaged(false);
+                removePickEscFilter();
+                drawHud();
+            }
+        });
+        pickLabel.setWrapText(true);
+        pickLabel.setMaxWidth(460);
+        quoteButton.setDisable(true);
+        quoteButton.setOnAction(e -> {
+            if (picked == null) return;
+            String reference = picked.reference();
+            Consumer<String> sink = quoteSink;
+            if (sink != null) {
+                sink.accept(reference);
+                say("已把元素引用插入输入框：" + reference);
+            } else {
+                say("没有接上对话输入框；元素引用：" + reference);
+            }
+        });
+        HBox.setHgrow(pickLabel, Priority.ALWAYS);
+        pickBar.getChildren().addAll(pickLabel, quoteButton);
+        pickBar.setPadding(new Insets(0, 0, 0, 2));
+        pickBar.setVisible(false);
+        pickBar.setManaged(false);
         showWindow.setVisible(false);
         showWindow.setManaged(false);
         showWindow.setOnAction(e -> {
@@ -201,18 +327,51 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             reveal.setDaemon(true);
             reveal.start();
         });
-        FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot, showWindow);
-        VBox bar = new VBox(6, head, where, buttons);
+        FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot, showWindow, pickToggle);
+        VBox bar = new VBox(6, head, where, buttons, pickBar);
         bar.setPadding(new Insets(6));
         setTop(bar);
 
-        // 底部：最近的操作记录（审计文件里最后几条；面板看得见时每 3 秒刷一遍）
+        // 底部：双 Tab——操作流水（既有审计尾日志）+ 弹窗与文件（内存摘要，最多 50 条，来源 / 内容 / 应答结果脱敏）
         log.setEditable(false);
         log.setWrapText(false);
         log.setPrefHeight(96);
         log.setPromptText(NO_LOG);
         log.setStyle("-fx-font-family: monospace; -fx-font-size: 11;");
-        setBottom(log);
+        Tab logTab = new Tab("操作流水", log);
+        logTab.setClosable(false);
+        drawerList.setItems(drawerItems);
+        drawerList.setPrefHeight(108);
+        drawerList.setPlaceholder(new Label("（还没有弹窗或文件活动：下载完成或页面弹窗后这里显示最多 50 条）"));
+        drawerList.setCellFactory(list -> new ListCell<BrowserActivityFeed.Entry>() {
+            private final Label text = new Label();
+            private final Button openFolder = new Button("打开所在目录");
+            private final VBox box = new VBox(4, text, openFolder);
+            {
+                text.setWrapText(true);
+                text.setMaxWidth(520);
+                openFolder.setStyle("-fx-font-size: 11;");
+                box.setPadding(new Insets(4, 2, 4, 2));
+                openFolder.setOnAction(e -> {
+                    BrowserActivityFeed.Entry item = getItem();
+                    if (item != null && item.canOpenFolder()) openDownloadFolder(item.path);
+                });
+            }
+            @Override protected void updateItem(BrowserActivityFeed.Entry item, boolean empty) {
+                super.updateItem(item, empty);
+                if (empty || item == null) { setGraphic(null); setText(null); return; }
+                text.setText(item.displayText());
+                openFolder.setVisible(item.canOpenFolder());
+                openFolder.setManaged(item.canOpenFolder());
+                setGraphic(box);
+            }
+        });
+        Tab filesTab = new Tab("弹窗与文件（最多 50 条）", drawerList);
+        filesTab.setClosable(false);
+        bottomTabs.getTabs().addAll(logTab, filesTab);
+        bottomTabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
+        bottomTabs.setPrefHeight(150);
+        setBottom(bottomTabs);
     }
 
     private static Thread daemon(Runnable runnable, String name) {
@@ -224,6 +383,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 当前会话换了（null = 没有活动会话）：镜像跟着换目标，状态和页签清单重读 */
     void setSession(String sessionId) {
         this.sessionId = sessionId == null || sessionId.trim().isEmpty() ? null : sessionId;
+        if (pickToggle.isSelected()) exitPickMode();
         BrowserMirror current = mirror;
         if (current != null) current.poke();
         if (shown) { reloadTabs(); pollNow(); }
@@ -237,14 +397,19 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         startMirror();
         reloadTabs();
         startPolling();
+        attachActivity();
     }
 
     /** 面板看不见了（切到别的页 / 右侧工作区收起 / 窗口最小化）：断开，不占着 Chrome */
     void panelHidden() {
         shown = false;
+        exitPickMode();
+        detachActivity();
+        stopHud();
         BrowserMirror current = mirror;
         if (current != null) current.stop();
         view.setImage(null);
+        drawHud();
         stopPolling();
     }
 
@@ -259,9 +424,13 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     @Override public void close() {
         closed = true;
         shown = false;
+        exitPickMode();
+        detachActivity();
+        stopHud();
         stopPolling();
         BrowserMirror current = mirror;
         if (current != null) current.close();
+        if (pickScene != null) { pickScene.removeEventFilter(KeyEvent.KEY_PRESSED, pickEsc); pickScene = null; }
         decoder.shutdownNow();
         calls.shutdownNow();
     }
@@ -297,7 +466,26 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 mirrorStatus = connected && version != null && !version.trim().isEmpty() ? "Chrome " + version.trim() + " · " + text : text;
                 Platform.runLater(BrowserDockPane.this::render);
             }
-            @Override public void target(String targetId) { Platform.runLater(() -> selectTab(targetId)); }
+            @Override public void target(String targetId) {
+                Platform.runLater(() -> {
+                    if (closed) return;
+                    String next = targetId == null ? "" : targetId;
+                    if (!next.equals(currentTargetId)) {
+                        currentTargetId = next;
+                        picked = null;
+                        pickBar.setVisible(false);
+                        pickBar.setManaged(false);
+                        drawHud();
+                    }
+                    selectTab(targetId);
+                });
+            }
+            @Override public void picked(final BrowserPick pick, final String error) {
+                Platform.runLater(() -> {
+                    if (closed || !pickToggle.isSelected()) return;
+                    applyPick(pick, error);
+                });
+            }
             @Override public void stalled(BrowserMirror.Stall stall) {
                 // 画面收不到、要用户处理（窗口最小化 / 被挡住）时才出「显示窗口」；画面回来了就收起来。
                 // 被挡住就不出画面、而这个 Chrome 是 minion 放到自己后面的（旧版 Chrome 上防遮挡参数不起作用）：先把它放回前面——
@@ -352,6 +540,16 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         view.fitWidthProperty().addListener(resized); view.fitHeightProperty().addListener(resized);
         view.addEventHandler(javafx.scene.input.MouseEvent.ANY, event -> {
             if (!shown || closed) return;
+            if (pickToggle.isSelected()) {
+                if (event.getEventType() == MouseEvent.MOUSE_PRESSED) {
+                    view.requestFocus();
+                    pressSent = false;
+                } else if (event.getEventType() == MouseEvent.MOUSE_RELEASED) {
+                    pickAt(event.getX(), event.getY());
+                }
+                event.consume();
+                return;
+            }
             boolean released = event.getEventType() == javafx.scene.input.MouseEvent.MOUSE_RELEASED;
             JsonObject input = mouse(event);
             // 在画面里按下、拖到画面外（或留白里）才松开：JavaFX 把「松开」还是交给这块画面，但位置已经在画面外——
@@ -364,6 +562,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             }
         });
         view.addEventHandler(javafx.scene.input.ScrollEvent.SCROLL, event -> {
+            if (pickToggle.isSelected()) { event.consume(); return; }
             double[] point = point(event.getX(), event.getY());
             if (point == null) return;
             JsonObject input = base("mouseWheel", event.isAltDown(), event.isControlDown(), event.isMetaDown(), event.isShiftDown());
@@ -372,6 +571,11 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             sendInput(input); event.consume();
         });
         view.addEventHandler(javafx.scene.input.KeyEvent.KEY_PRESSED, event -> {
+            if (pickToggle.isSelected()) {
+                if (event.getCode() == KeyCode.ESCAPE) exitPickMode();
+                event.consume();
+                return;
+            }
             String code = event.getCode().name();
             if ("V".equals(code) && (event.isControlDown() || event.isMetaDown()) && !event.isAltDown()) {
                 String pasted = javafx.scene.input.Clipboard.getSystemClipboard().getString();
@@ -387,11 +591,13 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             sendInput(key("keyDown", code, event)); event.consume();
         });
         view.addEventHandler(javafx.scene.input.KeyEvent.KEY_RELEASED, event -> {
+            if (pickToggle.isSelected()) { event.consume(); return; }
             String code = event.getCode().name();
             if (!injectedKeys.remove(code)) return;
             sendInput(key("keyUp", code, event)); event.consume();
         });
         view.addEventHandler(javafx.scene.input.KeyEvent.KEY_TYPED, event -> {
+            if (pickToggle.isSelected()) { event.consume(); return; }
             String value = event.getCharacter();
             if (value == null || value.isEmpty() || "\u0000".equals(value) || event.isControlDown() || event.isAltDown() || event.isMetaDown()) return;
             if (value.length() == 1 && Character.isISOControl(value.charAt(0))) return;
@@ -460,6 +666,213 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         if (current == null || !inputSink.send(current, input)) say("画面还没有连接，这次输入未发送");
     }
 
+    // ==================== M4-A：HUD / 指选 / 弹窗与文件抽屉 ====================
+
+    /** 只在界面线程上调：当前会话的 BrowserSession 变了就换监听（面板隐藏 / 关闭时摘掉） */
+    private void attachActivity() {
+        BrowserManager manager = managers.get();
+        BrowserSession next = manager == null ? null : manager.existingSession();
+        if (next == activitySession) return;
+        if (activitySession != null) activitySession.removeActivityListener(activityListener);
+        activitySession = next;
+        if (activitySession != null) activitySession.addActivityListener(activityListener);
+    }
+
+    private void detachActivity() {
+        if (activitySession != null) {
+            activitySession.removeActivityListener(activityListener);
+            activitySession = null;
+        }
+    }
+
+    /** 测试 / 诊断：当前是否挂着活动监听、有没有收到 HUD 事件 */
+    boolean activityAttached() { return activitySession != null; }
+    BrowserHudModel hudModel() { return hudModel; }
+    Canvas hudCanvas() { return hud; }
+    ToggleButton pickButton() { return pickToggle; }
+    HBox pickBarBox() { return pickBar; }
+    Label pickLabelBox() { return pickLabel; }
+    Button quoteButtonBox() { return quoteButton; }
+    ListView<BrowserActivityFeed.Entry> drawerListBox() { return drawerList; }
+    TabPane bottomTabBox() { return bottomTabs; }
+    void setQuoteSink(Consumer<String> sink) { this.quoteSink = sink; }
+
+    private void startHudTicker() {
+        if (hudTicker == null) {
+            hudTicker = new Timeline(new KeyFrame(Duration.millis(50), e -> tickHud()));
+            hudTicker.setCycleCount(Timeline.INDEFINITE);
+        }
+        if (hudTicker.getStatus() != Animation.Status.RUNNING) hudTicker.play();
+    }
+
+    private void stopHud() {
+        if (hudTicker != null) hudTicker.stop();
+        hudModel.clear();
+        clearCanvas();
+    }
+
+    private void tickHud() {
+        long now = System.nanoTime();
+        if (hudModel.expired(now)) {
+            hudModel.clear();
+            if (hudTicker != null) hudTicker.stop();
+            drawHud();
+            return;
+        }
+        drawHud();
+    }
+
+    private void clearCanvas() {
+        GraphicsContext gc = hud.getGraphicsContext2D();
+        gc.clearRect(0, 0, Math.max(0, hud.getWidth()), Math.max(0, hud.getHeight()));
+    }
+
+    /** 界面线程：在穿透 Canvas 上画目标框、脉冲虚拟光标、左上角状态胶囊；指选时再叠一层蓝色框选 */
+    private void drawHud() {
+        clearCanvas();
+        if (closed || !shown) return;
+        javafx.scene.image.Image image = view.getImage();
+        double canvasW = hud.getWidth(), canvasH = hud.getHeight();
+        if (image == null || canvasW <= 0 || canvasH <= 0) return;
+        double viewW = view.getBoundsInLocal().getWidth(), viewH = view.getBoundsInLocal().getHeight();
+        if (viewW <= 0) viewW = view.getFitWidth();
+        if (viewH <= 0) viewH = view.getFitHeight();
+        BrowserHudModel.Layout layout = new BrowserHudModel.Layout(canvasW, canvasH,
+                view.getLayoutX() - hud.getLayoutX(), view.getLayoutY() - hud.getLayoutY(),
+                viewW, viewH, image.getWidth(), image.getHeight(), frameCssWidth, frameCssHeight);
+        GraphicsContext gc = hud.getGraphicsContext2D();
+        long now = System.nanoTime();
+        BrowserActivity event = hudModel.activity();
+        double opacity = hudModel.opacity(now);
+        if (event != null && opacity > 0) {
+            BrowserHudModel.Rect rect = BrowserHudModel.mapRect(layout, event);
+            if (rect.valid) {
+                gc.setFill(Color.rgb(255, 179, 0, 0.16 * opacity));
+                gc.fillRoundRect(rect.x, rect.y, rect.width, rect.height, 8, 8);
+                gc.setStroke(Color.rgb(255, 179, 0, 0.92 * opacity));
+                gc.setLineWidth(2);
+                gc.strokeRoundRect(rect.x, rect.y, rect.width, rect.height, 8, 8);
+            }
+            double[] point = BrowserHudModel.mapPoint(layout, event);
+            if (point != null) {
+                double pulse = hudModel.pulse(now);
+                double radius = 8 + 5 * pulse;
+                gc.setFill(Color.rgb(255, 179, 0, 0.22 * opacity));
+                gc.fillOval(point[0] - radius, point[1] - radius, radius * 2, radius * 2);
+                gc.setFill(Color.rgb(255, 179, 0, 0.95 * opacity));
+                gc.fillOval(point[0] - 4, point[1] - 4, 8, 8);
+                gc.setStroke(Color.rgb(255, 255, 255, 0.9 * opacity));
+                gc.setLineWidth(1.5);
+                gc.strokeOval(point[0] - 4, point[1] - 4, 8, 8);
+            }
+            String capsule = event.statusCapsuleText();
+            if (!capsule.isEmpty()) {
+                Font font = Font.font("Microsoft YaHei", 12);
+                Text measure = new Text(capsule);
+                measure.setFont(font);
+                double width = Math.min(canvasW - 24, measure.getLayoutBounds().getWidth() + 22);
+                double height = 26;
+                double left = 12, top = 12;
+                gc.setFill(Color.rgb(20, 20, 20, 0.78 * opacity));
+                gc.fillRoundRect(left, top, width, height, 9, 9);
+                gc.setStroke(Color.rgb(255, 179, 0, 0.55 * opacity));
+                gc.setLineWidth(1);
+                gc.strokeRoundRect(left, top, width, height, 9, 9);
+                gc.setFill(Color.rgb(255, 255, 255, 0.96 * opacity));
+                gc.setFont(font);
+                gc.fillText(capsule, left + 11, top + 18, Math.max(10, width - 22));
+            }
+        }
+        if (pickToggle.isSelected() && picked != null && picked.hasRect) {
+            BrowserHudModel.Rect rect = BrowserHudModel.mapRect(layout, picked.x, picked.y, picked.width, picked.height);
+            if (rect.valid) {
+                gc.setFill(Color.rgb(64, 169, 255, 0.18));
+                gc.fillRoundRect(rect.x, rect.y, rect.width, rect.height, 8, 8);
+                gc.setStroke(Color.rgb(64, 169, 255, 0.95));
+                gc.setLineWidth(2);
+                gc.strokeRoundRect(rect.x, rect.y, rect.width, rect.height, 8, 8);
+                Font font = Font.font("Microsoft YaHei", 11);
+                String label = picked.displayLabel();
+                Text measure = new Text(label);
+                measure.setFont(font);
+                double width = Math.min(canvasW - 20, measure.getLayoutBounds().getWidth() + 16);
+                double left = Math.max(6, Math.min(canvasW - width - 6, rect.x));
+                double top = rect.y > 30 ? rect.y - 26 : Math.min(canvasH - 24, rect.y + rect.height + 4);
+                gc.setFill(Color.rgb(20, 32, 46, 0.85));
+                gc.fillRoundRect(left, top, width, 22, 7, 7);
+                gc.setFill(Color.rgb(235, 246, 255, 0.98));
+                gc.setFont(font);
+                gc.fillText(label, left + 8, top + 15, Math.max(10, width - 16));
+            }
+        }
+    }
+
+    private void installPickEscFilter() {
+        javafx.scene.Scene scene = getScene();
+        if (scene == null || pickScene == scene) return;
+        if (pickScene != null) pickScene.removeEventFilter(KeyEvent.KEY_PRESSED, pickEsc);
+        pickScene = scene;
+        pickScene.addEventFilter(KeyEvent.KEY_PRESSED, pickEsc);
+    }
+
+    private void removePickEscFilter() {
+        if (pickScene != null) {
+            pickScene.removeEventFilter(KeyEvent.KEY_PRESSED, pickEsc);
+            pickScene = null;
+        }
+    }
+
+    /** 退出指选：按钮复位、取消框选、撤掉场景 Esc 过滤器 */
+    void exitPickMode() {
+        if (pickToggle.isSelected()) pickToggle.setSelected(false);
+        picked = null;
+        pickBar.setVisible(false);
+        pickBar.setManaged(false);
+        removePickEscFilter();
+        drawHud();
+    }
+
+    /** 画面里点了一下（指选模式）：只把 CSS 坐标交给镜像做只读查询，绝不发页面输入 / 动作 */
+    private void pickAt(double viewX, double viewY) {
+        javafx.scene.image.Image image = view.getImage();
+        if (image == null) { say("指选：画面还没出来，等有画面再点"); return; }
+        double[] point = point(viewX, viewY);
+        if (point == null) { say("指选：点在画面外面了"); return; }
+        BrowserMirror current = mirror;
+        if (current == null || !pickSink.pick(current, point[0], point[1])) {
+            say("指选：镜像没有连上，读不了元素（等画面出来 / 连接恢复再试）");
+            return;
+        }
+        say("指选：正在读取元素…");
+    }
+
+    /** 镜像读回结果（界面线程）：成功显示框选 + 「引用到对话」，失败明确提示、不崩 */
+    void applyPick(BrowserPick pick, String error) {
+        if (!pickToggle.isSelected()) return;
+        if (pick == null || error != null) {
+            picked = null;
+            pickBar.setVisible(false);
+            pickBar.setManaged(false);
+            drawHud();
+            say("指选：" + (error == null || error.trim().isEmpty() ? "这个元素读不出信息" : error));
+            return;
+        }
+        picked = pick;
+        pickLabel.setText("已选：" + pick.displayLabel());
+        quoteButton.setDisable(false);
+        pickBar.setVisible(true);
+        pickBar.setManaged(true);
+        drawHud();
+        say("指选：已选中 " + pick.displayLabel() + "；点「引用到对话」插入引用，Esc 退出");
+    }
+
+    /** 下载条目「打开所在目录」：只有用户点按钮才走到这里；失败只提示，不崩 */
+    void openDownloadFolder(String path) {
+        String problem = BrowserFolderOpener.open(path, folderLauncher);
+        if (problem != null) say("打开所在目录没有做成：" + problem);
+        else say("已在资源管理器中选中：" + path);
+    }
+
     // ==================== 状态行 ====================
 
     /** 状态行该显示哪一句：按钮的结果（8 秒内）→ 轮询到的「等待用户」→ 镜像的连接状态。只在界面线程上调 */
@@ -497,6 +910,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private void poll() {
         final String waiting;
         final List<String> tail;
+        final List<BrowserActivityFeed.Entry> files;
         try {
             BrowserManager manager = managers.get();
             if (manager == null) return;
@@ -505,12 +919,18 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                     ? (state.has("userTakeover") ? TAKING_OVER : "等待用户：" + firstLine(text(state, "reason"))) : null;
             BrowserAudit audit = manager.boundAudit();
             tail = audit == null ? null : audit.tail(LOG_LINES);
+            BrowserSession existing = manager.existingSession();   // 纯内存；没有会话或没连浏览器就不碰
+            files = existing == null ? Collections.<BrowserActivityFeed.Entry>emptyList() : existing.activityFeed().entries();
         } catch (IOException | RuntimeException busy) { return; }
         Platform.runLater(() -> {
             if (!shown || closed) return;
+            attachActivity();
             waitingText = waiting;
             render();
             if (tail != null) log.setText(tail.isEmpty() ? NO_LOG : joinLog(tail));
+            if (files.size() > BrowserActivityFeed.MAX_ENTRIES)
+                drawerItems.setAll(files.subList(0, BrowserActivityFeed.MAX_ENTRIES));
+            else drawerItems.setAll(files);
         });
     }
 
