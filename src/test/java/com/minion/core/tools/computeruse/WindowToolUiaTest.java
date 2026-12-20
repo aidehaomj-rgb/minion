@@ -617,13 +617,21 @@ public class WindowToolUiaTest {
 
     @Test public void pruningIsOptInAndNeverRenumbersTheRemainingRefs() {
         tool(2);
+        // 被剪的目标换成真正的无名无交互布局容器；传统 Win32 编辑框（Pane + Edit + 空名 + 无 Pattern）不能被误剪
+        bridge.tree = ROOT + "\n" + EDIT + "\n" + BUTTON + "\n"
+                + "C\t4\t1\t42.4\t\t50033\tPane\t\t\t250\t500\t400\t100\tTrue\tFalse\t\t0\nS\t4\t0\nZ\n";
         JsonObject args = treeArgs(); args.addProperty("prune", true);
         ToolResult result = tool.execute(args);
-        assertTrue(result.ok);
-        assertFalse("空名 Pane 被剪掉", result.output.contains("@c2 "));
+        assertTrue(result.output, result.ok);
+        assertTrue("传统 Win32 编辑框不能被剪枝误剪", result.output.contains("@c2 Pane 「」 类=Edit"));
+        assertFalse("真正的无名无交互 Pane 被剪掉", result.output.contains("@c4 "));
         assertTrue("原引用保持不变", result.output.contains("@c3 "));
+        assertTrue("头部说明显示数量 / 总数 / 已剪枝数量", result.output.contains("prune=true 显示 3 / 共 4 个，已剪枝 1 个"));
+        assertNotNull(tool.tree().find("@c2"));
         assertNotNull(tool.tree().find("@c3"));
-        assertNull(tool.tree().find("@c2"));
+        assertEquals("保持原编号不重排", "@c2", tool.tree().find("@c2").ref);
+        assertEquals("保持原编号不重排", "@c3", tool.tree().find("@c3").ref);
+        assertNull(tool.tree().find("@c4"));
     }
 
     @Test public void thePluginSharesOneSessionBetweenScreenMouseAndWindow() {

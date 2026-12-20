@@ -136,6 +136,11 @@ public class UiaBridgeParseTest {
         for (String must : new String[] {"-AssemblyName UIAutomationClient", "ControlViewWalker", "TryGetCurrentPattern",
                 "GetUpdatedCache", "New-Object System.Text.UTF8Encoding -ArgumentList $false", "New-Object System.Collections.Stack"})
             assertTrue("脚本应包含 " + must, script.contains(must));
+        for (String must : new String[] {"function Rid($el)", "if ($el -eq $null) { return '' }",
+                "if ($id -eq $null -or $id.Length -eq 0) { return '' }",
+                "if ([string]::IsNullOrEmpty($target)) { Fail 'control not found: empty runtime id' }",
+                "$rid -ne '' -and $rid -ceq $target", "$rootRid -ne '' -and $rid -ceq $rootRid"})
+            assertTrue("脚本应包含加固片段 " + must, script.contains(must));
         assertFalse("Win7 的 PowerShell 2.0 没有 ConvertTo-Json，脚本里不能出现", script.contains("ConvertTo-Json"));
         assertFalse("没有控制台的子进程里这个 setter 会抛异常", script.contains("[Console]::OutputEncoding"));
     }
@@ -159,6 +164,10 @@ public class UiaBridgeParseTest {
         assertTrue(script.contains("function Invoke-MinionRequest"));
         assertFalse(script.contains("exit 1"));
         assertTrue("失败必须抛出给单请求 catch", script.contains("function Fail([string]$m) { throw $m }"));
+        assertFalse("操作入口里的 Fail 必须被替换成直接写 E 行", script.contains("Fail ($_.Exception.Message)"));
+        assertTrue(script.contains("$script:w.WriteLine('E' + $script:TAB + (Clean $_.Exception.Message))"));
+        assertTrue("常驻脚本也要带上空 runtimeId 拦截", script.contains("control not found: empty runtime id"));
+        assertTrue("常驻脚本也要带上 Rid 加固", script.contains("if ($id -eq $null -or $id.Length -eq 0) { return '' }"));
     }
 
     @Test public void requestCarriesTheControlIdentityForReverification() {
@@ -178,5 +187,50 @@ public class UiaBridgeParseTest {
         assertEquals("3", env.get("MINION_UIA_DEPTH"));
         assertEquals("50", env.get("MINION_UIA_MAX"));
         assertEquals("", env.get("MINION_UIA_VALUE"));
+    }
+
+    @Test public void runtimeIdsAreNormalisedAndInvalidOnesBecomeEmpty() {
+        assertEquals("42.19664444", UiaBridge.normalizeRuntimeId("42.19664444"));
+        assertEquals("42.-1", UiaBridge.normalizeRuntimeId("42.-1"));
+        assertEquals("-1.-2", UiaBridge.normalizeRuntimeId("-1.-2"));
+        assertEquals(" 42.1 前后空白被去掉", "42.1", UiaBridge.normalizeRuntimeId(" 42.1 "));
+        assertEquals("", UiaBridge.normalizeRuntimeId(null));
+        assertEquals("", UiaBridge.normalizeRuntimeId(""));
+        assertEquals("", UiaBridge.normalizeRuntimeId("   "));
+        for (String bad : new String[] {"42..1", "abc", "42.1a", "42.", ".42", "42 .1", "42.-1x", "42,1"})
+            assertEquals("非法 runtimeId 应归一为空: " + bad, "", UiaBridge.normalizeRuntimeId(bad));
+    }
+
+    @Test public void parsedControlsNormaliseRuntimeIds() {
+        UiaBridge.Result r = UiaBridge.parse(
+                "C\t1\t0\t 42.19664444 \t记事本\t50032\tWindow\t\tNotepad\t0\t0\t10\t10\tTrue\tFalse\t\t1\n"
+                + "C\t2\t1\t42..1\t坏控件\t50033\tPane\t\tEdit\t0\t0\t10\t10\tTrue\tFalse\t\t2\n"
+                + "S\t2\t0\nZ\n");
+        assertEquals("42.19664444", r.controls.get(0).runtimeId);
+        assertEquals("非法格式不参与身份匹配", "", r.controls.get(1).runtimeId);
+    }
+
+    @Test public void requestActNormalisesRuntimeIdAndFallsBackNullFields() {
+        UiaBridge.Control c = new UiaBridge.Control();
+        c.typeId = 50033;
+        c.runtimeId = " 42.-1 ";
+        c.automationId = null;
+        c.className = null;
+        UiaBridge.Request r = UiaBridge.Request.act("locate", 1L, c, null);
+        java.util.Map<String, String> env = new java.util.HashMap<String, String>();
+        r.put(env);
+        assertEquals("42.-1", env.get("MINION_UIA_RUNTIME"));
+        assertEquals("", env.get("MINION_UIA_AUTOMATIONID"));
+        assertEquals("", env.get("MINION_UIA_CLASS"));
+        assertEquals("", env.get("MINION_UIA_VALUE"));
+
+        c.runtimeId = "bad..id";
+        c.automationId = "15";
+        c.className = "Edit";
+        env.clear();
+        UiaBridge.Request.act("setValue", 2L, c, "值").put(env);
+        assertEquals("非法 runtimeId 不下发给桥", "", env.get("MINION_UIA_RUNTIME"));
+        assertEquals("15", env.get("MINION_UIA_AUTOMATIONID"));
+        assertEquals("Edit", env.get("MINION_UIA_CLASS"));
     }
 }

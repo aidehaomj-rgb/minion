@@ -31,9 +31,14 @@ public final class ToolArguments {
     /** 布尔参数取值：缺失 / null / 对象 / 数组一律 false；布尔按值，数字按是否非 0，字符串只认 "true"（不区分大小写）。
      *  不直接用 Gson 的 getAsBoolean()：它把数字一律当 false，而且对象 / 数组会抛异常。 */
     public static boolean bool(JsonObject o, String key) {
-        if (o == null || key == null || !o.has(key)) return false;
+        return bool(o, key, false);
+    }
+
+    /** 带默认值的布尔取值：键缺失 / JsonNull / 对象 / 数组回退 fallback，其余语义同 {@link #bool(JsonObject, String)}。 */
+    public static boolean bool(JsonObject o, String key, boolean fallback) {
+        if (o == null || key == null || !o.has(key)) return fallback;
         com.google.gson.JsonElement value = o.get(key);
-        if (value.isJsonNull() || !value.isJsonPrimitive()) return false;
+        if (value.isJsonNull() || !value.isJsonPrimitive()) return fallback;
         com.google.gson.JsonPrimitive primitive = value.getAsJsonPrimitive();
         if (primitive.isBoolean()) return primitive.getAsBoolean();
         if (primitive.isNumber()) return primitive.getAsNumber().doubleValue() != 0;

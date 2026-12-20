@@ -163,4 +163,140 @@ public class UiaBridgeScriptSemanticsTest {
         String script = UiaBridge.script();
         for (int i = 0; i < script.length(); i++) assertTrue("第 " + i + " 个字符不是 ASCII", script.charAt(i) < 128);
     }
+
+    private static final String FAKE_ELEMENTS =
+            "Add-Type -TypeDefinition @'\n"
+            + "public sealed class FakeEl {\n"
+            + "  public int Mode;\n"
+            + "  public int[] Rids;\n"
+            + "  public FakeEl Child;\n"
+            + "  public FakeEl Sibling;\n"
+            + "  public FakeEl Parent;\n"
+            + "  public string Label;\n"
+            + "  public int[] GetRuntimeId() {\n"
+            + "    if (Mode == 1) return null;\n"
+            + "    if (Mode == 2) return new int[0];\n"
+            + "    if (Mode == 3) throw new System.InvalidOperationException(\"boom\");\n"
+            + "    return Rids;\n"
+            + "  }\n"
+            + "}\n"
+            + "public sealed class FakeWalker {\n"
+            + "  public FakeEl GetFirstChild(FakeEl el) { return el.Child; }\n"
+            + "  public FakeEl GetNextSibling(FakeEl el) { return el.Sibling; }\n"
+            + "  public FakeEl GetParent(FakeEl el) { return el.Parent; }\n"
+            + "}\n"
+            + "'@\n";
+
+    private static String ridFunction() {
+        return join(lines("function Rid($el)", "  return ($id -join '.')")) + "}\n";
+    }
+
+    private static String actLookup(String first) {
+        return join(lines(first, "if ($found -eq $null) { Fail 'control not found: the window changed since ui_tree' }"));
+    }
+
+    @Test public void ridHandlesNullOrEmptyArraysAndDottedIntegers() throws Exception {
+        String body = ridFunction()
+                + "Add-Type -TypeDefinition 'public sealed class RidNull { public int[] GetRuntimeId() { return null; } }'\n"
+                + "Add-Type -TypeDefinition 'public sealed class RidEmpty { public int[] GetRuntimeId() { return new int[0]; } }'\n"
+                + "Add-Type -TypeDefinition 'public sealed class RidMixed { public int[] GetRuntimeId() { return new int[] { 42, -1, 100 }; } }'\n"
+                + "function Show($name, $value) { [Console]::Out.WriteLine($name + '=[' + $value + ']') }\n"
+                + "try { Show 'null-element' (Rid $null) } catch { [Console]::Out.WriteLine('null-element=THREW') }\n"
+                + "try { Show 'null-array' (Rid (New-Object RidNull)) } catch { [Console]::Out.WriteLine('null-array=THREW') }\n"
+                + "try { Show 'empty-array' (Rid (New-Object RidEmpty)) } catch { [Console]::Out.WriteLine('empty-array=THREW') }\n"
+                + "try { Show 'values' (Rid (New-Object RidMixed)) } catch { [Console]::Out.WriteLine('values=THREW') }\n";
+        String out = run(body, null);
+        assertTrue(out, out.contains("null-element=[]"));
+        assertTrue(out, out.contains("null-array=[]"));
+        assertTrue(out, out.contains("empty-array=[]"));
+        assertTrue(out, out.contains("values=[42.-1.100]"));
+    }
+
+    @Test public void anEmptyRuntimeIdIsRejectedBeforeTheLookupAndNeverMatchesAControlWithNoRuntimeId() throws Exception {
+        String prelude = ridFunction() + FAKE_ELEMENTS
+                + "function Fail([string]$m) { throw ('FAIL:' + $m) }\n"
+                + "$walker = New-Object FakeWalker\n"
+                + "$root = New-Object FakeEl; $root.Label = 'root'; $root.Mode = 1\n"
+                + "$child = New-Object FakeEl; $child.Label = 'child'; $child.Rids = [int[]]@(42, 1)\n"
+                + "$root.Child = $child\n";
+        String tried = prelude
+                + "try {\n"
+                + actLookup("$target = [string]$env:MINION_UIA_RUNTIME")
+                + "  [Console]::Out.WriteLine('FOUND ' + $found.Label)\n"
+                + "} catch {\n"
+                + "  $m = $_.Exception.Message\n"
+                + "  if ($m.StartsWith('FAIL:')) { [Console]::Out.WriteLine('FAILED ' + $m.Substring(5)) } else { [Console]::Out.WriteLine('THREW ' + $m) }\n"
+                + "}\n";
+        Map<String, String> empty = new java.util.HashMap<String, String>();
+        empty.put("MINION_UIA_RUNTIME", "");
+        String out = run(tried, empty);
+        assertTrue(out, out.contains("FAILED control not found: empty runtime id"));
+        assertFalse(out, out.contains("FOUND"));
+
+        Map<String, String> target = new java.util.HashMap<String, String>();
+        target.put("MINION_UIA_RUNTIME", "42.1");
+        out = run(tried, target);
+        assertTrue(out, out.contains("FOUND child"));
+
+        // 循环本身也要严格非空：不等入口拦截，空 target 也不能匹配到 GetRuntimeId() 为空的根
+        String loop = prelude
+                + "$target = ''\n"
+                + "try {\n"
+                + actLookup("$found = $null")
+                + "  [Console]::Out.WriteLine('FOUND ' + $found.Label)\n"
+                + "} catch {\n"
+                + "  $m = $_.Exception.Message\n"
+                + "  if ($m.StartsWith('FAIL:')) { [Console]::Out.WriteLine('FAILED ' + $m.Substring(5)) } else { [Console]::Out.WriteLine('THREW ' + $m) }\n"
+                + "}\n";
+        out = run(loop, empty);
+        assertTrue(out, out.contains("FAILED control not found: the window changed since ui_tree"));
+        assertFalse(out, out.contains("FOUND"));
+
+        // 读取某个节点的 RuntimeId 抛异常时跳过它继续找，不能被整个中断
+        String throwing = prelude.replace("$root.Mode = 1", "$root.Mode = 3");
+        out = run(throwing + "try {\n"
+                + actLookup("$target = [string]$env:MINION_UIA_RUNTIME")
+                + "  [Console]::Out.WriteLine('FOUND ' + $found.Label)\n"
+                + "} catch {\n"
+                + "  $m = $_.Exception.Message\n"
+                + "  if ($m.StartsWith('FAIL:')) { [Console]::Out.WriteLine('FAILED ' + $m.Substring(5)) } else { [Console]::Out.WriteLine('THREW ' + $m) }\n"
+                + "}\n", target);
+        assertTrue(out, out.contains("FOUND child"));
+    }
+
+    @Test public void aFailingRootRuntimeIdDoesNotAbortTheTree() throws Exception {
+        String rootRid = join(lines("$rootRid = ''", "try { $rootRid = Rid $root } catch { $rootRid = '' }"));
+        String body = ridFunction() + FAKE_ELEMENTS
+                + "$root = New-Object FakeEl; $root.Mode = 3\n"
+                + "try {\n"
+                + rootRid
+                + "  [Console]::Out.WriteLine('ROOTRID=[' + $rootRid + ']')\n"
+                + "} catch { [Console]::Out.WriteLine('ROOTRID=THREW') }\n";
+        String out = run(body, null);
+        assertTrue(out, out.contains("ROOTRID=[]"));
+    }
+
+    @Test public void locateBacktrackingIgnoresEmptyRuntimeIdsAndKeepsWalking() throws Exception {
+        String loop = join(lines("$cur = $hit; $guard = 0", "$cur = $walker.GetParent($cur); $guard++")) + "        }\n";
+        String prelude = ridFunction() + FAKE_ELEMENTS
+                + "$walker = New-Object FakeWalker\n"
+                + "$inside = 0\n"
+                + "$rootRid = ''\n"
+                + "$target = '42.1'\n";
+        String body = prelude
+                + "$hit = New-Object FakeEl; $hit.Mode = 3\n"
+                + "$parent = New-Object FakeEl; $parent.Rids = [int[]]@(42, 1)\n"
+                + "$hit.Parent = $parent\n"
+                + loop
+                + "[Console]::Out.WriteLine('INSIDE=' + $inside + ' GUARD=' + $guard)\n";
+        String out = run(body, null);
+        assertTrue(out, out.contains("INSIDE=1"));
+
+        body = prelude
+                + "$hit = New-Object FakeEl; $hit.Rids = [int[]]@(42, 1)\n"
+                + loop
+                + "[Console]::Out.WriteLine('INSIDE=' + $inside + ' GUARD=' + $guard)\n";
+        out = run(body, null);
+        assertTrue(out, out.contains("INSIDE=1"));
+    }
 }

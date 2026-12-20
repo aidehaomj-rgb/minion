@@ -50,6 +50,23 @@ public class ToolArgumentsTest {
         assertEquals("默认", ToolArguments.text(object("{\"a\":null}"), "a", "默认"));
         assertEquals("默认", ToolArguments.text(object("{}"), "a", "默认"));
     }
+
+    @Test public void boolWithFallbackUsesTheDefaultOnlyWhenMissingNullOrNotPrimitive() {
+        assertTrue(ToolArguments.bool(object("{}"), "missing", true));
+        assertFalse(ToolArguments.bool(object("{}"), "missing", false));
+        assertTrue(ToolArguments.bool(object("{\"a\":null}"), "a", true));
+        assertFalse(ToolArguments.bool(object("{\"a\":null}"), "a", false));
+        assertTrue("对象非法：回退 fallback", ToolArguments.bool(object("{\"a\":{\"x\":1}}"), "a", true));
+        assertFalse("数组非法：回退 fallback", ToolArguments.bool(object("{\"a\":[true]}"), "a", false));
+        assertTrue(ToolArguments.bool(object("{\"a\":true}"), "a", false));
+        assertFalse(ToolArguments.bool(object("{\"a\":false}"), "a", true));
+        assertTrue(ToolArguments.bool(object("{\"a\":\"True\"}"), "a", false));
+        assertFalse(ToolArguments.bool(object("{\"a\":\"false\"}"), "a", true));
+        assertTrue(ToolArguments.bool(object("{\"a\":1}"), "a", false));
+        assertFalse(ToolArguments.bool(object("{\"a\":0}"), "a", true));
+        assertTrue(ToolArguments.bool(null, "a", true));
+    }
+
     private static com.google.gson.JsonObject object(String json) {
         return com.google.gson.JsonParser.parseString(json).getAsJsonObject();
     }

@@ -16,6 +16,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /** Win7 原生 UIA 控件通道（W12）：用系统自带的 Windows PowerShell + .NET 的 UIAutomationClient，零第三方依赖。
  *  <p>脚本以 -EncodedCommand 传入（UTF-16LE 的 base64，不落盘），请求走环境变量，结果是以制表符分隔的 UTF-8 行。
@@ -30,6 +31,16 @@ public final class UiaBridge implements UiaClient {
     /** 环境变量单个值的上限是 32767 个字符，这里留足余量 */
     static final int VALUE_LIMIT = 8000;
     private static final int OUTPUT_LIMIT = 4 << 20;
+    /** UIA 的 RuntimeId 是点分整数数组（兼容部分 provider 生成的负整数段，如 42.-1）。 */
+    private static final Pattern RUNTIME_ID = Pattern.compile("-?\\d+(?:\\.-?\\d+)*");
+
+    /** 归一化 runtimeId：null / 空白 / 非法格式一律为 ""，合法的点分整数格式 trim 后保留。 */
+    static String normalizeRuntimeId(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        return RUNTIME_ID.matcher(trimmed).matches() ? trimmed : "";
+    }
 
     /** 所有操作共用的请求：每种操作只用其中一部分。 */
     public static final class Request {
@@ -58,10 +69,10 @@ public final class UiaBridge implements UiaClient {
         /** 按 ui_tree 时记下的身份再找一次控件并核对，然后 locate（算中心点并做命中检查）/ invoke / setValue。 */
         public static Request act(String op, long hwnd, Control target, String value) {
             Request r = new Request(op, hwnd);
-            r.runtimeId = target.runtimeId;
+            r.runtimeId = normalizeRuntimeId(target.runtimeId);
             r.typeId = Integer.toString(target.typeId);
-            r.automationId = target.automationId;
-            r.className = target.className;
+            r.automationId = target.automationId == null ? "" : target.automationId;
+            r.className = target.className == null ? "" : target.className;
             r.value = value == null ? "" : value;
             return r;
         }
@@ -321,7 +332,7 @@ public final class UiaBridge implements UiaClient {
         Control c = new Control();
         c.ref = (int) number(f, 1);
         c.depth = (int) number(f, 2);
-        c.runtimeId = field(f, 3);
+        c.runtimeId = normalizeRuntimeId(field(f, 3));
         c.name = field(f, 4);
         c.typeId = (int) number(f, 5);
         c.controlType = field(f, 6);
@@ -402,7 +413,12 @@ public final class UiaBridge implements UiaClient {
         "  if ($s.Length -gt 160) { $s = $s.Substring(0, 160) }",
         "  return $s",
         "}",
-        "function Rid($el) { return ($el.GetRuntimeId() -join '.') }",
+        "function Rid($el) {",
+        "  if ($el -eq $null) { return '' }",
+        "  $id = $el.GetRuntimeId()",
+        "  if ($id -eq $null -or $id.Length -eq 0) { return '' }",
+        "  return ($id -join '.')",
+        "}",
         "function Props($c) {",
         "  $r = $c.Cached.BoundingRectangle",
         "  if ($r.IsEmpty) { $x = 0; $y = 0; $bw = 0; $bh = 0 } else {",
@@ -455,7 +471,8 @@ public final class UiaBridge implements UiaClient {
         "  [void]$cr.Add([System.Windows.Automation.SelectionItemPattern]::Pattern)",
         "  [void]$cr.Add([System.Windows.Automation.ExpandCollapsePattern]::Pattern)",
         "  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker",
-        "  $rootRid = Rid $root",
+        "  $rootRid = ''",
+        "  try { $rootRid = Rid $root } catch { $rootRid = '' }",
         "  if ($op -eq 'tree') {",
         "    $count = 0; $visited = 0; $truncated = 0",
         "    $stack = New-Object System.Collections.Stack",
@@ -489,6 +506,7 @@ public final class UiaBridge implements UiaClient {
         "    $w.WriteLine('S' + $TAB + $count + $TAB + $truncated)",
         "  } else {",
         "    $target = [string]$env:MINION_UIA_RUNTIME",
+        "    if ([string]::IsNullOrEmpty($target)) { Fail 'control not found: empty runtime id' }",
         "    $found = $null",
         "    $stack = New-Object System.Collections.Stack",
         "    $stack.Push(@($root, 0))",
@@ -498,7 +516,7 @@ public final class UiaBridge implements UiaClient {
         "      $visited++",
         "      if ($visited -gt 4000) { break }",
         "      $same = $false",
-        "      try { $same = ((Rid $el) -eq $target) } catch { $same = $false }",
+        "      try { $rid = Rid $el; $same = ($rid -ne '' -and $rid -ceq $target) } catch { $same = $false }",
         "      if ($same) { $found = $el; break }",
         "      if ($d -lt 40) {",
         "        try {",
@@ -526,8 +544,8 @@ public final class UiaBridge implements UiaClient {
         "        while ($cur -ne $null -and $guard -lt 60) {",
         "          $rid = ''",
         "          try { $rid = Rid $cur } catch { $rid = '' }",
-        "          if ($rid -eq $target) { $inside = 1; break }",
-        "          if ($rid -eq $rootRid) { break }",
+        "          if ($rid -ne '' -and $rid -ceq $target) { $inside = 1; break }",
+        "          if ($rootRid -ne '' -and $rid -ceq $rootRid) { break }",
         "          $cur = $walker.GetParent($cur); $guard++",
         "        }",
         "      }",
