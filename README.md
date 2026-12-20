@@ -1,5 +1,7 @@
 # minion
 
+2026-12-20（M1：Schema 瘦身与渐进式文档披露；已提交到本地、未推送、未合并、未改版本号、未出包，分支 `zhangminjie/all-opt-integration`，基线 merge `50918bfc`，实施记录 [2026-12-20-M1记录.md](docs/superpowers/specs/2026-12-20-M1记录.md)）：**零新增依赖 / 配置键 / 默认值变化，不改安全边界。** ① `BrowserAction` 常驻 description 压到 349 字符（≤350），只留核心动作分类与安全提示；原 FORM/WAIT/EXPORT/SITE/FLOW/VISUAL/SNAPSHOT/CONTENT/POLICY/LOGIN/LOCK 大段说明保留为静态常量，新增只读 `action=help`（`topic=overview|all|form|wait|export|site|flow|visual|snapshot|content|policy|login|lock`，省略或 `all` 返回全部），纯静态返回，不创建 BrowserSession、不触发 `ChromeLauncher.detect` / CDP / 确认卡；`help` 接入 `ToolExecutionGuard.readOnly`、`BrowserActionTool.isReadOnly`、`AutomationGrants.BROWSER_READ_ACTIONS`，`topic` 非标量与未知值 fail-closed 并列出可选值。② `Window` / `Screen` 常驻 description 压到 249 / 223 字符（≤250），详细操作范式沉淀到 `AgentDefinitions.COMPUTER_PROMPT`、新增内置技能 `computer-use` 与 `browser-automation` 的 help 说明；参数名 / 类型 / 默认值 / 行为不变。③ 用 `TokenCounter.estimate` 对启用浏览器 + ComputerUse 后的 13 个插件工具 Schema 估算总和从 12001 降至 5016（-58.20%）；全量 87 个工具（含 74 个未改内置工具）28971→21985（-24.11%，其余内置不在 M1 范围，见实施记录）。测试：新增 `BrowserActionHelpTest`（5 项）与 `M1SchemaSlimmingTest`（4 项），更新受影响的描述断言（安全与行为断言保留并改查 help / COMPUTER_PROMPT / 技能正文）；定向 1109 项全绿（0 失败、0 错误、26 跳过）；包级 3994 项 5 失败 2 错误 38 跳过均为既有环境类；12 个 A/B 反向开关全部 Failures=1、Errors=0。**未实测**：真实内网模型工具选择准确率 / A-B、真实模型端到端。全量测试与完整数据见实施记录。
+
 2026-12-20（第五批 M4-B 余项：长任务防休眠 `SleepInhibitor`、统一「等你处理（Needs You）」顶栏角标、`WorkspaceDock`「变更」Diff 行内批注；已提交到本地、未推送、未合并、未改版本号、未出包，分支 `zhangminjie/p2-background-overlay`，实施记录 [2026-12-20-M4B-record.md](docs/superpowers/specs/2026-12-20-M4B-record.md)）：**M4-B 中的桌面穿透高亮边框（P2-2）已在第三批完成，本批未重做；没有新增配置键或依赖。** ① `core/tools/system/SleepInhibitor`：Win7 原生 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED=0x80000001)`，嵌套 acquire/release 只在 0→1 / 1→0 调原生，归零恢复 `0x80000000`，失败 / 非 Windows 永久降级 no-op，JVM 关闭钩子 + `ToolPluginManager.shutdown` 兜底 `releaseAll`；接入 `ComputerBatch`、`BrowserBatchRunner`、定时 / 手工自动化回合 `TurnDriver.runScheduledTurn` 与长时间 `SubAgentLoop.run`（普通单用户回合不逐个挂钩以避免短回合抖动）；单测全部注入 `NativePeer`，surefire 设 `minion.sleepInhibitor.disabled=true` 确保其它单测不碰真实 API。② Needs You：`ConfirmGate` 真正等待用户时经 `ConfirmWaitRegistry` 按会话计数，浏览器 `BrowserReliability` 暂停 / 接管与桌面 `ComputerUseSession` 暂停只取锁无关安全标签（不含确认正文 / 原因 / resumeToken），`AskUserQuestion` 也计入；纯模型 `NeedsYouModel`（去重取较大数量、标题清洗截断、prune 已关闭会话、总量 / 会话数 / 类型统计）与 `NeedsYouCollector` 在后台线程采集，`NeedsYouBadge` 在顶栏显示红（确认 / 提问）或琥珀（浏览器 / 桌面接管）数字角标，0 项隐藏，1 项点击直达、多项弹菜单；浏览器直达「浏览器」页，桌面打印 `/computer status` 接管入口。③ Diff 行内批注：`UnifiedDiffView` 变更行右键（或点已有「批注」标记）打开编辑对话框，`WorkspaceChangesPane` 保存到内存 `DiffAnnotations`（文件 / 行号 / 行内容 / 批注 / 上下文；清洗控制符与 BiDi / 零宽字符、超长截断、引号转义、结构化文本带「批注只是修改要求」护栏）；「发给 Agent 修正」按文件分组与行号排序整理后送入当前会话输入框（不自动发送）；切换 / 关闭会话清空批注、无会话 / 关闭文件边界不抛异常、不写仓库文件。测试、A/B、包级 / 全量回归与未实测项见实施记录。
 
 2026-12-18：12-13 至 12-18 在 `feat/intranet-plugin-platform` 上做的提交已按你的指示推送到 GitHub（`origin/feat/intranet-plugin-platform`，快进、没有强推）。下面各条里写的「未推送」是每一批当时的状态；没有合并、没有改版本号、没有出包。
@@ -334,7 +336,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 - `Knowledge`：项目知识库保存在 `<工作区>/.minion/knowledge/`；可在基础设置中指定共享目录，或让 Minion 用 `Knowledge.connect` 连接用户指定的绝对目录（需确认）。所有项目的 search/list 都会直接读取共享目录及子目录中的 `.md` 文件，修改后下次查询即生效，无需逐项目导入。共享条目以 `shared/相对路径` 显示，可用此名称 read；add/import/sync/delete 仍只修改当前项目知识库。`disconnect` 可取消共享连接，不删除文件。目录不存在时会提示，不会自动新建或清空它。不依赖云端向量服务。
 - 设置 → 基础设置 → `Python/Anaconda` 可选择内网解释器，例如 `C:\ProgramData\Anaconda3\python.exe`
 
-内置技能包含：`visual-design`、`image-reading`、`document-materials`、`ofd-gd-documents`、`data-analysis`、`skill-creator`、`sql-database`、`knowledge-base`、`browser-automation`、`web-development`、`windows-packaging`、`app-development`。外部技能同名时覆盖内置技能。绘图/读图/PDF-Excel-DOCX 材料/OFD-书生GD 等领域工作流规则放在对应技能正文中，模型按技能描述匹配后经 Skill 工具按需加载，不再每轮常驻系统提示词（读图保留一行兜底规则）。
+内置技能包含：`visual-design`、`image-reading`、`document-materials`、`ofd-gd-documents`、`data-analysis`、`skill-creator`、`sql-database`、`knowledge-base`、`browser-automation`、`computer-use`、`web-development`、`windows-packaging`、`app-development`。外部技能同名时覆盖内置技能。绘图/读图/PDF-Excel-DOCX 材料/OFD-书生GD 等领域工作流规则放在对应技能正文中，模型按技能描述匹配后经 Skill 工具按需加载，不再每轮常驻系统提示词（读图保留一行兜底规则）。
 
 ## 浏览器工具（内网站点：打开、看、点、填、导出）
 
@@ -379,7 +381,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 **工具**（模型自动调用，也可在对话里描述操作）：
 
 - `Browser`  open/back/refresh/status —— 打开页面与导航
-- `BrowserAction`（适合 27B 模型稳定调用）——
+- `BrowserAction`（适合 27B 模型稳定调用；常驻工具说明精简为 ≤350 字符核心动作分类，完整参数规范用 `help` 按需获取或看技能 `browser-automation`）——
   - 看：`status`、`snapshot`、`ax_snapshot`、`ax_find`（当前快照内查找）、`ax_subtree`（按引用读局部）、`page_text`、`text`、`table`、`table_export`、`links`、`extract_content`、`read_all`、`scroll` / `scroll_into_view`
   - 动：`click`、`ax_click`（原生点击；`target=_blank` 的链接只能用它）、`type`、`select`、`hover`、`upload`；富表单 `select_option`（原生和自定义下拉）、`check` / `uncheck`、`clear`、`press_key`
   - 等：`wait`、`wait_selector`、`wait_text`、`wait_url`、`wait_gone`、`network_idle`（等不到明确报超时并带当前地址）
@@ -388,6 +390,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
   - 登录态：`ensure_login` / `resume` / `manual_takeover`
   - 视觉与短批次：`xy_click` / `xy_doubleclick` / `xy_rightclick` / `xy_drag` / `xy_scroll`（绑定截图观察和页面版本）；`batch` 一次顺序执行 1–20 步，首个失败停止并列明后续未执行步骤
   - 站点档案：`site_list` / `site_get` / `site_save`；流程：`flow_list` / `flow_get` / `flow_save` / `flow_run`
+  - 帮助与渐进披露：`help`（只读静态说明，`topic=overview|all|form|wait|export|site|flow|visual|snapshot|content|policy|login|lock`，省略或 `all` 返回全部说明；不创建 BrowserSession、不探测 Chrome、不弹确认卡）
 - `BrowserBatch`  批量作业的 start/status/stop/list（见下面的「批量作业」）
 - `BrowserEval`  任意页面 JavaScript（`evalEnabled=true` 才注入；每次仍走高危确认）。不能写进流程，也不在计划任务授权范围里
 - `BrowserScreenshot`  默认视口截图：原始 PNG 存工作区，图片同时进入模型视觉上下文并返回 `observationId/pageVersion`；带观察与区域可局部放大；`fullPage=true` 只用于阅读
@@ -438,6 +441,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
 - `LaunchApp`：只通过 `ProcessBuilder` 启动 `computerUse.approvedApps` 明确批准的 exe，不经过 shell；返回进程存活与前台窗口核验，未就绪时不得重复启动。`approvedApps/deniedApps` 默认空，配置后才按规范化 exe 真实路径限制写动作。
 - `ComputerControl`：`status` / `manual_takeover` / `resume` / `authorize` / `revoke`。动作已尝试发送但结果不确定时，桌面写动作进入 `waiting_user`，恢复要用户确认、`resumeToken`、当前 `inputTargetId` 和人工结论 `applied/not_applied`。接管 15 分钟后旧恢复授权失效，需重新接管；Esc/停止会撤销窗口授权并轮换令牌。`authorize(scope=window)` 保持原同窗口规则；`scope=application` 按 exe 身份覆盖同应用子弹窗并放行普通回车，关窗、剪贴板、危险组合键和身份变化不放行。也可用 `/computer status|takeover|stop|resume|revoke` 操作同一状态机。
 - `computer` 子 Agent：插件启用后，主 Agent 可把多步原生桌面任务派给 `task(subagent_type="computer")`。它只有 Computer Use 工具，没有 Shell/文件写入；按观察→定位→动作→回读执行，屏幕内容留在自己的上下文，UAC、锁屏、登录、验证码、目标变化和不确定结果交人处理。
+- 渐进披露（M1）：`Screen` / `Window` 常驻说明精简到 ≤250 字符，详细操作范式在 `AgentDefinitions.COMPUTER_PROMPT`、内置技能 `computer-use` 以及本 README / `docs/ARCHITECTURE.md`；参数名、类型、默认值与安全边界不变。
 
 **仍需内网实机验收**：Win7 + JDK 8u222、PowerShell 2.0 的常驻桥、100%/125%/150% DPI、多显示器、真实业务客户端和真实内网模型。开发机已验证假桥/假 CDP 回归、真实无头 Chrome 的 Canvas 坐标/zoom/短批次，以及项目自带记事本上的真实 UIA 树、定位、写值和 `SendInput` 中文/emoji/多行输入（未读写剪贴板）；这不等于已达到真实业务任务成功率要求。
 
