@@ -255,6 +255,14 @@ public class BrowserManager {
     /** 首次使用且路径为空时探测本机 Chrome；只在工具后台线程调用，不自动使用 Edge 或下载浏览器。 */
     protected ChromeLauncher.Detection detectBrowser() { return ChromeLauncher.detect(); }
 
+    /**
+     * 已经建出来的会话（纯内存，绝不触发 ChromeLauncher.detect / reg.exe，也不启动 Chrome）。
+     * 权限解释 / 高危判定等纯元信息路径只能用它；真正执行动作仍走 session()。
+     */
+    public synchronized BrowserSession existingSession() {
+        return session;
+    }
+
     /** 当前会话；浏览器默认启用，启动模式 path 为空时先自动探测；探测不到才返回 null */
     public synchronized BrowserSession session() {
         if (fixed) return session;

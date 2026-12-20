@@ -48,8 +48,14 @@ public class BrowserSession {
         boolean domainsEnabled, helperInjected, autoAttached;
         /** 页签被关掉后由 CDP 事件置位（别的线程写） */
         volatile boolean detached;
-        long accessibilitySnapshotVersion;
-        AccessibilitySnapshot accessibilitySnapshot;
+        volatile long accessibilitySnapshotVersion;
+        volatile AccessibilitySnapshot accessibilitySnapshot;
+        /** 取完上一份 AX 快照之后页签主框架是否发生过导航（跨页后旧焦点/旧节点失效） */
+        volatile boolean navigatedSinceSnapshot;
+        /** 取完上一份 AX 快照之后是否做过可能移动焦点的动作（click / xy_click / type / press_key / select_option / 弹窗处理等） */
+        volatile boolean focusStale;
+        /** 快照生成时页面焦点是否落在快照引用之外的节点上 */
+        volatile boolean focusOutside;
         BrowserVisual.Observation visualObservation;
         /** 被页面弹窗打断、还没做完的那个动作（一个页签最多记一个）；弹窗处理之后接着做 */
         Interrupted interrupted;
@@ -173,7 +179,7 @@ public class BrowserSession {
     /** 已经在它自己的会话上请求过自动挂接的跨进程 iframe：一个会话只请求一次 */
     private final java.util.Set<String> autoAttachRequested =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
-    private Tab current;
+    private volatile Tab current;
     /** 附着模式下 minion 自己开的页签：不动用户手工打开的页签 */
     private volatile String ownedTargetId = "";
     /**
@@ -558,15 +564,32 @@ public class BrowserSession {
      * 只认页签自己的会话；子框架的导航 CdpClient 已经不报了。
      */
     private void noteNavigation(String sessionId, String url) {
-        if (!flatten) { if (current != null) current.url = url; return; }
+        if (!flatten) {
+            if (current != null) {
+                current.url = url;
+                current.navigatedSinceSnapshot = true;
+                current.focusStale = true;
+            }
+            return;
+        }
         Tab tab = tabBySession.get(sessionId);
-        if (tab != null && sessionId != null && sessionId.equals(tab.sessionId)) tab.url = url;
+        if (tab != null && sessionId != null && sessionId.equals(tab.sessionId)) {
+            tab.url = url;
+            tab.navigatedSinceSnapshot = true;
+            tab.focusStale = true;
+        }
     }
 
-    /** 页面 target 的信息变了（地址、标题）：是已经附着的页签就跟着记地址 */
+    /** 页面 target 的信息变了（地址、标题）：是已经附着的页签就跟着记地址；地址变了按导航失效处理 */
     private void noteTabUrl(String targetId, String url) {
         Tab tab = tabsById.get(targetId);
-        if (tab != null && !url.isEmpty()) tab.url = url;
+        if (tab != null && !url.isEmpty()) {
+            if (!url.equals(tab.url)) {
+                tab.navigatedSinceSnapshot = true;
+                tab.focusStale = true;
+            }
+            tab.url = url;
+        }
     }
 
     /**
@@ -903,6 +926,7 @@ public class BrowserSession {
         if (accept && promptText != null && !promptText.isEmpty()) out.addProperty("promptLength", promptText.length());
         Interrupted was = tab.interrupted;
         tab.interrupted = null;
+        tab.focusStale = true;   // 弹窗处理（以及被打断的动作续做）都可能改页面焦点
         if (was != null) {
             try { out.add("action", resumeInterrupted(tab, was)); }
             catch (IOException | RuntimeException e) { out.add("action", failedResume(tab, was, e)); }
@@ -1216,6 +1240,9 @@ public class BrowserSession {
         if (tab == null) return;
         tab.accessibilitySnapshotVersion++;
         tab.accessibilitySnapshot = null;
+        tab.navigatedSinceSnapshot = true;
+        tab.focusStale = true;
+        tab.focusOutside = true;
         tab.visualObservation = null;
     }
 
@@ -1343,7 +1370,8 @@ public class BrowserSession {
     /** 执行 JS 并返回值;JS 异常附最近 3 条 console 错误 */
     public synchronized String evaluate(String expression) throws IOException {
         assertAutomaticAllowed();
-        return inspect(expression);
+        try { return inspect(expression); }
+        finally { markFocusStale(); }   // 页面脚本可能改焦点：fail-closed 当作焦点可能已变
     }
 
     /** 仅包内固定探针使用；不可向模型暴露为任意 JS 绕过接管闩锁。 */
@@ -1554,6 +1582,7 @@ public class BrowserSession {
                 out.addProperty("hint", "输入事件已发送，但未证明业务结果；重新截图或指定 receiptSelector 核对，不要重复动作");
             }
             reliability().finishUncertain(); current.visualObservation = null;
+            markFocusStale();
             if (verified) reliability().addReceipt(out);
             return out;
         } catch (IOException | RuntimeException e) {
@@ -2335,6 +2364,9 @@ public class BrowserSession {
                 value(page, "title"), value(page, "url"), diff && sameDocument ? previous : null);
         noteFrameVersions(tab, snapshot);
         tab.accessibilitySnapshot = snapshot;
+        tab.navigatedSinceSnapshot = false;
+        tab.focusStale = false;
+        tab.focusOutside = snapshot.focusOutside();
         noteScroll(tab, snapshot);
         JsonObject out = snapshot.toJson();
         if (diff) {
@@ -2346,6 +2378,44 @@ public class BrowserSession {
         }
         if (frames.byId.size() > ordered.size()) out.addProperty("framesTruncated", true);
         return out;
+    }
+
+    /**
+     * 高危判定（BrowserActionTool.isHighRisk）用的纯内存只读状态：只看已经取到的 AX 快照和页签上的失效标志，
+     * 不连接、不启动浏览器、不发 CDP、不拿浏览器锁之外的东西。targetId 为空 = 当前页签；指定了但还没附着 / 不存在 = available=false（fail-closed）。
+     */
+    public static final class EnterContext {
+        public final boolean available;
+        public final AccessibilitySnapshot snapshot;
+        public final long snapshotVersion;
+        public final boolean navigatedSinceSnapshot, focusStale, focusOutside;
+        public final String tabUrl;
+        EnterContext(boolean available, AccessibilitySnapshot snapshot, long snapshotVersion,
+                     boolean navigatedSinceSnapshot, boolean focusStale, boolean focusOutside, String tabUrl) {
+            this.available = available; this.snapshot = snapshot; this.snapshotVersion = snapshotVersion;
+            this.navigatedSinceSnapshot = navigatedSinceSnapshot; this.focusStale = focusStale;
+            this.focusOutside = focusOutside; this.tabUrl = tabUrl == null ? "" : tabUrl;
+        }
+        static EnterContext missing() {
+            return new EnterContext(false, null, -1, true, true, true, "");
+        }
+    }
+
+    /** 纯内存只读：只碰 volatile 字段和并发表，不同步、不连接、不启动、不探测（权限解释 / 界面线程也可安全调用） */
+    public EnterContext enterContext(String targetId) {
+        Tab tab;
+        if (targetId == null || targetId.isEmpty()) tab = current;
+        else if (current != null && targetId.equals(current.targetId)) tab = current;
+        else tab = tabsById.get(targetId);
+        if (tab == null || tab.detached) return EnterContext.missing();
+        AccessibilitySnapshot snap = tab.accessibilitySnapshot;
+        return new EnterContext(true, snap, tab.accessibilitySnapshotVersion, tab.navigatedSinceSnapshot,
+                tab.focusStale, tab.focusOutside || (snap != null && snap.focusOutside()), tab.url);
+    }
+
+    /** 可能移动焦点的动作做完后调用：这份快照上的焦点不再可信，无 ref 的回车退化为需要确认。 */
+    synchronized void markFocusStale() {
+        if (current != null) current.focusStale = true;
     }
 
     /** 把主文档里能滚的地方（文档自己 + 会滚的容器）还剩多少标到快照上；探不到就不标，不影响快照 */
@@ -2605,6 +2675,7 @@ public class BrowserSession {
                 definiteNoExecution = true;
                 throw new IOException("AX 动作明确未执行: " + value(observed, "reason"));
             }
+            tab.focusStale = true;   // click / type / select / upload / hover 等动作都可能改焦点
             // submit=true：输完按一次回车。回车可能提交表单，所以 BrowserActionTool.isHighRisk 对它和 press_key Enter 一样要确认
             if (submitting) pressEnterOn(tab.sessionId);
 
@@ -2680,9 +2751,15 @@ public class BrowserSession {
             new java.util.HashSet<String>(Arrays.asList("select_option", "check", "uncheck", "clear", "press_key")));
 
     /** 富表单动作有了明确结果、不用人工接管的那种失败（选项不存在、点了没变、值没写进去）：不暂停、不重试，直接报出去 */
-    static final class FormFailure extends IOException {
+    static class FormFailure extends IOException {
         private static final long serialVersionUID = 1L;
         FormFailure(String message) { super(message); }
+    }
+
+    /** 阶段二活 DOM 复核没通过（免确认回车的实时焦点已漂移或不是安全多行文本域）：动作明确未执行、不挂不确定闩锁。 */
+    static final class EnterReviewFailure extends FormFailure {
+        private static final long serialVersionUID = 1L;
+        EnterReviewFailure(String message) { super(message); }
     }
 
     /** 自定义下拉点了展开之后，最多这么久等选项出现（再久多半是认不出这个控件） */
@@ -2871,11 +2948,17 @@ public class BrowserSession {
                 BrowserKeys.Press press = BrowserKeys.parse(text(args, "key"), text(args, "modifiers"));   // 不认识的按键：还没发出去就报错
                 if (!BrowserReliability.bool(form(objectGroup, frameSession, objectId, "focus", "", ""), "focused"))
                     throw new NotExecuted("cannot_focus: 聚焦不到这个元素，按键没有发出去");
+                if (BrowserActionTool.enterExemptionFor(args)) {
+                    // 阶段二：免确认放行之后，发键之前再按活 DOM 复核真实落焦元素（防快照后焦点漂移）
+                    JsonObject active = form(objectGroup, frameSession, objectId, "active", "", "");
+                    BrowserActionTool.verifyLiveEnter(active, dangerPolicy());
+                }
                 reliability().beginUncertain(latch); uncertainStarted = true;
                 dispatchKey(tab, press);
                 done = keyReceipt(press, form(objectGroup, frameSession, objectId, "active", "", ""));
             }
             if (uncertainStarted) { reliability().finishUncertain(); uncertainStarted = false; }
+            tab.focusStale = true;
             JsonObject receipt = new JsonObject();
             receipt.addProperty("status", "passed");
             receipt.addProperty("action", action);

@@ -95,6 +95,36 @@ final class BrowserKeys {
 
     private static void alias(String from, String to) { ALIAS.put(from, to); }
 
+    /**
+     * 这个 key 是不是回车（权威口径，isHighRisk 与 parse 必须一致）：
+     * 覆盖原文含 \r / \n；经与 parse() 相同的 ALIAS 归一后是 enter（Enter / Return 等所有大小写与别名）；
+     * 以及防御性覆盖 numpadenter / kp_enter / cr / lf。
+     */
+    static boolean isEnterKey(String rawKey) {
+        if (rawKey == null) return false;
+        String trimmed = rawKey.trim();
+        if (rawKey.indexOf('\r') >= 0 || rawKey.indexOf('\n') >= 0) return true;
+        if (trimmed.isEmpty()) return false;
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        String name = ALIAS.containsKey(lower) ? ALIAS.get(lower) : lower;
+        return "enter".equals(name) || "numpadenter".equals(lower) || "numpad_enter".equals(lower)
+                || "kp_enter".equals(lower) || "cr".equals(lower) || "lf".equals(lower);
+    }
+
+    /**
+     * 修饰键里是否带「提交类」组合（ctrl / alt / meta）或者写错认不得（fail-closed）。
+     * 只有不带修饰键或仅 shift 返回 false——Ctrl+Enter / Meta+Enter / Alt+Enter 在富文本与 IM 里常是快捷发送。
+     */
+    static boolean hasSubmitModifier(String modifiers) {
+        if (modifiers == null) return false;
+        try {
+            int mask = modifiers(modifiers);
+            return (mask & ~SHIFT) != 0;
+        } catch (IOException invalid) {
+            return true;
+        }
+    }
+
     /** 解析一次按键：名字不认得、修饰键不认得都抛 IOException（按键还没发出去） */
     static Press parse(String key, String modifiers) throws IOException {
         if (key == null || key.trim().isEmpty())

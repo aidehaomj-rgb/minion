@@ -41,9 +41,11 @@ public class BrowserActionTool implements Tool {
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
-            + "press_key 按键（key=Enter / Tab / Escape / Backspace / Delete / ArrowUp / ArrowDown / F1–F12 / 单个字符，modifiers=shift,ctrl,alt,meta；不带 selector / ref 就发给当前聚焦的元素）；"
+            + "press_key 按键（key=Enter / Return / Tab / Escape / Backspace / Delete / ArrowUp / ArrowDown / F1–F12 / 单个字符，modifiers=shift,ctrl,alt,meta；不带 selector / ref 就发给当前聚焦的元素）；"
+            + "回车（Enter / Return 等别名）默认要确认，只有同时满足：不带 Ctrl/Alt/Meta（可带 shift）、快照后没跨页导航、目标来自有效快照（带 ref 要匹配 expectedVersion；不带 ref 时焦点没在快照后变过且唯一焦点在安全控件上）、"
+            + "控件是 role=textbox 且 multiline=true、未禁用未只读、名称不含提交/发送/删除等危险词——才只当作换行免确认，发键前还会按实时焦点再复核一次；单行输入框、搜索框、按钮/链接上、带提交组合键或焦点已变一律要确认。"
             + "type 对 contenteditable 是整段替换，日期框只认 yyyy-mm-dd（datetime-local 是 yyyy-mm-ddThh:mm），别的写法会被拒绝；"
-            + "mode=append 接在已有内容后面（光标放到末尾，日期框不支持）；submit=true 输完按一次回车（可能提交表单，和 press_key Enter 一样要确认）。"
+            + "mode=append 接在已有内容后面（光标放到末尾，日期框不支持）；submit=true 始终算高危（输完按一次回车，可能提交表单或发送内容，必须确认）。"
             + "这些动作都回读 value / checked / 显示文字，和预期对不上就明确报错，不会报成成功。级联、树选择、多选标签这类复合控件不在这里硬编码：click 展开 → ax_snapshot 取选项 → click 目标。";
     /** 快照（2026-12-20 对标优化）：说明单独放着 */
     static final String SNAPSHOT_HELP = "快照：ax_snapshot 的每一行带 focused（页面焦点在它上）、in-viewport，能滚的节点带 scrollable up/down（还能滚多少 CSS 像素），树后面列出文档和没有引用的滚动容器；"
@@ -92,12 +94,136 @@ public class BrowserActionTool implements Tool {
     static final String VISUAL_HELP = "视觉坐标：先 BrowserScreenshot 取得 observationId/pageVersion；xy_click / xy_doubleclick / xy_rightclick 传 x,y，"
             + "xy_drag 传起点 x,y 和终点 x2,y2，xy_scroll 传 x,y 与 deltaX/deltaY。都带 observationId 和 expectedVersion；坐标是返回图片的像素，工具自动还原 CSS 视口。"
             + "点击可带 receiptSelector/receiptText；没有回执只说明事件已发送，不代表业务完成。页面变化、旧观察、越界坐标均拒绝，危险字样和原生表单提交照常确认。";
-    /** 上传会把本机文件发送给站点；Enter 可能触发表单隐式提交，都先过统一确认门。type 带 submit=true 会在输完之后按回车，同样算。 */
+    /**
+     * 上传会把本机文件发送给站点（always high risk）；type 带 submit=true 会在输完之后按回车（提交/发送语义，always high risk）。
+     * press_key 的回车（Enter / Return / NumpadEnter / \r / \n 等所有别名，见 BrowserKeys.isEnterKey）默认高危：
+     * 只有严格白名单同时满足——无修饰或仅 shift、有效且未跨页导航的 AX 快照、目标（ref + 匹配 expectedVersion，或无 ref 时
+     * !focusStale 下唯一的 enabled 焦点）是未禁用/未只读的 role=textbox 且 multiline=true、名称未命中危险/提交词——
+     * 才在阶段一免确认，并签发一次性 ThreadLocal 令牌交给阶段二活 DOM 复核（dispatchKey 之前再校验真实焦点）。
+     * 其余一律 fail-closed 返回 true。判定纯内存只读（existingSession / 快照状态），绝不触发 ChromeLauncher.detect。
+     */
     @Override public boolean isHighRisk(JsonObject args) {
-        String action = text(args, "action").toLowerCase(Locale.ROOT);
+        if (args == null) return false;
+        String action = riskText(args, "action").toLowerCase(Locale.ROOT);
         if ("upload".equals(action)) return true;
-        if ("type".equals(action) && args != null && args.has("submit") && !args.get("submit").isJsonNull() && args.get("submit").getAsBoolean()) return true;
-        return "press_key".equals(action) && "enter".equalsIgnoreCase(text(args, "key").trim());
+        if ("type".equals(action) && ToolArguments.bool(args, "submit", false)) return true;
+        if (!"press_key".equals(action)) return false;
+        if (!BrowserKeys.isEnterKey(riskText(args, "key"))) return false;
+        return !enterExemptionAllowed(args);
+    }
+
+    /** 确认卡上说明这次调用要做什么（D5：为上传、type(submit=true)、press_key(Enter) 补可读中文文案） */
+    @Override public String riskDetail(JsonObject args) {
+        if (args == null) return null;
+        String action = riskText(args, "action").toLowerCase(Locale.ROOT);
+        if ("upload".equals(action)) return "上传本机文件到当前网页（可能把本地文件内容发送给站点）";
+        if ("type".equals(action) && ToolArguments.bool(args, "submit", false))
+            return "在网页里输入文字后按回车（可能提交表单或发送内容）";
+        if ("press_key".equals(action) && BrowserKeys.isEnterKey(riskText(args, "key")))
+            return "在网页上按回车（可能提交表单或激活按钮）";
+        return null;
+    }
+
+    /** 阶段一白名单放行时记录的一次性令牌：绑定本次 args 对象，供阶段二活 DOM 复核识别「这次回车是免确认进来的」 */
+    private static final class EnterExemption {
+        final JsonObject args;
+        EnterExemption(JsonObject args) { this.args = args; }
+    }
+
+    private static final ThreadLocal<EnterExemption> PENDING_ENTER = new ThreadLocal<EnterExemption>();
+    private static final ThreadLocal<EnterExemption> ACTIVE_ENTER = new ThreadLocal<EnterExemption>();
+
+    /** 内置的提交/发送/高危意图词：即使控件是多行文本域（聊天发送框、审批意见并发送框），命中也不能免确认 */
+    static final List<String> ENTER_DANGER_WORDS = Collections.unmodifiableList(Arrays.asList(
+            "发送", "提交", "确认", "删除", "作废", "审批", "支付", "付款", "转账", "登录", "密码", "验证码",
+            "send", "submit", "delete", "pay", "approve", "login", "password"));
+
+    /** 当前线程、当前这次参数是不是阶段一放行出来的 press_key 回车（阶段二据此决定要不要做活 DOM 复核） */
+    static boolean enterExemptionFor(JsonObject args) {
+        EnterExemption active = ACTIVE_ENTER.get();
+        return active != null && active.args == args;
+    }
+
+    /** 控件名称是否命中危险动作清单（站点 dangerPolicy / 配置 dangerousPatterns / 离线无法确认的 css 选择器）或内置高危词 */
+    static boolean dangerousEnterName(String name, BrowserPolicy policy) {
+        if (policy != null) {
+            if (!policy.dangerProblem().isEmpty()) return true;
+            if (!policy.dangerousSelectors().isEmpty()) return true;   // 离线无法确认选择器不命中：fail-closed
+            if (policy.textMatches(name)) return true;
+        }
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        for (String word : ENTER_DANGER_WORDS) if (lower.contains(word)) return true;
+        return false;
+    }
+
+    /**
+     * 阶段二活 DOM 复核：发键之前检查页面 activeElement 的真实属性（BrowserForm active 探针）是不是安全的多行编辑框；
+     * 不满足抛 {@link BrowserSession.EnterReviewFailure}（明确未执行、noSideEffect、不挂不确定闩锁），dispatchKey 不会被调用。
+     */
+    static void verifyLiveEnter(JsonObject active, BrowserPolicy policy) throws BrowserSession.EnterReviewFailure {
+        JsonObject target = active != null && active.has("target") && active.get("target").isJsonObject()
+                ? active.getAsJsonObject("target") : null;
+        String tag = target == null ? "" : BrowserReliability.text(target, "tag");
+        String role = target == null ? "" : BrowserReliability.text(target, "role");
+        String name = target == null ? "" : BrowserReliability.text(target, "name");
+        boolean contentEditable = target != null && BrowserReliability.bool(target, "contentEditable");
+        boolean multiline = target != null && BrowserReliability.bool(target, "multiline");
+        boolean disabled = target != null && BrowserReliability.bool(target, "disabled");
+        boolean readOnly = target != null && BrowserReliability.bool(target, "readOnly");
+        boolean textarea = "TEXTAREA".equalsIgnoreCase(tag);
+        boolean blocked = "INPUT".equalsIgnoreCase(tag) || "BUTTON".equalsIgnoreCase(tag) || "A".equalsIgnoreCase(tag)
+                || "SELECT".equalsIgnoreCase(tag) || "OPTION".equalsIgnoreCase(tag);
+        boolean roleOk = role.isEmpty() || "textbox".equalsIgnoreCase(role);
+        boolean safe = target != null && !disabled && !readOnly && !blocked
+                && (textarea || (contentEditable && multiline)) && roleOk
+                && !dangerousEnterName(name, policy);
+        if (safe) return;
+        String actual = target == null ? "无焦点元素" : tag
+                + (role.isEmpty() ? "" : " role=" + role) + (name.isEmpty() ? "" : "「" + name + "」")
+                + (multiline ? "" : "（非多行）");
+        throw new BrowserSession.EnterReviewFailure("当前实时焦点已变化或不是安全多行编辑框（实际：" + actual
+                + "），已阻止免确认回车；请重新 ax_snapshot 或经用户确认后执行");
+    }
+
+    /** 阶段一白名单判定：全部满足才返回 true 并写入一次性令牌；任何一项未知/不满足都返回 false（转高危确认） */
+    private boolean enterExemptionAllowed(JsonObject args) {
+        if (BrowserKeys.hasSubmitModifier(riskText(args, "modifiers"))) return false;
+        String ref = riskText(args, "ref").trim();
+        String selector = riskText(args, "selector").trim();
+        if (ref.isEmpty() && !selector.isEmpty()) return false;   // CSS 选择器离线无法确认控件类型
+        BrowserSession session = manager == null ? fixed : manager.existingSession();
+        if (session == null) return false;
+        String targetId = riskText(args, "targetId").trim();
+        if (targetId.isEmpty() && handle != null && handle.bound()) targetId = handle.targetId();
+        BrowserSession.EnterContext context = session.enterContext(targetId);
+        if (!context.available || context.snapshot == null) return false;
+        AccessibilitySnapshot snapshot = context.snapshot;
+        if (context.navigatedSinceSnapshot) return false;
+        if (!snapshot.url().equals(context.tabUrl)) return false;   // 快照后页签地址已变（跨页导航）：旧快照节点/焦点失效
+        AccessibilitySnapshot.Ref target;
+        if (!ref.isEmpty()) {
+            target = snapshot.resolve(ref);
+            if (target == null) return false;
+            String expected = riskText(args, "expectedVersion").trim();
+            if (expected.isEmpty()) return false;
+            if (!expected.equals("ax-" + snapshot.version()) && !expected.equals(String.valueOf(snapshot.version())))
+                return false;
+        } else {
+            if (context.focusStale || context.focusOutside || snapshot.focusOutside()) return false;
+            target = snapshot.focusedNode();
+            if (target == null) return false;
+        }
+        if (!"textbox".equalsIgnoreCase(target.role)) return false;
+        if (!target.multiline || target.disabled || target.readonly) return false;
+        if (dangerousEnterName(target.name, session.dangerPolicy())) return false;
+        PENDING_ENTER.set(new EnterExemption(args));
+        return true;
+    }
+
+    private static String riskText(JsonObject o, String k) {
+        if (o == null || !o.has(k) || o.get(k).isJsonNull() || !o.get(k).isJsonPrimitive()) return "";
+        try { return o.get(k).getAsString(); }
+        catch (RuntimeException invalid) { return ""; }
     }
 
     @Override public JsonObject schema() {
@@ -115,17 +241,35 @@ public class BrowserActionTool implements Tool {
         JsonObject step=new JsonObject();step.addProperty("type","object");steps.add("items",step);p.add("steps",steps); return s;
     }
     @Override public ToolResult execute(JsonObject args) {
-        BrowserSession session=manager==null?fixed:manager.session();
-        if(session==null)return ToolResult.error(BrowserManager.NOT_READY);
-        ToolResult out;
-        synchronized(session){
-            // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
-            try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->run(session,args));}
-            catch(Exception e){out=ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}
-            // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）
-            BrowserAudit.note(manager,confirmGate,auditedUrl(session,args),name(),args,out.ok);
+        // 阶段一白名单放行时写入的一次性令牌：只有绑定到本次 args 对象才激活，供阶段二活 DOM 复核识别；
+        // 无论成败都在 finally 清理，避免跨调用残留污染。
+        EnterExemption pending = PENDING_ENTER.get();
+        PENDING_ENTER.remove();
+        EnterExemption previous = ACTIVE_ENTER.get();
+        if (pending != null && pending.args == args) ACTIVE_ENTER.set(pending);
+        else ACTIVE_ENTER.remove();
+        try {
+            BrowserSession session=manager==null?fixed:manager.session();
+            if(session==null)return ToolResult.error(BrowserManager.NOT_READY);
+            ToolResult out;
+            synchronized(session){
+                // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
+                try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->run(session,args));}
+                catch(Exception e){out=errorResult(e);}
+                // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）
+                BrowserAudit.note(manager,confirmGate,auditedUrl(session,args),name(),args,out.ok);
+            }
+            return out;
+        } finally {
+            if (previous != null) ACTIVE_ENTER.set(previous);
+            else ACTIVE_ENTER.remove();
         }
-        return out;
+    }
+
+    /** 异常转结果：阶段二活 DOM 复核失败是明确未执行（noSideEffect），其余照旧 */
+    private static ToolResult errorResult(Exception e) {
+        if (e instanceof BrowserSession.EnterReviewFailure) return ToolResult.errorWithoutSideEffects(e.getMessage());
+        return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());
     }
     /** 审计里记哪个地址：new_tab 是要去的那个，其余是当前页面的 */
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
@@ -238,16 +382,16 @@ public class BrowserActionTool implements Tool {
                     @Override public ToolResult run()throws IOException{
                         try{return onPage(s,args);}
                         catch(IOException e){throw e;}
-                        catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}
+                        catch(Exception e){return errorResult(e);}
                     }
                 });
-            }catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}}
+            }catch(Exception e){return errorResult(e);}}
         });
     }
     /** 在本会话绑定的页签上跑一次调用（带了 targetId 就落在那个页签上）；异常转成错误结果 */
     private ToolResult onBoundTab(BrowserSession s,JsonObject a,BrowserSession.TabCall<ToolResult> call){
         try{return s.withHandle(handle,text(a,"targetId"),call);}
-        catch(Exception e){return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());}
+        catch(Exception e){return errorResult(e);}
     }
     private ToolResult onPage(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");

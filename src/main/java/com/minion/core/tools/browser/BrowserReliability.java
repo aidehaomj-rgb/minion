@@ -333,6 +333,7 @@ final class BrowserReliability {
             session.notePopups(popupWatch, receipt, false);   // 开没开新窗口、有没有 window.open 被拦
             JsonArray dialogs = session.dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
+            session.markFocusStale();
             addReceipt(receipt); uncertain = ""; return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             // 动作已经发出去了（上面那句 evaluate 里的 e.click()）：页面停在它自己弹出的对话框上。不算「结果不确定」，
@@ -418,7 +419,12 @@ final class BrowserReliability {
             if (press != null) {
                 if (!selector.isEmpty() && !bool(run(frame, selector, "focus"), "focused"))
                     throw new BrowserSession.FormFailure("聚焦不到这个元素，按键没有发出去；未执行");
-                if (before == null) run(frame, "", "active");   // 没有目标：先看一眼现在聚焦的是谁（顺带把连接建起来）
+                JsonObject active = before == null ? run(frame, "", "active") : null;   // 没有目标：先看一眼现在聚焦的是谁（顺带把连接建起来）
+                if (BrowserActionTool.enterExemptionFor(args)) {
+                    // 阶段二：免确认放行之后，发键之前再按活 DOM 复核真实落焦元素（防快照后焦点漂移，TOCTOU）
+                    if (active == null) active = run(frame, "", "active");
+                    BrowserActionTool.verifyLiveEnter(active, session.dangerPolicy());
+                }
                 session.dispatchKey(press);
                 done = BrowserSession.keyReceipt(press, run(frame, "", "active"));
             } else if ("clear".equals(action)) {
@@ -502,6 +508,7 @@ final class BrowserReliability {
             receipt.addProperty("observedAt", System.currentTimeMillis());
             JsonArray dialogs = session.dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
+            session.markFocusStale();
             addReceipt(receipt); uncertain = ""; return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             session.noteInterrupted(action, args, "", frame, timeout, opened);

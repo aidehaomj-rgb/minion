@@ -182,6 +182,66 @@ public class AccessibilitySnapshotDeltaTest {
         assertFalse("版本不知道时不猜", AccessibilitySnapshot.sameDocument("", "doc-1|http://oa/list|3"));
     }
 
+    @Test public void multilineAndReadonlyAreParsedIntoRefWithoutChangingRenderedLines() {
+        JsonObject first = node("k", "textbox", "备注", 102, true, true, false);
+        JsonObject second = node("r", "textbox", "只读说明", 103, false, true, true);
+        AccessibilitySnapshot snap = snapshot(treeOf(first, second), "F1", 1, SAME_PAGE, null);
+        AccessibilitySnapshot.Ref editable = snap.resolve("e1");
+        assertTrue("multiline 属性要进 Ref", editable.multiline);
+        assertFalse(editable.readonly);
+        AccessibilitySnapshot.Ref readonly = snap.resolve("e2");
+        assertTrue(readonly.multiline);
+        assertTrue("readonly 属性要进 Ref", readonly.readonly);
+        assertTrue(snap.text(), snap.text().contains("[e1] textbox \"备注\" focused"));
+        assertFalse("文本行格式不因新字段改变", snap.text().contains("multiline") || snap.text().contains("readonly"));
+        assertEquals("e1", snap.focusedNode().ref);
+    }
+
+    @Test public void focusedNodeReturnsNullWhenAmbiguousOrOutside() {
+        AccessibilitySnapshot twoFocused = snapshot(treeOf(
+                node("a", "textbox", "备注", 101, true, true, false),
+                node("b", "textbox", "说明", 102, true, true, false)), "F1", 1, SAME_PAGE, null);
+        assertNull("多个 focused 节点不猜唯一", twoFocused.focusedNode());
+        AccessibilitySnapshot outside = snapshot(treeOf(
+                node("g", "group", "", 0, true, false, false)), "F1", 2, SAME_PAGE, null);
+        assertNull(outside.focusedNode());
+        assertTrue("焦点在引用之外要给 focusOutside", outside.focusOutside());
+    }
+
+    private static JsonObject treeOf(JsonObject... rows) {
+        JsonArray nodes = new JsonArray();
+        for (JsonObject row : rows) nodes.add(row);
+        JsonObject out = new JsonObject();
+        out.add("nodes", nodes);
+        return out;
+    }
+
+    /** 自定义属性的节点：nodeId, role, name, backend, focused, multiline, readonly */
+    private static JsonObject node(String id, String role, String name, int backend, boolean focused,
+                                   boolean multiline, boolean readonly) {
+        JsonObject node = new JsonObject();
+        node.addProperty("nodeId", id);
+        node.addProperty("ignored", false);
+        JsonObject r = new JsonObject(); r.addProperty("value", role); node.add("role", r);
+        JsonObject n = new JsonObject(); n.addProperty("value", name); node.add("name", n);
+        if (backend > 0) node.addProperty("backendDOMNodeId", backend);
+        JsonArray props = new JsonArray();
+        if (focused) props.add(prop("focused"));
+        if (multiline) props.add(prop("multiline"));
+        if (readonly) props.add(prop("readonly"));
+        if (props.size() > 0) node.add("properties", props);
+        return node;
+    }
+
+    private static JsonObject prop(String name) {
+        JsonObject p = new JsonObject();
+        p.addProperty("name", name);
+        JsonObject v = new JsonObject();
+        v.addProperty("value", "true");
+        p.add("value", v);
+        return p;
+    }
+
     private static List<String> refs(AccessibilitySnapshot snapshot) {
         List<String> out = new ArrayList<String>();
         for (AccessibilitySnapshot.Ref ref : snapshot.refs()) out.add(ref.ref);

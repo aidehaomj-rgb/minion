@@ -86,6 +86,20 @@ public final class AccessibilitySnapshot {
     /** 引用是不是沿用了上一份快照的（增量输出成立的前提） */
     boolean refsCarried() { return carried; }
     public String pageVersion() { return pageVersion; }
+    /** 快照对应的页面地址（与页签记录的地址比对，用来识别快照后是否跨页导航） */
+    public String url() { return url; }
+    /** 页面有焦点，但焦点所在的节点不在列出的引用里 */
+    public boolean focusOutside() { return focusOutside; }
+    /** 唯一一个带 focused 的引用；没有焦点、或多个节点同时报 focused（异常情形）返回 null（fail-closed 用唯一焦点） */
+    public Ref focusedNode() {
+        Ref found = null;
+        for (Ref ref : refs) {
+            if (!ref.focused) continue;
+            if (found != null) return null;
+            found = ref;
+        }
+        return found;
+    }
     public String text() { return text; }
     public List<Ref> refs() { return refs; }
     /** 子 frame 个数（不含主框架） */
@@ -258,6 +272,8 @@ public final class AccessibilitySnapshot {
                 ref.backendNodeId = backendNodeId == null ? 0 : backendNodeId;
                 ref.interactive = INTERACTIVE.contains(roleKey);
                 ref.disabled = propertyBool(node, "disabled");
+                ref.multiline = propertyBool(node, "multiline");
+                ref.readonly = propertyBool(node, "readonly");
                 ref.checked = propertyBooleanObject(node, "checked");
                 ref.focused = focused;
                 ref.rect = ref.backendNodeId > 0 ? rects.get(ref.backendNodeId) : null;
@@ -757,6 +773,8 @@ public final class AccessibilitySnapshot {
         public String sessionId;
         public Integer backendNodeId;
         public boolean interactive, disabled, inViewport;
+        /** Chromium AX 节点的 multiline / readonly 属性（只作内部安全判定用，不改文本行渲染格式） */
+        public boolean multiline, readonly;
         public Boolean checked;
         /** 页面的焦点在这个节点上（AX 的 focused 属性） */
         public boolean focused;

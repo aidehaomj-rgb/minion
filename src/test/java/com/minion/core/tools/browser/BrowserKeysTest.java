@@ -112,6 +112,26 @@ public class BrowserKeysTest {
         assertTrue(unknown.getMessage(), unknown.getMessage().contains("不认识的修饰键") && unknown.getMessage().contains("hyper"));
     }
 
+    @Test public void enterKeyIsRecognisedAcrossAllAliasesAndLineBreakSpellings() {
+        for (String enter : new String[]{"Enter", "enter", "ENTER", "Return", "return", "RETURN", "NumpadEnter",
+                "numpadenter", "kp_enter", "\n", "\r", "cr", "lf", "  Enter  "}) {
+            assertTrue("应认作回车：「" + enter + "」", BrowserKeys.isEnterKey(enter));
+        }
+        for (String other : new String[]{"Tab", "Escape", "a", " ", "", null, "Esc"}) {
+            assertFalse("不是回车：" + other, BrowserKeys.isEnterKey(other));
+        }
+        assertTrue("原文含换行也按回车处理", BrowserKeys.isEnterKey("a\nb"));
+    }
+
+    @Test public void submitModifierFlagsCtrlAltMetaAndInvalidButAllowsShiftOrNone() throws Exception {
+        for (String mods : new String[]{"ctrl", "Alt", "meta", "cmd", "control", "ctrl+shift", "alt,shift", "hyper", "ctrl+"}) {
+            assertTrue("应视为提交类修饰键（含非法修饰键 fail-closed）：「" + mods + "」", BrowserKeys.hasSubmitModifier(mods));
+        }
+        for (String mods : new String[]{null, "", "  ", "shift", "Shift", " shift "}) {
+            assertFalse("只允许无修饰或仅 shift：「" + mods + "」", BrowserKeys.hasSubmitModifier(mods));
+        }
+    }
+
     @Test public void keysItCannotSendAreRefusedWithTheListItDoesSupport() {
         IOException modifierAlone = refused("Shift", "");
         assertNotNull("单独按一个修饰键不认", modifierAlone);
