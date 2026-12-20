@@ -31,6 +31,14 @@ public final class ComputerUseSession {
     private String pauseReason = "", resumeToken = "", uncertainAction = "";
     private long takeoverExpiresAt;
     private Grant grant;
+    private volatile DesktopOverlay overlay = DesktopOverlay.NOOP;
+    private volatile java.util.function.Supplier<Win32Gui.WindowInfo> overlayForeground = Win32Gui::foregroundWindow;
+    private volatile java.util.function.LongFunction<Rectangle> overlayBounds = new java.util.function.LongFunction<Rectangle>() {
+        @Override public Rectangle apply(long hwnd) {
+            Win32Gui.WindowInfo w = Win32Gui.topLevelWindow(hwnd);
+            return w == null ? null : new Rectangle(w.x, w.y, w.w, w.h);
+        }
+    };
 
     private static final class Grant {
         final String id, foreground, appPath, scope;
@@ -78,6 +86,55 @@ public final class ComputerUseSession {
     }
 
     public AtomicInteger actionCounter() { return actions; }
+
+    // ---- P2-2 桌面操控边框提示（生命周期与截屏排除） ----
+    public void setOverlay(DesktopOverlay value) { this.overlay = value == null ? DesktopOverlay.NOOP : value; }
+    DesktopOverlay overlay() { return overlay; }
+    void setOverlayForeground(java.util.function.Supplier<Win32Gui.WindowInfo> supplier) {
+        this.overlayForeground = supplier == null ? Win32Gui::foregroundWindow : supplier;
+    }
+    void setOverlayBounds(java.util.function.LongFunction<Rectangle> lookup) {
+        this.overlayBounds = lookup;
+    }
+
+    void showForegroundOverlay() {
+        DesktopOverlay target = overlay;
+        if (target == null || target == DesktopOverlay.NOOP) return;
+        try {
+            Win32Gui.WindowInfo window = overlayForeground == null ? null : overlayForeground.get();
+            if (window == null || window.hwnd == null) return;
+            target.show(com.sun.jna.Pointer.nativeValue(window.hwnd),
+                    new java.awt.Rectangle(window.x, window.y, window.w, window.h), false);
+        } catch (Throwable ignored) { }
+    }
+
+    void showBackgroundOverlay(long hwnd) {
+        DesktopOverlay target = overlay;
+        if (target == null || target == DesktopOverlay.NOOP || hwnd <= 0) return;
+        try {
+            java.awt.Rectangle bounds;
+            try { bounds = overlayBounds == null ? null : overlayBounds.apply(hwnd); }
+            catch (RuntimeException unreadable) { bounds = null; }
+            target.show(hwnd, bounds, true);
+        } catch (Throwable ignored) { }
+    }
+
+    void hideOverlay() {
+        DesktopOverlay target = overlay;
+        if (target == null || target == DesktopOverlay.NOOP) return;
+        try { target.hide(); } catch (Throwable ignored) { }
+    }
+
+    java.io.Closeable suspendOverlayForCapture() {
+        DesktopOverlay target = overlay;
+        if (target == null || target == DesktopOverlay.NOOP) return DesktopOverlay.NOOP_CLOSE;
+        try {
+            java.io.Closeable suspended = target.suspendForCapture();
+            return suspended == null ? DesktopOverlay.NOOP_CLOSE : suspended;
+        } catch (Throwable ignored) {
+            return DesktopOverlay.NOOP_CLOSE;
+        }
+    }
 
     /** 单测注入前台指纹（默认就是 Win32Gui.foregroundFingerprint）；后台静默不依赖它，前台校验用它。 */
     void setForegroundFingerprint(java.util.function.Supplier<String> supplier) {
@@ -228,6 +285,7 @@ public final class ComputerUseSession {
         if (resumeToken.isEmpty()) resumeToken = UUID.randomUUID().toString();
         takeoverExpiresAt = clock.getAsLong() + TAKEOVER_TTL_MS;
         grant = null;
+        hideOverlay();
         return state();
     }
 
@@ -237,6 +295,7 @@ public final class ComputerUseSession {
         pauseReason = "桌面动作已经尝试执行，但结果不确定；禁止自动重放，请人工核对后 ComputerControl resume";
         if (resumeToken.isEmpty()) resumeToken = UUID.randomUUID().toString();
         grant = null;
+        hideOverlay();
     }
 
     synchronized String automationProblem() {
@@ -312,6 +371,7 @@ public final class ComputerUseSession {
         grant = null; invalidate();
         if (!resumeToken.isEmpty()) resumeToken = UUID.randomUUID().toString();
         takeoverExpiresAt = 0;
+        hideOverlay();
     }
 
     /** 只覆盖同一窗口里的普通点击、文本输入和导航键；提交、关窗、剪贴板和危险组合键不在授权内。 */

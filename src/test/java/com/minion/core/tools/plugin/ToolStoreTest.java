@@ -226,4 +226,22 @@ public class ToolStoreTest {
         assertNull(s.dbConfig("sqlserver"));
         assertNull(s.dbConfig(null));
     }
+
+    /** P2-2 桌面操控边框开关：tools.json 的 computerUse 段，出厂默认开；显式 false 原样往返；旧文件缺键仍按出厂值开 */
+    @Test
+    public void borderOverlayIsOnByDefaultAndRoundTrips() throws Exception {
+        Path d = dir();
+        ToolStore s = ToolStore.load(d);
+        assertTrue("边框提示出厂默认开", s.computerUseConfig().borderOverlayEnabled);
+        String json = new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8);
+        assertTrue("生成文件里写入默认值: " + json, json.contains("\"borderOverlayEnabled\": true"));
+        s.computerUseConfig().borderOverlayEnabled = false;
+        s.save();
+        assertFalse("写了 false 原样往返", ToolStore.load(d).computerUseConfig().borderOverlayEnabled);
+        String old = new String(Files.readAllBytes(d.resolve("tools.json")), StandardCharsets.UTF_8)
+                .replaceAll(",\\s*\"borderOverlayEnabled\":\\s*(true|false)", "");
+        assertFalse(old, old.contains("borderOverlayEnabled"));
+        Files.write(d.resolve("tools.json"), old.getBytes(StandardCharsets.UTF_8));
+        assertTrue("旧版 tools.json 缺这个键：按出厂值开", ToolStore.load(d).computerUseConfig().borderOverlayEnabled);
+    }
 }

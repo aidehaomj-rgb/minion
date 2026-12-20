@@ -37,6 +37,15 @@ public final class ScreenTool implements Tool {
     // 把对 Win32Gui 的静态调用收成可替换的口子（单测注入假窗口 / 假激活状态，不碰真实桌面）
     java.util.function.Function<Long, Win32Gui.WindowInfo> byHandle = Win32Gui::topLevelWindow;
     java.util.function.Function<Win32Gui.WindowInfo, Win32Gui.ActivateStatus> activator = Win32Gui::activateWithStatus;
+    /** 截屏口子：默认 Robot.createScreenCapture；单测注入假图验证边框短暂隐藏包裹，不碰真实屏幕。 */
+    interface ScreenCapturer { BufferedImage capture(Rectangle region) throws Exception; }
+    interface WindowCapturer { BufferedImage capture(com.sun.jna.Pointer hwnd); }
+    ScreenCapturer screenCapturer = new ScreenCapturer() {
+        @Override public BufferedImage capture(Rectangle region) throws Exception { return new Robot().createScreenCapture(region); }
+    };
+    WindowCapturer windowCapturer = new WindowCapturer() {
+        @Override public BufferedImage capture(com.sun.jna.Pointer hwnd) { return Win32WindowCapture.capture(hwnd); }
+    };
 
     public ScreenTool(ComputerUseConfig config) { this(config, "tesseract", "chi_sim+eng", null); }
 
@@ -97,7 +106,7 @@ public final class ScreenTool implements Tool {
                 return ToolResult.error("没有上次全屏截图基线：先调用 Screen(action=screenshot) 全屏截图，操作后再用 diff 验证");
             }
             try {
-                return diffAgainst(new Robot().createScreenCapture(ScreenArea.bounds(config.multiMonitorEnabled)));
+                return diffAgainst(captureScreen(ScreenArea.bounds(config.multiMonitorEnabled)));
             } catch (Exception e) {
                 return ToolResult.error("diff 截图失败: " + e.getClass().getSimpleName() + ": " + e.getMessage()
                         + "（无头/无桌面会话或远程场景不可用）");
@@ -136,7 +145,7 @@ public final class ScreenTool implements Tool {
                 JsonElement element = requested.get(i);
                 if (element == null || !element.isJsonObject()) return ToolResult.error("regions 的每一项都必须是 {x,y,w,h} 对象");
                 regions[i] = region(element.getAsJsonObject());
-                shots[i] = shrink(new Robot().createScreenCapture(regions[i]));
+                shots[i] = shrink(captureScreen(regions[i]));
             }
             double[] scales = new double[regions.length];
             int[] widths = new int[regions.length], heights = new int[regions.length];
@@ -209,7 +218,7 @@ public final class ScreenTool implements Tool {
         String raw = text(args, "hwnd");
         if (raw.isEmpty()) {
             Rectangle region = region(args);
-            return new Capture(new Robot().createScreenCapture(region), region, "屏幕区域");
+            return new Capture(captureScreen(region), region, "屏幕区域");
         }
         long handle;
         try { handle = raw.regionMatches(true, 0, "0x", 0, 2) ? Long.parseUnsignedLong(raw.substring(2), 16) : Long.parseLong(raw); }
@@ -229,9 +238,16 @@ public final class ScreenTool implements Tool {
             new Robot().delay(200);
         }
         Rectangle region = new Rectangle(window.x, window.y, window.w, window.h);
-        BufferedImage image = Win32WindowCapture.capture(window.hwnd);
+        BufferedImage image = windowCapturer.capture(window.hwnd);
         return image != null ? new Capture(image, region, "PrintWindow")
-                : new Capture(new Robot().createScreenCapture(region), region, "屏幕区域兜底");
+                : new Capture(captureScreen(region), region, "屏幕区域兜底");
+    }
+
+    /** 所有 Robot.createScreenCapture 入口都从这里走：Win7 / 旧 Win10 上短暂 SW_HIDE 边框，截完立即恢复。 */
+    private BufferedImage captureScreen(Rectangle region) throws Exception {
+        try (AutoCloseable c = session.suspendOverlayForCapture()) {
+            return screenCapturer.capture(region);
+        }
     }
 
     /** 本次的截图区域：缺省为整个“屏幕”（主屏或虚拟屏幕），给了 x/y/w/h 就取交集。 */

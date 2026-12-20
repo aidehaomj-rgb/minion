@@ -303,6 +303,15 @@ public class SubAgentLoop {
         messages.add(Message.user("任务: " + taskDescription));
     }
 
+    /** 子 Agent 回合收尾隐藏桌面操控边框提示（P2-2），异常 / 中断同样执行，幂等。 */
+    private void endComputerUseOverlay() {
+        try {
+            Tool control = registry == null ? null : registry.get("ComputerControl");
+            if (control instanceof com.minion.core.tools.computeruse.ComputerControl)
+                ((com.minion.core.tools.computeruse.ComputerControl) control).endTurn();
+        } catch (Throwable ignored) { }
+    }
+
     public String run() {
         runnerThread=Thread.currentThread();
         executionGuard.readLockWaitMillis(readLockWaitMs);   // 只读工具等主目录读锁的上限（主 Agent 跑长命令时不一直排队）
@@ -814,6 +823,7 @@ public class SubAgentLoop {
             ui.onError("子 agent 异常: " + e.getMessage());
             return fail("子 agent 异常: " + e.getMessage());
         } finally {
+            endComputerUseOverlay();
             runBudget.childTurn(false);
             finished = true;
             if (timeoutWatchdog != null) timeoutWatchdog.interrupt();

@@ -86,6 +86,7 @@ public final class ComputerUseAuditor implements Tool {
         long start = System.currentTimeMillis();
         ToolResult result = null;
         try {
+            if (session != null && !delegate.isReadOnly(args)) showOverlay(args);
             result = delegate.execute(args);
             DiagnosticLog.tool(name(), System.currentTimeMillis() - start, result.ok,
                     "action=" + action + " | args=" + argsSummary(args) + " | 前台=" + Win32Gui.foregroundTitle()
@@ -157,6 +158,18 @@ public final class ComputerUseAuditor implements Tool {
         return out.toString();
     }
 
+    /** P2-2：前台物理操控显示琥珀橙边框，后台静默控件操作显示青蓝边框；只读动作不显示。 */
+    private void showOverlay(JsonObject args) {
+        if (session == null) return;
+        try {
+            if (backgroundWindowAction(args)) {
+                long handle = targetHandle(args);
+                if (handle > 0) session.showBackgroundOverlay(handle);
+            } else {
+                session.showForegroundOverlay();
+            }
+        } catch (Throwable ignored) { }
+    }
 
     /** 审计保留安全的动作和数值参数；任意其他字符串（尤其 text）只记长度，绝不记正文。 */
     private static String argsSummary(JsonObject args) {

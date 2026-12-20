@@ -135,6 +135,8 @@ public class ToolsPaneTest {
         assertTrue(text, text.contains("开启"));
         assertTrue(text, text.contains("tools.json"));
         assertTrue(text, text.contains("确认"));
+        assertTrue("说明里要显示操控边框提示默认开启及颜色约定：" + text,
+                text.contains("操控边框提示") && text.contains("琥珀橙") && text.contains("青蓝"));
         // 越界值按安全值显示，与工具实际用的是同一套口径
         ComputerUseConfig broken = new ComputerUseConfig();
         broken.maxScreenshotEdge = 100000;
@@ -143,6 +145,10 @@ public class ToolsPaneTest {
         assertTrue(safe, safe.contains("1280 px"));
         assertTrue(safe, safe.contains("不限"));
         assertTrue(safe, safe.contains("关闭"));
+        ComputerUseConfig noBorder = new ComputerUseConfig();
+        noBorder.borderOverlayEnabled = false;
+        String borderOff = fx(() -> allText(ComputerUseInfoDialog.content(noBorder)));
+        assertTrue("关闭边框开关时说明里明确显示关闭：" + borderOff, borderOff.contains("关闭（不显示桌面操控边框）"));
     }
 
     /** 没装 Chrome 的机器：探测函数回答「什么都没探到」 */

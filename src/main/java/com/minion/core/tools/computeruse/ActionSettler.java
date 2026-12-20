@@ -40,6 +40,13 @@ final class ActionSettler {
         };
     }
 
+    /** 前台静置采样矩形内缩 4px（宽高 > 16）：避免高频采样到桌面操控边框本身造成反复闪动。 */
+    static Rectangle samplingArea(Rectangle area) {
+        if (area != null && area.width > 16 && area.height > 16)
+            return new Rectangle(area.x + 4, area.y + 4, area.width - 8, area.height - 8);
+        return area;
+    }
+
     boolean settle(long timeoutMs) {
         if (probe == null) return false;
         long deadline = System.nanoTime() + Math.max(1, Math.min(timeoutMs, 10000)) * 1000000L;
@@ -70,6 +77,7 @@ final class ActionSettler {
             if (robot == null) robot = new Robot();
             Win32Gui.WindowInfo foreground = Win32Gui.foregroundWindow();
             Rectangle area = foreground == null ? ScreenArea.bounds(false) : new Rectangle(foreground.x, foreground.y, foreground.w, foreground.h);
+            area = samplingArea(area);
             BufferedImage image = robot.createScreenCapture(area);
             long hash = 1125899906842597L;
             int stepX = Math.max(1, image.getWidth() / 48), stepY = Math.max(1, image.getHeight() / 32);

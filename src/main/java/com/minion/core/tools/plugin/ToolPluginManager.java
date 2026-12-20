@@ -115,5 +115,8 @@ public class ToolPluginManager implements ToolRegistry.PluginGate {
     }
 
     /** 退出钩子：关掉 minion 自启的 Chrome */
-    public void shutdown() { browserManager.shutdown(); }
+    public void shutdown() {
+        browserManager.shutdown();
+        computerUsePlugin.shutdown();
+    }
 }

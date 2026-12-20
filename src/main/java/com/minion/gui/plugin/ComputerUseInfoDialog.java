@@ -50,6 +50,9 @@ final class ComputerUseInfoDialog {
                 row("剪贴板恢复延迟:", c.clipboardRestoreDelayMsSafe() + " ms（粘贴完把原剪贴板内容写回去）"),
                 row("单会话动作上限:", actionCap == 0 ? "不限" : actionCap + " 次（屏幕/鼠标/键盘/窗口工具共用）"),
                 row("多显示器:", c.multiMonitorEnabled ? "开启（截图与鼠标按整个虚拟屏幕范围）" : "关闭（只用主屏）"),
+                row("操控边框提示:", c.borderOverlayEnabled
+                        ? "开启（前台琥珀橙 / 后台青蓝细边 + 顶部居中标签，按 Esc 急停；Headless / 非 Windows 自动降级）"
+                        : "关闭（不显示桌面操控边框）"),
                 row("应用名单:", "approvedApps=" + (c.approvedApps == null ? 0 : c.approvedApps.size())
                         + " 项，deniedApps=" + (c.deniedApps == null ? 0 : c.deniedApps.size()) + " 项；空名单不限制"),
                 safety);

@@ -148,5 +148,9 @@ public class ComputerBatchBackgroundTest {
         assertFalse("假死 / 已关闭的目标窗口判定失败",
                 ActionSettler.background(0x7777L, hwnd -> false).settle(80));
         assertFalse("句柄缺失 fail-closed", ActionSettler.background(0L, hwnd -> true).settle(80));
+        Rectangle area = new Rectangle(100, 50, 800, 600);
+        assertEquals("采样矩形内缩 4px", new Rectangle(104, 54, 792, 592), ActionSettler.samplingArea(area));
+        assertEquals("太小不内缩", new Rectangle(100, 50, 16, 16),
+                ActionSettler.samplingArea(new Rectangle(100, 50, 16, 16)));
     }
 }

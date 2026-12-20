@@ -1,6 +1,7 @@
 package com.minion.core.tools.plugin;
 
 import com.minion.core.tools.Tool;
+import com.minion.core.tools.computeruse.DesktopOverlay;
 import com.minion.core.tools.computeruse.ComputerUseConfig;
 import com.minion.core.tools.computeruse.KeyboardTool;
 import com.minion.core.tools.computeruse.MouseTool;
@@ -16,10 +17,17 @@ import java.util.List;
 public final class ComputerUsePlugin implements ToolPlugin {
     private final ComputerUseConfig config;
     private final Runnable saver;
+    private final java.util.function.Supplier<DesktopOverlay> overlayFactory;
+    private volatile DesktopOverlay sharedOverlay;
 
     public ComputerUsePlugin(ComputerUseConfig config, Runnable saver) {
+        this(config, saver, DesktopOverlay::create);
+    }
+
+    public ComputerUsePlugin(ComputerUseConfig config, Runnable saver, java.util.function.Supplier<DesktopOverlay> overlayFactory) {
         this.config = config;
         this.saver = saver;
+        this.overlayFactory = overlayFactory == null ? DesktopOverlay::create : overlayFactory;
     }
 
     @Override public String id() { return "computerUse"; }
@@ -36,10 +44,43 @@ public final class ComputerUsePlugin implements ToolPlugin {
 
     @Override public void setEnabled(boolean on) {
         config.enabled = on;
+        if (!on) hideSharedOverlay();
         saver.run();
     }
 
-    @Override public void onConfigChanged() { /* 配置仅影响执行参数，无需重建实例 */ }
+    @Override public void onConfigChanged() {
+        if (!config.borderOverlayEnabled) hideSharedOverlay();
+    }
+
+    /** 共享单实例边框（所有会话共用同一份，避免多会话叠框）；borderOverlayEnabled=false 时恒为 NOOP。 */
+    public DesktopOverlay overlay() {
+        DesktopOverlay current = sharedOverlay;
+        if (current != null) return current;
+        synchronized (this) {
+            if (sharedOverlay == null) {
+                DesktopOverlay created = DesktopOverlay.NOOP;
+                if (config.borderOverlayEnabled) {
+                    try {
+                        created = overlayFactory.get();
+                        if (created == null) created = DesktopOverlay.NOOP;
+                    } catch (Throwable unavailable) {
+                        created = DesktopOverlay.NOOP;
+                    }
+                }
+                sharedOverlay = created;
+            }
+            return sharedOverlay;
+        }
+    }
+
+    /** 插件停用 / 应用关闭时幂等隐藏并释放边框。 */
+    public void shutdown() { hideSharedOverlay(); }
+
+    private void hideSharedOverlay() {
+        DesktopOverlay current = sharedOverlay;
+        if (current == null || current == DesktopOverlay.NOOP) return;
+        try { current.hide(); } catch (Throwable ignored) { }
+    }
 
     @Override public List<Tool> createTools(com.minion.core.tools.plugin.ToolContext ctx) {
         // C5：全部 computeruse 工具经审计包装（分类元数据原样委托，门禁行为不变）
@@ -47,6 +88,7 @@ public final class ComputerUsePlugin implements ToolPlugin {
         boolean configured = ctx.config != null;
         com.minion.core.tools.computeruse.ComputerUseSession session =
                 new com.minion.core.tools.computeruse.ComputerUseSession();
+        session.setOverlay(overlay());
         ScreenTool screen = new ScreenTool(config,
                 configured ? ctx.config.ocrPath() : null, configured ? ctx.config.ocrLanguage() : null,
                 ctx.tmpDir == null ? null : java.nio.file.Paths.get(ctx.tmpDir), session);

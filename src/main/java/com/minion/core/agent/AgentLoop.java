@@ -3007,7 +3007,7 @@ public class AgentLoop {
             ui.onError("异常: " + e.getMessage());
         } finally {
             executionGuard.setReadOnlyTurn(false);
-            settleChildrenAfterFailedTurn(taskCompleted,exitCode);
+            settleChildrenAfterFailedTurn(taskCompleted,exitCode); endComputerUseOverlay();
         }
         finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId, reportTaskId,
                 finalReferenceOwner, finalReferenceText, finalReferenceCwd, automatic, lastDecision, approved, hookCompletionDenials, stopProgress.facts());
@@ -3157,6 +3157,14 @@ public class AgentLoop {
     public ToolResult controlChildren(JsonObject args) { return childOrchestrationFacade.controlChildren(args); }
     static String retryNote(ChildTaskCoordinator.Record record) { return ChildOrchestrationFacade.retryNote(record); }
 
+    /** 回合收尾统一隐藏桌面操控边框提示（P2-2）：即使回合异常 / 被中断也执行，幂等。 */
+    private void endComputerUseOverlay() {
+        try {
+            Tool control = registry == null ? null : registry.get("ComputerControl");
+            if (control instanceof com.minion.core.tools.computeruse.ComputerControl)
+                ((com.minion.core.tools.computeruse.ComputerControl) control).endTurn();
+        } catch (Throwable ignored) { }
+    }
     // ==================== W17 拆分：给协作者用的入口 ====================
     /** 下面每个方法的声明被测试按源码核对（名字、可见性、出口数），不能放宽；协作者经这些包内可见的转调进入，行为与直接调用相同 */
     /** W17 拆分：runTurn 的声明保持 private（测试按源码核对），协作者经此转调 */

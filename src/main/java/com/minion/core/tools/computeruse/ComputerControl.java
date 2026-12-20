@@ -38,6 +38,11 @@ public final class ComputerControl implements Tool {
 
     public void emergencyStop() { session.stopExecution(); }
 
+    /** 回合收尾（AgentLoop / SubAgentLoop 的 finally 调用）：幂等隐藏桌面操控边框提示。 */
+    public void endTurn() { session.hideOverlay(); }
+
+    DesktopOverlay overlay() { return session.overlay(); }
+
     public JsonObject hostFacts() {
         JsonObject out = session.state();
         out.addProperty("foreground", Win32Gui.foregroundFingerprint());

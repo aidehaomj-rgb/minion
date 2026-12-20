@@ -568,6 +568,50 @@ public class BrowserEnterRiskTest {
         assertEquals(0, count("Input.dispatchKeyEvent"));
     }
 
+    @Test public void liveProbeConcatenatesAllAriaLabelledbyTextsBeforeDangerCheck() throws Exception {
+        JsonObject active = formActive(
+                "d.getElementById=function(id){if(id==='a')return {innerText:'备注',textContent:'备注'};"
+                        + "if(id==='b')return {innerText:'确认删除',textContent:'确认删除'};return null;};",
+                "({tagName:'TEXTAREA',id:'note',isContentEditable:false,value:'',"
+                        + "getAttribute:function(n){if(n==='aria-labelledby')return 'a b';return '';}})");
+        assertEquals("多个 aria-labelledby ID 的文本要拼接后再判断",
+                "备注 确认删除", active.getAsJsonObject("target").get("name").getAsString());
+        snapshot(textarea("k", "备注", 102, true));
+        JsonObject a = args("action", "press_key", "key", "Enter", "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(a));
+        fake.active = active;
+        ToolResult r = tool.execute(a);
+        assertFalse("第二个 aria-labelledby 指向的危险名字必须被拦截：" + r.output, r.ok);
+        assertTrue(r.output, r.noSideEffect);
+        assertTrue(r.output, r.output.contains("阻止免确认回车"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+    }
+
+    @Test public void contentEditableInheritInNonEditableParentIsRejectedByLiveProbe() throws Exception {
+        JsonObject active = formActive("",
+                "({tagName:'DIV',id:'card',isContentEditable:false,innerText:'操作',"
+                        + "getAttribute:function(n){if(n==='contenteditable')return 'inherit';if(n==='tabindex')return '0';return '';}})");
+        JsonObject target = active.getAsJsonObject("target");
+        assertFalse("contenteditable=inherit 在不可编辑父容器下不能算可编辑",
+                target.get("contentEditable").getAsBoolean());
+        assertFalse("contenteditable=inherit 不可编辑场景不能算多行", target.get("multiline").getAsBoolean());
+        JsonObject editable = formActive("",
+                "({tagName:'DIV',id:'card',isContentEditable:true,innerText:'意见',"
+                        + "getAttribute:function(n){if(n==='contenteditable')return '';if(n==='aria-multiline')return 'true';return '';}})");
+        JsonObject editableTarget = editable.getAsJsonObject("target");
+        assertTrue("真正可编辑（isContentEditable=true）仍认", editableTarget.get("contentEditable").getAsBoolean());
+        assertTrue("真正可编辑的多行元素仍认", editableTarget.get("multiline").getAsBoolean());
+        snapshot(textarea("k", "备注", 102, true));
+        JsonObject a = args("action", "press_key", "key", "Enter", "timeoutMs", 1000);
+        assertFalse(tool.isHighRisk(a));
+        fake.active = active;
+        ToolResult r = tool.execute(a);
+        assertFalse("contenteditable=inherit 不可编辑焦点必须被拒绝：" + r.output, r.ok);
+        assertTrue(r.output, r.noSideEffect);
+        assertTrue(r.output, r.output.contains("阻止免确认回车"));
+        assertEquals(0, count("Input.dispatchKeyEvent"));
+    }
+
     // ==================== 审查返工：P2-3 多页签 dangerPolicy / P3-1 空 URL ====================
 
     @Test public void multiTabDangerPolicyUsesTargetTabSiteDenyClickText() throws Exception {

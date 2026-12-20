@@ -18,6 +18,9 @@ public class ComputerUseConfig {
     /** 可选应用身份清单：规范化 exe 真实路径；空 = 不启用应用级限制。 */
     public java.util.List<String> approvedApps = new java.util.ArrayList<String>();
     public java.util.List<String> deniedApps = new java.util.ArrayList<String>();
+    /** P2-2 桌面操控边框提示开关（tools.json，不进 config.properties）；出厂默认开，可随时关闭。
+     *  仅在 computerUse.enabled=true 且非 Headless Windows 生效；-Dminion.overlay.disabled=true 可整体关闭。 */
+    public boolean borderOverlayEnabled = true;
     /** 共享计数器；transient 不落盘，Gson 反序列化后为 null → actionCounter() 惰性重建 */
     public transient java.util.concurrent.atomic.AtomicInteger actionCount;
 
