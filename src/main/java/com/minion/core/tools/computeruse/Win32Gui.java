@@ -26,6 +26,9 @@ public final class Win32Gui {
         int GetWindowTextW(Pointer hwnd, char[] text, int max);
         boolean IsWindowVisible(Pointer hwnd);
         boolean IsIconic(Pointer hwnd);
+        boolean IsWindow(Pointer hwnd);
+        boolean IsHungAppWindow(Pointer hwnd);
+        boolean BringWindowToTop(Pointer hwnd);
         boolean GetWindowRect(Pointer hwnd, RECT rect);
         int GetWindowThreadProcessId(Pointer hwnd, IntByReference pid);
         Pointer GetForegroundWindow();
@@ -243,9 +246,30 @@ public final class Win32Gui {
         return matches.isEmpty() ? null : matches.get(0);
     }
 
+    /** 激活结果（结构化状态）：调用方据此给出明确失败信息，假死 / 失效窗口绝不能签发 inputTargetId。 */
+    public enum ActivateStatus {
+        OK(true), ALREADY_FOREGROUND(true), HUNG(false), INVALID_WINDOW(false), UNAVAILABLE(false), FOREGROUND_LOCKED(false);
+        private final boolean ok;
+        ActivateStatus(boolean ok) { this.ok = ok; }
+        public boolean ok() { return ok; }
+    }
+
     /** 前台激活：所有成功建立的输入队列绑定都用原线程对成对解绑。 */
     public static boolean activate(WindowInfo w) {
-        return U != null && K != null && activate(w, U, K);
+        return activateWithStatus(w).ok();
+    }
+
+    /** 带结构化状态的前台激活：假死 / 失效 / 环境不支持 / 前台锁定时调用方按状态区分处理。 */
+    public static ActivateStatus activateWithStatus(WindowInfo w) {
+        if (U == null || K == null) return ActivateStatus.UNAVAILABLE;
+        return activateWithStatus(w, U, K);
+    }
+
+    /** 安全包装：问询窗口是否假死；非 Windows / 空句柄 / 调用异常一律按「不假死」返回（不抛出）。 */
+    public static boolean isHung(Pointer hwnd) {
+        if (U == null || hwnd == null) return false;
+        try { return U.IsHungAppWindow(hwnd); }
+        catch (Throwable unavailable) { return false; }
     }
 
     /**
@@ -253,29 +277,43 @@ public final class Win32Gui {
      * 只有最小化了的窗口才 SW_RESTORE（它还原成最小化之前的样子，原本最大化就还是最大化），隐藏着的显示出来；
      * 普通窗口和最大化窗口不动大小。以前这里无条件 SW_RESTORE：对已经最大化的窗口，SW_RESTORE 是「还原」——
      * 窗口缩回没最大化时的大小，界面猛跳，之前截图里的坐标也跟着作废（2026-12-20 对标修复）。
+     *
+     * <p>2026-12-20 第二批：先校验句柄与假死（假死判定必须在「已在前台」早退、AttachThreadInput、ShowWindow 之前，
+     * 否则会对假死线程同步调用 ShowWindow 或对假死前台 AttachThreadInput，把本线程拖死）；AttachThreadInput 全在 try 内、
+     * 跳过同线程自绑定；finally 两条解绑互不阻断；BringWindowToTop 只作非致命辅助提层，不冒充 SetForegroundWindow 成功。</p>
      */
     static boolean activate(WindowInfo w, User32Lib u, Kernel32Lib k) {
+        return activateWithStatus(w, u, k).ok();
+    }
+
+    static ActivateStatus activateWithStatus(WindowInfo w, User32Lib u, Kernel32Lib k) {
+        if (u == null || k == null) return ActivateStatus.UNAVAILABLE;
+        if (w == null || w.hwnd == null || !u.IsWindow(w.hwnd)) return ActivateStatus.INVALID_WINDOW;
+        if (u.IsHungAppWindow(w.hwnd)) return ActivateStatus.HUNG;
         Pointer fg = u.GetForegroundWindow();
-        if (fg != null && fg.equals(w.hwnd)) return true;
+        if (fg != null && fg.equals(w.hwnd) && !u.IsIconic(w.hwnd) && u.IsWindowVisible(w.hwnd))
+            return ActivateStatus.ALREADY_FOREGROUND;
         boolean attachedThis = false, attachedTarget = false;
-        int thisThread = k.GetCurrentThreadId();
-        int fgThread = 0, targetThread = 0;
-        if (fg != null) {
-            IntByReference unused = new IntByReference();
-            fgThread = u.GetWindowThreadProcessId(fg, unused);
-            targetThread = u.GetWindowThreadProcessId(w.hwnd, unused);
-            if (fgThread != 0 && targetThread != 0) {
-                attachedThis = u.AttachThreadInput(thisThread, fgThread, true);
-                attachedTarget = u.AttachThreadInput(targetThread, fgThread, true);
-            }
-        }
+        int thisThread = 0, fgThread = 0, targetThread = 0;
         try {
+            if (fg != null && !u.IsHungAppWindow(fg)) {
+                // 当前前台窗口自身假死：跳过 AttachThreadInput，避免把 minion 线程挂进假死输入队列
+                thisThread = k.GetCurrentThreadId();
+                IntByReference unused = new IntByReference();
+                fgThread = u.GetWindowThreadProcessId(fg, unused);
+                targetThread = u.GetWindowThreadProcessId(w.hwnd, unused);
+                if (fgThread != 0 && targetThread != 0) {
+                    if (thisThread != fgThread) attachedThis = u.AttachThreadInput(thisThread, fgThread, true);
+                    if (targetThread != fgThread) attachedTarget = u.AttachThreadInput(targetThread, fgThread, true);
+                }
+            }
             if (u.IsIconic(w.hwnd)) u.ShowWindow(w.hwnd, SW_RESTORE);
             else if (!u.IsWindowVisible(w.hwnd)) u.ShowWindow(w.hwnd, SW_SHOW);
-            return u.SetForegroundWindow(w.hwnd);
+            u.BringWindowToTop(w.hwnd);   // 非致命辅助提层：失败不阻断 SetForegroundWindow，成功也不替代焦点判定
+            return u.SetForegroundWindow(w.hwnd) ? ActivateStatus.OK : ActivateStatus.FOREGROUND_LOCKED;
         } finally {
-            if (attachedTarget) u.AttachThreadInput(targetThread, fgThread, false);
-            if (attachedThis) u.AttachThreadInput(thisThread, fgThread, false);
+            if (attachedTarget) { try { u.AttachThreadInput(targetThread, fgThread, false); } catch (Throwable ignored) { } }
+            if (attachedThis) { try { u.AttachThreadInput(thisThread, fgThread, false); } catch (Throwable ignored) { } }
         }
     }
 

@@ -62,6 +62,7 @@ public final class WindowTool implements Tool {
     java.util.function.Function<Pointer, String> windowClass = Win32Gui::windowClass;
     java.util.function.Supplier<Double> scale = Win32Gui::screenScale;
     java.util.function.BiPredicate<Win32Gui.WindowInfo, Boolean> topMost = Win32Gui::alwaysOnTop;
+    java.util.function.Function<Win32Gui.WindowInfo, Win32Gui.ActivateStatus> activator = Win32Gui::activateWithStatus;
     ControlText text = new ControlText() {
         @Override public boolean set(Pointer hwnd, String value) { return Win32Gui.setControlText(hwnd, value); }
         @Override public String get(Pointer hwnd) { return Win32Gui.controlText(hwnd); }
@@ -161,13 +162,21 @@ public final class WindowTool implements Tool {
         if (target.error != null) return ToolResult.error(target.error);
         Win32Gui.WindowInfo w = target.window;
         if ("activate".equals(action)) {
-            boolean ok = Win32Gui.activate(w);
-            if (ok) {
+            Win32Gui.ActivateStatus status = activator.apply(w);
+            if (status == null) status = Win32Gui.ActivateStatus.UNAVAILABLE;
+            if (status.ok()) {
                 ComputerUseSession.InputTarget input = session.bindInputTarget();
                 return ToolResult.success("已激活窗口：" + w.title + " inputTargetId=" + input.id
                         + "；Keyboard 输入必须携带此 ID，输入前仍会复核前台窗口");
             }
-            return ToolResult.error("激活失败（前台锁定）：" + w.title + "；可重试或先点击任务栏");
+            if (status == Win32Gui.ActivateStatus.HUNG)
+                return ToolResult.errorWithoutSideEffects("激活失败（目标窗口无响应/假死）：" + w.title
+                        + "；已停止激活，请等待程序恢复或交由人工处理");
+            if (status == Win32Gui.ActivateStatus.INVALID_WINDOW)
+                return ToolResult.errorWithoutSideEffects("激活失败（窗口已关闭或句柄失效）：" + w.title);
+            if (status == Win32Gui.ActivateStatus.UNAVAILABLE)
+                return ToolResult.errorWithoutSideEffects("激活失败（当前环境不支持 Win32 窗口控制）：" + w.title);
+            return ToolResult.error("激活失败（前台锁定或目标窗口权限更高）：" + w.title + "；可重试或先点击任务栏");
         }
         if ("maximize".equals(action)) { Win32Gui.maximize(w); return ToolResult.success("已最大化：" + w.title); }
         if ("restore".equals(action)) { Win32Gui.restore(w); return ToolResult.success("已还原：" + w.title); }

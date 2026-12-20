@@ -34,6 +34,9 @@ public final class ScreenTool implements Tool {
     private final Path tempDir;
     /** 三批 C4：最近一次全屏截图基线（软引用 1 张，缩 ≤640 边）；实例随会话注册，会话结束可回收 */
     private volatile java.lang.ref.SoftReference<BufferedImage> lastFullShot;
+    // 把对 Win32Gui 的静态调用收成可替换的口子（单测注入假窗口 / 假激活状态，不碰真实桌面）
+    java.util.function.Function<Long, Win32Gui.WindowInfo> byHandle = Win32Gui::topLevelWindow;
+    java.util.function.Function<Win32Gui.WindowInfo, Win32Gui.ActivateStatus> activator = Win32Gui::activateWithStatus;
 
     public ScreenTool(ComputerUseConfig config) { this(config, "tesseract", "chi_sim+eng", null); }
 
@@ -74,7 +77,7 @@ public final class ScreenTool implements Tool {
     }
 
     /** 截图、窗口清单、OCR、diff 都只读：计划回合与意图守卫放行，也不去拿主目录的写锁（W12 以前没声明，被当成写操作拦下）。 */
-    @Override public boolean isReadOnly(JsonObject args) { return args == null || !args.has("activate") || !args.get("activate").getAsBoolean(); }
+    @Override public boolean isReadOnly(JsonObject args) { return !ToolArguments.bool(args, "activate", false); }
 
     @Override public ToolResult execute(JsonObject args) {
         String action = text(args, "action");
@@ -211,10 +214,18 @@ public final class ScreenTool implements Tool {
         long handle;
         try { handle = raw.regionMatches(true, 0, "0x", 0, 2) ? Long.parseUnsignedLong(raw.substring(2), 16) : Long.parseLong(raw); }
         catch (RuntimeException invalid) { throw new IllegalArgumentException("hwnd 必须是十进制或 0x 十六进制窗口句柄"); }
-        Win32Gui.WindowInfo window = Win32Gui.topLevelWindow(handle);
+        Win32Gui.WindowInfo window = byHandle.apply(handle);
         if (window == null) throw new IllegalArgumentException("目标 hwnd 不是有效的顶层窗口");
-        if (args.has("activate") && args.get("activate").getAsBoolean()) {
-            if (!Win32Gui.activate(window)) throw new IllegalStateException("目标窗口激活失败，未继续截图");
+        if (ToolArguments.bool(args, "activate", false)) {
+            Win32Gui.ActivateStatus status = activator.apply(window);
+            if (status == null) status = Win32Gui.ActivateStatus.UNAVAILABLE;
+            if (!status.ok()) {
+                if (status == Win32Gui.ActivateStatus.HUNG)
+                    throw new IllegalStateException("目标窗口无响应（假死），未继续截图");
+                if (status == Win32Gui.ActivateStatus.INVALID_WINDOW)
+                    throw new IllegalStateException("目标窗口已关闭或句柄失效，未继续截图");
+                throw new IllegalStateException("目标窗口激活失败，未继续截图");
+            }
             new Robot().delay(200);
         }
         Rectangle region = new Rectangle(window.x, window.y, window.w, window.h);
