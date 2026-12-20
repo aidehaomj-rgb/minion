@@ -243,4 +243,19 @@ public class UiaBridgeParseTest {
         assertEquals("", env.get("MINION_UIA_CLASS"));
         assertEquals("", env.get("MINION_UIA_VALUE"));
     }
+
+    @Test public void daemonEncodeCarriesScrollAndRangeSlotAndRequestUsesScrollEnv() {
+        UiaBridge.Control c = UiaBridge.parse(TREE).controls.get(1);
+        UiaBridge.Request range = UiaBridge.Request.act("range", 7L, c, "50.0");
+        java.util.Map<String, String> env = new java.util.HashMap<String, String>();
+        range.put(env);
+        assertEquals("50.0", env.get("MINION_UIA_SCROLL"));
+        String encoded = new UiaDaemon("powershell", "script").encode(range);
+        String[] parts = encoded.split("\t", -1);
+        assertEquals("常驻桥必须发满 10 个槽位（含 SCROLL/RANGE）", 10, parts.length);
+        String last = new String(java.util.Base64.getDecoder().decode(parts[9]), java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals("50.0", last);
+        UiaBridge.Request scroll = UiaBridge.Request.act("scroll", 7L, c, "down:4");
+        assertEquals("down:4", scroll.scroll);
+    }
 }

@@ -299,4 +299,45 @@ public class UiaBridgeScriptSemanticsTest {
         out = run(body, null);
         assertTrue(out, out.contains("INSIDE=1"));
     }
+
+    @Test public void isPassReadsCurrentIsPasswordSafelyAndNeverLeaksValue() throws Exception {
+        String fn = join(lines("function IsPass($c)", "function IsPass($c)"));
+        String body = fn
+                + "$a = New-Object PSObject -Property @{Current=(New-Object PSObject -Property @{IsPassword=$true})}\n"
+                + "$b = New-Object PSObject -Property @{Current=(New-Object PSObject -Property @{IsPassword=$false})}\n"
+                + "$c = New-Object PSObject\n"
+                + "[Console]::Out.WriteLine('PWD=' + (IsPass $a) + ',' + (IsPass $b) + ',' + (IsPass $c))\n";
+        String out = run(body, null);
+        assertTrue(out, out.contains("PWD=True,False,False"));
+    }
+
+    @Test public void rangeActionValidatesMinMaxStepAndEmitsReadback() throws Exception {
+        String block = join(lines("if($op -eq 'range'){", "range:'"));
+        String prelude = "Add-Type -AssemblyName UIAutomationClient\n"
+                + "Add-Type -TypeDefinition @'\n"
+                + "public sealed class FakeRangeInfo { public bool IsReadOnly; public double Minimum=0, Maximum=100, SmallChange=5, Value=50; }\n"
+                + "public sealed class FakeRangePattern { public FakeRangeInfo Current; public FakeRangePattern(double v){ Current=new FakeRangeInfo(); Current.Value=v; } public void SetValue(double v){ Current.Value=v; } }\n"
+                + "public sealed class FakeRangeElement { public object P; public bool TryGetCurrentPattern(object pat, ref object p){ p=P; return p!=null; } }\n"
+                + "'@\n"
+                + "$TAB = [char]9\n"
+                + "$w = New-Object PSObject; $w | Add-Member -MemberType ScriptMethod -Name WriteLine -Value { param($s) $global:got = $s }\n"
+                + "function Fail([string]$m) { throw ('FAIL:' + $m) }\n"
+                + "$op = 'range'\n"
+                + "$f = New-Object FakeRangeElement; $f.P = New-Object FakeRangePattern(50)\n";
+        String body = prelude + "try {\n$env:MINION_UIA_SCROLL = '50'\n" + block + "}\n"
+                + "} catch { [Console]::Out.WriteLine('ERR ' + $_.Exception.Message) }\n"
+                + "[Console]::Out.WriteLine('GOT ' + $global:got)\n";
+        String out = run(body, null);
+        assertTrue(out, out.contains("GOT R\t" + "range:50|0|100|5"));
+
+        body = prelude + "try {\n$env:MINION_UIA_SCROLL = '7'\n" + block + "}\n"
+                + "} catch { [Console]::Out.WriteLine('ERR ' + $_.Exception.Message) }\n";
+        out = run(body, null);
+        assertTrue(out, out.contains("ERR FAIL:not on step: 5"));
+
+        body = prelude + "try {\n$env:MINION_UIA_SCROLL = '120'\n" + block + "}\n"
+                + "} catch { [Console]::Out.WriteLine('ERR ' + $_.Exception.Message) }\n";
+        out = run(body, null);
+        assertTrue(out, out.contains("ERR FAIL:out of range: 0..100"));
+    }
 }

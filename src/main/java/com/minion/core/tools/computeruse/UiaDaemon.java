@@ -91,9 +91,9 @@ final class UiaDaemon {
         return UiaBridge.Result.failure("UIA 常驻桥超时（" + timeoutMs + " 毫秒），已终止；动作结果未知，不自动重发");
     }
 
-    private String encode(UiaBridge.Request request) {
+    String encode(UiaBridge.Request request) {
         String[] values = {request.op, Long.toString(request.hwnd), Integer.toString(request.depth), Integer.toString(request.maxControls),
-                request.runtimeId, request.typeId, request.automationId, request.className, request.value};
+                request.runtimeId, request.typeId, request.automationId, request.className, request.value, request.scroll};
         StringBuilder out = new StringBuilder();
         for (String value : values) {
             if (out.length() > 0) out.append('\t');

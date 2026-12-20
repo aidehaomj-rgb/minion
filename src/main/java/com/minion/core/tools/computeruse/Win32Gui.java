@@ -58,6 +58,16 @@ public final class Win32Gui {
                 com.sun.jna.ptr.PointerByReference result);
         Pointer SendMessageTimeoutW(Pointer hwnd, int msg, Pointer wParam, WString text, int flags, int timeoutMs,
                 com.sun.jna.ptr.PointerByReference result);
+        Pointer SendMessageTimeoutW(Pointer hwnd, int msg, Pointer wParam, Pointer lParam, int flags, int timeoutMs,
+                com.sun.jna.ptr.PointerByReference result);
+        // M3：后台通道、模态弹窗扫描、光标原位恢复
+        Pointer GetWindow(Pointer hwnd, int cmd);
+        Pointer GetParent(Pointer hwnd);
+        int GetDlgCtrlID(Pointer hwnd);
+        int GetWindowLongW(Pointer hwnd, int index);
+        long GetWindowLongPtrW(Pointer hwnd, int index);
+        boolean GetCursorPos(POINT pt);
+        boolean SetCursorPos(int x, int y);
     }
     interface Kernel32Lib extends StdCallLibrary {
         int GetCurrentThreadId();
@@ -106,12 +116,156 @@ public final class Win32Gui {
     private static final int HORZRES = 8, DESKTOPHORZRES = 118;
     private static final int MF_BYPOSITION = 0x0400, MF_GRAYED = 0x1, MF_DISABLED = 0x2;
     private static final int WM_GETTEXT = 0x000D, WM_SETTEXT = 0x000C, SMTO_ABORTIFHUNG = 0x0002, GA_ROOT = 2;
+    private static final int WM_COMMAND = 0x0111, BM_CLICK = 0x00F5, CB_SELECTSTRING = 0x014D, CB_GETCURSEL = 0x0147;
+    private static final int CBN_SELCHANGE = 1, EM_SETSEL = 0x00B1, EM_REPLACESEL = 0x00C2;
+    private static final int GWL_STYLE = -16, GW_OWNER = 4;
+    private static final int ES_MULTILINE = 0x0004, ES_PASSWORD = 0x0020, ES_READONLY = 0x0800;
     private static final Pointer HWND_TOPMOST = new Pointer(-1), HWND_NOTOPMOST = new Pointer(-2);
     /** 内部浮窗（桌面操控边框提示）：不属于用户的可见窗口，枚举 / 前台 / 按句柄查询一律排除。 */
     private static final java.util.Set<Long> INTERNAL_OVERLAYS =
             java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Long, Boolean>());
 
     public static boolean available() { return U != null; }
+
+    /** 窗口样式（GWL_STYLE）；非 Windows / 无效句柄 / 异常返回 0。 */
+    public static int windowStyle(Pointer hwnd) {
+        if (U == null || hwnd == null) return 0;
+        try {
+            if (Native.POINTER_SIZE == 8) return (int) U.GetWindowLongPtrW(hwnd, GWL_STYLE);
+            return U.GetWindowLongW(hwnd, GWL_STYLE);
+        } catch (Throwable unavailable) {
+            return 0;
+        }
+    }
+    public static boolean isMultilineStyle(int style) { return (style & ES_MULTILINE) != 0; }
+    public static boolean isReadOnlyStyle(int style) { return (style & ES_READONLY) != 0; }
+    public static boolean isPasswordStyle(int style) { return (style & ES_PASSWORD) != 0; }
+    static boolean isButtonClass(String className) {
+        return className != null && className.toLowerCase(java.util.Locale.ROOT).contains("button");
+    }
+    static boolean isComboBoxClass(String className) {
+        if (className == null) return false;
+        String lower = className.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("combobox") || lower.equals("combo") || lower.endsWith(".combo");
+    }
+    /** 多行编辑框用 EM_REPLACESEL 写入时把孤立的 \n 规整成 \r\n（已经 \r\n 的不重复）。 */
+    static String normalizeMultilineText(String text) {
+        if (text == null) return "";
+        return text.replace("\r\n", "\n").replace("\n", "\r\n");
+    }
+
+    /** 后台 BM_CLICK 传统 Win32 按钮（SendMessageTimeout + SMTO_ABORTIFHUNG）；成功返回 null，否则返回错误。 */
+    public static String clickBackgroundButton(Pointer hwnd, int timeoutMs) {
+        if (U == null || hwnd == null || !isWindow(hwnd)) return "目标按钮窗口无效";
+        try {
+            Pointer done = U.SendMessageTimeoutW(hwnd, BM_CLICK, null, (Pointer) null, SMTO_ABORTIFHUNG,
+                    Math.max(100, Math.min(timeoutMs, 10000)), new com.sun.jna.ptr.PointerByReference());
+            return done == null ? "BM_CLICK 未返回（目标可能无响应）" : null;
+        } catch (Throwable unavailable) {
+            return "BM_CLICK 失败：" + unavailable.getMessage();
+        }
+    }
+
+    /** 后台 CB_SELECTSTRING 选择 Win32 下拉框项，回读 CB_GETCURSEL，并向父窗口发 WM_COMMAND(CBN_SELCHANGE)。 */
+    public static String selectComboBox(Pointer comboHwnd, String itemText) {
+        if (U == null || comboHwnd == null || !isWindow(comboHwnd)) return "目标下拉框窗口无效";
+        if (itemText == null || itemText.isEmpty()) return "下拉框选项文字为空";
+        try {
+            com.sun.jna.ptr.PointerByReference chosen = new com.sun.jna.ptr.PointerByReference();
+            Pointer done = U.SendMessageTimeoutW(comboHwnd, CB_SELECTSTRING, new Pointer(-1), new WString(itemText),
+                    SMTO_ABORTIFHUNG, 2000, chosen);
+            if (done == null) return "CB_SELECTSTRING 未返回（目标可能无响应）";
+            int index = chosen.getValue() == null ? -1 : (int) Pointer.nativeValue(chosen.getValue());
+            if (index < 0) return "下拉框没有匹配项：「" + itemText.replace('\n', ' ').replace('\r', ' ') + "」";
+            com.sun.jna.ptr.PointerByReference current = new com.sun.jna.ptr.PointerByReference();
+            if (U.SendMessageTimeoutW(comboHwnd, CB_GETCURSEL, null, (Pointer) null, SMTO_ABORTIFHUNG, 2000, current) == null)
+                return "CB_GETCURSEL 回读失败（目标可能无响应）";
+            int selected = current.getValue() == null ? -1 : (int) Pointer.nativeValue(current.getValue());
+            if (selected < 0) return "下拉框回读未选中任何项（CB_GETCURSEL=" + selected + "）";
+            Pointer parent = U.GetParent(comboHwnd);
+            if (parent == null) return "找不到下拉框父窗口，无法通知 CBN_SELCHANGE";
+            int id = U.GetDlgCtrlID(comboHwnd);
+            long wparam = ((long) (id & 0xFFFF) << 16) | CBN_SELCHANGE;
+            if (U.SendMessageTimeoutW(parent, WM_COMMAND, new Pointer(wparam), comboHwnd, SMTO_ABORTIFHUNG, 2000,
+                    new com.sun.jna.ptr.PointerByReference()) == null)
+                return "WM_COMMAND(CBN_SELCHANGE) 未返回（目标可能无响应）";
+            return null;
+        } catch (Throwable unavailable) {
+            return "Win32 下拉框选择失败：" + unavailable.getMessage();
+        }
+    }
+
+    /** 多行编辑框整段替换：先核验多行 / 非只读，再 EM_SETSEL(0,-1)+EM_REPLACESEL，自动 \n→\r\n。 */
+    public static String replaceMultilineEdit(Pointer editHwnd, String text) {
+        if (U == null || editHwnd == null || !isWindow(editHwnd)) return "目标编辑框窗口无效";
+        int style = windowStyle(editHwnd);
+        if (isReadOnlyStyle(style)) return "编辑框是只读的（ES_READONLY），未写入";
+        if (!isMultilineStyle(style)) return "不是多行编辑框（ES_MULTILINE），不能走 EM_REPLACESEL";
+        try {
+            com.sun.jna.ptr.PointerByReference result = new com.sun.jna.ptr.PointerByReference();
+            if (U.SendMessageTimeoutW(editHwnd, EM_SETSEL, new Pointer(0), new Pointer(-1), SMTO_ABORTIFHUNG, 2000,
+                    result) == null)
+                return "EM_SETSEL 未返回（目标可能无响应）";
+            Pointer done = U.SendMessageTimeoutW(editHwnd, EM_REPLACESEL, new Pointer(0),
+                    new WString(normalizeMultilineText(text)), SMTO_ABORTIFHUNG, 2000,
+                    new com.sun.jna.ptr.PointerByReference());
+            return done == null ? "EM_REPLACESEL 未返回（目标可能无响应）" : null;
+        } catch (Throwable unavailable) {
+            return "EM_REPLACESEL 失败：" + unavailable.getMessage();
+        }
+    }
+
+    /** 扫描同 PID、GW_OWNER == target 的可见顶层子弹窗（最多 5 个、枚举上限 5000、全程 fail-safe）。 */
+    public static List<WindowInfo> ownedVisibleDialogs(final WindowInfo target) {
+        final List<WindowInfo> out = new ArrayList<WindowInfo>();
+        if (U == null || target == null || target.hwnd == null) return out;
+        final int[] scanned = {0};
+        try {
+            U.EnumWindows(new User32Lib.EnumWindowsProc() {
+                @Override public boolean callback(Pointer hwnd, Pointer lParam) {
+                    if (++scanned[0] > 5000) return false;
+                    try {
+                        if (isInternalOverlay(hwnd) || hwnd.equals(target.hwnd)) return true;
+                        Pointer owner = U.GetWindow(hwnd, GW_OWNER);
+                        if (owner == null || !owner.equals(target.hwnd)) return true;
+                        if (!U.IsWindowVisible(hwnd)) return true;
+                        IntByReference pid = new IntByReference();
+                        U.GetWindowThreadProcessId(hwnd, pid);
+                        if (pid.getValue() != target.pid) return true;
+                        RECT r = new RECT();
+                        if (!U.GetWindowRect(hwnd, r) || r.right <= r.left || r.bottom <= r.top) return true;
+                        char[] buf = new char[512];
+                        int n = U.GetWindowTextW(hwnd, buf, buf.length);
+                        out.add(new WindowInfo(hwnd, n > 0 ? new String(buf, 0, n) : "", pid.getValue(), r.left, r.top,
+                                r.right - r.left, r.bottom - r.top));
+                        return out.size() < 5;
+                    } catch (Throwable ignored) {
+                        return true;
+                    }
+                }
+            }, null);
+        } catch (Throwable unavailable) {
+            return new ArrayList<WindowInfo>();
+        }
+        return out;
+    }
+
+    /** 当前鼠标屏幕坐标 {x,y}；非 Windows / 取不到返回 null。 */
+    public static int[] cursorPosition() {
+        if (U == null) return null;
+        try {
+            POINT pt = new POINT();
+            return U.GetCursorPos(pt) ? new int[] {pt.x, pt.y} : null;
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    public static boolean setCursorPosition(int x, int y) {
+        if (U == null) return false;
+        try { return U.SetCursorPos(x, y); }
+        catch (Throwable unavailable) { return false; }
+    }
 
     /** 登记一个内部浮窗句柄（桌面操控边框提示用）。 */
     public static void registerInternalOverlay(Pointer hwnd) {
