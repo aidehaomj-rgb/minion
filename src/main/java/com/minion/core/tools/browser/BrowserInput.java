@@ -32,7 +32,7 @@ public final class BrowserInput {
             boolean enter = vk == 13 && "keyDown".equals(action);
             p.addProperty("type", enter ? "keyDown" : "keyDown".equals(action) ? "rawKeyDown" : "keyUp");
             p.addProperty("windowsVirtualKeyCode", vk); p.addProperty("nativeVirtualKeyCode", vk);
-            p.addProperty("key", keyName(text(event, "code"))); p.addProperty("code", text(event, "code"));
+            p.addProperty("key", keyName(text(event, "code"), shift(p))); p.addProperty("code", w3cCode(text(event, "code")));
             if (enter) { p.addProperty("text", "\r"); p.addProperty("unmodifiedText", "\r"); }
             return Collections.singletonList(new Call("Input.dispatchKeyEvent", p));
         }
@@ -100,8 +100,9 @@ public final class BrowserInput {
         if (code.matches("F([1-9]|1[0-2])")) return 111 + Integer.parseInt(code.substring(1));
         if ("ENTER".equals(code) || "RETURN".equals(code)) return 13; if ("ESCAPE".equals(code) || "ESC".equals(code)) return 27;
         if ("TAB".equals(code)) return 9; if ("BACK_SPACE".equals(code) || "BACKSPACE".equals(code)) return 8;
-        if ("DELETE".equals(code) || "DEL".equals(code)) return 46; if ("LEFT".equals(code)) return 37;
-        if ("UP".equals(code)) return 38; if ("RIGHT".equals(code)) return 39; if ("DOWN".equals(code)) return 40;
+        if ("DELETE".equals(code) || "DEL".equals(code)) return 46;
+        if ("LEFT".equals(code) || "ARROWLEFT".equals(code)) return 37; if ("UP".equals(code) || "ARROWUP".equals(code)) return 38;
+        if ("RIGHT".equals(code) || "ARROWRIGHT".equals(code)) return 39; if ("DOWN".equals(code) || "ARROWDOWN".equals(code)) return 40;
         if ("HOME".equals(code)) return 36; if ("END".equals(code)) return 35;
         if ("PAGE_UP".equals(code) || "PAGEUP".equals(code)) return 33; if ("PAGE_DOWN".equals(code) || "PAGEDOWN".equals(code)) return 34;
         if ("SHIFT".equals(code)) return 16; if ("CONTROL".equals(code) || "CTRL".equals(code)) return 17;
@@ -114,16 +115,45 @@ public final class BrowserInput {
         return raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT).replace(' ', '_').replace('-', '_');
     }
 
-    private static String keyName(String raw) {
+    private static String keyName(String raw, boolean shift) {
         String code = canonical(raw);
-        if ("ESCAPE".equals(code) || "ESC".equals(code)) return "Escape"; if ("BACK_SPACE".equals(code) || "BACKSPACE".equals(code)) return "Backspace";
-        if ("PAGE_UP".equals(code) || "PAGEUP".equals(code)) return "PageUp"; if ("PAGE_DOWN".equals(code) || "PAGEDOWN".equals(code)) return "PageDown";
-        if ("CONTROL".equals(code) || "CTRL".equals(code)) return "Control"; if ("META".equals(code) || "COMMAND".equals(code)) return "Meta";
-        if (code.length() == 1) return code.toLowerCase(Locale.ROOT);
+        String named = NAMED_KEY.get(code);
+        if (named != null) return named;
+        if (code.length() == 1) return shift ? code : code.toLowerCase(Locale.ROOT);
         if (code.length() == 2 && code.charAt(0) == 'D') return code.substring(1);
         if (code.startsWith("DIGIT") || code.startsWith("NUMPAD")) return code.substring(code.length() - 1);
         return code.charAt(0) + code.substring(1).toLowerCase(Locale.ROOT);
     }
+
+    /** W3C 的 key 值里和规范名不一样的那些（方向键是 ArrowUp 不是 Up，空格是一个空格）；其余和 code 同名 */
+    private static final java.util.Map<String, String> NAMED_KEY = new java.util.HashMap<String, String>();
+    private static final java.util.Map<String, String> NAMED_CODE = new java.util.HashMap<String, String>();
+    static {
+        String[][] keys = {
+                {"UP", "ArrowUp", "ArrowUp"}, {"DOWN", "ArrowDown", "ArrowDown"}, {"LEFT", "ArrowLeft", "ArrowLeft"}, {"RIGHT", "ArrowRight", "ArrowRight"},
+                {"ENTER", "Enter", "Enter"}, {"RETURN", "Enter", "Enter"}, {"ESCAPE", "Escape", "Escape"}, {"ESC", "Escape", "Escape"},
+                {"BACK_SPACE", "Backspace", "Backspace"}, {"BACKSPACE", "Backspace", "Backspace"},
+                {"PAGE_UP", "PageUp", "PageUp"}, {"PAGEUP", "PageUp", "PageUp"}, {"PAGE_DOWN", "PageDown", "PageDown"}, {"PAGEDOWN", "PageDown", "PageDown"},
+                {"TAB", "Tab", "Tab"}, {"DELETE", "Delete", "Delete"}, {"DEL", "Delete", "Delete"}, {"HOME", "Home", "Home"}, {"END", "End", "End"},
+                {"SPACE", " ", "Space"}, {"SHIFT", "Shift", "ShiftLeft"}, {"CONTROL", "Control", "ControlLeft"}, {"CTRL", "Control", "ControlLeft"},
+                {"ALT", "Alt", "AltLeft"}, {"META", "Meta", "MetaLeft"}, {"COMMAND", "Meta", "MetaLeft"},
+        };
+        for (String[] key : keys) { NAMED_KEY.put(key[0], key[1]); NAMED_CODE.put(key[0], key[2]); }
+    }
+
+    /** W3C 的 code：ArrowUp / KeyA / Digit5 / Numpad5 / Space；认不出的照旧用大写的规范名 */
+    static String w3cCode(String raw) {
+        String code = canonical(raw);
+        String named = NAMED_CODE.get(code);
+        if (named != null) return named;
+        if (code.length() == 1 && code.charAt(0) >= 'A' && code.charAt(0) <= 'Z') return "Key" + code;
+        if (code.length() == 2 && code.charAt(0) == 'D' && code.charAt(1) >= '0' && code.charAt(1) <= '9') return "Digit" + code.charAt(1);
+        if (code.matches("DIGIT[0-9]")) return "Digit" + code.charAt(5);
+        if (code.matches("NUMPAD[0-9]")) return "Numpad" + code.charAt(6);
+        return code;
+    }
+
+    private static boolean shift(JsonObject event) { return (integer(event, "modifiers", 0) & 8) != 0; }
 
     private static JsonObject mouse(JsonObject event) {
         if (!validNumber(event, "x") || !validNumber(event, "y") || event.get("x").getAsDouble() < 0 || event.get("y").getAsDouble() < 0) return null;

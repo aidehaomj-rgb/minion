@@ -152,7 +152,7 @@ public final class ComputerUseSession {
 
     boolean keepObservation(String tool, String action, ToolResult result) {
         if (result == null || !result.ok) return false;
-        if ("Screen".equals(tool) || "Window".equals(tool) && "ui_tree".equals(action)) return true;
+        if ("Screen".equals(tool) || "Window".equals(tool) && ("ui_tree".equals(action) || "ui_find".equals(action))) return true;
         if (!reusable(latest)) return false;
         if ("Mouse".equals(tool)) return java.util.Arrays.asList("click", "doubleclick", "rightclick", "drag", "scroll").contains(action);
         return "Keyboard".equals(tool) && ("type".equals(action) || "pressKey".equals(action));
@@ -271,7 +271,9 @@ public final class ComputerUseSession {
         if ("Mouse".equals(tool))
             return "click".equals(action) || "doubleclick".equals(action) || "rightclick".equals(action) || "drag".equals(action);
         if (!"Keyboard".equals(tool)) return false;
-        if ("type".equals(action)) return true;
+        // 带换行的文本会按出回车（可能提交表单）：和 pressKey enter 一样，窗口级授权不覆盖，要单独确认。
+        // 这里取原始值：text() 会 trim，结尾的换行就被吃掉了，而 Keyboard 真正输入的是没 trim 的那一段
+        if ("type".equals(action)) return !pressesEnter(raw(args, "text"));
         if (!"pressKey".equals(action)) return false;
         String key = text(args, "key").toLowerCase(java.util.Locale.ROOT).replace(" ", "");
         if ((key.contains("enter") || key.contains("return")) && !current.application()) return false;
@@ -285,6 +287,21 @@ public final class ComputerUseSession {
     synchronized void consumeGrant() {
         Grant current = activeGrant();
         if (current != null && --current.remaining <= 0) grant = null;
+    }
+
+    /** 参数里的字符串原样取出（不 trim、不改），没有或不是字符串 = 空串 */
+    private static String raw(JsonObject args, String key) {
+        try {
+            return args != null && args.has(key) && !args.get(key).isJsonNull() && args.get(key).isJsonPrimitive()
+                    ? args.get(key).getAsString() : "";
+        } catch (RuntimeException notText) { return ""; }
+    }
+
+    /** 要输入的文本里有没有换行：Win32UnicodeWriter 遇到 \r\n / \n / \r 会按出真实的回车 */
+    static boolean pressesEnter(String text) {
+        if (text == null) return false;
+        for (int i = 0; i < text.length(); i++) if (text.charAt(i) == '\n' || text.charAt(i) == '\r') return true;
+        return false;
     }
 
     private Grant activeGrant() {

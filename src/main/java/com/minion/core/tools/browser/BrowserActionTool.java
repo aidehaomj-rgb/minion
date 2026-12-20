@@ -37,12 +37,18 @@ public class BrowserActionTool implements Tool {
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP+FLOW_HELP+VISUAL_HELP; }
+    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP+FLOW_HELP+VISUAL_HELP+SNAPSHOT_HELP; }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
             + "press_key 按键（key=Enter / Tab / Escape / Backspace / Delete / ArrowUp / ArrowDown / F1–F12 / 单个字符，modifiers=shift,ctrl,alt,meta；不带 selector / ref 就发给当前聚焦的元素）；"
-            + "type 对 contenteditable 是整段替换，日期框只认 yyyy-mm-dd（datetime-local 是 yyyy-mm-ddThh:mm），别的写法会被拒绝。这些动作都回读 value / checked / 显示文字，和预期对不上就明确报错，不会报成成功。级联、树选择、多选标签这类复合控件不在这里硬编码：click 展开 → ax_snapshot 取选项 → click 目标。";
+            + "type 对 contenteditable 是整段替换，日期框只认 yyyy-mm-dd（datetime-local 是 yyyy-mm-ddThh:mm），别的写法会被拒绝；"
+            + "mode=append 接在已有内容后面（光标放到末尾，日期框不支持）；submit=true 输完按一次回车（可能提交表单，和 press_key Enter 一样要确认）。"
+            + "这些动作都回读 value / checked / 显示文字，和预期对不上就明确报错，不会报成成功。级联、树选择、多选标签这类复合控件不在这里硬编码：click 展开 → ax_snapshot 取选项 → click 目标。";
+    /** 快照（2026-12-20 对标优化）：说明单独放着 */
+    static final String SNAPSHOT_HELP = "快照：ax_snapshot 的每一行带 focused（页面焦点在它上）、in-viewport，能滚的节点带 scrollable up/down（还能滚多少 CSS 像素），树后面列出文档和没有引用的滚动容器；"
+            + "页面没跳转时带 diff=true 只取相对上一份的增量（+ 新增、~ 变化、- 消失，没变的 @no_change 只报个数），引用和上一份一样、照常可用，省上下文；"
+            + "跳转过或没有上一份时仍返回全量并带 diffUnavailable。按关键词找节点用 ax_find（value=文字）。";
     /** 等待类动作（内网浏览器方案 BR6）：同上，单独放着 */
     static final String WAIT_HELP = "等待：wait_text（value=要等的文字，在页面渲染出来的文字里找；gone=true 等它消失）、wait_url（value=地址里要包含的文字，或 regex=true 时的正则；gone=true 等它不再匹配）、"
             + "wait_gone（selector 从页面上消失：不在文档里了，或者不占位置 / 不可见 / 透明；只是滚出视口不算）、wait / wait_selector 可带 state=visible|enabled|gone（带了就不带 interactive）。"
@@ -86,18 +92,22 @@ public class BrowserActionTool implements Tool {
     static final String VISUAL_HELP = "视觉坐标：先 BrowserScreenshot 取得 observationId/pageVersion；xy_click / xy_doubleclick / xy_rightclick 传 x,y，"
             + "xy_drag 传起点 x,y 和终点 x2,y2，xy_scroll 传 x,y 与 deltaX/deltaY。都带 observationId 和 expectedVersion；坐标是返回图片的像素，工具自动还原 CSS 视口。"
             + "点击可带 receiptSelector/receiptText；没有回执只说明事件已发送，不代表业务完成。页面变化、旧观察、越界坐标均拒绝，危险字样和原生表单提交照常确认。";
-    /** 上传会把本机文件发送给站点；Enter 可能触发表单隐式提交，都先过统一确认门。 */
+    /** 上传会把本机文件发送给站点；Enter 可能触发表单隐式提交，都先过统一确认门。type 带 submit=true 会在输完之后按回车，同样算。 */
     @Override public boolean isHighRisk(JsonObject args) {
         String action = text(args, "action").toLowerCase(Locale.ROOT);
         if ("upload".equals(action)) return true;
+        if ("type".equals(action) && args != null && args.has("submit") && !args.get("submit").isJsonNull() && args.get("submit").getAsBoolean()) return true;
         return "press_key".equals(action) && "enter".equalsIgnoreCase(text(args, "key").trim());
     }
 
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index","maxResults","maxChars","x","y","x2","y2","deltaX","deltaY")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
-        for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
+        for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone","diff","submit")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
+        p.getAsJsonObject("diff").addProperty("description","ax_snapshot 用：true = 只返回相对上一份快照的增量（引用沿用上一份的）；页面跳转过或没有上一份时仍返回全量并带 diffUnavailable");
+        p.getAsJsonObject("mode").addProperty("description","type 用：replace（默认，整段换掉）| append（接在已有内容后面）");
+        p.getAsJsonObject("submit").addProperty("description","type 用：true = 输完按一次回车（可能提交表单，要确认）");
         JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","站点档案（site_save 用）：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段");p.add("site",site);
         JsonObject flow=new JsonObject();flow.addProperty("type","object");flow.addProperty("description","流程（flow_save 用）：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段");p.add("flow",flow);
         JsonObject flowInputs=new JsonObject();flowInputs.addProperty("type","object");flowInputs.addProperty("description","flow_run 的参数：参数名 → 值（都是字符串）");p.add("inputs",flowInputs);
@@ -255,7 +265,7 @@ public class BrowserActionTool implements Tool {
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
         if("snapshot".equals(action))return ok(r.probe(selector,frame,false));
-        if("ax_snapshot".equals(action)){JsonObject snap=s.accessibilitySnapshot();JsonObject site=s.siteSummary();if(site!=null)snap.add("site",site);return ok(snap);}   // 站点摘要跟着快照走（内网浏览器方案 BR15）
+        if("ax_snapshot".equals(action)){JsonObject snap=s.accessibilitySnapshot(a.has("diff")&&!a.get("diff").isJsonNull()&&a.get("diff").getAsBoolean());JsonObject site=s.siteSummary();if(site!=null)snap.add("site",site);return ok(snap);}   // 站点摘要跟着快照走（内网浏览器方案 BR15）；diff=true 只给增量
         if("ax_find".equals(action))return ok(s.accessibilityFind(text(a,"value"),integer(a,"maxResults",20)));
         if("ax_subtree".equals(action))return ok(s.accessibilitySubtree(text(a,"ref")));
         if("page_text".equals(action))return ok(s.visiblePageText(integer(a,"maxChars",50000)));

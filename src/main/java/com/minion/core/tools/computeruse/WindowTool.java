@@ -21,7 +21,7 @@ import java.util.Locale;
 public final class WindowTool implements Tool {
     private static final List<String> CONTROL_ACTIONS = Arrays.asList("click_control", "ui_invoke", "ui_set_value",
             "ui_toggle", "ui_select", "ui_expand", "ui_collapse");
-    private static final String ACTION_LIST = "list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close/ui_tree/click_control/ui_invoke/ui_set_value/ui_toggle/ui_select/ui_expand/ui_collapse";
+    private static final String ACTION_LIST = "list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close/ui_tree/ui_find/click_control/ui_invoke/ui_set_value/ui_toggle/ui_select/ui_expand/ui_collapse";
     private static final int TREE_OUTPUT_LIMIT = 28000;
 
     /** 真正的鼠标点击（坐标已换算成本进程的逻辑像素）。单测换成只记录的实现，不动真实鼠标。 */
@@ -80,6 +80,8 @@ public final class WindowTool implements Tool {
                 + "action=close：温和关闭（等同点关闭按钮，未保存内容应用会弹确认）；"
                 + "action=ui_tree：列出窗口的原生控件树（@c1..@cN：类型/名称/类名/屏幕矩形，深度≤6、最多 300 个，传统菜单栏一并列出），"
                 + "返回 observationId；不给 title 和 hwnd 时取当前前台窗口；prune=false 保留空名布局容器，diff=true 只显示与上一棵同窗口树不同的控件（ref 稳定）；"
+                + "action=ui_find：按关键词在控件树里直接找（value=关键字，名称 / 类名 / 自动化ID / 类型里包含就算），只列命中的控件（maxResults 默认 30），"
+                + "不用读整棵树；ref 和 observationId 与同一时刻的 ui_tree 一致，命中的控件可以直接 click_control / ui_invoke / ui_set_value；"
                 + "action=click_control / ui_invoke / ui_set_value：按 ref 操作 ui_tree 里的控件（都要带同一个 observationId），"
                 + "click_control 点控件中心，ui_invoke 走 InvokePattern，ui_set_value 填入 value；ui_toggle / ui_select / ui_expand / ui_collapse 走对应 UIA Pattern 并回读状态。"
                 + "title 为标题子串（忽略大小写），hwnd 为 list 给出的窗口句柄。操作后可 Screen 截图或再 ui_tree 验证。";
@@ -87,10 +89,10 @@ public final class WindowTool implements Tool {
 
     @Override public JsonObject schema() {
         JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema(description(),
-                new String[]{"action", "title", "hwnd", "x", "y", "w", "h", "on", "ref", "observationId", "value", "depth", "maxControls", "prune", "diff"},
+                new String[]{"action", "title", "hwnd", "x", "y", "w", "h", "on", "ref", "observationId", "value", "depth", "maxControls", "prune", "diff", "maxResults"},
                 new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");
-        for (String k : new String[]{"x", "y", "w", "h", "depth", "maxControls"}) props.getAsJsonObject(k).addProperty("type", "integer");
+        for (String k : new String[]{"x", "y", "w", "h", "depth", "maxControls", "maxResults"}) props.getAsJsonObject(k).addProperty("type", "integer");
         for (String k : new String[]{"on", "prune", "diff"}) { JsonObject flag = new JsonObject(); flag.addProperty("type", "boolean"); props.add(k, flag); }
         return schema;
     }
@@ -102,10 +104,10 @@ public final class WindowTool implements Tool {
         return "close".equals(a) || "move".equals(a) || "resize".equals(a) || "alwaysOnTop".equals(a) || CONTROL_ACTIONS.contains(a);
     }
 
-    /** list 与 ui_tree 只读：计划回合和意图守卫放行（ui_tree 会跑一次 PowerShell 读控件树，但不改变任何东西）。 */
+    /** list 与 ui_tree / ui_find 只读：计划回合和意图守卫放行（它们会跑一次 PowerShell 读控件树，但不改变任何东西）。 */
     @Override public boolean isReadOnly(JsonObject args) {
         String a = str(args, "action");
-        return "list".equals(a) || "ui_tree".equals(a);
+        return "list".equals(a) || "ui_tree".equals(a) || "ui_find".equals(a);
     }
 
     /** 确认卡上说明这次要对哪个控件做什么（ref 只有 ui_tree 之后才有意义）。 */
@@ -132,9 +134,9 @@ public final class WindowTool implements Tool {
             return ToolResult.success(sb.toString());
         }
         if (!Arrays.asList("activate", "maximize", "restore", "minimize", "move", "resize", "alwaysOnTop", "close",
-                "ui_tree", "click_control", "ui_invoke", "ui_set_value", "ui_toggle", "ui_select", "ui_expand", "ui_collapse").contains(action))
+                "ui_tree", "ui_find", "click_control", "ui_invoke", "ui_set_value", "ui_toggle", "ui_select", "ui_expand", "ui_collapse").contains(action))
             return ToolResult.error("action 必须是 " + ACTION_LIST);
-        if ("ui_tree".equals(action)) return uiTree(args);
+        if ("ui_tree".equals(action) || "ui_find".equals(action)) return uiTree(args);
         if (CONTROL_ACTIONS.contains(action)) return controlAction(action, args);
         Resolved target = resolve(str(args, "title"));
         if (target.error != null) return ToolResult.error(target.error);
@@ -274,6 +276,10 @@ public final class WindowTool implements Tool {
 
     private ToolResult uiTree(JsonObject args) {
         String title = str(args, "title"), handle = str(args, "hwnd");
+        boolean find = "ui_find".equals(str(args, "action"));
+        String needle = str(args, "value");
+        int maxResults = ToolArguments.intInRange(args, "maxResults", 30, 1, 300);
+        if (find && needle.isEmpty()) return ToolResult.error("ui_find 需要 value（要找的文字：控件的名称 / 类名 / 自动化ID / 类型里包含就算）");
         Win32Gui.WindowInfo w;
         if (!handle.isEmpty()) {
             Long parsed = parseHandle(handle);
@@ -319,6 +325,7 @@ public final class WindowTool implements Tool {
                 factor, calibration == DpiMapper.Calibration.CONSISTENT);
         Tree previous = tree;
         tree = built;
+        if (find) return findResult(built, needle, result, menuItems, calibration, maxResults);
         Tree shown = args.has("diff") && args.get("diff").getAsBoolean() && previous != null && previous.handle == built.handle
                 ? new Tree(built.observationId, built.title, built.pid, built.hwnd, changed(previous.entries, built.entries),
                         built.uiaCount, built.truncated, built.menuCount, built.factor, built.coordsTrusted) : built;
@@ -365,23 +372,60 @@ public final class WindowTool implements Tool {
         sb.append("Mouse 可直接用这些坐标并带上本 observationId。\n");
         for (Entry e : t.entries) {
             if (sb.length() > TREE_OUTPUT_LIMIT) { sb.append("…（控件太多，已截断；可减小 depth 或 maxControls）\n"); break; }
-            for (int i = 0; i < Math.min(e.depth, 12); i++) sb.append("  ");
-            sb.append(e.ref).append(' ').append(e.type()).append(" 「").append(shorten(e.name(), 60)).append("」");
-            if (e.control == null) sb.append(" 菜单栏");
-            else if (!e.control.className.isEmpty()) sb.append(" 类=").append(shorten(e.control.className, 60));
-            if (e.control != null && !e.control.automationId.isEmpty()) sb.append(" 自动化ID=").append(shorten(e.control.automationId, 40));
-            sb.append(" 矩形=").append(e.rect[0]).append(',').append(e.rect[1]).append(' ').append(e.rect[2]).append('x').append(e.rect[3]);
-            if (e.control != null && e.control.supports("Invoke")) sb.append(" 可调用");
-            if (e.control != null && e.control.supports("Value")) sb.append(" 可填值");
-            if (e.control != null && e.control.supports("Toggle")) sb.append(" 可切换");
-            if (e.control != null && e.control.supports("Select")) sb.append(" 可选择");
-            if (e.control != null && e.control.supports("Expand")) sb.append(" 可展开折叠");
-            if (!e.enabled()) sb.append(" 禁用");
-            if (e.control != null && e.control.offscreen) sb.append(" 离屏");
-            sb.append('\n');
+            entryLine(sb, e);
         }
         return sb.append("操作：click_control 点控件中心，ui_invoke 调用控件，ui_set_value 填入 value；都带上本 observationId 与 ref。")
                 .toString();
+    }
+
+    /** 控件树里的一行：缩进、ref、类型、名称、类名 / 自动化ID、矩形、能做什么、状态 */
+    private static void entryLine(StringBuilder sb, Entry e) {
+        for (int i = 0; i < Math.min(e.depth, 12); i++) sb.append("  ");
+        sb.append(e.ref).append(' ').append(e.type()).append(" 「").append(shorten(e.name(), 60)).append("」");
+        if (e.control == null) sb.append(" 菜单栏");
+        else if (!e.control.className.isEmpty()) sb.append(" 类=").append(shorten(e.control.className, 60));
+        if (e.control != null && !e.control.automationId.isEmpty()) sb.append(" 自动化ID=").append(shorten(e.control.automationId, 40));
+        sb.append(" 矩形=").append(e.rect[0]).append(',').append(e.rect[1]).append(' ').append(e.rect[2]).append('x').append(e.rect[3]);
+        if (e.control != null && e.control.supports("Invoke")) sb.append(" 可调用");
+        if (e.control != null && e.control.supports("Value")) sb.append(" 可填值");
+        if (e.control != null && e.control.supports("Toggle")) sb.append(" 可切换");
+        if (e.control != null && e.control.supports("Select")) sb.append(" 可选择");
+        if (e.control != null && e.control.supports("Expand")) sb.append(" 可展开折叠");
+        if (!e.enabled()) sb.append(" 禁用");
+        if (e.control != null && e.control.offscreen) sb.append(" 离屏");
+        sb.append('\n');
+    }
+
+    /** ui_find：只列命中关键词的控件。ref、observationId 和同一时刻的 ui_tree 完全一样，所以命中的控件可以直接操作 */
+    private ToolResult findResult(Tree t, String needle, UiaBridge.Result result, List<Win32Gui.MenuItem> menuItems,
+                                  DpiMapper.Calibration calibration, int maxResults) {
+        String wanted = needle.toLowerCase(Locale.ROOT);
+        List<Entry> hits = new ArrayList<Entry>();
+        for (Entry e : t.entries) if (matches(e, wanted) && hits.size() < maxResults) hits.add(e);
+        StringBuilder sb = new StringBuilder();
+        sb.append("控件直查：窗口「").append(t.title).append("」 pid=").append(t.pid).append(" hwnd=").append(hex(t.hwnd))
+                .append(" | 关键词「").append(shorten(needle, 60)).append("」命中 ").append(hits.size()).append(" 个")
+                .append(hits.size() >= maxResults ? "（只列前 " + maxResults + " 个，可调大 maxResults）" : "")
+                .append("，窗口里一共 ").append(t.entries.size()).append(" 个控件").append(t.truncated ? "（控件树已截断）" : "").append('\n');
+        if (calibration == DpiMapper.Calibration.CONSISTENT)
+            sb.append("坐标已按 dpiScale=").append(String.format(Locale.ROOT, "%.2f", t.factor)).append(" 换算，是屏幕坐标（本机逻辑像素）。");
+        else if (calibration != DpiMapper.Calibration.UNKNOWN)
+            sb.append("UIA 报告的窗口宽度与本进程看到的对不上，坐标不可信：不要按坐标点击，ui_set_value 不受影响。");
+        sb.append("ref 和同一时刻的 ui_tree 一致：命中的控件直接 click_control / ui_invoke / ui_set_value，带上本 observationId 与 ref。")
+                .append(" | observationId=").append(t.observationId).append(" | inputTargetId=").append(session.inputTarget().id).append('\n');
+        if (hits.isEmpty())
+            return ToolResult.success(sb.append("没有命中：换个关键词（控件显示的文字、类名的一部分），或者用 ui_tree 看整棵树（diff=true 只看和上次不同的）。").toString());
+        for (Entry e : hits) entryLine(sb, e);
+        return ToolResult.success(sb.toString());
+    }
+
+    /** 名称 / 类型 / 类名 / 自动化ID 里包含关键词（不分大小写） */
+    static boolean matches(Entry e, String wantedLower) {
+        String name = e.name() == null ? "" : e.name(), type = e.type() == null ? "" : e.type();
+        if (name.toLowerCase(Locale.ROOT).contains(wantedLower) || type.toLowerCase(Locale.ROOT).contains(wantedLower)) return true;
+        if (e.control == null) return false;
+        return e.control.className.toLowerCase(Locale.ROOT).contains(wantedLower)
+                || e.control.automationId.toLowerCase(Locale.ROOT).contains(wantedLower);
     }
 
     private ToolResult controlAction(String action, JsonObject args) {

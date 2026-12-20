@@ -94,4 +94,40 @@ public class BrowserInputTest {
         assertEquals(15, BrowserInput.modifiers(true, true, true, true));
         assertEquals(10, BrowserInput.modifiers(false, true, false, true));
     }
+
+    /**
+     * 面板里转发的按键按 W3C 的 key / code（2026-12-20 对标修复）：方向键是 ArrowUp 不是 Up，字母 / 数字是 KeyA / Digit5。
+     * 前端的下拉、表格键盘导航、富文本按 event.key === "ArrowDown" 判断，以前选不了。
+     */
+    @Test public void arrowAndLetterKeysFollowTheW3cNames() {
+        assertEquals("ArrowUp", pressed("UP", 0, "key"));
+        assertEquals("ArrowUp", pressed("UP", 0, "code"));
+        assertEquals("ArrowDown", pressed("Down", 0, "key"));
+        assertEquals("ArrowLeft", pressed("LEFT", 0, "key"));
+        assertEquals("ArrowRight", pressed("RIGHT", 0, "code"));
+        assertEquals(38, BrowserInput.virtualKey("ArrowUp"));
+        assertEquals("Ctrl+A：字母的 code 是 KeyA，key 是小写", "KeyA", pressed("A", 2, "code"));
+        assertEquals("a", pressed("A", 2, "key"));
+        assertEquals("Shift+a 是大写", "A", pressed("A", 8, "key"));
+        assertEquals("Digit5", pressed("DIGIT5", 0, "code"));
+        assertEquals("5", pressed("DIGIT5", 0, "key"));
+        assertEquals("Digit5", pressed("D5", 0, "code"));
+        assertEquals("Numpad5", pressed("NUMPAD5", 0, "code"));
+        assertEquals(" ", pressed("SPACE", 0, "key"));
+        assertEquals("Space", pressed("SPACE", 0, "code"));
+        assertEquals("ShiftLeft", pressed("SHIFT", 8, "code"));
+        assertEquals("Escape", pressed("Esc", 0, "key"));
+        JsonObject release = new JsonObject();
+        release.addProperty("action", "keyUp");
+        release.addProperty("code", "ENTER");
+        assertEquals("Enter", BrowserInput.calls(release).get(0).params.get("key").getAsString());
+    }
+
+    private static String pressed(String code, int modifiers, String field) {
+        JsonObject event = new JsonObject();
+        event.addProperty("action", "keyDown");
+        event.addProperty("code", code);
+        event.addProperty("modifiers", modifiers);
+        return BrowserInput.calls(event).get(0).params.get(field).getAsString();
+    }
 }

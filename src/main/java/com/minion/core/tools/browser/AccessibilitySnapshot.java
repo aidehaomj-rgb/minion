@@ -50,15 +50,23 @@ public final class AccessibilitySnapshot {
     private final String url;
     private final List<Ref> refs;
     private final Map<String, Ref> byRef;
-    private final String text;
+    private String text;
     private final boolean truncated;
     /** 子 frame 个数（不含主框架） */
     private final int frameCount;
     /** 有 frame 拿不到布局边界：这些引用不标 in-viewport，不是截断 */
     private final boolean noLayout;
+    /** 页面有焦点，但焦点所在的节点不在列出的引用里 */
+    private boolean focusOutside;
+    /** 主文档自己还能滚多少；文档不能滚 = null */
+    private Scroll documentScroll;
+    /** 能滚、但自己没有引用的容器（最多 12 个） */
+    private final List<Scrollable> scrollables = new ArrayList<Scrollable>();
+    /** 引用是不是沿用上一份快照的（增量输出靠它） */
+    private final boolean carried;
 
     private AccessibilitySnapshot(long version, String pageVersion, String title, String url,
-                                  List<Ref> refs, String text, boolean truncated, int frames, boolean noLayout) {
+                                  List<Ref> refs, String text, boolean truncated, int frames, boolean noLayout, boolean carried) {
         this.version = version;
         this.pageVersion = clean(pageVersion);
         this.title = clean(title);
@@ -71,9 +79,12 @@ public final class AccessibilitySnapshot {
         this.truncated = truncated;
         this.frameCount = frames;
         this.noLayout = noLayout;
+        this.carried = carried;
     }
 
     public long version() { return version; }
+    /** 引用是不是沿用了上一份快照的（增量输出成立的前提） */
+    boolean refsCarried() { return carried; }
     public String pageVersion() { return pageVersion; }
     public String text() { return text; }
     public List<Ref> refs() { return refs; }
@@ -103,6 +114,12 @@ public final class AccessibilitySnapshot {
         out.addProperty("frames", frameCount);
         out.addProperty("truncated", truncated);
         if (noLayout) out.addProperty("inViewportUnavailable", true);
+        if (carried) out.addProperty("refsCarried", true);
+        String focused = focusedRef();
+        if (!focused.isEmpty()) out.addProperty("focusedRef", focused);
+        else if (focusOutside) out.addProperty("focus", "焦点所在的节点不在列出的引用里");
+        JsonArray scroll = scrollJson();
+        if (scroll.size() > 0) out.add("scrollable", scroll);
         out.addProperty("scope", "semantic_ax_nodes_visible_to_chrome; refs_expire_on_new_snapshot_or_navigation");
         out.addProperty("refUsage", frameCount > 0 ? "子 frame 的引用带 frame 前缀（如 @f1:e12），click/type/select/hover/upload 均按 ref 所在 frame 解析" : "");
         out.addProperty("tree", text);
@@ -163,9 +180,27 @@ public final class AccessibilitySnapshot {
     /** 跨 iframe 的整体快照：引用全页连续编号（e1、e2…，子 frame 里带 f 前缀），总数仍受 MAX_REFS 约束。 */
     public static AccessibilitySnapshot from(List<Frame> frames, int viewportWidth, int viewportHeight,
                                              long version, String pageVersion, String title, String url) {
+        return from(frames, viewportWidth, viewportHeight, version, pageVersion, title, url, null);
+    }
+
+    /** 引用编号的上限：resolve 只认 e1–e9999 */
+    private static final int MAX_LABEL = 9999;
+
+    /**
+     * previous 不为 null、frame 清单又和它一样时，引用沿用上一份的：同一个节点还是同一个引用，新出现的节点接着上一份的最大号往后编。
+     * 增量输出靠这个——没变的节点不列出来，模型拿上一份里的引用来点，必须还是点在同一个节点上
+     * （按顺序编号的话，前面多一个节点，后面的引用全部挪一位，旧引用就指到别的节点上去了）。
+     */
+    public static AccessibilitySnapshot from(List<Frame> frames, int viewportWidth, int viewportHeight,
+                                             long version, String pageVersion, String title, String url,
+                                             AccessibilitySnapshot previous) {
+        boolean carried = previous != null && previous.sameFrames(frames) && previous.maxNumber() < MAX_LABEL - MAX_REFS;
+        Map<String, String> known = carried ? previous.labelsByKey() : Collections.<String, String>emptyMap();
+        Set<String> used = new HashSet<String>();
+        Map<String, Integer> seen = new HashMap<String, Integer>();
         List<Ref> refs = new ArrayList<Ref>();
-        boolean truncated = false, noLayout = false;
-        int next = 1, index = 0;
+        boolean truncated = false, noLayout = false, focusSeen = false;
+        int next = carried ? previous.maxNumber() + 1 : 1, index = 0;
         for (; index < frames.size(); index++) {
             if (refs.size() >= MAX_REFS) { truncated = true; break; }
             Frame frame = frames.get(index);
@@ -192,6 +227,8 @@ public final class AccessibilitySnapshot {
             Map<String, String> refsByNode = new HashMap<String, String>();
             for (JsonObject node : byNodeId.values()) {
                 if (bool(node, "ignored", false)) continue;
+                boolean focused = propertyBool(node, "focused");
+                if (focused) focusSeen = true;
                 String role = valueObject(node, "role");
                 String roleKey = role == null ? "" : role.toLowerCase(Locale.ROOT);
                 if (!SEMANTIC.contains(roleKey)) continue;
@@ -207,7 +244,10 @@ public final class AccessibilitySnapshot {
                 }
 
                 Ref ref = new Ref();
-                ref.ref = (label.isEmpty() ? "" : label + ":") + "e" + next++;
+                String carriedRef = known.get(key(frame.frameId, role, name, value, backendNodeId, seen));
+                if (carriedRef != null && !used.contains(carriedRef)) ref.ref = carriedRef;
+                else ref.ref = (label.isEmpty() ? "" : label + ":") + "e" + next++;
+                used.add(ref.ref);
                 ref.frameRef = label;
                 ref.frameId = frame.frameId;
                 ref.frameUrl = frame.url;
@@ -219,6 +259,7 @@ public final class AccessibilitySnapshot {
                 ref.interactive = INTERACTIVE.contains(roleKey);
                 ref.disabled = propertyBool(node, "disabled");
                 ref.checked = propertyBooleanObject(node, "checked");
+                ref.focused = focused;
                 ref.rect = ref.backendNodeId > 0 ? rects.get(ref.backendNodeId) : null;
                 // 子 frame 的边界是相对它自己的视口，没有 frame 偏移就不能断言在主视口内
                 ref.inViewport = label.isEmpty() && ref.rect != null && ref.rect.inViewport(viewportWidth, viewportHeight);
@@ -235,12 +276,244 @@ public final class AccessibilitySnapshot {
             }
         }
 
-        String text = render(version, pageVersion, title, url, refs);
+        AccessibilitySnapshot snapshot = new AccessibilitySnapshot(version, pageVersion, title, url, refs, "", truncated,
+                frames.size() - 1, noLayout, carried);
+        snapshot.focusOutside = focusSeen && snapshot.focusedRef().isEmpty();
+        snapshot.text = render(version, pageVersion, title, url, refs) + snapshot.scrollText();
         List<Frame> copy = new ArrayList<Frame>(frames.size());
         for (Frame frame : frames) copy.add(new Frame(frame.frameId, frame.sessionId, frame.parentId, frame.url, null, null, frame.noLayout, frame.sessionRoot));
-        AccessibilitySnapshot snapshot = new AccessibilitySnapshot(version, pageVersion, title, url, refs, text, truncated, frames.size() - 1, noLayout);
         snapshot.frames.addAll(copy);
         return snapshot;
+    }
+
+    /** frame 清单（个数和顺序）是不是和另一份一样：引用的前缀 f1、f2… 靠它对得上 */
+    private boolean sameFrames(List<Frame> other) {
+        if (frames.size() != other.size()) return false;
+        for (int i = 0; i < frames.size(); i++) if (!frames.get(i).frameId.equals(other.get(i).frameId)) return false;
+        return true;
+    }
+
+    /** 节点的稳定身份：有 backendDOMNodeId 的用它（文档不跳转就不变）；没有的（标题、表格行这类非交互节点）用角色 + 名称 + 值，同键的第几个 */
+    static String key(String frameId, String role, String name, String value, Integer backendNodeId, Map<String, Integer> seen) {
+        boolean identified = backendNodeId != null && backendNodeId > 0;
+        String base = (frameId == null ? "" : frameId) + '\u0000' + (identified ? "n" + backendNodeId
+                : "s" + role + '\u0000' + name + '\u0000' + value);
+        if (identified) return base;
+        Integer count = seen.get(base);
+        int ordinal = count == null ? 0 : count;
+        seen.put(base, ordinal + 1);
+        return base + '#' + ordinal;
+    }
+
+    private Map<String, String> labelsByKey() {
+        Map<String, String> out = new HashMap<String, String>();
+        for (Map.Entry<String, Ref> entry : byKey().entrySet()) out.put(entry.getKey(), entry.getValue().ref);
+        return out;
+    }
+
+    private Map<String, Ref> byKey() {
+        Map<String, Ref> out = new LinkedHashMap<String, Ref>();
+        Map<String, Integer> seen = new HashMap<String, Integer>();
+        for (Ref ref : refs) out.put(key(ref.frameId, ref.role, ref.name, ref.value, ref.backendNodeId, seen), ref);
+        return out;
+    }
+
+    private int maxNumber() {
+        int max = 0;
+        for (Ref ref : refs) {
+            int at = ref.ref.lastIndexOf('e');
+            try { max = Math.max(max, Integer.parseInt(ref.ref.substring(at + 1))); }
+            catch (RuntimeException notANumber) { /* 前缀部分不会到最后一个 e 之后，这里只是保险 */ }
+        }
+        return max;
+    }
+
+    private String focusedRef() {
+        for (Ref ref : refs) if (ref.focused) return ref.ref;
+        return "";
+    }
+
+    /** 两份 pageVersion 是不是同一个文档的（不比修订号）：跳转、重新加载之后文档的 id 就换了 */
+    static boolean sameDocument(String before, String after) {
+        return !before.isEmpty() && !after.isEmpty() && documentOf(before).equals(documentOf(after));
+    }
+
+    private static String documentOf(String pageVersion) {
+        int revision = pageVersion.lastIndexOf('|');
+        return revision > 0 ? pageVersion.substring(0, revision) : pageVersion;
+    }
+
+    /**
+     * 增量输出：相对 previous 只列新增（+）、变化（~）、消失（-）的节点，没变的只报个数。引用已经沿用上一份的
+     * （见 {@link #from(List, int, int, long, String, String, String, AccessibilitySnapshot)}），所以没变的节点照上一份里的引用用。
+     * 变化只看角色、名称、值、禁用、勾选、在不在视口里、焦点：位置挪了不算（滚动一下整页都变就没有意义了）。
+     */
+    JsonObject diffJson(AccessibilitySnapshot previous) {
+        Map<String, Ref> before = previous.byKey();
+        Map<String, Ref> gone = new LinkedHashMap<String, Ref>(before);
+        int added = 0, changed = 0, unchanged = 0;
+        StringBuilder body = new StringBuilder();
+        String currentFrame = "";
+        Map<String, Integer> seen = new HashMap<String, Integer>();
+        for (Ref ref : refs) {
+            Ref old = gone.remove(key(ref.frameId, ref.role, ref.name, ref.value, ref.backendNodeId, seen));
+            if (old == null || !difference(old, ref).isEmpty()) {
+                currentFrame = frameHeader(body, ref.frameRef, ref.frameUrl, currentFrame);
+                if (old == null) { added++; body.append("\n+ ").append(describe(ref)); }
+                else { changed++; body.append("\n~ ").append(describe(ref)).append("\n    变化：").append(difference(old, ref)); }
+            } else unchanged++;
+        }
+        int removed = 0;
+        for (Ref old : gone.values()) {
+            removed++;
+            currentFrame = frameHeader(body, old.frameRef, old.frameUrl, currentFrame);
+            body.append("\n- ").append(describe(old));
+        }
+        StringBuilder out = new StringBuilder();
+        out.append("[page ax-").append(version).append(" 相对 ax-").append(previous.version).append(" 的增量] ");
+        if (title != null && !title.trim().isEmpty()) out.append(title.trim()).append(' ');
+        if (url != null && !url.trim().isEmpty()) out.append('(').append(url.trim()).append(')');
+        out.append("\n新增 ").append(added).append("、变化 ").append(changed).append("、消失 ").append(removed).append("、未变 ").append(unchanged)
+                .append("（未变的 @no_change，没有列出来：它们的引用和上一份一样，照常可用；带 - 的是已经不在页面上的节点，不能再按它的引用操作；")
+                .append("要看全部就不带 diff）");
+        if (added + changed + removed == 0) out.append("\n(@no_change 和上一份相比没有变化)");
+        out.append(body).append("\npageVersion=").append(clean(pageVersion));
+        JsonObject summary = new JsonObject();
+        summary.addProperty("base", "ax-" + previous.version);
+        summary.addProperty("added", added); summary.addProperty("changed", changed);
+        summary.addProperty("removed", removed); summary.addProperty("unchanged", unchanged);
+        JsonObject json = toJson();
+        json.addProperty("diff", true);
+        json.add("diffSummary", summary);
+        json.addProperty("tree", out.toString());
+        return json;
+    }
+
+    /** 换到另一个 frame 时先报一句（主框架没有前缀，不报）；返回现在的 frame 标签 */
+    private static String frameHeader(StringBuilder out, String label, String url, String currentFrame) {
+        if (label.equals(currentFrame)) return currentFrame;
+        if (!label.isEmpty()) out.append("\n[frame ").append(label).append(' ').append(url.isEmpty() ? "(unknown url)" : url).append(']');
+        return label;
+    }
+
+    /** 两个引用之间的差别（角色、名称、值、禁用、勾选、在不在视口里、焦点）；没有差别 = 空串 */
+    static String difference(Ref before, Ref after) {
+        StringBuilder out = new StringBuilder();
+        changed(out, "role", before.role, after.role);
+        changed(out, "name", before.name, after.name);
+        changed(out, "value", before.value, after.value);
+        if (before.disabled != after.disabled) changed(out, "disabled", String.valueOf(before.disabled), String.valueOf(after.disabled));
+        if (!java.util.Objects.equals(before.checked, after.checked))
+            note(out, "checked " + before.checked + " → " + after.checked);
+        if (before.inViewport != after.inViewport) note(out, after.inViewport ? "进入视口 in-viewport" : "离开视口");
+        if (before.focused != after.focused) note(out, after.focused ? "得到焦点 focused" : "失去焦点");
+        return out.toString();
+    }
+
+    private static void changed(StringBuilder out, String field, String before, String after) {
+        if (!before.equals(after)) note(out, field + " \"" + before + "\" → \"" + after + "\"");
+    }
+
+    private static void note(StringBuilder out, String what) {
+        if (out.length() > 0) out.append("；");
+        out.append(what);
+    }
+
+    // ===================== 焦点与可滚动余量（2026-12-20 对标优化） =====================
+
+    /** 一个地方还能滚多少 CSS 像素 */
+    public static final class Scroll {
+        public final int up, down, left, right;
+        public final boolean horizontal;
+        Scroll(int up, int down, int left, int right) {
+            this.up = up; this.down = down; this.left = left; this.right = right;
+            this.horizontal = left + right > 0;
+        }
+        public boolean vertical() { return up + down > 0; }
+    }
+
+    /** 能滚、但自己没有引用的容器 */
+    public static final class Scrollable {
+        public final String tag, id, className, label;
+        public final Scroll scroll;
+        Scrollable(String tag, String id, String className, String label, Scroll scroll) {
+            this.tag = tag; this.id = id; this.className = className; this.label = label; this.scroll = scroll;
+        }
+    }
+
+    /**
+     * 把页面里能滚的地方标到快照上（BrowserSession 探测主文档之后交进来；子 frame 里的不标）。容器的 backendNodeId
+     * 对得上某个引用就标在那个引用上，对不上（布局 div 这类没有语义的容器）单独列在树的后面。取不到就不标，不影响快照。
+     * scrollProbe 的格式：{doc:{up,down,left,right}, items:[{backendNodeId,tag,id,className,label,x,y,width,height,up,down,left,right}]}
+     */
+    void noteScroll(JsonObject info) {
+        if (info == null) return;
+        documentScroll = info.has("doc") && info.get("doc").isJsonObject() ? scrollOf(info.getAsJsonObject("doc")) : null;
+        scrollables.clear();
+        for (Ref ref : refs) ref.scroll = null;
+        if (info.has("items") && info.get("items").isJsonArray())
+            for (JsonElement raw : info.getAsJsonArray("items")) {
+                if (!raw.isJsonObject()) continue;
+                JsonObject item = raw.getAsJsonObject();
+                Scroll scroll = scrollOf(item);
+                if (scroll == null) continue;
+                Integer backendNodeId = integer(item, "backendNodeId");
+                boolean attached = false;
+                if (backendNodeId != null && backendNodeId > 0)
+                    for (Ref ref : refs) if (ref.backendNodeId == backendNodeId.intValue() && ref.frameRef.isEmpty()) { ref.scroll = scroll; attached = true; }
+                if (!attached && scrollables.size() < 12) scrollables.add(new Scrollable(string(item, "tag"), string(item, "id"),
+                        string(item, "className"), clip(string(item, "label"), 30), scroll));
+            }
+        text = render(version, pageVersion, title, url, refs) + scrollText();
+    }
+
+    private static Scroll scrollOf(JsonObject o) {
+        Scroll scroll = new Scroll(Math.max(0, count(o, "up")), Math.max(0, count(o, "down")),
+                Math.max(0, count(o, "left")), Math.max(0, count(o, "right")));
+        return scroll.vertical() || scroll.horizontal ? scroll : null;
+    }
+
+    private static int count(JsonObject o, String name) {
+        try {
+            return o != null && o.has(name) && !o.get(name).isJsonNull() ? (int) Math.round(o.get(name).getAsDouble()) : 0;
+        } catch (RuntimeException invalid) { return 0; }
+    }
+
+    private String scrollText() {
+        StringBuilder out = new StringBuilder();
+        if (documentScroll != null) out.append("\n[scrollable] 文档").append(span(documentScroll));
+        for (Scrollable one : scrollables)
+            out.append("\n[scrollable] ").append(one.tag).append(one.id.isEmpty() ? "" : "#" + one.id)
+                    .append(one.className.isEmpty() ? "" : "." + one.className.replace(' ', '.'))
+                    .append(one.label.isEmpty() ? "" : "「" + one.label + "」").append(span(one.scroll))
+                    .append("（容器自己没有引用，滚它用 xy_scroll 或先 scroll_into_view 里面的节点）");
+        return out.toString();
+    }
+
+    private static String span(Scroll scroll) {
+        StringBuilder out = new StringBuilder();
+        if (scroll.vertical()) out.append(" up=").append(scroll.up).append(" down=").append(scroll.down);
+        if (scroll.horizontal) out.append(" left=").append(scroll.left).append(" right=").append(scroll.right);
+        return out.toString();
+    }
+
+    private JsonArray scrollJson() {
+        JsonArray out = new JsonArray();
+        if (documentScroll != null) { JsonObject one = scrollJson(documentScroll); one.addProperty("scope", "document"); out.add(one); }
+        for (Scrollable container : scrollables) {
+            JsonObject one = scrollJson(container.scroll);
+            one.addProperty("tag", container.tag); one.addProperty("id", container.id); one.addProperty("className", container.className);
+            one.addProperty("label", container.label); out.add(one);
+        }
+        for (Ref ref : refs) if (ref.scroll != null) { JsonObject one = scrollJson(ref.scroll); one.addProperty("ref", ref.ref); out.add(one); }
+        return out;
+    }
+
+    private static JsonObject scrollJson(Scroll scroll) {
+        JsonObject one = new JsonObject();
+        one.addProperty("up", scroll.up); one.addProperty("down", scroll.down);
+        one.addProperty("left", scroll.left); one.addProperty("right", scroll.right); one.addProperty("unit", "css_px");
+        return one;
     }
 
     /** 快照时的 frame 清单（主框架在第一个）：动作时按它找 frame 的会话与父子关系，不存 AX 树 */
@@ -277,26 +550,32 @@ public final class AccessibilitySnapshot {
                                  List<Ref> refs) {
         StringBuilder out = new StringBuilder();
         out.append("[page ax-").append(version).append("] ");
-        if (title != null && !title.trim().isEmpty()) out.append(title.trim()).append(" ");
+        if (title != null && !title.trim().isEmpty()) out.append(title.trim()).append(' ');
         if (url != null && !url.trim().isEmpty()) out.append('(').append(url.trim()).append(')');
         String currentFrame = "";
         for (Ref ref : refs) {
-            if (!ref.frameRef.equals(currentFrame)) {
-                // 子 frame 另起一段：引用里的 f 前缀对应这一行，模型不必自己猜节点属于哪个 frame
-                currentFrame = ref.frameRef;
-                out.append("\n[frame ").append(currentFrame).append(' ').append(ref.frameUrl.isEmpty() ? "(unknown url)" : ref.frameUrl).append(']');
-            }
+            currentFrame = frameHeader(out, ref.frameRef, ref.frameUrl, currentFrame);
             out.append('\n');
             for (int i = 0; i < ref.depth; i++) out.append("  ");
-            out.append('[').append(ref.ref).append("] ").append(ref.role);
-            if (!ref.name.isEmpty()) out.append(" \"").append(ref.name).append('"');
-            if (!ref.value.isEmpty()) out.append(" value=\"").append(ref.value).append('"');
-            if (ref.disabled) out.append(" disabled");
-            if (ref.checked != null) out.append(ref.checked ? " checked" : " unchecked");
-            if (ref.inViewport) out.append(" in-viewport");
+            out.append(describe(ref));
         }
         if (refs.isEmpty()) out.append("\n(no semantic accessibility nodes; use snapshot/CSS selector fallback)");
         out.append("\npageVersion=").append(clean(pageVersion));
+        return out.toString();
+    }
+
+    /** 引用的一行（不带缩进和换行）：[e5] textbox "关键字" value="合同" disabled checked in-viewport focused scrollable up=0 down=1240 */
+    private static String describe(Ref ref) {
+        StringBuilder out = new StringBuilder();
+        out.append('[').append(ref.ref).append("] ").append(ref.role);
+        if (!ref.name.isEmpty()) out.append(" \"").append(ref.name).append('"');
+        if (!ref.value.isEmpty()) out.append(" value=\"").append(ref.value).append('"');
+        if (ref.disabled) out.append(" disabled");
+        if (ref.checked != null) out.append(ref.checked ? " checked" : " unchecked");
+        if (ref.inViewport) out.append(" in-viewport");
+        if (ref.focused) out.append(" focused");
+        if (ref.scroll != null && (ref.scroll.vertical() || ref.scroll.horizontal))
+            out.append(" scrollable").append(span(ref.scroll));
         return out.toString();
     }
 
@@ -479,6 +758,10 @@ public final class AccessibilitySnapshot {
         public Integer backendNodeId;
         public boolean interactive, disabled, inViewport;
         public Boolean checked;
+        /** 页面的焦点在这个节点上（AX 的 focused 属性） */
+        public boolean focused;
+        /** 这个节点自己是滚动容器时还能滚多少 CSS 像素；不是滚动容器、或者没探到 = null */
+        public Scroll scroll;
         public Rect rect;
         public int depth;
         /** 节点必须在哪条会话上解析：子 frame 的会话优先，否则主框架的 */

@@ -18,10 +18,11 @@ final class BrowserFlowTemplates {
     private BrowserFlowTemplates() { }
 
     /**
-     * 快照 tree 里的一行：「    [e12] button "查询" in-viewport」；子 frame 的引用带前缀「[f1:e12]」。
-     * 名字后面可以跟 value="…" / disabled / in-viewport（{@link AccessibilitySnapshot} 的写法），名字取到第一个后面跟着这些的引号为止
+     * 快照 tree 里的一行：「    [e12] button "查询" in-viewport」；子 frame 的引用带前缀「[f1:e12]」；增量输出里前面多一个「+ 」「~ 」
+     * （带「- 」的是已经消失的节点，不在这里解析）。名字后面可以跟 value="…" / disabled / checked / unchecked / in-viewport /
+     * focused / scrollable（{@link AccessibilitySnapshot} 的写法），名字取到第一个后面跟着这些的引号为止
      */
-    private static final Pattern REF_LINE = Pattern.compile("^\\s*\\[((?:f\\d+:)?e\\d+)\\] (\\S+) \"(.*?)\"(?= value=\"| disabled| in-viewport|\\s*$)");
+    private static final Pattern REF_LINE = Pattern.compile("^\\s*[+~]?\\s*\\[((?:f\\d+:)?e\\d+)\\] (\\S+) \"(.*?)\"(?= value=\"| disabled| checked| unchecked| in-viewport| focused| scrollable|\\s*$)");
 
     /** 值里的 ${…} 都换掉：字符串才换，数字 / 布尔原样，对象和数组进去递归（出来的是一份新的） */
     static JsonElement fill(JsonElement value, Map<String, JsonElement> roots, String where) throws IOException {

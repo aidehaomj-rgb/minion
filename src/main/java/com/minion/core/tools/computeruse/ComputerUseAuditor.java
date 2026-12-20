@@ -98,7 +98,7 @@ public final class ComputerUseAuditor implements Tool {
         String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
                 ? args.get("action").getAsString() : "";
         if ("Screen".equals(name()) && (args == null || !args.has("activate") || !args.get("activate").getAsBoolean())
-                || "Window".equals(name()) && ("list".equals(action) || "ui_tree".equals(action))) return null;
+                || "Window".equals(name()) && ("list".equals(action) || "ui_tree".equals(action) || "ui_find".equals(action))) return null;
         String paused = session.automationProblem();
         if (paused != null) return paused;
         if ("LaunchApp".equals(name())) return null;

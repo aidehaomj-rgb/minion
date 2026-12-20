@@ -23,6 +23,9 @@ public class WindowCaptureNativeTest {
         Assume.assumeTrue(!"false".equalsIgnoreCase(System.getProperty("minion.nativeTests")));
         Assume.assumeFalse(GraphicsEnvironment.isHeadless());
         Assume.assumeTrue(Win32Gui.available());
+        // 窗口矩形跟着本进程的 DPI 感知走：图形环境还没初始化的进程里是逻辑像素，而截出来的是物理像素。全量里排在前面的用例已经把它
+        // 初始化过了，单独跑这个类时没有——先取一次默认屏幕设备把两边放到同一种像素上（只动夹具，断言不变）
+        GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
         notepad = new ProcessBuilder("notepad.exe").start();
         long pid = ProcessCleanup.pidOf(notepad);
         Win32Gui.WindowInfo window = null;

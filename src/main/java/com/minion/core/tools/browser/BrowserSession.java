@@ -2264,7 +2264,13 @@ public class BrowserSession {
         return BrowserReliability.object(inspect(expression));
     }
 
-    public synchronized JsonObject accessibilitySnapshot() throws IOException {
+    public synchronized JsonObject accessibilitySnapshot() throws IOException { return accessibilitySnapshot(false); }
+
+    /**
+     * diff=true（2026-12-20 对标优化）：引用沿用这个页签上一份快照的，输出只给相对它的增量。
+     * 没有上一份、页面跳转过、frame 结构变了，就还是给全量并说明原因（diffUnavailable）——节点都对不上，增量没有意义。
+     */
+    public synchronized JsonObject accessibilitySnapshot(boolean diff) throws IOException {
         // 页面停在弹窗上：先说弹窗（它正是不确定闩锁留着的原因），别只报一句「结果不确定」
         JsonObject stuck = pendingDialog();
         if (stuck != null) throw new DialogPending(stuck);
@@ -2322,13 +2328,106 @@ public class BrowserSession {
                     layout, layout == null, f.sessionRoot));
         }
         long version = ++tab.accessibilitySnapshotVersion;
-        AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(parts, width, height, version,
-                value(page, "pageVersion"), value(page, "title"), value(page, "url"));
+        String pageVersion = value(page, "pageVersion");
+        AccessibilitySnapshot previous = tab.accessibilitySnapshot;
+        boolean sameDocument = AccessibilitySnapshot.sameDocument(previous == null ? "" : previous.pageVersion(), pageVersion);
+        AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(parts, width, height, version, pageVersion,
+                value(page, "title"), value(page, "url"), diff && sameDocument ? previous : null);
         noteFrameVersions(tab, snapshot);
         tab.accessibilitySnapshot = snapshot;
+        noteScroll(tab, snapshot);
         JsonObject out = snapshot.toJson();
+        if (diff) {
+            if (previous == null) out.addProperty("diffUnavailable", "这是这个页签的第一份快照，没有可比的上一份：给的是全量");
+            else if (!sameDocument) out.addProperty("diffUnavailable", "上一份快照之后页面跳转 / 重新加载过，那份里的节点已经不在了：给的是全量");
+            else if (!snapshot.refsCarried())
+                out.addProperty("diffUnavailable", "页面的 frame 结构和上一份不一样（或者引用编号快用完了），节点对不上：给的是全量");
+            else out = snapshot.diffJson(previous);
+        }
         if (frames.byId.size() > ordered.size()) out.addProperty("framesTruncated", true);
         return out;
+    }
+
+    /** 把主文档里能滚的地方（文档自己 + 会滚的容器）还剩多少标到快照上；探不到就不标，不影响快照 */
+    private void noteScroll(Tab tab, AccessibilitySnapshot snapshot) {
+        try {
+            snapshot.noteScroll(scrollProbe(tab));
+        } catch (IOException | RuntimeException advisory) {
+            // 只是附带的标注：探不到（页面不让跑脚本、会话正忙）就算了
+        }
+    }
+
+    /** 主文档里能滚的容器（overflow 会滚、看得见、不太小；最多 60 个，够挑出前 12 个）。第 0 项是文档自己 */
+    private static final String SCROLLABLES = "(function(){var d=document,de=d.scrollingElement||d.documentElement,out=[];"
+            + "if(!de||de.scrollHeight-de.clientHeight<2)return out;"
+            + "out.push({doc:true,up:Math.max(0,Math.round(de.scrollTop)),down:Math.max(0,Math.round(de.scrollHeight-de.clientHeight-de.scrollTop)),"
+            + "left:Math.max(0,Math.round(de.scrollLeft)),right:Math.max(0,Math.round(de.scrollWidth-de.clientWidth-de.scrollLeft))});"
+            + "var all=d.body?d.body.querySelectorAll('*'):[];"
+            + "for(var i=0;i<all.length&&out.length<60;i++){var e=all[i],t=String(e.tagName||'');"
+            + "if(t==='TEXTAREA'||t==='SELECT'||t==='SCRIPT'||t==='STYLE')continue;"
+            + "var sy=e.scrollHeight-e.clientHeight>1,sx=e.scrollWidth-e.clientWidth>1;if(!sy&&!sx)continue;"
+            + "var cs=getComputedStyle(e);if(!((sy&&/(auto|scroll)/.test(cs.overflowY))||(sx&&/(auto|scroll)/.test(cs.overflowX))))continue;"
+            + "var b=e.getBoundingClientRect();if(b.width<40||b.height<40)continue;out.push(e);}"
+            + "return out;})()";
+    /** 在上面那个数组上跑：文档和每个容器的余量（CSS 像素）、容器长什么样 */
+    private static final String SCROLLABLE_INFO = "function(){var out={doc:null,items:[]};"
+            + "function rem(e){return {up:Math.max(0,Math.round(e.scrollTop)),down:Math.max(0,Math.round(e.scrollHeight-e.clientHeight-e.scrollTop)),"
+            + "left:Math.max(0,Math.round(e.scrollLeft)),right:Math.max(0,Math.round(e.scrollWidth-e.clientWidth-e.scrollLeft))};}"
+            + "if(this.length&&this[0]&&this[0].doc){var d=this[0];out.doc={up:d.up,down:d.down,left:d.left,right:d.right};}"
+            + "for(var i=1;i<this.length&&out.items.length<12;i++){var e=this[i],b=e.getBoundingClientRect(),r=rem(e),c=e.className;"
+            + "out.items.push({tag:String(e.tagName||''),id:String(e.id||''),className:String(c&&c.baseVal!==undefined?c.baseVal:c||'').slice(0,80),"
+            + "label:String(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim().slice(0,30),x:Math.round(b.left),y:Math.round(b.top),"
+            + "width:Math.round(b.width),height:Math.round(b.height),up:r.up,down:r.down,left:r.left,right:r.right});}"
+            + "return out;}";
+
+    /**
+     * 探测主文档里能滚的地方还剩多少：{doc:{up,down,left,right}, items:[{backendNodeId,tag,id,className,label,x,y,width,height,up,down,left,right}]}。
+     * 全是只读的：不改页面、不挂全局变量，远程对象记在一个 objectGroup 里、用完就释放。backendNodeId 靠 DOM.describeNode 逐个取
+     * （最多 12 个），用来把容器对到快照里的引用上；取不到的容器只列出来、不挂引用。
+     */
+    private JsonObject scrollProbe(Tab tab) throws IOException {
+        String group = "minion-scroll-" + UUID.randomUUID();
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("expression", SCROLLABLES);
+            params.addProperty("objectGroup", group);
+            params.addProperty("returnByValue", false);
+            JsonObject evaluated = cmdInFrame(tab.sessionId, "Runtime.evaluate", params);
+            JsonObject found = evaluated.has("result") && evaluated.get("result").isJsonObject() ? evaluated.getAsJsonObject("result") : null;
+            if (found == null || !found.has("objectId")) return null;
+            String array = value(found, "objectId");
+            JsonObject call = new JsonObject();
+            call.addProperty("objectId", array); call.addProperty("objectGroup", group); call.addProperty("returnByValue", true);
+            call.addProperty("functionDeclaration", SCROLLABLE_INFO);
+            JsonObject described = cmdInFrame(tab.sessionId, "Runtime.callFunctionOn", call);
+            if (described.has("exceptionDetails") || !described.has("result") || !described.get("result").isJsonObject()) return null;
+            JsonObject result = described.getAsJsonObject("result");
+            if (!result.has("value") || !result.get("value").isJsonObject()) return null;
+            JsonObject info = result.getAsJsonObject("value");
+            JsonArray items = info.has("items") && info.get("items").isJsonArray() ? info.getAsJsonArray("items") : new JsonArray();
+            JsonObject properties = new JsonObject();
+            properties.addProperty("objectId", array); properties.addProperty("ownProperties", true);
+            JsonObject listed = cmdInFrame(tab.sessionId, "Runtime.getProperties", properties);
+            JsonArray entries = listed.has("result") && listed.get("result").isJsonArray() ? listed.getAsJsonArray("result") : new JsonArray();
+            for (JsonElement raw : entries) {
+                if (!raw.isJsonObject()) continue;
+                JsonObject entry = raw.getAsJsonObject();
+                int index;
+                try { index = Integer.parseInt(value(entry, "name")) - 1; }
+                catch (RuntimeException notAnIndex) { continue; }
+                if (index < 0 || index >= Math.min(items.size(), 12) || !entry.has("value") || !entry.get("value").isJsonObject()) continue;
+                String objectId = value(entry.getAsJsonObject("value"), "objectId");
+                if (objectId.isEmpty()) continue;
+                JsonObject describe = new JsonObject();
+                describe.addProperty("objectId", objectId); describe.addProperty("objectGroup", group);
+                JsonObject node = cmdInFrame(tab.sessionId, "DOM.describeNode", describe);
+                if (node.has("node") && node.get("node").isJsonObject() && node.getAsJsonObject("node").has("backendNodeId"))
+                    items.get(index).getAsJsonObject().addProperty("backendNodeId", node.getAsJsonObject("node").get("backendNodeId").getAsInt());
+            }
+            return info;
+        } finally {
+            release(group, tab.sessionId);
+        }
     }
 
     /** 记下每个子 frame 取快照时的文档版本：之后在它里面做动作前要原样对上，对不上就是 stale_page */
@@ -2430,6 +2529,14 @@ public class BrowserSession {
     public synchronized JsonObject accessibilityAction(String action, JsonObject args) throws IOException {
         if (FORM_ACTIONS.contains(action)) return accessibilityFormAction(action, args);   // 富表单动作（BR5）：自己的流程，前置检查相同
         boolean sideEffect = Arrays.asList("click", "type", "select", "upload").contains(action);
+        // type 的 mode / submit（2026-12-20 对标优化）：写法不对就在动任何东西之前拒绝
+        boolean appending = false, submitting = false;
+        if ("type".equals(action)) {
+            String mode = typeMode(args);
+            if (mode == null) throw new NotExecuted("type 的 mode 只能是 replace（整段换掉，默认）或 append（接在已有内容后面）；未执行");
+            appending = "append".equals(mode);
+            submitting = submits(args);
+        }
         AxContext c = axContext(args, sideEffect);
         Tab tab = c.tab;
         AccessibilitySnapshot snapshot = c.snapshot;
@@ -2483,13 +2590,13 @@ public class BrowserSession {
             String currentVersion = value(state, "docVersion");
             if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
                 throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
-            plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value);
+            plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value, appending);
             if (sideEffect) {
                 reliability().beginUncertain("ax_" + action + ":" + target.ref);
                 uncertainStarted = true;
             }
             if ("click".equals(action)) popupWatch = beforeClick(tab);
-            JsonObject observed = executeRef(tab, target, objectGroup, plan, action, value, files(args));
+            JsonObject observed = executeRef(tab, target, objectGroup, plan, action, value, files(args), appending);
             if (!"true".equals(value(observed, "executed"))) {
                 if (uncertainStarted) {
                     reliability().finishUncertain();
@@ -2498,6 +2605,8 @@ public class BrowserSession {
                 definiteNoExecution = true;
                 throw new IOException("AX 动作明确未执行: " + value(observed, "reason"));
             }
+            // submit=true：输完按一次回车。回车可能提交表单，所以 BrowserActionTool.isHighRisk 对它和 press_key Enter 一样要确认
+            if (submitting) pressEnterOn(tab.sessionId);
 
             JsonObject after;
             if ("click".equals(action)) after = awaitClickReceipt(args, receiptSelector, integer(args, "timeoutMs", 10000));
@@ -2515,6 +2624,10 @@ public class BrowserSession {
             receipt.addProperty("role", target.role);
             receipt.addProperty("name", target.name);
             receipt.addProperty("snapshotVersion", "ax-" + snapshot.version());
+            if ("type".equals(action)) {
+                receipt.addProperty("mode", appending ? "append" : "replace");
+                receipt.addProperty("submitted", submitting);
+            }
             receipt.add("beforePage", beforePage);
             receipt.add("afterPage", after);
             if ("click".equals(action)) receipt.add("receipt", after);   // 动作后核对到的那份回执
@@ -2911,6 +3024,23 @@ public class BrowserSession {
         cmdInFrame(tab.sessionId, "Input.dispatchKeyEvent", press.up);
     }
 
+    /**
+     * type 带 submit=true：输完按一次回车，发给这条页签会话。单独成一个方法，测试里换成只记录的
+     * （回车可能提交表单：BrowserActionTool.isHighRisk 对它和 press_key Enter 一样要确认）
+     */
+    void pressEnterOn(String sessionId) throws IOException {
+        BrowserKeys.Press enter = BrowserKeys.parse("Enter", "");
+        cmdInFrame(sessionId, "Input.dispatchKeyEvent", enter.down);
+        cmdInFrame(sessionId, "Input.dispatchKeyEvent", enter.up);
+    }
+
+    /** 会话当前页签上按回车（按选择器的 type 路径用） */
+    void pressEnterOnCurrentTab() throws IOException {
+        Tab tab = current;
+        if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
+        pressEnterOn(tab.sessionId);
+    }
+
     /** press_key 的回执：按了什么、带没带修饰键、现在聚焦在谁上（active 是页面里 active 那一步的返回） */
     static JsonObject keyReceipt(BrowserKeys.Press press, JsonObject active) {
         JsonObject out = new JsonObject();
@@ -2967,9 +3097,25 @@ public class BrowserSession {
         throw new IOException("动作后回执等待超时: " + after);
     }
 
+    /** type 的 mode：replace（默认，整段换掉）或 append（接在已有内容后面）；别的写法 = null（调用之前就拒绝） */
+    static String typeMode(JsonObject args) {
+        String raw = text(args, "mode").trim().toLowerCase(java.util.Locale.ROOT);
+        if (raw.isEmpty()) return "replace";
+        return "replace".equals(raw) || "append".equals(raw) ? raw : null;
+    }
+
+    /** type 带 submit=true：输完按一次回车 */
+    static boolean submits(JsonObject args) { return BrowserReliability.bool(args, "submit"); }
+
     /** 发送动作前的定位：聚焦/滚动、取盒模型、frame 坐标换算、命中测试 */
     private Plan planRef(Tab tab, AccessibilitySnapshot snapshot, AccessibilitySnapshot.Ref target,
                          String objectGroup, String frameSession, String objectId, String action, String value) throws IOException {
+        return planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value, false);
+    }
+
+    /** append=true 只对 type 有意义：不全选旧值，把光标放到末尾 */
+    private Plan planRef(Tab tab, AccessibilitySnapshot snapshot, AccessibilitySnapshot.Ref target,
+                         String objectGroup, String frameSession, String objectId, String action, String value, boolean append) throws IOException {
         Plan plan = new Plan();
         plan.objectId = objectId;
         plan.frameSession = frameSession;
@@ -2977,12 +3123,13 @@ public class BrowserSession {
             // 日期 / 时间框：键盘打不进去，按原生 setter 写；格式先按类型校验（不对的话浏览器会静默清空，所以明确不执行）
             JsonObject date = callOn(objectGroup, frameSession, objectId, dateHostFunction());
             if (BrowserReliability.bool(date, "date")) {
+                if (append) throw new NotExecuted("date_append: 日期 / 时间框的值是整体的，只能整段替换（不带 mode 或 mode=replace）；未执行");
                 BrowserForm.checkDate(value(date, "type"), value);
                 plan.dateType = value(date, "type");
                 return plan;
             }
         }
-        JsonObject prepared = callOn(objectGroup, frameSession, objectId, prepareFunction(), action, value);
+        JsonObject prepared = callOn(objectGroup, frameSession, objectId, prepareFunction(append), action, value);
         if (!"true".equals(value(prepared, "executed")))
             throw new NotExecuted(value(prepared, "reason"));
         if ("type".equals(action)) {
@@ -3009,7 +3156,7 @@ public class BrowserSession {
             if (inChildFrame) {
                 // 上面刚把目标滚进视野：先等浏览器把它画到新位置，坐标才是现在的
                 awaitPaint(frameSession);
-                prepared = callOn(objectGroup, frameSession, objectId, prepareFunction(), action, value);
+                prepared = callOn(objectGroup, frameSession, objectId, prepareFunction(false), action, value);
                 if (!"true".equals(value(prepared, "executed"))) throw new NotExecuted(value(prepared, "reason"));
             }
             double[] box = contentBox(frameSession, target.backendNodeId);
@@ -3094,6 +3241,12 @@ public class BrowserSession {
 
     private JsonObject executeRef(Tab tab, AccessibilitySnapshot.Ref target, String objectGroup, Plan plan,
                                   String action, String value, List<String> files) throws IOException {
+        return executeRef(tab, target, objectGroup, plan, action, value, files, false);
+    }
+
+    /** append=true 只对 type 有意义：光标已经在末尾，insertText 接在后面；回读按「原来的 + 新输入的」核对 */
+    private JsonObject executeRef(Tab tab, AccessibilitySnapshot.Ref target, String objectGroup, Plan plan,
+                                  String action, String value, List<String> files, boolean append) throws IOException {
         JsonObject info = new JsonObject();
         if ("upload".equals(action)) {
             setFiles(plan.frameSession, 0, target.backendNodeId, null, files);
@@ -3111,7 +3264,7 @@ public class BrowserSession {
             JsonObject insert = new JsonObject();
             insert.addProperty("text", value);
             cmdInFrame(tab.sessionId, "Input.insertText", insert);
-            info = callOn(objectGroup, plan.frameSession, plan.objectId, typeFinishFunction(), value, plan.before);
+            info = callOn(objectGroup, plan.frameSession, plan.objectId, typeFinishFunction(), append ? plan.before + value : value, plan.before);
             info.addProperty("input", "native");
             return info;
         }
@@ -3123,7 +3276,7 @@ public class BrowserSession {
             info.addProperty("y", plan.y);
             return info;
         }
-        info = callOn(objectGroup, plan.frameSession, plan.objectId, accessibilityFunction(), action, value);
+        info = callOn(objectGroup, plan.frameSession, plan.objectId, accessibilityFunction(), action, value, append ? "append" : "replace");
         info.addProperty("input", "js");
         return info;
     }
@@ -3220,14 +3373,21 @@ public class BrowserSession {
                 + "return {executed:true,docVersion:(" + docVersionExpression() + ")(x)};}";
     }
 
-    /** 点击/悬停先滚进视野；type 先聚焦并全选（insertText 会替换选中的旧值：输入框用 select()，contenteditable 全选内容） */
-    private static String prepareFunction() {
+    /**
+     * 点击/悬停先滚进视野；type 先聚焦并全选（insertText 会替换选中的旧值：输入框用 select()，contenteditable 全选内容）。
+     * append=true 不全选、把光标放到末尾：insertText 就接在已有内容后面（输入框用 setSelectionRange，不支持的类型聚焦后光标本来就在末尾；
+     * contenteditable 把选区折叠到末尾）
+     */
+    private static String prepareFunction(boolean append) {
         return "function(action,value){"
                 + "var e=this,x=e.ownerDocument;"
                 + "if(action==='type'){var ce=!!(e.isContentEditable||e.getAttribute('contenteditable')!==null);"
                 + "var before=(!ce&&e.value!==undefined&&e.value!==null)?String(e.value):String(e.textContent||'');e.focus();"
-                + "if(!ce&&e.select){try{e.select();}catch(err){}}"
-                + "else if(x.defaultView.getSelection){try{x.defaultView.getSelection().selectAllChildren(e);}catch(err){}}"
+                + (append
+                    ? "try{if(!ce&&typeof e.setSelectionRange==='function'){var n=String(e.value==null?'':e.value).length;e.setSelectionRange(n,n);}"
+                      + "else if(x.defaultView.getSelection){var sg=x.defaultView.getSelection();if(sg){var rg=x.createRange();rg.selectNodeContents(e);rg.collapse(false);sg.removeAllRanges();sg.addRange(rg);}}}catch(err){}"
+                    : "if(!ce&&e.select){try{e.select();}catch(err){}}"
+                      + "else if(x.defaultView.getSelection){try{x.defaultView.getSelection().selectAllChildren(e);}catch(err){}}")
                 + "return {executed:true,focused:x.activeElement===e,before:before};}"
                 + "e.scrollIntoView({block:'center',inline:'nearest'});var r=e.getBoundingClientRect();"
                 + "return {executed:true,rect:{x:r.left,y:r.top,width:r.width,height:r.height}};}";
@@ -3291,6 +3451,8 @@ public class BrowserSession {
 
     /** 脚本路径（select / scroll_into_view，以及拿不到盒模型时的 click / 聚焦不了的 type） */
     private static String accessibilityFunction() {
+        // mode（replace 整段换掉 / append 接在后面）只对 type 有意义，是第三个实参：声明保持 function(action,value){（BrowserToolsTest 的契约），
+        // 从 arguments[2] 取
         return "function(action,value){"
                 + "var e=this;if(!e||!e.isConnected)return {executed:false,reason:'not_connected'};"
                 + "var w=e.ownerDocument.defaultView;function visible(x){if(!x||!x.getClientRects().length)return false;for(var n=x;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
@@ -3300,7 +3462,7 @@ public class BrowserSession {
                 + "if(disabled)return {executed:false,reason:'disabled'};"
                 + "var info={tag:String(e.tagName||''),role:String(e.getAttribute('role')||''),text:String(e.innerText||e.textContent||'').slice(0,300),rect:{x:r.left,y:r.top,width:r.width,height:r.height}};"
                 + "if(action==='click'){var hit=e.ownerDocument.elementFromPoint(r.left+r.width/2,r.top+r.height/2);if(!hit||(hit!==e&&!e.contains(hit)))return {executed:false,reason:'covered'};e.click();info.executed=true;return info;}"
-                + "if(action==='type'){e.focus();if(e.isContentEditable||e.getAttribute('contenteditable')!==null){var s=e.ownerDocument.getSelection();if(s&&s.selectAllChildren){try{s.selectAllChildren(e);}catch(x){}}var ok=false;try{if(e.ownerDocument.execCommand)ok=e.ownerDocument.execCommand('insertText',false,value);}catch(x){}if(!ok)e.textContent=value;}else{var pd=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');if(pd&&pd.set)pd.set.call(e,value);else e.value=value;}e.dispatchEvent(new w.Event('input',{bubbles:true}));e.dispatchEvent(new w.Event('change',{bubbles:true}));info.executed=true;return info;}"
+                + "if(action==='type'){e.focus();var ap=arguments.length>2&&arguments[2]==='append',old=String(e.textContent||'');if(e.isContentEditable||e.getAttribute('contenteditable')!==null){var s=e.ownerDocument.getSelection();if(ap){try{if(s){var rg=e.ownerDocument.createRange();rg.selectNodeContents(e);rg.collapse(false);s.removeAllRanges();s.addRange(rg);}}catch(x){}}else if(s&&s.selectAllChildren){try{s.selectAllChildren(e);}catch(x){}}var ok=false;try{if(e.ownerDocument.execCommand)ok=e.ownerDocument.execCommand('insertText',false,value);}catch(x){}if(!ok)e.textContent=(ap?old:'')+value;}else{var pd=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');var nv=ap?String(e.value==null?'':e.value)+value:value;if(pd&&pd.set)pd.set.call(e,nv);else e.value=nv;}e.dispatchEvent(new w.Event('input',{bubbles:true}));e.dispatchEvent(new w.Event('change',{bubbles:true}));info.executed=true;return info;}"
                 + "if(action==='select'){if(String(e.tagName)!=='SELECT')return {executed:false,reason:'not_select'};e.focus();e.value=value;if(e.value!==value)return {executed:false,reason:'option_not_found'};e.dispatchEvent(new w.Event('change',{bubbles:true}));info.executed=true;return info;}"
                 + "if(action==='hover'){e.dispatchEvent(new w.MouseEvent('mouseover',{bubbles:true,view:w}));e.dispatchEvent(new w.MouseEvent('mouseenter',{bubbles:false,view:w}));info.executed=true;return info;}"
                 + "if(action==='scroll_into_view'){info.executed=true;return info;}"

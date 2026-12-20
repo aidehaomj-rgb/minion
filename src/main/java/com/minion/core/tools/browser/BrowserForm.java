@@ -98,6 +98,11 @@ final class BrowserForm {
             + "var now=ce?String(e.textContent||''):String(e.value==null?'':e.value);"
             + "e.dispatchEvent(new w.Event('change',{bubbles:true}));"
             + "return {executed:true,value:clip(now,300),matches:now.trim()===String(a).trim()};}"
+            // 接在后面（mode=append）之后：补 change 事件，核对结尾——a 是「原内容最后一段 + 新文字」，要原样在末尾
+            + "if(what==='appendFinish'){var ce=!!(e.isContentEditable||e.getAttribute('contenteditable')!==null);"
+            + "var now=ce?String(e.textContent||''):String(e.value==null?'':e.value);var tail=String(a||'');"
+            + "e.dispatchEvent(new w.Event('change',{bubbles:true}));"
+            + "return {executed:true,value:clip(now,300),matches:tail.length>0&&now.slice(-tail.length)===tail};}"
             + "return {executed:false,reason:'unknown_'+what};}";
 
     /** ref 路径用：this 是目标元素 */

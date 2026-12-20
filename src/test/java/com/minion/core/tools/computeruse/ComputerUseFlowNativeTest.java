@@ -59,8 +59,10 @@ public class ComputerUseFlowNativeTest {
         set.addProperty("value", "中文😀 第一行\r\n第二行");
         ToolResult written = window.execute(set);
         assertTrue(written.output, written.ok);
+        // 记事本的窗口刚出来时标题是「无标题 - 记事本」，加载完文件才改成文件名：上面找到窗口时记下的标题这时已经不对了，按句柄取现在的
+        Win32Gui.WindowInfo titled = Win32Gui.topLevelWindow(com.sun.jna.Pointer.nativeValue(target.hwnd));
         JsonObject activate = new JsonObject(); activate.addProperty("action", "activate");
-        activate.addProperty("title", target.title);
+        activate.addProperty("title", titled != null ? titled.title : target.title);
         ToolResult activated = window.execute(activate);
         assertTrue(activated.output, activated.ok);
         String inputTarget = session.inputTarget().id;

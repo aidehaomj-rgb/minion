@@ -256,6 +256,16 @@ final class BrowserReliability {
         if ("click".equals(action) && expected.isEmpty()) throw new IOException("click 需要 status/wait 返回的 expectedVersion 和 receiptSelector；未执行");
         if (!expected.isEmpty() && !expected.equals(text(before, "pageVersion"))) throw new IOException("stale_page: 页面版本改变，请重新观察；未执行");
         if (BrowserSession.FORM_ACTIONS.contains(action)) return formAction(action, args, before, timeout);
+        // type 的 mode / submit（2026-12-20 对标优化）：写法不对在动任何东西之前拒绝；日期 / 时间框只能整段替换
+        boolean appending = false, submitting = false;
+        if ("type".equals(action)) {
+            String mode = BrowserSession.typeMode(args);
+            if (mode == null) throw new IOException("type 的 mode 只能是 replace（整段换掉，默认）或 append（接在已有内容后面）；未执行");
+            appending = "append".equals(mode);
+            if (appending && BrowserForm.isDateType(text(before, "inputType")))
+                throw new IOException("日期 / 时间框的值是整体的，只能整段替换（不带 mode 或 mode=replace）；未执行");
+            submitting = BrowserSession.submits(args);
+        }
         if ("type".equals(action) && BrowserForm.isDateType(text(before, "inputType")))
             BrowserForm.checkDate(text(before, "inputType"), text(args, "value"));   // 格式不对的日期浏览器会静默清空：发出去之前就拦下
         String receiptSelector = text(args, "receiptSelector");
@@ -273,6 +283,12 @@ final class BrowserReliability {
         }
         String operation;
         if ("click".equals(action)) operation = "e.click();";
+        else if ("type".equals(action) && appending) operation = "var ce=!!(e.isContentEditable||e.getAttribute('contenteditable')!==null);e.focus();"
+                // append：contenteditable 把选区折叠到末尾、由调用方接着用原生 insertText 接在后面；输入框直接把新文字接在原值后面
+                + "if(ce){var sw=d.defaultView.getSelection();if(sw){var rg=d.createRange();rg.selectNodeContents(e);rg.collapse(false);sw.removeAllRanges();sw.addRange(rg);}"
+                + "return {executed:true,contentEditable:true,before:String(e.textContent||'').slice(-300)};}"
+                + "var pd=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');var nv=String(e.value==null?'':e.value)+"+js(text(args,"value"))+";if(pd&&pd.set)pd.set.call(e,nv);else e.value=nv;"
+                + "e.dispatchEvent(new d.defaultView.Event('input',{bubbles:true}));e.dispatchEvent(new d.defaultView.Event('change',{bubbles:true}));";
         // contenteditable 先全选内容、由调用方接着用原生 insertText 换掉整段文字（脚本只挂得上属性、写不进文字——BR5 修的 bug）
         else if ("type".equals(action)) operation = "var ce=!!(e.isContentEditable||e.getAttribute('contenteditable')!==null);e.focus();"
                 + "if(ce){var sw=d.defaultView.getSelection();if(sw&&sw.selectAllChildren)sw.selectAllChildren(e);return {executed:true,contentEditable:true,before:String(e.textContent||'').slice(0,300)};}"
@@ -291,16 +307,24 @@ final class BrowserReliability {
             if (!bool(result, "executed")) throw new IOException("动作未收到明确执行回执");
             JsonObject finished = null;
             if ("type".equals(action) && bool(result, "contentEditable")) {
-                session.insertText(text(args, "value"));   // 整段内容换成要写的文字（isTrusted 的 input 事件）
-                finished = run(frame, selector, "typeFinish", text(args, "value"), "");
+                session.insertText(text(args, "value"));   // 整段内容换成要写的文字（isTrusted 的 input 事件）；append 时接在后面
+                if (appending) {
+                    // 接上去之后核对结尾：「原内容的最后 300 字 + 新文字」要原样在末尾（原内容再长也不用整段传回来）
+                    String tail = text(result, "before") + text(args, "value");
+                    finished = run(frame, selector, "appendFinish", tail.substring(Math.max(0, tail.length() - 400)), "");
+                } else finished = run(frame, selector, "typeFinish", text(args, "value"), "");
                 if (!bool(finished, "executed") || (text(args, "value").trim().length() > 0 && text(finished, "value").trim().isEmpty()))
                     throw new BrowserSession.FormFailure("文字没有写进这块可编辑区域（回读是空的）；只试了一次，没有重试");
             }
+            // submit=true：输完按一次回车。回车可能提交表单，所以 BrowserActionTool.isHighRisk 对它和 press_key Enter 一样要确认
+            if (submitting) session.pressEnterOnCurrentTab();
             JsonObject after;
             if ("click".equals(action)) after = waitReceipt(receiptSelector, frame, text(args, "receiptText"), timeout);
             else after = probe(selector, frame, false);
             JsonObject receipt = new JsonObject(); receipt.addProperty("status", "passed"); receipt.addProperty("action", action);
-            receipt.addProperty("selector", selector); receipt.add("before", before); receipt.add("after", after);
+            receipt.addProperty("selector", selector);
+            if ("type".equals(action)) { receipt.addProperty("mode", appending ? "append" : "replace"); receipt.addProperty("submitted", submitting); }
+            receipt.add("before", before); receipt.add("after", after);
             // 回读（BR5）：type / select 把值带回去；页面改写过输入的内容时标出来
             if (finished != null) { receipt.addProperty("value", text(finished, "value")); receipt.addProperty("matchesValue", bool(finished, "matches")); }
             else if ("type".equals(action) || "select".equals(action)) receipt.addProperty("value", text(after, "value"));

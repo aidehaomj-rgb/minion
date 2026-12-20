@@ -25,6 +25,7 @@ public final class Win32Gui {
         boolean EnumWindows(EnumWindowsProc proc, Pointer lParam);
         int GetWindowTextW(Pointer hwnd, char[] text, int max);
         boolean IsWindowVisible(Pointer hwnd);
+        boolean IsIconic(Pointer hwnd);
         boolean GetWindowRect(Pointer hwnd, RECT rect);
         int GetWindowThreadProcessId(Pointer hwnd, IntByReference pid);
         Pointer GetForegroundWindow();
@@ -96,7 +97,7 @@ public final class Win32Gui {
     }
 
     private static final int WM_CLOSE = 0x0010;
-    private static final int SW_RESTORE = 9, SW_MINIMIZE = 6, SW_MAXIMIZE = 3;
+    private static final int SW_RESTORE = 9, SW_MINIMIZE = 6, SW_MAXIMIZE = 3, SW_SHOW = 5;
     private static final int SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOACTIVATE = 0x0010;
     private static final int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
     private static final int HORZRES = 8, DESKTOPHORZRES = 118;
@@ -244,27 +245,37 @@ public final class Win32Gui {
 
     /** 前台激活：所有成功建立的输入队列绑定都用原线程对成对解绑。 */
     public static boolean activate(WindowInfo w) {
-        if (U == null) return false;
-        Pointer fg = U.GetForegroundWindow();
+        return U != null && K != null && activate(w, U, K);
+    }
+
+    /**
+     * 激活的实现，库由调用方传入（测试里换成只记录调用的替身）。
+     * 只有最小化了的窗口才 SW_RESTORE（它还原成最小化之前的样子，原本最大化就还是最大化），隐藏着的显示出来；
+     * 普通窗口和最大化窗口不动大小。以前这里无条件 SW_RESTORE：对已经最大化的窗口，SW_RESTORE 是「还原」——
+     * 窗口缩回没最大化时的大小，界面猛跳，之前截图里的坐标也跟着作废（2026-12-20 对标修复）。
+     */
+    static boolean activate(WindowInfo w, User32Lib u, Kernel32Lib k) {
+        Pointer fg = u.GetForegroundWindow();
         if (fg != null && fg.equals(w.hwnd)) return true;
         boolean attachedThis = false, attachedTarget = false;
-        int thisThread = K.GetCurrentThreadId();
+        int thisThread = k.GetCurrentThreadId();
         int fgThread = 0, targetThread = 0;
         if (fg != null) {
             IntByReference unused = new IntByReference();
-            fgThread = U.GetWindowThreadProcessId(fg, unused);
-            targetThread = U.GetWindowThreadProcessId(w.hwnd, unused);
+            fgThread = u.GetWindowThreadProcessId(fg, unused);
+            targetThread = u.GetWindowThreadProcessId(w.hwnd, unused);
             if (fgThread != 0 && targetThread != 0) {
-                attachedThis = U.AttachThreadInput(thisThread, fgThread, true);
-                attachedTarget = U.AttachThreadInput(targetThread, fgThread, true);
+                attachedThis = u.AttachThreadInput(thisThread, fgThread, true);
+                attachedTarget = u.AttachThreadInput(targetThread, fgThread, true);
             }
         }
         try {
-            U.ShowWindow(w.hwnd, SW_RESTORE);
-            return U.SetForegroundWindow(w.hwnd);
+            if (u.IsIconic(w.hwnd)) u.ShowWindow(w.hwnd, SW_RESTORE);
+            else if (!u.IsWindowVisible(w.hwnd)) u.ShowWindow(w.hwnd, SW_SHOW);
+            return u.SetForegroundWindow(w.hwnd);
         } finally {
-            if (attachedTarget) U.AttachThreadInput(targetThread, fgThread, false);
-            if (attachedThis) U.AttachThreadInput(thisThread, fgThread, false);
+            if (attachedTarget) u.AttachThreadInput(targetThread, fgThread, false);
+            if (attachedThis) u.AttachThreadInput(thisThread, fgThread, false);
         }
     }
 
