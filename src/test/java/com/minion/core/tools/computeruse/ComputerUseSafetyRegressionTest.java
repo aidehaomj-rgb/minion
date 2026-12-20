@@ -116,6 +116,42 @@ public class ComputerUseSafetyRegressionTest {
         assertTrue(logs.toString(), logs.toString().contains("\"x\":7"));
     }
 
+    @Test public void windowObservationsBindTheirTargetAndValidateWithoutTheForegroundFingerprint() {
+        ComputerUseSession session = new ComputerUseSession();
+        ComputerUseSession.Observation bound = session.observeWindow(new Rectangle(0, 0, 100, 100), 1.0, 0x1234L, 55, "后台窗口");
+        assertEquals(0x1234L, bound.targetHandle);
+        assertEquals(55, bound.targetPid);
+        assertEquals("后台窗口", bound.targetTitle);
+        assertNull("绑定目标窗口的观察可以直接用于后台静默校验", session.validateBackground(bound, 0x1234L));
+        assertTrue("句柄不一致必须拒绝", session.validateBackground(bound, 0x9999L).contains("不一致"));
+        assertNotNull("没有目标窗口句柄的截图观察不能用于后台静默", session.validateBackground(
+                session.observe(new Rectangle(0, 0, 10, 10), 1.0), 0x1234L));
+        ComputerUseSession.Observation second = session.observeWindow(new Rectangle(0, 0, 10, 10), 1.0, 0x2222L, 1, "另一个");
+        session.consume(second);
+        assertNotNull("已消费的观察必须拒绝", session.validateBackground(second, 0x2222L));
+    }
+
+    @Test public void internalOverlaysAreFilteredOutOfWindowLookups() {
+        com.sun.jna.Pointer handle = new com.sun.jna.Pointer(0x7a7a);
+        Win32Gui.WindowInfo fake = new Win32Gui.WindowInfo(handle, "Minion 操控边框", 7, 0, 0, 10, 10);
+        Win32Gui.registerInternalOverlay(handle);
+        try {
+            assertTrue(Win32Gui.isInternalOverlay(handle));
+            java.util.List<Win32Gui.WindowInfo> raw = new java.util.ArrayList<Win32Gui.WindowInfo>();
+            raw.add(fake);
+            assertTrue("可见窗口清单过滤内部浮窗", Win32Gui.filterInternalOverlays(raw).isEmpty());
+            assertNull("topLevelWindow 过滤内部浮窗", Win32Gui.topLevelWindow(handle, ignored -> fake));
+            assertNull("foregroundWindow 过滤内部浮窗",
+                    Win32Gui.foregroundWindow(handle, ignored -> fake));
+        } finally {
+            Win32Gui.unregisterInternalOverlay(handle);
+        }
+        assertFalse(Win32Gui.isInternalOverlay(handle));
+        assertEquals(1, Win32Gui.filterInternalOverlays(java.util.Collections.singletonList(fake)).size());
+        assertSame(fake, Win32Gui.topLevelWindow(handle, ignored -> fake));
+        assertSame(fake, Win32Gui.foregroundWindow(handle, ignored -> fake));
+    }
+
     private static JsonObject args(String action) {
         JsonObject args = new JsonObject(); args.addProperty("action", action); return args;
     }

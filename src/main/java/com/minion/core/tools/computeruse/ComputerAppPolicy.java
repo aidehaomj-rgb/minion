@@ -7,26 +7,55 @@ import java.util.function.Supplier;
 final class ComputerAppPolicy {
     private final Supplier<List<String>> approved, denied;
     private final Supplier<String> foregroundPath;
+    private final java.util.function.LongFunction<String> windowPath;
 
-    ComputerAppPolicy(ComputerUseConfig config) { this(config, Win32Gui::foregroundProcessPath); }
+    ComputerAppPolicy(ComputerUseConfig config) { this(config, Win32Gui::foregroundProcessPath, Win32Gui::windowProcessPath); }
     ComputerAppPolicy(ComputerUseConfig config, Supplier<String> foregroundPath) {
-        this(() -> config.approvedApps, () -> config.deniedApps, foregroundPath);
+        this(config, foregroundPath, Win32Gui::windowProcessPath);
+    }
+    ComputerAppPolicy(ComputerUseConfig config, Supplier<String> foregroundPath,
+                      java.util.function.LongFunction<String> windowPath) {
+        this(() -> config.approvedApps, () -> config.deniedApps, foregroundPath, windowPath);
     }
     ComputerAppPolicy(List<String> approved, List<String> denied, Supplier<String> foregroundPath) {
-        this(() -> approved, () -> denied, foregroundPath);
+        this(approved, denied, foregroundPath, Win32Gui::windowProcessPath);
     }
-    private ComputerAppPolicy(Supplier<List<String>> approved, Supplier<List<String>> denied, Supplier<String> foregroundPath) {
+    ComputerAppPolicy(List<String> approved, List<String> denied, Supplier<String> foregroundPath,
+                      java.util.function.LongFunction<String> windowPath) {
+        this(() -> approved, () -> denied, foregroundPath, windowPath);
+    }
+    private ComputerAppPolicy(Supplier<List<String>> approved, Supplier<List<String>> denied,
+                              Supplier<String> foregroundPath, java.util.function.LongFunction<String> windowPath) {
         this.approved = approved; this.denied = denied; this.foregroundPath = foregroundPath;
+        this.windowPath = windowPath == null ? handle -> "" : windowPath;
     }
 
     boolean restricted() { return !normalized(approved.get()).isEmpty() || !normalized(denied.get()).isEmpty(); }
     String problem() {
+        return problemForPath(foregroundPath == null ? "" : foregroundPath.get());
+    }
+
+    /** 按给定的 exe 真实路径核对应用名单；空路径 / 读不到身份一律拒绝（fail-closed）。 */
+    String problemForPath(String exePath) {
+        return problemForPath(exePath, "当前前台程序");
+    }
+
+    /** 按目标窗口的进程身份核对应用名单（后台静默操作不得只查前台进程）；空句柄 / 空路径 fail-closed。 */
+    String problemForWindow(long hwnd) {
+        if (hwnd <= 0) return problemForPath("", "目标窗口");
+        String path;
+        try { path = windowPath == null ? "" : windowPath.apply(hwnd); }
+        catch (RuntimeException unreadable) { path = ""; }
+        return problemForPath(path, "目标窗口");
+    }
+
+    private String problemForPath(String exePath, String subject) {
         List<String> allow = normalized(approved.get()), block = normalized(denied.get());
         if (allow.isEmpty() && block.isEmpty()) return null;
-        String path = normalize(foregroundPath == null ? "" : foregroundPath.get());
-        if (path.isEmpty()) return "当前前台程序的 exe 真实路径无法核验，应用级策略下写动作未执行";
-        if (block.contains(path)) return "当前程序已被 computerUse.deniedApps 拒绝：" + path;
-        if (!allow.isEmpty() && !allow.contains(path)) return "当前程序不在 computerUse.approvedApps：" + path;
+        String path = normalize(exePath == null ? "" : exePath);
+        if (path.isEmpty()) return subject + "的 exe 真实路径无法核验，应用级策略下写动作未执行";
+        if (block.contains(path)) return subject + "已被 computerUse.deniedApps 拒绝：" + path;
+        if (!allow.isEmpty() && !allow.contains(path)) return subject + "不在 computerUse.approvedApps：" + path;
         return null;
     }
 

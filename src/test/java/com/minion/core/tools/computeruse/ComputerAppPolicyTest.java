@@ -58,4 +58,25 @@ public class ComputerAppPolicyTest {
         assertFalse(result.ok); assertTrue(result.noSideEffect);
         assertTrue(result.output.contains("approvedApps"));
     }
+
+    @Test public void backgroundPolicyChecksTheTargetProcessAndFailsClosedOnEmptyIdentity() throws Exception {
+        String good = tmp.newFile("good.exe").getAbsolutePath();
+        String bad = tmp.newFile("bad.exe").getAbsolutePath();
+        ComputerAppPolicy allowGood = new ComputerAppPolicy(Arrays.asList(good), Collections.<String>emptyList(),
+                () -> bad, hwnd -> hwnd == 77L ? good : "");
+        assertNull("目标窗口进程在白名单里：允许", allowGood.problemForWindow(77L));
+        assertTrue("目标窗口进程查不到：拒绝", allowGood.problemForWindow(78L).contains("无法核验"));
+        assertTrue("空句柄：拒绝", allowGood.problemForWindow(0L).contains("无法核验"));
+        assertTrue("前台不在白名单：照旧拒绝", allowGood.problem().contains("approvedApps"));
+
+        ComputerAppPolicy denyBad = new ComputerAppPolicy(Collections.<String>emptyList(), Arrays.asList(bad),
+                () -> good, hwnd -> bad);
+        assertTrue(denyBad.problemForWindow(1L).contains("deniedApps"));
+        assertTrue(denyBad.problemForPath("").contains("无法核验"));
+
+        ComputerAppPolicy unrestricted = new ComputerAppPolicy(Collections.<String>emptyList(),
+                Collections.<String>emptyList(), () -> "", hwnd -> "");
+        assertNull("空名单不限制", unrestricted.problemForWindow(123L));
+        assertNull("空名单不限制", unrestricted.problemForPath(""));
+    }
 }

@@ -16,6 +16,7 @@ public final class ComputerUseSession {
     static final long OBSERVATION_REUSE_MS = 10000;
     private final java.util.function.LongSupplier clock;
     private final java.util.function.Supplier<String> appIdentity;
+    private volatile java.util.function.Supplier<String> foreground = Win32Gui::foregroundFingerprint;
     private final ThreadLocal<Integer> batchDepth = new ThreadLocal<Integer>();
     public ComputerUseSession() { this(System::currentTimeMillis, Win32Gui::foregroundProcessPath); }
     ComputerUseSession(java.util.function.LongSupplier clock) { this(clock, Win32Gui::foregroundProcessPath); }
@@ -54,21 +55,39 @@ public final class ComputerUseSession {
         public final Rectangle region;
         public final double scale;
         public final int imageWidth, imageHeight;
+        /** 目标窗口绑定（后台静默观察用；Screen 截图 / 多区域观察没有目标窗口则为 0/0/空串）。 */
+        public final long targetHandle;
+        public final int targetPid;
+        public final String targetTitle;
         private final String foreground;
         private final long createdAt;
 
-        private Observation(String id, Rectangle region, double scale, int imageWidth, int imageHeight, String foreground, long createdAt) {
+        private Observation(String id, Rectangle region, double scale, int imageWidth, int imageHeight, String foreground,
+                            long targetHandle, int targetPid, String targetTitle, long createdAt) {
             this.id = id;
             this.region = new Rectangle(region);
             this.scale = scale;
             this.imageWidth = imageWidth;
             this.imageHeight = imageHeight;
+            this.targetHandle = targetHandle;
+            this.targetPid = targetPid;
+            this.targetTitle = targetTitle == null ? "" : targetTitle;
             this.foreground = foreground == null ? "" : foreground;
             this.createdAt = createdAt;
         }
     }
 
     public AtomicInteger actionCounter() { return actions; }
+
+    /** 单测注入前台指纹（默认就是 Win32Gui.foregroundFingerprint）；后台静默不依赖它，前台校验用它。 */
+    void setForegroundFingerprint(java.util.function.Supplier<String> supplier) {
+        this.foreground = supplier == null ? Win32Gui::foregroundFingerprint : supplier;
+    }
+
+    private String currentForeground() {
+        try { return foreground == null ? "" : foreground.get(); }
+        catch (RuntimeException unavailable) { return ""; }
+    }
 
     Observation observe(Rectangle region, double scale) {
         int width = Math.max(1, (int) Math.round(region.width / scale));
@@ -78,22 +97,40 @@ public final class ComputerUseSession {
 
     synchronized Observation observe(Rectangle region, double scale, int imageWidth, int imageHeight) {
         Observation observation = new Observation("obs-" + revisions.incrementAndGet(), region, scale,
-                imageWidth, imageHeight, Win32Gui.foregroundFingerprint(), clock.getAsLong());
+                imageWidth, imageHeight, currentForeground(), 0, 0, "", clock.getAsLong());
         latest = observation;
         observations.clear(); observations.put(observation.id, observation);
         inputTarget = new InputTarget("input-" + revisions.incrementAndGet(), observation.foreground);
         return observation;
     }
 
+    /** 绑定目标窗口的观察（Window ui_tree / ui_find）：之后 background=true 的控件动作按 targetHandle 核验，不要求前台指纹一致。 */
+    synchronized Observation observeWindow(Rectangle region, double scale, int imageWidth, int imageHeight,
+                                           long targetHandle, int targetPid, String targetTitle) {
+        Observation observation = new Observation("obs-" + revisions.incrementAndGet(), region, scale,
+                imageWidth, imageHeight, currentForeground(), targetHandle, targetPid, targetTitle, clock.getAsLong());
+        latest = observation;
+        observations.clear(); observations.put(observation.id, observation);
+        inputTarget = new InputTarget("input-" + revisions.incrementAndGet(), observation.foreground);
+        return observation;
+    }
+
+    Observation observeWindow(Rectangle region, double scale, long targetHandle, int targetPid, String targetTitle) {
+        int width = Math.max(1, (int) Math.round(region.width / scale));
+        int height = Math.max(1, (int) Math.round(region.height / scale));
+        return observeWindow(region, scale, width, height, targetHandle, targetPid, targetTitle);
+    }
+
     synchronized Observation[] observeBatch(Rectangle[] regions, double[] scales, int[] widths, int[] heights) {
         if (regions == null || scales == null || widths == null || heights == null || regions.length == 0
                 || regions.length != scales.length || regions.length != widths.length || regions.length != heights.length)
             throw new IllegalArgumentException("多区域观察参数不一致");
-        String foreground = Win32Gui.foregroundFingerprint();
+        String foreground = currentForeground();
         Observation[] created = new Observation[regions.length];
         observations.clear();
         for (int i = 0; i < regions.length; i++) {
-            created[i] = new Observation("obs-" + revisions.incrementAndGet(), regions[i], scales[i], widths[i], heights[i], foreground, clock.getAsLong());
+            created[i] = new Observation("obs-" + revisions.incrementAndGet(), regions[i], scales[i], widths[i], heights[i],
+                    foreground, 0, 0, "", clock.getAsLong());
             observations.put(created[i].id, created[i]);
         }
         latest = created[created.length - 1];
@@ -106,7 +143,7 @@ public final class ComputerUseSession {
     String currentInputTargetId() { InputTarget current = inputTarget; return current == null ? "" : current.id; }
 
     InputTarget bindInputTarget() {
-        InputTarget target = new InputTarget("input-" + revisions.incrementAndGet(), Win32Gui.foregroundFingerprint());
+        InputTarget target = new InputTarget("input-" + revisions.incrementAndGet(), currentForeground());
         inputTarget = target;
         return target;
     }
@@ -115,7 +152,7 @@ public final class ComputerUseSession {
         InputTarget target = inputTarget;
         if (target == null || id == null || !target.id.equals(id.trim()))
             return "缺少有效的 inputTargetId，或它已被新的观察取代；请先 Screen 截图、Mouse 点击或 Window activate 取得当前目标";
-        String current = Win32Gui.foregroundFingerprint();
+        String current = currentForeground();
         if (target.foreground.isEmpty() || !target.foreground.equals(current))
             return "键盘目标窗口已变化或当前没有可核验的前台窗口；输入未执行，请重新观察并取得 inputTargetId";
         return null;
@@ -131,9 +168,23 @@ public final class ComputerUseSession {
             return "缺少有效的 observationId，或该截图已被后续操作作废；请先重新调用 Screen(action=screenshot)";
         if (observations.get(observation.id) != observation)
             return "截图观察已过期；请先重新截图，不能复用旧坐标";
-        String current = Win32Gui.foregroundFingerprint();
+        String current = currentForeground();
         if (!observation.foreground.equals(current))
             return "截图后的前台窗口已变化，拒绝按旧坐标操作；请先重新截图";
+        return null;
+    }
+
+    /** 后台静默观察核验：观察必须有效未过期未消费，且绑定的是同一个目标窗口句柄；不要求前台指纹一致。 */
+    synchronized String validateBackground(Observation observation, long expectedHandle) {
+        if (observation == null)
+            return "缺少有效的 observationId，或该观察已被后续操作作废；请先重新调用 Window(action=ui_tree)";
+        if (observations.get(observation.id) != observation)
+            return "控件树观察已过期；请先重新 Window(action=ui_tree)，不能复用旧观察";
+        if (expectedHandle <= 0 || observation.targetHandle <= 0)
+            return "目标窗口句柄缺失，无法核验后台静默观察；请重新 Window(action=ui_tree, hwnd=...)";
+        if (observation.targetHandle != expectedHandle)
+            return "观察绑定的目标窗口句柄（0x" + Long.toHexString(observation.targetHandle)
+                    + "）与本次目标窗口（0x" + Long.toHexString(expectedHandle) + "）不一致；请重新 ui_tree";
         return null;
     }
 
@@ -310,7 +361,7 @@ public final class ComputerUseSession {
         if (grant.application()) {
             String current = ComputerAppPolicy.normalize(appIdentity.get());
             if (current.isEmpty() || !current.equals(grant.appPath)) { grant = null; return null; }
-        } else if (!grant.foreground.equals(Win32Gui.foregroundFingerprint())) {
+        } else if (!grant.foreground.equals(currentForeground())) {
             grant = null; return null;
         }
         return grant;
@@ -318,5 +369,22 @@ public final class ComputerUseSession {
 
     private static String text(JsonObject args, String key) {
         return args != null && args.has(key) && args.get(key).isJsonPrimitive() ? args.get(key).getAsString().trim() : "";
+    }
+
+    /** 标量布尔 background 参数：缺失 / JsonNull = false；数组 / 对象返回 null 让调用方 fail-closed。 */
+    static Boolean backgroundFlag(JsonObject args) {
+        if (args == null || !args.has("background")) return Boolean.FALSE;
+        com.google.gson.JsonElement value = args.get("background");
+        if (value == null || value.isJsonNull()) return Boolean.FALSE;
+        if (!value.isJsonPrimitive()) return null;
+        return Boolean.valueOf(com.minion.core.tools.ToolArguments.bool(args, "background", false));
+    }
+
+    /** 物理输入工具（Mouse / Keyboard / LaunchApp）禁止后台静默：返回拒绝原因，放行返回 null。 */
+    static String backgroundRejection(String toolName, JsonObject args) {
+        Boolean flag = backgroundFlag(args);
+        if (flag == null) return "background 参数必须是布尔标量（true/false），不接受数组 / 对象；未执行";
+        if (!flag) return null;
+        return toolName + " 不支持 background=true 后台静默（需要物理输入或依赖前台焦点）；请在前台确认后执行";
     }
 }

@@ -107,8 +107,37 @@ public final class Win32Gui {
     private static final int MF_BYPOSITION = 0x0400, MF_GRAYED = 0x1, MF_DISABLED = 0x2;
     private static final int WM_GETTEXT = 0x000D, WM_SETTEXT = 0x000C, SMTO_ABORTIFHUNG = 0x0002, GA_ROOT = 2;
     private static final Pointer HWND_TOPMOST = new Pointer(-1), HWND_NOTOPMOST = new Pointer(-2);
+    /** 内部浮窗（桌面操控边框提示）：不属于用户的可见窗口，枚举 / 前台 / 按句柄查询一律排除。 */
+    private static final java.util.Set<Long> INTERNAL_OVERLAYS =
+            java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Long, Boolean>());
 
     public static boolean available() { return U != null; }
+
+    /** 登记一个内部浮窗句柄（桌面操控边框提示用）。 */
+    public static void registerInternalOverlay(Pointer hwnd) {
+        if (hwnd != null) registerInternalOverlay(Pointer.nativeValue(hwnd));
+    }
+    public static void registerInternalOverlay(long handle) {
+        if (handle > 0) INTERNAL_OVERLAYS.add(handle);
+    }
+    public static void unregisterInternalOverlay(Pointer hwnd) {
+        if (hwnd != null) unregisterInternalOverlay(Pointer.nativeValue(hwnd));
+    }
+    public static void unregisterInternalOverlay(long handle) {
+        if (handle > 0) INTERNAL_OVERLAYS.remove(handle);
+    }
+    public static boolean isInternalOverlay(Pointer hwnd) {
+        return hwnd != null && isInternalOverlay(Pointer.nativeValue(hwnd));
+    }
+    public static boolean isInternalOverlay(long handle) {
+        return handle > 0 && INTERNAL_OVERLAYS.contains(handle);
+    }
+    static List<WindowInfo> filterInternalOverlays(List<WindowInfo> windows) {
+        List<WindowInfo> out = new ArrayList<WindowInfo>();
+        if (windows == null) return out;
+        for (WindowInfo w : windows) if (w != null && !isInternalOverlay(w.hwnd)) out.add(w);
+        return out;
+    }
 
     /** C5 审计：前台窗口标题；非 Windows/无前台/异常返回空串（绝不抛出，审计不得致败） */
     public static String foregroundTitle() {
@@ -140,12 +169,16 @@ public final class Win32Gui {
 
     /** 前台进程的可执行文件真实身份；查询失败返回空串，应用级名单据此失败关闭。 */
     public static String foregroundProcessPath() {
-        if (U == null || K == null) return "";
+        WindowInfo foreground = foregroundWindow();
+        return foreground == null ? "" : processPath(foreground.pid);
+    }
+
+    /** 指定 PID 的 exe 真实路径；查询失败 / 非 Windows / 无效 PID 返回空串（调用方 fail-closed）。 */
+    public static String processPath(int pid) {
+        if (K == null || pid <= 0) return "";
         Pointer process = null;
         try {
-            WindowInfo foreground = foregroundWindow();
-            if (foreground == null) return "";
-            process = K.OpenProcess(0x1000, false, foreground.pid);
+            process = K.OpenProcess(0x1000, false, pid);
             if (process == null) return "";
             char[] buffer = new char[32768];
             IntByReference length = new IntByReference(buffer.length);
@@ -156,6 +189,46 @@ public final class Win32Gui {
             return "";
         } finally {
             if (process != null) try { K.CloseHandle(process); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** 指定窗口所属进程的 exe 真实路径；窗口/句柄无效或无权限返回空串。 */
+    public static String windowProcessPath(long handle) {
+        if (U == null || K == null || handle <= 0) return "";
+        try {
+            IntByReference pid = new IntByReference();
+            U.GetWindowThreadProcessId(new Pointer(handle), pid);
+            return processPath(pid.getValue());
+        } catch (Throwable unavailable) {
+            return "";
+        }
+    }
+    public static String windowProcessPath(Pointer hwnd) {
+        return hwnd == null ? "" : windowProcessPath(Pointer.nativeValue(hwnd));
+    }
+
+    /** 安全包装：句柄是否仍是有效窗口。非 Windows / 空句柄 / 异常一律 false。 */
+    public static boolean isWindow(Pointer hwnd) {
+        if (U == null || hwnd == null) return false;
+        try { return U.IsWindow(hwnd); }
+        catch (Throwable unavailable) { return false; }
+    }
+
+    /** 安全包装：窗口是否已最小化。非 Windows / 空句柄 / 异常一律 false。 */
+    public static boolean isIconic(Pointer hwnd) {
+        if (U == null || hwnd == null) return false;
+        try { return U.IsIconic(hwnd); }
+        catch (Throwable unavailable) { return false; }
+    }
+
+    /** child 的顶层根窗口是不是 root（WM_SETTEXT 归属核验：不能写到别的窗口里的控件）。 */
+    public static boolean belongsToRoot(Pointer child, Pointer root) {
+        if (U == null || child == null || root == null) return false;
+        try {
+            Pointer top = U.GetAncestor(child, GA_ROOT);
+            return top != null && top.equals(root);
+        } catch (Throwable unavailable) {
+            return false;
         }
     }
 
@@ -190,7 +263,7 @@ public final class Win32Gui {
                 return true;
             }
         }, null);
-        return out;
+        return filterInternalOverlays(out);
     }
 
     static List<WindowInfo> matchingWindows(List<WindowInfo> windows, String titlePart) {
@@ -211,10 +284,19 @@ public final class Win32Gui {
         if (U == null) return null;
         try {
             Pointer foreground = U.GetForegroundWindow();
-            return foreground == null ? null : describe(foreground);
+            return foregroundWindow(foreground, new WindowResolver() {
+                @Override public WindowInfo resolve(long handle) { return describe(new Pointer(handle)); }
+            });
         } catch (Throwable unavailable) {
             return null;
         }
+    }
+    interface WindowResolver { WindowInfo resolve(long handle); }
+    static WindowInfo foregroundWindow(Pointer foreground, WindowResolver resolver) {
+        if (foreground == null || isInternalOverlay(foreground)) return null;
+        if (resolver == null) return null;
+        try { return resolver.resolve(Pointer.nativeValue(foreground)); }
+        catch (Throwable unavailable) { return null; }
     }
 
     /** 按句柄取顶层窗口的信息；句柄无效，或它只是某个窗口的子窗口时返回 null。 */
@@ -222,11 +304,21 @@ public final class Win32Gui {
         if (U == null || handle <= 0) return null;
         try {
             Pointer hwnd = new Pointer(handle);
-            Pointer root = U.GetAncestor(hwnd, GA_ROOT);
-            return root == null || !root.equals(hwnd) ? null : describe(hwnd);
+            return topLevelWindow(hwnd, new WindowResolver() {
+                @Override public WindowInfo resolve(long ignored) {
+                    Pointer root = U.GetAncestor(new Pointer(ignored), GA_ROOT);
+                    return root == null || !root.equals(new Pointer(ignored)) ? null : describe(new Pointer(ignored));
+                }
+            });
         } catch (Throwable unavailable) {
             return null;
         }
+    }
+    static WindowInfo topLevelWindow(Pointer hwnd, WindowResolver resolver) {
+        if (hwnd == null || isInternalOverlay(hwnd)) return null;
+        if (resolver == null) return null;
+        try { return resolver.resolve(Pointer.nativeValue(hwnd)); }
+        catch (Throwable unavailable) { return null; }
     }
 
     private static WindowInfo describe(Pointer hwnd) {
