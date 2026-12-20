@@ -29,7 +29,7 @@ import static org.junit.Assert.*;
  * 这里不冒充 Chrome：页面脚本真的看到了什么在 BrowserWaitActionsTest。
  */
 public class BrowserWaitActionsFlowTest {
-    private static final Pattern SELECTOR = Pattern.compile("d\\.querySelectorAll\\(\"([^\"]*)\"\\)");
+    private static final Pattern SELECTOR = Pattern.compile("deepQueryAll\\((?:d|document),\"([^\"]*)\"\\)");
     private static final String LOGIN_PAGE = "http://oa/login";
 
     /** 一类探测的代答：按先后给，用完了一直给最后一个；IOException 表示这一条命令本身失败 */
@@ -311,7 +311,7 @@ public class BrowserWaitActionsFlowTest {
         steps(fake.text, scene("found", true));
         ok("action", "wait_text", "value", "x", "frameSelector", "#fr");
         String expression = fake.last("kind:'wait_text'");
-        assertTrue(expression, expression.contains("document.querySelectorAll(\"#fr\")") && expression.contains("选择器不是frame"));
+        assertTrue(expression, expression.contains("deepQueryAll(document,\"#fr\")") && expression.contains("选择器不是frame"));
     }
 
     // ===================== wait_gone =====================
@@ -324,7 +324,7 @@ public class BrowserWaitActionsFlowTest {
         assertEquals(0, number(hit, "shown"));
         assertEquals("wait_gone", str(hit, "action"));
         String expression = fake.last("kind:'wait_gone'");
-        assertTrue(expression, expression.contains("d.querySelectorAll(\".mask\")"));
+        assertTrue(expression, expression.contains("deepQueryAll(d,\".mask\")"));
         assertTrue("不占位置 / 不可见 / 透明算消失: " + expression, expression.contains("getComputedStyle") && expression.contains("opacity"));
         // 探针自己的 visible() 本来就看视口（那是别的动作在用）；「消失」用的 shown() 不看
         String shown = expression.substring(expression.indexOf("function shown(x){"));

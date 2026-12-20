@@ -135,7 +135,7 @@ public class BrowserSnapshotSessionTest {
                     value.addProperty("executed", true);
                     value.addProperty("date", dateField);
                     if (dateField) value.addProperty("type", "date");
-                } else if (fn.contains("focused:x.activeElement===e")) {
+                } else if (fn.contains("focused:deepActive(x)===e")) {
                     prepareScript = fn;
                     value.addProperty("executed", true);
                     value.addProperty("focused", true);

@@ -234,8 +234,10 @@ public final class BrowserPolicy {
      * 选择器不合法时回 executed=false + error，由调用方按「配置有误」拒绝。</p>
      */
     static final String DANGER_ON_NODE = "function(texts,sels){texts=JSON.parse(texts);sels=JSON.parse(sels);"
+            + "function up(n){if(!n)return null;var p=n.parentElement||null;if(p)return p;"
+            + "try{var r=n.getRootNode&&n.getRootNode();if(r&&r.host)return r.host;}catch(e){}return null;}"
             + "var el=this,control=null,node=el,stop='button,a,[role=button],[role=menuitem],[role=option],input,label,summary';"
-            + "for(var i=0;node&&i<10;i++,node=node.parentElement){if(node.matches&&node.matches(stop)){control=node;break;}}"
+            + "for(var i=0;node&&i<10;i++,node=up(node)){if(node.matches&&node.matches(stop)){control=node;break;}}"
             + "var target=control||el,doc=target.ownerDocument||document,cs=doc.defaultView.getComputedStyle(target),shown=cs.display!=='none'&&cs.visibility!=='hidden'&&cs.visibility!=='collapse';"
             + "var words=[];if(shown){var t=String(target.innerText||'').replace(/\\s+/g,' ').trim();if(t)words.push(t);"
             + "if(target.tagName==='INPUT'&&target.type!=='password'&&target.type!=='hidden'){var v=String(target.value||'').trim();if(v)words.push(v);}"

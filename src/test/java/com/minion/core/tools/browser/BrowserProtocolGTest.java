@@ -34,7 +34,7 @@ public class BrowserProtocolGTest {
                     if(expr.equals("document.readyState"))remote.addProperty("value","complete");
                     else if(expr.contains("e.click();")){clicks.incrementAndGet();remote.add("value",args("{executed:true}"));}
                     else if(expr.contains("return info;")){
-                        boolean visible=!expr.contains("d.querySelectorAll(\"#done\")")||clicks.get()>0;
+                        boolean visible=!expr.contains("deepQueryAll(d,\"#done\")")||clicks.get()>0;
                         JsonObject scene=args("{pageVersion:'doc-v1',visible:true,interactive:true,matches:1,disabled:false,authRequired:false,text:'READY saved'}");scene.addProperty("visible",visible);scene.addProperty("url",pageUrl);remote.add("value",scene);
                     }else remote.addProperty("value",true);
                     result.add("result",remote);

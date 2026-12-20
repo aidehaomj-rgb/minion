@@ -344,7 +344,7 @@ public class BrowserToolsTest {
                 scene.addProperty("pageVersion", "page-v1");
                 scene.addProperty("title", "demo");
                 scene.addProperty("url", "http://127.0.0.1/demo");
-                boolean receipt = expression.contains("d.querySelectorAll(\"#done\")");
+            boolean receipt = expression.contains("deepQueryAll(d,\"#done\")");
                 scene.addProperty("visible", receipt ? clicked && !explicitFailure : true);
                 scene.addProperty("interactive", true);
                 scene.addProperty("authRequired", auth);

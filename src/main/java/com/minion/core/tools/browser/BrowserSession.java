@@ -1405,6 +1405,83 @@ public class BrowserSession {
         return String.valueOf(result.get("value"));
     }
 
+    /** M2 余项（extract_content / read_all）用的只读脚本前置：和 inspect 一样确保连接、域和页面辅助已就绪 */
+    synchronized void preparePageScript() throws IOException {
+        ensureConnected();
+        enableDomains();
+        ensureHelper();
+    }
+
+    /** 只读探测脚本：可带对象组、可按值或返回远程对象句柄；失败时抛 JS 异常并附最近 console 错误 */
+    synchronized JsonObject evaluateScript(String expression, String objectGroup, boolean returnByValue) throws IOException {
+        preparePageScript();
+        JsonObject params = new JsonObject();
+        params.addProperty("expression", expression);
+        params.addProperty("returnByValue", returnByValue);
+        if (objectGroup != null && !objectGroup.isEmpty()) params.addProperty("objectGroup", objectGroup);
+        return scriptResult(cmd("Runtime.evaluate", params));
+    }
+
+    /** 在当前页签会话里对远程对象调用函数（可返回对象句柄或按值返回） */
+    synchronized JsonObject callOnResult(String objectId, String objectGroup, String functionDeclaration,
+                                         boolean returnByValue, String... args) throws IOException {
+        preparePageScript();
+        JsonObject call = new JsonObject();
+        call.addProperty("objectId", objectId);
+        if (objectGroup != null && !objectGroup.isEmpty()) call.addProperty("objectGroup", objectGroup);
+        call.addProperty("returnByValue", returnByValue);
+        call.addProperty("functionDeclaration", functionDeclaration);
+        if (args != null && args.length > 0) {
+            JsonArray list = new JsonArray();
+            for (String arg : args) { JsonObject one = new JsonObject(); one.addProperty("value", arg); list.add(one); }
+            call.add("arguments", list);
+        }
+        return scriptResult(cmd("Runtime.callFunctionOn", call));
+    }
+
+    /** 当前页签会话里远程对象的自有属性（读记录元素句柄用） */
+    synchronized JsonObject objectProperties(String objectId, String objectGroup) throws IOException {
+        JsonObject params = new JsonObject();
+        params.addProperty("objectId", objectId);
+        params.addProperty("ownProperties", true);
+        if (objectGroup != null && !objectGroup.isEmpty()) params.addProperty("objectGroup", objectGroup);
+        return cmd("Runtime.getProperties", params);
+    }
+
+    /** 远程对象对应的 backendNodeId；取不到返回 0（read_all 附 ref 用） */
+    synchronized int backendNodeIdOfObject(String objectId, String objectGroup) throws IOException {
+        JsonObject params = new JsonObject();
+        params.addProperty("objectId", objectId);
+        params.addProperty("depth", 0);
+        if (objectGroup != null && !objectGroup.isEmpty()) params.addProperty("objectGroup", objectGroup);
+        JsonObject described = cmd("DOM.describeNode", params);
+        if (!described.has("node") || !described.get("node").isJsonObject()) return 0;
+        return integer(described.getAsJsonObject("node"), "backendNodeId", 0);
+    }
+
+    synchronized String currentTabSessionId() { return current == null ? "" : current.sessionId; }
+
+    synchronized void releaseScriptGroup(String objectGroup) { releaseScriptGroups(objectGroup, null); }
+
+    synchronized void releaseScriptGroups(String objectGroup, String frameSession) {
+        if (objectGroup == null || objectGroup.isEmpty()) return;
+        if (frameSession != null && !frameSession.isEmpty()) release(objectGroup, frameSession);
+        if (current != null) release(objectGroup, current.sessionId);
+    }
+
+    private JsonObject scriptResult(JsonObject response) throws IOException {
+        if (response != null && response.has("exceptionDetails") && response.get("exceptionDetails").isJsonObject()) {
+            JsonObject detail = response.getAsJsonObject("exceptionDetails");
+            String desc = "";
+            if (detail.has("exception") && detail.get("exception").isJsonObject())
+                desc = value(detail.getAsJsonObject("exception"), "description");
+            if (desc.isEmpty()) desc = value(detail, "text");
+            throw new IOException("JS 异常: " + (desc.isEmpty() ? "页面脚本执行失败" : desc) + consoleErrors(3));
+        }
+        return response != null && response.has("result") && response.get("result").isJsonObject()
+                ? response.getAsJsonObject("result") : new JsonObject();
+    }
+
     /** 截图(路径已由工具层守卫;fullPage=true 时 captureBeyondViewport 截全页) */
     public synchronized String screenshot(String absPath, boolean fullPage) throws IOException {
         byte[] png = capturePng(fullPage);
@@ -1557,7 +1634,8 @@ public class BrowserSession {
     /** 坐标命中元素的危险字样与原生提交检查，和语义点击共用同一段探针。 */
     public synchronized JsonObject dangerProbeAt(double x, double y) throws IOException {
         BrowserPolicy policy = dangerPolicy();
-        String expression = "(function(){var e=document.elementFromPoint(" + x + "," + y + ");if(!e)return {executed:false,error:'no element'};"
+        String expression = "(function(){" + BrowserDom.DEEP_JS
+                + "var e=deepHit(document," + x + "," + y + ");if(!e)return {executed:false,error:'no element'};"
                 + "return (" + BrowserPolicy.DANGER_ON_NODE + ").call(e," + BrowserReliability.js(policy.textsJson())
                 + "," + BrowserReliability.js(policy.selectorsJson()) + ");})()";
         return BrowserReliability.object(inspect(expression));
@@ -1777,20 +1855,9 @@ public class BrowserSession {
     /** selector 在顶层文档里找；给了 frameSelector 就在那个 frame 的文档里找（同源 frame，跨域报错不回退顶层）。 */
     synchronized String uploadUnchecked(String selector, String frame, List<String> files) throws IOException {
         ensureConnected();
-        int node = 0;
-        String objectId = "";
-        if (frame.isEmpty()) {
-            JsonObject doc = cmd("DOM.getDocument", new JsonObject());
-            int root = doc.getAsJsonObject("root").get("nodeId").getAsInt();
-            JsonObject query = new JsonObject(); query.addProperty("nodeId", root); query.addProperty("selector", selector);
-            JsonObject result = cmd("DOM.querySelectorAll", query); JsonArray nodes = result.getAsJsonArray("nodeIds");
-            if (nodes == null || nodes.size() != 1) throw new IOException("上传控件必须唯一匹配: " + selector);
-            node = nodes.get(0).getAsInt();
-        } else {
-            // 直接用远程对象 id：这个会话没取过 DOM.getDocument，requestNode 换出来的 nodeId 是 0
-            objectId = nodeInFrame(frame, selector);
-        }
-        setFiles(current.sessionId, node, 0, objectId, files);
+        // 顶层和 frame 都走页面脚本里的 deepQueryAll：DOM.querySelectorAll 不穿透开放 shadowRoot
+        String objectId = nodeInFrame(frame, selector);
+        setFiles(current.sessionId, 0, 0, objectId, files);
         return "已选择 " + files.size() + " 个文件（尚未验证上传成功，必须核对服务端页面回执）";
     }
 
@@ -1798,7 +1865,7 @@ public class BrowserSession {
     private String nodeInFrame(String frame, String selector) throws IOException {
         JsonObject params = new JsonObject();
         params.addProperty("expression", "(function(){" + BrowserReliability.documentScript(frame)
-                + "var list=d.querySelectorAll(" + BrowserReliability.js(selector) + ");if(list.length!==1)throw Error('上传控件必须唯一匹配');return list[0];})()");
+                + "var list=deepQueryAll(d," + BrowserReliability.js(selector) + ");if(list.length!==1)throw Error('上传控件必须唯一匹配');return list[0];})()");
         JsonObject r = cmd("Runtime.evaluate", params);
         if (r.has("exceptionDetails")) {
             JsonObject detail = r.getAsJsonObject("exceptionDetails");
@@ -2304,8 +2371,10 @@ public class BrowserSession {
 
     public synchronized JsonObject visiblePageText(int maxChars) throws IOException {
         int limit = Math.max(1000, Math.min(maxChars, 50000));
-        String expression = "(function(){var d=document,root=d.querySelector('main')||d.querySelector('article')||d.querySelector('[role=main]')||d.body;"
-                + "var text=root?String(root.innerText||''):'';return {url:location.href,title:document.title,truncated:text.length>" + limit
+        String expression = "(function(){" + BrowserDom.DEEP_JS
+                + "var d=document,root=deepQuery(d,'main')||deepQuery(d,'article')||deepQuery(d,'[role=main]')||d.body;"
+                + "var text=root?String(root.innerText||''):'';if(root&&typeof deepShadowText==='function'){var st=deepShadowText(root);if(st)text+='\\n'+st;}"
+                + "return {url:location.href,title:document.title,truncated:text.length>" + limit
                 + ",text:text.slice(0," + limit + ")};})()";
         return BrowserReliability.object(inspect(expression));
     }
@@ -2454,13 +2523,13 @@ public class BrowserSession {
             + "if(!de||de.scrollHeight-de.clientHeight<2)return out;"
             + "out.push({doc:true,up:Math.max(0,Math.round(de.scrollTop)),down:Math.max(0,Math.round(de.scrollHeight-de.clientHeight-de.scrollTop)),"
             + "left:Math.max(0,Math.round(de.scrollLeft)),right:Math.max(0,Math.round(de.scrollWidth-de.clientWidth-de.scrollLeft))});"
-            + "var all=d.body?d.body.querySelectorAll('*'):[];"
+            + "var all=d.body?deepQueryAll(d.body,'*'):[];"
             + "for(var i=0;i<all.length&&out.length<60;i++){var e=all[i],t=String(e.tagName||'');"
             + "if(t==='TEXTAREA'||t==='SELECT'||t==='SCRIPT'||t==='STYLE')continue;"
             + "var sy=e.scrollHeight-e.clientHeight>1,sx=e.scrollWidth-e.clientWidth>1;if(!sy&&!sx)continue;"
             + "var cs=getComputedStyle(e);if(!((sy&&/(auto|scroll)/.test(cs.overflowY))||(sx&&/(auto|scroll)/.test(cs.overflowX))))continue;"
             + "var b=e.getBoundingClientRect();if(b.width<40||b.height<40)continue;out.push(e);}"
-            + "return out;})()";
+            + BrowserDom.DEEP_JS + "return out;})()";
     /** 在上面那个数组上跑：文档和每个容器的余量（CSS 像素）、容器长什么样 */
     private static final String SCROLLABLE_INFO = "function(){var out={doc:null,items:[]};"
             + "function rem(e){return {up:Math.max(0,Math.round(e.scrollTop)),down:Math.max(0,Math.round(e.scrollHeight-e.clientHeight-e.scrollTop)),"
@@ -2827,7 +2896,7 @@ public class BrowserSession {
     }
 
     /** 把 ref 解析成页面里的对象句柄 */
-    private String resolveAxObject(AccessibilitySnapshot.Ref target, String objectGroup, String frameSession) throws IOException {
+    String resolveAxObject(AccessibilitySnapshot.Ref target, String objectGroup, String frameSession) throws IOException {
         JsonObject resolve = new JsonObject();
         resolve.addProperty("backendNodeId", target.backendNodeId);
         resolve.addProperty("objectGroup", objectGroup);
@@ -3479,7 +3548,8 @@ public class BrowserSession {
         return "function(action,value){"
                 + "var e=this;if(!e||!e.isConnected)return {executed:false,reason:'not_connected'};"
                 + "var x=e.ownerDocument,w=x.defaultView;"
-                + "function visible(el){if(!el||!el.getClientRects().length)return false;for(var n=el;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
+                + "function up(n){if(!n)return null;var p=n.parentElement||null;if(p)return p;try{var r=n.getRootNode&&n.getRootNode();if(r&&r.host)return r.host;}catch(e){}return null;}"
+                + "function visible(el){if(!el||!el.getClientRects().length)return false;for(var n=el;n&&n.nodeType===1;n=up(n)){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
                 + "if(!visible(e))return {executed:false,reason:'not_visible'};"
                 + "var disabled=!!(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]'));"
                 + "if(disabled)return {executed:false,reason:'disabled'};"
@@ -3494,6 +3564,7 @@ public class BrowserSession {
     private static String prepareFunction(boolean append) {
         return "function(action,value){"
                 + "var e=this,x=e.ownerDocument;"
+                + "function deepActive(d){var a=d?d.activeElement:null;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;return a;}"
                 + "if(action==='type'){var ce=!!(e.isContentEditable||e.getAttribute('contenteditable')!==null);"
                 + "var before=(!ce&&e.value!==undefined&&e.value!==null)?String(e.value):String(e.textContent||'');e.focus();"
                 + (append
@@ -3501,7 +3572,7 @@ public class BrowserSession {
                       + "else if(x.defaultView.getSelection){var sg=x.defaultView.getSelection();if(sg){var rg=x.createRange();rg.selectNodeContents(e);rg.collapse(false);sg.removeAllRanges();sg.addRange(rg);}}}catch(err){}"
                     : "if(!ce&&e.select){try{e.select();}catch(err){}}"
                       + "else if(x.defaultView.getSelection){try{x.defaultView.getSelection().selectAllChildren(e);}catch(err){}}")
-                + "return {executed:true,focused:x.activeElement===e,before:before};}"
+                + "return {executed:true,focused:deepActive(x)===e,before:before};}"
                 + "e.scrollIntoView({block:'center',inline:'nearest'});var r=e.getBoundingClientRect();"
                 + "return {executed:true,rect:{x:r.left,y:r.top,width:r.width,height:r.height}};}";
     }
@@ -3539,8 +3610,9 @@ public class BrowserSession {
     /** clear 的准备：聚焦并全选（contenteditable 全选内容） */
     private static String clearPrepareFunction() {
         return "function(){var e=this,x=e.ownerDocument,ce=!!(e.isContentEditable||e.getAttribute('contenteditable')!==null);e.focus();"
+                + "function deepActive(d){var a=d?d.activeElement:null;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;return a;}"
                 + "try{if(!ce&&e.select)e.select();else if(x.defaultView.getSelection)x.defaultView.getSelection().selectAllChildren(e);}catch(err){}"
-                + "return {executed:true,focused:x.activeElement===e};}";
+                + "return {executed:true,focused:deepActive(x)===e};}";
     }
 
     /** insertText("") 之后：补 change 事件、回读；值没空就是没清掉 */
@@ -3553,13 +3625,18 @@ public class BrowserSession {
 
     /** frame 内的命中：这块矩形（frame 自己的坐标系，取自 getBoundingClientRect）中心点最上面的元素得是目标或它的子孙 */
     private static String hitSelfFunction() {
-        return "function(x,y,w,h){var h=this.ownerDocument.elementFromPoint(Number(x)+Number(w)/2,Number(y)+Number(h)/2);"
-                + "return {hit:!!h&&(h===this||this.contains(h))};}";
+        return "function(x,y,w,h){var cx=Number(x)+Number(w)/2,cy=Number(y)+Number(h)/2;"
+                + "var h=this.ownerDocument.elementFromPoint(Number(x)+Number(w)/2,Number(y)+Number(h)/2);"
+                + "while(h&&h.shadowRoot){var n=null;try{n=h.shadowRoot.elementFromPoint?h.shadowRoot.elementFromPoint(cx,cy):null;}catch(e){n=null;}if(!n||n===h)break;h=n;}"
+                + "function contains(a,n){var cur=n,guard=0;while(cur&&guard++<2000){if(cur===a)return true;if(cur.parentNode)cur=cur.parentNode;else if(cur.host)cur=cur.host;else break;}return false;}"
+                + "return {hit:!!h&&(h===this||contains(this,h))};}";
     }
 
     /** 主文档里的命中：这个坐标上必须正是那个 iframe 元素 */
     private static String hitOwnerFunction() {
-        return "function(cx,cy){var h=document.elementFromPoint(Number(cx),Number(cy));return {hit:h===this};}";
+        return "function(cx,cy){var x=Number(cx),y=Number(cy);var h=document.elementFromPoint(x,y);"
+                + "while(h&&h.shadowRoot){var n=null;try{n=h.shadowRoot.elementFromPoint?h.shadowRoot.elementFromPoint(x,y):null;}catch(e){n=null;}if(!n||n===h)break;h=n;}"
+                + "return {hit:h===this};}";
     }
 
     /** 脚本路径（select / scroll_into_view，以及拿不到盒模型时的 click / 聚焦不了的 type） */
@@ -3568,13 +3645,17 @@ public class BrowserSession {
         // 从 arguments[2] 取
         return "function(action,value){"
                 + "var e=this;if(!e||!e.isConnected)return {executed:false,reason:'not_connected'};"
-                + "var w=e.ownerDocument.defaultView;function visible(x){if(!x||!x.getClientRects().length)return false;for(var n=x;n&&n.nodeType===1;n=n.parentElement){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
+                + "var w=e.ownerDocument.defaultView;"
+                + "function up(n){if(!n)return null;var p=n.parentElement||null;if(p)return p;try{var r=n.getRootNode&&n.getRootNode();if(r&&r.host)return r.host;}catch(e){}return null;}"
+                + "function contains(a,n){var cur=n,guard=0;while(cur&&guard++<2000){if(cur===a)return true;if(cur.parentNode)cur=cur.parentNode;else if(cur.host)cur=cur.host;else break;}return false;}"
+                + "function hitAt(d,x,y){if(!d||!d.elementFromPoint)return null;var h=d.elementFromPoint(x,y),guard=0;while(h&&h.shadowRoot&&guard++<50){var n=null;try{n=h.shadowRoot.elementFromPoint?h.shadowRoot.elementFromPoint(x,y):null;}catch(e){n=null;}if(!n||n===h)break;h=n;}return h;}"
+                + "function visible(x){if(!x||!x.getClientRects().length)return false;for(var n=x;n&&n.nodeType===1;n=up(n)){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}return true;}"
                 + "if(!visible(e))return {executed:false,reason:'not_visible'};"
                 + "e.scrollIntoView({block:'center',inline:'nearest'});var r=e.getBoundingClientRect();"
                 + "var disabled=!!(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]'));"
                 + "if(disabled)return {executed:false,reason:'disabled'};"
                 + "var info={tag:String(e.tagName||''),role:String(e.getAttribute('role')||''),text:String(e.innerText||e.textContent||'').slice(0,300),rect:{x:r.left,y:r.top,width:r.width,height:r.height}};"
-                + "if(action==='click'){var hit=e.ownerDocument.elementFromPoint(r.left+r.width/2,r.top+r.height/2);if(!hit||(hit!==e&&!e.contains(hit)))return {executed:false,reason:'covered'};e.click();info.executed=true;return info;}"
+                + "if(action==='click'){var hit=hitAt(e.ownerDocument,r.left+r.width/2,r.top+r.height/2);if(!hit||(hit!==e&&!contains(e,hit)))return {executed:false,reason:'covered'};e.click();info.executed=true;return info;}"
                 + "if(action==='type'){e.focus();var ap=arguments.length>2&&arguments[2]==='append',old=String(e.textContent||'');if(e.isContentEditable||e.getAttribute('contenteditable')!==null){var s=e.ownerDocument.getSelection();if(ap){try{if(s){var rg=e.ownerDocument.createRange();rg.selectNodeContents(e);rg.collapse(false);s.removeAllRanges();s.addRange(rg);}}catch(x){}}else if(s&&s.selectAllChildren){try{s.selectAllChildren(e);}catch(x){}}var ok=false;try{if(e.ownerDocument.execCommand)ok=e.ownerDocument.execCommand('insertText',false,value);}catch(x){}if(!ok)e.textContent=(ap?old:'')+value;}else{var pd=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value');var nv=ap?String(e.value==null?'':e.value)+value:value;if(pd&&pd.set)pd.set.call(e,nv);else e.value=nv;}e.dispatchEvent(new w.Event('input',{bubbles:true}));e.dispatchEvent(new w.Event('change',{bubbles:true}));info.executed=true;return info;}"
                 + "if(action==='select'){if(String(e.tagName)!=='SELECT')return {executed:false,reason:'not_select'};e.focus();e.value=value;if(e.value!==value)return {executed:false,reason:'option_not_found'};e.dispatchEvent(new w.Event('change',{bubbles:true}));info.executed=true;return info;}"
                 + "if(action==='hover'){e.dispatchEvent(new w.MouseEvent('mouseover',{bubbles:true,view:w}));e.dispatchEvent(new w.MouseEvent('mouseenter',{bubbles:false,view:w}));info.executed=true;return info;}"

@@ -90,6 +90,7 @@ public final class AutomationGrants {
      */
     public static final List<String> BROWSER_READ_ACTIONS = Collections.unmodifiableList(Arrays.asList(
             "open", "back", "refresh", "status", "snapshot", "ax_snapshot", "table", "table_export", "links",
+            "extract_content", "read_all",
             "network_idle", "wait", "wait_selector", "wait_text", "wait_url", "wait_gone", "text",
             "download_setup", "download_status", "download_wait",
             "tabs", "new_tab", "switch_tab", "scroll", "scroll_into_view",

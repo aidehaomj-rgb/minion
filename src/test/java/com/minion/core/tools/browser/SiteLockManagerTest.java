@@ -227,7 +227,7 @@ public class SiteLockManagerTest {
     @Test public void onlyActionsThatChangeThePageTakeTheLock() {
         for (String write : new String[]{"click", "type", "select", "upload", "paginate", "select_option", "check", "uncheck", "clear", "press_key"})
             assertTrue(write, SiteLockManager.isWrite(write));
-        for (String read : new String[]{"status", "ax_snapshot", "screenshot", "table", "links", "wait", "wait_text", "wait_url", "wait_selector",
+        for (String read : new String[]{"status", "ax_snapshot", "screenshot", "table", "links", "extract_content", "read_all", "wait", "wait_text", "wait_url", "wait_selector",
                 "open", "refresh", "back", "ensure_login", "resume", "manual_takeover", "dialog_accept", "hover", "scroll_into_view", "page_info", "", null})
             assertFalse(String.valueOf(read), SiteLockManager.isWrite(read));
         assertTrue("动作名不分大小写", SiteLockManager.isWrite("CLICK"));

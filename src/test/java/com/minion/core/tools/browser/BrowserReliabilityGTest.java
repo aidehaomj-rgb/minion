@@ -19,7 +19,7 @@ public class BrowserReliabilityGTest {
             if(expression.contains("e.click();")||expression.contains("pd.set")){
                 actions++;if(failAction)throw new IOException("CDP命令超时，服务端可能已执行");clicked=true;return "{executed:true}";
             }
-            probes++;boolean done=expression.contains("d.querySelectorAll(\"#done\")");boolean visible=done?clicked&&!noReceipt:probes>hiddenProbes;
+            probes++;boolean done=expression.contains("deepQueryAll(d,\"#done\")");boolean visible=done?clicked&&!noReceipt:probes>hiddenProbes;
             JsonObject o=new JsonObject();o.addProperty("pageVersion",version);o.addProperty("visible",visible);o.addProperty("interactive",visible);o.addProperty("disabled",false);o.addProperty("matches",visible?1:0);o.addProperty("authRequired",auth);o.addProperty("text",done?"saved":"anchor");o.addProperty("url","http://127.0.0.1/site");return o.toString();
         }
     }
@@ -44,7 +44,7 @@ public class BrowserReliabilityGTest {
     @Test public void uncertainActionNeedsExplicitReconciliationNotJustResume(){
         SimulatedSession s=new SimulatedSession();s.failAction=true;BrowserActionTool t=new BrowserActionTool(s);t.execute(click());JsonObject a=args("{action:'resume',selector:'#loggedIn',userConfirmed:true}");a.addProperty("resumeToken",s.automationState().get("resumeToken").getAsString());assertFalse(t.execute(a).ok);a.addProperty("resolution","applied");assertTrue(t.execute(a).ok);assertEquals(1,s.actions);
     }
-    @Test public void iframeIsExplicitAndNeverFallsBackSilently(){SimulatedSession s=new SimulatedSession();ToolResult r=new BrowserActionTool(s).execute(args("{action:'wait_selector',selector:'#button',frameSelector:'#reportFrame',timeoutMs:100}"));assertTrue(r.output,r.ok);assertTrue(s.lastExpression.contains("document.querySelectorAll(\"#reportFrame\")"));assertTrue(s.lastExpression.contains("跨域或未就绪frame，禁止回退顶层"));}
+    @Test public void iframeIsExplicitAndNeverFallsBackSilently(){SimulatedSession s=new SimulatedSession();ToolResult r=new BrowserActionTool(s).execute(args("{action:'wait_selector',selector:'#button',frameSelector:'#reportFrame',timeoutMs:100}"));assertTrue(r.output,r.ok);assertTrue(s.lastExpression.contains("deepQueryAll(document,\"#reportFrame\")"));assertTrue(s.lastExpression.contains("跨域或未就绪frame，禁止回退顶层"));}
     private JsonObject page(String marker,String... keys){JsonObject o=new JsonObject();o.addProperty("marker",marker);o.addProperty("url","http://127.0.0.1/p"+marker);JsonArray rows=new JsonArray();for(String key:keys){JsonObject r=new JsonObject();r.addProperty("key",key);r.addProperty("text",key);rows.add(r);}o.add("rows",rows);return o;}
     @Test public void repeatedDataPageWithNewPageMarkerIsNotNewCoverage()throws Exception{PaginationEvidence e=new PaginationEvidence();assertTrue(e.add(page("1","a","b")));assertFalse(e.add(page("2","a","b")));JsonObject r=e.report(true,2,4,1);assertEquals(1,r.get("observedPages").getAsInt());assertEquals("failed",r.get("status").getAsString());}
     @Test public void overlappingKeysAreDeduplicatedAndReportedAsFailure()throws Exception{PaginationEvidence e=new PaginationEvidence();e.add(page("1","a","b"));assertFalse(e.add(page("2","b","c")));JsonObject r=e.report(true,2,4,1);assertEquals(3,r.get("uniqueRecords").getAsInt());assertEquals(1,r.getAsJsonArray("duplicateKeys").size());assertEquals("failed",r.get("status").getAsString());}
@@ -56,9 +56,9 @@ public class BrowserReliabilityGTest {
         PagedSession(){super(null,new CdpClient(100,100));}
         @Override synchronized void markFocusStale(){staleMarks++;}
         @Override synchronized String inspect(String expression){
-            if(expression.contains("var cs=d.querySelectorAll"))return "{url:'http://127.0.0.1/p"+page+"',marker:'"+page+"',rows:[{key:'K"+page+"',text:'record"+page+"'}]}";
+            if(expression.contains("var cs=deepQueryAll"))return "{url:'http://127.0.0.1/p"+page+"',marker:'"+page+"',rows:[{key:'K"+page+"',text:'record"+page+"'}]}";
             if(expression.contains("e.click();")){clicks++;if(!unchanged)page++;return "{executed:true}";}
-            boolean next=expression.contains("d.querySelectorAll(\"#next\")");JsonObject o=args("{visible:true,interactive:true,authRequired:false,matches:1,text:'data',disabled:false}");o.addProperty("pageVersion","v"+page);if(next&&page>=2)o.addProperty("disabled",true);return o.toString();
+            boolean next=expression.contains("deepQueryAll(d,\"#next\")");JsonObject o=args("{visible:true,interactive:true,authRequired:false,matches:1,text:'data',disabled:false}");o.addProperty("pageVersion","v"+page);if(next&&page>=2)o.addProperty("disabled",true);return o.toString();
         }
     }
     private JsonObject paginate(){return args("{action:'paginate',selector:'#table',rowSelector:'tr',keyAttribute:'data-id',pageSelector:'#page',nextSelector:'#next',pages:5,expectedPages:2,expectedRecords:2,firstPage:1,timeoutMs:500}");}
