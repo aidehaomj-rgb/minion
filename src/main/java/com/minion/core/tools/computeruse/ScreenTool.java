@@ -65,14 +65,12 @@ public final class ScreenTool implements Tool {
     @Override public String name() { return "Screen"; }
 
     @Override public String description() {
-        return "计算机使用-屏幕（只读）。action=screenshot：全屏或区域截图，图像自动附入你的视觉上下文；"
-                + "返回屏幕实际尺寸、截图尺寸、scale 与 observationId。Mouse 点击/拖拽必须传 observationId，自动换算缩放与区域原点。"
-                + "screenshot 可传 regions=[{x,y,w,h},…]（1–4 个）分别观察主窗口和弹出菜单；同组观察可定位，批次外后续动作后整组作废，批次内同前台 10 秒内可复用。"
-                + "screenshot/ocr 可传 hwnd 指定顶层窗口，优先 PrintWindow，黑帧或失败回退屏幕区域；activate=true 才先激活窗口。"
-                + "action=windows：列出当前可见顶层窗口（标题/PID/位置，按前台到后台排序）。"
-                + "action=ocr：对全屏或区域截图做本地文字识别，每行文字给出可直接点击的屏幕坐标（老客户端按钮没有视觉模型也能定位；psm 3–13）。"
-                + "action=diff：与上次全屏截图逐像素对比，输出变化占比与区域，验证操作是否生效（需先有一次全屏 screenshot）。"
-                + "截图坐标规范：左上角为原点，x 向右 y 向下，单位像素。";
+        return "计算机使用-屏幕（只读）。"
+                + "action=screenshot 全屏/区域截图（可带 regions 1–4 个区域或 hwnd 指定窗口，图像进入视觉上下文），"
+                + "返回实际尺寸、scale 与 observationId，Mouse 必须带该 ID；"
+                + "action=windows 列可见窗口；action=ocr 识别截图文字给坐标；"
+                + "action=diff 与上次全屏截图比对变化。"
+                + "坐标左上原点、像素；activate=true 才先激活（非只读）。";
     }
 
     @Override public JsonObject schema() {

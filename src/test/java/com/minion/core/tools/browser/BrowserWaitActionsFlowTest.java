@@ -393,9 +393,9 @@ public class BrowserWaitActionsFlowTest {
         assertEquals("string", properties.getAsJsonObject("state").get("type").getAsString());
         assertEquals("boolean", properties.getAsJsonObject("regex").get("type").getAsString());
         assertEquals("boolean", properties.getAsJsonObject("gone").get("type").getAsString());
-        String description = tool.description();
+        String description = BrowserActionTool.helpText("wait");
         for (String word : new String[]{"wait_text", "wait_url", "wait_gone", "state=visible|enabled|gone", "regex=true", "gone=true", "elapsedMs"})
-            assertTrue("说明里没有 " + word, description.contains(word));
+            assertTrue("帮助文案里没有 " + word, description.contains(word));
     }
 
     // ===================== 报错怎么处理 =====================

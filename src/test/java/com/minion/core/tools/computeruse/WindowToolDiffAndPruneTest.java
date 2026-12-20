@@ -290,12 +290,14 @@ public class WindowToolDiffAndPruneTest {
         bridge.tree = STANDARD;
         WindowTool t = tool();
         String description = t.description();
-        assertTrue(description, description.contains("默认保留完整树（prune=false）"));
-        assertTrue(description, description.contains("传 prune=true 可剪掉无名无交互的布局容器（保留编辑框类控件）"));
-        assertTrue(description, description.contains("diff=true"));
-        assertTrue(description, description.contains("+ 新增、~ 变化、- 消失"));
-        assertTrue(description, description.contains("切换 prune 不重置 ref，但 diff=true 会回退完整树"));
-        assertTrue(description, description.contains("前一次为 ui_find 局部查找"));
+        assertTrue("M1：Window 常驻描述 ≤250 字符", description.length() <= 250);
+        String prompt = com.minion.core.agent.AgentDefinitions.computer().systemPrompt;
+        assertTrue(prompt, prompt.contains("默认保留完整树（prune=false）"));
+        assertTrue(prompt, prompt.contains("传 prune=true 可剪掉无名无交互的布局容器（保留编辑框类控件）"));
+        assertTrue(prompt, prompt.contains("diff=true"));
+        assertTrue(prompt, prompt.contains("+ 新增、~ 变化、- 消失"));
+        assertTrue(prompt, prompt.contains("切换 prune 不重置 ref，但 diff=true 会回退完整树"));
+        assertTrue(prompt, prompt.contains("前一次为 ui_find 局部查找"));
         JsonObject props = t.schema().getAsJsonObject("properties");
         for (String key : new String[] {"prune", "diff"}) {
             assertTrue(key, props.has(key));

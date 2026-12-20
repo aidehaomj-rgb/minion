@@ -37,7 +37,14 @@ public class BrowserActionTool implements Tool {
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
     @Override public String name() { return "BrowserAction"; }
-    @Override public String description() { return "浏览器语义动作；可先 ax_snapshot 取得 e1..eN（子 iframe 里的节点带 frame 前缀，如 @f1:e12，整页含所有 frame），再用 ref=@e3 点击/输入/悬停/上传并传回 expectedVersion。click 走 CDP 原生鼠标事件、type 走原生文本输入（isTrusted=true）。旧 selector 完全兼容；wait检查真正可见/可交互；click要求版本及receiptSelector，不盲重试。frameSelector必须明确且唯一（跨域不回退）；人工接管后resume需用户确认/令牌/锚点。table_export按selector导出当前表格为新CSV，outputPath须.csv，expectedRecords可选且行数含表头；下载配置≠完成；分页输出覆盖证据。页签：tabs 列出，switch_tab 切换（只影响本会话），new_tab 可带 switch=true 直接用新页签；任何动作可带 targetId 指定页签。弹窗：页面停在 alert/confirm/prompt 上时动作返回 status=waiting_user 和 dialog（type/message/defaultPrompt），不要重复点击；用 dialog_accept（prompt 可带 promptText）或 dialog_dismiss 处理，被它打断的点击会接着核对回执。新窗口：点击打开了新页签时结果带 newTab（targetId/url）和 hint，默认不跟过去；click 带 follow=true 直接切到新页签；switch_tab 也可以传 opener（打开它的页签）或 index（tabs 里第几个，从 1 起）。window.open 被浏览器拦下时结果带 popupBlocked；target=_blank 的链接只能用 ax_click（原生点击），选择器 click 是脚本点击、会被明确拒绝。"+FORM_HELP+WAIT_HELP+EXPORT_HELP+POLICY_HELP+LOGIN_HELP+LOCK_HELP+SITE_HELP+FLOW_HELP+VISUAL_HELP+SNAPSHOT_HELP+CONTENT_HELP; }
+    @Override public String description() {
+        return "浏览器语义动作（只读/写按风险确认）。"
+                + "看/读：status/snapshot/ax_snapshot/extract_content/read_all/table/links/wait*；"
+                + "动：click/type(submit)/upload/paginate/xy_*；"
+                + "管：tabs/flow_*/site_*/ensure_login/help。"
+                + "安全：站点清单外不操作，危险动作需 userConfirmed=true 且确认卡同意，登录/验证码由人处理，上传/回车按确认规则，不绕过确认或接管。"
+                + "详细见技能 browser-automation 或 BrowserAction(action=\"help\", topic=\"form|wait|export|site|flow|visual\")。";
+    }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
             + "check / uncheck 勾 / 取消复选框和单选框（已经是目标状态就不再点，返回 already_satisfied；单选框不能 uncheck）；clear 清空输入框 / 多行框 / contenteditable；"
@@ -103,6 +110,16 @@ public class BrowserActionTool implements Tool {
     static final String VISUAL_HELP = "视觉坐标：先 BrowserScreenshot 取得 observationId/pageVersion；xy_click / xy_doubleclick / xy_rightclick 传 x,y，"
             + "xy_drag 传起点 x,y 和终点 x2,y2，xy_scroll 传 x,y 与 deltaX/deltaY。都带 observationId 和 expectedVersion；坐标是返回图片的像素，工具自动还原 CSS 视口。"
             + "点击可带 receiptSelector/receiptText；没有回执只说明事件已发送，不代表业务完成。页面变化、旧观察、越界坐标均拒绝，危险字样和原生表单提交照常确认。";
+    /** action=help 的主题目录（省略/空白=all；overview 是目录总览） */
+    static final List<String> HELP_TOPICS = Collections.unmodifiableList(Arrays.asList(
+            "overview", "all", "form", "wait", "export", "site", "flow", "visual",
+            "snapshot", "content", "policy", "login", "lock"));
+    private static final String HELP_TOPIC_LIST = String.join(" / ", HELP_TOPICS);
+    /** M1：常驻 Schema 只留精简说明，详细参数规范按需通过 action=help 分主题披露 */
+    static final String HELP_OVERVIEW = "BrowserAction 帮助主题：overview（总览）、all（全部）、form（表单）、wait（等待）、export（下载与导出）、site（站点档案）、flow（流程）、visual（视觉坐标）、snapshot（快照）、content（正文与列表）、policy（站点策略与危险动作）、login（登录与接管）、lock（站点并发锁）。"
+            + "topic 省略或 all 返回全部说明；详细参数也见技能 browser-automation。\n"
+            + "动作分类：看/读（status/snapshot/ax_snapshot/extract_content/read_all/table/links/wait*/download_*）；写/交互（click/ax_click/type/select_option/check/press_key/upload/paginate/dialog_*/xy_*）；管理（tabs/new_tab/switch_tab/batch/flow_*/site_*/ensure_login/manual_takeover/resume/help）。\n"
+            + "安全：站点清单外不操作；危险动作需 userConfirmed=true 且在确认卡同意；登录/验证码由人处理；上传、type(submit=true)、press_key 回车等按确认规则执行；不绕过确认、站点锁或人工接管。";
     /**
      * 上传会把本机文件发送给站点（always high risk）；type 带 submit=true 会在输完之后按回车（提交/发送语义，always high risk）。
      * press_key 的回车（Enter / Return / NumpadEnter / \r / \n 等所有别名，见 BrowserKeys.isEnterKey）默认高危：
@@ -127,7 +144,7 @@ public class BrowserActionTool implements Tool {
     /** 判定 / 执行统一要求是标量的关键参数（存在且非 null 时必须是 JsonPrimitive） */
     private static final List<String> SCALAR_ARGS = Collections.unmodifiableList(Arrays.asList(
             "action", "key", "submit", "modifiers", "selector", "ref", "expectedVersion", "targetId",
-            "within", "maxChars", "limit"));
+            "within", "maxChars", "limit", "topic"));
 
     private static boolean hasNonScalarArgs(JsonObject args) {
         if (args == null) return false;
@@ -156,11 +173,78 @@ public class BrowserActionTool implements Tool {
         return false;
     }
 
+    /** 只读动作清单：计划回合 / 意图守卫 / StopGate 用它判断没有副作用（help 是纯静态说明，不碰浏览器） */
+    static final List<String> READ_ONLY_ACTIONS = Collections.unmodifiableList(Arrays.asList(
+            "status", "snapshot", "ax_snapshot", "text", "table", "links", "extract_content", "read_all",
+            "scroll", "scroll_into_view", "wait", "wait_selector", "network_idle", "paginate",
+            "manual_takeover", "help"));
+
+    static boolean readOnlyAction(String action) {
+        return action != null && READ_ONLY_ACTIONS.contains(action.trim().toLowerCase(Locale.ROOT));
+    }
+
+    @Override public boolean isReadOnly(JsonObject args) {
+        return readOnlyAction(riskText(args, "action"));
+    }
+
+    private static boolean knownHelpTopic(String topic) {
+        return HELP_TOPICS.contains(topic);
+    }
+
+    private static String helpTopicError(String raw) {
+        String shown = raw == null ? "" : raw;
+        if (shown.length() > 40) shown = shown.substring(0, 40);
+        return "未知 help topic「" + shown + "」；可选值：" + HELP_TOPIC_LIST + "（省略或 all 返回全部说明）";
+    }
+
+    /** 纯静态帮助正文（不碰会话、不探测 Chrome、不查页面、不写文件） */
+    static String helpText(String topic) {
+        if ("overview".equals(topic)) return HELP_OVERVIEW;
+        if ("all".equals(topic)) return HELP_OVERVIEW + "\n\n"
+                + CONTENT_HELP + "\n\n" + SNAPSHOT_HELP + "\n\n" + FORM_HELP + "\n\n" + WAIT_HELP + "\n\n"
+                + EXPORT_HELP + "\n\n" + SITE_HELP + "\n\n" + FLOW_HELP + "\n\n" + VISUAL_HELP + "\n\n"
+                + POLICY_HELP + "\n\n" + LOGIN_HELP + "\n\n" + LOCK_HELP;
+        if ("form".equals(topic)) return FORM_HELP;
+        if ("wait".equals(topic)) return WAIT_HELP;
+        if ("export".equals(topic)) return EXPORT_HELP;
+        if ("site".equals(topic)) return SITE_HELP;
+        if ("flow".equals(topic)) return FLOW_HELP;
+        if ("visual".equals(topic)) return VISUAL_HELP;
+        if ("snapshot".equals(topic)) return SNAPSHOT_HELP;
+        if ("content".equals(topic)) return CONTENT_HELP;
+        if ("policy".equals(topic)) return POLICY_HELP;
+        if ("login".equals(topic)) return LOGIN_HELP;
+        if ("lock".equals(topic)) return LOCK_HELP;
+        return "";
+    }
+
+    /** action=help 的纯静态返回：只读、不创建 BrowserSession、不触发 ChromeLauncher.detect / CDP / 确认卡 */
+    private static ToolResult helpResult(JsonObject args) {
+        String raw = riskText(args, "topic").trim();
+        String topic = raw.isEmpty() ? "all" : raw.toLowerCase(Locale.ROOT);
+        if (!knownHelpTopic(topic))
+            return ToolResult.errorWithoutSideEffects(helpTopicError(raw.isEmpty() ? "" : raw.toLowerCase(Locale.ROOT)));
+        JsonObject out = new JsonObject();
+        out.addProperty("action", "help");
+        out.addProperty("topic", topic);
+        JsonArray topics = new JsonArray();
+        for (String t : HELP_TOPICS) topics.add(t);
+        out.add("topics", topics);
+        out.addProperty("help", helpText(topic));
+        return ToolResult.success(out.toString());
+    }
+
     /** 输入校验：关键参数不是标量（数组 / 对象）直接拒绝，任何权限判定之前就拦下。 */
     @Override public ValidationResult validateInput(JsonObject args) {
         if (hasNonScalarArgs(args))
-            return ValidationResult.invalid("BrowserAction 参数类型错误：action / key / submit / modifiers / selector / ref / expectedVersion / targetId / within / maxChars / limit 必须是标量（字符串 / 数字 / 布尔），不能是数组或对象");
+            return ValidationResult.invalid("BrowserAction 参数类型错误：action / key / submit / modifiers / selector / ref / expectedVersion / targetId / within / maxChars / limit / topic 必须是标量（字符串 / 数字 / 布尔），不能是数组或对象");
         String action = riskText(args, "action").trim().toLowerCase(Locale.ROOT);
+        if ("help".equals(action)) {
+            String raw = riskText(args, "topic").trim();
+            String topic = raw.isEmpty() ? "all" : raw.toLowerCase(Locale.ROOT);
+            if (!knownHelpTopic(topic))
+                return ValidationResult.invalid(helpTopicError(raw.isEmpty() ? "" : raw.toLowerCase(Locale.ROOT)));
+        }
         try {
             if ("extract_content".equals(action)) BrowserContentExtraction.validate(args);
             else if ("read_all".equals(action)) BrowserReadAll.validate(args);
@@ -288,6 +372,11 @@ public class BrowserActionTool implements Tool {
     @Override public JsonObject schema() {
         JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
+        p.getAsJsonObject("action").addProperty("description","动作名；完整动作分类与参数见 action=help（只读静态说明）");
+        JsonObject helpTopic=new JsonObject();helpTopic.addProperty("type","string");
+        JsonArray helpTopicEnum=new JsonArray();for(String t:HELP_TOPICS)helpTopicEnum.add(t);helpTopic.add("enum",helpTopicEnum);
+        helpTopic.addProperty("description","action=help 用：overview / form / wait / export / site / flow / visual / snapshot / content / policy / login / lock（省略或 all 返回全部说明）");
+        p.add("topic",helpTopic);
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index","maxResults","maxChars","limit","x","y","x2","y2","deltaX","deltaY")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone","diff","submit")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
         p.getAsJsonObject("diff").addProperty("description","ax_snapshot 用：true = 只返回相对上一份快照的增量（引用沿用上一份的）；页面跳转过或没有上一份时仍返回全量并带 diffUnavailable");
@@ -305,7 +394,7 @@ public class BrowserActionTool implements Tool {
     }
     @Override public ToolResult execute(JsonObject args) {
         if (hasNonScalarArgs(args))
-            return ToolResult.errorWithoutSideEffects("BrowserAction 参数类型错误：关键字段必须是标量（字符串 / 数字 / 布尔），不能是数组或对象；未执行");
+            return ToolResult.errorWithoutSideEffects("BrowserAction 参数类型错误：action / key / submit / modifiers / selector / ref / expectedVersion / targetId / within / maxChars / limit / topic 必须是标量（字符串 / 数字 / 布尔），不能是数组或对象；未执行");
         String earlyAction = riskText(args, "action").trim().toLowerCase(Locale.ROOT);
         if ("extract_content".equals(earlyAction) || "read_all".equals(earlyAction)) {
             try {
@@ -323,6 +412,8 @@ public class BrowserActionTool implements Tool {
         if (pending != null && pending.args == args) ACTIVE_ENTER.set(pending);
         else ACTIVE_ENTER.remove();
         try {
+            // M1 渐进式文档披露：help 在任何会话 / 浏览器探测之前纯静态返回，不建 BrowserSession、不触发 detect / CDP / 确认卡
+            if ("help".equals(earlyAction)) return helpResult(args);
             BrowserSession session=manager==null?fixed:manager.session();
             if(session==null)return ToolResult.error(BrowserManager.NOT_READY);
             ToolResult out;

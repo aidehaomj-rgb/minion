@@ -235,7 +235,7 @@ public class SiteLockManagerTest {
 
     /** 工具说明里讲清了排队、超时、怎么办（模型只看得到说明）；等不到锁的那句话也一样 */
     @Test public void theToolDescriptionAndTheBusyMessageTellTheModelWhatToDo() {
-        String description = new BrowserActionTool((BrowserSession) null).description();
+        String description = BrowserActionTool.helpText("lock");
         assertTrue(description, description.contains("siteLockTimeoutMs") && description.contains("写动作") && description.contains("排队"));
         assertTrue(description, description.contains("没有执行") && description.contains("不要换别的办法绕") && description.contains("读动作"));
         String busy = SiteLockManager.busyMessage("http://oa.corp", 30000);

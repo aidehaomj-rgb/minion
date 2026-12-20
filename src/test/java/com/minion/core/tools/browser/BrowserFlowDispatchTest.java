@@ -69,9 +69,10 @@ public class BrowserFlowDispatchTest {
     }
 
     @Test public void theDescriptionAndSchemaNameTheFlowActions() {
-        String description = tool.description();
+        assertTrue("常驻说明精简并指向帮助", tool.description().length() <= 350 && tool.description().contains("help"));
+        String description = BrowserActionTool.helpText("flow");
         for (String point : new String[]{"flow_list", "flow_get", "flow_save", "flow_run", "${out}", "${site.origin}", "${snap.snapshotVersion}", "不重试", "userConfirmed=true"})
-            assertTrue("说明里要有：" + point, description.contains(point));
+            assertTrue("流程帮助里要有：" + point, description.contains(point));
         JsonObject properties = tool.schema().getAsJsonObject("properties");
         for (String key : new String[]{"flowId", "flow", "inputs"}) assertTrue("schema 里有 " + key, properties.has(key));
     }

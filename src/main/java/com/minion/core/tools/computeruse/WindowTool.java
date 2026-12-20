@@ -120,29 +120,12 @@ public final class WindowTool implements Tool {
     @Override public String name() { return "Window"; }
 
     @Override public String description() {
-        return "计算机使用-窗口管理。action=list：可见窗口清单（标题/PID/矩形/句柄）；"
-                + "action=activate：按标题模糊匹配把窗口切到前台；"
-                + "action=maximize / restore / minimize：最大化 / 还原 / 最小化（可逆）；"
-                + "action=move：移动并缩放到 x,y,w,h；action=resize：只改大小 w,h；action=alwaysOnTop：置顶（on=true）或取消（on=false）；"
-                + "action=close：温和关闭（等同点关闭按钮，未保存内容应用会弹确认）；"
-                + "action=ui_tree：列出窗口的原生控件树（@c1..@cN：类型/名称/类名/屏幕矩形，深度≤6、最多 300 个，传统菜单栏一并列出），"
-                + "返回 observationId；不给 title 和 hwnd 时取当前前台窗口；默认保留完整树（prune=false），传 prune=true 可剪掉无名无交互的布局容器（保留编辑框类控件）；"
-                + "同窗口连续的 ui_tree / ui_find 沿用未变控件的 ref（首次、切换窗口或编号接近上限时重置；切换 prune 不重置 ref，但 diff=true 会回退完整树）；"
-                + "diff=true 只显示与上一棵同窗口树不同的控件（+ 新增、~ 变化、- 消失；无变化时提示 @no_change；首次、切换窗口、前一次为 ui_find 局部查找、切换 prune 模式或 ref 重置时回退完整树并说明原因）；"
-                + "action=ui_find：按关键词在控件树里直接找（value=关键字，名称 / 类名 / 自动化ID / 类型里包含就算），只列命中的控件（maxResults 默认 30），"
-                + "不用读整棵树；它是局部展示，下一次 ui_tree(diff=true) 会回退完整树并说明原因；ref 和 observationId 与同一时刻的 ui_tree 一致，命中的控件可以直接 click_control / ui_invoke / ui_set_value；"
-                + "value 也可用 query，支持 | 分隔多个候选词；withAncestors=true 时每个命中附带完整祖先路径（@c… 类型/名称）；"
-                + "action=click_control / ui_invoke / ui_set_value：按 ref 操作 ui_tree 里的控件（都要带同一个 observationId），"
-                + "click_control 点控件中心，ui_invoke 走 InvokePattern，ui_set_value 填入 value；ui_toggle / ui_select / ui_expand / ui_collapse 走对应 UIA Pattern 并回读状态。"
-                + "ui_scroll 走 UIA ScrollPattern（direction=up/down/left/right，amount=1-30，默认 3）并回读滚动位置。"
-                + "ui_set_range 走 UIA RangeValuePattern（value=数值；按控件 Minimum/Maximum/SmallChange 校验并回读核验，适配滑块/数值微调框）。"
-                + "action=wait_text / wait_enabled / wait_window：声明式等待（value=文字或窗口标题子串；timeoutMs 默认 10000；pollMs 默认 250；不截图、不要求前台），命中返回匹配控件/窗口与 elapsedMs，超时报最后观察摘要；"
-                + "wait_text 等匹配文字出现，wait_enabled 等匹配控件变为可用，wait_window 等标题包含 value 的可见窗口出现。"
-                + "密码控件（UIA IsPassword / Win32 ES_PASSWORD）在树中标记 [password]，任何返回都不回读密码值。"
-                + "检测到同 PID 且 owner 为目标窗口的可见模态子弹窗时，结果里会提示 modalDialog={hwnd, title}。"
-                + "background=true（默认 false）可在不切前台、不动鼠标的情况下后台静默操作支持 Pattern 的控件或编辑框：仅支持 ui_invoke（InvokePattern 优先，传统 Button 可走 BM_CLICK，绝不回退物理点击）、ui_set_value（优先 ValuePattern，无 Pattern 时只对属于该窗口的编辑框 WM_SETTEXT；后台多行编辑框走 EM_REPLACESEL 自动 \\n→\\r\\n）、ui_select（SelectionItemPattern 优先，传统 ComboBox 后台走 CB_SELECTSTRING + CBN_SELCHANGE，需要 value）、ui_toggle / ui_select / ui_expand / ui_collapse / ui_scroll / ui_set_range；"
-                + "click_control、传统菜单项、窗口布局写动作（activate/move/resize/alwaysOnTop/close/maximize/restore/minimize）与最小化窗口不支持后台静默；执行前后前台若被目标程序自行抢占会如实提示。"
-                + "title 为标题子串（忽略大小写），hwnd 为 list 给出的窗口句柄。操作后可 Screen 截图或再 ui_tree 验证。";
+        return "窗口：列窗/激活/最大化/还原/最小化/移动/缩放/置顶/关闭；"
+                + "action=ui_tree/ui_find 给 @cN+observationId；"
+                + "click_control/ui_invoke/ui_set_value 等操作控件；"
+                + "wait_text/wait_enabled/wait_window 等待。"
+                + "background=true 仅限 Pattern/编辑框控件且不抢焦点，click_control/菜单项/布局写/最小化拒绝；"
+                + "密码框 [password] 不回读，写/关窗需确认。";
     }
 
     @Override public JsonObject schema() {
@@ -154,7 +137,7 @@ public final class WindowTool implements Tool {
         JsonObject on = new JsonObject(); on.addProperty("type", "boolean"); props.add("on", on);
         JsonObject background = new JsonObject();
         background.addProperty("type", "boolean");
-        background.addProperty("description", "是否后台静默执行（默认 false）：不切前台、不动鼠标；仅支持 Pattern / 编辑框类控件动作，click_control / 菜单项 / 窗口布局写动作 / 最小化窗口会被拒绝");
+        background.addProperty("description", "是否后台静默（默认 false）：不切前台/不动鼠标，仅支持 Pattern 或编辑框控件；click_control/菜单项/布局写/最小化拒绝");
         props.add("background", background);
         JsonObject direction = new JsonObject();
         direction.addProperty("type", "string");
@@ -162,19 +145,19 @@ public final class WindowTool implements Tool {
         props.add("direction", direction);
         JsonObject prune = new JsonObject();
         prune.addProperty("type", "boolean");
-        prune.addProperty("description", "是否剪掉无名无交互的布局容器（默认 false 保留完整树；传 true 才剪枝，保留编辑框类控件）");
+        prune.addProperty("description", "是否剪掉无名无交互布局容器（默认 false 保留完整树；true 时保留编辑框类控件）");
         props.add("prune", prune);
         JsonObject diff = new JsonObject();
         diff.addProperty("type", "boolean");
-        diff.addProperty("description", "是否只列出与上一份同窗口控件树的变化（默认 false；true 时用 + 新增、~ 变化、- 消失；首次、切换窗口、前一次为 ui_find 局部查找、切换 prune 模式或 ref 重置时回退完整树并说明原因）");
+        diff.addProperty("description", "是否只列同窗口树变化（默认 false；+ 新增、~ 变化、- 消失；首次/切窗口/前一次为 ui_find 局部查找/切 prune/ref 重置时回退完整树）");
         props.add("diff", diff);
         JsonObject withAncestors = new JsonObject();
         withAncestors.addProperty("type", "boolean");
-        withAncestors.addProperty("description", "ui_find 是否附带完整祖先节点路径（默认 false，不破坏现有输出）");
+        withAncestors.addProperty("description", "ui_find 是否带完整祖先路径（默认 false）");
         props.add("withAncestors", withAncestors);
         JsonObject query = new JsonObject();
         query.addProperty("type", "string");
-        query.addProperty("description", "ui_find 的关键词别名（value 为空时使用；支持 | 分隔多个候选词，不区分大小写）");
+        query.addProperty("description", "ui_find 关键词别名（value 为空时用；支持 | 多候选，不区分大小写）");
         props.add("query", query);
         return schema;
     }

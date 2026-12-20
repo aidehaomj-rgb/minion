@@ -74,7 +74,9 @@ public class BrowserLoginTest {
 
     /** 工具说明里讲清了 ensure_login、登录由人来、登录后 resume（模型只看得到说明） */
     @Test public void theToolDescriptionExplainsEnsureLoginAndResumingAfterTheHumanLogsIn() {
-        String description = new BrowserActionTool((BrowserSession) null).description();
+        BrowserActionTool tool = new BrowserActionTool((BrowserSession) null);
+        assertTrue("常驻说明保留登录入口", tool.description().contains("ensure_login") && tool.description().contains("登录/验证码由人处理"));
+        String description = BrowserActionTool.helpText("login");
         assertTrue(description, description.contains("ensure_login") && description.contains("selector=登录成功后才有的唯一可见元素"));
         assertTrue(description, description.contains("resumeToken") && description.contains("不要替用户填账号密码") && description.contains("不要处理验证码"));
     }

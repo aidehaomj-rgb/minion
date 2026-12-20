@@ -542,9 +542,11 @@ public class BrowserFormControlsFlowTest {
 
     @Test public void theToolAdvertisesTheFormActionsAndTheirParameters() {
         BrowserActionTool plain = new BrowserActionTool(session);
-        assertTrue(plain.description(), plain.description().contains("select_option") && plain.description().contains("check / uncheck")
-                && plain.description().contains("clear") && plain.description().contains("press_key") && plain.description().contains("yyyy-mm-dd")
-                && plain.description().contains("custom=true"));
+        String formHelp = BrowserActionTool.helpText("form");
+        assertTrue(formHelp, formHelp.contains("select_option") && formHelp.contains("check / uncheck")
+                && formHelp.contains("clear") && formHelp.contains("press_key") && formHelp.contains("yyyy-mm-dd")
+                && formHelp.contains("custom=true"));
+        assertTrue("常驻说明精简并指向帮助", plain.description().length() <= 350 && plain.description().contains("BrowserAction(action=\"help\""));
         JsonObject properties = plain.schema().getAsJsonObject("properties");
         for (String name : new String[]{"key", "modifiers", "custom", "index", "value", "selector", "ref"})
             assertTrue("入参缺 " + name, properties.has(name));

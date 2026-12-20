@@ -422,7 +422,7 @@ public class BrowserFlowActionsTest {
     }
 
     @Test public void theToolAdvertisesTheFlowActions() {
-        String description = tool.description();
+        String description = BrowserActionTool.helpText("flow");
         assertTrue(description, description.contains("flow_list") && description.contains("flow_get") && description.contains("flow_save") && description.contains("flow_run"));
         assertTrue(description, description.contains("${site.entryUrl}") && description.contains("${snap.ref.button.查询}") && description.contains("${out}"));
         assertTrue("存流程要用户确认", description.contains("flow_save（flow=一份流程") && description.contains("一律要用户在确认卡上同意"));

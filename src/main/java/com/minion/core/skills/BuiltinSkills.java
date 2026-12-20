@@ -62,7 +62,14 @@ public final class BuiltinSkills {
               + "安全：配置了 browser.allowedOrigins / deniedOrigins 时只操作清单里的站点，open 被拒就停下告诉用户，不要想办法绕。点到文字命中 browser.dangerousPatterns 的按钮（删除、作废、审批通过这类）是危险动作：先向用户说明并取得同意，再带 userConfirmed=true 重新调用，由用户在确认卡上决定；被拒绝就停下如实报告，不换路径再点。\n"
               + "登录：需要登录的站点先 BrowserAction ensure_login（selector 给一个登录成功后才有的元素，比如顶栏的用户名）。没登录会暂停并带回 resumeToken 和 manualTakeover 提示：告诉用户需要登录，由用户在这个 Chrome 里手工登录（UKey、验证码、账号密码都由人来）；登录后带 userConfirmed=true、resumeToken 调 resume 继续。不要替用户填账号密码、不要处理验证码、登录页上不要操作。\n"
               + "并发：开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作会排队，等到上限报错说明没有执行——稍后重试或先看 status 的 siteLock，不要换别的办法绕；读动作不排队。\n"
-              + "级联、树选择、多选标签这类复合控件不硬编码：click展开 → ax_snapshot取选项 → click目标，一步一步做，每步看回读。"));
+              + "级联、树选择、多选标签这类复合控件不硬编码：click展开 → ax_snapshot取选项 → click目标，一步一步做，每步看回读。\n"
+              + "渐进披露：BrowserAction 常驻说明只列核心动作清单；完整参数与示例按需用 BrowserAction(action=\"help\", topic=...) 获取（topic=overview/form/wait/export/site/flow/visual/snapshot/content/policy/login/lock；省略或 all 返回全部说明），本技能保存常用操作范式。"));
+        out.add(skill("computer-use","Windows 原生桌面操控：窗口与控件树、截图 OCR、声明式等待、后台静默与安全边界",
+                "Screen/Window/Mouse/Keyboard/ComputerBatch 只操作当前 Windows 桌面，不绕确认、人工接管与物理 Esc 急停。\n"
+              + "Screen：screenshot（可带 regions 1–4 个区域或 hwnd；hwnd 优先 PrintWindow，黑帧/失败回退屏幕区域；activate=true 才先激活）返回实际尺寸、scale 与 observationId，Mouse 必须带 observationId；windows 列可见窗口；ocr 本地识别截图文字并给坐标（psm 3–13）；diff 与上次全屏截图比对（需先有一次全屏 screenshot）；坐标左上原点、单位像素。\n"
+              + "Window：list/activate/maximize/restore/minimize/move/resize/alwaysOnTop/close 管窗口；ui_tree/ui_find 读原生控件树（@cN 引用 + observationId），默认保留完整树（prune=false），传 prune=true 可剪掉无名无交互的布局容器（保留编辑框类控件）；同窗口连续 ui_tree/ui_find 沿用未变控件 ref（首次、切窗口或编号接近上限重置；切换 prune 不重置 ref，但 diff=true 会回退完整树）；diff=true 只列 + 新增、~ 变化、- 消失与统计行，无变化给 @no_change，首次、切窗口、前一次为 ui_find 局部查找、切换 prune 模式或 ref 重置时回退完整树并说明原因。\n"
+              + "控件动作：click_control/ui_invoke/ui_set_value/ui_toggle/ui_select/ui_expand/ui_collapse/ui_scroll/ui_set_range 都要带同一棵树的 observationId 与 ref 并复核实时控件；ui_scroll 走 ScrollPattern（direction=up/down/left/right，amount=1-30），ui_set_range 走 RangeValuePattern（按 Minimum/Maximum/SmallChange 校验并回读核对）；密码框行标 [password] 且任何返回都不回读密码值；出现 modalDialog={hwnd,title} 先处理模态子弹窗。\n"
+              + "background=true 仅限支持 Pattern 或编辑框的控件（ui_invoke/ui_set_value/ui_toggle/ui_select/ui_expand/ui_collapse/ui_scroll/ui_set_range），不切前台、不抢焦点、不动键鼠，失败明确报错、绝不回退物理点击；click_control、传统菜单项、窗口布局写动作（activate/move/resize/close 等）与最小化窗口不支持后台静默；执行前后前台若被目标程序自行抢占会如实提示。等待用 wait_text/wait_enabled/wait_window（timeoutMs 默认 10000、pollMs 默认 250，不截图、不要求前台）。每次动作后用 Screen/ui_tree 回读证据，不把事件已发送当业务完成。"));
         out.add(skill("web-development","在内网构建可离线运行的网页、后台服务和桌面可访问页面",
                 "开发网页时先检查现有项目技术栈。Win7/Python3.7 优先使用兼容版本的 Flask/FastAPI(旧版)或纯 HTML/CSS/JS；不要默认安装最新依赖。\n"
               + "实现后启动本地服务，用 Browser 打开并实际检查关键交互、控制台和网络错误。交付启动/停止脚本、依赖清单和内网访问说明；不得擅自发布公网。"));

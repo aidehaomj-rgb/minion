@@ -353,8 +353,10 @@ public class BrowserReadAllTest {
         BrowserActionTool tool = new BrowserActionTool((BrowserSession) null);
         assertFalse(tool.isHighRisk(args));
         String description = tool.description();
+        assertTrue("常驻说明保留只读动作", description.length() <= 350 && description.contains("read_all") && description.contains("extract_content"));
+        String help = BrowserActionTool.helpText("content");
         for (String word : new String[]{"read_all", "fields", "attr", "text", "href", "value", "limit", "200", "50", "Shadow DOM"})
-            assertTrue("帮助文案应写清 " + word, description.contains(word));
+            assertTrue("帮助文案应写清 " + word, help.contains(word));
         JsonObject props = tool.schema().getAsJsonObject("properties");
         assertTrue(props.has("within") && props.has("fields") && props.has("limit"));
         assertEquals("object", props.getAsJsonObject("fields").get("type").getAsString());

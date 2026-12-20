@@ -116,9 +116,10 @@ public class BrowserDownloadWaitTest {
 
     @Test public void theToolAdvertisesTheWaitTheDefaultDirectoryAndTheCsvFormat(){
         BrowserActionTool tool=new BrowserActionTool(session);
-        String description=tool.description();
+        String help=BrowserActionTool.helpText("export");
         for(String word:new String[]{"download_wait","browser-downloads","browser.downloadDir","format=csv","按主键去重"})
-            assertTrue("说明里没有 "+word,description.contains(word));
+            assertTrue("帮助文案里没有 "+word,help.contains(word));
+        assertTrue("常驻说明精简并指向帮助",tool.description().length()<=350 && tool.description().contains("BrowserAction(action=\"help\""));
         assertEquals("string",tool.schema().getAsJsonObject("properties").getAsJsonObject("format").get("type").getAsString());
         assertEquals("browser-downloads",BrowserActionTool.DEFAULT_DOWNLOAD_DIR);
     }

@@ -120,9 +120,9 @@ public class BrowserSiteUnitTest {
     /** 工具说明里讲了站点档案这三个动作；参数表里有 site（对象）和 siteId */
     @Test public void theToolDescribesTheSiteActionsAndTheirParameters() {
         BrowserActionTool tool = new BrowserActionTool((BrowserSession) null);
-        String description = tool.description();
+        String description = BrowserActionTool.helpText("site");
         for (String point : new String[]{"站点档案", "site_list", "site_get", "site_save", "denyClickText", "userConfirmed", ".minion/browser/sites"})
-            assertTrue("工具说明要点：" + point, description.contains(point));
+            assertTrue("站点档案帮助要点：" + point, description.contains(point));
         JsonObject properties = tool.schema().getAsJsonObject("properties");
         assertTrue(properties.has("siteId"));
         assertTrue("参数表里有 site（对象）", properties.has("site"));

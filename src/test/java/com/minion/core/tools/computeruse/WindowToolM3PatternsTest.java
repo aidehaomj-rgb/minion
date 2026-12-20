@@ -141,8 +141,9 @@ public class WindowToolM3PatternsTest {
         assertTrue(result.output, result.output.contains("回读核验通过"));
         assertTrue(result.output, result.output.contains("后台静默"));
         assertTrue(clicks.isEmpty());
-        assertTrue("schema 描述同步", tool.description().contains("ui_set_range"));
-        assertTrue("schema 描述同步 RangeValuePattern", tool.description().contains("RangeValuePattern"));
+        assertTrue("M1：Window 常驻描述 ≤250 字符", tool.description().length() <= 250);
+        String prompt = com.minion.core.agent.AgentDefinitions.computer().systemPrompt;
+        assertTrue("详细范式沉淀到 COMPUTER_PROMPT", prompt.contains("ui_set_range") && prompt.contains("RangeValuePattern"));
         assertTrue(tool.isHighRisk(args("ui_set_range", "@c6", null)));
         assertFalse(tool.isReadOnly(args("ui_set_range", "@c6", null)));
         String detail = tool.riskDetail(range);
