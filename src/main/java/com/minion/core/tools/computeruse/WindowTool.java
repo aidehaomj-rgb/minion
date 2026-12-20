@@ -61,6 +61,7 @@ public final class WindowTool implements Tool {
     java.util.function.Function<Pointer, List<Win32Gui.MenuItem>> menu = Win32Gui::menuBar;
     java.util.function.Function<Pointer, String> windowClass = Win32Gui::windowClass;
     java.util.function.Supplier<Double> scale = Win32Gui::screenScale;
+    java.util.function.BiPredicate<Win32Gui.WindowInfo, Boolean> topMost = Win32Gui::alwaysOnTop;
     ControlText text = new ControlText() {
         @Override public boolean set(Pointer hwnd, String value) { return Win32Gui.setControlText(hwnd, value); }
         @Override public String get(Pointer hwnd) { return Win32Gui.controlText(hwnd); }
@@ -88,10 +89,10 @@ public final class WindowTool implements Tool {
                 + "action=close：温和关闭（等同点关闭按钮，未保存内容应用会弹确认）；"
                 + "action=ui_tree：列出窗口的原生控件树（@c1..@cN：类型/名称/类名/屏幕矩形，深度≤6、最多 300 个，传统菜单栏一并列出），"
                 + "返回 observationId；不给 title 和 hwnd 时取当前前台窗口；默认保留完整树（prune=false），传 prune=true 可剪掉无名无交互的布局容器（保留编辑框类控件）；"
-                + "同一窗口的连续 ui_tree 沿用未变控件的 ref（首次、切换窗口或编号接近上限时重置）；"
-                + "diff=true 只显示与上一棵同窗口树不同的控件（+ 新增、~ 变化、- 消失；无变化时提示 @no_change，不可用时回退完整树并说明原因）；"
+                + "同窗口连续的 ui_tree / ui_find 沿用未变控件的 ref（首次、切换窗口或编号接近上限时重置；切换 prune 不重置 ref，但 diff=true 会回退完整树）；"
+                + "diff=true 只显示与上一棵同窗口树不同的控件（+ 新增、~ 变化、- 消失；无变化时提示 @no_change；首次、切换窗口、前一次为 ui_find 局部查找、切换 prune 模式或 ref 重置时回退完整树并说明原因）；"
                 + "action=ui_find：按关键词在控件树里直接找（value=关键字，名称 / 类名 / 自动化ID / 类型里包含就算），只列命中的控件（maxResults 默认 30），"
-                + "不用读整棵树；ref 和 observationId 与同一时刻的 ui_tree 一致，命中的控件可以直接 click_control / ui_invoke / ui_set_value；"
+                + "不用读整棵树；它是局部展示，下一次 ui_tree(diff=true) 会回退完整树并说明原因；ref 和 observationId 与同一时刻的 ui_tree 一致，命中的控件可以直接 click_control / ui_invoke / ui_set_value；"
                 + "action=click_control / ui_invoke / ui_set_value：按 ref 操作 ui_tree 里的控件（都要带同一个 observationId），"
                 + "click_control 点控件中心，ui_invoke 走 InvokePattern，ui_set_value 填入 value；ui_toggle / ui_select / ui_expand / ui_collapse 走对应 UIA Pattern 并回读状态。"
                 + "title 为标题子串（忽略大小写），hwnd 为 list 给出的窗口句柄。操作后可 Screen 截图或再 ui_tree 验证。";
@@ -110,7 +111,7 @@ public final class WindowTool implements Tool {
         props.add("prune", prune);
         JsonObject diff = new JsonObject();
         diff.addProperty("type", "boolean");
-        diff.addProperty("description", "是否只列出与上一份同窗口控件树的变化（默认 false；true 时用 + 新增、~ 变化、- 消失）");
+        diff.addProperty("description", "是否只列出与上一份同窗口控件树的变化（默认 false；true 时用 + 新增、~ 变化、- 消失；首次、切换窗口、前一次为 ui_find 局部查找、切换 prune 模式或 ref 重置时回退完整树并说明原因）");
         props.add("diff", diff);
         return schema;
     }
@@ -186,7 +187,7 @@ public final class WindowTool implements Tool {
         }
         if ("alwaysOnTop".equals(action)) {
             boolean on = ToolArguments.bool(args, "on", true);
-            return Win32Gui.alwaysOnTop(w, on)
+            return topMost.test(w, on)
                     ? ToolResult.success((on ? "已置顶：" : "已取消置顶：") + w.title)
                     : ToolResult.error("置顶设置失败：" + w.title);
         }
@@ -246,10 +247,12 @@ public final class WindowTool implements Tool {
         final Map<String, Entry> allByKey;
         /** 本次实际展示给模型的 entries 的身份键 → Entry，用于下一轮 diff 精确比对 */
         final Map<String, Entry> visibleByKey;
+        /** 本次是否只是 ui_find 的局部展示（不能作为下一次 ui_tree(diff=true) 的模型已见基线） */
+        final boolean partialView;
 
         Tree(String observationId, String title, int pid, Pointer hwnd, List<Entry> entries, int uiaCount, boolean truncated,
                 int menuCount, double factor, boolean coordsTrusted, boolean pruned, boolean refsCarried, int maxRef,
-                Map<String, Entry> allByKey, Map<String, Entry> visibleByKey) {
+                Map<String, Entry> allByKey, Map<String, Entry> visibleByKey, boolean partialView) {
             this.observationId = observationId;
             this.title = title;
             this.pid = pid;
@@ -266,6 +269,7 @@ public final class WindowTool implements Tool {
             this.maxRef = maxRef;
             this.allByKey = allByKey;
             this.visibleByKey = visibleByKey;
+            this.partialView = partialView;
         }
 
         Entry find(String ref) {
@@ -356,7 +360,7 @@ public final class WindowTool implements Tool {
             candidates.add(new Entry("", 1, null, item, new int[] {item.x, item.y, item.w, item.h}));
         Tree previous = tree;
         boolean carried = previous != null && previous.handle == handleValue
-                && previous.maxRef < MAX_REF_NUMBER - MAX_CONTROLS;
+                && previous.maxRef + candidates.size() <= MAX_REF_NUMBER;
         Map<String, Integer> seen = new HashMap<String, Integer>();
         Set<String> used = new HashSet<String>();
         Map<String, Entry> allByKey = new LinkedHashMap<String, Entry>();
@@ -381,6 +385,7 @@ public final class WindowTool implements Tool {
             try { maxRef = Math.max(maxRef, Integer.parseInt(entry.ref.substring(2))); }
             catch (NumberFormatException notANumber) { /* 只会是脚本生成的 @c数字 */ }
         }
+        if (carried) maxRef = Math.max(maxRef, previous.maxRef);
         List<Entry> entries = new ArrayList<Entry>();
         Map<String, Entry> visibleByKey = new LinkedHashMap<String, Entry>();
         for (int i = 0; i < assigned.size(); i++) {
@@ -394,13 +399,13 @@ public final class WindowTool implements Tool {
         ComputerUseSession.Observation observation = session.observe(ScreenArea.bounds(false), 1.0);
         Tree built = new Tree(observation.id, w.title, w.pid, w.hwnd, entries, result.controls.size(), result.truncated,
                 menuItems.size(), factor, calibration == DpiMapper.Calibration.CONSISTENT, prune, carried, maxRef,
-                allByKey, visibleByKey);
+                allByKey, visibleByKey, find);
         tree = built;
         if (find) return findResult(built, needle, result, menuItems, calibration, maxResults);
-        String rendered = render(built, result, menuItems, calibration);
-        if (!diffRequested) return ToolResult.success(rendered);
+        if (!diffRequested) return ToolResult.success(render(built, result, menuItems, calibration));
         String unavailable = diffUnavailableReason(previous, built);
-        if (unavailable != null) return ToolResult.success(rendered + "\nUIA Diff 不可用" + unavailable);
+        if (unavailable != null)
+            return ToolResult.success(render(built, result, menuItems, calibration) + "\nUIA Diff 不可用" + unavailable);
         return ToolResult.success(renderDiff(previous, built, result, menuItems, calibration));
     }
 
@@ -453,6 +458,7 @@ public final class WindowTool implements Tool {
     private static String diffUnavailableReason(Tree previous, Tree built) {
         if (previous == null) return "（首次读取该窗口控件树，已返回完整树）";
         if (previous.handle != built.handle) return "（目标窗口已切换，已返回完整树）";
+        if (previous.partialView) return "（前一次为 ui_find 局部查找，已返回完整树）";
         if (previous.pruned != built.pruned) return "（prune 过滤模式已变化，已返回完整树）";
         if (!built.refsCarried) return "（控件引用编号已重置，已返回完整树）";
         return null;
@@ -484,8 +490,9 @@ public final class WindowTool implements Tool {
         return sb.toString();
     }
 
-    private String render(Tree t, UiaBridge.Result result, List<Win32Gui.MenuItem> menuItems, DpiMapper.Calibration calibration) {
-        StringBuilder sb = new StringBuilder();
+    /** 完整树与 diff 共用的头部：窗口、计数（含 prune 剪枝数量）、observationId / inputTargetId、DPI 与 Mouse 说明。 */
+    private void appendTreeHeader(StringBuilder sb, Tree t, UiaBridge.Result result, List<Win32Gui.MenuItem> menuItems,
+                                  DpiMapper.Calibration calibration) {
         sb.append("控件树：窗口「").append(t.title).append("」 pid=").append(t.pid).append(" hwnd=").append(hex(t.hwnd))
                 .append(" | UIA 控件 ").append(result.controls.size()).append(" 个").append(result.truncated ? "（已截断）" : "");
         if (t.pruned) {
@@ -508,6 +515,11 @@ public final class WindowTool implements Tool {
                     .append("），坐标不可信：不要按坐标点击，ui_set_value 不受影响。");
         }
         sb.append("Mouse 可直接用这些坐标并带上本 observationId。\n");
+    }
+
+    private String render(Tree t, UiaBridge.Result result, List<Win32Gui.MenuItem> menuItems, DpiMapper.Calibration calibration) {
+        StringBuilder sb = new StringBuilder();
+        appendTreeHeader(sb, t, result, menuItems, calibration);
         for (Entry e : t.entries) {
             if (sb.length() > TREE_OUTPUT_LIMIT) { sb.append("…（控件太多，已截断；可减小 depth 或 maxControls）\n"); break; }
             entryLine(sb, e);
@@ -521,21 +533,7 @@ public final class WindowTool implements Tool {
                               DpiMapper.Calibration calibration) {
         StringBuilder sb = new StringBuilder();
         sb.append("UIA Diff：只列出与前一次同窗口控件树不同的控件（+ 新增、~ 变化、- 消失；ref 与上一份相同，未变控件不列出）。\n");
-        sb.append("控件树：窗口「").append(built.title).append("」 pid=").append(built.pid).append(" hwnd=").append(hex(built.hwnd))
-                .append(" | UIA 控件 ").append(result.controls.size()).append(" 个").append(result.truncated ? "（已截断）" : "");
-        if (!menuItems.isEmpty()) sb.append(" | 菜单栏 ").append(menuItems.size()).append(" 项");
-        sb.append(" | observationId=").append(built.observationId)
-                .append(" | inputTargetId=").append(session.inputTarget().id).append('\n');
-        sb.append("矩形=屏幕坐标（本机逻辑像素，左上角为原点）。");
-        if (calibration == DpiMapper.Calibration.CONSISTENT) {
-            sb.append("UIA 给的物理像素已按 dpiScale=").append(String.format(Locale.ROOT, "%.2f", built.factor)).append(" 换算。");
-        } else if (calibration == DpiMapper.Calibration.UNKNOWN) {
-            sb.append("窗口太小或已最小化，坐标没有经过校准（按 dpiScale=").append(String.format(Locale.ROOT, "%.2f", built.factor)).append(" 换算）。");
-        } else {
-            sb.append("UIA 报告的窗口宽度与本进程看到的对不上（dpiScale=").append(String.format(Locale.ROOT, "%.2f", built.factor))
-                    .append("），坐标不可信：不要按坐标点击，ui_set_value 不受影响。");
-        }
-        sb.append("Mouse 可直接用这些坐标并带上本 observationId。\n");
+        appendTreeHeader(sb, built, result, menuItems, calibration);
 
         Map<String, Entry> old = new LinkedHashMap<String, Entry>(previous.visibleByKey);
         int added = 0, changed = 0, unchanged = 0;
@@ -618,7 +616,7 @@ public final class WindowTool implements Tool {
         sb.append("ref 和同一时刻的 ui_tree 一致：命中的控件直接 click_control / ui_invoke / ui_set_value，带上本 observationId 与 ref。")
                 .append(" | observationId=").append(t.observationId).append(" | inputTargetId=").append(session.inputTarget().id).append('\n');
         if (hits.isEmpty())
-            return ToolResult.success(sb.append("没有命中：换个关键词（控件显示的文字、类名的一部分），或者用 ui_tree 看整棵树（diff=true 只看和上次不同的）。").toString());
+            return ToolResult.success(sb.append("没有命中：换个关键词（控件显示的文字、类名的一部分），或者用 ui_tree 看整棵树。").toString());
         for (Entry e : hits) entryLine(sb, e);
         return ToolResult.success(sb.toString());
     }
@@ -699,7 +697,7 @@ public final class WindowTool implements Tool {
         if (value.indexOf('\0') >= 0) return ToolResult.error("value 不能包含空字符");
         UiaBridge.Control c = entry.control;
         if (c.supports("Value")) {
-            if (missingRuntimeId(entry)) return ToolResult.error(missingRuntimeIdMessage(entry));
+            if (missingRuntimeId(entry)) return ToolResult.errorWithoutSideEffects(missingRuntimeIdMessage(entry));
             UiaBridge.Result result = uia.run(UiaBridge.Request.act("setValue", t.handle, c, value), uiaTimeoutMs);
             String failure = failure(result);
             if (failure != null) {
@@ -738,7 +736,7 @@ public final class WindowTool implements Tool {
     }
 
     private ToolResult invoke(Tree t, Entry entry) {
-        if (missingRuntimeId(entry)) return ToolResult.error(missingRuntimeIdMessage(entry));
+        if (missingRuntimeId(entry)) return ToolResult.errorWithoutSideEffects(missingRuntimeIdMessage(entry));
         UiaBridge.Result result = uia.run(UiaBridge.Request.act("invoke", t.handle, entry.control, null), uiaTimeoutMs);
         String failure = failure(result);
         if (failure != null) {
@@ -758,7 +756,7 @@ public final class WindowTool implements Tool {
             if (!t.coordsTrusted)
                 return ToolResult.error(label + " 的坐标没有通过校准（UIA 报告的窗口宽度与本进程看到的不一致）：不能按坐标点击；"
                         + "ui_set_value 不受影响");
-            if (missingRuntimeId(entry)) return ToolResult.error(missingRuntimeIdMessage(entry));
+            if (missingRuntimeId(entry)) return ToolResult.errorWithoutSideEffects(missingRuntimeIdMessage(entry));
             UiaBridge.Result r = uia.run(UiaBridge.Request.act("locate", t.handle, entry.control, null), uiaTimeoutMs);
             String failure = failure(r);
             if (failure != null) return ToolResult.error(failure);

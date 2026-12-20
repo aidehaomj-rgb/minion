@@ -66,13 +66,14 @@ public final class UiaBridge implements UiaClient {
             return r;
         }
 
-        /** 按 ui_tree 时记下的身份再找一次控件并核对，然后 locate（算中心点并做命中检查）/ invoke / setValue。 */
+        /** 按 ui_tree 时记下的身份再找一次控件并核对，然后 locate（算中心点并做命中检查）/ invoke / setValue。
+         *  target 为 null 时身份字段留空，不抛 NPE（调用方应自行保证 target 非空）。 */
         public static Request act(String op, long hwnd, Control target, String value) {
             Request r = new Request(op, hwnd);
-            r.runtimeId = normalizeRuntimeId(target.runtimeId);
-            r.typeId = Integer.toString(target.typeId);
-            r.automationId = target.automationId == null ? "" : target.automationId;
-            r.className = target.className == null ? "" : target.className;
+            r.runtimeId = normalizeRuntimeId(target == null ? null : target.runtimeId);
+            r.typeId = target == null ? "" : Integer.toString(target.typeId);
+            r.automationId = target == null || target.automationId == null ? "" : target.automationId;
+            r.className = target == null || target.className == null ? "" : target.className;
             r.value = value == null ? "" : value;
             return r;
         }

@@ -99,6 +99,7 @@ public class WindowToolDiffAndPruneTest {
             for (Win32Gui.WindowInfo w : windows) if (Pointer.nativeValue(w.hwnd) == handle) return w;
             return null;
         };
+        tool.foreground = () -> windows.isEmpty() ? null : windows.get(0);
         tool.scale = () -> 1.0;
         tool.menu = hwnd -> new ArrayList<Win32Gui.MenuItem>(menu);
         tool.windowClass = hwnd -> hwnd.equals(new Pointer(5678)) ? "Edit" : "?";
@@ -143,6 +144,22 @@ public class WindowToolDiffAndPruneTest {
         Field field = WindowTool.class.getDeclaredField("tree");
         field.setAccessible(true);
         field.set(tool, tree);
+    }
+
+    private static WindowTool.Tree withMaxRef(WindowTool.Tree old, int maxRef) {
+        return new WindowTool.Tree(old.observationId, old.title, old.pid, old.hwnd, old.entries, old.uiaCount,
+                old.truncated, old.menuCount, old.factor, old.coordsTrusted, old.pruned, old.refsCarried, maxRef,
+                old.allByKey, old.visibleByKey, old.partialView);
+    }
+
+    private static String[] manyControls(int count) {
+        String[] out = new String[count];
+        for (int i = 0; i < count; i++) {
+            if (i == 0) out[i] = ROOT;
+            else out[i] = c(i + 1, 1, "60." + i, "按钮" + i, 50000, "Button", "a" + i, "Button",
+                    10, 10, 100, 40, true, false, "Invoke,", 0);
+        }
+        return out;
     }
 
     private static boolean hasDiffLine(String output, char sign, String ref, String text) {
@@ -276,6 +293,8 @@ public class WindowToolDiffAndPruneTest {
         assertTrue(description, description.contains("传 prune=true 可剪掉无名无交互的布局容器（保留编辑框类控件）"));
         assertTrue(description, description.contains("diff=true"));
         assertTrue(description, description.contains("+ 新增、~ 变化、- 消失"));
+        assertTrue(description, description.contains("切换 prune 不重置 ref，但 diff=true 会回退完整树"));
+        assertTrue(description, description.contains("前一次为 ui_find 局部查找"));
         JsonObject props = t.schema().getAsJsonObject("properties");
         for (String key : new String[] {"prune", "diff"}) {
             assertTrue(key, props.has(key));
@@ -284,6 +303,7 @@ public class WindowToolDiffAndPruneTest {
             assertTrue(key + " 应标明默认 false",
                     props.getAsJsonObject(key).get("description").getAsString().contains("默认 false"));
         }
+        assertTrue(props.getAsJsonObject("diff").get("description").getAsString().contains("前一次为 ui_find 局部查找"));
     }
 
     // ---- 跨快照稳定 ref ----
@@ -364,14 +384,121 @@ public class WindowToolDiffAndPruneTest {
         tool();
         assertTrue(tool.execute(treeArgs("业务系统")).ok);
         WindowTool.Tree old = tool.tree();
-        WindowTool.Tree nearLimit = new WindowTool.Tree(old.observationId, old.title, old.pid, old.hwnd, old.entries,
-                old.uiaCount, old.truncated, old.menuCount, old.factor, old.coordsTrusted, old.pruned, old.refsCarried,
-                WindowTool.MAX_REF_NUMBER, old.allByKey, old.visibleByKey);
+        WindowTool.Tree nearLimit = withMaxRef(old, WindowTool.MAX_REF_NUMBER);
         seedTree(tool, nearLimit);
         ToolResult reset = tool.execute(treeArgs("业务系统"));
         assertTrue(reset.output, reset.ok);
         assertFalse("编号接近上限重置 ref", tool.tree().refsCarried);
         assertTrue(tool.tree().maxRef < 100);
+    }
+
+    @Test public void uiTreeDiffAfterUiFindFallsBackToFullTreeInsteadOfSwallowingChanges() {
+        // ui_find 未命中
+        bridge.tree = STANDARD;
+        tool();
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        String added = c(6, 1, "42.6", "新按钮", 50000, "Button", "new", "Button", 250, 560, 160, 80, true, false, "Invoke,", 5680);
+        String okChanged = c(3, 1, "42.3", "确定(已改)", 50000, "Button", "ok", "Button", 250, 320, 160, 80, true, false, "Invoke,", 5679);
+        bridge.tree = tree(ROOT, added, EDIT, okChanged, NOTE);   // SAVE 移除、OK 变化、新增控件
+        JsonObject findMissing = arg("ui_find");
+        findMissing.addProperty("value", "没有这个关键字");
+        ToolResult missing = tool.execute(findMissing);
+        assertTrue(missing.output, missing.ok);
+        assertTrue(missing.output, missing.output.contains("命中 0 个"));
+        assertFalse("ui_find 无命中提示不再推荐 diff=true", missing.output.contains("diff=true"));
+        assertTrue(tool.tree().partialView);
+        ToolResult diff = tool.execute(flag(treeArgs("业务系统"), "diff", true));
+        assertTrue(diff.output, diff.ok);
+        assertTrue(diff.output, diff.output.contains("（前一次为 ui_find 局部查找，已返回完整树）"));
+        assertFalse("不能在 ui_find 后误报无变化", diff.output.contains("@no_change"));
+        assertTrue(diff.output, diff.output.contains("控件树：窗口「业务系统」"));
+        assertTrue(diff.output, diff.output.contains("新按钮"));
+        assertTrue(diff.output, diff.output.contains("确定(已改)"));
+        assertFalse("ui_tree 是完整视图", tool.tree().partialView);
+        ToolResult again = tool.execute(flag(treeArgs("业务系统"), "diff", true));
+        assertTrue(again.output, again.ok);
+        assertTrue("回退后恢复完整基线，下一次 diff 可正常判定无变化", again.output.contains("@no_change"));
+
+        // ui_find 仅部分命中
+        bridge.tree = STANDARD;
+        tool();
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        bridge.tree = tree(ROOT, EDIT, OK, added);   // SAVE / NOTE 移除、新增控件
+        JsonObject findPartial = arg("ui_find");
+        findPartial.addProperty("value", "确定");
+        ToolResult partial = tool.execute(findPartial);
+        assertTrue(partial.output, partial.ok);
+        assertTrue(partial.output, partial.output.contains("命中 1 个"));
+        assertFalse(partial.output.contains("新按钮"));
+        assertTrue(tool.tree().partialView);
+        ToolResult partialDiff = tool.execute(flag(treeArgs("业务系统"), "diff", true));
+        assertTrue(partialDiff.output, partialDiff.ok);
+        assertTrue(partialDiff.output, partialDiff.output.contains("（前一次为 ui_find 局部查找，已返回完整树）"));
+        assertFalse(partialDiff.output.contains("@no_change"));
+        assertTrue(partialDiff.output, partialDiff.output.contains("新按钮"));
+        assertFalse(partialDiff.output, partialDiff.output.contains("保存"));
+    }
+
+    @Test public void maxRefStaysMonotonicSoRetiredRefsAreNotReused() {
+        String a = c(2, 1, "42.6", "A", 50000, "Button", "a", "Button", 250, 200, 100, 40, true, false, "Invoke,", 0);
+        String b = c(3, 1, "42.7", "B", 50000, "Button", "b", "Button", 250, 260, 100, 40, true, false, "Invoke,", 0);
+        String cNew = c(4, 1, "42.8", "C", 50000, "Button", "c", "Button", 250, 320, 100, 40, true, false, "Invoke,", 0);
+        bridge.tree = tree(ROOT, a, b);
+        tool();
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        assertEquals(3, tool.tree().maxRef);
+        bridge.tree = tree(ROOT, a);   // 尾部 B 消失
+        ToolResult removed = tool.execute(treeArgs("业务系统"));
+        assertTrue(removed.output, removed.ok);
+        assertTrue(tool.tree().refsCarried);
+        assertEquals("旧号不复用，maxRef 单调", 3, tool.tree().maxRef);
+        bridge.tree = tree(ROOT, a, cNew);
+        ToolResult added = tool.execute(treeArgs("业务系统"));
+        assertTrue(added.output, added.ok);
+        assertTrue(added.output, added.output.contains("@c4 Button 「C」"));
+        assertEquals(4, tool.tree().maxRef);
+        assertNull("新控件不占用已退役的 @c3", tool.tree().find("@c3"));
+    }
+
+    @Test public void carryLimitAccountsForAllCandidatesIncludingMenus() throws Exception {
+        String[] controls = manyControls(300);
+        bridge.tree = tree(controls);
+        tool();
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        WindowTool.Tree base = tool.tree();
+        assertEquals(300, base.maxRef);
+
+        seedTree(tool, withMaxRef(base, 9698));
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        assertTrue("9698 + 300 <= 9999 应沿用", tool.tree().refsCarried);
+        assertEquals(9698, tool.tree().maxRef);
+
+        seedTree(tool, withMaxRef(tool.tree(), 9699));
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        assertTrue("9699 + 300 <= 9999 应沿用", tool.tree().refsCarried);
+        assertEquals(9699, tool.tree().maxRef);
+
+        seedTree(tool, withMaxRef(tool.tree(), 9700));
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        assertFalse("9700 + 300 > 9999 应重置", tool.tree().refsCarried);
+        assertEquals(300, tool.tree().maxRef);
+
+        // 含 1 个传统菜单项：候选数 301，9698 可沿用、9699 必须重置
+        menu.clear();
+        menu.add(new Win32Gui.MenuItem(0, "文件(F)", 104, 76, 53, 19, true));
+        bridge.tree = tree(controls);
+        tool();
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        WindowTool.Tree withMenu = tool.tree();
+        assertEquals(301, withMenu.maxRef);
+        seedTree(tool, withMaxRef(withMenu, 9698));
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        assertTrue("9698 + 301 个候选 <= 9999 应沿用", tool.tree().refsCarried);
+        assertEquals(9698, tool.tree().maxRef);
+        seedTree(tool, withMaxRef(tool.tree(), 9699));
+        assertTrue(tool.execute(treeArgs("业务系统")).ok);
+        assertFalse("9699 + 301 个候选 > 9999 应重置", tool.tree().refsCarried);
+        assertEquals(301, tool.tree().maxRef);
     }
 
     // ---- diff=true ----
@@ -467,9 +594,7 @@ public class WindowToolDiffAndPruneTest {
         tool();
         assertTrue(tool.execute(treeArgs("业务系统")).ok);
         WindowTool.Tree old = tool.tree();
-        WindowTool.Tree nearLimit = new WindowTool.Tree(old.observationId, old.title, old.pid, old.hwnd, old.entries,
-                old.uiaCount, old.truncated, old.menuCount, old.factor, old.coordsTrusted, old.pruned, old.refsCarried,
-                WindowTool.MAX_REF_NUMBER, old.allByKey, old.visibleByKey);
+        WindowTool.Tree nearLimit = withMaxRef(old, WindowTool.MAX_REF_NUMBER);
         seedTree(tool, nearLimit);
         ToolResult reset = tool.execute(flag(treeArgs("业务系统"), "diff", true));
         assertTrue(reset.output, reset.ok);
@@ -504,6 +629,22 @@ public class WindowToolDiffAndPruneTest {
         assertTrue(diff.output, diff.output.contains("UIA Diff：新增 0、变化 " + (count - 1)));
         assertTrue("保留观察元数据", diff.output.contains("observationId=" + tool.tree().observationId));
         assertTrue("输出受 28000 上限保护，实际长度=" + diff.output.length(), diff.output.length() < 32000);
+    }
+
+    @Test public void diffWithPruneShowsTheSamePruneCountInTheHeader() {
+        String plain = c(6, 1, "42.6", "", 50033, "Pane", "", "", 250, 560, 400, 100, true, false, "", 0);
+        String added = c(7, 1, "42.7", "新按钮", 50000, "Button", "new", "Button", 250, 660, 160, 80, true, false, "Invoke,", 0);
+        bridge.tree = tree(ROOT, EDIT, OK, SAVE, NOTE, plain);
+        tool();
+        assertTrue(tool.execute(flag(treeArgs("业务系统"), "prune", true)).ok);
+        assertTrue(tool.tree().pruned);
+        bridge.tree = tree(ROOT, EDIT, OK, SAVE, NOTE, plain, added);
+        ToolResult diff = tool.execute(flag(flag(treeArgs("业务系统"), "diff", true), "prune", true));
+        assertTrue(diff.output, diff.ok);
+        assertTrue("diff 头部也显示剪枝计数", diff.output.contains("prune=true 显示 6 / 共 7 个，已剪枝 1 个，传 prune=false 看完整树"));
+        assertTrue(diff.output, diff.output.contains("UIA Diff：新增 1、变化 0、消失 0、未变 5"));
+        assertTrue(diff.output, hasDiffLine(diff.output, '+', "@c7", "Button 「新按钮」"));
+        assertFalse(diff.output.contains("@c6 Pane"));
     }
 
     // ---- 兜底身份键、重复 runtimeId、跨类型复用、菜单项 ----
@@ -690,15 +831,18 @@ public class WindowToolDiffAndPruneTest {
         assertEquals("非法 runtimeId 解析时归一为空", "", entryAt(tool, "@c3").control.runtimeId);
         assertEquals("空白 runtimeId 解析时归一为空", "", entryAt(tool, "@c4").control.runtimeId);
 
-        for (String[] call : new String[][] {{"click_control", "@c3"}, {"ui_invoke", "@c3"}, {"ui_toggle", "@c4"}}) {
+        for (String[] call : new String[][] {{"click_control", "@c3"}, {"ui_invoke", "@c3"}, {"ui_toggle", "@c4"},
+                {"ui_select", "@c4"}, {"ui_expand", "@c4"}, {"ui_collapse", "@c4"}}) {
             ToolResult r = tool.execute(action(call[0], call[1]));
             assertFalse(call[0] + ": " + r.output, r.ok);
             assertTrue(call[0] + ": " + r.output, r.output.contains("缺少有效的 UIA RuntimeId"));
+            assertTrue(call[0] + " 前置拒绝应为无副作用结果", r.noSideEffect);
             assertEquals("空 runtimeId 在调桥前拒绝: " + call[0], before, bridge.requests.size());
         }
         ToolResult valueRejected = tool.execute(withValue(action("ui_set_value", "@c5"), "x"));
         assertFalse(valueRejected.output, valueRejected.ok);
         assertTrue(valueRejected.output, valueRejected.output.contains("缺少有效的 UIA RuntimeId"));
+        assertTrue("ValuePattern 前置拒绝应为无副作用结果", valueRejected.noSideEffect);
         assertEquals("ValuePattern 路径也在调桥前拒绝", before, bridge.requests.size());
         assertTrue(clicker.clicks.isEmpty());
         assertTrue(written.isEmpty());
@@ -709,6 +853,46 @@ public class WindowToolDiffAndPruneTest {
         assertEquals(Arrays.asList("直接写入"), written);
         assertEquals("WM_SETTEXT 不依赖桥", before, bridge.requests.size());
         assertTrue(writtenEdit.output, writtenEdit.output.contains("已直接写入 @c2「」（Edit）"));
+    }
+
+    @Test public void alwaysOnTopToleratesOddOnValuesWithDefaultTrue() {
+        bridge.tree = STANDARD;
+        tool();
+        final List<Boolean> calls = new ArrayList<Boolean>();
+        tool.topMost = (w, on) -> { calls.add(on); return true; };
+
+        ToolResult r = tool.execute(alwaysOnTopArgs(null));
+        assertTrue(r.output, r.ok);
+        assertTrue(r.output, r.output.contains("已置顶：业务系统"));
+        assertEquals(Boolean.TRUE, calls.get(calls.size() - 1));
+
+        JsonObject nullOn = alwaysOnTopArgs(JsonNull.INSTANCE);
+        r = tool.execute(nullOn);
+        assertTrue(r.output, r.ok);
+        assertTrue(r.output, r.output.contains("已置顶：业务系统"));
+        assertEquals(Boolean.TRUE, calls.get(calls.size() - 1));
+
+        for (String raw : new String[] {"{}", "[false]"}) {
+            JsonObject odd = alwaysOnTopArgs(JsonParser.parseString(raw));
+            r = tool.execute(odd);
+            assertTrue(raw + ": " + r.output, r.ok);
+            assertTrue(raw + ": " + r.output, r.output.contains("已置顶：业务系统"));
+            assertEquals(raw, Boolean.TRUE, calls.get(calls.size() - 1));
+        }
+
+        r = tool.execute(alwaysOnTopArgs(false));
+        assertTrue(r.output, r.ok);
+        assertTrue(r.output, r.output.contains("已取消置顶：业务系统"));
+        assertEquals(Boolean.FALSE, calls.get(calls.size() - 1));
+    }
+
+    private static JsonObject alwaysOnTopArgs(Object on) {
+        JsonObject o = arg("alwaysOnTop");
+        o.addProperty("title", "业务系统");
+        if (on == null) return o;
+        if (on instanceof com.google.gson.JsonElement) o.add("on", (com.google.gson.JsonElement) on);
+        else o.addProperty("on", (Boolean) on);
+        return o;
     }
 
     @Test public void anOutOfRangeRefDoesNotClaimAContiguousNumberRange() {

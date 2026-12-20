@@ -130,6 +130,7 @@ public class UiaBridgeParseTest {
 
     @Test public void embeddedScriptIsAsciiAndFitsTheCommandLine() {
         String script = UiaBridge.script();
+        assertTrue("脚本长度=" + script.length(), script.length() <= 11000);
         for (char c : script.toCharArray()) assertTrue("脚本里有非 ASCII 字符：不依赖代码页的约定被破坏 (U+" + Integer.toHexString(c) + ")", c >= 0 && c < 128);
         String encoded = java.util.Base64.getEncoder().encodeToString(script.getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
         assertTrue("编码后 " + encoded.length() + " 字符，要给命令行其余部分留余量", encoded.length() < 30000);
@@ -142,6 +143,7 @@ public class UiaBridgeParseTest {
                 "$rid -ne '' -and $rid -ceq $target", "$rootRid -ne '' -and $rid -ceq $rootRid"})
             assertTrue("脚本应包含加固片段 " + must, script.contains(must));
         assertFalse("Win7 的 PowerShell 2.0 没有 ConvertTo-Json，脚本里不能出现", script.contains("ConvertTo-Json"));
+        assertFalse("Win7 的 .NET 2.0 没有 IsNullOrWhiteSpace，脚本里不能出现", script.contains("IsNullOrWhiteSpace"));
         assertFalse("没有控制台的子进程里这个 setter 会抛异常", script.contains("[Console]::OutputEncoding"));
     }
 
@@ -232,5 +234,13 @@ public class UiaBridgeParseTest {
         assertEquals("非法 runtimeId 不下发给桥", "", env.get("MINION_UIA_RUNTIME"));
         assertEquals("15", env.get("MINION_UIA_AUTOMATIONID"));
         assertEquals("Edit", env.get("MINION_UIA_CLASS"));
+
+        env.clear();
+        UiaBridge.Request.act("locate", 3L, null, null).put(env);
+        assertEquals("target 为 null 不抛 NPE，身份字段留空", "", env.get("MINION_UIA_RUNTIME"));
+        assertEquals("", env.get("MINION_UIA_TYPE"));
+        assertEquals("", env.get("MINION_UIA_AUTOMATIONID"));
+        assertEquals("", env.get("MINION_UIA_CLASS"));
+        assertEquals("", env.get("MINION_UIA_VALUE"));
     }
 }
