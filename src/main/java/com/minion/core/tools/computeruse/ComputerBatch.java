@@ -55,7 +55,7 @@ public final class ComputerBatch implements Tool {
                 + "省掉每批之后单独再观察一轮；可选 returnHwnd 指定 returnState=tree/diff 的目标窗口；不带或 none 不取（保持既有兼容默认），用户中断的那一批不取。取回的观察照常带 observationId，可以直接接着用。";
     }
     @Override public JsonObject schema() {
-        JsonObject out = SchemaGenerator.objectSchema(description(), new String[]{"steps", "returnState", "returnHwnd"}, new String[]{"steps"});
+        JsonObject out = SchemaGenerator.objectSchema("桌面批处理执行", new String[]{"steps", "returnState", "returnHwnd"}, new String[]{"steps"});
         JsonObject step = new JsonObject(); step.addProperty("type", "object");
         out.getAsJsonObject("properties").getAsJsonObject("steps").add("items", step);
         JsonObject state = new JsonObject(); state.addProperty("type", "string");

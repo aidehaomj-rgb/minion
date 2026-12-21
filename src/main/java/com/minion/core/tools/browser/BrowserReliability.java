@@ -584,10 +584,19 @@ final class BrowserReliability {
 
     /** 仅选择一个明确 frame；跨域/OOPIF 不可读时报错，而不是静默操作顶层。 */
     static String documentScript(String frame) {
-        return BrowserDom.DEEP_JS + "var topDoc=document,d=document,frameEl=null;" + (frame.isEmpty() ? "" :
-            "var ff=deepQueryAll(document,"+js(frame)+");if(ff.length!==1)throw Error('frame必须唯一');"
-            + "if(!/^(IFRAME|FRAME)$/.test(ff[0].tagName))throw Error('选择器不是frame');"
-            + "frameEl=ff[0];try{d=frameEl.contentDocument;if(!d||!d.documentElement)throw Error('unavailable');}catch(x){throw Error('跨域或未就绪frame，禁止回退顶层');}");
+        StringBuilder out=new StringBuilder(BrowserDom.DEEP_JS).append("var topDoc=document,d=document,frameEl=null;");
+        if(frame.isEmpty())return out.toString();
+        String[] chain=frame.split("\\s*>>\\s*",-1);
+        if(chain.length>8)throw new IllegalArgumentException("iframe 链最多 8 层");
+        for(int i=0;i<chain.length;i++) {
+            if(chain[i].trim().isEmpty())throw new IllegalArgumentException("iframe 链包含空选择器");
+            out.append("var ff").append(i).append("=deepQueryAll(d,").append(js(chain[i])).append(");")
+                    .append("if(ff").append(i).append(".length!==1)throw Error('frame必须唯一');")
+                    .append("if(!/^(IFRAME|FRAME)$/.test(ff").append(i).append("[0].tagName))throw Error('选择器不是frame');")
+                    .append("frameEl=ff").append(i).append("[0];try{d=frameEl.contentDocument;if(!d||!d.documentElement)throw Error('unavailable');}")
+                    .append("catch(x){throw Error('跨域或未就绪frame，禁止回退顶层');}");
+        }
+        return out.toString();
     }
 
     /** 借 iframe 元素对象调用时的开头：this 是那个元素，它的 contentDocument 就是 frame 当前的文档（frame 导航后也跟得上） */

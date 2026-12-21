@@ -25,7 +25,7 @@ public final class ComputerControl implements Tool {
                 + "关窗、剪贴板、危险组合键、身份不明及目标应用变化仍会确认或停止；revoke 立即撤销授权。";
     }
     @Override public JsonObject schema() {
-        JsonObject schema = SchemaGenerator.objectSchema(description(),
+        JsonObject schema = SchemaGenerator.objectSchema("桌面控件操作",
                 new String[]{"action", "value", "userConfirmed", "resumeToken", "resolution", "inputTargetId", "maxActions", "seconds", "scope"},
                 new String[]{"action"});
         JsonObject properties = schema.getAsJsonObject("properties");

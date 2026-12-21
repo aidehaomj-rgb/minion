@@ -371,26 +371,26 @@ public class BrowserActionTool implements Tool {
     }
 
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema("浏览器语义动作",new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         p.getAsJsonObject("action").addProperty("description","动作名；完整动作分类与参数见 action=help（只读静态说明）");
         JsonObject helpTopic=new JsonObject();helpTopic.addProperty("type","string");
         JsonArray helpTopicEnum=new JsonArray();for(String t:HELP_TOPICS)helpTopicEnum.add(t);helpTopic.add("enum",helpTopicEnum);
-        helpTopic.addProperty("description","action=help 用：overview / form / wait / export / site / flow / visual / snapshot / content / policy / login / lock（省略或 all 返回全部说明）");
+        helpTopic.addProperty("description","help 主题；省略/all 返回全部");
         p.add("topic",helpTopic);
         for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index","maxResults","maxChars","limit","x","y","x2","y2","deltaX","deltaY")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone","diff","submit")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
-        p.getAsJsonObject("diff").addProperty("description","ax_snapshot 用：true = 只返回相对上一份快照的增量（引用沿用上一份的）；页面跳转过或没有上一份时仍返回全量并带 diffUnavailable");
+        p.getAsJsonObject("diff").addProperty("description","ax_snapshot 增量；无基线/导航后回全量并注明");
         p.getAsJsonObject("mode").addProperty("description","type 用：replace（默认，整段换掉）| append（接在已有内容后面）");
         p.getAsJsonObject("submit").addProperty("description","type 用：true = 输完按一次回车（可能提交表单，要确认）");
-        p.getAsJsonObject("within").addProperty("description","extract_content 用：限定范围的快照 ref（如 @e12）或唯一 CSS 选择器（穿透开放 Shadow DOM）");
-        p.getAsJsonObject("maxChars").addProperty("description","extract_content 用：Markdown 截断上限（1–50000，默认 12000；不拆代理对）");
+        p.getAsJsonObject("within").addProperty("description","extract_content 的快照 ref 或唯一 CSS 范围");
+        p.getAsJsonObject("maxChars").addProperty("description","extract_content 截断上限，默认 12000");
         p.getAsJsonObject("limit").addProperty("description","read_all 用：最多返回多少条记录（1–200，默认 50）");
-        JsonObject fields=new JsonObject();fields.addProperty("type","object");fields.addProperty("description","read_all 用：字段名 → {selector, attr}；attr 支持 text（默认）| href | value；selector 相对每条记录");p.add("fields",fields);
-        JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","站点档案（site_save 用）：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段");p.add("site",site);
-        JsonObject flow=new JsonObject();flow.addProperty("type","object");flow.addProperty("description","流程（flow_save 用）：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段");p.add("flow",flow);
+        JsonObject fields=new JsonObject();fields.addProperty("type","object");fields.addProperty("description","read_all：字段名→{selector,attr=text|href|value}");p.add("fields",fields);
+        JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","site_save 的站点档案字段，可局部提供");p.add("site",site);
+        JsonObject flow=new JsonObject();flow.addProperty("type","object");flow.addProperty("description","flow_save 的流程定义，可局部提供");p.add("flow",flow);
         JsonObject flowInputs=new JsonObject();flowInputs.addProperty("type","object");flowInputs.addProperty("description","flow_run 的参数：参数名 → 值（都是字符串）");p.add("inputs",flowInputs);
-        JsonObject steps=new JsonObject();steps.addProperty("type","array");steps.addProperty("description","batch 的 1–20 个浏览器步骤；每步与流程步骤相同，按顺序执行，首个失败后停止");
+        JsonObject steps=new JsonObject();steps.addProperty("type","array");steps.addProperty("description","batch 的 1–20 个顺序步骤；失败即停");
         JsonObject step=new JsonObject();step.addProperty("type","object");steps.add("items",step);p.add("steps",steps); return s;
     }
     @Override public ToolResult execute(JsonObject args) {

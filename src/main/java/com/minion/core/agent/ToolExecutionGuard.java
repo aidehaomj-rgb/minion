@@ -142,7 +142,8 @@ public final class ToolExecutionGuard {
         if("BrowserAction".equals(name))
             return actionRaw!=null&&com.minion.core.tools.browser.BrowserActionTool.readOnlyAction(actionRaw);
         if("BrowserDebug".equals(name)&&action!=null)
-            return Arrays.asList("network","console","page","audit").contains(action);
+            return Arrays.asList("network","console","page","audit","response_body").contains(action);
+        if("AgentControl".equals(name))return "help".equals(action);
         if("Process".equals(name)&&actionRaw!=null)
             return Arrays.asList("list","status","output","wait").contains(actionRaw);
         if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex","LSP","Sleep","TaskOutput","StructuredOutput").contains(name)) return true;   // StructuredOutput 只输出结果，不该拿主目录写锁

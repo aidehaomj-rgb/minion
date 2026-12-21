@@ -28,7 +28,7 @@ public final class OpenUrlTool implements Tool {
                 + "同一会话十分钟内同一 URL 默认只打开一次。";
     }
     @Override public JsonObject schema(){
-        JsonObject schema=SchemaGenerator.objectSchema(description(),new String[]{"url","force"},new String[]{"url"});
+        JsonObject schema=SchemaGenerator.objectSchema("打开网页地址",new String[]{"url","force"},new String[]{"url"});
         JsonObject props=schema.getAsJsonObject("properties");
         props.getAsJsonObject("url").addProperty("description","完整 HTTP/HTTPS URL，最长 4096 字符");
         props.getAsJsonObject("force").addProperty("description","仅用户明确要求再次打开同一 URL 时设为 true；默认 false");

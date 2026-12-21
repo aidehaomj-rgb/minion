@@ -20,7 +20,7 @@ public final class ClipboardTool implements Tool {
     }
 
     @Override public JsonObject schema() {
-        return com.minion.core.tools.SchemaGenerator.objectSchema(description(),
+        return com.minion.core.tools.SchemaGenerator.objectSchema("系统剪贴板操作",
                 new String[]{"action", "text"}, new String[]{"action"});
     }
 

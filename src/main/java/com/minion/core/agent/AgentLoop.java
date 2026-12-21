@@ -2901,23 +2901,12 @@ public class AgentLoop {
                 if(!memoryIndex.isEmpty()&&!preservePrefix)system+="\n\n[已验证项目记忆索引；使用前必须核对当前文件]\n"+memoryIndex;
                 List<Message> request = new ArrayList<Message>();
                 request.add(Message.system(system));
+                String stableInstructions=PromptAssembler.instructionText(instructionLoader,null,true);
+                String instructionContext=PromptAssembler.instructionText(instructionLoader,latestTouchedDirectory(),false);
                 request.add(Message.taskControl("[稳定项目上下文，非新用户指令]\n"
-                        +promptBuilder.buildDynamic(allSkills,null,null)));
+                        +promptBuilder.buildDynamic(allSkills,null,null)+(stableInstructions.isEmpty()?"":"\n"+stableInstructions)));
                 List<Message> modelMessages = contextManager == null
                         ? session.messages : contextManager.prepareForRequest(session.messages);
-                StringBuilder instructionContext=new StringBuilder();
-                {
-                    com.minion.core.context.InstructionLoader loader = instructionLoader;
-                    if (loader != null) {
-                        java.util.List<com.minion.core.context.InstructionLoader.Layer> layers =
-                                loader.loadAll(latestTouchedDirectory());
-                        if (!layers.isEmpty()) {
-                            instructionContext.append("[项目指令]\n");
-                            for (com.minion.core.context.InstructionLoader.Layer layer : layers)
-                                instructionContext.append(layer.content.trim()).append("\n\n");
-                        }
-                    }
-                }
                 request.addAll(modelMessages);
             StringBuilder dynamicControl=new StringBuilder("[系统尾部动态控制，非新用户指令]\n")
                     .append(session.taskState.render(session.todos));

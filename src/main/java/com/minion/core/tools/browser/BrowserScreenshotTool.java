@@ -53,14 +53,14 @@ public class BrowserScreenshotTool implements Tool {
 
     @Override
     public String description() {
-        return "对当前页签截图，原始 PNG 保存到工作区，图片同时直接进入视觉上下文。默认视口截图返回 observationId/pageVersion，供 BrowserAction 坐标动作使用；"
-                + "带 observationId + expectedVersion + x/y/w/h 可局部放大，放大后的坐标仍由新观察自动映射。fullPage=true 仅用于阅读，不产出可执行坐标观察。";
+        return "当前页签截图并保存 PNG。默认返回 observationId/pageVersion；observationId+expectedVersion+x/y/w/h 局部放大；"
+                + "selector 或 ref+expectedVersion 可按 frameSelector 元素截图（clip≤4000），与 fullPage/坐标放大互斥且不生成坐标观察。";
     }
 
     @Override
     public JsonObject schema() {
         JsonObject schema = SchemaGenerator.objectSchema("页面截图与局部放大",
-                new String[]{"path", "fullPage", "observationId", "expectedVersion", "x", "y", "w", "h"},
+                new String[]{"path", "fullPage", "observationId", "expectedVersion", "x", "y", "w", "h", "selector", "ref", "frameSelector"},
                 new String[]{"path"});
         JsonObject properties = schema.getAsJsonObject("properties");
         for (String key : new String[]{"x", "y", "w", "h"}) {
@@ -69,8 +69,20 @@ public class BrowserScreenshotTool implements Tool {
         return schema;
     }
 
+    static String validateElementArgs(JsonObject args) {
+        for(String key:new String[]{"path","selector","ref","frameSelector","expectedVersion"})
+            if(args.has(key)&&!args.get(key).isJsonNull()&&!args.get(key).isJsonPrimitive())return key+" 必须是标量";
+        String selector=BrowserReliability.text(args,"selector"),ref=BrowserReliability.text(args,"ref");
+        if(selector.isEmpty()&&ref.isEmpty())return null;
+        if(!selector.isEmpty()&&!ref.isEmpty())return "selector 与 ref 只能选一个";
+        boolean zoom=args.has("x")||args.has("y")||args.has("w")||args.has("h");
+        if(ToolArguments.bool(args,"fullPage",false)||zoom)return "元素截图与 fullPage/坐标放大互斥";
+        if(!ref.isEmpty()&&BrowserReliability.text(args,"expectedVersion").isEmpty())return "ref 元素截图需要 expectedVersion";
+        return null;
+    }
     @Override
     public ToolResult execute(JsonObject args) {
+        String invalid=validateElementArgs(args);if(invalid!=null)return ToolResult.errorWithoutSideEffects(invalid);
         if (!args.has("path")) return ToolResult.error("缺少 path 参数");
         boolean fullPage = ToolArguments.bool(args, "fullPage", false);
         Path p = PathsGuard.resolve(workspace.cwd().toString(), BrowserReliability.text(args, "path"));

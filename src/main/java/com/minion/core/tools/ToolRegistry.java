@@ -90,7 +90,7 @@ public class ToolRegistry {
             Tool t = e.getValue();
             JsonObject fn = new JsonObject();
             fn.addProperty("name", t.name());
-            fn.addProperty("description", t.description());
+            fn.addProperty("description", CompactToolDescriptions.of(t.name(),t.description()));
             fn.add("parameters", t.schema());
             JsonObject o = new JsonObject();
             o.addProperty("type", "function");

@@ -24,7 +24,7 @@ public final class ViewImageTool implements Tool {
     }
     public String name() { return "ViewImage"; }
     public String description() { return "将本地图片真实像素送入视觉模型；默认保留原图，并对大图附局部清晰视图。detail=overview仅原图，detail=tiles强制分区。支持rotate=0/90/180/270（顺时针），裁剪x/y/width/height为原图像素；小字、铭牌请按坐标裁剪复核。"; }
-    public JsonObject schema() { return SchemaGenerator.objectSchema(description(),
+    public JsonObject schema() { return SchemaGenerator.objectSchema("查看本地图片",
         new String[]{"path","rotate","x","y","width","height","detail"},new String[]{"path"}); }
     public ToolResult execute(JsonObject args) throws Exception {
         String path = args.has("path") ? args.get("path").getAsString() : "";

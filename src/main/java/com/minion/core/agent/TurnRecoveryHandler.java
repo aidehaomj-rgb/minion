@@ -94,8 +94,8 @@ final class TurnRecoveryHandler {
                         agentLoop.session.taskState.objective+"\n"+agentLoop.session.taskState.latestRequirement())
                 : agentLoop.registry.schemas();
         if(agentLoop.cacheBreakDetectEnabled)agentLoop.cacheBreakDetector.beforeRequest(agentLoop.session.modelName,
-                (request.isEmpty()||request.get(0).content==null?"":request.get(0).content)
-                        +"\n|tools|"+schemas);
+                request.isEmpty()||request.get(0).content==null?"":request.get(0).content,
+                request.size()<2||request.get(1).content==null?"":request.get(1).content,schemas.toString());
         agentLoop.lastRequestSchemaTokens=com.minion.core.context.ContextBudget.estimate(java.util.Collections.<Message>emptyList(),schemas).schema;
         if(agentLoop.contextManager!=null)agentLoop.contextManager.requestOverhead(request,agentLoop.contextManager.prepareForRequest(agentLoop.session.messages),agentLoop.lastRequestSchemaTokens);
         agentLoop.budgetText=com.minion.core.context.ContextBudget.describe(request,schemas,

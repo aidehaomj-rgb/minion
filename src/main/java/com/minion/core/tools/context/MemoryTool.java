@@ -45,7 +45,7 @@ public final class MemoryTool implements Tool {
         this.globalRoot=globalRoot;
     }
     @Override public String name(){return "Memory";}
-    @Override public String description(){return "项目长期记忆：explain(id)只读解释当前项目来源/适用范围/失效原因；index/remember/verify/list/read/edit/forget/delete/unverify/disable/enable/configure/rebuild_index；supersedes/conflicts/aliases/source_paths 为字符串数组，conditions 支持 task_id/path_prefix/valid_from/valid_until。来源指纹变化后需重核，替代者须核验后才淘汰旧结论。query 可带 task/path/since/until 过滤；auto_extract(mode=on/off/status) 项目候选默认关闭。全局个人档案：global_remember(type=identity/user/feedback,content) 保存待核验身份/偏好，global_verify 后跨项目使用；global_list/global_search/global_edit/global_unverify/global_forget 管理；global_generate(mode=on/off/status) 控制真实用户输入候选提取（默认关），global_use(mode=on/off/status) 控制跨项目注入。share(id) 仅可把已核验通用项目偏好复制到全局待核验区。任何全局变更须用户当前明确要求。绝不跨项目检索私人对话。read_task/search_history/read_history 只读当前会话证据。";}
+    @Override public String description(){return "项目记忆与会话证据：remember/verify/list/read/edit/forget/explain/query；global_* 须用户明确要求并核验。自动提取默认关闭，不跨项目检索私人对话。关系字段为字符串数组，conditions 支持任务/路径/有效期。";}
     @Override public JsonObject schema(){JsonObject schema=SchemaGenerator.objectSchema("项目记忆",new String[]{"action","content","query","mode","type","source","id","offset","limit","path","task","since","until","supersedes","conflicts","aliases","source_paths","conditions"},new String[]{"action"});
         JsonObject props=schema.getAsJsonObject("properties");
         for(String key:new String[]{"supersedes","conflicts","aliases","source_paths"}){

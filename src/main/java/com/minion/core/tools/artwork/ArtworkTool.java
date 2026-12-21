@@ -19,7 +19,7 @@ public final class ArtworkTool implements Tool {
     public ArtworkTool(Workspace workspace,String tmp){this.workspace=workspace;this.tmp=tmp;}
     public String name(){return "Artwork";}
     public String description(){return "本地高质量排版绘图，不是AI照片生图：help/fonts；template创建可编辑JSON；inspect布局核验；render生成抗锯齿高清PNG+SVG+报告。支持封面/流程图/信息图、中文换行、渐变、透明背景及本地图片组合。无需Python/GPU/网络。";}
-    public JsonObject schema(){return SchemaGenerator.objectSchema(description(),new String[]{"action","path","outputPath","template","title","subtitle","scale"},new String[]{"action"});}
+    public JsonObject schema(){return SchemaGenerator.objectSchema("离线绘图与排版",new String[]{"action","path","outputPath","template","title","subtitle","scale"},new String[]{"action"});}
     public static boolean readOnlyAction(String action){return Arrays.asList("help","fonts","inspect","status").contains(action);}
     public ToolResult execute(JsonObject args) {
         boolean writing=false;

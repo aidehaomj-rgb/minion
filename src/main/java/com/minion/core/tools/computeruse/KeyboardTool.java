@@ -51,7 +51,7 @@ public final class KeyboardTool implements Tool {
     }
 
     @Override public JsonObject schema() {
-        return com.minion.core.tools.SchemaGenerator.objectSchema(description(),
+        return com.minion.core.tools.SchemaGenerator.objectSchema("键盘输入操作",
                 new String[]{"action", "text", "key", "inputTargetId"}, new String[]{"action"});
     }
 

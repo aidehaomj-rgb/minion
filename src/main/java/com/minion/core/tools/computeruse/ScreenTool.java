@@ -74,7 +74,7 @@ public final class ScreenTool implements Tool {
     }
 
     @Override public JsonObject schema() {
-        JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema(description(),
+        JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema("屏幕观察与激活",
                 new String[]{"action", "x", "y", "w", "h", "psm", "regions", "hwnd", "activate"}, new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");
         for (String k : new String[]{"x", "y", "w", "h", "psm"}) props.getAsJsonObject(k).addProperty("type", "integer");

@@ -129,7 +129,7 @@ public final class WindowTool implements Tool {
     }
 
     @Override public JsonObject schema() {
-        JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema(description(),
+        JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema("窗口与控件操作",
                 new String[]{"action", "title", "hwnd", "x", "y", "w", "h", "on", "ref", "observationId", "value", "query", "depth", "maxControls", "prune", "diff", "maxResults", "background", "direction", "amount", "withAncestors", "timeoutMs", "pollMs"},
                 new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");

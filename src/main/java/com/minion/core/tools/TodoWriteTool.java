@@ -44,7 +44,7 @@ public class TodoWriteTool implements Tool {
         // 曾把 items 声明为 string，误导模型传字符串数组导致 execute 抛 Not a JSON Object
         JsonObject schema = new JsonObject();
         schema.addProperty("type", "object");
-        schema.addProperty("description", description());
+        schema.addProperty("description", "任务清单写入");
 
         JsonObject props = new JsonObject();
 
@@ -52,7 +52,7 @@ public class TodoWriteTool implements Tool {
         // 曾设为 required 且枚举缺 create，模型按习惯省略 action 时收到"未知 action: "错误
         JsonObject action = new JsonObject();
         action.addProperty("type", "string");
-        action.addProperty("description", "操作类型（可省略，默认 create）：create/update 按 items 全量替换任务列表，mark 按 id 改一项状态");
+        action.addProperty("description", "create/update 全量替换；mark 按 id 改状态；默认 create");
         JsonArray actionEnum = new JsonArray();
         actionEnum.add("create");
         actionEnum.add("update");
@@ -62,18 +62,17 @@ public class TodoWriteTool implements Tool {
 
         JsonObject items = new JsonObject();
         items.addProperty("type", "array");
-        items.addProperty("description", "update 时的新任务列表（全量）：每项为 {content, status, priority, activeForm, id, note, evidenceReceiptIds}；"
-                + "兼容旧的 {text, done} 和纯字符串项。仍然适用的项带上它的原 id，新项不要带 id");
+        items.addProperty("description", "全量任务项；兼容 text/done；保留项带原 id，新项不带 id");
         JsonObject item = new JsonObject();
         item.addProperty("type", "object");
         JsonObject itemProps = new JsonObject();
         JsonObject content = new JsonObject();
         content.addProperty("type", "string");
-        content.addProperty("description", "任务内容（旧字段 text 同义）");
+        content.addProperty("description", "任务内容");
         itemProps.add("content", content);
         JsonObject text = new JsonObject();
         text.addProperty("type", "string");
-        text.addProperty("description", "任务内容（旧字段，与 content 同义）");
+        text.addProperty("description", "content 的旧别名");
         itemProps.add("text", text);
         JsonObject status = new JsonObject();
         status.addProperty("type", "string");
@@ -82,15 +81,15 @@ public class TodoWriteTool implements Tool {
         statusEnum.add("in_progress");
         statusEnum.add("completed");
         status.add("enum", statusEnum);
-        status.addProperty("description", "三态：待办 / 进行中（同一清单最多一个）/ 已完成。缺省按 done，都没有就是 pending");
+        status.addProperty("description", "待办/进行中/已完成；默认 pending");
         itemProps.add("status", status);
         JsonObject done = new JsonObject();
         done.addProperty("type", "boolean");
-        done.addProperty("description", "旧字段：是否已完成（等价于 status=completed），默认 false");
+        done.addProperty("description", "旧完成标志；等价 status=completed");
         itemProps.add("done", done);
         JsonObject id = new JsonObject();
         id.addProperty("type", "string");
-        id.addProperty("description", "保留仍然适用的项时带上它的原 id（取自清单渲染或 TodoRead）；新项不要带");
+        id.addProperty("description", "保留项的原 id；新项省略");
         itemProps.add("id", id);
         JsonObject priority = new JsonObject();
         priority.addProperty("type", "string");
@@ -103,7 +102,7 @@ public class TodoWriteTool implements Tool {
         itemProps.add("priority", priority);
         JsonObject activeForm = new JsonObject();
         activeForm.addProperty("type", "string");
-        activeForm.addProperty("description", "进行中时的说法（例如「正在核对第 3 章」）");
+        activeForm.addProperty("description", "进行中展示文案");
         itemProps.add("activeForm", activeForm);
         JsonObject note = new JsonObject();
         note.addProperty("type", "string");
@@ -111,7 +110,7 @@ public class TodoWriteTool implements Tool {
         itemProps.add("note", note);
         JsonObject evidence = new JsonObject();
         evidence.addProperty("type", "array");
-        evidence.addProperty("description", "支撑这一项的实际成功工具回执 ID（只能是当前任务修订里真实存在的，不能新造）");
+        evidence.addProperty("description", "当前修订中真实成功回执 ID；禁止编造");
         JsonObject evidenceItem = new JsonObject();
         evidenceItem.addProperty("type", "string");
         evidence.add("items", evidenceItem);
@@ -127,7 +126,7 @@ public class TodoWriteTool implements Tool {
 
         JsonObject index = new JsonObject();
         index.addProperty("type", "integer");
-        index.addProperty("description", "mark 时的任务下标（从 0 开始）。已弃用：清单重排后会错项，请改用 id");
+        index.addProperty("description", "已弃用的下标；请用 id");
         props.add("index", index);
 
         JsonObject updateReason = new JsonObject();

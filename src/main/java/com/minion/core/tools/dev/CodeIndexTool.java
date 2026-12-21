@@ -56,7 +56,7 @@ public final class CodeIndexTool implements Tool {
                 + "impact 非传递调用图；max_entries 在 map 里是榜单长度，在其余动作里是访问条目上限。";
     }
     @Override public JsonObject schema() {
-        return SchemaGenerator.objectSchema(description(), new String[]{"action", "path", "symbol", "languages",
+        return SchemaGenerator.objectSchema("代码索引与检索", new String[]{"action", "path", "symbol", "languages",
                 "max_files", "max_bytes", "max_file_bytes", "max_results", "max_entries"}, new String[]{"action"});
     }
     @Override public ToolResult execute(JsonObject args) throws Exception {

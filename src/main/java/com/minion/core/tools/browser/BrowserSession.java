@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -53,6 +54,7 @@ public class BrowserSession {
         boolean domainsEnabled, helperInjected, autoAttached;
         /** 页签被关掉后由 CDP 事件置位（别的线程写） */
         volatile boolean detached;
+        volatile boolean crashed;
         volatile long accessibilitySnapshotVersion;
         volatile AccessibilitySnapshot accessibilitySnapshot;
         /** 取完上一份 AX 快照之后页签主框架是否发生过导航（跨页后旧焦点/旧节点失效） */
@@ -836,6 +838,11 @@ public class BrowserSession {
                 Tab tab = tabBySession.remove(sessionId);
                 if (tab != null && sessionId.equals(tab.sessionId)) tab.detached = true;
             }
+            @Override public void targetCrashed(String sessionId) {
+                Tab tab=sessionId==null||sessionId.isEmpty()?null:tabBySession.get(sessionId);
+                if(tab==null&&current!=null&&java.util.Objects.equals(sessionId,current.sessionId))tab=current;
+                if(tab!=null)tab.crashed=true;
+            }
         });
         // 页面 target 的开、变、关（Target.setDiscoverTargets 之后才有）：只碰并发表，读线程上不能去拿会话的锁
         client.setTargetListener(new CdpClient.TargetListener() {
@@ -928,6 +935,12 @@ public class BrowserSession {
         forgetPages();
         if (flatten) { enableTargetDiscovery(); ensureCurrentTab(); }
         else { current = new Tab("", null, listed); currentUrl = listed; }
+        if(downloadDirectory!=null)restoreDownloadBehavior();
+    }
+    private void restoreDownloadBehavior() throws IOException {
+        JsonObject p=new JsonObject();p.addProperty("behavior","allow");p.addProperty("downloadPath",downloadDirectory.toString());p.addProperty("eventsEnabled",true);
+        try{browserCommand("Browser.setDownloadBehavior",p);}catch(IOException oldChrome){cmd("Page.setDownloadBehavior",p);}
+        downloadCursor=client.eventCursor();
     }
 
     /** 扁平化下选定默认页签：附着模式用 minion 自己开的页签（没有就开一个），启动模式用第一个页面 */
@@ -1519,6 +1532,7 @@ public class BrowserSession {
         ensureConnected();
         enableDomains();
         cmd("Page.reload", new JsonObject());
+        current.crashed=false;
         current.helperInjected = false;
         invalidateAccessibilitySnapshot();
         waitForPage(15000);
@@ -1681,9 +1695,39 @@ public class BrowserSession {
         return Base64.getDecoder().decode(result.get("data").getAsString());
     }
 
+    private byte[] captureElementPng(JsonObject args) throws IOException {
+        ensureConnected();enableDomains();
+        String objectId,sessionId=current.sessionId;String group="minion-element-shot-"+UUID.randomUUID();
+        if(!text(args,"ref").isEmpty()) {
+            AxContext context=axContext(args,true);sessionId=context.target.sessionFor(context.tab.sessionId);
+            objectId=resolveAxObject(context.target,group,sessionId);
+        } else objectId=nodeInFrame(text(args,"frameSelector"),text(args,"selector"));
+        try {
+            JsonObject query=new JsonObject();query.addProperty("objectId",objectId);
+            JsonObject quads=cmdInFrame(sessionId,"DOM.getContentQuads",query);
+            if(!quads.has("quads")||!quads.get("quads").isJsonArray()||quads.getAsJsonArray("quads").size()==0)throw new IOException("元素没有可截图区域");
+            double left=Double.MAX_VALUE,top=Double.MAX_VALUE,right=-Double.MAX_VALUE,bottom=-Double.MAX_VALUE;
+            for(JsonElement item:quads.getAsJsonArray("quads")) {
+                if(!item.isJsonArray()||item.getAsJsonArray().size()<8)continue;
+                JsonArray q=item.getAsJsonArray();
+                for(int i=0;i<8;i+=2){double x=q.get(i).getAsDouble(),y=q.get(i+1).getAsDouble();left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);}
+            }
+            double width=right-left,height=bottom-top;
+            if(width<=0||height<=0||width>4000||height>4000)throw new IOException("元素截图宽高须为 0..4000 CSS 像素");
+            JsonObject clip=new JsonObject();clip.addProperty("x",left);clip.addProperty("y",top);clip.addProperty("width",width);clip.addProperty("height",height);clip.addProperty("scale",1);
+            JsonObject params=new JsonObject();params.add("clip",clip);params.addProperty("captureBeyondViewport",true);
+            JsonObject result=cmd("Page.captureScreenshot",params);if(!result.has("data"))throw new IOException("截图失败: 无数据");
+            return Base64.getDecoder().decode(result.get("data").getAsString());
+        } finally {
+            JsonObject release=new JsonObject();release.addProperty("objectGroup",group);
+            try{cmdInFrame(sessionId,"Runtime.releaseObjectGroup",release);}catch(IOException|RuntimeException ignored){}
+        }
+    }
+
     /** 保存原始 PNG，同时给模型返回有界图片和可执行的视觉观察。 */
     public synchronized BrowserVisual.Capture visualScreenshot(String absPath, boolean fullPage, JsonObject args) throws IOException {
-        byte[] bytes = capturePng(fullPage);
+        boolean element=args!=null&&(!text(args,"selector").isEmpty()||!text(args,"ref").isEmpty());
+        byte[] bytes = element?captureElementPng(args):capturePng(fullPage);
         Path target = Paths.get(absPath);
         if (target.getParent() != null) Files.createDirectories(target.getParent());
         Files.write(target, bytes);
@@ -1711,7 +1755,7 @@ public class BrowserSession {
             caption += "\n局部放大：原观察 " + base.id + "，CSS 区域=" + cssX + "," + cssY + " " + cssW + "x" + cssH;
             observation = visualObservation(current, shown, cssX, cssY, cssW, cssH, now);
             applyVisualScene(observation, scene);
-        } else if (!fullPage && current != null) {
+        } else if (!fullPage && !element && current != null) {
             current.visualObservation = null;
             JsonObject scene = visualScene();
             String pageVersion = text(scene, "pageVersion");
@@ -1720,6 +1764,7 @@ public class BrowserSession {
                 applyVisualScene(observation, scene);
             }
         } else if (current != null) current.visualObservation = null;
+        if(element&&current!=null)current.visualObservation=null;
         shown = BrowserVisual.bounded(shown);
         if (observation != null) {
             observation.imageWidth = shown.getWidth(); observation.imageHeight = shown.getHeight();
@@ -1885,56 +1930,81 @@ public class BrowserSession {
         cmd("Input.dispatchMouseEvent", release);
     }
 
-    /** 网络请求汇总:method url → status,耗时 ms(按 requestId 关联) */
-    public String debugNetwork(int limit) {
-        StringBuilder sb = new StringBuilder();
-        List<JsonObject> sent = eventData("Network.requestWillBeSent");
-        List<JsonObject> got = eventData("Network.responseReceived");
-        int shown = 0;
-        for (JsonObject e : sent) {
-            if (shown >= limit) break;
-            JsonObject req = e.getAsJsonObject("request");
-            String method = req.get("method").getAsString();
-            String url = req.get("url").getAsString();
-            String tail = "";
-            String id = e.get("requestId").getAsString();
-            double t1 = e.has("timestamp") ? e.get("timestamp").getAsDouble() : 0;
-            for (JsonObject g : got) {
-                if (id.equals(g.get("requestId").getAsString())) {
-                    String status = g.getAsJsonObject("response").get("status").getAsString();
-                    double t2 = g.has("timestamp") ? g.get("timestamp").getAsDouble() : 0;
-                    tail = " → " + status
-                            + (t1 > 0 && t2 > 0 ? ", " + Math.round((t2 - t1) * 1000) + "ms" : "");
-                    break;
-                }
-            }
-            sb.append(method).append(' ').append(truncate(url, 120)).append(tail).append('\n');
-            shown++;
-            if (sb.length() > 20000) { sb.append("... 输出过长已截断\n"); break; }
+    public String debugNetwork(int limit) { return debugNetwork(limit,"",0,false); }
+    /** O(N) 关联请求、响应与失败事件；默认只取最新 limit 条。 */
+    public String debugNetwork(int limit,String urlContains,int statusMin,boolean failedOnly) {
+        List<JsonObject> sent=eventData("Network.requestWillBeSent");
+        Map<String,JsonObject> responses=new HashMap<String,JsonObject>(),failures=new HashMap<String,JsonObject>();
+        for(JsonObject e:eventData("Network.responseReceived"))responses.put(value(e,"requestId"),e);
+        for(JsonObject e:eventData("Network.loadingFailed"))failures.put(value(e,"requestId"),e);
+        List<String> rows=new ArrayList<String>();
+        for(JsonObject e:sent) {
+            String id=value(e,"requestId");JsonObject request=e.getAsJsonObject("request");
+            if(request==null)continue;
+            String url=value(request,"url");if(!urlContains.isEmpty()&&!url.contains(urlContains))continue;
+            JsonObject response=responses.get(id),failure=failures.get(id);int status=-1;
+            if(response!=null&&response.has("response"))status=integer(response.getAsJsonObject("response"),"status",-1);
+            if(statusMin>0&&status<statusMin)continue;
+            if(failedOnly&&failure==null&&status<400)continue;
+            double started=e.has("timestamp")?e.get("timestamp").getAsDouble():0;
+            double ended=response!=null&&response.has("timestamp")?response.get("timestamp").getAsDouble():0;
+            String tail=failure!=null?" → FAILED "+truncate(value(failure,"errorText"),160):status>=0?" → "+status:" → pending";
+            if(started>0&&ended>0)tail+=", "+Math.round((ended-started)*1000)+"ms";
+            rows.add(value(request,"method")+" "+truncate(url,120)+tail+" [requestId="+id+"]");
         }
-        return sb.toString().trim().isEmpty() ? "暂无网络记录(需先打开页面)" : sb.toString();
+        StringBuilder out=new StringBuilder();
+        int from=Math.max(0,rows.size()-Math.max(1,Math.min(500,limit)));
+        for(int i=from;i<rows.size();i++) {
+            if(out.length()+rows.get(i).length()+2>20000){out.append("... 输出过长已截断\n");break;}
+            out.append(rows.get(i)).append('\n');
+        }
+        return out.length()==0?"暂无匹配的网络记录(需先打开页面)":out.toString();
     }
 
-    /** console 日志(错误标 [ERROR]) */
+    /** 只读获取已记录请求的响应正文；二进制正文不转码回显。 */
+    public synchronized String responseBody(String requestId,int maxChars) throws IOException {
+        if(requestId==null||requestId.trim().isEmpty())throw new IOException("response_body 需要 requestId");
+        ensureConnected();enableDomains();
+        String where=current==null?"":tabUrl(current);if(!where.isEmpty())checkSitePolicy(where);
+        JsonObject params=new JsonObject();params.addProperty("requestId",requestId.trim());
+        JsonObject result=cmd("Network.getResponseBody",params);
+        JsonObject out=new JsonObject();out.addProperty("requestId",requestId.trim());
+        boolean base64=result.has("base64Encoded")&&result.get("base64Encoded").getAsBoolean();out.addProperty("base64Encoded",base64);
+        if(base64){out.addProperty("bodyOmitted",true);out.addProperty("reason","base64 二进制正文不回显");return out.toString();}
+        String body=com.minion.core.diagnostics.SecretRedactor.redact(value(result,"body"))
+                .replaceAll("(?im)(cookie|authorization)\\s*:\\s*[^\\r\\n]*","$1: <redacted>");
+        int bound=Math.max(256,Math.min(16000,maxChars));boolean truncated=body.length()>bound;
+        if(truncated){int end=bound;if(Character.isHighSurrogate(body.charAt(end-1)))end--;body=body.substring(0,end);}
+        out.addProperty("body",body);out.addProperty("truncated",truncated);out.addProperty("maxChars",bound);return out.toString();
+    }
+
+    /** console 与未捕获异常按事件顺序合并；RemoteObject 缺 value 时保留可读描述。 */
     public String debugConsole(int limit) {
-        StringBuilder sb = new StringBuilder();
-        List<JsonObject> logs = eventData("Runtime.consoleAPICalled");
-        int from = Math.max(0, logs.size() - limit);
-        for (int i = from; i < logs.size(); i++) {
-            JsonObject e = logs.get(i);
-            String type = e.get("type").getAsString();
-            StringBuilder args = new StringBuilder();
-            JsonElement argsArr = e.get("args");
-            if (argsArr != null && argsArr.isJsonArray()) {
-                for (JsonElement a : argsArr.getAsJsonArray()) {
-                    JsonObject o = a.getAsJsonObject();
-                    if (o.has("value")) args.append(o.get("value")).append(' ');
-                }
+        List<String> rows=new ArrayList<String>();
+        for(JsonObject raw:client.events("Runtime.")) {
+            String method=value(raw,"method");JsonObject e=raw.has("params")?raw.getAsJsonObject("params"):raw;
+            if("Runtime.exceptionThrown".equals(method)) {
+                JsonObject detail=e.has("exceptionDetails")?e.getAsJsonObject("exceptionDetails"):new JsonObject();
+                String description=value(detail,"text");JsonObject exception=detail.getAsJsonObject("exception");
+                String remote=remoteValue(exception);if(!remote.isEmpty())description+=(description.isEmpty()?"":" ")+remote;
+                rows.add("[EXCEPTION] "+description);continue;
             }
-            sb.append("error".equals(type) ? "[ERROR] " : "[").append(type).append("] ")
-              .append(args).append('\n');
+            if(!"Runtime.consoleAPICalled".equals(method))continue;
+            String type=value(e,"type");StringBuilder args=new StringBuilder();
+            if(e.has("args")&&e.get("args").isJsonArray())for(JsonElement item:e.getAsJsonArray("args")) {
+                if(item.isJsonObject())args.append(remoteValue(item.getAsJsonObject())).append(' ');
+            }
+            rows.add(("error".equals(type)?"[ERROR] ":"["+type+"] ")+args);
         }
-        return sb.toString().trim().isEmpty() ? "暂无 console 日志" : sb.toString();
+        StringBuilder out=new StringBuilder();int from=Math.max(0,rows.size()-Math.max(1,limit));
+        for(int i=from;i<rows.size();i++)out.append(rows.get(i)).append('\n');
+        return out.length()==0?"暂无 console 日志":out.toString();
+    }
+    private static String remoteValue(JsonObject object) {
+        if(object==null)return "";
+        if(object.has("value"))return String.valueOf(object.get("value"));
+        if(object.has("description"))return value(object,"description");
+        return value(object,"unserializableValue");
     }
 
     /** evaluate 异常时附带的 console 错误摘要 */
@@ -1949,7 +2019,7 @@ public class BrowserSession {
             if (argsArr != null && argsArr.isJsonArray()) {
                 for (JsonElement a : argsArr.getAsJsonArray()) {
                     JsonObject o = a.getAsJsonObject();
-                    if (o.has("value")) sb.append(' ').append(o.get("value"));
+                    sb.append(' ').append(remoteValue(o));
                 }
             }
         }
@@ -2012,17 +2082,11 @@ public class BrowserSession {
         assertAutomaticAllowed();ensureConnected(); enableDomains();
         long end=BrowserReliability.deadline(timeoutMs),stableAt=System.nanoTime(),previous=-1;
         do {
-            if(client.hasEventGap(0))throw new IOException("网络事件缓冲已截断，不能证明无在途请求；请用关键元素/业务回执核对");
-            java.util.Set<String> active=new java.util.HashSet<String>();
-            for(JsonObject event:client.events("Network.")){
-                JsonObject p=event.has("params")?event.getAsJsonObject("params"):event;String method=value(event,"method"),id=value(p,"requestId");
-                if("Network.requestWillBeSent".equals(method)&&!"WebSocket".equals(value(p,"type"))&&!"EventSource".equals(value(p,"type")))active.add(id);
-                if("Network.loadingFinished".equals(method)||"Network.loadingFailed".equals(method))active.remove(id);
-            }
-            long cursor=client.eventCursor();
-            if(!active.isEmpty()||cursor!=previous){stableAt=System.nanoTime();previous=cursor;}
+            int active=client.inflightCount(current==null?null:current.sessionId);
+            long cursor=client.networkActivitySequence();
+            if(active>0||cursor!=previous){stableAt=System.nanoTime();previous=cursor;}
             String ready=inspect("document.readyState");
-            if(active.isEmpty()&&("\"complete\"".equals(ready)||"complete".equals(ready))&&System.nanoTime()-stableAt>=Math.max(200,Math.min(idleMs,5000))*1000000L)
+            if(active==0&&("\"complete\"".equals(ready)||"complete".equals(ready))&&System.nanoTime()-stableAt>=Math.max(200,Math.min(idleMs,5000))*1000000L)
                 return "观察窗口内无在途请求（不证明业务数据/未来请求完成）";
             ArtifactVerifier.pause(100);
         }while(System.nanoTime()<end);

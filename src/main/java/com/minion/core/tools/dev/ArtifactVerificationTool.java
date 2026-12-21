@@ -26,13 +26,13 @@ public final class ArtifactVerificationTool implements Tool {
     @Override public String name(){return "ArtifactVerification";}
     @Override public String description(){return "成果分层验证：file=稳定文件+SHA256（非业务正确/可运行）；docx/xlsx=officeChecks OOXML文本/表格/单元格断言（非Word分页/Excel重算，公式缓存仅存储证据）；screenshotPath=可选浏览器PNG新文件证据；image=PNG/SVG尺寸（字体/溢出unknown）；executable=目标头部（未运行）；http=实际受限GET（非浏览器）；webpage=启用浏览器实际导航、可见断言、可选带回执click及本次console/失败请求。默认仅loopback HTTP，不跟重定向。";}
     @Override public JsonObject schema(){
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","path","url","expectedText","sha256","platform","architecture"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema("交付物真实核验",new String[]{"action","path","url","expectedText","sha256","platform","architecture"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties"); JsonArray actions=new JsonArray(); for(String a:Arrays.asList("file","image","executable","docx","xlsx","http","webpage"))actions.add(a);p.getAsJsonObject("action").add("enum",actions);
         for(String k:Arrays.asList("stableMs","timeoutMs","observeMs","width","height")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
         JsonObject checks=new JsonObject();checks.addProperty("type","array");JsonObject check=SchemaGenerator.objectSchema("页面唯一可见断言",new String[]{"selector","frameSelector","expectedText"},new String[]{"selector"});checks.add("items",check);p.add("checks",checks);
-        JsonObject interaction=SchemaGenerator.objectSchema("可选实际交互，仅用于已授权测试页面；先观察再click，已满足回执不重放",new String[]{"selector","frameSelector","receiptSelector","receiptText"},new String[]{"selector","receiptSelector"});p.add("interaction",interaction);
+        JsonObject interaction=SchemaGenerator.objectSchema("授权页面的可选点击与回执；已满足不重放",new String[]{"selector","frameSelector","receiptSelector","receiptText"},new String[]{"selector","receiptSelector"});p.add("interaction",interaction);
         JsonObject office=new JsonObject();office.addProperty("type","array");office.addProperty("minItems",1);office.addProperty("maxItems",100);
-        JsonObject oc=SchemaGenerator.objectSchema("DOCX expectedText包含断言，可选table/row/column零基物理索引；XLSX sheet/cell精确原始值expectedValue，formulaCache=not_formula/missing/present_unverified（非重算）",new String[]{"expectedText","sheet","cell","expectedValue","formulaCache"},new String[]{});
+        JsonObject oc=SchemaGenerator.objectSchema("DOCX 文本断言；XLSX 单元格原始值/公式缓存证据（非重算）",new String[]{"expectedText","sheet","cell","expectedValue","formulaCache"},new String[]{});
         for(String k:Arrays.asList("table","row","column")){JsonObject n=new JsonObject();n.addProperty("type","integer");n.addProperty("minimum",0);oc.getAsJsonObject("properties").add(k,n);}office.add("items",oc);p.add("officeChecks",office);
         JsonObject shot=new JsonObject();shot.addProperty("type","string");shot.addProperty("description","仅webpage：工作区内不存在的PNG路径，不覆盖；截图非布局正确证明");p.add("screenshotPath",shot);return s;
     }

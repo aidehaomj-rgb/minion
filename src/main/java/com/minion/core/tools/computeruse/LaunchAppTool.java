@@ -23,7 +23,7 @@ public final class LaunchAppTool implements Tool {
     @Override public String name() { return "LaunchApp"; }
     @Override public String description() { return "启动 computerUse.approvedApps 中明确批准的桌面 exe。action=launch，path 为 exe 路径，arguments 为字符串数组；不经过 shell。返回进程和前台窗口核验状态。"; }
     @Override public JsonObject schema() {
-        JsonObject out = SchemaGenerator.objectSchema(description(), new String[]{"action", "path", "arguments"}, new String[]{"action", "path"});
+        JsonObject out = SchemaGenerator.objectSchema("启动本机应用", new String[]{"action", "path", "arguments"}, new String[]{"action", "path"});
         JsonObject items = new JsonObject(); items.addProperty("type", "string");
         out.getAsJsonObject("properties").getAsJsonObject("arguments").add("items", items);
         return out;

@@ -22,7 +22,7 @@ public final class RuntimeJobsTool implements Tool {
     public String name(){return "RuntimeJobs";}
     public String description(){return "Read-only runtime jobs: list(offset/limit, newest first, metadata only), inspect, reconcile authorized existing resultPath hashes and ledger external IDs. Audit bodies omitted from model context. Never reconnect, retry, cancel or promote UNKNOWN to completed.";}
     public JsonObject schema(){
-        JsonObject s=SchemaGenerator.objectSchema(description(),new String[]{"action","jobId","previousSha256","expectedExternalId"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema("后台作业管理",new String[]{"action","jobId","previousSha256","expectedExternalId"},new String[]{"action"});
         JsonArray values=new JsonArray();for(String a:new String[]{"list","inspect","reconcile"})values.add(a);
         s.getAsJsonObject("properties").getAsJsonObject("action").add("enum",values);
         for(String key:new String[]{"offset","limit"}){JsonObject n=new JsonObject();n.addProperty("type","integer");n.addProperty("minimum","offset".equals(key)?0:1);if("limit".equals(key))n.addProperty("maximum",50);s.getAsJsonObject("properties").add(key,n);}

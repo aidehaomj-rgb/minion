@@ -78,6 +78,19 @@ public final class InstructionLoader {
         return out;
     }
 
+    /** 根级、企业与用户层是稳定前缀；触碰目录造成的子目录层单独进尾部。 */
+    public List<Layer> loadStable() { return loadAll(null); }
+    public List<Layer> loadDynamic(Path touchedDir) {
+        List<Layer> out=new ArrayList<Layer>();
+        Path touched=touchedDir==null?null:com.minion.core.tools.PathIdentity.canonicalOrNormalized(touchedDir);
+        if(!enabled||touched==null||!touched.startsWith(cwd)||touched.equals(cwd))return out;
+        Set<String> seen=new LinkedHashSet<String>();
+        for(Path dir=touched;dir!=null&&dir.startsWith(cwd)&&!dir.equals(cwd);dir=dir.getParent()) {
+            addIfExists(out,seen,projectInstruction(dir));addRules(out,seen,dir.resolve(".minion").resolve("rules"),touched);
+        }
+        return out;
+    }
+
     private static Path projectInstruction(Path dir){
         Path minion=dir.resolve("MINION.md");
         if(Files.isRegularFile(minion))return minion;

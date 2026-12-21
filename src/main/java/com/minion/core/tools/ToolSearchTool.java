@@ -14,8 +14,12 @@ import java.util.List;
 public final class ToolSearchTool implements Tool {
 
     private final ToolRegistry registry;
+    private final java.util.function.Consumer<String> discovered;
 
-    public ToolSearchTool(ToolRegistry registry) { this.registry = registry; }
+    public ToolSearchTool(ToolRegistry registry) { this(registry,null); }
+    public ToolSearchTool(ToolRegistry registry,java.util.function.Consumer<String> discovered) {
+        this.registry=registry;this.discovered=discovered;
+    }
 
     @Override public String name() { return "ToolSearch"; }
 
@@ -54,6 +58,7 @@ public final class ToolSearchTool implements Tool {
             return ToolResult.success("无匹配工具；可换关键词或 select:精确名 直选");
         StringBuilder sb = new StringBuilder("匹配工具 " + hits.size() + " 个：\n");
         for (ToolSearchScorer.Candidate c : hits) {
+            if(discovered!=null)discovered.accept(c.name);
             sb.append("\n== ").append(c.name).append(" ==\n").append(c.description).append('\n');
             Tool tool = registry.get(c.name);
             if (tool != null) sb.append("schema: ").append(tool.schema()).append('\n');

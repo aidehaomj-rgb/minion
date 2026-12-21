@@ -33,6 +33,36 @@ public class CdpClient extends WebSocketListener {
     private final Map<Integer, Pending> pending = new ConcurrentHashMap<Integer, Pending>();
     private final AtomicInteger nextId = new AtomicInteger(1);
     private final AtomicLong eventSequence = new AtomicLong();
+    private final AtomicLong networkActivitySeq = new AtomicLong();
+    private final Map<String,java.util.LinkedHashSet<String>> inflightRequests=new ConcurrentHashMap<String,java.util.LinkedHashSet<String>>();
+    private static final int MAX_INFLIGHT_PER_SESSION=4096;
+    public long networkActivitySequence(){return networkActivitySeq.get();}
+    public int inflightCount(String sessionId){
+        String sid=sessionId==null?String.valueOf(defaultSessionId):sessionId;
+        java.util.LinkedHashSet<String> requests=inflightRequests.get(sid);
+        synchronized(this){return requests==null?0:requests.size();}
+    }
+    private void trackNetwork(JsonObject msg) {
+        String method=value(msg,"method");if(!method.startsWith("Network."))return;
+        JsonObject p=params(msg);String id=value(p,"requestId");if(id.isEmpty())return;
+        String sid=value(msg,"sessionId");if(sid.isEmpty())sid=String.valueOf(defaultSessionId);
+        if("Network.requestWillBeSent".equals(method)) {
+            String type=value(p,"type");if("WebSocket".equals(type)||"EventSource".equals(type))return;
+            synchronized(this) {
+                java.util.LinkedHashSet<String> requests=inflightRequests.get(sid);
+                if(requests==null){requests=new java.util.LinkedHashSet<String>();inflightRequests.put(sid,requests);}
+                if(requests.size()>=MAX_INFLIGHT_PER_SESSION)requests.iterator().remove();
+                requests.add(id);
+            }
+            networkActivitySeq.incrementAndGet();
+        } else if("Network.loadingFinished".equals(method)||"Network.loadingFailed".equals(method)) {
+            synchronized(this){java.util.LinkedHashSet<String> requests=inflightRequests.get(sid);if(requests!=null)requests.remove(id);}
+            networkActivitySeq.incrementAndGet();
+        }
+    }
+    private void clearInflight(String sessionId) {
+        synchronized(this){if(sessionId==null)inflightRequests.clear();else{inflightRequests.remove(sessionId);inflightRequests.remove(String.valueOf(defaultSessionId));}}
+    }
     /**
      * 浏览器级命令（Target.* / Browser.*）的会话标识：显式传它表示「不带 sessionId」。
      * 传 null 则用当前默认会话（{@link #defaultSession()}），两者都没有时走直连页面端点的老路径。
@@ -60,6 +90,7 @@ public class CdpClient extends WebSocketListener {
     public interface SessionListener {
         void attachedToTarget(String parentSessionId, String sessionId, String targetId, String type);
         void detachedFromTarget(String sessionId, String targetId);
+        default void targetCrashed(String sessionId) { }
     }
 
     private volatile SessionListener sessionListener;
@@ -126,6 +157,7 @@ public class CdpClient extends WebSocketListener {
             synchronized (p) { p.err = "连接已切换"; p.notifyAll(); }
         }
         pending.clear();
+        clearInflight(null);
         events.clear(); // 不能把上一个标签页的诊断当成本页证据
         openDialogs.clear();   // 会话都没了，记着的弹窗和弹窗策略一并作废
         dialogWatches.clear();
@@ -217,7 +249,7 @@ public class CdpClient extends WebSocketListener {
         msg.addProperty("method", method);
         if (sessionId != null && !sessionId.isEmpty()) msg.addProperty("sessionId", sessionId);
         if (params != null) msg.add("params", params);
-        Pending p = new Pending();
+        Pending p = new Pending(sessionId == null ? defaultSessionId : sessionId);
         pending.put(id, p);
         if (!socket.send(msg.toString())) {
             // send 返回 false 说明连接已断开(对端关闭/失败),立即失败而非等待超时
@@ -342,6 +374,7 @@ public class CdpClient extends WebSocketListener {
                 if (notifyTargetListener(msg)) return;
                 if (notifyFrameListener(msg)) return;   // 画面帧：只交给监听者，不进环形缓冲（内网浏览器方案 BR13）
                 notifyNavigationListener(msg);
+                trackNetwork(msg);
                 String eventMethod = value(msg, "method");
                 if (eventMethod.endsWith("downloadWillBegin") || eventMethod.endsWith("downloadProgress")) {
                     DownloadListener listener = downloadListener;
@@ -401,16 +434,29 @@ public class CdpClient extends WebSocketListener {
         if (frame == null || frame.has("parentId") && !frame.get("parentId").isJsonNull()) return;
         String url = value(frame, "url");
         if (url.isEmpty()) return;
+        clearInflight(value(msg,"sessionId"));
         try { listener.mainFrameNavigated(value(msg, "sessionId"), value(frame, "id"), url); }
         catch (RuntimeException listenerBug) { }
     }
 
     private void notifySessionListener(JsonObject msg) {
         SessionListener listener = sessionListener;
-        if (listener == null || !"Target.attachedToTarget".equals(value(msg, "method"))
-                && !"Target.detachedFromTarget".equals(value(msg, "method"))) return;
+        String method=value(msg,"method");
+        if ("Inspector.targetCrashed".equals(method)) {
+            String crashed=msg.has("sessionId")?value(msg,"sessionId"):null;
+            for(java.util.Iterator<Map.Entry<Integer,Pending>> it=pending.entrySet().iterator();it.hasNext();) {
+                Map.Entry<Integer,Pending> entry=it.next();Pending pending=entry.getValue();
+                if(java.util.Objects.equals(crashed,pending.sessionId)) {
+                    synchronized(pending){pending.err="页面目标已崩溃";pending.notifyAll();}it.remove();
+                }
+            }
+            clearInflight(crashed);if(listener!=null)listener.targetCrashed(crashed);return;
+        }
+        if (listener == null || !"Target.attachedToTarget".equals(method)
+                && !"Target.detachedFromTarget".equals(method)) return;
         JsonObject p = msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
         String sessionId = value(p, "sessionId");
+        if("Target.detachedFromTarget".equals(method))clearInflight(sessionId);
         String targetId = value(p, "targetId");
         if ("Target.attachedToTarget".equals(value(msg, "method"))) {
             JsonObject info = p.has("targetInfo") && p.get("targetInfo").isJsonObject() ? p.getAsJsonObject("targetInfo") : new JsonObject();
@@ -441,6 +487,7 @@ public class CdpClient extends WebSocketListener {
             synchronized (p) { p.err = error; p.notifyAll(); }
         }
         pending.clear();
+        clearInflight(null);
         openDialogs.clear();
         dialogWatches.clear();
     }
@@ -455,6 +502,7 @@ public class CdpClient extends WebSocketListener {
             synchronized (p) { p.err = error; p.notifyAll(); }
         }
         pending.clear();
+        clearInflight(null);
         openDialogs.clear();
         dialogWatches.clear();
     }
@@ -583,6 +631,8 @@ public class CdpClient extends WebSocketListener {
     }
 
     private static class Pending {
+        final String sessionId;
+        Pending(String sessionId){this.sessionId=sessionId;}
         JsonObject result;
         String err;
     }

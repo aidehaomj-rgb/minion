@@ -11,17 +11,27 @@ public final class AgentControlTool implements Tool {
     private final Workspace workspace;
     public AgentControlTool(AgentLoop loop,Workspace workspace) { this.loop=loop; this.workspace=workspace; }
     public String name() { return "AgentControl"; }
-    public String description() { return "任务控制：hooks_status/status/checkpoint/verify/review/refresh_checkpoint；verify_step(stepId,note)用实际核对说明解除结果不确定的历史工具步骤（核对文件/进程/输出后调用，禁止编造）；plan_steps(revision,steps数组：id/title/scope/acceptance/dependsOn/validationKind)；step_change(revision,stepId,stepAction=start/complete/block/cancel/supersede/reopen)，complete需启动后真实receiptIds/note；workflow/evidence分页；review_changes(paths)独立只读审查；validate_merge(childId,receiptIds,note,validationKind默认test)核对合并后真实Build报告。异步子任务：child_status(offset/limit)、child_wait(timeoutMillis≤30000,mode=any/all)、child_review(stepId,attempt,receiptIds,note)需返回后实际Read证据、child_reject/child_cancel(支持childId或stepId+note取消停滞子任务)、child_dismiss(stepId,attempt,note)放弃已失败/超时/中断记录并解除完成门禁、child_steer(childId,note)给运行中的子Agent补一句指令(当前工具批结束后生效，不打断它；未运行则不送达)、child_continue(childId,note)让已返回的普通/后台子Agent复用原转录继续(不用于协调记录或失败重试)、child_retry另需sideEffectsChecked=true、child_capacity(capacity=0.."+capacityMaximum()+")、child_resume_queue需旧执行退出依据note。子控制动作不是业务完成证据，修订变化停止旧排队/写分工，后台只读调查可完成并保留回执"; }
+    public String description() { return "任务与后台子Agent控制：status/child_status/child_wait(any/all)/child_review/cancel；plan_steps/step_change/validate_merge 管步骤与合并核验。action=help&topic=children|steps|review 查参数；控制回执不是业务完成证据。"; }
+    private static final String HELP="children：child_status(offset/limit)；child_wait(timeoutMillis≤30000,mode=any/all)；child_review(stepId,attempt,receiptIds,note)需实际Read证据；child_cancel/reject/dismiss(stepId或childId,note)；child_steer(childId,note)轮间生效；child_continue复用已返回转录；child_retry需sideEffectsChecked=true；child_capacity(capacity=0..16)。\n"
+            +"steps：plan_steps(revision,steps=[{id,title,scope,acceptance,dependsOn,validationKind}])；step_change(revision,stepId,stepAction=start/complete/block/cancel/supersede/reopen)，complete需真实receiptIds/note；workflow/evidence分页。\n"
+            +"review：verify_step(stepId,note)仅在实际核对后解除不确定；review_changes(paths)只读审查；validate_merge(childId,receiptIds,note,validationKind=test)核对合并后的真实Build报告。";
+    static String help(String topic){
+        if(topic==null||topic.trim().isEmpty()||"all".equals(topic))return HELP;
+        if("children".equals(topic))return HELP.split("\\n")[0];
+        if("steps".equals(topic))return HELP.split("\\n")[1];
+        if("review".equals(topic))return HELP.split("\\n")[2];
+        return null;
+    }
     /** child_capacity 的上限就是协调器的并行度上限（agent.childConcurrency，夹 1..16），与 AgentLoop.coordination() 同一个算式；
      *  以前写死 0..2，配置是 4 时模型会低估可用容量、对 3 / 4 犹豫不决 */
     private int capacityMaximum(){return Math.max(1,Math.min(16,loop.childConcurrency));}
     public JsonObject schema() {
-        JsonObject schema=SchemaGenerator.objectSchema(description(),new String[]{"action","nextStep","processedRange","files","childId","note","revision","steps","stepId","stepAction","receiptIds","replacement","offset","limit","paths","validationKind","mode"},new String[]{"action"});
+        JsonObject schema=SchemaGenerator.objectSchema("子任务协调控制",new String[]{"action","nextStep","processedRange","files","childId","note","revision","steps","stepId","stepAction","receiptIds","replacement","offset","limit","paths","validationKind","mode"},new String[]{"action"});
         JsonObject props=schema.getAsJsonObject("properties");
         for(String key:Arrays.asList("attempt","capacity","timeoutMillis")){JsonObject p=new JsonObject();p.addProperty("type","integer");props.add(key,p);}
         JsonObject sideEffectsChecked=new JsonObject();sideEffectsChecked.addProperty("type","boolean");props.add("sideEffectsChecked",sideEffectsChecked);
         for(String key:Arrays.asList("revision","offset","limit"))props.getAsJsonObject(key).addProperty("type","integer");
-        JsonObject step=SchemaGenerator.objectSchema("步骤定义；ID用英数字/下划线/短横线，不包含完成状态",new String[]{"id","title","scope","acceptance","dependsOn","validationKind"},new String[]{"id","title","scope","acceptance"});
+        JsonObject step=SchemaGenerator.objectSchema("步骤定义",new String[]{"id","title","scope","acceptance","dependsOn","validationKind"},new String[]{"id","title","scope","acceptance"});
         step.getAsJsonObject("properties").getAsJsonObject("id").addProperty("pattern","[A-Za-z0-9_-]{1,64}");
         JsonObject dependencies=new JsonObject();dependencies.addProperty("type","array");JsonObject item=new JsonObject();item.addProperty("type","string");dependencies.add("items",item);step.getAsJsonObject("properties").add("dependsOn",dependencies);
         JsonObject steps=new JsonObject();steps.addProperty("type","array");steps.add("items",step);props.add("steps",steps);
@@ -33,7 +43,13 @@ public final class AgentControlTool implements Tool {
         if(ToolArguments.isCompactedPlaceholder(args))
             return ToolResult.errorWithoutSideEffects("AgentControl 收到的是历史参数压缩占位，不是可执行参数；不能照抄 _minion_compacted。"
                     +"请重新生成完整参数：action 以及该动作需要的字段（如 action=\"child_status\"、action=\"child_wait\"）");
-        TaskState state=loop.session().taskState; String action=text(args,"action");
+        if(args.has("action")&&!args.get("action").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("action 必须是标量");
+        String action=text(args,"action");
+        if("help".equals(action)) {
+            String help=help(text(args,"topic").trim().toLowerCase(Locale.ROOT));
+            return help==null?ToolResult.errorWithoutSideEffects("topic 仅支持 children/steps/review/all"):ToolResult.success(help);
+        }
+        TaskState state=loop.session().taskState;
         if("hooks_status".equals(action))return ToolResult.success(loop.hooks().status().toString());
         if("verify_step".equals(action)) {
             String stepId=text(args,"stepId"),note=text(args,"note");

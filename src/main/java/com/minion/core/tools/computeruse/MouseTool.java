@@ -50,7 +50,7 @@ public final class MouseTool implements Tool {
     }
 
     @Override public JsonObject schema() {
-        JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema(description(),
+        JsonObject schema = com.minion.core.tools.SchemaGenerator.objectSchema("鼠标输入操作",
                 new String[]{"action", "x", "y", "x1", "y1", "x2", "y2", "direction", "amount", "scale", "observationId"}, new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");
         for (String k : new String[]{"x", "y", "x1", "y1", "x2", "y2", "amount"}) props.getAsJsonObject(k).addProperty("type", "integer");

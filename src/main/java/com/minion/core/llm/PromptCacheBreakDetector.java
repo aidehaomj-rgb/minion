@@ -38,16 +38,26 @@ public final class PromptCacheBreakDetector {
     /** 稳定前缀相对上一轮请求变了时的归因文案（界面时间轴直接复用） */
     public static final String PREFIX_CHANGED_CAUSE = "客户端变更（稳定前缀变化）";
 
-    /** 调用前记录稳定前缀（system 串 + schema 串；调用方剔除易变段） */
+    /** 兼容旧调用：单段前缀按 system 归因。 */
     public synchronized void beforeRequest(String model, String stablePrefix) {
-        String hash = sha256(stablePrefix == null ? "" : stablePrefix);
-        notePrefix(hash);
-        this.lastPrefixHash = hash;
-        if (model == null || !model.equals(lastModel)) {
-            lastModel = model;
-            lastHit = -1;   // 模型变化重置基线
-        }
+        beforeRequest(model,stablePrefix,"","");
     }
+    /** 三段独立哈希，缓存下降时能定位到 system、项目上下文或工具表。 */
+    public synchronized void beforeRequest(String model,String system,String projectContext,String tools) {
+        String systemHash=sha256(system==null?"":system),projectHash=sha256(projectContext==null?"":projectContext),toolsHash=sha256(tools==null?"":tools);
+        notePrefix(sha256(systemHash+projectHash+toolsHash));
+        this.lastPrefixHash=sha256(systemHash+projectHash+toolsHash);
+        if(prefixChanged) {
+            List<String> changed=new ArrayList<String>();
+            if(lastSystemHash!=null&&!lastSystemHash.equals(systemHash))changed.add("systemHash");
+            if(lastProjectHash!=null&&!lastProjectHash.equals(projectHash))changed.add("projectCtxHash");
+            if(lastToolsHash!=null&&!lastToolsHash.equals(toolsHash))changed.add("toolsHash");
+            prefixCause="客户端变更（"+String.join("/",changed)+"）";
+        } else prefixCause=null;
+        lastSystemHash=systemHash;lastProjectHash=projectHash;lastToolsHash=toolsHash;
+        if(model==null||!model.equals(lastModel)){lastModel=model;lastHit=-1;}
+    }
+    private String lastSystemHash,lastProjectHash,lastToolsHash,prefixCause;
 
     /** microcompact / 压缩 / 显式清理前预约：紧接着的响应若出现缓存命中下降，视为预期，不记事件 */
     public synchronized void expectBreak() { breakExpected = true; }
@@ -81,7 +91,7 @@ public final class PromptCacheBreakDetector {
         long gap = now - lastRequestAt;
         // hash 变化判定由调用方对比（beforeRequest 已更新）——此处用「上次前缀 hash 与
         // 本次是否相同」需要双份保存；简化：保留双 hash（prevPrefixHash）
-        if (prefixChanged) return PREFIX_CHANGED_CAUSE;
+        if (prefixChanged) return prefixCause==null?PREFIX_CHANGED_CAUSE:prefixCause;
         if (gap > 3600_000L) return "缓存 TTL 过期（>1h 未请求）";
         if (gap > 300_000L) return "短 TTL 过期（>5min 未请求）";
         return "服务端原因";

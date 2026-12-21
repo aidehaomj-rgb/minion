@@ -243,6 +243,14 @@ final class PromptAssembler {
         return agentLoop.promptBuilder.build(agentLoop.allSkills);
     }
 
+    static String instructionText(com.minion.core.context.InstructionLoader loader,java.nio.file.Path touched,boolean stable) {
+        if(loader==null)return "";
+        java.util.List<com.minion.core.context.InstructionLoader.Layer> layers=stable?loader.loadStable():loader.loadDynamic(touched);
+        StringBuilder out=new StringBuilder();if(!layers.isEmpty())out.append("[项目指令]\n");
+        for(com.minion.core.context.InstructionLoader.Layer layer:layers)out.append(layer.content.trim()).append("\n\n");
+        return out.toString();
+    }
+
     static void appendRequestControl(List<Message> request,String control){
         if(request==null||request.isEmpty()||control==null||control.trim().isEmpty())return;
         int target=-1;

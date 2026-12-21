@@ -50,7 +50,7 @@ public final class SessionRecallTool implements Tool {
     }
 
     @Override public JsonObject schema() {
-        return SchemaGenerator.objectSchema(description(),
+        return SchemaGenerator.objectSchema("会话历史检索",
                 new String[]{"action", "query", "sessionId", "around", "limit"}, new String[]{"action"});
     }
 

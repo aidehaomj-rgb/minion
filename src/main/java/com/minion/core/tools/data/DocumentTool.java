@@ -40,6 +40,16 @@ import java.util.zip.ZipFile;
 /** Word/PDF/PPT 离线文档工具；读取与 PDF 操作 Java 原生，Office 生成使用可选 Python 库。 */
 public final class DocumentTool implements Tool {
     private static final int MAX_TEXT = 200_000;
+    private static final String DATA_HELP="data 为 JSON 字符串。docx_template:{fields:{名:文字}}；docx_mail_merge:{rows:[...],nameField,conflict:error|skip|overwrite,resume:false,continueOnError:true}，outputPath 为目录；docx_compare 用 otherPath；docx_report:{title,fields,styles,evidence,sections}，事实须带证据ID；docx_patch:{operations:[paragraph/heading/cell/replace],allowNoop:false}；docx_review:{rules:{requiredFonts,bodyFontSizePt,datePattern,requiredAttachments}}；docx_format:{page,body,headings,table}，仅改显式配置；pptx_report:{title,subtitle,keepTemplateSlides,sections:[heading,bullets,tables,notes,charts,images]}；pptx_patch:{operations:[{slide,shapeId/shapeName,find,replace}]}；pdf_pages:{rotate,crop,deletePages,order}，order 含全部保留页；pdf_bookmarks:{items:[{title,page}],replaceExisting}；pdf_extract_images:{pages,overwrite}；pdf_redact:{dpi,regions:[{pages,x,y,width,height}]}；pdf_table:{regions:[{page,rowBoundaries,columnBoundaries}]}；office_batch_convert:{conflict,resume,continueOnError}，paths 为 DOCX/PPTX/XLSX。images 仅工作区 PNG/JPG。";
+    static String help(String topic) {
+        if(topic==null||topic.trim().isEmpty()||"all".equals(topic))return DATA_HELP+"\n输出默认不覆盖源文件；生成/转换后用 pdf_view 逐页复核。";
+        if("pdf".equals(topic))return "pdf_pages:{rotate,crop,deletePages,order}；pdf_bookmarks:{items:[{title,page}]}；pdf_redact:{dpi,regions:[{pages,x,y,width,height}]}；pdf_table:{regions:[{page,rowBoundaries,columnBoundaries}]}；pdf_extract_images:{pages,overwrite}。坐标相对 cropBox，生成后用 pdf_view 复核。";
+        if("word".equals(topic))return "docx_template:{fields}；docx_mail_merge:{rows,nameField,conflict,resume,continueOnError}；docx_report:{title,fields,styles,evidence,sections}；docx_patch:{operations:[paragraph/heading/cell/replace],allowNoop}；docx_review/docx_format 仅处理显式规则。";
+        if("ppt".equals(topic))return "pptx_report:{title,subtitle,keepTemplateSlides,sections:[heading,bullets,tables,notes,charts,images]}；pptx_patch:{operations:[{slide,shapeId/shapeName,find,replace}]}；images 仅工作区 PNG/JPG。";
+        if("office".equals(topic))return "office_preview/office_convert 用本机 Office/WPS/LibreOffice；office_batch_convert:{paths,conflict,resume,continueOnError}，outputPath 为目录；转换后用 pdf_view 复核。";
+        if("ocr".equals(topic))return "pdf_ocr 用本地 Tesseract 添加文字层，可设 language/fontPath/autoOrient；ocr 识别图片，ocr_status 检查引擎；扫描页方向须人工复核。";
+        return null;
+    }
     private final Workspace workspace;
     private final PythonRuntime python;
     private final CheckpointStore checkpoints;
@@ -56,20 +66,21 @@ public final class DocumentTool implements Tool {
     }
     @Override public String name() { return "Document"; }
     @Override public String description() {
-        return "离线文档：inspect/extract/schema结构读取；OFD/GD用ofd_read、ofd_view、ofd_ocr、gd_read、gd_view；PDF用pdf_read/pdf_view，pdf_merge/pdf_split合并拆分，pdf_pages旋转/裁剪/删除/重排，pdf_ocr用本地Tesseract添加不可见文字层；pdf_bookmarks写入真实页书签，pdf_extract_images递归提取去重位图，pdf_redact按坐标永久重栅格化脱敏，pdf_table按显式行列坐标提取文本层表格为CSV；ocr识别图片/ocr_status检查引擎；docx_create/docx_replace/pptx_create；docx_template模板占位符、docx_mail_merge最多500行批量套打并出回执、docx_compare对比正文/表格/页眉页脚并生成报告、docx_report带来源材料、docx_patch按段落/标题/单元格/文字定点修改、docx_review结构与显式规范检查、docx_format按显式配置排版、pptx_report复用可选PPTX模板并生成幻灯片/原生图表/备注、pptx_patch按页和shapeId/shapeName局部改文字、docx_validate结构核验；office_preview/office_convert/office_batch_convert统一调用本机Office/WPS/LibreOffice把DOCX/PPTX/XLSX转PDF并返回真实引擎。生成或转换后仍须pdf_view逐页复核。配图先用Chart按真实数据生成PNG。";
+        return "离线 Word/PDF/OFD/GD/PPT：读取、OCR、创建、局部修改、合并拆分与转换。生成后用 pdf_view 复核；action=help&topic=pdf|word|ppt|office|ocr 查看 data 和路径参数。配图先用 Chart 生成 PNG。";
     }
     @Override public JsonObject schema() {
         JsonObject schema=SchemaGenerator.objectSchema("Word/PDF/OFD/GD/PPT 文档工具",
                 new String[]{"action","path","otherPath","paths","outputPath","exportPath","data","find","replace","startPage","endPage","pageTextOffset","imageIndex","dpi","x","y","width","height","rotate","language","psm","fontPath","minConfidence","autoOrient"}, new String[]{"action"});
         schema.getAsJsonObject("properties").getAsJsonObject("data").addProperty("description",
-                "JSON字符串。docx_template:{fields:{名:文字}}；docx_mail_merge:{rows:[{字段:值}],nameField:文件名可选字段,conflict:error|skip|overwrite,resume:false,continueOnError:true}，outputPath为输出目录；docx_compare用otherPath指定第二个DOCX；docx_report:{title,fields,styles,evidence:[{id,source,location}],sections:[...]}，原文/已核对必须有证据ID；docx_patch:{operations:[{type:paragraph,index:1,text:文字}|{type:heading,match:标题,text:文字,occurrence:1}|{type:cell,table:1,row:1,column:1,text:文字}|{type:replace,find:旧文字,replace:新文字,scope:body|all}],allowNoop:false}；docx_review:{rules:{requiredFonts:[字体],bodyFontSizePt:数值,datePattern:正则,requiredAttachments:[文字]}}；docx_format:{page:{marginCm:数值},body:{font:字体,sizePt:数值,lineSpacing:数值},headings:{1:{font:字体,sizePt:数值,bold:布尔}},table:{font:字体,sizePt:数值}}，仅修改明确提供的配置；pptx_report:{title,subtitle,keepTemplateSlides:false,sections:[{heading,bullets,tables,notes,charts:[{type:column|bar|line|pie,title,categories:[...],series:[{name,values:[数值]}]}],images}]}，path可指定PPTX模板；pptx_patch:{operations:[{slide:1,shapeId:可选,shapeName:可选,find:旧文字,replace:新文字}]}，也可用{text:新文字}并必须指定形状；pdf_pages:{rotate:[{pages:[1],angle:90}],crop:[{pages:[1],x:0,y:0,width:300,height:400}],deletePages:[2],order:[3,1]}，order含全部保留源页码；pdf_bookmarks:{items:[{title:书签文字,page:1}],replaceExisting:false}；pdf_extract_images:{pages:[1,2],overwrite:false}，省略pages处理全部页；pdf_redact:{dpi:150,regions:[{pages:[1],x:0,y:0,width:100,height:30}]}，坐标相对cropBox且原点左下，输出所有页均重栅格化；pdf_table:{regions:[{page:1,rowBoundaries:[0,100,200],columnBoundaries:[0,100,200]}]}，边界为cropBox相对PDF点且原点左下、严格递增，仅支持文本层和0度旋转页，扫描件先OCR；office_batch_convert:{conflict:error|skip|overwrite,resume:false,continueOnError:true}，paths为DOCX/PPTX/XLSX列表。images须为工作区内PNG/JPG。");
-        schema.getAsJsonObject("properties").getAsJsonObject("startPage").addProperty("description","从1开始；pdf_view/ofd_view/ofd_ocr每次1页；pdf_read/ofd_read每次最多20页（OFD默认5页）");
-        schema.getAsJsonObject("properties").getAsJsonObject("pageTextOffset").addProperty("description","只用于ofd_read；按返回的续读偏移继续同页，同时设置startPage=endPage");
+                "JSON字符串；各动作的 fields/operations/regions 等完整格式见 action=help 分主题说明");
+        JsonObject topic=new JsonObject();topic.addProperty("type","string");schema.getAsJsonObject("properties").add("topic",topic);
+        schema.getAsJsonObject("properties").getAsJsonObject("startPage").addProperty("description","从1开始；单页视图每次1页，读取分页上限见 help");
+        schema.getAsJsonObject("properties").getAsJsonObject("pageTextOffset").addProperty("description","ofd_read 续读偏移；同页须固定页码范围");
         schema.getAsJsonObject("properties").getAsJsonObject("imageIndex").addProperty("description","只用于ofd_view/ofd_ocr；一页多个内嵌图时选择第几张，从1开始");
-        schema.getAsJsonObject("properties").getAsJsonObject("exportPath").addProperty("description","GD操作可选：用户指定的书生阅读器导出TXT/PDF/OFD副本，不是输出路径");
-        schema.getAsJsonObject("properties").getAsJsonObject("outputPath").addProperty("description","输出新文件：PPT模板/报告/局部编辑为.pptx，Word为.docx，PDF页面/OCR/书签/脱敏/Office转换为.pdf，pdf_table为.csv；docx_mail_merge/pdf_extract_images/office_batch_convert为输出目录；默认不覆盖源文件");
-        schema.getAsJsonObject("properties").getAsJsonObject("autoOrient").addProperty("description","pdf_ocr可选：布尔值；空白页依次尝试90/180/270度及PSM6重试，仍须人工验收方向");
-        schema.getAsJsonObject("properties").getAsJsonObject("fontPath").addProperty("description","pdf_ocr可选：支持识别语言的TTF字体；中文环境建议指定黑体/微软雅黑TTF，不联网下载字体");
+        schema.getAsJsonObject("properties").getAsJsonObject("exportPath").addProperty("description","GD 阅读器导出副本路径（非 outputPath）");
+        schema.getAsJsonObject("properties").getAsJsonObject("outputPath").addProperty("description","新输出文件或动作规定的目录；扩展名与默认不覆盖规则见 help");
+        schema.getAsJsonObject("properties").getAsJsonObject("autoOrient").addProperty("description","pdf_ocr 空白页自动旋转；方向仍须人工验收");
+        schema.getAsJsonObject("properties").getAsJsonObject("fontPath").addProperty("description","本地 TTF 字体");
         return schema;
     }
     static final List<String> WRITE_ACTIONS=Collections.unmodifiableList(Arrays.asList(
@@ -85,10 +96,16 @@ public final class DocumentTool implements Tool {
                 ||(a.equals("docx_report")&&Files.exists(resolve(out+".material-state.json")));
     }
     public static boolean readOnlyAction(String action) {
-        return Arrays.asList("inspect","extract","schema","pdf_read","pdf_view","ofd_read","ofd_view","ofd_ocr","gd_read","gd_view","ocr","ocr_status","docx_validate","docx_review","pptx_review").contains(action);
+        return Arrays.asList("help","inspect","extract","schema","pdf_read","pdf_view","ofd_read","ofd_view","ofd_ocr","gd_read","gd_view","ocr","ocr_status","docx_validate","docx_review","pptx_review").contains(action);
     }
     @Override public ToolResult execute(JsonObject args) throws Exception {
+        if(args.has("action")&&!args.get("action").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("action 必须是标量");
+        if(args.has("topic")&&!args.get("topic").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("topic 必须是标量");
         String action=text(args,"action").toLowerCase(Locale.ROOT);
+        if("help".equals(action)) {
+            String help=help(text(args,"topic").trim().toLowerCase(Locale.ROOT));
+            return help==null?ToolResult.errorWithoutSideEffects("topic 仅支持 pdf/word/ppt/office/ocr/all"):ToolResult.success(help);
+        }
         if ("ocr_status".equals(action)) return ocrStatus();
         if ("gd_read".equals(action)||"gd_view".equals(action)) return readGd(requireInput(args),args,false,"gd_view".equals(action));
         if (Arrays.asList("ofd_read","ofd_view","ofd_ocr").contains(action)) {

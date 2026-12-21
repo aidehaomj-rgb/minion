@@ -40,75 +40,40 @@ public class TaskTool implements Tool {
     @Override public String name() { return "task"; }
 
     @Override public String description() {
-        return "派发子 agent（默认继承主模型，禁止传任意 model；可用 modelTier=inherit/fast/strong/vision 选择已配置层级）。子 agent 看不到主对话，所以 description 必须自包含："
-                + "目标、要读的文件的绝对路径、要做什么、返回格式。"
-                + "最常用：只读调查传 mode=\"explore\"；要多个子 agent 并行就再加 run_in_background=true——"
-                + "登记后立即返回 childId，可连续派发多个，然后调用 AgentControl 的 child_wait 等待；"
-                + "子 agent 返回后结果会出现在对话和任务状态里，用 AgentControl review(childId,note) 复核。"
-                + "只有需要隔离写范围的分工才用 stepId/scope/dependsOn/acceptance 进入协调队列。"
-                + "要一次派多个独立子任务就用 assignments 数组（每个元素一条分工：stepId/description/mode/scope/dependsOn/acceptance），"
-                + "登记后依赖就绪即并行执行，不必逐个派发逐个等；顶层 revision 省略即当前修订。"
-                + "排队和已登记都不算完成，不能把排队当结果。"
-                + "分工按输入体量切分：每个子任务要读取的内容尽量不超过3万字符，超长文档先切块或用脚本预处理；大批量同质的抽取、转换优先写脚本逐条处理。"
-                + "子任务因output_limit失败时缩小该分工的体量后重派，不要原样重试。"
-                + "网页 / 内网站点上的多步操作用 subagent_type=\"browser\"（浏览器专用子 agent，浏览器插件启用后可用；可加 run_in_background=true）。";
+        return "派发子Agent；description 写明目标、绝对路径和返回格式。mode=worker/explore/plan；modelTier 仅 inherit/fast/strong/vision；后台用 AgentControl child_wait/review。"
+                +"多任务用 assignments，写入须限定 scope；subagent_type=browser 用于网页。排队不是完成，超限后缩小分工。";
     }
 
     @Override public JsonObject schema() {
-        boolean structured = dispatcher != null;
-        JsonObject schema = SchemaGenerator.objectSchema("派发子 agent",
-                new String[]{"description", "prompt", "mode", "allowedTools", "subagent_type", "run_in_background",
-                        "isolatedOutput", "modelTier", "stepId", "scope", "dependsOn", "acceptance", "timeoutMillis", "queueTimeoutMillis",
-                        "requiresMerge", "revision", "assignments"},
-                structured
-                        ? new String[]{"description", "stepId", "scope", "dependsOn", "acceptance"}
-                        : new String[]{"description"});
-        JsonObject props = schema.getAsJsonObject("properties");
-        describe(props, "description",
-                "必填。交给子 agent 的完整任务说明：目标、相关文件绝对路径、要做什么、返回格式。"
-                        + "子 agent 看不到主对话，这里写什么它就知道什么。");
-        describe(props, "prompt", "可选。补充要求或返回格式，会追加在 description 之后。");
-        describe(props, "mode", "可选，默认 worker。worker=可读写；explore=只读调查（不改文件）；plan=只读规划。");
-        describe(props, "modelTier", "可选，默认 inherit。只支持 inherit/fast/strong/vision；层级必须已在设置/config 中映射到现有模型，未配置则派发前拒绝。");
-        describe(props, "allowedTools", "可选。逗号分隔的工具名白名单，限制子 agent 可用的工具。");
-        describe(props, "subagent_type", "可选。general-purpose/Explore/Plan，或 .minion/agents/*.md 与已启用插件的 agents/*.md 里定义的名称"
-                + "（定义的正文就是该子 agent 的角色要求；定义写了 modelTier 而这里没给时按定义的层级；/agents 查看清单）。"
-                + "browser = 浏览器专用子 agent（浏览器插件启用后可用）：只带浏览器工具，网页 / 内网站点上的多步操作交给它，主对话只收它的结论和证据；"
-                + "固定按 worker 跑，不支持 stepId/scope 的结构化分工，可加 run_in_background=true。");
-        typed(props, "run_in_background", "boolean",
-                "可选。true=后台执行：立即返回 childId，可继续派发其他子 agent，之后用 AgentControl child_wait 等待；"
-                        + "省略或 false=同步执行，等子 agent 返回才继续。");
-        typed(props, "isolatedOutput", "boolean", "可选。true=在独立输出目录执行，不与主任务混写。");
-        describe(props, "stepId", "仅结构化用法需要。本步的唯一标识：英文、数字、下划线、点、短横线，如 extract-1。");
-        array(props, "scope", "仅结构化用法需要。允许写入的相对路径前缀数组，如 [\"src/\"]；只读任务可填 [\".\"]。");
-        array(props, "dependsOn", "仅结构化用法需要。依赖的前置 stepId 数组；没有依赖填 []。");
-        describe(props, "acceptance", "仅结构化用法需要。验收条件：子 agent 必须交付什么、用什么证据证明。");
-        typed(props, "timeoutMillis", "integer", "可选。实际执行时限（毫秒），1000 到 86400000。单个子任务默认 600000；批量分工默认 1800000（30 分钟），从真正开始执行起算。");
-        typed(props, "queueTimeoutMillis", "integer", "仅协调队列使用。排队时限（毫秒），1000 到 86400000；省略则与 timeoutMillis 相同，不再让排队占用执行时限。");
-        typed(props, "requiresMerge", "boolean", "可选。true=在独立 worktree 执行，子任务可在 worktree 内用 Bash/Build 编译测试自测（不能提交），返回后需要合并验证。");
-        typed(props, "revision", "integer", "仅结构化用法需要。当前任务修订号，即任务状态里“指令修订: N”的 N。");
-        JsonObject batchProp = new JsonObject();
-        batchProp.addProperty("type", "array");
-        batchProp.addProperty("description", "可选。批量派发：一次登记多条分工，依赖就绪即并行执行，不必逐个派发逐个等。"
-                + "每个元素是一条分工对象；用 assignments 时顶层只读 assignments 与 revision（省略即当前修订），"
-                + "顶层 stepId/scope 等单条键可不填。整批原子：任一条非法整批不登记。");
-        JsonObject item = SchemaGenerator.objectSchema("一条子任务分工",
-                new String[]{"stepId", "description", "mode", "modelTier", "scope", "dependsOn", "acceptance", "timeoutMillis", "queueTimeoutMillis"},
-                new String[]{"stepId", "description", "acceptance"});
-        JsonObject itemProps = item.getAsJsonObject("properties");
-        describe(itemProps, "stepId", "本步唯一标识：英文、数字、下划线、点、短横线，如 extract-1；批内不能重复。");
-        describe(itemProps, "description", "交给子 agent 的完整任务说明：目标、相关文件绝对路径、要做什么、返回格式。");
-        describe(itemProps, "mode", "worker=可写（必须给 scope）；explore=只读调查。省略默认 worker。");
-        describe(itemProps, "modelTier", "可选，inherit/fast/strong/vision；inherit 表示沿用父会话模型。");
-        array(itemProps, "scope", "允许写入的相对路径前缀数组，如 [\"src/\"]；只读任务可填 [\".\"]。");
-        array(itemProps, "dependsOn", "依赖的前置 stepId 数组；没有依赖填 [] 或省略。");
-        describe(itemProps, "acceptance", "验收条件：子 agent 必须交付什么、用什么证据证明。");
-        typed(itemProps, "timeoutMillis", "integer", "实际执行时限，从真正开始执行起算。");
-        typed(itemProps, "queueTimeoutMillis", "integer", "排队时限；省略与 timeoutMillis 相同。");
-        batchProp.add("items", item);
-        props.add("assignments", batchProp);
-        schema.addProperty("additionalProperties", false);
-        return schema;
+        boolean structured=dispatcher!=null;
+        JsonObject schema=SchemaGenerator.objectSchema("派发子 agent",
+                new String[]{"description","prompt","mode","allowedTools","subagent_type","run_in_background","isolatedOutput","modelTier",
+                        "stepId","scope","dependsOn","acceptance","timeoutMillis","queueTimeoutMillis","requiresMerge","revision","assignments"},
+                structured?new String[]{"description","stepId","scope","dependsOn","acceptance"}:new String[]{"description"});
+        JsonObject props=schema.getAsJsonObject("properties");
+        describe(props,"description","必填：子任务目标、相关文件绝对路径、动作与返回格式；子Agent看不到主对话");
+        describe(props,"mode","worker=可写；explore=只读；plan=规划；默认 worker");
+        describe(props,"modelTier","inherit/fast/strong/vision；默认 inherit，层级须已配置");
+        describe(props,"subagent_type","角色名或 browser");
+        typed(props,"run_in_background","boolean","true=登记后立即返回 childId；默认 false 同步执行");
+        typed(props,"isolatedOutput","boolean","true=使用独立输出目录");
+        describe(props,"stepId","结构化步骤唯一ID：英数字、点、下划线、短横线");
+        array(props,"scope","写入路径前缀数组，如 [\"src/\"]；只读可填 [\".\"]");
+        array(props,"dependsOn","前置 stepId 数组；无依赖填 []");
+        describe(props,"acceptance","交付物与证明标准");
+        typed(props,"timeoutMillis","integer","执行时限毫秒，1000..86400000；从实际开始计算");
+        typed(props,"queueTimeoutMillis","integer","协调队列排队时限；省略同 timeoutMillis");
+        typed(props,"requiresMerge","boolean","true=独立 worktree，可自测不可提交，返回后须合并验证");
+        typed(props,"revision","integer","当前指令修订号；省略取当前修订");
+        JsonObject batch=new JsonObject();batch.addProperty("type","array");
+        batch.addProperty("description","1..64 条分工；整批原子登记，依赖就绪并行；顶层 revision 可省略");
+        JsonObject item=SchemaGenerator.objectSchema("一条子任务分工",
+                new String[]{"stepId","description","mode","modelTier","scope","dependsOn","acceptance","timeoutMillis","queueTimeoutMillis"},
+                new String[]{"stepId","description","acceptance"});
+        JsonObject ip=item.getAsJsonObject("properties");
+        array(ip,"scope","允许写入的路径前缀");array(ip,"dependsOn","前置步骤ID");
+        typed(ip,"timeoutMillis","integer","执行时限");typed(ip,"queueTimeoutMillis","integer","排队时限");
+        batch.add("items",item);props.add("assignments",batch);schema.addProperty("additionalProperties",false);return schema;
     }
 
     @Override public ToolResult execute(JsonObject args) {
