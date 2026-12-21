@@ -141,6 +141,54 @@ public class AgentMemoryRecallTest {
         for(String id:ids)assertEquals("常驻索引与 Top-K 不重复",1,lastRequest(on).split(java.util.regex.Pattern.quote(id),-1).length-1);
     }
 
+    /** 索引外候选仍走完整精排：开关关闭用词法，开启后按模型编号顺序注入。 */
+    @Test public void llmRecallReranksIndexOutsideCandidates() throws Exception {
+        Path app=tmp.newFolder("rerank-outside-app").toPath(),project=tmp.newFolder("rerank-outside-project").toPath();
+        ProjectMemoryStore memory=new ProjectMemoryStore(project);
+        String[] texts={"部署约定：先停服务再替换 jar，最后看启动日志","周报约定：周报固定周五下午提交","数据库约定：备份在凌晨两点执行"};
+        FakeLlmClient off=new FakeLlmClient();off.addTurn("收到");off.addTurn("收到");
+        AgentLoop loopOff=loop(project,app,off);
+        List<String> offIds=new ArrayList<String>();
+        try{
+            loopOff.runUserTurn("你好");
+            for(String text:texts)offIds.add(scopedVerified(memory,text,loopOff.session.taskState.id).id);
+            loopOff.runUserTurn("部署和周报的约定是什么");
+        }finally{loopOff.shutdown();}
+        assertTrue(off.completeChatRequests.isEmpty());
+        List<String> offOrder=recallOrder(lastRequest(off),offIds);assertTrue(offOrder.size()>=2);
+
+        Path onProject=tmp.newFolder("rerank-outside-on-project").toPath();ProjectMemoryStore onMemory=new ProjectMemoryStore(onProject);
+        FakeLlmClient on=new FakeLlmClient();on.addTurn("收到");on.addTurn("收到");
+        AgentLoop loopOn=loop(onProject,app,on);loopOn.setLlmRecallEnabled(true);
+        List<String> onIds=new ArrayList<String>();
+        try{
+            loopOn.runUserTurn("你好");
+            assertTrue(on.completeChatRequests.isEmpty());
+            for(String text:texts)onIds.add(scopedVerified(onMemory,text,loopOn.session.taskState.id).id);
+            on.compressResult="[2,1]";loopOn.runUserTurn("部署和周报的约定是什么");
+        }finally{loopOn.shutdown();}
+        assertEquals(1,on.completeChatRequests.size());
+        java.util.regex.Matcher line=java.util.regex.Pattern.compile("\\n(\\d+)\\. project \\| .*?([0-9a-f-]{36})\\.md \\| ").matcher(on.completeChatRequests.get(0));
+        java.util.Map<String,String> numbered=new java.util.HashMap<String,String>();while(line.find())numbered.put(line.group(1),line.group(2));
+        assertTrue(numbered.size()>=2);
+        assertEquals(java.util.Arrays.asList(numbered.get("2"),numbered.get("1")),recallOrder(lastRequest(on),onIds));
+        assertNotEquals(offOrder.subList(0,2),recallOrder(lastRequest(on),onIds));
+    }
+
+    @Test public void entriesTruncatedFromResidentIndexRemainRecallable() throws Exception {
+        Path app=tmp.newFolder("truncate-app").toPath(),project=tmp.newFolder("truncate-project").toPath();
+        ProjectMemoryStore memory=new ProjectMemoryStore(project);ProjectMemoryStore.Entry first=null;
+        for(int i=0;i<201;i++){
+            String text=i==0?"最早一条部署约定：先停服务再替换 jar":"普通项目约定第 "+i+" 条";
+            ProjectMemoryStore.Entry entry=memory.remember("project",text,"用户明确要求");memory.setVerified(entry.id,true);
+            if(i==0)first=entry;
+        }
+        FakeLlmClient model=new FakeLlmClient();model.addTurn("收到");
+        AgentLoop loop=loop(project,app,model);
+        try{loop.runUserTurn("最早一条部署约定是什么");}finally{loop.shutdown();}
+        assertTrue("截断条目必须进入 Top-K",lastRequest(model).contains("[项目记忆 "+first.id));
+    }
+
     /** 英文通用记忆同样常驻；有索引时不因中文查询再发精排或注入重复副本。 */
     @Test public void crossLanguageMemoryIsInjectedThroughTheRerankWithoutLexicalOverlap() throws Exception {
         Path app = tmp.newFolder("xlang-app").toPath();
@@ -150,9 +198,7 @@ public class AgentMemoryRecallTest {
             ProjectMemoryStore.Entry e = memory.remember("project", text, "用户明确要求");
             memory.setVerified(e.id, true);
         }
-        final ProjectMemoryStore.Entry english = memory.remember("project",
-                "Deploy convention: stop the service before replacing the jar, then check the startup log", "用户明确要求");
-        memory.setVerified(english.id, true);
+        final String[] englishId={""};
         String question = "部署替换包之前要先做什么";
         assertTrue("前提：词法找不到任何一条", memory.search(question, 8).isEmpty());
         final int[] reranks = {0};
@@ -160,7 +206,7 @@ public class AgentMemoryRecallTest {
             @Override public String quickComplete(List<Message> messages, String systemPrompt, int maxTokens, long timeoutMillis) {
                 reranks[0]++;
                 for (String line : messages.get(messages.size() - 1).content.split("\n"))
-                    if (line.matches("\\d+\\. .*" + english.id + "\\.md.*")) return "[" + line.substring(0, line.indexOf('.')) + "]";
+                    if (line.matches("\\d+\\. .*" + englishId[0] + "\\.md.*")) return "[" + line.substring(0, line.indexOf('.')) + "]";
                 return "[]";
             }
         };
@@ -170,11 +216,11 @@ public class AgentMemoryRecallTest {
         try {
             loop.runUserTurn("你好");
             assertEquals("新对话的开头已经把这几条列为已核验索引：没有别的可排，不请求", 0, reranks[0]);
+            englishId[0]=scopedVerified(memory,"Deploy convention: stop the service before replacing the jar, then check the startup log",loop.session.taskState.id).id;
             loop.runUserTurn(question);
         } finally { loop.shutdown(); }
-        assertEquals("通用英文条目已在索引中，不再重复精排",0,reranks[0]);
-        assertTrue(lastRequest(on),lastRequest(on).contains(english.id));
-        assertFalse("同一 ID 不再追加 Top-K 副本",lastRequest(on).contains("[项目记忆 "+english.id));
+        assertEquals("索引外英文候选经模型选中",1,reranks[0]);
+        assertTrue(lastRequest(on),lastRequest(on).contains("[项目记忆 "+englishId[0]));
     }
 
     /** WP6：精排请求超时时保留词法结果，顺序和开关关着时一样，回合照常完成 */
@@ -192,8 +238,13 @@ public class AgentMemoryRecallTest {
         String question = "部署和周报的约定是什么";
         FakeLlmClient off = new FakeLlmClient(); off.addTurn("收到"); off.addTurn("收到");
         AgentLoop loopOff = loop(project, app, off);
-        try { loopOff.runUserTurn("你好"); loopOff.runUserTurn(question); } finally { loopOff.shutdown(); }
-        List<String> offOrder = recallOrder(lastRequest(off), ids);
+        try {
+            loopOff.runUserTurn("你好");
+            for(String text:new String[]{"部署约定：先停服务再替换 jar，最后看启动日志","周报约定：周报固定周五下午提交","数据库约定：备份在凌晨两点执行"})
+                scopedVerified(memory,text,loopOff.session.taskState.id);
+            loopOff.runUserTurn(question);
+        } finally { loopOff.shutdown(); }
+        List<String> offOrder = recallOrder(lastRequest(off), java.util.Arrays.asList("部署约定","周报约定","数据库约定"));
 
         final int[] reranks = {0};
         FakeLlmClient slow = new FakeLlmClient() {
@@ -206,9 +257,14 @@ public class AgentMemoryRecallTest {
         slow.addTurn("收到"); slow.addTurn("收到");
         AgentLoop loopOn = loop(project, app, slow);
         loopOn.setLlmRecallEnabled(true);
-        try { loopOn.runUserTurn("你好"); loopOn.runUserTurn(question); } finally { loopOn.shutdown(); }
-        assertEquals("通用条目已有常驻索引，不再发精排请求",0,reranks[0]);
-        assertEquals("超时之后给的就是默认路径的词法结果", offOrder, recallOrder(lastRequest(slow), ids));
+        try {
+            loopOn.runUserTurn("你好");
+            for(String text:new String[]{"部署约定：先停服务再替换 jar，最后看启动日志","周报约定：周报固定周五下午提交","数据库约定：备份在凌晨两点执行"})
+                scopedVerified(memory,text,loopOn.session.taskState.id);
+            loopOn.runUserTurn(question);
+        } finally { loopOn.shutdown(); }
+        assertEquals("索引外候选发生一次精排并超时",1,reranks[0]);
+        assertEquals("超时之后给的就是默认路径的词法结果", offOrder, recallOrder(lastRequest(slow), java.util.Arrays.asList("部署约定","周报约定","数据库约定")));
         assertEquals("两个回合的主请求都照常发出", off.requests.size(), slow.requests.size());
     }
 
@@ -235,9 +291,28 @@ public class AgentMemoryRecallTest {
         AgentLoop loop = loop(project, app, on);
         loop.setLlmRecallEnabled(true);
         loop.configureLlmRecall(2500L, 128);
-        try { loop.runUserTurn("你好"); loop.runUserTurn("部署和周报的约定是什么"); } finally { loop.shutdown(); }
-        assertTrue("没有索引外候选时不消耗精排预算",deadlines.isEmpty());
-        assertTrue(caps.isEmpty());
+        try {
+            loop.runUserTurn("你好");
+            scopedVerified(memory,"部署约定：先停服务再替换 jar",loop.session.taskState.id);
+            scopedVerified(memory,"周报约定：周报固定周五下午提交",loop.session.taskState.id);
+            loop.runUserTurn("部署和周报的约定是什么");
+        } finally { loop.shutdown(); }
+        assertEquals(java.util.Collections.singletonList(2500L),deadlines);
+        assertEquals(java.util.Collections.singletonList(128),caps);
+    }
+
+    @Test public void emptyResidentRecallKeepsFixedEmptyResultInsteadOfGlobalProfileDuplicate() throws Exception {
+        Path app=tmp.newFolder("fixed-app").toPath(),project=tmp.newFolder("fixed-project").toPath();
+        ProjectMemoryStore global=ProjectMemoryStore.global(app);
+        ProjectMemoryStore.Entry entry=global.remember("user","我偏好简洁回答","用户明确要求");global.setVerified(entry.id,true);
+        AgentLoop loop=loop(project,app,new FakeLlmClient());
+        try{
+            loop.memoryRecallPending=true;loop.recallUserText="你好";
+            assertNull(loop.recallForRequest());
+            Message cached=loop.recallForRequest();
+            assertNotNull("空召回也必须保留 fixedRecall",cached);
+            assertFalse("不得回退 globalProfileHint 重复注入",cached.content.contains(entry.id));
+        }finally{loop.shutdown();}
     }
 
     /** 新对话、新任务不自动带进别的对话的任务摘要、触碰文件和交付物（跨会话情景记忆）：只有用户这句话明确提到之前的工作时
@@ -269,6 +344,11 @@ public class AgentMemoryRecallTest {
             assertTrue(request,request.contains("[相关历史任务摘要 t-other"));
             assertTrue(request.contains("报关分析报告.docx"));
         } finally {referringLoop.shutdown();}
+    }
+
+    private static ProjectMemoryStore.Entry scopedVerified(ProjectMemoryStore store,String text,String taskId) throws Exception {
+        ProjectMemoryStore.Details details=new ProjectMemoryStore.Details();details.conditions=new ProjectMemoryStore.Conditions();details.conditions.revision=1L;
+        ProjectMemoryStore.Entry entry=store.remember("project",text,"用户明确要求",details);store.setVerified(entry.id,true);return entry;
     }
 
     /** 请求里常驻索引或 Top-K 中各条目 ID 的出现先后。 */

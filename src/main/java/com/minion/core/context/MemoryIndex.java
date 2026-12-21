@@ -29,6 +29,18 @@ public final class MemoryIndex {
 
     private MemoryIndex() { }
 
+    public static java.util.Set<String> ids(String text){
+        java.util.Set<String> out=new java.util.LinkedHashSet<String>();
+        if(text==null)return out;
+        java.util.regex.Matcher matcher=java.util.regex.Pattern.compile("(?:entries|global-entries)/([0-9a-fA-F-]{36})\\.md").matcher(text);
+        while(matcher.find())out.add(matcher.group(1));
+        return out;
+    }
+
+    public static void invalidate(java.nio.file.Path file){
+        if(file!=null)CACHE.remove(file.toAbsolutePath().normalize().toString());
+    }
+
     /** Stable-prefix projection; mtime/size cached so request assembly does not rescan the file. */
     public static String loadBounded(java.nio.file.Path projectRoot){
         if(projectRoot==null)return "";

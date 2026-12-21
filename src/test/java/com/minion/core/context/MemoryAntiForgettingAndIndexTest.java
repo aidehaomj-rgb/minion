@@ -75,6 +75,38 @@ public class MemoryAntiForgettingAndIndexTest {
         assertNotNull(candidate);assertFalse(candidate.verified);
     }
 
+    @Test public void indexCacheIsInvalidatedForSameMtimeAndSizeRewrite() throws Exception {
+        Path project=tmp.newFolder("cache").toPath();ProjectMemoryStore store=new ProjectMemoryStore(project);
+        ProjectMemoryStore.Entry entry=verified(store,"project","约定甲");
+        Path index=project.resolve(".minion/memory/MEMORY.md");
+        assertTrue(MemoryIndex.loadBounded(project).contains("约定甲"));
+        long modified=Files.getLastModifiedTime(index).toMillis(),size=Files.size(index);
+        store.edit(entry.id,"约定乙","用户明确更正");store.setVerified(entry.id,true);
+        assertEquals(size,Files.size(index));
+        Files.setLastModifiedTime(index,java.nio.file.attribute.FileTime.fromMillis(modified));
+        assertTrue("同 mtime+size 也不得返回旧缓存",MemoryIndex.loadBounded(project).contains("约定乙"));
+        store.setVerified(entry.id,false);assertEquals("",MemoryIndex.loadBounded(project));
+    }
+
+    @Test public void residentIdsComeOnlyFromActuallyRenderedLines() {
+        List<String> lines=new ArrayList<String>();String last="";
+        for(int i=0;i<70;i++){
+            last=String.format("%08x-0000-0000-0000-000000000000",i);
+            lines.add(MemoryIndex.line("user",".minion/memory/global-entries/"+last+".md","偏好"+i));
+        }
+        String rendered=MemoryIndex.renderGlobal(lines,new StringBuilder());
+        assertEquals(60,MemoryIndex.ids(rendered).size());
+        assertFalse(MemoryIndex.ids(rendered).contains(last));
+    }
+
+    @Test public void topicParticipatesInRecallAndPassesSafetyGuard() throws Exception {
+        ProjectMemoryStore store=new ProjectMemoryStore(tmp.newFolder("topic").toPath());
+        ProjectMemoryStore.Entry entry=verified(store,"project","部署前需要备份");store.setTopic(entry.id,"审计主题");
+        assertEquals(entry.id,store.search("审计主题",5).get(0).id);
+        try{store.setTopic(entry.id,"token=real-token");fail("topic 必须过安全门");}
+        catch(IllegalArgumentException expected){assertFalse(expected.getMessage().contains("real-token"));}
+    }
+
     private static ProjectMemoryStore.Entry verified(ProjectMemoryStore store,String type,String text) throws Exception {
         ProjectMemoryStore.Entry entry=store.remember(type,text,"用户明确要求");store.setVerified(entry.id,true);return entry;
     }

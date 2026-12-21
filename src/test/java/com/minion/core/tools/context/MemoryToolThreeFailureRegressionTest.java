@@ -83,13 +83,66 @@ public class MemoryToolThreeFailureRegressionTest {
         assertFalse(new ProjectMemoryStore(project).list().get(0).verified);
     }
 
-    @Test public void genericRememberCanAddressGlobalProfileWithoutProjectScope() throws Exception {
+    @Test public void globalDirectWriteRequiresExplicitScopeAndSafeMetadata() throws Exception {
         Path project=tmp.newFolder("global-project").toPath(),app=tmp.newFolder("global-app").toPath();
         Session session=Session.create(project.toString(),"fake");session.messages.add(Message.realUser("你记住我是一名数据分析师"));
         MemoryTool tool=new MemoryTool(new Workspace(project.toString()),null,null,"global",session,app);
         JsonObject args=remember("identity","我是一名数据分析师");args.addProperty("action","global_remember");
+        assertTrue("无全局范围时保留确认卡",tool.isHighRisk(args));
+        assertTrue(tool.execute(args).ok);assertFalse(ProjectMemoryStore.global(app).list().get(0).verified);
+        session.messages.add(Message.realUser("请把我的身份保存为全局记忆"));
         assertFalse(tool.isHighRisk(args));assertTrue(tool.execute(args).ok);
         assertTrue(ProjectMemoryStore.global(app).list().get(0).verified);
+    }
+
+    @Test public void globalNegationAndUnsafeAliasesFailClosed() throws Exception {
+        Path project=tmp.newFolder("negative-project").toPath(),app=tmp.newFolder("negative-app").toPath();
+        Session session=Session.create(project.toString(),"fake");
+        MemoryTool tool=new MemoryTool(new Workspace(project.toString()),null,null,"negative",session,app);
+        for(String text:new String[]{"别写进全局，只记住我的偏好","不要存全局偏好","仅限本项目，请记住我的偏好","以后都使用中文"}){
+            session.messages.clear();session.messages.add(Message.realUser(text));
+            JsonObject args=remember("user","我偏好中文回答");args.addProperty("action","global_remember");
+            assertTrue(text,tool.isHighRisk(args));assertFalse(text,tool.execute(args).ok);
+        }
+        assertTrue(ProjectMemoryStore.global(app).list().isEmpty());
+        session.messages.clear();session.messages.add(Message.realUser("请把我的偏好保存为全局记忆"));
+        JsonObject unsafe=remember("user","我偏好中文回答");unsafe.addProperty("action","global_remember");
+        com.google.gson.JsonArray aliases=new com.google.gson.JsonArray();aliases.add("电话13812345678");unsafe.add("aliases",aliases);
+        assertTrue(tool.isHighRisk(unsafe));ToolResult rejected=tool.execute(unsafe);
+        assertFalse(rejected.ok);assertFalse(rejected.output.contains("13812345678"));
+        assertTrue(ProjectMemoryStore.global(app).list().isEmpty());
+    }
+
+    @Test public void fileSourceConditionsAndDisabledOldEntryCannotPretendVerified() throws Exception {
+        Path project=tmp.newFolder("state-project").toPath();java.nio.file.Files.write(project.resolve("proof.txt"),"proof".getBytes("UTF-8"));
+        Session session=Session.create(project.toString(),"fake");session.messages.add(Message.realUser("请记住这个项目约定"));
+        MemoryTool tool=new MemoryTool(new Workspace(project.toString()),null,null,"state",session);
+        JsonObject file=remember("project","项目约定甲");file.addProperty("source","proof.txt");
+        assertTrue(tool.isHighRisk(file));assertTrue(tool.execute(file).ok);
+        ProjectMemoryStore store=new ProjectMemoryStore(project);ProjectMemoryStore.Entry entry=store.list().get(0);
+        assertFalse(store.read(entry.id).verified);
+        JsonObject scoped=remember("project","项目约定甲");scoped.add("conditions",com.google.gson.JsonParser.parseString("{\"task_id\":\"other\"}").getAsJsonObject());
+        assertTrue(tool.isHighRisk(scoped));
+        JsonObject plain=remember("user","无文件偏好甲");assertTrue(tool.execute(plain).ok);
+        ProjectMemoryStore.Entry disabled=null;
+        for(ProjectMemoryStore.Entry item:store.list())if("无文件偏好甲".equals(item.text))disabled=item;
+        assertNotNull(disabled);store.setDisabled(disabled.id,true);
+        JsonObject again=remember("user","无文件偏好甲");
+        assertTrue(tool.execute(again).ok);assertEquals("disabled",store.read(disabled.id).state);
+        assertFalse(store.read(disabled.id).verified);
+    }
+
+    @Test public void mcpSubagentDatabaseAndDesktopReadsAlsoBlockDirectVerification() throws Exception {
+        Path project=tmp.newFolder("external-project").toPath();Session session=Session.create(project.toString(),"fake");
+        MemoryTool tool=new MemoryTool(new Workspace(project.toString()),null,null,"external",session);
+        int expected=0;
+        for(String name:new String[]{"mcp__oa__read","task","DbMysql","ComputerControl","SshExec"}){
+            session.messages.add(Message.realUser("请记住外部资料"+expected));session.messages.add(Message.toolResult("id"+expected,name,"外部资料"));
+            JsonObject args=remember("project","外部资料"+expected);
+            assertTrue(name,tool.isHighRisk(args));assertTrue(tool.execute(args).ok);expected++;
+        }
+        assertEquals(expected,new ProjectMemoryStore(project).list().size());
+        for(ProjectMemoryStore.Entry entry:new ProjectMemoryStore(project).list())assertFalse(entry.verified);
     }
 
     private static JsonObject remember(String type,String content){

@@ -23,4 +23,9 @@ public class ProjectMemoryPaneLabelTest {
         assertEquals("1a2b [verified] 构建一律走离线 mvn -o", ProjectMemoryPane.label(entry(false, "dream", "verified")));
         assertEquals("1a2b [verified] 构建一律走离线 mvn -o", ProjectMemoryPane.label(entry(true, "dream", "verified")));
     }
+
+    @Test public void exportSanitizerMasksLegacySecrets() {
+        String out=ProjectMemoryPane.exportSafe("密码=real-pass 电话13812345678");
+        assertFalse(out.contains("real-pass"));assertFalse(out.contains("13812345678"));
+    }
 }

@@ -5,6 +5,7 @@ import com.minion.core.plugins.PluginLoader.PluginCommand;
 import com.minion.core.skills.Skill;
 import com.minion.core.tools.Tool;
 import com.minion.core.tools.ToolResult;
+import com.minion.core.tools.context.MemoryTool;
 import com.minion.core.agent.ExecutionMode;
 import com.minion.gui.session.SessionHandle;
 
@@ -978,7 +979,8 @@ public class CommandDispatcher {
         Tool tool = h.loop.registry().get(name);
         if (tool == null) return name + " 功能尚未注册";
         try {
-            ToolResult result = tool.execute(args);
+            ToolResult result = tool instanceof MemoryTool&&"global_verify".equalsIgnoreCase(args.get("action").getAsString())
+                    ?((MemoryTool)tool).executeUserCommand(args):tool.execute(args);
             return (result.ok ? "" : "失败: ") + result.output;
         } catch (Exception e) { return name + " 执行异常: " + e.getMessage(); }
     }

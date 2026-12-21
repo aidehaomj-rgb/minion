@@ -305,6 +305,24 @@ public class MemoryConsolidatorTest {
         assertTrue("整理完锁文件记录的是本次时间", Files.isRegularFile(project.resolve(".minion").resolve(".consolidate-lock")));
     }
 
+    @Test public void immediateConsolidationUsesTheSameProjectMutex() throws Exception {
+        Path project=root(),sessions=project.resolve("sessions");
+        MemorySnapshots.write(sessions,"done","偏好",MemorySnapshots.repeat("以后先给结论",2),"好的");
+        java.util.concurrent.CountDownLatch entered=new java.util.concurrent.CountDownLatch(1),release=new java.util.concurrent.CountDownLatch(1);
+        FakeLlmClient slow=new FakeLlmClient(){
+            @Override public String completeChat(java.util.List<com.minion.core.llm.Message> m,String s) throws com.minion.core.llm.LlmException {
+                entered.countDown();try{release.await(10,java.util.concurrent.TimeUnit.SECONDS);}catch(InterruptedException ignored){}
+                return super.completeChat(m,s);
+            }
+        };
+        slow.compressResult=BUILD_ANSWER;
+        Thread first=new Thread(()->{try{new MemoryConsolidator(project,null,24,slow,false).consolidateNow(sessions);}catch(Exception ignored){}});
+        first.start();assertTrue(entered.await(10,java.util.concurrent.TimeUnit.SECONDS));
+        try{new MemoryConsolidator(project,null,24).consolidateNow(sessions);fail("同项目立即整理必须互斥");}
+        catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("正在整理"));}
+        release.countDown();first.join(10000);assertFalse(first.isAlive());assertFalse(MemoryConsolidator.dreaming(project));
+    }
+
     /** 能力补齐 WP5：整理这一步带回统计——留给人工的条数、原因分布、影子评估（开关关着时够得上自动核验资格的条数）；只有条数，没有内容 */
     @Test public void theDreamReportsWhatWasLeftForManualReviewAndTheShadowVerdicts() throws Exception {
         Path project = root();

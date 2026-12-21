@@ -178,8 +178,12 @@ public final class MemoryConsolidator {
 
     /** 用户在管理面板主动点击“立即整理”：跳过时间/会话数量门，仍复用提炼与索引重建实现。 */
     public void consolidateNow(Path sessionsDir) throws IOException {
-        dream(sessionsDir,0);
-        consolidate();
+        Path project=projectRoot.toAbsolutePath().normalize();
+        if(!DREAMING.add(project))throw new IOException("这个项目正在整理，请稍后再试");
+        try{
+            dream(sessionsDir,0);
+            consolidate();
+        }finally{DREAMING.remove(project);}
     }
 
     /** 上次整理的时间 = 锁文件 mtime；从未整理过返回 0（所有会话都算新的） */

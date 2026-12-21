@@ -12,7 +12,6 @@ import javafx.stage.FileChooser;
 import javafx.stage.Window;
 
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -33,7 +32,8 @@ public final class ProjectMemoryPane extends VBox {
     private final ComboBox<String> statusFilter = new ComboBox<String>();
     private final Button autoToggle = new Button("自动候选：未知（读取中）");
     private List<ProjectMemoryStore.Entry> allEntries = new ArrayList<ProjectMemoryStore.Entry>();
-    private boolean busy, globalView;
+    private boolean busy, modalOpen;
+    private volatile boolean globalView;
     private Boolean lastAuto;
     private static final String SCOPE_NOTE = "仅按当前已知 scope 解释（任务/修订；path 未提供）。路径限定项显示 not_applicable 仅表示本次缺少匹配路径，不代表永久失效；列表状态也不是完整范围核验。";
 
@@ -91,6 +91,7 @@ public final class ProjectMemoryPane extends VBox {
         global.setToggleGroup(scopes);
         project.setSelected(true);
         scopes.selectedToggleProperty().addListener((o, old, selected) -> {
+            if(selected==null){if(globalView)global.setSelected(true);else project.setSelected(true);return;}
             globalView = selected == global;
             reload();
         });
@@ -166,27 +167,33 @@ public final class ProjectMemoryPane extends VBox {
     private void editSelected() {
         ProjectMemoryStore.Entry selected = selected();
         if (selected == null) return;
-        Dialog<ButtonType> dialog = new Dialog<ButtonType>();
-        dialog.initOwner(owner);
-        Theme.style(dialog);
-        dialog.setTitle(globalView ? "编辑全局个人记忆（不会核验）" : "编辑项目记忆（不会核验）");
-        TextArea text = new TextArea(selected.text);
-        TextField source = new TextField(selected.source);
-        dialog.getDialogPane().setContent(new VBox(8, new Label("内容 / 来源；修改前版本保留审计"), text, source));
-        dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
-        if (dialog.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK) {
-            String body = text.getText(), origin = source.getText();
-            work(() -> current().edit(selected.id, body, origin));
-        }
+        modalOpen=true;
+        try{
+            Dialog<ButtonType> dialog = new Dialog<ButtonType>();
+            dialog.initOwner(owner);
+            Theme.style(dialog);
+            dialog.setTitle(globalView ? "编辑全局个人记忆（不会核验）" : "编辑项目记忆（不会核验）");
+            TextArea text = new TextArea(selected.text);
+            TextField source = new TextField(selected.source);
+            dialog.getDialogPane().setContent(new VBox(8, new Label("内容 / 来源；修改前版本保留审计"), text, source));
+            dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+            if (dialog.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK) {
+                String body = text.getText(), origin = source.getText();
+                work(() -> current().edit(selected.id, body, origin));
+            }
+        }finally{modalOpen=false;}
     }
 
     private void removeSelected() {
         ProjectMemoryStore.Entry selected = selected();
         if (selected == null) return;
-        Alert alert = new Alert(Alert.AlertType.CONFIRMATION, "删除记忆 " + selected.id + "？移至回收区；不会恢复被替代旧决定。", ButtonType.OK, ButtonType.CANCEL);
-        alert.initOwner(owner);
-        Theme.style(alert);
-        if (alert.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK) work(() -> current().forget(selected.id));
+        modalOpen=true;
+        try{
+            Alert alert = new Alert(Alert.AlertType.CONFIRMATION, "删除记忆 " + selected.id + "？移至回收区；不会恢复被替代旧决定。", ButtonType.OK, ButtonType.CANCEL);
+            alert.initOwner(owner);
+            Theme.style(alert);
+            if (alert.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK) work(() -> current().forget(selected.id));
+        }finally{modalOpen=false;}
     }
 
     private void copySelected() {
@@ -206,37 +213,44 @@ public final class ProjectMemoryPane extends VBox {
         for (ProjectMemoryStore.Entry entry : allEntries)
             if ("changed".equals(entry.state) || "needs_reverify".equals(entry.state) || "superseded".equals(entry.state)) invalid.add(entry);
         if (invalid.isEmpty()) { showState("没有失效条目"); return; }
-        Alert alert = new Alert(Alert.AlertType.CONFIRMATION, "将 " + invalid.size() + " 条失效记忆移至回收区？", ButtonType.OK, ButtonType.CANCEL);
-        alert.initOwner(owner);
-        Theme.style(alert);
-        if (alert.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) return;
-        work(() -> {
-            for (ProjectMemoryStore.Entry entry : invalid) current().forget(entry.id);
-            return null;
-        });
+        modalOpen=true;
+        try{
+            Alert alert = new Alert(Alert.AlertType.CONFIRMATION, "将 " + invalid.size() + " 条失效记忆移至回收区？", ButtonType.OK, ButtonType.CANCEL);
+            alert.initOwner(owner);
+            Theme.style(alert);
+            if (alert.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) return;
+            work(() -> {
+                for (ProjectMemoryStore.Entry entry : invalid) current().forget(entry.id);
+                return null;
+            });
+        }finally{modalOpen=false;}
     }
 
     private void exportMarkdown() {
-        FileChooser chooser = new FileChooser();
-        chooser.setTitle("脱敏导出记忆");
-        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Markdown", "*.md"));
-        chooser.setInitialFileName(globalView ? "GLOBAL_MEMORY_EXPORT.md" : "MEMORY_EXPORT.md");
-        java.io.File chosen = chooser.showSaveDialog(owner);
-        final Path file = chosen == null ? null : chosen.toPath();
-        if (file == null) return;
-        work(() -> {
-            StringBuilder out = new StringBuilder(globalView ? "# 全局个人记忆（脱敏导出）\n" : "# 项目记忆（脱敏导出）\n");
-            for (ProjectMemoryStore.Entry entry : current().list()) {
-                out.append("\n## ").append(entry.id).append("\n\n- 类型: ").append(entry.type)
-                        .append("\n- 状态: ").append(entry.state).append("\n- 置顶: ").append(entry.pinned)
-                        .append("\n- 重要性: ").append(entry.importance == null ? "默认" : entry.importance)
-                        .append("\n- 主题: ").append(entry.topic == null ? "" : SecretRedactor.redact(entry.topic))
-                        .append("\n- 来源: ").append(SecretRedactor.redact(entry.source))
-                        .append("\n\n").append(SecretRedactor.redact(entry.text)).append('\n');
-            }
-            Files.write(file, out.toString().getBytes(StandardCharsets.UTF_8));
-            return null;
-        });
+        if(busy||modalOpen)return;
+        modalOpen=true;
+        try{
+            FileChooser chooser = new FileChooser();
+            chooser.setTitle("脱敏导出记忆");
+            chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Markdown", "*.md"));
+            chooser.setInitialFileName(globalView ? "GLOBAL_MEMORY_EXPORT.md" : "MEMORY_EXPORT.md");
+            java.io.File chosen = chooser.showSaveDialog(owner);
+            final Path file = chosen == null ? null : chosen.toPath();
+            if (file == null) return;
+            work(() -> {
+                StringBuilder out = new StringBuilder(globalView ? "# 全局个人记忆（脱敏导出）\n" : "# 项目记忆（脱敏导出）\n");
+                for (ProjectMemoryStore.Entry entry : current().list()) {
+                    out.append("\n## ").append(entry.id).append("\n\n- 类型: ").append(entry.type)
+                            .append("\n- 状态: ").append(entry.state).append("\n- 置顶: ").append(entry.pinned)
+                            .append("\n- 重要性: ").append(entry.importance == null ? "默认" : entry.importance)
+                            .append("\n- 主题: ").append(exportSafe(entry.topic))
+                            .append("\n- 来源: ").append(exportSafe(entry.source))
+                            .append("\n\n").append(exportSafe(entry.text)).append('\n');
+                }
+                com.minion.core.tools.AtomicFiles.writeText(file,out.toString(),StandardCharsets.UTF_8);
+                return null;
+            });
+        }finally{modalOpen=false;}
     }
 
     private void work(java.util.concurrent.Callable<?> action) {
@@ -244,7 +258,7 @@ public final class ProjectMemoryPane extends VBox {
         busy = true;
         setDisable(true);
         showState("正在处理，完成前请勿重复操作");
-        manager.background(() -> {
+        if(!manager.background(() -> {
             String error = null;
             try {
                 if (handle.deleted) throw new IllegalStateException("会话已删除");
@@ -257,7 +271,7 @@ public final class ProjectMemoryPane extends VBox {
                 if (message != null) showState("未完成: " + message);
                 else reload();
             });
-        });
+        })){busy=false;setDisable(false);showState("后台队列已关闭，操作未提交");}
     }
 
     private void applyFilters() {
@@ -284,14 +298,15 @@ public final class ProjectMemoryPane extends VBox {
     }
 
     private void reload() {
-        if (busy || handle.deleted) return;
+        if (busy || modalOpen || handle.deleted) return;
         busy = true;
         setDisable(true);
         showState("正在读取，以上为最后确认状态");
         final boolean readGlobal = globalView;
-        manager.background(() -> {
+        final ProjectMemoryStore target=current();
+        if(!manager.background(() -> {
             try {
-                final List<ProjectMemoryStore.Entry> entries = current().list();
+                final List<ProjectMemoryStore.Entry> entries = target.list();
                 final int projectPending = pendingCount(store.list());
                 final int globalPending = pendingCount(globalStore.list());
                 final boolean auto = !readGlobal && store.autoExtractEnabled();
@@ -314,7 +329,11 @@ public final class ProjectMemoryPane extends VBox {
                     showState("读取失败: " + e.getMessage());
                 });
             }
-        });
+        })){busy=false;setDisable(false);showState("后台队列已关闭，未开始读取");}
+    }
+
+    static String exportSafe(String value){
+        return com.minion.core.context.MemorySafetyGuard.redact(SecretRedactor.redact(value==null?"":value));
     }
 
     static int pendingCount(List<ProjectMemoryStore.Entry> entries) {

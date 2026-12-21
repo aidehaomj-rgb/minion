@@ -121,7 +121,8 @@ public final class ToolLabels {
                 String label;
                 if("remember".equals(action))label="保存项目记忆";
                 else if("global_remember".equals(action)||"share".equals(action))label="保存全局记忆";
-                else if("verify".equals(action)||"unverify".equals(action)||"global_verify".equals(action)||"global_unverify".equals(action))label="核验记忆";
+                else if("verify".equals(action)||"global_verify".equals(action))label="核验记忆";
+                else if("unverify".equals(action)||"global_unverify".equals(action))label="取消核验记忆";
                 else if("pin".equals(action)||"global_pin".equals(action))label="置顶记忆";
                 else if("unpin".equals(action)||"global_unpin".equals(action))label="取消置顶记忆";
                 else if("search".equals(action)||"global_search".equals(action)||"search_history".equals(action))label="检索记忆";

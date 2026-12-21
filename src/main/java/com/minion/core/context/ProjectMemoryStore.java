@@ -124,6 +124,7 @@ public final class ProjectMemoryStore {
         String text = userText.trim();
         if (text.length() < 6 || text.length() > 400 || text.indexOf('\n') >= 0
                 || text.indexOf('\r') >= 0) return null;
+        if(MemorySafetyGuard.problem(text)!=null)return null;
         if (!text.matches("(?s)^(?:请)?(?:你)?(?:帮我)?(?:记住|以后|今后|每次|始终|默认)[，,:：\\s]?.*")) return null;
         String lower = text.toLowerCase(Locale.ROOT);
         if (lower.matches("(?s).*(?:密码|口令|密钥|私钥|api[_ -]?key|secret|sk-[a-z0-9]{8,}).*")) return null;
@@ -272,16 +273,18 @@ public final class ProjectMemoryStore {
 
     /** 真实用户明确要求直录：无文件证据基线，核验哈希仍沿用既有公式。 */
     public Entry rememberVerifiedByUser(String type, String text, String source, Details details) throws IOException {
-        Entry stored=remember(type, text, source, details, fresh -> {
-            fresh.verified = true;
-            fresh.verificationHash = verificationHash(fresh);
-        });
-        if(!stored.verified&&sourcePaths(stored).isEmpty()
-                &&(stored.fingerprints==null||stored.fingerprints.isEmpty())
-                &&(stored.supersedes==null||stored.supersedes.isEmpty())
-                &&(stored.conflicts==null||stored.conflicts.isEmpty()))
-            return verify(stored.id,true,null);
-        return stored;
+        synchronized(mutationLock()){
+            Entry stored=remember(type, text, source, details, fresh -> {
+                fresh.verified = true;
+                fresh.verificationHash = verificationHash(fresh);
+            });
+            if(!stored.disabled&&!stored.verified&&stored.conditions==null&&sourcePaths(stored).isEmpty()
+                    &&(stored.fingerprints==null||stored.fingerprints.isEmpty())
+                    &&(stored.supersedes==null||stored.supersedes.isEmpty())
+                    &&(stored.conflicts==null||stored.conflicts.isEmpty()))
+                verify(stored.id,true,null);
+            return read(stored.id);
+        }
     }
 
     /** 只对这次新建的条目、在第一次落盘之前调用（比如直接以“待核验候选”的身份落盘，不用写第二遍） */
@@ -487,6 +490,21 @@ public final class ProjectMemoryStore {
         return evaluated(new Scope());
     }
 
+    /** 供界面轮询判断是否值得重读条目；只读元数据，不计算来源文件内容哈希。 */
+    public String storageSignature() throws IOException {
+        if(!Files.isDirectory(entries))return "";
+        List<String> parts=new ArrayList<String>();
+        try(DirectoryStream<Path> files=Files.newDirectoryStream(entries)){
+            for(Path file:files){
+                String name=file.getFileName().toString();
+                if((name.endsWith(".md")||name.endsWith(".json"))&&Files.isRegularFile(file))
+                    parts.add(name+":"+Files.getLastModifiedTime(file).toMillis()+":"+Files.size(file));
+            }
+        }
+        java.util.Collections.sort(parts);
+        return String.join(";",parts);
+    }
+
     private List<Entry> rawList() throws IOException {
         LinkedHashMap<String,Entry> found = new LinkedHashMap<String,Entry>();
         if (!Files.isDirectory(entries)) return new ArrayList<Entry>();
@@ -533,15 +551,19 @@ public final class ProjectMemoryStore {
      * Callers must supply the current task/revision/path, not historical task state.
      */
     public List<Entry> recall(MemoryRecallQuery query, int limit, Scope scope) throws IOException {
+        return recall(query,limit,scope,java.util.Collections.<String>emptySet());
+    }
+
+    public List<Entry> recall(MemoryRecallQuery query,int limit,Scope scope,Set<String> excludeIds) throws IOException {
         if (query == null || query.isEmpty()) return new ArrayList<Entry>();
         LocalMemoryIndex<Entry> index = index();
         synchronized (index) {
             Set<String> ids = new HashSet<String>();
             for (Entry entry : evaluated(scope)) {
-                if (!entry.verified || !pathMatches(entry, scope)) continue;
+                if (!entry.verified || !pathMatches(entry, scope)||excludeIds!=null&&excludeIds.contains(entry.id)) continue;
                 ids.add(entry.id);
                 index.put(entry.id, entry.type + " " + entry.text + " " + entry.source + " "
-                        + (entry.aliases == null ? "" : String.join(" ", entry.aliases)), entry);
+                        + (entry.aliases == null ? "" : String.join(" ", entry.aliases))+" "+(entry.topic==null?"":entry.topic), entry);
             }
             index.retain(ids);
             Map<String, Entry> candidates = new LinkedHashMap<String, Entry>();
@@ -622,6 +644,8 @@ public final class ProjectMemoryStore {
         String value=topic==null?null:topic.trim();
         if(value!=null&&(value.isEmpty()||value.length()>120||value.indexOf('\n')>=0||value.indexOf('\r')>=0))
             throw new IllegalArgumentException("topic 须为 1–120 字符的单行文本");
+        MemorySafetyGuard.requireSafe(value);
+        if(global&&value!=null&&unsafeGlobalText(value))throw new IllegalArgumentException("全局 topic 疑似包含隐私、项目资料或凭据");
         synchronized(mutationLock()){
             Entry entry=rawRead(id);entry.topic=value;entry.updatedAt=System.currentTimeMillis();write(entry);return read(id);
         }
@@ -869,12 +893,14 @@ public final class ProjectMemoryStore {
             String relative=".minion/memory/"+(global?"global-entries/":"entries/")+entry.id+".md";
             lines.add(MemoryIndex.line(entry.type,relative,firstDescription(entry.text)));
         }
-        if(lines.isEmpty()){Files.deleteIfExists(file);return;}
-        StringBuilder warning=new StringBuilder();
-        String rendered=global?MemoryIndex.renderGlobal(lines,warning):MemoryIndex.render(lines,warning);
-        Files.createDirectories(file.getParent());
-        com.minion.core.tools.AtomicFiles.writeText(file,rendered,StandardCharsets.UTF_8);
-        if(warning.length()>0)com.minion.core.diagnostics.DiagnosticLog.warn("memory-index",warning.toString().trim());
+        try{
+            if(lines.isEmpty()){Files.deleteIfExists(file);return;}
+            StringBuilder warning=new StringBuilder();
+            String rendered=global?MemoryIndex.renderGlobal(lines,warning):MemoryIndex.render(lines,warning);
+            Files.createDirectories(file.getParent());
+            com.minion.core.tools.AtomicFiles.writeText(file,rendered,StandardCharsets.UTF_8);
+            if(warning.length()>0)com.minion.core.diagnostics.DiagnosticLog.warn("memory-index",warning.toString().trim());
+        }finally{MemoryIndex.invalidate(file);}
     }
 
     private static String firstDescription(String text){

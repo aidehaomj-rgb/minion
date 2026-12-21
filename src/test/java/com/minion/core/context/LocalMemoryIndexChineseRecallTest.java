@@ -49,6 +49,22 @@ public class LocalMemoryIndexChineseRecallTest {
         hits=store.search("周报格式",5);assertEquals(normal.id,hits.get(0).id);
     }
 
+    @Test public void longChineseMixedLatinAndSupplementaryCodePointsRemainSearchable() {
+        LocalMemoryIndex<String> index=new LocalMemoryIndex<String>(false);
+        index.put("weekly","周报应先给结论并附数据依据","weekly");
+        StringBuilder query=new StringBuilder("请帮我回忆一下");
+        while(query.length()<45)query.append("之前的");
+        query.append("周报写法");
+        List<LocalMemoryIndex.Match<String>> longHits=index.search(query.toString());
+        assertFalse("超过 32 字的无标点中文问句必须能召回",longHits.isEmpty());
+        assertEquals("weekly",longHits.get(0).value);
+        index.put("mysql","MySQL 部署前先备份","mysql");
+        assertEquals("mysql",index.search("查一下MySQL部署注意事项").get(0).value);
+        index.put("emoji","部署😀规范需要先备份","emoji");
+        assertEquals("emoji",index.search("部署😀规范怎么写").get(0).value);
+        assertTrue(index.search("我想知道").isEmpty());
+    }
+
     private static ProjectMemoryStore.Entry verified(ProjectMemoryStore store,String type,String text) throws Exception {
         ProjectMemoryStore.Entry entry=store.remember(type,text,"用户明确要求");store.setVerified(entry.id,true);return entry;
     }

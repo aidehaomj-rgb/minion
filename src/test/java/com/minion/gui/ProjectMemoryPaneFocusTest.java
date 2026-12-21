@@ -14,6 +14,7 @@ import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
 import javafx.scene.Group;
 import javafx.scene.Scene;
+import javafx.scene.control.ToggleButton;
 import javafx.scene.layout.Region;
 import javafx.stage.Stage;
 import org.junit.BeforeClass;
@@ -128,6 +129,22 @@ public class ProjectMemoryPaneFocusTest {
             assertTrue("切回来以后照样刷新", m.reloads.get() > attached);
             settled(pane);
         } finally { m.shutdown(); }
+    }
+
+    @Test public void rejectedBackgroundAndRepeatedScopeClickNeverLeavePaneDisabledOrUnscoped() throws Exception {
+        Path jar=tmp.newFolder("reject-jar").toPath();WorkspaceManager ws=WorkspaceManager.load(jar);
+        Path project=tmp.newFolder("reject-project").toPath();assertTrue(ws.update("default",project.toString(),null,null));
+        SessionManager rejecting=new SessionManager(NOBODY,Config.load(jar),jar,ws,ModelManager.load(jar),new ArrayList<Skill>(),null,null){
+            @Override public boolean background(Runnable work){return false;}
+        };
+        try{
+            SessionHandle h=rejecting.createSession("记忆拒绝");ProjectMemoryPane pane=fx(()->new ProjectMemoryPane(null,rejecting,h));
+            assertFalse("后台拒绝时按钮必须恢复",pane.isDisable());
+            java.util.List<ToggleButton> scopes=new ArrayList<ToggleButton>();
+            for(javafx.scene.Node node:pane.lookupAll(".toggle-button"))if(node instanceof ToggleButton)scopes.add((ToggleButton)node);
+            assertEquals(2,scopes.size());scopes.get(0).fire();assertTrue(scopes.get(0).isSelected());
+            scopes.get(1).fire();assertTrue(scopes.get(1).isSelected());assertFalse(scopes.get(0).isSelected());
+        }finally{rejecting.shutdown();}
     }
 
     @Test public void exactlyOneFocusListenerStaysOnTheWindowAcrossTabSwitches() throws Exception {

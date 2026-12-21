@@ -696,6 +696,8 @@ com.minion
 - **召回**：`LocalMemoryIndex` 默认 `strictNumericMatch=true` 保持 `HistoryArchive` 行为；`ProjectMemoryStore` / `EpisodeStore` 显式用 false。中文长问句命中至少一个非停用词双字或西文核心词即可召回，分散单字不构成长问句命中；内置保守办公/开发同义词，召回分叠加置顶 1.25 倍和重要性权重，不做时间衰减。
 - **管理与整理**：整理门为 3 个新会话、每会话 2 条真实用户消息，GUI「立即整理」跳过节流/数量门但复用提炼与索引实现。`ProjectMemoryPane` 支持双域切换、状态/关键词过滤、置顶、核验、编辑、复制到全局、失效清理、立即重建/整理与脱敏 Markdown 导出；`TaskDashboard` 显示双域待核验计数。`/memory` 支持 `status|list|global|search|verify|global_verify|pin|unpin|forget|rebuild`，记忆短 ID 至少 6 位且必须唯一。
 
+**独立复审返工口径**：全局直录必须有明确全局范围；`/memory global_verify` 经 `MemoryTool.executeUserCommand` 的本地人工入口执行，不注入伪造授权历史。`rememberVerifiedByUser` 全程持锁并返回真实评估状态。常驻去重只认 `MemoryIndex.ids` 从实际未截断文本提取的 ID，`recall(...,excludeIds)` 在索引构建阶段排除这些 ID，截断条目继续进入 Top-K；空召回缓存空结果，避免重复全局档案。索引写删后调用 `MemoryIndex.invalidate(Path)`。分词支持超长中文、中英混写和代理对；topic 参与索引且与 source/aliases 同过安全门。GUI 模态操作暂停焦点刷新，后台拒绝恢复可用状态；立即整理与异步整理共用 `DREAMING` 互斥，任务面板以条目元数据签名控制重读。
+
 ### W16 AutoDream 长期记忆与 `MemoryRecall` 精排
 
 **读近期会话、提炼候选记忆（`AutoDreamExtractor`，接在 `MemoryConsolidator` 的三重门之后）**

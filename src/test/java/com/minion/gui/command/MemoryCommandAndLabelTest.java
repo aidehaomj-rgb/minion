@@ -7,7 +7,6 @@ import com.minion.core.agent.SystemPromptBuilder;
 import com.minion.core.config.Config;
 import com.minion.core.context.ProjectMemoryStore;
 import com.minion.core.llm.FakeLlmClient;
-import com.minion.core.llm.Message;
 import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.confirm.ConfirmGate;
@@ -53,7 +52,7 @@ public class MemoryCommandAndLabelTest {
     @Test public void memoryCommandsCoverBothDomainsSearchPinVerifyForgetAndRebuild() throws Exception {
         ProjectMemoryStore store=new ProjectMemoryStore(project);
         ProjectMemoryStore.Entry entry=store.remember("project","周报格式先给结论","用户明确要求");
-        String shortId=entry.id.substring(0,8);
+        String shortId=entry.id.substring(0,9);
         assertTrue(dispatcher.dispatch(handle,"/memory pin "+shortId).contains("已置顶"));
         assertTrue(store.read(entry.id).pinned);
         assertTrue(dispatcher.dispatch(handle,"/memory unpin "+shortId).contains("已取消置顶"));
@@ -66,8 +65,9 @@ public class MemoryCommandAndLabelTest {
 
         ProjectMemoryStore global=ProjectMemoryStore.global(app);
         ProjectMemoryStore.Entry profile=global.remember("user","我偏好简洁回答","用户明确要求");
-        session.messages.add(Message.realUser("请确认核验这条全局记忆"));
-        assertTrue(dispatcher.dispatch(handle,"/memory global_verify "+profile.id.substring(0,8)).contains("已核验"));
+        assertTrue("测试不预插授权消息，必须走真实本地命令入口",session.messages.isEmpty());
+        assertTrue(dispatcher.dispatch(handle,"/memory global_verify "+profile.id.substring(0,9).toUpperCase(java.util.Locale.ROOT)).contains("已核验"));
+        assertTrue("本地命令回显不得伪造会话授权历史",session.messages.isEmpty());
         assertTrue(dispatcher.dispatch(handle,"/memory global").contains("简洁回答"));
         String forgotten=dispatcher.dispatch(handle,"/memory forget "+shortId);
         assertTrue(forgotten,forgotten.contains("memory/trash"));

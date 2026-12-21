@@ -135,11 +135,16 @@ public final class LocalMemoryIndex<T> {
             {"rule","规则"},{"convention","约定"},{"cache","缓存"},{"log","日志"}
     };
 
+    private static final Pattern[] WORD_SYNONYM_PATTERNS=new Pattern[WORD_SYNONYMS.length];
+    static{for(int i=0;i<WORD_SYNONYMS.length;i++)WORD_SYNONYM_PATTERNS[i]=Pattern.compile("\\b"+Pattern.quote(WORD_SYNONYMS[i][0])+"\\b");}
+    private static final Pattern WORD=Pattern.compile("[\\p{L}\\p{N}_]+");
+    private static final Pattern LATIN_WORD=Pattern.compile("[a-z][a-z0-9_]*");
+
     /** 小而保守的内置同义词；业务别名由条目 aliases 显式提供。 */
     public static String normalize(String text) {
         String s = Normalizer.normalize(text == null ? "" : text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
         for(String[] pair:SYNONYMS)s=s.replace(pair[1],pair[0]);
-        for(String[] pair:WORD_SYNONYMS)s=s.replaceAll("\\b"+Pattern.quote(pair[0])+"\\b",pair[1]);
+        for(int i=0;i<WORD_SYNONYMS.length;i++)s=WORD_SYNONYM_PATTERNS[i].matcher(s).replaceAll(WORD_SYNONYMS[i][1]);
         return s.replace('\\', '/');
     }
 
@@ -147,25 +152,40 @@ public final class LocalMemoryIndex<T> {
             "请帮","帮我","我记","你记","记住","记得","请问","一下","这个","那个","这些","那些","我们","你们","它们","咱们",
             "如何","怎么","什么","为何","为什","是否","可以","需要","应该","现在","目前","之前","以后","告诉","说明","相关","有关",
             "内容","情况","东西","问题","工作","进行","处理","使用","根据","通过","对于","以及","或者","如果","因为","所以","已经",
-            "还是","就是","不要","没有","给我","查看","查找","检索","回忆","想要","知道","哪些","哪里","何时","我想","我想知道",
+            "还是","就是","不要","没有","给我","查看","查找","检索","回忆","想要","知道","哪些","哪里","何时","我想","想知",
             "the","and","for","with","what","when","where","how","why","please","could","would","about","from","that","this"
     )));
 
     static Set<String> meaningfulQueryUnits(String query){
         Set<String> out=new HashSet<String>();
         String normalized=normalize(query);
-        Matcher words=Pattern.compile("[\\p{L}\\p{N}_]+").matcher(normalized);
+        Matcher words=WORD.matcher(normalized);
         while(words.find()){
-            String word=words.group();
-            if(word.length()>32)continue;
-            boolean han=false;for(int i=0;i<word.length();i++)if(Character.UnicodeScript.of(word.charAt(i))==Character.UnicodeScript.HAN){han=true;break;}
-            if(!han){if(word.length()>=2&&!QUERY_STOP_WORDS.contains(word))out.add(word);continue;}
-            for(int i=0;i+1<word.length();i++){
-                String unit=word.substring(i,i+2);
-                if(!QUERY_STOP_WORDS.contains(unit))out.add(unit);
+            String word=words.group();int[] offsets=codePointOffsets(word);
+            boolean han=false;
+            for(int i=0;i+1<offsets.length;i++){
+                int cp=word.codePointAt(offsets[i]);
+                if(Character.UnicodeScript.of(cp)==Character.UnicodeScript.HAN){han=true;break;}
             }
+            if(han){
+                for(int i=0;i+2<offsets.length;i++){
+                    String unit=word.substring(offsets[i],offsets[i+2]);
+                    if(!QUERY_STOP_WORDS.contains(unit))out.add(unit);
+                }
+            }else if(word.length()>=2&&word.length()<=32&&!QUERY_STOP_WORDS.contains(word))out.add(word);
+        }
+        Matcher latin=LATIN_WORD.matcher(normalized);
+        while(latin.find()){
+            String word=latin.group();
+            if(word.length()>=2&&word.length()<=32&&!QUERY_STOP_WORDS.contains(word))out.add(word);
         }
         return out;
+    }
+
+    private static int[] codePointOffsets(String text){
+        int[] offsets=new int[text.codePointCount(0,text.length())+1];
+        int at=0;for(int i=0;i<offsets.length-1;i++){offsets[i]=at;int cp=text.codePointAt(at);at+=Character.charCount(cp);}
+        offsets[offsets.length-1]=text.length();return offsets;
     }
 
     private static final Pattern NUMBERS = Pattern.compile("[0-9]+");
@@ -195,19 +215,25 @@ public final class LocalMemoryIndex<T> {
 
     private static Map<String, Integer> frequencies(String text) {
         Map<String, Integer> out = new HashMap<String, Integer>();
-        Matcher words = Pattern.compile("[\\p{L}\\p{N}_]+").matcher(normalize(text));
+        String normalized=normalize(text);
+        Matcher words = WORD.matcher(normalized);
         while (words.find()) {
-            String word = words.group();
+            String word = words.group();int[] offsets=codePointOffsets(word);
             if (word.length() <= 32) add(out, word);
-            for (int i = 0; i < word.length(); i++)
-                if (Character.UnicodeScript.of(word.charAt(i)) == Character.UnicodeScript.HAN)
-                    add(out, "字:" + word.charAt(i));
-            // 中文连续句不依赖空格；二字片段可跨中文/数字边界，不拆西文标识符。
-            for (int i = 0; i + 1 < word.length(); i++)
-                if (Character.UnicodeScript.of(word.charAt(i)) == Character.UnicodeScript.HAN
-                        || Character.UnicodeScript.of(word.charAt(i + 1)) == Character.UnicodeScript.HAN)
-                    add(out, word.substring(i, i + 2));
+            for(int i=0;i+1<offsets.length;i++){
+                int cp=word.codePointAt(offsets[i]);
+                if(Character.UnicodeScript.of(cp)==Character.UnicodeScript.HAN)
+                    add(out,"字:"+new String(Character.toChars(cp)));
+                if(i+2<offsets.length){
+                    int next=word.codePointAt(offsets[i+1]);
+                    if(Character.UnicodeScript.of(cp)==Character.UnicodeScript.HAN
+                            ||Character.UnicodeScript.of(next)==Character.UnicodeScript.HAN)
+                        add(out,word.substring(offsets[i],offsets[i+2]));
+                }
+            }
         }
+        Matcher latin=LATIN_WORD.matcher(normalized);
+        while(latin.find())if(latin.group().length()<=32)add(out,latin.group());
         return out;
     }
 

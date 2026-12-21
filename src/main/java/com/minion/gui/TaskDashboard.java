@@ -50,6 +50,7 @@ public final class TaskDashboard {
     private final HBox shareLegend=new HBox(12);
     private String taskSignature="",agentSignature="",contextSignature="";
     private volatile int projectMemoryPending,globalMemoryPending;
+    private volatile String projectMemorySignature,globalMemorySignature;
     private final java.util.concurrent.atomic.AtomicBoolean memoryCountsLoading=new java.util.concurrent.atomic.AtomicBoolean();
 
     public TaskDashboard(Stage owner,SessionManager manager,SessionHandle handle) {
@@ -249,16 +250,22 @@ public final class TaskDashboard {
     }
 
     private void refreshMemoryCounts(){
-        if(!memoryCountsLoading.compareAndSet(false,true))return;
-        manager.background(()->{
-            try{
-                final int project=ProjectMemoryPane.pendingCount(new com.minion.core.context.ProjectMemoryStore(
-                        java.nio.file.Paths.get(handle.loop.workspace().workDir())).list());
-                final int global=ProjectMemoryPane.pendingCount(com.minion.core.context.ProjectMemoryStore.global(
-                        manager.globalMemoryRoot()).list());
-                Platform.runLater(()->{projectMemoryPending=project;globalMemoryPending=global;memoryCountsLoading.set(false);});
-            }catch(Exception unavailable){Platform.runLater(()->memoryCountsLoading.set(false));}
-        });
+        try{
+            final com.minion.core.context.ProjectMemoryStore projectStore=new com.minion.core.context.ProjectMemoryStore(
+                    java.nio.file.Paths.get(handle.loop.workspace().workDir()));
+            final com.minion.core.context.ProjectMemoryStore globalStore=com.minion.core.context.ProjectMemoryStore.global(manager.globalMemoryRoot());
+            final String projectSignature=projectStore.storageSignature(),globalSignature=globalStore.storageSignature();
+            if(projectSignature.equals(projectMemorySignature)&&globalSignature.equals(globalMemorySignature))return;
+            if(!memoryCountsLoading.compareAndSet(false,true))return;
+            projectMemorySignature=projectSignature;globalMemorySignature=globalSignature;
+            if(!manager.background(()->{
+                try{
+                    final int project=ProjectMemoryPane.pendingCount(projectStore.list());
+                    final int global=ProjectMemoryPane.pendingCount(globalStore.list());
+                    Platform.runLater(()->{projectMemoryPending=project;globalMemoryPending=global;memoryCountsLoading.set(false);});
+                }catch(Exception unavailable){Platform.runLater(()->memoryCountsLoading.set(false));}
+            }))memoryCountsLoading.set(false);
+        }catch(Exception unavailable){memoryCountsLoading.set(false);}
     }
 
     /** §10.6/§10.7 任务/后台面板：共用可视化模型只读快照（变更走 TaskV2/TodoWrite/TaskStop 工具） */
