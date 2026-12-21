@@ -257,14 +257,14 @@ public final class TaskDashboard {
             final String projectSignature=projectStore.storageSignature(),globalSignature=globalStore.storageSignature();
             if(projectSignature.equals(projectMemorySignature)&&globalSignature.equals(globalMemorySignature))return;
             if(!memoryCountsLoading.compareAndSet(false,true))return;
-            projectMemorySignature=projectSignature;globalMemorySignature=globalSignature;
-            if(!manager.background(()->{
+            if(manager.background(()->{
                 try{
                     final int project=ProjectMemoryPane.pendingCount(projectStore.list());
                     final int global=ProjectMemoryPane.pendingCount(globalStore.list());
                     Platform.runLater(()->{projectMemoryPending=project;globalMemoryPending=global;memoryCountsLoading.set(false);});
                 }catch(Exception unavailable){Platform.runLater(()->memoryCountsLoading.set(false));}
-            }))memoryCountsLoading.set(false);
+            })){projectMemorySignature=projectSignature;globalMemorySignature=globalSignature;}
+            else memoryCountsLoading.set(false);
         }catch(Exception unavailable){memoryCountsLoading.set(false);}
     }
 

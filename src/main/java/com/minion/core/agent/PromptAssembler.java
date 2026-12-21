@@ -222,7 +222,7 @@ final class PromptAssembler {
     }
 
     private Message emptyRecall(String recallKey){
-        agentLoop.fixedRecall=Message.historyRecall("");
+        agentLoop.fixedRecall=Message.historyRecall(null);
         agentLoop.fixedRecallTaskId=recallKey;
         agentLoop.fixedRecallText=agentLoop.recallUserText;
         agentLoop.fixedMemoryText="";

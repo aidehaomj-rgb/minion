@@ -254,12 +254,13 @@ public final class MemoryTool implements Tool {
         if("verify".equals(a)||"unverify".equals(a)){
             // WP5：这次 unverify 撤销的是一条自动核验的记忆时说明一声（记录留在条目上，盖着撤销时间）。
             // 要在改之前看：已经撤销过的再取消一次，不多说这一句
+            String id=memoryId(args,typed);
             boolean revokingAuto=false;
             if("unverify".equals(a)){
-                ProjectMemoryStore.Entry before=typed.read(memoryId(args,typed));
+                ProjectMemoryStore.Entry before=typed.read(id);
                 revokingAuto=before.autoVerification!=null&&before.autoVerification.revokedAt==0;
             }
-            ProjectMemoryStore.Entry entry=typed.setVerified(memoryId(args,typed),"verify".equals(a));
+            ProjectMemoryStore.Entry entry=typed.setVerified(id,"verify".equals(a));
             return ToolResult.success(("verify".equals(a)?"已核验项目记忆 ":"项目记忆 ")+entry.id+" 状态: "+state(entry)
                     +(revokingAuto&&entry.autoVerification!=null?"；自动核验 "+entry.autoVerification.id+" 已撤销":""));
         }
@@ -460,7 +461,7 @@ public final class MemoryTool implements Tool {
     }
     private static boolean rememberIntent(String current){
         if(current.matches("(?s).*(?:不要|禁止|别|不准|无需|不用).{0,12}(?:共享|记住|记一下|保存|记录|存为|建立).*"))return false;
-        return current.matches("(?s).*(?:记住|记一下|共享|保存.{0,8}记忆|记录.{0,8}记忆|存为.{0,8}记忆|以后都|今后都|每次都).*");
+        return current.matches("(?s).*(?:记住|记一下|保存.{0,8}记忆|记录.{0,8}记忆|存为.{0,8}记忆|以后都|今后都|每次都).*");
     }
     private static boolean mentionsProjectFile(String current){
         return current.matches("(?s).*(?:[a-zA-Z]:[/\\\\]|\\.{0,2}[/\\\\][^\\s]+|[\\p{L}\\p{N}_./\\\\-]+\\.(?:java|py|json|ya?ml|md|csv|xlsx|txt|xml|properties|sql|js|ts|html)).*");
@@ -513,12 +514,13 @@ public final class MemoryTool implements Tool {
         if(name==null)return false;String lower=name.toLowerCase(Locale.ROOT);
         return "webfetch".equals(lower)||"sitesearch".equals(lower)||"task".equals(lower)||"agentcontrol".equals(lower)
                 ||"database".equals(lower)||"sqlite".equals(lower)||"sshexec".equals(lower)
+                ||"clipboard".equals(lower)||"screen".equals(lower)||"window".equals(lower)
                 ||lower.startsWith("browser")||lower.startsWith("mcp__")||lower.startsWith("ssh")
                 ||lower.startsWith("sftp")||lower.startsWith("db")||lower.startsWith("computer");
     }
     private static String memoryId(JsonObject args,ProjectMemoryStore store)throws java.io.IOException{
         String id=text(args,"id").trim();
-        if(!id.matches("[0-9a-fA-F-]{9,36}"))throw new java.io.IOException("请提供 9–36 位记忆短 ID（可含连字符）");
+        if(!id.matches("[0-9a-fA-F-]{6,36}")||id.replace("-","").length()<6)throw new java.io.IOException("请提供 6–36 位记忆短 ID（可含连字符）");
         String prefix=id.toLowerCase(Locale.ROOT);
         ProjectMemoryStore.Entry found=null;
         for(ProjectMemoryStore.Entry entry:store.list())if(entry.id.toLowerCase(Locale.ROOT).startsWith(prefix)){

@@ -311,7 +311,8 @@ public class AgentMemoryRecallTest {
             assertNull(loop.recallForRequest());
             Message cached=loop.recallForRequest();
             assertNotNull("空召回也必须保留 fixedRecall",cached);
-            assertFalse("不得回退 globalProfileHint 重复注入",cached.content.contains(entry.id));
+            assertTrue("空召回不得留下多余空换行",cached.content==null||cached.content.isEmpty());
+            assertFalse("不得回退 globalProfileHint 重复注入",cached.content!=null&&cached.content.contains(entry.id));
         }finally{loop.shutdown();}
     }
 

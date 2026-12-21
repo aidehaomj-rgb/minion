@@ -136,13 +136,22 @@ public class MemoryToolThreeFailureRegressionTest {
         Path project=tmp.newFolder("external-project").toPath();Session session=Session.create(project.toString(),"fake");
         MemoryTool tool=new MemoryTool(new Workspace(project.toString()),null,null,"external",session);
         int expected=0;
-        for(String name:new String[]{"mcp__oa__read","task","DbMysql","ComputerControl","SshExec"}){
+        for(String name:new String[]{"mcp__oa__read","task","DbMysql","ComputerControl","SshExec","Clipboard","Screen","Window"}){
             session.messages.add(Message.realUser("请记住外部资料"+expected));session.messages.add(Message.toolResult("id"+expected,name,"外部资料"));
             JsonObject args=remember("project","外部资料"+expected);
             assertTrue(name,tool.isHighRisk(args));assertTrue(tool.execute(args).ok);expected++;
         }
         assertEquals(expected,new ProjectMemoryStore(project).list().size());
         for(ProjectMemoryStore.Entry entry:new ProjectMemoryStore(project).list())assertFalse(entry.verified);
+    }
+
+    @Test public void bareShareIsNotProjectRememberAuthorization() throws Exception {
+        Path project=tmp.newFolder("share-intent").toPath();Session session=Session.create(project.toString(),"fake");
+        session.messages.add(Message.realUser("请共享这条项目记忆"));
+        MemoryTool tool=new MemoryTool(new Workspace(project.toString()),null,null,"share-intent",session);
+        JsonObject args=remember("project","项目约定待确认");
+        assertTrue(tool.isHighRisk(args));assertTrue(tool.execute(args).ok);
+        assertFalse(new ProjectMemoryStore(project).list().get(0).verified);
     }
 
     private static JsonObject remember(String type,String content){

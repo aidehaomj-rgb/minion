@@ -256,7 +256,7 @@ public class MemoryRecallRerankerTest {
         review.script = prompt -> "[1,2,3]";
         out = rerank(store, scope, "部署周报数据库评审的约定", shown);
         assertEquals("别处已经展示过的条目不进候选池，剩下的那一条本来就是词法结果", "single_candidate", out.reason);
-        assertEquals("词法结果照给（展示过的由调用方跳过）", ids(first(lexical, 3)), ids(out.hits));
+        assertEquals("词法兜底同样排除展示过的条目，不重复注入",Collections.singletonList(lexical.get(0).id),ids(out.hits));
         assertTrue(review.prompts.isEmpty());
 
         review.script = prompt -> "[3,2,1]";

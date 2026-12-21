@@ -52,10 +52,14 @@ public class MemoryCommandAndLabelTest {
     @Test public void memoryCommandsCoverBothDomainsSearchPinVerifyForgetAndRebuild() throws Exception {
         ProjectMemoryStore store=new ProjectMemoryStore(project);
         ProjectMemoryStore.Entry entry=store.remember("project","周报格式先给结论","用户明确要求");
-        String shortId=entry.id.substring(0,9);
+        String shortId=entry.id.substring(0,8);
         assertTrue(dispatcher.dispatch(handle,"/memory pin "+shortId).contains("已置顶"));
         assertTrue(store.read(entry.id).pinned);
         assertTrue(dispatcher.dispatch(handle,"/memory unpin "+shortId).contains("已取消置顶"));
+        String six=entry.id.substring(0,6);
+        assertTrue(dispatcher.dispatch(handle,"/memory pin "+six).contains("已置顶"));
+        assertTrue(dispatcher.dispatch(handle,"/memory unpin "+six).contains("已取消置顶"));
+        assertTrue(dispatcher.dispatch(handle,"/memory verify --------").contains("6–36"));
         assertTrue(dispatcher.dispatch(handle,"/memory verify "+shortId).contains("已核验"));
         String found=dispatcher.dispatch(handle,"/memory search 周报 格式");
         assertTrue(found,found.contains("周报格式先给结论"));
@@ -80,5 +84,6 @@ public class MemoryCommandAndLabelTest {
         assertEquals("检索记忆 周报",ToolLabels.detail("Memory","{\"action\":\"search\",\"query\":\"周报\"}"));
         assertEquals("置顶记忆 abcd1234",ToolLabels.detail("Memory","{\"action\":\"pin\",\"id\":\"abcd1234\"}"));
         assertEquals("取消置顶记忆 abcd1234",ToolLabels.detail("Memory","{\"action\":\"unpin\",\"id\":\"abcd1234\"}"));
+        assertEquals("更新记忆交接",ToolLabels.detail("Memory","{\"action\":\"HANDOFF\"}"));
     }
 }

@@ -117,7 +117,7 @@ public final class ToolLabels {
             case "artifactverification":
                 return join(text(args, "action"), file(firstText(args, "path", "outputPath")));
             case "memory":
-                String action=text(args,"action");
+                String action=text(args,"action").toLowerCase(Locale.ROOT);
                 String label;
                 if("remember".equals(action))label="保存项目记忆";
                 else if("global_remember".equals(action)||"share".equals(action))label="保存全局记忆";
@@ -128,6 +128,10 @@ public final class ToolLabels {
                 else if("search".equals(action)||"global_search".equals(action)||"search_history".equals(action))label="检索记忆";
                 else if("forget".equals(action)||"global_forget".equals(action))label="删除记忆";
                 else if("edit".equals(action)||"global_edit".equals(action))label="编辑记忆";
+                else if("update".equals(action)||"handoff".equals(action))label="更新记忆交接";
+                else if("configure".equals(action)||"global_configure".equals(action))label="配置记忆";
+                else if("disable".equals(action)||"global_disable".equals(action))label="关闭记忆";
+                else if("enable".equals(action)||"global_enable".equals(action))label="启用记忆";
                 else if("rebuild_index".equals(action))label="重建记忆索引";
                 else label="读取记忆";
                 return join(label,clip(firstText(args,"id","query"),TARGET_MAX));

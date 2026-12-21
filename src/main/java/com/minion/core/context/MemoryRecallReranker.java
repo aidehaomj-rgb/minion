@@ -119,7 +119,7 @@ public final class MemoryRecallReranker {
                           ProjectMemoryStore.Scope scope, String query, Set<String> shown) throws IOException {
         long started = System.nanoTime();
         ProjectMemoryStore.Scope effective = scope == null ? new ProjectMemoryStore.Scope() : scope;
-        List<ProjectMemoryStore.Entry> lexical = store.recall(queries, LEXICAL_TOP, effective);
+        List<ProjectMemoryStore.Entry> lexical = store.recall(queries, LEXICAL_TOP, effective, shown);
         Map<String, ProjectMemoryStore.Entry> pool = new LinkedHashMap<String, ProjectMemoryStore.Entry>();
         Set<String> texts = new HashSet<String>();
         Set<String> exclude = shown == null ? new HashSet<String>() : new HashSet<String>(shown);

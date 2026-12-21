@@ -8,7 +8,8 @@ public class MemorySafetyGuardTest {
     @Test public void rejectsHighConfidenceCredentialsWithoutEchoingThem() {
         String[] secrets={
                 "sk-abcd1234efgh", "Bearer abcdef123456", "eyJabcdefgh.abcd1234.efgh5678",
-                "-----BEGIN RSA PRIVATE KEY-----", "jdbc:mysql://host/db?password=real-pass",
+                "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN ENCRYPTED PRIVATE KEY-----", "jdbc:mysql://host/db?password=real-pass",
+                "https://:real-pass@example.com/path",
                 "password=real-pass", "密码是 real-pass", "token: real-token", "pin=4821", "私钥=real-pass", "令牌=real-token",
                 "https://user:real-pass@example.com/path", "ghp_abcdefghij1234567890", "AKIAABCDEFGHIJKLMNOP"};
         for(String secret:secrets){
