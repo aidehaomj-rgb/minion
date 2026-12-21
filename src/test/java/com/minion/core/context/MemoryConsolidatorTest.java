@@ -20,8 +20,7 @@ public class MemoryConsolidatorTest {
 
     private Path root() throws Exception { return tmp.newFolder().toPath(); }
 
-    /** 整理与条目写操作互斥：写操作持锁期间整理要等它结束再取快照。不互斥的话，整理按过期快照写出的索引会被
-     *  写操作末尾的“删掉 MEMORY.md”删掉（或反过来把刚删的条目又写回索引），下次整理默认要等 24 小时 */
+    /** 整理与条目写操作互斥：写操作持锁期间整理要等它结束再取快照，过期快照不得覆盖最新常驻索引。 */
     @Test public void consolidateWaitsForAnInFlightMutation() throws Exception {
         Path project = root();
         ProjectMemoryStore store = new ProjectMemoryStore(project);
@@ -43,9 +42,7 @@ public class MemoryConsolidatorTest {
         new MemoryConsolidator(project, null, 24).consolidate();
         writer.join(10000);
         Path index = project.resolve(".minion").resolve("memory").resolve("MEMORY.md");
-        assertTrue("整理结束后索引应在（写操作已先完成并删除旧索引，整理重写了新的）", Files.isRegularFile(index));
-        String text = new String(Files.readAllBytes(index), StandardCharsets.UTF_8);
-        assertFalse(text, text.contains("报告使用 A4"));   // 快照取自写操作之后
+        assertFalse("唯一条目禁用后应删除常驻索引，不得残留旧内容",Files.exists(index));
     }
 
     /** 时间门：上次整理 <24h 拦截 */
@@ -66,8 +63,8 @@ public class MemoryConsolidatorTest {
         assertTrue(blocked.contains("时间门"));
     }
 
-    /** 会话门：新会话 <5 拦截；排除当前会话 */
-    @Test public void sessionGateRequiresFiveFreshSessions() throws Exception {
+    /** 会话门：新会话 <3 拦截；排除当前会话 */
+    @Test public void sessionGateRequiresThreeFreshSessions() throws Exception {
         Path project = root();
         Path sessions = project.resolve("sessions");
         Files.createDirectories(sessions);
@@ -90,13 +87,13 @@ public class MemoryConsolidatorTest {
         Path project = root();
         Path sessions = project.resolve("sessions");
         Files.createDirectories(sessions);
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 2; i++)
             Files.write(sessions.resolve("s" + i + ".json"), "{}".getBytes(StandardCharsets.UTF_8));
         for (int i = 0; i < 6; i++)
             Files.write(sessions.resolve("s" + i + ".queue.json"), "[]".getBytes(StandardCharsets.UTF_8));
         String blocked = new MemoryConsolidator(project, "current", 24).sessionGate(sessions, System.currentTimeMillis());
-        assertNotNull("只有 4 个会话：不够 5 个", blocked);
-        assertTrue(blocked, blocked.contains("新会话 4 < 5"));
+        assertNotNull("只有 2 个会话：不够 3 个", blocked);
+        assertTrue(blocked, blocked.contains("新会话 2 < 3"));
     }
 
     /** 2026-12-10 复核：会话快照要攒够 20 次状态保存才重写一份，聊了几轮的会话快照还是旧的、事件日志是新的。
@@ -126,7 +123,7 @@ public class MemoryConsolidatorTest {
                     java.nio.file.attribute.FileTime.fromMillis(previous - 3600_000L));
         String blocked = new MemoryConsolidator(project, null, 24).sessionGate(sessions, System.currentTimeMillis());
         assertNotNull(blocked);
-        assertTrue(blocked, blocked.contains("新会话 0 < 5"));
+        assertTrue(blocked, blocked.contains("新会话 0 < 3"));
     }
 
     /** 进程锁：死 PID（不存在的进程）可抢占；锁内容为本机 PID */
@@ -178,7 +175,7 @@ public class MemoryConsolidatorTest {
         store.setDisabled(entry.id,true);
         assertFalse("禁用记忆后不得继续注入旧 MEMORY.md",Files.exists(index));
         new MemoryConsolidator(project,null,24).consolidate();
-        assertFalse(new String(Files.readAllBytes(index),StandardCharsets.UTF_8).contains("报告使用 A4"));
+        assertFalse("整理也不得复活已禁用条目的索引",Files.exists(index));
     }
 
     // ==================== W16：读近期会话提炼候选记忆 ====================

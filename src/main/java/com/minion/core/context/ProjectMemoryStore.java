@@ -124,7 +124,7 @@ public final class ProjectMemoryStore {
         String text = userText.trim();
         if (text.length() < 6 || text.length() > 400 || text.indexOf('\n') >= 0
                 || text.indexOf('\r') >= 0) return null;
-        if (!text.matches("(?s)^(?:请)?(?:记住|以后|今后|每次|始终|默认)[，,:：\\s]?.*")) return null;
+        if (!text.matches("(?s)^(?:请)?(?:你)?(?:帮我)?(?:记住|以后|今后|每次|始终|默认)[，,:：\\s]?.*")) return null;
         String lower = text.toLowerCase(Locale.ROOT);
         if (lower.matches("(?s).*(?:密码|口令|密钥|私钥|api[_ -]?key|secret|sk-[a-z0-9]{8,}).*")) return null;
         return remember("user", text, "用户会话 " + (sessionId == null ? "未知" : sessionId) + " 原文；自动候选，待核验");
@@ -329,7 +329,7 @@ public final class ProjectMemoryStore {
                 if (Files.isRegularFile(file))
                     Files.move(file, trash.resolve(id + "-" + System.currentTimeMillis() + suffix));
             }
-            invalidateDerivedIndex();
+            syncDerivedIndex();
             return entry;
         }
     }
@@ -499,7 +499,7 @@ public final class ProjectMemoryStore {
             }
         }
         List<Entry> out = new ArrayList<Entry>(found.values());
-        out.sort(Comparator.comparingLong((Entry e) -> e.createdAt).reversed());
+        out.sort(antiForgettingOrder());
         return out;
     }
 
@@ -546,7 +546,7 @@ public final class ProjectMemoryStore {
                 for (LocalMemoryIndex.Match<Entry> match : matches) {
                     Entry entry = match.value;
                     // Max, not sum: repeated/overlapping goal windows cannot drown out a correction.
-                    double score = segment.weight * match.score / top;
+                    double score = segment.weight * match.score / top * recallBoost(entry);
                     scores.put(entry.id, Math.max(scores.getOrDefault(entry.id, 0.0), score));
                     candidates.put(entry.id, entry);
                 }
@@ -565,13 +565,16 @@ public final class ProjectMemoryStore {
         }
     }
 
-    public void rebuildIndex() { synchronized (INDEXES) { INDEXES.remove(entries.toAbsolutePath().normalize().toString()); } }
+    public void rebuildIndex() throws IOException {
+        synchronized(INDEXES){INDEXES.remove(entries.toAbsolutePath().normalize().toString());}
+        synchronized(mutationLock()){syncDerivedIndex();}
+    }
 
     private LocalMemoryIndex<Entry> index() {
         synchronized (INDEXES) {
             String key = entries.toAbsolutePath().normalize().toString();
             LocalMemoryIndex<Entry> index = INDEXES.get(key);
-            if (index == null) { index = new LocalMemoryIndex<Entry>(); INDEXES.put(key, index); }
+            if (index == null) { index = new LocalMemoryIndex<Entry>(false); INDEXES.put(key, index); }
             return index;
         }
     }
@@ -592,6 +595,48 @@ public final class ProjectMemoryStore {
             stampRevoked(entry);
             entry.updatedAt = System.currentTimeMillis(); write(entry); return read(id);
         }
+    }
+
+    public Entry setPinned(String id,boolean pinned) throws IOException {
+        synchronized(mutationLock()){
+            Entry entry=rawRead(id);entry.pinned=pinned;entry.updatedAt=System.currentTimeMillis();write(entry);return read(id);
+        }
+    }
+
+    public Entry setImportance(String id,String importance) throws IOException {
+        String value=importance==null?"":importance.trim().toLowerCase(Locale.ROOT);
+        if(!("high".equals(value)||"normal".equals(value)||"low".equals(value)))
+            throw new IllegalArgumentException("importance 须为 high/normal/low");
+        synchronized(mutationLock()){
+            Entry entry=rawRead(id);entry.importance=value;entry.updatedAt=System.currentTimeMillis();write(entry);return read(id);
+        }
+    }
+
+    public Entry setTopic(String id,String topic) throws IOException {
+        String value=topic==null?null:topic.trim();
+        if(value!=null&&(value.isEmpty()||value.length()>120||value.indexOf('\n')>=0||value.indexOf('\r')>=0))
+            throw new IllegalArgumentException("topic 须为 1–120 字符的单行文本");
+        synchronized(mutationLock()){
+            Entry entry=rawRead(id);entry.topic=value;entry.updatedAt=System.currentTimeMillis();write(entry);return read(id);
+        }
+    }
+
+    static Comparator<Entry> antiForgettingOrder(){
+        return Comparator.comparing((Entry e)->!e.pinned)
+                .thenComparingInt(e->importanceRank(e))
+                .thenComparing(Comparator.comparingLong((Entry e)->e.updatedAt).reversed())
+                .thenComparing(e->e.id);
+    }
+
+    private static int importanceRank(Entry entry){
+        String value=entry.importance;
+        if(value==null||value.trim().isEmpty())value=("identity".equals(entry.type)||"feedback".equals(entry.type))?"high":"normal";
+        return "high".equals(value)?0:"low".equals(value)?2:1;
+    }
+
+    static double recallBoost(Entry entry){
+        int rank=importanceRank(entry);
+        return (entry.pinned?1.25:1.0)*(rank==0?1.15:rank==2?0.85:1.0);
     }
 
     private void applyDetails(Entry entry, Details details) throws IOException {
@@ -807,11 +852,31 @@ public final class ProjectMemoryStore {
                 + "\n-->\n\n## 内容\n\n" + entry.text + "\n";
         // 复用已有Windows共享句柄兼容写入；不能仅捕获AtomicMoveNotSupported而漏掉AccessDenied。
         com.minion.core.tools.AtomicFiles.writeText(file,markdown,StandardCharsets.UTF_8);
-        invalidateDerivedIndex();
+        syncDerivedIndex();
     }
 
-    private void invalidateDerivedIndex() throws IOException {
-        if(!global)Files.deleteIfExists(entries.getParent().resolve("MEMORY.md"));
+    private void syncDerivedIndex() throws IOException {
+        Path file=entries.getParent().resolve(global?"GLOBAL_MEMORY.md":"MEMORY.md");
+        List<String> lines=new ArrayList<String>();
+        for(Entry entry:evaluated(new Scope())){
+            if(!entry.verified||entry.disabled||entry.candidate||entry.text==null||entry.text.trim().isEmpty())continue;
+            String relative=".minion/memory/"+(global?"global-entries/":"entries/")+entry.id+".md";
+            lines.add(MemoryIndex.line(entry.type,relative,firstDescription(entry.text)));
+        }
+        if(lines.isEmpty()){Files.deleteIfExists(file);return;}
+        StringBuilder warning=new StringBuilder();
+        String rendered=global?MemoryIndex.renderGlobal(lines,warning):MemoryIndex.render(lines,warning);
+        Files.createDirectories(file.getParent());
+        com.minion.core.tools.AtomicFiles.writeText(file,rendered,StandardCharsets.UTF_8);
+        if(warning.length()>0)com.minion.core.diagnostics.DiagnosticLog.warn("memory-index",warning.toString().trim());
+    }
+
+    private static String firstDescription(String text){
+        for(String line:text.split("\\r?\\n",8)){
+            String clean=line.replaceFirst("^#+\\s*","").trim();
+            if(!clean.isEmpty()&&!clean.startsWith("<!--"))return clean;
+        }
+        return "";
     }
 
     private Entry parse(Path file) throws IOException {
@@ -861,6 +926,9 @@ public final class ProjectMemoryStore {
         public String id, type, text, source, project, textHash, verificationHash;
         public long createdAt, updatedAt;
         public boolean verified;
+        public boolean pinned;
+        public String importance;
+        public String topic;
         public transient int score;
         public List<String> supersedes, conflicts, aliases, sourcePaths;
         public Conditions conditions;

@@ -232,7 +232,7 @@ public final class MemoryTool implements Tool {
             ProjectMemoryStore.Entry entry=typed.setDisabled(text(args,"id"),"disable".equals(a));
             return ToolResult.success("记忆 "+entry.id+" 状态: "+entry.state+"；重新启用须核验");
         }
-        if("rebuild_index".equals(a)){typed.rebuildIndex();return ToolResult.success("已清除派生索引；下次检索按需构建，不重写历史");}
+        if("rebuild_index".equals(a)){typed.rebuildIndex();return ToolResult.success("已同步重建常驻记忆索引，不重写历史");}
         if("verify".equals(a)||"unverify".equals(a)){
             // WP5：这次 unverify 撤销的是一条自动核验的记忆时说明一声（记录留在条目上，盖着撤销时间）。
             // 要在改之前看：已经撤销过的再取消一次，不多说这一句

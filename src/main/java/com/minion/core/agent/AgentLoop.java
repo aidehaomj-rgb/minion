@@ -252,12 +252,14 @@ public class AgentLoop {
     java.nio.file.Path globalMemoryRoot;
     /** An ephemeral, source-labelled retrieval is rebuilt after a new turn or compaction. */
     boolean historyRetrievalPending;
+    boolean memoryRecallPending;
     boolean recallSameTaskOnly = true;
     boolean recallHistoryEnabled = true;
     String recallUserText;
     Message fixedRecall;
     String fixedRecallTaskId,fixedRecallText;
-    void clearFixedRecall(){fixedRecall=null;fixedRecallTaskId=null;fixedRecallText=null;}
+    String fixedMemoryText="";
+    void clearFixedRecall(){fixedRecall=null;fixedRecallTaskId=null;fixedRecallText=null;fixedMemoryText="";}
     /**
      * 本地历史被整体改写（回退选择器 / /rewind）：固定召回与“同请求 usage 校准”都作废，
      * 与恢复会话、采纳压缩同一个口径。以前回退不清——对话重新长到观测时的条数以后，
@@ -533,6 +535,8 @@ public class AgentLoop {
         @Override public void setLastIneffectiveAutoCompressTokens(int tokens) { lastIneffectiveAutoCompressTokens = tokens; }
         @Override public boolean historyRetrievalPending() { return historyRetrievalPending; }
         @Override public void setHistoryRetrievalPending(boolean pending) { historyRetrievalPending = pending; }
+        @Override public boolean memoryRecallPending() { return memoryRecallPending; }
+        @Override public void setMemoryRecallPending(boolean pending) { memoryRecallPending = pending; }
         @Override public String recallUserText() { return recallUserText; }
         @Override public boolean explicitHistoryRecall(String text) { return AgentLoop.this.explicitHistoryRecall(text); }
         @Override public void setCompactionHandoffPending(boolean pending) { compactionHandoffPending = pending; }
@@ -2073,6 +2077,7 @@ public class AgentLoop {
         try { if(!waitingFirstTask) drainSupplements(); }
         catch (IllegalStateException e) { recordAbortedTurn("journal_failed","用户补充尚未安全保存，已停止本轮请求: "+e.getMessage()); ui.onError("用户补充尚未安全保存，已停止本轮请求"); return null; }
         historyRetrievalPending = true;
+        memoryRecallPending = true;
         recallUserText = automatic ? session.taskState.latestRequirement() : input;
         lastTurnSucceeded = false;
         lastTurnToolRounds = 0;
@@ -2898,7 +2903,13 @@ public class AgentLoop {
                 // 前缀稳定模式（context.preservePrefixCache）下记忆索引不拼进 system（保持字节级稳定），改随尾部动态控制块
                 boolean preservePrefix=contextManager!=null&&contextManager.preservePrefixCache();
                 String memoryIndex=com.minion.core.context.MemoryIndex.loadBounded(java.nio.file.Paths.get(workspace.workDir()));
-                if(!memoryIndex.isEmpty()&&!preservePrefix)system+="\n\n[已验证项目记忆索引；使用前必须核对当前文件]\n"+memoryIndex;
+                if(globalMemoryRoot!=null)try{
+                    if(ProjectMemoryStore.global(globalMemoryRoot).globalUseEnabled()){
+                        String globalIndex=com.minion.core.context.MemoryIndex.loadGlobalBounded(globalMemoryRoot);
+                        if(!globalIndex.isEmpty())memoryIndex+=(memoryIndex.isEmpty()?"":"\n\n")+globalIndex;
+                    }
+                }catch(Exception unavailable){ }
+                if(!memoryIndex.isEmpty()&&!preservePrefix)system+="\n\n[已验证项目与全局记忆索引；使用前必须核对当前文件]\n"+memoryIndex;
                 List<Message> request = new ArrayList<Message>();
                 request.add(Message.system(system));
                 String stableInstructions=PromptAssembler.instructionText(instructionLoader,null,true);
@@ -2937,7 +2948,7 @@ public class AgentLoop {
                         dynamicControl.append("\n\n").append(workingFiles.content);
                 }
                 if(workspace.inWorktree())dynamicControl.append("\n\n").append(worktreeScopeNote());   // 切入 worktree 期间每次请求都交代清楚
-                if(preservePrefix&&!memoryIndex.isEmpty())dynamicControl.append("\n\n[已验证项目记忆索引；使用前必须核对当前文件]\n").append(memoryIndex);
+                if(preservePrefix&&!memoryIndex.isEmpty())dynamicControl.append("\n\n[已验证项目与全局记忆索引；使用前必须核对当前文件]\n").append(memoryIndex);
                 appendRequestControl(request,dynamicControl.toString());
                 final int requestEstimatedTokens = TokenCounter.estimateMessages(request);
                 final boolean requestWithoutThinking = nextRequestWithoutThinking;

@@ -18,7 +18,7 @@ import java.util.List;
  * <p>三重门按成本排序（任一不通过即跳过）：
  * <ol>
  * <li>时间门：距上次整理 ≥{@code memory.dream.minHours}（默认 24h；锁文件 mtime 即上次时间）
- * <li>会话门：mtime 晚于上次整理的会话转录 ≥5 个（排除当前会话；目录扫描 10min 节流）
+ * <li>会话门：mtime 晚于上次整理的会话转录 ≥3 个（排除当前会话；目录扫描 10min 节流）
  * <li>进程锁：.minion/.consolidate-lock 内容为持有者 PID——1h 内活 PID 持锁跳过，
  *     死 PID 可抢占；写后回读验 PID 防双抢；失败回滚 mtime
  * </ol>
@@ -28,7 +28,7 @@ import java.util.List;
  */
 public final class MemoryConsolidator {
 
-    public static final int MIN_SESSIONS = 5;
+    public static final int MIN_SESSIONS = 3;
     public static final long LOCK_ALIVE_MILLIS = 3600_000L;
 
     /** 正在整理的项目（每个项目同时只跑一个） */
@@ -82,7 +82,7 @@ public final class MemoryConsolidator {
         return null;
     }
 
-    /** 会话门：上次整理之后有新内容的会话 ≥5 个（排除当前会话；扫描 10min 节流）。
+    /** 会话门：上次整理之后有新内容的会话 ≥3 个（排除当前会话；扫描 10min 节流）。
      *  “有新内容”按会话最近一次活动的时间算（快照与事件日志里最新的那个，{@link com.minion.core.storage.SessionStore#lastActivityMillis}）：
      *  快照要攒够 20 次状态保存才重写一份，以前只看快照文件的修改时间，聊了几轮的会话被当成没动过，门比设计的紧
      *  （2026-12-10 复核） */
@@ -203,38 +203,7 @@ public final class MemoryConsolidator {
     /** Read-only over source memories; only the derived MEMORY.md projection is rewritten. */
     void consolidate() throws IOException {
         Files.createDirectories(memoryDir);
-        ProjectMemoryStore store = new ProjectMemoryStore(projectRoot);
-        // 取快照→写索引全程与条目写操作互斥。写操作末尾会删掉 MEMORY.md（下次整理再生成）；不互斥的话，
-        // 这里的过期快照会在那次删除之后把旧索引写回去，刚新增/删除的条目最长要等下一轮整理（默认 24 小时）
-        // 才反映到索引里。整理不调模型，持锁期间只扫一遍条目文件
-        synchronized (store.mutationLock()) {
-            List<String> indexLines = new ArrayList<String>();
-            for (ProjectMemoryStore.Entry entry : store.list()) {
-                if (!entry.verified || entry.disabled || entry.candidate || entry.text == null
-                        || entry.text.trim().isEmpty()) continue;
-                String relative = "";
-                try {
-                    Path source = Paths.get(entry.location);
-                    if (source.startsWith(projectRoot))
-                        relative = projectRoot.relativize(source).toString().replace('\\', '/');
-                } catch (Exception ignored) { }
-                if (relative.isEmpty()) relative = ".minion/memory/entries/" + entry.id + ".md";
-                String desc = firstDescription(entry.text);
-                indexLines.add(MemoryIndex.line(entry.type, relative, desc));
-            }
-            StringBuilder warning = new StringBuilder();
-            String index = MemoryIndex.render(indexLines, warning);
-            com.minion.core.tools.AtomicFiles.writeText(memoryDir.resolve("MEMORY.md"), index, StandardCharsets.UTF_8);
-            if (warning.length() > 0) DiagnosticLog.warn("memory-dream", warning.toString());
-        }
-    }
-
-    private static String firstDescription(String text) {
-        for (String line : text.split("\n", 8)) {
-            String clean=line.replaceFirst("^#+\\s*","").trim();
-            if(!clean.isEmpty()&&!clean.startsWith("<!--"))return clean;
-        }
-        return "";
+        new ProjectMemoryStore(projectRoot).rebuildIndex();
     }
 
     private static boolean pidAlive(String pid) {

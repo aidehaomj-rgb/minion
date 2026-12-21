@@ -67,7 +67,7 @@ public class CompactionServiceFenceTest {
         final SessionHooks sessionHooks;
         int statsPushed, persisted, configured, lastIneffective = -1;
         boolean fenceValid = true, interrupted, scheduledTurn, pendingSupplements, handoffPending;
-        boolean historyRetrievalPending = true, recallsHistory, compactRestore, memoryCompact;
+        boolean historyRetrievalPending = true, memoryRecallPending, recallsHistory, compactRestore, memoryCompact;
         String recallText = "";
         FakeHost(String dir) throws Exception {
             this.dir = dir;
@@ -89,6 +89,8 @@ public class CompactionServiceFenceTest {
         @Override public void setLastIneffectiveAutoCompressTokens(int tokens) { lastIneffective = tokens; }
         @Override public boolean historyRetrievalPending() { return historyRetrievalPending; }
         @Override public void setHistoryRetrievalPending(boolean pending) { historyRetrievalPending = pending; }
+        @Override public boolean memoryRecallPending() { return memoryRecallPending; }
+        @Override public void setMemoryRecallPending(boolean pending) { memoryRecallPending = pending; }
         @Override public String recallUserText() { return recallText; }
         @Override public boolean explicitHistoryRecall(String text) { return recallsHistory; }
         @Override public void setCompactionHandoffPending(boolean pending) { handoffPending = pending; }
@@ -175,6 +177,7 @@ public class CompactionServiceFenceTest {
         assertEquals(Arrays.asList("PostCompact"), h.hooks);
         assertEquals(Collections.singletonList(2), h.hookMessageCounts);     // PostCompact 载荷里的消息数是压缩后的
         assertFalse(h.historyRetrievalPending);                              // 没有明确追问历史 → 压缩后不再翻旧账
+        assertTrue(h.memoryRecallPending);                                   // 长期记忆与历史检索解耦，压缩后照常续接
     }
 
     @Test public void explicitHistoryQuestionKeepsRetrievalAcrossCompaction() throws Exception {

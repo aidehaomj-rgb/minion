@@ -126,7 +126,7 @@ public final class EpisodeStore {
         synchronized(INDEXES){
             String key=root.toString();
             LocalMemoryIndex<Episode> value=INDEXES.get(key);
-            if(value==null){value=new LocalMemoryIndex<Episode>();INDEXES.put(key,value);}
+            if(value==null){value=new LocalMemoryIndex<Episode>(false);INDEXES.put(key,value);}
             return value;
         }
     }

@@ -89,11 +89,11 @@ public class AutoDreamExtractorTest {
     @Test public void onlySessionsWithEnoughRealUserMessagesAreReadAndTheTriggeringOneIsSkipped() throws Exception {
         Path dir = tmp.newFolder("sessions").toPath();
         snapshot(dir, "enough", "周报规范", repeat("下周的周报怎么排", 5), "周报固定周五下午提交");
-        snapshot(dir, "short", "打个招呼", repeat("在吗", 2), null);
+        snapshot(dir, "short", "打个招呼", repeat("在吗", 1), null);
         Path synthetic = dir.resolve("synthetic.json");
         JsonObject root = new JsonObject(); root.addProperty("id", "synthetic"); root.addProperty("title", "系统续接");
         JsonArray messages = new JsonArray();
-        for (String text : repeat("真实的一句", 3)) {
+        for (String text : repeat("真实的一句", 1)) {
             JsonObject m = new JsonObject(); m.addProperty("role", "USER"); m.addProperty("origin", "real_user");
             m.addProperty("content", text); messages.add(m);
         }
@@ -236,8 +236,7 @@ public class AutoDreamExtractorTest {
 
         Files.createDirectories(project.resolve(".minion/memory"));
         new MemoryConsolidator(project, null, 24).consolidate();
-        String index = new String(Files.readAllBytes(project.resolve(".minion/memory/MEMORY.md")), StandardCharsets.UTF_8);
-        assertFalse("待核验的不进索引", index.contains("mvn -o"));
+        assertFalse("没有已核验条目时不生成常驻索引",Files.exists(project.resolve(".minion/memory/MEMORY.md")));
     }
 
     /** 去重：与已有条目同文的不重复写；与已有的待核验候选意思相近的并进去（补来源会话、置信度取高） */

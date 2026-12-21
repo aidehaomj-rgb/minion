@@ -11,6 +11,10 @@ public final class LocalMemoryIndex<T> {
     private final Map<String, Map<String, Integer>> postings = new HashMap<String, Map<String, Integer>>();
     private long totalLength;
     private long updates;
+    private final boolean strictNumericMatch;
+
+    public LocalMemoryIndex(){this(true);}
+    public LocalMemoryIndex(boolean strictNumericMatch){this.strictNumericMatch=strictNumericMatch;}
 
     public static final class Document<T> {
         public final String id, text;
@@ -79,6 +83,7 @@ public final class LocalMemoryIndex<T> {
         Map<String, Double> scores = new HashMap<String, Double>();
         Map<String, Integer> matched = new HashMap<String, Integer>();
         Map<String, Integer> terms = frequencies(query);
+        Set<String> meaningful=meaningfulQueryUnits(query);
         double avg = Math.max(1.0, (double) totalLength / documents.size());
         for (String term : terms.keySet()) {
             Map<String, Integer> row = postings.get(term);
@@ -90,7 +95,7 @@ public final class LocalMemoryIndex<T> {
                 double score = idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * doc.length / avg));
                 if (term.startsWith("字:")) score *= 0.12;
                 scores.put(hit.getKey(), scores.getOrDefault(hit.getKey(), 0.0) + score);
-                if (!term.startsWith("字:") || exact.length() == 1)
+                if (meaningful.contains(term) || exact.length() == 1&&term.startsWith("字:"))
                     matched.put(hit.getKey(), matched.getOrDefault(hit.getKey(), 0) + 1);
             }
         }
@@ -100,8 +105,8 @@ public final class LocalMemoryIndex<T> {
             String body = normalize(doc.text);
             boolean literal = body.contains(exact);
             int units = matched.getOrDefault(scored.getKey(), 0);
-            if (!literal && (units == 0 || (terms.size() > 4 && units < 2))) continue;
-            if (hasNumericQuery(exact) && !sharesNumericUnit(exact, body)) continue;
+            if (!literal && units == 0) continue;
+            if (strictNumericMatch&&hasNumericQuery(exact) && !sharesNumericUnit(exact, body)) continue;
             double numericBoost=numericBoost(exact,body);
             double finalScore=scored.getValue()+(literal?4.0:0.0)+numericBoost;
             if(finalScore<=0)continue;
@@ -111,12 +116,56 @@ public final class LocalMemoryIndex<T> {
         return out;
     }
 
+    private static final String[][] SYNONYMS={
+            {"单元测试","unit tests"},{"单元测试","unit test"},{"单元测试","单测"},{"数据库","资料库"},
+            {"周报","每周报告"},{"周报","每周汇报"},{"月报","每月报告"},{"月报","每月汇报"},{"年报","年度报告"},
+            {"内网","局域网"},{"外网","互联网"},{"登录","登陆"},{"账号","帐户"},{"部署","发布上线"},
+            {"构建","编译"},{"回滚","版本回退"},{"代码审查","代码评审"},{"异常","报错"},{"离线","断网"},
+            {"办公自动化","办公自动化系统"},{"工作表","数据表"},{"报表","统计报表"},{"附件","附带文件"},
+            {"截图","屏幕截图"},{"网页","网站页面"},{"会话","对话记录"},{"偏好","使用偏好"},{"反馈","纠正意见"},
+            {"约定","项目规范"},{"规则","约束规则"},{"任务","工作事项"}
+    };
+    private static final String[][] WORD_SYNONYMS={
+            {"database","数据库"},{"rollback","回滚"},{"code review","代码审查"},{"offline","离线"},
+            {"document","文档"},{"spreadsheet","表格"},{"worksheet","工作表"},{"report","报表"},
+            {"export","导出"},{"import","导入"},{"attachment","附件"},{"screenshot","截图"},
+            {"browser","浏览器"},{"webpage","网页"},{"session","会话"},{"history","历史"},
+            {"memory","记忆"},{"preference","偏好"},{"feedback","反馈"},{"project","项目"},
+            {"task","任务"},{"file","文件"},{"path","路径"},{"command","命令"},
+            {"rule","规则"},{"convention","约定"},{"cache","缓存"},{"log","日志"}
+    };
+
     /** 小而保守的内置同义词；业务别名由条目 aliases 显式提供。 */
     public static String normalize(String text) {
         String s = Normalizer.normalize(text == null ? "" : text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-        return s.replace("unit tests", "单元测试").replace("unit test", "单元测试")
-                .replace("单测", "单元测试").replace("资料库", "数据库")
-                .replace('\\', '/');
+        for(String[] pair:SYNONYMS)s=s.replace(pair[1],pair[0]);
+        for(String[] pair:WORD_SYNONYMS)s=s.replaceAll("\\b"+Pattern.quote(pair[0])+"\\b",pair[1]);
+        return s.replace('\\', '/');
+    }
+
+    private static final Set<String> QUERY_STOP_WORDS=Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "请帮","帮我","我记","你记","记住","记得","请问","一下","这个","那个","这些","那些","我们","你们","它们","咱们",
+            "如何","怎么","什么","为何","为什","是否","可以","需要","应该","现在","目前","之前","以后","告诉","说明","相关","有关",
+            "内容","情况","东西","问题","工作","进行","处理","使用","根据","通过","对于","以及","或者","如果","因为","所以","已经",
+            "还是","就是","不要","没有","给我","查看","查找","检索","回忆","想要","知道","哪些","哪里","何时","我想","我想知道",
+            "the","and","for","with","what","when","where","how","why","please","could","would","about","from","that","this"
+    )));
+
+    static Set<String> meaningfulQueryUnits(String query){
+        Set<String> out=new HashSet<String>();
+        String normalized=normalize(query);
+        Matcher words=Pattern.compile("[\\p{L}\\p{N}_]+").matcher(normalized);
+        while(words.find()){
+            String word=words.group();
+            if(word.length()>32)continue;
+            boolean han=false;for(int i=0;i<word.length();i++)if(Character.UnicodeScript.of(word.charAt(i))==Character.UnicodeScript.HAN){han=true;break;}
+            if(!han){if(word.length()>=2&&!QUERY_STOP_WORDS.contains(word))out.add(word);continue;}
+            for(int i=0;i+1<word.length();i++){
+                String unit=word.substring(i,i+2);
+                if(!QUERY_STOP_WORDS.contains(unit))out.add(unit);
+            }
+        }
+        return out;
     }
 
     private static final Pattern NUMBERS = Pattern.compile("[0-9]+");

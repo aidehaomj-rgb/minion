@@ -26,6 +26,8 @@ interface CompactionHost {
     void setLastIneffectiveAutoCompressTokens(int tokens);
     boolean historyRetrievalPending();
     void setHistoryRetrievalPending(boolean pending);
+    default boolean memoryRecallPending() { return false; }
+    default void setMemoryRecallPending(boolean pending) { }
     String recallUserText();
     boolean explicitHistoryRecall(String text);
     void setCompactionHandoffPending(boolean pending);

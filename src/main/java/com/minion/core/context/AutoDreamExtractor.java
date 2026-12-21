@@ -50,7 +50,7 @@ import java.util.UUID;
 public final class AutoDreamExtractor {
 
     /** 消息门槛：用户消息少于这么多条的会话不读（打个招呼就走的） */
-    public static final int MIN_USER_MESSAGES = 4;
+    public static final int MIN_USER_MESSAGES = 2;
     /** 一次整理最多读几个会话（按最近修改取） */
     public static final int MAX_SESSIONS = 6;
     /** 一次整理最多落库几条候选 */

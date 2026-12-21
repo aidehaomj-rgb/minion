@@ -48,7 +48,7 @@ public class ProjectMemoryStoreTest {
         assertTrue(first.search("内网数据源", 5).isEmpty());
     }
 
-    /** MEMORY.md 是从条目派生的索引：条目被改/新增/删除后必须删掉，免得下一轮还按旧索引召回（下次整理再生成） */
+    /** MEMORY.md 随条目同步重建；没有已核验条目时必须删除，避免下一轮按旧索引召回。 */
     @Test public void derivedIndexIsInvalidatedWheneverEntriesChange() throws Exception {
         Path root = temp.getRoot().toPath();
         ProjectMemoryStore store = new ProjectMemoryStore(root);

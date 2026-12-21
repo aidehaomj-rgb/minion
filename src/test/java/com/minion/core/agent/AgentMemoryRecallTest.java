@@ -102,7 +102,7 @@ public class AgentMemoryRecallTest {
         finally {on.shutdown();}
     }
 
-    /** W16：召回精排默认关（不多发侧路请求）；开了以后词法多召回几条交给模型，按它回的编号顺序注入 */
+    /** 通用已核验条目进入常驻索引；同一批条目不再发起精排或追加 Top-K 副本。 */
     @Test public void llmRecallReranksOnlyWhenTheSwitchIsOn() throws Exception {
         Path app = tmp.newFolder("rerank-app").toPath();
         Path project = tmp.newFolder("rerank-project").toPath();
@@ -125,7 +125,7 @@ public class AgentMemoryRecallTest {
         List<String> offOrder = recallOrder(lastRequest(off), ids);
         assertTrue(offOrder.toString(), offOrder.size() >= 2);
 
-        // 开：模型回 [2,1]——第 2 行排到第 1 行前面
+        // 开：通用条目全部已有常驻索引，因此没有索引外候选需要精排
         FakeLlmClient on = new FakeLlmClient(); on.addTurn("收到"); on.addTurn("收到");
         AgentLoop loopOn = loop(project, app, on);
         loopOn.setLlmRecallEnabled(true);
@@ -135,18 +135,13 @@ public class AgentMemoryRecallTest {
             on.compressResult = "[2,1]";
             loopOn.runUserTurn("部署和周报的约定是什么");
         } finally { loopOn.shutdown(); }
-        assertEquals(1, on.completeChatRequests.size());
-        java.util.regex.Matcher line = java.util.regex.Pattern
-                .compile("\\n(\\d+)\\. project \\| .*?([0-9a-f-]{36})\\.md \\| ").matcher(on.completeChatRequests.get(0));
-        java.util.Map<String, String> numbered = new java.util.HashMap<String, String>();
-        while (line.find()) numbered.put(line.group(1), line.group(2));
-        assertTrue(numbered.toString(), numbered.size() >= 2);
+        assertEquals("通用条目已在常驻索引中，不再发重复精排请求",0,on.completeChatRequests.size());
         List<String> onOrder = recallOrder(lastRequest(on), ids);
-        assertEquals("只留模型挑的两条，按它给的顺序", java.util.Arrays.asList(numbered.get("2"), numbered.get("1")), onOrder);
-        assertNotEquals("和词法顺序不一样才算排过", offOrder.subList(0, 2), onOrder);
+        assertEquals("同一批通用记忆只按常驻索引顺序出现",offOrder,onOrder);
+        for(String id:ids)assertEquals("常驻索引与 Top-K 不重复",1,lastRequest(on).split(java.util.regex.Pattern.quote(id),-1).length-1);
     }
 
-    /** WP6：记忆是英文、问题是中文——词法一条都找不到；候选池里补齐的候选交给模型，挑对了照样注入（旧实现在这里什么都不会注入） */
+    /** 英文通用记忆同样常驻；有索引时不因中文查询再发精排或注入重复副本。 */
     @Test public void crossLanguageMemoryIsInjectedThroughTheRerankWithoutLexicalOverlap() throws Exception {
         Path app = tmp.newFolder("xlang-app").toPath();
         Path project = tmp.newFolder("xlang-project").toPath();
@@ -177,8 +172,9 @@ public class AgentMemoryRecallTest {
             assertEquals("新对话的开头已经把这几条列为已核验索引：没有别的可排，不请求", 0, reranks[0]);
             loop.runUserTurn(question);
         } finally { loop.shutdown(); }
-        assertEquals("词法零命中也形成候选、问了一次模型", 1, reranks[0]);
-        assertTrue(lastRequest(on), lastRequest(on).contains("[项目记忆 " + english.id));
+        assertEquals("通用英文条目已在索引中，不再重复精排",0,reranks[0]);
+        assertTrue(lastRequest(on),lastRequest(on).contains(english.id));
+        assertFalse("同一 ID 不再追加 Top-K 副本",lastRequest(on).contains("[项目记忆 "+english.id));
     }
 
     /** WP6：精排请求超时时保留词法结果，顺序和开关关着时一样，回合照常完成 */
@@ -211,7 +207,7 @@ public class AgentMemoryRecallTest {
         AgentLoop loopOn = loop(project, app, slow);
         loopOn.setLlmRecallEnabled(true);
         try { loopOn.runUserTurn("你好"); loopOn.runUserTurn(question); } finally { loopOn.shutdown(); }
-        assertEquals(1, reranks[0]);
+        assertEquals("通用条目已有常驻索引，不再发精排请求",0,reranks[0]);
         assertEquals("超时之后给的就是默认路径的词法结果", offOrder, recallOrder(lastRequest(slow), ids));
         assertEquals("两个回合的主请求都照常发出", off.requests.size(), slow.requests.size());
     }
@@ -240,8 +236,8 @@ public class AgentMemoryRecallTest {
         loop.setLlmRecallEnabled(true);
         loop.configureLlmRecall(2500L, 128);
         try { loop.runUserTurn("你好"); loop.runUserTurn("部署和周报的约定是什么"); } finally { loop.shutdown(); }
-        assertEquals(java.util.Collections.singletonList(2500L), deadlines);
-        assertEquals(java.util.Collections.singletonList(128), caps);
+        assertTrue("没有索引外候选时不消耗精排预算",deadlines.isEmpty());
+        assertTrue(caps.isEmpty());
     }
 
     /** 新对话、新任务不自动带进别的对话的任务摘要、触碰文件和交付物（跨会话情景记忆）：只有用户这句话明确提到之前的工作时
@@ -275,11 +271,11 @@ public class AgentMemoryRecallTest {
         } finally {referringLoop.shutdown();}
     }
 
-    /** 请求里「[项目记忆 id …」出现的先后 */
+    /** 请求里常驻索引或 Top-K 中各条目 ID 的出现先后。 */
     private static List<String> recallOrder(String request, List<String> ids) {
         List<String[]> found = new ArrayList<String[]>();
         for (String id : ids) {
-            int at = request.indexOf("[项目记忆 " + id);
+            int at = request.indexOf(id);
             if (at >= 0) found.add(new String[]{String.valueOf(at), id});
         }
         java.util.Collections.sort(found, (a, b) -> a[0].compareTo(b[0]));

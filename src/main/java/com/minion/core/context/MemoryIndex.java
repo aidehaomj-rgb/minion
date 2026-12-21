@@ -13,6 +13,8 @@ public final class MemoryIndex {
 
     public static final int MAX_LINES = 200;
     public static final int MAX_BYTES = 25000;
+    public static final int GLOBAL_MAX_LINES = 60;
+    public static final int GLOBAL_MAX_BYTES = 8000;
     private static final java.util.Map<String,Cached> CACHE=
             new java.util.concurrent.ConcurrentHashMap<String,Cached>();
     private static final class Cached{
@@ -30,7 +32,15 @@ public final class MemoryIndex {
     /** Stable-prefix projection; mtime/size cached so request assembly does not rescan the file. */
     public static String loadBounded(java.nio.file.Path projectRoot){
         if(projectRoot==null)return "";
-        java.nio.file.Path file=projectRoot.resolve(".minion").resolve("memory").resolve("MEMORY.md");
+        return loadFile(projectRoot.resolve(".minion").resolve("memory").resolve("MEMORY.md"),MAX_BYTES);
+    }
+
+    public static String loadGlobalBounded(java.nio.file.Path appRoot){
+        if(appRoot==null)return "";
+        return loadFile(appRoot.resolve(".minion").resolve("memory").resolve("GLOBAL_MEMORY.md"),GLOBAL_MAX_BYTES);
+    }
+
+    private static String loadFile(java.nio.file.Path file,int maxBytes){
         try{
             if(!java.nio.file.Files.isRegularFile(file))return "";
             long modified=java.nio.file.Files.getLastModifiedTime(file).toMillis();
@@ -39,8 +49,7 @@ public final class MemoryIndex {
             Cached hit=CACHE.get(key);
             if(hit!=null&&hit.modified==modified&&hit.size==size)return hit.text;
             byte[] bytes=java.nio.file.Files.readAllBytes(file);
-            if(bytes.length>MAX_BYTES)bytes=trimToCharacterBoundary(java.util.Arrays.copyOf(bytes,MAX_BYTES));
-            // 记事本 ANSI 保存的 MEMORY.md 是 GBK：严格按 UTF-8 解码会整篇变成 U+FFFD，还进了每轮请求的 system
+            if(bytes.length>maxBytes)bytes=trimToCharacterBoundary(java.util.Arrays.copyOf(bytes,maxBytes));
             String text=com.minion.core.tools.TextFiles.decode(bytes).text.trim();
             CACHE.put(key,new Cached(modified,size,text));
             return text;
@@ -77,21 +86,27 @@ public final class MemoryIndex {
      * 渲染 MEMORY.md 全文；超限（行或字节）按序截断并在警告缓冲追加提示。
      */
     public static String render(List<String> lines, StringBuilder warning) {
-        StringBuilder sb = new StringBuilder("# 项目记忆索引\n\n");
+        return render(lines,warning,MAX_LINES,MAX_BYTES,"# 项目记忆索引\n\n");
+    }
+
+    public static String renderGlobal(List<String> lines,StringBuilder warning){
+        return render(lines,warning,GLOBAL_MAX_LINES,GLOBAL_MAX_BYTES,"# 全局个人记忆索引\n\n");
+    }
+
+    private static String render(List<String> lines,StringBuilder warning,int maxLines,int maxBytes,String header){
+        StringBuilder sb = new StringBuilder(header);
         int linesUsed = 0;
         for (String line : lines) {
-            if (linesUsed >= MAX_LINES) {
-                warn(warning, "记忆索引超过 " + MAX_LINES + " 行，已截断（请整理合并旧记忆）");
+            if (linesUsed >= maxLines) {
+                warn(warning, "记忆索引超过 " + maxLines + " 行，已截断（请整理合并旧记忆）");
                 break;
             }
-            byte[] candidate;
             String withLine = sb.toString() + line + "\n";
-            candidate = withLine.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            if (candidate.length > MAX_BYTES) {
-                // 先按行截断已触发字节上限：在限内最后换行处截断（不撕开多字节字符）
-                String fitted = fitBytes(withLine, MAX_BYTES);
+            byte[] candidate = withLine.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            if (candidate.length > maxBytes) {
+                String fitted = fitBytes(withLine, maxBytes);
                 if (fitted != null) sb = new StringBuilder(fitted);
-                warn(warning, "记忆索引超过 " + MAX_BYTES + " 字节，已截断（请整理合并旧记忆）");
+                warn(warning, "记忆索引超过 " + maxBytes + " 字节，已截断（请整理合并旧记忆）");
                 break;
             }
             sb.append(line).append('\n');

@@ -289,6 +289,7 @@ final class SessionLifecycle {
             }
             agentLoop.recallUserText = texts.get(i);
             agentLoop.historyRetrievalPending = true;
+            agentLoop.memoryRecallPending = true;
             agentLoop.recallSameTaskOnly = true;
             agentLoop.recallHistoryEnabled = true;
             agentLoop.configureTaskContext();
@@ -356,6 +357,7 @@ final class SessionLifecycle {
         agentLoop.advanceExecutionGeneration();
         if(!java.util.Objects.equals(agentLoop.session.id,s.id))agentLoop.runtimeLedger.resetRuntimeJobScope();
         agentLoop.historyRetrievalPending = true;
+        agentLoop.memoryRecallPending = true;
         agentLoop.recallSameTaskOnly = true;
         agentLoop.recallHistoryEnabled = true;
         agentLoop.clearFixedRecall();

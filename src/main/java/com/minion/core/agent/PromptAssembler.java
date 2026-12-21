@@ -69,10 +69,13 @@ final class PromptAssembler {
     /** Source-labelled hints only; original history never becomes a new instruction. */
     Message recallForRequest() {
         String recallKey=agentLoop.session.taskState.id+"\n"+String.valueOf(agentLoop.recallUserText);
-        if (!agentLoop.historyRetrievalPending) {
+        boolean refreshMemory=agentLoop.memoryRecallPending;
+        boolean refreshHistory=agentLoop.historyRetrievalPending;
+        if (!refreshMemory&&!refreshHistory) {
             if(agentLoop.fixedRecall!=null&&recallKey.equals(agentLoop.fixedRecallTaskId))return agentLoop.fixedRecall;
             return globalProfileHint();
         }
+        agentLoop.memoryRecallPending = false;
         agentLoop.historyRetrievalPending = false;
         long retrievalStarted = System.nanoTime();
         String userText = agentLoop.recallUserText == null ? "" : agentLoop.recallUserText.trim();
@@ -84,16 +87,21 @@ final class PromptAssembler {
                 query,agentLoop.session.taskState.currentNextStep(),agentLoop.session.taskState.latestRequirement());
         query = recallQueries.isEmpty()?query.substring(0,Math.min(180,query.length())):recallQueries.segments().get(0).text;
         StringBuilder recalled = new StringBuilder();
+        StringBuilder memoryRecalled = new StringBuilder();
         String originalExcerpt=agentLoop.session.taskState.relevantOriginalExcerpt(query);
         if(!originalExcerpt.isEmpty())recalled.append("\n").append(originalExcerpt);
         String oldGuidance=agentLoop.session.taskState.relevantGuidanceExcerpts(query);
         if(!oldGuidance.isEmpty())recalled.append("\n").append(oldGuidance);
         try {
+            if(refreshMemory){
             ProjectMemoryStore memory = new ProjectMemoryStore(java.nio.file.Paths.get(agentLoop.workspace.workDir()));
-            boolean freshConversation = agentLoop.session.messages.size() <= 1;
+            boolean hasResidentIndex=!com.minion.core.context.MemoryIndex.loadBounded(java.nio.file.Paths.get(agentLoop.workspace.workDir())).isEmpty();
+            boolean freshConversation = agentLoop.session.messages.size() <= 1&&!hasResidentIndex;
             java.util.Set<String> shownMemory = new java.util.HashSet<String>();
+            java.util.Set<String> residentMemoryIds = new java.util.HashSet<String>();
+            if(hasResidentIndex)for(ProjectMemoryStore.Entry entry:memory.verifiedPool(200,new ProjectMemoryStore.Scope(),java.util.Collections.<String>emptySet()))residentMemoryIds.add(entry.id);
             if (freshConversation) for (ProjectMemoryStore.Entry entry : memory.verifiedIndex(6)) {
-                recalled.append("\n[本项目已核验记忆索引 ").append(entry.id).append(" / ")
+                memoryRecalled.append("\n[本项目已核验记忆索引 ").append(entry.id).append(" / ")
                         .append(entry.type).append(" / 来源: ").append(clipMemorySource(entry.source)).append("] ")
                         .append(entry.text, 0, Math.min(120, entry.text.length()));
                 shownMemory.add(entry.id);
@@ -108,9 +116,10 @@ final class PromptAssembler {
                             ?root.relativize(normalized).toString():null;
                 }catch(RuntimeException outside){memoryScope.path=null;}
             }
-            // W16 / WP6 精排开着：词法 top 8 加上补齐的已核验候选（总共不超过 20 条，词法零命中也能形成候选）交给审查角色的模型挑，
-            // 整次墙钟超时、不等限流；没拿到结论（超时 / 限流 / 退避中）就保留词法结果。关着（默认）是原来的 3 条
-            List<ProjectMemoryStore.Entry> memoryHits = agentLoop.llmRecallEnabled ? agentLoop.memoryReranker.rerank(agentLoop.llm == null ? null : agentLoop.llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW), memory, recallQueries, memoryScope, userText, shownMemory).hits : memory.recall(recallQueries, 3,memoryScope);
+            // 只对常驻索引之外的当前范围候选执行 Top-K；精排开着时交审查角色模型挑选，关闭时用词法结果。
+            // 通用已核验条目已由 MEMORY.md 提供，最终输出再按 ID 去重。
+            List<ProjectMemoryStore.Entry> supplementalMemory=memory.verifiedPool(200,memoryScope,residentMemoryIds);
+            List<ProjectMemoryStore.Entry> memoryHits = supplementalMemory.isEmpty()?new ArrayList<ProjectMemoryStore.Entry>():agentLoop.llmRecallEnabled ? agentLoop.memoryReranker.rerank(agentLoop.llm == null ? null : agentLoop.llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW), memory, recallQueries, memoryScope, userText, residentMemoryIds).hits : memory.recall(recallQueries, 3,memoryScope);
             if (memoryHits.isEmpty() && !agentLoop.recallSameTaskOnly && generalDecisionRecall(userText)) {
                 for (ProjectMemoryStore.Entry entry : memory.list()) {
                     if (entry.verified && "decision".equals(entry.type)) memoryHits.add(entry);
@@ -118,28 +127,35 @@ final class PromptAssembler {
                 }
             }
             for (ProjectMemoryStore.Entry entry : memoryHits) {
-                if (!shownMemory.add(entry.id)) continue;
-                recalled.append("\n[项目记忆 ").append(entry.id).append(" / ").append(entry.type)
+                if (residentMemoryIds.contains(entry.id)||!shownMemory.add(entry.id)) continue;
+                memoryRecalled.append("\n[项目记忆 ").append(entry.id).append(" / ").append(entry.type)
                         .append(" / 来源: ").append(clipMemorySource(entry.source)).append("] ")
                         .append(entry.text, 0, Math.min(500, entry.text.length()));
             }
             if (agentLoop.globalMemoryRoot != null && ProjectMemoryStore.global(agentLoop.globalMemoryRoot).globalUseEnabled()) {
                 ProjectMemoryStore global = ProjectMemoryStore.global(agentLoop.globalMemoryRoot);
                 java.util.Set<String> shownGlobal = new java.util.HashSet<String>();
-                for (ProjectMemoryStore.Entry entry : global.verifiedIndex(4)) {
-                    recalled.append("\n[已核验的跨项目个人身份/偏好 ").append(entry.id)
+                boolean hasGlobalIndex=!com.minion.core.context.MemoryIndex.loadGlobalBounded(agentLoop.globalMemoryRoot).isEmpty();
+                java.util.Set<String> residentGlobalIds = new java.util.HashSet<String>();
+                if(hasGlobalIndex)for(ProjectMemoryStore.Entry entry:global.verifiedPool(200,new ProjectMemoryStore.Scope(),java.util.Collections.<String>emptySet()))residentGlobalIds.add(entry.id);
+                if(!hasGlobalIndex)for (ProjectMemoryStore.Entry entry : global.verifiedIndex(4)) {
+                    memoryRecalled.append("\n[已核验的跨项目个人身份/偏好 ").append(entry.id)
                             .append(" / 来源: ").append(clipMemorySource(entry.source)).append("] ")
                             .append(entry.text, 0, Math.min(120, entry.text.length()));
                     shownGlobal.add(entry.id);
                 }
-                for (ProjectMemoryStore.Entry entry : global.recall(recallQueries, 2)) {
-                    if (!shownGlobal.add(entry.id)) continue;
-                    recalled.append("\n[已核验的跨项目个人身份/偏好 ").append(entry.id)
+                if(!global.verifiedPool(200,new ProjectMemoryStore.Scope(),residentGlobalIds).isEmpty())for (ProjectMemoryStore.Entry entry : global.recall(recallQueries, 2)) {
+                    if (residentGlobalIds.contains(entry.id)||!shownGlobal.add(entry.id)) continue;
+                    memoryRecalled.append("\n[已核验的跨项目个人身份/偏好 ").append(entry.id)
                             .append(" / 来源: ").append(clipMemorySource(entry.source)).append("] ")
                             .append(entry.text, 0, Math.min(500, entry.text.length()));
                 }
             }
-            try {
+            }
+            if(refreshMemory)agentLoop.fixedMemoryText=memoryRecalled.toString();
+            else memoryRecalled.append(agentLoop.fixedMemoryText);
+            recalled.append(memoryRecalled);
+            if(refreshHistory)try {
                 // 跨会话情景记忆是其他对话的任务摘要、触碰文件和交付物：只在用户这句话明确提到之前的工作时才取
                 //（和下面“历史原文”同一道门），新对话、新任务不再自动带进别的对话的成果
                 if(agentLoop.episodeMemoryEnabled && !agentLoop.recallSameTaskOnly){
@@ -154,7 +170,7 @@ final class PromptAssembler {
                                 .append("] ").append(episode.summary);
                 }
             } catch(RuntimeException ignored) { }
-            if (agentLoop.store != null && agentLoop.recallHistoryEnabled) {
+            if (refreshHistory&&agentLoop.store != null && agentLoop.recallHistoryEnabled) {
                 int count = 0;
                 String taskFilter = agentLoop.recallSameTaskOnly ? agentLoop.session.taskState.id : null;
                 List<HistoryArchive.Hit> historyHits = agentLoop.store.searchHistory(agentLoop.session.id, query, 3, taskFilter);

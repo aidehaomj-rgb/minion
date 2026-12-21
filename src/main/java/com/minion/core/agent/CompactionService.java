@@ -145,6 +145,7 @@ final class CompactionService {
         compactionTicket.remove();
         // 运行中压缩只交接工作状态，不自动回读历史。仅保留用户明确追问原文的检索。
         host.setHistoryRetrievalPending(host.historyRetrievalPending() && host.explicitHistoryRecall(host.recallUserText()));
+        host.setMemoryRecallPending(true);
         host.setCompactionHandoffPending(true);
         // 保留本轮的召回权限；压缩不是用户授权，不能重新打开被新任务关闭的历史检索。
         host.persistSession();
