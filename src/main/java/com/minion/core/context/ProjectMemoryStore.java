@@ -102,10 +102,7 @@ public final class ProjectMemoryStore {
     }
 
     private static boolean unsafeGlobalText(String text) {
-        if (text.length() > 240 || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return true;
-        String lower = text.toLowerCase(Locale.ROOT);
-        return lower.matches("(?s).*(?:密码|口令|密钥|私钥|令牌|token|api[_ -]?key|secret|sk-[a-z0-9]{8,}|数据库|连接串|jdbc:|https?://|\\b[a-z]:[/\\\\]|@|\\b1[3-9][0-9]{9}\\b).*"
-                ) || text.matches(".*(?:本项目|项目一|客户|合同|内网|工号|身份证号|住址|地址).*" );
+        return MemorySafetyGuard.unsafeGlobalText(text);
     }
 
     /** Extraction is opt-in per project and produces only unverified candidates. */
@@ -273,6 +270,14 @@ public final class ProjectMemoryStore {
         return remember(type, text, source, details, null);
     }
 
+    /** 真实用户明确要求直录：无文件证据基线，核验哈希仍沿用既有公式。 */
+    public Entry rememberVerifiedByUser(String type, String text, String source, Details details) throws IOException {
+        return remember(type, text, source, details, fresh -> {
+            fresh.verified = true;
+            fresh.verificationHash = verificationHash(fresh);
+        });
+    }
+
     /** 只对这次新建的条目、在第一次落盘之前调用（比如直接以“待核验候选”的身份落盘，不用写第二遍） */
     private interface FirstWrite { void apply(Entry fresh) throws IOException; }
 
@@ -288,6 +293,8 @@ public final class ProjectMemoryStore {
                 throw new IllegalArgumentException("跨项目仅允许身份、个人偏好和用户纠正");
             if (global && text != null && unsafeGlobalText(text))
                 throw new IllegalArgumentException("跨项目记忆疑似包含隐私、项目资料或凭据，请仅记录通用身份/偏好");
+            MemorySafetyGuard.requireSafe(text);
+            MemorySafetyGuard.requireSafe(source);
             if (text == null || text.trim().isEmpty() || text.length() > 4000)
                 throw new IllegalArgumentException("记忆内容须为 1–4000 字符");
             if (source == null || source.trim().isEmpty())
@@ -338,6 +345,8 @@ public final class ProjectMemoryStore {
                 throw new IllegalArgumentException("记忆内容须为 1–4000 字符");
             if (global && unsafeGlobalText(text))
                 throw new IllegalArgumentException("跨项目记忆疑似包含隐私、项目资料或凭据");
+            MemorySafetyGuard.requireSafe(text);
+            MemorySafetyGuard.requireSafe(source);
             if (source == null || source.trim().isEmpty()) throw new IllegalArgumentException("修改记忆需要来源");
             entry.text = text.trim();
             entry.source = source.trim();
@@ -598,6 +607,7 @@ public final class ProjectMemoryStore {
             throw new IllegalArgumentException("全局偏好不得绑定项目路径/任务或读取私人文件");
         if (global) for (String alias : entry.aliases) if (unsafeGlobalText(alias))
             throw new IllegalArgumentException("全局别名疑似包含隐私、项目资料或凭据");
+        for (String alias : entry.aliases) MemorySafetyGuard.requireSafe(alias);
         Conditions c = entry.conditions;
         if (c != null && (revisionOf(c) < 0 || c.validFrom < 0 || c.validUntil < 0
                 || (c.validUntil > 0 && c.validFrom >= c.validUntil)))
@@ -739,10 +749,12 @@ public final class ProjectMemoryStore {
 
     private Path resolveSource(String raw, boolean mustExist) throws IOException {
         if (global) throw new IllegalArgumentException("全局偏好不读取项目文件");
-        Path file = root.resolve(raw).normalize();
-        if (!file.startsWith(root)) throw new IllegalArgumentException("来源文件不能跨项目");
+        Path realRoot = com.minion.core.tools.PathIdentity.canonicalOrNormalized(root);
+        Path file = com.minion.core.tools.PathIdentity.canonicalOrNormalized(root.resolve(raw));
+        if (!file.startsWith(realRoot)) throw new IllegalArgumentException("来源文件不能跨项目");
         if (!mustExist && !Files.exists(file)) return file;
-        Path realRoot = root.toRealPath(), real = file.toRealPath();
+        Path real = file.toRealPath();
+        realRoot = root.toRealPath();
         if (!real.startsWith(realRoot) || !Files.isRegularFile(real)) throw new IOException("来源文件不在当前项目或不是普通文件");
         if (Files.size(real) > 50L * 1024 * 1024) throw new IOException("来源文件超过50MiB，需使用明确的小型证据文件");
         return real;
@@ -768,7 +780,9 @@ public final class ProjectMemoryStore {
             try {
                 if (!expected.contains(stamp.path)) return "needs_reverify";
                 Path file = resolveSource(stamp.path, true);
-                if (!file.toString().equals(stamp.realPath) || Files.size(file) != stamp.size
+                if (!com.minion.core.tools.PathIdentity.canonicalOrNormalized(file).equals(
+                        com.minion.core.tools.PathIdentity.canonicalOrNormalized(java.nio.file.Paths.get(stamp.realPath)))
+                        || Files.size(file) != stamp.size
                         || Files.getLastModifiedTime(file).toMillis() != stamp.modifiedAt
                         || !sources.read(file).sha256.equals(stamp.sha256)) return "changed";
             } catch (Exception failed) { return "changed"; }

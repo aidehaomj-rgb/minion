@@ -96,12 +96,12 @@ public class MemoryToolGlobalTest {
         assertTrue(profile.globalUseEnabled());
         JsonObject remember=action("global_remember",null);
         remember.addProperty("type","identity");remember.addProperty("content","我是数据分析师");
-        assertTrue(tool.isHighRisk(remember));
+        assertFalse("真实用户明确要求直录时免确认",tool.isHighRisk(remember));
         assertTrue(tool.execute(remember).ok);
         ProjectMemoryStore.Entry entry=profile.list().get(0);
-        assertFalse(entry.verified);
+        assertTrue("用户明确要求直录后一步核验",entry.verified);
         assertEquals("identity",entry.type);
-        assertFalse("保存不等于核验",tool.execute(action("global_verify",entry.id)).ok);
+        assertFalse("后续独立核验动作仍须新的明确授权",tool.execute(action("global_verify",entry.id)).ok);
         Message review=Message.user("我已查看全局记忆内容，确认核验这条身份记忆");
         review.userAuthored=true;user.messages.add(review);
         assertTrue(tool.execute(action("global_verify",entry.id)).ok);
@@ -115,7 +115,7 @@ public class MemoryToolGlobalTest {
         assertTrue(tool.execute(generate).ok);
         assertTrue(profile.globalGenerateEnabled());
         assertNotNull(profile.proposeGlobalFromUser("我习惯先看数据再下结论","chat-2"));
-        assertNull(profile.proposeGlobalFromUser("我是客户项目的负责人","chat-2"));
+        assertNotNull("普通客户职业描述不再按敏感词误杀",profile.proposeGlobalFromUser("我是客户项目的负责人","chat-2"));
         assertNull(profile.proposeGlobalFromUser("我的密码是 abc123","chat-2"));
         assertEquals(1,profile.verifiedIndex(10).size());
         assertTrue(tool.execute(action("global_unverify",entry.id)).ok);
@@ -136,8 +136,8 @@ public class MemoryToolGlobalTest {
         Message direct=Message.user("请把我的偏好存为全局记忆");direct.userAuthored=true;
         session.messages.add(direct);
         remember.addProperty("content","项目数据库密码是 abc123");
-        try { tool.execute(remember); fail("sensitive global memory must fail"); }
-        catch (IllegalArgumentException expected) { assertTrue(expected.getMessage().contains("隐私")); }
+        ToolResult rejected=tool.execute(remember);
+        assertFalse(rejected.ok);assertFalse(rejected.output.contains("abc123"));
         assertTrue(ProjectMemoryStore.global(app).list().isEmpty());
     }
 }
