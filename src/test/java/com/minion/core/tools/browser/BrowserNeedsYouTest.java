@@ -19,6 +19,10 @@ public class BrowserNeedsYouTest {
         @Override public JsonObject command(String method, JsonObject params) { return new JsonObject(); }
     }
 
+    private static Object field(BrowserSession session,String name) throws Exception {
+        java.lang.reflect.Field field=BrowserSession.class.getDeclaredField(name);field.setAccessible(true);return field.get(session);
+    }
+
     @Test public void pausedTabExposesGenericNeedsYouLabelWithoutLaunchingBrowser() throws Exception {
         BrowserSession session = new BrowserSession(new ChromeLauncher("", 1, tmp.getRoot().toPath(), false, 100),
                 new SilentCdp());
@@ -35,7 +39,7 @@ public class BrowserNeedsYouTest {
         bound.bind("T1");
         manager.bindTabHandle("sess-bound", bound);
         manager.bindTabHandle("sess-unbound", new BrowserTabHandle());
-        assertEquals("浏览器等待人工处理", manager.existingNeedsYou("sess-bound"));
+        assertNull("绑定页签后只查该页签，不回落 noTab", manager.existingNeedsYou("sess-bound"));
         assertNull("未绑定页签的会话不能误报", manager.existingNeedsYou("sess-unbound"));
         assertNull("没登记过句柄的无关会话不能误报", manager.existingNeedsYou("sess-never-used"));
         assertNull("null 会话号不能误报", manager.existingNeedsYou(null));
@@ -44,7 +48,12 @@ public class BrowserNeedsYouTest {
         java.lang.reflect.Field takeover = BrowserSession.class.getDeclaredField("userTakeover");
         takeover.setAccessible(true);
         takeover.setBoolean(session, true);
-        assertEquals("浏览器由你接管中", manager.existingNeedsYou("sess-bound"));
+        assertNull("指定页签不回落 noTab 或全局接管", manager.existingNeedsYou("sess-bound"));
+        @SuppressWarnings("unchecked") java.util.Map<String,BrowserReliability> tabs=(java.util.Map<String,BrowserReliability>)
+                field(session,"reliabilityByTab");
+        BrowserReliability own=new BrowserReliability(session);own.pause("target secret");tabs.put("T1",own);
+        assertEquals("浏览器等待人工处理",session.needsYouLabel("T1"));
+        assertNull("另一个页签不受 T1 暂停影响",session.needsYouLabel("T2"));
         assertNull("userTakeover 不对未绑定会话上报", manager.existingNeedsYou("sess-unbound"));
         assertNull("userTakeover 不对无关会话上报", manager.existingNeedsYou("sess-never-used"));
 

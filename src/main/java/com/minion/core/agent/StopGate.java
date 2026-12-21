@@ -285,7 +285,15 @@ public final class StopGate {
             List<String> gaps=new ArrayList<String>();
             for(String name:deliverables.files)
                 if(!accounted(name))gaps.add("文件 "+name+"（没有任何成功收据的参数或结果提到它，文件事实里也没有）");
-            if(deliverables.tests&&!testEvidence())gaps.add("测试（用户明确要求有测试，但没有任何运行或编写测试的成功收据）");
+            if(deliverables.tests) {
+                TestState tests=evaluateTestState();
+                if(!tests.satisfied) {
+                    if(tests.lastTestFailed)gaps.add("测试（最近一次测试运行失败，必须修复并重新通过）");
+                    else if(tests.testsStale)gaps.add("测试（通过的测试之后又有代码修改，测试证据已过期）");
+                    else if(deliverables.testRunRequired)gaps.add("测试（最新代码修改后尚无可核验的通过测试运行回执）");
+                    else gaps.add("测试（用户只要求编写测试，但尚无测试文件的成功写入回执）");
+                }
+            }
             return gaps;
         }
         /** 不经核验的直接交付还要看「回答够不够数」：用户说了分几部分的回答，之前交付的段数加这一段还不够，就不直接交付 */
@@ -354,15 +362,32 @@ public final class StopGate {
             }
             return values;
         }
-        /** 有没有运行测试、或编写测试文件的成功收据（同样要能算到当前修订头上） */
-        boolean testEvidence() {
+        static final class TestState {
+            boolean testRunPassed,testsStale,lastTestFailed,testWritten,satisfied;
+        }
+        /** 测试证据按回执顺序推进：代码修改使旧通过记录失效，最近一次失败始终挡住交付。 */
+        TestState evaluateTestState() {
+            TestState state=new TestState();
             for(Receipt r:receiptsAll) {
-                if(r==null||!r.ok||!provesCurrentRevision(r)||ProgressEvidencePolicy.controlOnly(r.tool,r.args))continue;
+                if(r==null||!provesCurrentRevision(r)||ProgressEvidencePolicy.controlOnly(r.tool,r.args))continue;
                 boolean editor=com.minion.core.tools.TextEditTools.isTextEdit(r.tool);
-                if(editor&&r.args!=null&&writesTestFile(r.args))return true;   // 写了测试文件（只看路径参数，正文里提到 tests/ 不算）
-                if(EXEC.matcher(r.tool==null?"":r.tool).matches()&&r.args!=null&&TEST_RUN.matcher(r.args).find())return true;   // 跑了测试
+                boolean testRun=EXEC.matcher(r.tool==null?"":r.tool).matches()&&r.args!=null&&TEST_RUN.matcher(r.args).find();
+                if(r.ok&&editor&&r.args!=null) {
+                    if(writesTestFile(r.args))state.testWritten=true;
+                    state.testRunPassed=false;
+                    state.testsStale=true;
+                }
+                if(testRun) {
+                    if(r.ok) {
+                        state.testRunPassed=true;state.testsStale=false;state.lastTestFailed=false;
+                    } else {
+                        state.testRunPassed=false;state.lastTestFailed=true;
+                    }
+                }
             }
-            return false;
+            state.satisfied=!state.lastTestFailed&&(deliverables.testRunRequired
+                    ?state.testRunPassed&&!state.testsStale:state.testWritten||state.testRunPassed);
+            return state;
         }
         private static String slash(String path){return path.replace('\\','/').toLowerCase(Locale.ROOT);}
         /** 写文件的工具这一笔写的路径是不是测试文件：只看 path / file 这类参数的值 */
@@ -378,7 +403,14 @@ public final class StopGate {
             if(deliverables.fileCount>0)out.addProperty("fileCount",deliverables.fileCount);
             if(deliverables.parts>0)out.addProperty("answerParts",deliverables.parts);
             out.addProperty("tests",deliverables.tests);
-            if(deliverables.tests)out.addProperty("testsEvidenced",testEvidence());
+            if(deliverables.tests) {
+                TestState tests=evaluateTestState();
+                out.addProperty("testRunRequired",deliverables.testRunRequired);
+                out.addProperty("testRunPassed",tests.testRunPassed);
+                out.addProperty("testsStale",tests.testsStale);
+                out.addProperty("lastTestFailed",tests.lastTestFailed);
+                out.addProperty("testsEvidenced",tests.satisfied);
+            }
             return out;
         }
         /** 回答看得出几段：标题、编号起头的行、（前两者都没有时）项目符号或空行隔开的段，取最多的那一种 */
@@ -575,13 +607,14 @@ public final class StopGate {
         if(Arrays.asList("DbMysql","DbPostgres","DbOracle","BrowserScreenshot","BrowserDebug","ArtifactVerification","DiscoverTools",
                 "Read","ViewImage","Glob","Grep").contains(tool))return false;
         String action="";
-        try {if(args!=null&&args.has("action")&&!args.get("action").isJsonNull())
-            action=args.get("action").getAsString().toLowerCase(Locale.ROOT);} catch(RuntimeException ignored){return false;}
+        try {if(args!=null&&args.has("action")&&!args.get("action").isJsonNull()) {
+            if(!args.get("action").isJsonPrimitive())return false;
+            action=args.get("action").getAsString().toLowerCase(Locale.ROOT);
+        }} catch(RuntimeException ignored){return false;}
         if("SQLite".equals(tool))return "execute".equals(action);
         if("Database".equals(tool))return "execute".equals(action)||"export".equals(action);
-        if("Excel".equals(tool))return Arrays.asList("patch_cells","write","append","merge","pivot","groupby","export","chart").contains(action);
-        if("Document".equals(tool))return Arrays.asList("pdf_merge","pdf_split","docx_create","docx_replace",
-                "pptx_create","pptx_report","docx_template","docx_report","office_preview").contains(action);
+        if("Excel".equals(tool))return com.minion.core.tools.data.ExcelTool.writeAction(action);
+        if("Document".equals(tool))return com.minion.core.tools.data.DocumentTool.writeAction(action);
         if("Python".equals(tool))return "run_code".equals(action)||"run_file".equals(action);
         if("Build".equals(tool))return Arrays.asList("test","build","command","serve").contains(action);
         if("Git".equals(tool))return Arrays.asList("stage","unstage","commit","branch","checkout",

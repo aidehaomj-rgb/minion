@@ -175,11 +175,12 @@ public class BrowserActionTool implements Tool {
 
     /** 只读动作清单：计划回合 / 意图守卫 / StopGate 用它判断没有副作用（help 是纯静态说明，不碰浏览器） */
     static final List<String> READ_ONLY_ACTIONS = Collections.unmodifiableList(Arrays.asList(
-            "status", "snapshot", "ax_snapshot", "text", "table", "links", "extract_content", "read_all",
-            "scroll", "scroll_into_view", "wait", "wait_selector", "network_idle", "paginate",
+            "status", "snapshot", "ax_snapshot", "ax_find", "text", "table", "links", "extract_content", "read_all",
+            "scroll", "scroll_into_view", "wait", "wait_selector", "wait_text", "wait_url", "wait_gone",
+            "network_idle", "paginate", "tabs", "site_list", "site_get", "flow_list", "flow_get", "download_status",
             "manual_takeover", "help"));
 
-    static boolean readOnlyAction(String action) {
+    public static boolean readOnlyAction(String action) {
         return action != null && READ_ONLY_ACTIONS.contains(action.trim().toLowerCase(Locale.ROOT));
     }
 

@@ -121,12 +121,13 @@ public class MultiDeliverableCompletionTest {
         assertEquals(1,s.missingDeliverables().size());assertTrue(s.missingDeliverables().get(0).startsWith("测试"));
         assertFalse(s.deliverablesSatisfied("登录 bug 已修复。"));
         assertNull(StopGate.locallyCompleted(s,Collections.singletonList("proof")));
-        // 跑了测试、写了测试文件：算
+        // 代码修改后的通过运行回执才算；只写测试但未获明确豁免仍不算
         for(StopGate.Receipt test:Arrays.asList(
                 ok("Bash","{\"command\":\"mvn test\"}",1,false),
-                ok("Bash","{\"command\":\"python -m pytest tests/\"}",1,false),
-                ok("Write","{\"path\":\"C:/ws/tests/test_login.py\",\"content\":\"def test_login(): pass\"}",1,true)))
+                ok("Bash","{\"command\":\"python -m pytest tests/\"}",1,false)))
             assertTrue(snapshot(goal,Arrays.asList(edit,test),facts(1),"登录 bug 已修复。").missingDeliverables().isEmpty());
+        StopGate.Receipt writeOnly=ok("Write","{\"path\":\"C:/ws/tests/test_login.py\",\"content\":\"def test_login(): pass\"}",1,true);
+        assertFalse(snapshot(goal,Arrays.asList(edit,writeOnly),facts(1),"登录 bug 已修复。").deliverablesSatisfied("登录 bug 已修复。"));
         // 正文里提到测试（哪怕提到 tests/ 目录的路径）、列了目录：不算
         for(StopGate.Receipt notTest:Arrays.asList(
                 ok("Write","{\"path\":\"C:/ws/README.md\",\"content\":\"运行 pytest tests/\"}",1,true),
@@ -150,7 +151,7 @@ public class MultiDeliverableCompletionTest {
         // 要了测试：清单里写明有没有测试证据
         StopGate.Snapshot tests=snapshot("修复登录 bug 并编写测试",Collections.singletonList(
                 ok("Edit","{\"path\":\"C:/ws/src/login.py\"}",1,true)),facts(1),"登录 bug 已修复。");
-        assertEquals("{\"files\":[],\"tests\":true,\"testsEvidenced\":false}",JsonParser.parseString(tests.input).getAsJsonObject()
+        assertEquals("{\"files\":[],\"tests\":true,\"testRunRequired\":true,\"testRunPassed\":false,\"testsStale\":true,\"lastTestFailed\":false,\"testsEvidenced\":false}",JsonParser.parseString(tests.input).getAsJsonObject()
                 .getAsJsonObject("completionContract").getAsJsonObject("deliverables").toString());
         // 说了数量的：只列出来
         StopGate.Snapshot counted=snapshot("生成三个文件",new ArrayList<StopGate.Receipt>(),facts(1),"三个文件已生成。");

@@ -89,7 +89,7 @@ public final class AutomationGrants {
      * <p>和执行守卫里计划模式那份「只读」清单口径不完全一样（那份把 paginate 也算只读）：计划任务的浏览器工具只认这一份授权
      */
     public static final List<String> BROWSER_READ_ACTIONS = Collections.unmodifiableList(Arrays.asList(
-            "open", "back", "refresh", "status", "snapshot", "ax_snapshot", "table", "table_export", "links",
+            "open", "back", "refresh", "status", "snapshot", "ax_snapshot", "ax_find", "table", "table_export", "links",
             "extract_content", "read_all", "help",
             "network_idle", "wait", "wait_selector", "wait_text", "wait_url", "wait_gone", "text",
             "download_setup", "download_status", "download_wait",

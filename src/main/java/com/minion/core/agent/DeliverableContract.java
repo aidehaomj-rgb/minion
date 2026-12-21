@@ -25,19 +25,21 @@ import java.util.regex.Pattern;
  * 目标里的文件名常是随口说的，核验器说完成时程序不按字面改判，靠输入里逐项的 accounted 标记让它核对
  */
 final class DeliverableContract {
-    static final DeliverableContract NONE=new DeliverableContract(Collections.<String>emptyList(),false,0,0);
+    static final DeliverableContract NONE=new DeliverableContract(Collections.<String>emptyList(),false,false,0,0);
 
     /** 点名的文件（小写），按出现的先后 */
     final List<String> files;
     /** 用户明确要求有测试 */
     final boolean tests;
+    /** tests=true 时默认要求最新代码修改之后至少有一次通过的测试运行 */
+    final boolean testRunRequired;
     /** 说了几个文件（≥2 才记；0 = 没说） */
     final int fileCount;
     /** 回答分几个部分（≥2 才记；0 = 没说） */
     final int parts;
 
-    private DeliverableContract(List<String> files,boolean tests,int fileCount,int parts) {
-        this.files=files;this.tests=tests;this.fileCount=fileCount;this.parts=parts;
+    private DeliverableContract(List<String> files,boolean tests,boolean testRunRequired,int fileCount,int parts) {
+        this.files=files;this.tests=tests;this.testRunRequired=tests&&testRunRequired;this.fileCount=fileCount;this.parts=parts;
     }
 
     boolean isEmpty(){return files.isEmpty()&&!tests;}
@@ -61,7 +63,9 @@ final class DeliverableContract {
         Set<String> files=new LinkedHashSet<String>(base.files);
         files.addAll(piece.added);
         files.removeAll(piece.cancelled);
-        return new DeliverableContract(Collections.unmodifiableList(new ArrayList<String>(files)),base.tests||piece.tests,
+        boolean tests=base.tests||piece.tests;
+        boolean runRequired=piece.tests?piece.testRunRequired:base.testRunRequired;
+        return new DeliverableContract(Collections.unmodifiableList(new ArrayList<String>(files)),tests,runRequired,
                 Math.max(base.fileCount,piece.fileCount),Math.max(base.parts,piece.parts));
     }
 
@@ -69,6 +73,7 @@ final class DeliverableContract {
     private static final class Piece {
         final List<String> added=new ArrayList<String>(),cancelled=new ArrayList<String>();
         boolean tests;
+        boolean testRunRequired=true;
         int fileCount,parts;
     }
 
@@ -79,10 +84,13 @@ final class DeliverableContract {
         for(String raw:lower.split("[，,。；;\\r\\n！!？?]")) {
             String clause=raw.trim();
             if(clause.isEmpty())continue;
+            if(TESTS.matcher(clause).find()) {
+                out.tests=true;
+                if(NO_TEST_RUN.matcher(clause).find())out.testRunRequired=false;
+            }
             // 带否定 / 取消意思的句子（「不用生成 b.md 了」「b.md 先不用管」「不要修改原始数据」）：这句里点名的文件都取消
             if(CANCEL.matcher(clause).find()) {names(clause,out.cancelled);continue;}
             if(CREATE.matcher(clause).find())collect(clause,out.added);
-            if(TESTS.matcher(clause).find())out.tests=true;
         }
         String affirmed=withoutNegations(lower);
         Matcher count=FILE_COUNT.matcher(affirmed);
@@ -173,6 +181,10 @@ final class DeliverableContract {
             +"|测试(?:必须|要|需|应当|得)?(?:都|全部)?(?:通过|跑通|全绿)"
             +"|\\b(?:with|and|include|including|add|write|run)\\s+(?:the\\s+)?(?:unit\\s+|integration\\s+|e2e\\s+)?tests?\\b"
             +"|\\btests?\\s+(?:must|should|need to|are required)\\b");
+    private static final Pattern NO_TEST_RUN=Pattern.compile(
+            "只(?:写|编写|补|添加)(?:单元|集成|自动化|回归)?测试(?:用例|代码|脚本)?(?:就|即可|，|,)?(?:不用|不需要|无需|不必|不要|别)(?:运行|跑|执行)"
+            +"|(?:写|编写|补)好?测试(?:用例|代码|脚本)?后?(?:不用|不需要|无需|不必|不要|别)(?:运行|跑|执行)"
+            +"|\\b(?:write|add)(?:\\s+\\w+)?\\s+tests?\\s+(?:only|without\\s+runn?ing|do\\s+not\\s+run)\\b");
     private static final Pattern PARTS=Pattern.compile(
             "(?:(?:分|共|按|分成|分为|拆成|拆为|包括|包含|列出|要|需要|回答)\\s*("+NUMBER+")\\s*个?\\s*(?:部分|节|章|段|块|方面|要点|点|项))"
             +"|("+NUMBER+")\\s*个\\s*(?:部分|方面|要点)"

@@ -340,6 +340,7 @@ public class SubAgentLoop {
         int reviewFormatRecoveries = 0;
         int rounds = 0;
         int consecutiveToolFailures = 0;
+        ToolLoopDetector loopDetector=new ToolLoopDetector();
         String lengthContinuationHint = null;
         boolean nextRequestWithoutThinking = false;
         boolean nextRequestForAction = false;
@@ -781,12 +782,15 @@ public class SubAgentLoop {
                 messages.add(assistantMsg);
                 java.util.List<Message> imageContexts = new java.util.ArrayList<Message>();
                 boolean toolCircuitOpen=false;
+                ToolLoopDetector.Decision loopDecision=ToolLoopDetector.Decision.NONE;
                 for (ToolCall call : toolCalls[0]) {
                     if(System.currentTimeMillis()>=deadlineAtMillis){
                         ui.onError("子 agent 达到独立执行时限，工具批未完成");
                         return fail("子 agent 执行超时，未完成");
                     }
                     ToolResult result = runOneTool(call);
+                    ToolLoopDetector.Decision detected=loopDetector.observe(call,result);
+                    if(detected.level.ordinal()>loopDecision.level.ordinal())loopDecision=detected;
                     // 每个工具返回都算一次进展：一批里有多个长工具时，主 Agent 看到的空闲时长不会从整批开始算
                     lastProgressAt=System.currentTimeMillis();reportProgress();
                     if(result.ok){consecutiveToolFailures=0;consecutiveRefusals=0;toolCircuitOpen=false;}
@@ -803,7 +807,11 @@ public class SubAgentLoop {
                     if (result.ok && result.images != null) imageContexts.add(result.imageContext());
                 }
                 messages.addAll(imageContexts);
+                if(loopDecision.level!=ToolLoopDetector.Level.NONE)messages.add(Message.taskControl(loopDecision.message));
                 saveTranscript("running");
+                if(loopDecision.level==ToolLoopDetector.Level.BREAK){
+                    ui.onError(loopDecision.message);saveTranscript("paused");return fail(loopDecision.message);
+                }
                 if(userDenied){
                     // W13：用户在确认卡上拒绝了这个子 Agent 的高危操作。不是可重试的工具失败，也不是权限熔断：
                     // 把原因明确交回主流程（同批里排在后面的工具没有执行）

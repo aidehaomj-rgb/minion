@@ -28,7 +28,10 @@ public class ToolReadOnlyPolicyTest {
         assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("extract_content")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("read_all")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserAction",action("help")));
+        for(String read:new String[]{"ax_find","wait_text","wait_url","wait_gone","tabs","site_list","site_get",
+                "flow_list","flow_get","download_status"})assertTrue(read,ToolExecutionGuard.readOnly("BrowserAction",action(read)));
         assertTrue(ToolExecutionGuard.readOnly("BrowserDebug",action("network")));
+        assertTrue(ToolExecutionGuard.readOnly("BrowserDebug",action("audit")));
     }
 
     @Test

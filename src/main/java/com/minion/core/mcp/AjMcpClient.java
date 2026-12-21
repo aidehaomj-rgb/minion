@@ -291,6 +291,21 @@ public class AjMcpClient implements McpHandle {
         }catch(RuntimeException malformed){return fallback;}
     }
 
+    static final int MAX_TEXT_CHARS=512_000;
+    static String limitText(CharSequence text) {
+        if(text==null||text.length()<=MAX_TEXT_CHARS)return text==null?null:text.toString();
+        String marker="\n[MCP 文本结果已截断]";
+        int end=MAX_TEXT_CHARS-marker.length();
+        if(end>0&&Character.isHighSurrogate(text.charAt(end-1)))end--;
+        return text.subSequence(0,end).toString()+marker;
+    }
+
+    static String resultText(CharSequence text,boolean isError,String name) throws McpException {
+        String limited=limitText(text);
+        if(isError)throw new McpException(limited.length()==0?"MCP 工具调用失败: "+name:limited);
+        return limited;
+    }
+
     @Override
     public String callTool(String name, JsonObject args) throws McpException {
         CallToolRequest req = new CallToolRequest(name, args == null ? "{}" : args.toString());
@@ -308,10 +323,7 @@ public class AjMcpClient implements McpHandle {
             }
         }
         boolean isError = result.has("isError") && !result.get("isError").isJsonNull() && result.get("isError").getAsBoolean();
-        if (isError) {
-            throw new McpException(sb.length() == 0 ? "MCP 工具调用失败: " + name : sb.toString());
-        }
-        return sb.toString();
+        return resultText(sb,isError,name);
     }
 
     @Override
@@ -353,9 +365,7 @@ public class AjMcpClient implements McpHandle {
                 .append(" 张图片超出透传上限（最多 ").append(ImagePart.MAX_IMAGES).append(" 张、单张 ")
                 .append(ImagePart.MAX_FILE_BYTES / (1024 * 1024)).append(" MiB），没有带回来]");
         boolean isError = result.has("isError") && !result.get("isError").isJsonNull() && result.get("isError").getAsBoolean();
-        if (isError)
-            throw new McpException(sb.length() == 0 ? "MCP 工具调用失败: " + name : sb.toString());
-        return McpToolResult.of(sb.toString(), images, dropped, structured);
+        return McpToolResult.of(resultText(sb,isError,name), images, dropped, structured);
     }
 
     private static String extensionOf(String mime) {

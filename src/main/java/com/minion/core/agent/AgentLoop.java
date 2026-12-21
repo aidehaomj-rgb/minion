@@ -66,6 +66,18 @@ public class AgentLoop {
      *  public：GUI 展示（ChatView）需要同一常量做剥离，避免两处字面量漂移 */
     public static final String TASK_COMPLETE_MARKER = ReplyHeuristics.TASK_COMPLETE_MARKER;
 
+    static final int SLEEP_INHIBIT_MIN_ROUNDS=3;
+    static final long SLEEP_INHIBIT_AFTER_MS=60_000L;
+    volatile java.util.function.Supplier<com.minion.core.tools.system.SleepInhibitor.Lease> sleepLeaseSupplier=
+            ()->com.minion.core.tools.system.SleepInhibitor.shared().lease();
+    void sleepLeaseSupplier(java.util.function.Supplier<com.minion.core.tools.system.SleepInhibitor.Lease> supplier){sleepLeaseSupplier=supplier;}
+    com.minion.core.tools.system.SleepInhibitor.Lease sleepLease(com.minion.core.tools.system.SleepInhibitor.Lease held,
+            boolean scheduled,int rounds,long startedAt) {
+        java.util.function.Supplier<com.minion.core.tools.system.SleepInhibitor.Lease> supplier=sleepLeaseSupplier;
+        if(held==null&&!scheduled&&supplier!=null&&(rounds>=SLEEP_INHIBIT_MIN_ROUNDS
+                ||System.currentTimeMillis()-startedAt>=SLEEP_INHIBIT_AFTER_MS))return supplier.get();
+        return held;
+    }
     public static final int DEFAULT_ROUND_LIMIT = 1000;
     volatile int childRoundLimit=100;
     public void setChildRoundLimit(int limit){childRoundLimit=Math.max(1,Math.min(1000,limit));}
@@ -583,6 +595,7 @@ public class AgentLoop {
         this.contextManager = contextManager;
         this.workspace = workspace;
         this.session = session;
+        ToolOutputStore.cleanupAsync(java.nio.file.Paths.get(workspace.workDir()));
         reloadChildNotifications();
         this.sessionHooks = new SessionHooks(workspace);
         // §1.1 恢复会话成本快照（同会话实例往返；非法快照按空处理）
@@ -1319,9 +1332,10 @@ public class AgentLoop {
 
     /** 工具批执行与结果回填（路线图 T14-A3a，原 runTurn P8）。本相位没有跳出主循环的出口：
      *  调度、收割、回执登记、图像上下文注入、调度策略观察与落盘做完即返回，下一轮由主循环发起。 */
-    private void dispatchToolBatch(List<ToolCall> calls, String finish,
+    private ToolLoopDetector.Decision dispatchToolBatch(List<ToolCall> calls, String finish,
             com.minion.core.llm.ModelCapabilityProfile requestToolProfile, List<StopGate.Receipt> stopReceipts,
-            StopGate.Progress stopProgress, List<String> reportTools) throws InterruptedException {
+            StopGate.Progress stopProgress, List<String> reportTools,ToolLoopDetector loopDetector) throws InterruptedException {
+        ToolLoopDetector.Decision loopDecision=ToolLoopDetector.Decision.NONE;
         long toolBatchStarted=System.nanoTime();
         ToolOutputStore outputStore=new ToolOutputStore(workspace.workDir(), session.id);
         for (ToolCall call : calls) schemaRouter.remember(call.name);
@@ -1351,6 +1365,8 @@ public class AgentLoop {
                 }
                 if (result == null) result = ToolResult.error("工具执行失败");
                 batchResults.add(result);
+                ToolLoopDetector.Decision detected=loopDetector.observe(calls.get(i),result);
+                if(detected.level.ordinal()>loopDecision.level.ordinal())loopDecision=detected;
                 if (result.ok) {
                     consecutiveToolErrors = 0;
                 } else {
@@ -1395,6 +1411,10 @@ public class AgentLoop {
                             : result.imageContext());
                 }
             }
+            if (loopDecision.level!=ToolLoopDetector.Level.NONE) {
+                appendLive(Message.taskControl(loopDecision.message));
+                if(loopDecision.level==ToolLoopDetector.Level.WARN)ui.onWarning(loopDecision.message);
+            }
             if (!interrupted) {
                 if(!editDiagnostics.isEmpty()){
                     java.util.LinkedHashSet<String> unique=
@@ -1438,7 +1458,7 @@ public class AgentLoop {
         pushContextStats(); // 工具结果入历史：进度增长
         // §5.8 工具批摘要（toolSummary.enabled 默认 false）：SideQuery 异步生成面向
         // 用户的短摘要；失败只省略；子代理批（owner 非根）不生成
-        if (toolSummaryEnabled && !scheduledTurn && batchResults.size() >= 2) {
+        if (toolSummaryEnabled && !scheduledTurn && batchResults.size() >= 2 && loopDecision.level==ToolLoopDetector.Level.NONE) {
             try {
                 final List<String> names = new ArrayList<String>();
                 final List<String> previews = new ArrayList<String>();
@@ -1483,6 +1503,7 @@ public class AgentLoop {
         }
         // 工具结果已入历史，每轮落盘一次（含中断取消提前退出的情况）
         persistSession();
+        return loopDecision;
     }
 
     static int widestWave(List<List<ToolCall>> waves) { return ToolExecutor.widestWave(waves); }
@@ -2778,8 +2799,7 @@ public class AgentLoop {
         String exitReason = null;
         String exitCode = null;
         if (!admitUserInput(waitingFirstTask, input, images, automatic)) return;    // the input could not be journaled
-        int rounds = 0;
-        int retries = 0;
+        int rounds = 0, retries = 0;
         int contextRecoveryAttempts = 0;
         boolean slowContextRecoveryAttempted = false;
         int lengthContinuationAttempts = 0;
@@ -2794,20 +2814,18 @@ public class AgentLoop {
         int reviewFormatRecoveries = 0;
         boolean stallCompressionAttempted = false;
         boolean nextRequestCompact = false;
-        // 控制循环检测：在“只有控制类调用、没有真实业务工具”的连续区间内，同一指纹累计出现 3 次即抑制。
-        // 按累计而不是“连续相同”来数——只看连续相同会漏掉 A→B→A→B 的来回交替（那种循环带工具调用、
-        // 不进 StopGate，兜底只剩轮数上限）；不同参数的合法推进每个指纹只出现一次，不会被误伤。
-        // 出现真实业务工具即清零。
+        // 控制循环按累计而不是连续相同来数；出现真实业务工具即清零。
         final Map<String, Integer> controlSeen = new LinkedHashMap<String, Integer>();
         int suppressedControlLoops = 0;
         List<StopGate.Receipt> stopReceipts=new ArrayList<StopGate.Receipt>();
-        StopGate.Progress stopProgress=new StopGate.Progress();
-        StopGate.ReviewMemo stopMemo=new StopGate.ReviewMemo();
+        ToolLoopDetector loopDetector=new ToolLoopDetector();com.minion.core.tools.system.SleepInhibitor.Lease sleepLease=null;
+        StopGate.Progress stopProgress=new StopGate.Progress();StopGate.ReviewMemo stopMemo=new StopGate.ReviewMemo();
         final int stopHistoricalEvidenceCount=session.taskState.evidence.size();
         StopGate.Decision lastDecision=null, approved=null;   // WP21：最后一次门禁判定 / 被放行的判定，收尾时归成 TerminalDecision
         executionGuard.setReadOnlyTurn(executionMode.readOnlyTurn());
         try {
             while (!interrupted) {
+                sleepLease=sleepLease(sleepLease,scheduledTurn,rounds,start);
                 if(runtimeJobWait.isCancelled())runtimeJobWait=new RuntimeJobCancellation();
                 drainSupplements();
                 String jobProblem=awaitForegroundJobs();
@@ -2995,7 +3013,9 @@ public class AgentLoop {
                 malformedToolRecoveries = 0;
                 rounds++;
 
-                dispatchToolBatch(response.toolCalls, response.finish, requestToolProfile, stopReceipts, stopProgress, reportTools);
+                ToolLoopDetector.Decision loopDecision=dispatchToolBatch(response.toolCalls, response.finish, requestToolProfile,
+                        stopReceipts, stopProgress, reportTools, loopDetector);
+                if(loopDecision.level==ToolLoopDetector.Level.BREAK){exitCode="tool_loop";exitReason=loopDecision.message;ui.onError(loopDecision.message);break;}
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -3007,6 +3027,7 @@ public class AgentLoop {
             ui.onError("异常: " + e.getMessage());
         } finally {
             executionGuard.setReadOnlyTurn(false);
+            if(sleepLease!=null)sleepLease.close();
             settleChildrenAfterFailedTurn(taskCompleted,exitCode); endComputerUseOverlay();
         }
         finishTurn(taskCompleted, exitCode, exitReason, rounds, start, reportFromIndex, reportTools, reportSessionId, reportTaskId,

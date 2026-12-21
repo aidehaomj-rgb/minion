@@ -192,7 +192,7 @@ public final class TerminalDecision {
             d.terminalState = UNKNOWN;
             d.reasonCode = "side_effect_unknown";
             exit(d, RESUME_MANUAL, "不自动重放：用只读方式核对实际副作用，再用 AgentControl verify_step 登记结论");
-        } else if ("control_loop".equals(code) || "repetition".equals(code) || "output_length".equals(code)
+        } else if ("control_loop".equals(code) || "tool_loop".equals(code) || "repetition".equals(code) || "output_length".equals(code)
                 || "model_silent".equals(code)) {
             d.terminalState = PAUSED_NO_PROGRESS;
             d.reasonCode = "model_silent".equals(code) ? "empty_output" : code;

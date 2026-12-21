@@ -5,6 +5,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /** Keep full tool output on disk; send a bounded preview and a real Read-able pointer. */
 public final class ToolOutputStore {
@@ -33,5 +34,48 @@ public final class ToolOutputStore {
                 return output;
         } catch (RuntimeException ignored) { }
         return forContext(output);
+    }
+
+    public static final long DEFAULT_RETENTION_MS=TimeUnit.DAYS.toMillis(3);
+    public static int cleanup(Path workDir) { return cleanup(workDir,DEFAULT_RETENTION_MS); }
+    /** 不跟随符号链接或 junction；subagent 输出属于一次性记录，整个目录清空。 */
+    public static int cleanup(Path workDir,long retentionMs) {
+        if(workDir==null)return 0;
+        Path root=workDir.toAbsolutePath().normalize().resolve(".minion/tool-results");
+        long cutoff=System.currentTimeMillis()-Math.max(0L,retentionMs);
+        try {
+            if(unsafe(root)||!Files.isDirectory(root,java.nio.file.LinkOption.NOFOLLOW_LINKS))return 0;
+            return cleanDirectory(root,cutoff,true,false); }
+        catch(java.io.IOException|RuntimeException ignored) { return 0; }
+    }
+    private static int cleanDirectory(Path directory,long cutoff,boolean root,boolean disposable) throws java.io.IOException {
+        int deleted=0;
+        try(java.nio.file.DirectoryStream<Path> entries=Files.newDirectoryStream(directory)) {
+            for(Path entry:entries) {
+                if(unsafe(entry))continue;
+                String name=entry.getFileName().toString();
+                if(Files.isDirectory(entry,java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    deleted+=cleanDirectory(entry,cutoff,false,disposable||name.startsWith("subagent-"));
+                } else {
+                    boolean txt=name.toLowerCase(java.util.Locale.ROOT).endsWith(".txt");
+                    if(disposable||(txt&&Files.getLastModifiedTime(entry).toMillis()<cutoff)) {
+                        try{if(Files.deleteIfExists(entry))deleted++;}catch(java.io.IOException ignored){}
+                    }
+                }
+            }
+        }
+        if(!root)try{if(Files.deleteIfExists(directory))deleted++;}catch(java.io.IOException ignored){}
+        return deleted;
+    }
+    private static boolean unsafe(Path path) throws java.io.IOException {
+        return Files.isSymbolicLink(path)||Files.readAttributes(path,java.nio.file.attribute.BasicFileAttributes.class,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS).isOther();
+    }
+    public static void cleanupAsync(final Path workDir) {
+        Thread cleaner=new Thread(new Runnable() {
+            @Override public void run() { cleanup(workDir); }
+        },"minion-tool-output-cleanup");
+        cleaner.setDaemon(true);
+        cleaner.start();
     }
 }

@@ -80,7 +80,7 @@ public class BrowserAutomationGrantTest {
 
     // ---------- 范围 ----------
 
-    private static final String[] LOOKING = {"open", "back", "refresh", "status", "snapshot", "ax_snapshot", "table", "table_export",
+    private static final String[] LOOKING = {"open", "back", "refresh", "status", "snapshot", "ax_snapshot", "ax_find", "table", "table_export",
             "links", "extract_content", "read_all", "help", "network_idle", "wait", "wait_selector", "wait_text", "wait_url", "wait_gone", "download_setup", "download_status",
             "download_wait", "tabs", "new_tab", "switch_tab", "scroll", "scroll_into_view", "text",
             "site_list", "site_get", "flow_list", "flow_get", "ensure_login", "manual_takeover"};

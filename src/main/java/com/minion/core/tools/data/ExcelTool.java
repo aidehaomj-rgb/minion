@@ -47,7 +47,7 @@ public class ExcelTool implements Tool {
     }
     @Override public boolean isHighRisk(JsonObject args) {
         String action = text(args, "action").toLowerCase(Locale.ROOT);
-        if (!isWriteAction(action)) return false;
+        if (!writeAction(action)) return false;
         String output = text(args, "outputPath");
         return output.isEmpty() || Files.exists(resolve(output));
     }
@@ -93,7 +93,7 @@ public class ExcelTool implements Tool {
         }
 
         Path output = null;
-        if (isWriteAction(action)) {
+        if (writeAction(action)) {
             String value = text(args, "outputPath");
             if (value.isEmpty()) return ToolResult.error(action + " 需要 outputPath；为保护原文件不默认覆盖");
             output = resolve(value);
@@ -136,7 +136,7 @@ public class ExcelTool implements Tool {
     private Path resolve(String raw) { return PathsGuard.resolve(workspace.cwd().toString(), raw).toAbsolutePath().normalize(); }
     private boolean insideWorkspace(Path p) { return PathsGuard.inside(workspace.workDir(), p.toAbsolutePath().normalize()); }
     private static boolean supportedInput(Path p) { String e=extension(p.getFileName().toString()); return "xlsx".equals(e)||"xls".equals(e)||"xlsm".equals(e)||"csv".equals(e)||"tsv".equals(e); }
-    private static boolean isWriteAction(String a) { return "patch_cells".equals(a)||"reconcile".equals(a)||"csv_chunk".equals(a)||"write".equals(a)||"append".equals(a)||"merge".equals(a)||"pivot".equals(a)||"groupby".equals(a)||"export".equals(a)||"chart".equals(a); }
+    public static boolean writeAction(String a) { return "patch_cells".equals(a)||"reconcile".equals(a)||"csv_chunk".equals(a)||"write".equals(a)||"append".equals(a)||"merge".equals(a)||"pivot".equals(a)||"groupby".equals(a)||"export".equals(a)||"chart".equals(a); }
     private static String text(JsonObject o,String k) {return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():"";}
 
     private static int integer(JsonObject o, String k, int d) { return ToolArguments.integer(o, k, d); }

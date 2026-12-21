@@ -72,10 +72,14 @@ public final class DocumentTool implements Tool {
         schema.getAsJsonObject("properties").getAsJsonObject("fontPath").addProperty("description","pdf_ocr可选：支持识别语言的TTF字体；中文环境建议指定黑体/微软雅黑TTF，不联网下载字体");
         return schema;
     }
+    static final List<String> WRITE_ACTIONS=Collections.unmodifiableList(Arrays.asList(
+            "pdf_merge","pdf_split","pdf_pages","pdf_ocr","pdf_bookmarks","pdf_extract_images","pdf_redact","pdf_table",
+            "docx_create","docx_replace","docx_template","docx_mail_merge","docx_compare","docx_report","docx_patch","docx_format",
+            "pptx_create","pptx_report","pptx_patch","office_preview","office_convert","office_batch_convert"));
+    public static boolean writeAction(String action){return action!=null&&WRITE_ACTIONS.contains(action.trim().toLowerCase(Locale.ROOT));}
     @Override public boolean isHighRisk(JsonObject args) {
         String a=text(args,"action").toLowerCase(Locale.ROOT);
-        if (!(a.contains("create")||a.contains("replace")||a.equals("pdf_merge")||a.equals("pdf_split")||a.equals("pdf_pages")||a.equals("pdf_ocr")||a.equals("pptx_report")
-                ||a.equals("pptx_patch")||a.equals("docx_template")||a.equals("docx_report")||a.equals("docx_mail_merge")||a.equals("docx_compare")||a.equals("docx_patch")||a.equals("docx_format")||a.equals("pdf_bookmarks")||a.equals("pdf_extract_images")||a.equals("pdf_redact")||a.equals("pdf_table")||a.equals("office_preview")||a.equals("office_convert")||a.equals("office_batch_convert"))) return false;
+        if (!writeAction(a)) return false;
         String out=text(args,"outputPath");
         return out.isEmpty()||Files.exists(resolve(out))
                 ||(a.equals("docx_report")&&Files.exists(resolve(out+".material-state.json")));
