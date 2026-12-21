@@ -79,9 +79,9 @@ public class ShellAnalyzerAdversarialTest {
         assertTrue(ps.analyze("ipconfig").readOnly);
         assertTrue(ps.analyze("Get-Service | Where-Object {$_.Status -eq 'Running'}").readOnly);
         assertTrue(ps.analyze("Select-String -Path *.log -Pattern 'ERROR'").readOnly);
-        // java/git 白名单（开发常用）
-        assertTrue(ps.analyze("java -version").readOnly);
-        assertTrue(ps.analyze("git status").readOnly);
+        // 通用开发命令可执行任意构建/脚本，不按程序名当只读
+        assertFalse(ps.analyze("java -version").readOnly);
+        assertFalse(ps.analyze("git status").readOnly);
     }
 
     @Test public void ps_readonlyWithRedirectionIsNotReadonly() {
@@ -156,8 +156,8 @@ public class ShellAnalyzerAdversarialTest {
         assertTrue(cmd.analyze("systeminfo").readOnly);
         assertTrue(cmd.analyze("echo hello").readOnly);
         assertTrue(cmd.analyze("findstr /i \"error\" log.txt").readOnly);
-        assertTrue(cmd.analyze("java -version").readOnly);
-        assertTrue(cmd.analyze("git status").readOnly);
+        assertFalse(cmd.analyze("java -version").readOnly);
+        assertFalse(cmd.analyze("git status").readOnly);
     }
 
     @Test public void cmd_readonlyWithRedirectionNotReadonly() {

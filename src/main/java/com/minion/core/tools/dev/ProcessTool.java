@@ -141,7 +141,29 @@ public final class ProcessTool implements Tool {
         schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("description","显式前台 one-shot；默认 false，不自动重试/重启");
         return schema;
     }
-    @Override public boolean isHighRisk(JsonObject args){String a=text(args,"action").toLowerCase(Locale.ROOT);return "start".equals(a)||"stop".equals(a)||"clean".equals(a);}
+    @Override public boolean isHighRisk(JsonObject args){
+        if(args==null)return false;
+        if(args.has("action")&&!args.get("action").isJsonPrimitive())return true;
+        String a=text(args,"action").toLowerCase(Locale.ROOT);
+        if("start".equals(a)&&args.has("command")&&!args.get("command").isJsonPrimitive())return true;
+        return "start".equals(a)||"stop".equals(a)||"clean".equals(a);
+    }
+    @Override public String riskDetail(JsonObject args){
+        if(!isHighRisk(args))return null;
+        String action=text(args,"action");
+        if(!"start".equals(action))return "进程 "+action+" 会改变本机运行状态";
+        if(args.has("command")&&!args.get("command").isJsonPrimitive())return "command 必须是标量，已按高危处理";
+        String command=text(args,"command");
+        java.util.LinkedHashSet<String> reasons=new java.util.LinkedHashSet<String>();
+        if(com.minion.core.tools.DangerousCommands.isDangerous(command))reasons.add("命中危险命令清单");
+        if(isWindows()) {
+            reasons.addAll(new com.minion.core.security.cmd.CmdCommandAnalyzer().analyze(command).reasons);
+            String lower=command.toLowerCase(Locale.ROOT);
+            if(lower.contains("powershell")||lower.contains("pwsh"))
+                reasons.addAll(new com.minion.core.security.powershell.PowerShellCommandAnalyzer().analyze(command).reasons);
+        }
+        return reasons.isEmpty()?"启动本机后台进程":"启动后台进程："+String.join("；",reasons);
+    }
 
     // Intentionally NOT synchronized: a wait must never prevent status/stop/revision events.
     @Override public ToolResult execute(JsonObject args) throws Exception {
@@ -292,7 +314,7 @@ public final class ProcessTool implements Tool {
                 +(r.detail==null?"":"\n"+r.detail)+"\n"+r.description;
     }
     private static boolean isWindows(){return System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win");}
-    private static String text(JsonObject o,String k){return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():"";}
+    private static String text(JsonObject o,String k){return o!=null&&o.has(k)&&o.get(k).isJsonPrimitive()?o.get(k).getAsString():"";}
     private static int integer(JsonObject o,String k,int d){return ToolArguments.integer(o,k,d);}
     private static long longValue(JsonObject o,String k,long d){return ToolArguments.longVal(o,k,d);}
     private static boolean bool(JsonObject o,String k,boolean d){

@@ -783,12 +783,10 @@ public class SubAgentLoop {
                 java.util.List<Message> imageContexts = new java.util.ArrayList<Message>();
                 boolean toolCircuitOpen=false;
                 ToolLoopDetector.Decision loopDecision=ToolLoopDetector.Decision.NONE;
-                for (ToolCall call : toolCalls[0]) {
-                    if(System.currentTimeMillis()>=deadlineAtMillis){
-                        ui.onError("子 agent 达到独立执行时限，工具批未完成");
-                        return fail("子 agent 执行超时，未完成");
-                    }
-                    ToolResult result = runOneTool(call);
+                List<ToolResult> batchResults=executeToolBatch(toolCalls[0]);
+                if(batchResults==null)return cancelled?interruptedResult():fail("子 agent 执行超时，未完成");
+                for (int callIndex=0;callIndex<toolCalls[0].size();callIndex++) {
+                    ToolCall call=toolCalls[0].get(callIndex);ToolResult result=batchResults.get(callIndex);
                     ToolLoopDetector.Decision detected=loopDetector.observe(call,result);
                     if(detected.level.ordinal()>loopDecision.level.ordinal())loopDecision=detected;
                     // 每个工具返回都算一次进展：一批里有多个长工具时，主 Agent 看到的空闲时长不会从整批开始算
@@ -1277,6 +1275,31 @@ public class SubAgentLoop {
         if (args.has("command") && args.get("command").isJsonPrimitive()) return tool.name() + " → " + args.get("command").getAsString();
         if (args.has("path") && args.get("path").isJsonPrimitive()) return tool.name() + " → " + args.get("path").getAsString();
         return tool.name();
+    }
+
+    /** 只读波次最多两路；未知、写入、MCP 与浏览器动作由调度器保持串行。 */
+    private List<ToolResult> executeToolBatch(List<ToolCall> calls) throws InterruptedException {
+        java.util.concurrent.ExecutorService workers=null;
+        try {
+            ToolBatchScheduler scheduler=new ToolBatchScheduler(new ToolSchedulingPolicy(2,1000,2));
+            List<ToolResult> results=new ArrayList<ToolResult>();
+            for(List<ToolCall> stage:scheduler.plan(calls)) {
+                if(cancelled||Thread.currentThread().isInterrupted()||System.currentTimeMillis()>=deadlineAtMillis)return null;
+                if(stage.size()==1){results.add(runOneTool(stage.get(0)));continue;}
+                if(workers==null)workers=java.util.concurrent.Executors.newFixedThreadPool(2,r->{
+                    Thread thread=new Thread(r,"minion-child-read");thread.setDaemon(true);return thread;});
+                java.util.List<java.util.concurrent.Future<ToolResult>> futures=scheduler.submit(stage,workers,this::runOneTool);
+                for(java.util.concurrent.Future<ToolResult> future:futures) {
+                    if(cancelled||Thread.currentThread().isInterrupted()||System.currentTimeMillis()>=deadlineAtMillis){
+                        for(java.util.concurrent.Future<ToolResult> item:futures)item.cancel(true);return null;
+                    }
+                    try { ToolResult result=future.get();results.add(result==null?ToolResult.error("工具返回空结果"):result); }
+                    catch(java.util.concurrent.CancellationException stopped){return null;}
+                    catch(java.util.concurrent.ExecutionException failed){results.add(ToolResult.error("工具执行异常，副作用待核对"));}
+                }
+            }
+            return results;
+        } finally {if(workers!=null)workers.shutdownNow();}
     }
 
     /** 单工具执行：任何异常均转为错误 ToolResult，单个工具失败不终止整个子 agent */

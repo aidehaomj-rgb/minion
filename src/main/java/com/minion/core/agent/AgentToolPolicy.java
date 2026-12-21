@@ -11,7 +11,7 @@ public final class AgentToolPolicy {
     /** 代码子任务在自己的 git worktree 里执行（requiresMerge）：可以在 worktree 内跑编译 / 测试自测，口径见 {@link WorktreeCommandPolicy} */
     private final boolean worktreeCommands;
     /** 隔离输出目录下可见的内置文件工具（skill 是 W13 的只读版本：正文作为工具结果返回，不写任何东西） */
-    private static final List<String> ISOLATED_FILE_TOOLS=Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","artifactverification","skill");
+    private static final List<String> ISOLATED_FILE_TOOLS=Arrays.asList("read","viewimage","glob","grep","codeindex","files","structuredoutput","write","edit","multiedit","applypatch","document","excel","artwork","chart","knowledge","todowrite","todoread","artifactverification","skill");
     private static final Set<String> BLOCKED = new HashSet<String>(Arrays.asList(
             // skill 不在这里：W13 起子 Agent 可以只读加载技能（SubAgentLoop.skillLoader；没有加载器的入口仍按禁用处理）
             "task","context","memory","agentcontrol","askuserquestion","permission","secrets","update","discovertools","runtimejobs",

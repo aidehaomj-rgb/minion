@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -125,18 +126,27 @@ public class BashTool implements Tool {
 
     @Override
     public boolean isHighRisk(JsonObject args) {
-        if (!args.has("command")) return false;
-        String command = args.get("command").getAsString();
-        // v2.4 §4.4：DangerousCommands 保留为 deny 补充层；分析器覆盖注入/展开/续行/heredoc 等面。
-        // bash.analyzer.enabled=true（默认，安全修复例外）：too-complex/parse-failed/校验器命中 → 高危。
-        if (config != null && config.bashAnalyzerEnabled() == false)
-            return DangerousCommands.isDangerous(command);
-        com.minion.core.security.bash.BashCommandAnalyzer.Analysis a = analyzer().analyze(command);
-        if (DangerousCommands.isDangerous(command) || a.asks()) return true;
-        // 与主流一致：交互执行时只有只读命令免确认。以前只拦“黑名单 + 分析器告警”，其余一律放行——
-        // curl -d @.env、pip install、move/copy、mvn、node 这类都会零确认直接跑。后台子 Agent 这类非交互路径
-        // 没法弹确认（问 = 拒），沿用“只拦告警类”，否则它们连 mvn test、python 脚本都跑不了（2026-12-02 审查）
-        return !a.readOnly && !com.minion.core.tools.confirm.ConfirmGate.isNonInteractive();
+        if (args==null||!args.has("command")) return false;
+        if(!args.get("command").isJsonPrimitive())return true;
+        String command;
+        try{command=args.get("command").getAsString();}catch(RuntimeException malformed){return true;}
+        boolean highRisk;
+        if (config != null && !config.bashAnalyzerEnabled())highRisk=DangerousCommands.isDangerous(command);
+        else {
+            com.minion.core.security.bash.BashCommandAnalyzer.Analysis a = analyzer().analyze(command);
+            highRisk=DangerousCommands.isDangerous(command)||a.asks()
+                    ||(!a.readOnly&&!com.minion.core.tools.confirm.ConfirmGate.isNonInteractive());
+        }
+        if(highRisk)return true;
+        return System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win")
+                &&windowsAnalyzerRisk(command,findGitBash()==null);
+    }
+    static boolean windowsAnalyzerRisk(String command,boolean cmdFallback) {
+        String lower=command.toLowerCase(Locale.ROOT);
+        boolean cmd=cmdFallback||lower.contains("cmd /c")||lower.contains("cmd.exe");
+        boolean ps=lower.contains("powershell")||lower.contains("pwsh");
+        if(cmd&&new com.minion.core.security.cmd.CmdCommandAnalyzer().analyze(command).dangerous)return true;
+        return ps&&new com.minion.core.security.powershell.PowerShellCommandAnalyzer().analyze(command).dangerous;
     }
 
     private com.minion.core.security.bash.BashCommandAnalyzer analyzer;

@@ -34,10 +34,10 @@ public final class PowerShellCommandAnalyzer {
     private static final String[] DANGEROUS = {
         // 代码执行
         "invoke-expression", "\\biex\\b", "invoke-command", "\\bicm\\b",
-        "-encodedcommand", "\\b-enc\\b",
+        "(?:^|\\s)-(?:e|ec|en|enc|encodedcommand)(?:\\s|$)",
         "frombase64string", "frombase32string",
         "add-type", "rundll32", "regsvr32", "mshta", "certutil.*-(urlcache|decode)",
-        "[system.", "[reflection.", "[microsoft.powershell.",
+        "\\[system\\.", "\\[reflection\\.", "\\[microsoft\\.powershell\\.",
         "system.net.webclient", "downloadfile", "downloaddata",
         "invoke-webrequest.*-outfile", "invoke-restmethod.*-outfile",
         // 进程/作业
@@ -58,7 +58,7 @@ public final class PowerShellCommandAnalyzer {
     // ==================== 混淆/写入层 ====================
 
     private static final String[] OBFUSCATION_WRITE = {
-        "-encodedcommand", "\\b-enc\\b", "-e\\s+-", "-w\\s+hidden", "-noprofile",
+        "(?:^|\\s)-(?:e|ec|en|enc|encodedcommand)(?:\\s|$)", "-w\\s+hidden", "-noprofile",
         "frombase64string", "frombase32string",
         "`[a-z]", "\\[char\\]", "\\[convert\\]",
         "\\$\\(", "\\$\\{",         // 子表达式
@@ -98,9 +98,16 @@ public final class PowerShellCommandAnalyzer {
     private static final Set<String> READONLY_EXECUTABLES = new HashSet<String>(Arrays.asList(
         "whoami", "hostname", "ipconfig", "ping", "tracert", "nslookup", "netstat",
         "tasklist", "systeminfo", "ver", "vol", "time", "date", "chcp",
-        "find", "findstr", "sort", "more", "tree", "title", "color", "prompt",
-        "java", "python", "node", "git", "mvn", "npm"
+        "find", "findstr", "sort", "more", "tree", "title", "color", "prompt"
     ));
+
+    private static final Pattern[] DANGEROUS_PATTERNS=compile(DANGEROUS);
+    private static final Pattern[] WRITE_PATTERNS=compile(OBFUSCATION_WRITE);
+    private static Pattern[] compile(String[] expressions) {
+        Pattern[] out=new Pattern[expressions.length];
+        for(int i=0;i<expressions.length;i++)out[i]=Pattern.compile(expressions[i],Pattern.CASE_INSENSITIVE);
+        return out;
+    }
 
     public Analysis analyze(String command) {
         if (command == null || command.trim().isEmpty())
@@ -110,18 +117,18 @@ public final class PowerShellCommandAnalyzer {
         List<String> reasons = new ArrayList<String>();
         boolean dangerous = false;
 
-        for (String p : DANGEROUS) {
-            if (matches(lower, p)) {
+        for (Pattern p : DANGEROUS_PATTERNS) {
+            if (p.matcher(lower).find()) {
                 dangerous = true;
-                reasons.add(describe(p));
+                reasons.add(describe(p.pattern()));
             }
         }
 
         boolean writeOrObfuscation = false;
-        for (String p : OBFUSCATION_WRITE) {
-            if (matches(lower, p)) {
+        for (Pattern p : WRITE_PATTERNS) {
+            if (p.matcher(lower).find()) {
                 writeOrObfuscation = true;
-                reasons.add(describe(p));
+                reasons.add(describe(p.pattern()));
             }
         }
 
@@ -157,14 +164,6 @@ public final class PowerShellCommandAnalyzer {
             reasons.add("未匹配只读白名单（fail-closed 默认询问）");
 
         return new Analysis(readOnly, dangerous, reasons);
-    }
-
-    private static boolean matches(String text, String pattern) {
-        try {
-            return Pattern.compile(pattern, Pattern.CASE_INSENSITIVE).matcher(text).find();
-        } catch (Exception e) {
-            return text.contains(pattern);
-        }
     }
 
     private static String describe(String pattern) {

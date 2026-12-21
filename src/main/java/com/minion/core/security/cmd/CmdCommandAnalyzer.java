@@ -80,30 +80,38 @@ public final class CmdCommandAnalyzer {
         "dir", "cd", "type", "echo", "more", "tree", "find", "findstr", "sort",
         "whoami", "hostname", "ipconfig", "ping", "tracert", "nslookup", "netstat",
         "tasklist", "systeminfo", "ver", "vol", "time", "date", "chcp",
-        "title", "color", "prompt", "path",
-        "java", "python", "node", "git", "mvn", "npm"
+        "title", "color", "prompt", "path"
     ));
+
+    private static final Pattern[] DANGEROUS_PATTERNS=compile(DANGEROUS);
+    private static final Pattern[] WRITE_PATTERNS=compile(OBFUSCATION_WRITE);
+    private static Pattern[] compile(String[] expressions) {
+        Pattern[] out=new Pattern[expressions.length];
+        for(int i=0;i<expressions.length;i++)out[i]=Pattern.compile(expressions[i],Pattern.CASE_INSENSITIVE);
+        return out;
+    }
 
     public Analysis analyze(String command) {
         if (command == null || command.trim().isEmpty())
             return new Analysis(true, false, new ArrayList<String>());
 
         String lower = command.toLowerCase(Locale.ROOT);
+        String deobfuscated=lower.replace("^","");
         List<String> reasons = new ArrayList<String>();
         boolean dangerous = false;
 
-        for (String p : DANGEROUS) {
-            if (matches(lower, p)) {
+        for (Pattern p : DANGEROUS_PATTERNS) {
+            if (p.matcher(deobfuscated).find()) {
                 dangerous = true;
-                reasons.add(describe(p));
+                reasons.add(describe(p.pattern()));
             }
         }
 
         boolean writeOrObfuscation = false;
-        for (String p : OBFUSCATION_WRITE) {
-            if (matches(lower, p)) {
+        for (Pattern p : WRITE_PATTERNS) {
+            if (p.matcher(lower).find()) {
                 writeOrObfuscation = true;
-                reasons.add(describe(p));
+                reasons.add(describe(p.pattern()));
             }
         }
 
@@ -138,14 +146,6 @@ public final class CmdCommandAnalyzer {
             reasons.add("未匹配只读白名单（fail-closed 默认询问）");
 
         return new Analysis(readOnly, dangerous, reasons);
-    }
-
-    private static boolean matches(String text, String pattern) {
-        try {
-            return Pattern.compile(pattern, Pattern.CASE_INSENSITIVE).matcher(text).find();
-        } catch (Exception e) {
-            return text.contains(pattern);
-        }
     }
 
     private static String describe(String pattern) {

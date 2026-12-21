@@ -422,9 +422,14 @@ final class ChildOrchestrationFacade {
         }
     }
 
+    static boolean returnAfterBackgroundChildChange(String mode,boolean hadChildren,boolean allStillPresent) {
+        return !"all".equals(mode)&&hadChildren&&!allStillPresent;
+    }
+
     /** 有界等待后台子任务结束（当前任务）；可被中断。任一后台子任务出表、或协调队列里有需要处理的记录就提前醒，把剩余预算留给协调队列。
      *  用户补充、用户停止、会话关闭同样立即返回（剩下的交给调用方在安全点处理），不在剩余预算里空转。 */
-    void waitBackgroundChildren(long timeoutMillis) throws InterruptedException {
+    void waitBackgroundChildren(long timeoutMillis) throws InterruptedException { waitBackgroundChildren(timeoutMillis,"any"); }
+    void waitBackgroundChildren(long timeoutMillis,String mode) throws InterruptedException {
         long started = System.nanoTime();
         String outcome = "settled";
         try {
@@ -439,7 +444,7 @@ final class ChildOrchestrationFacade {
                 long remain = TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());
                 if (remain <= 0) { outcome = "timeout"; return; }
                 ChildTaskHost host=agentLoop.childHost;
-                if(host!=null&&host.matches()&&host.hasRecords()&&!host.onlyExecuting()) { outcome = "coordinator"; return; }
+                if("any".equals(mode)&&host!=null&&host.matches()&&host.hasRecords()&&!host.onlyExecuting()) { outcome = "coordinator"; return; }
                 awaitBackgroundChange(remain);
                 if (agentLoop.backgroundClosed) { outcome = "closing"; return; }
                 if (agentLoop.interrupted || Thread.currentThread().isInterrupted()) { outcome = "interrupted"; return; }
@@ -447,7 +452,8 @@ final class ChildOrchestrationFacade {
                 synchronized (agentLoop.backgroundLock) {
                     // 进来之后有后台子任务出表：立即返回，不等还在跑的其余几个（开发说明 §6.6 的门禁场景「一个完成立即继续」）。
                     // awaitBackgroundChange 自己也是这样醒的；这里不接住的话，外层循环会拿剩下的任务再等一遍，直到全部返回或超时
-                    if (!before.isEmpty() && !agentLoop.backgroundChildren.keySet().containsAll(before)) { outcome = "child_returned"; return; }
+                    if (returnAfterBackgroundChildChange(mode,!before.isEmpty(),
+                            agentLoop.backgroundChildren.keySet().containsAll(before))) { outcome = "child_returned"; return; }
                 }
             }
         } finally {
@@ -1171,7 +1177,9 @@ final class ChildOrchestrationFacade {
             budget=ToolArguments.longVal(args,"timeoutMillis",budget);
             budget=Math.max(0,Math.min(30000,budget));
             long end=System.currentTimeMillis()+budget;
-            waitBackgroundChildren(budget);
+            String mode=ToolArguments.text(args,"mode","any").trim().toLowerCase(java.util.Locale.ROOT);
+            if(!"any".equals(mode)&&!"all".equals(mode))return ToolResult.errorWithoutSideEffects("child_wait.mode 仅支持 any/all");
+            waitBackgroundChildren(budget,mode);
             args=args.deepCopy();args.addProperty("timeoutMillis",Math.max(0,end-System.currentTimeMillis()));
         }
         ChildTaskHost host=agentLoop.coordination();
