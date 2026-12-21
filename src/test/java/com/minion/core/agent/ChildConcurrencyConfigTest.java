@@ -146,13 +146,12 @@ public class ChildConcurrencyConfigTest {
     /** Win7 内网适配开发文档 T5：描述里的上限此前写死 0..2，实现允许 0..agent.childConcurrency，模型会低估可用容量 */
     @Test public void descriptionQuotesTheConfiguredCapacityMaximum() throws Exception {
         AgentLoop three = rig(3), four = rig(4);
-        String described = new com.minion.core.tools.AgentControlTool(three, new Workspace(tmp.getRoot().getPath())).description();
+        com.minion.core.tools.AgentControlTool control=new com.minion.core.tools.AgentControlTool(three,new Workspace(tmp.getRoot().getPath()));
+        JsonObject helpArgs=new JsonObject();helpArgs.addProperty("action","help");helpArgs.addProperty("topic","children");
+        String described=control.execute(helpArgs).output;
         assertTrue(described, described.contains("child_capacity(capacity=0..3)"));
-        String schemaText = new com.minion.core.tools.AgentControlTool(three, new Workspace(tmp.getRoot().getPath()))
-                .schema().get("description").getAsString();
-        assertTrue(schemaText, schemaText.contains("child_capacity(capacity=0..3)"));
         four.childConcurrency = 4;
-        String wider = new com.minion.core.tools.AgentControlTool(four, new Workspace(tmp.getRoot().getPath())).description();
+        String wider = new com.minion.core.tools.AgentControlTool(four, new Workspace(tmp.getRoot().getPath())).execute(helpArgs).output;
         assertTrue(wider, wider.contains("child_capacity(capacity=0..4)"));
     }
 

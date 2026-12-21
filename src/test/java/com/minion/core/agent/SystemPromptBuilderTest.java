@@ -51,7 +51,7 @@ public class SystemPromptBuilderTest {
         assertTrue(p.contains("分工按输入体量切分"));
         assertTrue(p.contains("缩小该分工的体量后重派"));
         String description = new com.minion.core.tools.TaskTool((AgentLoop) null).description();
-        assertTrue(description.contains("分工按输入体量切分"));
+        assertTrue(description.contains("按输入体量切分"));
         assertTrue(description.contains("output_limit"));
     }
 

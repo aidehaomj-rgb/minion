@@ -223,8 +223,8 @@ public class BrowserSubagentDispatchTest {
             TaskTool tool = new TaskTool(r.loop);
             assertTrue(tool.description(), tool.description().contains("subagent_type=\"browser\""));
             String param = tool.schema().getAsJsonObject("properties").getAsJsonObject("subagent_type").get("description").getAsString();
-            assertTrue(param, param.contains("browser = 浏览器专用子 agent") && param.contains("run_in_background=true")
-                    && param.contains("主对话只收它的结论"));
+            assertTrue(param, param.contains("browser=网页专用") && param.contains("run_in_background=true"));
+            assertTrue("返回格式要求仍在工具说明里",tool.description().contains("返回格式"));
         } finally { r.loop.shutdown(); }
     }
 }

@@ -28,7 +28,8 @@ public class DbTool implements Tool, AutoCloseable {
         if (args == null || !args.has("full")) return false;
         try {
             JsonElement e = args.get("full");
-            if (e.isJsonPrimitive() && e.getAsJsonPrimitive().isBoolean()) return e.getAsBoolean();
+            if(!e.isJsonPrimitive())return false;
+            if (e.getAsJsonPrimitive().isBoolean()) return e.getAsBoolean();
             return Boolean.parseBoolean(e.getAsString().trim());
         } catch (RuntimeException ignored) {
             return false;
@@ -48,6 +49,8 @@ public class DbTool implements Tool, AutoCloseable {
     private final DbExecutor executor;
     private final Path tmpDir;
     private final DbAsyncJobs async;
+    private final com.minion.core.tools.Workspace workspace;
+    private final com.minion.core.checkpoint.CheckpointStore checkpoints;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public DbTool(DbType type, DbConfig config, Path tmpDir) {
@@ -56,15 +59,20 @@ public class DbTool implements Tool, AutoCloseable {
 
     /** 包内注入点仅供测试；生产与异步均执行同一个 DbExecutor.query。 */
     DbTool(DbType type, DbConfig config, Path tmpDir, DbExecutor executor) {
-        this.type = type;
-        this.config = config;
-        this.executor = executor;
-        this.tmpDir = tmpDir;
+        this(type,config,tmpDir,executor,null,null);
+    }
+    public DbTool(DbType type,DbConfig config,Path tmpDir,com.minion.core.tools.Workspace workspace,
+                  com.minion.core.checkpoint.CheckpointStore checkpoints) {
+        this(type,config,tmpDir,new DbExecutor(tmpDir),workspace,checkpoints);
+    }
+    private DbTool(DbType type,DbConfig config,Path tmpDir,DbExecutor executor,com.minion.core.tools.Workspace workspace,
+                   com.minion.core.checkpoint.CheckpointStore checkpoints) {
+        this.type=type;this.config=config;this.executor=executor;this.tmpDir=tmpDir;this.workspace=workspace;this.checkpoints=checkpoints;
         this.async = new DbAsyncJobs(type, executor, tmpDir);
     }
 
     /** 新 session 使用独立执行器/活句柄，沿用插件配置引用和已授权 tmp；不继承绑定。 */
-    public DbTool freshForSession() { return new DbTool(type, config, tmpDir); }
+    public DbTool freshForSession() { return new DbTool(type, config, tmpDir, workspace, checkpoints); }
 
     /** 首次 submit 前绑定。宿主仍须在新用户 revision 调 registry.bindTask；共享 registry 不由本工具关闭。 */
     public void bind(RuntimeJobRegistry registry, Supplier<String> taskId, LongSupplier revision) {
@@ -119,6 +127,7 @@ public class DbTool implements Tool, AutoCloseable {
               .append("表结构请用 SELECT * FROM 表名 LIMIT 1 自行推断");
         }
         sb.append("。仅允许 SELECT/WITH/SHOW/DESC/DESCRIBE/EXPLAIN，禁止多语句与写操作。");
+        sb.append("。action=export 用 sql/outputPath/maxRows 流式写 UTF-8 BOM CSV，默认5万行、最多20万行/100MB；仅覆盖已有CSV需确认");
         sb.append("慢查询用 action=submit（sql/full 同 query），立即返回 jobId；")
           .append("统一注册前台 one-shot=true，由宿主等待完成事件，不要反复 status 或重复 submit。")
           .append("action=status/wait/cancel 用 jobId；wait 的 timeoutMillis 默认30000、最多86400000，")
@@ -128,8 +137,8 @@ public class DbTool implements Tool, AutoCloseable {
 
     @Override
     public JsonObject schema() {
-        JsonObject schema = SchemaGenerator.objectSchema(type.displayName() + " 只读数据库操作；query/schema/describe/submit/status/wait/cancel",
-                new String[]{"action", "sql", "table", "full", "jobId", "id", "timeoutMillis"}, new String[]{"action"});
+        JsonObject schema = SchemaGenerator.objectSchema(type.displayName() + " 数据库",
+                new String[]{"action", "sql", "table", "full", "jobId", "id", "timeoutMillis", "outputPath", "maxRows"}, new String[]{"action"});
         JsonObject props = schema.getAsJsonObject("properties");
         props.getAsJsonObject("full").addProperty("type", "boolean");
         JsonObject timeout = props.getAsJsonObject("timeoutMillis");
@@ -138,12 +147,23 @@ public class DbTool implements Tool, AutoCloseable {
         timeout.addProperty("maximum", RuntimeJobRegistry.MAX_WAIT_MILLIS);
         timeout.addProperty("description", "仅 wait；默认30000毫秒，不改变用户数据源查询超时，禁止计时轮询");
         props.getAsJsonObject("jobId").addProperty("description", "submit 返回的 jobId；status/wait/cancel 必填（兼容 id 别名）");
+        props.getAsJsonObject("maxRows").addProperty("type","integer");
         return schema;
     }
 
-    /** 只读查询不打断心流：不弹确认窗 */
     @Override
-    public boolean isHighRisk(JsonObject args) { return false; }
+    public boolean isHighRisk(JsonObject args) {
+        if(args==null)return false;
+        if(args.has("action")&&!args.get("action").isJsonPrimitive())return true;
+        String action=args.has("action")&&args.get("action").isJsonPrimitive()?args.get("action").getAsString():"";
+        if(!"export".equals(action))return false;
+        if(args.has("outputPath")&&!args.get("outputPath").isJsonPrimitive())return true;
+        if(workspace==null||!args.has("outputPath"))return false;
+        try {
+            Path output=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),args.get("outputPath").getAsString());
+            return java.nio.file.Files.exists(output);
+        } catch(RuntimeException invalid){return true;}
+    }
 
     @Override
     public ToolResult execute(JsonObject args) {
@@ -163,6 +183,7 @@ public class DbTool implements Tool, AutoCloseable {
 
     private ToolResult dispatch(JsonObject args) throws IOException, InterruptedException {
         if (args == null || !args.has("action")) return ToolResult.error("缺少 action 参数");
+        if(!args.get("action").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("action 必须是标量");
         String action = args.get("action").getAsString().trim();
         if ("status".equals(action)) return ToolResult.success(async.status(jobId(args)));
         if ("cancel".equals(action)) return async.cancel(jobId(args), "JDBC explicit cancel");
@@ -175,7 +196,7 @@ public class DbTool implements Tool, AutoCloseable {
         }
         if (closed.get()) return ToolResult.errorWithoutSideEffects("数据库工具已关闭");
         boolean submit = "submit".equals(action);
-        if (!submit && !"query".equals(action) && !"schema".equals(action) && !"describe".equals(action)) {
+        if (!submit && !"query".equals(action) && !"schema".equals(action) && !"describe".equals(action) && !"export".equals(action)) {
             // 保留同步旧接口错误文案；新增动作在 schema/description 中声明。
             return ToolResult.error("未知 action: " + action + "（支持 " + type.actionsText() + "）");
         }
@@ -187,8 +208,22 @@ public class DbTool implements Tool, AutoCloseable {
             return ToolResult.error(type.displayName() + " 插件未选择数据源，请在 设置 → 插件与工具 → "
                     + type.displayName() + " 中选择");
         }
+        if("export".equals(action)) {
+            if(workspace==null)return ToolResult.errorWithoutSideEffects("export 当前入口未配置工作区，未执行");
+            for(String key:new String[]{"sql","outputPath"})if(!args.has(key)||!args.get(key).isJsonPrimitive())
+                return ToolResult.errorWithoutSideEffects("export 需要标量 "+key);
+            Path output=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),args.get("outputPath").getAsString()).toAbsolutePath().normalize();
+            if(!output.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".csv"))
+                return ToolResult.errorWithoutSideEffects("export 仅支持 .csv");
+            ToolResult guard=com.minion.core.tools.PathsGuard.errorIfOutside(workspace.workDir(),output);if(guard!=null)return guard;
+            if(output.getParent()!=null)java.nio.file.Files.createDirectories(output.getParent());
+            if(checkpoints!=null)checkpoints.create(output,name()+".export");
+            if(args.has("maxRows")&&!args.get("maxRows").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("maxRows 必须是整数标量");
+            int maxRows=com.minion.core.tools.ToolArguments.integer(args,"maxRows",DbExecutor.DEFAULT_EXPORT_ROWS);
+            return executor.exportCsv(ds.snapshot(),type,args.get("sql").getAsString(),output,maxRows);
+        }
         if ("query".equals(action) || submit) {
-            if (!args.has("sql")) return ToolResult.error(action + " 需要 sql 参数");
+            if (!args.has("sql")||!args.get("sql").isJsonPrimitive()) return ToolResult.error(action + " 需要 sql 参数");
             String sql = args.get("sql").getAsString();
             String why = SqlGuard.check(sql);       // 第一层防护
             if (why != null) return ToolResult.error(why);

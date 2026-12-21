@@ -67,7 +67,10 @@ public class DbPlugin implements ToolPlugin {
     public List<Tool> createTools(ToolContext ctx) {
         String tmp = ctx == null ? null : ctx.tmpDir;
         List<Tool> list = new ArrayList<Tool>();
-        list.add(new DbTool(type, config, tmp == null ? null : Paths.get(tmp)));
+        com.minion.core.checkpoint.CheckpointStore checkpoints=ctx==null||ctx.workspace==null?null:
+                new com.minion.core.checkpoint.CheckpointStore(Paths.get(ctx.workspace.workDir()),
+                        Paths.get(ctx.workspace.workDir(),".minion","checkpoints",ctx.sessionId==null?"db":ctx.sessionId));
+        list.add(new DbTool(type, config, tmp == null ? null : Paths.get(tmp),ctx==null?null:ctx.workspace,checkpoints));
         return Collections.unmodifiableList(list);
     }
 

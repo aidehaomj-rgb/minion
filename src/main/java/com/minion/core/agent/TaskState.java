@@ -98,6 +98,8 @@ public final class TaskState {
         /** 子 Agent 的进展心跳（child_status 的 idleSeconds / emptyRounds）：最近一次有效进展的时刻；0 = 还没有心跳 */
         public long lastProgressAt;
         public int emptyRounds;
+        /** 单次 Task 调用可选的软轮配额；null 沿用会话默认。 */
+        public Integer maxRounds;
         public StopGate.Decision stopDecision;
         public Long revision;
         public String coordinatedStep;

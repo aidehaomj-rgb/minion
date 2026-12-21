@@ -42,7 +42,8 @@ public final class DatabaseTool implements Tool {
         if(!Arrays.asList("sqlite","odbc","sqlserver","mysql","postgresql","postgres").contains(type))return ToolResult.error("type 支持 sqlite/odbc/sqlserver/mysql/postgresql");
         String sql=text(args,"sql");String rejection=readSqlError(action,sql);
         if(rejection!=null)return ToolResult.error(rejection);
-        int limit=Math.max(1,Math.min(integer(args,"limit",200),5000));
+        int limit="export".equals(action)?Math.max(1,Math.min(integer(args,"limit",50000),200000))
+                :Math.max(1,Math.min(integer(args,"limit",200),5000));
         String connection=text(args,"connection"),connectionRef=text(args,"connectionRef");
         if(connection.isEmpty()&&!connectionRef.isEmpty()){
             if(secrets==null)return ToolResult.error("本会话未启用加密密钥库");
@@ -106,9 +107,10 @@ public final class DatabaseTool implements Tool {
           + "  else: q=\"select table_schema,table_name,column_name,data_type from information_schema.columns order by table_schema,table_name,ordinal_position\"\n"
           + "  cur.execute(q); rows=cur.fetchmany(limit); cols=[d[0] for d in cur.description]; print(json.dumps([dict(zip(cols,r)) for r in rows],ensure_ascii=False,indent=2,default=str))\n"
           + " elif action in ('query','export'):\n"
-          + "  cur.execute(sql); rows=cur.fetchmany(limit); cols=[d[0] for d in cur.description]; data=[dict(zip(cols,r)) for r in rows]\n"
-          + "  if action=='query': print(json.dumps(data,ensure_ascii=False,indent=2,default=str))\n"
-          + "  else:\n   import pandas as pd\n   d=pd.DataFrame(data); ext=os.path.splitext(out)[1].lower(); d.to_excel(out,index=False) if ext in ('.xlsx','.xls') else d.to_csv(out,index=False,encoding='utf-8-sig'); print('已导出 %d 行: %s'%(len(d),out))\n"
+          + "  cur.execute(sql); cols=[d[0] for d in cur.description]\n"
+          + "  if action=='query':\n   rows=cur.fetchmany(limit); data=[dict(zip(cols,r)) for r in rows]; print(json.dumps(data,ensure_ascii=False,indent=2,default=str))\n"
+          + "  elif out.lower().endswith('.csv'):\n   import csv\n   total=0\n   with open(out,'w',encoding='utf-8-sig',newline='') as f:\n    writer=csv.writer(f); writer.writerow(cols)\n    while total<limit:\n     rows=cur.fetchmany(min(2000,limit-total))\n     if not rows: break\n    \n     writer.writerows(rows); total+=len(rows)\n   print('已导出 %d 行: %s'%(total,out))\n"
+          + "  else:\n   import pandas as pd\n   rows=cur.fetchmany(limit); d=pd.DataFrame([dict(zip(cols,r)) for r in rows]); d.to_excel(out,index=False); print('已导出 %d 行: %s'%(len(d),out))\n"
           + " elif action=='execute':\n"
           + "  cur.execute(sql); con.commit(); print('执行成功，影响行数: '+str(cur.rowcount))\n"
           + " else: raise ValueError('action 支持 schema/query/execute/export')\n"

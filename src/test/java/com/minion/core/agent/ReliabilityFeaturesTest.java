@@ -21,11 +21,11 @@ public class ReliabilityFeaturesTest {
         Workspace w=workspace();Path root=Paths.get(w.workDir());Files.write(root.resolve("rows.json"),"[{\"x\":1},{\"x\":2}]".getBytes(StandardCharsets.UTF_8));
         Files.write(root.resolve("rows.csv"),"code,name\n001,A\n002,B\n".getBytes(StandardCharsets.UTF_8));
         Path x=root.resolve("rows.xlsx");try(ZipOutputStream z=new ZipOutputStream(Files.newOutputStream(x))){
-            zip(z,"xl/workbook.xml","<workbook><sheets><sheet name='Data' r:id='rId1'/></sheets></workbook>");
+            zip(z,"xl/workbook.xml","<workbook xmlns:r='urn:r'><sheets><sheet name='Data' r:id='rId1'/></sheets></workbook>");
             zip(z,"xl/_rels/workbook.xml.rels","<Relationships><Relationship Id='rId1' Target='worksheets/sheet1.xml'/></Relationships>");
             zip(z,"xl/worksheets/sheet1.xml","<worksheet><sheetData><row><c r='A1' t='inlineStr'><is><t>code</t></is></c><c r='B1' t='inlineStr'><is><t>name</t></is></c></row><row><c r='A2' t='inlineStr'><is><t>001</t></is></c><c r='B2' t='inlineStr'><is><t>A</t></is></c></row><row><c r='A3' t='inlineStr'><is><t>002</t></is></c><c r='B3' t='inlineStr'><is><t>B</t></is></c></row></sheetData></worksheet>");}
         JsonArray rules=JsonParser.parseString("[{\"type\":\"json_count\",\"path\":\"rows.json\",\"count\":2},{\"type\":\"table_rows\",\"path\":\"rows.csv\",\"count\":2},{\"type\":\"table_columns\",\"path\":\"rows.xlsx\",\"sheet\":\"Data\",\"columns\":[\"code\",\"name\"]},{\"type\":\"unique_column\",\"path\":\"rows.xlsx\",\"sheet\":\"Data\",\"column\":\"code\"}]").getAsJsonArray();
-        AcceptanceRules.validate(rules);TaskState state=new TaskState();state.begin("目标",true);JsonObject result=AcceptanceRules.evaluate(rules,w,state,p->PathsGuard.inside(w.workDir(),p));assertEquals("passed",result.get("status").getAsString());
+        AcceptanceRules.validate(rules);TaskState state=new TaskState();state.begin("目标",true);JsonObject result=AcceptanceRules.evaluate(rules,w,state,p->PathsGuard.inside(w.workDir(),p));assertEquals(result.toString(),"passed",result.get("status").getAsString());
         Files.write(root.resolve("rows.csv"),"code,name\n001,A\n".getBytes(StandardCharsets.UTF_8));assertEquals("failed",AcceptanceRules.evaluate(rules,w,state,p->true).get("status").getAsString());
         assertEquals("unknown",AcceptanceRules.evaluate(rules,w,state,p->false).get("status").getAsString());
     }

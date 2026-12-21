@@ -1205,7 +1205,7 @@ public class AgentLoopTest {
         ToolCall tc = new ToolCall();
         tc.id = "f" + i;
         tc.name = "failing";
-        tc.arguments = "{}";
+        tc.arguments = "{\"index\":" + i + "}";
         return tc;
     }
 

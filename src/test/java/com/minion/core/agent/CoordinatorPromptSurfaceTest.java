@@ -1,5 +1,6 @@
 package com.minion.core.agent;
 
+import com.google.gson.JsonObject;
 import com.minion.core.config.Config;
 import com.minion.core.llm.FakeLlmClient;
 import com.minion.core.llm.Message;
@@ -70,10 +71,13 @@ public class CoordinatorPromptSurfaceTest {
     }
 
     /** 提示词里点名的子任务动作必须真的在 AgentControl 的动作清单里（按整词比：child_resume_queue 不等于 child_resume） */
-    @Test public void everyChildActionThePromptNamesIsOfferedByTheControlTool() {
+    @Test public void everyChildActionThePromptNamesIsOfferedByTheControlTool() throws Exception {
         AgentLoop loop = loop(new FakeLlmClient(), new ToolRegistry());
+        com.minion.core.tools.AgentControlTool control=(com.minion.core.tools.AgentControlTool)loop.registry().get("AgentControl");
+        JsonObject help=new JsonObject();help.addProperty("action","help");
+        String disclosed=control.description()+control.execute(help).output;
         java.util.Set<String> offered = new java.util.HashSet<String>(
-                java.util.Arrays.asList(loop.registry().get("AgentControl").description().split("[^a-z_]+")));
+                java.util.Arrays.asList(disclosed.split("[^a-z_]+")));
         java.util.Set<String> named = new java.util.TreeSet<String>();
         java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("child_[a-z_]+").matcher(AgentLoop.COORDINATOR_CHILD_FOLLOWUP);
         while (matcher.find()) named.add(matcher.group());

@@ -519,6 +519,12 @@ final class ChildOrchestrationFacade {
                 return "子Agent失败: "+flag+" 必须是布尔值（true/false）";
         if (args.has("model") && !allowExplicitModel)
             return "子Agent失败: 模型已锁定为主会话模型，不能单独指定model";
+        Integer maxRounds=null;
+        if(args.has("maxRounds")&&!args.get("maxRounds").isJsonNull()) {
+            if(!args.get("maxRounds").isJsonPrimitive())return "子Agent失败: maxRounds 必须是整数";
+            try{maxRounds=args.get("maxRounds").getAsInt();}catch(RuntimeException invalid){return "子Agent失败: maxRounds 必须是整数";}
+            if(maxRounds<1||maxRounds>1000)return "子Agent失败: maxRounds 须为 1..1000";
+        }
         long timeoutMillis=SubAgentLoop.DEFAULT_EXECUTION_TIMEOUT_MS;
         if(args.has("timeoutMillis")&&!args.get("timeoutMillis").isJsonNull()){
             try{timeoutMillis=args.get("timeoutMillis").getAsLong();}
@@ -570,6 +576,7 @@ final class ChildOrchestrationFacade {
             if("worker".equals(mode)&&agentLoop.childHost!=null&&agentLoop.childHost.mutationsPending())return "子Agent失败: 协调子任务尚未静止，不混用无范围的旧worker入口；使用stepId/scope或等待";
             child=agentLoop.session.taskState.startChild(desc);
             child.subagentType = definition == null ? null : definition.name;   // W6：子 Agent 记住自己是哪个定义
+            child.maxRounds=maxRounds;
         }
         String path=java.nio.file.Paths.get(agentLoop.workspace.workDir(),".minion","subagents",agentLoop.session.id,child.id+".json").toAbsolutePath().toString();
         agentLoop.session.taskState.configureChild(child.id,mode,text(args,"allowedTools",agentLoop.session.subAgentTools),resolvedModel,path);
@@ -721,7 +728,7 @@ final class ChildOrchestrationFacade {
                 return result;
             }
             sub=new SubAgentLoop(childSystemPrompt(child),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,agentLoop.confirmGate,childUi);
-            sub.roundLimit=agentLoop.childRoundLimit;
+            sub.roundLimit=child.maxRounds==null?agentLoop.childRoundLimit:Math.min(agentLoop.childRoundLimit,child.maxRounds);
             sub.setPreservePrefixCache(agentLoop.contextManager!=null&&agentLoop.contextManager.preservePrefixCache());   // 子 Agent 沿用根任务的前缀稳定设置
             sub.retryPolicy=agentLoop.retryPolicy;
             sub.maxEmptyRounds=agentLoop.childMaxEmptyRounds;

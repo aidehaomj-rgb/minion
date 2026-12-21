@@ -371,7 +371,8 @@ public final class StopGate {
             for(Receipt r:receiptsAll) {
                 if(r==null||!provesCurrentRevision(r)||ProgressEvidencePolicy.controlOnly(r.tool,r.args))continue;
                 boolean editor=com.minion.core.tools.TextEditTools.isTextEdit(r.tool);
-                boolean testRun=EXEC.matcher(r.tool==null?"":r.tool).matches()&&r.args!=null&&TEST_RUN.matcher(r.args).find();
+                boolean testRun=(EXEC.matcher(r.tool==null?"":r.tool).matches()&&r.args!=null&&TEST_RUN.matcher(r.args).find())
+                        ||buildTestAction(r);
                 if(r.ok&&editor&&r.args!=null) {
                     if(writesTestFile(r.args))state.testWritten=true;
                     state.testRunPassed=false;
@@ -388,6 +389,12 @@ public final class StopGate {
             state.satisfied=!state.lastTestFailed&&(deliverables.testRunRequired
                     ?state.testRunPassed&&!state.testsStale:state.testWritten||state.testRunPassed);
             return state;
+        }
+        private static boolean buildTestAction(Receipt receipt) {
+            if(receipt==null||!"Build".equals(receipt.tool)||receipt.args==null)return false;
+            try {JsonObject args=JsonParser.parseString(receipt.args).getAsJsonObject();
+                return args.has("action")&&args.get("action").isJsonPrimitive()&&"test".equalsIgnoreCase(args.get("action").getAsString());
+            } catch(RuntimeException malformed){return false;}
         }
         private static String slash(String path){return path.replace('\\','/').toLowerCase(Locale.ROOT);}
         /** 写文件的工具这一笔写的路径是不是测试文件：只看 path / file 这类参数的值 */

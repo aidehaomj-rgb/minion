@@ -2,6 +2,12 @@ package com.minion.core.tools.db;
 
 import com.minion.core.tools.ToolResult;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Connection;
@@ -187,6 +193,64 @@ public class DbExecutor implements AutoCloseable {
             close(opened.conn);
             end(control);
         }
+    }
+
+    public static final int DEFAULT_EXPORT_ROWS=50_000,MAX_EXPORT_ROWS=200_000;
+    public static final long MAX_EXPORT_BYTES=100L*1024*1024;
+    public ToolResult exportCsv(DataSourceConfig ds,DbType type,String sql,Path output){return exportCsv(ds,type,sql,output,DEFAULT_EXPORT_ROWS);}
+    public ToolResult exportCsv(DataSourceConfig ds,DbType type,String sql,Path output,int requestedRows) {
+        String why=SqlGuard.check(sql);if(why!=null)return ToolResult.errorWithoutSideEffects(why);
+        if(output==null)return ToolResult.errorWithoutSideEffects("export 需要输出路径");
+        int limit=requestedRows<=0?DEFAULT_EXPORT_ROWS:Math.min(requestedRows,MAX_EXPORT_ROWS);
+        DbQueryControl control=synchronousControl();if(!begin(control))return ToolResult.errorWithoutSideEffects("数据库执行器已关闭");
+        Opened opened=open(ds,type,control);if(opened.conn==null){end(control);return opened.error;}
+        Path temp=null;Statement st=null;ResultSet rs=null;Writer writer=null;CountingOutputStream bytesOut=null;
+        boolean committed=false;long bytes=0;int rows=0;boolean truncated=false;
+        try {
+            if(output.getParent()!=null)Files.createDirectories(output.getParent());
+            temp=Files.createTempFile(output.getParent(),output.getFileName().toString()+"-",".tmp");
+            bytesOut=new CountingOutputStream(Files.newOutputStream(temp),MAX_EXPORT_BYTES);
+            bytesOut.write(new byte[]{(byte)0xef,(byte)0xbb,(byte)0xbf});
+            writer=new OutputStreamWriter(bytesOut,StandardCharsets.UTF_8);
+            st=opened.conn.createStatement(ResultSet.TYPE_FORWARD_ONLY,ResultSet.CONCUR_READ_ONLY);control.attach(st);
+            st.setFetchSize(type==DbType.MYSQL?Integer.MIN_VALUE:2000);st.setMaxRows(limit+1);st.setQueryTimeout(ds.effectiveQueryTimeoutSeconds());
+            control.check();rs=st.executeQuery(sql);ResultSetMetaData md=rs.getMetaData();int cols=md.getColumnCount();
+            List<String> names=new ArrayList<String>();for(int i=1;i<=cols;i++){String label=md.getColumnLabel(i);names.add(label==null||label.isEmpty()?md.getColumnName(i):label);}
+            csvRow(writer,names);
+            while(rs.next()) {
+                control.check();if(rows>=limit){truncated=true;break;}
+                List<String> row=new ArrayList<String>();for(int i=1;i<=cols;i++){Object value=rs.getObject(i);row.add(value==null?"":DbExport.stringOf(value));}
+                csvRow(writer,row);rows++;
+            }
+            writer.close();writer=null;bytes=bytesOut.count;
+            Files.move(temp,output,java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);committed=true;
+            com.google.gson.JsonObject out=new com.google.gson.JsonObject();out.addProperty("path",output.toString());out.addProperty("rows",rows);
+            out.addProperty("bytes",bytes);out.addProperty("truncated",truncated);out.addProperty("rowLimit",limit);out.addProperty("encoding","UTF-8 BOM");
+            return ToolResult.success(out.toString());
+        } catch(SQLException e) {return ToolResult.error(DbSecrets.redact(sqlError(e,ds.effectiveQueryTimeoutSeconds()),ds));}
+        catch(IOException e){return ToolResult.error("CSV 导出失败: "+firstLine(e.getMessage()));}
+        finally {
+            if(writer!=null)try{writer.close();}catch(IOException ignored){}
+            else if(bytesOut!=null)try{bytesOut.close();}catch(IOException ignored){}
+            close(rs);close(st);close(opened.conn);end(control);
+            if(!committed&&temp!=null)try{Files.deleteIfExists(temp);}catch(IOException ignored){}
+        }
+    }
+    private static void csvRow(Writer out,List<String> values)throws IOException {
+        for(int i=0;i<values.size();i++) {
+            if(i>0)out.write(',');String value=values.get(i)==null?"":values.get(i);
+            out.write('"');for(int j=0;j<value.length();j++){char c=value.charAt(j);if(c=='"')out.write("\"\"");else out.write(c);}out.write('"');
+        }
+        out.write("\r\n");
+    }
+    private static final class CountingOutputStream extends OutputStream {
+        final OutputStream out;final long limit;long count;
+        CountingOutputStream(OutputStream out,long limit){this.out=out;this.limit=limit;}
+        private void check(long next)throws IOException{if(next>limit)throw new IOException("CSV 超过 100MB 硬上限");}
+        @Override public void write(int b)throws IOException{check(count+1);out.write(b);count++;}
+        @Override public void write(byte[] b,int off,int len)throws IOException{check(count+len);out.write(b,off,len);count+=len;}
+        @Override public void flush()throws IOException{out.flush();}
+        @Override public void close()throws IOException{out.close();}
     }
 
     /** 列出表与视图（走 DatabaseMetaData，不拼 SQL） */

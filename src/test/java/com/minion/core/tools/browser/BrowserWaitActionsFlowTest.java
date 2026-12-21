@@ -311,7 +311,7 @@ public class BrowserWaitActionsFlowTest {
         steps(fake.text, scene("found", true));
         ok("action", "wait_text", "value", "x", "frameSelector", "#fr");
         String expression = fake.last("kind:'wait_text'");
-        assertTrue(expression, expression.contains("deepQueryAll(document,\"#fr\")") && expression.contains("选择器不是frame"));
+        assertTrue(expression, expression.contains("deepQueryAll(d,\"#fr\")") && expression.contains("选择器不是frame"));
     }
 
     // ===================== wait_gone =====================

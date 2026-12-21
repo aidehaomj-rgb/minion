@@ -56,7 +56,7 @@ public class AgentControlArgumentsTest {
         assertRefused("{\"action\":\"plan_steps\",\"revision\":" + revision + ",\"steps\":{\"id\":\"a\"}}", "steps 必须是数组");
         assertRefused("{\"action\":\"plan_steps\",\"revision\":" + revision + ",\"steps\":[\"a\"]}", null);   // 元素不是对象
         assertRefused("{\"action\":\"nonsense\"}", "action支持");
-        assertRefused("{\"action\":{\"x\":1}}", "action支持");
+        assertRefused("{\"action\":{\"x\":1}}", "必须是标量");
         assertRefused("{}", "action支持");
     }
 

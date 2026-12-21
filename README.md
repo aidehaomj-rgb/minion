@@ -553,3 +553,15 @@ Playwright 示例（需要 Node.js 18+，可在 [nodejs.org](https://nodejs.org)
 新增开发：PDF按页视觉读取、实际OCR、Excel分页/文本ID/合并审查/保留工作簿回填，以及Word模板/证据清单/结构检查/可选LibreOffice预览。详见[数据分析与材料工作流](docs/数据分析与材料工作流.md)。设置新增「文档/OCR」页，依赖缺失不自动安装；生成文件与实际核验严格区分。
 
 Read 读取 PNG/JPEG/GIF/BMP 时会附上真实图片像素；ViewImage 支持原图坐标裁剪和顺时针旋转（0/90/180/270）。主/子 Agent 均支持，保留现有目录授权。图片仅发送当前配置的模型接口，要求服务具备视觉能力；不保证纯文本服务能看图。原图不改写，GIF仅首帧，WebP需先转PNG/JPEG。单图输入20MB/2400万像素、传输5MB上限，超限请先裁剪。图像资料不作为用户新任务。
+
+## 第二轮可靠性、浏览器与数据导出（2026-12-21）
+
+- 主/子 Agent 对重复失败和无进展重复成功先注入纠偏，再犯即停；合法轮询只在成功时豁免。明确要求测试时，交付门禁要求最新代码修改后至少一次通过的测试运行；只有用户明确说“只写测试不用跑/不运行”才放宽。
+- 浏览器调试支持 `BrowserDebug network`（URL/状态码/失败过滤）、`response_body`（requestId、脱敏、正文截断）、合并异常的 `console` 和只读 `audit`。`BrowserAction` 的 `ax_find`、等待、页签/站点/流程读取与下载状态统一按只读处理；非空页签 ID 的 Needs You 状态不串到其他页签。
+- 浏览器网络空闲按会话真实在途请求判断；目标崩溃会唤醒等待命令。`BrowserReliability` 支持最多 8 层 `frameA >> frameB` 同源 iframe 链。`BrowserScreenshot` 可用 `selector` 或 `ref+expectedVersion` 直接元素截图，与全页/坐标放大互斥。
+- `DbMysql`/`DbPostgres`/`DbOracle` 新增 `action=export`：`sql` 与 `outputPath` 必填，可选 `maxRows`；UTF-8 BOM CSV 流式导出默认 50,000 行，最多 200,000 行/100MB，先写 `.tmp` 再原子改名。只有目标 CSV 已存在时才按覆盖高危确认；SQL 守卫、只读连接和工作区边界不变。统一 `Database` 的 CSV 导出也改为每批 2,000 行流式写出。
+- `task` 可选 `maxRounds=1..1000` 作为本次子任务软配额，只会比会话默认更严格；未提供时行为不变。
+- Excel 图表自动探测 Windows 自带中文等宽/常规字体并正确显示负号。表格验收 CSV 支持 UTF-8 BOM、严格 UTF-8 和 GB18030；XLSX 改用禁用 DTD/外部实体的 StAX 流式解析。
+- Schema 第二波去重并做渐进式帮助：87 个工具的整体本地估算从 21,985 降至 14,293 Token（约 35.00%）。`Document` 与 `AgentControl` 的详细参数可分别用 `action=help&topic=pdf|word|ppt|office|ocr` 和 `action=help&topic=children|steps|review` 只读获取。
+
+以上环境的开发机回归与未实测项见 [第二轮实施记录](docs/superpowers/specs/2026-12-21-第二轮对标优化-record.md)。Win7 SP1/JDK 8u222/PowerShell 2.0/Chrome 109、MySQL/PostgreSQL/Oracle/ODBC 与真实模型仍需内网验收；本机 SQLite 2,500 行流式导出已实测。

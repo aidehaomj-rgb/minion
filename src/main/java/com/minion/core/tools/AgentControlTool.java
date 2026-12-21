@@ -15,11 +15,12 @@ public final class AgentControlTool implements Tool {
     private static final String HELP="children：child_status(offset/limit)；child_wait(timeoutMillis≤30000,mode=any/all)；child_review(stepId,attempt,receiptIds,note)需实际Read证据；child_cancel/reject/dismiss(stepId或childId,note)；child_steer(childId,note)轮间生效；child_continue复用已返回转录；child_retry需sideEffectsChecked=true；child_capacity(capacity=0..16)。\n"
             +"steps：plan_steps(revision,steps=[{id,title,scope,acceptance,dependsOn,validationKind}])；step_change(revision,stepId,stepAction=start/complete/block/cancel/supersede/reopen)，complete需真实receiptIds/note；workflow/evidence分页。\n"
             +"review：verify_step(stepId,note)仅在实际核对后解除不确定；review_changes(paths)只读审查；validate_merge(childId,receiptIds,note,validationKind=test)核对合并后的真实Build报告。";
-    static String help(String topic){
-        if(topic==null||topic.trim().isEmpty()||"all".equals(topic))return HELP;
-        if("children".equals(topic))return HELP.split("\\n")[0];
-        if("steps".equals(topic))return HELP.split("\\n")[1];
-        if("review".equals(topic))return HELP.split("\\n")[2];
+    String help(String topic){
+        String text=HELP.replace("capacity=0..16","capacity=0.."+capacityMaximum());
+        if(topic==null||topic.trim().isEmpty()||"all".equals(topic))return text;
+        if("children".equals(topic))return text.split("\\n")[0];
+        if("steps".equals(topic))return text.split("\\n")[1];
+        if("review".equals(topic))return text.split("\\n")[2];
         return null;
     }
     /** child_capacity 的上限就是协调器的并行度上限（agent.childConcurrency，夹 1..16），与 AgentLoop.coordination() 同一个算式；

@@ -56,7 +56,7 @@ public class TaskToolArgumentsTest {
         assertEquals(1, schema.getAsJsonArray("required").size());
         assertEquals("description", schema.getAsJsonArray("required").get(0).getAsString());
         assertTrue(task.description().contains("run_in_background=true"));
-        assertTrue(task.description().contains("mode=\"explore\""));
+        assertTrue(task.description().contains("explore"));
     }
 
     @Test public void modeSynonymsNormalizeToCanonicalModes() {

@@ -19,6 +19,8 @@ public class StopGateTestEvidenceStateTest {
         StopGate.Receipt pass=receipt("p","Bash","{\"command\":\"mvn test\"}",true);
         assertFalse(snapshot("编写代码并运行测试",Collections.singletonList(write)).deliverablesSatisfied("done"));
         assertTrue(snapshot("编写代码并运行测试",Arrays.asList(write,pass)).deliverablesSatisfied("done"));
+        assertTrue("Build 的真实测试回执同样有效",snapshot("编写代码并运行测试",Arrays.asList(write,
+                receipt("build","Build","{\"action\":\"test\"}",true))).deliverablesSatisfied("done"));
         StopGate.Snapshot stale=snapshot("编写代码并运行测试",Arrays.asList(write,pass,
                 receipt("w2","Edit","{\"path\":\"src/Main.java\",\"old\":\"x\",\"new\":\"y\"}",true)));
         assertFalse(stale.deliverablesSatisfied("done"));

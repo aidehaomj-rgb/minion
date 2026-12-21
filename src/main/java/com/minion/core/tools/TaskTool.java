@@ -40,33 +40,36 @@ public class TaskTool implements Tool {
     @Override public String name() { return "task"; }
 
     @Override public String description() {
-        return "派发子Agent；description 写明目标、绝对路径和返回格式。mode=worker/explore/plan；modelTier 仅 inherit/fast/strong/vision；后台用 AgentControl child_wait/review。"
-                +"多任务用 assignments，写入须限定 scope；subagent_type=browser 用于网页。排队不是完成，超限后缩小分工。";
+        return "派发子Agent；description 含目标/绝对路径/返回格式。mode=worker/explore/plan；modelTier=inherit/fast/strong/vision；run_in_background=true 后 child_wait/review。"
+                +"批量 assignments；写入限 scope；subagent_type=\"browser\" 管网页。排队≠完成；按输入体量切分，output_limit 后缩小。";
     }
 
     @Override public JsonObject schema() {
         boolean structured=dispatcher!=null;
         JsonObject schema=SchemaGenerator.objectSchema("派发子 agent",
                 new String[]{"description","prompt","mode","allowedTools","subagent_type","run_in_background","isolatedOutput","modelTier",
-                        "stepId","scope","dependsOn","acceptance","timeoutMillis","queueTimeoutMillis","requiresMerge","revision","assignments"},
+                        "stepId","scope","dependsOn","acceptance","timeoutMillis","queueTimeoutMillis","requiresMerge","revision","maxRounds","assignments"},
                 structured?new String[]{"description","stepId","scope","dependsOn","acceptance"}:new String[]{"description"});
         JsonObject props=schema.getAsJsonObject("properties");
-        describe(props,"description","必填：子任务目标、相关文件绝对路径、动作与返回格式；子Agent看不到主对话");
+        describe(props,"description","自包含任务说明：目标/绝对路径/动作/返回格式");
+        describe(props,"prompt","补充要求");
         describe(props,"mode","worker=可写；explore=只读；plan=规划；默认 worker");
-        describe(props,"modelTier","inherit/fast/strong/vision；默认 inherit，层级须已配置");
-        describe(props,"subagent_type","角色名或 browser");
+        describe(props,"modelTier","inherit/fast/strong/vision；默认 inherit");
+        describe(props,"allowedTools","工具白名单");
+        describe(props,"subagent_type","角色名；browser=网页专用，可 run_in_background=true");
         typed(props,"run_in_background","boolean","true=登记后立即返回 childId；默认 false 同步执行");
         typed(props,"isolatedOutput","boolean","true=使用独立输出目录");
-        describe(props,"stepId","结构化步骤唯一ID：英数字、点、下划线、短横线");
+        describe(props,"stepId","步骤唯一ID（英数字/._-）");
         array(props,"scope","写入路径前缀数组，如 [\"src/\"]；只读可填 [\".\"]");
         array(props,"dependsOn","前置 stepId 数组；无依赖填 []");
         describe(props,"acceptance","交付物与证明标准");
-        typed(props,"timeoutMillis","integer","执行时限毫秒，1000..86400000；从实际开始计算");
-        typed(props,"queueTimeoutMillis","integer","协调队列排队时限；省略同 timeoutMillis");
-        typed(props,"requiresMerge","boolean","true=独立 worktree，可自测不可提交，返回后须合并验证");
-        typed(props,"revision","integer","当前指令修订号；省略取当前修订");
+        typed(props,"timeoutMillis","integer","执行时限ms：1000..86400000");
+        typed(props,"queueTimeoutMillis","integer","排队时限ms；默认同执行时限");
+        typed(props,"requiresMerge","boolean","独立worktree；可自测不可提交，须合并验证");
+        typed(props,"revision","integer","指令修订号；默认当前");
+        typed(props,"maxRounds","integer","软轮配额 1..1000");
         JsonObject batch=new JsonObject();batch.addProperty("type","array");
-        batch.addProperty("description","1..64 条分工；整批原子登记，依赖就绪并行；顶层 revision 可省略");
+        batch.addProperty("description","1..64 条原子分工；依赖就绪并行；revision 可省略");
         JsonObject item=SchemaGenerator.objectSchema("一条子任务分工",
                 new String[]{"stepId","description","mode","modelTier","scope","dependsOn","acceptance","timeoutMillis","queueTimeoutMillis"},
                 new String[]{"stepId","description","acceptance"});

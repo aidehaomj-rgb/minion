@@ -7,6 +7,27 @@ with open(sys.argv[1], encoding='utf-8') as handle:
     opt = json.load(handle)
 action, path, output = opt['action'], opt['path'], opt['outputPath']
 
+def _configure_cjk_font():
+    from matplotlib import font_manager
+    candidates = [
+        ('msyh.ttc', 'Microsoft YaHei'), ('msyh.ttf', 'Microsoft YaHei'),
+        ('simhei.ttf', 'SimHei'), ('simsun.ttc', 'SimSun'), ('simsun.ttf', 'SimSun')]
+    names = []
+    roots = [os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'Fonts')]
+    for filename, name in candidates:
+        font_path = next((os.path.join(root, filename) for root in roots if os.path.exists(os.path.join(root, filename))), None)
+        if font_path:
+            try:
+                font_manager.fontManager.addfont(font_path)
+                names.append(font_manager.FontProperties(fname=font_path).get_name())
+            except Exception:
+                pass
+        if name not in names:
+            names.append(name)
+    matplotlib.rcParams['font.family'] = 'sans-serif'
+    matplotlib.rcParams['font.sans-serif'] = names + ['DejaVu Sans']
+    matplotlib.rcParams['axes.unicode_minus'] = False
+
 def cols(name):
     return [v.strip() for v in opt.get(name, '').split(',') if v.strip()]
 
@@ -394,6 +415,7 @@ elif action == 'chart':
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
+    _configure_cjk_font()
     d = selected(load(path, opt.get('sheet', '')))
     d.plot(x=opt.get('x') or None, y=cols('y') or None, kind=opt.get('chartType') or 'line')
     plt.tight_layout()
