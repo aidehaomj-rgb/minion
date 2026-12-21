@@ -272,10 +272,16 @@ public final class ProjectMemoryStore {
 
     /** 真实用户明确要求直录：无文件证据基线，核验哈希仍沿用既有公式。 */
     public Entry rememberVerifiedByUser(String type, String text, String source, Details details) throws IOException {
-        return remember(type, text, source, details, fresh -> {
+        Entry stored=remember(type, text, source, details, fresh -> {
             fresh.verified = true;
             fresh.verificationHash = verificationHash(fresh);
         });
+        if(!stored.verified&&sourcePaths(stored).isEmpty()
+                &&(stored.fingerprints==null||stored.fingerprints.isEmpty())
+                &&(stored.supersedes==null||stored.supersedes.isEmpty())
+                &&(stored.conflicts==null||stored.conflicts.isEmpty()))
+            return verify(stored.id,true,null);
+        return stored;
     }
 
     /** 只对这次新建的条目、在第一次落盘之前调用（比如直接以“待核验候选”的身份落盘，不用写第二遍） */

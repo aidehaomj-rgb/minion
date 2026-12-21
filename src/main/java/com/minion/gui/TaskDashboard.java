@@ -49,6 +49,8 @@ public final class TaskDashboard {
     private final GridPane shareBar=new GridPane();
     private final HBox shareLegend=new HBox(12);
     private String taskSignature="",agentSignature="",contextSignature="";
+    private volatile int projectMemoryPending,globalMemoryPending;
+    private final java.util.concurrent.atomic.AtomicBoolean memoryCountsLoading=new java.util.concurrent.atomic.AtomicBoolean();
 
     public TaskDashboard(Stage owner,SessionManager manager,SessionHandle handle) {
         this.manager=manager; this.handle=handle;
@@ -234,13 +236,29 @@ public final class TaskDashboard {
                 ContextBudget.Estimate estimate=
                         ContextBudget.estimate(handle.loop.session().messagesSnapshot(),handle.loop.registry().schemas());
                 long used=estimate.total();
-                contextSignature=used+"/"+max;
+                refreshMemoryCounts();
+                contextSignature=used+"/"+max+"/"+projectMemoryPending+"/"+globalMemoryPending;
                 fillMetrics(contextMetrics,Arrays.asList(
                         new DashboardModel.Metric("上下文占用",DashboardModel.percent(DashboardModel.contextUsed(used,max))),
-                        new DashboardModel.Metric("已用 / 安全窗口",used+" / "+max)),contextSignature);
+                        new DashboardModel.Metric("已用 / 安全窗口",used+" / "+max),
+                        new DashboardModel.Metric("项目待核验",projectMemoryPending+" 条"),
+                        new DashboardModel.Metric("全局待核验",globalMemoryPending+" 条")),contextSignature);
                 fillShares(DashboardModel.contextShares(estimate),com.minion.gui.input.ContextBreakdown.LABELS);
             } catch(RuntimeException historyChanging) { /* 下一拍再算 */ }
         }
+    }
+
+    private void refreshMemoryCounts(){
+        if(!memoryCountsLoading.compareAndSet(false,true))return;
+        manager.background(()->{
+            try{
+                final int project=ProjectMemoryPane.pendingCount(new com.minion.core.context.ProjectMemoryStore(
+                        java.nio.file.Paths.get(handle.loop.workspace().workDir())).list());
+                final int global=ProjectMemoryPane.pendingCount(com.minion.core.context.ProjectMemoryStore.global(
+                        manager.globalMemoryRoot()).list());
+                Platform.runLater(()->{projectMemoryPending=project;globalMemoryPending=global;memoryCountsLoading.set(false);});
+            }catch(Exception unavailable){Platform.runLater(()->memoryCountsLoading.set(false));}
+        });
     }
 
     /** §10.6/§10.7 任务/后台面板：共用可视化模型只读快照（变更走 TaskV2/TodoWrite/TaskStop 工具） */

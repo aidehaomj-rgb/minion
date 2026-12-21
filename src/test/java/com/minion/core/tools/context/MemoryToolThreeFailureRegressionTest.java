@@ -48,6 +48,9 @@ public class MemoryToolThreeFailureRegressionTest {
         ToolResult result=tool.execute(args);assertTrue(result.output,result.ok);
         ProjectMemoryStore.Entry entry=new ProjectMemoryStore(project).list().get(0);
         assertEquals("user",entry.type);assertTrue(entry.source.contains("chat-source"));assertTrue(entry.verified);
+        ProjectMemoryStore store=new ProjectMemoryStore(project);store.setVerified(entry.id,false);
+        assertTrue("同文待核验旧条目再次明确直录也应一步核验",tool.execute(args).ok);
+        assertEquals(1,store.list().size());assertTrue(store.read(entry.id).verified);
     }
 
     @Test public void credentialsAreRejectedForProjectMemoryWithoutEcho() throws Exception {

@@ -1052,6 +1052,16 @@ public class SessionManager {
     public void cancelQueuedTask(SessionHandle h,SessionHandle.QueuedMessage expected) { sessionDispatcher.cancelQueuedTask(h, expected); }
     public void editQueuedTask(SessionHandle h,SessionHandle.QueuedMessage expected,String text) { sessionDispatcher.editQueuedTask(h, expected, text); }
     public boolean background(Runnable work) { return sessionDispatcher.background(work); }
+    public java.nio.file.Path globalMemoryRoot() { return jarDir; }
+    public void consolidateMemoryNow(SessionHandle h) throws java.io.IOException {
+        if(h==null||h.deleted)throw new IllegalStateException("会话已删除");
+        WorkspaceCtx ctx=ctxByName.get(h.workspaceName);
+        if(ctx==null)throw new IllegalStateException("当前工作空间未装载");
+        java.nio.file.Path root=Paths.get(ctx.workspace.workDir());
+        com.minion.core.llm.LlmClient review=reviewClient(ctx);
+        new com.minion.core.context.MemoryConsolidator(root,h.id,config.memoryDreamMinHours(),review,
+                config.memoryAutoApproveVerified()).consolidateNow(WorkspaceManager.sessionDirFor(jarDir,ctx.name));
+    }
     public void saveSettings(SessionHandle h) { sessionDispatcher.saveSettings(h); }
 
     public static final class SideQuestion {

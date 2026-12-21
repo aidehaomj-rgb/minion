@@ -75,7 +75,7 @@ public final class ToolLabels {
     }
 
     /** 动作的对象：文件名、搜索词、命令首行等；没有合适对象时返回空串 */
-    static String detail(String name, String argsJson) {
+    public static String detail(String name, String argsJson) {
         JsonObject args = parse(argsJson);
         if (args == null) return "";
         switch (lower(name)) {
@@ -116,6 +116,20 @@ public final class ToolLabels {
             case "files":
             case "artifactverification":
                 return join(text(args, "action"), file(firstText(args, "path", "outputPath")));
+            case "memory":
+                String action=text(args,"action");
+                String label;
+                if("remember".equals(action))label="保存项目记忆";
+                else if("global_remember".equals(action)||"share".equals(action))label="保存全局记忆";
+                else if("verify".equals(action)||"unverify".equals(action)||"global_verify".equals(action)||"global_unverify".equals(action))label="核验记忆";
+                else if("pin".equals(action)||"global_pin".equals(action))label="置顶记忆";
+                else if("unpin".equals(action)||"global_unpin".equals(action))label="取消置顶记忆";
+                else if("search".equals(action)||"global_search".equals(action)||"search_history".equals(action))label="检索记忆";
+                else if("forget".equals(action)||"global_forget".equals(action))label="删除记忆";
+                else if("edit".equals(action)||"global_edit".equals(action))label="编辑记忆";
+                else if("rebuild_index".equals(action))label="重建记忆索引";
+                else label="读取记忆";
+                return join(label,clip(firstText(args,"id","query"),TARGET_MAX));
             default:
                 return "";
         }

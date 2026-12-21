@@ -688,13 +688,21 @@ com.minion
 
 开发文档同上；逐项记录：`superpowers/specs/2026-12-08-内网效能升级与统一插件平台-Phase3-record.md`。这一阶段的三项都只在本机做过：真实模型提炼出来的候选记忆质量、回放器在内网机器上的观感，待内网实机验收。收口时另补了两处：`/config` 的开关总表收进这一轮开发说明第 7 节的 9 个开关（`dbd003c`，只影响展示与来源追溯）；「诊断」页的四张表不再响应表头排序（`7261714`）。
 
+### R2-5 双域记忆写入、常驻索引与管理（2026-12-21）
+
+- **显式直录与授权**：`MemoryTool.latestRealUserMessage` 跳过 `TASK_CONTROL` / `SKILL` / `HISTORY_RECALL`，但伪造 `Message.user` 仍拒绝授权。真实用户明确要求记住、通过 `MemorySafetyGuard`、无 `source_paths` / 替代 / 冲突且最近真实用户消息之后没有 `WebFetch` / `Browser*` / `SiteSearch` 污染时，`remember` / `global_remember` 免确认卡并以 `rememberVerifiedByUser` 一步写入已核验条目，来源审计为“用户明确要求直录”。模型自发、外部资料派生、编辑和删除仍按原确认与待核验路径；`memory.autoApproveVerified=false` 不变。
+- **输入与安全**：关键标量在 `validateInput` / `isHighRisk` / 执行入口拒绝数组和对象；类型同义词归一，缺省来源由 `source_paths` 或会话 ID 合成，证据路径经 `PathIdentity.canonicalOrNormalized` 做工作区边界和 Windows 路径身份校验。`MemorySafetyGuard` 在项目与全局存储层拦截高置信凭据和提示注入，错误不带原文；全局文本上限 600 字并允许换行，仅额外精准拦截身份证、手机号、银行卡和本机盘符路径。
+- **常驻索引**：`Entry.pinned`（默认 false）、`importance`（high/normal/low，identity/feedback 缺省按 high）、`topic` 均为向后兼容字段，**不进入 `verificationHash`**。每次条目变更在同一 `mutationLock()` 内同步原子重建项目 `MEMORY.md`（200 行 / 25KB）与全局 `GLOBAL_MEMORY.md`（60 行 / 8KB），零已核验条目删除索引；排序为置顶、重要性、updatedAt。`AgentLoop` 按 mtime+size 缓存读取双域索引，前缀稳定模式下放尾部动态控制块。Top-K 仅处理当前范围内索引外候选，最终按 ID 去重；`historyRetrievalPending` 与 `memoryRecallPending` 分离，采纳压缩后长期记忆仍刷新。
+- **召回**：`LocalMemoryIndex` 默认 `strictNumericMatch=true` 保持 `HistoryArchive` 行为；`ProjectMemoryStore` / `EpisodeStore` 显式用 false。中文长问句命中至少一个非停用词双字或西文核心词即可召回，分散单字不构成长问句命中；内置保守办公/开发同义词，召回分叠加置顶 1.25 倍和重要性权重，不做时间衰减。
+- **管理与整理**：整理门为 3 个新会话、每会话 2 条真实用户消息，GUI「立即整理」跳过节流/数量门但复用提炼与索引实现。`ProjectMemoryPane` 支持双域切换、状态/关键词过滤、置顶、核验、编辑、复制到全局、失效清理、立即重建/整理与脱敏 Markdown 导出；`TaskDashboard` 显示双域待核验计数。`/memory` 支持 `status|list|global|search|verify|global_verify|pin|unpin|forget|rebuild`，记忆短 ID 至少 6 位且必须唯一。
+
 ### W16 AutoDream 长期记忆与 `MemoryRecall` 精排
 
 **读近期会话、提炼候选记忆（`AutoDreamExtractor`，接在 `MemoryConsolidator` 的三重门之后）**
 
 - 开发说明的证据核实属实：`MemoryConsolidator.consolidate()` 只重算 `MEMORY.md`，会话快照只在「会话门」里按修改时间数了个数，内容从来没读过；`MemoryRecall.select` 在主代码里零调用（一直没有调用方，2026-12-17 能力补齐 WP10 已删除；见下面「精排」一段）。
-- 触发：对话停下来 5 分钟后试一次（`SessionManager.notifyRunningChanged` 的空闲点 → `scheduleDream`，同一个工作空间 5 分钟内只排一次）；每小时那次检查也走同一条路。**原有的三重门原样保留**——距上次整理 ≥ `memory.dream.minHours`（默认 24h）、上次整理之后结束的会话 ≥ 5 个、进程锁——所以默认配置下一天最多整理一次，挑第一个空闲点做，不是每个对话结束都整理。
-- 与开发说明的出入：说明写「会话结束且满足空闲窗口 / 消息门槛时」异步提炼，没提这三道门。它们是 v2.4 就有的成本控制，去掉等于每结束一个对话就发一次侧路请求，所以留着；「消息门槛」落在每个会话上（真实用户消息 ≥ 4 条的才读）。
+- 触发：对话停下来 5 分钟后试一次（`SessionManager.notifyRunningChanged` 的空闲点 → `scheduleDream`，同一个工作空间 5 分钟内只排一次）；每小时那次检查也走同一条路。**原有的三重门原样保留**——距上次整理 ≥ `memory.dream.minHours`（默认 24h）、上次整理之后结束的会话 ≥ 3 个、进程锁——所以默认配置下一天最多整理一次，挑第一个空闲点做，不是每个对话结束都整理。
+- 与开发说明的出入：说明写「会话结束且满足空闲窗口 / 消息门槛时」异步提炼，没提这三道门。它们是 v2.4 就有的成本控制，去掉等于每结束一个对话就发一次侧路请求，所以留着；「消息门槛」落在每个会话上（真实用户消息 ≥ 2 条的才读）。
 - 线程：带模型的整理在单独的守护线程上跑（`MemoryConsolidator.dreamAsync`，同名项目同时只跑一个）。`SessionManager` 的调度器是单线程的，每 10 秒还要在上面跑定时任务，读会话加模型调用可能要几分钟，不能占它。没有可用模型时仍走原来的同步入口，只重建索引。
 - 模型：取对话的审查角色（`LlmClient.forRole(RoleRoutedLlmClient.REVIEW)`，配了轻量审查模型就走它，没配就是主模型）；每次检查取任意一个还活着的对话的。走 `SideQuery`，失败、被中断都不抛异常，这一次什么都不写。
 - 读什么：上次整理之后有新内容的会话快照，按最近修改取前 6 个，**不读触发整理的那个对话**。每个会话压成一段有界的摘要（压缩摘要 ≤ 700 字、最近 8 条用户消息每条 ≤ 240 字、最后一条回复 ≤ 300 字），先过 `SecretRedactor`。只读快照，不写会话。
@@ -724,7 +732,7 @@ com.minion
 - **降级**：没拿到可用的结论（超时、限流、网络错误、认证错误、回的不是编号数组）时，有词法结果就保留词法结果的前 3 条（和开关关着时一样；WP6 之前是全部 8 条），没有就返回空，不阻断主对话。模型回空数组算「一条都不相关」的结论，同样保留词法结果。
 - **不反复等**：任务级缓存——同一个任务、同一版要求、同一路径条件、同一个问题、同一批候选，沿用上一次挑出的条目，不再问模型（按会话、最多 32 组、只记条目编号；同一个任务里连续的自动回合用的是同一句要求，靠它不重复请求）。会话失败退避——连续没拿到结论时下一次先不问（1 分钟起、逐次翻倍、封顶 10 分钟），期间直接用词法结果；成功一次复位；被用户中断不算失败。
 - 与开发说明的出入：说明写「激活 `MemoryRecall` 作为精排开关」。原来的 `MemoryRecall.select` 是给 `MEMORY.md` 的文件头清单选路径用的（要模型照抄整行原文），和条目召回不是一回事，所以没有接它。W16 先在 `MemoryRecall` 里加了 `rerank`，WP6 把它换成了 `MemoryRecallReranker`，旧的 `rerank` 已删除；`MemoryRecall.select` 从头到尾没有调用方，2026-12-17（能力补齐 WP10）一并删除，`MemoryRecall` 里只留 `RERANK_POOL` / `RERANK_KEEP` 两个数。
-- 一个要知道的限制：新对话的第一轮会把最近 6 条已核验记忆列在「已核验记忆索引」里，这些条目不进候选池、也不再重复出现在「项目记忆」提示里。所以精排只在两种情况下看得出来——已核验的超过 6 条、词法命中的不在最近 6 条里，或者第二轮之后的对话。
+- R2-5 起通用已核验条目由常驻 `MEMORY.md` / `GLOBAL_MEMORY.md` 提供，不再为这些条目重复发起精排或追加 Top-K；只有当前任务/路径范围内还有索引外候选时才走上面的精排流程，最终仍按 ID 去重。
 - 接线：`SessionManager` 建对话时和 `HeadlessRunner`（`minion -p`）都经 `RuntimeFeatureSettings` 读这个开关和两个预算键（`AgentLoop.configureLlmRecall`）。无界面模式下没有空闲整理（那里没有 `SessionManager`，整理从来没有接过）。
 - 诊断日志每个回合一行（`MemoryRecallReranker.Outcome.summary()`）：词法几条、候选池几条、注入几条、来源（模型 / 缓存 / 词法）和原因代码、耗时；没有记忆正文。
 

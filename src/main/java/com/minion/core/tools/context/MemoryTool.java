@@ -61,7 +61,7 @@ public final class MemoryTool implements Tool {
     @Override public boolean isHighRisk(JsonObject args){
         String a=text(args,"action").toLowerCase(Locale.ROOT);
         if(("remember".equals(a)||"global_remember".equals(a))&&canDirectVerify(args,"global_remember".equals(a)))return false;
-        return "delete".equals(a)||"disable".equals(a)||"enable".equals(a)||"configure".equals(a)||"update".equals(a)||"handoff".equals(a)||"remember".equals(a)||"edit".equals(a)||"forget".equals(a)||"verify".equals(a)||"unverify".equals(a)||"share".equals(a)||(a.startsWith("global_")&&!"global_list".equals(a)&&!"global_search".equals(a)&&!(("global_use".equals(a)||"global_generate".equals(a))&&"status".equalsIgnoreCase(text(args,"mode"))))||("auto_extract".equals(a)&&!"status".equalsIgnoreCase(text(args,"mode")));
+        return "delete".equals(a)||"disable".equals(a)||"enable".equals(a)||"configure".equals(a)||"update".equals(a)||"handoff".equals(a)||"remember".equals(a)||"pin".equals(a)||"unpin".equals(a)||"edit".equals(a)||"forget".equals(a)||"verify".equals(a)||"unverify".equals(a)||"share".equals(a)||(a.startsWith("global_")&&!"global_list".equals(a)&&!"global_search".equals(a)&&!(("global_use".equals(a)||"global_generate".equals(a))&&"status".equalsIgnoreCase(text(args,"mode"))))||("auto_extract".equals(a)&&!"status".equalsIgnoreCase(text(args,"mode")));
     }
     @Override public boolean isReadOnly(JsonObject args){
         String a=text(args,"action").toLowerCase(Locale.ROOT);
@@ -117,7 +117,7 @@ public final class MemoryTool implements Tool {
         if("share".equals(a)||a.startsWith("global_")){
             if(globalRoot==null)return ToolResult.error("当前入口未配置跨项目个人偏好存储");
             if(("share".equals(a)||"global_configure".equals(a)||"global_disable".equals(a)||"global_enable".equals(a)||"global_verify".equals(a)||"global_forget".equals(a)
-                    ||"global_edit".equals(a)||"global_unverify".equals(a)
+                    ||"global_edit".equals(a)||"global_unverify".equals(a)||"global_pin".equals(a)||"global_unpin".equals(a)
                     ||("global_generate".equals(a)&&!"status".equalsIgnoreCase(text(args,"mode")))
                     ||("global_use".equals(a)&&!"status".equalsIgnoreCase(text(args,"mode"))))
                     && !explicitUserRequest("global"))
@@ -144,32 +144,37 @@ public final class MemoryTool implements Tool {
                         +"；候选始终待核验，项目私人对话不共享");
             }
             if("global_remember".equals(a)){
-                String source="用户明确要求直录；当前会话 "+(sessionId==null?"未知":sessionId);
-                ProjectMemoryStore.Entry entry=canDirectVerify(args,true)
+                boolean direct=canDirectVerify(args,true);
+                String source=(direct?"用户明确要求直录":"用户明确要求")+"；当前会话 "+(sessionId==null?"未知":sessionId);
+                ProjectMemoryStore.Entry entry=direct
                         ?shared.rememberVerifiedByUser(normalizeType(text(args,"type")),text(args,"content"),source,details(args,null))
                         :shared.remember(normalizeType(text(args,"type")),text(args,"content"),source,details(args,null));
                 return ToolResult.success(entry.verified?"已按用户明确要求直录并核验全局个人记忆 "+entry.id
                         :"已保存全局待核验个人记忆 "+entry.id+"；审核后用 global_verify(id)");
             }
             if("global_edit".equals(a)){
-                ProjectMemoryStore.Entry entry=shared.edit(text(args,"id"),text(args,"content"),
-                        "用户明确更正；当前会话 "+(sessionId==null?"未知":sessionId),details(args,shared.read(text(args,"id"))));
+                ProjectMemoryStore.Entry entry=shared.edit(memoryId(args,shared),text(args,"content"),
+                        "用户明确更正；当前会话 "+(sessionId==null?"未知":sessionId),details(args,shared.read(memoryId(args,shared))));
                 return ToolResult.success("已修改全局记忆 "+entry.id+"，已降为待核验");
             }
             if("global_configure".equals(a)){
-                ProjectMemoryStore.Entry entry=shared.setDetails(text(args,"id"),details(args,shared.read(text(args,"id"))));
+                ProjectMemoryStore.Entry entry=shared.setDetails(memoryId(args,shared),details(args,shared.read(memoryId(args,shared))));
                 return ToolResult.success("全局关系/条件已修改，须人工重新核验 "+entry.id);
             }
             if("global_disable".equals(a)||"global_enable".equals(a)){
-                ProjectMemoryStore.Entry entry=shared.setDisabled(text(args,"id"),"global_disable".equals(a));
+                ProjectMemoryStore.Entry entry=shared.setDisabled(memoryId(args,shared),"global_disable".equals(a));
                 return ToolResult.success("全局记忆 "+entry.id+" 状态: "+entry.state+"；启用后仍需人工核验");
             }
             if("global_unverify".equals(a)){
-                ProjectMemoryStore.Entry entry=shared.setVerified(text(args,"id"),false);
+                ProjectMemoryStore.Entry entry=shared.setVerified(memoryId(args,shared),false);
                 return ToolResult.success("已停用全局记忆 "+entry.id);
             }
+            if("global_pin".equals(a)||"global_unpin".equals(a)){
+                ProjectMemoryStore.Entry entry=shared.setPinned(memoryId(args,shared),"global_pin".equals(a));
+                return ToolResult.success((entry.pinned?"已置顶 ":"已取消置顶 ")+entry.id);
+            }
             if("share".equals(a)){
-                ProjectMemoryStore.Entry source=typed.read(text(args,"id"));
+                ProjectMemoryStore.Entry source=typed.read(memoryId(args,typed));
                 if(!source.verified)return ToolResult.error("只有已核验项目记忆可申请共享");
                 if(!("user".equals(source.type)||"feedback".equals(source.type)))
                     return ToolResult.error("跨项目仅允许共享个人偏好/用户纠正；项目事实和私人会话不能共享");
@@ -180,11 +185,11 @@ public final class MemoryTool implements Tool {
                         +"；仍不能被其他项目召回。请审核内容后执行 global_verify(id)");
             }
             if("global_verify".equals(a)){
-                ProjectMemoryStore.Entry entry=shared.setVerified(text(args,"id"),true);
+                ProjectMemoryStore.Entry entry=shared.setVerified(memoryId(args,shared),true);
                 return ToolResult.success("已核验跨项目个人偏好 "+entry.id+"；其他项目后续对话可按需召回");
             }
             if("global_forget".equals(a)){
-                ProjectMemoryStore.Entry entry=shared.forget(text(args,"id"));
+                ProjectMemoryStore.Entry entry=shared.forget(memoryId(args,shared));
                 return ToolResult.success("已删除跨项目个人偏好 "+entry.id);
             }
             if("global_list".equals(a)){
@@ -210,7 +215,7 @@ public final class MemoryTool implements Tool {
             if(session!=null&&session.taskState!=null) synchronized(session.taskState) {
                 if(java.util.Objects.equals(view.taskId,session.taskState.id)) view.revision=session.taskState.revision();
             }
-            return ToolResult.success(typed.explain(text(args,"id"),view));
+            return ToolResult.success(typed.explain(memoryId(args,typed),view));
         }
         if("remember".equals(a)){
             ProjectMemoryStore.Details details=details(args,null);
@@ -225,12 +230,16 @@ public final class MemoryTool implements Tool {
             }catch(IllegalArgumentException invalid){return ToolResult.error(invalid.getMessage());}
         }
         if("configure".equals(a)){
-            ProjectMemoryStore.Entry entry=typed.setDetails(text(args,"id"),details(args,typed.read(text(args,"id"))));
+            ProjectMemoryStore.Entry entry=typed.setDetails(memoryId(args,typed),details(args,typed.read(memoryId(args,typed))));
             return ToolResult.success("关系/适用条件/来源已更新，已降为待核验 "+entry.id);
         }
         if("disable".equals(a)||"enable".equals(a)){
-            ProjectMemoryStore.Entry entry=typed.setDisabled(text(args,"id"),"disable".equals(a));
+            ProjectMemoryStore.Entry entry=typed.setDisabled(memoryId(args,typed),"disable".equals(a));
             return ToolResult.success("记忆 "+entry.id+" 状态: "+entry.state+"；重新启用须核验");
+        }
+        if("pin".equals(a)||"unpin".equals(a)){
+            ProjectMemoryStore.Entry entry=typed.setPinned(memoryId(args,typed),"pin".equals(a));
+            return ToolResult.success((entry.pinned?"已置顶项目记忆 ":"已取消置顶项目记忆 ")+entry.id);
         }
         if("rebuild_index".equals(a)){typed.rebuildIndex();return ToolResult.success("已同步重建常驻记忆索引，不重写历史");}
         if("verify".equals(a)||"unverify".equals(a)){
@@ -238,19 +247,19 @@ public final class MemoryTool implements Tool {
             // 要在改之前看：已经撤销过的再取消一次，不多说这一句
             boolean revokingAuto=false;
             if("unverify".equals(a)){
-                ProjectMemoryStore.Entry before=typed.read(text(args,"id"));
+                ProjectMemoryStore.Entry before=typed.read(memoryId(args,typed));
                 revokingAuto=before.autoVerification!=null&&before.autoVerification.revokedAt==0;
             }
-            ProjectMemoryStore.Entry entry=typed.setVerified(text(args,"id"),"verify".equals(a));
-            return ToolResult.success("项目记忆 "+entry.id+" 状态: "+state(entry)
+            ProjectMemoryStore.Entry entry=typed.setVerified(memoryId(args,typed),"verify".equals(a));
+            return ToolResult.success(("verify".equals(a)?"已核验项目记忆 ":"项目记忆 ")+entry.id+" 状态: "+state(entry)
                     +(revokingAuto&&entry.autoVerification!=null?"；自动核验 "+entry.autoVerification.id+" 已撤销":""));
         }
         if("forget".equals(a)){
-            ProjectMemoryStore.Entry entry=typed.forget(text(args,"id"));
+            ProjectMemoryStore.Entry entry=typed.forget(memoryId(args,typed));
             return ToolResult.success("项目记忆已移至 memory/trash："+entry.id);
         }
         if("edit".equals(a)){
-            ProjectMemoryStore.Entry entry=typed.edit(text(args,"id"),text(args,"content"),text(args,"source"),details(args,typed.read(text(args,"id"))));
+            ProjectMemoryStore.Entry entry=typed.edit(memoryId(args,typed),text(args,"content"),text(args,"source"),details(args,typed.read(memoryId(args,typed))));
             return ToolResult.success("已修改项目记忆 "+entry.id+"，来源: "+entry.source);
         }
         if("list".equals(a)){
@@ -326,7 +335,7 @@ public final class MemoryTool implements Tool {
         }
         if("status".equals(a))return ToolResult.success("记忆目录: "+root()+"\n项目自动候选提取: "+(typed.autoExtractEnabled()?"开启（仅待核验）":"关闭")+"\n全局个人记忆: "+(globalRoot==null?"未配置":globalRoot.resolve(".minion/memory/global-entries"))+"\n全局候选提取: "+(globalRoot==null?"未配置":ProjectMemoryStore.global(globalRoot).globalGenerateEnabled()?"开启":"关闭")+"\n全局记忆注入: "+(globalRoot==null?"未配置":ProjectMemoryStore.global(globalRoot).globalUseEnabled()?"开启":"关闭")+"\n项目记忆: "+describe(root().resolve("project.md"))+"\n交接记录: "+describe(root().resolve("handoff.md")));
         if("read".equals(a)&&!text(args,"id").isEmpty()){
-            ProjectMemoryStore.Entry entry=typed.read(text(args,"id"));
+            ProjectMemoryStore.Entry entry=typed.read(memoryId(args,typed));
             return ToolResult.success(entry.id+" ["+state(entry)+"] "+entry.text+"\n来源: "+entry.source+"\n原文: "+entry.location+":"+entry.line);
         }
         if("read".equals(a))return ToolResult.success(Files.exists(file)?new String(Files.readAllBytes(file),StandardCharsets.UTF_8):"尚无项目记忆");
@@ -452,6 +461,18 @@ public final class MemoryTool implements Tool {
     private static boolean externalTool(String name){
         if(name==null)return false;String lower=name.toLowerCase(Locale.ROOT);
         return "webfetch".equals(lower)||"sitesearch".equals(lower)||lower.startsWith("browser");
+    }
+    private static String memoryId(JsonObject args,ProjectMemoryStore store)throws java.io.IOException{
+        String id=text(args,"id").trim();
+        if(id.matches("[0-9a-fA-F-]{36}"))return id;
+        if(!id.matches("[0-9a-fA-F]{6,35}"))throw new java.io.IOException("请提供至少 6 位记忆短 ID");
+        ProjectMemoryStore.Entry found=null;
+        for(ProjectMemoryStore.Entry entry:store.list())if(entry.id.startsWith(id)){
+            if(found!=null)throw new java.io.IOException("短 ID 不唯一，请提供更多字符");
+            found=entry;
+        }
+        if(found==null)throw new java.io.IOException("记忆短 ID 不存在");
+        return found.id;
     }
     private String defaultSource(JsonObject args,ProjectMemoryStore.Details details){
         String source=text(args,"source").trim();if(!source.isEmpty())return source;

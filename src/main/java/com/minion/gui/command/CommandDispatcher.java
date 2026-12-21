@@ -358,7 +358,7 @@ public class CommandDispatcher {
             });
             return pin ? "正在把文件固定到上下文…" : "正在取消固定…";
         }
-        if ("/memory".equals(cmd) || "/记忆".equals(cmd)) return dispatchLocalTool(h, "Memory", simpleAction(parts,"status"));
+        if ("/memory".equals(cmd) || "/记忆".equals(cmd)) return dispatchLocalTool(h, "Memory", memoryArgs(parts));
         if ("/permissions".equals(cmd) || "/权限".equals(cmd)) return dispatchLocalTool(h, "Permission", permissionArgs(parts));
         if ("/secrets".equals(cmd) || "/密钥".equals(cmd)) return dispatchLocalTool(h, "Secrets", simpleAction(parts,"list"));
         // §7.1 user-invocable 技能别名：/skill-name [参数] 等价 /skill <name> [参数]（内置命令优先）
@@ -575,7 +575,7 @@ public class CommandDispatcher {
                 + "/sessions [关键词]  搜索会话；/session fork|pin|archive|export\n"
                 + "/new [项目名]   在指定项目新建对话（留空=当前项目）\n"
                 + "/context         查看上下文组成与占用\n"
-                + "/memory [status|read]  查看项目长期记忆\n"
+                + "/memory [status|list|global|search <词>|verify <短ID>|global_verify <短ID>|pin <短ID>|unpin <短ID>|forget <短ID>|rebuild]  管理项目与全局记忆\n"
                 + "/permissions [模式]  查看或切换全局权限策略（落盘）\n"
                 + "/secrets         列出已配置密钥名称\n"
                 + "/mcp [list]      查看 MCP 服务器与连接状态\n"
@@ -1050,6 +1050,18 @@ public class CommandDispatcher {
         JsonObject o = new JsonObject(); o.addProperty("action", parts.length > 1 ? parts[1] : "list");
         if (parts.length > 2) o.addProperty("id", parts[2]);
         return o;
+    }
+    static JsonObject memoryArgs(String[] parts){
+        JsonObject out=new JsonObject();
+        String action=parts.length>1?parts[1].toLowerCase(Locale.ROOT):"status";
+        if("global".equals(action))action="global_list";
+        else if("rebuild".equals(action))action="rebuild_index";
+        out.addProperty("action",action);
+        if(parts.length>2){
+            if("search".equals(action)||"global_search".equals(action))out.addProperty("query",joinTail(parts,2));
+            else out.addProperty("id",parts[2]);
+        }
+        return out;
     }
     private static JsonObject simpleAction(String[] parts,String fallback){JsonObject o=new JsonObject();o.addProperty("action",parts.length>1?parts[1]:fallback);return o;}
     private static JsonObject permissionArgs(String[] parts){JsonObject o=new JsonObject();if(parts.length>1){o.addProperty("action","set");o.addProperty("mode",parts[1]);}else o.addProperty("action","status");return o;}
