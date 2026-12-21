@@ -54,7 +54,7 @@ public class ConfigPrecedenceMatrixTest {
                 template.replace("\r", ""), new String(Files.readAllBytes(dir.resolve("config.properties")),
                 StandardCharsets.UTF_8).replace("\r", ""));
         assertEquals("true", config.get("trace.enabled", null));
-        assertEquals("7200000", config.get("agent.run.maxWallMillis", null));
+        assertEquals("86400000", config.get("agent.run.maxWallMillis", null));
         FeatureFlags flags = new FeatureFlags(config);
         assertEquals("默认值（legacy）", flags.source("trace.enabled"));
         // team.enabled 不在出厂模板里：Config 层面没有值，开关目录与取值器的代码回落都是 false
@@ -70,8 +70,8 @@ public class ConfigPrecedenceMatrixTest {
         write(dir.resolve("config.properties"), "ui.theme=light\n");
         Config config = Config.load(dir);
         assertEquals("light", config.get("ui.theme", null));
-        assertEquals("7200000", config.get("agent.run.maxWallMillis", null));
-        assertEquals(7_200_000L, config.runBudgetMaxWallMillis());
+        assertEquals("86400000", config.get("agent.run.maxWallMillis", null));
+        assertEquals(86_400_000L, config.runBudgetMaxWallMillis());
         // 代码回落只在模板里也没有这个键时才用得上
         assertEquals("Sentinel", config.get("no.such.key.anywhere", "Sentinel"));
     }

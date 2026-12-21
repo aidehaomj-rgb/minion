@@ -112,7 +112,7 @@ public final class FeatureFlags {
             {"team.outbox.maxAttempts", "300", "长任务可靠性-A", "下一轮", false},
             {"agent.child.transcript.snapshotEvery", "20", "长任务可靠性-C", "新会话", false},
             {"agent.run.maxTokens", "30000000", "长任务可靠性-E", "新任务", false},
-            {"agent.run.maxWallMillis", "7200000", "长任务可靠性-E", "新任务", false},
+            {"agent.run.maxWallMillis", "86400000", "长任务可靠性-E", "新任务", false},
             {"agent.run.maxRequests", "400", "长任务可靠性-E", "新任务", false},
             {"agent.run.maxChildren", "24", "长任务可靠性-E", "新任务", false},
             {"agent.run.maxManualRetries", "6", "长任务可靠性-E", "新任务", false},

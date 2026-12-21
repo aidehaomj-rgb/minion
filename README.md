@@ -564,4 +564,4 @@ Read 读取 PNG/JPEG/GIF/BMP 时会附上真实图片像素；ViewImage 支持�
 - Excel 图表自动探测 Windows 自带中文等宽/常规字体并正确显示负号。表格验收 CSV 支持 UTF-8 BOM、严格 UTF-8 和 GB18030；XLSX 改用禁用 DTD/外部实体的 StAX 流式解析。
 - Schema 第二波去重并做渐进式帮助：87 个工具的整体本地估算从 21,985 降至 14,293 Token（约 35.00%）。`Document` 与 `AgentControl` 的详细参数可分别用 `action=help&topic=pdf|word|ppt|office|ocr` 和 `action=help&topic=children|steps|review` 只读获取。
 
-以上环境的开发机回归与未实测项见 [第二轮实施记录](docs/superpowers/specs/2026-12-21-第二轮对标优化-record.md)。Win7 SP1/JDK 8u222/PowerShell 2.0/Chrome 109、MySQL/PostgreSQL/Oracle/ODBC 与真实模型仍需内网验收；本机 SQLite 2,500 行流式导出已实测。
+以上环境的开发机回归与未实测项见 [第二轮实施记录](docs/superpowers/specs/2026-12-21-第二轮对标优化-record.md)。Win7 SP1/JDK 8u222/PowerShell 2.0/Chrome 109、MySQL/PostgreSQL/Oracle/ODBC 与真实模型仍需内网验收；本机 SQLite 2,500 行流式导出已实测。追加默认值调整：`agent.run.maxWallMillis` 出厂为 86,400,000ms（24 小时），既有显式配置不迁移；请求数和 token 默认不变。

@@ -30,7 +30,7 @@ public class ResourceGuardDefaultsTest {
         assertEquals(3_000_000L, c.childMaxTokensPerRun());
         assertEquals(24L, c.runBudgetMaxChildren());
         assertEquals(30_000_000L, c.runBudgetMaxTokens());
-        assertEquals("2 小时", 7_200_000L, c.runBudgetMaxWallMillis());
+        assertEquals("24 小时", 86_400_000L, c.runBudgetMaxWallMillis());
         assertEquals(400L, c.runBudgetMaxRequests());
         assertEquals(6L, c.runBudgetMaxManualRetries());
         assertFalse("后台任意Python默认拒绝",c.agentChildPythonRunCode());

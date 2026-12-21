@@ -56,6 +56,7 @@ public class AgentRunBudgetTest {
         assertTrue(wall.exhaustedReason().contains("agent.run.maxWallMillis=30"));
         assertTrue("时长要写成人能读的数，不是只有裸毫秒",wall.exhaustedReason().contains("30 毫秒"));
         assertEquals("2 小时",AgentRunBudget.humanMillis(7_200_000L));
+        assertEquals("24 小时",AgentRunBudget.humanMillis(86_400_000L));
         assertEquals("1 分钟 30 秒",AgentRunBudget.humanMillis(90_000L));
         assertEquals("45 秒",AgentRunBudget.humanMillis(45_000L));
         assertEquals("3 小时 5 分钟",AgentRunBudget.humanMillis((3*60+5)*60_000L));
