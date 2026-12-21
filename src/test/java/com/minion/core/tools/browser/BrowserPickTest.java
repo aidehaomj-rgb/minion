@@ -102,8 +102,26 @@ public class BrowserPickTest {
                 describe("[\"id\",\"a b\\\"c\"]", "确定"),
                 box(1, 1, 10, 10));
         assertNotNull(pick);
-        assertTrue(pick.selector.startsWith("#button[id=\""));
+        assertFalse("基础选择器本身已含元素名，不能再叠 # 前缀", pick.selector.startsWith("#"));
+        assertTrue(pick.selector.startsWith("button[id=\""));
         assertTrue(pick.selector.contains("\\\""));
+    }
+
+    @Test public void longIdAttributeSelectorIsTruncatedWithoutLosingClosingQuoteBracket() {
+        StringBuilder id = new StringBuilder();
+        for (int i = 0; i < 300; i++) id.append(i % 2 == 0 ? 'x' : 'y');
+        BrowserPick pick = BrowserPick.fromResponses(
+                describe("[\"id\",\"" + id + "\"]", "确定"),
+                box(1, 1, 10, 10));
+        assertNotNull(pick);
+        assertFalse(pick.selector, pick.selector.startsWith("#"));
+        assertTrue(pick.selector, pick.selector.startsWith("button[id=\""));
+        assertTrue("尾部必须保留完整 \"]，不能截出半截属性选择器: " + pick.selector,
+                pick.selector.endsWith("\"]"));
+        assertTrue("长度受限: " + pick.selector.length(), pick.selector.length() <= 120);
+        // 属性值里的省略号不应破坏引号结构
+        assertEquals("属性值里不应出现裸引号", -1, pick.selector.substring("button[id=\"".length(),
+                pick.selector.length() - 2).replace("\\\"", "").indexOf('"'));
     }
 
     @Test public void malformedOrEmptyDescribeReturnsNullAndParamsAreReadOnly() {

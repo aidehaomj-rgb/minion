@@ -1,5 +1,6 @@
 package com.minion.core.agent;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.minion.core.tools.*;
 import java.nio.file.*;
@@ -123,27 +124,35 @@ public final class ToolExecutionGuard {
         return Arrays.asList("Browser","BrowserAction","BrowserEval","BrowserDebug","BrowserScreenshot")
                 .contains(name);
     }
+    /** 字符串参数只认 JsonPrimitive（数组/对象/JsonNull 都不算），与 BrowserActionTool.isReadOnly 同一 fail-closed 口径。 */
+    private static String primitiveText(JsonObject args,String key){
+        if(args==null||!args.has(key))return null;
+        JsonElement value=args.get(key);
+        if(value==null||value.isJsonNull()||!value.isJsonPrimitive())return null;
+        try{return value.getAsString();}catch(RuntimeException bad){return null;}
+    }
     public static boolean readOnly(String name,JsonObject args) {
         if("WebFetch".equals(name)) return true;
-        if("Files".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
-            return Arrays.asList("tree","search","read","read_chunk","summary","metadata","list")
-                    .contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
-        if("Browser".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
-            return "status".equals(args.get("action").getAsString().toLowerCase(Locale.ROOT));
-        if("BrowserAction".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
+        String actionRaw=primitiveText(args,"action");
+        String action=actionRaw==null?null:actionRaw.toLowerCase(Locale.ROOT);
+        if("Files".equals(name)&&action!=null)
+            return Arrays.asList("tree","search","read","read_chunk","summary","metadata","list").contains(action);
+        if("Browser".equals(name)&&action!=null)
+            return "status".equals(action);
+        if("BrowserAction".equals(name)&&action!=null)
             return Arrays.asList("status","snapshot","ax_snapshot","text","table","links","extract_content","read_all","scroll",
                             "scroll_into_view","wait","wait_selector","network_idle","paginate","manual_takeover","help")
-                    .contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
-        if("BrowserDebug".equals(name)&&args.has("action")&&!args.get("action").isJsonNull())
-            return Arrays.asList("network","console","page").contains(args.get("action").getAsString().toLowerCase(Locale.ROOT));
-        if("Process".equals(name)&&args.has("action"))
-            return Arrays.asList("list","status","output","wait").contains(args.get("action").getAsString());
+                    .contains(action);
+        if("BrowserDebug".equals(name)&&action!=null)
+            return Arrays.asList("network","console","page").contains(action);
+        if("Process".equals(name)&&actionRaw!=null)
+            return Arrays.asList("list","status","output","wait").contains(actionRaw);
         if(Arrays.asList("Read","ViewImage","Glob","Grep","CodeIndex","LSP","Sleep","TaskOutput","StructuredOutput").contains(name)) return true;   // StructuredOutput 只输出结果，不该拿主目录写锁
-        if("RuntimeJobs".equals(name)&&args.has("action"))return Arrays.asList("list","inspect","reconcile").contains(args.get("action").getAsString());
-        if("Bash".equals(name)&&args.has("command")&&!args.get("command").isJsonNull())
-            return BashTool.provablyReadOnly(args.get("command").getAsString());
-        if(args.has("action")&&!args.get("action").isJsonNull()) {
-            String action=args.get("action").getAsString().toLowerCase(Locale.ROOT);
+        if("RuntimeJobs".equals(name)&&actionRaw!=null)return Arrays.asList("list","inspect","reconcile").contains(actionRaw);
+        String command=primitiveText(args,"command");
+        if("Bash".equals(name)&&command!=null)
+            return BashTool.provablyReadOnly(command);
+        if(action!=null) {
             if("ArtifactVerification".equals(name))return com.minion.core.tools.dev.ArtifactVerificationTool.readOnlyAction(action);
             if("Git".equals(name))return Arrays.asList("status","diff","log","branches","review","review_snapshot","worktree_list").contains(action);
             if("Build".equals(name))return Arrays.asList("detect","artifacts","verify").contains(action);
@@ -151,10 +160,15 @@ public final class ToolExecutionGuard {
             if("Chart".equals(name))return com.minion.core.tools.chart.ChartTool.readOnlyAction(action);
             if("Document".equals(name))return com.minion.core.tools.data.DocumentTool.readOnlyAction(action);
             if("SiteSearch".equals(name))return com.minion.core.tools.knowledge.SiteSearchTool.readOnlyAction(action);
-            if("Excel".equals(name))return com.minion.core.tools.data.ExcelTool.readOnlyAction(action)
-                    &&(!args.has("filter")||args.get("filter").isJsonNull()||args.get("filter").getAsString().trim().isEmpty());
+            if("Excel".equals(name)){
+                if(!com.minion.core.tools.data.ExcelTool.readOnlyAction(action))return false;
+                JsonElement filter=args==null?null:args.get("filter");
+                if(filter==null||filter.isJsonNull())return true;
+                String filterText=primitiveText(args,"filter");
+                return filterText!=null&&filterText.trim().isEmpty();
+            }
         }
-        return "Knowledge".equals(name)&&args.has("action")&&Arrays.asList("search","list","read").contains(args.get("action").getAsString());
+        return "Knowledge".equals(name)&&actionRaw!=null&&Arrays.asList("search","list","read").contains(actionRaw);
     }
 
     /** Prefer a tool's audited declaration, while retaining the central compatibility whitelist. */

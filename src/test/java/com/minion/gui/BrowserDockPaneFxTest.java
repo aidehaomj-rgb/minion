@@ -797,7 +797,8 @@ public class BrowserDockPaneFxTest {
         });
         assertEquals("只由按钮 / 方法触发一次成功启动", 1, launched.size());
         assertEquals("explorer.exe", launched.get(0).get(0));
-        assertEquals("/select,\"C:\\下载 目录\\导出结果.xlsx\"", launched.get(0).get(1));
+        assertEquals("含空格路径不再手工加引号，交给 JDK8 ProcessBuilder 统一引用",
+                "/select,C:\\下载 目录\\导出结果.xlsx", launched.get(0).get(1));
         eventually("失败只提示不崩", () -> status(pane).contains("打开所在目录没有做成"));
     }
 

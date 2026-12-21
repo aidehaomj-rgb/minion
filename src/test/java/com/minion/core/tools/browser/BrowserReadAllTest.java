@@ -363,4 +363,41 @@ public class BrowserReadAllTest {
         assertEquals("integer", props.getAsJsonObject("limit").get("type").getAsString());
         assertTrue(props.getAsJsonObject("fields").get("description").getAsString().contains("href"));
     }
+
+    /** P1-2：read_all 的 attr=value 对 input[type=password] 必须脱敏（与 BrowserForm / BrowserReliability 同口径）。 */
+    @Test public void passwordInputValueIsMaskedAndEmptyPasswordStaysEmpty() throws Exception {
+        String page = ""
+                + "var r1=E('div',{class:'item'},[E('input',{type:'password',value:'s3cr3t'})]);\n"
+                + "var r2=E('div',{class:'item'},[E('input',{type:'password',value:''})]);\n"
+                + "var r3=E('div',{class:'item'},[E('input',{type:'text',value:'plain'})]);\n"
+                + "var document=D([E('html',{},[E('body',{},[r1,r2,r3])])]);\n"
+                + "document.title='表单';document.location.href='http://oa.corp/form';\n";
+        BrowserContentExtractionTest.NashornSession session = new BrowserContentExtractionTest.NashornSession(page);
+        JsonObject out = runScript(session, args("selector", ".item", "fields", fields()), false);
+        JsonArray records = out.getAsJsonArray("records");
+        assertEquals("已填密码框只回 ***", "***", records.get(0).getAsJsonObject().get("value").getAsString());
+        assertEquals("空密码框回空串", "", records.get(1).getAsJsonObject().get("value").getAsString());
+        assertEquals("普通文本框不受影响", "plain", records.get(2).getAsJsonObject().get("value").getAsString());
+    }
+
+    /** P3-3：metaUrl / snapshot.url 任一为空都按严格 fail-closed 不挂 ref。 */
+    @Test public void blankMetaOrSnapshotUrlStrictlyLeavesRefsOff() throws Exception {
+        AccessibilitySnapshot snapshotWithUrl = snapshotAt("http://oa.corp/list", 7);
+        RefSession metaEmpty = new RefSession(snapshotWithUrl, meta("[{\"name\":\"甲\"}]", "", 1, false));
+        ToolResult r1 = new BrowserActionTool(metaEmpty).execute(args("action", "read_all", "selector", ".item", "fields", fields()));
+        assertTrue(r1.output, r1.ok);
+        JsonObject o1 = JsonParser.parseString(r1.output).getAsJsonObject();
+        assertFalse("metaUrl 为空不挂 ref", o1.get("refsAttached").getAsBoolean());
+        assertFalse(o1.getAsJsonArray("records").get(0).getAsJsonObject().has("ref"));
+        assertEquals(1, metaEmpty.released);
+
+        AccessibilitySnapshot snapshotEmpty = snapshotAt("", 8);
+        RefSession snapshotUrlEmpty = new RefSession(snapshotEmpty, meta("[{\"name\":\"甲\"}]", "http://oa.corp/list", 1, false));
+        ToolResult r2 = new BrowserActionTool(snapshotUrlEmpty).execute(args("action", "read_all", "selector", ".item", "fields", fields()));
+        assertTrue(r2.output, r2.ok);
+        JsonObject o2 = JsonParser.parseString(r2.output).getAsJsonObject();
+        assertFalse("snapshot.url 为空不挂 ref", o2.get("refsAttached").getAsBoolean());
+        assertFalse(o2.getAsJsonArray("records").get(0).getAsJsonObject().has("ref"));
+        assertEquals(1, snapshotUrlEmpty.released);
+    }
 }

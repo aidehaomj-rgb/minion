@@ -236,4 +236,56 @@ public class ComputerUseAuditTest {
         assertEquals(5, back.maxActionsPerSession);
         assertEquals("惰性重建从 0 计", 1, back.actionCounter().incrementAndGet());
     }
+
+    /** P2-7：text 与除 ui_set_range 外的 value 无论是字符串还是数字都脱敏；ui_set_range 数值保持可见。 */
+    @Test
+    public void numericPinAndValueAreRedactedInAuditSummary() throws Exception {
+        DiagnosticLog.initialize(tmp.getRoot().toPath());
+        ComputerUseAuditor auditor = new ComputerUseAuditor(new FakeTool(), new ComputerUseConfig());
+        auditor.execute(args("{\"action\":\"ui_set_value\",\"text\":918273,\"value\":645342,\"observationId\":\"obs-1\"}"));
+        auditor.execute(args("{\"action\":\"ui_set_range\",\"value\":55,\"observationId\":\"obs-2\"}"));
+        List<String> tail = DiagnosticLog.tail(50);
+        boolean valueLine = false, rangeLine = false;
+        for (String line : tail) {
+            if (line.contains("action=ui_set_value") && line.contains("\"text\":\"<redacted:6>\"")
+                    && line.contains("\"value\":\"<redacted:6>\"")) {
+                valueLine = true;
+                assertFalse("数字 PIN 不能明文进审计", line.contains("918273") || line.contains("645342"));
+            }
+            if (line.contains("action=ui_set_range") && line.contains("\"value\":55")) rangeLine = true;
+        }
+        assertTrue("数字 text/value 脱敏审计行缺失: " + tail, valueLine);
+        assertTrue("ui_set_range 的数值参数应保留: " + tail, rangeLine);
+        // 字符串型 text/value 同样脱敏
+        auditor.execute(args("{\"action\":\"ui_set_value\",\"text\":\"字符串口令\",\"value\":\"abc123\"}"));
+        boolean stringLine = false;
+        for (String line : DiagnosticLog.tail(50)) {
+            if (line.contains("action=ui_set_value") && line.contains("\"text\":\"<redacted:5>\"")
+                    && line.contains("\"value\":\"<redacted:6>\"")) {
+                stringLine = true;
+                assertFalse(line.contains("字符串口令") || line.contains("abc123"));
+            }
+        }
+        assertTrue("字符串 text/value 脱敏审计行缺失", stringLine);
+    }
+
+    /** P3-5：Screen 的 activate 是非标量（单元素数组/对象）时 blocked 不能抛，解析差统一走 ToolArguments.bool。 */
+    @Test
+    public void screenActivateNonScalarDoesNotThrowFromAuditorBlocked() {
+        ComputerUseConfig config = new ComputerUseConfig();
+        final String[] latest = {""};
+        ComputerUseSession session = new ComputerUseSession();
+        session.markUncertain("Mouse.click");
+        ComputerUseAuditor auditor = new ComputerUseAuditor(fake("Screen", session, latest), config, session);
+        for (String bad : new String[]{"{\"action\":\"screenshot\",\"activate\":[\"true\"]}",
+                "{\"action\":\"screenshot\",\"activate\":{\"v\":true}}",
+                "{\"action\":\"screenshot\",\"activate\":1}"}) {
+            try {
+                PermissionCheck check = auditor.checkPermissions(args(bad), null);
+                assertNotNull("非标量 activate 不抛异常，交回统一权限管线: " + bad, check);
+            } catch (RuntimeException unexpected) {
+                fail("非标量 activate 不得解析抛异常（" + bad + "）: " + unexpected);
+            }
+        }
+    }
 }

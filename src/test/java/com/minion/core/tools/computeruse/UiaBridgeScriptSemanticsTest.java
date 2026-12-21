@@ -306,9 +306,22 @@ public class UiaBridgeScriptSemanticsTest {
                 + "$a = New-Object PSObject -Property @{Current=(New-Object PSObject -Property @{IsPassword=$true})}\n"
                 + "$b = New-Object PSObject -Property @{Current=(New-Object PSObject -Property @{IsPassword=$false})}\n"
                 + "$c = New-Object PSObject\n"
-                + "[Console]::Out.WriteLine('PWD=' + (IsPass $a) + ',' + (IsPass $b) + ',' + (IsPass $c))\n";
+                + "$d = New-Object PSObject -Property @{Cached=(New-Object PSObject -Property @{IsPassword=$true});Current=(New-Object PSObject -Property @{IsPassword=$false})}\n"
+                + "$e = New-Object PSObject -Property @{Cached=(New-Object PSObject -Property @{IsPassword=$false});Current=(New-Object PSObject -Property @{IsPassword=$true})}\n"
+                + "[Console]::Out.WriteLine('PWD=' + (IsPass $a) + ',' + (IsPass $b) + ',' + (IsPass $c) + ',' + (IsPass $d) + ',' + (IsPass $e))\n";
         String out = run(body, null);
-        assertTrue(out, out.contains("PWD=True,False,False"));
+        assertTrue("优先读 Cached.IsPassword，兼容旧 Current 兜底",
+                out.contains("PWD=True,False,False,True,False"));
+    }
+
+    @Test public void cacheRequestIncludesIsPasswordAndRangeParseUsesInvariantCulture() {
+        String script = UiaBridge.script();
+        String daemon = UiaBridge.daemonScript();
+        for (String s : new String[]{script, daemon}) {
+            assertTrue(s, s.contains("$cr.Add([System.Windows.Automation.AutomationElement]::IsPasswordProperty)"));
+            assertTrue(s, s.contains("[System.Globalization.NumberStyles]::Float"));
+            assertTrue(s, s.contains("[System.Globalization.CultureInfo]::InvariantCulture"));
+        }
     }
 
     @Test public void rangeActionValidatesMinMaxStepAndEmitsReadback() throws Exception {

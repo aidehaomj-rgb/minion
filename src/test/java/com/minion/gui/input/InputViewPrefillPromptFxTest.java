@@ -106,4 +106,45 @@ public class InputViewPrefillPromptFxTest {
             return null;
         });
     }
+
+    /** P3-6：appendBrowserReference 与 prefillPrompt 同口径：空引用 / 无会话 / 已删除会话返回 false 且不写入。 */
+    @Test public void appendBrowserReferenceRejectsEmptyClosedOrDeletedSession() throws Exception {
+        final String ref = "@page[button:\"确认\" selector=\"#ok\"]";
+        fx(() -> {
+            TextArea input = (TextArea) field("input");
+            input.setText("草稿");
+            assertTrue(view.appendBrowserReference(ref));
+            assertEquals("草稿 " + ref, input.getText());
+            assertFalse("空引用返回 false", view.appendBrowserReference("   "));
+            assertEquals("草稿 " + ref, input.getText());
+            view.bindSession(null);
+            return null;
+        });
+        flush();
+        fx(() -> {
+            TextArea input = (TextArea) field("input");
+            String before = input.getText();
+            assertFalse("没有当前会话返回 false", view.appendBrowserReference("不能插入"));
+            assertEquals(before, input.getText());
+            return null;
+        });
+        fx(() -> {
+            view.bindSession(handle);
+            inputSet("已有内容");
+            handle.deleted = true;
+            assertFalse("已删除会话返回 false", view.appendBrowserReference("删除后不能插入"));
+            assertEquals("已有内容", inputGet());
+            handle.deleted = false;
+            return null;
+        });
+        flush();
+    }
+
+    private void inputSet(final String text) throws Exception {
+        ((TextArea) field("input")).setText(text);
+    }
+
+    private String inputGet() throws Exception {
+        return ((TextArea) field("input")).getText();
+    }
 }

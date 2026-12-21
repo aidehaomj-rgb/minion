@@ -131,6 +131,7 @@ public class WindowToolWaitAndFindTest {
         assertTrue(result.output, result.output.contains("等待命中 wait_text"));
         assertTrue(result.output, result.output.contains("elapsedMs=250"));
         assertTrue(result.output, result.output.contains("@c5 Pane 「就绪」"));
+        assertTrue("wait_text 命中只展示局部子树，必须标 partialView 让下一次 diff 回退完整树", tool.tree().partialView);
         assertTrue("命中后带回 observationId 与 ref", result.output.contains("observationId=obs-")
                 && result.output.contains("inputTargetId=input-"));
     }
@@ -150,6 +151,7 @@ public class WindowToolWaitAndFindTest {
         assertTrue(result.output, result.output.contains("等待命中 wait_enabled"));
         assertTrue(result.output, result.output.contains("elapsedMs=100"));
         assertTrue(result.output, result.output.contains("@c4 Button 「确定」"));
+        assertTrue("wait_enabled 命中同样不能冒充完整已见基线", tool.tree().partialView);
     }
 
     @Test public void waitTimeoutsReportLastObservationAndInterruptCancelsPromptly() {

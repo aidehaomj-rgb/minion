@@ -162,7 +162,8 @@ final class BrowserReadAll {
                 + "for(var f=0;f<cfg.fields.length;f++){var spec=cfg.fields[f];"
                 + "var els=deepQueryAll(row,spec.selector);var el=els.length?els[0]:null;var val='';"
                 + "if(el){if(spec.attr==='href'){val=String(el.href||el.getAttribute('href')||'');}"
-                + "else if(spec.attr==='value'){val=el.value!==undefined&&el.value!==null?String(el.value):String(el.getAttribute('value')||'');}"
+                + "else if(spec.attr==='value'){var tag=String(el.tagName||'').toUpperCase();var ty=String(el.type||(el.getAttribute?el.getAttribute('type')||'':'')).toLowerCase();"
+                + "val=(tag==='INPUT'&&ty==='password')?(el.value?'***':''):(el.value!==undefined&&el.value!==null?String(el.value):String(el.getAttribute('value')||''));}"
                 + "else{var raw=el.innerText!==undefined?el.innerText:el.textContent;if(raw===undefined||raw===null)raw=deepText(el);"
                 + "val=String(raw).replace(/[\\s\\u00a0]+/g,' ').trim();}}"
                 + "rec[spec.name]=String(val).slice(0,cfg.fieldMax);}"
@@ -196,7 +197,8 @@ final class BrowserReadAll {
                 JsonArray copy = meta.has("records") && meta.get("records").isJsonArray()
                         ? meta.getAsJsonArray("records").deepCopy() : new JsonArray();
                 String metaUrl = BrowserReliability.text(meta, "url");
-                boolean sameUrl = metaUrl.isEmpty() || snapshot.url().isEmpty() || metaUrl.equals(snapshot.url());
+                // 严格 fail-closed：metaUrl / 快照 URL 任一为空都不挂 ref，避免空地址被当成同一页基线
+                boolean sameUrl = !metaUrl.isEmpty() && !snapshot.url().isEmpty() && metaUrl.equals(snapshot.url());
                 if (!sameUrl) {
                     refNote = "快照的页面地址和当前页面不一致，记录没有附带 ref；请重新 ax_snapshot 后再按 ref 操作";
                 } else {

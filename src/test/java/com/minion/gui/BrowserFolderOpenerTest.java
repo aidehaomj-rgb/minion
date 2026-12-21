@@ -16,13 +16,19 @@ public class BrowserFolderOpenerTest {
         assertEquals("/select,C:\\work\\downloads\\a.xlsx", plain.get(1));
         List<String> spaced = BrowserFolderOpener.commandFor("C:\\work\\my downloads\\a b.xlsx");
         assertEquals("explorer.exe", spaced.get(0));
-        assertEquals("/select,\"C:\\work\\my downloads\\a b.xlsx\"", spaced.get(1));
+        assertEquals("含空格路径不再手工加引号，交给 JDK8 ProcessBuilder 统一引用",
+                "/select,C:\\work\\my downloads\\a b.xlsx", spaced.get(1));
+        assertFalse("参数内不能有手写引号（否则 JVM 会转义成 \\\"）", spaced.get(1).contains("\""));
         List<String> comma = BrowserFolderOpener.commandFor("C:\\work\\a,b.xlsx");
-        assertEquals("/select,\"C:\\work\\a,b.xlsx\"", comma.get(1));
+        assertEquals("/select,C:\\work\\a,b.xlsx", comma.get(1));
+        List<String> forward = BrowserFolderOpener.commandFor("C:/work/f.txt");
+        assertEquals("/select,C:/work/f.txt", forward.get(1));
     }
 
     @Test public void rejectsEmptyControlOrQuotePaths() {
-        for (String bad : new String[]{null, "", "  ", "C:\\a\nb", "C:\\a\u0000b", "C:\\a\"b"}) {
+        for (String bad : new String[]{null, "", "  ", "C:\\a\nb", "C:\\a\u0000b", "C:\\a\"b",
+                "\\\\server\\share\\a.txt", "//server/share/a.txt", "shell:C:\\x", "ms-msdt:/id x",
+                "http://example.com/a", "C:relative\\a.txt", "relative\\a.txt", "\\a\\b"}) {
             try { BrowserFolderOpener.commandFor(bad); fail("应该拒绝非法路径: " + bad); }
             catch (IOException expected) { }
         }

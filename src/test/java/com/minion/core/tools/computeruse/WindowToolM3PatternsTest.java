@@ -304,6 +304,32 @@ public class WindowToolM3PatternsTest {
         assertTrue(clicks.isEmpty());
     }
 
+    @Test public void backgroundSelectRejectsTooLongComboItemValue() {
+        tool();
+        tree();
+        JsonObject tooLong = background("ui_select", "@c4");
+        StringBuilder longItem = new StringBuilder();
+        for (int i = 0; i < UiaBridge.VALUE_LIMIT + 1; i++) longItem.append('x');
+        tooLong.addProperty("value", longItem.toString());
+        ToolResult result = tool.execute(tooLong);
+        assertFalse("超长 value 必须拒绝", result.ok);
+        assertTrue(result.noSideEffect);
+        assertTrue(result.output, result.output.contains("太长"));
+        assertTrue("超长 value 不调后台原生", background.calls.isEmpty());
+    }
+
+    @Test public void backgroundSelectRejectsNulComboItemValue() {
+        tool();
+        tree();
+        JsonObject nul = background("ui_select", "@c4");
+        nul.addProperty("value", "北\u0000京");
+        ToolResult result = tool.execute(nul);
+        assertFalse("含 NUL 的 value 必须拒绝（WString 会截断）", result.ok);
+        assertTrue(result.noSideEffect);
+        assertTrue(result.output, result.output.contains("NUL"));
+        assertTrue("含 NUL value 不调后台原生", background.calls.isEmpty());
+    }
+
     @Test public void backgroundMultilineEditUsesEmReplaceSelAfterReadOnlyOwnershipAndMultilineChecks() {
         style[0] = 0x0004;   // ES_MULTILINE
         tool();

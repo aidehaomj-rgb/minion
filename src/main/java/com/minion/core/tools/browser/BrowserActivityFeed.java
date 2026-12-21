@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -175,8 +176,10 @@ public final class BrowserActivityFeed {
         while (entries.size() > MAX_ENTRIES) {
             Entry gone = entries.remove(0);
             if (gone.isDialog()) {
-                for (Map.Entry<String, Entry> pending : pendingDialogs.entrySet())
-                    if (pending.getValue() == gone) pendingDialogs.remove(pending.getKey());
+                Iterator<Map.Entry<String, Entry>> it = pendingDialogs.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (it.next().getValue() == gone) it.remove();
+                }
             } else if (gone.isDownload()) {
                 if (downloads.get(gone.id) == gone) downloads.remove(gone.id);
             }

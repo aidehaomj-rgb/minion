@@ -247,8 +247,9 @@ public class BrowserManager {
         BrowserSession s = existingSession();
         if (s == null) return null;
         com.minion.core.tools.browser.BrowserTabHandle handle = sessionId == null ? null : tabHandles.get(sessionId);
-        String targetId = handle != null && handle.bound() ? handle.targetId() : "";
-        try { return s.needsYouLabel(targetId); }
+        // 只有真正绑定过页签的会话才算它的浏览器状态：未绑定会话不能回落全局 current / userTakeover 误报扇出
+        if (handle == null || !handle.bound()) return null;
+        try { return s.needsYouLabel(handle.targetId()); }
         catch (RuntimeException ignored) { return null; }
     }
 

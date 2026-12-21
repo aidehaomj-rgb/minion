@@ -1,6 +1,9 @@
 package com.minion.gui;
 
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -28,10 +31,23 @@ final class BrowserFolderOpener {
             if (c < 0x20 || c == 0x7f) throw new IOException("文件路径里有控制字符，拒绝执行");
         }
         if (path.indexOf('"') >= 0) throw new IOException("文件路径里有引号，拒绝执行");
-        String quoted = path.indexOf(' ') >= 0 || path.indexOf(',') >= 0 || path.indexOf('\t') >= 0 ? "\"" + path + "\"" : path;
+        if (path.startsWith("\\\\") || path.startsWith("//"))
+            throw new IOException("不接受 UNC 网络路径，只允许本地盘符绝对路径");
+        Path resolved;
+        try {
+            resolved = Paths.get(path);
+        } catch (InvalidPathException invalid) {
+            throw new IOException("文件路径不合法：" + invalid.getMessage());
+        }
+        Path root = resolved.getRoot();
+        String rootText = root == null ? "" : root.toString();
+        if (!resolved.isAbsolute() || !rootText.matches("^[A-Za-z]:[\\\\/]$"))
+            throw new IOException("只允许本地盘符绝对路径（拒绝 UNC / URI 协议 / 相对路径）");
+        // JDK 8 Windows ProcessBuilder 会按 Windows 命令行规则自动引用含空格的参数；这里不再手工加引号，
+        // 否则内层引号会被 JVM 再转义成 \" 传给 explorer。真机 explorer /select, 行为列为未实测。
         List<String> command = new ArrayList<String>();
         command.add("explorer.exe");
-        command.add("/select," + quoted);
+        command.add("/select," + path);
         return Collections.unmodifiableList(command);
     }
 

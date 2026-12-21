@@ -155,6 +155,7 @@ public final class Win32BorderOverlay implements DesktopOverlay {
                 if (handles == null || handles.length < WINDOW_COUNT)
                     throw new IllegalStateException("边框窗口创建数量不足");
                 created = true;
+                LIVE.add(this);   // 首轮 hide() 会移除；后续轮重建成功后必须重新登记，退出兜底才扫得到
                 for (long h : handles) {
                     // 第 0 帧即合规：隐藏态先加固样式，再登记内部浮窗，最后用 SWP_NOACTIVATE 显示
                     peer.setWindowExStyle(h, WINDOW_EX_STYLE);
@@ -303,10 +304,26 @@ public final class Win32BorderOverlay implements DesktopOverlay {
 
     // ==================== 生产实现 ====================
 
-    /** 生产 AWT 窗口面：EDT 创建无边框 UTILITY 窗口，不抢焦、不显示（显示交给 NativePeer 的 SWP_NOACTIVATE）。 */
-    static final class AwtBorderSurface implements BorderSurface {
-        private final List<Window> windows = new ArrayList<Window>();
-        private final List<Label> labels = new ArrayList<Label>();
+    /** 生产 AWT 窗口面：EDT 创建无边框 UTILITY 窗口，不抢焦、不显示（显示交给 NativePeer 的 SWP_NOACTIVATE）。
+     *  刻意不调用 AWT setVisible(true)：避免与原生 SWP_SHOWWINDOW 双路径叠加时在 Win7/旧 Win10 上出现抢焦或首帧不重绘；
+     *  真机 Win7/Win10 必须实测边框/标签是否在仅 SWP_NOACTIVATE|SWP_SHOWWINDOW 下可见与重绘（P3-7 未实测项）。 */
+    static class AwtBorderSurface implements BorderSurface {
+        final List<Window> windows = new ArrayList<Window>();
+        final List<Label> labels = new ArrayList<Label>();
+
+        Window allocateWindow() { return new Window((java.awt.Frame) null); }
+
+        /** EDT 销毁派发：中断线程上 invokeAndWait 会立刻抛 InterruptedException，必须恢复中断标志并回退 invokeLater，保证销毁仍执行。 */
+        static void disposeOnEdt(final Runnable work) {
+            if (work == null) return;
+            if (SwingUtilities.isEventDispatchThread()) { work.run(); return; }
+            try {
+                SwingUtilities.invokeAndWait(work);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                try { SwingUtilities.invokeLater(work); } catch (Throwable ignored) { }
+            } catch (java.lang.reflect.InvocationTargetException ignored) { }
+        }
 
         private static <T> T onEdt(final Callable<T> work) {
             try {
@@ -332,29 +349,42 @@ public final class Win32BorderOverlay implements DesktopOverlay {
         @Override public long[] create(final int count) {
             return onEdt(new Callable<long[]>() {
                 @Override public long[] call() {
-                    long[] out = new long[count];
-                    for (int i = 0; i < count; i++) {
-                        Window window = new Window((java.awt.Frame) null);
-                        window.setFocusableWindowState(false);
-                        window.setAlwaysOnTop(true);
-                        try { window.setType(Window.Type.UTILITY); } catch (Throwable ignored) { }
-                        boolean isLabel = i == count - 1;
-                        Label label = null;
-                        if (isLabel) {
-                            window.setLayout(new BorderLayout());
-                            label = new Label("", Label.CENTER);
-                            label.setFont(new Font("Microsoft YaHei", Font.BOLD, 12));
-                            label.setForeground(Color.BLACK);
-                            window.add(label, BorderLayout.CENTER);
+                    try {
+                        long[] out = new long[count];
+                        for (int i = 0; i < count; i++) {
+                            Window window = allocateWindow();
+                            boolean isLabel = i == count - 1;
+                            Label label = null;
+                            windows.add(window);
+                            labels.add(label);
+                            window.setFocusableWindowState(false);
+                            window.setAlwaysOnTop(true);
+                            try { window.setType(Window.Type.UTILITY); } catch (Throwable ignored) { }
+                            if (isLabel) {
+                                window.setLayout(new BorderLayout());
+                                label = new Label("", Label.CENTER);
+                                label.setFont(new Font("Microsoft YaHei", Font.BOLD, 12));
+                                label.setForeground(Color.BLACK);
+                                window.add(label, BorderLayout.CENTER);
+                                labels.set(i, label);
+                            }
+                            window.addNotify();
+                            Pointer pointer = Native.getComponentPointer(window);
+                            if (pointer == null) throw new IllegalStateException("拿不到 AWT 窗口句柄");
+                            out[i] = Pointer.nativeValue(pointer);
                         }
-                        window.addNotify();
-                        Pointer pointer = Native.getComponentPointer(window);
-                        if (pointer == null) throw new IllegalStateException("拿不到 AWT 窗口句柄");
-                        out[i] = Pointer.nativeValue(pointer);
-                        windows.add(window);
-                        labels.add(label);
+                        return out;
+                    } catch (Throwable failure) {
+                        // 部分窗口已建好时不能泄漏：先全部销毁再抛出，由 overlay 降级为 NOOP
+                        for (Window window : new ArrayList<Window>(windows)) {
+                            try { window.dispose(); } catch (Throwable ignored) { }
+                        }
+                        windows.clear();
+                        labels.clear();
+                        if (failure instanceof RuntimeException) throw (RuntimeException) failure;
+                        if (failure instanceof Error) throw (Error) failure;
+                        throw new RuntimeException(failure);
                     }
-                    return out;
                 }
             });
         }
@@ -394,14 +424,13 @@ public final class Win32BorderOverlay implements DesktopOverlay {
         }
 
         @Override public void dispose() {
-            onEdt(new Callable<Void>() {
-                @Override public Void call() {
-                    for (Window window : windows) {
+            disposeOnEdt(new Runnable() {
+                @Override public void run() {
+                    for (Window window : new ArrayList<Window>(windows)) {
                         try { window.dispose(); } catch (Throwable ignored) { }
                     }
                     windows.clear();
                     labels.clear();
-                    return null;
                 }
             });
         }

@@ -168,4 +168,82 @@ public class BrowserShadowDomTest {
             assertFalse("不能有 let", script.contains("let "));
         }
     }
+
+    @Test public void hiddenShadowTextAndWaitTextIgnoreDisplayNoneAndVisibilityHidden() throws Exception {
+        engine.eval(BrowserDomTestSupport.prelude()
+                + "var hidden=E('span',{id:'hid'},['隐藏公告']);hidden._style={display:'none'};\n"
+                + "var vhidden=E('span',{id:'vhid'},['不可见公告']);vhidden._style={visibility:'hidden'};\n"
+                + "var shown=E('span',{id:'shown'},['可见公告']);\n"
+                + "var host=E('div',{id:'host'},null,[hidden,vhidden,shown]);\n"
+                + "var document=D([E('html',{},[E('body',{},[host])])]);\n"
+                + "document.readyState='complete';var info={url:'http://oa',title:'t',pageVersion:'pv',authRequired:false};var d=document;\n");
+        engine.eval(BrowserDom.DEEP_JS);
+        String text = String.valueOf(engine.eval("deepText(document.getElementById('host').shadowRoot)"));
+        assertTrue(text.contains("可见公告"));
+        assertFalse("display:none 的文字不能混进 deepText: " + text, text.contains("隐藏公告"));
+        assertFalse("visibility:hidden 的文字不能混进 deepText: " + text, text.contains("不可见公告"));
+        String shadow = String.valueOf(engine.eval("deepShadowText(document.body)"));
+        assertTrue(shadow.contains("可见公告"));
+        assertFalse(shadow, shadow.contains("隐藏公告") || shadow.contains("不可见公告"));
+        JsonObject hiddenWait = BrowserDomTestSupport.json(engine,
+                "(function(){" + BrowserDom.DEEP_JS + BrowserWait.textBody("隐藏公告") + "})()");
+        assertFalse("wait_text 不能命中隐藏影子文字", hiddenWait.get("found").getAsBoolean());
+        JsonObject visibleWait = BrowserDomTestSupport.json(engine,
+                "(function(){" + BrowserDom.DEEP_JS + BrowserWait.textBody("可见公告") + "})()");
+        assertTrue("可见影子文字仍能命中", visibleWait.get("found").getAsBoolean());
+
+        engine.eval("document.getElementById('host')._style={display:'none'};");
+        assertEquals("隐藏宿主内的 shadow 文字整体不可见", "", String.valueOf(engine.eval("deepShadowText(document.body)")));
+        engine.eval("document.getElementById('host')._style={visibility:'collapse'};");
+        assertEquals("visibility:collapse 的宿主同样过滤", "", String.valueOf(engine.eval("deepShadowText(document.body)")));
+    }
+
+    @Test public void deepLookupsHaveDepthCapAndNoDuplicateResults() throws Exception {
+        engine.eval(BrowserDomTestSupport.prelude()
+                + "function chain(n){return n<=0?E('div',{id:'bottom',class:'deep'}):E('div',{},[chain(n-1)]);}\n"
+                + "var root=E('div',{id:'root'},[E('div',{class:'deep'},['浅层']),chain(300)]);\n"
+                + "var document=D([E('html',{},[E('body',{},[root])])]);\n");
+        engine.eval(BrowserDom.DEEP_JS);
+        assertEquals("深度上限内正常命中且去重", 1,
+                ((Number) engine.eval("deepQueryAll(document,'div.deep').length")).intValue());
+        assertNotNull(engine.eval("deepQuery(document,'div.deep')"));
+        assertEquals("超过深度上限不再下探，避免极深树栈溢出", "null",
+                String.valueOf(engine.eval("String(deepQuery(document,'#bottom'))")));
+        assertEquals("deepById 同样受深度上限约束", "null",
+                String.valueOf(engine.eval("String(deepById(document,'bottom'))")));
+        assertEquals("0", String.valueOf(engine.eval("String(deepQueryAll(document,'#bottom').length)")));
+    }
+
+    @Test public void formInMenuAndAriaLabelledbyTraverseDeepAncestorsAndPreferShadowRoot() throws Exception {
+        engine.eval(BrowserDomTestSupport.prelude()
+                + "var menu=E('div',{id:'menu',role:'menu'},[]);\n"
+                + "var host=E('div',{id:'host'},null,[E('div',{role:'option','data-value':'x'},['影子选项'])]);\n"
+                + "menu.children.push(host);menu.childNodes.push(host);host.parentNode=menu;host.parentElement=menu;\n"
+                + "var lblInShadow=E('span',{id:'dup'},['影子标签']);\n"
+                + "var btnHost=E('div',{id:'btnHost'},null,[lblInShadow,E('button',{id:'go','aria-labelledby':'dup'},['按钮'])]);\n"
+                + "var lblInLight=E('span',{id:'dup'},['光标签']);\n"
+                + "var document=D([E('html',{},[E('body',{},[menu,lblInLight,btnHost])])]);\n");
+        JsonObject options = BrowserDomTestSupport.json(engine,
+                "(" + BrowserForm.FN + ")(document.getElementById('menu'),'options','','n1')");
+        assertEquals("处于 Shadow 外 role=menu 祖先里的 option 也要排除", 0,
+                options.getAsJsonArray("options").size());
+        engine.eval("document.getElementById('btnHost').shadowRoot.children[1].focus();");
+        JsonObject labelProbe = BrowserDomTestSupport.json(engine,
+                "(" + BrowserForm.FN + ")(document.getElementById('btnHost').shadowRoot.children[1],'active','','')");
+        assertTrue("aria-labelledby 要按元素所在 ShadowRoot 优先解析: " + labelProbe,
+                labelProbe.toString().contains("影子标签"));
+        assertFalse(labelProbe.toString().contains("光标签"));
+    }
+
+    @Test public void deepQueryAllDeduplicatesSameNodeReachableViaLightAndShadow() throws Exception {
+        engine.eval(BrowserDomTestSupport.prelude()
+                + "var shared=E('div',{id:'shared',class:'dup'},['一次']);\n"
+                + "var host=E('div',{id:'host'},[shared],[]);\n"
+                + "host.shadowRoot.children.push(shared);host.shadowRoot.childNodes.push(shared);\n"
+                + "var document=D([E('html',{},[E('body',{},[host])])]);\n");
+        engine.eval(BrowserDom.DEEP_JS);
+        assertEquals("同一节点经光 DOM 与 shadowRoot 都能到达时只返回一次", 1,
+                ((Number) engine.eval("deepQueryAll(document,'#shared').length")).intValue());
+        assertEquals("shared", String.valueOf(engine.eval("deepQuery(document,'#shared').id")));
+    }
 }

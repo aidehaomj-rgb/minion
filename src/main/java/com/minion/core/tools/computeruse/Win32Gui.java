@@ -168,25 +168,31 @@ public final class Win32Gui {
 
     /** 后台 CB_SELECTSTRING 选择 Win32 下拉框项，回读 CB_GETCURSEL，并向父窗口发 WM_COMMAND(CBN_SELCHANGE)。 */
     public static String selectComboBox(Pointer comboHwnd, String itemText) {
-        if (U == null || comboHwnd == null || !isWindow(comboHwnd)) return "目标下拉框窗口无效";
+        return selectComboBox(comboHwnd, itemText, U);
+    }
+
+    /** 包内可注入 User32Lib 的实现：单测用替身校验 WM_COMMAND wParam 的 LOWORD/HIWORD，不碰真实桌面。 */
+    static String selectComboBox(Pointer comboHwnd, String itemText, User32Lib u) {
+        if (u == null || comboHwnd == null || !u.IsWindow(comboHwnd)) return "目标下拉框窗口无效";
         if (itemText == null || itemText.isEmpty()) return "下拉框选项文字为空";
         try {
             com.sun.jna.ptr.PointerByReference chosen = new com.sun.jna.ptr.PointerByReference();
-            Pointer done = U.SendMessageTimeoutW(comboHwnd, CB_SELECTSTRING, new Pointer(-1), new WString(itemText),
+            Pointer done = u.SendMessageTimeoutW(comboHwnd, CB_SELECTSTRING, new Pointer(-1), new WString(itemText),
                     SMTO_ABORTIFHUNG, 2000, chosen);
             if (done == null) return "CB_SELECTSTRING 未返回（目标可能无响应）";
             int index = chosen.getValue() == null ? -1 : (int) Pointer.nativeValue(chosen.getValue());
             if (index < 0) return "下拉框没有匹配项：「" + itemText.replace('\n', ' ').replace('\r', ' ') + "」";
             com.sun.jna.ptr.PointerByReference current = new com.sun.jna.ptr.PointerByReference();
-            if (U.SendMessageTimeoutW(comboHwnd, CB_GETCURSEL, null, (Pointer) null, SMTO_ABORTIFHUNG, 2000, current) == null)
+            if (u.SendMessageTimeoutW(comboHwnd, CB_GETCURSEL, null, (Pointer) null, SMTO_ABORTIFHUNG, 2000, current) == null)
                 return "CB_GETCURSEL 回读失败（目标可能无响应）";
             int selected = current.getValue() == null ? -1 : (int) Pointer.nativeValue(current.getValue());
             if (selected < 0) return "下拉框回读未选中任何项（CB_GETCURSEL=" + selected + "）";
-            Pointer parent = U.GetParent(comboHwnd);
+            Pointer parent = u.GetParent(comboHwnd);
             if (parent == null) return "找不到下拉框父窗口，无法通知 CBN_SELCHANGE";
-            int id = U.GetDlgCtrlID(comboHwnd);
-            long wparam = ((long) (id & 0xFFFF) << 16) | CBN_SELCHANGE;
-            if (U.SendMessageTimeoutW(parent, WM_COMMAND, new Pointer(wparam), comboHwnd, SMTO_ABORTIFHUNG, 2000,
+            int id = u.GetDlgCtrlID(comboHwnd);
+            // WM_COMMAND: LOWORD(wParam)=控件 ID，HIWORD(wParam)=通知码；反过来会把 CBN_SELCHANGE(1) 当成 IDOK。
+            long wparam = ((long) (CBN_SELCHANGE & 0xFFFF) << 16) | (id & 0xFFFF);
+            if (u.SendMessageTimeoutW(parent, WM_COMMAND, new Pointer(wparam), comboHwnd, SMTO_ABORTIFHUNG, 2000,
                     new com.sun.jna.ptr.PointerByReference()) == null)
                 return "WM_COMMAND(CBN_SELCHANGE) 未返回（目标可能无响应）";
             return null;

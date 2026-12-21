@@ -943,13 +943,16 @@ public class InputView extends VBox {
     }
 
     /** 浏览器面板「引用到对话」：把结构化引用追加进输入框并聚焦（跨线程自动转界面线程） */
-    public void appendBrowserReference(String reference) {
-        if (reference == null || reference.trim().isEmpty()) return;
-        if (!Platform.isFxApplicationThread()) { Platform.runLater(() -> appendBrowserReference(reference)); return; }
+    public boolean appendBrowserReference(String reference) {
+        if (reference == null || reference.trim().isEmpty()) return false;
+        if (!Platform.isFxApplicationThread()) { Platform.runLater(() -> appendBrowserReference(reference)); return true; }
+        SessionHandle h = current;
+        if (h == null || h.deleted) return false;
         String next = withBrowserReference(input.getText(), reference);
         input.setText(next);
         input.positionCaret(next.length());
         focusInput();
+        return true;
     }
 
     private static boolean containsNode(Node parent,Node possibleChild){

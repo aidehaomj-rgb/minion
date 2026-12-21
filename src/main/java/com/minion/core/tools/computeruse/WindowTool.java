@@ -481,7 +481,7 @@ public final class WindowTool implements Tool {
     }
 
     /** 读取并（可选）提交一棵控件树；等待轮询用 commit=false 做无副作用匹配，命中时用同一份结果 commit=true 生成观察。 */
-    private Built buildTree(Win32Gui.WindowInfo w, UiaBridge.Result result, boolean prune, boolean find,
+    private Built buildTree(Win32Gui.WindowInfo w, UiaBridge.Result result, boolean prune, boolean partialView,
                             boolean commit, Tree previous) {
         long handleValue = Pointer.nativeValue(w.hwnd);
         double factor = scale.get();
@@ -539,7 +539,7 @@ public final class WindowTool implements Tool {
             observationId = session.observeWindow(ScreenArea.bounds(false), 1.0, handleValue, w.pid, w.title).id;
         Tree built = new Tree(observationId, w.title, w.pid, w.hwnd, entries, result.controls.size(), result.truncated,
                 menuItems.size(), factor, calibration == DpiMapper.Calibration.CONSISTENT, prune, carried, maxRef,
-                allByKey, visibleByKey, find, backgroundWindow, assigned);
+                allByKey, visibleByKey, partialView, backgroundWindow, assigned);
         if (commit) tree = built;
         return new Built(built, result, menuItems, calibration);
     }
@@ -895,6 +895,10 @@ public final class WindowTool implements Tool {
         String item = scalarText(args, "value");
         if (item == null || item.isEmpty())
             return ToolResult.errorWithoutSideEffects("Win32 下拉框后台 ui_select 需要 value（要选中的项目文字）；未执行");
+        if (item.indexOf('\0') >= 0)
+            return ToolResult.errorWithoutSideEffects("Win32 下拉框选项文字含 NUL 字符（会被 Win32 WString 截断），后台 CB_SELECTSTRING 未执行");
+        if (item.length() > UiaBridge.VALUE_LIMIT)
+            return ToolResult.errorWithoutSideEffects("Win32 下拉框选项文字太长（" + item.length() + " 字，最多 " + UiaBridge.VALUE_LIMIT + " 字），后台 CB_SELECTSTRING 未执行");
         String error = backgroundWin32.selectCombo(hwnd, c.className, item);
         if (error != null) return ToolResult.error("后台 CB_SELECTSTRING " + label(entry) + " 失败：" + error);
         session.invalidate();
@@ -1055,7 +1059,7 @@ public final class WindowTool implements Tool {
                     if (hitRefs.size() < 20) hitRefs.add(e.ref);
                 }
                 if (!hitRefs.isEmpty()) {
-                    Built committed = buildTree(w, result, false, false, true, previous);
+                    Built committed = buildTree(w, result, false, true, true, previous);
                     long elapsed = Math.max(0, clock.getAsLong() - start);
                     StringBuilder sb = new StringBuilder();
                     sb.append("等待命中 ").append(action).append("：窗口「").append(w.title).append("」 pid=").append(w.pid)

@@ -788,6 +788,8 @@ public class BrowserSession {
     /** 后台线程：按目标 cssRect 扩边 48px 裁局部缩略图；PNG 只留内存。等当前动作释放会话锁后再截，不挡主流程 */
     private synchronized void captureReceipt(BrowserActivity activity) {
         if (closed || current == null || !client.isConnected() || activity == null || !activity.hasRect()) return;
+        // 锁内核对活动归属：跨页签 / 空 targetId 不能截当前页签冒充原会话回执
+        if (activity.targetId == null || activity.targetId.isEmpty() || !activity.targetId.equals(current.targetId)) return;
         double cssWidth = 0, cssHeight = 0;
         try {
             JsonObject metrics = cmd("Page.getLayoutMetrics", new JsonObject());

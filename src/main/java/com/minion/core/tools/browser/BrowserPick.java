@@ -179,13 +179,13 @@ public final class BrowserPick {
         String base = tag == null || tag.isEmpty() ? "element" : tag;
         String id = attrs.get("id");
         if (id != null && !id.isEmpty()) {
-            if (SAFE_ID.matcher(id).matches()) return cut("#" + id, MAX_SELECTOR);
-            return cut("#" + base + "[id=\"" + cssString(id) + "\"]", MAX_SELECTOR);
+            if (SAFE_ID.matcher(id).matches() && id.length() + 1 <= MAX_SELECTOR) return "#" + id;
+            return attrSelector(base, "id", id);
         }
         for (String attr : new String[]{"data-testid", "name", "aria-label"}) {
             String value = attrs.get(attr);
             if (value != null && !value.trim().isEmpty())
-                return cut(base + "[" + attr + "=\"" + cssString(value) + "\"]", MAX_SELECTOR);
+                return attrSelector(base, attr, value);
         }
         String cls = attrs.get("class");
         if (cls != null && !cls.trim().isEmpty()) {
@@ -193,6 +193,26 @@ public final class BrowserPick {
             if (first.matches("[A-Za-z_][A-Za-z0-9_-]*")) return cut(base + "." + first, MAX_SELECTOR);
         }
         return cut(base, MAX_SELECTOR);
+    }
+
+    /** 构造长度受限的合法属性选择器：超长时只在属性值内部安全截断，保留尾部 \"] 不破坏 CSS。 */
+    private static String attrSelector(String base, String attr, String raw) {
+        String prefix = base + "[" + attr + "=\"";
+        String suffix = "\"]";
+        if (prefix.length() + suffix.length() > MAX_SELECTOR) return cut(base, MAX_SELECTOR);
+        String value = sanitize(raw, MAX_SELECTOR);
+        while (true) {
+            String out = prefix + escapeQuoted(value) + suffix;
+            if (out.length() <= MAX_SELECTOR) return out;
+            int excess = out.length() - MAX_SELECTOR;
+            int nextLen = value.length() - excess;
+            if (nextLen <= 0) return prefix + suffix;
+            String next = cut(value, nextLen);
+            if (next.length() >= value.length() && !value.isEmpty())
+                next = value.substring(0, value.length() - 1);
+            if (next.equals(value)) return prefix + suffix;
+            value = next;
+        }
     }
 
     private static double[] rectOf(JsonObject boxModelResponse) {

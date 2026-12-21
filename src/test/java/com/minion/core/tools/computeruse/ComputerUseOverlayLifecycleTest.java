@@ -208,37 +208,76 @@ public class ComputerUseOverlayLifecycleTest {
         assertEquals("borderOverlayEnabled 出厂默认 true", true, new ComputerUseConfig().borderOverlayEnabled);
         final RecordingOverlay recording = new RecordingOverlay();
         final AtomicInteger factoryCalls = new AtomicInteger();
-        ComputerUsePlugin plugin = new ComputerUsePlugin(new ComputerUseConfig(), () -> { },
+        ComputerUseConfig enabled = new ComputerUseConfig();
+        enabled.enabled = true;
+        ComputerUsePlugin plugin = new ComputerUsePlugin(enabled, () -> { },
                 () -> { factoryCalls.incrementAndGet(); return recording; });
         List<Tool> first = plugin.createTools(new ToolContext(null, null, null, null));
         List<Tool> second = plugin.createTools(new ToolContext(null, null, null, null));
         ComputerControl control1 = (ComputerControl) find(first, "ComputerControl");
         ComputerControl control2 = (ComputerControl) find(second, "ComputerControl");
-        assertSame("多会话共享同一个边框实例", plugin.overlay(), control1.overlay());
-        assertSame("多会话共享同一个边框实例", plugin.overlay(), control2.overlay());
-        assertEquals("只创建一次", 1, factoryCalls.get());
+        assertSame("多会话共享同一个门控代理", plugin.overlay(), control1.overlay());
+        assertSame("多会话共享同一个门控代理", plugin.overlay(), control2.overlay());
+        assertEquals("未 show 前不创建底层真实边框", 0, factoryCalls.get());
 
-        recording.show(1L, new Rectangle(0, 0, 10, 10), false);
-        plugin.setEnabled(false);
-        plugin.setEnabled(true);
-        assertTrue("插件关闭隐藏边框", recording.hideCalls >= 1);
+        plugin.overlay().show(1L, new Rectangle(0, 0, 10, 10), false);
+        assertEquals("开启时首次 show 懒创建底层实例", 1, factoryCalls.get());
+        assertEquals(1, recording.showCalls);
+        assertTrue(recording.visible);
+        assertTrue(plugin.overlay().visible());
+
+        // 运行时关闭 borderOverlayEnabled：立即隐藏，之后 show 直接 no-op 不复活
+        enabled.borderOverlayEnabled = false;
+        plugin.onConfigChanged();
+        assertTrue("关闭开关隐藏边框", recording.hideCalls >= 1);
         assertFalse(recording.visible);
-        recording.show(1L, new Rectangle(0, 0, 10, 10), false);
+        plugin.overlay().show(1L, new Rectangle(0, 0, 10, 10), false);
+        assertEquals("关闭时 show 不得复活底层边框", 1, recording.showCalls);
+        assertFalse(recording.visible);
+        assertEquals("关闭状态不会重复创建底层实例", 1, factoryCalls.get());
+
+        // 运行时重新开启：下一次 show 复懒创建机制（仍同一个底层实例）
+        enabled.borderOverlayEnabled = true;
+        plugin.onConfigChanged();
+        plugin.overlay().show(1L, new Rectangle(0, 0, 10, 10), true);
+        assertEquals(2, recording.showCalls);
+        assertTrue(recording.visible);
+        assertTrue(recording.lastBackground);
+        assertEquals(1, factoryCalls.get());
+
+        // 插件 enabled=false 同样门控 show no-op；重新启用后恢复
+        plugin.setEnabled(false);
+        assertTrue("插件关闭隐藏边框", recording.hideCalls >= 2);
+        assertFalse(recording.visible);
+        plugin.overlay().show(1L, new Rectangle(0, 0, 10, 10), false);
+        assertEquals("enabled=false 时 show no-op", 2, recording.showCalls);
+        plugin.setEnabled(true);
+        plugin.onConfigChanged();
+        plugin.overlay().show(1L, new Rectangle(0, 0, 10, 10), false);
+        assertEquals(3, recording.showCalls);
+        assertTrue(recording.visible);
         plugin.shutdown();
-        assertTrue("插件关闭 / 应用关闭路径隐藏边框", recording.hideCalls >= 2);
+        assertTrue("插件关闭 / 应用关闭路径隐藏边框", recording.hideCalls >= 3);
         assertFalse(recording.visible);
 
         final RecordingOverlay ignored = new RecordingOverlay();
         final AtomicInteger disabledFactoryCalls = new AtomicInteger();
         ComputerUseConfig disabled = new ComputerUseConfig();
+        disabled.enabled = true;
         disabled.borderOverlayEnabled = false;
         ComputerUsePlugin off = new ComputerUsePlugin(disabled, () -> { },
                 () -> { disabledFactoryCalls.incrementAndGet(); return ignored; });
         List<Tool> offTools = off.createTools(new ToolContext(null, null, null, null));
-        assertSame("borderOverlayEnabled=false 时边框恒为 NOOP", DesktopOverlay.NOOP, off.overlay());
-        assertSame("会话拿到的也是 NOOP",
-                DesktopOverlay.NOOP, ((ComputerControl) find(offTools, "ComputerControl")).overlay());
+        assertSame("会话与插件拿到同一个门控代理",
+                off.overlay(), ((ComputerControl) find(offTools, "ComputerControl")).overlay());
+        off.overlay().show(1L, new Rectangle(0, 0, 10, 10), false);
+        assertFalse(ignored.visible);
         assertEquals("关闭时不创建真实边框", 0, disabledFactoryCalls.get());
+        disabled.borderOverlayEnabled = true;
+        off.onConfigChanged();
+        off.overlay().show(1L, new Rectangle(0, 0, 10, 10), false);
+        assertEquals("运行时打开开关后懒创建", 1, disabledFactoryCalls.get());
+        assertTrue(ignored.visible);
     }
 
     @Test public void toolPluginManagerShutdownHidesTheSharedOverlay() throws Exception {

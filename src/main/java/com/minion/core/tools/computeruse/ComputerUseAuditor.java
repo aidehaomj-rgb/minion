@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.tools.PermissionCheck;
 import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolArguments;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.ValidationResult;
 
@@ -109,7 +110,7 @@ public final class ComputerUseAuditor implements Tool {
         if (session == null) return null;
         String action = args != null && args.has("action") && args.get("action").isJsonPrimitive()
                 ? args.get("action").getAsString() : "";
-        if ("Screen".equals(name()) && (args == null || !args.has("activate") || !args.get("activate").getAsBoolean())
+        if ("Screen".equals(name()) && (args == null || !args.has("activate") || !ToolArguments.bool(args, "activate", false))
                 || "Window".equals(name()) && ("list".equals(action) || "ui_tree".equals(action) || "ui_find".equals(action)
                 || "wait_text".equals(action) || "wait_enabled".equals(action) || "wait_window".equals(action))) return null;
         String paused = session.automationProblem();
@@ -176,12 +177,17 @@ public final class ComputerUseAuditor implements Tool {
     private static String argsSummary(JsonObject args) {
         if (args == null) return "{}";
         JsonObject safe = new JsonObject();
+        String action = args.has("action") && args.get("action") != null && args.get("action").isJsonPrimitive()
+                ? args.get("action").getAsString() : "";
         for (java.util.Map.Entry<String, com.google.gson.JsonElement> entry : args.entrySet()) {
             String key = entry.getKey();
             com.google.gson.JsonElement value = entry.getValue();
             if (value != null && value.isJsonPrimitive()) {
                 com.google.gson.JsonPrimitive primitive = value.getAsJsonPrimitive();
-                if (primitive.isNumber() || primitive.isBoolean()
+                boolean sensitive = "text".equals(key) || ("value".equals(key) && !"ui_set_range".equals(action));
+                if (sensitive) {
+                    safe.addProperty(key, "<redacted:" + primitive.getAsString().length() + ">");
+                } else if (primitive.isNumber() || primitive.isBoolean()
                         || "action".equals(key) || "direction".equals(key)
                         || "observationId".equals(key) || "key".equals(key)) {
                     safe.add(key, primitive);

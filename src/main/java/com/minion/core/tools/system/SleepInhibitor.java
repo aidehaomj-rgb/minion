@@ -14,8 +14,9 @@ import java.util.Locale;
  * {@code ES_CONTINUOUS (0x80000000)}；嵌套 acquire/release 只在边界真正调用原生函数，不会因为每轮工具动作抖动。
  * 非 Windows / 原生加载失败 / 调用返回 0 时自动降级 no-op（本次及后续 acquire 都不再尝试原生调用），绝不抛给业务。</p>
  *
- * <p>Win32 的 SetThreadExecutionState 按线程生效：生产接入点在同一个线程上 acquire / finally release
- * （批量线程、定时回合线程、子 Agent 线程）；若未来跨线程 release，调用线程需自行保证同一线程收尾。
+ * <p>Win32 的 SetThreadExecutionState 按线程生效：本类用单条专用守护线程 {@code minion-sleep-inhibitor}
+ * 串行执行全部原生调用（0→1、1→0、releaseAll），调用线程只做同步等待。这样多线程并发长任务不会因为
+ * 计数变化发生在不同线程上而提前失防或永久锁死休眠；原生失败 / 非 Windows 自动永久降级 no-op。
  * 单测通过 {@link NativePeer} 注入替身，不触发真实原生调用；Maven surefire 用系统属性
  * {@code minion.sleepInhibitor.disabled=true} 让其它单测里的默认共享实例也不碰真实 API。</p>
  */
@@ -104,8 +105,13 @@ public final class SleepInhibitor {
 
     private final NativePeer peer;
     private final Object lock = new Object();
+    private final java.util.concurrent.BlockingQueue<Runnable> queue =
+            new java.util.concurrent.LinkedBlockingQueue<Runnable>();
     private int holders;
     private boolean unavailable;
+    private volatile Thread worker;
+
+    static final String THREAD_NAME = "minion-sleep-inhibitor";
 
     /** 测试 / 嵌入注入：传入替身，单测零真实原生调用。null 视为失败 no-op。 */
     public SleepInhibitor(NativePeer peer) {
@@ -170,13 +176,72 @@ public final class SleepInhibitor {
         synchronized (lock) { return unavailable; }
     }
 
-    private boolean apply(long flags) {
+    /** 专用守护线程：启动后一直存活，所有原生调用都在这一条线程上按提交顺序执行。 */
+    private boolean startWorkerLocked() {
+        if (worker != null && worker.isAlive()) return true;
+        Thread thread = new Thread(new Runnable() {
+            @Override public void run() {
+                while (true) {
+                    try {
+                        queue.take().run();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    } catch (Throwable ignored) {
+                        // 单个任务内部已自行兜底；这里只保证线程不因异常退出
+                    }
+                }
+            }
+        }, THREAD_NAME);
+        thread.setDaemon(true);
         try {
-            return peer.setThreadExecutionState(flags);
+            thread.start();
+            worker = thread;
+            return true;
         } catch (Throwable failed) {
-            try { DiagnosticLog.warn("system", "SetThreadExecutionState(" + Long.toHexString(flags) + ") 失败，防休眠降级: " + failed); }
-            catch (Throwable ignored) { }
+            unavailable = true;
             return false;
         }
+    }
+
+    private static void awaitUninterruptibly(java.util.concurrent.CountDownLatch done) {
+        boolean interrupted = false;
+        for (;;) {
+            try {
+                done.await();
+                break;
+            } catch (InterruptedException stop) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
+    private boolean apply(final long flags) {
+        final boolean[] result = {false};
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        Runnable task = new Runnable() {
+            @Override public void run() {
+                try {
+                    result[0] = peer.setThreadExecutionState(flags);
+                } catch (Throwable failed) {
+                    try { DiagnosticLog.warn("system", "SetThreadExecutionState(" + Long.toHexString(flags) + ") 失败，防休眠降级: " + failed); }
+                    catch (Throwable ignored) { }
+                    result[0] = false;
+                } finally {
+                    done.countDown();
+                }
+            }
+        };
+        if (worker == Thread.currentThread()) {
+            task.run();
+            return result[0];
+        }
+        synchronized (lock) {
+            if (unavailable || !startWorkerLocked()) return false;
+            queue.add(task);
+        }
+        awaitUninterruptibly(done);
+        return result[0];
     }
 }

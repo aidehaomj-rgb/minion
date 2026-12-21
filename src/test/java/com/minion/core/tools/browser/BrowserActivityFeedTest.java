@@ -83,4 +83,31 @@ public class BrowserActivityFeedTest {
         assertTrue(entry.message.endsWith("…"));
         assertTrue(entry.message.length() <= BrowserActivityFeed.MAX_MESSAGE);
     }
+
+    @Test public void evictingUnansweredPendingDialogAtFullCapacityDoesNotThrowConcurrentModification() {
+        BrowserActivityFeed feed = new BrowserActivityFeed();
+        try {
+            // 选 a/b 两个会话键：HashMap 默认桶顺序 a(1) 在 b(2) 前，淘汰旧弹窗时旧实现先删 a 再取 b 必触发 CME
+            feed.dialogOpened("a", "https://a.example", "alert", "旧弹窗还没人处理");
+            feed.dialogOpened("b", "https://a.example", "alert", "新弹窗还没人处理");
+            for (int i = 0; i < BrowserActivityFeed.MAX_ENTRIES - 2; i++)
+                feed.recordDownload("g" + i, "https://a.example/" + i, "f" + i + ".bin", "completed", "/tmp/f" + i);
+            assertEquals(BrowserActivityFeed.MAX_ENTRIES, feed.size());
+            // 再加一条触发满额淘汰：pendingDialogs 里有两个未应答弹窗，淘汰最老那个时旧实现一边
+            // for-each pendingDialogs 一边 remove，下一次 next() 会抛 ConcurrentModificationException
+            feed.recordDownload("g-last", "https://a.example/last", "last.bin", "completed", "/tmp/last");
+        } catch (RuntimeException unexpected) {
+            fail("满额淘汰未应答弹窗不应抛异常: " + unexpected);
+        }
+        assertEquals(BrowserActivityFeed.MAX_ENTRIES, feed.size());
+        boolean sawOld = false, sawNew = false;
+        for (BrowserActivityFeed.Entry e : feed.entries()) {
+            if (e.isDialog() && e.message.contains("旧弹窗")) sawOld = true;
+            if (e.isDialog() && e.message.contains("新弹窗")) sawNew = true;
+        }
+        assertFalse("被淘汰的未应答弹窗不应留在列表", sawOld);
+        assertTrue("未淘汰的较新弹窗应仍在列表", sawNew);
+        feed.clear();
+        assertEquals(0, feed.size());
+    }
 }

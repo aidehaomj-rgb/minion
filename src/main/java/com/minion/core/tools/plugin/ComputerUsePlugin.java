@@ -19,6 +19,33 @@ public final class ComputerUsePlugin implements ToolPlugin {
     private final Runnable saver;
     private final java.util.function.Supplier<DesktopOverlay> overlayFactory;
     private volatile DesktopOverlay sharedOverlay;
+    /** 门控动态代理：关闭时 show 直接 no-op；开启时懒创建底层 Win32BorderOverlay，运行时开关即时生效 */
+    private final DesktopOverlay overlayFacade = new DesktopOverlay() {
+        @Override public void show(long hwnd, java.awt.Rectangle bounds, boolean background) {
+            if (!overlayAllowed()) return;
+            try { underlyingOverlay().show(hwnd, bounds, background); }
+            catch (Throwable ignored) { }
+        }
+        @Override public void hide() { hideSharedOverlay(); }
+        @Override public boolean visible() {
+            DesktopOverlay current = sharedOverlay;
+            return overlayAllowed() && current != null && current.visible();
+        }
+        @Override public boolean background() {
+            DesktopOverlay current = sharedOverlay;
+            return overlayAllowed() && current != null && current.background();
+        }
+        @Override public boolean captureExcluded() {
+            DesktopOverlay current = sharedOverlay;
+            if (!overlayAllowed() || current == null) return true;
+            return current.captureExcluded();
+        }
+        @Override public java.io.Closeable suspendForCapture() {
+            if (!overlayAllowed()) return NOOP_CLOSE;
+            DesktopOverlay current = sharedOverlay;
+            return current == null ? NOOP_CLOSE : current.suspendForCapture();
+        }
+    };
 
     public ComputerUsePlugin(ComputerUseConfig config, Runnable saver) {
         this(config, saver, DesktopOverlay::create);
@@ -49,28 +76,37 @@ public final class ComputerUsePlugin implements ToolPlugin {
     }
 
     @Override public void onConfigChanged() {
-        if (!config.borderOverlayEnabled) hideSharedOverlay();
+        if (!overlayAllowed()) hideSharedOverlay();
     }
 
-    /** 共享单实例边框（所有会话共用同一份，避免多会话叠框）；borderOverlayEnabled=false 时恒为 NOOP。 */
-    public DesktopOverlay overlay() {
+    private boolean overlayAllowed() {
+        ComputerUseConfig current = config;
+        return current != null && current.enabled && current.borderOverlayEnabled;
+    }
+
+    private DesktopOverlay underlyingOverlay() {
         DesktopOverlay current = sharedOverlay;
         if (current != null) return current;
         synchronized (this) {
-            if (sharedOverlay == null) {
+            current = sharedOverlay;
+            if (current == null) {
                 DesktopOverlay created = DesktopOverlay.NOOP;
-                if (config.borderOverlayEnabled) {
-                    try {
-                        created = overlayFactory.get();
-                        if (created == null) created = DesktopOverlay.NOOP;
-                    } catch (Throwable unavailable) {
-                        created = DesktopOverlay.NOOP;
-                    }
+                try {
+                    created = overlayFactory.get();
+                    if (created == null) created = DesktopOverlay.NOOP;
+                } catch (Throwable unavailable) {
+                    created = DesktopOverlay.NOOP;
                 }
                 sharedOverlay = created;
+                current = created;
             }
-            return sharedOverlay;
+            return current;
         }
+    }
+
+    /** 共享单实例边框代理（所有会话共用同一份，避免多会话叠框）；受 config.enabled && borderOverlayEnabled 门控。 */
+    public DesktopOverlay overlay() {
+        return overlayFacade;
     }
 
     /** 插件停用 / 应用关闭时幂等隐藏并释放边框。 */

@@ -4,7 +4,17 @@ import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.Assert.*;
 
@@ -121,5 +131,80 @@ public class SleepInhibitorTest {
         shared.release();
         assertEquals(before, shared.activeCount());
         assertFalse(shared.unavailable());
+    }
+
+    @Test public void concurrentTasksAndReleaseAllUseOneDedicatedDaemonThreadWithoutEarlyLoss() throws Exception {
+        final List<Long> calls = Collections.synchronizedList(new ArrayList<Long>());
+        final Set<Long> threads = Collections.synchronizedSet(new HashSet<Long>());
+        final Set<String> names = Collections.synchronizedSet(new HashSet<String>());
+        final AtomicBoolean allDaemon = new AtomicBoolean(true);
+        SleepInhibitor.NativePeer peer = new SleepInhibitor.NativePeer() {
+            @Override public boolean setThreadExecutionState(long flags) {
+                calls.add(flags);
+                Thread t = Thread.currentThread();
+                threads.add(t.getId());
+                names.add(t.getName());
+                if (!t.isDaemon()) allDaemon.set(false);
+                return true;
+            }
+        };
+        final SleepInhibitor inhibitor = new SleepInhibitor(peer);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        final CountDownLatch aAcquired = new CountDownLatch(1);
+        final CountDownLatch bAcquired = new CountDownLatch(1);
+        final CountDownLatch aReleased = new CountDownLatch(1);
+        try {
+            Future<Void> a = pool.submit(new Callable<Void>() {
+                @Override public Void call() throws Exception {
+                    inhibitor.acquire();
+                    aAcquired.countDown();
+                    assertTrue(bAcquired.await(5, TimeUnit.SECONDS));
+                    inhibitor.release();
+                    aReleased.countDown();
+                    return null;
+                }
+            });
+            Future<Void> b = pool.submit(new Callable<Void>() {
+                @Override public Void call() throws Exception {
+                    assertTrue(aAcquired.await(5, TimeUnit.SECONDS));
+                    inhibitor.acquire();
+                    bAcquired.countDown();
+                    assertTrue(aReleased.await(5, TimeUnit.SECONDS));
+                    // A 释放后 B 仍在执行：原生防休眠必须仍然有效，不能提前失防
+                    assertEquals(1, inhibitor.activeCount());
+                    inhibitor.release();
+                    return null;
+                }
+            });
+            a.get(10, TimeUnit.SECONDS);
+            b.get(10, TimeUnit.SECONDS);
+            assertEquals(0, inhibitor.activeCount());
+            assertEquals(Arrays.asList(0x80000001L, 0x80000000L), calls);
+            assertEquals("所有原生调用落在同一条专用线程", 1, threads.size());
+            assertEquals(Collections.singleton(SleepInhibitor.THREAD_NAME), names);
+            assertTrue("专用线程必须是守护线程", allDaemon.get());
+
+            // releaseAll 从其它线程调用也必须落到同一条原生线程并成功归零
+            calls.clear();
+            threads.clear();
+            final SleepInhibitor second = new SleepInhibitor(peer);
+            second.acquire();
+            second.acquire();
+            pool.submit(new Callable<Void>() {
+                @Override public Void call() {
+                    second.releaseAll();
+                    return null;
+                }
+            }).get(10, TimeUnit.SECONDS);
+            assertEquals(0, second.activeCount());
+            assertEquals(Arrays.asList(0x80000001L, 0x80000000L), calls);
+            assertEquals(1, threads.size());
+            second.release();
+            second.releaseAll();
+            assertEquals("releaseAll 后重复 release 不再调原生", 2, calls.size());
+        } finally {
+            pool.shutdownNow();
+            inhibitor.releaseAll();
+        }
     }
 }

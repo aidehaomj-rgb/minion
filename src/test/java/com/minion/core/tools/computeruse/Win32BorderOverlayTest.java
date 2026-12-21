@@ -3,12 +3,17 @@ package com.minion.core.tools.computeruse;
 import com.sun.jna.Pointer;
 import org.junit.Test;
 
+import java.awt.Frame;
 import java.awt.Rectangle;
+import java.awt.Window;
 import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.*;
@@ -298,5 +303,89 @@ public class Win32BorderOverlayTest {
         assertFalse("进程级兜底清理隐藏边框", overlay.visible());
         assertEquals(1, surface.disposeCalls);
         for (long handle : handles) assertFalse(Win32Gui.isInternalOverlay(new Pointer(handle)));
+    }
+
+    @Test public void secondShowReAddsOverlayToLiveSoProcessCleanupStillFindsIt() {
+        long[] handles = nextHandles();
+        FakeSurface surface = new FakeSurface(handles);
+        FakePeer peer = new FakePeer();
+        Win32BorderOverlay overlay = new Win32BorderOverlay(surface, peer, () -> 1000L, false);
+        overlay.show(0x2009L, new Rectangle(0, 0, 100, 100), false);
+        overlay.hide();
+        assertFalse(overlay.visible());
+        assertEquals(1, surface.disposeCalls);
+        overlay.show(0x2009L, new Rectangle(0, 0, 100, 100), true);
+        assertTrue("第二轮 show 后再次可见", overlay.visible());
+        // 首轮 hide 移除了 LIVE；第二轮 show 必须重新登记，否则进程退出兜底扫不到
+        Win32BorderOverlay.cleanupAllForProcess();
+        assertFalse("进程级兜底能清理第二轮边框", overlay.visible());
+        assertEquals(2, surface.disposeCalls);
+        for (long handle : handles) assertFalse(Win32Gui.isInternalOverlay(new Pointer(handle)));
+    }
+
+    @Test public void interruptedThreadDisposeStillRunsOnEdtAndRestoresInterruptFlag() throws Exception {
+        org.junit.Assume.assumeFalse("无图形环境不创建 AWT 窗口", java.awt.GraphicsEnvironment.isHeadless());
+        final java.util.concurrent.atomic.AtomicInteger disposed = new java.util.concurrent.atomic.AtomicInteger();
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean onEdt = new AtomicBoolean(false);
+        final Window[] holder = new Window[1];
+        javax.swing.SwingUtilities.invokeAndWait(new Runnable() {
+            @Override public void run() {
+                holder[0] = new Window((Frame) null) {
+                    @Override public void dispose() {
+                        disposed.incrementAndGet();
+                        onEdt.set(javax.swing.SwingUtilities.isEventDispatchThread());
+                        done.countDown();
+                        super.dispose();
+                    }
+                };
+            }
+        });
+        final Win32BorderOverlay.AwtBorderSurface surface = new Win32BorderOverlay.AwtBorderSurface();
+        surface.windows.add(holder[0]);
+        surface.labels.add(null);
+        Thread.currentThread().interrupt();
+        try {
+            try {
+                surface.dispose();
+            } catch (Throwable unexpected) {
+                fail("dispose 在中断线程上不得抛异常: " + unexpected);
+            }
+            boolean preserved = Thread.interrupted();
+            assertTrue("dispose 在中断线程上必须立即返回、不抛 InterruptedException，且保留中断标志", preserved);
+            assertTrue("销毁任务仍要投递到 EDT 执行", done.await(5, TimeUnit.SECONDS));
+            javax.swing.SwingUtilities.invokeAndWait(new Runnable() { @Override public void run() { } });
+            assertEquals(1, disposed.get());
+            assertTrue("window.dispose 必须发生在 EDT", onEdt.get());
+            assertTrue("销毁完成后窗口列表清空", surface.windows.isEmpty() && surface.labels.isEmpty());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test public void partialAwtCreateFailureDisposesAlreadyCreatedWindows() throws Exception {
+        org.junit.Assume.assumeFalse("无图形环境不创建 AWT 窗口", java.awt.GraphicsEnvironment.isHeadless());
+        final java.util.concurrent.atomic.AtomicInteger created = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger disposed = new java.util.concurrent.atomic.AtomicInteger();
+        Win32BorderOverlay.AwtBorderSurface surface = new Win32BorderOverlay.AwtBorderSurface() {
+            @Override Window allocateWindow() {
+                int index = created.getAndIncrement();
+                if (index == 2) throw new IllegalStateException("boom on window 3");
+                return new Window((Frame) null) {
+                    @Override public void dispose() {
+                        disposed.incrementAndGet();
+                        super.dispose();
+                    }
+                };
+            }
+        };
+        try {
+            surface.create(5);
+            fail("第 3 个窗口创建失败应抛出");
+        } catch (RuntimeException expected) {
+            assertTrue(String.valueOf(expected.getMessage()), String.valueOf(expected.getMessage()).contains("boom on window 3"));
+        }
+        assertEquals("前两个已建窗口都要销毁", 2, disposed.get());
+        assertTrue("失败后不残留窗口引用", surface.windows.isEmpty() && surface.labels.isEmpty());
     }
 }
