@@ -419,7 +419,9 @@ public final class ProjectMemoryStore {
         if (verified) entry.candidate = false;
         entry.verificationHash = verified ? verificationHash(entry) : null;
         entry.updatedAt = System.currentTimeMillis();
-        write(entry);
+        // 同步重建 MEMORY.md 复用本次核验的来源批次：同一来源内容哈希在整次核验操作里只算一遍
+        // （captureSources 与索引重建/回读共享，见 SourceFingerprintBatch 的操作内承诺）。
+        write(entry, sources);
         return read(id, sources);
     }
 
@@ -866,6 +868,11 @@ public final class ProjectMemoryStore {
     }
 
     private void write(Entry entry) throws IOException {
+        write(entry, null);
+    }
+
+    /** batch 非 null 时（核验路径）派生索引重建复用调用方的操作内批次，不新开一批来源快照 */
+    private void write(Entry entry, SourceFingerprintBatch batch) throws IOException {
         Files.createDirectories(entries);
         if (entry.project == null) entry.project = project; // Bind migrated legacy entries to this workspace.
         Path file = entries.resolve(entry.id + ".md");
@@ -882,13 +889,18 @@ public final class ProjectMemoryStore {
                 + "\n-->\n\n## 内容\n\n" + entry.text + "\n";
         // 复用已有Windows共享句柄兼容写入；不能仅捕获AtomicMoveNotSupported而漏掉AccessDenied。
         com.minion.core.tools.AtomicFiles.writeText(file,markdown,StandardCharsets.UTF_8);
-        syncDerivedIndex();
+        syncDerivedIndex(batch);
     }
 
     private void syncDerivedIndex() throws IOException {
+        syncDerivedIndex(null);
+    }
+
+    /** batch 非 null 时复用该批次评估条目状态；null = 新开一批（forget、rebuildIndex 等独立操作各自成批） */
+    private void syncDerivedIndex(SourceFingerprintBatch batch) throws IOException {
         Path file=entries.getParent().resolve(global?"GLOBAL_MEMORY.md":"MEMORY.md");
         List<String> lines=new ArrayList<String>();
-        for(Entry entry:evaluated(new Scope())){
+        for(Entry entry:evaluated(new Scope(), batch==null?sourceBatch():batch)){
             if(!entry.verified||entry.disabled||entry.candidate||entry.text==null||entry.text.trim().isEmpty())continue;
             String relative=".minion/memory/"+(global?"global-entries/":"entries/")+entry.id+".md";
             lines.add(MemoryIndex.line(entry.type,relative,firstDescription(entry.text)));

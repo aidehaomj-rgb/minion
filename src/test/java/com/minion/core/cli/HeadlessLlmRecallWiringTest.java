@@ -98,9 +98,11 @@ public class HeadlessLlmRecallWiringTest {
         Path work = tmp.newFolder("work").toPath();
         ProjectMemoryStore memory = new ProjectMemoryStore(work);
         List<String> ids = new ArrayList<String>();
-        // 两条相关的先建（最旧），再建 6 条不相干的：新对话开头只列最近 6 条已核验索引，相关的两条只能靠召回命中
+        // R2-5 起条目写入即时重建常驻索引 MEMORY.md：通用已核验条目由索引注入，Top-K/精排只处理索引外候选。
+        // 两条相关的绑定当前修订（revision=1）：空范围评估判为不适用，不进 MEMORY.md，只能靠召回命中；
+        // 6 条不相干的通用条目占满常驻索引（角色同旧版"最近 6 条已核验索引"）。
         for (String text : new String[]{"部署约定：先停服务再替换 jar", "周报约定：周报固定周五下午提交"}) {
-            ProjectMemoryStore.Entry e = memory.remember("project", text, "用户明确要求");
+            ProjectMemoryStore.Entry e = memory.remember("project", text, "用户明确要求", revisionScoped());
             memory.setVerified(e.id, true);
             ids.add(e.id);
         }
@@ -139,5 +141,13 @@ public class HeadlessLlmRecallWiringTest {
         } finally {
             System.setProperty("user.dir", previousDir);
         }
+    }
+
+    /** 条件绑定 revision=1：索引重建的空范围评估判为不适用（不进 MEMORY.md），本轮任务范围（revision=1）内可召回 */
+    private static ProjectMemoryStore.Details revisionScoped() {
+        ProjectMemoryStore.Details details = new ProjectMemoryStore.Details();
+        details.conditions = new ProjectMemoryStore.Conditions();
+        details.conditions.revision = 1L;
+        return details;
     }
 }
