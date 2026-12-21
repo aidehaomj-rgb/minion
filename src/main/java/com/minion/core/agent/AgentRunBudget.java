@@ -212,7 +212,7 @@ public final class AgentRunBudget {
     public long maxChildren(){return maxChildren;}
     public long maxManualRetries(){return maxManualRetries;}
 
-    /** 毫秒写成人能读的时长：7200000 → "2 小时"，90000 → "1 分钟 30 秒"，500 → "500 毫秒" */
+    /** 毫秒写成人能读的时长：86400000 → "24 小时"，90000 → "1 分钟 30 秒"，500 → "500 毫秒" */
     static String humanMillis(long millis){
         if(millis<1000)return millis+" 毫秒";
         if(millis<60_000)return millis/1000+" 秒";
@@ -254,7 +254,7 @@ public final class AgentRunBudget {
 
     /**
      * 有没有哪一项额度已经用到 fraction 以上（WP21 §10.5：80% 左右提前提示，不要等停下来才说）。
-     * 有就返回越过线的那些项（「请求 330/400、运行时间 1 小时 40 分钟/2 小时」），没有返回 null。不计时的等待不算在运行时间里。
+     * 有就返回越过线的那些项（「请求 330/400、运行时间 23 小时 40 分钟/24 小时」），没有返回 null。不计时的等待不算在运行时间里。
      */
     public String nearingLimit(double fraction){
         StringBuilder sb=new StringBuilder();

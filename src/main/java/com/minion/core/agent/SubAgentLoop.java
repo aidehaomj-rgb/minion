@@ -186,10 +186,12 @@ public class SubAgentLoop {
                 :message+"\n【已产出部分内容 "+produced.length()+" 字，完整记录见】"+(transcript==null?"(未配置)":transcript);
     }
     /** 权限 / 策略拒绝：没有副作用，不计入“连续工具失败”熔断；连续 3 次就让子 Agent 明确结束并交回主 Agent */
-    private int consecutiveRefusals;private boolean refusalCircuit;private String lastRefusal="";
+    private final java.util.concurrent.atomic.AtomicInteger consecutiveRefusals=new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicBoolean refusalCircuit=new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicReference<String> lastRefusal=new java.util.concurrent.atomic.AtomicReference<String>("");
     private static final java.util.Set<String> BUILD_SELF_TEST=new java.util.HashSet<String>(java.util.Arrays.asList("test","build","syntax_check"));
     private ToolResult refused(String message){
-        lastRefusal=message;if(++consecutiveRefusals>=3)refusalCircuit=true;return ToolResult.errorWithoutSideEffects(message);
+        lastRefusal.set(message);if(consecutiveRefusals.incrementAndGet()>=3)refusalCircuit.set(true);return ToolResult.errorWithoutSideEffects(message);
     }
     /** 入队一条运行期补充指令（路线图 T15）。返回 false=已结束、内容为空，或已有 32 条未消费；可从任意线程调用。 */
     public boolean offerSteering(String text, boolean fromUser) {
@@ -791,7 +793,7 @@ public class SubAgentLoop {
                     if(detected.level.ordinal()>loopDecision.level.ordinal())loopDecision=detected;
                     // 每个工具返回都算一次进展：一批里有多个长工具时，主 Agent 看到的空闲时长不会从整批开始算
                     lastProgressAt=System.currentTimeMillis();reportProgress();
-                    if(result.ok){consecutiveToolFailures=0;consecutiveRefusals=0;toolCircuitOpen=false;}
+                    if(result.ok){consecutiveToolFailures=0;consecutiveRefusals.set(0);toolCircuitOpen=false;}
                     else if(++consecutiveToolFailures>=maxConsecutiveToolFailures)toolCircuitOpen=true;   // 权限拒绝另有 3 次的提前结束（见 refused），不靠这里
                     JsonObject receiptArgs = new JsonObject();
                     try { receiptArgs = JsonParser.parseString(call.arguments == null ? "{}" : call.arguments).getAsJsonObject(); }
@@ -823,10 +825,10 @@ public class SubAgentLoop {
                     ui.onError("子 agent 连续工具失败 "+consecutiveToolFailures+" 次，已熔断");
                     return fail("子 agent 连续工具失败，未完成");
                 }
-                if(refusalCircuit){
+                if(refusalCircuit.get()){
                     // 主流做法（Codex / Claude Code / ZCode）：子 Agent 需要的批准拿不到时，把这条错误明确交回父流程，而不是让它一次次撞墙到轮数用尽
-                    ui.onError("子 agent 连续 "+consecutiveRefusals+" 次被权限/策略拒绝，已结束");
-                    return fail("子Agent连续 "+consecutiveRefusals+" 次被权限/策略拒绝，未完成。最后一条拒绝: "+lastRefusal
+                    ui.onError("子 agent 连续 "+consecutiveRefusals.get()+" 次被权限/策略拒绝，已结束");
+                    return fail("子Agent连续 "+consecutiveRefusals.get()+" 次被权限/策略拒绝，未完成。最后一条拒绝: "+lastRefusal.get()
                             +"。请主Agent在前台执行该操作，或放宽该子任务的 allowedTools / scope / 权限模式后重试");
                 }
             }
@@ -1278,7 +1280,7 @@ public class SubAgentLoop {
     }
 
     /** 只读波次最多两路；未知、写入、MCP 与浏览器动作由调度器保持串行。 */
-    private List<ToolResult> executeToolBatch(List<ToolCall> calls) throws InterruptedException {
+    List<ToolResult> executeToolBatch(List<ToolCall> calls) throws InterruptedException {
         java.util.concurrent.ExecutorService workers=null;
         try {
             ToolBatchScheduler scheduler=new ToolBatchScheduler(new ToolSchedulingPolicy(2,1000,2));
@@ -1288,13 +1290,17 @@ public class SubAgentLoop {
                 if(stage.size()==1){results.add(runOneTool(stage.get(0)));continue;}
                 if(workers==null)workers=java.util.concurrent.Executors.newFixedThreadPool(2,r->{
                     Thread thread=new Thread(r,"minion-child-read");thread.setDaemon(true);return thread;});
-                java.util.List<java.util.concurrent.Future<ToolResult>> futures=scheduler.submit(stage,workers,this::runOneTool);
+                ConfirmGate.ExecutionContext context=ConfirmGate.ExecutionContext.capture();
+                java.util.List<java.util.concurrent.Future<ToolResult>> futures=scheduler.submit(stage,workers,call->context.run(()->runOneTool(call)));
                 for(java.util.concurrent.Future<ToolResult> future:futures) {
                     if(cancelled||Thread.currentThread().isInterrupted()||System.currentTimeMillis()>=deadlineAtMillis){
                         for(java.util.concurrent.Future<ToolResult> item:futures)item.cancel(true);return null;
                     }
-                    try { ToolResult result=future.get();results.add(result==null?ToolResult.error("工具返回空结果"):result); }
+                    long remaining=deadlineAtMillis-System.currentTimeMillis();
+                    if(remaining<=0){for(java.util.concurrent.Future<ToolResult> item:futures)item.cancel(true);return null;}
+                    try { ToolResult result=future.get(remaining,java.util.concurrent.TimeUnit.MILLISECONDS);results.add(result==null?ToolResult.error("工具返回空结果"):result); }
                     catch(java.util.concurrent.CancellationException stopped){return null;}
+                    catch(java.util.concurrent.TimeoutException timeout){for(java.util.concurrent.Future<ToolResult> item:futures)item.cancel(true);return null;}
                     catch(java.util.concurrent.ExecutionException failed){results.add(ToolResult.error("工具执行异常，副作用待核对"));}
                 }
             }

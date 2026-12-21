@@ -95,6 +95,16 @@ public class InstructionLoaderTest {
         assertFalse(containsContent(db, "文档规范"));
     }
 
+    @Test public void dynamicLoadActivatesRootConditionalRulesWithoutDuplicatingStableRules() throws Exception {
+        Path cwd=dir("dynamic-root-rules"),rules=cwd.resolve(".minion/rules");Files.createDirectories(rules);
+        write(rules,"always.md","稳定通用规范");write(rules,"db.md","---\npaths: [db/**]\n---\n根数据库规则");
+        InstructionLoader loader=new InstructionLoader(cwd,null,true);
+        List<InstructionLoader.Layer> stable=loader.loadStable(),dynamic=loader.loadDynamic(cwd.resolve("db/migrations"));
+        assertTrue(containsContent(stable,"稳定通用规范"));assertFalse(containsContent(stable,"根数据库规则"));
+        assertTrue(containsContent(dynamic,"根数据库规则"));assertFalse(containsContent(dynamic,"稳定通用规范"));
+        assertFalse(containsContent(loader.loadDynamic(cwd.resolve("docs")),"根数据库规则"));
+    }
+
     /** 子目录 MINION.md：触碰目录链向上（cwd 以下）注入 */
     @Test public void subdirInstructionLoadedOnTouch() throws Exception {
         Path cwd = dir("multi");

@@ -155,7 +155,7 @@ public class DbTool implements Tool, AutoCloseable {
     public boolean isHighRisk(JsonObject args) {
         if(args==null)return false;
         if(args.has("action")&&!args.get("action").isJsonPrimitive())return true;
-        String action=args.has("action")&&args.get("action").isJsonPrimitive()?args.get("action").getAsString():"";
+        String action=args.has("action")&&args.get("action").isJsonPrimitive()?args.get("action").getAsString().trim():"";
         if(!"export".equals(action))return false;
         if(args.has("outputPath")&&!args.get("outputPath").isJsonPrimitive())return true;
         if(workspace==null||!args.has("outputPath"))return false;
@@ -212,15 +212,25 @@ public class DbTool implements Tool, AutoCloseable {
             if(workspace==null)return ToolResult.errorWithoutSideEffects("export 当前入口未配置工作区，未执行");
             for(String key:new String[]{"sql","outputPath"})if(!args.has(key)||!args.get(key).isJsonPrimitive())
                 return ToolResult.errorWithoutSideEffects("export 需要标量 "+key);
-            Path output=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),args.get("outputPath").getAsString()).toAbsolutePath().normalize();
-            if(!output.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".csv"))
+            String sql=args.get("sql").getAsString();String why=SqlGuard.check(sql);
+            if(why!=null)return ToolResult.errorWithoutSideEffects(why);
+            int maxRows=DbExecutor.DEFAULT_EXPORT_ROWS;
+            if(args.has("maxRows")&&!args.get("maxRows").isJsonNull()) {
+                if(!args.get("maxRows").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("maxRows 必须是整数标量");
+                try{maxRows=args.get("maxRows").getAsBigDecimal().intValueExact();}
+                catch(RuntimeException invalid){return ToolResult.errorWithoutSideEffects("maxRows 必须是整数");}
+                if(maxRows<1||maxRows>DbExecutor.MAX_EXPORT_ROWS)
+                    return ToolResult.errorWithoutSideEffects("maxRows 须为 1.."+DbExecutor.MAX_EXPORT_ROWS);
+            }
+            final Path output;
+            try{output=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),args.get("outputPath").getAsString()).toAbsolutePath().normalize();}
+            catch(RuntimeException invalid){return ToolResult.errorWithoutSideEffects("outputPath 非法");}
+            if(output.getFileName()==null||!output.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".csv"))
                 return ToolResult.errorWithoutSideEffects("export 仅支持 .csv");
             ToolResult guard=com.minion.core.tools.PathsGuard.errorIfOutside(workspace.workDir(),output);if(guard!=null)return guard;
             if(output.getParent()!=null)java.nio.file.Files.createDirectories(output.getParent());
             if(checkpoints!=null)checkpoints.create(output,name()+".export");
-            if(args.has("maxRows")&&!args.get("maxRows").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("maxRows 必须是整数标量");
-            int maxRows=com.minion.core.tools.ToolArguments.integer(args,"maxRows",DbExecutor.DEFAULT_EXPORT_ROWS);
-            return executor.exportCsv(ds.snapshot(),type,args.get("sql").getAsString(),output,maxRows);
+            return executor.exportCsv(ds.snapshot(),type,sql,output,maxRows);
         }
         if ("query".equals(action) || submit) {
             if (!args.has("sql")||!args.get("sql").isJsonPrimitive()) return ToolResult.error(action + " 需要 sql 参数");

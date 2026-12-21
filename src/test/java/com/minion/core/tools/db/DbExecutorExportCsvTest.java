@@ -21,11 +21,14 @@ import static org.junit.Assert.*;
 public class DbExecutorExportCsvTest {
     @Rule public TemporaryFolder tmp=new TemporaryFolder();
     static final class Fixture extends DbExecutor {
-        final int rows;final AtomicInteger fetchSize=new AtomicInteger();volatile boolean readOnly,failQuery;
+        final int rows;final AtomicInteger fetchSize=new AtomicInteger();volatile boolean readOnly,failQuery,autoCommit=true;
+        final java.util.List<Boolean> autoCommitChanges=java.util.Collections.synchronizedList(new java.util.ArrayList<Boolean>());
         Fixture(Path tmp,int rows){super(tmp);this.rows=rows;}
         @Override protected Connection connect(DataSourceConfig ds,DbType type) {
             return proxy(Connection.class,(method,args)->{
                 if("setReadOnly".equals(method)){readOnly=(Boolean)args[0];return null;}
+                if("getAutoCommit".equals(method))return autoCommit;
+                if("setAutoCommit".equals(method)){autoCommit=(Boolean)args[0];autoCommitChanges.add(autoCommit);return null;}
                 if("createStatement".equals(method))return statement();return null;
             });
         }
@@ -52,6 +55,12 @@ public class DbExecutorExportCsvTest {
         TableFacts facts=TableFacts.read(out,"");assertEquals("中文,\"A\"",facts.rows.get(0).get(0));assertEquals("2",facts.rows.get(1).get(1));
         assertTrue(result.output.contains("\"rows\":2"));
     }
+    @Test public void postgresDisablesAutoCommitForStreamingAndRestoresIt() throws Exception {
+        Fixture jdbc=new Fixture(tmp.getRoot().toPath(),1);
+        ToolResult result=jdbc.exportCsv(ds(),DbType.POSTGRES,"SELECT * FROM t",tmp.getRoot().toPath().resolve("pg.csv"));
+        assertTrue(result.output,result.ok);assertEquals(2000,jdbc.fetchSize.get());
+        assertEquals(java.util.Arrays.asList(true,false,true),jdbc.autoCommitChanges);assertTrue(jdbc.autoCommit);
+    }
     @Test public void rowLimitIsBoundedAndTmpIsRenamed() throws Exception {
         Fixture jdbc=new Fixture(tmp.getRoot().toPath(),4);Path out=tmp.getRoot().toPath().resolve("limited.csv");
         ToolResult result=jdbc.exportCsv(ds(),DbType.MYSQL,"SELECT * FROM t",out,2);
@@ -73,6 +82,19 @@ public class DbExecutorExportCsvTest {
         assertFalse(tool.isHighRisk(args));Files.write(tmp.getRoot().toPath().resolve("new.csv"),new byte[0]);assertTrue(tool.isHighRisk(args));
         com.google.gson.JsonArray one=new com.google.gson.JsonArray();one.add("export");args.add("action",one);assertTrue(tool.isHighRisk(args));
         ToolResult invalid=tool.execute(args);assertFalse(invalid.ok);assertTrue(invalid.noSideEffect);
+        tool.close();
+    }
+    @Test public void exportValidationPrecedesDirectoriesAndWhitespaceCannotBypassOverwriteRisk() throws Exception {
+        Workspace workspace=new Workspace(tmp.getRoot().toString());DbConfig config=new DbConfig();config.add(ds());config.current="test";
+        DbTool tool=new DbTool(DbType.MYSQL,config,tmp.getRoot().toPath(),workspace,null);
+        Path existing=Files.write(tmp.getRoot().toPath().resolve("existing.csv"),new byte[0]);
+        com.google.gson.JsonObject risk=new com.google.gson.JsonObject();risk.addProperty("action"," export ");risk.addProperty("outputPath","existing.csv");
+        assertTrue(tool.isHighRisk(risk));
+        com.google.gson.JsonObject invalid=new com.google.gson.JsonObject();invalid.addProperty("action","export");invalid.addProperty("sql","DELETE FROM t");invalid.addProperty("outputPath","nested/bad.csv");
+        ToolResult rejected=tool.execute(invalid);assertFalse(rejected.ok);assertTrue(rejected.noSideEffect);assertFalse(Files.exists(existing.getParent().resolve("nested")));
+        invalid.addProperty("sql","SELECT 1");invalid.add("maxRows",new com.google.gson.JsonArray());
+        rejected=tool.execute(invalid);assertFalse(rejected.ok);assertTrue(rejected.noSideEffect);assertFalse(Files.exists(existing.getParent().resolve("nested")));
+        invalid.addProperty("maxRows","not-a-number");rejected=tool.execute(invalid);assertTrue(rejected.noSideEffect);
         tool.close();
     }
 }

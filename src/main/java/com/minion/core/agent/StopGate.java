@@ -375,8 +375,8 @@ public final class StopGate {
                         ||buildTestAction(r);
                 if(r.ok&&editor&&r.args!=null) {
                     if(writesTestFile(r.args))state.testWritten=true;
+                    state.testsStale=state.testsStale||state.testRunPassed;
                     state.testRunPassed=false;
-                    state.testsStale=true;
                 }
                 if(testRun) {
                     if(r.ok) {
@@ -611,13 +611,14 @@ public final class StopGate {
     public static boolean mutationEvidence(String tool,JsonObject args) {
         if(tool==null)return false;
         if("SiteSearch".equals(tool))return false;   // 抓内网页面建索引不是对用户文件的变更，不能当完成证据
-        if(Arrays.asList("DbMysql","DbPostgres","DbOracle","BrowserScreenshot","BrowserDebug","ArtifactVerification","DiscoverTools",
+        if(Arrays.asList("BrowserScreenshot","BrowserDebug","ArtifactVerification","DiscoverTools",
                 "Read","ViewImage","Glob","Grep").contains(tool))return false;
         String action="";
         try {if(args!=null&&args.has("action")&&!args.get("action").isJsonNull()) {
             if(!args.get("action").isJsonPrimitive())return false;
             action=args.get("action").getAsString().toLowerCase(Locale.ROOT);
         }} catch(RuntimeException ignored){return false;}
+        if(Arrays.asList("DbMysql","DbPostgres","DbOracle").contains(tool))return "export".equals(action);
         if("SQLite".equals(tool))return "execute".equals(action);
         if("Database".equals(tool))return "execute".equals(action)||"export".equals(action);
         if("Excel".equals(tool))return com.minion.core.tools.data.ExcelTool.writeAction(action);

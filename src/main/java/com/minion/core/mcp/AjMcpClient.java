@@ -302,7 +302,7 @@ public class AjMcpClient implements McpHandle {
 
     static String resultText(CharSequence text,boolean isError,String name) throws McpException {
         String limited=limitText(text);
-        if(isError)throw new McpException(limited.length()==0?"MCP 工具调用失败: "+name:limited);
+        if(isError)throw new McpException(limited==null||limited.length()==0?"MCP 工具调用失败: "+name:limited);
         return limited;
     }
 

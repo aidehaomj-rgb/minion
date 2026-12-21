@@ -96,7 +96,7 @@ final class TurnDriver {
     public void runUserTurn(String input, List<ImagePart> images, boolean forceNewTask) {
         agentLoop.childOrchestrationFacade.refreshPluginSnapshot();   // 插件启用 / 停用 / 重载：本轮起生效（W8）
         // WP21 §10.5：根任务额度只由「新根任务」或用户发消息续跑重置。自动化回合接着同一个任务跑时不重置——否则一个永远
-        // 做不完的计划任务每次触发都重新拿到 2 小时 / 400 请求；但它开的是新任务时照常重置：那是另一个根任务，不该背着
+        // 做不完的计划任务每次触发都重新拿到 24 小时 / 400 请求；但它开的是新任务时照常重置：那是另一个根任务，不该背着
         // 上一个任务的用量（同一个会话里的日报、周报会一直累计，直到有人来发一条消息）。自动续接 / 通知续接 / SDK 控制消息
         // 不走这里，本来就不重置。
         if (agentLoop.resetRunBudgetOnRootTurn

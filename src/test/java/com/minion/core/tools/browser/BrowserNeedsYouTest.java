@@ -52,8 +52,8 @@ public class BrowserNeedsYouTest {
         @SuppressWarnings("unchecked") java.util.Map<String,BrowserReliability> tabs=(java.util.Map<String,BrowserReliability>)
                 field(session,"reliabilityByTab");
         BrowserReliability own=new BrowserReliability(session);own.pause("target secret");tabs.put("T1",own);
-        assertEquals("浏览器等待人工处理",session.needsYouLabel("T1"));
-        assertNull("另一个页签不受 T1 暂停影响",session.needsYouLabel("T2"));
+        assertEquals("已记录页签必须显示用户接管", "浏览器由你接管中",session.needsYouLabel("T1"));
+        assertNull("另一个页签不受 T1 暂停或接管影响",session.needsYouLabel("T2"));
         assertNull("userTakeover 不对未绑定会话上报", manager.existingNeedsYou("sess-unbound"));
         assertNull("userTakeover 不对无关会话上报", manager.existingNeedsYou("sess-never-used"));
 
@@ -64,5 +64,19 @@ public class BrowserNeedsYouTest {
             }
         };
         assertNull(empty.existingNeedsYou("sess-1"));
+    }
+
+    @Test public void targetedPauseAndCurrentTabTakeoverRemainDistinct() throws Exception {
+        BrowserSession session=new BrowserSession(new ChromeLauncher("",1,tmp.getRoot().toPath(),false,100),new SilentCdp());
+        @SuppressWarnings("unchecked") java.util.Map<String,BrowserReliability> tabs=(java.util.Map<String,BrowserReliability>)field(session,"reliabilityByTab");
+        BrowserReliability own=new BrowserReliability(session);own.pause("target secret");tabs.put("T1",own);
+        assertEquals("浏览器等待人工处理",session.needsYouLabel("T1"));
+        java.lang.reflect.Field takeover=BrowserSession.class.getDeclaredField("userTakeover");takeover.setAccessible(true);takeover.setBoolean(session,true);
+        Class<?> type=Class.forName("com.minion.core.tools.browser.BrowserSession$Tab");
+        java.lang.reflect.Constructor<?> ctor=type.getDeclaredConstructor(String.class,String.class,String.class);ctor.setAccessible(true);
+        Object tab=ctor.newInstance("CURRENT","s1","");
+        java.lang.reflect.Field current=BrowserSession.class.getDeclaredField("current");current.setAccessible(true);current.set(session,tab);
+        assertEquals("浏览器由你接管中",session.needsYouLabel("CURRENT"));
+        assertNull(session.needsYouLabel("UNRELATED"));
     }
 }

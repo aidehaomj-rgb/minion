@@ -310,6 +310,9 @@ public class BrowserSession {
     public String needsYouLabel(String targetId) {
         BrowserReliability r;
         if (targetId != null && !targetId.isEmpty()) {
+            Tab tab = current;
+            if (userTakeover && (reliabilityByTab.containsKey(targetId)
+                    || tab != null && targetId.equals(tab.targetId))) return "浏览器由你接管中";
             r = reliabilityByTab.get(targetId);
         } else {
             if (userTakeover) return "浏览器由你接管中";
@@ -1698,11 +1701,13 @@ public class BrowserSession {
     private byte[] captureElementPng(JsonObject args) throws IOException {
         ensureConnected();enableDomains();
         String objectId,sessionId=current.sessionId;String group="minion-element-shot-"+UUID.randomUUID();
-        if(!text(args,"ref").isEmpty()) {
-            AxContext context=axContext(args,true);sessionId=context.target.sessionFor(context.tab.sessionId);
-            objectId=resolveAxObject(context.target,group,sessionId);
-        } else objectId=nodeInFrame(text(args,"frameSelector"),text(args,"selector"));
         try {
+            if(!text(args,"ref").isEmpty()) {
+                AxContext context=axContext(args,true);sessionId=context.target.sessionFor(context.tab.sessionId);
+                objectId=resolveAxObject(context.target,group,sessionId);
+            } else objectId=nodeInFrame(text(args,"frameSelector"),text(args,"selector"),"截图元素");
+            if(!java.util.Objects.equals(sessionId,current.sessionId))
+                throw new IOException("跨进程子框架元素截图缺少可靠的页面坐标偏移，已停止；请截取顶层元素");
             JsonObject query=new JsonObject();query.addProperty("objectId",objectId);
             JsonObject quads=cmdInFrame(sessionId,"DOM.getContentQuads",query);
             if(!quads.has("quads")||!quads.get("quads").isJsonArray()||quads.getAsJsonArray("quads").size()==0)throw new IOException("元素没有可截图区域");
@@ -1712,6 +1717,10 @@ public class BrowserSession {
                 JsonArray q=item.getAsJsonArray();
                 for(int i=0;i<8;i+=2){double x=q.get(i).getAsDouble(),y=q.get(i+1).getAsDouble();left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);}
             }
+            JsonObject scrollParams=new JsonObject();scrollParams.addProperty("expression","({x:window.scrollX||window.pageXOffset||0,y:window.scrollY||window.pageYOffset||0})");scrollParams.addProperty("returnByValue",true);
+            JsonObject scroll=cmd("Runtime.evaluate",scrollParams).getAsJsonObject("result");
+            JsonObject scrollValue=scroll==null?null:scroll.getAsJsonObject("value");
+            if(scrollValue!=null){double sx=scrollValue.has("x")?scrollValue.get("x").getAsDouble():0,sy=scrollValue.has("y")?scrollValue.get("y").getAsDouble():0;left+=sx;right+=sx;top+=sy;bottom+=sy;}
             double width=right-left,height=bottom-top;
             if(width<=0||height<=0||width>4000||height>4000)throw new IOException("元素截图宽高须为 0..4000 CSS 像素");
             JsonObject clip=new JsonObject();clip.addProperty("x",left);clip.addProperty("y",top);clip.addProperty("width",width);clip.addProperty("height",height);clip.addProperty("scale",1);
@@ -1966,7 +1975,15 @@ public class BrowserSession {
         if(requestId==null||requestId.trim().isEmpty())throw new IOException("response_body 需要 requestId");
         ensureConnected();enableDomains();
         String where=current==null?"":tabUrl(current);if(!where.isEmpty())checkSitePolicy(where);
-        JsonObject params=new JsonObject();params.addProperty("requestId",requestId.trim());
+        String id=requestId.trim();boolean recorded=false;
+        for(JsonObject event:eventData("Network.requestWillBeSent")) {
+            if(!id.equals(value(event,"requestId")))continue;
+            JsonObject request=event.getAsJsonObject("request");String requestUrl=request==null?"":value(request,"url");
+            if(requestUrl.isEmpty())continue;
+            recorded=true;checkSitePolicy(requestUrl);
+        }
+        if(policy.restricted()&&!recorded)throw new IOException("response_body 找不到该 requestId 的请求 URL 记录，站点策略下拒绝读取");
+        JsonObject params=new JsonObject();params.addProperty("requestId",id);
         JsonObject result=cmd("Network.getResponseBody",params);
         JsonObject out=new JsonObject();out.addProperty("requestId",requestId.trim());
         boolean base64=result.has("base64Encoded")&&result.get("base64Encoded").getAsBoolean();out.addProperty("base64Encoded",base64);
@@ -2109,18 +2126,19 @@ public class BrowserSession {
     }
 
     /** 在 frameSelector 指向的文档里按选择器取唯一节点，返回它的远程对象 id；匹配不唯一/不是同源 frame 都报错 */
-    private String nodeInFrame(String frame, String selector) throws IOException {
+    private String nodeInFrame(String frame, String selector) throws IOException { return nodeInFrame(frame,selector,"上传控件"); }
+    private String nodeInFrame(String frame, String selector,String label) throws IOException {
         JsonObject params = new JsonObject();
         params.addProperty("expression", "(function(){" + BrowserReliability.documentScript(frame)
-                + "var list=deepQueryAll(d," + BrowserReliability.js(selector) + ");if(list.length!==1)throw Error('上传控件必须唯一匹配');return list[0];})()");
+                + "var list=deepQueryAll(d," + BrowserReliability.js(selector) + ");if(list.length!==1)throw Error('"+label+"必须唯一匹配');return list[0];})()");
         JsonObject r = cmd("Runtime.evaluate", params);
         if (r.has("exceptionDetails")) {
             JsonObject detail = r.getAsJsonObject("exceptionDetails");
             String reason = value(detail.getAsJsonObject("exception"), "description");
-            throw new IOException("frame 内取不到上传控件: " + (reason.isEmpty() ? value(detail, "text") : reason));
+            throw new IOException("frame 内取不到"+label+": " + (reason.isEmpty() ? value(detail, "text") : reason));
         }
         String objectId = r.has("result") ? value(r.getAsJsonObject("result"), "objectId") : "";
-        if (objectId.isEmpty()) throw new IOException("frame 内取不到上传控件: " + selector);
+        if (objectId.isEmpty()) throw new IOException("frame 内取不到"+label+": " + selector);
         return objectId;
     }
 

@@ -35,6 +35,16 @@ public class BrowserSessionResilienceTest {
         try {waiting.get(2,TimeUnit.SECONDS);fail("crash must wake pending command");}catch(java.util.concurrent.ExecutionException expected){assertTrue(expected.getCause().getMessage().contains("崩溃"));}
         assertEquals(0,client.inflightCount("s1"));
     }
+    @Test public void inflightLimitEvictsOldestWithoutIteratorOrSequenceFailure() throws Exception {
+        CdpClient client=new CdpClient(50,50);
+        for(int i=0;i<=4096;i++)event(client,"{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"r"+i+"\",\"type\":\"XHR\",\"request\":{}}}");
+        assertEquals(4096,client.inflightCount(null));assertEquals(4097,client.networkActivitySequence());
+        event(client,"{\"method\":\"Network.loadingFinished\",\"params\":{\"requestId\":\"r0\"}}");
+        assertEquals(4096,client.inflightCount(null));assertEquals(4098,client.networkActivitySequence());
+        Field map=CdpClient.class.getDeclaredField("inflightRequests");map.setAccessible(true);
+        java.util.Set<?> active=(java.util.Set<?>)((java.util.Map<?,?>)map.get(client)).get("null");
+        assertNotNull(active);assertFalse(active.contains("r0"));assertTrue(active.contains("r4096"));
+    }
     @Test public void networkTrackingExcludesPersistentStreamsAndClearsOnNavigation() {
         CdpClient client=new CdpClient(50,50);client.setNavigationListener((session,frame,url)->{});
         event(client,"{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"ws\",\"type\":\"WebSocket\",\"request\":{}}}");
@@ -44,6 +54,15 @@ public class BrowserSessionResilienceTest {
         event(client,"{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"r2\",\"type\":\"XHR\",\"request\":{}}}");
         event(client,"{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"f\",\"url\":\"http://local/next\"}}}");
         assertEquals(0,client.inflightCount(null));assertTrue(client.networkActivitySequence()>=2);
+    }
+    @Test public void navigationClearsOnlyItsOwnSessionEvenWithoutListener() {
+        CdpClient client=new CdpClient(50,50);
+        event(client,"{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"root\",\"type\":\"XHR\",\"request\":{}}}");
+        event(client,"{\"method\":\"Network.requestWillBeSent\",\"sessionId\":\"s1\",\"params\":{\"requestId\":\"child\",\"type\":\"XHR\",\"request\":{}}}");
+        event(client,"{\"method\":\"Page.frameNavigated\",\"sessionId\":\"s1\",\"params\":{\"frame\":{\"id\":\"f1\",\"url\":\"http://local/child\"}}}");
+        assertEquals("清理子会话不得误清默认会话",1,client.inflightCount(null));assertEquals(0,client.inflightCount("s1"));
+        event(client,"{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"root\",\"url\":\"http://local/next\"}}}");
+        assertEquals("无导航监听者也要清理默认会话",0,client.inflightCount(null));
     }
     @Test public void sessionMarksCrashAndRefreshResetsIt() throws Exception {
         final class Connected extends CdpClient {

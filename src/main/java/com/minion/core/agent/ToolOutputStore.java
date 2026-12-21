@@ -38,7 +38,7 @@ public final class ToolOutputStore {
 
     public static final long DEFAULT_RETENTION_MS=TimeUnit.DAYS.toMillis(3);
     public static int cleanup(Path workDir) { return cleanup(workDir,DEFAULT_RETENTION_MS); }
-    /** 不跟随符号链接或 junction；subagent 输出属于一次性记录，整个目录清空。 */
+    /** 不跟随符号链接或 junction；subagent 输出也按保留期清理，只移除已空目录。 */
     public static int cleanup(Path workDir,long retentionMs) {
         if(workDir==null)return 0;
         Path root=workDir.toAbsolutePath().normalize().resolve(".minion/tool-results");
@@ -58,7 +58,7 @@ public final class ToolOutputStore {
                     deleted+=cleanDirectory(entry,cutoff,false,disposable||name.startsWith("subagent-"));
                 } else {
                     boolean txt=name.toLowerCase(java.util.Locale.ROOT).endsWith(".txt");
-                    if(disposable||(txt&&Files.getLastModifiedTime(entry).toMillis()<cutoff)) {
+                    if((disposable||txt)&&Files.getLastModifiedTime(entry).toMillis()<cutoff) {
                         try{if(Files.deleteIfExists(entry))deleted++;}catch(java.io.IOException ignored){}
                     }
                 }

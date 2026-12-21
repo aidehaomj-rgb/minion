@@ -32,10 +32,17 @@ public class BrowserFrameChainAndElementShotTest {
     }
     @Test public void selectorScreenshotUsesOneDirectClipCaptureWithoutVisualObservation() throws Exception {
         final class Cdp extends CdpClient {
-            int captures;JsonObject clip;
+            int captures;JsonObject clip;String releasedGroup;
             Cdp(){super(50,50);}@Override public boolean isConnected(){return true;}
             @Override public JsonObject command(String sessionId,String method,JsonObject params){
-                if("Runtime.evaluate".equals(method)){JsonObject value=new JsonObject();value.addProperty("objectId","node-1");JsonObject out=new JsonObject();out.add("result",value);return out;}
+                if("Runtime.evaluate".equals(method)){
+                    if(params.get("expression").getAsString().contains("window.scrollX")) {
+                        JsonObject point=new JsonObject();point.addProperty("x",30);point.addProperty("y",40);
+                        JsonObject value=new JsonObject();value.add("value",point);JsonObject out=new JsonObject();out.add("result",value);return out;
+                    }
+                    JsonObject value=new JsonObject();value.addProperty("objectId","node-1");JsonObject out=new JsonObject();out.add("result",value);return out;
+                }
+                if("Runtime.releaseObjectGroup".equals(method)){releasedGroup=params.get("objectGroup").getAsString();return new JsonObject();}
                 if("DOM.getContentQuads".equals(method)){JsonArray q=new JsonArray();for(double n:new double[]{10,20,110,20,110,70,10,70})q.add(n);JsonArray all=new JsonArray();all.add(q);JsonObject out=new JsonObject();out.add("quads",all);return out;}
                 if("Page.captureScreenshot".equals(method)){captures++;clip=params.getAsJsonObject("clip");JsonObject out=new JsonObject();out.addProperty("data",png());return out;}
                 return new JsonObject();
@@ -45,6 +52,8 @@ public class BrowserFrameChainAndElementShotTest {
         JsonObject args=new JsonObject();args.addProperty("selector","#target");
         BrowserVisual.Capture capture=session.visualScreenshot(tmp.getRoot().toPath().resolve("element.png").toString(),false,args);
         assertEquals(1,cdp.captures);assertNotNull(cdp.clip);assertEquals(100,cdp.clip.get("width").getAsInt());assertEquals(50,cdp.clip.get("height").getAsInt());
+        assertEquals("getContentQuads 视口坐标必须叠加页面滚动",40,cdp.clip.get("x").getAsInt());assertEquals(60,cdp.clip.get("y").getAsInt());
+        assertTrue(cdp.releasedGroup.startsWith("minion-element-shot-"));
         assertTrue(capture.caption.contains("没有可执行视觉观察"));assertTrue(tmp.getRoot().toPath().resolve("element.png").toFile().isFile());
     }
     private static String png() {

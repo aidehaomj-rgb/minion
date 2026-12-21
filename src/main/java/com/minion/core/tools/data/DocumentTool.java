@@ -100,7 +100,7 @@ public final class DocumentTool implements Tool {
     }
     @Override public ToolResult execute(JsonObject args) throws Exception {
         if(args.has("action")&&!args.get("action").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("action 必须是标量");
-        if(args.has("topic")&&!args.get("topic").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("topic 必须是标量");
+        if(args.has("topic")&&!args.get("topic").isJsonNull()&&!args.get("topic").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("topic 必须是标量");
         String action=text(args,"action").toLowerCase(Locale.ROOT);
         if("help".equals(action)) {
             String help=help(text(args,"topic").trim().toLowerCase(Locale.ROOT));

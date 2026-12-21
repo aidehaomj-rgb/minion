@@ -12,11 +12,11 @@ import static org.junit.Assert.*;
 public class BrowserDebugEnhancedTest {
     @Rule public TemporaryFolder tmp=new TemporaryFolder();
     static class Cdp extends CdpClient {
-        String body="";boolean base64;
+        String body="";boolean base64;int bodyCalls;
         Cdp(){super(50,50);}
         @Override public boolean isConnected(){return true;}
         @Override public JsonObject command(String sessionId,String method,JsonObject params){
-            if("Network.getResponseBody".equals(method)){JsonObject r=new JsonObject();r.addProperty("body",body);r.addProperty("base64Encoded",base64);return r;}
+            if("Network.getResponseBody".equals(method)){bodyCalls++;JsonObject r=new JsonObject();r.addProperty("body",body);r.addProperty("base64Encoded",base64);return r;}
             return new JsonObject();
         }
     }
@@ -39,6 +39,16 @@ public class BrowserDebugEnhancedTest {
         String out=session.responseBody("r1",256);assertFalse(out.contains("very-secret"));assertTrue(out.contains("redacted"));
         cdp.base64=true;cdp.body=Base64.getEncoder().encodeToString(new byte[]{1,2});
         out=session.responseBody("r1",4000);assertTrue(out.contains("bodyOmitted"));assertFalse(out.contains("AQI"));
+    }
+    @Test public void responseBodyChecksTheRecordedRequestOriginBeforeReading() throws Exception {
+        Cdp cdp=new Cdp();BrowserSession session=session(cdp);session.setPolicy(BrowserPolicy.parse("http://allowed.corp","http://denied.corp",""));
+        event(cdp,"Network.requestWillBeSent","{\"requestId\":\"bad\",\"request\":{\"method\":\"GET\",\"url\":\"http://denied.corp/secret\"}}");
+        try {session.responseBody("bad",4000);fail("denied request origin must fail closed");}catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("站点"));}
+        assertEquals(0,cdp.bodyCalls);
+        try {session.responseBody("unknown",4000);fail("unknown request origin must fail closed under policy");}catch(java.io.IOException expected){assertTrue(expected.getMessage().contains("requestId"));}
+        assertEquals(0,cdp.bodyCalls);
+        cdp.body="safe";event(cdp,"Network.requestWillBeSent","{\"requestId\":\"good\",\"request\":{\"method\":\"GET\",\"url\":\"http://allowed.corp/data\"}}");
+        assertTrue(session.responseBody("good",4000).contains("safe"));assertEquals(1,cdp.bodyCalls);
     }
     @Test public void consoleContainsExceptionsAndRemoteDescriptionFallbacks() {
         Cdp cdp=new Cdp();BrowserSession session=session(cdp);

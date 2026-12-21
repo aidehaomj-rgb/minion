@@ -205,10 +205,12 @@ public class DbExecutor implements AutoCloseable {
         DbQueryControl control=synchronousControl();if(!begin(control))return ToolResult.errorWithoutSideEffects("数据库执行器已关闭");
         Opened opened=open(ds,type,control);if(opened.conn==null){end(control);return opened.error;}
         Path temp=null;Statement st=null;ResultSet rs=null;Writer writer=null;CountingOutputStream bytesOut=null;
-        boolean committed=false;long bytes=0;int rows=0;boolean truncated=false;
+        boolean committed=false;long bytes=0;int rows=0;boolean truncated=false;Boolean restoreAutoCommit=null;
         try {
-            if(output.getParent()!=null)Files.createDirectories(output.getParent());
-            temp=Files.createTempFile(output.getParent(),output.getFileName().toString()+"-",".tmp");
+            if(type==DbType.POSTGRES){restoreAutoCommit=opened.conn.getAutoCommit();opened.conn.setAutoCommit(false);}
+            Path directory=output.getParent();if(directory==null)directory=Paths.get("").toAbsolutePath().normalize();
+            Files.createDirectories(directory);
+            temp=Files.createTempFile(directory,output.getFileName().toString()+"-",".tmp");
             bytesOut=new CountingOutputStream(Files.newOutputStream(temp),MAX_EXPORT_BYTES);
             bytesOut.write(new byte[]{(byte)0xef,(byte)0xbb,(byte)0xbf});
             writer=new OutputStreamWriter(bytesOut,StandardCharsets.UTF_8);
@@ -223,7 +225,9 @@ public class DbExecutor implements AutoCloseable {
                 csvRow(writer,row);rows++;
             }
             writer.close();writer=null;bytes=bytesOut.count;
-            Files.move(temp,output,java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);committed=true;
+            try{Files.move(temp,output,java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);}
+            catch(IOException atomicMoveFailed){Files.move(temp,output,java.nio.file.StandardCopyOption.REPLACE_EXISTING);}
+            committed=true;
             com.google.gson.JsonObject out=new com.google.gson.JsonObject();out.addProperty("path",output.toString());out.addProperty("rows",rows);
             out.addProperty("bytes",bytes);out.addProperty("truncated",truncated);out.addProperty("rowLimit",limit);out.addProperty("encoding","UTF-8 BOM");
             return ToolResult.success(out.toString());
@@ -232,7 +236,9 @@ public class DbExecutor implements AutoCloseable {
         finally {
             if(writer!=null)try{writer.close();}catch(IOException ignored){}
             else if(bytesOut!=null)try{bytesOut.close();}catch(IOException ignored){}
-            close(rs);close(st);close(opened.conn);end(control);
+            close(rs);close(st);
+            if(restoreAutoCommit!=null)try{opened.conn.setAutoCommit(restoreAutoCommit.booleanValue());}catch(SQLException ignored){}
+            close(opened.conn);end(control);
             if(!committed&&temp!=null)try{Files.deleteIfExists(temp);}catch(IOException ignored){}
         }
     }

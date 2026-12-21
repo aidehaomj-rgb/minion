@@ -28,7 +28,8 @@ public class BrowserDebugTool implements Tool {
         p.getAsJsonObject("limit").addProperty("type","integer");p.getAsJsonObject("maxChars").addProperty("type","integer");
         p.getAsJsonObject("statusMin").addProperty("type","integer");p.getAsJsonObject("failedOnly").addProperty("type","boolean");return out;
     }
-    @Override public boolean isReadOnly(JsonObject args){
+    @Override public boolean isReadOnly(JsonObject args){return readOnlyAction(args);}
+    public static boolean readOnlyAction(JsonObject args){
         if(args==null)return false;
         for(String key:new String[]{"requestId","urlContains","limit","maxChars","statusMin","failedOnly"})
             if(args.has(key)&&!args.get(key).isJsonNull()&&!args.get(key).isJsonPrimitive())return false;

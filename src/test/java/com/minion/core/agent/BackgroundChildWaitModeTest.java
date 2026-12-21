@@ -55,4 +55,10 @@ public class BackgroundChildWaitModeTest {
             ToolResult result=loop.controlChildren(args);assertFalse(result.ok);assertTrue(result.noSideEffect);assertTrue(result.output.contains("any/all"));}
         finally {loop.shutdown();}
     }
+    @Test public void waitModeRejectsSingleElementArrayWithoutSideEffects() throws Exception {
+        AgentLoop loop=loop();
+        try {JsonObject args=new JsonObject();args.addProperty("action","child_wait");com.google.gson.JsonArray mode=new com.google.gson.JsonArray();mode.add("all");args.add("mode",mode);
+            ToolResult result=loop.controlChildren(args);assertFalse(result.ok);assertTrue(result.noSideEffect);assertTrue(result.output.contains("标量"));}
+        finally {loop.shutdown();}
+    }
 }

@@ -32,6 +32,11 @@ public class ToolReadOnlyPolicyTest {
                 "flow_list","flow_get","download_status"})assertTrue(read,ToolExecutionGuard.readOnly("BrowserAction",action(read)));
         assertTrue(ToolExecutionGuard.readOnly("BrowserDebug",action("network")));
         assertTrue(ToolExecutionGuard.readOnly("BrowserDebug",action("audit")));
+        JsonObject body=action("response_body");body.addProperty("requestId","r1");
+        assertTrue(com.minion.core.tools.browser.BrowserDebugTool.readOnlyAction(body)==ToolExecutionGuard.readOnly("BrowserDebug",body));
+        JsonArray id=new JsonArray();id.add("r1");body.add("requestId",id);
+        assertFalse(com.minion.core.tools.browser.BrowserDebugTool.readOnlyAction(body));
+        assertFalse("Guard 必须与 BrowserDebugTool 同样拒绝非标量 requestId",ToolExecutionGuard.readOnly("BrowserDebug",body));
     }
 
     @Test

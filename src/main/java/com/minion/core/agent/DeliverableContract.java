@@ -63,7 +63,7 @@ final class DeliverableContract {
         Set<String> files=new LinkedHashSet<String>(base.files);
         files.addAll(piece.added);
         files.removeAll(piece.cancelled);
-        boolean tests=base.tests||piece.tests;
+        boolean tests=(base.tests||piece.tests)&&!piece.testsCancelled;
         boolean runRequired=piece.tests?piece.testRunRequired:base.testRunRequired;
         return new DeliverableContract(Collections.unmodifiableList(new ArrayList<String>(files)),tests,runRequired,
                 Math.max(base.fileCount,piece.fileCount),Math.max(base.parts,piece.parts));
@@ -72,7 +72,7 @@ final class DeliverableContract {
     /** 一句话里认出来的东西 */
     private static final class Piece {
         final List<String> added=new ArrayList<String>(),cancelled=new ArrayList<String>();
-        boolean tests;
+        boolean tests,testsCancelled;
         boolean testRunRequired=true;
         int fileCount,parts;
     }
@@ -81,15 +81,16 @@ final class DeliverableContract {
         Piece out=new Piece();
         if(text==null)return out;
         String lower=text.toLowerCase(Locale.ROOT);
+        boolean writeOnlyTests=NO_TEST_RUN.matcher(lower).find();
+        if(writeOnlyTests)out.testRunRequired=false;
         for(String raw:lower.split("[，,。；;\\r\\n！!？?]")) {
             String clause=raw.trim();
             if(clause.isEmpty())continue;
-            if(TESTS.matcher(clause).find()) {
-                out.tests=true;
-                if(NO_TEST_RUN.matcher(clause).find())out.testRunRequired=false;
-            }
             // 带否定 / 取消意思的句子（「不用生成 b.md 了」「b.md 先不用管」「不要修改原始数据」）：这句里点名的文件都取消
-            if(CANCEL.matcher(clause).find()) {names(clause,out.cancelled);continue;}
+            boolean cancelled=CANCEL.matcher(clause).find();
+            if(TESTS.matcher(clause).find()&&(!cancelled||writeOnlyTests))out.tests=true;
+            if(cancelled&&TESTS.matcher(clause).find()&&!writeOnlyTests)out.testsCancelled=true;
+            if(cancelled) {names(clause,out.cancelled);continue;}
             if(CREATE.matcher(clause).find())collect(clause,out.added);
         }
         String affirmed=withoutNegations(lower);

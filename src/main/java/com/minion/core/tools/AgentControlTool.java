@@ -27,7 +27,7 @@ public final class AgentControlTool implements Tool {
      *  以前写死 0..2，配置是 4 时模型会低估可用容量、对 3 / 4 犹豫不决 */
     private int capacityMaximum(){return Math.max(1,Math.min(16,loop.childConcurrency));}
     public JsonObject schema() {
-        JsonObject schema=SchemaGenerator.objectSchema("子任务协调控制",new String[]{"action","nextStep","processedRange","files","childId","note","revision","steps","stepId","stepAction","receiptIds","replacement","offset","limit","paths","validationKind","mode"},new String[]{"action"});
+        JsonObject schema=SchemaGenerator.objectSchema("子任务协调控制",new String[]{"action","nextStep","processedRange","files","childId","note","revision","steps","stepId","stepAction","receiptIds","replacement","offset","limit","paths","validationKind","mode","topic"},new String[]{"action"});
         JsonObject props=schema.getAsJsonObject("properties");
         for(String key:Arrays.asList("attempt","capacity","timeoutMillis")){JsonObject p=new JsonObject();p.addProperty("type","integer");props.add(key,p);}
         JsonObject sideEffectsChecked=new JsonObject();sideEffectsChecked.addProperty("type","boolean");props.add("sideEffectsChecked",sideEffectsChecked);
@@ -45,6 +45,7 @@ public final class AgentControlTool implements Tool {
             return ToolResult.errorWithoutSideEffects("AgentControl 收到的是历史参数压缩占位，不是可执行参数；不能照抄 _minion_compacted。"
                     +"请重新生成完整参数：action 以及该动作需要的字段（如 action=\"child_status\"、action=\"child_wait\"）");
         if(args.has("action")&&!args.get("action").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("action 必须是标量");
+        if(args.has("topic")&&!args.get("topic").isJsonNull()&&!args.get("topic").isJsonPrimitive())return ToolResult.errorWithoutSideEffects("topic 必须是标量");
         String action=text(args,"action");
         if("help".equals(action)) {
             String help=help(text(args,"topic").trim().toLowerCase(Locale.ROOT));

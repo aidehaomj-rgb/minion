@@ -26,6 +26,10 @@ public class StopGateTestEvidenceStateTest {
         assertFalse(stale.deliverablesSatisfied("done"));
         StopGate.Snapshot.TestState state=stale.evaluateTestState();assertTrue(state.testsStale);assertFalse(state.testRunPassed);
         assertTrue(stale.missingDeliverables().get(0).contains("已过期"));
+        StopGate.Snapshot twiceEdited=snapshot("编写代码并运行测试",Arrays.asList(write,pass,
+                receipt("w2","Edit","{\"path\":\"src/Main.java\",\"old\":\"x\",\"new\":\"y\"}",true),
+                receipt("w3","Edit","{\"path\":\"src/Main.java\",\"old\":\"y\",\"new\":\"z\"}",true)));
+        assertTrue("后续编辑不能清除已有的过期状态",twiceEdited.evaluateTestState().testsStale);
     }
     @Test public void latestFailedRunAlwaysBlocksUntilANewPass() {
         StopGate.Receipt pass=receipt("p","Bash","{\"command\":\"mvn test\"}",true);
@@ -37,11 +41,28 @@ public class StopGateTestEvidenceStateTest {
                 .deliverablesSatisfied("done"));
     }
     @Test public void explicitWriteOnlyTestRequestDoesNotRequireExecution() {
-        String goal="只写测试不用跑";
+        for(String goal:new String[]{"只写测试不用跑","只写测试，不用运行"}) {
         assertTrue(DeliverableContract.from(goal,null).tests);
         assertFalse(DeliverableContract.from(goal,null).testRunRequired);
         StopGate.Receipt testFile=receipt("w","Write","{\"path\":\"src/test/MainTest.java\",\"content\":\"x\"}",true);
         assertTrue(snapshot(goal,Collections.singletonList(testFile)).deliverablesSatisfied("done"));
         assertFalse(snapshot("编写并运行测试",Collections.singletonList(testFile)).deliverablesSatisfied("done"));
+        }
+        assertFalse("取消测试不能重新激活测试交付要求",DeliverableContract.from("不要写测试",null).tests);
+        assertFalse(DeliverableContract.from("编写测试",Collections.singletonList("不要写测试")).tests);
+    }
+    @Test public void editsWithoutAnyPriorTestRunAreMissingNotStale() {
+        StopGate.Receipt write=receipt("w","Write","{\"path\":\"src/Main.java\",\"content\":\"x\"}",true);
+        StopGate.Snapshot snapshot=snapshot("编写代码并运行测试",Collections.singletonList(write));
+        StopGate.Snapshot.TestState state=snapshot.evaluateTestState();
+        assertFalse(state.testsStale);assertFalse(state.testRunPassed);assertFalse(state.satisfied);
+        assertTrue(snapshot.missingDeliverables().get(0).contains("尚无可核验"));
+        assertFalse(snapshot.missingDeliverables().get(0).contains("已过期"));
+    }
+    @Test public void jdbcCsvExportIsMutationEvidenceButQueriesRemainReadOnly() {
+        for(String tool:new String[]{"DbMysql","DbPostgres","DbOracle"}) {
+            com.google.gson.JsonObject args=new com.google.gson.JsonObject();args.addProperty("action","export");
+            assertTrue(StopGate.mutationEvidence(tool,args));args.addProperty("action","query");assertFalse(StopGate.mutationEvidence(tool,args));
+        }
     }
 }

@@ -26,7 +26,7 @@ public class TableFactsEncodingAndStaxTest {
     @Test public void xlsxUsesStreamingSharedStringsAndRejectsDoctype() throws Exception {
         Path file=tmp.getRoot().toPath().resolve("facts.xlsx");writeXlsx(file,false);
         TableFacts facts=TableFacts.read(file,"数据");assertEquals(Arrays.asList("名称","值"),facts.headers);
-        assertEquals(Arrays.asList("中文","42"),facts.rows.get(0));
+        assertEquals("inlineStr 只能累加 t 文本",Arrays.asList("中文","42"),facts.rows.get(0));
         Path doctype=tmp.getRoot().toPath().resolve("doctype.xlsx");writeXlsx(doctype,true);
         try {TableFacts.read(doctype,"数据");fail("DTD must be rejected");}catch(Exception expected){}
     }
@@ -36,7 +36,7 @@ public class TableFactsEncodingAndStaxTest {
             add(zip,"xl/workbook.xml",prefix+"<workbook xmlns:r=\"urn:r\"><sheets><sheet name=\"数据\" r:id=\"r1\"/></sheets></workbook>");
             add(zip,"xl/_rels/workbook.xml.rels","<Relationships><Relationship Id=\"r1\" Target=\"worksheets/sheet1.xml\"/></Relationships>");
             add(zip,"xl/sharedStrings.xml","<sst><si><t>名称</t></si><si><t>值</t></si><si><t>中文</t></si></sst>");
-            add(zip,"xl/worksheets/sheet1.xml","<worksheet><sheetData><row><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row><row><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\" t=\"inlineStr\"><is><t>42</t></is></c></row></sheetData></worksheet>");
+            add(zip,"xl/worksheets/sheet1.xml","<worksheet><sheetData><row><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row><row><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\" t=\"inlineStr\"><is><noise>IGNORE</noise><t>42</t></is></c></row></sheetData></worksheet>");
         }
     }
     private static void add(ZipOutputStream zip,String name,String text)throws Exception {zip.putNextEntry(new ZipEntry(name));zip.write(text.getBytes(StandardCharsets.UTF_8));zip.closeEntry();}

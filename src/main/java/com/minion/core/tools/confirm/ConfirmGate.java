@@ -140,6 +140,32 @@ public class ConfirmGate {
 
     private static final ThreadLocal<String> BUBBLE_SOURCE = new ThreadLocal<String>();
 
+    /** 工具线程的可恢复上下文快照；嵌套调用在 finally 恢复原线程状态。 */
+    public static final class ExecutionContext {
+        private final Boolean nonInteractive;
+        private final java.util.List<Path> roots;
+        private final String bubble;
+        private final UserWaitListener listener;
+        private ExecutionContext(Boolean nonInteractive,java.util.List<Path> roots,String bubble,UserWaitListener listener) {
+            this.nonInteractive=nonInteractive;this.roots=roots;this.bubble=bubble;this.listener=listener;
+        }
+        public static ExecutionContext capture() {
+            java.util.List<Path> roots=TRUSTED_EXECUTION_ROOTS.get();
+            return new ExecutionContext(NON_INTERACTIVE.get(),roots==null?null:java.util.Collections.unmodifiableList(new java.util.ArrayList<Path>(roots)),
+                    BUBBLE_SOURCE.get(),USER_WAIT_LISTENER.get());
+        }
+        private void install() {
+            if(nonInteractive==null)NON_INTERACTIVE.remove();else NON_INTERACTIVE.set(nonInteractive);
+            if(roots==null)TRUSTED_EXECUTION_ROOTS.remove();else TRUSTED_EXECUTION_ROOTS.set(roots);
+            if(bubble==null)BUBBLE_SOURCE.remove();else BUBBLE_SOURCE.set(bubble);
+            if(listener==null)USER_WAIT_LISTENER.remove();else USER_WAIT_LISTENER.set(listener);
+        }
+        public <T> T run(java.util.function.Supplier<T> body) {
+            ExecutionContext previous=capture();install();
+            try{return body.get();}finally{previous.install();}
+        }
+    }
+
     /**
      * 冒泡作用域：非交互作用域里遇到需要用户决定的确认时不再直接拒绝，而是带着来源标记（如「子Agent:c-3/worker」）
      * 交给界面并挂起等待。只对声明支持冒泡的界面生效（{@link ConfirmUi#supportsBubble}）；其余界面逐字保持“问 = 拒”。

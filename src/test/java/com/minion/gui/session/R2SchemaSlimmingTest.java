@@ -47,8 +47,19 @@ public class R2SchemaSlimmingTest {
                 }
             }
             assertTrue("87 工具 Schema 估算须 <=14300，实际 "+total,total<=14300);
+            java.util.Map<String,String> descriptions=new java.util.HashMap<String,String>();
+            for(JsonObject schema:schemas){JsonObject fn=schema.getAsJsonObject("function");descriptions.put(fn.get("name").getAsString(),fn.get("description").getAsString());}
+            for(String db:new String[]{"DbMysql","DbPostgres","DbOracle"}) {
+                assertTrue(descriptions.get(db),descriptions.get(db).contains("当前未选择数据源"));
+                assertTrue(descriptions.get(db),descriptions.get(db).contains("export"));
+            }
+            assertTrue(descriptions.get("RuntimeJobs").contains("Never reconnect, retry, cancel or promote UNKNOWN to completed"));
+            assertFalse(descriptions.get("RuntimeJobs").contains("控制动作"));
+            assertTrue(descriptions.get("ComputerControl").contains("接管"));assertFalse(descriptions.get("ComputerControl").contains("UIA 控件树"));
             ToolResult documentHelp=handle.loop.registry().get("Document").execute(args("help","pdf"));
             assertTrue(documentHelp.ok&&documentHelp.output.contains("pdf_pages"));
+            JsonObject nullTopic=args("help","pdf");nullTopic.add("topic",com.google.gson.JsonNull.INSTANCE);
+            assertTrue(handle.loop.registry().get("Document").execute(nullTopic).ok);
             ToolResult controlHelp=handle.loop.registry().get("AgentControl").execute(args("help","children"));
             assertTrue(controlHelp.ok&&controlHelp.output.contains("child_wait"));
             assertFalse(handle.loop.registry().get("Document").execute(args("help","unknown")).ok);

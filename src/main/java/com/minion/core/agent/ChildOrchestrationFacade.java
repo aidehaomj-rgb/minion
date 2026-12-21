@@ -1184,6 +1184,8 @@ final class ChildOrchestrationFacade {
             budget=ToolArguments.longVal(args,"timeoutMillis",budget);
             budget=Math.max(0,Math.min(30000,budget));
             long end=System.currentTimeMillis()+budget;
+            if(args.has("mode")&&!args.get("mode").isJsonNull()&&!args.get("mode").isJsonPrimitive())
+                return ToolResult.errorWithoutSideEffects("child_wait.mode 必须是标量，仅支持 any/all");
             String mode=ToolArguments.text(args,"mode","any").trim().toLowerCase(java.util.Locale.ROOT);
             if(!"any".equals(mode)&&!"all".equals(mode))return ToolResult.errorWithoutSideEffects("child_wait.mode 仅支持 any/all");
             waitBackgroundChildren(budget,mode);

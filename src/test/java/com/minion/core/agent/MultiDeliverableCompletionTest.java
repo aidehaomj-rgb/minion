@@ -151,7 +151,7 @@ public class MultiDeliverableCompletionTest {
         // 要了测试：清单里写明有没有测试证据
         StopGate.Snapshot tests=snapshot("修复登录 bug 并编写测试",Collections.singletonList(
                 ok("Edit","{\"path\":\"C:/ws/src/login.py\"}",1,true)),facts(1),"登录 bug 已修复。");
-        assertEquals("{\"files\":[],\"tests\":true,\"testRunRequired\":true,\"testRunPassed\":false,\"testsStale\":true,\"lastTestFailed\":false,\"testsEvidenced\":false}",JsonParser.parseString(tests.input).getAsJsonObject()
+        assertEquals("{\"files\":[],\"tests\":true,\"testRunRequired\":true,\"testRunPassed\":false,\"testsStale\":false,\"lastTestFailed\":false,\"testsEvidenced\":false}",JsonParser.parseString(tests.input).getAsJsonObject()
                 .getAsJsonObject("completionContract").getAsJsonObject("deliverables").toString());
         // 说了数量的：只列出来
         StopGate.Snapshot counted=snapshot("生成三个文件",new ArrayList<StopGate.Receipt>(),facts(1),"三个文件已生成。");

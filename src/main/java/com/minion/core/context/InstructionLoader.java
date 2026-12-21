@@ -85,6 +85,7 @@ public final class InstructionLoader {
         Path touched=touchedDir==null?null:com.minion.core.tools.PathIdentity.canonicalOrNormalized(touchedDir);
         if(!enabled||touched==null||!touched.startsWith(cwd)||touched.equals(cwd))return out;
         Set<String> seen=new LinkedHashSet<String>();
+        addRules(out,seen,cwd.resolve(".minion").resolve("rules"),touched,true);
         for(Path dir=touched;dir!=null&&dir.startsWith(cwd)&&!dir.equals(cwd);dir=dir.getParent()) {
             addIfExists(out,seen,projectInstruction(dir));addRules(out,seen,dir.resolve(".minion").resolve("rules"),touched);
         }
@@ -118,6 +119,9 @@ public final class InstructionLoader {
     }
 
     private void addRules(List<Layer> out, Set<String> seen, Path rulesDir, Path touchedDir) {
+        addRules(out,seen,rulesDir,touchedDir,false);
+    }
+    private void addRules(List<Layer> out, Set<String> seen, Path rulesDir, Path touchedDir, boolean conditionalOnly) {
         if (rulesDir == null || !Files.isDirectory(rulesDir)) return;
         List<Path> files = new ArrayList<Path>();
         try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(rulesDir, "*.md")) {
@@ -127,9 +131,20 @@ public final class InstructionLoader {
         }
         files.sort((a, b) -> a.getFileName().toString().compareTo(b.getFileName().toString()));
         for (Path f : files) {
+            if (conditionalOnly && !hasPathsCondition(f)) continue;
             if (!pathsActivated(f, touchedDir)) continue;
             addIfExists(out, seen, f);
         }
+    }
+
+    private static boolean hasPathsCondition(Path ruleFile) {
+        try {
+            String text=readText(ruleFile);
+            if(!text.startsWith("---"))return false;
+            int end=text.indexOf("\n---",3);if(end<0)return false;
+            for(String line:text.substring(3,end).split("\n"))if(line.startsWith("paths:"))return true;
+            return false;
+        } catch(Exception unreadable){return false;}
     }
 
     /** frontmatter `paths:` 条件激活（gitignore glob 语义近似：模式与触碰路径后缀匹配即可激活） */

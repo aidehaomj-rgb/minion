@@ -104,24 +104,26 @@ public final class TableFacts {
     }
     private static void readSheet(ZipFile zip,String path,List<String> shared,TableFacts facts)throws Exception {
         try(Xml xml=xml(zip,path)) {
-            int rowCount=0;List<String> row=null;String ref="",type="",value=null;StringBuilder inline=null;boolean inValue=false;
+            int rowCount=0;List<String> row=null;String ref="",type="",value=null;StringBuilder inline=null;boolean inValue=false,inInlineText=false;
             while(xml.reader.hasNext()) {
                 int event=xml.next();String local=event==XMLStreamConstants.START_ELEMENT||event==XMLStreamConstants.END_ELEMENT?xml.reader.getLocalName():"";
                 if(event==XMLStreamConstants.START_ELEMENT) {
                     if("row".equals(local)){row=new ArrayList<String>();}
                     else if("c".equals(local)&&row!=null){ref=attribute(xml.reader,"r");type=attribute(xml.reader,"t");value=null;inline=new StringBuilder();}
                     else if("v".equals(local)&&row!=null)inValue=true;
+                    else if("t".equals(local)&&inline!=null)inInlineText=true;
                 } else if((event==XMLStreamConstants.CHARACTERS||event==XMLStreamConstants.CDATA)&&row!=null) {
-                    if(inValue)value=(value==null?"":value)+xml.reader.getText();else if(inline!=null)inline.append(xml.reader.getText());
+                    if(inValue)value=(value==null?"":value)+xml.reader.getText();else if(inline!=null&&inInlineText)inline.append(xml.reader.getText());
                 } else if(event==XMLStreamConstants.END_ELEMENT) {
                     if("v".equals(local))inValue=false;
+                    else if("t".equals(local))inInlineText=false;
                     else if("c".equals(local)&&row!=null) {
                         int idx=columnIndex(ref);while(row.size()<idx)row.add("");
                         String cell="inlineStr".equals(type)?inline.toString():value==null?"":value;
                         if("s".equals(type)&&!cell.isEmpty()) {
                             try{cell=shared.get(Integer.parseInt(cell));}catch(NumberFormatException|IndexOutOfBoundsException bad){throw new IOException("共享字符串索引非法");}
                         }
-                        row.set(idx-1,cell);ref="";type="";value=null;inline=null;
+                        row.set(idx-1,cell);ref="";type="";value=null;inline=null;inInlineText=false;
                     } else if("row".equals(local)&&row!=null){if(++rowCount>200000)throw new IOException("行数超过20万");add(facts,row);row=null;}
                 }
             }

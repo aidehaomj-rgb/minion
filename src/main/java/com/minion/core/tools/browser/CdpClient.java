@@ -51,7 +51,9 @@ public class CdpClient extends WebSocketListener {
             synchronized(this) {
                 java.util.LinkedHashSet<String> requests=inflightRequests.get(sid);
                 if(requests==null){requests=new java.util.LinkedHashSet<String>();inflightRequests.put(sid,requests);}
-                if(requests.size()>=MAX_INFLIGHT_PER_SESSION)requests.iterator().remove();
+                if(requests.size()>=MAX_INFLIGHT_PER_SESSION) {
+                    java.util.Iterator<String> it=requests.iterator();if(it.hasNext()){it.next();it.remove();}
+                }
                 requests.add(id);
             }
             networkActivitySeq.incrementAndGet();
@@ -61,7 +63,7 @@ public class CdpClient extends WebSocketListener {
         }
     }
     private void clearInflight(String sessionId) {
-        synchronized(this){if(sessionId==null)inflightRequests.clear();else{inflightRequests.remove(sessionId);inflightRequests.remove(String.valueOf(defaultSessionId));}}
+        synchronized(this){if(sessionId==null)inflightRequests.clear();else inflightRequests.remove(sessionId);}
     }
     /**
      * 浏览器级命令（Target.* / Browser.*）的会话标识：显式传它表示「不带 sessionId」。
@@ -428,14 +430,15 @@ public class CdpClient extends WebSocketListener {
     /** 主框架导航（Page.frameNavigated 且没有 parentId）告诉监听者；子框架的、没有地址的不报。监听者出错不能连累读线程 */
     private void notifyNavigationListener(JsonObject msg) {
         NavigationListener listener = navigationListener;
-        if (listener == null || !"Page.frameNavigated".equals(value(msg, "method"))) return;
+        if (!"Page.frameNavigated".equals(value(msg, "method"))) return;
         JsonObject p = msg.has("params") && msg.get("params").isJsonObject() ? msg.getAsJsonObject("params") : new JsonObject();
         JsonObject frame = p.has("frame") && p.get("frame").isJsonObject() ? p.getAsJsonObject("frame") : null;
         if (frame == null || frame.has("parentId") && !frame.get("parentId").isJsonNull()) return;
         String url = value(frame, "url");
         if (url.isEmpty()) return;
-        clearInflight(value(msg,"sessionId"));
-        try { listener.mainFrameNavigated(value(msg, "sessionId"), value(frame, "id"), url); }
+        String sessionId=msg.has("sessionId")?value(msg,"sessionId"):String.valueOf(defaultSessionId);
+        clearInflight(sessionId);
+        if(listener!=null)try { listener.mainFrameNavigated(value(msg, "sessionId"), value(frame, "id"), url); }
         catch (RuntimeException listenerBug) { }
     }
 
@@ -450,7 +453,7 @@ public class CdpClient extends WebSocketListener {
                     synchronized(pending){pending.err="页面目标已崩溃";pending.notifyAll();}it.remove();
                 }
             }
-            clearInflight(crashed);if(listener!=null)listener.targetCrashed(crashed);return;
+            clearInflight(crashed==null?String.valueOf(defaultSessionId):crashed);if(listener!=null)listener.targetCrashed(crashed);return;
         }
         if (listener == null || !"Target.attachedToTarget".equals(method)
                 && !"Target.detachedFromTarget".equals(method)) return;

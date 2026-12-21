@@ -57,6 +57,9 @@ public class AgentControlArgumentsTest {
         assertRefused("{\"action\":\"plan_steps\",\"revision\":" + revision + ",\"steps\":[\"a\"]}", null);   // 元素不是对象
         assertRefused("{\"action\":\"nonsense\"}", "action支持");
         assertRefused("{\"action\":{\"x\":1}}", "必须是标量");
+        assertRefused("{\"action\":\"help\",\"topic\":[\"children\"]}", "topic 必须是标量");
+        assertTrue(control.schema().getAsJsonObject("properties").has("topic"));
+        assertTrue(control.execute(parse("{\"action\":\"help\",\"topic\":null}")).ok);
         assertRefused("{}", "action支持");
     }
 
