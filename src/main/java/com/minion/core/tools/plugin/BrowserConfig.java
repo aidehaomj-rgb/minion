@@ -67,6 +67,10 @@ public class BrowserConfig {
     public int batchMaxRows = 500;
     public long batchRowTimeoutMs = 600000;
     public int batchRetries = 0;
+    /** 写动作后业务读回（tools.json browser 段，默认开）：在回执 closedLoop 块标注 verified/uncertain/not_sent；false 恢复基线动作路径 */
+    public boolean postActionReadback = true;
+    /** 浏览器闭环诊断、跨页签绑定保护与 ActionEvent 事件（默认开）：false 关闭新诊断与重观察，审批与接管门禁照常生效 */
+    public boolean closedLoopDiagnostics = true;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -90,6 +94,8 @@ public class BrowserConfig {
         c.batchMaxRows = batchMaxRows;
         c.batchRowTimeoutMs = batchRowTimeoutMs;
         c.batchRetries = batchRetries;
+        c.postActionReadback = postActionReadback;
+        c.closedLoopDiagnostics = closedLoopDiagnostics;
         return c;
     }
 
@@ -115,5 +121,7 @@ public class BrowserConfig {
         this.batchMaxRows = other.batchMaxRows;
         this.batchRowTimeoutMs = other.batchRowTimeoutMs;
         this.batchRetries = other.batchRetries;
+        this.postActionReadback = other.postActionReadback;
+        this.closedLoopDiagnostics = other.closedLoopDiagnostics;
     }
 }
