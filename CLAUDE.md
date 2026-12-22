@@ -30,7 +30,11 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
   保持默认 `forkCount=1`，目标 15–22 分钟（改造后以同机中位数下降 10% 为验收目标）。同一 commit 共享该次成功凭证（`receipt.json`）；只有候选提交、依赖或相关环境变更才使凭证失效重跑。
 - **L3（内网发布验收人实机验收）**：发版前在 Win7 SP1 / Chrome 109 实机预约窗口期独占 30–60 分钟、串行做安装升级与交互验收：真实安装升级、启动、关于、窗口遮挡 / 最小化恢复与输入、弹窗下载、权限拒绝、防重、中文与旧配置。
   现有验收依据：`offline-package/内网Win7安装说明.txt`、`docs/acceptance/内网八批次回放验收.md`、`docs/superpowers/plans/2026-12-15-内网浏览器操作与内置Chrome体验开发方案.md`。
-  脚本 `-Level L3 -TestClasses ChromeLauncherLaunchRealTest,CrashDiagnosticsTest -ExtraArgs -Dminion.browser.chrome=<chrome.exe>` 只作该机上的自动化补充，不能替代交互条目。
+  脚本 `-Level L3 -TestClasses ChromeLauncherLaunchRealTest,CrashDiagnosticsTest -ExtraArgs -Dminion.browser.chrome=<chrome.exe>` 只作该机上的自动化补充，不能替代交互条目。三条边界：
+  ① 目标机没有 Chrome 时，`ChromeLauncherLaunchRealTest` 会被 JUnit Assume 整类跳过，门禁按设计判 FAIL（退出码非零，防止拿「没跑」冒充现场证据，不是脚本故障）；要么到有 Chrome 的机器跑，要么把这类只依赖环境的类从 `-TestClasses` 里去掉。
+  ② 脚本要求 Windows PowerShell 5.1（`#requires -Version 5.1`）。Win7 自带的 PowerShell 2.0 不能直接运行，要现场先装 WMF 5.1，或者先只用非 PowerShell 的安装脚本。PowerShell 7 声明兼容，没有实机验证过。
+  ③ 在非 Win7、非 Chrome 109 的机器上跑 L3，只代表这些 JUnit 类在本机自动化跑通，不代表发版验收通过。
+  所有层级的回执都是 `automationOnly=true`、`acceptanceCertified=false`（没有能让它变成 true 的开关）；回执的 `environment` 记操作系统版本、PowerShell 版本和探测到的 Chrome 版本（探测不到写「未检测到」；探测顺序与 `ChromeLauncher.detect()` 相同，只读注册表和文件信息，不启动 Chrome）。L3 结束时控制台明确打印「脚本通过不等于 Win7 SP1 / Chrome 109 实机验收通过」；因请求的用例全部被跳过而判失败时，点名是哪个类。
 - **任何层级都不可省略的关键测试**：权限拒绝、防重复提交、会话恢复、中文编码、安全边界。L1 固定名单是这些路径的最小集合；改到哪条路径，就把对应的测试类加进自己的 L0 和本批 L1。
   同一台电脑同一时刻只跑一个重型回归，不分工作树。
 

@@ -122,6 +122,14 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
   5. 输出：开始 / 结束时间、总耗时、按类与合计的 tests / failures / errors / skipped，并落盘
      target\test-gate-receipts\<UTC时间戳>-<Level>\：receipt.json、maven-stdout.log、maven-stderr.log、
      class-summary.csv、surefire-reports\（本次新报告的副本）。
+  6. 回执只证明自动化：所有层级的 receipt.json 都写 automationOnly=true、acceptanceCertified=false（没有能让它变成 true 的开关），
+     并记下运行环境的指纹——操作系统版本、PowerShell 版本、探测到的 Chrome 版本（探测不到就写「未检测到」；
+     探测顺序与 ChromeLauncher.detect 相同，只读注册表和文件信息，不启动 Chrome）。
+  7. L3 的三条边界：
+     目标机没有 Chrome 时，ChromeLauncherLaunchRealTest 会被 JUnit Assume 整类跳过，门禁按设计判 FAIL（退出码非零，
+       防止拿「没跑」冒充现场证据，不是脚本故障）；请到有 Chrome 的机器跑，或把这类只依赖环境的类从 -TestClasses 里去掉。
+     脚本要求 Windows PowerShell 5.1；Win7 自带的 PowerShell 2.0 不能直接运行，要先装 WMF 5.1。PowerShell 7 声明兼容，没有实机验证过。
+     在非 Win7、非 Chrome 109 的机器上跑 L3，只代表列出的 JUnit 类在本机自动化跑通，不等于实机发版验收通过。
 
 退出码
   0 通过；1 参数 / 安全闸 / Maven 失败或超时；2 门禁校验不通过（缺报告、旧报告、统计有失败）；
@@ -644,6 +652,102 @@ function Quote-CmdToken {
     param([string]$Token)
     $escaped = $Token -replace '"', '\"'
     return '"' + $escaped + '"'
+}
+
+function Get-ChromeFingerprint {
+    # 只读探测本机 Chrome，顺序与 ChromeLauncher.detect 相同：-Dminion.browser.chrome → HKCU App Paths → 用户目录 → HKLM（64 位与 32 位视图）
+    # → Program Files。不启动 Chrome、不调 reg.exe。版本先看注册表 BLBeacon，再看安装目录里的版本文件夹，最后看 chrome.exe 的文件版本。
+    param([string[]]$ExtraArgsList)
+    $result = [PSCustomObject]@{ detected = $false; path = $null; version = $null; source = ''; versionSource = ''; note = '' }
+    try {
+        $appPaths = 'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
+        $candidates = New-Object System.Collections.ArrayList
+        foreach ($e in $ExtraArgsList) {
+            $m = [regex]::Match([string]$e, '^-Dminion\.browser\.chrome=(.+)$')
+            if ($m.Success) { [void]$candidates.Add(@{ path = $m.Groups[1].Value; source = '系统属性 minion.browser.chrome' }) }
+        }
+        [void]$candidates.Add(@{ key = "Registry::HKEY_CURRENT_USER\$appPaths"; source = '注册表 App Paths（当前用户）' })
+        if (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) {
+            [void]$candidates.Add(@{ path = (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe'); source = '常见安装位置（当前用户）' })
+        }
+        [void]$candidates.Add(@{ key = "Registry::HKEY_LOCAL_MACHINE\$appPaths"; source = '注册表 App Paths（本机）' })
+        [void]$candidates.Add(@{ key = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\$appPaths"; source = '注册表 App Paths（32 位视图）' })
+        [void]$candidates.Add(@{ path = 'C:\Program Files\Google\Chrome\Application\chrome.exe'; source = '常见安装位置' })
+        [void]$candidates.Add(@{ path = 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'; source = '常见安装位置' })
+        foreach ($c in $candidates) {
+            if ($result.detected) { break }
+            $found = $null
+            if ($c.ContainsKey('key')) {
+                try { $found = [string](Get-ItemProperty -LiteralPath $c.key -ErrorAction Stop).'(default)' } catch { $found = $null }
+            } else {
+                $found = [string]$c.path
+            }
+            if ([string]::IsNullOrWhiteSpace($found)) { continue }
+            $found = $found.Trim().Trim('"')
+            if (Test-Path -LiteralPath $found -PathType Leaf) {
+                $result.detected = $true
+                $result.path = $found
+                $result.source = $c.source
+            }
+        }
+        if (-not $result.detected) { $result.note = '未检测到 Chrome'; return $result }
+        $version = $null
+        foreach ($hive in @('HKEY_CURRENT_USER', 'HKEY_LOCAL_MACHINE')) {
+            try {
+                $beacon = [string](Get-ItemProperty -LiteralPath "Registry::$hive\SOFTWARE\Google\Chrome\BLBeacon" -ErrorAction Stop).version
+                if ($beacon -match '^\d+(\.\d+){3}$') { $version = $beacon; $result.versionSource = '注册表 BLBeacon'; break }
+            } catch {}
+        }
+        if ($null -eq $version) {
+            $newest = $null
+            foreach ($d in @(Get-ChildItem -LiteralPath (Split-Path -Parent $result.path) -Directory -ErrorAction SilentlyContinue)) {
+                if ($d.Name -match '^\d+(\.\d+){3}$' -and ($null -eq $newest -or [version]$d.Name -gt [version]$newest)) { $newest = $d.Name }
+            }
+            if ($null -ne $newest) { $version = $newest; $result.versionSource = '安装目录里的版本文件夹' }
+        }
+        if ($null -eq $version) {
+            $fileVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($result.path).ProductVersion
+            if (-not [string]::IsNullOrEmpty($fileVersion)) { $version = $fileVersion; $result.versionSource = 'chrome.exe 的文件版本' }
+        }
+        $result.version = $version
+        return $result
+    } catch {
+        $result.note = 'Chrome 探测出错：' + $_.Exception.Message
+        return $result
+    }
+}
+
+function Get-RunEnvironment {
+    # 回执里的环境指纹：操作系统、PowerShell 版本、探测到的 Chrome。只读，不启动任何程序
+    param([string[]]$ExtraArgsList)
+    $osVersion = [System.Environment]::OSVersion.VersionString
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        if ($null -ne $os) {
+            $caption = (([string]$os.Caption) + ' ' + ([string]$os.CSDVersion)).Trim()
+            $osVersion = ('{0}（版本 {1}）' -f $caption, $os.Version)
+        }
+    } catch {}
+    $chrome = Get-ChromeFingerprint -ExtraArgsList $ExtraArgsList
+    $chromeMajor = $null
+    if ($null -ne $chrome.version) { $chromeMajor = [int]($chrome.version.Split('.')[0]) }
+    if (-not $chrome.detected) {
+        $chromeText = $chrome.note
+    } else {
+        $chromeText = 'Chrome ' + $chrome.version + '：' + $chrome.path + '（路径来自' + $chrome.source + '；版本来自' + $chrome.versionSource + '）'
+    }
+    return [PSCustomObject]@{
+        osVersion = $osVersion
+        osMajor = [System.Environment]::OSVersion.Version.Major
+        osMinor = [System.Environment]::OSVersion.Version.Minor
+        powerShellVersion = $PSVersionTable.PSVersion.ToString()
+        powerShellEdition = [string]$PSVersionTable.PSEdition
+        chromeDetected = [bool]$chrome.detected
+        chromeVersion = $chrome.version
+        chromeMajorVersion = $chromeMajor
+        chromePath = $chrome.path
+        chrome = $chromeText
+    }
 }
 
 $BuiltinJdkHome = Join-Path $BuiltinToolsRoot 'jdk8'
@@ -1217,8 +1321,13 @@ try {
 
     $passed = ($mvnExitCode -eq 0 -and -not $timedOut -and $validationErrors.Count -eq 0 -and $totalFailures -eq 0 -and $totalErrors -eq 0)
     $endUtc = [DateTime]::UtcNow
+    # 回执只是自动化凭证：不是发版验收；L3 也一样，并带上运行环境的指纹
+    $runEnvironment = Get-RunEnvironment -ExtraArgsList $expandedExtra
     $receiptData = [PSCustomObject]@{
         passed = $passed
+        automationOnly = $true
+        acceptanceCertified = $false
+        environment = $runEnvironment
         candidateCommit = $commit
         worktreeDirtyFiles = $dirtyFiles
         triggeredBy = ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
@@ -1317,6 +1426,16 @@ try {
     Write-GateLog "Maven 日志       : $(Join-Path $snapshotDir 'maven-stdout.log')"
     if ($null -ne $csvPath) { Write-GateLog "按类清单         : $csvPath" }
     Write-GateLog ("门禁结论         : {0}" -f $(if ($passed) { 'PASS' } else { 'FAIL' }))
+    Write-GateLog "运行环境         : $($runEnvironment.osVersion)；PowerShell $($runEnvironment.powerShellVersion)（$($runEnvironment.powerShellEdition)）；$($runEnvironment.chrome)"
+    $allSkipped = @($classRows | Where-Object { $_.note -eq '全部跳过' } | ForEach-Object { $_.className })
+    if ($allSkipped.Count -gt 0) {
+        $skippedHint = '整类跳过         : ' + ($allSkipped -join '、') + ' 请求的用例全部被跳过（JUnit Assume 放弃了全部用例），按门禁规则判 FAIL，不拿「没跑」当证据。多半是本机缺少它们依赖的环境，请到具备环境的机器上跑，或把这类只依赖环境的类从 -TestClasses 里去掉。'
+        if ($Level -eq 'L3' -and -not $runEnvironment.chromeDetected) { $skippedHint += '本机没有检测到 Chrome，依赖 Chrome 的类（例如 ChromeLauncherLaunchRealTest）会因此整类跳过。' }
+        Write-GateLog $skippedHint
+    }
+    if ($Level -eq 'L3') {
+        Write-GateLog 'L3 说明          : 脚本通过只代表上面列出的 JUnit 类在本机通过，不等于 Win7 SP1 / Chrome 109 实机验收通过；交互验收清单要另行完成。'
+    }
 
     if (-not $passed) { $exitCode = if ($mvnExitCode -ne 0) { 1 } else { 2 } }
 } catch {
