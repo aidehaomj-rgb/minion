@@ -140,7 +140,7 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
   7. L3 的三条边界：
      目标机没有 Chrome 时，ChromeLauncherLaunchRealTest 会被 JUnit Assume 整类跳过，门禁按设计判 FAIL（退出码非零，
        防止拿「没跑」冒充现场证据，不是脚本故障）；请到有 Chrome 的机器跑，或把这类只依赖环境的类从 -TestClasses 里去掉。
-     脚本要求 Windows PowerShell 5.1；Win7 自带的 PowerShell 2.0 不能直接运行，要先装 WMF 5.1。PowerShell 7 声明兼容，没有实机验证过。
+     脚本要求 Windows PowerShell 5.1；Win7 自带的 PowerShell 2.0 不能直接运行，要先装 WMF 5.1。PowerShell 7 按语法对照应可运行，但没有实机验证过。
      在非 Win7、非 Chrome 109 的机器上跑 L3，只代表列出的 JUnit 类在本机自动化跑通，不等于实机发版验收通过。
 
 退出码
