@@ -61,6 +61,10 @@ $L1FixedTestClasses = @(
 $L2ExtraArgWhitelist = @('-Dfile.encoding=', '-Duser.language=', '-Duser.country=', '-Dminion.browser.chrome=')
 $L2ExtraFlagWhitelist = @('-B', '--batch-mode', '-ntp', '--no-transfer-progress')
 
+# mvn.cmd 启动时会在调用 java 之前、退出之后各执行一次 %USERPROFILE% 下的启动脚本（.bat 和 .cmd 两种后缀都找），
+# 它们能改 MAVEN_OPTS / MAVEN_ARGS，所以和安全闸的其它来源一样要扫
+$MavenRcScriptNames = @('mavenrc_pre.bat', 'mavenrc_pre.cmd', 'mavenrc_post.bat', 'mavenrc_post.cmd')
+
 # L2 新报告类数的硬下限：-MinExpectedL2Classes 调得再低也不能低于它
 $MinExpectedL2ClassesFloor = 600
 
@@ -108,7 +112,8 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
      上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本进程及其祖先、
      对不上身份的进程一律不碰。
      收尾顺序：结束本次启动的遗留进程树 → 释放 Mutex → 确认登记仍是本进程（PID 与启动时间一致）后才删除。
-  3. 安全闸（命中即在调用 Maven 之前退出；-ExtraArgs、全部环境变量、.mvn\maven.config 与 .mvn\jvm.config 都查）。
+  3. 安全闸（命中即在调用 Maven 之前退出）。来源：-ExtraArgs、全部环境变量、.mvn\maven.config 与 .mvn\jvm.config、
+     %USERPROFILE% 下的 Maven 启动脚本 mavenrc_pre / mavenrc_post（.bat 或 .cmd；mvn.cmd 启动时会调用它们）。
      匹配前先按 Maven 命令行的引号规则去掉 " 和 ' 并剪掉首尾空白，-D"skipTests"=true 这种写法一样拦。
        跳过测试：-DskipTests、-Dmaven.test.skip（含 .exec）
        筛选用例：-Dgroups、-DexcludedGroups、-Dincludes、-Dexcludes、-Dsurefire.includes、-Dsurefire.excludes、
@@ -131,7 +136,7 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
      class-summary.csv、surefire-reports\（本次新报告的副本）。
   6. 回执只证明自动化：所有层级的 receipt.json 都写 automationOnly=true、acceptanceCertified=false（没有能让它变成 true 的开关），
      并记下运行环境的指纹——操作系统版本、PowerShell 版本、探测到的 Chrome 版本（探测不到就写「未检测到」；
-     探测顺序与 ChromeLauncher.detect 相同，只读注册表和文件信息，不启动 Chrome）。
+     探测顺序与 ChromeLauncher.detect 相同，只读注册表和文件信息，不启动 Chrome），以及是否发现了 mavenrc 启动脚本（mavenRc）。
   7. L3 的三条边界：
      目标机没有 Chrome 时，ChromeLauncherLaunchRealTest 会被 JUnit Assume 整类跳过，门禁按设计判 FAIL（退出码非零，
        防止拿「没跑」冒充现场证据，不是脚本故障）；请到有 Chrome 的机器跑，或把这类只依赖环境的类从 -TestClasses 里去掉。
@@ -899,6 +904,16 @@ try {
             [void]$gateSources.Add(@{ what = "项目配置 $cfg"; text = [System.IO.File]::ReadAllText($cfgPath) })
         }
     }
+    $mavenRcScripts = New-Object System.Collections.ArrayList
+    if (-not [string]::IsNullOrEmpty($env:USERPROFILE)) {
+        foreach ($rc in $MavenRcScriptNames) {
+            $rcPath = Join-Path $env:USERPROFILE $rc
+            if (Test-Path -LiteralPath $rcPath -PathType Leaf) {
+                [void]$mavenRcScripts.Add($rcPath)
+                [void]$gateSources.Add(@{ what = "Maven 启动脚本 $rcPath"; text = [System.IO.File]::ReadAllText($rcPath) })
+            }
+        }
+    }
     foreach ($src in $gateSources) {
         $hits = @(Find-ForbiddenArgs -Text $src.text)
         if ($hits.Count -gt 0) { [void]$forbidden.Add("$($src.what) 带 $($hits -join '、')") }
@@ -1429,6 +1444,7 @@ try {
         timedOut = $timedOut
         lockScope = $lockScope
         lockCrossSession = $lockCrossSession
+        mavenRc = [PSCustomObject]@{ found = ($mavenRcScripts.Count -gt 0); scripts = $mavenRcScripts.ToArray() }
         lock = [PSCustomObject]@{ name = $mutexName; scope = $lockScope; crossSession = $lockCrossSession; skipped = [bool]$SkipLock; ownerFile = $ownerPath; mavenPid = $mvnPidForReceipt }
         totals = [PSCustomObject]@{
             classes = $classRows.Count

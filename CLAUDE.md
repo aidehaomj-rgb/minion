@@ -43,14 +43,14 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
    不降级：建不了全局 Mutex，或登记目录不可写、登记写不进去，直接以退出码 3 拒绝启动，不退回 `Local\` 或 `%TEMP%`（范围更小的锁挡不住别的会话并发跑 Maven）；要跳过互斥只能显式 `-SkipLock`。回执记 `lockScope` 和 `lockCrossSession`（是否 `Global\`）。
    拿不到锁默认立即拒绝（退出码 3）并打印属主；要排队才给 `-LockTimeoutMinutes <分钟>`。上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本及其祖先、身份对不上的进程一律不碰。
    收尾顺序：结束本次启动的遗留进程树 → 释放 Mutex → 确认登记仍是本进程（PID 与启动时间一致）后才删除。上一任被强杀时登记还在，不会漏清它遗留的测试进程；新持锁者看到上一任还活着但已不持锁，不会把它当成陈旧的去看。`-SkipLock` 仅限调试。
-2. **跳过测试、筛选用例的参数一律拒绝**：`-ExtraArgs`、全部环境变量（`MAVEN_OPTS` / `MAVEN_ARGS` / `JAVA_TOOL_OPTIONS` 等）、项目 `.mvn\maven.config` 与 `.mvn\jvm.config` 里出现下列任一参数，安全闸发现即非零退出、不执行 Maven。匹配前先按 Maven 命令行的引号规则去掉 `"` 和 `'`，`-D"skipTests"=true`、`-D"test"=X` 这种夹引号的写法一样拦。
+2. **跳过测试、筛选用例的参数一律拒绝**：`-ExtraArgs`、全部环境变量（`MAVEN_OPTS` / `MAVEN_ARGS` / `JAVA_TOOL_OPTIONS` 等）、项目 `.mvn\maven.config` 与 `.mvn\jvm.config`、`%USERPROFILE%` 下的 Maven 启动脚本（`mavenrc_pre` / `mavenrc_post` 的 `.bat` 或 `.cmd`，本机 `mvn.cmd` 启动时和退出时会调用它们）里出现下列任一参数，安全闸发现即非零退出、不执行 Maven。匹配前先按 Maven 命令行的引号规则去掉 `"` 和 `'`，`-D"skipTests"=true`、`-D"test"=X` 这种夹引号的写法一样拦。
    跳过测试：`-DskipTests`、`-Dmaven.test.skip`（含 `.exec`）。筛选用例：`-Dgroups`、`-DexcludedGroups`、`-Dincludes`、`-Dexcludes`、`-Dsurefire.includes`、`-Dsurefire.excludes`、`-Dsurefire.includesFile`、`-Dsurefire.excludesFile`、`-DfailIfNoTests`、`-Dmaven.test.failure.ignore`。
    `-Dtest`、`-Dsurefire.test`、`-Dsurefire.failIfNoSpecifiedTests` 只能由脚本给；L0 / L3 空 `TestClasses`、L2 带 `TestClasses`、类名不存在、简名有歧义、带通配符，同样在调用 Maven 之前非零退出。
    L2 另外拒绝关闭原生测试：`-Dminion.nativeTests` 的值不是 `true` 就在调用 Maven 之前退出码 1，来源同上；`ComputerUseFlowNativeTest`、`ComputerUseUiaNativeTest`、`WindowCaptureNativeTest` 三个原生测试类必须真跑。定向层级（L0 / L1 / L3）不限制。
 3. **凭证必须是本次新写的**：L0 / L1 / L3 运行前记下每个目标类 `TEST-<全限定类名>.xml` 的时间戳和用例数（不删旧报告），运行后逐类核对是本次新写入（写入时间严格晚于运行前、且不早于本轮启动）。
    缺报告、旧报告、`tests=0`、请求的用例全部被跳过都判失败；L2 按上面的三道完整性核验；Maven 退出码为 0 而 XML 统计有失败，同样按假通过拦截。不能只看退出码或部分匹配。
    回执里每个类都记 `previousTests`（运行前旧报告的用例数）和 `tests`（本次用例数）；本次少于旧数时控制台和回执给出警告（`reducedTestCountWarnings`），只警告不判失败——删了用例会这样，用例被筛掉也会这样，由人对照改动确认。
-4. **凭证落盘**：每次执行 Maven 都写入 `target\test-gate-receipts\<UTC时间戳>-<Level>\`：`receipt.json`（候选 commit、工作区是否有未提交改动、触发人、层级、请求的类 / L1 固定名单 / 实际执行列表、起止时间与耗时、Maven 完整命令行与退出码、Maven 总汇总 `mavenSummary`、锁、逐类统计（含运行前旧用例数）、失败与跳过清单、用例数变少的警告）、`maven-stdout.log`、`maven-stderr.log`、`class-summary.csv`、`surefire-reports\`（本次新报告的副本）。
+4. **凭证落盘**：每次执行 Maven 都写入 `target\test-gate-receipts\<UTC时间戳>-<Level>\`：`receipt.json`（候选 commit、工作区是否有未提交改动、触发人、层级、请求的类 / L1 固定名单 / 实际执行列表、起止时间与耗时、Maven 完整命令行与退出码、Maven 总汇总 `mavenSummary`、锁、逐类统计（含运行前旧用例数）、失败与跳过清单、用例数变少的警告、是否发现了 mavenrc 启动脚本 `mavenRc`）、`maven-stdout.log`、`maven-stderr.log`、`class-summary.csv`、`surefire-reports\`（本次新报告的副本）。
 5. 测试不得连公网、不得接真实模型与真实密钥；超时或中断只清理本次启动的进程树，绝不误杀无关 Java 进程或办公 Chrome。
 
 ## 包结构（详见 docs/ARCHITECTURE.md）
