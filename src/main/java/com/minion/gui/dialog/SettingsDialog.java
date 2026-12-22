@@ -988,7 +988,8 @@ public class SettingsDialog {
     static java.util.List<String> aboutText() {
         String version = com.minion.core.BuildInfo.VERSION;
         return java.util.Arrays.asList("Minion · 离线桌面工作台",
-                "应用版本：" + version + " · Java 8 + JavaFX");
+                "应用版本：" + version + " · Java 8 + JavaFX",
+                com.minion.core.BuildInfo.DEVELOPER_CREDIT);
     }
 
     private static VBox aboutPane() {
