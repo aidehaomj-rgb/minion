@@ -250,7 +250,7 @@ public class BrowserSession {
     /** 闸口：用户正在接管就拒绝模型的动作（面板上用户亲手点的除外） */
     private void refuseDuringUserTakeover() throws IOException {
         if (!userTakeover || userDriving.get() != null) return;
-        throw new IOException("waiting_user: " + BrowserReliability.TAKEOVER_REASON
+        throw new NotDispatched("waiting_user: " + BrowserReliability.TAKEOVER_REASON
                 + "；只能由用户在右侧面板上点「继续」解除，不要用 resume、也不要换到别的页签操作");
     }
 
@@ -337,10 +337,14 @@ public class BrowserSession {
         forgetSettledInterrupted();
         refuseDuringUserTakeover();
         String where = tabUrl(current);
-        // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判
-        if (!where.isEmpty()) checkSitePolicy(where);
-        reliability().assertAutomaticAllowed();
-        if (!where.isEmpty()) checkLoginPage(where);
+        // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判。
+        // 闸口的三处拒绝都是写前预检（动作还没发出去），一律带 NotDispatched：工具层据此回 noSideEffect，不看报错文字
+        try {
+            if (!where.isEmpty()) checkSitePolicy(where);
+            reliability().assertAutomaticAllowed();
+            if (!where.isEmpty()) checkLoginPage(where);
+        } catch (NotDispatched alreadyTyped) { throw alreadyTyped; }
+        catch (IOException refused) { throw new NotDispatched(refused.getMessage()); }
     }
 
     /** 只查暂停 / 不确定闩锁（要看别的地址、或者本来就不碰页面的动作用）；用户正在接管时同样停下 */
@@ -3026,7 +3030,7 @@ public class BrowserSession {
     }
 
     /** 动作还没发出去就确定不会执行（被遮挡、不是文件框、frame 已不在） */
-    private static final class NotExecuted extends IOException {
+    private static final class NotExecuted extends NotDispatched {
         NotExecuted(String reason) { super("AX 动作明确未执行: " + reason); }
     }
 
@@ -3070,7 +3074,7 @@ public class BrowserSession {
         String receiptSelector = text(args, "receiptSelector");
         if ("click".equals(action)) {
             if (receiptSelector.isEmpty())
-                throw new IOException("click 必须指定动作后 receiptSelector，禁止无回执提交");
+                throw new NotDispatched("click 必须指定动作后 receiptSelector，禁止无回执提交");
             JsonObject prior = receiptProbe(args, receiptSelector, false);
             if (BrowserReliability.matches(prior, text(args, "receiptText"))) {
                 JsonObject out = new JsonObject();
@@ -3112,7 +3116,7 @@ public class BrowserSession {
             String recorded = snapshot.frameVersion(target.frameId);
             String currentVersion = value(state, "docVersion");
             if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
-                throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
+                throw new StaleObservation("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
             plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value, appending);
             if (sideEffect) {
                 reliability().beginUncertain("ax_" + action + ":" + target.ref);
@@ -3180,7 +3184,8 @@ public class BrowserSession {
                     receiptSelector, target, snapshot, beforePage, objectGroup, frameSession, plan);
             deferredRelease = true;
             return waitingForDialog(pendingDialog.dialog, "ax_" + action);
-        } catch (NotExecuted e) {
+        } catch (NotDispatched e) {
+            // 写前预检拒绝原样往外带（类型就是「没发出」的证据，不能在这里重新包成普通 IOException）
             definiteNoExecution = true;
             throw e;
         } catch (IOException e) {
@@ -3210,8 +3215,26 @@ public class BrowserSession {
         FormFailure(String message) { super(message); }
     }
 
+    /**
+     * 写前预检拒绝（2026-12-22 审查返工 P1-1）：抛出它的那一处确定动作还没有发到页面上——闸口（暂停 / 不确定 / 接管 / 站点策略 / 登录页）、
+     * 参数、快照版本、引用解析、定位和预检阶段。已经发出动作（脚本点击、原生鼠标 / 按键 / insertText、页面里的清空）之后的失败
+     * 一律抛别的（{@link FormFailure} 或普通 IOException），哪怕文字上说「没写进去」「未执行」。
+     * 工具层只认它（和自己直接返回的 ToolResult.errorWithoutSideEffects）作为「没发出」的证据：闭环标 not_sent、结果带 noSideEffect、
+     * 账本记 not_sent；别的失败不看报错文字、也不看动作之后会话停没停，一律按「可能已发出」处理。
+     */
+    static class NotDispatched extends FormFailure {
+        private static final long serialVersionUID = 1L;
+        NotDispatched(String message) { super(message); }
+    }
+
+    /** 写前预检拒绝里的一种：绑定的是过期的观察（快照版本 / 页面版本变了，或者引用已经不在快照里）。reobserve=true 只对它做受控重观察 */
+    static final class StaleObservation extends NotDispatched {
+        private static final long serialVersionUID = 1L;
+        StaleObservation(String message) { super(message); }
+    }
+
     /** 阶段二活 DOM 复核没通过（免确认回车的实时焦点已漂移或不是安全多行文本域）：动作明确未执行、不挂不确定闩锁。 */
-    static final class EnterReviewFailure extends FormFailure {
+    static final class EnterReviewFailure extends NotDispatched {
         private static final long serialVersionUID = 1L;
         EnterReviewFailure(String message) { super(message); }
     }
@@ -3238,21 +3261,21 @@ public class BrowserSession {
         AccessibilitySnapshot snapshot = tab.accessibilitySnapshot;
         AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(text(args, "ref"));
         if (snapshot == null || target == null)
-            throw new IOException("ref 不存在或快照已失效；请先执行 action=ax_snapshot");
+            throw new StaleObservation("ref 不存在或快照已失效；请先执行 action=ax_snapshot");
         String expected = text(args, "expectedVersion");
         if (expected.isEmpty() && sideEffect)
-            throw new IOException("ref 动作需要 ax_snapshot 返回的 expectedVersion；未执行");
+            throw new NotDispatched("ref 动作需要 ax_snapshot 返回的 expectedVersion；未执行");
         if (!expected.isEmpty() && !expected.equals("ax-" + snapshot.version())
                 && !expected.equals(String.valueOf(snapshot.version())))
-            throw new IOException("stale_ax_snapshot: 页面快照已改变，请重新执行 ax_snapshot；未执行");
+            throw new StaleObservation("stale_ax_snapshot: 页面快照已改变，请重新执行 ax_snapshot；未执行");
         JsonObject beforePage = reliability().probe("", "", false);
         if (BrowserReliability.bool(beforePage, "authRequired")) {
             reliability().pause("检测到可见登录/验证码控件，需要人工接管");
-            throw new IOException(reliability().state().toString());
+            throw new NotDispatched(reliability().state().toString());
         }
         if (!snapshot.pageVersion().isEmpty()
                 && !snapshot.pageVersion().equals(text(beforePage, "pageVersion")))
-            throw new IOException("stale_page: AX 快照生成后页面已变化，请重新执行 ax_snapshot；未执行");
+            throw new StaleObservation("stale_page: AX 快照生成后页面已变化，请重新执行 ax_snapshot；未执行");
         AxContext c = new AxContext();
         c.tab = tab; c.snapshot = snapshot; c.target = target; c.beforePage = beforePage;
         return c;
@@ -3265,7 +3288,7 @@ public class BrowserSession {
         resolve.addProperty("objectGroup", objectGroup);
         JsonObject resolved = cmdInFrame(frameSession, "DOM.resolveNode", resolve);
         if (!resolved.has("object") || !resolved.getAsJsonObject("object").has("objectId"))
-            throw new IOException("AX ref 无法解析到 DOM 节点；未执行");
+            throw new NotDispatched("AX ref 无法解析到 DOM 节点；未执行");
         return resolved.getAsJsonObject("object").get("objectId").getAsString();
     }
 
@@ -3344,7 +3367,7 @@ public class BrowserSession {
             if (!"true".equals(value(state, "executed"))) throw new NotExecuted(value(state, "reason"));
             String recorded = c.snapshot.frameVersion(c.target.frameId), currentVersion = value(state, "docVersion");
             if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
-                throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
+                throw new StaleObservation("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
 
             String value = text(args, "value");
             int index = integer(args, "index", 0);
@@ -3452,8 +3475,8 @@ public class BrowserSession {
             tab.interrupted = was;
             deferredRelease = true;
             return waitingForDialog(pendingDialog.dialog, kind);
-        } catch (NotExecuted | FormFailure definite) {
-            if (uncertainStarted) reliability().finishUncertain();   // 结果是明确的：不留不确定闩锁
+        } catch (FormFailure definite) {   // 含写前预检拒绝（NotDispatched）：结果是明确的，不留不确定闩锁
+            if (uncertainStarted) reliability().finishUncertain();
             throw definite;
         } catch (IOException e) {
             if (uncertainStarted) {

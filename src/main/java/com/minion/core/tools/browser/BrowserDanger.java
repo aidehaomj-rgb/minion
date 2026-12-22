@@ -35,7 +35,7 @@ final class BrowserDanger {
         if (!BrowserReliability.bool(probe, "executed")) {
             String error = BrowserReliability.text(probe, "error");
             if (error.startsWith("selector:"))
-                throw new IOException("browser.dangerousPatterns 里的选择器「" + error.substring("selector:".length())
+                throw new BrowserSession.NotDispatched("browser.dangerousPatterns 里的选择器「" + error.substring("selector:".length())
                         + "」不合法；未执行。请改成合法的 CSS 选择器（css= 开头的那一项）");
             return null;   // 没选到元素：后面的动作自己会报它的问题
         }
@@ -65,16 +65,16 @@ final class BrowserDanger {
         String batch = BrowserBatchScope.current();   // 批量作业的一行（内网浏览器方案 BR17）：话说清是批量，判定不变
         boolean unattended = BrowserUnattended.on();  // 计划任务回合里（内网浏览器方案 BR18）：没有人可问，不弹卡
         if (!ToolArguments.bool(args, "userConfirmed", false))
-            throw new IOException("危险动作未执行：" + what + "。" + (unattended ? UNATTENDED_STEP_HINT : batch == null
+            throw new BrowserSession.NotDispatched("危险动作未执行：" + what + "。" + (unattended ? UNATTENDED_STEP_HINT : batch == null
                     ? "先向用户说明并取得同意，再带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）" : BATCH_STEP_HINT));
         if (gate == null)
-            throw new IOException("危险动作未执行：" + what + "。这个会话没有用户确认通道");
+            throw new BrowserSession.NotDispatched("危险动作未执行：" + what + "。这个会话没有用户确认通道");
         // 无人值守的那一次在「问 = 拒」的作用域里问：规则本来就放行的（会话处在自动批准 / 完全授权）照旧放行，要问用户的不弹卡
         boolean allowed = unattended
                 ? ConfirmGate.<Boolean>nonInteractive(() -> Boolean.valueOf(gate.check(card(what), new JsonObject())))
                 : gate.check(card(what), new JsonObject());
         if (!allowed)
-            throw new IOException("危险动作被拒绝：" + what + "。" + (unattended ? UNATTENDED_REFUSED : batch == null
+            throw new BrowserSession.NotDispatched("危险动作被拒绝：" + what + "。" + (unattended ? UNATTENDED_REFUSED : batch == null
                     ? "用户没有确认，或者当前运行环境没有确认通道（后台子 Agent 的危险点击一律不执行）" : BATCH_REFUSED));
     }
 

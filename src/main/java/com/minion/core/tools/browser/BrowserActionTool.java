@@ -425,6 +425,8 @@ public class BrowserActionTool implements Tool {
         EnterExemption previous = ACTIVE_ENTER.get();
         if (pending != null && pending.args == args) ACTIVE_ENTER.set(pending);
         else ACTIVE_ENTER.remove();
+        boolean[] outerStale = STALE_OBSERVATION.get();
+        STALE_OBSERVATION.set(new boolean[1]);
         try {
             // M1 渐进式文档披露：help 在任何会话 / 浏览器探测之前纯静态返回，不建 BrowserSession、不触发 detect / CDP / 确认卡
             if ("help".equals(earlyAction)) return helpResult(args);
@@ -444,6 +446,8 @@ public class BrowserActionTool implements Tool {
             }
             return out;
         } finally {
+            if (outerStale != null) STALE_OBSERVATION.set(outerStale);
+            else STALE_OBSERVATION.remove();
             if (previous != null) ACTIVE_ENTER.set(previous);
             else ACTIVE_ENTER.remove();
         }
@@ -491,13 +495,14 @@ public class BrowserActionTool implements Tool {
         try{return a.get(key).getAsLong();}catch(RuntimeException bad){return 0;}
     }
 
-    /** reobserve=true 且旧 ref/expectedVersion/epoch 过期时：只做一次受控重观察，唯一命中才换绑执行一次，绝不盲点第一个 */
+    /**
+     * reobserve=true 且旧 ref/expectedVersion/epoch 过期时：只做一次受控重观察，唯一命中才换绑执行一次，绝不盲点第一个。
+     * 只对「写前预检证明没发出、而且拒因就是绑定的是过期观察」的那一次做（按结构化的拒绝类型认，不看报错文字）；
+     * 可能已经发出去的失败（结果不带 noSideEffect）绝不自动再来一次
+     */
     private ToolResult reobserveOnStale(JsonObject a,BrowserSession s,String action,ToolResult first,int[] candidates)throws Exception{
         if(first==null||first.ok)return null;
-        String msg=first.output==null?"":first.output;
-        boolean stale=msg.contains("stale_ax_snapshot")||msg.contains("stale_page")||msg.contains("ref 不存在")
-                ||msg.contains("观察标识已过期")||msg.contains("ref 不存在或快照已失效");
-        if(!stale)return null;
+        if(!first.noSideEffect||!staleObservationRefused())return null;
         s.assertAutomaticAllowed();
         String refusal=s.policyRefusal();
         if(refusal!=null&&!refusal.isEmpty())
@@ -512,7 +517,10 @@ public class BrowserActionTool implements Tool {
                 return ToolResult.errorWithoutSideEffects("重观察后拒写（候选数="+cc+"）："+text(ro,"reason")+"；未发出动作，绝不盲点第一个或退化坐标点");
             next.addProperty("ref",text(ro,"ref"));
             next.addProperty("expectedVersion",text(ro,"expectedVersion"));
-            ToolResult out=onPage(s,next);
+            // 换绑后的这一次和第一次同一个口径：写前预检拒绝才带 noSideEffect，发出去了之后的失败不算
+            ToolResult out;
+            try{out=onPage(s,next);}
+            catch(Exception e){return errorResult(e);}
             if(out.ok)out=markReobserved(out,text(ro,"ref"));
             return out;
         }
@@ -523,7 +531,9 @@ public class BrowserActionTool implements Tool {
             if(matches!=1||!BrowserReliability.bool(p,"interactive")||BrowserReliability.bool(p,"disabled")||BrowserReliability.bool(p,"authRequired"))
                 return ToolResult.errorWithoutSideEffects("重观察后目标不唯一或不可交互（候选数="+matches+"），未发出动作");
             next.addProperty("expectedVersion",text(p,"pageVersion"));
-            ToolResult out=onPage(s,next);
+            ToolResult out;
+            try{out=onPage(s,next);}
+            catch(Exception e){return errorResult(e);}
             if(out.ok)out=markReobserved(out,selector);
             return out;
         }
@@ -537,9 +547,28 @@ public class BrowserActionTool implements Tool {
         }catch(RuntimeException notJson){return result;}
     }
 
+    /**
+     * 异常转结果。只有写前预检拒绝（{@link BrowserSession.NotDispatched}：动作确定还没发到页面上）带 noSideEffect；
+     * 别的异常一律是普通失败——报错文字里写没写「未执行」、动作之后会话停没停下都不看（2026-12-22 审查返工 P1-1）。
+     * 过期观察顺手记在本线程上：reobserve=true 只对它做受控重观察。
+     */
     private static ToolResult errorResult(Exception e) {
-        if (e instanceof BrowserSession.EnterReviewFailure) return ToolResult.errorWithoutSideEffects(e.getMessage());
+        if (e instanceof BrowserSession.NotDispatched) {
+            if (e instanceof BrowserSession.StaleObservation) markStaleObservation();
+            return ToolResult.errorWithoutSideEffects(e.getMessage());
+        }
         return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());
+    }
+
+    /** 这一次执行里有没有遇到「绑定的是过期观察」的写前拒绝；嵌套执行（流程里的每一步）各记各的 */
+    private static final ThreadLocal<boolean[]> STALE_OBSERVATION = new ThreadLocal<boolean[]>();
+    private static void markStaleObservation() {
+        boolean[] seen = STALE_OBSERVATION.get();
+        if (seen != null) seen[0] = true;
+    }
+    private static boolean staleObservationRefused() {
+        boolean[] seen = STALE_OBSERVATION.get();
+        return seen != null && seen[0];
     }
     /** 审计里记哪个地址：new_tab 是要去的那个，其余是当前页面的 */
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
@@ -640,9 +669,10 @@ public class BrowserActionTool implements Tool {
         // 带了 targetId 时先确认那个页签还在，才把绑定改过去；不存在就报错，原来的绑定不动
         return onBoundTab(s,args,new BrowserSession.TabCall<ToolResult>(){
             @Override public ToolResult run()throws IOException{try{
-                // 页面停在弹窗上：什么页面动作都做不了，直接把弹窗带回去（不去等命令超时，也不重试）
+                // 页面停在弹窗上：什么页面动作都做不了，直接把弹窗带回去（不去等命令超时，也不重试）。
+                // 这是写前预检：动作还没发出去，结果自带 noSideEffect
                 JsonObject dialog=s.pendingDialog();
-                if(dialog!=null)return ToolResult.error(BrowserSession.waitingForDialog(dialog,null).toString());
+                if(dialog!=null)return ToolResult.errorWithoutSideEffects(BrowserSession.waitingForDialog(dialog,null).toString());
                 // 到这里页签已经切成本会话绑定的那个：按它的状态把关（上面那次查的是会话当时的当前页签，可能是别的会话的）。
                 // 走会话的那一个：弹窗被用户自己关了的时候，被打断的动作要先收尾成带 resumeToken 的暂停，模型才有路可走
                 s.assertAutomaticAllowed();
@@ -654,8 +684,10 @@ public class BrowserActionTool implements Tool {
                         tabProblem=BrowserClosedLoopSupport.crossTabProblem(expectedTab,text(a,"targetId").trim());
                     if(tabProblem!=null)return ToolResult.errorWithoutSideEffects(tabProblem);
                     long expectedEpoch=epochArg(a,"expectedObservationEpoch");
-                    if(expectedEpoch>0&&expectedEpoch!=s.observationEpoch())
+                    if(expectedEpoch>0&&expectedEpoch!=s.observationEpoch()){
+                        markStaleObservation();   // 也是「绑定的是过期观察」：reobserve=true 只对这一类做受控重观察
                         return ToolResult.errorWithoutSideEffects(BrowserClosedLoopSupport.staleEpochProblem(expectedEpoch,s.observationEpoch()));
+                    }
                 }
                 // 写动作在站点并发锁里做（内网浏览器方案 BR10）：同一个站点上别的会话正在操作就排队，等到上限还没轮到就报错（没有执行）；读动作不排队
                 if(!SiteLockManager.isWrite(pageAction))return onPage(s,args);
@@ -710,11 +742,11 @@ public class BrowserActionTool implements Tool {
                 return outcome(follow(s,a,s.accessibilityAction(action,a)));
             }
             if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(s.accessibilityAction(action,a));
-            return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view/upload，以及 select_option/check/uncheck/clear/press_key");
+            return ToolResult.errorWithoutSideEffects("ref 仅支持 click/type/select/hover/scroll_into_view/upload，以及 select_option/check/uncheck/clear/press_key");
         }
         if(selector.isEmpty()){
             if("press_key".equals(action))return outcome(r.formAction(action,a,null,integer(a,"timeoutMs",10000)));   // 按键发给当前聚焦的元素
-            return ToolResult.error(action+" 需要 selector 参数");
+            return ToolResult.errorWithoutSideEffects(action+" 需要 selector 参数");
         }
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,ToolArguments.bool(a,"interactive",true),integer(a,"timeoutMs",10000)):r.waitAction(action,a));   // 带 state 走新的（BR6），不带还是原来的
         if("wait_gone".equals(action))return ok(r.waitAction(action,a));
@@ -735,7 +767,7 @@ public class BrowserActionTool implements Tool {
      */
     private void guardDangerousClick(BrowserSession s,JsonObject a,boolean refPath)throws IOException {
         BrowserPolicy policy=s.dangerPolicy();   // 配置的字样 + 当前站点的 denyClickText（内网浏览器方案 BR15）
-        if(!policy.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
+        if(!policy.dangerProblem().isEmpty())throw new BrowserSession.NotDispatched("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
         BrowserDanger.Hit hit=BrowserDanger.hit(refPath?s.dangerProbeRef(text(a,"ref")):s.dangerProbeSelector(text(a,"selector"),text(a,"frameSelector")));
         if(hit!=null)BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate,BrowserDanger.sourceOf(hit,s.currentSite()));
     }

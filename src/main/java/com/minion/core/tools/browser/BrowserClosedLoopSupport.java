@@ -197,7 +197,8 @@ public final class BrowserClosedLoopSupport {
 
     /**
      * 浏览器写动作闭环收尾：在会话锁内调用。
-     * result.ok 保持原语义（新闭环预检拒绝除外，其为 NOT_SENT + noSideEffect）；postActionReadback 开启时做只读回读并核对；
+     * result.ok 保持原语义；失败时只有结果自带 noSideEffect（写前预检拒绝）才标 not_sent，其余按 uncertain/UNKNOWN（可能已发出），
+     * 这一层不改写 noSideEffect；postActionReadback 开启时做只读回读并核对；
      * closedLoopDiagnostics 开启时追加 closedLoop JSON 块并向 listener 发 ActionEvent。任何读回异常都按 uncertain/UNKNOWN 如实标注，绝不自动重发。
      */
     public static ToolResult finish(BrowserSession session, String action, JsonObject args, ToolResult result,
@@ -215,7 +216,7 @@ public final class BrowserClosedLoopSupport {
 
         Outcome outcome;
         if (!result.ok) {
-            outcome = classifyFailure(session, result.output, result.noSideEffect);
+            outcome = classifyFailure(result.output, result.noSideEffect);
             if (reobserved) outcome = outcome.withReobserve(true, reobservedCandidates);
         } else {
             String statusText = text(receipt, "status");
@@ -242,9 +243,9 @@ public final class BrowserClosedLoopSupport {
                 "clear".equals(action) || "check".equals(action) || "uncheck".equals(action),
                 targetId, frame, epoch);
 
-        boolean notSent = outcome.status == ActionStatus.NOT_SENT;
-        boolean noSideEffect = notSent || result.noSideEffect;
-        if (result.ok) noSideEffect = result.noSideEffect;   // 成功结果保持基线 noSideEffect=false
+        // noSideEffect 只沿用动作流程自带的那一个标志（写前预检拒绝才有）：闭环这一层不把它从 false 改成 true——
+        // 改写它等于替账本（RecoverySupport.afterToolExecution）认定「没发出」，而这里唯一的依据曾经是报错文字
+        boolean noSideEffect = result.noSideEffect;
 
         if (!closedLoopDiagnostics) return result;
 
@@ -276,41 +277,21 @@ public final class BrowserClosedLoopSupport {
         return o != null && o.has(k) && !o.get(k).isJsonNull() && o.get(k).isJsonPrimitive() && o.get(k).getAsBoolean();
     }
 
-    /** 失败结果的三态归类：门禁/接管/参数/stale/跨页签拒绝 → NOT_SENT；超时/断连/闩锁不确定/弹窗打断 → UNKNOWN；已发出待确认 → OBSERVED。 */
-    public static Outcome classifyFailure(BrowserSession session, String output, boolean noSideEffectFlag) {
+    /**
+     * 失败结果的两态归类（2026-12-22 审查返工 P1-1）：「没发出」只认一种证据——结果自带的 {@code notDispatched}
+     * （{@link ToolResult#noSideEffect}，按约定只有写前预检的代码会置它）→ NOT_SENT；其余一律 UNKNOWN（可能已发出）。
+     * 不看报错文字（「文字没有写进」「未执行」「重观察」都不算证据），也不看动作之后会话停没停下
+     * （{@code latchState} 是动作跑完之后的状态，动作本身可能就是把它带进那个状态的）。
+     *
+     * @param notDispatched 结果自带的写前预检证据（{@code ToolResult.noSideEffect}）
+     */
+    public static Outcome classifyFailure(String output, boolean notDispatched) {
         String msg = output == null ? "" : output;
-        boolean uncertainLatch = false;
-        boolean waitingUser = false;
-        boolean takeover = false;
-        if (session != null) {
-            try {
-                JsonObject latch = session.latchState();
-                uncertainLatch = !text(latch, "uncertainAction").isEmpty();
-                waitingUser = "waiting_user".equals(text(latch, "status"));
-                takeover = boolValue(latch, "userTakeover");
-            } catch (RuntimeException ignored) { }
-        }
-        if (uncertainLatch) {
-            return new Outcome(READBACK_UNCERTAIN, ActionStatus.UNKNOWN,
-                    "可能已发出（动作后结果不确定，已挂既有不确定闩锁，禁止自动重发，需人工核对后 resume）", null, false, -1);
-        }
-        if (takeover || waitingUser) return Outcome.notSent("未发出（人工接管或暂停闸口拦截，动作未派发）");
-        if (msg.contains("\"status\":\"waiting_user\"") || msg.contains("waiting_user")) {
-            if (msg.contains("interruptedAction") || msg.contains("dialog")) {
-                return new Outcome(READBACK_UNCERTAIN, ActionStatus.OBSERVED,
-                        "动作可能已发出并被页面弹窗打断（按 dialogPolicy 处理，处理后用回执核对，不自动重发）", null, false, -1);
-            }
-            return Outcome.notSent("未发出（等待人工状态拦截，动作未派发）");
-        }
-        if (noSideEffectFlag || msg.contains("跨页签保护") || msg.contains("观察标识已过期")
-                || msg.contains("stale_ax_snapshot") || msg.contains("stale_page")
-                || msg.contains("ref 不存在") || msg.contains("ref 仅支持") || msg.contains("需要 selector")
-                || msg.contains("需要 ax_snapshot") || msg.contains("AX 动作明确未执行") || msg.contains("文字没有写进")
-                || msg.contains("重观察") || msg.contains("未执行")) {
-            return Outcome.notSent("未发出（预检/参数/版本或目标校验拒绝：" + shorten(msg) + "）");
-        }
+        if (notDispatched)
+            return Outcome.notSent("未发出（写前预检拒绝，动作没有派发：" + shorten(msg) + "）");
         return new Outcome(READBACK_UNCERTAIN, ActionStatus.UNKNOWN,
-                "可能已发出（动作发出后超时、连接中断或回执异常，未自动重发）：" + shorten(msg), null, false, -1);
+                "可能已发出（没有写前预检的未发出证据：动作发出之后失败、超时、断连或被弹窗打断都在这一类，未自动重发，"
+                        + "先只读核对页面 / 服务端回执再决定）：" + shorten(msg), null, false, -1);
     }
 
     private static String shorten(String s) {

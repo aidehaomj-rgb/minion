@@ -64,9 +64,10 @@ public final class SiteLockManager {
             held = lock.tryLock(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new IOException("站点 " + site + " 上另一个会话正在操作，等它的时候被中断；未执行");
+            throw new BrowserSession.NotDispatched("站点 " + site + " 上另一个会话正在操作，等它的时候被中断；未执行");
         }
-        if (!held) throw new IOException(busyMessage(site, timeoutMs));
+        // 没拿到锁 = 动作根本没开始做：带 NotDispatched，工具层据此回 noSideEffect（不看报错文字）
+        if (!held) throw new BrowserSession.NotDispatched(busyMessage(site, timeoutMs));
         try {
             return locked.run();
         } finally {
