@@ -15,7 +15,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 统一入口脚本：`tools/test-gate/Invoke-TestGate.ps1`（纯 PowerShell，兼容 Windows PowerShell 5.1 与 PowerShell 7，脚本自身不联网；文件必须保持 UTF-8 带 BOM，丢了 BOM 脚本会自检拒绝）。
 调用形式：`powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-gate/Invoke-TestGate.ps1 -Level <L0|L1|L2|L3> [-TestClasses <类列表>]`。
 `-Level` 必填；`-TestClasses` 接受数组或逗号分隔字符串，简名（须唯一）或全限定名。参数、默认值、退出码加 `-Help` 运行即打印。
-退出码：0 通过；1 参数 / 安全闸 / Maven 失败或超时；2 门禁校验不通过（缺报告、旧报告、统计有失败）；3 机器锁被占用。
+退出码：0 通过；1 参数 / 安全闸 / Maven 失败或超时；2 门禁校验不通过（缺报告、旧报告、统计有失败）；3 机器锁不可用（被占用，或建不了全局 Mutex、属主登记写不进去）。
 脚本内置本机离线 JDK8 / Maven / 本地仓库，一律离线 Maven（`-o -Dmaven.repo.local=<repo>`）、增量编译不 `clean`；迁到内网机用参数或环境变量覆盖（显式参数 > 环境变量 > 内置默认）：
 `-JdkHome` / `MINION_TESTGATE_JAVA_HOME`、`-MavenCmd` / `MINION_TESTGATE_MAVEN_CMD`、`-MavenRepo` / `MINION_TESTGATE_MAVEN_REPO`。
 `-WorkDir` 默认脚本所在目录向上两级的仓库根；`-TimeoutMinutes` 默认 L0=20 / L1=30 / L2=90 / L3=30。
@@ -39,9 +39,10 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
   同一台电脑同一时刻只跑一个重型回归，不分工作树。
 
 通用红线：
-1. **机器级互斥**：命名 Mutex `Global\MinionTestGateLock`（建不了退回 `Local\`）+ `%ProgramData%\minion-test-gate\owner.json`（属主 PID 与进程启动时间、候选 commit、Level、开始时间、工作目录、Maven 启动进程及其启动时间），跨工作树互斥。
+1. **机器级互斥**：命名 Mutex `Global\MinionTestGateLock`（跨登录会话）+ `%ProgramData%\minion-test-gate\owner.json`（属主 PID 与进程启动时间、候选 commit、Level、开始时间、工作目录、Maven 启动进程及其启动时间），跨工作树互斥。
+   不降级：建不了全局 Mutex，或登记目录不可写、登记写不进去，直接以退出码 3 拒绝启动，不退回 `Local\` 或 `%TEMP%`（范围更小的锁挡不住别的会话并发跑 Maven）；要跳过互斥只能显式 `-SkipLock`。回执记 `lockScope` 和 `lockCrossSession`（是否 `Global\`）。
    拿不到锁默认立即拒绝（退出码 3）并打印属主；要排队才给 `-LockTimeoutMinutes <分钟>`。上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本及其祖先、身份对不上的进程一律不碰。
-   `finally` 里被中断时先结束本次启动的 Maven，再删自己 PID 的登记、释放 Mutex；`-SkipLock` 仅限调试。
+   收尾顺序：结束本次启动的遗留进程树 → 释放 Mutex → 确认登记仍是本进程（PID 与启动时间一致）后才删除。上一任被强杀时登记还在，不会漏清它遗留的测试进程；新持锁者看到上一任还活着但已不持锁，不会把它当成陈旧的去看。`-SkipLock` 仅限调试。
 2. **跳过测试、筛选用例的参数一律拒绝**：`-ExtraArgs`、全部环境变量（`MAVEN_OPTS` / `MAVEN_ARGS` / `JAVA_TOOL_OPTIONS` 等）、项目 `.mvn\maven.config` 与 `.mvn\jvm.config` 里出现下列任一参数，安全闸发现即非零退出、不执行 Maven。匹配前先按 Maven 命令行的引号规则去掉 `"` 和 `'`，`-D"skipTests"=true`、`-D"test"=X` 这种夹引号的写法一样拦。
    跳过测试：`-DskipTests`、`-Dmaven.test.skip`（含 `.exec`）。筛选用例：`-Dgroups`、`-DexcludedGroups`、`-Dincludes`、`-Dexcludes`、`-Dsurefire.includes`、`-Dsurefire.excludes`、`-Dsurefire.includesFile`、`-Dsurefire.excludesFile`、`-DfailIfNoTests`、`-Dmaven.test.failure.ignore`。
    `-Dtest`、`-Dsurefire.test`、`-Dsurefire.failIfNoSpecifiedTests` 只能由脚本给；L0 / L3 空 `TestClasses`、L2 带 `TestClasses`、类名不存在、简名有歧义、带通配符，同样在调用 Maven 之前非零退出。

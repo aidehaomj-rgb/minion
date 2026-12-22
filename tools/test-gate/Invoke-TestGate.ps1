@@ -99,11 +99,15 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
 默认行为
   1. 离线 Maven：mvn -o -Dmaven.repo.local=<MavenRepo> ... test，不 clean。
      L0 / L1 / L3：-Dtest=<全限定类列表> -Dsurefire.failIfNoSpecifiedTests=true test；L2：test（全量）。
-  2. 机器级互斥锁：命名 Mutex Global\MinionTestGateLock（建不了就退回 Local\），属主登记在
+  2. 机器级互斥锁：命名 Mutex Global\MinionTestGateLock（跨登录会话），属主登记固定在
      %ProgramData%\minion-test-gate\owner.json（属主 PID 与进程启动时间、commit、Level、开始时间、工作目录，
-     Maven 启动进程 PID 与它的启动时间）。同一台电脑同一时刻只有一个门禁在跑 Maven；拿不到锁默认立即拒绝，要排队才给 -LockTimeoutMinutes。
+     Maven 启动进程 PID 与它的启动时间）。
+     不降级：建不了全局 Mutex，或登记目录不可写、登记写不进去，直接以退出码 3 拒绝启动，不退回 Local\ 或 %TEMP%；
+     要跳过互斥只能显式 -SkipLock。
+     同一台电脑同一时刻只有一个门禁在跑 Maven；拿不到锁默认立即拒绝，要排队才给 -LockTimeoutMinutes。
      上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本进程及其祖先、
      对不上身份的进程一律不碰。
+     收尾顺序：结束本次启动的遗留进程树 → 释放 Mutex → 确认登记仍是本进程（PID 与启动时间一致）后才删除。
   3. 安全闸（命中即在调用 Maven 之前退出；-ExtraArgs、全部环境变量、.mvn\maven.config 与 .mvn\jvm.config 都查）。
      匹配前先按 Maven 命令行的引号规则去掉 " 和 ' 并剪掉首尾空白，-D"skipTests"=true 这种写法一样拦。
        跳过测试：-DskipTests、-Dmaven.test.skip（含 .exec）
@@ -133,7 +137,7 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
 
 退出码
   0 通过；1 参数 / 安全闸 / Maven 失败或超时；2 门禁校验不通过（缺报告、旧报告、统计有失败）；
-  3 机器锁被占用（默认不排队时立即拒绝，或排队到上限仍没拿到）。
+  3 机器锁不可用：被占用（默认不排队时立即拒绝，或排队到上限仍没拿到），或建不了全局 Mutex、属主登记写不进去。
 
 例子
   L0：-Level L0 -TestClasses AboutOfflineTest
@@ -513,7 +517,51 @@ function Clear-StaleOwner {
 function Write-OwnerRecord {
     param([string]$Path, $Record)
     $json = $Record | ConvertTo-Json -Depth 4
-    [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($json)
+    # 上一个持锁者放锁后会独占打开登记、确认是自己的再删；撞上就稍等重试
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            [System.IO.File]::WriteAllBytes($Path, $bytes)
+            return
+        } catch [System.IO.IOException] {
+            if ($attempt -eq 19) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
+
+function Remove-OwnOwnerRecord {
+    # 放锁之后才调用。独占打开后再核对 PID 与进程启动时间：核对与清空之间别人写不进来，
+    # 新持锁者已经覆盖上去的登记不会被当成自己的删掉。返回是否删掉了登记
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        $stream = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch {
+        return $false
+    }
+    try {
+        $length = [int]$stream.Length
+        $bytes = New-Object byte[] $length
+        if ($length -gt 0) { [void]$stream.Read($bytes, 0, $length) }
+        $current = ([System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json)
+        $isMine = ($null -ne $current -and [string]$current.pid -eq [string]$PID -and (Get-OwnerStartTicks -Owner $current) -eq $script:selfStartTicks)
+        if (-not $isMine) { return $false }
+        $stream.SetLength(0)
+        $stream.Flush()
+    } catch {
+        return $false
+    } finally {
+        $stream.Dispose()
+    }
+    try {
+        # 文件已清空；要是这期间新持锁者已经重新写满，就不是我的了，不删
+        if ((Get-Item -LiteralPath $Path).Length -eq 0) {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+            return $true
+        }
+    } catch {}
+    return $false
 }
 
 function Write-Utf8Json {
@@ -758,6 +806,9 @@ $exitCode = 0
 $mutex = $null
 $mutexAcquired = $false
 $mutexName = ''
+$lockScope = 'none（-SkipLock）'
+$lockCrossSession = $false
+$selfStartTicks = [long]0
 $ownerPath = $null
 $ownsOwnerFile = $false
 $mvnPid = $null
@@ -931,34 +982,34 @@ try {
     } catch {}
 
     if (-not $SkipLock) {
+        # 不降级：建不了跨会话的 Global Mutex 就拒绝启动，不换一把只在本会话内有效的 Local 锁继续跑
         $mutexName = 'Global\MinionTestGateLock'
+        $mutex = $null
         try {
             $mutex = New-Object System.Threading.Mutex($false, $mutexName)
         } catch {
-            $mutexName = 'Local\MinionTestGateLock'
-            Write-GateLog "创建 Global Mutex 失败（$($_.Exception.Message)），回退 $mutexName（只在本登录会话内互斥）。"
-            $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+            $mutex = $null
+            Stop-Gate ("机器级测试锁 $mutexName 建不了（$($_.Exception.Message)）。门禁不降级到只在本登录会话内有效的锁，那样挡不住别的会话并发跑 Maven；" +
+                '请用能建全局 Mutex 的身份运行，确实不要互斥就显式加 -SkipLock 自担并发风险。未执行 Maven。') 3
         }
+        $lockScope = 'Global\（机器级，跨登录会话）'
+        $lockCrossSession = $true
 
-        # 属主登记目录：优先 %ProgramData%（同机各会话可见），不可写时退回 %TEMP%
-        $lockDirCandidates = @()
-        if (-not [string]::IsNullOrEmpty($env:ProgramData)) { $lockDirCandidates += (Join-Path $env:ProgramData 'minion-test-gate') }
-        if (-not [string]::IsNullOrEmpty($env:TEMP)) { $lockDirCandidates += (Join-Path $env:TEMP 'minion-test-gate') }
-        foreach ($candidate in @($lockDirCandidates | Select-Object -Unique)) {
-            try {
-                if (-not (Test-Path -LiteralPath $candidate)) { [void](New-Item -ItemType Directory -Path $candidate -Force -ErrorAction Stop) }
-                $probeFile = Join-Path $candidate ('.probe-' + $PID)
-                [System.IO.File]::WriteAllText($probeFile, 'ok')
-                Remove-Item -LiteralPath $probeFile -Force -ErrorAction Stop
-                $ownerPath = Join-Path $candidate 'owner.json'
-                break
-            } catch {
-                Write-GateLog "锁登记目录 $candidate 不可写（$($_.Exception.Message)）。"
-            }
+        # 属主登记固定放在 %ProgramData%\minion-test-gate（同机各会话共用同一份）；不可写同样直接拒绝，不退回 %TEMP%
+        if ([string]::IsNullOrEmpty($env:ProgramData)) {
+            Stop-Gate '找不到 %ProgramData%（环境变量为空），机器锁的属主登记没有固定位置，拒绝启动。未执行 Maven。' 3
         }
-        if ($null -eq $ownerPath) {
-            Write-GateLog '警告：没有可写的属主登记目录，本次互斥只靠 Mutex，异常退出后的遗留进程无法按登记清理。'
+        $lockDir = Join-Path $env:ProgramData 'minion-test-gate'
+        try {
+            if (-not (Test-Path -LiteralPath $lockDir)) { [void](New-Item -ItemType Directory -Path $lockDir -Force -ErrorAction Stop) }
+            $probeFile = Join-Path $lockDir ('.probe-' + $PID)
+            [System.IO.File]::WriteAllText($probeFile, 'ok')
+            Remove-Item -LiteralPath $probeFile -Force -ErrorAction Stop
+        } catch {
+            Stop-Gate ("机器锁的属主登记目录 $lockDir 不可写（$($_.Exception.Message)）。登记必须放在所有参与方共用的位置，不退回 %TEMP%；" +
+                '请给这个目录授予当前用户的写权限。未执行 Maven。') 3
         }
+        $ownerPath = Join-Path $lockDir 'owner.json'
 
         # 拿不到锁：默认立即拒绝；给了 -LockTimeoutMinutes 才排队
         $abandoned = $false
@@ -1000,6 +1051,7 @@ try {
             Clear-StaleOwner -StaleOwner $prevOwner -TakeoverReason $reason
         }
         $selfStartUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime()
+        $selfStartTicks = $selfStartUtc.Ticks
         $ownerRecord = [PSCustomObject]@{
             pid = $PID
             processStartTimeUtcTicks = [string]$selfStartUtc.Ticks
@@ -1012,13 +1064,12 @@ try {
             mavenPid = $null
             mavenStartTimeUtcTicks = $null
         }
-        if ($null -ne $ownerPath) {
-            try {
-                Write-OwnerRecord -Path $ownerPath -Record $ownerRecord
-                $ownsOwnerFile = $true
-            } catch {
-                Write-GateLog "警告：写 owner.json 失败（$($_.Exception.Message)），本次没有属主登记，互斥仍由 Mutex 保证。"
-            }
+        # 登记写不进去同样不降级：没有登记，异常退出后的遗留进程就没人能按归属清理
+        try {
+            Write-OwnerRecord -Path $ownerPath -Record $ownerRecord
+            $ownsOwnerFile = $true
+        } catch {
+            Stop-Gate ("机器锁的属主登记写不进 $ownerPath（$($_.Exception.Message)），拒绝启动。未执行 Maven。") 3
         }
         Write-GateLog "已持有机器级锁 $mutexName（PID=$PID，commit=$commit）。"
     } else {
@@ -1349,7 +1400,9 @@ try {
         minExpectedL2Classes = $(if ($isTargeted) { $null } else { $MinExpectedL2Classes })
         mavenExitCode = $mvnExitCode
         timedOut = $timedOut
-        lock = [PSCustomObject]@{ name = $mutexName; skipped = [bool]$SkipLock; ownerFile = $ownerPath; mavenPid = $mvnPidForReceipt }
+        lockScope = $lockScope
+        lockCrossSession = $lockCrossSession
+        lock = [PSCustomObject]@{ name = $mutexName; scope = $lockScope; crossSession = $lockCrossSession; skipped = [bool]$SkipLock; ownerFile = $ownerPath; mavenPid = $mvnPidForReceipt }
         totals = [PSCustomObject]@{
             classes = $classRows.Count
             tests = $totalTests
@@ -1452,20 +1505,19 @@ try {
             Stop-OwnedProcessTree -RootPid $mvnPid -NotBeforeUtc $mvnStartUtc.AddSeconds(-5) -Reason '脚本中断，清理本次启动的 Maven 进程树' -RootStartUtc $mvnProcessStartUtc | Out-Null
         } catch {}
     }
-    if ($ownsOwnerFile -and $null -ne $ownerPath) {
-        try {
-            $currentOwner = Read-OwnerRecord -Path $ownerPath
-            if ($null -ne $currentOwner -and [string]$currentOwner.pid -eq [string]$PID) {
-                Remove-Item -LiteralPath $ownerPath -Force -ErrorAction SilentlyContinue
-                Write-GateLog "已清理本次 owner.json：$ownerPath"
-            }
-        } catch {}
-    }
+    # 先放锁、后删登记：删到一半被强杀也不会丢掉登记，下一任凭它清理遗留进程；
+    # 新持锁者看到上一任还活着但已不持锁，不会去清理。删之前独占打开核对仍是本进程的登记
     if ($mutexAcquired -and $null -ne $mutex) {
         try { $mutex.ReleaseMutex(); Write-GateLog '已释放机器级 Mutex。' } catch {}
     }
     if ($null -ne $mutex) {
         try { $mutex.Dispose() } catch {}
+        $mutex = $null
+    }
+    if ($ownsOwnerFile -and $null -ne $ownerPath) {
+        try {
+            if (Remove-OwnOwnerRecord -Path $ownerPath) { Write-GateLog "已清理本次 owner.json：$ownerPath" }
+        } catch {}
     }
 }
 
