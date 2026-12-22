@@ -8,10 +8,9 @@ public class AboutOfflineTest {
         java.util.List<String> lines = SettingsDialog.aboutText();
         assertEquals(3, lines.size());
         assertEquals("Minion · 离线桌面工作台", lines.get(0));
-        assertEquals("应用版本：2.4.32 · Java 8 + JavaFX", lines.get(1));
+        assertEquals("应用版本：" + com.minion.core.BuildInfo.VERSION + " · Java 8 + JavaFX", lines.get(1));
         assertEquals("开发者：黄埔海关 张敏杰", lines.get(2));
         assertEquals("开发者：黄埔海关 张敏杰", com.minion.core.BuildInfo.DEVELOPER_CREDIT);
-        assertEquals("2.4.32", com.minion.core.BuildInfo.VERSION);
         StringBuilder text=new StringBuilder();
         for(String line:lines)text.append(line).append('\n');
         String fullText = text.toString();

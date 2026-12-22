@@ -12,10 +12,10 @@ public class SettingsDialogTest {
         java.util.List<String> lines = SettingsDialog.aboutText();
         assertEquals(3, lines.size());
         assertEquals("Minion · 离线桌面工作台", lines.get(0));
-        assertEquals("应用版本：2.4.32 · Java 8 + JavaFX", lines.get(1));
+        // 版本号每次发版都会变：对照 BuildInfo，而不是写死某一个版本
+        assertEquals("应用版本：" + com.minion.core.BuildInfo.VERSION + " · Java 8 + JavaFX", lines.get(1));
         assertEquals("开发者：黄埔海关 张敏杰", lines.get(2));
         assertEquals("开发者：黄埔海关 张敏杰", com.minion.core.BuildInfo.DEVELOPER_CREDIT);
-        assertEquals("2.4.32", com.minion.core.BuildInfo.VERSION);
         String joined = String.join("\n", lines);
         String credit = com.minion.core.BuildInfo.DEVELOPER_CREDIT;
         assertTrue(joined.indexOf(credit) >= 0);
