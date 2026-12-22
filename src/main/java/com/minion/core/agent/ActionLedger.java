@@ -453,7 +453,7 @@ public class ActionLedger {
                         String legacyExact = ActionLedger.actionIdFor(sessionId, legacyTurnKey, cid);
                         ActionEvent legacyExactPrev = existingLatest.get(legacyExact);
                         if (legacyExactPrev != null && java.util.Objects.equals(legacyExactPrev.getToolName(), tc.name)
-                                && sameTurnAttr(legacyExactPrev, legacyTurnKey, taskId))
+                                && sameTurnAttr(legacyExactPrev, turnKey, legacyTurnKey, taskId))
                             actionId = legacyExact;
                     }
                     if (actionId == null) {
@@ -464,8 +464,16 @@ public class ActionLedger {
                             actionId = legacy;
                     }
                 }
-                if (actionId == null || actionId.isEmpty())
-                    actionId = ActionLedger.actionIdFor(sessionId, turnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
+                if (actionId == null || actionId.isEmpty()) {
+                    String legacyCandidate = ActionLedger.actionIdFor(sessionId, legacyTurnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
+                    ActionEvent legacyCandidatePrev = existingLatest.get(legacyCandidate);
+                    String prevTurn = legacyCandidatePrev == null ? "" : legacyCandidatePrev.getAttributes().get("turnId");
+                    if (legacyCandidatePrev == null || turnKey.equals(prevTurn)
+                            || (prevTurn.isEmpty() && sameToolCall(legacyCandidatePrev, tc)))
+                        actionId = legacyCandidate;
+                    else
+                        actionId = ActionLedger.actionIdFor(sessionId, turnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
+                }
                 if (!seenCalls.add(actionId)) continue;
                 ActionEvent prev = existingLatest.get(actionId);
                 ActionStatus status;
