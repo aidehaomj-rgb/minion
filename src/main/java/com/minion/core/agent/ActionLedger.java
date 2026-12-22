@@ -545,44 +545,111 @@ public class ActionLedger {
         return l;
     }
 
+    /**
+     * 水位文件的一行：组号 + 这一轮汇报时会话里已经有几个事件（covered；旧格式的行、或调用方没给时是 0）。
+     * 按先来后到排，淘汰从最老的开始。
+     */
+    private static final class WatermarkLine {
+        final String group;
+        final long covered;
+        WatermarkLine(String group, long covered) { this.group = group; this.covered = covered; }
+    }
+
+    /** 水位文件里的元数据行前缀：{@code @covered=N}——会话内第 1..N 个事件所在的组都汇报过了，哪怕它们的条目已被淘汰 */
+    private static final String COVERED_PREFIX = "@covered=";
+
+    /**
+     * 读出水位文件。{@code floor[0]} 带回当前的覆盖线（0 = 还没有）。
+     * 文件读不了时当作空的：宁可把事实再说一遍，也不因为读不到水位就不说。
+     */
+    private List<WatermarkLine> readWatermark(long[] floor) {
+        List<WatermarkLine> lines = new ArrayList<WatermarkLine>();
+        floor[0] = 0L;
+        if (!Files.isRegularFile(watermarkFile)) return lines;
+        try {
+            for (String line : Files.readAllLines(watermarkFile, StandardCharsets.UTF_8)) {
+                String s = line.trim();
+                if (s.isEmpty()) continue;
+                if (s.startsWith(COVERED_PREFIX)) {
+                    try { floor[0] = Math.max(floor[0], Long.parseLong(s.substring(COVERED_PREFIX.length()).trim())); }
+                    catch (RuntimeException unreadable) { /* 覆盖线读不出来就不启用这一条，按没汇报处理 */ }
+                    continue;
+                }
+                int tab = s.indexOf('\t');
+                String group = tab >= 0 ? s.substring(0, tab) : s;
+                long covered = 0L;
+                if (tab >= 0) {
+                    try { covered = Long.parseLong(s.substring(tab + 1).trim()); }
+                    catch (RuntimeException unreadable) { covered = 0L; }
+                }
+                if (!group.isEmpty()) lines.add(new WatermarkLine(group, covered));
+            }
+        } catch (IOException ignored) {
+            // 水位文件损坏时宁可重读一次也不崩溃；账本 JSONL 不受影响
+        }
+        return lines;
+    }
+
     /** 读取已汇报过的 reportGroup 集合（没有水位文件返回空集）。 */
     public Set<String> readReportedGroups() {
         synchronized (watermarkLock()) {
             LinkedHashSet<String> out = new LinkedHashSet<String>();
-            if (!Files.isRegularFile(watermarkFile)) return out;
-            try {
-                for (String line : Files.readAllLines(watermarkFile, StandardCharsets.UTF_8)) {
-                    String s = line.trim();
-                    if (!s.isEmpty()) out.add(s);
-                }
-            } catch (IOException ignored) {
-                // 水位文件损坏时宁可重读一次也不崩溃；账本 JSONL 不受影响
-            }
+            for (WatermarkLine line : readWatermark(new long[1])) out.add(line.group);
             return out;
         }
     }
 
-    /** 合并写入已汇报 reportGroup 集合并原子替换落盘（保留最近 256 组）。 */
+    /**
+     * 覆盖线：会话内序号在它之前的最新事件，所在的组汇报过了——哪怕那一轮的条目已经因为超过 256 组被淘汰、
+     * 在 {@link #readReportedGroups()} 里找不到了。0 = 没有这样的记录（旧格式的水位文件）。
+     * 没有它的话，条目一淘汰旧组就变回「未汇报」，几十上百个陈年动作会被整批再灌一遍（2026-12-22 审查返工 P2-7）。
+     */
+    public long reportedCoverageFloor() {
+        synchronized (watermarkLock()) {
+            long[] floor = new long[1];
+            readWatermark(floor);
+            return floor[0];
+        }
+    }
+
+    /** 同 {@link #markGroupsReported(Collection, long)}，不带覆盖到第几个事件（条目被淘汰时不推进覆盖线）。 */
     public void markGroupsReported(Collection<String> groups) throws IOException {
+        markGroupsReported(groups, 0L);
+    }
+
+    /**
+     * 合并写入已汇报 reportGroup 集合并原子替换落盘（保留最近 256 组）。
+     *
+     * @param coveredEventCount 这一轮事实块收集时（{@code buildHostFacts}）会话里已有的事件个数：每一轮都把当时未汇报的组全收进来，
+     *                          所以第 1..coveredEventCount 个事件所在的组从此都算汇报过。超过 256 组被淘汰的条目不再占水位，
+     *                          但它们的 covered 留在覆盖线里（取最大），这些事件不会因为条目没了就再灌一遍
+     */
+    public void markGroupsReported(Collection<String> groups, long coveredEventCount) throws IOException {
         if (groups == null || groups.isEmpty()) return;
         synchronized (watermarkLock()) {
-            LinkedHashSet<String> merged = new LinkedHashSet<String>();
-            if (Files.isRegularFile(watermarkFile)) {
-                try {
-                    for (String line : Files.readAllLines(watermarkFile, StandardCharsets.UTF_8)) {
-                        String s = line.trim();
-                        if (!s.isEmpty()) merged.add(s);
-                    }
-                } catch (IOException ignored) { }
+            long[] floor = new long[1];
+            List<WatermarkLine> merged = readWatermark(floor);
+            Set<String> present = new LinkedHashSet<String>();
+            for (WatermarkLine line : merged) present.add(line.group);
+            for (String group : groups) {
+                if (group == null || group.trim().isEmpty() || present.contains(group)) continue;
+                merged.add(new WatermarkLine(group, Math.max(0L, coveredEventCount)));
+                present.add(group);
             }
-            merged.addAll(groups);
             while (merged.size() > MAX_REPORTED_GROUPS) {
-                String first = merged.iterator().next();
-                merged.remove(first);
+                WatermarkLine evicted = merged.remove(0);
+                if (evicted.covered > floor[0]) floor[0] = evicted.covered;
+            }
+            StringBuilder text = new StringBuilder();
+            if (floor[0] > 0) text.append(COVERED_PREFIX).append(floor[0]).append('\n');
+            for (WatermarkLine line : merged) {
+                text.append(line.group);
+                if (line.covered > 0) text.append('\t').append(line.covered);
+                text.append('\n');
             }
             Files.createDirectories(watermarkFile.getParent());
             Path tmp = watermarkFile.resolveSibling(watermarkFile.getFileName() + ".tmp");
-            Files.write(tmp, String.join("\n", merged).getBytes(StandardCharsets.UTF_8),
+            Files.write(tmp, text.toString().getBytes(StandardCharsets.UTF_8),
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
             try {
                 Files.move(tmp, watermarkFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
