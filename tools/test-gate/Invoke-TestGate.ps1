@@ -114,6 +114,8 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
      收尾顺序：结束本次启动的遗留进程树 → 释放 Mutex → 确认登记仍是本进程（PID 与启动时间一致）后才删除。
   3. 安全闸（命中即在调用 Maven 之前退出）。来源：-ExtraArgs、全部环境变量、.mvn\maven.config 与 .mvn\jvm.config、
      %USERPROFILE% 下的 Maven 启动脚本 mavenrc_pre / mavenrc_post（.bat 或 .cmd；mvn.cmd 启动时会调用它们）。
+     .mvn 的定位和本机 mvn.cmd 一致：从 WorkDir 逐级向上到盘符根，每个带 .mvn 的目录都扫（mvn.cmd 实际用的是其中第一个）；
+     设置了 MAVEN_BASEDIR 时再扫 MAVEN_BASEDIR\.mvn。回执的 mvnConfigDirs 记录扫了哪些位置，没有就写明没有。
      匹配前先按 Maven 命令行的引号规则去掉 " 和 ' 并剪掉首尾空白，-D"skipTests"=true 这种写法一样拦。
        跳过测试：-DskipTests、-Dmaven.test.skip（含 .exec）
        筛选用例：-Dgroups、-DexcludedGroups、-Dincludes、-Dexcludes、-Dsurefire.includes、-Dsurefire.excludes、
@@ -898,10 +900,30 @@ try {
     foreach ($envItem in @(Get-ChildItem Env: | Sort-Object Name)) {
         [void]$gateSources.Add(@{ what = "环境变量 $($envItem.Name)"; text = [string]$envItem.Value })
     }
-    foreach ($cfg in @('.mvn\maven.config', '.mvn\jvm.config')) {
-        $cfgPath = Join-Path $WorkDir $cfg
-        if (Test-Path -LiteralPath $cfgPath) {
-            [void]$gateSources.Add(@{ what = "项目配置 $cfg"; text = [System.IO.File]::ReadAllText($cfgPath) })
+    # .mvn 的定位和本机 mvn.cmd 一致：它从工作目录逐级向上，用找到的第一个带 .mvn 的目录读 maven.config / jvm.config，
+    # 设置了 MAVEN_BASEDIR 就以它为基准。这里取保守做法：WorkDir 到盘符根之间每个带 .mvn 的目录都扫，MAVEN_BASEDIR 下的也扫
+    $mvnConfigDirs = New-Object System.Collections.ArrayList
+    $walk = $WorkDir
+    while (-not [string]::IsNullOrEmpty($walk)) {
+        $mvnDir = Join-Path $walk '.mvn'
+        if (Test-Path -LiteralPath $mvnDir -PathType Container) { [void]$mvnConfigDirs.Add($mvnDir) }
+        $parent = Split-Path -Parent $walk
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $walk) { break }
+        $walk = $parent
+    }
+    $mavenBasedirEnv = [string]$env:MAVEN_BASEDIR
+    if (-not [string]::IsNullOrWhiteSpace($mavenBasedirEnv)) {
+        $baseMvnDir = Join-Path $mavenBasedirEnv.Trim() '.mvn'
+        if ((Test-Path -LiteralPath $baseMvnDir -PathType Container) -and @($mvnConfigDirs.ToArray()) -notcontains $baseMvnDir) {
+            [void]$mvnConfigDirs.Add($baseMvnDir)
+        }
+    }
+    foreach ($mvnDir in $mvnConfigDirs) {
+        foreach ($cfg in @('maven.config', 'jvm.config')) {
+            $cfgPath = Join-Path $mvnDir $cfg
+            if (Test-Path -LiteralPath $cfgPath) {
+                [void]$gateSources.Add(@{ what = "Maven 配置 $cfgPath"; text = [System.IO.File]::ReadAllText($cfgPath) })
+            }
         }
     }
     $mavenRcScripts = New-Object System.Collections.ArrayList
@@ -1450,6 +1472,16 @@ try {
         lockScope = $lockScope
         lockCrossSession = $lockCrossSession
         mavenRc = [PSCustomObject]@{ found = ($mavenRcScripts.Count -gt 0); scripts = $mavenRcScripts.ToArray() }
+        mvnConfigDirs = [PSCustomObject]@{
+            found = ($mvnConfigDirs.Count -gt 0)
+            dirs = $mvnConfigDirs.ToArray()
+            mavenBasedir = $(if ([string]::IsNullOrWhiteSpace($mavenBasedirEnv)) { $null } else { $mavenBasedirEnv })
+            note = $(if ($mvnConfigDirs.Count -gt 0) {
+                '按 mvn.cmd 的定位规则：WorkDir 到盘符根之间每个带 .mvn 的目录' + $(if ([string]::IsNullOrWhiteSpace($mavenBasedirEnv)) { '' } else { '，再加 MAVEN_BASEDIR 下的' })
+            } else {
+                '没有找到任何 .mvn 目录：WorkDir 到盘符根之间都没有' + $(if ([string]::IsNullOrWhiteSpace($mavenBasedirEnv)) { '' } else { '，MAVEN_BASEDIR 下也没有' })
+            })
+        }
         lock = [PSCustomObject]@{ name = $mutexName; scope = $lockScope; crossSession = $lockCrossSession; skipped = [bool]$SkipLock; ownerFile = $ownerPath; mavenPid = $mvnPidForReceipt }
         totals = [PSCustomObject]@{
             classes = $classRows.Count
