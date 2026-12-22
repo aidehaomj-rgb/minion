@@ -1,5 +1,8 @@
 package com.minion.core.agent;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.minion.core.action.ActionEvent;
 import com.minion.core.action.ActionStatus;
 import com.minion.core.action.ActionEventStore;
@@ -342,12 +345,24 @@ public class ActionLedger {
         List<String> handles = processProvider == null ? null : processProvider.runningProcessHandles();
         String joinedHandles = joinHandles(handles);
         Map<String, Message> toolResults = new LinkedHashMap<String, Message>();
+        // 批次指纹 = 会话 + 修订号 + 中断时 assistant 声明的有序工具调用（toolCallId、名字、规范化参数）+ 已经到达的工具结果。
+        // 组号由它算出来：同一修订号下用户回「继续」之后再来一次中断，只要工具调用换了一批，组号就不同（2026-12-22 审查返工 P1-3：
+        // 以前指纹里没有工具调用，第二批落进已汇报的旧组，宿主事实被水位整批吞掉）；同一批内容原样再扫一遍，指纹相同，才算重复。
         StringBuilder fingerprint = new StringBuilder(String.valueOf(sessionId)).append('|').append(taskRevision);
+        for (int j = idx; j < messages.size(); j++) {
+            Message am = messages.get(j);
+            if (am == null || am.role != Message.Role.ASSISTANT || am.toolCalls == null) continue;
+            for (ToolCall tc : am.toolCalls) {
+                if (tc == null) continue;
+                fingerprint.append("|call\u0001").append(tc.id == null ? "" : tc.id).append('\u0001')
+                        .append(tc.name == null ? "" : tc.name).append('\u0001').append(canonicalArguments(tc.arguments));
+            }
+        }
         for (int j = idx + 1; j < messages.size(); j++) {
             Message m = messages.get(j);
             if (m != null && m.role == Message.Role.TOOL && m.toolCallId != null) {
                 toolResults.put(m.toolCallId, m);
-                fingerprint.append('|').append(m.toolCallId).append('=').append(m.content).append(':').append(m.toolSucceeded);
+                fingerprint.append("|result\u0001").append(m.toolCallId).append('\u0001').append(m.content).append('\u0001').append(m.toolSucceeded);
             }
         }
         Map<String, ActionEvent> existingLatest = store.latestByActionId(sessionId, -1L);
@@ -413,8 +428,7 @@ public class ActionLedger {
                     attrs.put("deliveryEvidence", prev != null ? "intent_not_dispatched" : "assistant_declared_only");
                 }
                 if (prev != null && prev.getStatus() == ActionStatus.VERIFIED) status = ActionStatus.VERIFIED;
-                if (prev != null && batchId.equals(prev.getAttributes().get("reportGroup"))
-                        && prev.getStatus() == status && prev.getSummary().equals(ActionEvent.redactSecrets(summary))) {
+                if (isSameBatchEvent(prev, actionId, cid, batchId, status, summary)) {
                     continue; // 同一中断批次重复捕获幂等去重
                 }
                 attrs.put("reasonCode", reasonCode);
@@ -438,6 +452,42 @@ public class ActionLedger {
             }
         }
         return written;
+    }
+
+    /**
+     * 这一条已有的事件是不是「同一个 actionId 的同一个工具调用、在同一个中断批次里、同样状态同样摘要」的那一条——只有这种才算重复捕获。
+     * 除组号外同时核对 actionId 和它记的 toolCallId：别的调用的事件即使组号相同也不能拿来当这一条的幂等分支
+     */
+    private static boolean isSameBatchEvent(ActionEvent prev, String actionId, String toolCallId, String batchId,
+                                             ActionStatus status, String summary) {
+        return prev != null
+                && actionId.equals(prev.getActionId())
+                && batchId.equals(prev.getAttributes().get("reportGroup"))
+                && "interrupted_batch".equals(prev.getAttributes().get("batchKind"))
+                && toolCallId.equals(prev.getAttributes().get("toolCallId"))
+                && prev.getStatus() == status
+                && prev.getSummary().equals(ActionEvent.redactSecrets(summary));
+    }
+
+    /** 工具调用参数的规范形式：是 JSON 就按键名排序后紧凑输出（键的顺序、空白不同也算同一份参数）；不是 JSON 用去首尾空白的原文 */
+    static String canonicalArguments(String arguments) {
+        String raw = arguments == null ? "" : arguments.trim();
+        if (raw.isEmpty()) return "";
+        try {
+            JsonElement parsed = new JsonParser().parseString(raw);
+            return canonical(parsed).toString();
+        } catch (RuntimeException notJson) {
+            return raw;
+        }
+    }
+
+    private static JsonElement canonical(JsonElement element) {
+        if (element == null || !element.isJsonObject()) return element;
+        JsonObject sorted = new JsonObject();
+        List<String> keys = new ArrayList<String>(element.getAsJsonObject().keySet());
+        Collections.sort(keys);
+        for (String key : keys) sorted.add(key, canonical(element.getAsJsonObject().get(key)));
+        return sorted;
     }
 
     private static Map<String, String> batchAttrs(ActionEvent prev, Map<String, String> attrs, String batchId) {
