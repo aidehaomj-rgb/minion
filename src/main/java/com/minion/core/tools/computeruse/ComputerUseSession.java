@@ -33,6 +33,10 @@ public final class ComputerUseSession {
     private String pauseReason = "", resumeToken = "", uncertainAction = "";
     private long takeoverExpiresAt;
     private Grant grant;
+    private final DesktopClosedLoopSupport.CancelGate cancelGate = new DesktopClosedLoopSupport.CancelGate();
+    private final DesktopClosedLoopSupport.Metrics closedLoopMetrics = new DesktopClosedLoopSupport.Metrics();
+    public DesktopClosedLoopSupport.CancelGate cancelGate() { return cancelGate; }
+    public DesktopClosedLoopSupport.Metrics closedLoopMetrics() { return closedLoopMetrics; }
     private volatile long settleAt;
     private volatile Sleeper settleSleeper = new Sleeper() {
         @Override public void sleep(long millis) throws InterruptedException { Thread.sleep(millis); }
