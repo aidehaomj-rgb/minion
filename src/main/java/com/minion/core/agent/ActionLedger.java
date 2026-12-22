@@ -1,5 +1,6 @@
 package com.minion.core.agent;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -85,30 +86,54 @@ public class ActionLedger {
         return UUID.nameUUIDFromBytes(raw.getBytes(StandardCharsets.UTF_8)).toString();
     }
 
-    /** 非幂等/写类工具执行前的意图预记（status=NOT_SENT）。同 actionId 已存在时返回已有最新态，不改状态、不重生成。 */
+    /** 非幂等/写类工具执行前的意图预记（status=NOT_SENT）。同 actionId 且工具/参数/修订一致时返回已有最新态。 */
     public ActionEvent recordIntent(String sessionId, String turnId, String toolCallId, long taskRevision,
                                     String grantRef, String toolName, String target,
                                     boolean idempotent, boolean allowAutoRetry) throws IOException {
         String actionId = actionIdFor(sessionId, turnId, toolCallId);
         return recordIntentWithId(sessionId, actionId, taskRevision, grantRef, toolName, target,
-                idempotent, allowAutoRetry, toolCallId, turnId);
+                idempotent, allowAutoRetry, toolCallId, turnId, paramDigestFor(target));
     }
 
-    /** 显式指定 actionId 的意图预记（跨进程恢复同一意图时复用该 actionId）。 */
+    /** 显式指定 actionId 的意图预记（跨进程恢复同一意图且工具/参数/修订一致时复用该 actionId）。 */
     public ActionEvent recordIntentWithId(String sessionId, String actionId, long taskRevision,
                                           String grantRef, String toolName, String target,
                                           boolean idempotent, boolean allowAutoRetry,
                                           String toolCallId, String turnId) throws IOException {
+        return recordIntentWithId(sessionId, actionId, taskRevision, grantRef, toolName, target,
+                idempotent, allowAutoRetry, toolCallId, turnId, paramDigestFor(target));
+    }
+
+    /**
+     * 带完整参数摘要的意图预记（2026-12-22 P2-3）：命中已有 actionId 时核对 toolName、规范化参数摘要与
+     * taskRevision；任一不一致视为键碰撞，派生确定性的新 actionId 并记 {@code collisionFrom}，绝不复用旧 VERIFIED 吞掉新写动作。
+     * 派生 id 由「原 id + 参数摘要 + 冲突序号」决定，重启后同一动作重试仍会命中同一派生 id。
+     */
+    public synchronized ActionEvent recordIntentWithId(String sessionId, String actionId, long taskRevision,
+                                          String grantRef, String toolName, String target,
+                                          boolean idempotent, boolean allowAutoRetry,
+                                          String toolCallId, String turnId, String paramDigest) throws IOException {
         Map<String, ActionEvent> latest = store.latestByActionId(sessionId, -1L);
-        ActionEvent existing = latest.get(actionId);
+        String digest = paramDigest != null && !paramDigest.isEmpty() ? paramDigest : paramDigestFor(target);
+        String candidateId = actionId;
+        String collisionFrom = null;
+        ActionEvent existing = latest.get(candidateId);
+        for (int seq = 1; existing != null && !sameIntent(existing, toolName, taskRevision, digest); seq++) {
+            if (collisionFrom == null) collisionFrom = actionId;
+            candidateId = UUID.nameUUIDFromBytes((actionId + "|collision|" + digest + "|" + seq)
+                    .getBytes(StandardCharsets.UTF_8)).toString();
+            existing = latest.get(candidateId);
+        }
         if (existing != null) return existing;
         if (!enabled) return null;
         Map<String, String> attrs = new LinkedHashMap<String, String>();
         if (toolCallId != null) attrs.put("toolCallId", toolCallId);
         if (turnId != null) attrs.put("turnId", turnId);
+        if (collisionFrom != null) attrs.put("collisionFrom", collisionFrom);
+        attrs.put("paramDigest", digest);
         attrs.put("contractRetryAllowed", allowAutoRetry ? "true" : "false");
         attrs.put("deliveryEvidence", "planned_not_dispatched");
-        ActionEvent ev = ActionEvent.builder(actionId)
+        ActionEvent ev = ActionEvent.builder(candidateId)
                 .eventId(UUID.randomUUID().toString())
                 .taskRevision(taskRevision)
                 .sessionId(sessionId)
@@ -122,6 +147,18 @@ public class ActionLedger {
                 .build();
         store.append(ev);
         return ev;
+    }
+
+    private static boolean sameIntent(ActionEvent existing, String toolName, long taskRevision, String digest) {
+        if (!java.util.Objects.equals(existing.getToolName(), toolName) || existing.getTaskRevision() != taskRevision)
+            return false;
+        String prev = existing.getAttributes().get("paramDigest");
+        if (prev == null || prev.isEmpty()) prev = paramDigestFor(existing.getTarget());
+        return digest.equals(prev);
+    }
+
+    static String paramDigestFor(String target) {
+        return StopGate.digest(canonicalArguments(target));
     }
 
     /** 进入派发（不可证明未发出）状态：写 UNKNOWN + dispatched=true；已 VERIFIED 的不降级。 */
@@ -381,10 +418,30 @@ public class ActionLedger {
                 if (tc == null) continue;
                 seq++;
                 String cid = tc.id == null ? "" : tc.id;
-                String turnKey = am.taskId != null && !am.taskId.isEmpty() ? am.taskId : taskId;
-                String actionId = actionByCallId.get(cid);
+                String turnKey = RecoverySupport.assistantTurnKey(am, j);
+                String legacyTurnKey = am.taskId != null && !am.taskId.isEmpty() ? am.taskId : taskId;
+                String actionId = null;
+                if (!cid.isEmpty()) {
+                    String exact = ActionLedger.actionIdFor(sessionId, turnKey, cid);
+                    ActionEvent exactPrev = existingLatest.get(exact);
+                    if (exactPrev != null && sameToolCall(exactPrev, tc)) actionId = exact;
+                    if (actionId == null) {
+                        String legacyExact = ActionLedger.actionIdFor(sessionId, legacyTurnKey, cid);
+                        ActionEvent legacyExactPrev = existingLatest.get(legacyExact);
+                        if (legacyExactPrev != null && java.util.Objects.equals(legacyExactPrev.getToolName(), tc.name)
+                                && sameTurnAttr(legacyExactPrev, legacyTurnKey, taskId))
+                            actionId = legacyExact;
+                    }
+                    if (actionId == null) {
+                        String legacy = actionByCallId.get(cid);
+                        ActionEvent legacyPrev = legacy != null ? existingLatest.get(legacy) : null;
+                        if (legacyPrev != null && sameTurnAttr(legacyPrev, turnKey, legacyTurnKey, taskId)
+                                && java.util.Objects.equals(legacyPrev.getToolName(), tc.name))
+                            actionId = legacy;
+                    }
+                }
                 if (actionId == null || actionId.isEmpty())
-                    actionId = ActionLedger.actionIdFor(sessionId, turnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
+                    actionId = ActionLedger.actionIdFor(sessionId, legacyTurnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
                 if (!seenCalls.add(cid.isEmpty() ? actionId : cid)) continue;
                 ActionEvent prev = existingLatest.get(actionId);
                 ActionStatus status;
@@ -482,12 +539,35 @@ public class ActionLedger {
     }
 
     private static JsonElement canonical(JsonElement element) {
-        if (element == null || !element.isJsonObject()) return element;
-        JsonObject sorted = new JsonObject();
-        List<String> keys = new ArrayList<String>(element.getAsJsonObject().keySet());
-        Collections.sort(keys);
-        for (String key : keys) sorted.add(key, canonical(element.getAsJsonObject().get(key)));
-        return sorted;
+        if (element == null) return element;
+        if (element.isJsonObject()) {
+            JsonObject sorted = new JsonObject();
+            List<String> keys = new ArrayList<String>(element.getAsJsonObject().keySet());
+            Collections.sort(keys);
+            for (String key : keys) sorted.add(key, canonical(element.getAsJsonObject().get(key)));
+            return sorted;
+        }
+        if (element.isJsonArray()) {
+            JsonArray out = new JsonArray();
+            for (JsonElement child : element.getAsJsonArray()) out.add(canonical(child));
+            return out;
+        }
+        return element;
+    }
+
+    private static boolean sameToolCall(ActionEvent prev, ToolCall tc) {
+        if (!java.util.Objects.equals(prev.getToolName(), tc.name)) return false;
+        String prevDigest = prev.getAttributes().get("paramDigest");
+        return prevDigest != null && !prevDigest.isEmpty()
+                ? prevDigest.equals(paramDigestFor(tc.arguments))
+                : canonicalArguments(prev.getTarget()).equals(canonicalArguments(targetSummary(tc.arguments)));
+    }
+
+    private static boolean sameTurnAttr(ActionEvent prev, String... allowedTurnIds) {
+        String turnId = prev.getAttributes().get("turnId");
+        if (turnId == null || turnId.isEmpty() || turnId.startsWith("unindexed-batch:")) return true;
+        for (String allowed : allowedTurnIds) if (turnId.equals(allowed)) return true;
+        return false;
     }
 
     private static Map<String, String> batchAttrs(ActionEvent prev, Map<String, String> attrs, String batchId) {

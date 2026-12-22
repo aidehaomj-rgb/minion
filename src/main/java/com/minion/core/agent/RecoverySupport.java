@@ -216,12 +216,13 @@ public final class RecoverySupport {
             catch (RuntimeException e) { readOnly = ToolExecutionGuard.readOnly(call.name, args); }
             if (readOnly) return null;
             ActionLedger l = loop.p0Recovery.ledger();
-            String turnKey = owner != null && owner.taskId != null ? owner.taskId
-                    : (loop.session.taskState != null ? loop.session.taskState.id : "");
+            String turnKey = turnKeyForToolCall(loop.session.messages, call);
             long rev = owner != null ? owner.revision : loop.p0Recovery.currentRevision();
-            ActionEvent ev = l.recordIntent(loop.session.id, turnKey, call.id, rev,
-                    loop.p0Recovery.grantRef(), call.name, ActionLedger.clip(args == null ? "" : args.toString(), 240),
-                    false, false);
+            String rawArgs = args == null ? "" : args.toString();
+            ActionEvent ev = l.recordIntentWithId(loop.session.id,
+                    ActionLedger.actionIdFor(loop.session.id, turnKey, call.id), rev,
+                    loop.p0Recovery.grantRef(), call.name, ActionLedger.clip(rawArgs, 240),
+                    false, false, call.id, turnKey, ActionLedger.paramDigestFor(rawArgs));
             String actionId = ev != null ? ev.getActionId()
                     : ActionLedger.actionIdFor(loop.session.id, turnKey, call.id);
             l.markDispatched(actionId, false);
@@ -230,6 +231,32 @@ public final class RecoverySupport {
             DiagnosticLog.warn("p0-ledger", "工具执行前记账失败（不阻断工具）: " + e.getMessage());
             return null;
         }
+    }
+
+    /**
+     * 当前工具调用所属模型轮次的稳定标识（P2-3）：取会话消息列表中声明该调用的 assistant 消息 eventId（无 eventId 用消息索引），
+     * 同一 assistant 批次内重试不变，跨模型轮次递增不复用；测试里 assistant 尚未入列时退回当前消息数位置。
+     */
+    static String turnKeyForToolCall(List<Message> messages, ToolCall call) {
+        if (messages != null) {
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                Message m = messages.get(i);
+                if (m == null || m.role != Message.Role.ASSISTANT || m.toolCalls == null) continue;
+                for (ToolCall tc : m.toolCalls) if (tc == call) return assistantTurnKey(m, i);
+            }
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                Message m = messages.get(i);
+                if (m == null || m.role != Message.Role.ASSISTANT || m.toolCalls == null) continue;
+                for (ToolCall tc : m.toolCalls)
+                    if (tc != null && call.id != null && call.id.equals(tc.id)) return assistantTurnKey(m, i);
+            }
+        }
+        return "unindexed-batch:" + (messages == null ? 0 : messages.size());
+    }
+
+    static String assistantTurnKey(Message assistant, int messageIndex) {
+        if (assistant.eventId != null && !assistant.eventId.isEmpty()) return "assistant:" + assistant.eventId;
+        return "assistant-index:" + messageIndex;
     }
 
     /** {@code ToolExecutor} 工具返回后调用：成功回执记 OBSERVED，写前预检拒绝（noSideEffect）落成 NOT_SENT，异常/失败未证明无副作用记 UNKNOWN。 */

@@ -58,7 +58,7 @@ public class ActionLedgerCompatibilityTest {
         // 已 VERIFIED 的动作不会被重复 recordIntent 降级回 NOT_SENT
         reopened.recordVerified(fresh.getActionId(), "T-x", "dig", "票据已核实");
         ActionEvent again = reopened.recordIntent("sess-compat", "turn-1", "tc-1", 4L, "g1",
-                "form_submit", "target", false, true);
+                "form_submit", "{\"password\":\"s3cr3t\"}", false, true);
         assertEquals(ActionStatus.VERIFIED, again.getStatus());
         assertEquals(fresh.getActionId(), again.getActionId());
     }
