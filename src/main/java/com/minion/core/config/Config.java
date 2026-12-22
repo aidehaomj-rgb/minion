@@ -701,4 +701,12 @@ public class Config {
             }
         }
     }
+
+    // P0-A 动作账本恢复与 StopGate capability 路由开关
+    public boolean recoveryLedgerEnabled() { return Boolean.parseBoolean(get("recovery.ledger.enabled", "true")); }
+    public int recoveryAutoRetryMaxAttempts() { return Math.max(0, Integer.parseInt(get("recovery.autoRetry.maxAttempts", "1"))); }
+    public int recoveryTicketQueryTimeoutMs() { return Math.max(50, Integer.parseInt(get("recovery.ticketQuery.timeoutMs", "800"))); }
+    public boolean stopgateCapabilityRoutingEnabled() { return Boolean.parseBoolean(get("stopgate.capability.routing.enabled", "true")); }
+    public String stopgateCapabilityIsolatedReview() { return get("stopgate.capability.isolatedReview", "auto"); }
+    public String stopgateCapabilitySfmIsolatedUrl() { return get("stopgate.capability.sfmIsolatedUrl", ""); }
 }

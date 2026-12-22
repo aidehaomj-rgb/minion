@@ -160,6 +160,13 @@ public final class FeatureFlags {
             // ===== 2026-12-15 内网浏览器方案 BR13：右侧「浏览器」面板的实时画面 =====
             // 帧率上限（数值，不是开关）：面板开着时每秒最多交 2 帧给界面；到得更密的帧只回执不显示，省 CPU（Win7 老机器）
             {"browser.screencast.fps", "2", "内网浏览器方案-BR13", "新会话", false},
+            // ===== 2026-12-22 P0-A 任务状态恢复与 StopGate capability 路由 =====
+            {"recovery.ledger.enabled", "true", "P0-A", "立即", false},
+            {"recovery.autoRetry.maxAttempts", "1", "P0-A", "立即", false},
+            {"recovery.ticketQuery.timeoutMs", "800", "P0-A", "立即", false},
+            {"stopgate.capability.routing.enabled", "true", "P0-A", "立即", false},
+            {"stopgate.capability.isolatedReview", "auto", "P0-A", "立即", false},
+            {"stopgate.capability.sfmIsolatedUrl", "", "P0-A", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

@@ -42,6 +42,8 @@ public final class RoleRoutedLlmClient implements LlmClient {
         return role != null && routes.containsKey(role) ? new RoleView(this, role) : this;
     }
 
+    @Override public String providerName() { return primary.providerName(); }
+
     /** Package-visible for integration assertions; does not instantiate a lazy role. */
     int instantiatedRoleCount() { return clients.size(); }
 
@@ -144,6 +146,7 @@ public final class RoleRoutedLlmClient implements LlmClient {
         @Override public LlmClient forRole(String requested) {
             return role.equals(requested) ? this : owner.forRole(requested);
         }
+        @Override public String providerName() { return client().providerName(); }
         @Override public void streamChat(List<Message> messages, List<JsonObject> tools,
                                          StreamHandler handler) throws LlmException {
             client().streamChat(messages, tools, handler);

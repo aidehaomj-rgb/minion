@@ -944,3 +944,9 @@ Win7 实机 POC：[win7-poc/README.md](win7-poc/README.md)；IDE 桥豁免备档
 - **离线数据闭环**：`DbExecutor.exportCsv` 复用 SqlGuard、只读新连接、超时与取消控制，JDBC 流式 fetch + UTF-8 BOM CSV + 默认 5 万/最多 20 万行/100MB，`.tmp` 原子改名且失败清理。DbTool 只有覆盖已有 CSV 才高危，新建仍过 PathsGuard/CheckpointStore。DatabaseTool 将 export 与 query 限流解耦，CSV 每批 fetchmany(2000)+csv.writer。`TableFacts` 严格 UTF-8 失败回退 GB18030，XLSX 用 StAX 且禁 DTD/外部实体并拒绝 DOCTYPE。`excel_workflow.py` 图表探测 Microsoft YaHei/SimHei/SimSun，axes.unicode_minus=False。Task maxRounds 存于 TaskState.Child，仅压低本次软轮配额。
 
 实施与验证记录：`superpowers/specs/2026-12-21-第二轮对标优化-record.md`。未实测 Win7 SP1/JDK 8u222/PS 2.0/Chrome 109、MySQL/PostgreSQL/Oracle/ODBC、真实模型和真实内网页面；本机 SQLite 2,500 行导出已测。
+
+## P0-A 动作账本、中断恢复与 StopGate capability 路由（2026-12-22）
+
+- 新协作者均在 `com.minion.core.agent`：`ActionLedger`（包装 E0 `ActionEventStore`，落盘 `<workspace>/.minion/action-ledger/<sessionId>.jsonl`，向后可读）、`RecoverySupport`（`scrubHalfTurn` 前捕获中断批次、下一轮请求尾部 `<minion_host_facts>` 注入与持久化水位）、`RecoveryDecisionSupport`（票据只读核对、授权/修订 fence、投递证据、有界自动重试与人工核对）、`StopGateCapabilitySupport`（`LOCAL_FACT` / `ISOLATED_REVIEW` / `MANUAL_CHECK` 三路由）。
+- wire 清洗仍完全由 `SessionLifecycle.scrubHalfTurn` 原逻辑执行；完成证据修订判定唯一权威仍为 `StopGate.Snapshot#provesCurrentRevision`。
+- 详见 `superpowers/specs/2026-12-22-P0-A任务状态与StopGate路由-record.md`；配置开关见 `recovery.*` 与 `stopgate.capability.*`（均可用 `recovery.ledger.enabled=false` / `stopgate.capability.routing.enabled=false` 回退）。
