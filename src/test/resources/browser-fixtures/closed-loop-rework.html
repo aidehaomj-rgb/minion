@@ -14,7 +14,8 @@
 <div id="sticky" contenteditable="true" role="textbox" aria-label="清不掉" aria-multiline="true">未执行</div>
 <div id="sticky2" contenteditable="true" role="textbox" aria-label="要重观察" aria-multiline="true">请重观察后再试</div>
 <p>
-  <button id="danger" aria-label="删除全部" type="button">删除全部</button>
+  <!-- 「保存草稿」按钮：window.replace('danger', '删除全部') 把它换成同名（aria-label 不变）、文字却变成「删除全部」的新按钮 -->
+  <button id="danger" aria-label="保存草稿" type="button">保存草稿</button>
   <button id="confirm" aria-label="弹确认" type="button">弹确认</button>
   <a id="dl" download="rework-report.csv" href="/report.csv">下载返工报表</a>
 </p>
@@ -64,12 +65,23 @@
       post({ kind: 'click', id: 'dl' });
     }
   });
-  // 把某个节点换成一个一样的新节点（同角色、同名字，后端节点号不同）：之前取的 ref / 快照版本从此过期
-  window.replace = function (id) {
+  // 把某个节点换成一个一样的新节点（同角色、同名字，后端节点号不同）：之前取的 ref / 快照版本从此过期。
+  // 给了 innerHtml 就换上新的内容（角色和名字不变，看得见的文字变了）
+  window.replace = function (id, innerHtml) {
     var el = document.getElementById(id);
     if (!el) return false;
     window.__replaced.push(el);
-    el.parentNode.replaceChild(el.cloneNode(true), el);
+    var copy = el.cloneNode(true);
+    if (innerHtml !== undefined) copy.innerHTML = innerHtml;
+    el.parentNode.replaceChild(copy, el);
+    return true;
+  };
+  // 在页面最前面插一个按钮：后面控件的引用编号都往后挪一位
+  window.insertExtra = function () {
+    if (document.getElementById('extra')) return false;
+    var b = document.createElement('button');
+    b.id = 'extra'; b.type = 'button'; b.textContent = '额外按钮';
+    document.body.insertBefore(b, document.body.firstChild);
     return true;
   };
 })();
