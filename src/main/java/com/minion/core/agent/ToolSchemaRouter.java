@@ -30,6 +30,13 @@ public final class ToolSchemaRouter {
     /** 上一次 refresh 时序列化出来的完整 schema 集合的 token 估算；缓存命中时直接复用。
      *  refresh() 仍会序列化一次算 SHA-256 摘要；这里消除的是 select() 中原先第二次重复序列化与 TokenCounter.estimate。 */
     private int cachedBeforeTokens=-1;
+    public static boolean isHeavyToolName(String name) {
+        if(name==null)return false;
+        String key=name.trim().toLowerCase(Locale.ROOT);
+        return OFFICE.contains(key)||DATABASE.contains(key)||BROWSER.contains(key)||COMPUTER_USE.contains(key)
+                ||"artwork".equals(key)||"chart".equals(key)||"codeindex".equals(key);
+    }
+    public synchronized Set<String> requestedNames(){return new LinkedHashSet<String>(requested);}
     public synchronized void reset(){requested.clear();}
     public synchronized void remember(String name){
         if(name==null)return;

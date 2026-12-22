@@ -33,6 +33,12 @@ public final class ComputerUseSession {
     private String pauseReason = "", resumeToken = "", uncertainAction = "";
     private long takeoverExpiresAt;
     private Grant grant;
+    private final DesktopClosedLoopSupport.CancelGate cancelGate = new DesktopClosedLoopSupport.CancelGate();
+    private final DesktopClosedLoopSupport.Metrics closedLoopMetrics = new DesktopClosedLoopSupport.Metrics();
+    /** 取消闸：真实 Esc/急停（stopExecution）置位；仅在新用户回合开始复位，同一回合内跨批次持续有效。 */
+    public DesktopClosedLoopSupport.CancelGate cancelGate() { return cancelGate; }
+    void resetCancelGateForNewUserTurn() { cancelGate.reset(); }
+    public DesktopClosedLoopSupport.Metrics closedLoopMetrics() { return closedLoopMetrics; }
     private volatile long settleAt;
     private volatile Sleeper settleSleeper = new Sleeper() {
         @Override public void sleep(long millis) throws InterruptedException { Thread.sleep(millis); }
@@ -411,6 +417,9 @@ public final class ComputerUseSession {
     synchronized void revokeGrant() { grant = null; }
 
     synchronized void stopExecution() {
+        // P2-5：Esc / emergencyStop 置位桌面取消闸，跨工具线程立即禁发后续 Window/ComputerBatch 写动作。
+        // 不在 endBatch 或新批次开头盲目复位；只在新用户回合开始（AgentLoop.prepareTurn 非 automatic）复位。
+        cancelGate.cancel();
         grant = null; invalidate();
         if (!resumeToken.isEmpty()) resumeToken = UUID.randomUUID().toString();
         takeoverExpiresAt = 0;

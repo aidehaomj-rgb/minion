@@ -45,6 +45,9 @@ public interface LlmClient {
     /** 返回指定内部角色使用的视图。普通客户端不区分角色，保持原行为。 */
     default LlmClient forRole(String role) { return this; }
 
+    /** 模型供应商标识（如 deepseek / qwen / sfm-agent）；不支持报告的实现返回 null。 */
+    default String providerName() { return null; }
+
     /** 中断进行中的请求（Ctrl+C / 用户打断） */
     default void cancel() { }
 

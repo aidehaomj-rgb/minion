@@ -47,7 +47,7 @@ import java.util.regex.PatternSyntaxException;
  * systemMessage、permissionDecision(allow/deny/ask)、updatedInput（须重新过输入校验与权限管线）。
  *
  * <p><b>退出码 2 = 阻断</b>，stderr 反馈模型。超时默认 600s（SessionEnd 1.5s）；启动失败/输出畸形/
- * 进程异常杀进程树并按 hooks.timeoutBehavior（仅 ask|deny，无 continue）处理；headless 由调用方
+ * 进程异常/超时杀进程树并固定按 ask 处理（hooks.timeoutBehavior 未接线不生效）；headless 由调用方
  * 把 ask 转 deny。同事件多 hook 并行，权限决策按最严格合并。Hook allow 不跳过任何工具自检、
  * safetyCheck 或宿主权限回调（PreToolUse 先于权限管线但只收紧不放宽）。
  *

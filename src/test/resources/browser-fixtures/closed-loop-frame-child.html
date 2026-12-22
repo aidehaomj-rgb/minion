@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>frame子页</title></head>
+<body>
+<div>子frame</div>
+<input id="shared" aria-label="共用标签" type="text">
+<input id="own" aria-label="本frame独有" type="text">
+<script>
+(function () {
+  var qs = location.search.substring(1).split('&');
+  var TAG = 't0', ROLE = 'A';
+  for (var i = 0; i < qs.length; i++) {
+    if (qs[i].indexOf('tag=') === 0) TAG = decodeURIComponent(qs[i].substring(4));
+    if (qs[i].indexOf('role=') === 0) ROLE = decodeURIComponent(qs[i].substring(5));
+  }
+  document.getElementById('own').setAttribute('aria-label', ROLE + '独有输入');
+  window.__frameWrites = 0;
+  window.addDup = function () {
+    if (document.getElementById('extraDup')) return true;
+    var el = document.createElement('input');
+    el.id = 'extraDup';
+    el.type = 'text';
+    el.setAttribute('aria-label', '共用标签');
+    document.body.appendChild(el);
+    return true;
+  };
+  var inputs = document.querySelectorAll('input');
+  for (var k = 0; k < inputs.length; k++) {
+    inputs[k].addEventListener('input', function (e) {
+      window.__frameWrites++;
+      try { fetch('/__report/bench', { method: 'POST', body: JSON.stringify({ tag: TAG, frameRole: ROLE, kind: 'type', id: e.target.id, value: e.target.value }) }); } catch (err) { }
+    });
+  }
+})();
+</script>
+</body>
+</html>

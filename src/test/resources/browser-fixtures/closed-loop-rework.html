@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>闭环返工夹具</title></head>
+<body>
+<h1>闭环返工夹具（2026-12-22 审查返工 P1-1 / P1-2）</h1>
+<p>
+  这些控件都是「动作发出去了、页面却没照做」，或者要重新观察之后才落得到的位置。页面把收到的每个输入事件和点击回传给测试
+  （POST /__report/rework）。没有密码框、没有登录控件、不引用任何外网资源。
+</p>
+<label>姓名 <input id="name" aria-label="姓名" type="text"></label>
+<!-- 空的 contenteditable：输入事件一来就取消，文字写不进去（回读是空的） -->
+<div id="reject" contenteditable="true" role="textbox" aria-label="被拒输入" aria-multiline="true"></div>
+<!-- 清不掉：清空的 input 事件一来就把原来的文字写回去 -->
+<div id="sticky" contenteditable="true" role="textbox" aria-label="清不掉" aria-multiline="true">未执行</div>
+<div id="sticky2" contenteditable="true" role="textbox" aria-label="要重观察" aria-multiline="true">请重观察后再试</div>
+<p>
+  <!-- 「保存草稿」按钮：window.replace('danger', '删除全部') 把它换成同名（aria-label 不变）、文字却变成「删除全部」的新按钮 -->
+  <button id="danger" aria-label="保存草稿" type="button">保存草稿</button>
+  <button id="confirm" aria-label="弹确认" type="button">弹确认</button>
+  <a id="dl" download="rework-report.csv" href="/report.csv">下载返工报表</a>
+</p>
+<div id="status">未操作</div>
+<div id="dlgOut">未弹窗</div>
+<script>
+(function () {
+  var TAG = 'r0';
+  var qs = location.search.substring(1).split('&');
+  for (var i = 0; i < qs.length; i++) { if (qs[i].indexOf('tag=') === 0) TAG = decodeURIComponent(qs[i].substring(4)); }
+  window.__businessWrites = 0;
+  // 被换下来的旧节点留一个引用：旧 ref 还解析得到，但已经不在页面上了
+  window.__replaced = [];
+  function post(obj) {
+    obj.tag = TAG;
+    try { fetch('/__report/rework', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) }); } catch (e) { }
+  }
+  // 监听都挂在 document 上（委托）：换上来的新节点同样生效
+  document.addEventListener('beforeinput', function (e) {
+    if (e.target.id !== 'reject') return;
+    window.__businessWrites++;
+    post({ kind: 'beforeinput', id: 'reject', inputType: e.inputType, data: e.data || '' });
+    e.preventDefault();
+  });
+  document.addEventListener('input', function (e) {
+    var t = e.target;
+    if (t.id === 'name') { window.__businessWrites++; post({ kind: 'type', id: 'name', value: t.value }); return; }
+    if (t.id === 'sticky' || t.id === 'sticky2') {
+      var original = t.id === 'sticky' ? '未执行' : '请重观察后再试';
+      window.__businessWrites++;
+      if (t.textContent !== original) t.textContent = original;
+      post({ kind: 'restore', id: t.id, value: original });
+    }
+  });
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    if (t.id === 'danger') {
+      window.__businessWrites++;
+      document.getElementById('status').textContent = '点了删除';
+      post({ kind: 'click', id: 'danger' });
+    } else if (t.id === 'confirm') {
+      var r = confirm('确认执行业务动作？');
+      document.getElementById('dlgOut').textContent = 'dlg:' + r;
+      post({ kind: 'confirm', value: r });
+    } else if (t.id === 'dl') {
+      document.getElementById('status').textContent = 'dl:started';
+      post({ kind: 'click', id: 'dl' });
+    }
+  });
+  // 把某个节点换成一个一样的新节点（同角色、同名字，后端节点号不同）：之前取的 ref / 快照版本从此过期。
+  // 给了 innerHtml 就换上新的内容（角色和名字不变，看得见的文字变了）
+  window.replace = function (id, innerHtml) {
+    var el = document.getElementById(id);
+    if (!el) return false;
+    window.__replaced.push(el);
+    var copy = el.cloneNode(true);
+    if (innerHtml !== undefined) copy.innerHTML = innerHtml;
+    el.parentNode.replaceChild(copy, el);
+    return true;
+  };
+  // 在页面最前面插一个按钮：后面控件的引用编号都往后挪一位
+  window.insertExtra = function () {
+    if (document.getElementById('extra')) return false;
+    var b = document.createElement('button');
+    b.id = 'extra'; b.type = 'button'; b.textContent = '额外按钮';
+    document.body.insertBefore(b, document.body.firstChild);
+    return true;
+  };
+})();
+</script>
+</body>
+</html>

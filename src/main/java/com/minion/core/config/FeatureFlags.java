@@ -160,6 +160,13 @@ public final class FeatureFlags {
             // ===== 2026-12-15 内网浏览器方案 BR13：右侧「浏览器」面板的实时画面 =====
             // 帧率上限（数值，不是开关）：面板开着时每秒最多交 2 帧给界面；到得更密的帧只回执不显示，省 CPU（Win7 老机器）
             {"browser.screencast.fps", "2", "内网浏览器方案-BR13", "新会话", false},
+            // ===== 2026-12-22 P0-A 任务状态恢复与 StopGate capability 路由 =====
+            {"recovery.ledger.enabled", "true", "P0-A", "立即", false},
+            {"recovery.autoRetry.maxAttempts", "1", "P0-A", "未接线（预留）", false},
+            {"recovery.ticketQuery.timeoutMs", "800", "P0-A", "未接线（预留）", false},
+            {"stopgate.capability.routing.enabled", "true", "P0-A", "立即", false},
+            {"stopgate.capability.isolatedReview", "auto", "P0-A", "立即", false},
+            {"stopgate.capability.sfmIsolatedUrl", "", "P0-A", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));
@@ -182,12 +189,15 @@ public final class FeatureFlags {
      *       mcp.trustedConcurrencyServers / session.cleanupPeriodDays：没有任何代码读；</li>
      *   <li>skills.shellInjection：技能能不能内联 shell 由技能来源决定（Skill.shellInjectionAllowed），不看这一项；</li>
      *   <li>glob.ccSemantics：没有任何代码读。</li>
+     *   <li>recovery.autoRetry.maxAttempts / recovery.ticketQuery.timeoutMs：生产只做账本观测、Esc 宿主事实提示与人工核对入口，
+     *       不自动查票、不自动重发非幂等动作（P2-1 裁决）；getter 仅为测试/预留保留，生产无调用。</li>
      * </ul>
      */
     static final java.util.Set<String> UNWIRED = Collections.unmodifiableSet(new java.util.HashSet<String>(
             java.util.Arrays.asList("hooks.enabled", "hooks.timeoutBehavior", "tools.maxConcurrency", "bash.autoBackground",
                     "bash.sessionEnv.enabled", "mcp.trustedConcurrencyServers", "skills.shellInjection",
-                    "session.cleanupPeriodDays", "glob.ccSemantics")));
+                    "session.cleanupPeriodDays", "glob.ccSemantics",
+                    "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs")));
 
     /** 这个开关有没有读取点（{@link #UNWIRED} 里的没有：设了不生效） */
     public static boolean wired(String key) { return !UNWIRED.contains(key); }
@@ -309,6 +319,8 @@ public final class FeatureFlags {
             if (BUDGET_KEY.equals(f.key) && strategy.budgetMasked)
                 sb.append("  [不生效：被 context.preservePrefixCache=true 压住，见上面「实际上下文策略」]");
             sb.append(String.format("%n"));
+            if (!wired(f.key))
+                sb.append(String.format("    %s%n", UnwiredFlagCatalog.describeForAdmin(f.key, config)));
             if (ignored != null) sb.append(String.format("%-34s   [企业锁定；已忽略：%s]%n", "", ignored));
         }
         return sb.toString();

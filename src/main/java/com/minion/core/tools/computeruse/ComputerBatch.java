@@ -22,6 +22,20 @@ public final class ComputerBatch implements Tool {
     private final BackgroundSettler backgroundSettler;
     private final long settleTimeoutMs;
     private final long backgroundSettleMs;
+    private volatile com.minion.core.tools.computeruse.ComputerUseConfig closedLoopConfig = new com.minion.core.tools.computeruse.ComputerUseConfig();
+    private volatile java.util.function.Consumer<com.minion.core.action.ActionEvent> actionEventListener;
+    private volatile long taskRevision;
+    public void setClosedLoopConfig(com.minion.core.tools.computeruse.ComputerUseConfig config) {
+        if (config != null) this.closedLoopConfig = config;
+    }
+    /**
+     * 可选 ActionEvent 监听器（默认 null = no-op）。当前供测试与后续显式装配使用，生产默认未挂 listener：
+     * 生产 ToolExecutor 的写动作账本已由 RecoverySupport 维护，再挂 listener 写同一账本会产生两套状态机重复记账。
+     * setTaskRevision 只在挂了 listener 时随事件带出，生产未挂 listener 时保持默认 0 不影响账本。
+     */
+    public void setActionEventListener(java.util.function.Consumer<com.minion.core.action.ActionEvent> listener) { this.actionEventListener = listener; }
+    /** 当前供测试与后续显式装配使用，生产默认未挂 listener 时未接线（见 setActionEventListener 注释）。 */
+    public void setTaskRevision(long revision) { this.taskRevision = revision; }
 
     public ComputerBatch(Map<String, Tool> tools, ComputerUseSession session) {
         this(tools, session, ActionSettler.desktop()::settle, ComputerBatch::defaultBackgroundSettle, 1500,
@@ -119,11 +133,21 @@ public final class ComputerBatch implements Tool {
         try {
         JsonArray done = new JsonArray();
         String status = "completed";
+        boolean loopClosed = closedLoopConfig.closedLoopDiagnostics;
+        long boundHwnd = loopClosed ? batchBoundHwnd(args, calls) : 0;
+        String boundObservation = loopClosed ? ToolArguments.text(args, "observationId", "").trim() : "";
         session.beginBatch();
         try {
             for (int i = 0; i < calls.length; i++) {
                 ToolCall call = calls[i];
                 String blocked = session.automationProblem();
+                if (session.cancelGate().isCancelled()) {
+                    String why = session.cancelGate().rejectionReason();
+                    rowCancelNotSent(done, i, calls, why);
+                    status = "cancelled";
+                    emitBatchEvent(i, call, com.minion.core.action.ActionStatus.NOT_SENT, "not_sent", why, "CANCELLED");
+                    notExecuted(done, i + 1, calls, why); break;
+                }
                 if (blocked != null || Thread.currentThread().isInterrupted()) {
                     status = blocked == null ? "cancelled" : "waiting_user";
                     notExecuted(done, i, calls, blocked == null ? "用户中断" : blocked); break;
@@ -134,12 +158,31 @@ public final class ComputerBatch implements Tool {
                     row.addProperty("status", "failed"); row.addProperty("ok", false); row.addProperty("output", dynamicProblem); done.add(row);
                     status = "failed"; notExecuted(done, i + 1, calls, "动态观察不可用"); break;
                 }
+                if (loopClosed && !call.tool.isReadOnly(call.args)) {
+                    String bindProblem = batchBindingProblem(call, boundHwnd, boundObservation);
+                    if (bindProblem != null) {
+                        row.addProperty("status", "failed"); row.addProperty("ok", false); row.addProperty("noSideEffect", true);
+                        row.addProperty("integrity", "BATCH_BINDING_REJECTED");
+                        row.addProperty("output", bindProblem); done.add(row);
+                        emitBatchEvent(i, call, com.minion.core.action.ActionStatus.NOT_SENT, "not_sent", bindProblem, "BATCH_BINDING_REJECTED");
+                        status = "failed"; notExecuted(done, i + 1, calls, "批次观察/窗口绑定校验未通过"); break;
+                    }
+                    if ("Window".equals(call.tool.name()) && call.args.has("ref")) {
+                        // P2-5：显式传入 reobserve（含 false 或非布尔标量）不覆盖；仅未传时按批次默认补 true。
+                        // WindowTool 内 ToolArguments.bool 对非布尔值回退 false，显式 false / 异常类型均走严格拒写。
+                        if (!call.args.has("reobserve")) call.args.addProperty("reobserve", true);
+                        if (boundHwnd > 0) call.args.addProperty("batchHwnd", Long.toString(boundHwnd));
+                    }
+                }
                 try {
                     boolean background = backgroundStep(call);
                     long backgroundHwnd = background ? targetHandle(call.args) : 0;
                     ToolResult result = call.tool.execute(call.args);
                     row.addProperty("status", result.ok ? "executed" : "failed");
                     row.addProperty("ok", result.ok); row.addProperty("output", brief(result.output));
+                    String integrity = integrityIn(result.output);
+                    if (integrity != null) row.addProperty("integrity", integrity);
+                    if (!result.ok) row.addProperty("noSideEffect", result.noSideEffect);
                     done.add(row);
                     if (!result.ok) { status = "failed"; notExecuted(done, i + 1, calls, "前一步失败"); break; }
                     boolean settled = true;
@@ -161,6 +204,7 @@ public final class ComputerBatch implements Tool {
             }
         } finally { session.endBatch(); }
         JsonObject report = new JsonObject(); report.addProperty("status", status); report.add("steps", done);
+        report.addProperty("hint", "可选顶层 hwnd 指定批次绑定窗口（显式顶层 observationId 绑定同一观察）；步骤 args.reobserve 默认 true 可显式 false 严格拒写");
         ToolResult state = trailingState(kind, status, args);
         if (state != null) {
             JsonObject carried = new JsonObject(); carried.addProperty("kind", kind); carried.addProperty("ok", state.ok);
@@ -213,6 +257,71 @@ public final class ComputerBatch implements Tool {
         if (tool == null || !("Mouse".equals(name) || "Keyboard".equals(name) || "Window".equals(name) || "Screen".equals(name)))
             return ToolCall.invalid("只允许已装配的 Mouse/Keyboard/Window/Screen");
         return new ToolCall(tool, step.getAsJsonObject("args").deepCopy());
+    }
+
+    /** 批次强绑定窗口只认调用方显式传的顶层 hwnd；未传时不拿首步观察推断单窗约束去误拦跨窗步骤（P2-5）。 */
+    private long batchBoundHwnd(JsonObject args, ToolCall[] calls) {
+        String raw = ToolArguments.text(args, "hwnd", "").trim();
+        if (!raw.isEmpty()) {
+            try { return raw.startsWith("0x") || raw.startsWith("0X") ? Long.parseUnsignedLong(raw.substring(2), 16) : Long.parseLong(raw); }
+            catch (RuntimeException bad) { return -1; }
+        }
+        return 0;
+    }
+
+    private String batchBindingProblem(ToolCall call, long boundHwnd, String boundObservation) {
+        if (boundHwnd < 0) return "批次 hwnd 参数非法，未执行";
+        if ("Window".equals(call.tool.name())) {
+            String stepHwndRaw = ToolArguments.text(call.args, "hwnd", "").trim();
+            if (!stepHwndRaw.isEmpty() && boundHwnd > 0) {
+                try {
+                    long stepHwnd = stepHwndRaw.startsWith("0x") || stepHwndRaw.startsWith("0X")
+                            ? Long.parseUnsignedLong(stepHwndRaw.substring(2), 16) : Long.parseLong(stepHwndRaw);
+                    if (stepHwnd != boundHwnd) return "批次窗口绑定保护：步骤 hwnd=0x" + Long.toHexString(stepHwnd)
+                            + " 与批次绑定 hwnd=0x" + Long.toHexString(boundHwnd) + " 不一致，未发出动作（NOT_SENT）";
+                } catch (RuntimeException bad) { return "步骤 hwnd 非法，未执行"; }
+            }
+            String stepObsId = ToolArguments.text(call.args, "observationId", "").trim();
+            if (!stepObsId.isEmpty()) {
+                ComputerUseSession.Observation obs = session.observation(stepObsId);
+                if (obs != null && obs.targetHandle > 0 && boundHwnd > 0 && obs.targetHandle != boundHwnd)
+                    return "批次观察绑定保护：步骤 observationId 属于另一窗口（0x" + Long.toHexString(obs.targetHandle)
+                            + " ≠ 0x" + Long.toHexString(boundHwnd) + "），未发出动作（NOT_SENT）";
+                if (!boundObservation.isEmpty() && !boundObservation.equals(stepObsId) && call.args.has("ref"))
+                    return "批次观察 ID 绑定校验失败：步骤 observationId 与批次绑定观察不一致（观察已过期或跨观察），未执行（NOT_SENT）";
+            }
+        }
+        return null;
+    }
+
+    private void rowCancelNotSent(JsonArray done, int index, ToolCall[] calls, String why) {
+        ToolCall c = calls[index];
+        JsonObject row = new JsonObject();
+        row.addProperty("step", index + 1); row.addProperty("tool", c.tool.name());
+        row.addProperty("status", "failed"); row.addProperty("ok", false); row.addProperty("noSideEffect", true);
+        row.addProperty("output", why); row.addProperty("integrity", "CANCELLED");
+        done.add(row);
+    }
+
+    private void emitBatchEvent(int index, ToolCall call, com.minion.core.action.ActionStatus status, String readback, String reason, String integrity) {
+        if (actionEventListener == null) return;
+        try {
+            actionEventListener.accept(com.minion.core.action.ActionEvent.builder("batch-" + index + "-" + System.nanoTime())
+                    .taskRevision(taskRevision).toolName(call.tool.name()).target(ToolArguments.text(call.args, "action", ""))
+                    .status(status).summary(reason)
+                    .attribute("readback", readback).attribute("integrity", integrity)
+                    .attribute("batchStep", Integer.toString(index + 1)).build());
+        } catch (RuntimeException ignored) { }
+    }
+
+    private static String integrityIn(String output) {
+        if (output == null) return null;
+        int i = output.lastIndexOf("integrity=");
+        if (i < 0) return null;
+        String s = output.substring(i + 10);
+        int end = 0;
+        while (end < s.length() && (Character.isLetterOrDigit(s.charAt(end)) || s.charAt(end) == '_')) end++;
+        return end > 0 ? s.substring(0, end) : null;
     }
 
     private String resolveDynamic(JsonObject args) {

@@ -46,7 +46,8 @@ public class ConfigFactTableTest {
     /** 离线预设里写了、但对应开关没有读取点的键（设了不生效；清理预设另行决定） */
     static final Set<String> PRESET_NO_OP = new LinkedHashSet<String>(Arrays.asList(
             "bash.autoBackground", "bash.sessionEnv.enabled", "glob.ccSemantics", "hooks.enabled",
-            "hooks.timeoutBehavior", "session.cleanupPeriodDays", "tools.maxConcurrency"));
+            "hooks.timeoutBehavior", "session.cleanupPeriodDays", "tools.maxConcurrency",
+            "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs"));
 
     static {
         String budget = "模板值是出厂值；代码回落 0（不限）只在模板里也没有这个键时才用得上（自建 jar 漏打模板）。"
@@ -86,6 +87,10 @@ public class ConfigFactTableTest {
             NOT_READ_VIA_CONFIG.put(key, "JdkResolver 直接读（Boot 在 Config 之前运行，选 JVM 参数时还拿不到 Config）");
         NOT_READ_VIA_CONFIG.put("agent.task.tokenBudget",
                 "没有任何代码读它（V55 起取消累计 token 上限，留在模板里只为老文档引用）；清理候选");
+        NOT_READ_VIA_CONFIG.put("recovery.autoRetry.maxAttempts",
+                "预留未接线键（UNWIRED）：生产只做账本观测/宿主事实/人工核对，不自动重试；Config getter 仅测试/预留读取");
+        NOT_READ_VIA_CONFIG.put("recovery.ticketQuery.timeoutMs",
+                "预留未接线键（UNWIRED）：生产不自动查票；Config getter 仅测试/预留读取，隔离测试经显式传参构造查询器");
 
         CATALOG_CONSUMED_ELSEWHERE.put("permissions.managedOnly",
                 "RuleStore 直接解析企业策略 settings.json 的 permissions.managedOnly，只认企业层；/config 显示的值不代表它");

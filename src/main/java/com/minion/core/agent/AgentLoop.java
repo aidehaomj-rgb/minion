@@ -45,6 +45,9 @@ public class AgentLoop {
 
     /** W17 拆分：实现搬到了 SessionLifecycle，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final SessionLifecycle sessionLifecycle = new SessionLifecycle(this);
+    /** P0-A：宿主动作账本与中断恢复事实协作者（实现均在 RecoverySupport / ActionLedger） */
+    final RecoverySupport.Delegate p0Recovery = new RecoverySupport.Delegate(this);
+    public ActionLedger actionLedger() { return p0Recovery.ledger(); }
 
     /** W17 拆分：实现搬到了 ToolExecutor，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final ToolExecutor toolExecutor = new ToolExecutor(this);
@@ -150,6 +153,9 @@ public class AgentLoop {
     final Object steeringFence=new Object(), sessionSaveLock=new Object();
     long steeringEpoch;
     void advanceExecutionGeneration() { turnDriver.advanceExecutionGeneration(); }
+    /** P2-4：完成门禁本轮真实守卫上下文，供 SFM 能力路由（routeRootReview）读取，避免重算或硬编码。 */
+    volatile List<StopGate.Receipt> p0TurnReceipts;
+    volatile Boolean p0IsStopFinish, p0PrematureMidRunNarration, p0ChildDeliveryConfirmed;
     final ThreadLocal<ToolOwner> toolOwners=new ThreadLocal<ToolOwner>();
     static final class ToolOwner {
         final String sessionId,taskId;final long revision,generation;
@@ -685,7 +691,7 @@ public class AgentLoop {
             if(!expected.equals(jobs.ledgerPath().toAbsolutePath().normalize()))throw new java.io.IOException("作业账本归属已改变，未核查文件");
             return new RuntimeJobRecovery(jobs,allowed,root);
         }));
-        registry.register(new com.minion.core.tools.DiscoverToolsTool(registry,schemaRouter));
+        registry.register(new com.minion.core.tools.DiscoverToolsTool(registry,schemaRouter,this));
         // 模型热切换回归修复：lambda 写在构造器内，简单名 llm 会按作用域规则捕获「构造器形参」
         // （创建会话时的旧客户端引用），导致 setLlm 切模型后主 agent 用新模型、子 agent 仍用旧模型
         // （事故：选 qwen 却由子 agent 烧光 deepseek 额度并报 402 余额不足）。
@@ -2071,7 +2077,7 @@ public class AgentLoop {
     private ExecutionMode prepareTurn(boolean waitingFirstTask, String input, boolean forceNewTask, boolean automatic) {
         synchronized(steeringFence){steeringEpoch++;}
         advanceExecutionGeneration();
-        if(!automatic) interrupted = false;
+        if(!automatic) { interrupted = false; resetDesktopCancelGateForNewUserTurn(); }
         if(!automatic) synchronized(externalOpenedThisTurn){externalOpenedThisTurn.clear();}
         // 队列里的补充早于本次输入。先记入原任务，不能在 begin 之后反过来覆盖较新的用户要求。
         try { if(!waitingFirstTask) drainSupplements(); }
@@ -2283,6 +2289,8 @@ public class AgentLoop {
                 boolean childDeliveryConfirmed=snapshot.reviewedChildren==0
                         ||hasTaskCompleteMarker(candidate)
                         ||(turnHasSuccessfulWork && ReplyHeuristics.hasExplicitDeliveryConfirmation(visibleCandidate));
+                p0TurnReceipts=stopReceipts;p0IsStopFinish=isStopFinish;
+                p0PrematureMidRunNarration=prematureMidRunNarration;p0ChildDeliveryConfirmed=childDeliveryConfirmed;
                 boolean directModeAnswer=isStopFinish
                         && !prematureMidRunNarration
                         && !looksLikeInterruptedReply(visibleCandidate)
@@ -2949,6 +2957,7 @@ public class AgentLoop {
                 }
                 if(workspace.inWorktree())dynamicControl.append("\n\n").append(worktreeScopeNote());   // 切入 worktree 期间每次请求都交代清楚
                 if(preservePrefix&&!memoryIndex.isEmpty())dynamicControl.append("\n\n[已验证项目与全局记忆索引；使用前必须核对当前文件]\n").append(memoryIndex);
+                p0Recovery.appendHostFactsControl(dynamicControl); // P0-A：尾部追加未汇报宿主事实
                 appendRequestControl(request,dynamicControl.toString());
                 final int requestEstimatedTokens = TokenCounter.estimateMessages(request);
                 final boolean requestWithoutThinking = nextRequestWithoutThinking;
@@ -3184,6 +3193,14 @@ public class AgentLoop {
             Tool control = registry == null ? null : registry.get("ComputerControl");
             if (control instanceof com.minion.core.tools.computeruse.ComputerControl)
                 ((com.minion.core.tools.computeruse.ComputerControl) control).endTurn();
+        } catch (Throwable ignored) { }
+    }
+    /** 新一轮非自动用户回合复位上一轮 Esc 置位的桌面 CancelGate；同回合内新批次与自动续跑不复位。 */
+    private void resetDesktopCancelGateForNewUserTurn() {
+        try {
+            Tool control = registry == null ? null : registry.get("ComputerControl");
+            if (control instanceof com.minion.core.tools.computeruse.ComputerControl)
+                ((com.minion.core.tools.computeruse.ComputerControl) control).beginUserTurn();
         } catch (Throwable ignored) { }
     }
     // ==================== W17 拆分：给协作者用的入口 ====================

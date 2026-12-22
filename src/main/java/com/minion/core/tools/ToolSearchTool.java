@@ -6,7 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * ToolSearch 工具（v2.4 §5.4/§3.6，toolsearch.enabled 默认 false）：
+ * ToolSearch 工具（v2.4 §5.4/§3.6，toolsearch.enabled 默认 true）：
  * 纯本地词法打分（{@link ToolSearchScorer}），query 支持 select:名 直选；
  * 命中返回名字+描述+完整 schema（模型据此使用；延迟 schema 剥离待 token 节省实测
  * ≥40% 后启用）。ToolSearch 自身永不延迟。

@@ -313,6 +313,8 @@ final class ToolExecutor {
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
                 return result;
             }
+            args = com.minion.core.tools.ToolArgumentPreprocess.apply(tool, args,
+                    agentLoop.confirmGate == null ? null : agentLoop.confirmGate.config());
             // §2.1 输入校验在权限门禁之前：参数不合声明的调用直接拒绝，不弹确认卡
             ToolResult invalidInput = invalidInput(tool, args);
             if (invalidInput != null) {
@@ -370,6 +372,7 @@ final class ToolExecutor {
             AgentRunBudget answerWaitBudget="AskUserQuestion".equals(call.name)?agentLoop.runBudget:null;
             if(databaseWait){agentLoop.session.taskState.runtimePhase="waiting_external";agentLoop.ui.onExternalWaitChanged(true,call.id);}
             if(answerWaitBudget!=null)answerWaitBudget.userWait(true);
+            String p0LedgerAction = RecoverySupport.beforeToolExecution(agentLoop, tool, call, args, owner); // P0-A
             try {
                 owner.toolCwds.put(call,agentLoop.workspace.cwd());
                 // 内网浏览器方案 BR16：是 BrowserAction（流程里的每一步要先过门禁）才把门禁记到这条线程上，跑完就清；别的工具原样执行
@@ -392,6 +395,7 @@ final class ToolExecutor {
                     if(owner.current(agentLoop)){agentLoop.session.taskState.runtimePhase=null;agentLoop.ui.onExternalWaitChanged(false,call.id);}
                 }
             }
+            RecoverySupport.afterToolExecution(agentLoop, p0LedgerAction, result); // P0-A：回执观察记账
             // 内网浏览器方案 BR18：没人看着的回合里，浏览器这一次没做成的原因要是「没有人就做不到」的那几类（起不来 / 停下来等人 /
             // 危险点击没人点头），记下来——回合结束时按失败记、通知用户。先记下的留着（最早的那个原因）；别的失败模型自己会想办法
             if(agentLoop.scheduledBrowser&&!result.ok&&com.minion.core.tools.browser.BrowserUnattended.browserTool(tool)){
@@ -538,7 +542,8 @@ final class ToolExecutor {
             return ToolResult.errorWithoutSideEffects("Hook 阻断（PreToolUse）: " + ccPre.reason);
         }
         if (ccPre.updatedInput != null) {
-            args = ccPre.updatedInput;
+            args = com.minion.core.tools.ToolArgumentPreprocess.apply(tool, ccPre.updatedInput,
+                    agentLoop.confirmGate == null ? null : agentLoop.confirmGate.config());
             // Hook 改写过的参数同样要先过输入校验
             ToolResult rewrittenInvalid = invalidInput(tool, args);
             if (rewrittenInvalid != null) {
@@ -651,7 +656,9 @@ final class ToolExecutor {
     }
 
     private ToolResult admitNested(Tool tool, JsonObject[] argsInOut) throws InterruptedException {
-        JsonObject args = argsInOut[0];
+        JsonObject args = com.minion.core.tools.ToolArgumentPreprocess.apply(tool, argsInOut[0],
+                agentLoop.confirmGate == null ? null : agentLoop.confirmGate.config());
+        argsInOut[0] = args;
         ToolResult invalid = invalidInput(tool, args);
         if (invalid != null) return invalid;
         final ToolExecutionGuard.PreToolUseOutcome[] pre = new ToolExecutionGuard.PreToolUseOutcome[1];

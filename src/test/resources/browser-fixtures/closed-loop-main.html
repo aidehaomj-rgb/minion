@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>闭环主夹具</title></head>
+<body>
+<h1>闭环业务表单</h1>
+<label>姓名 <input id="name" aria-label="姓名" type="text"></label>
+<select id="city" aria-label="城市"><option value="bj">北京</option><option value="sh">上海</option></select>
+<label><input id="agree" aria-label="同意" type="checkbox">同意</label>
+<button id="gen" aria-label="生成回执" type="button">生成回执</button>
+<div id="receipt">未生成</div>
+<button id="confirmBtn" aria-label="弹确认" type="button">弹确认</button>
+<button id="alertBtn" aria-label="弹警告" type="button">弹警告</button>
+<div id="dlgOut">未弹窗</div>
+<div id="alertOut">无警告</div>
+<p><a id="safeDl" download="bench-report.csv" href="/report.csv">下载闭环报表</a></p>
+<p><a id="badDl" download="bench-bad.exe" href="/report.csv">下载可执行后缀</a></p>
+<div id="dlStatus">未下载</div>
+<script>
+(function () {
+  var qs = location.search.substring(1).split('&');
+  var TAG = 't0';
+  for (var i = 0; i < qs.length; i++) { if (qs[i].indexOf('tag=') === 0) TAG = decodeURIComponent(qs[i].substring(4)); }
+  window.__businessWrites = 0;
+  window.__submitCount = 0;
+  var seq = 0;
+  function post(obj) {
+    obj.tag = TAG;
+    try { fetch('/__report/bench', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) }); } catch (e) { }
+  }
+  document.getElementById('name').addEventListener('input', function (e) {
+    window.__businessWrites++;
+    post({ kind: 'type', id: 'name', value: e.target.value, len: e.target.value.length });
+  });
+  document.getElementById('city').addEventListener('change', function (e) {
+    window.__businessWrites++;
+    post({ kind: 'select', id: 'city', value: e.target.value });
+  });
+  document.getElementById('agree').addEventListener('change', function (e) {
+    window.__businessWrites++;
+    post({ kind: 'check', id: 'agree', checked: e.target.checked });
+  });
+  document.getElementById('gen').addEventListener('click', function () {
+    window.__businessWrites++;
+    window.__submitCount++;
+    seq++;
+    var ticket = 'TKT-' + seq + '-' + String(Date.now()).slice(-6);
+    document.getElementById('receipt').textContent = '已办结 回执号：' + ticket;
+    post({ kind: 'submit', ticket: ticket, submitCount: window.__submitCount });
+  });
+  document.getElementById('confirmBtn').addEventListener('click', function () {
+    var r = confirm('确认执行业务动作？');
+    document.getElementById('dlgOut').textContent = 'dlg:' + r;
+    window.__businessWrites++;
+    post({ kind: 'confirm', value: r });
+  });
+  document.getElementById('alertBtn').addEventListener('click', function () {
+    alert('提示信息');
+    document.getElementById('alertOut').textContent = 'alert-done';
+    post({ kind: 'alertDone' });
+  });
+  document.getElementById('safeDl').addEventListener('click', function () {
+    document.getElementById('dlStatus').textContent = 'dl:safe';
+    post({ kind: 'download', which: 'safe' });
+  });
+  document.getElementById('badDl').addEventListener('click', function () {
+    document.getElementById('dlStatus').textContent = 'dl:bad';
+    post({ kind: 'download', which: 'bad' });
+  });
+})();
+</script>
+</body>
+</html>

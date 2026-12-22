@@ -44,7 +44,9 @@ final class ComputerUseInfoDialog {
         safety.setWrapText(true);
         VBox rows = new VBox(10);
         rows.setPadding(PluginUi.padding());
-        rows.getChildren().addAll(note,
+        Label defaultsNote = new Label(defaultsSummaryText(c));
+        defaultsNote.setWrapText(true);
+        rows.getChildren().addAll(note, defaultsNote,
                 row("截图长边上限:", c.maxScreenshotEdgeSafe() + " px（合法范围 400–4000，越界按 1280）"),
                 row("点击间隔:", c.clickDelayMsSafe() + " ms（鼠标移到位到按下，给界面留反应时间）"),
                 row("剪贴板恢复延迟:", c.clipboardRestoreDelayMsSafe() + " ms（粘贴完把原剪贴板内容写回去）"),
@@ -57,6 +59,18 @@ final class ComputerUseInfoDialog {
                         + " 项，deniedApps=" + (c.deniedApps == null ? 0 : c.deniedApps.size()) + " 项；空名单不限制"),
                 safety);
         return rows;
+    }
+
+    /** 出厂默认与当前生效值说明（纯静态文案，不建 JavaFX 控件，可在无 toolkit 的单测中调用） */
+    static String defaultsSummaryText(ComputerUseConfig config) {
+        ComputerUseConfig d = new ComputerUseConfig();
+        ComputerUseConfig c = config == null ? d : config;
+        return "当前出厂默认：桌面关闭（enabled=" + d.enabled + "）、边框提示子开关开（borderOverlayEnabled=" + d.borderOverlayEnabled
+                + "，仅桌面启用且环境匹配时生效）、多屏关（multiMonitorEnabled=" + d.multiMonitorEnabled + "）、动作后读回 "
+                + d.postActionReadback + "、闭环诊断 " + d.closedLoopDiagnostics + "；浏览器默认启用。当前生效：桌面"
+                + (c.enabled ? "启用" : "关闭") + "、边框提示子开关" + (c.borderOverlayEnabled ? "开" : "关") + "、多屏"
+                + (c.multiMonitorEnabled ? "开" : "关") + "、动作后读回" + (c.postActionReadback ? "开" : "关") + "、闭环诊断"
+                + (c.closedLoopDiagnostics ? "开" : "关") + "。显式保存的设置优先。";
     }
 
     private static Region row(String label, String value) {

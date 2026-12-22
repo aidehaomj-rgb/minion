@@ -108,6 +108,29 @@ public final class WindowTool implements Tool {
         @Override public boolean belongs(int x, int y, Pointer root) { return Win32Gui.pointBelongsTo(x, y, root); }
     };
     long uiaTimeoutMs = UiaBridge.DEFAULT_TIMEOUT_MS;
+    private volatile ComputerUseConfig closedLoopConfig = new ComputerUseConfig();
+    private volatile java.util.function.Consumer<com.minion.core.action.ActionEvent> actionEventListener;
+    private volatile DesktopIntegrityClassifier.IntegrityPeer integrityPeerOverride;
+    private volatile boolean integrityBlockUnknown;
+    private volatile DesktopIntegrityClassifier.Result lastIntegrityCheck;
+    private volatile long taskRevision;
+    public void setClosedLoopConfig(ComputerUseConfig config) { if (config != null) this.closedLoopConfig = config; }
+    public ComputerUseConfig closedLoopConfig() { return closedLoopConfig; }
+    /**
+     * 可选 ActionEvent 监听器（默认 null = no-op）。当前供测试与后续显式装配使用，生产默认未挂 listener：
+     * 生产 ToolExecutor 的写动作账本已由 RecoverySupport 维护，再挂 listener 写同一账本会产生两套状态机重复记账。
+     * setTaskRevision 只在挂了 listener 时随事件带出，生产未挂 listener 时保持默认 0 不影响账本。
+     */
+    public void setActionEventListener(java.util.function.Consumer<com.minion.core.action.ActionEvent> listener) { this.actionEventListener = listener; }
+    public java.util.function.Consumer<com.minion.core.action.ActionEvent> actionEventListener() { return actionEventListener; }
+    public void setIntegrityPeer(DesktopIntegrityClassifier.IntegrityPeer peer) { this.integrityPeerOverride = peer; this.integrityBlockUnknown = peer != null; }
+    public void setIntegrityBlockUnknown(boolean block) { this.integrityBlockUnknown = block; }
+    public DesktopIntegrityClassifier.Result lastIntegrityCheck() { return lastIntegrityCheck; }
+    /** 当前供测试与后续显式装配使用，生产默认未挂 listener 时未接线（见 setActionEventListener 注释）。 */
+    public void setTaskRevision(long revision) { this.taskRevision = revision; }
+    private DesktopIntegrityClassifier.IntegrityPeer activeIntegrityPeer() {
+        return integrityPeerOverride != null ? integrityPeerOverride : DesktopIntegrityClassifier.defaultPeer();
+    }
 
     public WindowTool() { this(new ComputerUseSession(), new UiaBridge(), ROBOT_CLICKER); }
     public WindowTool(ComputerUseSession session, UiaClient uia) { this(session, uia, ROBOT_CLICKER); }
@@ -219,6 +242,13 @@ public final class WindowTool implements Tool {
             return ToolResult.errorWithoutSideEffects("background 参数必须是布尔标量（true/false），不接受数组 / 对象；未执行");
         if (background && !"ui_tree".equals(action) && !"ui_find".equals(action) && !WAIT_ACTIONS.contains(action) && !CONTROL_ACTIONS.contains(action))
             return ToolResult.errorWithoutSideEffects("动作 " + action + " 不支持 background=true 后台静默（窗口布局写动作会改变窗口状态）；未执行");
+        if (!isReadOnly(args) && session.cancelGate().isCancelled()) {
+            if (!closedLoopConfig.closedLoopDiagnostics)
+                return ToolResult.errorWithoutSideEffects(session.cancelGate().rejectionReason());
+            DesktopClosedLoopSupport.Outcome cancel = DesktopClosedLoopSupport.Outcome.notSent(session.cancelGate().rejectionReason(), "");
+            return cancel.attach(ToolResult.errorWithoutSideEffects(session.cancelGate().rejectionReason()),
+                    null, taskRevision, "Window", action, str(args, "hwnd"), bgFlag(background), null, actionEventListener);
+        }
         if ("ui_tree".equals(action) || "ui_find".equals(action)) return uiTree(args);
         if (WAIT_ACTIONS.contains(action)) return waitAction(action, args);
         if (CONTROL_ACTIONS.contains(action)) {
@@ -663,7 +693,7 @@ public final class WindowTool implements Tool {
             if (sb.length() > TREE_OUTPUT_LIMIT) { sb.append("…（控件太多，已截断；可减小 depth 或 maxControls）\n"); break; }
             entryLine(sb, e);
         }
-        return sb.append("操作：click_control 点控件中心，ui_invoke 调用控件，ui_set_value 填入 value；都带上本 observationId 与 ref。")
+        return sb.append("操作：click_control 点控件中心，ui_invoke 调用控件，ui_set_value 填入 value；都带上本 observationId 与 ref；过期ref可选reobserve=true同窗口唯一重绑后执行。")
                 .toString();
     }
 
@@ -811,22 +841,56 @@ public final class WindowTool implements Tool {
         return sb.toString();
     }
 
+    private static boolean bgFlag(Boolean b) { return b != null && b; }
+
     private ToolResult controlAction(String action, JsonObject args) {
+        lastIntegrityCheck = null;
+        DesktopClosedLoopSupport.Outcome[] box = new DesktopClosedLoopSupport.Outcome[1];
+        boolean[] reobservedBox = new boolean[] {false};
+        ToolResult result = controlActionInner(action, args, box, reobservedBox);
+        if (closedLoopConfig.closedLoopDiagnostics && ToolArguments.bool(args, "reobserve", false)
+                && !reobservedBox[0] && result != null && !result.ok && result.output != null
+                && (result.output.contains("控件已变化") || result.output.contains("control changed")
+                    || result.output.contains("control not found") || result.output.contains("没有对应的控件树"))) {
+            Tree t = tree;
+            String obs = str(args, "observationId");
+            Entry entry = t == null ? null : t.find(normalizeRef(str(args, "ref")));
+            Boolean bg = backgroundValue(args);
+            box[0] = null;
+            result = reobserveControl(action, args, t, entry, Boolean.TRUE.equals(bg),
+                    parseHandleOrZero(str(args, "batchHwnd")), box, reobservedBox);
+        }
+        return finishControlClosedLoop(action, args, result, box[0], reobservedBox[0]);
+    }
+
+    private ToolResult controlActionInner(String action, JsonObject args, DesktopClosedLoopSupport.Outcome[] box,
+                                          boolean[] reobservedBox) {
+        if (session.cancelGate().isCancelled())
+            return ToolResult.errorWithoutSideEffects(session.cancelGate().rejectionReason());
         Boolean background = backgroundValue(args);
         if (background == null)
             return ToolResult.errorWithoutSideEffects("background 参数必须是布尔标量（true/false），不接受数组 / 对象；未执行");
         boolean bg = background;
+        long batchHwnd = parseHandleOrZero(str(args, "batchHwnd"));
         String observationId = str(args, "observationId");
         String ref = normalizeRef(str(args, "ref"));
         if (observationId.isEmpty())
             return ToolResult.error("需要 observationId：先 Window(action=ui_tree) 读控件树，再用它返回的 observationId");
         if (ref.isEmpty()) return ToolResult.error("需要 ref（ui_tree 里的 @c1、@c2…）");
         Tree t = tree;
-        if (t == null || !t.observationId.equals(observationId))
-            return ToolResult.error("这个 observationId 没有对应的控件树（已被之后的截图或操作取代）：请重新 Window(action=ui_tree)");
-        Entry entry = t.find(ref);
-        if (entry == null) return ToolResult.error("ref " + ref + " 不在这次控件树里（当前树共 " + t.entries.size()
-                + " 个控件；编号跨快照稳定、不保证连续，请从最近一次 ui_tree / ui_find 结果选取 ref）");
+        boolean treeMismatch = t == null || !t.observationId.equals(observationId);
+        Entry entry = t == null ? null : t.find(ref);
+        if (treeMismatch || entry == null) {
+            if (closedLoopConfig.closedLoopDiagnostics && ToolArguments.bool(args, "reobserve", false))
+                return reobserveControl(action, args, t, entry, bg, batchHwnd, box, reobservedBox);
+            if (treeMismatch)
+                return ToolResult.error("这个 observationId 没有对应的控件树（已被之后的截图或操作取代）：请重新 Window(action=ui_tree)");
+            return ToolResult.error("ref " + ref + " 不在这次控件树里（当前树共 " + t.entries.size()
+                    + " 个控件；编号跨快照稳定、不保证连续，请从最近一次 ui_tree / ui_find 结果选取 ref）");
+        }
+        if (batchHwnd > 0 && t.handle != batchHwnd)
+            return ToolResult.errorWithoutSideEffects("批次窗口绑定保护：目标窗口句柄与批次绑定不一致（批次 0x"
+                    + Long.toHexString(batchHwnd) + "，本次 0x" + Long.toHexString(t.handle) + "），未发出动作");
         if (bg) {
             if ("click_control".equals(action))
                 return ToolResult.errorWithoutSideEffects("click_control 需要移动鼠标并依赖前台焦点，不支持 background=true 后台静默；请改用 ui_invoke / Pattern 动作或在前台执行");
@@ -837,13 +901,24 @@ public final class WindowTool implements Tool {
         }
         ComputerUseSession.Observation observation = session.observation(observationId);
         String invalid = remedy(bg ? session.validateBackground(observation, t.handle) : session.validate(observation));
-        if (invalid != null) return bg ? ToolResult.errorWithoutSideEffects(invalid) : ToolResult.error(invalid);
+        if (invalid != null) {
+            if (closedLoopConfig.closedLoopDiagnostics && ToolArguments.bool(args, "reobserve", false))
+                return reobserveControl(action, args, t, entry, bg, batchHwnd, box, reobservedBox);
+            return bg ? ToolResult.errorWithoutSideEffects(invalid) : ToolResult.error(invalid);
+        }
         if (!entry.enabled()) return ToolResult.error(label(entry) + " 当前是禁用的，未操作");
         if (bg) {
             String health = healthProblem(t.hwnd);
             if (health != null) return ToolResult.errorWithoutSideEffects(health);
         } else if (isHung.test(t.hwnd)) {
             return ToolResult.errorWithoutSideEffects("目标窗口无响应/假死（IsHungAppWindow=true），已拒绝控件操作；请等待程序恢复或交由人工处理");
+        }
+        if (closedLoopConfig.closedLoopDiagnostics) {
+            DesktopIntegrityClassifier.Result integrity = DesktopIntegrityClassifier.classify(
+                    t.handle, t.pid, bg, activeIntegrityPeer(), integrityBlockUnknown);
+            lastIntegrityCheck = integrity;
+            if (integrity.block)
+                return ToolResult.errorWithoutSideEffects(integrity.advice + "（完整性分类=" + integrity.code + "）");
         }
         String before = bg ? fingerprint() : "";
         ToolResult result;
@@ -858,8 +933,213 @@ public final class WindowTool implements Tool {
             else result = clickControl(t, entry, observation, action);
         } else result = clickControl(t, entry, observation, action);
         if (result != null && result.ok) session.markWriteAction();
-        if (bg) result = appendForegroundHint(result, before, fingerprint());
+        if (bg) {
+            String after = fingerprint();
+            if (before != null && !before.isEmpty() && !before.equals(after))
+                session.closedLoopMetrics().recordBackgroundForegroundChange();
+            result = appendForegroundHint(result, before, after);
+        }
+        box[0] = computeControlOutcome(action, entry, args, result, lastIntegrityCheck == null ? "" : lastIntegrityCheck.code);
         return result;
+    }
+
+    private DesktopClosedLoopSupport.Outcome computeControlOutcome(String action, Entry entry, JsonObject args,
+                                                                    ToolResult result, String integrityCode) {
+        String integrity = integrityCode == null ? "" : integrityCode;
+        boolean password = (entry != null && entry.control != null && entry.control.password)
+                || (result.output != null && result.output.contains("[password]"));
+        if (!result.ok) {
+            String msg = result.output == null ? "" : result.output;
+            JsonObject st = session.state();
+            String latch = str(st, "uncertainAction");
+            if (msg.contains("回读核验不一致") || msg.contains("回读解析失败") || !latch.isEmpty())
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                        com.minion.core.action.ActionStatus.UNKNOWN,
+                        "可能已发出（动作后结果不确定或回读不一致，已遵守不自动重发规则，交人工核对）", integrity);
+            if (result.noSideEffect || isPreDispatchFailure(msg))
+                return DesktopClosedLoopSupport.Outcome.notSent("未发出（预检/参数/观察或白名单校验拒绝）", integrity);
+            return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                    com.minion.core.action.ActionStatus.UNKNOWN,
+                    "可能已发出（动作调用失败且无法证明未生效，未自动重发）", integrity);
+        }
+        if (!closedLoopConfig.postActionReadback)
+            return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                    com.minion.core.action.ActionStatus.OBSERVED, "已发出（动作后读回开关已关闭，业务效果未独立回读）", integrity);
+        if ("ui_set_value".equals(action)) {
+            String value = ToolArguments.text(args, "value", "");
+            if (password)
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                        com.minion.core.action.ActionStatus.OBSERVED,
+                        "密码控件 [password] 写入调用已返回；绝不回读/回显密码值，业务写入长度待人工核验", integrity);
+            if (result.output != null && result.output.contains("与要填的内容不完全一致"))
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                        com.minion.core.action.ActionStatus.UNKNOWN, "WM_SETTEXT/EM_REPLACESEL 回读值与预期不一致（未自动重发）", integrity);
+            if (hasInlineValueOrRangeMatch(result)) {
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_VERIFIED,
+                        com.minion.core.action.ActionStatus.VERIFIED, "WM_SETTEXT/EM_REPLACESEL 写入后回读值一致（长度="
+                        + value.length() + "）", integrity);
+            }
+            if (entry.control != null && entry.control.supports("Value")) {
+                if (entry.control.hwnd != 0) {
+                    String rb = null;
+                    try { rb = text.get(new Pointer(entry.control.hwnd)); } catch (RuntimeException unreadable) { rb = null; }
+                    return DesktopClosedLoopSupport.valueWriteOutcome("ValuePattern+WM_GETTEXT", value, rb, rb != null).withIntegrity(integrity);
+                }
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                        com.minion.core.action.ActionStatus.OBSERVED, "ValuePattern SetValue 已返回（目标无 Win32 文本句柄可独立回读），业务值待确认", integrity);
+            }
+            return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                    com.minion.core.action.ActionStatus.OBSERVED, "写入调用已返回，业务效果待确认", integrity);
+        }
+        if ("ui_toggle".equals(action)) {
+            String bridgeField = readbackField(result.output);
+            String state = DesktopClosedLoopSupport.toggleReadbackState(bridgeField);
+            if (state != null)
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_VERIFIED,
+                        com.minion.core.action.ActionStatus.VERIFIED, "TogglePattern 回读 ToggleState=" + state, integrity);
+            return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                    com.minion.core.action.ActionStatus.OBSERVED, "TogglePattern 已调用返回，ToggleState 回读未识别", integrity);
+        }
+        if ("ui_select".equals(action)) {
+            Boolean selected = DesktopClosedLoopSupport.selectedReadback(readbackField(result.output));
+            if (Boolean.TRUE.equals(selected))
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_VERIFIED,
+                        com.minion.core.action.ActionStatus.VERIFIED, "SelectionItemPattern 回读 IsSelected=true", integrity);
+            if (Boolean.FALSE.equals(selected))
+                return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                        com.minion.core.action.ActionStatus.UNKNOWN, "SelectionItemPattern 回读 IsSelected=false（未自动重选）", integrity);
+            return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                    com.minion.core.action.ActionStatus.OBSERVED, "ui_select 已发出（已收到通道返回），IsSelected 未独立回读确认", integrity);
+        }
+        if ("ui_set_range".equals(action) && hasInlineValueOrRangeMatch(result))
+            return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_VERIFIED,
+                    com.minion.core.action.ActionStatus.VERIFIED, "RangeValuePattern 数值已设置且回读核验通过", integrity);
+        if ("ui_invoke".equals(action))
+            return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                    com.minion.core.action.ActionStatus.OBSERVED, "已发出（已观察到调用返回）/业务效果待确认", integrity);
+        return new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                com.minion.core.action.ActionStatus.OBSERVED, "动作已发出（宿主收到执行返回），业务效果待后续观察确认", integrity);
+    }
+
+    private static boolean hasInlineValueOrRangeMatch(ToolResult r) {
+        return r.output != null && (r.output.contains("，当前值=「") || r.output.contains("回读核验通过"));
+    }
+
+    private static String readbackField(String output) {
+        if (output == null) return "";
+        int i = output.lastIndexOf("回读=");
+        if (i < 0) return "";
+        String s = output.substring(i + 3);
+        int dot = s.indexOf("。 ");
+        if (dot < 0) dot = s.indexOf("。");
+        return dot >= 0 ? s.substring(0, dot) : s;
+    }
+
+    private static boolean isPreDispatchFailure(String msg) {
+        return msg.contains("未执行") || msg.contains("未操作") || msg.contains("未写入") || msg.contains("拒绝")
+                || msg.contains("需要 observationId") || msg.contains("需要 ref") || msg.contains("不在这次控件树里")
+                || msg.contains("没有对应的控件树") || msg.contains("不支持") || msg.contains("是菜单项")
+                || msg.contains("缺少有效的 UIA RuntimeId") || msg.contains("只读编辑框") || msg.contains("需要 value")
+                || msg.contains("太长") || msg.contains("NUL") || msg.contains("空字符") || msg.contains("已取消")
+                || msg.contains("未修改") || msg.contains("控件已变化") || msg.contains("窗口已不存在") || msg.contains("控件是只读")
+                || msg.contains("read-only") || msg.contains("control changed") || msg.contains("control not found")
+                || msg.contains("未发出") || msg.contains("完整性分类") || msg.contains("窗口绑定");
+    }
+
+    private ToolResult finishControlClosedLoop(String action, JsonObject args, ToolResult base,
+                                               DesktopClosedLoopSupport.Outcome specific, boolean reobserved) {
+        if (base == null || !closedLoopConfig.closedLoopDiagnostics) return base;
+        Tree t = tree;
+        String hwndHex = t != null ? hex(t.hwnd) : str(args, "hwnd");
+        String refText = normalizeRef(str(args, "ref"));
+        Entry entry = t != null && !refText.isEmpty() ? t.find(refText) : null;
+        boolean password = (entry != null && entry.control != null && entry.control.password)
+                || (base.output != null && base.output.contains("[password]"));
+        String integrity = lastIntegrityCheck == null ? "" : lastIntegrityCheck.code;
+        DesktopClosedLoopSupport.Outcome outcome = specific != null ? specific
+                : classifyNonControlEarlyResult(base, integrity);
+        String summary = (reobserved ? "reobserved=true（同窗口重观察重绑定后执行）；" : "") + outcome.summary;
+        DesktopClosedLoopSupport.Outcome effective = new DesktopClosedLoopSupport.Outcome(
+                outcome.readback, outcome.status, summary, outcome.integrity.isEmpty() ? integrity : outcome.integrity);
+        return effective.attach(base, java.util.UUID.randomUUID().toString(), taskRevision, "Window",
+                action + (refText.isEmpty() ? "" : " " + refText), hwndHex,
+                ToolArguments.bool(args, "background", false), password ? "true" : "false", actionEventListener);
+    }
+
+    private static DesktopClosedLoopSupport.Outcome classifyNonControlEarlyResult(ToolResult base, String integrity) {
+        return base.noSideEffect || isPreDispatchFailure(base.output == null ? "" : base.output)
+                ? DesktopClosedLoopSupport.Outcome.notSent("未发出（控件写动作预检未通过）", integrity)
+                : new DesktopClosedLoopSupport.Outcome(DesktopClosedLoopSupport.READBACK_UNCERTAIN,
+                        com.minion.core.action.ActionStatus.UNKNOWN, "未确认动作未生效（保守标 UNKNOWN，不自动重发）", integrity);
+    }
+
+    private static long parseHandleOrZero(String text) {
+        if (text == null || text.trim().isEmpty()) return 0;
+        Long v = parseHandle(text.trim());
+        return v == null ? 0 : v;
+    }
+
+    private ToolResult reobserveControl(String action, JsonObject args, Tree oldTree, Entry entry, boolean bg, long batchHwnd,
+                                        DesktopClosedLoopSupport.Outcome[] box, boolean[] reobservedBox) {
+        long targetHwnd = oldTree != null && oldTree.handle > 0 ? oldTree.handle : 0;
+        String argHwnd = str(args, "hwnd");
+        if (!argHwnd.isEmpty()) targetHwnd = parseHandleOrZero(argHwnd);
+        if (batchHwnd > 0 && targetHwnd != batchHwnd)
+            return ToolResult.errorWithoutSideEffects("窗口句柄与批次绑定目标不一致，拒绝跨窗口重观察写入（未发出，NOT_SENT）");
+        if (targetHwnd <= 0 || entry == null || entry.control == null)
+            return ToolResult.errorWithoutSideEffects("重观察缺少原控件身份或目标句柄（候选数=0），未发出动作");
+        Pointer targetPtr = new Pointer(targetHwnd);
+        try { if (!isWindow.test(targetPtr)) return ToolResult.errorWithoutSideEffects("目标窗口句柄已失效（IsWindow=false），重观察未写入"); }
+        catch (RuntimeException ignored) { }
+        if (isHung.test(targetPtr))
+            return ToolResult.errorWithoutSideEffects("目标窗口无响应/假死（IsHungAppWindow=true），重观察拒绝写入");
+
+        JsonObject treeArgs = new JsonObject();
+        treeArgs.addProperty("action", "ui_tree");
+        treeArgs.addProperty("hwnd", Long.toString(targetHwnd));
+        treeArgs.addProperty("prune", false);
+        ToolResult listed = uiTree(treeArgs);
+        if (!listed.ok)
+            return ToolResult.errorWithoutSideEffects("重观察读取控件树失败，未发出动作");
+        Tree fresh = tree;
+        if (fresh == null || fresh.handle != targetHwnd)
+            return ToolResult.errorWithoutSideEffects("重观察窗口句柄变化，拒绝跨窗写入（未发出，NOT_SENT）");
+        List<Entry> matches = matchReobservedControls(fresh, entry);
+        if (matches.size() != 1)
+            return ToolResult.errorWithoutSideEffects("重观察后目标不唯一或不存在（候选数=" + matches.size()
+                    + "，原控件「" + shorten(entry.name(), 30) + "」），未发出动作，绝不回退坐标点击");
+        Entry chosen = matches.get(0);
+        if (!chosen.enabled())
+            return ToolResult.errorWithoutSideEffects("重观察后唯一目标当前 disabled，未发出动作（候选数=1）");
+
+        JsonObject next = args.deepCopy();
+        next.addProperty("ref", chosen.ref);
+        next.addProperty("observationId", fresh.observationId);
+        next.addProperty("reobserve", false);
+        reobservedBox[0] = true;
+        return controlActionInner(action, next, box, reobservedBox);
+    }
+
+    private List<Entry> matchReobservedControls(Tree fresh, Entry original) {
+        List<Entry> byRid = new ArrayList<Entry>(), byAid = new ArrayList<Entry>(), byName = new ArrayList<Entry>();
+        UiaBridge.Control want = original.control;
+        String rid = UiaBridge.normalizeRuntimeId(want.runtimeId);
+        String aid = want.automationId == null ? "" : want.automationId;
+        for (Entry candidate : fresh.allEntries) {
+            if (candidate.control == null) continue;
+            UiaBridge.Control c = candidate.control;
+            if (!rid.isEmpty() && rid.equals(UiaBridge.normalizeRuntimeId(c.runtimeId)) && sameControlKind(original, candidate))
+                byRid.add(candidate);
+            if (!aid.isEmpty() && aid.equals(c.automationId == null ? "" : c.automationId)
+                    && want.typeId == c.typeId && safe(want.className).equals(safe(c.className)))
+                byAid.add(candidate);
+            if (safe(want.name).equals(safe(c.name)) && safe(want.controlType).equals(safe(c.controlType))
+                    && safe(want.className).equals(safe(c.className)))
+                byName.add(candidate);
+        }
+        if (!byRid.isEmpty()) return byRid;
+        if (!byAid.isEmpty()) return byAid;
+        return byName;
     }
 
     private ToolResult backgroundInvokeButton(Tree t, Entry entry) {

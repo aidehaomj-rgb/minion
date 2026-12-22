@@ -188,7 +188,10 @@ public class BrowserConfigDialog {
 
         VBox rows = new VBox(10);
         rows.setPadding(PluginUi.padding());
-        rows.getChildren().addAll(note, error, detected, listening,
+        Label defaultsNote = new Label(defaultsSummaryText(cfg));
+        defaultsNote.setWrapText(true);
+        defaultsNote.getStyleClass().add("msg-thinking");
+        rows.getChildren().addAll(note, defaultsNote, error, detected, listening,
                 PluginUi.row("运行方式:", attach),
                 PluginUi.row("浏览器路径:", pathBox),
                 PluginUi.row("调试端口:", port),
@@ -338,6 +341,17 @@ public class BrowserConfigDialog {
         return attach
                 ? "保存立即生效。附着模式只连接你自己启动的 Chrome（见下方启动指引），不启动也不关闭它；minion 第一次使用时会自己开一个页签，不动你已打开的页签"
                 : "保存立即生效；已打开的浏览器页面会被关闭";
+    }
+
+    /** 出厂默认与当前生效值说明（纯静态文案，不依赖 JavaFX 初始化；供弹窗与单测核对） */
+    public static String defaultsSummaryText(BrowserConfig config) {
+        BrowserConfig d = new BrowserConfig();
+        BrowserConfig c = config == null ? d : config;
+        return "当前出厂默认：浏览器启用（enabled=" + d.enabled + "）、网页脚本关（evalEnabled=" + d.evalEnabled
+                + "）、实时画面推流 " + d.screencast + "、动作后读回 " + d.postActionReadback + "、闭环诊断 " + d.closedLoopDiagnostics
+                + "；桌面默认关闭。当前生效：浏览器" + (c.enabled ? "启用" : "关闭") + "、网页脚本" + (c.evalEnabled ? "开" : "关")
+                + "、动作后读回" + (c.postActionReadback ? "开" : "关") + "、闭环诊断" + (c.closedLoopDiagnostics ? "开" : "关")
+                + "。显式保存的设置优先，路径为空首次调用在后台自动探测 Chrome。";
     }
 
     /** 弹窗顶上那行探测结果：版本、路径、比内网基线（109）老时给警告；没找到就说没找到并指路（本机有 Edge 时只提一句它在哪，不替用户选） */

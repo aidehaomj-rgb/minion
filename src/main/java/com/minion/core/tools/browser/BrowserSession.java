@@ -156,6 +156,8 @@ public class BrowserSession {
     }
     /** 发现到的页面 target：targetId → 记录。读线程写、别的线程读，所以用并发表 */
     private final ConcurrentMap<String, SeenPage> pages = new ConcurrentHashMap<String, SeenPage>();
+    /** 单调递增的观察代数：快照生成、主框架导航或快照失效时递增（供闭环回执绑定回查，只读）。 */
+    private final java.util.concurrent.atomic.AtomicLong observationEpoch = new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean discoveryOn;
     /** 每个页签「已经报告过的新窗口」报到什么时候（born 时间），免得同一个新窗口在每次结果里都出现 */
     private final Map<String, Long> popupsReportedUpTo = new LinkedHashMap<String, Long>();
@@ -248,7 +250,7 @@ public class BrowserSession {
     /** 闸口：用户正在接管就拒绝模型的动作（面板上用户亲手点的除外） */
     private void refuseDuringUserTakeover() throws IOException {
         if (!userTakeover || userDriving.get() != null) return;
-        throw new IOException("waiting_user: " + BrowserReliability.TAKEOVER_REASON
+        throw new NotDispatched("waiting_user: " + BrowserReliability.TAKEOVER_REASON
                 + "；只能由用户在右侧面板上点「继续」解除，不要用 resume、也不要换到别的页签操作");
     }
 
@@ -335,10 +337,14 @@ public class BrowserSession {
         forgetSettledInterrupted();
         refuseDuringUserTakeover();
         String where = tabUrl(current);
-        // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判
-        if (!where.isEmpty()) checkSitePolicy(where);
-        reliability().assertAutomaticAllowed();
-        if (!where.isEmpty()) checkLoginPage(where);
+        // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判。
+        // 闸口的三处拒绝都是写前预检（动作还没发出去），一律带 NotDispatched：工具层据此回 noSideEffect，不看报错文字
+        try {
+            if (!where.isEmpty()) checkSitePolicy(where);
+            reliability().assertAutomaticAllowed();
+            if (!where.isEmpty()) checkLoginPage(where);
+        } catch (NotDispatched alreadyTyped) { throw alreadyTyped; }
+        catch (IOException refused) { throw new NotDispatched(refused.getMessage()); }
     }
 
     /** 只查暂停 / 不确定闩锁（要看别的地址、或者本来就不碰页面的动作用）；用户正在接管时同样停下 */
@@ -620,7 +626,10 @@ public class BrowserSession {
      * 导航事件（读线程调，不能拿会话的锁）：记下页签主框架到了哪个地址。扁平化下跨进程 iframe 的会话也登记在 tabBySession 里，
      * 只认页签自己的会话；子框架的导航 CdpClient 已经不报了。
      */
+    public long observationEpoch() { return observationEpoch.get(); }
+
     private void noteNavigation(String sessionId, String url) {
+        observationEpoch.incrementAndGet();
         if (!flatten) {
             if (current != null) {
                 current.url = url;
@@ -642,6 +651,7 @@ public class BrowserSession {
         Tab tab = tabsById.get(targetId);
         if (tab != null && !url.isEmpty()) {
             if (!url.equals(tab.url)) {
+                observationEpoch.incrementAndGet();
                 tab.navigatedSinceSnapshot = true;
                 tab.focusStale = true;
             }
@@ -1448,6 +1458,7 @@ public class BrowserSession {
         Tab tab = current;
         if (tab == null) return;
         tab.accessibilitySnapshotVersion++;
+        observationEpoch.incrementAndGet();
         tab.accessibilitySnapshot = null;
         tab.navigatedSinceSnapshot = true;
         tab.focusStale = true;
@@ -2340,6 +2351,93 @@ public class BrowserSession {
     /** 当前页签的 targetId（直连的老路径上是空串） */
     public synchronized String currentTabId() { return current == null ? "" : current.targetId; }
 
+    /**
+     * 闭环只读回读：按 ref 在最新快照里找到 backendNodeId，在其原 frame 会话上做只读属性探针（不回写、不点按）。
+     * 密码框只回非空布尔与长度，绝不回传密码明文；节点已被替换找不到时回 found=false 由调用方降级判断。
+     */
+    synchronized JsonObject readbackRefNode(String ref) throws IOException {
+        Tab tab = current;
+        JsonObject out = new JsonObject();
+        AccessibilitySnapshot snapshot = tab == null ? null : tab.accessibilitySnapshot;
+        AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(ref);
+        if (target == null || target.backendNodeId == null) { out.addProperty("found", false); return out; }
+        String objectGroup = "minion-rb-" + UUID.randomUUID();
+        String frameSession = target.sessionFor(tab.sessionId);
+        try {
+            String objectId = resolveAxObject(target, objectGroup, frameSession);
+            String fn = "function(){var e=this;if(!e||!e.isConnected)return {found:false};"
+                    + "var it=e.tagName==='INPUT'?String(e.type||'').toLowerCase():'';var pw=it==='password';"
+                    + "var ce=!!e.isContentEditable;var v=pw?(e.value?'***':''):(ce?String(e.textContent||''):String(e.value==null?'':e.value));"
+                    + "return {found:true,password:pw,tag:String(e.tagName||''),type:it,value:v,"
+                    + "valueLength:(ce?String(e.textContent||'').length:String(e.value==null?'':e.value).length),"
+                    + "nonEmpty:v.length>0,checked:typeof e.checked==='boolean'?e.checked:null,"
+                    + "text:String(e.innerText||e.textContent||'').slice(0,800),disabled:!!(e.disabled||e.getAttribute('aria-disabled')==='true'),url:e.ownerDocument.location.href};}";
+            JsonObject r = callOn(objectGroup, frameSession, objectId, fn);
+            r.addProperty("ref", target.ref);
+            r.addProperty("frameRef", target.frameRef);
+            r.addProperty("role", target.role == null ? "" : target.role);
+            return r;
+        } finally {
+            release(objectGroup, frameSession);
+            release(objectGroup, tab.sessionId);
+        }
+    }
+
+    /**
+     * 受控重新观察（只重观察定位，不执行动作）：重新拉一份 ax_snapshot，在相同 frame 内按 role+name 找未禁用候选。
+     * 只有候选恰好 1 个且未禁用才回 ok=true 与新 ref/expectedVersion；0 个、多个或禁用都回 ok=false 与 candidateCount。
+     */
+    synchronized JsonObject reobserveRef(String ref) throws IOException {
+        JsonObject out = new JsonObject();
+        Tab tab = current;
+        AccessibilitySnapshot old = tab == null ? null : tab.accessibilitySnapshot;
+        AccessibilitySnapshot.Ref original = old == null ? null : old.resolve(ref);
+        if (original == null) {
+            out.addProperty("ok", false); out.addProperty("candidateCount", 0);
+            out.addProperty("reason", "原引用不在当前快照中，无法确认原 role/name 语义");
+            return out;
+        }
+        assertAutomaticAllowed();
+        String policyProblem = policyRefusal();
+        if (policyProblem != null && !policyProblem.isEmpty()) {
+            out.addProperty("ok", false); out.addProperty("candidateCount", 0);
+            out.addProperty("reason", "站点策略拒绝当前页面：" + policyProblem);
+            return out;
+        }
+        accessibilitySnapshot(false);
+        AccessibilitySnapshot fresh = tab.accessibilitySnapshot;
+        List<AccessibilitySnapshot.Ref> candidates = new ArrayList<AccessibilitySnapshot.Ref>();
+        String expectedRole = original.role == null ? "" : original.role.trim();
+        String expectedName = original.name == null ? "" : original.name.trim();
+        for (AccessibilitySnapshot.Ref r : fresh.refs()) {
+            String role = r.role == null ? "" : r.role.trim();
+            String name = r.name == null ? "" : r.name.trim();
+            boolean sameFrame = (original.frameId != null && !original.frameId.isEmpty() && original.frameId.equals(r.frameId))
+                    || (original.frameRef != null && original.frameRef.equals(r.frameRef));
+            if (sameFrame && role.equalsIgnoreCase(expectedRole) && name.equals(expectedName)) candidates.add(r);
+        }
+        out.addProperty("candidateCount", candidates.size());
+        out.addProperty("role", original.role == null ? "" : original.role);
+        out.addProperty("name", expectedName);
+        if (candidates.size() != 1) {
+            out.addProperty("ok", false);
+            out.addProperty("reason", "重观察后同 frame 同名候选数为 " + candidates.size() + "（要求恰好 1 个）");
+            return out;
+        }
+        AccessibilitySnapshot.Ref picked = candidates.get(0);
+        if (picked.disabled) {
+            out.addProperty("ok", false);
+            out.addProperty("reason", "重观察后唯一目标处于 disabled 状态");
+            return out;
+        }
+        out.addProperty("ok", true);
+        out.addProperty("ref", picked.ref);
+        out.addProperty("frame", picked.frameRef == null ? "" : picked.frameRef);
+        out.addProperty("expectedVersion", "ax-" + fresh.version());
+        out.addProperty("observationEpoch", observationEpoch.get());
+        return out;
+    }
+
     void notePopups(PopupWatch w, JsonObject out, boolean nativeInput) {
         if (w != null && current != null) notePopups(current, w, out, nativeInput);
     }
@@ -2715,6 +2813,7 @@ public class BrowserSession {
                 value(page, "title"), value(page, "url"), diff && sameDocument ? previous : null);
         noteFrameVersions(tab, snapshot);
         tab.accessibilitySnapshot = snapshot;
+        observationEpoch.incrementAndGet();
         tab.navigatedSinceSnapshot = false;
         tab.focusStale = false;
         tab.focusOutside = snapshot.focusOutside();
@@ -2931,7 +3030,7 @@ public class BrowserSession {
     }
 
     /** 动作还没发出去就确定不会执行（被遮挡、不是文件框、frame 已不在） */
-    private static final class NotExecuted extends IOException {
+    private static final class NotExecuted extends NotDispatched {
         NotExecuted(String reason) { super("AX 动作明确未执行: " + reason); }
     }
 
@@ -2975,7 +3074,7 @@ public class BrowserSession {
         String receiptSelector = text(args, "receiptSelector");
         if ("click".equals(action)) {
             if (receiptSelector.isEmpty())
-                throw new IOException("click 必须指定动作后 receiptSelector，禁止无回执提交");
+                throw new NotDispatched("click 必须指定动作后 receiptSelector，禁止无回执提交");
             JsonObject prior = receiptProbe(args, receiptSelector, false);
             if (BrowserReliability.matches(prior, text(args, "receiptText"))) {
                 JsonObject out = new JsonObject();
@@ -3017,7 +3116,7 @@ public class BrowserSession {
             String recorded = snapshot.frameVersion(target.frameId);
             String currentVersion = value(state, "docVersion");
             if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
-                throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
+                throw new StaleObservation("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
             plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value, appending);
             if (sideEffect) {
                 reliability().beginUncertain("ax_" + action + ":" + target.ref);
@@ -3085,7 +3184,8 @@ public class BrowserSession {
                     receiptSelector, target, snapshot, beforePage, objectGroup, frameSession, plan);
             deferredRelease = true;
             return waitingForDialog(pendingDialog.dialog, "ax_" + action);
-        } catch (NotExecuted e) {
+        } catch (NotDispatched e) {
+            // 写前预检拒绝原样往外带（类型就是「没发出」的证据，不能在这里重新包成普通 IOException）
             definiteNoExecution = true;
             throw e;
         } catch (IOException e) {
@@ -3115,8 +3215,26 @@ public class BrowserSession {
         FormFailure(String message) { super(message); }
     }
 
+    /**
+     * 写前预检拒绝（2026-12-22 审查返工 P1-1）：抛出它的那一处确定动作还没有发到页面上——闸口（暂停 / 不确定 / 接管 / 站点策略 / 登录页）、
+     * 参数、快照版本、引用解析、定位和预检阶段。已经发出动作（脚本点击、原生鼠标 / 按键 / insertText、页面里的清空）之后的失败
+     * 一律抛别的（{@link FormFailure} 或普通 IOException），哪怕文字上说「没写进去」「未执行」。
+     * 工具层只认它（和自己直接返回的 ToolResult.errorWithoutSideEffects）作为「没发出」的证据：闭环标 not_sent、结果带 noSideEffect、
+     * 账本记 not_sent；别的失败不看报错文字、也不看动作之后会话停没停，一律按「可能已发出」处理。
+     */
+    static class NotDispatched extends FormFailure {
+        private static final long serialVersionUID = 1L;
+        NotDispatched(String message) { super(message); }
+    }
+
+    /** 写前预检拒绝里的一种：绑定的是过期的观察（快照版本 / 页面版本变了，或者引用已经不在快照里）。reobserve=true 只对它做受控重观察 */
+    static final class StaleObservation extends NotDispatched {
+        private static final long serialVersionUID = 1L;
+        StaleObservation(String message) { super(message); }
+    }
+
     /** 阶段二活 DOM 复核没通过（免确认回车的实时焦点已漂移或不是安全多行文本域）：动作明确未执行、不挂不确定闩锁。 */
-    static final class EnterReviewFailure extends FormFailure {
+    static final class EnterReviewFailure extends NotDispatched {
         private static final long serialVersionUID = 1L;
         EnterReviewFailure(String message) { super(message); }
     }
@@ -3143,21 +3261,21 @@ public class BrowserSession {
         AccessibilitySnapshot snapshot = tab.accessibilitySnapshot;
         AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(text(args, "ref"));
         if (snapshot == null || target == null)
-            throw new IOException("ref 不存在或快照已失效；请先执行 action=ax_snapshot");
+            throw new StaleObservation("ref 不存在或快照已失效；请先执行 action=ax_snapshot");
         String expected = text(args, "expectedVersion");
         if (expected.isEmpty() && sideEffect)
-            throw new IOException("ref 动作需要 ax_snapshot 返回的 expectedVersion；未执行");
+            throw new NotDispatched("ref 动作需要 ax_snapshot 返回的 expectedVersion；未执行");
         if (!expected.isEmpty() && !expected.equals("ax-" + snapshot.version())
                 && !expected.equals(String.valueOf(snapshot.version())))
-            throw new IOException("stale_ax_snapshot: 页面快照已改变，请重新执行 ax_snapshot；未执行");
+            throw new StaleObservation("stale_ax_snapshot: 页面快照已改变，请重新执行 ax_snapshot；未执行");
         JsonObject beforePage = reliability().probe("", "", false);
         if (BrowserReliability.bool(beforePage, "authRequired")) {
             reliability().pause("检测到可见登录/验证码控件，需要人工接管");
-            throw new IOException(reliability().state().toString());
+            throw new NotDispatched(reliability().state().toString());
         }
         if (!snapshot.pageVersion().isEmpty()
                 && !snapshot.pageVersion().equals(text(beforePage, "pageVersion")))
-            throw new IOException("stale_page: AX 快照生成后页面已变化，请重新执行 ax_snapshot；未执行");
+            throw new StaleObservation("stale_page: AX 快照生成后页面已变化，请重新执行 ax_snapshot；未执行");
         AxContext c = new AxContext();
         c.tab = tab; c.snapshot = snapshot; c.target = target; c.beforePage = beforePage;
         return c;
@@ -3170,7 +3288,7 @@ public class BrowserSession {
         resolve.addProperty("objectGroup", objectGroup);
         JsonObject resolved = cmdInFrame(frameSession, "DOM.resolveNode", resolve);
         if (!resolved.has("object") || !resolved.getAsJsonObject("object").has("objectId"))
-            throw new IOException("AX ref 无法解析到 DOM 节点；未执行");
+            throw new NotDispatched("AX ref 无法解析到 DOM 节点；未执行");
         return resolved.getAsJsonObject("object").get("objectId").getAsString();
     }
 
@@ -3249,7 +3367,7 @@ public class BrowserSession {
             if (!"true".equals(value(state, "executed"))) throw new NotExecuted(value(state, "reason"));
             String recorded = c.snapshot.frameVersion(c.target.frameId), currentVersion = value(state, "docVersion");
             if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
-                throw new IOException("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
+                throw new StaleObservation("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
 
             String value = text(args, "value");
             int index = integer(args, "index", 0);
@@ -3357,8 +3475,8 @@ public class BrowserSession {
             tab.interrupted = was;
             deferredRelease = true;
             return waitingForDialog(pendingDialog.dialog, kind);
-        } catch (NotExecuted | FormFailure definite) {
-            if (uncertainStarted) reliability().finishUncertain();   // 结果是明确的：不留不确定闩锁
+        } catch (FormFailure definite) {   // 含写前预检拒绝（NotDispatched）：结果是明确的，不留不确定闩锁
+            if (uncertainStarted) reliability().finishUncertain();
             throw definite;
         } catch (IOException e) {
             if (uncertainStarted) {

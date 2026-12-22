@@ -16,9 +16,10 @@ final class BrowserReliability {
     private final JsonArray receipts = new JsonArray();
     BrowserReliability(BrowserSession session) { this.session = session; }
 
+    /** 闸口：动作还没发出去就拒绝，带 NotDispatched（工具层据此回 noSideEffect，不看报错文字） */
     void assertAutomaticAllowed() throws IOException {
         if (!pauseReason.isEmpty() || !uncertain.isEmpty())
-            throw new IOException("waiting_user: " + pauseReason + (uncertain.isEmpty() ? "" : "；动作回执不确定: " + uncertain)
+            throw new BrowserSession.NotDispatched("waiting_user: " + pauseReason + (uncertain.isEmpty() ? "" : "；动作回执不确定: " + uncertain)
                     + "；禁止自动重放，请执行 BrowserAction status / resume 核对");
     }
 
@@ -257,30 +258,36 @@ final class BrowserReliability {
         assertAutomaticAllowed();
         String selector = text(args, "selector"), frame = text(args, "frameSelector");
         int timeout = integer(args, "timeoutMs", 10000);
-        JsonObject before = waitFor(selector, frame, true, timeout);
+        JsonObject before;
+        try { before = waitFor(selector, frame, true, timeout); }
+        catch (IOException notReady) { throw new BrowserSession.NotDispatched(notReady.getMessage()); }   // 目标没等到 / 登录控件拦下：动作还没发出去
+        // 这一段（到下面「发送前上锁」之前）都是写前预检：拒绝一律带 NotDispatched
         String expected = text(args, "expectedVersion");
-        if ("click".equals(action) && expected.isEmpty()) throw new IOException("click 需要 status/wait 返回的 expectedVersion 和 receiptSelector；未执行");
-        if (!expected.isEmpty() && !expected.equals(text(before, "pageVersion"))) throw new IOException("stale_page: 页面版本改变，请重新观察；未执行");
+        if ("click".equals(action) && expected.isEmpty()) throw new BrowserSession.NotDispatched("click 需要 status/wait 返回的 expectedVersion 和 receiptSelector；未执行");
+        if (!expected.isEmpty() && !expected.equals(text(before, "pageVersion"))) throw new BrowserSession.StaleObservation("stale_page: 页面版本改变，请重新观察；未执行");
         if (BrowserSession.FORM_ACTIONS.contains(action)) return formAction(action, args, before, timeout);
         // type 的 mode / submit（2026-12-20 对标优化）：写法不对在动任何东西之前拒绝；日期 / 时间框只能整段替换
         boolean appending = false, submitting = false;
         if ("type".equals(action)) {
             String mode = BrowserSession.typeMode(args);
-            if (mode == null) throw new IOException("type 的 mode 只能是 replace（整段换掉，默认）或 append（接在已有内容后面）；未执行");
+            if (mode == null) throw new BrowserSession.NotDispatched("type 的 mode 只能是 replace（整段换掉，默认）或 append（接在已有内容后面）；未执行");
             appending = "append".equals(mode);
             if (appending && BrowserForm.isDateType(text(before, "inputType")))
-                throw new IOException("日期 / 时间框的值是整体的，只能整段替换（不带 mode 或 mode=replace）；未执行");
+                throw new BrowserSession.NotDispatched("日期 / 时间框的值是整体的，只能整段替换（不带 mode 或 mode=replace）；未执行");
             submitting = BrowserSession.submits(args);
         }
-        if ("type".equals(action) && BrowserForm.isDateType(text(before, "inputType")))
-            BrowserForm.checkDate(text(before, "inputType"), text(args, "value"));   // 格式不对的日期浏览器会静默清空：发出去之前就拦下
+        if ("type".equals(action) && BrowserForm.isDateType(text(before, "inputType"))) {
+            // 格式不对的日期浏览器会静默清空：发出去之前就拦下
+            try { BrowserForm.checkDate(text(before, "inputType"), text(args, "value")); }
+            catch (IOException badDate) { throw new BrowserSession.NotDispatched(badDate.getMessage()); }
+        }
         String receiptSelector = text(args, "receiptSelector");
         if ("click".equals(action)) {
             // 在新窗口打开的链接 / 表单：这里的点击是脚本点击（e.click()），点了也不会有反应。动作还没发出去，明确说清楚（内网浏览器方案 BR4）
             String newWindow = session.newWindowTarget(selector, frame);
-            if (!newWindow.isEmpty()) throw new IOException("这个链接会在新窗口打开（target=_blank）：" + newWindow
+            if (!newWindow.isEmpty()) throw new BrowserSession.NotDispatched("这个链接会在新窗口打开（target=_blank）：" + newWindow
                     + "。选择器 click 是脚本点击，带不动新窗口；未执行。请改用 ax_snapshot + ax_click（原生点击）");
-            if (receiptSelector.isEmpty()) throw new IOException("click 必须指定动作后 receiptSelector，禁止无回执提交");
+            if (receiptSelector.isEmpty()) throw new BrowserSession.NotDispatched("click 必须指定动作后 receiptSelector，禁止无回执提交");
             JsonObject prior = probe(receiptSelector, frame, false);
             if (matches(prior, text(args, "receiptText"))) {
                 JsonObject out = new JsonObject(); out.addProperty("status", "already_satisfied");
@@ -389,15 +396,16 @@ final class BrowserReliability {
     JsonObject formAction(String action, JsonObject args, JsonObject before, int timeout) throws IOException {
         assertAutomaticAllowed();
         String selector = before == null ? "" : text(args, "selector"), frame = before == null ? "" : text(args, "frameSelector");
-        if (before == null && !"press_key".equals(action)) throw new IOException(action + " 需要 selector 参数");
+        // 这一段（到下面上不确定闩锁之前）都是写前预检：拒绝一律带 NotDispatched，动作还没发出去
+        if (before == null && !"press_key".equals(action)) throw new BrowserSession.NotDispatched(action + " 需要 selector 参数");
         String value = text(args, "value");
         int index = integer(args, "index", 0);
         boolean want = "check".equals(action);
         BrowserKeys.Press press = "press_key".equals(action) ? BrowserKeys.parse(text(args, "key"), text(args, "modifiers")) : null;   // 不认识的按键：还没发出去就报错
         if (want || "uncheck".equals(action)) {
             JsonObject toggle = run(frame, selector, "toggle");
-            if (!bool(toggle, "executed")) throw new BrowserSession.FormFailure("这个元素不是复选框 / 单选框（" + describe(toggle) + "）；未执行");
-            if (!want && bool(toggle, "radio")) throw new BrowserSession.FormFailure("单选框取消不了勾选；要换选项请对另一个单选框 check；未执行");
+            if (!bool(toggle, "executed")) throw new BrowserSession.NotDispatched("这个元素不是复选框 / 单选框（" + describe(toggle) + "）；未执行");
+            if (!want && bool(toggle, "radio")) throw new BrowserSession.NotDispatched("单选框取消不了勾选；要换选项请对另一个单选框 check；未执行");
             if (bool(toggle, "checked") == want) {   // 已经是想要的状态：不点
                 JsonObject out = new JsonObject();
                 out.addProperty("status", "already_satisfied"); out.addProperty("actionExecuted", false);
@@ -410,13 +418,13 @@ final class BrowserReliability {
         if ("select_option".equals(action)) {
             JsonObject element = run(frame, selector, "kind");
             if (!bool(element, "select") && !bool(element, "marked") && !bool(args, "custom"))
-                throw new BrowserSession.FormFailure("这个元素不是原生 select，也不带下拉语义（没有 aria-haspopup / aria-expanded / role=combobox，"
+                throw new BrowserSession.NotDispatched("这个元素不是原生 select，也不带下拉语义（没有 aria-haspopup / aria-expanded / role=combobox，"
                         + "class 里也没有 select / dropdown / picker / combo）；确定它是自定义下拉就带 custom=true；未执行");
             if (bool(element, "select")) {   // 原生 select 的选项现成就有：找不到就什么都还没发出去
                 nativeOptions = BrowserForm.options(run(frame, selector, "nativeOptions"));
                 nativePick = BrowserForm.pick(nativeOptions, value, index);
                 if (nativeOptions.get(nativePick.at).disabled)
-                    throw new BrowserSession.FormFailure("选项「" + nativeOptions.get(nativePick.at).text + "」是禁用的；没有点它");
+                    throw new BrowserSession.NotDispatched("选项「" + nativeOptions.get(nativePick.at).text + "」是禁用的；没有点它");
             }
         }
         int dialogMark = session.dialogMark();
@@ -428,7 +436,7 @@ final class BrowserReliability {
             JsonObject done = new JsonObject();
             if (press != null) {
                 if (!selector.isEmpty() && !bool(run(frame, selector, "focus"), "focused"))
-                    throw new BrowserSession.FormFailure("聚焦不到这个元素，按键没有发出去；未执行");
+                    throw new BrowserSession.NotDispatched("聚焦不到这个元素，按键没有发出去；未执行");
                 if (BrowserActionTool.enterExemptionFor(args)) {
                     // 阶段二：免确认放行之后，发键之前再按活 DOM 复核真实落焦元素（防快照后焦点漂移，TOCTOU）
                     try {

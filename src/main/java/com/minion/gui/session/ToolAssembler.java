@@ -139,9 +139,13 @@ final class ToolAssembler {
         registry.register(new com.minion.core.tools.artwork.ArtworkTool(workspace,tmpDir));
         registry.register(new com.minion.core.tools.chart.ChartTool(workspace, tmpDir));   // 路线图 T21：真实数据的柱/折/饼图（Java2D，零依赖）
         registry.register(new WriteTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
-        registry.register(new EditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
+        EditTool editTool = new EditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics);
+        editTool.setConfig(manager.config);
+        registry.register(editTool);
         registry.register(new MultiEditTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
-        registry.register(new ApplyPatchTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics));
+        ApplyPatchTool applyPatchTool = new ApplyPatchTool(workspace, skillsDir, tmpDir, checkpoints, gate, readState, ccSemantics);
+        applyPatchTool.setConfig(manager.config);
+        registry.register(applyPatchTool);
         registry.register(new GlobTool(workspace, skillsDir, tmpDir, gate));
         registry.register(new GrepTool(workspace, skillsDir, tmpDir, gate));
         ProcessTool processTool = new ProcessTool(workspace);
@@ -206,7 +210,7 @@ final class ToolAssembler {
             if (manager.config.lspEnabled() && !manager.config.lspServers().isEmpty())
                 registry.register(new com.minion.core.tools.dev.LspTool(
                         workspace.workDir(), manager.config.lspServers(), manager.workspaceRegistry.trustGateOf(ctx)));
-            // §5.4 ToolSearch 工具（toolsearch.enabled 默认 false）；§3.2 Monitor（tools.monitor.enabled 默认 false）
+            // §5.4 ToolSearch 工具（toolsearch.enabled 默认 true）；§3.2 Monitor（tools.monitor.enabled 默认 false）
             if (manager.config.toolSearchEnabled())
                 registry.register(new com.minion.core.tools.ToolSearchTool(registry));
             if (manager.config.toolsMonitorEnabled())

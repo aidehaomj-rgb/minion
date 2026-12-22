@@ -5,6 +5,7 @@ import com.minion.core.tools.ToolArguments;
 import com.google.gson.*;
 import com.minion.core.tools.*;
 import com.minion.core.tools.plugin.BrowserManager;
+import com.minion.core.tools.plugin.BrowserConfig;
 import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import java.io.IOException;
@@ -24,6 +25,23 @@ public class BrowserActionTool implements Tool {
     /** W13：运行任务账本入口（下载登记进去，右侧「运行」面板统一查看、一键停止）；没接上时为 null，下载照常核验 */
     private volatile com.minion.core.tools.BackgroundWorkLedger backgroundLedger;
     public void bindBackgroundLedger(com.minion.core.tools.BackgroundWorkLedger ledger){backgroundLedger=ledger;}
+    /** P0-B 闭环：可选 ActionEvent 监听器（默认 null=no-op）与配置来源；不改 AgentLoop */
+    private volatile java.util.function.Consumer<com.minion.core.action.ActionEvent> actionEventListener;
+    private volatile BrowserConfig closedLoopConfigOverride;
+    private volatile long taskRevision;
+    private final BrowserConfig fallbackClosedLoopConfig = new BrowserConfig();
+    /**
+     * 可选 ActionEvent 监听器（默认 null = no-op）。当前供测试与后续显式装配使用，生产默认未挂 listener：
+     * 生产 ToolExecutor 的写动作账本已由 RecoverySupport 维护，再挂 listener 写同一账本会产生两套状态机重复记账。
+     * setTaskRevision 只在挂了 listener 时随事件带出，生产未挂 listener 时保持默认 0 不影响账本。
+     */
+    public void setActionEventListener(java.util.function.Consumer<com.minion.core.action.ActionEvent> listener){this.actionEventListener=listener;}
+    public java.util.function.Consumer<com.minion.core.action.ActionEvent> actionEventListener(){return actionEventListener;}
+    public void setClosedLoopConfig(BrowserConfig config){this.closedLoopConfigOverride=config;}
+    /** 当前供测试与后续显式装配使用，生产默认未挂 listener 时未接线（见 setActionEventListener 注释）。 */
+    public void setTaskRevision(long revision){this.taskRevision=revision;}
+    public long taskRevision(){return taskRevision;}
+    BrowserConfig closedLoopConfig(){BrowserConfig c=closedLoopConfigOverride!=null?closedLoopConfigOverride:(manager==null?null:manager.config());return c!=null?c:fallbackClosedLoopConfig;}
     /** 请求浏览器取消某个下载；不占会话锁，面板线程可以直接调。浏览器没连上 / 请求没送达返回 false */
     public boolean requestDownloadCancel(String guid){
         BrowserSession session=manager==null?fixed:manager.session();
@@ -53,7 +71,8 @@ public class BrowserActionTool implements Tool {
             + "控件是 role=textbox 且 multiline=true、未禁用未只读、名称不含提交/发送/删除等危险词——才只当作换行免确认，发键前还会按实时焦点再复核一次；单行输入框、搜索框、按钮/链接上、带提交组合键或焦点已变一律要确认。"
             + "type 对 contenteditable 是整段替换，日期框只认 yyyy-mm-dd（datetime-local 是 yyyy-mm-ddThh:mm），别的写法会被拒绝；"
             + "mode=append 接在已有内容后面（光标放到末尾，日期框不支持）；submit=true 始终算高危（输完按一次回车，可能提交表单或发送内容，必须确认）。"
-            + "这些动作都回读 value / checked / 显示文字，和预期对不上就明确报错，不会报成成功。级联、树选择、多选标签这类复合控件不在这里硬编码：click 展开 → ax_snapshot 取选项 → click 目标。";
+            + "这些动作都回读 value / checked / 显示文字，和预期对不上就明确报错，不会报成成功。级联、树选择、多选标签这类复合控件不在这里硬编码：click 展开 → ax_snapshot 取选项 → click 目标。"
+            + "可选闭环参数（不改 schema 键集）：reobserve=true 时旧 ref/观察过期会先做一次受控重观察、同 frame 唯一候选才换绑执行，歧义拒写不盲点；expectTargetId 绑定目标页签防跨页签误写；回执 closedLoop 块给出 verified/uncertain/not_sent（tools.json browser.postActionReadback / closedLoopDiagnostics 默认开，关掉恢复基线路径）。";
     /** 快照（2026-12-20 对标优化）：说明单独放着 */
     static final String SNAPSHOT_HELP = "快照：ax_snapshot 的每一行带 focused（页面焦点在它上）、in-viewport，能滚的节点带 scrollable up/down（还能滚多少 CSS 像素），树后面列出文档和没有引用的滚动容器；"
             + "页面没跳转时带 diff=true 只取相对上一份的增量（+ 新增、~ 变化、- 消失，没变的 @no_change 只报个数），引用和上一份一样、照常可用，省上下文；"
@@ -412,6 +431,8 @@ public class BrowserActionTool implements Tool {
         EnterExemption previous = ACTIVE_ENTER.get();
         if (pending != null && pending.args == args) ACTIVE_ENTER.set(pending);
         else ACTIVE_ENTER.remove();
+        boolean[] outerStale = STALE_OBSERVATION.get();
+        STALE_OBSERVATION.set(new boolean[1]);
         try {
             // M1 渐进式文档披露：help 在任何会话 / 浏览器探测之前纯静态返回，不建 BrowserSession、不触发 detect / CDP / 确认卡
             if ("help".equals(earlyAction)) return helpResult(args);
@@ -419,30 +440,159 @@ public class BrowserActionTool implements Tool {
             if(session==null)return ToolResult.error(BrowserManager.NOT_READY);
             ToolResult out;
             synchronized(session){
-                // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去不管成败都结束它
+                String actionTabId=text(args,"targetId").trim();
+                if(actionTabId.isEmpty()&&handle!=null&&handle.bound())actionTabId=handle.targetId();
+                if(actionTabId.isEmpty())actionTabId=session.currentTabId();
+                // 实际拿去执行的那一份参数：模型给的这一份；reobserve 换绑之后换成重绑的那一份（带新 ref / expectedVersion 和重观察标记）
+                final JsonObject[] executed={args};
                 try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->run(session,args));}
                 catch(Exception e){out=errorResult(e);}
-                // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）
-                BrowserAudit.note(manager,confirmGate,auditedUrl(session,args),name(),args,out.ok);
+                if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction))
+                    out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed);
+                // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
+                BrowserAudit.note(manager,confirmGate,auditedUrl(session,args),name(),executed[0],out.ok);
             }
             return out;
         } finally {
+            if (outerStale != null) STALE_OBSERVATION.set(outerStale);
+            else STALE_OBSERVATION.remove();
             if (previous != null) ACTIVE_ENTER.set(previous);
             else ACTIVE_ENTER.remove();
         }
     }
 
-    /** 异常转结果：阶段二活 DOM 复核失败是明确未执行（noSideEffect），其余照旧 */
+    /**
+     * 闭环收尾：失败之后按 reobserve 参数做一次受控重观察（{@link #reobserveOnStale}），再交给 {@link BrowserClosedLoopSupport#finish}。
+     * {@code executed[0]} 是实际拿去执行的那一份参数，换绑之后由重观察换成重绑的那一份（审计按它记）。
+     */
+    private ToolResult closedLoopAfterRun(final BrowserSession session, final JsonObject args, final String earlyAction,
+                                          ToolResult base, String actionTabId, final JsonObject[] executed) {
+        final BrowserConfig cl=closedLoopConfig();
+        if(!cl.closedLoopDiagnostics)return base;
+        final String boundId=actionTabId==null?"":actionTabId;
+        final ToolResult[] holder=new ToolResult[]{base};
+        final boolean[] reobserved=new boolean[]{false};
+        final boolean[] started=new boolean[]{false};
+        final int[] candidateCount=new int[]{-1};
+        BrowserSession.TabCall<ToolResult> work=new BrowserSession.TabCall<ToolResult>(){
+            @Override public ToolResult run()throws IOException{
+                started[0]=true;
+                ToolResult current=holder[0];
+                if(!current.ok&&ToolArguments.bool(args,"reobserve",false)){
+                    try{
+                        ToolResult ro=reobserveOnStale(args,session,earlyAction,current,candidateCount,executed);
+                        if(ro!=null){current=ro;holder[0]=ro;reobserved[0]=ro.ok;}
+                    }catch(Exception re){
+                        // 走到这里只做过只读的重观察（拉快照 / 探测），换绑后的那一次动作在受控入口里自己转结果、不往外抛；
+                        // 而第一次已经被写前预检证明没发出——所以这一次调用确实什么都没发出去
+                        holder[0]=ToolResult.errorWithoutSideEffects("重观察路径异常，未自动重发动作："+re.getMessage());
+                        current=holder[0];reobserved[0]=false;
+                    }
+                }
+                return BrowserClosedLoopSupport.finish(session,earlyAction,args,current,
+                        cl.postActionReadback,cl.closedLoopDiagnostics,actionEventListener,
+                        "",taskRevision,reobserved[0],candidateCount[0],boundId);
+            }
+        };
+        try{
+            if(!boundId.isEmpty())return session.onTab(boundId,work);
+            return work.run();
+        }catch(Exception failedOnTab){
+            if(started[0])return holder[0];
+            return BrowserClosedLoopSupport.finish(session,earlyAction,args,base,false,true,actionEventListener,"",taskRevision,false,-1,boundId);
+        }
+    }
+
+    private static long epochArg(JsonObject a,String key){
+        if(a==null||!a.has(key)||a.get(key).isJsonNull()||!a.get(key).isJsonPrimitive())return 0;
+        try{return a.get(key).getAsLong();}catch(RuntimeException bad){return 0;}
+    }
+
+    /**
+     * reobserve=true 且旧 ref/expectedVersion/epoch 过期时：只做一次受控重观察，唯一命中才换绑执行一次，绝不盲点第一个。
+     * 只对「写前预检证明没发出、而且拒因就是绑定的是过期观察」的那一次做（按结构化的拒绝类型认，不看报错文字）；
+     * 可能已经发出去的失败（结果不带 noSideEffect）绝不自动再来一次。
+     * 换绑后的那一次经 {@link #pageAction} 发出——和第一次执行同一个受控入口：挂起弹窗检查、自动动作闸口、跨页签 / 观察代数守卫、
+     * 站点写锁、危险点击确认、下载动作跟踪一个不少（2026-12-22 审查返工 P1-2）；{@code executed[0]} 换成实际执行的那一份参数（审计用）。
+     */
+    private ToolResult reobserveOnStale(JsonObject a,BrowserSession s,String action,ToolResult first,int[] candidates,
+                                        JsonObject[] executed)throws Exception{
+        if(first==null||first.ok)return null;
+        if(!first.noSideEffect||!staleObservationRefused())return null;
+        s.assertAutomaticAllowed();
+        String refusal=s.policyRefusal();
+        if(refusal!=null&&!refusal.isEmpty())
+            return ToolResult.errorWithoutSideEffects("重观察拒绝：站点策略不允许（"+refusal+"），未发出动作");
+        String ref=text(a,"ref").trim(),selector=text(a,"selector").trim(),frame=text(a,"frameSelector").trim();
+        JsonObject next=a.deepCopy();next.remove("reobserve");
+        long epoch=0;
+        String target=selector;   // 回执里 reobservedTarget 写的是哪一个（和原来一样：不带 @）
+        if(!ref.isEmpty()){
+            JsonObject ro=s.reobserveRef(ref);
+            int cc=ro.has("candidateCount")?ro.get("candidateCount").getAsInt():0;
+            candidates[0]=cc;
+            if(!BrowserReliability.bool(ro,"ok"))
+                return ToolResult.errorWithoutSideEffects("重观察后拒写（候选数="+cc+"）："+text(ro,"reason")+"；未发出动作，绝不盲点第一个或退化坐标点");
+            target=text(ro,"ref");
+            // 新引用照模型原来给的写法（带不带 @ 都行，resolve 两种都认）：审计里看到的和拿去执行的是同一份
+            next.addProperty("ref",ref.startsWith("@")?"@"+target:target);
+            next.addProperty("expectedVersion",text(ro,"expectedVersion"));
+            epoch=epochArg(ro,"observationEpoch");
+        }else if(!selector.isEmpty()){
+            JsonObject p=s.reliability().probe(selector,frame,false);
+            int matches=p.has("matches")&&p.get("matches").isJsonPrimitive()?p.get("matches").getAsInt():0;
+            candidates[0]=matches;
+            if(matches!=1||!BrowserReliability.bool(p,"interactive")||BrowserReliability.bool(p,"disabled")||BrowserReliability.bool(p,"authRequired"))
+                return ToolResult.errorWithoutSideEffects("重观察后目标不唯一或不可交互（候选数="+matches+"），未发出动作");
+            next.addProperty("expectedVersion",text(p,"pageVersion"));
+            epoch=s.observationEpoch();
+        }else return null;
+        // 模型绑了观察代数：重观察就是换了新的观察，换绑后的那一次绑到这一次重观察的代数上（不带的老行为不变）
+        if(epochArg(a,"expectedObservationEpoch")>0&&epoch>0)next.addProperty("expectedObservationEpoch",epoch);
+        JsonObject audited=a.deepCopy();
+        for(Map.Entry<String,JsonElement> rebound:next.entrySet())
+            if(!"reobserve".equals(rebound.getKey()))audited.add(rebound.getKey(),rebound.getValue());
+        audited.addProperty("reobserved",true);
+        executed[0]=audited;
+        ToolResult out=pageAction(s,next,action);
+        if(out.ok)out=markReobserved(out,target);
+        return out;
+    }
+    private static ToolResult markReobserved(ToolResult result,String what){
+        try{
+            JsonObject obj=new JsonParser().parseString(result.output).getAsJsonObject();
+            obj.addProperty("reobserved",true);obj.addProperty("reobservedTarget",what);
+            return ToolResult.success(obj.toString());
+        }catch(RuntimeException notJson){return result;}
+    }
+
+    /**
+     * 异常转结果。只有写前预检拒绝（{@link BrowserSession.NotDispatched}：动作确定还没发到页面上）带 noSideEffect；
+     * 别的异常一律是普通失败——报错文字里写没写「未执行」、动作之后会话停没停下都不看（2026-12-22 审查返工 P1-1）。
+     * 过期观察顺手记在本线程上：reobserve=true 只对它做受控重观察。
+     */
     private static ToolResult errorResult(Exception e) {
-        if (e instanceof BrowserSession.EnterReviewFailure) return ToolResult.errorWithoutSideEffects(e.getMessage());
+        if (e instanceof BrowserSession.NotDispatched) {
+            if (e instanceof BrowserSession.StaleObservation) markStaleObservation();
+            return ToolResult.errorWithoutSideEffects(e.getMessage());
+        }
         return ToolResult.error(e.getMessage()==null?e.toString():e.getMessage());
+    }
+
+    /** 这一次执行里有没有遇到「绑定的是过期观察」的写前拒绝；嵌套执行（流程里的每一步）各记各的 */
+    private static final ThreadLocal<boolean[]> STALE_OBSERVATION = new ThreadLocal<boolean[]>();
+    private static void markStaleObservation() {
+        boolean[] seen = STALE_OBSERVATION.get();
+        if (seen != null) seen[0] = true;
+    }
+    private static boolean staleObservationRefused() {
+        boolean[] seen = STALE_OBSERVATION.get();
+        return seen != null && seen[0];
     }
     /** 审计里记哪个地址：new_tab 是要去的那个，其余是当前页面的 */
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
     private ToolResult run(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
-        if (action.contains("click") || "press_key".equals(action))
-            s.noteDownloadAction(action, text(a, "targetId").isEmpty() && handle != null && handle.bound() ? handle.targetId() : text(a, "targetId"));
         // 一次性短批次与持久流程共用同一个逐步执行器；里面每一步仍过原工具与嵌套门禁。
         if("batch".equals(action))return batch(s,a);
         // 站点档案（内网浏览器方案 BR15）：列 / 看 / 存。不碰页面、不看暂停状态（人工接管之后正好由用户说「把这个站点记下来」）；
@@ -534,19 +684,48 @@ public class BrowserActionTool implements Tool {
         }
         // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走。
         // 带了 targetId 时先确认那个页签还在，才把绑定改过去；不存在就报错，原来的绑定不动
-        return onBoundTab(s,args,new BrowserSession.TabCall<ToolResult>(){
+        return pageAction(s,args,pageAction);
+    }
+
+    /**
+     * 受控的页面动作执行入口（2026-12-22 审查返工 P1-2）：页面动作的第一次执行和 {@code reobserve=true} 重观察换绑之后的那一次
+     * 都从这里发出，顺序固定、一步不少——
+     * ① 下载动作跟踪（{@code noteDownloadAction}：点击 / 按键可能带出下载）→ ② 页面停在弹窗上就带回弹窗，不做页面动作
+     * → ③ 自动动作闸口（暂停 / 不确定 / 用户接管 / 站点策略 / 登录页）→ ④ 跨页签 / 观察代数守卫
+     * → ⑤ 站点写锁（{@link SiteLockManager#isWrite} 的动作在 {@code onSiteLock} 里做：同一个站点上别的会话正在操作就排队）
+     * → ⑥ {@link #onPage}（危险点击确认在它里面）。
+     * 这里的任何异常都转成结果往外回（不抛）：写前预检拒绝带 noSideEffect，发出去了之后的失败不带。
+     */
+    private ToolResult pageAction(final BrowserSession s, final JsonObject a, final String pageAction) {
+        if (pageAction.contains("click") || "press_key".equals(pageAction))
+            s.noteDownloadAction(pageAction, text(a, "targetId").isEmpty() && handle != null && handle.bound() ? handle.targetId() : text(a, "targetId"));
+        return onBoundTab(s,a,new BrowserSession.TabCall<ToolResult>(){
             @Override public ToolResult run()throws IOException{try{
-                // 页面停在弹窗上：什么页面动作都做不了，直接把弹窗带回去（不去等命令超时，也不重试）
+                // 页面停在弹窗上：什么页面动作都做不了，直接把弹窗带回去（不去等命令超时，也不重试）。
+                // 这是写前预检：动作还没发出去，结果自带 noSideEffect
                 JsonObject dialog=s.pendingDialog();
-                if(dialog!=null)return ToolResult.error(BrowserSession.waitingForDialog(dialog,null).toString());
+                if(dialog!=null)return ToolResult.errorWithoutSideEffects(BrowserSession.waitingForDialog(dialog,null).toString());
                 // 到这里页签已经切成本会话绑定的那个：按它的状态把关（上面那次查的是会话当时的当前页签，可能是别的会话的）。
                 // 走会话的那一个：弹窗被用户自己关了的时候，被打断的动作要先收尾成带 resumeToken 的暂停，模型才有路可走
                 s.assertAutomaticAllowed();
+                BrowserConfig clGuard=closedLoopConfig();
+                if(clGuard.closedLoopDiagnostics&&BrowserClosedLoopSupport.isClosedLoopWriteAction(pageAction)){
+                    String expectedTab=text(a,"expectTargetId").trim();
+                    String tabProblem=BrowserClosedLoopSupport.crossTabProblem(expectedTab,s.currentTabId());
+                    if(tabProblem==null&&!expectedTab.isEmpty()&&!text(a,"targetId").trim().isEmpty()&&!expectedTab.equals(text(a,"targetId").trim()))
+                        tabProblem=BrowserClosedLoopSupport.crossTabProblem(expectedTab,text(a,"targetId").trim());
+                    if(tabProblem!=null)return ToolResult.errorWithoutSideEffects(tabProblem);
+                    long expectedEpoch=epochArg(a,"expectedObservationEpoch");
+                    if(expectedEpoch>0&&expectedEpoch!=s.observationEpoch()){
+                        markStaleObservation();   // 也是「绑定的是过期观察」：reobserve=true 只对这一类做受控重观察
+                        return ToolResult.errorWithoutSideEffects(BrowserClosedLoopSupport.staleEpochProblem(expectedEpoch,s.observationEpoch()));
+                    }
+                }
                 // 写动作在站点并发锁里做（内网浏览器方案 BR10）：同一个站点上别的会话正在操作就排队，等到上限还没轮到就报错（没有执行）；读动作不排队
-                if(!SiteLockManager.isWrite(pageAction))return onPage(s,args);
+                if(!SiteLockManager.isWrite(pageAction))return onPage(s,a);
                 return s.onSiteLock(new BrowserSession.TabCall<ToolResult>(){
                     @Override public ToolResult run()throws IOException{
-                        try{return onPage(s,args);}
+                        try{return onPage(s,a);}
                         catch(IOException e){throw e;}
                         catch(Exception e){return errorResult(e);}
                     }
@@ -595,11 +774,11 @@ public class BrowserActionTool implements Tool {
                 return outcome(follow(s,a,s.accessibilityAction(action,a)));
             }
             if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(s.accessibilityAction(action,a));
-            return ToolResult.error("ref 仅支持 click/type/select/hover/scroll_into_view/upload，以及 select_option/check/uncheck/clear/press_key");
+            return ToolResult.errorWithoutSideEffects("ref 仅支持 click/type/select/hover/scroll_into_view/upload，以及 select_option/check/uncheck/clear/press_key");
         }
         if(selector.isEmpty()){
             if("press_key".equals(action))return outcome(r.formAction(action,a,null,integer(a,"timeoutMs",10000)));   // 按键发给当前聚焦的元素
-            return ToolResult.error(action+" 需要 selector 参数");
+            return ToolResult.errorWithoutSideEffects(action+" 需要 selector 参数");
         }
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,ToolArguments.bool(a,"interactive",true),integer(a,"timeoutMs",10000)):r.waitAction(action,a));   // 带 state 走新的（BR6），不带还是原来的
         if("wait_gone".equals(action))return ok(r.waitAction(action,a));
@@ -620,7 +799,7 @@ public class BrowserActionTool implements Tool {
      */
     private void guardDangerousClick(BrowserSession s,JsonObject a,boolean refPath)throws IOException {
         BrowserPolicy policy=s.dangerPolicy();   // 配置的字样 + 当前站点的 denyClickText（内网浏览器方案 BR15）
-        if(!policy.dangerProblem().isEmpty())throw new IOException("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
+        if(!policy.dangerProblem().isEmpty())throw new BrowserSession.NotDispatched("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
         BrowserDanger.Hit hit=BrowserDanger.hit(refPath?s.dangerProbeRef(text(a,"ref")):s.dangerProbeSelector(text(a,"selector"),text(a,"frameSelector")));
         if(hit!=null)BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate,BrowserDanger.sourceOf(hit,s.currentSite()));
     }

@@ -354,7 +354,7 @@ public class Config {
     /** v2.4 §5.3 压缩后文件重读（默认 true；无读状态时零影响） */
     public boolean compactRestoreEnabled() { return Boolean.parseBoolean(get("compact.restore.enabled", "true")); }
 
-    /** v2.5: layered MINION.md discovery is enabled by default; --bare still disables it. */
+    /** v2.5 §6.1 MINION.md 分层指令加载（instructions.enabled 默认 true，2026-12-02 起毕业默认开启）；--bare 仍禁用 */
     public boolean instructionsEnabled() { return Boolean.parseBoolean(get("instructions.enabled", "true")); }
 
     public int childRoundLimit() {
@@ -375,7 +375,7 @@ public class Config {
         return Boolean.parseBoolean(get("memory.episodes.enabled", "true"));
     }
 
-    /** v2.4 §5.4 ToolSearch 延迟加载（默认 false 保守起步；验证 token 节省 ≥40% 后改默认 true） */
+    /** v2.4 §5.4 ToolSearch 工具注册（toolsearch.enabled 默认 true，2026-12-02 起毕业默认开启） */
     public boolean toolSearchEnabled() { return Boolean.parseBoolean(get("toolsearch.enabled", "true")); }
 
     /** v2.4 §8.2/§8.3 团队（team.enabled 默认 false；replica-offline 开启时注册 Team 工具） */
@@ -701,4 +701,14 @@ public class Config {
             }
         }
     }
+
+    // P0-A 动作账本恢复与 StopGate capability 路由开关
+    public boolean recoveryLedgerEnabled() { return Boolean.parseBoolean(get("recovery.ledger.enabled", "true")); }
+    /** 当前仅测试/预留使用，生产恢复链路未接线（FeatureFlags.UNWIRED），向后兼容保留读取值。 */
+    public int recoveryAutoRetryMaxAttempts() { return Math.max(0, Integer.parseInt(get("recovery.autoRetry.maxAttempts", "1"))); }
+    /** 当前仅测试/预留使用，生产恢复链路未接线（FeatureFlags.UNWIRED），向后兼容保留读取值。 */
+    public int recoveryTicketQueryTimeoutMs() { return Math.max(50, Integer.parseInt(get("recovery.ticketQuery.timeoutMs", "800"))); }
+    public boolean stopgateCapabilityRoutingEnabled() { return Boolean.parseBoolean(get("stopgate.capability.routing.enabled", "true")); }
+    public String stopgateCapabilityIsolatedReview() { return get("stopgate.capability.isolatedReview", "auto"); }
+    public String stopgateCapabilitySfmIsolatedUrl() { return get("stopgate.capability.sfmIsolatedUrl", ""); }
 }
