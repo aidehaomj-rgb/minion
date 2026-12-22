@@ -46,6 +46,7 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 2. **跳过测试、筛选用例的参数一律拒绝**：`-ExtraArgs`、全部环境变量（`MAVEN_OPTS` / `MAVEN_ARGS` / `JAVA_TOOL_OPTIONS` 等）、项目 `.mvn\maven.config` 与 `.mvn\jvm.config` 里出现下列任一参数，安全闸发现即非零退出、不执行 Maven。匹配前先按 Maven 命令行的引号规则去掉 `"` 和 `'`，`-D"skipTests"=true`、`-D"test"=X` 这种夹引号的写法一样拦。
    跳过测试：`-DskipTests`、`-Dmaven.test.skip`（含 `.exec`）。筛选用例：`-Dgroups`、`-DexcludedGroups`、`-Dincludes`、`-Dexcludes`、`-Dsurefire.includes`、`-Dsurefire.excludes`、`-Dsurefire.includesFile`、`-Dsurefire.excludesFile`、`-DfailIfNoTests`、`-Dmaven.test.failure.ignore`。
    `-Dtest`、`-Dsurefire.test`、`-Dsurefire.failIfNoSpecifiedTests` 只能由脚本给；L0 / L3 空 `TestClasses`、L2 带 `TestClasses`、类名不存在、简名有歧义、带通配符，同样在调用 Maven 之前非零退出。
+   L2 另外拒绝关闭原生测试：`-Dminion.nativeTests` 的值不是 `true` 就在调用 Maven 之前退出码 1，来源同上；`ComputerUseFlowNativeTest`、`ComputerUseUiaNativeTest`、`WindowCaptureNativeTest` 三个原生测试类必须真跑。定向层级（L0 / L1 / L3）不限制。
 3. **凭证必须是本次新写的**：L0 / L1 / L3 运行前记下每个目标类 `TEST-<全限定类名>.xml` 的时间戳和用例数（不删旧报告），运行后逐类核对是本次新写入（写入时间严格晚于运行前、且不早于本轮启动）。
    缺报告、旧报告、`tests=0`、请求的用例全部被跳过都判失败；L2 按上面的三道完整性核验；Maven 退出码为 0 而 XML 统计有失败，同样按假通过拦截。不能只看退出码或部分匹配。
    回执里每个类都记 `previousTests`（运行前旧报告的用例数）和 `tests`（本次用例数）；本次少于旧数时控制台和回执给出警告（`reducedTestCountWarnings`），只警告不判失败——删了用例会这样，用例被筛掉也会这样，由人对照改动确认。

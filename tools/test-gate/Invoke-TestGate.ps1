@@ -114,6 +114,9 @@ L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的�
        筛选用例：-Dgroups、-DexcludedGroups、-Dincludes、-Dexcludes、-Dsurefire.includes、-Dsurefire.excludes、
                  -Dsurefire.includesFile、-Dsurefire.excludesFile、-DfailIfNoTests、-Dmaven.test.failure.ignore
        只能由脚本给：-Dtest、-Dsurefire.test、-Dsurefire.failIfNoSpecifiedTests
+     L2 另外拒绝关闭原生测试：-Dminion.nativeTests 的值不是 true（大小写不限）就在调用 Maven 之前退出码 1，来源同上；
+       ComputerUseFlowNativeTest、ComputerUseUiaNativeTest、WindowCaptureNativeTest 三个原生测试类必须真跑。
+       定向层级（L0 / L1 / L3）不限制，可以关。
   4. 报告核验：
      L0 / L1 / L3：运行前记下每个目标类报告的时间戳和用例数（不删旧报告），运行后逐类核对
        target\surefire-reports\TEST-<全限定类名>.xml 是本次新写入的。缺报告、旧报告、一个用例都没跑、请求的用例全部被跳过，都判失败。
@@ -207,6 +210,19 @@ function Find-ForbiddenArgs {
         foreach ($m in [regex]::Matches($flat, $ReservedTokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
             [void]$hits.Add($m.Value.Trim() + '（只能由脚本指定）')
         }
+    }
+    return $hits.ToArray()
+}
+
+function Find-L2NativeTestsOff {
+    # minion.nativeTests 的值不是 true（大小写不限）就算关闭原生测试；只写了参数名没给值的也算
+    param([string]$Text)
+    $flat = Remove-ArgQuotes $Text
+    $hits = New-Object System.Collections.ArrayList
+    $pattern = '-D\s*minion\.nativeTests(?![\w.])(?:\s*=\s*([^\s]*))?'
+    foreach ($m in [regex]::Matches($flat, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        if ($m.Groups[1].Success -and $m.Groups[1].Value -ieq 'true') { continue }
+        [void]$hits.Add($m.Value.Trim())
     }
     return $hits.ToArray()
 }
@@ -866,27 +882,38 @@ try {
         }
     }
 
-    # 安全闸：三个来源都查——命令行参数、全部环境变量（MAVEN_OPTS / MAVEN_ARGS / JAVA_TOOL_OPTIONS 等）、项目 .mvn 配置
+    # 安全闸：三个来源都查——命令行参数、全部环境变量（MAVEN_OPTS / MAVEN_ARGS / JAVA_TOOL_OPTIONS 等）、项目 .mvn 配置。
+    # L2 对同样的来源再查一遍 minion.nativeTests：关闭原生测试的值一律拒绝，三个原生测试类必须真跑
     $forbidden = New-Object System.Collections.ArrayList
+    $nativeOff = New-Object System.Collections.ArrayList
+    $gateSources = New-Object System.Collections.ArrayList
     foreach ($e in $expandedExtra) {
-        foreach ($h in @(Find-ForbiddenArgs -Text ([string]$e))) {
-            [void]$forbidden.Add("-ExtraArgs 的 '$e' 带 $h")
-        }
+        [void]$gateSources.Add(@{ what = "-ExtraArgs 的 '$e'"; text = [string]$e })
     }
     foreach ($envItem in @(Get-ChildItem Env: | Sort-Object Name)) {
-        $hits = @(Find-ForbiddenArgs -Text ([string]$envItem.Value))
-        if ($hits.Count -gt 0) { [void]$forbidden.Add("环境变量 $($envItem.Name) 带 $($hits -join '、')") }
+        [void]$gateSources.Add(@{ what = "环境变量 $($envItem.Name)"; text = [string]$envItem.Value })
     }
     foreach ($cfg in @('.mvn\maven.config', '.mvn\jvm.config')) {
         $cfgPath = Join-Path $WorkDir $cfg
         if (Test-Path -LiteralPath $cfgPath) {
-            $hits = @(Find-ForbiddenArgs -Text ([System.IO.File]::ReadAllText($cfgPath)))
-            if ($hits.Count -gt 0) { [void]$forbidden.Add("项目配置 $cfg 带 $($hits -join '、')") }
+            [void]$gateSources.Add(@{ what = "项目配置 $cfg"; text = [System.IO.File]::ReadAllText($cfgPath) })
+        }
+    }
+    foreach ($src in $gateSources) {
+        $hits = @(Find-ForbiddenArgs -Text $src.text)
+        if ($hits.Count -gt 0) { [void]$forbidden.Add("$($src.what) 带 $($hits -join '、')") }
+        if (-not $isTargeted) {
+            foreach ($n in @(Find-L2NativeTestsOff -Text $src.text)) { [void]$nativeOff.Add("$($src.what) 带 $n") }
         }
     }
     if ($forbidden.Count -gt 0) {
         Stop-Gate ('安全闸拦截：跳过测试、筛选用例的参数，或该由脚本指定的测试范围参数，不得从外部带入，未执行 Maven。' +
             [Environment]::NewLine + '  - ' + ($forbidden -join ([Environment]::NewLine + '  - ')))
+    }
+    if ($nativeOff.Count -gt 0) {
+        Stop-Gate ('L2 不允许关闭原生测试：minion.nativeTests 只能是 true，ComputerUseFlowNativeTest、ComputerUseUiaNativeTest、WindowCaptureNativeTest ' +
+            '三个原生测试类必须真跑，未执行 Maven。命中的来源：' +
+            [Environment]::NewLine + '  - ' + ($nativeOff -join ([Environment]::NewLine + '  - ')))
     }
 
     $requestedFqns = @()
