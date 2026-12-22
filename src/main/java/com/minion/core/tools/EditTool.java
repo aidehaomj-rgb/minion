@@ -22,6 +22,9 @@ public class EditTool implements Tool {
     private final com.minion.core.security.ReadStateStore readState;
     /** v2.4 §3.1 read.ccSemantics：read-before-write 与整文件哈希校验开关 */
     private final boolean ccSemantics;
+    private com.minion.core.config.Config config;
+
+    public void setConfig(com.minion.core.config.Config config) { this.config = config; }
 
     public EditTool(Workspace workspace) { this(workspace, null); }
 
@@ -118,11 +121,25 @@ public class EditTool implements Tool {
         String matchNew = newString.replace("\r\n", "\n");
 
         int count = countOccurrences(matchContent, matchOld);
-        if (count == 0) {
-            return ToolResult.error("未找到待替换内容，请先 Read 确认当前内容。oldString=" + preview(oldString)
-                    + nearestMatchHint(matchContent, matchOld));
-        }
         boolean replaceAll = args.has("replaceAll") && args.get("replaceAll").getAsBoolean();
+        if (count == 0) {
+            boolean fallbackEnabled = config == null
+                    || Boolean.parseBoolean(config.get("edit.fallbackNormalize.enabled", "true"));
+            if (fallbackEnabled) {
+                EditFuzzySupport.FallbackResult fb = EditFuzzySupport.fallback(matchContent, matchOld, matchNew, replaceAll);
+                if (fb.status == EditFuzzySupport.FallbackResult.AMBIGUOUS) {
+                    return ToolResult.error("回退匹配（" + fb.mode + "）有多处候选且未指定 replaceAll=true，拒绝写入，文件未修改；请提供更精确的 oldString");
+                }
+                if (fb.status == EditFuzzySupport.FallbackResult.APPLIED) {
+                    if (fb.updatedText.equals(matchContent))
+                        return ToolResult.error("回退匹配后 oldString 与 newString 相同，无变更不写入");
+                    return writeUpdated(p, d, crlf ? fb.updatedText.replace("\n", "\r\n") : fb.updatedText,
+                            replaceAll ? fb.replacements : 1);
+                }
+            }
+            return ToolResult.error("未找到待替换内容，请先 Read 确认当前内容。oldString=" + preview(oldString)
+                    + nearestMatchHint(matchContent, matchOld) + hintDiag(matchOld));
+        }
         if (count > 1 && !replaceAll) {
             return ToolResult.error("oldString 多处匹配（" + count + " 处），需 replaceAll=true 或提供更精确的 oldString");
         }
@@ -130,6 +147,13 @@ public class EditTool implements Tool {
                 : matchContent.replaceFirst(java.util.regex.Pattern.quote(matchOld),
                         java.util.regex.Matcher.quoteReplacement(matchNew));
         if (crlf) updated = updated.replace("\n", "\r\n");
+        return writeUpdated(p, d, updated, replaceAll ? count : 1);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private ToolResult writeUpdated(Path p, TextFiles.Decoded d, String updated, int replacedCount) throws IOException {
         CheckpointStore.Entry checkpoint=null;
         if (checkpoints != null) {
             try { checkpoint=checkpoints.create(p, "Edit"); }
@@ -145,10 +169,13 @@ public class EditTool implements Tool {
         AtomicFiles.writeBytes(p, updated.getBytes(d.charset)); // 按原编码写回，不破坏文件其余内容
         if(checkpoint!=null)checkpoints.seal(checkpoint);
         updateReadState(p);
-        return ToolResult.success("已替换 " + (replaceAll ? count : 1) + " 处: " + p);
-        } finally {
-            lock.unlock();
-        }
+        return ToolResult.success("已替换 " + replacedCount + " 处: " + p);
+    }
+
+    private static String hintDiag(String matchOld) {
+        if (EditFuzzySupport.canStripBoth(matchOld, null))
+            return "\n（提示：oldString 疑似含 Read 行号前缀，剥离后仍未在文件中唯一匹配）";
+        return "";
     }
 
     /** §3.1/§4.5：read.ccSemantics 时校验已读（含切片读）且整文件哈希未变；null=放行 */
@@ -183,7 +210,7 @@ public class EditTool implements Tool {
         return count;
     }
 
-    /** 匹配失败时定位仅缩进/空白差异的候选，附行号提示省一次全文件 Read；不做模糊替换。 */
+    /** 仅用于未找到错误文案里的诊断提示：列出文件里存在但 oldString 未精确命中的相似候选（不触发写入）。 */
     static String nearestMatchHint(String content, String old) {
         String[] fileLines = content.split("\n", -1);
         String[] oldLines = old.split("\n", -1);

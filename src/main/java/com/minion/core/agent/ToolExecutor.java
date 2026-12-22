@@ -313,6 +313,8 @@ final class ToolExecutor {
                 DiagnosticLog.tool(call.name, elapsedMs(started), false, result.output);
                 return result;
             }
+            args = com.minion.core.tools.ToolArgumentPreprocess.apply(tool, args,
+                    agentLoop.confirmGate == null ? null : agentLoop.confirmGate.config());
             // §2.1 输入校验在权限门禁之前：参数不合声明的调用直接拒绝，不弹确认卡
             ToolResult invalidInput = invalidInput(tool, args);
             if (invalidInput != null) {
@@ -538,7 +540,8 @@ final class ToolExecutor {
             return ToolResult.errorWithoutSideEffects("Hook 阻断（PreToolUse）: " + ccPre.reason);
         }
         if (ccPre.updatedInput != null) {
-            args = ccPre.updatedInput;
+            args = com.minion.core.tools.ToolArgumentPreprocess.apply(tool, ccPre.updatedInput,
+                    agentLoop.confirmGate == null ? null : agentLoop.confirmGate.config());
             // Hook 改写过的参数同样要先过输入校验
             ToolResult rewrittenInvalid = invalidInput(tool, args);
             if (rewrittenInvalid != null) {
@@ -651,7 +654,9 @@ final class ToolExecutor {
     }
 
     private ToolResult admitNested(Tool tool, JsonObject[] argsInOut) throws InterruptedException {
-        JsonObject args = argsInOut[0];
+        JsonObject args = com.minion.core.tools.ToolArgumentPreprocess.apply(tool, argsInOut[0],
+                agentLoop.confirmGate == null ? null : agentLoop.confirmGate.config());
+        argsInOut[0] = args;
         ToolResult invalid = invalidInput(tool, args);
         if (invalid != null) return invalid;
         final ToolExecutionGuard.PreToolUseOutcome[] pre = new ToolExecutionGuard.PreToolUseOutcome[1];
