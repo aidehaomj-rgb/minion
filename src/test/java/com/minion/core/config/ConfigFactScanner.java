@@ -52,7 +52,8 @@ public final class ConfigFactScanner {
     public static final class Facts {
         public static final String ACCESSORS = "Config.java";
         /** 只是登记表、本身不消费配置的文件：事实以它们为准，但「有人读这个键」不能由它们证明 */
-        public static final String[] REGISTRIES = {"Config.java", "FeatureFlags.java", "SettingsChain.java", "EnvMapping.java"};
+        public static final String[] REGISTRIES = {"Config.java", "FeatureFlags.java", "SettingsChain.java", "EnvMapping.java",
+                "UnwiredFlagCatalog.java"};
 
         /** 键 → 读取处（按位置排序） */
         public final Map<String, List<Read>> reads = new TreeMap<String, List<Read>>();

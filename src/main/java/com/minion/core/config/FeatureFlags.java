@@ -316,6 +316,8 @@ public final class FeatureFlags {
             if (BUDGET_KEY.equals(f.key) && strategy.budgetMasked)
                 sb.append("  [不生效：被 context.preservePrefixCache=true 压住，见上面「实际上下文策略」]");
             sb.append(String.format("%n"));
+            if (!wired(f.key))
+                sb.append(String.format("    %s%n", UnwiredFlagCatalog.describeForAdmin(f.key, config)));
             if (ignored != null) sb.append(String.format("%-34s   [企业锁定；已忽略：%s]%n", "", ignored));
         }
         return sb.toString();

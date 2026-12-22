@@ -688,7 +688,7 @@ public class AgentLoop {
             if(!expected.equals(jobs.ledgerPath().toAbsolutePath().normalize()))throw new java.io.IOException("作业账本归属已改变，未核查文件");
             return new RuntimeJobRecovery(jobs,allowed,root);
         }));
-        registry.register(new com.minion.core.tools.DiscoverToolsTool(registry,schemaRouter));
+        registry.register(new com.minion.core.tools.DiscoverToolsTool(registry,schemaRouter,this));
         // 模型热切换回归修复：lambda 写在构造器内，简单名 llm 会按作用域规则捕获「构造器形参」
         // （创建会话时的旧客户端引用），导致 setLlm 切模型后主 agent 用新模型、子 agent 仍用旧模型
         // （事故：选 qwen 却由子 agent 烧光 deepseek 额度并报 402 余额不足）。

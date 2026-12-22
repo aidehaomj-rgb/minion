@@ -464,12 +464,16 @@ public final class HeadlessRunner {
         registry.register(new com.minion.core.tools.GrepTool(workspace));
         registry.register(new com.minion.core.tools.WriteTool(workspace,null,null,checkpoints,null,
                 readState,config.readCcSemantics()));
-        registry.register(new com.minion.core.tools.EditTool(workspace,null,null,checkpoints,null,
-                readState,config.readCcSemantics()));
+        com.minion.core.tools.EditTool editTool = new com.minion.core.tools.EditTool(workspace,null,null,checkpoints,null,
+                readState,config.readCcSemantics());
+        editTool.setConfig(config);
+        registry.register(editTool);
         registry.register(new com.minion.core.tools.MultiEditTool(workspace,null,null,checkpoints,null,
                 readState,config.readCcSemantics()));
-        registry.register(new com.minion.core.tools.ApplyPatchTool(workspace,null,null,checkpoints,null,
-                readState,config.readCcSemantics()));
+        com.minion.core.tools.ApplyPatchTool applyPatch = new com.minion.core.tools.ApplyPatchTool(workspace,null,null,checkpoints,null,
+                readState,config.readCcSemantics());
+        applyPatch.setConfig(config);
+        registry.register(applyPatch);
         registry.register(new com.minion.core.tools.BashTool(workspace,null,config));
         registry.register(new com.minion.core.tools.dev.FilesTool(workspace));
         registry.register(new com.minion.core.tools.dev.GitTool(workspace));
