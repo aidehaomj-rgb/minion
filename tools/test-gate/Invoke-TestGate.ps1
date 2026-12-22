@@ -32,6 +32,8 @@ param(
 
     [switch]$SkipLock,
 
+    [int]$MinExpectedL2Classes = 800,
+
     [switch]$Help
 )
 
@@ -49,6 +51,19 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 
 $BuiltinToolsRoot = 'C:\Users\zhangminjie\Documents\kimi\tasks\2026-12-06\06-29-53-16eee7dd\.tools'
 
+# L1 固定名单：脚本自己并进执行列表，调用方只传本批变更类也不会漏跑核心门禁
+$L1FixedTestClasses = @(
+    'PermissionEngineTest', 'RestrictedPolicyTest', 'CrashDiagnosticsTest', 'AgentLoopTest',
+    'ParentResumeDispatchTest', 'BrowserMirrorTest', 'AgentActionRecoveryV27Test', 'AgentHttpActionRecoveryV27Test'
+)
+
+# L2 的 -ExtraArgs 白名单：只放行不影响「跑哪些用例」的环境和运行参数。-q 不在列，它会压掉 Maven 总汇总，L2 就没法对账。
+$L2ExtraArgWhitelist = @('-Dfile.encoding=', '-Duser.language=', '-Duser.country=', '-Dminion.browser.chrome=')
+$L2ExtraFlagWhitelist = @('-B', '--batch-mode', '-ntp', '--no-transfer-progress')
+
+# L2 新报告类数的硬下限：-MinExpectedL2Classes 调得再低也不能低于它
+$MinExpectedL2ClassesFloor = 600
+
 $UsageText = @"
 Minion 分级回归门禁（L0 / L1 / L3 定向测试，L2 独占全量；离线 Maven，增量编译不 clean）
 
@@ -56,8 +71,9 @@ Minion 分级回归门禁（L0 / L1 / L3 定向测试，L2 独占全量；离线
   powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-gate/Invoke-TestGate.ps1 -Level <L0|L1|L2|L3> [-TestClasses <类列表>] [选项]
 
 参数
-  -Level L0|L1|L2|L3           必填。L0 / L1 / L3 是定向测试，必须给 -TestClasses；L2 是全量，不接受 -TestClasses。
+  -Level L0|L1|L2|L3           必填。L0 / L1 / L3 是定向测试；L2 是全量，不接受 -TestClasses。
   -TestClasses <类列表>         测试类，数组或逗号分隔字符串；简名（在 src/test/java 下须唯一）或全限定名。
+                                L0 / L3 必填。L1 会自动并入固定 8 类（见下），不传就只跑固定 8 类。
   -WorkDir <目录>               仓库根（须含 pom.xml）。默认：脚本所在目录向上两级。
   -JdkHome <目录>               JDK8。默认：环境变量 MINION_TESTGATE_JAVA_HOME；没有就用内置路径 <工具目录>\jdk8
   -MavenCmd <mvn.cmd>           Maven。默认：环境变量 MINION_TESTGATE_MAVEN_CMD；没有就用内置路径 <工具目录>\maven\bin\mvn.cmd
@@ -65,11 +81,20 @@ Minion 分级回归门禁（L0 / L1 / L3 定向测试，L2 独占全量；离线
                                 没有就用内置路径 <工具目录>\m2\repository
                                 这三项的优先级：显式参数 > 环境变量 > 内置默认。<工具目录> = $BuiltinToolsRoot
   -ExtraArgs <参数...>          追加给 Maven 的参数。给多个就逗号连写，且每段都以 - 开头（如 -Da=1,-Db=2）；值里带逗号的不要连写。
-                                不许带 -DskipTests、-Dmaven.test.skip、-Dtest、-Dsurefire.failIfNoSpecifiedTests。
+                                L2 只放行白名单，其余一律在调用 Maven 之前拒绝：
+                                  -Dfile.encoding=…、-Duser.language=…、-Duser.country=…、-Dminion.browser.chrome=…
+                                  -B / --batch-mode、-ntp / --no-transfer-progress
   -TimeoutMinutes <分钟>        Maven 运行超时。默认 L0=20 / L1=30 / L2=90 / L3=30。超时只清理本次启动的进程树。
   -LockTimeoutMinutes <分钟>    机器锁被占用时最多排队多久。默认 0 = 不排队：立即拒绝（退出码 3）并打印当前属主。
+  -MinExpectedL2Classes <个数>  L2 完整性的下限：本次新写的测试类报告少于这个数就判失败。默认 800，最低 $MinExpectedL2ClassesFloor，不能再低。
+                                依据：现在全量是 944 个测试类（2026-12-22 按编译产物数），12-20 的历史样本是 852 个；
+                                正常增删用例不会让全量一次掉到 600 以下，而任何真正的过滤（只跑个别类、个别包）都远低于它。
   -SkipLock                    仅限调试：跳过机器级互斥锁。
   -Help                        只打印本说明。
+
+L1 固定 8 类（脚本自动并进执行列表；回执里分别记请求的和实际执行的）
+  PermissionEngineTest、RestrictedPolicyTest、CrashDiagnosticsTest、AgentLoopTest、ParentResumeDispatchTest、
+  BrowserMirrorTest、AgentActionRecoveryV27Test、AgentHttpActionRecoveryV27Test
 
 默认行为
   1. 离线 Maven：mvn -o -Dmaven.repo.local=<MavenRepo> ... test，不 clean。
@@ -79,11 +104,21 @@ Minion 分级回归门禁（L0 / L1 / L3 定向测试，L2 独占全量；离线
      Maven 启动进程 PID 与它的启动时间）。同一台电脑同一时刻只有一个门禁在跑 Maven；拿不到锁默认立即拒绝，要排队才给 -LockTimeoutMinutes。
      上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本进程及其祖先、
      对不上身份的进程一律不碰。
-  3. 安全闸：命令行参数、全部环境变量（MAVEN_OPTS / MAVEN_ARGS / JAVA_TOOL_OPTIONS 等）、项目 .mvn\maven.config 与
-     .mvn\jvm.config 里出现 -DskipTests / -Dmaven.test.skip 就报错退出，不执行 Maven。
-  4. 报告核验：运行前记下每个目标类报告的时间戳（不删旧报告），运行后逐类核对
-     target\surefire-reports\TEST-<全限定类名>.xml 是本次新写入的。缺报告、旧报告、一个用例都没跑、请求的用例全部被跳过，
-     都判失败；L2 一份新报告都没有也判失败。
+  3. 安全闸（命中即在调用 Maven 之前退出；-ExtraArgs、全部环境变量、.mvn\maven.config 与 .mvn\jvm.config 都查）。
+     匹配前先按 Maven 命令行的引号规则去掉 " 和 ' 并剪掉首尾空白，-D"skipTests"=true 这种写法一样拦。
+       跳过测试：-DskipTests、-Dmaven.test.skip（含 .exec）
+       筛选用例：-Dgroups、-DexcludedGroups、-Dincludes、-Dexcludes、-Dsurefire.includes、-Dsurefire.excludes、
+                 -Dsurefire.includesFile、-Dsurefire.excludesFile、-DfailIfNoTests、-Dmaven.test.failure.ignore
+       只能由脚本给：-Dtest、-Dsurefire.test、-Dsurefire.failIfNoSpecifiedTests
+  4. 报告核验：
+     L0 / L1 / L3：运行前记下每个目标类报告的时间戳和用例数（不删旧报告），运行后逐类核对
+       target\surefire-reports\TEST-<全限定类名>.xml 是本次新写入的。缺报告、旧报告、一个用例都没跑、请求的用例全部被跳过，都判失败。
+       回执里记每个类运行前的旧用例数和本次用例数，本次少于旧数时给出警告（不判失败：删了用例会这样，用例被筛掉也会这样）。
+     L2：三道一起过才算全量，只跑 1 个类拿不到 L2 通过——
+       (a) Maven 输出末尾的「Tests run: N, Failures: F, Errors: E, Skipped: S」总汇总，要与本次新写 XML 的合计逐项相等
+           （测试被整个跳过、或输出被 -q 之类压掉而找不到这一行时，直接判失败）；
+       (b) 本次新报告的测试类数不少于 -MinExpectedL2Classes；
+       (c) -ExtraArgs 只放行上面的白名单。
   5. 输出：开始 / 结束时间、总耗时、按类与合计的 tests / failures / errors / skipped，并落盘
      target\test-gate-receipts\<UTC时间戳>-<Level>\：receipt.json、maven-stdout.log、maven-stderr.log、
      class-summary.csv、surefire-reports\（本次新报告的副本）。
@@ -94,7 +129,7 @@ Minion 分级回归门禁（L0 / L1 / L3 定向测试，L2 独占全量；离线
 
 例子
   L0：-Level L0 -TestClasses AboutOfflineTest
-  L1：-Level L1 -TestClasses PermissionEngineTest,RestrictedPolicyTest,<本批变更类> -LockTimeoutMinutes 30
+  L1：-Level L1 -TestClasses <本批变更类> -LockTimeoutMinutes 30      （固定 8 类自动并入，不用自己写）
   L2：-Level L2
 "@
 
@@ -133,23 +168,65 @@ function Expand-CsvList {
     return $result.ToArray()
 }
 
-# 安全闸的唯一口径。-DskipTests / -Dmaven.test.skip（含 =值、裸参数、maven.test.skip.exec）算跳过测试；
-# -Dtest / -Dsurefire.failIfNoSpecifiedTests 只能由脚本自己给。命令行、环境变量、项目 .mvn 配置都按它查。
-$SkipTokenPattern = '-D\s*(skipTests|maven\.test\.skip)(?!\w)'
-$ReservedTokenPattern = '-D\s*(test|surefire\.failIfNoSpecifiedTests)(?![\w.])'
+# 安全闸的唯一口径。匹配前先按 Maven 命令行的引号规则把 " 和 ' 去掉（-D"skipTests"=true 这种夹引号的写法才会现出原形）。
+# 第一组会跳过或筛选用例，第二组只能由脚本给。命令行参数、环境变量、项目 .mvn 配置都按它查。
+$FilterPropertyNames = @(
+    'skipTests', 'maven\.test\.skip(?:\.\w+)?', 'groups', 'excludedGroups', 'includes', 'excludes',
+    'surefire\.includes', 'surefire\.excludes', 'surefire\.includesFile', 'surefire\.excludesFile',
+    'failIfNoTests', 'maven\.test\.failure\.ignore'
+)
+$ReservedPropertyNames = @('test', 'surefire\.test', 'surefire\.failIfNoSpecifiedTests')
+$FilterTokenPattern = '-D\s*(' + ($FilterPropertyNames -join '|') + ')(?![\w.])'
+$ReservedTokenPattern = '-D\s*(' + ($ReservedPropertyNames -join '|') + ')(?![\w.])'
+
+function Remove-ArgQuotes {
+    param([string]$Text)
+    return (($Text -replace '["'']', '').Trim())
+}
 
 function Find-ForbiddenArgs {
     param([string]$Text, [switch]$SkipOnly)
     $hits = New-Object System.Collections.ArrayList
-    foreach ($m in [regex]::Matches($Text, $SkipTokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
-        [void]$hits.Add($m.Value.Trim() + '（跳过测试）')
+    $flat = Remove-ArgQuotes $Text
+    foreach ($m in [regex]::Matches($flat, $FilterTokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        [void]$hits.Add($m.Value.Trim() + '（跳过或筛选用例）')
     }
     if (-not $SkipOnly) {
-        foreach ($m in [regex]::Matches($Text, $ReservedTokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        foreach ($m in [regex]::Matches($flat, $ReservedTokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
             [void]$hits.Add($m.Value.Trim() + '（只能由脚本指定）')
         }
     }
     return $hits.ToArray()
+}
+
+function Test-L2ExtraArgAllowed {
+    param([string]$Arg)
+    foreach ($flag in $L2ExtraFlagWhitelist) {
+        if ($Arg -ceq $flag) { return $true }
+    }
+    foreach ($prefix in $L2ExtraArgWhitelist) {
+        if ($Arg.StartsWith($prefix, [System.StringComparison]::Ordinal) -and $Arg.Length -gt $prefix.Length) { return $true }
+    }
+    return $false
+}
+
+function Get-MavenTotals {
+    # Maven 控制台末尾 Results 下面的总汇总行（不带「- in 类名」的那一种）：Tests run: N, Failures: F, Errors: E, Skipped: S。
+    # 找不到返回 $null（测试被整个跳过、或输出被压掉时会这样）。
+    param([string]$MavenOutput)
+    $found = $null
+    foreach ($line in ($MavenOutput -split "`n")) {
+        $m = [regex]::Match($line, 'Tests run:\s*(\d+), Failures:\s*(\d+), Errors:\s*(\d+), Skipped:\s*(\d+)\s*$')
+        if ($m.Success) {
+            $found = [PSCustomObject]@{
+                tests = [int]$m.Groups[1].Value
+                failures = [int]$m.Groups[2].Value
+                errors = [int]$m.Groups[3].Value
+                skipped = [int]$m.Groups[4].Value
+            }
+        }
+    }
+    return $found
 }
 
 function Resolve-Setting {
@@ -616,11 +693,22 @@ try {
         $splittable = ($parts.Count -gt 1 -and @($parts | Where-Object { -not $_.StartsWith('-') }).Count -eq 0)
         if ($splittable) { foreach ($p in $parts) { [void]$expandedExtra.Add($p) } } else { [void]$expandedExtra.Add($e) }
     }
-    if ($isTargeted -and $expandedTests.Count -eq 0) {
+    if ($isTargeted -and $Level -ne 'L1' -and $expandedTests.Count -eq 0) {
         Stop-Gate "$Level 是定向测试，要求 -TestClasses 非空（逗号分隔或数组），拒绝退化成全量测试；全量请用 -Level L2。未执行 Maven。"
     }
     if (-not $isTargeted -and $expandedTests.Count -gt 0) {
         Stop-Gate "L2 为全量回归，不接受 -TestClasses（收到：$($expandedTests -join ',')），防止用子集冒充 L2；定向请用 L0 / L1。未执行 Maven。"
+    }
+    if ($MinExpectedL2Classes -lt $MinExpectedL2ClassesFloor) {
+        Stop-Gate "-MinExpectedL2Classes 不能低于 $MinExpectedL2ClassesFloor（收到 $MinExpectedL2Classes）。L2 新报告的类数低于这个数就判失败，不给往下调。未执行 Maven。"
+    }
+    if (-not $isTargeted -and $expandedExtra.Count -gt 0) {
+        # L2 是全量凭证，-ExtraArgs 走白名单：不在名单上的一律不放进 Maven
+        $notAllowed = @($expandedExtra | Where-Object { -not (Test-L2ExtraArgAllowed -Arg ([string]$_)) })
+        if ($notAllowed.Count -gt 0) {
+            Stop-Gate ('L2 是全量回归，-ExtraArgs 只放行白名单（' + (($L2ExtraArgWhitelist + $L2ExtraFlagWhitelist) -join '、') +
+                '），其余一律拒绝，未执行 Maven。被拒绝的参数：' + ($notAllowed -join '、'))
+        }
     }
 
     # 安全闸：三个来源都查——命令行参数、全部环境变量（MAVEN_OPTS / MAVEN_ARGS / JAVA_TOOL_OPTIONS 等）、项目 .mvn 配置
@@ -642,21 +730,47 @@ try {
         }
     }
     if ($forbidden.Count -gt 0) {
-        Stop-Gate ('安全闸拦截：跳过测试的参数、或该由脚本指定的测试范围参数不得从外部带入，未执行 Maven。' +
+        Stop-Gate ('安全闸拦截：跳过测试、筛选用例的参数，或该由脚本指定的测试范围参数，不得从外部带入，未执行 Maven。' +
             [Environment]::NewLine + '  - ' + ($forbidden -join ([Environment]::NewLine + '  - ')))
     }
 
+    $requestedFqns = @()
+    $fixedFqns = @()
     $resolvedFqns = @()
+    $classOrigin = @{}
     if ($isTargeted) {
         $testSrc = Join-Path $WorkDir 'src\test\java'
         if (-not (Test-Path -LiteralPath $testSrc)) { Stop-Gate "测试源码目录不存在：$testSrc" }
-        $fqList = New-Object System.Collections.ArrayList
+        $reqList = New-Object System.Collections.ArrayList
         foreach ($t in $expandedTests) {
             $fqn = Resolve-TestClass -TestSrcRoot $testSrc -Name $t
-            if (-not $fqList.Contains($fqn)) { [void]$fqList.Add($fqn) }
+            if (-not $reqList.Contains($fqn)) { [void]$reqList.Add($fqn) }
         }
-        $resolvedFqns = $fqList.ToArray()
-        Write-GateLog "已解析测试类（$($resolvedFqns.Count) 个）：$($resolvedFqns -join ', ')"
+        $requestedFqns = $reqList.ToArray()
+        if ($Level -eq 'L1') {
+            # 固定名单由脚本自己并入：调用方只传本批变更类，也不会漏跑核心门禁
+            $fxList = New-Object System.Collections.ArrayList
+            foreach ($t in $L1FixedTestClasses) {
+                $fqn = Resolve-TestClass -TestSrcRoot $testSrc -Name $t
+                if (-not $fxList.Contains($fqn)) { [void]$fxList.Add($fqn) }
+            }
+            $fixedFqns = $fxList.ToArray()
+        }
+        $all = New-Object System.Collections.ArrayList
+        foreach ($fqn in $fixedFqns) {
+            if (-not $all.Contains($fqn)) { [void]$all.Add($fqn) }
+            $classOrigin[$fqn] = 'fixed'
+        }
+        foreach ($fqn in $requestedFqns) {
+            if (-not $all.Contains($fqn)) { [void]$all.Add($fqn) }
+            if ($classOrigin.ContainsKey($fqn)) { $classOrigin[$fqn] = 'fixed+requested' } else { $classOrigin[$fqn] = 'requested' }
+        }
+        $resolvedFqns = $all.ToArray()
+        if ($Level -eq 'L1') {
+            Write-GateLog "L1 执行列表：固定名单 $($fixedFqns.Count) 个 + 本批 $($requestedFqns.Count) 个，去重后 $($resolvedFqns.Count) 个：$($resolvedFqns -join ', ')"
+        } else {
+            Write-GateLog "已解析测试类（$($resolvedFqns.Count) 个）：$($resolvedFqns -join ', ')"
+        }
     }
 
     $jdkSetting = Resolve-Setting -ExplicitValue $JdkHome -EnvName 'MINION_TESTGATE_JAVA_HOME' -DefaultValue $BuiltinJdkHome
@@ -819,10 +933,12 @@ try {
         foreach ($fqn in $resolvedFqns) {
             $xmlPath = Join-Path $surefireDir "TEST-$fqn.xml"
             $oldTime = $null
+            $oldTests = $null
             if (Test-Path -LiteralPath $xmlPath) {
                 $oldTime = (Get-Item -LiteralPath $xmlPath).LastWriteTimeUtc
+                try { $oldTests = (Read-SurefireXml -XmlPath $xmlPath).tests } catch { $oldTests = $null }
             }
-            $beforeXml[$fqn] = @{ path = $xmlPath; lastWrite = $oldTime }
+            $beforeXml[$fqn] = @{ path = $xmlPath; lastWrite = $oldTime; previousTests = $oldTests }
         }
     }
 
@@ -948,6 +1064,7 @@ try {
     $skippedClasses = New-Object System.Collections.ArrayList
     $failureDetails = New-Object System.Collections.ArrayList
     $skippedCases = New-Object System.Collections.ArrayList
+    $reducedTestCountWarnings = New-Object System.Collections.ArrayList
     $totalTests = 0; $totalFailures = 0; $totalErrors = 0; $totalSkipped = 0
 
     if ($isTargeted) {
@@ -961,6 +1078,9 @@ try {
                 errors = 0
                 skipped = 0
                 seconds = [double]0
+                origin = $(if ($classOrigin.ContainsKey($fqn)) { $classOrigin[$fqn] } else { '' })
+                previousTests = $info.previousTests
+                reducedTestCount = $false
                 exists = $false
                 fresh = $false
                 xmlPath = $xmlPath
@@ -1003,6 +1123,11 @@ try {
                         if ($st.skipped -gt 0) {
                             [void]$skippedClasses.Add($fqn)
                             foreach ($s in @($st.skippedTests)) { [void]$skippedCases.Add($s) }
+                        }
+                        if ($null -ne $row.previousTests -and $st.tests -lt $row.previousTests) {
+                            # 只警告不判失败：删用例会这样，用例被筛掉也会这样，由人对照改动确认
+                            $row.reducedTestCount = $true
+                            [void]$reducedTestCountWarnings.Add("$fqn：本次用例数 $($st.tests) 少于运行前旧报告的 $($row.previousTests)，少了 $($row.previousTests - $st.tests) 个。删了用例会这样，用例被筛掉也会这样，请对照改动确认。")
                         }
                         if ($st.tests -eq 0) {
                             $row.note = '无用例'
@@ -1052,8 +1177,20 @@ try {
             }
         }
     }
-    if (-not $isTargeted -and $classRows.Count -eq 0) {
-        [void]$validationErrors.Add('本次运行没有任何新写入的 TEST-*.xml：全量回归没有实际执行任何测试类，按假通过拦截。')
+    $mavenSummary = $null
+    if ($null -ne $mvnStartUtc) { $mavenSummary = Get-MavenTotals -MavenOutput $stdOut }
+    if (-not $isTargeted) {
+        # L2 完整性：类数下限 + Maven 总汇总与本次新报告逐项对账。只跑 1 个类过不了这两道
+        if ($classRows.Count -eq 0) {
+            [void]$validationErrors.Add('本次运行没有任何新写入的 TEST-*.xml：全量回归没有实际执行任何测试类，按假通过拦截。')
+        } elseif ($classRows.Count -lt $MinExpectedL2Classes) {
+            [void]$validationErrors.Add("L2 完整性：本次只产生了 $($classRows.Count) 份新报告，低于下限 $MinExpectedL2Classes 个测试类（最低 $MinExpectedL2ClassesFloor）。只跑了子集，不能当作全量。")
+        }
+        if ($null -eq $mavenSummary) {
+            [void]$validationErrors.Add('L2 完整性：Maven 输出末尾没有「Tests run: N, Failures: F, Errors: E, Skipped: S」总汇总，无法与本次新报告对账（测试被整个跳过，或输出被 -q 之类压掉时会这样），按不通过处理。')
+        } elseif ($mavenSummary.tests -ne $totalTests -or $mavenSummary.failures -ne $totalFailures -or $mavenSummary.errors -ne $totalErrors -or $mavenSummary.skipped -ne $totalSkipped) {
+            [void]$validationErrors.Add("L2 完整性：Maven 总汇总（Tests run: $($mavenSummary.tests), Failures: $($mavenSummary.failures), Errors: $($mavenSummary.errors), Skipped: $($mavenSummary.skipped)）与本次新写 XML 的合计（tests=$totalTests, failures=$totalFailures, errors=$totalErrors, skipped=$totalSkipped）对不上，按不通过处理。")
+        }
     }
     if ($mvnExitCode -eq 0 -and ($totalFailures -gt 0 -or $totalErrors -gt 0)) {
         [void]$validationErrors.Add("Maven 退出码为 0，但 XML 统计有失败 / 错误（failures=$totalFailures, errors=$totalErrors），按假通过拦截。")
@@ -1071,9 +1208,9 @@ try {
     if ($classRows.Count -gt 0) {
         $csvPath = Join-Path $snapshotDir 'class-summary.csv'
         $csvLines = New-Object System.Collections.ArrayList
-        [void]$csvLines.Add('class,tests,failures,errors,skipped,seconds')
+        [void]$csvLines.Add('class,tests,failures,errors,skipped,seconds,origin,previousTests,reducedTestCount')
         foreach ($r in $classRows) {
-            [void]$csvLines.Add((@($r.className, $r.tests, $r.failures, $r.errors, $r.skipped, $r.seconds.ToString('0.000', [System.Globalization.CultureInfo]::InvariantCulture)) -join ','))
+            [void]$csvLines.Add((@($r.className, $r.tests, $r.failures, $r.errors, $r.skipped, $r.seconds.ToString('0.000', [System.Globalization.CultureInfo]::InvariantCulture), $r.origin, $r.previousTests, $r.reducedTestCount) -join ','))
         }
         [System.IO.File]::WriteAllLines($csvPath, [string[]]$csvLines.ToArray(), (New-Object System.Text.UTF8Encoding($false)))
     }
@@ -1087,6 +1224,8 @@ try {
         triggeredBy = ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
         level = $Level
         requestedTestClasses = $expandedTests
+        requestedResolvedTestClasses = $requestedFqns
+        l1FixedClasses = $fixedFqns
         resolvedTestClasses = $resolvedFqns
         startTimeUtc = $runStartUtc.ToString('o')
         endTimeUtc = $endUtc.ToString('o')
@@ -1096,7 +1235,9 @@ try {
         mavenCmd = $MavenCmd
         mavenArgs = $mvnArgsArray
         mavenCommandLine = ($MavenCmd + ' ' + ($mvnArgsArray -join ' '))
-        skipTestsCheck = 'PASS：命令行、全部环境变量、.mvn 配置都不含 -DskipTests / -Dmaven.test.skip'
+        skipTestsCheck = 'PASS：命令行、全部环境变量、.mvn 配置都不含跳过测试、筛选用例的参数（-DskipTests、-Dmaven.test.skip、-Dgroups 等）'
+        mavenSummary = $mavenSummary
+        minExpectedL2Classes = $(if ($isTargeted) { $null } else { $MinExpectedL2Classes })
         mavenExitCode = $mvnExitCode
         timedOut = $timedOut
         lock = [PSCustomObject]@{ name = $mutexName; skipped = [bool]$SkipLock; ownerFile = $ownerPath; mavenPid = $mvnPidForReceipt }
@@ -1113,6 +1254,7 @@ try {
         failureDetails = $failureDetails.ToArray()
         skippedClasses = $skippedClasses.ToArray()
         skippedTests = $skippedCases.ToArray()
+        reducedTestCountWarnings = $reducedTestCountWarnings.ToArray()
         validationErrors = $validationErrors.ToArray()
         workDir = $WorkDir
         snapshotDir = $snapshotDir
@@ -1122,7 +1264,22 @@ try {
     Write-GateLog '================ 分级测试门禁汇总 ================'
     Write-GateLog "层级 Level       : $Level"
     Write-GateLog "候选 commit      : $commit"
-    if ($isTargeted) { Write-GateLog "目标类           : $($resolvedFqns -join ', ')" } else { Write-GateLog '目标范围         : 全量测试（未传 -Dtest）' }
+    if ($Level -eq 'L1') {
+        Write-GateLog "执行列表         : 固定名单 $($fixedFqns.Count) 个 + 本批 $($requestedFqns.Count) 个，去重后 $($resolvedFqns.Count) 个"
+        Write-GateLog "固定名单         : $($fixedFqns -join ', ')"
+        $requestedDesc = if ($requestedFqns.Count -gt 0) { $requestedFqns -join ', ' } else { '（没有传 -TestClasses，只跑固定名单）' }
+        Write-GateLog "本批传入         : $requestedDesc"
+    } elseif ($isTargeted) {
+        Write-GateLog "目标类           : $($resolvedFqns -join ', ')"
+    } else {
+        Write-GateLog "全量口径         : 新报告的测试类 $($classRows.Count) 个，下限 $MinExpectedL2Classes 个（最低 $MinExpectedL2ClassesFloor）"
+    }
+    $summaryDesc = if ($null -ne $mavenSummary) {
+        "Tests run: $($mavenSummary.tests), Failures: $($mavenSummary.failures), Errors: $($mavenSummary.errors), Skipped: $($mavenSummary.skipped)；本次新报告合计 tests=$totalTests failures=$totalFailures errors=$totalErrors skipped=$totalSkipped"
+    } else {
+        '没有找到 Tests run 总汇总行'
+    }
+    Write-GateLog "Maven 总汇总     : $summaryDesc"
     Write-GateLog ("开始时间         : {0}（UTC {1}）" -f $runStartUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'), $runStartUtc.ToString('HH:mm:ss'))
     Write-GateLog ("结束时间         : {0}（UTC {1}）" -f $endUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'), $endUtc.ToString('HH:mm:ss'))
     Write-GateLog ("总耗时           : {0:N1} 秒（Maven {1:N1} 秒）" -f ($endUtc - $runStartUtc).TotalSeconds, ($mvnEndUtc - $mvnStartUtc).TotalSeconds)
@@ -1138,6 +1295,9 @@ try {
         $shownCount++
         if ($shownCount -gt 60) { Write-GateLog "  ……其余 $($printedRows.Count - 60) 个类见 class-summary.csv"; break }
         $mark = if ($r.fresh) { '[本次新报告]' } elseif ($isTargeted) { "[不采信：$($r.note)]" } else { '' }
+        if ($isTargeted -and $r.origin -eq 'fixed') { $mark += '[固定名单]' }
+        if ($isTargeted -and $r.origin -eq 'fixed+requested') { $mark += '[固定名单+本批]' }
+        if ($r.reducedTestCount) { $mark += '[用例数变少]' }
         Write-GateLog ("  {0}  tests={1} failures={2} errors={3} skipped={4} {5}" -f $r.className, $r.tests, $r.failures, $r.errors, $r.skipped, $mark)
     }
     Write-GateLog ("合计             : {0} 个类  tests={1} failures={2} errors={3} skipped={4}" -f $classRows.Count, $totalTests, $totalFailures, $totalErrors, $totalSkipped)
@@ -1151,6 +1311,7 @@ try {
         if ($shownDetails -gt 30) { Write-GateLog "失败明细         : ……其余 $($failureDetails.Count - 30) 条见 receipt.json 的 failureDetails"; break }
         Write-GateLog "失败明细         : $d"
     }
+    foreach ($w in $reducedTestCountWarnings) { Write-GateLog "警告（用例数变少）: $w" }
     foreach ($ve in $validationErrors) { Write-GateLog "门禁校验问题     : $ve" }
     Write-GateLog "receipt.json     : $receiptPath"
     Write-GateLog "Maven 日志       : $(Join-Path $snapshotDir 'maven-stdout.log')"

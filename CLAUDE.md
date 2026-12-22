@@ -22,10 +22,11 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 
 - **L0（编写者 / 单 worker 改动后自测）**：只跑本次改动映射到的相关测试类，增量不 `clean`，热机目标 1–3 分钟；禁止各 worker 自行全量刷 `mvn test`，重型候选同样受机器级锁约束、串行执行。
   例：`-Level L0 -TestClasses AboutOfflineTest`（等价直跑 `mvn -o -Dmaven.repo.local=<repo> -Dtest=<类列表> -Dsurefire.failIfNoSpecifiedTests=true test`）。
-- **L1（集成负责人在合并候选确定前跑核心门禁）**：固定名单 + 本批变更测试类一起跑，目标 4–8 分钟。
-  固定名单：`PermissionEngineTest,RestrictedPolicyTest,CrashDiagnosticsTest,AgentLoopTest,ParentResumeDispatchTest,BrowserMirrorTest,AgentActionRecoveryV27Test,AgentHttpActionRecoveryV27Test`。
-  例：`-Level L1 -TestClasses "<上述固定名单>,<本批变更类>" -LockTimeoutMinutes 30`。
+- **L1（集成负责人在合并候选确定前跑核心门禁）**：固定 8 类 + 本批变更测试类一起跑，目标 4–8 分钟。
+  固定 8 类由脚本自动并入执行列表（与 `-TestClasses` 取并集去重）：`PermissionEngineTest`、`RestrictedPolicyTest`、`CrashDiagnosticsTest`、`AgentLoopTest`、`ParentResumeDispatchTest`、`BrowserMirrorTest`、`AgentActionRecoveryV27Test`、`AgentHttpActionRecoveryV27Test`；不传 `-TestClasses` 就只跑固定 8 类。
+  例：`-Level L1 -TestClasses <本批变更类> -LockTimeoutMinutes 30`（固定名单不用自己写）。回执里 `requestedResolvedTestClasses` 是调用方请求的类，`l1FixedClasses` 是固定名单，`resolvedTestClasses` 是实际执行列表。
 - **L2（集成负责人独占全量回归）**：每批在同一不可变候选提交上、持机器级锁独占串行跑一次：`-Level L2`（等价 `mvn -o -Dmaven.repo.local=<repo> test`；L2 拒绝 `-TestClasses`，防止子集冒充全量）。
+  L2 通过要同时满足三道完整性核验，只跑 1 个类拿不到通过：(a) Maven 输出末尾的 `Tests run: N, Failures: F, Errors: E, Skipped: S` 总汇总，与本次新写 XML 的合计逐项相等（找不到这一行也判失败）；(b) 本次新报告的测试类数不少于 `-MinExpectedL2Classes`（默认 800，硬下限 600：现在全量是 944 个测试类，12-20 的历史样本是 852 个，正常增删用例不会一次掉到 600 以下，而任何真正的过滤都远低于它）；(c) `-ExtraArgs` 只放行白名单：`-Dfile.encoding=…`、`-Duser.language=…`、`-Duser.country=…`、`-Dminion.browser.chrome=…`、`-B` / `--batch-mode`、`-ntp` / `--no-transfer-progress`，其余在调用 Maven 之前拒绝。
   保持默认 `forkCount=1`，目标 15–22 分钟（改造后以同机中位数下降 10% 为验收目标）。同一 commit 共享该次成功凭证（`receipt.json`）；只有候选提交、依赖或相关环境变更才使凭证失效重跑。
 - **L3（内网发布验收人实机验收）**：发版前在 Win7 SP1 / Chrome 109 实机预约窗口期独占 30–60 分钟、串行做安装升级与交互验收：真实安装升级、启动、关于、窗口遮挡 / 最小化恢复与输入、弹窗下载、权限拒绝、防重、中文与旧配置。
   现有验收依据：`offline-package/内网Win7安装说明.txt`、`docs/acceptance/内网八批次回放验收.md`、`docs/superpowers/plans/2026-12-15-内网浏览器操作与内置Chrome体验开发方案.md`。
@@ -37,11 +38,13 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
 1. **机器级互斥**：命名 Mutex `Global\MinionTestGateLock`（建不了退回 `Local\`）+ `%ProgramData%\minion-test-gate\owner.json`（属主 PID 与进程启动时间、候选 commit、Level、开始时间、工作目录、Maven 启动进程及其启动时间），跨工作树互斥。
    拿不到锁默认立即拒绝（退出码 3）并打印属主；要排队才给 `-LockTimeoutMinutes <分钟>`。上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本及其祖先、身份对不上的进程一律不碰。
    `finally` 里被中断时先结束本次启动的 Maven，再删自己 PID 的登记、释放 Mutex；`-SkipLock` 仅限调试。
-2. **跳过测试一律拒绝**：`-ExtraArgs`、全部环境变量（`MAVEN_OPTS` / `MAVEN_ARGS` / `JAVA_TOOL_OPTIONS` 等）、项目 `.mvn\maven.config` 与 `.mvn\jvm.config` 里出现 `-DskipTests`、`-Dmaven.test.skip`（含 `=true`、裸参数、`maven.test.skip.exec`），安全闸发现即非零退出、不执行 Maven。
-   `-Dtest`、`-Dsurefire.failIfNoSpecifiedTests` 只能由脚本给；L0 / L1 / L3 空 `TestClasses`、L2 带 `TestClasses`、类名不存在、简名有歧义、带通配符，同样在调用 Maven 之前非零退出。
-3. **凭证必须是本次新写的**：L0 / L1 / L3 运行前记下每个目标类 `TEST-<全限定类名>.xml` 的时间戳（不删旧报告），运行后逐类核对是本次新写入（写入时间严格晚于运行前、且不早于本轮启动）。
-   缺报告、旧报告、`tests=0`、请求的用例全部被跳过都判失败；L2 一份新报告都没有、或 Maven 退出码为 0 而 XML 统计有失败，同样按假通过拦截。不能只看退出码或部分匹配。
-4. **凭证落盘**：每次执行 Maven 都写入 `target\test-gate-receipts\<UTC时间戳>-<Level>\`：`receipt.json`（候选 commit、工作区是否有未提交改动、触发人、层级、目标类、起止时间与耗时、Maven 完整命令行与退出码、锁、逐类统计、失败与跳过清单）、`maven-stdout.log`、`maven-stderr.log`、`class-summary.csv`、`surefire-reports\`（本次新报告的副本）。
+2. **跳过测试、筛选用例的参数一律拒绝**：`-ExtraArgs`、全部环境变量（`MAVEN_OPTS` / `MAVEN_ARGS` / `JAVA_TOOL_OPTIONS` 等）、项目 `.mvn\maven.config` 与 `.mvn\jvm.config` 里出现下列任一参数，安全闸发现即非零退出、不执行 Maven。匹配前先按 Maven 命令行的引号规则去掉 `"` 和 `'`，`-D"skipTests"=true`、`-D"test"=X` 这种夹引号的写法一样拦。
+   跳过测试：`-DskipTests`、`-Dmaven.test.skip`（含 `.exec`）。筛选用例：`-Dgroups`、`-DexcludedGroups`、`-Dincludes`、`-Dexcludes`、`-Dsurefire.includes`、`-Dsurefire.excludes`、`-Dsurefire.includesFile`、`-Dsurefire.excludesFile`、`-DfailIfNoTests`、`-Dmaven.test.failure.ignore`。
+   `-Dtest`、`-Dsurefire.test`、`-Dsurefire.failIfNoSpecifiedTests` 只能由脚本给；L0 / L3 空 `TestClasses`、L2 带 `TestClasses`、类名不存在、简名有歧义、带通配符，同样在调用 Maven 之前非零退出。
+3. **凭证必须是本次新写的**：L0 / L1 / L3 运行前记下每个目标类 `TEST-<全限定类名>.xml` 的时间戳和用例数（不删旧报告），运行后逐类核对是本次新写入（写入时间严格晚于运行前、且不早于本轮启动）。
+   缺报告、旧报告、`tests=0`、请求的用例全部被跳过都判失败；L2 按上面的三道完整性核验；Maven 退出码为 0 而 XML 统计有失败，同样按假通过拦截。不能只看退出码或部分匹配。
+   回执里每个类都记 `previousTests`（运行前旧报告的用例数）和 `tests`（本次用例数）；本次少于旧数时控制台和回执给出警告（`reducedTestCountWarnings`），只警告不判失败——删了用例会这样，用例被筛掉也会这样，由人对照改动确认。
+4. **凭证落盘**：每次执行 Maven 都写入 `target\test-gate-receipts\<UTC时间戳>-<Level>\`：`receipt.json`（候选 commit、工作区是否有未提交改动、触发人、层级、请求的类 / L1 固定名单 / 实际执行列表、起止时间与耗时、Maven 完整命令行与退出码、Maven 总汇总 `mavenSummary`、锁、逐类统计（含运行前旧用例数）、失败与跳过清单、用例数变少的警告）、`maven-stdout.log`、`maven-stderr.log`、`class-summary.csv`、`surefire-reports\`（本次新报告的副本）。
 5. 测试不得连公网、不得接真实模型与真实密钥；超时或中断只清理本次启动的进程树，绝不误杀无关 Java 进程或办公 Chrome。
 
 ## 包结构（详见 docs/ARCHITECTURE.md）
