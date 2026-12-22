@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>跨frame重复标签宿主</title></head>
+<body>
+<h1>多iframe重复标签对照</h1>
+<iframe id="fa" src="about:blank" style="width:500px;height:220px"></iframe>
+<iframe id="fb" src="about:blank" style="width:500px;height:220px"></iframe>
+<script>
+(function () {
+  var qs = location.search.substring(1).split('&');
+  var TAG = 't0';
+  for (var i = 0; i < qs.length; i++) { if (qs[i].indexOf('tag=') === 0) TAG = decodeURIComponent(qs[i].substring(4)); }
+  document.getElementById('fa').src = '/closed-loop-frame-child.html?role=A&tag=' + encodeURIComponent(TAG);
+  document.getElementById('fb').src = '/closed-loop-frame-child.html?role=B&tag=' + encodeURIComponent(TAG);
+})();
+</script>
+</body>
+</html>

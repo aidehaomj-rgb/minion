@@ -156,6 +156,8 @@ public class BrowserSession {
     }
     /** 发现到的页面 target：targetId → 记录。读线程写、别的线程读，所以用并发表 */
     private final ConcurrentMap<String, SeenPage> pages = new ConcurrentHashMap<String, SeenPage>();
+    /** 单调递增的观察代数：快照生成、主框架导航或快照失效时递增（供闭环回执绑定回查，只读）。 */
+    private final java.util.concurrent.atomic.AtomicLong observationEpoch = new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean discoveryOn;
     /** 每个页签「已经报告过的新窗口」报到什么时候（born 时间），免得同一个新窗口在每次结果里都出现 */
     private final Map<String, Long> popupsReportedUpTo = new LinkedHashMap<String, Long>();
@@ -620,7 +622,10 @@ public class BrowserSession {
      * 导航事件（读线程调，不能拿会话的锁）：记下页签主框架到了哪个地址。扁平化下跨进程 iframe 的会话也登记在 tabBySession 里，
      * 只认页签自己的会话；子框架的导航 CdpClient 已经不报了。
      */
+    public long observationEpoch() { return observationEpoch.get(); }
+
     private void noteNavigation(String sessionId, String url) {
+        observationEpoch.incrementAndGet();
         if (!flatten) {
             if (current != null) {
                 current.url = url;
@@ -642,6 +647,7 @@ public class BrowserSession {
         Tab tab = tabsById.get(targetId);
         if (tab != null && !url.isEmpty()) {
             if (!url.equals(tab.url)) {
+                observationEpoch.incrementAndGet();
                 tab.navigatedSinceSnapshot = true;
                 tab.focusStale = true;
             }
@@ -1448,6 +1454,7 @@ public class BrowserSession {
         Tab tab = current;
         if (tab == null) return;
         tab.accessibilitySnapshotVersion++;
+        observationEpoch.incrementAndGet();
         tab.accessibilitySnapshot = null;
         tab.navigatedSinceSnapshot = true;
         tab.focusStale = true;
@@ -2340,6 +2347,93 @@ public class BrowserSession {
     /** 当前页签的 targetId（直连的老路径上是空串） */
     public synchronized String currentTabId() { return current == null ? "" : current.targetId; }
 
+    /**
+     * 闭环只读回读：按 ref 在最新快照里找到 backendNodeId，在其原 frame 会话上做只读属性探针（不回写、不点按）。
+     * 密码框只回非空布尔与长度，绝不回传密码明文；节点已被替换找不到时回 found=false 由调用方降级判断。
+     */
+    synchronized JsonObject readbackRefNode(String ref) throws IOException {
+        Tab tab = current;
+        JsonObject out = new JsonObject();
+        AccessibilitySnapshot snapshot = tab == null ? null : tab.accessibilitySnapshot;
+        AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(ref);
+        if (target == null || target.backendNodeId == null) { out.addProperty("found", false); return out; }
+        String objectGroup = "minion-rb-" + UUID.randomUUID();
+        String frameSession = target.sessionFor(tab.sessionId);
+        try {
+            String objectId = resolveAxObject(target, objectGroup, frameSession);
+            String fn = "function(){var e=this;if(!e||!e.isConnected)return {found:false};"
+                    + "var it=e.tagName==='INPUT'?String(e.type||'').toLowerCase():'';var pw=it==='password';"
+                    + "var ce=!!e.isContentEditable;var v=pw?(e.value?'***':''):(ce?String(e.textContent||''):String(e.value==null?'':e.value));"
+                    + "return {found:true,password:pw,tag:String(e.tagName||''),type:it,value:v,"
+                    + "valueLength:(ce?String(e.textContent||'').length:String(e.value==null?'':e.value).length),"
+                    + "nonEmpty:v.length>0,checked:typeof e.checked==='boolean'?e.checked:null,"
+                    + "text:String(e.innerText||e.textContent||'').slice(0,800),disabled:!!(e.disabled||e.getAttribute('aria-disabled')==='true'),url:e.ownerDocument.location.href};}";
+            JsonObject r = callOn(objectGroup, frameSession, objectId, fn);
+            r.addProperty("ref", target.ref);
+            r.addProperty("frameRef", target.frameRef);
+            r.addProperty("role", target.role == null ? "" : target.role);
+            return r;
+        } finally {
+            release(objectGroup, frameSession);
+            release(objectGroup, tab.sessionId);
+        }
+    }
+
+    /**
+     * 受控重新观察（只重观察定位，不执行动作）：重新拉一份 ax_snapshot，在相同 frame 内按 role+name 找未禁用候选。
+     * 只有候选恰好 1 个且未禁用才回 ok=true 与新 ref/expectedVersion；0 个、多个或禁用都回 ok=false 与 candidateCount。
+     */
+    synchronized JsonObject reobserveRef(String ref) throws IOException {
+        JsonObject out = new JsonObject();
+        Tab tab = current;
+        AccessibilitySnapshot old = tab == null ? null : tab.accessibilitySnapshot;
+        AccessibilitySnapshot.Ref original = old == null ? null : old.resolve(ref);
+        if (original == null) {
+            out.addProperty("ok", false); out.addProperty("candidateCount", 0);
+            out.addProperty("reason", "原引用不在当前快照中，无法确认原 role/name 语义");
+            return out;
+        }
+        assertAutomaticAllowed();
+        String policyProblem = policyRefusal();
+        if (policyProblem != null && !policyProblem.isEmpty()) {
+            out.addProperty("ok", false); out.addProperty("candidateCount", 0);
+            out.addProperty("reason", "站点策略拒绝当前页面：" + policyProblem);
+            return out;
+        }
+        accessibilitySnapshot(false);
+        AccessibilitySnapshot fresh = tab.accessibilitySnapshot;
+        List<AccessibilitySnapshot.Ref> candidates = new ArrayList<AccessibilitySnapshot.Ref>();
+        String expectedRole = original.role == null ? "" : original.role.trim();
+        String expectedName = original.name == null ? "" : original.name.trim();
+        for (AccessibilitySnapshot.Ref r : fresh.refs()) {
+            String role = r.role == null ? "" : r.role.trim();
+            String name = r.name == null ? "" : r.name.trim();
+            boolean sameFrame = (original.frameId != null && !original.frameId.isEmpty() && original.frameId.equals(r.frameId))
+                    || (original.frameRef != null && original.frameRef.equals(r.frameRef));
+            if (sameFrame && role.equalsIgnoreCase(expectedRole) && name.equals(expectedName)) candidates.add(r);
+        }
+        out.addProperty("candidateCount", candidates.size());
+        out.addProperty("role", original.role == null ? "" : original.role);
+        out.addProperty("name", expectedName);
+        if (candidates.size() != 1) {
+            out.addProperty("ok", false);
+            out.addProperty("reason", "重观察后同 frame 同名候选数为 " + candidates.size() + "（要求恰好 1 个）");
+            return out;
+        }
+        AccessibilitySnapshot.Ref picked = candidates.get(0);
+        if (picked.disabled) {
+            out.addProperty("ok", false);
+            out.addProperty("reason", "重观察后唯一目标处于 disabled 状态");
+            return out;
+        }
+        out.addProperty("ok", true);
+        out.addProperty("ref", picked.ref);
+        out.addProperty("frame", picked.frameRef == null ? "" : picked.frameRef);
+        out.addProperty("expectedVersion", "ax-" + fresh.version());
+        out.addProperty("observationEpoch", observationEpoch.get());
+        return out;
+    }
+
     void notePopups(PopupWatch w, JsonObject out, boolean nativeInput) {
         if (w != null && current != null) notePopups(current, w, out, nativeInput);
     }
@@ -2715,6 +2809,7 @@ public class BrowserSession {
                 value(page, "title"), value(page, "url"), diff && sameDocument ? previous : null);
         noteFrameVersions(tab, snapshot);
         tab.accessibilitySnapshot = snapshot;
+        observationEpoch.incrementAndGet();
         tab.navigatedSinceSnapshot = false;
         tab.focusStale = false;
         tab.focusOutside = snapshot.focusOutside();
