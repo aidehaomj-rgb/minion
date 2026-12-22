@@ -700,10 +700,12 @@ public class P0ReceiptLossRecoveryTest {
             dlog.recordCancelledBeforeSend("cfg-act-0", 5L, "cancelled");
             AtomicInteger retries = new AtomicInteger();
             ConfirmGate gate = new ConfirmGate(reloaded, new FakeConfirmUi(ConfirmUi.Decision.APPROVE));
-            RecoveryDecisionSupport engine = new RecoveryDecisionSupport(ledger, reloaded,
-                    new RecoveryDecisionSupport.HttpTicketQuerier(server.baseUrl() + server.getQueryPath(), reloaded),
+            RecoveryDecisionSupport engine = new RecoveryDecisionSupport(ledger,
+                    new RecoveryDecisionSupport.HttpTicketQuerier(server.baseUrl() + server.getQueryPath(),
+                            reloaded.recoveryTicketQueryTimeoutMs()),
                     in -> RecoveryDecisionSupport.AuthDecision.allow(),
-                    deliveryEvidence(dlog, server), in -> retries.incrementAndGet());
+                    deliveryEvidence(dlog, server), in -> retries.incrementAndGet(),
+                    reloaded.recoveryAutoRetryMaxAttempts());
             RecoveryDecisionSupport.RecoveryOutcome o = engine.recover(SESSION_ID, "cfg-act-0");
             assertFalse(o.isVerified());
             assertEquals("MAX_RETRY_ATTEMPTS_REACHED", o.reasonCode);

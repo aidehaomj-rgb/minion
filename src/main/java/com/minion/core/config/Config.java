@@ -704,7 +704,9 @@ public class Config {
 
     // P0-A 动作账本恢复与 StopGate capability 路由开关
     public boolean recoveryLedgerEnabled() { return Boolean.parseBoolean(get("recovery.ledger.enabled", "true")); }
+    /** 当前仅测试/预留使用，生产恢复链路未接线（FeatureFlags.UNWIRED），向后兼容保留读取值。 */
     public int recoveryAutoRetryMaxAttempts() { return Math.max(0, Integer.parseInt(get("recovery.autoRetry.maxAttempts", "1"))); }
+    /** 当前仅测试/预留使用，生产恢复链路未接线（FeatureFlags.UNWIRED），向后兼容保留读取值。 */
     public int recoveryTicketQueryTimeoutMs() { return Math.max(50, Integer.parseInt(get("recovery.ticketQuery.timeoutMs", "800"))); }
     public boolean stopgateCapabilityRoutingEnabled() { return Boolean.parseBoolean(get("stopgate.capability.routing.enabled", "true")); }
     public String stopgateCapabilityIsolatedReview() { return get("stopgate.capability.isolatedReview", "auto"); }

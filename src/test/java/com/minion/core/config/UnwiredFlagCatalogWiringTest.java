@@ -22,7 +22,7 @@ import java.util.Map;
 import static org.junit.Assert.*;
 
 /**
- * C4：9 个 UNWIRED 假开关在真实展示入口（FeatureFlags.render / /config 同源、Config 工具、SessionManager /doctor）
+ * C4：11 个 UNWIRED 假开关（原 9 个 + P0-A 预留未接线 2 个）在真实展示入口（FeatureFlags.render / /config 同源、Config 工具、SessionManager /doctor）
  * 全部带「未接线不生效」与非空替代说明，并核对默认值注释修正。
  */
 public class UnwiredFlagCatalogWiringTest {
@@ -34,6 +34,12 @@ public class UnwiredFlagCatalogWiringTest {
             "bash.sessionEnv.enabled", "mcp.trustedConcurrencyServers", "skills.shellInjection",
             "session.cleanupPeriodDays", "glob.ccSemantics"
     };
+    private static final String[] EXPECTED_11 = {
+            "hooks.enabled", "hooks.timeoutBehavior", "tools.maxConcurrency", "bash.autoBackground",
+            "bash.sessionEnv.enabled", "mcp.trustedConcurrencyServers", "skills.shellInjection",
+            "session.cleanupPeriodDays", "glob.ccSemantics",
+            "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs"
+    };
 
     @Test public void catalogCoversExactlyUnwiredAndEachHasReplacement() {
         for (String key : FeatureFlags.UNWIRED) {
@@ -43,22 +49,26 @@ public class UnwiredFlagCatalogWiringTest {
             assertFalse(key, UnwiredFlagCatalog.replacement(key).trim().isEmpty());
         }
         assertEquals(FeatureFlags.UNWIRED.size(), UnwiredFlagCatalog.describeAll(null).size());
+        assertEquals("UNWIRED 目录共 11 个键", 11, FeatureFlags.UNWIRED.size());
         for (String key : EXPECTED_9) {
-            assertFalse("9 个预期键必须在 UNWIRED 中: " + key, FeatureFlags.wired(key));
+            assertFalse("原 9 个预期键必须在 UNWIRED 中: " + key, FeatureFlags.wired(key));
+            assertTrue(UnwiredFlagCatalog.isUnwired(key));
+        }
+        for (String key : EXPECTED_11) {
             assertTrue(UnwiredFlagCatalog.isUnwired(key));
         }
         assertFalse(UnwiredFlagCatalog.isUnwired("hooks.disableAll"));
         assertEquals("", UnwiredFlagCatalog.statusLabel("hooks.disableAll"));
     }
 
-    @Test public void featureFlagsRenderAndConfigToolWireAlternativesForAllNine() throws Exception {
+    @Test public void featureFlagsRenderAndConfigToolWireAlternativesForAllEleven() throws Exception {
         Path dir = tmp.newFolder("cfg-render").toPath();
         Config c = Config.load(dir);
         c.set("hooks.enabled", "false"); // 模拟管理员误把假开关写成 false
         FeatureFlags flags = new FeatureFlags(c);
 
         String all = flags.render(null);
-        for (String key : EXPECTED_9) {
+        for (String key : EXPECTED_11) {
             String filtered = flags.render(key);
             assertTrue("render 过滤后应含该键 " + key, filtered.contains(key));
             assertTrue(key + " render 须含「未接线不生效」: " + filtered, filtered.contains("未接线不生效"));
@@ -78,8 +88,8 @@ public class UnwiredFlagCatalogWiringTest {
         assertTrue(tr.ok);
         assertTrue(tr.output, tr.output.contains("未接线不生效；真正关停请设 hooks.disableAll=true"));
         ToolResult allTr = configTool.execute(queryOf(""));
-        for (String key : EXPECTED_9) assertTrue(allTr.output.contains(key));
-        assertEquals(9, countOccurrences(allTr.output, "未接线不生效"));
+        for (String key : EXPECTED_11) assertTrue(allTr.output.contains(key));
+        assertEquals(11, countOccurrences(allTr.output, "未接线不生效"));
         assertFalse(new FeatureFlags(c).render("hooks.disableAll").contains("未接线不生效"));
     }
 
@@ -103,7 +113,7 @@ public class UnwiredFlagCatalogWiringTest {
                 assertFalse("我们的 doctor 行本身不应为探测失败", unwiredLine.contains("[失败]"));
 
                 String row = lineContaining(doctor, "未接线配置项");
-                for (String key : EXPECTED_9) assertTrue("doctor 行应点名键 " + key, row.contains(key));
+                for (String key : EXPECTED_11) assertTrue("doctor 行应点名键 " + key, row.contains(key));
             } finally {
                 manager.shutdown();
             }
@@ -137,6 +147,30 @@ public class UnwiredFlagCatalogWiringTest {
             assertTrue(wiredNew + " 必须在模板里", configProps.contains(wiredNew + "="));
             assertFalse(wiredNew + " 不得放进 UNWIRED", FeatureFlags.UNWIRED.contains(wiredNew));
         }
+    }
+
+
+    @Test public void recoveryAutoRetryAndTicketTimeoutExplainProductionAlternativeInRealViews() throws Exception {
+        Path dir = tmp.newFolder("cfg-rec-unwired").toPath();
+        Config c = Config.load(dir);
+        c.set("recovery.autoRetry.maxAttempts", "5");
+        c.set("recovery.ticketQuery.timeoutMs", "1200");
+        FeatureFlags flags = new FeatureFlags(c);
+        for (String key : new String[]{"recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs"}) {
+            assertFalse(FeatureFlags.wired(key));
+            String rendered = flags.render(key);
+            assertTrue(rendered, rendered.contains("未接线不生效"));
+            assertTrue(rendered, rendered.contains("不自动"));
+            String admin = UnwiredFlagCatalog.describeForAdmin(key, c);
+            assertTrue(admin, admin.contains("人工核对"));
+            assertTrue(admin, admin.contains("夹具") || admin.contains("测试"));
+            assertFalse(UnwiredFlagCatalog.doctorSummary(c).contains("9 项均为"));
+        }
+        assertTrue("账本观测与 Esc 宿主事实开关仍是已接线开关", FeatureFlags.wired("recovery.ledger.enabled"));
+        assertFalse(flags.render("recovery.ledger.enabled").contains("未接线不生效"));
+        // 向后兼容读取 getter 仍返回值（仅测试/预留读取）
+        assertEquals(5, c.recoveryAutoRetryMaxAttempts());
+        assertEquals(1200, c.recoveryTicketQueryTimeoutMs());
     }
 
     private static com.google.gson.JsonObject queryOf(String q) {

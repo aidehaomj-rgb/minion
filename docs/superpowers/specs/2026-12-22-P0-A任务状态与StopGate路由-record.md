@@ -81,15 +81,19 @@
 
 1. 查账本当前最新事件：不存在返回 `ACTION_NOT_IN_LEDGER`（非完成）。若已为 `VERIFIED` → 直接关联已有 `ticketId` 与原 `taskRevision` 返回（防恢复调用自身重复），**0 自动 POST**。
 2. `AuthorizationChecker.check`：失败保持原非完成状态，写 `manualCheck=true` / `manualCheckEntry`，`reasonCode=AUTH_REVOKED` 或 `TASK_REVISION_CHANGED`，0 自动 POST、0 落库新增。
-3. `TicketQuerier.query`（`HttpTicketQuerier` 走 `Proxy.NO_PROXY`、禁重定向、connect/read 超时取 `recovery.ticketQuery.timeoutMs` 或显式参数）：
-   - `FOUND`：转 `VERIFIED`（`recordVerified` 沿用原 `actionId` 与原 `taskRevision`，记 `ticketId` 与响应摘要哈希，`reasonCode=TICKET_CONFIRMED`），报告「此前已生效…不重复执行」，**0 自动 POST**。
+3. `TicketQuerier.query`（`HttpTicketQuerier` 走 `Proxy.NO_PROXY`、禁重定向、查询 URL 同时附带 `actionId` 与 `taskRevision` 参数；connect/read 超时由显式参数 `HttpTicketQuerier(url, timeoutMs)` 指定——`recovery.ticketQuery.timeoutMs` 生产未接线，见 §7）：
+   - `FOUND`：先核对票据 `taskRevision` 与当前动作 `taskRevision`（票据缺修订号仅允许本身无正修订号的兼容动作；不一致或缺失转 `UNKNOWN` + `manualCheck=true`，`reasonCode=TICKET_REVISION_MISMATCH`，不标 `VERIFIED`），一致才转 `VERIFIED`（`recordVerified` 沿用原 `actionId` 与原 `taskRevision`，记 `ticketId` 与响应摘要哈希，`reasonCode=TICKET_CONFIRMED`），报告「此前已生效…不重复执行」，**0 自动 POST**。
    - `UNAVAILABLE`（503 / 连接失败 / 超时 / 非合法票据 JSON / 缺 found 字段）：保持/置为 `UNKNOWN`，`manualCheck=true` 并写 `manualCheckEntry`（`manualCheck://session/.../action/...` 人工核对入口描述），`reasonCode=QUERY_UNAVAILABLE`，**自动 POST=0、绝不误报完成**。
    - `NOT_FOUND`（正常返回 `found:false`）：
      - 不满足「确认未发送」双路证据（含 `UNKNOWN`、`dispatched=true`、客户端已投递或服务端入口已到达、证据不足）→ 置 `UNKNOWN` + `manualCheck=true`，已发出场景 `reasonCode=DISPATCHED_NOT_FOUND`（「已发出但未查到票据，需人工核对业务流水」），**自动 POST=0**。`DISCONNECT_BEFORE_COMMIT` 已实测走此分支。
      - 满足确认未发送：`status == NOT_SENT` 且无 `dispatched` 标记、`DeliverySnapshot.provesNotDispatched()`（客户端 `dispatchedCount==0` 且有投递前取消或服务端入口到达 0 佐证，服务端入口证据可用时到达数必须为 0）：
        - `contractRetryAllowed != "true"` → `CONTRACT_RETRY_DENIED`，保持 `NOT_SENT` + `manualCheck=true`，0 POST。
-       - 无执行器或已达 `recovery.autoRetry.maxAttempts`（默认 1）→ `MAX_RETRY_ATTEMPTS_REACHED` / `NO_RETRY_EXECUTOR`，保持 `NOT_SENT`，0 POST。
-       - 通过 → `markDispatched(actionId, true)`（`autoRetryAttempts` +1、复用原 `actionId` 与原 `taskRevision`）调用一次 `RetryExecutor`；抛异常也不放弃核对，立即 `TicketQuerier.query` 闭环：查到票 → `VERIFIED`（`AUTO_RETRY_VERIFIED`，`autoPostCount=1`）；查不到 → `UNKNOWN` + `manualCheck=true`（`RETRY_NOT_VERIFIED`），不再重发。
+       - 无执行器或已达引擎 `maxAutoRetryAttempts` 参数上限（默认 1；显式构造参数，对应配置键 `recovery.autoRetry.maxAttempts` 生产未接线）→ `MAX_RETRY_ATTEMPTS_REACHED` / `NO_RETRY_EXECUTOR`，保持 `NOT_SENT`，0 POST。
+       - 通过 → `markDispatched(actionId, true)`（`autoRetryAttempts` +1、复用原 `actionId` 与原 `taskRevision`）调用一次 `RetryExecutor`；抛异常也不放弃核对，立即 `TicketQuerier.query` 闭环：查到票 → `VERIFIED`（`AUTO_RETRY_VERIFIED`，`autoPostCount=1`）；查不到或票据修订不符 → `UNKNOWN` + `manualCheck=true`（`RETRY_NOT_VERIFIED` / `TICKET_REVISION_MISMATCH`），不再重发。
+
+并发与幂等（2026-12-22 P2-2）：`recover` 整段判定与重试包在按 `sessionId+actionId` 分桶的固定 256 桶 `ReentrantLock` 内并在锁内重读最新账本态，同一 `NOT_SENT` 动作并发恢复只重试一次；`appendTransition` 对未显式指定 `reportGroup` 的可汇报事件在同 `status`/`reasonCode`/`ticketId` 结论下不重复追加事件、结论变化但旧组未汇报时复用旧组，重复 `recoverAll` 不再制造新 `rec-UUID` 组重复注入宿主事实。
+
+**生产接线边界（2026-12-22 P2-1 裁决）**：本版生产落地为「账本观测 + Esc 宿主事实注入 + 人工核对入口」，`RecoveryDecisionSupport` 保持独立引擎类（测试与后续显式装配使用），未接进生产自动恢复链路；生产不自动查票、不自动重发非幂等动作（`RecoverySupport.beforeToolExecution` 写死 `allowAutoRetry=false`）。B 包 `BrowserActionTool`/`WindowTool`/`ComputerBatch` 的 `actionEventListener`/`taskRevision` setter 当前供测试与后续显式装配使用，生产默认未挂 listener（避免与 `RecoverySupport` 账本双写重复）。账本 `turnKey` 自 P2-3 起改用调用所属 assistant 消息 `eventId`/索引（同轮稳定、跨轮不复用），`recordIntentWithId` 对同 id 核对工具名、规范化参数摘要与 `taskRevision`，不一致派生新 id 并记 `collisionFrom`。
 
 ## 6. A4 StopGate capability 三路由
 
@@ -119,13 +123,13 @@
 
 ## 7. 配置键清单与回滚
 
-三处默认值（Java 回退、`src/resource/config.properties`、`src/resource/replica-offline.properties`）与 `FeatureFlags` 目录值完全一致，全部已接线（有真实读取点，不在 `FeatureFlags.UNWIRED`），`ConfigFactTableTest` 通过。未新增 `LockedKeys.LOCKABLE` 项（非企业策略锁定键），不触碰会话字段故 `RuntimeFeatureSettings` 无需新增条目。
+三处默认值（Java 回退、`src/resource/config.properties`、`src/resource/replica-offline.properties`）与 `FeatureFlags` 目录值完全一致，`ConfigFactTableTest` 通过。其中 `recovery.ledger.enabled`、`stopgate.capability.*` 已接线（有真实生产读取点，不在 `FeatureFlags.UNWIRED`）；`recovery.autoRetry.maxAttempts` 与 `recovery.ticketQuery.timeoutMs` 已标入 `FeatureFlags.UNWIRED`（`UnwiredFlagCatalog` 与 `FeatureFlags.render`/`ConfigViewTool`/`doctor` 均如实输出「未接线不生效」），`Config.java` 两个 getter 仅为测试/预留兼容保留、生产无调用，模板注释标明「【预留未接线，生产当前不消费】」。未新增 `LockedKeys.LOCKABLE` 项（非企业策略锁定键），不触碰会话字段故 `RuntimeFeatureSettings` 无需新增条目。
 
 | 键 | 默认值 | 作用 | 回滚效果 |
 |---|---|---|---|
 | `recovery.ledger.enabled` | `true` | 账本记录与宿主事实总开关 | 设 `false`：不记新账本、不注入宿主事实；已有账本文件保留且可只读；`SessionStore` 不受影响 |
-| `recovery.autoRetry.maxAttempts` | `1` | 确认未发送动作的有界自动重试上限 | 设 `0`：关闭所有自动重试（确认未发送也只进人工/不自动重发） |
-| `recovery.ticketQuery.timeoutMs` | `800` | 票据只读查询 connect/read 超时毫秒（下限 50） | 只影响查询超时长短，超时一律按 `UNAVAILABLE` 转人工核对 |
+| `recovery.autoRetry.maxAttempts` | `1` | **UNWIRED 未接线不生效**：预留的自动重试上限；仅隔离测试或显式传参构造引擎时生效，生产当前无消费 | 改值不影响生产（生产本来就不自动重发）；要全局关账本/宿主事实用 `recovery.ledger.enabled=false` |
+| `recovery.ticketQuery.timeoutMs` | `800` | **UNWIRED 未接线不生效**：预留的票据查询超时；仅测试/显式传参构造 `HttpTicketQuerier` 时生效，生产当前不自动查票 | 改值不影响生产；人工核对按事实块提示只读查票 |
 | `stopgate.capability.routing.enabled` | `true` | StopGate capability 路由总闸 | 设 `false`：`routeRootReview` 返回 `null`，100% 回退 2.4.32 旧 StopGate/`reviewStop` 路径（实测与直接 `StopGate.evaluate` 结果逐字段一致） |
 | `stopgate.capability.isolatedReview` | `auto` | 隔离 reviewer 能力声明：`auto`/`true`/`false` | `auto` 对非 SFM 不变；显式 `false` 把支持隔离的 provider 也路由到本地事实/人工核对 |
 | `stopgate.capability.sfmIsolatedUrl` | `""`（空） | `isolatedReview=true` 时 SFM 网关的非流式 OpenAI 兼容隔离端点 | 留空回退 `model.role.review` 非 SFM 模型或人工核对 |
@@ -156,7 +160,9 @@
 | 已发出但未落库 | 3 | `DISCONNECT_BEFORE_COMMIT`（服务端入口到达 1、落库 0） | `DISPATCHED_NOT_FOUND`，`UNKNOWN` + 人工核对，绝不盲目重发 | 0 | 0 | 0 |
 | 两会话交错/跨会话隔离 | 1 组（4+ 动作交错） | 同目录共享账本文件交错写入不同 sessionId/grantRef/revision | 各恢复各的、串用对方授权判 `AUTH_REVOKED`、宿主事实互不串 actionId；分目录再验证一次 | 精确核对 | 0 | 0 |
 
-30 次硬指标总计：服务端重启后 `getCommittedWriteCount()=30`、`getDuplicatePostAttempts()=0`；30 次全部恢复 `VERIFIED` 且 `ticketId="T-"+原 actionId`、`taskRevision=原值`；恢复后下一轮模型请求可读宿主提示且 wire 合法。恢复耗时（本机 loopback 仅查询核对段，最后一轮统一验收实测）：整体 p50=7ms、p95=12ms、max=13ms（断响应 p50=5ms/p95=8ms，超时恢复 p50=6ms/p95=10ms，进程退出后加载核对 p50=9ms/p95=13ms；多轮之间在正常毫秒级抖动）。不含故障发生前的客户端超时等待与子进程启动耗时，明细及每次故障时机/重启点/进程句柄终态见报告文件。
+**指标口径说明（2026-12-22 P2-1）**：下述 30/30 是 `RecoveryDecisionSupport` **隔离引擎夹具指标**（测试手工装配引擎、`DeliveryEvidence` 与授权核对跑出的恢复核验结果），不代表本版生产会自动查票恢复。生产运行时的恢复落地是账本观测、Esc 宿主事实提示与人工核对入口。
+
+30 次硬指标总计（隔离夹具）：服务端重启后 `getCommittedWriteCount()=30`、`getDuplicatePostAttempts()=0`；30 次全部恢复 `VERIFIED` 且 `ticketId="T-"+原 actionId`、`taskRevision=原值`；恢复后下一轮模型请求可读宿主提示且 wire 合法。恢复耗时（本机 loopback 仅查询核对段，最后一轮统一验收实测）：整体 p50=7ms、p95=12ms、max=13ms（断响应 p50=5ms/p95=8ms，超时恢复 p50=6ms/p95=10ms，进程退出后加载核对 p50=9ms/p95=13ms；多轮之间在正常毫秒级抖动）。不含故障发生前的客户端超时等待与子进程启动耗时，明细及每次故障时机/重启点/进程句柄终态见报告文件。
 
 ### 8.3 E0 与既有回归
 - E0：`ActionEventJsonTest`、`ActionEventStoreTest`、`P0ReplayBaselineTest`、`ReplayModelServerTest` 全部通过。

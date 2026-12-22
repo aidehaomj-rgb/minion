@@ -4,7 +4,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.action.ActionEvent;
 import com.minion.core.action.ActionStatus;
-import com.minion.core.config.Config;
 import com.minion.core.security.permission.PermissionContext;
 import com.minion.core.tools.confirm.ConfirmGate;
 
@@ -76,10 +75,6 @@ public class RecoveryDecisionSupport {
                 throw new IllegalArgumentException("票据查询地址不能为空");
             this.endpointBase = endpointBase.trim();
             this.timeoutMs = Math.max(50, timeoutMs);
-        }
-
-        public HttpTicketQuerier(String endpointBase, Config cfg) {
-            this(endpointBase, cfg != null ? cfg.recoveryTicketQueryTimeoutMs() : 800);
         }
 
         @Override public TicketQuery query(String actionId, long taskRevision) {
@@ -297,14 +292,6 @@ public class RecoveryDecisionSupport {
         this.deliveryEvidence = deliveryEvidence;
         this.retryExecutor = retryExecutor;
         this.maxAutoRetryAttempts = Math.max(0, maxAutoRetryAttempts);
-    }
-
-    /** 按 Config 读取 recovery.autoRetry.maxAttempts 上限构造恢复引擎。 */
-    public RecoveryDecisionSupport(ActionLedger ledger, Config cfg, TicketQuerier ticketQuerier,
-                                   AuthorizationChecker authorizationChecker,
-                                   DeliveryEvidence deliveryEvidence, RetryExecutor retryExecutor) {
-        this(ledger, ticketQuerier, authorizationChecker, deliveryEvidence, retryExecutor,
-                cfg != null ? cfg.recoveryAutoRetryMaxAttempts() : 1);
     }
 
     /** 按 actionId 分桶的固定数量可重入锁池（避免 String.intern 永久驻留与锁对象无限增长）。 */

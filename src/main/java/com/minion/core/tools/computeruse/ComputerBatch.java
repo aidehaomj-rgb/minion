@@ -28,7 +28,13 @@ public final class ComputerBatch implements Tool {
     public void setClosedLoopConfig(com.minion.core.tools.computeruse.ComputerUseConfig config) {
         if (config != null) this.closedLoopConfig = config;
     }
+    /**
+     * 可选 ActionEvent 监听器（默认 null = no-op）。当前供测试与后续显式装配使用，生产默认未挂 listener：
+     * 生产 ToolExecutor 的写动作账本已由 RecoverySupport 维护，再挂 listener 写同一账本会产生两套状态机重复记账。
+     * setTaskRevision 只在挂了 listener 时随事件带出，生产未挂 listener 时保持默认 0 不影响账本。
+     */
     public void setActionEventListener(java.util.function.Consumer<com.minion.core.action.ActionEvent> listener) { this.actionEventListener = listener; }
+    /** 当前供测试与后续显式装配使用，生产默认未挂 listener 时未接线（见 setActionEventListener 注释）。 */
     public void setTaskRevision(long revision) { this.taskRevision = revision; }
 
     public ComputerBatch(Map<String, Tool> tools, ComputerUseSession session) {

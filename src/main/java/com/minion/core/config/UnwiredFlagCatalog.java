@@ -39,6 +39,13 @@ public final class UnwiredFlagCatalog {
                 + "固定保留 3 天（ToolOutputStore.DEFAULT_RETENTION_MS = 3 天，新建 AgentLoop 时 cleanupAsync 异步清理）。");
         m.put("glob.ccSemantics", "当前无替代开关：Glob 工具固定使用现有 GlobTool 的文件匹配与路径守卫实现，"
                 + "本键不改变匹配规则；如需特定过滤请调整 Glob 的 pattern/path 参数。");
+        m.put("recovery.autoRetry.maxAttempts", "生产当前只做动作账本观测、Esc 中断宿主事实提示与人工核对入口提示，"
+                + "不自动查票、不自动重发非幂等动作（RecoverySupport.beforeToolExecution 固定 allowAutoRetry=false）。"
+                + "本上限当前无生产消费效果，仅在隔离测试夹具（30/30 为隔离引擎夹具指标）或显式传参构造 RecoveryDecisionSupport 时生效；"
+                + "当前替代为按宿主事实块的人工核对步骤先只读核对票据/实际状态后再决定是否重发。");
+        m.put("recovery.ticketQuery.timeoutMs", "生产当前不自动查询业务票据：自动票据查询与恢复引擎未接进生产自动链路，"
+                + "超时参数当前无生产消费效果，仅在隔离测试夹具或显式传参构造 HttpTicketQuerier(url, timeoutMs) 时生效。"
+                + "当前替代为账本观测 + Esc 宿主事实提示 + 人工核对入口（按提示只读核对票据与业务流水）。");
         return Collections.unmodifiableMap(m);
     }
 
@@ -108,6 +115,8 @@ public final class UnwiredFlagCatalog {
         if ("skills.shellInjection".equals(key)) return "由技能来源 Skill.shellInjectionAllowed() 决定（插件来源禁）";
         if ("session.cleanupPeriodDays".equals(key)) return "不控制会话清理；工具外置输出固定保留 3 天";
         if ("glob.ccSemantics".equals(key)) return "Glob 固定走现有 GlobTool 语义";
+        if ("recovery.autoRetry.maxAttempts".equals(key)) return "生产不自动重发（allowAutoRetry=false），仅测试/显式传参引擎生效";
+        if ("recovery.ticketQuery.timeoutMs".equals(key)) return "生产不自动查票，超时参数仅测试/显式传参查询器生效";
         return LABEL;
     }
 }

@@ -116,11 +116,17 @@ public final class WindowTool implements Tool {
     private volatile long taskRevision;
     public void setClosedLoopConfig(ComputerUseConfig config) { if (config != null) this.closedLoopConfig = config; }
     public ComputerUseConfig closedLoopConfig() { return closedLoopConfig; }
+    /**
+     * 可选 ActionEvent 监听器（默认 null = no-op）。当前供测试与后续显式装配使用，生产默认未挂 listener：
+     * 生产 ToolExecutor 的写动作账本已由 RecoverySupport 维护，再挂 listener 写同一账本会产生两套状态机重复记账。
+     * setTaskRevision 只在挂了 listener 时随事件带出，生产未挂 listener 时保持默认 0 不影响账本。
+     */
     public void setActionEventListener(java.util.function.Consumer<com.minion.core.action.ActionEvent> listener) { this.actionEventListener = listener; }
     public java.util.function.Consumer<com.minion.core.action.ActionEvent> actionEventListener() { return actionEventListener; }
     public void setIntegrityPeer(DesktopIntegrityClassifier.IntegrityPeer peer) { this.integrityPeerOverride = peer; this.integrityBlockUnknown = peer != null; }
     public void setIntegrityBlockUnknown(boolean block) { this.integrityBlockUnknown = block; }
     public DesktopIntegrityClassifier.Result lastIntegrityCheck() { return lastIntegrityCheck; }
+    /** 当前供测试与后续显式装配使用，生产默认未挂 listener 时未接线（见 setActionEventListener 注释）。 */
     public void setTaskRevision(long revision) { this.taskRevision = revision; }
     private DesktopIntegrityClassifier.IntegrityPeer activeIntegrityPeer() {
         return integrityPeerOverride != null ? integrityPeerOverride : DesktopIntegrityClassifier.defaultPeer();
