@@ -133,13 +133,17 @@ public final class ComputerUsePlugin implements ToolPlugin {
         Tool mouse = new com.minion.core.tools.computeruse.ComputerUseAuditor(new MouseTool(config, session), config, session);
         Tool keyboard = new com.minion.core.tools.computeruse.ComputerUseAuditor(
                 new KeyboardTool(new com.minion.core.tools.computeruse.AwtClipboard(), config.clipboardRestoreDelayMsSafe(), session), config, session);
-        Tool window = new com.minion.core.tools.computeruse.ComputerUseAuditor(
-                new WindowTool(session, new com.minion.core.tools.computeruse.UiaBridge()), config, session);
+        WindowTool rawWindow = new WindowTool(session, new com.minion.core.tools.computeruse.UiaBridge());
+        rawWindow.setClosedLoopConfig(config);
+        rawWindow.setIntegrityBlockUnknown(true);
+        Tool window = new com.minion.core.tools.computeruse.ComputerUseAuditor(rawWindow, config, session);
         steps.put("Screen", auditedScreen); steps.put("Mouse", mouse); steps.put("Keyboard", keyboard); steps.put("Window", window);
+        com.minion.core.tools.computeruse.ComputerBatch batch = new com.minion.core.tools.computeruse.ComputerBatch(steps, session);
+        batch.setClosedLoopConfig(config);
         return Arrays.<Tool>asList(auditedScreen, mouse, keyboard,
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(new com.minion.core.tools.computeruse.ClipboardTool(), config, session),
                 window, new com.minion.core.tools.computeruse.ComputerControl(session, ctx.confirmGate),
-                new com.minion.core.tools.computeruse.ComputerBatch(steps, session),
+                batch,
                 new com.minion.core.tools.computeruse.ComputerUseAuditor(
                         new com.minion.core.tools.computeruse.LaunchAppTool(config, session), config, session));
     }

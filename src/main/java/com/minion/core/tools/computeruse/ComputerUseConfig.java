@@ -21,6 +21,10 @@ public class ComputerUseConfig {
     /** P2-2 桌面操控边框提示开关（tools.json，不进 config.properties）；出厂默认开，可随时关闭。
      *  仅在 computerUse.enabled=true 且非 Headless Windows 生效；-Dminion.overlay.disabled=true 可整体关闭。 */
     public boolean borderOverlayEnabled = true;
+    /** 写动作后业务读回与三态回执（tools.json computerUse 段，默认开）：false 关闭新读回后缀恢复基线动作路径，审批与接管保护不变 */
+    public boolean postActionReadback = true;
+    /** 桌面闭环诊断、CancelGate/观察绑定与 UIPI 分类（默认开）：false 关闭新诊断，审批、后台白名单与接管门禁照常生效 */
+    public boolean closedLoopDiagnostics = true;
     /** 共享计数器；transient 不落盘，Gson 反序列化后为 null → actionCounter() 惰性重建 */
     public transient java.util.concurrent.atomic.AtomicInteger actionCount;
 
