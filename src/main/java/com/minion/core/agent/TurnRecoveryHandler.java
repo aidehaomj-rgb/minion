@@ -89,10 +89,7 @@ final class TurnRecoveryHandler {
 
     void streamChat(List<Message> request, com.minion.core.llm.StreamHandler handler,
                             boolean withoutThinking, boolean forAction) throws LlmException {
-        List<JsonObject> schemas=agentLoop.schemaRouterEnabled
-                ? agentLoop.schemaRouter.select(agentLoop.registry.schemas(),
-                        agentLoop.session.taskState.objective+"\n"+agentLoop.session.taskState.latestRequirement())
-                : agentLoop.registry.schemas();
+        List<JsonObject> schemas = ToolSchemaVisibilitySupport.selectToolsForRequest(agentLoop);
         if(agentLoop.cacheBreakDetectEnabled)agentLoop.cacheBreakDetector.beforeRequest(agentLoop.session.modelName,
                 request.isEmpty()||request.get(0).content==null?"":request.get(0).content,
                 request.size()<2||request.get(1).content==null?"":request.get(1).content,schemas.toString());

@@ -16,7 +16,7 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * MINION.md 指令装载器（开发说明 v2.4 §6.1，instructions.enabled 默认 false）。
+ * MINION.md 指令装载器（开发说明 v2.4 §6.1，instructions.enabled 默认 true）。
  *
  * <p>V68 projectMd 保留独立事实源（调用方先行注入）；本类只负责自动发现层级（后加载优先级高）：
  * 企业 {ProgramData}/minion/MINION.md → 用户 {jarDir}/.minion/MINION.md →
