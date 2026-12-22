@@ -19,6 +19,7 @@ com.minion
     ├── skills/             SkillManager（scanTree 递归扫描）、SkillSet（内置+项目合并快照）、Skill（YAML frontmatter 解析）
     ├── context/            ContextManager、TokenCounter
     ├── storage/            SessionStore
+    ├── action/              ActionStatus、ActionEvent、ActionEventJson、ActionEventStore（P0 共享动作事件契约与 JSONL 账本）
     └── config/             Config、WorkspaceManager、ModelManager（workspace.json / model.json）、WorkspacePaths（相对路径按项目路径解析）
 ```
 
