@@ -1025,9 +1025,13 @@ try {
 
     if (-not $SkipLock) {
         # 不降级：建不了跨会话的 Global Mutex 就拒绝启动，不换一把只在本会话内有效的 Local 锁继续跑
+        # MINION_TESTGATE_FAULT=mutex / ownerdir 只供自测：分别模拟「建不了全局 Mutex」和「登记目录不可写」，让脚本走真实的拒绝路径；
+        # 不设置或取别的值时没有任何作用
+        $gateFault = [string]$env:MINION_TESTGATE_FAULT
         $mutexName = 'Global\MinionTestGateLock'
         $mutex = $null
         try {
+            if ($gateFault -eq 'mutex') { throw [System.UnauthorizedAccessException] '模拟：创建 Global Mutex 被拒（MINION_TESTGATE_FAULT=mutex，只供自测）' }
             $mutex = New-Object System.Threading.Mutex($false, $mutexName)
         } catch {
             $mutex = $null
@@ -1043,6 +1047,7 @@ try {
         }
         $lockDir = Join-Path $env:ProgramData 'minion-test-gate'
         try {
+            if ($gateFault -eq 'ownerdir') { throw [System.UnauthorizedAccessException] '模拟：登记目录不可写（MINION_TESTGATE_FAULT=ownerdir，只供自测）' }
             if (-not (Test-Path -LiteralPath $lockDir)) { [void](New-Item -ItemType Directory -Path $lockDir -Force -ErrorAction Stop) }
             $probeFile = Join-Path $lockDir ('.probe-' + $PID)
             [System.IO.File]::WriteAllText($probeFile, 'ok')
