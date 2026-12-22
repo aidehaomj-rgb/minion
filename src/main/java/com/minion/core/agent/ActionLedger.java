@@ -1,0 +1,494 @@
+package com.minion.core.agent;
+
+import com.minion.core.action.ActionEvent;
+import com.minion.core.action.ActionStatus;
+import com.minion.core.action.ActionEventStore;
+import com.minion.core.llm.Message;
+import com.minion.core.llm.ToolCall;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * 宿主侧动作账本（P0-A1）：包装 E0 {@link ActionEventStore}（append-only JSONL），
+ * 记录非幂等/写动作的意图预记、派发、回执观察、回执丢失、只读票据核验与中断批次现场。
+ * <p>不改变会话 wire 消息；状态只用 E0 {@link ActionStatus}，人工核对等维度放 {@code attributes}。</p>
+ */
+public class ActionLedger {
+    /** 仍在运行的后台进程句柄来源（生产适配 RuntimeJobRegistry，测试可注入替身）。 */
+    public interface RunningProcessProvider {
+        List<String> runningProcessHandles();
+    }
+
+    /** 账本核验通过后桥接清理已有控制面（如 ReliabilityService）的 pending/uncertain 记录。 */
+    public interface PendingBridge {
+        void onVerified(ActionEvent verifiedEvent);
+    }
+
+    /** 账本文件默认位置：{@code <workspace>/.minion/action-ledger/<sessionId>.jsonl}。 */
+    public static Path defaultLedgerFile(Path workspaceDir, String sessionId) {
+        String safe = safeName(sessionId);
+        return workspaceDir.toAbsolutePath().normalize().resolve(".minion")
+                .resolve("action-ledger").resolve(safe + ".jsonl");
+    }
+
+    private static String safeName(String s) {
+        String v = s == null || s.trim().isEmpty() ? "unknown" : s.trim();
+        return v.replaceAll("[^A-Za-z0-9_-]", "_");
+    }
+
+    private final ActionEventStore store;
+    private final String defaultSessionId;
+    private final Path watermarkFile;
+    private final PendingBridge pendingBridge;
+    private volatile boolean enabled;
+
+    public ActionLedger(Path directoryOrFile, String defaultSessionId) {
+        this(directoryOrFile, defaultSessionId, true, null);
+    }
+
+    public ActionLedger(Path directoryOrFile, String defaultSessionId, boolean enabled, PendingBridge bridge) {
+        this.store = new ActionEventStore(directoryOrFile);
+        this.defaultSessionId = defaultSessionId;
+        this.enabled = enabled;
+        this.pendingBridge = bridge;
+        Path f = store.filePath();
+        this.watermarkFile = f.resolveSibling(f.getFileName() + ".host-facts-watermark");
+    }
+
+    public boolean isEnabled() { return enabled; }
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    public ActionEventStore store() { return store; }
+    public Path filePath() { return store.filePath(); }
+
+    /** 稳定 actionId：由 sessionId + turnId + toolCallId 确定性生成（同一次逻辑工具调用永不重生成）。 */
+    public static String actionIdFor(String sessionId, String turnId, String toolCallId) {
+        String raw = String.valueOf(sessionId) + "\n" + String.valueOf(turnId) + "\n" + String.valueOf(toolCallId);
+        return UUID.nameUUIDFromBytes(raw.getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    /** 非幂等/写类工具执行前的意图预记（status=NOT_SENT）。同 actionId 已存在时返回已有最新态，不改状态、不重生成。 */
+    public ActionEvent recordIntent(String sessionId, String turnId, String toolCallId, long taskRevision,
+                                    String grantRef, String toolName, String target,
+                                    boolean idempotent, boolean allowAutoRetry) throws IOException {
+        String actionId = actionIdFor(sessionId, turnId, toolCallId);
+        return recordIntentWithId(sessionId, actionId, taskRevision, grantRef, toolName, target,
+                idempotent, allowAutoRetry, toolCallId, turnId);
+    }
+
+    /** 显式指定 actionId 的意图预记（跨进程恢复同一意图时复用该 actionId）。 */
+    public ActionEvent recordIntentWithId(String sessionId, String actionId, long taskRevision,
+                                          String grantRef, String toolName, String target,
+                                          boolean idempotent, boolean allowAutoRetry,
+                                          String toolCallId, String turnId) throws IOException {
+        Map<String, ActionEvent> latest = store.latestByActionId(sessionId, -1L);
+        ActionEvent existing = latest.get(actionId);
+        if (existing != null) return existing;
+        if (!enabled) return null;
+        Map<String, String> attrs = new LinkedHashMap<String, String>();
+        if (toolCallId != null) attrs.put("toolCallId", toolCallId);
+        if (turnId != null) attrs.put("turnId", turnId);
+        attrs.put("contractRetryAllowed", allowAutoRetry ? "true" : "false");
+        attrs.put("deliveryEvidence", "planned_not_dispatched");
+        ActionEvent ev = ActionEvent.builder(actionId)
+                .eventId(UUID.randomUUID().toString())
+                .taskRevision(taskRevision)
+                .sessionId(sessionId)
+                .toolName(toolName)
+                .target(target)
+                .idempotent(idempotent)
+                .status(ActionStatus.NOT_SENT)
+                .grantRef(grantRef)
+                .summary("意图预记：尚未派发（not_sent）")
+                .attributes(attrs)
+                .build();
+        store.append(ev);
+        return ev;
+    }
+
+    /** 进入派发（不可证明未发出）状态：写 UNKNOWN + dispatched=true；已 VERIFIED 的不降级。 */
+    public ActionEvent markDispatched(String actionId) throws IOException {
+        return markDispatched(actionId, false);
+    }
+
+    public ActionEvent markDispatched(String actionId, boolean autoRetryAttempt) throws IOException {
+        String sessionId = resolveSession(null, actionId);
+        ActionEvent prev = store.latestByActionId(sessionId, -1L).get(actionId);
+        if (!enabled || prev != null && prev.getStatus() == ActionStatus.VERIFIED) return prev;
+        ActionEvent.Builder b = prev != null ? prev.toBuilder() : ActionEvent.builder(actionId).sessionId(sessionId);
+        int attempts = 0;
+        if (prev != null) {
+            try { attempts = Integer.parseInt(prev.getAttributes().getOrDefault("autoRetryAttempts", "0")); }
+            catch (RuntimeException ignored) { attempts = 0; }
+        }
+        if (autoRetryAttempt) attempts++;
+        b.eventId(UUID.randomUUID().toString())
+                .timestampMillis(System.currentTimeMillis())
+                .status(ActionStatus.UNKNOWN)
+                .summary(autoRetryAttempt ? "自动重试已派发（第 " + attempts + " 次）" : "已派发：进入不可证明未发出状态")
+                .attribute("dispatched", "true")
+                .attribute("autoRetryAttempts", String.valueOf(attempts));
+        ActionEvent ev = b.build();
+        store.append(ev);
+        return ev;
+    }
+
+    /** 明确证明未执行/未发出时标记 NOT_SENT（仅限有 noSideEffect 或投递前取消证据的调用方）。 */
+    public ActionEvent markNotSent(String actionId, String reason, Map<String, String> extraAttrs) throws IOException {
+        String sessionId = resolveSession(null, actionId);
+        ActionEvent prev = store.latestByActionId(sessionId, -1L).get(actionId);
+        if (!enabled || prev != null && prev.getStatus() == ActionStatus.VERIFIED) return prev;
+        Map<String, String> attrs = new LinkedHashMap<String, String>();
+        if (prev != null) attrs.putAll(prev.getAttributes());
+        if (extraAttrs != null) attrs.putAll(extraAttrs);
+        attrs.put("deliveryEvidence", attrs.containsKey("deliveryEvidence") ? attrs.get("deliveryEvidence")
+                : "client_cancelled_before_socket_open");
+        ActionEvent ev = (prev != null ? prev.toBuilder() : ActionEvent.builder(actionId).sessionId(sessionId))
+                .eventId(UUID.randomUUID().toString())
+                .timestampMillis(System.currentTimeMillis())
+                .status(ActionStatus.NOT_SENT)
+                .summary(reason == null ? "确认未发出" : reason)
+                .attributes(attrs)
+                .build();
+        store.append(ev);
+        return ev;
+    }
+
+    /** 工具拿到回执但未独立业务核对：默认 OBSERVED，已有强本地证据 strongLocalProof=true 时 VERIFIED。 */
+    public ActionEvent recordReceiptObserved(String actionId, String summary, boolean strongLocalProof) throws IOException {
+        return recordReceiptObserved(actionId, summary, strongLocalProof, null);
+    }
+
+    public ActionEvent recordReceiptObserved(String actionId, String summary, boolean strongLocalProof,
+                                             String ticketId) throws IOException {
+        String sessionId = resolveSession(null, actionId);
+        ActionEvent prev = store.latestByActionId(sessionId, -1L).get(actionId);
+        if (!enabled || prev != null && prev.getStatus() == ActionStatus.VERIFIED && !strongLocalProof) return prev;
+        String text = summary == null ? "" : summary;
+        ActionEvent ev = (prev != null ? prev.toBuilder() : ActionEvent.builder(actionId).sessionId(sessionId))
+                .eventId(UUID.randomUUID().toString())
+                .timestampMillis(System.currentTimeMillis())
+                .status(strongLocalProof ? ActionStatus.VERIFIED : ActionStatus.OBSERVED)
+                .ticketId(ticketId != null ? ticketId : (prev != null ? prev.getTicketId() : ""))
+                .receiptDigest(StopGate.digest(text))
+                .summary(text)
+                .build();
+        store.append(ev);
+        if (ev.getStatus() == ActionStatus.VERIFIED) notifyBridge(ev);
+        return ev;
+    }
+
+    /** 回执丢失（超时/断连/中断）：一律 UNKNOWN，绝不因超时推断未发送。 */
+    public ActionEvent recordReceiptLost(String actionId, String reason) throws IOException {
+        return appendTransition(actionId, ActionStatus.UNKNOWN, null, null,
+                (reason == null ? "回执未确认" : reason) + "（超时/断连/中断不等于未发送）",
+                Collections.singletonMap("deliveryEvidence", "receipt_lost"), false);
+    }
+
+    /** 只读票据或强证据核验通过：VERIFIED，关联原 actionId 与原 taskRevision（沿用 prev.taskRevision）。 */
+    public ActionEvent recordVerified(String actionId, String ticketId, String receiptDigest, String summary) throws IOException {
+        return recordVerified(actionId, ticketId, receiptDigest, summary, null);
+    }
+
+    public ActionEvent recordVerified(String actionId, String ticketId, String receiptDigest,
+                                      String summary, Map<String, String> extraAttrs) throws IOException {
+        ActionEvent ev = appendTransition(actionId, ActionStatus.VERIFIED, ticketId, receiptDigest, summary, extraAttrs, true);
+        if (ev != null) notifyBridge(ev);
+        return ev;
+    }
+
+    /** 带扩展属性的状态推进（供恢复决策引擎写 reasonCode / manualCheck / reportGroup 等）。 */
+    public ActionEvent appendTransition(String actionId, ActionStatus status, String ticketId, String receiptDigest,
+                                        String summary, Map<String, String> extraAttrs,
+                                        boolean reportable) throws IOException {
+        String sessionId = resolveSession(null, actionId);
+        ActionEvent prev = store.latestByActionId(sessionId, -1L).get(actionId);
+        if (!enabled) return prev;
+        Map<String, String> merged = new LinkedHashMap<String, String>();
+        if (prev != null) merged.putAll(prev.getAttributes());
+        if (extraAttrs != null) merged.putAll(extraAttrs);
+        if (reportable) {
+            String group = extraAttrs != null ? extraAttrs.get("reportGroup") : null;
+            merged.put("reportable", "true");
+            merged.put("reportGroup", group != null && !group.isEmpty() ? group : "rec-" + UUID.randomUUID());
+        }
+        ActionEvent.Builder b = (prev != null ? prev.toBuilder() : ActionEvent.builder(actionId).sessionId(sessionId))
+                .eventId(UUID.randomUUID().toString())
+                .timestampMillis(System.currentTimeMillis())
+                .status(status == null ? ActionStatus.UNKNOWN : status)
+                .summary(summary)
+                .attributes(merged);
+        if (ticketId != null) b.ticketId(ticketId);
+        if (receiptDigest != null) b.receiptDigest(receiptDigest);
+        ActionEvent ev = b.build();
+        store.append(ev);
+        return ev;
+    }
+
+    private void notifyBridge(ActionEvent ev) {
+        if (pendingBridge == null) return;
+        try { pendingBridge.onVerified(ev); } catch (Exception ignored) { }
+    }
+
+    public ActionEvent latest(String sessionId, String actionId) throws IOException {
+        String s = sessionId != null ? sessionId : defaultSessionId;
+        return store.latestByActionId(s, -1L).get(actionId);
+    }
+
+    public Map<String, ActionEvent> latestByActionId(String sessionId) throws IOException {
+        String s = sessionId != null ? sessionId : defaultSessionId;
+        return store.latestByActionId(s, -1L);
+    }
+
+    /** 读取会话全部事件（即使 enabled=false 也可读，账本向后兼容、不删文件）。 */
+    public List<ActionEvent> eventsForSession(String sessionId) throws IOException {
+        String s = sessionId != null ? sessionId : defaultSessionId;
+        return store.forSession(s);
+    }
+
+    public List<ActionEvent> readAll() throws IOException {
+        return store.readAll();
+    }
+
+    /**
+     * 批次中断现场快照：从即将被 {@code scrubHalfTurn} 清洗的半轮中提取本批工具调用与已有 TOOL 结果。
+     * 与 {@code SessionLifecycle.scrubHalfTurn} 相同口径定位最近一条不完整 toolCalls 的 assistant；
+     * 清洗逻辑本身由调用方照旧执行，本方法只读消息并追加账本事件，不改 wire 列表。
+     */
+    public List<ActionEvent> captureInterruptedBatch(String sessionId, long taskRevision, String taskId,
+                                                     String grantRef, List<Message> messages,
+                                                     RunningProcessProvider processProvider) throws IOException {
+        List<ActionEvent> written = new ArrayList<ActionEvent>();
+        if (messages == null || messages.isEmpty()) return written;
+        int idx = -1;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Message m = messages.get(i);
+            if (m == null || m.role != Message.Role.ASSISTANT) continue;
+            int need = m.toolCalls == null ? 0 : m.toolCalls.size();
+            int have = 0;
+            for (int j = i + 1; j < messages.size(); j++) {
+                Message t = messages.get(j);
+                if (t != null && t.role == Message.Role.TOOL) have++;
+            }
+            if (need > 0 && have < need) idx = i;
+            break;
+        }
+        if (idx < 0) return written;
+        Message lastAssistant = messages.get(idx);
+        List<String> handles = processProvider == null ? null : processProvider.runningProcessHandles();
+        String joinedHandles = joinHandles(handles);
+        Map<String, Message> toolResults = new LinkedHashMap<String, Message>();
+        StringBuilder fingerprint = new StringBuilder(String.valueOf(sessionId)).append('|').append(taskRevision);
+        for (int j = idx + 1; j < messages.size(); j++) {
+            Message m = messages.get(j);
+            if (m != null && m.role == Message.Role.TOOL && m.toolCallId != null) {
+                toolResults.put(m.toolCallId, m);
+                fingerprint.append('|').append(m.toolCallId).append('=').append(m.content).append(':').append(m.toolSucceeded);
+            }
+        }
+        Map<String, ActionEvent> existingLatest = store.latestByActionId(sessionId, -1L);
+        Map<String, String> actionByCallId = new LinkedHashMap<String, String>();
+        for (ActionEvent e : existingLatest.values()) {
+            String cid = e.getAttributes().get("toolCallId");
+            if (cid != null && !cid.isEmpty()) actionByCallId.put(cid, e.getActionId());
+        }
+        String batchId = "batch-" + StopGate.digest(fingerprint.toString()).substring(0, 24);
+        Set<String> seenCalls = new LinkedHashSet<String>();
+        int seq = 0;
+        for (int j = idx; j < messages.size(); j++) {
+            Message am = messages.get(j);
+            if (am == null || am.role != Message.Role.ASSISTANT || am.toolCalls == null) continue;
+            for (ToolCall tc : am.toolCalls) {
+                if (tc == null) continue;
+                seq++;
+                String cid = tc.id == null ? "" : tc.id;
+                String turnKey = am.taskId != null && !am.taskId.isEmpty() ? am.taskId : taskId;
+                String actionId = actionByCallId.get(cid);
+                if (actionId == null || actionId.isEmpty())
+                    actionId = ActionLedger.actionIdFor(sessionId, turnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
+                if (!seenCalls.add(cid.isEmpty() ? actionId : cid)) continue;
+                ActionEvent prev = existingLatest.get(actionId);
+                ActionStatus status;
+                String summary;
+                String digest = "";
+                String reasonCode;
+                Map<String, String> attrs = new LinkedHashMap<String, String>();
+                attrs.put("batchKind", "interrupted_batch");
+                attrs.put("toolCallId", cid);
+                if (cid.isEmpty()) attrs.put("attribution", "missing_tool_call_id");
+                Message r = cid.isEmpty() ? null : toolResults.get(cid);
+                if (r != null) {
+                    String out = r.content == null ? "" : r.content;
+                    digest = StopGate.digest(out);
+                    status = ActionStatus.OBSERVED;
+                    reasonCode = "RECEIPT_OBSERVED_IN_BATCH";
+                    summary = (Boolean.TRUE.equals(r.toolSucceeded) ? "中断前已成功回执："
+                            : Boolean.FALSE.equals(r.toolSucceeded) ? "中断前失败回执：" : "中断前回执（成功标记未知）：")
+                            + clip(ActionEvent.redactSecrets(out), 400);
+                    attrs.put("deliveryEvidence", "tool_result_observed");
+                } else if (cid.isEmpty()) {
+                    status = ActionStatus.UNKNOWN;
+                    reasonCode = "ATTRIBUTION_UNKNOWN";
+                    summary = "toolCall 缺少 id，归属不明，按未知副作用处理";
+                    attrs.put("deliveryEvidence", "unknown");
+                } else if (prev != null && prev.getStatus() == ActionStatus.VERIFIED) {
+                    status = ActionStatus.VERIFIED;
+                    reasonCode = "ALREADY_VERIFIED";
+                    summary = prev.getSummary();
+                    digest = prev.getReceiptDigest();
+                } else if (prev != null && ("true".equals(prev.getAttributes().get("dispatched"))
+                        || prev.getStatus() == ActionStatus.OBSERVED || prev.getStatus() == ActionStatus.UNKNOWN)) {
+                    status = ActionStatus.UNKNOWN;
+                    reasonCode = "DISPATCHED_NO_RECEIPT";
+                    summary = "已发出/已派发但中断前未收到回执，结果未知（超时或中断不等于未发送）";
+                    attrs.put("deliveryEvidence", "dispatched_no_receipt");
+                } else {
+                    status = ActionStatus.NOT_SENT;
+                    reasonCode = "DECLARED_NO_EXECUTION_EVIDENCE";
+                    summary = "assistant 声明了调用但未见执行结果与派发记录（恢复时仍须核对投递/票据证据，不得盲目重放）";
+                    attrs.put("deliveryEvidence", prev != null ? "intent_not_dispatched" : "assistant_declared_only");
+                }
+                if (prev != null && prev.getStatus() == ActionStatus.VERIFIED) status = ActionStatus.VERIFIED;
+                if (prev != null && batchId.equals(prev.getAttributes().get("reportGroup"))
+                        && prev.getStatus() == status && prev.getSummary().equals(ActionEvent.redactSecrets(summary))) {
+                    continue; // 同一中断批次重复捕获幂等去重
+                }
+                attrs.put("reasonCode", reasonCode);
+                ActionEvent ev = (prev != null ? prev.toBuilder() : ActionEvent.builder(actionId))
+                        .eventId(UUID.randomUUID().toString())
+                        .taskRevision(prev != null ? prev.getTaskRevision() : taskRevision)
+                        .sessionId(sessionId)
+                        .toolName(tc.name == null ? "" : tc.name)
+                        .target(targetSummary(tc.arguments))
+                        .status(status)
+                        .ticketId(prev != null ? prev.getTicketId() : "")
+                        .receiptDigest(digest)
+                        .summary(summary)
+                        .processHandle(joinedHandles)
+                        .grantRef(prev != null && !prev.getGrantRef().isEmpty() ? prev.getGrantRef() : grantRef)
+                        .timestampMillis(System.currentTimeMillis())
+                        .attributes(batchAttrs(prev, attrs, batchId))
+                        .build();
+                store.append(ev);
+                written.add(ev);
+            }
+        }
+        return written;
+    }
+
+    private static Map<String, String> batchAttrs(ActionEvent prev, Map<String, String> attrs, String batchId) {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        if (prev != null) out.putAll(prev.getAttributes());
+        out.putAll(attrs);
+        out.put("reportable", "true");
+        out.put("reportGroup", batchId);
+        return out;
+    }
+
+    private static String targetSummary(String arguments) {
+        if (arguments == null || arguments.isEmpty()) return "";
+        String redacted = ActionEvent.redactSecrets(arguments);
+        return clip(redacted, 240);
+    }
+
+    private static String joinHandles(List<String> handles) {
+        if (handles == null || handles.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String h : handles) {
+            if (h == null || h.trim().isEmpty()) continue;
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(clip(ActionEvent.redactSecrets(h.trim()), 160));
+            if (sb.length() >= 800) break;
+        }
+        return clip(sb.toString(), 800);
+    }
+
+    static String clip(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max) + "...";
+    }
+
+    private String resolveSession(String sessionId, String actionId) throws IOException {
+        if (sessionId != null) return sessionId;
+        if (defaultSessionId != null) return defaultSessionId;
+        ActionEvent any = store.latestByActionId(null, -1L).get(actionId);
+        return any != null ? any.getSessionId() : "";
+    }
+
+    // ==================== 宿主事实防重复注入水位（跨重启持久化） ====================
+
+    private static final ConcurrentHashMap<String, Object> WATERMARK_LOCKS = new ConcurrentHashMap<String, Object>();
+    private static final int MAX_REPORTED_GROUPS = 256;
+
+    private Object watermarkLock() {
+        String key = watermarkFile.toAbsolutePath().normalize().toString();
+        Object l = WATERMARK_LOCKS.get(key);
+        if (l == null) {
+            Object fresh = new Object();
+            l = WATERMARK_LOCKS.putIfAbsent(key, fresh);
+            if (l == null) l = fresh;
+        }
+        return l;
+    }
+
+    /** 读取已汇报过的 reportGroup 集合（没有水位文件返回空集）。 */
+    public Set<String> readReportedGroups() {
+        synchronized (watermarkLock()) {
+            LinkedHashSet<String> out = new LinkedHashSet<String>();
+            if (!Files.isRegularFile(watermarkFile)) return out;
+            try {
+                for (String line : Files.readAllLines(watermarkFile, StandardCharsets.UTF_8)) {
+                    String s = line.trim();
+                    if (!s.isEmpty()) out.add(s);
+                }
+            } catch (IOException ignored) {
+                // 水位文件损坏时宁可重读一次也不崩溃；账本 JSONL 不受影响
+            }
+            return out;
+        }
+    }
+
+    /** 合并写入已汇报 reportGroup 集合并原子替换落盘（保留最近 256 组）。 */
+    public void markGroupsReported(Collection<String> groups) throws IOException {
+        if (groups == null || groups.isEmpty()) return;
+        synchronized (watermarkLock()) {
+            LinkedHashSet<String> merged = new LinkedHashSet<String>();
+            if (Files.isRegularFile(watermarkFile)) {
+                try {
+                    for (String line : Files.readAllLines(watermarkFile, StandardCharsets.UTF_8)) {
+                        String s = line.trim();
+                        if (!s.isEmpty()) merged.add(s);
+                    }
+                } catch (IOException ignored) { }
+            }
+            merged.addAll(groups);
+            while (merged.size() > MAX_REPORTED_GROUPS) {
+                String first = merged.iterator().next();
+                merged.remove(first);
+            }
+            Files.createDirectories(watermarkFile.getParent());
+            Path tmp = watermarkFile.resolveSibling(watermarkFile.getFileName() + ".tmp");
+            Files.write(tmp, String.join("\n", merged).getBytes(StandardCharsets.UTF_8),
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+            try {
+                Files.move(tmp, watermarkFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicUnsupported) {
+                Files.move(tmp, watermarkFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+    }
+}

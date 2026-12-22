@@ -122,6 +122,11 @@ public class DeepSeekClient implements LlmClient {
         return QWEN_PARALLEL_AUTO;
     }
 
+    @Override public String providerName() { return provider; }
+    public void setStopReviewTimeoutMs(long timeoutMs) {
+        this.stopReviewTimeoutMs = Math.max(1000L, timeoutMs);
+    }
+
     /** Qwen 这一轮是否只允许一个工具调用。恢复轮（关思考的请求，或带 requireAction 的动作恢复）始终只允许一个 */
     private boolean qwenSingleToolCall(boolean disableThinking, boolean requireAction) {
         String mode = qwenParallelToolCalls;

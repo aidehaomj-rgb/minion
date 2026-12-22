@@ -136,6 +136,7 @@ final class TurnRecoveryHandler {
             agentLoop.llm.streamChatForAction(request, schemas, handler);
         } else if (withoutThinking) agentLoop.llm.streamChatWithoutThinking(request, schemas, handler);
         else agentLoop.llm.streamChat(request, schemas, handler);
+        agentLoop.p0Recovery.markHostFactsSent(); // P0-A：请求正常交给模型后推进宿主事实防重复注入水位
         } catch (LlmException rateLimited) {
             // 限流/过载：把端点关一会儿，并行的子 Agent 与其它会话请求排队等，不再各自撞端点
             if (gate != null && ModelRequestAdmission.isRateLimit(rateLimited))

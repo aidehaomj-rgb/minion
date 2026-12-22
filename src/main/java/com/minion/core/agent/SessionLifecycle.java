@@ -511,6 +511,7 @@ final class SessionLifecycle {
      * assistant 消息带 content 或 tool_calls，仅 reasoning_content 回传会 400）。
      */
     void scrubHalfTurn() {
+        RecoverySupport.beforeScrubHalfTurn(agentLoop); // P0-A：清洗半轮前捕获宿主中断事实，不改变下方 wire 清洗规则
         for (int i = agentLoop.session.messages.size() - 1; i >= 0; i--) {
             Message m = agentLoop.session.messages.get(i);
             if (m.role != Message.Role.ASSISTANT) continue;

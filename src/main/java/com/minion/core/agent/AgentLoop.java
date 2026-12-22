@@ -45,6 +45,9 @@ public class AgentLoop {
 
     /** W17 拆分：实现搬到了 SessionLifecycle，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final SessionLifecycle sessionLifecycle = new SessionLifecycle(this);
+    /** P0-A：宿主动作账本与中断恢复事实协作者（实现均在 RecoverySupport / ActionLedger） */
+    final RecoverySupport.Delegate p0Recovery = new RecoverySupport.Delegate(this);
+    public ActionLedger actionLedger() { return p0Recovery.ledger(); }
 
     /** W17 拆分：实现搬到了 ToolExecutor，这里只剩转调；状态仍在本类，协作者经 agentLoop 读写 */
     final ToolExecutor toolExecutor = new ToolExecutor(this);
@@ -2949,6 +2952,7 @@ public class AgentLoop {
                 }
                 if(workspace.inWorktree())dynamicControl.append("\n\n").append(worktreeScopeNote());   // 切入 worktree 期间每次请求都交代清楚
                 if(preservePrefix&&!memoryIndex.isEmpty())dynamicControl.append("\n\n[已验证项目与全局记忆索引；使用前必须核对当前文件]\n").append(memoryIndex);
+                p0Recovery.appendHostFactsControl(dynamicControl); // P0-A：尾部追加未汇报宿主事实
                 appendRequestControl(request,dynamicControl.toString());
                 final int requestEstimatedTokens = TokenCounter.estimateMessages(request);
                 final boolean requestWithoutThinking = nextRequestWithoutThinking;

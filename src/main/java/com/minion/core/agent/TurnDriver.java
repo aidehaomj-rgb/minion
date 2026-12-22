@@ -433,6 +433,8 @@ final class TurnDriver {
     }
 
     StopGate.Decision evaluateStop(StopGate.Snapshot snapshot) {
+        StopGate.Decision p0Routed = StopGateCapabilitySupport.routeRootReview(agentLoop, snapshot); // P0-A：capability 三路由
+        if (p0Routed != null) return p0Routed;
         agentLoop.ui.onPhase(AgentLoop.PHASE_VERIFYING);   // 仅界面遥测：完成度门禁核验中
         try(com.minion.core.llm.PhaseTimings.Span span=agentLoop.phaseTimings.begin(com.minion.core.llm.PhaseTimings.Phase.FINAL_VERIFICATION)) {
             return StopGate.evaluate(agentLoop.llm.forRole(com.minion.core.llm.RoleRoutedLlmClient.REVIEW),
