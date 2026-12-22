@@ -162,7 +162,9 @@ public final class ComputerBatch implements Tool {
                         status = "failed"; notExecuted(done, i + 1, calls, "批次观察/窗口绑定校验未通过"); break;
                     }
                     if ("Window".equals(call.tool.name()) && call.args.has("ref")) {
-                        call.args.addProperty("reobserve", true);
+                        // P2-5：显式传入 reobserve（含 false 或非布尔标量）不覆盖；仅未传时按批次默认补 true。
+                        // WindowTool 内 ToolArguments.bool 对非布尔值回退 false，显式 false / 异常类型均走严格拒写。
+                        if (!call.args.has("reobserve")) call.args.addProperty("reobserve", true);
                         if (boundHwnd > 0) call.args.addProperty("batchHwnd", Long.toString(boundHwnd));
                     }
                 }
@@ -196,6 +198,7 @@ public final class ComputerBatch implements Tool {
             }
         } finally { session.endBatch(); }
         JsonObject report = new JsonObject(); report.addProperty("status", status); report.add("steps", done);
+        report.addProperty("hint", "可选顶层 hwnd 指定批次绑定窗口（显式顶层 observationId 绑定同一观察）；步骤 args.reobserve 默认 true 可显式 false 严格拒写");
         ToolResult state = trailingState(kind, status, args);
         if (state != null) {
             JsonObject carried = new JsonObject(); carried.addProperty("kind", kind); carried.addProperty("ok", state.ok);
@@ -250,18 +253,12 @@ public final class ComputerBatch implements Tool {
         return new ToolCall(tool, step.getAsJsonObject("args").deepCopy());
     }
 
+    /** 批次强绑定窗口只认调用方显式传的顶层 hwnd；未传时不拿首步观察推断单窗约束去误拦跨窗步骤（P2-5）。 */
     private long batchBoundHwnd(JsonObject args, ToolCall[] calls) {
         String raw = ToolArguments.text(args, "hwnd", "").trim();
         if (!raw.isEmpty()) {
             try { return raw.startsWith("0x") || raw.startsWith("0X") ? Long.parseUnsignedLong(raw.substring(2), 16) : Long.parseLong(raw); }
             catch (RuntimeException bad) { return -1; }
-        }
-        for (ToolCall c : calls) {
-            if (!"Window".equals(c.tool.name())) continue;
-            String obsId = ToolArguments.text(c.args, "observationId", "").trim();
-            if (obsId.isEmpty()) continue;
-            ComputerUseSession.Observation obs = session.observation(obsId);
-            if (obs != null && obs.targetHandle > 0) return obs.targetHandle;
         }
         return 0;
     }

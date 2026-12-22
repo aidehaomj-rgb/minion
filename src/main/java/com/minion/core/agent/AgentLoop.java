@@ -2077,7 +2077,7 @@ public class AgentLoop {
     private ExecutionMode prepareTurn(boolean waitingFirstTask, String input, boolean forceNewTask, boolean automatic) {
         synchronized(steeringFence){steeringEpoch++;}
         advanceExecutionGeneration();
-        if(!automatic) interrupted = false;
+        if(!automatic) { interrupted = false; resetDesktopCancelGateForNewUserTurn(); }
         if(!automatic) synchronized(externalOpenedThisTurn){externalOpenedThisTurn.clear();}
         // 队列里的补充早于本次输入。先记入原任务，不能在 begin 之后反过来覆盖较新的用户要求。
         try { if(!waitingFirstTask) drainSupplements(); }
@@ -3193,6 +3193,14 @@ public class AgentLoop {
             Tool control = registry == null ? null : registry.get("ComputerControl");
             if (control instanceof com.minion.core.tools.computeruse.ComputerControl)
                 ((com.minion.core.tools.computeruse.ComputerControl) control).endTurn();
+        } catch (Throwable ignored) { }
+    }
+    /** 新一轮非自动用户回合复位上一轮 Esc 置位的桌面 CancelGate；同回合内新批次与自动续跑不复位。 */
+    private void resetDesktopCancelGateForNewUserTurn() {
+        try {
+            Tool control = registry == null ? null : registry.get("ComputerControl");
+            if (control instanceof com.minion.core.tools.computeruse.ComputerControl)
+                ((com.minion.core.tools.computeruse.ComputerControl) control).beginUserTurn();
         } catch (Throwable ignored) { }
     }
     // ==================== W17 拆分：给协作者用的入口 ====================

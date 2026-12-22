@@ -41,6 +41,9 @@ public final class ComputerControl implements Tool {
     /** 回合收尾（AgentLoop / SubAgentLoop 的 finally 调用）：幂等隐藏桌面操控边框提示。 */
     public void endTurn() { session.hideOverlay(); }
 
+    /** 新用户回合开始（仅 AgentLoop.prepareTurn 非 automatic 调用）：复位上一轮 Esc 取消闸，允许新指令下写桌面。 */
+    public void beginUserTurn() { session.resetCancelGateForNewUserTurn(); }
+
     DesktopOverlay overlay() { return session.overlay(); }
 
     public JsonObject hostFacts() {

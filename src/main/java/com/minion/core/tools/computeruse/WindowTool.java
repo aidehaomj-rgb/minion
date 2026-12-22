@@ -687,7 +687,7 @@ public final class WindowTool implements Tool {
             if (sb.length() > TREE_OUTPUT_LIMIT) { sb.append("…（控件太多，已截断；可减小 depth 或 maxControls）\n"); break; }
             entryLine(sb, e);
         }
-        return sb.append("操作：click_control 点控件中心，ui_invoke 调用控件，ui_set_value 填入 value；都带上本 observationId 与 ref。")
+        return sb.append("操作：click_control 点控件中心，ui_invoke 调用控件，ui_set_value 填入 value；都带上本 observationId 与 ref；过期ref可选reobserve=true同窗口唯一重绑后执行。")
                 .toString();
     }
 
