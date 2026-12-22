@@ -445,7 +445,10 @@ public class ActionLedger {
                 if (!cid.isEmpty()) {
                     String exact = ActionLedger.actionIdFor(sessionId, turnKey, cid);
                     ActionEvent exactPrev = existingLatest.get(exact);
-                    if (exactPrev != null && sameToolCall(exactPrev, tc)) actionId = exact;
+                    if (exactPrev != null && (sameToolCall(exactPrev, tc)
+                            || (cid.equals(exactPrev.getAttributes().get("toolCallId"))
+                                    && turnKey.equals(exactPrev.getAttributes().get("turnId"))
+                                    && java.util.Objects.equals(exactPrev.getToolName(), tc.name)))) actionId = exact;
                     if (actionId == null) {
                         String legacyExact = ActionLedger.actionIdFor(sessionId, legacyTurnKey, cid);
                         ActionEvent legacyExactPrev = existingLatest.get(legacyExact);
@@ -462,8 +465,8 @@ public class ActionLedger {
                     }
                 }
                 if (actionId == null || actionId.isEmpty())
-                    actionId = ActionLedger.actionIdFor(sessionId, legacyTurnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
-                if (!seenCalls.add(cid.isEmpty() ? actionId : cid)) continue;
+                    actionId = ActionLedger.actionIdFor(sessionId, turnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
+                if (!seenCalls.add(actionId)) continue;
                 ActionEvent prev = existingLatest.get(actionId);
                 ActionStatus status;
                 String summary;
@@ -472,6 +475,7 @@ public class ActionLedger {
                 Map<String, String> attrs = new LinkedHashMap<String, String>();
                 attrs.put("batchKind", "interrupted_batch");
                 attrs.put("toolCallId", cid);
+                attrs.put("turnId", turnKey);
                 if (cid.isEmpty()) attrs.put("attribution", "missing_tool_call_id");
                 Message r = cid.isEmpty() ? null : toolResults.get(cid);
                 if (r != null) {

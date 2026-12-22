@@ -9,6 +9,7 @@ import com.minion.core.llm.FakeLlmClient;
 import com.minion.core.llm.Message;
 import com.minion.core.llm.ToolCall;
 import com.minion.core.tools.Tool;
+import com.minion.core.tools.ToolArgumentPreprocess;
 import com.minion.core.tools.ToolRegistry;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.Workspace;
@@ -185,5 +186,90 @@ public class InterruptedBatchIdentityTest {
         assertTrue(ledger.captureInterruptedBatch(sid, revision, taskId, loop.p0Recovery.grantRef(),
                 Arrays.asList(half, receipt), loop.p0Recovery.runningProcessProvider()).isEmpty());
         assertEquals("", hostFactsOf(loop));
+    }
+
+    private static final Tool TYPED_WRITE_TOOL = new Tool() {
+        @Override public String name() { return "Bash"; }
+        @Override public String description() { return "带类型参数的测试写工具"; }
+        @Override public JsonObject schema() {
+            JsonObject props = new JsonObject();
+            JsonObject timeout = new JsonObject(); timeout.addProperty("type", "integer"); props.add("timeout", timeout);
+            JsonObject background = new JsonObject(); background.addProperty("type", "boolean"); props.add("background", background);
+            JsonObject schema = new JsonObject(); schema.addProperty("type", "object"); schema.add("properties", props);
+            return schema;
+        }
+        @Override public ToolResult execute(JsonObject args) { throw new IllegalStateException("用例里不真的执行"); }
+    };
+
+    private static Message typedHalf(String taskId, ToolCall... calls) {
+        Message m = Message.assistant(null);
+        m.taskId = taskId;
+        m.toolCalls = Arrays.asList(calls);
+        return m;
+    }
+
+    @Test public void preprocessedStringParamsDispatchedIntentKeepsUnknownIdentityAndEntersHostFacts() throws Exception {
+        AgentLoop loop = newLoop("ws-preprocessed-digest");
+        String sid = loop.session.id;
+        ActionLedger ledger = loop.actionLedger();
+        ToolCall c = call("call_0", "Bash", "{\"command\":\"curl -X POST /oa/submit -d a=1\",\"timeout\":\"60000\",\"background\":\"false\"}");
+        Message half = typedHalf(loop.session.taskState.id, c);
+        loop.session.messages.add(half);
+
+        JsonObject rawArgs = new JsonParser().parseString(c.arguments).getAsJsonObject();
+        JsonObject preprocessed = ToolArgumentPreprocess.apply(TYPED_WRITE_TOOL, rawArgs, true);
+        assertTrue("预处理必须把字符串 timeout 转成数字以复现生产场景", preprocessed.get("timeout").getAsJsonPrimitive().isNumber());
+        String intentActionId = RecoverySupport.beforeToolExecution(loop, TYPED_WRITE_TOOL, c, preprocessed, null);
+        assertNotNull(intentActionId);
+        assertEquals(ActionStatus.UNKNOWN, ledger.latest(sid, intentActionId).getStatus());
+        int eventsBeforeCapture = ledger.eventsForSession(sid).size();
+        // 账本中随后再出现一条同 toolCallId（call_0）但属另一轮 assistant 的记录，复现跨轮复用 ID 现场，
+        // 此时仅按 toolCallId 粗映射（actionByCallId）无法认领当前 intent，必须靠原始参数摘要或精确 turnKey 认领。
+        ledger.recordIntentWithId(sid, "other-turn-action-for-call0", loop.session.taskState.revision(), "g", "Bash",
+                "{\"command\":\"curl -X POST /oa/other\"}", false, false, "call_0", "assistant:other-turn");
+
+        loop.interrupt();
+        loop.scrubHalfTurn();
+
+        ActionEvent latest = ledger.latest(sid, intentActionId);
+        assertEquals("已派发未回执的原 intent 必须保持 UNKNOWN", ActionStatus.UNKNOWN, latest.getStatus());
+        assertEquals("捕获必须把状态推进到原 actionId 的 DISPATCHED_NO_RECEIPT 而非另造 actionId",
+                "DISPATCHED_NO_RECEIPT", latest.getAttributes().get("reasonCode"));
+        boolean wroteNotSent = false;
+        for (ActionEvent e : ledger.eventsForSession(sid)) {
+            if ("DECLARED_NO_EXECUTION_EVIDENCE".equals(e.getAttributes().get("reasonCode"))
+                    || ("interrupted_batch".equals(e.getAttributes().get("batchKind")) && e.getStatus() == ActionStatus.NOT_SENT)) {
+                wroteNotSent = true;
+            }
+        }
+        assertFalse("不得为已派发动作写出一条新的 not_sent 中断事件", wroteNotSent);
+        assertTrue(ledger.eventsForSession(sid).size() > eventsBeforeCapture);
+        String block = hostFactsOf(loop);
+        assertTrue("宿主事实必须展示真实已派发 actionId: " + block, block.contains(intentActionId));
+        assertFalse("宿主事实里不得把这次已派发动作显示成 not_sent: " + block, block.contains("not_sent"));
+    }
+
+    @Test public void twoUndispatchedBatchesAtSameRevisionGetDistinctActionIdsInHostFacts() throws Exception {
+        AgentLoop loop = newLoop("ws-two-undispatched-call0");
+        String sid = loop.session.id, taskId = loop.session.taskState.id;
+
+        ToolCall c1 = call("call_0", "Bash", "{\"command\":\"write-A\"}");
+        loop.session.messages.add(typedHalf(taskId, c1));
+        loop.interrupt();
+        loop.scrubHalfTurn();
+
+        ToolCall c2 = call("call_0", "Bash", "{\"command\":\"write-B\"}");
+        loop.session.messages.add(typedHalf(taskId, c2));
+        loop.interrupt();
+        loop.scrubHalfTurn();
+
+        java.util.Map<String, ActionEvent> latestMap = ledgerLatestByActionId(loop, sid);
+        assertEquals("同 revision 两批不同 assistant 的未派发 call_0 必须得到 2 个不同 actionId", 2, latestMap.size());
+        String block = hostFactsOf(loop);
+        assertTrue("两批宿主事实都应保留 write-A 与 write-B: " + block, block.contains("write-A") && block.contains("write-B"));
+    }
+
+    private static java.util.Map<String, ActionEvent> ledgerLatestByActionId(AgentLoop loop, String sid) throws Exception {
+        return loop.actionLedger().store().latestByActionId(sid, -1L);
     }
 }

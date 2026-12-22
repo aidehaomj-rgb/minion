@@ -218,7 +218,8 @@ public final class RecoverySupport {
             ActionLedger l = loop.p0Recovery.ledger();
             String turnKey = turnKeyForToolCall(loop.session.messages, call);
             long rev = owner != null ? owner.revision : loop.p0Recovery.currentRevision();
-            String rawArgs = args == null ? "" : args.toString();
+            String rawArgs = call.arguments != null && !call.arguments.trim().isEmpty()
+                    ? call.arguments : (args == null ? "" : args.toString());
             ActionEvent ev = l.recordIntentWithId(loop.session.id,
                     ActionLedger.actionIdFor(loop.session.id, turnKey, call.id), rev,
                     loop.p0Recovery.grantRef(), call.name, ActionLedger.clip(rawArgs, 240),
