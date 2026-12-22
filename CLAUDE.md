@@ -10,6 +10,40 @@ JDK 8 + Maven 单模块。GUI 为唯一界面（JavaFX 8，JDK 自带 jfxrt）�
     软件运行位置: 工作空间\minion-0.1.0.jar   # 启动 GUI（jar 自举：自动开控制台、自动探测/切换 JDK 8；双击 jar 亦可）
     代码位置: 工作空间
 
+### 分层测试规则（L0/L1/L2/L3）
+
+统一入口脚本：`tools/test-gate/Invoke-TestGate.ps1`（纯 PowerShell，兼容 Windows PowerShell 5.1 与 PowerShell 7，脚本自身不联网；文件必须保持 UTF-8 带 BOM，丢了 BOM 脚本会自检拒绝）。
+调用形式：`powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-gate/Invoke-TestGate.ps1 -Level <L0|L1|L2|L3> [-TestClasses <类列表>]`。
+`-Level` 必填；`-TestClasses` 接受数组或逗号分隔字符串，简名（须唯一）或全限定名。参数、默认值、退出码加 `-Help` 运行即打印。
+退出码：0 通过；1 参数 / 安全闸 / Maven 失败或超时；2 门禁校验不通过（缺报告、旧报告、统计有失败）；3 机器锁被占用。
+脚本内置本机离线 JDK8 / Maven / 本地仓库，一律离线 Maven（`-o -Dmaven.repo.local=<repo>`）、增量编译不 `clean`；迁到内网机用参数或环境变量覆盖（显式参数 > 环境变量 > 内置默认）：
+`-JdkHome` / `MINION_TESTGATE_JAVA_HOME`、`-MavenCmd` / `MINION_TESTGATE_MAVEN_CMD`、`-MavenRepo` / `MINION_TESTGATE_MAVEN_REPO`。
+`-WorkDir` 默认脚本所在目录向上两级的仓库根；`-TimeoutMinutes` 默认 L0=20 / L1=30 / L2=90 / L3=30。
+
+- **L0（编写者 / 单 worker 改动后自测）**：只跑本次改动映射到的相关测试类，增量不 `clean`，热机目标 1–3 分钟；禁止各 worker 自行全量刷 `mvn test`，重型候选同样受机器级锁约束、串行执行。
+  例：`-Level L0 -TestClasses AboutOfflineTest`（等价直跑 `mvn -o -Dmaven.repo.local=<repo> -Dtest=<类列表> -Dsurefire.failIfNoSpecifiedTests=true test`）。
+- **L1（集成负责人在合并候选确定前跑核心门禁）**：固定名单 + 本批变更测试类一起跑，目标 4–8 分钟。
+  固定名单：`PermissionEngineTest,RestrictedPolicyTest,CrashDiagnosticsTest,AgentLoopTest,ParentResumeDispatchTest,BrowserMirrorTest,AgentActionRecoveryV27Test,AgentHttpActionRecoveryV27Test`。
+  例：`-Level L1 -TestClasses "<上述固定名单>,<本批变更类>" -LockTimeoutMinutes 30`。
+- **L2（集成负责人独占全量回归）**：每批在同一不可变候选提交上、持机器级锁独占串行跑一次：`-Level L2`（等价 `mvn -o -Dmaven.repo.local=<repo> test`；L2 拒绝 `-TestClasses`，防止子集冒充全量）。
+  保持默认 `forkCount=1`，目标 15–22 分钟（改造后以同机中位数下降 10% 为验收目标）。同一 commit 共享该次成功凭证（`receipt.json`）；只有候选提交、依赖或相关环境变更才使凭证失效重跑。
+- **L3（内网发布验收人实机验收）**：发版前在 Win7 SP1 / Chrome 109 实机预约窗口期独占 30–60 分钟、串行做安装升级与交互验收：真实安装升级、启动、关于、窗口遮挡 / 最小化恢复与输入、弹窗下载、权限拒绝、防重、中文与旧配置。
+  现有验收依据：`offline-package/内网Win7安装说明.txt`、`docs/acceptance/内网八批次回放验收.md`、`docs/superpowers/plans/2026-12-15-内网浏览器操作与内置Chrome体验开发方案.md`。
+  脚本 `-Level L3 -TestClasses ChromeLauncherLaunchRealTest,CrashDiagnosticsTest -ExtraArgs -Dminion.browser.chrome=<chrome.exe>` 只作该机上的自动化补充，不能替代交互条目。
+- **任何层级都不可省略的关键测试**：权限拒绝、防重复提交、会话恢复、中文编码、安全边界。L1 固定名单是这些路径的最小集合；改到哪条路径，就把对应的测试类加进自己的 L0 和本批 L1。
+  同一台电脑同一时刻只跑一个重型回归，不分工作树。
+
+通用红线：
+1. **机器级互斥**：命名 Mutex `Global\MinionTestGateLock`（建不了退回 `Local\`）+ `%ProgramData%\minion-test-gate\owner.json`（属主 PID 与进程启动时间、候选 commit、Level、开始时间、工作目录、Maven 启动进程及其启动时间），跨工作树互斥。
+   拿不到锁默认立即拒绝（退出码 3）并打印属主；要排队才给 `-LockTimeoutMinutes <分钟>`。上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本及其祖先、身份对不上的进程一律不碰。
+   `finally` 里被中断时先结束本次启动的 Maven，再删自己 PID 的登记、释放 Mutex；`-SkipLock` 仅限调试。
+2. **跳过测试一律拒绝**：`-ExtraArgs`、全部环境变量（`MAVEN_OPTS` / `MAVEN_ARGS` / `JAVA_TOOL_OPTIONS` 等）、项目 `.mvn\maven.config` 与 `.mvn\jvm.config` 里出现 `-DskipTests`、`-Dmaven.test.skip`（含 `=true`、裸参数、`maven.test.skip.exec`），安全闸发现即非零退出、不执行 Maven。
+   `-Dtest`、`-Dsurefire.failIfNoSpecifiedTests` 只能由脚本给；L0 / L1 / L3 空 `TestClasses`、L2 带 `TestClasses`、类名不存在、简名有歧义、带通配符，同样在调用 Maven 之前非零退出。
+3. **凭证必须是本次新写的**：L0 / L1 / L3 运行前记下每个目标类 `TEST-<全限定类名>.xml` 的时间戳（不删旧报告），运行后逐类核对是本次新写入（写入时间严格晚于运行前、且不早于本轮启动）。
+   缺报告、旧报告、`tests=0`、请求的用例全部被跳过都判失败；L2 一份新报告都没有、或 Maven 退出码为 0 而 XML 统计有失败，同样按假通过拦截。不能只看退出码或部分匹配。
+4. **凭证落盘**：每次执行 Maven 都写入 `target\test-gate-receipts\<UTC时间戳>-<Level>\`：`receipt.json`（候选 commit、工作区是否有未提交改动、触发人、层级、目标类、起止时间与耗时、Maven 完整命令行与退出码、锁、逐类统计、失败与跳过清单）、`maven-stdout.log`、`maven-stderr.log`、`class-summary.csv`、`surefire-reports\`（本次新报告的副本）。
+5. 测试不得连公网、不得接真实模型与真实密钥；超时或中断只清理本次启动的进程树，绝不误杀无关 Java 进程或办公 Chrome。
+
 ## 包结构（详见 docs/ARCHITECTURE.md）
 
     com.minion

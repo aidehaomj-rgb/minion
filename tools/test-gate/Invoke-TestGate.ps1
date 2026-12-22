@@ -1,0 +1,1193 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+  Minion 分级回归门禁：L0 / L1 / L3 定向测试，L2 独占全量，离线 Maven。
+.DESCRIPTION
+  纯 PowerShell，脚本自身不访问网络。参数、默认值、退出码和例子见脚本自带的说明：加 -Help 运行即可打印。
+  分层规则见仓库根 CLAUDE.md「分层测试规则（L0/L1/L2/L3）」。
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-gate/Invoke-TestGate.ps1 -Help
+.EXAMPLE
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-gate/Invoke-TestGate.ps1 -Level L0 -TestClasses AboutOfflineTest
+#>
+[CmdletBinding()]
+param(
+    [string]$Level = '',
+
+    [string[]]$TestClasses = @(),
+
+    [string]$WorkDir = '',
+
+    [string]$JdkHome = '',
+
+    [string]$MavenCmd = '',
+
+    [string]$MavenRepo = '',
+
+    [string[]]$ExtraArgs = @(),
+
+    [int]$TimeoutMinutes = 0,
+
+    [double]$LockTimeoutMinutes = 0,
+
+    [switch]$SkipLock,
+
+    [switch]$Help
+)
+
+$ErrorActionPreference = 'Stop'
+
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+    $scriptBytes = [System.IO.File]::ReadAllBytes($PSCommandPath)
+    if ($scriptBytes.Length -lt 3 -or $scriptBytes[0] -ne 0xEF -or $scriptBytes[1] -ne 0xBB -or $scriptBytes[2] -ne 0xBF) {
+        Write-Host '[TestGate] Invoke-TestGate.ps1 has lost its UTF-8 BOM. Windows PowerShell 5.1 cannot read this Chinese script correctly (text garbles, a comment can swallow the next line). Re-save tools/test-gate/Invoke-TestGate.ps1 as UTF-8 with BOM. Maven was not run.'
+        exit 1
+    }
+}
+# 上面是 BOM 自检：这份脚本带中文，Windows PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 代码页解码，不只文案乱，
+# 注释行还可能把下一行并进去。所以它排在所有中文之前、提示语只用 ASCII，说明也写在它后面。
+
+$BuiltinToolsRoot = 'C:\Users\zhangminjie\Documents\kimi\tasks\2026-12-06\06-29-53-16eee7dd\.tools'
+
+$UsageText = @"
+Minion 分级回归门禁（L0 / L1 / L3 定向测试，L2 独占全量；离线 Maven，增量编译不 clean）
+
+用法
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-gate/Invoke-TestGate.ps1 -Level <L0|L1|L2|L3> [-TestClasses <类列表>] [选项]
+
+参数
+  -Level L0|L1|L2|L3           必填。L0 / L1 / L3 是定向测试，必须给 -TestClasses；L2 是全量，不接受 -TestClasses。
+  -TestClasses <类列表>         测试类，数组或逗号分隔字符串；简名（在 src/test/java 下须唯一）或全限定名。
+  -WorkDir <目录>               仓库根（须含 pom.xml）。默认：脚本所在目录向上两级。
+  -JdkHome <目录>               JDK8。默认：环境变量 MINION_TESTGATE_JAVA_HOME；没有就用内置路径 <工具目录>\jdk8
+  -MavenCmd <mvn.cmd>           Maven。默认：环境变量 MINION_TESTGATE_MAVEN_CMD；没有就用内置路径 <工具目录>\maven\bin\mvn.cmd
+  -MavenRepo <仓库目录>         Maven 本地仓库，经 -Dmaven.repo.local 传给 Maven。默认：环境变量 MINION_TESTGATE_MAVEN_REPO；
+                                没有就用内置路径 <工具目录>\m2\repository
+                                这三项的优先级：显式参数 > 环境变量 > 内置默认。<工具目录> = $BuiltinToolsRoot
+  -ExtraArgs <参数...>          追加给 Maven 的参数。给多个就逗号连写，且每段都以 - 开头（如 -Da=1,-Db=2）；值里带逗号的不要连写。
+                                不许带 -DskipTests、-Dmaven.test.skip、-Dtest、-Dsurefire.failIfNoSpecifiedTests。
+  -TimeoutMinutes <分钟>        Maven 运行超时。默认 L0=20 / L1=30 / L2=90 / L3=30。超时只清理本次启动的进程树。
+  -LockTimeoutMinutes <分钟>    机器锁被占用时最多排队多久。默认 0 = 不排队：立即拒绝（退出码 3）并打印当前属主。
+  -SkipLock                    仅限调试：跳过机器级互斥锁。
+  -Help                        只打印本说明。
+
+默认行为
+  1. 离线 Maven：mvn -o -Dmaven.repo.local=<MavenRepo> ... test，不 clean。
+     L0 / L1 / L3：-Dtest=<全限定类列表> -Dsurefire.failIfNoSpecifiedTests=true test；L2：test（全量）。
+  2. 机器级互斥锁：命名 Mutex Global\MinionTestGateLock（建不了就退回 Local\），属主登记在
+     %ProgramData%\minion-test-gate\owner.json（属主 PID 与进程启动时间、commit、Level、开始时间、工作目录，
+     Maven 启动进程 PID 与它的启动时间）。同一台电脑同一时刻只有一个门禁在跑 Maven；拿不到锁默认立即拒绝，要排队才给 -LockTimeoutMinutes。
+     上一个持锁进程异常退出后，下一次拿到锁时按登记核对 PID 与启动时间，只清理它遗留的测试进程树；本脚本进程及其祖先、
+     对不上身份的进程一律不碰。
+  3. 安全闸：命令行参数、全部环境变量（MAVEN_OPTS / MAVEN_ARGS / JAVA_TOOL_OPTIONS 等）、项目 .mvn\maven.config 与
+     .mvn\jvm.config 里出现 -DskipTests / -Dmaven.test.skip 就报错退出，不执行 Maven。
+  4. 报告核验：运行前记下每个目标类报告的时间戳（不删旧报告），运行后逐类核对
+     target\surefire-reports\TEST-<全限定类名>.xml 是本次新写入的。缺报告、旧报告、一个用例都没跑、请求的用例全部被跳过，
+     都判失败；L2 一份新报告都没有也判失败。
+  5. 输出：开始 / 结束时间、总耗时、按类与合计的 tests / failures / errors / skipped，并落盘
+     target\test-gate-receipts\<UTC时间戳>-<Level>\：receipt.json、maven-stdout.log、maven-stderr.log、
+     class-summary.csv、surefire-reports\（本次新报告的副本）。
+
+退出码
+  0 通过；1 参数 / 安全闸 / Maven 失败或超时；2 门禁校验不通过（缺报告、旧报告、统计有失败）；
+  3 机器锁被占用（默认不排队时立即拒绝，或排队到上限仍没拿到）。
+
+例子
+  L0：-Level L0 -TestClasses AboutOfflineTest
+  L1：-Level L1 -TestClasses PermissionEngineTest,RestrictedPolicyTest,<本批变更类> -LockTimeoutMinutes 30
+  L2：-Level L2
+"@
+
+if ($Help) {
+    Write-Host $UsageText
+    exit 0
+}
+
+function Write-GateLog {
+    param([string]$Message)
+    $stamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Write-Host "[$stamp][TestGate] $Message"
+}
+
+# 门禁自己的拒绝（参数、安全闸、锁）：只报一行原因和退出码，不当成脚本异常打印内部位置
+$gateRejected = $false
+$gateRejectCode = 1
+
+function Stop-Gate {
+    param([string]$Message, [int]$Code = 1)
+    $script:gateRejected = $true
+    $script:gateRejectCode = $Code
+    throw $Message
+}
+
+function Expand-CsvList {
+    param([string[]]$Values)
+    $result = New-Object System.Collections.ArrayList
+    foreach ($item in @($Values)) {
+        if ($null -eq $item) { continue }
+        foreach ($part in ($item -split ',')) {
+            $trimmed = $part.Trim()
+            if ($trimmed.Length -gt 0) { [void]$result.Add($trimmed) }
+        }
+    }
+    return $result.ToArray()
+}
+
+# 安全闸的唯一口径。-DskipTests / -Dmaven.test.skip（含 =值、裸参数、maven.test.skip.exec）算跳过测试；
+# -Dtest / -Dsurefire.failIfNoSpecifiedTests 只能由脚本自己给。命令行、环境变量、项目 .mvn 配置都按它查。
+$SkipTokenPattern = '-D\s*(skipTests|maven\.test\.skip)(?!\w)'
+$ReservedTokenPattern = '-D\s*(test|surefire\.failIfNoSpecifiedTests)(?![\w.])'
+
+function Find-ForbiddenArgs {
+    param([string]$Text, [switch]$SkipOnly)
+    $hits = New-Object System.Collections.ArrayList
+    foreach ($m in [regex]::Matches($Text, $SkipTokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+        [void]$hits.Add($m.Value.Trim() + '（跳过测试）')
+    }
+    if (-not $SkipOnly) {
+        foreach ($m in [regex]::Matches($Text, $ReservedTokenPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            [void]$hits.Add($m.Value.Trim() + '（只能由脚本指定）')
+        }
+    }
+    return $hits.ToArray()
+}
+
+function Resolve-Setting {
+    param([string]$ExplicitValue, [string]$EnvName, [string]$DefaultValue)
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitValue)) {
+        return [PSCustomObject]@{ value = $ExplicitValue; source = '参数' }
+    }
+    $envValue = [Environment]::GetEnvironmentVariable($EnvName)
+    if (-not [string]::IsNullOrWhiteSpace($envValue)) {
+        return [PSCustomObject]@{ value = $envValue; source = "环境变量 $EnvName" }
+    }
+    return [PSCustomObject]@{ value = $DefaultValue; source = '内置默认' }
+}
+
+function Get-MavenOutputEncoding {
+    # JDK8 重定向输出默认用 ANSI 代码页；环境里给 JVM 指定了 file.encoding 就按它来。
+    # 不直接用 Encoding.Default：PowerShell 7 里它恒为 UTF-8，和 JDK8 的默认输出对不上。
+    $jvmOpts = ([string]$env:MAVEN_OPTS) + ' ' + ([string]$env:JAVA_TOOL_OPTIONS)
+    $m = [regex]::Match($jvmOpts, '-Dfile\.encoding\s*=\s*([A-Za-z0-9_\-]+)')
+    if ($m.Success) {
+        try { return [System.Text.Encoding]::GetEncoding($m.Groups[1].Value.Trim()) } catch {}
+    }
+    try {
+        $cp = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage
+        return [System.Text.Encoding]::GetEncoding($cp)
+    } catch {
+        return [System.Text.Encoding]::Default
+    }
+}
+
+function Get-CimProcessRows {
+    try {
+        return @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+    } catch {
+        return @()
+    }
+}
+
+function Test-PidExists {
+    param([int]$TargetPid)
+    try {
+        [void](Get-Process -Id $TargetPid -ErrorAction Stop)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-ProtectedPids {
+    param($Rows)
+    $byPid = @{}
+    foreach ($r in $Rows) { $byPid[[int]$r.ProcessId] = $r }
+    $list = @([int]$PID)
+    $current = [int]$PID
+    $guard = 0
+    while ($guard -lt 64) {
+        $guard++
+        if (-not $byPid.ContainsKey($current)) { break }
+        $pp = [int]$byPid[$current].ParentProcessId
+        if ($pp -le 0 -or -not $byPid.ContainsKey($pp) -or $list -contains $pp) { break }
+        $list += $pp
+        $current = $pp
+    }
+    return ,$list
+}
+
+function Get-OwnedProcessTree {
+    # 根 PID 及其全部后代。父进程先退出后，子进程的 ParentProcessId 仍指向它，所以根已死也能把遗留的测试进程找出来。
+    # 只收创建时间不早于 NotBeforeUtc 的进程，把早于属主就存在、只是父进程号碰得上的进程挡在外面。
+    # 这道时间闸挡不住 PID 复用（复用者一定更晚创建）；还活着的根另按启动时间核对，见 Stop-OwnedProcessTree。
+    param($Rows, [int]$RootPid, [datetime]$NotBeforeUtc, [int[]]$ProtectedPids)
+    $byParent = @{}
+    foreach ($r in $Rows) {
+        $pp = [int]$r.ParentProcessId
+        if (-not $byParent.ContainsKey($pp)) { $byParent[$pp] = New-Object System.Collections.ArrayList }
+        [void]$byParent[$pp].Add($r)
+    }
+    $seen = @{}
+    $seen[$RootPid] = $true
+    foreach ($p in $ProtectedPids) { $seen[[int]$p] = $true }
+    $descendants = New-Object System.Collections.ArrayList
+    $queue = New-Object System.Collections.Queue
+    $queue.Enqueue($RootPid)
+    while ($queue.Count -gt 0) {
+        $current = [int]$queue.Dequeue()
+        if (-not $byParent.ContainsKey($current)) { continue }
+        foreach ($r in $byParent[$current]) {
+            $cid = [int]$r.ProcessId
+            if ($cid -le 0 -or $seen.ContainsKey($cid)) { continue }
+            $seen[$cid] = $true
+            $createdUtc = ([datetime]$r.CreationDate).ToUniversalTime()
+            if ($createdUtc -lt $NotBeforeUtc) { continue }
+            [void]$descendants.Add([PSCustomObject]@{ pid = $cid; name = [string]$r.Name; startedUtc = $createdUtc })
+            $queue.Enqueue($cid)
+        }
+    }
+    return [PSCustomObject]@{ rootPid = $RootPid; descendants = $descendants.ToArray() }
+}
+
+function Stop-VerifiedProcess {
+    # 结束前按启动时间复核身份（进程快照与结束之间 PID 可能被复用）；对不上、打不开的都不动。
+    param([int]$TargetPid, [datetime]$ExpectedStartUtc)
+    if ($TargetPid -le 0 -or $TargetPid -eq $PID) { return $false }
+    try {
+        $p = Get-Process -Id $TargetPid -ErrorAction Stop
+        $actual = $p.StartTime.ToUniversalTime()
+        if ([Math]::Abs(($actual - $ExpectedStartUtc).TotalSeconds) -gt 2) {
+            Write-GateLog "PID=$TargetPid 的启动时间与快照不符（疑似 PID 复用），不动它。"
+            return $false
+        }
+        Stop-Process -Id $TargetPid -Force -ErrorAction Stop
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Stop-OwnedProcessTree {
+    # 只结束 RootPid 自己和它 NotBeforeUtc 之后创建的后代；本脚本进程及其祖先链永不进清单。
+    # RootIsDead：根已知退出（接手陈旧属主时），沿它的父进程链只清后代。
+    # RootStartUtc：根还活着时它登记的启动时间；与现在这个 PID 的启动时间对不上（PID 已复用）就整棵树都不碰。
+    param([int]$RootPid, [datetime]$NotBeforeUtc, [string]$Reason, [switch]$RootIsDead, [object]$RootStartUtc = $null)
+    $killed = New-Object System.Collections.ArrayList
+    if ($RootPid -le 0 -or $RootPid -eq $PID) { return $killed.ToArray() }
+    $rows = Get-CimProcessRows
+    $protected = Get-ProtectedPids -Rows $rows
+    if ($protected -contains $RootPid) {
+        Write-GateLog "根 PID=$RootPid 是本脚本进程或它的祖先，拒绝清理。"
+        return $killed.ToArray()
+    }
+    $rootRow = @($rows | Where-Object { [int]$_.ProcessId -eq $RootPid }) | Select-Object -First 1
+    $rootStartUtc = $null
+    if (-not $RootIsDead) {
+        if ($null -eq $rootRow) {
+            Write-GateLog "根进程 PID=$RootPid 已经退出，不用清理。"
+            return $killed.ToArray()
+        }
+        $rootStartUtc = ([datetime]$rootRow.CreationDate).ToUniversalTime()
+        $identityOk = ($rootStartUtc -ge $NotBeforeUtc)
+        if ($null -ne $RootStartUtc) {
+            $identityOk = ([Math]::Abs(($rootStartUtc - $RootStartUtc).TotalSeconds) -le 2)
+        }
+        if (-not $identityOk) {
+            Write-GateLog "根 PID=$RootPid 上现在的进程不是登记的那个（启动时间对不上，PID 已被复用），整棵树都不碰。"
+            return $killed.ToArray()
+        }
+    }
+    $tree = Get-OwnedProcessTree -Rows $rows -RootPid $RootPid -NotBeforeUtc $NotBeforeUtc -ProtectedPids $protected
+    $targets = @($tree.descendants)
+    Write-GateLog ("准备清理进程树（原因：{0}）：根 PID={1}，后代 PID=[{2}]" -f $Reason, $RootPid, (($targets | ForEach-Object { $_.pid }) -join ','))
+    if ($targets.Count -gt 1) { [array]::Reverse($targets) }
+    foreach ($t in $targets) {
+        if (Stop-VerifiedProcess -TargetPid $t.pid -ExpectedStartUtc $t.startedUtc) {
+            [void]$killed.Add("$($t.pid)($($t.name))")
+        }
+    }
+    if ($null -ne $rootStartUtc) {
+        if (Stop-VerifiedProcess -TargetPid $RootPid -ExpectedStartUtc $rootStartUtc) {
+            [void]$killed.Add("$RootPid($($rootRow.Name))")
+        }
+    }
+    if ($killed.Count -gt 0) { Write-GateLog "已结束 PID：$($killed -join ', ')" }
+    return $killed.ToArray()
+}
+
+function Read-OwnerRecord {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return $null }
+    try {
+        if (Test-Path $Path) {
+            $text = [System.IO.File]::ReadAllText($Path)
+            if (-not [string]::IsNullOrWhiteSpace($text)) {
+                return ($text | ConvertFrom-Json)
+            }
+        }
+    } catch {
+        Write-GateLog "读取 owner.json 失败（忽略并稍后覆盖）：$($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Get-OwnerStartTicks {
+    # 属主进程的启动时间（UTC ticks）。先读数字形式的 ticks；旧版记录只有 ISO 字符串时按往返格式解析。
+    # 不用 [string] 再 Parse：PowerShell 7 的 ConvertFrom-Json 会把 ISO 日期先转成 DateTime，往返一趟会差出时区偏移。
+    param($Owner)
+    if ($null -eq $Owner) { return $null }
+    $ticksProp = $Owner.PSObject.Properties['processStartTimeUtcTicks']
+    if ($null -ne $ticksProp) {
+        $ticks = [long]0
+        if ([long]::TryParse([string]$ticksProp.Value, [ref]$ticks) -and $ticks -gt 0) { return $ticks }
+    }
+    $isoProp = $Owner.PSObject.Properties['processStartTimeUtc']
+    if ($null -ne $isoProp -and $null -ne $isoProp.Value) {
+        if ($isoProp.Value -is [datetime]) { return ([datetime]$isoProp.Value).ToUniversalTime().Ticks }
+        $parsed = [datetime]::MinValue
+        if ([datetime]::TryParse([string]$isoProp.Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+            return $parsed.ToUniversalTime().Ticks
+        }
+    }
+    return $null
+}
+
+function Test-OwnerProcessAlive {
+    # 属主进程是否还活着：PID 存在，且启动时间与登记的一致（防 PID 复用）。
+    # 没有登记启动时间的旧记录、读不到启动时间的进程，都按活着算：拿不准时一律不清理。
+    param($Owner)
+    if ($null -eq $Owner) { return $false }
+    $ownerPid = 0
+    if (-not [int]::TryParse([string]$Owner.pid, [ref]$ownerPid) -or $ownerPid -le 0) { return $false }
+    try {
+        $proc = Get-Process -Id $ownerPid -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $recordedTicks = Get-OwnerStartTicks -Owner $Owner
+    if ($null -eq $recordedTicks) { return $true }
+    try {
+        $actualTicks = $proc.StartTime.ToUniversalTime().Ticks
+    } catch {
+        return $true
+    }
+    return ([Math]::Abs($actualTicks - $recordedTicks) -le [TimeSpan]::FromSeconds(2).Ticks)
+}
+
+function Clear-StaleOwner {
+    # 只在已经拿到 Mutex 之后调用。持锁进程异常退出后，Mutex 要么以「被废弃」交给已经在等的进程，要么随最后一个句柄一起消失，
+    # 下一个门禁都能立刻拿到锁，光靠 Mutex 认不出前任是异常退出，所以靠它留下的 owner.json：核对进程启动时间确认它确实不在了，
+    # 再只结束它启动时间之后创建的遗留测试进程。owner.json 由调用方紧接着用自己的记录覆盖。
+    param($StaleOwner, [string]$TakeoverReason)
+    if ($null -eq $StaleOwner) { return }
+    $stalePid = 0
+    [void][int]::TryParse([string]$StaleOwner.pid, [ref]$stalePid)
+    if ($stalePid -le 0 -or $stalePid -eq $PID) { return }
+    Write-GateLog "锁接管检查：$TakeoverReason；原属主 PID=$stalePid"
+    if (Test-OwnerProcessAlive -Owner $StaleOwner) {
+        Write-GateLog "原属主进程 PID=$stalePid 还在，但已不持锁（正常释放后只差清理登记），不清理任何进程。"
+        return
+    }
+    $startTicks = Get-OwnerStartTicks -Owner $StaleOwner
+    $notBefore = [datetime]::MinValue
+    if ($null -ne $startTicks) {
+        $notBefore = [datetime]::SpecifyKind((New-Object DateTime([long]$startTicks)), [System.DateTimeKind]::Utc).AddSeconds(-2)
+    }
+    $roots = New-Object System.Collections.ArrayList
+    if (Test-PidExists -TargetPid $stalePid) {
+        Write-GateLog "原属主 PID=$stalePid 上现在是别的进程（PID 已被复用），不沿它往下找。"
+    } else {
+        [void]$roots.Add([PSCustomObject]@{ pid = $stalePid; dead = $true; what = '已退出的属主进程' })
+    }
+    $mavenProp = $StaleOwner.PSObject.Properties['mavenPid']
+    $staleMavenPid = 0
+    if ($null -ne $mavenProp) { [void][int]::TryParse([string]$mavenProp.Value, [ref]$staleMavenPid) }
+    $mavenTicks = [long]0
+    $mavenTicksProp = $StaleOwner.PSObject.Properties['mavenStartTimeUtcTicks']
+    if ($null -ne $mavenTicksProp) { [void][long]::TryParse([string]$mavenTicksProp.Value, [ref]$mavenTicks) }
+    if ($staleMavenPid -gt 0 -and $staleMavenPid -ne $PID) {
+        # 属主 PID 被复用时靠它找遗留进程；同样按启动时间核对，复用了 PID 的别的进程不碰
+        $launcher = [PSCustomObject]@{ pid = $staleMavenPid; processStartTimeUtcTicks = [string]$mavenTicks }
+        if ($mavenTicks -gt 0 -and (Test-OwnerProcessAlive -Owner $launcher)) {
+            [void]$roots.Add([PSCustomObject]@{
+                pid = $staleMavenPid
+                dead = $false
+                what = '它登记的 Maven 启动进程 mavenPid'
+                startUtc = [datetime]::SpecifyKind((New-Object DateTime($mavenTicks)), [System.DateTimeKind]::Utc)
+            })
+        } elseif (Test-PidExists -TargetPid $staleMavenPid) {
+            Write-GateLog "登记的 Maven 启动进程 mavenPid=$staleMavenPid 上现在是别的进程（PID 已复用，或登记里没有它的启动时间），不碰它。"
+        }
+    }
+    foreach ($r in $roots) {
+        Write-GateLog "原属主 PID=$stalePid 已退出，只清理它遗留的测试进程（从$($r.what) PID=$($r.pid) 往下找）。"
+        Stop-OwnedProcessTree -RootPid $r.pid -NotBeforeUtc $notBefore -Reason "接手已退出属主 PID=$stalePid 遗留的测试进程" -RootIsDead:$($r.dead) -RootStartUtc $(if ($r.dead) { $null } else { $r.startUtc }) | Out-Null
+    }
+}
+
+function Write-OwnerRecord {
+    param([string]$Path, $Record)
+    $json = $Record | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Write-Utf8Json {
+    param([string]$Path, $Data)
+    $json = $Data | ConvertTo-Json -Depth 8
+    [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Get-DeclaredPackage {
+    # 包名以源码里的 package 声明为准（Surefire 报告文件名用的就是它）；没有声明时才按目录相对 src\test\java 推
+    param([System.IO.FileInfo]$File)
+    $decl = Select-String -LiteralPath $File.FullName -Pattern '^\s*package\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*;' | Select-Object -First 1
+    if ($null -ne $decl) { return $decl.Matches[0].Groups[1].Value }
+    $marker = 'src\test\java\'
+    $idx = $File.FullName.ToLowerInvariant().LastIndexOf($marker)
+    if ($idx -ge 0) { return ($File.FullName.Substring($idx + $marker.Length).TrimEnd('\') -replace '\\', '.') }
+    return ''
+}
+
+function Resolve-TestClass {
+    # 把简名或全限定名解析成真实的全限定名，调用 Maven 之前做：类不存在、简名有歧义都不跑 Maven
+    param([string]$TestSrcRoot, [string]$Name)
+    $clean = $Name.Trim()
+    if ($clean.EndsWith('.java')) { $clean = $clean.Substring(0, $clean.Length - 5) }
+    # 只认类名（字母 / 数字 / 下划线，可带包名点号）：不接受通配符、方法名、路径，免得匹配到的和要核对报告的对不上
+    if ($clean -notmatch '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$') {
+        Stop-Gate "测试类名 '$Name' 不是合法类名（只认简名或全限定名，不支持通配符、#方法名 和路径），未执行 Maven。"
+    }
+    if (-not $script:testSourceIndexReady) {
+        $script:testSourceIndex = @{}
+        foreach ($f in @(Get-ChildItem -LiteralPath $TestSrcRoot -Recurse -File -Filter '*.java')) {
+            if (-not $script:testSourceIndex.ContainsKey($f.Name)) { $script:testSourceIndex[$f.Name] = New-Object System.Collections.ArrayList }
+            [void]$script:testSourceIndex[$f.Name].Add($f)
+        }
+        $script:testSourceIndexReady = $true
+    }
+    $dot = $clean.LastIndexOf('.')
+    $simple = if ($dot -ge 0) { $clean.Substring($dot + 1) } else { $clean }
+    $fileName = $simple + '.java'
+    if (-not $script:testSourceIndex.ContainsKey($fileName)) {
+        Stop-Gate "测试类 '$Name' 不存在：src\test\java 下没有 $fileName（只认类名，不支持通配符），未执行 Maven。"
+    }
+    $fqns = New-Object System.Collections.ArrayList
+    foreach ($f in $script:testSourceIndex[$fileName]) {
+        $pkg = Get-DeclaredPackage -File $f
+        $fqn = if ($pkg.Length -gt 0) { "$pkg.$simple" } else { $simple }
+        if (-not $fqns.Contains($fqn)) { [void]$fqns.Add($fqn) }
+    }
+    if ($dot -ge 0) {
+        $matched = @($fqns | Where-Object { $_ -eq $clean })
+        if ($matched.Count -eq 0) {
+            Stop-Gate "测试类 '$Name' 不存在：$fileName 实际在 [$($fqns -join ', ')]，请用真实的全限定名或简名，未执行 Maven。"
+        }
+        return [string]$matched[0]
+    }
+    if ($fqns.Count -gt 1) {
+        Stop-Gate "测试简名 '$Name' 对应多个类：[$($fqns -join ', ')]，请传全限定类名，未执行 Maven。"
+    }
+    return [string]$fqns[0]
+}
+
+function Get-XmlIntAttr {
+    param($Node, [string]$AttrName)
+    $raw = $Node.GetAttribute($AttrName)
+    if ([string]::IsNullOrEmpty($raw)) { return 0 }
+    $val = 0
+    if ([int]::TryParse($raw, [ref]$val)) { return $val }
+    return 0
+}
+
+function Read-SurefireXml {
+    param([string]$XmlPath)
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $xml.Load($XmlPath)
+    $root = $xml.DocumentElement
+    $tests = 0; $failures = 0; $errors = 0; $skipped = 0
+    $seconds = 0.0
+    $failedDetails = New-Object System.Collections.ArrayList
+    $skippedCases = New-Object System.Collections.ArrayList
+    if ($root.LocalName -eq 'testsuites') {
+        foreach ($suite in $root.ChildNodes) {
+            if ($suite.NodeType -eq [System.Xml.XmlNodeType]::Element -and $suite.LocalName -eq 'testsuite') {
+                $tests += Get-XmlIntAttr $suite 'tests'
+                $failures += Get-XmlIntAttr $suite 'failures'
+                $errors += Get-XmlIntAttr $suite 'errors'
+                $skipped += Get-XmlIntAttr $suite 'skipped'
+                $seconds += Get-XmlDoubleAttr $suite 'time'
+            }
+        }
+    } else {
+        $tests = Get-XmlIntAttr $root 'tests'
+        $failures = Get-XmlIntAttr $root 'failures'
+        $errors = Get-XmlIntAttr $root 'errors'
+        $skipped = Get-XmlIntAttr $root 'skipped'
+        $seconds = Get-XmlDoubleAttr $root 'time'
+    }
+    foreach ($case in $xml.SelectNodes('//testcase')) {
+        $cls = $case.GetAttribute('classname')
+        $method = $case.GetAttribute('name')
+        $hasSkip = $false
+        foreach ($child in $case.ChildNodes) {
+            if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+                if ($child.LocalName -eq 'skipped') { $hasSkip = $true }
+                if ($child.LocalName -eq 'failure' -or $child.LocalName -eq 'error') {
+                    $msg = $child.GetAttribute('message')
+                    if ([string]::IsNullOrEmpty($msg)) { $msg = $child.InnerText }
+                    if ($msg.Length -gt 400) { $msg = $msg.Substring(0, 400) }
+                    [void]$failedDetails.Add("$cls#$method [$($child.LocalName)]: $msg")
+                }
+            }
+        }
+        if ($hasSkip) { [void]$skippedCases.Add("$cls#$method") }
+    }
+    return [PSCustomObject]@{
+        tests = $tests
+        failures = $failures
+        errors = $errors
+        skipped = $skipped
+        seconds = $seconds
+        failureDetails = $failedDetails.ToArray()
+        skippedTests = $skippedCases.ToArray()
+    }
+}
+
+function Get-XmlDoubleAttr {
+    param($Node, [string]$AttrName)
+    $val = [double]0
+    if ([double]::TryParse($Node.GetAttribute($AttrName), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val) -and -not [double]::IsNaN($val) -and -not [double]::IsInfinity($val)) {
+        return $val
+    }
+    return [double]0
+}
+
+function Quote-CmdToken {
+    param([string]$Token)
+    $escaped = $Token -replace '"', '\"'
+    return '"' + $escaped + '"'
+}
+
+$BuiltinJdkHome = Join-Path $BuiltinToolsRoot 'jdk8'
+$BuiltinMavenCmd = Join-Path $BuiltinToolsRoot 'maven\bin\mvn.cmd'
+$BuiltinMavenRepo = Join-Path $BuiltinToolsRoot 'm2\repository'
+
+$exitCode = 0
+$mutex = $null
+$mutexAcquired = $false
+$mutexName = ''
+$ownerPath = $null
+$ownsOwnerFile = $false
+$mvnPid = $null
+$mvnStartUtc = $null
+$mvnNeedsCleanup = $false
+$snapshotDir = $null
+$receiptPath = $null
+$runStartUtc = [DateTime]::UtcNow
+
+try {
+    $validLevels = @('L0', 'L1', 'L2', 'L3')
+    if ([string]::IsNullOrWhiteSpace($Level) -or $validLevels -notcontains $Level.Trim().ToUpperInvariant()) {
+        Stop-Gate "缺少或无法识别 -Level（必填，取值 L0 / L1 / L2 / L3，收到：'$Level'）。参数与默认值加 -Help 查看。未执行 Maven。"
+    }
+    $Level = $Level.Trim().ToUpperInvariant()
+
+    $scriptRoot = $PSScriptRoot
+    if ([string]::IsNullOrEmpty($scriptRoot)) { $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path }
+    if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+        $WorkDir = Split-Path -Parent (Split-Path -Parent $scriptRoot)
+    }
+    if (-not (Test-Path -LiteralPath $WorkDir)) {
+        Stop-Gate "WorkDir 不存在：$WorkDir"
+    }
+    $WorkDir = (Resolve-Path -LiteralPath $WorkDir).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $WorkDir 'pom.xml'))) {
+        Stop-Gate "WorkDir 下缺少 pom.xml：$WorkDir"
+    }
+
+    $isTargeted = ($Level -eq 'L0' -or $Level -eq 'L1' -or $Level -eq 'L3')
+    $expandedTests = @(Expand-CsvList -Values $TestClasses)
+    $expandedExtra = New-Object System.Collections.ArrayList
+    foreach ($e in @($ExtraArgs)) {
+        if ($null -eq $e -or $e.Trim().Length -eq 0) { continue }
+        # -File 调用下数组只能逗号连写：每一段都以 - 开头才按逗号拆开，-Dfoo=a,b 这种值里带逗号的保持原样
+        $parts = @($e -split ',')
+        $splittable = ($parts.Count -gt 1 -and @($parts | Where-Object { -not $_.StartsWith('-') }).Count -eq 0)
+        if ($splittable) { foreach ($p in $parts) { [void]$expandedExtra.Add($p) } } else { [void]$expandedExtra.Add($e) }
+    }
+    if ($isTargeted -and $expandedTests.Count -eq 0) {
+        Stop-Gate "$Level 是定向测试，要求 -TestClasses 非空（逗号分隔或数组），拒绝退化成全量测试；全量请用 -Level L2。未执行 Maven。"
+    }
+    if (-not $isTargeted -and $expandedTests.Count -gt 0) {
+        Stop-Gate "L2 为全量回归，不接受 -TestClasses（收到：$($expandedTests -join ',')），防止用子集冒充 L2；定向请用 L0 / L1。未执行 Maven。"
+    }
+
+    # 安全闸：三个来源都查——命令行参数、全部环境变量（MAVEN_OPTS / MAVEN_ARGS / JAVA_TOOL_OPTIONS 等）、项目 .mvn 配置
+    $forbidden = New-Object System.Collections.ArrayList
+    foreach ($e in $expandedExtra) {
+        foreach ($h in @(Find-ForbiddenArgs -Text ([string]$e))) {
+            [void]$forbidden.Add("-ExtraArgs 的 '$e' 带 $h")
+        }
+    }
+    foreach ($envItem in @(Get-ChildItem Env: | Sort-Object Name)) {
+        $hits = @(Find-ForbiddenArgs -Text ([string]$envItem.Value))
+        if ($hits.Count -gt 0) { [void]$forbidden.Add("环境变量 $($envItem.Name) 带 $($hits -join '、')") }
+    }
+    foreach ($cfg in @('.mvn\maven.config', '.mvn\jvm.config')) {
+        $cfgPath = Join-Path $WorkDir $cfg
+        if (Test-Path -LiteralPath $cfgPath) {
+            $hits = @(Find-ForbiddenArgs -Text ([System.IO.File]::ReadAllText($cfgPath)))
+            if ($hits.Count -gt 0) { [void]$forbidden.Add("项目配置 $cfg 带 $($hits -join '、')") }
+        }
+    }
+    if ($forbidden.Count -gt 0) {
+        Stop-Gate ('安全闸拦截：跳过测试的参数、或该由脚本指定的测试范围参数不得从外部带入，未执行 Maven。' +
+            [Environment]::NewLine + '  - ' + ($forbidden -join ([Environment]::NewLine + '  - ')))
+    }
+
+    $resolvedFqns = @()
+    if ($isTargeted) {
+        $testSrc = Join-Path $WorkDir 'src\test\java'
+        if (-not (Test-Path -LiteralPath $testSrc)) { Stop-Gate "测试源码目录不存在：$testSrc" }
+        $fqList = New-Object System.Collections.ArrayList
+        foreach ($t in $expandedTests) {
+            $fqn = Resolve-TestClass -TestSrcRoot $testSrc -Name $t
+            if (-not $fqList.Contains($fqn)) { [void]$fqList.Add($fqn) }
+        }
+        $resolvedFqns = $fqList.ToArray()
+        Write-GateLog "已解析测试类（$($resolvedFqns.Count) 个）：$($resolvedFqns -join ', ')"
+    }
+
+    $jdkSetting = Resolve-Setting -ExplicitValue $JdkHome -EnvName 'MINION_TESTGATE_JAVA_HOME' -DefaultValue $BuiltinJdkHome
+    $mvnSetting = Resolve-Setting -ExplicitValue $MavenCmd -EnvName 'MINION_TESTGATE_MAVEN_CMD' -DefaultValue $BuiltinMavenCmd
+    $repoSetting = Resolve-Setting -ExplicitValue $MavenRepo -EnvName 'MINION_TESTGATE_MAVEN_REPO' -DefaultValue $BuiltinMavenRepo
+    $JdkHome = $jdkSetting.value
+    $MavenCmd = $mvnSetting.value
+    $MavenRepo = $repoSetting.value
+    Write-GateLog "JAVA_HOME   （$($jdkSetting.source)）：$JdkHome"
+    Write-GateLog "Maven       （$($mvnSetting.source)）：$MavenCmd"
+    Write-GateLog "本地仓库    （$($repoSetting.source)）：$MavenRepo"
+    if (-not (Test-Path -LiteralPath $MavenCmd)) { Stop-Gate "MavenCmd 不存在：$MavenCmd（用 -MavenCmd 或环境变量 MINION_TESTGATE_MAVEN_CMD 指到本机离线 Maven 的 mvn.cmd）" }
+    if (-not (Test-Path -LiteralPath (Join-Path $JdkHome 'bin\java.exe'))) { Stop-Gate "JdkHome 无效（缺少 bin\java.exe）：$JdkHome（用 -JdkHome 或环境变量 MINION_TESTGATE_JAVA_HOME 覆盖）" }
+    if (-not (Test-Path -LiteralPath $MavenRepo)) { Stop-Gate "MavenRepo 本地仓库不存在：$MavenRepo（用 -MavenRepo 或环境变量 MINION_TESTGATE_MAVEN_REPO 覆盖）" }
+    if ($TimeoutMinutes -lt 0) { Stop-Gate 'TimeoutMinutes 不能为负数（0 = 用层级默认）。' }
+    if ($TimeoutMinutes -eq 0) {
+        switch ($Level) {
+            'L0' { $TimeoutMinutes = 20 }
+            'L1' { $TimeoutMinutes = 30 }
+            'L2' { $TimeoutMinutes = 90 }
+            'L3' { $TimeoutMinutes = 30 }
+        }
+    }
+    if ($LockTimeoutMinutes -lt 0) { Stop-Gate 'LockTimeoutMinutes 不能为负数（0 = 拿不到锁立即拒绝，不排队）。' }
+
+    $mvnArgs = New-Object System.Collections.ArrayList
+    [void]$mvnArgs.Add('-o')
+    [void]$mvnArgs.Add("-Dmaven.repo.local=$MavenRepo")
+    if ($isTargeted) {
+        [void]$mvnArgs.Add('-Dtest=' + ($resolvedFqns -join ','))
+        [void]$mvnArgs.Add('-Dsurefire.failIfNoSpecifiedTests=true')
+    }
+    foreach ($e in $expandedExtra) { [void]$mvnArgs.Add([string]$e) }
+    [void]$mvnArgs.Add('test')
+    $mvnArgsArray = $mvnArgs.ToArray()
+    $finalBadSkip = @(Find-ForbiddenArgs -Text ($mvnArgsArray -join ' ') -SkipOnly)
+    if ($finalBadSkip.Count -gt 0) {
+        Stop-Gate "安全闸拦截：最终 Maven 命令行含跳过测试的参数：[$($finalBadSkip -join ', ')]，未执行 Maven。"
+    }
+
+    # 命令行经 cmd.exe 转交，超过它的上限会在取锁之后才失败；提前在取锁之前拦
+    $innerCmd = ((Quote-CmdToken $MavenCmd) + ' ' + ((@($mvnArgsArray | ForEach-Object { Quote-CmdToken ([string]$_) })) -join ' '))
+    if ($innerCmd.Length -gt 8000) {
+        Stop-Gate "Maven 命令行过长（$($innerCmd.Length) 字符，cmd.exe 上限 8191）：-TestClasses 太多，请分批运行或只挑受影响的类。未执行 Maven。"
+    }
+
+    $commit = 'unknown'
+    $dirtyFiles = @()
+    try {
+        $gitOut = & git -C $WorkDir rev-parse HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $gitOut) { $commit = ([string]($gitOut | Select-Object -First 1)).Trim() }
+        $statusOut = @(& git -C $WorkDir status --porcelain 2>$null)
+        if ($LASTEXITCODE -eq 0) { $dirtyFiles = @($statusOut | Where-Object { ([string]$_).Trim().Length -gt 0 } | ForEach-Object { [string]$_ }) }
+    } catch {}
+
+    if (-not $SkipLock) {
+        $mutexName = 'Global\MinionTestGateLock'
+        try {
+            $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+        } catch {
+            $mutexName = 'Local\MinionTestGateLock'
+            Write-GateLog "创建 Global Mutex 失败（$($_.Exception.Message)），回退 $mutexName（只在本登录会话内互斥）。"
+            $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+        }
+
+        # 属主登记目录：优先 %ProgramData%（同机各会话可见），不可写时退回 %TEMP%
+        $lockDirCandidates = @()
+        if (-not [string]::IsNullOrEmpty($env:ProgramData)) { $lockDirCandidates += (Join-Path $env:ProgramData 'minion-test-gate') }
+        if (-not [string]::IsNullOrEmpty($env:TEMP)) { $lockDirCandidates += (Join-Path $env:TEMP 'minion-test-gate') }
+        foreach ($candidate in @($lockDirCandidates | Select-Object -Unique)) {
+            try {
+                if (-not (Test-Path -LiteralPath $candidate)) { [void](New-Item -ItemType Directory -Path $candidate -Force -ErrorAction Stop) }
+                $probeFile = Join-Path $candidate ('.probe-' + $PID)
+                [System.IO.File]::WriteAllText($probeFile, 'ok')
+                Remove-Item -LiteralPath $probeFile -Force -ErrorAction Stop
+                $ownerPath = Join-Path $candidate 'owner.json'
+                break
+            } catch {
+                Write-GateLog "锁登记目录 $candidate 不可写（$($_.Exception.Message)）。"
+            }
+        }
+        if ($null -eq $ownerPath) {
+            Write-GateLog '警告：没有可写的属主登记目录，本次互斥只靠 Mutex，异常退出后的遗留进程无法按登记清理。'
+        }
+
+        # 拿不到锁：默认立即拒绝；给了 -LockTimeoutMinutes 才排队
+        $abandoned = $false
+        $lockDeadline = [DateTime]::UtcNow.AddMinutes($LockTimeoutMinutes)
+        $lastWaitLogUtc = [DateTime]::UtcNow
+        while ($true) {
+            $remainingMs = [int][Math]::Floor([Math]::Min(($lockDeadline - [DateTime]::UtcNow).TotalMilliseconds, 2000))
+            $waitMs = [Math]::Max(0, $remainingMs)
+            try {
+                $mutexAcquired = $mutex.WaitOne($waitMs)
+            } catch [System.Threading.AbandonedMutexException] {
+                $mutexAcquired = $true
+                $abandoned = $true
+            }
+            if ($mutexAcquired -or $remainingMs -le 0) { break }
+            $nowUtc = [DateTime]::UtcNow
+            if (($nowUtc - $lastWaitLogUtc).TotalSeconds -ge 30) {
+                $holder = Read-OwnerRecord -Path $ownerPath
+                $holderDesc = if ($null -ne $holder) { "属主 PID=$($holder.pid) Level=$($holder.level) commit=$($holder.commit)" } else { '没有读到属主登记' }
+                Write-GateLog ("等锁中：已等 {0:N0} 秒，上限 {1} 分钟；{2}" -f ($nowUtc - $runStartUtc).TotalSeconds, $LockTimeoutMinutes, $holderDesc)
+                $lastWaitLogUtc = $nowUtc
+            }
+        }
+        if (-not $mutexAcquired) {
+            $holder = Read-OwnerRecord -Path $ownerPath
+            $holderDesc = if ($null -ne $holder) {
+                "属主 PID=$($holder.pid) Level=$($holder.level) commit=$($holder.commit) 开始=$($holder.startTimeUtc) 工作目录=$($holder.workDir)"
+            } else {
+                '没有读到属主登记（可能是别的会话在跑，或对方用了 -SkipLock）'
+            }
+            $how = if ($LockTimeoutMinutes -gt 0) { "已排队等锁 $LockTimeoutMinutes 分钟仍没拿到" } else { '默认不排队，拿不到锁就拒绝；要排队等锁请加 -LockTimeoutMinutes <分钟>' }
+            Stop-Gate "机器级测试锁 $mutexName 正被占用，本次不执行（$how）。$holderDesc" 3
+        }
+
+        # 已持锁。上一个持锁进程留下的登记在这里才处理：正常释放的不用清理，异常退出的清掉它遗留的测试进程
+        $prevOwner = Read-OwnerRecord -Path $ownerPath
+        if ($null -ne $prevOwner -and [string]$prevOwner.pid -ne [string]$PID) {
+            $reason = if ($abandoned) { '拿到的是被废弃的 Mutex，上一个持锁进程异常退出' } else { '拿到 Mutex 后发现上一个持锁进程留下的登记' }
+            Clear-StaleOwner -StaleOwner $prevOwner -TakeoverReason $reason
+        }
+        $selfStartUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime()
+        $ownerRecord = [PSCustomObject]@{
+            pid = $PID
+            processStartTimeUtcTicks = [string]$selfStartUtc.Ticks
+            processStartTimeUtc = $selfStartUtc.ToString('o')
+            commit = $commit
+            level = $Level
+            startTimeUtc = [DateTime]::UtcNow.ToString('o')
+            workDir = $WorkDir
+            mutexName = $mutexName
+            mavenPid = $null
+            mavenStartTimeUtcTicks = $null
+        }
+        if ($null -ne $ownerPath) {
+            try {
+                Write-OwnerRecord -Path $ownerPath -Record $ownerRecord
+                $ownsOwnerFile = $true
+            } catch {
+                Write-GateLog "警告：写 owner.json 失败（$($_.Exception.Message)），本次没有属主登记，互斥仍由 Mutex 保证。"
+            }
+        }
+        Write-GateLog "已持有机器级锁 $mutexName（PID=$PID，commit=$commit）。"
+    } else {
+        Write-GateLog '警告：指定了 -SkipLock，本次跳过机器级互斥锁（仅限调试）。'
+    }
+
+    $utcStamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
+    $snapshotDir = Join-Path $WorkDir ("target\test-gate-receipts\{0}-{1}" -f $utcStamp, $Level)
+    [void](New-Item -ItemType Directory -Path $snapshotDir -Force)
+    $receiptPath = Join-Path $snapshotDir 'receipt.json'
+
+    # 运行前快照：紧贴 Maven 启动之前拍（已持锁），只记时间戳和长度，不删旧报告；运行后逐类对比
+    $beforeXml = @{}
+    $surefireDir = Join-Path $WorkDir 'target\surefire-reports'
+    if ($isTargeted) {
+        foreach ($fqn in $resolvedFqns) {
+            $xmlPath = Join-Path $surefireDir "TEST-$fqn.xml"
+            $oldTime = $null
+            if (Test-Path -LiteralPath $xmlPath) {
+                $oldTime = (Get-Item -LiteralPath $xmlPath).LastWriteTimeUtc
+            }
+            $beforeXml[$fqn] = @{ path = $xmlPath; lastWrite = $oldTime }
+        }
+    }
+
+    Write-GateLog ("开始时间        : {0}（本机时间；候选 commit={1}）" -f $runStartUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'), $commit)
+    if ($dirtyFiles.Count -gt 0) { Write-GateLog "注意：工作区有 $($dirtyFiles.Count) 项未提交或未跟踪的改动，回执不代表干净的候选提交。" }
+    Write-GateLog "启动 Maven（Level=$Level，TimeoutMinutes=$TimeoutMinutes，增量编译不 clean）：$MavenCmd $($mvnArgsArray -join ' ')"
+
+    $tokens = New-Object System.Collections.ArrayList
+    [void]$tokens.Add((Quote-CmdToken $MavenCmd))
+    foreach ($a in $mvnArgsArray) { [void]$tokens.Add((Quote-CmdToken ([string]$a))) }
+    $innerCmd = $tokens -join ' '
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $psi.Arguments = '/d /s /c "' + $innerCmd + '"'
+    $psi.WorkingDirectory = $WorkDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $mvnEncoding = Get-MavenOutputEncoding
+    $psi.StandardOutputEncoding = $mvnEncoding
+    $psi.StandardErrorEncoding = $mvnEncoding
+    $psi.EnvironmentVariables['JAVA_HOME'] = $JdkHome
+    $psi.EnvironmentVariables['PATH'] = (Join-Path $JdkHome 'bin') + ';' + $psi.EnvironmentVariables['PATH']
+
+    $mvnExitCode = -1
+    $mvnEndUtc = $null
+    $timedOut = $false
+    $outBuilder = New-Object System.Text.StringBuilder
+    $errBuilder = New-Object System.Text.StringBuilder
+    $lastRunningClass = ''
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    try {
+        if (-not $proc.Start()) { throw '无法启动 Maven 进程（Process.Start 返回 false）' }
+        $mvnPid = $proc.Id
+        $mvnStartUtc = [DateTime]::UtcNow
+        $mvnNeedsCleanup = $true
+        $mvnProcessStartUtc = $proc.StartTime.ToUniversalTime()
+        if ($ownsOwnerFile) {
+            $ownerRecord.mavenPid = $mvnPid
+            $ownerRecord.mavenStartTimeUtcTicks = [string]$mvnProcessStartUtc.Ticks
+            try { Write-OwnerRecord -Path $ownerPath -Record $ownerRecord } catch {}
+        }
+        # 边读边收：输出全部留到 maven-stdout.log / maven-stderr.log，控制台只每 60 秒报一次进度
+        $outTask = $proc.StandardOutput.ReadLineAsync()
+        $errTask = $proc.StandardError.ReadLineAsync()
+        $outEof = $false
+        $errEof = $false
+        $runDeadlineUtc = $mvnStartUtc.AddMinutes($TimeoutMinutes)
+        $drainDeadlineUtc = [datetime]::MaxValue
+        $lastBeatUtc = [DateTime]::UtcNow
+        while ($true) {
+            while (-not $outEof -and $outTask.IsCompleted) {
+                try { $line = $outTask.Result } catch { $outEof = $true; break }
+                if ($null -eq $line) { $outEof = $true; break }
+                [void]$outBuilder.Append($line).Append("`n")
+                if ($line -match 'Running (\S+)\s*$') { $lastRunningClass = $Matches[1] }
+                $outTask = $proc.StandardOutput.ReadLineAsync()
+            }
+            while (-not $errEof -and $errTask.IsCompleted) {
+                try { $line = $errTask.Result } catch { $errEof = $true; break }
+                if ($null -eq $line) { $errEof = $true; break }
+                [void]$errBuilder.Append($line).Append("`n")
+                $errTask = $proc.StandardError.ReadLineAsync()
+            }
+            $nowUtc = [DateTime]::UtcNow
+            if ($proc.HasExited) {
+                if ($outEof -and $errEof) { break }
+                if ($drainDeadlineUtc -eq [datetime]::MaxValue) {
+                    $drainDeadlineUtc = $nowUtc.AddSeconds(10)
+                } elseif ($nowUtc -gt $drainDeadlineUtc) {
+                    Write-GateLog 'Maven 已退出，但输出管道 10 秒内没有关闭（可能有遗留子进程占着句柄），不再等它。'
+                    break
+                }
+            } else {
+                if ($nowUtc -gt $runDeadlineUtc) { $timedOut = $true; break }
+                if (($nowUtc - $lastBeatUtc).TotalSeconds -ge 60) {
+                    Write-GateLog ("运行中：已用 {0:N1} 分钟，最近在跑：{1}" -f ($nowUtc - $mvnStartUtc).TotalMinutes, $lastRunningClass)
+                    $lastBeatUtc = $nowUtc
+                }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        if ($timedOut) {
+            $mvnEndUtc = [DateTime]::UtcNow
+            Write-GateLog "Maven 超过 $TimeoutMinutes 分钟仍未结束，最近在跑：$lastRunningClass"
+            Stop-OwnedProcessTree -RootPid $mvnPid -NotBeforeUtc $mvnStartUtc.AddSeconds(-5) -Reason "Maven 运行超过 $TimeoutMinutes 分钟超时" -RootStartUtc $mvnProcessStartUtc | Out-Null
+            try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+            try { [void]$proc.WaitForExit(10000) } catch {}
+            $mvnExitCode = 124
+        } else {
+            $proc.WaitForExit()
+            $mvnEndUtc = [DateTime]::UtcNow
+            $mvnExitCode = $proc.ExitCode
+        }
+        $mvnNeedsCleanup = $false
+    } finally {
+        try { $proc.Dispose() } catch {}
+    }
+    $mvnPidForReceipt = $mvnPid
+
+    $stdOut = $outBuilder.ToString()
+    $stdErr = $errBuilder.ToString()
+    [System.IO.File]::WriteAllText((Join-Path $snapshotDir 'maven-stdout.log'), $stdOut, [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText((Join-Path $snapshotDir 'maven-stderr.log'), $stdErr, [System.Text.Encoding]::UTF8)
+    Write-GateLog ("Maven 退出码 = {0}，用时 {1:N1} 秒" -f $mvnExitCode, ($mvnEndUtc - $mvnStartUtc).TotalSeconds)
+    $summaryLines = @($stdOut -split "`r?`n" | Where-Object { $_ -match 'Tests run:|BUILD |ERROR|FAIL' })
+    foreach ($line in ($summaryLines | Select-Object -Last 30)) { Write-Host "  [mvn] $line" }
+    if ($mvnExitCode -ne 0) {
+        foreach ($line in ($stdErr -split "`r?`n" | Select-Object -Last 20)) {
+            if ($line.Trim().Length -gt 0) { Write-Host "  [mvn-err] $line" }
+        }
+    }
+
+    # 运行后核验。新报告 = 存在、写入时间比运行前严格推进、且不早于本轮 Maven 启动（留 5 秒时钟余量）
+    $mvnStartForCheck = if ($null -ne $mvnStartUtc) { $mvnStartUtc } else { $runStartUtc }
+    $freshWindowStartUtc = $mvnStartForCheck.AddSeconds(-5)
+    $validationErrors = New-Object System.Collections.ArrayList
+    $classRows = New-Object System.Collections.ArrayList
+    $freshXmlPaths = New-Object System.Collections.ArrayList
+    $failedClasses = New-Object System.Collections.ArrayList
+    $skippedClasses = New-Object System.Collections.ArrayList
+    $failureDetails = New-Object System.Collections.ArrayList
+    $skippedCases = New-Object System.Collections.ArrayList
+    $totalTests = 0; $totalFailures = 0; $totalErrors = 0; $totalSkipped = 0
+
+    if ($isTargeted) {
+        foreach ($fqn in $resolvedFqns) {
+            $info = $beforeXml[$fqn]
+            $xmlPath = $info.path
+            $row = [PSCustomObject]@{
+                className = $fqn
+                tests = 0
+                failures = 0
+                errors = 0
+                skipped = 0
+                seconds = [double]0
+                exists = $false
+                fresh = $false
+                xmlPath = $xmlPath
+                lastWriteTimeUtc = $null
+                previousLastWriteTimeUtc = $null
+                note = ''
+            }
+            if ($null -ne $info.lastWrite) { $row.previousLastWriteTimeUtc = $info.lastWrite.ToString('o') }
+            if (-not (Test-Path -LiteralPath $xmlPath)) {
+                $row.note = '缺报告'
+                [void]$validationErrors.Add("$fqn：本次运行没有生成报告文件 $(Split-Path -Leaf $xmlPath)。")
+            } else {
+                $lw = (Get-Item -LiteralPath $xmlPath).LastWriteTimeUtc
+                $row.exists = $true
+                $row.lastWriteTimeUtc = $lw.ToString('o')
+                $advanced = ($null -eq $info.lastWrite -or $lw -gt $info.lastWrite)
+                if (-not ($advanced -and $lw -ge $freshWindowStartUtc)) {
+                    $row.note = '旧报告'
+                    $why = if (-not $advanced) { '写入时间没有比运行前推进' } else { '早于本轮启动' }
+                    [void]$validationErrors.Add("$fqn：报告不是本次新写入（$why）。LastWriteTimeUtc=$($row.lastWriteTimeUtc)，运行前=$($row.previousLastWriteTimeUtc)，本轮 Maven 启动=$($mvnStartForCheck.ToString('o'))。")
+                } else {
+                    $row.fresh = $true
+                    [void]$freshXmlPaths.Add($xmlPath)
+                    try {
+                        $st = Read-SurefireXml -XmlPath $xmlPath
+                        $row.tests = $st.tests
+                        $row.failures = $st.failures
+                        $row.errors = $st.errors
+                        $row.skipped = $st.skipped
+                        $row.seconds = $st.seconds
+                        $totalTests += $st.tests
+                        $totalFailures += $st.failures
+                        $totalErrors += $st.errors
+                        $totalSkipped += $st.skipped
+                        if ($st.failures -gt 0 -or $st.errors -gt 0) {
+                            $row.note = '有失败'
+                            [void]$failedClasses.Add($fqn)
+                            foreach ($d in @($st.failureDetails)) { [void]$failureDetails.Add($d) }
+                        }
+                        if ($st.skipped -gt 0) {
+                            [void]$skippedClasses.Add($fqn)
+                            foreach ($s in @($st.skippedTests)) { [void]$skippedCases.Add($s) }
+                        }
+                        if ($st.tests -eq 0) {
+                            $row.note = '无用例'
+                            [void]$validationErrors.Add("$fqn：本次报告里没有任何用例（tests=0），不构成测试证据。")
+                        } elseif (($st.tests - $st.skipped) -eq 0) {
+                            $row.note = '全部跳过'
+                            [void]$validationErrors.Add("$fqn：请求的 $($st.skipped) 个用例全部被跳过，没有一个实际执行，不构成验收证据。")
+                        }
+                    } catch {
+                        $row.note = 'XML 解析失败'
+                        [void]$failedClasses.Add($fqn)
+                        [void]$validationErrors.Add("解析 XML 失败：$xmlPath（$($_.Exception.Message)）")
+                    }
+                }
+            }
+            [void]$classRows.Add($row)
+        }
+    } elseif (Test-Path -LiteralPath $surefireDir) {
+        foreach ($xf in @(Get-ChildItem -LiteralPath $surefireDir -Filter 'TEST-*.xml' | Where-Object { -not $_.PSIsContainer })) {
+            if ($xf.LastWriteTimeUtc -lt $freshWindowStartUtc) { continue }
+            $shortName = $xf.BaseName -replace '^TEST-', ''
+            try {
+                $st = Read-SurefireXml -XmlPath $xf.FullName
+                $totalTests += $st.tests
+                $totalFailures += $st.failures
+                $totalErrors += $st.errors
+                $totalSkipped += $st.skipped
+                [void]$freshXmlPaths.Add($xf.FullName)
+                [void]$classRows.Add([PSCustomObject]@{
+                    className = $shortName
+                    tests = $st.tests
+                    failures = $st.failures
+                    errors = $st.errors
+                    skipped = $st.skipped
+                    seconds = $st.seconds
+                })
+                if ($st.failures -gt 0 -or $st.errors -gt 0) {
+                    [void]$failedClasses.Add($shortName)
+                    foreach ($d in @($st.failureDetails)) { [void]$failureDetails.Add($d) }
+                }
+                if ($st.skipped -gt 0) {
+                    [void]$skippedClasses.Add($shortName)
+                    foreach ($s in @($st.skippedTests)) { [void]$skippedCases.Add($s) }
+                }
+            } catch {
+                [void]$validationErrors.Add("解析 XML 失败：$($xf.FullName)（$($_.Exception.Message)）")
+            }
+        }
+    }
+    if (-not $isTargeted -and $classRows.Count -eq 0) {
+        [void]$validationErrors.Add('本次运行没有任何新写入的 TEST-*.xml：全量回归没有实际执行任何测试类，按假通过拦截。')
+    }
+    if ($mvnExitCode -eq 0 -and ($totalFailures -gt 0 -or $totalErrors -gt 0)) {
+        [void]$validationErrors.Add("Maven 退出码为 0，但 XML 统计有失败 / 错误（failures=$totalFailures, errors=$totalErrors），按假通过拦截。")
+    }
+
+    # XML 快照与按类清单
+    $csvPath = $null
+    if ($freshXmlPaths.Count -gt 0) {
+        $xmlSnapshotDir = Join-Path $snapshotDir 'surefire-reports'
+        [void](New-Item -ItemType Directory -Path $xmlSnapshotDir -Force)
+        foreach ($p in $freshXmlPaths) {
+            try { Copy-Item -LiteralPath $p -Destination (Join-Path $xmlSnapshotDir (Split-Path -Leaf $p)) -Force } catch { Write-GateLog "警告：复制 XML 快照失败：$p" }
+        }
+    }
+    if ($classRows.Count -gt 0) {
+        $csvPath = Join-Path $snapshotDir 'class-summary.csv'
+        $csvLines = New-Object System.Collections.ArrayList
+        [void]$csvLines.Add('class,tests,failures,errors,skipped,seconds')
+        foreach ($r in $classRows) {
+            [void]$csvLines.Add((@($r.className, $r.tests, $r.failures, $r.errors, $r.skipped, $r.seconds.ToString('0.000', [System.Globalization.CultureInfo]::InvariantCulture)) -join ','))
+        }
+        [System.IO.File]::WriteAllLines($csvPath, [string[]]$csvLines.ToArray(), (New-Object System.Text.UTF8Encoding($false)))
+    }
+
+    $passed = ($mvnExitCode -eq 0 -and -not $timedOut -and $validationErrors.Count -eq 0 -and $totalFailures -eq 0 -and $totalErrors -eq 0)
+    $endUtc = [DateTime]::UtcNow
+    $receiptData = [PSCustomObject]@{
+        passed = $passed
+        candidateCommit = $commit
+        worktreeDirtyFiles = $dirtyFiles
+        triggeredBy = ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+        level = $Level
+        requestedTestClasses = $expandedTests
+        resolvedTestClasses = $resolvedFqns
+        startTimeUtc = $runStartUtc.ToString('o')
+        endTimeUtc = $endUtc.ToString('o')
+        durationSeconds = [Math]::Round(($endUtc - $runStartUtc).TotalSeconds, 1)
+        mvnStartTimeUtc = if ($null -ne $mvnStartUtc) { $mvnStartUtc.ToString('o') } else { $null }
+        mvnEndTimeUtc = if ($null -ne $mvnEndUtc) { $mvnEndUtc.ToString('o') } else { $null }
+        mavenCmd = $MavenCmd
+        mavenArgs = $mvnArgsArray
+        mavenCommandLine = ($MavenCmd + ' ' + ($mvnArgsArray -join ' '))
+        skipTestsCheck = 'PASS：命令行、全部环境变量、.mvn 配置都不含 -DskipTests / -Dmaven.test.skip'
+        mavenExitCode = $mvnExitCode
+        timedOut = $timedOut
+        lock = [PSCustomObject]@{ name = $mutexName; skipped = [bool]$SkipLock; ownerFile = $ownerPath; mavenPid = $mvnPidForReceipt }
+        totals = [PSCustomObject]@{
+            classes = $classRows.Count
+            tests = $totalTests
+            failures = $totalFailures
+            errors = $totalErrors
+            skipped = $totalSkipped
+        }
+        classes = $classRows.ToArray()
+        classSummaryCsv = $csvPath
+        failedClasses = $failedClasses.ToArray()
+        failureDetails = $failureDetails.ToArray()
+        skippedClasses = $skippedClasses.ToArray()
+        skippedTests = $skippedCases.ToArray()
+        validationErrors = $validationErrors.ToArray()
+        workDir = $WorkDir
+        snapshotDir = $snapshotDir
+    }
+    Write-Utf8Json -Path $receiptPath -Data $receiptData
+
+    Write-GateLog '================ 分级测试门禁汇总 ================'
+    Write-GateLog "层级 Level       : $Level"
+    Write-GateLog "候选 commit      : $commit"
+    if ($isTargeted) { Write-GateLog "目标类           : $($resolvedFqns -join ', ')" } else { Write-GateLog '目标范围         : 全量测试（未传 -Dtest）' }
+    Write-GateLog ("开始时间         : {0}（UTC {1}）" -f $runStartUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'), $runStartUtc.ToString('HH:mm:ss'))
+    Write-GateLog ("结束时间         : {0}（UTC {1}）" -f $endUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'), $endUtc.ToString('HH:mm:ss'))
+    Write-GateLog ("总耗时           : {0:N1} 秒（Maven {1:N1} 秒）" -f ($endUtc - $runStartUtc).TotalSeconds, ($mvnEndUtc - $mvnStartUtc).TotalSeconds)
+    if ($dirtyFiles.Count -gt 0) { Write-GateLog "工作区           : 有 $($dirtyFiles.Count) 项未提交 / 未跟踪改动" }
+    Write-GateLog '按类汇总（tests / failures / errors / skipped）：'
+    $printedRows = @($classRows)
+    if (-not $isTargeted) {
+        $printedRows = @($classRows | Where-Object { $_.failures -gt 0 -or $_.errors -gt 0 -or $_.skipped -gt 0 })
+        if ($printedRows.Count -lt $classRows.Count) { Write-GateLog "  （全量共 $($classRows.Count) 个类，下面只列有失败 / 错误 / 跳过的；完整清单见 class-summary.csv）" }
+    }
+    $shownCount = 0
+    foreach ($r in $printedRows) {
+        $shownCount++
+        if ($shownCount -gt 60) { Write-GateLog "  ……其余 $($printedRows.Count - 60) 个类见 class-summary.csv"; break }
+        $mark = if ($r.fresh) { '[本次新报告]' } elseif ($isTargeted) { "[不采信：$($r.note)]" } else { '' }
+        Write-GateLog ("  {0}  tests={1} failures={2} errors={3} skipped={4} {5}" -f $r.className, $r.tests, $r.failures, $r.errors, $r.skipped, $mark)
+    }
+    Write-GateLog ("合计             : {0} 个类  tests={1} failures={2} errors={3} skipped={4}" -f $classRows.Count, $totalTests, $totalFailures, $totalErrors, $totalSkipped)
+    Write-GateLog "Maven 退出码     : $mvnExitCode"
+    if ($skippedClasses.Count -gt 0) { Write-GateLog "含跳过用例的类   : $($skippedClasses -join ', ')" }
+    if ($skippedCases.Count -gt 0) { Write-GateLog "被跳过的用例     : $($skippedCases -join ', ')" }
+    if ($failedClasses.Count -gt 0) { Write-GateLog "失败 / 异常类    : $($failedClasses -join ', ')" }
+    $shownDetails = 0
+    foreach ($d in $failureDetails) {
+        $shownDetails++
+        if ($shownDetails -gt 30) { Write-GateLog "失败明细         : ……其余 $($failureDetails.Count - 30) 条见 receipt.json 的 failureDetails"; break }
+        Write-GateLog "失败明细         : $d"
+    }
+    foreach ($ve in $validationErrors) { Write-GateLog "门禁校验问题     : $ve" }
+    Write-GateLog "receipt.json     : $receiptPath"
+    Write-GateLog "Maven 日志       : $(Join-Path $snapshotDir 'maven-stdout.log')"
+    if ($null -ne $csvPath) { Write-GateLog "按类清单         : $csvPath" }
+    Write-GateLog ("门禁结论         : {0}" -f $(if ($passed) { 'PASS' } else { 'FAIL' }))
+
+    if (-not $passed) { $exitCode = if ($mvnExitCode -ne 0) { 1 } else { 2 } }
+} catch {
+    $exitCode = 1
+    if ($gateRejected) { $exitCode = $gateRejectCode }
+    Write-GateLog "门禁执行失败（未通过，退出码 $exitCode）：$($_.Exception.Message)"
+    if (-not $gateRejected -and -not [string]::IsNullOrEmpty($_.InvocationInfo.PositionMessage)) {
+        Write-Host $_.InvocationInfo.PositionMessage
+    }
+} finally {
+    # 脚本被中断（例如 Ctrl+C）时本次启动的 Maven 可能还在跑：先结束它再放锁，否则锁一放就会有人并发起第二个
+    if ($mvnNeedsCleanup -and $null -ne $mvnPid) {
+        try {
+            Stop-OwnedProcessTree -RootPid $mvnPid -NotBeforeUtc $mvnStartUtc.AddSeconds(-5) -Reason '脚本中断，清理本次启动的 Maven 进程树' -RootStartUtc $mvnProcessStartUtc | Out-Null
+        } catch {}
+    }
+    if ($ownsOwnerFile -and $null -ne $ownerPath) {
+        try {
+            $currentOwner = Read-OwnerRecord -Path $ownerPath
+            if ($null -ne $currentOwner -and [string]$currentOwner.pid -eq [string]$PID) {
+                Remove-Item -LiteralPath $ownerPath -Force -ErrorAction SilentlyContinue
+                Write-GateLog "已清理本次 owner.json：$ownerPath"
+            }
+        } catch {}
+    }
+    if ($mutexAcquired -and $null -ne $mutex) {
+        try { $mutex.ReleaseMutex(); Write-GateLog '已释放机器级 Mutex。' } catch {}
+    }
+    if ($null -ne $mutex) {
+        try { $mutex.Dispose() } catch {}
+    }
+}
+
+exit $exitCode
+
