@@ -213,14 +213,14 @@ public final class RecoverySupport {
         }
     }
 
-    /** {@code ToolExecutor} 工具返回后调用：成功回执记 OBSERVED，noSideEffect 记 NOT_SENT，异常/失败未证明无副作用记 UNKNOWN。 */
+    /** {@code ToolExecutor} 工具返回后调用：成功回执记 OBSERVED，写前预检拒绝（noSideEffect）落成 NOT_SENT，异常/失败未证明无副作用记 UNKNOWN。 */
     static void afterToolExecution(AgentLoop loop, String actionId, ToolResult result) {
         if (actionId == null) return;
         try {
             ActionLedger l = loop.p0Recovery.ledger();
             if (!l.isEnabled()) return;
             if (result == null) l.recordReceiptLost(actionId, "工具执行中断/未返回结果");
-            else if (result.noSideEffect) l.markNotSent(actionId, "工具明确返回无副作用（本次未执行写入）", null);
+            else if (result.noSideEffect) l.resolvePreflightRefusal(actionId, result);
             else if (result.ok) l.recordReceiptObserved(actionId,
                     "工具正常回执：" + ActionLedger.clip(ActionEvent.redactSecrets(result.output), 500), false);
             else l.recordReceiptLost(actionId, "工具返回失败且未证明无副作用: "

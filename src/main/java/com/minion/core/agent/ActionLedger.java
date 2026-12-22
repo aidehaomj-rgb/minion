@@ -5,6 +5,7 @@ import com.minion.core.action.ActionStatus;
 import com.minion.core.action.ActionEventStore;
 import com.minion.core.llm.Message;
 import com.minion.core.llm.ToolCall;
+import com.minion.core.tools.ToolResult;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -147,11 +148,19 @@ public class ActionLedger {
         return ev;
     }
 
-    /** 明确证明未执行/未发出时标记 NOT_SENT（仅限有 noSideEffect 或投递前取消证据的调用方）。 */
+    /**
+     * 明确证明未执行/未发出时标记 NOT_SENT（仅限有 noSideEffect 或投递前取消证据的调用方）。
+     *
+     * <p>单调（2026-12-22 审查返工 P1-1）：只还停在意图上（NOT_SENT、没记派发）的记录可以改；已经是 UNKNOWN / OBSERVED / VERIFIED，
+     * 或者属性里记了 {@code dispatched=true} 的，原样交回、不追加事件——账本里带着派发 / 回执证据的状态不倒退。</p>
+     *
+     * <p>执行前 {@link #markDispatched} 写下的那一条在途记录（UNKNOWN + dispatched=true）不在这里改口：工具在写前预检就拒绝的那一次走
+     * {@link #resolvePreflightRefusal}，那一条入口自己核对工具结果上的证据。</p>
+     */
     public ActionEvent markNotSent(String actionId, String reason, Map<String, String> extraAttrs) throws IOException {
         String sessionId = resolveSession(null, actionId);
         ActionEvent prev = store.latestByActionId(sessionId, -1L).get(actionId);
-        if (!enabled || prev != null && prev.getStatus() == ActionStatus.VERIFIED) return prev;
+        if (!enabled || carriesDispatchOrReceiptEvidence(prev)) return prev;
         Map<String, String> attrs = new LinkedHashMap<String, String>();
         if (prev != null) attrs.putAll(prev.getAttributes());
         if (extraAttrs != null) attrs.putAll(extraAttrs);
@@ -162,6 +171,47 @@ public class ActionLedger {
                 .timestampMillis(System.currentTimeMillis())
                 .status(ActionStatus.NOT_SENT)
                 .summary(reason == null ? "确认未发出" : reason)
+                .attributes(attrs)
+                .build();
+        store.append(ev);
+        return ev;
+    }
+
+    /** 已经带着派发 / 回执证据的记录：状态不是 NOT_SENT，或者属性里记了 dispatched=true。没有记录 = 还没有证据 */
+    private static boolean carriesDispatchOrReceiptEvidence(ActionEvent prev) {
+        if (prev == null) return false;
+        return prev.getStatus() != ActionStatus.NOT_SENT || "true".equals(prev.getAttributes().get("dispatched"));
+    }
+
+    /** 在途占位：{@link #markDispatched} 在把调用交给执行器之前写下的那一条——UNKNOWN、记了派发，之后没有任何回执 / 丢失证据落上来 */
+    private static boolean inFlight(ActionEvent prev) {
+        return prev != null && prev.getStatus() == ActionStatus.UNKNOWN
+                && "true".equals(prev.getAttributes().get("dispatched"))
+                && "planned_not_dispatched".equals(prev.getAttributes().get("deliveryEvidence"));
+    }
+
+    /**
+     * 工具在写前预检就拒绝了（{@link ToolResult#noSideEffect}）：把在途占位落成 NOT_SENT。
+     *
+     * <p>证据只有一样——工具结果自带的 {@code noSideEffect}（按约定只有写前预检的代码会置它）；{@code refusal} 为 null 或不带这个标志时什么都不动。
+     * 也只认在途占位：上面已经落了回执（OBSERVED / VERIFIED）或回执丢失（UNKNOWN + receipt_lost）的记录一律原样交回，
+     * 那些是「可能已发出」的证据，不因为后来一句 noSideEffect 改口。落定后派发标记撤掉（{@code dispatched=false}）：
+     * 这一条记录从此说的是「确实没发出去」。还停在意图上的记录（没交给过执行器）照 {@link #markNotSent} 补一句原因。</p>
+     */
+    public ActionEvent resolvePreflightRefusal(String actionId, ToolResult refusal) throws IOException {
+        String sessionId = resolveSession(null, actionId);
+        ActionEvent prev = store.latestByActionId(sessionId, -1L).get(actionId);
+        if (!enabled || refusal == null || !refusal.noSideEffect) return prev;
+        if (!inFlight(prev)) return markNotSent(actionId, "工具在写前预检拒绝，动作没有发出：" + clip(ActionEvent.redactSecrets(refusal.output), 200), null);
+        Map<String, String> attrs = new LinkedHashMap<String, String>();
+        attrs.putAll(prev.getAttributes());
+        attrs.put("dispatched", "false");
+        attrs.put("deliveryEvidence", "tool_preflight_refused");
+        ActionEvent ev = prev.toBuilder()
+                .eventId(UUID.randomUUID().toString())
+                .timestampMillis(System.currentTimeMillis())
+                .status(ActionStatus.NOT_SENT)
+                .summary("工具在写前预检拒绝，动作没有发出：" + clip(ActionEvent.redactSecrets(refusal.output), 200))
                 .attributes(attrs)
                 .build();
         store.append(ev);
