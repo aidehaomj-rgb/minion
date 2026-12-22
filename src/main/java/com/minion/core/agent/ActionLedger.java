@@ -467,7 +467,7 @@ public class ActionLedger {
                 if (actionId == null || actionId.isEmpty()) {
                     String legacyCandidate = ActionLedger.actionIdFor(sessionId, legacyTurnKey, cid.isEmpty() ? ("idx-" + seq) : cid);
                     ActionEvent legacyCandidatePrev = existingLatest.get(legacyCandidate);
-                    String prevTurn = legacyCandidatePrev == null ? "" : legacyCandidatePrev.getAttributes().get("turnId");
+                    String prevTurn = legacyCandidatePrev == null ? "" : legacyCandidatePrev.getAttributes().getOrDefault("turnId", "");
                     if (legacyCandidatePrev == null || turnKey.equals(prevTurn)
                             || (prevTurn.isEmpty() && sameToolCall(legacyCandidatePrev, tc)))
                         actionId = legacyCandidate;

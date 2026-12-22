@@ -272,4 +272,25 @@ public class InterruptedBatchIdentityTest {
     private static java.util.Map<String, ActionEvent> ledgerLatestByActionId(AgentLoop loop, String sid) throws Exception {
         return loop.actionLedger().store().latestByActionId(sid, -1L);
     }
+
+    @Test public void legacyCandidateWithoutTurnIdAttributeDoesNotThrowNpe() throws Exception {
+        AgentLoop loop = newLoop("ws-legacy-no-turnid");
+        String sid = loop.session.id, taskId = loop.session.taskState.id;
+        long revision = loop.session.taskState.revision();
+        ActionLedger ledger = loop.actionLedger();
+
+        ToolCall legacyCall = call("", "Bash", "{\"command\":\"curl -X POST /oa/legacy\"}");
+        String legacyCandidateId = ActionLedger.actionIdFor(sid, taskId, "idx-1");
+        ActionEvent old = ledger.recordIntentWithId(sid, legacyCandidateId, revision, loop.p0Recovery.grantRef(),
+                "Bash", "{\"command\":\"curl -X POST /oa/legacy\"}", false, false, null, null);
+        assertNotNull(old);
+        assertFalse(old.getAttributes().containsKey("turnId"));
+
+        Message half = unreceipted(taskId, legacyCall);
+        loop.session.messages.add(half);
+        List<ActionEvent> captured = ledger.captureInterruptedBatch(sid, revision, taskId,
+                loop.p0Recovery.grantRef(), Arrays.asList(half), loop.p0Recovery.runningProcessProvider());
+        assertNotNull(captured);
+        assertNotNull(ledger.latest(sid, legacyCandidateId));
+    }
 }
