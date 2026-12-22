@@ -44,6 +44,10 @@ public final class StopGateCapabilitySupport {
         public String candidate = "";
         public List<StopGate.Receipt> turnReceipts = Collections.emptyList();
         public boolean prematureMidRunNarration;
+        /** 子 Agent 交付是否已确认：纯回答本地兜底必需，默认 false（参数不全宁可人工核对也不误报 completed）。 */
+        public boolean childDeliveryConfirmed;
+        /** 模型是否以正常 stop 结束本轮：locallyCompleted 与纯回答本地兜底均需满足。 */
+        public boolean isStopFinish = true;
         public ActionLedger ledger;
         public String sessionId;
         public java.util.function.Consumer<Usage> usageConsumer;
@@ -99,14 +103,17 @@ public final class StopGateCapabilitySupport {
             return new RouteResult(LOCAL_FACT, block, "LOCAL_FACT",
                     LOCAL_FACT + ": 本地控制面事实需先补齐（不送隔离 reviewer）", null);
         }
-        StopGate.Decision localDone = StopGate.locallyCompleted(s, s.localProof);
+        boolean noUncertain = s.uncertainSteps == null || s.uncertainSteps.size() == 0;
+        // P2-4：所有本地判 completed 的出口统一前置「无结果未知步骤 + 正常 stop 收尾」，与 AgentLoop 完成门禁口径对齐。
+        StopGate.Decision localDone = noUncertain && in.isStopFinish
+                ? StopGate.locallyCompleted(s, s.localProof) : null;
         if (localDone != null) {
             localDone.reason = "[" + LOCAL_FACT + "] " + localDone.reason;
             return new RouteResult(LOCAL_FACT, localDone, "LOCAL_FACT",
                     LOCAL_FACT + ": 本地强证据（localProof）满足当前修订交付", null);
         }
         // 账本 VERIFIED 回执也受 provesCurrentRevision 修订 fence 约束（规约 16，不另造口径）。
-        if (ledgerStrongLocalProof(in, s, visible(in))) {
+        if (noUncertain && in.isStopFinish && ledgerStrongLocalProof(in, s, visible(in))) {
             StopGate.Decision d = DecisionFactory.completedLocal(s);
             d.reason = "[" + LOCAL_FACT + "] 当前修订下账本已核验回执与本地交付物事实满足完成条件，未送远端 reviewer";
             return new RouteResult(LOCAL_FACT, d, "LOCAL_FACT",
@@ -125,10 +132,11 @@ public final class StopGateCapabilitySupport {
             // reviewLlm 为 null 时落入下方人工核对并写明缺隔离端点。
         }
 
-        // 3) 纯回答合理本地出口（对齐 pureAnswerMayCompleteLocally 语义，不给动过副作用的任务放行）。
+        // 3) 纯回答合理本地出口（对齐 pureAnswerMayCompleteLocally 语义，真实传本轮守卫值，不给动过副作用的任务放行）。
         String visible = visible(in);
-        if (StopGate.pureAnswerMayCompleteLocally(s, visible, in.turnReceipts == null
-                ? Collections.<StopGate.Receipt>emptyList() : in.turnReceipts, in.prematureMidRunNarration, true)) {
+        if (noUncertain && in.isStopFinish && StopGate.pureAnswerMayCompleteLocally(s, visible, in.turnReceipts == null
+                ? Collections.<StopGate.Receipt>emptyList() : in.turnReceipts, in.prematureMidRunNarration,
+                in.childDeliveryConfirmed)) {
             StopGate.Decision d = DecisionFactory.completedLocal(s);
             d.kind = "answer";
             d.source = "local_answer_fallback";
@@ -175,7 +183,7 @@ public final class StopGateCapabilitySupport {
         if (s.contract.mutation == false && s.contract.action == false) return false;
         if (!s.deliverablesSatisfied(visible) || !s.missingDeliverables().isEmpty()) return false;
         if (!s.blocking.isEmpty() || !s.outputArtifactProblem.isEmpty() || s.explicitNextAction
-                || s.uncertainSteps.size() > 0) return false;
+                || (s.uncertainSteps != null && s.uncertainSteps.size() > 0)) return false;
         if (ReplyHeuristics.looksLikeInterimAnswer(visible) || TurnRecoveryHandler.looksLikeInterruptedReply(visible)) return false;
         boolean hasStrong = false;
         try {
@@ -246,7 +254,7 @@ public final class StopGateCapabilitySupport {
         if (s.contract.action && !s.contract.mutation && !s.hasApplicableSuccessfulWork(in.turnReceipts)) {
             gaps.add("缺少当前修订下的成功操作工具回执");
         }
-        if (s.uncertainSteps.size() > 0)
+        if (s.uncertainSteps != null && s.uncertainSteps.size() > 0)
             gaps.add("存在 " + s.uncertainSteps.size() + " 项结果未知的步骤，需人工核对副作用");
         if (s.explicitNextAction)
             gaps.add("回复仍声明后续执行步骤，不能当作最终交付");
@@ -294,6 +302,13 @@ public final class StopGateCapabilitySupport {
         in.sfmIsolatedUrl = cfg.stopgateCapabilitySfmIsolatedUrl();
         in.snapshot = snapshot;
         in.candidate = candidateFromInput(snapshot.input);
+        // P2-4：读取完成门禁写入 loop 的本轮真实守卫值；字段未写入（直接 evaluateStop）时按快照与保守口径兜底，绝不硬编码 true。
+        in.turnReceipts = loop.p0TurnReceipts != null ? loop.p0TurnReceipts : snapshot.receiptsAll;
+        in.isStopFinish = loop.p0IsStopFinish == null || loop.p0IsStopFinish.booleanValue();
+        in.prematureMidRunNarration = loop.p0PrematureMidRunNarration != null
+                ? loop.p0PrematureMidRunNarration.booleanValue() : true;
+        in.childDeliveryConfirmed = loop.p0ChildDeliveryConfirmed != null
+                ? loop.p0ChildDeliveryConfirmed.booleanValue() : snapshot.reviewedChildren == 0;
         if ("true".equalsIgnoreCase(in.isolatedReviewMode) || "auto".equalsIgnoreCase(in.isolatedReviewMode)) {
             try { in.defaultReviewClient = loop.llm.forRole(RoleRoutedLlmClient.REVIEW); }
             catch (RuntimeException ignored) { }

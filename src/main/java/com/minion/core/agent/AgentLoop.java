@@ -153,6 +153,9 @@ public class AgentLoop {
     final Object steeringFence=new Object(), sessionSaveLock=new Object();
     long steeringEpoch;
     void advanceExecutionGeneration() { turnDriver.advanceExecutionGeneration(); }
+    /** P2-4：完成门禁本轮真实守卫上下文，供 SFM 能力路由（routeRootReview）读取，避免重算或硬编码。 */
+    volatile List<StopGate.Receipt> p0TurnReceipts;
+    volatile Boolean p0IsStopFinish, p0PrematureMidRunNarration, p0ChildDeliveryConfirmed;
     final ThreadLocal<ToolOwner> toolOwners=new ThreadLocal<ToolOwner>();
     static final class ToolOwner {
         final String sessionId,taskId;final long revision,generation;
@@ -2286,6 +2289,8 @@ public class AgentLoop {
                 boolean childDeliveryConfirmed=snapshot.reviewedChildren==0
                         ||hasTaskCompleteMarker(candidate)
                         ||(turnHasSuccessfulWork && ReplyHeuristics.hasExplicitDeliveryConfirmation(visibleCandidate));
+                p0TurnReceipts=stopReceipts;p0IsStopFinish=isStopFinish;
+                p0PrematureMidRunNarration=prematureMidRunNarration;p0ChildDeliveryConfirmed=childDeliveryConfirmed;
                 boolean directModeAnswer=isStopFinish
                         && !prematureMidRunNarration
                         && !looksLikeInterruptedReply(visibleCandidate)

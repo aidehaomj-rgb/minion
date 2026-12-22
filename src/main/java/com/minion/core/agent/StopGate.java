@@ -96,7 +96,7 @@ public final class StopGate {
         /** 当前修订下成功的实际操作回执有几张（控制面的不算） */
         private int currentRevisionWork;
         /** 这次快照拿到的全部回执（历史 + 本回合），没有经过输入裁剪 */
-        private final List<Receipt> receiptsAll;
+        final List<Receipt> receiptsAll;
         /** 这次快照核对过的文件此刻的 SHA-256：路径 → 实际哈希（只收 status=present 的） */
         private final Map<String,String> actualHashes=new HashMap<String,String>();
         /** 文件事实里此刻在磁盘上的路径（status=present）：用户点名的交付物可能在这里 */

@@ -166,6 +166,7 @@ public class StopGateCapabilityRoutingTest {
             inQa.provider = "sfm-agent";
             inQa.isolatedReviewMode = "auto";
             inQa.isolatedReviewer = counter;
+            inQa.childDeliveryConfirmed = true;
             inQa.snapshot(pureQa, "回执丢失是动作已执行但响应未到达客户端的现象。");
             StopGateCapabilitySupport.RouteResult rQa = StopGateCapabilitySupport.route(inQa);
             assertEquals(StopGateCapabilitySupport.LOCAL_FACT, rQa.route);
