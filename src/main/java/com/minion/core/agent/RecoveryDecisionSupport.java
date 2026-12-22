@@ -19,6 +19,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /**
@@ -90,6 +91,7 @@ public class RecoveryDecisionSupport {
                 else
                     url = endpointBase + (endpointBase.contains("?") ? "&" : "?")
                             + "actionId=" + URLEncoder.encode(actionId, "UTF-8");
+                url += (url.contains("?") ? "&" : "?") + "taskRevision=" + taskRevision;
                 conn = (HttpURLConnection) new URL(url).openConnection(Proxy.NO_PROXY);
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestMethod("GET");
@@ -305,8 +307,33 @@ public class RecoveryDecisionSupport {
                 cfg != null ? cfg.recoveryAutoRetryMaxAttempts() : 1);
     }
 
-    /** 对单个非幂等动作执行恢复判定（线程安全：账本自身带文件锁与 JVM 锁）。 */
+    /** 按 actionId 分桶的固定数量可重入锁池（避免 String.intern 永久驻留与锁对象无限增长）。 */
+    private static final ReentrantLock[] RECOVER_LOCKS = new ReentrantLock[256];
+    static {
+        for (int i = 0; i < RECOVER_LOCKS.length; i++) RECOVER_LOCKS[i] = new ReentrantLock();
+    }
+
+    private static ReentrantLock recoverLock(String sessionId, String actionId) {
+        String key = String.valueOf(sessionId) + '\n' + String.valueOf(actionId);
+        int h = key.hashCode();
+        return RECOVER_LOCKS[(h ^ (h >>> 16)) & (RECOVER_LOCKS.length - 1)];
+    }
+
+    /**
+     * 对单个非幂等动作执行恢复判定：同一 actionId 的「读最新态 → 票据/投递核对 → 计数与重试」整段在分桶可重入锁内串行化，
+     * 进入锁内再读最新状态，避免两个并发 recover 都按旧的 NOT_SENT 快照重复派发。
+     */
     public RecoveryOutcome recover(String sessionId, String actionId) {
+        ReentrantLock lock = recoverLock(sessionId, actionId);
+        lock.lock();
+        try {
+            return recoverLocked(sessionId, actionId);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private RecoveryOutcome recoverLocked(String sessionId, String actionId) {
         try {
             ActionEvent cur = ledger.latest(sessionId, actionId);
             if (cur == null)
@@ -340,6 +367,15 @@ public class RecoveryDecisionSupport {
             if (tq == null) tq = TicketQuery.unavailable("票据查询返回空");
 
             if (tq.kind == TicketQuery.Kind.FOUND) {
+                if (!ticketRevisionMatches(tq, cur.getTaskRevision())) {
+                    String entry = manualCheckEntry(sessionId, actionId);
+                    String msg = "查到票据但票据 taskRevision（" + tq.ticketTaskRevision + "）与当前动作 taskRevision（"
+                            + cur.getTaskRevision() + "）不一致或缺失，拒绝误标 VERIFIED，转人工核对";
+                    ledger.appendTransition(actionId, ActionStatus.UNKNOWN, null, null, msg,
+                            manualAttrs("TICKET_REVISION_MISMATCH", entry), true);
+                    return new RecoveryOutcome(actionId, ActionStatus.UNKNOWN, cur.getTaskRevision(), "",
+                            "TICKET_REVISION_MISMATCH", msg, true, entry, 0);
+                }
                 Map<String, String> attrs = new LinkedHashMap<String, String>();
                 attrs.put("reasonCode", "TICKET_CONFIRMED");
                 attrs.put("manualCheck", "false");
@@ -407,6 +443,16 @@ public class RecoveryDecisionSupport {
                 retryError = e.getClass().getSimpleName() + ": " + e.getMessage();
             }
             TicketQuery after = ticketQuerier.query(actionId, cur.getTaskRevision());
+            if (after != null && after.kind == TicketQuery.Kind.FOUND
+                    && !ticketRevisionMatches(after, cur.getTaskRevision())) {
+                String entry = manualCheckEntry(sessionId, actionId);
+                String msg = "自动重试后查到的票据修订不匹配（票据 " + after.ticketTaskRevision + "，动作 "
+                        + cur.getTaskRevision() + "），保持未知并转人工核对，不标 VERIFIED";
+                ledger.appendTransition(actionId, ActionStatus.UNKNOWN, null, null, msg,
+                        manualAttrs("TICKET_REVISION_MISMATCH", entry), true);
+                return new RecoveryOutcome(actionId, ActionStatus.UNKNOWN, cur.getTaskRevision(), "",
+                        "TICKET_REVISION_MISMATCH", msg, true, entry, 1);
+            }
             if (after != null && after.kind == TicketQuery.Kind.FOUND) {
                 Map<String, String> attrs = new LinkedHashMap<String, String>();
                 attrs.put("reasonCode", "AUTO_RETRY_VERIFIED");
@@ -447,6 +493,12 @@ public class RecoveryDecisionSupport {
         attrs.put("manualCheck", "true");
         attrs.put("manualCheckEntry", entry);
         return attrs;
+    }
+
+    /** 票据修订核对：票据带修订号时必须与动作修订相等；票据缺修订号时仅允许本身无正修订号的兼容动作放行。 */
+    private static boolean ticketRevisionMatches(TicketQuery tq, long actionTaskRevision) {
+        if (tq.ticketTaskRevision < 0L) return actionTaskRevision <= 0L;
+        return tq.ticketTaskRevision == actionTaskRevision;
     }
 
     private static int intAttr(ActionEvent e, String key) {

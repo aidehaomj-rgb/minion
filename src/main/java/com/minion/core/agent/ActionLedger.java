@@ -302,7 +302,7 @@ public class ActionLedger {
     }
 
     /** 带扩展属性的状态推进（供恢复决策引擎写 reasonCode / manualCheck / reportGroup 等）。 */
-    public ActionEvent appendTransition(String actionId, ActionStatus status, String ticketId, String receiptDigest,
+    public synchronized ActionEvent appendTransition(String actionId, ActionStatus status, String ticketId, String receiptDigest,
                                         String summary, Map<String, String> extraAttrs,
                                         boolean reportable) throws IOException {
         String sessionId = resolveSession(null, actionId);
@@ -312,9 +312,30 @@ public class ActionLedger {
         if (prev != null) merged.putAll(prev.getAttributes());
         if (extraAttrs != null) merged.putAll(extraAttrs);
         if (reportable) {
-            String group = extraAttrs != null ? extraAttrs.get("reportGroup") : null;
-            merged.put("reportable", "true");
-            merged.put("reportGroup", group != null && !group.isEmpty() ? group : "rec-" + UUID.randomUUID());
+            String explicitGroup = extraAttrs != null ? extraAttrs.get("reportGroup") : null;
+            if (explicitGroup == null || explicitGroup.isEmpty()) {
+                // P2-2 幂等：未显式指定组号时，相同 status + reasonCode + ticketId 的结论不重复追加 reportable 事件；
+                // 结论变化但上一组尚未汇报过则复用该未汇报组，避免每次 recoverAll 都造一个新 rec-UUID 组重复注入。
+                String reasonCode = extraAttrs != null ? extraAttrs.get("reasonCode") : null;
+                String prevReason = prev != null ? prev.getAttributes().get("reasonCode") : null;
+                String targetTicket = ticketId != null ? ticketId : (prev != null ? prev.getTicketId() : "");
+                String prevTicket = prev != null ? prev.getTicketId() : "";
+                ActionStatus effectiveStatus = status == null ? ActionStatus.UNKNOWN : status;
+                if (prev != null && prev.getStatus() == effectiveStatus
+                        && java.util.Objects.equals(reasonCode == null ? "" : reasonCode, prevReason == null ? "" : prevReason)
+                        && targetTicket.equals(prevTicket)) {
+                    return prev;
+                }
+                String prevGroup = prev != null ? prev.getAttributes().get("reportGroup") : null;
+                boolean prevGroupUnreported = prevGroup != null && !prevGroup.isEmpty()
+                        && "true".equals(prev.getAttributes().get("reportable"))
+                        && !readReportedGroups().contains(prevGroup);
+                merged.put("reportable", "true");
+                merged.put("reportGroup", prevGroupUnreported ? prevGroup : "rec-" + UUID.randomUUID());
+            } else {
+                merged.put("reportable", "true");
+                merged.put("reportGroup", explicitGroup);
+            }
         }
         ActionEvent.Builder b = (prev != null ? prev.toBuilder() : ActionEvent.builder(actionId).sessionId(sessionId))
                 .eventId(UUID.randomUUID().toString())
