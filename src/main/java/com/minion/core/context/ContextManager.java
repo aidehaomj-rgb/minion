@@ -483,7 +483,7 @@ public class ContextManager {
         Projection fresh = new Projection(messages, preserved, epoch, snap);
         List<Message> projected = preservePrefixCache
                 ? preserveProjection(snap, preserved) : legacyProjection(snap, preserved);
-        // 大结果预算投影（开关 context.toolBudget.enabled，默认关）算在缓存里：estimate / shouldCompress / 建请求 /
+        // 大结果预算投影（开关 context.toolBudget.enabled，默认开，可显式设 false 回退）算在缓存里：estimate / shouldCompress / 建请求 /
         // requestOverhead 同一轮反复取同一份历史时不再各自外置一遍，wire 里的句柄也就不变、前缀缓存不失效
         if (toolBudgetLiveEnabled()) projected = budgetLiveToolProjection(projected);
         fresh.result = projected;
@@ -729,7 +729,7 @@ public class ContextManager {
             new com.minion.core.config.SessionContextConfig();
     private volatile ToolBudgetPolicy toolBudgetPolicy = ToolBudgetPolicy.fromConfig(sessionContextConfig);
     private volatile LayeredCompactor.Options layeredOptions = new LayeredCompactor.Options();
-    private volatile boolean layeredCompactionEnabled;
+    private volatile boolean layeredCompactionEnabled = sessionContextConfig.layeredCompactionEnabled;
     private volatile ExternalToolResultStore externalToolResultStore;
     /** 当前上下文有没有模型可调用的读回入口（Memory 工具的 read_tool_result）。默认没有；宿主绑定读回入口时才置为有。
      *  没有入口就不外置——句柄给了模型也读不回，退回不外置的截断。 */
@@ -794,7 +794,7 @@ public class ContextManager {
         return externalReadbackAvailable ? externalToolResultStore : null;
     }
 
-    /** 惰性提供 P0 ActionLedger（只在分层压缩真正开启时解析，默认关闭路径绝不触碰账本文件）。 */
+    /** 惰性提供 P0 ActionLedger（只在分层压缩真正开启时解析，显式关闭路径绝不触碰账本文件）。 */
     public void setLayeredLedgerSupplier(java.util.function.Supplier<com.minion.core.agent.ActionLedger> supplier) {
         layeredLedgerSupplier = supplier;
     }

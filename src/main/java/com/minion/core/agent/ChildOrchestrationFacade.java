@@ -730,7 +730,7 @@ final class ChildOrchestrationFacade {
             sub=new SubAgentLoop(childSystemPrompt(child),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,agentLoop.confirmGate,childUi);
             sub.roundLimit=child.maxRounds==null?agentLoop.childRoundLimit:Math.min(agentLoop.childRoundLimit,child.maxRounds);
             sub.setPreservePrefixCache(agentLoop.contextManager!=null&&agentLoop.contextManager.preservePrefixCache());   // 子 Agent 沿用根任务的前缀稳定设置
-            if(agentLoop.contextManager!=null)sub.inheritToolBudget(agentLoop.contextManager);   // 大结果预算同口径（开关默认关，关着时照旧不外置）
+            if(agentLoop.contextManager!=null)sub.inheritToolBudget(agentLoop.contextManager);   // 大结果预算同口径（开关默认开，显式设 false 回退时照旧不外置）
             sub.retryPolicy=agentLoop.retryPolicy;
             sub.maxEmptyRounds=agentLoop.childMaxEmptyRounds;
             sub.maxTokensPerRun=agentLoop.childMaxTokensPerRun;

@@ -93,7 +93,7 @@ public class ContextToolBudgetTest {
         cm.observeInputTokens(java.util.Collections.singletonList(Message.user("hi")), 500);
         assertEquals("provider_usage_calibrated", cm.tokenSourceForBudget());
 
-        // live prepareForRequest 接线：默认关与显式开行为验证
+        // live prepareForRequest 接线：显式开与显式关（回退）行为验证
         ContextManager live = new ContextManager(100000, 0.8, 20, null, 0);
         live.applySessionContextConfig(cfg);
         live.configureLayeredSession("sess-budget", null, root);
@@ -111,14 +111,18 @@ public class ContextToolBudgetTest {
         assertTrue(liveSum <= 9000);
         assertEquals(originals.get(0), hist.get(1).content);
 
+        // 2.4.35 起两开关默认开：显式设 false 验证回退关闭态
         ContextManager liveOff = new ContextManager(100000, 0.8, 20, null, 0);
-        SessionContextConfigDefault(liveOff);
+        applyExplicitOff(liveOff);
         assertFalse(liveOff.toolBudgetLiveEnabled());
         assertFalse(liveOff.layeredCompactionEnabled());
     }
 
-    private static void SessionContextConfigDefault(ContextManager cm) {
-        cm.applySessionContextConfig(new com.minion.core.config.SessionContextConfig());
+    private static void applyExplicitOff(ContextManager cm) {
+        com.minion.core.config.SessionContextConfig off = new com.minion.core.config.SessionContextConfig();
+        off.toolBudgetEnabled = false;
+        off.layeredCompactionEnabled = false;
+        cm.applySessionContextConfig(off);
     }
 
     @Test public void externalizedSegmentReadbackExactAndCrossDomainZeroSuccess() throws Exception {

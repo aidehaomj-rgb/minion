@@ -55,7 +55,7 @@ public class LayeredFactsProductionWiringTest {
     @Test public void productionCompactionCarriesTheLivePermissionAndPendingConfirmState() throws Exception {
         Path dir = tmp.newFolder().toPath();
         Config config = Config.load(dir);
-        config.set("context.layeredCompaction.enabled", "true");   // 开关默认关，这里显式打开
+        config.set("context.layeredCompaction.enabled", "true");   // 2.4.35 起默认开，这里显式开启
         FakeLlmClient llm = new FakeLlmClient();
         Session session = Session.create(dir.toString(), "test-model");
         ConfirmGate confirm = new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.REJECT));

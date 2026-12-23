@@ -58,7 +58,7 @@ public final class FeatureFlags {
             {"mcp.confirm.skip", "false", "3.7", "下一轮", false},
             {"mcp.trustedConcurrencyServers", "", "3.7", "下一轮", false},
             {"mcp.readonly.trustFile", "", "P1-D", "下一轮", false},
-            {"tools.batch.extendedSchema.enabled", "false", "P2", "下一轮", false},
+            {"tools.batch.extendedSchema.enabled", "true", "P2", "下一轮", false},
             {"secret.store.v2", "true", "4.6", "重启", true},
             {"hooks.enabled", "false", "4.7", "下一轮", false},
             {"hooks.timeoutBehavior", "ask", "4.7", "下一轮", false},

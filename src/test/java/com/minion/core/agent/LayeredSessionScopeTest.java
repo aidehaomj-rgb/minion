@@ -33,7 +33,7 @@ import static org.junit.Assert.*;
 
 /**
  * P1-2 生产接线：模型经 Memory 工具的 read_tool_result 读回外置结果；/new 与装载会话后外置作用域跟着切到新会话；
- * 子 Agent 的大结果预算与根任务同口径（开关默认关不变）。
+ * 子 Agent 的大结果预算与根任务同口径（2.4.35 起开关默认开，可显式设 false 回退）。
  */
 public class LayeredSessionScopeTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
@@ -67,6 +67,8 @@ public class LayeredSessionScopeTest {
                 config.set("context.toolBudget.enabled", "true");
                 config.set("context.toolBudget.singleMaxChars", "2000");
                 config.set("context.toolBudget.batchMaxChars", "8000");
+            } else {
+                config.set("context.toolBudget.enabled", "false");   // 2.4.35 起默认开，关闭态用例显式设 false
             }
             session = Session.create(dir.toString(), "test-model");
             ToolRegistry registry = new ToolRegistry();
@@ -266,7 +268,7 @@ public class LayeredSessionScopeTest {
         assertFalse("fork 的清单里也没有 Memory", listsTool(forkStyle, "Memory"));
         assertTruncatedWithoutHandle(forkStyle, rigOn, "技能 fork 式");
 
-        // 开关默认关：照旧不外置
+        // 开关显式关闭（默认开可回退）：照旧不外置
         Path off = tmp.newFolder().toPath();
         Rig rigOff = new Rig(off, false);
         String wireOff = childToolWire(runChild(off, rigOff, false, true, null));

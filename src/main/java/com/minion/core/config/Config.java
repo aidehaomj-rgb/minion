@@ -336,8 +336,8 @@ public class Config {
     /** MCP 并行候选 server 白名单（逗号分隔）：非空时收窄 parallelSafe；仍需信任目录证明 parallelSafe 才生效 */
     public String mcpTrustedConcurrencyServers() { return get("mcp.trustedConcurrencyServers", ""); }
 
-    /** P2 声明式批次扩展（id / expect / onError / ${step.*}）开关：默认 false，关闭时带新字段拒绝执行且旧字段行为不变 */
-    public boolean batchExtendedSchemaEnabled() { return Boolean.parseBoolean(get("tools.batch.extendedSchema.enabled", "false")); }
+    /** P2 声明式批次扩展（id / expect / onError / ${step.*}）开关：2.4.35 起默认 true，显式设 false 回退旧批次 JSON 行为（带新字段拒绝执行） */
+    public boolean batchExtendedSchemaEnabled() { return Boolean.parseBoolean(get("tools.batch.extendedSchema.enabled", "true")); }
 
     /** v2.4 §1.4 max_tokens 截断两级恢复总开关（默认 true；现状已有 hint 续写，此为增强不收紧） */
     public boolean llmAutoContinueEnabled() { return Boolean.parseBoolean(get("llm.autoContinue.enabled", "true")); }

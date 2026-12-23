@@ -13,11 +13,11 @@ public class SessionContextConfig {
     public long bashSessionStdinTimeoutMillis = 10000L;
     public long bashSessionProcessTimeoutMillis = 0L;
 
-    public boolean layeredCompactionEnabled = false;
+    public boolean layeredCompactionEnabled = true;
     public int layeredKeepRecentMessages = 24;
     public int layeredFullTriggerTokens = 32000;
 
-    public boolean toolBudgetEnabled = false;
+    public boolean toolBudgetEnabled = true;
     public int toolSingleMaxChars = 12000;
     public int toolBatchMaxChars = 60000;
     public int toolSingleMaxTokens = 0;
@@ -39,11 +39,11 @@ public class SessionContextConfig {
         bashSessionStdinTimeoutMillis = numLong(config, "bash.session.stdin.timeoutMillis", "10000", 1L, 300000L);
         bashSessionProcessTimeoutMillis = numLong(config, "bash.session.process.timeoutMillis", "0", 0L, 86400000L);
 
-        layeredCompactionEnabled = bool(config, "context.layeredCompaction.enabled", "false");
+        layeredCompactionEnabled = bool(config, "context.layeredCompaction.enabled", "true");
         layeredKeepRecentMessages = (int) numLong(config, "context.layeredCompaction.keepRecentMessages", "24", 1L, 1000L);
         layeredFullTriggerTokens = (int) numLong(config, "context.layeredCompaction.fullTriggerTokens", "32000", 1024L, 2000000L);
 
-        toolBudgetEnabled = bool(config, "context.toolBudget.enabled", "false");
+        toolBudgetEnabled = bool(config, "context.toolBudget.enabled", "true");
         toolSingleMaxChars = (int) numLong(config, "context.toolBudget.singleMaxChars", "12000", 512L, 2000000L);
         toolBatchMaxChars = (int) numLong(config, "context.toolBudget.batchMaxChars", "60000", 512L, 8000000L);
         toolSingleMaxTokens = (int) numLong(config, "context.toolBudget.singleMaxTokens", "0", 0L, 500000L);

@@ -39,7 +39,14 @@ public class CompactionServiceFenceTest {
         List<Message> result = new ArrayList<Message>();
         final List<Boolean> outcomes = new ArrayList<Boolean>();
         Runnable duringCompress = () -> { };
-        ScriptedContext(LlmClient llm) { super(200000, .8, 2, llm, 0); }
+        ScriptedContext(LlmClient llm) {
+            super(200000, .8, 2, llm, 0);
+            // 本夹具测旧压缩路径：显式关闭 2.4.35 起默认开启的分层压缩与实时工具预算
+            com.minion.core.config.SessionContextConfig off = new com.minion.core.config.SessionContextConfig();
+            off.layeredCompactionEnabled = false;
+            off.toolBudgetEnabled = false;
+            applySessionContextConfig(off);
+        }
         @Override public boolean shouldCompress(List<Message> messages) { return shouldCompress; }
         @Override public int autoCompressAtTokens() { return autoCompressAt; }
         @Override public boolean lastCompressAttempted() { return attempted; }
