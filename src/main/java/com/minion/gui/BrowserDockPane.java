@@ -14,6 +14,8 @@ import com.minion.core.tools.browser.BrowserPick;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.BrowserTabHandle;
 import com.minion.core.tools.plugin.BrowserManager;
+import com.minion.gui.cursor.AgentCursorOverlay;
+import com.minion.gui.cursor.BrowserCursorBridge;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
@@ -193,6 +195,10 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             FXCollections.observableArrayList();
     private final TabPane bottomTabs = new TabPane();
     BrowserFolderOpener.Launcher folderLauncher = BrowserFolderOpener.SYSTEM;
+    /** 可视化光标：overlay 叠在 stage 子节点列表最后，转发与代次 / 映射逻辑都在 bridge 里 */
+    private AgentCursorOverlay agentCursor;
+    private BrowserCursorBridge cursorBridge;
+    private Runnable autoShowBrowserAction;
 
     BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps) {
         this(managers, workspaces, maxFps, BrowserMirror::new);
@@ -241,6 +247,15 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             }
             if (newScene != null && pickToggle.isSelected()) installPickEscFilter();
         });
+        agentCursor = new AgentCursorOverlay();
+        stage.getChildren().add(agentCursor.view());   // 子列表最后 = 面板内部最顶层；mouseTransparent 不挡用户鼠标
+        agentCursor.view().setVisible(false);
+        cursorBridge = new BrowserCursorBridge(agentCursor, this::existingBrowserSession, this::cursorSwitchOn,
+                this::runAutoShowBrowser, this::currentCursorMapping, Platform::runLater);
+        view.fitWidthProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
+        view.fitHeightProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
+        view.boundsInLocalProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
+        view.imageProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
         setCenter(stage);
 
         tabs.setPrefWidth(260);
@@ -274,6 +289,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         Button reload = new Button("刷新");
         reload.setOnAction(e -> runInSession("刷新", true, BrowserSession::refresh));
         Button takeOver = new Button("接管");
+        takeOver.setTooltip(new Tooltip("暂停智能体并接管浏览器（停止虚拟指针显示）"));
         takeOver.setOnAction(e -> takeover(true));
         Button resume = new Button("继续");
         resume.setOnAction(e -> takeover(false));
@@ -382,11 +398,17 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
 
     /** 当前会话换了（null = 没有活动会话）：镜像跟着换目标，状态和页签清单重读 */
     void setSession(String sessionId) {
-        this.sessionId = sessionId == null || sessionId.trim().isEmpty() ? null : sessionId;
+        String nextId = sessionId == null || sessionId.trim().isEmpty() ? null : sessionId;
+        boolean changed = !java.util.Objects.equals(this.sessionId, nextId);
+        this.sessionId = nextId;
         if (pickToggle.isSelected()) exitPickMode();
         BrowserMirror current = mirror;
         if (current != null) current.poke();
         if (shown) { reloadTabs(); pollNow(); }
+        if (cursorBridge != null) {
+            if (changed) cursorBridge.onSessionIdChanged();
+            else cursorBridge.triggerRefresh();
+        }
         if (this.sessionId == null) say("没有活动会话");
     }
 
@@ -398,6 +420,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         reloadTabs();
         startPolling();
         attachActivity();
+        if (cursorBridge != null) { cursorBridge.triggerRefresh(); cursorBridge.triggerSyncMapping(); }
     }
 
     /** 面板看不见了（切到别的页 / 右侧工作区收起 / 窗口最小化）：断开，不占着 Chrome */
@@ -411,6 +434,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         view.setImage(null);
         drawHud();
         stopPolling();
+        if (cursorBridge != null) cursorBridge.onPanelHidden();
     }
 
     boolean shown() { return shown; }
@@ -428,12 +452,55 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         detachActivity();
         stopHud();
         stopPolling();
+        if (cursorBridge != null) cursorBridge.close();
         BrowserMirror current = mirror;
         if (current != null) current.close();
         if (pickScene != null) { pickScene.removeEventFilter(KeyEvent.KEY_PRESSED, pickEsc); pickScene = null; }
         decoder.shutdownNow();
         calls.shutdownNow();
     }
+
+    // ==================== 工作区可视化光标挂接（只读纯内存会话，不动窗口层级 / 焦点） ====================
+
+    private BrowserSession existingBrowserSession() {
+        BrowserManager m = managers.get();
+        return m == null ? null : m.existingSession();   // 纯内存：绝不调会启动 Chrome 的 session()
+    }
+
+    private boolean cursorSwitchOn() {
+        BrowserManager m = managers.get();
+        return m != null && m.config().agentCursorEnabled;
+    }
+
+    void setAutoShowBrowserAction(Runnable action) { this.autoShowBrowserAction = action; }
+
+    private void runAutoShowBrowser() {
+        Runnable action = autoShowBrowserAction;
+        if (action != null) action.run();
+    }
+
+    /** 取与 point()/BrowserInput.map 同一套 ImageView 尺寸、留白与 CSS 视口宽高，算成 overlay 本地映射参数 */
+    private BrowserCursorBridge.ViewportMapping currentCursorMapping() {
+        javafx.scene.image.Image image = view.getImage();
+        double viewW = view.getBoundsInLocal().getWidth(), viewH = view.getBoundsInLocal().getHeight();
+        if (viewW <= 0) viewW = view.getFitWidth();
+        if (viewH <= 0) viewH = view.getFitHeight();
+        double originX = view.getLayoutX(), originY = view.getLayoutY();
+        if (agentCursor != null && agentCursor.view().getScene() != null
+                && view.getScene() == agentCursor.view().getScene()) {
+            javafx.geometry.Bounds inOverlay = agentCursor.view().sceneToLocal(view.localToScene(view.getBoundsInLocal()));
+            originX = inOverlay.getMinX();
+            originY = inOverlay.getMinY();
+        }
+        return BrowserCursorBridge.ViewportMapping.of(viewW, viewH, originX, originY,
+                image == null ? 0 : image.getWidth(), image == null ? 0 : image.getHeight(),
+                frameCssWidth, frameCssHeight);
+    }
+
+    void browserShownManually() { if (cursorBridge != null) cursorBridge.onManualOpen(); }
+    AgentCursorOverlay agentCursorOverlay() { return agentCursor; }
+    BrowserCursorBridge cursorBridge() { return cursorBridge; }
+    BrowserCursorBridge.ViewportMapping currentMappingForTest() { return currentCursorMapping(); }
 
     // ==================== 镜像 ====================
 
@@ -980,6 +1047,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     }
 
     private void takeover(final boolean takeOverNow) {
+        if (takeOverNow && cursorBridge != null) cursorBridge.requestTakeoverAsync("用户点击人工接管");
         calls.execute(() -> {
             try {
                 BrowserManager manager = managers.get();
