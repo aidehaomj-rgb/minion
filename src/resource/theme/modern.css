@@ -1,0 +1,850 @@
+/* Minion UI 2.0 现代科技风主题层（W1 视觉底座）。
+   仅挂载在带 .minion-workbench 且带 .ui-modern 的节点上，位置在 theme.css / workbench.css 之后。
+   classic 模式不挂 .ui-modern、不加载本文件，保持 100% 原样。
+   四阶底色（-wb-rail / -wb-canvas / -wb-reader / -wb-surface / -wb-elevated）沿用 workbench.css 各主题原值，本文件不覆盖。
+   禁用 Web 函数、CSS 动画与关键帧；字号字重只用 normal / bold。 */
+
+/* ==================== 1. 公共语义 Token（深色基准） ==================== */
+.minion-workbench.ui-modern {
+    -wb-ink: #F6F8FF;
+    -wb-secondary: #D7DFEF;
+    -wb-muted: #BAC8DE;
+    -wb-border-subtle: #455165;
+    -wb-border: #455165;
+    -wb-control-line: #93AAC8;
+    -wb-divider-weak: #455165;
+    -wb-v2-purple: #C6ADFF;
+    -wb-data: #67DFD4;
+    -wb-v2-data: #67DFD4;
+    -wb-v2-success: #79E5AB;
+    -wb-success: #79E5AB;
+    -wb-warn: #FFD080;
+    -wb-v2-amber: #FFD080;
+    -wb-danger: #FF9FAD;
+    -wb-v2-danger: #FF9FAD;
+    -wb-on-accent: #091424;
+    -wb-on-cta: #091424;
+    -wb-danger-solid: #FF9FAD;
+    -wb-on-danger-solid: #2A0A10;
+
+    -wb-mark-running: #90BDFF;
+    -wb-mark-wait: #FFB469;
+    -wb-mark-failed: #FF9FAD;
+    -wb-mark-paused: #D7DFEF;
+    -wb-mark-completed: #79E5AB;
+    -wb-mark-completed-read: #5B9F81;
+
+    -fx-font-family: "Microsoft YaHei UI", "Microsoft YaHei", SimSun, System;
+    -fx-font-size: 14px;
+    -fx-font-weight: normal;
+    -fx-focus-color: transparent;
+    -fx-faint-focus-color: transparent;
+}
+
+/* 浅色公共 Token（light / paper） */
+.minion-workbench.ui-modern.theme-light,
+.minion-workbench.ui-modern.theme-paper {
+    -wb-ink: #121B2D;
+    -wb-secondary: #303F56;
+    -wb-muted: #46566C;
+    -wb-border-subtle: #CFD6E0;
+    -wb-border: #CFD6E0;
+    -wb-control-line: #66758A;
+    -wb-divider-weak: #CFD6E0;
+    -wb-v2-purple: #5840A5;
+    -wb-data: #006668;
+    -wb-v2-data: #006668;
+    -wb-v2-success: #14643D;
+    -wb-success: #14643D;
+    -wb-warn: #794600;
+    -wb-v2-amber: #794600;
+    -wb-danger: #A62035;
+    -wb-v2-danger: #A62035;
+    -wb-on-accent: #FFFFFF;
+    -wb-on-cta: #FFFFFF;
+    -wb-danger-solid: #A62035;
+    -wb-on-danger-solid: #FFFFFF;
+
+    -wb-mark-running: #164FB8;
+    -wb-mark-wait: #994000;
+    -wb-mark-failed: #A62035;
+    -wb-mark-paused: #303F56;
+    -wb-mark-completed: #14643D;
+    -wb-mark-completed-read: #2E7D50;
+}
+
+/* ==================== 2. 八主题品牌 / 焦点色覆盖 ==================== */
+
+.minion-workbench.ui-modern.theme-obsidian {
+    -wb-accent: #90BDFF;
+    -wb-accent-strong: #90BDFF;
+    -wb-focus: #90BDFF;
+    -wb-link: #90BDFF;
+    -wb-cta: #90BDFF;
+    -wb-cta-hover: #A8CBFF;
+    -wb-v2-brand: #90BDFF;
+    -wb-v2-brand-hover: #A8CBFF;
+    -wb-on-accent: #091424;
+    -wb-on-cta: #091424;
+    -wb-mark-running: #90BDFF;
+    -wb-mark-wait: #FFB469;
+    -wb-mark-failed: #FF9FAD;
+    -wb-mark-paused: #D7DFEF;
+    -wb-mark-completed: #79E5AB;
+    -wb-mark-completed-read: #5B9F81;
+}
+
+.minion-workbench.ui-modern.theme-graphite {
+    -wb-accent: #A6C8FF;
+    -wb-accent-strong: #A6C8FF;
+    -wb-focus: #A6C8FF;
+    -wb-link: #A6C8FF;
+    -wb-cta: #A6C8FF;
+    -wb-cta-hover: #BDD6FF;
+    -wb-v2-brand: #A6C8FF;
+    -wb-v2-brand-hover: #BDD6FF;
+    -wb-on-accent: #091424;
+    -wb-on-cta: #091424;
+    -wb-mark-running: #90BDFF;
+    -wb-mark-wait: #FFB469;
+    -wb-mark-failed: #FF9FAD;
+    -wb-mark-paused: #D7DFEF;
+    -wb-mark-completed: #79E5AB;
+    -wb-mark-completed-read: #5B9F81;
+}
+
+.minion-workbench.ui-modern.theme-mist {
+    -wb-accent: #A9D4FF;
+    -wb-accent-strong: #A9D4FF;
+    -wb-focus: #A9D4FF;
+    -wb-link: #A9D4FF;
+    -wb-cta: #A9D4FF;
+    -wb-cta-hover: #C0DFFF;
+    -wb-v2-brand: #A9D4FF;
+    -wb-v2-brand-hover: #C0DFFF;
+    -wb-on-accent: #091424;
+    -wb-on-cta: #091424;
+    -wb-mark-running: #90BDFF;
+    -wb-mark-wait: #FFB469;
+    -wb-mark-failed: #FF9FAD;
+    -wb-mark-paused: #D7DFEF;
+    -wb-mark-completed: #79E5AB;
+    -wb-mark-completed-read: #5B9F81;
+}
+
+.minion-workbench.ui-modern.theme-aurora {
+    -wb-accent: #67DFD4;
+    -wb-accent-strong: #67DFD4;
+    -wb-focus: #67DFD4;
+    -wb-link: #67DFD4;
+    -wb-cta: #67DFD4;
+    -wb-cta-hover: #85E6DD;
+    -wb-v2-brand: #67DFD4;
+    -wb-v2-brand-hover: #85E6DD;
+    -wb-on-accent: #091424;
+    -wb-on-cta: #091424;
+    -wb-mark-running: #90BDFF;
+    -wb-mark-wait: #FFB469;
+    -wb-mark-failed: #FF9FAD;
+    -wb-mark-paused: #D7DFEF;
+    -wb-mark-completed: #79E5AB;
+    -wb-mark-completed-read: #5B9F81;
+}
+
+.minion-workbench.ui-modern.theme-twilight {
+    -wb-accent: #C6ADFF;
+    -wb-accent-strong: #C6ADFF;
+    -wb-focus: #C6ADFF;
+    -wb-link: #C6ADFF;
+    -wb-cta: #C6ADFF;
+    -wb-cta-hover: #D3BFFF;
+    -wb-v2-brand: #C6ADFF;
+    -wb-v2-brand-hover: #D3BFFF;
+    -wb-on-accent: #091424;
+    -wb-on-cta: #091424;
+    -wb-mark-running: #90BDFF;
+    -wb-mark-wait: #FFB469;
+    -wb-mark-failed: #FF9FAD;
+    -wb-mark-paused: #D7DFEF;
+    -wb-mark-completed: #79E5AB;
+    -wb-mark-completed-read: #5B9F81;
+}
+
+.minion-workbench.ui-modern.theme-light {
+    -wb-accent: #164FB8;
+    -wb-accent-strong: #164FB8;
+    -wb-focus: #164FB8;
+    -wb-link: #164FB8;
+    -wb-cta: #164FB8;
+    -wb-cta-hover: #2A62CC;
+    -wb-v2-brand: #164FB8;
+    -wb-v2-brand-hover: #2A62CC;
+    -wb-on-accent: #FFFFFF;
+    -wb-on-cta: #FFFFFF;
+    -wb-mark-running: #164FB8;
+    -wb-mark-wait: #994000;
+    -wb-mark-failed: #A62035;
+    -wb-mark-paused: #303F56;
+    -wb-mark-completed: #14643D;
+    -wb-mark-completed-read: #2E7D50;
+}
+
+.minion-workbench.ui-modern.theme-paper {
+    -wb-accent: #5840A5;
+    -wb-accent-strong: #5840A5;
+    -wb-focus: #5840A5;
+    -wb-link: #5840A5;
+    -wb-cta: #5840A5;
+    -wb-cta-hover: #6C54B8;
+    -wb-v2-brand: #5840A5;
+    -wb-v2-brand-hover: #6C54B8;
+    -wb-on-accent: #FFFFFF;
+    -wb-on-cta: #FFFFFF;
+    -wb-mark-running: #164FB8;
+    -wb-mark-wait: #994000;
+    -wb-mark-failed: #A62035;
+    -wb-mark-paused: #303F56;
+    -wb-mark-completed: #14643D;
+    -wb-mark-completed-read: #2E7D50;
+}
+
+.minion-workbench.ui-modern.theme-cyber {
+    -wb-accent: #55E8FF;
+    -wb-accent-strong: #55E8FF;
+    -wb-focus: #55E8FF;
+    -wb-link: #55E8FF;
+    -wb-cta: #55E8FF;
+    -wb-cta-hover: #79EEFF;
+    -wb-v2-brand: #55E8FF;
+    -wb-v2-brand-hover: #79EEFF;
+    -wb-on-accent: #091424;
+    -wb-on-cta: #091424;
+    -wb-mark-running: #90BDFF;
+    -wb-mark-wait: #FFB469;
+    -wb-mark-failed: #FF9FAD;
+    -wb-mark-paused: #D7DFEF;
+    -wb-mark-completed: #79E5AB;
+    -wb-mark-completed-read: #5B9F81;
+}
+
+/* ==================== 3. 文字层级与等宽字体 ==================== */
+.minion-workbench.ui-modern .label {
+    -fx-text-fill: -wb-ink;
+    -fx-font-weight: normal;
+}
+.minion-workbench.ui-modern .text-secondary,
+.minion-workbench.ui-modern .v2-text-secondary { -fx-text-fill: -wb-secondary; -fx-font-size: 13px; }
+.minion-workbench.ui-modern .text-muted,
+.minion-workbench.ui-modern .v2-text-muted,
+.minion-workbench.ui-modern .msg-thinking,
+.minion-workbench.ui-modern .artifact-meta { -fx-text-fill: -wb-muted; -fx-font-size: 12px; }
+.minion-workbench.ui-modern .v2-text-body { -fx-font-size: 14px; -fx-text-fill: -wb-ink; -fx-font-weight: normal; }
+.minion-workbench.ui-modern .v2-group-title,
+.minion-workbench.ui-modern .v2-text-group-title { -fx-font-size: 16px; -fx-text-fill: -wb-ink; -fx-font-weight: bold; }
+.minion-workbench.ui-modern .v2-page-title,
+.minion-workbench.ui-modern .v2-text-page-title { -fx-font-size: 18px; -fx-text-fill: -wb-ink; -fx-font-weight: bold; }
+
+.minion-workbench.ui-modern .md-code-line,
+.minion-workbench.ui-modern .md-code-block,
+.minion-workbench.ui-modern .code-area,
+.minion-workbench.ui-modern .code-preview .list-cell,
+.minion-workbench.ui-modern .log-input,
+.minion-workbench.ui-modern .diff-line,
+.minion-workbench.ui-modern .v2-code {
+    -fx-font-family: Consolas, "Courier New", Monospaced;
+    -fx-font-weight: normal;
+}
+
+/* 压过 workbench.css 末段 19px  chrome 字号，回到现代紧凑层级 */
+.minion-workbench.ui-modern .project-sidebar .sidebar-nav,
+.minion-workbench.ui-modern .project-sidebar .project-heading,
+.minion-workbench.ui-modern .project-sidebar .sidebar-count,
+.minion-workbench.ui-modern .project-sidebar .cell-time,
+.minion-workbench.ui-modern .project-sidebar .sidebar-more,
+.minion-workbench.ui-modern .project-sidebar .sidebar-empty,
+.minion-workbench.ui-modern .project-sidebar .sidebar-row-label,
+.minion-workbench.ui-modern .project-sidebar .list-cell.project-row .sidebar-row-label,
+.minion-workbench.ui-modern .project-sidebar .text-field,
+.minion-workbench.ui-modern .project-sidebar .project-hint,
+.minion-workbench.ui-modern .topbar-crumb,
+.minion-workbench.ui-modern .topbar-worktree,
+.minion-workbench.ui-modern .unified-topbar .workspace-top-action,
+.minion-workbench.ui-modern .unified-topbar .conversation-tabs .tab-label,
+.minion-workbench.ui-modern .palette-trigger-hint,
+.minion-workbench.ui-modern .palette-trigger-key {
+    -fx-font-size: 13px;
+    -fx-font-weight: normal;
+}
+.minion-workbench.ui-modern .project-sidebar .project-heading { -fx-font-weight: bold; -fx-font-size: 14px; }
+
+/* 顶栏：统一轨道底与下分隔，盖过 workbench.css 后置渐变 */
+.minion-workbench.ui-modern .topbar {
+    -fx-background-color: -wb-rail;
+    -fx-border-color: transparent transparent -wb-border-subtle transparent;
+    -fx-border-width: 0 0 1 0;
+    -fx-border-radius: 0;
+    -fx-background-radius: 0;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .topbar-title { -fx-text-fill: -wb-ink; -fx-font-size: 16px; -fx-font-weight: bold; }
+.minion-workbench.ui-modern .unified-topbar { -fx-min-height: 40px; -fx-pref-height: 40px; -fx-max-height: 40px; }
+.minion-workbench.ui-modern .workbench-welcome {
+    -fx-background-color: -wb-canvas;
+}
+.minion-workbench.ui-modern .welcome-mark {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 12;
+    -fx-background-radius: 12;
+    -fx-effect: null;
+}
+
+/* 浅色主题硬编码二次覆盖回收（workbench.css 975-993） */
+.minion-workbench.ui-modern.theme-light .log-input,
+.minion-workbench.ui-modern.theme-light .welcome-eyebrow,
+.minion-workbench.ui-modern.theme-light .transcript-hint,
+.minion-workbench.ui-modern.theme-paper .log-input,
+.minion-workbench.ui-modern.theme-paper .welcome-eyebrow,
+.minion-workbench.ui-modern.theme-paper .transcript-hint { -fx-text-fill: -wb-muted; }
+.minion-workbench.ui-modern.theme-light .log-tool,
+.minion-workbench.ui-modern.theme-paper .log-tool { -fx-text-fill: -wb-v2-purple; }
+.minion-workbench.ui-modern.theme-light .log-error,
+.minion-workbench.ui-modern.theme-paper .log-error { -fx-text-fill: -wb-danger; }
+.minion-workbench.ui-modern.theme-light .log-warn,
+.minion-workbench.ui-modern.theme-paper .log-warn { -fx-text-fill: -wb-v2-amber; }
+
+/* ==================== 4. 按钮体系（高 32、横垫 12、R8、1px 边框、常规字重） ==================== */
+.minion-workbench.ui-modern .button,
+.minion-workbench.ui-modern .toggle-button,
+.minion-workbench.ui-modern .menu-button,
+.minion-workbench.ui-modern .split-menu-button,
+.minion-workbench.ui-modern .btn-ghost,
+.minion-workbench.ui-modern .btn-primary {
+    -fx-min-height: 32px;
+    -fx-background-color: -wb-surface;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: -wb-control-line;
+    -fx-border-width: 1;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-padding: 5px 12px 5px 12px;
+    -fx-font-size: 13px;
+    -fx-font-weight: normal;
+    -fx-background-insets: 0;
+    -fx-effect: null;
+    -fx-cursor: hand;
+}
+.minion-workbench.ui-modern .button:hover,
+.minion-workbench.ui-modern .toggle-button:hover,
+.minion-workbench.ui-modern .menu-button:hover,
+.minion-workbench.ui-modern .btn-ghost:hover,
+.minion-workbench.ui-modern .btn-primary:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: -wb-control-line;
+}
+.minion-workbench.ui-modern .button:pressed,
+.minion-workbench.ui-modern .toggle-button:pressed,
+.minion-workbench.ui-modern .menu-button:pressed {
+    -fx-background-color: -wb-select;
+}
+.minion-workbench.ui-modern .button:focused,
+.minion-workbench.ui-modern .toggle-button:focused,
+.minion-workbench.ui-modern .menu-button:focused,
+.minion-workbench.ui-modern .split-menu-button:focused {
+    -fx-border-color: -wb-focus;
+    -fx-border-width: 2;
+    -fx-border-radius: 8;
+    -fx-padding: 4px 11px 4px 11px;
+}
+.minion-workbench.ui-modern .button:disabled,
+.minion-workbench.ui-modern .toggle-button:disabled,
+.minion-workbench.ui-modern .menu-button:disabled {
+    -fx-opacity: 0.55;
+    -fx-cursor: default;
+}
+
+/* 主按钮：品牌实底 */
+.minion-workbench.ui-modern .button:default,
+.minion-workbench.ui-modern .btn-primary,
+.minion-workbench.ui-modern .v2-btn-primary,
+.minion-workbench.ui-modern.settings-workbench .button:default,
+.minion-workbench.ui-modern.dialog-pane .button:default {
+    -fx-background-color: -wb-accent;
+    -fx-text-fill: -wb-on-accent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+}
+.minion-workbench.ui-modern .button:default:hover,
+.minion-workbench.ui-modern .btn-primary:hover,
+.minion-workbench.ui-modern .v2-btn-primary:hover,
+.minion-workbench.ui-modern.dialog-pane .button:default:hover {
+    -fx-background-color: -wb-v2-brand-hover;
+    -fx-text-fill: -wb-on-accent;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .v2-btn-primary:focused {
+    -fx-border-color: -wb-focus;
+    -fx-border-width: 2;
+    -fx-padding: 4px 11px 4px 11px;
+}
+
+/* 次按钮与幽灵按钮 */
+.minion-workbench.ui-modern .v2-btn-secondary {
+    -fx-background-color: -wb-surface;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: -wb-control-line;
+}
+.minion-workbench.ui-modern .btn-ghost,
+.minion-workbench.ui-modern .v2-btn-ghost {
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-secondary;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .btn-ghost:hover,
+.minion-workbench.ui-modern .v2-btn-ghost:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: transparent;
+}
+
+/* 危险按钮：普通红字，最终确认 .v2-btn-danger-confirm 红底 */
+.minion-workbench.ui-modern .v2-btn-danger {
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-danger;
+    -fx-border-color: -wb-danger-border;
+}
+.minion-workbench.ui-modern .v2-btn-danger:hover {
+    -fx-background-color: -wb-danger-bg;
+    -fx-text-fill: -wb-danger;
+    -fx-border-color: -wb-danger;
+}
+.minion-workbench.ui-modern .v2-btn-danger-confirm {
+    -fx-background-color: -wb-danger-solid;
+    -fx-text-fill: -wb-on-danger-solid;
+    -fx-border-color: transparent;
+}
+
+/* 图标按钮 32×32 */
+.minion-workbench.ui-modern .icon-button,
+.minion-workbench.ui-modern .v2-icon-button,
+.minion-workbench.ui-modern .window-action,
+.minion-workbench.ui-modern .sidebar-icon-button {
+    -fx-min-width: 32px;
+    -fx-min-height: 32px;
+    -fx-pref-width: 32px;
+    -fx-pref-height: 32px;
+    -fx-max-height: 32px;
+    -fx-padding: 6px 6px 6px 6px;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .window-action:hover,
+.minion-workbench.ui-modern .icon-button:hover,
+.minion-workbench.ui-modern .v2-icon-button:hover { -fx-background-color: -wb-hover; }
+
+/* 发送按钮去渐变与光晕 */
+.minion-workbench.ui-modern .btn-send-full,
+.minion-workbench.ui-modern .welcome-start,
+.minion-workbench.ui-modern .btn-guide-now {
+    -fx-background-color: -wb-accent;
+    -fx-text-fill: -wb-on-accent;
+    -fx-border-radius: 8;
+    -fx-background-radius: 8;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .btn-send-full:hover { -fx-background-color: -wb-v2-brand-hover; }
+
+/* ==================== 5. 输入 / 选择控件（高 ≥32、R8、强线、焦点边框零位移） ==================== */
+.minion-workbench.ui-modern .text-field,
+.minion-workbench.ui-modern .password-field,
+.minion-workbench.ui-modern .text-area,
+.minion-workbench.ui-modern .combo-box-base,
+.minion-workbench.ui-modern .spinner,
+.minion-workbench.ui-modern .v2-field,
+.minion-workbench.ui-modern.dialog-pane .text-field,
+.minion-workbench.ui-modern.dialog-pane .text-area,
+.minion-workbench.ui-modern.dialog-pane .combo-box-base,
+.minion-workbench.ui-modern.settings-workbench .text-field,
+.minion-workbench.ui-modern.settings-workbench .text-area,
+.minion-workbench.ui-modern.settings-workbench .combo-box-base {
+    -fx-min-height: 32px;
+    -fx-background-color: -wb-surface;
+    -fx-control-inner-background: -wb-surface;
+    -fx-text-fill: -wb-ink;
+    -fx-prompt-text-fill: -wb-muted;
+    -fx-border-color: -wb-control-line;
+    -fx-border-width: 1;
+    -fx-border-radius: 8;
+    -fx-background-radius: 8;
+    -fx-border-insets: 0;
+    -fx-background-insets: 0;
+    -fx-padding: 4px 8px 4px 8px;
+    -fx-font-size: 14px;
+    -fx-font-weight: normal;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .text-area {
+    -fx-min-height: 64px;
+}
+.minion-workbench.ui-modern .text-area .content,
+.minion-workbench.ui-modern.dialog-pane .text-area .content,
+.minion-workbench.ui-modern.settings-workbench .text-area .content {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: transparent;
+    -fx-background-radius: 8;
+    -fx-background-insets: 0;
+}
+.minion-workbench.ui-modern .text-field:focused,
+.minion-workbench.ui-modern .password-field:focused,
+.minion-workbench.ui-modern .text-area:focused,
+.minion-workbench.ui-modern .combo-box-base:focused,
+.minion-workbench.ui-modern .spinner:focused,
+.minion-workbench.ui-modern .v2-field:focused,
+.minion-workbench.ui-modern.dialog-pane .text-field:focused,
+.minion-workbench.ui-modern.dialog-pane .text-area:focused,
+.minion-workbench.ui-modern.dialog-pane .combo-box-base:focused,
+.minion-workbench.ui-modern.settings-workbench .text-field:focused,
+.minion-workbench.ui-modern.settings-workbench .text-area:focused,
+.minion-workbench.ui-modern.settings-workbench .combo-box-base:focused,
+.minion-workbench.ui-modern .project-sidebar .text-field:focused {
+    -fx-border-color: -wb-focus;
+    -fx-border-width: 1;
+    -fx-border-radius: 8;
+    -fx-background-radius: 8;
+}
+.minion-workbench.ui-modern .text-field:disabled,
+.minion-workbench.ui-modern .combo-box-base:disabled {
+    -fx-opacity: 0.55;
+}
+.minion-workbench.ui-modern .combo-box > .list-cell {
+    -fx-min-height: 32px;
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .combo-box-popup .list-view .list-cell {
+    -fx-min-height: 32px;
+    -fx-font-size: 13px;
+}
+.minion-workbench.ui-modern .check-box .box,
+.minion-workbench.ui-modern .radio-button .radio {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-control-line;
+}
+.minion-workbench.ui-modern .check-box:selected .mark,
+.minion-workbench.ui-modern .radio-button:selected .radio .dot {
+    -fx-background-color: -wb-accent;
+}
+
+/* 输入舱 R12、内垫 12 */
+.minion-workbench.ui-modern .input-frame,
+.minion-workbench.ui-modern .v2-input-capsule {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-control-line;
+    -fx-border-width: 1;
+    -fx-border-radius: 12;
+    -fx-background-radius: 12;
+    -fx-padding: 12px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .input-frame-focused {
+    -fx-border-color: -wb-focus;
+}
+
+/* 分隔弱线 */
+.minion-workbench.ui-modern .separator .line {
+    -fx-border-color: -wb-border-subtle;
+    -fx-background-color: -wb-border-subtle;
+}
+.minion-workbench.ui-modern .split-pane > .split-pane-divider {
+    -fx-background-color: -wb-border-subtle;
+}
+
+/* ==================== 6. 页签（高 32、行 36、当前 2px 底线） ==================== */
+.minion-workbench.ui-modern .tab-pane > .tab-header-area {
+    -fx-min-height: 36px;
+    -fx-pref-height: 36px;
+}
+.minion-workbench.ui-modern .tab-pane > .tab-header-area > .tab-header-background {
+    -fx-background-color: -wb-rail;
+}
+.minion-workbench.ui-modern .tab-pane .tab,
+.minion-workbench.ui-modern .tabs-bar .conversation-tabs .tab,
+.minion-workbench.ui-modern.runtime-workbench .tab-pane .tab {
+    -fx-min-height: 32px;
+    -fx-pref-height: 32px;
+    -fx-max-height: 32px;
+    -fx-min-width: 112px;
+    -fx-background-color: transparent;
+    -fx-background-radius: 8 8 0 0;
+    -fx-background-insets: 0;
+    -fx-border-color: transparent;
+    -fx-border-width: 0 0 2px 0;
+    -fx-border-insets: 0;
+    -fx-padding: 5px 12px 5px 12px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .tab-pane .tab:hover {
+    -fx-background-color: -wb-hover;
+}
+.minion-workbench.ui-modern .tab-pane .tab:selected,
+.minion-workbench.ui-modern .tabs-bar .conversation-tabs .tab:selected,
+.minion-workbench.ui-modern.runtime-workbench .tab-pane .tab:selected {
+    -fx-background-color: -wb-canvas;
+    -fx-border-color: transparent transparent -wb-accent transparent;
+    -fx-border-width: 0 0 2px 0;
+}
+.minion-workbench.ui-modern .tab-pane .tab-label,
+.minion-workbench.ui-modern .tabs-bar .conversation-tabs .tab-label {
+    -fx-font-size: 13px;
+    -fx-font-weight: normal;
+    -fx-text-fill: -wb-secondary;
+}
+.minion-workbench.ui-modern .tab-pane .tab:selected .tab-label,
+.minion-workbench.ui-modern .tabs-bar .conversation-tabs .tab:selected .tab-label,
+.minion-workbench.ui-modern .conversation-tabs .tab:selected .tab-label {
+    -fx-text-fill: -wb-ink;
+    -fx-font-weight: normal;
+}
+.minion-workbench.ui-modern .unified-topbar .conversation-tabs {
+    -fx-tab-min-height: 32px;
+    -fx-tab-max-height: 32px;
+}
+.minion-workbench.ui-modern .unified-topbar .conversation-tabs > .tab-header-area {
+    -fx-pref-height: 36px;
+    -fx-min-height: 36px;
+}
+.minion-workbench.ui-modern .palette-trigger {
+    -fx-min-height: 32px;
+    -fx-pref-height: 32px;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+}
+
+/* ==================== 7. 卡片与胶囊 ==================== */
+.minion-workbench.ui-modern .card,
+.minion-workbench.ui-modern .v2-card,
+.minion-workbench.ui-modern .artifact-card,
+.minion-workbench.ui-modern .pptx-slide-card {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 12px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .card-title,
+.minion-workbench.ui-modern .v2-card-title {
+    -fx-min-height: 36px;
+    -fx-pref-height: 36px;
+    -fx-font-size: 16px;
+    -fx-font-weight: bold;
+    -fx-text-fill: -wb-ink;
+}
+
+.minion-workbench.ui-modern .v2-capsule,
+.minion-workbench.ui-modern .v2-task-capsule {
+    -fx-min-height: 24px;
+    -fx-pref-height: 24px;
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 1px 8px 1px 8px;
+    -fx-spacing: 4px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .v2-task-capsule .label {
+    -fx-font-size: 12px;
+    -fx-text-fill: -wb-secondary;
+    -fx-font-weight: normal;
+}
+.minion-workbench.ui-modern .v2-task-capsule.v2-capsule-expanded {
+    -fx-min-height: 32px;
+    -fx-background-color: -wb-elevated;
+    -fx-border-color: -wb-accent;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 4px 12px 4px 12px;
+}
+
+/* ==================== 8. 弹窗（R16、内垫 20、底栏 52） ==================== */
+.minion-workbench.ui-modern.dialog-pane {
+    -fx-background-color: -wb-canvas;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 16;
+    -fx-border-radius: 16;
+    -fx-padding: 20px;
+    -fx-font-size: 14px;
+}
+.minion-workbench.ui-modern.dialog-pane .header-panel {
+    -fx-background-color: -wb-rail;
+    -fx-background-radius: 16 16 0 0;
+    -fx-border-color: transparent transparent -wb-border-subtle transparent;
+    -fx-padding: 12px 20px 12px 20px;
+}
+.minion-workbench.ui-modern.dialog-pane .header-panel .label,
+.minion-workbench.ui-modern.dialog-pane .content.label,
+.minion-workbench.ui-modern.dialog-pane .label {
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern.dialog-pane .button-bar,
+.minion-workbench.ui-modern.dialog-pane > .button-bar {
+    -fx-min-height: 52px;
+    -fx-pref-height: 52px;
+    -fx-padding: 10px 20px 10px 20px;
+}
+.minion-workbench.ui-modern.dialog-pane .button {
+    -fx-min-height: 32px;
+    -fx-padding: 5px 12px 5px 12px;
+    -fx-border-radius: 8;
+    -fx-background-radius: 8;
+}
+
+/* ==================== 9. 设置页分组与设置行 ==================== */
+.minion-workbench.ui-modern.settings-workbench {
+    -fx-background-color: -wb-canvas;
+}
+.minion-workbench.ui-modern.settings-workbench #settings-nav {
+    -fx-min-width: 152px;
+    -fx-pref-width: 152px;
+    -fx-max-width: 152px;
+    -fx-background-color: -wb-rail;
+}
+.minion-workbench.ui-modern.settings-workbench #settings-nav .list-cell {
+    -fx-min-height: 36px;
+    -fx-font-size: 13px;
+    -fx-padding: 6px 12px 6px 12px;
+}
+.minion-workbench.ui-modern .settings-card,
+.minion-workbench.ui-modern .v2-settings-card,
+.minion-workbench.ui-modern .settings-group,
+.minion-workbench.ui-modern .v2-settings-group {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 12px;
+    -fx-spacing: 16px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .settings-row,
+.minion-workbench.ui-modern .v2-settings-row {
+    -fx-min-height: 44px;
+    -fx-pref-height: 44px;
+    -fx-spacing: 8px;
+    -fx-alignment: center-left;
+}
+.minion-workbench.ui-modern .settings-label,
+.minion-workbench.ui-modern .v2-settings-label {
+    -fx-min-width: 128px;
+    -fx-pref-width: 128px;
+    -fx-max-width: 128px;
+    -fx-font-size: 14px;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern.settings-workbench .settings-field-hint {
+    -fx-text-fill: -wb-muted;
+    -fx-font-size: 12px;
+}
+
+/* 表格与列表 */
+.minion-workbench.ui-modern .table-view .table-cell { -fx-font-size: 13px; }
+.minion-workbench.ui-modern .table-view .column-header { -fx-font-weight: bold; -fx-min-height: 36px; }
+.minion-workbench.ui-modern .list-view .list-cell { -fx-font-size: 13px; }
+
+/* ==================== 10. 状态标记、图标与 Wave 2 预留组件 ==================== */
+/* 会话状态标记：固定 12×12 槽、无光晕、无动画 */
+.minion-workbench.ui-modern .v2-status-mark {
+    -fx-min-width: 12px;
+    -fx-pref-width: 12px;
+    -fx-max-width: 12px;
+    -fx-min-height: 12px;
+    -fx-pref-height: 12px;
+    -fx-max-height: 12px;
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
+    -fx-padding: 0;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .v2-status-mark.v2-mark-wait .v2-mark-shape {
+    -fx-fill: transparent;
+    -fx-stroke: -wb-mark-wait;
+    -fx-stroke-width: 2;
+}
+.minion-workbench.ui-modern .v2-status-mark.v2-mark-running .v2-mark-shape {
+    -fx-fill: -wb-mark-running;
+    -fx-stroke: transparent;
+    -fx-stroke-width: 0;
+}
+.minion-workbench.ui-modern .v2-status-mark.v2-mark-failed .v2-mark-shape {
+    -fx-fill: transparent;
+    -fx-stroke: -wb-mark-failed;
+    -fx-stroke-width: 2;
+}
+.minion-workbench.ui-modern .v2-status-mark.v2-mark-paused .v2-mark-shape {
+    -fx-fill: -wb-mark-paused;
+    -fx-stroke: transparent;
+    -fx-stroke-width: 0;
+}
+.minion-workbench.ui-modern .v2-status-mark.v2-mark-completed-unread .v2-mark-shape {
+    -fx-fill: transparent;
+    -fx-stroke: -wb-mark-completed;
+    -fx-stroke-width: 2;
+}
+.minion-workbench.ui-modern .v2-status-mark.v2-mark-completed-read .v2-mark-shape {
+    -fx-fill: transparent;
+    -fx-stroke: -wb-mark-completed-read;
+    -fx-stroke-width: 1.8;
+}
+
+/* IconFactory 新增标记图标 */
+.minion-workbench.ui-modern .icon-check-mark,
+.minion-workbench.ui-modern .v2-tool-done-mark {
+    -fx-fill: transparent;
+    -fx-stroke: -wb-mark-completed;
+}
+.minion-workbench.ui-modern .icon-cross-mark {
+    -fx-fill: transparent;
+    -fx-stroke: -wb-mark-failed;
+}
+.minion-workbench.ui-modern .icon-ring-mark {
+    -fx-fill: transparent;
+    -fx-stroke: -wb-mark-wait;
+}
+.minion-workbench.ui-modern .icon-pause-bars {
+    -fx-fill: -wb-mark-paused;
+    -fx-stroke: transparent;
+    -fx-stroke-width: 0;
+}
+
+/* 当前工作空间：中性描边小标签「当前」 */
+.minion-workbench.ui-modern .v2-workspace-current-tag {
+    -fx-text-fill: -wb-secondary;
+    -fx-font-size: 12px;
+    -fx-font-weight: normal;
+    -fx-background-color: transparent;
+    -fx-border-color: -wb-border;
+    -fx-border-width: 1;
+    -fx-background-radius: 4;
+    -fx-border-radius: 4;
+    -fx-padding: 0px 4px 0px 4px;
+    -fx-min-height: 18px;
+    -fx-effect: null;
+}
+
+/* Wave 2 预留：05 流光宿主（光束本体由 Java 绘制，本类只给承载基底，不动画） */
+.minion-workbench.ui-modern .v2-beam-host {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-insets: 0;
+    -fx-border-insets: 0;
+    -fx-effect: null;
+}
