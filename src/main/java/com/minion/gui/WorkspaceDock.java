@@ -47,6 +47,7 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
             Consumer<String> sink = browserQuoteSink;
             if (sink != null) sink.accept(reference);
         });
+        browser.setAutoShowBrowserAction(() -> showBrowser(false));
         runtime.setOpenBrowser(this::showBrowser);
         try{files=new WorkspaceFileTreePane(path->{showPreview();preview.open(path.toString());});}
         catch(java.io.IOException failed){throw new IllegalStateException("无法监听项目文件: "+failed.getMessage(),failed);}
@@ -100,7 +101,9 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
     /** W18：切到「诊断」页看当前会话任务时间轴的只读回放 */
     void showTrace(){if(fullDock){tabs.getSelectionModel().select(4);trace.setSession(owner);}}
     /** 内网浏览器方案 BR13：切到「浏览器」页看当前会话绑定的页签的实时画面（选中页签那一下监听器会让它开始镜像） */
-    void showBrowser(){if(fullDock){browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);}}
+    void showBrowser(){showBrowser(true);}
+    private void showBrowser(boolean manual){if(fullDock){browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);if(manual)browser.browserShownManually();}}
+    BrowserDockPane browserPane(){return browser;}
     ArtifactPreviewPane preview(){return preview;}
     void openPreview(String path){showPreview();preview.open(path);}
     // owner 必须一起清掉：setSession 以 owner==handle 短路，A → B → A 切回来后变更页会一直停在“无活动会话”

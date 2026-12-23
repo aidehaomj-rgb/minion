@@ -71,6 +71,12 @@ public class BrowserConfig {
     public boolean postActionReadback = true;
     /** 浏览器闭环诊断、跨页签绑定保护与 ActionEvent 事件（默认开）：false 关闭新诊断与重观察，审批与接管门禁照常生效 */
     public boolean closedLoopDiagnostics = true;
+    /**
+     * 工作区可视化指针（纯显示开关，2026-12-23）：右侧「浏览器」面板上把模型正在做的动作（移动、按下、松开、滚动）
+     * 画成一个指针。默认 true。只管面板上画不画——不动真实鼠标、不改动作本身；关掉之后事件发射器和订阅都不启动。
+     * volatile：动作线程上的 hub 每次订阅 / 发射都现看这个值，界面线程也直接读，不走锁。
+     */
+    public volatile boolean agentCursorEnabled = true;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
@@ -96,6 +102,7 @@ public class BrowserConfig {
         c.batchRetries = batchRetries;
         c.postActionReadback = postActionReadback;
         c.closedLoopDiagnostics = closedLoopDiagnostics;
+        c.agentCursorEnabled = agentCursorEnabled;
         return c;
     }
 
@@ -123,5 +130,6 @@ public class BrowserConfig {
         this.batchRetries = other.batchRetries;
         this.postActionReadback = other.postActionReadback;
         this.closedLoopDiagnostics = other.closedLoopDiagnostics;
+        this.agentCursorEnabled = other.agentCursorEnabled;
     }
 }

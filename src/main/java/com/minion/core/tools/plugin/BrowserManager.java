@@ -41,6 +41,7 @@ public class BrowserManager {
         this.config = new BrowserConfig();
         this.session = fixedSession;
         this.fixed = true;
+        wireAgentCursor(fixedSession);   // 工作区可视化指针的开关：hub 每次订阅 / 发射都现看配置（固定注入的会话按默认开）
     }
 
     /** 固定 session 注入（测试用）：session() 恒返回它 */
@@ -303,8 +304,15 @@ public class BrowserManager {
             session.setSiteLock(SiteLockManager.shared(), config.siteLockTimeoutMs);
             // 下载动作不带 path 时的目录（内网浏览器方案 BR11）：tools.json 的 browser.downloadDir，空 = 工作区下的 browser-downloads
             session.setDefaultDownloadDir(config.downloadDir);
+            wireAgentCursor(session);
         }
         return session;
+    }
+
+    /** 工作区可视化指针（tools.json 的 browser.agentCursorEnabled）：给会话一个现读的开关来源，和 auditEnabled 一样改了配置不用重建工具 */
+    private void wireAgentCursor(BrowserSession session) {
+        if (session == null) return;   // ofSession(null) 是既有测试在用的写法
+        session.setAgentCursorEnabledBy(() -> config.agentCursorEnabled);
     }
 
     /**

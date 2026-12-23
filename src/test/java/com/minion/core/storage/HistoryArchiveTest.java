@@ -42,7 +42,7 @@ public class HistoryArchiveTest {
         SessionStore store=new SessionStore(dir);Session s=Session.create(temp.getRoot().getPath(),"test");
         s.taskState.id="task-new";
         Message old=Message.user("旧任务私人预算结论");old.taskId="task-old";
-        Message current=Message.user("新任务项目资料结论");current.taskId="task-new";
+        Message current=Message.user("本期采购明细已核对");current.taskId="task-new";
         store.archiveCompacted(s,Arrays.asList(old,current),Collections.singletonList(current));
         assertTrue(store.searchHistory(s.id,"旧任务私人预算",5,"task-new").isEmpty());
         assertEquals("task-old",store.searchHistory(s.id,"旧任务私人预算",5,"task-old").get(0).taskId);
