@@ -133,6 +133,8 @@ public final class HeadlessRunner {
 
         // 会话：新会话立即落盘；续跑保留原 ID、消息、任务状态和原 cwd。
         Session session = restored == null ? Session.create(workDir.toString(), model) : restored;
+        // 活跃会话锁：清理方按它判断有没有别的进程正在用这个会话；和 llm 一起在各出口的关闭处释放
+        final com.minion.core.storage.SessionLock sessionLock = sessionStore.acquireSessionLock(session.id);
         session.modelName = modelConfig.modelName;
         session.modelDisplayName = modelConfig.displayName;
         session.runtimeModelConfig = modelConfig.copy();
@@ -171,6 +173,7 @@ public final class HeadlessRunner {
         catch (java.io.IOException persistenceFailure) {
             System.err.println("[minion] headless 会话初始落盘失败，未发起模型请求: " + persistenceFailure.getMessage());
             try { llm.close(); } catch (Exception ignored) { }
+            sessionLock.close();
             return 1;
         }
         // 与界面同一个来源（工作区 .minion/model-capabilities，按模型配置指纹归档）：做过“模型自检”且档案仍有效时，
@@ -226,6 +229,7 @@ public final class HeadlessRunner {
             for (String reason : pluginConfigMissing)
                 System.err.println("[minion] 已启用的插件没有装载，本次运行没有发起模型请求: " + reason);
             try { llm.close(); } catch (Exception ignored) { }
+            sessionLock.close();
             return 1;
         }
         // init 里带上实际装到这个会话上的上下文策略（能力补齐 WP7）：报的是 applyContext / apply 用过的那一份设置，
@@ -361,6 +365,7 @@ public final class HeadlessRunner {
             } finally {
                 loop.persistSession();
                 try { if (loop.llmClient() != null) loop.llmClient().close(); } catch (Exception ignored) { }
+                sessionLock.close();
                 // 退出时关停 MCP（2026-12-09 审计 P1 #17）：以前漏了这一步，连着的 stdio 子进程、事件流、
                 // 心跳线程在这次运行返回之后都没人收（界面退出时是关的，这里与它对齐）
                 try { if (sdkMcp != null) sdkMcp.shutdown(); } catch (RuntimeException ignored) { }
@@ -404,6 +409,7 @@ public final class HeadlessRunner {
         } finally {
             loop.persistSession();
             try { llm.close(); } catch (Exception ignored) { }
+            sessionLock.close();
         }
     }
 

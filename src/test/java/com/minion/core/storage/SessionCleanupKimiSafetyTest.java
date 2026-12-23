@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 
-/** SessionCleanup 独立安全测试：锁文件、近期写入宽限、动态保护集、junction 不穿透与其它目录不动。 */
+/** SessionCleanup 独立安全测试：遗留锁文件不算在用、近期写入宽限、动态保护集、junction 不穿透与其它目录不动。 */
 public class SessionCleanupKimiSafetyTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
 
@@ -52,11 +52,10 @@ public class SessionCleanupKimiSafetyTest {
         writeAt(sdir.resolve("recent003.queue.json"), "{}", recent);
 
         writeAt(sdir.resolve("locked004.json"), "{}", old);
-        writeAt(sdir.resolve("locked004.lock"), "lock", old); // 锁文件本身也很旧：存在即保护
+        writeAt(sdir.resolve("locked004.lock"), "lock", old); // 只有锁文件、没人持有：不算在用，照样清理
 
-        writeAt(sdir.resolve(".locks/locked004b.lock"), "lock", old); // 目录型锁路径下面配合独立会话验证
         writeAt(sdir.resolve("locked004c.json"), "{}", old);
-        writeAt(sdir.resolve(".locks/locked004c.lock"), "lock", old);
+        writeAt(sdir.resolve(".locks/locked004c.lock"), "lock", old); // 真实活跃锁下的遗留文件：没人持有过锁，不算在用
 
         writeAt(sdir.resolve("keep005.json"), "{}", old);
         writeAt(sdir.resolve(".session-index"), "keep-index", old);
@@ -71,13 +70,13 @@ public class SessionCleanupKimiSafetyTest {
         assertTrue(Files.exists(sdir.resolve("old001.json")));
 
         int cleaned = SessionCleanup.cleanup(sdir, 7, keep, now);
-        assertEquals(1, cleaned);
+        assertEquals("old001 与两个只有遗留锁文件的会话一起清掉", 3, cleaned);
         assertFalse(Files.exists(sdir.resolve("old001.json")));
         assertFalse(Files.exists(sdir.resolve("old001.queue.json")));
         assertTrue(Files.exists(sdir.resolve("recent002.json")));
         assertTrue(Files.exists(sdir.resolve("recent003.json")));
-        assertTrue(Files.exists(sdir.resolve("locked004.json")));
-        assertTrue(Files.exists(sdir.resolve("locked004c.json")));
+        assertFalse("遗留的平铺锁文件不保护会话", Files.exists(sdir.resolve("locked004.json")));
+        assertFalse("遗留的 .locks/<id>.lock 不保护会话", Files.exists(sdir.resolve("locked004c.json")));
         assertTrue(Files.exists(sdir.resolve("keep005.json")));
         assertTrue(Files.exists(sdir.resolve(".session-index")));
         assertTrue(Files.exists(sdir.resolve("notes.txt")));

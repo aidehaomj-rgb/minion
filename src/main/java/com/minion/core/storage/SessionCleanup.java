@@ -14,7 +14,8 @@ import java.util.function.Supplier;
 /**
  * session.cleanupPeriodDays 会话过期清理（P1-D）：
  * 0=关闭；days>0 时只清理「最后活动时间（快照 mtime 与 .events/&lt;id&gt;/*.json 最大 mtime 的较大者）早于 cutoff、
- * 且 id 不在 protectedIds 中、无会话锁文件、近期 ACTIVE_WRITE_GRACE_MS 内无写入」的 SessionStore 已知落盘文件，并同步 .session-index。
+ * 且 id 不在 protectedIds 中、没有别的窗口 / 进程正持有它的活跃锁（{@link SessionLock}，按 tryLock 探测，遗留的锁文件不算）、
+ * 近期 ACTIVE_WRITE_GRACE_MS 内无写入」的 SessionStore 已知落盘文件，并同步 .session-index。
  * 永不跟随符号链接 / junction（重解析点只删链接本身，绝不递归目标），不碰 .session-index、未知文件与未过期会话。
  */
 public final class SessionCleanup {
@@ -82,10 +83,9 @@ public final class SessionCleanup {
         } catch (RuntimeException e) { return Collections.singleton(""); }
     }
 
+    /** 有人正持有这个会话的活跃锁（{@link SessionLock}，.locks/<id>.lock 上的排他文件锁）才算数；遗留的锁文件不算。 */
     private static boolean hasSessionLock(Path sessionDir, String id) {
-        return Files.exists(sessionDir.resolve(id + ".lock"), LinkOption.NOFOLLOW_LINKS)
-                || Files.exists(sessionDir.resolve("." + id + ".lock"), LinkOption.NOFOLLOW_LINKS)
-                || Files.exists(sessionDir.resolve(".locks").resolve(id + ".lock"), LinkOption.NOFOLLOW_LINKS);
+        return SessionLock.isHeld(sessionDir, id);
     }
 
     public static void cleanupAsync(final Path sessionDir, final int days, final Set<String> protectedIds) {
@@ -105,7 +105,7 @@ public final class SessionCleanup {
         t.start();
     }
 
-    private static boolean isLinkOrReparse(Path p) {
+    static boolean isLinkOrReparse(Path p) {
         try {
             if (Files.isSymbolicLink(p)) return true;
             return isReparsePoint(p);

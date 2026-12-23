@@ -45,11 +45,29 @@ public class SessionHandle {
         if (old != null && old != llm) retiredLlms.add(old);
     }
 
-    /** 关闭全部客户端（当前 + 待回收）：会话删除/工作空间删除/应用退出时调用 */
+    /** 关闭全部客户端（当前 + 待回收）并释放会话活跃锁：会话删除/工作空间删除/应用退出时调用 */
     public synchronized void closeAll() {
         if (llm != null) llm.close();
         for (LlmClient c : retiredLlms) c.close();
         retiredLlms.clear();
+        releaseSessionLock();
+    }
+
+    /** 跨进程会话活跃锁（.locks/<id>.lock 上的排他文件锁）：装载 / 新建时取得，closeAll 释放。 */
+    private volatile com.minion.core.storage.SessionLock sessionLock;
+
+    /** 放开活跃锁；返回刚才是否真的持有（挪动会话目录之前要先放开：Windows 上目录里有句柄开着就挪不动）。 */
+    public synchronized boolean releaseSessionLock() {
+        com.minion.core.storage.SessionLock lock = sessionLock;
+        sessionLock = null;
+        if (lock == null) return false;
+        lock.close();
+        return true;
+    }
+
+    /** 没拿到锁时保留已有的：同一会话在本进程里再次装载，锁仍由先前那次持有，不能被占位盖掉。 */
+    public synchronized void holdSessionLock(com.minion.core.storage.SessionLock lock) {
+        if (lock != null && lock.held()) sessionLock = lock;
     }
 
     /** 会话空闲（running→false）时回收换模型遗留的旧客户端 */

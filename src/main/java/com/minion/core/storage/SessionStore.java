@@ -172,6 +172,9 @@ public class SessionStore {
         return session;
     }
 
+    /** 活跃会话锁：装载 / 新建会话后取得并随句柄关闭释放；拿不到（别的进程或本进程别的句柄正持有）返回不持有锁的占位。 */
+    public SessionLock acquireSessionLock(String id) { return SessionLock.acquire(dir, id); }
+
     /** 这个会话最近一次有新内容的时间：快照文件与事件日志里最新的那个。快照要攒够 20 次状态保存才重写一份，
      *  只看它会把刚聊了几轮的会话当成很久没动（2026-12-10 审计 P1 #31） */
     public long lastActivityMillis(String id) throws IOException {

@@ -159,6 +159,7 @@ final class SessionLoader {
         manager.runtimeConfigurer.followPluginSnapshot(() -> ctx.name, loop, pluginVersionAtStart); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         SessionHandle h = new SessionHandle(s.id, ctx.name, s, loop, controller,
                 title, title == null, llm);
+        h.holdSessionLock(ctx.store.acquireSessionLock(h.id));
         bindParentResume(h);
         controller.setExternalWaitListener(job->{h.externalJob=job;for(SessionManager.Listener listener:manager.listenersForCollaborator())listener.onExternalWaitChanged(h,job);});
         controller.setAskStateListener(new java.util.function.Consumer<String>() {
@@ -242,6 +243,7 @@ final class SessionLoader {
         SkillSet.Result sk = manager.toolAssembler.skillsOf(ctx.name);
         String mdAbs = manager.workspaceRegistry.projectMdOf(ctx.name);
         String projSkills = manager.workspaceRegistry.projectSkillsDirOf(ctx.name);
+        h.holdSessionLock(ctx.store.acquireSessionLock(h.id)); // 先拿锁再读盘：清理方探测到有人在用就不会删
         Session s = ctx.store.load(h.id);
         ModelConfig mc = manager.modelForSession(s);
         boolean missingModel = s.modelDisplayName != null && manager.modelsForCollaborator().get(s.modelDisplayName) == null;
