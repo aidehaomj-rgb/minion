@@ -183,6 +183,77 @@ public class TaskCapsuleAndRadialIntegrationTest {
         });
     }
 
+    @Test public void capsuleOwnerStopValidationAndNonRunningProjectionSafety() throws Exception {
+        SessionManager m = open();
+        SessionHandle h = m.createSession("会话A");
+        m.activateSession(h);
+        SessionHandle hB = m.createSession("会话B");
+
+        assertFalse("owner 为 null 不可停", MainWindow.isCapsuleStopTargetValid(null, h));
+        assertFalse("current 为 null 不可停", MainWindow.isCapsuleStopTargetValid(h, null));
+        assertFalse("胶囊展示 A 但当前切到 B 时绝不误停 B", MainWindow.isCapsuleStopTargetValid(h, hB));
+        h.running = false;
+        assertFalse("目标会话未在运行时不可停", MainWindow.isCapsuleStopTargetValid(h, h));
+        h.running = true;
+        assertTrue("胶囊归属与当前会话一致且运行中才允许停", MainWindow.isCapsuleStopTargetValid(h, h));
+        h.deleted = true;
+        assertFalse(MainWindow.isCapsuleStopTargetValid(h, h));
+        h.deleted = false;
+        h.running = false;
+
+        Path jar = tmp.getRoot().toPath().resolve("jar");
+        fx(() -> {
+            TaskCapsule c = new TaskCapsule();
+            c.setAnimated(false);
+            final AtomicInteger stop = new AtomicInteger();
+            c.setOnStop(stop::incrementAndGet);
+
+            // 纯已完成 board 残留行：胶囊整体隐藏、不占位、停表，停止按钮隐藏
+            commit(h, "已完成事项", "completed");
+            List<TaskBoardModel.BoardRow> doneRows = TaskBoardModel.currentSnapshot(h.session, m.backgroundRegistryOf(h.id));
+            assertFalse(doneRows.isEmpty());
+            MainWindow.applyRowsToCapsule(c, doneRows, "摘要", 99L, false);
+            assertFalse("纯已完成残留行不显示胶囊", c.isVisible());
+            assertFalse(c.isManaged());
+            assertFalse(c.isClockRunning());
+            assertFalse(c.stopButton().isVisible());
+            assertTrue(c.stopButton().isDisabled());
+
+            // 未运行但有未完成待办步骤：胶囊可显示明细，但停止按钮隐藏/禁用且回调不执行
+            commit(h, "待办事项", "pending");
+            List<TaskBoardModel.BoardRow> pendingRows = TaskBoardModel.currentSnapshot(h.session, m.backgroundRegistryOf(h.id));
+            assertTrue(MainWindow.hasUnfinishedCapsuleSteps(pendingRows));
+            MainWindow.applyRowsToCapsule(c, pendingRows, "待办摘要", 15L, false);
+            assertTrue(c.isVisible());
+            assertFalse(c.stopButton().isVisible());
+            assertTrue(c.stopButton().isDisabled());
+            assertFalse(c.isClockRunning());
+            c.stopButton().fire();
+            assertEquals(0, stop.get());
+            c.dispose();
+            return null;
+        });
+    }
+
+    @Test public void taskStripStopCanBeResumedForWindowReshow() throws Exception {
+        SessionManager m = open();
+        Path jar = tmp.getRoot().toPath().resolve("jar");
+        fx(() -> {
+            TaskStrip strip = new TaskStrip(m, Config.load(jar), () -> { });
+            assertFalse(strip.isStopped());
+            strip.stop();
+            strip.stop();
+            assertTrue(strip.isStopped());
+            strip.resume();
+            assertFalse("窗口重显 resume 后数据引擎恢复运行", strip.isStopped());
+            strip.resume(); // 幂等
+            assertFalse(strip.isStopped());
+            strip.stop();
+            assertTrue(strip.isStopped());
+            return null;
+        });
+    }
+
     @Test public void configDefaultsAndRadialDegradationAndUiStyleReload() throws Exception {
         assertTrue(UiConfig.radialThemeEnabled());
         assertTrue(UiConfig.taskCapsuleEnabled());

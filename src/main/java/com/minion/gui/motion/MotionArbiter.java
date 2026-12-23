@@ -1,7 +1,9 @@
 package com.minion.gui.motion;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -34,6 +36,9 @@ public class MotionArbiter {
     private boolean approvalBlocking;
     private boolean questionBlocking;
     private boolean browserActionActive;
+    private final Set<String> approvalOwnerKeys = new HashSet<String>();
+    private final Set<String> questionOwnerKeys = new HashSet<String>();
+    private final Set<String> browserOwnerKeys = new HashSet<String>();
     private MotionOwner winner = MotionOwner.BEAM;
     private boolean beamAllowed = true;
     private boolean capsuleDecorativeMotionAllowed = true;
@@ -58,7 +63,64 @@ public class MotionArbiter {
     }
 
     public boolean isApprovalBlocking() {
-        synchronized (lock) { return approvalBlocking || questionBlocking; }
+        synchronized (lock) {
+            return approvalBlocking || questionBlocking
+                    || !approvalOwnerKeys.isEmpty() || !questionOwnerKeys.isEmpty();
+        }
+    }
+
+    /** 按窗口/来源 key 记账的审批阻断：多窗口并存时只增减本来源贡献，不误清其他窗口的阻断。 */
+    public void setApprovalBlocking(String ownerKey, boolean active) {
+        if (ownerKey == null) { setApprovalBlocking(active); return; }
+        setOwnerBlocker(approvalOwnerKeys, ownerKey, active);
+    }
+
+    public void setQuestionBlocking(String ownerKey, boolean active) {
+        if (ownerKey == null) { setQuestionBlocking(active); return; }
+        setOwnerBlocker(questionOwnerKeys, ownerKey, active);
+    }
+
+    public void setBrowserActionActive(String ownerKey, boolean active) {
+        if (ownerKey == null) { setBrowserActionActive(active); return; }
+        setOwnerBlocker(browserOwnerKeys, ownerKey, active);
+    }
+
+    /** 注销本来源持有的全部审批/提问/浏览器阻断贡献，不影响其他 ownerKey。 */
+    public void clearBlockers(String ownerKey) {
+        if (ownerKey == null) return;
+        List<ArbiterListener> snapshot;
+        MotionOwner w;
+        boolean beam;
+        boolean capsule;
+        synchronized (lock) {
+            boolean changed = approvalOwnerKeys.remove(ownerKey)
+                    | questionOwnerKeys.remove(ownerKey)
+                    | browserOwnerKeys.remove(ownerKey);
+            if (!changed) return;
+            recomputeLocked();
+            snapshot = new ArrayList<ArbiterListener>(listeners);
+            w = winner;
+            beam = beamAllowed;
+            capsule = capsuleDecorativeMotionAllowed;
+        }
+        notifyListeners(snapshot, w, beam, capsule);
+    }
+
+    private void setOwnerBlocker(Set<String> owners, String ownerKey, boolean active) {
+        List<ArbiterListener> snapshot;
+        MotionOwner w;
+        boolean beam;
+        boolean capsule;
+        synchronized (lock) {
+            boolean changed = active ? owners.add(ownerKey) : owners.remove(ownerKey);
+            if (!changed) return;
+            recomputeLocked();
+            snapshot = new ArrayList<ArbiterListener>(listeners);
+            w = winner;
+            beam = beamAllowed;
+            capsule = capsuleDecorativeMotionAllowed;
+        }
+        notifyListeners(snapshot, w, beam, capsule);
     }
 
     /** 提问阻断与审批阻断分开记账：任一未解除都保持 APPROVAL 阻断（设计报告「动效仲裁和独立回退」第 1 条）。 */
@@ -97,7 +159,7 @@ public class MotionArbiter {
     }
 
     public boolean isBrowserActionActive() {
-        synchronized (lock) { return browserActionActive; }
+        synchronized (lock) { return browserActionActive || !browserOwnerKeys.isEmpty(); }
     }
 
     public MotionOwner currentWinner() {
@@ -133,11 +195,14 @@ public class MotionArbiter {
     }
 
     private void recomputeLocked() {
-        if (approvalBlocking || questionBlocking) {
+        boolean approvalEff = approvalBlocking || !approvalOwnerKeys.isEmpty();
+        boolean questionEff = questionBlocking || !questionOwnerKeys.isEmpty();
+        boolean browserEff = browserActionActive || !browserOwnerKeys.isEmpty();
+        if (approvalEff || questionEff) {
             winner = MotionOwner.APPROVAL;
             beamAllowed = false;
             capsuleDecorativeMotionAllowed = false;
-        } else if (browserActionActive) {
+        } else if (browserEff) {
             winner = MotionOwner.BROWSER;
             beamAllowed = false;
             capsuleDecorativeMotionAllowed = true;

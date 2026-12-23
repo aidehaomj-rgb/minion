@@ -1,5 +1,7 @@
 # minion
 
+2026-12-24 发版：**2.4.36**（在 2.4.35 基础上做整体 UI 现代科技风升级与试点：8 主题 Token、R4/8/12/16 圆角与 32px 控件、矢量图标与五色五形状态标记（已读完成勾可设 `dim`/`hide`）、05 输入舱流光、03 任务胶囊、08 径向换肤、06/04 微交互；`ui.style=classic` 或 `-Dminion.uiStyle=classic` 重启回退 classic，另有 5 个独立 UI 开关。同时继续包含 2.4.35 的 1/2/4 默认开启、3 默认关闭、智能体可视化鼠标与 `skills.shellInjection=false` 安全收紧。[更新说明](docs/V2.4.36-更新说明.md)）。
+
 2026-12-23 发版：**2.4.35**（内网从 2.4.33 原地升级，[更新说明](docs/V2.4.35-更新说明.md)一份文档看懂全部变化。相对 2.4.34 新增「智能体可视化」体验：右侧「浏览器」面板上的工作区虚拟光标、Agent 一操作浏览器就自动切到浏览器面板，`tools.json` 里 `browser` 段的 `agentCursorEnabled` 出厂 `true`，改这个文件要重启才生效；并修正 `HistoryArchiveTest`、`HookSystemTrustTest` 两处测试夹具。本次 2.4.35 起 `context.layeredCompaction.enabled`（分层压缩）、`context.toolBudget.enabled`（工具预算与外置）、`tools.batch.extendedSchema.enabled`（批次扩展）三项默认开启（true），老配置缺键也按 Java 默认 true 开启，设 `false` 并重启可回退旧路径；只读并发按序 `tools.orderedConcurrency.enabled` 仍默认关闭（false）；安全收紧 `skills.shellInjection=false` 同 2.4.34，详见[更新说明](docs/V2.4.35-更新说明.md)）。
 
 2026-12-23 发版：**2.4.34**（相对 2.4.33：P1/P2 的后台持久会话、分层压缩与外置读回、按序并发、双域来源记忆、数据核验纳入完成证据、MCP 只读信任目录、声明式批次扩展，新功能开关出厂默认关闭；安全收紧 `skills.shellInjection=false`；[更新说明](docs/V2.4.34-更新说明.md)）。

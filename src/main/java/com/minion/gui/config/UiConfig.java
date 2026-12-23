@@ -7,7 +7,7 @@ import java.util.Locale;
 
 /**
  * UI 新开关统一读取器：系统属性优先，其次 MinionApp.config()（缺失或 null 时用代码内默认值，不落盘、不碰真实配置文件）。
- * 方法每次实时读取，无缓存；保留 {@link #clearCache()} 供测试与紧急回退调用。
+ * 开关方法每次实时读取系统属性与配置；styleMode() 与 UiStyle.isModern() 同一口径（ui.style 重启生效）；保留 {@link #clearCache()} 供测试调用。
  */
 public final class UiConfig {
     public static final String SYS_STYLE = "minion.uiStyle";
@@ -25,9 +25,9 @@ public final class UiConfig {
 
     private UiConfig() { }
 
+    /** 与 UiStyle.isModern() 同一口径：系统属性实时优先，配置值走 UiStyle 缓存（ui.style 重启生效）。 */
     public static String styleMode() {
-        String raw = rawValue(SYS_STYLE, CFG_STYLE, "modern");
-        return "classic".equalsIgnoreCase(raw == null ? "" : raw.trim()) ? "classic" : "modern";
+        return com.minion.gui.theme.UiStyle.isModern() ? "modern" : "classic";
     }
 
     public static boolean completedReadAsDim() {
@@ -65,7 +65,7 @@ public final class UiConfig {
     }
 
     public static void clearCache() {
-        // 无缓存：方法每次实时读取系统属性与配置
+        com.minion.gui.theme.UiStyle.reload();
     }
 
     private static boolean readBoolean(String sysKey, String cfgKey, boolean defaultValue) {

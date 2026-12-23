@@ -56,6 +56,8 @@ public final class TaskStrip extends VBox {
     private boolean expanded;
     private String lastSignature = "";
     private Runnable afterRefresh;
+    private volatile boolean stopped;
+    private boolean listenerAttached;
 
     public TaskStrip(SessionManager manager, Config config, Runnable openDashboard) {
         this.manager = manager;
@@ -107,6 +109,7 @@ public final class TaskStrip extends VBox {
             @Override public void onTaskBoardChanged(SessionHandle h, TaskBoardEvent event) { pump.offer(h, event); }
         };
         manager.addListener(boardListener);
+        listenerAttached = true;
         timer.play();
     }
 
@@ -118,10 +121,34 @@ public final class TaskStrip extends VBox {
 
     /** 窗口隐藏/会话宿主销毁时停轮询并摘掉监听（防 Timeline 泄漏，照 TaskDashboard 生命周期） */
     public void stop() {
+        stopped = true;
         timer.stop();
-        manager.removeListener(boardListener);
+        if (listenerAttached) {
+            manager.removeListener(boardListener);
+            listenerAttached = false;
+        }
         pump.stop();
     }
+
+    /** 窗口重显时恢复被 stop() 停掉的数据监听与轮询（幂等；与 pausePolling 测试语义互不干扰）。 */
+    public void resume() {
+        if (!stopped) return;
+        onFx(new Runnable() {
+            @Override public void run() {
+                if (!stopped) return;
+                stopped = false;
+                pump.restart();
+                if (!listenerAttached) {
+                    manager.addListener(boardListener);
+                    listenerAttached = true;
+                }
+                refresh();
+                timer.play();
+            }
+        });
+    }
+
+    public boolean isStopped() { return stopped; }
 
     /** 只停 1 秒轮询、监听保留：测试用它证明刷新来自事件而不是 tick */
     void pausePolling() { timer.stop(); }

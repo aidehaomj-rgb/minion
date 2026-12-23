@@ -148,6 +148,37 @@ public class ModernCssLoadAndTokensTest {
         assertFalse("字重不使用 600/700 数值", css.contains("font-weight: 600") || css.contains("font-weight: 700"));
     }
 
+    @Test public void semanticLogColorsUseThemeTokensAcrossAllThemesNotOnlyLight() throws IOException {
+        String css = stripComments(readCss());
+        String[][] expected = {
+                {".log-error", "-wb-danger"},
+                {".log-warn", "-wb-v2-amber"},
+                {".log-tool", "-wb-v2-purple"},
+        };
+        for (String[] pair : expected) {
+            String key = pair[1];
+            // 通用作用域规则（非 theme-light/theme-paper 专属）必须存在且使用对应 token
+            boolean foundRule = false;
+            Matcher rm = RULE.matcher(css);
+            while (rm.find()) {
+                for (String sel : rm.group(1).split(",")) {
+                    if (sel.trim().equals(".minion-workbench.ui-modern " + pair[0])) {
+                        foundRule = true;
+                        assertTrue("规则须使用 token " + key + ": " + rm.group(2), rm.group(2).contains("-fx-text-fill: " + key));
+                        assertFalse("不能回退写死 hex", rm.group(2).contains("#"));
+                    }
+                }
+            }
+            assertTrue("modern.css 缺少通用 .log-* 规则: " + pair[0], foundRule);
+
+            Map<String, String> base = tokensInBlock(css, "\\.minion-workbench\\.ui-modern");
+            assertNotNull("基础块须定义 " + key, base.get(key));
+            Map<String, String> light = tokensInBlock(css,
+                    "\\.minion-workbench\\.ui-modern\\.theme-light,\\s*\\.minion-workbench\\.ui-modern\\.theme-paper");
+            assertNotNull("浅色公共块须定义 " + key, light.get(key));
+        }
+    }
+
     private static String stripComments(String css) {
         return css.replaceAll("(?s)/\\*.*?\\*/", "");
     }

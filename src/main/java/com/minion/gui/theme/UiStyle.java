@@ -5,7 +5,10 @@ import com.minion.core.config.Config;
 import java.io.InputStream;
 import java.util.Properties;
 
-/** 界面风格开关：modern（默认）或 classic（仅 ui.style / -Dminion.uiStyle 为 classic 时回退）。 */
+/**
+ * 界面风格开关：modern（默认）或 classic（仅 ui.style / -Dminion.uiStyle 为 classic 时回退）。
+ * ui.style 是重启后生效的界面模式设置（配置值缓存，reload() 重读）；系统属性 -Dminion.uiStyle 显式设置时实时优先。
+ */
 public final class UiStyle {
 
     public static final String PROPERTY = "minion.uiStyle";

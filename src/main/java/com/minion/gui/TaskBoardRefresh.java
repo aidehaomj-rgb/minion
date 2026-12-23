@@ -72,6 +72,9 @@ public final class TaskBoardRefresh {
     /** 组件销毁：之后的事件不再排重画，已经排着的那个执行到时也什么都不做 */
     public synchronized void stop() { stopped = true; }
 
+    /** 窗口重显等场景重新启用泵（与 stop 配对；清空遗留排队标志，由后续 invalidate/refresh 重画）。 */
+    public synchronized void restart() { stopped = false; scheduled = false; }
+
     private void flush() {
         synchronized (this) {
             if (!scheduled || stopped) return;

@@ -18,18 +18,26 @@ import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
 import javafx.scene.layout.Pane;
 import javafx.scene.paint.Color;
+import javafx.scene.shape.ArcTo;
 import javafx.scene.shape.Circle;
+import javafx.scene.shape.ClosePath;
+import javafx.scene.shape.FillRule;
+import javafx.scene.shape.LineTo;
+import javafx.scene.shape.MoveTo;
+import javafx.scene.shape.Path;
 import javafx.util.Duration;
 
 import java.util.HashMap;
 import java.util.Map;
 
 /**
- * 08 径向主题切换：旧主题快照作外圈遮片，新主题从内圆向外扩散显露。
+ * 08 径向主题切换：旧主题快照作全屏遮片并用「外接矩形减去内圆」的镂空 Path 裁剪，
+ * 圆内露出下方已切好的新主题实时 UI、圆外仍是旧主题，圆半径从 0 扩到全屏后移除遮片。
  *
  * <p>安全回退：Motion.reduced()、root 为空/未挂载、快照失败、快照物理像素超过 16 MiB、
  * root 不在显示窗口中、父容器不是 Pane 时均立即应用新主题且不残留任何叠层。
- * 连续换肤时取消上一次未完成的动画并移除旧叠层，绝不叠加多个残影。</p>
+ * 连续换肤时取消上一次未完成的动画并移除旧叠层，绝不叠加多个残影；任何步骤异常都清理遮片，
+ * 宁可直接完成换肤也不留旧图遮屏。</p>
  */
 public final class RadialThemeTransition {
 
@@ -51,7 +59,7 @@ public final class RadialThemeTransition {
             @Override public void run() { }
         };
         if (Motion.reduced()) {
-            action.run();
+            safeApply(action);
             return;
         }
         if (!Platform.isFxApplicationThread()) {
@@ -67,9 +75,11 @@ public final class RadialThemeTransition {
 
     private static void runOnFx(Node root, double sceneX, double sceneY, double durationMs, Runnable applyTheme) {
         if (root == null) {
-            applyTheme.run();
+            safeApply(applyTheme);
             return;
         }
+        cancelActiveForRoot(root);
+
         Image snapshot = null;
         try {
             SnapshotParameters params = new SnapshotParameters();
@@ -79,11 +89,19 @@ public final class RadialThemeTransition {
             snapshot = null;
         }
         if (snapshot == null || shouldSkip((long) snapshot.getWidth(), (long) snapshot.getHeight(), false, DEFAULT_MAX_BYTES)) {
-            applyTheme.run();
+            safeApply(applyTheme);
             return;
         }
 
-        applyTheme.run();
+        try {
+            applyTheme.run();
+        } catch (Throwable t) {
+            cancelActiveForRoot(root);
+            Parent p = root.getParent();
+            if (p instanceof Pane) removeStaleOverlays((Pane) p);
+            System.err.println("[minion] 径向换肤应用新主题异常，已跳过遮片直接完成换肤: " + t);
+            return;
+        }
 
         Scene scene = root.getScene();
         if (scene == null || scene.getWindow() == null || !scene.getWindow().isShowing()) return;
@@ -104,13 +122,16 @@ public final class RadialThemeTransition {
         double cx = localCenter != null && !Double.isNaN(localCenter.getX()) ? localCenter.getX() : w / 2.0;
         double cy = localCenter != null && !Double.isNaN(localCenter.getY()) ? localCenter.getY() : h / 2.0;
 
+        ImageView view = null;
+        Timeline tl = null;
+        ActiveRun run = null;
         try {
-            cancelActiveForRoot(root);
             removeStaleOverlays((Pane) parent);
 
             Point2D origin = root.localToParent(0, 0);
-            final Circle clip = new Circle(cx, cy, 0);
-            final ImageView view = new ImageView(snapshot);
+            final Path clipPath = buildOldOverlayClip(w, h, cx, cy, 0);
+            final Circle hole = new Circle(cx, cy, 0);
+            view = new ImageView(snapshot);
             view.setManaged(false);
             view.setMouseTransparent(true);
             view.setFocusTraversable(false);
@@ -121,31 +142,81 @@ public final class RadialThemeTransition {
             view.setFitHeight(h);
             view.setLayoutX(origin.getX());
             view.setLayoutY(origin.getY());
-            view.setClip(clip);
+            view.setClip(clipPath);
             view.setUserData(OVERLAY_TAG);
+
+            final ActiveRun activeRun = new ActiveRun(root, view, clipPath, hole);
+            run = activeRun;
+            final double fw = w, fh = h, fcx = cx, fcy = cy;
+            hole.radiusProperty().addListener(activeRun.radiusListener = new ChangeListener<Number>() {
+                @Override public void changed(ObservableValue<? extends Number> obs, Number ov, Number nv) {
+                    fillOldOverlayClip(clipPath, fw, fh, fcx, fcy, nv.doubleValue());
+                }
+            });
 
             ((Pane) parent).getChildren().add(view);
 
-            final ActiveRun run = new ActiveRun(root, view, clip);
             double radius = requiredRadius(w, h, cx, cy);
             double ms = durationMs > 0 && !Double.isNaN(durationMs) ? durationMs : DEFAULT_DURATION_MS;
-            Timeline tl = new Timeline(new KeyFrame(Duration.millis(ms),
-                    new KeyValue(clip.radiusProperty(), radius, Interpolator.EASE_OUT)));
-            run.timeline = tl;
-            run.sceneListener = new ChangeListener<Scene>() {
+            tl = new Timeline(new KeyFrame(Duration.millis(ms),
+                    new KeyValue(hole.radiusProperty(), radius, Interpolator.EASE_OUT)));
+            activeRun.timeline = tl;
+            activeRun.sceneListener = new ChangeListener<Scene>() {
                 @Override public void changed(ObservableValue<? extends Scene> obs, Scene ov, Scene nv) {
-                    if (nv == null) run.cleanup();
+                    if (nv == null) activeRun.cleanup();
                 }
             };
-            root.sceneProperty().addListener(run.sceneListener);
-            tl.setOnFinished(e -> run.cleanup());
+            root.sceneProperty().addListener(activeRun.sceneListener);
+            tl.setOnFinished(e -> activeRun.cleanup());
             synchronized (ACTIVE) {
-                ACTIVE.put(root, run);
+                ACTIVE.put(root, activeRun);
             }
             tl.play();
-        } catch (Throwable ignored) {
-            // 叠层构建异常：主题已切完，确保不留下叠层即可
+        } catch (Throwable t) {
+            if (run != null) run.cleanup();
+            else {
+                if (tl != null) { tl.stop(); tl.setOnFinished(null); }
+                if (view != null) {
+                    if (view.getParent() instanceof Pane) ((Pane) view.getParent()).getChildren().remove(view);
+                    view.setClip(null);
+                    view.setImage(null);
+                }
+            }
+            removeStaleOverlays((Pane) parent);
         }
+    }
+
+    /** 旧图遮片的镂空裁剪：外接矩形（FillRule.EVEN_ODD 下为旧图可见区）减去中心半径 radius 的内圆（新主题露出区）。 */
+    public static Path buildOldOverlayClip(double w, double h, double cx, double cy, double radius) {
+        Path p = new Path();
+        // Shape.contains 依赖非空 fill 判定内部点；作为 clip 使用时只取几何轮廓，fill 颜色不渲染
+        p.setFill(Color.BLACK);
+        p.setFillRule(FillRule.EVEN_ODD);
+        fillOldOverlayClip(p, w, h, cx, cy, radius);
+        return p;
+    }
+
+    private static void fillOldOverlayClip(Path p, double w, double h, double cx, double cy, double radius) {
+        p.setFill(Color.BLACK);
+        p.setFillRule(FillRule.EVEN_ODD);
+        p.getElements().setAll(
+                new MoveTo(-2, -2),
+                new LineTo(w + 2, -2),
+                new LineTo(w + 2, h + 2),
+                new LineTo(-2, h + 2),
+                new ClosePath());
+        if (radius > 1e-4) {
+            p.getElements().addAll(
+                    new MoveTo(cx - radius, cy),
+                    new ArcTo(radius, radius, 0, cx + radius, cy, false, false),
+                    new ArcTo(radius, radius, 0, cx - radius, cy, false, false),
+                    new ClosePath());
+        }
+    }
+
+    /** 判断遮片本地坐标 (x, y) 处当前是否被旧主题快照覆盖（false 即圆内镂空露出新主题）。 */
+    public static boolean oldThemeVisibleAt(Path clipPath, double localX, double localY) {
+        return clipPath != null && clipPath.contains(localX, localY);
     }
 
     /** 计算 (x, y) 到矩形 (0,0)-(w,h) 四个角的最远距离，用于覆盖全图所需的扩散半径。 */
@@ -174,6 +245,14 @@ public final class RadialThemeTransition {
         });
     }
 
+    private static void safeApply(Runnable action) {
+        try {
+            action.run();
+        } catch (Throwable t) {
+            System.err.println("[minion] 换肤回调异常: " + t);
+        }
+    }
+
     private static void cancelActiveForRoot(Node root) {
         ActiveRun run;
         synchronized (ACTIVE) {
@@ -194,15 +273,18 @@ public final class RadialThemeTransition {
     private static final class ActiveRun {
         final Node root;
         final ImageView view;
-        final Circle clip;
+        final Path clipPath;
+        final Circle hole;
         Timeline timeline;
         ChangeListener<Scene> sceneListener;
+        ChangeListener<Number> radiusListener;
         boolean cleaned;
 
-        ActiveRun(Node root, ImageView view, Circle clip) {
+        ActiveRun(Node root, ImageView view, Path clipPath, Circle hole) {
             this.root = root;
             this.view = view;
-            this.clip = clip;
+            this.clipPath = clipPath;
+            this.hole = hole;
         }
 
         void cleanup() {
@@ -212,6 +294,7 @@ public final class RadialThemeTransition {
                 timeline.stop();
                 timeline.setOnFinished(null);
             }
+            if (radiusListener != null) hole.radiusProperty().removeListener(radiusListener);
             if (sceneListener != null) root.sceneProperty().removeListener(sceneListener);
             Parent p = view.getParent();
             if (p instanceof Pane) ((Pane) p).getChildren().remove(view);

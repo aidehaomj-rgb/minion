@@ -19,6 +19,7 @@ import javafx.util.Duration;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * 05 生成流光：包住输入舱/输入框的非侵入式双束流光边框（蓝青 + 紫粉，相隔 180° 顺时针绕行）。
@@ -92,6 +93,7 @@ public class FlowBeamBorder extends StackPane {
         borderLayer.setMouseTransparent(true);
         borderLayer.setPickOnBounds(false);
         borderLayer.setFocusTraversable(false);
+        borderRect.getStyleClass().add("v2-beam-border-rect");
         borderRect.setFill(Color.TRANSPARENT);
         borderRect.setStroke(IDLE_BORDER);
         borderRect.setStrokeWidth(1.0);
@@ -165,6 +167,8 @@ public class FlowBeamBorder extends StackPane {
     public Node getContent() { return content; }
 
     public BeamState getState() { return state; }
+
+    Rectangle borderRectForTest() { return borderRect; }
 
     public void setState(BeamState newState) {
         final BeamState target = newState == null ? BeamState.IDLE : newState;
@@ -274,6 +278,7 @@ public class FlowBeamBorder extends StackPane {
 
     private void applyState() {
         if (disposed) return;
+        updateBeamStyleClasses();
         borderRect.setVisible(true);
         boolean reduced = Motion.reduced();
         switch (state) {
@@ -337,6 +342,16 @@ public class FlowBeamBorder extends StackPane {
                 applyStaticAppearance();
                 break;
         }
+    }
+
+    private void updateBeamStyleClasses() {
+        javafx.collections.ObservableList<String> classes = getStyleClass();
+        for (int i = classes.size() - 1; i >= 0; i--) {
+            String c = classes.get(i);
+            if ("v2-beam-active".equals(c) || (c != null && c.startsWith("v2-beam-state-"))) classes.remove(i);
+        }
+        classes.add("v2-beam-state-" + state.name().toLowerCase(Locale.ROOT));
+        if (state != BeamState.IDLE) classes.add("v2-beam-active");
     }
 
     private void applyStaticAppearance() {

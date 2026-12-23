@@ -72,8 +72,10 @@ public class TaskCapsule extends StackPane {
 
     private volatile boolean expanded;
     private boolean animated = true;
-    private boolean decorativeMotionAllowed = true;
-    private boolean disposed;
+    private volatile boolean decorativeMotionAllowed = true;
+    private volatile boolean taskRunning = true;
+    private volatile boolean clockPaused;
+    private volatile boolean disposed;
     private double expandedWidth = DEFAULT_EXPANDED_WIDTH;
     private Runnable onOpenDetail;
     private Runnable onStop;
@@ -125,7 +127,7 @@ public class TaskCapsule extends StackPane {
         statusIconSlot.setMinSize(16, 16);
         statusIconSlot.setPrefSize(16, 16);
         statusIconSlot.setMaxSize(16, 16);
-        statusIconSlot.getChildren().add(statusDot("#67DFD4"));
+        statusIconSlot.getChildren().add(statusDot("#67DFD4", "v2-capsule-icon-running"));
 
         titleLabel.getStyleClass().add("v2-capsule-title");
         if (!UiStyle.isModern()) titleLabel.setStyle("-fx-text-fill: #E6EDF7; -fx-font-size: 12px;");
@@ -180,6 +182,7 @@ public class TaskCapsule extends StackPane {
         });
         stopButton.setOnAction(e -> {
             e.consume();
+            if (!taskRunning || disposed) return;
             Runnable r = onStop;
             if (r != null) r.run();
         });
@@ -212,16 +215,23 @@ public class TaskCapsule extends StackPane {
                 + " -fx-background-radius: 10; -fx-font-size: 11.5px; -fx-padding: 2 10 2 10;";
     }
 
-    private static Circle statusDot(String color) {
+    private static Circle statusDot(String color, String iconClass) {
         Circle c = new Circle(4, Color.web(color));
+        c.getStyleClass().addAll("v2-capsule-status-icon", iconClass);
         return c;
     }
 
+    public void setTaskData(String summaryTitle, int doneCount, int totalCount,
+                            long elapsedSeconds, List<Step> steps) {
+        setTaskData(summaryTitle, doneCount, totalCount, elapsedSeconds, steps, taskRunning);
+    }
+
     public void setTaskData(final String summaryTitle, final int doneCount, final int totalCount,
-                           final long elapsedSeconds, final List<Step> steps) {
+                           final long elapsedSeconds, final List<Step> steps, final boolean running) {
         runOnFx(new Runnable() {
             @Override public void run() {
                 if (disposed) return;
+                TaskCapsule.this.taskRunning = running;
                 TaskCapsule.this.summaryTitle = summaryTitle == null ? "" : summaryTitle;
                 TaskCapsule.this.doneCount = Math.max(0, doneCount);
                 TaskCapsule.this.totalCount = Math.max(0, totalCount);
@@ -245,10 +255,41 @@ public class TaskCapsule extends StackPane {
                 rebuildStatusIcon();
                 rebuildStepRows();
                 updateActiveVisibility();
-                if (expanded) applyExpandedLayout();
+                if (expanded && expandCollapseTimeline == null) applyExpandedLayout();
             }
         });
     }
+
+    /** 区分「会话任务正在运行」与「仅展示未完成的待办步骤」：非运行态隐藏并禁用停止按钮、冻结秒表。 */
+    public void setRunning(boolean running) {
+        runOnFx(new Runnable() {
+            @Override public void run() {
+                if (disposed) return;
+                taskRunning = running;
+                updateStopButtonState();
+                updateActiveVisibility();
+            }
+        });
+    }
+
+    public boolean isTaskRunning() { return taskRunning; }
+
+    public void setClockPaused(boolean paused) {
+        clockPaused = paused;
+        runOnFx(new Runnable() {
+            @Override public void run() {
+                if (disposed) return;
+                if (paused) stopClock();
+                else refreshClock();
+            }
+        });
+    }
+
+    public void pauseClock() { setClockPaused(true); }
+
+    public void resumeClock() { setClockPaused(false); }
+
+    public boolean isClockPaused() { return clockPaused; }
 
     public void setHasActiveTask(boolean hasActiveTask) {
         runOnFx(new Runnable() {
@@ -359,18 +400,19 @@ public class TaskCapsule extends StackPane {
             if ("failed".equalsIgnoreCase(s.status)) anyFailed = true;
         }
         if (anyFailed) {
-            statusIconSlot.getChildren().add(statusDot("#FF9FAD"));
+            statusIconSlot.getChildren().add(statusDot("#FF9FAD", "v2-capsule-icon-failed-fill"));
         } else if (totalCount > 0 && doneCount >= totalCount) {
             Path check = new Path();
             check.getElements().addAll(new javafx.scene.shape.MoveTo(-4, 0),
                     new javafx.scene.shape.LineTo(-1, 3), new javafx.scene.shape.LineTo(4, -3));
+            check.getStyleClass().addAll("v2-capsule-status-icon", "v2-capsule-icon-done");
             check.setStroke(Color.web("#7BD88F"));
             check.setStrokeWidth(1.8);
             check.setFill(Color.TRANSPARENT);
             check.setStrokeLineCap(StrokeLineCap.ROUND);
             statusIconSlot.getChildren().add(check);
         } else {
-            statusIconSlot.getChildren().add(statusDot("#67DFD4"));
+            statusIconSlot.getChildren().add(statusDot("#67DFD4", "v2-capsule-icon-running"));
         }
     }
 
@@ -387,7 +429,8 @@ public class TaskCapsule extends StackPane {
             iconSlot.setMaxSize(14, 14);
             iconSlot.getChildren().add(stepIcon(s.status));
             Label label = new Label(s.title == null ? "" : s.title);
-            label.setStyle("-fx-text-fill: #C7D2E2; -fx-font-size: 12px;");
+            label.getStyleClass().addAll("v2-capsule-step-title", "v2-capsule-step-label");
+            if (!UiStyle.isModern()) label.setStyle("-fx-font-size: 12px;");
             label.setMaxWidth(Double.MAX_VALUE);
             HBox.setHgrow(label, Priority.ALWAYS);
             row.getChildren().addAll(iconSlot, label);
@@ -402,28 +445,35 @@ public class TaskCapsule extends StackPane {
                 Path check = new Path();
                 check.getElements().addAll(new javafx.scene.shape.MoveTo(-4, 0.5),
                         new javafx.scene.shape.LineTo(-1, 3.5), new javafx.scene.shape.LineTo(4, -3));
+                check.getStyleClass().addAll("v2-capsule-step-icon", "v2-capsule-icon-done");
                 check.setStroke(Color.web("#7BD88F"));
                 check.setStrokeWidth(1.7);
                 check.setStrokeLineCap(StrokeLineCap.ROUND);
                 check.setFill(Color.TRANSPARENT);
                 return check;
             }
-            case "running":
-                return new Circle(3.8, Color.web("#67B8FF"));
+            case "running": {
+                Circle c = new Circle(3.8, Color.web("#67B8FF"));
+                c.getStyleClass().addAll("v2-capsule-step-icon", "v2-capsule-icon-running");
+                return c;
+            }
             case "failed": {
                 Path cross = new Path();
                 cross.getElements().addAll(new javafx.scene.shape.MoveTo(-3, -3),
                         new javafx.scene.shape.LineTo(3, 3),
                         new javafx.scene.shape.MoveTo(-3, 3),
                         new javafx.scene.shape.LineTo(3, -3));
+                cross.getStyleClass().addAll("v2-capsule-step-icon", "v2-capsule-icon-failed");
                 cross.setStroke(Color.web("#FF9FAD"));
                 cross.setStrokeWidth(1.7);
+                cross.setFill(Color.TRANSPARENT);
                 cross.setStrokeLineCap(StrokeLineCap.ROUND);
                 return cross;
             }
             case "pending":
             default: {
                 Circle ring = new Circle(3.5);
+                ring.getStyleClass().addAll("v2-capsule-step-icon", "v2-capsule-icon-pending");
                 ring.setFill(Color.TRANSPARENT);
                 ring.setStroke(Color.web("#7D8794"));
                 ring.setStrokeWidth(1.3);
@@ -441,13 +491,21 @@ public class TaskCapsule extends StackPane {
         boolean show = effectiveHasTask();
         setVisible(show);
         setManaged(show);
+        updateStopButtonState();
         if (!show) {
             stopClock();
-            stopExpandCollapseTimeline();
-        } else {
             applyRestingExpansionLayout();
+        } else {
+            if (expandCollapseTimeline == null) applyRestingExpansionLayout();
             refreshClock();
         }
+    }
+
+    private void updateStopButtonState() {
+        boolean stopShown = taskRunning && effectiveHasTask();
+        stopButton.setVisible(stopShown);
+        stopButton.setManaged(stopShown);
+        stopButton.setDisable(!stopShown);
     }
 
     private void updateChevron() {
@@ -558,7 +616,8 @@ public class TaskCapsule extends StackPane {
     }
 
     private void refreshClock() {
-        if (disposed || !effectiveHasTask() || !isVisible()) {
+        if (disposed || clockPaused || !taskRunning || !effectiveHasTask() || !isVisible()
+                || (getScene() != null && getScene().getWindow() != null && !getScene().getWindow().isShowing())) {
             stopClock();
             return;
         }

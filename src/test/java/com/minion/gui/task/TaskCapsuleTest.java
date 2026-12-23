@@ -1,9 +1,17 @@
 package com.minion.gui.task;
 
+import com.minion.gui.theme.Theme;
+import com.minion.gui.theme.UiStyle;
 import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
+import javafx.scene.Node;
+import javafx.scene.Scene;
+import javafx.scene.control.Label;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
+import javafx.scene.layout.StackPane;
+import javafx.scene.paint.Color;
+import javafx.scene.shape.Circle;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -239,5 +247,127 @@ public class TaskCapsuleTest {
                 c.dispose();
             }
         });
+    }
+
+    private static void assertColor(String hex, javafx.scene.paint.Paint paint) {
+        Color actual = (Color) paint;
+        Color expected = Color.web(hex);
+        assertNotNull(actual);
+        assertEquals(expected.getRed(), actual.getRed(), 1e-4);
+        assertEquals(expected.getGreen(), actual.getGreen(), 1e-4);
+        assertEquals(expected.getBlue(), actual.getBlue(), 1e-4);
+    }
+
+    @Test public void stepTitleUsesTokenColorWithoutHardcodedInlineHexOnDarkAndLight() throws Exception {
+        String oldProp = System.getProperty(UiStyle.PROPERTY);
+        try {
+            System.setProperty(UiStyle.PROPERTY, "modern");
+            UiStyle.reload();
+            fx(() -> {
+                String savedTheme = Theme.activeId();
+                try {
+                    TaskCapsule c = new TaskCapsule();
+                    c.setAnimated(false);
+                    c.setTaskData("任务标题", 1, 4, 10, steps(4));
+                    StackPane root = new StackPane(c);
+                    root.getStyleClass().add("minion-workbench");
+                    Scene scene = new Scene(root, 400, 300);
+                    scene.getStylesheets().addAll(Theme.STYLESHEET, Theme.WORKBENCH);
+
+                    Theme.apply(root, "obsidian");
+                    root.applyCss();
+                    Label stepLabel = (Label) c.lookup(".v2-capsule-step-title");
+                    assertNotNull(stepLabel);
+                    assertTrue(stepLabel.getStyleClass().contains("v2-capsule-step-title"));
+                    assertFalse("步骤文字不得内联写死 -fx-text-fill: " + stepLabel.getStyle(),
+                            stepLabel.getStyle().contains("-fx-text-fill"));
+                    assertColor("#F6F8FF", stepLabel.getTextFill());
+                    assertColor("#F6F8FF", c.titleLabel().getTextFill());
+
+                    Theme.apply(root, "light");
+                    root.applyCss();
+                    assertColor("#121B2D", stepLabel.getTextFill());
+                    for (Node n : c.lookupAll(".v2-capsule-icon-running")) {
+                        if (n instanceof Circle) assertColor("#164FB8", (Color) ((Circle) n).getFill());
+                    }
+                    c.dispose();
+                } finally {
+                    Theme.apply(new StackPane(), savedTheme);
+                }
+                return null;
+            });
+        } finally {
+            if (oldProp == null) System.clearProperty(UiStyle.PROPERTY);
+            else System.setProperty(UiStyle.PROPERTY, oldProp);
+            UiStyle.reload();
+        }
+    }
+
+    @Test public void nonRunningTaskHidesStopButtonAndFreezesClockAndPauseResumeWorks() throws Exception {
+        fx(() -> {
+            TaskCapsule c = new TaskCapsule();
+            c.setAnimated(false);
+            final AtomicInteger stop = new AtomicInteger();
+            c.setOnStop(stop::incrementAndGet);
+
+            c.setTaskData("有未完成步骤但未运行", 1, 3, 5, steps(3), false);
+            assertTrue("有未完成步骤时可展示明细", c.isVisible());
+            assertFalse("非运行态停止按钮隐藏", c.stopButton().isVisible());
+            assertFalse(c.stopButton().isManaged());
+            assertTrue(c.stopButton().isDisabled());
+            assertFalse("非运行态秒表不每秒累加", c.isClockRunning());
+            assertEquals("00:05", c.timeLabel().getText());
+            c.stopButton().fire();
+            assertEquals("非运行态即使 fire 也不触发停止回调", 0, stop.get());
+
+            c.setRunning(true);
+            assertTrue(c.stopButton().isVisible() && c.stopButton().isManaged() && !c.stopButton().isDisabled());
+            assertTrue(c.isClockRunning());
+            c.stopButton().fire();
+            assertEquals(1, stop.get());
+
+            c.pauseClock();
+            assertTrue(c.isClockPaused());
+            assertFalse(c.isClockRunning());
+            c.resumeClock();
+            assertFalse(c.isClockPaused());
+            assertTrue(c.isClockRunning());
+            c.dispose();
+            return null;
+        });
+    }
+
+    @Test public void midAnimationRefreshDoesNotSnapToRestingWidth() throws Exception {
+        String old = System.getProperty("minion.animations");
+        try {
+            System.setProperty("minion.animations", "full");
+            final TaskCapsule[] holder = new TaskCapsule[1];
+            fx(() -> {
+                TaskCapsule c = new TaskCapsule();
+                c.setAnimated(true);
+                c.setTaskData("任务", 1, 6, 5, steps(6));
+                c.setExpanded(true);
+                holder[0] = c;
+                return null;
+            });
+            fx(() -> {
+                TaskCapsule c = holder[0];
+                assertTrue("动画尚未结束 prefWidth 未跳到终态", c.getPrefWidth() < 307.0);
+                c.setTaskData("任务刷新", 2, 6, 6, steps(6));
+                assertTrue("展开动画中途刷新数据不得打断动画直接落位: " + c.getPrefWidth(),
+                        c.getPrefWidth() < 307.0);
+                assertTrue(c.isExpanded());
+                return null;
+            });
+            Thread.sleep(300);
+            fx(() -> {
+                assertEquals(308, holder[0].getPrefWidth(), 1e-6);
+                holder[0].dispose();
+                return null;
+            });
+        } finally {
+            if (old == null) System.clearProperty("minion.animations");
+            else System.setProperty("minion.animations", old);
+        }
     }
 }

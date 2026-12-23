@@ -63,10 +63,17 @@ public class ConfirmSheet {
     /** 卡片有没有地方挂（主窗口还没注册、或纯测试环境）：没有就不能把后台的确认请求交给用户 */
     public static boolean ready() { return host != null; }
 
-    private static Consumer<Boolean> visibilityListener;
+    private static volatile Consumer<Boolean> visibilityListener;
 
     /** 注册弹窗可见性回调：true=显示，false=完全关闭（淡出完成）；MainWindow 用于挂起/恢复运行状态指示器 */
-    public static void setVisibilityListener(Consumer<Boolean> listener) { visibilityListener = listener; }
+    public static synchronized void setVisibilityListener(Consumer<Boolean> listener) { visibilityListener = listener; }
+
+    /** 仅当当前静态槽仍是本窗口注册的 listener 时才清空，避免关旧窗误清新窗口的回调。 */
+    public static synchronized void clearVisibilityListener(Consumer<Boolean> listener) {
+        if (listener != null && visibilityListener == listener) visibilityListener = null;
+    }
+
+    static synchronized Consumer<Boolean> visibilityListenerForTest() { return visibilityListener; }
 
     public static void show(String message, Consumer<ConfirmUi.Decision> callback) { show(null, message, callback); }
 

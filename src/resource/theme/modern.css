@@ -306,12 +306,7 @@
 .minion-workbench.ui-modern.theme-paper .log-input,
 .minion-workbench.ui-modern.theme-paper .welcome-eyebrow,
 .minion-workbench.ui-modern.theme-paper .transcript-hint { -fx-text-fill: -wb-muted; }
-.minion-workbench.ui-modern.theme-light .log-tool,
-.minion-workbench.ui-modern.theme-paper .log-tool { -fx-text-fill: -wb-v2-purple; }
-.minion-workbench.ui-modern.theme-light .log-error,
-.minion-workbench.ui-modern.theme-paper .log-error { -fx-text-fill: -wb-danger; }
-.minion-workbench.ui-modern.theme-light .log-warn,
-.minion-workbench.ui-modern.theme-paper .log-warn { -fx-text-fill: -wb-v2-amber; }
+/* log-error / log-warn / log-tool 全主题语义色规则见文件末尾高优先级段，统一覆盖 8 套主题 */
 
 /* ==================== 4. 按钮体系（高 32、横垫 12、R8、1px 边框、常规字重） ==================== */
 .minion-workbench.ui-modern .button,
@@ -681,6 +676,27 @@
 }
 .minion-workbench.ui-modern .v2-task-capsule .v2-capsule-chevron {
     -fx-stroke: -wb-secondary;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-step-title,
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-step-label {
+    -fx-font-size: 12px;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-icon-done {
+    -fx-stroke: -wb-v2-success;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-icon-running {
+    -fx-fill: -wb-v2-brand;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-icon-failed,
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-icon-failed-fill {
+    -fx-stroke: -wb-danger;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-icon-failed-fill {
+    -fx-fill: -wb-danger;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-icon-pending {
+    -fx-stroke: -wb-muted;
 }
 .minion-workbench.ui-modern .v2-task-capsule .progress-bar > .track {
     -fx-background-color: -wb-border-subtle;
@@ -1492,4 +1508,36 @@
 
 .minion-workbench.ui-modern .v2-capsule-expanded {
     -fx-border-color: -wb-accent;
+}
+
+/* 语义日志/校验文字色双保险：specificity (0,4,0) 且位于通用 .label 与 dialog-pane 规则之后，8 套主题不被洗色 */
+.minion-workbench.ui-modern .log-error,
+.minion-workbench.ui-modern .label.log-error { -fx-text-fill: -wb-danger; }
+.minion-workbench.ui-modern .log-warn,
+.minion-workbench.ui-modern .label.log-warn { -fx-text-fill: -wb-v2-amber; }
+.minion-workbench.ui-modern .log-tool,
+.minion-workbench.ui-modern .label.log-tool { -fx-text-fill: -wb-v2-purple; }
+
+/* 05 流光宿主：非 IDLE 由外层状态描边/光束承担边框，内层 frame 描边置透明避免双框；IDLE 只留内层 frame 一层边框 */
+.minion-workbench.ui-modern .v2-beam-host.v2-beam-active .v2-input-capsule,
+.minion-workbench.ui-modern .v2-beam-host.v2-beam-active .input-frame {
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .v2-beam-host .v2-beam-border-rect {
+    -fx-stroke: -wb-border-subtle;
+}
+.minion-workbench.ui-modern .v2-beam-host.v2-beam-state-thinking .v2-beam-border-rect {
+    -fx-stroke: -wb-v2-brand;
+}
+.minion-workbench.ui-modern .v2-beam-host.v2-beam-state-waiting .v2-beam-border-rect {
+    -fx-stroke: -wb-v2-amber;
+}
+.minion-workbench.ui-modern .v2-beam-host.v2-beam-state-failed .v2-beam-border-rect {
+    -fx-stroke: -wb-danger;
+}
+.minion-workbench.ui-modern .v2-beam-host.v2-beam-state-browser .v2-beam-border-rect {
+    -fx-stroke: -wb-v2-purple;
+}
+.minion-workbench.ui-modern .v2-beam-host.v2-beam-state-done .v2-beam-border-rect {
+    -fx-stroke: -wb-v2-success;
 }

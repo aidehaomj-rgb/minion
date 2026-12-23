@@ -188,6 +188,30 @@ public class MotionArbiterTest {
         assertEquals(MotionArbiter.MotionOwner.BEAM, arbiter.currentWinner());
     }
 
+    @Test public void ownerKeyBlockersIsolateWindowsAndClearIndependently() {
+        MotionArbiter arbiter = new MotionArbiter();
+        arbiter.setApprovalBlocking("win-1", true);
+        arbiter.setApprovalBlocking("win-2", true);
+        assertTrue(arbiter.isApprovalBlocking());
+        assertFalse(arbiter.isBeamAllowed());
+
+        arbiter.setApprovalBlocking("win-1", false);
+        assertTrue("win-2 仍持有审批阻断，win-1 释放不影响 win-2", arbiter.isApprovalBlocking());
+        assertEquals(MotionArbiter.MotionOwner.APPROVAL, arbiter.currentWinner());
+
+        arbiter.setBrowserActionActive("win-1", true);
+        arbiter.clearBlockers("win-2");
+        assertFalse(arbiter.isApprovalBlocking());
+        assertTrue("win-1 的浏览器阻断不能被 win-2 清理掉", arbiter.isBrowserActionActive());
+        assertEquals(MotionArbiter.MotionOwner.BROWSER, arbiter.currentWinner());
+
+        arbiter.clearBlockers("win-1");
+        assertFalse(arbiter.isBrowserActionActive());
+        assertTrue(arbiter.isBeamAllowed());
+        assertTrue(arbiter.isCapsuleDecorativeMotionAllowed());
+        assertEquals(MotionArbiter.MotionOwner.BEAM, arbiter.currentWinner());
+    }
+
     @Test public void singletonIsSharedAndConstructorsIndependent() {
         assertSame(MotionArbiter.getInstance(), MotionArbiter.getInstance());
         MotionArbiter a = new MotionArbiter();

@@ -2,9 +2,12 @@ package com.minion.gui.theme;
 
 import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Label;
+import javafx.scene.image.ImageView;
 import javafx.scene.layout.StackPane;
+import javafx.scene.shape.Path;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -130,6 +133,60 @@ public class RadialThemeTransitionTest {
         }
     }
 
+    @Test public void holeClipDirectionNeverReversesAndApplyThemeExceptionLeavesNoOverlay() {
+        // 纯几何方向断言：t=0 全屏旧主题；中间半径圆内新主题、圆外旧主题；结束半径全覆盖后无旧图可见点
+        Path t0 = RadialThemeTransition.buildOldOverlayClip(300, 200, 30, 40, 0);
+        assertTrue(RadialThemeTransition.oldThemeVisibleAt(t0, 30, 40));
+        assertTrue(RadialThemeTransition.oldThemeVisibleAt(t0, 290, 190));
+
+        Path mid = RadialThemeTransition.buildOldOverlayClip(300, 200, 30, 40, 60);
+        assertFalse("圆心属于镂空区，必须显示新主题", RadialThemeTransition.oldThemeVisibleAt(mid, 30, 40));
+        assertFalse("半径内偏上点显示新主题", RadialThemeTransition.oldThemeVisibleAt(mid, 30, 0));
+        assertTrue("圆外右侧点显示旧主题", RadialThemeTransition.oldThemeVisibleAt(mid, 120, 40));
+        assertTrue("圆外远角点显示旧主题", RadialThemeTransition.oldThemeVisibleAt(mid, 290, 190));
+
+        double full = RadialThemeTransition.requiredRadius(300, 200, 30, 40);
+        Path end = RadialThemeTransition.buildOldOverlayClip(300, 200, 30, 40, full);
+        assertFalse(RadialThemeTransition.oldThemeVisibleAt(end, 30, 40));
+        assertFalse(RadialThemeTransition.oldThemeVisibleAt(end, 295, 195));
+    }
+
+    @Test public void applyThemeThrowingRunsWithoutLeftoverOverlay() throws Exception {
+        String old = System.getProperty("minion.animations");
+        final javafx.stage.Stage[] stageHolder = new javafx.stage.Stage[1];
+        try {
+            System.setProperty("minion.animations", "full");
+            fx(new Callable<Void>() {
+                @Override public Void call() {
+                    javafx.stage.Stage stage = new javafx.stage.Stage();
+                    stage.initStyle(javafx.stage.StageStyle.UNDECORATED);
+                    StackPane holder = new StackPane();
+                    StackPane root = new StackPane(new Label("主题内容"));
+                    root.setMinSize(200, 150);
+                    root.setPrefSize(200, 150);
+                    holder.getChildren().add(root);
+                    stage.setScene(new Scene(holder, 200, 150));
+                    stage.show();
+                    stageHolder[0] = stage;
+                    RadialThemeTransition.run(root, 10, 10, 80, new Runnable() {
+                        @Override public void run() { throw new IllegalStateException("模拟换肤抛错"); }
+                    });
+                    assertEquals("applyTheme 抛异常时也不留任何旧图叠片", 1, holder.getChildren().size());
+                    assertSame(root, holder.getChildren().get(0));
+                    return null;
+                }
+            });
+        } finally {
+            if (stageHolder[0] != null) {
+                fx(new Callable<Void>() {
+                    @Override public Void call() { stageHolder[0].close(); return null; }
+                });
+            }
+            if (old == null) System.clearProperty("minion.animations");
+            else System.setProperty("minion.animations", old);
+        }
+    }
+
     @Test public void showingWindowOverlaysCleanUpAndDoNotStack() throws Exception {
         String old = System.getProperty("minion.animations");
         final javafx.stage.Stage[] stageHolder = new javafx.stage.Stage[1];
@@ -163,6 +220,18 @@ public class RadialThemeTransitionTest {
                     });
                     assertEquals(2, applied.get());
                     assertEquals("连续换肤取消上一次遮片，不叠加多个残影", 2, holder.getChildren().size());
+                    // 方向防回归：叠在最上层的旧图 ImageView 用镂空 Path 裁剪，圆心处不属于旧图可见区（露出新主题），外圈角点属于旧图可见区
+                    Node top = holder.getChildren().get(holder.getChildren().size() - 1);
+                    assertTrue("最上层叠片必须是旧图 ImageView", top instanceof ImageView);
+                    assertTrue(top.getClip() instanceof Path);
+                    Path clip = (Path) top.getClip();
+                    assertTrue("t=0 半径为 0 时圆心仍被旧图盖住（不能先闪全屏新主题）",
+                            RadialThemeTransition.oldThemeVisibleAt(clip, 20, 20));
+                    Path midClip = RadialThemeTransition.buildOldOverlayClip(200, 150, 20, 20, 50);
+                    assertFalse("圆内点不应属于旧图可见裁剪区（应露出新主题）",
+                            RadialThemeTransition.oldThemeVisibleAt(midClip, 25, 25));
+                    assertTrue("圆外点仍属于旧图可见裁剪区", RadialThemeTransition.oldThemeVisibleAt(midClip, 190, 140));
+                    assertTrue("初始 t=0 裁剪圆外点可见旧图", RadialThemeTransition.oldThemeVisibleAt(clip, 190, 140));
                     return null;
                 }
             });
