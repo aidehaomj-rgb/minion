@@ -167,6 +167,9 @@ public final class FeatureFlags {
             {"stopgate.capability.routing.enabled", "true", "P0-A", "立即", false},
             {"stopgate.capability.isolatedReview", "auto", "P0-A", "立即", false},
             {"stopgate.capability.sfmIsolatedUrl", "", "P0-A", "立即", false},
+            // ===== 2026-12-23 P1-C 并发按序回执与后台通知模式（默认安全值=旧行为） =====
+            {"tools.orderedConcurrency.enabled", "false", "P1-C", "下一轮", false},
+            {"agent.childNotice.mode", "batch_boundary", "P1-C", "下一轮", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

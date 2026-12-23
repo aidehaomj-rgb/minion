@@ -403,6 +403,14 @@ public class AgentLoop {
     public volatile boolean resetRunBudgetOnRootTurn = true;
     /** §2.2 元数据驱动并行（tools.parallel.metadataDriven 默认 false=按名判定的 V68 现状） */
     public boolean toolsParallelMetadataDriven = false;
+    /** P1-C（tools.orderedConcurrency.enabled 默认 false）：开启后走只读并行/写互斥+按序回执+取消补槽调度 */
+    public volatile boolean orderedConcurrencyEnabled = false;
+    /** P1-C（agent.childNotice.mode 默认 batch_boundary）：immediate 时每批只排空 1 条并在空闲时立即注入 */
+    volatile String childNoticeMode = "batch_boundary";
+    String childNoticeMode() {
+        if (confirmGate != null && confirmGate.config() != null) return confirmGate.config().agentChildNoticeMode();
+        return childNoticeMode == null ? "batch_boundary" : childNoticeMode;
+    }
     /** §8.2 协调器模式（agent.coordinatorMode 默认 false）：system prompt 增补分工段 */
     public boolean coordinatorMode;
     /** J 批：协调队列并行度（agent.childConcurrency 默认 4，夹 1..16）；运行期 child_capacity 可覆盖 */
@@ -601,6 +609,10 @@ public class AgentLoop {
         this.registry = registry;
         this.promptBuilder = promptBuilder;
         this.confirmGate = confirmGate;
+        if (confirmGate != null && confirmGate.config() != null) {
+            this.orderedConcurrencyEnabled = confirmGate.config().toolsOrderedConcurrencyEnabled();
+            this.childNoticeMode = confirmGate.config().agentChildNoticeMode();
+        }
         this.ui = ui;
         this.contextManager = contextManager;
         this.workspace = workspace;
@@ -1136,7 +1148,11 @@ public class AgentLoop {
                         child==null?null:child.status,text,child==null?null:child.transcript,session.taskState.id,session.taskState.revision());
                 if(notice!=null&&!ParentNotificationStore.DISCARDED.equals(notice.state)){
                     // 被取消的子任务不算新进展：用户停止 / 换模型 / 关会话时的收尾只入账，不据此续接
-                    if(!job.cancelled.get())requestParentResume();
+                    if(!job.cancelled.get()){
+                        requestParentResume();
+                        // immediate 模式在主 Agent 空闲时立即单条排空，不必等下一个轮次边界
+                        if("immediate".equalsIgnoreCase(childNoticeMode())&&!rootTurnActive)drainControlNotices();
+                    }
                     return true;
                 }
             }
@@ -1360,7 +1376,21 @@ public class AgentLoop {
                 registry, toolsParallelMetadataDriven);
         // 批调度前记下计划的波次：后面的策略观测会改 toolSchedulingPolicy，widestWave 必须是“这一批实际怎么执行的”
         final int widestWave=widestWave(batchScheduler.plan(calls));
-        List<Future<ToolResult>> futures = batchScheduler.submit(calls,pool,call->runOneTool(call,owner));
+        List<Future<ToolResult>> futures;
+        if (orderedConcurrencyEnabled) {
+            ReadWriteToolScheduler.Options p1cOptions = new ReadWriteToolScheduler.Options();
+            p1cOptions.maxConcurrency = confirmGate != null && confirmGate.config() != null
+                    ? ReadWriteToolScheduler.maxConcurrencyFromFlags(
+                            new com.minion.core.config.FeatureFlags(confirmGate.config()),
+                            Math.max(1, Math.min(toolSchedulingPolicy.maxParallelReads, threads)), threads)
+                    : Math.max(1, Math.min(toolSchedulingPolicy.maxParallelReads, threads));
+            p1cOptions.registry = registry;
+            p1cOptions.workspace = workspace;
+            futures = new ReadWriteToolScheduler(p1cOptions)
+                    .submitFutures(calls, pool, call -> runOneTool(call, owner), null);
+        } else {
+            futures = batchScheduler.submit(calls,pool,call->runOneTool(call,owner));
+        }
         synchronized (inFlight) {
             inFlight.addAll(futures);
             if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);
