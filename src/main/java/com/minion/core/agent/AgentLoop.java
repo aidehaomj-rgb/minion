@@ -605,6 +605,12 @@ public class AgentLoop {
         this.contextManager = contextManager;
         this.workspace = workspace;
         this.session = session;
+        if (contextManager != null) {
+            contextManager.applySessionContextConfig(com.minion.core.config.SessionContextConfig.fromConfig(
+                    confirmGate != null ? confirmGate.config() : null));
+            contextManager.configureLayeredSession(session.id, null, java.nio.file.Paths.get(workspace.workDir()));
+            contextManager.setLayeredLedgerSupplier(this::actionLedger);
+        }
         ToolOutputStore.cleanupAsync(java.nio.file.Paths.get(workspace.workDir()));
         reloadChildNotifications();
         this.sessionHooks = new SessionHooks(workspace);
