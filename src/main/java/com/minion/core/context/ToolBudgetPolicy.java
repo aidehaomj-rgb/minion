@@ -113,10 +113,11 @@ public final class ToolBudgetPolicy {
         for (int v : minChars) sumMin += v;
         if (sumMin > batchCap) {
             tightBatch = true;
+            // 保底长度按「只留句柄的最小回执」算：完整回执放不下时逐级精简到分配到的字符数，整批字符数仍不超上限
             for (int i = 0; i < n; i++) {
-                String compact = buildCompact(full[i], ext[i], errCat[i], scope, tokenSrc);
-                minChars[i] = compact.length();
-                minTokens[i] = TokenCounter.estimate(compact);
+                String smallest = minCompact(ext[i]);
+                minChars[i] = smallest.length();
+                minTokens[i] = TokenCounter.estimate(smallest);
             }
         }
 
@@ -126,7 +127,7 @@ public final class ToolBudgetPolicy {
             int tokCap = singleTokCap > 0 ? singleTokCap : 0;
             if (tightBatch && allocChars[i] < minNormalChars[i]) {
                 rendered[i] = full[i].length() <= allocChars[i] ? full[i]
-                        : buildCompact(full[i], ext[i], errCat[i], scope, tokenSrc);
+                        : buildCompact(full[i], ext[i], errCat[i], scope, tokenSrc, allocChars[i]);
             } else {
                 rendered[i] = full[i].length() <= allocChars[i] && (tokCap <= 0 || TokenCounter.estimate(full[i]) <= tokCap)
                         ? full[i] : renderCapped(full[i], ext[i], errCat[i], scope, tokenSrc, allocChars[i], tokCap);
@@ -159,7 +160,10 @@ public final class ToolBudgetPolicy {
             r.nextOffset = meta != null && meta.has("nextOffset") ? meta.get("nextOffset").getAsInt() : 0;
             r.tailOffset = meta != null && meta.has("tailOffset") ? meta.get("tailOffset").getAsInt() : 0;
             r.handle = meta != null && meta.has("handle") ? meta.get("handle").getAsString() : "";
-            r.totalChars = full[i].length();
+            // 回执里的 totalChars 是按句柄读得回的长度：外置落盘时被单文件上限截断的，按实际落盘长度算
+            r.totalChars = meta != null && meta.has("totalChars") ? meta.get("totalChars").getAsInt() : full[i].length();
+            r.originalChars = meta != null && meta.has("originalChars") ? meta.get("originalChars").getAsInt() : full[i].length();
+            r.storedTruncated = meta != null && meta.has("storedTruncated") && meta.get("storedTruncated").getAsBoolean();
             r.contextChars = content.length();
             r.errorCategory = meta != null && meta.has("errorCategory") && !meta.get("errorCategory").isJsonNull()
                     ? meta.get("errorCategory").getAsString() : null;
@@ -223,10 +227,21 @@ public final class ToolBudgetPolicy {
 
     private static String buildCompact(String full, ExternalToolResultStore.ExternalResult ext, String errCat,
                                        String scope, String tokenSrc) {
+        return buildCompact(full, ext, errCat, scope, tokenSrc, Integer.MAX_VALUE);
+    }
+
+    /** 不带正文的回执。charBudget 放不下完整字段时逐级精简：先去掉定位与来源字段，再只留句柄，最后只剩空壳；
+     *  句柄留到最后是因为它是读回原文的唯一线索。返回的长度一定不超过 charBudget。 */
+    private static String buildCompact(String full, ExternalToolResultStore.ExternalResult ext, String errCat,
+                                       String scope, String tokenSrc, int charBudget) {
+        String handle = ext != null && ext.ok ? ext.handle : "";
+        boolean storedCut = ext != null && ext.ok && ext.storedTruncated;
+        int readable = readableChars(full, ext);
+
         JsonObject meta = new JsonObject();
-        meta.addProperty("handle", ext != null && ext.ok ? ext.handle : "");
-        meta.addProperty("totalChars", full.length());
-        meta.addProperty("omitted", full.length());
+        meta.addProperty("handle", handle);
+        meta.addProperty("totalChars", readable);
+        meta.addProperty("omitted", readable);
         meta.addProperty("offset", 0);
         meta.addProperty("nextOffset", 0);
         meta.addProperty("tailOffset", full.length());
@@ -234,7 +249,50 @@ public final class ToolBudgetPolicy {
         if (errCat == null) meta.add("errorCategory", null); else meta.addProperty("errorCategory", errCat);
         meta.addProperty("budgetScope", scope);
         meta.addProperty("tokenSource", tokenSrc);
+        noteStoredCut(meta, full, ext);
+        String whole = receipt(meta);
+        if (whole.length() <= charBudget) return whole;
+
+        JsonObject slim = new JsonObject();
+        slim.addProperty("handle", handle);
+        slim.addProperty("totalChars", readable);
+        slim.addProperty("omitted", readable);
+        slim.addProperty("nextOffset", 0);
+        slim.addProperty("truncated", true);
+        noteStoredCut(slim, full, ext);
+        String slimForm = receipt(slim);
+        if (slimForm.length() <= charBudget) return slimForm;
+
+        JsonObject handleOnly = new JsonObject();
+        handleOnly.addProperty("handle", handle);
+        String handleForm = receipt(handleOnly);
+        if (handleForm.length() <= charBudget) return handleForm;
+
+        String empty = receipt(new JsonObject());
+        return empty.length() <= charBudget ? empty : "";
+    }
+
+    /** 只留句柄的最小回执（整批预算吃紧时的保底长度）。 */
+    private static String minCompact(ExternalToolResultStore.ExternalResult ext) {
+        JsonObject handleOnly = new JsonObject();
+        handleOnly.addProperty("handle", ext != null && ext.ok ? ext.handle : "");
+        return receipt(handleOnly);
+    }
+
+    private static String receipt(JsonObject meta) {
         return META_BEGIN + meta.toString() + META_END;
+    }
+
+    /** 按句柄读得回的长度：外置落盘时被单文件上限截断的，按实际落盘长度算。 */
+    private static int readableChars(String full, ExternalToolResultStore.ExternalResult ext) {
+        return ext != null && ext.ok && ext.storedTruncated ? ext.totalChars : full.length();
+    }
+
+    /** 落盘时被截断的外置：回执记下原文长度并标 storedTruncated，模型不会按原文长度读到一半提前遇到 EOF。 */
+    private static void noteStoredCut(JsonObject meta, String full, ExternalToolResultStore.ExternalResult ext) {
+        if (ext == null || !ext.ok || !ext.storedTruncated) return;
+        meta.addProperty("originalChars", full.length());
+        meta.addProperty("storedTruncated", true);
     }
 
     private static String build(String full, ExternalToolResultStore.ExternalResult ext, String errCat,
@@ -249,11 +307,14 @@ public final class ToolBudgetPolicy {
         String tailText = tailPart(full, Math.min(total - headText.length(), previewChars - headText.length()));
         int head = headText.length(), tail = tailText.length();
         int tailOffset = total - tail;
-        int omitted = Math.max(0, total - head - tail);
+        boolean storedCut = ext != null && ext.ok && ext.storedTruncated;
+        int readable = readableChars(full, ext);
+        // 落盘时被截断的外置读不回结尾那段：没读到的只算落盘部分里还没显示的
+        int omitted = storedCut ? Math.max(0, readable - head) : Math.max(0, total - head - tail);
 
         JsonObject meta = new JsonObject();
         meta.addProperty("handle", ext != null && ext.ok ? ext.handle : "");
-        meta.addProperty("totalChars", total);
+        meta.addProperty("totalChars", readable);
         meta.addProperty("omitted", omitted);
         meta.addProperty("offset", head);
         meta.addProperty("nextOffset", head);
@@ -263,9 +324,11 @@ public final class ToolBudgetPolicy {
         meta.addProperty("budgetScope", scope);
         meta.addProperty("tokenSource", tokenSrc);
         meta.addProperty("originalEstimatedTokens", originalTokens);
+        noteStoredCut(meta, full, ext);
 
         StringBuilder sb = new StringBuilder(META_BEGIN.length() + 320 + head + tail + 32);
         sb.append(META_BEGIN).append(meta.toString()).append(META_END).append('\n');
+        if (storedCut) sb.append("[落盘时已按单文件上限截断：按句柄可读 ").append(readable).append(" 字符，原文 ").append(total).append(" 字符]\n");
         if (head > 0) sb.append(headText);
         if (tail > 0) { if (head > 0) sb.append(ext != null && ext.ok ? READBACK_HINT : "\n[...中间省略（原文未能外置，读不回）...]\n"); sb.append(tailText); }
         return sb.toString();
@@ -361,6 +424,9 @@ public final class ToolBudgetPolicy {
         public boolean truncated;
         public long omitted;
         public int offset, nextOffset, tailOffset, totalChars, contextChars;
+        /** 外置落盘时被单文件上限截断：originalChars 是原文长度，totalChars 是按句柄读得回的长度 */
+        public int originalChars;
+        public boolean storedTruncated;
         public String handle = "", errorCategory, budgetScope, tokenSource;
         public JsonObject toJson() {
             JsonObject o = new JsonObject();
@@ -368,12 +434,13 @@ public final class ToolBudgetPolicy {
             o.addProperty("offset", offset); o.addProperty("nextOffset", nextOffset);
             o.addProperty("tailOffset", tailOffset); o.addProperty("totalChars", totalChars);
             o.addProperty("contextChars", contextChars); o.addProperty("handle", handle);
+            o.addProperty("originalChars", originalChars); o.addProperty("storedTruncated", storedTruncated);
             if (errorCategory == null) o.add("errorCategory", null); else o.addProperty("errorCategory", errorCategory);
             o.addProperty("budgetScope", budgetScope); o.addProperty("tokenSource", tokenSource);
             return o;
         }
         static Receipt unchanged(int chars) {
-            Receipt r = new Receipt(); r.omitted = 0; r.totalChars = chars; r.contextChars = chars;
+            Receipt r = new Receipt(); r.omitted = 0; r.totalChars = chars; r.contextChars = chars; r.originalChars = chars;
             r.errorCategory = null; r.budgetScope = ""; r.tokenSource = ""; return r;
         }
     }

@@ -242,6 +242,96 @@ public class ContextToolBudgetTest {
         assertTrue(cm.readToolResultSegment("sess-proj", handle, 0, 200000).ok);
     }
 
+    /** 外置超过单文件上限被截断时，回执的 totalChars 按实际落盘长度算（原文长度另记 originalChars）并标 storedTruncated。 */
+    @Test public void truncatedExternalizationReportsTheStoredLengthAndFlagInTheReceipt() throws Exception {
+        Path root = temp.newFolder().toPath();
+        String original = mixedText("CUT_HEAD_TOKEN", "CUT_TAIL_TOKEN", 90000);
+        ExternalToolResultStore small = new ExternalToolResultStore(root, "sess-cut", 65536L, 16, 0L);
+        ExternalToolResultStore.ExternalResult ext = small.externalize("sess-cut", original, "Bash");
+        assertTrue(ext.message, ext.ok);
+        assertTrue(ext.storedTruncated);
+        ToolBudgetPolicy p = new ToolBudgetPolicy();
+        p.enabled = true; p.singleMaxChars = 2000; p.batchMaxChars = 8000;
+        List<ToolBudgetPolicy.ToolOutputItem> items = new ArrayList<ToolBudgetPolicy.ToolOutputItem>();
+        items.add(new ToolBudgetPolicy.ToolOutputItem("cut-1", "Bash", original, true, null));
+        ToolBudgetPolicy.BudgetedBatch batch = p.apply(items, small, "estimated");
+        JsonObject meta = ToolBudgetPolicy.parseReceipt(batch.contents.get(0));
+        assertNotNull(meta);
+        assertTrue("回执要标明落盘时已截断", meta.has("storedTruncated") && meta.get("storedTruncated").getAsBoolean());
+        assertEquals(ext.totalChars, meta.get("totalChars").getAsInt());
+        assertEquals(original.length(), meta.get("originalChars").getAsInt());
+        assertTrue(meta.get("totalChars").getAsInt() < original.length());
+        assertTrue(meta.get("omitted").getAsLong() > 0 && meta.get("omitted").getAsLong() <= ext.totalChars);
+        assertTrue("回执文本要说明截断", batch.contents.get(0).contains("原文 " + original.length() + " 字符"));
+        String handle = meta.get("handle").getAsString();
+        assertFalse(handle.isEmpty());
+
+        // 按 offset 读回的总长度与回执 totalChars 一致：模型不会读到一半提前遇到 EOF
+        int offset = 0, read = 0;
+        while (true) {
+            ExternalToolResultStore.ReadResult seg = small.read("sess-cut", handle, offset, 30000);
+            assertTrue(seg.errorCategory, seg.ok);
+            read += seg.content.length();
+            if (!seg.hasMore) break;
+            offset = seg.nextOffset;
+        }
+        assertEquals(meta.get("totalChars").getAsInt(), read);
+        assertEquals(read, ext.totalChars);
+
+        ToolBudgetPolicy.Receipt receipt = batch.receipts.get(0);
+        assertTrue(receipt.truncated);
+        assertEquals(ext.totalChars, receipt.totalChars);
+        assertEquals(original.length(), receipt.originalChars);
+        assertTrue(receipt.storedTruncated);
+        assertTrue(receipt.toJson().get("storedTruncated").getAsBoolean());
+        assertEquals(ext.totalChars, receipt.toJson().get("totalChars").getAsInt());
+
+        // 没被截断的外置：totalChars 就是原文长度，不标 storedTruncated
+        String fits = mixedText("FIT_HEAD", "FIT_TAIL", 9000);
+        List<ToolBudgetPolicy.ToolOutputItem> plain = new ArrayList<ToolBudgetPolicy.ToolOutputItem>();
+        plain.add(new ToolBudgetPolicy.ToolOutputItem("fit-1", "Bash", fits, true, null));
+        ToolBudgetPolicy.BudgetedBatch ok = p.apply(plain, small, "estimated");
+        JsonObject plainMeta = ToolBudgetPolicy.parseReceipt(ok.contents.get(0));
+        assertEquals(fits.length(), plainMeta.get("totalChars").getAsInt());
+        assertFalse(plainMeta.has("storedTruncated"));
+        assertFalse(ok.receipts.get(0).storedTruncated);
+        assertEquals(fits.length(), ok.receipts.get(0).totalChars);
+    }
+
+    /** batchCap 极小、工具数多时，不带正文的回执随分配到的字符数逐级精简，任何配置下整批字符数都不超上限。 */
+    @Test public void tinyBatchBudgetKeepsTheWholeBatchWithinTheCapAndKeepsHandlesWhereTheyFit() throws Exception {
+        Path root = temp.newFolder().toPath();
+        ExternalToolResultStore store = new ExternalToolResultStore(root, "sess-tiny");
+        for (int n : new int[]{2, 5, 12, 40}) {
+            for (boolean withStore : new boolean[]{true, false}) {
+                ToolBudgetPolicy p = new ToolBudgetPolicy();
+                p.enabled = true; p.singleMaxChars = 512; p.batchMaxChars = 512; p.tier = "small";
+                List<ToolBudgetPolicy.ToolOutputItem> items = new ArrayList<ToolBudgetPolicy.ToolOutputItem>();
+                for (int i = 0; i < n; i++)
+                    items.add(new ToolBudgetPolicy.ToolOutputItem("tiny-" + i, "Bash", mixedText("TINY_HEAD_" + i, "TINY_TAIL_" + i, 9000), true, null));
+                ToolBudgetPolicy.BudgetedBatch batch = p.apply(items, withStore ? store : null, "estimated");
+                long sum = 0;
+                int handles = 0;
+                for (int i = 0; i < n; i++) {
+                    String c = batch.contents.get(i);
+                    sum += c.length();
+                    assertTrue("n=" + n + " 单条不超单次上限: " + c.length(), c.length() <= p.effectiveSingleMaxChars());
+                    JsonObject meta = ToolBudgetPolicy.parseReceipt(c);
+                    if (meta != null && meta.has("handle") && !meta.get("handle").getAsString().isEmpty()) {
+                        handles++;
+                        ExternalToolResultStore.ReadResult probe = store.read("sess-tiny", meta.get("handle").getAsString(), 0, 10);
+                        assertTrue("回执给的句柄要读得回: " + probe.message, probe.ok);
+                    }
+                }
+                assertEquals(batch.totalChars, sum);
+                assertTrue("n=" + n + " store=" + withStore + " 整批 " + sum + " 超过上限 " + p.effectiveBatchMaxChars(),
+                        sum <= p.effectiveBatchMaxChars());
+                if (withStore && n <= 5) assertEquals("n=" + n + " 放得下的句柄不能丢", n, handles);
+                if (!withStore) assertEquals("没有外置存储就不该有句柄", 0, handles);
+            }
+        }
+    }
+
     private static String repeat(String s, int times) {
         StringBuilder sb = new StringBuilder(s.length() * times);
         for (int i = 0; i < times; i++) sb.append(s);
