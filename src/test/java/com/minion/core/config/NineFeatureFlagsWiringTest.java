@@ -50,16 +50,19 @@ public class NineFeatureFlagsWiringTest {
                 assertFalse(r.key + " 未生效项禁止可修改即生效", r.uiEditable);
                 assertTrue(r.key + " 未生效项标注当前版本不生效: " + r.summary, r.summary.contains("当前版本不生效"));
             }
-            if (r.status == FeatureWiringStatusCatalog.Status.EXTERNAL_WIRED_PENDING_MERGE)
-                assertTrue(r.summary.contains("由并行开发包提供运行逻辑，合并后自动生效"));
+            if ("bash.autoBackground".equals(r.key) || "bash.sessionEnv.enabled".equals(r.key)) {
+                assertEquals(FeatureWiringStatusCatalog.Status.DEFERRED_UNWIRED, r.status);
+                assertTrue(r.condition.contains("当前版本未接线，不生效（本次开发未接入 ProcessTool/后台调度）"));
+                assertFalse(r.condition.contains("合并后自动生效"));
+                assertTrue(FeatureFlags.UNWIRED.contains(r.key));
+            }
         }
         assertEquals(FeatureWiringStatusCatalog.Status.DEPRECATED_IGNORED, FeatureWiringStatusCatalog.statusOf("glob.ccSemantics"));
-
-        try {
-            FeatureWiringStatusCatalog.MERGED_TOOLS_MAX_CONCURRENCY = true;
-            assertEquals(FeatureWiringStatusCatalog.Status.WIRED, FeatureWiringStatusCatalog.statusOf("tools.maxConcurrency"));
-            assertTrue(FeatureWiringStatusCatalog.uiEditable("tools.maxConcurrency"));
-        } finally { FeatureWiringStatusCatalog.MERGED_TOOLS_MAX_CONCURRENCY = false; }
+        assertEquals(FeatureWiringStatusCatalog.Status.WIRED, FeatureWiringStatusCatalog.statusOf("tools.maxConcurrency"));
+        assertTrue(FeatureWiringStatusCatalog.uiEditable("tools.maxConcurrency"));
+        assertFalse("tools.maxConcurrency 已移出 UNWIRED", FeatureFlags.UNWIRED.contains("tools.maxConcurrency"));
+        assertTrue("tools.maxConcurrency 说明须写明 orderedConcurrency 门控前提",
+                FeatureWiringStatusCatalog.row("tools.maxConcurrency", cfg).condition.contains("tools.orderedConcurrency.enabled=true"));
     }
 
     @Test public void legacyConfigImportExportKeepsAllNineAndUnknownKeys() throws Exception {

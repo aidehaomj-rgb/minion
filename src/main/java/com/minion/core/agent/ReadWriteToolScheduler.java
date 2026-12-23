@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit;
  *       写目标未知时与一切读互斥；{@code pathAwareWrites=false} 时写与所有读互斥）。</li>
  *   <li>并发上限取 {@link Options#maxConcurrency}，或经 {@link #maxConcurrencyFromValue(String, int, int)}
  *       从 FeatureFlags 的 {@code tools.maxConcurrency} 字符串值解析（数值夹在 1..ceiling，"legacy"/非法用回落值）。
- *       本类刻意只依赖 FeatureFlags 门面而不引用 Config 类型，保持该键在 UNWIRED 目录中的既有契约由负责分支收口。</li>
+ *       本类只依赖 FeatureFlags 门面读取该键而不引用 Config 类型（集成后该键已移出 UNWIRED，受 tools.orderedConcurrency.enabled 门控）。</li>
  *   <li>回执提交严格按原始 tool_call 槽位顺序（0..n-1）经 {@link ReceiptSink} 回调，每槽最多一次；
  *       取消时未启动槽位补 {@code errorWithoutSideEffects}，已在跑槽位补明确错误（副作用待核对）并中断工作线程，
  *       迟到完成结果被忽略（不重复提交）。写失败时不自动重试，尚未启动的后续写槽位补齐未执行错误回执。</li>

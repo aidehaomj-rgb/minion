@@ -173,8 +173,8 @@ public final class ConfigFactScanner {
             boolean inConfigPackage = name.startsWith("com/minion/core/config/");
             boolean registry = inConfigPackage && name.endsWith("/Config.java") == false
                     && isRegistry(name);
-            // 只看拿得到 Config 的文件：config 包里的，或引用了 com.minion.core.config.Config 的
-            if (inConfigPackage || text.contains("core.config.Config")) facts.scannedFiles.add(name);
+            // 只看拿得到配置的文件：config 包里的，或引用了 Config / FeatureFlags 门面的（如 ReadWriteToolScheduler 经 FeatureFlags 读键）
+            if (inConfigPackage || text.contains("core.config.Config") || text.contains("core.config.FeatureFlags")) facts.scannedFiles.add(name);
             else continue;
             if (name.endsWith("core/config/Config.java")) {
                 Matcher g = GET.matcher(text);

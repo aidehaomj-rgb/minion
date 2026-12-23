@@ -8,14 +8,14 @@ import java.util.Map;
 
 /**
  * P1-D 九项原未接线配置的统一真实生效状态目录（/config、设置窗「配置状态」页、doctor 共用）。
- * 跨并行分支的 3 项只登记状态，不写执行器 / ProcessTool 业务逻辑。
+ * 集成合并后按代码真实消费情况固定：5 项 WIRED + tools.maxConcurrency 有条件 WIRED（受 tools.orderedConcurrency.enabled 门控）
+ * + bash.autoBackground / bash.sessionEnv.enabled 未接线延期（DEFERRED_UNWIRED）+ glob.ccSemantics 弃用忽略。
  */
 public final class FeatureWiringStatusCatalog {
 
     public enum Status {
         WIRED("已接线生效"),
         PARTIAL("部分接线生效"),
-        EXTERNAL_WIRED_PENDING_MERGE("由并行开发包提供运行逻辑，合并后自动生效"),
         DEFERRED_UNWIRED("未接线延期（当前版本不生效）"),
         DEPRECATED_IGNORED("已弃用忽略（当前版本不生效）");
 
@@ -23,11 +23,6 @@ public final class FeatureWiringStatusCatalog {
         Status(String label) { this.label = label; }
         public String label() { return label; }
     }
-
-    // ===== 集成合并翻转位：对应并行分支合并进主线后，把下面三行的 false 改成 true（各一行）即标为 WIRED =====
-    public static volatile boolean MERGED_TOOLS_MAX_CONCURRENCY = false;
-    public static volatile boolean MERGED_BASH_AUTO_BACKGROUND = false;
-    public static volatile boolean MERGED_BASH_SESSION_ENV = false;
 
     public static final class Row {
         public final String key, value, statusCode, statusLabel, condition, migration, summary;
@@ -66,14 +61,14 @@ public final class FeatureWiringStatusCatalog {
                 "已接入 HookSystem 超时分支：ask（默认，保持 fail-ask，headless 由调用方转 deny）| deny（超时杀进程树后直接阻断）。仅作用于超时；畸形输出与执行失败仍 fail-ask，显式 exit 2 仍阻断。",
                 "回滚：改回 ask 或删除该键即恢复 2.4.32 固定 ask 行为。"});
         m.put("tools.maxConcurrency", new String[]{
-                "由并行开发包提供运行逻辑，合并后自动生效；当前版本不生效（P1-C 并发执行器分支接入）。合并前本分支不改线程池或波次宽度。",
-                "迁移：保留 tools.maxConcurrency 旧值即可；合并前不要把线程数调大当成已生效。"});
+                "已接线；开启 tools.orderedConcurrency.enabled=true 后由 ReadWriteToolScheduler 按该上限并行（经 FeatureFlags 读取，支持 legacy 回落或正整数并夹在 1..ceiling），默认 tools.orderedConcurrency.enabled=false 走旧 ToolBatchScheduler 调度路径（此时该值不生效）。",
+                "迁移：保留 tools.maxConcurrency 旧值即可（默认 legacy 沿用原线程池/波次宽度）；回滚：设回 legacy 或保持 tools.orderedConcurrency.enabled=false。"});
         m.put("bash.autoBackground", new String[]{
-                "由并行开发包提供运行逻辑，合并后自动生效；当前版本不生效（P1-A ProcessTool 分支接入）。合并前命令超时不会自动转后台，需显式 run_in_background=true。",
-                "迁移：保留旧键值即可；合并前后台执行用 Bash run_in_background=true + TaskOutput。"});
+                "当前版本未接线，不生效（本次开发未接入 ProcessTool/后台调度）：命令超时不会自动转后台，需显式传 Bash 的 run_in_background=true（由 TaskOutput/TaskStop 管理）。",
+                "迁移：保留旧键值即可，导入兼容不丢值不报错；后台执行用 Bash run_in_background=true + TaskOutput。"});
         m.put("bash.sessionEnv.enabled", new String[]{
-                "由并行开发包提供运行逻辑，合并后自动生效；当前版本不生效（P1-A ProcessTool 分支接入）。合并前 export 环境变量不跨 Bash 调用保留。",
-                "迁移：保留旧键值即可；跨命令环境可用 bash.snapshot.enabled=true 或单条命令内 export A=1 && ...。"});
+                "当前版本未接线，不生效（本次开发未接入 ProcessTool/后台调度）：export 环境变量不跨 Bash 调用保留。",
+                "迁移：保留旧键值即可，导入兼容不丢值不报错；跨命令环境可用 bash.snapshot.enabled=true 或单条命令内 export A=1 && ...。"});
         m.put("mcp.trustedConcurrencyServers", new String[]{
                 "已接线为 MCP parallelSafe 的候选 server 白名单（逗号分隔）：非空时 server 必须在名单内；无论名单是否包含，仍须 mcp-readonly-trust.json 登记授予 parallelSafe=true 且连接身份、工具版本（登记时）、schema 指纹全部匹配。未登记或指纹漂移一律不授予并发；readOnly 不受此白名单影响。",
                 "回滚：清空 mcp.trustedConcurrencyServers 只取消白名单收窄（仍受信任目录约束）；要全部恢复串行请移除信任文件中 parallelSafe=true 的登记。"});
@@ -93,18 +88,15 @@ public final class FeatureWiringStatusCatalog {
 
     public static Status statusOf(String key) {
         if (key == null) return Status.DEFERRED_UNWIRED;
-        if ("tools.maxConcurrency".equals(key))
-            return MERGED_TOOLS_MAX_CONCURRENCY ? Status.WIRED : Status.EXTERNAL_WIRED_PENDING_MERGE;
-        if ("bash.autoBackground".equals(key))
-            return MERGED_BASH_AUTO_BACKGROUND ? Status.WIRED : Status.EXTERNAL_WIRED_PENDING_MERGE;
-        if ("bash.sessionEnv.enabled".equals(key))
-            return MERGED_BASH_SESSION_ENV ? Status.WIRED : Status.EXTERNAL_WIRED_PENDING_MERGE;
+        if ("tools.maxConcurrency".equals(key)) return Status.WIRED;
+        if ("bash.autoBackground".equals(key) || "bash.sessionEnv.enabled".equals(key))
+            return Status.DEFERRED_UNWIRED;
         if ("glob.ccSemantics".equals(key)) return Status.DEPRECATED_IGNORED;
         if (NINE_KEYS.contains(key)) return Status.WIRED;
         return FeatureFlags.UNWIRED.contains(key) ? Status.DEFERRED_UNWIRED : Status.WIRED;
     }
 
-    /** 未接线延期 / 弃用忽略 / 并行待合并项在状态页均禁止编辑；合并翻转位改为 true 后自动放开 */
+    /** 未接线延期 / 弃用忽略项在状态页禁止编辑（uiEditable=false） */
     public static boolean uiEditable(String key) { return statusOf(key) == Status.WIRED; }
 
     public static String statusLabel(String key) { return statusOf(key).label(); }
@@ -140,7 +132,7 @@ public final class FeatureWiringStatusCatalog {
                 + "；生效条件/范围：" + r.condition + " 迁移与回滚：" + r.migration;
     }
 
-    /** FeatureFlags.render 行尾后缀与说明：已接线键附状态说明，未接线/外部/弃用键给出明确原因（由 render 拼接）。 */
+    /** FeatureFlags.render 行尾后缀与说明：已接线键附状态说明，未接线/弃用键给出明确原因（由 render 拼接）。 */
     public static String renderSuffix(String key, boolean featureFlagsWired) {
         if (!isNine(key)) return featureFlagsWired ? "" : "  [未接线：设了不生效]";
         Status st = statusOf(key);
@@ -153,6 +145,7 @@ public final class FeatureWiringStatusCatalog {
         if ("mcp.trustedConcurrencyServers".equals(key)) return "白名单候选范围，仍须信任目录 parallelSafe 证明";
         if ("skills.shellInjection".equals(key)) return "安全默认 false 关闭，开启仍需审批与信任";
         if ("session.cleanupPeriodDays".equals(key)) return "默认 0 不清理，>0 才按天数清理过期会话";
+        if ("tools.maxConcurrency".equals(key)) return "受 tools.orderedConcurrency.enabled 门控，默认 false 走旧调度";
         return statusLabel(key);
     }
 

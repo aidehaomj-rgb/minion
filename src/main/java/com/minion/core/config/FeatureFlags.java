@@ -190,15 +190,16 @@ public final class FeatureFlags {
      * <ul>
      *   <li>P1-D 已接线 5 项（hooks.enabled、hooks.timeoutBehavior、mcp.trustedConcurrencyServers、skills.shellInjection、
      *       session.cleanupPeriodDays）已移出本集合，真实生效条件统一见 {@link FeatureWiringStatusCatalog}；</li>
-     *   <li>tools.maxConcurrency / bash.autoBackground / bash.sessionEnv.enabled：仍在 UNWIRED（本分支运行期未消费），
-     *       状态标为 EXTERNAL_WIRED_PENDING_MERGE，由 P1-C/P1-A 并行分支提供运行逻辑；</li>
+     *   <li>tools.maxConcurrency：已移出 UNWIRED（P1-C ReadWriteToolScheduler.maxConcurrencyFromFlags 经 FeatureFlags.value 消费，
+     *       受 tools.orderedConcurrency.enabled 门控，默认 false 走旧 ToolBatchScheduler 路径）；</li>
+     *   <li>bash.autoBackground / bash.sessionEnv.enabled：集成合并后仍无生产消费点，保持 UNWIRED（DEFERRED_UNWIRED 延期未生效）；</li>
      *   <li>glob.ccSemantics：明确弃用忽略（DEPRECATED_IGNORED），保留兼容导入。</li>
      *   <li>recovery.autoRetry.maxAttempts / recovery.ticketQuery.timeoutMs：生产只做账本观测、Esc 宿主事实提示与人工核对入口，
      *       不自动查票、不自动重发非幂等动作（P2-1 裁决）；getter 仅为测试/预留保留，生产无调用。</li>
      * </ul>
      */
     static final java.util.Set<String> UNWIRED = Collections.unmodifiableSet(new java.util.HashSet<String>(
-            java.util.Arrays.asList("tools.maxConcurrency", "bash.autoBackground", "bash.sessionEnv.enabled",
+            java.util.Arrays.asList("bash.autoBackground", "bash.sessionEnv.enabled",
                     "glob.ccSemantics", "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs")));
 
     /** 这个开关有没有读取点（{@link #UNWIRED} 里的没有：设了不生效） */

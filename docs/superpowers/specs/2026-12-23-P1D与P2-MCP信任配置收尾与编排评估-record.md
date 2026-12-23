@@ -389,3 +389,11 @@ C++ helper 原型**立项门槛（全部同时满足，且在 Win7 SP1 x64 实�
 - 浏览器内网闭环（Chrome 109 独立 profile 的 OA 表单、跨 tab 采集、下载稳定与接管）未在本批起真实 Chrome 验证：新增测试全部用 fake/stub 工具与 `BrowserFlowRunner`/`ComputerBatch` 替身，符合「不弹真浏览器、不抢桌面焦点」要求；真实浏览器 L3 验收仍需在 Win7/Chrome 109 环境执行。
 - code mode 的 LLM 轮次与脚本内行为属于**确定性策略模型推导**，不是真实内网模型实测（两个内网模型档各 3 次复测未做）；真实内网模型数据出来之前，通用 code mode 结论保持「不立项通用解释环境」。
 - P1-C / P1-A 三个外部配置项运行逻辑未在本分支合并验证；`FeatureWiringStatusCatalog` 已留单行翻转位。
+
+### 集成后实测核对更正（2026-12-23 P1/P2 三分支集成合并，覆盖上文 §2.2/§2.3 的待合并预期）
+
+上文 §2.2、§2.3 与「4.3 未实测项」中关于「3 项由并行开发包提供运行逻辑，合并后自动生效」「翻转 MERGED_* 布尔位即生效」的表述是 P1-D 单分支开发阶段的预期，**不是三分支合并后的真实运行事实**。三分支（P1-A+B、P1-C、P1-D+P2）实际合并进 `zhangminjie/p1p2-integration` 后逐项核对代码消费点并实测，结论更正如下（历史章节保留不删，以本更正为准）：
+
+1. **`tools.maxConcurrency`：已接线（有条件生效，`WIRED`）**。P1-C 的 `AgentLoop.dispatchToolBatch` 在 `orderedConcurrencyEnabled=true` 分支调用 `ReadWriteToolScheduler.maxConcurrencyFromFlags(new FeatureFlags(config), fallback, threads)`，经 `FeatureFlags.value("tools.maxConcurrency")` 实际读取该键；出厂默认 `tools.orderedConcurrency.enabled=false` 时走旧 `ToolBatchScheduler` 路径，此时该值不改变并发行为。已从 `FeatureFlags.UNWIRED` 移出（UNWIRED 由 6 项减为 5 项），`FeatureWiringStatusCatalog` 固定返回 `WIRED`（`shortScope` 明确标注受 `tools.orderedConcurrency.enabled` 门控），移除 `MERGED_TOOLS_MAX_CONCURRENCY` 易变翻转字段。
+2. **`bash.autoBackground` 与 `bash.sessionEnv.enabled`：未接线延期（`DEFERRED_UNWIRED`），本次合并未生效**。合并后用 `git grep` 核查 `src/main/java` 全库，二者除 `FeatureFlags` 目录登记与状态目录文案外无任何生产读取点（`SessionContextConfig` 注释亦明确刻意不读二者），P1-A 的 `ProcessSessionManager`/`ProcessTool` 只消费 `bash.session.cursor.enabled` 等会话参数，**并未接入超时自动转后台或跨命令环境保留**。因此绝不能标为 `WIRED`，也不再保留「合并后自动生效」文案：`FeatureWiringStatusCatalog` 固定返回已有的 `Status.DEFERRED_UNWIRED`（「未接线延期（当前版本不生效）」），`uiEditable=false` 禁止编辑，文案明确写「当前版本未接线，不生效（本次开发未接入 ProcessTool/后台调度）」，二者继续保留在 `FeatureFlags.UNWIRED` 与 `UnwiredFlagCatalog` 中；`ConfigMigration` 导入导出与 `Config.set` 原样保留旧值不报错。
+3. **`MERGED_*` 三个静态可变翻转开关已删除**：`statusOf` 直接按代码事实返回固定枚举，不再存在运行期把未接线项翻成 WIRED 的后门。集成后九项分布为：5 项 `WIRED`（`hooks.enabled`、`hooks.timeoutBehavior`、`mcp.trustedConcurrencyServers`、`skills.shellInjection`、`session.cleanupPeriodDays`）+ 1 项有条件 `WIRED`（`tools.maxConcurrency`）+ 2 项 `DEFERRED_UNWIRED`（`bash.autoBackground`、`bash.sessionEnv.enabled`）+ 1 项 `DEPRECATED_IGNORED`（`glob.ccSemantics`）。

@@ -86,6 +86,7 @@ public final class ConfigMigration {
                 + "九项旧键全部兼容保留（未知/弃用键导入与 Config.set 均不删行）。单项回滚：hooks.timeoutBehavior 改回 ask；"
                 + "删除 hooks.enabled 显式行恢复项目 hook 旧行为；mcp.trustedConcurrencyServers 清空（信任目录全删或删 mcp-readonly-trust.json 即恢复 MCP 恒 false）；"
                 + "skills.shellInjection 设 false；session.cleanupPeriodDays 设 0；tools.batch.extendedSchema.enabled 设 false；"
-                + "3 个并行待合并项与 glob.ccSemantics 保留原值即可，回滚到 2.4.32 同样忽略。";
+                + "bash.autoBackground、bash.sessionEnv.enabled 两个未接线延期项与 glob.ccSemantics 保留原值即可（当前版本均不生效）；"
+                + "tools.maxConcurrency 仅在 tools.orderedConcurrency.enabled=true 时生效，设 legacy 或关闭该开关即回滚。";
     }
 }

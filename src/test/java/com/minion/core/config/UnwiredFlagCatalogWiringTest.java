@@ -20,8 +20,9 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 /**
- * C4 + P1-D：原 11 个 UNWIRED 键中 5 项已由 P1-D 真实接线（移出 UNWIRED），剩 6 项在 UNWIRED（3 项并行待合并
- * EXTERNAL_WIRED_PENDING_MERGE、1 项 glob 弃用、2 项 P0-A 预留）。本类核对真实展示入口的状态与迁移说明。
+ * C4 + P1-D + 集成核对：原 UNWIRED 键中 P1-D 真实接线 5 项、P1-C 提供运行逻辑的 tools.maxConcurrency 在集成后移出 UNWIRED，
+ * 剩 5 项在 UNWIRED（bash.autoBackground / bash.sessionEnv.enabled 两项 DEFERRED_UNWIRED 延期未接线、1 项 glob 弃用、2 项 P0-A 预留）。
+ * 本类核对真实展示入口的状态与迁移说明。
  */
 public class UnwiredFlagCatalogWiringTest {
 
@@ -36,11 +37,11 @@ public class UnwiredFlagCatalogWiringTest {
             "hooks.enabled", "hooks.timeoutBehavior", "mcp.trustedConcurrencyServers",
             "skills.shellInjection", "session.cleanupPeriodDays"
     };
-    private static final String[] EXTERNAL_3 = {
-            "tools.maxConcurrency", "bash.autoBackground", "bash.sessionEnv.enabled"
+    private static final String[] DEFERRED_2 = {
+            "bash.autoBackground", "bash.sessionEnv.enabled"
     };
-    private static final String[] EXPECTED_6_UNWIRED = {
-            "tools.maxConcurrency", "bash.autoBackground", "bash.sessionEnv.enabled",
+    private static final String[] EXPECTED_5_UNWIRED = {
+            "bash.autoBackground", "bash.sessionEnv.enabled",
             "glob.ccSemantics", "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs"
     };
 
@@ -52,8 +53,8 @@ public class UnwiredFlagCatalogWiringTest {
             assertFalse(key, UnwiredFlagCatalog.replacement(key).trim().isEmpty());
         }
         assertEquals(FeatureFlags.UNWIRED.size(), UnwiredFlagCatalog.describeAll(null).size());
-        assertEquals("UNWIRED 目录现有 6 个键（3 外部待合并 + glob 弃用 + 2 P0-A 预留）", 6, FeatureFlags.UNWIRED.size());
-        for (String key : EXPECTED_6_UNWIRED) {
+        assertEquals("UNWIRED 目录现有 5 个键（2 项延期未接线 + glob 弃用 + 2 P0-A 预留）", 5, FeatureFlags.UNWIRED.size());
+        for (String key : EXPECTED_5_UNWIRED) {
             assertFalse("应在 UNWIRED 中: " + key, FeatureFlags.wired(key));
             assertTrue(UnwiredFlagCatalog.isUnwired(key));
         }
@@ -62,6 +63,9 @@ public class UnwiredFlagCatalogWiringTest {
             assertFalse(UnwiredFlagCatalog.isUnwired(key));
             assertEquals(FeatureWiringStatusCatalog.Status.WIRED, FeatureWiringStatusCatalog.statusOf(key));
         }
+        assertTrue("tools.maxConcurrency 已接线，不得留在 UNWIRED", FeatureFlags.wired("tools.maxConcurrency"));
+        assertFalse(UnwiredFlagCatalog.isUnwired("tools.maxConcurrency"));
+        assertEquals(FeatureWiringStatusCatalog.Status.WIRED, FeatureWiringStatusCatalog.statusOf("tools.maxConcurrency"));
         assertFalse(UnwiredFlagCatalog.isUnwired("hooks.disableAll"));
         assertEquals("", UnwiredFlagCatalog.statusLabel("hooks.disableAll"));
     }
@@ -72,20 +76,26 @@ public class UnwiredFlagCatalogWiringTest {
         c.set("hooks.enabled", "false");
         FeatureFlags flags = new FeatureFlags(c);
 
-        for (String key : EXPECTED_6_UNWIRED) {
+        for (String key : EXPECTED_5_UNWIRED) {
             String filtered = flags.render(key);
             assertTrue(key, filtered.contains(key));
             assertTrue(key + " UNWIRED 渲染须含说明: " + filtered,
                     UnwiredFlagCatalog.describeForAdmin(key, c).contains("未接线不生效"));
             assertNotNull(UnwiredFlagCatalog.replacement(key));
         }
-        for (String key : EXTERNAL_3) {
+        for (String key : DEFERRED_2) {
             String view = flags.render(key);
-            assertTrue(view, view.contains("由并行开发包提供运行逻辑，合并后自动生效"));
+            assertTrue(view, view.contains("未接线延期"));
             assertTrue(view, view.contains("当前版本不生效"));
-            assertTrue(view, view.contains("EXTERNAL_WIRED_PENDING_MERGE"));
-            assertFalse("并行待合并项在本状态页不可编辑", FeatureWiringStatusCatalog.uiEditable(key));
+            assertTrue(view, view.contains("本次开发未接入 ProcessTool/后台调度"));
+            assertTrue(view, view.contains("DEFERRED_UNWIRED"));
+            assertFalse("延期未接线项不得出现合并后自动生效误导文案: " + view, view.contains("合并后自动生效"));
+            assertFalse("延期未接线项在本状态页不可编辑", FeatureWiringStatusCatalog.uiEditable(key));
         }
+        String maxConcView = flags.render("tools.maxConcurrency");
+        assertTrue(maxConcView, maxConcView.contains("已接线生效"));
+        assertTrue(maxConcView, maxConcView.contains("tools.orderedConcurrency.enabled=true"));
+        assertFalse(maxConcView.contains("合并后自动生效"));
         String globView = flags.render("glob.ccSemantics");
         assertTrue(globView, globView.contains("弃用") && globView.contains("当前版本不生效"));
         assertFalse(FeatureWiringStatusCatalog.uiEditable("glob.ccSemantics"));
@@ -128,7 +138,8 @@ public class UnwiredFlagCatalogWiringTest {
                 assertTrue(unwiredLine, unwiredLine.contains("未接线不生效"));
                 assertTrue(unwiredLine, unwiredLine.contains("hooks.disableAll=true"));
                 assertFalse("我们的 doctor 行本身不应为探测失败", unwiredLine.contains("[失败]"));
-                for (String key : EXPECTED_6_UNWIRED) assertTrue("doctor 行应点名 UNWIRED 键 " + key, unwiredLine.contains(key));
+                for (String key : EXPECTED_5_UNWIRED) assertTrue("doctor 行应点名 UNWIRED 键 " + key, unwiredLine.contains(key));
+                assertFalse("doctor UNWIRED 行不得再把已接线的 tools.maxConcurrency 列为未接线", unwiredLine.contains("tools.maxConcurrency"));
 
                 String nineLine = lineContaining(doctor, "九项配置生效状态");
                 assertNotNull("doctor 应输出九项配置生效状态行", nineLine);
