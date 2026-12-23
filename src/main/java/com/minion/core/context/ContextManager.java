@@ -849,7 +849,8 @@ public class ContextManager {
         LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, externalToolResultStore);
         LayeredCompactor.Result r = compactor.compact(messages, layeredOptions, extraLayeredFacts, taskState, objective, forceFull);
         lastLayeredResult = r;
-        lastCompressAttempted = r.compressedPrefixCount > 0 || forceFull;
+        boolean microReduced = r.externalizedOldResults > 0 || r.foldedDuplicates > 0;
+        lastCompressAttempted = r.compressedPrefixCount > 0 || forceFull || microReduced;
         compressionAborted = false;
         lastCompressedPrefixCount.set(r.stage.equals("full") ? Math.max(0, Math.min(messages.size(), r.compressedPrefixCount)) : 0);
         clearObservedRequestTokens();

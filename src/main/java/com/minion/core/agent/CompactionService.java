@@ -30,8 +30,9 @@ final class CompactionService {
     List<Message> compressSnapshot(List<Message> history,boolean recovery){
         CompactionTicket ticket=new CompactionTicket(host,history);compactionTicket.set(ticket);
         String state=host.session().taskState.render(host.session().todos),objective=host.session().taskState.objective;
+        // 分层压缩按阈值判定：微压缩后仍达到完整摘要线才升级完整摘要，否则保留全部消息只外置旧的大结果
         if(!recovery&&ticket.context.layeredCompactionEnabled())
-            return ticket.context.compressLayered(history,state,objective,true);
+            return ticket.context.compressLayered(history,state,objective,false);
         return recovery?ticket.context.compressForRecovery(history,state,objective):ticket.context.compress(history,state,objective);
     }
     /** 自动恢复压缩（服务端超限 / 反复首 token 超时）：只概括最新的一段历史，一次请求；更早的随采纳归档。

@@ -2,6 +2,8 @@ package com.minion.core.agent;
 
 import com.google.gson.JsonObject;
 import com.minion.core.context.ContextManager;
+import com.minion.core.context.LayeredCompactor;
+import com.minion.core.context.StructuredCheckpoint;
 import com.minion.core.llm.FakeLlmClient;
 import com.minion.core.llm.LlmClient;
 import com.minion.core.llm.Message;
@@ -423,5 +425,119 @@ public class CompactionServiceFenceTest {
         assertEquals(Arrays.asList(true, false, true, false), h.compressing);
         assertEquals(2, h.statsPushed);                                      // 压没成都推送统计
         assertEquals(2, h.session.messages.size());
+    }
+
+    // ---------- 分层压缩的生产自动入口：按阈值决定微压缩还是完整摘要（P1-1） ----------
+
+    private static String filler(int chars, char c) {
+        char[] b = new char[chars]; Arrays.fill(b, c); return new String(b);
+    }
+
+    private static int countWhere(List<Message> messages, java.util.function.Predicate<Message> test) {
+        int n = 0;
+        for (Message m : messages) if (test.test(m)) n++;
+        return n;
+    }
+
+    private static int countContent(List<Message> messages, String content) {
+        return countWhere(messages, m -> content.equals(m.content));
+    }
+
+    private static int countFactBlocks(List<Message> messages) {
+        return countWhere(messages, m -> m.content != null && m.content.startsWith(LayeredCompactor.FACT_BLOCK_HEADER));
+    }
+
+    /** 分层压缩开启的真实上下文管理器（窗口很小）+ 五轮大回执工具调用，回执都落在保留窗之外。 */
+    private FakeHost layeredHost(int fullTriggerTokens) throws Exception {
+        FakeHost h = new FakeHost(tmp.newFolder().getPath());
+        ContextManager cm = new ContextManager(20000, .8, 24, h.llmClient(), 0);
+        com.minion.core.config.SessionContextConfig cfg = new com.minion.core.config.SessionContextConfig();
+        cfg.layeredCompactionEnabled = true;
+        cfg.layeredFullTriggerTokens = fullTriggerTokens;
+        cfg.layeredKeepRecentMessages = 2;
+        cm.applySessionContextConfig(cfg);
+        cm.configureLayeredSession(h.session.id, null, new java.io.File(h.dir).toPath());
+        h.contextManager = cm;
+        h.session.taskState.begin("当前任务", true);
+        h.session.messages.add(Message.realUser("当前任务"));
+        for (int i = 0; i < 5; i++) {
+            com.minion.core.llm.ToolCall tc = new com.minion.core.llm.ToolCall();
+            tc.id = "auto-" + i; tc.name = "Read"; tc.type = "function"; tc.arguments = "{}";
+            Message call = Message.assistant("第 " + i + " 轮");
+            call.toolCalls = new ArrayList<com.minion.core.llm.ToolCall>(Collections.singletonList(tc));
+            h.session.messages.add(call);
+            h.session.messages.add(Message.toolResult(tc.id, "Read", "BIG_" + i + " " + filler(30000, (char) ('a' + i)), true));
+        }
+        return h;
+    }
+
+    @Test public void layeredAutoCompactBelowTheFullThresholdKeepsEveryMessageAndIsAdoptable() throws Exception {
+        FakeHost h = layeredHost(20000);
+        ContextManager cm = (ContextManager) h.contextManager;
+        List<Message> before = h.session.messages;
+        int beforeTokens = cm.estimate(before);
+        CompactionService service = new CompactionService(h);
+
+        List<Message> micro = service.compressSnapshot(before, false);
+        assertEquals("微压缩后不到完整摘要阈值，生产入口不该强制全量", "micro", cm.lastLayeredResult().stage);
+        assertNull(StructuredCheckpoint.validate(micro));                  // 生产采纳闸要求有结构化摘要
+        int afterTokens = cm.estimate(micro);
+        assertTrue("after=" + afterTokens + " before=" + beforeTokens, afterTokens < beforeTokens);
+        // 不删消息：用户原话与五条 tool_call / 回执都还在，且各只有一份
+        assertEquals(1, countContent(micro, "当前任务"));
+        List<String> declared = new ArrayList<String>(), answered = new ArrayList<String>();
+        for (Message m : micro) {
+            if (m.toolCalls != null) for (com.minion.core.llm.ToolCall c : m.toolCalls) declared.add(c.id);
+            if (m.role == Message.Role.TOOL) answered.add(m.toolCallId);
+        }
+        assertEquals(java.util.Arrays.asList("auto-0", "auto-1", "auto-2", "auto-3", "auto-4"), declared);
+        assertEquals(declared, answered);
+        assertEquals(1, countFactBlocks(micro));
+        assertEquals(1, countWhere(micro, m -> m.summary));
+        for (Message m : micro)
+            if ("当前任务".equals(m.content))
+                assertSame("最新用户原话保留原对象，采纳时不会再挂一份", before.get(0), m);
+
+        assertTrue(String.valueOf(h.warnings), service.adoptCompaction(before, micro));
+        assertEquals("当前任务", 1, countContent(h.session.messages, "当前任务"));
+        assertEquals(1, countFactBlocks(h.session.messages));
+        assertTrue(cm.estimate(h.session.messages) < beforeTokens);
+
+        // 采纳后再压一次：旧强事实块的事实已并入新块，块数与摘要数都不累积
+        List<Message> again = service.compressSnapshot(h.session.messages, false);
+        assertEquals("micro", cm.lastLayeredResult().stage);
+        assertEquals(1, countFactBlocks(again));
+        assertEquals(1, countWhere(again, m -> m.summary));
+        assertEquals(1, countContent(again, "当前任务"));
+    }
+
+    @Test public void layeredAutoCompactAtTheFullThresholdUpgradesToFullSummary() throws Exception {
+        FakeHost h = layeredHost(1);
+        ContextManager cm = (ContextManager) h.contextManager;
+        List<Message> before = h.session.messages;
+        CompactionService service = new CompactionService(h);
+
+        List<Message> full = service.compressSnapshot(before, false);
+        assertEquals("full", cm.lastLayeredResult().stage);
+        assertNull(StructuredCheckpoint.validate(full));
+        assertTrue(service.adoptCompaction(before, full));
+        assertEquals(1, countContent(h.session.messages, "当前任务"));
+    }
+
+    @Test public void layeredAutoCompactDecisionAdoptsTheMicroResultThroughTheProductionPath() throws Exception {
+        FakeHost h = layeredHost(20000);
+        ContextManager cm = (ContextManager) h.contextManager;
+        List<Message> original = h.session.messages;
+        int beforeTokens = cm.estimate(original);
+        assertTrue("窗口小到会触发自动压缩: " + beforeTokens + "/" + cm.autoCompressAtTokens(), cm.shouldCompress(original));
+
+        assertFalse(new CompactionService(h).maybeAutoCompact(beforeTokens));
+        assertNotSame(original, h.session.messages);
+        assertEquals("micro", cm.lastLayeredResult().stage);
+        assertTrue(cm.estimate(h.session.messages) + " < " + beforeTokens, cm.estimate(h.session.messages) < beforeTokens);
+        assertEquals(1, countContent(h.session.messages, "当前任务"));
+        assertEquals(1, countFactBlocks(h.session.messages));
+        assertTrue(h.handoffPending);
+        assertTrue(h.warnings.toString().contains("正在自动压缩"));
     }
 }

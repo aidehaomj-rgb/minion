@@ -125,12 +125,25 @@ public final class LayeredCompactor {
 
         Result out = micro;
         if (!full) {
-            // 微压缩已收敛但仍可附加受保护强事实块（若尚未在保留区中出现）
-            List<Message> body = new ArrayList<Message>();
-            for (Message m : microMessages) if (!m.summary) body.add(m);
-            Message factBlock = renderFactBlock(facts, opts);
-            // 微压缩保留全部原消息，不插 summary 消息，供直接调用；若走了压缩主入口由 compactFull 负责摘要
-            out.messages = ensureWireLegal(withSystemFirst(microMessages, factBlock));
+            // 微压缩不删消息。上一代的强事实块已并入 facts，这里换成新的一份；控制块紧跟 system / 摘要，
+            // 其余消息次序不动（首条用户指令的位置不变，控制块也不充当新的用户要求）
+            List<Message> kept = new ArrayList<Message>();
+            boolean hasSummary = false;
+            for (Message m : microMessages) {
+                if (m.content != null && m.content.startsWith(FACT_BLOCK_HEADER)) continue;
+                if (m.summary) hasSummary = true;
+                kept.add(m);
+            }
+            int systemCount = 0;
+            while (systemCount < kept.size() && kept.get(systemCount).role == Message.Role.SYSTEM) systemCount++;
+            int at = systemCount;
+            while (at < kept.size() && kept.get(at).summary) at++;
+            kept.add(at, renderFactBlock(facts, opts));
+            if (!hasSummary) kept.add(systemCount, buildSummaryMessage(
+                    microSummary(facts, micro.externalizedOldResults + micro.foldedDuplicates, latestUserText(facts, objective, source)),
+                    objective, latestUserText(facts, objective, source)));
+            out.messages = ensureWireLegal(kept);
+            restoreLatestUserInstance(out.messages, source);
             out.stage = "micro";
             out.compressedPrefixCount = 0;
             out.afterTokens = TokenCounter.estimateMessages(out.messages);
@@ -193,6 +206,7 @@ public final class LayeredCompactor {
         assembled.addAll(tail);
 
         List<Message> legal = ensureWireLegal(assembled);
+        restoreLatestUserInstance(legal, source);
         out.messages = legal;
         out.stage = "full";
         out.compressedPrefixCount = keepFrom;
@@ -546,20 +560,12 @@ public final class LayeredCompactor {
             s.append("- ").append(sanitizeValue(line.replace("\n", " "))).append('\n');
         }
         if (n == 0) s.append("已处理 ").append(prefix.size()).append(" 条历史消息，原文已归档。\n");
-        s.append(CHECKPOINT_FIELDS[2]).append('\n');
-        if (facts.pending.isEmpty() && facts.unknown.isEmpty()) s.append("按最新用户要求继续推进；无显式未决审批。\n");
-        for (String p : facts.pending) s.append("- 待确认/审批: ").append(sanitizeValue(p.replace("\n", " "))).append('\n');
-        for (String u : facts.unknown) s.append("- 未核实外部动作: ").append(sanitizeValue(u.replace("\n", " "))).append('\n');
+        s.append(CHECKPOINT_FIELDS[2]).append('\n').append(openItems(facts));
         s.append(CHECKPOINT_FIELDS[3]).append('\n');
         s.append("采用分层压缩与强事实保护；冲突要求以最新用户修订为准，被撤回授权不得恢复。\n");
         s.append(CHECKPOINT_FIELDS[4]).append('\n');
         s.append("外置工具结果句柄见上下文内 ").append(ToolBudgetPolicy.META_BEGIN).append(" 回执；原始历史已归档于会话记录。\n");
-        s.append(CHECKPOINT_FIELDS[5]).append('\n');
-        if (facts.errors.isEmpty()) s.append("无（或见强事实错误区）。\n");
-        else {
-            int i = 0;
-            for (String e : facts.errors) { if (i++ >= 20) break; s.append("- ").append(sanitizeValue(e.replace("\n", " "))).append('\n'); }
-        }
+        s.append(CHECKPOINT_FIELDS[5]).append('\n').append(failedAttempts(facts));
         s.append(CHECKPOINT_FIELDS[6]).append('\n');
         s.append("继续执行最新用户修订，先只读核对未知副作用与待确认事项，不盲目重放已发出动作。\n");
         s.append(CHECKPOINT_FIELDS[7]).append('\n');
@@ -568,6 +574,45 @@ public final class LayeredCompactor {
         if (StructuredCheckpoint.validate(Collections.singletonList(summaryPreview(result, objective, latest))) != null)
             return s.toString();
         return result;
+    }
+
+    /** 微压缩阶段的确定性八字段摘要：不删历史消息，只交代本次外置 / 折叠了多少条，供采纳闸的结构化检查点校验。 */
+    private String microSummary(FactBundle facts, int reducedCount, String latest) {
+        StringBuilder s = new StringBuilder();
+        s.append(CHECKPOINT_FIELDS[0]).append('\n').append(emptyFallback(latest)).append('\n');
+        s.append(CHECKPOINT_FIELDS[1]).append('\n');
+        s.append("历史消息全部保留在上下文中（微压缩不删消息）；已完成证据见强事实区「关键事实与已完成证据」。\n");
+        s.append(CHECKPOINT_FIELDS[2]).append('\n').append(openItems(facts));
+        s.append(CHECKPOINT_FIELDS[3]).append('\n');
+        s.append("本次只做微压缩：").append(reducedCount).append(" 条旧的大体积 / 重复工具结果已外置为句柄或折叠，")
+                .append("外置的原文可按句柄分段读回；冲突要求以最新用户修订为准，被撤回授权不得恢复。\n");
+        s.append(CHECKPOINT_FIELDS[4]).append('\n');
+        s.append("外置工具结果句柄见上下文内 ").append(ToolBudgetPolicy.META_BEGIN).append(" 回执；被外置的原文同时归档于会话记录。\n");
+        s.append(CHECKPOINT_FIELDS[5]).append('\n').append(failedAttempts(facts));
+        s.append(CHECKPOINT_FIELDS[6]).append('\n');
+        s.append("继续执行最新用户修订，先只读核对未知副作用与待确认事项，不盲目重放已发出动作。\n");
+        s.append(CHECKPOINT_FIELDS[7]).append('\n');
+        s.append("外部业务系统最终效果以只读票据/人工核对为准，不凭进程退出推断成功。\n");
+        return s.toString();
+    }
+
+    private static String openItems(FactBundle facts) {
+        StringBuilder s = new StringBuilder();
+        if (facts.pending.isEmpty() && facts.unknown.isEmpty()) s.append("按最新用户要求继续推进；无显式未决审批。\n");
+        for (String p : facts.pending) s.append("- 待确认/审批: ").append(sanitizeValue(p.replace("\n", " "))).append('\n');
+        for (String u : facts.unknown) s.append("- 未核实外部动作: ").append(sanitizeValue(u.replace("\n", " "))).append('\n');
+        return s.toString();
+    }
+
+    private static String failedAttempts(FactBundle facts) {
+        StringBuilder s = new StringBuilder();
+        if (facts.errors.isEmpty()) {
+            s.append("无（或见强事实错误区）。\n");
+        } else {
+            int i = 0;
+            for (String e : facts.errors) { if (i++ >= 20) break; s.append("- ").append(sanitizeValue(e.replace("\n", " "))).append('\n'); }
+        }
+        return s.toString();
     }
 
     private static Message summaryPreview(String body, String objective, String latest) {
@@ -663,12 +708,19 @@ public final class LayeredCompactor {
 
     // ==================== 辅助 ====================
 
-    private static List<Message> withSystemFirst(List<Message> messages, Message extra) {
-        List<Message> out = new ArrayList<Message>();
-        for (Message m : messages) if (m.role == Message.Role.SYSTEM) out.add(m);
-        if (extra != null) out.add(extra);
-        for (Message m : messages) if (m.role != Message.Role.SYSTEM) out.add(m);
-        return out;
+    /** adoptCompaction 按「同一个对象」判断最新用户原话还在不在；wire 清洗得到的是副本，换回原对象免得原话被再挂一份。 */
+    private static void restoreLatestUserInstance(List<Message> messages, List<Message> source) {
+        Message latest = lastUserMessage(source);
+        if (latest == null) return;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Message m = messages.get(i);
+            if (m.role == latest.role && !m.summary && java.util.Objects.equals(m.content, latest.content)
+                    && java.util.Objects.equals(m.eventId, latest.eventId)
+                    && java.util.Objects.equals(m.taskRevision, latest.taskRevision)) {
+                messages.set(i, latest);
+                return;
+            }
+        }
     }
 
     private static Set<String> sanitizeAll(Set<String> in) {
