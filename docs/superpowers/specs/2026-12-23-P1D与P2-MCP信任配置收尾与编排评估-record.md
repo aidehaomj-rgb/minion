@@ -114,7 +114,7 @@ java -cp "<完整依赖 fat jar 或 target/classes+依赖>" \
 状态枚举完整定义于 `FeatureWiringStatusCatalog.Status`：`WIRED`、`PARTIAL`、`EXTERNAL_WIRED_PENDING_MERGE`、`DEFERRED_UNWIRED`、`DEPRECATED_IGNORED`（其中 `PARTIAL`/`DEFERRED_UNWIRED` 为通用枚举位，本批 9 项未占用的状态也有明确文案）。UI 展示位置：
 
 - 设置窗新增左导航「**配置状态**」页（`SettingsDialog.java:89`、`:119-140`）：逐项展示 `key = 当前值`（未生效项 `TextField.setDisable(true)` 禁止编辑；已接线项也只读 `setEditable(false)`，修改走 `config.properties`/`/config`）+ 状态标签 + 生效条件 + 迁移与回滚说明 + 整页底部回滚指引。
-- `/config` 与 `Config` 工具：`FeatureFlags.render`（`FeatureFlags.java:316-325`）对九项统一附 `renderSuffix` 与 `FeatureWiringStatusCatalog.describe` 行。
+- `/config` 与 `Config` 工具：`FeatureFlags.render`（`FeatureFlags.java:303` 起）对九项统一附 `renderSuffix` 与 `FeatureWiringStatusCatalog.describe` 行。
 - `/doctor`：保留原「未接线配置项」行（6 个仍 UNWIRED 键），新增「九项配置生效状态」行（`PluginCenter.java:759`，调 `FeatureWiringStatusCatalog.doctorLine`）。
 
 ### 2.3 合并后一键翻转 3 个外部项的位置（供集成负责人）
@@ -348,7 +348,7 @@ C++ helper 原型**立项门槛（全部同时满足，且在 Win7 SP1 x64 实�
 
 - **L0（离线门禁脚本）**：39 个测试类（上表 5 个新增类 + MCP/Hook/Skill/权限/ComputerBatch/BrowserFlow/BrowserBatch 相关 34 个既有类），`Tests run: 355, Failures: 0, Errors: 0, Skipped: 0`，Maven 退出码 **0**，门禁结论 **PASS**。回执：`target/test-gate-receipts/20261223-004306-838-L0/receipt.json`（提交后洁净树上 L0/L1 回执见下方补充记录）。
 - **基线固有失败说明（不算本次新增失败，未改弱断言）**：扩大跑时曾把 `HookSystemTrustTest` 一并跑入，其中 `HookSystemTrustTest#midSessionScriptChangeSkipsOnlyChangedHook` 在本机失败于基线第一次 `a-marker.txt` 5s 等待。核对任务指定的基线证据 `C:/Users/zhangminjie/rea-analysis-mainstream/p0-coord/l2-baseline-comparison.json`：该方法同时出现在 `l2FailedMethods` 与 `baselineIsolatedFailedMethods`（基线隔离单跑即失败的 13 个固有方法之一）。本任务**未修改** `HookSystemTrustTest.java` 或该断言，也未通过改弱测试掩盖；定向 L0 全绿集只含非固有失败的相关类。
-- **L1（离线门禁脚本，固定 8 类自动并入 + 本批新增/相关测试类）**：见下方提交后洁净树验收小节（最终汇报同时给出 L1 退出码与总数）。
+- **L1（离线门禁脚本，固定 8 类自动并入 + 本批新增/相关 18 个测试类，去重后共 26 类）**：在洁净本地提交 `d2a81a5882bc48d63b6fd1324eedfbe0ae59a37f` 上执行，`Tests run: 352, Failures: 0, Errors: 0, Skipped: 0`，Maven 退出码 **0**，门禁结论 **PASS**。固定 8 类明细：`PermissionEngineTest` 30、`RestrictedPolicyTest` 8、`CrashDiagnosticsTest` 18、`AgentLoopTest` 95、`ParentResumeDispatchTest` 5、`BrowserMirrorTest` 23、`AgentActionRecoveryV27Test` 7、`AgentHttpActionRecoveryV27Test` 1（全绿）。回执：`target/test-gate-receipts/20261223-005400-143-L1/receipt.json`（Maven 用时 245.5s，门禁总耗时含等锁 697s）。
 
 ## 6. 公共/跨边界文件改动点（供集成合并精确定位）
 
@@ -369,7 +369,18 @@ C++ helper 原型**立项门槛（全部同时满足，且在 Win7 SP1 x64 实�
 
 ## 7. 提交与洁净树最终验收记录
 
-<!-- FINAL_VERIFY_PLACEHOLDER -->
+本地提交链（均未 push，分支 `zhangminjie/p1d-p2-mcp-config-native`）：
+
+1. `84cc516b` `feat(p1d): MCP 只读信任目录与九项配置接线收尾、状态页可见与导入回滚兼容`
+2. `bc4f6318` `feat(p2): 声明式 ComputerBatch/BrowserFlow 引用绑定、expect 读回断言与 P0 账本回执扩展`
+3. `88339d3c` `feat(p2e): 原生 C++ helper 契约/失败谱系分类与通用 code mode 离线评估基准原型`
+4. `d2a81a5882bc48d63b6fd1324eedfbe0ae59a37f` `docs: P1-D 与 P2 配置收尾、声明式批次与原生/code-mode 评估实施记录`（**L1 即在此洁净提交上跑出 PASS，exit 0，352/352 通过**）
+5. 其后一个纯文档收尾提交：把本节 L0/L1 精确数字写回报告；Java 代码与第 4 个提交完全相同，因此第 4 个提交上的 L1 回执对本分支代码内容同样有效。
+
+- L0 结果汇总：**退出码 0 / PASS**，39 个类，**355** 个用例（新增 5 类 31 个方法 + 34 个相关既有类），0 失败 0 错误 0 跳过。L0 运行时工作区内容与第 1–4 个提交合计后的 Java/资源内容完全一致（仅报告后补 L1 数字）。L0 回执：`target/test-gate-receipts/20261223-004306-838-L0/receipt.json`。
+- L1 结果汇总：**退出码 0 / PASS**，26 个类（固定 8 + 新增 5 + 相关 13），**352** 个用例，0 失败 0 错误 0 跳过，候选提交 `d2a81a5882bc48d63b6fd1324eedfbe0ae59a37f`，工作区干净（`receipt.json` 记录 `worktreeDirtyFiles` 为空）。回执：`target/test-gate-receipts/20261223-005400-143-L1/receipt.json`。
+- 未做项（如实声明）：未跑全量 L2（任务禁止 worker 自行全量 L2）；未做 Win7 SP1 / Chrome 109 实机 L3、未做跨完整性 UIPI / 锁屏 / Session 0 / RDP 真机实验、未连两个内网模型做真实 code mode 横评、未编译或分发任何 C++ 二进制。
+
 
 
 ### 4.3 未实测项与 L3 边界
