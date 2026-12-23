@@ -149,6 +149,8 @@ final class ToolAssembler {
         registry.register(new GlobTool(workspace, skillsDir, tmpDir, gate));
         registry.register(new GrepTool(workspace, skillsDir, tmpDir, gate));
         ProcessTool processTool = new ProcessTool(workspace);
+        processTool.setSessionContextConfig(new com.minion.core.config.SessionContextConfig(manager.config));
+        processTool.setSessionScope(session.id);
         registry.register(processTool);
         manager.processBySession.put(session.id, processTool);   // §10.7 /tasks 与任务面板取后台账本
         // §3.2：Bash run_in_background 委托同一后台账本（唯一真源）；TaskOutput/TaskStop/Sleep 补齐

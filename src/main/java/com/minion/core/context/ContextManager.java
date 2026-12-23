@@ -437,7 +437,26 @@ public class ContextManager {
      * 更宽松的上限，用户原始输入永不截断。
      */
     public List<Message> prepareForRequest(List<Message> messages) {
-        return prepareForRequest(messages, java.util.Collections.<String>emptySet());
+        List<Message> base = prepareForRequest(messages, java.util.Collections.<String>emptySet());
+        return toolBudgetLiveEnabled() ? budgetLiveToolProjection(base) : base;
+    }
+
+    /** context.toolBudget.enabled=true 时：对每个连续工具结果批分别应用单次+批次预算（只改 wire 副本，不动原始历史）。 */
+    private List<Message> budgetLiveToolProjection(List<Message> projected) {
+        if (projected == null || projected.isEmpty()) return projected;
+        List<Message> out = new ArrayList<Message>(projected.size());
+        int i = 0, n = projected.size();
+        while (i < n) {
+            Message m = projected.get(i);
+            if (m != null && m.role == Message.Role.TOOL) {
+                List<Message> run = new ArrayList<Message>();
+                while (i < n && projected.get(i) != null && projected.get(i).role == Message.Role.TOOL) run.add(projected.get(i++));
+                out.addAll(budgetToolResultMessages(run));
+            } else {
+                out.add(m); i++;
+            }
+        }
+        return out;
     }
 
     /**
@@ -699,6 +718,194 @@ public class ContextManager {
 
     private static String lower(String name) {
         return name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    // ==================== P1-B 工具预算 / 外置读回 / 分层压缩 / P1-A 游标投影 ====================
+
+    private volatile com.minion.core.config.SessionContextConfig sessionContextConfig =
+            new com.minion.core.config.SessionContextConfig();
+    private volatile ToolBudgetPolicy toolBudgetPolicy = ToolBudgetPolicy.fromConfig(sessionContextConfig);
+    private volatile LayeredCompactor.Options layeredOptions = new LayeredCompactor.Options();
+    private volatile boolean layeredCompactionEnabled;
+    private volatile ExternalToolResultStore externalToolResultStore;
+    private volatile java.nio.file.Path externalWorkspaceRoot;
+    private volatile com.minion.core.agent.ActionLedger layeredLedger;
+    private volatile java.util.function.Supplier<com.minion.core.agent.ActionLedger> layeredLedgerSupplier;
+    private volatile String layeredSessionId = "";
+    private volatile LayeredCompactor.LayeredFacts extraLayeredFacts;
+    private volatile LayeredCompactor.Result lastLayeredResult;
+
+    public void applySessionContextConfig(com.minion.core.config.SessionContextConfig cfg) {
+        sessionContextConfig = cfg == null ? new com.minion.core.config.SessionContextConfig() : cfg.copy();
+        toolBudgetPolicy = ToolBudgetPolicy.fromConfig(sessionContextConfig);
+        layeredOptions.keepRecentMessages = sessionContextConfig.layeredKeepRecentMessages;
+        layeredOptions.fullTriggerTokens = sessionContextConfig.layeredFullTriggerTokens;
+        layeredCompactionEnabled = sessionContextConfig.layeredCompactionEnabled;
+        rebuildExternalStore();
+        projectionEpoch.incrementAndGet();
+    }
+
+    public com.minion.core.config.SessionContextConfig sessionContextConfig() { return sessionContextConfig; }
+
+    /** 绑定分层压缩与外置存储的会话作用域；外置目录固定为 <workspaceRoot>/.minion/tool-results/<sessionId 隔离子目录>。 */
+    public synchronized void configureLayeredSession(String sessionId, com.minion.core.agent.ActionLedger ledger,
+                                                     java.nio.file.Path workspaceRoot) {
+        layeredSessionId = sessionId == null ? "" : sessionId;
+        layeredLedger = ledger;
+        externalWorkspaceRoot = workspaceRoot;
+        rebuildExternalStore();
+    }
+
+    private void rebuildExternalStore() {
+        if (externalWorkspaceRoot != null && sessionContextConfig.toolExternalizeEnabled
+                && !layeredSessionId.isEmpty()) {
+            externalToolResultStore = ExternalToolResultStore.fromConfig(externalWorkspaceRoot, layeredSessionId, sessionContextConfig);
+        } else externalToolResultStore = null;
+    }
+
+    public ExternalToolResultStore externalToolResultStore() { return externalToolResultStore; }
+
+    /** 惰性提供 P0 ActionLedger（只在分层压缩真正开启时解析，默认关闭路径绝不触碰账本文件）。 */
+    public void setLayeredLedgerSupplier(java.util.function.Supplier<com.minion.core.agent.ActionLedger> supplier) {
+        layeredLedgerSupplier = supplier;
+    }
+
+    private com.minion.core.agent.ActionLedger resolveLayeredLedger() {
+        if (layeredLedger != null) return layeredLedger;
+        return layeredLedgerSupplier != null ? layeredLedgerSupplier.get() : null;
+    }
+
+    public void setLayeredCompactionEnabled(boolean enabled) { layeredCompactionEnabled = enabled; }
+    public boolean layeredCompactionEnabled() { return layeredCompactionEnabled; }
+
+    public boolean toolBudgetLiveEnabled() { return sessionContextConfig.toolBudgetEnabled && toolBudgetPolicy.enabled; }
+
+    public void setToolBudgetPolicy(ToolBudgetPolicy policy) {
+        if (policy == null) return;
+        toolBudgetPolicy = policy;
+        sessionContextConfig.toolBudgetEnabled = policy.enabled;
+        sessionContextConfig.toolSingleMaxChars = policy.singleMaxChars;
+        sessionContextConfig.toolBatchMaxChars = policy.batchMaxChars;
+        projectionEpoch.incrementAndGet();
+    }
+
+    public ToolBudgetPolicy toolBudgetPolicy() { return toolBudgetPolicy; }
+
+    public void setLayeredOptions(LayeredCompactor.Options options) {
+        if (options != null) layeredOptions = options.copy();
+    }
+    public LayeredCompactor.Options layeredOptions() { return layeredOptions.copy(); }
+    public void setExtraLayeredFacts(LayeredCompactor.LayeredFacts facts) { extraLayeredFacts = facts; }
+    public LayeredCompactor.Result lastLayeredResult() { return lastLayeredResult; }
+
+    /** 预算计量来源说明：有 provider usage 观测样本时标 provider_usage_calibrated，否则明确为本地 estimated。 */
+    public String tokenSourceForBudget() {
+        return lastObservedRequestTokens > 0 ? "provider_usage_calibrated" : "estimated";
+    }
+
+    /** 直接调用即生效的批次预算入口（不受 live 接线开关影响，但尊重 policy 内 tier/预算数值）。 */
+    public ToolBudgetPolicy.BudgetedBatch budgetToolBatch(List<ToolBudgetPolicy.ToolOutputItem> items, String tokenSource) {
+        return toolBudgetPolicy.copy(true).apply(items, externalToolResultStore,
+                tokenSource == null ? tokenSourceForBudget() : tokenSource);
+    }
+
+    public ToolBudgetPolicy.BudgetedBatch budgetToolBatch(List<ToolBudgetPolicy.ToolOutputItem> items) {
+        return budgetToolBatch(items, tokenSourceForBudget());
+    }
+
+    /** 对 role=TOOL 消息列表应用单次+批次预算，返回预算后的消息副本。 */
+    public List<Message> budgetToolResultMessages(List<Message> toolMessages) {
+        ToolBudgetPolicy policy = toolBudgetPolicy.copy(true);
+        return policy.applyToMessages(toolMessages, externalToolResultStore, tokenSourceForBudget());
+    }
+
+    /** 授权分段读回外置原文：跨 sessionId 或未绑定存储一律拒绝（返回 ok=false 且 content 为空）。 */
+    public ExternalToolResultStore.ReadResult readToolResultSegment(String sessionId, String handle, int offset, int maxChars) {
+        ExternalToolResultStore store = externalToolResultStore;
+        if (sessionId == null || !sessionId.equals(layeredSessionId) || store == null)
+            return ExternalToolResultStore.ReadResult.deny(ExternalToolResultStore.ERR_CROSS_SESSION, "跨会话或未授权外置句柄读取已拒绝");
+        return store.read(sessionId, handle, offset, maxChars);
+    }
+
+    public List<Message> microCompactLayered(List<Message> messages) {
+        LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, externalToolResultStore);
+        LayeredCompactor.Result r = compactor.microCompact(messages, layeredOptions);
+        lastLayeredResult = r;
+        lastCompressAttempted = true;
+        lastCompressedPrefixCount.set(0);
+        clearObservedRequestTokens();
+        return r.messages;
+    }
+
+    public List<Message> compressLayered(List<Message> messages) {
+        return compressLayered(messages, null, null, false);
+    }
+
+    public List<Message> compressLayered(List<Message> messages, boolean forceFull) {
+        return compressLayered(messages, null, null, forceFull);
+    }
+
+    public List<Message> compressLayered(List<Message> messages, String taskState, String objective, boolean forceFull) {
+        LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, externalToolResultStore);
+        LayeredCompactor.Result r = compactor.compact(messages, layeredOptions, extraLayeredFacts, taskState, objective, forceFull);
+        lastLayeredResult = r;
+        lastCompressAttempted = r.compressedPrefixCount > 0 || forceFull;
+        compressionAborted = false;
+        lastCompressedPrefixCount.set(r.stage.equals("full") ? Math.max(0, Math.min(messages.size(), r.compressedPrefixCount)) : 0);
+        clearObservedRequestTokens();
+        return r.messages;
+    }
+
+    /**
+     * P1-A ↔ P1-B 对齐的后台输出增量投影：只携带本次游标之后的增量片段与最新游标，不重复历史全量输出。
+     * 增量本身超单次预算时外置溢出部分并在头部元数据给出 overflowHandle / omitted / nextOffset。
+     */
+    public Message projectBackgroundOutput(String toolCallId, String runId, String stdoutDelta, String stderrDelta,
+                                           long nextStdoutCursor, long nextStderrCursor, String status, boolean hasMore) {
+        String out = stdoutDelta == null ? "" : stdoutDelta;
+        String err = stderrDelta == null ? "" : stderrDelta;
+        int singleBudget = Math.max(1024, toolBudgetPolicy.effectiveSingleMaxChars());
+        int bodyBudget = Math.max(256, singleBudget - 600);
+
+        com.google.gson.JsonObject head = new com.google.gson.JsonObject();
+        head.addProperty("kind", "background-output-delta");
+        head.addProperty("runId", runId == null ? "" : runId);
+        head.addProperty("deltaOnly", true);
+        head.addProperty("status", status == null ? "" : status);
+        head.addProperty("stdoutCursor", nextStdoutCursor);
+        head.addProperty("stderrCursor", nextStderrCursor);
+        head.addProperty("nextStdoutCursor", nextStdoutCursor);
+        head.addProperty("nextStderrCursor", nextStderrCursor);
+        head.addProperty("nextCursor", nextStdoutCursor + ":" + nextStderrCursor);
+        head.addProperty("hasMore", hasMore);
+
+        long omittedChars = 0;
+        int tailAllowance = Math.max(64, bodyBudget / 4);
+        String outShown = out, errShown = err;
+        if (out.length() + err.length() > bodyBudget) {
+            int keepOut = Math.min(out.length(), Math.max(0, (bodyBudget - tailAllowance) * 3 / 4));
+            int keepErr = Math.min(err.length(), Math.max(0, (bodyBudget - tailAllowance) - keepOut));
+            omittedChars = (out.length() - keepOut) + (err.length() - keepErr);
+            ExternalToolResultStore store = externalToolResultStore;
+            if (store != null && store.sessionId().equals(layeredSessionId)) {
+                ExternalToolResultStore.ExternalResult ext = store.externalize(("[stdout]\n" + out + "\n[stderr]\n" + err), "ProcessOutputDelta");
+                if (ext.ok) head.addProperty("overflowHandle", ext.handle);
+            }
+            head.addProperty("omitted", omittedChars);
+            head.addProperty("offset", keepOut);
+            head.addProperty("nextOffset", keepOut);
+            outShown = out.substring(0, Math.min(keepOut, out.length()));
+            errShown = err.substring(0, Math.min(keepErr, err.length()));
+        } else {
+            head.addProperty("omitted", 0L);
+            head.addProperty("offset", 0);
+            head.addProperty("nextOffset", 0);
+        }
+        String content = head.toString() + "\n[stdout 增量]\n" + outShown + (errShown.isEmpty() ? "" : "\n[stderr 增量]\n" + errShown);
+        Message m = toolCallId != null && !toolCallId.isEmpty()
+                ? Message.toolResult(toolCallId, "TaskOutput", content, true)
+                : Message.taskControl("[后台进程增量游标投影]\n" + content);
+        return m;
     }
 
     /** 交给调用方的永远是独立副本：调用方改自己那份，不会污染缓存里的 */
