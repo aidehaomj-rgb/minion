@@ -376,6 +376,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     batchRetries=0   # 批量一行失败之后自动再试几次（失败的行可能已经提交过一半，要打开请先确认流程可重入）
     postActionReadback=true   # 写动作后业务读回（P0-B）：回读 value/checked/选中项或页面回执并在 closedLoop 块标注 verified/uncertain/not_sent；false 恢复基线动作路径
     closedLoopDiagnostics=true   # 浏览器闭环诊断与跨页签保护（P0-B）：默认开，核验页签绑定并产出三态事件；false 关闭新诊断与重观察，审批与接管门禁不变
+    agentCursorEnabled=true   # 右侧「浏览器」面板的工作区可视化指针（纯显示开关）：把模型正在做的动作（移动、按下、松开、滚动、输入）画成面板上的一个指针；不动真实鼠标、不改动作本身。false = 关掉，动作事件不再发射、订阅也不启动；改了立刻生效，不用重启
 
 以上存在 `tools.json` 的浏览器插件段，设置窗「插件与工具」页管理；页面弹窗、允许 / 拒绝站点、危险动作、审计、站点并发锁、下载目录、实时画面收在弹窗的「高级配置」折叠块里（全是出厂值时默认收着，有一项不是默认值就展开）。`config.properties` 里另有 `browser.subagent.auto`（默认 `true`，见下面的「browser 子 Agent」）和 `browser.screencast.fps`（默认 `2`，见下面的「浏览器面板」）。
 

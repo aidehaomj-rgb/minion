@@ -32,7 +32,9 @@ import java.util.concurrent.TimeUnit;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.ToolArguments;
+import com.minion.core.tools.browser.cursor.BrowserAgentActionEvent;
 import com.minion.core.tools.browser.cursor.BrowserAgentActionHub;
+import com.minion.core.tools.browser.cursor.BrowserAgentActionNames;
 
 /**
  * 浏览器会话:懒启动 Chrome、封装 CDP 命令、网络/console 事件查询。
@@ -139,7 +141,7 @@ public class BrowserSession {
     /** 工作区可视化光标的动作事件流（2026-12-23）：真实动作链路上只发元数据，发射不抛异常、不等订阅方 */
     private final BrowserAgentActionHub agentActions = new BrowserAgentActionHub();
     /** 当前这一次动作的发射句柄；动作方法都在会话锁里串行跑，普通字段就够。没有动作时是空句柄 */
-    private BrowserAgentActionHub.Action cursorAction = BrowserAgentActionHub.Action.none();
+    private volatile BrowserAgentActionHub.Action cursorAction = BrowserAgentActionHub.Action.none();
     /** 站点策略 / 危险动作（tools.json 的 browser.allowedOrigins / deniedOrigins / dangerousPatterns；BR8）。默认 = 没有任何限制 */
     private volatile BrowserPolicy policy = BrowserPolicy.none();
     /** 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。公开方法都是 synchronized 的，普通字段就够 */
@@ -641,6 +643,7 @@ public class BrowserSession {
                 current.navigatedSinceSnapshot = true;
                 current.focusStale = true;
             }
+            agentActions.advanceEpoch("页面跳转");   // 可视化光标：旧页面上的指针、轨迹作废
             return;
         }
         Tab tab = tabBySession.get(sessionId);
@@ -648,6 +651,7 @@ public class BrowserSession {
             tab.url = url;
             tab.navigatedSinceSnapshot = true;
             tab.focusStale = true;
+            if (tab == current) agentActions.advanceEpoch("页面跳转");
         }
     }
 
@@ -731,6 +735,59 @@ public class BrowserSession {
 
     /** 工作区可视化光标的动作事件 hub（界面订阅 / 人工接管入口都在它上面；纯内存，不连浏览器） */
     public BrowserAgentActionHub agentActions() { return agentActions; }
+
+    /**
+     * 工作区可视化指针的开关来源（{@code BrowserManager} 接 tools.json 的 {@code browser.agentCursorEnabled}）：
+     * hub 每次订阅 / 发射都现看，改了配置不用重建会话。
+     */
+    public void setAgentCursorEnabledBy(java.util.function.BooleanSupplier live) {
+        agentActions.setEnabledBy(live);
+    }
+
+    // ==================== 工作区可视化光标（2026-12-23）：真实动作链路上的发射点 ====================
+    // 这些方法全都不抛异常、不等订阅方；没有订阅者时是空操作。结果状态只跟着现有口径走：
+    // 已验证 = 现有代码把 status=passed 的回执记进账本；未执行 = 现有的明确未执行证据（NotDispatched / FormFailure）；其余一律「已发出但没有验证」。
+
+    static final String CURSOR_VERIFIED = "已验证";
+    static final String CURSOR_UNVERIFIED = "已发出，未核对业务结果";
+    static final String CURSOR_UNCERTAIN = "可能已执行：结果不确定，待人工核对";
+    static final String CURSOR_DIALOG = "已发出，等弹窗处理后核对";
+    static final String CURSOR_BLOCKED_BY_DIALOG = "页面弹窗挡住了";
+
+    /** 一次动作开始：拿发射句柄（没有订阅者时是空句柄）。返回上一层的那一个，收尾时 {@link #cursorEnd} 还回去 */
+    BrowserAgentActionHub.Action cursorBegin(String action) {
+        BrowserAgentActionHub.Action previous = cursorAction;
+        Tab tab = current;
+        cursorAction = agentActions.begin(BrowserAgentActionNames.label(action), BrowserAgentActionNames.phase(action))
+                .on(tab == null ? "" : tab.targetId);
+        return previous;
+    }
+
+    void cursorEnd(BrowserAgentActionHub.Action previous) {
+        cursorAction.end();
+        cursorAction = previous;
+    }
+
+    /** 当前这一次动作的发射句柄（选择器路径的 BrowserReliability 用；没有动作时是空句柄） */
+    BrowserAgentActionHub.Action cursor() { return cursorAction; }
+
+    /** 目标框中心的估算点：没有真实计划点的动作用（脚本点击、输入、选择、上传）；没有框就不带坐标 */
+    private void cursorAimAtRect(Plan plan) {
+        if (plan != null && plan.hasRect)
+            cursorAction.aim(plan.rectX + plan.rectW / 2.0, plan.rectY + plan.rectH / 2.0,
+                    BrowserAgentActionEvent.RECT_CENTER_ESTIMATE);
+    }
+
+    /** 明确未执行：detail 只放 minion 自己写的拒绝原因（不放假动作从页面读回来的文字） */
+    private void cursorFail(String detail) {
+        String reason = detail == null ? "" : detail.trim();
+        if (reason.startsWith("AX 动作明确未执行: ")) reason = reason.substring("AX 动作明确未执行: ".length());   // NotExecuted 自己带的前缀
+        cursorAction.result(false, true, reason.isEmpty() ? "未执行" : "未执行：" + reason);
+    }
+
+    private void cursorPending(String statusText) {
+        cursorAction.result(false, false, statusText);
+    }
 
     /** 面板可见时挂活动监听（HUD 用）；不可见 / 关闭时摘掉，不能泄漏监听或线程 */
     public void addActivityListener(ActivityListener listener) {
@@ -957,6 +1014,7 @@ public class BrowserSession {
         forgetPages();
         if (flatten) { enableTargetDiscovery(); ensureCurrentTab(); }
         else { current = new Tab("", null, listed); currentUrl = listed; }
+        agentActions.advanceEpoch("连接浏览器");
         if(downloadDirectory!=null)restoreDownloadBehavior();
     }
     private void restoreDownloadBehavior() throws IOException {
@@ -1899,6 +1957,7 @@ public class BrowserSession {
     public synchronized JsonObject visualAction(String action, JsonObject args) throws IOException {
         BrowserVisual.Observation observation = requireVisual(args);
         JsonObject target = visualTarget(args);
+        BrowserAgentActionHub.Action cursorWas = cursorBegin(action);
         reliability().beginUncertain(action);
         boolean verified = false;
         try {
@@ -1911,6 +1970,8 @@ public class BrowserSession {
                 wheel.addProperty("deltaX", Math.max(-10000, Math.min(10000, integer(args, "deltaX", 0))));
                 wheel.addProperty("deltaY", Math.max(-10000, Math.min(10000, integer(args, "deltaY", 600))));
                 cmd("Input.dispatchMouseEvent", wheel);
+                cursorAction.scroll(target.get("x").getAsDouble(), target.get("y").getAsDouble(), BrowserAgentActionEvent.PLAN_POINT,
+                        wheel.get("deltaX").getAsDouble(), wheel.get("deltaY").getAsDouble());
             } else {
                 String button = "xy_rightclick".equals(action) ? "right" : "left";
                 int count = "xy_doubleclick".equals(action) ? 2 : 1;
@@ -1931,32 +1992,46 @@ public class BrowserSession {
             String hudAction = "xy_scroll".equals(action) ? "scroll" : "xy_drag".equals(action) ? "drag" : "click";
             broadcastActivity(BrowserActivity.point(hudAction, "坐标", target.get("x").getAsDouble(), target.get("y").getAsDouble(), currentTabId()));
             if (verified) reliability().addReceipt(out);
+            cursorAction.result(verified, false, verified ? CURSOR_VERIFIED : CURSOR_UNVERIFIED);
             return out;
         } catch (IOException | RuntimeException e) {
             reliability().failedUncertain("视觉动作已尝试发送，结果不确定，禁止自动重放: " + e.getMessage());
+            cursorPending(CURSOR_UNCERTAIN);
             throw e;
+        } finally {
+            cursorEnd(cursorWas);
         }
     }
 
     private void clickVisual(double x, double y, String button, int count) throws IOException {
+        cursorAction.aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
         mouseMove(current.sessionId, x, y);
         for (int i = 1; i <= count; i++) {
             JsonObject press = new JsonObject(); press.addProperty("type", "mousePressed");
             press.addProperty("x", x); press.addProperty("y", y); press.addProperty("button", button); press.addProperty("clickCount", i);
             cmd("Input.dispatchMouseEvent", press);
+            cursorAction.press(x, y);
             JsonObject release = press.deepCopy(); release.addProperty("type", "mouseReleased");
             cmd("Input.dispatchMouseEvent", release);
+            cursorAction.release(x, y);
         }
     }
 
     private void dragVisual(double x1, double y1, double x2, double y2) throws IOException {
+        cursorAction.aim(x1, y1, BrowserAgentActionEvent.PLAN_POINT);
         mouseMove(current.sessionId, x1, y1);
         JsonObject press = new JsonObject(); press.addProperty("type", "mousePressed");
         press.addProperty("x", x1); press.addProperty("y", y1); press.addProperty("button", "left"); press.addProperty("clickCount", 1);
         cmd("Input.dispatchMouseEvent", press);
-        for (int i = 1; i <= 12; i++) mouseMove(current.sessionId, x1 + (x2 - x1) * i / 12, y1 + (y2 - y1) * i / 12);
+        cursorAction.press(x1, y1);
+        for (int i = 1; i <= 12; i++) {
+            double sx = x1 + (x2 - x1) * i / 12, sy = y1 + (y2 - y1) * i / 12;
+            mouseMove(current.sessionId, sx, sy);
+            cursorAction.aim(sx, sy, BrowserAgentActionEvent.PLAN_POINT);   // 拖动跟着真实的采样点走
+        }
         JsonObject release = press.deepCopy(); release.addProperty("type", "mouseReleased"); release.addProperty("x", x2); release.addProperty("y", y2);
         cmd("Input.dispatchMouseEvent", release);
+        cursorAction.release(x2, y2);
     }
 
     public String debugNetwork(int limit) { return debugNetwork(limit,"",0,false); }
@@ -2536,6 +2611,7 @@ public class BrowserSession {
         if(known!=null)checkSitePolicy(value(known.info,"url"));
         Tab tab = lookupTab(targetId);
         current = tab;
+        agentActions.advanceEpoch("切换页签");   // 可视化光标：别的页签上的指针不该留在这一个上
         String url = currentUrl;   // 直连路径在 lookupTab 里已经切过去并记下了地址
         if (flatten) {
             client.setDefaultSession(tab.sessionId);
@@ -2574,7 +2650,7 @@ public class BrowserSession {
         Tab closed = tabs.remove(targetId); tabsById.remove(targetId);
         if (closed != null) tabBySession.remove(closed.sessionId);
         if (ownedTargetId.equals(targetId)) ownedTargetId = "";
-        if (closed != null && closed == current) current = null;
+        if (closed != null && closed == current) { current = null; agentActions.advanceEpoch("关闭页签"); }
         // 这个页签的暂停 / 不确定还挂着就留着（同一个页签再打开，仍然要人工确认过才能继续）；空闲的删掉
         BrowserReliability state = reliabilityByTab.get(targetId);
         if (state != null && state.idle()) reliabilityByTab.remove(targetId);
@@ -3106,6 +3182,7 @@ public class BrowserSession {
         int dialogMark = dialogMark();
         Plan plan = null;
         PopupWatch popupWatch = null;   // 只有点击才有：动作发出去之前记下「已知的页签」，之后据此认出新窗口（内网浏览器方案 BR4）
+        BrowserAgentActionHub.Action cursorWas = cursorBegin(action);
         try {
             JsonObject resolve = new JsonObject();
             resolve.addProperty("backendNodeId", target.backendNodeId);
@@ -3174,41 +3251,52 @@ public class BrowserSession {
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             if (popupWatch != null) notePopups(tab, popupWatch, receipt, plan != null && plan.nativeInput);   // 开没开新窗口、有没有 window.open 被拦
             reliability().addReceipt(receipt);
+            cursorAction.result(true, false, CURSOR_VERIFIED);
             return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             if (!uncertainStarted) {
                 // 动作还没发出去（预检、定位阶段）就被弹窗挡住：明确未执行
                 definiteNoExecution = true;
+                cursorFail(CURSOR_BLOCKED_BY_DIALOG);
                 throw new DialogPending(opened.dialog);
             }
             // 动作已经发到页面上了：页面停在自己弹出的对话框上。不算「结果不确定」，记下被打断的动作，
             // 不确定闩锁先留着（动作确实还没做完），等 dialog_accept / dialog_dismiss 之后接着核对回执
             tab.interrupted = interruptedByDialog(opened, "ax_" + action, args, receiptSelector, target, snapshot, beforePage, objectGroup, frameSession, plan);
             deferredRelease = true;
+            cursorPending(CURSOR_DIALOG);
             return waitingForDialog(opened.dialog, "ax_" + action);
         } catch (DialogPending pendingDialog) {
             // 动作已经发出去了、核对回执的时候页面又弹出别的对话框：和上面一样记下来，弹窗处理完接着核对
-            if (!uncertainStarted) { definiteNoExecution = true; throw pendingDialog; }
+            if (!uncertainStarted) { definiteNoExecution = true; cursorFail(CURSOR_BLOCKED_BY_DIALOG); throw pendingDialog; }
             tab.interrupted = interruptedByDialog(new CdpClient.DialogInterrupted(tab.sessionId, pendingDialog.dialog, -1, ""), "ax_" + action, args,
                     receiptSelector, target, snapshot, beforePage, objectGroup, frameSession, plan);
             deferredRelease = true;
+            cursorPending(CURSOR_DIALOG);
             return waitingForDialog(pendingDialog.dialog, "ax_" + action);
         } catch (NotDispatched e) {
             // 写前预检拒绝原样往外带（类型就是「没发出」的证据，不能在这里重新包成普通 IOException）
             definiteNoExecution = true;
+            cursorFail(e.getMessage());
             throw e;
         } catch (IOException e) {
             if (uncertainStarted) {
                 reliability().failedUncertain("AX ref 动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
+                cursorPending(CURSOR_UNCERTAIN);
                 throw new IOException(reliability().state().toString(), e);
             }
-            if (definiteNoExecution) throw e;
+            if (definiteNoExecution) {
+                cursorFail(e.getMessage());
+                throw e;
+            }
+            cursorPending("出错，结果未核实");
             throw new IOException(e.getMessage(), e);
         } finally {
             if (!deferredRelease) {
                 release(objectGroup, frameSession);
                 release(objectGroup, tab.sessionId);
             }
+            cursorEnd(cursorWas);
         }
     }
 
@@ -3369,6 +3457,7 @@ public class BrowserSession {
         String kind = "ax_" + action;
         boolean uncertainStarted = false, deferredRelease = false;
         int dialogMark = dialogMark();
+        BrowserAgentActionHub.Action cursorWas = cursorBegin(action);
         try {
             String objectId = resolveAxObject(c.target, objectGroup, frameSession);
             // 节点状态 + 所在 frame 的版本：这些都还没发出动作
@@ -3468,36 +3557,43 @@ public class BrowserSession {
             JsonArray dialogs = dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             reliability().addReceipt(receipt);
+            cursorAction.result(true, false, CURSOR_VERIFIED);
             return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
-            if (!uncertainStarted) throw new DialogPending(opened.dialog);   // 还没发出动作就被弹窗挡住：明确未执行
+            if (!uncertainStarted) { cursorFail(CURSOR_BLOCKED_BY_DIALOG); throw new DialogPending(opened.dialog); }   // 还没发出动作就被弹窗挡住：明确未执行
             Interrupted was = interruptedByDialog(opened, kind, args, "", c.target, c.snapshot, c.beforePage, objectGroup, frameSession, null);
             was.input = "native";   // 按键 / 原生点击引发的弹窗
             tab.interrupted = was;
             deferredRelease = true;
+            cursorPending(CURSOR_DIALOG);
             return waitingForDialog(opened.dialog, kind);
         } catch (DialogPending pendingDialog) {
-            if (!uncertainStarted) throw pendingDialog;
+            if (!uncertainStarted) { cursorFail(CURSOR_BLOCKED_BY_DIALOG); throw pendingDialog; }
             Interrupted was = interruptedByDialog(new CdpClient.DialogInterrupted(tab.sessionId, pendingDialog.dialog, -1, ""), kind, args, "",
                     c.target, c.snapshot, c.beforePage, objectGroup, frameSession, null);
             was.input = "native";
             tab.interrupted = was;
             deferredRelease = true;
+            cursorPending(CURSOR_DIALOG);
             return waitingForDialog(pendingDialog.dialog, kind);
         } catch (FormFailure definite) {   // 含写前预检拒绝（NotDispatched）：结果是明确的，不留不确定闩锁
             if (uncertainStarted) reliability().finishUncertain();
+            cursorAction.result(false, true, "未达成");   // 含写前预检拒绝；原因里可能带着页面上的文字，不往外带
             throw definite;
         } catch (IOException e) {
             if (uncertainStarted) {
                 reliability().failedUncertain("AX 表单动作结果不确定，禁止重试；请人工核对页面: " + e.getMessage());
+                cursorPending(CURSOR_UNCERTAIN);
                 throw new IOException(reliability().state().toString(), e);
             }
+            cursorPending("出错，结果未核实");
             throw e;
         } finally {
             if (!deferredRelease) {
                 release(objectGroup, frameSession);
                 release(objectGroup, tab.sessionId);
             }
+            cursorEnd(cursorWas);
         }
     }
 
@@ -3585,6 +3681,7 @@ public class BrowserSession {
         JsonObject insert = new JsonObject();
         insert.addProperty("text", "");
         cmdInFrame(null, "Input.insertText", insert);
+        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "清空");
         JsonObject after = callOn(objectGroup, frameSession, objectId, clearFinishFunction());
         if (!"true".equals(value(after, "executed")))
             throw new FormFailure("清空之后值还是「" + value(after, "value") + "」（页面可能不让清空）；只试了一次，没有重试");
@@ -3600,6 +3697,7 @@ public class BrowserSession {
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         cmdInFrame(tab.sessionId, "Input.dispatchKeyEvent", press.down);
         cmdInFrame(tab.sessionId, "Input.dispatchKeyEvent", press.up);
+        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "按键");
     }
 
     /**
@@ -3610,6 +3708,7 @@ public class BrowserSession {
         BrowserKeys.Press enter = BrowserKeys.parse("Enter", "");
         cmdInFrame(sessionId, "Input.dispatchKeyEvent", enter.down);
         cmdInFrame(sessionId, "Input.dispatchKeyEvent", enter.up);
+        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "按回车");
     }
 
     /** 会话当前页签上按回车（按选择器的 type 路径用） */
@@ -3647,6 +3746,7 @@ public class BrowserSession {
         JsonObject insert = new JsonObject();
         insert.addProperty("text", text);
         cmdInFrame(null, "Input.insertText", insert);
+        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
     }
 
     /** ref 路径的动作被弹窗打断时记下的那一份（两个 catch 共用） */
@@ -3850,6 +3950,8 @@ public class BrowserSession {
     private JsonObject executeRef(Tab tab, AccessibilitySnapshot.Ref target, String objectGroup, Plan plan,
                                   String action, String value, List<String> files, boolean append) throws IOException {
         JsonObject info = new JsonObject();
+        boolean mouseAction = plan.nativeInput && ("click".equals(action) || "hover".equals(action));
+        if (!mouseAction) cursorAimAtRect(plan);   // 鼠标动作的真实计划点在 dispatchMouse 里报；其余动作只有目标框
         if ("upload".equals(action)) {
             setFiles(plan.frameSession, 0, target.backendNodeId, null, files);
             info.addProperty("executed", true);
@@ -3866,6 +3968,7 @@ public class BrowserSession {
             JsonObject insert = new JsonObject();
             insert.addProperty("text", value);
             cmdInFrame(tab.sessionId, "Input.insertText", insert);
+            cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
             info = callOn(objectGroup, plan.frameSession, plan.objectId, typeFinishFunction(), append ? plan.before + value : value, plan.before);
             info.addProperty("input", "native");
             return info;
@@ -3880,21 +3983,26 @@ public class BrowserSession {
         }
         info = callOn(objectGroup, plan.frameSession, plan.objectId, accessibilityFunction(), action, value, append ? "append" : "replace");
         info.addProperty("input", "js");
+        if ("type".equals(action)) cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
+        else if ("scroll_into_view".equals(action)) cursorAction.scroll(0, 0, BrowserAgentActionEvent.NONE, 0, 0);   // 滚动是脚本做的，没有滚轮点
         return info;
     }
 
     /** CDP 鼠标事件一律发在页签会话上：浏览器按坐标把事件路由到进程内或跨进程的 frame */
     private void dispatchMouse(String sessionId, double x, double y, boolean click) throws IOException {
+        cursorAction.aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
         mouseMove(sessionId, x, y);
         if (!click) return;
         JsonObject press = new JsonObject();
         press.addProperty("type", "mousePressed"); press.addProperty("x", x); press.addProperty("y", y);
         press.addProperty("button", "left"); press.addProperty("clickCount", 1);
         cmdInFrame(sessionId, "Input.dispatchMouseEvent", press);
+        cursorAction.press(x, y);
         JsonObject release = new JsonObject();
         release.addProperty("type", "mouseReleased"); release.addProperty("x", x); release.addProperty("y", y);
         release.addProperty("button", "left"); release.addProperty("clickCount", 1);
         cmdInFrame(sessionId, "Input.dispatchMouseEvent", release);
+        cursorAction.release(x, y);
     }
 
     private void mouseMove(String sessionId, double x, double y) throws IOException {

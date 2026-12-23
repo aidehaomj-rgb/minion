@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /**
  * 浏览器动作事件流的 hub（工作区可视化光标用，2026-12-23）：{@code BrowserSession} 在真实动作的链路上发，
@@ -28,6 +29,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * 一次动作的事件都带动作开始时的代次。每个订阅只认自己见过的最大代次：清屏、换页之后，旧代次上迟到的事件
  * （比如接管那一刻还没跑完的动作余下的 RELEASE）在投递时就不交给订阅方，计入 {@link Subscription#staleDropped()}。
  * 事件先投递到界面线程再应用的话，投递前过了也不算，应用的时候用 {@link BrowserAgentActionFilter} 再核一次。</p>
+ *
+ * <p><b>开关</b>：纯显示开关，由 {@link #setEnabledBy} 给一个现读的来源（{@code BrowserManager} 接的是 tools.json 的
+ * {@code browser.agentCursorEnabled}），每次订阅、发射都现看。关着的时候订阅登记不上、发射是空操作。</p>
  */
 public final class BrowserAgentActionHub implements AutoCloseable {
     public static final int DEFAULT_CAPACITY = 256;
@@ -37,6 +41,12 @@ public final class BrowserAgentActionHub implements AutoCloseable {
     static final long WORKER_IDLE_MS = 30_000L;
     private static final AtomicLong EPOCHS = new AtomicLong();
     private static final AtomicLong HUB_NUMBERS = new AtomicLong();
+    private static final BooleanSupplier ALWAYS_ON = new BooleanSupplier() {
+        @Override public boolean getAsBoolean() { return true; }
+    };
+    private static final BooleanSupplier ALWAYS_OFF = new BooleanSupplier() {
+        @Override public boolean getAsBoolean() { return false; }
+    };
 
     /** 一次订阅；{@link #close()} 注销：立刻停回调、丢掉还没送的 */
     public interface Subscription extends AutoCloseable {
@@ -311,7 +321,7 @@ public final class BrowserAgentActionHub implements AutoCloseable {
     private long lastActionId;
     private int depth;                       // 正在跑的动作层数（begin 到 end 之间）
     private int queueNumbers;
-    private volatile boolean enabled = true;
+    private volatile BooleanSupplier switchSource = ALWAYS_ON;
     private volatile boolean closed;
     /** 开关关着、hub 已关闭时 subscribe 给的句柄：没打开，什么都不做 */
     private static final Subscription NOT_SUBSCRIBED = new Subscription() {
@@ -346,7 +356,7 @@ public final class BrowserAgentActionHub implements AutoCloseable {
         if (listener == null) return NOT_SUBSCRIBED;
         try {
             synchronized (lock) {
-                if (closed || !enabled) return NOT_SUBSCRIBED;
+                if (closed || !enabledNow()) return NOT_SUBSCRIBED;
                 pruneLocked();
                 Queue queue = new Queue(listener);
                 subscriptions.add(queue);
@@ -357,27 +367,44 @@ public final class BrowserAgentActionHub implements AutoCloseable {
         }
     }
 
-    public boolean isEnabled() { return enabled; }
+    /** 开关现在开着没有：每次都问来源，不缓存 */
+    public boolean isEnabled() { return enabledNow(); }
 
     /**
-     * 纯显示开关。关掉：先给现有订阅发一条 CLEAR，再把它们全部注销——之后发射是空操作、订阅也登记不上；
+     * 纯显示开关的来源：每次订阅、发射都现看，改了配置不用重建会话（{@code BrowserManager} 接的是 tools.json 的
+     * {@code browser.agentCursorEnabled}）。来源抛异常的那一次按关掉算。null = 恒开。
+     */
+    public void setEnabledBy(BooleanSupplier source) {
+        switchSource = source == null ? ALWAYS_ON : source;
+    }
+
+    /**
+     * 把开关定成常量。关掉：先给现有订阅发一条 CLEAR，再把它们全部注销——之后发射是空操作、订阅也登记不上；
      * 重新打开后界面要重新订阅。
      */
     public void setEnabled(boolean on) {
+        if (on) {
+            setEnabledBy(ALWAYS_ON);
+            return;
+        }
         try {
             synchronized (lock) {
-                if (enabled == on || closed) return;
-                if (on) {
-                    enabled = true;
-                    return;
-                }
+                switchSource = ALWAYS_OFF;
+                if (closed) return;
                 clearLocked(LABEL_DISABLED, "可视化光标已关闭");
-                enabled = false;
                 for (Queue queue : subscriptions) queue.finish();
                 subscriptions.clear();
             }
         } catch (Throwable never) {
             /* 开关失败不影响动作线程 */
+        }
+    }
+
+    private boolean enabledNow() {
+        try {
+            return switchSource.getAsBoolean();
+        } catch (Throwable broken) {
+            return false;   // 取不到开关的值：按关掉算，宁可少画
         }
     }
 
@@ -484,7 +511,7 @@ public final class BrowserAgentActionHub implements AutoCloseable {
     public void advanceEpoch(String label) {
         try {
             synchronized (lock) {
-                if (closed || !enabled) return;
+                if (closed || !enabledNow()) return;
                 if (depth > 0) {
                     epoch = EPOCHS.incrementAndGet();
                     return;
@@ -499,13 +526,13 @@ public final class BrowserAgentActionHub implements AutoCloseable {
     // ==================== 内部 ====================
 
     private boolean liveLocked() {
-        return enabled && !closed && !subscriptions.isEmpty();
+        return enabledNow() && !closed && !subscriptions.isEmpty();
     }
 
     private long clearLocked(String label, String statusText) {
         epoch = EPOCHS.incrementAndGet();
         pruneLocked();
-        if (!enabled || subscriptions.isEmpty()) return 0;
+        if (subscriptions.isEmpty()) return 0;
         BrowserAgentActionEvent event = new BrowserAgentActionEvent(epoch, ++lastSeq, 0, "", BrowserAgentActionEvent.CLEAR,
                 0, 0, BrowserAgentActionEvent.NONE, BrowserAgentActionEvent.PHASE_DONE, clean(label, 16),
                 false, false, clean(statusText, 60), 0, 0, System.nanoTime());

@@ -3,6 +3,8 @@ package com.minion.core.tools.browser;
 import com.google.gson.*;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.ToolArguments;
+import com.minion.core.tools.browser.cursor.BrowserAgentActionEvent;
+import com.minion.core.tools.browser.cursor.BrowserAgentActionHub;
 import java.io.IOException;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -312,6 +314,8 @@ final class BrowserReliability {
         uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
         int dialogMark = session.dialogMark();
         BrowserSession.PopupWatch popupWatch = "click".equals(action) ? session.beforeClick() : null;   // 之后据此认出新窗口 / 被拦的 window.open
+        BrowserAgentActionHub.Action cursorWas = session.cursorBegin(action);
+        cursorAimAtElement(frame, before);
         try {
             JsonObject result = object(session.inspect(script(frame, selector, true,
                     "if(!info.interactive||info.authRequired)throw Error('元素不可交互或登录失效');"
@@ -319,6 +323,8 @@ final class BrowserReliability {
                     + operation + "return {executed:true,before:info};")));
             if (!bool(result, "executed")) throw new IOException("动作未收到明确执行回执");
             JsonObject finished = null;
+            if ("type".equals(action) && !bool(result, "contentEditable"))
+                session.cursor().status(BrowserAgentActionEvent.PHASE_TYPING, "输入");   // 脚本写进去的；contenteditable 那条走 session.insertText
             if ("type".equals(action) && bool(result, "contentEditable")) {
                 session.insertText(text(args, "value"));   // 整段内容换成要写的文字（isTrusted 的 input 事件）；append 时接在后面
                 if (appending) {
@@ -348,22 +354,31 @@ final class BrowserReliability {
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             session.markFocusStale();
             session.broadcastActivity(BrowserActivity.fromSelectorProbe(action, before, selector, session.currentTabId()));
-            addReceipt(receipt); uncertain = ""; return receipt;
+            addReceipt(receipt); uncertain = "";
+            session.cursor().result(true, false, BrowserSession.CURSOR_VERIFIED);
+            return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             // 动作已经发出去了（上面那句 evaluate 里的 e.click()）：页面停在它自己弹出的对话框上。不算「结果不确定」，
             // 记下来，不确定闩锁先留着，等 dialog_accept / dialog_dismiss 之后接着核对回执（BrowserSession.resumeInterrupted）
             session.noteInterrupted(action, args, receiptSelector, frame, timeout, opened);
+            session.cursor().result(false, false, BrowserSession.CURSOR_DIALOG);
             return BrowserSession.waitingForDialog(opened.dialog, "selector_" + action);
         } catch (BrowserSession.DialogPending stuck) {
             // 动作发出去了、核对回执时又弹出别的对话框：同上
             session.noteInterrupted(action, args, receiptSelector, frame, timeout,
                     new CdpClient.DialogInterrupted("", stuck.dialog, -1, ""));
+            session.cursor().result(false, false, BrowserSession.CURSOR_DIALOG);
             return BrowserSession.waitingForDialog(stuck.dialog, "selector_" + action);
         } catch (BrowserSession.FormFailure known) {
-            uncertain = ""; throw known;   // 结果是明确的（文字没写进去）：不暂停、不重试
+            uncertain = "";
+            session.cursor().result(false, true, "未达成");   // 原因里可能带着页面上的文字，不往外带
+            throw known;   // 结果是明确的（文字没写进去）：不暂停、不重试
         } catch (IOException e) {
             pause("动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
+            session.cursor().result(false, false, BrowserSession.CURSOR_UNCERTAIN);
             throw new IOException(state().toString(), e);
+        } finally {
+            session.cursorEnd(cursorWas);
         }
     }
 
@@ -371,6 +386,19 @@ final class BrowserReliability {
     private JsonObject run(String frame, String selector, String what, String... args) throws IOException {
         return object(session.inspect(BrowserForm.script(frame, selector, false, what,
                 args.length > 0 ? args[0] : "", args.length > 1 ? args[1] : "")));
+    }
+
+    /**
+     * 可视化光标（2026-12-23）：选择器路径的动作是脚本做的，没有真实的计划点。目标框拿得到就报框中心的估算点
+     * （RECT_CENTER_ESTIMATE，不是精确计划坐标）；目标在子 frame 里时，页面上量到的框是那个 frame 自己的坐标，
+     * 换算不成主视口的，不带坐标；没有框也不带。原生鼠标的点击（clickCenter / clickAt）报的是真实计划点，不在这里。
+     */
+    private void cursorAimAtElement(String frame, JsonObject before) {
+        if (before == null || !frame.isEmpty() || !hasRect(before)) return;
+        JsonObject rect = before.getAsJsonObject("rect");
+        session.cursor().aim(rect.get("x").getAsDouble() + rect.get("width").getAsDouble() / 2,
+                rect.get("y").getAsDouble() + rect.get("height").getAsDouble() / 2,
+                BrowserAgentActionEvent.RECT_CENTER_ESTIMATE);
     }
 
     private static boolean hasRect(JsonObject o) {
@@ -428,6 +456,8 @@ final class BrowserReliability {
             }
         }
         int dialogMark = session.dialogMark();
+        BrowserAgentActionHub.Action cursorWas = session.cursorBegin(action);
+        cursorAimAtElement(frame, before);
         // 发键路径的不确定窗口只在真正 dispatchKey 之前开启（见下面 press != null 分支）；
         // 其余表单动作保持原来的边界（它们从第一步就会改页面）。
         if (press == null) uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
@@ -542,24 +572,33 @@ final class BrowserReliability {
             session.broadcastActivity(before != null
                     ? BrowserActivity.fromSelectorProbe(action, before, selector, session.currentTabId())
                     : BrowserActivity.page(action, "当前焦点", session.currentTabId()));
-            addReceipt(receipt); uncertain = ""; return receipt;
+            addReceipt(receipt); uncertain = "";
+            session.cursor().result(true, false, BrowserSession.CURSOR_VERIFIED);
+            return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             session.noteInterrupted(action, args, "", frame, timeout, opened);
+            session.cursor().result(false, false, BrowserSession.CURSOR_DIALOG);
             return BrowserSession.waitingForDialog(opened.dialog, "selector_" + action);
         } catch (BrowserSession.DialogPending stuck) {
             session.noteInterrupted(action, args, "", frame, timeout, new CdpClient.DialogInterrupted("", stuck.dialog, -1, ""));
+            session.cursor().result(false, false, BrowserSession.CURSOR_DIALOG);
             return BrowserSession.waitingForDialog(stuck.dialog, "selector_" + action);
         } catch (BrowserSession.FormFailure known) {
-            uncertain = ""; throw known;   // 结果是明确的：不暂停、不重试
+            uncertain = "";
+            session.cursor().result(false, true, "未达成");   // 含 NotDispatched 的预检拒绝；原因里可能带着页面上的文字，不往外带
+            throw known;   // 结果是明确的：不暂停、不重试
         } catch (IOException e) {
             if (press != null && !keyAttempted) {
                 uncertain = "";   // 还没走到发键：确定未执行，不挂不确定闩锁
+                session.cursor().result(false, true, "未执行");
                 throw new BrowserSession.FormFailure("按键没有发出去：" + (e.getMessage() == null ? e.toString() : e.getMessage()));
             }
             pause("动作结果不确定，禁止重试；请人工核对页面/服务端回执: " + e.getMessage());
+            session.cursor().result(false, false, BrowserSession.CURSOR_UNCERTAIN);
             throw new IOException(state().toString(), e);
         } finally {
             if (press != null && !keyAttempted) uncertain = "";   // 未走到发键就退出：不留不确定闩锁
+            session.cursorEnd(cursorWas);
         }
     }
 
