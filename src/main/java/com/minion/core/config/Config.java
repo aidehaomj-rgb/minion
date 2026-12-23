@@ -334,6 +334,15 @@ public class Config {
      */
     public boolean toolsParallelMetadataDriven() { return Boolean.parseBoolean(get("tools.parallel.metadataDriven", "true")); }
 
+    /** P1-C 只读并行+写互斥并按调用序回执调度总开关（默认 false=沿用旧 ToolBatchScheduler；推荐生产验证后设 true） */
+    public boolean toolsOrderedConcurrencyEnabled() { return Boolean.parseBoolean(get("tools.orderedConcurrency.enabled", "false")); }
+
+    /** P1-C 后台子 Agent 完成通知模式：batch_boundary（默认，安全点合批）或 immediate（单条即时） */
+    public String agentChildNoticeMode() {
+        String value = get("agent.childNotice.mode", "batch_boundary");
+        return value != null && "immediate".equalsIgnoreCase(value.trim()) ? "immediate" : "batch_boundary";
+    }
+
     /** v2.4 §5.1 microcompact（默认 false=legacy；replica-offline 开启）；闲置阈值分钟数可配 */
     public boolean microcompactEnabled() { return Boolean.parseBoolean(get("microcompact.enabled", "false")); }
 

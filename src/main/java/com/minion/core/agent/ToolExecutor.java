@@ -134,10 +134,11 @@ final class ToolExecutor {
             store.discardStale(taskId,revision,"superseded_or_session_changed");
             List<ParentNotificationStore.Notice> pending=store.pending(taskId,revision);
             if(!pending.isEmpty()){
+                int maxBatch="immediate".equalsIgnoreCase(agentLoop.childNoticeMode())?1:16;
                 List<ParentNotificationStore.Notice> batch=new ArrayList<ParentNotificationStore.Notice>();
                 StringBuilder text=new StringBuilder();
                 for(ParentNotificationStore.Notice notice:pending){
-                    if(batch.size()>=16)break;
+                    if(batch.size()>=maxBatch)break;
                     if(text.length()>0)text.append("\n\n");
                     text.append(notice.text);batch.add(notice);
                 }
