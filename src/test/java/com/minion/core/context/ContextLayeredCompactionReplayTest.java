@@ -481,6 +481,78 @@ public class ContextLayeredCompactionReplayTest {
                 i = j;
             } else i++;
         }
+        // 跨块全局口径：相邻配对看不出「整段尾窗被加了两遍」，这里要求 id 全局唯一、回执集合与声明集合完全相等
+        Set<String> declared = new LinkedHashSet<String>();
+        for (Message m : messages) {
+            if (m.role != Message.Role.ASSISTANT || m.toolCalls == null) continue;
+            for (ToolCall c : m.toolCalls)
+                assertTrue(label + ": tool_call id 跨消息重复 " + c.id, declared.add(c.id));
+        }
+        Set<String> answered = new LinkedHashSet<String>();
+        for (Message m : messages) {
+            if (m.role != Message.Role.TOOL) continue;
+            assertTrue(label + ": tool 回执没有对应的 tool_call " + m.toolCallId, declared.contains(m.toolCallId));
+            assertTrue(label + ": 同一 toolCallId 的回执出现多次 " + m.toolCallId, answered.add(m.toolCallId));
+        }
+        assertEquals(label + ": 全量 tool_call 与全量 tool 回执集合不相等", declared, answered);
+    }
+
+    /** 完整分层压缩后尾窗每条只出现一次、tool_call id 全局唯一、前缀调用不混入、token 确实下降。 */
+    @Test public void fullCompactionKeepsEachTailMessageOnceWithGloballyUniqueToolCallIds() {
+        ContextManager cm = new ContextManager(200000, 0.8, 24, null, 0);
+        cm.configureLayeredSession("sess-tail-once", null, temp.getRoot().toPath());
+        LayeredCompactor.Options opts = cm.layeredOptions();
+        opts.keepRecentMessages = 4;
+        cm.setLayeredOptions(opts);
+
+        List<Message> history = new ArrayList<Message>();
+        history.add(Message.system("sys"));
+        Message anchor = Message.realUser("任务锚点 TAIL_ONCE_ANCHOR：核对三组数据后交付");
+        anchor.taskRevision = 1L;
+        history.add(anchor);
+        for (int i = 0; i < 3; i++) {
+            Message a = Message.assistant("第 " + i + " 组工具调用");
+            a.toolCalls = new ArrayList<ToolCall>();
+            a.toolCalls.add(call("chain-" + i + "-a", "Bash"));
+            a.toolCalls.add(call("chain-" + i + "-b", "Read"));
+            history.add(a);
+            history.add(Message.toolResult("chain-" + i + "-a", "Bash", "结果 " + i + "A " + repeatChar('x', 6000), true));
+            history.add(Message.toolResult("chain-" + i + "-b", "Read", "结果 " + i + "B " + repeatChar('y', 6000), true));
+        }
+        // 尾窗 = 最近 4 条的切点避开 TOOL 之后的全部消息（第 2 组 assistant + 两条回执 = 3 条），任务锚点不在其中
+        int keepFrom = history.size() - Math.max(4, Math.min(opts.keepRecentMessages, 24));
+        while (history.get(keepFrom).role == Message.Role.TOOL) keepFrom++;
+        List<Message> expectedTail = new ArrayList<Message>(history.subList(keepFrom, history.size()));
+
+        List<Message> full = cm.compressLayered(history, "任务清单", anchor.content, true);
+        LayeredCompactor.Result lr = cm.lastLayeredResult();
+        assertEquals("full", lr.stage);
+        assertNull(StructuredCheckpoint.validate(full));
+        assertTrue("afterTokens=" + lr.afterTokens + " beforeTokens=" + lr.beforeTokens, lr.afterTokens < lr.beforeTokens);
+        // system + 摘要 + 强事实块 + 尾窗 3 条 + 重新挂回的任务锚点
+        assertEquals(3 + expectedTail.size() + 1, full.size());
+
+        Set<String> expectedIds = new LinkedHashSet<String>();
+        for (Message m : expectedTail) {
+            if (m.toolCalls != null) for (ToolCall c : m.toolCalls) expectedIds.add(c.id);
+            int occurrences = 0;
+            for (Message out : full)
+                if (out.role == m.role && java.util.Objects.equals(out.toolCallId, m.toolCallId)
+                        && java.util.Objects.equals(out.content, m.content)) occurrences++;
+            assertEquals("尾窗消息出现次数 role=" + m.role + " toolCallId=" + m.toolCallId, 1, occurrences);
+        }
+        Set<String> declared = new LinkedHashSet<String>(), answered = new LinkedHashSet<String>();
+        for (Message m : full) {
+            if (m.role == Message.Role.ASSISTANT && m.toolCalls != null)
+                for (ToolCall c : m.toolCalls) assertTrue("重复 tool_call id " + c.id, declared.add(c.id));
+            if (m.role == Message.Role.TOOL) assertTrue("重复回执 " + m.toolCallId, answered.add(m.toolCallId));
+        }
+        assertEquals("只有尾窗的调用留在 wire 里", expectedIds, declared);
+        assertEquals(expectedIds, answered);
+        int anchors = 0;
+        for (Message m : full) if (anchor.content.equals(m.content)) anchors++;
+        assertEquals("任务锚点只出现一次", 1, anchors);
+        assertWirePairing(full, "full tail-once");
     }
 
     private static ToolCall call(String id, String name) {

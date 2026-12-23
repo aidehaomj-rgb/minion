@@ -185,13 +185,6 @@ public final class LayeredCompactor {
         for (Message p : protectedKeep) if (!assembled.contains(p)) assembled.add(p);
 
         Message latestUserMsg = lastUserMessage(source);
-        for (int i = keepFrom; i < source.size(); i++) {
-            Message m = source.get(i);
-            if (m.role == Message.Role.SYSTEM || m.summary || m.pinned || SkillResidency.isSkill(m) || SkillResidency.isReference(m))
-                continue;
-            if (m.content != null && m.content.contains(RecoverySupport.HOST_FACTS_BEGIN)) continue;
-            tail.add(m);
-        }
         if (latestUserMsg != null) {
             boolean present = false;
             for (Message t : tail) if (sameMessage(t, latestUserMsg)) present = true;
