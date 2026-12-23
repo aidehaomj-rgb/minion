@@ -10,8 +10,10 @@ import com.minion.core.tools.computeruse.ComputerBatch;
 import com.minion.core.tools.browser.BrowserActionTool;
 import com.minion.core.tools.browser.BrowserBatchTool;
 
+import java.lang.reflect.Field;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** P2 声明式批次共享预检、开关与生产账本绑定辅助（不改 AgentLoop 调度结构，只经 bindRegistry 挂账本与配置读取）。 */
@@ -24,6 +26,82 @@ public final class BatchStepSupport {
     private BatchStepSupport() { }
 
     public static boolean systemExtendedEnabled() { return Boolean.getBoolean(EXT_PROP); }
+
+    /** 批次执行时实时解析账本、sessionId 与 taskRevision 的作用域；可显式传 Supplier 或经 dynamicScope 绑定宿主 loop。 */
+    public static final class LedgerScope {
+        private final Supplier<ActionLedger> ledgerSupplier;
+        private final Supplier<String> sessionIdSupplier;
+        private final LongSupplier revisionSupplier;
+
+        public LedgerScope(Supplier<ActionLedger> ledgerSupplier, Supplier<String> sessionIdSupplier,
+                           LongSupplier revisionSupplier) {
+            this.ledgerSupplier = ledgerSupplier;
+            this.sessionIdSupplier = sessionIdSupplier;
+            this.revisionSupplier = revisionSupplier;
+        }
+        public ActionLedger ledger() { return ledgerSupplier != null ? ledgerSupplier.get() : null; }
+        public String sessionId() {
+            String s = sessionIdSupplier != null ? sessionIdSupplier.get() : null;
+            return s == null || s.trim().isEmpty() ? "p2-batch" : s;
+        }
+        public long revision() {
+            long r = revisionSupplier != null ? revisionSupplier.getAsLong() : 1L;
+            return r < 1L ? 1L : r;
+        }
+    }
+
+    public static LedgerScope fixedScope(ActionLedger ledger, String sessionId, long taskRevision) {
+        return new LedgerScope(() -> ledger, () -> sessionId, () -> taskRevision);
+    }
+
+    /**
+     * 从绑定账本的宿主回调上下文找到所属 AgentLoop（经 p0Recovery 账本 PendingBridge 的外围引用），
+     * 使 /new 或 restoreSession 后每次批次执行现读当前 session.id、taskState.revision() 与当前会话账本；
+     * 非生产宿主手工构造账本时回退到绑定的固定值。
+     */
+    public static LedgerScope dynamicScope(final ActionLedger boundLedger, final String fallbackSessionId,
+                                           final long fallbackRevision) {
+        final com.minion.core.agent.AgentLoop loop = findHostLoop(boundLedger);
+        if (loop == null) return fixedScope(boundLedger, fallbackSessionId, fallbackRevision);
+        return new LedgerScope(
+                loop::actionLedger,
+                () -> loop.session() != null ? loop.session().id : fallbackSessionId,
+                () -> loop.session() == null || loop.session().taskState == null
+                        ? fallbackRevision : loop.session().taskState.revision());
+    }
+
+    private static com.minion.core.agent.AgentLoop findHostLoop(ActionLedger ledger) {
+        if (ledger == null) return null;
+        try {
+            Field bf = ledger.getClass().getDeclaredField("pendingBridge");
+            bf.setAccessible(true);
+            Object bridge = bf.get(ledger);
+            if (bridge == null) return null;
+            Object scope = enclosingInstance(bridge);
+            for (int depth = 0; scope != null && depth < 4; depth++) {
+                for (Field f : scope.getClass().getDeclaredFields()) {
+                    if (com.minion.core.agent.AgentLoop.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        Object v = f.get(scope);
+                        if (v != null) return (com.minion.core.agent.AgentLoop) v;
+                    }
+                }
+                scope = enclosingInstance(scope);
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private static Object enclosingInstance(Object o) throws Exception {
+        if (o == null) return null;
+        for (Field f : o.getClass().getDeclaredFields()) {
+            if (f.isSynthetic() && f.getName().startsWith("this$")) {
+                f.setAccessible(true);
+                return f.get(o);
+            }
+        }
+        return null;
+    }
 
     /** 生产装配一次性给本会话注册表里的 ComputerBatch / BrowserBatch / BrowserAction 绑定共享账本与配置开关读取。 */
     public static void bindRegistry(Iterable<Tool> tools, ActionLedger ledger,

@@ -67,9 +67,12 @@ final class ProcessSessionManager {
     static final String CATEGORY_NOT_FOUND = "NOT_FOUND";
     static final String CATEGORY_INVALID = "INVALID_PARAM";
     static final String CATEGORY_DISABLED = "SESSION_CURSOR_DISABLED";
+    static final String CATEGORY_WRITE_BUSY = "WRITE_BUSY";
+    static final String CATEGORY_POOL_REJECTED = "WRITE_POOL_REJECTED";
 
     private static final int MAX_META_SCAN = 512;
-    private static final ExecutorService WRITE_POOL = new ThreadPoolExecutor(0, 32, 60L, TimeUnit.SECONDS,
+    /** 包可见 volatile 以便同包测试注入池满拒绝场景；生产恒为下方默认有界线程池。 */
+    static volatile ExecutorService WRITE_POOL = new ThreadPoolExecutor(0, 32, 60L, TimeUnit.SECONDS,
             new java.util.concurrent.SynchronousQueue<Runnable>(), r -> {
                 Thread t = new Thread(r, "minion-session-stdin-write");
                 t.setDaemon(true);
@@ -189,7 +192,7 @@ final class ProcessSessionManager {
                     throw new InterruptedException("session process start cancelled");
                 }
                 if (!jobs.isCurrent(jobs.get(handle.jobId))) {
-                    return errorJson(category("TASK_FENCED", "任务版本已变化，会话进程未启动: " + handle.jobId), false);
+                    return taskFencedAbort(jobs, handle);
                 }
                 process = pb.start();
                 ProcessCleanup.track(process);
@@ -316,6 +319,9 @@ final class ProcessSessionManager {
             long omitted = sOut.omitted + sErr.omitted;
             o.addProperty("omitted", omitted);
             o.addProperty("dropped", sOut.evictedTotal + sErr.evictedTotal);
+            o.addProperty("skippedDueToRingOverwrite", sOut.skippedDueToRingOverwrite + sErr.skippedDueToRingOverwrite);
+            o.addProperty("stdoutSkippedDueToRingOverwrite", sOut.skippedDueToRingOverwrite);
+            o.addProperty("stderrSkippedDueToRingOverwrite", sErr.skippedDueToRingOverwrite);
             boolean hasMoreOut = sOut.nextOffset < sOut.totalProduced;
             boolean hasMoreErr = sErr.nextOffset < sErr.totalProduced;
             o.addProperty("hasMoreStdout", hasMoreOut);
@@ -375,13 +381,25 @@ final class ProcessSessionManager {
                 return o;
             }
             if (!run.stdinInFlight.compareAndSet(false, true)) {
-                JsonObject o = category(CATEGORY_WRITE_TIMEOUT, "前一次 stdin 写入仍在阻塞未结束，本次拒写");
+                JsonObject o = category(CATEGORY_WRITE_BUSY, "前一次 stdin 写入仍在阻塞未结束，本次 0 字节未写");
                 o.addProperty("written", 0);
-                o.addProperty("partialWriteUnknown", true);
+                o.addProperty("omitted", bytes.length);
+                o.addProperty("partialWriteUnknown", false);
+                o.addProperty("writeBusy", true);
                 return o;
             }
         }
-        WRITE_POOL.execute(task);
+        try {
+            WRITE_POOL.execute(task);
+        } catch (RuntimeException rejected) {
+            run.stdinInFlight.set(false);
+            JsonObject o = category(CATEGORY_POOL_REJECTED, "stdin 写入线程池拒绝提交，本次 0 字节未写: " + rejected.getMessage());
+            o.addProperty("written", 0);
+            o.addProperty("omitted", bytes.length);
+            o.addProperty("partialWriteUnknown", false);
+            o.addProperty("rejected", true);
+            return o;
+        }
         try {
             task.get(timeout, TimeUnit.MILLISECONDS);
             JsonObject o = base(run);
@@ -466,9 +484,11 @@ final class ProcessSessionManager {
         catch (RuntimeException notInLedger) { rec = null; }
         if (rec == null) {
             try {
+                java.util.regex.Pattern token = java.util.regex.Pattern.compile(
+                        "(?:^|\\s)runId=" + java.util.regex.Pattern.quote(idOrRunId) + "(?=$|\\s)");
                 for (JobRecord candidate : jobs.list()) {
                     if ("process".equals(candidate.kind) && candidate.description != null
-                            && candidate.description.contains("runId=" + idOrRunId)) { rec = candidate; break; }
+                            && token.matcher(candidate.description).find()) { rec = candidate; break; }
                 }
             } catch (RuntimeException ignored) { }
         }
@@ -567,6 +587,16 @@ final class ProcessSessionManager {
         for (SessionRun r : all) {
             try { r.watcherThread.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
         }
+    }
+
+    ToolResult taskFencedAbort(RuntimeJobRegistry jobs, Handle handle) {
+        try { jobs.cancel(handle.jobId, "session start aborted before launch: task fenced"); }
+        catch (IOException cancelFailure) { controlNoteQuietly(cancelFailure); }
+        return errorJson(category("TASK_FENCED", "任务版本已变化，会话进程未启动: " + handle.jobId), false);
+    }
+
+    private static void controlNoteQuietly(IOException e) {
+        System.err.println("[minion] session cancel fence failed: " + e.getMessage());
     }
 
     private static ToolResult errorJson(JsonObject o, boolean noSideEffect) {
@@ -711,6 +741,8 @@ final class ProcessSessionManager {
 
         synchronized Slice read(long requestedCursor, boolean explicit, int maxBytes, boolean commitDelivered) {
             long startOffset = Math.max(0L, produced - capacity);
+            long baseCursor = explicit ? requestedCursor : delivered;
+            long skippedOverwrite = Math.max(0L, startOffset - baseCursor);
             long from = explicit ? Math.max(requestedCursor, startOffset) : Math.max(delivered, startOffset);
             from = Math.max(startOffset, Math.min(from, produced));
             long omitted = explicit ? Math.max(0L, startOffset - requestedCursor) : 0L;
@@ -735,6 +767,7 @@ final class ProcessSessionManager {
             s.nextOffset = next;
             s.totalProduced = produced;
             s.evictedTotal = Math.max(0L, produced - capacity);
+            s.skippedDueToRingOverwrite = skippedOverwrite;
             return s;
         }
 
@@ -754,7 +787,7 @@ final class ProcessSessionManager {
 
         static final class Slice {
             byte[] bytes = new byte[0];
-            long omitted, nextOffset, totalProduced, evictedTotal;
+            long omitted, nextOffset, totalProduced, evictedTotal, skippedDueToRingOverwrite;
         }
     }
 

@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 部署侧 MCP 只读/并行信任目录。缺文件、读失败、JSON 非法、版本不支持一律回退空目录（全保守）。
  * 只匹配非敏感连接标识（server / 规范化 URL 去 query / profile / 非敏感连接哈希），永不读取或保存 token 值。
+ * 生产建议显式钉 connectionHash；只按 server 名登记在同名换二进制且 inputSchema 不变时也会授予只读。
  */
 public final class McpTrustCatalog {
 
