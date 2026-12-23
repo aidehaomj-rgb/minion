@@ -14,7 +14,7 @@ final class CompactToolDescriptions {
         map.put("sessionrecall","只读检索会话历史，支持关键词、时间和偏移");
         map.put("clipboard","读写系统剪贴板；写入按现有权限确认");
         map.put("codeindex","代码索引、符号与引用检索；按路径和语言只读查询");
-        map.put("artifactverification","核验文件、Office、图片与网页证据；存在不等于业务正确");
+        map.put("artifactverification","核验文件、Office、图片、网页与数据报告；data的expectedText=行数/总计/小计期望或csv真值；存在不等于业务正确");
         map.put("computercontrol","桌面接管、恢复与限时限次授权；恢复须用户确认和有效令牌");
         map.put("computerbatch","执行桌面步骤批次；写动作逐步授权并回执");
         map.put("launchapp","启动指定本机应用，须确认");

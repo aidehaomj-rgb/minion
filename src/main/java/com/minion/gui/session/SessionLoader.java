@@ -159,6 +159,7 @@ final class SessionLoader {
         manager.runtimeConfigurer.followPluginSnapshot(() -> ctx.name, loop, pluginVersionAtStart); // 插件启用 / 停用 / 重载：本会话下一轮起生效（W8）
         SessionHandle h = new SessionHandle(s.id, ctx.name, s, loop, controller,
                 title, title == null, llm);
+        h.holdSessionLock(ctx.store.acquireSessionLock(h.id));
         bindParentResume(h);
         controller.setExternalWaitListener(job->{h.externalJob=job;for(SessionManager.Listener listener:manager.listenersForCollaborator())listener.onExternalWaitChanged(h,job);});
         controller.setAskStateListener(new java.util.function.Consumer<String>() {
@@ -224,8 +225,15 @@ final class SessionLoader {
     /** WP13：子 Agent 返回时主 Agent 空闲 → 经 SessionDispatcher 在本会话的串行队列上续接没做完的任务
      *  （agent.resumeOnChildReturn，默认关；新建和装载会话都绑，核对与串行提交都在 SessionDispatcher 那边） */
     void bindParentResume(final SessionHandle h) {
-        h.loop.setParentResumeRequester((sessionId, generation) ->
-                manager.sessionDispatcher.requestParentResume(h, sessionId, generation));
+        h.loop.setParentResumeRequester(new AgentLoop.ParentResumeRequester() {
+            @Override public boolean requestParentResume(String sessionId, long generation) {
+                return manager.sessionDispatcher.requestParentResume(h, sessionId, generation);
+            }
+            // P2-5：immediate 模式下主 Agent 空闲时的通知排空，同样排在本会话的串行队列上
+            @Override public boolean requestNoticeDrain(String sessionId) {
+                return manager.sessionDispatcher.requestNoticeDrain(h, sessionId);
+            }
+        });
         h.loop.setHostFactsProvider(childId -> manager.hostFacts(h.loop));
     }
 
@@ -235,6 +243,7 @@ final class SessionLoader {
         SkillSet.Result sk = manager.toolAssembler.skillsOf(ctx.name);
         String mdAbs = manager.workspaceRegistry.projectMdOf(ctx.name);
         String projSkills = manager.workspaceRegistry.projectSkillsDirOf(ctx.name);
+        h.holdSessionLock(ctx.store.acquireSessionLock(h.id)); // 先拿锁再读盘：清理方探测到有人在用就不会删
         Session s = ctx.store.load(h.id);
         ModelConfig mc = manager.modelForSession(s);
         boolean missingModel = s.modelDisplayName != null && manager.modelsForCollaborator().get(s.modelDisplayName) == null;

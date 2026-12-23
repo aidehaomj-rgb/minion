@@ -43,6 +43,8 @@ public class SdkDuplexResumeTest {
         volatile Runnable beforeResumeTurnEnds;
         /** 核心里每个任务的续接上限（TaskState.NOTIFICATION_CONTINUATION_LIMIT）；默认不设限，已有的用例不受影响 */
         volatile int continuationLimit = Integer.MAX_VALUE;
+        /** P2-5：空闲排空在哪条线程上被调了几次 */
+        final List<Thread> drains = new CopyOnWriteArrayList<Thread>();
 
         private void enter() { widest.getAndUpdate(w -> Math.max(w, inFlight.incrementAndGet())); }
         private void exit() { inFlight.decrementAndGet(); }
@@ -61,6 +63,7 @@ public class SdkDuplexResumeTest {
         @Override public int lastTurnToolRounds() { return 1; }
         @Override public String pauseCode() { return null; }
         @Override public void interrupt() { }
+        @Override public void drainControlNoticesWhenIdle() { drains.add(Thread.currentThread()); }
         @Override public String setPermissionMode(String mode) { return null; }
         @Override public String setModel(String model) { return null; }
         @Override public boolean notificationContinuationAvailable() { return available && resumes.size() < continuationLimit; }
@@ -190,6 +193,28 @@ public class SdkDuplexResumeTest {
         for (JsonObject result : run.results()) assertFalse(result.toString(), result.get("is_error").getAsBoolean());
         assertEquals("两轮之间回到过空闲", Arrays.asList("idle", "running", "idle", "running", "idle"), run.transitions());
         assertEquals("全程串行", 1, run.engine.widest.get());
+    }
+
+    /** P2-5：immediate 模式下主 Agent 空闲时有刚入账的通知——排进跑回合的同一个串行队列，只排空、不开续接轮、不报 running；
+     *  别的会话的不接，宿主断连后不接。 */
+    @Test public void anIdleNoticeDrainRunsOnTheTurnQueueWithoutStartingATurn() throws Exception {
+        Run run = new Run();
+        int exit = run.drive(r -> {
+            initialize(r);
+            assertFalse("别的会话的不接", r.duplex.drainNoticesOnQueue("sess-other"));
+            assertTrue(r.duplex.drainNoticesOnQueue("sess-test"));
+            r.awaitTurnQueueDrained();
+            assertEquals("接下的请求跑一次", 1, r.engine.drains.size());
+            assertSame("排在跑回合的同一个队列上",
+                    r.duplex.turnQueueForTest().submit(() -> Thread.currentThread()).get(5, TimeUnit.SECONDS), r.engine.drains.get(0));
+            assertEquals("只排空，不开续接轮", 0, r.engine.resumes.size());
+            assertEquals("不动用户回合", 0, r.engine.prompts.size());
+        });
+        String output = run.captured.toString("UTF-8");
+        assertEquals(output, 0, exit);
+        assertEquals("排空不报 running、不出 result 帧", java.util.Collections.singletonList("idle"), run.transitions());
+        assertEquals(output, 0, run.results().size());
+        assertFalse("宿主断连后不接", run.duplex.drainNoticesOnQueue("sess-test"));
     }
 
     /** 2026-12-17 审计 P1-2：用户回合收尾时核心来补问续接（回合 finally 里）——那一刻这一轮的 Future 还没结束，只能先不接；

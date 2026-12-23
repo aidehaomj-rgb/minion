@@ -188,7 +188,7 @@ final class HeadlessPlugins {
             watchMcp(mcp, loop, allowedTools, !config.mcpConfirmSkip());
             for (com.minion.core.mcp.McpServer s : mcp.allServers())
                 if (keep.contains(s.name) && s.state == com.minion.core.mcp.McpServer.State.CONNECTED)
-                    syncMcpTools(registry, s, mcp, allowedTools, !config.mcpConfirmSkip());
+                    syncMcpTools(registry, s, mcp, allowedTools, !config.mcpConfirmSkip(), config);
         }
         return runtime;
     }
@@ -202,7 +202,8 @@ final class HeadlessPlugins {
         watcher = new McpManager.Listener() {
             @Override public void onStateChanged(com.minion.core.mcp.McpServer server) {
                 if (!server.name.startsWith(McpManager.MANAGED_PREFIX)) return;   // 只管插件托管的服务器
-                if (mcp.isManaged(server.name)) syncMcpTools(loop.registry(), server, mcp, allowedTools, confirm);
+                if (mcp.isManaged(server.name)) syncMcpTools(loop.registry(), server, mcp, allowedTools, confirm,
+                        loop.confirmGate().config());
                 else removeMcpTools(loop.registry(), server.name);   // 已注销：留着的话模型看到的工具点下去只会报错
             }
         };
@@ -215,7 +216,7 @@ final class HeadlessPlugins {
      * 连这个名字也被占才跳过。不在 --allowedTools 里的不注册
      */
     private static void syncMcpTools(ToolRegistry registry, com.minion.core.mcp.McpServer server, McpManager mcp,
-            List<String> allowedTools, boolean confirm) {
+            List<String> allowedTools, boolean confirm, final com.minion.core.config.Config config) {
         boolean connected = server.state == com.minion.core.mcp.McpServer.State.CONNECTED;
         Set<String> advertised = new HashSet<String>();
         if (connected)
@@ -238,7 +239,9 @@ final class HeadlessPlugins {
             Tool taken = registry.get(name);
             if (taken == null || (taken instanceof com.minion.core.tools.mcp.McpProxyTool
                     && server.name.equals(((com.minion.core.tools.mcp.McpProxyTool) taken).serverName())))
-                registry.register(new com.minion.core.tools.mcp.McpProxyTool(mcp, server.name, info, confirm, name));
+                registry.register(new com.minion.core.tools.mcp.McpProxyTool(mcp, server.name, info, confirm, name,
+                        config == null ? null : config.mcpReadonlyTrustFilePath(), server,
+                        () -> config == null ? "" : config.mcpTrustedConcurrencyServers()));
         }
     }
 

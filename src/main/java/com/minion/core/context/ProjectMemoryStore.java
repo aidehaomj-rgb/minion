@@ -26,6 +26,9 @@ public final class ProjectMemoryStore {
     private final Gson gson = new Gson();
     private final Path root;
     private final SourceFingerprintBatch.Hasher sourceHasher;
+    /** 带来源凭证的规则账本；没有账本文件（只有存量旧记忆）时为空，召回与排序不变。 */
+    private volatile DualDomainMemoryService.Ledger ledger;
+    private String viewerWorkspaceId;
     private static final Object[] MUTATIONS = new Object[64];
     static { for (int i = 0; i < MUTATIONS.length; i++) MUTATIONS[i] = new Object(); }
     /** 条目目录对应的变更锁（静态条带）。包内可见：MemoryConsolidator 重建 MEMORY.md 时与条目写操作互斥 */
@@ -228,6 +231,52 @@ public final class ProjectMemoryStore {
     private static String safeToken(String value) {
         String token = value == null ? "" : value.replaceAll("[^A-Za-z0-9_.-]", "_");
         return token.length() > 80 ? token.substring(0, 80) : token;
+    }
+
+    /** 以哪个工作区的身份读这个库：个人域里限定工作区的规则只对该工作区返回；不设就只返回个人共享的。 */
+    public ProjectMemoryStore viewing(Path workspaceRoot) {
+        try { viewerWorkspaceId = workspaceRoot == null ? null : workspaceRoot.toRealPath().toString(); }
+        catch (IOException | RuntimeException unavailable) {
+            viewerWorkspaceId = workspaceRoot == null ? null : workspaceRoot.toAbsolutePath().normalize().toString();
+        }
+        return this;
+    }
+
+    /**
+     * 登记一条带来源凭证的规则（生产写入入口）：域由库决定——项目库 = 项目域，全局库 = 个人域。
+     * 项目域的来源文件须在该工作区内（双方取真实路径后比较）。登记即核验；源文件或规则正文变了就不再召回。
+     */
+    public Entry rememberRule(String type, String text, String sourceLabel, String ruleKey, Path sourceFile,
+                              long sourceRevision, List<String> extraAliases) throws IOException {
+        return rememberRule(type, text, sourceLabel, ruleKey, sourceFile, sourceRevision, null, extraAliases);
+    }
+
+    /** workspaceScope 非 null（仅个人域）：这条规则只对该工作区返回，别的工作区和不知道工作区的调用方都拿不到。 */
+    public Entry rememberRule(String type, String text, String sourceLabel, String ruleKey, Path sourceFile,
+                              long sourceRevision, Path workspaceScope, List<String> extraAliases) throws IOException {
+        synchronized (mutationLock()) {
+            return ledger(true).register(type, text, sourceLabel, ruleKey, sourceFile, sourceRevision, workspaceScope, extraAliases);
+        }
+    }
+
+    private String ownWorkspaceId() {
+        try { return root.toRealPath().toString(); } catch (IOException | RuntimeException unavailable) { return root.toString(); }
+    }
+
+    /** 账本只在有账本文件（或这次要写入）时才加载；读不出按损坏报错，不当成「没有凭证」。调用方持变更锁。 */
+    private DualDomainMemoryService.Ledger ledger(boolean create) throws IOException {
+        DualDomainMemoryService.Ledger found = ledger;
+        if (found != null) return found;
+        synchronized (mutationLock()) {
+            if (ledger == null) {
+                Path file = entries.getParent().resolve(DualDomainMemoryService.Ledger.fileName(global));
+                if (create || Files.isRegularFile(file))
+                    ledger = DualDomainMemoryService.Ledger.load(this, file,
+                            global ? DualDomainMemoryService.DOMAIN_PERSONAL : DualDomainMemoryService.DOMAIN_PROJECT,
+                            global ? "*" : ownWorkspaceId(), global ? null : root, create);
+            }
+            return ledger;
+        }
     }
 
     /** Small verified index for a fresh conversation; details remain on disk. */
@@ -762,6 +811,10 @@ public final class ProjectMemoryStore {
                 Entry other = byId.get(id);
                 if (other != null && "verified".equals(other.state)) { conflicts.add(e.id); conflicts.add(id); }
             }
+        // 带来源凭证的规则在这里核对来源、权限与替代关系，没通过的不召回；没有凭证账本的记忆库不经过这里
+        DualDomainMemoryService.Ledger provenance = ledger(false);
+        if (provenance != null)
+            provenance.apply(all, global ? (scope.workspaceId != null ? scope.workspaceId : viewerWorkspaceId) : null);
         for (Entry e : all) {
             if (conflicts.contains(e.id)) e.state = "conflict";
             e.verified = "verified".equals(e.state);
@@ -1023,6 +1076,8 @@ public final class ProjectMemoryStore {
         public Conditions conditions;
     }
     public static final class Scope {
+        /** 以哪个工作区的身份召回（真实路径）；个人域里限定工作区的规则只对该工作区返回，不知道时按不合格算。 */
+        public String workspaceId;
         public String taskId, path;
         public long at, createdAfter, createdBefore, revision;
         public boolean pathFilterExplicit;

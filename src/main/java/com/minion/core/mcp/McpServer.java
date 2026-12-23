@@ -35,6 +35,8 @@ public class McpServer {
     /** sse：服务端点 */
     public String url;
     public Map<String, String> headers = new HashMap<String, String>();
+    /** 非敏感连接身份标签（部署信任目录可选核对；不填密钥/token），不进启动命令与密钥指纹 */
+    public String profile;
     public boolean enabled;
 
     // ===== 运行时状态（不落盘） =====
@@ -63,6 +65,7 @@ public class McpServer {
         out.env = s.env == null ? new HashMap<String, String>() : new HashMap<String, String>(s.env);
         out.url = s.url;
         out.headers = s.headers == null ? new HashMap<String, String>() : new HashMap<String, String>(s.headers);
+        out.profile = s.profile;
         out.enabled = s.enabled;
         return out;
     }

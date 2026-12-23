@@ -162,6 +162,9 @@ final class WorkspaceRegistry {
                 manager.jarDir, java.nio.file.Paths.get(w.workDir), null);
         try { ctx.order.addAll(ctx.store.loadOrder()); }
         catch (IOException e) { manager.notifyError("读取会话顺序失败: " + e.getMessage()); }
+        com.minion.core.storage.SessionCleanup.cleanupAsyncGuarded(
+                WorkspaceManager.sessionDirFor(manager.jarDir, w.workSpaceName),
+                manager.config.sessionCleanupPeriodDays(), () -> loadedSessionIds(ctx));
         return ctx;
     }
 
@@ -222,7 +225,15 @@ final class WorkspaceRegistry {
      * send/persist 按旧名查 ctx 落空）+ store 重建指向新目录。false=新名非法/重名
      */
     public boolean renameWorkspace(String oldName, String newName) {
-        if (!manager.workspacesForCollaborator().rename(oldName, newName)) return false;
+        // 会话目录整个挪走之前先放开活跃锁（Windows 上目录里有句柄开着就挪不动），迁移后按新目录重新取得
+        SessionManager.WorkspaceCtx renamed = manager.ctxByName.get(oldName);
+        java.util.List<SessionHandle> wereLocked = new ArrayList<SessionHandle>();
+        if (renamed != null)
+            for (SessionHandle h : renamed.sessions) if (h.releaseSessionLock()) wereLocked.add(h);
+        if (!manager.workspacesForCollaborator().rename(oldName, newName)) {
+            for (SessionHandle h : wereLocked) h.holdSessionLock(renamed.store.acquireSessionLock(h.id));
+            return false;
+        }
         manager.invalidateSkillCache(oldName); // 快照键跟随空间名迁移，防旧键残留（重新添加同名空间时误命中）
         SessionManager.WorkspaceCtx ctx = manager.ctxByName.remove(oldName);
         ctx.name = newName;
@@ -230,6 +241,7 @@ final class WorkspaceRegistry {
         ctx.store = new SessionStore(WorkspaceManager.sessionDirFor(manager.jarDir, newName),
                 manager.config.transcriptJsonl() ? manager.jarDir.resolve(".minion").resolve("transcripts").resolve(newName) : null); // 目录已迁移，store 跟随
         for (SessionHandle h : ctx.sessions) h.workspaceName = newName;
+        for (SessionHandle h : wereLocked) h.holdSessionLock(ctx.store.acquireSessionLock(h.id));
         if (manager.currentWorkspaceName.equals(oldName)) manager.currentWorkspaceName = newName;
         manager.notifyWorkspaceChanged();
         return true;
@@ -562,6 +574,13 @@ final class WorkspaceRegistry {
                     sb.append("\n  → ").append(c.name).append('(').append(c.arguments).append(')');
         }
         return sb.length() > 60000 ? sb.substring(0, 60000) + "\n…（已截断，完整见会话 JSONL）" : sb.toString();
+    }
+
+    private static java.util.Set<String> loadedSessionIds(SessionManager.WorkspaceCtx ctx) {
+        java.util.Set<String> ids = new java.util.HashSet<String>();
+        if (ctx != null && ctx.sessions != null)
+            for (SessionHandle h : ctx.sessions) if (h != null && h.id != null) ids.add(h.id);
+        return ids;
     }
 
 }

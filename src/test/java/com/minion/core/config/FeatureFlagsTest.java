@@ -176,9 +176,15 @@ public class FeatureFlagsTest {
         FeatureFlags flags = new FeatureFlags(configWith("hooks.timeoutBehavior=deny\n"));
         String view = flags.render("hooks.timeoutBehavior");
         assertTrue(view, view.contains("deny"));
-        assertTrue(view, view.contains("[未接线：设了不生效]"));
+        assertTrue("P1-D 已接线键应显示真实生效状态: " + view, view.contains("已接线生效"));
+        assertFalse(view.contains("未接线"));
+        assertTrue(FeatureFlags.wired("hooks.timeoutBehavior"));
+        assertTrue(FeatureFlags.wired("hooks.enabled"));
+        String unwiredView = flags.render("bash.autoBackground");
+        assertTrue(unwiredView, unwiredView.contains("EXTERNAL_WIRED_PENDING_MERGE") || unwiredView.contains("当前版本不生效"));
+        assertFalse(FeatureFlags.wired("bash.autoBackground"));
+        assertFalse(FeatureFlags.wired("glob.ccSemantics"));
         assertFalse(flags.render("team.enabled").contains("未接线"));
-        assertFalse(FeatureFlags.wired("hooks.enabled"));
         assertTrue(FeatureFlags.wired("credentials.protect"));
     }
 

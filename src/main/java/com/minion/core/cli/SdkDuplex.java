@@ -39,6 +39,8 @@ public final class SdkDuplex {
         /** 2026-12-17 审计 P1-2：用户回合收尾、这一轮的 Future 真正结束之后调一次——让核心把回合 finally 里没被接下的续接请求
          *  再问一遍。不支持的引擎什么都不做。 */
         default void retryParentResumeAfterIdle() { }
+        /** P2-5：immediate 模式下主 Agent 空闲时，在轮次线程上把已入账的子 Agent 通知排空进对话，不开模型轮。不支持的引擎什么都不做。 */
+        default void drainControlNoticesWhenIdle() { }
     }
 
     private final StreamJsonProtocol protocol;
@@ -162,7 +164,21 @@ public final class SdkDuplex {
 
     /** WP13：把循环的空闲续接请求接到本协议的轮次队列上（HeadlessRunner 装配 SDK 模式时调用）。 */
     public void bindParentResume(com.minion.core.agent.AgentLoop loop) {
-        loop.setParentResumeRequester((sessionId, generation) -> resumeOnChildReturn(sessionId, generation));
+        loop.setParentResumeRequester(new com.minion.core.agent.AgentLoop.ParentResumeRequester() {
+            @Override public boolean requestParentResume(String sessionId, long generation) {
+                return resumeOnChildReturn(sessionId, generation);
+            }
+            @Override public boolean requestNoticeDrain(String sessionId) { return drainNoticesOnQueue(sessionId); }
+        });
+    }
+
+    /** P2-5：immediate 模式下主 Agent 空闲时有刚入账的子 Agent 通知——排进跑回合的同一个单线程队列，只排空、不开模型轮。
+     *  有回合在跑时也接：排在它后面，通知由那个回合的安全点先取。宿主已断连时不接，通知留在台账里。 */
+    boolean drainNoticesOnQueue(String sessionId) {
+        ExecutorService queue = turns;
+        if (closed || queue == null || !engine.sessionId().equals(sessionId)) return false;
+        try { queue.execute(() -> engine.drainControlNoticesWhenIdle()); return true; }
+        catch (java.util.concurrent.RejectedExecutionException closing) { return false; }
     }
 
     /** 测试用：跑回合的那一个队列。测试先占住它，才能确定地排出「续接已经排上、还没开始」的时序。 */

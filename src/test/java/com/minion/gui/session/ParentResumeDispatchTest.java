@@ -24,9 +24,12 @@ import org.junit.rules.TemporaryFolder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -327,6 +330,32 @@ public class ParentResumeDispatchTest {
                 assertSame("续接排在同一个会话线程上，不并发重入", first, thread);
             assertTrue("界面有系统行说明在续接" + state(h),
                     containsLine(systemLines(h), "后台子 Agent 已返回，正在续接未完成的任务"));
+            assertTrue("没有报错" + log.errors, log.errors.isEmpty());
+        } finally { manager.release.countDown(); }
+    }
+
+    /** P2-5：immediate 模式、续接关——主回合停下之后子 Agent 才返回：通知立刻进对话，但只是排空，不开模型轮、不报运行；
+     *  写进会话的是会话线程，完成回调线程不碰会话消息。 */
+    @Test public void aChildReturningWhileIdleInImmediateModeIsDrainedOnTheSessionQueueWithoutATurn() throws Exception {
+        SessionHandle h = idleAfterBrokenStream("agent.childNotice.mode=immediate");
+        try {
+            final Set<Thread> writers = ConcurrentHashMap.newKeySet();
+            final List<Message> real = new ArrayList<Message>(h.session.messages);
+            h.session.messages = new AbstractList<Message>() {
+                @Override public Message get(int index) { return real.get(index); }
+                @Override public int size() { return real.size(); }
+                @Override public boolean add(Message message) { writers.add(Thread.currentThread()); return real.add(message); }
+            };
+            manager.send(h, "调研");
+            assertTrue("第一轮没有停下" + state(h), log.firstIdle.await(20, TimeUnit.SECONDS));
+            awaitChildInFlight(manager);
+            releaseChild(manager);
+            await(() -> noticeBatches(h) == 1, "通知进对话");
+            await(() -> h.loop.undeliveredChildNotices() == 0, "台账里没有待处理的通知");
+            assertEquals("只是排空，不开模型轮" + state(h), BROKEN_TURN_REQUESTS, manager.main.requests.get());
+            assertEquals("只起了用户那一轮", 1, log.started());
+            assertFalse("不开续接：回到空闲", h.running);
+            assertEquals("会话里的消息都由会话线程写入（通知也是）", Collections.singleton(manager.main.threads.get(0)), writers);
             assertTrue("没有报错" + log.errors, log.errors.isEmpty());
         } finally { manager.release.countDown(); }
     }

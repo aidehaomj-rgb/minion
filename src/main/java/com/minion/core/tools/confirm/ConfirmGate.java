@@ -384,6 +384,14 @@ public class ConfirmGate {
         }
     }
 
+    /** 本会话生效的会话层拒绝规则（SDK 宿主 permissionUpdates 写入的 deny）：供压缩强事实写明哪些工具的授权已被收回。只读。 */
+    public synchronized java.util.List<PermissionRule> sessionDenyRules() {
+        java.util.List<PermissionRule> out = new java.util.ArrayList<PermissionRule>();
+        for (PermissionRule rule : rules().snapshot())
+            if (rule.behavior == PermissionRule.Behavior.DENY && rule.source == PermissionRule.Source.SESSION) out.add(rule);
+        return out;
+    }
+
     /**
      * §12.2 仅运行权限策略评估（不弹 ConfirmUi），供 SDK 双向模式在调用宿主 can_use_tool 前后
      * 执行完整 13 步权限管线（含只读数据工作流前置、敏感路径与内容级 deny）。
@@ -394,8 +402,7 @@ public class ConfirmGate {
         }
         String content = contentOf(tool, args);
         java.util.List<Path> targets=pathsOf(tool.name(),args);
-        PermissionContext.ToolCheck tc = tool.isHighRisk(args)
-                ? PermissionContext.ToolCheck.PASSTHROUGH : PermissionContext.ToolCheck.ALLOW;
+        PermissionContext.ToolCheck tc = toolCheckFor(tool, args);
         if (tool instanceof com.minion.core.tools.mcp.McpProxyTool
                 && rules().has(((com.minion.core.tools.mcp.McpProxyTool) tool).serverWhitelistKey(),
                         null, PermissionRule.Behavior.ALLOW)
@@ -519,6 +526,12 @@ public class ConfirmGate {
 
     // ==================== V68 read-only 数据工作流前置（两种引擎共用） ====================
 
+    /** P1-D：Plan 模式下经信任目录证明 isReadOnly 的 MCP 工具按只读自检 ALLOW 放行；其它模式 toolCheck 完全不变（不附带免审） */
+    private PermissionContext.ToolCheck toolCheckFor(Tool tool, JsonObject args) {
+        if (effectiveMode() == PermissionContext.Mode.PLAN && tool.isReadOnly(args)) return PermissionContext.ToolCheck.ALLOW;
+        return tool.isHighRisk(args) ? PermissionContext.ToolCheck.PASSTHROUGH : PermissionContext.ToolCheck.ALLOW;
+    }
+
     private boolean readOnlyDataWorkflowDeny(Tool tool, JsonObject args) {
         if (effectiveMode() != PermissionContext.Mode.PLAN) return false;
         String action = args.has("action") && !args.get("action").isJsonNull()
@@ -587,8 +600,7 @@ public class ConfirmGate {
         java.util.List<Path> targets=pathsOf(tool.name(),args);
         // §2.1 工具自检接线前的过渡映射：低危工具（isHighRisk=false）按自检 allow 放行（等价 V68
         // 不弹窗行为，经第 10 步生效、仍受 1-8 步 deny/ask/safetyCheck 约束）；高危工具走完整管线
-        PermissionContext.ToolCheck tc = tool.isHighRisk(args)
-                ? PermissionContext.ToolCheck.PASSTHROUGH : PermissionContext.ToolCheck.ALLOW;
+        PermissionContext.ToolCheck tc = toolCheckFor(tool, args);
         // MCP 整 server allow 规则（§3.7）：server 键形如 mcp:<server>，作为独立工具名域匹配
         if (tool instanceof com.minion.core.tools.mcp.McpProxyTool
                 && rules().has(((com.minion.core.tools.mcp.McpProxyTool) tool).serverWhitelistKey(),
@@ -790,7 +802,7 @@ public class ConfirmGate {
     private boolean checkLegacy(Tool tool, JsonObject args) {
         if (!tool.isHighRisk(args)) return true;
         String mode = config.permissionMode();
-        if ("read-only".equals(mode)) { DiagnosticLog.info("permission", "DENY read-only " + highRiskDetail(tool,args)); return false; }
+        if ("read-only".equals(mode)) { if (tool.isReadOnly(args)) return true; DiagnosticLog.info("permission", "DENY read-only " + highRiskDetail(tool,args)); return false; }
         if ("full".equals(mode) || sessionBypass || config.confirmSkip()) { DiagnosticLog.info("permission", "ALLOW bypass " + highRiskDetail(tool,args)); return true; }
         if (isWhitelisted(tool, args)) { DiagnosticLog.info("permission", "ALLOW whitelist " + highRiskDetail(tool,args)); return true; }
         java.util.function.BiPredicate<String, JsonObject> grant = scheduledGrant;

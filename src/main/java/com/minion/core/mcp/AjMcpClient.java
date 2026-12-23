@@ -267,13 +267,16 @@ public class AjMcpClient implements McpHandle {
                 if (t == null || t.get("name") == null || t.get("name").isJsonNull()) continue;  // 畸形条目（缺 name/非对象）：跳过，不 NPE
                 JsonObject annotations=t.has("annotations")&&t.get("annotations").isJsonObject()
                         ?t.getAsJsonObject("annotations"):new JsonObject();
-                out.add(new McpToolInfo(
+                McpToolInfo info = new McpToolInfo(
                         t.get("name").getAsString(),
                         t.has("description") && !t.get("description").isJsonNull() ? t.get("description").getAsString() : "",
                         t.has("inputSchema") && t.get("inputSchema").isJsonObject()
                                 ? t.getAsJsonObject("inputSchema") : new JsonObject(),
                         bool(annotations,"readOnlyHint",false),bool(annotations,"destructiveHint",true),
-                        bool(annotations,"idempotentHint",false)));
+                        bool(annotations,"idempotentHint",false));
+                if (t.has("version") && t.get("version").isJsonPrimitive()) info.version = t.get("version").getAsString();
+                else if (t.has("toolVersion") && t.get("toolVersion").isJsonPrimitive()) info.version = t.get("toolVersion").getAsString();
+                out.add(info);
             }
             cursor = result.has("nextCursor") && !result.get("nextCursor").isJsonNull()
                     ? result.get("nextCursor").getAsString() : null;

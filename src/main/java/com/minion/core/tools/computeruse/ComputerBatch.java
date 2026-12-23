@@ -36,12 +36,31 @@ public final class ComputerBatch implements Tool {
     public void setActionEventListener(java.util.function.Consumer<com.minion.core.action.ActionEvent> listener) { this.actionEventListener = listener; }
     /** 当前供测试与后续显式装配使用，生产默认未挂 listener 时未接线（见 setActionEventListener 注释）。 */
     public void setTaskRevision(long revision) { this.taskRevision = revision; }
+    private volatile com.minion.core.agent.ActionLedger actionLedger;
+    private volatile String ledgerSessionId = "computer-batch";
+    private volatile java.util.function.Supplier<Boolean> extendedSchemaSupplier;
+
+    /** 绑定 P0 动作账本（写步骤沿用公开 API 记 actionId / 状态）；不改外层模型调用的账本路径 */
+    public void bindActionLedger(com.minion.core.agent.ActionLedger ledger, String sessionId, long taskRevision) {
+        this.actionLedger = ledger;
+        if (sessionId != null && !sessionId.trim().isEmpty()) this.ledgerSessionId = sessionId;
+        this.taskRevision = taskRevision;
+    }
+
+    public void setExtendedSchemaEnabled(java.util.function.Supplier<Boolean> supplier) { this.extendedSchemaSupplier = supplier; }
+
+    private boolean extendedSchemaEnabled() {
+        try {
+            if (extendedSchemaSupplier != null && Boolean.TRUE.equals(extendedSchemaSupplier.get())) return true;
+        } catch (RuntimeException ignored) { }
+        return com.minion.core.p2.BatchStepSupport.systemExtendedEnabled();
+    }
 
     public ComputerBatch(Map<String, Tool> tools, ComputerUseSession session) {
         this(tools, session, ActionSettler.desktop()::settle, ComputerBatch::defaultBackgroundSettle, 1500,
                 DEFAULT_BACKGROUND_SETTLE_MS);
     }
-    ComputerBatch(Map<String, Tool> tools, ComputerUseSession session, LongPredicate settler, long settleTimeoutMs) {
+    public ComputerBatch(Map<String, Tool> tools, ComputerUseSession session, LongPredicate settler, long settleTimeoutMs) {
         this(tools, session, settler, ComputerBatch::defaultBackgroundSettle, settleTimeoutMs,
                 Math.min(DEFAULT_BACKGROUND_SETTLE_MS, Math.max(1, settleTimeoutMs)));
     }
@@ -124,10 +143,35 @@ public final class ComputerBatch implements Tool {
         boolean usesWindow = "tree".equals(kind) || "diff".equals(kind);
         if (!kind.isEmpty() && tools.get(usesWindow ? "Window" : "Screen") == null)
             return ToolResult.errorWithoutSideEffects("returnState=" + kind + "：这一组桌面工具里没有 " + (usesWindow ? "Window" : "Screen") + "，带不回最新界面");
+        boolean ext = extendedSchemaEnabled();
+        if (!ext) {
+            for (JsonElement el : steps) {
+                JsonObject s = el != null && el.isJsonObject() ? el.getAsJsonObject() : null;
+                if (com.minion.core.p2.BatchStepSupport.hasExtField(s)
+                        || com.minion.core.p2.BatchStepSupport.containsStepRefs(s == null ? null : s.get("args")))
+                    return preflightFailure("BATCH_EXTENSION_DISABLED",
+                            "步骤含 id/expect/onError 或 ${step.*} 扩展字段，但 tools.batch.extendedSchema.enabled=false 未启用，本批次一步未执行", steps.size());
+            }
+        }
         ToolCall[] calls = new ToolCall[steps.size()];
         for (int i = 0; i < calls.length; i++) {
             calls[i] = call(steps.get(i));
             if (calls[i].tool == null) return ToolResult.errorWithoutSideEffects("第 " + (i + 1) + " 步无效：" + calls[i].problem);
+        }
+        Map<String, Integer> stepOrder = new java.util.HashMap<String, Integer>();
+        if (ext) {
+            try {
+                stepOrder = com.minion.core.p2.BatchStepSupport.validateStepMeta(steps, false);
+                for (int i = 0; i < steps.size(); i++) {
+                    JsonObject s = steps.get(i).getAsJsonObject();
+                    com.minion.core.p2.BatchReferenceResolver.validateReferences(s.get("args"), stepOrder, i);
+                    JsonObject problem = probeToolProblem(s);
+                    if (problem != null) return preflightFailure("BATCH_SCHEMA_INVALID",
+                            problem.get("error").getAsString(), steps.size());
+                }
+            } catch (com.minion.core.p2.BatchStepException se) {
+                return preflightFailure(se.code, se.getMessage(), steps.size());
+            }
         }
         SleepInhibitor.Lease sleepLease = SleepInhibitor.shared().lease();
         try {
@@ -136,40 +180,72 @@ public final class ComputerBatch implements Tool {
         boolean loopClosed = closedLoopConfig.closedLoopDiagnostics;
         long boundHwnd = loopClosed ? batchBoundHwnd(args, calls) : 0;
         String boundObservation = loopClosed ? ToolArguments.text(args, "observationId", "").trim() : "";
+        boolean recordMeta = ext;
+        com.minion.core.p2.BatchStepLedger ledgerBridge = new com.minion.core.p2.BatchStepLedger(
+                com.minion.core.p2.BatchStepSupport.dynamicScope(actionLedger, ledgerSessionId, taskRevision), recordMeta);
+        String[] actionIds = new String[calls.length];
+        for (int i = 0; i < calls.length; i++)
+            actionIds[i] = recordMeta ? ledgerBridge.actionId(i, com.minion.core.p2.BatchStepSupport.stepId(steps.get(i).getAsJsonObject(), false)) : null;
+        Map<String, JsonObject> stepResults = new java.util.HashMap<String, JsonObject>();
+        boolean degradedAfterFailure = false;
         session.beginBatch();
         try {
             for (int i = 0; i < calls.length; i++) {
                 ToolCall call = calls[i];
+                JsonObject rawStep = steps.get(i).getAsJsonObject();
+                String onError = ext ? com.minion.core.p2.BatchStepSupport.onError(rawStep) : "stop";
+                boolean stepReadOnly = safeToolReadOnly(call.tool, call.args);
                 String blocked = session.automationProblem();
                 if (session.cancelGate().isCancelled()) {
                     String why = session.cancelGate().rejectionReason();
                     rowCancelNotSent(done, i, calls, why);
                     status = "cancelled";
                     emitBatchEvent(i, call, com.minion.core.action.ActionStatus.NOT_SENT, "not_sent", why, "CANCELLED");
-                    notExecuted(done, i + 1, calls, why); break;
+                    notExecutedExt(done, i + 1, calls, why, recordMeta, actionIds, ledgerBridge); break;
                 }
                 if (blocked != null || Thread.currentThread().isInterrupted()) {
                     status = blocked == null ? "cancelled" : "waiting_user";
-                    notExecuted(done, i, calls, blocked == null ? "用户中断" : blocked); break;
+                    notExecutedExt(done, i, calls, blocked == null ? "用户中断" : blocked, recordMeta, actionIds, ledgerBridge); break;
                 }
                 JsonObject row = new JsonObject(); row.addProperty("step", i + 1); row.addProperty("tool", call.tool.name());
+                if (degradedAfterFailure && !stepReadOnly) {
+                    row.addProperty("status", "not_executed"); row.addProperty("ok", false);
+                    row.addProperty("reason", "前一步失败（onError=continue_readonly），后续非幂等/写步骤跳过");
+                    row.addProperty("output", row.get("reason").getAsString());
+                    ledgerBridge.markNotSent(actionIds[i], call.tool.name(), call.args, "onError=continue_readonly 跳过写步骤", true);
+                    if (recordMeta) addMeta(row, actionIds[i], "not_sent", "SKIPPED_AFTER_ERROR", "");
+                    done.add(row);
+                    continue;
+                }
+                if (ext) {
+                    try {
+                        JsonObject boundArgs = com.minion.core.p2.BatchReferenceResolver.bindArgs(call.args, stepResults, stepOrder, i);
+                        call = new ToolCall(call.tool, boundArgs);
+                    } catch (com.minion.core.p2.BatchStepException refErr) {
+                        row.addProperty("status", "failed"); row.addProperty("ok", false); row.addProperty("noSideEffect", true);
+                        row.addProperty("output", refErr.getMessage()); row.addProperty("failureClass", refErr.code);
+                        if (recordMeta) addMeta(row, actionIds[i], "not_sent", refErr.code, "");
+                        done.add(row);
+                        ledgerBridge.markNotSent(actionIds[i], call.tool.name(), call.args, refErr.getMessage(), !stepReadOnly);
+                        status = "failed"; notExecutedExt(done, i + 1, calls, "步骤引用代入失败", recordMeta, actionIds, ledgerBridge); break;
+                    }
+                }
                 String dynamicProblem = resolveDynamic(call.args);
                 if (dynamicProblem != null) {
                     row.addProperty("status", "failed"); row.addProperty("ok", false); row.addProperty("output", dynamicProblem); done.add(row);
-                    status = "failed"; notExecuted(done, i + 1, calls, "动态观察不可用"); break;
+                    status = "failed"; notExecutedExt(done, i + 1, calls, "动态观察不可用", recordMeta, actionIds, ledgerBridge); break;
                 }
-                if (loopClosed && !call.tool.isReadOnly(call.args)) {
+                if (loopClosed && !stepReadOnly) {
                     String bindProblem = batchBindingProblem(call, boundHwnd, boundObservation);
                     if (bindProblem != null) {
                         row.addProperty("status", "failed"); row.addProperty("ok", false); row.addProperty("noSideEffect", true);
                         row.addProperty("integrity", "BATCH_BINDING_REJECTED");
                         row.addProperty("output", bindProblem); done.add(row);
                         emitBatchEvent(i, call, com.minion.core.action.ActionStatus.NOT_SENT, "not_sent", bindProblem, "BATCH_BINDING_REJECTED");
-                        status = "failed"; notExecuted(done, i + 1, calls, "批次观察/窗口绑定校验未通过"); break;
+                        if (recordMeta) addMeta(row, actionIds[i], "not_sent", "BATCH_BINDING_REJECTED", "");
+                        status = "failed"; notExecutedExt(done, i + 1, calls, "批次观察/窗口绑定校验未通过", recordMeta, actionIds, ledgerBridge); break;
                     }
                     if ("Window".equals(call.tool.name()) && call.args.has("ref")) {
-                        // P2-5：显式传入 reobserve（含 false 或非布尔标量）不覆盖；仅未传时按批次默认补 true。
-                        // WindowTool 内 ToolArguments.bool 对非布尔值回退 false，显式 false / 异常类型均走严格拒写。
                         if (!call.args.has("reobserve")) call.args.addProperty("reobserve", true);
                         if (boundHwnd > 0) call.args.addProperty("batchHwnd", Long.toString(boundHwnd));
                     }
@@ -177,6 +253,7 @@ public final class ComputerBatch implements Tool {
                 try {
                     boolean background = backgroundStep(call);
                     long backgroundHwnd = background ? targetHandle(call.args) : 0;
+                    if (!stepReadOnly) ledgerBridge.beforeWrite(actionIds[i], call.tool.name(), call.args);
                     ToolResult result = call.tool.execute(call.args);
                     row.addProperty("status", result.ok ? "executed" : "failed");
                     row.addProperty("ok", result.ok); row.addProperty("output", brief(result.output));
@@ -184,22 +261,59 @@ public final class ComputerBatch implements Tool {
                     if (integrity != null) row.addProperty("integrity", integrity);
                     if (!result.ok) row.addProperty("noSideEffect", result.noSideEffect);
                     done.add(row);
-                    if (!result.ok) { status = "failed"; notExecuted(done, i + 1, calls, "前一步失败"); break; }
+                    if (!result.ok) {
+                        ledgerBridge.afterResult(actionIds[i], result, true);
+                        if (recordMeta) {
+                            boolean staleOut = com.minion.core.p2.BatchExpectation.looksStale(result.output);
+                            addMeta(row, actionIds[i],
+                                    ledgerBridge.actionStatusWire(actionIds[i], result.noSideEffect ? "not_sent" : "unknown"),
+                                    staleOut ? "STALE_OBSERVATION" : (result.noSideEffect ? "PRECHECK_REFUSED" : "ACTION_FAILED"),
+                                    result.output);
+                        }
+                        if (ext && "continue_readonly".equals(onError)) { degradedAfterFailure = true; status = "failed"; continue; }
+                        status = "failed"; notExecutedExt(done, i + 1, calls, "前一步失败", recordMeta, actionIds, ledgerBridge); break;
+                    }
                     boolean settled = true;
-                    if (!call.tool.isReadOnly(call.args)) {
+                    if (!stepReadOnly) {
                         settled = background ? backgroundSettler.settle(backgroundHwnd, backgroundSettleMs)
                                 : settler.test(settleTimeoutMs);
                     }
                     if (!settled) {
+                        ledgerBridge.afterResult(actionIds[i], result, false);
                         session.markUncertain(call.tool.name() + ":" + ToolArguments.text(call.args, "action", ""));
                         row.addProperty("status", "uncertain"); row.addProperty("settled", false);
-                        status = "uncertain"; notExecuted(done, i + 1, calls, "上一步静置未确认"); break;
+                        if (recordMeta) addMeta(row, actionIds[i], "unknown", "UNCERTAIN", result.output);
+                        status = "uncertain"; notExecutedExt(done, i + 1, calls, "上一步静置未确认", recordMeta, actionIds, ledgerBridge); break;
                     }
                     row.addProperty("settled", true);
+                    ledgerBridge.afterResult(actionIds[i], result, true);
+                    String wire = ledgerBridge.actionStatusWire(actionIds[i], "observed");
+                    String readbackSummary = result.output;
+                    JsonObject probeJson = null;
+                    JsonObject expect = ext && rawStep.has("expect") && !rawStep.get("expect").isJsonNull()
+                            ? rawStep.getAsJsonObject("expect") : null;
+                    if (expect != null) {
+                        ToolResult probe = runProbe(expect);
+                        if (probe != null) probeJson = com.minion.core.p2.BatchExpectation.parseObject(probe.output);
+                        com.minion.core.p2.BatchExpectation.Result er = com.minion.core.p2.BatchExpectation.check(expect, result, probe);
+                        readbackSummary = er.readbackSummary;
+                        if (!er.ok) {
+                            row.addProperty("status", "failed"); row.addProperty("ok", false);
+                            row.addProperty("expectFailure", er.detail); row.addProperty("failureClass", er.failureClass);
+                            if (recordMeta) addMeta(row, actionIds[i], wire, er.failureClass, er.readbackSummary);
+                            if ("continue_readonly".equals(onError)) { degradedAfterFailure = true; status = "failed"; continue; }
+                            status = "failed"; notExecutedExt(done, i + 1, calls, "读回断言未通过（" + er.failureClass + "）",
+                                    recordMeta, actionIds, ledgerBridge); break;
+                        }
+                    }
+                    if (recordMeta) addMeta(row, actionIds[i], wire, null, readbackSummary);
+                    if (ext) rememberStep(stepResults, rawStep, result, probeJson, actionIds[i], wire, i);
                 } catch (Exception problem) {
+                    ledgerBridge.afterResult(actionIds[i], null, false);
                     row.addProperty("status", "failed"); row.addProperty("ok", false);
                     row.addProperty("output", brief(problem.getMessage() == null ? problem.toString() : problem.getMessage())); done.add(row);
-                    status = "failed"; notExecuted(done, i + 1, calls, "前一步异常"); break;
+                    if (recordMeta) addMeta(row, actionIds[i], "unknown", "EXECUTION_EXCEPTION", problem.getMessage());
+                    status = "failed"; notExecutedExt(done, i + 1, calls, "前一步异常", recordMeta, actionIds, ledgerBridge); break;
                 }
             }
         } finally { session.endBatch(); }
@@ -359,6 +473,103 @@ public final class ComputerBatch implements Tool {
             JsonObject row = new JsonObject(); row.addProperty("step", i + 1); row.addProperty("tool", calls[i].tool.name());
             row.addProperty("status", "not_executed"); row.addProperty("reason", reason == null ? "" : brief(reason)); done.add(row);
         }
+    }
+
+    private static void notExecutedExt(JsonArray done, int from, ToolCall[] calls, String reason, boolean recordMeta,
+                                      String[] actionIds, com.minion.core.p2.BatchStepLedger bridge) {
+        notExecuted(done, from, calls, reason);
+        if (!recordMeta) return;
+        for (int i = from; i < calls.length && i < done.size(); i++) {
+            JsonObject row = done.get(i).getAsJsonObject();
+            boolean write = !safeToolReadOnly(calls[i].tool, calls[i].args);
+            bridge.markNotSent(actionIds[i], calls[i].tool.name(), calls[i].args, reason, write);
+            addMeta(row, actionIds[i], "not_sent", "NOT_SENT_AFTER_ABORT", "");
+        }
+    }
+
+    private static void addMeta(JsonObject row, String actionId, String wire, String failureClass, String readback) {
+        if (actionId != null) row.addProperty("actionId", actionId);
+        row.addProperty("actionStatus", wire == null ? "unknown" : wire);
+        row.addProperty("sendStatus", com.minion.core.p2.BatchStepLedger.sendStatusFromWire(wire));
+        if (failureClass != null) row.addProperty("failureClass", failureClass);
+        row.addProperty("readback", brief(readback == null ? "" : readback));
+    }
+
+    private static boolean safeToolReadOnly(Tool t, JsonObject args) {
+        try { return t != null && t.isReadOnly(args); } catch (RuntimeException e) { return false; }
+    }
+
+    private JsonObject probeToolProblem(JsonObject step) {
+        if (!step.has("expect") || step.get("expect").isJsonNull()) return null;
+        JsonObject ex = step.getAsJsonObject("expect");
+        if (!ex.has("readbackTool")) return null;
+        String name = ex.get("readbackTool").getAsString();
+        JsonObject args = ex.has("readbackArgs") && ex.get("readbackArgs").isJsonObject()
+                ? ex.getAsJsonObject("readbackArgs") : new JsonObject();
+        Tool rt = findToolIgnoreCase(name);
+        if (rt == null || !safeToolReadOnly(rt, args)) {
+            JsonObject p = new JsonObject();
+            p.addProperty("error", "expect.readbackTool 必须是已装配且 isReadOnly=true 的只读工具（大小写不敏感），当前支持工具: "
+                    + String.join(", ", tools.keySet()) + "；当前名称未通过: " + name);
+            return p;
+        }
+        return null;
+    }
+
+    private Tool findToolIgnoreCase(String name) {
+        if (name == null) return null;
+        Tool exact = tools.get(name);
+        if (exact != null) return exact;
+        for (Map.Entry<String, Tool> e : tools.entrySet()) {
+            if (name.equalsIgnoreCase(e.getKey()) || (e.getValue() != null && name.equalsIgnoreCase(e.getValue().name())))
+                return e.getValue();
+        }
+        return null;
+    }
+
+    private ToolResult runProbe(JsonObject expect) {
+        if (!expect.has("readbackTool")) return null;
+        String name = expect.get("readbackTool").getAsString();
+        Tool rt = findToolIgnoreCase(name);
+        if (rt == null || !safeToolReadOnly(rt, expect.has("readbackArgs") ? expect.getAsJsonObject("readbackArgs") : new JsonObject()))
+            return ToolResult.error("只读探针未通过 isReadOnly 复核，未调用: " + name + "（支持工具: " + String.join(", ", tools.keySet()) + "）");
+        try {
+            JsonObject ra = expect.has("readbackArgs") && expect.get("readbackArgs").isJsonObject()
+                    ? expect.getAsJsonObject("readbackArgs").deepCopy() : new JsonObject();
+            return rt.execute(ra);
+        } catch (Exception e) {
+            return ToolResult.error("只读探针异常: " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+        }
+    }
+
+    private static void rememberStep(Map<String, JsonObject> stepResults, JsonObject rawStep, ToolResult result,
+                                     JsonObject probeJson, String actionId, String wire, int index) {
+        JsonObject out = new JsonObject();
+        JsonObject parsed = com.minion.core.p2.BatchExpectation.parseObject(result.output);
+        if (parsed != null) for (Map.Entry<String, com.google.gson.JsonElement> e : parsed.entrySet()) out.add(e.getKey(), e.getValue());
+        out.addProperty("result", result.output == null ? "" : result.output);
+        out.addProperty("output", result.output == null ? "" : result.output);
+        if (probeJson != null) for (Map.Entry<String, com.google.gson.JsonElement> e : probeJson.entrySet()) out.add(e.getKey(), e.getValue());
+        out.addProperty("actionId", actionId);
+        out.addProperty("status", "executed");
+        out.addProperty("sendStatus", com.minion.core.p2.BatchStepLedger.sendStatusFromWire(wire));
+        String id = com.minion.core.p2.BatchStepSupport.stepId(rawStep, false);
+        if (!id.isEmpty()) stepResults.put(id, out);
+    }
+
+    private static ToolResult preflightFailure(String code, String message, int stepCount) {
+        JsonObject report = new JsonObject();
+        report.addProperty("status", "failed"); report.addProperty("ok", false); report.addProperty("noSideEffect", true);
+        report.addProperty("failureClass", code); report.addProperty("error", message == null ? code : message);
+        JsonArray arr = new JsonArray();
+        for (int i = 0; i < stepCount; i++) {
+            JsonObject r = new JsonObject();
+            r.addProperty("step", i + 1); r.addProperty("status", "not_executed"); r.addProperty("ok", false);
+            r.addProperty("actionStatus", "not_sent"); r.addProperty("sendStatus", "not_sent"); r.addProperty("failureClass", code);
+            arr.add(r);
+        }
+        report.add("steps", arr);
+        return ToolResult.errorWithoutSideEffects(report.toString());
     }
     private static String brief(String text) { return text == null ? "" : text.length() <= 4000 ? text : text.substring(0, 4000) + "…"; }
 

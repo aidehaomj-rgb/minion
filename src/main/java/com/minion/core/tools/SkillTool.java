@@ -215,6 +215,13 @@ public class SkillTool implements Tool {
         return dir == null ? "" : ("技能基目录: " + dir + "\n\n");
     }
 
+    private boolean skillsShellInjectionEnabled() {
+        try {
+            return loop != null && loop.confirmGate() != null && loop.confirmGate().config() != null
+                    && loop.confirmGate().config().skillsShellInjection();
+        } catch (RuntimeException e) { return false; }
+    }
+
     /** 变量替换 + 内联 shell（三道检查经装配的 ShellRunner；插件来源/未装配/拒绝 → 拒绝） */
     private String expandBody(Skill skill, String argsText, Map<String, String> named) throws Exception {
         Path skillDir = skill.sourceDir();
@@ -224,6 +231,9 @@ public class SkillTool implements Tool {
         // 而且 /skill 分发按“正文里有没有注入”决定是否挪出界面线程，这条路上命令是在界面线程上同步跑的
         List<String> injections = SkillExpansion.extractShellInjections(raw);
         if (injections.isEmpty()) return SkillExpansion.expand(raw, argsText, named, skillDir, loop.session().id);
+        if (!skillsShellInjectionEnabled())
+            throw new IllegalStateException("技能 " + skill.name + " 含内联 shell 注入，已被 skills.shellInjection=false 关闭"
+                    + "（出厂安全默认关闭；开启需显式设 true，且仍须过来源限制、Shell 分析器、权限与 §10.9 信任复核）");
         SkillExpansion.ShellRunner runner = loop.skillShellRunner;
         if (!skill.shellInjectionAllowed())
             throw new IllegalStateException("技能 " + skill.name + " 来自插件/MCP，默认禁止内联 shell 注入（§7.1）");
@@ -253,6 +263,7 @@ public class SkillTool implements Tool {
                         public void onError(String s) { }
                     });
             fork.setPreservePrefixCache(loop.contextManager() != null && loop.contextManager().preservePrefixCache());
+            if (loop.contextManager() != null) fork.inheritToolBudget(loop.contextManager());
             String result = fork.run();
             return ToolResult.success("[技能 " + skill.name + " fork 子代理执行结果]\n"
                     + (result == null || result.trim().isEmpty() ? "（无文本输出）" : result));

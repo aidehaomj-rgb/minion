@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.context.ContextManager;
+import com.minion.core.context.LayeredCompactor;
 import com.minion.core.context.AutoMemoryExtractor;
 import com.minion.core.context.ProjectMemoryStore;
 import com.minion.core.context.TokenCounter;
@@ -403,6 +404,14 @@ public class AgentLoop {
     public volatile boolean resetRunBudgetOnRootTurn = true;
     /** §2.2 元数据驱动并行（tools.parallel.metadataDriven 默认 false=按名判定的 V68 现状） */
     public boolean toolsParallelMetadataDriven = false;
+    /** P1-C（tools.orderedConcurrency.enabled 默认 false）：开启后走只读并行/写互斥+按序回执+取消补槽调度 */
+    public volatile boolean orderedConcurrencyEnabled = false;
+    /** P1-C（agent.childNotice.mode 默认 batch_boundary）：immediate 时每批只排空 1 条并在空闲时立即注入 */
+    volatile String childNoticeMode = "batch_boundary";
+    String childNoticeMode() {
+        if (confirmGate != null && confirmGate.config() != null) return confirmGate.config().agentChildNoticeMode();
+        return childNoticeMode == null ? "batch_boundary" : childNoticeMode;
+    }
     /** §8.2 协调器模式（agent.coordinatorMode 默认 false）：system prompt 增补分工段 */
     public boolean coordinatorMode;
     /** J 批：协调队列并行度（agent.childConcurrency 默认 4，夹 1..16）；运行期 child_capacity 可覆盖 */
@@ -601,10 +610,22 @@ public class AgentLoop {
         this.registry = registry;
         this.promptBuilder = promptBuilder;
         this.confirmGate = confirmGate;
+        if (confirmGate != null && confirmGate.config() != null) {
+            this.orderedConcurrencyEnabled = confirmGate.config().toolsOrderedConcurrencyEnabled();
+            this.childNoticeMode = confirmGate.config().agentChildNoticeMode();
+        }
         this.ui = ui;
         this.contextManager = contextManager;
         this.workspace = workspace;
         this.session = session;
+        if (contextManager != null) {
+            contextManager.applySessionContextConfig(com.minion.core.config.SessionContextConfig.fromConfig(
+                    confirmGate != null ? confirmGate.config() : null));
+            bindLayeredSessionScope();
+            contextManager.setLayeredLedgerSupplier(this::actionLedger);
+            contextManager.setLayeredFactsSupplier(this::currentLayeredFacts);
+        }
+        bindExternalResultReader();
         ToolOutputStore.cleanupAsync(java.nio.file.Paths.get(workspace.workDir()));
         reloadChildNotifications();
         this.sessionHooks = new SessionHooks(workspace);
@@ -617,6 +638,7 @@ public class AgentLoop {
         // 每次用到 hook 时现读配置——--config、settings 各层、企业锁定、运行期覆盖都算，拉闸立刻生效
         this.ccHookSystem.bindMasterSwitch(() -> this.confirmGate != null && this.confirmGate.config() != null
                 && this.confirmGate.config().hooksDisableAll());
+        this.ccHookSystem.bindRuntimeConfig(this.confirmGate != null ? this.confirmGate.config() : null);
         this.executionGuard.ccHooks(ccHookSystem);
         this.executionGuard.lifecycle(sessionHooks,this::hookMetadata,()->{
             ToolOwner owner=toolOwners.get();return !interrupted&&(owner==null||owner.current(this));
@@ -696,6 +718,8 @@ public class AgentLoop {
         // （创建会话时的旧客户端引用），导致 setLlm 切模型后主 agent 用新模型、子 agent 仍用旧模型
         // （事故：选 qwen 却由子 agent 烧光 deepseek 额度并报 402 余额不足）。
         // 必须显式 this.llm 读 volatile 字段，才与主循环请求路径（456/485 行）同源。
+        com.minion.core.p2.BatchStepSupport.bindRegistry(registry.all(),
+                this.p0Recovery.ledgerEnabled() ? actionLedger() : null, session.id, this.confirmGate != null ? this.confirmGate.config() : null);
         setSubAgentRunner(args -> launchChild(args));
     }
 
@@ -776,6 +800,8 @@ public class AgentLoop {
             new java.util.concurrent.ConcurrentLinkedQueue<Message>();
     /** 排空的互斥：内存通道按「先写入会话、再出队」提交，同一时刻只能有一个排空者 */
     final java.util.concurrent.atomic.AtomicBoolean noticeDraining = new java.util.concurrent.atomic.AtomicBoolean();
+    /** P2-5：已经请提交方排了一个空闲排空、会话线程还没接手。入账后置位，会话线程排空时先复位：复位之后又有入账的会再请求一次，不丢唤醒 */
+    final java.util.concurrent.atomic.AtomicBoolean noticeDrainRequested = new java.util.concurrent.atomic.AtomicBoolean();
     ParentNotificationStore childNotifications;
     /** 绑给 Session.controlNoticeSink 的那一个实例：关闭时按引用比对解绑，不误摘别的循环绑上的 */
     final java.util.function.Consumer<Message> controlNoticeSink = this::queueControlNotice;
@@ -848,6 +874,13 @@ public class AgentLoop {
          *          队列里有更新的用户指令……）。没接下时核心不把这一代记成「已请求」，之后还会再来问
          *          （{@link AgentLoop#retryParentResumeAfterIdle()}）。 */
         boolean requestParentResume(String sessionId, long executionGeneration);
+
+        /** 主 Agent 空闲时有刚入账的子 Agent 通知（agent.childNotice.mode=immediate）：请在本会话的串行队列上调用
+         *  {@link AgentLoop#drainControlNoticesWhenIdle()}，只把通知排空进对话，不开模型轮。完成回调线程从不自己排空，
+         *  那是会话线程的安全点。有回合在跑时也可以接：任务排在它后面，通知多半已被那个回合的安全点取走，这一趟是空转。
+         *  @return 接下了就在那个循环还用着的时候调用一次（登记在核心的请求标记靠这次调用复位；会话已删除、
+         *          循环已被替换的可以不调）；false = 没接（提交方关了、会话换了），通知留到下一个轮次安全点。 */
+        default boolean requestNoticeDrain(String sessionId) { return false; }
     }
 
     public void setParentResumeRequester(ParentResumeRequester requester) { this.parentResumeRequester = requester; }
@@ -1130,7 +1163,12 @@ public class AgentLoop {
                         child==null?null:child.status,text,child==null?null:child.transcript,session.taskState.id,session.taskState.revision());
                 if(notice!=null&&!ParentNotificationStore.DISCARDED.equals(notice.state)){
                     // 被取消的子任务不算新进展：用户停止 / 换模型 / 关会话时的收尾只入账，不据此续接
-                    if(!job.cancelled.get())requestParentResume();
+                    if(!job.cancelled.get()){
+                        requestParentResume();
+                        // immediate：主 Agent 空闲时立刻注入，但排空是会话线程的安全点——这里只请提交方排一个空闲排空，
+                        // 不在本线程（完成回调）碰 session.messages。正在跑的回合、已接下续接的那一代也请：任务排在它们后面
+                        if("immediate".equalsIgnoreCase(childNoticeMode()))requestNoticeDrain();
+                    }
                     return true;
                 }
             }
@@ -1139,6 +1177,61 @@ public class AgentLoop {
     }
 
     void drainControlNotices() { toolExecutor.drainControlNotices(); }
+
+    /** 空闲排空一趟最多排几批（immediate 每批 1 条）：到了上限还有待处理的就再请一次，不让会话线程一直占着 */
+    static final int IDLE_DRAIN_ROUNDS = 32;
+
+    /** immediate 模式下子 Agent 完成入账后（后台回调线程）：请提交方在本会话的串行队列上排一个空闲排空。同一时刻只排一个请求。 */
+    void requestNoticeDrain() {
+        ParentResumeRequester requester = parentResumeRequester;
+        if (requester == null || backgroundClosed) return;
+        if (!noticeDrainRequested.compareAndSet(false, true)) return;
+        boolean accepted = false;
+        try { accepted = requester.requestNoticeDrain(session.id); }
+        catch (RuntimeException failed) {
+            DiagnosticLog.warn("child-notice", "event=drain-request-failed problem=" + failed.getMessage());
+        }
+        if (!accepted) noticeDrainRequested.set(false);   // 没接下：通知留到下一个轮次安全点，之后的请求照常能发出
+    }
+
+    /** 提交方在本会话的串行队列上调用（{@link ParentResumeRequester#requestNoticeDrain} 接下之后）：主 Agent 空闲时把已入账的
+     *  通知排空进对话，不开模型轮。一批批排到没有待处理的为止；每排完一批先复位请求标记再排下一批，期间又有入账的不等下一个
+     *  轮次安全点，也不会丢唤醒（入账后请求标记置不上位的，说明已有一个排空在跑或排着，由它收尾）。 */
+    public void drainControlNoticesWhenIdle() {
+        noticeDrainRequested.set(false);
+        if (backgroundClosed || tailHalfTurnUnpaired()) return;
+        int before = session.messages.size();
+        for (int round = 0; round < IDLE_DRAIN_ROUNDS; round++) {
+            drainControlNotices();
+            if (!hasPendingNotices()) return;
+            if (session.messages.size() == before) return;   // 这一趟没排进去（写盘失败之类）：剩下的留给下一个轮次安全点，不在这里空转
+            noticeDrainRequested.set(false);
+            before = session.messages.size();
+        }
+        requestNoticeDrain();   // 到了上限还有：再请一次
+    }
+
+    private boolean hasPendingNotices() {
+        return hasUndeliveredChildNotices() || !pendingControlNotices.isEmpty();
+    }
+
+    /** 会话末尾是不是半轮：最后一条 assistant 带着还没有结果的 tool_calls。这时往后面插 user 消息会破坏配对契约（400）。 */
+    boolean tailHalfTurnUnpaired() {
+        List<Message> messages = session.messages;
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Message m = messages.get(i);
+            if (m == null || m.role == Message.Role.TOOL) continue;
+            if (m.role != Message.Role.ASSISTANT || m.toolCalls == null || m.toolCalls.isEmpty()) return false;
+            java.util.Set<String> answered = new java.util.HashSet<String>();
+            for (int j = i + 1; j < messages.size(); j++) {
+                Message result = messages.get(j);
+                if (result != null && result.role == Message.Role.TOOL && result.toolCallId != null) answered.add(result.toolCallId);
+            }
+            for (ToolCall call : m.toolCalls) if (call.id == null || !answered.contains(call.id)) return true;
+            return false;
+        }
+        return false;
+    }
 
     String launchChild(JsonObject args) { return childOrchestrationFacade.launchChild(args); }
 
@@ -1309,6 +1402,52 @@ public class AgentLoop {
 
     public void startNewSession() { sessionLifecycle.startNewSession(); }
 
+    /** 把分层压缩与外置存储的作用域绑到当前会话（会话号变了就重绑）：/new、装载别的会话之后旧会话的句柄在新会话读不到。 */
+    void bindLayeredSessionScope() {
+        if (contextManager != null)
+            contextManager.configureLayeredSession(session.id, null, java.nio.file.Paths.get(workspace.workDir()));
+    }
+
+    /** 分层压缩用的生产强事实，每次压缩前现取（不写动作账本，也不靠消息里的关键词）：会话权限是否已收回
+     *  （PLAN 只读、会话层拒绝规则——与 P0 的 authStillValid / grantRef 同源）、正在等用户的高危确认、
+     *  任务状态里的否定要求。都是「当前状态」行，下一代压缩不继承。 */
+    LayeredCompactor.LayeredFacts currentLayeredFacts() {
+        LayeredCompactor.LayeredFacts facts = new LayeredCompactor.LayeredFacts();
+        String mark = LayeredCompactor.CURRENT_STATE_MARK;
+        if (confirmGate != null) {
+            if (confirmGate.effectiveMode() == com.minion.core.security.permission.PermissionContext.Mode.PLAN)
+                facts.revokedAuthorizations.add(mark + " 会话权限模式为 PLAN 只读：用户已收回写类与外部动作的授权；此前批准过的写动作一律不得重放，只做只读核对");
+            for (com.minion.core.security.permission.PermissionRule rule : confirmGate.sessionDenyRules())
+                facts.revokedAuthorizations.add(mark + " 会话层拒绝规则：工具 " + rule.toolName
+                        + (rule.content == null || rule.content.isEmpty() ? "" : "（匹配：" + clipFact(rule.content) + "）")
+                        + " 的授权已被收回，不得调用");
+            int waiting = com.minion.core.tools.confirm.ConfirmWaitRegistry.pendingFor(session.id);
+            if (waiting > 0)
+                facts.pendingApprovals.add(mark + " 当前有 " + waiting + " 项高危确认正在等待用户处理；不得替用户批准，也不得绕过确认先做");
+        }
+        TaskState taskState = session.taskState;
+        if (taskState != null) {
+            facts.negativeConstraints.addAll(LayeredCompactor.negativeClauses(taskState.objective));
+            if (taskState.guidance != null)
+                for (String supplement : taskState.guidance) facts.negativeConstraints.addAll(LayeredCompactor.negativeClauses(supplement));
+        }
+        return facts;
+    }
+
+    private static String clipFact(String text) {
+        return text.length() <= 200 ? text : text.substring(0, 200) + "…";
+    }
+
+    /** 模型读回外置工具结果的入口（Memory 工具）：只认当前会话作用域内的句柄，会话号每次调用时现取。
+     *  绑定成功才置「有读回入口」：之后上下文管理器才外置。注册表里没有 Memory（无界面路径）就不绑定，开了预算也只截断不外置。 */
+    private void bindExternalResultReader() {
+        Tool memoryTool = registry == null ? null : registry.get("Memory");
+        if (!(memoryTool instanceof com.minion.core.tools.context.MemoryTool) || contextManager == null) return;
+        ((com.minion.core.tools.context.MemoryTool) memoryTool).bindExternalResults(
+                (handle, offset, maxChars) -> contextManager.readToolResultSegment(session.id, handle, offset, maxChars));
+        contextManager.setExternalReadbackAvailable(true);
+    }
+
     public void restoreWorktreeScope() { sessionLifecycle.restoreWorktreeScope(); }
 
     void scrubHalfTurn() { sessionLifecycle.scrubHalfTurn(); }
@@ -1354,7 +1493,21 @@ public class AgentLoop {
                 registry, toolsParallelMetadataDriven);
         // 批调度前记下计划的波次：后面的策略观测会改 toolSchedulingPolicy，widestWave 必须是“这一批实际怎么执行的”
         final int widestWave=widestWave(batchScheduler.plan(calls));
-        List<Future<ToolResult>> futures = batchScheduler.submit(calls,pool,call->runOneTool(call,owner));
+        List<Future<ToolResult>> futures;
+        if (orderedConcurrencyEnabled) {
+            ReadWriteToolScheduler.Options p1cOptions = new ReadWriteToolScheduler.Options();
+            p1cOptions.maxConcurrency = confirmGate != null && confirmGate.config() != null
+                    ? ReadWriteToolScheduler.maxConcurrencyFromFlags(
+                            new com.minion.core.config.FeatureFlags(confirmGate.config()),
+                            Math.max(1, Math.min(toolSchedulingPolicy.maxParallelReads, threads)), threads)
+                    : Math.max(1, Math.min(toolSchedulingPolicy.maxParallelReads, threads));
+            p1cOptions.registry = registry;
+            p1cOptions.workspace = workspace;
+            futures = new ReadWriteToolScheduler(p1cOptions)
+                    .submitFutures(calls, pool, call -> runOneTool(call, owner), null);
+        } else {
+            futures = batchScheduler.submit(calls,pool,call->runOneTool(call,owner));
+        }
         synchronized (inFlight) {
             inFlight.addAll(futures);
             if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);

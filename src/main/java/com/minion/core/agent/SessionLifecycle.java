@@ -356,6 +356,7 @@ final class SessionLifecycle {
         synchronized(agentLoop.steeringFence){agentLoop.steeringEpoch++;}
         agentLoop.advanceExecutionGeneration();
         if(!java.util.Objects.equals(agentLoop.session.id,s.id))agentLoop.runtimeLedger.resetRuntimeJobScope();
+        String previousSessionId=agentLoop.session.id;
         agentLoop.historyRetrievalPending = true;
         agentLoop.memoryRecallPending = true;
         agentLoop.recallSameTaskOnly = true;
@@ -363,6 +364,7 @@ final class SessionLifecycle {
         agentLoop.clearFixedRecall();
         agentLoop.session.messages = s.messages;
         agentLoop.session.id = s.id;
+        if(!java.util.Objects.equals(previousSessionId,agentLoop.session.id))agentLoop.bindLayeredSessionScope();   // 换了会话：外置目录与读回作用域跟着切
         agentLoop.reloadChildNotifications();
         agentLoop.session.createdAt = s.createdAt;
         agentLoop.session.workDir = s.workDir;
@@ -473,6 +475,7 @@ final class SessionLifecycle {
         agentLoop.session.queuedTasks.clear();
         agentLoop.session.usage.reset();
         agentLoop.session.regenerateId();
+        agentLoop.bindLayeredSessionScope();   // 会话号换了：外置目录与读回作用域跟着切到新会话
         agentLoop.reloadChildNotifications();
         agentLoop.workspace.resetCwd();   // 同时退出切入的 worktree
         agentLoop.session.worktree = null;

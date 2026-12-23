@@ -627,6 +627,9 @@ public final class StopGate {
         if("Build".equals(tool))return Arrays.asList("test","build","command","serve").contains(action);
         if("Git".equals(tool))return Arrays.asList("stage","unstage","commit","branch","checkout",
                 "pull","merge","push","worktree_create","worktree_remove").contains(action);
+        // Process 按工具自己的只读动作判（会话模式下读输出 / 等结束不是变更）。这里不扩 ToolExecutionGuard 的静态名单：
+        // 那份名单还管只读回合与子 Agent 的工具准入、意图守卫、循环检测等，不能只为完成证据改它
+        if("Process".equals(tool))return !com.minion.core.tools.dev.ProcessTool.readOnlyAction(action);
         return !ToolExecutionGuard.readOnly(tool,args==null?new JsonObject():args);
     }
     private static String outputProblem(JsonObject facts) {

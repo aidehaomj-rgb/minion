@@ -280,6 +280,26 @@ public class SubAgentLoop {
         context = new com.minion.core.context.ContextManager(max, threshold, 12, llm, 0);
         context.setPreservePrefixCache(preservePrefixCache);
         context.setTaskScope(childId==null?stopScope:childId, 1, assignment, assignment);
+        applyInheritedToolBudget();
+    }
+
+    /** 沿用根任务的大结果预算口径（开关、限额、外置目录都按根会话的）；setContextWindow 新建上下文管理器时带过去。
+     *  外置另看子 Agent 自己有没有读回入口，不跟着根会话走：子任务的工具策略屏蔽 Memory（AgentToolPolicy.BLOCKED），
+     *  技能 fork 发给模型的清单里也没有它，所以子 Agent 实际只截断、不外置。 */
+    private com.minion.core.config.SessionContextConfig inheritedToolBudget;
+    private com.minion.core.context.ContextManager inheritedBudgetRoot;
+    public void inheritToolBudget(com.minion.core.context.ContextManager root) {
+        if (root == null) return;
+        com.minion.core.config.SessionContextConfig cfg = root.sessionContextConfig().copy();
+        cfg.layeredCompactionEnabled = false;   // 子 Agent 走自己的摘要压缩，不做分层压缩
+        inheritedToolBudget = cfg;
+        inheritedBudgetRoot = root;
+        applyInheritedToolBudget();
+    }
+    private void applyInheritedToolBudget() {
+        if (inheritedToolBudget == null || context == null) return;
+        context.applySessionContextConfig(inheritedToolBudget);
+        context.shareLayeredSession(inheritedBudgetRoot);
     }
     public void setContextWindow(int max, double threshold, int outputReserveTokens) {
         setContextWindow(max,threshold,outputReserveTokens,0);

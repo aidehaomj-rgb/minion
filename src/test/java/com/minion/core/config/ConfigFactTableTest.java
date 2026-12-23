@@ -45,8 +45,7 @@ public class ConfigFactTableTest {
             "trust.store.v2", "mcp.ssl.trustStorePassword", "hooks.disableAll"};
     /** 离线预设里写了、但对应开关没有读取点的键（设了不生效；清理预设另行决定） */
     static final Set<String> PRESET_NO_OP = new LinkedHashSet<String>(Arrays.asList(
-            "bash.autoBackground", "bash.sessionEnv.enabled", "glob.ccSemantics", "hooks.enabled",
-            "hooks.timeoutBehavior", "session.cleanupPeriodDays", "tools.maxConcurrency",
+            "bash.autoBackground", "bash.sessionEnv.enabled", "glob.ccSemantics",
             "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs"));
 
     static {

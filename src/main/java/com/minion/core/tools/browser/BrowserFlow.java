@@ -74,8 +74,10 @@ public final class BrowserFlow {
         // 能当变量根的名字：输入参数、保留的 site / out、前面带 name 的步骤
         Set<String> roots = new LinkedHashSet<String>(inputNames);
         roots.add("out");
+        roots.add("step");
         if (!f.site.isEmpty()) roots.add("site");
         Set<String> stepNames = new LinkedHashSet<String>();
+        Set<String> stepIds = new LinkedHashSet<String>();
         for (int i = 0; i < f.steps.size(); i++) {
             String where = "steps 第 " + (i + 1) + " 步";
             JsonElement e = f.steps.get(i);
@@ -91,6 +93,20 @@ public final class BrowserFlow {
             if (!literal) continue;
             String tool = text(step, "tool"), action = text(step, "action");
             if (!step.has("tool") && isNavigation(action)) tool = "Browser";
+            if (step.has("id") && !step.get("id").isJsonNull()) {
+                if (!isString(step.get("id")) || !step.get("id").getAsString().matches("[A-Za-z_][A-Za-z0-9_-]{0,39}")
+                        || !step.get("id").getAsString().trim().equals(step.get("id").getAsString())) {
+                    out.add(where + "的 id 要是字母 / 下划线开头的字符串（字母数字下划线，最长 40 字符，首尾无空格）");
+                } else if (!stepIds.add(step.get("id").getAsString())) out.add(where + "的 id「" + step.get("id").getAsString() + "」和前面步骤的 id 重复了");
+            }
+            if (step.has("onError") && !step.get("onError").isJsonNull()) {
+                if (!isString(step.get("onError")) || !("stop".equals(step.get("onError").getAsString()) || "continue_readonly".equals(step.get("onError").getAsString())))
+                    out.add(where + "的 onError 只能是 stop（默认停止）或 continue_readonly（失败后只继续只读步）");
+            }
+            if (step.has("expect") && !step.get("expect").isJsonNull()) {
+                try { com.minion.core.p2.BatchExpectation.validate(step.get("expect")); }
+                catch (com.minion.core.p2.BatchStepException badExpect) { out.add(where + "的 expect 不合法：" + badExpect.getMessage()); }
+            }
             if (step.has("tool") && !TOOLS.contains(tool)) out.add(where + "的 tool「" + brief(tool) + "」不认识（可以是 " + String.join(" / ", TOOLS) + "）");
             if ("Browser".equals(tool)) {
                 if (!isNavigation(action)) out.add(where + "：Browser 这一步的 action 只能是 open / refresh / back");
@@ -117,11 +133,11 @@ public final class BrowserFlow {
             String stepName = text(step, "name");
             if (!stepName.isEmpty()) {
                 if (!VAR.matcher(stepName).matches()) out.add(where + "的 name「" + brief(stepName) + "」要是字母 / 下划线开头，只用字母、数字、下划线，最长 40 个字符");
-                else if (inputNames.contains(stepName) || "site".equals(stepName) || "out".equals(stepName)) out.add(where + "的 name「" + stepName + "」和输入参数 / 保留的名字重了");
+                else if (inputNames.contains(stepName) || "site".equals(stepName) || "out".equals(stepName) || "step".equals(stepName)) out.add(where + "的 name「" + stepName + "」和输入参数 / 保留的名字重了");
                 else if (!stepNames.add(stepName)) out.add(where + "的 name「" + stepName + "」和前面的步骤重了");
             }
             JsonObject rest = step.deepCopy();
-            for (String key : new String[]{"tool", "action", "name"}) rest.remove(key);
+            for (String key : new String[]{"tool", "action", "name", "id", "expect", "onError"}) rest.remove(key);
             out.addAll(templateProblems(rest, roots, where));
             if (!stepName.isEmpty() && VAR.matcher(stepName).matches()) roots.add(stepName);
         }

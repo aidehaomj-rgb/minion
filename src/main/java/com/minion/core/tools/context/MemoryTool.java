@@ -34,6 +34,12 @@ public final class MemoryTool implements Tool {
     private final String sessionId;
     private final com.minion.core.agent.Session session;
     private final Path globalRoot;
+    /** 外置工具结果的读回来源：宿主装配后绑定（只认当前会话作用域内的句柄）；没绑定就一律读不到。 */
+    private volatile ExternalResultReader externalResults;
+    public interface ExternalResultReader {
+        com.minion.core.context.ExternalToolResultStore.ReadResult read(String handle, int offset, int maxChars);
+    }
+    public void bindExternalResults(ExternalResultReader reader) { externalResults = reader; }
     public MemoryTool(Workspace workspace,CheckpointStore checkpoints){this(workspace,checkpoints,null,null);}
     public MemoryTool(Workspace workspace,CheckpointStore checkpoints,SessionStore sessions,String sessionId){
         this(workspace,checkpoints,sessions,sessionId,null);
@@ -48,14 +54,14 @@ public final class MemoryTool implements Tool {
         this.globalRoot=globalRoot;
     }
     @Override public String name(){return "Memory";}
-    @Override public String description(){return "长期记忆：remember/global_remember 保存，用户明确要求记住时直录，否则待核验；list/search/read 查询，verify/forget/edit 管理。拒绝凭据与注入文本。";}
+    @Override public String description(){return "长期记忆：remember/global_remember 保存（mode=rule 登记带来源规则），用户明确要求记住时直录，否则待核验；list/search/read 查询，verify/forget/edit 管理；read_tool_result 读回外置结果。拒绝凭据与注入文本。";}
     @Override public JsonObject schema(){JsonObject schema=SchemaGenerator.objectSchema("项目记忆",new String[]{"action","content","query","mode","type","source","id","offset","limit","path","task","since","until","supersedes","conflicts","aliases","source_paths","conditions"},new String[]{"action"});
         JsonObject props=schema.getAsJsonObject("properties");
         for(String key:new String[]{"supersedes","conflicts","aliases","source_paths"}){
             JsonObject a=new JsonObject();a.addProperty("type","array");
             JsonObject item=new JsonObject();item.addProperty("type","string");a.add("items",item);props.add(key,a);
         }
-        JsonObject c=SchemaGenerator.objectSchema("适用条件；无任务/路径上下文时不注入",new String[]{"task_id","path_prefix","valid_from","valid_until"},new String[]{});
+        JsonObject c=SchemaGenerator.objectSchema("适用条件",new String[]{"task_id","path_prefix","valid_from","valid_until"},new String[]{});
         props.add("conditions",c);return schema;
     }
     @Override public boolean isHighRisk(JsonObject args){
@@ -67,6 +73,7 @@ public final class MemoryTool implements Tool {
         String a=text(args,"action").toLowerCase(Locale.ROOT);
         if("list".equals(a)||"read".equals(a)||"search".equals(a)||"index".equals(a)||"explain".equals(a)
                 ||"search_history".equals(a)||"read_history".equals(a)||"read_task".equals(a)||"status".equals(a)
+                ||"read_tool_result".equals(a)
                 ||"global_list".equals(a)||"global_search".equals(a))return true;
         return ("auto_extract".equals(a)||"global_generate".equals(a)||"global_use".equals(a))
                 &&"status".equalsIgnoreCase(text(args,"mode"));
@@ -90,6 +97,8 @@ public final class MemoryTool implements Tool {
                     return ValidationResult.invalid("conditions."+key+" 必须是标量");
         }
         String action=text(args,"action").trim();if(action.isEmpty())return ValidationResult.invalid("action 必填且必须是标量");
+        if("read_tool_result".equalsIgnoreCase(action)&&!text(args,"id").matches("[A-Za-z0-9_-]{1,80}"))
+            return ValidationResult.invalid("read_tool_result 的 id 必须是截断回执里的 handle");
         if(args.has("content")||args.has("source")){
             String problem=MemorySafetyGuard.problem(text(args,"content"));
             if(problem==null)problem=MemorySafetyGuard.problem(text(args,"source"));
@@ -105,6 +114,17 @@ public final class MemoryTool implements Tool {
     @Override public ToolResult execute(JsonObject args)throws Exception{
         ValidationResult valid=validateInput(args);if(!valid.ok)return ToolResult.error(valid.message);
         String a=text(args,"action").toLowerCase(Locale.ROOT);
+        if("read_tool_result".equals(a)){
+            ExternalResultReader reader=externalResults;
+            if(reader==null)return ToolResult.error("本入口未连接外置结果存储");
+            com.minion.core.context.ExternalToolResultStore.ReadResult seg=reader.read(text(args,"id"),
+                    Math.max(0,parseInt(args,"offset",0)),Math.max(1,Math.min(12000,parseInt(args,"limit",6000))));
+            if(!seg.ok)return ToolResult.error("外置结果读取被拒绝（"+seg.errorCategory+"）："+seg.message);
+            JsonObject head=new JsonObject();
+            head.addProperty("handle",seg.handle);head.addProperty("offset",seg.offset);head.addProperty("nextOffset",seg.nextOffset);
+            head.addProperty("totalChars",seg.totalChars);head.addProperty("omitted",seg.omitted);head.addProperty("hasMore",seg.hasMore);
+            return ToolResult.success(head.toString()+"\n"+seg.content);
+        }
         if("delete".equals(a))a="forget";if("global_delete".equals(a))a="global_forget";
         Path file="handoff".equals(a)?root().resolve("handoff.md"):root().resolve("project.md");
         ProjectMemoryStore typed=new ProjectMemoryStore(Paths.get(workspace.workDir()));
@@ -134,7 +154,7 @@ public final class MemoryTool implements Tool {
             if (("global_generate".equals(a) || "global_use".equals(a))
                     && "on".equalsIgnoreCase(text(args,"mode")) && !explicitUserRequest("enable_global"))
                 return ToolResult.error("开启全局记忆功能须由当前用户明确提出");
-            ProjectMemoryStore shared=ProjectMemoryStore.global(globalRoot);
+            ProjectMemoryStore shared=ProjectMemoryStore.global(globalRoot).viewing(Paths.get(workspace.workDir()));
             if("global_generate".equals(a)||"global_use".equals(a)){
                 String mode=text(args,"mode").toLowerCase(Locale.ROOT);
                 if(!("on".equals(mode)||"off".equals(mode)||"status".equals(mode)))
@@ -149,6 +169,7 @@ public final class MemoryTool implements Tool {
             }
             if("global_remember".equals(a)){
                 try{
+                    if("rule".equalsIgnoreCase(text(args,"mode")))return ToolResult.success(rememberRule(shared,args,true));
                     boolean direct=canDirectVerify(args,true);
                     String source=(direct?"用户明确要求直录":"用户明确要求")+"；当前会话 "+(sessionId==null?"未知":sessionId);
                     ProjectMemoryStore.Entry entry=direct
@@ -226,6 +247,10 @@ public final class MemoryTool implements Tool {
             return ToolResult.success(typed.explain(memoryId(args,typed),view));
         }
         if("remember".equals(a)){
+            if("rule".equalsIgnoreCase(text(args,"mode"))){
+                try{return ToolResult.success(rememberRule(typed,args,false));}
+                catch(IllegalArgumentException invalid){return ToolResult.error(invalid.getMessage());}
+            }
             ProjectMemoryStore.Details details=details(args,null);
             String source=defaultSource(args,details);
             try{
@@ -466,6 +491,22 @@ public final class MemoryTool implements Tool {
     private static boolean mentionsProjectFile(String current){
         return current.matches("(?s).*(?:[a-zA-Z]:[/\\\\]|\\.{0,2}[/\\\\][^\\s]+|[\\p{L}\\p{N}_./\\\\-]+\\.(?:java|py|json|ya?ml|md|csv|xlsx|txt|xml|properties|sql|js|ts|html)).*");
     }
+    /** mode=rule：登记带来源凭证的规则。aliases 首项是规则名，source_paths 须恰为一个已存在的源文件；登记即核验。 */
+    private String rememberRule(ProjectMemoryStore store,JsonObject args,boolean personal) throws Exception {
+        String usage="mode=rule 登记带来源的规则：content=规则正文，type=类别，source=来源说明，aliases 首项=规则名，"
+                +"source_paths 须恰为一个已存在的源文件；登记即核验，源文件或规则正文变更后自动失效";
+        List<String> aliases=strings(args,"aliases",null),sources=strings(args,"source_paths",null);
+        if(text(args,"content").trim().isEmpty()||aliases==null||aliases.isEmpty()||aliases.get(0).trim().isEmpty()
+                ||sources==null||sources.size()!=1)throw new IllegalArgumentException(usage);
+        Path source=com.minion.core.tools.PathsGuard.resolve(workspace.cwd().toString(),sources.get(0)).toAbsolutePath().normalize();
+        List<String> extra=new ArrayList<String>();
+        for(int i=1;i<aliases.size();i++)extra.add(aliases.get(i));
+        ProjectMemoryStore.Entry entry=store.rememberRule(normalizeType(text(args,"type")),text(args,"content"),
+                text(args,"source").trim().isEmpty()?"用户明确要求；当前会话 "+(sessionId==null?"未知":sessionId):text(args,"source"),
+                aliases.get(0),source,1L,extra);
+        return "已登记"+(personal?"个人域":"项目域")+"规则 "+entry.id+"（规则名 "+aliases.get(0).trim()+"）；来源文件或规则正文变更后自动失效";
+    }
+
     private boolean canDirectVerify(JsonObject args,boolean global){
         if(args==null)return false;
         String content=text(args,"content"),source=text(args,"source");

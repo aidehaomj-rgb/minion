@@ -51,6 +51,21 @@ final class BrowserBatchRunner {
     private Path outParent;
     /** 每一行之前问一句「浏览器现在要不要人」（人工接管 / 登录 / 验证码 / 动作结果不确定）；返回原因 = 批次停在这里等，null = 接着跑 */
     private java.util.concurrent.Callable<String> haltWhen;
+    private com.minion.core.agent.ActionLedger actionLedger;
+    private String ledgerSessionId = "browser-batch";
+    private long ledgerTaskRevision = 1L;
+    private java.util.function.Supplier<Boolean> extendedSchemaSupplier;
+
+    BrowserBatchRunner bindLedger(com.minion.core.agent.ActionLedger ledger, String sessionId, long taskRevision) {
+        this.actionLedger = ledger;
+        if (sessionId != null && !sessionId.trim().isEmpty()) this.ledgerSessionId = sessionId;
+        this.ledgerTaskRevision = taskRevision;
+        return this;
+    }
+
+    BrowserBatchRunner extendedSchema(java.util.function.Supplier<Boolean> supplier) {
+        this.extendedSchemaSupplier = supplier; return this;
+    }
 
     BrowserBatchRunner(BrowserActionTool action, BrowserSiteStore sites, Workspace workspace, long rowTimeoutMs, int retries) {
         this(action, sites, workspace, rowTimeoutMs, retries, DEFAULT_JOIN_AFTER_INTERRUPT_MS);
@@ -158,10 +173,11 @@ final class BrowserBatchRunner {
                 row.status = outcome.completed ? BrowserBatchState.ROW_COMPLETED : outcome.timeout ? BrowserBatchState.ROW_TIMEOUT : BrowserBatchState.ROW_FAILED;
                 row.error = outcome.error;
                 row.outputs = outcome.outputs;
+                row.stepReceipts = outcome.stepReceipts;
 
                 row.screenshot = outcome.screenshot == null ? "" : outcome.screenshot;
                 row.at = System.currentTimeMillis();
-                if (outcome.completed || outcome.timeout) break;
+                if (outcome.completed || outcome.timeout || outcome.noAutoRetry) break;
                 stuck = outcome.stuck;
                 if (stuck) break;
             }
@@ -216,6 +232,9 @@ final class BrowserBatchRunner {
         /** 失败截图的位置；没有 = 空串 */
         String screenshot = "";
         long ms;
+        String failureClass = "";
+        boolean noAutoRetry;
+        com.google.gson.JsonArray stepReceipts;
     }
 
     /** 跑一行：新起一条线程跑流程，这边等它——看要不要停、看单行时限 */
@@ -228,6 +247,8 @@ final class BrowserBatchRunner {
             try {
                 report[0] = BrowserBatchScope.within(batchId, () -> {
                     BrowserFlowRunner runner = new BrowserFlowRunner(action, sites, workspace);
+                    runner.bindLedger(actionLedger, ledgerSessionId, ledgerTaskRevision);
+                    if (extendedSchemaSupplier != null) runner.extendedSchema(extendedSchemaSupplier);
                     if (stepCall != null) runner.steps(stepCall);
 
                     if (outParent != null) runner.outParent(outParent);
@@ -275,6 +296,11 @@ final class BrowserBatchRunner {
             return out;
         }
         out.screenshot = result.has("screenshot") && result.get("screenshot").isJsonPrimitive() ? result.get("screenshot").getAsString() : "";
+        if (result.has("failureClass") && result.get("failureClass").isJsonPrimitive()) {
+            out.failureClass = result.get("failureClass").getAsString();
+            out.noAutoRetry = !out.failureClass.isEmpty();
+        }
+        if (result.has("steps") && result.get("steps").isJsonArray()) out.stepReceipts = result.getAsJsonArray("steps");
 
         out.error = result.has("error") ? result.get("error").getAsString() : "流程没有说清为什么失败";
         return out;

@@ -133,7 +133,7 @@ final class PromptAssembler {
                         .append(entry.text, 0, Math.min(500, entry.text.length()));
             }
             if (agentLoop.globalMemoryRoot != null && ProjectMemoryStore.global(agentLoop.globalMemoryRoot).globalUseEnabled()) {
-                ProjectMemoryStore global = ProjectMemoryStore.global(agentLoop.globalMemoryRoot);
+                ProjectMemoryStore global = ProjectMemoryStore.global(agentLoop.globalMemoryRoot).viewing(java.nio.file.Paths.get(agentLoop.workspace.workDir()));
                 java.util.Set<String> shownGlobal = new java.util.HashSet<String>();
                 String globalIndexText=com.minion.core.context.MemoryIndex.loadGlobalBounded(agentLoop.globalMemoryRoot);
                 boolean hasGlobalIndex=!globalIndexText.isEmpty();
@@ -248,7 +248,7 @@ final class PromptAssembler {
         if (agentLoop.globalMemoryRoot == null) return null;
         try {
             if(!com.minion.core.context.MemoryIndex.loadGlobalBounded(agentLoop.globalMemoryRoot).isEmpty())return null;
-            ProjectMemoryStore global = ProjectMemoryStore.global(agentLoop.globalMemoryRoot);
+            ProjectMemoryStore global = ProjectMemoryStore.global(agentLoop.globalMemoryRoot).viewing(java.nio.file.Paths.get(agentLoop.workspace.workDir()));
             if (!global.globalUseEnabled()) return null;
             StringBuilder profile = new StringBuilder();
             for (ProjectMemoryStore.Entry entry : global.verifiedIndex(4))

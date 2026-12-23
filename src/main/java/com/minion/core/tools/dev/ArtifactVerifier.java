@@ -81,6 +81,39 @@ public final class ArtifactVerifier {
         return OfficeArtifactVerifier.verify(path, action, args);
     }
 
+    /**
+     * 数据交付核验：行数、总计、分组小计与独立真值逐项核对（真值来自调用方给的期望值或源 CSV 现算，不取模型自报的数）。
+     * 只有显式给了核验规格才核对；规格缺失或写错直接报错，不退化成只看文件。
+     */
+    public static JsonObject data(Path artifact, String spec,
+                                  java.util.function.Function<String, Path> resolveSource) throws Exception {
+        String sheet = "";
+        StringBuilder rest = new StringBuilder();
+        if (spec != null) for (String token : spec.split("[;；\n]")) {
+            String item = token.trim();
+            if (item.isEmpty()) continue;
+            if (item.startsWith("sheet=")) { sheet = item.substring("sheet=".length()).trim(); continue; }
+            rest.append(item).append(';');
+        }
+        String name = artifact.getFileName().toString().toLowerCase(Locale.ROOT);
+        String kind = name.endsWith(".xlsx") ? "xlsx" : name.endsWith(".pptx") ? "pptx"
+                : name.endsWith(".docx") ? "docx" : "text";
+        if ("text".equals(kind) && Files.size(artifact) > 16L * 1024 * 1024)
+            throw new IOException("文本报告超过16MB核验上限");
+        DataDeliveryVerifier.Spec cfg = new DataDeliveryVerifier.Spec();
+        cfg.artifactKind = kind;
+        cfg.sheetName = sheet;
+        DataDeliveryVerifier.Report report = DataDeliveryVerifier.verifyArtifact(
+                DataDeliveryVerifier.truthFromSpec(rest.toString(), resolveSource), artifact, cfg);
+        JsonObject out = new JsonObject();
+        out.addProperty("scope", "data_report_core_numbers_vs_independent_truth");
+        out.add("data", report.toJson());
+        out.addProperty("status", report.verified ? "passed"
+                : report.status == DataDeliveryVerifier.Status.ARTIFACT_UNREADABLE
+                || report.status == DataDeliveryVerifier.Status.PREREQUISITE_MISSING ? "unknown" : "failed");
+        return out;
+    }
+
     public static JsonObject image(Path path) throws Exception {
         JsonObject out = new JsonObject(); JsonArray fonts = new JsonArray();
         if (Files.size(path) > 20L * 1024 * 1024) throw new IOException("图像超过20MB检查上限");

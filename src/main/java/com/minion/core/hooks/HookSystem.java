@@ -30,7 +30,7 @@ import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 /**
- * CC 语义 Hook 系统（开发说明 v2.4 §4.7，hooks.enabled 默认 false）。
+ * CC 语义 Hook 系统（开发说明 v2.4 §4.7；hooks.enabled 只管用户项目 hook 且未显式配置时保持旧行为）。
  *
  * <p>事件点：PreToolUse、PostToolUse、PostToolUseFailure、Notification、UserPromptSubmit、
  * SessionStart、SessionEnd、Stop、SubagentStart、SubagentStop、PreCompact、PostCompact、
@@ -46,9 +46,10 @@ import java.util.regex.PatternSyntaxException;
  * （工具事件）+ tool_response（PostToolUse）。stdout JSON：continue、decision(approve|block)、reason、
  * systemMessage、permissionDecision(allow/deny/ask)、updatedInput（须重新过输入校验与权限管线）。
  *
- * <p><b>退出码 2 = 阻断</b>，stderr 反馈模型。超时默认 600s（SessionEnd 1.5s）；启动失败/输出畸形/
- * 进程异常/超时杀进程树并固定按 ask 处理（hooks.timeoutBehavior 未接线不生效）；headless 由调用方
- * 把 ask 转 deny。同事件多 hook 并行，权限决策按最严格合并。Hook allow 不跳过任何工具自检、
+ * <p><b>退出码 2 = 阻断</b>，stderr 反馈模型。超时默认 600s（SessionEnd 1.5s）；超时杀进程树后按
+ * hooks.timeoutBehavior 处理（ask=按 ask，默认；deny=阻断），启动失败/输出畸形/进程异常仍按 ask 处理；
+ * headless 由调用方把 ask 转 deny。hooks.enabled 只控制显式配置下的用户项目 hook，插件/安全策略 hook 不看它，
+ * 全部 hook 的唯一紧急总闸是 hooks.disableAll。同事件多 hook 并行，权限决策按最严格合并。Hook allow 不跳过任何工具自检、
  * safetyCheck 或宿主权限回调（PreToolUse 先于权限管线但只收紧不放宽）。
  *
  * <p>2026-12-07（内网效能升级 W6）：除了项目的 cc-hooks.json，还可以附着<b>插件 hook</b>
@@ -165,6 +166,17 @@ public final class HookSystem {
     private volatile com.minion.core.security.ProjectTrustStore trustStore;
     /** 应急总闸 hooks.disableAll 的读取点；由 AgentLoop 构造时绑定。没绑定（单独构造的测试）视为没拉闸 */
     private volatile java.util.function.BooleanSupplier disabledByPolicy = () -> false;
+    /** hooks.timeoutBehavior（P1-D 接线）：默认 ask 保持原 fail-ask；deny 时超时直接阻断 */
+    private volatile java.util.function.Supplier<String> timeoutBehavior = () -> "ask";
+    /** hooks.enabled 作用域：只控制用户项目 cc-hooks.json hook；插件 hook / 安全策略 hook 不看它。未绑定默认 true 保旧行为 */
+    private volatile java.util.function.BooleanSupplier userProjectHooksEnabled = () -> true;
+
+    /** 绑定运行时 Config（由 AgentLoop 构造时调用一次）；读取都是现读 lambda，配置覆盖即时生效 */
+    public void bindRuntimeConfig(final com.minion.core.config.Config cfg) {
+        if (cfg == null) return;
+        this.timeoutBehavior = () -> cfg.hooksTimeoutBehavior();
+        this.userProjectHooksEnabled = () -> cfg.hooksProjectEnabled();
+    }
 
     public HookSystem(Path projectRoot) {
         this.root = projectRoot.toAbsolutePath().normalize();
@@ -247,10 +259,13 @@ public final class HookSystem {
         pluginHooks = Collections.unmodifiableList(copy);
     }
 
-    /** 当前参与匹配的 hook：项目 hook（已批准的）+ 插件 hook（已附着的） */
+    /** 当前参与匹配的 hook：已启用且已批准的项目 hook + 已附着的插件 hook（插件/安全策略 hook 不受 hooks.enabled 影响） */
     private List<Hook> activeHooks() {
         List<Hook> project = approvedHooks, plugin = pluginHooks;
-        if (project == null || project.isEmpty()) return plugin == null ? Collections.<Hook>emptyList() : plugin;
+        boolean userOn = true;
+        try { userOn = userProjectHooksEnabled.getAsBoolean(); } catch (RuntimeException bad) { userOn = false; }
+        if (!userOn || project == null || project.isEmpty())
+            return plugin == null ? Collections.<Hook>emptyList() : plugin;
         if (plugin == null || plugin.isEmpty()) return project;
         List<Hook> both = new ArrayList<Hook>(project.size() + plugin.size());
         both.addAll(project);
@@ -309,8 +324,8 @@ public final class HookSystem {
         approvedHash = null;
     }
 
-    /** 有没有任何 hook 可跑（项目 hook 已批准，或附着了插件 hook）；应急总闸拉下时恒为 false */
-    public boolean enabled() { return !disabledBySwitch() && (approvedHooks != null || !pluginHooks.isEmpty()); }
+    /** 有没有任何 hook 可跑（未被 hooks.enabled 暂停且已批准的项目 hook，或未暂停的插件 hook）；应急总闸拉下时恒为 false */
+    public boolean enabled() { return !disabledBySwitch() && !activeHooks().isEmpty(); }
 
     /** 是否存在匹配该事件+目标（工具名等）的已批准 hook（先查后跑，便宜路径）；应急总闸拉下时恒为 false */
     public boolean matches(String event, String target) {
@@ -437,6 +452,11 @@ public final class HookSystem {
             if (!process.waitFor(timeout, TimeUnit.MILLISECONDS)) {
                 ProcessCleanup.terminate(process);
                 DiagnosticLog.warn("hooks", "hook 超时被杀（" + h.event + "）: " + h.command);
+                String behavior = "ask";
+                try { String b = timeoutBehavior.get(); if ("deny".equalsIgnoreCase(b)) behavior = "deny"; }
+                catch (RuntimeException ignored) { }
+                if ("deny".equals(behavior))
+                    return new Outcome(true, false, "hook 超时（" + timeout + "ms），按 hooks.timeoutBehavior=deny 阻断", null, null, 1);
                 return new Outcome(false, true, "hook 超时（" + timeout + "ms），按 ask 处理", null, null, 1);
             }
             // 先取退出码再关 Job：进程刚退出时关 Job 句柄，内核可能把退出码改写成 0（见 0678628），

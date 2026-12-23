@@ -172,7 +172,6 @@ public final class ToolExecutionGuard {
 
     /** Prefer a tool's audited declaration, while retaining the central compatibility whitelist. */
     private static boolean readOnly(Tool tool, JsonObject args) {
-        if(tool instanceof com.minion.core.tools.mcp.McpProxyTool)return false;
         try {
             return tool.isReadOnly(args) || readOnly(tool.name(), args);
         } catch (RuntimeException malformed) {
