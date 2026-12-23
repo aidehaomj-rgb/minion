@@ -67,7 +67,8 @@ public final class BatchExpectation {
                 throw new BatchStepException("BATCH_SCHEMA_INVALID", "valueMatches 正则非法: " + bad.getDescription());
             }
             if (!isSafeRegex(re))
-                throw new BatchStepException("REGEX_UNSAFE", "valueMatches 正则含嵌套量词/交替重复/反向引用等回溯炸弹风险，不在安全子集内");
+                throw new BatchStepException("REGEX_UNSAFE", "valueMatches 正则不在安全子集内：含嵌套量词/量词组交替/堆叠量词/反向引用等回溯炸弹构造，"
+                        + "或可变量词数超过安全上限 " + MAX_REGEX_QUANTIFIERS);
         }
         for (String b : new String[]{"enabled", "exists"}) {
             if (o.has(b) && (o.get(b) == null || !o.get(b).isJsonPrimitive() || !o.get(b).getAsJsonPrimitive().isBoolean()))
@@ -137,7 +138,8 @@ public final class BatchExpectation {
                         String pat = ev.getAsString();
                         if (!isSafeRegex(pat))
                             return new Result(false, false, "REGEX_UNSAFE",
-                                    "valueMatches 正则含回溯炸弹风险构造，已拒绝执行（REGEX_UNSAFE）", brief(actual));
+                                    "valueMatches 正则含回溯炸弹风险构造或可变量词数超过安全上限 " + MAX_REGEX_QUANTIFIERS
+                                            + "，已拒绝执行（REGEX_UNSAFE）", brief(actual));
                         String input = actual.length() > MAX_MATCH_INPUT_CHARS
                                 ? actual.substring(0, MAX_MATCH_INPUT_CHARS) : actual;
                         try { ok = Pattern.compile(pat).matcher(input).find(); }
@@ -173,8 +175,14 @@ public final class BatchExpectation {
         return new Result(false, stale, stale ? "STALE_OBSERVATION" : "ASSERTION_FAILED", detail, brief(summary));
     }
 
-    private static final int MAX_MATCH_INPUT_CHARS = 2000;
-    private static final int MAX_REGEX_QUANTIFIERS = 16;
+    /** valueMatches 只在读回值前这么多字符内匹配。 */
+    private static final int MAX_MATCH_INPUT_CHARS = 512;
+    /**
+     * valueMatches 允许的可变量词总数：* + ? 和 {m,n}（m<n）各算一个，定长 {n} 不重试、不计。
+     * 回溯引擎不响应中断，耗时只能靠这组上限兜：k 个可变量词、输入 N 字时最坏约 N^(k+1) 步，
+     * 2×512 是百毫秒级，3×512 实测要十几秒。
+     */
+    private static final int MAX_REGEX_QUANTIFIERS = 2;
     private static final int MAX_GROUP_DEPTH = 16;
 
     public static boolean looksStale(String s) {
@@ -202,7 +210,10 @@ public final class BatchExpectation {
                 || "OBSERVATION_STALE".equals(u) || "SNAPSHOT_STALE".equals(u) || "OBSERVATION_EXPIRED".equals(u);
     }
 
-    /** 拒绝嵌套量词组、量词组交替、嵌套重复组、堆叠量词与数字反向引用等回溯炸弹构造，限制量词与组嵌套深度。 */
+    /**
+     * 拒绝嵌套量词组、量词组交替、嵌套重复组、堆叠量词与数字反向引用等回溯炸弹构造，
+     * 并限制可变量词总数（顶层连续的独立量词 .*.* / a*a* 每个都算）与组嵌套深度。
+     */
     public static boolean isSafeRegex(String re) {
         if (re == null || re.isEmpty() || re.length() > 200) return false;
         java.util.ArrayDeque<GroupFlags> stack = new java.util.ArrayDeque<GroupFlags>();
@@ -258,7 +269,7 @@ public final class BatchExpectation {
                     if (closed.hasQuantifier || closed.hasAlternation) return false;
                     parent.hasQuantifier = true;
                     parent.lastQuantifier = true;
-                    if (++quantifiers > MAX_REGEX_QUANTIFIERS) return false;
+                    if (!isFixedBrace(re, i + 1) && ++quantifiers > MAX_REGEX_QUANTIFIERS) return false;
                     i = skipBraceQuantifier(re, i + 1) - 1;
                 } else {
                     parent.lastQuantifier = false;
@@ -280,7 +291,7 @@ public final class BatchExpectation {
             if (c == '{' && isBraceQuantifier(re, i)) {
                 if (top.lastQuantifier) return false;
                 top.hasQuantifier = true; top.lastQuantifier = true;
-                if (++quantifiers > MAX_REGEX_QUANTIFIERS) return false;
+                if (!isFixedBrace(re, i) && ++quantifiers > MAX_REGEX_QUANTIFIERS) return false;
                 i = skipBraceQuantifier(re, i) - 1;
                 continue;
             }
@@ -308,6 +319,19 @@ public final class BatchExpectation {
             while (i < n && Character.isDigit(re.charAt(i))) i++;
         }
         return i < n && re.charAt(i) == '}';
+    }
+
+    /** {n} / {n,n} 是定长重复，没有可回退的分配点。 */
+    private static boolean isFixedBrace(String re, int pos) {
+        if (!isBraceQuantifier(re, pos)) return false;
+        int i = pos + 1, n = re.length();
+        int minStart = i;
+        while (Character.isDigit(re.charAt(i))) i++;
+        String min = re.substring(minStart, i);
+        if (re.charAt(i) != ',') return true;
+        int maxStart = ++i;
+        while (Character.isDigit(re.charAt(i))) i++;
+        return !min.isEmpty() && min.equals(re.substring(maxStart, i));
     }
 
     private static int skipBraceQuantifier(String re, int pos) {

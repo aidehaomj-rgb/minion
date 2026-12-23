@@ -187,6 +187,89 @@ public class BatchStepP2KimiTest {
         assertTrue(ms2 < 200L);
     }
 
+    private static String rep(char c, int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) sb.append(c);
+        return sb.toString();
+    }
+
+    @Test public void chainedTopLevelQuantifiersRejectedAsRegexUnsafeBeforeAnyStepRuns() throws Exception {
+        // 先断言预检口径：旧实现放行这些写法，第一条断言就红，后面的 check 不会真去跑多项式匹配
+        String[] chained = {".*.*.*.*X", ".*.*.*.*.*.*.*.*X", "a*a*a*a*a*b", "a*b*c*d*e", "\\d+-\\d+-\\d+-\\d+",
+                ".*.*.*X", "a*a*a*X"};
+        for (String p : chained) {
+            assertFalse("顶层连续独立量词应判不安全: " + p, BatchExpectation.isSafeRegex(p));
+            JsonObject ex = new JsonObject(); ex.addProperty("valueMatches", p);
+            try {
+                BatchExpectation.validate(ex);
+                fail("预检应拒绝 " + p);
+            } catch (BatchStepException e) {
+                assertEquals("REGEX_UNSAFE", e.code);
+                assertTrue(e.getMessage(), e.getMessage().contains("可变量词数超过安全上限 2"));
+            }
+            // check 路径同样拒绝；给短输入，万一将来上限被放宽也不会把测试线程挂死
+            JsonObject expect = new JsonObject(); expect.addProperty("valueMatches", p); expect.addProperty("field", "value");
+            BatchExpectation.Result r = BatchExpectation.check(expect, ToolResult.success("{\"value\":\"" + rep('a', 30) + "\"}"), null);
+            assertFalse(p, r.ok);
+            assertEquals(p, "REGEX_UNSAFE", r.failureClass);
+        }
+        // 可变量词上限 2：正好 2 个照常通过，第 3 个拒绝（3×512 实测要十几秒，所以不取 3）
+        assertTrue(BatchExpectation.isSafeRegex("a*b*c"));
+        assertTrue(BatchExpectation.isSafeRegex(".*.*X"));
+        assertFalse(BatchExpectation.isSafeRegex("a*b*c*d"));
+        assertFalse(BatchExpectation.isSafeRegex(".*.*.*X"));
+        assertTrue(BatchExpectation.isSafeRegex("a{2,}b{2,}c"));
+        // 定长 {n} / {n,n} 不重试、不计入；{m,n}、{n,} 计入
+        assertTrue(BatchExpectation.isSafeRegex("^\\d{4}-\\d{2}-\\d{2}$"));
+        assertTrue(BatchExpectation.isSafeRegex("^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"));
+        assertTrue(BatchExpectation.isSafeRegex("a{2,2}b{2,2}c{2,2}"));
+        assertTrue(BatchExpectation.isSafeRegex("^\\d{4}-\\d{2}-\\d{2}X*$"));
+        assertFalse(BatchExpectation.isSafeRegex("^\\d{4}-\\d{2}-\\d{2}X*Y*Z*$"));
+        assertFalse(BatchExpectation.isSafeRegex("a{2,3}b{2,3}c{2,3}"));
+        assertFalse(BatchExpectation.isSafeRegex("a{2,}b{2,}c+"));
+
+        // 量词很少的业务正则不受影响
+        String[] fine = {".*按钮.*", ".*提交成功.*", "^abc-\\d{2}$", "https?://.*", "订单号[:：]\\s*\\d+"};
+        for (String p : fine) {
+            assertTrue("业务正则应通过: " + p, BatchExpectation.isSafeRegex(p));
+            JsonObject ex = new JsonObject(); ex.addProperty("valueMatches", p);
+            BatchExpectation.validate(ex);
+        }
+        JsonObject biz = new JsonObject(); biz.addProperty("valueMatches", ".*按钮.*"); biz.addProperty("field", "value");
+        assertTrue(BatchExpectation.check(biz, ToolResult.success("{\"value\":\"页面已加载，【确定】按钮可用\"}"), null).ok);
+
+        // 匹配输入上限 512：命中点落在前 512 个字符内才算，再靠后按断言不满足报告（旧上限 2000 时会判通过）
+        JsonObject needle = new JsonObject(); needle.addProperty("valueMatches", "X"); needle.addProperty("field", "value");
+        assertTrue(BatchExpectation.check(needle, ToolResult.success("{\"value\":\"" + rep('a', 511) + "X\"}"), null).ok);
+        BatchExpectation.Result far = BatchExpectation.check(needle, ToolResult.success("{\"value\":\"" + rep('a', 512) + "X\"}"), null);
+        assertFalse(far.ok);
+        assertEquals("ASSERTION_FAILED", far.failureClass);
+
+        // 经 ComputerBatch 预检：整批拒绝、noSideEffect、连前面合法的那一步也不执行
+        final int[] executed = {0};
+        Tool counting = new Tool() {
+            @Override public String name() { return "Window"; }
+            @Override public String description() { return "stub"; }
+            @Override public JsonObject schema() { return new JsonObject(); }
+            @Override public ToolResult execute(JsonObject args) { executed[0]++; return ToolResult.success("{\"value\":\"OK\"}"); }
+        };
+        Map<String, Tool> tools = new LinkedHashMap<String, Tool>();
+        tools.put("Window", counting);
+        ComputerBatch b = batch(tools);
+        b.setExtendedSchemaEnabled(() -> true);
+        JsonObject bad = clickStep("click");
+        JsonObject badExpect = new JsonObject(); badExpect.addProperty("valueMatches", ".*.*.*.*X");
+        bad.add("expect", badExpect);
+        ToolResult pre = b.execute(runArgs(clickStep("click"), bad));
+        assertFalse(pre.ok);
+        JsonObject report = JsonParser.parseString(pre.output).getAsJsonObject();
+        assertEquals("REGEX_UNSAFE", report.get("failureClass").getAsString());
+        assertTrue(report.get("noSideEffect").getAsBoolean());
+        assertEquals("not_executed", report.getAsJsonArray("steps").get(0).getAsJsonObject().get("status").getAsString());
+        assertEquals("not_executed", report.getAsJsonArray("steps").get(1).getAsJsonObject().get("status").getAsString());
+        assertEquals("量词超限的批次一步都不执行", 0, executed[0]);
+    }
+
     @Test public void unclosedTemplateBeforeValidReferenceIsCaught() {
         Map<String, Integer> order = new HashMap<String, Integer>(); order.put("s0", 0);
         try {
