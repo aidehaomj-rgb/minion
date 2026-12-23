@@ -59,12 +59,22 @@ public final class ProcessTool implements Tool {
     private int attempt=1;
     private volatile WaitObserver waitObserver;
     private volatile String controlError;
+    private final ProcessSessionManager sessions;
 
     /** Compatible legacy constructor. Creates a unique durable ledger lazily, never overwrites another session. */
-    public ProcessTool(Workspace workspace){this.workspace=workspace;}
+    public ProcessTool(Workspace workspace){this.workspace=workspace;this.sessions=new ProcessSessionManager(workspace);}
     /** Explicit stable session path enables reopening/recovery; no execution is reattached. */
     public ProcessTool(Workspace workspace,Path ledger){this(workspace);explicitLedger=ledger;}
     public ProcessTool(Workspace workspace,RuntimeJobRegistry registry){this(workspace);this.registry=registry;}
+
+    /** P1-A：注入会话游标/stdin/缓冲配置（不注入时取 SessionContextConfig 默认值，不触发磁盘配置文件读写）。 */
+    public void setSessionContextConfig(com.minion.core.config.SessionContextConfig cfg) { sessions.setConfig(cfg); }
+    public com.minion.core.config.SessionContextConfig sessionContextConfig() { return sessions.config(); }
+    /** P1-A：关联宿主会话标识，用于 runId 追踪记录；actionId 缺省时按 sessionId+taskId+runId 确定性派生。 */
+    public void setSessionScope(String sessionId) { sessions.setSessionScope(sessionId); }
+    /** 本实例仍存活的会话句柄（runId/jobId）列表，可提供给 ActionLedger.RunningProcessProvider。 */
+    public List<String> runningSessionHandles() { return sessions.liveRunIds(true); }
+    public List<String> allSessionRunIds() { return sessions.liveRunIds(false); }
 
     /**
      * Bind before the first start. Suppliers are sampled only when submitting, not when receiving
@@ -135,10 +145,18 @@ public final class ProcessTool implements Tool {
     @Override public String name(){return "Process";}
     @Override public String description(){return "后台进程：start/list/status/output/wait/stop/clean；start 可设 waitForCompletion=true 标记前台一次性任务（默认 false 服务不阻止完成）。wait 有界且可中断；启动/停止需确认，不自动重启。";}
     @Override public JsonObject schema(){
-        JsonObject schema=SchemaGenerator.objectSchema("进程管理；id 为返回的 jobId；wait 的 timeoutMillis 默认30000，最大86400000",
-                new String[]{"action","command","cwd","id","offset","limit","timeoutMillis","waitForCompletion"},new String[]{"action"});
-        schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("type","boolean");
-        schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("description","显式前台 one-shot；默认 false，不自动重试/重启");
+        JsonObject schema=SchemaGenerator.objectSchema("进程管理；id 为返回的 jobId；wait 的 timeoutMillis 默认30000，最大86400000；支持 session_start/session_read/write_stdin/session_wait/session_status/session_stop 游标会话",
+                new String[]{"action","command","cwd","id","offset","limit","timeoutMillis","waitForCompletion",
+                        "runId","session","tty","input","closeStdin","stdoutCursor","stderrCursor","stdoutOffset","stderrOffset",
+                        "maxBytes","waitMillis","processTimeoutMillis","actionId","argv"},new String[]{"action"});
+        JsonObject props=schema.getAsJsonObject("properties");
+        props.getAsJsonObject("waitForCompletion").addProperty("type","boolean");
+        props.getAsJsonObject("waitForCompletion").addProperty("description","显式前台 one-shot；默认 false，不自动重试/重启");
+        for(String b:new String[]{"session","tty","closeStdin"})props.getAsJsonObject(b).addProperty("type","boolean");
+        for(String n:new String[]{"stdoutCursor","stderrCursor","stdoutOffset","stderrOffset","maxBytes","waitMillis","processTimeoutMillis"})
+            props.getAsJsonObject(n).addProperty("type","integer");
+        JsonObject argvProp=props.getAsJsonObject("argv");argvProp.addProperty("type","array");
+        JsonObject item=new JsonObject();item.addProperty("type","string");argvProp.add("items",item);
         return schema;
     }
     @Override public boolean isHighRisk(JsonObject args){
@@ -146,7 +164,8 @@ public final class ProcessTool implements Tool {
         if(args.has("action")&&!args.get("action").isJsonPrimitive())return true;
         String a=text(args,"action").toLowerCase(Locale.ROOT);
         if("start".equals(a)&&args.has("command")&&!args.get("command").isJsonPrimitive())return true;
-        return "start".equals(a)||"stop".equals(a)||"clean".equals(a);
+        return "start".equals(a)||"session_start".equals(a)||"write_stdin".equals(a)||"session_write".equals(a)
+                ||"session_stop".equals(a)||"stop".equals(a)||"clean".equals(a);
     }
     @Override public String riskDetail(JsonObject args){
         if(!isHighRisk(args))return null;
@@ -168,7 +187,48 @@ public final class ProcessTool implements Tool {
     // Intentionally NOT synchronized: a wait must never prevent status/stop/revision events.
     @Override public ToolResult execute(JsonObject args) throws Exception {
         String action=text(args,"action").toLowerCase(Locale.ROOT);
-        if("start".equals(action))return start(text(args,"command"),text(args,"cwd"),bool(args,"waitForCompletion",false));
+        if("start".equals(action)) {
+            if (args.has("tty") || args.has("runId") || bool(args,"session",false))
+                return sessions.start(args, runtimeJobs(), taskId, revision, attempt, liveLegacyCount(), MAX_LIVE_PROCESSES);
+            return start(text(args,"command"),text(args,"cwd"),bool(args,"waitForCompletion",false));
+        }
+        if("session_start".equals(action))
+            return sessions.start(args, runtimeJobs(), taskId, revision, attempt, liveLegacyCount(), MAX_LIVE_PROCESSES);
+        if("session_read".equals(action)||"session_output".equals(action)) {
+            Long oc=optCursor(args,"stdoutCursor","stdoutOffset"), ec=optCursor(args,"stderrCursor","stderrOffset");
+            long wait=longValue(args,"waitMillis",0L);
+            int maxB=integer(args,"maxBytes",60_000);
+            try {
+                JsonObject r=sessions.read(sessionKey(args),oc,ec,maxB,Math.max(0L,Math.min(wait,600_000L)),runtimeJobs());
+                return r.get("ok").getAsBoolean()?ToolResult.success(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
+            } catch(InterruptedException e){Thread.currentThread().interrupt();throw e;}
+        }
+        if("session_wait".equals(action)) {
+            Long oc=optCursor(args,"stdoutCursor","stdoutOffset"), ec=optCursor(args,"stderrCursor","stderrOffset");
+            long wait=longValue(args,"waitMillis",longValue(args,"timeoutMillis",30_000L));
+            int maxB=integer(args,"maxBytes",60_000);
+            try {
+                JsonObject r=sessions.read(sessionKey(args),oc,ec,maxB,Math.max(0L,Math.min(wait,600_000L)),runtimeJobs());
+                return r.get("ok").getAsBoolean()?ToolResult.success(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
+            } catch(InterruptedException e){Thread.currentThread().interrupt();throw e;}
+        }
+        if("write_stdin".equals(action)||"session_write".equals(action)) {
+            if(!args.has("input")||args.get("input").isJsonNull()||!args.get("input").isJsonPrimitive())
+                return ToolResult.errorWithoutSideEffects("{\"ok\":false,\"category\":\"INVALID_PARAM\",\"errorCategory\":\"INVALID_PARAM\",\"message\":\"write_stdin 需要标量字符串 input\"}");
+            boolean close=bool(args,"closeStdin",false);
+            JsonObject r=sessions.writeStdin(sessionKey(args),args.get("input").getAsString(),longValue(args,"writeTimeoutMillis",longValue(args,"timeoutMillis",0L)),close,runtimeJobs());
+            if(r.get("ok").getAsBoolean())return ToolResult.success(r.toString());
+            boolean partial=r.has("partialWriteUnknown")&&r.get("partialWriteUnknown").getAsBoolean();
+            return partial?ToolResult.error(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
+        }
+        if("session_status".equals(action)) {
+            JsonObject r=sessions.status(sessionKey(args),runtimeJobs());
+            return r.get("ok").getAsBoolean()?ToolResult.success(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
+        }
+        if("session_stop".equals(action)) {
+            JsonObject r=sessions.stop(sessionKey(args),runtimeJobs());
+            return r.get("ok").getAsBoolean()?ToolResult.success(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
+        }
         if("list".equals(action))return list();
         if("status".equals(action))return status(text(args,"id"));
         if("output".equals(action))return output(text(args,"id"),integer(args,"offset",0),integer(args,"limit",30_000));
@@ -179,7 +239,11 @@ public final class ProcessTool implements Tool {
                         +(result.error==null?"":"\n账本错误: "+result.error));
             } catch(InterruptedException e){Thread.currentThread().interrupt();throw e;}
         }
-        if("stop".equals(action))return stop(text(args,"id"));
+        if("stop".equals(action)) {
+            ToolResult sr=sessions.legacyStop(text(args,"id"),runtimeJobs());
+            if(sr!=null)return sr;
+            return stop(text(args,"id"));
+        }
         if("clean".equals(action))return clean();
         return ToolResult.errorWithoutSideEffects("未知 action: "+action+"（支持 start/list/status/output/wait/stop/clean）");
     }
@@ -299,11 +363,19 @@ public final class ProcessTool implements Tool {
         for(Managed m:active)if(m.process.isAlive())ProcessCleanup.terminate(m.process);
         boolean interrupted=Thread.interrupted();long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
         for(Managed m:active)try{long left=end-System.nanoTime();if(left>0)TimeUnit.NANOSECONDS.timedJoin(m.watcher,left);}catch(InterruptedException e){interrupted=true;break;}
+        sessions.shutdown();
         if(own&&jobs!=null)try{jobs.close();}catch(IOException e){controlError=e.toString();}
         if(interrupted)Thread.currentThread().interrupt();
     }
 
     private void ensureOpen() throws IOException {if(closed)throw new IOException("Process tool closed; user-stopped window/session is never restarted");}
+    private int liveLegacyCount(){int live=0;for(Managed m:processes.values())if(m.process.isAlive())live++;return live;}
+    private static String sessionKey(JsonObject o){String id=text(o,"runId");return id.trim().isEmpty()?text(o,"id"):id;}
+    private static Long optCursor(JsonObject o,String k1,String k2){
+        if(o!=null&&o.has(k1)&&o.get(k1).isJsonPrimitive())return ToolArguments.longVal(o,k1,0L);
+        if(o!=null&&o.has(k2)&&o.get(k2).isJsonPrimitive())return ToolArguments.longVal(o,k2,0L);
+        return null;
+    }
     private static JobRecord processRecord(RuntimeJobRegistry jobs,String id){JobRecord r=jobs.get(id);if(!"process".equals(r.kind))throw new IllegalArgumentException("not a process job: "+id);return r;}
     private static String render(JobRecord r){
         return "进程 "+r.jobId+" "+r.status+(r.exitCode==null?"":" EXIT "+r.exitCode)
