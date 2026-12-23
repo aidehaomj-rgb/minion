@@ -301,6 +301,135 @@ public class ContextToolBudgetTest {
         assertEquals(fits.length(), ok.receipts.get(0).totalChars);
     }
 
+    private static List<ToolBudgetPolicy.ToolOutputItem> pairOf(String text) {
+        List<ToolBudgetPolicy.ToolOutputItem> items = new ArrayList<ToolBudgetPolicy.ToolOutputItem>();
+        items.add(new ToolBudgetPolicy.ToolOutputItem("pair-0", "Bash", text, true, null));
+        items.add(new ToolBudgetPolicy.ToolOutputItem("pair-1", "Bash", text, true, null));
+        return items;
+    }
+
+    /** 两条相同的长输出：超单条上限会外置，批次上限平分到每条。 */
+    private static ToolBudgetPolicy.BudgetedBatch applyPair(ExternalToolResultStore store, List<ToolBudgetPolicy.ToolOutputItem> items, int batchMaxChars) {
+        ToolBudgetPolicy p = new ToolBudgetPolicy();
+        p.enabled = true; p.singleMaxChars = 512; p.batchMaxChars = batchMaxChars;
+        return p.apply(items, store, "estimated");
+    }
+
+    /** 不带读回提示的完整回执（元数据本身）的长度：第一次出现完整形态回执时每条分到的刚好是它。 */
+    private static int bareReceiptLength(ExternalToolResultStore store, List<ToolBudgetPolicy.ToolOutputItem> items) {
+        for (int cap = 512; cap <= 1200; cap++) {
+            String c = applyPair(store, items, cap).contents.get(0);
+            JsonObject meta = ToolBudgetPolicy.parseReceipt(c);
+            if (meta != null && meta.has("originalEstimatedTokens")) return c.length();
+        }
+        throw new AssertionError("夹具要能找到第一次出现完整回执的批次上限");
+    }
+
+    /** 预览被预算挤窄时（没有预览、只剩开头或结尾一两个字符），带句柄的回执只要放得下读回提示，就要写明怎么读回。
+     *  批次上限逐档扫过保底回执上下的宽度。返回：没有预览 / 只剩开头 / 只剩结尾 / 头尾都有 各出现几次（都带提示），放得下却缺提示几次。 */
+    private int[] sweepNarrowReceipts(ExternalToolResultStore store, String text) {
+        List<ToolBudgetPolicy.ToolOutputItem> items = pairOf(text);
+        int bare = bareReceiptLength(store, items);
+        int hint = ToolBudgetPolicy.READBACK_REST.length();
+        int noTail = 0, headOnly = 0, tailOnly = 0, bothEnds = 0, missing = 0;
+        for (int cap = 2 * bare - 60; cap <= 2 * (bare + hint) + 60; cap += 2) {   // 偶数上限：每条分到 cap / 2
+            for (String c : applyPair(store, items, cap).contents) {
+                JsonObject meta = ToolBudgetPolicy.parseReceipt(c);
+                if (meta == null || !meta.has("originalEstimatedTokens")) continue;   // 只看完整形态的回执
+                assertFalse("窄预览的回执不能丢句柄", meta.get("handle").getAsString().isEmpty());
+                assertTrue("窄预览的回执确有省略", meta.get("omitted").getAsLong() > 0);
+                String body = c.substring(c.indexOf(ToolBudgetPolicy.META_END) + ToolBudgetPolicy.META_END.length() + 1);
+                if (!body.contains("read_tool_result")) {
+                    if (cap / 2 >= bare + hint) missing++;   // 放得下「元数据 + 读回提示」却没带
+                    continue;
+                }
+                boolean head = body.indexOf('§') >= 0;
+                boolean tail = body.indexOf('Ω') >= 0 || body.indexOf('¤') >= 0 || body.indexOf('\uD83D') >= 0;
+                String omitted = !tail ? "后面省略" : head ? "中间省略" : "前面省略";
+                assertTrue("省略的位置写错: " + body, body.contains(omitted));
+                if (!head && !tail) noTail++; else if (head && !tail) headOnly++; else if (!head) tailOnly++; else bothEnds++;
+            }
+        }
+        return new int[]{noTail, headOnly, tailOnly, bothEnds, missing};
+    }
+
+    @Test public void narrowPreviewReceiptWithAHandleStillTellsHowToReadBack() throws Exception {
+        ExternalToolResultStore store = new ExternalToolResultStore(temp.newFolder().toPath(), "sess-narrow");
+        String body = "§" + repeat("Ω", 9000);
+        int[] plain = sweepNarrowReceipts(store, body + "¤");             // 结尾是普通字符
+        int[] paired = sweepNarrowReceipts(store, body + "\uD83D\uDE00"); // 结尾是代理对：很窄的尾巴会被整体让掉，只剩开头
+        String shapes = " 普通结尾 没有预览 " + plain[0] + " / 只剩结尾 " + plain[2] + " 头尾都有 " + plain[3]
+                + "；代理对结尾 没有预览 " + paired[0] + " / 只剩开头 " + paired[1];
+        assertEquals("普通结尾：放得下读回提示却没带的回执（处）:" + shapes, 0, plain[4]);
+        assertEquals("代理对结尾：放得下读回提示却没带的回执（处）:" + shapes, 0, paired[4]);
+        assertTrue("夹具要真的落到带提示的、没有预览的回执:" + shapes, plain[0] > 0 && paired[0] > 0);
+        assertTrue("夹具要真的落到带提示的、只剩结尾的回执:" + shapes, plain[2] > 0 && paired[2] == 0);
+        assertTrue("夹具要真的落到带提示的、只剩开头一个字符的回执:" + shapes, paired[1] > 0 && plain[1] == 0);
+    }
+
+    /** 保底回执带着读回提示变长后，预算紧到放不下它的条目逐级精简：先去掉读回提示（字段一个不少），再减字段。 */
+    @Test public void tightBatchDropsTheReadbackHintBeforeItDropsAnyField() throws Exception {
+        ExternalToolResultStore store = new ExternalToolResultStore(temp.newFolder().toPath(), "sess-tight-chain");
+        List<ToolBudgetPolicy.ToolOutputItem> items = pairOf("§" + repeat("Ω", 9000) + "¤");
+        int hint = ToolBudgetPolicy.READBACK_REST.length();
+        int base = -1;   // 带读回提示的保底回执刚好放得下的偶数批次上限
+        for (int cap = 512; cap <= 1200 && base < 0; cap += 2) {
+            String c = applyPair(store, items, cap).contents.get(0);
+            JsonObject meta = ToolBudgetPolicy.parseReceipt(c);
+            if (meta != null && meta.has("originalEstimatedTokens") && c.contains("read_tool_result")) base = cap;
+        }
+        assertTrue("夹具要能找到保底回执刚好放得下的批次上限", base > 0);
+
+        // 差一点放不下：去掉的是读回提示，字段一个不少
+        for (int cap : new int[]{base - 2, base - hint}) {
+            String c = applyPair(store, items, cap).contents.get(0);
+            JsonObject meta = ToolBudgetPolicy.parseReceipt(c);
+            assertTrue("提示放不下时字段一个不少: " + c, meta.has("originalEstimatedTokens"));
+            assertTrue(meta.has("errorCategory") && meta.has("budgetScope") && meta.has("tokenSource"));
+            assertFalse(meta.get("handle").getAsString().isEmpty());
+            assertFalse("这一级放不下提示，就不带: " + c, c.contains("read_tool_result"));
+            assertTrue("不超分到的字符: " + c.length() + " > " + cap / 2, c.length() <= cap / 2);
+        }
+
+        // 再往下才轮到减字段：定位字段还在，句柄还在
+        String slimmed = applyPair(store, items, base - 2 * hint - 40).contents.get(0);
+        JsonObject slimMeta = ToolBudgetPolicy.parseReceipt(slimmed);
+        assertTrue("减字段时 errorCategory 等定位字段先留着: " + slimmed, slimMeta.has("errorCategory") && slimMeta.has("budgetScope"));
+        assertFalse(slimMeta.get("handle").getAsString().isEmpty());
+        assertTrue(slimmed.length() <= (base - 2 * hint - 40) / 2);
+    }
+
+    /** token 上限卡在保底回执附近：读回提示放不下就先去掉提示，不让它把本来放得下的回执顶成超限。 */
+    @Test public void tokenCapNearTheFloorReceiptDropsTheHintInsteadOfBustingTheCap() throws Exception {
+        ExternalToolResultStore store = new ExternalToolResultStore(temp.newFolder().toPath(), "sess-token-tight");
+        List<ToolBudgetPolicy.ToolOutputItem> items = pairOf("§" + repeat("Ω", 9000) + "¤");
+        String scope = repeat("s", 1000);   // 把回执元数据撑到 token 上限可能落在的量级
+        int hintTokens = TokenCounter.estimate(ToolBudgetPolicy.READBACK_REST);
+        int withHint = 0, bare = 0;
+        // 下限从「不带说明字段的回执放得下」起：再低的区间紧凑回执本来就不看 token 上限，不在这条测试的范围内
+        for (int t = 316; t <= 460; t += 2) {
+            ToolBudgetPolicy p = new ToolBudgetPolicy();
+            p.enabled = true; p.singleMaxChars = 2000; p.batchMaxChars = 3000; p.singleMaxTokens = t; p.batchMaxTokens = 2 * t;
+            ToolBudgetPolicy.BudgetedBatch batch = p.apply(items, store, "estimated", scope);
+            assertTrue("整批 token " + batch.estimatedTokens + " 超过上限 " + p.effectiveBatchMaxTokens(),
+                    batch.estimatedTokens <= p.effectiveBatchMaxTokens());
+            for (String c : batch.contents) {
+                JsonObject meta = ToolBudgetPolicy.parseReceipt(c);
+                assertNotNull(meta);
+                assertFalse("token 上限再紧，放得下的句柄不能丢", meta.get("handle").getAsString().isEmpty());
+                assertTrue("单条 token " + TokenCounter.estimate(c) + " 超过上限 " + t + ": " + c, TokenCounter.estimate(c) <= t);
+                if (c.contains("read_tool_result")) withHint++;
+                else if (meta.has("originalEstimatedTokens")) {
+                    bare++;
+                    assertTrue("完整回执去掉读回提示只能是因为放不下: " + TokenCounter.estimate(c) + " + " + hintTokens + " 对上限 " + t,
+                            TokenCounter.estimate(c) + hintTokens > t);
+                }
+            }
+        }
+        assertTrue("夹具要真的扫到带读回提示的回执", withHint > 0);
+        assertTrue("夹具要真的扫到因放不下而去掉提示的完整回执", bare > 0);
+    }
+
     /** batchCap 极小、工具数多时，不带正文的回执随分配到的字符数逐级精简，任何配置下整批字符数都不超上限。 */
     @Test public void tinyBatchBudgetKeepsTheWholeBatchWithinTheCapAndKeepsHandlesWhereTheyFit() throws Exception {
         Path root = temp.newFolder().toPath();

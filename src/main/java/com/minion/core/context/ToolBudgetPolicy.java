@@ -126,7 +126,8 @@ public final class ToolBudgetPolicy {
         for (int i = 0; i < n; i++) {
             int tokCap = singleTokCap > 0 ? singleTokCap : 0;
             if (tightBatch && allocChars[i] < minNormalChars[i]) {
-                rendered[i] = full[i].length() <= allocChars[i] ? full[i]
+                String bare = full[i].length() <= allocChars[i] ? full[i] : bareReceipt(full[i], ext[i], errCat[i], scope, tokenSrc);
+                rendered[i] = bare != null && bare.length() <= allocChars[i] ? bare
                         : buildCompact(full[i], ext[i], errCat[i], scope, tokenSrc, allocChars[i]);
             } else {
                 rendered[i] = full[i].length() <= allocChars[i] && (tokCap <= 0 || TokenCounter.estimate(full[i]) <= tokCap)
@@ -201,9 +202,19 @@ public final class ToolBudgetPolicy {
         if (full.length() <= charBudget && (tokenBudget <= 0 || TokenCounter.estimate(full) <= tokenBudget)) return full;
         int preview = maxPreview(charBudget, full, ext, errCat, scope, tokenSrc, tokenBudget);
         String r = build(full, ext, errCat, scope, tokenSrc, preview);
-        if (r.length() > charBudget || (tokenBudget > 0 && TokenCounter.estimate(r) > tokenBudget))
+        if (r.length() > charBudget || (tokenBudget > 0 && TokenCounter.estimate(r) > tokenBudget)) {
+            // 保底回执（元数据 + 读回提示）放不下，多是 token 上限卡在这里：有句柄的先去掉读回提示，字段一个不少
+            String bare = bareReceipt(full, ext, errCat, scope, tokenSrc);
+            if (bare != null && bare.length() <= charBudget
+                    && (tokenBudget <= 0 || TokenCounter.estimate(bare) <= tokenBudget)) return bare;
             return buildCompact(full, ext, errCat, scope, tokenSrc);
+        }
         return r;
+    }
+
+    /** 不带读回提示的保底回执（字段一个不少）；没有句柄时为 null。只在保底回执放不下、逐步精简时当第一级用。 */
+    private static String bareReceipt(String full, ExternalToolResultStore.ExternalResult ext, String errCat, String scope, String tokenSrc) {
+        return ext != null && ext.ok ? build(full, ext, errCat, scope, tokenSrc, 0, TokenCounter.estimate(full), false) : null;
     }
 
     private int maxPreview(int charBudget, String full, ExternalToolResultStore.ExternalResult ext, String errCat,
@@ -302,6 +313,12 @@ public final class ToolBudgetPolicy {
 
     private static String build(String full, ExternalToolResultStore.ExternalResult ext, String errCat,
                                 String scope, String tokenSrc, int previewChars, int originalTokens) {
+        return build(full, ext, errCat, scope, tokenSrc, previewChars, originalTokens, true);
+    }
+
+    /** restHint=false 是降级的第一级：预算放不下读回提示时，回执退回不带提示的写法，字段一个不少。 */
+    private static String build(String full, ExternalToolResultStore.ExternalResult ext, String errCat,
+                                String scope, String tokenSrc, int previewChars, int originalTokens, boolean restHint) {
         int total = full.length();
         String headText = headPart(full, previewChars * 6 / 10);
         String tailText = tailPart(full, Math.min(total - headText.length(), previewChars - headText.length()));
@@ -330,10 +347,18 @@ public final class ToolBudgetPolicy {
         sb.append(META_BEGIN).append(meta.toString()).append(META_END).append('\n');
         if (storedCut) sb.append("[落盘时已按单文件上限截断：按句柄可读 ").append(readable).append(" 字符，原文 ").append(total).append(" 字符]\n");
         boolean hasHandle = ext != null && ext.ok;
+        boolean cut = omitted > 0;
         // 没有句柄、又没有「头尾之间」可以夹提示时单独写一行：模型不会以为还能读回
         if (!hasHandle && tail == 0) sb.append(NO_READBACK_NOTE);
         if (head > 0) sb.append(headText);
-        if (tail > 0) { if (head > 0) sb.append(hasHandle ? READBACK_HINT : NO_READBACK_HINT); sb.append(tailText); }
+        // 预览被预算挤窄时头尾不全：有句柄又确有省略的，不管省略的是中间、后面还是前面，都写明怎么读回
+        if (tail > 0) {
+            if (head > 0) sb.append(hasHandle ? READBACK_HINT : NO_READBACK_HINT);
+            else if (cut && hasHandle) sb.append(READBACK_LEAD);
+            sb.append(tailText);
+        } else if (cut && hasHandle && restHint) {
+            sb.append(READBACK_REST);
+        }
         return sb.toString();
     }
 
@@ -344,6 +369,10 @@ public final class ToolBudgetPolicy {
     /** 回执里给模型的读回指引：只有外置成功（有句柄）的回执才写。 */
     static final String READBACK_HINT =
             "\n[...中间省略；原文已外置，用 Memory 工具 action=read_tool_result（id=上面的 handle，offset=nextOffset，limit=每次最多字符数）分段读回...]\n";
+    /** 预览只剩开头（没有尾巴）时接在末尾：省略的是后文，不是中间。 */
+    static final String READBACK_REST = READBACK_HINT.replace("中间省略", "后面省略");
+    /** 预览只剩结尾（没有开头）时写在前面：省略的是前文。 */
+    static final String READBACK_LEAD = READBACK_HINT.replace("中间省略", "前面省略");
 
     private static String headPart(String s, int max) {
         if (max <= 0) return "";
