@@ -34,6 +34,12 @@ public final class MemoryTool implements Tool {
     private final String sessionId;
     private final com.minion.core.agent.Session session;
     private final Path globalRoot;
+    /** 外置工具结果的读回来源：宿主装配后绑定（只认当前会话作用域内的句柄）；没绑定就一律读不到。 */
+    private volatile ExternalResultReader externalResults;
+    public interface ExternalResultReader {
+        com.minion.core.context.ExternalToolResultStore.ReadResult read(String handle, int offset, int maxChars);
+    }
+    public void bindExternalResults(ExternalResultReader reader) { externalResults = reader; }
     public MemoryTool(Workspace workspace,CheckpointStore checkpoints){this(workspace,checkpoints,null,null);}
     public MemoryTool(Workspace workspace,CheckpointStore checkpoints,SessionStore sessions,String sessionId){
         this(workspace,checkpoints,sessions,sessionId,null);
@@ -48,7 +54,7 @@ public final class MemoryTool implements Tool {
         this.globalRoot=globalRoot;
     }
     @Override public String name(){return "Memory";}
-    @Override public String description(){return "长期记忆：remember/global_remember 保存，用户明确要求记住时直录，否则待核验；list/search/read 查询，verify/forget/edit 管理。拒绝凭据与注入文本。";}
+    @Override public String description(){return "长期记忆：remember/global_remember 保存，用户明确要求记住时直录，否则待核验；list/search/read 查询，verify/forget/edit 管理；read_tool_result 读回外置结果。拒绝凭据与注入文本。";}
     @Override public JsonObject schema(){JsonObject schema=SchemaGenerator.objectSchema("项目记忆",new String[]{"action","content","query","mode","type","source","id","offset","limit","path","task","since","until","supersedes","conflicts","aliases","source_paths","conditions"},new String[]{"action"});
         JsonObject props=schema.getAsJsonObject("properties");
         for(String key:new String[]{"supersedes","conflicts","aliases","source_paths"}){
@@ -67,6 +73,7 @@ public final class MemoryTool implements Tool {
         String a=text(args,"action").toLowerCase(Locale.ROOT);
         if("list".equals(a)||"read".equals(a)||"search".equals(a)||"index".equals(a)||"explain".equals(a)
                 ||"search_history".equals(a)||"read_history".equals(a)||"read_task".equals(a)||"status".equals(a)
+                ||"read_tool_result".equals(a)
                 ||"global_list".equals(a)||"global_search".equals(a))return true;
         return ("auto_extract".equals(a)||"global_generate".equals(a)||"global_use".equals(a))
                 &&"status".equalsIgnoreCase(text(args,"mode"));
@@ -90,6 +97,8 @@ public final class MemoryTool implements Tool {
                     return ValidationResult.invalid("conditions."+key+" 必须是标量");
         }
         String action=text(args,"action").trim();if(action.isEmpty())return ValidationResult.invalid("action 必填且必须是标量");
+        if("read_tool_result".equalsIgnoreCase(action)&&!text(args,"id").matches("[A-Za-z0-9_-]{1,80}"))
+            return ValidationResult.invalid("read_tool_result 的 id 必须是截断回执里的 handle");
         if(args.has("content")||args.has("source")){
             String problem=MemorySafetyGuard.problem(text(args,"content"));
             if(problem==null)problem=MemorySafetyGuard.problem(text(args,"source"));
@@ -105,6 +114,17 @@ public final class MemoryTool implements Tool {
     @Override public ToolResult execute(JsonObject args)throws Exception{
         ValidationResult valid=validateInput(args);if(!valid.ok)return ToolResult.error(valid.message);
         String a=text(args,"action").toLowerCase(Locale.ROOT);
+        if("read_tool_result".equals(a)){
+            ExternalResultReader reader=externalResults;
+            if(reader==null)return ToolResult.error("本入口未连接外置结果存储");
+            com.minion.core.context.ExternalToolResultStore.ReadResult seg=reader.read(text(args,"id"),
+                    Math.max(0,parseInt(args,"offset",0)),Math.max(1,Math.min(12000,parseInt(args,"limit",6000))));
+            if(!seg.ok)return ToolResult.error("外置结果读取被拒绝（"+seg.errorCategory+"）："+seg.message);
+            JsonObject head=new JsonObject();
+            head.addProperty("handle",seg.handle);head.addProperty("offset",seg.offset);head.addProperty("nextOffset",seg.nextOffset);
+            head.addProperty("totalChars",seg.totalChars);head.addProperty("omitted",seg.omitted);head.addProperty("hasMore",seg.hasMore);
+            return ToolResult.success(head.toString()+"\n"+seg.content);
+        }
         if("delete".equals(a))a="forget";if("global_delete".equals(a))a="global_forget";
         Path file="handoff".equals(a)?root().resolve("handoff.md"):root().resolve("project.md");
         ProjectMemoryStore typed=new ProjectMemoryStore(Paths.get(workspace.workDir()));

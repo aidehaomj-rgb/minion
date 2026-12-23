@@ -280,6 +280,24 @@ public class SubAgentLoop {
         context = new com.minion.core.context.ContextManager(max, threshold, 12, llm, 0);
         context.setPreservePrefixCache(preservePrefixCache);
         context.setTaskScope(childId==null?stopScope:childId, 1, assignment, assignment);
+        applyInheritedToolBudget();
+    }
+
+    /** 沿用根任务的大结果预算口径（开关、限额、外置目录都按根会话的）；setContextWindow 新建上下文管理器时带过去。 */
+    private com.minion.core.config.SessionContextConfig inheritedToolBudget;
+    private com.minion.core.context.ContextManager inheritedBudgetRoot;
+    public void inheritToolBudget(com.minion.core.context.ContextManager root) {
+        if (root == null) return;
+        com.minion.core.config.SessionContextConfig cfg = root.sessionContextConfig().copy();
+        cfg.layeredCompactionEnabled = false;   // 子 Agent 走自己的摘要压缩，不做分层压缩
+        inheritedToolBudget = cfg;
+        inheritedBudgetRoot = root;
+        applyInheritedToolBudget();
+    }
+    private void applyInheritedToolBudget() {
+        if (inheritedToolBudget == null || context == null) return;
+        context.applySessionContextConfig(inheritedToolBudget);
+        context.shareLayeredSession(inheritedBudgetRoot);
     }
     public void setContextWindow(int max, double threshold, int outputReserveTokens) {
         setContextWindow(max,threshold,outputReserveTokens,0);

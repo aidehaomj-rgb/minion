@@ -267,9 +267,13 @@ public final class ToolBudgetPolicy {
         StringBuilder sb = new StringBuilder(META_BEGIN.length() + 320 + head + tail + 32);
         sb.append(META_BEGIN).append(meta.toString()).append(META_END).append('\n');
         if (head > 0) sb.append(headText);
-        if (tail > 0) { if (head > 0) sb.append("\n[...中间省略，按 nextOffset 分段读回...]\n"); sb.append(tailText); }
+        if (tail > 0) { if (head > 0) sb.append(ext != null && ext.ok ? READBACK_HINT : "\n[...中间省略（原文未能外置，读不回）...]\n"); sb.append(tailText); }
         return sb.toString();
     }
+
+    /** 回执里给模型的读回指引：只有外置成功（有句柄）的回执才写。 */
+    static final String READBACK_HINT =
+            "\n[...中间省略；原文已外置，用 Memory 工具 action=read_tool_result（id=上面的 handle，offset=nextOffset，limit=每次最多字符数）分段读回...]\n";
 
     private static String headPart(String s, int max) {
         if (max <= 0) return "";

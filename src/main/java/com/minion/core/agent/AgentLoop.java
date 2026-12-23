@@ -620,9 +620,10 @@ public class AgentLoop {
         if (contextManager != null) {
             contextManager.applySessionContextConfig(com.minion.core.config.SessionContextConfig.fromConfig(
                     confirmGate != null ? confirmGate.config() : null));
-            contextManager.configureLayeredSession(session.id, null, java.nio.file.Paths.get(workspace.workDir()));
+            bindLayeredSessionScope();
             contextManager.setLayeredLedgerSupplier(this::actionLedger);
         }
+        bindExternalResultReader();
         ToolOutputStore.cleanupAsync(java.nio.file.Paths.get(workspace.workDir()));
         reloadChildNotifications();
         this.sessionHooks = new SessionHooks(workspace);
@@ -1333,6 +1334,20 @@ public class AgentLoop {
     public void restoreSession(Session s) { sessionLifecycle.restoreSession(s); }
 
     public void startNewSession() { sessionLifecycle.startNewSession(); }
+
+    /** 把分层压缩与外置存储的作用域绑到当前会话（会话号变了就重绑）：/new、装载别的会话之后旧会话的句柄在新会话读不到。 */
+    void bindLayeredSessionScope() {
+        if (contextManager != null)
+            contextManager.configureLayeredSession(session.id, null, java.nio.file.Paths.get(workspace.workDir()));
+    }
+
+    /** 模型读回外置工具结果的入口（Memory 工具）：只认当前会话作用域内的句柄，会话号每次调用时现取。 */
+    private void bindExternalResultReader() {
+        Tool memoryTool = registry == null ? null : registry.get("Memory");
+        if (!(memoryTool instanceof com.minion.core.tools.context.MemoryTool) || contextManager == null) return;
+        ((com.minion.core.tools.context.MemoryTool) memoryTool).bindExternalResults(
+                (handle, offset, maxChars) -> contextManager.readToolResultSegment(session.id, handle, offset, maxChars));
+    }
 
     public void restoreWorktreeScope() { sessionLifecycle.restoreWorktreeScope(); }
 
