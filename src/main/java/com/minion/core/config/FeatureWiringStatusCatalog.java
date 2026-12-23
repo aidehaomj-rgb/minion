@@ -13,6 +13,9 @@ import java.util.Map;
  */
 public final class FeatureWiringStatusCatalog {
 
+    /** 配置状态页的说明：整页只读，输入框只是展示（已接线的项也不能在那里改）；要改去 config.properties 或 /config，改之前先看该项的生效前提。 */
+    public static final String READ_ONLY_NOTE = "本页只读总览，修改请用配置文件并看生效前提说明";
+
     public enum Status {
         WIRED("已接线生效"),
         PARTIAL("部分接线生效"),
@@ -38,8 +41,7 @@ public final class FeatureWiringStatusCatalog {
             this.condition = condition;
             this.migration = migration;
             this.uiEditable = uiEditable;
-            this.summary = key + " = " + value + " | " + statusLabel + (uiEditable ? "" : "（禁止在本页修改）")
-                    + " | " + condition;
+            this.summary = key + " = " + value + " | " + statusLabel + " | " + READ_ONLY_NOTE + " | " + condition;
         }
     }
 
@@ -61,7 +63,7 @@ public final class FeatureWiringStatusCatalog {
                 "已接入 HookSystem 超时分支：ask（默认，保持 fail-ask，headless 由调用方转 deny）| deny（超时杀进程树后直接阻断）。仅作用于超时；畸形输出与执行失败仍 fail-ask，显式 exit 2 仍阻断。",
                 "回滚：改回 ask 或删除该键即恢复 2.4.32 固定 ask 行为。"});
         m.put("tools.maxConcurrency", new String[]{
-                "已接线；开启 tools.orderedConcurrency.enabled=true 后由 ReadWriteToolScheduler 按该上限并行（经 FeatureFlags 读取，支持 legacy 回落或正整数并夹在 1..ceiling），默认 tools.orderedConcurrency.enabled=false 走旧 ToolBatchScheduler 调度路径（此时该值不生效）。",
+                maxConcurrencyCondition(null),
                 "迁移：保留 tools.maxConcurrency 旧值即可（默认 legacy 沿用原线程池/波次宽度）；回滚：设回 legacy 或保持 tools.orderedConcurrency.enabled=false。"});
         m.put("bash.autoBackground", new String[]{
                 "当前版本未接线，不生效（本次开发未接入 ProcessTool/后台调度）：命令超时不会自动转后台，需显式传 Bash 的 run_in_background=true（由 TaskOutput/TaskStop 管理）。",
@@ -96,7 +98,7 @@ public final class FeatureWiringStatusCatalog {
         return FeatureFlags.UNWIRED.contains(key) ? Status.DEFERRED_UNWIRED : Status.WIRED;
     }
 
-    /** 未接线延期 / 弃用忽略项在状态页禁止编辑（uiEditable=false） */
+    /** 状态页的输入框只是展示：已接线的项正常显示，未接线延期 / 弃用忽略项置灰（uiEditable=false）。 */
     public static boolean uiEditable(String key) { return statusOf(key) == Status.WIRED; }
 
     public static String statusLabel(String key) { return statusOf(key).label(); }
@@ -116,6 +118,8 @@ public final class FeatureWiringStatusCatalog {
         Status st = statusOf(key);
         String[] meta = META.get(key);
         String cond = meta != null ? meta[0] : "";
+        if ("tools.maxConcurrency".equals(key))
+            cond = maxConcurrencyCondition(config == null ? null : config.toolsOrderedConcurrencyEnabled());
         String mig = meta != null ? meta[1] : "";
         return new Row(key, currentValue(key, config), st, cond, mig, st == Status.WIRED);
     }
@@ -132,12 +136,38 @@ public final class FeatureWiringStatusCatalog {
                 + "；生效条件/范围：" + r.condition + " 迁移与回滚：" + r.migration;
     }
 
-    /** FeatureFlags.render 行尾后缀与说明：已接线键附状态说明，未接线/弃用键给出明确原因（由 render 拼接）。 */
+    /** FeatureFlags.render 行尾后缀与说明：已接线键附状态说明，未接线/弃用键给出明确原因（由 render 拼接）。
+     *  不知道当前配置时，tools.maxConcurrency 按规则写；知道配置时见 {@link #renderSuffix(String, boolean, Config)}。 */
     public static String renderSuffix(String key, boolean featureFlagsWired) {
+        return renderSuffix(key, featureFlagsWired, null);
+    }
+
+    /** 同上；config 不为 null 时，tools.maxConcurrency 的后缀写当前门控是开还是关。门控没开时把「不生效」放在最前，
+     *  不让人只看「已接线生效」就当它当前生效。 */
+    public static String renderSuffix(String key, boolean featureFlagsWired, Config config) {
         if (!isNine(key)) return featureFlagsWired ? "" : "  [未接线：设了不生效]";
         Status st = statusOf(key);
-        if (st == Status.WIRED) return "  [已接线生效：" + shortScope(key) + "]";
+        if (st == Status.WIRED) {
+            if ("tools.maxConcurrency".equals(key) && (config == null || !config.toolsOrderedConcurrencyEnabled()))
+                return "  [门控未开启时不生效（开启 tools.orderedConcurrency.enabled 后按上限并行）；已接线生效]";
+            return "  [已接线生效：" + shortScope(key) + "]";
+        }
         return "  [" + st.name() + "：" + st.label() + "]";
+    }
+
+    private static final String MAX_CONCURRENCY_HOW =
+            "由 ReadWriteToolScheduler 按该上限并行（经 FeatureFlags 读取，支持 legacy 回落或正整数并夹在 1..ceiling）";
+
+    /** tools.maxConcurrency 的生效条件：先说当前门控开着还是关着，再说怎么开、怎么用；不知道配置时按规则写。 */
+    private static String maxConcurrencyCondition(Boolean gateOpen) {
+        if (gateOpen == null)
+            return "门控未开启时不生效：开启 tools.orderedConcurrency.enabled=true 后" + MAX_CONCURRENCY_HOW
+                    + "；默认 tools.orderedConcurrency.enabled=false 走旧 ToolBatchScheduler 调度路径。";
+        if (gateOpen)
+            return "当前门控已开启（tools.orderedConcurrency.enabled=true）：" + MAX_CONCURRENCY_HOW
+                    + "；关闭后走旧 ToolBatchScheduler 调度路径，该值不生效。";
+        return "当前门控未开启（tools.orderedConcurrency.enabled=false）：该值不生效，走旧 ToolBatchScheduler 调度路径；"
+                + "开启 tools.orderedConcurrency.enabled=true 后" + MAX_CONCURRENCY_HOW + "。";
     }
 
     private static String shortScope(String key) {
@@ -145,7 +175,7 @@ public final class FeatureWiringStatusCatalog {
         if ("mcp.trustedConcurrencyServers".equals(key)) return "白名单候选范围，仍须信任目录 parallelSafe 证明";
         if ("skills.shellInjection".equals(key)) return "安全默认 false 关闭，开启仍需审批与信任";
         if ("session.cleanupPeriodDays".equals(key)) return "默认 0 不清理，>0 才按天数清理过期会话";
-        if ("tools.maxConcurrency".equals(key)) return "受 tools.orderedConcurrency.enabled 门控，默认 false 走旧调度";
+        if ("tools.maxConcurrency".equals(key)) return "门控已开启，按该上限并行";
         return statusLabel(key);
     }
 

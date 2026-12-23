@@ -116,11 +116,20 @@ public class SettingsDialog {
         d.showAndWait();
     }
 
-    /** 「配置状态」页：展示九项真实生效状态、当前值与生效/迁移条件。未生效项控件禁用编辑，已接线项也只读展示（修改走 config.properties / /config）。 */
+    /** 「配置状态」页的只读说明（与每一行摘要里的那一句是同一份）。 */
+    static final String STATUS_PAGE_NOTE = com.minion.core.config.FeatureWiringStatusCatalog.READ_ONLY_NOTE;
+
+    /** 「配置状态」页标题：整页只读，如实说，不暗示已接线的项能在这一页改。 */
+    static String configStatusTitle() {
+        return "九项配置真实生效状态（" + STATUS_PAGE_NOTE + "）";
+    }
+
+    /** 「配置状态」页：展示九项真实生效状态、当前值与生效/迁移条件。整页只读：输入框只是展示，要改去 config.properties 或 /config，
+     *  改之前先看该项的生效前提（避免把假开关当成改了即生效）；未接线的项置灰。 */
     private static javafx.scene.control.ScrollPane configStatusPane(final Config config) {
         VBox box = new VBox(8);
         box.setPadding(new Insets(12));
-        Label title = new Label("九项配置真实生效状态（只读状态页：未生效项已禁用编辑，避免把假开关当成改了即生效）");
+        Label title = new Label(configStatusTitle());
         title.setWrapText(true);
         box.getChildren().add(title);
         for (com.minion.core.config.FeatureWiringStatusCatalog.Row r

@@ -106,4 +106,16 @@ public class SettingsDialogTest {
             }
         }
     }
+    /** P3-5：「配置状态」页整页只读——标题如实说，不再只说「未生效项已禁用编辑」而让人以为别的项能在这一页改。 */
+    @Test
+    public void configStatusPageSaysItIsReadOnly() {
+        String title = SettingsDialog.configStatusTitle();
+        assertTrue(title, title.startsWith("九项配置真实生效状态（"));
+        assertTrue(title, title.contains("本页只读总览"));
+        assertTrue(title, title.contains("修改请用配置文件"));
+        assertTrue(title, title.contains("生效前提说明"));
+        assertFalse(title, title.contains("已禁用编辑"));
+        assertEquals("标题和每一行摘要用的是同一句说明",
+                com.minion.core.config.FeatureWiringStatusCatalog.READ_ONLY_NOTE, SettingsDialog.STATUS_PAGE_NOTE);
+    }
 }

@@ -318,7 +318,7 @@ public final class FeatureFlags {
             String ignored = ignoredFor(f.key);
             sb.append(String.format("%-34s %-8s ← %-24s | %s%s%s", f.key, display(f.key, value(f.key)), source(f.key),
                     f.scope, f.securityException ? "  [安全修复例外]" : "",
-                    FeatureWiringStatusCatalog.renderSuffix(f.key, wired(f.key))));
+                    FeatureWiringStatusCatalog.renderSuffix(f.key, wired(f.key), config)));
             if (BUDGET_KEY.equals(f.key) && strategy.budgetMasked)
                 sb.append("  [不生效：被 context.preservePrefixCache=true 压住，见上面「实际上下文策略」]");
             sb.append(String.format("%n"));
