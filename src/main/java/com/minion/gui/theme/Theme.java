@@ -9,6 +9,8 @@ public final class Theme {
 
     public static final String STYLESHEET = "/theme/theme.css";
     public static final String WORKBENCH = "/theme/workbench.css";
+    public static final String MODERN = "/theme/modern.css";
+    public static final String MODERN_STYLE_CLASS = "ui-modern";
 
     /** 可选主题；配置保存 id，界面显示 label。 */
     public enum Variant {
@@ -70,10 +72,77 @@ public final class Theme {
                 node.getStyleClass().remove("theme-" + v.id);
             }
             node.getStyleClass().add("theme-" + variant.id);
+            syncModernStyle(node);
             if (node instanceof Parent && node.getScene() != null) ((Parent) node).applyCss();
         }
         if (!(node instanceof Parent)) return;
         for (Node child : ((Parent) node).getChildrenUnmodifiable()) applyNode(child, variant);
+    }
+
+    /** 按 UiStyle 开关维护根节点的 ui-modern 类与 modern.css（挂在节点样式表末尾，位于场景 theme/workbench 之后）。 */
+    private static void syncModernStyle(Node node) {
+        boolean modern = UiStyle.isModern();
+        if (modern) {
+            if (!node.getStyleClass().contains(MODERN_STYLE_CLASS)) node.getStyleClass().add(MODERN_STYLE_CLASS);
+        } else {
+            node.getStyleClass().remove(MODERN_STYLE_CLASS);
+        }
+        if (!(node instanceof Parent)) return;
+        Parent parent = (Parent) node;
+        syncModernStylesheetList(parent.getStylesheets());
+        if (node.getScene() != null) {
+            syncModernStylesheetList(node.getScene().getStylesheets());
+        }
+    }
+
+    private static void syncModernStylesheetList(javafx.collections.ObservableList<String> sheets) {
+        if (sheets == null) return;
+        final String url = modernStylesheetUrl();
+        if (UiStyle.isModern()) {
+            for (int i = 0; i < sheets.size(); i++) {
+                if (isModernStylesheetEntry(sheets.get(i))) {
+                    sheets.remove(i);
+                    break;
+                }
+            }
+            int workbenchIndex = -1;
+            for (int i = 0; i < sheets.size(); i++) {
+                String s = sheets.get(i);
+                if (WORKBENCH.equals(s) || (s != null && s.endsWith("/theme/workbench.css"))) workbenchIndex = i;
+            }
+            if (workbenchIndex >= 0) sheets.add(workbenchIndex + 1, url);
+            else sheets.add(url);
+        } else {
+            for (int i = sheets.size() - 1; i >= 0; i--) {
+                if (isModernStylesheetEntry(sheets.get(i))) sheets.remove(i);
+            }
+        }
+    }
+
+    private static boolean isModernStylesheetEntry(String entry) {
+        return entry != null && (entry.equals(MODERN) || entry.endsWith("/theme/modern.css"));
+    }
+
+    public static String modernStylesheetUrl() {
+        java.net.URL url = Theme.class.getResource(MODERN);
+        return url != null ? url.toExternalForm() : MODERN;
+    }
+
+    /** 测试与集成自检：节点的样式表或所属 Scene 样式表是否已挂载 modern.css。 */
+    public static boolean hasModernStylesheet(Node node) {
+        if (node == null) return false;
+        if (node instanceof Parent) {
+            for (String s : ((Parent) node).getStylesheets()) if (isModernStylesheetEntry(s)) return true;
+        }
+        if (node.getScene() != null) {
+            for (String s : node.getScene().getStylesheets()) if (isModernStylesheetEntry(s)) return true;
+        }
+        return false;
+    }
+
+    /** 测试与集成自检：节点是否已按 modern 模式挂上 ui-modern 与 modern.css。 */
+    public static boolean isModernApplied(Node node) {
+        return node != null && node.getStyleClass().contains(MODERN_STYLE_CLASS) && hasModernStylesheet(node);
     }
 
     /** 给弹窗挂统一样式；Alert/TextInputDialog/Dialog 因此与主窗口使用同一主题。 */
@@ -89,6 +158,7 @@ public final class Theme {
         if (!dialog.getDialogPane().getStylesheets().contains(WORKBENCH)) {
             dialog.getDialogPane().getStylesheets().add(WORKBENCH);
         }
+        syncModernStylesheetList(dialog.getDialogPane().getStylesheets());
         applyNode(dialog.getDialogPane(), active);
         applyUiFont(dialog.getDialogPane());
     }

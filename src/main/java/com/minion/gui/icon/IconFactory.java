@@ -119,4 +119,63 @@ public final class IconFactory {
         icon.setScaleX(s);
         icon.setScaleY(s);
     }
+
+    // ---- UI 2.0 标记与标签扩展（每次返回新实例；颜色由 CSS 样式类覆盖，代码给兜底实色） ----
+
+    /** 矢量勾（开放折线、圆角线帽、视觉线宽 1.5），样式类 icon-check-mark。 */
+    public static SVGPath checkMark(double size) {
+        double px = size > 0 ? size : 24.0;
+        SVGPath path = strokeIcon("M 4.5 12.5 L 9.5 17.2 L 19.5 6.8", px, 1.5, "#3B9B62");
+        path.getStyleClass().add("icon-check-mark");
+        return path;
+    }
+
+    /** 矢量叉（开放两折线、圆角线帽、视觉线宽 1.5），样式类 icon-cross-mark。 */
+    public static SVGPath crossMark(double size) {
+        double px = size > 0 ? size : 24.0;
+        SVGPath path = strokeIcon("M 6.5 6.5 L 17.5 17.5 M 17.5 6.5 L 6.5 17.5", px, 1.5, "#D94A54");
+        path.getStyleClass().add("icon-cross-mark");
+        return path;
+    }
+
+    /** 空心圆环（视觉线宽 1.5），外接尺寸约 size×size，样式类 icon-ring-mark。 */
+    public static javafx.scene.shape.Circle ringMark(double size) {
+        double px = size > 0 ? size : 12.0;
+        double radius = Math.max(0.5, (px - 1.5) / 2.0);
+        javafx.scene.shape.Circle ring = new javafx.scene.shape.Circle(px / 2.0, px / 2.0, radius);
+        ring.setFill(javafx.scene.paint.Color.TRANSPARENT);
+        ring.setStroke(javafx.scene.paint.Color.web("#D98A2B"));
+        ring.setStrokeWidth(1.5);
+        ring.getStyleClass().add("icon-ring-mark");
+        return ring;
+    }
+
+    /** 双竖线（视觉线宽 1.5），样式类 icon-pause-bars。 */
+    public static SVGPath pauseBars(double size) {
+        double px = size > 0 ? size : 24.0;
+        SVGPath path = strokeIcon("M 8 4.5 V 19.5 M 16 4.5 V 19.5", px, 1.5, "#7A8699");
+        path.getStyleClass().add("icon-pause-bars");
+        return path;
+    }
+
+    /** 当前工作空间中性描边小标签「当前」，样式类 v2-workspace-current-tag。 */
+    public static javafx.scene.control.Label createCurrentTag() {
+        javafx.scene.control.Label label = new javafx.scene.control.Label("当前");
+        label.getStyleClass().add("v2-workspace-current-tag");
+        label.setFocusTraversable(false);
+        label.setAccessibleText("当前工作空间");
+        return label;
+    }
+
+    private static SVGPath strokeIcon(String content, double px, double screenStroke, String fallbackColor) {
+        SVGPath icon = new SVGPath();
+        icon.setContent(content);
+        icon.setFill(null);
+        icon.setStroke(javafx.scene.paint.Color.web(fallbackColor));
+        icon.setStrokeWidth(screenStroke * 24.0 / px);
+        icon.setStrokeLineCap(javafx.scene.shape.StrokeLineCap.ROUND);
+        icon.setStrokeLineJoin(javafx.scene.shape.StrokeLineJoin.ROUND);
+        size(icon, px);
+        return icon;
+    }
 }
