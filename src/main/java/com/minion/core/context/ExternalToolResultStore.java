@@ -29,6 +29,14 @@ import java.util.regex.Pattern;
  */
 public final class ExternalToolResultStore {
     private static final Pattern SAFE_HANDLE = Pattern.compile("[A-Za-z0-9_-]{1,80}");
+    /** 与 ToolOutputStore 的 .minion/tool-results 物理分家，避免其递归按 .txt 清理误删外置正文。 */
+    static final String ROOT_DIR_NAME = "tool-results-ext";
+    /** stableHandle 产出 32 位小写 hex（SAFE_HANDLE 子集）；临时文件为 writeAtomic 的 <handle>.meta.json.<uuid>.tmp。 */
+    private static final String HANDLE_NAME_RE = "[0-9a-f]{32}";
+    private static final Pattern OWNED_META_NAME = Pattern.compile(HANDLE_NAME_RE + "\\.meta\\.json");
+    private static final Pattern OWNED_FILE_NAME = Pattern.compile("(?:" + HANDLE_NAME_RE + "\\.txt|"
+            + HANDLE_NAME_RE + "\\.meta\\.json|" + HANDLE_NAME_RE
+            + "\\.meta\\.json\\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.tmp)");
     private static final Gson GSON = new Gson();
     public static final String ERR_CROSS_SESSION = "CROSS_SESSION_DENIED";
     public static final String ERR_HANDLE_INVALID = "INVALID_HANDLE";
@@ -72,7 +80,7 @@ public final class ExternalToolResultStore {
     public Path workspaceRoot() { return workspaceRoot; }
 
     public Path sessionDir() {
-        return workspaceRoot.resolve(".minion").resolve("tool-results").resolve(safeName(sessionId));
+        return workspaceRoot.resolve(".minion").resolve(ROOT_DIR_NAME).resolve(safeName(sessionId));
     }
 
     public ExternalResult externalize(String fullText, String toolName) {
@@ -237,15 +245,10 @@ public final class ExternalToolResultStore {
             try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
                 for (Path p : ds) {
                     String n = p.getFileName().toString();
-                    if (isLinkOrReparse(p)) {
-                        try { Files.deleteIfExists(p); } catch (Exception ignored) { }
-                        continue;
-                    }
-                    if (unsafePath(p)) continue;
+                    if (!isOwnedFileName(n)) continue;
+                    if (isLinkOrReparse(p) || unsafePath(p) || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) continue;
                     try { if (!p.toRealPath().startsWith(realDir)) continue; } catch (Exception e) { continue; }
-                    if (n.endsWith(".txt") || n.endsWith(".meta.json") || n.endsWith(".tmp")) {
-                        try { if (Files.deleteIfExists(p)) removed++; } catch (IOException ignored) { }
-                    }
+                    try { if (Files.deleteIfExists(p)) removed++; } catch (IOException ignored) { }
                 }
             } catch (Exception ignored) { }
             try { Files.deleteIfExists(dir); } catch (Exception ignored) { }
@@ -267,7 +270,7 @@ public final class ExternalToolResultStore {
 
     public static int cleanupExpired(Path workspaceRoot, long retentionMs) {
         if (workspaceRoot == null) return 0;
-        Path root = workspaceRoot.toAbsolutePath().normalize().resolve(".minion").resolve("tool-results");
+        Path root = workspaceRoot.toAbsolutePath().normalize().resolve(".minion").resolve(ROOT_DIR_NAME);
         long cutoff = System.currentTimeMillis() - Math.max(0L, retentionMs);
         int[] count = new int[1];
         try {
@@ -285,20 +288,16 @@ public final class ExternalToolResultStore {
         } catch (Exception e) { return; }
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
             for (Path p : ds) {
-                if (isLinkOrReparse(p)) {
-                    try { Files.deleteIfExists(p); } catch (Exception ignored) { }
-                    continue;
-                }
+                if (isLinkOrReparse(p)) continue;
+                String n = p.getFileName().toString();
                 if (unsafePath(p)) continue;
                 try { if (!p.toRealPath().startsWith(rootReal)) continue; } catch (Exception e) { continue; }
                 if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
                     cleanupDirTreeCount(p, cutoff, count, rootReal);
                     try { Files.deleteIfExists(p); } catch (Exception ignored) { }
-                } else if (Files.getLastModifiedTime(p, LinkOption.NOFOLLOW_LINKS).toMillis() < cutoff) {
-                    String n = p.getFileName().toString();
-                    if (n.endsWith(".txt") || n.endsWith(".meta.json") || n.endsWith(".tmp")) {
-                        try { if (Files.deleteIfExists(p)) count[0]++; } catch (Exception ignored) { }
-                    }
+                } else if (isOwnedFileName(n)
+                        && Files.getLastModifiedTime(p, LinkOption.NOFOLLOW_LINKS).toMillis() < cutoff) {
+                    try { if (Files.deleteIfExists(p)) count[0]++; } catch (Exception ignored) { }
                 }
             }
         } catch (Exception ignored) { }
@@ -307,10 +306,13 @@ public final class ExternalToolResultStore {
     private void evictOverflow(Path dir) throws IOException {
         List<Path> metas = new ArrayList<Path>();
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, "*.meta.json")) {
-            for (Path p : ds) metas.add(p);
+            for (Path p : ds) {
+                if (!isOwnedMetaFileName(p.getFileName().toString())) continue;
+                if (isLinkOrReparse(p) || unsafePath(p) || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) continue;
+                metas.add(p);
+            }
         }
         if (metas.size() <= maxFiles) return;
-        for (int i = metas.size() - 1; i >= 0; i--) if (unsafePath(metas.get(i))) metas.remove(i);
         metas.sort(Comparator.comparingLong(p -> {
             try { return Files.getLastModifiedTime(p, LinkOption.NOFOLLOW_LINKS).toMillis(); }
             catch (Exception e) { return 0L; }
@@ -319,9 +321,21 @@ public final class ExternalToolResultStore {
         for (int i = 0; i < remove; i++) {
             String name = metas.get(i).getFileName().toString();
             String handle = name.substring(0, name.length() - ".meta.json".length());
-            try { Files.deleteIfExists(dir.resolve(handle + ".txt")); } catch (Exception ignored) { }
+            Path txt = dir.resolve(handle + ".txt");
+            try {
+                if (!isLinkOrReparse(txt) && !unsafePath(txt) && Files.isRegularFile(txt, LinkOption.NOFOLLOW_LINKS))
+                    Files.deleteIfExists(txt);
+            } catch (Exception ignored) { }
             try { Files.deleteIfExists(metas.get(i)); } catch (Exception ignored) { }
         }
+    }
+
+    private static boolean isOwnedMetaFileName(String name) {
+        return name != null && OWNED_META_NAME.matcher(name).matches();
+    }
+
+    private static boolean isOwnedFileName(String name) {
+        return name != null && OWNED_FILE_NAME.matcher(name).matches();
     }
 
     private static void writeAtomic(Path target, byte[] bytes) throws IOException {
