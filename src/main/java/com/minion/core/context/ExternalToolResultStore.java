@@ -79,11 +79,11 @@ public final class ExternalToolResultStore {
         return externalize(sessionId, fullText, toolName);
     }
 
+    /** 外置：句柄按（会话、落盘内容哈希、落盘长度）确定，同一段原文重复外置复用已有文件、不重复写盘。 */
     public ExternalResult externalize(String requestedSessionId, String fullText, String toolName) {
         if (requestedSessionId == null || !sessionId.equals(requestedSessionId))
             return ExternalResult.fail(ERR_CROSS_SESSION, "拒绝向其他会话的外置空间写入结果");
         if (fullText == null) fullText = "";
-        String handle = UUID.randomUUID().toString().replace("-", "");
         synchronized (this) {
             try {
                 Path dir = sessionDir();
@@ -99,8 +99,37 @@ public final class ExternalToolResultStore {
                 }
                 String storedText = new String(storedBytes, StandardCharsets.UTF_8);
                 String sha = sha256(storedBytes);
+                String handle = stableHandle(sha, storedBytes.length);
                 Path txt = dir.resolve(handle + ".txt");
                 Path meta = dir.resolve(handle + ".meta.json");
+
+                ExternalResult r = new ExternalResult();
+                r.ok = true; r.handle = handle; r.path = txt.toString();
+                r.totalChars = storedText.length(); r.originalChars = fullText.length();
+                r.sha256 = sha; r.storedTruncated = truncatedOnStore;
+
+                boolean reusable = false;
+                if (Files.exists(txt, LinkOption.NOFOLLOW_LINKS) || Files.exists(meta, LinkOption.NOFOLLOW_LINKS)) {
+                    if (unsafeOrNotFile(txt) || unsafeOrNotFile(meta))
+                        return ExternalResult.fail(ERR_STORAGE, "外置结果落盘失败: 句柄目标不是普通文件");
+                    JsonObject existing = readMeta(meta);
+                    reusable = existing != null && sha.equals(str(existing, "sha256"))
+                            && sessionId.equals(str(existing, "sessionId"));
+                    if (!reusable) {   // 上次写到一半或元数据对不上：清掉残片重写
+                        Files.deleteIfExists(txt);
+                        Files.deleteIfExists(meta);
+                    }
+                }
+                if (reusable) {
+                    // 仍被引用的句柄刷新修改时间：淘汰与保留期清理都先动最久没用过的
+                    try {
+                        java.nio.file.attribute.FileTime now = java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis());
+                        Files.setLastModifiedTime(txt, now);
+                        Files.setLastModifiedTime(meta, now);
+                    } catch (IOException touchedTooLate) { /* 只影响淘汰顺序，不影响这次外置 */ }
+                    evictOverflow(dir);
+                    return r;
+                }
                 Files.write(txt, storedBytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
 
                 JsonObject m = new JsonObject();
@@ -119,14 +148,25 @@ public final class ExternalToolResultStore {
                 // 注意：不在每次 externalize 热路径做全工作区目录树保留期扫描（O(文件总数) 元数据系统调用会随会话数平方放大）。
                 // 磁盘有界由 maxFileBytes + maxFilesPerSession 即时保证；按保留天数清理走显式 cleanupExpiredRetention / 静态 cleanupExpired。
 
-                ExternalResult r = new ExternalResult();
-                r.ok = true; r.handle = handle; r.path = txt.toString();
-                r.totalChars = storedText.length(); r.originalChars = fullText.length();
-                r.sha256 = sha; r.storedTruncated = truncatedOnStore;
                 return r;
             } catch (Exception e) {
                 return ExternalResult.fail(ERR_STORAGE, "外置结果落盘失败: " + e.getMessage());
             }
+        }
+    }
+
+    /** 同一段原文在同一个会话里永远得到同一个句柄；换了会话句柄也不同，不暴露两个会话内容相同。 */
+    private String stableHandle(String sha, int storedBytes) {
+        String digest = sha256((sessionId + "\n" + sha + "\n" + storedBytes).getBytes(StandardCharsets.UTF_8));
+        return digest.length() >= 32 ? digest.substring(0, 32)
+                : UUID.randomUUID().toString().replace("-", "");
+    }
+
+    private static JsonObject readMeta(Path meta) {
+        try {
+            return new JsonParser().parse(new String(Files.readAllBytes(meta), StandardCharsets.UTF_8)).getAsJsonObject();
+        } catch (Exception unreadable) {
+            return null;
         }
     }
 

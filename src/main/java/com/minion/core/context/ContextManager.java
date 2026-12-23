@@ -437,11 +437,11 @@ public class ContextManager {
      * 更宽松的上限，用户原始输入永不截断。
      */
     public List<Message> prepareForRequest(List<Message> messages) {
-        List<Message> base = prepareForRequest(messages, java.util.Collections.<String>emptySet());
-        return toolBudgetLiveEnabled() ? budgetLiveToolProjection(base) : base;
+        return prepareForRequest(messages, java.util.Collections.<String>emptySet());
     }
 
-    /** context.toolBudget.enabled=true 时：对每个连续工具结果批分别应用单次+批次预算（只改 wire 副本，不动原始历史）。 */
+    /** context.toolBudget.enabled=true 时：对每个连续工具结果批分别应用单次+批次预算（只改 wire 副本，不动原始历史）。
+     *  只在 {@link #prepareForRequest(List, Set)} 真正重算投影时调用，结果随投影进缓存。 */
     private List<Message> budgetLiveToolProjection(List<Message> projected) {
         if (projected == null || projected.isEmpty()) return projected;
         List<Message> out = new ArrayList<Message>(projected.size());
@@ -483,6 +483,9 @@ public class ContextManager {
         Projection fresh = new Projection(messages, preserved, epoch, snap);
         List<Message> projected = preservePrefixCache
                 ? preserveProjection(snap, preserved) : legacyProjection(snap, preserved);
+        // 大结果预算投影（开关 context.toolBudget.enabled，默认关）算在缓存里：estimate / shouldCompress / 建请求 /
+        // requestOverhead 同一轮反复取同一份历史时不再各自外置一遍，wire 里的句柄也就不变、前缀缓存不失效
+        if (toolBudgetLiveEnabled()) projected = budgetLiveToolProjection(projected);
         fresh.result = projected;
         // 算完时源列表（或 epoch）已经变了：这份已经过期，不拿它挤掉缓存里可能还有效的那份
         if (projectionEpoch.get() == epoch && fresh.covers(messages)) memo = fresh;
@@ -747,13 +750,23 @@ public class ContextManager {
 
     public com.minion.core.config.SessionContextConfig sessionContextConfig() { return sessionContextConfig; }
 
-    /** 绑定分层压缩与外置存储的会话作用域；外置目录固定为 <workspaceRoot>/.minion/tool-results/<sessionId 隔离子目录>。 */
+    /** 绑定分层压缩与外置存储的会话作用域；外置目录固定为 <workspaceRoot>/.minion/tool-results/<sessionId 隔离子目录>。
+     *  会话号或工作区根变了（/new、装载别的会话）就作废投影缓存：旧作用域下算出的投影带着旧会话的句柄。 */
     public synchronized void configureLayeredSession(String sessionId, com.minion.core.agent.ActionLedger ledger,
                                                      java.nio.file.Path workspaceRoot) {
-        layeredSessionId = sessionId == null ? "" : sessionId;
+        String next = sessionId == null ? "" : sessionId;
+        boolean scopeChanged = !next.equals(layeredSessionId)
+                || !java.util.Objects.equals(workspaceRoot, externalWorkspaceRoot);
+        layeredSessionId = next;
         layeredLedger = ledger;
         externalWorkspaceRoot = workspaceRoot;
         rebuildExternalStore();
+        if (scopeChanged) projectionEpoch.incrementAndGet();
+    }
+
+    /** 子 Agent 沿用根会话的外置作用域（同一会话目录、同一会话号）：它的句柄落在父会话目录里，读回入口也认得。 */
+    public synchronized void shareLayeredSession(ContextManager root) {
+        configureLayeredSession(root.layeredSessionId, root.layeredLedger, root.externalWorkspaceRoot);
     }
 
     private void rebuildExternalStore() {
