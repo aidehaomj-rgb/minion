@@ -33,6 +33,10 @@ public class SkillResidencyP0CTest {
     }
     private static ContextManager context(FakeLlmClient llm) {
         ContextManager cm = new ContextManager(1000000, .9, 2, llm, 0);
+        // 本类断言失败工具结果原文整段保留：显式关闭 2.4.35 默认开启的工具预算截断
+        com.minion.core.config.SessionContextConfig sc = new com.minion.core.config.SessionContextConfig();
+        sc.toolBudgetEnabled = false;
+        cm.applySessionContextConfig(sc);
         cm.setTaskScope("task", 1, "只完成当前任务", "只完成当前任务"); return cm;
     }
     private static long bodies(List<Message> messages) {

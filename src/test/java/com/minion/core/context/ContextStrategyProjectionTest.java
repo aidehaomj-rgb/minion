@@ -23,7 +23,12 @@ import static org.junit.Assert.*;
 public class ContextStrategyProjectionTest {
 
     private static ContextManager manager() {
-        return new ContextManager(131072, 0.8, 10, null, 0);
+        ContextManager cm = new ContextManager(131072, 0.8, 10, null, 0);
+        // 测 WP7 策略 A/B 自身的投影：显式关闭 2.4.35 默认开启的 P1-B 实时工具预算叠加
+        com.minion.core.config.SessionContextConfig sc = new com.minion.core.config.SessionContextConfig();
+        sc.toolBudgetEnabled = false;
+        cm.applySessionContextConfig(sc);
+        return cm;
     }
 
     private static String text(int chars, char fill) {

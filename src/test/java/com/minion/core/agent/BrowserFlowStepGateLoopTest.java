@@ -77,6 +77,8 @@ public class BrowserFlowStepGateLoopTest {
 
     private ConfirmGate gate(Path projectSettings) {
         Config config = Config.load(tmp.getRoot().toPath());
+        // 本类测旧批次流程的逐步门禁与失败截图：显式关闭 2.4.35 默认开启的批次扩展路径
+        config.set("tools.batch.extendedSchema.enabled", "false");
         ui = new FakeConfirmUi(ConfirmUi.Decision.APPROVE);
         ConfirmGate g = new ConfirmGate(config, ui);
         if (projectSettings != null) g.setProjectSettings(projectSettings, tmp.getRoot().toPath().resolve("settings.local.json"));

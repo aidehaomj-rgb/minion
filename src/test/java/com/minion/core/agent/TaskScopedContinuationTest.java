@@ -234,8 +234,11 @@ public class TaskScopedContinuationTest {
             public JsonObject schema(){return new JsonObject();}
             public ToolResult execute(JsonObject args){s.todos.markDone(1);return ToolResult.success("阶段回执编号ABCDEFG：阶段一核对已通过，无需重复");}
         });
+        // 测旧压缩时机与压缩续接交接：显式关闭 2.4.35 默认开启的分层压缩与工具预算
+        Config legacyCfg=Config.load(tmp.newFolder("legacy-compact-cfg").toPath());
+        legacyCfg.set("context.layeredCompaction.enabled","false");legacyCfg.set("context.toolBudget.enabled","false");
         AgentLoop loop=new AgentLoop(model,registry,new SystemPromptBuilder(null),
-                new ConfirmGate(Config.load(tmp.getRoot().toPath()),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),
+                new ConfirmGate(legacyCfg,new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),
                 new RecordingUi(),cm,new Workspace(tmp.getRoot().getPath()),s);loop.setSessionStore(store);
         try {
             loop.runUserTurn("继续执行");

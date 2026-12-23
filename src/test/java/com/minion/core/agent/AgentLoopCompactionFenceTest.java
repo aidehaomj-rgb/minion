@@ -25,7 +25,9 @@ public class AgentLoopCompactionFenceTest {
             }
         };
         Session s=Session.create(root.toString(),"fake");s.taskState.begin("当前任务",true);s.messages.add(Message.realUser("当前任务"));
-        loop=new AgentLoop(model,new ToolRegistry(),new SystemPromptBuilder(null),new ConfirmGate(Config.load(root),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi(),context,new Workspace(root.toString()),s);return loop;
+        // 本夹具覆写旧 compress 测围栏：显式关闭 2.4.35 默认开启的分层压缩与工具预算
+        Config cfg=Config.load(root);cfg.set("context.layeredCompaction.enabled","false");cfg.set("context.toolBudget.enabled","false");
+        loop=new AgentLoop(model,new ToolRegistry(),new SystemPromptBuilder(null),new ConfirmGate(cfg,new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),new RecordingUi(),context,new Workspace(root.toString()),s);return loop;
     }
     @SuppressWarnings("unchecked") private List<Message> compress(List<Message> old)throws Exception {
         Method m=AgentLoop.class.getDeclaredMethod("compressSnapshot",List.class,boolean.class);m.setAccessible(true);return (List<Message>)m.invoke(loop,old,false);
