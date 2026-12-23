@@ -753,7 +753,7 @@ public class ContextManager {
 
     public com.minion.core.config.SessionContextConfig sessionContextConfig() { return sessionContextConfig; }
 
-    /** 绑定分层压缩与外置存储的会话作用域；外置目录固定为 <workspaceRoot>/.minion/tool-results/<sessionId 隔离子目录>。
+    /** 绑定分层压缩与外置存储的会话作用域；外置目录固定为 <workspaceRoot>/.minion/tool-results-ext/<sessionId 隔离子目录>。
      *  会话号或工作区根变了（/new、装载别的会话）就作废投影缓存：旧作用域下算出的投影带着旧会话的句柄。 */
     public synchronized void configureLayeredSession(String sessionId, com.minion.core.agent.ActionLedger ledger,
                                                      java.nio.file.Path workspaceRoot) {
