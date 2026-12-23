@@ -109,15 +109,21 @@ public final class ExternalToolResultStore {
                 r.sha256 = sha; r.storedTruncated = truncatedOnStore;
 
                 boolean reusable = false;
-                if (Files.exists(txt, LinkOption.NOFOLLOW_LINKS) || Files.exists(meta, LinkOption.NOFOLLOW_LINKS)) {
-                    if (unsafeOrNotFile(txt) || unsafeOrNotFile(meta))
-                        return ExternalResult.fail(ERR_STORAGE, "外置结果落盘失败: 句柄目标不是普通文件");
-                    JsonObject existing = readMeta(meta);
-                    reusable = existing != null && sha.equals(str(existing, "sha256"))
+                boolean txtExists = Files.exists(txt, LinkOption.NOFOLLOW_LINKS);
+                boolean metaExists = Files.exists(meta, LinkOption.NOFOLLOW_LINKS);
+                if (txtExists || metaExists) {
+                    if ((txtExists && unsafeOrNotFile(txt)) || (metaExists && unsafeOrNotFile(meta)))
+                        return ExternalResult.fail(ERR_STORAGE, "外置结果落盘失败: 句柄目标为符号链接/重解析点或非普通文件");
+                    Path realDir = dir.toRealPath();
+                    if ((txtExists && !txt.toRealPath().startsWith(realDir))
+                            || (metaExists && !meta.toRealPath().startsWith(realDir)))
+                        return ExternalResult.fail(ERR_STORAGE, "外置结果落盘失败: 句柄路径越界");
+                    JsonObject existing = metaExists ? readMeta(meta) : null;
+                    reusable = txtExists && metaExists && existing != null && sha.equals(str(existing, "sha256"))
                             && sessionId.equals(str(existing, "sessionId"));
-                    if (!reusable) {   // 上次写到一半或元数据对不上：清掉残片重写
-                        Files.deleteIfExists(txt);
-                        Files.deleteIfExists(meta);
+                    if (!reusable) {   // 同会话目录内安全普通文件的半写残片或元数据对不上：清掉残片重写
+                        if (txtExists) Files.deleteIfExists(txt);
+                        if (metaExists) Files.deleteIfExists(meta);
                     }
                 }
                 if (reusable) {
@@ -197,9 +203,17 @@ public final class ExternalToolResultStore {
                 String text = new String(raw, StandardCharsets.UTF_8);
                 int total = text.length();
                 int from = Math.max(0, Math.min(offset, total));
+                if (from > 0 && from < total && Character.isLowSurrogate(text.charAt(from))
+                        && Character.isHighSurrogate(text.charAt(from - 1))) from--;
                 int to = maxChars <= 0 ? from : (int) Math.min((long) total, (long) from + maxChars);
-                if (to < total && to > from && Character.isHighSurrogate(text.charAt(to - 1))) to--;
-                while (from < to && from > 0 && Character.isLowSurrogate(text.charAt(from))) from--;
+                if (to < total && to > from && Character.isHighSurrogate(text.charAt(to - 1))) {
+                    if (to - 1 == from) to = Math.min(total, to + 1);   // 窗口容不下完整码点时强制含整对代理项，保证前进
+                    else to--;
+                }
+                if (to <= from && from < total) {
+                    to = from + 1;
+                    if (to < total && Character.isHighSurrogate(text.charAt(from)) && Character.isLowSurrogate(text.charAt(to))) to++;
+                }
 
                 ReadResult r = new ReadResult();
                 r.ok = true; r.handle = handle; r.content = text.substring(from, to);
@@ -217,11 +231,18 @@ public final class ExternalToolResultStore {
         synchronized (this) {
             int removed = 0;
             Path dir = sessionDir();
-            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) return 0;
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || unsafePath(dir)) return 0;
+            Path realDir;
+            try { realDir = dir.toRealPath(); } catch (Exception e) { return 0; }
             try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
                 for (Path p : ds) {
                     String n = p.getFileName().toString();
+                    if (isLinkOrReparse(p)) {
+                        try { Files.deleteIfExists(p); } catch (Exception ignored) { }
+                        continue;
+                    }
                     if (unsafePath(p)) continue;
+                    try { if (!p.toRealPath().startsWith(realDir)) continue; } catch (Exception e) { continue; }
                     if (n.endsWith(".txt") || n.endsWith(".meta.json") || n.endsWith(".tmp")) {
                         try { if (Files.deleteIfExists(p)) removed++; } catch (IOException ignored) { }
                     }
@@ -237,8 +258,10 @@ public final class ExternalToolResultStore {
         if (retentionMs <= 0) return 0;
         Path dir = sessionDir();
         if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || unsafePath(dir)) return 0;
+        Path rootReal;
+        try { rootReal = dir.toRealPath(); } catch (Exception e) { return 0; }
         int[] count = new int[1];
-        cleanupDirTreeCount(dir, System.currentTimeMillis() - retentionMs, count);
+        cleanupDirTreeCount(dir, System.currentTimeMillis() - retentionMs, count, rootReal);
         return count[0];
     }
 
@@ -249,19 +272,27 @@ public final class ExternalToolResultStore {
         int[] count = new int[1];
         try {
             if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) || unsafePath(root)) return 0;
-            cleanupDirTreeCount(root, cutoff, count);
+            Path rootReal = root.toRealPath();
+            cleanupDirTreeCount(root, cutoff, count, rootReal);
         } catch (Exception ignored) { }
         return count[0];
     }
 
-    private static void cleanupDirTree(Path dir, long cutoff) { int[] c = new int[1]; cleanupDirTreeCount(dir, cutoff, c); }
-
-    private static void cleanupDirTreeCount(Path dir, long cutoff, int[] count) {
+    private static void cleanupDirTreeCount(Path dir, long cutoff, int[] count, Path rootReal) {
+        if (unsafePath(dir)) return;
+        try {
+            if (!dir.toRealPath().startsWith(rootReal)) return;
+        } catch (Exception e) { return; }
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
             for (Path p : ds) {
+                if (isLinkOrReparse(p)) {
+                    try { Files.deleteIfExists(p); } catch (Exception ignored) { }
+                    continue;
+                }
                 if (unsafePath(p)) continue;
+                try { if (!p.toRealPath().startsWith(rootReal)) continue; } catch (Exception e) { continue; }
                 if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                    cleanupDirTreeCount(p, cutoff, count);
+                    cleanupDirTreeCount(p, cutoff, count, rootReal);
                     try { Files.deleteIfExists(p); } catch (Exception ignored) { }
                 } else if (Files.getLastModifiedTime(p, LinkOption.NOFOLLOW_LINKS).toMillis() < cutoff) {
                     String n = p.getFileName().toString();
@@ -303,12 +334,30 @@ public final class ExternalToolResultStore {
         }
     }
 
+    private static boolean isLinkOrReparse(Path p) {
+        try {
+            return Files.isSymbolicLink(p) || isReparsePoint(p);
+        } catch (Exception e) { return true; }
+    }
+
+    private static boolean isReparsePoint(Path p) {
+        try {
+            Object attrs = Files.getAttribute(p, "dos:attributes", LinkOption.NOFOLLOW_LINKS);
+            return attrs != null && attrs.toString().contains("REPARSE_POINT");
+        } catch (UnsupportedOperationException | IllegalArgumentException unsupported) {
+            try {
+                Object rp = Files.getAttribute(p, "windows:reparsePoint", LinkOption.NOFOLLOW_LINKS);
+                return Boolean.TRUE.equals(rp);
+            } catch (Exception e2) { return false; }
+        } catch (Exception e) { return true; }   // 读属性异常安全跳过不删
+    }
+
     private static boolean unsafePath(Path p) {
         try {
-            if (Files.isSymbolicLink(p)) return true;
+            if (isLinkOrReparse(p)) return true;
             if (!Files.exists(p, LinkOption.NOFOLLOW_LINKS)) return true;
             BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            return a.isOther();
+            return a.isOther() || a.isSymbolicLink();
         } catch (Exception e) { return true; }
     }
 

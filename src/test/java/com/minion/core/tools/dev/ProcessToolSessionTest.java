@@ -88,6 +88,7 @@ public class ProcessToolSessionTest {
             JsonObject res = parse(t2.execute(tty));
             assertEquals("UNSUPPORTED_TTY", res.get("errorCategory").getAsString());
             JsonObject argvTty = args("start"); argvTty.addProperty("runId", "tty-run"); argvTty.addProperty("tty", true);
+            argvTty.addProperty("session", true);
             argvTty.addProperty("command", "echo nope");
             assertEquals("UNSUPPORTED_TTY", parse(t2.execute(argvTty)).get("errorCategory").getAsString());
             JsonObject winpty = args("session_start"); winpty.addProperty("command", "winpty cmd.exe");

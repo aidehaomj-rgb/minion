@@ -143,15 +143,22 @@ public final class ProcessTool implements Tool {
         return result;
     }
     @Override public String name(){return "Process";}
-    @Override public String description(){return "后台进程：start/list/status/output/wait/stop/clean；start 可设 waitForCompletion=true 标记前台一次性任务（默认 false 服务不阻止完成）。wait 有界且可中断；启动/停止需确认，不自动重启。";}
+    @Override public String description(){return "start/list/status/output/wait/stop/clean；会话 session_start/session_read/write_stdin/session_wait/session_status/session_stop(runId/id,stdoutCursor/stderrCursor,input,maxBytes,waitMillis,writeTimeoutMillis,closeStdin)；start 加 session:true 进会话，读会话只读，help 全参。不自动重启。";}
     @Override public JsonObject schema(){
-        // schema 保持 2.4.32 基线原样（R2SchemaSlimmingTest 的 87 工具预算零增量）；
-        // 新会话动作与参数经字符串 action 与代码层严格标量校验传入，详见 P1-A 实施记录。
-        JsonObject schema=SchemaGenerator.objectSchema("进程管理；id 为返回的 jobId；wait 的 timeoutMillis 默认30000，最大86400000",
+        // schema 键集保持 2.4.32 基线原样（R2SchemaSlimmingTest 的 87 工具预算上限）；
+        // 新会话动作与参数经字符串 action、description 精简说明与 help 动作 JSON 给出。
+        JsonObject schema=SchemaGenerator.objectSchema("进程管理；id 为 jobId；wait timeoutMillis 默认30000",
                 new String[]{"action","command","cwd","id","offset","limit","timeoutMillis","waitForCompletion"},new String[]{"action"});
         schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("type","boolean");
         schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("description","显式前台 one-shot；默认 false，不自动重试/重启");
         return schema;
+    }
+    @Override public boolean isReadOnly(JsonObject args){
+        if(args==null||(args.has("action")&&!args.get("action").isJsonPrimitive()))return false;
+        String a=text(args,"action").toLowerCase(Locale.ROOT);
+        return "list".equals(a)||"status".equals(a)||"output".equals(a)||"wait".equals(a)
+                ||"session_read".equals(a)||"session_output".equals(a)||"session_wait".equals(a)
+                ||"session_status".equals(a)||"help".equals(a);
     }
     @Override public boolean isHighRisk(JsonObject args){
         if(args==null)return false;
@@ -181,8 +188,9 @@ public final class ProcessTool implements Tool {
     // Intentionally NOT synchronized: a wait must never prevent status/stop/revision events.
     @Override public ToolResult execute(JsonObject args) throws Exception {
         String action=text(args,"action").toLowerCase(Locale.ROOT);
+        if("help".equals(action))return sessionHelp();
         if("start".equals(action)) {
-            if (args.has("tty") || args.has("runId") || bool(args,"session",false))
+            if (bool(args,"session",false))
                 return sessions.start(args, runtimeJobs(), taskId, revision, attempt, liveLegacyCount(), MAX_LIVE_PROCESSES);
             return start(text(args,"command"),text(args,"cwd"),bool(args,"waitForCompletion",false));
         }
@@ -239,7 +247,18 @@ public final class ProcessTool implements Tool {
             return stop(text(args,"id"));
         }
         if("clean".equals(action))return clean();
-        return ToolResult.errorWithoutSideEffects("未知 action: "+action+"（支持 start/list/status/output/wait/stop/clean）");
+        return ToolResult.errorWithoutSideEffects("未知 action: "+action+"（支持 start/list/status/output/wait/stop/clean 与 session_start/session_read/session_wait/write_stdin/session_status/session_stop/help）");
+    }
+
+    private static ToolResult sessionHelp(){
+        JsonObject o=new JsonObject();
+        o.addProperty("ok",true);
+        o.addProperty("routing","持久会话用 action=session_start（或旧 start 显式加 session:true）；仅带 tty/runId 键的 start 仍走旧路径；tty:true 在会话模式明确返回 UNSUPPORTED_TTY");
+        o.addProperty("startParams","command 或 argv（argv 仅 session_start）、cwd、runId、tty（仅支持 false 管道）、waitForCompletion、processTimeoutMillis");
+        o.addProperty("readActions","session_read（别名 session_output）/session_wait：runId 或 id，可选 stdoutCursor/stderrCursor（别名 stdoutOffset/stderrOffset）显式游标、maxBytes、waitMillis；不传游标按已交付游标消费；返回 nextStdoutCursor/nextStderrCursor 供续读");
+        o.addProperty("writeAction","write_stdin（别名 session_write）：runId 或 id、input（字符串，超 stdinMaxBytes 整块拒写）、closeStdin、writeTimeoutMillis；0 字节拒写返回 partialWriteUnknown:false");
+        o.addProperty("otherActions","session_status、session_stop（runId/id）；help；只读 action：list/status/output/wait/session_read/session_output/session_wait/session_status/help");
+        return ToolResult.success(o.toString());
     }
 
     /** A cancellable, bounded event wait; cancelling this wait alone never stops/restarts the job. */
