@@ -109,6 +109,8 @@ public class BrowserDockPaneCursorFxTest {
     private static BrowserSession bareSessionOverridePause(AtomicInteger sessionPauseCalls, List<String> threads) {
         String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
         return new BrowserSession(new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+            @Override public List<String[]> tabSummaries() { return java.util.Collections.singletonList(new String[]{"T-1", "测试页", "http://127.0.0.1/"}); }
+            @Override public synchronized String currentTabId() { return "T-1"; }
             @Override public synchronized JsonObject pauseForUserTakeover() {
                 sessionPauseCalls.incrementAndGet();
                 threads.add(Thread.currentThread().getName() + ":" + Thread.currentThread().isDaemon());
