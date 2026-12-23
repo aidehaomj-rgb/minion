@@ -70,6 +70,19 @@ public final class BrowserBatchTool implements Tool {
     /** 批量自己的执行守卫：只有浏览器锁、工作区边界这些；不挂会话的生命周期钩子，也不进会话的运行台账（批量的断点文件就是它的台账） */
     private final ToolExecutionGuard guard;
     private volatile BackgroundWorkLedger ledger;
+    private volatile com.minion.core.agent.ActionLedger batchP2Ledger;
+    private volatile String batchP2SessionId = "browser-batch";
+    private volatile long batchP2TaskRevision = 1L;
+    private volatile java.util.function.Supplier<Boolean> batchP2Extended;
+
+    /** 绑定 P2 批次扩展运行时（P0 动作账本与扩展开关）；不改批量总确认与非交互确认门语义 */
+    public void setBatchP2(com.minion.core.agent.ActionLedger ledger, String sessionId, long taskRevision,
+                           java.util.function.Supplier<Boolean> extendedSupplier) {
+        this.batchP2Ledger = ledger;
+        if (sessionId != null && !sessionId.trim().isEmpty()) this.batchP2SessionId = sessionId;
+        this.batchP2TaskRevision = taskRevision;
+        this.batchP2Extended = extendedSupplier;
+    }
 
     /** 插件建工具时用：action 是本会话那一个 BrowserAction（流程里的步骤调的就是它绑着的几个工具） */
     public BrowserBatchTool(BrowserManager manager, BrowserActionTool action, Workspace workspace, ConfirmGate gate, Limits limits) {
@@ -252,6 +265,8 @@ public final class BrowserBatchTool implements Tool {
                 @Override public void progressed(BrowserBatchState progressed) { publish(ticket, BackgroundWorkLedger.RUNNING, progressed); }
             };
             new BrowserBatchRunner(action, sites, workspace, limits.rowTimeoutMs, limits.retries)
+                    .bindLedger(batchP2Ledger, batchP2SessionId, batchP2TaskRevision)
+                    .extendedSchema(batchP2Extended)
                     .steps(this::stepExecuted).outParent(out).haltWhen(this::latchProblem).run(state, flow, input, stepGate(), watch);
             publish(ticket, ledgerStatus(state.status), state);
         } catch (RuntimeException blown) {

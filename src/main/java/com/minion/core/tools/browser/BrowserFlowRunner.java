@@ -39,6 +39,31 @@ final class BrowserFlowRunner {
     private Path outParent;
     /** 一步怎么执行；默认直接调工具。批量作业换成「先过执行守卫的浏览器锁」（内网浏览器方案 BR17） */
     private StepCall stepCall;
+    private volatile com.minion.core.agent.ActionLedger actionLedger;
+    private volatile String ledgerSessionId;
+    private volatile long ledgerTaskRevision = -1L;
+    private volatile java.util.function.Supplier<Boolean> extendedSchemaSupplier;
+
+    /** P2 扩展字段开关（测试或批量运行注入；缺省读 BrowserActionTool 绑定或系统属性） */
+    BrowserFlowRunner extendedSchema(java.util.function.Supplier<Boolean> supplier) {
+        this.extendedSchemaSupplier = supplier; return this;
+    }
+
+    BrowserFlowRunner bindLedger(com.minion.core.agent.ActionLedger ledger, String sessionId, long taskRevision) {
+        this.actionLedger = ledger; this.ledgerSessionId = sessionId; this.ledgerTaskRevision = taskRevision; return this;
+    }
+
+    private boolean extendedEnabled() {
+        try {
+            if (extendedSchemaSupplier != null) return Boolean.TRUE.equals(extendedSchemaSupplier.get());
+            if (action != null && action.batchP2Extended() != null) return Boolean.TRUE.equals(action.batchP2Extended().get());
+        } catch (RuntimeException ignored) { }
+        return com.minion.core.p2.BatchStepSupport.systemExtendedEnabled();
+    }
+
+    private com.minion.core.agent.ActionLedger effectiveLedger() {
+        return actionLedger != null ? actionLedger : (action != null ? action.batchP2Ledger() : null);
+    }
 
     /** 一步怎么执行（流程里的每个步骤、失败之后的截图都走这里）；参数是过完门禁的 */
     interface StepCall {
@@ -63,7 +88,7 @@ final class BrowserFlowRunner {
         return this;
     }
 
-    /** 跑一遍。flow 应当是存放处读出来的（已经规范化过）；rawInputs = 调用里带的 inputs（可以没有）。参数的问题也写进报告，不往外抛 */
+    /** 跑一遍。flow 应当是存放处读出来的（已经规范化过）；rawInputs = 调用里带的 inputs（可以没有）。参数的问题都写进报告，不往外抛 */
     JsonObject run(BrowserFlow flow, JsonElement rawInputs) {
         JsonObject report = new JsonObject();
         report.addProperty("flow", flow.id);
@@ -72,6 +97,47 @@ final class BrowserFlowRunner {
         JsonArray done = new JsonArray();
         report.add("steps", done);
         long started = System.currentTimeMillis();
+        boolean ext = extendedEnabled();
+        Map<String, Integer> stepOrder = new LinkedHashMap<String, Integer>();
+        if (!ext) {
+            for (JsonElement el : flow.steps) {
+                if (!el.isJsonObject()) continue;
+                JsonObject s = el.getAsJsonObject();
+                if (com.minion.core.p2.BatchStepSupport.hasExtField(s) || com.minion.core.p2.BatchStepSupport.containsStepRefs(s)) {
+                    report.addProperty("status", "failed"); report.addProperty("failureClass", "BATCH_EXTENSION_DISABLED");
+                    report.addProperty("noSideEffect", true);
+                    report.addProperty("error", "流程含 id/expect/onError 或 ${step.*} 扩展字段，但 tools.batch.extendedSchema.enabled=false，未执行任何步骤");
+                    report.addProperty("step", 0);
+                    return report;
+                }
+            }
+        } else {
+            try {
+                stepOrder = com.minion.core.p2.BatchStepSupport.validateStepMeta(flow.steps, true);
+                for (int i = 0; i < flow.steps.size(); i++) {
+                    JsonObject s = flow.steps.get(i).getAsJsonObject();
+                    com.minion.core.p2.BatchReferenceResolver.validateReferences(callArgs(s), stepOrder, i);
+                    JsonObject expect = s.has("expect") && !s.get("expect").isJsonNull() ? s.getAsJsonObject("expect") : null;
+                    if (expect != null && expect.has("readbackTool")) {
+                        String rtName = expect.get("readbackTool").getAsString();
+                        JsonObject ra = expect.has("readbackArgs") && expect.get("readbackArgs").isJsonObject()
+                                ? expect.getAsJsonObject("readbackArgs") : new JsonObject();
+                        Tool rt = boundForExpect(rtName);
+                        if (rt == null || !safeReadOnly(rt, ra))
+                            throw new com.minion.core.p2.BatchStepException("BATCH_SCHEMA_INVALID",
+                                    "第 " + (i + 1) + " 步 expect.readbackTool 必须是已绑定且 isReadOnly=true 的只读工具: " + rtName);
+                    }
+                }
+            } catch (com.minion.core.p2.BatchStepException bad) {
+                report.addProperty("status", "failed"); report.addProperty("failureClass", bad.code);
+                report.addProperty("noSideEffect", true); report.addProperty("error", bad.getMessage()); report.addProperty("step", 0);
+                return report;
+            } catch (IOException ioBad) {
+                report.addProperty("status", "failed"); report.addProperty("failureClass", "BATCH_SCHEMA_INVALID");
+                report.addProperty("noSideEffect", true); report.addProperty("error", ioBad.getMessage()); report.addProperty("step", 0);
+                return report;
+            }
+        }
         Map<String, JsonElement> roots = new LinkedHashMap<String, JsonElement>();
         try {
             inputs(flow, rawInputs, roots);
@@ -85,6 +151,18 @@ final class BrowserFlowRunner {
                 roots.put("out", new JsonPrimitive(outDir(flow).toString()));
                 report.addProperty("out", out.toString());
             }
+            JsonObject stepRoot = new JsonObject();
+            roots.put("step", stepRoot);
+            com.minion.core.agent.ActionLedger ledger = effectiveLedger();
+            boolean useLedgerFields = ext || ledger != null;
+            com.minion.core.p2.BatchStepLedger bridge = new com.minion.core.p2.BatchStepLedger(ledger,
+                    ledgerSessionId != null ? ledgerSessionId : (action != null ? action.batchP2SessionId() : "browser-flow"),
+                    ledgerTaskRevision >= 0L ? ledgerTaskRevision : (action != null ? action.batchP2TaskRevision() : 1L));
+            String[] actionIds = new String[flow.steps.size()];
+            for (int i = 0; i < flow.steps.size(); i++)
+                actionIds[i] = useLedgerFields ? bridge.actionId(i, com.minion.core.p2.BatchStepSupport.stepId(flow.steps.get(i).getAsJsonObject(), true)) : null;
+            boolean degradedAfterFailure = false;
+            String firstDegradedFailureClass = null;
             for (int i = 0; i < flow.steps.size(); i++) {
                 JsonObject step = flow.steps.get(i).getAsJsonObject();
                 String where = "第 " + (i + 1) + " 步";
@@ -93,40 +171,183 @@ final class BrowserFlowRunner {
                 one.addProperty("index", i + 1);
                 done.add(one);
                 long t0 = System.currentTimeMillis();
+                String tool = literal(step, "tool").isEmpty() ? "BrowserAction" : literal(step, "tool");
+                one.addProperty("tool", tool);
+                if (!name.isEmpty()) one.addProperty("name", name);
+                String onError = ext ? com.minion.core.p2.BatchStepSupport.onError(step) : "stop";
+                Tool boundTool = safeBound(tool);
+                boolean stepReadOnly = boundTool != null && safeReadOnly(boundTool, callArgs(step));
+                if (degradedAfterFailure && !stepReadOnly) {
+                    one.addProperty("ok", false); one.addProperty("status", "not_executed");
+                    String why = "前一步失败（onError=continue_readonly），后续非幂等/写步骤跳过";
+                    one.addProperty("output", why); one.addProperty("ms", 0L);
+                    if (useLedgerFields) {
+                        one.addProperty("actionId", actionIds[i]); one.addProperty("sendStatus", "not_sent");
+                        one.addProperty("actionStatus", "not_sent"); one.addProperty("failureClass", "SKIPPED_AFTER_ERROR");
+                    }
+                    bridge.markNotSent(actionIds[i], tool, callArgs(step), why, true);
+                    continue;
+                }
                 ToolResult result;
                 try {
                     JsonObject[] args = { (JsonObject) BrowserFlowTemplates.fill(callArgs(step), roots, where) };
-                    // 调哪个工具看步骤自己写的 tool（存的时候 open / refresh / back 已经写明 Browser）；参数里不带它
-                    String tool = literal(step, "tool").isEmpty() ? "BrowserAction" : literal(step, "tool");
-                    one.addProperty("tool", tool);
+                    checkFilledSize(args[0]);
                     String stepAction = literal(args[0], "action");
                     one.addProperty("action", stepAction.isEmpty() ? ("BrowserScreenshot".equals(tool) ? "screenshot" : "") : stepAction);
-                    if (!name.isEmpty()) one.addProperty("name", name);
+                    if (!stepReadOnly) bridge.beforeWrite(actionIds[i], tool, args[0]);
                     try { result = call(tool, args); }
                     catch (RuntimeException blown) { result = ToolResult.error(blown.toString()); }
-                } catch (IOException substitute) {
-                    one.addProperty("ok", false);
-                    one.addProperty("ms", System.currentTimeMillis() - t0);
-                    return failed(report, flow, i, substitute.getMessage(), started);
+                } catch (Exception substitute) {
+                    String msg = substitute.getMessage() == null ? substitute.toString() : substitute.getMessage();
+                    one.addProperty("ok", false); one.addProperty("ms", System.currentTimeMillis() - t0);
+                    one.addProperty("output", clip(msg));
+                    String code = classifyFillError(substitute, msg);
+                    if (useLedgerFields) {
+                        one.addProperty("actionId", actionIds[i]); one.addProperty("sendStatus", "not_sent");
+                        one.addProperty("actionStatus", "not_sent"); one.addProperty("failureClass", code);
+                    }
+                    bridge.markNotSent(actionIds[i], tool, null, msg, !stepReadOnly);
+                    if (ext) return extendedFailed(report, flow, i, msg, code, started, actionIds, bridge);
+                    return failed(report, flow, i, msg, started);
                 }
                 one.addProperty("ok", result.ok);
                 one.addProperty("ms", System.currentTimeMillis() - t0);
                 one.addProperty("output", clip(result.output));
-                // 回执本来就满足时动作不点（already_satisfied）：这一步算成了，但报告里要说清这一步其实没有执行
+                if (!stepReadOnly) bridge.afterResult(actionIds[i], result, result.ok);
+                String wire = stepReadOnly ? (result.ok ? "observed" : (result.noSideEffect ? "not_sent" : "unknown"))
+                        : bridge.actionStatusWire(actionIds[i], result.ok ? "observed" : "unknown");
+                if (useLedgerFields) {
+                    one.addProperty("actionId", actionIds[i]);
+                    one.addProperty("actionStatus", wire);
+                    one.addProperty("sendStatus", com.minion.core.p2.BatchStepLedger.sendStatusFromWire(wire));
+                    one.addProperty("readback", clip(result.output));
+                }
                 if (result.ok && alreadySatisfied(result.output)) one.addProperty("alreadySatisfied", true);
-                if (!result.ok) return failed(report, flow, i, result.output, started);
+                JsonObject probeJson = null;
+                JsonObject expect = ext && step.has("expect") && !step.get("expect").isJsonNull() ? step.getAsJsonObject("expect") : null;
+                if (!result.ok) {
+                    String code = result.noSideEffect ? "PRECHECK_REFUSED" : "ACTION_FAILED";
+                    if (useLedgerFields) one.addProperty("failureClass", code);
+                    if (ext && "continue_readonly".equals(onError)) {
+                        degradedAfterFailure = true;
+                        if (firstDegradedFailureClass == null) firstDegradedFailureClass = code;
+                        continue;
+                    }
+                    if (ext) return extendedFailed(report, flow, i, result.output, code, started, actionIds, bridge);
+                    return failed(report, flow, i, result.output, started);
+                }
+                if (expect != null) {
+                    ToolResult probe = runExpectProbe(expect);
+                    if (probe != null) probeJson = com.minion.core.p2.BatchExpectation.parseObject(probe.output);
+                    com.minion.core.p2.BatchExpectation.Result er = com.minion.core.p2.BatchExpectation.check(expect, result, probe);
+                    one.addProperty("readback", clip(er.readbackSummary));
+                    if (!er.ok) {
+                        one.addProperty("ok", false); one.addProperty("status", "failed");
+                        one.addProperty("failureClass", er.failureClass); one.addProperty("expectFailure", er.detail);
+                        rememberFlowStep(stepRoot, step, result, probeJson, actionIds[i], wire);
+                        if ("continue_readonly".equals(onError)) {
+                            degradedAfterFailure = true;
+                            if (firstDegradedFailureClass == null) firstDegradedFailureClass = er.failureClass;
+                            continue;
+                        }
+                        return extendedFailed(report, flow, i, er.detail, er.failureClass, started, actionIds, bridge);
+                    }
+                }
+                if (ext) rememberFlowStep(stepRoot, step, result, probeJson, actionIds[i], wire);
                 if (!name.isEmpty()) roots.put(name, BrowserFlowTemplates.captured(result.output));
             }
             JsonObject outputs = new JsonObject();
             for (Map.Entry<String, String> e : flow.outputs.entrySet())
                 outputs.addProperty(e.getKey(), BrowserFlowTemplates.fill(e.getValue(), roots, "outputs「" + e.getKey() + "」"));
             report.add("outputs", outputs);
-            report.addProperty("status", "completed");
+            if (degradedAfterFailure) {
+                report.addProperty("status", "failed");
+                report.addProperty("failureClass", firstDegradedFailureClass == null ? "ASSERTION_FAILED" : firstDegradedFailureClass);
+                report.addProperty("partial", true);
+            } else report.addProperty("status", "completed");
             report.addProperty("step", flow.steps.size());
         } catch (IOException | RuntimeException problem) {
             return failed(report, flow, -1, problem.getMessage() == null ? problem.toString() : problem.getMessage(), started);
         }
         report.addProperty("elapsedMs", System.currentTimeMillis() - started);
+        return report;
+    }
+
+    private Tool boundForExpect(String name) throws IOException {
+        if ("Browser".equals(name) || "BrowserScreenshot".equals(name) || "BrowserDebug".equals(name)) return bound(name);
+        if ("BrowserAction".equals(name)) return action;
+        return null;
+    }
+
+    private Tool safeBound(String name) {
+        try { return bound(name); } catch (Exception e) { return null; }
+    }
+
+    private static boolean safeReadOnly(Tool t, JsonObject args) {
+        try { return t != null && t.isReadOnly(args); } catch (RuntimeException e) { return false; }
+    }
+
+    private static void checkFilledSize(JsonObject args) {
+        if (args == null) return;
+        for (Map.Entry<String, JsonElement> e : args.entrySet()) {
+            if (e.getValue() != null && e.getValue().isJsonPrimitive() && e.getValue().getAsJsonPrimitive().isString()
+                    && e.getValue().getAsString().length() > com.minion.core.p2.BatchReferenceResolver.MAX_RESOLVED_CHARS)
+                throw new com.minion.core.p2.BatchStepException("REFERENCE_TOO_LARGE",
+                        "引用代入后参数「" + e.getKey() + "」超过长度上限");
+        }
+    }
+
+    private static String classifyFillError(Exception e, String msg) {
+        if (e instanceof com.minion.core.p2.BatchStepException) return ((com.minion.core.p2.BatchStepException) e).code;
+        if (msg.contains("超过") || msg.contains("长度上限")) return "REFERENCE_TOO_LARGE";
+        if (msg.contains("写法不对") || msg.contains("未写完") || msg.contains("模板写法")) return "REFERENCE_INVALID";
+        return "REFERENCE_NOT_FOUND";
+    }
+
+    private ToolResult runExpectProbe(JsonObject expect) {
+        if (!expect.has("readbackTool")) return null;
+        String name = expect.get("readbackTool").getAsString();
+        JsonObject ra = expect.has("readbackArgs") && expect.get("readbackArgs").isJsonObject()
+                ? expect.getAsJsonObject("readbackArgs").deepCopy() : new JsonObject();
+        try {
+            Tool t = boundForExpect(name);
+            if (t == null || !safeReadOnly(t, ra)) return ToolResult.error("只读探针未通过 isReadOnly 复核，未调用: " + name);
+            JsonObject[] arr = { ra };
+            return gated(t, arr);
+        } catch (Exception e) { return ToolResult.error("只读探针失败: " + (e.getMessage() == null ? e.toString() : e.getMessage())); }
+    }
+
+    private static void rememberFlowStep(JsonObject stepRoot, JsonObject step, ToolResult result, JsonObject probeJson,
+                                         String actionId, String wire) {
+        JsonObject cap = BrowserFlowTemplates.captured(result.output);
+        if (probeJson != null) for (Map.Entry<String, JsonElement> e : probeJson.entrySet()) cap.add(e.getKey(), e.getValue());
+        if (actionId != null) cap.addProperty("actionId", actionId);
+        cap.addProperty("sendStatus", com.minion.core.p2.BatchStepLedger.sendStatusFromWire(wire));
+        String id = com.minion.core.p2.BatchStepSupport.stepId(step, false);
+        if (!id.isEmpty()) stepRoot.add(id, cap);
+        String name = literal(step, "name");
+        if (!name.isEmpty()) stepRoot.add(name, cap);
+    }
+
+    /** 扩展路径失败报告：不额外触发截图调用，notExecuted 逐步带 actionId 与 not_sent 状态，写步在账本落 NOT_SENT。 */
+    private JsonObject extendedFailed(JsonObject report, BrowserFlow flow, int index, String error, String failureClass,
+                                     long started, String[] actionIds, com.minion.core.p2.BatchStepLedger bridge) {
+        report.addProperty("status", "failed"); report.addProperty("failureClass", failureClass);
+        report.addProperty("error", clip(error)); report.addProperty("elapsedMs", System.currentTimeMillis() - started);
+        report.addProperty("step", index + 1);
+        if (index >= 0 && flow.steps.get(index).isJsonObject()) report.add("failedStep", flow.steps.get(index));
+        JsonArray notExecuted = new JsonArray();
+        for (int i = Math.max(0, index + 1); i < flow.steps.size(); i++) {
+            JsonObject skipped = new JsonObject();
+            skipped.addProperty("index", i + 1); skipped.addProperty("status", "not_executed");
+            skipped.addProperty("reason", "前一步未通过，本步骤未发出"); skipped.addProperty("ok", false);
+            skipped.addProperty("actionId", actionIds[i]); skipped.addProperty("sendStatus", "not_sent");
+            skipped.addProperty("actionStatus", "not_sent"); skipped.addProperty("failureClass", "NOT_SENT_AFTER_ABORT");
+            notExecuted.add(skipped);
+            report.getAsJsonArray("steps").add(skipped.deepCopy());
+            bridge.markNotSent(actionIds[i], literal(flow.steps.get(i).getAsJsonObject(), "tool"), null, "前一步未通过，未发出", true);
+        }
+        report.add("notExecuted", notExecuted);
         return report;
     }
 
@@ -294,6 +515,9 @@ final class BrowserFlowRunner {
         JsonObject out = step.deepCopy();
         out.remove("name");
         out.remove("tool");
+        out.remove("id");
+        out.remove("expect");
+        out.remove("onError");
         return out;
     }
 

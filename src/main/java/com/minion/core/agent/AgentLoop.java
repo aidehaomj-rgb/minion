@@ -617,6 +617,7 @@ public class AgentLoop {
         // 每次用到 hook 时现读配置——--config、settings 各层、企业锁定、运行期覆盖都算，拉闸立刻生效
         this.ccHookSystem.bindMasterSwitch(() -> this.confirmGate != null && this.confirmGate.config() != null
                 && this.confirmGate.config().hooksDisableAll());
+        this.ccHookSystem.bindRuntimeConfig(this.confirmGate != null ? this.confirmGate.config() : null);
         this.executionGuard.ccHooks(ccHookSystem);
         this.executionGuard.lifecycle(sessionHooks,this::hookMetadata,()->{
             ToolOwner owner=toolOwners.get();return !interrupted&&(owner==null||owner.current(this));
@@ -696,6 +697,8 @@ public class AgentLoop {
         // （创建会话时的旧客户端引用），导致 setLlm 切模型后主 agent 用新模型、子 agent 仍用旧模型
         // （事故：选 qwen 却由子 agent 烧光 deepseek 额度并报 402 余额不足）。
         // 必须显式 this.llm 读 volatile 字段，才与主循环请求路径（456/485 行）同源。
+        com.minion.core.p2.BatchStepSupport.bindRegistry(registry.all(),
+                this.p0Recovery.ledgerEnabled() ? actionLedger() : null, session.id, this.confirmGate != null ? this.confirmGate.config() : null);
         setSubAgentRunner(args -> launchChild(args));
     }
 

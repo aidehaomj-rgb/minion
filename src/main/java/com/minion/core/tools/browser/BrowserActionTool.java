@@ -842,6 +842,22 @@ public class BrowserActionTool implements Tool {
     // ==================== 可复用流程（内网浏览器方案 BR16） ====================
 
     /** 本会话的另外几个浏览器工具：流程里的步骤调的就是它们（插件建工具时绑上；同一个页签句柄、同一个确认门）。没绑的，流程里用到那一步时报错 */
+    private volatile com.minion.core.agent.ActionLedger batchP2Ledger;
+    private volatile String batchP2SessionId = "browser-flow";
+    private volatile long batchP2TaskRevision = 1L;
+    private volatile java.util.function.Supplier<Boolean> batchP2Extended;
+    public void bindBatchP2(com.minion.core.agent.ActionLedger ledger, String sessionId, long taskRevision,
+                            java.util.function.Supplier<Boolean> extendedSupplier) {
+        this.batchP2Ledger = ledger;
+        if (sessionId != null && !sessionId.trim().isEmpty()) this.batchP2SessionId = sessionId;
+        this.batchP2TaskRevision = taskRevision;
+        this.batchP2Extended = extendedSupplier;
+    }
+    com.minion.core.agent.ActionLedger batchP2Ledger() { return batchP2Ledger; }
+    String batchP2SessionId() { return batchP2SessionId; }
+    long batchP2TaskRevision() { return batchP2TaskRevision; }
+    java.util.function.Supplier<Boolean> batchP2Extended() { return batchP2Extended; }
+
     private volatile BrowserTool flowBrowser;
     private volatile BrowserScreenshotTool flowScreenshot;
     private volatile BrowserDebugTool flowDebug;

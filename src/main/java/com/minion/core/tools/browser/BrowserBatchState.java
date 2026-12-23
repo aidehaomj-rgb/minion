@@ -65,6 +65,8 @@ public final class BrowserBatchState {
         public String screenshot = "";
         public long durationMs, at;
         public int attempts;
+        /** P2 扩展步骤回执（仅批次开启扩展或有账本绑定时写入；null 时 Gson 默认不落字段，旧断点格式不变） */
+        public com.google.gson.JsonArray stepReceipts;
     }
 
     public BrowserBatchState(Path dir) { this.dir = dir; }
