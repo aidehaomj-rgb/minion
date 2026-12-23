@@ -1,5 +1,7 @@
 # minion
 
+2026-12-23 发版：**2.4.35**（内网从 2.4.33 原地升级，[更新说明](docs/V2.4.35-更新说明.md)一份文档看懂全部变化。相对 2.4.34 新增「智能体可视化」体验：右侧「浏览器」面板上的工作区虚拟光标、Agent 一操作浏览器就自动切到浏览器面板，`tools.json` 里 `browser` 段的 `agentCursorEnabled` 出厂 `true`，改这个文件要重启才生效；并修正 `HistoryArchiveTest`、`HookSystemTrustTest` 两处测试夹具。P1/P2 能力、默认关闭的新开关清单与安全收紧 `skills.shellInjection=false` 同 2.4.34）。
+
 2026-12-23 发版：**2.4.34**（相对 2.4.33：P1/P2 的后台持久会话、分层压缩与外置读回、按序并发、双域来源记忆、数据核验纳入完成证据、MCP 只读信任目录、声明式批次扩展，新功能开关出厂默认关闭；安全收紧 `skills.shellInjection=false`；[更新说明](docs/V2.4.34-更新说明.md)）。
 
 2026-12-23（P1-A 后台持久会话 + P1-B 上下文分层压缩与工具预算；本地分支 `zhangminjie/p1ab-session-context`，未推送、未合并、未改版本号 `2.4.32`、零新增依赖；[实施记录](docs/superpowers/specs/2026-12-23-P1AB持久会话与上下文分层-record.md)）：① `ProcessTool` 复用 P0 `RuntimeJobRegistry` 账本新增 `session_start/session_read/session_wait/write_stdin/session_status/session_stop`（`start` 带 `runId`/`session=true`/`tty` 亦走会话路径）：runId/jobId 双标识与 stdout/stderr 独立单调字节游标，双流独立 daemon 线程排水到有界环形缓冲（默认每路 4 MiB，超容计 `dropped`/`omitted`/`truncated`，退出后仍可续读），`write_stdin` 超限整块拒写（`STDIN_TOO_LARGE`）、写超时 `WRITE_TIMEOUT`（不冒充全成功）与退出 `BROKEN_PIPE` 分类，等待超时 `WAIT_TIMEOUT`、进程超时 `PROCESS_TIMEOUT` 区分；无 ConPTY，显式 `tty=true` 或 TTY 独占命令直接返回 `UNSUPPORTED_TTY` 且 0 进程泄漏；宿主重启后旧句柄只报 `orphan`/`unknown`（`ORPHAN_HANDLE`）拒写不重连。② `ContextManager` 新增单次/批次预算（`ToolBudgetPolicy`，字符+估算 token 双约束、`tokenSource` 区分估算与 provider usage 校准）、会话专属目录外置与按句柄分段授权读回（`ExternalToolResultStore`，跨会话/跨工作区 0 成功且不泄露长度）、截断 JSON 回执（`omitted`/`offset`/`nextOffset`/`handle`/`errorCategory`）、微压缩→完整摘要与六类强事实保真块（只读 `ActionLedger` 抽取错误/待确认/撤回授权/否定要求/最新修订/未知副作用，多代压缩继承，`ensureWireLegal` 保证 tool_call↔tool 严格配对）、后台输出增量游标投影 `projectBackgroundOutput`。新配置 18 键走独立小配置类 `SessionContextConfig`（不进 `FeatureFlags` 目录），`context.layeredCompaction.enabled=false`、`context.toolBudget.enabled=false` 默认关保持旧路径零回归，`bash.session.cursor.enabled=true` 只开放新会话动作；`FeatureFlags` 九项未接线声明与 `UNWIRED` 未动（`bash.autoBackground`/`bash.sessionEnv.enabled` 本分支未消费）。测试：新增 3 个 JUnit4 测试类 12 项（含 10×30=300 轮回放，另附 1 个子进程夹具类），L0 37 类 263 项 0 失败、L1 23 类 346 项 0 失败（均退出码 0，详见实施记录）。**未实测**：Win7 实机管道边界与内网真实模型压缩质量（L3），L2 由集成负责人统一跑。
@@ -376,7 +378,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     batchRetries=0   # 批量一行失败之后自动再试几次（失败的行可能已经提交过一半，要打开请先确认流程可重入）
     postActionReadback=true   # 写动作后业务读回（P0-B）：回读 value/checked/选中项或页面回执并在 closedLoop 块标注 verified/uncertain/not_sent；false 恢复基线动作路径
     closedLoopDiagnostics=true   # 浏览器闭环诊断与跨页签保护（P0-B）：默认开，核验页签绑定并产出三态事件；false 关闭新诊断与重观察，审批与接管门禁不变
-    agentCursorEnabled=true   # 右侧「浏览器」面板的工作区可视化指针（纯显示开关）：把模型正在做的动作（移动、按下、松开、滚动、输入）画成面板上的一个指针；不动真实鼠标、不改动作本身。false = 关掉，动作事件不再发射、订阅也不启动；改了立刻生效，不用重启
+    agentCursorEnabled=true   # 右侧「浏览器」面板的工作区可视化指针（纯显示开关）：把模型正在做的动作（移动、按下、松开、滚动、输入）画成面板上的一个指针；不动真实鼠标、不改动作本身。false = 关掉，动作事件不再发射、订阅也不启动，指针不画、面板也不再自动切过来；tools.json 只在启动时读，改完要重启 Minion 才生效
 
 以上存在 `tools.json` 的浏览器插件段，设置窗「插件与工具」页管理；页面弹窗、允许 / 拒绝站点、危险动作、审计、站点并发锁、下载目录、实时画面收在弹窗的「高级配置」折叠块里（全是出厂值时默认收着，有一项不是默认值就展开）。`config.properties` 里另有 `browser.subagent.auto`（默认 `true`，见下面的「browser 子 Agent」）和 `browser.screencast.fps`（默认 `2`，见下面的「浏览器面板」）。
 
