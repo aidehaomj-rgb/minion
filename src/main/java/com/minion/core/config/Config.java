@@ -301,20 +301,43 @@ public class Config {
     }
 
     /**
-     * v2.4 §4.7 CC 语义 Hook 系统。hooks.enabled 与 hooks.timeoutBehavior 没有读取点：
-     * Hook 执行与否取决于会话对 cc-hooks.json 的批准、插件 hook 附着与 hooks.disableAll 总闸，
-     * 超时与执行失败一律按 ask 处理；前两个键在开关目录里标为「未接线」。
+     * v2.4 §4.7 用户项目 hook 开关（P1-D 接线）：仅控制用户自定义 cc-hooks.json 项目 hook。
+     * 未显式设置时保持 2.4.32 行为（已批准项目 hook 照常跑）；显式 false 只暂停用户项目 hook，
+     * 已批准插件 hook / 安全策略 hook 不受影响；hooks.disableAll 仍是全部 hook 的唯一紧急总闸。
      */
     public boolean hooksEnabled() { return Boolean.parseBoolean(get("hooks.enabled", "false")); }
+
+    /** HookSystem 绑定的项目 hook 使能判定：只有显式配置 hooks.enabled=false 才暂停项目 hook（缺省保持旧行为）。 */
+    public boolean hooksProjectEnabled() { return get("hooks.enabled", null) == null || hooksEnabled(); }
 
     /** §4.7 应急总闸：true 时不再启动任何 Hook；由 AgentLoop 绑定到 HookSystem，每次用到时现读 */
     public boolean hooksDisableAll() { return Boolean.parseBoolean(get("hooks.disableAll", "false")); }
 
-    /** §4.7 超时/失败行为（未接线：只有 ask|deny 两种合法值，但 HookSystem 不读它，实际一律按 ask） */
+    /** §4.7 超时行为（P1-D 接线到 HookSystem）：ask（默认，保持旧 fail-ask 行为）| deny（超时直接阻断）；其余非法值回落 ask */
     public String hooksTimeoutBehavior() {
         String v = get("hooks.timeoutBehavior", "ask").toLowerCase(java.util.Locale.ROOT);
         return "deny".equals(v) ? "deny" : "ask";
     }
+
+    /** 技能内联 shell 注入总开关（P1-D 接线）：出厂默认 false 关闭；开启仍需过来源限制、Shell 分析器、权限与信任复核 */
+    public boolean skillsShellInjection() { return Boolean.parseBoolean(get("skills.shellInjection", "false")); }
+
+    /** 会话清理保留天数（P1-D 接线）：0（默认）不清理；>0 只清理最后活动早于该天数且不在保护名单里的会话文件 */
+    public int sessionCleanupPeriodDays() { return clampInt(get("session.cleanupPeriodDays", "0"), 0, 0, 3650); }
+
+    /** MCP 信任目录路径：mcp.readonly.trustFile 为空时取配置目录下 mcp-readonly-trust.json */
+    public Path mcpReadonlyTrustFilePath() {
+        String raw = get("mcp.readonly.trustFile", "").trim();
+        if (raw.isEmpty()) return externalFile.getParent().resolve("mcp-readonly-trust.json");
+        Path p = Paths.get(raw);
+        return p.isAbsolute() ? p : externalFile.getParent().resolve(p).normalize();
+    }
+
+    /** MCP 并行候选 server 白名单（逗号分隔）：非空时收窄 parallelSafe；仍需信任目录证明 parallelSafe 才生效 */
+    public String mcpTrustedConcurrencyServers() { return get("mcp.trustedConcurrencyServers", ""); }
+
+    /** P2 声明式批次扩展（id / expect / onError / ${step.*}）开关：默认 false，关闭时带新字段拒绝执行且旧字段行为不变 */
+    public boolean batchExtendedSchemaEnabled() { return Boolean.parseBoolean(get("tools.batch.extendedSchema.enabled", "false")); }
 
     /** v2.4 §1.4 max_tokens 截断两级恢复总开关（默认 true；现状已有 hint 续写，此为增强不收紧） */
     public boolean llmAutoContinueEnabled() { return Boolean.parseBoolean(get("llm.autoContinue.enabled", "true")); }

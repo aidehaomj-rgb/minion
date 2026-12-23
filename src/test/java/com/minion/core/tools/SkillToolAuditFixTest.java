@@ -40,6 +40,7 @@ public class SkillToolAuditFixTest {
     @Before
     public void setup() {
         Config config = Config.load(tmp.getRoot().toPath());
+        config.set("skills.shellInjection", "true"); // P1-D 起出厂默认关闭；测内联 shell 链路的用例显式开启
         llm = new FakeLlmClient();
         ToolRegistry registry = new ToolRegistry();
         ConfirmGate confirm = new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE));

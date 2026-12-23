@@ -86,7 +86,7 @@ public class SettingsDialog {
 
         // 左列导航：TabPane 侧放文字旋转 90°（历史"字倒了"根因）不可用；ListView 复用现有深色样式
         final ListView<String> nav = new ListView<String>();
-        nav.getItems().addAll("基础设置", "文档/OCR", "模型", "MCP", "插件与工具", "关于");
+        nav.getItems().addAll("基础设置", "文档/OCR", "模型", "MCP", "插件与工具", "配置状态", "关于");
         nav.setId("settings-nav");
         nav.setPrefWidth(136);
         nav.setMinWidth(136);
@@ -94,6 +94,7 @@ public class SettingsDialog {
         final Node mcpNode = mcpPane(mcp, owner);
         // 「插件与工具」（2026-12-07 W9）：内置工具插件与扩展插件包同屏；桥为 null（没有装配方）时只剩内置那一半
         final Node toolsNode = PluginManagerPane.build(plugins, manager == null ? null : manager.pluginBridge(), owner);
+        final Node statusNode = configStatusPane(config);
         final Node about = aboutPane();
         final StackPane content = new StackPane();
         nav.getSelectionModel().selectedItemProperty().addListener((obs, ov, item) -> {
@@ -102,7 +103,8 @@ public class SettingsDialog {
                     : "文档/OCR".equals(item) ? basic.documentRoot
                     : "模型".equals(item) ? model
                     : "MCP".equals(item) ? mcpNode
-                    : "插件与工具".equals(item) ? toolsNode : about);
+                    : "插件与工具".equals(item) ? toolsNode
+                    : "配置状态".equals(item) ? statusNode : about);
         });
         nav.getSelectionModel().select(0); // 默认选中基础设置（选中监听触发内容显示）
 
@@ -112,6 +114,31 @@ public class SettingsDialog {
         box.setPrefSize(870, 540);
         d.getDialogPane().setContent(box);
         d.showAndWait();
+    }
+
+    /** 「配置状态」页：展示九项真实生效状态、当前值与生效/迁移条件。未生效项控件禁用编辑，已接线项也只读展示（修改走 config.properties / /config）。 */
+    private static javafx.scene.control.ScrollPane configStatusPane(final Config config) {
+        VBox box = new VBox(8);
+        box.setPadding(new Insets(12));
+        Label title = new Label("九项配置真实生效状态（只读状态页：未生效项已禁用编辑，避免把假开关当成改了即生效）");
+        title.setWrapText(true);
+        box.getChildren().add(title);
+        for (com.minion.core.config.FeatureWiringStatusCatalog.Row r
+                : com.minion.core.config.FeatureWiringStatusCatalog.rows(config)) {
+            TextField valueField = new TextField(r.key + " = " + r.value);
+            valueField.setEditable(false);
+            valueField.setDisable(!r.uiEditable);
+            Label info = new Label("状态：" + r.statusLabel + " | 生效条件/范围：" + r.condition + " 迁移与回滚：" + r.migration);
+            info.setWrapText(true);
+            info.getStyleClass().add("msg-thinking");
+            box.getChildren().addAll(valueField, info, new Separator());
+        }
+        Label foot = new Label(com.minion.core.config.ConfigMigration.rollbackInstructions());
+        foot.setWrapText(true);
+        box.getChildren().add(foot);
+        javafx.scene.control.ScrollPane scroll = new javafx.scene.control.ScrollPane(box);
+        scroll.setFitToWidth(true);
+        return scroll;
     }
 
     // ===== 模型页（迁移自 ModelDialog + propagate） =====

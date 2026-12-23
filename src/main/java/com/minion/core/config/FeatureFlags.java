@@ -57,6 +57,8 @@ public final class FeatureFlags {
             {"permission.engine.v2", "true", "4.1", "下一轮", true},
             {"mcp.confirm.skip", "false", "3.7", "下一轮", false},
             {"mcp.trustedConcurrencyServers", "", "3.7", "下一轮", false},
+            {"mcp.readonly.trustFile", "", "P1-D", "下一轮", false},
+            {"tools.batch.extendedSchema.enabled", "false", "P2", "下一轮", false},
             {"secret.store.v2", "true", "4.6", "重启", true},
             {"hooks.enabled", "false", "4.7", "下一轮", false},
             {"hooks.timeoutBehavior", "ask", "4.7", "下一轮", false},
@@ -74,7 +76,7 @@ public final class FeatureFlags {
             {"instructions.enabled", "true", "6.1", "新会话", false},
             {"memory.dream.enabled", "true", "6.2", "新会话", false},
             {"skills.enabled", "true", "7.1", "下一轮", false},
-            {"skills.shellInjection", "true", "7.1", "下一轮", false},
+            {"skills.shellInjection", "false", "7.1", "下一轮", false},
             {"team.enabled", "false", "8.2", "重启", false},
             {"agent.coordinatorMode", "false", "8.3", "重启", false},
             {"session.transcript.jsonl", "false", "9.1", "新会话", false},
@@ -186,21 +188,18 @@ public final class FeatureFlags {
      * 接了线就从这里删掉——ConfigFactTableTest 核对这张表与代码一致。清理目录还是接线，另行决定。
      *
      * <ul>
-     *   <li>hooks.enabled / hooks.timeoutBehavior：Hook 执行与否取决于会话批准与插件附着（HookSystem.enabled()），
-     *       超时与执行失败一律按 ask 处理，都不看这两项；</li>
-     *   <li>tools.maxConcurrency / bash.autoBackground / bash.sessionEnv.enabled /
-     *       mcp.trustedConcurrencyServers / session.cleanupPeriodDays：没有任何代码读；</li>
-     *   <li>skills.shellInjection：技能能不能内联 shell 由技能来源决定（Skill.shellInjectionAllowed），不看这一项；</li>
-     *   <li>glob.ccSemantics：没有任何代码读。</li>
+     *   <li>P1-D 已接线 5 项（hooks.enabled、hooks.timeoutBehavior、mcp.trustedConcurrencyServers、skills.shellInjection、
+     *       session.cleanupPeriodDays）已移出本集合，真实生效条件统一见 {@link FeatureWiringStatusCatalog}；</li>
+     *   <li>tools.maxConcurrency / bash.autoBackground / bash.sessionEnv.enabled：仍在 UNWIRED（本分支运行期未消费），
+     *       状态标为 EXTERNAL_WIRED_PENDING_MERGE，由 P1-C/P1-A 并行分支提供运行逻辑；</li>
+     *   <li>glob.ccSemantics：明确弃用忽略（DEPRECATED_IGNORED），保留兼容导入。</li>
      *   <li>recovery.autoRetry.maxAttempts / recovery.ticketQuery.timeoutMs：生产只做账本观测、Esc 宿主事实提示与人工核对入口，
      *       不自动查票、不自动重发非幂等动作（P2-1 裁决）；getter 仅为测试/预留保留，生产无调用。</li>
      * </ul>
      */
     static final java.util.Set<String> UNWIRED = Collections.unmodifiableSet(new java.util.HashSet<String>(
-            java.util.Arrays.asList("hooks.enabled", "hooks.timeoutBehavior", "tools.maxConcurrency", "bash.autoBackground",
-                    "bash.sessionEnv.enabled", "mcp.trustedConcurrencyServers", "skills.shellInjection",
-                    "session.cleanupPeriodDays", "glob.ccSemantics",
-                    "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs")));
+            java.util.Arrays.asList("tools.maxConcurrency", "bash.autoBackground", "bash.sessionEnv.enabled",
+                    "glob.ccSemantics", "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs")));
 
     /** 这个开关有没有读取点（{@link #UNWIRED} 里的没有：设了不生效） */
     public static boolean wired(String key) { return !UNWIRED.contains(key); }
@@ -318,11 +317,13 @@ public final class FeatureFlags {
             String ignored = ignoredFor(f.key);
             sb.append(String.format("%-34s %-8s ← %-24s | %s%s%s", f.key, display(f.key, value(f.key)), source(f.key),
                     f.scope, f.securityException ? "  [安全修复例外]" : "",
-                    wired(f.key) ? "" : "  [未接线：设了不生效]"));
+                    FeatureWiringStatusCatalog.renderSuffix(f.key, wired(f.key))));
             if (BUDGET_KEY.equals(f.key) && strategy.budgetMasked)
                 sb.append("  [不生效：被 context.preservePrefixCache=true 压住，见上面「实际上下文策略」]");
             sb.append(String.format("%n"));
-            if (!wired(f.key))
+            if (FeatureWiringStatusCatalog.isNine(f.key))
+                sb.append(String.format("    %s%n", FeatureWiringStatusCatalog.describe(f.key, config)));
+            else if (!wired(f.key))
                 sb.append(String.format("    %s%n", UnwiredFlagCatalog.describeForAdmin(f.key, config)));
             if (ignored != null) sb.append(String.format("%-34s   [企业锁定；已忽略：%s]%n", "", ignored));
         }
