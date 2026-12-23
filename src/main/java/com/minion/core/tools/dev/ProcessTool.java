@@ -145,18 +145,12 @@ public final class ProcessTool implements Tool {
     @Override public String name(){return "Process";}
     @Override public String description(){return "后台进程：start/list/status/output/wait/stop/clean；start 可设 waitForCompletion=true 标记前台一次性任务（默认 false 服务不阻止完成）。wait 有界且可中断；启动/停止需确认，不自动重启。";}
     @Override public JsonObject schema(){
-        JsonObject schema=SchemaGenerator.objectSchema("进程管理；id 为返回的 jobId；wait 的 timeoutMillis 默认30000，最大86400000；支持 session_start/session_read/write_stdin/session_wait/session_status/session_stop 游标会话",
-                new String[]{"action","command","cwd","id","offset","limit","timeoutMillis","waitForCompletion",
-                        "runId","session","tty","input","closeStdin","stdoutCursor","stderrCursor","stdoutOffset","stderrOffset",
-                        "maxBytes","waitMillis","processTimeoutMillis","actionId","argv"},new String[]{"action"});
-        JsonObject props=schema.getAsJsonObject("properties");
-        props.getAsJsonObject("waitForCompletion").addProperty("type","boolean");
-        props.getAsJsonObject("waitForCompletion").addProperty("description","显式前台 one-shot；默认 false，不自动重试/重启");
-        for(String b:new String[]{"session","tty","closeStdin"})props.getAsJsonObject(b).addProperty("type","boolean");
-        for(String n:new String[]{"stdoutCursor","stderrCursor","stdoutOffset","stderrOffset","maxBytes","waitMillis","processTimeoutMillis"})
-            props.getAsJsonObject(n).addProperty("type","integer");
-        JsonObject argvProp=props.getAsJsonObject("argv");argvProp.addProperty("type","array");
-        JsonObject item=new JsonObject();item.addProperty("type","string");argvProp.add("items",item);
+        // schema 保持 2.4.32 基线原样（R2SchemaSlimmingTest 的 87 工具预算零增量）；
+        // 新会话动作与参数经字符串 action 与代码层严格标量校验传入，详见 P1-A 实施记录。
+        JsonObject schema=SchemaGenerator.objectSchema("进程管理；id 为返回的 jobId；wait 的 timeoutMillis 默认30000，最大86400000",
+                new String[]{"action","command","cwd","id","offset","limit","timeoutMillis","waitForCompletion"},new String[]{"action"});
+        schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("type","boolean");
+        schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("description","显式前台 one-shot；默认 false，不自动重试/重启");
         return schema;
     }
     @Override public boolean isHighRisk(JsonObject args){
@@ -196,8 +190,8 @@ public final class ProcessTool implements Tool {
             return sessions.start(args, runtimeJobs(), taskId, revision, attempt, liveLegacyCount(), MAX_LIVE_PROCESSES);
         if("session_read".equals(action)||"session_output".equals(action)) {
             Long oc=optCursor(args,"stdoutCursor","stdoutOffset"), ec=optCursor(args,"stderrCursor","stderrOffset");
-            long wait=longValue(args,"waitMillis",0L);
-            int maxB=integer(args,"maxBytes",60_000);
+            long wait=longValue(args,"waitMillis",longValue(args,"timeoutMillis",0L));
+            int maxB=integer(args,"maxBytes",integer(args,"limit",60_000));
             try {
                 JsonObject r=sessions.read(sessionKey(args),oc,ec,maxB,Math.max(0L,Math.min(wait,600_000L)),runtimeJobs());
                 return r.get("ok").getAsBoolean()?ToolResult.success(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
