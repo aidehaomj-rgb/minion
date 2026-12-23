@@ -129,25 +129,34 @@ public final class BrowserCursorBridge {
     private final BooleanSupplier switchSupplier;
     private final Runnable autoShowAction;
     private final Supplier<ViewportMapping> mappingSupplier;
+    private static final class QueuedEvent {
+        final long gen;
+        final BrowserAgentActionEvent event;
+        QueuedEvent(long gen, BrowserAgentActionEvent event) { this.gen = gen; this.event = event; }
+    }
+
     private final Consumer<Runnable> poster;
-    private final BrowserAgentActionListenerImpl listener = new BrowserAgentActionListenerImpl();
     private final BrowserAgentActionFilter epochFilter = new BrowserAgentActionFilter();
     private final Object queueLock = new Object();
-    private final ArrayDeque<BrowserAgentActionEvent> pending = new ArrayDeque<BrowserAgentActionEvent>();
+    private final ArrayDeque<QueuedEvent> pending = new ArrayDeque<QueuedEvent>();
     private final ScheduledExecutorService binder;
 
     private volatile boolean closed;
+    private volatile long queueGeneration;
     private volatile BrowserSession lastResolvedSession;
     private volatile boolean lastResolvedSwitch;
     private boolean resolvedOnce;
 
     private boolean drainScheduled;          // queueLock
+    private long applyFailureCount;          // queueLock，被隔离跳过的坏事件计数
     private BrowserAgentActionHub.Subscription subscription; // poster（FX）线程
     private BrowserSession attachedSession;                  // poster（FX）线程
     private boolean switchStateKnown, lastSwitchOn;          // poster（FX）线程
     private ViewportMapping lastMapping;                     // poster（FX）线程
     private boolean autoShown;                               // poster（FX）线程
     private int autoShowCount;                               // poster（FX）线程，诊断 / 测试用
+    private boolean hasLastCss;                              // poster（FX）线程：最近一个已知画面位置，供无坐标状态文字保留指针
+    private double lastCssX, lastCssY;                       // poster（FX）线程
 
     public BrowserCursorBridge(AgentCursorOverlay overlay,
                                Supplier<BrowserSession> sessionSupplier,
@@ -221,8 +230,10 @@ public final class BrowserCursorBridge {
         if (closed) return;
         if (!on) {
             closeSubscription();
+            invalidateQueue();
             attachedSession = null;
             epochFilter.reset();
+            hasLastCss = false;
             if (!switchStateKnown || lastSwitchOn) {
                 sink.setEnabled(false);
                 sink.setVisible(false);
@@ -236,23 +247,37 @@ public final class BrowserCursorBridge {
             sink.setEnabled(true);
             sink.setVisible(true);
             epochFilter.reset();
+            hasLastCss = false;
             lastSwitchOn = true;
             switchStateKnown = true;
         }
         if (session != attachedSession) {
             closeSubscription();
+            invalidateQueue();
             attachedSession = session;
             epochFilter.reset();
+            hasLastCss = false;
             autoShown = false;
             lastMapping = null;
             sink.clearAndStop();
             if (session != null) {
                 BrowserAgentActionHub hub = session.agentActions();
-                if (hub != null && hub.isEnabled()) subscription = hub.subscribe(listener);
+                if (hub != null && hub.isEnabled()) subscription = hub.subscribe(new BrowserAgentActionListenerImpl(queueGeneration));
             }
         } else if (session != null && subscription == null) {
             BrowserAgentActionHub hub = session.agentActions();
-            if (hub != null && hub.isEnabled()) subscription = hub.subscribe(listener);
+            if (hub != null && hub.isEnabled()) {
+                final long gen = invalidateQueue();
+                subscription = hub.subscribe(new BrowserAgentActionListenerImpl(gen));
+            }
+        }
+    }
+
+    private long invalidateQueue() {
+        synchronized (queueLock) {
+            queueGeneration++;
+            pending.clear();
+            return queueGeneration;
         }
     }
 
@@ -268,25 +293,36 @@ public final class BrowserCursorBridge {
         catch (RuntimeException broken) { return false; }
     }
 
-    /** hub 回调线程入口：只入队 + 单次调度，不碰会话同步方法、不调 overlay。 */
+    /** 每次订阅单独创建并捕获当次订阅的队列代次 gen：换订阅后旧回调迟到的事件带旧 gen，一律丢弃。 */
     private final class BrowserAgentActionListenerImpl implements com.minion.core.tools.browser.cursor.BrowserAgentActionListener {
-        @Override public void onAgentAction(BrowserAgentActionEvent event) { enqueue(event); }
+        private final long gen;
+        BrowserAgentActionListenerImpl(long gen) { this.gen = gen; }
+        @Override public void onAgentAction(BrowserAgentActionEvent event) { enqueue(gen, event); }
     }
 
     public void enqueue(BrowserAgentActionEvent event) {
+        enqueue(queueGeneration, event);
+    }
+
+    void enqueue(long gen, BrowserAgentActionEvent event) {
         if (event == null || closed) return;
         boolean schedule = false;
         synchronized (queueLock) {
-            if (closed) return;
+            if (closed || gen != queueGeneration) return;   // 旧订阅回调迟到：直接不入队
             if (pending.size() >= MAX_PENDING) {
-                BrowserAgentActionEvent victim = null;
-                for (BrowserAgentActionEvent candidate : pending) {
-                    if (!candidate.critical) { victim = candidate; break; }
+                QueuedEvent victim = null;
+                for (QueuedEvent candidate : pending) {
+                    if (!candidate.event.critical) { victim = candidate; break; }
+                }
+                if (victim == null) {
+                    for (QueuedEvent candidate : pending) {
+                        if (!BrowserAgentActionEvent.CLEAR.equals(candidate.event.kind)) { victim = candidate; break; }
+                    }
                 }
                 if (victim != null) pending.remove(victim);
-                else pending.pollFirst();
+                else if (!BrowserAgentActionEvent.CLEAR.equals(event.kind)) return;   // 全是 CLEAR 时绝不挤掉清屏
             }
-            pending.addLast(event);
+            pending.addLast(new QueuedEvent(gen, event));
             if (!drainScheduled) { drainScheduled = true; schedule = true; }
         }
         if (schedule) {
@@ -298,23 +334,44 @@ public final class BrowserCursorBridge {
         }
     }
 
-    /** poster（FX）线程：严格 FIFO 排空；CLEAR 与动作事件同队列保序。 */
+    /** poster（FX）线程：严格 FIFO 排空；单条坏事件隔离跳过，绝不因异常把调度位卡死在 true。 */
     private void drainOnFx() {
+        boolean finishedCleanly = false;
         try {
             while (!closed) {
-                BrowserAgentActionEvent event;
+                QueuedEvent item;
                 synchronized (queueLock) {
-                    event = pending.pollFirst();
-                    if (event == null) {
+                    item = pending.pollFirst();
+                    if (item == null) {
                         drainScheduled = false;
-                        return;
+                        finishedCleanly = true;
+                        break;
                     }
                 }
-                applyOne(event);
+                if (item.gen != queueGeneration) continue;   // 出队应用前再核一次订阅代次，旧代次项直接跳过
+                try {
+                    applyOne(item.event);
+                } catch (RuntimeException applyFailed) {
+                    synchronized (queueLock) { applyFailureCount++; }
+                    System.err.println("可视化事件应用失败已跳过 seq=" + item.event.seq + ": " + applyFailed.getMessage());
+                }
             }
+        } catch (RuntimeException drainFailure) {
+            System.err.println("可视化事件排空异常：" + drainFailure.getMessage());
         } finally {
+            Runnable repost = null;
             synchronized (queueLock) {
-                if (closed || pending.isEmpty()) drainScheduled = false;
+                if (closed || pending.isEmpty()) {
+                    drainScheduled = false;
+                } else if (!finishedCleanly || !drainScheduled) {
+                    // 异常退出后队列仍有未处理项：补投一次 drain（poster 在锁外调用，同步 poster 也不会重入死锁）
+                    drainScheduled = true;
+                    repost = new Runnable() { @Override public void run() { drainOnFx(); } };
+                }
+            }
+            if (repost != null) {
+                try { poster.accept(repost); }
+                catch (RuntimeException postFailed) { synchronized (queueLock) { drainScheduled = false; } }
             }
         }
     }
@@ -329,12 +386,16 @@ public final class BrowserCursorBridge {
         if (BrowserAgentActionEvent.CLEAR.equals(e.kind)) {
             epochFilter.reset();
             epochFilter.accept(e);
+            hasLastCss = false;
             sink.clearAndStop();
             return;
         }
         boolean newer = epochFilter.isNewerEpoch(e);
         if (!epochFilter.accept(e)) return;   // 清屏 / 换代次之后迟到的旧代次事件，在应用这一刻丢弃
-        if (newer) sink.clearAndStop();        // 新代次先清旧画面并解绑视觉层 epoch，再绑定新 epoch
+        if (newer) {
+            hasLastCss = false;
+            sink.clearAndStop();        // 新代次先清旧画面并解绑视觉层 epoch，再绑定新 epoch
+        }
 
         if (!autoShown) {
             autoShown = true;
@@ -361,6 +422,9 @@ public final class BrowserCursorBridge {
             case BrowserAgentActionEvent.STATUS:
                 if (BrowserAgentActionEvent.PHASE_DONE.equals(e.phase)) {
                     sink.release(e.sessionEpoch, e.seq, e.verified, e.failed, e.statusText);
+                } else if (!e.hasPosition && hasLastCss) {
+                    // 无坐标中间状态（如 typing）：只更新状态胶囊并保持指针停在最近已知位置，不隐藏指针
+                    sink.aim(e.sessionEpoch, e.seq, lastCssX, lastCssY, true, e.phase, e.label);
                 } else {
                     sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, e.hasPosition, e.phase, e.label);
                 }
@@ -370,6 +434,11 @@ public final class BrowserCursorBridge {
                 break;
             default:
                 break;
+        }
+        if (e.hasPosition) {
+            hasLastCss = true;
+            lastCssX = e.cssX;
+            lastCssY = e.cssY;
         }
     }
 
@@ -420,10 +489,17 @@ public final class BrowserCursorBridge {
 
     public int autoShowCount() { return autoShowCount; }
 
+    public long applyFailureCount() { synchronized (queueLock) { return applyFailureCount; } }
+
+    long queueGenerationForTest() { return queueGeneration; }
+
+    int pendingCount() { synchronized (queueLock) { return pending.size(); } }
+
     /** 关闭面板时调用：注销订阅、停 binder、清队列并清视觉层。 */
     public void close() {
         synchronized (queueLock) {
             closed = true;
+            queueGeneration++;
             pending.clear();
             drainScheduled = false;
         }

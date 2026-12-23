@@ -92,7 +92,7 @@ public class BrowserCursorBridgeTest {
                 BrowserAgentActionEvent.PHASE_DONE, label, false, false, label, 0);
     }
 
-    private static BrowserCursorBridge bridge(ModelSink sink, ManualPoster poster, Supplier<BrowserSession> sessions,
+    private static BrowserCursorBridge bridge(BrowserCursorBridge.Sink sink, ManualPoster poster, Supplier<BrowserSession> sessions,
                                                AtomicBoolean switchOn, Runnable autoShow) {
         return new BrowserCursorBridge(sink, sessions, switchOn::get, autoShow,
                 () -> new BrowserCursorBridge.ViewportMapping(10, 20, 400, 300, 800, 600), poster, false);
@@ -430,14 +430,171 @@ public class BrowserCursorBridgeTest {
             assertFalse("BrowserDockPane 不得出现 " + token, paneSrc.contains(token));
             assertFalse("WorkspaceDock 不得出现 " + token, dockSrc.contains(token));
         }
-        assertTrue("复用现有手动切到「浏览器」页签的内部方法", dockSrc.contains("browser.setAutoShowBrowserAction(this::showBrowser);")
-                && dockSrc.contains("browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);"));
+        assertTrue("自动显示走 manual=false 不触发 browserShownManually，手动入口走 manual=true", dockSrc.contains("browser.setAutoShowBrowserAction(() -> showBrowser(false));")
+                && dockSrc.contains("void showBrowser(){showBrowser(true);}")
+                && dockSrc.contains("if(manual)browser.browserShownManually();")
+                && dockSrc.contains("browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);")
+                && dockSrc.contains("runtime.setOpenBrowser(this::showBrowser);"));
         assertTrue("overlay 通过子节点列表 add 顺序置顶", paneSrc.contains("stage.getChildren().add(agentCursor.view());"));
         assertTrue("复用现有接管按钮，不另加按钮", !paneSrc.contains("new Button(\"人工接管\")")
                 && paneSrc.contains("cursorBridge.requestTakeoverAsync(\"用户点击人工接管\")"));
         assertTrue("会话获取只走 existingSession 非懒加载", paneSrc.contains("m.existingSession()")
                 && bridgeSrc.contains("BrowserAgentActionHub.requestTakeover(session, cleanLabel)"));
         assertTrue("不依赖可能被覆盖的旧开关名", paneSrc.contains("m.config().agentCursorEnabled"));
+    }
+
+    @Test public void p2_2BadEventBetweenNormalEventsIsSkippedAndQueueNeverStalls() {
+        final AgentCursorMotionModel model = new AgentCursorMotionModel();
+        final ModelSink baseSink = new ModelSink(model);
+        ManualPoster poster = new ManualPoster();
+        // Sink 装饰器：特定坐标 (666,...) 的 aim 抛 RuntimeException，模拟绘制 / 参数异常
+        BrowserCursorBridge.Sink throwingSink = new BrowserCursorBridge.Sink() {
+            @Override public void setEnabled(boolean enabled) { baseSink.setEnabled(enabled); }
+            @Override public void setVisible(boolean visible) { baseSink.setVisible(visible); }
+            @Override public void setViewportMapping(double offsetX, double offsetY, double viewWidth, double viewHeight, double cssWidth, double cssHeight) {
+                baseSink.setViewportMapping(offsetX, offsetY, viewWidth, viewHeight, cssWidth, cssHeight);
+            }
+            @Override public void aim(long sessionEpoch, long seq, double cssX, double cssY, boolean hasPosition, String phase, String label) {
+                if (Double.compare(cssX, 666.0) == 0) throw new RuntimeException("注入的绘制异常");
+                baseSink.aim(sessionEpoch, seq, cssX, cssY, hasPosition, phase, label);
+            }
+            @Override public void press(long sessionEpoch, long actionSeq, double cssX, double cssY) { baseSink.press(sessionEpoch, actionSeq, cssX, cssY); }
+            @Override public void release(long sessionEpoch, long actionSeq, boolean verified, boolean failed, String statusText) { baseSink.release(sessionEpoch, actionSeq, verified, failed, statusText); }
+            @Override public void scrollHint(long sessionEpoch, double cssX, double cssY, int deltaY) { baseSink.scrollHint(sessionEpoch, cssX, cssY, deltaY); }
+            @Override public void clearAndStop() { baseSink.clearAndStop(); }
+        };
+        AtomicBoolean throwMapping = new AtomicBoolean(false);
+        BrowserCursorBridge b = new BrowserCursorBridge(throwingSink, () -> null, () -> true, null,
+                () -> {
+                    if (throwMapping.getAndSet(false)) throw new RuntimeException("注入的映射异常");
+                    return new BrowserCursorBridge.ViewportMapping(0, 0, 800, 600, 800, 600);
+                }, poster, false);
+
+        // 坏事件插在两条正常事件之间（同时掺杂 mappingSupplier 抛异常的一条）
+        b.enqueue(aim(70, 1, 1, 10, 10));
+        b.enqueue(aim(70, 2, 1, 666, 20));       // sink.aim 抛异常
+        b.enqueue(aim(70, 3, 1, 30, 30));
+        throwMapping.set(true);
+        b.enqueue(aim(70, 4, 1, 40, 40));        // syncMappingNow / mappingSupplier 抛异常
+        b.enqueue(aim(70, 5, 1, 50, 50));        // 坏事件之后的正常事件仍被应用
+        poster.runAll();
+
+        assertEquals("两条坏事件被隔离跳过计数", 2, b.applyFailureCount());
+        assertEquals("坏事件后面的正常事件仍被应用绘制", 50.0, model.getTargetCssX(), 0.001);
+
+        // 之后再入队新事件也能正常排空（drainScheduled 没有卡成 true 无人 drain）
+        int failureBefore = (int) b.applyFailureCount();
+        b.enqueue(aim(70, 6, 2, 77, 88));
+        b.enqueue(aim(70, 7, 2, 666, 99));       // 再来一条坏的也不影响后续
+        b.enqueue(aim(70, 8, 2, 123, 234));
+        poster.runAll();
+        assertEquals(failureBefore + 1, b.applyFailureCount());
+        assertEquals(123.0, model.getTargetCssX(), 0.001);
+        assertEquals(234.0, model.getTargetCssY(), 0.001);
+        b.close();
+    }
+
+    @Test public void p2_3SessionSwitchDropsQueuedAndLateOldSubscriptionEventsAndAllowsLowerEpochOfNewSession() {
+        final java.util.concurrent.atomic.AtomicReference<BrowserSession> current =
+                new java.util.concurrent.atomic.AtomicReference<BrowserSession>();
+        BrowserSession sessionA = bareSession();
+        BrowserSession sessionB = bareSession();
+        current.set(sessionA);
+        AgentCursorMotionModel model = new AgentCursorMotionModel();
+        ManualPoster poster = new ManualPoster();
+        BrowserCursorBridge b = new BrowserCursorBridge(new ModelSink(model), current::get, () -> true, null,
+                () -> new BrowserCursorBridge.ViewportMapping(0, 0, 800, 600, 800, 600), poster, false);
+
+        b.refreshNow();
+        poster.runAll();
+        long genA = b.queueGenerationForTest();
+
+        // 订阅 A 已入队若干高 epoch=500 事件，但尚未在 FX drain（poster 里还挂着 drainOnFx）
+        b.enqueue(genA, aim(500, 1, 1, 901, 901));
+        b.enqueue(genA, event(500, 2, 1, BrowserAgentActionEvent.PRESS, 901, 901, BrowserAgentActionEvent.PLAN_POINT, "clicking", "点击", false, false, "", 0));
+        assertEquals(2, b.pendingCount());
+
+        // 在 FX 上执行切会话（applyRefresh 清 pending、增 gen、reset epochFilter，订阅新会话 B）
+        current.set(sessionB);
+        b.refreshNow();
+        long genB = b.queueGenerationForTest();
+        assertTrue("订阅代次已递增", genB != genA);
+        assertEquals("切会话时已入队未 drain 的旧事件被清掉", 0, b.pendingCount());
+
+        // 旧订阅 A 的回调在切会话「之后」才迟到投递：gen 是旧的，必须被丢弃、不能污染 maxEpoch
+        b.enqueue(genA, aim(500, 3, 1, 999, 999));
+        b.enqueue(genA, statusDone(500, 4, 1, true, false, "旧会话迟到结果"));
+
+        // 新会话 B 的低 epoch=20 事件正常入队应用
+        b.enqueue(genB, aim(20, 1, 9, 44, 55));
+        b.enqueue(genB, event(20, 2, 9, BrowserAgentActionEvent.PRESS, 44, 55, BrowserAgentActionEvent.PLAN_POINT, "clicking", "点击", false, false, "", 0));
+        b.enqueue(genB, statusDone(20, 3, 9, true, false, "B 成功"));
+        poster.runAll();
+
+        assertTrue("新会话低 epoch 正常绑定绘制", model.isEpochBound());
+        assertEquals("epoch 过滤基线是新会话的 20 而不是旧会话的 500", 20, model.getSessionEpoch());
+        assertEquals("画的是 B 的位置，不是 A 的旧位置", 44.0, model.getTargetCssX(), 0.001);
+        assertEquals(55.0, model.getTargetCssY(), 0.001);
+        assertEquals(AgentCursorMotionModel.Accent.GREEN, model.getAccent());
+        int pressRings = 0, successRings = 0;
+        for (AgentCursorMotionModel.Ring r : model.getRings()) {
+            if (r.getKind() == AgentCursorMotionModel.RingKind.PRESS) pressRings++;
+            if (r.getKind() == AgentCursorMotionModel.RingKind.SUCCESS) successRings++;
+        }
+        assertEquals("只有 B 的一次按下波纹（A 的按下圈没画出来）", 1, pressRings);
+        assertEquals("只有 B 的一个绿圈", 1, successRings);
+
+        // B 运行中再收到旧 gen 迟到事件，画面仍不被污染
+        b.enqueue(genA, aim(500, 10, 2, 777, 777));
+        poster.runAll();
+        assertEquals(20, model.getSessionEpoch());
+        assertEquals(44.0, model.getTargetCssX(), 0.001);
+
+        // 关闭后再入队也不接受
+        b.close();
+        poster.runAll();
+        assertFalse(model.isEnabled());
+        assertFalse(model.isEpochBound());
+        b.enqueue(b.queueGenerationForTest(), aim(20, 99, 3, 11, 11));
+        poster.runAll();
+        assertFalse(model.isEpochBound());
+        assertEquals(0.0, model.getTargetCssX(), 0.001);
+    }
+
+    @Test public void queueFullEvictionNeverDropsClearAndTypingStatusKeepsPointerVisible() {
+        AgentCursorMotionModel model = new AgentCursorMotionModel();
+        final ModelSink base = new ModelSink(model);
+        final AtomicInteger clearCalls = new AtomicInteger();
+        BrowserCursorBridge.Sink counting = new BrowserCursorBridge.Sink() {
+            @Override public void setEnabled(boolean enabled) { base.setEnabled(enabled); }
+            @Override public void setVisible(boolean visible) { base.setVisible(visible); }
+            @Override public void setViewportMapping(double offsetX, double offsetY, double viewWidth, double viewHeight, double cssWidth, double cssHeight) { base.setViewportMapping(offsetX, offsetY, viewWidth, viewHeight, cssWidth, cssHeight); }
+            @Override public void aim(long sessionEpoch, long seq, double cssX, double cssY, boolean hasPosition, String phase, String label) { base.aim(sessionEpoch, seq, cssX, cssY, hasPosition, phase, label); }
+            @Override public void press(long sessionEpoch, long actionSeq, double cssX, double cssY) { base.press(sessionEpoch, actionSeq, cssX, cssY); }
+            @Override public void release(long sessionEpoch, long actionSeq, boolean verified, boolean failed, String statusText) { base.release(sessionEpoch, actionSeq, verified, failed, statusText); }
+            @Override public void scrollHint(long sessionEpoch, double cssX, double cssY, int deltaY) { base.scrollHint(sessionEpoch, cssX, cssY, deltaY); }
+            @Override public void clearAndStop() { clearCalls.incrementAndGet(); base.clearAndStop(); }
+        };
+        ManualPoster poster = new ManualPoster();
+        BrowserCursorBridge b = bridge(counting, poster, () -> null, new AtomicBoolean(true), null);
+
+        b.enqueue(clear(950, 1, "清屏在队首"));
+        for (int i = 0; i < 600; i++) {
+            b.enqueue(event(900, i + 2, 1, BrowserAgentActionEvent.PRESS, 10, 10, BrowserAgentActionEvent.PLAN_POINT, "clicking", "点击", false, false, "", 0));
+        }
+        poster.runAll();
+        assertEquals("CLEAR 自身只执行一次 clearAndStop（无后续 PRESS 触发 newer 清屏）", 1, clearCalls.get());
+        assertFalse("队首 CLEAR 没被挤掉：其后的旧 epoch=900 PRESS 全部被判迟到丢弃，画面保持清空未绑定", model.isEpochBound());
+
+        // typing 等非 done 无坐标 STATUS 不再把已经显示的指针本体隐藏
+        b.enqueue(aim(960, 600, 5, 150, 160));
+        poster.runAll();
+        assertTrue(model.isCursorVisible());
+        b.enqueue(event(960, 601, 5, BrowserAgentActionEvent.STATUS, 0, 0, BrowserAgentActionEvent.NONE, "typing", "输入", false, false, "", 0));
+        poster.runAll();
+        assertTrue("typing 状态提示后指针仍显示", model.isCursorVisible());
+        assertEquals("输入", model.getDisplayLabel());
+        b.close();
     }
 
     private static String read(String path) throws Exception {
