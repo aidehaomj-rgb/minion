@@ -141,6 +141,60 @@ public class ChildNoticeModeABTest {
         return m;
     }
 
+    @Test public void toolExecutorDrainHonorsImmediateOnePerBatchAndDefaultBatchOfFive() throws Exception {
+        Path rootImm = tmp.newFolder("drain-imm").toPath();
+        Config cfgImm = Config.load(rootImm.resolve("cfg"));
+        cfgImm.set("agent.childNotice.mode", "immediate");
+        assertDrainCounts(rootImm, cfgImm, 5, 1);
+
+        Path rootBatch = tmp.newFolder("drain-batch").toPath();
+        Config cfgBatch = Config.load(rootBatch.resolve("cfg"));
+        assertEquals("batch_boundary", cfgBatch.agentChildNoticeMode());
+        assertDrainCounts(rootBatch, cfgBatch, 1, 1);
+    }
+
+    private void assertDrainCounts(Path root, Config cfg, int expectedDrainsToFinish, int firstBatchMessages) throws Exception {
+        com.minion.core.tools.confirm.ConfirmGate gate = new com.minion.core.tools.confirm.ConfirmGate(cfg,
+                new com.minion.core.tools.confirm.FakeConfirmUi(com.minion.core.tools.confirm.ConfirmUi.Decision.APPROVE));
+        AgentLoop loop = new AgentLoop(new com.minion.core.llm.FakeLlmClient(), new com.minion.core.tools.ToolRegistry(),
+                new SystemPromptBuilder(root.resolve("p.md").toString()), gate, new AgentUi() { }, null,
+                new com.minion.core.tools.Workspace(root.toString()), Session.create(root.toString(), "test-model"));
+        try {
+            loop.session.taskState.begin("P1C 通知排空测试目标", false);
+            String taskId = loop.session.taskState.id;
+            long rev = loop.session.taskState.revision();
+            for (int i = 0; i < 5; i++) {
+                assertNotNull(loop.childNotifications.publish(taskId, rev, "exec-" + i, "child-" + i, "completed",
+                        "通知正文-" + i, null, taskId, rev));
+            }
+            loop.drainControlNotices();
+            int afterFirst = countNoticeMessages(loop.session.messages);
+            assertEquals("首次排空产生的通知控制消息数", firstBatchMessages, afterFirst);
+            int totalDrains = 1;
+            while (loop.childNotifications.pending(taskId, rev).size() > 0 && totalDrains < 10) {
+                loop.drainControlNotices();
+                totalDrains++;
+            }
+            assertEquals(expectedDrainsToFinish, totalDrains);
+            assertEquals(0, loop.childNotifications.pending(taskId, rev).size());
+            assertEquals("immediate 5 条各成 1 条消息，batch_boundary 5 条合成 1 条消息",
+                    cfg.agentChildNoticeMode().equals("immediate") ? 5 : 1, countNoticeMessages(loop.session.messages));
+            assertEquals(5, loop.childNotifications.count(ParentNotificationStore.PROMOTED));
+            // 重复排空 0 新消息
+            int before = countNoticeMessages(loop.session.messages);
+            loop.drainControlNotices();
+            assertEquals(before, countNoticeMessages(loop.session.messages));
+        } finally {
+            loop.shutdown();
+        }
+    }
+
+    private static int countNoticeMessages(List<Message> messages) {
+        int n = 0;
+        for (Message m : messages) if (m.noticeIds != null) n++;
+        return n;
+    }
+
     private boolean deliver(ParentNotificationStore store, List<ParentNotificationStore.Notice> batch,
                             String taskId, long revision, List<Message> conversation,
                             List<String> deliveredChildOrder) throws Exception {
