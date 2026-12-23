@@ -37,7 +37,8 @@ public final class UiStyle {
 
     private static String systemProperty() {
         try {
-            return System.getProperty(PROPERTY);
+            String value = System.getProperty(PROPERTY);
+            return value == null || value.trim().isEmpty() ? null : value;
         } catch (RuntimeException e) {
             return null;
         }

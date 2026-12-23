@@ -56,6 +56,7 @@ public class FlowBeamBorder extends StackPane {
     private volatile boolean beamAllowed = true;
     private volatile boolean rotating;
     private boolean disposed;
+    private boolean idleBorderVisible = true;
     private double periodSeconds = DEFAULT_PERIOD_SECONDS;
     private long startDelayMs = DEFAULT_START_DELAY_MS;
     private double arcRadius = DEFAULT_ARC_RADIUS;
@@ -186,6 +187,16 @@ public class FlowBeamBorder extends StackPane {
         });
     }
 
+    /** 包装已有边框的输入舱时可关闭 IDLE 静态描边，避免与原输入框边框叠成双线；非 IDLE 状态边线照常显示。 */
+    public void setIdleBorderVisible(boolean visible) {
+        runOnFx(new Runnable() {
+            @Override public void run() {
+                idleBorderVisible = visible;
+                if (!disposed) applyStaticAppearance();
+            }
+        });
+    }
+
     public boolean isBeamAllowed() { return beamAllowed; }
 
     public boolean isAnimating() {
@@ -263,6 +274,7 @@ public class FlowBeamBorder extends StackPane {
 
     private void applyState() {
         if (disposed) return;
+        borderRect.setVisible(true);
         boolean reduced = Motion.reduced();
         switch (state) {
             case IDLE:
@@ -331,6 +343,7 @@ public class FlowBeamBorder extends StackPane {
         beamLayer.setVisible(false);
         beamLayer.setOpacity(1.0);
         borderRect.setOpacity(1.0);
+        borderRect.setVisible(state != BeamState.IDLE || idleBorderVisible);
         switch (state) {
             case THINKING:
                 borderRect.setStroke(beamAllowed ? THINKING_STATIC_BORDER : Color.web("#5F789E"));

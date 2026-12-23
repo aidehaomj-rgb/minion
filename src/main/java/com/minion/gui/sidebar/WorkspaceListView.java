@@ -33,6 +33,7 @@ public class WorkspaceListView extends ListView<String> {
     public WorkspaceListView(SessionManager manager) {
         this.manager = manager;
         this.workspaces = manager.workspaces();
+        getStyleClass().add("workspace-list-view");
         setCellFactory(v -> new WsCell());
         setOnMouseClicked(e -> {
             // 悬停按钮（⚙/✕）的点击会冒泡到此 handler：跳过切换，避免误清空聊天区（按钮事件已由按钮自身处理）
@@ -73,12 +74,18 @@ public class WorkspaceListView extends ListView<String> {
             nameLabel.getStyleClass().add("cell-text");
             nameLabel.setTextOverrun(OverrunStyle.ELLIPSIS);
             nameLabel.setMinWidth(0); // 允许收缩至省略号：长名称不再撑出横向滚动条（悬停 ⚙/✕ 按钮不被挤出）
-            // 当前工作空间：名称右侧主色圆点（SVG，替代原 "  ●" 文本）
+            // 当前工作空间：classic 名称右侧主色圆点；modern 中性描边「当前」小标签
             boolean current = name.equals(workspaces.currentName());
             if (current) {
-                SVGPath dot = IconFactory.dot();
-                IconFactory.size(dot, 8);
-                nameLabel.setGraphic(dot);
+                if (com.minion.gui.theme.UiStyle.isModern()) {
+                    Label tag = IconFactory.createCurrentTag();
+                    tag.setTooltip(new Tooltip("当前工作空间"));
+                    nameLabel.setGraphic(tag);
+                } else {
+                    SVGPath dot = IconFactory.dot();
+                    IconFactory.size(dot, 8);
+                    nameLabel.setGraphic(dot);
+                }
             }
             nameLabel.setContentDisplay(javafx.scene.control.ContentDisplay.RIGHT);
             nameLabel.setGraphicTextGap(4);

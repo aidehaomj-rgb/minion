@@ -646,8 +646,7 @@
     -fx-text-fill: -wb-ink;
 }
 
-.minion-workbench.ui-modern .v2-capsule,
-.minion-workbench.ui-modern .v2-task-capsule {
+.minion-workbench.ui-modern .v2-capsule {
     -fx-min-height: 24px;
     -fx-pref-height: 24px;
     -fx-background-color: -wb-surface;
@@ -659,18 +658,65 @@
     -fx-spacing: 4px;
     -fx-effect: null;
 }
-.minion-workbench.ui-modern .v2-task-capsule .label {
-    -fx-font-size: 12px;
-    -fx-text-fill: -wb-secondary;
-    -fx-font-weight: normal;
-}
-.minion-workbench.ui-modern .v2-task-capsule.v2-capsule-expanded {
+.minion-workbench.ui-modern .v2-task-capsule {
     -fx-min-height: 32px;
     -fx-background-color: -wb-elevated;
-    -fx-border-color: -wb-accent;
-    -fx-background-radius: 12;
-    -fx-border-radius: 12;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 16;
+    -fx-border-radius: 16;
+    -fx-padding: 0;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-title {
+    -fx-font-size: 12px;
+    -fx-text-fill: -wb-ink;
+    -fx-font-weight: normal;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-progress-text,
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-time {
+    -fx-font-size: 12px;
+    -fx-text-fill: -wb-muted;
+    -fx-font-family: Consolas, "Courier New", Monospaced;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-chevron {
+    -fx-stroke: -wb-secondary;
+}
+.minion-workbench.ui-modern .v2-task-capsule .progress-bar > .track {
+    -fx-background-color: -wb-border-subtle;
+    -fx-background-radius: 3;
+}
+.minion-workbench.ui-modern .v2-task-capsule .progress-bar > .bar {
+    -fx-background-color: -wb-accent;
+    -fx-background-radius: 3;
+    -fx-padding: 2;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-detail-btn,
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-stop-btn {
+    -fx-min-height: 32px;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-border-width: 1;
     -fx-padding: 4px 12px 4px 12px;
+    -fx-font-size: 12px;
+    -fx-font-weight: normal;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-detail-btn {
+    -fx-background-color: -wb-surface;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: -wb-control-line;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-stop-btn {
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-danger;
+    -fx-border-color: -wb-danger-border;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-detail-btn:hover {
+    -fx-background-color: -wb-hover;
+}
+.minion-workbench.ui-modern .v2-task-capsule .v2-capsule-stop-btn:hover {
+    -fx-background-color: -wb-danger-bg;
 }
 
 /* ==================== 8. 弹窗（R16、内垫 20、底栏 52） ==================== */
@@ -847,4 +893,603 @@
     -fx-background-insets: 0;
     -fx-border-insets: 0;
     -fx-effect: null;
+}
+
+/* ==================== 11. Wave 2 整体现代科技风统一覆盖 ==================== */
+/* 统一顶栏：44px 高、内边距规整、底边 1px 弱分隔（压过 workbench.css 末段二次覆盖） */
+.minion-workbench.ui-modern .unified-topbar {
+    -fx-min-height: 44px;
+    -fx-pref-height: 44px;
+    -fx-max-height: 44px;
+    -fx-padding: 4px 12px 4px 12px;
+    -fx-alignment: center-left;
+    -fx-background-color: -wb-rail;
+    -fx-border-color: transparent transparent -wb-border-subtle transparent;
+    -fx-border-width: 0 0 1px 0;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .topbar .button {
+    -fx-min-height: 32px;
+    -fx-pref-height: 32px;
+    -fx-max-height: 32px;
+}
+.minion-workbench.ui-modern .topbar .window-action,
+.minion-workbench.ui-modern .topbar .topbar-icon-button {
+    -fx-min-width: 32px;
+    -fx-pref-width: 32px;
+    -fx-max-width: 32px;
+    -fx-padding: 6px 6px 6px 6px;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .topbar .window-action:hover,
+.minion-workbench.ui-modern .topbar .topbar-icon-button:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .topbar .window-action.btn-close:hover {
+    -fx-background-color: -wb-danger-bg;
+    -fx-border-color: -wb-danger;
+}
+.minion-workbench.ui-modern .topbar .btn-ghost {
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-secondary;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .topbar .btn-ghost:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .workspace-top-action {
+    -fx-min-height: 32px;
+    -fx-pref-height: 32px;
+    -fx-max-height: 32px;
+    -fx-padding: 4px 10px 4px 10px;
+    -fx-background-color: -wb-surface;
+    -fx-text-fill: -wb-secondary;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+}
+.minion-workbench.ui-modern .workspace-top-action:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+    -fx-border-color: -wb-border-subtle;
+}
+.minion-workbench.ui-modern .workspace-top-action.workspace-top-active {
+    -fx-background-color: -wb-select;
+    -fx-text-fill: -wb-accent;
+    -fx-border-color: -wb-accent;
+}
+.minion-workbench.ui-modern .palette-trigger {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-padding: 4px 10px 4px 10px;
+}
+
+/* 侧栏（项目树与旧列表）：统一行高、R8 选中块、内缩边距、图钉主题色、计数胶囊 */
+.minion-workbench.ui-modern .project-sidebar {
+    -fx-background-color: -wb-rail;
+    -fx-spacing: 6px;
+}
+.minion-workbench.ui-modern .project-sidebar .project-heading {
+    -fx-font-size: 13px;
+    -fx-font-weight: bold;
+    -fx-text-fill: -wb-secondary;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-nav {
+    -fx-min-height: 32px;
+    -fx-pref-height: 32px;
+    -fx-padding: 5px 10px 5px 10px;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-border-width: 1;
+    -fx-border-color: transparent;
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-nav:hover {
+    -fx-background-color: -wb-hover;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-primary {
+    -fx-background-color: -wb-accent;
+    -fx-text-fill: -wb-on-accent;
+    -fx-border-color: transparent;
+    -fx-font-weight: bold;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-primary:hover {
+    -fx-background-color: -wb-v2-brand-hover;
+    -fx-text-fill: -wb-on-accent;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-primary .sidebar-glyph {
+    -fx-fill: -wb-on-accent;
+}
+.minion-workbench.ui-modern .project-sidebar .list-view {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-insets: 0;
+    -fx-padding: 0;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .project-sidebar .list-view > .virtual-flow > .clip {
+    -fx-background-color: transparent;
+}
+.minion-workbench.ui-modern .project-sidebar .list-view .list-cell {
+    -fx-background-color: transparent;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-background-insets: 0 4px 0 4px;
+    -fx-padding: 5px 8px 5px 8px;
+    -fx-min-height: 34px;
+    -fx-border-color: transparent;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .project-sidebar .list-view .list-cell.project-row {
+    -fx-min-height: 36px;
+}
+.minion-workbench.ui-modern .project-sidebar .list-view .list-cell:hover {
+    -fx-background-color: -wb-hover;
+}
+.minion-workbench.ui-modern .project-sidebar .list-view .list-cell:selected {
+    -fx-background-color: -wb-select;
+}
+.minion-workbench.ui-modern .project-sidebar .list-view .list-cell:selected .sidebar-row-label,
+.minion-workbench.ui-modern .project-sidebar .list-view .list-cell:selected .cell-time {
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .project-sidebar .project-row .sidebar-row-label {
+    -fx-font-weight: bold;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .project-sidebar .conversation-row .sidebar-row-label {
+    -fx-font-size: 13px;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-chevron,
+.minion-workbench.ui-modern .project-sidebar .sidebar-folder {
+    -fx-fill: -wb-muted;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-chevron {
+    -fx-fill: -wb-secondary;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-pin-icon {
+    -fx-fill: -wb-warn;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-count {
+    -fx-font-size: 11px;
+    -fx-text-fill: -wb-muted;
+    -fx-background-color: -wb-badge-bg;
+    -fx-background-radius: 10;
+    -fx-padding: 1px 6px 1px 6px;
+}
+.minion-workbench.ui-modern .project-sidebar .cell-time {
+    -fx-font-size: 11px;
+    -fx-text-fill: -wb-muted;
+}
+.minion-workbench.ui-modern .project-sidebar .sidebar-glyph {
+    -fx-fill: -wb-secondary;
+}
+.minion-workbench.ui-modern .session-list-view,
+.minion-workbench.ui-modern .workspace-list-view {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-padding: 0;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .session-list-view .list-cell,
+.minion-workbench.ui-modern .workspace-list-view .list-cell {
+    -fx-min-height: 34px;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-background-insets: 0 4px 0 4px;
+    -fx-padding: 5px 8px 5px 8px;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+}
+.minion-workbench.ui-modern .session-list-view .list-cell:hover,
+.minion-workbench.ui-modern .workspace-list-view .list-cell:hover {
+    -fx-background-color: -wb-hover;
+}
+.minion-workbench.ui-modern .session-list-view .list-cell:selected,
+.minion-workbench.ui-modern .workspace-list-view .list-cell:selected {
+    -fx-background-color: -wb-select;
+}
+.minion-workbench.ui-modern .status-dot {
+    -fx-effect: null;
+}
+
+/* 会话页签栏：当前项 2px 品牌底线、关闭按钮独立悬停背景 */
+.minion-workbench.ui-modern .conversation-tabs .tab {
+    -fx-cursor: hand;
+}
+.minion-workbench.ui-modern .unified-topbar .conversation-tabs .tab {
+    -fx-min-width: 96px;
+    -fx-min-height: 32px;
+    -fx-pref-height: 32px;
+    -fx-max-height: 32px;
+    -fx-background-color: transparent;
+    -fx-background-radius: 8 8 0 0;
+    -fx-border-radius: 8 8 0 0;
+    -fx-border-color: transparent;
+    -fx-border-width: 0 0 2px 0;
+    -fx-padding: 5px 10px 5px 10px;
+}
+.minion-workbench.ui-modern .unified-topbar .conversation-tabs .tab:selected {
+    -fx-background-color: -wb-select;
+    -fx-border-color: transparent transparent -wb-accent transparent;
+    -fx-border-width: 0 0 2px 0;
+}
+.minion-workbench.ui-modern .tab-pane .tab-close-button {
+    -fx-background-color: transparent;
+    -fx-background-radius: 4;
+    -fx-border-radius: 4;
+    -fx-padding: 1px 2px 1px 2px;
+    -fx-min-width: 16px;
+    -fx-min-height: 16px;
+}
+.minion-workbench.ui-modern .tab-pane .tab-close-button:hover {
+    -fx-background-color: -wb-hover;
+}
+
+/* 对话流：消息卡/回复卡/过程卡 R12 弱线内垫 12；正文 14px；消息 TextArea 去外框但保留实底 */
+.minion-workbench.ui-modern .workbench-transcript,
+.minion-workbench.ui-modern .flow-transcript {
+    -fx-spacing: 10px;
+}
+.minion-workbench.ui-modern .log-body {
+    -fx-font-size: 14px;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .log-summary-text {
+    -fx-font-size: 13px;
+}
+.minion-workbench.ui-modern .msg-textarea {
+    -fx-min-height: 0px;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 0;
+    -fx-border-radius: 0;
+    -fx-padding: 0;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .msg-textarea .content {
+    -fx-background-color: -wb-canvas;
+    -fx-border-color: transparent;
+    -fx-background-insets: 0;
+}
+.minion-workbench.ui-modern .transcript-user {
+    -fx-background-color: -wb-elevated;
+    -fx-background-radius: 12;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 12;
+    -fx-border-width: 1;
+    -fx-padding: 10px 14px 10px 14px;
+}
+.minion-workbench.ui-modern .transcript-user .msg-textarea .content {
+    -fx-background-color: -wb-elevated;
+}
+.minion-workbench.ui-modern .transcript-reply {
+    -fx-background-color: -wb-surface;
+    -fx-background-radius: 12;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 12;
+    -fx-border-width: 1;
+    -fx-padding: 12px 14px 12px 14px;
+}
+.minion-workbench.ui-modern .transcript-reply .msg-textarea .content {
+    -fx-background-color: -wb-surface;
+}
+.minion-workbench.ui-modern .transcript-process-card {
+    -fx-background-color: -wb-collapsible-bg;
+    -fx-background-radius: 12;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 12;
+    -fx-border-width: 1;
+    -fx-padding: 10px 12px 10px 12px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .transcript-process-card:hover {
+    -fx-border-color: -wb-control-line;
+}
+.minion-workbench.ui-modern .transcript-process-card .msg-textarea .content {
+    -fx-background-color: -wb-collapsible-bg;
+}
+.minion-workbench.ui-modern .flow-user-body {
+    -fx-background-color: -wb-surface;
+    -fx-background-radius: 12;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 12;
+    -fx-border-width: 1;
+    -fx-padding: 10px 14px 10px 14px;
+}
+.minion-workbench.ui-modern .flow-user-body .msg-textarea .content {
+    -fx-background-color: -wb-surface;
+}
+.minion-workbench.ui-modern .flow-user-control .flow-user-body {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-padding: 0 2px 0 2px;
+}
+.minion-workbench.ui-modern .flow-user-control .flow-user-body .msg-textarea .content {
+    -fx-background-color: -wb-canvas;
+}
+.minion-workbench.ui-modern .flow-reply {
+    -fx-background-color: -wb-surface;
+    -fx-background-radius: 12;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 12;
+    -fx-border-width: 1;
+    -fx-padding: 12px 14px 12px 14px;
+}
+.minion-workbench.ui-modern .flow-reply .msg-textarea .content {
+    -fx-background-color: -wb-surface;
+}
+.minion-workbench.ui-modern .flow-reply-who {
+    -fx-text-fill: -wb-accent;
+    -fx-font-size: 13px;
+    -fx-font-weight: bold;
+}
+.minion-workbench.ui-modern .flow-reply-stats,
+.minion-workbench.ui-modern .flow-step-meta {
+    -fx-text-fill: -wb-muted;
+    -fx-font-size: 12px;
+}
+.minion-workbench.ui-modern .flow-step-name {
+    -fx-text-fill: -wb-ink;
+    -fx-font-size: 13px;
+}
+.minion-workbench.ui-modern .flow-system {
+    -fx-background-color: -wb-collapsible-bg;
+    -fx-background-radius: 8;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 8;
+    -fx-border-width: 1;
+    -fx-padding: 8px 12px 8px 12px;
+}
+.minion-workbench.ui-modern .flow-system .msg-textarea .content {
+    -fx-background-color: -wb-collapsible-bg;
+}
+.minion-workbench.ui-modern .flow-system-warning {
+    -fx-background-color: -wb-warn-bg;
+    -fx-border-color: -wb-warn-border;
+}
+.minion-workbench.ui-modern .flow-system-warning .msg-textarea .content {
+    -fx-background-color: -wb-warn-bg;
+}
+.minion-workbench.ui-modern .flow-system-error {
+    -fx-background-color: -wb-danger-bg;
+    -fx-border-color: -wb-danger-border;
+}
+.minion-workbench.ui-modern .flow-system-error .msg-textarea .content {
+    -fx-background-color: -wb-danger-bg;
+}
+.minion-workbench.ui-modern .flow-ask {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-v2-amber;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+}
+
+/* 代码块：R8、细边框、等宽字体链 */
+.minion-workbench.ui-modern .md-code-card {
+    -fx-background-color: -wb-code-bg;
+    -fx-border-color: -wb-code-border;
+    -fx-border-width: 1;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+}
+.minion-workbench.ui-modern .md-code-header {
+    -fx-background-color: -wb-code-header;
+    -fx-background-radius: 8 8 0 0;
+    -fx-padding: 6px 12px 6px 12px;
+}
+.minion-workbench.ui-modern .md-code-body {
+    -fx-font-family: Consolas, "Courier New", Monospaced, "Microsoft YaHei UI";
+    -fx-font-size: 13px;
+}
+.minion-workbench.ui-modern .md-code-copy {
+    -fx-min-height: 26px;
+    -fx-pref-height: 26px;
+    -fx-max-height: 26px;
+    -fx-padding: 2px 8px 2px 8px;
+    -fx-font-size: 12px;
+    -fx-background-radius: 6;
+    -fx-border-radius: 6;
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-text-fill: -wb-secondary;
+}
+.minion-workbench.ui-modern .md-code-copy:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+}
+
+/* 工具完成勾统一成功绿、失败叉统一危险红 */
+.minion-workbench.ui-modern .flow-step-ok .flow-step-icon,
+.minion-workbench.ui-modern .icon-check,
+.minion-workbench.ui-modern .log-tool .icon-check,
+.minion-workbench.ui-modern .log-tool .icon-success {
+    -fx-fill: -wb-mark-completed;
+}
+.minion-workbench.ui-modern .flow-step-failed .flow-step-icon,
+.minion-workbench.ui-modern .log-error .icon-error {
+    -fx-fill: -wb-danger;
+}
+
+/* 审批卡琥珀强调、提问卡品牌紫强调、按钮主次分明 */
+.minion-workbench.ui-modern .sheet-card {
+    -fx-background-color: -wb-elevated;
+    -fx-border-color: -wb-v2-amber;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 16px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .sheet-title {
+    -fx-text-fill: -wb-v2-amber;
+    -fx-font-weight: bold;
+    -fx-font-size: 15px;
+}
+.minion-workbench.ui-modern .sheet-message {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border-subtle;
+    -fx-text-fill: -wb-ink;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+}
+.minion-workbench.ui-modern .sheet-meta {
+    -fx-text-fill: -wb-muted;
+    -fx-font-size: 12px;
+}
+.minion-workbench.ui-modern .sheet-card .btn-ghost {
+    -fx-background-color: transparent;
+    -fx-text-fill: -wb-secondary;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+}
+.minion-workbench.ui-modern .sheet-card .btn-ghost:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .sheet-card .btn-approve {
+    -fx-background-color: -wb-accent;
+    -fx-text-fill: -wb-on-accent;
+    -fx-border-color: transparent;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-min-height: 32px;
+    -fx-padding: 5px 14px 5px 14px;
+    -fx-font-weight: bold;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .sheet-card .btn-approve:hover {
+    -fx-background-color: -wb-v2-brand-hover;
+    -fx-text-fill: -wb-on-accent;
+}
+.minion-workbench.ui-modern .ask-card {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-v2-purple;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 12px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .ask-question {
+    -fx-text-fill: -wb-ink;
+    -fx-font-weight: bold;
+}
+.minion-workbench.ui-modern .ask-hint,
+.minion-workbench.ui-modern .ask-note {
+    -fx-text-fill: -wb-muted;
+    -fx-font-size: 12px;
+}
+.minion-workbench.ui-modern .ask-chip {
+    -fx-min-height: 32px;
+    -fx-background-color: -wb-elevated;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-radius: 8;
+    -fx-background-radius: 8;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .ask-submit {
+    -fx-background-color: -wb-accent;
+    -fx-text-fill: -wb-on-accent;
+    -fx-border-color: transparent;
+}
+
+/* 右侧工作区六页与 TaskDashboard：页签、工具栏、卡片、状态胶囊 */
+.minion-workbench.ui-modern .runtime-workbench,
+.minion-workbench.ui-modern .dashboard-content,
+.minion-workbench.ui-modern .dashboard-page {
+    -fx-background-color: -wb-canvas;
+}
+.minion-workbench.ui-modern .dashboard-nav {
+    -fx-background-color: -wb-rail;
+    -fx-border-color: transparent transparent -wb-border-subtle transparent;
+}
+.minion-workbench.ui-modern .dashboard-nav-item {
+    -fx-min-height: 32px;
+    -fx-background-radius: 8;
+    -fx-border-radius: 8;
+    -fx-padding: 5px 12px 5px 12px;
+    -fx-text-fill: -wb-secondary;
+}
+.minion-workbench.ui-modern .dashboard-nav-item:hover {
+    -fx-background-color: -wb-hover;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .dashboard-nav-item:selected {
+    -fx-background-color: -wb-select;
+    -fx-text-fill: -wb-ink;
+}
+.minion-workbench.ui-modern .dashboard-metric {
+    -fx-background-color: -wb-surface;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 12px;
+    -fx-effect: null;
+}
+.minion-workbench.ui-modern .dashboard-metric-name {
+    -fx-text-fill: -wb-muted;
+    -fx-font-size: 12px;
+}
+.minion-workbench.ui-modern .dashboard-metric-value {
+    -fx-text-fill: -wb-ink;
+    -fx-font-size: 18px;
+    -fx-font-weight: bold;
+}
+.minion-workbench.ui-modern .dashboard-title {
+    -fx-text-fill: -wb-ink;
+    -fx-font-size: 16px;
+    -fx-font-weight: bold;
+}
+.minion-workbench.ui-modern .dashboard-exit-note {
+    -fx-text-fill: -wb-secondary;
+    -fx-font-size: 12px;
+}
+.minion-workbench.ui-modern .agent-status-chip {
+    -fx-min-height: 24px;
+    -fx-pref-height: 24px;
+    -fx-max-height: 24px;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 2px 8px 2px 8px;
+    -fx-font-size: 12px;
+    -fx-font-weight: normal;
+}
+.minion-workbench.ui-modern .task-strip {
+    -fx-background-color: -wb-elevated;
+    -fx-border-color: -wb-border-subtle;
+    -fx-border-width: 1;
+    -fx-background-radius: 12;
+    -fx-border-radius: 12;
+    -fx-padding: 6px 10px 6px 10px;
+}
+.minion-workbench.ui-modern .task-strip-icon-done {
+    -fx-text-fill: -wb-mark-completed;
+}
+
+/* 输入舱包装宿主：自身不画背景，流光/状态边线由 FlowBeamBorder 自绘 */
+.minion-workbench.ui-modern .flow-beam-border,
+.minion-workbench.ui-modern .v2-beam-host {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-effect: null;
+}
+
+.minion-workbench.ui-modern .v2-capsule-expanded {
+    -fx-border-color: -wb-accent;
 }

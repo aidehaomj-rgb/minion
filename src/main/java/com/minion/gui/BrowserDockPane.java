@@ -1047,6 +1047,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     }
 
     private void takeover(final boolean takeOverNow) {
+        if (takeOverNow) com.minion.gui.motion.BrowserActionSignals.fire(false);
         if (takeOverNow && cursorBridge != null) cursorBridge.requestTakeoverAsync("用户点击人工接管");
         calls.execute(() -> {
             try {

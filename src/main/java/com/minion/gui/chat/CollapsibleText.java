@@ -1,6 +1,9 @@
 package com.minion.gui.chat;
 
+import com.minion.gui.config.UiConfig;
+import com.minion.gui.effect.MicroMotion;
 import com.minion.gui.icon.IconFactory;
+import com.minion.gui.theme.UiStyle;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.Label;
@@ -51,9 +54,6 @@ public class CollapsibleText extends VBox {
         toggle.setAlignment(Pos.CENTER_LEFT);
         toggle.getStyleClass().add("log-collapse-toggle");
         toggle.getChildren().addAll(chevron, summaryNode, state);
-        toggle.setOnMouseClicked(e -> {
-            if (text != null && !text.trim().isEmpty()) setExpanded(!expanded);
-        });
 
         // 折叠的长工具输出/思考虽然不可见，旧版仍把全文交给 TextArea 测量，
         // 恢复长会话时会在 FX 线程产生大量无用布局。仅展开时装入正文。
@@ -62,6 +62,14 @@ public class CollapsibleText extends VBox {
         textPane.getStyleClass().add("log-collapsible-body");
         content = textPane.contentArea();
         content.getStyleClass().add("log-body");
+        toggle.setOnMouseClicked(e -> {
+            if (text != null && !text.trim().isEmpty()) {
+                boolean next = !expanded;
+                setExpanded(next);
+                if (UiStyle.isModern() && UiConfig.microMotionEnabled()) MicroMotion.playExpandFade(textPane, next);
+                else MicroMotion.stopExpandFade(textPane);
+            }
+        });
 
         getChildren().addAll(toggle, textPane);
         update();

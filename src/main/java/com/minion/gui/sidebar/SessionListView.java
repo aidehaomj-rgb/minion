@@ -2,10 +2,15 @@ package com.minion.gui.sidebar;
 
 import com.minion.core.llm.Message;
 import com.minion.gui.StatusDot;
+import com.minion.gui.config.UiConfig;
+import com.minion.gui.effect.MicroMotion;
 import com.minion.gui.icon.IconFactory;
+import com.minion.gui.mark.SessionStatusDecision;
+import com.minion.gui.mark.SessionStatusMarks;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
 import com.minion.gui.theme.Theme;
+import com.minion.gui.theme.UiStyle;
 import javafx.application.Platform;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -37,10 +42,14 @@ public class SessionListView extends ListView<SessionHandle> {
     private final Consumer<SessionHandle> onDeleted;
     private SessionHandle dragSourceSession;
     private long ignoreClickUntil;
+    private SessionHandle lastPinSession;
+    private boolean lastPinValue;
+    private long lastPinAt;
 
     public SessionListView(final SessionManager manager, final Consumer<SessionHandle> onDeleted) {
         this.manager = manager;
         this.onDeleted = onDeleted;
+        getStyleClass().add("session-list-view");
         setCellFactory(v -> new SessionCell());
         // 相对时间周期刷新（60 秒）：5m/3h/2d 不停留初始值；Timeline 运行于 FX 线程，随应用退出自然停止
         javafx.animation.Timeline clock = new javafx.animation.Timeline(
@@ -82,6 +91,8 @@ public class SessionListView extends ListView<SessionHandle> {
             super.updateItem(h, empty);
             // 旧 graphic 若带呼吸动画先回收（Timeline 强引用节点，不回收会泄漏）
             StatusDot.stopPulseIn(getGraphic());
+            setTooltip(null);
+            setAccessibleText(null);
             if (empty || h == null) {
                 setGraphic(null);
                 setText(null);
@@ -92,7 +103,8 @@ public class SessionListView extends ListView<SessionHandle> {
                 return;
             }
             String label = (h.session.pinned ? "★ " : "") + (h.title == null ? "(新会话)" : h.title);
-            Circle dot = StatusDot.create(h.activityState());
+            SessionStatusDecision decision = UiStyle.isModern() ? SessionStatusMarks.decide(h) : null;
+            Node mark = decision != null ? SessionStatusMarks.applyDecision(null, decision) : StatusDot.create(h.activityState());
             Label name = new Label(label);
             name.getStyleClass().add("cell-text"); // 显式上色：graphic 内 Label 不响应 .list-cell 的 -fx-text-fill
             name.setTextOverrun(OverrunStyle.ELLIPSIS);
@@ -118,7 +130,13 @@ public class SessionListView extends ListView<SessionHandle> {
             pinBtn.setGraphic(pinIcon);
             pinBtn.getStyleClass().add("btn-cell");
             pinBtn.setTooltip(new Tooltip(h.session.pinned ? "取消置顶" : "置顶"));
-            pinBtn.setOnAction(e -> { manager.setPinned(h, !h.session.pinned); refresh(); });
+            if (UiStyle.isModern() && !h.session.pinned) MicroMotion.stopPinBounce(pinIcon);
+            pinBtn.setOnAction(e -> {
+                boolean targetPin = !h.session.pinned;
+                manager.setPinned(h, targetPin);
+                lastPinSession = h; lastPinValue = targetPin; lastPinAt = System.currentTimeMillis();
+                refresh();
+            });
             SVGPath delIcon = IconFactory.delete();
             IconFactory.size(delIcon, 13);
             Button delBtn = new Button();
@@ -153,8 +171,13 @@ public class SessionListView extends ListView<SessionHandle> {
                 delBtn.setManaged(false);
             });
 
+            if (UiStyle.isModern() && h.session.pinned && lastPinSession == h && lastPinValue
+                    && System.currentTimeMillis() - lastPinAt < 2000L) {
+                lastPinAt = 0L;
+                if (UiConfig.microMotionEnabled()) MicroMotion.playPinBounce(pinIcon);
+            }
             HBox box = new HBox(6);
-            box.getChildren().addAll(dot, name, spacer, timeLabel, pinBtn, renameBtn, delBtn);
+            box.getChildren().addAll(mark, name, spacer, timeLabel, pinBtn, renameBtn, delBtn);
 
             VBox cellBox = new VBox(2);
             cellBox.maxWidthProperty().bind(javafx.beans.binding.Bindings.createDoubleBinding(
@@ -170,6 +193,10 @@ public class SessionListView extends ListView<SessionHandle> {
                 cellBox.getChildren().add(sum);
             }
             setGraphic(cellBox);
+            if (decision != null) {
+                if (!decision.getTooltipText().isEmpty()) setTooltip(new Tooltip(decision.getTooltipText()));
+                setAccessibleText(SessionStatusMarks.accessibleText(h.title == null ? "(新会话)" : h.title, decision));
+            }
             setOnDragDetected(e -> {
                 if (isEmpty() || isHoverButton(e.getTarget())) return;
                 Dragboard board = startDragAndDrop(TransferMode.MOVE);

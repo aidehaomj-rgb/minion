@@ -306,6 +306,7 @@ public final class BrowserCursorBridge {
 
     void enqueue(long gen, BrowserAgentActionEvent event) {
         if (event == null || closed) return;
+        com.minion.gui.motion.BrowserActionSignals.fire(true);
         boolean schedule = false;
         synchronized (queueLock) {
             if (closed || gen != queueGeneration) return;   // 旧订阅回调迟到：直接不入队

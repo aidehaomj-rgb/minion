@@ -3,9 +3,15 @@ package com.minion.gui.sidebar;
 import com.minion.core.config.WorkspaceConfig;
 import com.minion.core.config.WorkspacePaths;
 import com.minion.gui.StatusDot;
+import com.minion.gui.config.UiConfig;
+import com.minion.gui.effect.MicroMotion;
 import com.minion.gui.icon.IconFactory;
+import com.minion.gui.mark.SessionStatusDecision;
+import com.minion.gui.mark.SessionStatusMarks;
+import com.minion.gui.mark.StatusMarkView;
 import com.minion.gui.session.*;
 import com.minion.gui.theme.Theme;
+import com.minion.gui.theme.UiStyle;
 import javafx.application.Platform;
 import javafx.scene.Node;
 import javafx.scene.control.*;
@@ -44,6 +50,9 @@ public final class ProjectSidebarView extends VBox {
     private ProjectTreeModel.Row draggedRow;
     private RowCell dropMarker;
     private long ignoreClickUntil;
+    private SessionHandle lastPinSession;
+    private boolean lastPinValue;
+    private long lastPinAt;
     public ProjectSidebarView(SessionManager manager,Node legacy,Consumer<SessionHandle> onDeleted,
                               Consumer<String> editProject,Consumer<String> createConversation,
                               Runnable newProject,Runnable openProject,Runnable refreshLegacy,Runnable openAutomation,
@@ -129,6 +138,9 @@ public final class ProjectSidebarView extends VBox {
     private void changed(){dirty=true;if(!ready)return;long version=preferences.changed();SidebarPreferences.State copy=state.copy();
         manager.background(()->{try{preferences.save(copy,version);}catch(Exception e){Platform.runLater(()->status.setText("界面偏好未保存；旧对话未改动: "+e.getMessage()));}});}
     public void refresh(){if(!refreshQueued.compareAndSet(false,true))return;Platform.runLater(()->{refreshQueued.set(false);if(pressedRow==null)rebuild();});}
+    /** 仅刷新当前可见 cell 的状态标记（审批/提问变化用），不重建列表数据源、不改展开与滚动状态。 */
+    public void refreshVisibleMarks(){if(Platform.isFxApplicationThread())tree.refresh();else Platform.runLater(()->tree.refresh());}
+    private void notePinToggle(SessionHandle h,boolean pinned){lastPinSession=h;lastPinValue=pinned;lastPinAt=System.currentTimeMillis();}
     public void reveal(SessionHandle h){reveal=h;state.collapsed.remove(h.workspaceName);refresh();}
     private void rebuild(){
         ProjectTreeModel.Row selected=tree.getSelectionModel().getSelectedItem();String key=selected==null?null:selected.key;
@@ -223,7 +235,7 @@ public final class ProjectSidebarView extends VBox {
         if(row.session==null)return null;SessionHandle h=row.session;
         MenuItem open=new MenuItem("打开对话"),pin=new MenuItem(h.session.pinned?"取消置顶":"置顶"),rename=new MenuItem("重命名"),archive=new MenuItem(h.session.archived?"取消归档":"归档（保留记录）"),remove=new MenuItem("删除对话…");
         open.setOnAction(e->manager.openSessionAcrossProjects(h,status::setText));
-        pin.setOnAction(e->metadataAction(h,()->manager.setPinned(h,!h.session.pinned)));
+        pin.setOnAction(e->metadataAction(h,()->{boolean targetPin=!h.session.pinned;manager.setPinned(h,targetPin);notePinToggle(h,targetPin);}));
         rename.setOnAction(e->{TextInputDialog d=new TextInputDialog(h.title);d.setTitle("重命名对话");d.setHeaderText(row.workspace+" / 对话标题");Theme.style(d);if(getScene()!=null)d.initOwner(getScene().getWindow());
             d.showAndWait().ifPresent(title->{if(!title.trim().isEmpty())metadataAction(h,()->manager.renameSession(h,title.trim()));});});
         archive.setDisable(h.running);archive.setOnAction(e->metadataAction(h,()->manager.setArchived(h,!h.session.archived)));
@@ -317,9 +329,9 @@ public final class ProjectSidebarView extends VBox {
     private static boolean cellTarget(Object target){for(Node n=target instanceof Node?(Node)target:null;n!=null;n=n.getParent())if(n instanceof ListCell)return !((ListCell<?>)n).isEmpty();return false;}
     private final class RowCell extends ListCell<ProjectTreeModel.Row>{
         @Override protected void updateItem(ProjectTreeModel.Row row,boolean empty){
-            super.updateItem(row,empty);StatusDot.stopPulseIn(getGraphic());setText(null);setContextMenu(null);setTooltip(null);
+            super.updateItem(row,empty);StatusDot.stopPulseIn(getGraphic());setText(null);setContextMenu(null);setTooltip(null);setAccessibleText(null);
             getStyleClass().removeAll("project-row","conversation-row","project-drop-before","project-drop-after","active-conversation");if(empty||row==null){setGraphic(null);return;}
-            HBox line=new HBox(6);line.setAlignment(Pos.CENTER_LEFT);
+            HBox line=new HBox(6);line.setAlignment(Pos.CENTER_LEFT);String tipSuffix=null;
             line.maxWidthProperty().bind(javafx.beans.binding.Bindings.createDoubleBinding(
                     ()->Math.max(0,getWidth()-getInsets().getLeft()-getInsets().getRight()-5),widthProperty(),insetsProperty()));
             Label name=new Label();name.getStyleClass().add("sidebar-row-label");name.setMinWidth(0);name.setTextOverrun(OverrunStyle.ELLIPSIS);HBox.setHgrow(name,Priority.ALWAYS);name.setMaxWidth(Double.MAX_VALUE);
@@ -338,16 +350,38 @@ public final class ProjectSidebarView extends VBox {
             }else if(row.session!=null){
                 getStyleClass().add("conversation-row");SessionHandle h=row.session;
                 if(manager.currentSession()==h)getStyleClass().add("active-conversation");
-                name.setText((h.session.pinned?"★ ":"")+(h.session.archived?"[归档] ":"")+(h.title==null||h.title.isEmpty()?"新对话":h.title));
                 Label time=new Label(TimeFormatter.format(lastTime(h),System.currentTimeMillis()));time.getStyleClass().add("cell-time");
                 time.visibleProperty().bind(widthProperty().greaterThanOrEqualTo(245));time.managedProperty().bind(time.visibleProperty());
-                line.getChildren().addAll(StatusDot.create(h.activityState()),name,time);
+                if(UiStyle.isModern()){
+                    String baseTitle=(h.title==null||h.title.isEmpty()?"新对话":h.title);
+                    name.setText((h.session.archived?"[归档] ":"")+baseTitle);
+                    SessionStatusDecision decision=SessionStatusMarks.decide(h);
+                    StatusMarkView mark=SessionStatusMarks.applyDecision(null,decision);
+                    if(h.session.pinned){
+                        SVGPath pinIcon=IconFactory.pin();IconFactory.size(pinIcon,12);
+                        pinIcon.getStyleClass().add("sidebar-pin-icon");pinIcon.setMouseTransparent(true);
+                        MicroMotion.stopPinBounce(pinIcon);
+                        if(UiConfig.microMotionEnabled()&&lastPinSession==h&&lastPinValue&&System.currentTimeMillis()-lastPinAt<2000L){
+                            lastPinAt=0L;MicroMotion.playPinBounce(pinIcon);
+                        }
+                        line.getChildren().addAll(mark,pinIcon,name,time);
+                    }else{
+                        line.getChildren().addAll(mark,name,time);
+                    }
+                    tipSuffix=decision.getTooltipText();
+                    setAccessibleText(SessionStatusMarks.accessibleText(name.getText(),decision));
+                }else{
+                    name.setText((h.session.pinned?"★ ":"")+(h.session.archived?"[归档] ":"")+(h.title==null||h.title.isEmpty()?"新对话":h.title));
+                    line.getChildren().addAll(StatusDot.create(h.activityState()),name,time);
+                }
             }else if(row.kind==ProjectTreeModel.Kind.MORE||row.kind==ProjectTreeModel.Kind.LESS){
                 Button page=new Button(row.kind==ProjectTreeModel.Kind.MORE?"显示更多 · "+row.shown+" / "+row.total:"收起至 5 条");
                 page.getStyleClass().add("sidebar-more");page.setOnAction(e->activate(row));line.getChildren().add(page);
             }else{name.setText("暂无对话");name.getStyleClass().add("sidebar-count");line.getChildren().add(name);}
-            setTooltip(new Tooltip(row.workspace+"\n"+(row.path==null?"未配置目录":row.path)+(row.session==null?"":"\n"+name.getText())
-                    +(row.kind==ProjectTreeModel.Kind.PROJECT?"\n按住项目标题上下拖动排序":"")));
+            String tip=row.workspace+"\n"+(row.path==null?"未配置目录":row.path)+(row.session==null?"":"\n"+name.getText())
+                    +(row.kind==ProjectTreeModel.Kind.PROJECT?"\n按住项目标题上下拖动排序":"");
+            if(tipSuffix!=null&&!tipSuffix.isEmpty())tip=tip+"\n"+tipSuffix;
+            setTooltip(new Tooltip(tip));
             setGraphic(line);setContextMenu(menu(row));
         }
     }

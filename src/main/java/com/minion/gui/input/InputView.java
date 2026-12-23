@@ -4,10 +4,13 @@ import com.minion.core.config.Config;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.ViewImageTool;
+import com.minion.gui.config.UiConfig;
 import com.minion.gui.icon.IconFactory;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
+import com.minion.gui.theme.UiStyle;
 import javafx.application.Platform;
+import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.control.Button;
@@ -103,6 +106,7 @@ public class InputView extends VBox {
     /** reconcile 重入锁：清理占位残片改文本会再触发文本监听 */
     private boolean reconciling;
     private VBox frame; // 大框（弹层锚点）
+    private FlowBeamBorder flowBeam; // modern 且 ui.beam.enabled 时构建期挂载的外层 05 流光宿主
     /** 输入区三列布局；第 0 列用于运行状态提示，第 1 列保持输入框 61.8% 宽。 */
     private final VBox composerShell = new VBox(6);
     /** 点选问答卡（路线图 T04）：提问挂起期间显示在输入框上方，布局顺序 [状态行, 问答卡, 输入框] */
@@ -335,6 +339,17 @@ public class InputView extends VBox {
                     COMPOSER_COMFORT_WIDTH, COMPOSER_MAX_WIDTH);
         }, widthProperty(), insetsProperty()));
         composerShell.getChildren().add(frame);
+        if (UiStyle.isModern()) frame.getStyleClass().add("v2-input-capsule");
+        if (UiStyle.isModern() && UiConfig.beamEnabled()) {
+            int frameIndex = composerShell.getChildren().indexOf(frame);
+            composerShell.getChildren().remove(frame);
+            flowBeam = new FlowBeamBorder(frame);
+            flowBeam.setArcRadius(12);
+            flowBeam.setIdleBorderVisible(false);
+            flowBeam.getStyleClass().add("v2-beam-host");
+            VBox.setMargin(flowBeam, new Insets(1));
+            composerShell.getChildren().add(frameIndex, flowBeam);
+        }
         // 点选问答卡：排在输入框上方（状态行稍后插到第 0 位，最终顺序是 状态行 → 问答卡 → 输入框）
         askCard.setSubmit(text -> {
             SessionHandle h = current;
@@ -356,6 +371,14 @@ public class InputView extends VBox {
         if (node == null) return;
         node.managedProperty().bind(node.visibleProperty());
         composerShell.getChildren().add(0, node);
+    }
+
+    public FlowBeamBorder getFlowBeam() { return flowBeam; }
+    public boolean isBeamEnabled() { return flowBeam != null; }
+    public void setBeamState(FlowBeamBorder.BeamState state) { if (flowBeam != null) flowBeam.setState(state); }
+    public void setBeamAllowed(boolean allowed) { if (flowBeam != null) flowBeam.setBeamAllowed(allowed); }
+    public void disposeBeam() {
+        if (flowBeam != null) { flowBeam.dispose(); flowBeam = null; }
     }
 
     /** 只读状态的文字来源（主窗口注入，FX 线程取值；null / 空 = 不显示） */

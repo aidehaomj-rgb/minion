@@ -8,7 +8,17 @@ import com.minion.gui.dialog.ConfirmSheet;
 import com.minion.gui.dialog.NewProjectDialog;
 import com.minion.gui.dialog.SettingsDialog;
 import com.minion.gui.dialog.WorkspaceFormDialog;
+import com.minion.gui.config.UiConfig;
+import com.minion.gui.input.FlowBeamBorder;
 import com.minion.gui.input.InputView;
+import com.minion.gui.mark.SessionStatusDecision;
+import com.minion.gui.mark.SessionStatusMarks;
+import com.minion.gui.mark.StatusMarkView;
+import com.minion.gui.motion.BrowserActionSignals;
+import com.minion.gui.motion.MotionArbiter;
+import com.minion.gui.task.TaskCapsule;
+import com.minion.gui.theme.RadialThemeTransition;
+import com.minion.gui.theme.UiStyle;
 import com.minion.gui.session.AutoScrollPolicy;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
@@ -102,6 +112,17 @@ public class MainWindow {
     private VBox conversationColumn;
     /** Part E 对话框上方常驻任务条（ui.taskStrip.enabled=false 时为 null，布局与现状一致） */
     private TaskStrip taskStrip;
+    /** 03 任务摘要胶囊（modern 且 ui.taskCapsule.enabled 时挂载展示，原 taskStrip 隐藏作数据引擎） */
+    private TaskCapsule taskCapsule;
+    private MotionArbiter.ArbiterListener motionArbiterListener;
+    private java.util.function.Consumer<Boolean> browserMotionListener;
+    private PauseTransition browserActionIdleTimer;
+    private PauseTransition beamFailedResetTimer;
+    private boolean motionDecorationsClosed;
+    private boolean confirmSheetShowing;
+    private boolean beamWasRunning;
+    private SessionHandle beamSessionOwner;
+    private SessionHandle beamFailedSnoozedSession;
     private final HBox chatFindBar=new HBox(6);
     private final TextField chatFindInput=new TextField();
     private final Label chatFindStatus=new Label();
@@ -151,6 +172,12 @@ public class MainWindow {
             new com.minion.core.tools.confirm.ConfirmWaitRegistry.Listener() {
                 @Override public void changed() {
                     if (!needsYouClosed && needsYouBadge != null) requestNeedsYouRefresh();
+                    Platform.runLater(() -> {
+                        if (motionDecorationsClosed) return;
+                        refreshSessionMarksOnly();
+                        syncMotionArbiterBlocking();
+                        updateBeamForCurrentSession();
+                    });
                 }
             };
     private HBox tabsBar; // 右侧顶部页签栏（无会话时整行隐藏）
@@ -224,7 +251,7 @@ public class MainWindow {
         tabs.getStyleClass().add("conversation-tabs");
         boolean flow = TranscriptView.isFlow(MinionApp.config());
         this.flowUi=flow;
-        double tabsHeight = flow ? 28 : 42;   // 一体顶栏（路线图 T10）只有 38px，页签随之变矮；classic 保持 42
+        double tabsHeight = UiStyle.isModern() ? 36 : (flow ? 28 : 42);   // classic 保持原高度；modern 页签行 32 放在 36px 头区
         tabs.setMinHeight(tabsHeight);tabs.setPrefHeight(tabsHeight);tabs.setMaxHeight(tabsHeight);tabs.setMinWidth(0);
         // 需求：标题栏页签点击激活对应会话（userData 存会话句柄，避免不同项目重复ID误绑）；跨工作空间的页签点击先自动切回该空间
         tabs.getSelectionModel().selectedItemProperty().addListener((obs, ov, nv) -> {
@@ -232,7 +259,7 @@ public class MainWindow {
             if (!(nv.getUserData() instanceof SessionHandle) || !tabs.getTabs().contains(nv)) return;
             SessionHandle h=(SessionHandle)nv.getUserData();
             manager.openSessionAcrossProjects(h,null);
-
+            Platform.runLater(() -> { refreshSessionMarksOnly(); syncMotionArbiterBlocking(); updateBeamForCurrentSession(); });
         });
         if (!flow) root.setTop(new TitleBar(stage, this::confirmClose));
         // flow 的一体顶栏要放任务徽章与工作区开关，等它们建好后在页签栏处装配（路线图 T10）
@@ -344,12 +371,32 @@ public class MainWindow {
         workspaceSplit.setFocusTraversable(false); // 禁止 JavaFX 8 默认焦点环给整个对话区描亮边
         // Part E：对话框上方常驻任务条（纯展示层；默认开，ui.taskStrip.enabled=false 时不创建，布局与现状逐像素一致）
         if (Boolean.parseBoolean(MinionApp.config().get("ui.taskStrip.enabled", "true"))) {
-            taskStrip = new TaskStrip(manager, MinionApp.config(), () -> {
+            final Runnable openTaskDashboard = () -> {
                 SessionHandle h = manager.currentSession();
                 if (h != null) new TaskDashboard(stage, manager, h).show();
-            });
-            conversationColumn = new VBox(chatFindBar, chatHost, taskStrip, inputView);
-            VBox.setMargin(taskStrip, new javafx.geometry.Insets(0, 10, 6, 10));
+            };
+            taskStrip = new TaskStrip(manager, MinionApp.config(), openTaskDashboard);
+            if (UiStyle.isModern() && UiConfig.taskCapsuleEnabled()) {
+                taskCapsule = new TaskCapsule();
+                taskCapsule.setOnOpenDetail(openTaskDashboard);
+                taskCapsule.setOnStop(this::stopCurrentSessionTask);
+                boolean expandedInit = Boolean.parseBoolean(MinionApp.config().get("ui.taskStrip.expanded", "false"));
+                taskCapsule.setAnimated(false);
+                taskCapsule.setExpanded(expandedInit);
+                taskCapsule.setAnimated(true);
+                StackPane capsuleSlot = new StackPane(taskCapsule);
+                capsuleSlot.setAlignment(Pos.CENTER);
+                capsuleSlot.setMinHeight(0);
+                capsuleSlot.visibleProperty().bind(taskCapsule.visibleProperty());
+                capsuleSlot.managedProperty().bind(taskCapsule.managedProperty());
+                taskStrip.setAfterRefresh(this::syncTaskCapsuleFromStrip);
+                conversationColumn = new VBox(chatFindBar, chatHost, capsuleSlot, inputView);
+                VBox.setMargin(capsuleSlot, new javafx.geometry.Insets(0, 10, 6, 10));
+                syncTaskCapsuleFromStrip();
+            } else {
+                conversationColumn = new VBox(chatFindBar, chatHost, taskStrip, inputView);
+                VBox.setMargin(taskStrip, new javafx.geometry.Insets(0, 10, 6, 10));
+            }
         } else {
             conversationColumn = new VBox(chatFindBar, chatHost, inputView);
         }
@@ -403,7 +450,7 @@ public class MainWindow {
                 }
             });
         }
-        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{com.minion.core.tools.plugin.ToolPluginManager escPlugins=manager.plugins();if(escPlugins!=null)escPlugins.removeListener(physicalEscSync);physicalEsc.close();workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();stopNeedsYouMonitoring();});
+        stage.addEventHandler(javafx.stage.WindowEvent.WINDOW_HIDDEN,e->{com.minion.core.tools.plugin.ToolPluginManager escPlugins=manager.plugins();if(escPlugins!=null)escPlugins.removeListener(physicalEscSync);physicalEsc.close();workspaceDock.close();fileLinks.close();if(taskStrip!=null)taskStrip.stop();if(badgeTimer!=null)badgeTimer.stop();cleanupMotionDecorations(false);stopNeedsYouMonitoring();});
         VBox.setVgrow(workspaceSplit, Priority.ALWAYS);
         // 页签栏（右侧顶部，下带 1px 分隔线；页签为空时整行隐藏）
         reportButton = new Button("工作区");
@@ -484,6 +531,7 @@ public class MainWindow {
             right.getChildren().setAll(tabsBar, workspaceSplit);
         }
         startNeedsYouMonitoring();
+        setupMotionIntegration();
 
         // 右侧面板外包 StackPane：ConfirmSheet 遮罩与卡片挂其顶层（遮罩范围即右侧，不越分隔线）
         StackPane rightStack = new StackPane(right);
@@ -491,6 +539,9 @@ public class MainWindow {
         // 工具提问弹窗显示期间隐藏运行状态指示器（防"等待用户操作"被误判为卡死），关闭后恢复
         ConfirmSheet.setVisibilityListener(showing -> Platform.runLater(() -> {
             if (showing) runningIndicator.suspend(); else runningIndicator.resume();
+            confirmSheetShowing = showing;
+            syncMotionArbiterBlocking();
+            updateBeamForCurrentSession();
         }));
 
         // 外层侧栏分隔条与右侧报告分隔条互不影响。
@@ -537,16 +588,19 @@ public class MainWindow {
                         runningIndicator.setCompressing(false); // 运行结束复位压缩态
                     }
                     syncTaskBadge();
+                    syncMotionArbiterBlocking();
+                    updateBeamForCurrentSession();
                 });
             }
             @Override public void onSessionViewed(SessionHandle h) {
                 Platform.runLater(() -> {
                     updateTab(h);
                     refreshSidebar();
+                    updateBeamForCurrentSession();
                 });
             }
             @Override public void onExternalWaitChanged(SessionHandle h, String jobId) {
-                Platform.runLater(()->{if(chatView!=null&&chatView.handle()==h)runningIndicator.setExternalWait(jobId!=null);});
+                Platform.runLater(()->{if(chatView!=null&&chatView.handle()==h)runningIndicator.setExternalWait(jobId!=null);updateBeamForCurrentSession();});
             }
             @Override public void onCompressingChanged(SessionHandle h, boolean compressing) {
                 if (inputView != null) inputView.setCompressing(h, compressing);
@@ -613,10 +667,20 @@ public class MainWindow {
                         if (asking) runningIndicator.suspend();
                         else runningIndicator.resume();
                     }
+                    if (UiStyle.isModern()) {
+                        updateTab(h);
+                        refreshSidebar();
+                    }
+                    syncMotionArbiterBlocking();
+                    updateBeamForCurrentSession();
                 });
             }
             @Override public void onSessionActivated(SessionHandle h) {
                 Platform.runLater(() -> {
+                    refreshSessionMarksOnly();
+                    syncMotionArbiterBlocking();
+                    updateBeamForCurrentSession();
+                    if (taskCapsule != null) syncTaskCapsuleFromStrip();
                     hideChatFind();
                     if(h.deleted || manager.currentSession()!=h)return;
                     if(projectSidebar!=null)projectSidebar.reveal(h);
@@ -1172,10 +1236,40 @@ public class MainWindow {
                 collectDisplayedText(child, out);
     }
 
-    /** 切换主题并落盘（ui.theme）：主窗口整棵树立即换肤，之后新开的窗口随之 */
+    /** 切换主题并落盘（ui.theme）：modern 开启径向试点时走 08 扩散过渡，其余立即换肤；之后新开的窗口随之 */
     private void applyTheme(String id) {
-        MinionApp.config().set("ui.theme", id);
-        Theme.applyTree(frameRoot, id);
+        if (id != null && id.equals(Theme.activeId())) return;
+        final Runnable apply = new Runnable() {
+            @Override public void run() {
+                MinionApp.config().set("ui.theme", id);
+                Theme.applyTree(frameRoot, id);
+            }
+        };
+        if (UiStyle.isModern() && UiConfig.radialThemeEnabled() && !Motion.reduced()
+                && !MotionArbiter.getInstance().isApprovalBlocking()
+                && !MotionArbiter.getInstance().isBrowserActionActive()) {
+            double[] point = currentMouseScenePoint();
+            Node target = root != null ? root : frameRoot;
+            RadialThemeTransition.run(target, point[0], point[1], 320, apply);
+        } else {
+            apply.run();
+        }
+    }
+
+    /** 当前鼠标位置转为 scene 坐标（失败回 NaN，由 RadialThemeTransition 回退节点中心）。 */
+    private double[] currentMouseScenePoint() {
+        try {
+            java.awt.Point pointer = java.awt.MouseInfo.getPointerInfo() != null
+                    ? java.awt.MouseInfo.getPointerInfo().getLocation() : null;
+            if (pointer != null && root != null && root.getScene() != null) {
+                javafx.geometry.Point2D local = root.screenToLocal(pointer.getX(), pointer.getY());
+                if (local != null) {
+                    javafx.geometry.Point2D inScene = root.localToScene(local);
+                    return new double[]{inScene.getX(), inScene.getY()};
+                }
+            }
+        } catch (Throwable ignored) { }
+        return new double[]{Double.NaN, Double.NaN};
     }
 
     /** 本轮文件变更（路线图 T08）：后台按会话检查点目录取数，回到 FX 线程交给折叠条；取不到就不显示 */
@@ -1703,6 +1797,7 @@ public class MainWindow {
 
     private void confirmClose() {
         if (!manager.hasRunning()) {
+            cleanupMotionDecorations(true);
             manager.shutdown();
             stage.close();
             Platform.exit();
@@ -1717,6 +1812,7 @@ public class MainWindow {
         a.setTitle("退出确认");
         a.showAndWait();
         if (a.getResult() == ButtonType.OK) {
+            cleanupMotionDecorations(true);
             manager.shutdown();
             stage.close();
             Platform.exit();
@@ -1746,6 +1842,8 @@ public class MainWindow {
         refreshModelMenu();
         if (inputView != null) inputView.refreshDockStatus();
         syncTaskBadge();
+        if (taskCapsule != null) syncTaskCapsuleFromStrip();
+        updateBeamForCurrentSession();
     }
 
     private void updateReportButton(SessionHandle h) {
@@ -2027,8 +2125,7 @@ public class MainWindow {
             if (h == t.getUserData()) {
                 String title = h.title == null ? "(新会话)" : h.title;
                 t.setText(tabTitle(title));
-                t.setTooltip(new Tooltip(h.workspaceName+" / "+title));
-                updateTabStatus(t, h.activityState());
+                applyTabMarkAndTooltip(t, h, title);
                 return;
             }
         }
@@ -2039,8 +2136,7 @@ public class MainWindow {
         String title = h.title == null ? "(新会话)" : h.title;
         Tab t = new Tab(tabTitle(title));
         t.setUserData(h);
-        t.setTooltip(new Tooltip(h.workspaceName+" / "+title));
-        updateTabStatus(t, h.activityState());
+        applyTabMarkAndTooltip(t, h, title);
         t.setClosable(true);
         t.setOnCloseRequest(e -> {
             e.consume(); // 不触发 TabPane 默认移除，由本流程显式移除
@@ -2097,5 +2193,234 @@ public class MainWindow {
         // 替换旧节点前停止呼吸动画，避免 Timeline 持有已卸载的页签节点。
         StatusDot.stopPulseIn(tab.getGraphic());
         tab.setGraphic(StatusDot.create(state));
+    }
+
+    private static void applyTabMarkAndTooltip(Tab tab, SessionHandle h, String rawTitle) {
+        if (UiStyle.isModern()) {
+            SessionStatusDecision d = SessionStatusMarks.decide(h);
+            tab.setTooltip(new Tooltip(SessionStatusMarks.appendTooltip(h.workspaceName + " / " + rawTitle, d)));
+            updateTabModernMark(tab, d);
+            tab.getGraphic().setAccessibleText(SessionStatusMarks.accessibleText(rawTitle, d));
+        } else {
+            tab.setTooltip(new Tooltip(h.workspaceName + " / " + rawTitle));
+            updateTabStatus(tab, h.activityState());
+        }
+    }
+
+    static void updateTabModernMark(Tab tab, SessionHandle h) {
+        updateTabModernMark(tab, SessionStatusMarks.decide(h));
+    }
+
+    static void updateTabModernMark(Tab tab, SessionStatusDecision decision) {
+        StatusDot.stopPulseIn(tab.getGraphic());
+        StatusMarkView view = tab.getGraphic() instanceof StatusMarkView
+                ? (StatusMarkView) tab.getGraphic() : new StatusMarkView();
+        tab.setGraphic(SessionStatusMarks.applyDecision(view, decision));
+    }
+
+    // ==================== Wave 2：03 胶囊、05 流光与动效仲裁接线 ====================
+
+    private void stopCurrentSessionTask() {
+        SessionHandle current = manager.currentSession();
+        if (current != null) manager.stop(current);
+    }
+
+    private void setupMotionIntegration() {
+        if (!UiStyle.isModern()) return;
+        motionDecorationsClosed = false;
+        browserActionIdleTimer = new PauseTransition(Duration.millis(400));
+        browserActionIdleTimer.setOnFinished(e -> {
+            if (motionDecorationsClosed) return;
+            MotionArbiter.getInstance().setBrowserActionActive(false);
+            updateBeamForCurrentSession();
+        });
+        motionArbiterListener = (winner, beamAllowed, capsuleDecorativeMotionAllowed) -> Platform.runLater(() -> {
+            if (motionDecorationsClosed) return;
+            if (inputView != null && inputView.getFlowBeam() != null) {
+                inputView.getFlowBeam().setBeamAllowed(beamAllowed && UiConfig.beamEnabled());
+            }
+            if (taskCapsule != null) taskCapsule.setDecorativeMotionAllowed(capsuleDecorativeMotionAllowed);
+        });
+        MotionArbiter.getInstance().addListener(motionArbiterListener);
+        browserMotionListener = active -> Platform.runLater(() -> {
+            if (!motionDecorationsClosed) onBrowserMotionSignal(Boolean.TRUE.equals(active));
+        });
+        BrowserActionSignals.add(browserMotionListener);
+        syncMotionArbiterBlocking();
+    }
+
+    private void cleanupMotionDecorations(boolean disposeNodes) {
+        if (motionDecorationsClosed && !disposeNodes) return;
+        motionDecorationsClosed = true;
+        if (motionArbiterListener != null) {
+            MotionArbiter.getInstance().removeListener(motionArbiterListener);
+            motionArbiterListener = null;
+        }
+        if (browserMotionListener != null) {
+            BrowserActionSignals.remove(browserMotionListener);
+            browserMotionListener = null;
+        }
+        if (browserActionIdleTimer != null) browserActionIdleTimer.stop();
+        if (beamFailedResetTimer != null) beamFailedResetTimer.stop();
+        MotionArbiter.getInstance().setBrowserActionActive(false);
+        MotionArbiter.getInstance().setApprovalBlocking(false);
+        MotionArbiter.getInstance().setQuestionBlocking(false);
+        if (disposeNodes) {
+            if (taskCapsule != null) { taskCapsule.dispose(); taskCapsule = null; }
+            if (inputView != null) inputView.disposeBeam();
+        } else if (inputView != null && inputView.getFlowBeam() != null) {
+            inputView.getFlowBeam().setBeamAllowed(false);
+            inputView.getFlowBeam().setState(FlowBeamBorder.BeamState.IDLE);
+        }
+    }
+
+    private void onBrowserMotionSignal(boolean active) {
+        if (!UiStyle.isModern()) return;
+        MotionArbiter arbiter = MotionArbiter.getInstance();
+        if (!active) {
+            if (browserActionIdleTimer != null) browserActionIdleTimer.stop();
+            arbiter.setBrowserActionActive(false);
+            updateBeamForCurrentSession();
+            return;
+        }
+        arbiter.setBrowserActionActive(true);
+        if (browserActionIdleTimer != null) browserActionIdleTimer.playFromStart();
+        updateBeamForCurrentSession();
+    }
+
+    private void syncMotionArbiterBlocking() {
+        if (!UiStyle.isModern()) return;
+        Runnable work = () -> {
+            SessionHandle cur = manager.currentSession();
+            boolean approval = confirmSheetShowing || (cur != null && com.minion.core.tools.confirm.ConfirmWaitRegistry.pendingFor(cur.id) > 0);
+            MotionArbiter.getInstance().setApprovalBlocking(approval);
+            MotionArbiter.getInstance().setQuestionBlocking(cur != null && cur.askPending);
+        };
+        if (Platform.isFxApplicationThread()) work.run(); else Platform.runLater(work);
+    }
+
+    private void refreshSessionMarksOnly() {
+        if (!UiStyle.isModern()) return;
+        Runnable work = () -> {
+            if (!UiStyle.isModern()) return;
+            for (Tab t : tabs.getTabs()) {
+                if (t.getUserData() instanceof SessionHandle) {
+                    SessionHandle h = (SessionHandle) t.getUserData();
+                    String rawTitle = h.title == null ? "(新会话)" : h.title;
+                    applyTabMarkAndTooltip(t, h, rawTitle);
+                }
+            }
+            if (projectSidebar != null) projectSidebar.refreshVisibleMarks();
+            if (sessionList != null) sessionList.refresh();
+        };
+        if (Platform.isFxApplicationThread()) work.run(); else Platform.runLater(work);
+    }
+
+    private void updateBeamForCurrentSession() {
+        Runnable work = () -> {
+            if (motionDecorationsClosed) return;
+            FlowBeamBorder beam = inputView != null ? inputView.getFlowBeam() : null;
+            if (beam == null || !UiConfig.beamEnabled()) return;
+            SessionHandle h = manager.currentSession();
+            if (beamSessionOwner != h) {
+                beamSessionOwner = h;
+                beamWasRunning = false;
+                beamFailedSnoozedSession = null;
+            }
+            FlowBeamBorder.BeamState target;
+            if (h != null && h.running) {
+                SessionStatusDecision d = SessionStatusMarks.decide(h);
+                boolean browserActive = MotionArbiter.getInstance().isBrowserActionActive() || safeBrowserInFlight(h);
+                if (SessionStatusDecision.WAIT_CONFIRM.equals(d.getKind())) target = FlowBeamBorder.BeamState.WAITING;
+                else if (browserActive) target = FlowBeamBorder.BeamState.BROWSER;
+                else if (h.externalJob != null) target = FlowBeamBorder.BeamState.IDLE;
+                else target = FlowBeamBorder.BeamState.THINKING;
+            } else if (h != null) {
+                SessionStatusDecision d = SessionStatusMarks.decide(h);
+                boolean failed = SessionStatusDecision.FAILED.equals(d.getKind());
+                boolean completed = SessionStatusDecision.COMPLETED_UNREAD.equals(d.getKind())
+                        || SessionStatusDecision.COMPLETED_READ.equals(d.getKind());
+                if (failed && beamFailedSnoozedSession != h) target = FlowBeamBorder.BeamState.FAILED;
+                else if (completed && (beamWasRunning || beam.getState() == FlowBeamBorder.BeamState.DONE))
+                    target = FlowBeamBorder.BeamState.DONE;
+                else target = FlowBeamBorder.BeamState.IDLE;
+            } else {
+                target = FlowBeamBorder.BeamState.IDLE;
+            }
+            beamWasRunning = h != null && h.running;
+            if (target != FlowBeamBorder.BeamState.FAILED && beamFailedResetTimer != null) beamFailedResetTimer.stop();
+            if (beam.getState() != target) beam.setState(target);
+            if (target == FlowBeamBorder.BeamState.FAILED) scheduleBeamFailedReset(h);
+        };
+        if (Platform.isFxApplicationThread()) work.run(); else Platform.runLater(work);
+    }
+
+    private boolean safeBrowserInFlight(SessionHandle h) {
+        try { return h != null && manager.browserInFlight(h) != null; }
+        catch (RuntimeException ignored) { return false; }
+    }
+
+    private void scheduleBeamFailedReset(SessionHandle session) {
+        if (beamFailedResetTimer == null) {
+            beamFailedResetTimer = new PauseTransition(Duration.seconds(3));
+        }
+        if (beamFailedResetTimer.getOnFinished() == null) {
+            beamFailedResetTimer.setOnFinished(e -> {
+                SessionHandle cur = manager.currentSession();
+                if (cur != null && !cur.running) beamFailedSnoozedSession = cur;
+                FlowBeamBorder beam = inputView != null ? inputView.getFlowBeam() : null;
+                if (beam != null && beam.getState() == FlowBeamBorder.BeamState.FAILED) beam.setState(FlowBeamBorder.BeamState.IDLE);
+            });
+        }
+        beamFailedResetTimer.stop();
+        beamFailedResetTimer.playFromStart();
+    }
+
+    private void syncTaskCapsuleFromStrip() {
+        Runnable work = () -> {
+            if (taskCapsule == null) return;
+            SessionHandle h = manager.currentSession();
+            List<com.minion.core.agent.TaskBoardModel.BoardRow> rows = (h == null || h.deleted || !h.isLoaded())
+                    ? java.util.Collections.<com.minion.core.agent.TaskBoardModel.BoardRow>emptyList()
+                    : com.minion.core.agent.TaskBoardModel.currentSnapshot(h.session, manager.backgroundRegistryOf(h.id));
+            String summary = "";
+            if (!rows.isEmpty()) {
+                String state = com.minion.core.agent.TaskBoardModel.reconciliation(h.session);
+                String browser = "";
+                if (safeBrowserInFlight(h)) {
+                    com.minion.core.tools.browser.BrowserTabHandle.Step step = manager.browserInFlight(h);
+                    if (step != null && step.label() != null) browser = step.label();
+                }
+                summary = TaskStrip.summaryText(rows, state, browser);
+            }
+            long turnStart = (h != null && h.session != null && h.session.taskState != null)
+                    ? h.session.taskState.turnStartedAt : 0L;
+            long elapsed = turnStart > 0 ? Math.max(0L, (System.currentTimeMillis() - turnStart) / 1000L) : 0L;
+            applyRowsToCapsule(taskCapsule, rows, summary, elapsed);
+        };
+        if (Platform.isFxApplicationThread()) work.run(); else Platform.runLater(work);
+    }
+
+    /** 03 胶囊投影：把与原 TaskStrip 同源的 BoardRow 列表映射进 TaskCapsule，空清单隐藏不占位。 */
+    public static void applyRowsToCapsule(TaskCapsule capsule,
+                                          List<com.minion.core.agent.TaskBoardModel.BoardRow> rows,
+                                          String summary, long elapsedSeconds) {
+        if (capsule == null) return;
+        List<com.minion.core.agent.TaskBoardModel.BoardRow> safeRows = rows != null
+                ? rows : java.util.Collections.<com.minion.core.agent.TaskBoardModel.BoardRow>emptyList();
+        if (safeRows.isEmpty()) {
+            capsule.setTaskData("", 0, 0, 0, java.util.Collections.<TaskCapsule.Step>emptyList());
+            capsule.setHasActiveTask(false);
+            return;
+        }
+        int[] counts = TaskStrip.counts(safeRows);
+        List<TaskCapsule.Step> steps = new ArrayList<TaskCapsule.Step>();
+        for (com.minion.core.agent.TaskBoardModel.BoardRow r : safeRows) {
+            String status = TaskStrip.isDone(r) ? "done" : TaskStrip.isFailed(r) ? "failed"
+                    : TaskStrip.isActive(r) ? "running" : "pending";
+            steps.add(new TaskCapsule.Step(TaskStrip.clip(r.title, 60), status));
+        }
+        capsule.setTaskData(summary, counts[0], counts[1], Math.max(0L, elapsedSeconds), steps);
+        capsule.setHasActiveTask(true);
     }
 }

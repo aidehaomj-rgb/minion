@@ -1,6 +1,7 @@
 package com.minion.gui.task;
 
 import com.minion.gui.Motion;
+import com.minion.gui.theme.UiStyle;
 import javafx.animation.Animation;
 import javafx.animation.Interpolator;
 import javafx.animation.KeyFrame;
@@ -97,8 +98,10 @@ public class TaskCapsule extends StackPane {
 
     public TaskCapsule() {
         getStyleClass().add("v2-task-capsule");
-        setStyle("-fx-background-color: #232B36; -fx-background-radius: 16;"
-                + " -fx-border-color: #394454; -fx-border-width: 1; -fx-border-radius: 16;");
+        if (!UiStyle.isModern()) {
+            setStyle("-fx-background-color: #232B36; -fx-background-radius: 16;"
+                    + " -fx-border-color: #394454; -fx-border-width: 1; -fx-border-radius: 16;");
+        }
         setAlignment(Pos.TOP_LEFT);
         setMinWidth(DEFAULT_MIN_WIDTH);
         setMaxWidth(DEFAULT_EXPANDED_WIDTH);
@@ -124,15 +127,18 @@ public class TaskCapsule extends StackPane {
         statusIconSlot.setMaxSize(16, 16);
         statusIconSlot.getChildren().add(statusDot("#67DFD4"));
 
-        titleLabel.setStyle("-fx-text-fill: #E6EDF7; -fx-font-size: 12px;");
+        titleLabel.getStyleClass().add("v2-capsule-title");
+        if (!UiStyle.isModern()) titleLabel.setStyle("-fx-text-fill: #E6EDF7; -fx-font-size: 12px;");
         titleLabel.setMaxWidth(Region.USE_COMPUTED_SIZE);
         HBox.setHgrow(titleLabel, Priority.ALWAYS);
 
-        progressLabel.setStyle("-fx-text-fill: #A9B6C8; -fx-font-size: 11.5px; -fx-font-family: 'Consolas', 'Monospace';");
+        progressLabel.getStyleClass().add("v2-capsule-progress-text");
+        if (!UiStyle.isModern()) progressLabel.setStyle("-fx-text-fill: #A9B6C8; -fx-font-size: 11.5px; -fx-font-family: 'Consolas', 'Monospace';");
         progressLabel.setMinWidth(Region.USE_PREF_SIZE);
         progressLabel.setText("0/0");
 
-        timeLabel.setStyle("-fx-text-fill: #A9B6C8; -fx-font-size: 11.5px; -fx-font-family: 'Consolas', 'Monospace';");
+        timeLabel.getStyleClass().add("v2-capsule-time");
+        if (!UiStyle.isModern()) timeLabel.setStyle("-fx-text-fill: #A9B6C8; -fx-font-size: 11.5px; -fx-font-family: 'Consolas', 'Monospace';");
         timeLabel.setMinWidth(46);
         timeLabel.setPrefWidth(46);
         timeLabel.setMaxWidth(46);
@@ -143,6 +149,7 @@ public class TaskCapsule extends StackPane {
         javafx.scene.shape.LineTo chevronLine1 = new javafx.scene.shape.LineTo(1, 0);
         javafx.scene.shape.LineTo chevronLine2 = new javafx.scene.shape.LineTo(-3, 4);
         chevron.getElements().addAll(chevronMove, chevronLine1, chevronLine2);
+        chevron.getStyleClass().add("v2-capsule-chevron");
         chevron.setStroke(Color.web("#A9B6C8"));
         chevron.setStrokeWidth(1.6);
         chevron.setStrokeLineCap(StrokeLineCap.ROUND);
@@ -159,10 +166,13 @@ public class TaskCapsule extends StackPane {
         progressBar.setMinHeight(5);
         progressBar.setPrefHeight(5);
         progressBar.setMaxHeight(5);
-        progressBar.setStyle("-fx-accent: #67DFD4;");
-
-        detailButton.setStyle(buttonStyle("#2E3A4B", "#DCE6F5"));
-        stopButton.setStyle(buttonStyle("#3A2B34", "#FF9FAD"));
+        if (!UiStyle.isModern()) progressBar.setStyle("-fx-accent: #67DFD4;");
+        detailButton.getStyleClass().add("v2-capsule-detail-btn");
+        stopButton.getStyleClass().add("v2-capsule-stop-btn");
+        if (!UiStyle.isModern()) {
+            detailButton.setStyle(buttonStyle("#2E3A4B", "#DCE6F5"));
+            stopButton.setStyle(buttonStyle("#3A2B34", "#FF9FAD"));
+        }
         detailButton.setOnAction(e -> {
             e.consume();
             Runnable r = onOpenDetail;
