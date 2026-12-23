@@ -756,6 +756,7 @@ final class PluginCenter {
         // 两个都开着要报假开启；结论与命令行 doctor、/config 出自同一处（ContextStrategy），这里只报不改
         check(out, "上下文策略", () -> com.minion.core.config.ContextStrategy.of(manager.config).doctorLine());
         check(out, "未接线配置项", () -> com.minion.core.config.UnwiredFlagCatalog.doctorSummary(manager.config));
+        check(out, "九项配置生效状态", () -> com.minion.core.config.FeatureWiringStatusCatalog.doctorLine(manager.config));
         check(out, "磁盘剩余", () -> {
             try {
                 long free = java.nio.file.Files.getFileStore(manager.jarDir).getUsableSpace();

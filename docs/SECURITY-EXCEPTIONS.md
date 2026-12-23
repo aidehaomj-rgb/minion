@@ -11,7 +11,7 @@
 | 3 | `mcp.confirm.skip` | **false** | MCP 工具默认高危确认（`mcp:<server>` 或单工具白名单放行） | MCP 永不确认（应急） | 早期 |
 | 4 | `secret.store.v2` | **true** | SecretStore 加固：随机主密钥+DPAPI/PBKDF2+AES/GCM | 可预测密钥 CBC | 早期 |
 | 5 | `ssh.strictHostKey` | **true** | SSH TOFU 首次指纹询问+变化按中间人拒绝 | StrictHostKeyChecking=no | 早期 |
-| 6 | Hook 超时（`hooks.timeoutBehavior`） | **ask** | 超时/畸形 fail-ask（headless 转 deny），无 continue 放行 | —（Hook 系整体默认关） | 早期 |
+| 6 | Hook 超时（`hooks.timeoutBehavior`） | **ask** | 默认超时/畸形 fail-ask（headless 转 deny），无 continue 放行；P1-D 起可选 `deny` 使超时直接阻断（收紧） | —（收紧方向） | 早期 |
 | 7 | `trust.store.v2` | **true** | §10.9 ProjectTrustStore 持续信任：Hook/MCP stdio/LSP/statusLine/Skill 内联 shell 启动命令按指纹持久批准；git pull/外部编辑变化即失效；拒绝=零子进程 | 无持续复核（2026-11-22 用户裁决：第 7 个例外） | 26 |
 
 ## 迁移注意

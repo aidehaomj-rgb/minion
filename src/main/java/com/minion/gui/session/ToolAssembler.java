@@ -297,6 +297,11 @@ final class ToolAssembler {
      * 只把「真冲突」（内置或其它 MCP 服务器占名）计入 skipped——否则重复注册会把
      * 全部工具算成跳过，设置页「N 工具」显示 0 而工具实际可用。
      */
+    private McpProxyTool mcpProxyTool(McpServer server, McpToolInfo info, boolean confirmRequired, String registeredName) {
+        return new McpProxyTool(manager.mcp, server.name, info, confirmRequired, registeredName,
+                manager.config.mcpReadonlyTrustFilePath(), server, () -> manager.config.mcpTrustedConcurrencyServers());
+    }
+
     void registerMcpTools(ToolRegistry registry, McpServer server) {
         java.util.Set<String> advertised=new java.util.HashSet<String>();
         for(McpToolInfo info:server.tools)advertised.add(info.name.toLowerCase(java.util.Locale.ROOT));
@@ -309,13 +314,13 @@ final class ToolAssembler {
         for (McpToolInfo info : server.tools) {
             Tool exist = registry.get(info.name);
             if (exist == null) {
-                registry.register(new McpProxyTool(manager.mcp, server.name, info, !manager.config.mcpConfirmSkip()));
+                registry.register(mcpProxyTool(server, info, !manager.config.mcpConfirmSkip(), null));
                 continue;
             }
             if (exist instanceof McpProxyTool
                     && server.name.equals(((McpProxyTool) exist).serverName())
                     && info.name.equals(((McpProxyTool) exist).remoteName())) {
-                registry.register(new McpProxyTool(manager.mcp, server.name, info, !manager.config.mcpConfirmSkip()));
+                registry.register(mcpProxyTool(server, info, !manager.config.mcpConfirmSkip(), null));
                 continue; // 更新 schema/description，不覆盖其他服务器或内置工具
             }
             // 与内置工具或其它 MCP 服务器同名：改用 mcp__<server>__<tool>；这个名字也被占（别的服务器同名工具）才跳过
@@ -323,7 +328,7 @@ final class ToolAssembler {
             Tool taken = registry.get(prefixed);
             if (taken == null || (taken instanceof McpProxyTool
                     && server.name.equals(((McpProxyTool) taken).serverName()))) {
-                registry.register(new McpProxyTool(manager.mcp, server.name, info, !manager.config.mcpConfirmSkip(), prefixed));
+                registry.register(mcpProxyTool(server, info, !manager.config.mcpConfirmSkip(), prefixed));
                 renamed++;
                 continue;
             }

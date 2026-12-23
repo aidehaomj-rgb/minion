@@ -45,9 +45,8 @@ public class ConfigFactTableTest {
             "trust.store.v2", "mcp.ssl.trustStorePassword", "hooks.disableAll"};
     /** 离线预设里写了、但对应开关没有读取点的键（设了不生效；清理预设另行决定） */
     static final Set<String> PRESET_NO_OP = new LinkedHashSet<String>(Arrays.asList(
-            "bash.autoBackground", "bash.sessionEnv.enabled", "glob.ccSemantics", "hooks.enabled",
-            "hooks.timeoutBehavior", "session.cleanupPeriodDays", "tools.maxConcurrency",
-            "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs"));
+            "bash.autoBackground", "bash.sessionEnv.enabled", "glob.ccSemantics",
+            "tools.maxConcurrency", "recovery.autoRetry.maxAttempts", "recovery.ticketQuery.timeoutMs"));
 
     static {
         String budget = "模板值是出厂值；代码回落 0（不限）只在模板里也没有这个键时才用得上（自建 jar 漏打模板）。"

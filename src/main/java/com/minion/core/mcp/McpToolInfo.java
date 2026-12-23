@@ -12,6 +12,8 @@ public class McpToolInfo {
     /** MCP default is true when omitted: unknown external tools are destructive until proven otherwise. */
     public boolean destructiveHint = true;
     public boolean idempotentHint;
+    /** 服务端在 tools/list 工具条目里显式给出的版本（多数服务器不给，为 null）；非协议强制字段 */
+    public String version;
 
     public McpToolInfo() { }
 

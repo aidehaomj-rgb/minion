@@ -152,6 +152,9 @@ final class WorkspaceRegistry {
                 new SessionStore(WorkspaceManager.sessionDirFor(manager.jarDir, w.workSpaceName),
                         manager.config.transcriptJsonl() ? manager.jarDir.resolve(".minion").resolve("transcripts").resolve(w.workSpaceName) : null),
                 gate, skillsDir);
+        com.minion.core.storage.SessionCleanup.cleanupAsync(
+                WorkspaceManager.sessionDirFor(manager.jarDir, w.workSpaceName),
+                manager.config.sessionCleanupPeriodDays(), loadedSessionIds(ctx));
         // W14：项目级的选择是新对话的起点；之后每个对话各记各的（Session.conversationPermission）
         ctx.defaultConversationPermission = isConversationPermission(w.conversationPermission)
                 ? w.conversationPermission.trim().toLowerCase(java.util.Locale.ROOT) : "default";
@@ -562,6 +565,13 @@ final class WorkspaceRegistry {
                     sb.append("\n  → ").append(c.name).append('(').append(c.arguments).append(')');
         }
         return sb.length() > 60000 ? sb.substring(0, 60000) + "\n…（已截断，完整见会话 JSONL）" : sb.toString();
+    }
+
+    private static java.util.Set<String> loadedSessionIds(SessionManager.WorkspaceCtx ctx) {
+        java.util.Set<String> ids = new java.util.HashSet<String>();
+        if (ctx != null && ctx.sessions != null)
+            for (SessionHandle h : ctx.sessions) if (h != null && h.id != null) ids.add(h.id);
+        return ids;
     }
 
 }
