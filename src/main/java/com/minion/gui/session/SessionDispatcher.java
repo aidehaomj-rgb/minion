@@ -416,6 +416,26 @@ final class SessionDispatcher {
         return true;
     }
 
+    /** P2-5：immediate 模式下子 Agent 完成入账时主 Agent 空闲——在本会话的串行队列上只做一次通知排空，不开模型轮。
+     *  完成回调线程不碰会话消息。有回合在跑时也接：任务排在它后面，通知由那个回合的安全点先取，这一趟多半是空转。
+     *  会话已删除、循环已被替换时不动（那个循环不再使用）；线程池已停说明会话正在关闭，通知留在台账里。 */
+    boolean requestNoticeDrain(final SessionHandle h, final String sessionId) {
+        if (h == null || h.deleted || !h.isLoaded() || !h.id.equals(sessionId)) return false;
+        final AgentLoop loop = h.loop;
+        try {
+            h.pool.execute(new Runnable() {
+                @Override public void run() {
+                    if (h.deleted || h.loop != loop) return;
+                    try { loop.drainControlNoticesWhenIdle(); }
+                    catch (RuntimeException failed) { manager.notifyError("注入后台子 Agent 通知时出错: " + failed.getMessage()); }
+                }
+            });
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException closing) {
+            return false;
+        }
+    }
+
     /** 2026-12-17 审计 P1-2：核心在回合的 finally 里补问续接时，这一轮在界面这边还没收完（running 还没放下），只能先不接；
      *  这里是它真正转空闲的地方——由这一轮的收尾把会话切回空闲的，补问一次。同一个执行代际核心只接一次，接过的这里等于没问；
      *  会话已删除、或收尾时已交给别的派发（队列交接）的不问。 */

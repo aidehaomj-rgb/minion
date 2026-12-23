@@ -304,6 +304,8 @@ public final class HeadlessRunner {
                     @Override public boolean runNotificationContinuationTurn(long generation) { return sdkLoop.runNotificationContinuationTurn(generation); }
                     // 2026-12-17 审计 P1-2：回合收尾、Future 结束之后把没被接下的续接请求再问一遍
                     @Override public void retryParentResumeAfterIdle() { sdkLoop.retryParentResumeAfterIdle(); }
+                    // P2-5：immediate 模式下主 Agent 空闲时的通知排空（不开模型轮）
+                    @Override public void drainControlNoticesWhenIdle() { sdkLoop.drainControlNoticesWhenIdle(); }
                     @Override public void interrupt() { sdkLoop.interrupt(); }
                     @Override public String setPermissionMode(String mode) {
                         return gate.setSessionPermissionMode(mode) ? null

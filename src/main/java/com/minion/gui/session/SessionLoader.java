@@ -224,8 +224,15 @@ final class SessionLoader {
     /** WP13：子 Agent 返回时主 Agent 空闲 → 经 SessionDispatcher 在本会话的串行队列上续接没做完的任务
      *  （agent.resumeOnChildReturn，默认关；新建和装载会话都绑，核对与串行提交都在 SessionDispatcher 那边） */
     void bindParentResume(final SessionHandle h) {
-        h.loop.setParentResumeRequester((sessionId, generation) ->
-                manager.sessionDispatcher.requestParentResume(h, sessionId, generation));
+        h.loop.setParentResumeRequester(new AgentLoop.ParentResumeRequester() {
+            @Override public boolean requestParentResume(String sessionId, long generation) {
+                return manager.sessionDispatcher.requestParentResume(h, sessionId, generation);
+            }
+            // P2-5：immediate 模式下主 Agent 空闲时的通知排空，同样排在本会话的串行队列上
+            @Override public boolean requestNoticeDrain(String sessionId) {
+                return manager.sessionDispatcher.requestNoticeDrain(h, sessionId);
+            }
+        });
         h.loop.setHostFactsProvider(childId -> manager.hostFacts(h.loop));
     }
 
