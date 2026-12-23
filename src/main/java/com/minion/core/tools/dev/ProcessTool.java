@@ -153,12 +153,16 @@ public final class ProcessTool implements Tool {
         schema.getAsJsonObject("properties").getAsJsonObject("waitForCompletion").addProperty("description","显式前台 one-shot；默认 false，不自动重试/重启");
         return schema;
     }
+    /** 只读动作（入参是转成小写的 action）：查进程列表 / 状态 / 输出、等结束，以及会话模式下的读动作。工具自己、轮次守卫和
+     *  StopGate 的变更证据判定共用这一份。 */
+    public static boolean readOnlyAction(String action){
+        return "list".equals(action)||"status".equals(action)||"output".equals(action)||"wait".equals(action)
+                ||"session_read".equals(action)||"session_output".equals(action)||"session_wait".equals(action)
+                ||"session_status".equals(action)||"help".equals(action);
+    }
     @Override public boolean isReadOnly(JsonObject args){
         if(args==null||(args.has("action")&&!args.get("action").isJsonPrimitive()))return false;
-        String a=text(args,"action").toLowerCase(Locale.ROOT);
-        return "list".equals(a)||"status".equals(a)||"output".equals(a)||"wait".equals(a)
-                ||"session_read".equals(a)||"session_output".equals(a)||"session_wait".equals(a)
-                ||"session_status".equals(a)||"help".equals(a);
+        return readOnlyAction(text(args,"action").toLowerCase(Locale.ROOT));
     }
     @Override public boolean isHighRisk(JsonObject args){
         if(args==null)return false;
