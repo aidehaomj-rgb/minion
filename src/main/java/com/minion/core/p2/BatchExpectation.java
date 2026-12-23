@@ -66,6 +66,8 @@ public final class BatchExpectation {
             catch (java.util.regex.PatternSyntaxException bad) {
                 throw new BatchStepException("BATCH_SCHEMA_INVALID", "valueMatches 正则非法: " + bad.getDescription());
             }
+            if (!isSafeRegex(re))
+                throw new BatchStepException("REGEX_UNSAFE", "valueMatches 正则含嵌套量词/交替重复/反向引用等回溯炸弹风险，不在安全子集内");
         }
         for (String b : new String[]{"enabled", "exists"}) {
             if (o.has(b) && (o.get(b) == null || !o.get(b).isJsonPrimitive() || !o.get(b).getAsJsonPrimitive().isBoolean()))
@@ -131,7 +133,19 @@ public final class BatchExpectation {
                 boolean ok = false;
                 if (actual != null) {
                     if ("valueEquals".equals(key)) ok = scalarEquals(ev, actual);
-                    else ok = Pattern.compile(ev.getAsString()).matcher(actual.length() > 4000 ? actual.substring(0, 4000) : actual).find();
+                    else {
+                        String pat = ev.getAsString();
+                        if (!isSafeRegex(pat))
+                            return new Result(false, false, "REGEX_UNSAFE",
+                                    "valueMatches 正则含回溯炸弹风险构造，已拒绝执行（REGEX_UNSAFE）", brief(actual));
+                        String input = actual.length() > MAX_MATCH_INPUT_CHARS
+                                ? actual.substring(0, MAX_MATCH_INPUT_CHARS) : actual;
+                        try { ok = Pattern.compile(pat).matcher(input).find(); }
+                        catch (RuntimeException bad) {
+                            return new Result(false, false, "REGEX_UNSAFE",
+                                    "valueMatches 正则执行失败（REGEX_UNSAFE）: " + bad.getMessage(), brief(actual));
+                        }
+                    }
                 }
                 if (!ok) return fail("value", key, ev, actual, merged);
             } else if ("enabled".equals(key) || "exists".equals(key)) {
@@ -159,11 +173,147 @@ public final class BatchExpectation {
         return new Result(false, stale, stale ? "STALE_OBSERVATION" : "ASSERTION_FAILED", detail, brief(summary));
     }
 
+    private static final int MAX_MATCH_INPUT_CHARS = 2000;
+    private static final int MAX_REGEX_QUANTIFIERS = 16;
+    private static final int MAX_GROUP_DEPTH = 16;
+
     public static boolean looksStale(String s) {
         if (s == null) return false;
+        JsonObject o = parseObject(s);
+        if (o != null) {
+            JsonElement st = o.get("stale");
+            if (st != null && st.isJsonPrimitive() && st.getAsJsonPrimitive().isBoolean() && st.getAsBoolean()) return true;
+            for (String k : new String[]{"failureClass", "errorCategory", "errorCode", "code", "status"}) {
+                String v = optString(o, k);
+                if (v != null && isStaleCode(v)) return true;
+            }
+            return false;
+        }
         String l = s.toLowerCase(java.util.Locale.ROOT);
-        return l.contains("stale") || l.contains("过期") || l.contains("失效") || l.contains("快照已改变")
-                || l.contains("快照已变") || l.contains("reobserve");
+        for (String code : new String[]{"stale_observation", "stale_snapshot", "observation_stale", "snapshot_stale"})
+            if (l.contains(code)) return true;
+        return l.contains("stale observation") || l.contains("observation is stale") || l.contains("snapshot is stale")
+                || l.contains("快照已过期") || l.contains("快照已改变") || l.contains("快照已变");
+    }
+
+    private static boolean isStaleCode(String v) {
+        String u = v.trim().toUpperCase(java.util.Locale.ROOT);
+        return "STALE".equals(u) || "STALE_OBSERVATION".equals(u) || "STALE_SNAPSHOT".equals(u)
+                || "OBSERVATION_STALE".equals(u) || "SNAPSHOT_STALE".equals(u) || "OBSERVATION_EXPIRED".equals(u);
+    }
+
+    /** 拒绝嵌套量词组、量词组交替、嵌套重复组、堆叠量词与数字反向引用等回溯炸弹构造，限制量词与组嵌套深度。 */
+    public static boolean isSafeRegex(String re) {
+        if (re == null || re.isEmpty() || re.length() > 200) return false;
+        java.util.ArrayDeque<GroupFlags> stack = new java.util.ArrayDeque<GroupFlags>();
+        stack.push(new GroupFlags());
+        int quantifiers = 0;
+        int n = re.length();
+        for (int i = 0; i < n; i++) {
+            char c = re.charAt(i);
+            GroupFlags top = stack.peek();
+            if (c == '\\') {
+                if (i + 1 >= n) return false;
+                char e = re.charAt(++i);
+                if ((e >= '1' && e <= '9') || e == 'k') return false;
+                if ((e == 'p' || e == 'P') && i + 1 < n && re.charAt(i + 1) == '{') {
+                    int close = re.indexOf('}', i + 2);
+                    if (close < 0) return false;
+                    i = close;
+                }
+                top.lastQuantifier = false;
+                continue;
+            }
+            if (c == '[') {
+                int j = i + 1;
+                if (j < n && re.charAt(j) == '^') j++;
+                if (j < n && re.charAt(j) == ']') j++;
+                while (j < n && re.charAt(j) != ']') {
+                    if (re.charAt(j) == '\\') j++;
+                    j++;
+                }
+                if (j >= n) return false;
+                i = j;
+                top.lastQuantifier = false;
+                continue;
+            }
+            if (c == '(') {
+                if (stack.size() >= MAX_GROUP_DEPTH) return false;
+                stack.push(new GroupFlags());
+                if (i + 1 < n && re.charAt(i + 1) == '?') {
+                    i += 2;
+                    if (i < n && re.charAt(i) == '<') {
+                        i++;
+                        if (i < n && (re.charAt(i) == '=' || re.charAt(i) == '!')) { /* lookbehind */ }
+                        else { while (i < n && re.charAt(i) != '>') i++; if (i >= n) return false; }
+                    }
+                }
+                continue;
+            }
+            if (c == ')') {
+                if (stack.size() <= 1) return false;
+                GroupFlags closed = stack.pop();
+                GroupFlags parent = stack.peek();
+                if (i + 1 < n && isQuantifierAt(re, i + 1)) {
+                    if (closed.hasQuantifier || closed.hasAlternation) return false;
+                    parent.hasQuantifier = true;
+                    parent.lastQuantifier = true;
+                    if (++quantifiers > MAX_REGEX_QUANTIFIERS) return false;
+                    i = skipBraceQuantifier(re, i + 1) - 1;
+                } else {
+                    parent.lastQuantifier = false;
+                }
+                parent.hasQuantifier |= closed.hasQuantifier;
+                parent.hasAlternation |= closed.hasAlternation;
+                continue;
+            }
+            if (c == '|') { top.hasAlternation = true; top.lastQuantifier = false; continue; }
+            if (c == '*' || c == '+' || c == '?') {
+                if (top.lastQuantifier) {
+                    if (c == '?') continue;   // 惰性量词后缀 a*? / a+?
+                    return false;
+                }
+                top.hasQuantifier = true; top.lastQuantifier = true;
+                if (++quantifiers > MAX_REGEX_QUANTIFIERS) return false;
+                continue;
+            }
+            if (c == '{' && isBraceQuantifier(re, i)) {
+                if (top.lastQuantifier) return false;
+                top.hasQuantifier = true; top.lastQuantifier = true;
+                if (++quantifiers > MAX_REGEX_QUANTIFIERS) return false;
+                i = skipBraceQuantifier(re, i) - 1;
+                continue;
+            }
+            top.lastQuantifier = false;
+        }
+        return stack.size() == 1;
+    }
+
+    private static final class GroupFlags {
+        boolean hasQuantifier, hasAlternation, lastQuantifier;
+    }
+
+    private static boolean isQuantifierAt(String re, int pos) {
+        char c = re.charAt(pos);
+        return c == '*' || c == '+' || c == '?' || (c == '{' && isBraceQuantifier(re, pos));
+    }
+
+    private static boolean isBraceQuantifier(String re, int pos) {
+        if (pos >= re.length() || re.charAt(pos) != '{') return false;
+        int i = pos + 1, n = re.length(), digits = 0;
+        while (i < n && Character.isDigit(re.charAt(i))) { i++; digits++; }
+        if (digits == 0) return false;
+        if (i < n && re.charAt(i) == ',') {
+            i++;
+            while (i < n && Character.isDigit(re.charAt(i))) i++;
+        }
+        return i < n && re.charAt(i) == '}';
+    }
+
+    private static int skipBraceQuantifier(String re, int pos) {
+        if (pos >= re.length() || re.charAt(pos) != '{') return pos + 1;
+        int close = re.indexOf('}', pos + 1);
+        return close < 0 ? pos + 1 : close + 1;
     }
 
     private static void mergeJson(JsonObject into, String text) {

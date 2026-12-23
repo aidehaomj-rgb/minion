@@ -45,14 +45,16 @@ public final class BatchReferenceResolver {
     public static void checkString(String text, Map<String, Integer> stepOrder, int currentIndex) {
         if (text == null || text.indexOf("${") < 0) return;
         Matcher m = TEMPLATE.matcher(text);
-        int end = 0;
+        StringBuilder rest = new StringBuilder();
+        int last = 0;
         while (m.find()) {
-            end = m.end();
             String path = m.group(1).trim();
-            if (!isStepRef(path)) continue;
-            validateStepPath(path, stepOrder, currentIndex);
+            if (isStepRef(path)) validateStepPath(path, stepOrder, currentIndex);
+            rest.append(text, last, m.start());
+            last = m.end();
         }
-        if (text.indexOf("${", end) >= 0)
+        rest.append(text, last, text.length());
+        if (rest.indexOf("${") >= 0)
             throw new BatchStepException("REFERENCE_INVALID", "存在未闭合的 ${ 模板引用");
     }
 

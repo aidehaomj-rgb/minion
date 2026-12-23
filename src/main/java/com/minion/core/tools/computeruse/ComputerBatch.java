@@ -180,9 +180,9 @@ public final class ComputerBatch implements Tool {
         boolean loopClosed = closedLoopConfig.closedLoopDiagnostics;
         long boundHwnd = loopClosed ? batchBoundHwnd(args, calls) : 0;
         String boundObservation = loopClosed ? ToolArguments.text(args, "observationId", "").trim() : "";
-        boolean recordMeta = ext || actionLedger != null;
-        com.minion.core.p2.BatchStepLedger ledgerBridge =
-                new com.minion.core.p2.BatchStepLedger(actionLedger, ledgerSessionId, taskRevision);
+        boolean recordMeta = ext;
+        com.minion.core.p2.BatchStepLedger ledgerBridge = new com.minion.core.p2.BatchStepLedger(
+                com.minion.core.p2.BatchStepSupport.dynamicScope(actionLedger, ledgerSessionId, taskRevision), recordMeta);
         String[] actionIds = new String[calls.length];
         for (int i = 0; i < calls.length; i++)
             actionIds[i] = recordMeta ? ledgerBridge.actionId(i, com.minion.core.p2.BatchStepSupport.stepId(steps.get(i).getAsJsonObject(), false)) : null;
@@ -506,11 +506,23 @@ public final class ComputerBatch implements Tool {
         String name = ex.get("readbackTool").getAsString();
         JsonObject args = ex.has("readbackArgs") && ex.get("readbackArgs").isJsonObject()
                 ? ex.getAsJsonObject("readbackArgs") : new JsonObject();
-        Tool rt = tools.get(name);
+        Tool rt = findToolIgnoreCase(name);
         if (rt == null || !safeToolReadOnly(rt, args)) {
             JsonObject p = new JsonObject();
-            p.addProperty("error", "expect.readbackTool 必须是已装配且 isReadOnly=true 的只读工具，拒绝执行未证明只读的读回探针: " + name);
+            p.addProperty("error", "expect.readbackTool 必须是已装配且 isReadOnly=true 的只读工具（大小写不敏感），当前支持工具: "
+                    + String.join(", ", tools.keySet()) + "；当前名称未通过: " + name);
             return p;
+        }
+        return null;
+    }
+
+    private Tool findToolIgnoreCase(String name) {
+        if (name == null) return null;
+        Tool exact = tools.get(name);
+        if (exact != null) return exact;
+        for (Map.Entry<String, Tool> e : tools.entrySet()) {
+            if (name.equalsIgnoreCase(e.getKey()) || (e.getValue() != null && name.equalsIgnoreCase(e.getValue().name())))
+                return e.getValue();
         }
         return null;
     }
@@ -518,9 +530,9 @@ public final class ComputerBatch implements Tool {
     private ToolResult runProbe(JsonObject expect) {
         if (!expect.has("readbackTool")) return null;
         String name = expect.get("readbackTool").getAsString();
-        Tool rt = tools.get(name);
+        Tool rt = findToolIgnoreCase(name);
         if (rt == null || !safeToolReadOnly(rt, expect.has("readbackArgs") ? expect.getAsJsonObject("readbackArgs") : new JsonObject()))
-            return ToolResult.error("只读探针未通过 isReadOnly 复核，未调用: " + name);
+            return ToolResult.error("只读探针未通过 isReadOnly 复核，未调用: " + name + "（支持工具: " + String.join(", ", tools.keySet()) + "）");
         try {
             JsonObject ra = expect.has("readbackArgs") && expect.get("readbackArgs").isJsonObject()
                     ? expect.getAsJsonObject("readbackArgs").deepCopy() : new JsonObject();

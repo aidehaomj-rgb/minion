@@ -125,7 +125,8 @@ final class BrowserFlowRunner {
                         Tool rt = boundForExpect(rtName);
                         if (rt == null || !safeReadOnly(rt, ra))
                             throw new com.minion.core.p2.BatchStepException("BATCH_SCHEMA_INVALID",
-                                    "第 " + (i + 1) + " 步 expect.readbackTool 必须是已绑定且 isReadOnly=true 的只读工具: " + rtName);
+                                    "第 " + (i + 1) + " 步 expect.readbackTool 必须是已绑定且 isReadOnly=true 的只读工具"
+                                            + "（大小写不敏感，支持 Browser / BrowserScreenshot / BrowserDebug / BrowserAction）: " + rtName);
                     }
                 }
             } catch (com.minion.core.p2.BatchStepException bad) {
@@ -154,10 +155,13 @@ final class BrowserFlowRunner {
             JsonObject stepRoot = new JsonObject();
             roots.put("step", stepRoot);
             com.minion.core.agent.ActionLedger ledger = effectiveLedger();
-            boolean useLedgerFields = ext || ledger != null;
-            com.minion.core.p2.BatchStepLedger bridge = new com.minion.core.p2.BatchStepLedger(ledger,
-                    ledgerSessionId != null ? ledgerSessionId : (action != null ? action.batchP2SessionId() : "browser-flow"),
-                    ledgerTaskRevision >= 0L ? ledgerTaskRevision : (action != null ? action.batchP2TaskRevision() : 1L));
+            boolean useLedgerFields = ext;
+            String fallbackSid = ledgerSessionId != null ? ledgerSessionId
+                    : (action != null ? action.batchP2SessionId() : "browser-flow");
+            long fallbackRev = ledgerTaskRevision >= 0L ? ledgerTaskRevision
+                    : (action != null ? action.batchP2TaskRevision() : 1L);
+            com.minion.core.p2.BatchStepLedger bridge = new com.minion.core.p2.BatchStepLedger(
+                    com.minion.core.p2.BatchStepSupport.dynamicScope(ledger, fallbackSid, fallbackRev), useLedgerFields);
             String[] actionIds = new String[flow.steps.size()];
             for (int i = 0; i < flow.steps.size(); i++)
                 actionIds[i] = useLedgerFields ? bridge.actionId(i, com.minion.core.p2.BatchStepSupport.stepId(flow.steps.get(i).getAsJsonObject(), true)) : null;
@@ -273,9 +277,17 @@ final class BrowserFlowRunner {
         return report;
     }
 
-    private Tool boundForExpect(String name) throws IOException {
-        if ("Browser".equals(name) || "BrowserScreenshot".equals(name) || "BrowserDebug".equals(name)) return bound(name);
-        if ("BrowserAction".equals(name)) return action;
+    /**
+     * expect.readbackTool 支持的只读探针工具名单（大小写不敏感）：Browser、BrowserScreenshot、BrowserDebug、BrowserAction。
+     * 名单之外的工具一律 fail-closed 返回 null（由调用方在预检拒绝）。
+     */
+    Tool boundForExpect(String name) throws IOException {
+        if (name == null) return null;
+        for (String supported : new String[]{"Browser", "BrowserScreenshot", "BrowserDebug", "BrowserAction"}) {
+            if (supported.equalsIgnoreCase(name.trim())) {
+                return "BrowserAction".equals(supported) ? action : bound(supported);
+            }
+        }
         return null;
     }
 
