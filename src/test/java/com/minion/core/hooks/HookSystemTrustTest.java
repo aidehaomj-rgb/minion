@@ -105,7 +105,7 @@ public class HookSystemTrustTest {
         if (!win) { System.out.println("[skip] 非 Windows：cmd 脚本用例跳过"); return; }
 
         Files.write(root.resolve(".minion").resolve("cc-hooks.json"),
-                cfg("hook-a.cmd", "hook-b.cmd").getBytes(StandardCharsets.UTF_8));
+                cfg(".\\hook-a.cmd", ".\\hook-b.cmd").getBytes(StandardCharsets.UTF_8));
         HookSystem system = new HookSystem(root);
         ProjectTrustStore store = ProjectTrustStore.load(root);
         system.attachTrustStore(store);
