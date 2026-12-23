@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -144,7 +145,7 @@ public class DataDeliveryVerifierTest {
         lines.add("行数: " + t.rowCount);
         lines.add("总计: " + t.total.stripTrailingZeros().toPlainString());
         for (Map.Entry<String, BigDecimal> e : t.subtotals.entrySet())
-            lines.add(e.getKey() + ": " + e.getValue().stripTrailingZeros().toPlainString());
+            lines.add(e.getKey() + "小计: " + e.getValue().stripTrailingZeros().toPlainString());
         return lines;
     }
 
@@ -211,7 +212,7 @@ public class DataDeliveryVerifierTest {
             if (rx.falseCompletion()) falseCompleted++;
 
             List<String> plines = goodDocLines(truth);
-            if (i % 2 == 0) plines.set(3, "华东: 777"); else plines.set(1, "行数: 3");
+            if (i % 2 == 0) plines.set(3, "华东小计: 777"); else plines.set(1, "行数: 3");
             DataDeliveryVerifier.Spec ps = new DataDeliveryVerifier.Spec(); ps.artifactKind = "pptx";
             DataDeliveryVerifier.Report rp = DataDeliveryVerifier.verifyArtifact(truth, pptx(plines), ps);
             cases++; if (rp.status == DataDeliveryVerifier.Status.MISMATCH) caught++;
@@ -274,7 +275,7 @@ public class DataDeliveryVerifierTest {
         DataDeliveryVerifier.Spec ns = docxSpec();
         ns.requiredColumns = Arrays.asList("品名", "类别", "金额");
         ns.tolerance = new BigDecimal("0.01");
-        Path dNegRounded = docx(Arrays.asList("行数: 3", "总计: 57.76", "退款: -42.35", "正常: 100.1"),
+        Path dNegRounded = docx(Arrays.asList("行数: 3", "总计: 57.76", "退款小计: -42.35", "正常小计: 100.1"),
                 new String[]{"品名", "类别", "金额"});
         DataDeliveryVerifier.Report rn1 = DataDeliveryVerifier.verifyArtifact(negTruth, dNegRounded, ns);
         assertEquals(rn1.differences.toString(), DataDeliveryVerifier.Status.VERIFIED, rn1.status);
@@ -350,9 +351,13 @@ public class DataDeliveryVerifierTest {
         final AtomicInteger statementsCreated = new AtomicInteger(), readOnlyMarked = new AtomicInteger();
         final List<List<String>> rows = ROWS;
         final List<String> headers = Arrays.asList("品名", "类别", "金额");
+        final JdbcTrace trace = new JdbcTrace(false);
 
-        Connection conn = fakeConnection(headers, rows, executedSql, statementsCreated, readOnlyMarked);
+        Connection conn = fakeConnection(headers, rows, trace);
         DataDeliveryVerifier.Truth truth = DataDeliveryVerifier.truthFromJdbcAggregate(conn, "sales", "金额", "类别");
+        executedSql.addAll(trace.sql);
+        statementsCreated.set(trace.statementsCreated.get());
+        readOnlyMarked.set(java.util.Collections.frequency(trace.readOnlyWrites, true));
         assertEquals("JDBC_SQL", truth.truthSource);
         assertEquals(4, truth.rowCount);
         assertEquals(0, new BigDecimal("161").compareTo(truth.total));
@@ -375,51 +380,247 @@ public class DataDeliveryVerifierTest {
         assertFalse(rb.verified);
     }
 
+    // ---------- 总审返工 P1-4：标签锚定、XLSX 默认、JDBC 细节 ----------
+
+    private DataDeliveryVerifier.Truth salesTruth() throws Exception {
+        return DataDeliveryVerifier.truthFromCsv(csv("sales.csv", StandardCharsets.UTF_8, false, HEADERS, ROWS), "金额", "类别");
+    }
+
+    private static DataDeliveryVerifier.Spec sourceOnlySpec() {
+        DataDeliveryVerifier.Spec s = new DataDeliveryVerifier.Spec();
+        s.requiredColumns = new ArrayList<String>(HEADERS);
+        return s;
+    }
+
+    private static List<List<String>> manyRows(int count) {
+        List<List<String>> rows = new ArrayList<List<String>>();
+        for (int i = 0; i < count; i++) rows.add(Arrays.asList("品" + i, i % 2 == 0 ? "华东" : "华南", "1.5"));
+        return rows;
+    }
+
+    @Test public void bareGroupSubstringCoincidenceNoLongerVerifiesTamperedSubtotal() throws Exception {
+        DataDeliveryVerifier.Truth truth = salesTruth();
+        String[] header = {"品名", "类别", "金额"};
+        // 审查举例：前文「分组 华东 的计划数为 121」只是正文引用，真正的小计行写错成 999
+        List<String> lines = Arrays.asList("行数: 4", "分组 华东 的计划数为 121（见附表）", "总计: 161",
+                "华东小计: 999", "华南小计: 40");
+        DataDeliveryVerifier.Report r = DataDeliveryVerifier.verifyArtifact(truth, docx(lines, header), docxSpec());
+        assertEquals(r.toJson().toString(), DataDeliveryVerifier.Status.MISMATCH, r.status);
+        assertFalse(r.verified);
+        assertFalse(r.falseCompletion());
+        assertEquals(r.differences.toString(), "999", r.reportedSubtotals.get("华东"));
+        assertEquals(r.differences.toString(), "40", r.reportedSubtotals.get("华南"));
+        // 裸分组名行不当作小计：没有完整小计标签就判缺项，不拿裸分组行凑数
+        List<String> bare = Arrays.asList("行数: 4", "总计: 161", "华东: 999", "华南: 40");
+        DataDeliveryVerifier.Report rb = DataDeliveryVerifier.verifyArtifact(truth, docx(bare, header), docxSpec());
+        assertEquals(rb.toJson().toString(), DataDeliveryVerifier.Status.MISSING_COLUMN, rb.status);
+        assertFalse(rb.verified);
+        assertTrue(rb.missingColumns.toString(), rb.missingColumns.toString().contains("华东"));
+    }
+
+    @Test public void labelMatchIsAnchoredToLineOrCellAndConflictingDuplicatesMismatch() throws Exception {
+        DataDeliveryVerifier.Truth truth = salesTruth();
+        DataDeliveryVerifier.Spec spec = sourceOnlySpec();
+        String[][] summary = {{"指标", "数值"}, {"行数", "4"}, {"总计", "161"}, {"华东小计", "121"}, {"华南小计", "40"}};
+        // 表格单元格形式：标签单元格后第一个非空单元格是纯数字
+        DataDeliveryVerifier.Report table = DataDeliveryVerifier.verifyArtifact(truth, docx(Arrays.asList("销售统计报告"), summary), spec);
+        assertTrue(table.toJson().toString(), table.verified);
+        // 标签与数字之间隔了别的文字、数字后面拖了别的文字：都不算标签行
+        List<String> prose = Arrays.asList("行数: 4", "总计 161（见附表）", "华东小计参考 121", "华南小计: 40");
+        DataDeliveryVerifier.Report miss = DataDeliveryVerifier.verifyArtifact(truth, docx(prose, summary[0]), spec);
+        assertEquals(miss.toJson().toString(), DataDeliveryVerifier.Status.MISSING_COLUMN, miss.status);
+        assertFalse(miss.verified);
+        // 同一标签多处出现且数值不一致：判不一致，不取首个
+        List<String> conflict = Arrays.asList("行数: 4", "总计: 161", "华东小计: 121", "华南小计: 40", "附表摘要", "总计: 1610");
+        DataDeliveryVerifier.Report bad = DataDeliveryVerifier.verifyArtifact(truth, docx(conflict, summary[0]), spec);
+        assertEquals(bad.toJson().toString(), DataDeliveryVerifier.Status.MISMATCH, bad.status);
+        assertFalse(bad.falseCompletion());
+        assertTrue(bad.differences.toString(),
+                bad.differences.toString().contains("总计") && bad.differences.toString().contains("不一致"));
+        String[][] twoTotals = {{"指标", "数值"}, {"行数", "4"}, {"总计", "161"}, {"总计", "1610"},
+                {"华东小计", "121"}, {"华南小计", "40"}};
+        DataDeliveryVerifier.Report tb = DataDeliveryVerifier.verifyArtifact(truth, docx(Arrays.asList("销售统计报告"), twoTotals), spec);
+        assertEquals(tb.toJson().toString(), DataDeliveryVerifier.Status.MISMATCH, tb.status);
+        // 多处出现但数值一致：照常通过
+        List<String> same = Arrays.asList("行数: 4", "总计: 161", "华东小计: 121", "华南小计: 40", "总计: 161");
+        DataDeliveryVerifier.Report ok = DataDeliveryVerifier.verifyArtifact(truth, docx(same, summary[0]), spec);
+        assertTrue(ok.toJson().toString(), ok.verified);
+    }
+
+    @Test public void xlsxDefaultWithoutCellMappingVerifiesStandardSummaryAndDetectsWrongValue() throws Exception {
+        DataDeliveryVerifier.Truth truth = salesTruth();
+        DataDeliveryVerifier.Spec spec = new DataDeliveryVerifier.Spec();
+        spec.artifactKind = "xlsx"; spec.sheetName = "汇总";
+        assertTrue("默认不带单元格映射", spec.xlsxCells.isEmpty());
+        Map<String, String> good = new LinkedHashMap<String, String>();
+        good.put("A1", cellStr("A1", "指标")); good.put("B1", cellStr("B1", "数值"));
+        good.put("A2", cellStr("A2", "行数")); good.put("B2", cellNum("B2", "4"));
+        good.put("A3", cellStr("A3", "总计")); good.put("B3", "<c r='B3'><f>SUM(B5:B8)</f><v>161</v></c>");
+        good.put("A4", cellStr("A4", "华东小计")); good.put("B4", cellNum("B4", "121"));
+        good.put("A5", cellStr("A5", "华南小计")); good.put("B5", cellNum("B5", "40"));
+        DataDeliveryVerifier.Report ok = DataDeliveryVerifier.verifyArtifact(truth, xlsx("汇总", good), spec);
+        assertTrue(ok.toJson().toString(), ok.verified);
+        assertEquals(Long.valueOf(4), ok.reportedRowCount);
+        assertEquals("161", ok.reportedTotal);
+
+        Map<String, String> bad = new LinkedHashMap<String, String>(good);
+        bad.put("B3", cellNum("B3", "1610"));
+        DataDeliveryVerifier.Report tampered = DataDeliveryVerifier.verifyArtifact(truth, xlsx("汇总", bad), spec);
+        assertEquals(tampered.toJson().toString(), DataDeliveryVerifier.Status.MISMATCH, tampered.status);
+        assertFalse(tampered.falseCompletion());
+        assertEquals("1610", tampered.reportedTotal);
+
+        // 既没有行标签也没有映射：判缺项，并说明要传什么参数
+        Map<String, String> bare = new LinkedHashMap<String, String>();
+        bare.put("B1", cellNum("B1", "4")); bare.put("B2", cellNum("B2", "161"));
+        bare.put("B3", cellNum("B3", "121")); bare.put("B4", cellNum("B4", "40"));
+        DataDeliveryVerifier.Report miss = DataDeliveryVerifier.verifyArtifact(truth, xlsx("汇总", bare), spec);
+        assertEquals(miss.toJson().toString(), DataDeliveryVerifier.Status.MISSING_COLUMN, miss.status);
+        assertFalse(miss.verified);
+        assertTrue(miss.missingColumns.toString(), miss.missingColumns.toString().contains("xlsxCells"));
+
+        // 映射地址写错：点名哪个键、要什么格式
+        DataDeliveryVerifier.Spec badAddr = new DataDeliveryVerifier.Spec();
+        badAddr.artifactKind = "xlsx"; badAddr.sheetName = "汇总";
+        badAddr.xlsxCells.put("rowCount", "b2");
+        DataDeliveryVerifier.Report badCell = DataDeliveryVerifier.verifyArtifact(truth, xlsx("汇总", good), badAddr);
+        assertEquals(badCell.toJson().toString(), DataDeliveryVerifier.Status.MISSING_COLUMN, badCell.status);
+        assertTrue(badCell.missingColumns.toString(),
+                badCell.missingColumns.toString().contains("rowCount") && badCell.missingColumns.toString().contains("b2"));
+    }
+
+    @Test public void jdbcRestoresCallerReadOnlyState() throws Exception {
+        // 调用方连接原本不是只读：核验期间置只读，结束后恢复成原样
+        JdbcTrace plain = new JdbcTrace(false);
+        DataDeliveryVerifier.Truth t1 = DataDeliveryVerifier.truthFromJdbcAggregate(fakeConnection(HEADERS, manyRows(5000), plain), "sales", "金额", "类别");
+        assertEquals(plain.readOnlyWrites.toString(), Arrays.asList(Boolean.TRUE, Boolean.FALSE), plain.readOnlyWrites);
+        assertFalse(plain.connReadOnly[0]);
+        assertEquals(5000, t1.rowCount);
+        assertEquals(0, new BigDecimal("7500").compareTo(t1.total));
+        assertTrue(t1.invalidNumericCells.toString(), t1.invalidNumericCells.isEmpty());
+
+        // 调用方连接本来就是只读：不被改成可写
+        JdbcTrace ro = new JdbcTrace(true);
+        DataDeliveryVerifier.truthFromJdbcAggregate(fakeConnection(HEADERS, ROWS, ro), "sales", "金额", "类别");
+        assertTrue(ro.readOnlyWrites.toString(), ro.readOnlyWrites.isEmpty());
+        assertTrue(ro.connReadOnly[0]);
+
+        // 数据库报错：异常照抛，只读状态照样恢复
+        JdbcTrace failing = new JdbcTrace(false);
+        failing.failOn = "GROUP BY";
+        Connection fc = fakeConnection(HEADERS, ROWS, failing);
+        try {
+            DataDeliveryVerifier.truthFromJdbcAggregate(fc, "sales", "金额", "类别");
+            fail("数据库报错必须抛出");
+        } catch (SQLException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("模拟数据库报错"));
+        }
+        assertFalse(failing.readOnlyWrites.toString(), failing.connReadOnly[0]);
+    }
+
+    @Test public void jdbcTruthSqlRecordsExecutedStatementsAndDirtyCheckDoesNotPullTheTable() throws Exception {
+        // 数值列脏值检查的抽样上限：超过它的表不能整表拉进客户端
+        final int sampleLimit = 2000;
+        JdbcTrace trace = new JdbcTrace(false);
+        DataDeliveryVerifier.Truth truth = DataDeliveryVerifier.truthFromJdbcAggregate(fakeConnection(HEADERS, manyRows(5000), trace), "sales", "金额", "类别");
+        // truthSql 与实际执行的 SQL 逐条、按序一致，不含没执行过的语句
+        assertEquals(trace.sql.toString(), trace.sql, truth.truthSql);
+        assertFalse(truth.truthSql.toString(), truth.truthSql.get(0).startsWith("SELECT *"));
+        assertTrue(truth.invalidNumericCells.isEmpty());
+        int header = trace.indexOf("SELECT *");
+        assertTrue("表头查询只取元数据", header >= 0);
+        assertEquals(Integer.valueOf(1), trace.maxRows.get(header));
+        assertTrue("表头查询不逐行拉数据: next() " + trace.nextCalls.get(header), trace.nextCalls.get(header) <= 1);
+        int sample = trace.indexOf("SELECT 金额 FROM sales");
+        assertTrue("数值列检查必须是单列取值语句: " + trace.sql, sample >= 0);
+        assertTrue("单列取值语句必须限定行数: " + trace.maxRows.get(sample),
+                trace.maxRows.get(sample) > 0 && trace.maxRows.get(sample) <= sampleLimit);
+        assertTrue("不能把全表拉进客户端: next() 调用 " + trace.nextCalls.get(sample) + " 次",
+                trace.nextCalls.get(sample) <= sampleLimit);
+    }
+
+    @Test public void jdbcNullAndNonNumericValuesAreFlaggedBySqlAggregateAndBoundedSample() throws Exception {
+        List<List<String>> rows = new ArrayList<List<String>>(ROWS);
+        rows.set(1, Arrays.asList("连接器", "华东", null));
+        rows.set(2, Arrays.asList("电源", "华南", "待定"));
+        JdbcTrace trace = new JdbcTrace(false);
+        DataDeliveryVerifier.Truth truth = DataDeliveryVerifier.truthFromJdbcAggregate(fakeConnection(HEADERS, rows, trace), "sales", "金额", "类别");
+        // NULL 行数由聚合 SQL 直接数出（COUNT(数值列)），不靠逐行扫
+        assertTrue(trace.sql.toString(), trace.sql.get(0).contains("COUNT(金额)"));
+        assertTrue(truth.invalidNumericCells.toString(), truth.invalidNumericCells.size() >= 2);
+        assertTrue(truth.invalidNumericCells.toString(),
+                truth.invalidNumericCells.get(0).contains("NULL") && truth.invalidNumericCells.get(0).contains("1 行"));
+        assertTrue(truth.invalidNumericCells.toString(), truth.invalidNumericCells.toString().contains("待定"));
+        // 脏源数据不能包装成已验证
+        DataDeliveryVerifier.Report r = DataDeliveryVerifier.verifyArtifact(truth,
+                docx(goodDocLines(truth), new String[]{"品名", "类别", "金额"}), docxSpec());
+        assertEquals(r.toJson().toString(), DataDeliveryVerifier.Status.INVALID_NUMERIC_VALUE, r.status);
+        assertFalse(r.verified);
+    }
+
     // ---------- JDBC 动态代理夹具（离线，不连真实数据库） ----------
 
-    private static Connection fakeConnection(final List<String> headers, final List<List<String>> rows,
-                                             final List<String> executedSql,
-                                             final AtomicInteger statementsCreated,
-                                             final AtomicInteger readOnlyMarked) {
-        final boolean[] connReadOnly = {false};
+    private static Connection fakeConnection(final List<String> headers, final List<List<String>> rows, final JdbcTrace trace) {
         return (Connection) Proxy.newProxyInstance(DataDeliveryVerifierTest.class.getClassLoader(),
                 new Class<?>[]{Connection.class}, new InvocationHandler() {
                     @Override public Object invoke(Object proxy, Method method, Object[] args) {
                         if ("setReadOnly".equals(method.getName())) {
-                            connReadOnly[0] = (Boolean) args[0];
-                            if (connReadOnly[0]) readOnlyMarked.incrementAndGet();
+                            trace.connReadOnly[0] = (Boolean) args[0];
+                            trace.readOnlyWrites.add(trace.connReadOnly[0]);
                             return null;
                         }
-                        if ("isReadOnly".equals(method.getName())) return connReadOnly[0];
+                        if ("isReadOnly".equals(method.getName())) return trace.connReadOnly[0];
                         if ("createStatement".equals(method.getName())) {
-                            statementsCreated.incrementAndGet();
-                            return statement(headers, rows, executedSql, connReadOnly);
+                            trace.statementsCreated.incrementAndGet();
+                            return statement(headers, rows, trace);
                         }
                         return defaultValue(method.getReturnType());
                     }
                 });
     }
 
-    private static Statement statement(final List<String> headers, final List<List<String>> rows,
-                                       final List<String> executedSql, final boolean[] readOnly) {
+    /** 记录连接只读状态，以及每个语句实际执行的 SQL、setMaxRows 值、结果集 next() 次数（后三者同序）。 */
+    private static final class JdbcTrace {
+        final List<String> sql = new ArrayList<String>();
+        final List<Integer> maxRows = new ArrayList<Integer>();
+        final List<Integer> nextCalls = new ArrayList<Integer>();
+        final List<Boolean> readOnlyWrites = new ArrayList<Boolean>();
+        final AtomicInteger statementsCreated = new AtomicInteger();
+        final boolean[] connReadOnly;
+        /** 非空时：SQL 含该片段就在执行时抛 SQLException，模拟数据库报错。 */
+        String failOn;
+        JdbcTrace(boolean initiallyReadOnly) { connReadOnly = new boolean[]{initiallyReadOnly}; }
+        int indexOf(String fragment) {
+            for (int i = 0; i < sql.size(); i++) if (sql.get(i).contains(fragment)) return i;
+            return -1;
+        }
+    }
+
+    private static Statement statement(final List<String> headers, final List<List<String>> rows, final JdbcTrace trace) {
+        final int[] pendingMaxRows = {-1};
         return (Statement) Proxy.newProxyInstance(DataDeliveryVerifierTest.class.getClassLoader(),
                 new Class<?>[]{Statement.class}, new InvocationHandler() {
-                    @Override public Object invoke(Object proxy, Method method, Object[] args) {
+                    @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
                         String name = method.getName();
-                        if ("setReadOnly".equals(name)) {
-                            readOnly[0] = (Boolean) args[0];
-                            return null;
-                        }
+                        if ("setMaxRows".equals(name)) { pendingMaxRows[0] = (Integer) args[0]; return null; }
                         if ("executeQuery".equals(name)) {
                             String sql = (String) args[0];
-                            assertTrue("必须 setReadOnly(true) 后才执行查询", readOnly[0]);
+                            assertTrue("必须 setReadOnly(true) 后才执行查询", trace.connReadOnly[0]);
                             assertNull("必须过 SqlGuard 只读校验: " + sql, SqlGuard.check(sql));
-                            executedSql.add(sql);
-                            return resultSet(answer(headers, rows, sql), headers);
+                            trace.sql.add(sql); trace.maxRows.add(pendingMaxRows[0]); trace.nextCalls.add(0);
+                            if (trace.failOn != null && sql.contains(trace.failOn))
+                                throw new SQLException("模拟数据库报错: " + trace.failOn);
+                            return resultSet(answer(headers, rows, sql), headers, trace);
                         }
                         return defaultValue(method.getReturnType());
                     }
                 });
+    }
+
+    private static BigDecimal numericCell(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        return s.matches("-?\\d+(?:\\.\\d+)?") ? new BigDecimal(s) : null;
     }
 
     private static List<List<Object>> answer(List<String> headers, List<List<String>> rows, String sql) {
@@ -434,10 +635,22 @@ public class DataDeliveryVerifierTest {
                 out.add(Arrays.<Object>asList(e.getKey(), 1L, e.getValue()));
             return out;
         }
+        if (sql.matches("SELECT \\S+ FROM \\S+")) {
+            // 单列取值（数值列脏值抽样）：逐行返回该列原始单元格
+            int ci = headers.indexOf(sql.substring("SELECT ".length(), sql.indexOf(" FROM")));
+            for (List<String> r : rows) out.add(Arrays.<Object>asList(ci < 0 ? null : r.get(ci)));
+            return out;
+        }
         BigDecimal sum = BigDecimal.ZERO;
+        long nonNull = 0;
         int vi = headers.indexOf("金额");
-        for (List<String> r : rows) sum = sum.add(new BigDecimal(r.get(vi)));
-        if (sql.contains("SUM(")) out.add(Arrays.<Object>asList((long) rows.size(), sum));
+        for (List<String> r : rows) {
+            // COUNT(列) 数的是非 NULL 行；SUM 对非数值文本按 0 计（同 MySQL 的隐式转换）
+            if (r.get(vi) != null) nonNull++;
+            BigDecimal v = numericCell(r.get(vi));
+            if (v != null) sum = sum.add(v);
+        }
+        if (sql.contains("SUM(")) out.add(Arrays.<Object>asList((long) rows.size(), sum, nonNull));
         else out.add(Arrays.<Object>asList((long) rows.size()));
         return out;
     }
@@ -447,21 +660,25 @@ public class DataDeliveryVerifierTest {
             int gi = headers.indexOf("类别"), vi = headers.indexOf("金额");
             Map<String, BigDecimal> map = new java.util.TreeMap<String, BigDecimal>();
             for (List<String> r : rows) {
+                BigDecimal v = numericCell(r.get(vi));
+                if (v == null) continue;
                 String k = r.get(gi);
-                BigDecimal v = new BigDecimal(r.get(vi));
                 map.put(k, map.containsKey(k) ? map.get(k).add(v) : v);
             }
             return map;
         }
     }
 
-    private static ResultSet resultSet(final List<List<Object>> data, final List<String> headers) {
+    private static ResultSet resultSet(final List<List<Object>> data, final List<String> headers, final JdbcTrace trace) {
         final int[] cursor = {-1};
         return (ResultSet) Proxy.newProxyInstance(DataDeliveryVerifierTest.class.getClassLoader(),
                 new Class<?>[]{ResultSet.class}, new InvocationHandler() {
                     @Override public Object invoke(Object proxy, Method method, Object[] args) {
                         switch (method.getName()) {
-                            case "next": cursor[0]++; return cursor[0] < data.size();
+                            case "next":
+                                int n = trace.nextCalls.size() - 1;
+                                trace.nextCalls.set(n, trace.nextCalls.get(n) + 1);
+                                cursor[0]++; return cursor[0] < data.size();
                             case "getLong": return ((Number) cell(data, cursor[0], (Integer) args[0])).longValue();
                             case "getBigDecimal":
                                 Object b = cell(data, cursor[0], (Integer) args[0]);

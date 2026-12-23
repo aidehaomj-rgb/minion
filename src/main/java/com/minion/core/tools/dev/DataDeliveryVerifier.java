@@ -212,10 +212,18 @@ public final class DataDeliveryVerifier {
         return t;
     }
 
+    /** JDBC 数值列非数值文本的流式抽样行数上限；NULL 行不受此限（由聚合 SQL 直接数出）。 */
+    static final int DIRTY_SAMPLE_ROWS = 2000;
+    /** 抽样里最多记几条脏值样例（够定位问题即可，不为脏表堆清单）。 */
+    private static final int DIRTY_SAMPLE_EXAMPLES = 5;
+
     /**
      * 经 JDBC 执行独立只读聚合 SQL（COUNT(*) / SUM(...) / GROUP BY）计算真值。
-     * 每条 SQL 先过 {@link SqlGuard#check(String)}，并在 Statement 上 setReadOnly(true) 后 executeQuery。
+     * 每条 SQL 先过 {@link SqlGuard#check(String)}；连接不是只读时先置只读，结束时恢复调用方原来的状态
+     * （本来就只读的连接不动）。{@link Truth#truthSql} 只记实际执行过的 SQL。
      * 表名/列名仅允许字母数字、下划线、点或双引号包围的标识符，防止拼接注入。
+     * 数值列脏值不在客户端拉全表：NULL 行数由聚合 SQL 的 COUNT(数值列) 数出，
+     * 非数值文本只对前 {@link #DIRTY_SAMPLE_ROWS} 行流式抽样。
      */
     public static Truth truthFromJdbcAggregate(Connection connection, String tableName,
                                                String valueColumn, String groupColumn) throws Exception {
@@ -225,78 +233,106 @@ public final class DataDeliveryVerifier {
         String group = emptyToNull(groupColumn) == null ? null : safeIdentifier(groupColumn);
         if (value == null && group != null) throw new IllegalArgumentException("有分组小计必须指定数值列");
 
-        Truth t = new Truth();
+        final Truth t = new Truth();
         t.valueColumn = value; t.groupColumn = group;
         t.truthSource = "JDBC_SQL"; t.sourceEncoding = "JDBC";
         String mainSql = value != null
-                ? "SELECT COUNT(*) AS minion_row_count, SUM(" + value + ") AS minion_total FROM " + table
+                ? "SELECT COUNT(*) AS minion_row_count, SUM(" + value + ") AS minion_total, COUNT(" + value + ") AS minion_non_null FROM " + table
                 : "SELECT COUNT(*) AS minion_row_count FROM " + table;
-        t.truthSql.add("SELECT * FROM " + table);
 
-        Statement st = null;
+        Boolean oldReadOnly = null;
+        boolean markedReadOnly = false;
+        Throwable primary = null;
         try {
-            st = openCheckedSelect(connection, mainSql);
-            try (ResultSet rs = st.executeQuery(mainSql)) {
-                if (rs.next()) {
-                    t.rowCount = rs.getLong(1);
-                    if (value != null) {
-                        BigDecimal sum = rs.getBigDecimal(2);
-                        t.total = sum == null ? BigDecimal.ZERO : sum;
-                    }
-                }
+            try { oldReadOnly = connection.isReadOnly(); } catch (SQLException ignored) { }
+            if (!Boolean.TRUE.equals(oldReadOnly)) {
+                try { connection.setReadOnly(true); markedReadOnly = true; } catch (SQLException ignored) { }
             }
-            st.close();
 
+            runSelect(connection, t, mainSql, 1, new ResultSetWork() {
+                @Override public void use(ResultSet rs) throws SQLException {
+                    if (!rs.next()) return;
+                    t.rowCount = rs.getLong(1);
+                    if (value == null) return;
+                    BigDecimal sum = rs.getBigDecimal(2);
+                    t.total = sum == null ? BigDecimal.ZERO : sum;
+                    long nonNull = rs.getLong(3);
+                    if (rs.wasNull()) nonNull = 0;
+                    if (nonNull != t.rowCount)
+                        t.invalidNumericCells.add("JDBC 数值列 " + value + " 含 NULL: " + (t.rowCount - nonNull) + " 行");
+                }
+            });
             if (group != null) {
                 String subSql = "SELECT " + group + ", COUNT(*) AS minion_group_rows, SUM(" + value + ") AS minion_subtotal FROM "
                         + table + " GROUP BY " + group + " ORDER BY " + group;
-                t.truthSql.add(subSql);
-                st = openCheckedSelect(connection, subSql);
-                try (ResultSet rs = st.executeQuery(subSql)) {
-                    while (rs.next()) {
-                        Object keyObj = rs.getObject(1);
-                        String key = keyObj == null ? "" : String.valueOf(keyObj);
-                        BigDecimal sub = rs.getBigDecimal(3);
-                        t.subtotals.put(key, sub == null ? BigDecimal.ZERO : sub);
+                runSelect(connection, t, subSql, 0, new ResultSetWork() {
+                    @Override public void use(ResultSet rs) throws SQLException {
+                        while (rs.next()) {
+                            Object keyObj = rs.getObject(1);
+                            String key = keyObj == null ? "" : String.valueOf(keyObj);
+                            BigDecimal sub = rs.getBigDecimal(3);
+                            t.subtotals.put(key, sub == null ? BigDecimal.ZERO : sub);
+                        }
                     }
-                }
-                st.close();
+                });
             }
-
-            String headerQuery = "SELECT * FROM " + table;
-            st = openCheckedSelect(connection, headerQuery);
-            try (ResultSet rs = st.executeQuery(headerQuery)) {
-                ResultSetMetaData md = rs.getMetaData();
-                int cols = md.getColumnCount();
-                for (int i = 1; i <= cols; i++) t.headers.add(md.getColumnLabel(i));
-                int valueIdx = value == null ? -1 : t.headers.indexOf(value);
-                while (rs.next()) {
-                    if (valueIdx >= 0) {
-                        Object raw = rs.getObject(valueIdx + 1);
-                        if (parseNumber(raw == null ? null : String.valueOf(raw)) == null)
-                            t.invalidNumericCells.add("JDBC 数值列含 NULL/非数值: " + raw);
+            runSelect(connection, t, "SELECT * FROM " + table, 1, new ResultSetWork() {
+                @Override public void use(ResultSet rs) throws SQLException {
+                    ResultSetMetaData md = rs.getMetaData();
+                    for (int i = 1; i <= md.getColumnCount(); i++) t.headers.add(md.getColumnLabel(i));
+                }
+            });
+            if (value != null) {
+                runSelect(connection, t, "SELECT " + value + " FROM " + table, DIRTY_SAMPLE_ROWS, new ResultSetWork() {
+                    @Override public void use(ResultSet rs) throws SQLException {
+                        try { rs.setFetchSize(Math.max(1, DIRTY_SAMPLE_ROWS / 20)); } catch (SQLException ignored) { }
+                        int seen = 0, dirty = 0;
+                        while (seen < DIRTY_SAMPLE_ROWS && dirty < DIRTY_SAMPLE_EXAMPLES && rs.next()) {
+                            seen++;
+                            Object raw = rs.getObject(1);
+                            if (parseNumber(raw == null ? null : String.valueOf(raw)) != null) continue;
+                            dirty++;
+                            t.invalidNumericCells.add("JDBC 数值列 " + value + " 第 " + seen + " 行含 NULL/非数值: " + raw);
+                        }
                     }
-                }
+                });
             }
-            st.close();
+            return t;
+        } catch (Throwable failed) {
+            primary = failed;
+            throw failed;
         } finally {
-            if (st != null) try { st.close(); } catch (SQLException ignored) { }
+            if (markedReadOnly && oldReadOnly != null) {
+                try { connection.setReadOnly(oldReadOnly); }
+                catch (SQLException restoreFailed) {
+                    if (primary == null) throw restoreFailed;
+                    primary.addSuppressed(restoreFailed);
+                }
+            }
         }
-        return t;
     }
 
-    private static Statement openReadOnlyStatement(Connection connection) throws SQLException {
-        try { if (!connection.isReadOnly()) connection.setReadOnly(true); } catch (SQLException ignored) { }
-        Statement st = connection.createStatement();
-        try { st.setQueryTimeout(60); } catch (SQLException ignored) { }
-        try { st.setMaxRows(1000000); } catch (SQLException ignored) { }
-        return st;
+    private interface ResultSetWork { void use(ResultSet rs) throws SQLException; }
+
+    /** 执行一条已过只读守卫的 SELECT，并把实际执行的 SQL 记进 truthSql。 */
+    private static void runSelect(Connection connection, Truth t, String sql, int maxRows, ResultSetWork work)
+            throws SQLException {
+        Statement st = openCheckedSelect(connection, sql, maxRows);
+        t.truthSql.add(sql);
+        try {
+            try (ResultSet rs = st.executeQuery(sql)) { work.use(rs); }
+        } finally {
+            try { st.close(); } catch (SQLException ignored) { }
+        }
     }
 
-    private static Statement openCheckedSelect(Connection connection, String sql) throws SQLException {
+    private static Statement openCheckedSelect(Connection connection, String sql, int maxRows) throws SQLException {
         String rejection = SqlGuard.check(sql);
         if (rejection != null) throw new SQLException("SQL 未通过只读守卫: " + rejection);
-        return openReadOnlyStatement(connection);
+        Statement st = connection.createStatement();
+        try { st.setQueryTimeout(60); } catch (SQLException ignored) { }
+        if (maxRows > 0) try { st.setMaxRows(maxRows); } catch (SQLException ignored) { }
+        return st;
     }
 
     private static String safeIdentifier(String raw) {
@@ -361,6 +397,7 @@ public final class DataDeliveryVerifier {
             String reportText;
             List<String> headerCells = new ArrayList<String>();
             Map<String, CellReading> targetCells = new LinkedHashMap<String, CellReading>();
+            List<String> conflicts = new ArrayList<String>();
 
             if ("xlsx".equals(kind)) {
                 TableFacts sheet = TableFacts.read(artifact, cfg.sheetName);
@@ -370,11 +407,14 @@ public final class DataDeliveryVerifier {
                 for (List<String> row : sheet.rows) for (String cell : row) appendText(text, cell);
                 reportText = text.toString();
 
+                final Map<String, String> explicit = cfg.xlsxCells == null
+                        ? Collections.<String, String>emptyMap() : cfg.xlsxCells;
                 List<String> requested = new ArrayList<String>();
-                if (cfg.xlsxCells.get("rowCount") != null) requested.add("rowCount");
-                if (cfg.xlsxCells.get("total") != null) requested.add("total");
-                for (String group : truth.subtotals.keySet()) {
-                    if (cfg.xlsxCells.get("subtotal:" + group) != null) requested.add("subtotal:" + group);
+                for (String key : lookupKeys(truth)) {
+                    String address = explicit.get(key);
+                    if (address == null) continue;
+                    if (address.matches("[A-Z]{1,3}[1-9][0-9]{0,6}")) requested.add(key);
+                    else missing(r, "XLSX " + key + " 单元格地址非法: " + address + "（须形如 B2）");
                 }
                 if (!requested.isEmpty()) {
                     String sheetName = cfg.sheetName == null || cfg.sheetName.isEmpty()
@@ -383,7 +423,7 @@ public final class DataDeliveryVerifier {
                     JsonArray officeChecks = new JsonArray();
                     List<String> orderedKeys = new ArrayList<String>();
                     for (String key : requested) {
-                        String address = cfg.xlsxCells.get(key);
+                        String address = explicit.get(key);
                         if (address == null || !address.matches("[A-Z]{1,3}[1-9][0-9]{0,6}")) continue;
                         JsonObject c = new JsonObject();
                         c.addProperty("sheet", sheetName); c.addProperty("cell", address);
@@ -417,6 +457,18 @@ public final class DataDeliveryVerifier {
                                 .get("status").getAsString();
                     } else {
                         r.officeVerifierStatus = ov.get("status").getAsString();
+                    }
+                }
+                // 没给单元格映射的项：按工作表内「标签单元格 | 数字单元格」行定位
+                LabelIndex sheetLabels = LabelIndex.ofRows(sheet.headers, sheet.rows);
+                for (String key : lookupKeys(truth)) {
+                    if (explicit.get(key) != null) continue;
+                    LabelReading lr = sheetLabels.read(labelsFor(key, cfg));
+                    if (lr.conflict != null) conflicts.add(lr.conflict);
+                    if (lr.value != null) {
+                        CellReading cr = new CellReading();
+                        cr.value = lr.value.toPlainString(); cr.formulaCache = "";
+                        targetCells.put(key, cr);
                     }
                 }
             } else if ("docx".equals(kind)) {
@@ -454,17 +506,19 @@ public final class DataDeliveryVerifier {
             }
 
             if (!"xlsx".equals(kind)) {
-                Long rc = findNumberAfterLabel(reportText, cfg.rowCountLabel);
-                if (rc == null) rc = findNumberAfterLabel(reportText, "总行数");
-                r.reportedRowCount = rc;
+                LabelIndex reportLabels = LabelIndex.of(reportText);
+                LabelReading rc = reportLabels.read(cfg.rowCountLabel, "总行数");
+                if (rc.conflict != null) conflicts.add(rc.conflict);
+                if (rc.value != null) r.reportedRowCount = Long.valueOf(rc.value.longValue());
                 if (truth.valueColumn != null || truth.total != null) {
-                    BigDecimal tot = findDecimalAfterLabels(reportText, cfg.totalLabel, "合计");
-                    r.reportedTotal = decimalText(tot);
+                    LabelReading tot = reportLabels.read(cfg.totalLabel, "合计");
+                    if (tot.conflict != null) conflicts.add(tot.conflict);
+                    r.reportedTotal = decimalText(tot.value);
                 }
                 for (String group : truth.subtotals.keySet()) {
-                    BigDecimal sub = findDecimalAfterLabels(reportText,
-                            group, group + "小计", "小计-" + group, "小计(" + group + ")");
-                    r.reportedSubtotals.put(group, decimalText(sub));
+                    LabelReading sub = reportLabels.read(subtotalLabels(group));
+                    if (sub.conflict != null) conflicts.add(sub.conflict);
+                    r.reportedSubtotals.put(group, decimalText(sub.value));
                 }
             } else {
                 CellReading rc = targetCells.get("rowCount");
@@ -515,18 +569,29 @@ public final class DataDeliveryVerifier {
             }
 
             // 6b. 报告缺行数/总计/小计数字 → 文档缺列/缺关键项，误报完成 0
-            if (r.reportedRowCount == null) missing(r, "报告未找到行数数字（标签 " + cfg.rowCountLabel + "）");
+            String how = "xlsx".equals(kind)
+                    ? "；须有「标签 | 数字」行，或用 xlsxCells 指定单元格（如 rowCount=B1、total=B2、subtotal:<组名>=B3）"
+                    : "；须是「标签: 数字」整行或「标签 | 数字」表格行";
+            if (r.reportedRowCount == null)
+                missing(r, "报告未找到行数数字（标签 " + cfg.rowCountLabel + " 或 总行数" + how + "）");
             if ((truth.valueColumn != null || truth.total != null) && r.reportedTotal == null)
-                missing(r, "报告未找到总计数字（标签 " + cfg.totalLabel + "）");
+                missing(r, "报告未找到总计数字（标签 " + cfg.totalLabel + " 或 合计" + how + "）");
             if (cfg.requireSubtotalsInReport && truth.groupColumn != null && !truth.subtotals.isEmpty()) {
                 for (Map.Entry<String, String> e : r.reportedSubtotals.entrySet())
-                    if (e.getValue() == null) missing(r, "报告缺少分组 [" + e.getKey() + "] 小计数字");
+                    if (e.getValue() == null) missing(r, "报告缺少分组 [" + e.getKey() + "] 小计数字（标签须是 " + e.getKey()
+                            + "小计 等完整组合标签，不认裸分组名" + how + "）");
             }
             if (!r.missingColumns.isEmpty()) {
                 r.status = Status.MISSING_COLUMN; r.detail = "报告缺少必需列或关键汇总数字"; return finish(r);
             }
 
-            // 7. 核心数字比对（行数、总计、分组小计）
+            // 7. 同名标签多处出现且数值不一致：判不一致，不取首个
+            if (!conflicts.isEmpty()) {
+                r.differences.addAll(conflicts);
+                r.status = Status.MISMATCH; r.detail = "报告同名标签多处数值不一致"; return finish(r);
+            }
+
+            // 8. 核心数字比对（行数、总计、分组小计）
             BigDecimal tol = cfg.tolerance == null ? BigDecimal.ZERO : cfg.tolerance;
             if (truth.rowCount != r.reportedRowCount.longValue()) {
                 r.differences.add("行数: 期望 " + truth.rowCount + " 实际 " + r.reportedRowCount
@@ -774,23 +839,120 @@ public final class DataDeliveryVerifier {
         }
     }
 
-    private static Long findNumberAfterLabel(String text, String label) {
-        BigDecimal d = findDecimalAfterLabels(text, label);
-        return d == null ? null : d.longValue();
+    /** 分组小计只认完整组合标签，不拿裸分组名在全文里找。 */
+    private static String[] subtotalLabels(String group) {
+        return new String[]{group + "小计", group + " 小计", "小计-" + group, "小计 " + group,
+                "小计(" + group + ")", "小计（" + group + "）"};
     }
 
-    private static BigDecimal findDecimalAfterLabels(String text, String... labels) {
-        if (text == null) return null;
-        String[] lines = text.split("\\n");
-        for (String label : labels) {
-            if (label == null || label.isEmpty()) continue;
-            Pattern p = Pattern.compile(Pattern.quote(label) + "[^0-9\\-\\n]{0,8}(-?\\d+(?:\\.\\d+)?)");
-            for (String line : lines) {
-                Matcher m = p.matcher(line);
-                if (m.find()) return parseNumber(m.group(1));
+    /** 报告里要读的四类汇总数字在目标单元格表里的键。 */
+    private static List<String> lookupKeys(Truth truth) {
+        List<String> keys = new ArrayList<String>();
+        keys.add("rowCount");
+        if (truth.valueColumn != null || truth.total != null) keys.add("total");
+        for (String group : truth.subtotals.keySet()) keys.add("subtotal:" + group);
+        return keys;
+    }
+
+    private static String[] labelsFor(String key, Spec cfg) {
+        if ("rowCount".equals(key)) return new String[]{cfg.rowCountLabel, "总行数"};
+        if ("total".equals(key)) return new String[]{cfg.totalLabel, "合计"};
+        return subtotalLabels(key.substring("subtotal:".length()));
+    }
+
+    /** 一个标签的读数：value 是该标签的读数（多处出现时取第一处）；conflict 非空表示多处出现且数值不一致，调用方按不一致处理。 */
+    private static final class LabelReading {
+        BigDecimal value;
+        String conflict;
+    }
+
+    /**
+     * 报告的标签读数索引。只收两种行：行首锚定的「标签 [:：] 数字」整行，以及「标签单元格 | 数字单元格」表格行
+     * （标签后第一个非空单元格必须是纯数字）；标签与数字之间隔了别的文字、数字后面拖了别的文字都不算。
+     * 不提供在整行里找子串的入口，正文里顺带提到的数字碰不上标签。
+     */
+    private static final class LabelIndex {
+        private static final Pattern LABEL_LINE =
+                Pattern.compile("^\\s*(\\S.*?)\\s*[:：]?\\s*(-?\\d+(?:\\.\\d+)?)\\s*$");
+        private static final Pattern PURE_NUMBER = Pattern.compile("-?\\d+(?:\\.\\d+)?");
+        private final Map<String, List<BigDecimal>> hits = new LinkedHashMap<String, List<BigDecimal>>();
+
+        static LabelIndex of(String text) {
+            LabelIndex index = new LabelIndex();
+            if (text != null) for (String line : text.split("\\n")) index.addLine(line);
+            return index;
+        }
+
+        /** 工作表：表头行与数据行都当作结构化行。 */
+        static LabelIndex ofRows(List<String> header, List<List<String>> rows) {
+            LabelIndex index = new LabelIndex();
+            if (header != null) index.addLine(joinCells(header));
+            if (rows != null) for (List<String> row : rows) index.addLine(joinCells(row));
+            return index;
+        }
+
+        private static String joinCells(List<String> cells) {
+            StringBuilder b = new StringBuilder();
+            for (String c : cells) {
+                if (b.length() > 0) b.append(" | ");
+                b.append(c == null ? "" : c);
+            }
+            return b.toString();
+        }
+
+        private void addLine(String line) {
+            if (line.indexOf('|') >= 0) {
+                String[] cells = line.split("\\|", -1);
+                for (int j = 0; j < cells.length - 1; j++) {
+                    String key = key(cells[j]);
+                    if (key.length() == 0 || PURE_NUMBER.matcher(key).matches()) continue;
+                    for (int k = j + 1; k < cells.length; k++) {
+                        String cell = cells[k].trim();
+                        if (cell.length() == 0) continue;
+                        if (PURE_NUMBER.matcher(cell).matches()) record(key, cell);
+                        break;
+                    }
+                }
+            } else {
+                Matcher m = LABEL_LINE.matcher(line);
+                if (m.matches()) record(key(m.group(1)), m.group(2));
             }
         }
-        return null;
+
+        private static String key(String raw) {
+            String k = raw.trim().replaceAll("\\s+", " ");
+            while (k.endsWith(":") || k.endsWith("：")) k = k.substring(0, k.length() - 1).trim();
+            return k;
+        }
+
+        private void record(String key, String number) {
+            BigDecimal v = parseNumber(number);
+            if (v == null) return;
+            List<BigDecimal> values = hits.get(key);
+            if (values == null) { values = new ArrayList<BigDecimal>(); hits.put(key, values); }
+            values.add(v);
+        }
+
+        /** 按优先级取第一个有命中的标签；它多处出现且数值不一致时不退到次优先级标签。 */
+        LabelReading read(String... labels) {
+            LabelReading out = new LabelReading();
+            for (String label : labels) {
+                if (label == null) continue;
+                List<BigDecimal> values = hits.get(key(label));
+                if (values == null || values.isEmpty()) continue;
+                BigDecimal first = values.get(0);
+                for (BigDecimal v : values) {
+                    if (v.compareTo(first) == 0) continue;
+                    out.value = first;
+                    out.conflict = "标签「" + key(label) + "」出现 " + values.size() + " 处且数值不一致: "
+                            + decimalText(first) + " / " + decimalText(v);
+                    return out;
+                }
+                out.value = first;
+                return out;
+            }
+            return out;
+        }
     }
 
     private static String decimalText(BigDecimal v) { return v == null ? null : v.stripTrailingZeros().toPlainString(); }
