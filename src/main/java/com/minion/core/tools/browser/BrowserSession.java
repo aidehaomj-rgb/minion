@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.ToolArguments;
+import com.minion.core.tools.browser.cursor.BrowserAgentActionHub;
 
 /**
  * 浏览器会话:懒启动 Chrome、封装 CDP 命令、网络/console 事件查询。
@@ -135,6 +136,10 @@ public class BrowserSession {
                 }
             }, new ThreadPoolExecutor.DiscardOldestPolicy());
     private volatile boolean closed;
+    /** 工作区可视化光标的动作事件流（2026-12-23）：真实动作链路上只发元数据，发射不抛异常、不等订阅方 */
+    private final BrowserAgentActionHub agentActions = new BrowserAgentActionHub();
+    /** 当前这一次动作的发射句柄；动作方法都在会话锁里串行跑，普通字段就够。没有动作时是空句柄 */
+    private BrowserAgentActionHub.Action cursorAction = BrowserAgentActionHub.Action.none();
     /** 站点策略 / 危险动作（tools.json 的 browser.allowedOrigins / deniedOrigins / dangerousPatterns；BR8）。默认 = 没有任何限制 */
     private volatile BrowserPolicy policy = BrowserPolicy.none();
     /** 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。公开方法都是 synchronized 的，普通字段就够 */
@@ -705,6 +710,7 @@ public class BrowserSession {
     /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome；清掉 HUD 监听与回执线程 */
     public synchronized void close() {
         closed = true;
+        try { agentActions.close("会话关闭"); } catch (RuntimeException ignored) { /* 可视化收尾失败不影响断开 */ }
         synchronized (activityLock) {
             activityListeners.clear();
             if (activityThrottle != null) { activityThrottle.close(); activityThrottle = null; }
@@ -722,6 +728,9 @@ public class BrowserSession {
 
     /** 写动作后的局部回执缩略图（内存、有界） */
     public BrowserReceiptThumbnails.Store receiptThumbnails() { return receiptThumbnails; }
+
+    /** 工作区可视化光标的动作事件 hub（界面订阅 / 人工接管入口都在它上面；纯内存，不连浏览器） */
+    public BrowserAgentActionHub agentActions() { return agentActions; }
 
     /** 面板可见时挂活动监听（HUD 用）；不可见 / 关闭时摘掉，不能泄漏监听或线程 */
     public void addActivityListener(ActivityListener listener) {
