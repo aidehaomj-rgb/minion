@@ -24,3 +24,11 @@
 4. **权限规则落盘**（§10.3）：确认弹窗"允许并写规则"按作用域写
    `{workspace}/.minion/settings.json` permissions.allow（RuleWriter 原子写）；
    `permissions.managedOnly` 策略层只读不可写。
+
+## 默认值收紧记录
+
+与上表方向相反的一类：出厂默认从「允许」改为「关闭」，不属于例外，记在这里备查。
+
+| 键 | 旧默认 | 新默认 | 理由 | 升级影响 |
+|---|---|---|---|---|
+| `skills.shellInjection` | `true` | **`false`**（随 2.4.34 发布，2026-12-23 补记） | Shell 注入默认关闭更安全 | 存量非插件技能里的 `!` 内联 shell 升级后默认被拒；用户显式开启（`skills.shellInjection=true`）后仍要过来源限制（插件 / MCP 来源的技能禁止）、Shell 分析器、权限确认与 §10.9 信任复核 |
