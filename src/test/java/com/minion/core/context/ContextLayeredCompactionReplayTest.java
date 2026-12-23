@@ -89,6 +89,7 @@ public class ContextLayeredCompactionReplayTest {
             cfg.layeredFullTriggerTokens = 18000;
             cm.applySessionContextConfig(cfg);
             cm.configureLayeredSession(sessionId, ledger, root);
+            cm.setExternalReadbackAvailable(true);   // 这段上下文有读回入口；没有入口时默认不外置
 
             LayeredCompactor.Options opts = cm.layeredOptions();
             opts.keepRecentMessages = 16;

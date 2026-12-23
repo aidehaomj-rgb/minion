@@ -43,6 +43,7 @@ public class ContextToolBudgetTest {
         ContextManager cm = new ContextManager(100000, 0.8, 20, null, 0);
         cm.applySessionContextConfig(cfg);
         cm.configureLayeredSession("sess-budget", null, root);
+        cm.setExternalReadbackAvailable(true);   // 这段上下文有模型可调用的读回入口（界面装配由 AgentLoop 绑定）；没有入口时默认不外置，见 HeadlessToolBudgetWithoutReadbackTest
 
         List<ToolBudgetPolicy.ToolOutputItem> items = new ArrayList<ToolBudgetPolicy.ToolOutputItem>();
         List<String> originals = new ArrayList<String>();
@@ -96,6 +97,7 @@ public class ContextToolBudgetTest {
         ContextManager live = new ContextManager(100000, 0.8, 20, null, 0);
         live.applySessionContextConfig(cfg);
         live.configureLayeredSession("sess-budget", null, root);
+        live.setExternalReadbackAvailable(true);
         List<Message> hist = new ArrayList<Message>();
         Message a = Message.assistant("调用工具");
         List<ToolCall> calls = new ArrayList<ToolCall>();
@@ -211,6 +213,7 @@ public class ContextToolBudgetTest {
     @Test public void backgroundDeltaProjectionOnlyCarriesIncrementAndLatestCursor() {
         ContextManager cm = new ContextManager(100000, 0.8, 20, null, 0);
         cm.configureLayeredSession("sess-proj", null, temp.getRoot().toPath());
+        cm.setExternalReadbackAvailable(true);
         StringBuilder fullLog = new StringBuilder();
         long cursor = 0;
         String prevContent = null;

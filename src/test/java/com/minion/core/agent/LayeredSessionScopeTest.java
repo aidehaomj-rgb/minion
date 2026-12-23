@@ -194,47 +194,112 @@ public class LayeredSessionScopeTest {
         assertTrue(memory.execute(readArgs(restored.handle)).ok);
     }
 
-    private static JsonObject childReceipt(FakeLlmClient childLlm) {
+    /** 带工具结果的那次请求里，工具消息的正文（没有则为 null）。 */
+    private static String childToolWire(FakeLlmClient childLlm) {
         if (childLlm.requests.size() < 2) return null;
         for (Message m : childLlm.requests.get(1).messages)
-            if (m.role == Message.Role.TOOL && m.content != null && m.content.startsWith(ToolBudgetPolicy.META_BEGIN))
-                return ToolBudgetPolicy.parseReceipt(m.content);
+            if (m.role == Message.Role.TOOL) return m.content;
         return null;
     }
 
-    private static FakeLlmClient runChild(Path dir, Config config, ContextManager root) throws Exception {
+    private static boolean listsTool(FakeLlmClient childLlm, String tool) {
+        for (JsonObject schema : childLlm.lastRequestTools)
+            if (tool.equals(schema.getAsJsonObject("function").get("name").getAsString())) return true;
+        return false;
+    }
+
+    private static int fileCount(Path dir) throws Exception {
+        if (!Files.isDirectory(dir)) return 0;
+        int n = 0;
+        try (java.nio.file.DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
+            for (Path ignored : ds) n++;
+        }
+        return n;
+    }
+
+    /** 起一个子 Agent：注册表 = BigOutput（+ 可选的根会话那份已绑定读回来源的 Memory）；run 之前可先做一步装配。 */
+    private static FakeLlmClient runChild(Path dir, Rig rig, boolean withRootMemory, boolean taskStyle,
+                                          java.util.function.Consumer<SubAgentLoop> beforeRun) throws Exception {
         ToolRegistry childRegistry = new ToolRegistry();
         childRegistry.register(new BigOutputTool("CHILD_BIG_TOKEN"));
+        if (withRootMemory) childRegistry.register(rig.memory());
         FakeLlmClient childLlm = new FakeLlmClient();
         ToolCall call = new ToolCall(); call.id = "c1"; call.name = "BigOutput"; call.arguments = "{}";
         childLlm.addTurnWithTools(Collections.singletonList(call), null);
         childLlm.addTurn("子任务完成");
         SubAgentLoop sub = new SubAgentLoop("系统", "子任务", dir.toString(), childLlm, childRegistry,
-                new ConfirmGate(config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
-        if (root != null) sub.inheritToolBudget(root);
+                new ConfirmGate(rig.config, new FakeConfirmUi(ConfirmUi.Decision.APPROVE)), new RecordingUi());
+        sub.inheritToolBudget(rig.cm);
         sub.setContextWindow(100000, 0.8);                             // 新建上下文管理器之后仍带着根任务的预算口径
+        if (taskStyle)                                                 // 与 ChildOrchestrationFacade 一致：预算先继承，工具策略后给
+            sub.setExecutionScope(new Workspace(dir.toString()), new TaskState(), "child-1", new AgentToolPolicy(false, ""));
+        if (beforeRun != null) beforeRun.accept(sub);
         sub.run();
         return childLlm;
     }
 
-    @Test public void childAgentInheritsTheRootToolBudgetScopeOnlyWhenEnabled() throws Exception {
+    private static void assertTruncatedWithoutHandle(FakeLlmClient childLlm, Rig rig, String label) throws Exception {
+        String wire = childToolWire(childLlm);
+        assertNotNull(label + ": 应有工具消息", wire);
+        JsonObject receipt = ToolBudgetPolicy.parseReceipt(wire);
+        assertNotNull(label + ": 大结果仍要有截断回执: " + wire, receipt);
+        assertEquals(label + ": 没有读回入口就不给句柄: " + wire, "", receipt.get("handle").getAsString());
+        assertTrue(label + ": 回执要写明读不回: " + wire, wire.contains("读不回"));
+        assertTrue(label + ": 仍截到预算内: " + wire.length(), wire.length() <= rig.cm.toolBudgetPolicy().effectiveSingleMaxChars());
+        assertEquals(label + ": 没有读回入口就不写外置文件", 0, fileCount(rig.cm.externalToolResultStore().sessionDir()));
+    }
+
+    /** 子 Agent 发给模型的工具清单里没有读回入口（生产现状）→ 大结果只截到预算内：不外置、不给句柄、不写外置文件。 */
+    @Test public void childAgentWhoseToolListLacksTheReadbackEntryIsTruncatedWithoutExternalizing() throws Exception {
         Path on = tmp.newFolder().toPath();
         Rig rigOn = new Rig(on, true);
-        FakeLlmClient childLlm = runChild(on, rigOn.config, rigOn.cm);
-        JsonObject receipt = childReceipt(childLlm);
-        assertNotNull("子 Agent 的大结果按根任务的预算外置", receipt);
-        String handle = receipt.get("handle").getAsString();
-        assertFalse(receipt.toString(), handle.isEmpty());
-        ExternalToolResultStore.ReadResult back = rigOn.cm.readToolResultSegment(rigOn.session.id, handle, 0, 20000);
-        assertTrue("子 Agent 的句柄落在根会话目录，经根会话读得回: " + back.message, back.ok);
-        assertTrue(back.content.contains("CHILD_BIG_TOKEN"));
-        assertEquals(receipt.get("totalChars").getAsInt(), back.totalChars);
+        assertTrue(rigOn.cm.toolBudgetLiveEnabled());
 
+        // 子任务式装配：注册表里没有 Memory
+        FakeLlmClient taskStyle = runChild(on, rigOn, false, true, null);
+        assertFalse("子任务的清单里没有 Memory", listsTool(taskStyle, "Memory"));
+        assertTruncatedWithoutHandle(taskStyle, rigOn, "子任务式");
+
+        // 技能 fork 式装配：技能把 memory 列进 allowed-tools 时，forkRegistry 会把根会话那份已绑定的 Memory 放进注册表，
+        // 但子 Agent 的工具策略（AgentToolPolicy.BLOCKED）照样把它挡在发给模型的清单外——仍然算没有入口
+        FakeLlmClient forkStyle = runChild(on, rigOn, true, false, null);
+        assertFalse("fork 的清单里也没有 Memory", listsTool(forkStyle, "Memory"));
+        assertTruncatedWithoutHandle(forkStyle, rigOn, "技能 fork 式");
+
+        // 开关默认关：照旧不外置
         Path off = tmp.newFolder().toPath();
         Rig rigOff = new Rig(off, false);
-        FakeLlmClient childOff = runChild(off, rigOff.config, rigOff.cm);
-        JsonObject offReceipt = childReceipt(childOff);
-        assertTrue("开关默认关：子 Agent 不外置、不给句柄",
-                offReceipt == null || offReceipt.get("handle").getAsString().isEmpty());
+        String wireOff = childToolWire(runChild(off, rigOff, false, true, null));
+        assertTrue("开关关着时不给句柄", wireOff == null || !wireOff.contains(ToolBudgetPolicy.META_BEGIN)
+                || ToolBudgetPolicy.parseReceipt(wireOff).get("handle").getAsString().isEmpty());
+    }
+
+    /** 子 Agent 的上下文被确认「清单里有读回入口」之后才外置：落在外置作用域（根会话目录）里，经那份已绑定的 Memory 读得回。
+     *  现有装配没有哪条路会给子 Agent 这个入口（AgentToolPolicy 屏蔽 memory，且该类不可继承），所以按 SubAgentLoopTest 的先例
+     *  用反射拿到子 Agent 的上下文管理器、经生产 setter 置可用标志——模拟将来某条装配确认清单里有入口之后的做法。 */
+    @Test public void childAgentExternalizesIntoTheSharedScopeOnlyOnceItsContextHasTheReadbackEntry() throws Exception {
+        Path on = tmp.newFolder().toPath();
+        Rig rig = new Rig(on, true);
+        FakeLlmClient childLlm = runChild(on, rig, true, false, sub -> {
+            try {
+                java.lang.reflect.Field field = SubAgentLoop.class.getDeclaredField("context");
+                field.setAccessible(true);
+                ContextManager childContext = (ContextManager) field.get(sub);
+                assertFalse("子 Agent 的上下文默认没有读回入口", childContext.externalReadbackAvailable());
+                childContext.setExternalReadbackAvailable(true);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        String wire = childToolWire(childLlm);
+        JsonObject receipt = ToolBudgetPolicy.parseReceipt(wire);
+        assertNotNull(wire, receipt);
+        String handle = receipt.get("handle").getAsString();
+        assertFalse(wire, handle.isEmpty());
+        Path sessionDir = rig.cm.externalToolResultStore().sessionDir();
+        assertTrue("句柄落在外置作用域（根会话目录）", Files.exists(sessionDir.resolve(handle + ".txt")));
+        ToolResult back = rig.memory().execute(readArgs(handle));
+        assertTrue(back.output, back.ok);
+        assertTrue(back.output.contains("CHILD_BIG_TOKEN"));
     }
 }

@@ -250,7 +250,7 @@ public final class ToolBudgetPolicy {
         meta.addProperty("budgetScope", scope);
         meta.addProperty("tokenSource", tokenSrc);
         noteStoredCut(meta, full, ext);
-        String whole = receipt(meta);
+        String whole = receipt(meta) + (handle.isEmpty() ? "\n" + NO_READBACK_NOTE.trim() : "");
         if (whole.length() <= charBudget) return whole;
 
         JsonObject slim = new JsonObject();
@@ -329,10 +329,17 @@ public final class ToolBudgetPolicy {
         StringBuilder sb = new StringBuilder(META_BEGIN.length() + 320 + head + tail + 32);
         sb.append(META_BEGIN).append(meta.toString()).append(META_END).append('\n');
         if (storedCut) sb.append("[落盘时已按单文件上限截断：按句柄可读 ").append(readable).append(" 字符，原文 ").append(total).append(" 字符]\n");
+        boolean hasHandle = ext != null && ext.ok;
+        // 没有句柄、又没有「头尾之间」可以夹提示时单独写一行：模型不会以为还能读回
+        if (!hasHandle && tail == 0) sb.append(NO_READBACK_NOTE);
         if (head > 0) sb.append(headText);
-        if (tail > 0) { if (head > 0) sb.append(ext != null && ext.ok ? READBACK_HINT : "\n[...中间省略（原文未能外置，读不回）...]\n"); sb.append(tailText); }
+        if (tail > 0) { if (head > 0) sb.append(hasHandle ? READBACK_HINT : NO_READBACK_HINT); sb.append(tailText); }
         return sb.toString();
     }
+
+    /** 没有句柄时的两种写法（当前上下文没有读回入口，或外置失败）：头尾之间夹一句，或没有预览时单独一行。 */
+    static final String NO_READBACK_HINT = "\n[...中间省略（原文未能外置，读不回）...]\n";
+    static final String NO_READBACK_NOTE = "[原文未能外置，读不回]\n";
 
     /** 回执里给模型的读回指引：只有外置成功（有句柄）的回执才写。 */
     static final String READBACK_HINT =

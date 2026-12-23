@@ -731,6 +731,9 @@ public class ContextManager {
     private volatile LayeredCompactor.Options layeredOptions = new LayeredCompactor.Options();
     private volatile boolean layeredCompactionEnabled;
     private volatile ExternalToolResultStore externalToolResultStore;
+    /** 当前上下文有没有模型可调用的读回入口（Memory 工具的 read_tool_result）。默认没有；宿主绑定读回入口时才置为有。
+     *  没有入口就不外置——句柄给了模型也读不回，退回不外置的截断。 */
+    private volatile boolean externalReadbackAvailable;
     private volatile java.nio.file.Path externalWorkspaceRoot;
     private volatile com.minion.core.agent.ActionLedger layeredLedger;
     private volatile java.util.function.Supplier<com.minion.core.agent.ActionLedger> layeredLedgerSupplier;
@@ -777,6 +780,19 @@ public class ContextManager {
     }
 
     public ExternalToolResultStore externalToolResultStore() { return externalToolResultStore; }
+
+    public void setExternalReadbackAvailable(boolean available) {
+        if (externalReadbackAvailable == available) return;
+        externalReadbackAvailable = available;
+        projectionEpoch.incrementAndGet();   // 外置与否会改变投影，旧缓存作废
+    }
+
+    public boolean externalReadbackAvailable() { return externalReadbackAvailable; }
+
+    /** 外置时交给预算策略的存储：没有读回入口就给 null（预算策略退回不外置的截断，不写文件、不给句柄）。 */
+    private ExternalToolResultStore storeForExternalize() {
+        return externalReadbackAvailable ? externalToolResultStore : null;
+    }
 
     /** 惰性提供 P0 ActionLedger（只在分层压缩真正开启时解析，默认关闭路径绝不触碰账本文件）。 */
     public void setLayeredLedgerSupplier(java.util.function.Supplier<com.minion.core.agent.ActionLedger> supplier) {
@@ -825,7 +841,7 @@ public class ContextManager {
 
     /** 直接调用即生效的批次预算入口（不受 live 接线开关影响，但尊重 policy 内 tier/预算数值）。 */
     public ToolBudgetPolicy.BudgetedBatch budgetToolBatch(List<ToolBudgetPolicy.ToolOutputItem> items, String tokenSource) {
-        return toolBudgetPolicy.copy(true).apply(items, externalToolResultStore,
+        return toolBudgetPolicy.copy(true).apply(items, storeForExternalize(),
                 tokenSource == null ? tokenSourceForBudget() : tokenSource);
     }
 
@@ -836,7 +852,7 @@ public class ContextManager {
     /** 对 role=TOOL 消息列表应用单次+批次预算，返回预算后的消息副本。 */
     public List<Message> budgetToolResultMessages(List<Message> toolMessages) {
         ToolBudgetPolicy policy = toolBudgetPolicy.copy(true);
-        return policy.applyToMessages(toolMessages, externalToolResultStore, tokenSourceForBudget());
+        return policy.applyToMessages(toolMessages, storeForExternalize(), tokenSourceForBudget());
     }
 
     /** 授权分段读回外置原文：跨 sessionId 或未绑定存储一律拒绝（返回 ok=false 且 content 为空）。 */
@@ -848,7 +864,7 @@ public class ContextManager {
     }
 
     public List<Message> microCompactLayered(List<Message> messages) {
-        LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, externalToolResultStore);
+        LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, storeForExternalize());
         LayeredCompactor.Result r = compactor.microCompact(messages, layeredOptions);
         lastLayeredResult = r;
         lastCompressAttempted = true;
@@ -866,7 +882,7 @@ public class ContextManager {
     }
 
     public List<Message> compressLayered(List<Message> messages, String taskState, String objective, boolean forceFull) {
-        LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, externalToolResultStore);
+        LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, storeForExternalize());
         java.util.function.Supplier<LayeredCompactor.LayeredFacts> live = layeredFactsSupplier;
         LayeredCompactor.LayeredFacts facts = null;
         if (extraLayeredFacts != null || live != null) {
@@ -922,7 +938,7 @@ public class ContextManager {
             int keepOut = Math.min(out.length(), Math.max(0, (bodyBudget - tailAllowance) * 3 / 4));
             int keepErr = Math.min(err.length(), Math.max(0, (bodyBudget - tailAllowance) - keepOut));
             omittedChars = (out.length() - keepOut) + (err.length() - keepErr);
-            ExternalToolResultStore store = externalToolResultStore;
+            ExternalToolResultStore store = storeForExternalize();
             if (store != null && store.sessionId().equals(layeredSessionId)) {
                 ExternalToolResultStore.ExternalResult ext = store.externalize(("[stdout]\n" + out + "\n[stderr]\n" + err), "ProcessOutputDelta");
                 if (ext.ok) head.addProperty("overflowHandle", ext.handle);

@@ -111,6 +111,7 @@ public class ContextExternalHandleStabilityTest {
         ContextManager cm = new ContextManager(200000, 0.8, 24, null, 0);
         cm.applySessionContextConfig(cfg);
         cm.configureLayeredSession("sess-stable", null, root);
+        cm.setExternalReadbackAvailable(true);   // 这段上下文有模型可调用的读回入口（界面装配由 AgentLoop 绑定）；没有入口时默认不外置，见 HeadlessToolBudgetWithoutReadbackTest
 
         List<Message> history = new ArrayList<Message>();
         history.add(Message.realUser("任务"));

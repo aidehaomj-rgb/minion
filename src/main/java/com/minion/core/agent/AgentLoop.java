@@ -1373,12 +1373,14 @@ public class AgentLoop {
         return text.length() <= 200 ? text : text.substring(0, 200) + "…";
     }
 
-    /** 模型读回外置工具结果的入口（Memory 工具）：只认当前会话作用域内的句柄，会话号每次调用时现取。 */
+    /** 模型读回外置工具结果的入口（Memory 工具）：只认当前会话作用域内的句柄，会话号每次调用时现取。
+     *  绑定成功才置「有读回入口」：之后上下文管理器才外置。注册表里没有 Memory（无界面路径）就不绑定，开了预算也只截断不外置。 */
     private void bindExternalResultReader() {
         Tool memoryTool = registry == null ? null : registry.get("Memory");
         if (!(memoryTool instanceof com.minion.core.tools.context.MemoryTool) || contextManager == null) return;
         ((com.minion.core.tools.context.MemoryTool) memoryTool).bindExternalResults(
                 (handle, offset, maxChars) -> contextManager.readToolResultSegment(session.id, handle, offset, maxChars));
+        contextManager.setExternalReadbackAvailable(true);
     }
 
     public void restoreWorktreeScope() { sessionLifecycle.restoreWorktreeScope(); }
