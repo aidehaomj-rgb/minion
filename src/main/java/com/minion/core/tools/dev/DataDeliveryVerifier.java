@@ -2,6 +2,7 @@ package com.minion.core.tools.dev;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.minion.core.agent.TableFacts;
 import com.minion.core.tools.db.SqlGuard;
 import org.w3c.dom.Document;
@@ -351,6 +352,83 @@ public final class DataDeliveryVerifier {
         try { return new BigDecimal(s); } catch (NumberFormatException e) { return null; }
     }
 
+    // ==================== 模型入口的核验规格与回执 ====================
+
+    /** 核验规格写法（ArtifactVerification action=data 的 expectedText）。 */
+    public static final String SPEC_USAGE = "expectedText 须给出数据核验规格：期望值形式「行数=4;总计=161;华东=121;华南=40」"
+            + "（分组写组名，报告里须有「组名小计」行），或独立真值形式「csv:源表.csv,数值列[,分组列]」；可加「sheet=工作表名」。";
+
+    /**
+     * 把模型入口的规格文本变成独立真值：调用方给的行数 / 总计 / 分组小计期望值，或从源 CSV 现算。
+     * 规格缺失或写不准时抛参数异常并带上写法说明，不退化成「只看文件在不在」。
+     *
+     * @param resolveSource 把 CSV 路径解析成可读文件（工作区边界由调用方在这里校验）
+     */
+    public static Truth truthFromSpec(String spec, java.util.function.Function<String, Path> resolveSource) throws Exception {
+        if (spec == null || spec.trim().isEmpty()) throw new IllegalArgumentException(SPEC_USAGE);
+        String text = spec.trim();
+        if (text.regionMatches(true, 0, "csv:", 0, 4)) {
+            String[] parts = text.substring(4).replaceAll("[;；\\s]+$", "").split("[,，]", -1);
+            if (parts.length < 2 || parts[0].trim().isEmpty() || parts[1].trim().isEmpty())
+                throw new IllegalArgumentException(SPEC_USAGE);
+            return truthFromCsv(resolveSource.apply(parts[0].trim()), parts[1].trim(),
+                    parts.length > 2 && !parts[2].trim().isEmpty() ? parts[2].trim() : null);
+        }
+        Truth t = new Truth();
+        t.truthSource = "EXPECTATION";
+        boolean rows = false;
+        for (String token : text.split("[;；\n]")) {
+            String item = token.trim();
+            if (item.isEmpty()) continue;
+            int eq = item.indexOf('=');
+            if (eq <= 0 || eq == item.length() - 1)
+                throw new IllegalArgumentException("规格项须为「标签=数值」: " + item + "。" + SPEC_USAGE);
+            String label = item.substring(0, eq).trim();
+            BigDecimal value = parseNumber(item.substring(eq + 1).trim());
+            if (value == null) throw new IllegalArgumentException("规格值须是数字: " + item + "。" + SPEC_USAGE);
+            if ("行数".equals(label) || "总行数".equals(label) || "rows".equalsIgnoreCase(label)) {
+                if (value.stripTrailingZeros().scale() > 0) throw new IllegalArgumentException("行数须是整数: " + item);
+                t.rowCount = value.longValue();
+                rows = true;
+            } else if ("总计".equals(label) || "合计".equals(label) || "total".equalsIgnoreCase(label)) {
+                t.total = value;
+            } else {
+                if (t.subtotals.containsKey(label)) throw new IllegalArgumentException("规格里分组重复: " + label);
+                t.subtotals.put(label, value);
+            }
+        }
+        if (!rows) throw new IllegalArgumentException("规格须给出行数（行数=N）。" + SPEC_USAGE);
+        return t;
+    }
+
+    /** 工具回执里的数据核验结果。 */
+    public static final class DataCheck {
+        public String status, path, sha256;
+        public boolean verified() { return "VERIFIED".equals(status); }
+    }
+
+    /** 从 ArtifactVerification 的 action=data 回执取数据核验结果；不是这种回执或读不出时返回 null。 */
+    public static DataCheck dataCheckOf(String tool, String args, String output) {
+        if (!"ArtifactVerification".equals(tool) || args == null || output == null) return null;
+        try {
+            JsonObject call = new JsonParser().parseString(args).getAsJsonObject();
+            if (!call.has("action") || !call.get("action").isJsonPrimitive()
+                    || !"data".equals(call.get("action").getAsString())) return null;
+            JsonObject facts = new JsonParser().parseString(output).getAsJsonObject().getAsJsonObject("facts");
+            JsonObject data = facts == null ? null : facts.getAsJsonObject("data");
+            if (data == null || !data.has("status") || !data.get("status").isJsonPrimitive()) return null;
+            DataCheck out = new DataCheck();
+            out.status = data.get("status").getAsString();
+            out.path = primitive(facts, "path");
+            out.sha256 = primitive(facts, "sha256");
+            return out;
+        } catch (RuntimeException unreadable) { return null; }
+    }
+
+    private static String primitive(JsonObject o, String key) {
+        return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : "";
+    }
+
     // ==================== 产物核验 ====================
 
     public static Report verifyArtifact(Truth truth, Path artifact, Spec spec) {
@@ -576,7 +654,7 @@ public final class DataDeliveryVerifier {
                 missing(r, "报告未找到行数数字（标签 " + cfg.rowCountLabel + " 或 总行数" + how + "）");
             if ((truth.valueColumn != null || truth.total != null) && r.reportedTotal == null)
                 missing(r, "报告未找到总计数字（标签 " + cfg.totalLabel + " 或 合计" + how + "）");
-            if (cfg.requireSubtotalsInReport && truth.groupColumn != null && !truth.subtotals.isEmpty()) {
+            if (cfg.requireSubtotalsInReport && !truth.subtotals.isEmpty()) {
                 for (Map.Entry<String, String> e : r.reportedSubtotals.entrySet())
                     if (e.getValue() == null) missing(r, "报告缺少分组 [" + e.getKey() + "] 小计数字（标签须是 " + e.getKey()
                             + "小计 等完整组合标签，不认裸分组名" + how + "）");

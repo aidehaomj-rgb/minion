@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.minion.core.tools.dev.DataDeliveryVerifier;
 import com.minion.core.tools.dev.SourceVersion;
 
 import java.nio.file.Paths;
@@ -62,6 +63,19 @@ final class CompletionEvidence {
         String mutationTool=null;
         JsonObject mutationArgs=null;
         boolean failed=false;
+        // 数据核验（ArtifactVerification action=data）按产物路径记每个版本的结果。做过数据核验的产物，当前版本
+        // 没有全部 VERIFIED 的数据核验回执，就不能凭别的成果核验回执算完成：核过没过、或核过之后又改过，都还是待核验。
+        Map<String,Map<String,Boolean>> dataChecks=new HashMap<String,Map<String,Boolean>>();
+        for(StopGate.Receipt r:receipts) {
+            if(!Objects.equals(r.revision,revision))continue;
+            DataDeliveryVerifier.DataCheck check=DataDeliveryVerifier.dataCheckOf(r.tool,r.args,r.output);
+            if(check==null||check.path.isEmpty()||check.sha256.isEmpty())continue;
+            String dataKey=key(check.path,check.sha256);
+            Map<String,Boolean> versions=dataChecks.get(dataKey.substring(0,dataKey.indexOf('\n')));
+            if(versions==null){versions=new HashMap<String,Boolean>();dataChecks.put(dataKey.substring(0,dataKey.indexOf('\n')),versions);}
+            Boolean prior=versions.get(check.sha256);
+            versions.put(check.sha256,Boolean.valueOf(check.verified()&&(prior==null||prior.booleanValue())));
+        }
         for(StopGate.Receipt r:receipts) {
             if(!Objects.equals(r.revision,revision))continue;
             if(!r.ok) {
@@ -80,6 +94,12 @@ final class CompletionEvidence {
                     failed=false;checked.clear();
                 }
                 if(!"ArtifactVerification".equals(r.tool))continue;
+                DataDeliveryVerifier.DataCheck dataCheck=DataDeliveryVerifier.dataCheckOf(r.tool,r.args,r.output);
+                if(dataCheck!=null) {
+                    if(dataCheck.verified()&&!dataCheck.path.isEmpty()&&!dataCheck.sha256.isEmpty())
+                        checked.put(key(dataCheck.path,dataCheck.sha256),r);
+                    continue;
+                }
                 String action=string(args,"action");
                 if(!Arrays.asList("docx","xlsx").contains(action)||!args.has("officeChecks")
                         ||args.getAsJsonArray("officeChecks").size()==0)continue;
@@ -110,7 +130,11 @@ final class CompletionEvidence {
             boolean allCovered=true;
             for(JsonElement item:checkpoints) {
                 JsonObject file=item.getAsJsonObject();
-                StopGate.Receipt verified=checked.get(key(file,"recordedSha256"));
+                String fileKey=key(file,"recordedSha256"),pathKey=fileKey.substring(0,fileKey.indexOf('\n'));
+                // 做过数据核验的产物：当前版本的数据核验没全部通过，别的成果核验回执也不能替它作数
+                Map<String,Boolean> dataVersions=dataChecks.get(pathKey);
+                boolean dataPending=dataVersions!=null&&!Boolean.TRUE.equals(dataVersions.get(string(file,"recordedSha256")));
+                StopGate.Receipt verified=dataPending?null:checked.get(fileKey);
                 int rule=hashRule(acceptance,file);
                 String path=string(file,"path");
                 boolean reread=allowReadProof&&currentReadPaths!=null&&currentReadPaths.contains(path);
@@ -161,10 +185,14 @@ final class CompletionEvidence {
     }
 
     private static String key(JsonObject file,String hashKey) {
+        return key(string(file,"path"),string(file,hashKey));
+    }
+
+    private static String key(String path,String hash) {
         try {
-            return com.minion.core.tools.PathIdentity.canonical(Paths.get(string(file,"path")))+"\n"+string(file,hashKey);
+            return com.minion.core.tools.PathIdentity.canonical(Paths.get(path))+"\n"+hash;
         } catch(Exception invalid) {
-            return Paths.get(string(file,"path")).toAbsolutePath().normalize()+"\n"+string(file,hashKey);
+            return Paths.get(path).toAbsolutePath().normalize()+"\n"+hash;
         }
     }
 

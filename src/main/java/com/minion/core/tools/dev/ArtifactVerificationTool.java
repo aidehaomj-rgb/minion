@@ -24,20 +24,20 @@ public final class ArtifactVerificationTool implements Tool {
         this.workspace=Objects.requireNonNull(workspace,"workspace");this.browser=browser;this.allowedHttp=Objects.requireNonNull(allowedHttp,"allowedHttp");
     }
     @Override public String name(){return "ArtifactVerification";}
-    @Override public String description(){return "成果分层验证：file=稳定文件+SHA256（非业务正确/可运行）；docx/xlsx=officeChecks OOXML文本/表格/单元格断言（非Word分页/Excel重算，公式缓存仅存储证据）；screenshotPath=可选浏览器PNG新文件证据；image=PNG/SVG尺寸（字体/溢出unknown）；executable=目标头部（未运行）；http=实际受限GET（非浏览器）；webpage=启用浏览器实际导航、可见断言、可选带回执click及本次console/失败请求。默认仅loopback HTTP，不跟重定向。";}
+    @Override public String description(){return "成果分层验证：file=稳定文件+SHA256（非业务正确/可运行）；docx/xlsx=officeChecks OOXML文本/表格/单元格断言（非Word分页/Excel重算，公式缓存仅存储证据）；screenshotPath=可选浏览器PNG新文件证据；image=PNG/SVG尺寸（字体/溢出unknown）；executable=目标头部（未运行）；http=实际受限GET（非浏览器）；webpage=启用浏览器实际导航、可见断言、可选带回执click及本次console/失败请求；data=行数/总计/小计与独立真值（期望值或源CSV现算）逐项核对，规格写expectedText。默认仅loopback HTTP，不跟重定向。";}
     @Override public JsonObject schema(){
         JsonObject s=SchemaGenerator.objectSchema("交付物真实核验",new String[]{"action","path","url","expectedText","sha256","platform","architecture"},new String[]{"action"});
-        JsonObject p=s.getAsJsonObject("properties"); JsonArray actions=new JsonArray(); for(String a:Arrays.asList("file","image","executable","docx","xlsx","http","webpage"))actions.add(a);p.getAsJsonObject("action").add("enum",actions);
+        JsonObject p=s.getAsJsonObject("properties"); JsonArray actions=new JsonArray(); for(String a:Arrays.asList("file","image","executable","docx","xlsx","data","http","webpage"))actions.add(a);p.getAsJsonObject("action").add("enum",actions);
         for(String k:Arrays.asList("stableMs","timeoutMs","observeMs","width","height")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
-        JsonObject checks=new JsonObject();checks.addProperty("type","array");JsonObject check=SchemaGenerator.objectSchema("页面唯一可见断言",new String[]{"selector","frameSelector","expectedText"},new String[]{"selector"});checks.add("items",check);p.add("checks",checks);
-        JsonObject interaction=SchemaGenerator.objectSchema("授权页面的可选点击与回执；已满足不重放",new String[]{"selector","frameSelector","receiptSelector","receiptText"},new String[]{"selector","receiptSelector"});p.add("interaction",interaction);
+        JsonObject checks=new JsonObject();checks.addProperty("type","array");JsonObject check=SchemaGenerator.objectSchema("唯一可见断言",new String[]{"selector","frameSelector","expectedText"},new String[]{"selector"});checks.add("items",check);p.add("checks",checks);
+        JsonObject interaction=SchemaGenerator.objectSchema("授权页面可选点击与回执；已满足不重放",new String[]{"selector","frameSelector","receiptSelector","receiptText"},new String[]{"selector","receiptSelector"});p.add("interaction",interaction);
         JsonObject office=new JsonObject();office.addProperty("type","array");office.addProperty("minItems",1);office.addProperty("maxItems",100);
-        JsonObject oc=SchemaGenerator.objectSchema("DOCX 文本断言；XLSX 单元格原始值/公式缓存证据（非重算）",new String[]{"expectedText","sheet","cell","expectedValue","formulaCache"},new String[]{});
+        JsonObject oc=SchemaGenerator.objectSchema("DOCX文本/XLSX单元格断言（非重算）",new String[]{"expectedText","sheet","cell","expectedValue","formulaCache"},new String[]{});
         for(String k:Arrays.asList("table","row","column")){JsonObject n=new JsonObject();n.addProperty("type","integer");n.addProperty("minimum",0);oc.getAsJsonObject("properties").add(k,n);}office.add("items",oc);p.add("officeChecks",office);
-        JsonObject shot=new JsonObject();shot.addProperty("type","string");shot.addProperty("description","仅webpage：工作区内不存在的PNG路径，不覆盖；截图非布局正确证明");p.add("screenshotPath",shot);return s;
+        JsonObject shot=new JsonObject();shot.addProperty("type","string");shot.addProperty("description","仅webpage：工作区内新PNG路径，不覆盖；非布局正确证明");p.add("screenshotPath",shot);return s;
     }
     /** 仅这些动作不接触网络/浏览器/进程，也不写文件。HTTP不自动加入只读子Agent白名单。 */
-    public static boolean readOnlyAction(String action){return Arrays.asList("file","image","executable","docx","xlsx").contains(action);}
+    public static boolean readOnlyAction(String action){return Arrays.asList("file","image","executable","docx","xlsx","data").contains(action);}
     @Override public boolean isHighRisk(JsonObject args){
         String action=text(args,"action");if("webpage".equals(action))return true;
         if("http".equals(action))try{return !ArtifactVerifier.loopbackHttp(URI.create(text(args,"url")));}catch(Exception e){return true;}
@@ -76,10 +76,21 @@ public final class ArtifactVerificationTool implements Tool {
                     JsonObject office=ArtifactVerifier.office(path,action,args);facts.add("office",office);facts.addProperty("scope",text(office,"scope"));
                     if(!"passed".equals(text(office,"status")))facts.addProperty("status",text(office,"status"));
                 }
+                if("data".equals(action)){
+                    ArtifactVerifier.checkPath(path,this::allowedPath);
+                    JsonObject data=ArtifactVerifier.data(path,text(args,"expectedText"),rel->{
+                        Path source=PathsGuard.resolve(workspace.cwd().toString(),rel).toAbsolutePath().normalize();
+                        // Function 不声明受检异常：越界的源表包成非受检异常，由外层统一转成失败回执
+                        try{ArtifactVerifier.checkPath(source,ArtifactVerificationTool.this::allowedPath);}
+                        catch(java.io.IOException outside){throw new java.io.UncheckedIOException(outside);}
+                        return source;});
+                    facts.add("data",data.get("data"));facts.addProperty("scope",text(data,"scope"));
+                    if(!"passed".equals(text(data,"status")))facts.addProperty("status",text(data,"status"));
+                }
                 ArtifactVerifier.checkPath(path,this::allowedPath);
                 // 元数据读取后重新绑定版本，避免把更新前的哈希套到更新后的成果上。
                 if(!ArtifactVerifier.sha256(path).equals(text(facts,"sha256")))throw new IllegalArgumentException("验证过程中成果发生变化，旧证据失效");
-            }else throw new IllegalArgumentException("action支持file/image/executable/docx/xlsx/http/webpage；未执行任何构建/运行");
+            }else throw new IllegalArgumentException("action支持file/image/executable/docx/xlsx/data/http/webpage；未执行任何构建/运行");
             out.add("facts",facts);out.addProperty("status",text(facts,"status"));
             out.addProperty("claimBoundary","passed仅证明scope；文件存在、稳定、HTTP或目标头部都不是业务正确或实际运行证明");
             return "passed".equals(text(facts,"status"))?ToolResult.success(out.toString()):ToolResult.error(out.toString());
