@@ -1,8 +1,12 @@
 package com.minion.core.context;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.minion.core.action.ActionEvent;
 import com.minion.core.action.ActionStatus;
 import com.minion.core.agent.ActionLedger;
+import com.minion.core.agent.ToolExecutionGuard;
 import com.minion.core.agent.RecoverySupport;
 import com.minion.core.llm.LlmClient;
 import com.minion.core.llm.Message;
@@ -47,7 +51,7 @@ public final class LayeredCompactor {
         public int microToolMaxChars = 3500;     // 微压缩阶段旧非错误工具结果单条预算（超限外置+占位）
         public int foldDuplicateToolChars = 200; // 超过该长度的重复旧工具输出折叠
         public int maxGeneralEvidenceLines = 300;
-        public int maxFactBlockChars = 200000;   // 只裁剪普通证据行；六类强事实永不裁剪
+        public int maxFactBlockChars = 200000;   // 整个强事实块的硬上限：先裁旧一般证据，再按优先级省略各强事实节最旧的条目
         public boolean useLlmSummary = true;
 
         public Options copy() {
@@ -60,7 +64,9 @@ public final class LayeredCompactor {
         }
     }
 
-    /** 调用方可直接注入的强事实（如界面/确认门收集的待确认审批），与自动抽取合并。 */
+    /** 调用方可直接注入的强事实（如界面/确认门收集的待确认审批），与自动抽取合并。
+     *  以 {@link #CURRENT_STATE_MARK} 开头的条目是「压缩这一刻的现状」（权限模式、在等的确认），
+     *  每次压缩按现状重写，不从上一代强事实块继承。 */
     public static final class LayeredFacts {
         public final Set<String> errors = new LinkedHashSet<String>();
         public final Set<String> pendingApprovals = new LinkedHashSet<String>();
@@ -68,7 +74,20 @@ public final class LayeredCompactor {
         public final Set<String> revokedAuthorizations = new LinkedHashSet<String>();
         public final Set<String> negativeConstraints = new LinkedHashSet<String>();
         public String latestUserRevision = "";
+
+        public void mergeFrom(LayeredFacts other) {
+            if (other == null) return;
+            errors.addAll(other.errors);
+            pendingApprovals.addAll(other.pendingApprovals);
+            unknownSideEffects.addAll(other.unknownSideEffects);
+            revokedAuthorizations.addAll(other.revokedAuthorizations);
+            negativeConstraints.addAll(other.negativeConstraints);
+            if (latestUserRevision == null || latestUserRevision.isEmpty()) latestUserRevision = other.latestUserRevision;
+        }
     }
+
+    /** 强事实里「当前状态」行的前缀：下一代压缩读到带这个前缀的行直接丢弃，由生产来源按现状重新给。 */
+    public static final String CURRENT_STATE_MARK = "[当前状态]";
 
     public static final class Result {
         public List<Message> messages = new ArrayList<Message>();
@@ -316,6 +335,9 @@ public final class LayeredCompactor {
             f.revoked.addAll(sanitizeAll(extra.revokedAuthorizations));
             f.negative.addAll(sanitizeAll(extra.negativeConstraints));
             if (extra.latestUserRevision != null) f.latestRevision = extra.latestUserRevision;
+            // 调用方直接给的最新修订不在历史消息里，其中的否定要求也要抽出来（下一代从块里读回时同样会抽）
+            if (extra.latestUserRevision != null && !extra.latestUserRevision.isEmpty())
+                f.negative.addAll(negativeClauses(extra.latestUserRevision));
         }
 
         Message lastUser = lastUserMessage(source);
@@ -371,11 +393,13 @@ public final class LayeredCompactor {
                     boolean pendingEvent = ("true".equals(attrs.get("approvalPending"))
                             || "true".equals(attrs.get("pendingApproval"))) && !revokedEvent;
                     String line = formatLedgerEvent(ev);
+                    // 只读调用没有副作用可言：它的 UNKNOWN / 待人工核对不进「未知副作用」，写类与外部动作才进
+                    boolean readOnlyCall = !revokedEvent && !pendingEvent && readOnlyCall(ev.getToolName(), ev.getTarget());
                     if (revokedEvent) f.revoked.add(line);
                     else if (pendingEvent) f.pending.add(line);
-                    if (ev.getStatus() == ActionStatus.UNKNOWN && !revokedEvent) f.unknown.add(line);
-                    else if (ev.getStatus() == ActionStatus.NOT_SENT && "true".equals(attrs.get("manualCheck")) && !revokedEvent)
-                        f.unknown.add(line);
+                    else if (!readOnlyCall && ev.getStatus() == ActionStatus.UNKNOWN) f.unknown.add(line);
+                    else if (!readOnlyCall && ev.getStatus() == ActionStatus.NOT_SENT
+                            && "true".equals(attrs.get("manualCheck"))) f.unknown.add(line);
                 }
                 // 撤回事件事后可能又有新状态，额外扫一次全量历史里带撤回标记的事件确保撤回事实永不漏
                 for (ActionEvent ev : ledger.eventsForSession(sessionId)) {
@@ -407,8 +431,8 @@ public final class LayeredCompactor {
             int end = i + 1 < titles.size() ? headStarts.get(i + 1) : body.length();
             String sectionBody = body.substring(bodyStarts.get(i), Math.max(bodyStarts.get(i), end));
             if (title.startsWith("§最新用户修订")) {
-                String v = sectionBody.trim();
-                if (!v.isEmpty() && !"（无）".equals(v)) f.negative.addAll(extractNegativeClauses(v));
+                String v = sectionBody.trim().replace("\\n", "\n");
+                if (!v.isEmpty() && !"（无）".equals(v)) f.negative.addAll(negativeClauses(v));
                 if ((f.latestRevision == null || f.latestRevision.isEmpty()) && !v.isEmpty() && !"（无）".equals(v))
                     f.latestRevision = v;
             } else if (title.startsWith("§关键事实与已完成证据")) {
@@ -419,7 +443,8 @@ public final class LayeredCompactor {
             } else {
                 for (String line : sectionBody.split("\\r?\\n")) {
                     String s = bulletValue(line);
-                    if (s == null) continue;
+                    // 「当前状态」行是上一代压缩那一刻的快照，不继承
+                    if (s == null || s.startsWith(CURRENT_STATE_MARK)) continue;
                     if (title.startsWith("§否定性约束")) f.negative.add(s);
                     else if (title.startsWith("§错误与失败信息")) f.errors.add(s);
                     else if (title.startsWith("§待用户确认与审批事项")) f.pending.add(s);
@@ -430,7 +455,8 @@ public final class LayeredCompactor {
         }
     }
 
-    private static Set<String> extractNegativeClauses(String text) {
+    /** 从一段用户原文里抽出带否定 / 禁止意思的分句（生产方把任务状态里的要求交给强事实区时用）。 */
+    public static Set<String> negativeClauses(String text) {
         Set<String> out = new LinkedHashSet<String>();
         if (text == null) return out;
         for (String clause : text.split("[\\n。；;！？!?]+")) {
@@ -440,6 +466,26 @@ public final class LayeredCompactor {
         return out;
     }
 
+    /** 账本事件是不是一次只读调用：按执行守卫的只读口径认（工具名 + 参数里的 action）；参数读不出或被截断就按非只读算。 */
+    static boolean readOnlyCall(String toolName, String target) {
+        if (toolName == null || toolName.isEmpty()) return false;
+        JsonObject args = new JsonObject();
+        if (target != null && target.trim().startsWith("{")) {
+            try {
+                JsonElement parsed = new JsonParser().parse(target);
+                if (!parsed.isJsonObject()) return false;
+                args = parsed.getAsJsonObject();
+            } catch (RuntimeException clipped) {
+                return false;
+            }
+        }
+        try {
+            return ToolExecutionGuard.readOnly(toolName, args);
+        } catch (RuntimeException malformed) {
+            return false;
+        }
+    }
+
     private static String bulletValue(String line) {
         if (line == null || !line.startsWith("- ")) return null;
         String v = line.substring(2).replace("\\n", "\n");
@@ -447,9 +493,9 @@ public final class LayeredCompactor {
     }
 
     private static String formatLedgerEvent(ActionEvent ev) {
-        return "actionId=" + ev.getActionId() + " status=" + ev.getStatus().getWire()
+        return boundLine("actionId=" + ev.getActionId() + " status=" + ev.getStatus().getWire()
                 + " tool=" + ev.getToolName() + " target=" + ev.getTarget()
-                + " summary=" + ev.getSummary() + " attrs=" + ev.getAttributes().toString();
+                + " summary=" + ev.getSummary() + " attrs=" + ev.getAttributes().toString(), 2000);
     }
 
     private static List<String> extractGeneralEvidence(List<Message> source, Options opts) {
@@ -477,28 +523,68 @@ public final class LayeredCompactor {
         return out;
     }
 
+    /** 强事实区超预算时的省略顺序（先省略排在前面的节，节内从最旧的条目省起）：错误 → 未知副作用 → 待确认 → 否定要求 → 撤回。 */
+    private static final String[] EVICTABLE_TITLES = {
+            "§错误与失败信息", "§未知副作用与未核实外部动作", "§待用户确认与审批事项", "§否定性约束", "§被撤回的授权与审批"};
+    /** 第一轮省略时每个可省略的节尽量保住的最近条数（第二轮才整节清空） */
+    private static final int KEEP_RECENT_STRONG = 3;
+    /** 给「超块预算省略」说明预留的字符数 */
+    private static final int OMIT_MARKER_RESERVE = 400;
+
     private static Message renderFactBlock(FactBundle f, Options opts) {
+        final int cap = Math.max(1000, opts.maxFactBlockChars);
         StringBuilder sb = new StringBuilder();
         sb.append(FACT_BLOCK_HEADER).append('\n');
-        sb.append("§最新用户修订\n").append(f.latestRevision == null || f.latestRevision.isEmpty() ? "（无）" : f.latestRevision).append('\n');
-        appendSection(sb, "§否定性约束", f.negative);
-        appendSection(sb, "§错误与失败信息", f.errors);
-        appendSection(sb, "§待用户确认与审批事项", f.pending);
-        appendSection(sb, "§被撤回的授权与审批", f.revoked);
-        appendSection(sb, "§未知副作用与未核实外部动作", f.unknown);
+        String latest = f.latestRevision == null || f.latestRevision.isEmpty() ? "（无）" : f.latestRevision;
+        // 最新修订折成一行：正文里的换行不能在强事实块里伪造出小节
+        sb.append("§最新用户修订\n").append(singleLine(boundLine(latest, Math.max(1000, Math.min(12000, cap / 2))))).append('\n');
 
-        StringBuilder general = new StringBuilder("\n§关键事实与已完成证据（超块预算时仅裁本节旧一般证据）\n");
+        List<List<String>> lines = new ArrayList<List<String>>();
+        for (Set<String> items : java.util.Arrays.asList(f.errors, f.unknown, f.pending, f.negative, f.revoked)) {
+            List<String> rendered = new ArrayList<String>();
+            for (String item : items) rendered.add("- " + singleLine(item) + "\n");
+            lines.add(rendered);
+        }
+        long total = 0;
+        for (int s = 0; s < lines.size(); s++) {
+            total += EVICTABLE_TITLES[s].length() + 1;
+            if (lines.get(s).isEmpty()) total += "（无）\n".length();
+            for (String line : lines.get(s)) total += line.length();
+        }
+        int[] dropped = new int[lines.size()];
+        // 整块硬上限：扣掉表头、最新修订、给一般证据留的份额和省略说明之后，剩下的才是这五节能用的
+        long budget = (long) cap - sb.length() - Math.min(4000, cap / 5) - OMIT_MARKER_RESERVE;
+        for (int round = 0; round < 2 && total > budget; round++)
+            for (int s = 0; s < lines.size() && total > budget; s++) {
+                int floor = round == 0 ? Math.max(0, lines.get(s).size() - KEEP_RECENT_STRONG) : 0;
+                while (total > budget && dropped[s] < floor) total -= lines.get(s).get(dropped[s]++).length();
+            }
+        appendSection(sb, "§否定性约束", lines.get(3), dropped[3]);
+        appendSection(sb, "§错误与失败信息", lines.get(0), dropped[0]);
+        appendSection(sb, "§待用户确认与审批事项", lines.get(2), dropped[2]);
+        appendSection(sb, "§被撤回的授权与审批", lines.get(4), dropped[4]);
+        appendSection(sb, "§未知副作用与未核实外部动作", lines.get(1), dropped[1]);
+        boolean omitted = false;
+        for (int d : dropped) omitted |= d > 0;
+        if (omitted) {
+            sb.append("§超块预算省略（强事实区达到整块上限 ").append(cap)
+                    .append(" 字符；省略的都是各节最旧的条目，原文见会话归档与动作账本）\n");
+            for (int s = 0; s < dropped.length; s++)
+                if (dropped[s] > 0) sb.append("- ").append(EVICTABLE_TITLES[s]).append(" 省略 ").append(dropped[s]).append(" 条\n");
+        }
+
+        StringBuilder general = new StringBuilder("\n§关键事实与已完成证据（超块预算时先裁本节旧一般证据）\n");
         if (f.generalEvidence.isEmpty()) general.append("（无）\n");
-        else for (String s : f.generalEvidence) general.append("- ").append(s.replace("\n", "\\n")).append('\n');
-        // 普通证据受总块上限约束时从最旧开始裁；上面六类强事实与最新修订不参与裁剪
-        int budgetLeft = Math.max(4000, opts.maxFactBlockChars - sb.length());
+        else for (String s : f.generalEvidence) general.append("- ").append(singleLine(s)).append('\n');
+        // 一般证据用整块剩下的额度，从最旧的开始裁；强事实区已经在上面按优先级省略到给本节留出份额
+        int budgetLeft = (int) Math.max(0, (long) cap - sb.length());
         String g = general.toString();
         if (g.length() > budgetLeft) {
             List<String> ordered = new ArrayList<String>(f.generalEvidence);
             List<String> kept = new ArrayList<String>();
             long used = 20;
             for (int i = ordered.size() - 1; i >= 0; i--) {
-                String line = "- " + ordered.get(i) + "\n";
+                String line = "- " + singleLine(ordered.get(i)) + "\n";
                 if (used + line.length() > budgetLeft) break;
                 kept.add(0, line); used += line.length();
             }
@@ -513,10 +599,25 @@ public final class LayeredCompactor {
         return m;
     }
 
-    private static void appendSection(StringBuilder sb, String title, Set<String> items) {
+    private static void appendSection(StringBuilder sb, String title, List<String> lines, int dropped) {
         sb.append(title).append('\n');
-        if (items.isEmpty()) { sb.append("（无）\n"); return; }
-        for (String item : items) sb.append("- ").append(item.replace("\n", "\\n")).append('\n');
+        if (lines.isEmpty()) { sb.append("（无）\n"); return; }
+        if (dropped >= lines.size()) { sb.append("（本节 ").append(dropped).append(" 条全部因超块预算省略）\n"); return; }
+        for (int i = dropped; i < lines.size(); i++) sb.append(lines.get(i));
+    }
+
+    /** 折成一行：换行（含回车与 Unicode 行分隔符）转成字面的反斜杠 n，其余控制符换成空格。 */
+    static String singleLine(String s) {
+        if (s == null) return "";
+        StringBuilder out = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\r' && i + 1 < s.length() && s.charAt(i + 1) == '\n') continue;
+            if (c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029') out.append("\\n");
+            else if (c < 0x20 || c == 0x7f || c >= 0x202A && c <= 0x202E || c >= 0x2066 && c <= 0x2069) out.append(' ');
+            else out.append(c);
+        }
+        return out.toString();
     }
 
     // ==================== 完整摘要生成 ====================
@@ -599,8 +700,21 @@ public final class LayeredCompactor {
     private static String openItems(FactBundle facts) {
         StringBuilder s = new StringBuilder();
         if (facts.pending.isEmpty() && facts.unknown.isEmpty()) s.append("按最新用户要求继续推进；无显式未决审批。\n");
-        for (String p : facts.pending) s.append("- 待确认/审批: ").append(sanitizeValue(p.replace("\n", " "))).append('\n');
-        for (String u : facts.unknown) s.append("- 未核实外部动作: ").append(sanitizeValue(u.replace("\n", " "))).append('\n');
+        s.append(newest(facts.pending, "- 待确认/审批: "));
+        s.append(newest(facts.unknown, "- 未核实外部动作: "));
+        return s.toString();
+    }
+
+    /** 摘要里同一类最多列最近 {@value} 条、每条截到 600 字符：摘要本身不能跟着账本条数无限变长。 */
+    private static final int SUMMARY_ITEMS = 20;
+
+    private static String newest(Set<String> items, String label) {
+        StringBuilder s = new StringBuilder();
+        List<String> all = new ArrayList<String>(items);
+        int from = Math.max(0, all.size() - SUMMARY_ITEMS);
+        if (from > 0) s.append("- 另有更早的 ").append(from).append(" 条未列出（见强事实区与动作账本）\n");
+        for (int i = from; i < all.size(); i++)
+            s.append(label).append(sanitizeValue(boundLine(all.get(i).replace("\n", " "), 600))).append('\n');
         return s.toString();
     }
 

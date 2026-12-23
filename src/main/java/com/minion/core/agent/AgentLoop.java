@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.diagnostics.DiagnosticLog;
 import com.minion.core.context.ContextManager;
+import com.minion.core.context.LayeredCompactor;
 import com.minion.core.context.AutoMemoryExtractor;
 import com.minion.core.context.ProjectMemoryStore;
 import com.minion.core.context.TokenCounter;
@@ -622,6 +623,7 @@ public class AgentLoop {
                     confirmGate != null ? confirmGate.config() : null));
             bindLayeredSessionScope();
             contextManager.setLayeredLedgerSupplier(this::actionLedger);
+            contextManager.setLayeredFactsSupplier(this::currentLayeredFacts);
         }
         bindExternalResultReader();
         ToolOutputStore.cleanupAsync(java.nio.file.Paths.get(workspace.workDir()));
@@ -1339,6 +1341,36 @@ public class AgentLoop {
     void bindLayeredSessionScope() {
         if (contextManager != null)
             contextManager.configureLayeredSession(session.id, null, java.nio.file.Paths.get(workspace.workDir()));
+    }
+
+    /** 分层压缩用的生产强事实，每次压缩前现取（不写动作账本，也不靠消息里的关键词）：会话权限是否已收回
+     *  （PLAN 只读、会话层拒绝规则——与 P0 的 authStillValid / grantRef 同源）、正在等用户的高危确认、
+     *  任务状态里的否定要求。都是「当前状态」行，下一代压缩不继承。 */
+    LayeredCompactor.LayeredFacts currentLayeredFacts() {
+        LayeredCompactor.LayeredFacts facts = new LayeredCompactor.LayeredFacts();
+        String mark = LayeredCompactor.CURRENT_STATE_MARK;
+        if (confirmGate != null) {
+            if (confirmGate.effectiveMode() == com.minion.core.security.permission.PermissionContext.Mode.PLAN)
+                facts.revokedAuthorizations.add(mark + " 会话权限模式为 PLAN 只读：用户已收回写类与外部动作的授权；此前批准过的写动作一律不得重放，只做只读核对");
+            for (com.minion.core.security.permission.PermissionRule rule : confirmGate.sessionDenyRules())
+                facts.revokedAuthorizations.add(mark + " 会话层拒绝规则：工具 " + rule.toolName
+                        + (rule.content == null || rule.content.isEmpty() ? "" : "（匹配：" + clipFact(rule.content) + "）")
+                        + " 的授权已被收回，不得调用");
+            int waiting = com.minion.core.tools.confirm.ConfirmWaitRegistry.pendingFor(session.id);
+            if (waiting > 0)
+                facts.pendingApprovals.add(mark + " 当前有 " + waiting + " 项高危确认正在等待用户处理；不得替用户批准，也不得绕过确认先做");
+        }
+        TaskState taskState = session.taskState;
+        if (taskState != null) {
+            facts.negativeConstraints.addAll(LayeredCompactor.negativeClauses(taskState.objective));
+            if (taskState.guidance != null)
+                for (String supplement : taskState.guidance) facts.negativeConstraints.addAll(LayeredCompactor.negativeClauses(supplement));
+        }
+        return facts;
+    }
+
+    private static String clipFact(String text) {
+        return text.length() <= 200 ? text : text.substring(0, 200) + "…";
     }
 
     /** 模型读回外置工具结果的入口（Memory 工具）：只认当前会话作用域内的句柄，会话号每次调用时现取。 */

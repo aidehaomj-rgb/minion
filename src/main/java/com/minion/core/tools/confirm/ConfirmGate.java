@@ -384,6 +384,14 @@ public class ConfirmGate {
         }
     }
 
+    /** 本会话生效的会话层拒绝规则（SDK 宿主 permissionUpdates 写入的 deny）：供压缩强事实写明哪些工具的授权已被收回。只读。 */
+    public synchronized java.util.List<PermissionRule> sessionDenyRules() {
+        java.util.List<PermissionRule> out = new java.util.ArrayList<PermissionRule>();
+        for (PermissionRule rule : rules().snapshot())
+            if (rule.behavior == PermissionRule.Behavior.DENY && rule.source == PermissionRule.Source.SESSION) out.add(rule);
+        return out;
+    }
+
     /**
      * §12.2 仅运行权限策略评估（不弹 ConfirmUi），供 SDK 双向模式在调用宿主 can_use_tool 前后
      * 执行完整 13 步权限管线（含只读数据工作流前置、敏感路径与内容级 deny）。

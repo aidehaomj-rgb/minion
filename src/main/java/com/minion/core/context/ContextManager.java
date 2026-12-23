@@ -783,6 +783,13 @@ public class ContextManager {
         layeredLedgerSupplier = supplier;
     }
 
+    private volatile java.util.function.Supplier<LayeredCompactor.LayeredFacts> layeredFactsSupplier;
+
+    /** 生产强事实来源（AgentLoop 装配：会话权限是否已收回、在等的确认、任务状态里的否定要求）：每次分层压缩前现取。 */
+    public void setLayeredFactsSupplier(java.util.function.Supplier<LayeredCompactor.LayeredFacts> supplier) {
+        layeredFactsSupplier = supplier;
+    }
+
     private com.minion.core.agent.ActionLedger resolveLayeredLedger() {
         if (layeredLedger != null) return layeredLedger;
         return layeredLedgerSupplier != null ? layeredLedgerSupplier.get() : null;
@@ -860,7 +867,22 @@ public class ContextManager {
 
     public List<Message> compressLayered(List<Message> messages, String taskState, String objective, boolean forceFull) {
         LayeredCompactor compactor = new LayeredCompactor(llm, resolveLayeredLedger(), layeredSessionId, externalToolResultStore);
-        LayeredCompactor.Result r = compactor.compact(messages, layeredOptions, extraLayeredFacts, taskState, objective, forceFull);
+        java.util.function.Supplier<LayeredCompactor.LayeredFacts> live = layeredFactsSupplier;
+        LayeredCompactor.LayeredFacts facts = null;
+        if (extraLayeredFacts != null || live != null) {
+            facts = new LayeredCompactor.LayeredFacts();
+            facts.mergeFrom(extraLayeredFacts);
+            if (live != null) {
+                try {
+                    facts.mergeFrom(live.get());
+                } catch (RuntimeException unavailable) {
+                    // 读不出当前权限 / 待确认状态时按「不合格」算：写明状态未知，不当作「没有收回、没有在等的确认」
+                    facts.unknownSideEffects.add(LayeredCompactor.CURRENT_STATE_MARK + " 会话权限与待确认状态读取异常"
+                            + "（按最保守处理：写类与外部动作先只读核对）: " + unavailable.getMessage());
+                }
+            }
+        }
+        LayeredCompactor.Result r = compactor.compact(messages, layeredOptions, facts, taskState, objective, forceFull);
         lastLayeredResult = r;
         boolean microReduced = r.externalizedOldResults > 0 || r.foldedDuplicates > 0;
         lastCompressAttempted = r.compressedPrefixCount > 0 || forceFull || microReduced;
