@@ -67,10 +67,8 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
             if(b==runtimeTab)runtime.setSession(owner);
             if(b==traceTab)trace.setSession(owner);   // 切到这一页时重读：文件可能刚刚才有
             // 浏览器页看得见才开始镜像，看不见就断：别为一个没人看的面板占着一条调试连接
-            if(a==browserTab){
-                browser.panelHidden();
-                if(!programmaticTabSwitch&&b!=browserTab&&owner!=null&&!owner.deleted)owner.suppressBrowserAutoShow=true;
-            }
+            if(a==browserTab)browser.panelHidden();
+            if(a==browserTab&&!programmaticTabSwitch&&b!=browserTab&&owner!=null&&!owner.deleted)owner.suppressBrowserAutoShow=true;
             if(b==browserTab)browser.panelShown();
         });
         setCenter(tabs);
