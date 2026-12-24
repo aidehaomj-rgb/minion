@@ -1167,6 +1167,8 @@ public class SessionManager {
     public void send(final SessionHandle h, final String text) { sessionDispatcher.send(h, text); }
 
     public void send(final SessionHandle h, final String text, final List<ImagePart> images) { sessionDispatcher.send(h, text, images); }
+    /** 输入框手动发送：运行中且 steer.immediateDelivery 开时立即 steer，否则走 send 排队/派发 */
+    public void sendUserInput(SessionHandle h, String text, List<ImagePart> images) { sessionDispatcher.sendUserInput(h, text, images); }
 
     static String scheduledPrompt(com.minion.core.agent.LocalJobs.Job job) { return RuntimeConfigurer.scheduledPrompt(job); }
 

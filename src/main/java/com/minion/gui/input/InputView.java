@@ -1146,7 +1146,9 @@ public class InputView extends VBox {
         switch (mode) {
             case SEND:       applyStyle(arrowIcon, buttonStyleClass(mode), 1.0, "发送 (" + sendKey + ")"); break;
             case SEND_DIM:   applyStyle(arrowIcon, buttonStyleClass(mode), 0.35, "输入消息后发送 (" + sendKey + ")"); break;
-            case SUPPLEMENT: applyStyle(arrowIcon, buttonStyleClass(mode), 1.0, "排队为下一项任务；点击立即引导可补充当前任务 (" + sendKey + ")"); break;
+            case SUPPLEMENT: applyStyle(arrowIcon, buttonStyleClass(mode), 1.0,
+                    config.steerImmediateDelivery() ? "立即打断当前执行并优先处理这条引导 (" + sendKey + ")"
+                            : "排队为下一项任务 (" + sendKey + ")"); break;
             case ANSWER:     applyStyle(arrowIcon, buttonStyleClass(mode), 1.0, "回答模型的提问 (" + sendKey + ")"); break;
             case ANSWER_DIM: applyStyle(arrowIcon, buttonStyleClass(mode), 0.35, "输入回答后发送 (" + sendKey + ")"); break;
             case STOP:       applyStyle(stopIcon, buttonStyleClass(mode), 1.0, "终止当前运行 (Esc)"); break;
@@ -1239,14 +1241,20 @@ public class InputView extends VBox {
                 clearComposer();
                 // 任务运行中输入的是 /help 清单里的命令（/auto、/model、/plan …）：立即执行。排给下一个任务的话，
                 // 模型收到的就是“/auto”这几个字。命令面板本来就能在运行中执行这些命令，这里只是补上输入框这一入口
-                if (images.isEmpty() && current != null && com.minion.gui.command.CommandDispatcher.isDocumented(text)) {
+                String trimmedInput = text.trim();
+                boolean directShellPrefix = trimmedInput.length() > 1
+                        && (trimmedInput.startsWith("!") || trimmedInput.startsWith("&"));
+                if (images.isEmpty() && current != null
+                        && (directShellPrefix || com.minion.gui.command.CommandDispatcher.isDocumented(text))) {
                     manager.dispatchCommand(current, text);
                     refreshDockStatus();
                     if (afterCommand != null) afterCommand.run();
                     refreshPendingGuideRow();
                     break;
                 }
-                stagePendingGuide(text, images); // 其余文字：默认下个任务；“立即引导”才注入当前任务
+                // 运行中手动回车/点击发送的普通补充：立即 steer（开关关时由 sendUserInput 回落原 send 排队）
+                manager.sendUserInput(current, text, images);
+                refreshPendingGuideRow();
                 break;
             }
             case ANSWER: {
@@ -1293,7 +1301,7 @@ public class InputView extends VBox {
             if (afterCommand != null && text.trim().startsWith("/")) afterCommand.run();
             refreshPendingGuideRow();
         } else {
-            manager.send(target, text, images);
+            manager.sendUserInput(target, text, images);
         }
     }
 

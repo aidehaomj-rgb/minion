@@ -32,12 +32,13 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 /** 输入框里的斜杠命令：空闲时立即执行并通知主窗口刷新下拉；任务运行中，/help 清单里的命令同样立即执行，
- *  而不是把“/auto”这几个字排给下一个任务（审查发现）；其余文字照旧排队 / 补充。 */
+ *  而不是把“/auto”这几个字排给下一个任务（审查发现）；其余文字走输入框手动发送入口 sendUserInput（默认立即 steer）。 */
 public class InputViewRunningCommandFxTest {
     @Rule public TemporaryFolder temp = new TemporaryFolder();
     /** 把分发、发送、排队都记下来，不真的执行 */
     private static final class Recording extends SessionManager {
-        final List<String> dispatched = new ArrayList<String>(), sent = new ArrayList<String>(), staged = new ArrayList<String>();
+        final List<String> dispatched = new ArrayList<String>(), sent = new ArrayList<String>(), staged = new ArrayList<String>(),
+                userInputs = new ArrayList<String>();
         Recording(Config config, Path root, WorkspaceManager ws, ModelManager models) {
             super(request -> ConfirmUi.Decision.REJECT, config, root, ws, models, Collections.emptyList(), null, null);
         }
@@ -45,6 +46,7 @@ public class InputViewRunningCommandFxTest {
         @Override public String currentWorkspaceDir() { return null; }
         @Override public void dispatchCommand(SessionHandle h, String text) { dispatched.add(text); }
         @Override public void send(SessionHandle h, String text, List<ImagePart> images) { sent.add(text); }
+        @Override public void sendUserInput(SessionHandle h, String text, List<ImagePart> images) { userInputs.add(text); }
         @Override public void stageGuidance(SessionHandle h, String text, List<ImagePart> images) { staged.add(text); }
     }
     Recording manager;
@@ -102,7 +104,7 @@ public class InputViewRunningCommandFxTest {
         assertEquals("普通消息不重建菜单", 0, hooks);
     }
 
-    /** 任务运行中：/help 清单里的命令立即执行，其余文字照旧排给下一个任务 */
+    /** 任务运行中：/help 清单里的命令立即执行，其余文字走 sendUserInput 立即 steer（不再默认 stage 排队） */
     @Test public void aDocumentedCommandTypedWhileRunningRunsNow() throws Exception {
         running(true);
         send("/auto");
@@ -115,9 +117,15 @@ public class InputViewRunningCommandFxTest {
         assertTrue("没有被排给下一个任务的命令", manager.staged.isEmpty());
         send("/not-a-command");
         send("接着上一步继续");
-        assertEquals("不在清单里的文字照旧排队", Arrays.asList("/not-a-command", "接着上一步继续"), manager.staged);
-        assertEquals(4, manager.dispatched.size());
-        assertEquals(4, hooks);
+        assertEquals("不在清单里的文字走输入框手动发送入口立即 steer",
+                Arrays.asList("/not-a-command", "接着上一步继续"), manager.userInputs);
+        assertTrue("不再默认 stage 排队", manager.staged.isEmpty());
+        send("!echo direct");
+        send("&echo background");
+        assertEquals(Arrays.asList("/auto", "/model qwen3-max", "/plan", "/new 默认项目", "!echo direct", "&echo background"),
+                manager.dispatched);
+        assertEquals("! 与 & 前缀保持直执分发，不进 steer", 2, manager.userInputs.size());
+        assertEquals(6, hooks);
         assertTrue(manager.sent.isEmpty());
     }
 }

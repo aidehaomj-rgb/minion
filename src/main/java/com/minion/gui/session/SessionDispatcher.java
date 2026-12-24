@@ -109,6 +109,33 @@ final class SessionDispatcher {
         send(h, text, images, false);
     }
 
+    /**
+     * 输入框手动发送（运行中「补充指令…」回车/按钮、空闲发送、纯文本或带图）：steer.immediateDelivery 开启且当前有回合在跑时，
+     * 立即作为引导注入当前任务并触发硬打断，不往串行池排一个新的 runUserTurn；开关关闭、空闲或用户已点停止时回落原 send。
+     * 与 send 回合尾放下 running 的交接块共用 synchronized(h)，保证「判 running + offerSteering」与「转空闲」互斥。
+     */
+    public void sendUserInput(final SessionHandle h, final String text, final List<ImagePart> images) {
+        if (h == null || h.deleted) return;
+        if ((text == null || text.trim().isEmpty()) && (images == null || images.isEmpty())) return;
+        if (!manager.ensureLoaded(h)) return;
+        boolean steered = false;
+        AgentLoop loop = h.loop;
+        if (loop != null && loop.steerDeliveredImmediately()) {
+            synchronized (h) {
+                loop = h.loop;
+                if (h.running && !h.deleted && loop != null && loop.steerDeliveredImmediately() && !loop.wasInterrupted()) {
+                    steered = loop.offerSteering(text, images) != null;
+                }
+            }
+        }
+        if (steered) {
+            manager.sessionLoader.promoteSession(h);
+            h.controller.onSystem("已打断当前执行，优先处理你的引导");
+            return;
+        }
+        send(h, text, images, false);
+    }
+
     void send(final SessionHandle h, final String text, final List<ImagePart> images, final boolean queuedTask) {
         send(h,text,images,queuedTask,null);
     }
@@ -168,16 +195,21 @@ final class SessionDispatcher {
                         boolean forceNew = queuedTask;
                         boolean scheduledTurn = scheduledJob != null;
                         boolean automaticContinuation = false;
+                        int steerTailRescues = 0;
                         while (!h.deleted) {
+                            boolean continueLoop = false;
+                            boolean exitRequested = false;
+                            SessionHandle.QueuedMessage queued = null;
+                            loopBody: {
                             if(automaticContinuation) {
                                 automaticContinuation=false;
-                                if(!h.loop.runContinuationTurn()) break;
+                                if(!h.loop.runContinuationTurn()) { exitRequested = true; break loopBody; }
                             }
                             // W13：带上计划任务 id / 名称，这一回合登记进运行任务账本（右侧「运行」面板看得到、停得下）
                             // W14：任务自带的扩展授权只在本回合有效
                             else if(scheduledTurn){
                                 // WP14：真正开始之前先向调度器回报——排队期间被用户取消的，这里就不跑了
-                                if(!manager.runtimeConfigurer.scheduledTurnStarting(h,scheduledJob))break;
+                                if(!manager.runtimeConfigurer.scheduledTurnStarting(h,scheduledJob)){ exitRequested = true; break loopBody; }
                                 try{h.loop.runScheduledTurn(currentText,forceNew,new java.util.HashSet<String>(scheduledJob.allowedTools),
                                         new String[]{scheduledJob.id,scheduledJob.title},scheduledJob);}
                                 finally{manager.runtimeConfigurer.scheduledTurnOver(h);}
@@ -189,7 +221,8 @@ final class SessionDispatcher {
                                     if(h.loop.lastTurnSucceeded() && !h.session.pendingSupplements.isEmpty()) {
                                         currentText="继续当前任务，先处理刚收到的补充要求";
                                         currentImages=null; forceNew=false;
-                                        continue;
+                                        continueLoop = true;
+                                        break loopBody;
                                     }
                                 }
                             }
@@ -211,26 +244,54 @@ final class SessionDispatcher {
                                     h.controller.onSystem("工具轮次边界已保存，正在自动续接未完成任务（第 "
                                             + (h.session.taskState.automaticContinuations + 1) + " 次；有界且不重放用户指令）");
                                     automaticContinuation=true;
-                                    continue;
+                                    continueLoop = true;
+                                    break loopBody;
                                 }
                                 if (!h.queuedSnapshot().isEmpty()) h.controller.onSystem("当前任务暂停/失败，后续队列保留，不会自动执行");
                                 else if("round_limit".equals(h.session.taskState.pauseCode)
                                         && !h.session.taskState.canAutomaticallyContinue())
                                     h.controller.onSystem("自动续接预算已用尽，任务仍未完成；断点已保存，请人工检查后继续");
-                                break;
+                                exitRequested = true;
+                                break loopBody;
                             }
-                            SessionHandle.QueuedMessage queued;
-                            synchronized(h) {
-                                queued = h.pollQueued();
-                                if(queued==null) h.running=false; // Atomic handoff with stage/promote.
+                            } // loopBody
+
+                            // 与 sendUserInput 的「synchronized(h) 内判 running + offerSteering」用同一把锁互斥：
+                            // 判 running 投进来的引导若恰好落在本轮最后一次 drain 之后，这里在放下 running 之前一定看得到并续跑消费；
+                            // 若这里先判空并放下 running，后到的 sendUserInput 在锁内看到 running=false 会直接开新轮，绝不丢在 pendingSupplements。
+                            boolean again = continueLoop;
+                            synchronized (h) {
+                                if (!continueLoop && !exitRequested) {
+                                    queued = h.pollQueued();
+                                    if (queued != null) again = true;
+                                    else if (hasPendingSupplements(h)) {
+                                        currentText="继续当前任务，先处理刚收到的补充要求";
+                                        currentImages=null; forceNew=false;
+                                        again = true;
+                                    } else h.running=false; // Atomic handoff with stage/promote/sendUserInput.
+                                } else if (!continueLoop && exitRequested) {
+                                    if (!hasPendingSupplements(h)) steerTailRescues = 0;
+                                    if (!scheduledTurn && !h.deleted && !h.loop.wasInterrupted()
+                                            && steerTailRescues < 3 && hasPendingSupplements(h)) {
+                                        // 回合已决定收尾/退出、lastTurnSucceeded 为 false 时也绝不把用户刚发的引导留在挂起队列里没人读；
+                                        // 用户点过停止（wasInterrupted）绝不续跑，有界重试防落盘持续失败死循环。
+                                        steerTailRescues++;
+                                        currentText="继续当前任务，先处理刚收到的补充要求";
+                                        currentImages=null; forceNew=false;
+                                        scheduledTurn=false;
+                                        again = true;
+                                    } else if (h.currentDispatchGeneration() == dispatchGeneration) h.running=false;
+                                }
                             }
-                            if (queued == null) break;
-                            manager.persistQueue(h);
-                            h.controller.onSystem("开始执行队列中的下一项任务");
-                            currentText = queued.text;
-                            currentImages = queued.images;
-                            forceNew = true;
-                            scheduledTurn = false;
+                            if (!again) break;
+                            if (queued != null) {
+                                manager.persistQueue(h);
+                                h.controller.onSystem("开始执行队列中的下一项任务");
+                                currentText = queued.text;
+                                currentImages = queued.images;
+                                forceNew = true;
+                                scheduledTurn = false;
+                            }
                         }
                     } finally {
                         // 回执幂等：这一轮已经结算过（包括排队时就被取消）的不会再写
@@ -276,6 +337,10 @@ final class SessionDispatcher {
     }
 
     private static boolean interrupted(SessionHandle h){return h.loop!=null&&h.loop.wasInterrupted();}
+
+    private static boolean hasPendingSupplements(SessionHandle h) {
+        synchronized (h.session.pendingSupplements) { return !h.session.pendingSupplements.isEmpty(); }
+    }
 
     public void stop(SessionHandle h) {
         if (h != null && h.running) {
@@ -574,7 +639,7 @@ final class SessionDispatcher {
             return;
         }
         String result = manager.dispatcher.dispatch(h, text);
-        if (result == null) { send(h, text); return; }
+        if (result == null) { sendUserInput(h, text, null); return; }
         // /new 会切到新打开的对话：回显与结果写到用户此刻看着的那个对话里（旧对话的事件列表已停用，写进去也看不到）
         SessionHandle view = manager.currentSession != null && manager.currentSession != h ? manager.currentSession : h;
         view.controller.onUserMessage(text); // 仅展示回显，不注入 LLM 历史
