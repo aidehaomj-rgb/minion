@@ -172,6 +172,8 @@ public final class FeatureFlags {
             // ===== 2026-12-23 P1-C 并发按序回执与后台通知模式（默认安全值=旧行为） =====
             {"tools.orderedConcurrency.enabled", "false", "P1-C", "下一轮", false},
             {"agent.childNotice.mode", "batch_boundary", "P1-C", "下一轮", false},
+            // ===== 2.4.38 运行中引导直接送达：每次用到时现读配置，所以是「立即」 =====
+            {"steer.immediateDelivery", "true", "2.4.38", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

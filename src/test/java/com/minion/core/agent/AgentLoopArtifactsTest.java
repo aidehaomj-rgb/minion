@@ -154,6 +154,9 @@ public class AgentLoopArtifactsTest {
             });
             model.addTurnWithTools(Collections.singletonList(call("late","Write","{\"path\":\"late.txt\"}")),"生成旧任务文件");
             AgentLoop loop=holder[0]=loop(root,ws,s,registry,model,ui);loop.roundLimit=1;
+            // 本用例的后半段特征化「工具还在跑的时候用户插了话：工具照常做完，它的迟到产物照常展示登记」，要的是旧排队时机。
+            // 2.4.38 起 steer.immediateDelivery 默认开，插话会打断正在跑的工具；这里显式关掉（打断时的行为见 SteerImmediateDeliveryTest）
+            loop.confirmGate.config().setTransient("steer.immediateDelivery","false");
             try {
                 loop.runUserTurn("旧任务生成文件");assertTrue(Files.isRegularFile(root.resolve("late.txt")));
                 String real=root.resolve("late.txt").toRealPath().toString();

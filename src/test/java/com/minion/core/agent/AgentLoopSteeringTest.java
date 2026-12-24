@@ -119,6 +119,9 @@ public class AgentLoopSteeringTest {
     }
     @Test public void imageOnlySteeringIsNotDroppedAndToolWaitDoesNotConfirmIt()throws Exception {
         try(Fixture f=new Fixture()) {
+            // 本用例断言的是旧排队时机（工具没返回之前引导不会被读）。2.4.38 起 steer.immediateDelivery 默认开，引导会打断等待中的工具、
+            // 立刻被读；这里显式关掉，保持它特征化的路径不变。默认开着时的行为见 SteerImmediateDeliveryTest
+            f.loop.confirmGate.config().setTransient("steer.immediateDelivery","false");
             CountDownLatch waiting=new CountDownLatch(1),release=new CountDownLatch(1);String[] id={null};
             f.tools.register(new Tool(){public String name(){return "WaitFixture";}public String description(){return "wait";}
                 public JsonObject schema(){return new JsonObject();}public ToolResult execute(JsonObject a)throws Exception{waiting.countDown();release.await(5,TimeUnit.SECONDS);return ToolResult.success("实际工具返回");}});

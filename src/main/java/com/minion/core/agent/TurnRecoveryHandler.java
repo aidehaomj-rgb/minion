@@ -126,7 +126,14 @@ final class TurnRecoveryHandler {
                     LlmException.Type.RATE_LIMIT,
                     "等待端点限流准入超时；本轮不发送请求", true, 429, null);
         agentLoop.runBudget.beginRequest();
+        agentLoop.rootStreamThread=Thread.currentThread();
+        agentLoop.streamInFlight=true;   // 只有下面这一次主模型的流式请求，运行中引导可以直接取消
         try {
+        // 排队等端点放行、建请求的途中来了运行中引导：手上这个请求已经旧了，不发（与等待中被中断同样按「已取消、不发请求」处理），
+        // 回到轮循环先读引导。检查放在 streamInFlight=true 之后：此后才到的引导若没在这里拦住，就一定会看到 streamInFlight 并取消本次请求
+        if (agentLoop.steerDeliveredImmediately() && agentLoop.steerArrivedSinceRoundStart() && agentLoop.hasPendingSupplements())
+            throw new com.minion.core.llm.LlmRecovery.Failure(com.minion.core.llm.LlmRecovery.Category.CANCELLED,
+                    LlmException.Type.NETWORK, "请求发出前收到运行中引导，本次不发", false, 0, null);
         if (forAction && !schemas.isEmpty()) {
             agentLoop.ui.onWarning("模型连续只返回执行计划，正在切换工具动作恢复；工具仍按原权限确认执行");
             DiagnosticLog.info("agent-continue", "reason=action_protocol_recovery");
@@ -139,7 +146,7 @@ final class TurnRecoveryHandler {
             if (gate != null && ModelRequestAdmission.isRateLimit(rateLimited))
                 gate.noteRateLimited(rateLimited.retryAfterMs, agentLoop.retryPolicy.delayMs(1), rateLimited.httpCode > 0 ? String.valueOf(rateLimited.httpCode) : "overloaded");
             throw rateLimited;
-        }
+        } finally { agentLoop.streamInFlight=false; agentLoop.rootStreamThread=null; }
         } finally {agentLoop.sessionLifecycle.steeringFeedback(delivery,false);}
     }
 
