@@ -515,6 +515,249 @@ public class SteerImmediateDeliveryTest {
         }
     }
 
+    /** 硬打断前台 ProcessTool 进程（真实子进程）与所有 DbTool 的同步/前台取消：revision 不被 executionGeneration 干扰，
+     *  interrupted 保持 false、子 Agent 不被取消、引导进入下一次模型请求且 tool_call/结果配对完整 */
+    @Test public void hardCancelKillsForegroundProcessToolProcessAndCancelsJdbcWithoutTouchingChildren() throws Exception {
+        try(Fixture f=new Fixture()) {
+            LongTool tool=new LongTool();f.tools.register(tool);
+            final AtomicInteger dbSyncCancel=new AtomicInteger(),dbFgCancel=new AtomicInteger();
+            final List<Long> dbFgRevisions=Collections.synchronizedList(new ArrayList<Long>());
+            final List<String> dbFgTasks=Collections.synchronizedList(new ArrayList<String>());
+            com.minion.core.tools.db.DbTool db=new com.minion.core.tools.db.DbTool(
+                    com.minion.core.tools.db.DbType.MYSQL,null,f.root){
+                @Override public java.util.concurrent.CompletableFuture<Integer> cancelForeground(String taskId,long revision,String reason) {
+                    dbFgCancel.incrementAndGet();dbFgRevisions.add(revision);dbFgTasks.add(taskId);
+                    return java.util.concurrent.CompletableFuture.completedFuture(1);
+                }
+                @Override public int cancelSynchronousQueries() { return dbSyncCancel.incrementAndGet(); }
+            };
+            f.loop.boundDatabaseTools.add(db);
+            SubAgentLoop child=new SubAgentLoop("sys","子任务",f.root.toString(),new FakeLlmClient(),new ToolRegistry(),
+                    new com.minion.core.tools.confirm.ConfirmGate(f.loop.confirmGate.config(),new FakeConfirmUi(ConfirmUi.Decision.APPROVE)),f.ui);
+            f.loop.activeChildren.put("child-steer-hard-test",child);
+            java.lang.reflect.Field cancelledField=SubAgentLoop.class.getDeclaredField("cancelled");
+            cancelledField.setAccessible(true);
+
+            com.minion.core.tools.dev.ProcessTool process=new com.minion.core.tools.dev.ProcessTool(f.loop.workspace);
+            process.bind(process.runtimeJobs(),()->f.loop.session.taskState.id,()->f.loop.session.taskState.revision(),null);
+            f.loop.boundProcessTool=process;
+            boolean windows=System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win");
+            String sleepCmd=windows?"ping -n 31 127.0.0.1":"sleep 30";
+
+            f.model.reply=(n,h)->{if(n==1)toolTurn(h,"build-hard",tool);else finalTurn(h,FINAL);};
+            Thread runner=runner(f,"原任务");runner.start();
+            String id=null;long pid=-1;String taskId;long revision;
+            try {
+                assertTrue(tool.entered.await(5,TimeUnit.SECONDS));
+                taskId=f.loop.session.taskState.id;revision=f.loop.session.taskState.revision();
+                assertNotNull(taskId);
+                JsonObject args=new JsonObject();args.addProperty("action","start");args.addProperty("command",sleepCmd);args.addProperty("waitForCompletion",true);
+                ToolResult started=process.execute(args);
+                assertTrue("前台进程启动失败: "+started.output,started.ok);
+                for(com.minion.core.agent.RuntimeJobRegistry.JobRecord r:process.runtimeJobs().list()) {
+                    if(r.externalInstanceId!=null&&r.externalInstanceId.startsWith("local-pid:"))
+                        pid=Long.parseLong(r.externalInstanceId.substring("local-pid:".length()));
+                }
+                assertTrue("前台子进程 pid 没取到",pid>0);
+                final long fpid=pid;
+                assertTrue(com.minion.core.tools.ProcessCleanup.isAlive((int)fpid));
+
+                id=f.loop.offerSteering(STEER,null);
+                assertNotNull(id);
+                assertTrue("steer 后模型没有及时读到新引导",await(()->f.model.wire.size()>=2,5000));
+                assertEquals("同步 JDBC cancelSynchronousQueries 被调用一次",1,dbSyncCancel.get());
+                assertEquals("DbTool 前台取消入口被调用一次",1,dbFgCancel.get());
+                assertEquals(Long.valueOf(revision),dbFgRevisions.get(0));
+                assertEquals(taskId,dbFgTasks.get(0));
+                assertTrue("前台 ProcessTool 子进程必须被物理杀掉（不依赖工作线程响应 interrupt）",
+                        await(()->!com.minion.core.tools.ProcessCleanup.isAlive((int)fpid),8000));
+                assertFalse("steer 绝不置 interrupted",f.loop.wasInterrupted());
+                assertFalse("steer 绝不取消子 Agent",cancelledField.getBoolean(child));
+                assertSteerInRequest(steerIn(f.model.wire.get(1),id));
+                assertTrue(oneSupplement(f.s.messages,STEER));
+                assertPaired(f.s.messages);
+                assertTrue(f.receipt(id).isRead());
+            } finally {
+                tool.release.countDown();
+                try{process.shutdown();}catch(Exception ignored){}
+            }
+            runner.join(20000);assertFalse("回合没有结束",runner.isAlive());
+            assertTrue("steer 打断后任务正常完成而非用户取消",f.loop.lastTurnSucceeded());
+        }
+    }
+
+    /** 前台 BashTool 硬杀：不中断执行线程本身，进程树照样被杀；且只杀本作用域，别的会话/子 Agent 作用域不动 */
+    @Test public void bashHardKillTerminatesShellTreeWithoutInterruptAndOnlyForOwnScope() throws Exception {
+        try(Fixture f=new Fixture()) {
+            com.minion.core.tools.BashTool bash=new com.minion.core.tools.BashTool(f.loop.workspace,f.root,f.loop.confirmGate.config());
+            boolean windows=System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win");
+            String sleepCmd=windows?"ping -n 31 127.0.0.1":"sleep 30";
+            JsonObject args=new JsonObject();args.addProperty("command",sleepCmd);args.addProperty("timeoutSeconds",60);
+            final Object otherScope=new Object();
+            final AtomicBoolean rootReturned=new AtomicBoolean(),otherReturned=new AtomicBoolean();
+            Thread rootThread=new Thread(()->{
+                com.minion.core.tools.BashTool.enterForegroundScope(f.loop);
+                try{bash.execute(args);}catch(Exception ignored){}finally{rootReturned.set(true);}
+            },"bash-hard-root");
+            Thread otherThread=new Thread(()->{
+                com.minion.core.tools.BashTool.enterForegroundScope(otherScope);
+                try{bash.execute(args);}catch(Exception ignored){}finally{otherReturned.set(true);}
+            },"bash-hard-other");
+            rootThread.setDaemon(true);otherThread.setDaemon(true);
+            try {
+                rootThread.start();otherThread.start();
+                assertTrue("根作用域前台 shell 没开始",await(()->bash.activeForegroundCount(f.loop)==1,8000));
+                assertTrue("另一作用域前台 shell 没开始",await(()->bash.activeForegroundCount(otherScope)==1,8000));
+                assertEquals(1,bash.cancelForegroundForScope(f.loop,"steer hard kill test"));
+                assertTrue("未中断工作线程的情况下，前台 shell 进程树被强杀使 execute 立即退出",await(rootReturned::get,8000));
+                assertEquals("另一作用域（如子 Agent）的 shell 绝不被误杀",1,bash.activeForegroundCount(otherScope));
+                assertFalse(otherReturned.get());
+            } finally {
+                bash.cancelForegroundForScope(f.loop,"cleanup");
+                bash.cancelForegroundForScope(otherScope,"cleanup");
+            }
+            rootThread.join(8000);otherThread.join(8000);
+            assertFalse(rootThread.isAlive());assertFalse(otherThread.isAlive());
+        }
+    }
+
+    /** 模型发起的 Bash 前台工具经 ToolExecutor 绑定根循环作用域：steer 后进程被杀、下一次请求带引导、回执配对 */
+    @Test public void modelBashForegroundCallIsKilledBySteerAndReadImmediately() throws Exception {
+        try(Fixture f=new Fixture()) {
+            com.minion.core.tools.BashTool bash=new com.minion.core.tools.BashTool(f.loop.workspace,f.root,f.loop.confirmGate.config());
+            f.tools.register(bash);
+            boolean windows=System.getProperty("os.name","").toLowerCase(Locale.ROOT).contains("win");
+            String sleepCmd=windows?"ping -n 31 127.0.0.1":"sleep 30";
+            String argJson="{\"command\":\""+sleepCmd+"\"}";
+            f.model.reply=(n,h)->{
+                if(n==1) {
+                    ToolCall call=new ToolCall();call.id="bash-steer-1";call.name="Bash";call.arguments=argJson;
+                    h.onFinish("tool_calls",new Usage(),Collections.singletonList(call));
+                } else finalTurn(h,FINAL);
+            };
+            Thread runner=runner(f,"跑一个命令");runner.start();
+            String id;
+            try {
+                assertTrue("Bash 工具前台进程没有进入根循环作用域",await(()->bash.activeForegroundCount(f.loop)==1,10000));
+                id=f.loop.offerSteering(STEER,null);
+                assertNotNull(id);
+                assertTrue("模型没在等待 Bash 结束的情况下立即读到引导",await(()->f.model.wire.size()>=2,5000));
+                assertTrue("steer 后根循环前台 Bash 进程退出并注销",await(()->bash.activeForegroundCount(f.loop)==0,8000));
+                assertFalse(f.loop.wasInterrupted());
+                assertSteerInRequest(steerIn(f.model.wire.get(1),id));
+                assertPaired(f.s.messages);
+                assertTrue(f.receipt(id).isRead());
+            } finally {
+                bash.cancelForegroundForScope(f.loop,"cleanup");
+            }
+            runner.join(20000);assertFalse("回合没有结束",runner.isAlive());
+        }
+    }
+
+    /** 工具工作线程完全忽略 Thread.interrupt：Future.cancel(true) 仍让主循环立刻从 futures.get 脱出，补配对回执并先读引导 */
+    @Test public void uninterruptibleToolThreadDoesNotHoldMainLoopAfterSteer() throws Exception {
+        try(Fixture f=new Fixture()) {
+            final CountDownLatch entered=new CountDownLatch(1);
+            final AtomicBoolean released=new AtomicBoolean(),returned=new AtomicBoolean();
+            Tool stubborn=new Tool() {
+                @Override public String name(){return "StubbornTool";}
+                @Override public String description(){return "忽略中断的测试工具";}
+                @Override public JsonObject schema(){return new JsonObject();}
+                @Override public ToolResult execute(JsonObject args){
+                    entered.countDown();
+                    try {
+                        while(!released.get()) {
+                            try { Thread.sleep(50); } catch(InterruptedException ignored) { /* 故意忽略中断 */ }
+                        }
+                    } finally { returned.set(true); }
+                    return ToolResult.success("晚到的原始结果");
+                }
+            };
+            f.tools.register(stubborn);
+            f.model.reply=(n,h)->{if(n==1)toolTurn(h,"stubborn-1",stubborn);else finalTurn(h,FINAL);};
+            Thread runner=runner(f,"原任务");runner.start();
+            String id;
+            try {
+                assertTrue(entered.await(5,TimeUnit.SECONDS));
+                id=f.loop.offerSteering(STEER,null);
+                assertNotNull(id);
+                assertTrue("工作线程不响应中断时主循环也必须立刻让路读引导",await(()->f.model.wire.size()>=2,5000));
+                assertFalse("工具工作线程根本没返回",returned.get());
+                assertFalse(f.loop.wasInterrupted());
+                assertSteerInRequest(steerIn(f.model.wire.get(1),id));
+                Message r=toolResult(f.s.messages,"stubborn-1");
+                assertTrue(r.content,r.content.contains("结果未确认"));
+                assertPaired(f.s.messages);
+                assertTrue(f.receipt(id).isRead());
+            } finally {
+                released.set(true);
+            }
+            runner.join(20000);assertFalse("回合没有结束",runner.isAlive());
+        }
+    }
+
+    /** 硬打断只在 steer.immediateDelivery=true 且非等用户决策、非用户已停止时触发；用户停止后引导绝不复活任务 */
+    @Test public void hardCancelHonorsFlagOffDecisionGuardAndUserStopPriority() throws Exception {
+        // 开关关闭：即使回合在跑也不触发 JDBC/进程硬取消
+        try(Fixture f=new Fixture()) {
+            final AtomicInteger dbSyncCancel=new AtomicInteger();
+            f.loop.boundDatabaseTools.add(new com.minion.core.tools.db.DbTool(com.minion.core.tools.db.DbType.MYSQL,null,f.root) {
+                @Override public int cancelSynchronousQueries(){return dbSyncCancel.incrementAndGet();}
+            });
+            f.loop.confirmGate.config().setTransient("steer.immediateDelivery","false");
+            LongTool tool=new LongTool();f.tools.register(tool);
+            f.model.reply=(n,h)->{if(n==1)toolTurn(h,"g-1",tool);else finalTurn(h,FINAL);};
+            Thread runner=runner(f,"原任务");runner.start();
+            try {
+                assertTrue(tool.entered.await(5,TimeUnit.SECONDS));
+                f.loop.offerSteering(STEER,null);
+                assertEquals(0,dbSyncCancel.get());
+            } finally { tool.release.countDown(); }
+            runner.join(20000);assertFalse(runner.isAlive());
+        }
+        // 等确认卡决策：不取消工具也不硬杀进程/JDBC
+        try(Fixture f=new Fixture()) {
+            final AtomicInteger dbSyncCancel=new AtomicInteger();
+            f.loop.boundDatabaseTools.add(new com.minion.core.tools.db.DbTool(com.minion.core.tools.db.DbType.MYSQL,null,f.root) {
+                @Override public int cancelSynchronousQueries(){return dbSyncCancel.incrementAndGet();}
+            });
+            LongTool tool=new LongTool();f.tools.register(tool);
+            f.model.reply=(n,h)->{if(n==1)toolTurn(h,"g-2",tool);else finalTurn(h,FINAL);};
+            Thread runner=runner(f,"原任务");runner.start();
+            try {
+                assertTrue(tool.entered.await(5,TimeUnit.SECONDS));
+                ConfirmWaitRegistry.begin(f.s.id);
+                try {
+                    f.loop.offerSteering(STEER,null);
+                    Thread.sleep(150);
+                    assertEquals("确认卡等待期间绝不硬取消 JDBC",0,dbSyncCancel.get());
+                    assertFalse(tool.wasInterrupted);
+                } finally { ConfirmWaitRegistry.end(f.s.id); }
+            } finally { tool.release.countDown(); }
+            runner.join(20000);assertFalse(runner.isAlive());
+        }
+        // 用户已明确停止后：后续引导不得清除 interrupted，也不得再触发 steer 硬取消
+        try(Fixture f=new Fixture()) {
+            final AtomicInteger dbSyncCancel=new AtomicInteger();
+            f.loop.boundDatabaseTools.add(new com.minion.core.tools.db.DbTool(com.minion.core.tools.db.DbType.MYSQL,null,f.root) {
+                @Override public int cancelSynchronousQueries(){return dbSyncCancel.incrementAndGet();}
+            });
+            LongTool tool=new LongTool();f.tools.register(tool);
+            f.model.reply=(n,h)->{if(n==1)toolTurn(h,"g-3",tool);else finalTurn(h,FINAL);};
+            Thread runner=runner(f,"原任务");runner.start();
+            try {
+                assertTrue(tool.entered.await(5,TimeUnit.SECONDS));
+                f.loop.interrupt();
+                int afterUserStop=dbSyncCancel.get();
+                f.loop.offerSteering(STEER,null);
+                Thread.sleep(150);
+                assertTrue("用户停止优先级最高：steer 不得清除 interrupted",f.loop.wasInterrupted());
+                assertEquals("用户停止后 steer 不再追加硬取消",afterUserStop,dbSyncCancel.get());
+            } finally { tool.release.countDown(); }
+            runner.join(20000);assertFalse(runner.isAlive());
+        }
+    }
+
     // ==================== 夹具与断言辅助 ====================
 
     /** 与 DeepSeekClient 被取消时抛的是同一种异常 */

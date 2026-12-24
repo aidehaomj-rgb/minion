@@ -415,7 +415,7 @@ public class AgentLoop {
     /** steer.immediateDelivery（默认 true）：运行中发来的引导不等当前的模型输出 / 工具调用做完——在最近的安全检查点打断它，
      *  立即让模型读到。false = 沿用旧时机（当前这一步执行完，下一个排空点才读）。有配置时每次现读（/config、--config 改了立刻生效） */
     volatile boolean steerImmediateDelivery = true;
-    boolean steerDeliveredImmediately() {
+    public boolean steerDeliveredImmediately() {
         if (confirmGate != null && confirmGate.config() != null) return confirmGate.config().steerImmediateDelivery();
         return steerImmediateDelivery;
     }
@@ -1401,7 +1401,10 @@ public class AgentLoop {
         steerSignal.incrementAndGet();
         if (!rootTurnActive) return;   // 没有回合在跑：引导留着，下一次开轮时读
         DiagnosticLog.info("agent-steer", "task=" + session.taskState.id + " action=immediate_delivery stream=" + streamInFlight);
-        if (!isAwaitingUserDecision()) cancelInFlightTools();
+        if (!isAwaitingUserDecision()) {
+            cancelInFlightTools();
+            sessionLifecycle.hardCancelForegroundWorkForSteer();
+        }
         if (streamInFlight) llm.cancelStreamOf(rootStreamThread);
     }
 
@@ -1411,7 +1414,8 @@ public class AgentLoop {
                 || com.minion.core.tools.confirm.ConfirmWaitRegistry.pendingFor(session.id) > 0;
     }
 
-    /** 请求中断正在执行的工具批次。与用户停止是同一个原语（协作中断）：工具在自己的安全边界响应，不响应的跑完为止 */
+    /** 请求中断正在执行的工具批次：Future.cancel(true) 立即让 futures.get() 抛 CancellationException 使主循环让路；
+     *  工作线程本身不响应中断时的前台进程/JDBC 强杀由 SessionLifecycle.hardCancelForegroundWorkForSteer 负责。 */
     private void cancelInFlightTools() {
         List<Future<ToolResult>> cancelThese;
         synchronized (inFlight) { cancelThese = new ArrayList<Future<ToolResult>>(inFlight); }

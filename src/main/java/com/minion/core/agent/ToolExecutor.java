@@ -375,6 +375,7 @@ final class ToolExecutor {
             if(answerWaitBudget!=null)answerWaitBudget.userWait(true);
             String p0LedgerAction = RecoverySupport.beforeToolExecution(agentLoop, tool, call, args, owner); // P0-A
             try {
+                if (tool instanceof com.minion.core.tools.BashTool) com.minion.core.tools.BashTool.enterForegroundScope(agentLoop);
                 owner.toolCwds.put(call,agentLoop.workspace.cwd());
                 // 内网浏览器方案 BR16：是 BrowserAction（流程里的每一步要先过门禁）才把门禁记到这条线程上，跑完就清；别的工具原样执行
                 // 内网浏览器方案 BR18：带浏览器授权的计划任务回合里，浏览器工具这一次调用按无人值守对待（危险点击不弹卡、不执行）
@@ -390,6 +391,7 @@ final class ToolExecutor {
                 result = ToolResult.error("工具执行异常: " + e.getClass().getSimpleName() + ": " + e.getMessage()
                         + "。请读取最新状态并调整参数后重试");
             } finally {
+                com.minion.core.tools.BashTool.exitForegroundScope();
                 if(answerWaitBudget!=null)answerWaitBudget.userWait(false);
                 if(databaseWait){
                     agentLoop.phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.EXTERNAL_WAIT,elapsedMs(externalStarted));

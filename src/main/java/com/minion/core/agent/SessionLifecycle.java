@@ -204,6 +204,33 @@ final class SessionLifecycle {
         }
     }
 
+    /**
+     * 运行中引导硬打断：只取消主循环当前前台作业与同步 JDBC 查询，不置 interrupted、不停子 Agent、不做桌面急停、
+     * 不用 llm.cancel() 全局取消。仅在 steer.immediateDelivery 开且非用户停止态时由 cutForSteer 调用（等用户决策时由外层守卫跳过）。
+     * revision 说明：offerSteering 的 advanceExecutionGeneration 只推进 executionGeneration，不改 taskState.revision()；
+     * cutForSteer 又在 drainSupplements（addGuidance 推进 instructionRevision）之前执行，因此这里读到的 taskId/revision
+     * 与当前前台进程/作业登记时绑定的值一致。所有取消入口均异步/非阻塞，可直接在 UI 线程触发。
+     */
+    void hardCancelForegroundWorkForSteer() {
+        if (!agentLoop.steerDeliveredImmediately() || agentLoop.interrupted) return;
+        String taskId = agentLoop.session.taskState.id;
+        long revision = agentLoop.session.taskState.revision();
+        String reason = "运行中引导立即送达，取消当前前台执行";
+        com.minion.core.tools.dev.ProcessTool process = agentLoop.boundProcessTool;
+        if (process != null) process.cancelForeground(taskId, revision, reason);
+        for (com.minion.core.tools.db.DbTool db :
+                new ArrayList<com.minion.core.tools.db.DbTool>(agentLoop.boundDatabaseTools)) {
+            db.cancelForeground(taskId, revision, reason);
+            db.cancelSynchronousQueries();
+        }
+        if (agentLoop.registry != null) {
+            for (com.minion.core.tools.Tool tool : agentLoop.registry.all()) {
+                if (tool instanceof com.minion.core.tools.BashTool)
+                    ((com.minion.core.tools.BashTool) tool).cancelForegroundForScope(agentLoop, reason);
+            }
+        }
+    }
+
     /** 运行中补充：入挂起队列（随会话落盘），检查点或下次发送时入历史 */
     public void offerSupplement(String text) { offerSupplement(text, null); }
 

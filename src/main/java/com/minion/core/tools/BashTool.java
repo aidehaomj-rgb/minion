@@ -120,6 +120,89 @@ public class BashTool implements Tool {
     /** §3.2 后台执行委托（SessionManager 装配时注入会话 ProcessTool；null=未接线走前台） */
     private volatile com.minion.core.tools.dev.ProcessTool background;
 
+    /** 根循环工具线程登记的前台命令作用域（值为主循环 AgentLoop 实例；子 Agent 直接调工具、! 直执均不带此标记，
+     *  保证引导硬打断只杀主根循环的前台 shell，不误杀子 Agent 或其它来源的 shell）。 */
+    private static final ThreadLocal<Object> FOREGROUND_SCOPE = new ThreadLocal<Object>();
+    private static final java.util.concurrent.ThreadPoolExecutor FOREGROUND_CANCELLATIONS =
+            new java.util.concurrent.ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<Runnable>(128),
+                    r -> { Thread t = new Thread(r, "minion-bash-steer-cancel"); t.setDaemon(true); return t; },
+                    new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+    private final java.util.Map<Object, java.util.List<ActiveShell>> activeForegroundShells =
+            new java.util.HashMap<Object, java.util.List<ActiveShell>>();
+
+    private static final class ActiveShell {
+        final Process process;
+        volatile int pid = -1;
+        ActiveShell(Process process) { this.process = process; }
+    }
+
+    public static void enterForegroundScope(Object scope) {
+        if (scope == null) FOREGROUND_SCOPE.remove();
+        else FOREGROUND_SCOPE.set(scope);
+    }
+
+    public static void exitForegroundScope() { FOREGROUND_SCOPE.remove(); }
+
+    private ActiveShell trackForegroundShell(Process process) {
+        Object scope = FOREGROUND_SCOPE.get();
+        if (scope == null) return null;
+        ActiveShell tracked = new ActiveShell(process);
+        synchronized (activeForegroundShells) {
+            java.util.List<ActiveShell> list = activeForegroundShells.get(scope);
+            if (list == null) { list = new java.util.ArrayList<ActiveShell>(); activeForegroundShells.put(scope, list); }
+            list.add(tracked);
+        }
+        return tracked;
+    }
+
+    private void untrackForegroundShell(ActiveShell tracked) {
+        if (tracked == null) return;
+        synchronized (activeForegroundShells) {
+            for (java.util.Iterator<java.util.Map.Entry<Object, java.util.List<ActiveShell>>> it =
+                         activeForegroundShells.entrySet().iterator(); it.hasNext(); ) {
+                java.util.List<ActiveShell> list = it.next().getValue();
+                list.remove(tracked);
+                if (list.isEmpty()) it.remove();
+            }
+        }
+    }
+
+    /** 指定作用域当前在册的前台 shell 数（诊断与测试核对作用域隔离用，不做任何取消动作）。 */
+    public int activeForegroundCount(Object scope) {
+        if (scope == null) return 0;
+        synchronized (activeForegroundShells) {
+            java.util.List<ActiveShell> list = activeForegroundShells.get(scope);
+            int n = 0;
+            if (list != null) for (ActiveShell s : list) if (s.process.isAlive()) n++;
+            return n;
+        }
+    }
+
+    /**
+     * 运行中引导硬打断：在后台守护线程上按 MSYS 进程组 / Windows Job / taskkill 强杀本根循环正在跑的前台 shell 进程树。
+     * 不阻塞调用方（可能是 JavaFX UI 线程）；不依赖工作线程响应 interrupt。
+     */
+    public int cancelForegroundForScope(final Object scope, final String reason) {
+        if (scope == null) return 0;
+        final java.util.List<ActiveShell> victims = new java.util.ArrayList<ActiveShell>();
+        synchronized (activeForegroundShells) {
+            java.util.List<ActiveShell> list = activeForegroundShells.get(scope);
+            if (list != null) for (ActiveShell s : list) if (s.process.isAlive()) victims.add(s);
+        }
+        if (victims.isEmpty()) return 0;
+        try {
+            FOREGROUND_CANCELLATIONS.execute(new Runnable() {
+                @Override public void run() {
+                    for (ActiveShell s : victims) if (s.process.isAlive()) killTree(s.process, s.pid);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            for (ActiveShell s : victims) try { s.process.destroyForcibly(); } catch (Exception ignored) { }
+        }
+        return victims.size();
+    }
+
     public void setBackgroundRunner(com.minion.core.tools.dev.ProcessTool processTool) {
         this.background = processTool;
     }
@@ -221,6 +304,7 @@ public class BashTool implements Tool {
         com.minion.core.config.ConfigOverrides.hideFromChildren(pb);
         long start = System.currentTimeMillis();
         final Process process = pb.start();
+        final ActiveShell trackedShell = trackForegroundShell(process);
         ProcessCleanup.track(process); // 原生孙进程也纳入取消/超时清理；宿主禁止嵌套 Job 时沿用既有组杀。
         final TruncatedOutput out;
         boolean finished = false;
@@ -258,6 +342,7 @@ public class BashTool implements Tool {
         // killTree 依赖探针文件在 e2e 关闭场景会被提前删除（实测 join 等待期间文件
         // 丢失 → readPid=-1 → 组杀跳过 → 孤儿逃逸），必须用内存 pid 兜底组杀
         final int bashPid = isWindows() && findGitBash() == null ? -1 : awaitPid(pidFile);
+        if (trackedShell != null) trackedShell.pid = bashPid;
 
         // 超时判定：单线程 waitFor(timeout) 权威判定，返回 false 即截止时进程仍存活，
         // 保证"命令超时"报告必然对应真实超时。旧实现用 killer 线程 isAlive() + 共享
@@ -299,6 +384,7 @@ public class BashTool implements Tool {
             if (Thread.currentThread().isInterrupted()) interrupted = true;
         }
         } finally {
+            untrackForegroundShell(trackedShell);
             scriptFile.delete();
             pidFile.delete(); // 正常完成路径清理探针文件（超时路径在 killTree 内已删）
             ProcessCleanup.release(process); // 正常退出或异常均关闭 Job，并清理仍持有管道的后代。
