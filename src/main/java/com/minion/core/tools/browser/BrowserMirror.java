@@ -110,6 +110,7 @@ public final class BrowserMirror implements AutoCloseable {
     private final Listener listener;
     /** 每秒最多交给监听者几帧（0 = 不限）：到得更密的推流帧照样回执，只是不交出去（browser.screencast.fps，省 CPU） */
     private final int maxFps;
+    private final BrowserDiagnostics diagnostics = new BrowserDiagnostics();
     /** 上一帧交给监听者的时间 */
     private volatile long lastDeliveredAt;
     private volatile double lastFrameTimestamp;
@@ -152,6 +153,9 @@ public final class BrowserMirror implements AutoCloseable {
         this.listener = listener;
         this.maxFps = maxFps <= 0 ? 0 : maxFps;
     }
+    public BrowserDiagnostics diagnostics() { return diagnostics; }
+    /** Records a model-agent action for adaptive streaming policy consumers. */
+    public void onAgentActivity(long nowMs) { }
 
     /** 开始（已经在跑就只当催一下）；Chrome 没起来也没关系——线程会每 1.5 秒看一眼，起来了自动连上 */
     public void start() {
@@ -516,13 +520,15 @@ public final class BrowserMirror implements AutoCloseable {
     private void deliver(CdpClient from, String sid, JsonObject params, boolean pushed) {
         if (pushed) {
             lastFrameAt = System.currentTimeMillis();
+            diagnostics.recordFrameReceived(lastFrameAt);
             if (params.has("sessionId") && !params.get("sessionId").isJsonNull()) {
                 JsonObject ack = new JsonObject();
                 ack.add("sessionId", params.get("sessionId"));
                 from.notify(sid, "Page.screencastFrameAck", ack);
+                diagnostics.recordAck();
             }
             // 到得太密：回执照发（不让 Chrome 停下来），这一帧不交给面板
-            if (maxFps > 0 && lastFrameAt - lastDeliveredAt < 1000L / maxFps) return;
+            if (maxFps > 0 && lastFrameAt - lastDeliveredAt < 1000L / maxFps) { diagnostics.recordDroppedByLimit(); return; }
         }
         String data = text(params, "data");
         if (data.isEmpty()) return;
@@ -536,6 +542,7 @@ public final class BrowserMirror implements AutoCloseable {
         if (timestamp > 0) lastFrameTimestamp = timestamp;
         // 元数据（ScreencastFrameMetadata）：offsetX / offsetY 是这一帧在页面上的位置，deviceWidth / deviceHeight 是视口大小；兜底截图没有这些
         lastDeliveredAt = System.currentTimeMillis();
+        diagnostics.recordDelivered(lastDeliveredAt);
         listener.frame(jpeg, number(meta, "offsetX"), number(meta, "offsetY"), number(meta, "deviceWidth"), number(meta, "deviceHeight"));
     }
 

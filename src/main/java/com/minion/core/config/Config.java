@@ -565,6 +565,9 @@ public class Config {
 
     /** 内网浏览器方案 BR13：右侧「浏览器」面板的画面帧率上限（browser.screencast.fps，默认 2，夹 1..30）；到得太密的帧只回执不交给面板。新会话生效 */
     public int browserScreencastFps() { return clampInt(get("browser.screencast.fps", "2"), 2, 1, 30); }
+    public boolean browserMirrorAdaptiveFps() { return Boolean.parseBoolean(get("browser.mirrorAdaptiveFps", "true")); }
+    public int browserMirrorAdaptiveTargetFps() { return clampInt(get("browser.mirrorAdaptiveTargetFps", "15"), 15, 3, 30); }
+    public int browserMirrorAdaptiveHoldMs() { return clampInt(get("browser.mirrorAdaptiveHoldMs", "3000"), 3000, 500, 15000); }
 
     /** WP14：自动化调度参数（都是数值，不是开关；装配调度器时经 {@code LocalJobs#tune} 生效）。
      *  到点之后这么久还没能派给对话（对话一直忙、机器休眠）就记一次「已跳过」，等下一次，不补跑（秒，夹 10..86400） */
