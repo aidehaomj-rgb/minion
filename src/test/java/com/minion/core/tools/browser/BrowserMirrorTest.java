@@ -41,7 +41,7 @@ public class BrowserMirrorTest {
     }
 
     /** 假的浏览器级调试端点：附着回一个 sessionId，startScreencast 之后推几帧，截图回一帧 */
-    private static final class FakeChrome extends WebSocketListener {
+    static final class FakeChrome extends WebSocketListener {
         final List<JsonObject> messages = Collections.synchronizedList(new ArrayList<JsonObject>());
         final AtomicInteger acks = new AtomicInteger();
         /** 对端看到的关闭 / 断开次数 */
@@ -171,7 +171,7 @@ public class BrowserMirrorTest {
     }
 
     /** 记下镜像交出来的东西 */
-    private static final class Recorder implements BrowserMirror.Listener {
+    static final class Recorder implements BrowserMirror.Listener {
         final AtomicInteger frames = new AtomicInteger();
         final List<String> statuses = Collections.synchronizedList(new ArrayList<String>());
         final List<String> targets = Collections.synchronizedList(new ArrayList<String>());
@@ -215,7 +215,7 @@ public class BrowserMirrorTest {
     }
 
     /** 面板给镜像的「去哪儿找」；测试里直接改字段 */
-    private static final class Where implements BrowserMirror.Source {
+    static final class Where implements BrowserMirror.Source {
         volatile String endpoint;
         volatile String target = "T1";
         volatile boolean screencast = true;

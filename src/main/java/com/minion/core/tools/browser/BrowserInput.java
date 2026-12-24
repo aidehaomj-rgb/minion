@@ -59,11 +59,7 @@ public final class BrowserInput {
                                double cssWidth, double cssHeight, double x, double y) {
         if (viewWidth <= 0 || viewHeight <= 0 || imageWidth <= 0 || imageHeight <= 0 || cssWidth <= 0 || cssHeight <= 0)
             return null;
-        double scale = Math.min(viewWidth / imageWidth, viewHeight / imageHeight);
-        double width = imageWidth * scale, height = imageHeight * scale;
-        double left = (viewWidth - width) / 2, top = (viewHeight - height) / 2;
-        if (x < left || y < top || x >= left + width || y >= top + height) return null;
-        return new double[]{(x - left) * cssWidth / width, (y - top) * cssHeight / height};
+        return ViewportTransform.viewToCss(viewWidth, viewHeight, imageWidth, imageHeight, cssWidth, cssHeight, x, y);
     }
 
     /** 同 map，只是落在画面外面的点夹回画面边缘（留白和四边之外都算）：鼠标在画面里按下、拖到画面外才松开时，
@@ -72,9 +68,9 @@ public final class BrowserInput {
                                       double cssWidth, double cssHeight, double x, double y) {
         if (viewWidth <= 0 || viewHeight <= 0 || imageWidth <= 0 || imageHeight <= 0 || cssWidth <= 0 || cssHeight <= 0)
             return null;
-        double scale = Math.min(viewWidth / imageWidth, viewHeight / imageHeight);
-        double width = imageWidth * scale, height = imageHeight * scale;
-        double left = (viewWidth - width) / 2, top = (viewHeight - height) / 2;
+        double[] rect = ViewportTransform.contentRect(viewWidth, viewHeight, imageWidth, imageHeight);
+        if (rect == null) return null;
+        double left = rect[0], top = rect[1], width = rect[2], height = rect[3];
         double insideX = Math.max(left, Math.min(x, left + width)), insideY = Math.max(top, Math.min(y, top + height));
         return new double[]{(insideX - left) * cssWidth / width, (insideY - top) * cssHeight / height};
     }

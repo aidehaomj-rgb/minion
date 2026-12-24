@@ -1,10 +1,15 @@
 package com.minion.core.tools.browser;
 
 import com.google.gson.JsonObject;
+import com.minion.core.diagnostics.DiagnosticLog;
 
 import java.io.IOException;
 import java.util.Base64;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * 右侧「浏览器」面板的实时画面与用户输入通道：一条独立调试连接附着到指定页签，模型会话不经过它。
@@ -110,6 +115,13 @@ public final class BrowserMirror implements AutoCloseable {
     private final Listener listener;
     /** 每秒最多交给监听者几帧（0 = 不限）：到得更密的推流帧照样回执，只是不交出去（browser.screencast.fps，省 CPU） */
     private final int maxFps;
+    private final BrowserDiagnostics diagnostics = new BrowserDiagnostics();
+    private volatile long lastAgentActivityAtMs;
+    private volatile int appliedEveryNth = EVERY_NTH;
+    private volatile int appliedMaxFps;
+    private BooleanSupplier adaptiveEnabled = () -> true;
+    private IntSupplier adaptiveTargetFps = () -> 15;
+    private LongSupplier adaptiveHoldMs = () -> 3000L;
     /** 上一帧交给监听者的时间 */
     private volatile long lastDeliveredAt;
     private volatile double lastFrameTimestamp;
@@ -119,7 +131,11 @@ public final class BrowserMirror implements AutoCloseable {
     /** 被换页签 / 换端点时置位：下一圈立刻重查，不用等 CHECK_MS */
     private volatile boolean poked;
     private volatile CdpClient client;
+    private volatile String activeSessionId;
+    private volatile int liveCastEveryNth = EVERY_NTH;
+    private volatile int liveCastMaxFps;
     private volatile boolean screencast;
+    private Supplier<String> chromeVersionSupplier = () -> null;
     private volatile String inputTarget = "";
     private final ConcurrentLinkedQueue<PendingInput> inputs = new ConcurrentLinkedQueue<PendingInput>();
     private final ConcurrentLinkedQueue<PendingPick> picks = new ConcurrentLinkedQueue<PendingPick>();
@@ -151,7 +167,25 @@ public final class BrowserMirror implements AutoCloseable {
         this.source = source;
         this.listener = listener;
         this.maxFps = maxFps <= 0 ? 0 : maxFps;
+        this.appliedMaxFps = this.maxFps;
     }
+    public BrowserDiagnostics diagnostics() { return diagnostics; }
+    /** Records a model-agent action for adaptive streaming policy consumers. */
+    public void onAgentActivity(long nowMs) { lastAgentActivityAtMs = nowMs; }
+    public void resetAgentActivity() { lastAgentActivityAtMs = 0; }
+    public void setAdaptiveSuppliers(BooleanSupplier enabled, IntSupplier target, LongSupplier hold) {
+        if (enabled != null) adaptiveEnabled = enabled;
+        if (target != null) adaptiveTargetFps = target;
+        if (hold != null) adaptiveHoldMs = hold;
+    }
+
+    public void setChromeVersionSupplier(Supplier<String> supplier) {
+        if (supplier != null) chromeVersionSupplier = supplier;
+    }
+    int desiredEveryNth(long now) { return adaptiveEnabled.getAsBoolean() && lastAgentActivityAtMs > 0 && now - lastAgentActivityAtMs <= adaptiveHoldMs.getAsLong() ? 1 : EVERY_NTH; }
+    int desiredMaxFps(long now) { return adaptiveEnabled.getAsBoolean() && lastAgentActivityAtMs > 0 && now - lastAgentActivityAtMs <= adaptiveHoldMs.getAsLong() ? adaptiveTargetFps.getAsInt() : maxFps; }
+    int appliedEveryNth() { return appliedEveryNth; }
+    int appliedMaxFps() { return appliedMaxFps; }
 
     /** 开始（已经在跑就只当催一下）；Chrome 没起来也没关系——线程会每 1.5 秒看一眼，起来了自动连上 */
     public void start() {
@@ -255,10 +289,10 @@ public final class BrowserMirror implements AutoCloseable {
                     boolean stream = source.screencastEnabled();
                     if (found == null) {
                         drop("未启动：Chrome 还没有起来（模型第一次用浏览器工具时会自动启动）", false);
-                        endpoint = null; targetId = ""; sessionId = null; mine = null; state = null;
+                        endpoint = null; targetId = ""; sessionId = null; activeSessionId = null; mine = null; state = null;
                     } else if (target.isEmpty()) {
                         drop("Chrome 已启动，但没有可以显示的页签", false);
-                        endpoint = null; targetId = ""; sessionId = null; mine = null; state = null;
+                        endpoint = null; targetId = ""; sessionId = null; activeSessionId = null; mine = null; state = null;
                     } else if (mine == null || !found.equals(endpoint) || !target.equals(targetId) || stream != screencast) {
                         // 新连接 / 换了端点 / 换了页签 / 推流开关变了：旧连接整个不要（旧页签的 startScreencast 随连接一起失效）
                         if (mine != null) mine.disconnect();
@@ -279,14 +313,23 @@ public final class BrowserMirror implements AutoCloseable {
                                 cast.addProperty("quality", FRAME_QUALITY);
                                 cast.addProperty("maxWidth", MAX_WIDTH);
                                 cast.addProperty("maxHeight", MAX_HEIGHT);
-                                cast.addProperty("everyNthFrame", EVERY_NTH);
+                                long castNow = System.currentTimeMillis();
+                                int initialNth = desiredEveryNth(castNow);
+                                int initialFps = desiredMaxFps(castNow);
+                                cast.addProperty("everyNthFrame", initialNth);
                                 fresh.command(sid, "Page.startScreencast", cast);
+                                appliedEveryNth = initialNth;
+                                appliedMaxFps = initialFps;
+                                liveCastEveryNth = initialNth;
+                                liveCastMaxFps = initialFps;
+                                logConnection(found, target, sid);
                             }
                             mine = fresh;
                             client = fresh;
                             endpoint = found;
                             targetId = target;
                             sessionId = sid;
+                            activeSessionId = sid;
                             inputTarget = target;
                             inputs.clear();
                             picks.clear();
@@ -309,7 +352,7 @@ public final class BrowserMirror implements AutoCloseable {
                     drainPicks(mine, sessionId, targetId);
                     if (!mine.isConnected()) {           // Chrome 关了 / 调试连接断了：下一圈重查端点
                         drop("连接已断开", false);
-                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; client = null; state = null; inputTarget = ""; inputs.clear(); picks.clear();
+                        mine.disconnect(); mine = null; endpoint = null; sessionId = null; activeSessionId = null; client = null; state = null; inputTarget = ""; inputs.clear(); picks.clear();
                     } else if (showRequested) {
                         showRequested = false;
                         showWindow(mine, sessionId, targetId, state);
@@ -327,6 +370,7 @@ public final class BrowserMirror implements AutoCloseable {
                 report("镜像出错：" + problem.getMessage(), false);
             }
             if (!running) break;
+            applyAdaptiveTick(System.currentTimeMillis());
             try { Thread.sleep(200); }
             catch (InterruptedException interrupted) { break; }
         }
@@ -503,6 +547,62 @@ public final class BrowserMirror implements AutoCloseable {
 
     /** 上一次报出去的状态（只在镜像线程上碰） */
     private String lastStatusKey = "";
+    void applyAdaptiveTick(long nowMs) {
+        boolean enabled = adaptiveEnabled.getAsBoolean();
+        int nth = enabled ? desiredEveryNth(nowMs) : EVERY_NTH;
+        int fps = enabled ? desiredMaxFps(nowMs) : maxFps;
+        if (nth == appliedEveryNth && fps == appliedMaxFps) return;
+
+        CdpClient link = client;
+        String sid = activeSessionId;
+        if (link == null || sid == null || !screencast || !link.isConnected()) {
+            appliedEveryNth = nth;
+            appliedMaxFps = fps;
+            return;
+        }
+        try {
+            link.command(sid, "Page.stopScreencast", new JsonObject());
+            link.command(sid, "Page.startScreencast", castParameters(nth));
+            liveCastEveryNth = nth;
+            liveCastMaxFps = fps;
+            appliedEveryNth = nth;
+            appliedMaxFps = fps;
+        } catch (IOException | RuntimeException problem) {
+            DiagnosticLog.warn("browser", "自适应推流重配失败，回退旧参数并重连: " + problem.getMessage());
+            appliedEveryNth = liveCastEveryNth;
+            appliedMaxFps = liveCastMaxFps;
+            try { link.disconnect(); } catch (RuntimeException ignored) { }
+            poked = true;
+        }
+    }
+
+    private JsonObject castParameters(int nth) {
+        JsonObject cast = new JsonObject();
+        cast.addProperty("format", "jpeg");
+        cast.addProperty("quality", FRAME_QUALITY);
+        cast.addProperty("maxWidth", MAX_WIDTH);
+        cast.addProperty("maxHeight", MAX_HEIGHT);
+        cast.addProperty("everyNthFrame", nth);
+        return cast;
+    }
+
+    private void logConnection(String endpoint, String targetId, String sid) {
+        String masked = sid == null ? "" : sid.length() <= 6 ? sid : sid.substring(0, 6) + "?";
+        DiagnosticLog.info("browser", "浏览器推流已连接: endpoint=" + endpoint + " targetId=" + targetId
+                + " sessionId=" + masked + "，推流参数已下发");
+        String version = null;
+        try { version = chromeVersionSupplier.get(); } catch (RuntimeException ignored) { }
+        if (version != null) {
+            java.util.regex.Matcher match = java.util.regex.Pattern.compile("(?:HeadlessChrome|Chrome)/(\\d+)").matcher(version);
+            if (match.find()) {
+                try {
+                    if (Integer.parseInt(match.group(1)) < 109) {
+                        DiagnosticLog.warn("browser", "WARN 检测到 Chrome 版本低于 109（" + version + "），screencast/Input 协议行为可能存在差异");
+                    }
+                } catch (NumberFormatException ignored) { }
+            }
+        }
+    }
 
     /** 同一句状态不重复报：Chrome 没起来时每 1.5 秒查一次，面板不需要一直重画同一行字 */
     private void report(String text, boolean connected) {
@@ -516,13 +616,16 @@ public final class BrowserMirror implements AutoCloseable {
     private void deliver(CdpClient from, String sid, JsonObject params, boolean pushed) {
         if (pushed) {
             lastFrameAt = System.currentTimeMillis();
+            diagnostics.recordFrameReceived(lastFrameAt);
             if (params.has("sessionId") && !params.get("sessionId").isJsonNull()) {
                 JsonObject ack = new JsonObject();
                 ack.add("sessionId", params.get("sessionId"));
                 from.notify(sid, "Page.screencastFrameAck", ack);
+                diagnostics.recordAck();
             }
             // 到得太密：回执照发（不让 Chrome 停下来），这一帧不交给面板
-            if (maxFps > 0 && lastFrameAt - lastDeliveredAt < 1000L / maxFps) return;
+            int lim = appliedMaxFps;
+            if (lim > 0 && lastFrameAt - lastDeliveredAt < 1000L / lim) { diagnostics.recordDroppedByLimit(); return; }
         }
         String data = text(params, "data");
         if (data.isEmpty()) return;
@@ -536,6 +639,7 @@ public final class BrowserMirror implements AutoCloseable {
         if (timestamp > 0) lastFrameTimestamp = timestamp;
         // 元数据（ScreencastFrameMetadata）：offsetX / offsetY 是这一帧在页面上的位置，deviceWidth / deviceHeight 是视口大小；兜底截图没有这些
         lastDeliveredAt = System.currentTimeMillis();
+        diagnostics.recordDelivered(lastDeliveredAt);
         listener.frame(jpeg, number(meta, "offsetX"), number(meta, "offsetY"), number(meta, "deviceWidth"), number(meta, "deviceHeight"));
     }
 

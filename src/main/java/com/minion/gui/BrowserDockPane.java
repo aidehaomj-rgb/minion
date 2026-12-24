@@ -149,7 +149,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private static final class Frame {
         final byte[] jpeg;
         final int cssWidth, cssHeight;
-        Frame(byte[] jpeg, int cssWidth, int cssHeight) { this.jpeg = jpeg; this.cssWidth = cssWidth; this.cssHeight = cssHeight; }
+        final BrowserMirror mirror;
+        Frame(byte[] jpeg, int cssWidth, int cssHeight, BrowserMirror mirror) { this.jpeg = jpeg; this.cssWidth = cssWidth; this.cssHeight = cssHeight; this.mirror = mirror; }
     }
     private final AtomicBoolean decoding = new AtomicBoolean();
     /** 状态行的三个来源：镜像的连接状态（镜像线程写）、轮询到的「等待用户」（后台线程写）、按钮的结果（只在界面线程上读写） */
@@ -167,6 +168,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private final BrowserSession.ActivityListener activityListener = new BrowserSession.ActivityListener() {
         @Override public void activity(final BrowserActivity event) {
             if (!shown || closed || event == null) return;
+            BrowserMirror activeMirror = mirror;
+            if (activeMirror != null) activeMirror.onAgentActivity(System.currentTimeMillis());
             Platform.runLater(new Runnable() {
                 @Override public void run() {
                     if (!shown || closed) return;
@@ -208,7 +211,12 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private boolean cursorWaitingFrame;
 
     BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps) {
-        this(managers, workspaces, maxFps, BrowserMirror::new);
+        this(managers, workspaces, maxFps, (s, l, f) -> { BrowserMirror m = new BrowserMirror(s, l, f);
+                m.setAdaptiveSuppliers(() -> { com.minion.core.config.Config c = MinionApp.config(); return c == null || c.browserMirrorAdaptiveFps(); },
+                        () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null ? 15 : c.browserMirrorAdaptiveTargetFps(); },
+                        () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null ? 3000L : c.browserMirrorAdaptiveHoldMs(); });
+                m.setChromeVersionSupplier(() -> { BrowserManager manager = managers.get(); return manager == null ? null : manager.mirrorVersion(); });
+                return m; });
     }
 
     BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps, Mirrors mirrors) {
@@ -537,7 +545,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private BrowserMirror.Listener listener() {
         return new BrowserMirror.Listener() {
             @Override public void frame(byte[] jpeg, int offsetX, int offsetY, int viewportWidth, int viewportHeight) {
-                pendingFrame = new Frame(jpeg, viewportWidth, viewportHeight);
+                pendingFrame = new Frame(jpeg, viewportWidth, viewportHeight, mirror);
                 if (decoding.compareAndSet(false, true)) decoder.execute(BrowserDockPane.this::decode);
             }
             @Override public void status(String text, boolean connected) {
@@ -603,6 +611,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                         frameCssWidth = shownFrame.cssWidth > 0 ? shownFrame.cssWidth : image.getWidth();
                         frameCssHeight = shownFrame.cssHeight > 0 ? shownFrame.cssHeight : image.getHeight();
                         view.setImage(javafx.embed.swing.SwingFXUtils.toFXImage(image, null));
+                        if (shownFrame.mirror != null) shownFrame.mirror.diagnostics().recordUiDisplayed(System.currentTimeMillis());
                     });
                 } catch (IOException | RuntimeException brokenFrame) { /* 丢掉这一帧 */ }
             }
@@ -1110,6 +1119,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                     say(TAKING_OVER);
                 } else {
                     manager.resumeFromUserTakeover(sessionId);
+                    if (cursorBridge != null) cursorBridge.releaseTakeoverLatchIfResumed(true);
                     say("已继续：模型可以接着操作浏览器");
                 }
             } catch (IOException | RuntimeException problem) {

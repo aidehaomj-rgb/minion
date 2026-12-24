@@ -497,6 +497,9 @@ public class SessionManager {
 
     /** 右侧「浏览器」面板的画面帧率上限（browser.screencast.fps；内网浏览器方案 BR13）：右侧工作区在别的包里，经这里读 */
     public int browserScreencastFps() { return config == null ? 2 : config.browserScreencastFps(); }
+    public boolean browserMirrorAdaptiveFps() { return config == null || config.browserMirrorAdaptiveFps(); }
+    public int browserMirrorAdaptiveTargetFps() { return config == null ? 15 : config.browserMirrorAdaptiveTargetFps(); }
+    public int browserMirrorAdaptiveHoldMs() { return config == null ? 3000 : config.browserMirrorAdaptiveHoldMs(); }
 
     /**
      * 这个会话此刻正在跑的浏览器动作（内网浏览器方案 BR14；主 Agent 直接调的或它派出的 browser 子 Agent 调的）；没有、
