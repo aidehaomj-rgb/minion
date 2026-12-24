@@ -59,6 +59,12 @@ public class AgentCursorOverlayTest {
         task.get(30, TimeUnit.SECONDS);
     }
 
+    private static <T> T fxGet(final java.util.concurrent.Callable<T> c) throws Exception {
+        FutureTask<T> task = new FutureTask<T>(c);
+        Platform.runLater(task);
+        return task.get(30, TimeUnit.SECONDS);
+    }
+
     private static void sizeView(AgentCursorOverlay overlay, double w, double h) throws Exception {
         fx(() -> {
             Parent root = (Parent) overlay.view();
@@ -268,15 +274,19 @@ public class AgentCursorOverlayTest {
 
         overlay.aim(1L, 1L, 400, 300, true, "browsing", null);
         fx(() -> { });
-        assertTrue(overlay.isTimerRunning());
-        assertTrue(overlay.model().isActive());
+        // 首次直接落位后画面静态：保持 alpha=1 可见并保留像素，但 AnimationTimer 停止、仅挂一次淡出唤醒
+        assertFalse(overlay.isTimerRunning());
+        assertFalse(overlay.model().isActive());
+        assertEquals(1.0, overlay.model().getCursorAlpha(clock.now), 0.0);
 
-        // 30s 空闲阈值口径下：+2s（模型思考间隔）仍保持可见和计时器；推进到默认空闲淡出完成后才停表
         clock.advance(2_000L);
         fx(() -> overlay.runPendingFrameOnFx());
-        assertTrue(overlay.isTimerRunning());
+        assertFalse(overlay.isTimerRunning());
         assertEquals(1.0, overlay.model().getCursorAlpha(clock.now), 0.0);
-        clock.advance(AgentCursorMotionModel.IDLE_FADE_DELAY_MS + AgentCursorMotionModel.IDLE_FADE_DURATION_MS);
+        clock.advance(AgentCursorMotionModel.IDLE_FADE_DELAY_MS + 150L - 2_000L);
+        fx(() -> overlay.runPendingFrameOnFx());
+        assertTrue("淡出窗口内恢复逐帧 timer", overlay.isTimerRunning());
+        clock.advance(AgentCursorMotionModel.IDLE_FADE_DURATION_MS);
         fx(() -> overlay.runPendingFrameOnFx());
         assertFalse(overlay.isTimerRunning());
         assertFalse(overlay.model().isActive());
@@ -316,5 +326,119 @@ public class AgentCursorOverlayTest {
 
         overlay.setViewportMapping(0, 0, 800, 600, 800, 600);
         fx(() -> assertTrue(nonZeroAlphaPixels(overlay.canvasNode(), 195, 195, 30, 30) > 0));
+    }
+
+    @Test
+    public void staticHoldKeepsPixelsWithoutTimerAndFadesOnlyInFadeWindow() throws Exception {
+        final ManualClock clock = new ManualClock(10_000L);
+        final AgentCursorOverlay[] holder = new AgentCursorOverlay[1];
+        fx(() -> holder[0] = new AgentCursorOverlay(new AgentCursorMotionModel(clock), new AgentCursorOverlay.FxPoster() {
+            @Override public void post(Runnable task) { Platform.runLater(task); }
+        }));
+        AgentCursorOverlay overlay = holder[0];
+        sizeView(overlay, 800, 600);
+        overlay.setViewportMapping(0, 0, 800, 600, 800, 600);
+
+        overlay.aim(1L, 1L, 300, 300, true, "browsing", null);
+        fx(overlay::runPendingFrameOnFx);
+        assertTrue(fxGet(() -> nonZeroAlphaPixels(overlay.canvasNode(), 290, 290, 40, 40) > 0));
+        assertFalse(overlay.isTimerRunning());
+        assertTrue(fxGet(overlay::isIdleWakeupScheduled));
+
+        clock.advance(10_000L);   // +10s
+        fx(overlay::runPendingFrameOnFx);
+        assertEquals(1.0, overlay.model().getCursorAlpha(clock.now), 0.0);
+        assertFalse(overlay.model().isActiveAt(clock.now));
+        assertFalse(overlay.isTimerRunning());
+        assertTrue(fxGet(overlay::isIdleWakeupScheduled));
+        assertTrue("静态保持期不清画布，光标像素仍在", fxGet(() -> nonZeroAlphaPixels(overlay.canvasNode(), 290, 290, 40, 40) > 0));
+
+        clock.advance(15_000L);   // +25s
+        fx(overlay::runPendingFrameOnFx);
+        assertEquals(1.0, overlay.model().getCursorAlpha(clock.now), 0.0);
+        assertFalse(overlay.model().isActiveAt(clock.now));
+        assertFalse(overlay.isTimerRunning());
+        assertTrue(fxGet(overlay::isIdleWakeupScheduled));
+        assertTrue(fxGet(() -> nonZeroAlphaPixels(overlay.canvasNode(), 290, 290, 40, 40) > 0));
+
+        clock.advance(5_150L);    // +30.15s 进入 300ms 淡出窗
+        fx(overlay::runPendingFrameOnFx);
+        assertTrue(overlay.model().isActiveAt(clock.now));
+        assertTrue(overlay.isTimerRunning());
+        assertEquals(0.5, overlay.model().getCursorAlpha(clock.now), 1e-6);
+
+        clock.advance(200L);      // +30.35s 淡出结束
+        fx(overlay::runPendingFrameOnFx);
+        assertEquals(0.0, overlay.model().getCursorAlpha(clock.now), 0.0);
+        assertFalse(overlay.isTimerRunning());
+        assertFalse(fxGet(overlay::isIdleWakeupScheduled));
+        assertEquals(0, (int) fxGet(() -> nonZeroAlphaPixels(overlay.canvasNode(), 290, 290, 40, 40)));
+        overlay.clearAndStop();
+        fx(() -> { });
+    }
+
+    @Test
+    public void scheduledWakeupFiresIntoFadeAndIsCancelledByClearOrSupersededByNewAction() throws Exception {
+        final ManualClock clock = new ManualClock(50_000L);
+        final AgentCursorOverlay[] holder = new AgentCursorOverlay[1];
+        fx(() -> holder[0] = new AgentCursorOverlay(new AgentCursorMotionModel(clock), new AgentCursorOverlay.FxPoster() {
+            @Override public void post(Runnable task) { Platform.runLater(task); }
+        }));
+        AgentCursorOverlay overlay = holder[0];
+        sizeView(overlay, 800, 600);
+        overlay.setViewportMapping(0, 0, 800, 600, 800, 600);
+
+        // 1) 真实 PauseTransition 短延时唤醒：静态期 timer 停，到点唤醒后进入淡出并重新拉起 timer
+        overlay.aim(1L, 1L, 300, 300, true, "browsing", null);
+        fx(overlay::runPendingFrameOnFx);
+        assertFalse(overlay.isTimerRunning());
+        clock.advance(AgentCursorMotionModel.IDLE_FADE_DELAY_MS + 100L);
+        fx(() -> overlay.scheduleIdleWakeupOnFx(30L));
+        assertTrue(fxGet(overlay::isIdleWakeupScheduled));
+
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (System.currentTimeMillis() < deadline && !overlay.isTimerRunning()) {
+            Thread.sleep(20L);
+            fx(() -> { });
+        }
+        assertTrue("单次唤醒到期后 requestRender 触发淡出并拉起 timer", overlay.isTimerRunning());
+        clock.advance(AgentCursorMotionModel.IDLE_FADE_DURATION_MS);
+        fx(overlay::runPendingFrameOnFx);
+        assertFalse(overlay.isTimerRunning());
+        assertFalse(fxGet(overlay::isIdleWakeupScheduled));
+
+        // 2) clearAndStop 取消待执行唤醒：到期后不复活、不重画
+        overlay.aim(1L, 2L, 320, 320, true, "browsing", null);
+        clock.advance(500L);
+        fx(overlay::runPendingFrameOnFx);
+        assertFalse(overlay.isTimerRunning());
+        fx(() -> overlay.scheduleIdleWakeupOnFx(40L));
+        overlay.clearAndStop();
+        fx(() -> { });
+        Thread.sleep(150L);
+        fx(() -> { });
+        assertFalse(overlay.isTimerRunning());
+        assertFalse(fxGet(overlay::isIdleWakeupScheduled));
+        assertFalse(overlay.model().isCursorVisible());
+        assertEquals(0, (int) fxGet(() -> nonZeroAlphaPixels(overlay.canvasNode(), 0, 0, 800, 600)));
+
+        // 3) 静态等待期新动作 / 禁用以旧换新：旧唤醒被取消，不残留悬挂
+        overlay.setEnabled(true);
+        overlay.aim(2L, 1L, 350, 350, true, "browsing", null);
+        fx(overlay::runPendingFrameOnFx);
+        assertFalse(overlay.isTimerRunning());
+        assertTrue(fxGet(overlay::isIdleWakeupScheduled));
+        fx(() -> overlay.scheduleIdleWakeupOnFx(60_000L));
+        overlay.press(2L, 5L, 350, 350);
+        fx(overlay::runPendingFrameOnFx);
+        clock.advance(400L);   // rings/press 动画结束回到静态保持
+        fx(overlay::runPendingFrameOnFx);
+        assertFalse(overlay.isTimerRunning());
+        assertTrue(fxGet(overlay::isIdleWakeupScheduled));
+
+        overlay.setEnabled(false);
+        fx(() -> { });
+        assertFalse(overlay.isTimerRunning());
+        assertFalse(fxGet(overlay::isIdleWakeupScheduled));
     }
 }

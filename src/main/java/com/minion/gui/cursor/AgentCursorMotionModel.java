@@ -472,8 +472,24 @@ public class AgentCursorMotionModel {
         if (scaleBase < 0.999 && nowMs - scaleAnimStartMs < SCALE_RESTORE_DURATION_MS) return true;
         for (Ring r : rings) if (!r.expiredAt(nowMs)) return true;
         for (Hint h : hints) if (!h.expiredAt(nowMs)) return true;
-        if (pointerShown && hasRealPosition && cursorAlphaAt(nowMs) > 0.0) return true;
+        if (isBreathing() && pointerShown && hasRealPosition) return true;
+        if (pointerShown && hasRealPosition && !sessionActiveNow()) {
+            long idle = nowMs - lastActionMs;
+            if (idle >= idleFadeDelayMs && idle < idleFadeDelayMs + IDLE_FADE_DURATION_MS) return true;
+        }
         return false;
+    }
+
+    public synchronized long getLastActionMs() { return lastActionMs; }
+
+    /** 距空闲淡出起点剩余毫秒数：>0 表示处于静态可见等待期（需单次唤醒），0 表示已在淡出窗内，<0 表示无需唤醒。 */
+    public synchronized long millisUntilFadeStart(long nowMs) {
+        if (!enabled || !pointerShown || !hasRealPosition || sessionActiveNow()) return -1L;
+        if (lastActionMs == Long.MIN_VALUE) return -1L;
+        long idle = Math.max(0L, nowMs - lastActionMs);
+        if (idle < idleFadeDelayMs) return idleFadeDelayMs - idle;
+        if (idle < idleFadeDelayMs + IDLE_FADE_DURATION_MS) return 0L;
+        return -1L;
     }
 
     public synchronized boolean isEpochBound() { return epochBound; }

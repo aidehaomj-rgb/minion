@@ -314,4 +314,61 @@ public class WorkspaceDockAutoShowFxTest {
             handle.pool.shutdownNow();
         }
     }
+
+    /** P2-1：用户手动从「浏览器」页切到其它 Tab 置 suppressBrowserAutoShow，程序性自动展开/showBrowser/clear 与启动 suspend 不置。 */
+    @Test public void manualSwitchAwaySuppressesSameTurnAutoShowButProgrammaticSwitchesAndSuspendDoNot() throws Exception {
+        setUpRealDock();
+        com.minion.core.agent.Session coreSession = com.minion.core.agent.Session.create(tmp.getRoot().getAbsolutePath(), "no-model");
+        final com.minion.gui.session.SessionHandle handle = new com.minion.gui.session.SessionHandle(
+                coreSession.id, "ws", coreSession, null, new com.minion.gui.session.SessionController(), "t", false, null);
+        try {
+            fx(() -> {
+                dock.setSession(handle);
+                dock.setBrowserAutoShowSuppressSupplier(() -> handle.suppressBrowserAutoShow);
+                dock.setAutoShowContainerReveal(dock::showBrowserAutoSelected);
+                // 与 MainWindow 启动一致：默认收起走 suspend()，不经过 Tab 选择切换
+                dock.suspend();
+                return null;
+            });
+            assertFalse("启动 suspend 绝不能置 suppressBrowserAutoShow", handle.suppressBrowserAutoShow);
+            assertEquals(0, (int) fx(() -> ((TabPane) dock.getCenter()).getSelectionModel().getSelectedIndex()));
+
+            // ① 程序调用自动展开 / showBrowserAutoSelected 从预览页切到浏览器页，不置 suppress
+            fx(() -> { dock.showBrowserAutoSelected(); return null; });
+            assertEquals(5, (int) fx(() -> ((TabPane) dock.getCenter()).getSelectionModel().getSelectedIndex()));
+            assertFalse("程序性 showBrowserAutoSelected 不置 suppress", handle.suppressBrowserAutoShow);
+            fx(() -> { dock.showPreview(); dock.showBrowser(); return null; });
+            assertEquals(5, (int) fx(() -> ((TabPane) dock.getCenter()).getSelectionModel().getSelectedIndex()));
+            assertFalse("手动打开浏览器页本身也不置 suppress", handle.suppressBrowserAutoShow);
+            fx(() -> { dock.clear(); return null; });
+            assertFalse("程序性 clear 切回预览页不置 suppress", handle.suppressBrowserAutoShow);
+            fx(() -> { dock.setSession(handle); dock.showBrowserAutoSelected(); return null; });
+
+            // ② 模拟用户手动切到「预览」页：置 suppress=true，同轮即便 autoShown 被重置为 false 也不拽回
+            fx(() -> { ((TabPane) dock.getCenter()).getSelectionModel().select(0); return null; });
+            assertTrue("用户手动切离浏览器页置 suppressBrowserAutoShow=true", handle.suppressBrowserAutoShow);
+            assertEquals(0, (int) fx(() -> ((TabPane) dock.getCenter()).getSelectionModel().getSelectedIndex()));
+            fx(() -> { dock.browserPane().cursorBridge().onManualOpen(); return null; });
+            Thread.sleep(100);
+            fx(() -> null);
+            int showsBefore = (int) fx(() -> dock.browserPane().cursorBridge().autoShowCount());
+            emitRealHubAction(browserManager.fake, 10, 260, 270);
+            Thread.sleep(250);
+            fx(() -> null);
+            assertEquals("同轮后续浏览器动作不把用户拽回浏览器页", 0,
+                    (int) fx(() -> ((TabPane) dock.getCenter()).getSelectionModel().getSelectedIndex()));
+            assertEquals(showsBefore, (int) fx(() -> dock.browserPane().cursorBridge().autoShowCount()));
+
+            // ③ 新轮 running 重置 suppress=false + onNewTurnStarted 后能正常自动弹出
+            fx(() -> { handle.suppressBrowserAutoShow = false; dock.resetBrowserAutoShowForNewTurn(); return null; });
+            emitRealHubAction(browserManager.fake, 11, 280, 290);
+            eventually("新轮清 suppress 后同一会话再次自动展开到浏览器页", () -> fx(() ->
+                    ((TabPane) dock.getCenter()).getSelectionModel().getSelectedIndex() == 5
+                            && dock.browserPane().shown()));
+            assertFalse("新轮自动弹出仍不置 suppress", handle.suppressBrowserAutoShow);
+            assertFalse("全程不弹出 Stage", stage.isShowing());
+        } finally {
+            handle.pool.shutdownNow();
+        }
+    }
 }

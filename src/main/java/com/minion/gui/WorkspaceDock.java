@@ -67,13 +67,17 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
             if(b==runtimeTab)runtime.setSession(owner);
             if(b==traceTab)trace.setSession(owner);   // 切到这一页时重读：文件可能刚刚才有
             // 浏览器页看得见才开始镜像，看不见就断：别为一个没人看的面板占着一条调试连接
-            if(a==browserTab)browser.panelHidden();
+            if(a==browserTab){
+                browser.panelHidden();
+                if(!programmaticTabSwitch&&b!=browserTab&&owner!=null&&!owner.deleted)owner.suppressBrowserAutoShow=true;
+            }
             if(b==browserTab)browser.panelShown();
         });
         setCenter(tabs);
     }
 
     private SessionHandle owner;
+    private boolean programmaticTabSwitch;
     /** 自动弹出时的外层完整展开（由 MainWindow 注入：把 dock 放回 workspaceSplit、resume、恢复分隔条后再选中浏览器页）；null 时退回内部切页 */
     private Runnable autoShowContainerReveal;
     void setAutoShowContainerReveal(Runnable action){ this.autoShowContainerReveal = action; }
@@ -93,7 +97,7 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         changes.setSession(handle);runtime.setSession(handle);trace.setSession(handle);browser.setSession(handle==null?null:handle.id);
         files.setRoot(handle==null||handle.loop==null?null:java.nio.file.Paths.get(handle.loop.workspace().workDir()));
     }
-    void showPreview(){if(fullDock)tabs.getSelectionModel().select(0);}
+    void showPreview(){if(fullDock){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{tabs.getSelectionModel().select(0);}finally{programmaticTabSwitch=prev;}}}
     /** 工作区收起时文件树不再跟着磁盘变化刷新：看门线程照常收事件，重新展开时补刷一次；浏览器页的镜像也停掉 */
     void suspend(){if(fullDock){files.suspend();browser.panelHidden();}}
     void resume(){
@@ -101,19 +105,26 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         files.resume();
         if(tabs.getSelectionModel().getSelectedIndex()==5)browser.panelShown();
     }
-    void showChanges(){if(fullDock){tabs.getSelectionModel().select(2);changes.refresh();}}
-    void showRuntime(){if(fullDock){tabs.getSelectionModel().select(3);runtime.setSession(owner);}}
+    void showChanges(){if(fullDock){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{tabs.getSelectionModel().select(2);changes.refresh();}finally{programmaticTabSwitch=prev;}}}
+    void showRuntime(){if(fullDock){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{tabs.getSelectionModel().select(3);runtime.setSession(owner);}finally{programmaticTabSwitch=prev;}}}
     /** W18：切到「诊断」页看当前会话任务时间轴的只读回放 */
-    void showTrace(){if(fullDock){tabs.getSelectionModel().select(4);trace.setSession(owner);}}
+    void showTrace(){if(fullDock){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{tabs.getSelectionModel().select(4);trace.setSession(owner);}finally{programmaticTabSwitch=prev;}}}
     /** 内网浏览器方案 BR13：切到「浏览器」页看当前会话绑定的页签的实时画面（选中页签那一下监听器会让它开始镜像） */
     void showBrowser(){showBrowser(true);}
-    private void showBrowser(boolean manual){if(!fullDock)return;if(!manual&&autoShowContainerReveal!=null){autoShowContainerReveal.run();return;}browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);if(manual)browser.browserShownManually();}
+    private void showBrowser(boolean manual){
+        if(!fullDock)return;
+        boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;
+        try{
+            if(!manual&&autoShowContainerReveal!=null){autoShowContainerReveal.run();return;}
+            browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);if(manual)browser.browserShownManually();
+        }finally{programmaticTabSwitch=prev;}
+    }
     /** MainWindow 完整展开容器后选中「浏览器」页：不再回调 autoShowContainerReveal，也不调 browserShownManually 把自动弹出计数去抖清回 false。 */
-    void showBrowserAutoSelected(){if(fullDock){browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);}}
+    void showBrowserAutoSelected(){if(fullDock){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);}finally{programmaticTabSwitch=prev;}}}
     BrowserDockPane browserPane(){return browser;}
     ArtifactPreviewPane preview(){return preview;}
     void openPreview(String path){showPreview();preview.open(path);}
     // owner 必须一起清掉：setSession 以 owner==handle 短路，A → B → A 切回来后变更页会一直停在“无活动会话”
-    void clear(){owner=null;preview.clear();if(fullDock){changes.setSession(null);runtime.setSession(null);trace.setSession(null);browser.setSession(null);files.setRoot(null);tabs.getSelectionModel().select(0);}}
+    void clear(){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{owner=null;preview.clear();if(fullDock){changes.setSession(null);runtime.setSession(null);trace.setSession(null);browser.setSession(null);files.setRoot(null);tabs.getSelectionModel().select(0);}}finally{programmaticTabSwitch=prev;}}
     @Override public void close(){preview.close();if(fullDock){runtime.close();trace.close();browser.close();files.close();}}
 }

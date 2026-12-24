@@ -785,8 +785,10 @@ public class BrowserSession {
     /** 光标锚点 CSS 坐标：优先最近指针位置，否则取主视口中心（仅在已有光标订阅者时读布局视口；取不到退回 800x600 的中心） */
     double[] cursorAnchorCss() {
         if (hasLastCursorCss) return new double[]{lastCursorCssX, lastCursorCssY};
+        Tab tab = current;
+        if (tab == null) return new double[]{400.0, 300.0};
         try {
-            JsonObject metrics = cmd("Page.getLayoutMetrics", new JsonObject());
+            JsonObject metrics = cmd(tab, "Page.getLayoutMetrics", new JsonObject());
             JsonObject viewport = metrics.has("cssLayoutViewport") && metrics.get("cssLayoutViewport").isJsonObject()
                     ? metrics.getAsJsonObject("cssLayoutViewport")
                     : metrics.has("layoutViewport") && metrics.get("layoutViewport").isJsonObject()

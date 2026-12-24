@@ -1,7 +1,10 @@
 package com.minion.gui.cursor;
 
+import javafx.animation.Animation;
 import javafx.animation.AnimationTimer;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.util.Duration;
 import javafx.scene.Node;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.canvas.GraphicsContext;
@@ -38,6 +41,8 @@ public class AgentCursorOverlay {
 
     private AnimationTimer timer;
     private volatile boolean timerRunning;
+    private PauseTransition idleWakeup;
+    private long idleWakeupSeq;
 
     public AgentCursorOverlay() {
         this(new AgentCursorMotionModel(), new FxPoster() {
@@ -69,6 +74,9 @@ public class AgentCursorOverlay {
 
         root.widthProperty().addListener((obs, oldV, newV) -> requestRender());
         root.heightProperty().addListener((obs, oldV, newV) -> requestRender());
+        root.visibleProperty().addListener((obs, oldV, newV) -> {
+            if (!Boolean.TRUE.equals(newV)) postSafely(this::stopIdleWakeupOnFx);
+        });
 
         timer = new AnimationTimer() {
             @Override public void handle(long now) {
@@ -108,6 +116,7 @@ public class AgentCursorOverlay {
         long token = renderEpoch.incrementAndGet();
         model.clearAndStop();
         postSafely(() -> {
+            stopIdleWakeupOnFx();
             if (token != renderEpoch.get()) return;
             stopTimerOnFx();
             clearCanvasOnFx();
@@ -120,6 +129,7 @@ public class AgentCursorOverlay {
             long token = renderEpoch.incrementAndGet();
             model.setEnabled(false);
             postSafely(() -> {
+                stopIdleWakeupOnFx();
                 if (token != renderEpoch.get()) return;
                 stopTimerOnFx();
                 clearCanvasOnFx();
@@ -183,8 +193,39 @@ public class AgentCursorOverlay {
             drawStatusPill(gc, w, model.getDisplayLabel());
         }
 
-        if (model.isActiveAt(now) && model.isEnabled()) startTimerOnFx();
-        else stopTimerOnFx();
+        stopIdleWakeupOnFx();
+        if (model.isActiveAt(now) && model.isEnabled()) {
+            startTimerOnFx();
+        } else {
+            stopTimerOnFx();
+            long wakeInMs = model.millisUntilFadeStart(now);
+            if (model.isEnabled() && wakeInMs > 0L) scheduleIdleWakeupOnFx(wakeInMs);
+        }
+    }
+
+    /** 复用同一个单次 PauseTransition 调度淡出唤醒；仅 FX 线程调用。 */
+    void scheduleIdleWakeupOnFx(long delayMs) {
+        stopIdleWakeupOnFx();
+        if (idleWakeup == null) idleWakeup = new PauseTransition();
+        final long token = renderEpoch.get();
+        final long seq = idleWakeupSeq;
+        idleWakeup.setDuration(Duration.millis(Math.max(1L, delayMs)));
+        idleWakeup.setOnFinished(ev -> {
+            if (seq != idleWakeupSeq || token != renderEpoch.get()) return;
+            if (!model.isEnabled() || !model.isCursorVisible()) return;
+            if (model.millisUntilFadeStart(model.nowMillis()) < 0L) return;
+            requestRender();
+        });
+        idleWakeup.play();
+    }
+
+    private void stopIdleWakeupOnFx() {
+        idleWakeupSeq++;
+        if (idleWakeup != null) idleWakeup.stop();
+    }
+
+    boolean isIdleWakeupScheduled() {
+        return idleWakeup != null && idleWakeup.getStatus() == Animation.Status.RUNNING;
     }
 
     private void drawHints(GraphicsContext gc, long now) {

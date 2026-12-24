@@ -299,15 +299,18 @@ public class AgentCursorMotionModelTest {
         assertEquals(30_000L, m.getIdleFadeDelayMs());
         m.aim(1L, 1L, 50, 50, true, "browsing", null);
 
-        clock.advance(10_000);   // 模型思考 10s：仍清晰停在原位置
+        clock.advance(10_000);   // 模型思考 10s：仍清晰停在原位置，但静态保持期不跑逐帧动画
         assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
-        assertTrue(m.isActive());
+        assertFalse("static idle hold is visible without per-frame timer", m.isActive());
         clock.advance(19_999);
         assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
-        clock.advance(1);        // 到 30_000ms 边界：刚开始淡出，alpha 仍为 1
+        assertFalse(m.isActive());
+        clock.advance(1);        // 到 30_000ms 边界：进入淡出窗，alpha 仍为 1，timer 恢复逐帧
         assertEquals(1.0, m.getCursorAlpha(clock.now), 1e-9);
+        assertTrue(m.isActive());
         clock.advance(150);
         assertEquals(0.5, m.getCursorAlpha(clock.now), 1e-9);
+        assertTrue(m.isActive());
         clock.advance(150);
         assertEquals(0.0, m.getCursorAlpha(clock.now), 0.0);
         assertFalse("idle faded cursor must let timer stop", m.isActive());
@@ -320,11 +323,50 @@ public class AgentCursorMotionModelTest {
         clock.advance(5_150L);
         assertEquals(0.5, custom.getCursorAlpha(clock.now), 1e-9);
 
-        // 活动期（如本轮 running）保持 alpha=1 不隐退
+        // 活动期（如本轮 running）保持 alpha=1 不隐退，且同样不因 alpha>0 空转 timer
         custom.setSessionActiveSupplier(() -> true);
         clock.advance(60_000L);
         assertEquals(1.0, custom.getCursorAlpha(clock.now), 0.0);
-        assertTrue(custom.isActive());
+        assertFalse(custom.isActive());
+    }
+
+    @Test
+    public void staticHoldRemainingWakeupDelayAndBreathingTransitionWindows() {
+        ManualClock clock = new ManualClock(5_000L);
+        AgentCursorMotionModel m = new AgentCursorMotionModel(clock);
+        m.aim(1L, 1L, 100, 100, true, "browsing", null);
+
+        assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
+        assertFalse(m.isActiveAt(clock.now));
+        assertEquals(30_000L, m.millisUntilFadeStart(clock.now));
+
+        clock.advance(10_000L);
+        assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
+        assertFalse(m.isActiveAt(clock.now));
+        assertEquals(20_000L, m.millisUntilFadeStart(clock.now));
+
+        clock.advance(15_000L);   // +25s
+        assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
+        assertFalse(m.isActiveAt(clock.now));
+        assertEquals(5_000L, m.millisUntilFadeStart(clock.now));
+
+        clock.advance(5_150L);    // +30.15s 进入淡出窗
+        assertEquals(0.5, m.getCursorAlpha(clock.now), 1e-9);
+        assertTrue(m.isActiveAt(clock.now));
+        assertEquals(0L, m.millisUntilFadeStart(clock.now));
+
+        clock.advance(200L);      // +30.35s 淡出结束
+        assertEquals(0.0, m.getCursorAlpha(clock.now), 0.0);
+        assertFalse(m.isActiveAt(clock.now));
+        assertEquals(-1L, m.millisUntilFadeStart(clock.now));
+
+        // 呼吸光晕相位属于真实连续动画，移动结束后保持期仍需逐帧驱动
+        m.aim(1L, 2L, 120, 120, true, "thinking", null);
+        clock.advance(400L);
+        assertTrue(m.isBreathing());
+        assertTrue(m.isActiveAt(clock.now));
+        m.setReducedMotion(true);
+        assertFalse(m.isActiveAt(clock.now));
     }
 
     @Test
