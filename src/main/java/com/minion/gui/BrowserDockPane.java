@@ -149,7 +149,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private static final class Frame {
         final byte[] jpeg;
         final int cssWidth, cssHeight;
-        Frame(byte[] jpeg, int cssWidth, int cssHeight) { this.jpeg = jpeg; this.cssWidth = cssWidth; this.cssHeight = cssHeight; }
+        final BrowserMirror mirror;
+        Frame(byte[] jpeg, int cssWidth, int cssHeight, BrowserMirror mirror) { this.jpeg = jpeg; this.cssWidth = cssWidth; this.cssHeight = cssHeight; this.mirror = mirror; }
     }
     private final AtomicBoolean decoding = new AtomicBoolean();
     /** 状态行的三个来源：镜像的连接状态（镜像线程写）、轮询到的「等待用户」（后台线程写）、按钮的结果（只在界面线程上读写） */
@@ -167,6 +168,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private final BrowserSession.ActivityListener activityListener = new BrowserSession.ActivityListener() {
         @Override public void activity(final BrowserActivity event) {
             if (!shown || closed || event == null) return;
+            BrowserMirror activeMirror = mirror;
+            if (activeMirror != null) activeMirror.onAgentActivity(System.currentTimeMillis());
             Platform.runLater(new Runnable() {
                 @Override public void run() {
                     if (!shown || closed) return;
@@ -537,7 +540,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private BrowserMirror.Listener listener() {
         return new BrowserMirror.Listener() {
             @Override public void frame(byte[] jpeg, int offsetX, int offsetY, int viewportWidth, int viewportHeight) {
-                pendingFrame = new Frame(jpeg, viewportWidth, viewportHeight);
+                pendingFrame = new Frame(jpeg, viewportWidth, viewportHeight, mirror);
                 if (decoding.compareAndSet(false, true)) decoder.execute(BrowserDockPane.this::decode);
             }
             @Override public void status(String text, boolean connected) {
@@ -603,6 +606,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                         frameCssWidth = shownFrame.cssWidth > 0 ? shownFrame.cssWidth : image.getWidth();
                         frameCssHeight = shownFrame.cssHeight > 0 ? shownFrame.cssHeight : image.getHeight();
                         view.setImage(javafx.embed.swing.SwingFXUtils.toFXImage(image, null));
+                        if (shownFrame.mirror != null) shownFrame.mirror.diagnostics().recordUiDisplayed(System.currentTimeMillis());
                     });
                 } catch (IOException | RuntimeException brokenFrame) { /* 丢掉这一帧 */ }
             }

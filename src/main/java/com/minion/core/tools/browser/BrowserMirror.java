@@ -5,6 +5,9 @@ import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.util.Base64;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * 右侧「浏览器」面板的实时画面与用户输入通道：一条独立调试连接附着到指定页签，模型会话不经过它。
@@ -111,6 +114,12 @@ public final class BrowserMirror implements AutoCloseable {
     /** 每秒最多交给监听者几帧（0 = 不限）：到得更密的推流帧照样回执，只是不交出去（browser.screencast.fps，省 CPU） */
     private final int maxFps;
     private final BrowserDiagnostics diagnostics = new BrowserDiagnostics();
+    private volatile long lastAgentActivityAtMs;
+    private volatile int appliedEveryNth = EVERY_NTH;
+    private volatile int appliedMaxFps;
+    private BooleanSupplier adaptiveEnabled = () -> true;
+    private IntSupplier adaptiveTargetFps = () -> 15;
+    private LongSupplier adaptiveHoldMs = () -> 3000L;
     /** 上一帧交给监听者的时间 */
     private volatile long lastDeliveredAt;
     private volatile double lastFrameTimestamp;
@@ -152,10 +161,17 @@ public final class BrowserMirror implements AutoCloseable {
         this.source = source;
         this.listener = listener;
         this.maxFps = maxFps <= 0 ? 0 : maxFps;
+        this.appliedMaxFps = this.maxFps;
     }
     public BrowserDiagnostics diagnostics() { return diagnostics; }
     /** Records a model-agent action for adaptive streaming policy consumers. */
-    public void onAgentActivity(long nowMs) { }
+    public void onAgentActivity(long nowMs) { lastAgentActivityAtMs = nowMs; }
+    public void resetAgentActivity() { lastAgentActivityAtMs = 0; }
+    public void setAdaptiveSuppliers(BooleanSupplier enabled, IntSupplier target, LongSupplier hold) { if (enabled != null) adaptiveEnabled = enabled; if (target != null) adaptiveTargetFps = target; if (hold != null) adaptiveHoldMs = hold; }
+    int desiredEveryNth(long now) { return adaptiveEnabled.getAsBoolean() && lastAgentActivityAtMs > 0 && now - lastAgentActivityAtMs <= adaptiveHoldMs.getAsLong() ? 1 : EVERY_NTH; }
+    int desiredMaxFps(long now) { return adaptiveEnabled.getAsBoolean() && lastAgentActivityAtMs > 0 && now - lastAgentActivityAtMs <= adaptiveHoldMs.getAsLong() ? adaptiveTargetFps.getAsInt() : maxFps; }
+    int appliedEveryNth() { return appliedEveryNth; }
+    int appliedMaxFps() { return appliedMaxFps; }
 
     /** 开始（已经在跑就只当催一下）；Chrome 没起来也没关系——线程会每 1.5 秒看一眼，起来了自动连上 */
     public void start() {
@@ -528,7 +544,8 @@ public final class BrowserMirror implements AutoCloseable {
                 diagnostics.recordAck();
             }
             // 到得太密：回执照发（不让 Chrome 停下来），这一帧不交给面板
-            if (maxFps > 0 && lastFrameAt - lastDeliveredAt < 1000L / maxFps) { diagnostics.recordDroppedByLimit(); return; }
+            int lim = appliedMaxFps;
+            if (lim > 0 && lastFrameAt - lastDeliveredAt < 1000L / lim) { diagnostics.recordDroppedByLimit(); return; }
         }
         String data = text(params, "data");
         if (data.isEmpty()) return;
