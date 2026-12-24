@@ -13,6 +13,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.HashSet;
+import java.util.Set;
+import com.minion.core.tools.browser.ViewportTransform;
 
 /**
  * 工作区可视化光标桥（事件流 → {@link AgentCursorOverlay} / 运动模型）。
@@ -69,10 +72,11 @@ public final class BrowserCursorBridge {
                     || !positiveFinite(cssW) || !positiveFinite(cssH) || !finite(viewOriginX) || !finite(viewOriginY)) {
                 return invalid();
             }
-            double scale = Math.min(viewW / imageW, viewH / imageH);
-            double contentW = imageW * scale, contentH = imageH * scale;
-            double left = viewOriginX + (viewW - contentW) / 2.0;
-            double top = viewOriginY + (viewH - contentH) / 2.0;
+            double[] rect = ViewportTransform.contentRect(viewW, viewH, imageW, imageH);
+            if (rect == null) return invalid();
+            double contentW = rect[2], contentH = rect[3];
+            double left = viewOriginX + rect[0];
+            double top = viewOriginY + rect[1];
             return new ViewportMapping(left, top, contentW, contentH, cssW, cssH);
         }
 
@@ -82,8 +86,8 @@ public final class BrowserCursorBridge {
                     && finite(offsetX) && finite(offsetY);
         }
 
-        public double viewX(double cssX) { return offsetX + cssX * viewWidth / cssWidth; }
-        public double viewY(double cssY) { return offsetY + cssY * viewHeight / cssHeight; }
+        public double viewX(double cssX) { return ViewportTransform.cssToView(cssX, offsetX, viewWidth, cssWidth); }
+        public double viewY(double cssY) { return ViewportTransform.cssToView(cssY, offsetY, viewHeight, cssHeight); }
 
         private static boolean finite(double v) { return !Double.isNaN(v) && !Double.isInfinite(v); }
         private static boolean positiveFinite(double v) { return finite(v) && v > 0.0; }
@@ -161,6 +165,33 @@ public final class BrowserCursorBridge {
     private double lastCssX, lastCssY;                       // poster（FX）线程
     private BrowserSession lastLoggedSession;                 // poster（FX）线程：开关 / 订阅诊断日志去重
     private boolean lastLoggedSwitchOn, lastLoggedSubscribed, cursorLogWritten;
+    private volatile boolean takeoverLatched;
+    private volatile String boundTargetId = "";
+    private long lastClickSeq;
+    private final Set<Long> completedClickSeqs = new HashSet<Long>();
+
+    public boolean isTakeoverLatched() { return takeoverLatched; }
+    public long lastClickSeq() { return lastClickSeq; }
+    public void latchTakeover() {
+        takeoverLatched = true;
+        try { poster.accept(() -> sink.clearAndStop()); } catch (RuntimeException ignored) { }
+    }
+    public void releaseTakeoverLatch() { takeoverLatched = false; }
+    public void releaseTakeoverLatchIfResumed(boolean resumeSucceeded) { if (resumeSucceeded) takeoverLatched = false; }
+
+    public static String normalizePhase(String phase, String kind) {
+        String p = phase == null ? "" : phase.trim().toLowerCase(java.util.Locale.ROOT);
+        String k = kind == null ? "" : kind.trim().toUpperCase(java.util.Locale.ROOT);
+        if ("press".equals(p) || "release".equals(p) || "click".equals(p) || "press".equals(k) || "release".equals(k)) return "clicking";
+        if ("scroll".equals(p) || "scrolling".equals(p) || "scroll".equals(k)) return "scrolling";
+        if ("typing".equals(p) || "phase_typing".equals(p)) return "typing";
+        if ("thinking".equals(p) || "phase_thinking".equals(p)) return "thinking";
+        if ("loading".equals(p) || "phase_loading".equals(p)) return "loading";
+        if ("done".equals(p) || "phase_done".equals(p)) return "done";
+        if ("idle".equals(p)) return "idle";
+        if ("browsing".equals(p)) return "browsing";
+        return BrowserAgentActionEvent.CLEAR.equals(k) ? "idle" : "browsing";
+    }
 
     public BrowserCursorBridge(AgentCursorOverlay overlay,
                                Supplier<BrowserSession> sessionSupplier,
@@ -236,6 +267,8 @@ public final class BrowserCursorBridge {
             closeSubscription();
             invalidateQueue();
             attachedSession = null;
+            boundTargetId = "";
+            takeoverLatched = false;
             epochFilter.reset();
             hasLastCss = false;
             if (!switchStateKnown || lastSwitchOn) {
@@ -257,7 +290,9 @@ public final class BrowserCursorBridge {
             lastSwitchOn = true;
             switchStateKnown = true;
         }
-        if (session != attachedSession) {
+        String currentTarget = session == null ? "" : safeCurrentTargetId(session);
+        boolean targetChanged = session == attachedSession && !Objects.equals(boundTargetId, currentTarget);
+        if (session != attachedSession || targetChanged) {
             closeSubscription();
             invalidateQueue();
             attachedSession = session;
@@ -266,6 +301,8 @@ public final class BrowserCursorBridge {
             autoShown = false;
             lastMapping = null;
             sink.clearAndStop();
+            takeoverLatched = false;
+            boundTargetId = currentTarget;
             if (session != null) {
                 BrowserAgentActionHub hub = session.agentActions();
                 if (hub != null && hub.isEnabled()) subscription = hub.subscribe(new BrowserAgentActionListenerImpl(queueGeneration));
@@ -422,6 +459,10 @@ public final class BrowserCursorBridge {
             sink.clearAndStop();
             return;
         }
+        if (takeoverLatched) return;
+        String target = boundTargetId;
+        if ((target == null || target.isEmpty()) && attachedSession != null) target = safeCurrentTargetId(attachedSession);
+        if (e.targetId != null && !e.targetId.isEmpty() && target != null && !target.isEmpty() && !e.targetId.equals(target)) return;
         boolean newer = epochFilter.isNewerEpoch(e);
         if (!epochFilter.accept(e)) return;   // 清屏 / 换代次之后迟到的旧代次事件，在应用这一刻丢弃
         if (newer) {
@@ -442,26 +483,32 @@ public final class BrowserCursorBridge {
 
         switch (e.kind) {
             case BrowserAgentActionEvent.AIM:
-                sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, e.hasPosition, e.phase, e.label);
+                sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, e.hasPosition, normalizePhase(e.phase, e.kind), e.label);
                 break;
             case BrowserAgentActionEvent.PRESS:
+                observeClickSeq(e);
                 if (e.hasPosition) sink.press(e.sessionEpoch, e.seq, e.cssX, e.cssY);
                 break;
             case BrowserAgentActionEvent.RELEASE:
+                observeClickSeq(e);
                 // 松开只微移到松开点，不画橙色待确认圈、也不消费 release 的 actionSeq；最终颜色等 STATUS(done)
-                if (e.hasPosition) sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, true, e.phase, e.label);
+                if (e.hasPosition) sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, true, normalizePhase(e.phase, e.kind), e.label);
                 break;
             case BrowserAgentActionEvent.STATUS:
                 if (BrowserAgentActionEvent.PHASE_DONE.equals(e.phase)) {
+                    long click = e.actionId == 0 ? e.seq : e.actionId;
+                    if (completedClickSeqs.contains(click)) break;
+                    completedClickSeqs.add(click);
+                    if (click > lastClickSeq) lastClickSeq = click;
                     sink.release(e.sessionEpoch, e.seq, e.verified, e.failed, e.statusText);
                 } else if (e.hasPosition) {
-                    sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, true, e.phase, e.label);
+                    sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, true, normalizePhase(e.phase, e.kind), e.label);
                 } else if (hasLastCss) {
                     // 无坐标中间状态（如 typing）：只更新状态胶囊并保持指针停在最近已知位置，不隐藏指针
-                    sink.aim(e.sessionEpoch, e.seq, lastCssX, lastCssY, true, e.phase, e.label);
+                    sink.aim(e.sessionEpoch, e.seq, lastCssX, lastCssY, true, normalizePhase(e.phase, e.kind), e.label);
                 } else {
                     // 没有坐标也不传假坐标：模型只更新状态文字/颜色，不隐藏已有指针（本来没指针则仍不显示）
-                    sink.aim(e.sessionEpoch, e.seq, 0, 0, false, e.phase, e.label);
+                    sink.aim(e.sessionEpoch, e.seq, 0, 0, false, normalizePhase(e.phase, e.kind), e.label);
                 }
                 break;
             case BrowserAgentActionEvent.SCROLL:
@@ -479,6 +526,15 @@ public final class BrowserCursorBridge {
         if (observed != null) {
             try { observed.run(); } catch (RuntimeException hookFailed) { /* 状态提示失败不影响光标绘制 */ }
         }
+    }
+
+    private static String safeCurrentTargetId(BrowserSession session) {
+        try { return session.currentTabId(); } catch (RuntimeException ignored) { return ""; }
+    }
+
+    private void observeClickSeq(BrowserAgentActionEvent e) {
+        long click = e.actionId == 0 ? e.seq : e.actionId;
+        if (click > lastClickSeq) lastClickSeq = click;
     }
 
     private static int scrollDeltaY(double deltaY) {
@@ -571,7 +627,7 @@ public final class BrowserCursorBridge {
 
     /** 复用现有「接管」按钮：立即清屏，并在新建守护线程上发 CLEAR + 会话接管闩锁（绝不占 FX 线程）。 */
     public void requestTakeoverAsync(String label) {
-        poster.accept(() -> { if (!closed) sink.clearAndStop(); });
+        latchTakeover();
         final String cleanLabel = label == null || label.trim().isEmpty() ? "用户点击人工接管" : label;
         Thread worker = new Thread(() -> {
             try {

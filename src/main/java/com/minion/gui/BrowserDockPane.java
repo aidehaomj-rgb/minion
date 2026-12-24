@@ -1119,6 +1119,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                     say(TAKING_OVER);
                 } else {
                     manager.resumeFromUserTakeover(sessionId);
+                    if (cursorBridge != null) cursorBridge.releaseTakeoverLatchIfResumed(true);
                     say("已继续：模型可以接着操作浏览器");
                 }
             } catch (IOException | RuntimeException problem) {
