@@ -211,7 +211,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private boolean cursorWaitingFrame;
 
     BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps) {
-        this(managers, workspaces, maxFps, BrowserMirror::new);
+        this(managers, workspaces, maxFps, (s, l, f) -> { BrowserMirror m = new BrowserMirror(s, l, f); m.setAdaptiveSuppliers(() -> { com.minion.core.config.Config c = MinionApp.config(); return c == null || c.browserMirrorAdaptiveFps(); }, () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null ? 15 : c.browserMirrorAdaptiveTargetFps(); }, () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null ? 3000L : c.browserMirrorAdaptiveHoldMs(); }); return m; });
     }
 
     BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps, Mirrors mirrors) {

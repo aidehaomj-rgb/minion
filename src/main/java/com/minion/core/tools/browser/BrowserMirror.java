@@ -299,7 +299,9 @@ public final class BrowserMirror implements AutoCloseable {
                                 cast.addProperty("quality", FRAME_QUALITY);
                                 cast.addProperty("maxWidth", MAX_WIDTH);
                                 cast.addProperty("maxHeight", MAX_HEIGHT);
-                                cast.addProperty("everyNthFrame", EVERY_NTH);
+                                appliedEveryNth = desiredEveryNth(System.currentTimeMillis());
+                                appliedMaxFps = desiredMaxFps(System.currentTimeMillis());
+                                cast.addProperty("everyNthFrame", appliedEveryNth);
                                 fresh.command(sid, "Page.startScreencast", cast);
                             }
                             mine = fresh;
@@ -347,6 +349,7 @@ public final class BrowserMirror implements AutoCloseable {
                 report("镜像出错：" + problem.getMessage(), false);
             }
             if (!running) break;
+            applyAdaptiveTick(System.currentTimeMillis());
             try { Thread.sleep(200); }
             catch (InterruptedException interrupted) { break; }
         }
@@ -523,6 +526,12 @@ public final class BrowserMirror implements AutoCloseable {
 
     /** 上一次报出去的状态（只在镜像线程上碰） */
     private String lastStatusKey = "";
+    void applyAdaptiveTick(long nowMs) {
+        int nth = desiredEveryNth(nowMs), fps = desiredMaxFps(nowMs);
+        if (nth == appliedEveryNth && fps == appliedMaxFps) return;
+        appliedEveryNth = nth;
+        appliedMaxFps = fps;
+    }
 
     /** 同一句状态不重复报：Chrome 没起来时每 1.5 秒查一次，面板不需要一直重画同一行字 */
     private void report(String text, boolean connected) {
