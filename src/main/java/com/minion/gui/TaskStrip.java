@@ -55,9 +55,6 @@ public final class TaskStrip extends VBox {
     private final SessionManager.Listener boardListener;
     private boolean expanded;
     private String lastSignature = "";
-    private Runnable afterRefresh;
-    private volatile boolean stopped;
-    private boolean listenerAttached;
 
     public TaskStrip(SessionManager manager, Config config, Runnable openDashboard) {
         this.manager = manager;
@@ -109,7 +106,6 @@ public final class TaskStrip extends VBox {
             @Override public void onTaskBoardChanged(SessionHandle h, TaskBoardEvent event) { pump.offer(h, event); }
         };
         manager.addListener(boardListener);
-        listenerAttached = true;
         timer.play();
     }
 
@@ -121,40 +117,13 @@ public final class TaskStrip extends VBox {
 
     /** 窗口隐藏/会话宿主销毁时停轮询并摘掉监听（防 Timeline 泄漏，照 TaskDashboard 生命周期） */
     public void stop() {
-        stopped = true;
         timer.stop();
-        if (listenerAttached) {
-            manager.removeListener(boardListener);
-            listenerAttached = false;
-        }
+        manager.removeListener(boardListener);
         pump.stop();
     }
 
-    /** 窗口重显时恢复被 stop() 停掉的数据监听与轮询（幂等；与 pausePolling 测试语义互不干扰）。 */
-    public void resume() {
-        if (!stopped) return;
-        onFx(new Runnable() {
-            @Override public void run() {
-                if (!stopped) return;
-                stopped = false;
-                pump.restart();
-                if (!listenerAttached) {
-                    manager.addListener(boardListener);
-                    listenerAttached = true;
-                }
-                refresh();
-                timer.play();
-            }
-        });
-    }
-
-    public boolean isStopped() { return stopped; }
-
     /** 只停 1 秒轮询、监听保留：测试用它证明刷新来自事件而不是 tick */
     void pausePolling() { timer.stop(); }
-
-    /** 刷新完成回调（任务条隐藏挂载作数据引擎时供外层胶囊同步展示；始终在 FX 线程触发）。 */
-    public void setAfterRefresh(Runnable afterRefresh) { this.afterRefresh = afterRefresh; }
 
     private void toggle() {
         expanded = !expanded;
@@ -172,7 +141,7 @@ public final class TaskStrip extends VBox {
         boolean visible = !rows.isEmpty();
         setVisible(visible);
         setManaged(visible);
-        if (!visible) { lastSignature = ""; if (afterRefresh != null) afterRefresh.run(); return; }
+        if (!visible) { lastSignature = ""; return; }
         // 对账状态（待确认 / 待重规划）也进签名：行没变、只是状态变了，摘要也要跟着变
         String state = TaskBoardModel.reconciliation(h.session);
         // 这个会话的浏览器正在动作时摘要后面多一句（内网浏览器方案 BR14）；动作名也进签名，一步换一步就重画
@@ -222,7 +191,6 @@ public final class TaskStrip extends VBox {
         }
         rowsScroll.setVisible(expanded);
         rowsScroll.setManaged(expanded);
-        if (afterRefresh != null) afterRefresh.run();
     }
 
     // ---- 纯静态展示逻辑（headless 可单测） ----
