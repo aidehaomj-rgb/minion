@@ -169,12 +169,13 @@ public final class BrowserCursorBridge {
     private volatile String boundTargetId = "";
     private long lastClickSeq;
     private final Set<Long> completedClickSeqs = new HashSet<Long>();
+    private static final int MAX_COMPLETED_CLICK_SEQS = 256;
 
     public boolean isTakeoverLatched() { return takeoverLatched; }
     public long lastClickSeq() { return lastClickSeq; }
     public void latchTakeover() {
         takeoverLatched = true;
-        try { poster.accept(() -> sink.clearAndStop()); } catch (RuntimeException ignored) { }
+        try { poster.accept(() -> { if (!closed) sink.clearAndStop(); }); } catch (RuntimeException ignored) { }
     }
     public void releaseTakeoverLatch() { takeoverLatched = false; }
     public void releaseTakeoverLatchIfResumed(boolean resumeSucceeded) { if (resumeSucceeded) takeoverLatched = false; }
@@ -498,6 +499,10 @@ public final class BrowserCursorBridge {
                 if (BrowserAgentActionEvent.PHASE_DONE.equals(e.phase)) {
                     long click = e.actionId == 0 ? e.seq : e.actionId;
                     if (completedClickSeqs.contains(click)) break;
+                    if (completedClickSeqs.size() >= MAX_COMPLETED_CLICK_SEQS) {
+                        java.util.Iterator<Long> iterator = completedClickSeqs.iterator();
+                        if (iterator.hasNext()) { iterator.next(); iterator.remove(); }
+                    }
                     completedClickSeqs.add(click);
                     if (click > lastClickSeq) lastClickSeq = click;
                     sink.release(e.sessionEpoch, e.seq, e.verified, e.failed, e.statusText);
@@ -599,6 +604,7 @@ public final class BrowserCursorBridge {
     public void close() {
         synchronized (queueLock) {
             closed = true;
+            takeoverLatched = false;
             queueGeneration++;
             pending.clear();
             drainScheduled = false;
