@@ -568,7 +568,7 @@ public final class BrowserMirror implements AutoCloseable {
             appliedEveryNth = nth;
             appliedMaxFps = fps;
         } catch (IOException | RuntimeException problem) {
-            DiagnosticLog.warn("browser", "??????????????????: " + problem.getMessage());
+            DiagnosticLog.warn("browser", "自适应推流重配失败，回退旧参数并重连: " + problem.getMessage());
             appliedEveryNth = liveCastEveryNth;
             appliedMaxFps = liveCastMaxFps;
             try { link.disconnect(); } catch (RuntimeException ignored) { }
@@ -588,8 +588,8 @@ public final class BrowserMirror implements AutoCloseable {
 
     private void logConnection(String endpoint, String targetId, String sid) {
         String masked = sid == null ? "" : sid.length() <= 6 ? sid : sid.substring(0, 6) + "?";
-        DiagnosticLog.info("browser", "?????? endpoint=" + endpoint + " targetId=" + targetId
-                + " sessionId=" + masked + "???????????");
+        DiagnosticLog.info("browser", "浏览器推流已连接: endpoint=" + endpoint + " targetId=" + targetId
+                + " sessionId=" + masked + "，推流参数已下发");
         String version = null;
         try { version = chromeVersionSupplier.get(); } catch (RuntimeException ignored) { }
         if (version != null) {
@@ -597,7 +597,7 @@ public final class BrowserMirror implements AutoCloseable {
             if (match.find()) {
                 try {
                     if (Integer.parseInt(match.group(1)) < 109) {
-                        DiagnosticLog.warn("browser", "Chrome " + version + " ?? 109???????????");
+                        DiagnosticLog.warn("browser", "WARN 检测到 Chrome 版本低于 109（" + version + "），screencast/Input 协议行为可能存在差异");
                     }
                 } catch (NumberFormatException ignored) { }
             }
