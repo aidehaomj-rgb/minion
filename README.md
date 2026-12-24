@@ -1,5 +1,7 @@
 # minion
 
+2026-12-24 发版：**2.4.38**（经典原皮不变；支持任意正版 2.4.35 与 2.4.33 原地直升并自动改配置；运行中引导默认直接打断安全点立即被模型读到（`steer.immediateDelivery`）；浏览器自适应推流/背压与光标接管安全增强；[更新说明](docs/V2.4.38-更新说明.md)）。
+
 2026-12-24 发版：**2.4.37**（恢复经典原皮（撤回 2.4.36 外观改动）；修复浏览器自动进工作区与虚拟鼠标持续可见；分层压缩、工具预算、批次扩展默认开启（true）、只读并发默认关闭（false）同 2.4.35；[更新说明](docs/V2.4.37-更新说明.md)）。
 
 2026-12-23 发版：**2.4.35**（内网从 2.4.33 原地升级，[更新说明](docs/V2.4.35-更新说明.md)一份文档看懂全部变化。相对 2.4.34 新增「智能体可视化」体验：右侧「浏览器」面板上的工作区虚拟光标、Agent 一操作浏览器就自动切到浏览器面板，`tools.json` 里 `browser` 段的 `agentCursorEnabled` 出厂 `true`，改这个文件要重启才生效；并修正 `HistoryArchiveTest`、`HookSystemTrustTest` 两处测试夹具。本次 2.4.35 起 `context.layeredCompaction.enabled`（分层压缩）、`context.toolBudget.enabled`（工具预算与外置）、`tools.batch.extendedSchema.enabled`（批次扩展）三项默认开启（true），老配置缺键也按 Java 默认 true 开启，设 `false` 并重启可回退旧路径；只读并发按序 `tools.orderedConcurrency.enabled` 仍默认关闭（false）；安全收紧 `skills.shellInjection=false` 同 2.4.34，详见[更新说明](docs/V2.4.35-更新说明.md)）。
