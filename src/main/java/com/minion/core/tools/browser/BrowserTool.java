@@ -76,13 +76,29 @@ public class BrowserTool implements Tool {
                     if ("open".equals(action)) {
                         String url = BrowserReliability.text(args, "url");
                         if (url.isEmpty()) return ToolResult.error("open 需要 url 参数");
-                        ToolResult opened = ToolResult.success(session.open(url));
+                        session.cursorNavStart("打开页面");
+                        String openOut = session.open(url);
+                        session.agentActions().advanceEpoch("页面跳转");
+                        session.cursorNavDone("已打开页面");
+                        ToolResult opened = ToolResult.success(openOut);
                         // 模型打开了页面：告诉界面（工作区切到「浏览器」页，2026-12-18 用户要求：minion 一打开浏览器就在工作区里看到页面）
                         if (browser != null) browser.pageOpened(handle);
                         return opened;
                     }
-                    if ("back".equals(action)) return ToolResult.success(session.back());
-                    if ("refresh".equals(action)) return ToolResult.success(session.refresh());
+                    if ("back".equals(action)) {
+                        session.cursorNavStart("后退");
+                        String backOut = session.back();
+                        session.agentActions().advanceEpoch("页面跳转");
+                        session.cursorNavDone("已后退");
+                        return ToolResult.success(backOut);
+                    }
+                    if ("refresh".equals(action)) {
+                        session.cursorNavStart("刷新");
+                        String refreshOut = session.refresh();
+                        session.agentActions().advanceEpoch("页面跳转");
+                        session.cursorNavDone("已刷新");
+                        return ToolResult.success(refreshOut);
+                    }
                     if ("status".equals(action)) return ToolResult.success(session.pageInfo());
                     return ToolResult.error("未知 action: " + action + "(支持 open/back/refresh/status)");
                 }

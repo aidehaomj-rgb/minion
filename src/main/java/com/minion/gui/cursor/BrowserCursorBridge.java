@@ -454,11 +454,14 @@ public final class BrowserCursorBridge {
             case BrowserAgentActionEvent.STATUS:
                 if (BrowserAgentActionEvent.PHASE_DONE.equals(e.phase)) {
                     sink.release(e.sessionEpoch, e.seq, e.verified, e.failed, e.statusText);
-                } else if (!e.hasPosition && hasLastCss) {
+                } else if (e.hasPosition) {
+                    sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, true, e.phase, e.label);
+                } else if (hasLastCss) {
                     // 无坐标中间状态（如 typing）：只更新状态胶囊并保持指针停在最近已知位置，不隐藏指针
                     sink.aim(e.sessionEpoch, e.seq, lastCssX, lastCssY, true, e.phase, e.label);
                 } else {
-                    sink.aim(e.sessionEpoch, e.seq, e.cssX, e.cssY, e.hasPosition, e.phase, e.label);
+                    // 没有坐标也不传假坐标：模型只更新状态文字/颜色，不隐藏已有指针（本来没指针则仍不显示）
+                    sink.aim(e.sessionEpoch, e.seq, 0, 0, false, e.phase, e.label);
                 }
                 break;
             case BrowserAgentActionEvent.SCROLL:

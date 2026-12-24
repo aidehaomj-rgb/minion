@@ -676,6 +676,52 @@ public class BrowserCursorBridgeTest {
         b.close();
     }
 
+    /** signalStatus 不占 depth、不触发 end() 兜底结果环；导航 advanceEpoch 后用当前 hub 新代次发出，桥不被 epochFilter 丢弃、在新页面画出指针。 */
+    @Test public void signalStatusNavigationPromptSurvivesEpochAdvanceAndKeepsPointerWithoutFakeRing() throws Exception {
+        BrowserSession session = bareSession();
+        AgentCursorMotionModel model = new AgentCursorMotionModel();
+        ModelSink sink = new ModelSink(model);
+        ManualPoster poster = new ManualPoster();
+        BrowserCursorBridge b = new BrowserCursorBridge(sink, () -> session, () -> true, null,
+                () -> new BrowserCursorBridge.ViewportMapping(0, 0, 800, 600, 800, 600), poster, false);
+        try {
+            b.refreshNow();
+            poster.runAll();
+            BrowserAgentActionHub hub = session.agentActions();
+            assertTrue(b.isSubscribed());
+
+            assertTrue(hub.signalStatus("打开页面", BrowserAgentActionEvent.PHASE_LOADING, "打开页面", 120, 130, true) > 0);
+            long deadline = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < deadline && (!model.isCursorVisible() || model.getTargetCssX() != 120)) {
+                poster.runAll();
+                Thread.sleep(15);
+            }
+            poster.runAll();
+            assertTrue(model.isCursorVisible());
+            assertEquals(120, model.getTargetCssX(), 0.001);
+            assertEquals("signalStatus 不占动作深度", 0, hub.depth());
+            assertTrue("非终态阶段提示不画结果环", model.getRings().isEmpty());
+
+            hub.advanceEpoch("页面跳转");
+            long navEpoch = hub.epoch();
+            hub.signalStatus("已打开页面", BrowserAgentActionEvent.PHASE_BROWSING, "已打开页面", 200, 210, true);
+            deadline = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < deadline && (!model.isCursorVisible() || model.getTargetCssX() != 200)) {
+                poster.runAll();
+                Thread.sleep(15);
+            }
+            poster.runAll();
+            assertTrue("导航清屏+新代次提示后指针仍显示在新页面位置", model.isCursorVisible());
+            assertEquals(200, model.getTargetCssX(), 0.001);
+            assertEquals(210, model.getTargetCssY(), 0.001);
+            assertEquals(navEpoch, model.getSessionEpoch());
+        } finally {
+            b.close();
+            poster.runAll();
+            session.close();
+        }
+    }
+
     private static String read(String path) throws Exception {
         return new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8);
     }
