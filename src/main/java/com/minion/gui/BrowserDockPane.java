@@ -18,6 +18,7 @@ import com.minion.gui.cursor.AgentCursorOverlay;
 import com.minion.gui.cursor.BrowserCursorBridge;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
+import javafx.animation.PauseTransition;
 import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.collections.FXCollections;
@@ -113,6 +114,9 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     static final int LOG_LINES = 20;
     static final String NO_LOG = "（还没有操作记录：模型用过浏览器工具之后，这里显示最近的动作摘要）";
     static final String TAKING_OVER = "你正在接管：模型的浏览器动作已暂停，做完点「继续」";
+    /** 光标桥已收到动作、但镜像帧/有效映射迟迟没就绪时的低干扰状态行提示（拿到有效帧后立即恢复普通状态文字） */
+    static final String CURSOR_WAITING_FRAME_TEXT = "虚拟指针等待浏览器画面帧（Chrome 可能被遮挡/最小化或未开启调试截图）";
+    static final long CURSOR_FRAME_DIAG_DELAY_MS = 2000L;
 
     private final Supplier<BrowserManager> managers;
     private final Supplier<Workspace> workspaces;
@@ -199,6 +203,9 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private AgentCursorOverlay agentCursor;
     private BrowserCursorBridge cursorBridge;
     private Runnable autoShowBrowserAction;
+    private PauseTransition cursorFrameDiagPause;
+    private long cursorFirstUnframedActionAtMs;
+    private boolean cursorWaitingFrame;
 
     BrowserDockPane(Supplier<BrowserManager> managers, Supplier<Workspace> workspaces, Supplier<Integer> maxFps) {
         this(managers, workspaces, maxFps, BrowserMirror::new);
@@ -252,10 +259,14 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         agentCursor.view().setVisible(false);
         cursorBridge = new BrowserCursorBridge(agentCursor, this::existingBrowserSession, this::cursorSwitchOn,
                 this::runAutoShowBrowser, this::currentCursorMapping, Platform::runLater);
+        cursorFrameDiagPause = new PauseTransition(Duration.millis(CURSOR_FRAME_DIAG_DELAY_MS));
+        cursorFrameDiagPause.setOnFinished(e -> checkCursorFrameDiag());
+        cursorBridge.setActionObservedHook(this::onCursorActionObserved);
         view.fitWidthProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
         view.fitHeightProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
         view.boundsInLocalProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
         view.imageProperty().addListener((o, a, b) -> cursorBridge.triggerSyncMapping());
+        view.imageProperty().addListener((o, a, b) -> checkCursorFrameDiag());
         setCenter(stage);
 
         tabs.setPrefWidth(260);
@@ -426,6 +437,9 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 面板看不见了（切到别的页 / 右侧工作区收起 / 窗口最小化）：断开，不占着 Chrome */
     void panelHidden() {
         shown = false;
+        cursorWaitingFrame = false;
+        cursorFirstUnframedActionAtMs = 0L;
+        if (cursorFrameDiagPause != null) cursorFrameDiagPause.stop();
         exitPickMode();
         detachActivity();
         stopHud();
@@ -946,7 +960,46 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private void render() {
         if (closed) return;
         long now = System.currentTimeMillis();
-        status.setText(feedback != null && now < feedbackUntil ? feedback : waitingText != null ? waitingText : mirrorStatus);
+        if (cursorWaitingFrame && cursorSwitchOn() && currentCursorMapping().isValid()) {
+            cursorWaitingFrame = false;
+        }
+        status.setText(cursorWaitingFrame && cursorSwitchOn() ? CURSOR_WAITING_FRAME_TEXT
+                : feedback != null && now < feedbackUntil ? feedback : waitingText != null ? waitingText : mirrorStatus);
+    }
+
+    /** 光标桥每应用一条动作（FX 线程）：开关开且镜像映射还没就绪时启动「等画面帧」计时；拿到帧则不打扰 */
+    private void onCursorActionObserved() {
+        if (closed) return;
+        if (!cursorSwitchOn() || currentCursorMapping().isValid()) {
+            if (cursorWaitingFrame || cursorFirstUnframedActionAtMs != 0L) {
+                cursorWaitingFrame = false;
+                cursorFirstUnframedActionAtMs = 0L;
+                render();
+            }
+            return;
+        }
+        if (cursorFirstUnframedActionAtMs == 0L) {
+            cursorFirstUnframedActionAtMs = System.currentTimeMillis();
+            if (cursorFrameDiagPause != null) cursorFrameDiagPause.playFromStart();
+        }
+    }
+
+    /** 映射由无效变有效（第一帧镜像到达 / 布局尺寸就绪）时清掉等待提示并恢复普通状态文字；光标本身由 overlay 缓存的 aim 位置直接重画 */
+    private void checkCursorFrameDiag() {
+        if (closed) return;
+        if (!cursorSwitchOn() || currentCursorMapping().isValid()) {
+            boolean changed = cursorWaitingFrame || cursorFirstUnframedActionAtMs != 0L;
+            cursorWaitingFrame = false;
+            cursorFirstUnframedActionAtMs = 0L;
+            if (changed) render();
+            return;
+        }
+        if (cursorFirstUnframedActionAtMs > 0L
+                && System.currentTimeMillis() - cursorFirstUnframedActionAtMs >= CURSOR_FRAME_DIAG_DELAY_MS - 50L
+                && !cursorWaitingFrame) {
+            cursorWaitingFrame = true;
+            render();
+        }
     }
 
     private void say(String text) {

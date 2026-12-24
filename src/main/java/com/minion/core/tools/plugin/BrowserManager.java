@@ -275,6 +275,7 @@ public class BrowserManager {
      * 权限解释 / 高危判定等纯元信息路径只能用它；真正执行动作仍走 session()。
      */
     public synchronized BrowserSession existingSession() {
+        wireAgentCursor(session);
         return session;
     }
 
@@ -304,15 +305,24 @@ public class BrowserManager {
             session.setSiteLock(SiteLockManager.shared(), config.siteLockTimeoutMs);
             // 下载动作不带 path 时的目录（内网浏览器方案 BR11）：tools.json 的 browser.downloadDir，空 = 工作区下的 browser-downloads
             session.setDefaultDownloadDir(config.downloadDir);
-            wireAgentCursor(session);
         }
+        wireAgentCursor(session);   // 幂等：无论 session 本次新建还是早已存在都确保开关来源已注入
         return session;
     }
 
-    /** 工作区可视化指针（tools.json 的 browser.agentCursorEnabled）：给会话一个现读的开关来源，和 auditEnabled 一样改了配置不用重建工具 */
+    private BrowserSession lastWiredCursorLogSession;
+
+    /** 工作区可视化指针（tools.json 的 browser.agentCursorEnabled）：给会话一个现读的开关来源，和 auditEnabled 一样改了配置不用重建工具。
+     *  每次取会话都幂等重设一次（纯设一个引用，无副作用），避免已存在的 session 被旁路后 hub 一直用默认恒开来源。 */
     private void wireAgentCursor(BrowserSession session) {
         if (session == null) return;   // ofSession(null) 是既有测试在用的写法
         session.setAgentCursorEnabledBy(() -> config.agentCursorEnabled);
+        if (lastWiredCursorLogSession != session) {
+            lastWiredCursorLogSession = session;
+            com.minion.core.diagnostics.DiagnosticLog.info("browser-cursor",
+                    "BrowserManager wireAgentCursor browser.agentCursorEnabled=" + config.agentCursorEnabled
+                            + " hubEnabled=" + session.agentActions().isEnabled());
+        }
     }
 
     /**

@@ -350,4 +350,64 @@ public class BrowserDockPaneCursorFxTest {
         }
         return false;
     }
+
+    /** 自动弹出后首帧镜像晚于动作事件的场景：无帧时先收到 aim（映射无效画不出），约 2 秒状态行给出低干扰等待提示；
+     *  第一帧镜像到达后无需新动作事件就按缓存的最近 aim 重画出像素，同时状态行恢复正常。 */
+    @Test public void cursorPaintsCachedAimWhenFirstFrameArrivesAndWaitingFrameStatusRecovers() throws Exception {
+        FakeManager manager = new FakeManager(bareSessionOverridePause(new AtomicInteger(), new ArrayList<String>()));
+        RecordingMirrors mirrors = new RecordingMirrors();
+        final AtomicInteger autoShows = new AtomicInteger();
+        BrowserDockPane pane = fx(() -> {
+            BrowserDockPane p = new BrowserDockPane(() -> manager, () -> null, () -> 2, mirrors);
+            p.setPrefSize(600, 400);
+            p.setAutoShowBrowserAction(autoShows::incrementAndGet);
+            new Scene(p, 600, 400);
+            p.applyCss();
+            p.layout();
+            ((Parent) p.getCenter()).layout();
+            panes.add(p);
+            return p;
+        });
+        pane.panelShown();
+        eventually("开关默认开：桥已订阅会话 hub", () -> fx(() -> pane.cursorBridge().isSubscribed()));
+
+        Thread t = new Thread(() -> {
+            com.minion.core.tools.browser.cursor.BrowserAgentActionHub.Action a =
+                    manager.fakeSession.agentActions().begin("点击", "clicking");
+            a.aim(400, 300, "PLAN_POINT");
+            a.end();
+        });
+        t.start();
+        t.join(5000);
+
+        eventually("动作已触发一次自动弹出回调（aim 已应用到模型）", () -> fx(() -> autoShows.get() == 1));
+        Thread.sleep(200);
+        fx(() -> null);
+        assertTrue("尚无镜像帧时映射无效、画布为空", fx(() -> pane.view().getImage() == null
+                && !pane.currentMappingForTest().isValid() && !canvasHasVisiblePixel(pane)));
+
+        eventually("持续约 2 秒无有效帧：状态行显示虚拟指针等待浏览器画面帧提示",
+                () -> fx(() -> BrowserDockPane.CURSOR_WAITING_FRAME_TEXT.equals(pane.statusLabel().getText())));
+        assertFalse("没有帧时不应伪造光标像素", fx(() -> canvasHasVisiblePixel(pane)));
+
+        // 第一帧到达（没有发出任何新的浏览器动作事件）
+        mirrors.lastListener.frame(jpeg(800, 600), 0, 0, 800, 600);
+        eventually("映射变有效后立即补画最近 aim 的光标像素，且状态行恢复正常提示",
+                () -> fx(() -> pane.view().getImage() != null
+                        && pane.currentMappingForTest().isValid()
+                        && canvasHasVisiblePixel(pane)
+                        && !pane.statusLabel().getText().contains("虚拟指针等待浏览器画面帧")));
+
+        // 开关关闭时不订阅、光标隐藏；重新打开后恢复
+        manager.config().agentCursorEnabled = false;
+        pane.cursorBridge().triggerRefresh();
+        eventually("开关关闭：注销订阅并隐藏 overlay", () -> fx(() ->
+                !pane.cursorBridge().isSubscribed() && !pane.agentCursorOverlay().isEnabled()
+                        && !pane.agentCursorOverlay().view().isVisible()));
+        manager.config().agentCursorEnabled = true;
+        pane.cursorBridge().triggerRefresh();
+        eventually("开关重新打开：恢复订阅与 overlay 可用", () -> fx(() ->
+                pane.cursorBridge().isSubscribed() && pane.agentCursorOverlay().isEnabled()
+                        && pane.agentCursorOverlay().view().isVisible()));
+    }
 }

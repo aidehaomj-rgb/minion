@@ -89,6 +89,36 @@ public class BrowserAgentCursorSwitchTest {
         }
     }
 
+    @Test public void managerWiresAgentCursorIdempotentlyEvenWhenSessionAlreadyExists() {
+        BrowserConfig config = new BrowserConfig();
+        config.attach = true;
+        config.userDataDir = new File(tmp.getRoot(), "profile-wire").getAbsolutePath();
+        BrowserManager manager = new BrowserManager(config);
+        try {
+            BrowserSession s = manager.session();
+            assertNotNull(s);
+            assertTrue(s.agentActions().isEnabled());
+            // 模拟 session 字段早已非空、但 hub 开关来源被旁路覆盖的场景
+            s.setAgentCursorEnabledBy(() -> false);
+            assertFalse(s.agentActions().isEnabled());
+            assertSame(s, manager.existingSession());
+            assertTrue("existingSession 也幂等补齐 wireAgentCursor", s.agentActions().isEnabled());
+
+            config.agentCursorEnabled = false;
+            assertFalse(s.agentActions().isEnabled());
+            assertFalse("开关关闭：Hub 不登记订阅", s.agentActions().subscribe(NOOP).isOpen());
+            assertTrue("开关关闭：Hub 不发射动作事件", s.agentActions().begin("点击", "clicking").isNone());
+
+            config.agentCursorEnabled = true;
+            assertTrue(manager.session().agentActions().isEnabled());
+            BrowserAgentActionHub.Subscription sub = s.agentActions().subscribe(NOOP);
+            assertTrue("重新打开开关后恢复订阅", sub.isOpen());
+            sub.close();
+        } finally {
+            manager.shutdown();
+        }
+    }
+
     @Test public void aBrokenSwitchSourceCountsAsOff() {
         BrowserAgentActionHub hub = new BrowserAgentActionHub();
         hub.setEnabledBy(new java.util.function.BooleanSupplier() {

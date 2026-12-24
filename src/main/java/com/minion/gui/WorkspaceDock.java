@@ -74,6 +74,11 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
     }
 
     private SessionHandle owner;
+    /** 自动弹出时的外层完整展开（由 MainWindow 注入：把 dock 放回 workspaceSplit、resume、恢复分隔条后再选中浏览器页）；null 时退回内部切页 */
+    private Runnable autoShowContainerReveal;
+    void setAutoShowContainerReveal(Runnable action){ this.autoShowContainerReveal = action; }
+    void setBrowserAutoShowSuppressSupplier(java.util.function.BooleanSupplier supplier){ if(fullDock)browser.cursorBridge().setAutoShowSuppressSupplier(supplier); }
+    void resetBrowserAutoShowForNewTurn(){ if(fullDock)browser.cursorBridge().onNewTurnStarted(); }
     private java.util.function.Predicate<String> promptSink;
     /** M4-B：把「变更」Diff 里的批注整理文本送入当前会话输入框（由 MainWindow 接到 InputView.prefillPrompt） */
     void setPromptSink(java.util.function.Predicate<String> sink){
@@ -102,7 +107,9 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
     void showTrace(){if(fullDock){tabs.getSelectionModel().select(4);trace.setSession(owner);}}
     /** 内网浏览器方案 BR13：切到「浏览器」页看当前会话绑定的页签的实时画面（选中页签那一下监听器会让它开始镜像） */
     void showBrowser(){showBrowser(true);}
-    private void showBrowser(boolean manual){if(fullDock){browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);if(manual)browser.browserShownManually();}}
+    private void showBrowser(boolean manual){if(!fullDock)return;if(!manual&&autoShowContainerReveal!=null){autoShowContainerReveal.run();return;}browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);if(manual)browser.browserShownManually();}
+    /** MainWindow 完整展开容器后选中「浏览器」页：不再回调 autoShowContainerReveal，也不调 browserShownManually 把自动弹出计数去抖清回 false。 */
+    void showBrowserAutoSelected(){if(fullDock){browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);}}
     BrowserDockPane browserPane(){return browser;}
     ArtifactPreviewPane preview(){return preview;}
     void openPreview(String path){showPreview();preview.open(path);}

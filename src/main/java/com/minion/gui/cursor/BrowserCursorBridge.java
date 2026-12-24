@@ -129,6 +129,8 @@ public final class BrowserCursorBridge {
     private final BooleanSupplier switchSupplier;
     private final Runnable autoShowAction;
     private final Supplier<ViewportMapping> mappingSupplier;
+    private volatile BooleanSupplier autoShowSuppressSupplier;
+    private volatile Runnable actionObservedHook;
     private static final class QueuedEvent {
         final long gen;
         final BrowserAgentActionEvent event;
@@ -157,6 +159,8 @@ public final class BrowserCursorBridge {
     private int autoShowCount;                               // poster（FX）线程，诊断 / 测试用
     private boolean hasLastCss;                              // poster（FX）线程：最近一个已知画面位置，供无坐标状态文字保留指针
     private double lastCssX, lastCssY;                       // poster（FX）线程
+    private BrowserSession lastLoggedSession;                 // poster（FX）线程：开关 / 订阅诊断日志去重
+    private boolean lastLoggedSwitchOn, lastLoggedSubscribed, cursorLogWritten;
 
     public BrowserCursorBridge(AgentCursorOverlay overlay,
                                Supplier<BrowserSession> sessionSupplier,
@@ -241,6 +245,7 @@ public final class BrowserCursorBridge {
             }
             switchStateKnown = true;
             lastSwitchOn = false;
+            logCursorBinding(session, false);
             return;
         }
         if (!switchStateKnown || !lastSwitchOn) {
@@ -248,6 +253,7 @@ public final class BrowserCursorBridge {
             sink.setVisible(true);
             epochFilter.reset();
             hasLastCss = false;
+            autoShown = false;
             lastSwitchOn = true;
             switchStateKnown = true;
         }
@@ -264,13 +270,39 @@ public final class BrowserCursorBridge {
                 BrowserAgentActionHub hub = session.agentActions();
                 if (hub != null && hub.isEnabled()) subscription = hub.subscribe(new BrowserAgentActionListenerImpl(queueGeneration));
             }
-        } else if (session != null && subscription == null) {
+        } else if (session != null && (subscription == null || !subscription.isOpen())) {
             BrowserAgentActionHub hub = session.agentActions();
             if (hub != null && hub.isEnabled()) {
+                closeSubscription();
                 final long gen = invalidateQueue();
                 subscription = hub.subscribe(new BrowserAgentActionListenerImpl(gen));
             }
         }
+        logCursorBinding(session, on);
+    }
+
+    private void logCursorBinding(BrowserSession session, boolean switchOn) {
+        boolean subscribed = switchOn && subscription != null && subscription.isOpen();
+        if (cursorLogWritten && lastLoggedSwitchOn == switchOn && lastLoggedSubscribed == subscribed
+                && lastLoggedSession == session) return;
+        cursorLogWritten = true;
+        lastLoggedSwitchOn = switchOn;
+        lastLoggedSubscribed = subscribed;
+        lastLoggedSession = session;
+        com.minion.core.diagnostics.DiagnosticLog.info("browser-cursor",
+                "browser.agentCursorEnabled=" + switchOn + " hubSubscribed=" + subscribed + " sessionAttached=" + (session != null));
+    }
+
+    /** 「本轮不要自动拽回」的来源（生产接 SessionHandle.suppressBrowserAutoShow / 窗口最小化）。 */
+    public void setAutoShowSuppressSupplier(BooleanSupplier supplier) { this.autoShowSuppressSupplier = supplier; }
+
+    /** 桥在 poster 线程应用一条非 CLEAR 且未被代次过滤丢弃的动作事件后回调（缺帧状态诊断用）。 */
+    public void setActionObservedHook(Runnable hook) { this.actionObservedHook = hook; }
+
+    private boolean autoShowSuppressed() {
+        BooleanSupplier supplier = autoShowSuppressSupplier;
+        if (supplier == null) return false;
+        try { return supplier.getAsBoolean(); } catch (RuntimeException broken) { return true; }
     }
 
     private long invalidateQueue() {
@@ -397,7 +429,7 @@ public final class BrowserCursorBridge {
             sink.clearAndStop();        // 新代次先清旧画面并解绑视觉层 epoch，再绑定新 epoch
         }
 
-        if (!autoShown) {
+        if (!autoShown && !autoShowSuppressed()) {
             autoShown = true;
             autoShowCount++;
             if (autoShowAction != null) {
@@ -440,6 +472,10 @@ public final class BrowserCursorBridge {
             lastCssX = e.cssX;
             lastCssY = e.cssY;
         }
+        Runnable observed = actionObservedHook;
+        if (observed != null) {
+            try { observed.run(); } catch (RuntimeException hookFailed) { /* 状态提示失败不影响光标绘制 */ }
+        }
     }
 
     private static int scrollDeltaY(double deltaY) {
@@ -464,13 +500,18 @@ public final class BrowserCursorBridge {
         if (!closed) poster.accept(() -> { if (!closed) syncMappingNow(); });
     }
 
-    /** 面板隐藏：清掉指针视觉残留并记住「本会话不再自动拽回」，订阅保留以便会话切换后仍能重绑。 */
+    /** 面板隐藏（切页签 / suspend 收起 / 启动默认收起）：只清指针视觉残留，不改 autoShown。
+     *  首次自动弹出前若把 autoShown 锁成 true，启动 suspend 后就再也不会自动弹出；用户手动收起工作区走 suppressBrowserAutoShow。 */
     public void onPanelHidden() {
         poster.accept(() -> {
             if (closed) return;
-            autoShown = true;
             sink.clearAndStop();
         });
+    }
+
+    /** 新一轮对话开始（running false→true）：重置本会话自动弹出计数去抖，模型首次操作浏览器可再自动弹出一次。 */
+    public void onNewTurnStarted() {
+        poster.accept(() -> { if (!closed) autoShown = false; });
     }
 
     /** 会话 id 变了：重新允许本会话自动显示一次。 */

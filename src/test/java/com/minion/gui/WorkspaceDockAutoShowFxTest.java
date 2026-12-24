@@ -219,4 +219,99 @@ public class WorkspaceDockAutoShowFxTest {
         assertEquals("重臂的那一次之后不再反复切页", afterManualNextBatch, browser.cursorBridge().autoShowCount());
         assertFalse(stage.isShowing());
     }
+
+    /** 回归内网 2.4.35：工作区默认收起（不在 workspaceSplit 且启动 suspend 过）时，
+     *  非 open/new_tab 的浏览器动作事件也要走完整展开入口把 dock 放回分栏并选中「浏览器」页；
+     *  用户手动收起（suppressBrowserAutoShow=true）同轮不拽回；新轮 running 清 false 后同一 session 能再自动展开一次。 */
+    @Test public void autoShowExpandsCollapsedSplitAndRespectsSuppressAndNewTurnReset() throws Exception {
+        setUpRealDock();
+        com.minion.core.agent.Session coreSession = com.minion.core.agent.Session.create(tmp.getRoot().getAbsolutePath(), "no-model");
+        final com.minion.gui.session.SessionHandle handle = new com.minion.gui.session.SessionHandle(
+                coreSession.id, "ws", coreSession, null, new com.minion.gui.session.SessionController(), "t", false, null);
+        final java.util.concurrent.atomic.AtomicReference<WorkspaceDock> wdRef = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<javafx.scene.control.SplitPane> splitRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<Button> reportRef = new java.util.concurrent.atomic.AtomicReference<>();
+        try {
+            fx(() -> {
+                ArtifactPreviewPane preview2 = new ArtifactPreviewPane(() -> { },
+                        new LocalFileLinks(() -> tmp.getRoot().toPath(), () -> null, p -> { }, err -> { }));
+                Stage st2 = new Stage();   // 只实例化从不 show
+                WorkspaceDock wd = new WorkspaceDock(st2, manager, preview2, true);
+                wd.setSession(handle);
+                javafx.scene.control.SplitPane split = new javafx.scene.control.SplitPane();
+                split.getItems().add(new javafx.scene.control.Label("对话区"));
+                split.getItems().add(wd);
+                new Scene(split, 1000, 700);
+                split.applyCss();
+                split.layout();
+                // 与 MainWindow 启动 / closeArtifactPreview 完全一致：从分栏移除并 suspend
+                split.getItems().remove(wd);
+                wd.suspend();
+                Button report = new Button("工作区");
+                report.getStyleClass().add("workspace-top-action");
+                // 与 MainWindow.revealBrowserWorkspace 相同的两步委托：容器层完整展开 + 选中浏览器页（不触发 manual 去抖重置）
+                wd.setAutoShowContainerReveal(() -> {
+                    MainWindow.expandBrowserWorkspaceDock(split, wd, report, 0.62);
+                    wd.showBrowserAutoSelected();
+                });
+                wd.setBrowserAutoShowSuppressSupplier(() -> handle.suppressBrowserAutoShow);
+                wdRef.set(wd);
+                splitRef.set(split);
+                reportRef.set(report);
+                return null;
+            });
+            final BrowserDockPane browser = wdRef.get().browserPane();
+            assertFalse("初始面板不在分栏（收起态）", fx(() -> splitRef.get().getItems().contains(wdRef.get())));
+            assertFalse(fx(() -> browser.shown()));
+            eventually("桥接订阅当前会话 hub", () -> fx(() -> browser.cursorBridge().isSubscribed()));
+            assertEquals(0, (int) fx(() -> browser.cursorBridge().autoShowCount()));
+
+            // 首个非 open/new_tab 动作（点击批次）：完整展开入口把 dock 放回 SplitPane
+            emitRealHubAction(browserManager.fake, 1, 140, 150);
+            eventually("首轮浏览器动作把 dock 放回分栏、选中浏览器页并开始镜像", () -> fx(() ->
+                    splitRef.get().getItems().contains(wdRef.get())
+                            && browser.cursorBridge().autoShowCount() == 1
+                            && ((TabPane) wdRef.get().getCenter()).getSelectionModel().getSelectedIndex() == 5
+                            && browser.shown()));
+            assertTrue(fx(() -> reportRef.get().getStyleClass().contains("workspace-top-active")));
+            double divider = fx(() -> splitRef.get().getDividerPositions()[0]);
+            assertTrue("分隔条已恢复到合理位置，实际 " + divider, divider > 0.2 && divider < 0.9);
+
+            // 用户手动收起：suppressBrowserAutoShow=true，同轮动作不拽回
+            fx(() -> {
+                handle.suppressBrowserAutoShow = true;
+                splitRef.get().getItems().remove(wdRef.get());
+                wdRef.get().suspend();
+                return null;
+            });
+            emitRealHubAction(browserManager.fake, 2, 200, 210);
+            Thread.sleep(200);
+            fx(() -> null);
+            assertFalse(fx(() -> splitRef.get().getItems().contains(wdRef.get())));
+            assertEquals(1, (int) fx(() -> browser.cursorBridge().autoShowCount()));
+
+            // 新一轮 running：MainWindow 清 false + resetBrowserAutoShowForNewTurn → 同一 BrowserSession/同一 sessionId 再弹一次
+            fx(() -> {
+                handle.suppressBrowserAutoShow = false;
+                wdRef.get().resetBrowserAutoShowForNewTurn();
+                return null;
+            });
+            fx(() -> null);
+            emitRealHubAction(browserManager.fake, 3, 220, 230);
+            eventually("新轮清 suppress 并去抖重置后同一 session 再次自动完整展开", () -> fx(() ->
+                    splitRef.get().getItems().contains(wdRef.get())
+                            && browser.cursorBridge().autoShowCount() == 2
+                            && ((TabPane) wdRef.get().getCenter()).getSelectionModel().getSelectedIndex() == 5
+                            && browser.shown()));
+            emitRealHubAction(browserManager.fake, 4, 240, 250);
+            Thread.sleep(200);
+            fx(() -> null);
+            assertEquals("同轮后续动作不反复触发", 2, (int) fx(() -> browser.cursorBridge().autoShowCount()));
+            assertFalse("全程不弹出 Stage", stage.isShowing());
+        } finally {
+            fx(() -> { if (wdRef.get() != null) wdRef.get().close(); return null; });
+            handle.pool.shutdownNow();
+        }
+    }
 }

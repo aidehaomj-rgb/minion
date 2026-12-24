@@ -372,6 +372,11 @@ public class MainWindow {
         // minion 一打开浏览器，工作区右侧就直接显示页面（2026-12-18 用户要求）：模型打开了页面 → 工作区展开、切到「浏览器」页；
         // minion 自己启动的 Chrome 窗口放到主窗口后面（句柄在放的时候现取）。classic 界面的右侧栏没有「浏览器」页，不接
         if (flow) {
+            workspaceDock.setAutoShowContainerReveal(() -> revealBrowserWorkspace(manager.currentSession()));
+            workspaceDock.setBrowserAutoShowSuppressSupplier(() -> {
+                SessionHandle cur = manager.currentSession();
+                return cur == null || cur.deleted || cur.suppressBrowserAutoShow || (stage != null && stage.isIconified());
+            });
             com.minion.core.tools.plugin.BrowserManager browsers=manager.plugins()==null?null:manager.plugins().browserManager();
             if (browsers!=null) {
                 browsers.setMainWindow(()->com.minion.gui.icon.AppIcons.nativeHandle(stage));
@@ -525,6 +530,7 @@ public class MainWindow {
             }
             @Override public void onSessionRunningChanged(SessionHandle h, boolean running) {
                 if(running){h.suppressArtifactAutoOpen=false;h.suppressBrowserAutoShow=false;}
+                if(running&&workspaceDock!=null&&manager.currentSession()==h)workspaceDock.resetBrowserAutoShowForNewTurn();
                 Platform.runLater(() -> {
                     updateTab(h);
                     refreshSidebar();
@@ -1799,14 +1805,31 @@ public class MainWindow {
         SessionHandle h=manager.currentSession();
         if(h==null||h.deleted||sessionId==null||!sessionId.equals(h.id))return;   // 不是当前对话里打开的（后台任务 / 别的对话）
         if(h.suppressBrowserAutoShow||workspaceDock==null||workspaceSplit==null)return;
+        revealBrowserWorkspace(h);
+    }
+
+    /** 浏览器页统一完整展开入口（pageOpened 旧路径与光标桥任意合法浏览器动作共用）：
+     *  把默认收起、已从 workspaceSplit 移除的 workspaceDock 重新放回分栏、resume、恢复分隔条与顶栏态、切到「浏览器」页。
+     *  classic（fullDock=false）无「浏览器」页直接返回；主窗口最小化或用户本轮手动收起时不弹；不碰 Stage 显示/前台/焦点。 */
+    private void revealBrowserWorkspace(SessionHandle h) {
+        if (!fullDockAvailable()) return;
+        if (h == null || h.deleted || h.suppressBrowserAutoShow || (stage != null && stage.isIconified())) return;
         workspaceDock.setSession(h);
+        expandBrowserWorkspaceDock(workspaceSplit, workspaceDock, reportButton, workspaceDivider);
+        workspaceDock.showBrowserAutoSelected();
+    }
+
+    /** 容器层展开（抽成包级静态方法便于用真实 WorkspaceDock + SplitPane 验证收起→完整展开）。 */
+    static void expandBrowserWorkspaceDock(SplitPane workspaceSplit, WorkspaceDock workspaceDock,
+                                           Button reportButton, double workspaceDivider) {
+        if (workspaceSplit == null || workspaceDock == null) return;
         if (!workspaceSplit.getItems().contains(workspaceDock)) {
             workspaceSplit.getItems().add(workspaceDock);
             workspaceDock.resume();
-            restoreWorkspaceDivider();
-            if(reportButton!=null)reportButton.getStyleClass().add("workspace-top-active");
+            workspaceSplit.setDividerPositions(Double.isNaN(workspaceDivider)
+                    ? SidebarSplit.defaultConversationShare(workspaceSplit.getWidth()) : workspaceDivider);
+            if (reportButton != null) reportButton.getStyleClass().add("workspace-top-active");
         }
-        workspaceDock.showBrowser();
     }
 
     /** 主窗口的快捷键分发真正处理的动作；其它注册过的组合键（撤销 / 复制 / 滚动 / Esc 中断）留给获得焦点的控件 */
