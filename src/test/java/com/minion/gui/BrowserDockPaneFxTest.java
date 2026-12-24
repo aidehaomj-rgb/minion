@@ -181,6 +181,10 @@ public class BrowserDockPaneFxTest {
     @After public void closePanes() { for (BrowserDockPane pane : panes) pane.close(); }
 
     private BrowserDockPane pane(RecordingManager manager, RecordingMirrors mirrors) throws Exception {
+        return pane((BrowserManager) manager, mirrors);
+    }
+
+    private BrowserDockPane pane(BrowserManager manager, RecordingMirrors mirrors) throws Exception {
         return fx(() -> {
             BrowserDockPane pane = new BrowserDockPane(() -> manager, () -> null, () -> 2, mirrors);
             pane.setPrefSize(600, 400);
@@ -246,7 +250,7 @@ public class BrowserDockPaneFxTest {
 
     /** 镜像问「看哪个页签」时按当前会话回答；换了会话跟着换；Chrome 没起来时它拿到的是空端点（面板不会去启动 Chrome）；帧率上限照配置传下去 */
     @Test public void theMirrorIsToldWhichTabOfWhichSession() throws Exception {
-        RecordingManager manager = new RecordingManager(new String[0][0]);
+        RecordingManager manager = new RecordingManager(new String[][]{{"T-s1", "s1页", "http://s1/"}, {"T-s2", "s2页", "http://s2/"}});
         RecordingMirrors mirrors = new RecordingMirrors();
         BrowserDockPane pane = pane(manager, mirrors);
         pane.setSession("s1");
@@ -331,11 +335,11 @@ public class BrowserDockPaneFxTest {
         eventually("连上时带版本", () -> "Chrome 109.0.5414.120 · 已连接".equals(status(pane)));
 
         manager.latch = json("status", "waiting_user", "reason", "需要登录（更多说明）\n第二行不进状态行");
-        eventually("等登录", () -> "等待用户：需要登录（更多说明）".equals(status(pane)));
+        eventually("等登录", () -> status(pane).startsWith("等待用户：需要登录（更多说明）") && status(pane).contains("｜ 画面："));
         JsonObject taking = json("status", "waiting_user", "reason", "需要登录（更多说明）");
         taking.addProperty("userTakeover", true);
         manager.latch = taking;
-        eventually("用户在接管", () -> "你正在接管：模型的浏览器动作已暂停，做完点「继续」".equals(status(pane)));
+        eventually("用户在接管", () -> status(pane).startsWith("你正在接管：模型的浏览器动作已暂停，做完点「继续」") && status(pane).contains("｜ 画面："));
 
         manager.latch = null;
         eventually("不等了：回到镜像的连接状态", () -> "Chrome 109.0.5414.120 · 已连接".equals(status(pane)));
@@ -407,18 +411,18 @@ public class BrowserDockPaneFxTest {
         final BrowserDockPane pane = pane(manager, mirrors);
         pane.setSession("s1");
         click(pane, "前进");
-        eventually("前进的结果进状态行", () -> "前进：已前进".equals(status(pane)));
+        eventually("前进的结果进状态行", () -> status(pane).startsWith("前进：已前进"));
         assertTrue("经 asUser 调的", manager.calls.contains("前进") && manager.calls.contains("用户亲手@"));
         click(pane, "后退");
-        eventually("后退的结果进状态行", () -> "后退：已后退".equals(status(pane)));
+        eventually("后退的结果进状态行", () -> status(pane).startsWith("后退：已后退"));
         assertTrue(manager.calls.contains("后退"));
         click(pane, "刷新");
-        eventually("刷新的结果进状态行", () -> "刷新：已刷新".equals(status(pane)));
+        eventually("刷新的结果进状态行", () -> status(pane).startsWith("刷新：已刷新"));
         assertTrue(manager.calls.contains("刷新"));
 
         fx(() -> { ((TextField) pane.lookup(".text-field")).setText("http://127.0.0.1:8080/oa/list"); return null; });
         click(pane, "打开");
-        eventually("打开的结果进状态行", () -> "打开：已打开: http://127.0.0.1:8080/oa/list".equals(status(pane)));
+        eventually("打开的结果进状态行", () -> status(pane).startsWith("打开：已打开: http://127.0.0.1:8080/oa/list"));
         assertTrue(manager.calls.contains("打开"));
     }
 
@@ -447,16 +451,16 @@ public class BrowserDockPaneFxTest {
         pane.setSession("s1");
         manager.pageOpen = false;
         click(pane, "前进");
-        eventually("前进说还没有页面", () -> "前进：还没有打开任何页面（先在地址栏里打开一个）".equals(status(pane)));
+        eventually("前进说还没有页面", () -> status(pane).startsWith("前进：还没有打开任何页面（先在地址栏里打开一个）"));
         click(pane, "刷新");
-        eventually("刷新说还没有页面", () -> "刷新：还没有打开任何页面（先在地址栏里打开一个）".equals(status(pane)));
+        eventually("刷新说还没有页面", () -> status(pane).startsWith("刷新：还没有打开任何页面（先在地址栏里打开一个）"));
         click(pane, "截图");
-        eventually("截图说还没有页面", () -> "截图：还没有打开任何页面".equals(status(pane)));
+        eventually("截图说还没有页面", () -> status(pane).startsWith("截图：还没有打开任何页面"));
         assertTrue("一次都没调到会话上", !manager.calls.contains("前进") && !manager.calls.contains("刷新") && !manager.calls.contains("用户亲手@"));
         // 「打开」不受这一条限制：没有页面正是要打开一个
         fx(() -> { ((TextField) pane.lookup(".text-field")).setText("http://127.0.0.1:8080/oa/list"); return null; });
         click(pane, "打开");
-        eventually("打开照做", () -> "打开：已打开: http://127.0.0.1:8080/oa/list".equals(status(pane)));
+        eventually("打开照做", () -> status(pane).startsWith("打开：已打开: http://127.0.0.1:8080/oa/list"));
         assertTrue(manager.calls.contains("打开") && manager.calls.contains("用户亲手@"));
     }
 
@@ -612,8 +616,8 @@ public class BrowserDockPaneFxTest {
                 main.contains("browsers.setListener(sessionId->Platform.runLater(()->showBrowserPane(sessionId)));"));
         assertTrue("拿的是插件那一个浏览器管理器",
                 main.contains("com.minion.core.tools.plugin.BrowserManager browsers=manager.plugins()==null?null:manager.plugins().browserManager();"));
-        assertTrue("不是当前对话里打开的不弹（后台任务 / 别的对话）",
-                main.contains("if(h==null||h.deleted||sessionId==null||!sessionId.equals(h.id))return;"));
+        assertTrue("不是当前对话或它的子 Agent 打开的不弹（后台任务 / 别的对话）",
+                main.contains("if(!canAutoShowBrowserFor(h,sessionId))return;"));
         assertTrue("用户这一轮收起过工作区就不再弹",
                 main.contains("if(h.suppressBrowserAutoShow||workspaceDock==null||workspaceSplit==null)return;"));
         int opens = main.split("workspaceSplit\\.getItems\\(\\)\\.add\\(workspaceDock\\);", -1).length - 1;
@@ -814,6 +818,148 @@ public class BrowserDockPaneFxTest {
         assertTrue(action.contains("manager.existingSession()"));
         String flow = source("src/main/java/com/minion/gui/chat/FlowChatView.java");
         assertTrue(flow.contains("reply.setBrowserReceipts"));
+    }
+
+    private static final class FamilyBrowserManager extends BrowserManager {
+        final BrowserTabHandle childHandle = new BrowserTabHandle();
+        final BrowserTabHandle modelHandle = new BrowserTabHandle();
+        volatile String mirrorTargetValue;
+        volatile String lastOpenedUrl, lastWithHandleTarget;
+        final String[][] rows;
+        final BrowserSession fake;
+
+        FamilyBrowserManager(String[][] rows) {
+            super(new BrowserConfig());
+            this.rows = rows;
+            childHandle.bind("T-child-bound");
+            modelHandle.bind("T-model-orig");
+            String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
+            fake = new BrowserSession(new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+                @Override public List<String[]> tabSummaries() { return Arrays.asList(FamilyBrowserManager.this.rows); }
+                @Override public synchronized String currentTabId() { return "T-SESSION-DEFAULT"; }
+                @Override public synchronized <T> T withHandle(BrowserTabHandle h, TabCall<T> call) throws IOException {
+                    lastWithHandleTarget = h == null ? null : h.targetId();
+                    return call.run();
+                }
+                @Override public synchronized <T> T asUser(Callable<T> action) throws IOException {
+                    try { return action.call(); } catch (IOException e) { throw e; } catch (Exception e) { throw new IOException(e); }
+                }
+                @Override public synchronized String open(String url) { lastOpenedUrl = url; return "已打开: " + url; }
+            };
+        }
+
+        @Override public BrowserSession session() { return fake; }
+        @Override public BrowserSession existingSession() { return fake; }
+        @Override public String browserEndpointIfRunning() { return null; }
+        @Override public String mirrorVersion() { return null; }
+        @Override public boolean revealPlacedWindow() { return false; }
+        @Override public BrowserTabHandle tabHandle(String sessionId) {
+            if ("s-main-agent-c1".equals(sessionId)) return childHandle;
+            if ("s-with-model".equals(sessionId)) return modelHandle;
+            return null;   // s-main 本身没有模型工具句柄（子 Agent 正在驱动浏览器的情形）
+        }
+        @Override public String mirrorTargetId(String sessionId) {
+            return mirrorTargetValue != null ? mirrorTargetValue : super.mirrorTargetId(sessionId);
+        }
+        @Override public JsonObject latchState(String sessionId) { return json("status", "ready"); }
+        @Override public JsonObject resumeFromUserTakeover(String sessionId) throws IOException {
+            throw new IOException("当前没有「用户接管」，不能从面板上继续");
+        }
+    }
+
+    private static void pickDropdown(BrowserDockPane pane, int index) throws Exception {
+        fx(() -> {
+            pane.tabBox().getSelectionModel().select(index);
+            pane.tabBox().fireEvent(new ActionEvent(pane.tabBox(), pane.tabBox()));
+            return null;
+        });
+    }
+
+    @Test public void manualDropdownWithoutModelHandleAttachesDisplayTargetAndLeavesBindingsAlone() throws Exception {
+        FamilyBrowserManager manager = new FamilyBrowserManager(new String[][]{
+                {"T-YQ", "云擎", "http://yq.bigdata.h/"}, {"T-other", "其它页", "http://other/"}});
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        fx(() -> { pane.setSession("s-main"); pane.panelShown(); return null; });
+        eventually("下拉框列出现有 Chrome 页签", () -> fx(() -> pane.tabBox().getItems().size()) == 2);
+
+        pickDropdown(pane, 0);
+        assertEquals("T-YQ", pane.displayTargetId());
+        assertEquals("T-YQ", mirrors.lastSource().targetId());
+        assertEquals("显示目标变了模型句柄不用来凑：子句柄原绑定不动", "T-child-bound", manager.childHandle.targetId());
+        assertEquals("主会话仍无句柄", null, manager.tabHandle("s-main"));
+        eventually("状态行给出仅查看画面的友好提示，同时保留画面连接状态", () ->
+                status(pane).contains("已切到页签：云擎") && status(pane).contains("仅查看画面；模型工具绑定不变")
+                        && status(pane).contains("｜ 画面："));
+        assertTrue(pane.mirroring());
+
+        // 显示覆盖指向的页签被关掉后，解析自动兜底到当前列表第一个有效 targetId
+        fx(() -> { pane.setSessionForDisplay("s-main", "T-GONE"); return null; });
+        assertEquals("T-YQ", pane.resolveMirrorTarget());
+
+        // setSession 切到别的会话清理显示覆盖；切回再设显示覆盖后切会话也清理
+        fx(() -> { pane.setSessionForDisplay("s-main", "T-other"); return null; });
+        assertEquals("T-other", pane.displayTargetId());
+        fx(() -> { pane.setSession("s-other"); return null; });
+        assertNull(pane.displayTargetId());
+        fx(() -> { pane.setSessionForDisplay("s-main", "T-other"); pane.setSession("s-main-agent-c1"); return null; });
+        assertNull("会话真正变化后旧手动覆盖已清掉", pane.displayTargetId());
+        assertEquals("子 Agent 句柄绑定从头到尾没变", "T-child-bound", manager.childHandle.targetId());
+
+        // 有句柄时手动选页签保留原绑定行为，同时显示目标一致
+        fx(() -> { pane.setSession("s-with-model"); return null; });
+        pickDropdown(pane, 1);
+        assertEquals("T-other", manager.modelHandle.targetId());
+        assertEquals("T-other", pane.displayTargetId());
+    }
+
+    @Test public void mirrorTargetFallsBackWhenNullOrGoneAndEmptyListIsSafe() throws Exception {
+        FamilyBrowserManager manager = new FamilyBrowserManager(new String[][]{
+                {"T-YQ", "云擎", "http://yq.bigdata.h/"}, {"T-2", "第二", "http://2/"}});
+        manager.mirrorTargetValue = "";   // 句柄与 currentTabId 都解析不出有效目标
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        fx(() -> { pane.setSession("s-main"); pane.panelShown(); return null; });
+        BrowserMirror.Source source = mirrors.lastSource();
+        assertEquals("解析为空时兜底到 tabSummaries 第一个有效 targetId", "T-YQ", source.targetId());
+
+        manager.mirrorTargetValue = "T-NOT-IN-LIST";
+        assertEquals("解析出的目标已不在 Chrome 页签列表里时同样兜底", "T-YQ", source.targetId());
+
+        assertNull(BrowserDockPane.pickMirrorTarget(null, Collections.<String[]>emptyList()));
+        assertNull(BrowserDockPane.pickMirrorTarget("GONE", Collections.<String[]>emptyList()));
+        assertNull(BrowserDockPane.pickMirrorTarget(null, null));
+
+        FamilyBrowserManager emptyManager = new FamilyBrowserManager(new String[0][0]);
+        emptyManager.mirrorTargetValue = "";
+        RecordingMirrors emptyMirrors = new RecordingMirrors();
+        BrowserDockPane emptyPane = pane(emptyManager, emptyMirrors);
+        fx(() -> { emptyPane.setSession("s-main"); emptyPane.panelShown(); return null; });
+        assertNull(emptyPane.resolveMirrorTarget());
+        assertEquals("空列表时 source.targetId 返回空串不抛异常", "", emptyMirrors.lastSource().targetId());
+    }
+
+    @Test public void openAddressWithoutHandleNavigatesOnDisplayTargetAndResumeErrorSharesStatusLine() throws Exception {
+        FamilyBrowserManager manager = new FamilyBrowserManager(new String[][]{
+                {"T-YQ", "云擎", "http://yq.bigdata.h/"}});
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        fx(() -> { pane.setSession("s-main"); pane.panelShown(); return null; });
+        eventually("页签清单已加载", () -> fx(() -> pane.tabBox().getItems().size()) == 1);
+        pickDropdown(pane, 0);
+        assertEquals("T-YQ", pane.displayTargetId());
+
+        // 用户点「继续」失败：状态行同时看到「继续没有做成」与画面连接状态，不再互相盖掉
+        click(pane, "继续");
+        eventually("继续失败原因与镜像画面状态同显", () ->
+                status(pane).contains("继续没有做成") && status(pane).contains("当前没有「用户接管」") && status(pane).contains("画面："));
+
+        fx(() -> { ((TextField) pane.lookup(".text-field")).setText("http://yq.bigdata.h/next"); return null; });
+        click(pane, "打开");
+        eventually("无模型句柄时地址栏也能打开", () -> "http://yq.bigdata.h/next".equals(manager.lastOpenedUrl));
+        assertEquals("导航发生在当前显示 target 上（临时句柄，不改模型句柄）", "T-YQ", manager.lastWithHandleTarget);
+        assertEquals("显示目标仍在云擎页签上", "T-YQ", pane.displayTargetId());
+        assertEquals("子 Agent 模型句柄未受影响", "T-child-bound", manager.childHandle.targetId());
     }
 
     /** 往画面的 ImageView 上发一次鼠标事件（主键） */

@@ -31,7 +31,9 @@ public class BrowserOpenNotifyTest {
             opened = url;
             return "已打开: " + url;
         }
+        volatile String switched;
         @Override public synchronized String createTab(String url, String latchTab) { return "T-9"; }
+        @Override public synchronized String switchTab(String targetId, String latchTab) { switched = targetId; return "已切换: " + targetId; }
         @Override public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException { return call.run(); }
     }
 
@@ -76,6 +78,18 @@ public class BrowserOpenNotifyTest {
         BrowserTabHandle handle = new BrowserTabHandle();
         ToolResult out = new BrowserActionTool(manager, new Workspace("."), handle).execute(json("action", "new_tab", "value", "http://oa/next"));
         assertTrue(out.output, out.ok);
+        assertEquals(Collections.singletonList(handle), manager.told);
+    }
+
+    /** switch_tab 也通知界面：子 Agent 复用已开页签（如云擎）时同样触发工作区自动展开 */
+    @Test public void aSwitchTabTellsTheManagerToo() {
+        Recording manager = new Recording();
+        BrowserTabHandle handle = new BrowserTabHandle();
+        ToolResult out = new BrowserActionTool(manager, new Workspace("."), handle)
+                .execute(json("action", "switch_tab", "targetId", "T-YQ"));
+        assertTrue(out.output, out.ok);
+        assertEquals("T-YQ", manager.fake.switched);
+        assertEquals("T-YQ", handle.targetId());
         assertEquals(Collections.singletonList(handle), manager.told);
     }
 }

@@ -167,20 +167,40 @@ public final class BrowserCursorBridge {
     private boolean lastLoggedSwitchOn, lastLoggedSubscribed, cursorLogWritten;
     private volatile boolean takeoverLatched;
     private volatile BrowserSession takeoverLatchSession;
+    private final Object takeoverLock = new Object();
+    private long takeoverAttemptSeq;
+    private volatile String lastObservedTargetId = "";
     private long lastClickSeq;
     private final Set<Long> completedClickSeqs = new HashSet<Long>();
     private static final int MAX_COMPLETED_CLICK_SEQS = 256;
 
     public boolean isTakeoverLatched() { return takeoverLatched; }
+    public String lastObservedTargetId() { return lastObservedTargetId; }
     public long lastClickSeq() { return lastClickSeq; }
-    public void latchTakeover() {
-        takeoverLatchSession = attachedSession;
-        takeoverLatched = true;
+    public void latchTakeover() { beginTakeoverLatch(); }
+    private long beginTakeoverLatch() {
+        long attempt;
+        synchronized (takeoverLock) {
+            attempt = ++takeoverAttemptSeq;
+            takeoverLatchSession = attachedSession;
+            takeoverLatched = true;
+        }
         try { poster.accept(() -> { if (!closed) sink.clearAndStop(); }); } catch (RuntimeException ignored) { }
+        return attempt;
     }
-    public void releaseTakeoverLatch() { takeoverLatched = false; takeoverLatchSession = null; }
+    private void releaseTakeoverLatchIfAttempt(long attempt) {
+        synchronized (takeoverLock) {
+            if (!closed && takeoverAttemptSeq == attempt) releaseTakeoverLatch();
+        }
+    }
+    public void releaseTakeoverLatch() {
+        synchronized (takeoverLock) {
+            takeoverLatched = false;
+            takeoverLatchSession = null;
+        }
+    }
     public void releaseTakeoverLatchIfResumed(boolean resumeSucceeded) {
-        if (resumeSucceeded) { takeoverLatched = false; takeoverLatchSession = null; }
+        if (resumeSucceeded) releaseTakeoverLatch();
     }
 
     public static String normalizePhase(String phase, String kind) {
@@ -462,6 +482,7 @@ public final class BrowserCursorBridge {
         if (takeoverLatched && (takeoverLatchSession == null || takeoverLatchSession == attachedSession)) return;
         boolean newer = epochFilter.isNewerEpoch(e);
         if (!epochFilter.accept(e)) return;   // 清屏 / 换代次之后迟到的旧代次事件，在应用这一刻丢弃
+        if (!e.targetId.isEmpty()) lastObservedTargetId = e.targetId;
         if (newer) {
             hasLastCss = false;
             sink.clearAndStop();        // 新代次先清旧画面并解绑视觉层 epoch，再绑定新 epoch
@@ -593,8 +614,8 @@ public final class BrowserCursorBridge {
     public void close() {
         synchronized (queueLock) {
             closed = true;
-            takeoverLatched = false;
-            takeoverLatchSession = null;
+            releaseTakeoverLatch();
+            lastObservedTargetId = "";
             queueGeneration++;
             pending.clear();
             drainScheduled = false;
@@ -623,14 +644,18 @@ public final class BrowserCursorBridge {
 
     /** 复用现有「接管」按钮：立即清屏，并在新建守护线程上发 CLEAR + 会话接管闩锁（绝不占 FX 线程）。 */
     public void requestTakeoverAsync(String label) {
-        latchTakeover();
+        final long attempt = beginTakeoverLatch();
         final String cleanLabel = label == null || label.trim().isEmpty() ? "用户点击人工接管" : label;
         Thread worker = new Thread(() -> {
+            boolean ok = false;
             try {
                 BrowserSession session = sessionSupplier == null ? null : sessionSupplier.get();
                 BrowserAgentActionHub.requestTakeover(session, cleanLabel);
+                ok = true;
             } catch (Exception failure) {
                 System.err.println("人工接管请求未完成（本地光标已清屏）：" + failure.getMessage());
+            } finally {
+                if (!ok) releaseTakeoverLatchIfAttempt(attempt);
             }
         }, "minion-browser-cursor-takeover");
         worker.setDaemon(true);

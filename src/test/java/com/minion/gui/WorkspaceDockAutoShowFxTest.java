@@ -371,4 +371,33 @@ public class WorkspaceDockAutoShowFxTest {
             handle.pool.shutdownNow();
         }
     }
+
+    /** 自动展开携带 preferredTargetId 时画面只连该目标；已选中第 5 页但面板被隐藏/镜像停过后再次自动展开会幂等补 panelShown/startMirror */
+    @Test public void autoSelectedWithPreferredTargetRestartsMirrorEvenIfAlreadyOnBrowserTab() throws Exception {
+        setUpRealDock();
+        com.minion.core.agent.Session coreSession = com.minion.core.agent.Session.create(tmp.getRoot().getAbsolutePath(), "no-model");
+        final com.minion.gui.session.SessionHandle handle = new com.minion.gui.session.SessionHandle(
+                coreSession.id, "ws", coreSession, null, new com.minion.gui.session.SessionController(), "t", false, null);
+        try {
+            fx(() -> { dock.setSession(handle); return null; });
+            fx(() -> { dock.showBrowserAutoSelected("T-1"); return null; });
+            final BrowserDockPane browser = dock.browserPane();
+            assertEquals("T-1", browser.displayTargetId());
+            assertTrue(browser.shown());
+            assertTrue("已经展开在浏览器页", fx(() -> ((TabPane) dock.getCenter()).getSelectionModel().getSelectedIndex() == 5));
+            eventually("镜像已启动", browser::mirroring);
+
+            // 模拟之前 panelHidden 把镜像停了，但 TabPane 选中项仍是第 5 页（select(5) 不会再触发页签变化监听）
+            fx(() -> { browser.panelHidden(); return null; });
+            assertFalse(browser.shown());
+            eventually("隐藏后镜像已停", () -> !browser.mirroring());
+            fx(() -> { dock.showBrowserAutoSelected("T-1"); return null; });
+            assertTrue("幂等补 panelShown 后重新进入 shown", browser.shown());
+            assertEquals("T-1", browser.displayTargetId());
+            eventually("镜像重新跑起来", browser::mirroring);
+            assertFalse(stage.isShowing());
+        } finally {
+            handle.pool.shutdownNow();
+        }
+    }
 }

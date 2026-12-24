@@ -207,4 +207,84 @@ public class CursorBridgeSafetyTest {
         bridge.latchTakeover();
         assertEquals(clear, sink.clear);
     }
+
+    private static void waitForLatchState(BrowserCursorBridge bridge, boolean expected) throws Exception {
+        long end = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < end) {
+            if (bridge.isTakeoverLatched() == expected) return;
+            Thread.sleep(20);
+        }
+        assertEquals(expected, bridge.isTakeoverLatched());
+    }
+
+    /** 未打开任何页面（session.current == null）点「接管」：pauseForUserTakeover 抛 IOException 后乐观闩锁回滚，光标不再被误拦 */
+    @Test public void takeoverWithoutOpenPageReleasesOptimisticLatch() throws Exception {
+        Sink sink = new Sink();
+        String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
+        final BrowserSession emptySession = new BrowserSession(
+                new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000));
+        BrowserCursorBridge bridge = new BrowserCursorBridge(sink, () -> emptySession, () -> true, null,
+                () -> new BrowserCursorBridge.ViewportMapping(0, 0, 400, 300, 800, 600), Runnable::run, false);
+        bridge.refreshNow();
+        bridge.requestTakeoverAsync("未开页面试接管");
+        assertTrue("点击瞬间乐观上锁", bridge.isTakeoverLatched());
+        waitForLatchState(bridge, false);
+        assertFalse("接管失败后闩锁回滚", bridge.isTakeoverLatched());
+        // 接管时 hub.clear 已把代次推高（全局 EPOCHS 递增），这里用更大的新代次验证闩锁本身已不再拦截光标
+        bridge.enqueue(epochEvent(Long.MAX_VALUE - 100, 1, 1, "tabA", BrowserAgentActionEvent.AIM, 10, 20, "browsing", BrowserAgentActionEvent.PLAN_POINT));
+        assertEquals("回滚后虚拟光标照常绘制", 1, sink.aim);
+        bridge.close();
+    }
+
+    /** sessionSupplier 返回 null 时接管同样失败并回滚闩锁 */
+    @Test public void takeoverWithNullSessionReleasesOptimisticLatch() throws Exception {
+        Sink sink = new Sink();
+        BrowserCursorBridge bridge = new BrowserCursorBridge(sink, () -> null, () -> true, null,
+                () -> new BrowserCursorBridge.ViewportMapping(0, 0, 400, 300, 800, 600), Runnable::run, false);
+        bridge.refreshNow();
+        bridge.requestTakeoverAsync("无会话接管");
+        waitForLatchState(bridge, false);
+        assertFalse(bridge.isTakeoverLatched());
+        bridge.close();
+    }
+
+    /** 后一次新接管已重新上锁时，前一次迟到的失败回滚绝不能误清后一次的闩锁；正常接管成功后闩锁保持到「继续」成功 */
+    @Test public void olderFailedTakeoverDoesNotClearNewerTakeoverLatch() throws Exception {
+        Sink sink = new Sink();
+        final java.util.concurrent.CountDownLatch firstEntered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch secondPaused = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch releaseFirst = new java.util.concurrent.CountDownLatch(1);
+        final AtomicInteger pauseCalls = new AtomicInteger();
+        String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
+        final BrowserSession session = new BrowserSession(
+                new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+            @Override public com.google.gson.JsonObject pauseForUserTakeover() throws java.io.IOException {
+                int n = pauseCalls.incrementAndGet();
+                if (n == 1) {
+                    firstEntered.countDown();
+                    try { releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    throw new java.io.IOException("第一次接管迟到失败");
+                }
+                secondPaused.countDown();
+                return new com.google.gson.JsonObject();
+            }
+        };
+        BrowserCursorBridge bridge = new BrowserCursorBridge(sink, () -> session, () -> true, null,
+                () -> new BrowserCursorBridge.ViewportMapping(0, 0, 400, 300, 800, 600), Runnable::run, false);
+        bridge.refreshNow();
+        bridge.requestTakeoverAsync("第一次接管");
+        assertTrue(firstEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        bridge.requestTakeoverAsync("第二次接管");
+        assertTrue(secondPaused.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        Thread.sleep(100);
+        releaseFirst.countDown();
+        Thread.sleep(300);
+        assertTrue("第一次迟到失败回滚不清掉第二次接管的闩锁", bridge.isTakeoverLatched());
+        bridge.releaseTakeoverLatchIfResumed(false);
+        assertTrue(bridge.isTakeoverLatched());
+        bridge.releaseTakeoverLatchIfResumed(true);
+        assertFalse("继续成功后闩锁才释放", bridge.isTakeoverLatched());
+        bridge.close();
+    }
 }

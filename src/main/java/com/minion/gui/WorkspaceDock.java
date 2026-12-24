@@ -118,7 +118,13 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         }finally{programmaticTabSwitch=prev;}
     }
     /** MainWindow 完整展开容器后选中「浏览器」页：不再回调 autoShowContainerReveal，也不调 browserShownManually 把自动弹出计数去抖清回 false。 */
-    void showBrowserAutoSelected(){if(fullDock){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{browser.setSession(owner==null?null:owner.id);tabs.getSelectionModel().select(5);}finally{programmaticTabSwitch=prev;}}}
+    void showBrowserAutoSelected(){showBrowserAutoSelected(null);}
+    void showBrowserAutoSelected(String preferredTargetId){if(fullDock){boolean prev=programmaticTabSwitch;programmaticTabSwitch=true;try{
+        if(preferredTargetId!=null&&!preferredTargetId.trim().isEmpty())browser.setSessionForDisplay(owner==null?null:owner.id,preferredTargetId);
+        else browser.setSession(owner==null?null:owner.id);
+        tabs.getSelectionModel().select(5);
+        if(!browser.shown())browser.panelShown();   // 已经停在第 5 页但镜像停过/刚恢复：幂等补启动，不重复走页签监听
+    }finally{programmaticTabSwitch=prev;}}}
     BrowserDockPane browserPane(){return browser;}
     ArtifactPreviewPane preview(){return preview;}
     void openPreview(String path){showPreview();preview.open(path);}

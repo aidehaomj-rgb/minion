@@ -136,6 +136,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 只在画面收不到、而且要用户处理时才出现（浏览器窗口最小化了 / 被挡住了）：点了把浏览器窗口还原 / 提到前面。平时不占位置 */
     private final Button showWindow = new Button("显示窗口");
     private volatile String sessionId;
+    /** 仅用于画面显示的页签覆盖（用户下拉选择 / 子 Agent 正在驱动的页签）；绝不改模型工具的 tabHandle 绑定 */
+    private volatile String displayTargetId;
     private volatile boolean shown, closed;
     /** 画面里按下过、还没松开（只在界面线程上用）：拖到画面外面才松开时，「松开」照样要送到页面 */
     private boolean pressSent;
@@ -281,15 +283,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         tabs.setPromptText("页签");
         tabs.setOnAction(e -> {
             if (!shown || programming) return;
-            TabItem picked = tabs.getValue();
-            if (picked == null) return;
-            // 用户在下拉框里选了别的页签：把这个会话的句柄绑过去（工具和镜像都跟着句柄走），不动会话的「当前页签」
-            BrowserManager manager = this.managers.get();
-            BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
-            if (handle == null) { say("这个会话的工具还没有页签句柄，切不了页签；让模型用 BrowserAction switch_tab"); return; }
-            handle.bind(picked.targetId);
-            BrowserMirror current = mirror;
-            if (current != null) current.poke();
+            chooseTabForDisplay(tabs.getValue());
         });
         // 工具条分三行：连接状态 + 页签下拉；地址 + 打开；其余按钮（窄的时候自动换行）
         HBox.setHgrow(status, Priority.ALWAYS);
@@ -299,7 +293,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         address.setPromptText("地址（在工作区里打开）");
         HBox.setHgrow(address, Priority.ALWAYS);
         Button open = new Button("打开");
-        open.setOnAction(e -> runInSession("打开", false, s -> s.open(address.getText())));
+        open.setOnAction(e -> openAddress());
         HBox where = new HBox(8, address, open);
         Button back = new Button("后退");
         back.setOnAction(e -> runInSession("后退", true, BrowserSession::back));
@@ -420,6 +414,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         String nextId = sessionId == null || sessionId.trim().isEmpty() ? null : sessionId;
         boolean changed = !java.util.Objects.equals(this.sessionId, nextId);
         this.sessionId = nextId;
+        if (changed) displayTargetId = null;
         if (pickToggle.isSelected()) exitPickMode();
         BrowserMirror current = mirror;
         if (current != null) current.poke();
@@ -429,6 +424,78 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             else cursorBridge.triggerRefresh();
         }
         if (this.sessionId == null) say("没有活动会话");
+    }
+
+    /** 自动展开到某个正在驱动浏览器的页签：sessionId 仍用于工具/状态，画面直接附着 preferredTargetId（不动模型句柄） */
+    void setSessionForDisplay(String sessionId, String preferredTargetId) {
+        setSession(sessionId);
+        displayTargetId = preferredTargetId == null || preferredTargetId.trim().isEmpty() ? null : preferredTargetId.trim();
+        BrowserMirror current = mirror;
+        if (current != null) current.poke();
+    }
+
+    String displayTargetId() { return displayTargetId; }
+
+    /**
+     * 用户在下拉框里挑了一个页签（界面线程）：有句柄时照旧绑句柄；没有句柄（或绑定抛异常）时直接设显示用覆盖，
+     * 不碰模型工具句柄，并确保镜像在跑且立刻按新 targetId 重连。
+     */
+    void chooseTabForDisplay(TabItem picked) {
+        if (picked == null || picked.targetId == null || picked.targetId.trim().isEmpty()) {
+            if (picked != null) say("这个页签没有有效的 targetId，切不了画面");
+            return;
+        }
+        BrowserManager manager = managers.get();
+        BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
+        String title = picked.title == null || picked.title.trim().isEmpty() ? picked.url : picked.title;
+        if (handle != null) {
+            try {
+                handle.bind(picked.targetId);
+                displayTargetId = picked.targetId;
+                ensureMirrorOnTarget();
+                say("已切到页签：" + title);
+                return;
+            } catch (RuntimeException bindFailed) {
+                // 句柄绑定失败也退到纯显示切换，不把用户卡在空画面
+            }
+        }
+        displayTargetId = picked.targetId;
+        ensureMirrorOnTarget();
+        say("已切到页签：" + title + "（仅查看画面；模型工具绑定不变）");
+    }
+
+    private void ensureMirrorOnTarget() {
+        if (closed || !shown) return;
+        startMirror();   // startMirror 对已在跑的镜像只 poke；停了或没建则启动。targetId 变了 BrowserMirror 会换连接重附着
+    }
+
+    /** 界面线程：地址栏「打开」。无模型句柄但有显示目标时，用一次性临时句柄只在那一个页签上导航（不动模型句柄、不改会话默认当前页） */
+    private void openAddress() {
+        final String url = address.getText();
+        BrowserManager manager = managers.get();
+        BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
+        if (handle != null) { runInSession("打开", false, s -> s.open(url)); return; }
+        final String target = displayTargetId;
+        calls.execute(() -> {
+            try {
+                BrowserManager m = managers.get();
+                BrowserSession session = m == null ? null : m.session();
+                if (session == null) { say("打开：浏览器插件没有配置"); return; }
+                String out;
+                if (target != null && !target.trim().isEmpty()) {
+                    final BrowserTabHandle displayOnly = new BrowserTabHandle();
+                    displayOnly.bind(target);
+                    out = session.asUser(() -> session.withHandle(displayOnly, () -> session.open(url)));
+                    displayTargetId = displayOnly.targetId().isEmpty() ? target : displayOnly.targetId();
+                } else {
+                    out = session.asUser(() -> session.open(url));
+                    String cur = session.currentTabId();
+                    if (cur != null && !cur.isEmpty()) displayTargetId = cur;
+                }
+                Platform.runLater(this::ensureMirrorOnTarget);
+                say("打开：" + firstLine(out));
+            } catch (IOException | RuntimeException problem) { say("打开没有做成：" + problem.getMessage()); }
+        });
     }
 
     /** 面板这一页被选中、而且右侧工作区是展开的：开始镜像、开始轮询 */
@@ -537,9 +604,37 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private BrowserMirror.Source source() {
         return new BrowserMirror.Source() {
             @Override public String browserEndpoint() { BrowserManager m = managers.get(); return m == null ? null : m.browserEndpointIfRunning(); }
-            @Override public String targetId() { BrowserManager m = managers.get(); return m == null ? "" : m.mirrorTargetId(sessionId); }
+            @Override public String targetId() { String t = resolveMirrorTarget(); return t == null ? "" : t; }
             @Override public boolean screencastEnabled() { BrowserManager m = managers.get(); return m == null || m.config().screencast; }
         };
+    }
+
+    /** 镜像线程：先显示覆盖，再原句柄/会话解析；解析不出或目标已不在 Chrome 页签列表里时兜底第一个有效页签（列表为空返回 null） */
+    String resolveMirrorTarget() {
+        BrowserManager m = managers.get();
+        if (m == null) return null;
+        String override = displayTargetId;
+        String preferred = override != null && !override.trim().isEmpty() ? override.trim() : m.mirrorTargetId(sessionId);
+        List<String[]> summaries = null;
+        try {
+            BrowserSession s = m.existingSession();
+            if (s != null) summaries = s.tabSummaries();
+        } catch (IOException | RuntimeException listingFailed) { summaries = null; }
+        return pickMirrorTarget(preferred, summaries);
+    }
+
+    static String pickMirrorTarget(String preferred, List<String[]> summaries) {
+        String want = preferred == null ? "" : preferred.trim();
+        if (!want.isEmpty()) {
+            if (summaries == null) return want;
+            for (String[] row : summaries)
+                if (row != null && row.length > 0 && want.equals(row[0] == null ? null : row[0].trim())) return want;
+        }
+        if (summaries != null) {
+            for (String[] row : summaries)
+                if (row != null && row.length > 0 && row[0] != null && !row[0].trim().isEmpty()) return row[0].trim();
+        }
+        return null;
     }
 
     private BrowserMirror.Listener listener() {
@@ -965,15 +1060,16 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
 
     // ==================== 状态行 ====================
 
-    /** 状态行该显示哪一句：按钮的结果（8 秒内）→ 轮询到的「等待用户」→ 镜像的连接状态。只在界面线程上调 */
+    /** 状态行该显示哪一句：按钮的结果（8 秒内）或轮询到的「等待用户」与镜像连接状态同时可见；无提示时只显镜像状态。只在界面线程上调 */
     private void render() {
         if (closed) return;
         long now = System.currentTimeMillis();
         if (cursorWaitingFrame && cursorSwitchOn() && currentCursorMapping().isValid()) {
             cursorWaitingFrame = false;
         }
-        status.setText(cursorWaitingFrame && cursorSwitchOn() ? CURSOR_WAITING_FRAME_TEXT
-                : feedback != null && now < feedbackUntil ? feedback : waitingText != null ? waitingText : mirrorStatus);
+        if (cursorWaitingFrame && cursorSwitchOn()) { status.setText(CURSOR_WAITING_FRAME_TEXT); return; }
+        String base = feedback != null && now < feedbackUntil ? feedback : waitingText != null ? waitingText : null;
+        status.setText(base != null ? base + " ｜ 画面：" + mirrorStatus : mirrorStatus);
     }
 
     /** 光标桥每应用一条动作（FX 线程）：开关开且镜像映射还没就绪时启动「等画面帧」计时；拿到帧则不打扰 */

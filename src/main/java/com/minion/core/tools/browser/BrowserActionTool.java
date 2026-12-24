@@ -662,11 +662,11 @@ public class BrowserActionTool implements Tool {
         if("new_tab".equals(action)){
             s.cursorNavStart("新页签");
             String id=s.createTab(text(a,"value"),latch);
-            // 模型开了一个新页签：告诉界面（工作区切到「浏览器」页）
-            if(!id.isEmpty()&&manager!=null)manager.pageOpened(handle);
             String out=id.isEmpty()?"已创建标签页: 完成":"已创建标签页: "+id;
             // switch=true：新页签直接归本会话用，后面的动作都落在它上面（多 Agent 并行时各用各的页签）
             if(!id.isEmpty()&&ToolArguments.bool(a,"switch",false)){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}
+            // 模型开了一个新页签：告诉界面（工作区切到「浏览器」页）；放在绑定之后，面板直接拿到新页签 targetId
+            if(!id.isEmpty()&&manager!=null)manager.pageOpened(handle);
             s.agentActions().advanceEpoch("新页签");
             s.cursorNavDone("已打开新页签");
             return ToolResult.success(out);
@@ -677,6 +677,8 @@ public class BrowserActionTool implements Tool {
             String target=s.resolveTabRef(text(a,"targetId"),integer(a,"index",0),text(a,"opener"));
             String out=s.switchTab(target,latch);
             if(handle!=null)handle.bind(target);
+            // 切到另一个页签也告诉界面：首次用浏览器/子 Agent 复用已开页签时同样展开工作区并把画面跟过去
+            if(!target.isEmpty()&&manager!=null)manager.pageOpened(handle);
             s.agentActions().advanceEpoch("切换页签");
             s.cursorNavDone("已切换页签");
             return ToolResult.success(out);
