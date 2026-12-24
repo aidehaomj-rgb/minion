@@ -396,9 +396,10 @@ final class BrowserReliability {
     private void cursorAimAtElement(String frame, JsonObject before) {
         if (before == null || !frame.isEmpty() || !hasRect(before)) return;
         JsonObject rect = before.getAsJsonObject("rect");
-        session.cursor().aim(rect.get("x").getAsDouble() + rect.get("width").getAsDouble() / 2,
-                rect.get("y").getAsDouble() + rect.get("height").getAsDouble() / 2,
-                BrowserAgentActionEvent.RECT_CENTER_ESTIMATE);
+        double cx = rect.get("x").getAsDouble() + rect.get("width").getAsDouble() / 2;
+        double cy = rect.get("y").getAsDouble() + rect.get("height").getAsDouble() / 2;
+        session.noteCursorCss(cx, cy);
+        session.cursor().aim(cx, cy, BrowserAgentActionEvent.RECT_CENTER_ESTIMATE);
     }
 
     private static boolean hasRect(JsonObject o) {

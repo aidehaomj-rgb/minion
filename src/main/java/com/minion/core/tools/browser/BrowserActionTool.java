@@ -6,6 +6,8 @@ import com.google.gson.*;
 import com.minion.core.tools.*;
 import com.minion.core.tools.plugin.BrowserManager;
 import com.minion.core.tools.plugin.BrowserConfig;
+import com.minion.core.tools.browser.cursor.BrowserAgentActionEvent;
+import com.minion.core.tools.browser.cursor.BrowserAgentActionHub;
 import com.minion.core.tools.confirm.ConfirmGate;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import java.io.IOException;
@@ -658,16 +660,27 @@ public class BrowserActionTool implements Tool {
         String latch=handle==null?null:handle.targetId();
         if("tabs".equals(action))return ToolResult.success(s.tabs());
         if("new_tab".equals(action)){
+            s.cursorNavStart("新页签");
             String id=s.createTab(text(a,"value"),latch);
             // 模型开了一个新页签：告诉界面（工作区切到「浏览器」页）
             if(!id.isEmpty()&&manager!=null)manager.pageOpened(handle);
             String out=id.isEmpty()?"已创建标签页: 完成":"已创建标签页: "+id;
             // switch=true：新页签直接归本会话用，后面的动作都落在它上面（多 Agent 并行时各用各的页签）
             if(!id.isEmpty()&&ToolArguments.bool(a,"switch",false)){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}
+            s.agentActions().advanceEpoch("新页签");
+            s.cursorNavDone("已打开新页签");
             return ToolResult.success(out);
         }
         // switch_tab：targetId 原样；或者 opener = 打开它的页签；或者 index = 页签清单里第几个（内网浏览器方案 BR4）
-        if("switch_tab".equals(action)){String target=s.resolveTabRef(text(a,"targetId"),integer(a,"index",0),text(a,"opener"));String out=s.switchTab(target,latch);if(handle!=null)handle.bind(target);return ToolResult.success(out);}
+        if("switch_tab".equals(action)){
+            s.cursorNavStart("切换页签");
+            String target=s.resolveTabRef(text(a,"targetId"),integer(a,"index",0),text(a,"opener"));
+            String out=s.switchTab(target,latch);
+            if(handle!=null)handle.bind(target);
+            s.agentActions().advanceEpoch("切换页签");
+            s.cursorNavDone("已切换页签");
+            return ToolResult.success(out);
+        }
         if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId"),latch));
         final JsonObject args=a;
         // 页面弹出的 alert / confirm / prompt：处理它（prompt 可带 promptText；被它打断的动作在这里接着做完）。
@@ -762,10 +775,27 @@ public class BrowserActionTool implements Tool {
         if("read_all".equals(action))return ok(BrowserReadAll.readAll(s,a));
         if("wait_text".equals(action)||"wait_url".equals(action))return ok(r.waitAction(action,a));   // 这两个不用 selector（内网浏览器方案 BR6）
         if("scroll".equals(action)){
-            int amount=integer(a,"value",600);
-            String scrolled=s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+Math.max(-10000,Math.min(amount,10000))+");return '已滚动，尚未证明新数据加载';})()");
-            s.broadcastActivity(BrowserActivity.page("scroll","页面",s.currentTabId()));
-            return ToolResult.success(scrolled);
+            int amount=Math.max(-10000,Math.min(integer(a,"value",600),10000));
+            // 普通 scroll 以前直接 evaluate 后返回、没有任何光标事件：补上锚点 AIM + SCROLL 事件（锚点优先最近指针位置，否则视口中心）
+            BrowserAgentActionHub.Action cursorWas=s.cursorBegin("scroll");
+            boolean emitCursor=!s.cursor().isNone();   // 无订阅者时完全不碰锚点/布局视口，CDP 序列与旧行为一字不差
+            try{
+                double[] anchor=emitCursor?s.cursorAnchorCss():null;
+                if(emitCursor){
+                    s.noteCursorCss(anchor[0],anchor[1]);
+                    s.cursor().aim(anchor[0],anchor[1],BrowserAgentActionEvent.PLAN_POINT);
+                    s.cursor().scroll(anchor[0],anchor[1],BrowserAgentActionEvent.PLAN_POINT,0,amount);
+                }
+                String scrolled=s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"d.defaultView.scrollBy(0,"+amount+");return '已滚动，尚未证明新数据加载';})()");
+                s.broadcastActivity(BrowserActivity.page("scroll","页面",s.currentTabId()));
+                if(emitCursor)s.cursor().result(false,false,BrowserSession.CURSOR_UNVERIFIED);
+                return ToolResult.success(scrolled);
+            }catch(Exception failed){
+                if(emitCursor)s.cursor().result(false,false,BrowserSession.CURSOR_UNCERTAIN);
+                throw failed;
+            }finally{
+                s.cursorEnd(cursorWas);
+            }
         }
         if("links".equals(action))return ToolResult.success(s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"return Array.prototype.map.call(deepQueryAll(d,'a[href]'),function(e){return {text:(e.innerText||'').slice(0,1000),href:e.href}}).slice(0,200)})()"));
         if(!text(a,"ref").isEmpty()) {

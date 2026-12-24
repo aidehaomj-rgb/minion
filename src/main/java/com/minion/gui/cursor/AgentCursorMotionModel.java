@@ -15,7 +15,8 @@ public class AgentCursorMotionModel {
     public static final long PRESS_SCALE_DURATION_MS = 65L;
     public static final double PRESSED_SCALE = 0.88;
     public static final long SCALE_RESTORE_DURATION_MS = 120L;
-    public static final long IDLE_FADE_DELAY_MS = 1500L;
+    /** 空闲隐退默认阈值 30 秒：LLM 两次浏览器工具调用之间思考/截图常间隔 5~20 秒，1.5s 隐退会让光标 90% 时间看不见 */
+    public static final long IDLE_FADE_DELAY_MS = 30_000L;
     public static final long IDLE_FADE_DURATION_MS = 300L;
     public static final long RING_DURATION_MS = 240L;
     public static final double RING_START_RADIUS = 6.0;
@@ -121,6 +122,9 @@ public class AgentCursorMotionModel {
     }
 
     private final LongSupplier clockMillis;
+    private final long idleFadeDelayMs;
+    private volatile java.util.function.BooleanSupplier sessionActiveSupplier;
+    private volatile boolean reducedMotion;
 
     private boolean enabled = true;
     private boolean epochBound;
@@ -175,8 +179,28 @@ public class AgentCursorMotionModel {
     }
 
     public AgentCursorMotionModel(LongSupplier clockMillis) {
+        this(clockMillis, IDLE_FADE_DELAY_MS);
+    }
+
+    /** @param idleFadeDelayMs 空闲多久后开始淡出（毫秒；小于等于 0 按 0 处理）；默认 {@link #IDLE_FADE_DELAY_MS} 30 秒 */
+    public AgentCursorMotionModel(LongSupplier clockMillis, long idleFadeDelayMs) {
         if (clockMillis == null) throw new IllegalArgumentException("clockMillis must not be null");
         this.clockMillis = clockMillis;
+        this.idleFadeDelayMs = Math.max(0L, idleFadeDelayMs);
+    }
+
+    public long getIdleFadeDelayMs() { return idleFadeDelayMs; }
+
+    /** 本轮任务运行中（或外部认为仍处于浏览器活动期）时不自动隐退，静止停在上次位置 */
+    public void setSessionActiveSupplier(java.util.function.BooleanSupplier supplier) { this.sessionActiveSupplier = supplier; }
+
+    /** reduced 模式：关闭呼吸光晕脉动等连续装饰动画，指针保持静态可见 */
+    public void setReducedMotion(boolean reduced) { this.reducedMotion = reduced; }
+
+    private boolean sessionActiveNow() {
+        java.util.function.BooleanSupplier supplier = sessionActiveSupplier;
+        if (supplier == null) return false;
+        try { return supplier.getAsBoolean(); } catch (RuntimeException broken) { return false; }
     }
 
     public synchronized long nowMillis() { return clockMillis.getAsLong(); }
@@ -257,6 +281,7 @@ public class AgentCursorMotionModel {
             hasRealPosition = true;
             pointerShown = true;
         } else {
+            // 无坐标状态更新只停住当前位置、更新 phase/label/颜色，绝不把已显示的指针藏起来；从未有位置时保持不显示
             moveStartX = currentCssXAt(now);
             moveStartY = currentCssYAt(now);
             moveControlX = moveStartX;
@@ -265,7 +290,6 @@ public class AgentCursorMotionModel {
             moveTargetY = moveStartY;
             moveDurationMs = 0L;
             moveStartMs = now;
-            pointerShown = false;
         }
         prune(now);
         return true;
@@ -487,7 +511,7 @@ public class AgentCursorMotionModel {
     public synchronized double getCursorAlpha(long nowMs) { return cursorAlphaAt(nowMs); }
 
     public synchronized boolean isBreathing() {
-        return "thinking".equals(phase) || "loading".equals(phase);
+        return !reducedMotion && ("thinking".equals(phase) || "loading".equals(phase));
     }
 
     public synchronized double getHaloRadius(long nowMs) {
@@ -594,9 +618,10 @@ public class AgentCursorMotionModel {
 
     private double cursorAlphaAt(long nowMs) {
         if (!pointerShown || !hasRealPosition) return 0.0;
+        if (sessionActiveNow()) return 1.0;
         long idle = nowMs - lastActionMs;
-        if (idle < IDLE_FADE_DELAY_MS) return 1.0;
-        return clamp(1.0 - (idle - IDLE_FADE_DELAY_MS) / (double) IDLE_FADE_DURATION_MS, 0.0, 1.0);
+        if (idle < idleFadeDelayMs) return 1.0;
+        return clamp(1.0 - (idle - idleFadeDelayMs) / (double) IDLE_FADE_DURATION_MS, 0.0, 1.0);
     }
 
     private static double easeOutCubic(double t) {

@@ -51,6 +51,7 @@ public class AgentCursorOverlay {
         if (model == null || poster == null) throw new IllegalArgumentException("model/poster must not be null");
         this.model = model;
         this.poster = poster;
+        this.model.setReducedMotion(com.minion.gui.Motion.reduced());
 
         root = new StackPane();
         root.setMouseTransparent(true);

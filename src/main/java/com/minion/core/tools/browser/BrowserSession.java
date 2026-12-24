@@ -142,6 +142,9 @@ public class BrowserSession {
     private final BrowserAgentActionHub agentActions = new BrowserAgentActionHub();
     /** 当前这一次动作的发射句柄；动作方法都在会话锁里串行跑，普通字段就够。没有动作时是空句柄 */
     private volatile BrowserAgentActionHub.Action cursorAction = BrowserAgentActionHub.Action.none();
+    /** 最近一个已知指针 CSS 坐标（供无自身坐标的 scroll / 导航提示锚点使用，不碰 CDP） */
+    private volatile boolean hasLastCursorCss;
+    private volatile double lastCursorCssX, lastCursorCssY;
     /** 站点策略 / 危险动作（tools.json 的 browser.allowedOrigins / deniedOrigins / dangerousPatterns；BR8）。默认 = 没有任何限制 */
     private volatile BrowserPolicy policy = BrowserPolicy.none();
     /** 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。公开方法都是 synchronized 的，普通字段就够 */
@@ -771,11 +774,54 @@ public class BrowserSession {
     /** 当前这一次动作的发射句柄（选择器路径的 BrowserReliability 用；没有动作时是空句柄） */
     BrowserAgentActionHub.Action cursor() { return cursorAction; }
 
+    void noteCursorCss(double x, double y) {
+        if (!Double.isNaN(x) && !Double.isInfinite(x) && !Double.isNaN(y) && !Double.isInfinite(y)) {
+            lastCursorCssX = x; lastCursorCssY = y; hasLastCursorCss = true;
+        }
+    }
+
+    private boolean cursorEmittingNow() { return agentActions.isEnabled() && agentActions.subscriptionCount() > 0; }
+
+    /** 光标锚点 CSS 坐标：优先最近指针位置，否则取主视口中心（仅在已有光标订阅者时读布局视口；取不到退回 800x600 的中心） */
+    double[] cursorAnchorCss() {
+        if (hasLastCursorCss) return new double[]{lastCursorCssX, lastCursorCssY};
+        try {
+            JsonObject metrics = cmd("Page.getLayoutMetrics", new JsonObject());
+            JsonObject viewport = metrics.has("cssLayoutViewport") && metrics.get("cssLayoutViewport").isJsonObject()
+                    ? metrics.getAsJsonObject("cssLayoutViewport")
+                    : metrics.has("layoutViewport") && metrics.get("layoutViewport").isJsonObject()
+                    ? metrics.getAsJsonObject("layoutViewport") : null;
+            if (viewport != null) {
+                int w = integer(viewport, "clientWidth", 0), h = integer(viewport, "clientHeight", 0);
+                if (w > 0 && h > 0) return new double[]{w / 2.0, h / 2.0};
+            }
+        } catch (Exception unavailable) { }
+        return new double[]{400.0, 300.0};
+    }
+
+    /** 导航类动作开始：带 CSS 锚点位置的 loading 阶段提示（非终态，不占动作深度） */
+    void cursorNavStart(String label) {
+        if (!cursorEmittingNow()) return;
+        double[] p = cursorAnchorCss();
+        noteCursorCss(p[0], p[1]);
+        agentActions.signalStatus(label, BrowserAgentActionEvent.PHASE_LOADING, label, p[0], p[1], true);
+    }
+
+    /** 导航类动作完成：调用方确保 advanceEpoch 之后发，带当前 hub 新代次与 CSS 锚点位置，桥清旧画面后在新页面重新画出指针 */
+    void cursorNavDone(String label) {
+        if (!cursorEmittingNow()) return;
+        double[] p = cursorAnchorCss();
+        noteCursorCss(p[0], p[1]);
+        agentActions.signalStatus(label, BrowserAgentActionEvent.PHASE_BROWSING, label, p[0], p[1], true);
+    }
+
     /** 目标框中心的估算点：没有真实计划点的动作用（脚本点击、输入、选择、上传）；没有框就不带坐标 */
     private void cursorAimAtRect(Plan plan) {
-        if (plan != null && plan.hasRect)
+        if (plan != null && plan.hasRect) {
+            noteCursorCss(plan.rectX + plan.rectW / 2.0, plan.rectY + plan.rectH / 2.0);
             cursorAction.aim(plan.rectX + plan.rectW / 2.0, plan.rectY + plan.rectH / 2.0,
                     BrowserAgentActionEvent.RECT_CENTER_ESTIMATE);
+        }
     }
 
     /** 明确未执行：detail 只放 minion 自己写的拒绝原因（不放假动作从页面读回来的文字） */
@@ -2004,6 +2050,7 @@ public class BrowserSession {
     }
 
     private void clickVisual(double x, double y, String button, int count) throws IOException {
+        noteCursorCss(x, y);
         cursorAction.aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
         mouseMove(current.sessionId, x, y);
         for (int i = 1; i <= count; i++) {
@@ -3990,6 +4037,7 @@ public class BrowserSession {
 
     /** CDP 鼠标事件一律发在页签会话上：浏览器按坐标把事件路由到进程内或跨进程的 frame */
     private void dispatchMouse(String sessionId, double x, double y, boolean click) throws IOException {
+        noteCursorCss(x, y);
         cursorAction.aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
         mouseMove(sessionId, x, y);
         if (!click) return;

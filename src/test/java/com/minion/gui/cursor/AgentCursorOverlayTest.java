@@ -271,7 +271,12 @@ public class AgentCursorOverlayTest {
         assertTrue(overlay.isTimerRunning());
         assertTrue(overlay.model().isActive());
 
-        clock.advance(2000L);
+        // 30s 空闲阈值口径下：+2s（模型思考间隔）仍保持可见和计时器；推进到默认空闲淡出完成后才停表
+        clock.advance(2_000L);
+        fx(() -> overlay.runPendingFrameOnFx());
+        assertTrue(overlay.isTimerRunning());
+        assertEquals(1.0, overlay.model().getCursorAlpha(clock.now), 0.0);
+        clock.advance(AgentCursorMotionModel.IDLE_FADE_DELAY_MS + AgentCursorMotionModel.IDLE_FADE_DURATION_MS);
         fx(() -> overlay.runPendingFrameOnFx());
         assertFalse(overlay.isTimerRunning());
         assertFalse(overlay.model().isActive());

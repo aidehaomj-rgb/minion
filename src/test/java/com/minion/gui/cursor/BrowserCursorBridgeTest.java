@@ -597,6 +597,131 @@ public class BrowserCursorBridgeTest {
         b.close();
     }
 
+    /** 回归：启动时 MainWindow suspend() → panelHidden() → onPanelHidden() 不得把 autoShown 永久锁成 true。
+     *  旧实现本测试在首个 aim 后 shows=0（启动即锁死），修复后首轮浏览器事件照常自动弹出一次。 */
+    @Test public void panelHiddenBeforeFirstAutoShowDoesNotLockStartupAndNewTurnRearmsOnce() {
+        AgentCursorMotionModel model = new AgentCursorMotionModel();
+        ModelSink sink = new ModelSink(model);
+        ManualPoster poster = new ManualPoster();
+        AtomicInteger shows = new AtomicInteger();
+        com.minion.core.agent.Session coreSession = com.minion.core.agent.Session.create(System.getProperty("java.io.tmpdir"), "no-model");
+        com.minion.gui.session.SessionHandle handle = new com.minion.gui.session.SessionHandle(
+                coreSession.id, "ws", coreSession, null, new com.minion.gui.session.SessionController(), "t", false, null);
+        try {
+            BrowserCursorBridge b = bridge(new ModelSink(model), poster, () -> null, new AtomicBoolean(true), shows::incrementAndGet);
+            b.setAutoShowSuppressSupplier(() -> handle.suppressBrowserAutoShow);
+            b.refreshNow();
+            poster.runAll();
+
+            b.onPanelHidden();              // 启动 suspend / panelHidden（发生在任何自动弹出之前）
+            poster.runAll();
+            assertEquals(0, b.autoShowCount());
+
+            b.enqueue(aim(10, 2, 1, 30, 40));   // 同一 session 首个非 open 的浏览器动作
+            poster.runAll();
+            assertEquals("启动 panelHidden 后首轮动作仍能自动弹出", 1, shows.get());
+            assertEquals(1, b.autoShowCount());
+
+            // 用户手动收起工作区：SessionHandle.suppressBrowserAutoShow=true（同轮不再拽回，即便去抖被重置也不弹）
+            handle.suppressBrowserAutoShow = true;
+            b.onPanelHidden();
+            b.onNewTurnStarted();
+            poster.runAll();
+            for (int i = 0; i < 4; i++) b.enqueue(aim(10, 10 + i, 2, 50 + i, 60));
+            poster.runAll();
+            assertEquals("用户手动收起（suppress=true）后同轮不拽回", 1, shows.get());
+
+            // 新一轮 running：MainWindow 清 suppressBrowserAutoShow=false 并调 onNewTurnStarted() → 同 session 再次自动弹一次
+            handle.suppressBrowserAutoShow = false;
+            b.onNewTurnStarted();
+            poster.runAll();
+            b.enqueue(aim(10, 20, 3, 70, 80));
+            b.enqueue(aim(10, 21, 3, 75, 85));
+            poster.runAll();
+            assertEquals("新轮 running 清 suppress 后能再自动弹一次", 2, shows.get());
+            b.close();
+        } finally {
+            handle.pool.shutdownNow();
+        }
+    }
+
+    /** 映射恢复补画：映射无效时 aim 的最近目标点保存在运动模型中，映射变为有效后立即把有效 mapping 推给 Sink 且按原目标位置映射，无需等新动作。 */
+    @Test public void mappingBecomingValidAfterAimPushesMappingAndKeepsLastTargetPosition() {
+        AgentCursorMotionModel model = new AgentCursorMotionModel();
+        ModelSink sink = new ModelSink(model);
+        ManualPoster poster = new ManualPoster();
+        final java.util.concurrent.atomic.AtomicReference<BrowserCursorBridge.ViewportMapping> currentMapping =
+                new java.util.concurrent.atomic.AtomicReference<BrowserCursorBridge.ViewportMapping>(
+                        BrowserCursorBridge.ViewportMapping.invalid());
+        BrowserCursorBridge b = new BrowserCursorBridge(sink, () -> null, () -> true, null,
+                currentMapping::get, poster, false);
+
+        b.enqueue(aim(50, 1, 1, 160, 90));
+        poster.runAll();
+        assertTrue(model.isCursorVisible());
+        assertEquals(160.0, model.getTargetCssX(), 0.001);
+        assertEquals(90.0, model.getTargetCssY(), 0.001);
+        assertFalse("无镜像帧时映射无效、overlay 暂不画点", model.isMappingValid());
+        assertTrue(Double.isNaN(model.mapViewX(160)));
+
+        currentMapping.set(new BrowserCursorBridge.ViewportMapping(10, 20, 400, 300, 800, 600));
+        b.triggerSyncMapping();
+        poster.runAll();
+
+        assertTrue("映射变有效后 Sink/模型立即收到有效 mapping", model.isMappingValid());
+        assertTrue(model.isCursorVisible());
+        assertEquals(160.0, model.getTargetCssX(), 0.001);
+        assertEquals(10 + 160 * 0.5, model.getCurrentViewX(model.nowMillis()), 0.001);
+        assertEquals(20 + 90 * 0.5, model.getCurrentViewY(model.nowMillis()), 0.001);
+        b.close();
+    }
+
+    /** signalStatus 不占 depth、不触发 end() 兜底结果环；导航 advanceEpoch 后用当前 hub 新代次发出，桥不被 epochFilter 丢弃、在新页面画出指针。 */
+    @Test public void signalStatusNavigationPromptSurvivesEpochAdvanceAndKeepsPointerWithoutFakeRing() throws Exception {
+        BrowserSession session = bareSession();
+        AgentCursorMotionModel model = new AgentCursorMotionModel();
+        ModelSink sink = new ModelSink(model);
+        ManualPoster poster = new ManualPoster();
+        BrowserCursorBridge b = new BrowserCursorBridge(sink, () -> session, () -> true, null,
+                () -> new BrowserCursorBridge.ViewportMapping(0, 0, 800, 600, 800, 600), poster, false);
+        try {
+            b.refreshNow();
+            poster.runAll();
+            BrowserAgentActionHub hub = session.agentActions();
+            assertTrue(b.isSubscribed());
+
+            assertTrue(hub.signalStatus("打开页面", BrowserAgentActionEvent.PHASE_LOADING, "打开页面", 120, 130, true) > 0);
+            long deadline = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < deadline && (!model.isCursorVisible() || model.getTargetCssX() != 120)) {
+                poster.runAll();
+                Thread.sleep(15);
+            }
+            poster.runAll();
+            assertTrue(model.isCursorVisible());
+            assertEquals(120, model.getTargetCssX(), 0.001);
+            assertEquals("signalStatus 不占动作深度", 0, hub.depth());
+            assertTrue("非终态阶段提示不画结果环", model.getRings().isEmpty());
+
+            hub.advanceEpoch("页面跳转");
+            long navEpoch = hub.epoch();
+            hub.signalStatus("已打开页面", BrowserAgentActionEvent.PHASE_BROWSING, "已打开页面", 200, 210, true);
+            deadline = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < deadline && (!model.isCursorVisible() || model.getTargetCssX() != 200)) {
+                poster.runAll();
+                Thread.sleep(15);
+            }
+            poster.runAll();
+            assertTrue("导航清屏+新代次提示后指针仍显示在新页面位置", model.isCursorVisible());
+            assertEquals(200, model.getTargetCssX(), 0.001);
+            assertEquals(210, model.getTargetCssY(), 0.001);
+            assertEquals(navEpoch, model.getSessionEpoch());
+        } finally {
+            b.close();
+            poster.runAll();
+            session.close();
+        }
+    }
+
     private static String read(String path) throws Exception {
         return new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8);
     }

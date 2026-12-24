@@ -258,19 +258,31 @@ public class AgentCursorMotionModelTest {
     }
 
     @Test
-    public void aimWithoutPositionHidesPointerWithoutMovingAndKeepsLabel() {
+    public void aimWithoutPositionKeepsPointerAtLastPositionAndNeverHidesIt() {
         ManualClock clock = new ManualClock(0);
         AgentCursorMotionModel m = new AgentCursorMotionModel(clock);
-        m.aim(1L, 1L, 111, 222, true, "browsing", null);
-        assertTrue(m.aim(1L, 2L, 999, 999, false, "thinking", null));
-        assertFalse("no fake pointer drawn when hasPosition=false", m.isCursorVisible());
+        // 从未有过位置时，无坐标状态只更新标签、不画假指针
+        assertTrue(m.aim(1L, 1L, 0, 0, false, "typing", "准备"));
+        assertFalse("never-aimed cursor stays hidden on status-only update", m.isCursorVisible());
+
+        m.aim(1L, 2L, 111, 222, true, "browsing", null);
+        assertTrue(m.isCursorVisible());
+        assertTrue("无坐标状态更新（如 typing/thinking）只停住位置更新标签，不把已显示的指针藏起来",
+                m.aim(1L, 3L, 999, 999, false, "thinking", null));
+        assertTrue(m.isCursorVisible());
         assertEquals(111.0, m.getCurrentCssX(clock.now), 0.0);
         assertEquals(222.0, m.getCurrentCssY(clock.now), 0.0);
         assertEquals("思考中", m.getDisplayLabel());
         assertTrue(m.isBreathing());
 
+        // reduced 模式：关掉呼吸脉动但指针保持静态可见（alpha=1）
+        m.setReducedMotion(true);
+        assertFalse(m.isBreathing());
+        assertTrue(m.isCursorVisible());
+        assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
+
         clock.advance(50);
-        m.aim(1L, 3L, 300, 400, true, "typing", null);
+        m.aim(1L, 4L, 300, 400, true, "typing", null);
         assertTrue(m.isCursorVisible());
         assertEquals(111.0, m.getCurrentCssX(clock.now), EPS);
         assertEquals(222.0, m.getCurrentCssY(clock.now), EPS);
@@ -278,14 +290,21 @@ public class AgentCursorMotionModelTest {
     }
 
     @Test
-    public void idleFadeStartsAt1_5sAndCompletesIn300msThenInactive() {
+    public void idleFadeDefaultsTo30sIsConfigurableAndRunningActivityKeepsVisible() {
+        // 口径说明（2026-12-24 内网实测修复）：LLM 两次浏览器调用间隔常 5~20s，旧 1.5s+0.3s 隐退让指针 90% 时间隐形；
+        // 默认改为 30s 后才开始 300ms 淡出，阈值可经构造参数配置；活动期 supplier 为 true 时保持 alpha=1 不隐退。
         ManualClock clock = new ManualClock(1000);
         AgentCursorMotionModel m = new AgentCursorMotionModel(clock);
+        assertEquals(30_000L, AgentCursorMotionModel.IDLE_FADE_DELAY_MS);
+        assertEquals(30_000L, m.getIdleFadeDelayMs());
         m.aim(1L, 1L, 50, 50, true, "browsing", null);
-        clock.advance(1499);
+
+        clock.advance(10_000);   // 模型思考 10s：仍清晰停在原位置
         assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
         assertTrue(m.isActive());
-        clock.advance(1);
+        clock.advance(19_999);
+        assertEquals(1.0, m.getCursorAlpha(clock.now), 0.0);
+        clock.advance(1);        // 到 30_000ms 边界：刚开始淡出，alpha 仍为 1
         assertEquals(1.0, m.getCursorAlpha(clock.now), 1e-9);
         clock.advance(150);
         assertEquals(0.5, m.getCursorAlpha(clock.now), 1e-9);
@@ -293,6 +312,19 @@ public class AgentCursorMotionModelTest {
         assertEquals(0.0, m.getCursorAlpha(clock.now), 0.0);
         assertFalse("idle faded cursor must let timer stop", m.isActive());
         assertTrue(m.isCursorVisible());
+
+        // 可配置阈值：5s 后开始淡出
+        AgentCursorMotionModel custom = new AgentCursorMotionModel(clock, 5_000L);
+        custom.aim(1L, 1L, 60, 60, true, "browsing", null);
+        assertEquals(5_000L, custom.getIdleFadeDelayMs());
+        clock.advance(5_150L);
+        assertEquals(0.5, custom.getCursorAlpha(clock.now), 1e-9);
+
+        // 活动期（如本轮 running）保持 alpha=1 不隐退
+        custom.setSessionActiveSupplier(() -> true);
+        clock.advance(60_000L);
+        assertEquals(1.0, custom.getCursorAlpha(clock.now), 0.0);
+        assertTrue(custom.isActive());
     }
 
     @Test

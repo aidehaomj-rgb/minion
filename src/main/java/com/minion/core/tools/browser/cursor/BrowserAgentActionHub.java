@@ -523,6 +523,29 @@ public final class BrowserAgentActionHub implements AutoCloseable {
         }
     }
 
+    /**
+     * 独立的非终态阶段提示（不建 Action 句柄、不增减 depth、不会触发 {@code Action.end()} 的兜底结果）。
+     * 导航开始/完成等没有长动作句柄的阶段用它：{@code hasPosition=true} 时带 PLAN_POINT 坐标，订阅方把指针移到该位置并更新阶段文字，不画结果环。
+     * 使用 hub 当前 {@code epoch}：页面跳转 {@link #advanceEpoch} 之后调用，发出的正是新页面代次的事件。
+     */
+    public long signalStatus(String label, String phase, String statusText, double cssX, double cssY, boolean hasPosition) {
+        try {
+            synchronized (lock) {
+                if (!liveLocked()) return 0;
+                pruneLocked();
+                if (subscriptions.isEmpty()) return 0;
+                BrowserAgentActionEvent event = new BrowserAgentActionEvent(epoch, ++lastSeq, 0, "",
+                        BrowserAgentActionEvent.STATUS, hasPosition ? cssX : 0, hasPosition ? cssY : 0,
+                        hasPosition ? BrowserAgentActionEvent.PLAN_POINT : BrowserAgentActionEvent.NONE,
+                        phase, clean(label, 16), false, false, clean(statusText, 60), 0, 0, System.nanoTime());
+                for (int i = 0; i < subscriptions.size(); i++) subscriptions.get(i).offer(event);
+                return event.seq;
+            }
+        } catch (Throwable never) {
+            return 0;
+        }
+    }
+
     // ==================== 内部 ====================
 
     private boolean liveLocked() {
