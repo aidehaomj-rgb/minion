@@ -107,6 +107,7 @@ public final class RoleRoutedLlmClient implements LlmClient {
         return primary.reviewStop(input, systemPrompt);
     }
     @Override public void cancelStopReview(Thread owner) { primary.cancelStopReview(owner); }
+    @Override public void cancelStreamOf(Thread owner) { primary.cancelStreamOf(owner); }
     @Override public void cancel() {
         primary.cancel();
         for (LlmClient client : clients.values()) client.cancel();

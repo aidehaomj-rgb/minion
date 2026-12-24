@@ -905,6 +905,68 @@ public class DeepSeekClientTest {
         assertTrue("HTTP-date 折算约 60s: " + ms, ms >= 50000 && ms <= 61000);
     }
 
+    /** 运行中引导只取消发起该主模型流的线程：共享同一 DeepSeekClient 的其他并发流（如子 Agent）不被误停 */
+    @Test public void cancelStreamOfCancelsOnlyThatThreadsStreamOnSharedClient() throws Exception {
+        final CountDownLatch release = new CountDownLatch(1);
+        final com.sun.net.httpserver.HttpServer http = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        final java.util.concurrent.ExecutorService httpPool = java.util.concurrent.Executors.newCachedThreadPool(
+                new java.util.concurrent.ThreadFactory() {
+                    @Override public Thread newThread(Runnable r) { Thread t = new Thread(r); t.setDaemon(true); return t; }
+                });
+        http.setExecutor(httpPool);
+        http.createContext("/", new com.sun.net.httpserver.HttpHandler() {
+            @Override public void handle(com.sun.net.httpserver.HttpExchange exchange) throws java.io.IOException {
+                byte[] head = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                try {
+                    exchange.sendResponseHeaders(200, 0);
+                    exchange.getResponseBody().write(head);
+                    exchange.getResponseBody().flush();
+                    release.await(15, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                } finally {
+                    try { exchange.close(); } catch (Exception ignored) { }
+                }
+            }
+        });
+        http.start();
+        DeepSeekClient client = new DeepSeekClient("http://127.0.0.1:" + http.getAddress().getPort() + "/",
+                "sk-test", "deepseek-v4-flash", false, "max", "deepseek");
+        final CountDownLatch bothStreaming = new CountDownLatch(2);
+        final CountDownLatch threadADone = new CountDownLatch(1), threadBDone = new CountDownLatch(1);
+        final LlmException[] errorB = new LlmException[1];
+        StreamHandler handler = new StreamHandler() {
+            @Override public void onContent(String delta) { if (delta != null && !delta.isEmpty()) bothStreaming.countDown(); }
+            @Override public void onFinish(String reason, Usage usage, List<ToolCall> calls) { }
+        };
+        Thread threadA = new Thread(() -> {
+            try { client.streamChat(Collections.singletonList(Message.user("A")), null, handler); }
+            catch (LlmException ignored) { } finally { threadADone.countDown(); }
+        });
+        Thread threadB = new Thread(() -> {
+            try { client.streamChat(Collections.singletonList(Message.user("B")), null, handler); }
+            catch (LlmException e) { errorB[0] = e; } finally { threadBDone.countDown(); }
+        });
+        try {
+            threadA.start(); threadB.start();
+            assertTrue("两条流都收到首增量后才测取消", bothStreaming.await(5, TimeUnit.SECONDS));
+            client.cancelStreamOf(threadB);
+            assertTrue("指定线程的流被取消退出", threadBDone.await(5, TimeUnit.SECONDS));
+            assertNotNull(errorB[0]);
+            assertEquals(LlmRecovery.Category.CANCELLED, LlmRecovery.classify(errorB[0]));
+            assertFalse("另一线程的流不受影响、继续挂着", threadADone.await(300, TimeUnit.MILLISECONDS));
+            client.cancelStreamOf(threadA);
+            assertTrue("随后取消另一线程自己的流", threadADone.await(5, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            threadA.interrupt(); threadB.interrupt();
+            http.stop(0);
+            httpPool.shutdownNow();
+            client.close();
+        }
+    }
+
     private static okhttp3.Response responseWithRetryAfter(String v) {
         okhttp3.Response.Builder b = new okhttp3.Response.Builder()
                 .request(new okhttp3.Request.Builder().url("http://localhost/").build())

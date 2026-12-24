@@ -412,6 +412,25 @@ public class AgentLoop {
         if (confirmGate != null && confirmGate.config() != null) return confirmGate.config().agentChildNoticeMode();
         return childNoticeMode == null ? "batch_boundary" : childNoticeMode;
     }
+    /** steer.immediateDelivery（默认 true）：运行中发来的引导不等当前的模型输出 / 工具调用做完——在最近的安全检查点打断它，
+     *  立即让模型读到。false = 沿用旧时机（当前这一步执行完，下一个排空点才读）。有配置时每次现读（/config、--config 改了立刻生效） */
+    volatile boolean steerImmediateDelivery = true;
+    boolean steerDeliveredImmediately() {
+        if (confirmGate != null && confirmGate.config() != null) return confirmGate.config().steerImmediateDelivery();
+        return steerImmediateDelivery;
+    }
+    /** 引导打断信号：每收到一条要立即送达的运行中引导就 +1。会话线程在每一轮排空补充之后记下当时的值（{@link #steerRoundBaseline}），
+     *  这一轮里值变了，就说明模型还没读到新来的引导。它与 interrupted（用户停止，结束本轮）是两回事：引导打断只让当前这一步让路，
+     *  不置 interrupted、不停子任务、不进桌面急停，任务照常继续 */
+    final java.util.concurrent.atomic.AtomicLong steerSignal = new java.util.concurrent.atomic.AtomicLong();
+    /** 这一轮开头排空补充之后的信号值；只由会话线程读写 */
+    long steerRoundBaseline;
+    /** 排空之后这一轮里有没有新的引导要立即送达 */
+    boolean steerArrivedSinceRoundStart() { return steerSignal.get() != steerRoundBaseline; }
+    /** 主模型的那一次流式请求正在飞：只有它引导可以直接取消（压缩摘要、结束核验这些旁路请求不在此列） */
+    volatile boolean streamInFlight;
+    /** 当前在飞主模型流的执行线程（cutForSteer 只取消这一条流，不用 llm.cancel() 误伤共享同一客户端的子任务流） */
+    volatile Thread rootStreamThread;
     /** §8.2 协调器模式（agent.coordinatorMode 默认 false）：system prompt 增补分工段 */
     public boolean coordinatorMode;
     /** J 批：协调队列并行度（agent.childConcurrency 默认 4，夹 1..16）；运行期 child_capacity 可覆盖 */
@@ -1375,6 +1394,60 @@ public class AgentLoop {
 
     void drainSupplements() { sessionLifecycle.drainSupplements(); }
 
+    /** 运行中引导立即送达：发布打断信号，并让正在飞的那一步让路。调用前引导已经在挂起队列里（先入队、后发信号：会话线程
+     *  看到信号时一定读得到它）。这里不做用户停止那一套——不置 interrupted、不取消子任务、不动桌面急停；正在等用户点头
+     *  （高危确认卡）或等用户回答（AskUserQuestion）的工具批次也不打断：那是用户马上要做的决定，引导排在它的结果之后读 */
+    void cutForSteer() {
+        steerSignal.incrementAndGet();
+        if (!rootTurnActive) return;   // 没有回合在跑：引导留着，下一次开轮时读
+        DiagnosticLog.info("agent-steer", "task=" + session.taskState.id + " action=immediate_delivery stream=" + streamInFlight);
+        if (askUserTool.pendingQuestionId() == null && com.minion.core.tools.confirm.ConfirmWaitRegistry.pendingFor(session.id) == 0)
+            cancelInFlightTools();
+        if (streamInFlight) llm.cancelStreamOf(rootStreamThread);
+    }
+
+    /** 请求中断正在执行的工具批次。与用户停止是同一个原语（协作中断）：工具在自己的安全边界响应，不响应的跑完为止 */
+    private void cancelInFlightTools() {
+        List<Future<ToolResult>> cancelThese;
+        synchronized (inFlight) { cancelThese = new ArrayList<Future<ToolResult>>(inFlight); }
+        for (Future<ToolResult> f : cancelThese) f.cancel(true);
+    }
+
+    /** 运行中引导让路时回给模型的工具回执。tool_call 与 tool 结果必须一一配对，否则下一次请求会被接口 400 */
+    static final String STEER_NOT_RUN_RESULT = "[未执行] 模型请求这次调用的时候，用户发来了新的运行中引导，这次调用没有执行、没有任何副作用。"
+            + "先读最新的用户引导，再决定这个操作还要不要做；它不是执行失败，不要当成失败去重试。";
+    static final String STEER_INTERRUPTED_RESULT = "[结果未确认] 用户在工具执行期间发来了新的运行中引导，这一批调用被打断："
+            + "还没开始的调用没有执行；已经开始的调用被请求中断，结果未知，可能已经部分执行。"
+            + "先核对实际状态，再按最新的用户引导决定是否重做；不要直接重跑结果未知的写操作。";
+
+    /** 这一批模型调用让路给运行中的引导：一个都不执行，逐个补「未执行」回执；然后就在这个安全检查点把引导读进历史 */
+    private void skipToolBatchForSteer(List<ToolCall> calls) {
+        for (ToolCall call : calls) { schemaRouter.remember(call.name); appendSteerResult(call, STEER_NOT_RUN_RESULT); }
+        drainSupplements();
+        drainPendingSkillLoads();
+        drainControlNotices();
+        pushContextStats();
+        persistSession();
+    }
+
+    private void appendSteerResult(ToolCall call, String note) {
+        appendLive(Message.toolResult(call.id, call.name, note, false));
+        ui.onToolResult(call.id, call.name, ToolResult.errorWithoutSideEffects(note));
+    }
+
+    /** 被引导打断的那条流已经收到过增量：按一次响应结束收尾，界面把这一段定稿，下一段回复另起 */
+    private void endCutStream(StringBuilder content, StringBuilder thinking, boolean responseEndAlreadySent) {
+        appendPartialAssistant(content, thinking);
+        if (!responseEndAlreadySent && (content.length() > 0 || thinking.length() > 0)) ui.onResponseEnd();
+    }
+
+    /** 这次模型请求是不是被运行中引导截断的：这一轮里来了引导，而且这条流没有正常收尾（repetition_guard 是重复循环保护的正常收尾，不算截断） */
+    private boolean steerCutResponse(ModelResponse response) {
+        if (!steerArrivedSinceRoundStart()) return false;
+        String finish = response.finish;
+        return finish == null || "error".equals(finish) || "incomplete".equals(finish);
+    }
+
     public void shutdown() { sessionLifecycle.shutdown(); }
 
     /** 会话删除时停用时间轴记录器（2026-12-10 审计 P1 #37）：循环停下以后还会有晚到的回调，不停用的话刚删掉的文件会被写回来。
@@ -1485,6 +1558,8 @@ public class AgentLoop {
             com.minion.core.llm.ModelCapabilityProfile requestToolProfile, List<StopGate.Receipt> stopReceipts,
             StopGate.Progress stopProgress, List<String> reportTools,ToolLoopDetector loopDetector) throws InterruptedException {
         ToolLoopDetector.Decision loopDecision=ToolLoopDetector.Decision.NONE;
+        // 这批调用是模型在没看到引导的情况下要的：这一轮里来了运行中引导就不执行，补「未执行」回执保持配对完整，回到轮循环先读引导
+        if (steerDeliveredImmediately() && steerArrivedSinceRoundStart() && hasPendingSupplements()) { skipToolBatchForSteer(calls); return loopDecision; }
         long toolBatchStarted=System.nanoTime();
         ToolOutputStore outputStore=new ToolOutputStore(workspace.workDir(), session.id);
         for (ToolCall call : calls) schemaRouter.remember(call.name);
@@ -1512,8 +1587,15 @@ public class AgentLoop {
             inFlight.addAll(futures);
             if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);
         }
+        // 提交与登记之间来了引导（那一刻还登记不上，引导那边取消不到）：登记完由会话线程自己补一次取消
+        if (steerDeliveredImmediately() && steerArrivedSinceRoundStart() && hasPendingSupplements()) cancelInFlightTools();
         List<ToolResult> batchResults=new ArrayList<ToolResult>();
         List<String> editDiagnostics=new ArrayList<String>();
+        // cutBySteer = 收到回执时这一轮里已经来了运行中引导：之后收到的回执不是模型自己的失败（调度器替被打断的调用补了
+        // 「未执行 / 结果未确认」），不进循环检测，也不计连续失败。collected = 已经写进历史的调用数；旧调度器被取消后会丢掉余下
+        // 调用的结果，循环后要补
+        boolean cutBySteer = false;
+        int collected = 0;
         try {
             // 循环上界用 futures.size()：提交阶段被打断时未提交的调用没有对应 future
             List<Message> imageContexts = new ArrayList<Message>();
@@ -1524,16 +1606,21 @@ public class AgentLoop {
                 } catch (ExecutionException e) {
                     result = ToolResult.error("工具执行异常: " + e.getMessage());
                 } catch (CancellationException e) {
-                    break; // 已被 interrupt() 取消，本轮剩余工具结果丢弃
+                    cutBySteer = steerArrivedSinceRoundStart();
+                    break; // 用户停止（interrupted）：余下结果照旧丢弃；运行中引导打断的，循环后给余下的调用补回执
                 }
+                if (steerArrivedSinceRoundStart()) cutBySteer = true;
+                collected = i + 1;
                 if (result == null) result = ToolResult.error("工具执行失败");
                 batchResults.add(result);
-                ToolLoopDetector.Decision detected=loopDetector.observe(calls.get(i),result);
-                if(detected.level.ordinal()>loopDecision.level.ordinal())loopDecision=detected;
-                if (result.ok) {
-                    consecutiveToolErrors = 0;
-                } else {
-                    consecutiveToolErrors++;
+                if (!cutBySteer) {
+                    ToolLoopDetector.Decision detected = loopDetector.observe(calls.get(i), result);
+                    if (detected.level.ordinal() > loopDecision.level.ordinal()) loopDecision = detected;
+                    if (result.ok) {
+                        consecutiveToolErrors = 0;
+                    } else {
+                        consecutiveToolErrors++;
+                    }
                 }
                 appendLive(Message.toolResult(
                         calls.get(i).id, calls.get(i).name,
@@ -1618,6 +1705,9 @@ public class AgentLoop {
                 inFlight.clear();
             }
         }
+        // 运行中引导打断了这一批、旧调度器又丢掉了余下调用的结果：逐个补上，tool_call 与结果保持一一配对（用户停止是 interrupted，不走这里）
+        if (cutBySteer && !interrupted)
+            for (int i = collected; i < futures.size(); i++) appendSteerResult(calls.get(i), STEER_INTERRUPTED_RESULT);
         pushContextStats(); // 工具结果入历史：进度增长
         // §5.8 工具批摘要（toolSummary.enabled 默认 false）：SideQuery 异步生成面向
         // 用户的短摘要；失败只省略；子代理批（owner 非根）不生成
@@ -1709,6 +1799,8 @@ public class AgentLoop {
             int retries, int contextRecoveryAttempts, boolean slowContextRecoveryAttempted) throws InterruptedException {
         response.retries = retries; response.contextRecoveryAttempts = contextRecoveryAttempts;
         response.slowContextRecoveryAttempted = slowContextRecoveryAttempted;
+        // 建请求、压缩、排队这些步骤里来了运行中引导：手上这个请求已经旧了，不发，回到轮循环先读引导
+        if (steerDeliveredImmediately() && steerArrivedSinceRoundStart() && hasPendingSupplements()) return response.restartRound();
         final List<ToolCall>[] toolCalls = new List[1];
         final Usage[] usage = new Usage[1];
         final String[] finish = new String[1];
@@ -1774,6 +1866,12 @@ public class AgentLoop {
             // 首个模型输出超时不再在这里处理：按主流做法先当瞬时故障走下面的退避重试（Claude Code 对超时只重试，
             // 压缩只针对明确的超限）。同一请求重试后再次超时才说明“这个大小当前服务端跑不动”，在重试循环里压缩一次
             // （2026-12-02 内网实测：以前一超时就强制压缩，9.8 万 token 上切段摘要要十几分钟，期间按停止也停不下来）
+            if (steerArrivedSinceRoundStart()) {
+                // 运行中引导打断了这次请求（SessionLifecycle.offerSteering → cutForSteer → cancelStreamOf → 已取消）：不是模型故障，
+                // 不重试、不报警；已收到的流式内容补进历史（同样不含 toolCalls），回到轮循环先把引导读进去
+                endCutStream(content, thinking, finish[0] != null && !"error".equals(finish[0]));
+                return response.restartRound();
+            }
             if (isImageRejection(e) && historyHasImages() && recoverFromImageRejection()) {
                 return response.restartRound();
             }
@@ -1819,7 +1917,7 @@ public class AgentLoop {
                     attempts++;
                     reportRetryProgress(RetryProgress.from(attempts, last)); // 尝试前立即更新指示器
                     long delay = Math.max(retryPolicy.nextDelayMs(attempts), last.retryAfterMs);
-                    if (!sleepWithInterruptCheck(delay)) break; // 用户中断
+                    if (!sleepWithInterruptCheck(delay) || steerArrivedSinceRoundStart()) break; // 用户中断，或退避期间来了运行中引导：这次重试不发了，先读引导
                     long elapsed = System.currentTimeMillis() - retryStart;
                     if (retryPolicy.isExhausted(elapsed) || retryPolicy.attemptsExhausted(attempts)) {
                         ui.onError(RetryProgress.tag(last) + " 重试了 " + attempts + " 次，持续 "
@@ -1832,7 +1930,7 @@ public class AgentLoop {
                         // 若流中断（onError 回调）则落下方 finish=="error" 检查点统一处理
                         break;
                     } catch (LlmException re) {
-                        if (interrupted) break;
+                        if (interrupted || steerArrivedSinceRoundStart()) break;
                         // §1.2 连续过载在内层同样计数（每次失败都可能是 529）；
                         // 达 3 走 §1.3 降级链，链空/切换失败则明确报错停止
                         if (isOverload(re)) consecutiveOverloads++; else consecutiveOverloads = 0;
@@ -1873,6 +1971,10 @@ public class AgentLoop {
                 if (interrupted) {
                     appendPartialAssistant(content, thinking);
                     return response.exitTurn();
+                }
+                if (finish[0] == null && steerArrivedSinceRoundStart()) {   // 退避等待 / 重试期间来了运行中引导、这次重试也没发成：不重试了，先读引导
+                    endCutStream(content, thinking, false);
+                    return response.restartRound();
                 }
                 if (fallbackSwitched || slowRecovered) return response.restartRound();   // §1.3：轮循环重建请求整发（新客户端）
                 if (finish[0] == null && usage[0] == null) {
@@ -1928,6 +2030,12 @@ public class AgentLoop {
         out.noActionCompressionAttempted = noActionCompressionAttempted; out.suppressedControlLoops = suppressedControlLoops;
         out.exitCode = exitCode; out.exitReason = exitReason; out.lengthContinuationHint = lengthContinuationHint;
         out.nextRequestWithoutThinking = nextRequestWithoutThinking; out.nextRequestForAction = nextRequestForAction;
+        if (!interrupted && steerCutResponse(response)) {
+            // 这条流被运行中引导截断了（客户端把它提前结束 / 报了取消），不是模型的真实结论，也不是故障：
+            // 已收到的正文补进历史，回到轮循环先把引导读进去。模型完整给完的输出不走这里，由工具批次入口处理
+            endCutStream(response.content, response.thinking, "incomplete".equals(response.finish));
+            return out.restartRound();
+        }
         if (response.usage != null) {
             session.usage.record(response.usage);
             runBudget.record(response.usage);
@@ -2993,7 +3101,7 @@ public class AgentLoop {
             while (!interrupted) {
                 sleepLease=sleepLease(sleepLease,scheduledTurn,rounds,start);
                 if(runtimeJobWait.isCancelled())runtimeJobWait=new RuntimeJobCancellation();
-                drainSupplements();
+                drainSupplements();steerRoundBaseline=steerSignal.get();   // 排空之后才来的引导算「这一轮期间来的」，是引导打断的比对基准
                 String jobProblem=awaitForegroundJobs();
                 if(interrupted)break;
                 if(runtimeJobWait.isCancelled())continue;
@@ -3022,7 +3130,7 @@ public class AgentLoop {
                     }}
                     finally{pendingHost.sync();}
                     if(interrupted)break;
-                    if(hasPendingSupplements())drainSupplements();
+                    if(hasPendingSupplements()){drainSupplements();steerRoundBaseline=steerSignal.get();}   // 这里读过的引导不再算「这一轮期间来的」
                 }
                 // 恢复轮的一次性收紧单独传：前缀稳定模式下 ContextManager 不让它改写已发历史（审计 P1 #9）
                 if(contextManager!=null) contextManager.setRequestProfile(nextRequestCompact, session.contextProfile);

@@ -104,10 +104,13 @@ public class AgentLoopPhaseContractTest {
 
     // 2026-12-02：callModelWithRetry 首次首 token 超时不再立刻压缩，改走退避重试；重试中再次超时才压缩一次，
     // 并借用循环后的那一个“重进下一轮”出口（restartRound 6 → 5，内层 break 6 → 7）
+    // 2026-12-24（运行中引导直接送达，steer.immediateDelivery）：模型请求被运行中引导截断不是故障，改走「重进下一轮」先读引导——
+    // callModelWithRetry 多三处（方法开头一处：请求发出之前；第一个 catch 里一处；退避循环之后一处；break 数不变：退避循环里是改写原有两处 break 的条件）、
+    // classifyStreamOutcome 多一处（这一轮里来了引导、且这条流没有正常收尾）
     private static final String[][] EXITS = {
         // method signature fragment, holder inside the method, exitTurn, restartRound, inner break, inner continue
-        {"callModelWithRetry\\(",      "response", "5",  "5",  "7",  "0"},
-        {"classifyStreamOutcome\\(",  "out",      "11", "10", "1", "0"},
+        {"callModelWithRetry\\(",      "response", "5",  "8",  "7",  "0"},
+        {"classifyStreamOutcome\\(",  "out",      "11", "11", "1", "0"},
         {"evaluateCompletionGate\\(", "out",      "10", "9",  "1", "0"},
         {"dispatchToolBatch\\(",       "out",      "0",  "0",  "1", "1"},
         {"prepareTurn\\(",             "out",      "0",  "0",  "0", "0"},

@@ -233,6 +233,7 @@ final class SessionLifecycle {
         agentLoop.session.todos.guidancePending();   // WP20 §9.3：引导一被接受就标「待确认」并发事件；业务状态一项不改
         agentLoop.runtimeJobWait.cancel(); // Publish input before wakeup; the waiter cannot miss the queued correction.
         agentLoop.wakeChildWaiters();
+        if (agentLoop.steerDeliveredImmediately()) agentLoop.cutForSteer(); // 2.4.38 起默认开：不等当前这一步做完，立刻让模型读到
         publishSteering(java.util.Collections.singletonList(receipt),sessionId,epoch);
         return id;
     }

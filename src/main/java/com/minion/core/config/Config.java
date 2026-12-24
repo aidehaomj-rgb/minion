@@ -366,6 +366,10 @@ public class Config {
         return value != null && "immediate".equalsIgnoreCase(value.trim()) ? "immediate" : "batch_boundary";
     }
 
+    /** 运行中引导直接送达（steer.immediateDelivery，默认 true）：模型正在输出或工具正在执行时，用户发来的引导在最近的安全检查点
+     *  打断当前这一步、立即让模型读到；设 false 回退旧时机（等当前这一步执行完，下一个排空点才读）。每次用到时现读 */
+    public boolean steerImmediateDelivery() { return Boolean.parseBoolean(get("steer.immediateDelivery", "true")); }
+
     /** v2.4 §5.1 microcompact（默认 false=legacy；replica-offline 开启）；闲置阈值分钟数可配 */
     public boolean microcompactEnabled() { return Boolean.parseBoolean(get("microcompact.enabled", "false")); }
 

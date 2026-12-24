@@ -1108,6 +1108,9 @@ public class AgentLoopTest {
         tc.arguments = "{}";
         llm.addTurnWithTools(Collections.singletonList(tc), null);
         llm.addTurn("接着来");
+        // 本用例断言「用户停止时挂起的补充不注入、留到下次发送」：补充之后紧跟停止，中间不能先被送达。
+        // 2.4.38 起 steer.immediateDelivery 默认开，补充会先打断工具被送达；这里显式关掉（开着时的行为见 SteerImmediateDeliveryTest）
+        config.setTransient("steer.immediateDelivery","false");
         final AgentLoop loop = newLoop();
         Thread t = new Thread(new Runnable() {
             @Override public void run() { loop.runUserTurn("开始干活"); }

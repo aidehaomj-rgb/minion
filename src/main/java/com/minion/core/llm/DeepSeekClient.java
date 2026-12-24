@@ -65,6 +65,7 @@ public class DeepSeekClient implements LlmClient {
     /** 本实例的 llm.qwen.parallelToolCalls：auto | true | false */
     private volatile String qwenParallelToolCalls = qwenParallelToolCallsDefault;
     private final Map<Thread,okhttp3.Call> stopReviews=new ConcurrentHashMap<Thread,okhttp3.Call>();
+    private final Map<Thread,okhttp3.Call> mainStreams=new ConcurrentHashMap<Thread,okhttp3.Call>();
     private static final int STOP_REVIEW_MAX_OUTPUT_TOKENS=1024;
     private static final int STOP_REVIEW_MAX_BODY_BYTES=65536;
     long stopReviewTimeoutMs=30000;
@@ -347,6 +348,10 @@ public class DeepSeekClient implements LlmClient {
         if(owner!=null) {okhttp3.Call c=stopReviews.get(owner);if(c!=null)c.cancel();}
     }
 
+    @Override public void cancelStreamOf(Thread owner) {
+        if(owner!=null) {okhttp3.Call c=mainStreams.get(owner);if(c!=null)c.cancel();}
+    }
+
     /**
      * 释放底层资源：取消 in-flight 请求、关 dispatcher 线程、清空连接池、关看门狗调度线程。
      * 幂等；okhttp 4.x 已有 OkHttpClient.close()，但当前手动序列（dispatcher shutdown +
@@ -474,6 +479,8 @@ public class DeepSeekClient implements LlmClient {
                 .post(RequestBody.create(JSON, body.toString()));
         okhttp3.Call call = http().newCall(rb.build());
         inFlightCalls.add(call);
+        Thread streamOwner = Thread.currentThread();
+        mainStreams.put(streamOwner, call);
         final boolean[] watchdogFired = new boolean[1];
         final ScheduledFuture<?> watchdog = watchdogScheduler.schedule(() -> {
             watchdogFired[0] = true; call.cancel();
@@ -527,6 +534,7 @@ public class DeepSeekClient implements LlmClient {
         } finally {
             metric.networkEnd();
             watchdog.cancel(false); inFlightCalls.remove(call);
+            mainStreams.remove(streamOwner, call);
         }
         usage = metric.resolve(messages, out.toString());
         metric.finish = "stop";
@@ -653,6 +661,8 @@ public class DeepSeekClient implements LlmClient {
         boolean sawDone = false;
         final okhttp3.Call call = http().newCall(request);
         inFlightCalls.add(call);
+        final Thread streamOwner = Thread.currentThread();
+        mainStreams.put(streamOwner, call);
         // 首增量看门狗：READ_TIMEOUT 管的是"两个 SSE chunk 之间的间隔"（300s），
         // 治不了"连上了但模型迟迟不产出"。此处独立计时，到点 cancel 解除阻塞并归为 TIMEOUT。
         // READ_TIMEOUT 保持 300s 不变，避免误杀正在持续吐字的慢流
@@ -759,6 +769,7 @@ public class DeepSeekClient implements LlmClient {
             metric.networkEnd();
             watchdog.cancel(false); // 幂等兜底（正常完成/异常路径都要摘掉定时任务）
             inFlightCalls.remove(call);
+            mainStreams.remove(streamOwner, call);
         }
         StringBuilder estimatedOutput = new StringBuilder(content).append(thinkingSb);
         for (ToolCall tc : acc) estimatedOutput.append(tc.name == null ? "" : tc.name).append(tc.arguments == null ? "" : tc.arguments);
