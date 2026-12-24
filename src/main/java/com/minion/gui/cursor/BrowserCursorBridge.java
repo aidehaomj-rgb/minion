@@ -156,7 +156,7 @@ public final class BrowserCursorBridge {
     private boolean drainScheduled;          // queueLock
     private long applyFailureCount;          // queueLock，被隔离跳过的坏事件计数
     private BrowserAgentActionHub.Subscription subscription; // poster（FX）线程
-    private BrowserSession attachedSession;                  // poster（FX）线程
+    private volatile BrowserSession attachedSession;         // poster（FX）线程写；latchTakeover 跨线程读
     private boolean switchStateKnown, lastSwitchOn;          // poster（FX）线程
     private ViewportMapping lastMapping;                     // poster（FX）线程
     private boolean autoShown;                               // poster（FX）线程
@@ -166,7 +166,7 @@ public final class BrowserCursorBridge {
     private BrowserSession lastLoggedSession;                 // poster（FX）线程：开关 / 订阅诊断日志去重
     private boolean lastLoggedSwitchOn, lastLoggedSubscribed, cursorLogWritten;
     private volatile boolean takeoverLatched;
-    private volatile String boundTargetId = "";
+    private volatile BrowserSession takeoverLatchSession;
     private long lastClickSeq;
     private final Set<Long> completedClickSeqs = new HashSet<Long>();
     private static final int MAX_COMPLETED_CLICK_SEQS = 256;
@@ -174,11 +174,14 @@ public final class BrowserCursorBridge {
     public boolean isTakeoverLatched() { return takeoverLatched; }
     public long lastClickSeq() { return lastClickSeq; }
     public void latchTakeover() {
+        takeoverLatchSession = attachedSession;
         takeoverLatched = true;
         try { poster.accept(() -> { if (!closed) sink.clearAndStop(); }); } catch (RuntimeException ignored) { }
     }
-    public void releaseTakeoverLatch() { takeoverLatched = false; }
-    public void releaseTakeoverLatchIfResumed(boolean resumeSucceeded) { if (resumeSucceeded) takeoverLatched = false; }
+    public void releaseTakeoverLatch() { takeoverLatched = false; takeoverLatchSession = null; }
+    public void releaseTakeoverLatchIfResumed(boolean resumeSucceeded) {
+        if (resumeSucceeded) { takeoverLatched = false; takeoverLatchSession = null; }
+    }
 
     public static String normalizePhase(String phase, String kind) {
         String p = phase == null ? "" : phase.trim().toLowerCase(java.util.Locale.ROOT);
@@ -268,8 +271,6 @@ public final class BrowserCursorBridge {
             closeSubscription();
             invalidateQueue();
             attachedSession = null;
-            boundTargetId = "";
-            takeoverLatched = false;
             epochFilter.reset();
             hasLastCss = false;
             if (!switchStateKnown || lastSwitchOn) {
@@ -291,9 +292,7 @@ public final class BrowserCursorBridge {
             lastSwitchOn = true;
             switchStateKnown = true;
         }
-        String currentTarget = session == null ? "" : safeCurrentTargetId(session);
-        boolean targetChanged = session == attachedSession && !Objects.equals(boundTargetId, currentTarget);
-        if (session != attachedSession || targetChanged) {
+        if (session != attachedSession) {
             closeSubscription();
             invalidateQueue();
             attachedSession = session;
@@ -302,8 +301,8 @@ public final class BrowserCursorBridge {
             autoShown = false;
             lastMapping = null;
             sink.clearAndStop();
-            takeoverLatched = false;
-            boundTargetId = currentTarget;
+            completedClickSeqs.clear();
+            lastClickSeq = 0;
             if (session != null) {
                 BrowserAgentActionHub hub = session.agentActions();
                 if (hub != null && hub.isEnabled()) subscription = hub.subscribe(new BrowserAgentActionListenerImpl(queueGeneration));
@@ -460,10 +459,7 @@ public final class BrowserCursorBridge {
             sink.clearAndStop();
             return;
         }
-        if (takeoverLatched) return;
-        String target = boundTargetId;
-        if ((target == null || target.isEmpty()) && attachedSession != null) target = safeCurrentTargetId(attachedSession);
-        if (e.targetId != null && !e.targetId.isEmpty() && target != null && !target.isEmpty() && !e.targetId.equals(target)) return;
+        if (takeoverLatched && (takeoverLatchSession == null || takeoverLatchSession == attachedSession)) return;
         boolean newer = epochFilter.isNewerEpoch(e);
         if (!epochFilter.accept(e)) return;   // 清屏 / 换代次之后迟到的旧代次事件，在应用这一刻丢弃
         if (newer) {
@@ -499,10 +495,7 @@ public final class BrowserCursorBridge {
                 if (BrowserAgentActionEvent.PHASE_DONE.equals(e.phase)) {
                     long click = e.actionId == 0 ? e.seq : e.actionId;
                     if (completedClickSeqs.contains(click)) break;
-                    if (completedClickSeqs.size() >= MAX_COMPLETED_CLICK_SEQS) {
-                        java.util.Iterator<Long> iterator = completedClickSeqs.iterator();
-                        if (iterator.hasNext()) { iterator.next(); iterator.remove(); }
-                    }
+                    if (completedClickSeqs.size() >= MAX_COMPLETED_CLICK_SEQS) completedClickSeqs.clear();
                     completedClickSeqs.add(click);
                     if (click > lastClickSeq) lastClickSeq = click;
                     sink.release(e.sessionEpoch, e.seq, e.verified, e.failed, e.statusText);
@@ -531,10 +524,6 @@ public final class BrowserCursorBridge {
         if (observed != null) {
             try { observed.run(); } catch (RuntimeException hookFailed) { /* 状态提示失败不影响光标绘制 */ }
         }
-    }
-
-    private static String safeCurrentTargetId(BrowserSession session) {
-        try { return session.currentTabId(); } catch (RuntimeException ignored) { return ""; }
     }
 
     private void observeClickSeq(BrowserAgentActionEvent e) {
@@ -605,6 +594,7 @@ public final class BrowserCursorBridge {
         synchronized (queueLock) {
             closed = true;
             takeoverLatched = false;
+            takeoverLatchSession = null;
             queueGeneration++;
             pending.clear();
             drainScheduled = false;

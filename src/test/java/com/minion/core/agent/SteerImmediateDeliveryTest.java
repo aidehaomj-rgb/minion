@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -74,6 +75,8 @@ public class SteerImmediateDeliveryTest {
             cancelRequested=true;
             hangRelease.countDown();
         }
+        /** 本桩模拟 DeepSeekClient：定向取消当前线程在飞流等价于唤醒挂起的 streamChat 并按取消收尾 */
+        @Override public void cancelStreamOf(Thread owner) { cancel(); }
     }
 
     /** 可取消的长工具：一直等到测试放行；线程被中断（引导打断 / 用户停止）就抛出去，finished 保持 false */
@@ -400,6 +403,86 @@ public class SteerImmediateDeliveryTest {
             assertSteerInRequest(steerIn(f.model.wire.get(1),id));
             assertTrue(f.receipt(id).isRead());
             assertTrue(f.loop.lastTurnSucceeded());
+        }
+    }
+
+    /** 提交与 inFlight 登记之间来了引导、由登记后补取消那一行处理时：等确认卡或 AskUserQuestion 回答不取消在途 Future，否则照常取消 */
+    @Test public void catchUpCancelAfterRegistrationHonorsUserDecisionGuard() throws Exception {
+        assertFalse("正在等确认卡审批：补取消不取消在途工具批次", catchUpCancelledInWindow(true, false));
+        assertFalse("正在等 AskUserQuestion 回答：补取消不取消在途工具批次", catchUpCancelledInWindow(false, true));
+        assertTrue("非等待用户决策：登记后补取消照常取消在途工具批次", catchUpCancelledInWindow(false, false));
+    }
+
+    private boolean catchUpCancelledInWindow(boolean confirmWait, boolean askWait) throws Exception {
+        try(Fixture f=new Fixture()) {
+            f.s.taskState.begin("原任务",true);
+            LongTool tool=new LongTool();f.tools.register(tool);
+            if(confirmWait)ConfirmWaitRegistry.begin(f.s.id);
+            java.lang.reflect.Field qField=AskUserQuestionTool.class.getDeclaredField("pendingQuestionId");
+            qField.setAccessible(true);
+            if(askWait)qField.set(f.loop.askUserTool,"q-pending-test");
+            java.lang.reflect.Field poolField=AgentLoop.class.getDeclaredField("pool");
+            poolField.setAccessible(true);
+            final ExecutorService realPool=f.loop.pool;
+            ExecutorService hookPool=new AbstractExecutorService() {
+                private final AtomicBoolean fired=new AtomicBoolean();
+                @Override public void execute(Runnable command) {
+                    // 在 pool.execute 投递工作这一刻放入引导信号与挂起补充：此时 1562 行预检已过、inFlight 尚未登记，必然走 1591 补取消
+                    if(fired.compareAndSet(false,true)) {
+                        f.loop.steerSignal.incrementAndGet();
+                        synchronized(f.s.pendingSupplements) { f.s.pendingSupplements.add(STEER); }
+                    }
+                    realPool.execute(command);
+                }
+                @Override public void shutdown(){realPool.shutdown();}
+                @Override public List<Runnable> shutdownNow(){return realPool.shutdownNow();}
+                @Override public boolean isShutdown(){return realPool.isShutdown();}
+                @Override public boolean isTerminated(){return realPool.isTerminated();}
+                @Override public boolean awaitTermination(long timeout,TimeUnit unit)throws InterruptedException{return realPool.awaitTermination(timeout,unit);}
+            };
+            poolField.set(f.loop,hookPool);
+            final Throwable[] failure=new Throwable[1];
+            Thread batch=new Thread(()->{
+                try {
+                    ToolCall call=new ToolCall();call.id="build-1";call.name=tool.name();call.arguments="{}";
+                    java.lang.reflect.Method m=AgentLoop.class.getDeclaredMethod("dispatchToolBatch",
+                            List.class,String.class,com.minion.core.llm.ModelCapabilityProfile.class,
+                            List.class,StopGate.Progress.class,List.class,ToolLoopDetector.class);
+                    m.setAccessible(true);
+                    m.invoke(f.loop,Collections.singletonList(call),"tool_calls",null,
+                            new ArrayList<StopGate.Receipt>(),new StopGate.Progress(),new ArrayList<String>(),new ToolLoopDetector());
+                } catch(Throwable t) { failure[0]=t; }
+            },"steer-catchup-cancel-test");
+            batch.setDaemon(true);
+            try {
+                batch.start();
+                if(!confirmWait&&!askWait) {
+                    batch.join(5000);
+                    assertFalse("非等待用户状态时补取消应结束在途工具批次",batch.isAlive());
+                    if(failure[0]!=null)throw new AssertionError(failure[0]);
+                    Message r=toolResult(f.s.messages,"build-1");
+                    assertTrue(r.content,r.content.contains("结果未确认"));
+                    assertFalse(tool.finished);
+                    return true;
+                }
+                assertTrue("工具应当进入执行",tool.entered.await(5,TimeUnit.SECONDS));
+                Thread.sleep(150);
+                assertTrue("等待用户决策时在途工具批次不得被取消",batch.isAlive());
+                assertFalse(tool.wasInterrupted);
+                tool.release.countDown();
+                batch.join(5000);
+                assertFalse(batch.isAlive());
+                if(failure[0]!=null)throw new AssertionError(failure[0]);
+                Message r=toolResult(f.s.messages,"build-1");
+                assertTrue(r.content,r.content.contains("长任务原始后续步骤全部完成"));
+                assertTrue(tool.finished);
+                return false;
+            } finally {
+                tool.release.countDown();
+                poolField.set(f.loop,realPool);
+                if(confirmWait)ConfirmWaitRegistry.end(f.s.id);
+                qField.set(f.loop.askUserTool,null);
+            }
         }
     }
 

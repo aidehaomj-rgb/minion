@@ -84,6 +84,12 @@ public final class RoleRoutedLlmClient implements LlmClient {
         else primary.cancelStopReview(owner);
     }
 
+    private void cancelStreamOf(String role, Thread owner) {
+        LlmClient existing = clients.get(role);
+        if (existing != null) existing.cancelStreamOf(owner);
+        else primary.cancelStreamOf(owner);
+    }
+
     @Override public void streamChat(List<Message> messages, List<JsonObject> tools,
                                      StreamHandler handler) throws LlmException {
         primary.streamChat(messages, tools, handler);
@@ -171,6 +177,7 @@ public final class RoleRoutedLlmClient implements LlmClient {
             return client().reviewStop(input, systemPrompt);
         }
         @Override public void cancelStopReview(Thread thread) { owner.cancelStopReview(role, thread); }
+        @Override public void cancelStreamOf(Thread thread) { owner.cancelStreamOf(role, thread); }
         @Override public void cancel() { owner.cancelRole(role); }
         @Override public void setSuppressImages(boolean suppress) { client().setSuppressImages(suppress); }
         @Override public void setMaxTokensOverride(int override) { client().setMaxTokensOverride(override); }

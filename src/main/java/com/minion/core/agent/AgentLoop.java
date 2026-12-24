@@ -1401,9 +1401,14 @@ public class AgentLoop {
         steerSignal.incrementAndGet();
         if (!rootTurnActive) return;   // 没有回合在跑：引导留着，下一次开轮时读
         DiagnosticLog.info("agent-steer", "task=" + session.taskState.id + " action=immediate_delivery stream=" + streamInFlight);
-        if (askUserTool.pendingQuestionId() == null && com.minion.core.tools.confirm.ConfirmWaitRegistry.pendingFor(session.id) == 0)
-            cancelInFlightTools();
+        if (!isAwaitingUserDecision()) cancelInFlightTools();
         if (streamInFlight) llm.cancelStreamOf(rootStreamThread);
+    }
+
+    /** 正在等用户点头（高危确认卡）或等用户回答（AskUserQuestion）：工具批次不打断 */
+    private boolean isAwaitingUserDecision() {
+        return askUserTool.pendingQuestionId() != null
+                || com.minion.core.tools.confirm.ConfirmWaitRegistry.pendingFor(session.id) > 0;
     }
 
     /** 请求中断正在执行的工具批次。与用户停止是同一个原语（协作中断）：工具在自己的安全边界响应，不响应的跑完为止 */
@@ -1587,8 +1592,9 @@ public class AgentLoop {
             inFlight.addAll(futures);
             if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);
         }
-        // 提交与登记之间来了引导（那一刻还登记不上，引导那边取消不到）：登记完由会话线程自己补一次取消
-        if (steerDeliveredImmediately() && steerArrivedSinceRoundStart() && hasPendingSupplements()) cancelInFlightTools();
+        // 提交与登记之间来了引导（那一刻还登记不上，引导那边取消不到）：登记完由会话线程自己补一次取消（等用户决定时不取消）
+        if (steerDeliveredImmediately() && steerArrivedSinceRoundStart() && hasPendingSupplements() && !isAwaitingUserDecision())
+            cancelInFlightTools();
         List<ToolResult> batchResults=new ArrayList<ToolResult>();
         List<String> editDiagnostics=new ArrayList<String>();
         // cutBySteer = 收到回执时这一轮里已经来了运行中引导：之后收到的回执不是模型自己的失败（调度器替被打断的调用补了

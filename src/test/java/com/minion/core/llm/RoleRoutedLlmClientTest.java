@@ -11,8 +11,11 @@ import static org.junit.Assert.*;
 public class RoleRoutedLlmClientTest {
     private static final class TrackingClient extends FakeLlmClient {
         int cancelCount;
+        int cancelStreamCount;
+        Thread lastStreamOwner;
         int suppress = -1;
         @Override public void cancel() { cancelCount++; }
+        @Override public void cancelStreamOf(Thread owner) { cancelStreamCount++; lastStreamOwner = owner; }
         @Override public void setSuppressImages(boolean value) { suppress = value ? 1 : 0; }
     }
 
@@ -82,6 +85,44 @@ public class RoleRoutedLlmClientTest {
         router.close();
         assertEquals(1, primary.closeCount);
         assertEquals(1, title.closeCount);
+    }
+
+    @Test public void defaultCancelStreamOfIsNoOpAndRoleViewDelegatesTargetedStreamCancel() throws Exception {
+        Thread ownerThread = new Thread("owner-thread");
+        class PlainClient extends FakeLlmClient {
+            int globalCancels;
+            @Override public void cancel() { globalCancels++; }
+        }
+        PlainClient plain = new PlainClient();
+        plain.cancelStreamOf(ownerThread);
+        assertEquals("未覆写定向取消时默认 no-op，绝不放大成全局 cancel", 0, plain.globalCancels);
+
+        TrackingClient primary = new TrackingClient(), title = new TrackingClient();
+        int[] creations = {0};
+        RoleRoutedLlmClient router = new RoleRoutedLlmClient(primary, routes("title", title, creations));
+        LlmClient view = router.forRole("title");
+        Thread viewOwner = new Thread("view-owner");
+        view.cancelStreamOf(viewOwner);
+        assertEquals("角色客户端尚未创建时不为取消而实例化它，也绝不回落全局 cancel", 0, creations[0]);
+        assertEquals(0, title.cancelCount);
+        assertEquals(0, title.cancelStreamCount);
+        assertEquals("未实例化角色时只定向查主客户端上的 owner 流，不全局 cancel", 1, primary.cancelStreamCount);
+        assertEquals(0, primary.cancelCount);
+        title.compressResult = "ok";
+        assertEquals("ok", view.completeChat(Collections.singletonList(Message.user("x")), "y"));
+        view.cancelStreamOf(viewOwner);
+        assertEquals(1, creations[0]);
+        assertEquals(1, title.cancelStreamCount);
+        assertSame(viewOwner, title.lastStreamOwner);
+        assertEquals(0, title.cancelCount);
+        assertEquals(1, primary.cancelStreamCount);
+        assertEquals(0, primary.cancelCount);
+
+        router.cancelStreamOf(ownerThread);
+        assertEquals(2, primary.cancelStreamCount);
+        assertSame(ownerThread, primary.lastStreamOwner);
+        assertEquals(1, title.cancelStreamCount);
+        router.close();
     }
 
     @Test public void failedRoleConstructionFallsBackWithoutBreakingTheMainTask() throws Exception {
