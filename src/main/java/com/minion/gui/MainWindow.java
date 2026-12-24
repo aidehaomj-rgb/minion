@@ -372,7 +372,7 @@ public class MainWindow {
         // minion 一打开浏览器，工作区右侧就直接显示页面（2026-12-18 用户要求）：模型打开了页面 → 工作区展开、切到「浏览器」页；
         // minion 自己启动的 Chrome 窗口放到主窗口后面（句柄在放的时候现取）。classic 界面的右侧栏没有「浏览器」页，不接
         if (flow) {
-            workspaceDock.setAutoShowContainerReveal(() -> revealBrowserWorkspace(manager.currentSession()));
+            workspaceDock.setAutoShowContainerReveal(() -> revealBrowserWorkspace(manager.currentSession(), null));
             workspaceDock.setBrowserAutoShowSuppressSupplier(() -> {
                 SessionHandle cur = manager.currentSession();
                 return cur == null || cur.deleted || cur.suppressBrowserAutoShow || (stage != null && stage.isIconified());
@@ -1803,20 +1803,37 @@ public class MainWindow {
      *  和交付物自动预览一个规矩：用户这一轮手动收起过工作区就不再弹，下一轮开始时恢复 */
     private void showBrowserPane(String sessionId) {
         SessionHandle h=manager.currentSession();
-        if(h==null||h.deleted||sessionId==null||!sessionId.equals(h.id))return;   // 不是当前对话里打开的（后台任务 / 别的对话）
+        if(!canAutoShowBrowserFor(h,sessionId))return;   // 不是当前对话或它的子 Agent 打开的（后台任务 / 别的对话）不抢视图
         if(h.suppressBrowserAutoShow||workspaceDock==null||workspaceSplit==null)return;
-        revealBrowserWorkspace(h);
+        revealBrowserWorkspace(h,sessionId);
     }
 
-    /** 浏览器页统一完整展开入口（pageOpened 旧路径与光标桥任意合法浏览器动作共用）：
-     *  把默认收起、已从 workspaceSplit 移除的 workspaceDock 重新放回分栏、resume、恢复分隔条与顶栏态、切到「浏览器」页。
-     *  classic（fullDock=false）无「浏览器」页直接返回；主窗口最小化或用户本轮手动收起时不弹；不碰 Stage 显示/前台/焦点。 */
-    private void revealBrowserWorkspace(SessionHandle h) {
+    /** 准入判定（纯函数便于测试）：当前活动主会话本身，或它派生的子 Agent 会话（GUI 子会话 id = 主会话 id + "-agent-" + childId）。 */
+    static boolean canAutoShowBrowserFor(SessionHandle h, String sessionId) {
+        if (h == null || h.deleted || sessionId == null || sessionId.trim().isEmpty()) return false;
+        if (sessionId.equals(h.id)) return true;
+        String childPrefix = h.id + "-agent-";
+        return sessionId.startsWith(childPrefix) && sessionId.length() > childPrefix.length();
+    }
+
+    /** 浏览器页统一完整展开入口（pageOpened 路径与光标桥浏览器动作共用）：把 dock 放回分栏、resume、恢复分隔条并切到「浏览器」页；
+     *  classic 无此页、主窗口最小化或用户本轮收起时不弹；不碰 Stage 显示/前台/焦点。 */
+    private void revealBrowserWorkspace(SessionHandle h, String actingSessionId) {
         if (!fullDockAvailable()) return;
         if (h == null || h.deleted || h.suppressBrowserAutoShow || (stage != null && stage.isIconified())) return;
+        if (manager.currentSession() != h) return;   // 展开过程中切了会话也不把新会话的画面拽走
         workspaceDock.setSession(h);
         expandBrowserWorkspaceDock(workspaceSplit, workspaceDock, reportButton, workspaceDivider);
-        workspaceDock.showBrowserAutoSelected();
+        workspaceDock.showBrowserAutoSelected(preferredBrowserTarget(actingSessionId, h));
+    }
+
+    /** 只给镜像显示用的目标页签（子 Agent 句柄 / 家族在跑动作句柄 / 光标桥最近事件 targetId），不改模型句柄绑定 */
+    private String preferredBrowserTarget(String actingSessionId, SessionHandle h) {
+        com.minion.core.tools.plugin.BrowserManager browsers = manager.plugins() == null ? null : manager.plugins().browserManager();
+        String target = browsers == null ? null : browsers.familyActiveTargetId(actingSessionId, h.id);
+        if ((target == null || target.isEmpty()) && workspaceDock.browserPane() != null && workspaceDock.browserPane().cursorBridge() != null)
+            target = workspaceDock.browserPane().cursorBridge().lastObservedTargetId();
+        return target == null || target.isEmpty() ? null : target;
     }
 
     /** 容器层展开（抽成包级静态方法便于用真实 WorkspaceDock + SplitPane 验证收起→完整展开）。 */

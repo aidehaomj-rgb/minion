@@ -102,6 +102,34 @@ public class BrowserManager {
     }
 
     /**
+     * 面板自动展开时优先显示的页签（只读内存、不改任何绑定）：优先这次触发会话自己的句柄页签，
+     * 再退到当前主会话家族里正在跑浏览器动作的子会话句柄页签、其它已绑定的子会话句柄页签、主会话句柄页签。
+     */
+    public String familyActiveTargetId(String sessionId, String mainSessionId) {
+        com.minion.core.tools.browser.BrowserTabHandle own = tabHandle(sessionId);
+        if (own != null && own.bound() && !own.targetId().isEmpty()) return own.targetId();
+        if (mainSessionId == null || mainSessionId.isEmpty()) return null;
+        String childPrefix = mainSessionId + "-agent-";
+        com.minion.core.tools.browser.BrowserTabHandle inFlightBest = null, childBound = null, mainBound = null;
+        long inFlightStarted = -1L;
+        for (java.util.Map.Entry<String, com.minion.core.tools.browser.BrowserTabHandle> e : tabHandles.entrySet()) {
+            String key = e.getKey();
+            com.minion.core.tools.browser.BrowserTabHandle h = e.getValue();
+            if (key == null || h == null || !h.bound() || h.targetId().isEmpty()) continue;
+            boolean child = key.startsWith(childPrefix) && key.length() > childPrefix.length();
+            if (!child && !key.equals(mainSessionId)) continue;
+            com.minion.core.tools.browser.BrowserTabHandle.Step step = h.inFlight();
+            if (step != null && step.startedAt() >= inFlightStarted) { inFlightBest = h; inFlightStarted = step.startedAt(); }
+            if (child && childBound == null) childBound = h;
+            if (!child) mainBound = h;
+        }
+        if (inFlightBest != null) return inFlightBest.targetId();
+        if (childBound != null) return childBound.targetId();
+        if (mainBound != null) return mainBound.targetId();
+        return null;
+    }
+
+    /**
      * 某个会话此刻正在跑的浏览器动作（内网浏览器方案 BR14）——主 Agent 直接调的，或它派出的 browser 子 Agent 调的（两边共用同一个句柄）；
      * 没有就 null。只读句柄上的一个字段，不拿任何锁：界面线程上调也不卡。
      */

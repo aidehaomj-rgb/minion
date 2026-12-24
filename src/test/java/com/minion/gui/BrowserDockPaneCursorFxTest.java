@@ -234,6 +234,7 @@ public class BrowserDockPaneCursorFxTest {
             return null;
         });
         assertFalse(pane.shown());
+        eventually("桥接已订阅会话 hub（再发射，避免首批发到零订阅者）", () -> fx(() -> pane.cursorBridge().isSubscribed()));
 
         // 后台线程从真实 hub 发射首个动作事件（模拟模型打开 / 使用浏览器）
         Thread emitter = new Thread(() -> {
