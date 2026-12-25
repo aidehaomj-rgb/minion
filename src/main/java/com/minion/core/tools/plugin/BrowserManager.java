@@ -114,8 +114,8 @@ public class BrowserManager {
         if (s != null && sessionId != null && !sessionId.trim().isEmpty()) s.leases().release(sessionId);
     }
 
-    /** Browser 工具的审计记不记动作页签的真实地址（tools.json 的 browser.auditActualTargetUrl） */
-    public boolean auditActualTargetUrl() { return config.auditActualTargetUrl; }
+    /** Browser 工具的审计记不记动作页签的真实地址（tools.json 的 browser.auditActualTargetUrl 与 actionAuditActualTargetUrl 配套 AND） */
+    public boolean auditActualTargetUrl() { return config.auditActualTargetUrlEnabled(); }
 
     /** 某个页签现在已知的地址（只读内存，不探页面、不拿会话锁）；没建会话、不认识这个页签是空串 */
     public String knownTabUrl(String targetId) {

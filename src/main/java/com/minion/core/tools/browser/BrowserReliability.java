@@ -833,9 +833,9 @@ final class BrowserReliability {
             + body;
     }
 
-    /** 没带 timeoutMs 时定位的默认等待时长（browser.reliabilityFastTimeout=true（默认）3000 毫秒，定位不到快失败、模型换办法；false 回 10000）；
+    /** 没带 timeoutMs 时定位的默认等待时长（browser.reliabilityFastTimeout 与 fastLocatorTimeout 都为 true（默认）时 3000 毫秒，定位不到快失败、模型换办法；任一为 false 回 10000）；
      *  只管定位——动作发出去之后等回执的缺省时长一直是 10000 */
-    private int defaultTimeoutMs() { return session.cfg().reliabilityFastTimeout ? 3000 : 10000; }
+    private int defaultTimeoutMs() { return session.cfg().fastLocatorTimeoutEnabled() ? 3000 : 10000; }
 
     /**
      * 模型给的 expectedVersion 和刚探到的还是不是同一份观察。scopedPageVersion=false：整串相等。

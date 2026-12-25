@@ -166,7 +166,7 @@ public class BrowserActionTool implements Tool {
             + "安全：站点清单外不操作；危险动作需 userConfirmed=true 且在确认卡同意；登录/验证码由人处理；上传、type(submit=true)、press_key 回车等按确认规则执行；不绕过确认、站点锁或人工接管。";
     /**
      * 操作纪律（2026-12-25 对标优化 P1-1）：action=help topic=discipline、内置技能 browser-automation、browser 子 Agent 的提示词共用这一份。
-     * 短超时那句跟着 fastLocatorTimeout 说实话：关掉之后默认值是 10000 毫秒
+     * 短超时那句跟着 fastLocatorTimeout（与 reliabilityFastTimeout 配套 AND）说实话：任一个关掉之后默认值是 10000 毫秒
      */
     public static String disciplineHelp(boolean fastLocator) {
         return "【浏览器操作纪律（H2025 / 云擎 / 云享通用）】\n"
@@ -308,7 +308,7 @@ public class BrowserActionTool implements Tool {
         if (!knownHelpTopic(topic))
             return ToolResult.errorWithoutSideEffects(helpTopicError(raw.isEmpty() ? "" : raw.toLowerCase(Locale.ROOT)));
         BrowserConfig config = closedLoopConfig();
-        String help = "discipline".equals(topic) ? disciplineHelp(config.fastLocatorTimeout)
+        String help = "discipline".equals(topic) ? disciplineHelp(config.fastLocatorTimeoutEnabled())
                 : helpText(topic, config.tabMonitorNarrowing);
         JsonObject out = new JsonObject();
         out.addProperty("action", "help");
@@ -544,7 +544,7 @@ public class BrowserActionTool implements Tool {
         catch(Exception e){out=errorResult(e);}
         if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed);
-        boolean actualTarget=cfg().actionAuditActualTargetUrl;
+        boolean actualTarget=cfg().auditActualTargetUrlEnabled();
         if(actualTarget&&!"new_tab".equals(earlyAction))out=withTarget(out,actual[0]);
         // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
         BrowserAudit.note(manager,confirmGate,actualTarget?auditUrl(args,actual,session):auditedUrl(session,args),name(),executed[0],out.ok);
@@ -1005,14 +1005,14 @@ public class BrowserActionTool implements Tool {
 
     /**
      * 没带 timeoutMs 的动作用哪个超时（毫秒，2026-12-25 对标优化 P1-1 / P2-3）。站点档案的 timeouts 里记了就用它（以动作名为键的那一项，其次 defaultLocatorMs；
-     * browser.siteTimeoutsEnabled 关着就忽略），否则是全局默认：browser.fastLocatorTimeout 开着 3000，关着 10000。纯计算；显式传了 timeoutMs 的不经过这里
+     * browser.siteTimeoutsEnabled 关着就忽略），否则是全局默认：browser.fastLocatorTimeout 与 reliabilityFastTimeout 都开着 3000，任一个关着 10000。纯计算；显式传了 timeoutMs 的不经过这里
      */
     static int defaultTimeout(String action, BrowserSite site, BrowserConfig config) {
         if (config.siteTimeoutsEnabled && site != null) {
             long ms = site.timeoutMs(action);
             if (ms >= BrowserSite.MIN_TIMEOUT_MS && ms <= BrowserSite.MAX_TIMEOUT_MS) return (int) ms;
         }
-        return config.fastLocatorTimeout ? FAST_TIMEOUT_MS : LEGACY_TIMEOUT_MS;
+        return config.fastLocatorTimeoutEnabled() ? FAST_TIMEOUT_MS : LEGACY_TIMEOUT_MS;
     }
     /** 定位 / 等待类动作这次的超时：显式传了 timeoutMs 以它为准，否则 {@link #defaultTimeout}（按这个页签当时的站点档案） */
     private int waitTimeout(JsonObject a, String action, BrowserSession s) {
@@ -1042,10 +1042,10 @@ public class BrowserActionTool implements Tool {
      * 选择器路径的写动作（click / type / select / 富表单）交给 BrowserReliability.act 之前，先用短超时把目标等出来。
      * act 里「定位」和「发出去之后等回执 / 等选项」共用同一个 timeoutMs：直接把它调短，慢页面的回执就等不到，多出一堆「结果不确定」的暂停。
      * 所以这里只把定位的预算缩到 {@link #FAST_TIMEOUT_MS}，act 本身照旧按 10000 发。目标没等到是写前拒绝（带 noSideEffect）。
-     * 显式传了 timeoutMs、站点档案给这个动作记了默认值、或者 fastLocatorTimeout 关着的时候什么都不做
+     * 显式传了 timeoutMs、站点档案给这个动作记了默认值、或者 fastLocatorTimeout / reliabilityFastTimeout 关着的时候什么都不做
      */
     private void locateFirst(BrowserSession s, JsonObject a, BrowserReliability r) throws IOException {
-        if (given(a, "timeoutMs") || !cfg().fastLocatorTimeout || siteTimeoutOf(text(a, "action").toLowerCase(Locale.ROOT), s) > 0) return;
+        if (given(a, "timeoutMs") || !cfg().fastLocatorTimeoutEnabled() || siteTimeoutOf(text(a, "action").toLowerCase(Locale.ROOT), s) > 0) return;
         try { r.waitFor(text(a, "selector"), text(a, "frameSelector"), true, FAST_TIMEOUT_MS); }
         catch (IOException notReady) { throw new BrowserSession.NotDispatched(notReady.getMessage()); }
     }

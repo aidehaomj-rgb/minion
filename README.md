@@ -396,9 +396,9 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     mirrorReuseConnection=true   # 镜像换页复用连接：true=同端点换 target 用 detach/attach 不重连 WebSocket（失败自动降级重连）；false=每次换页断开重连
     newTabSwitchDefault=true   # new_tab 默认绑定：true=未显式传 switch 时默认切到新页签并绑定 handle；false=回 2.4.40 默认不切
     tabMonitorNarrowing=true   # BrowserAction 外层锁收窄：true=扁平连接且内核也收窄时不整段占会话锁；false=回外层 synchronized(session)
-    actionAuditActualTargetUrl=true   # 工具审计目标 URL：true=记动作真实执行页当时的 URL（切回前捕获）；false=回原取值方式
+    actionAuditActualTargetUrl=true   # 工具审计目标 URL：true=记动作真实执行页当时的 URL（切回前捕获）；false=回原取值方式（与 auditActualTargetUrl 配套 AND，任一 false 都回旧口径）
     disciplinePrompt=true   # ZCode 式操作纪律提示：true=浏览器技能与子 Agent 提示词带快照/唯一 locator/3s/超时刷新不重放纪律；false=回 2.4.40 原文
-    fastLocatorTimeout=true   # 定位短超时：true=未显式传 timeoutMs 的普通定位默认 3000ms；false=回 10000ms
+    fastLocatorTimeout=true   # 定位短超时：true=未显式传 timeoutMs 的普通定位默认 3000ms；false=回 10000ms（与 reliabilityFastTimeout 配套 AND，任一 false 都回 10000ms）
     siteQuickNoteEnabled=true   # 站点纯备注免确认：true=site_save 的 quickNote 仅追加 notes 且 origin 相符时免确认（安全字段仍强制确认）；false=所有 site_save 都走确认
     siteMergeByDefault=true   # 站点档案合并：true=paths/selectors 按 key 合并、notes 追加不整表覆盖；false=回整项替换
     screenshotJpegDefault=false   # 截图默认 JPEG：false=默认仍 PNG（可显式传 format=jpeg）；true=未指定 path 后缀时用 JPEG
@@ -414,14 +414,14 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     switchTabTouchGlobalCurrent=false   # switchTab 改全局 current：false=会话切页不污染全局共享 current/光标 epoch；true=回旧行为改全局 current
     scopedPageVersion=true   # 局部观察版本校验：true=按文档代次+目标指纹校验忽略无关 DOM 变化；false=回全串 pageVersion 等号
     openVerifyContent=true   # 导航非空核验：true=回执带 targetId/落地URL/title/readyState/非空白探测，超时不硬抛诱导重开；false=回旧行为
-    auditActualTargetUrl=true   # 内核审计真实 URL：true=BrowserTool 审计记动作页真实 URL；false=回原审计取值
+    auditActualTargetUrl=true   # 内核审计真实 URL：true=BrowserTool 审计记动作页真实 URL；false=回原审计取值（与 actionAuditActualTargetUrl 配套 AND，任一 false 都回旧口径）
     takeoverUnifiedResume=true   # 接管内核统一恢复：true=提供面板恢复入口覆盖 IDLE/登录暂停/不确定写动作；false=内核面板恢复退回旧严格分支
     takeoverTtlEnforced=false   # 接管 15 分钟过期限制：false=不因超 15 分钟拒绝继续；true=恢复原 15 分钟超时拒继续
     userTakeoverScope=sessionTabs   # 人工接管范围：sessionTabs=作用当前会话租约页签；browser=回全部页签一起停的旧范围
     steerGracefulAbort=true   # steer 浏览器软中止：true=先协作停止轮询并停页面加载再硬取消；false=直接 f.cancel(true)
     steerAbortGraceMs=800   # steer 软中止缓冲毫秒数（0–5000）：先给软收尾的窗口时间，0 等价立即硬中断
     receiptTimeoutPause=false   # 回执超时挂暂停：false=普通非危险点击回执超时软降级为已执行待核实不挂锁；true=回原超时就挂 pause
-    reliabilityFastTimeout=true   # 可靠性默认定位超时：true=内部默认定位用 3000ms；false=回 10000ms
+    reliabilityFastTimeout=true   # 可靠性默认定位超时：true=内部默认定位用 3000ms；false=回 10000ms（与 fastLocatorTimeout 配套 AND，任一 false 都回 10000ms）
 
 以上存在 `tools.json` 的浏览器插件段，设置窗「插件与工具」页管理；页面弹窗、允许 / 拒绝站点、危险动作、审计、站点并发锁、下载目录、实时画面收在弹窗的「高级配置」折叠块里（全是出厂值时默认收着，有一项不是默认值就展开）。`config.properties` 里另有 `browser.subagent.auto`（默认 `true`，见下面的「browser 子 Agent」）和 `browser.screencast.fps`（默认 `2`，见下面的「浏览器面板」）。
 

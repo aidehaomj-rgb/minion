@@ -119,6 +119,9 @@ public class BrowserDockPaneFollowFxTest {
             return takenOver ? json("status", "waiting_user", "reason", "用户正在接管浏览器", "userTakeover", "true") : json("status", "ready");
         }
         @Override public String needsYouLabel(String targetId) { return takenOver ? "浏览器由你接管中" : null; }
+        // 模拟只有基线入口的内核：类上继承来的真面板方法不读 takenOver，显式抛 UnsupportedOperationException 让网关回退基线分支
+        @Override public JsonObject panelTakeoverStatus() { throw new UnsupportedOperationException("baseline fake kernel"); }
+        @Override public JsonObject resumeFromPanel(String resolution) { throw new UnsupportedOperationException("baseline fake kernel"); }
     }
 
     /** 记录型的管理器：s1 这个会话登记着一个页签句柄；Chrome「在跑」（端点连不上，镜像线程会照常回头查目标） */

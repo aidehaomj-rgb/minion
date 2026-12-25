@@ -95,7 +95,10 @@ public class BrowserMirrorReuseRealTest {
                 String second = session.createTab(fixtures.url("/plain.html?second=1"));
                 assertFalse(first.equals(second));
                 session.switchTab(second);
-                keepRepainting(session);
+                // browser.switchTabTouchGlobalCurrent=false（默认）下 switchTab 只进页签上下文、不改共用的 current：
+                // 重画脚本必须在第二个页签自己的上下文（onTab）里注入，否则只会在旧页 first 上跑，second 静止不出推流帧
+                session.onTab(second, () -> { keepRepainting(session); return null; });
+                Thread.sleep(300);
                 int before = recorder.pushed.get();
                 long started = System.currentTimeMillis();
                 shown[0] = second;
@@ -104,9 +107,10 @@ public class BrowserMirrorReuseRealTest {
                         && recorder.pushed.get() >= before + 3);
                 long took = System.currentTimeMillis() - started;
                 Thread.sleep(500);
-                assertEquals("换页签没有重新建连接", 1, connections.get());
+                // 主断言：底层连接没断、没走重连握手、切到新页签后推流帧持续到达；墙钟只作宽松兜底
+                assertEquals("软切换沿用同一条底层连接、没有重新建连接", 1, connections.get());
                 assertFalse("换页签不报连接失败：" + recorder.statuses, recorder.saidFailure());
-                assertTrue("换页签比一次重新握手快得多（实际 " + took + " 毫秒）", took < 5000);
+                assertTrue("换页签没有退化成反复重连握手（实际 " + took + " 毫秒）", took < 5000);
 
                 // tools.json 关掉复用：回到 2.4.40 的旧行为，每次换页签都断开重连
                 mirror.setReuseConnectionSupplier(() -> false);

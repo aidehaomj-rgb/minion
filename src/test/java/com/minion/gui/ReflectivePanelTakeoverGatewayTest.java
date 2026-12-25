@@ -64,12 +64,14 @@ public class ReflectivePanelTakeoverGatewayTest {
         }
     }
 
-    /** 基线内核的样子（没有面板入口）：在等谁、恢复成不成由测试给 */
+    /** 基线内核的样子（显式不支持面板专用入口，走运行时回退）：在等谁、恢复成不成由测试给 */
     private static final class BaselineStub extends BrowserSession {
         volatile String label, refusal;
         volatile JsonObject latch = json("status", "ready");
         final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
         BaselineStub() { super(new ChromeLauncher(noChrome(), 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)); }
+        @Override public JsonObject panelTakeoverStatus() { throw new UnsupportedOperationException("baseline kernel"); }
+        @Override public JsonObject resumeFromPanel(String resolution) { throw new UnsupportedOperationException("baseline kernel"); }
         @Override public String needsYouLabel(String targetId) { return label; }
         @Override public synchronized JsonObject latchState() { calls.add("latch"); return latch.deepCopy(); }
         @Override public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException {
@@ -85,10 +87,13 @@ public class ReflectivePanelTakeoverGatewayTest {
 
     private final ReflectivePanelTakeoverGateway gateway = new ReflectivePanelTakeoverGateway();
 
-    /** 会话上根本没有那两个方法：不抛，状态由基线公开的方法拼出来，恢复被拒的原因原样带回 */
+    /** 合并后的内核类上已有面板方法，但会话显式抛 UnsupportedOperationException 不支持：不抛到面板，回退基线状态与恢复，被拒原因原样带回 */
     @Test public void aSessionWithoutThePanelMethodsStillGivesAStatusAndNeverThrows() throws Exception {
-        BrowserSession bare = new BrowserSession(new ChromeLauncher(noChrome(), 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000));
-        assertFalse(ReflectivePanelTakeoverGateway.hasPanelApi(bare));
+        BrowserSession bare = new BrowserSession(new ChromeLauncher(noChrome(), 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+            @Override public JsonObject panelTakeoverStatus() { throw new UnsupportedOperationException("baseline kernel"); }
+            @Override public JsonObject resumeFromPanel(String resolution) { throw new UnsupportedOperationException("baseline kernel"); }
+        };
+        assertTrue("方法在合并后的 BrowserSession 类上存在，但运行时显式不支持会回退", ReflectivePanelTakeoverGateway.hasPanelApi(bare));
         JsonObject view = gateway.status(bare, null);
         assertEquals(IDLE, text(view, "state"));
         assertFalse(view.get("userTakeover").getAsBoolean());
@@ -105,7 +110,7 @@ public class ReflectivePanelTakeoverGatewayTest {
 
     @Test public void theBaselineStatusTellsATakeoverFromALoginPauseFromAnUncertainAction() {
         BaselineStub stub = new BaselineStub();
-        assertFalse(ReflectivePanelTakeoverGateway.hasPanelApi(stub));
+        assertTrue(ReflectivePanelTakeoverGateway.hasPanelApi(stub));
 
         stub.label = "浏览器由你接管中";
         stub.latch = json("status", "waiting_user", "reason", "用户正在接管浏览器", "userTakeover", "true");

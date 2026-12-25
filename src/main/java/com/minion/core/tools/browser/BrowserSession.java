@@ -1201,11 +1201,11 @@ public class BrowserSession {
     /** 当前页签所在的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器 */
     /**
      * 当前页签的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器、不拿页签的锁。
-     * 在调用里面是这次调用所在的页签；browser.auditActualTargetUrl=true（默认）时、收窄模式下、调用之外、同一条线程上刚跑完一次调用的
-     * （记审计的那几行）是那一次的页签；其余（包括关掉这个开关时）是共用的默认页签——和 2.4.40 一样
+     * 在调用里面是这次调用所在的页签；browser.auditActualTargetUrl 与 actionAuditActualTargetUrl 都为 true（默认）时、收窄模式下、调用之外、同一条线程上刚跑完一次调用的
+     * （记审计的那几行）是那一次的页签；其余（包括关掉任一开关时）是共用的默认页签——和 2.4.40 一样
      */
     public String currentPageUrl() {
-        LastCall last = callScope.get() == null && cfg().auditActualTargetUrl ? lastCall.get() : null;
+        LastCall last = callScope.get() == null && cfg().auditActualTargetUrlEnabled() ? lastCall.get() : null;
         if (last != null && !last.url.isEmpty()) return last.url;
         return cur() != null && !cur().url.isEmpty() ? cur().url : curUrl();
     }

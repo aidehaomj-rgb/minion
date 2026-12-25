@@ -121,11 +121,13 @@ public class BrowserConfig {
      * 直连页面端点（非扁平）的连接下切页签要断开重连，不论这个开关一律按 false 走。
      */
     public boolean tabMonitorNarrowing = true;
-    /** 审计和回执记动作真正执行的那个页签和它当时的地址（默认 true）；false = 恢复 2.4.40 的取法（调用结束后会话当前页面的地址） */
+    /** 审计和回执记动作真正执行的那个页签和它当时的地址（默认 true）；false = 恢复 2.4.40 的取法（调用结束后会话当前页面的地址）。
+     *  与 {@link #auditActualTargetUrl} 配套：两者 AND 生效，任一显式设 false 都完整回 2.4.40 口径 */
     public boolean actionAuditActualTargetUrl = true;
     /** browser-automation 技能和 browser 子 Agent 提示词带操作纪律（快照是事实源、定位唯一、短超时、不原样重放等；默认 true）；false = 2.4.40 的原文 */
     public boolean disciplinePrompt = true;
-    /** 定位 / 点击 / 等待类动作没带 timeoutMs 时默认 3000 毫秒（默认 true）；false = 恢复 10000 毫秒。显式传了 timeoutMs 和站点档案里的默认超时都优先于它 */
+    /** 定位 / 点击 / 等待类动作没带 timeoutMs 时默认 3000 毫秒（默认 true）；false = 恢复 10000 毫秒。显式传了 timeoutMs 和站点档案里的默认超时都优先于它。
+     *  与 {@link #reliabilityFastTimeout} 配套：两者 AND 生效，任一显式设 false 都回 10000 毫秒 */
     public boolean fastLocatorTimeout = true;
     /** site_save 的 quickNote：只给已有档案追加备注、而且当前页面就在这个站点上时不用确认卡（默认 true）；false = 所有 site_save 一律走确认 */
     public boolean siteQuickNoteEnabled = true;
@@ -164,7 +166,8 @@ public class BrowserConfig {
     public boolean scopedPageVersion = true;
     /** true = open 之后探一次落地页（真实地址 / 标题 / readyState / 节点数 / 正文字数），没加载完、疑似空白都如实带回（false = 只查 readyState，超时抛原来的错） */
     public boolean openVerifyContent = true;
-    /** Browser 工具的审计记动作页签的真实地址（在调用里面取；false = 调用结束后取共用 current 的地址，旧行为） */
+    /** Browser 工具的审计记动作页签的真实地址（在调用里面取；false = 调用结束后取共用 current 的地址，旧行为）。
+     *  与 {@link #actionAuditActualTargetUrl} 配套：两者 AND 生效，任一显式设 false 都回旧审计取值 */
     public boolean auditActualTargetUrl = true;
     /** 面板「继续」走统一恢复 resumeFromPanel：没接管不报错、登录暂停由人核对后解开、不确定动作选已生效 / 未生效（false = 回旧严格逻辑） */
     public boolean takeoverUnifiedResume = true;
@@ -178,7 +181,8 @@ public class BrowserConfig {
     public int steerAbortGraceMs = 800;
     /** 选择器 click 的回执超时：false = 普通非危险点击按「已执行、回执未核实」返回，不挂暂停；true = 回 2.4.40，超时就暂停等人工 */
     public boolean receiptTimeoutPause = false;
-    /** BrowserReliability 内部定位目标元素的默认等待时长：true = 3000 毫秒（定位不到快失败、模型换办法）；false = 10000 毫秒。只管定位——动作发出去之后等回执的缺省时长一直是 10000 */
+    /** BrowserReliability 内部定位目标元素的默认等待时长：true = 3000 毫秒（定位不到快失败、模型换办法）；false = 10000 毫秒。只管定位——动作发出去之后等回执的缺省时长一直是 10000。
+     *  与 {@link #fastLocatorTimeout} 配套：两者 AND 生效，任一显式设 false 都回 10000 毫秒 */
     public boolean reliabilityFastTimeout = true;
 
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
@@ -304,9 +308,15 @@ public class BrowserConfig {
     /** 内置技能与子 Agent 提示词读取的静态副本同步 */
     public void publishGlobals() {
         com.minion.core.skills.BuiltinSkills.disciplinePrompt = disciplinePrompt;
-        com.minion.core.skills.BuiltinSkills.fastLocatorTimeout = fastLocatorTimeout;
+        com.minion.core.skills.BuiltinSkills.fastLocatorTimeout = fastLocatorTimeoutEnabled();
         com.minion.core.tools.skills.SkillAdminTool.appendEnabled = skillAdminAppendEnabled;
     }
+
+    /** 定位短超时是否生效：fastLocatorTimeout 与 reliabilityFastTimeout 配套 AND，任一关掉都回 10000 毫秒 */
+    public boolean fastLocatorTimeoutEnabled() { return fastLocatorTimeout && reliabilityFastTimeout; }
+
+    /** 审计 / 回执记动作页真实地址是否生效：actionAuditActualTargetUrl 与 auditActualTargetUrl 配套 AND，任一关掉都回 2.4.40 口径 */
+    public boolean auditActualTargetUrlEnabled() { return actionAuditActualTargetUrl && auditActualTargetUrl; }
 
     /** 浏览器调用在执行守卫里怎么上锁：只有显式写 globalLegacy 才回全局锁，别的值（含手改写错的）都按页签分条带 */
     public boolean tabStripeLock() { return !"globalLegacy".equals(lockMode == null ? "" : lockMode.trim()); }

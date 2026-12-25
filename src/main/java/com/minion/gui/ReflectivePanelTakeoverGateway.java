@@ -21,7 +21,7 @@ import java.util.Set;
  *   <li>{@code public JsonObject resumeFromPanel(String resolution)}：resolution 是 "" / applied / not_applied / confirm_login，返回 {ok, message, state}。</li>
  * </ul>
  *
- * <p>内核还没有这两个方法时（基线）：状态由基线公开的方法拼出来——先问 {@link BrowserSession#needsYouLabel}（纯内存、不拿会话的锁），
+ * <p>内核还没有这两个方法、或者调用方显式以 {@link UnsupportedOperationException} 声明不支持面板入口时（基线 / 兼容回退）：状态由基线公开的方法拼出来——先问 {@link BrowserSession#needsYouLabel}（纯内存、不拿会话的锁），
  * 没有人在等就到此为止；有人在等再读 {@link BrowserSession#latchState}（只读内存里的闩锁，不探页面）分清是哪一种。
  * 恢复只有「用户接管」一种基线做得到：在这个会话绑定的页签上调原来的 {@link BrowserSession#resumeFromUserTakeover()}；
  * 登录暂停、结果不确定基线没有给面板留口子（要模型按规矩 resume），如实告诉用户，不去乱碰。</p>
@@ -80,6 +80,11 @@ public final class ReflectivePanelTakeoverGateway implements PanelTakeoverGatewa
             return out instanceof JsonObject ? (JsonObject) out : result(true, "", "");
         } catch (InvocationTargetException kernelRefused) {
             Throwable cause = kernelRefused.getCause();
+            // 显式声明不支持面板恢复（如只提供基线入口的内核 / 替身）：退回基线恢复，不当成内核事故抛给面板
+            if (cause instanceof UnsupportedOperationException) {
+                DiagnosticLog.info("browser", "resumeFromPanel 不支持，退回基线恢复");
+                return baselineResume(session, tab);
+            }
             if (cause instanceof IOException) throw (IOException) cause;
             throw new IOException(cause == null || cause.getMessage() == null ? String.valueOf(cause) : cause.getMessage());
         } catch (ReflectiveOperationException cannotCall) {

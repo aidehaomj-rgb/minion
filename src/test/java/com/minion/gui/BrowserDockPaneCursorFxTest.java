@@ -125,6 +125,10 @@ public class BrowserDockPaneCursorFxTest {
                 return r;
             }
             @Override public String needsYouLabel(String targetId) { return takenOver ? "浏览器由你接管中" : null; }
+            // 本夹具模拟只提供基线接管入口的内核（状态记在 takenOver 上）：合并 A 后 BrowserSession 类上已有面板方法，
+            // 显式抛 UnsupportedOperationException 让网关走基线回退，避免调到不读 takenOver 的真 panelTakeoverStatus/resumeFromPanel
+            @Override public JsonObject panelTakeoverStatus() { throw new UnsupportedOperationException("baseline fake kernel"); }
+            @Override public JsonObject resumeFromPanel(String resolution) { throw new UnsupportedOperationException("baseline fake kernel"); }
         };
     }
 
