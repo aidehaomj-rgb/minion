@@ -523,7 +523,7 @@ public class BrowserActionTool implements Tool {
 
     /** 这次调用要不要放开外层的会话监视器：开关开着，而且浏览器连的是扁平的浏览器级端点 */
     private boolean narrowedMonitor(BrowserSession session) {
-        if (!cfg().tabMonitorNarrowing) return false;
+        if (!cfg().tabMonitorNarrowing || !cfg().sessionMonitorNarrowing) return false;
         try { return session.isFlatten(); }
         catch (RuntimeException unknown) { return false; }
     }
@@ -1077,9 +1077,9 @@ public class BrowserActionTool implements Tool {
         flow = BrowserFlow.normalized(flow);
         List<String> problems = BrowserFlow.problems(flow);
         if (!problems.isEmpty()) return ToolResult.errorWithoutSideEffects("batch 未执行：\n- " + String.join("\n- ", problems));
-        // macroPrecheckV2（2026-12-25 对标优化 P2-1）：发第一条命令之前先把每一步静态预检一遍（动作合不合法、该带 selector 的带没带、
+        // macroPrecheck（2026-12-25 对标优化 P2-1）：发第一条命令之前先把每一步静态预检一遍（动作合不合法、该带 selector 的带没带、
         // 有没有把确认 / 恢复类的动作写进批里）；有一步不合规就一步都不发。precheckAll=false 只对这一次关掉；开关关着时只做上面那层原有校验
-        boolean precheck = cfg().macroPrecheckV2 && ToolArguments.bool(args, "precheckAll", true);
+        boolean precheck = cfg().macroPrecheck && ToolArguments.bool(args, "precheckAll", true);
         JsonObject report = new BrowserFlowRunner(this, session.sites(), workspace).precheck(precheck).run(flow, null);
         if ("completed".equals(text(report, "status"))) return ok(report);
         return BrowserReliability.bool(report, "precheck") ? ToolResult.errorWithoutSideEffects(report.toString()) : ToolResult.error(report.toString());

@@ -51,7 +51,7 @@ final class BrowserFlowRunner {
 
     /**
      * 发第一条命令之前先把每一步静态预检一遍（2026-12-25 对标优化 P2-1）。缺省不开：直接建这个执行器的调用方（批量作业、测试）行为不变，
-     * 由 batch / flow_run 两个入口按 browser.macroPrecheckV2 和 precheckAll 参数打开
+     * 由 batch / flow_run 两个入口按 browser.macroPrecheck 和 precheckAll 参数打开
      */
     private boolean precheck;
     BrowserFlowRunner precheck(boolean on) { this.precheck = on; return this; }

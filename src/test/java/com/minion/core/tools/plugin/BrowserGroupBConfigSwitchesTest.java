@@ -26,20 +26,20 @@ public class BrowserGroupBConfigSwitchesTest {
     /** 名字 → 出厂值 */
     private static final String[][] SWITCHES = {
             {"newTabSwitchDefault", "true"}, {"tabMonitorNarrowing", "true"}, {"actionAuditActualTargetUrl", "true"},
-            {"disciplinePromptV2", "true"}, {"fastLocatorTimeout", "true"}, {"siteQuickNoteEnabled", "true"}, {"siteMergeByDefault", "true"},
-            {"screenshotJpegDefault", "false"}, {"macroPrecheckV2", "true"}, {"skillAdminAppendEnabled", "true"}, {"siteTimeoutsEnabled", "true"}};
+            {"disciplinePrompt", "true"}, {"fastLocatorTimeout", "true"}, {"siteQuickNoteEnabled", "true"}, {"siteMergeByDefault", "true"},
+            {"screenshotJpegDefault", "false"}, {"macroPrecheck", "true"}, {"skillAdminAppendEnabled", "true"}, {"siteTimeoutsEnabled", "true"}};
 
     private static BrowserConfig of() {
         BrowserConfig c = new BrowserConfig();
         c.newTabSwitchDefault = !c.newTabSwitchDefault;
         c.tabMonitorNarrowing = !c.tabMonitorNarrowing;
         c.actionAuditActualTargetUrl = !c.actionAuditActualTargetUrl;
-        c.disciplinePromptV2 = !c.disciplinePromptV2;
+        c.disciplinePrompt = !c.disciplinePrompt;
         c.fastLocatorTimeout = !c.fastLocatorTimeout;
         c.siteQuickNoteEnabled = !c.siteQuickNoteEnabled;
         c.siteMergeByDefault = !c.siteMergeByDefault;
         c.screenshotJpegDefault = !c.screenshotJpegDefault;
-        c.macroPrecheckV2 = !c.macroPrecheckV2;
+        c.macroPrecheck = !c.macroPrecheck;
         c.skillAdminAppendEnabled = !c.skillAdminAppendEnabled;
         c.siteTimeoutsEnabled = !c.siteTimeoutsEnabled;
         return c;
@@ -59,7 +59,7 @@ public class BrowserGroupBConfigSwitchesTest {
 
     @Test public void copyAndCopyFromCarryEverySwitch() throws Exception {
         // copyFrom 会把三个开关同步给静态副本（内置技能 / 子 Agent 提示词 / SkillAdmin）：用完改回去，别留给后面的用例
-        boolean prompt = BuiltinSkills.disciplinePromptV2, fast = BuiltinSkills.fastLocatorTimeout, append = SkillAdminTool.appendEnabled;
+        boolean prompt = BuiltinSkills.disciplinePrompt, fast = BuiltinSkills.fastLocatorTimeout, append = SkillAdminTool.appendEnabled;
         try {
         BrowserConfig flipped = of();
         BrowserConfig copy = flipped.copy();
@@ -72,7 +72,7 @@ public class BrowserGroupBConfigSwitchesTest {
             assertEquals("copyFrom 带着走：" + one[0], expected, value(merged, one[0]));
         }
         } finally {
-            BuiltinSkills.disciplinePromptV2 = prompt;
+            BuiltinSkills.disciplinePrompt = prompt;
             BuiltinSkills.fastLocatorTimeout = fast;
             SkillAdminTool.appendEnabled = append;
         }
@@ -102,19 +102,19 @@ public class BrowserGroupBConfigSwitchesTest {
 
     /** 内置技能、browser 子 Agent 的提示词、SkillAdmin 拿不到配置实例：BrowserConfig 把开关同步给它们的静态副本 */
     @Test public void theSwitchesWithoutAConfigInstanceArePublishedFromBrowserConfig() {
-        boolean prompt = BuiltinSkills.disciplinePromptV2, fast = BuiltinSkills.fastLocatorTimeout, append = SkillAdminTool.appendEnabled;
+        boolean prompt = BuiltinSkills.disciplinePrompt, fast = BuiltinSkills.fastLocatorTimeout, append = SkillAdminTool.appendEnabled;
         try {
             BrowserConfig live = new BrowserConfig();
             live.copyFrom(of());
-            assertFalse(BuiltinSkills.disciplinePromptV2);
+            assertFalse(BuiltinSkills.disciplinePrompt);
             assertFalse(BuiltinSkills.fastLocatorTimeout);
             assertFalse(SkillAdminTool.appendEnabled);
             assertFalse("browser 子 Agent 的提示词跟着开关回到 2.4.40 的原文", AgentDefinitions.browser().systemPrompt.contains("浏览器操作纪律"));
             new BrowserConfig().publishGlobals();
-            assertTrue("出厂值同步回去：三个都开着", BuiltinSkills.disciplinePromptV2 && BuiltinSkills.fastLocatorTimeout && SkillAdminTool.appendEnabled);
+            assertTrue("出厂值同步回去：三个都开着", BuiltinSkills.disciplinePrompt && BuiltinSkills.fastLocatorTimeout && SkillAdminTool.appendEnabled);
             assertTrue("出厂值：提示词带操作纪律", AgentDefinitions.browser().systemPrompt.contains("浏览器操作纪律"));
         } finally {
-            BuiltinSkills.disciplinePromptV2 = prompt;
+            BuiltinSkills.disciplinePrompt = prompt;
             BuiltinSkills.fastLocatorTimeout = fast;
             SkillAdminTool.appendEnabled = append;
         }
@@ -122,16 +122,16 @@ public class BrowserGroupBConfigSwitchesTest {
 
     /** 装配工具的时候（带管理器的 BrowserActionTool 建出来）也同步一次：启动时读进来的 tools.json 不用等设置页保存就生效 */
     @Test public void buildingTheBrowserToolsWithAManagerPublishesTheSwitches() {
-        boolean prompt = BuiltinSkills.disciplinePromptV2, fast = BuiltinSkills.fastLocatorTimeout, append = SkillAdminTool.appendEnabled;
+        boolean prompt = BuiltinSkills.disciplinePrompt, fast = BuiltinSkills.fastLocatorTimeout, append = SkillAdminTool.appendEnabled;
         try {
             new BrowserActionTool(new BrowserManager(of()), null, null, null);
-            assertFalse(BuiltinSkills.disciplinePromptV2);
+            assertFalse(BuiltinSkills.disciplinePrompt);
             assertFalse(BuiltinSkills.fastLocatorTimeout);
             assertFalse(SkillAdminTool.appendEnabled);
             new BrowserActionTool(new BrowserManager(new BrowserConfig()), null, null, null);
-            assertTrue(BuiltinSkills.disciplinePromptV2 && BuiltinSkills.fastLocatorTimeout && SkillAdminTool.appendEnabled);
+            assertTrue(BuiltinSkills.disciplinePrompt && BuiltinSkills.fastLocatorTimeout && SkillAdminTool.appendEnabled);
         } finally {
-            BuiltinSkills.disciplinePromptV2 = prompt;
+            BuiltinSkills.disciplinePrompt = prompt;
             BuiltinSkills.fastLocatorTimeout = fast;
             SkillAdminTool.appendEnabled = append;
         }

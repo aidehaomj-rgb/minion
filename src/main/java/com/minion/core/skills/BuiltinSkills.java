@@ -7,16 +7,16 @@ import java.util.List;
 public final class BuiltinSkills {
     private BuiltinSkills() { }
     /**
-     * browser-automation 技能和 browser 子 Agent 的提示词带不带操作纪律（tools.json 的 browser.disciplinePromptV2，出厂 true）。
+     * browser-automation 技能和 browser 子 Agent 的提示词带不带操作纪律（tools.json 的 browser.disciplinePrompt，出厂 true）。
      * 这两个开关由 BrowserConfig 同步过来（技能扫描拿不到配置实例）；测试里可以直接改，用完改回去
      */
-    public static volatile boolean disciplinePromptV2 = true;
+    public static volatile boolean disciplinePrompt = true;
     /** 定位 / 等待类动作的默认超时是不是短超时（tools.json 的 browser.fastLocatorTimeout，出厂 true）：纪律里那句短超时跟着它说实话 */
     public static volatile boolean fastLocatorTimeout = true;
 
-    public static List<Skill> all() { return all(disciplinePromptV2); }
+    public static List<Skill> all() { return all(disciplinePrompt); }
 
-    /** @param discipline browser-automation 的正文带不带操作纪律（browser.disciplinePromptV2）；别的技能不受影响 */
+    /** @param discipline browser-automation 的正文带不带操作纪律（browser.disciplinePrompt）；别的技能不受影响 */
     public static List<Skill> all(boolean discipline) {
         List<Skill> out=new ArrayList<Skill>();
         out.add(skill("visual-design","本地制作清晰的封面、海报、流程图、信息图、数据图表与SVG/PNG；无独立生图模型时使用",

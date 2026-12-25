@@ -1,6 +1,6 @@
 # minion
 
-2026-12-25 发版：**2.4.41**（经典原皮不变；支持 2.4.40 / 2.4.39 / 2.4.38 / 2.4.35（预置与任意正版变体）/ 2.4.33 / 2.4.30–2.4.32 原地直升与回滚；修复重启恢复会话后满屏旧「引导」用户气泡刷屏且助手回复被折叠隐藏的问题，引导改为紧凑胶囊条、每轮保留顶层可见助手正文；[更新说明](docs/V2.4.41-更新说明.md)）。
+2026-12-25 发版：**2.4.41**（经典原皮不变；支持 2.4.40 / 2.4.39 / 2.4.38 / 2.4.35（预置与任意正版变体；合并浏览器对标 P0–P2 全套优化（专属页签租约/按页锁/伪 stale 治理/防白屏回执/面板跟随与解耦/接管统一恢复/URL 脱敏/镜像复用/定位纪律与超时/站点备注免确认/技能小节追加）与内置内网知识库工具自动部署）/ 2.4.33 / 2.4.30–2.4.32 原地直升与回滚；修复重启恢复会话后满屏旧「引导」用户气泡刷屏且助手回复被折叠隐藏的问题，引导改为紧凑胶囊条、每轮保留顶层可见助手正文；[更新说明](docs/V2.4.41-更新说明.md)）。
 
 2026-12-25 发版：**2.4.40**（经典原皮不变；支持 2.4.39 / 2.4.38 / 2.4.35（预置与任意正版变体）/ 2.4.33 / 2.4.30–2.4.32 原地直升与回滚；修复聊天 Markdown 表格第一列被压成一字竖排、其余列过宽的问题，改为按比例分配列宽并正常横排换行；[更新说明](docs/V2.4.40-更新说明.md)）。
 
@@ -389,6 +389,39 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     postActionReadback=true   # 写动作后业务读回（P0-B）：回读 value/checked/选中项或页面回执并在 closedLoop 块标注 verified/uncertain/not_sent；false 恢复基线动作路径
     closedLoopDiagnostics=true   # 浏览器闭环诊断与跨页签保护（P0-B）：默认开，核验页签绑定并产出三态事件；false 关闭新诊断与重观察，审批与接管门禁不变
     agentCursorEnabled=true   # 右侧「浏览器」面板的工作区可视化指针（纯显示开关）：把模型正在做的动作（移动、按下、松开、滚动、输入）画成面板上的一个指针；不动真实鼠标、不改动作本身。false = 关掉，动作事件不再发射、订阅也不启动，指针不画、面板也不再自动切过来；tools.json 只在启动时读，改完要重启 Minion 才生效
+    mirrorFollowModel=true   # 面板下拉/跟随：true=手动下拉只改画面显示不改模型句柄并切手动查看模式；false=回 2.4.40 下拉会改绑句柄的旧逻辑
+    mirrorFallbackFirstTab=false   # 镜像目标失效兜底：false=跟随目标已关闭时不跳到第一个页签（显示提示）；true=恢复找不到就跳第一个页签
+    takeoverPanelUnifiedResume=true   # 面板接管/继续统一分流：true=按空闲/登录暂停/不确定写动作分流恢复；false=回 2.4.40 按钮逻辑
+    auditUrlRedact=true   # 审计 URL 脱敏：true=审计与诊断输出对 query 敏感参数值打 [REDACTED]（支持编码参数名）；false=回原打码口径
+    mirrorReuseConnection=true   # 镜像换页复用连接：true=同端点换 target 用 detach/attach 不重连 WebSocket（失败自动降级重连）；false=每次换页断开重连
+    newTabSwitchDefault=true   # new_tab 默认绑定：true=未显式传 switch 时默认切到新页签并绑定 handle；false=回 2.4.40 默认不切
+    tabMonitorNarrowing=true   # BrowserAction 外层锁收窄：true=扁平连接且内核也收窄时不整段占会话锁；false=回外层 synchronized(session)
+    actionAuditActualTargetUrl=true   # 工具审计目标 URL：true=记动作真实执行页当时的 URL（切回前捕获）；false=回原取值方式
+    disciplinePrompt=true   # ZCode 式操作纪律提示：true=浏览器技能与子 Agent 提示词带快照/唯一 locator/3s/超时刷新不重放纪律；false=回 2.4.40 原文
+    fastLocatorTimeout=true   # 定位短超时：true=未显式传 timeoutMs 的普通定位默认 3000ms；false=回 10000ms
+    siteQuickNoteEnabled=true   # 站点纯备注免确认：true=site_save 的 quickNote 仅追加 notes 且 origin 相符时免确认（安全字段仍强制确认）；false=所有 site_save 都走确认
+    siteMergeByDefault=true   # 站点档案合并：true=paths/selectors 按 key 合并、notes 追加不整表覆盖；false=回整项替换
+    screenshotJpegDefault=false   # 截图默认 JPEG：false=默认仍 PNG（可显式传 format=jpeg）；true=未指定 path 后缀时用 JPEG
+    macroPrecheck=true   # 批量/宏静态预检：true=batch 预检非法步骤与禁用动作、首错即停；false=走旧 batch 校验
+    skillAdminAppendEnabled=true   # 技能小节追加：true=SkillAdmin update 支持 section 按小节追加不覆盖全文；false=回全量覆盖
+    siteTimeoutsEnabled=true   # 站点模块默认超时：true=站点档案 timeouts 在未显式传 timeoutMs 时生效（1000–120000ms）；false=忽略站点超时
+    tabLeaseAutoCreate=true   # 首次专属页自动创建：true=未绑句柄首次用浏览器建专属页而不绑共享 current；false=回首次绑当前页
+    preserveLeaseOnRebind=true   # 重绑保留租约：true=工具重注册/重建句柄时尽量保留原租约绑定；false=重绑按新分配
+    tabLeaseEnforced=true   # 页签租约硬隔离：true=禁止跨会话操作他人租约页；false=不做跨会话租约拒绝
+    maxTabLeases=6   # 页签租约上限（1–32）：控制自动专属页最大数量，防 Win7 内存撑爆
+    lockMode=tabStripe   # 浏览器执行守卫锁模式：tabStripe=只读豁免全局锁、写按条带分锁（忙返回 TAB_BUSY）；globalLegacy=回全局 BROWSER_LOCK
+    sessionMonitorNarrowing=true   # 会话内核锁收窄：true=扁平连接下按目标页上下文收窄同步；false=回内核整段 session 监视器
+    switchTabTouchGlobalCurrent=false   # switchTab 改全局 current：false=会话切页不污染全局共享 current/光标 epoch；true=回旧行为改全局 current
+    scopedPageVersion=true   # 局部观察版本校验：true=按文档代次+目标指纹校验忽略无关 DOM 变化；false=回全串 pageVersion 等号
+    openVerifyContent=true   # 导航非空核验：true=回执带 targetId/落地URL/title/readyState/非空白探测，超时不硬抛诱导重开；false=回旧行为
+    auditActualTargetUrl=true   # 内核审计真实 URL：true=BrowserTool 审计记动作页真实 URL；false=回原审计取值
+    takeoverUnifiedResume=true   # 接管内核统一恢复：true=提供面板恢复入口覆盖 IDLE/登录暂停/不确定写动作；false=内核面板恢复退回旧严格分支
+    takeoverTtlEnforced=false   # 接管 15 分钟过期限制：false=不因超 15 分钟拒绝继续；true=恢复原 15 分钟超时拒继续
+    userTakeoverScope=sessionTabs   # 人工接管范围：sessionTabs=作用当前会话租约页签；browser=回全部页签一起停的旧范围
+    steerGracefulAbort=true   # steer 浏览器软中止：true=先协作停止轮询并停页面加载再硬取消；false=直接 f.cancel(true)
+    steerAbortGraceMs=800   # steer 软中止缓冲毫秒数（0–5000）：先给软收尾的窗口时间，0 等价立即硬中断
+    receiptTimeoutPause=false   # 回执超时挂暂停：false=普通非危险点击回执超时软降级为已执行待核实不挂锁；true=回原超时就挂 pause
+    reliabilityFastTimeout=true   # 可靠性默认定位超时：true=内部默认定位用 3000ms；false=回 10000ms
 
 以上存在 `tools.json` 的浏览器插件段，设置窗「插件与工具」页管理；页面弹窗、允许 / 拒绝站点、危险动作、审计、站点并发锁、下载目录、实时画面收在弹窗的「高级配置」折叠块里（全是出厂值时默认收着，有一项不是默认值就展开）。`config.properties` 里另有 `browser.subagent.auto`（默认 `true`，见下面的「browser 子 Agent」）和 `browser.screencast.fps`（默认 `2`，见下面的「浏览器面板」）。
 

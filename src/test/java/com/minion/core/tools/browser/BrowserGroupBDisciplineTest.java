@@ -120,11 +120,11 @@ public class BrowserGroupBDisciplineTest {
         }
     }
 
-    /** 内置技能：默认（disciplinePromptV2 出厂 true）带纪律；开关关着时是 2.4.40 的原文；别的技能不受影响 */
+    /** 内置技能：默认（disciplinePrompt 出厂 true）带纪律；开关关着时是 2.4.40 的原文；别的技能不受影响 */
     @Test public void theBrowserSkillCarriesTheDisciplineByDefaultAndKeepsTheOldTextWhenSwitchedOff() {
-        boolean before = BuiltinSkills.disciplinePromptV2, fastBefore = BuiltinSkills.fastLocatorTimeout;
+        boolean before = BuiltinSkills.disciplinePrompt, fastBefore = BuiltinSkills.fastLocatorTimeout;
         try {
-            BuiltinSkills.disciplinePromptV2 = true;
+            BuiltinSkills.disciplinePrompt = true;
             BuiltinSkills.fastLocatorTimeout = true;
             Skill v2 = skill(BuiltinSkills.all(), "browser-automation");
             Skill legacy = skill(BuiltinSkills.all(false), "browser-automation");
@@ -148,16 +148,16 @@ public class BrowserGroupBDisciplineTest {
                 assertEquals(on.get(i).description, off.get(i).description);
                 assertEquals(on.get(i).instructions, off.get(i).instructions);
             }
-            BuiltinSkills.disciplinePromptV2 = false;
+            BuiltinSkills.disciplinePrompt = false;
             assertEquals("all() 读的是开关", legacy.instructions, skill(BuiltinSkills.all(), "browser-automation").instructions);
-        } finally { BuiltinSkills.disciplinePromptV2 = before; BuiltinSkills.fastLocatorTimeout = fastBefore; }
+        } finally { BuiltinSkills.disciplinePrompt = before; BuiltinSkills.fastLocatorTimeout = fastBefore; }
     }
 
     /** browser 子 Agent 的提示词：默认带纪律、没有确认通道时做不了什么、用 quickNote 当场记走法；开关关着时是 2.4.40 的原文 */
     @Test public void theBrowserChildPromptCarriesTheDisciplineByDefaultAndKeepsTheOldTextWhenSwitchedOff() {
-        boolean before = BuiltinSkills.disciplinePromptV2, fastBefore = BuiltinSkills.fastLocatorTimeout;
+        boolean before = BuiltinSkills.disciplinePrompt, fastBefore = BuiltinSkills.fastLocatorTimeout;
         try {
-            BuiltinSkills.disciplinePromptV2 = true;
+            BuiltinSkills.disciplinePrompt = true;
             BuiltinSkills.fastLocatorTimeout = true;
             String v2 = AgentDefinitions.browser().systemPrompt, legacy = AgentDefinitions.browser(false).systemPrompt;
             assertTrue(v2, v2.contains("操作纪律（每一条都要遵守）：\n" + BrowserActionTool.disciplineHelp(true)));
@@ -171,9 +171,9 @@ public class BrowserGroupBDisciplineTest {
             assertEquals(AgentDefinitions.BROWSER_TYPE, AgentDefinitions.browser(false).name);
             assertEquals(AgentDefinitions.BROWSER_TOOLS, AgentDefinitions.browser(false).tools);
             assertTrue("有上限意识", v2.length() <= 16 * 1024);
-            BuiltinSkills.disciplinePromptV2 = false;
+            BuiltinSkills.disciplinePrompt = false;
             assertEquals("browser() 读的是开关", legacy, AgentDefinitions.browser().systemPrompt);
-        } finally { BuiltinSkills.disciplinePromptV2 = before; BuiltinSkills.fastLocatorTimeout = fastBefore; }
+        } finally { BuiltinSkills.disciplinePrompt = before; BuiltinSkills.fastLocatorTimeout = fastBefore; }
     }
 
     /** 纪律里那句短超时跟着 browser.fastLocatorTimeout 说实话：开着 3000 毫秒，关着 10000 毫秒 */

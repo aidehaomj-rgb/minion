@@ -23,7 +23,7 @@ import java.util.Set;
 import static org.junit.Assert.*;
 
 /**
- * 2026-12-25 对标优化 B 组 P2-1：batch / flow_run 的静态预检（macroPrecheckV2，precheckAll）和首错即停。
+ * 2026-12-25 对标优化 B 组 P2-1：batch / flow_run 的静态预检（macroPrecheck，precheckAll）和首错即停。
  * 发第一条命令之前先看每一步：动作存不存在、是不是批里不该有的动作、该带 selector 的带没带、写死的 selector 明不明显合法；
  * 有一步不合规就一步都不发。不连 Chrome：等待文字的探测由假 CDP 客户端按测试写的答。
  */
@@ -207,7 +207,7 @@ public class BrowserGroupBBatchPrecheckTest {
         assertFalse(BrowserFlowRunner.obviouslyInvalidSelector(null));
     }
 
-    /** precheckAll=false、或者 browser.macroPrecheckV2=false：只做原有的校验，不合规的步骤跑到那一步才失败（前面的步骤已经执行过） */
+    /** precheckAll=false、或者 browser.macroPrecheck=false：只做原有的校验，不合规的步骤跑到那一步才失败（前面的步骤已经执行过） */
     @Test public void precheckAllFalseAndTheSwitchOffFallBackToTheOldValidation() {
         JsonObject args = batch(wait("s1-done"), step("{\"action\":\"clik\",\"selector\":\"#a\"}"), wait("s4-done"));
         args.addProperty("precheckAll", false);
@@ -220,7 +220,7 @@ public class BrowserGroupBBatchPrecheckTest {
         assertTrue(old.get("error").getAsString(), old.get("error").getAsString().contains("未知 action"));
         assertEquals("首错即停：第 3 步仍然没有发", 0, cdp.probesFor("s4-done"));
         assertFalse("不是预检拒的", old.has("precheck"));
-        config.macroPrecheckV2 = false;
+        config.macroPrecheck = false;
         cdp.forget();
         JsonObject switchedOff = report(tool.execute(batch(wait("s1-done"), step("{\"action\":\"clik\",\"selector\":\"#a\"}"), wait("s4-done"))));
         assertEquals("开关关着：同样是跑到那一步才失败", 2, switchedOff.get("step").getAsInt());

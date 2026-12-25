@@ -124,7 +124,7 @@ public class BrowserConfig {
     /** 审计和回执记动作真正执行的那个页签和它当时的地址（默认 true）；false = 恢复 2.4.40 的取法（调用结束后会话当前页面的地址） */
     public boolean actionAuditActualTargetUrl = true;
     /** browser-automation 技能和 browser 子 Agent 提示词带操作纪律（快照是事实源、定位唯一、短超时、不原样重放等；默认 true）；false = 2.4.40 的原文 */
-    public boolean disciplinePromptV2 = true;
+    public boolean disciplinePrompt = true;
     /** 定位 / 点击 / 等待类动作没带 timeoutMs 时默认 3000 毫秒（默认 true）；false = 恢复 10000 毫秒。显式传了 timeoutMs 和站点档案里的默认超时都优先于它 */
     public boolean fastLocatorTimeout = true;
     /** site_save 的 quickNote：只给已有档案追加备注、而且当前页面就在这个站点上时不用确认卡（默认 true）；false = 所有 site_save 一律走确认 */
@@ -134,7 +134,7 @@ public class BrowserConfig {
     /** 截图默认格式：false（默认）= PNG；true = 没显式传 format、而且 path 不是 .png 结尾时存成 JPEG */
     public boolean screenshotJpegDefault = false;
     /** batch / flow_run 发出第一条命令之前先静态预检每一步（动作合不合法、该带 selector 的带没带、有没有写进批里的副作用动作；默认 true）；false = 只做原有的校验 */
-    public boolean macroPrecheckV2 = true;
+    public boolean macroPrecheck = true;
     /** SkillAdmin 的 update 带 section 时按小节追加、不整篇覆盖（默认 true）；false = 按小节追加不启用，带了 section 直接拒绝 */
     public boolean skillAdminAppendEnabled = true;
     /** 没带 timeoutMs 的动作优先用站点档案里的默认超时（timeouts，默认 true）；false = 忽略档案里的 timeouts */
@@ -209,12 +209,12 @@ public class BrowserConfig {
         c.newTabSwitchDefault = newTabSwitchDefault;
         c.tabMonitorNarrowing = tabMonitorNarrowing;
         c.actionAuditActualTargetUrl = actionAuditActualTargetUrl;
-        c.disciplinePromptV2 = disciplinePromptV2;
+        c.disciplinePrompt = disciplinePrompt;
         c.fastLocatorTimeout = fastLocatorTimeout;
         c.siteQuickNoteEnabled = siteQuickNoteEnabled;
         c.siteMergeByDefault = siteMergeByDefault;
         c.screenshotJpegDefault = screenshotJpegDefault;
-        c.macroPrecheckV2 = macroPrecheckV2;
+        c.macroPrecheck = macroPrecheck;
         c.skillAdminAppendEnabled = skillAdminAppendEnabled;
         c.siteTimeoutsEnabled = siteTimeoutsEnabled;
         c.mirrorFollowModel = mirrorFollowModel;
@@ -270,12 +270,12 @@ public class BrowserConfig {
         this.newTabSwitchDefault = other.newTabSwitchDefault;
         this.tabMonitorNarrowing = other.tabMonitorNarrowing;
         this.actionAuditActualTargetUrl = other.actionAuditActualTargetUrl;
-        this.disciplinePromptV2 = other.disciplinePromptV2;
+        this.disciplinePrompt = other.disciplinePrompt;
         this.fastLocatorTimeout = other.fastLocatorTimeout;
         this.siteQuickNoteEnabled = other.siteQuickNoteEnabled;
         this.siteMergeByDefault = other.siteMergeByDefault;
         this.screenshotJpegDefault = other.screenshotJpegDefault;
-        this.macroPrecheckV2 = other.macroPrecheckV2;
+        this.macroPrecheck = other.macroPrecheck;
         this.skillAdminAppendEnabled = other.skillAdminAppendEnabled;
         this.siteTimeoutsEnabled = other.siteTimeoutsEnabled;
         publishGlobals();
@@ -285,7 +285,7 @@ public class BrowserConfig {
      * 设置页保存（{@link #copyFrom}）和带管理器的 BrowserActionTool 建出来的时候各同步一次。
      */
     public void publishGlobals() {
-        com.minion.core.skills.BuiltinSkills.disciplinePromptV2 = disciplinePromptV2;
+        com.minion.core.skills.BuiltinSkills.disciplinePrompt = disciplinePrompt;
         com.minion.core.skills.BuiltinSkills.fastLocatorTimeout = fastLocatorTimeout;
         com.minion.core.tools.skills.SkillAdminTool.appendEnabled = skillAdminAppendEnabled;
         this.mirrorFollowModel = other.mirrorFollowModel;
