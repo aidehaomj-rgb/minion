@@ -42,22 +42,22 @@ public final class TabSummaryCache {
         private final List<String[]> rows;
         /** 最近一次加载成功的时间（毫秒）；0 = 从没成功过 */
         private final long loadedAtMs;
-        /** 这一份 rows 那次 loader.load() 开始读取的时刻（判断快照里有没有「刚切的目标」必须看它，不能看加载完成时刻） */
-        private final long loadStartedAtMs;
+        /** 这一份 rows 那次 loader.load() 开始时的原子加载序号（不受墙钟粒度影响，严格单调递增） */
+        private final long loadSeq;
         /** 清单现在算不算拿得到：连续失败几次之后是 false（面板显示空清单，不留旧的） */
         private final boolean available;
 
-        private Snapshot(List<String[]> rows, long loadedAtMs, boolean available, long loadStartedAtMs) {
+        private Snapshot(List<String[]> rows, long loadedAtMs, boolean available, long loadSeq) {
             this.rows = rows;
             this.loadedAtMs = loadedAtMs;
             this.available = available;
-            this.loadStartedAtMs = loadStartedAtMs;
+            this.loadSeq = loadSeq;
         }
 
         /** 每项 {targetId, title, url}，顺序同 /json；不可变 */
         public List<String[]> rows() { return rows; }
         public long loadedAtMs() { return loadedAtMs; }
-        public long loadStartedAtMs() { return loadStartedAtMs; }
+        public long loadSeq() { return loadSeq; }
         public boolean available() { return available; }
 
         /** 这份清单现在还能不能当依据判断「某个页签还在不在」 */
@@ -89,6 +89,8 @@ public final class TabSummaryCache {
     private volatile boolean problemReported;
     /** 一共加载过几次（测试 / 诊断） */
     private final java.util.concurrent.atomic.AtomicInteger loads = new java.util.concurrent.atomic.AtomicInteger();
+    /** 每次 loader.load() 开始前的原子序号（从 1 递增；目标切换时记 currentLoadEpoch()，只有序号更大的快照才算切换后开始读的） */
+    private final java.util.concurrent.atomic.AtomicLong loadEpoch = new java.util.concurrent.atomic.AtomicLong();
 
     public TabSummaryCache(Loader loader) {
         if (loader == null) throw new IllegalArgumentException("TabSummaryCache 需要 Loader");
@@ -149,6 +151,9 @@ public final class TabSummaryCache {
     public Snapshot snapshot() { return snapshot; }
 
     public int loads() { return loads.get(); }
+
+    /** 当前已经发出过的加载序号（下一次新加载的序号严格大于它）：给面板判断快照是否晚于某次目标切换开始加载用 */
+    public long currentLoadEpoch() { return loadEpoch.get(); }
 
     /** 面板看得见了：开始刷新（已经在跑就只当催一下）。重复调是幂等的 */
     public void start() {
@@ -232,14 +237,14 @@ public final class TabSummaryCache {
     private void loadOnce(long mine) {
         loading = Thread.currentThread();
         loads.incrementAndGet();
+        long loadSeq = loadEpoch.incrementAndGet();
         try {
-            long loadStarted = System.currentTimeMillis();
             try {
                 List<String[]> rows = copy(loader.load());
                 if (!active || generation != mine) return;   // 停过 / 另起了新线程：这一份不要
                 failures = 0;
                 problemReported = false;
-                publish(rows, System.currentTimeMillis(), true, null, loadStarted);
+                publish(rows, System.currentTimeMillis(), true, null, loadSeq);
             } catch (IOException | RuntimeException problem) {
                 if (!active || generation != mine) return;
                 String why = problem.getMessage() == null || problem.getMessage().trim().isEmpty() ? problem.getClass().getSimpleName() : problem.getMessage().trim();
@@ -248,16 +253,17 @@ public final class TabSummaryCache {
                 Snapshot previous = snapshot;
                 String first = problemReported ? null : why;
                 problemReported = true;
-                publish(previous.rows(), previous.loadedAtMs(), failed < UNAVAILABLE_AFTER, first, previous.loadStartedAtMs());
+                // 失败保留的是旧 rows，序号也沿用旧 rows 的序号：不能因为这次尝试失败就把旧清单伪装成「刚加载的新清单」
+                publish(previous.rows(), previous.loadedAtMs(), failed < UNAVAILABLE_AFTER, first, previous.loadSeq());
             }
         } finally {
             if (loading == Thread.currentThread()) loading = null;   // 旧一代的线程迟到退出时不碰新线程的状态
         }
     }
 
-    private void publish(List<String[]> rows, long loadedAtMs, boolean available, String problem, long loadStartedAtMs) {
+    private void publish(List<String[]> rows, long loadedAtMs, boolean available, String problem, long loadSeq) {
         Snapshot previous = snapshot;
-        Snapshot next = new Snapshot(rows, loadedAtMs, available, loadStartedAtMs);
+        Snapshot next = new Snapshot(rows, loadedAtMs, available, loadSeq);
         snapshot = next;
         boolean changed = previous.available() != available || !sameRows(previous.rows(), rows);
         Listener who = listener;

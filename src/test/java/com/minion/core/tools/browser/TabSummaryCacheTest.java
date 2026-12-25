@@ -224,23 +224,25 @@ public class TabSummaryCacheTest {
         cache.reset();
         assertEquals("换会话：清单从没加载过的状态重新来", 0, cache.rows().size());
         assertEquals(0L, cache.snapshot().loadedAtMs());
-        assertEquals(0L, cache.snapshot().loadStartedAtMs());
+        assertEquals(0L, cache.snapshot().loadSeq());
         eventually("紧接着重新加载", () -> cache.rows().size() == 1);
         cache.stop();
     }
 
-    /** 快照同时记下本次 loader.load() 开始时刻（慢加载下 loadStartedAtMs 早于完成时刻 loadedAtMs），供面板判断清单是否覆盖刚切的目标 */
-    @Test public void snapshotRecordsWhenThisLoadStartedNotOnlyWhenItFinished() throws Exception {
-        long startedAt = System.currentTimeMillis();
-        TabSummaryCache cache = new TabSummaryCache(() -> {
-            try { Thread.sleep(120); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            return Arrays.asList(new String[][]{{"T-1", "t", "u"}});
-        });
+    /** 快照带本次加载开始时的原子 loadSeq（严格大于目标切换时记下的 currentLoadEpoch 才算切换后开始加载的，且不靠墙钟毫秒粒度） */
+    @Test public void snapshotLoadSeqAdvancesStrictlyForEachNewLoad() throws Exception {
+        final java.util.concurrent.atomic.AtomicInteger version = new java.util.concurrent.atomic.AtomicInteger(1);
+        TabSummaryCache cache = new TabSummaryCache(() -> Arrays.asList(new String[][]{{"T-" + version.get(), "t", "u"}}));
         cache.start();
-        eventually("加载完成", () -> cache.snapshot().available() && cache.rows().size() == 1);
-        long ls = cache.snapshot().loadStartedAtMs(), lm = cache.snapshot().loadedAtMs();
-        assertTrue("记录的是本次 load 开始时刻", ls >= startedAt - 50 && ls <= lm);
-        assertTrue("慢加载下开始时刻早于完成时刻至少 100ms（实际差 " + (lm - ls) + "ms）", lm - ls >= 100);
+        eventually("第一次加载", () -> cache.snapshot().available() && cache.rows().size() == 1);
+        long firstSeq = cache.snapshot().loadSeq();
+        assertTrue(firstSeq > 0);
+        long epochAtSwitch = cache.currentLoadEpoch();
+        assertEquals("第一次加载的快照序号不大于切换时记的 epoch（不会被误当新清单）", true, firstSeq <= epochAtSwitch);
+        version.set(2);
+        cache.refresh();
+        eventually("第二次加载", () -> cache.snapshot().loadSeq() > epochAtSwitch && "T-2".equals(cache.rows().get(0)[0]));
+        assertTrue(cache.snapshot().loadSeq() > firstSeq);
         cache.stop();
     }
 

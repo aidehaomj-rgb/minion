@@ -226,7 +226,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private volatile boolean targetGone;
     /** 下面两个只在 displayLock 里读写：解析时这个目标是什么时候成为要看的目标的——清单比它还旧时不能据此说「已经不在了」 */
     private String lastWant = "";
-    private long wantSince = 0L;
+    private long wantSinceEpoch = 0L;
     private final Object displayLock = new Object();
     /** 旧下拉逻辑给句柄绑页签的口子（测试换成计数的）：只在 mirrorFollowModel=false 的回退分支里用 */
     interface TabBinder { void bind(BrowserTabHandle handle, String targetId); }
@@ -621,7 +621,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             followHint = "";
             hintOwnTarget = "";
             lastWant = "";
-            wantSince = 0L;
+            wantSinceEpoch = 0L;
         }
         lastObservedTarget = "";
         modelTargetId = "";
@@ -676,7 +676,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             followHint = "";
             hintOwnTarget = "";
             lastWant = "";
-            wantSince = 0L;
+            wantSinceEpoch = 0L;
             displayTargetId = model.isEmpty() ? null : model;   // 先对齐到上一次解析到的模型目标，镜像线程紧接着重查
         }
         targetGone = false;
@@ -900,11 +900,12 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         boolean gone, wasGone = targetGone;
         synchronized (displayLock) {
             long now = System.currentTimeMillis();
-            if (!preferred.equals(lastWant)) { lastWant = preferred; wantSince = now; }
+            if (!preferred.equals(lastWant)) { lastWant = preferred; wantSinceEpoch = tabCache.currentLoadEpoch(); }
             TabSummaryCache.Snapshot list = tabCache.snapshot();
-            // 清单必须在「本次想要这个目标之后开始读取」才算包含新目标（loadStartedAtMs，不是加载完成时刻 loadedAtMs：慢加载中途读旧清单会在完成后伪装成新快照）；
-            // 太久没刷新成功（缓存线程在等会话的锁）也不算数
-            boolean known = list.loadStartedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
+            // 快照新鲜度看原子加载序号（不靠墙钟毫秒粒度）：要么清单里已经含目标，要么是本次想要目标之后才开始的那一轮加载（loadSeq 严格大于切换时 epoch）。
+            // 目标切换前开始、切换后才结束的慢加载（序号不大于 wantSinceEpoch）拿不到 known，不能拿旧清单把刚切的目标误判成「已关闭」。
+            boolean known = list.known(now, FRESH_LIST_MS)
+                    && (!specified || containsRowTarget(list.rows(), preferred) || list.loadSeq() > wantSinceEpoch);
             resolved = pickMirrorTarget(preferred, specified, known ? list.rows() : null, fallbackFirstTabOn(m));
             gone = specified && resolved == null;
             // 跟随时 displayTargetId 就是画面此刻看的那一页：要跟的页签，或者没指定目标时取到的列表第一个有效页
@@ -931,9 +932,10 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         boolean gone, wasGone = targetGone;
         synchronized (displayLock) {
             long now = System.currentTimeMillis();
-            if (!preferred.equals(lastWant)) { lastWant = preferred; wantSince = now; }
+            if (!preferred.equals(lastWant)) { lastWant = preferred; wantSinceEpoch = tabCache.currentLoadEpoch(); }
             TabSummaryCache.Snapshot list = tabCache.snapshot();
-            boolean known = list.loadStartedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
+            boolean known = list.known(now, FRESH_LIST_MS)
+                    && (!specified || containsRowTarget(list.rows(), preferred) || list.loadSeq() > wantSinceEpoch);
             resolved = pickMirrorTarget(preferred, specified, known ? list.rows() : null, fallbackFirstTabOn(m));
             gone = specified && resolved == null;
         }
@@ -989,6 +991,12 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             return fallbackFirstTab ? firstTab(summaries) : null;
         }
         return summaries == null ? null : firstTab(summaries);
+    }
+
+    private static boolean containsRowTarget(List<String[]> rows, String preferred) {
+        if (preferred == null || preferred.isEmpty() || rows == null) return false;
+        for (String[] row : rows) if (row != null && row.length > 0 && preferred.equals(row[0] == null ? null : row[0].trim())) return true;
+        return false;
     }
 
     private static String firstTab(List<String[]> summaries) {
