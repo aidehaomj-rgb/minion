@@ -92,6 +92,7 @@ import java.util.function.Supplier;
  * <p>看哪一页（浏览器对标 P0-5，2026-12-25）：默认「跟随模型」——画面跟着模型（这个会话和它派出的浏览器子 Agent）正在操作的页签走，
  * 模型 open / switch_tab / 新开页签，这里自动跟。用户在下拉里手动选一个页签只是想看一眼：只改画面看哪一页，进入「手动查看」，
  * <b>绝不改模型工具的页签句柄</b>；状态行写明「正在手动查看：…（模型仍在原标签操作）」，点「恢复跟随」回到跟随。
+ * 手动查看别的页签时，面板自己的地址栏 / 后退 / 前进 / 刷新 / 截图落在正在看的那一页上（一次性的临时句柄），模型的光标不画在这张画面上。
  * 跟着 / 看着的那个页签被关掉了：不拿列表里第一个页签顶上，状态行说明目标页签已关闭。
  * tools.json 的 {@code browser.mirrorFollowModel=false} 恢复 2.4.40 的旧下拉逻辑（有句柄时手动选页签会改绑模型的句柄），
  * {@code browser.mirrorFallbackFirstTab=true} 恢复找不到就跳第一个页签。</p>
@@ -266,7 +267,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 手动查看（或者跟着的页签没了）时才出来：点了回到跟随模型。平时不占位置 */
     private final Button followButton = new Button("恢复跟随");
     /** 内核要用户明确选一下时才出现的一行（只在用户点了「继续」之后）：不弹窗口、不抢焦点 */
-    private final HBox choiceBar = new HBox(8);
+    private final FlowPane choiceBar = new FlowPane(6, 4);
     private final Label choiceLabel = new Label();
     private final Button choicePrimary = new Button();
     private final Button choiceSecondary = new Button();
@@ -716,12 +717,15 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         startMirror();   // startMirror 对已在跑的镜像只 poke；停了或没建则启动。targetId 变了 BrowserMirror 会换连接重附着
     }
 
-    /** 界面线程：地址栏「打开」。无模型句柄但有显示目标时，用一次性临时句柄只在那一个页签上导航（不动模型句柄、不改会话默认当前页） */
+    /**
+     * 界面线程：地址栏「打开」。有模型句柄、而且画面看的就是它绑的那一页时照旧走句柄；无模型句柄、或者手动查看看的是别的页签时，
+     * 用一次性临时句柄只在那一个页签上导航（不动模型句柄、不改会话默认当前页）——用户看着 B 页输入地址，开的就该是 B 页。
+     */
     private void openAddress() {
         final String url = address.getText();
         BrowserManager manager = managers.get();
         BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
-        if (handle != null) { runInSession("打开", false, s -> s.open(url)); return; }
+        if (handle != null && !viewingAnotherTab(handle)) { runInSession("打开", false, s -> s.open(url)); return; }
         final String target = displayTargetId;
         calls.execute(() -> {
             try {
@@ -885,6 +889,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         if (m == null) return null;
         tabCache.refresh();                       // 不等：清单在缓存线程上刷，刷到了缓存会催镜像重查
         String sid = sessionId;
+        if (!followModelOn(m)) return resolveLegacyTarget(m, sid);
         String model = sid == null ? "" : followTarget(m, sid);
         boolean modelMoved = !model.equals(modelTargetId);
         modelTargetId = model;
@@ -909,6 +914,30 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             runOnFx(this::render);
             if (locked && modelMoved) refreshCursorRule();
         }
+        return resolved;
+    }
+
+    /**
+     * 2.4.40 的解析（tools.json 的 browser.mirrorFollowModel=false 时才走）：显示覆盖（下拉选的 / 自动展开给的）优先，
+     * 其次句柄绑的页签、会话当前的页签；显示覆盖不由这里改写（一直压着模型的目标，直到换会话）。清单同样读缓存快照。
+     */
+    private String resolveLegacyTarget(BrowserManager m, String sid) {
+        String override = displayTargetId;
+        String fallback = sid == null ? "" : m.mirrorTargetId(sid);
+        String preferred = override != null && !override.trim().isEmpty() ? override.trim() : fallback == null ? "" : fallback.trim();
+        boolean specified = !preferred.isEmpty();
+        String resolved;
+        boolean gone, wasGone = targetGone;
+        synchronized (displayLock) {
+            long now = System.currentTimeMillis();
+            if (!preferred.equals(lastWant)) { lastWant = preferred; wantSince = now; }
+            TabSummaryCache.Snapshot list = tabCache.snapshot();
+            boolean known = list.loadedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
+            resolved = pickMirrorTarget(preferred, specified, known ? list.rows() : null, fallbackFirstTabOn(m));
+            gone = specified && resolved == null;
+        }
+        targetGone = gone;
+        if (gone != wasGone) runOnFx(this::render);
         return resolved;
     }
 
@@ -1554,7 +1583,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 BrowserSession session = manager == null ? null : manager.session();
                 if (session == null) { say(what + "：浏览器插件没有配置"); return; }
                 if (needsOpenPage && session.currentTabId().isEmpty()) { say(what + "：还没有打开任何页面（先在地址栏里打开一个）"); return; }
-                BrowserTabHandle handle = sessionId == null ? null : manager.tabHandle(sessionId);
+                BrowserTabHandle handle = actingHandle(manager);
                 String out = session.asUser(() -> handle == null ? action.run(session)
                         : session.withHandle(handle, () -> action.run(session)));
                 say(what + "：" + firstLine(out));
@@ -1567,6 +1596,25 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
      * （tools.json 的 browser.takeoverPanelUnifiedResume=false 时走下面 2.4.40 的旧逻辑）。界面线程只发请求：
      * 点击瞬间先把光标桥闩上、清屏（纯界面内存），内核调用在接管那条线程上。
      */
+    /**
+     * 后退 / 前进 / 刷新 / 截图 / 地址栏落在哪个页签上：跟随时是模型句柄（没句柄 = 会话当前页，和以前一样）；
+     * 手动查看看的是别的页签时落在正在看的那一页上——用一次性的临时句柄，不动模型的句柄（和下拉选页签一个规矩）。
+     */
+    private BrowserTabHandle actingHandle(BrowserManager manager) {
+        BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
+        if (!viewingAnotherTab(handle)) return handle;
+        BrowserTabHandle temporary = new BrowserTabHandle();
+        temporary.bind(displayTargetId);
+        return temporary;
+    }
+
+    /** 手动查看模式下，画面看的是不是模型句柄绑的那一页以外的页签 */
+    private boolean viewingAnotherTab(BrowserTabHandle handle) {
+        String viewing = displayTargetId == null ? "" : displayTargetId;
+        return displayMode == DisplayMode.MANUAL_LOCKED && !viewing.isEmpty()
+                && (handle == null || !handle.bound() || !viewing.equals(handle.targetId()));
+    }
+
     private void takeover(final boolean takeOverNow) {
         if (!unifiedResumeOn()) { takeoverLegacy(takeOverNow); return; }
         say(takeOverNow ? TAKEOVER_PENDING_TEXT : RESUME_PENDING_TEXT);
@@ -1653,8 +1701,14 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         if (!plan.callKernel) { say(plan.message); return; }
         if (plan.askFirst) { final ResumePlan waiting = plan; runOnFx(() -> offerChoice(waiting)); return; }
         JsonObject result = takeoverGateway.resume(session, tab, plan.resolution);
-        if (plan.confirmAfterRefusal && needsConfirm(result)) { final ResumePlan waiting = plan; runOnFx(() -> offerChoice(waiting)); return; }
-        finishResume(plan, result, takeoverGateway.status(session, tab));
+        JsonObject after = takeoverGateway.status(session, tab);
+        // 登录暂停：内核没直接放行（挡回来了，或者说处理了、页签却还停在登录暂停上）——让用户明确确认一次「已登录」
+        if (plan.confirmAfterRefusal && (needsConfirm(result) || PAUSED_LOGIN.equals(stateOf(after)))) {
+            final ResumePlan waiting = plan;
+            runOnFx(() -> offerChoice(waiting));
+            return;
+        }
+        finishResume(plan, result, after);
     }
 
     /** 用户在面板上选了（已执行 / 未执行 / 已登录）之后：按选的口径再调一次内核 */
@@ -1838,7 +1892,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 Path dir = Paths.get(workspace.workDir()).resolve("browser-downloads").toAbsolutePath().normalize();
                 Files.createDirectories(dir);
                 Path file = dir.resolve("面板截图-" + new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date()) + ".png");
-                BrowserTabHandle handle = sessionId == null ? null : manager.tabHandle(sessionId);
+                BrowserTabHandle handle = actingHandle(manager);
                 String out = session.asUser(() -> handle == null ? session.screenshot(file.toString(), false)
                         : session.withHandle(handle, () -> session.screenshot(file.toString(), false)));
                 say("截图：" + firstLine(out));
@@ -1923,7 +1977,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     Button showWindowButton() { return showWindow; }
     /** 测试看得到：「恢复跟随」、内核要用户选一下时那一行、页签清单缓存 */
     Button followButton() { return followButton; }
-    HBox choiceBarBox() { return choiceBar; }
+    FlowPane choiceBarBox() { return choiceBar; }
     Label choiceLabelBox() { return choiceLabel; }
     Button choicePrimaryButton() { return choicePrimary; }
     Button choiceSecondaryButton() { return choiceSecondary; }

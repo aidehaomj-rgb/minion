@@ -85,6 +85,8 @@ public class BrowserDockPaneFollowFxTest {
     private static class FakeSession extends BrowserSession {
         volatile String[][] rows = {};
         volatile boolean takenOver, resumeFails;
+        /** 面板上用户亲手点的动作落在了哪个页签、开了什么地址 */
+        volatile String lastHandleTarget, openedUrl, refreshedOn;
         final AtomicInteger sessionPauses = new AtomicInteger();
         final AtomicInteger sessionResumes = new AtomicInteger();
         final List<String> pauseThreads = Collections.synchronizedList(new ArrayList<String>());
@@ -95,7 +97,12 @@ public class BrowserDockPaneFollowFxTest {
         }
         @Override public List<String[]> tabSummaries() { return Arrays.asList(rows); }
         @Override public synchronized String currentTabId() { return "T-A"; }
-        @Override public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException { return call.run(); }
+        @Override public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException {
+            if (handle != null && handle.bound()) lastHandleTarget = handle.targetId();
+            return call.run();
+        }
+        @Override public synchronized String open(String url) { openedUrl = url; return "已打开: " + url; }
+        @Override public synchronized String refresh() { refreshedOn = lastHandleTarget; return "已刷新"; }
         @Override public synchronized JsonObject pauseForUserTakeover() {
             sessionPauses.incrementAndGet();
             pauseThreads.add(Thread.currentThread().getName());
@@ -327,6 +334,33 @@ public class BrowserDockPaneFollowFxTest {
     }
 
     /** 跟随模式下没人碰面板，模型 switch_tab / 新开页签，画面自动跟过去 */
+    /** 面板上用户亲手点的动作落在哪一页：跟随时是模型句柄绑的那一页（和以前一样）；手动查看看的是别的页签时，落在正在看的那一页上
+     *  （一次性的临时句柄），模型的句柄不动 */
+    @Test public void whileViewingAnotherTabThePanelsOwnActionsLandOnTheTabBeingViewed() throws Exception {
+        PanelManager manager = new PanelManager(TWO_TABS);
+        manager.handle.bind("T-A");
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        shownWith(pane, 2);
+
+        click(pane, "刷新");
+        eventually(() -> "T-A".equals(manager.fake.refreshedOn));
+        fx(() -> { ((javafx.scene.control.TextField) pane.lookup(".text-field")).setText("http://a/next"); return null; });
+        click(pane, "打开");
+        eventually(() -> "http://a/next".equals(manager.fake.openedUrl));
+        assertEquals("跟随时：落在模型句柄绑的那一页", "T-A", manager.fake.lastHandleTarget);
+
+        pickDropdown(pane, 1);   // 手动看 B 页，模型的句柄还在 A 页
+        manager.fake.refreshedOn = "";
+        click(pane, "刷新");
+        eventually(() -> "T-B".equals(manager.fake.refreshedOn));
+        fx(() -> { ((javafx.scene.control.TextField) pane.lookup(".text-field")).setText("http://b/next"); return null; });
+        click(pane, "打开");
+        eventually(() -> "http://b/next".equals(manager.fake.openedUrl));
+        assertEquals("地址开在正在看的那一页", "T-B", manager.fake.lastHandleTarget);
+        assertEquals("模型的句柄没被碰", "T-A", manager.handle.targetId());
+    }
+
     @Test public void followModeTracksTheModelsTabWithoutAnyoneTouchingThePanel() throws Exception {
         PanelManager manager = new PanelManager(TWO_TABS);
         manager.handle.bind("T-A");
@@ -625,6 +659,24 @@ public class BrowserDockPaneFollowFxTest {
         eventually(() -> status(pane).contains("已确认登录：模型可以接着操作浏览器"));
         assertEquals(Arrays.asList("", "confirm_login"), gateway.resumes);
         eventually(() -> !fx(() -> pane.choiceBarBox().isVisible()));
+    }
+
+    /** 内核回「处理了」、页签却还停在登录暂停上（它要的就是用户明确确认）：照样让人点「已登录，继续」 */
+    @Test public void aLoginPauseTheKernelClaimsToHandleButLeavesInPlaceStillAsksTheUser() throws Exception {
+        PanelManager manager = new PanelManager(TWO_TABS);
+        FakeGateway gateway = new FakeGateway();
+        gateway.current = view(PAUSED_LOGIN, true);
+        gateway.answer = result(true, "需要用户明确确认已经登录", PAUSED_LOGIN);
+        BrowserDockPane pane = paneWithGateway(gateway, manager);
+
+        click(pane, "继续");
+        eventually(() -> fx(() -> pane.choiceBarBox().isVisible()));
+        assertEquals(Arrays.asList(""), gateway.resumes);
+        gateway.answer = result(true, "", IDLE);
+        gateway.afterSuccess = view(IDLE, true);
+        click(pane, "已登录，继续");
+        eventually(() -> status(pane).contains("已确认登录：模型可以接着操作浏览器"));
+        assertEquals(Arrays.asList("", "confirm_login"), gateway.resumes);
     }
 
     @Test public void aLoginPauseThatTheKernelResumesDirectlyNeedsNoQuestion() throws Exception {

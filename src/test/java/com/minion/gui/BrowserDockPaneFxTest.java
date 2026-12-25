@@ -432,6 +432,36 @@ public class BrowserDockPaneFxTest {
      * 「接管」「继续」（默认，浏览器对标 P0-6）：按当前会话走管理器的接管入口，只置位一次；继续按内核真实的状态来——
      * 都在后台线程上调（不占界面线程），结果或报错进状态行。
      */
+    /**
+     * 回退开关（browser.mirrorFollowModel=false）下没有模型句柄的会话：2.4.40 的「显示覆盖」逻辑原样回来——下拉选的页签直接是画面
+     * 看的那一页（一直压着，直到换会话），提示文案也是旧的；覆盖指向的页签被关掉了，按 browser.mirrorFallbackFirstTab 决定
+     * 是拿列表第一个顶上（旧行为）还是说明原因。
+     */
+    @Test public void withTheFollowSwitchOffAndNoModelHandleTheOldDisplayOverrideLogicIsBack() throws Exception {
+        FamilyBrowserManager manager = new FamilyBrowserManager(new String[][]{
+                {"T-YQ", "云擎", "http://yq.bigdata.h/"}, {"T-other", "其它页", "http://other/"}});
+        manager.config().mirrorFollowModel = false;
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        fx(() -> { pane.setSession("s-main"); pane.panelShown(); return null; });
+        eventually("页签清单进了下拉框", () -> fx(() -> pane.tabBox().getItems().size()) == 2);
+
+        pickDropdown(pane, 0);
+        assertEquals("T-YQ", pane.displayTargetId());
+        assertEquals("没有模型句柄也不用改任何句柄", null, manager.tabHandle("s-main"));
+        assertEquals("T-YQ", fx(() -> pane.resolveMirrorTarget()));
+        eventually("旧的提示文案", () -> status(pane).contains("已切到页签：云擎") && status(pane).contains("仅查看画面；模型工具绑定不变"));
+        assertEquals("回退模式下没有「手动查看」", BrowserDockPane.DisplayMode.FOLLOW_MODEL, fx(() -> pane.displayMode()));
+
+        // 覆盖指向的页签被关掉了：默认说明原因、不冒充；另一个开关才拿列表第一个顶上（2.4.39 / 2.4.40 的兜底）
+        fx(() -> { pane.setSessionForDisplay("s-main", "T-GONE"); return null; });
+        eventually("T-GONE", () -> pane.resolveMirrorTarget() == null);
+        assertTrue(status(pane), status(pane).contains(BrowserDockPane.GONE_FOLLOWING_TEXT));
+        manager.config().mirrorFallbackFirstTab = true;
+        assertEquals("T-YQ", pane.resolveMirrorTarget());
+        assertEquals("覆盖本身还在（旧行为：一直压着，直到换会话）", "T-GONE", pane.displayTargetId());
+    }
+
     @Test public void takeOverAndContinueGoThroughTheKernelOffTheFxThread() throws Exception {
         RecordingManager manager = new RecordingManager(new String[0][0]);
         RecordingMirrors mirrors = new RecordingMirrors();
