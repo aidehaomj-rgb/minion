@@ -42,18 +42,22 @@ public final class TabSummaryCache {
         private final List<String[]> rows;
         /** 最近一次加载成功的时间（毫秒）；0 = 从没成功过 */
         private final long loadedAtMs;
+        /** 这一份 rows 那次 loader.load() 开始读取的时刻（判断快照里有没有「刚切的目标」必须看它，不能看加载完成时刻） */
+        private final long loadStartedAtMs;
         /** 清单现在算不算拿得到：连续失败几次之后是 false（面板显示空清单，不留旧的） */
         private final boolean available;
 
-        private Snapshot(List<String[]> rows, long loadedAtMs, boolean available) {
+        private Snapshot(List<String[]> rows, long loadedAtMs, boolean available, long loadStartedAtMs) {
             this.rows = rows;
             this.loadedAtMs = loadedAtMs;
             this.available = available;
+            this.loadStartedAtMs = loadStartedAtMs;
         }
 
         /** 每项 {targetId, title, url}，顺序同 /json；不可变 */
         public List<String[]> rows() { return rows; }
         public long loadedAtMs() { return loadedAtMs; }
+        public long loadStartedAtMs() { return loadStartedAtMs; }
         public boolean available() { return available; }
 
         /** 这份清单现在还能不能当依据判断「某个页签还在不在」 */
@@ -80,7 +84,7 @@ public final class TabSummaryCache {
     private volatile boolean wake;
     /** 每起一个新线程加一：停过再起之后，旧线程手里那一份迟到的结果不要 */
     private long generation;
-    private volatile Snapshot snapshot = new Snapshot(Collections.<String[]>emptyList(), 0L, false);
+    private volatile Snapshot snapshot = new Snapshot(Collections.<String[]>emptyList(), 0L, false, 0L);
     private volatile int failures;
     private volatile boolean problemReported;
     /** 一共加载过几次（测试 / 诊断） */
@@ -196,7 +200,7 @@ public final class TabSummaryCache {
             generation++;
             failures = 0;
             problemReported = false;
-            snapshot = new Snapshot(Collections.<String[]>emptyList(), 0L, false);
+            snapshot = new Snapshot(Collections.<String[]>emptyList(), 0L, false, 0L);
             worker = null;   // 旧 worker 看到 generation 变了会自己退；refresh 按新代次另起线程
         }
         refresh();
@@ -229,12 +233,13 @@ public final class TabSummaryCache {
         loading = Thread.currentThread();
         loads.incrementAndGet();
         try {
+            long loadStarted = System.currentTimeMillis();
             try {
                 List<String[]> rows = copy(loader.load());
                 if (!active || generation != mine) return;   // 停过 / 另起了新线程：这一份不要
                 failures = 0;
                 problemReported = false;
-                publish(rows, System.currentTimeMillis(), true, null);
+                publish(rows, System.currentTimeMillis(), true, null, loadStarted);
             } catch (IOException | RuntimeException problem) {
                 if (!active || generation != mine) return;
                 String why = problem.getMessage() == null || problem.getMessage().trim().isEmpty() ? problem.getClass().getSimpleName() : problem.getMessage().trim();
@@ -243,16 +248,16 @@ public final class TabSummaryCache {
                 Snapshot previous = snapshot;
                 String first = problemReported ? null : why;
                 problemReported = true;
-                publish(previous.rows(), previous.loadedAtMs(), failed < UNAVAILABLE_AFTER, first);
+                publish(previous.rows(), previous.loadedAtMs(), failed < UNAVAILABLE_AFTER, first, previous.loadStartedAtMs());
             }
         } finally {
             if (loading == Thread.currentThread()) loading = null;   // 旧一代的线程迟到退出时不碰新线程的状态
         }
     }
 
-    private void publish(List<String[]> rows, long loadedAtMs, boolean available, String problem) {
+    private void publish(List<String[]> rows, long loadedAtMs, boolean available, String problem, long loadStartedAtMs) {
         Snapshot previous = snapshot;
-        Snapshot next = new Snapshot(rows, loadedAtMs, available);
+        Snapshot next = new Snapshot(rows, loadedAtMs, available, loadStartedAtMs);
         snapshot = next;
         boolean changed = previous.available() != available || !sameRows(previous.rows(), rows);
         Listener who = listener;

@@ -902,8 +902,9 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             long now = System.currentTimeMillis();
             if (!preferred.equals(lastWant)) { lastWant = preferred; wantSince = now; }
             TabSummaryCache.Snapshot list = tabCache.snapshot();
-            // 清单比这个目标还旧（页签是刚打开的、还没列进来）时不拿它下结论；太久没刷新成功（缓存线程在等会话的锁）也不算数
-            boolean known = list.loadedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
+            // 清单必须在「本次想要这个目标之后开始读取」才算包含新目标（loadStartedAtMs，不是加载完成时刻 loadedAtMs：慢加载中途读旧清单会在完成后伪装成新快照）；
+            // 太久没刷新成功（缓存线程在等会话的锁）也不算数
+            boolean known = list.loadStartedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
             resolved = pickMirrorTarget(preferred, specified, known ? list.rows() : null, fallbackFirstTabOn(m));
             gone = specified && resolved == null;
             // 跟随时 displayTargetId 就是画面此刻看的那一页：要跟的页签，或者没指定目标时取到的列表第一个有效页
@@ -932,7 +933,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             long now = System.currentTimeMillis();
             if (!preferred.equals(lastWant)) { lastWant = preferred; wantSince = now; }
             TabSummaryCache.Snapshot list = tabCache.snapshot();
-            boolean known = list.loadedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
+            boolean known = list.loadStartedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
             resolved = pickMirrorTarget(preferred, specified, known ? list.rows() : null, fallbackFirstTabOn(m));
             gone = specified && resolved == null;
         }
