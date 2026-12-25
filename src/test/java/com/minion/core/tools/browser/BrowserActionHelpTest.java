@@ -61,7 +61,8 @@ public class BrowserActionHelpTest {
         JsonObject defaultHelp = parseHelp(tool.execute(args("help", null)));
         assertEquals("all", defaultHelp.get("topic").getAsString());
         String all = defaultHelp.get("help").getAsString();
-        for (String block : new String[]{BrowserActionTool.HELP_OVERVIEW, BrowserActionTool.FORM_HELP,
+        // 2026-12-25 对标优化（B 组）：新增的 discipline 主题也在 all 里
+        for (String block : new String[]{BrowserActionTool.HELP_OVERVIEW, BrowserActionTool.DISCIPLINE_HELP, BrowserActionTool.FORM_HELP,
                 BrowserActionTool.WAIT_HELP, BrowserActionTool.EXPORT_HELP, BrowserActionTool.SITE_HELP,
                 BrowserActionTool.FLOW_HELP, BrowserActionTool.VISUAL_HELP, BrowserActionTool.SNAPSHOT_HELP,
                 BrowserActionTool.CONTENT_HELP, BrowserActionTool.POLICY_HELP, BrowserActionTool.LOGIN_HELP,

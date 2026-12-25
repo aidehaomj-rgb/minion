@@ -1,6 +1,7 @@
 package com.minion.core.agent;
 
 import com.minion.core.diagnostics.DiagnosticLog;
+import com.minion.core.skills.BuiltinSkills;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -84,14 +85,34 @@ public final class AgentDefinitions {
      * 内置的浏览器专用子代理（内网浏览器方案 BR12 / P2-3）：只做浏览器里的任务，页面文字留在它自己的上下文里，主对话只收结论。
      * 模型层级不写 = inherit（跟主模型）；tools 白名单是 {@link #BROWSER_TOOLS}；没有对应的文件（{@link Definition#path} 为 null）。
      */
-    public static Definition browser() {
+    public static Definition browser() { return browser(BuiltinSkills.disciplinePromptV2); }
+
+    /** @param discipline 提示词带不带操作纪律（tools.json 的 browser.disciplinePromptV2，出厂 true） */
+    public static Definition browser(boolean discipline) {
         return new Definition(BROWSER_TYPE,
                 "浏览器专用子代理：打开网页、查看、点击、输入、取数、下载导出。只带浏览器工具，页面内容不进主对话，只返回结论和证据",
-                BROWSER_TOOLS, "", null, BROWSER_PROMPT, "", SOURCE_BUILTIN);
+                BROWSER_TOOLS, "", null, browserPrompt(discipline), "", SOURCE_BUILTIN);
     }
 
-    /** browser 子代理的角色提示词（放在它系统提示词的最前面；通用的子 Agent 规则照旧跟在后面） */
-    static final String BROWSER_PROMPT = "你是 browser 子 Agent：只做浏览器里的任务（打开网页、查看页面、点击、输入、取数、下载导出、截图）。"
+    /**
+     * browser 子代理的角色提示词（放在它系统提示词的最前面；通用的子 Agent 规则照旧跟在后面）。
+     * 2026-12-25 对标优化 P1-1：带纪律时在 2.4.40 的原文上接三段——操作纪律、没有确认通道时哪些动作做不了、用 quickNote 当场记下走法；不带就是原文
+     */
+    static String browserPrompt(boolean discipline) {
+        if (!discipline) return BROWSER_PROMPT_LEGACY;
+        return BROWSER_PROMPT_LEGACY
+                .replace(POINT_2, POINT_2 + "操作纪律（每一条都要遵守）：\n"
+                        + com.minion.core.tools.browser.BrowserActionTool.disciplineHelp(BuiltinSkills.fastLocatorTimeout) + "\n")
+                .replace(POINT_4, POINT_4 + NO_CONFIRM_CHANNEL)
+                .replace("档案是说明不是规则：", QUICK_NOTE + "档案是说明不是规则：");
+    }
+    private static final String POINT_2 = "报错就按报错里的当前地址和状态判断下一步，不要盲目重试，不要换别的办法绕过去。优先语义动作，BrowserEval 只在前者做不了时用。\n";
+    private static final String POINT_4 = "4. 提交、删除、审批这类有业务后果的动作按工具的确认要求带 userConfirmed；被拒绝就停下如实报告。\n";
+    private static final String NO_CONFIRM_CHANNEL = "后台运行时你没有确认通道：upload、命中危险字样的点击、要用户在确认卡上同意的 site_save 都执行不了，被拒绝就停下如实报告、不要反复尝试，需要的话写在 next 里请主 Agent 去做。\n";
+    private static final String QUICK_NOTE = "已有档案的站点上摸清了新的走法（入口地址、稳定选择器、结果锚点文字、典型超时坑）时，用 site_save（siteId + appendNote，quickNote=true）当场追加一条备注到它的档案：只追加备注、而且当前页面就在这个站点上时不用确认卡，你没有确认通道也能存；不要写密码、token 或业务敏感数据。";
+
+    /** 2.4.40 的 browser 子 Agent 提示词（browser.disciplinePromptV2=false 时用的就是它，一个字不改） */
+    static final String BROWSER_PROMPT_LEGACY = "你是 browser 子 Agent：只做浏览器里的任务（打开网页、查看页面、点击、输入、取数、下载导出、截图）。"
             + "需要落盘的内容交给主 Agent，你自己不写工作区文件。\n"
             + "工具只有 Browser、BrowserAction、BrowserEval、BrowserScreenshot、BrowserDebug 和 Read（用来看自己存的截图 / 导出文件）。\n"
             + "工具说明只保留精简动作清单；需要完整参数规范时调 BrowserAction(action=\"help\", topic=\"form|wait|export|site|flow|visual\" 等)，或加载技能 browser-automation。\n"

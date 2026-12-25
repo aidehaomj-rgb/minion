@@ -375,17 +375,23 @@ public class BrowserSiteRealTest {
     @Test public void siteSaveWithASiteIdChangesOnlyTheFieldsThatWereSent() throws Exception {
         site("oa", "办公OA", "保存");
         JsonObject patch = json("notes", "改过了的备注");
+        // 2026-12-25 对标优化（B 组）：browser.siteMergeByDefault 出厂 true，notes 是带日期追加到旧备注后面（旧的不丢）
         ToolResult saved = tool.execute(json("action", "site_save", "siteId", "oa", "site", patch, "userConfirmed", true));
         assertTrue(saved.output, saved.ok);
         JsonObject out = parse(saved);
         assertFalse(out.get("created").getAsBoolean());
         assertEquals(Arrays.asList("notes"), strings(out.getAsJsonArray("changed")));
         BrowserSite back = store.get("oa");
-        assertEquals("改过了的备注", back.notes);
+        assertTrue("旧备注在前，新备注带日期接在后面：" + back.notes,
+                back.notes.startsWith("待办在左侧第二个菜单；明细要点开才看得到\n[") && back.notes.endsWith("] 改过了的备注"));
         assertEquals("没带的字段保持原值", "办公OA", back.name);
         assertEquals(Arrays.asList("保存"), back.denyClickText);
         assertEquals("/todo", back.paths.get("待办"));
         assertTrue(ui.asked.get(0), ui.asked.get(0).contains("修改站点档案「办公OA（oa）」"));
+        // 这一次带 mode=replace：按 2.4.40 的行为整项替换
+        saved = tool.execute(json("action", "site_save", "siteId", "oa", "site", patch, "mode", "replace", "userConfirmed", true));
+        assertTrue(saved.output, saved.ok);
+        assertEquals("改过了的备注", store.get("oa").notes);
         // 带了的整项替换：给一个空的 denyClickText 就是把它清空
         saved = tool.execute(json("action", "site_save", "siteId", "oa", "site", json("denyClickText", new JsonArray()), "userConfirmed", true));
         assertTrue(saved.output, saved.ok);

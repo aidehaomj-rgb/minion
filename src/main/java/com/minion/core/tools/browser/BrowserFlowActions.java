@@ -130,8 +130,12 @@ final class BrowserFlowActions {
         if (flow == null) return ToolResult.error("没有这个流程：" + id + "（flow_list 看有哪些）");
         com.google.gson.JsonElement inputs = null;
         if (a.has("inputs") && !a.get("inputs").isJsonNull()) inputs = a.get("inputs");
-        JsonObject report = new BrowserFlowRunner(tool, session.sites(), tool.workspaceOf()).run(flow, inputs);
-        return "completed".equals(text(report, "status")) ? ToolResult.success(report.toString()) : ToolResult.error(report.toString());
+        // 发第一条命令之前先静态预检每一步（2026-12-25 对标优化 P2-1）：browser.macroPrecheckV2 开着才做，这一次带 precheckAll=false 可以关掉
+        boolean precheck = tool.configOf().macroPrecheckV2 && ToolArguments.bool(a, "precheckAll", true);
+        JsonObject report = new BrowserFlowRunner(tool, session.sites(), tool.workspaceOf()).precheck(precheck).run(flow, inputs);
+        if ("completed".equals(text(report, "status"))) return ToolResult.success(report.toString());
+        // 预检没过的那一步命令都没发：明确「未执行」
+        return BrowserReliability.bool(report, "precheck") ? ToolResult.errorWithoutSideEffects(report.toString()) : ToolResult.error(report.toString());
     }
 
     private static BrowserFlowStore store(BrowserActionTool tool) {

@@ -78,6 +78,37 @@ public class BrowserConfig {
      */
     public volatile boolean agentCursorEnabled = true;
 
+    // ==================== 浏览器对标优化 B 组（2026-12-25）：工具面的开关 ====================
+    /**
+     * new_tab 没显式传 switch 时切不切到新页签：true（默认）= 新页签归本会话用，后面的动作都落在它上面；
+     * false = 恢复 2.4.40 的默认不切（显式传的 switch 照旧以参数为准）。
+     */
+    public boolean newTabSwitchDefault = true;
+    /**
+     * BrowserAction 不再整次调用占着浏览器会话的大锁（默认 true）：只读快照 / 状态和别的对话的动作可以同时进行，写动作按页互斥。
+     * false = 恢复 2.4.40 的行为，每次调用从头到尾占着会话锁，读动作也要排队。
+     * 直连页面端点（非扁平）的连接下切页签要断开重连，不论这个开关一律按 false 走。
+     */
+    public boolean tabMonitorNarrowing = true;
+    /** 审计和回执记动作真正执行的那个页签和它当时的地址（默认 true）；false = 恢复 2.4.40 的取法（调用结束后会话当前页面的地址） */
+    public boolean actionAuditActualTargetUrl = true;
+    /** browser-automation 技能和 browser 子 Agent 提示词带操作纪律（快照是事实源、定位唯一、短超时、不原样重放等；默认 true）；false = 2.4.40 的原文 */
+    public boolean disciplinePromptV2 = true;
+    /** 定位 / 点击 / 等待类动作没带 timeoutMs 时默认 3000 毫秒（默认 true）；false = 恢复 10000 毫秒。显式传了 timeoutMs 和站点档案里的默认超时都优先于它 */
+    public boolean fastLocatorTimeout = true;
+    /** site_save 的 quickNote：只给已有档案追加备注、而且当前页面就在这个站点上时不用确认卡（默认 true）；false = 所有 site_save 一律走确认 */
+    public boolean siteQuickNoteEnabled = true;
+    /** site_save 默认按 key 合并 paths / selectors、备注带日期追加（默认 true）；false = 恢复 2.4.40 的整项替换（调用时带 mode=replace 也是整项替换） */
+    public boolean siteMergeByDefault = true;
+    /** 截图默认格式：false（默认）= PNG；true = 没显式传 format、而且 path 不是 .png 结尾时存成 JPEG */
+    public boolean screenshotJpegDefault = false;
+    /** batch / flow_run 发出第一条命令之前先静态预检每一步（动作合不合法、该带 selector 的带没带、有没有写进批里的副作用动作；默认 true）；false = 只做原有的校验 */
+    public boolean macroPrecheckV2 = true;
+    /** SkillAdmin 的 update 带 section 时按小节追加、不整篇覆盖（默认 true）；false = 按小节追加不启用，带了 section 直接拒绝 */
+    public boolean skillAdminAppendEnabled = true;
+    /** 没带 timeoutMs 的动作优先用站点档案里的默认超时（timeouts，默认 true）；false = 忽略档案里的 timeouts */
+    public boolean siteTimeoutsEnabled = true;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -103,6 +134,17 @@ public class BrowserConfig {
         c.postActionReadback = postActionReadback;
         c.closedLoopDiagnostics = closedLoopDiagnostics;
         c.agentCursorEnabled = agentCursorEnabled;
+        c.newTabSwitchDefault = newTabSwitchDefault;
+        c.tabMonitorNarrowing = tabMonitorNarrowing;
+        c.actionAuditActualTargetUrl = actionAuditActualTargetUrl;
+        c.disciplinePromptV2 = disciplinePromptV2;
+        c.fastLocatorTimeout = fastLocatorTimeout;
+        c.siteQuickNoteEnabled = siteQuickNoteEnabled;
+        c.siteMergeByDefault = siteMergeByDefault;
+        c.screenshotJpegDefault = screenshotJpegDefault;
+        c.macroPrecheckV2 = macroPrecheckV2;
+        c.skillAdminAppendEnabled = skillAdminAppendEnabled;
+        c.siteTimeoutsEnabled = siteTimeoutsEnabled;
         return c;
     }
 
@@ -131,5 +173,27 @@ public class BrowserConfig {
         this.postActionReadback = other.postActionReadback;
         this.closedLoopDiagnostics = other.closedLoopDiagnostics;
         this.agentCursorEnabled = other.agentCursorEnabled;
+        this.newTabSwitchDefault = other.newTabSwitchDefault;
+        this.tabMonitorNarrowing = other.tabMonitorNarrowing;
+        this.actionAuditActualTargetUrl = other.actionAuditActualTargetUrl;
+        this.disciplinePromptV2 = other.disciplinePromptV2;
+        this.fastLocatorTimeout = other.fastLocatorTimeout;
+        this.siteQuickNoteEnabled = other.siteQuickNoteEnabled;
+        this.siteMergeByDefault = other.siteMergeByDefault;
+        this.screenshotJpegDefault = other.screenshotJpegDefault;
+        this.macroPrecheckV2 = other.macroPrecheckV2;
+        this.skillAdminAppendEnabled = other.skillAdminAppendEnabled;
+        this.siteTimeoutsEnabled = other.siteTimeoutsEnabled;
+        publishGlobals();
+    }
+
+    /**
+     * 内置技能 browser-automation、browser 子 Agent 提示词和 SkillAdmin 拿不到配置实例，读的是各自类里的静态副本：
+     * 设置页保存（{@link #copyFrom}）和带管理器的 BrowserActionTool 建出来的时候各同步一次。
+     */
+    public void publishGlobals() {
+        com.minion.core.skills.BuiltinSkills.disciplinePromptV2 = disciplinePromptV2;
+        com.minion.core.skills.BuiltinSkills.fastLocatorTimeout = fastLocatorTimeout;
+        com.minion.core.tools.skills.SkillAdminTool.appendEnabled = skillAdminAppendEnabled;
     }
 }

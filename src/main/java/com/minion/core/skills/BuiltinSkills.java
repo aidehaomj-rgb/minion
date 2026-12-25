@@ -6,7 +6,18 @@ import java.util.List;
 /** 针对 Win7 + Python 3.7 + Qwen 的内置工作流；不包含 OpenAI 专属功能。 */
 public final class BuiltinSkills {
     private BuiltinSkills() { }
-    public static List<Skill> all() {
+    /**
+     * browser-automation 技能和 browser 子 Agent 的提示词带不带操作纪律（tools.json 的 browser.disciplinePromptV2，出厂 true）。
+     * 这两个开关由 BrowserConfig 同步过来（技能扫描拿不到配置实例）；测试里可以直接改，用完改回去
+     */
+    public static volatile boolean disciplinePromptV2 = true;
+    /** 定位 / 等待类动作的默认超时是不是短超时（tools.json 的 browser.fastLocatorTimeout，出厂 true）：纪律里那句短超时跟着它说实话 */
+    public static volatile boolean fastLocatorTimeout = true;
+
+    public static List<Skill> all() { return all(disciplinePromptV2); }
+
+    /** @param discipline browser-automation 的正文带不带操作纪律（browser.disciplinePromptV2）；别的技能不受影响 */
+    public static List<Skill> all(boolean discipline) {
         List<Skill> out=new ArrayList<Skill>();
         out.add(skill("visual-design","本地制作清晰的封面、海报、流程图、信息图、数据图表与SVG/PNG；无独立生图模型时使用",
                 "先区分代码绘图与扩散生图：当前聊天模型不是专用图像生成模型，不假称生成写实照片。\n"
@@ -51,19 +62,7 @@ public final class BuiltinSkills {
                 "构建知识库时：\n1. 明确资料范围、主题、来源和更新日期。\n2. 读取原始资料后按主题拆成短而完整的知识条目，使用 Knowledge add 保存，source 写原始路径。\n"
               + "3. 回答前先用 Knowledge search 检索，再用 read 查看命中全文；区分资料事实与推断。\n"
               + "4. 本知识库是工作区 .minion/knowledge 下的 Markdown 与本地关键词检索，不依赖网络或向量模型；大量 Office/PDF 可先分批提取和摘要。"));
-        out.add(skill("browser-automation","登录网页、点击录入、抓取表格、截图和页面调试",
-                "派发：在网页 / 内网站点上做多步操作（登录后的查询、录入、翻页取数、下载导出），用 task 工具派 browser 子 Agent（subagent_type=\"browser\"，浏览器插件启用后可用，可加 run_in_background=true），页面内容留在它的上下文里，主对话只收它的结论和证据；只看一页或取一个值，可以直接用下面的浏览器工具。\n"
-              + "浏览器任务优先用 Browser 导航、BrowserAction语义动作定位/点击/输入/提取，必要时 BrowserScreenshot 和 BrowserDebug 验证。\n"
-              + "先读取页面状态再操作；元素选择器优先 id/name/aria-label，避免脆弱的深层 nth-child。提交、删除、付款等外部副作用操作前向用户确认。"
-              + "当前单页表格用BrowserAction table_export导出CSV并设expectedRecords验收；多页用paginate保留唯一键、页码和覆盖证据。上传/下载以页面回执和文件状态为准，配置成功不等于业务完成；登录态复用专用 browser.userDataDir。\n"
-              + "表单：下拉用select_option（按值、文字或index），勾选用check / uncheck（已经是对的就不再点），清空用clear，回车/方向键用press_key，日期框写yyyy-mm-dd；每个动作的结果都带回读（value / checked / 选项文字），对不上按报错处理，不要当成已填。\n"
-              + "等待：用 wait_text / wait_url / wait_gone、wait_selector 的 state=visible|enabled|gone 等明确的条件，不要靠 sleep 蒙时间；network_idle 只说明观察窗口内没有在途请求，不证明业务数据加载完。超时按没等到处理，先看报错里的当前地址再决定下一步。\n"
-              + "下载：download_setup（不带 path 是 tools.json 里 browser.downloadDir 配的目录，没配就是工作区下的 browser-downloads/）→ 点下载 → download_wait 等到完成并核验（路径 / 大小 / SHA-256；unknown / failed 都不算下载成功）。多页表格要一份文件：paginate 带 format=csv 和 outputPath，按主键去重、列按表头对齐。\n"
-              + "安全：配置了 browser.allowedOrigins / deniedOrigins 时只操作清单里的站点，open 被拒就停下告诉用户，不要想办法绕。点到文字命中 browser.dangerousPatterns 的按钮（删除、作废、审批通过这类）是危险动作：先向用户说明并取得同意，再带 userConfirmed=true 重新调用，由用户在确认卡上决定；被拒绝就停下如实报告，不换路径再点。\n"
-              + "登录：需要登录的站点先 BrowserAction ensure_login（selector 给一个登录成功后才有的元素，比如顶栏的用户名）。没登录会暂停并带回 resumeToken 和 manualTakeover 提示：告诉用户需要登录，由用户在这个 Chrome 里手工登录（UKey、验证码、账号密码都由人来）；登录后带 userConfirmed=true、resumeToken 调 resume 继续。不要替用户填账号密码、不要处理验证码、登录页上不要操作。\n"
-              + "并发：开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作会排队，等到上限报错说明没有执行——稍后重试或先看 status 的 siteLock，不要换别的办法绕；读动作不排队。\n"
-              + "级联、树选择、多选标签这类复合控件不硬编码：click展开 → ax_snapshot取选项 → click目标，一步一步做，每步看回读。\n"
-              + "渐进披露：BrowserAction 常驻说明只列核心动作清单；完整参数与示例按需用 BrowserAction(action=\"help\", topic=...) 获取（topic=overview/form/wait/export/site/flow/visual/snapshot/content/policy/login/lock；省略或 all 返回全部说明），本技能保存常用操作范式。"));
+        out.add(skill("browser-automation","登录网页、点击录入、抓取表格、截图和页面调试", browserAutomation(discipline)));
         out.add(skill("computer-use","Windows 原生桌面操控：窗口与控件树、截图 OCR、声明式等待、后台静默与安全边界",
                 "Screen/Window/Mouse/Keyboard/ComputerBatch 只操作当前 Windows 桌面，不绕确认、人工接管与物理 Esc 急停。\n"
               + "Screen：screenshot（可带 regions 1–4 个区域或 hwnd；hwnd 优先 PrintWindow，黑帧/失败回退屏幕区域；activate=true 才先激活）返回实际尺寸、scale 与 observationId，Mouse 必须带 observationId；windows 列可见窗口；ocr 本地识别截图文字并给坐标（psm 3–13）；diff 与上次全屏截图比对（需先有一次全屏 screenshot）；坐标左上原点、单位像素。\n"
@@ -95,6 +94,32 @@ public final class BuiltinSkills {
                 "FileBatch hash_duplicates只报告重复，不自动删除；rename先dryRun=true核对映射，正式执行后看JSON回执和SHA-256。zip/unzip拒绝路径穿越和超限；image处理后必须ViewImage复核。\n"
               + "Logs cluster先聚类高频错误，再tail看原始样本。SSH巡检使用SshExec readOnly=true和明确只读命令；白名单拒绝时不能改成普通执行绕过。配置备份只复制到新目录并记录来源、时间和哈希，不默认覆盖现网配置。"));
         return out;
+    }
+    private static final String BROWSER_AUTOMATION_V1 = "派发：在网页 / 内网站点上做多步操作（登录后的查询、录入、翻页取数、下载导出），用 task 工具派 browser 子 Agent（subagent_type=\"browser\"，浏览器插件启用后可用，可加 run_in_background=true），页面内容留在它的上下文里，主对话只收它的结论和证据；只看一页或取一个值，可以直接用下面的浏览器工具。\n"
+              + "浏览器任务优先用 Browser 导航、BrowserAction语义动作定位/点击/输入/提取，必要时 BrowserScreenshot 和 BrowserDebug 验证。\n"
+              + "先读取页面状态再操作；元素选择器优先 id/name/aria-label，避免脆弱的深层 nth-child。提交、删除、付款等外部副作用操作前向用户确认。"
+              + "当前单页表格用BrowserAction table_export导出CSV并设expectedRecords验收；多页用paginate保留唯一键、页码和覆盖证据。上传/下载以页面回执和文件状态为准，配置成功不等于业务完成；登录态复用专用 browser.userDataDir。\n"
+              + "表单：下拉用select_option（按值、文字或index），勾选用check / uncheck（已经是对的就不再点），清空用clear，回车/方向键用press_key，日期框写yyyy-mm-dd；每个动作的结果都带回读（value / checked / 选项文字），对不上按报错处理，不要当成已填。\n"
+              + "等待：用 wait_text / wait_url / wait_gone、wait_selector 的 state=visible|enabled|gone 等明确的条件，不要靠 sleep 蒙时间；network_idle 只说明观察窗口内没有在途请求，不证明业务数据加载完。超时按没等到处理，先看报错里的当前地址再决定下一步。\n"
+              + "下载：download_setup（不带 path 是 tools.json 里 browser.downloadDir 配的目录，没配就是工作区下的 browser-downloads/）→ 点下载 → download_wait 等到完成并核验（路径 / 大小 / SHA-256；unknown / failed 都不算下载成功）。多页表格要一份文件：paginate 带 format=csv 和 outputPath，按主键去重、列按表头对齐。\n"
+              + "安全：配置了 browser.allowedOrigins / deniedOrigins 时只操作清单里的站点，open 被拒就停下告诉用户，不要想办法绕。点到文字命中 browser.dangerousPatterns 的按钮（删除、作废、审批通过这类）是危险动作：先向用户说明并取得同意，再带 userConfirmed=true 重新调用，由用户在确认卡上决定；被拒绝就停下如实报告，不换路径再点。\n"
+              + "登录：需要登录的站点先 BrowserAction ensure_login（selector 给一个登录成功后才有的元素，比如顶栏的用户名）。没登录会暂停并带回 resumeToken 和 manualTakeover 提示：告诉用户需要登录，由用户在这个 Chrome 里手工登录（UKey、验证码、账号密码都由人来）；登录后带 userConfirmed=true、resumeToken 调 resume 继续。不要替用户填账号密码、不要处理验证码、登录页上不要操作。\n"
+              + "并发：开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作会排队，等到上限报错说明没有执行——稍后重试或先看 status 的 siteLock，不要换别的办法绕；读动作不排队。\n"
+              + "级联、树选择、多选标签这类复合控件不硬编码：click展开 → ax_snapshot取选项 → click目标，一步一步做，每步看回读。\n"
+              + "渐进披露：BrowserAction 常驻说明只列核心动作清单；完整参数与示例按需用 BrowserAction(action=\"help\", topic=...) 获取（topic=overview/form/wait/export/site/flow/visual/snapshot/content/policy/login/lock；省略或 all 返回全部说明），本技能保存常用操作范式。";
+    /** 2.4.40 里并发那一句（绝对化的「读动作不排队」，和外层执行守卫的锁对不上）和换成的新说法 */
+    private static final String BROWSER_LOCK_V1 = "并发：开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作会排队，等到上限报错说明没有执行——稍后重试或先看 status 的 siteLock，不要换别的办法绕；读动作不排队。\n";
+    private static final String BROWSER_LOCK_V2 = "并发：只读快照 / 状态默认不占用全局写锁，写动作按目标页互斥。开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作会排队，等到上限报错说明没有执行——稍后重试或先看 status 的 siteLock，不要停止其他会话，不要换别的办法绕。\n";
+    private static final String BROWSER_TOPICS_V1 = "policy/login/lock；省略或 all 返回全部说明）", BROWSER_TOPICS_V2 = "policy/login/lock/discipline；省略或 all 返回全部说明）";
+
+    /**
+     * browser-automation 的正文（2026-12-25 对标优化 P1-1）：带纪律时在 2.4.40 的原文上改两处（并发那一句、help 主题清单）再接上操作纪律；
+     * 不带时就是原文
+     */
+    static String browserAutomation(boolean discipline) {
+        if (!discipline) return BROWSER_AUTOMATION_V1;
+        return BROWSER_AUTOMATION_V1.replace(BROWSER_LOCK_V1, BROWSER_LOCK_V2).replace(BROWSER_TOPICS_V1, BROWSER_TOPICS_V2)
+                + "纪律：" + com.minion.core.tools.browser.BrowserActionTool.disciplineHelp(fastLocatorTimeout);
     }
     private static Skill skill(String name,String desc,String body){return new Skill(name,desc,body,"builtin:"+name);}
 }
